@@ -328,3 +328,28 @@ def activate_model_dependencies(agent: object, dependencies: ModelScopeDependenc
         raise RuntimeError("当前执行片没有可绑定的模型依赖范围。")
     lifetime.stack.enter_context(model_dependencies_scope(agent, dependencies, thread_id=thread_id, active=True))
     lifetime.stack.enter_context(foreground_model_scope(agent.backend))
+
+
+def provider_availability_key(agent, config):
+    """Only resolved, authorized profile projections participate. Never join on endpoint alone."""
+    from ..contracts.owner_access import is_permission_admin
+    from .connection_revision import connection_revision
+    from .shared_model_catalog import shared_profile_key
+    from .thread_model_selection import _FINGERPRINT_CONNECTION_FIELDS
+
+    home = getattr(agent, "home_paths", None)
+    source = (getattr(config, "config_sources", None) or {}).get("model_name", {})
+    profile = source.get("profile_id") if source.get("source") == "owner_model_profile" else ""
+    if not profile or not getattr(home, "config_dir", None) or not getattr(config, "model_backend", ""):
+        return ""
+    shared = shared_profile_key(profile)
+    if shared or is_permission_admin(home):
+        owner = ("local", "main")
+    else:
+        owner = tuple(getattr(home, field, "") for field in ("owner_provider", "owner_kind", "owner_id"))
+        if not all(owner):
+            return ""
+    return connection_revision({
+        "catalog": str(home.config_dir), "owner": owner, "profile": shared or profile,
+        "connection": {field: getattr(config, field, None) for field in _FINGERPRINT_CONNECTION_FIELDS},
+    })

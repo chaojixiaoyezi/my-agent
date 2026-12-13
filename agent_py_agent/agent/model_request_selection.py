@@ -109,7 +109,10 @@ def bind_background_failure(agent, error):
         supply_binding_key,
         supply_route_key,
     )
+    from .conversation.compact_guard import is_provider_quota_failure
+    from .settings.model_scope import provider_availability_key
 
-    if not getattr(error, "supply_route_key", "") and is_supply_outage(error):
+    if not getattr(error, "supply_route_key", "") and (is_supply_outage(error) or is_provider_quota_failure(error)):
+        error.supply_provider_key = provider_availability_key(agent, getattr(agent, "config", None))
         error.supply_route_key = supply_route_key(agent)
         error.supply_binding_key = supply_binding_key(agent)

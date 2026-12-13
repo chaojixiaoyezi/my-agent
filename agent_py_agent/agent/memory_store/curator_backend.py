@@ -433,8 +433,10 @@ def extract_with_retries(
                 extraction=extraction,
                 shrink_attempts=_TIMEOUT_SHRINK_LIMIT_COUNT - shrinks_left,
             )
+        from ..backends.provider_availability import defer_to_probe
+
         last_error = failure
-        if repair is not None:
+        if repair is not None or defer_to_probe(failure):
             break
         # 已知永久错误保持旧语义；原短门未结与独立退出未知绝不能借同输入重试或缩批重放。
         if isinstance(failure, (

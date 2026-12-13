@@ -410,7 +410,7 @@ def test_notice_thresholds_are_joint_and_reset_per_thread():
     assert not sent[-1].recovered and sent[-1].outage_id != sent[0].outage_id
 
 
-def test_notice_failure_retries_same_key_without_breaking_cooldown_or_faking_recovery():
+def test_notice_failure_never_retries_or_fakes_recovery():
     backoff = ProviderSupplyBackoff()
     attempts = []
 
@@ -424,19 +424,18 @@ def test_notice_failure_retries_same_key_without_breaking_cooldown_or_faking_rec
         backoff.record_failure("t", tick, task_id="original", route_key="route-t", notify=notify)
     assert len(attempts) == 1 and not backoff.should_attempt("t", 5399)
     backoff.record_failure("t", 5400, task_id="another", route_key="route-t", notify=notify)
-    assert len(attempts) == 2 and attempts[0] == attempts[1] and attempts[1].task_id == "original"
+    assert len(attempts) == 1 and attempts[0].task_id == "original"
     assert consume_with_supply_guard(backoff, "t", 6300, lambda: None, notify=notify) is None
     quota = SimpleNamespace(reason="provider_quota_exhausted")
     assert consume_with_supply_guard(backoff, "t", 6300, lambda: quota, notify=notify) is quota
-    assert len(attempts) == 2  # 额度墙不是恢复。
-    # 额度报告也不能丢掉先前已送达的断供事件；只有明确的模型成功才收尾。
+    assert len(attempts) == 1  # 额度墙不是恢复；从未送达不能发恢复行。
     backoff.recover_route("route-t", notify)
     assert backoff.clear_cooldown("t") == 0
-    assert len(attempts) == 3 and attempts[-1].recovered
+    assert len(attempts) == 1 and not attempts[0].recovered
     for tick in range(7200, 12600, 900):
         backoff.record_failure("t", tick, route_key="route-t", notify=lambda event: "")
     backoff.recover_route("route-t", notify)
-    assert backoff.clear_cooldown("t") == 6 and len(attempts) == 3
+    assert backoff.clear_cooldown("t") == 6 and len(attempts) == 1
 
 
 def test_long_outage_does_not_overflow_or_repeat_notice():

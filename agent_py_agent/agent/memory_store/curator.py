@@ -283,6 +283,7 @@ class MemoryCuratorDependencies:
     # 可选 Daily 经历检索投影（daily_index.DailyEventIndex）：提交放锁后写入本轮 Daily 经历，维护节拍有界对账；
     # None（旧调用方、测试替身、无本地检索库）时不写投影，Daily 权威照常提交。
     daily_index: object | None = None
+    provider_ready: Callable[[datetime | None], bool] | None = None
 
 
 # LLM: 运行上下文把已领取的租约与运行前游标快照绑定，避免辅助函数误用后续可变状态。
@@ -838,6 +839,8 @@ class _CuratorLifecycleMixin:
         live_cfg = self._effective_config()
         if not live_cfg.enabled:
             return self._result(status="disabled", reason="interval")
+        if self.dependencies.provider_ready and not self.dependencies.provider_ready(now):
+            return self._result(status="not_due", reason="interval")
         try:
             state = self.state_store.load()
             state = self.state_store.migrate_compact_cursors(state, limit=live_cfg.batch_message_limit)
@@ -1105,7 +1108,8 @@ class _CuratorLifecycleMixin:
             )
             from ..settings.curator_profile import record_auxiliary_profile_failure
             profile_to_cool = str(context.route.get("group_key") or getattr(live_cfg, "model_profile", "") or "").strip()
-            if profile_to_cool:
+            # Resolved routes own their precise cooldown. Never poison every owner's "selected" alias.
+            if profile_to_cool and not context.route.get("availability_key"):
                 record_auxiliary_profile_failure(profile_to_cool, failure_code)
         except CuratorStateCorruptError as exc:
             # 失败落账阶段发现 state 损坏: 同样隔离留证, 不推进任何事实。
@@ -1540,7 +1544,7 @@ class _CuratorExecutionMixin:
         from ..settings.curator_profile import clear_auxiliary_profile_cooldown
         live_cfg = _context_config(self, context)
         profile_to_clear = str(context.route.get("group_key") or getattr(live_cfg, "model_profile", "") or "").strip()
-        if profile_to_clear:
+        if profile_to_clear and not context.route.get("availability_key"):
             clear_auxiliary_profile_cooldown(profile_to_clear)
         run_record = _successful_run_record(
             context,
@@ -2277,6 +2281,8 @@ class _CuratorRunMixin:
         from ..user_space.managed_owner_generation import require_managed_owner_generation
 
         require_managed_owner_generation("request_admission")
+        if self.dependencies.provider_ready and not self.dependencies.provider_ready(now):
+            return self._result(status="not_due", reason=reason)
         results: list[CuratorRunResult] = []
         remaining = 1
         while remaining and len(results) < CURATOR_MODEL_GROUP_MAX_COUNT:
@@ -2477,8 +2483,15 @@ class _CuratorRunMixin:
     # 函数用途: 用指定后端提取一次并按同一输入快照校验。
     def _extract_with(self, backend: object, context: _RunContext, batch: CuratorInputBatch):
         live_cfg = _context_config(self, context)
-        with provider_session_scope((self.owner_id,), context.run_id):
-            attempt = extract_with_retries(backend, live_cfg, batch)
+        from ..backends import provider_availability as availability
+
+        key = context.route.get("availability_key") if backend is context.route.get("backend") else ""
+        with provider_session_scope((self.owner_id,), context.run_id), availability.one_attempt(key):
+            try:
+                attempt = extract_with_retries(backend, live_cfg, batch)
+            except Exception as exc:
+                availability.record_failure(key, availability.failure_kind(exc), exc, time.time())
+                raise
         return attempt, validate_extraction(attempt.extraction, attempt.batch, owner_id=self.owner_id,
             tool_verifier=self.dependencies.tool_evidence_verifier)
 
@@ -2775,6 +2788,7 @@ def _apply_route(
     routed = route_batch(batch, routing)
     context.route.update(
         backend=routed.route.backend, provider=routed.route.provider, model=routed.route.model,
+        availability_key=routed.route.availability_key,
         default=routing.default, is_default=routed.include_audit, threads=routed.thread_ids,
         include_audit=routed.include_audit, remaining=routed.remaining_groups, warnings=routed.warnings,
     )

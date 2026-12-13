@@ -24,6 +24,7 @@ from .contracts.idempotency import operation_id
 from .conversation import decision_service
 from .conversation.background_supply_backoff import (
     alternate_supply_routes,
+    foreground_outage,
     is_supply_outage,
 )
 from .conversation.channels import LOCAL_PRIVATE_CHANNELS
@@ -541,6 +542,16 @@ class ForegroundSupply:
         ) from None
 
     def before_probe(self, agent):
+        if not self.since and (window := foreground_outage(agent, self.selection.thread_id)):
+            if window.kind == "quota":
+                if window.probing:
+                    raise ForegroundSupplyUnavailable("正在确认模型服务额度是否已恢复，这条消息还没处理，请稍后重试。")
+                raise ForegroundSupplyUnavailable(
+                    "当前模型的服务额度已用完，这条消息还没处理。额度恢复后，等待中的后台任务会自动继续。"
+                )
+            self.since = window.since
+            self._activate(agent)
+            return
         backoff = getattr(agent, "_background_supply_backoff", None)
         if backoff is not None and not self.since:
             self.since = backoff.active_outage_since(self.selection.thread_id, agent, time.time())

@@ -9,11 +9,14 @@ from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from itertools import islice
 from typing import TypeVar
 from uuid import uuid4
 
+from ..backends import provider_availability as availability
 from ..backends.errors import (
+    ModelNotConfiguredError,
     ProviderQueueTimeoutError,
     ProviderTimeoutError,
     is_provider_transient_error,
@@ -21,6 +24,7 @@ from ..backends.errors import (
     provider_error_http_status,
 )
 from ..common.json_io import read_json_object, write_private_json_file_atomic_unlocked
+from ..settings.model_provider_schema import ModelProfileError
 
 _Report = TypeVar("_Report")
 QUOTA_NOTICE_REPORT_REASON = "provider_quota_exhausted"
@@ -62,8 +66,9 @@ def _outage_kind(exc):
     if compact:
         if not is_compact_transient_provider_failure(exc):
             return ""
-    elif not (is_provider_transient_error(exc) or isinstance(exc, ProviderTimeoutError)):
-        return ""
+    else:
+        kind = availability.failure_kind(exc)
+        return "" if kind == "quota" else kind
     pending, seen = [exc], set()
     timeout = False
     while pending and len(seen) < 6:
@@ -78,8 +83,7 @@ def _outage_kind(exc):
             return ""
         timeout |= (isinstance(current, (ProviderTimeoutError, TimeoutError))
                     or getattr(current, "error_code", "") in {"PROVIDER_TIMEOUT", "COMPACT_PROVIDER_TIMEOUT"})
-        if compact:
-            pending.extend((current.__cause__, current.__context__))
+        pending.extend((current.__cause__, current.__context__))
     return "timeout" if timeout else "unavailable"
 
 
@@ -96,6 +100,10 @@ def supply_route_key(agent):
         return ""
     selection = current_model_selection(agent)
     profile = selection.resolved_profile_id if selection else "default"
+    return _notice_route(config, profile)
+
+
+def _notice_route(config, profile):
     identity = [profile, *(getattr(config, key, "") for key in ("model_backend", "model_name", "api_base"))]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
@@ -217,10 +225,14 @@ def _restore_episode(row):
 
 class ProviderSupplyBackoff:
     def __init__(self, *, base_seconds: float = 30.0, max_seconds: float = 900.0,
-                 store=None, destination=None):
+                 store=None, destination=None, agent=None):
+        self._agent = agent
+        self._pending_notices = set()
+        self._provider_threads = OrderedDict()
+        self._route_hints = OrderedDict()
         self._base = max(1.0, float(base_seconds))
         self._cap = max(self._base, float(max_seconds))
-        self._streaks: dict[str, _Streak] = {}
+        self._streaks: OrderedDict[str, _Streak] = OrderedDict()
         self._episodes: OrderedDict[str, _Episode] = OrderedDict()
         self._store = store
         self._destination = destination
@@ -259,10 +271,59 @@ class ProviderSupplyBackoff:
         except OSError as exc:
             _print_supply_event("provider_supply_save_failed", {"error_type": type(exc).__name__})
 
-    # LLM: 只读本实例的 deadline；恰好到期即可尝试，就绪扫描与实际消费使用同一判据。
-    # 函数用途: 判断某会话是否已结束供应冷却，不读取时钟、不领取或消费任务。
-    def should_attempt(self, thread_id: str, now: float) -> bool:
-        return now >= self.next_attempt_at(thread_id)
+    # 规划和消费都先按原运行绑定核对。只发起异步探针，不拿会话 claim，不触碰原唤醒。
+    def should_attempt(self, thread_id: str, now: float, *, task_id="", notify=None) -> bool:
+        streak = self._streaks.get(str(thread_id))
+        if streak is not None and now < streak.retry_at:
+            return False
+        outage = _thread_outage(self, thread_id, task_id, now)
+        if not outage:
+            if self._provider_threads:
+                with self._guard:
+                    self._provider_threads.pop(thread_id, None)
+            return True
+        key, route, row = outage
+        self.provider_blocked(key, row, route, thread_id, task_id, notify)
+        return False
+
+    def provider_blocked(self, key, row, route, thread, task, notify):
+        with self._guard:
+            prior = self._provider_threads.get(thread)
+            self._provider_threads[thread] = (key, row.deadline if notify else None)
+            self._provider_threads.move_to_end(thread)
+            if len(self._provider_threads) > _SUPPLY_CHAT_LIMIT_COUNT:
+                self._provider_threads.popitem(last=False)
+            episode = self._episodes.get(route)
+            if (not notify or not route or prior == (key, row.deadline) or route in self._pending_notices
+                    or len(self._pending_notices) >= _SUPPLY_ROUTE_LIMIT_COUNT
+                    or episode and any(chat.notice for chat in episode.chats.values())):
+                return
+            self._pending_notices.add(route)
+
+        def send():
+            try:
+                active = availability.current(key)
+                if active and active.since == row.since:
+                    destination = self._destination(thread) if self._destination else thread
+                    if destination:
+                        self._record_outage(route, destination, thread, task, row.since, row.kind, row.delay,
+                                            notify, immediate=True)
+            except Exception as exc:
+                _print_supply_event("provider_supply_record_failed", {"error_type": type(exc).__name__})
+            finally:
+                with self._guard:
+                    self._pending_notices.discard(route)
+
+        try:
+            if not availability.submit_notice(send, _submit_provider_work):
+                with self._guard:
+                    self._pending_notices.discard(route)
+                    self._provider_threads.pop(thread, None)
+        except Exception as exc:
+            with self._guard:
+                self._pending_notices.discard(route)
+                self._provider_threads.pop(thread, None)
+            _print_supply_event("provider_supply_submit_failed", {"error_type": type(exc).__name__})
 
     def active_outage_since(self, thread_id, agent, now):
         streak = self._streaks.get(thread_id)
@@ -276,7 +337,9 @@ class ProviderSupplyBackoff:
 
     def next_attempt_at(self, thread_id: str) -> float:
         streak = self._streaks.get(str(thread_id))
-        return streak.retry_at if streak else 0.0
+        hint = self._provider_threads.get(str(thread_id))
+        window = availability.current(hint[0]) if hint else None
+        return max(streak.retry_at if streak else 0.0, window.deadline if window else 0.0)
 
     # LLM: now 是失败时刻；保持原指数、封顶和日志字段，不能改成持久 policy 的失败计数。
     # 函数用途: 增加该会话的内存失败次数并推迟下次尝试，返回供日志使用的事实。
@@ -285,12 +348,17 @@ class ProviderSupplyBackoff:
         binding_key: str = "", notify: _Notify | None = None,
     ) -> dict[str, object]:
         key = str(thread_id)
-        streak = self._streaks.setdefault(key, _Streak())
-        streak.binding_key = binding_key
-        streak.failures += 1
-        # 只翻倍上次等待，封顶后不再计算不断增长的 2**n（长期断供也不能溢出）。
-        streak.delay = min(streak.delay * 2, self._cap) if streak.delay else self._base
-        streak.retry_at = now + streak.delay
+        from ..backends.provider_backoff import PROVIDER_BACKOFF_MAX_KEYS_COUNT
+
+        with self._guard:
+            streak = self._streaks.setdefault(key, _Streak())
+            self._streaks.move_to_end(key)
+            if len(self._streaks) > PROVIDER_BACKOFF_MAX_KEYS_COUNT:
+                self._streaks.popitem(last=False)
+            streak.binding_key = binding_key
+            streak.failures += 1
+            streak.delay = min(streak.delay * 2, self._cap) if streak.delay else self._base
+            streak.retry_at = now + streak.delay
         if notify and route_key:
             try:
                 chat = self._destination(key) if self._destination else key
@@ -304,7 +372,7 @@ class ProviderSupplyBackoff:
             "next_attempt_at": streak.retry_at,
         }
 
-    def _record_outage(self, route, chat, thread, task, now, error_type, delay, notify):
+    def _record_outage(self, route, chat, thread, task, now, error_type, delay, notify, *, immediate=False):
         with self._guard:
             episode = self._episodes.get(route)
             if episode is None:
@@ -327,19 +395,18 @@ class ProviderSupplyBackoff:
                         group.truncated = True
                         group.members.pop(0)
                     group.members.append(member)
-            if (episode.failures < _SUPPLY_NOTICE_FAILURE_COUNT
-                    or now - episode.first_failure_at < _SUPPLY_NOTICE_AFTER_SECONDS):
+            if not immediate and (episode.failures < _SUPPLY_NOTICE_FAILURE_COUNT
+                                  or now - episode.first_failure_at < _SUPPLY_NOTICE_AFTER_SECONDS):
                 self._save()
                 return
-            # 先登记全部待发送的聊天，再离开同步域逐一送达。重试复用原幂等键及任务快照。
+            # notice 本身是已尝试标记，投递失败也持久保留。只有送达回执才允许发送恢复行。
             pending = []
             for destination, group in episode.chats.items():
-                if group.label:
+                if group.notice is not None or immediate and destination != chat:
                     continue
-                if group.notice is None:
-                    group.notice = SupplyNotice(*group.members[0], episode.first_failure_at, error_type, delay,
-                                                episode.outage_id, chat=destination, members=tuple(group.members),
-                                                members_truncated=group.truncated)
+                group.notice = SupplyNotice(*group.members[0], episode.first_failure_at, error_type, delay,
+                                            episode.outage_id, chat=destination, members=tuple(group.members),
+                                            members_truncated=group.truncated)
                 claim = (episode.outage_id, destination)
                 token = object()
                 if self._sending.setdefault(claim, token) is token:
@@ -355,7 +422,7 @@ class ProviderSupplyBackoff:
                 self._sending.pop(claim, None)
                 recovered = self._episodes.get(route) is not episode
                 if label is None:
-                    # 只有原聊天已无有效成员才丢弃快照；普通投递失败仍重试原通知。
+                    # 没有有效收件人时未尝试投递，允许以后重新收集快照。
                     if not recovered:
                         episode.chats.pop(claim[1], None)
                         self._save()
@@ -367,8 +434,9 @@ class ProviderSupplyBackoff:
                 _send_notice(notify, replace(group.notice, recovered_label=label))
 
     def clear_cooldown(self, thread_id: str) -> int:
-        streak = self._streaks.pop(str(thread_id), None)
-        return streak.failures if streak else 0
+        with self._guard:
+            streak = self._streaks.pop(str(thread_id), None)
+            return streak.failures if streak else 0
 
     def recover_route(self, route_key, notify, expected=None):
         with self._guard:
@@ -410,8 +478,9 @@ def consume_with_supply_guard(
     *,
     task_id: str = "",
     notify: _Notify | None = None,
+    delivery_only: bool = False,
 ) -> _Report | None:
-    if not backoff.should_attempt(thread_id, now):
+    if not delivery_only and not backoff.should_attempt(thread_id, now, task_id=task_id, notify=notify):
         return None
     accepted = {}
 
@@ -444,13 +513,20 @@ def consume_with_supply_guard(
     return report
 
 
-# LLM: 仅按结构化供应异常分路；额度耗尽、配置错误和程序异常交回原调度链，不解析错误文字。
+# LLM: 只对已核实的模型连接合并冷却；未绑定的额度错误、配置和程序异常保留原分路。
 # 函数用途: 为临时供应失败登记内存退避并打印结构化日志，返回是否已处理该异常。
 def _absorb_provider_supply_failure(
     backoff: ProviderSupplyBackoff, thread_id: str, now: float, exc: BaseException,
     task_id: str, notify: _Notify | None,
 ) -> bool:
-    kind = _outage_kind(exc)
+    from .compact_guard import is_provider_quota_failure
+
+    key = getattr(exc, "supply_provider_key", "")
+    kind = "quota" if key and is_provider_quota_failure(exc) else _outage_kind(exc)
+    if key and kind:
+        row = availability.record_failure(key, kind, exc, now)
+        backoff.provider_blocked(key, row, exc.supply_route_key, thread_id, task_id, notify)
+        return True
     if not kind and not is_provider_transient_error(exc):
         return False
     payload = backoff.record_failure(thread_id, now, task_id=task_id, error_type=kind,
@@ -478,3 +554,132 @@ def _clear_supply_cooldown(backoff: ProviderSupplyBackoff, thread_id: str) -> No
 def _print_supply_event(event: str, payload: dict[str, object]) -> None:
     body = json.dumps({"event": event, **payload}, ensure_ascii=False, sort_keys=True)
     print(f"[gateway-supply-backoff] {body}", flush=True)
+
+
+def _thread_choice(agent, thread_id, task_id):
+    from types import SimpleNamespace
+
+    from ..scheduler.execution import execution_run
+    from ..scheduler.execution_policy import normalize_execution
+    from ..settings.thread_model_selection import _require_owner
+
+    run = None
+    if str(task_id or "").startswith("srun_"):
+        run = execution_run(agent, SimpleNamespace(thread_id=thread_id, task_id=task_id))
+    origin = (run.get("origin_thread_id") or thread_id) if run else thread_id
+    thread = agent.conversation_store.threads.load(origin)
+    if thread is None:
+        return None
+    _require_owner(agent, thread)
+    profile = thread.model_profile_id
+    if run:
+        policy = normalize_execution(run.get("execution"), allow_legacy_cwd=True)
+        if policy["model_policy"] == "fixed":
+            profile = policy["profile_id"]
+    return profile, bool(run)
+
+
+def _thread_config(agent, choice):
+    from ..settings.model_profiles import selected_model_config
+
+    if choice is None:
+        return None
+    profile, scheduled = choice
+    if scheduled:
+        try:
+            return selected_model_config(agent, profile_id=profile)
+        except (ModelProfileError, ModelNotConfiguredError):
+            # Same authorized default fallback as scheduler.execution._scheduled_dependencies.
+            return selected_model_config(agent)
+    return selected_model_config(agent, profile_id=profile or None)
+
+
+def _submit_provider_work(callback):
+    from contextvars import copy_context
+
+    from ..concurrency.work_item_pool import MODEL_CALL_POOL
+    from .background_shutdown import start_background_model_work_item
+
+    start_background_model_work_item(MODEL_CALL_POOL.prepare(callback, context=copy_context()))
+
+
+def _probe(agent, resolve, key):
+    from .auxiliary_model_call import probe_background_provider
+
+    return probe_background_provider(agent, resolve, key)
+
+
+def _thread_outage(backoff, thread_id, task_id, now):
+    agent = backoff._agent
+    if not availability.outages_pending() or agent is None:
+        return None
+    from ..settings.model_profiles import model_catalog_generation
+    from ..settings.model_scope import provider_availability_key
+
+    def resolve():
+        return _thread_config(agent, _thread_choice(agent, thread_id, task_id))
+
+    try:
+        # Hints contain digests only. Read the canonical choice every visit. A catalog change
+        # invalidates the hint; probes always resolve permissions again, never from this cache.
+        choice = _thread_choice(agent, thread_id, task_id)
+        slot = (choice, model_catalog_generation(agent.home_paths))
+        with backoff._guard:
+            hints = backoff._route_hints
+            hint = hints.get(slot)
+        if not hint:
+            config = _thread_config(agent, choice)
+            key = provider_availability_key(agent, config)
+            if not key:
+                return None
+            profile = config.config_sources["model_name"]["profile_id"]
+            hint = (key, _notice_route(config, profile))
+            if not config.model_auth_ref and not config.api_key_env:
+                with backoff._guard:
+                    hints[slot] = hint
+                    if len(hints) > _SUPPLY_ROUTE_LIMIT_COUNT:
+                        hints.popitem(last=False)
+    except (ModelNotConfiguredError, ModelProfileError, OSError, ValueError, AttributeError):
+        return None  # Let the existing admission and configuration error paths adjudicate.
+    key, route = hint
+    row = availability.check(key, now, partial(_probe, agent, resolve, key), _submit_provider_work)
+    return (key, route, row) if row else None
+
+
+def foreground_outage(agent, thread_id):
+    # No background visits may remain (e.g. after cancellation). On/after a quota reset let
+    # this input claim the same cheap probe; never race it with a foreground business call.
+    from ..settings.model_scope import provider_availability_key
+
+    if not availability.outages_pending():
+        return None
+    key = provider_availability_key(agent, agent.config)
+    row = availability.user_input(key)
+    if row is None or row.kind != "quota":
+        return row
+
+    def resolve():
+        return _thread_config(agent, _thread_choice(agent, thread_id, ""))
+
+    availability.check(key, time.time(), partial(_probe, agent, resolve, key), _submit_provider_work)
+    return availability.current(key)
+
+
+def curator_available(agent, *, now=None):
+    from ..settings.model_scope import provider_availability_key
+
+    if not availability.outages_pending():
+        return True
+    from ..settings.curator_profile import curator_model_config, effective_auxiliary_model_profile
+
+    def resolve():
+        return curator_model_config(agent, effective_auxiliary_model_profile(agent.config))
+
+    try:
+        key = provider_availability_key(agent, resolve())
+    except (ModelNotConfiguredError, ModelProfileError, OSError, ValueError, AttributeError):
+        return True
+    if not key:
+        return True
+    observed = time.time() if now is None else now.timestamp()
+    return availability.check(key, observed, partial(_probe, agent, resolve, key), _submit_provider_work) is None

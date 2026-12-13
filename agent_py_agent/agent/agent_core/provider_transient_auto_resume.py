@@ -284,6 +284,12 @@ def run_with_provider_transient_auto_resume_steps(
             return result
         if not getattr(physical, "failure_recorded", False) and error is not None:
             scope.note_failure(error=error)
+        if error is not None:
+            from ..backends.provider_availability import defer_to_probe
+
+            if defer_to_probe(error):
+                scope.annotate(error)
+                raise error
         remaining = scope.remaining()
         # 显式 Gateway 期限从真实失败起算；没有该作用域的原调用仍保留原总预算口径。
         local_expired = use_local_budget and budget > 0 and time.monotonic() - started + wait >= budget
