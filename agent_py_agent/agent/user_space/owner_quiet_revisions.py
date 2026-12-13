@@ -87,7 +87,7 @@ class QuietOwnerRevisions:
         self.queue.control([change], 0, 0)
         return os.fstat(fd)
 
-    def _observe_layout(self, key, directory, name, metadata):
+    def _observe_layout(self, key, directory, name, metadata, children):
         # 目录本身已订阅。只略过不承载唤醒事实的已知旁件，不能略过运行库、影子库、未知目录或链接。
         # 有旁件时只签发唤醒观察，不签发“无存储”票据；升级器继续沿原路径检查。
         present = False
@@ -97,18 +97,16 @@ class QuietOwnerRevisions:
                     present = True
                     continue
                 self.storage[key] = None
-                if entry.name == "storage-migration" and name == "scheduler":
+                if entry.name in children:
                     if len(self.handles) >= self.capacity:
                         raise ValueError("owner revision capacity")
                     status = entry.stat(follow_symlinks=False)
                     if not stat.S_ISDIR(status.st_mode) or status.st_dev != os.fstat(directory).st_dev:
-                        raise ValueError("unverified migration directory")
+                        raise ValueError("unverified side directory")
                     fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
                     if not os.path.samestat(self._subscribe(fd, key), status):
-                        raise ValueError("migration directory changed")
-                    self._observe_layout(key, fd, None, {
-                        "manifest.json", "manifest.json.lock", "checkpoint.json", "runner.lock",
-                    })
+                        raise ValueError("side directory changed")
+                    self._observe_layout(key, fd, None, *children[entry.name])
                     continue
                 if entry.name not in metadata:
                     raise ValueError("unknown owner entry")
@@ -131,10 +129,21 @@ class QuietOwnerRevisions:
             root = self._subscribe(directory, key)
             if not local_volume(directory):
                 return False
-            layout = (("data", {".asset-batch.lock"}), ("scheduler", set()),
-                      ("store.json", {"store.json.lock", "store.preimage.json", "history.index.v2.sqlite3"}))
-            for name, metadata in layout:
-                if not self._observe_layout(key, directory, name, metadata):
+            # 维护首轮会留下固定旁件。memory 必须为空；各级目录照常订阅，出现任何新项就撤票复查。
+            layout = (
+                ("data", {".asset-batch.lock", ".owner-quota.lock", ".owner-quota-ledger.json",
+                          "audit_log.jsonl", "audit_log.jsonl.lock"}, {
+                    "memory": ((), {}),
+                    "trash": ((".memory-retention-v2.lock",), {}),
+                }),
+                ("scheduler", {"maintenance.json", "maintenance.json.lock"}, {
+                    "storage-migration": ({"manifest.json", "manifest.json.lock", "checkpoint.json", "runner.lock"}, {}),
+                    "retired_business": ((), {"v1": (("receipt.json",), {})}),
+                }),
+                ("store.json", {"store.json.lock", "store.preimage.json", "history.index.v2.sqlite3"}, {}),
+            )
+            for name, metadata, children in layout:
+                if not self._observe_layout(key, directory, name, metadata, children):
                     if key in self.storage:
                         return False
                     break

@@ -183,7 +183,7 @@ def test_main_dispatch_skips_empty_passes_and_preserves_hints(tmp_path, monkeypa
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="native vnode observation")
 @pytest.mark.parametrize("owner", OWNERS)
-@pytest.mark.parametrize("change", ["earlier", "paused", "epoch", "unknown", "due", "mismatch", "missing", "unseeded"])
+@pytest.mark.parametrize("change", ["earlier", "paused", "epoch", "unknown", "due", "mismatch", "missing", "unseeded", "memory"])
 def test_future_schedule_witness_is_revocable(tmp_path, owner, monkeypatch, change):
     context = _context(tmp_path)
     resolved = resolve_owner_home(tmp_path, owner)
@@ -209,6 +209,14 @@ def test_future_schedule_witness_is_revocable(tmp_path, owner, monkeypatch, chan
     migration = resolved.home_dir / "data/storage-migration"
     migration.mkdir(exist_ok=True)
     (migration / "checkpoint.json").write_text("{}")
+    if change == "memory":
+        (resolved.home_dir / "memory").mkdir(exist_ok=True)
+        for relative in (".owner-quota.lock", ".owner-quota-ledger.json", "audit_log.jsonl", "audit_log.jsonl.lock",
+                         "trash/.memory-retention-v2.lock", "data/maintenance.json", "data/maintenance.json.lock",
+                         "data/retired_business/v1/receipt.json"):
+            path = resolved.home_dir / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}")
     if change != "unseeded":
         index.mark_source_discovery_complete()
     hints = loops._OwnerWakeHints(context)
@@ -242,6 +250,8 @@ def test_future_schedule_witness_is_revocable(tmp_path, owner, monkeypatch, chan
                 due = add(900)
             elif change == "paused":
                 repo.pause_job(jobs[0]["job_id"], expected_version=jobs[0]["version"], now=now)
+            elif change == "memory":
+                (resolved.home_dir / "memory/curator").mkdir()
             else:
                 (resolved.home_dir / "data/unrecognised").mkdir()
             feed.poll()
