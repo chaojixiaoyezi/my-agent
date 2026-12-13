@@ -540,6 +540,10 @@ def _recover_deferred_terminal_closeout(paths: GatewayPaths, entry, context: _Re
     evidence = _processing_recovery_evidence(paths, request_path, payload, context)
     if not evidence[0] and not evidence[1]:
         return True
+    # R5-D：冷 owner（如首次收尾的飞书用户）建立作用域 agent 与会话存储约 1–2 s，不能占收尾的 2 s 清理预算：
+    #   先在预算外取一次（失败只返回 None，收尾照原路径处理），预算内的收尾复用已驻留的 owner，就绪终态本轮即交付。
+    with ExitStack() as warm:
+        _recovery_conversation_store(context.agent, payload, paths, warm)
     token = _PRECOMPUTED_RECOVERY_EVIDENCE.set((request_path, entry.attempt_id, evidence))
     try:
         action = _recover_one_processing_request(paths, request_path, context, report)
