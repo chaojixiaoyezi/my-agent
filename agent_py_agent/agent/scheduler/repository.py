@@ -3896,6 +3896,10 @@ class _SchedulerRecordParsing:
             if type(generation) is not int or generation < 1:
                 raise ValueError('definition generation')
             parsed['definition_generation'] = generation
+            if 'pending_rounds' in raw:
+                _validate_pending_round(raw['pending_rounds'])
+                if raw.get('misfire_policy') != 'coalesce':
+                    parsed.pop('pending_rounds')
             return parsed, ""
         except (TypeError, ValueError):
             return None, "SCHEDULER_RUN_INVALID"
@@ -5562,7 +5566,8 @@ def _reserved_run(
         "error_message": "",
     }
     pending = (job.get('pending_rounds') or {}).get(payload['rule_id'])
-    if trigger == 'due' and pending and pending['definition_generation'] == payload['definition_generation']:
+    if (trigger == 'due' and policy['misfire'] == 'coalesce' and pending
+            and pending['definition_generation'] == payload['definition_generation']):
         payload['pending_rounds'] = deepcopy(pending)
     # 旧定义在锁内提交时接管，锁外草稿须保留缺字段与显式空列表的区别。
     if "credential_targets" in job:
@@ -5660,9 +5665,10 @@ def _pending_rounds_after(job, run):
     pending = dict(job.get('pending_rounds') or {})
     if run.get('status') == 'done' and run.get('pending_rounds') and pending.get(key) == run['pending_rounds']:
         pending.pop(key)
-    elif run.get('cancel_reason') == watchdog.RUN_BUDGET_CODE:
+    elif run.get('cancel_reason') == watchdog.RUN_BUDGET_CODE and run.get('misfire_policy') == 'coalesce':
         view = next((r for r in job.get('rules') or () if r['id'] == key), None) if key else job
-        if not view or definition_generation(view) != run.get('definition_generation'):
+        if (not view or definition_generation(view) != run.get('definition_generation')
+                or normalize_policy(view.get('policy'))['misfire'] != 'coalesce'):
             return job
         schedule = view.get('schedule') or {}
         if schedule.get('kind') not in ('every', 'cron'):
@@ -6229,6 +6235,45 @@ def validate_scheduler_store(payload, load_error, owner):
 
 
 # 同一规范解析器供原Repository和只读投影恢复复用，不创建执行宿主。
+def _validate_pending_round(item):
+    # 对齐唤醒展示的时钟范围；异常统一留给 job/run 原有的坏行隔离。
+    if not isinstance(item, dict):
+        raise ValueError('pending round')
+    start, end = item.get('from_at'), item.get('through_at')
+    generation, origin = item.get('definition_generation'), item.get('run_id')
+    if (type(generation) is not int or generation < 1 or not isinstance(origin, str)
+            or not re.fullmatch(r'srun_[0-9A-Za-z_]+', origin)):
+        raise ValueError('pending round identity')
+    for stamp in (start, end):
+        if type(stamp) not in (int, float) or stamp < 0 or (type(stamp) is float and not math.isfinite(stamp)):
+            raise ValueError('pending round timestamp')
+        try:
+            time.localtime(stamp)
+        except (OSError, OverflowError, ValueError) as exc:
+            raise ValueError('pending round timestamp') from exc
+    if start > end:
+        raise ValueError('pending round interval')
+
+
+def _parse_job_pending_rounds(job):
+    pending = job['pending_rounds']
+    views = {rule['id']: rule for rule in job.get('rules') or ()} or {'': job}
+    if not isinstance(pending, dict) or not pending.keys() <= views.keys():
+        raise ValueError('pending round rules')
+    kept = {}
+    for key, item in pending.items():
+        _validate_pending_round(item)
+        # 老版本曾给 skip 轮写出合法形状的假窗口；读适配只保留仍适用的合并义务。
+        view = views[key]
+        if (normalize_policy(view.get('policy'))['misfire'] == 'coalesce'
+                and definition_generation(view) == item['definition_generation']):
+            kept[key] = item
+    if kept:
+        job['pending_rounds'] = kept
+    else:
+        job.pop('pending_rounds')
+
+
 def parse_scheduler_job(raw, owner):
     if isinstance(raw, MappingProxyType):
         raw = _thaw_store_payload(raw)
@@ -6286,6 +6331,9 @@ def parse_scheduler_job(raw, owner):
             raise ValueError("job version")
         from .event_source_lifecycle import validate_event_job
         validate_event_job(raw)
-        return adapt_definition_generations(raw), ""
+        job = adapt_definition_generations(raw)
+        if 'pending_rounds' in job:
+            _parse_job_pending_rounds(job)
+        return job, ""
     except (TypeError, ValueError, ScheduleValidationError):
         return None, "SCHEDULER_JOB_INVALID"
