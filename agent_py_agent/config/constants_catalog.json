@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2066,
+  "count": 2067,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14818,6 +14818,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "维护任务默认每天跑一次：过期内容清理按天为粒度足够，又不会频繁打扰 owner 目录。"
+    },
+    {
+      "name": "_HISTORY_COVERAGE_RECHECK_SECONDS",
+      "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
+      "value": 300.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "只复用最近已核实的历史索引完整性；冻结窗口不随命中顺延。"
     },
     {
       "name": "_MAX_SOURCE_BYTES",

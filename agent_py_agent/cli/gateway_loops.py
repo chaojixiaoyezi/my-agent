@@ -7816,7 +7816,8 @@ class _GatewayOwnerMaintenanceController:
             home, previous=previous, log_interval_seconds=self.interval,
         )
         observations[key] = progress
-        if len(observations) > _OWNER_MAINTENANCE_PRIORITY_OWNERS_COUNT:
+        # 完整性回执最多覆盖一轮有界发现；64 个优先工位轮转时不冲掉上一页。续作队列和每拍工作量不变。
+        if len(observations) > _OWNER_MAINTENANCE_PAGE_OWNERS_COUNT * _OWNER_MAINTENANCE_MAX_PAGES_COUNT:
             observations.popitem(last=False)
         if publish_status:
             loop_health.note_scheduler_history_index(progress.status)
