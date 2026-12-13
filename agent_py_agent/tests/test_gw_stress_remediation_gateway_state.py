@@ -34,6 +34,7 @@ from agent_py_agent.agent.gateway_parts.standalone_sources import (
     require_standalone_sources,
 )
 from agent_py_agent.cli import gateway_process
+from agent_py_agent.tests._restart_marker import consume_for_generation
 
 # 旧读者的 16 KiB 门槛：MAX2 实测 94 条保留调用即越过它；紧凑投影必须远低于它。
 _LEGACY_READER_BYTES = 16384
@@ -172,11 +173,11 @@ def test_restart_handover_projects_state_and_keeps_full_marker_proof(tmp_path, m
 
     service.reset_restart_drain_state()
     paths = _paths(tmp_path)
-    identity = {"pid": os.getpid(), "instance_id": "original"}
+    identity = {"host_id": "fixture", "pid": 17, "start_time": "original"}
     context = SimpleNamespace(paths=paths, process_identity=identity, agent=SimpleNamespace())
-    write_json_file_atomic(paths.state, {"pid": os.getpid(), "process_identity": identity, "started_at": 1.0})
+    write_json_file_atomic(paths.state, {"pid": identity["pid"], "process_identity": identity, "started_at": 1.0})
     marker = service.mark_restart_drained(paths, {"request_id": "original", "restart_mode": mode},
-        old_pid=os.getpid(), old_process_started_at=1.0, active_turns_at_exit=1,
+        old_pid=identity["pid"], old_process_started_at=1.0, active_turns_at_exit=1,
         old_process_identity=identity, cleanup_result={"status": "pending"})
     monkeypatch.setattr(handover, "append_restart_cancellation", lambda *args, **kwargs: {"notification_results": []})
     foreground = {"reason": "foreground_turn_unsettled", "ref": "gateway_admission", "count": 1}
@@ -196,7 +197,7 @@ def test_restart_handover_projects_state_and_keeps_full_marker_proof(tmp_path, m
     _assert_no_detail_rows(projected)
     retained = next(row for row in projected if row["reason"] == "model_call_retained")
     assert retained["count"] == 200 and retained["digest"] == refs_digest(blockers)
-    successor = service.consume_restart_marker(paths, old_pid_alive=lambda pid: False)
+    successor = consume_for_generation(monkeypatch, context, alive=False)
     if allowed:
         # marker 保留完整证明，摘要可按同一规则对账。
         assert successor["cleanup_result"] == result
@@ -226,7 +227,7 @@ def _state_of_size(size: int) -> dict:
 
 def _drained_marker(paths, identity, mode, *, turns=1):
     return service.mark_restart_drained(paths, {"request_id": "original", "restart_mode": mode},
-        old_pid=os.getpid(), old_process_started_at=1.0, active_turns_at_exit=turns,
+        old_pid=identity["pid"], old_process_started_at=1.0, active_turns_at_exit=turns,
         old_process_identity=identity, cleanup_result={"status": "pending"})
 
 
@@ -270,14 +271,14 @@ def test_successor_starting_state_projects_marker_cleanup(tmp_path, monkeypatch)
 
     service.reset_restart_drain_state()
     paths = _paths(tmp_path)
-    identity = {"pid": os.getpid(), "instance_id": "original"}
+    identity = {"host_id": "fixture", "pid": 17, "start_time": "original"}
     context = SimpleNamespace(paths=paths, process_identity=identity, agent=SimpleNamespace())
-    write_json_file_atomic(paths.state, {"pid": os.getpid(), "process_identity": identity, "started_at": 1.0})
+    write_json_file_atomic(paths.state, {"pid": identity["pid"], "process_identity": identity, "started_at": 1.0})
     result = handover.finalize_restart_cleanup(context, _drained_marker(paths, identity, "fast"), {
         "drain_complete": False, "alive_threads": [], "background_blockers": _retained(200),
         "unresolved_operation_refs": []})
     assert result["handover_allowed"] is True
-    successor = service.consume_restart_marker(paths, old_pid_alive=lambda pid: False)
+    successor = consume_for_generation(monkeypatch, context, alive=False)
     assert len(successor["cleanup_result"]["continuation_refs"]) == 200  # 完成标记保留完整证明
     # 接班 setup：恢复入口替身，只验证 starting 写口本身。
     monkeypatch.setattr(gateway_process, "recover_gateway_processing_slice",

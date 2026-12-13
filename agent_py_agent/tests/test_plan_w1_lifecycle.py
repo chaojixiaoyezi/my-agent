@@ -20,6 +20,7 @@ from agent_py_agent.agent.gateway_parts.status_rendering import gateway_readines
 from agent_py_agent.cli import gateway_process as process
 from agent_py_agent.cli import gateway_restart_handover as handover
 from agent_py_agent.cli.models import GatewayRunContext, GatewayThreadsRequest
+from agent_py_agent.tests._restart_marker import consume_for_generation
 
 
 @pytest.fixture(autouse=True)
@@ -206,7 +207,7 @@ def test_final_cleanup_decides_handover_and_marker_consumption(tmp_path, monkeyp
         marker = handover._mark_drained_restart(context, request, {"ok": True,
             "forced_after_drain_timeout": forced, "executing_tools_at_exit": int(forced),
             "executing_tools": refs if forced else [], "unresolved_operation_refs": refs if forced else []})["restart"]
-        assert service.consume_restart_marker(context.paths, old_pid_alive=lambda _p: False) is None
+        assert consume_for_generation(monkeypatch, context, alive=False) is None
         write_json_file_atomic(context.paths.state, {"pid": os.getpid(), "status": "stopped",
             "process_identity": context.process_identity, "started_at": context.process_started_at})
         if outcome == "clean_drain":
@@ -220,7 +221,7 @@ def test_final_cleanup_decides_handover_and_marker_consumption(tmp_path, monkeyp
         persisted = read_json_file(service.restart_completed_path(context.paths))
         assert persisted["cleanup_result"]["status"] == outcome
         assert read_json_file(context.paths.state)["cleanup_result"]["status"] == outcome
-        consumed = service.consume_restart_marker(context.paths, old_pid_alive=lambda _p: False)
+        consumed = consume_for_generation(monkeypatch, context, alive=False)
         assert (consumed is not None) is (outcome != "incomplete")
         if forced:
             assert result["unresolved_operation_refs"] == refs
