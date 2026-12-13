@@ -3734,21 +3734,36 @@ class _BackgroundOwnerPlannerMixin:
     # 函数用途: 将指数退避限制在原有待办的最早可行动时间以内。
     def _owner_plan_idle_delay(
         self, scheduler: object, delay: float, planned_at: float, cooling: frozenset[str],
-        *, paged: bool = False, deadline: float | None = None,
+        *, paged: bool = False, deadline: float | None = None, retry_delay: float | None = None,
     ) -> float:
+        if cooling:
+            # 分页已跳过冷却车道，只有最早复查时刻已知时才能安全退避。
+            if retry_delay is None:
+                if paged:
+                    return 0.0
+            elif not math.isfinite(retry_delay) or retry_delay <= 0:
+                return 0.0
+            else:
+                delay = min(delay, retry_delay)
         store = getattr(scheduler, "store", None)
         agent = getattr(getattr(scheduler, "runtime", None), "agent", None)
         home = getattr(agent, "home_paths", None)
         root = getattr(getattr(store, "storage", None), "root", None)
         if root is not None and getattr(home, "owner_home_dir", None) and getattr(home, "owner_id", None) and (paged or not cooling):
-            read_until = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+            options = {}
             if deadline is not None:
-                read_until = min(read_until, deadline)
-            complete, has_signals, due = _commit_gateway_background(
+                options["planner_deadline"] = min(time.monotonic() + STORAGE_LANE_SLICE_MS / 1000, deadline)
+            schedule = _commit_gateway_background(
                 getattr(self, "_shutdown_control", None),
-                lambda: owner_wake_schedule(home.owner_home_dir, home.owner_id, root, read_until),
+                lambda: owner_wake_schedule(home.owner_home_dir, home.owner_id, root, **options),
                 owner=home.owner_id, watermark="wake_schedule",
             )
+            if not isinstance(schedule, tuple) or len(schedule) != 3:
+                return 0.0
+            complete, has_signals, due = schedule
+            if (type(complete) is not bool or type(has_signals) is not bool
+                    or due is not None and (type(due) not in (int, float) or not math.isfinite(due))):
+                return 0.0
             if complete and not has_signals:
                 return min(delay, max(0.0, due - planned_at)) if due is not None else delay
             if complete and paged:
@@ -4088,9 +4103,9 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 cooling = self._lane_retry.cooling(str(owner_key))
                 idle = not set(ready) - cooling
                 delay = min(cap, 0.5 * (2 ** min(streak, 5))) if not reset and idle else 0.0
+                retry_delay = None
                 if delay and cooling:
-                    retry_at = self._lane_retry.cooling_deadline(str(owner_key), cooling)
-                    delay = min(delay, max(0.0, retry_at - planned_mono))
+                    retry_delay = self._lane_retry.cooling_deadline(str(owner_key), cooling) - planned_mono
                 incomplete = getattr(scheduler, "gateway_ready_planning_incomplete", None)
                 if delay and time.monotonic() < deadline:
                     if callable(incomplete) and incomplete():
@@ -4098,6 +4113,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     else:
                         delay = self._owner_plan_idle_delay(
                             scheduler, delay, planned_at, cooling, paged=callable(incomplete), deadline=deadline,
+                            retry_delay=retry_delay,
                         )
                 elif delay:
                     delay = 0.0
