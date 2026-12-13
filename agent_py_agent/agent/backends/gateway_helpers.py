@@ -1969,6 +1969,7 @@ def _runtime_http_error(exc: urllib.error.HTTPError) -> RuntimeError:
                          "rejection_diagnostic": diagnostic},
             )
             err.status_code = code
+            err.provider_retry_after_seconds = _retry_after_header_seconds(exc)
             return err
         details: dict[str, Any] = {"status_code": code, "rejection_diagnostic": diagnostic}
         if sanitized_provider_error := _sanitized_http_provider_error(detail):

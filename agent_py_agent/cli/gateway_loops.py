@@ -6448,7 +6448,10 @@ def _curator_run_allowed(supervisor: object, agent: object) -> bool:
             return False
         if auxiliary_profile_cooldown_remaining(auxiliary_profile) > 0:
             return False
-    return bool(supervisor._curator_has_pending_reason(agent) or supervisor._curator_quota_available())
+    if not (supervisor._curator_has_pending_reason(agent) or supervisor._curator_quota_available()):
+        return False
+    ready = getattr(getattr(getattr(agent, "memory_curator", None), "dependencies", None), "provider_ready", None)
+    return ready is None or ready(None)
 
 
 # LLM: 仅在全局及 owner 记忆总闸开启且 curator 暴露确定性 run_maintenance_if_due 时允许零模型维护准入。

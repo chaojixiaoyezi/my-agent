@@ -596,13 +596,14 @@ def _start_probe_call(
     prompt: str,
     *,
     cache_miss_reason: str = "",
+    purpose: str = "probe:tool_capability",
 ) -> str:
     if scope is None:
         return ""
     from ..contracts.model_call_ledger import ModelCallStartedParams
     from ..memory_archive import estimate_tokens
 
-    call_id = f"probe:tool_capability:{secrets.token_hex(8)}"
+    call_id = f"{purpose}:{secrets.token_hex(8)}"
     scope.ledger.started(
         ModelCallStartedParams(
             call_id=call_id,
@@ -614,7 +615,7 @@ def _start_probe_call(
             run_id=str(getattr(scope, "run_id", "") or ""),
             is_probe=True,
             metadata={
-                "purpose": "probe:tool_capability",
+                "purpose": purpose,
                 "logical_call_id": call_id,
                 "cache_miss_reason": str(cache_miss_reason or ""),
             },

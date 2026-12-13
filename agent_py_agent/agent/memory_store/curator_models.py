@@ -224,6 +224,7 @@ class CuratorModelRoute:
     provider: str
     model: str
     is_default: bool = False
+    availability_key: str = field(default="", repr=False)
 
 
 # LLM: 组合根按会话的结构化模型选择（ConversationThread.model_profile_id）只读解析后交给 Curator；

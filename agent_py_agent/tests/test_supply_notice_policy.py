@@ -59,7 +59,10 @@ def test_missing_first_member_keeps_original_recipient(chat):
 
 def test_lost_snapshot_allows_new_member_after_restart(chat):
     original = chat.notify
-    chat.notify = lambda notice: ""
+    def unavailable(notice):
+        raise supply.SupplyNoticeUnroutable()
+
+    chat.notify = unavailable
     for i in range(6):
         chat.fail(i, "a")
     chat.notify = original

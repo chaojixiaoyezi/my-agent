@@ -60,7 +60,7 @@ def test_ready_walk_advances_past_repeatedly_deferred_wakes(tmp_path, monkeypatc
             progress=store.progress,
         ),
         runtime=SimpleNamespace(agent=None),
-        _supply_backoff=SimpleNamespace(should_attempt=lambda *_: True),
+        _supply_backoff=SimpleNamespace(should_attempt=lambda *_a, **_kw: True),
         _recovery_guard=SimpleNamespace(block_for_task=lambda *_: None),
     )
     ready = ()

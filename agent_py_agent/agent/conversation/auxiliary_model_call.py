@@ -1148,3 +1148,51 @@ __all__ = [
     "park_auxiliary_call_steps",
     "settle_standalone_model_usage",
 ]
+
+
+def probe_background_provider(agent, resolve, key):
+    from ..backends.http import _fail_probe_call, _finish_probe_call, _start_probe_call
+    from ..backends.provider_backoff import ProviderRetryScope, provider_attempt_scope
+    from ..backends.provider_headers import ProbeAccountingScope
+    from ..backends.reply_diagnostics import reported_token_counts
+    from ..backends.request_scope import provider_request_budget
+    from ..backends.response_completion import incomplete_response_fields
+    from ..llm_scale.hot_path import global_llm_admission_slot
+    from ..settings.model_scope import prepare_model_dependencies, provider_availability_key
+    from .background_shutdown import check_background_admission, check_maintenance_admission
+
+    check_background_admission()
+    check_maintenance_admission()
+    # A claim is not authority. Re-resolve the actual route (including revocation) in the worker.
+    with (provider_runtime_scope(agent, None), provider_request_budget(10),
+          global_llm_admission_slot(wait_timeout=1)):
+        config = resolve()
+        if provider_availability_key(agent, config) != key:
+            return None
+        dependencies = prepare_model_dependencies(agent, config)
+        if dependencies is None:
+            return None
+        backend = dict(dependencies.values)["backend"]
+        prompt = "Reply OK."
+        scope = ProbeAccountingScope(model_call_ledger(agent))
+        call_id = _start_probe_call(scope, backend, prompt, purpose="probe:availability")
+        try:
+            with provider_attempt_scope(ProviderRetryScope()):
+                response = backend.generate(prompt, request_options=ProviderRequestOptions(
+                    is_probe=True, max_output_tokens=16, total_deadline_seconds=10, first_event_timeout_seconds=8,
+                ))
+        except Exception as exc:
+            _fail_probe_call(scope, call_id, exc)
+            raise
+        _finish_probe_call(scope, call_id, response)
+        if (not isinstance(response, ModelResponse) or response.tool_use_blocks
+                or response.truncated_tool_names or response.tool_protocol_violations):
+            return False
+        if not response.truncated:
+            return response.runtime_status == "ok" and bool(response.text.strip())
+        # A reasoning model can spend the entire tiny probe on hidden output. Only a native
+        # length terminal with measured generation proves liveness. Never accept it as a turn.
+        terminal = incomplete_response_fields(response.stop_reason)
+        return (terminal.get("runtime_reason") == "MODEL_RESPONSE_TRUNCATED"
+                and all(getattr(response, field) == value for field, value in terminal.items())
+                and bool(reported_token_counts(response.usage)["output_tokens"]))

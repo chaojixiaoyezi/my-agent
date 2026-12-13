@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2054,
+  "count": 2056,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -2154,6 +2154,22 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "空闲长连接最长保留秒数：取最早断开（103 秒）以下留 40 秒余量；安全兜底，不进配置。"
+    },
+    {
+      "name": "_MAX_PROBES",
+      "file": "agent_py_agent/agent/backends/provider_availability.py",
+      "value": 4,
+      "unit": "",
+      "category": "上限预算",
+      "description": "后台探针和通知分别限制进程内在途量；取不到工位保留原待办，不排队。"
+    },
+    {
+      "name": "_MAX_ROUTES",
+      "file": "agent_py_agent/agent/backends/provider_availability.py",
+      "value": 1024,
+      "unit": "",
+      "category": "上限预算",
+      "description": "只保留最近使用的后台故障线路；在途探针不能被逐出。"
     },
     {
       "name": "PROVIDER_BACKOFF_MAX_KEYS_COUNT",

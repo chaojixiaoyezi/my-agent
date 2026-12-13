@@ -222,22 +222,27 @@ def _build_memory_curator_backend(
 # LLM: 统一后台辅助模型：空值直接返回UnconfiguredBackend，指定档案无法解析也直接返回UnconfiguredBackend，零回退。
 # 函数用途: 按指定档案建一个无工具非流式后端；未配置或不可用时返回未配置后端。
 def _curator_backend(agent: object, profile_id: str) -> tuple[object, str, str, str]:
+    return _curator_binding(agent, profile_id)[:4]
+
+
+def _curator_binding(agent, profile_id):
     from .backends.base import UnconfiguredBackend
     from .backends.errors import ModelNotConfiguredError
     from .settings.curator_profile import curator_model_config
+    from .settings.model_scope import provider_availability_key
 
     if not profile_id:
         exc = ModelNotConfiguredError(profile_id="", profile_reason="profile_not_configured")
-        return UnconfiguredBackend(exc), "", "", ""
+        return UnconfiguredBackend(exc), "", "", "", ""
     try:
         profile_config = curator_model_config(agent, profile_id)
     except ModelNotConfiguredError as exc:
         # 档案缺失/停用是配置状态：每批路由与自学习都会走到这里，不逐次记 WARNING；原因由调用方结构化记录
         #   （建实例时一条 info、整理运行记录 curator_profile_unavailable_fallback:<原因>、/memory 状态行）。
-        return UnconfiguredBackend(exc), "", "", str(exc.profile_reason or "profile_unavailable")
+        return UnconfiguredBackend(exc), "", "", str(exc.profile_reason or "profile_unavailable"), ""
     scoped_config = replace(profile_config, stream_enabled=False)
     provider, model = str(scoped_config.model_backend), str(scoped_config.model_name)
-    return get_backend(provider, scoped_config), provider, model, ""
+    return get_backend(provider, scoped_config), provider, model, "", provider_availability_key(agent, scoped_config)
 
 
 # LLM: 记忆整理统一由 effective_auxiliary_model_profile 指定（留空关闭，指定时独占解析），绝不退回或按会话路由。
@@ -251,7 +256,7 @@ def _curator_model_router(agent: object, config: AgentConfig, curator_config: Me
     from .memory_store.curator_models import CuratorModelRoute, CuratorModelRouting
     from .settings.curator_profile import curator_profile_generation
 
-    cache: dict[object, tuple[object, str, str]] = {}
+    cache: dict[object, tuple[object, str, str, str]] = {}
     lock = threading.Lock()
 
     def route(thread_ids: tuple[str, ...]) -> CuratorModelRouting:
@@ -265,18 +270,19 @@ def _curator_model_router(agent: object, config: AgentConfig, curator_config: Me
             if cached is None:
                 cache.clear()
         if cached is None:
-            backend, provider, model, fallback = _curator_backend(agent, auxiliary)
+            backend, provider, model, fallback, key = _curator_binding(agent, auxiliary)
             if fallback or getattr(backend, "name", "") == "unconfigured":
                 warnings = (f"curator_profile_unavailable_fallback:{fallback}",) if fallback else ()
                 return CuratorModelRouting(CuratorModelRoute(auxiliary, backend, provider, model, is_default=True),
                                            warnings=warnings)
-            cached = (backend, provider, model)
+            cached = (backend, provider, model, key)
             if generation is not None:
                 with lock:
                     cache.clear()
                     cache[generation] = cached
-        backend, provider, model = cached
-        return CuratorModelRouting(CuratorModelRoute(auxiliary, backend, provider, model, is_default=True))
+        backend, provider, model, key = cached
+        return CuratorModelRouting(CuratorModelRoute(auxiliary, backend, provider, model, is_default=True,
+                                                     availability_key=key))
 
     return route
 
@@ -343,6 +349,7 @@ def _wire_memory_authorities(
 #   末尾按 enable_self_learning 挂上自动总结 Skill 服务（agent.skill_learning，关闭时为 None），与 Curator 共用 backend。
 # 函数用途: 委托真实lesson/HOT/Promotion构造后，原地接通curator与自动总结Skill。
 def _wire_memory_curator(agent: object, config: AgentConfig) -> None:
+    from .conversation.background_supply_backoff import curator_available
     from .memory_store.daily_index import DailyEventIndex
     from .memory_store.decision_curator import annotate_curator_batch
     from .memory_store.owner_resources import (
@@ -374,6 +381,7 @@ def _wire_memory_curator(agent: object, config: AgentConfig) -> None:
         dependencies=MemoryCuratorDependencies(
             backend=backend,
             model_router=_curator_model_router(agent, config, curator_config),
+            provider_ready=lambda now: curator_available(agent, now=now),
             conversation_store=agent.conversation_store,
             annotate_batch=lambda batch, run_id, deadline: annotate_curator_batch(
                 agent, batch, run_id, max_input_chars=curator_config.max_input_chars, caller_deadline=deadline,

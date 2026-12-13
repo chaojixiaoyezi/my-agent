@@ -1653,9 +1653,13 @@ def _invoke_background_main_agent(
     delivery_availability: tuple[bool | None, bool | None],
     *, completed_run_callback: Callable[[RunParams], None] | None = None,
 ) -> tuple[object, dict[str, object]]:
+    from ..backends.provider_availability import one_attempt
     from ..scheduler.execution import scheduled_model_scope
+    from ..settings.model_scope import provider_availability_key
 
-    with scheduled_model_scope(runtime.agent, thread, request):
+    with scheduled_model_scope(runtime.agent, thread, request), one_attempt(
+        provider_availability_key(runtime.agent, getattr(runtime.agent, "config", None))
+    ):
         try:
             return _invoke_background_main_agent_with_model(
                 runtime, thread, request, goal_context, delivery_availability,
@@ -3451,7 +3455,7 @@ _MAX_PROGRESS_POLICY_CATCHUP_INTERVALS_COUNT = 4
 def _supply_backoff_from_agent(agent: object) -> ProviderSupplyBackoff:
     guard_policy = getattr(agent, "runtime_guard_policy", None)
     return ProviderSupplyBackoff(
-        store=getattr(agent, "conversation_store", None), destination=partial(_supply_chat, agent),
+        agent=agent, store=getattr(agent, "conversation_store", None), destination=partial(_supply_chat, agent),
         base_seconds=runtime_guard_int(
             "provider_supply_backoff_base_seconds", 30, policy=guard_policy
         ),
@@ -3562,6 +3566,8 @@ def _send_supply_notice(scheduler, notice: SupplyNotice) -> str:
         seconds = notice.retry_seconds
         interval = f"{seconds / 60:g} 分钟" if seconds % 60 == 0 else f"{seconds:g} 秒"
         problem = "模型服务一直没有响应" if notice.error_type == "timeout" else "一直连接不上模型服务"
+        if notice.error_type == "quota":
+            problem = "模型服务额度已用完"
         stop = "告诉我要停止哪一项" if affected > 1 or notice.members_truncated else "告诉我停止这项任务"
         text = (f"{label}从 {clock_text(notice.first_failure_at)} 起，{problem}。"
                 f"我会在 {interval}后自动重试。想继续等就不用回复；也可以直接在这里{stop}。")
@@ -3844,6 +3850,7 @@ def _consume_wake_signal_batch(
         partial(scheduler._run_wake_signal, execution_signal, now=current),
         task_id=execution_signal.root_task_id or str((execution_signal.metadata or {}).get("session_task_id") or "").strip(),
         notify=partial(_send_supply_notice, scheduler),
+        delivery_only=cached_owner_delivery(execution_signal) is not None,
     )
     if report is None and current_slice_stopping():
         return
@@ -4302,6 +4309,10 @@ def _consume_observation_batches(
             continue
         if scheduler._recovery_guard.block_for_task(task_id) is not None:
             continue
+        if not scheduler._supply_backoff.should_attempt(
+            thread_id, current, task_id=task_id, notify=partial(_send_supply_notice, scheduler),
+        ):
+            continue
         selected = thread_observations
         if observation_limit > 0:
             selected = selected[: observation_limit - admitted]
@@ -4511,15 +4522,17 @@ def _ready_background_thread_ids(
     ready: list[str] = []
     seen: set[str] = set()
 
-    def append(thread_id: object, task_id: object = "", *, retirement: bool = False) -> None:
+    def append(thread_id: object, task_id: object = "", *, retirement=False, delivery_only=False) -> None:
         normalized = str(thread_id or "").strip()
         if not normalized or normalized in seen:
             return
         if limit > 0 and len(ready) >= limit:
             return
         if not retirement and (
-            not scheduler._supply_backoff.should_attempt(normalized, current)
-            or scheduler._recovery_guard.block_for_task(str(task_id or "").strip()) is not None
+            scheduler._recovery_guard.block_for_task(str(task_id or "").strip()) is not None
+            or not delivery_only and not scheduler._supply_backoff.should_attempt(
+                normalized, current, task_id=task_id, notify=partial(_send_supply_notice, scheduler),
+            )
         ):
             return
         seen.add(normalized)
@@ -4540,7 +4553,8 @@ def _ready_background_thread_ids(
         retirement = _is_legacy_audit_wake(signal)
         if not retirement and _wake_waits_this_tick(scheduler, signal, current):
             continue
-        append(normalized, signal.root_task_id, retirement=retirement or _is_scheduler_attention_wake(signal))
+        append(normalized, signal.root_task_id, retirement=retirement or _is_scheduler_attention_wake(signal),
+               delivery_only=cached_owner_delivery(signal) is not None)
         if limit > 0 and len(ready) >= limit:
             return tuple(ready)
     if limit > 0 and len(ready) >= limit:
@@ -4754,8 +4768,10 @@ class _BackgroundSchedulerThreadLaneMixin:
                         return True
                     continue
                 if (not _wake_waits_this_tick(self, signal, now)
-                        and self._supply_backoff.should_attempt(signal.thread_id, now)
-                        and self._recovery_guard.block_for_task(signal.root_task_id) is None):
+                        and self._recovery_guard.block_for_task(signal.root_task_id) is None
+                        and (cached_owner_delivery(signal) is not None or self._supply_backoff.should_attempt(
+                            signal.thread_id, now, task_id=signal.root_task_id, notify=partial(_send_supply_notice, self),
+                        ))):
                     return True
             return False
         finally:
@@ -5526,6 +5542,11 @@ class _BackgroundSchedulerWakeMixin:
         if checking_park:
             # 读取或发表停放续跑失败，交回原领取，保留前驱供下次重放。
             self.scheduler_service.release(claim, now=now)
+            raise error
+        if getattr(error, "supply_provider_key", ""):
+            # No target was produced. Preserve the wake and Goal; return even a scheduled claim.
+            if claim is not None:
+                self.scheduler_service.release(claim, now=now)
             raise error
         if is_provider_quota_failure(error):
             return _quota_wake_report_after_error(
