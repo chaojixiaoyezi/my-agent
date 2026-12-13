@@ -862,10 +862,7 @@ class ActiveOwnerRegistry:
             self._recorded_at[key] = time.monotonic()
             if not _DISCOVERY_RECORD_SCOPE.get():
                 self._activity_at[key] = self._recorded_at[key]
-                for pending in (self._view_activity, self._migration_activity):
-                    pending[key] = owner
-                    if len(pending) > self._max_owners:
-                        pending.popitem(last=False)
+                self._note_maintenance_locked(key, owner)
             if hard:
                 existing = self._hard.get(key)
                 if existing is not None:
@@ -909,11 +906,23 @@ class ActiveOwnerRegistry:
             self._soft.pop(key, None)
             self._recorded_at.pop(key, None)
             self._activity_at.pop(key, None)
-            self._view_activity.pop(key, None)
-            self._migration_activity.pop(key, None)
+            # 退休只停止常驻调度；尚未消费的有界提示不随实例失效。
             return True
         finally:
             self._lock.release()
+
+    def _note_maintenance_locked(self, key, owner):
+        for pending in (self._view_activity, self._migration_activity):
+            pending[key] = owner
+            pending.move_to_end(key)
+            if len(pending) > self._max_owners:
+                pending.popitem(last=False)
+
+    def note_completed_turn(self, owner):
+        """只刷新两条维护车道，不延长实例租期，不改变后台调度优先级。"""
+        key = (owner.provider, owner.owner_kind, owner.owner_id)
+        with self._lock:
+            self._note_maintenance_locked(key, owner)
 
     def take_view_activity(self):
         with self._lock:

@@ -692,6 +692,10 @@ class GatewayHTTPServer:
         from ..user_space.admin_binding_publication import AdminBindingPublication
         from .status_publication import GatewayStatusPublisher
 
+        # 每代独占一个计数视图。提前绑定使停机时还未采样的发布器也没有迟建游标的窗口。
+        if getattr(getattr(self, "status_request_counts_view", None), "_closed", False):
+            self.status_request_counts_view = None
+        http_handlers._status_counts_view(self)
         self.status_publisher = GatewayStatusPublisher(
             lambda: collect_gateway_status(self, watch_counts=self.status_publisher.watch_refresh),
             _STATUS_COUNTS_REFRESH_SECONDS,
@@ -874,6 +878,9 @@ class GatewayHTTPServer:
         publisher = getattr(self, "status_publisher", None)
         if publisher is not None:
             publisher.stop()
+        counts_view = getattr(self, "status_request_counts_view", None)
+        if counts_view is not None:
+            counts_view.close()
         if self.server:
             self.server.shutdown()
             self.server.server_close()

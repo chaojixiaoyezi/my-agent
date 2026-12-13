@@ -59,6 +59,7 @@ _PENDING_REPAIR_HINTS: OrderedDict[Path, OrderedDict[str, None]] = OrderedDict()
 _PROBE_AFTER_LOCK = threading.Lock()
 # S4-5c：本进程定位投影发布失败（规范写入已落盘、投影没跟上）时的唤醒钩子；Gateway 读视图维护据此退出空载退避。
 _PUBLISH_FAILURE_WAKERS: tuple[Callable[[], None], ...] = ()
+_PUBLISH_FAILURE_ROOTS: tuple[deque[Path], ...] = ()
 _PUBLISH_FAILURE_WAKERS_LOCK = threading.Lock()
 # 进程内纯展示更新导致的目录戳变更链（O(1) 有界 LRU + 纪元锚点），使连续展示写后只读列表快路仍可直接核验。
 _DISPLAY_DIR_TRANSITIONS_MAX_DIRS = 4096
@@ -307,15 +308,21 @@ def _remember_projection_ddl(key: tuple[str, int, int, str] | None, version: int
 
 # LLM: 钩子只能做常数时间、不抛异常的事（如 Event.set）：它在发布失败的异常上抛前同步调用；注销函数可重复调用。
 # 函数用途: 登记一个本进程定位投影发布失败的唤醒钩子，返回注销函数。
-def register_list_publish_failure_waker(waker: Callable[[], None]) -> Callable[[], None]:
-    global _PUBLISH_FAILURE_WAKERS
+def register_list_publish_failure_waker(waker: Callable[[], None], *,
+                                        failed_roots: deque[Path] | None = None) -> Callable[[], None]:
+    global _PUBLISH_FAILURE_WAKERS, _PUBLISH_FAILURE_ROOTS
     with _PUBLISH_FAILURE_WAKERS_LOCK:
+        if failed_roots is not None:
+            if not failed_roots.maxlen:
+                raise ValueError("failure hints require a bounded deque")
+            _PUBLISH_FAILURE_ROOTS = (*_PUBLISH_FAILURE_ROOTS, failed_roots)
         _PUBLISH_FAILURE_WAKERS = (*_PUBLISH_FAILURE_WAKERS, waker)
 
     def unregister() -> None:
-        global _PUBLISH_FAILURE_WAKERS
+        global _PUBLISH_FAILURE_WAKERS, _PUBLISH_FAILURE_ROOTS
         with _PUBLISH_FAILURE_WAKERS_LOCK:
             _PUBLISH_FAILURE_WAKERS = tuple(item for item in _PUBLISH_FAILURE_WAKERS if item is not waker)
+            _PUBLISH_FAILURE_ROOTS = tuple(item for item in _PUBLISH_FAILURE_ROOTS if item is not failed_roots)
 
     return unregister
 
@@ -743,6 +750,9 @@ class SessionListIndex:
             options = {} if blocking else {"blocking": False}
             self._publish_projection(path, source_before=source_before, lock_held=lock_held, **options)
         except Exception:
+            # 失败处只传定位提示，不能同步解析、打开或刷新 owner。
+            for hints in _PUBLISH_FAILURE_ROOTS:
+                hints.append(self.root)
             for waker in _PUBLISH_FAILURE_WAKERS:
                 waker()
             raise

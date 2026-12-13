@@ -81,7 +81,11 @@ from ..user_space import (
 )
 from ..user_space import owner_epoch as worker_owner_epoch
 from ..user_space.owner_epoch import request_epoch_scope, require_current
-from ..user_space.owner_resolver import OwnerIdentity, owner_identity_from_config
+from ..user_space.owner_resolver import (
+    OwnerIdentity,
+    owner_identity_from_config,
+    owner_identity_from_owner_id,
+)
 from ..user_space.storage_migration import foreground_activity
 from . import (
     input_delivery_service,
@@ -1978,6 +1982,19 @@ def _record_active_owner(agent, owner) -> None:
         pass
 
 
+def _note_completed_owner_turn(agent, request_agent):
+    """从已绑定实例取规范身份，不重读请求、不物化 owner、不延长租期。"""
+    registry = getattr(agent, "_active_owner_registry", None)
+    if registry is None:
+        return
+    try:
+        home = request_agent.home_paths
+        owner_id = home.owner_id or home.owner_home_dir.relative_to(home.owners_dir).as_posix()
+        registry.note_completed_turn(owner_identity_from_owner_id(owner_id))
+    except Exception:  # noqa: BLE001 维护提示不能改写业务提交或遮住原异常。
+        pass
+
+
 def _owner_from_request(agent, request_payload: dict):
     """从结构化通道身份构造 per-user 或 per-group owner；匿名/缺字段返回 None。
 
@@ -2414,9 +2431,14 @@ def _process_claimed_slice(agent, paths, processing_path, worker_id, claim, park
         )
         with (request_epoch_scope(*epoch_binding) if epoch_binding is not None else nullcontext()):
             expected = (expected_attempt_id, expected_lease_epoch)
-            if park:
-                return (yield from _execute_claimed_gateway_request_steps(context, paths, timing, expected))
-            return _execute_claimed_gateway_request(context, paths, timing, expected)
+            try:
+                if park:
+                    return (yield from _execute_claimed_gateway_request_steps(context, paths, timing, expected))
+                return _execute_claimed_gateway_request(context, paths, timing, expected)
+            finally:
+                # 停泊时不提前通知；退出执行和前台作用域后才补发，受管请求仍沿原受管路径。
+                if MANAGED_BUSINESS_INGRESS_KEY not in request_payload:
+                    _note_completed_owner_turn(agent, request_agent)
 
 
 def _close_unreadable_claim(paths, claim, *, actor_target=None):

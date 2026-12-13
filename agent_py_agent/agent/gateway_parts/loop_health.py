@@ -28,7 +28,7 @@ BACKGROUND_MAIN_STALL_TIMEOUT_SECONDS = 120.0
 #   不改线程alive或退出态，空闲旧时间与worker执行时长不是卡死证据。
 # 函数用途: 识别在途tick超时或已有pending却长时间没有tick进展。
 def evaluate_dispatcher_stall(snapshot: dict[str, object], *, now: float | None = None,
-        stall_timeout_s: float = DISPATCHER_STALL_TIMEOUT_SECONDS, pending_count: int = 0) -> dict[str, object]:
+        stall_timeout_s: float = DISPATCHER_STALL_TIMEOUT_SECONDS, pending_count: int | None = 0) -> dict[str, object]:
     monotonic = now is None and "dispatch_tick_inflight" in snapshot
     if now is None:
         now = time.monotonic() if monotonic else time.time()
@@ -56,7 +56,7 @@ def evaluate_dispatcher_stall(snapshot: dict[str, object], *, now: float | None 
             reason, age = "page_read_wedged", now - read_started
         elif claim_started > 0 and now - claim_started >= stall_timeout_s:
             reason, age = "claim_wedged", now - claim_started
-        elif pending_count > 0:
+        elif pending_count is not None and pending_count > 0:
             # 有真实扫描时只认上次扫描：重投的读页反复慢失败也不能续期。从未扫描时才用当前页固定的提交时刻。
             baseline = scan_monotonic if use_scan else submitted or max(started, finished)
             if now - baseline >= stall_timeout_s:

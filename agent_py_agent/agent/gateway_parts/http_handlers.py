@@ -433,6 +433,9 @@ class _StatusRequestCounts(ReadView):
         self.paths = paths
         self._totals = {}
         self._cursor = None
+        self._closed = False
+        self._restarted = False
+        self._last_complete = None
         self._audit_at = 0.0
 
     def stamp(self):
@@ -446,61 +449,107 @@ class _StatusRequestCounts(ReadView):
                 marks.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
         return tuple(marks)
 
-    def _discard_cursor(self):
-        if self._cursor is not None:
-            self._cursor[2].close()
-            self._cursor = None
+    def close(self):
+        # 迭代器只归工位或停泊槽之一；关闭绝不与 next() 争用同一个描述符。
+        with self._lock:
+            self._closed = True
+            cursor, self._cursor = self._cursor, None
+        if cursor is not None:
+            cursor[2].close()
+
+    def _continue_build_locked(self, entry):
+        return not self._closed and self._cursor is not None
+
+    def _stale(self, entry, snapshot):
+        return not self._closed and (self._cursor is not None or super()._stale(entry, snapshot))
+
+    def _incomplete(self, coverage):
+        if self._last_complete is None:
+            # 跨重启的只读种子也不能被空前缀清掉；只沿用完整的两个非负计数。
+            previous = self.peek_published(str(self.paths.root))
+            if previous is not None and previous.coverage == "complete":
+                data = previous.data
+                if isinstance(data, dict) and all(type(data.get(k)) is int and data[k] >= 0
+                                                  for k in ("pending", "processing")):
+                    self._last_complete = {k: data[k] for k in ("pending", "processing")}
+        return dict(self._last_complete or {}), coverage
 
     def build(self):
+        if self._closed:
+            return self._incomplete("unavailable")
         before = self.stamp()
-        if None in before:
-            self._discard_cursor()
+        with self._lock:
+            if self._closed:
+                return self._incomplete("unavailable")
+            cursor, self._cursor = self._cursor, None
+        try:
+            return self._page(cursor, before)
+        except Exception:
             self._totals.clear()
-            return {}, "unavailable"
+            raise
+
+    def _page(self, cursor, before):
+        if None in before:
+            if cursor is not None:
+                cursor[2].close()
+            self._totals.clear()
+            return self._incomplete("unavailable")
         marks = dict(zip((self.paths.inbox, self.paths.processing), before, strict=True))
-        if self._cursor is not None:
-            path, stamp = self._cursor[0]
-            if marks[path] != stamp:
-                self._discard_cursor()
+        if cursor is None:
+            self._restarted = False
+        elif before != cursor[3]:
+            cursor[2].close()
+            cursor = None
+            # 每串续片允许一次即时重启。再次失效交回普通节拍，避免持续写入时热转。
+            if self._restarted:
+                return self._incomplete("partial")
+            self._restarted = True
         now = time.monotonic()
-        if self._cursor is None and now >= self._audit_at:
+        if cursor is None and now >= self._audit_at:
             self._totals.clear()
             self._audit_at = now + 60.0
         remaining = self.entry_budget
 
         def count_directory(folder):
-            nonlocal remaining
+            nonlocal remaining, cursor
             key = (folder, marks[folder])
             previous = self._totals.get(folder)
             if previous is not None and previous[0] == key:
                 return previous[1]
-            if self._cursor is not None and self._cursor[0] != key:
-                self._discard_cursor()
-            if self._cursor is None:
-                self._cursor = (key, 0, os.scandir(folder))
-            _, count, entries = self._cursor
+            if cursor is not None and cursor[0] != key:
+                cursor[2].close()
+                cursor = None
+            if cursor is None:
+                cursor = (key, 0, os.scandir(folder), before)
+            _, count, entries, _ = cursor
             while remaining > 0:
+                if self._closed:
+                    raise _CountPagePending
                 item = next(entries, None)
                 if item is None:
-                    self._discard_cursor()
+                    entries.close()
+                    cursor = None
                     self._totals[folder] = (key, count)
                     return count
                 remaining -= 1
                 if item.name.endswith(".json") and item.is_file():
                     count += 1
-            self._cursor = (key, count, entries)
+            cursor = (key, count, entries, before)
             raise _CountPagePending
 
         try:
             counts = gateway_request_counts(self.paths, require_readable=True, count_directory=count_directory)
         except _CountPagePending:
-            return {}, "partial"
-        except Exception:
-            self._discard_cursor()
-            self._totals.clear()
-            raise
+            with self._lock:
+                if not self._closed:
+                    self._cursor, cursor = cursor, None
+            return self._incomplete("unavailable" if self._closed else "partial")
+        finally:
+            if cursor is not None:
+                cursor[2].close()
         if self.stamp() != before:
-            return {}, "partial"
+            return self._incomplete("partial")
+        self._last_complete = dict(counts)
         return counts, "complete"
 
 
@@ -645,7 +694,7 @@ def collect_gateway_status(server, *, watch_counts=None) -> dict:
     response["oldest_in_flight_model_call_age_seconds"] = round(oldest_in_flight_age, 3)
     # 派发线程存活与最近一次 tick 直接读进程内账本（不经磁盘）：有 pending 却没人派发时一眼能看出派发已死或卡住。
     health_snapshot = loop_health.snapshot()
-    response.update(evaluate_dispatcher_stall(health_snapshot, pending_count=counts.get("pending", 0)))
+    response.update(evaluate_dispatcher_stall(health_snapshot, pending_count=counts.get("pending")))
     # 后台主循环进展年龄与卡死投影（60-TUI 实测后台主循环冻结 41 分钟而 /status 看不出）。
     response.update(evaluate_background_main_stall(health_snapshot))
     # 用量账两项进程内诊断计数同样直接读内存：没绑记账范围的探测次数、用量账里读到的未知用途键。
