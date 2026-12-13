@@ -12,7 +12,12 @@ from agent_py_agent.agent.conversation import task_resources as resources
 from agent_py_agent.agent.io import readonly_sqlite
 from agent_py_agent.agent.runtime_db import schema
 from agent_py_agent.agent.scheduler.service import SchedulerRunClaim
-from agent_py_agent.tests.test_scheduled_claim_convergence import _cancelled, _claim, _closed, _sweep
+from agent_py_agent.tests.test_scheduled_claim_convergence import (
+    _cancelled,
+    _claim,
+    _closed,
+    _sweep,
+)
 from agent_py_agent.tests.test_scheduled_claim_convergence import case as case
 from agent_py_agent.tests.test_scheduled_dispatch_recovery import _change
 from agent_py_agent.tests.test_scheduled_dispatch_recovery import round_case as round_case

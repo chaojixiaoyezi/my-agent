@@ -488,7 +488,10 @@ def _probe_exit(service, run, link, *, now, periodic):
     """同代自动复核只记节流时间，不缓存退出结论。缺证据允许下一拍再试一次。"""
     if not periodic:
         return dispatch_execution_exited(service, run)
-    from ..scheduler.active_run_closeout import _STALE_CHECK_INTERVAL_SECONDS, _THROTTLE_TRACK_LIMIT_COUNT
+    from ..scheduler.active_run_closeout import (
+        _STALE_CHECK_INTERVAL_SECONDS,
+        _THROTTLE_TRACK_LIMIT_COUNT,
+    )
 
     checks = service._dispatch_checks
     key = run["run_id"]
