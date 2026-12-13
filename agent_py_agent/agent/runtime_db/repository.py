@@ -91,7 +91,7 @@ from ..owner_activity_index import note_orphan_change
 from ..scheduler.repository import (
     _process_state as _proc_state,
 )
-from .current_obligations import has_orphan_obligations
+from .current_obligations import _RUN_OPEN, ChildBinding, has_orphan_obligations, quiet_child_status
 from .delivery_operations import RuntimeDeliveryMixin, conn_row_to_event
 from .executor_liveness import executor_exit_reason
 from .host_commands import (
@@ -3206,6 +3206,20 @@ class RuntimeRepository(
         with self._runtime_connection() as conn:
             return has_orphan_obligations(conn)
 
+    def unfinished_child_page(self, *, after: str, limit: int):
+        """按当前义务索引续读，不在每页重复跳过全部根或历史。"""
+        with self._runtime_connection() as conn:
+            rows = conn.execute(
+                "SELECT run_id,parent_agent_run_id FROM agent_runs INDEXED BY idx_agent_runs_current_run "
+                f"WHERE {_RUN_OPEN} AND run_id>? ORDER BY run_id LIMIT ?", (after, limit + 1),
+            ).fetchall()
+        return ([row[0] for row in rows[:limit] if row[1]], rows[limit - 1][0] if len(rows) > limit else "")
+
+    def quiet_child_status(self, binding: ChildBinding):
+        with self._runtime_connection() as conn:
+            conn.execute("BEGIN")
+            return quiet_child_status(conn, binding)
+
     def open_subagent_attempt_run_ids(self, *, limit: int | None = None) -> tuple[frozenset[str], bool]:
         """只从非终态运行/尝试部分索引点查仍未结清的 run_id；不扫描已终态历史行。"""
         sql = (
@@ -3691,6 +3705,7 @@ class RuntimeRepository(
         expected_attempt_status: str = "",
         require_no_tool_operations: bool = False,
         runner_receipt: _RunnerCloseoutReceipt | None = None,
+        quiet_child: ChildBinding | None = None,
     ) -> dict[str, Any]:
         """run 级终态收口（单事务 CAS，幂等，以第一次为准）。
 
@@ -3743,6 +3758,11 @@ class RuntimeRepository(
                 exit_metadata = snapshot["metadata_json"]
         with self.transaction() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if quiet_child is not None:
+                # 创建门外看到的空闲只是候选；同一写事务内才能排除换代和刚发布的唤醒。
+                if (quiet_child.agent_run_id != agent_run_id or quiet_child.attempt_id != attempt_id
+                        or quiet_child_status(conn, quiet_child) not in RUN_STATUS_LEGACY_CREATED):
+                    return {"settled": False, "reason": "child_no_longer_quiescent"}
             row = conn.execute(
                 "SELECT task_run_id, current_attempt_id, status AS run_status "
                 "FROM agent_runs WHERE agent_run_id = ?",

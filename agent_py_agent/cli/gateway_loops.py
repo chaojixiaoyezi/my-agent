@@ -8075,18 +8075,27 @@ class _GatewayOrphanReconciler:
             orphan_supervision_idle,
         )
 
+        # 冷启动可能仅剩过期的 owner 投影，早退前也要核对；这里只发一片，不在 tick 上扩扫。
+        try:
+            lifecycle = getattr(getattr(agent, "subagents", None), "lifecycle", None)
+            advance = getattr(lifecycle, "advance_stale_eligibility", None)
+            more = bool(advance and advance(agent, deadline=time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS))
+        except Exception as exc:
+            # 该页不完整时仍执行原有监督（含索引恢复），不把异常解释为空闲。
+            more = True
+            _print_gateway_loop_error("gateway_orphan_reconcile.stale_eligibility", label, exc)
         # 启动时硬登记也可能仅是一次历史交互。确认无债就不进工作区巡检锁。
         if probe:
             try:
                 if orphan_supervision_idle(agent):
-                    return {"owner": label, "orphan_idle": True}
+                    return {"owner": label, "orphan_idle": not more}
             except Exception:
                 pass  # 探测无法证明空闲，仍走现有完整监督和错误处理。
         report = self._sweep(agent, label)
         if not isinstance(report, dict):
             return report
         try:
-            report["orphan_idle"] = orphan_supervision_idle(agent, report)
+            report["orphan_idle"] = not more and orphan_supervision_idle(agent, report)
             home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
             if home and label != "base" and not report["orphan_idle"]:
                 quiet = getattr(getattr(agent, "config", None), "lease_stale_without_heartbeat_seconds", None)

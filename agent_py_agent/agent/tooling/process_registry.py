@@ -1624,6 +1624,26 @@ _DEFAULT_PROCESS_PARENT_MAP = _process_parent_map
 _DEFAULT_PROCESS_GROUP_MAP = _process_group_map
 
 
+def observed_process_identity_gone(pid: int, birth_token: str) -> bool:
+    """停止迟证只认本平台确切的出生身份。未知格式不能因与当前文本不同而误报退出。"""
+    if type(pid) is not int or pid <= 0 or not isinstance(birth_token, str):
+        return False
+    if sys.platform == "darwin":
+        if birth_token.startswith("host:") and "#kb=" in birth_token:
+            birth_token = "kernel:" + birth_token.rpartition("#kb=")[2]
+        if not birth_token.startswith("kernel:"):
+            return False
+        seconds, _, micros = birth_token[7:].partition(":")
+        if not seconds.isdecimal() or not micros.isdecimal() or len(micros) != 6:
+            return False
+    elif sys.platform == "linux":
+        if not birth_token.startswith("proc:") or not birth_token[5:].isdecimal():
+            return False
+    elif not (_IS_WINDOWS and birth_token.startswith("host:") and birth_token[5:].isdecimal()):
+        return False
+    return _process_instance_terminated(pid, birth_token)
+
+
 # LLM: 只认消失/僵尸/明确复用；旧本地化指纹须同PID原生locale复核，任何观察错误均不等于死亡，不调用waitpid。
 # 函数用途: 只读核对原进程实例确已终止，避免升级后的日期语言差异或拒读伪造完成回执。
 def _process_instance_terminated(pid: int, birth_token: str) -> bool:

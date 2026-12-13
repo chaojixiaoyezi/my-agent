@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2056,
+  "count": 2058,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -12730,6 +12730,22 @@
       "unit": "个",
       "category": "上限预算",
       "description": "QA 调度扫描最多遍历的节点数；防止超大任务树拖慢调度。"
+    },
+    {
+      "name": "_STALE_ELIGIBILITY_PAGE_LIMIT_COUNT",
+      "file": "agent_py_agent/agent/subagents/services/lifecycle_runner_attempts.py",
+      "value": 16,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "每轮同一 owner 结清候选条数上限。"
+    },
+    {
+      "name": "_STALE_PROJECTION_REFRESH_SECONDS",
+      "file": "agent_py_agent/agent/subagents/services/lifecycle_runner_attempts.py",
+      "value": 7200,
+      "unit": "秒",
+      "category": "其它",
+      "description": "兼容旧投影的目录兜底最短间隔（秒），日常只看当前索引。"
     },
     {
       "name": "_LOCK_LEDGER_MAX_ENTRY_COUNT",

@@ -437,7 +437,7 @@ def _retire_control_receipt(paths, directory, directory_info, name, *, cutoff, d
         if receipt.operation_id != operation_id:
             return version
         needs_stop_recovery = (receipt.command_kind == "stop" and receipt.stop_manifest is not None
-                               and _stop_needs_drive(receipt))
+                               and (_stop_needs_drive(receipt) or _pending_process_proof(receipt)))
         if needs_stop_recovery:
             from .stop_convergence import restore_stop_obligation
 
@@ -456,7 +456,7 @@ def _retire_control_receipt(paths, directory, directory_info, name, *, cutoff, d
 
             manifest = receipt.stop_manifest
             if (manifest.get("pending_authority_close") or _pending_first_delivery_open(manifest) or stop_ptys_await_proof(manifest)
-                    or time.time() < _late_stop_proof_deadline(manifest)):
+                    or _pending_process_proof(receipt) or time.time() < _late_stop_proof_deadline(manifest)):
                 result["kept_referenced"] += 1
                 return
         if receipt.updated_at >= cutoff:
@@ -1260,7 +1260,7 @@ def _first_stop_wait_seconds(limit: float, *, reserve_response_margin: bool = Tr
 #   已停目标按耐久证据计入，过期仍须向能核实的原代补送首次取消。已送达的目标只核验退出。
 #   physical_exit_unconfirmed 只复核证明，全部成立才升级；旧回执没有清单时只核验已知的精确回合并收为未确认。
 # 函数用途: 推进一条进行中的 stop 回执，返回推进后的回执。
-def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
+def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False, recorded_exit=False):
     from .stop_convergence import (
         STOP_CONVERGENCE_DEADLINE_SECONDS,
         StopRequestLockBusy,
@@ -1364,7 +1364,7 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
                 _stop_receipt_write(paths, receipt)
             return receipt
         return _converge_stop_locked(agent, paths, receipt, receipt.result, wait_seconds=0.0,
-                                     first=False, observed=convergence, automatic=automatic)
+                                     first=False, observed=convergence, automatic=automatic, recorded_exit=recorded_exit)
     first = receipt.state == "executing"
     result = dict(receipt.result)
     if first_delivery_due:
@@ -1475,6 +1475,21 @@ def _late_stop_proof_deadline(manifest) -> float:
     return 0.0
 
 
+def _pending_process_proof(receipt):
+    """仅有原代物证缺口的准确停止可另行核销，不延长普通回复或首送窗口。"""
+    if receipt is None or receipt.state != "physical_exit_unconfirmed":
+        return ()
+    manifest = receipt.stop_manifest or {}
+    if not manifest or not _has_late_stop_witnesses(manifest) or not _late_stop_proof_deadline(manifest):
+        return ()
+    from .stop_convergence import pending_identity_targets
+
+    convergence = (receipt.result.get("details") or {}).get("convergence") or {}
+    if convergence.get("identity_observation_closed"):
+        return ()
+    return pending_identity_targets(manifest, convergence)
+
+
 def _stop_needs_drive(receipt) -> bool:
     if receipt.state == "physical_exit_unconfirmed" and _legacy_stop_cannot_redrive(receipt):
         return False
@@ -1518,7 +1533,8 @@ def _redriven_stop_result(receipt, outcome, acted, manifest):
 #   回执没有实质变化时不重写；离开 executing 的那一次写入才发命令完成事件，非进行中状态即结清停止义务。
 #   这段等待只为省调用方一次 GET：本 HTTP 车道有其它请求排队时立即让出 worker，回执按进行中交后台车道收敛。
 # 函数用途: 按退出证明把 stop 回执收为 completed、stop_convergence_pending 或 physical_exit_unconfirmed。
-def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first, observed=None, automatic=False):
+def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first, observed=None,
+                          automatic=False, recorded_exit=False):
     from .stop_convergence import (
         STOP_CONVERGENCE_DEADLINE_SECONDS,
         STOP_CONVERGENCE_POLL_SECONDS,
@@ -1553,7 +1569,7 @@ def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first,
     now = time.time()
     promoted = (receipt.state == "physical_exit_unconfirmed" and state == "completed"
                 and now >= _stop_deadline_origin(manifest) + STOP_CONVERGENCE_DEADLINE_SECONDS)
-    if promoted and automatic and now >= _late_stop_proof_deadline(manifest):
+    if promoted and automatic and not recorded_exit and now >= _late_stop_proof_deadline(manifest):
         return receipt
     promoted = promoted and _has_late_stop_witnesses(manifest)
     result = _stop_convergence_result(manifest, result, convergence, state)
@@ -1896,7 +1912,7 @@ def _advance_stop_obligation(agent, paths, operation_id) -> bool | float:
         if receipt is None or receipt.command_kind != "stop" or receipt.stop_manifest is None:
             return False
         # 已登记的义务到期后还要结清一次耐久的首送标志。GET 和保留扫描不会重新登记它。
-        return (_stop_needs_drive(receipt) or receipt.state == "physical_exit_unconfirmed"
+        return (_stop_needs_drive(receipt) or _pending_process_proof(receipt) or receipt.state == "physical_exit_unconfirmed"
                 and (receipt.stop_manifest.get("pending_first_delivery") or receipt.stop_manifest.get("pending_queue_coverage")
                      or receipt.stop_manifest.get("pending_input_cleanup")))
 
@@ -1907,9 +1923,12 @@ def _advance_stop_obligation(agent, paths, operation_id) -> bool | float:
     if not due(observed):
         return True
 
-    from .stop_convergence import checkpoint_frozen_runner_exits
+    from .stop_convergence import checkpoint_frozen_runner_exits, checkpoint_stopped_identities
 
-    checkpoint_frozen_runner_exits(agent, _receipt_scope(observed), observed.stop_manifest)
+    scope = _receipt_scope(observed)
+    checkpoint_frozen_runner_exits(agent, scope, observed.stop_manifest)
+    targets = _pending_process_proof(observed)
+    physical = checkpoint_stopped_identities(agent, paths, scope, observed, targets) if targets else None
     with try_gateway_control_operation_transition(paths, operation_id) as acquired:
         if not acquired:
             return False
@@ -1920,7 +1939,23 @@ def _advance_stop_obligation(agent, paths, operation_id) -> bool | float:
 
         mark_stop_obligation_state(paths, operation_id, _late_stop_proof_deadline(receipt.stop_manifest)
                                    if receipt.state == "physical_exit_unconfirmed" else 0.0, manifest=receipt.stop_manifest)
-        updated = _continue_stop_operation_locked(agent, paths, receipt, automatic=True)
+        if physical is not None and receipt != observed:
+            return False
+        expired = not _stop_needs_drive(receipt)
+        if expired and physical == "original":
+            # 普通执行者自行退场仍受原晚窗约束。标记已看过全部原代，防止保留扫描反复补挂。
+            details = receipt.result["details"]
+            proof = {**details["convergence"], "identity_observation_closed": True}
+            result = {**receipt.result, "details": {**details, "convergence": proof}}
+            _stop_receipt_write(paths, replace(receipt, result=result))
+            return True
+        if expired and physical == "unknown":
+            return math.inf  # 仅等原进程的物证，沿用 quiet 车道封顶退避。
+        # 只有核实过原代退出的回执才携带迟证；普通复查沿用原车道的调用合同。
+        if physical == "observed":
+            updated = _continue_stop_operation_locked(agent, paths, receipt, automatic=True, recorded_exit=True)
+        else:
+            updated = _continue_stop_operation_locked(agent, paths, receipt, automatic=True)
         if updated.state == "physical_exit_unconfirmed":
             mark_stop_obligation_state(paths, operation_id, _late_stop_proof_deadline(updated.stop_manifest),
                                        manifest=updated.stop_manifest)
@@ -1929,7 +1964,7 @@ def _advance_stop_obligation(agent, paths, operation_id) -> bool | float:
             code = updated.stop_manifest["fence_errors"]["database_publish"]
             raise TimeoutError(f"database fence remains pending: {code}")
         if not _stop_needs_drive(updated):
-            return True
+            return math.inf if _pending_process_proof(updated) else True
         if updated == receipt and _stop_awaits_proofs_only(updated.stop_manifest):
             return _stop_quiet_until(updated.stop_manifest)
         return False

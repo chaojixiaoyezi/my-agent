@@ -14,6 +14,7 @@ from .process_registry import (
     _process_instance_terminated,
     _same_process,
     capture_process_birth_token,
+    observed_process_identity_gone,
     serialize_cleanup_receipt,
     terminate_process_tree,
 )
@@ -214,41 +215,64 @@ def _lock_wait_budget(seconds: float | None):
     return process_completion_deadline(time.monotonic() + seconds) if seconds is not None else nullcontext()
 
 
+def _observable_stop(record):
+    """只观察已经撤权的原代。没有确切出生身份、还有裸 PID 或树覆盖不全时绝不升级。"""
+    if (record.get("stop_requested") is not True or not record.get("pid")
+            or (record.get("child_launch_started") and not record.get("child_pid"))):
+        return False
+    prior = _extract_prior_obligations(record, include_top_level=True, include_top_level_bare=True)
+    if prior.tree_incomplete or prior.bare_unresolved_pids or len(prior.unresolved_instances) > 64:
+        return False
+    targets = [(record[key], record[token]) for key, token in
+               (("pid", "pid_birth_token"), ("child_pid", "child_pid_birth_token")) if record[key]]
+    targets.extend((item["pid"], item["birth_token"]) for item in prior.unresolved_instances)
+    return all(observed_process_identity_gone(pid, token) for pid, token in targets)
+
+
 def stop_process_session(
     store: ProcessSessionStore,
     selected: dict[str, object],
     *,
     host_process: subprocess.Popen | None = None,
     lock_wait_seconds: float | None = None,
+    observe_only: bool = False,
 ) -> ProcessSessionCleanup:
     if selected.get("schema") not in MANAGED_PROCESS_SESSION_SCHEMAS:
         raise ValueError("managed session cleanup requires versioned authority")
     frozen, receipts, committed = selected, (), False
     try:
-        with _lock_wait_budget(lock_wait_seconds), store.transaction() as transaction:
-            current = transaction.load(str(selected["session_id"]))
-            if current is None:
-                return ProcessSessionCleanup(selected, False, authority_missing=True)
-            merge_process_record(selected, current)
-            frozen = transaction.write({**current, "stop_requested": True})
-            committed = True
-        _await_original_host_cleanup(store, frozen, lock_wait_seconds=lock_wait_seconds)
-        leaders_live_at_start = _count_live_leaders(frozen)
-        _frozen_receipt_targets.entry = None
-        try:
-            receipts = _terminate_frozen_instances(frozen, host_process)
-            target_entry = getattr(_frozen_receipt_targets, "entry", None)
-        finally:
+        if observe_only:
+            # 晚证只核销，不重新交付停止、不交给进程树终止入口。
+            if not _observable_stop(selected):
+                return ProcessSessionCleanup(selected, False)
+            leaders_live_at_start, receipt_targets = 0, None
+        else:
+            with _lock_wait_budget(lock_wait_seconds), store.transaction() as transaction:
+                current = transaction.load(str(selected["session_id"]))
+                if current is None:
+                    return ProcessSessionCleanup(selected, False, authority_missing=True)
+                merge_process_record(selected, current)
+                frozen = transaction.write({**current, "stop_requested": True})
+                committed = True
+            _await_original_host_cleanup(store, frozen, lock_wait_seconds=lock_wait_seconds)
+            leaders_live_at_start = _count_live_leaders(frozen)
             _frozen_receipt_targets.entry = None
-        receipt_targets = (
-            target_entry[1]
-            if isinstance(target_entry, tuple) and len(target_entry) == 2 and target_entry[0] is receipts
-            else None
-        )
+            try:
+                receipts = _terminate_frozen_instances(frozen, host_process)
+                target_entry = getattr(_frozen_receipt_targets, "entry", None)
+            finally:
+                _frozen_receipt_targets.entry = None
+            receipt_targets = (
+                target_entry[1]
+                if isinstance(target_entry, tuple) and len(target_entry) == 2 and target_entry[0] is receipts
+                else None
+            )
         with _lock_wait_budget(lock_wait_seconds), store.transaction() as transaction:
             current = transaction.load(str(frozen["session_id"]))
             if current is None:
                 return ProcessSessionCleanup(frozen, False, receipts)
+            if observe_only and current != frozen:
+                return ProcessSessionCleanup(current, False)
             merge_process_record(frozen, current)
             known_terminal = current["status"] in PROCESS_TERMINAL_STATUSES
             child_known = bool(current["child_pid"]) or not current["child_launch_started"]
