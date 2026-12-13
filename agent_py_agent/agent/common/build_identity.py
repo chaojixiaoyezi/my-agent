@@ -8,11 +8,11 @@ import importlib.metadata
 import json
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 
 from ... import __version__
+from .process_spawn import spawn_run
 
 _MODULE_ORIGIN = Path(__file__).resolve()
 _RUNTIME_PREFIX = Path(sys.prefix).resolve()
@@ -88,7 +88,7 @@ def get_build_identity() -> dict[str, str]:
             # 精确模块仓根必须自带.git；合法linked-worktree的gitfile仍由Git解析，不向祖先发现仓库。
             git_env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
             git_env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
-            proc = subprocess.run(
+            proc = spawn_run(
                 ["git", "--no-optional-locks", f"--git-dir={git_dir}", f"--work-tree={repo_root}",
                  "rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}"],
                 cwd=str(repo_root),

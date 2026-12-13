@@ -6,6 +6,7 @@ import io
 import shutil
 import subprocess
 
+from ..common.process_spawn import spawn_run
 from .screen_observation import ObservationError, TextRegion
 from .screen_region_digest import PixelBuffer
 
@@ -22,7 +23,7 @@ def _run_tesseract(
 ) -> str:
     # 用 stdin/stdout 传输截图与结果，避免在本机保存窗口像素。
     try:
-        result = subprocess.run(
+        result = spawn_run(
             command,
             input=image,
             stdin=subprocess.DEVNULL if image is None else None,

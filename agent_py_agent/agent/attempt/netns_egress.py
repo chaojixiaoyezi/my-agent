@@ -34,6 +34,7 @@ from pathlib import Path
 
 from ..common.json_io import write_private_text_file_atomic_unlocked
 from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath, split_existing_anchor
+from ..common.process_spawn import spawn_run
 from ..contracts.gates.network_safety import (
     DEFAULT_PROTECTED_GATEWAY_PORT,
     PERMANENT_BLOCKED_NETWORKS,
@@ -160,7 +161,7 @@ def _has_cap_net_admin(cap_eff_hex: str | None) -> bool:
 
 def _default_runner(argv: list[str], *, input_text: str | None = None,
                     timeout: float = 5.0) -> subprocess.CompletedProcess:
-    return subprocess.run(
+    return spawn_run(
         argv,
         input=input_text,
         text=True,
@@ -359,7 +360,7 @@ def _default_host_addrs_probe(ip_path: str = "", timeout: float = 5.0) -> str:
     if not resolved_ip:
         return ""
     try:
-        proc = subprocess.run([resolved_ip, "-o", "addr", "show"], text=True, capture_output=True, timeout=timeout, check=False)
+        proc = spawn_run([resolved_ip, "-o", "addr", "show"], text=True, capture_output=True, timeout=timeout, check=False)
         return proc.stdout if proc.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
         return ""

@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from ..common.log_redaction import redact_sensitive_output_text
+from ..common.process_spawn import spawn_popen
 from ..common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
 from .background_process_launch import BackgroundLaunchError, _StartupAuthorityTimeout
 from .mcp_declarations import MCPPublication, parse_tool_approvals, parse_tool_observations
@@ -907,7 +908,7 @@ class MCPStdioClient:
                 env = build_safe_env(self.config.env, host_credential_env_names=self.config.host_credential_env_names)
                 self._apply_host_owner_identity(env)
                 lease = self._issue_host_identity(env)
-                process = subprocess.Popen(
+                process = spawn_popen(
                     [self.config.command, *self.config.args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, env=env, cwd=self.config.cwd or None,
                     text=True, encoding="utf-8", errors="replace", bufsize=1, start_new_session=True,

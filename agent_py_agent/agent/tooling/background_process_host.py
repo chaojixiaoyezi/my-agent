@@ -20,6 +20,7 @@ from pathlib import Path
 
 from ..common.fd_wait import fd_ready
 from ..common.json_io import read_json_object_report
+from ..common.process_spawn import spawn_popen
 from .background_process_launch import LAUNCH_SPEC_SCHEMA
 from .listen_scope import (
     LISTEN_SCOPE_VIOLATION,
@@ -187,7 +188,7 @@ def run_background_process_host(
             record = transaction.write({**record, "child_launch_started": True})
             # 留住未回收 child；短命令的出生身份必须先于任何 poll/wait 采集。
             with _child_stdio(spec, record, sanitized=secret_values is not None) as streams:
-                child = subprocess.Popen(
+                child = spawn_popen(
                     spec["command_argv"], shell=False, cwd=record["cwd"], **streams,
                     env=dict(os.environ), start_new_session=os.name != "nt",
                     creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0,

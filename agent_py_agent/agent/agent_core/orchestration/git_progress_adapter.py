@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from ...common.nofollow_fs import read_bytes_snapshot_beneath
+from ...common.process_spawn import spawn_popen
 from ...workspace_read_context import WorkspaceReadContext
 
 # LLM: 单条 git 命令的超时上限；一次观察最多三条命令，整体再受总预算约束。
@@ -338,9 +339,9 @@ def _git(repo: Path, args: list[str], deadline: float) -> dict[str, object]:
                "-c", f"core.excludesFile={os.devnull}", "-c", f"core.attributesFile={os.devnull}",
                "-c", f"core.hooksPath={os.devnull}", "-C", str(repo), *args]
     try:
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, env=_clean_env(), close_fds=True,
-                                   start_new_session=True)
+        process = spawn_popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env=_clean_env(), close_fds=True,
+                              start_new_session=True)
     except OSError:
         return {"error_code": "GIT_UNAVAILABLE", "stdout": b"", "truncated": False}
     group = process.pid

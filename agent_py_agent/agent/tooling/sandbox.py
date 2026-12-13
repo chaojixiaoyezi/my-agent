@@ -37,6 +37,7 @@ if not _IS_RESOURCE_LAUNCHER:
     from collections import OrderedDict
     from collections.abc import Sequence
 
+    from ..common.process_spawn import spawn_run
     from ..path_access_policy import (
         HOST_STATE_LOCK_SUFFIX,
         SQLITE_SIDECAR_SUFFIXES,
@@ -213,7 +214,7 @@ def _proc_mount_args() -> list[str]:
                     probe_args += ["--ro-bind", ro, ro]
             probe_args += ["--chdir", "/", "--", "/usr/bin/env", "true"]
             try:
-                probe = subprocess.run(
+                probe = spawn_run(
                     probe_args,
                     capture_output=True,
                     timeout=10,
@@ -278,8 +279,8 @@ def _probe_sandbox_helper() -> str | None:
     if not os.access(candidate, os.X_OK):
         return None
     try:
-        probe = subprocess.run([str(candidate)], capture_output=True,
-                               timeout=_SANDBOX_HELPER_PROBE_TIMEOUT_SECONDS, check=False)
+        probe = spawn_run([str(candidate)], capture_output=True,
+                          timeout=_SANDBOX_HELPER_PROBE_TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     return str(candidate) if probe.returncode == BAD_ARGV_EXIT_CODE else None
@@ -1057,7 +1058,7 @@ def require_bwrap_credential_support(bwrap_path: str | None = None, *, timeout: 
                 _bwrap_credential_probe_entries.move_to_end(stat_key)
                 return bwrap
     try:
-        completed = subprocess.run(
+        completed = spawn_run(
             [bwrap, "--help"],
             capture_output=True,
             text=True,
@@ -1130,7 +1131,7 @@ def _probe_binary(bwrap: str, *, timeout: float) -> SandboxReadiness:
                 _bwrap_binary_probe_entries.move_to_end(stat_key)
                 return recorded if recorded.bwrap_path == bwrap else replace(recorded, bwrap_path=bwrap)
     try:
-        result = subprocess.run(
+        result = spawn_run(
             [bwrap, "--version"],
             capture_output=True,
             text=True,
@@ -1211,7 +1212,7 @@ def _probe_isolation(
         command,
         SandboxSpec(owner_home=owner_home, workspace=owner_home, bwrap_path=bwrap),
     )
-    result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+    result = spawn_run(argv, capture_output=True, text=True, timeout=timeout, check=False)
     if result.returncode != 0:
         output = (result.stderr or result.stdout).strip()[-1000:]
         return _probe_failure(

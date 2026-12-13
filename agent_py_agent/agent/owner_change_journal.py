@@ -36,6 +36,7 @@ if __name__ == '__main__':
 from .common import hot_json
 from .common.direct_socket_io import makefile_rb
 from .common.fast_dataclass import fast_frozen
+from .common.process_spawn import spawn_popen, spawn_run
 
 # 单次监听器响应的字节上限；超限必须回到完整核对，不能截断后签发完整变化集。
 _QUERY_BYTES = 16 * 1024 * 1024
@@ -85,7 +86,7 @@ class OwnerChangeJournal:
             if command is None:
                 raise RuntimeError('规模 owner 快照需要 Watchman，请在 Linux worker 镜像安装 watchman')
             try:
-                subprocess.run([command, '--version'], check=True, timeout=10, capture_output=True)
+                spawn_run([command, '--version'], check=True, timeout=10, capture_output=True)
             except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 raise RuntimeError('规模 owner Watchman 启动检查失败，请检查发行版本及运行库') from exc
 
@@ -103,8 +104,8 @@ class OwnerChangeJournal:
                 '--statefile', str(self._directory / 'state'), '--logfile', str(self._directory / 'log'),
                 '--pidfile', str(self._directory / 'pid'), '--log-level=0']
         launcher = [sys.executable, str(Path(__file__).absolute()), str(os.getpid()), *args]
-        self._process = subprocess.Popen(launcher, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL)
+        self._process = spawn_popen(launcher, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if self._process.poll() is not None:

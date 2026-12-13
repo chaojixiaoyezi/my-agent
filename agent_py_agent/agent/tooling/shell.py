@@ -2741,7 +2741,10 @@ def _run_shell_command(
             try:
                 run_timeout = _run_timeout_after_admission(timeout)
                 _refuse_launch_after_host_deadline(timeout)
-                proc = subprocess.Popen(
+                popen = subprocess.Popen
+                if os.name == "posix" and popen is SpawnPopen.__base__:
+                    popen = SpawnPopen
+                proc = popen(
                     ["powershell.exe", "-NoProfile", "-Command", command],
                     cwd=str(target),
                     stdin=subprocess.DEVNULL,

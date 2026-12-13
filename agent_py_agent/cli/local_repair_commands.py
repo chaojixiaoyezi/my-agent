@@ -14,6 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ..agent.common.process_spawn import spawn_run
 from ..agent.gateway_parts import (
     gateway_paths,
     recover_gateway_processing_requests,
@@ -106,14 +107,14 @@ def _fts_target_fingerprint(source: str, python: str, target: str = "1203") -> s
     root = Path(source).expanduser().resolve(strict=True)
     executable = Path(python).expanduser().resolve(strict=True)
     git = ("git", "-C", str(root))
-    head = subprocess.run(
+    head = spawn_run(
         (*git, "rev-parse", "--verify", "HEAD"), capture_output=True, check=True, text=True,
         timeout=_FTS_TARGET_PROBE_TIMEOUT_SECONDS,
     ).stdout.strip()
     expected = _FTS_DOWNGRADE_TARGET_COMMITS[target]
     if head != expected:
         raise ValueError(f"目标 HEAD 为 {head}，{target} 要求 {expected}")
-    status = subprocess.run(
+    status = spawn_run(
         (*git, "status", "--porcelain", "--untracked-files=all", "--", "agent_py_agent"),
         capture_output=True, check=True, text=True, timeout=_FTS_TARGET_PROBE_TIMEOUT_SECONDS,
     ).stdout
@@ -126,7 +127,7 @@ def _fts_target_fingerprint(source: str, python: str, target: str = "1203") -> s
         "from agent_py_agent.agent.local_storage.schema import _local_schema_fingerprint; "
         "print(_local_schema_fingerprint(True))"
     )
-    return subprocess.run(
+    return spawn_run(
         (str(executable), "-I", "-B", "-c", program, str(root)), capture_output=True, check=True,
         text=True, timeout=_FTS_TARGET_PROBE_TIMEOUT_SECONDS,
     ).stdout.strip()

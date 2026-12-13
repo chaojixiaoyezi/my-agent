@@ -17,6 +17,7 @@ Linux 上 CPython 的 Popen 已走 vfork（不复制页表），直接调用 sub
 from __future__ import annotations
 
 import errno
+import inspect
 import os
 import signal
 import stat
@@ -315,4 +316,63 @@ class SpawnPopen(subprocess.Popen):
         raise OSError(code, os.strerror(code), executable)
 
 
-__all__ = ["SpawnPopen"]
+_STDLIB_RUN = subprocess.run
+
+
+# 函数用途: 在 POSIX 原生路径下使用 SpawnPopen，若 subprocess.Popen 已被替换则保留测试替身。
+def spawn_popen(*args, **kwargs) -> subprocess.Popen:
+    popen = subprocess.Popen
+    if os.name == "posix" and popen is SpawnPopen.__base__:
+        popen = SpawnPopen
+    return popen(*args, **kwargs)
+
+
+# 函数用途: 基于 SpawnPopen 执行与 subprocess.run 等价的同步子进程调用、超时强杀回收与退出码检查。
+def _spawn_run(
+    *popenargs,
+    input=None,
+    capture_output: bool = False,
+    timeout: float | None = None,
+    check: bool = False,
+    **kwargs,
+) -> subprocess.CompletedProcess:
+    if input is not None:
+        if kwargs.get("stdin") is not None:
+            raise ValueError("stdin and input arguments may not both be used.")
+        kwargs["stdin"] = subprocess.PIPE
+    if capture_output:
+        if kwargs.get("stdout") is not None or kwargs.get("stderr") is not None:
+            raise ValueError("stdout and stderr arguments may not be used with capture_output.")
+        kwargs["stdout"] = subprocess.PIPE
+        kwargs["stderr"] = subprocess.PIPE
+    with spawn_popen(*popenargs, **kwargs) as process:
+        try:
+            stdout, stderr = process.communicate(input, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            process.kill()
+            if os.name == "nt":
+                exc.stdout, exc.stderr = process.communicate()
+            else:
+                process.wait()
+            raise
+        except BaseException:
+            process.kill()
+            raise
+        retcode = process.poll()
+        if check and retcode:
+            raise subprocess.CalledProcessError(retcode, process.args, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(process.args, retcode, stdout, stderr)
+
+
+# 函数用途: 对外提供与 subprocess.run 同签名语义的派生入口，同时保留对 subprocess.run 打桩的原参数透传。
+def spawn_run(*popenargs, **kwargs) -> subprocess.CompletedProcess:
+    run = subprocess.run
+    if run is not _STDLIB_RUN:
+        return run(*popenargs, **kwargs)
+    return _spawn_run(*popenargs, **kwargs)
+
+
+spawn_run.__signature__ = inspect.signature(_spawn_run)
+
+
+__all__ = ["SpawnPopen", "spawn_popen", "spawn_run"]

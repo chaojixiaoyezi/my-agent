@@ -21,6 +21,7 @@ from ..common.nofollow_fs import (
     unlink_file_beneath,
     write_text_atomic_beneath,
 )
+from ..common.process_spawn import spawn_run
 from ..runtime_context import current_subagent_run_id
 from ..user_space.approval_mode import is_permission_admin
 from ..user_space.runtime_paths import runtime_paths_for_agent
@@ -185,7 +186,7 @@ def _os_service(service):
         return {**result, 'systemctl_status': 'unknown', 'observation_error': 'invalid_service_record'}
     try:
         unit = _unit_name(service.get('unit_name', DEFAULT_UNIT))
-        observed = subprocess.run(['systemctl', '--user', 'is-active', unit], capture_output=True, text=True, timeout=2, check=False)
+        observed = spawn_run(['systemctl', '--user', 'is-active', unit], capture_output=True, text=True, timeout=2, check=False)
         result.update(systemctl_status=observed.stdout.strip() or 'unknown', return_code=observed.returncode)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         result.update(systemctl_status='unknown', observation_error=type(exc).__name__)

@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from .netns_egress import NetnsEgressPlan
 
 from ..common.cancellation import raise_if_cancelled
+from ..common.process_spawn import spawn_popen, spawn_run
 from ..path_access_policy import (
     AgentsSourceProtectionError,
     _macos_all_owner_paths,
@@ -352,7 +353,7 @@ class AttemptExecutionSandbox:
                 staging=Path(probe_root) / "staging",
                 shared=try_path,
             )
-            denied = subprocess.run(
+            denied = spawn_run(
                 [
                     sandbox_exec,
                     "-p",
@@ -973,7 +974,7 @@ def _network_checked(report: SandboxReadiness, platform_name: str, spec: Attempt
         binary = spec.macos_sandbox_exec or shutil.which("sandbox-exec")
         argv = [str(binary), "-p", "(version 1)\n(allow default)\n(deny network*)", "--", *command]
     try:
-        completed = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False)
+        completed = spawn_run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=10, check=False)
     except (OSError, subprocess.SubprocessError):
         completed = None
     if completed is None or completed.returncode != 0:
@@ -1058,7 +1059,7 @@ def _run_credentialed_sandbox_process(
                     )
                     child_env["MY_AGENT_CREDENTIAL_FILE"] = str(credential_file.env_path)
                     pass_fds = tuple(dict.fromkeys((*landlock_fds, int(credential_file.read_fd))))
-                    proc = subprocess.Popen(
+                    proc = spawn_popen(
                         spawn_argv,
                         cwd=options.cwd,
                         stdin=subprocess.DEVNULL,

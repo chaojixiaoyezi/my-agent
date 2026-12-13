@@ -12,6 +12,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..common.process_spawn import spawn_popen
+
 PROTOCOL = "my-agent.feishu-cli.v1"
 # 飞书CLI标准输出最多接收的字节数，超过预算不解析为成功结果。
 MAX_BYTES = 4 * 1024 * 1024
@@ -75,9 +77,9 @@ def execute_cli_request(payload: dict, *, cancellation_token=None, timeout: floa
     with tempfile.TemporaryDirectory(prefix="my-agent-feishu-cli-") as directory:
         env = {"PATH": os.defpath, "HOME": directory, "LARKSUITE_CLI_CONFIG_DIR": directory,
                "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
-        process = subprocess.Popen([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                   stderr=subprocess.DEVNULL, env=env, cwd=directory,
-                                   start_new_session=os.name == "posix")
+        process = spawn_popen([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env=env, cwd=directory,
+                              start_new_session=os.name == "posix")
         data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
         deadline = time.monotonic() + timeout
         try:

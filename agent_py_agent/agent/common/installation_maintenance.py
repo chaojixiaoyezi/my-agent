@@ -10,6 +10,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from .process_spawn import spawn_run
+
 
 @dataclass(frozen=True)
 class InstallSource:
@@ -86,7 +88,7 @@ def apply_offline_update(package: Path) -> str:
 def _git(repo: Path, args: Sequence[str]) -> tuple[int, str]:
     """跑一条 git 子命令(args 为参数序列),返回 (returncode, stdout+stderr 文本)。git 缺失/异常 → (127, 说明)。"""
     try:
-        out = subprocess.run(
+        out = spawn_run(
             ["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=180
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -123,7 +125,7 @@ def preflight_git_update() -> tuple[Path, str]:
 def _pip_install_editable(repo: Path) -> tuple[int, str]:
     """用当前解释器的 pip 重装 editable(刷新依赖;代码本身 editable 已随 git pull 生效)。"""
     try:
-        out = subprocess.run(
+        out = spawn_run(
             [sys.executable, "-m", "pip", "install", "-e", str(repo), "--quiet"],
             capture_output=True, text=True, timeout=600,
         )

@@ -15,6 +15,7 @@ from ..attempt.sandbox import (
     system_read_roots_for_platform,
 )
 from ..common.cancellation import raise_if_cancelled
+from ..common.process_spawn import spawn_popen
 from ..tooling.process_output_capture import ProcessOutputCapture
 from ..workflows.script_runner import _cleanup_process, _interpreter_runtime, _outer_seatbelt_active
 from .access_policy import AuditGroupError
@@ -90,8 +91,8 @@ class IsolatedScriptUnit:
         with tempfile.TemporaryFile(dir=staging) as stdin:
             stdin.write(payload)
             stdin.seek(0)
-            process = subprocess.Popen(argv, cwd=workspace, env=environment, stdin=stdin,
-                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            process = spawn_popen(argv, cwd=workspace, env=environment, stdin=stdin,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
             capture = None
             try:
                 capture = ProcessOutputCapture(process, max_bytes=MAX_RESULT_BYTES)
