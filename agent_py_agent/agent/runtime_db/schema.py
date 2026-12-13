@@ -1224,16 +1224,11 @@ class RuntimeSchemaMixin:
                     timeout=timeout, require_private_directory=False,
                 ) as conn:
                     conn.row_factory = sqlite3.Row
-                    if deadline is not None:
-                        conn.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
-                    try:
-                        require_runtime_schema_generation(conn)
-                        if runtime_db_recovery_pending(self.db_path):
-                            raise RuntimeDatabaseDeferred('recovery_intent')
-                        yield conn
-                    finally:
-                        if deadline is not None:
-                            conn.set_progress_handler(None, 0)
+                    # 统一只读门安装、归因并清除本租期的进度回调；覆盖它会丢失截止证据。
+                    require_runtime_schema_generation(conn)
+                    if runtime_db_recovery_pending(self.db_path):
+                        raise RuntimeDatabaseDeferred('recovery_intent')
+                    yield conn
                 return
             with self._runtime_connection_scope(identity) as conn:
                 yield conn

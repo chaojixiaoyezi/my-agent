@@ -364,7 +364,6 @@ def _index_audit_page(index, query, *, window_only=False):
         info = index.path.stat()
         with readonly_sqlite_connection(index.path, blocking=False, deadline=deadline, stable_wal_snapshot=True) as conn:
             conn.row_factory = sqlite3.Row
-            conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 500)
             conn.execute("BEGIN")
             identity = f"{info.st_dev}:{info.st_ino}"
             legacy_generation = f"{identity}:audit-v2:" + index._meta(conn, "audit_revision", "0")

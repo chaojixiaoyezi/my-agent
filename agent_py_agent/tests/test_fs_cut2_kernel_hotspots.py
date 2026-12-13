@@ -18,6 +18,10 @@ from agent_py_agent.agent.attempt import sandbox as sandbox_module
 from agent_py_agent.agent.attempt.sandbox import AttemptSandboxSpec
 from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.agent.gateway_parts.request_ready_index import (
+    ReadyReconcileDeferral,
+    _ReadyDeadline,
+)
 from agent_py_agent.agent.io import readonly_sqlite as reader
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.io.readonly_sqlite import (
@@ -211,6 +215,19 @@ def test_recovery_read_preserves_deadline_interrupt(tmp_path, monkeypatch, refre
     assert (error.reason, error.retryable, error.operation, error.effect_outcome) == (
         "projection_read_deadline", True, "query", "started",
     )
+
+
+def test_ready_read_defers_only_typed_retryable_deadline_interrupts(tmp_path):
+    budget = _ReadyDeadline(time.monotonic() + 1)
+    cause = sqlite3.OperationalError("synthetic interrupt")
+    cause.sqlite_errorcode = sqlite3.SQLITE_INTERRUPT
+    assert budget.deferral(cause) is None
+    error = reader.projection_read_failure(cause, tmp_path / "index", "started", deadline_interrupted=True)
+    error.__cause__ = cause
+    assert budget.deferral(error) == ReadyReconcileDeferral("snapshot", "deadline", sqlite3.SQLITE_INTERRUPT)
+    error.retryable = False
+    assert budget.deferral(error) is None
+    assert budget.deferral(cause) is None
 
 
 def test_recovery_pending_releases_only_the_idle_database(tmp_path):
