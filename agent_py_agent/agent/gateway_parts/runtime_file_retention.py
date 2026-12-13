@@ -30,6 +30,7 @@ from ..common.json_io import (
 from ..common.log_redaction import redact_sensitive_value
 from ..common.nofollow_fs import (
     ManagedFileReadLimitExceeded,
+    ensure_private_dir,
     open_directory_beneath,
     open_readonly_file_beneath,
     read_bytes_beneath,
@@ -1229,6 +1230,12 @@ def consumed_input_fallback_locked(paths, receipt):
     name = receipt.request_id + ".json"
     raw = lookup_gateway_terminal_segment(paths, "input_receipts", name, deadline=gateway_cleanup_deadline())
     published = _confirmed_consumed_input(payload, raw) if raw is not None else None
+    directory = paths.root / "input_receipts"
+    if not _present(directory):
+        if published is not None:
+            return True, published
+        # 未启用打包时，第一次消费可能还没有创建回执目录。沿用受信根下的私有目录入口。
+        ensure_private_dir(directory, canonical_root=paths.root)
     hot = _snapshot(paths, _key("input_receipts", name))
     if hot is None:
         return published is not None, published

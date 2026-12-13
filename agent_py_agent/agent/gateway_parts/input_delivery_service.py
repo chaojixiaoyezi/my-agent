@@ -960,9 +960,9 @@ def _commit_consumed_input_locked(paths, receipt):
                 paths, receipt, period=policy[0], max_bytes=policy[1]):
             return
     except (OSError, ValueError, sqlite3.Error) as exc:
-        code = getattr(exc, "sqlite_errorcode", 0)
+        code = getattr(exc, "sqlite_errorcode", None)
         if (isinstance(exc, (TimeoutError, InterruptedError)) or _transient_read_failure(exc)
-                or code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+                or type(code) is int and code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
             raise
         failure = type(exc).__name__
     # 只有明确不存在已提交正文才允许使用新时间；索引忙、读取失败都由原结算链重试。
