@@ -9,9 +9,11 @@ from copy import deepcopy
 
 from .watchdog import (
     ESCALATION_COUNT,
+    PICKUP_COOLDOWN_SECONDS,
     RUN_BUDGET_CODE,
     STALL_CODE,
     STALL_DECISIONS,
+    current_pickup_notice,
     next_notice_time,
     pickup_streak,
 )
@@ -342,22 +344,63 @@ def record_pickup(job, scheduled_for, now, *, skipped=False, replacement=None, q
         if not episode:
             return job
         attention.pop('pickup_delay', None)
-        if attention.get('notices'):
-            attention['notices'] = [n for n in attention['notices']
-                                    if n['event'] != 'pickup_delay' or n['status'] != 'pending']
     else:
         previous = episode.get('count', 0)
-        # 一次停机跨过很多时点，只有一次调度观察。已持久排队的轮次则有连续等待的证据。
+        # 漏跑、排队或迟开只证明调度迟到，不足以让人修改监控。
         count = ESCALATION_COUNT if queue_stalled else min(ESCALATION_COUNT, previous + 1)
         attention['pickup_delay'] = {'generation': job.get('definition_generation', 1), 'count': count,
-                                     'replacement': replacement}
-        if previous < ESCALATION_COUNT == count:
+                                     'replacement': replacement, 'at': now, 'scheduled_for': scheduled_for}
+    return {**job, 'attention': attention}
+
+
+def record_interval_overrun(job, run, *, next_due, now, shared_delay):
+    """只数同代定期轮次实际占住下一时点的成功执行；排队、等待、手动和失败另有自己的处理。"""
+    schedule = job.get('schedule') or {}
+    if run.get('trigger') != 'due' or schedule.get('kind') != 'every' or run.get('rule_id') or job.get('rules'):
+        return job
+    generation = job.get('definition_generation', 1)
+    attention = dict(job.get('attention') or {})
+    episode = attention.get('pickup_overrun') or {}
+    if (not isinstance(episode, Mapping) or episode.get('generation') != generation
+            or type(episode.get('count')) is not int or not 0 <= episode['count'] <= ESCALATION_COUNT
+            or any(type(episode.get(key)) not in (int, float) for key in ('since', 'at', 'started_at'))):
+        episode = {}
+    started = run.get('started_at') or 0
+    late = pickup_streak(job)
+    # backlog 模式下，只有同代上一轮确实占住本次到期时点，且释放后一秒内开工，
+    # 才可把「迟开」计作连续超时；不能仅凭替换或丢弃过时点推断上一轮在运行。
+    occupied = (episode and 0 < episode['started_at'] <= run['scheduled_for'] <= episode['at']
+                and 0 <= started - episode['at'] <= 1)
+    overran = (run.get('status') == 'done' and not run.get('waiting_since')
+               and 0 < started <= next_due < now and now - started > schedule['every_seconds']
+               and (run['scheduled_for'] not in (late.get('scheduled_for'), late.get('replacement')) or occupied))
+    if not overran:
+        if not episode:
+            return job
+        attention.pop('pickup_overrun', None)
+        attention['notices'] = [n for n in attention.get('notices', ()) if n.get('event') != 'pickup_delay']
+    else:
+        previous = episode.get('count', 0)
+        count = min(ESCALATION_COUNT, previous + 1)
+        since = episode['since'] if previous else started
+        attention['pickup_overrun'] = {'generation': generation, 'count': count, 'at': now, 'started_at': started,
+                                       'since': since, 'scheduled_for': run['scheduled_for']}
+        last = attention.get('pickup_prompt_at')
+        if (previous < ESCALATION_COUNT == count and
+                (type(last) not in (int, float) or now - last >= PICKUP_COOLDOWN_SECONDS)):
+            if shared_delay(since, now):
+                # 同期多方迟到时不归因，待下一组完整的独立观测；保留本轮占道起止。
+                attention['pickup_overrun']['count'] = 0
+                return {**job, 'attention': attention}
             notices = attention.get('notices', ())
-            if not any(n['event'] == 'pickup_delay' and n['status'] == 'pending' for n in notices):
-                notice = _notice('pickup_delay', 'interval_late',
-                    f"监控「{monitor_name(job)}」连续多轮未能按时开始。系统会继续调度，错过的轮次不会逐一补跑。"
+            if not any(n['event'] == 'pickup_delay' and n['status'] in ('pending', 'held') for n in notices):
+                notice = _notice('pickup_delay', 'interval_overrun',
+                    f"监控「{monitor_name(job)}」最近 {count} 轮用时都超过了 {schedule['every_seconds']} 秒的检查间隔。"
+                    "到了下一轮的时间，上一轮还没结束。系统会继续调度。"
                     "你可以继续等待，或回复「调长间隔」或「暂停监控」。", now)
-                attention['notices'] = [*notices, notice]
+                notice['generation'] = generation
+                attention['notices'] = _bounded_notices(job, [*notices, notice], now)
+                attention['pickup_prompt_at'] = now
     return {**job, 'attention': attention}
 
 
@@ -714,6 +757,7 @@ def pending_attention_notices(job, *, now=None):
     clock = time.time() if now is None else now
     # 旧唤醒或轮次收口可能先于调度扫描，过期项留给写事务统一合并。
     return tuple(item for item in retryable_notices(job) if item.get('event') not in STALL_DECISIONS
+                 and current_pickup_notice(job, item)
                  and item.get('retry_at', 0) <= clock and not _stale_legacy_notice(item, clock))
 
 

@@ -1481,20 +1481,15 @@ def _verified_primary_route(agent, job):
 
     from ..scheduler.delivery_policy import available_delivery_targets, verified_target_thread
     from ..user_space.owner_resolver import owner_identity_from_owner_id
-    from .channels import LOCAL_AGENT_USER_ID, LOCAL_CHAT_CHANNEL
 
     home = agent.home_paths
     owner = owner_identity_from_owner_id(home.owner_id)
     if (job.get('owner') or {}).get('id') != home.owner_id:
         return None
     if owner.provider == 'local' and owner.owner_kind == 'main':
-        thread, error = agent.conversation_store.threads.resolve_report(channel=LOCAL_CHAT_CHANNEL,
-            channel_user_id=LOCAL_AGENT_USER_ID, channel_conversation_id='default')
-        if error or thread is None:
-            return None
-        row = {'channel': LOCAL_CHAT_CHANNEL, 'account_id': LOCAL_AGENT_USER_ID, 'chat_id': 'default'}
-        thread = verified_target_thread(agent, row, thread.thread_id)
-        return thread, 'internal', thread.thread_id, json.dumps(('thread', thread.thread_id))
+        thread = _local_primary_thread(agent)
+        if thread is not None:
+            return thread, 'internal', thread.thread_id, json.dumps(('thread', thread.thread_id))
     if owner.owner_kind == 'user' and owner.provider in PROACTIVE_PUSH_CHANNELS:
         rows = [row for row in available_delivery_targets(agent)
                 if row['channel'] == owner.provider and row['account_id'] == owner.owner_id]
@@ -1502,6 +1497,36 @@ def _verified_primary_route(agent, job):
             thread = verified_target_thread(agent, rows[0], rows[0]['thread_id'])
             return thread, owner.provider, owner.owner_id, json.dumps(('channel', owner.provider, owner.owner_id))
     return None
+
+
+def _local_primary_thread(agent):
+    from ..scheduler.delivery_policy import verified_target_thread
+    from .channels import LOCAL_AGENT_USER_ID, LOCAL_CHAT_CHANNEL
+
+    thread, error = agent.conversation_store.threads.resolve_report(channel=LOCAL_CHAT_CHANNEL,
+        channel_user_id=LOCAL_AGENT_USER_ID, channel_conversation_id='default')
+    if error or thread is None:
+        return None
+    row = {'channel': LOCAL_CHAT_CHANNEL, 'account_id': LOCAL_AGENT_USER_ID, 'chat_id': 'default'}
+    return verified_target_thread(agent, row, thread.thread_id)
+
+
+def deliver_pickup_pressure(agent, key):
+    """网关级提醒只进本机管理员已核实的默认会话，不接收任何监控数据、通知目标或外部地址。"""
+    from .channels import LOCAL_PRIVATE_CHANNELS
+
+    home = agent.home_paths
+    if (home.owner_provider, home.owner_kind, home.owner_id) != ('local', 'main', 'local/main'):
+        return False
+    thread = _local_primary_thread(agent)
+    if thread is None or not all(row.channel in LOCAL_PRIVATE_CHANNELS for row in thread.channel_bindings):
+        return False
+    context = DeliveryContext(channel='internal', target=thread.thread_id, thread_id=thread.thread_id,
+                              mode='proactive', idempotency_key=key)
+    text = '多位用户的监控在同一时段出现调度延迟。系统会继续调度，不会逐轮补跑。无需逐个修改监控。'
+    metadata = {'background_delivery_reason': 'gateway_pickup_delay'}
+    return deliver_thread_attention(agent.conversation_store, agent.delivery_service, thread, context, text,
+                                    metadata, exact_local=True) == 'sent'
 
 
 def _delivery_failure_routes(agent, job):

@@ -98,6 +98,7 @@ from .monitor_attention import (
     normalize_notice_policy,
     pause_for_missing_model,
     pause_for_retired_space,
+    record_interval_overrun,
     record_model_choice,
     record_pickup,
     retired_space_monitor,
@@ -1973,6 +1974,8 @@ class _SchedulerRunOperations:
                 "updated_at": current,
             }
             self._write_store_unlocked(store, admission)
+            if not run.get("started_at") and run.get("trigger") == "due" and not run.get("rule_id"):
+                self._publish_pickup_lag(store, run, current)
 
     # LLM: Heartbeat is a CAS on claim identity and monotonic epoch; a late old owner cannot extend a replacement.
     # 函数用途: 仅为当前 claim epoch 续租，旧 runner 的迟到心跳返回 False。
@@ -2156,6 +2159,9 @@ class _SchedulerRunOperations:
             if (terminal.get('error_code') == 'SCHEDULER_QUEUE_EXPIRED' and terminal.get('trigger') == 'due'
                     and not terminal.get('started_at') and run_matches_definition(updated, terminal)):
                 updated = record_pickup(updated, terminal['scheduled_for'], now, skipped=True)
+            if job.get("rules") is None and run_matches_definition(updated, terminal):
+                updated = record_interval_overrun(updated, terminal, next_due=job.get('next_run_at') or 0,
+                                                   now=now, shared_delay=self._shared_pickup_delay)
             automatic_stop = (terminal.get('cancel_initiated_by') == 'system' and
                               (terminal.get('cancel_cleanup_settlement') or {}).get('source') != 'owner_requested_new_round')
             updated = _pending_rounds_after(updated, terminal)
@@ -2183,6 +2189,7 @@ class _SchedulerRunOperations:
             store['jobs'][job['job_id']] = {**updated, 'version': job['version'] + 1}
             update_attention_due(store, updated, now)
             self._write_store_unlocked(store, admission)
+            self._publish_pickup_lag(store, run, now)
             return True
 
     # 只改 attention 一个字段（提醒发送结果、未确认轮次裁决）；沿原变更事务与版本号，不新增锁。
@@ -3343,6 +3350,27 @@ class _SchedulerStoreSupport:
         checks = watchdog.due_entries(store, compute_next_run)
         return _SchedulerStoreEncoding(text, _store_text_bytes(text), _due_components(store, now=now, round_checks=checks), checks)
 
+    def _shared_pickup_delay(self, since, now):
+        window = self.due_index.gateway_pickups() if self.due_index is not None else None
+        return window is not None and window.overlaps(since, now)
+
+    def _publish_pickup_lag(self, store, run, now):
+        # 只消费已提交的本次变更。预算耗尽、CAS 失败或草稿重算都不构成一次迟到。
+        if self.due_index is None or not now:
+            return
+        job = store["jobs"].get(run.get("job_id"))
+        if not isinstance(job, Mapping) or not isinstance(job.get("attention"), Mapping):
+            return
+        for name in ("pickup_delay", "pickup_overrun"):
+            observed = job["attention"].get(name)
+            if (isinstance(observed, Mapping) and observed.get("at") == now
+                    and observed.get("scheduled_for") == run.get("scheduled_for")
+                    and observed.get("generation") == job.get("definition_generation", 1)):
+                if pressure := self.due_index.gateway_pickups():
+                    owner = self.due_owner
+                    pressure.observe((owner["provider"], owner["kind"], owner["id"]), now)
+                return
+
     def _write_store_unlocked(
         self,
         store: dict[str, Any],
@@ -3427,6 +3455,9 @@ class _SchedulerStoreSupport:
         else:
             write_text_file_atomic_unlocked(self.store_path, store_blob)
         self._invalidate_store_payload()
+        for row in history_rows:
+            if row.get("trigger") == "due" and not row.get("rule_id"):
+                self._publish_pickup_lag(store, row, row.get("ended_at"))
         if _SCHEDULER_TICK_DEADLINE.get() is not None:
             # 当前事务可继续替换个别记录，缓存各集合在本次成功发表时的版本。
             try:
@@ -6420,6 +6451,12 @@ def parse_scheduler_job(raw, owner):
         from .event_source_lifecycle import validate_event_job
         validate_event_job(raw)
         job = adapt_definition_generations(raw)
+        attention = job.get('attention')
+        notices = attention.get('notices') if isinstance(attention, Mapping) else None
+        if isinstance(notices, list) and notices:
+            kept = [item for item in notices if not isinstance(item, Mapping) or watchdog.current_pickup_notice(job, item)]
+            if len(kept) != len(notices):
+                job['attention'] = {**attention, 'notices': kept}
         if 'pending_rounds' in job:
             _parse_job_pending_rounds(job)
         return job, ""
