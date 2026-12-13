@@ -879,14 +879,15 @@ class RoundSupervision:
         return True
 
 
-# 已过期限仍无终态事实、也没有执行者时给本人的一句话（经原监控提醒路径送达）。
+# 已过期限、任务记录读不出且无终态事实、也没有执行者时给本人的一句话（经原监控提醒路径送达）。
 _TIMED_OUT_MESSAGE = "这一轮超过应结束时间仍没有结果，也没有在运行的执行者，系统已按超时结束这一轮"
 
 
 # LLM: 看门狗在维护工位（不受调度拍 75 ms 分片限制，也不是定时任务）修复迟迟不能收口的轮次，只凭已提交事实：
 #   等待中且任务已终态（TaskLink 终态，或 TaskLink 缺失/读不出时 RuntimeDB 执行总账已全部关闭）→ 未过修复期限走原对账，
-#   过了期限按原映射直接结清；无终态事实、过期限且无存活执行者 → 任务记 timeout、本轮记 failed（SCHEDULED_TASK_TIMEOUT），
-#   原监控提醒路径告诉本人一次；领取后一直没开工 → 交回重派一次，再逾期按排队过期如实跳过。
+#   过了期限按原映射直接结清；TaskLink 仍 active 的由原看门狗按进展观察（停滞即停止并结清），这里不插手；
+#   TaskLink 缺失/读不出、无终态事实、过期限且无存活执行者 → 本轮记 failed（SCHEDULED_TASK_TIMEOUT），原监控提醒
+#   路径告诉本人一次；领取后一直没开工 → 交回重派一次，再逾期按排队过期如实跳过。
 # 函数用途: 看门狗复核到期的 waiting/claimed 轮次，修复后返回 True。
 def repair_unsettled_round(agent, run, *, now) -> bool:
     from ..conversation.background_delivery import flush_attention
@@ -898,37 +899,41 @@ def repair_unsettled_round(agent, run, *, now) -> bool:
     overdue = now >= watchdog.round_deadline(run, job, compute_next_run) + watchdog.UNSETTLED_REPAIR_SECONDS
     if run['status'] == 'claimed':
         repaired = overdue and not run.get('started_at') and _redispatch_or_skip_unstarted(service, run, now=now)
-    elif (task_status := _committed_task_status(agent, run)) is None:
-        repaired = overdue and _settle_timed_out(agent, run, now=now)
     else:
-        if overdue:
-            settled = service.settle_waiting_from_task(run, task_status, now=now)
+        try:
+            link, error = agent.conversation_store.tasks.load_report(str(run['run_id']))
+        except Exception:  # noqa: BLE001 - 读不出的任务记录改看 RuntimeDB 已提交的执行总账
+            link, error = None, 'unreadable'
+        if error is None and link is not None:
+            # 非 active 的状态原样交给 settle_waiting_from_task 按原映射判定；映射外的状态在那里不结清。
+            task_status = str(getattr(link, 'status', '') or '').strip().lower()
+            if task_status == 'active':
+                return False
         else:
-            settled = service.reconcile_waiting_run(run['run_id'], now=now)
-        repaired = settled is not None
-        if repaired:
-            _log_repair('settle_from_facts' if overdue else 'reconcile', run, task_status)
+            task_status = _closed_runtime_status(agent, run)
+        if task_status is None:
+            repaired = overdue and _settle_timed_out(agent, run, now=now)
+        else:
+            if overdue:
+                settled = service.settle_waiting_from_task(run, task_status, now=now)
+            else:
+                settled = service.reconcile_waiting_run(run['run_id'], now=now)
+            repaired = settled is not None
+            if repaired:
+                _log_repair('settle_from_facts' if overdue else 'reconcile', run, task_status)
     if repaired:
         # 与后台收口同一出口：本轮产生的监控提醒在事务外经原路由发出。
         flush_attention(agent, str(run['job_id']), now=now)
     return repaired
 
 
-def _committed_task_status(agent, run) -> str | None:
+# 函数用途: TaskLink 缺失或读不出时，RuntimeDB 中本轮执行总账已全部关闭则返回最后一条的终态，否则 None。
+def _closed_runtime_status(agent, run) -> str | None:
     from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
 
-    run_id = str(run['run_id'])
-    try:
-        link, error = agent.conversation_store.tasks.load_report(run_id)
-    except Exception:  # noqa: BLE001 - 读不出的任务链接改看 RuntimeDB 已提交的执行总账
-        link, error = None, 'unreadable'
-    if error is None and link is not None:
-        # 非 active 的状态原样交给 settle_waiting_from_task 按原映射判定；映射外的状态在那里不结清。
-        status = str(getattr(link, 'status', '') or '').strip().lower()
-        return status if status and status != 'active' else None
     runtime = getattr(getattr(agent, 'subagents', None), 'runtime_db', None)
     try:
-        rows = runtime.task_runs_for_task(run_id) if runtime is not None else []
+        rows = runtime.task_runs_for_task(str(run['run_id'])) if runtime is not None else []
     except (OSError, sqlite3.Error):
         return None
     if rows and all(float(row['closed_at'] or 0) > 0 for row in rows):
@@ -937,32 +942,25 @@ def _committed_task_status(agent, run) -> str | None:
     return None
 
 
+# 函数用途: TaskLink 缺失或读不出、过期限且无执行者时按超时结清本轮；有执行者或正当等待时返回 False。
 def _settle_timed_out(agent, run, *, now) -> bool:
     from ..conversation.agent_tool_approval import list_pending_agent_tool_approvals_report
     from ..conversation.task_follow_up import FOLLOW_UP_OPEN_SUBAGENTS, FOLLOW_UP_PENDING_PROCESS
-    from .execution import close_scheduled_successor_links
 
     service = agent.scheduler_service
-    run_id, thread_id = str(run['run_id']), str(run['thread_id'])
-    store = service.conversation_store
-    link, error = store.tasks.load_report(run_id)
-    if _task_execution_claim_live_or_unknown(service, run, task_missing=error is not None or link is None):
+    run_id = str(run['run_id'])
+    if _task_execution_claim_live_or_unknown(service, run, task_missing=True):
         return False
     # 本轮的子代理或后台命令仍未结束也算执行者，交原看门狗观察，不按超时结束。
     facts = _follow_up(service, run, (), now=now)
     if facts is None or {FOLLOW_UP_OPEN_SUBAGENTS, FOLLOW_UP_PENDING_PROCESS} & set(facts.present):
         return False
-    # 等本人审批或输入是正当等待（与看门狗观察同口径），不按超时结束。
+    # 等本人审批是正当等待（与看门狗观察同口径），不按超时结束。
     approvals, complete = list_pending_agent_tool_approvals_report(
         agent, root_task_id=run_id, deadline=time.monotonic() + watchdog.EVIDENCE_DB_WAIT_SECONDS,
         scan_limit=watchdog.EVIDENCE_LIMIT_COUNT)
-    if approvals or not complete or (link is not None and getattr(link, 'input_dependency_refs', None)):
+    if approvals or not complete:
         return False
-    if error is None and link is not None and link.status == 'active':
-        if store.tasks.update_status({'task_id': run_id, 'status': 'timeout', 'expected_status': 'active',
-                                      'now': now}) is None:
-            return False
-        close_scheduled_successor_links(store, run_id=run_id, thread_id=thread_id, status='timeout', now=now)
     try:
         service.repository.finish_waiting_run(run_id, SchedulerRunFinish(
             status='failed', response=str(run.get('response') or ''), error_code='SCHEDULED_TASK_TIMEOUT',
