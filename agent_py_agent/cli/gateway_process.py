@@ -105,6 +105,7 @@ from ..agent.gateway_parts.restart_service import _POLL_SECONDS as _RESTART_POLL
 from ..agent.gateway_parts.restart_service import (
     measure_restart_startup,
     restart_startup_timing,
+    update_checkpoint_requested,
 )
 from ..agent.gateway_parts.standalone_lifecycle import record_standalone_stop_observation
 from ..agent.gateway_parts.standalone_stop_writer import (
@@ -539,21 +540,38 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
                 )
             if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=restart_marker) is None:
                 raise RuntimeError("后台交接标记变更，未启动通用恢复。请核对本次接班标记和原 Gateway 进程。")
+    checkpoint = bool(restart_marker and update_checkpoint_requested(restart_marker))
     startup = getattr(context, "startup_recovery", None)
     scan = startup.scan if startup is not None else ProcessingRecoveryScan()
     config = agent.config
     planned_restart = restart_marker is not None
-    try:
+    def processing_page():
         with measure_restart_startup("request_continuation"):
-            report = recover_gateway_processing_slice(
+            return recover_gateway_processing_slice(
                 paths, scan, _RecoveryContext(
                     time.time(), _non_negative_int(config.gateway_request_max_attempts, default=1),
                     max(1, int(config.gateway_processing_timeout_seconds or 1)), True, agent, None,
-                    planned_restart=planned_restart,
+                    planned_restart=planned_restart, update_notices={} if checkpoint else None,
                 ),
                 limit=getattr(config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries),
                 slice_ms=getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms),
             )
+
+    try:
+        if checkpoint:
+            from ..agent.conversation.background_restart_recovery import check_update_predecessor
+
+            check_update_predecessor(restart_marker)
+        report = processing_page()
+        if checkpoint:
+            def next_user_slice():
+                if scan.more:
+                    extra = processing_page()
+                    report.load_errors.extend(extra.load_errors)
+                    for key, count in extra.summary.items():
+                        report.summary[key] += count
+
+            _resume_update_checkpoint(agent, paths, restart_marker, next_user_slice)
     except BaseException:
         scan.close()
         raise
@@ -593,6 +611,26 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
     return requeued, pid
 
 
+def _resume_update_checkpoint(agent, paths, marker, next_user_slice):
+    # Original wake/attempt proofs must be consumed before the generic dead-run sweep.
+    # Process the first user page first, then due runs before ordinary background work.
+    from ..agent.conversation.background_restart_recovery import recover_update_pages
+    from ..agent.gateway_parts.restart_service import consume_restart_marker
+
+    limit = getattr(agent.config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries)
+    with measure_restart_startup("epoch_transfer"):
+        for page in recover_update_pages(agent, marker, limit=limit):
+            if page["rejected"]:
+                logging.getLogger(__name__).warning(
+                    "gateway_update_recovery_deferred request_id=%.96r count=%d reasons=%s",
+                    marker["request_id"], len(page["rejected"]),
+                    sorted({item["reason"] for item in page["rejected"]}),
+                )
+            next_user_slice()
+        if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=marker) is None:
+            raise RuntimeError("更新停机交接标记已变更，未启动通用恢复。")
+
+
 # LLM: 仅运输原重启请求和最终cleanup，不以投影生成新的代次或执行许可。
 # 函数用途: 在starting/running回执里保留同一份接班裁决。
 def _restart_state_fields(marker) -> dict:
@@ -615,6 +653,7 @@ class _GatewayHostStop(threading.Event):
         self.pending_http_stop: threading.Thread | None = None
         self.natural_drain_deadline: float | None = None
         self.cleanup_deadline: float | None = None
+        self.update_deadline: float | None = None
         self._drain_escalated = False
         self._drain_escalation: Callable[[], None] | None = None
         self._dispatch_stop_lock = threading.Lock()
@@ -1066,8 +1105,16 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
     stop_event = request.stop_event
     host_stop = stop_event if isinstance(stop_event, _GatewayHostStop) else None
     natural_drain = host_stop is not None and request.termination_status == "stopped" and not host_stop.planned_handover
+    checkpoint = host_stop is not None and host_stop.update_deadline is not None
+    candidates = None
     if host_stop is not None:
-        if natural_drain:
+        if checkpoint:
+            from ..agent.agent_core.model.call_runtime import begin_model_call_shutdown
+
+            host_stop.cleanup_deadline = host_stop.update_deadline
+            candidates = background.checkpoint_for_update(deadline=host_stop.cleanup_deadline)
+            begin_model_call_shutdown()
+        elif natural_drain:
             from ..agent.agent_core.model.call_runtime import begin_model_call_shutdown
 
             config = getattr(request.context.agent, "config", None)
@@ -1084,10 +1131,14 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
         stop_event.set()
     if background is not None:
         background.stop()
+    if checkpoint:
+        host_stop.escalate_drain()
     finish_mcp = begin_gateway_mcp_drain()
-    _cancel_active_decisions(request)
     finish_http = None
-    if request.http_server:
+    if request.http_server and checkpoint:
+        finish_http = _start_gateway_http_stop(request, host_stop, host_stop.cleanup_deadline)
+    _cancel_active_decisions(request)
+    if request.http_server and not checkpoint:
         if host_stop is not None and host_stop.planned_handover:
             http_ref = _stop_http_for_handover(request, host_stop)
             if http_ref is not None:
@@ -1100,8 +1151,11 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
             finish_http = _start_gateway_http_stop(request, host_stop, host_stop.cleanup_deadline)
         else:
             request.http_server.stop()
-    return _finish_gateway_run_cleanup(request, host_stop, natural_drain=natural_drain, finish_http=finish_http,
-                                       finish_mcp=finish_mcp)
+    report = _finish_gateway_run_cleanup(request, host_stop, natural_drain=natural_drain, finish_http=finish_http,
+                                         finish_mcp=finish_mcp)
+    if checkpoint:
+        report["update_resume_refs"] = candidates
+    return report
 
 
 def _finish_deferred_http_stop(request: GatewayRunCleanupRequest, host_stop: _GatewayHostStop) -> None:
@@ -1126,21 +1180,25 @@ def _finish_gateway_run_cleanup(
     alive_threads = _join_gateway_loops(request)
     http_ref = finish_http() if finish_http is not None else None
     _join_owner_capacity_maintenance(request, alive_threads)
+    checkpoint = host_stop is not None and host_stop.update_deadline is not None
     background_blockers = []
     if background is not None:
-        background_blockers = background.wait(deadline=host_stop.cleanup_deadline) if natural_drain else background.wait()
+        if natural_drain or checkpoint:
+            background_blockers = background.wait(deadline=host_stop.cleanup_deadline)
+        else:
+            background_blockers = background.wait()
     from ..agent.concurrency.restart_gate import executing_tool_snapshot
     from ..agent.conversation.background_shutdown import model_shutdown_blockers
     from ..agent.gateway_parts.request_worker import admission
 
-    foreground_refs = host_stop.foreground_blockers() if natural_drain else []
+    foreground_refs = host_stop.foreground_blockers() if natural_drain or checkpoint else []
     unresolved_refs = [*executing_tool_snapshot(limit=None), *foreground_refs]
     foreground_total = admission.snapshot()["total"]
     unidentified = foreground_total - len(foreground_refs)
     if unidentified > 0:
         unidentified_ref = {"reason": "foreground_turn_unsettled", "ref": "gateway_admission",
                             "count": unidentified}
-        if natural_drain:
+        if natural_drain or checkpoint:
             unidentified_ref["side_effect_state"] = "unknown"
         unresolved_refs.append(unidentified_ref)
     if http_ref is not None:
@@ -1170,10 +1228,17 @@ def _finish_gateway_run_cleanup(
     resume_refs = []
     if natural_drain and background_blockers and not alive_threads and not unresolved_refs and background is not None:
         resume_refs = background.natural_stop_resume_refs(background_blockers, request.context.process_identity)
-    host_shutdown_executors = _mark_host_shutdown_executors()
-    surviving_background_sessions = _record_surviving_background_sessions(request)
-    _flush_decision_reach_counts()
-    if host_stop is None or host_stop.pending_http_stop is None:
+    if checkpoint:
+        # Neither optional diagnostics nor an all-owner inventory may delay publication.
+        # Scope tokens and registered sessions survive in their original owner stores.
+        host_shutdown_executors = _mark_host_shutdown_executors(deadline=host_stop.cleanup_deadline)
+        surviving_background_sessions = None
+    else:
+        host_shutdown_executors = _mark_host_shutdown_executors()
+        surviving_background_sessions = _record_surviving_background_sessions(request)
+        _flush_decision_reach_counts()
+    if host_stop is None or (host_stop.pending_http_stop is None
+                             and (not checkpoint or time.monotonic() < host_stop.cleanup_deadline)):
         paths = request.context.paths
         try:
             remove_pid_file_if_owned(paths.pid)
@@ -1185,8 +1250,8 @@ def _finish_gateway_run_cleanup(
             process_started_at=request.context.process_started_at,
         )
         state_path = getattr(paths, "state", None)
-        current = read_json_file(state_path) if state_path is not None else {}
-        if (current.get("pid") in (None, request.pid) and
+        current = read_json_file(state_path) if state_path is not None and not checkpoint else {}
+        if not checkpoint and (current.get("pid") in (None, request.pid) and
                 (not current.get("process_identity") or current.get("process_identity") == request.context.process_identity)):
             _write_gateway_heartbeat(paths, request.context.agent, status=request.termination_status,
                                      pid=request.pid, context=request.context)
@@ -1195,7 +1260,9 @@ def _finish_gateway_run_cleanup(
         "pid": request.pid,
         "termination_status": request.termination_status,
         "termination_reason": request.termination_reason,
-        "shutdown_mode": "host_drain" if natural_drain else "cancel_active",
+        "shutdown_mode": "checkpoint" if checkpoint else "host_drain" if natural_drain else "cancel_active",
+        **({"cleanup_error": http_ref["reason"]} if checkpoint and http_ref is not None else {}),
+        **({"background_session_scan_deferred": True} if checkpoint else {}),
         "drain_complete": drain_complete,
         "alive_threads": alive_threads,
         "background_blockers": background_blockers,
@@ -1221,10 +1288,12 @@ def _finish_gateway_run_cleanup(
 #   host_shutdown_interrupted 收口，不再笼统记成 runner_error。出错只记异常类型事件 gateway_executor_shutdown_mark_failed，
 #   不能中断收尾。改事件名或字段同步 test_gateway_model_call_shutdown_settlement.py。
 # 函数用途: Gateway 停止时给本进程在跑的子代理执行器打上停机记号，返回打上的个数（写各自运行库）。
-def _mark_host_shutdown_executors() -> int:
+def _mark_host_shutdown_executors(*, deadline=None) -> int:
     try:
         from ..agent.runtime_db.executor_liveness import mark_in_process_executors_host_shutdown
 
+        if deadline is not None:
+            return mark_in_process_executors_host_shutdown(deadline=deadline)
         return mark_in_process_executors_host_shutdown()
     except Exception as exc:  # noqa: BLE001 - 停止收尾不能因停机记号出错而中断
         _print_gateway_loop_error("gateway_executor_shutdown_mark_failed", "shutdown", exc)
@@ -2019,7 +2088,10 @@ def _run_standalone_gateway(args, lifecycle) -> int:
         termination_status = termination.status
         termination_reason = termination.reason
         exit_code = termination.exit_code
-        _record_gateway_service_termination(paths, agent, pid, termination, context=run_context)
+        # Avoid doing a separate terminal write before signalling the workers.
+        # Final checkpoint publication below owns the same generation CAS.
+        if not (planned_marker and update_checkpoint_requested(planned_marker)):
+            _record_gateway_service_termination(paths, agent, pid, termination, context=run_context)
         if exit_code:
             print(termination.reason, file=sys.stderr)
     except KeyboardInterrupt:
@@ -2036,6 +2108,8 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     finally:
         if isinstance(stop_event, _GatewayHostStop):
             stop_event.planned_handover = termination_kind in {"planned_restart", "planned_update_stop"}
+            if planned_marker and update_checkpoint_requested(planned_marker):
+                stop_event.update_deadline = report["update_deadline"]
         cleanup_request = GatewayRunCleanupRequest(
             context=run_context, pid=pid, stop_event=stop_event, heartbeat_thread=heartbeat_thread,
             request_thread=request_thread, background_thread=background_thread, http_server=http_server,
@@ -2047,7 +2121,10 @@ def _run_standalone_gateway(args, lifecycle) -> int:
                     shutdown.callback(_restore_gateway_signal_handlers, previous_signal_handlers)
                 shutdown.callback(_finish_deferred_http_stop, cleanup_request, stop_event)
             try:
-                cleanup_report = _cmd_gateway_run_cleanup(cleanup_request)
+                with ExitStack() as cleanup_scope:
+                    if isinstance(stop_event, _GatewayHostStop) and stop_event.update_deadline is not None:
+                        cleanup_scope.enter_context(gateway_terminal_cleanup_scope(deadline=stop_event.update_deadline))
+                    cleanup_report = _cmd_gateway_run_cleanup(cleanup_request)
             except Exception as exc:
                 # 清理自身失败不能沿显式强制策略放行；保留未知引用，仍进入最终incomplete裁决。
                 from ..agent.concurrency.restart_gate import executing_tool_snapshot
@@ -2076,6 +2153,7 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     if cleanup_report.get("surviving_background_sessions"):
         _record_surviving_background_sessions_state(paths, cleanup_report, context=run_context)
     if (termination_status == "stopped" and exit_code == 0 and cleanup_report.get("drain_complete")
+            and not (planned_marker and update_checkpoint_requested(planned_marker))
             and not (handover_result and handover_result.get("forced_after_drain_timeout"))):
         try:
             # 已发表交接标记，附加盘点不可占满等待旧进程退出的时间。
@@ -2126,6 +2204,11 @@ def cmd_gateway_status(args) -> int:
 # LLM: 轻上下文保留原owner/path/进程身份与显式后台停止合同，不构造业务Agent或改变自停防线。
 # 函数用途: 沿原身份门停止所选Gateway，不为控制命令启动闲置MCP。
 def cmd_gateway_stop(args) -> int:
+    started_at = time.monotonic()
+    checkpoint = getattr(args, "update", False) is True
+    if checkpoint and any(getattr(args, key, False) is True for key in ("kill", "drain", "stop_background")):
+        print("更新交接不能与强停、排空或停止后台进程合用。", file=sys.stderr)
+        return 2
     if getattr(args, "settled_only", False) is True and getattr(args, "stop_background", False) is not True:
         print(
             "参数冲突：--settled-only 不能单独使用；如需仅停止已明确终态的遗留后台进程，"
@@ -2136,6 +2219,16 @@ def cmd_gateway_stop(args) -> int:
     args._defer_mcp_connect = True
     agent = make_lightweight_cli_agent_context(args, factory=make_agent)
     paths = gateway_paths(agent)
+    if checkpoint:
+        from .gateway_restart_handover import checkpoint_stop_for_update
+
+        pid = get_running_pid(paths.pid, cleanup_stale=False)
+        if not pid or refuse_stopping_hosting_gateway(pid):
+            print("未确认可交接的 Gateway，未切换版本。", file=sys.stderr)
+            return 2
+        return checkpoint_stop_for_update(
+            agent, paths, pid, started_at=started_at, timeout=getattr(args, "timeout", None),
+        )
     background = _background_processes_for_stop(agent)
     pid = get_running_pid(paths.pid)
     if not pid:

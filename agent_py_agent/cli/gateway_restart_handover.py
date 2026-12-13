@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import sys
 import time
@@ -28,6 +29,7 @@ from ..agent.gateway_parts.gateway_state_bounds import (
     project_gateway_state_lists,
     project_refs,
     ref_count,
+    refs_digest,
 )
 from ..agent.gateway_parts.io import (
     gateway_terminal_cleanup_scope,
@@ -61,6 +63,8 @@ from ..agent.gateway_parts.restart_service import (
     restart_startup_snapshot,
     run_restart_drain,
     submit_restart_request,
+    update_checkpoint_ready,
+    update_checkpoint_requested,
 )
 from ..agent.gateway_parts.status_rendering import gateway_readiness, render_drain_progress
 from .gateway_host_guard import refuse_stopping_hosting_gateway
@@ -83,7 +87,10 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
     if request is None:
         return None
     budgets = restart_budget_options(context.agent.config)
+    checkpoint = update_checkpoint_requested(request)
     timeout = budgets["handover_timeout_seconds"]
+    if checkpoint:
+        timeout = min(timeout, 15.0, request["restart_receipt"]["budgets"]["handover_seconds"])
     publish_reserve = min(SHUTDOWN_WAIT_SECONDS, timeout / 20)
     checked, refusal = admit_restart_request(paths, request, process_identity=process_identity, budget=timeout)
     if refusal in {"restart_request_changed", "restart_request_lock_busy"}:
@@ -99,6 +106,12 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
     background_shutdown = getattr(context, "background_shutdown", None)
     now = time.monotonic()
     hard_deadline = now + restart_request_remaining(request, timeout, now=time.time())
+    if checkpoint:
+        # One absolute budget from CLI submission through observed exit. Keep part for
+        # post-publication teardown and polling; a late poll never earns fresh grace.
+        available = max(0.0, hard_deadline - now)
+        hard_deadline -= min(2.0, available / 4)
+        publish_reserve = min(2.0, available / 4)
     # 先收尾、再复核续点、最后发表标记。三段都消费旧进程的同一绝对期限。
     cleanup_deadline = max(now, hard_deadline - publish_reserve)
     final_proof_deadline = hard_deadline - publish_reserve / 2
@@ -132,7 +145,7 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
     if result.get("ok") and stop_requested():
         reset_restart_drain_state()
         result = {"ok": False, "reason": "stop_requested", "request_id": request_id}
-    if result.get("ok") and background_shutdown is not None:
+    if result.get("ok") and background_shutdown is not None and not checkpoint:
         blockers = []
         try:
             blockers = background_shutdown.pause_for_restart(
@@ -187,6 +200,8 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
             else:
                 report["final_proof_deadline"] = final_proof_deadline
                 report["restart_publish_deadline"] = hard_deadline
+                if checkpoint:
+                    report["update_deadline"] = cleanup_deadline
                 return report
         else:
             result = {"reason": refusal}
@@ -238,7 +253,8 @@ def _mark_drained_restart(context, request: dict, result: dict, *, deadline: flo
         old_process_identity=dict(getattr(context, "process_identity", {}) or {}),
         deadline=deadline,
     )
-    return {"summary": "safe restart drained", "restart": marker}
+    summary = "update checkpoint pending" if update_checkpoint_requested(marker) else "safe restart drained"
+    return {"summary": summary, "restart": marker}
 
 
 # LLM: 仅在本模块 state updater 内抛出，令原子更新不落盘；由 _update_owned_state 吞掉，不外泄给调用方。
@@ -309,6 +325,10 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict, *, proof_dead
 
     refs, continuation, model_continuations, effective_background = _finalize_reference_sets(
         marker, cleanup, executing_tool_snapshot(limit=None))
+    checkpoint = update_checkpoint_requested(marker)
+    candidates = cleanup.get("update_resume_refs")
+    if checkpoint:
+        cleanup = {key: value for key, value in cleanup.items() if key != "update_resume_refs"}
     background_resume = marker.get("background_resume_refs") or []
     if any(row.get("pending_wake") for row in background_resume):
         control = getattr(context, "background_shutdown", None)
@@ -335,9 +355,18 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict, *, proof_dead
         ) for row in refs
     )
     allowed = (clean or forced or safe_background) and not cleanup.get("cleanup_error")
+    if checkpoint:
+        # Transfer ownership of recovery, never authority to repeat unconfirmed work.
+        # Missing snapshot, changed generation, HTTP cleanup fault or failed publication
+        # remain failures, even if ordinary drain counters happened to look clean.
+        allowed = bool(isinstance(candidates, list) and not cleanup.get("cleanup_error")
+                       and marker.get("old_process_identity") == marker.get("target_process_identity")
+                       and marker.get("target_pid") == marker.get("old_pid"))
     status = "incomplete"
     if allowed:
-        if forced:
+        if checkpoint:
+            status = "update_checkpoint"
+        elif forced:
             status = "forced_after_drain_timeout"
         elif safe_background:
             status = "safe_background_handoff"
@@ -349,6 +378,9 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict, *, proof_dead
               "forced_after_drain_timeout": forced, "unresolved_operation_refs": refs,
               "continuation_refs": continuation,
               **({"predecessor_exit_required": True} if forced or model_continuations or safe_background else {})}
+    if checkpoint and allowed:
+        result.update(predecessor_exit_required=True, checkpoint_count=len(candidates),
+                      checkpoint_digest=refs_digest(candidates))
     identity = marker.get("old_process_identity")
     binding = ("request_id", "old_pid", "old_process_identity", "old_process_started_at")
 
@@ -369,6 +401,11 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict, *, proof_dead
         # GW-18：裁决已按完整行做完；state 只存紧凑投影（每原因 count+摘要，无逐条明细），完整证明留在 marker。
         fields = {"restart_request_id": marker.get("request_id"), "cleanup_result": project_gateway_state_lists(result),
                   "forced_after_drain_timeout": forced, "unresolved_operation_refs": project_refs(refs), **receipt_fields}
+        if checkpoint:
+            fields.update(status="stopped" if result["handover_allowed"] else "failed",
+                          stopped_at=time.time(), termination_kind="planned_update_stop",
+                          termination_reason=str(marker.get("reason") or "update checkpoint"),
+                          exit_code=0 if result["handover_allowed"] else 2)
         if not result["handover_allowed"]:
             fields["restart_drain"] = {"phase": "cleanup_failed", "reason": result.get("reason") or "drain_incomplete",
                                        "service_cleanup_started": True,
@@ -387,7 +424,7 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict, *, proof_dead
 
     def publish(current):
         nonlocal published
-        if not same_marker(current):
+        if not same_marker(current) or (checkpoint and current != marker):
             return current
         state = read_json_file(context.paths.state)
         # 标记 CAS 与最终替换共用原期限，避免在等待任一把锁之后补发许可。
@@ -395,7 +432,8 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict, *, proof_dead
         if not same_state(state) or state.get("cleanup_result") != project_gateway_state_lists(result):
             return current
         published = True
-        return {**current, "cleanup_result": result, "unresolved_operation_refs": refs, **receipt_fields}
+        return {**current, "cleanup_result": result, "unresolved_operation_refs": refs, **receipt_fields,
+                **({"update_resume_refs": candidates} if checkpoint else {})}
 
     scope = (nullcontext() if publish_deadline is None
              else gateway_terminal_cleanup_scope(deadline=publish_deadline))
@@ -503,7 +541,7 @@ def take_restart_marker(paths, *, consume: bool = True) -> dict[str, object] | N
     with measure_restart_startup("epoch_transfer"):
         marker = consume_restart_marker(paths, old_pid_alive=is_pid_alive, consume=False)
         if (consume and marker is not None
-                and (marker.get("cleanup_result") or {}).get("status") != "safe_background_handoff"):
+                and (marker.get("cleanup_result") or {}).get("status") not in {"safe_background_handoff", "update_checkpoint"}):
             if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=marker) is None:
                 raise RuntimeError("交接标记已变更，尚未启动通用恢复。请核对原 Gateway 的交接状态。")
     if marker is None:
@@ -661,16 +699,40 @@ __all__ = [
 
 # LLM: 停止使用原 restart 请求、两段排空和完成标记，仅终态 operation 区分不拉起旧版本；晚到旧请求不能换目标进程。
 # 函数用途: 为离线更新排空并停止准确 Gateway；可逆取消保原服务，收尾后失败明确要求核验恢复，不强杀工具。
-def safe_stop_for_update(agent, paths, pid):
+def checkpoint_stop_for_update(agent, paths, pid, *, started_at, timeout=None):
+    """A bounded caller never falls back to TERM, a stale PID, or a second timeout."""
+    limit = restart_budget_options(agent.config)["handover_timeout_seconds"]
+    if timeout is not None:
+        if not math.isfinite(timeout) or timeout <= 0:
+            print("更新停机时限必须为正的有限秒数。", file=sys.stderr)
+            return 2
+        limit = min(limit, timeout)
+    deadline = started_at + min(15.0, limit)
+    try:
+        with gateway_terminal_cleanup_scope(deadline=deadline):
+            return safe_stop_for_update(agent, paths, pid, update_deadline=deadline)
+    except OSError as exc:
+        print(f"未取得更新交接确认（{type(exc).__name__}），未切换版本。", file=sys.stderr)
+        return 2
+
+
+def safe_stop_for_update(agent, paths, pid, *, update_deadline=None):
     original_identity = build_process_identity(pid)
     if original_identity.get("start_time") is None:
         print(f"GATEWAY_RESTART_IDENTITY_UNCONFIRMED：无法确认原进程 PID {pid} 的出生身份，尚未提交更新停机。"
               "请用 my-agent gateway status 核验原实例后再更新。", file=sys.stderr)
         return 2
+    checkpoint = update_deadline is not None
+    options = {}
+    if checkpoint:
+        remaining = update_deadline - time.monotonic()
+        if remaining <= 0:
+            return 2
+        options["update_timeout_seconds"] = min(remaining, 15.0)
     result = submit_restart_request(
-        paths, target_pid=pid, requester={"kind": "cli"}, reason="离线更新排空",
+        paths, target_pid=pid, requester={"kind": "cli"}, reason="离线更新交接" if checkpoint else "离线更新排空",
         cooldown_seconds=0, operation="stop_for_update", config=agent.config, target_identity=original_identity,
-        now=time.time(),
+        now=time.time(), **options,
     )
     if result.get('status') == 'conflict':
         _report_conflict(result)
@@ -685,8 +747,10 @@ def safe_stop_for_update(agent, paths, pid):
     if budget is None:
         budget = _drain_wait_budget(receipt)
     deadline = None if budget is None else time.monotonic() + restart_request_remaining(request, budget, now=time.time())
+    if checkpoint:
+        deadline = min(update_deadline, deadline) if deadline is not None else update_deadline
     exit_deadline = None
-    print(render_drain_progress('turn_wait') + render_restart_receipt(receipt), flush=True)
+    print(render_drain_progress("exiting" if checkpoint else "turn_wait") + render_restart_receipt(receipt), flush=True)
     # 每次先核原代退出/取消，再按同一预算决定是否继续等待。
     while True:
         state = read_json_file_report(paths.state, blocking=False).payload or {}
@@ -706,19 +770,25 @@ def safe_stop_for_update(agent, paths, pid):
                     and cleanup.get('handover_allowed') is True)
         safe_background = (cleanup.get('status') == 'safe_background_handoff'
                            and cleanup.get('predecessor_exit_required') is True and marker.get('background_resume_refs'))
-        authorized = original and (cleanup.get('status') == 'clean_drain' or safe_background)
+        if checkpoint:
+            authorized = original and update_checkpoint_ready(marker) and time.monotonic() <= deadline
+        else:
+            authorized = original and (cleanup.get('status') == 'clean_drain' or safe_background)
         if not alive and not marker_report.lock_busy:
             if authorized:
                 if safe_background:
                     _report_background_handoff(marker)
                 return 0
+            if checkpoint:
+                print("原进程已退出，但未在时限内确认本次更新交接，未切换版本。", file=sys.stderr)
+                return 2
             print('原进程已退出，但未取得本次完整排空证明，未更新。请用 my-agent gateway status 核验，'
                   '确认原进程退出后用 my-agent gateway start 恢复原版本；未知操作仍须沿原恢复流程处理。', file=sys.stderr)
             return 2
         now = time.monotonic()
         if authorized and exit_deadline is None:
             # 合法的最终标记只授一次物理退出等待，重复读同一标记不会延长。
-            exit_deadline = max(deadline or now, now + SHUTDOWN_WAIT_SECONDS)
+            exit_deadline = deadline if checkpoint else max(deadline or now, now + SHUTDOWN_WAIT_SECONDS)
         waiting_until = exit_deadline if exit_deadline is not None else deadline
         if waiting_until is None:
             time.sleep(_RESTART_POLL_SECONDS)
