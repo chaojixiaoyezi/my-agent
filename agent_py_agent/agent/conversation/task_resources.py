@@ -480,31 +480,56 @@ def _cancelled_lane_exited(store, run, scope, now):
     return live is True and not store.claims._expired_running_claim_holder_live(claim, live)
 
 
-def dispatch_execution_exited(service, run):
-    """不能用主车道退出、清理请求成功或最新主行替代整树事实；截断和读取失败保留占位。"""
+def waiting_execution_exited(service, run):
+    """只在同一等待行出现确切的存活反证时重开原取消重试；无证据不改旧确认。"""
+    if not run.get("cancel_requested_at"):
+        return dispatch_execution_exited(service, run) is True
+    repo = service.repository
+    try:
+        generation = repo._claim_store_generation()
+        if not generation:
+            return False
+        exited = dispatch_execution_exited(service, run)
+        if exited is False:
+            repo.record_cancel_cleanup(run["run_id"], confirmed=False, expected_waiting=(run, generation))
+        return exited is True
+    except OSError:
+        return False
+
+
+def dispatch_execution_exited(service, run) -> bool | None:
+    """True 证实整树退出；False 证实仍有执行；None 证据不足。后两者均不可释放车道。"""
     import logging
 
     from ..subagents.cancellation import admin_stop_settlement_facts
 
     agent = getattr(getattr(service, "round_supervision", None), "agent", None)
     if agent is None:
-        return False
+        return None
     try:
         children = _bounded(agent.subagent_runs_for_request(run["run_id"], limit=EVIDENCE_LIMIT_COUNT + 1))
+        children_exited, child_live = True, False
         for child in children:
             facts = admin_stop_settlement_facts(agent.subagents, child)
+            if facts.get("reason_code") == "CHILD_AUTHORITY_UNREADABLE" or facts.get("runner_exit") == "unknown":
+                return None
             if not facts["eligible"] or facts.get("runner_exit") not in {"exited", "not_started"}:
-                return False
-        if round_process_facts(agent, run, children)[0]:
-            return False
+                children_exited = False
+                child_live |= bool(facts.get("alive_pids"))
+        process_live = round_process_facts(agent, run, children)[0]
         runtime = RuntimeRepository(agent.subagents.runtime_db.db_path, read_only=True, existing_only=True)
-        return _attempts_exited(runtime, run["run_id"])
+        exited = _attempts_exited(runtime, run["run_id"])
+        if exited is None or type(process_live) is not bool:
+            return None
+        if not exited or process_live or child_live:
+            return False
+        return True if children_exited else None
     except (AttributeError, KeyError, TypeError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         logging.getLogger(__name__).debug(
             "SCHEDULER_EXIT_EVIDENCE_DEFERRED error_type=%s reason=%s next_action=retry_reconciliation",
             type(exc).__name__, getattr(exc, "reason", "incomplete"),
         )
-        return False
+        return None
 
 
 def _attempts_exited(runtime, task_id):
@@ -530,14 +555,17 @@ def _attempts_exited(runtime, task_id):
                 raise
     current = set()
     observed = set()
+    running = False
     for agent_id, status, head, attempt in rows:
         if head:
             current.add((agent_id, head))
         if attempt:
             observed.add((agent_id, attempt))
-            if status == ATTEMPT_STATUS_UNKNOWN or not attempt_status_is_terminal(status):
-                return False
-    return current <= observed
+            if status == "running":
+                running = True
+            elif status == ATTEMPT_STATUS_UNKNOWN or not attempt_status_is_terminal(status):
+                return None
+    return not running if current <= observed else None
 
 
 def dispatch_lane_exited(service, run, *, now):

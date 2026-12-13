@@ -571,13 +571,13 @@ class SchedulerService:
         if run.get('cancel_requested_at') and (terminal_status is None or not run.get('cancel_cleanup_confirmed')):
             return None
         if run.get('cancel_requested_at') or run.get('dispatch_retired'):
-            from ..conversation.task_resources import dispatch_execution_exited, dispatch_lane_exited
+            from ..conversation.task_resources import dispatch_lane_exited, waiting_execution_exited
 
             if (link.thread_id != run["thread_id"] or link.task_id != selected
                     or run.get("delivery_status") == "pending"
                     or run.get("pending_effects") and not run.get("cancel_requested_at")
                     or not dispatch_lane_exited(self, run, now=_current_timestamp(now))
-                    or not dispatch_execution_exited(self, run)):
+                    or not waiting_execution_exited(self, run)):
                 return None
         if terminal_status is None:
             # 调度拍只收割已经终结的任务；对 active 的昂贵核验在到期窗口运行。

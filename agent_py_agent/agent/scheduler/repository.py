@@ -1049,10 +1049,18 @@ class _SchedulerJobOperations:
 
     # LLM: 只记录准确 run 已请求取消后的资源清理确认；终态仍归执行者或 waiting 对账，不能用该字段替代 claim 死亡事实。
     # 函数用途: 在原 run 保存清理是否确认，Gateway 重启后能继续原取消意图。
-    def record_cancel_cleanup(self, run_id, *, confirmed, proof=None):
+    def record_cancel_cleanup(self, run_id, *, confirmed, proof=None, expected_waiting=None):
         source = self._tick_store_source() if _SCHEDULER_TICK_DEADLINE.get() is not None else None
         with self._mutation_scope(source=source) as (store, admission):
             run, _error = self._parse_run(store["runs"].get(run_id))
+            if expected_waiting is not None:
+                # 同值的新确认也必须胜出：在原事务中同时核整行与观察前的账本代次。
+                expected, generation = expected_waiting
+                if (confirmed is not False or proof is not None or run is None or run != expected
+                        or run["status"] != "waiting" or run.get("cancel_cleanup_confirmed") is not True
+                        or run.get("cancel_initiated_by") == "system" or not run.get("cancel_requested_at")
+                        or not generation or self._claim_store_generation() != generation):
+                    return
             if proof is not None:
                 if confirmed is not True or proof.run["owner"] != self.owner or proof.run["run_id"] != run_id:
                     return
@@ -1993,7 +2001,6 @@ class _SchedulerRunOperations:
                 **({"waiting_since": current} if waiting else {}),
                 **({"heartbeat_start_failures": 1} if heartbeat_failed else {}),
                 **({"dispatch_retired": True} if retired else {}),
-                **({"cancel_cleanup_confirmed": False} if retired and run.get("cancel_requested_at") else {}),
                 "claim_id": "",
                 "claimed_at": 0.0,
                 "claim_expires_at": 0.0,

@@ -19,7 +19,8 @@ from agent_py_agent.tests.test_scheduled_claim_convergence import case as case
 
 
 @pytest.fixture
-def round_case(case, tmp_path, monkeypatch):
+def round_case(case, tmp_path, monkeypatch, caplog):
+    caplog.set_level("DEBUG", logger=task_resources.__name__)
     c = case
     c.agent = SimpleNamespace(
         conversation_store=c.store, scheduler_repository=c.repo, scheduler_service=c.service,
@@ -197,7 +198,10 @@ def test_incomplete_exit_facts_retain_waiting_even_when_stop_was_acknowledged(ro
         monkeypatch.setattr(task_resources, "round_process_facts", incomplete)
     _sweep(c, "page", 1012)
     parked = c.repo.get_active_run(c.key)
-    assert parked and parked["status"] == "waiting" and not parked["cancel_cleanup_confirmed"]
+    assert parked and parked["status"] == "waiting" and parked["cancel_cleanup_confirmed"] is True
+    generation = c.repo._claim_store_generation()
+    assert not c.service.reconcile_waiting_run(c.key, now=1013)
+    assert c.repo._claim_store_generation() == generation
     assert c.service.claim_wake(c.signal, now=1014).status != "claimed"
     assert not dispatch.settle_unconfirmed_cancellation(
         c.agent, c.repo, parked, attempts=10, held=True, processes_confirmed=True, now=1015).get("settled")
@@ -279,3 +283,70 @@ def test_elapsed_snapshot_budget_never_starts_a_second_open(round_case, monkeypa
     _sweep(c, "page", 1012)
     assert reads == [20.0 + task_resources.EVIDENCE_DB_WAIT_SECONDS]
     assert c.repo.get_active_run(c.key)["status"] == "waiting" and c.repo.history() == ([], [])
+
+
+@pytest.mark.parametrize("source", ["main", "process"])
+def test_released_stop_reopens_existing_retry_on_positive_live_evidence(round_case, source):
+    c = round_case
+    main = None
+    if source == "main":
+        main = c.db.record_run_creation(owner_id=c.repo.owner["id"], conversation_task_id=c.key,
+                                        thread_id=c.thread, run_id=c.key, role="main")
+    else:
+        c.live = True
+    claim = _cancelled(c, confirmed=True)
+    assert c.service.release(claim, now=1005)
+    calls = []
+
+    def complete(row):
+        assert row["status"] == "waiting" and row["cancel_cleanup_confirmed"] is False
+        calls.append(row["run_id"])
+        if main:
+            c.db.settle_agent_run(agent_run_id=main["agent_run_id"], attempt_id=main["attempt_id"], status="cancelled")
+        c.live = False
+        c.repo.record_cancel_cleanup(row["run_id"], confirmed=True)
+
+    c.service.cancellation_handler = complete
+    dispatch._retry_cancellations(c.service)
+    assert not calls
+    assert not c.service.reconcile_waiting_run(c.key, now=1012)
+    assert not c.repo.reserve_due_runs(now=1600)
+    assert c.key in c.repo.get_job(c.job)["cancel_pending_run_ids"]
+    dispatch._retry_cancellations(c.service)
+    assert calls == [c.key]
+    assert c.service.reconcile_waiting_run(c.key, now=1611)
+    assert _closed(c, "cancelled")["cancel_cleanup_confirmed"] is True
+    dispatch._retry_cancellations(c.service)
+    assert calls == [c.key] and c.key not in c.repo.get_job(c.job).get("cancel_pending_run_ids", ())
+
+@pytest.mark.parametrize("changed", ["receipt", "row", "settled"])
+def test_live_observation_cannot_reopen_a_newer_confirmation_or_terminal(round_case, monkeypatch, changed):
+    c = round_case
+    assert c.service.release(_cancelled(c, confirmed=True), now=1005)
+    before = c.repo.get_active_run(c.key)
+    c.live = True
+    original = c.repo.record_cancel_cleanup
+    checks = []
+
+    def refresh(key, **kwargs):
+        assert key == c.key and kwargs["confirmed"] is False
+        if changed == "receipt":
+            original(key, confirmed=True)
+            assert c.repo.get_active_run(key) == before
+        elif changed == "row":
+            _change(c, waiting_since=1010)
+        else:
+            c.live = False
+            assert c.service.reconcile_waiting_run(key, now=1012)
+        checks.append(c.repo._claim_store_generation())
+        return original(key, **kwargs)
+
+    monkeypatch.setattr(c.repo, "record_cancel_cleanup", refresh)
+    assert not c.service.reconcile_waiting_run(c.key, now=1011)
+    assert checks == [c.repo._claim_store_generation()]
+    if changed == "settled":
+        assert _closed(c, "cancelled")["cancel_cleanup_confirmed"] is True
+    else:
+        current = c.repo.get_active_run(c.key)
+        assert current["status"] == "waiting" and current["cancel_cleanup_confirmed"] is True
+        assert c.key in c.repo.get_job(c.job)["cancel_pending_run_ids"]
