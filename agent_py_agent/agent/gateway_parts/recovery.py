@@ -130,6 +130,8 @@ class _RecoveryContext:
     wait_for_terminal_turn: bool = True
     projection_version: int | None = None
     sealed_receipt_probe_seconds: float | None = None
+    # Update-only, scoped to one initial scan including retry pages. Not execution authority.
+    update_notices: dict[tuple, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -157,6 +159,7 @@ class ProcessingRecoveryScan:
         self._startup_eof = False
         self._retry_turn = False
         self._startup_planned_restart: bool | None = None
+        self._update_notices: dict[tuple, str] | None = None
         self._confirmations: dict[Path, _ProcessingConfirmationRetry] = {}
         self._confirmation_due: list[tuple[float, Path]] = []
 
@@ -188,14 +191,17 @@ class ProcessingRecoveryScan:
             if context.startup:
                 if self._startup_planned_restart is None:
                     self._startup_planned_restart = context.planned_restart
-                return replace(context, planned_restart=self._startup_planned_restart)
+                    self._update_notices = context.update_notices
+                return replace(context, planned_restart=self._startup_planned_restart, update_notices=self._update_notices)
             if self._startup_planned_restart is None:
                 return context
             if self._startup_eof and not self._retry and not self._confirmation_due:
                 self._startup_planned_restart = None
+                self._update_notices = None
                 return context
             # 首轮目录和它的忙项共享原启动裁决；接手调用仍用它自己的时间和操作预算。
-            return replace(context, startup=True, planned_restart=self._startup_planned_restart)
+            return replace(context, startup=True, planned_restart=self._startup_planned_restart,
+                           update_notices=self._update_notices)
 
     def page(self, directory: Path, *, limit: int, deadline: float, startup: bool = False) -> Iterator[Path]:
         with self._gate:
@@ -2999,6 +3005,18 @@ def _active_turn_recovery_marker(
         ),
         "provider_resume_count": provider_resume_count(fresh),
     }
+
+    if context.planned_restart and context.update_notices is not None:
+        from .request_owner_binding import REQUEST_OWNER_KEY
+
+        # Repeated preparation of the same request keeps its original decision. Old
+        # records without a frozen owner use their original transport identity only.
+        owner = fresh.get(REQUEST_OWNER_KEY)
+        if isinstance(owner, dict):
+            key = tuple(str(owner.get(name) or "") for name in ("provider", "owner_kind", "owner_id"))
+        else:
+            key = (str(fresh.get("channel") or "local"), str(fresh.get("user_id") or "main"))
+        marker["update_notice"] = context.update_notices.setdefault(key, request_id) == request_id
 
     epoch = fresh.get("lease_epoch")
     if dead_attempt_id and type(epoch) is int and epoch > 0:

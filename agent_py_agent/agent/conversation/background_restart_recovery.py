@@ -8,7 +8,7 @@ from pathlib import Path
 from ..common.heartbeat import start_fingerprint_is_valid
 from ..common.opaque_id import is_opaque_id
 from ..gateway_parts.daemon_metadata import complete_process_identity, process_identity_is_live
-from ..gateway_parts.restart_service import COMPLETED_SCHEMA
+from ..gateway_parts.restart_service import COMPLETED_SCHEMA, update_checkpoint_ready
 from ..runtime_db.recovery_guard import RUNTIME_WRITE_BUSY_TIMEOUT_MS
 from ..runtime_db.repository import RuntimeRepository
 from ..runtime_db.schema import runtime_db_path
@@ -73,6 +73,109 @@ def recover_background_handoff(agent, marker: dict | None) -> dict:
     return report
 
 
+def check_update_predecessor(marker):
+    identity = complete_process_identity(marker.get("old_process_identity"))
+    if (not update_checkpoint_ready(marker) or not _key(marker.get("request_id"))
+            or process_identity_is_live(identity) is not False):
+        raise RuntimeError("原 Gateway 退出或更新交接凭据尚未确认")
+    return identity
+
+
+def recover_update_pages(agent, marker, *, limit):
+    """Process due scheduler candidates first; never overlap the generic crash sweep.
+
+    Keep the original marker until all pages are verified. Reopening after interruption
+    is safe: the scheduler epoch, pending wake and runtime generation are compared
+    again in the original stores, including on a retry of a partially applied page.
+    """
+    identity = check_update_predecessor(marker)
+    request_id = marker["request_id"]
+    page_size = min(32, max(1, int(limit)))
+    report = {"recovered": [], "rejected": []}
+    count = 0
+    for due in (True, False):
+        for ref in marker["update_resume_refs"]:
+            if not isinstance(ref, dict) or not _key(ref.get("claim_id")) or not _key(ref.get("pending_wake")):
+                raise RuntimeError("更新交接引用不完整")
+            if (ref.get("scheduler_claim") is not None) != due:
+                continue
+            try:
+                reason = _recover_update_ref(agent, ref, identity, request_id)
+            except (OSError, sqlite3.Error, RuntimeError) as exc:
+                raise BackgroundHandoffRecoveryError(ref, exc, count) from exc
+            item = {"claim_id": ref["claim_id"], "wake_id": ref["pending_wake"]}
+            if reason:
+                report["rejected"].append({**item, "reason": reason})
+            else:
+                count += 1
+                report["recovered"].append(item)
+            if len(report["recovered"]) + len(report["rejected"]) >= page_size:
+                yield report
+                report = {"recovered": [], "rejected": []}
+    if report["recovered"] or report["rejected"]:
+        yield report
+
+
+def _recover_update_ref(agent, candidate, identity, request_id):
+    """Resolve a locator into an original claim proof, never an executable payload."""
+    if candidate.get("commit_unsettled") is not False:
+        return "background_commit_outcome_unconfirmed"
+    thread = candidate.get("thread_id")
+    if not all(_key(candidate.get(key)) for key in ("thread_id", "claim_id", "pending_wake")):
+        return "background_resume_ref_incomplete"
+    resolved = _resolve_stores(agent, candidate, checkpoint=True)
+    if resolved is None:
+        return "background_owner_scope_changed"
+    home, store = resolved
+    wake_id = candidate["pending_wake"]
+    try:
+        wake = store.wakes.pending_one(wake_id, deadline=time.monotonic() + SHUTDOWN_WAIT_SECONDS)
+    except (DataCorruptionError, ValueError):
+        return "background_wake_not_pending"
+    if (wake is None or wake.wake_signal_id != wake_id or wake.thread_id != thread
+            or wake.status != "pending" or wake.handled_at):
+        return "background_wake_not_pending"
+    scope = candidate.get("claim_scope_id")
+    if scope != thread and (not wake.root_task_id or scope != detached_task_claim_scope_id(thread, wake.root_task_id)):
+        return "background_claim_identity_changed"
+    try:
+        row, error = store.claims.load_report(thread, claim_scope_id=scope)
+    except KeyError:
+        return "background_thread_missing"
+    if error is not None:
+        if error.get("error_type") in {"DataCorruptionError", "JSONDecodeError", "UnicodeDecodeError"}:
+            return "background_claim_corrupt"
+        raise OSError("原后台领取读取失败")
+    if (row.get("claim_id") != candidate["claim_id"] or row.get("owner_process") != identity
+            or row.get("status") not in {"running", "cancelled"} or row.get("cancel_requested")):
+        return "background_claim_identity_changed"
+    authority = row.get("runtime_authority")
+    generation = None
+    if authority is not None:
+        if not isinstance(authority, dict) or not _key(authority.get("attempt_id")):
+            return "background_attempt_identity_changed"
+        path = runtime_db_path(home.owner_home_dir)
+        try:
+            if path.resolve(strict=True) != path:
+                return "background_runtime_path_changed"
+        except FileNotFoundError:
+            return "background_runtime_missing"
+        repo = RuntimeRepository(path, existing_only=True, read_only=True)
+        attempt_id = authority["attempt_id"]
+        attempt = repo.get_attempt(attempt_id)
+        if attempt is None:
+            return "background_attempt_identity_changed"
+        if repo.unsettled_attempt_operations(attempt_id) or repo.attempt_has_uncertain_operation_effects(attempt_id):
+            return "background_attempt_effect_unsettled"
+        generation = attempt["attempt_generation"]
+    ref = {**candidate, "resume": True, "claim_owner_process": identity,
+           "reason": wake.reason, "wake_task_id": str(wake.root_task_id or ""),
+           "task_id": row.get("task_id"), "runtime_authority": authority, "attempt_generation": generation}
+    if not _valid_ref(ref, identity):
+        return "background_resume_ref_incomplete"
+    return _recover_ref(agent, ref, identity["pid"], request_id, checkpoint=True)
+
+
 def _key(value: object) -> bool:
     return is_opaque_id(value, kind="background_restart_ref")
 
@@ -110,7 +213,7 @@ def _valid_ref(ref: object, identity: dict) -> bool:
             and scheduler["run_id"] == ref["wake_task_id"] == ref["task_id"])
 
 
-def _resolve_stores(agent, ref):
+def _resolve_stores(agent, ref, *, checkpoint=False):
     # 路径来自原范围内的 claim，冷 owner 仍须在宿主自己的规范 home 中打开已有账本。
     raw_home, raw_root = ref.get("owner_home"), ref.get("conversation_root")
     if (not isinstance(raw_home, str) or not isinstance(raw_root, str)
@@ -131,15 +234,17 @@ def _resolve_stores(agent, ref):
             return None
     except FileNotFoundError:
         return None
-    if owner.home_dir == Path(host.owner_home_dir):
-        store = agent.conversation_store
-        if store.storage.root != conversation_root:
+    same_owner = owner.home_dir == Path(host.owner_home_dir)
+    if same_owner:
+        if agent.conversation_store.storage.root == conversation_root:
+            return host, agent.conversation_store
+        if not checkpoint:
             return None
-        return host, store
+    # 只有更新停机允许当前 owner 跨 cwd 接班；和冷 owner 一样仅重开原规范会话库。
     if (conversation_root.name != "conversations"
             or conversation_root.parent.parent != owner.workspace_dir / "runtime" / "workspaces"):
         return None
-    home = home_paths_with_owner(host, owner)
+    home = host if same_owner else home_paths_with_owner(host, owner)
     return home, ConversationStore(conversation_root, initialize=False, compact_root=home.owner_compact_dir)
 
 
@@ -172,8 +277,8 @@ def _matching_pending_wake(store, ref):
                                  and wake.metadata.get("scheduler_job_id") == scheduler["job_id"])
 
 
-def _recover_ref(agent, ref: dict, runner_pid: int, request_id: str) -> str:
-    scope = _resolve_stores(agent, ref)
+def _recover_ref(agent, ref: dict, runner_pid: int, request_id: str, *, checkpoint=False) -> str:
+    scope = _resolve_stores(agent, ref, checkpoint=checkpoint)
     if scope is None:
         return "background_owner_scope_changed"
     home, store = scope

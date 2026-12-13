@@ -110,12 +110,16 @@ def _register_commit(control, item, operation, *, owner, watermark, curator_clos
         if refused:
             raise BackgroundCommitRefused(owner, watermark)
         control._committing[token] = owner
+        if item is not None:
+            item.commit_depth += 1
         control._commit_revision += 1
     try:
         yield
     finally:
         with control.lock:
             del control._committing[token]
+            if item is not None:
+                item.commit_depth -= 1
 
 
 def commit_transition_gate(operation: Callable[[], object], *, owner: str, watermark: object = None,
@@ -164,6 +168,7 @@ class BackgroundSlice:
         self.finished = False
         self.draining = False
         self.restart_parked = False
+        self.commit_depth = 0
 
     # LLM: 调用点必须已登记同claim的interruptible；关闭门后即时中断并拒新片，不触碰后继claim。
     # 函数用途: 保存原领取句柄，让宿主停止只命中这一片。
@@ -232,6 +237,27 @@ class BackgroundSlice:
             if reason:
                 out.append({"reason": reason, "ref": claim.claim_id})
         return out
+
+    def checkpoint_candidates(self, runner_start):
+        """Called under the existing commit gate. Copy identifiers only; no owner I/O."""
+        for claim in self.claims:
+            scheduler = self.restart_scheduler_claim.get(claim.claim_id)
+            scheduler_ref = None
+            if scheduler is not None:
+                scheduled, _reader = scheduler
+                scheduler_ref = {"run_id": scheduled.run_id, "claim_id": scheduled.claim_id,
+                                 "job_id": scheduled.run.get("job_id"),
+                                 "claim_epoch": scheduled.run.get("claim_epoch")}
+            for wake_id, _reader in self.restart_wake.get(claim.claim_id, ()):
+                storage = claim.claims.storage
+                yield {
+                    "thread_id": claim.thread_id, "claim_id": claim.claim_id,
+                    "claim_scope_id": claim.claim_scope_id or claim.thread_id,
+                    "owner_home": str(storage.resolve_compact_root().parent),
+                    "conversation_root": str(storage.root), "runner_start_time": runner_start,
+                    "pending_wake": wake_id, "scheduler_claim": scheduler_ref,
+                    "commit_unsettled": bool(self.commit_depth),
+                }
 
     def restart_resume_refs(self, *, deadline, runner_start, blockers):
         """核同一领取、当前执行账和未消费唤醒；复制已有恢复引用，不补写来源。"""
@@ -495,6 +521,8 @@ class BackgroundShutdown:
         self._restart_wake_proofs = {}
         self._restart_handoff_approved = False
         self._restart_deadline: float | None = None
+        self._update_checkpoint = False
+        self._update_commit_refs: list[tuple[BackgroundSlice, list[dict]]] = []
 
     @contextmanager
     def commit_scope(self):
@@ -523,6 +551,8 @@ class BackgroundShutdown:
     # 函数用途: 开始有界后台收尾，保留所有持久业务来源。
     def stop(self):
         with self.lock:
+            if self.stopping and self._update_checkpoint:
+                return
             if not self.stopping:
                 self.stopping = True
                 wait = _RESTART_SLICE_EXIT_WAIT_SECONDS if self._restart_handoff_approved else SHUTDOWN_WAIT_SECONDS
@@ -535,6 +565,44 @@ class BackgroundShutdown:
                     item.restart_parked = True
         for item in slices:
             item.interrupt()
+
+    def checkpoint_for_update(self, *, deadline):
+        """Freeze the same admission gate, not a second durable work queue.
+
+        A slice already in its commit section keeps responsibility for settling it;
+        its candidate is never permission to repeat an effect. The successor must
+        still verify every owner, original wake, claim, attempt and scheduler epoch.
+        """
+        runner_start = process_start_time(os.getpid())
+        with self.lock:
+            if self.stopping:
+                raise RuntimeError("background shutdown already started")
+            self.restart_paused = self._update_checkpoint = True
+            self._restart_deadline = deadline
+            refs = []
+            for item in self.slices:
+                if item.finished:
+                    continue
+                candidates = list(item.checkpoint_candidates(runner_start))
+                if not candidates:
+                    # 调度器可能刚领取但还没绑定会话。没有交接引用时原片必须自行归还领取。
+                    continue
+                refs.extend(candidates)
+                if item.commit_depth:
+                    self._update_commit_refs.append((item, candidates))
+                else:
+                    item.restart_parked = True
+            self._restart_handoff_approved = True
+            return refs
+
+    def finalize_update_commits(self):
+        """只复核冻结时正在提交的原片；不重采已释放或迟到的领取，不再等待。"""
+        with self.lock:
+            for item, candidates in self._update_commit_refs:
+                if not item.commit_depth:
+                    for ref in candidates:
+                        ref["commit_unsettled"] = False
+            self._update_commit_refs.clear()
 
     def pause_for_restart(self, *, deadline=None, cleanup_deadline=None, stop_requested=lambda: False):
         """关闭新片准入，给原工作自然收尾时间；可逆阶段不发送中断。"""
@@ -578,6 +646,12 @@ class BackgroundShutdown:
             _CURATOR_SLICE.reset(token)
             with self.lock:
                 self._curator_stores.pop(ref, None)
+
+    @property
+    def update_deadline(self) -> float | None:
+        """仅显式更新停机限制原本独立的各维护线程等待。"""
+        with self.lock:
+            return self._restart_deadline if self._update_checkpoint else None
 
     def restart_cleanup_wait(self, maximum):
         """收尾仍消费原绝对期限；普通停止沿原局部预算。"""
@@ -805,10 +879,22 @@ class BackgroundShutdown:
                     if self._host_deadline is None:
                         self._host_deadline = deadline
                     cutoff = self._host_deadline
+                if self._update_checkpoint:
+                    cutoff = self._restart_deadline
                 cutoff = min(cutoff, deadline)
             scoped = deadline is not None or self._restart_deadline is not None
         scope = gateway_terminal_cleanup_scope(deadline=cutoff) if scoped else nullcontext()
         with scope:
+            # Parked work already has a durable source. Only a commit that had
+            # entered before the freeze may need the remaining host budget.
+            if self._update_checkpoint:
+                while True:
+                    with self.lock:
+                        committing = bool(self._committing)
+                    remaining = cutoff - time.monotonic()
+                    if not committing or remaining <= 0:
+                        return self.blockers()
+                    time.sleep(min(.01, remaining))
             while blockers := self.blockers():
                 remaining = cutoff - time.monotonic()
                 if remaining <= 0:
@@ -828,9 +914,16 @@ class BackgroundShutdown:
                for lane, future in futures.items() if not future.done()]
         out.extend({'reason': 'background_curator_future_unsettled', 'ref': str(key)}
                    for key, future in curators.items() if not future.done())
-        out.extend({'reason': 'background_commit_in_flight', 'ref': owner} for owner in commits)
+        out.extend({'reason': 'background_commit_in_flight', 'ref': owner,
+                    **({"side_effect_state": "unknown"} if self._update_checkpoint else {})} for owner in commits)
         for item in slices:
-            out.extend(item.blockers())
+            if self._update_checkpoint:
+                # Per-claim reads, including potentially busy RuntimeDBs, belong to
+                # successor verification. Never pay one lock timeout per owner here.
+                if not item.finished or item.claims or item.workers:
+                    out.append({"reason": "background_checkpoint_pending", "ref": item.lane or "submitted_slice"})
+            else:
+                out.extend(item.blockers())
         return out
 
 

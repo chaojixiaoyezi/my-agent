@@ -27,8 +27,15 @@ from ..concurrency.restart_gate import (
     open_tool_gate,
     wait_until_no_executing_tools,
 )
+from . import daemon_metadata
 from .daemon_metadata import complete_process_identity
-from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES, project_refs, ref_count
+from .gateway_state_bounds import (
+    GATEWAY_STATE_MAX_BYTES,
+    project_gateway_state_lists,
+    project_refs,
+    ref_count,
+    refs_digest,
+)
 from .io import (
     _transient_read_failure,
     read_json_file_report,
@@ -39,6 +46,7 @@ from .paths import GatewayPaths
 
 HOSTING_GATEWAY_PID_ENV = "MY_AGENT_HOSTING_GATEWAY_PID"
 REQUEST_SCHEMA = "gateway_restart_request.v1"
+UPDATE_CHECKPOINT = "gateway_update_checkpoint.v1"
 COMPLETED_SCHEMA = "gateway_restart_completed.v1"
 STATE_SCHEMA = "gateway_restart_state.v1"
 # 重启循环守卫窗口 10 分钟：窗口内连续重启达到上限就停止自动重启。
@@ -47,6 +55,8 @@ LOOP_GUARD_WINDOW_SECONDS = 600.0
 LOOP_GUARD_LIMIT_COUNT = 3
 # 重启标记文件超过 10 分钟视为过期：避免旧标记误判为新重启。
 MARKER_MAX_AGE_SECONDS = 600.0
+# 两代 Gateway 共用墙钟时间戳；容忍校时回拨最多 60 秒，不延长普通标记的过期时间。
+MARKER_MAX_FUTURE_SKEW_SECONDS = 60.0
 CONTINUATION_EVENT_TYPE = "gateway_restart_completed"
 CANCELLED_EVENT_TYPE = "gateway_restart_cancelled"
 # 排空轮询间隔 0.25 秒：平滑等待在途请求排空后重启。
@@ -144,6 +154,28 @@ def restart_budget_options(config):
     }
 
 
+def update_checkpoint_requested(request: dict) -> bool:
+    """Only the explicitly versioned offline request can select checkpoint stop."""
+    return request.get("operation") == "stop_for_update" and request.get("update_policy") == UPDATE_CHECKPOINT
+
+
+def update_checkpoint_ready(marker: dict) -> bool:
+    """Never treat a pending checkpoint, an ordinary drain or a changed process as a transfer."""
+    cleanup = marker.get("cleanup_result")
+    refs = marker.get("update_resume_refs")
+    identity = complete_process_identity(marker.get("old_process_identity"))
+    return bool(
+        update_checkpoint_requested(marker) and marker.get("schema") == COMPLETED_SCHEMA
+        and identity is not None and identity == marker.get("target_process_identity")
+        and identity["pid"] == marker.get("old_pid") == marker.get("target_pid")
+        and marker.get("request_id") and isinstance(cleanup, dict)
+        and cleanup.get("status") == "update_checkpoint" and cleanup.get("handover_allowed") is True
+        and cleanup.get("predecessor_exit_required") is True and not cleanup.get("cleanup_error")
+        and isinstance(refs, list) and cleanup.get("checkpoint_count") == len(refs)
+        and cleanup.get("checkpoint_digest") == refs_digest(refs)
+    )
+
+
 def restart_receipt(*, operation="restart", mode="graceful", fast_timeout_seconds=2.0, turn_wait_seconds=0.0,
                     drain_timeout_seconds=0.0, http_capacity=None, handover_timeout_seconds=None):
     fast = mode == "fast" and operation == "restart"
@@ -185,6 +217,9 @@ def render_restart_receipt(receipt):
         if 0 < drain < total:
             budget_text += f"，工具排空阶段最多 {drain:g} 秒"
     mode = "快速模式" if receipt["mode"] == "fast" else "排空模式"
+    if receipt["mode"] == "checkpoint":
+        mode = "更新交接"
+        budget_text = f"停机总预算 {budgets['handover_seconds']:g} 秒"
     wait = min(budgets["turn_wait_seconds"], budgets.get("handover_seconds", math.inf))
     phases = [f"{phase['name']} {phase['ms']:.1f} ms" if phase["status"] == "complete"
               else f"{phase['name']} {phase['status']}"
@@ -273,6 +308,7 @@ def submit_restart_request(
     now: float | None = None,
     config: object | None = None,
     target_identity: dict[str, object] | None = None,
+    update_timeout_seconds: float | None = None,
 ) -> dict[str, object]:
     if operation not in {"restart", "stop_for_update"}:
         raise ValueError("排空操作无效")
@@ -291,13 +327,24 @@ def submit_restart_request(
     planned = restart_receipt(operation=operation, **restart_budget_options(config),
                               http_capacity=live_restart_capacity(paths, target_pid))
 
+    checkpoint = update_timeout_seconds is not None
+    if checkpoint:
+        if (operation != "stop_for_update" or target_identity is None
+                or not math.isfinite(update_timeout_seconds) or not 0 < update_timeout_seconds <= 15):
+            raise ValueError("快速更新停机须指定完整进程身份和不超过 15 秒的正时限")
+        planned.update(mode="checkpoint", budgets={
+            "turn_wait_seconds": 0.0, "drain_seconds": 0.0, "handover_seconds": update_timeout_seconds,
+        })
+
     def updater(existing: dict) -> dict:
         incumbent_identity = existing.get("target_process_identity")
         if (existing.get("schema") == REQUEST_SCHEMA
                 and existing.get("status") in {"pending", "cleanup_started"}
+                and not _pending_checkpoint_expired(existing, now=current)
                 and existing.get("target_pid") == target_pid
                 and (target_identity is None or incumbent_identity in (None, target_identity))):
-            if existing.get("operation", "restart") != operation:
+            if (existing.get("operation", "restart") != operation
+                    or update_checkpoint_requested(existing) != checkpoint):
                 outcome.update(status="conflict")
                 return existing
             extra = list(existing.get("additional_requesters") or [])
@@ -311,6 +358,7 @@ def submit_restart_request(
             "request_id": f"gwrestart-{int(current)}-{uuid.uuid4().hex[:12]}",
             "status": "pending",
             "operation": operation,
+            **({"update_policy": UPDATE_CHECKPOINT} if checkpoint else {}),
             "target_pid": int(target_pid),
             **({"target_process_identity": target_identity} if target_identity is not None else {}),
             "reason": str(reason or "").strip()[:200],
@@ -381,7 +429,31 @@ def pending_restart_request(paths: GatewayPaths, *, pid: int, blocking: bool = T
     payload = read_json_file_report(restart_request_path(paths), blocking=blocking).payload or {}
     if payload.get("schema") != REQUEST_SCHEMA or payload.get("status") != "pending":
         return None
+    if "update_policy" in payload:
+        receipt = payload.get("restart_receipt")
+        budgets = receipt.get("budgets") if isinstance(receipt, dict) else None
+        timeout = budgets.get("handover_seconds") if isinstance(budgets, dict) else None
+        target = complete_process_identity(payload.get("target_process_identity"))
+        if (not update_checkpoint_requested(payload) or not target or target["pid"] != pid
+                or type(timeout) not in (int, float) or not 0 < timeout <= 15
+                or receipt.get("mode") != "checkpoint"):
+            return None
     return payload if payload.get("target_pid") == pid else None
+
+
+def _pending_checkpoint_expired(request: dict, *, now: float) -> bool:
+    # 普通排空仍由原宿主裁决到期/取消，后来的发起方只能合并或收到冲突。
+    if not update_checkpoint_requested(request):
+        return False
+    requested_at = request.get("requested_at")
+    if (request.get("status") != "pending" or type(requested_at) not in (float, int)
+            or not math.isfinite(requested_at)):
+        return False
+    receipt = request.get("restart_receipt")
+    budgets = receipt.get("budgets") if isinstance(receipt, dict) else None
+    timeout = budgets.get("handover_seconds") if isinstance(budgets, dict) else None
+    return (type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0
+            and restart_request_remaining(request, timeout, now=now) <= 0)
 
 
 def restart_request_remaining(request: dict, budget: float, *, now: float) -> float:
@@ -405,7 +477,8 @@ def admit_restart_request(paths: GatewayPaths, request: dict, *, process_identit
     def update(current):
         nonlocal admitted, reason
         if (current.get("schema") != REQUEST_SCHEMA or current.get("status") != "pending"
-                or not _same_restart_request(current, request)):
+                or not _same_restart_request(current, request)
+                or (update_checkpoint_requested(request) and current.get("restart_receipt") != request.get("restart_receipt"))):
             return current
         target_identity = current.get("target_process_identity")
         if target_identity is not None and target_identity != process_identity:
@@ -430,7 +503,7 @@ def admit_restart_request(paths: GatewayPaths, request: dict, *, process_identit
 def _same_restart_request(current: dict, request: dict) -> bool:
     return bool(request.get("request_id")) and all(
         current.get(key) == request.get(key)
-        for key in ("request_id", "target_pid", "target_process_identity", "requested_at")
+        for key in ("request_id", "target_pid", "target_process_identity", "requested_at", "operation", "update_policy")
     )
 
 
@@ -481,6 +554,17 @@ def run_restart_drain(
 
     def finish(result, blockers=()):
         return {**result, "restart_receipt": receipt_with_blockers(receipt, blockers)}
+
+    if update_checkpoint_requested(request):
+        # No turn wait and no per-tool wait. Existing durable operation ledgers, not this
+        # marker, determine whether anything may be retried after physical exit.
+        if stop_requested():
+            return {"ok": False, "reason": "stop_requested", "request_id": request_id}
+        _set_phase("exiting", request_id)
+        close_tool_gate()
+        tools = executing_tool_snapshot(limit=None)
+        return {"ok": True, "request_id": request_id, "active_turns_at_exit": int(active_turns()),
+                "restart_receipt": receipt_with_blockers(planned, tools), "unresolved_operation_refs": tools}
 
     _set_phase("turn_wait", request_id)
     report = on_progress or (lambda _facts: None)
@@ -645,8 +729,24 @@ def _read_restart_marker(path: Path) -> dict[str, object] | None:
     return marker if isinstance(marker, dict) else None
 
 
-# LLM: 新进程启动时、启动恢复之前调用一次；只在旧进程号已不存活且标记未超过 MARKER_MAX_AGE_SECONDS 时返回标记
-# （证明是刚排空完的计划内重启）；默认仍按原时点删除标记。内部consume=False复用同一判据只读预检，不授计划重启权。
+def _confirmed_restart_exit(marker: dict, old_pid: int, cleanup: object) -> bool:
+    """两阶段交接不能退回早期的裸 PID 格式。缺证时保留原件，由普通启动恢复独立核对各请求租约。"""
+    identity = complete_process_identity(marker.get("old_process_identity"))
+    request_id = marker.get("request_id")
+    if (identity is None or identity["pid"] != old_pid or not isinstance(cleanup, dict)
+            or not isinstance(request_id, str) or not request_id.strip()):
+        return False
+    # 旧版可不带受理目标身份；若有，最终发布者必须仍是受理时指定的同一代。
+    target = marker.get("target_pid", old_pid)
+    publisher = cleanup.get("pid", old_pid)
+    if (type(target) is not int or target != old_pid or type(publisher) is not int or publisher != old_pid
+            or ("target_process_identity" in marker
+                and complete_process_identity(marker["target_process_identity"]) != identity)):
+        return False
+    return daemon_metadata.process_identity_is_live(identity) is False
+
+
+# 预检和消费核对同一旧代。PID 可复用，出生信息未知不等于已退出。
 # 函数用途: 默认消费原完成标记；不支持B4的协调者可只读确认并保留标记，不能先删除再拒绝。
 def consume_restart_marker(
     paths: GatewayPaths,
@@ -666,19 +766,52 @@ def consume_restart_marker(
         marker = _read_restart_marker(path) or {}
     if marker.get("schema") != COMPLETED_SCHEMA or (expected_marker is not None and marker != expected_marker):
         return None
-    old_pid = int(marker.get("old_pid") or 0)
-    if old_pid <= 0 or old_pid_alive(old_pid):
+    old_pid = marker.get("old_pid")
+    if type(old_pid) is not int or old_pid <= 0:
         return None
+    drained_at = marker.get("drained_at")
+    current = time.time() if now is None else float(now)
+    if (type(drained_at) not in (int, float) or drained_at <= 0
+            or (type(drained_at) is float and not math.isfinite(drained_at)) or not math.isfinite(current)):
+        return None
+    if drained_at > current + MARKER_MAX_FUTURE_SKEW_SECONDS:
+        logging.getLogger(__name__).warning(
+            "gateway_restart_marker_refused reason=drained_at_too_far_in_future max_skew_seconds=%g "
+            "side_effect_state=marker_retained next_step=核对两代 Gateway 的系统时间，同步时钟后重新确认交接标记",
+            MARKER_MAX_FUTURE_SKEW_SECONDS,
+        )
+        return None
+    checkpoint = update_checkpoint_requested(marker)
     cleanup = marker.get("cleanup_result")
-    if isinstance(cleanup, dict) and (cleanup.get("status") not in {"clean_drain", "forced_after_drain_timeout", "safe_model_handoff", "safe_background_handoff"}
-                                      or cleanup.get("handover_allowed") is not True):
+    if ("old_process_identity" in marker or "target_process_identity" in marker
+            or "cleanup_result" in marker or marker.get("operation") == "stop_for_update"):
+        if not _confirmed_restart_exit(marker, old_pid, cleanup):
+            return None
+    elif old_pid_alive(old_pid):
+        # 只兼容早于两阶段收尾且不含代次字段的普通排空标记。
         return None
-    if (isinstance(cleanup, dict) and cleanup.get("status") == "safe_model_handoff"
-            and (marker.get("restart_mode") != "fast" or cleanup.get("predecessor_exit_required") is not True)):
-        return None
-    if (isinstance(cleanup, dict) and cleanup.get("status") == "safe_background_handoff"
-            and (cleanup.get("predecessor_exit_required") is not True or not marker.get("background_resume_refs"))):
-        return None
+    if checkpoint:
+        if not update_checkpoint_ready(marker):
+            return None
+        # An offline upgrade can outlast the ordinary ten-minute restart TTL.
+        # Never extend that TTL across a different host or a superseding decision.
+        state = read_json_file_report(paths.state).payload or {}
+        if (state.get("restart_request_id") != marker["request_id"]
+                or state.get("pid") != old_pid or state.get("process_identity") != marker["old_process_identity"]
+                or state.get("started_at") != marker.get("old_process_started_at")
+                or state.get("cleanup_result") != project_gateway_state_lists(cleanup)):
+            return None
+    elif isinstance(cleanup, dict):
+        status = cleanup.get("status")
+        if (status not in ("clean_drain", "forced_after_drain_timeout", "safe_model_handoff", "safe_background_handoff")
+                or cleanup.get("handover_allowed") is not True):
+            return None
+        if (status == "safe_model_handoff"
+                and (marker.get("restart_mode") != "fast" or cleanup.get("predecessor_exit_required") is not True)):
+            return None
+        if (status == "safe_background_handoff"
+                and (cleanup.get("predecessor_exit_required") is not True or not marker.get("background_resume_refs"))):
+            return None
     if consume:
         try:
             with locked_json_path(path):
@@ -688,8 +821,7 @@ def consume_restart_marker(
                 path.unlink()
         except (FileNotFoundError, ValueError):
             return None
-    current = time.time() if now is None else float(now)
-    if current - float(marker.get("drained_at") or 0.0) > MARKER_MAX_AGE_SECONDS:
+    if not checkpoint and current - drained_at > MARKER_MAX_AGE_SECONDS:
         return None
     return marker
 

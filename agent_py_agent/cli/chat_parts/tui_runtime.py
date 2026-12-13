@@ -3273,6 +3273,8 @@ def _close_resumed_turn_generation(
             )
         adapter._open_tool_blocks.clear()
         adapter._resume_generation += 1
+        if payload.get("silent") is True:
+            return True
         cause = str(payload.get("cause") or "").strip()
         adapter._publish(
             "system_message",

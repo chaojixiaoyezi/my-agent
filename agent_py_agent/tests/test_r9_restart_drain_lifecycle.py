@@ -10,6 +10,7 @@ from agent_py_agent.agent.conversation.background_shutdown import (
     BackgroundShutdown,
     BackgroundSlice,
 )
+from agent_py_agent.agent.gateway_parts import daemon_metadata
 from agent_py_agent.agent.gateway_parts import restart_service as service
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -73,7 +74,7 @@ def test_update_requires_exact_cleanup_proof_even_after_process_exit(tmp_path, m
     ctx = context(tmp_path, monkeypatch)
     pid = ctx.process_identity['pid']
     monkeypatch.setattr(handover, 'build_process_identity', lambda p: dict(ctx.process_identity))
-    monkeypatch.setattr(handover, 'is_pid_alive', lambda p: False)
+    monkeypatch.setattr(daemon_metadata, 'process_identity_is_live', lambda identity: False)
     original = handover.submit_restart_request
     def submit(*args, **kwargs):
         report = original(*args, **kwargs)

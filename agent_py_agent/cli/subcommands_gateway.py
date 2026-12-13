@@ -80,6 +80,10 @@ def _add_gateway_start_stop_subcommands(gateway_sub):
         action="store_true",
         help="仅与 --stop-background 同用：只停止所属任务/运行已明确终态的后台进程，保留活跃与未知状态进程",
     )
+    gateway_stop.add_argument(
+        "--update", action="store_true",
+        help="离线更新：立即停止接单，保存待核对工作，等本代退出；--timeout 只可缩短默认 15 秒总预算，不强杀",
+    )
     gateway_stop.add_argument("--drain", action="store_true", help="沿安全重启原排空合同停止，用于离线更新；超时不强杀")
     gateway_stop.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_stop"))
 

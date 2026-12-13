@@ -45,6 +45,7 @@ from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.tooling.models import BaseTool, ToolHandlerOutcome
 from agent_py_agent.cli import gateway_restart_handover as handover
 from agent_py_agent.cli.models import GatewayRunContext
+from agent_py_agent.tests._restart_marker import consume_for_generation
 from agent_py_agent.tests._tool_runtime_harness import (
     execute_canonical_test_call,
     make_test_model_spec,
@@ -277,14 +278,14 @@ def test_restart_under_load_preserves_request_and_foreground_handoff(tmp_path, m
     assert drained["ok"] and phases == ["turn_wait", "tool_drain"]
     assert restart_gate.executing_tool_count() == 0 and restart_gate.tool_gate_closed()
     marker = handover._mark_drained_restart(context, request, drained)["restart"]
-    assert restart_service.consume_restart_marker(paths, old_pid_alive=lambda _pid: False) is None
+    assert consume_for_generation(monkeypatch, context, alive=False) is None
     write_json_file_atomic(paths.state, {"pid": os.getpid(), "status": "stopped",
         "started_at": 900.0, "process_identity": identity})
     cleanup = handover.finalize_restart_cleanup(context, marker, {
         "drain_complete": True, "alive_threads": [], "background_blockers": [], "unresolved_operation_refs": []})
     assert cleanup["status"] == "clean_drain" and cleanup["handover_allowed"]
-    assert restart_service.consume_restart_marker(paths, old_pid_alive=lambda _pid: True) is None
-    successor_marker = restart_service.consume_restart_marker(paths, old_pid_alive=lambda _pid: False)
+    assert consume_for_generation(monkeypatch, context, alive=True) is None
+    successor_marker = consume_for_generation(monkeypatch, context, alive=False)
     assert successor_marker["request_id"] == request["request_id"]
     report = recovery.recover_gateway_processing_requests_report(paths, startup=True, planned_restart=True)
     assert report.load_errors == [] and report.summary["requeued"] == 1

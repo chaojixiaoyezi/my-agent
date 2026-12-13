@@ -4,11 +4,11 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.conversation import background_restart_recovery
-from agent_py_agent.agent.gateway_parts import restart_service
+from agent_py_agent.agent.gateway_parts import daemon_metadata, restart_service
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings.config import AgentConfig
-from agent_py_agent.cli import gateway_process, gateway_restart_handover
+from agent_py_agent.cli import gateway_process
 
 
 @pytest.mark.parametrize("transient_failure", [False, True])
@@ -23,8 +23,7 @@ def test_background_marker_stays_until_exact_recovery_precedes_generic_startup(t
         cleanup_result={"status": "safe_background_handoff", "handover_allowed": True, "predecessor_exit_required": True},
     )
     marker_path = restart_service.restart_completed_path(paths)
-    monkeypatch.setattr(gateway_restart_handover, "is_pid_alive", lambda pid: False)
-    monkeypatch.setattr(gateway_process, "is_pid_alive", lambda pid: False)
+    monkeypatch.setattr(daemon_metadata, "process_identity_is_live", lambda identity: False)
     sequence = []
     agent = SimpleNamespace(config=AgentConfig(), subagents=SimpleNamespace(workspace=tmp_path / "subagents"))
 

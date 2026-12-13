@@ -16,7 +16,7 @@ import pytest
 
 from agent_py_agent.agent.conversation import decision_policy
 from agent_py_agent.agent.conversation.control_commands import ConversationControlCommand
-from agent_py_agent.agent.gateway_parts import restart_service
+from agent_py_agent.agent.gateway_parts import daemon_metadata, restart_service
 from agent_py_agent.agent.gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
 from agent_py_agent.agent.gateway_parts.gateway_state_bounds import ref_count
 from agent_py_agent.agent.gateway_parts.http_service import (
@@ -408,7 +408,8 @@ def test_conflicting_operations_are_refused_immediately_at_every_entry(tmp_path,
     before = _incumbent(paths, incumbent, pid)
     monkeypatch.setattr(gateway_restart_handover, "get_running_pid", lambda _path: pid)
     monkeypatch.setattr(gateway_restart_handover, "is_pid_alive", lambda _pid: True)
-    monkeypatch.setattr(gateway_restart_handover, "build_process_identity", lambda _pid: {"pid": pid, "start_time": 10})
+    identity = {"host_id": "fixture", "pid": pid, "start_time": 10}
+    monkeypatch.setattr(gateway_restart_handover, "build_process_identity", lambda _pid: identity)
     monkeypatch.setattr(gateway_restart_handover, "refuse_stopping_hosting_gateway", lambda _pid: False)
     clock = _forbid_sleep(monkeypatch)
     agent = _admin_agent()
@@ -536,9 +537,10 @@ def test_bounded_drain_keeps_update_stop_on_its_request(tmp_path, monkeypatch, c
     paths = gateway_paths_from_root(tmp_path / "gateway")
     paths.root.mkdir(parents=True)
     pid = 4242
-    identity = {"pid": pid, "start_time": 11.0}
+    identity = {"host_id": "fixture", "pid": pid, "start_time": 11}
     alive = {"value": True}
-    monkeypatch.setattr(gateway_restart_handover, "is_pid_alive", lambda _pid: alive["value"])
+    monkeypatch.setattr(daemon_metadata, "process_identity_is_live",
+                        lambda observed: alive["value"] if observed == identity else None)
     monkeypatch.setattr(gateway_restart_handover, "build_process_identity", lambda _pid: identity)
 
     def tick(now):
@@ -569,9 +571,13 @@ def test_offline_stop_waits_once_for_original_exit_after_on_time_marker(tmp_path
     paths = gateway_paths_from_root(tmp_path / "gateway")
     paths.root.mkdir()
     pid = 4242
-    identity = {"pid": pid, "start_time": 11.0}
-    monkeypatch.setattr(gateway_restart_handover, "is_pid_alive",
-                        lambda _pid: exited_at is None or clock.now < exited_at)
+    identity = {"host_id": "fixture", "pid": pid, "start_time": 11}
+
+    def generation_alive(observed):
+        assert observed == identity
+        return exited_at is None or clock.now < exited_at
+
+    monkeypatch.setattr(daemon_metadata, "process_identity_is_live", generation_alive)
     monkeypatch.setattr(gateway_restart_handover, "build_process_identity", lambda _pid: identity)
 
     def tick(now):

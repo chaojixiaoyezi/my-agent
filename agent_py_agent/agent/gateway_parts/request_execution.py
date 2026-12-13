@@ -418,6 +418,8 @@ def _turn_resumed_host_notice(request: dict, request_id: str) -> HostNotice | No
     if not request_binding.gateway_request_is_active_turn_recovery(request, request_id):
         return None
     marker = request.get("active_turn_recovery")
+    if isinstance(marker, dict) and marker.get("update_notice") is False:
+        return None
     cause = str(marker.get("cause") or "").strip() if isinstance(marker, dict) else ""
     return host_notice("gateway_turn_resume", cause or "resumed", turn_resumed_notice_text(cause))
 
@@ -1301,7 +1303,8 @@ def _publish_gateway_turn_resumed(writer: BufferedChunkStreamWriter, request: di
     if not request_binding.gateway_request_is_active_turn_recovery(request, request_id):
         return
     marker = request.get("active_turn_recovery")
-    writer.write_turn_resumed(str(marker.get("cause") or "") if isinstance(marker, dict) else "")
+    options = {"silent": True} if isinstance(marker, dict) and marker.get("update_notice") is False else {}
+    writer.write_turn_resumed(str(marker.get("cause") or "") if isinstance(marker, dict) else "", **options)
 
 
 def _acknowledge_gateway_history_preparation(context, conversation):

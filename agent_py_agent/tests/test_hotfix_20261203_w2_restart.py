@@ -25,14 +25,15 @@ from agent_py_agent.agent.conversation.runtime import (
     BackgroundMainAgentScheduler,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.gateway_parts import daemon_metadata, restart_service
 from agent_py_agent.agent.gateway_parts import io as gateway_io
-from agent_py_agent.agent.gateway_parts import restart_service
 from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.memory_store.curator_lease import renew_curator_lease
 from agent_py_agent.agent.memory_store.curator_state import MemoryCuratorStateStore
 from agent_py_agent.cli import gateway_restart_handover as handover
+from agent_py_agent.tests._restart_marker import consume_for_generation
 
 
 @pytest.fixture
@@ -58,7 +59,7 @@ def _request(context, operation):
 
 
 @pytest.mark.parametrize("operation", ["restart", "stop_for_update"])
-def test_pending_wake_is_retained_in_exact_handoff(context, tmp_path, capsys, operation):
+def test_pending_wake_is_retained_in_exact_handoff(context, tmp_path, capsys, operation, monkeypatch):
     store = ConversationStore(tmp_path / "conversations")
     thread_id = "thread"
     store.threads.write(ConversationThread(thread_id=thread_id, canonical_user_id="owner"))
@@ -88,7 +89,7 @@ def test_pending_wake_is_retained_in_exact_handoff(context, tmp_path, capsys, op
             "background_slice_running", "background_future_unsettled",
         }
         assert wake.wake_signal_id == store.wakes.pending_one(wake.wake_signal_id).wake_signal_id
-        assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: False) is None
+        assert consume_for_generation(monkeypatch, context, alive=False) is None
         control.stop()
         assert item.restart_parked and item.draining
         # 这个 future 和 observe 均在本线程构造，不会自行退出。直接观察原阻塞，
@@ -97,8 +98,8 @@ def test_pending_wake_is_retained_in_exact_handoff(context, tmp_path, capsys, op
             "drain_complete": False, "background_blockers": control.blockers(), "alive_threads": [],
         }, proof_deadline=report["final_proof_deadline"])
         assert final["status"] == "safe_background_handoff" and final["handover_allowed"]
-        assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: True) is None
-        successor = restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: False)
+        assert consume_for_generation(monkeypatch, context, alive=True) is None
+        successor = consume_for_generation(monkeypatch, context, alive=False)
         assert successor["background_resume_refs"] == marker["background_resume_refs"]
         notice = capsys.readouterr().err
         assert "后台会话或定时任务" in notice and "续办" in notice and marker["request_id"] in notice
@@ -157,7 +158,7 @@ def test_no_work_immediately_records_clean_handoff(context, monkeypatch):
     assert cleanup["status"] == "clean_drain" and cleanup["handover_allowed"]
 
 
-def test_late_hard_blocker_refuses_prepared_handoff(context):
+def test_late_hard_blocker_refuses_prepared_handoff(context, monkeypatch):
     request = _request(context, "stop_for_update")
     marker = restart_service.mark_restart_drained(
         context.paths,
@@ -170,7 +171,7 @@ def test_late_hard_blocker_refuses_prepared_handoff(context):
         "background_blockers": [{"reason": "background_operation_unsettled", "ref": "original"}],
     })
     assert not cleanup["handover_allowed"]
-    assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: False) is None
+    assert consume_for_generation(monkeypatch, context, alive=False) is None
 
 
 def test_running_writer_prevents_handoff_even_with_legacy_force(context):
@@ -213,8 +214,9 @@ def test_offline_update_waits_for_exact_predecessor_exit(context, tmp_path, caps
     original_identity = {**context.process_identity, "start_time": "different"} if wrong_birth else context.process_identity
     monkeypatch.setattr(handover, "build_process_identity", lambda pid: original_identity)
 
-    def predecessor_alive(pid):
-        assert pid == os.getpid()
+    def predecessor_alive(identity):
+        assert identity == original_identity
+        pid = identity["pid"]
         request = restart_service.pending_restart_request(context.paths, pid=pid)
         observations.append(request)
         if request:
@@ -234,7 +236,8 @@ def test_offline_update_waits_for_exact_predecessor_exit(context, tmp_path, caps
             assert finalized["handover_allowed"], finalized["unresolved_operation_refs"]
         return wrong_birth
 
-    monkeypatch.setattr(handover, "is_pid_alive", predecessor_alive)
+    monkeypatch.setattr(daemon_metadata, "process_identity_is_live", predecessor_alive)
+    monkeypatch.setattr(handover, "is_pid_alive", lambda pid: pid == os.getpid())
     with control.observe(None, lane=("owner", thread_id)):
         observe_background_claim(claim, pending_wakes=((wake.wake_signal_id, store.wakes.pending_one),))
         result = handover.safe_stop_for_update(context.agent, context.paths, os.getpid())

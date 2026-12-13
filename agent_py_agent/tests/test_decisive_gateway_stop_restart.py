@@ -73,6 +73,7 @@ from agent_py_agent.cli import gateway_process
 from agent_py_agent.cli import gateway_restart_handover as handover
 from agent_py_agent.cli.models import GatewayRunCleanupRequest
 from agent_py_agent.cli.parser import build_parser
+from agent_py_agent.tests._restart_marker import consume_for_generation
 from agent_py_agent.tests.test_rework_restart_parked_turn_handover import (
     _context as _standalone_context,
 )
@@ -370,9 +371,9 @@ def test_fast_handover_carries_unsettled_background_and_strict_modes_cancel(
     result = handover.finalize_restart_cleanup(context, marker, cleanup)
     assert (result["status"], result["handover_allowed"], result["predecessor_exit_required"]) == (
         "forced_after_drain_timeout", True, True)
-    assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: True) is None, \
+    assert consume_for_generation(monkeypatch, context, alive=True) is None, \
         "接班须等旧进程真正退出"
-    successor = restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: False)
+    successor = consume_for_generation(monkeypatch, context, alive=False)
     assert successor["cleanup_result"]["status"] == "forced_after_drain_timeout"
     assert item.claims and item.finished, "强制交接不撤销、也不伪造结清原后台责任"
 
@@ -395,8 +396,8 @@ def test_fast_forced_handover_spawns_successor_after_real_cleanup(tmp_path, monk
     assert (cleanup["status"], cleanup["handover_allowed"], cleanup["predecessor_exit_required"]) == (
         "forced_after_drain_timeout", True, True)
     assert [row.get("operation_id") for row in cleanup["unresolved_operation_refs"]] == ["slow-write"]
-    assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: True) is None
-    assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: False) is not None
+    assert consume_for_generation(monkeypatch, context, alive=True) is None
+    assert consume_for_generation(monkeypatch, context, alive=False) is not None
 
 
 # ---------------------------------------------------------------- 6. 启动续跑：真实链路，旧代被果断重启 / fast 强制交接打断后由接班进程续跑
@@ -494,7 +495,7 @@ def _start_old_gateway(root: Path, owner: str, hold: str, patch):
 class _ForcedFastHandover:
     def __init__(self, paths) -> None:
         self.paths = paths
-        self.identity = {"pid": os.getpid(), "start_time": "old-gateway-birth", "host_id": "fixture"}
+        self.identity = daemon_metadata.build_process_identity()
         config = SimpleNamespace(gateway_restart_mode="fast", gateway_restart_fast_timeout_seconds=.05,
                                  gateway_restart_handover_timeout_seconds=_WAIT)
         self.context = SimpleNamespace(paths=paths, process_identity=self.identity, process_started_at=1.0,

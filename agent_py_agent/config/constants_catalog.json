@@ -7868,6 +7868,14 @@
       "description": "重启标记文件超过 10 分钟视为过期：避免旧标记误判为新重启。"
     },
     {
+      "name": "MARKER_MAX_FUTURE_SKEW_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/restart_service.py",
+      "value": 60.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "两代 Gateway 共用墙钟时间戳；容忍校时回拨最多 60 秒，不延长普通标记的过期时间。"
+    },
+    {
       "name": "_POLL_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/restart_service.py",
       "value": 0.25,
