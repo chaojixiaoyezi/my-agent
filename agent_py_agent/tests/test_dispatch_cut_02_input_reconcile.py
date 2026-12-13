@@ -15,6 +15,7 @@ from agent_py_agent.agent.gateway_parts import (
     input_delivery_service,
     recovery_pending_index,
 )
+from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.io import readonly_sqlite, verified_read_cache
 from agent_py_agent.agent.runtime_db.recovery_guard import request_runtime_db_recovery
@@ -103,8 +104,10 @@ def test_input_reconcile_equivalence_writes_renames_deletions_and_recovery_inten
     )
     assert s2 == s1
 
-    # (1) Write new Feishu receipt -> directory mtime changes -> cache bypassed & receipt discovered in index.
-    new_rcpt = _write_receipt(receipt_dir, "rcpt-feishu-002", owner_id="feishu-user-syn-02")
+    # (1) Product receipt write (pre-write registration) -> cache bypassed & receipt reconciled on the next pass.
+    new_rcpt = input_delivery_service.gateway_input_receipt_path(paths, "rcpt-feishu-002")
+    write_json_file_atomic(new_rcpt, {"schema_version": "gateway_input_receipt.v1", "id": "rcpt-feishu-002",
+                                      "owner_id": "feishu-user-syn-02", "state": "consumed"})
     s3 = input_delivery_service.reconcile_gateway_input_receipts(
         paths, agent, limit=16, deadline=time.monotonic() + 5.0,
     )
@@ -113,13 +116,19 @@ def test_input_reconcile_equivalence_writes_renames_deletions_and_recovery_inten
         row = db.execute("SELECT request_id FROM entries WHERE kind='receipt' AND request_id='rcpt-feishu-002'").fetchone()
     assert row == ("rcpt-feishu-002",)
 
-    # (2) Rename receipt -> directory changes -> no stale settled claim.
+    # (2) Unregistered rename in the same directory: R5-D no longer rescans the whole directory on every directory
+    #     change; the hourly full discovery pass is the safety net and finds the new name once it is due.
     renamed = receipt_dir / "rcpt-tui-002.json"
     os.replace(new_rcpt, renamed)
+    with recovery_pending_index.RecoveryPendingIndex(paths.root).connect() as db:
+        db.execute("UPDATE meta SET value=? WHERE key='scan_after_receipt'", (str(time.time() - 1.0),))
     s4 = input_delivery_service.reconcile_gateway_input_receipts(
         paths, agent, limit=16, deadline=time.monotonic() + 5.0,
     )
     assert s4.get("receipt_domain_settled") is not True
+    with recovery_pending_index.RecoveryPendingIndex(paths.root)._read_connection() as db:
+        row = db.execute("SELECT request_id FROM entries WHERE kind='receipt' AND request_id='rcpt-tui-002'").fetchone()
+    assert row == ("rcpt-tui-002",)
 
     # (3) Delete receipt -> directory changes -> no stale settled claim.
     renamed.unlink()

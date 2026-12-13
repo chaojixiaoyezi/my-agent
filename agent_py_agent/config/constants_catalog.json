@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2034,
+  "count": 2037,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7492,6 +7492,22 @@
       "description": "退避仅为调度提示；精确版本仍由原待核索引持久保存。"
     },
     {
+      "name": "_IDLE_PROOF_MAX_AGE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "空载证明最长沿用秒数；到期必须重新读库，兜住同一时间粒度内大小不变、戳看不出的写入。"
+    },
+    {
+      "name": "_IDLE_PROOF_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
+      "value": 64,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "空载证明表的容量上限，超出按最久未用淘汰。"
+    },
+    {
       "name": "_INPROC_AUDIT_MAX_CURSORS",
       "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
       "value": 512,
@@ -7522,6 +7538,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "目录即使静置也必须重新开始完整发现的最长间隔。"
+    },
+    {
+      "name": "_WRITE_TOKEN_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
+      "value": 512,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "写代次令牌表的容量上限，超出按最久未用淘汰；淘汰后取到的是新令牌，只会让空载证明多读一次库。"
     },
     {
       "name": "MAX_PUSH_BYTES",

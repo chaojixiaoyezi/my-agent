@@ -214,7 +214,7 @@ def _connect(
     from ..io.readonly_sqlite import _projection_directory, _regular_identity
     from ..io.sqlite_pool import open_budgeted_sqlite
     from .io import _armed_request_deadline
-    from .recovery_pending_index import private_projection_connection
+    from .recovery_pending_index import note_projection_write, private_projection_connection
 
     path = _ledger(paths)
     try:
@@ -238,29 +238,38 @@ def _connect(
                 for suffix in ("-journal", "-wal", "-shm"):
                     _regular_identity(path.with_name(path.name + suffix))
                 options = {"uri": True, "timeout": max(0.0, deadline - time.monotonic())}
-                with closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", **options)) as conn, conn:
-                    verify()
-                    if _regular_identity(path) != identity:
-                        raise OSError("gateway inbox ledger changed during connect")
-                    version = conn.execute("PRAGMA user_version").fetchone()[0]
-                    if version not in (0, 1):
-                        raise OSError("gateway inbox ledger schema is unsupported")
-                    if version == 1:
-                        conn.execute("PRAGMA synchronous=NORMAL")
-                        conn.execute("PRAGMA cache_size=-256")
-                        conn.execute("PRAGMA journal_size_limit=262144")
-                        if not require_budget_before_commit:
-                            # 申请连接和等待写锁共用一个预算，预算耗尽时不开始删除。
-                            check_io_deadline(deadline)
-                            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
-                            conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
-                        yield conn
+                # R5-D：本连接改过行时，在事务退出（提交或回滚）后换新账本的进程内写代次令牌，使空载探测证明失效。
+                changed = False
+                try:
+                    with closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", **options)) as conn, conn:
                         verify()
                         if _regular_identity(path) != identity:
-                            raise OSError("gateway inbox ledger changed during transaction")
-                        if require_budget_before_commit:
-                            check_io_deadline(deadline)
-                        return
+                            raise OSError("gateway inbox ledger changed during connect")
+                        version = conn.execute("PRAGMA user_version").fetchone()[0]
+                        if version not in (0, 1):
+                            raise OSError("gateway inbox ledger schema is unsupported")
+                        if version == 1:
+                            conn.execute("PRAGMA synchronous=NORMAL")
+                            conn.execute("PRAGMA cache_size=-256")
+                            conn.execute("PRAGMA journal_size_limit=262144")
+                            if not require_budget_before_commit:
+                                # 申请连接和等待写锁共用一个预算，预算耗尽时不开始删除。
+                                check_io_deadline(deadline)
+                                remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                                conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
+                            try:
+                                yield conn
+                            finally:
+                                changed = _connection_changed(conn)
+                            verify()
+                            if _regular_identity(path) != identity:
+                                raise OSError("gateway inbox ledger changed during transaction")
+                            if require_budget_before_commit:
+                                check_io_deadline(deadline)
+                            return
+                finally:
+                    if changed:
+                        note_projection_write(identity)
         if not create:
             yield None
             return
@@ -269,6 +278,14 @@ def _connect(
             if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
                 _initialize(conn)
     raise OSError("gateway inbox ledger schema is unsupported")
+
+
+# 函数用途: 判断账本连接是否改过行；读不到计数（连接已坏）时按改过处理。
+def _connection_changed(conn: sqlite3.Connection) -> bool:
+    try:
+        return conn.total_changes > 0
+    except sqlite3.Error:
+        return True
 
 
 def _initialize(conn: sqlite3.Connection) -> None:
@@ -615,6 +632,33 @@ def reconcile_gateway_inbox(paths: GatewayPaths, *, limit: int, slice_ms: int) -
     return wait
 
 
+# LLM: R5-D：入箱账本空载探测的进程内沿用。本进程任何改行的账本连接退出后都会换新写代次令牌（_connect）；账本文件戳
+#   （主库与 WAL 的 lstat）再兜住其它进程的提交。令牌与戳都未变、证明未超龄时，沿用上次读到的最早到期时刻。
+#   返回 (None, 最早到期时刻) 表示可沿用；(读库前前提, None) 供读后登记；账本不可观测时返回 None。
+# 函数用途: 不开库地取上次读到的最早到期时刻，或为本次读库准备证明前提。
+def _ledger_idle_proof(paths: GatewayPaths):
+    from .recovery_pending_index import database_files_stamp, idle_proof
+
+    stamp = database_files_stamp(_ledger(paths))
+    if stamp is None:
+        return None
+    identity = stamp[0][:2]
+    key = ("inbox_ledger_idle", *identity)
+    proof, basis = idle_proof(key, identity, stamp)
+    if proof is not None:
+        return None, proof[2]
+    return (key, basis), None
+
+
+# 函数用途: 读库确认没有到期预约后，按读库前取到的前提登记进程内证明。
+def _remember_ledger_idle(proof, first) -> None:
+    from .recovery_pending_index import remember_idle_proof
+
+    if proof is None or proof[0] is None:
+        return
+    remember_idle_proof(*proof[0], first)
+
+
 def _reap(paths) -> bool:
     """原拒绝路径仍只核一页持久到期票。"""
     released, _ = _reap_page(paths, _RECHECK_LIMIT)
@@ -653,6 +697,11 @@ def _reap_page(paths, limit, hints=None, slice_ms=None):
     due = None
     first = None
     if maintenance and not hints:
+        # R5-D：本进程账本未写、账本身份未变且证明未超龄时，沿用上次读库得到的最早到期时刻，不开库。
+        proof = _ledger_idle_proof(paths)
+        if proof is not None and proof[0] is None and (proof[1] is None or proof[1] > now):
+            return False, None if proof[1] is None else max(0.0, proof[1] - time.time())
+
         def _probe_next(_key):
             with _connect(paths, wait=wait) as conn:
                 if conn is None:
@@ -675,6 +724,7 @@ def _reap_page(paths, limit, hints=None, slice_ms=None):
             due = found.due
         else:
             if first is None or first > now:
+                _remember_ledger_idle(proof, first)
                 return False, None if first is None else max(0.0, first - time.time())
     if due is None:
         with _connect(paths, wait=wait) as conn:

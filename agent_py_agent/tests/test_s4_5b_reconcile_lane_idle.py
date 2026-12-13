@@ -46,12 +46,21 @@ def test_settled_requires_drained_pending_and_unchanged_directory(tmp_path):
     (key, version), = index.page("receipt")
     assert index.acknowledge("receipt", key, version, pending.projection_file_stamp(directory / "one.json"))
     assert index.settled("receipt", directory), "已追平且目录自完整扫描后未变"
+    pending.record_canonical_change(directory / "two.json")
     _receipt(directory, "two")
-    assert not index.settled("receipt", directory), "完整扫描之后目录有新增，尚未发现"
-    _discover(index, directory)
-    assert not index.settled("receipt", directory), "新发现的回执待核"
+    assert not index.settled("receipt", directory), "完整扫描之后经写前登记的新增立即待核"
     (key, version), = index.page("receipt")
     index.acknowledge("receipt", key, version, pending.projection_file_stamp(directory / "two.json"))
+    assert index.settled("receipt", directory)
+    # R5-D：未经写前登记的同目录新增不再每次目录变化都重扫全目录，由整点全量扫描兜底发现。
+    _receipt(directory, "three")
+    assert index.settled("receipt", directory), "未登记的同目录新增留给整点全量扫描"
+    with index.connect() as db:
+        db.execute("UPDATE meta SET value=? WHERE key='scan_after_receipt'", (str(time.time() - 1.0),))
+    _discover(index, directory)
+    assert not index.settled("receipt", directory), "整点全量扫描发现的回执待核"
+    (key, version), = index.page("receipt")
+    index.acknowledge("receipt", key, version, pending.projection_file_stamp(directory / "three.json"))
     assert index.settled("receipt", directory)
     assert not index.settled("receipt", tmp_path / "missing"), "目录缺失不能当作已追平"
 
