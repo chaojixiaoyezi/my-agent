@@ -1197,8 +1197,8 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
             )
         except StopRequestLockBusy:
             result = ConversationControlResult("stop", False, "已登记原停止，原代次仍待送达。", delivery_status="unknown")
-        except GatewayLockDeadlineExpired:
-            raise
+        except BlockingIOError:
+            raise  # 锁期限或本地 IO 预算到期都是暂态：回执与义务已在，交原车道续送。
         except QueuedStopCleanupPending as exc:
             error = runtime_error_report(exc, context="gateway.control_operation.execute")
             error.update(error_code=exc.error_code, effect_outcome="committed")
@@ -1363,7 +1363,7 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False):
                     ).to_dict()
             except StopRequestLockBusy:
                 pass  # 本拍已提交的目标仍经 acted/evidence 对账，未获准项由原清单补送。
-            except GatewayLockDeadlineExpired:
+            except BlockingIOError:
                 raise
             except Exception as exc:  # 首送失败仍欠原代投递，原车道按既有失败退避重试。
                 from .logging import _report_gateway_side_effect_error
@@ -1560,7 +1560,7 @@ def _settle_and_evaluate_stop(agent, paths, scope, manifest) -> dict:
     try:
         settle_marked_queued_stops(agent, paths, scope, manifest)
         return evaluate_stop_proofs(agent, paths, scope, manifest)
-    except GatewayLockDeadlineExpired:
+    except BlockingIOError:
         raise
     except Exception:
         if time.time() < _stop_deadline_origin(manifest) + STOP_CONVERGENCE_DEADLINE_SECONDS:
@@ -1838,7 +1838,7 @@ def drain_stop_obligations(agent, paths) -> float | None:
             error = None
             try:
                 settled = _advance_stop_obligation(agent, paths, operation_id)
-            except GatewayLockDeadlineExpired:
+            except BlockingIOError:
                 settled = False
             except Exception as exc:  # noqa: BLE001 - 单条失败只推迟，不影响其他义务
                 error, settled = exc, False

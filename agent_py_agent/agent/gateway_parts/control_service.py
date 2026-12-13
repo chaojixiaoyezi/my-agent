@@ -4042,13 +4042,11 @@ def _stop_active_task(
         if not (task_interrupted or linked_marked):
             return ConversationControlResult("stop", False, "当前没有执行中的回合，无需中断。", request_id=task_id)
         return _turn_interrupted_result(base_agent, active, scope)
-    from .io import GatewayLockDeadlineExpired
-
     try:
         owner_agent = _request_agent_for_scope(base_agent, scope)
         prepared = _prepare_main_task_stop(owner_agent, active, task_id, scope)
-    except (StopRequestLockBusy, GatewayLockDeadlineExpired):
-        raise
+    except BlockingIOError:
+        raise  # 锁忙、锁期限与本地 IO 预算到期都是暂态，不能记成部分停止。
     except Exception as exc:
         from .logging import _report_gateway_side_effect_error
 
