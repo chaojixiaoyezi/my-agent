@@ -508,7 +508,10 @@ class LocalStoreSchemaMixin:
         states = dict(conn.execute("SELECT key,value FROM metadata WHERE key IN (?, ?)",
                                    (_FTS_REBUILD_PENDING_KEY, FTS_ROWID_ALIGNED_KEY)).fetchall())
         self._fts_needs_rebuild = states.get(_FTS_REBUILD_PENDING_KEY) == "true"
-        if self._fts_available and (self._fts_needs_rebuild or states.get(FTS_ROWID_ALIGNED_KEY) != "true"):
+        # 缺对齐标记的空索引无需升级（首写即立证明）：只在待回填、明确未对齐或旧库已有索引行时提示。
+        if self._fts_available and (self._fts_needs_rebuild or states.get(FTS_ROWID_ALIGNED_KEY, "true") != "true" or (
+                FTS_ROWID_ALIGNED_KEY not in states
+                and conn.execute("SELECT 1 FROM records_fts LIMIT 1").fetchone() is not None)):
             try:
                 from .fts_upgrade import note_active_store
                 note_active_store(self.db_path)

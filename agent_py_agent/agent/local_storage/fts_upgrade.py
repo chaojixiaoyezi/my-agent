@@ -8,6 +8,7 @@ import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -107,15 +108,27 @@ _FTS_HINT_STORE_MAX_COUNT = 8
 # 拒绝把异常长配置路径变成常驻提示；不影响原Store路径合同。
 _FTS_HINT_PATH_MAX_CHARS = 4096
 _HOT_HINTS = (os.getpid(), Lock(), OrderedDict())
+# 提示冷却（owner → 墙钟时刻，同上限、同一把锁）：无事可做的提示唤醒后，持续写入的owner至多每个常规间隔被提示唤醒一次。
+_HINT_COOLDOWN = OrderedDict()
+# 提示代次：进程起点、fork与超上限淘汰都换新值。空闲退避记下当时代次，代次变了说明此后可能丢过提示，补一轮冷发现。
+#   提示只来自待升级库（未对齐库的写/删、构造时核实未对齐、VACUUM转换），已对齐库的写不提示，故淘汰罕见。
+_HINTS_TOKEN = f'{os.getpid()}-{time.time_ns()}'
+
+
+def _new_hints_token():
+    global _HINTS_TOKEN
+    _HINTS_TOKEN = f'{os.getpid()}-{time.time_ns()}'
 
 
 def _hot_hint_state():
-    global _HOT_HINTS
+    global _HOT_HINTS, _HINT_COOLDOWN
     state = _HOT_HINTS
     if state[0] != os.getpid():
         # fork只继承字符串建议，不借父进程锁或把旧建议当当前活跃来源。
         state = (os.getpid(), Lock(), OrderedDict())
         _HOT_HINTS = state
+        _HINT_COOLDOWN = OrderedDict()
+        _new_hints_token()
     return state
 
 
@@ -128,7 +141,8 @@ def note_active_store(db_path):
     raw = os.fspath(db_path)
     if not isinstance(raw, str) or len(raw) > _FTS_HINT_PATH_MAX_CHARS:
         return
-    path = Path(os.path.abspath(raw))
+    # 与维护侧同一规范键（真实路径），不因 /tmp 一类别名错过owner。
+    path = Path(os.path.realpath(raw))
     if len(str(path)) > _FTS_HINT_PATH_MAX_CHARS or '\x00' in raw:
         return
     relative = None
@@ -155,30 +169,55 @@ def note_active_store(db_path):
         owners.move_to_end(str(home))
         while len(stores) > _FTS_HINT_STORE_MAX_COUNT:
             stores.popitem(last=False)
+            _new_hints_token()
         while len(owners) > _FTS_HINT_OWNER_MAX_COUNT:
             owners.popitem(last=False)
+            _new_hints_token()
 
 
-def _has_active_store(home) -> bool:
+def _cooled(key, now) -> bool:
+    return 0 <= _HINT_COOLDOWN.get(key, -1.0) - now <= FTS_UPGRADE_INTERVAL_SECONDS
+
+
+def active_hint_homes(now: float) -> tuple[str, ...]:
+    """当前有待升级提示且不在冷却内的owner根（至多64个），供维护拍直接登记，不扫owner。"""
     _, lock, owners = _hot_hint_state()
-    key = os.path.abspath(os.fspath(home))
     with lock:
-        return bool(owners.get(key))
+        return tuple(key for key in owners if not _cooled(key, now))
+
+
+def _has_active_store(home, now) -> bool:
+    _, lock, owners = _hot_hint_state()
+    key = os.path.realpath(os.fspath(home))
+    with lock:
+        return bool(owners.get(key)) and not _cooled(key, now)
+
+
+def _cool_hints(home, until):
+    _, lock, _ = _hot_hint_state()
+    key = os.path.realpath(os.fspath(home))
+    with lock:
+        _HINT_COOLDOWN[key] = until
+        _HINT_COOLDOWN.move_to_end(key)
+        while len(_HINT_COOLDOWN) > _FTS_HINT_OWNER_MAX_COUNT:
+            _HINT_COOLDOWN.popitem(last=False)
 
 
 def _take_active_store(home, pending):
     _, lock, owners = _hot_hint_state()
-    key = os.path.abspath(os.fspath(home))
+    key = os.path.realpath(os.fspath(home))
     with lock:
         stores = owners.get(key)
         if stores is None:
             return None
-        while stores:
+        taken = None
+        while stores and taken is None:
             relative, _ = stores.popitem(last=True)
             if relative not in pending:
-                return relative
-        owners.pop(key, None)
-    return None
+                taken = relative
+        if not stores:
+            owners.pop(key, None)
+    return taken
 
 
 def next_upgrade_at(home: Path, previous: dict, now: float) -> float | None:
@@ -193,8 +232,17 @@ def next_upgrade_at(home: Path, previous: dict, now: float) -> float | None:
     if type(due) not in (int, float) or not math.isfinite(due) or due < 0:
         raise ValueError('invalid FTS maintenance deadline')
     due = max(float(due), 0.0)
-    # 本进程刚打开或写入的待升级库不等空闲冷发现退避；原60秒节流照旧，提示仍只在原维护片内取用。
-    return now if due > now + FTS_UPGRADE_INTERVAL_SECONDS and _has_active_store(home) else due
+    if due <= now + FTS_UPGRADE_INTERVAL_SECONDS:
+        return due
+    # 只提前空闲冷发现退避，原60秒节流照旧：墙钟回拨后远超退避上限的期限、退避后提示代次已换（进程重启、fork、
+    #   超上限淘汰，可能丢过提示）、或本进程刚打开/写入的待升级库，都补一轮；提示仍只在原维护片内取用。
+    _hot_hint_state()
+    cursor = saved.get('cursor', {})
+    if (due > now + FTS_UPGRADE_IDLE_DISCOVERY_SECONDS + FTS_UPGRADE_INTERVAL_SECONDS
+            or not isinstance(cursor, dict) or cursor.get('hints_token') != _HINTS_TOKEN
+            or _has_active_store(home, now)):
+        return now
+    return due
 
 
 def _candidate(home, cursor, *, directory_page: DirectoryPage, selected_only=False,
@@ -265,8 +313,6 @@ def _advance_upgrade_slice(
     home, previous, now, *, directory_page: DirectoryPage, deadline=None, resume_only=False, cold_only=False,
 ):
     """一拍一个原job；独立短连接不借用或改动业务缓存连接的等待策略。"""
-    from copy import deepcopy
-
     from ..contracts.storage_lane_budget import (
         STORAGE_LANE_SLICE_BYTES,
         STORAGE_LANE_SLICE_ENTRIES,
@@ -484,8 +530,13 @@ def advance_upgrade(home, previous, now, *, directory_page: DirectoryPage):
         return None
     cursor = report['cursor']
     cursor['discover_next'] = True
+    saved = previous.get('local_store_fts_upgrade', {})
     # 整轮冷发现（可跨多拍）都没有可做的库时，下次冷发现退避；有事的一轮后照原间隔再核一轮。
-    cycle_found = cursor.pop('cycle_found', False)
+    cycle_found = cursor.pop('cycle_found', None)
+    if cycle_found is None:
+        # 旧版续点不记本轮结果：轮中途接手时保守视作本轮已有事，再核一整轮。
+        start = saved.get('cursor', {})
+        cycle_found = isinstance(start, dict) and bool(start.get('fixed') or start.get('directory'))
     if type(cycle_found) is not bool:
         raise ValueError('invalid FTS discovery cycle state')
     found = found or cycle_found
@@ -493,13 +544,17 @@ def advance_upgrade(home, previous, now, *, directory_page: DirectoryPage):
     if cycle_complete:
         if idle:
             report['next_at'] = now + FTS_UPGRADE_IDLE_DISCOVERY_SECONDS
-    elif found:
-        cursor['cycle_found'] = True
-    # 入口next_upgrade_at已校验原到期时刻；这里取未被热提示提前的原值。
-    saved_due = previous.get('local_store_fts_upgrade', {}).get('next_at', 0)
-    if idle and not cycle_complete and saved_due > now:
-        # 热提示提前唤醒却无事可做：保留原冷发现退避，不让提示把空闲owner拉回每分钟一轮。
+            cursor['hints_token'] = _HINTS_TOKEN
+    else:
+        cursor['cycle_found'] = found
+    # 入口next_upgrade_at已校验原到期时刻；这里取未被提前的原值。
+    saved_due = saved.get('next_at', 0)
+    if idle and not cycle_complete and not cold_pages and saved_due > now + FTS_UPGRADE_INTERVAL_SECONDS:
+        # 热提示提前唤醒却无事可做：续点与退避原样保留，状态不变即不重写，也不把空闲owner拉回每分钟一轮；
+        #   提示冷却一个常规间隔，持续写入时也守原60秒节流。
+        report['cursor'] = deepcopy(saved.get('cursor', {}))
         report['next_at'] = saved_due
+        _cool_hints(home, now + FTS_UPGRADE_INTERVAL_SECONDS)
     report['catchup'] = {'steps': attempts, 'progressed': progressed,
                          'single_document_max_bytes': single_bytes, 'cold_pages': cold_pages}
     return report

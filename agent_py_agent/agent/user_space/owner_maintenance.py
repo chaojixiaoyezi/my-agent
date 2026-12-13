@@ -278,8 +278,8 @@ def _write_local_fts_projection(path, previous, projection):
         return OwnerMaintenanceResult(False, 'not_due')
     saved = previous.get('local_store_fts_upgrade')
     if (isinstance(saved, dict) and saved.get('cursor') == projection['cursor']
-            and saved.get('next_at') == projection['next_at']):
-        # 续点与到期时刻都没变：不重写状态、不推进轮次，也不刷新配额行。
+            and saved.get('next_at') == projection['next_at'] and not _storage_fence_lagging(previous)):
+        # 续点与到期时刻都没变：不重写状态、不推进轮次，也不刷新配额行；落后的storage快照仍走下面的写入丢弃。
         return OwnerMaintenanceResult(False, 'not_due')
     from .home_retention import require_maintenance_fence
     from .owner_quota import refresh_owner_quota_host_rows
@@ -2837,11 +2837,23 @@ def retirement_due(root: Path, *, now: float | None = None, started_only: bool =
     return not (isinstance(retry_at, (int, float)) and retry_at > current)
 
 
+def retirement_retry_at(root: Path, *, now: float) -> float | None:
+    """已开始未完成的退役迁移何时再到期（同 retirement_due 的 started_only 口径）；未开始或已完成为 None。"""
+    try:
+        state = _read(root, _RECEIPT)
+    except (OSError, ValueError):
+        return now  # 坏收据由推进步骤隔离后重来。
+    if state is None or state.get("state") == "complete":
+        return None
+    retry_at = state.get("retry_at")
+    return float(retry_at) if isinstance(retry_at, (int, float)) and retry_at > now else now
+
+
 def advance_business_retirement(home) -> dict:
     """在现有 owner 维护事务内推进；每次至多处理一页记录，坏记录有界重试后隔离，切代收据照常推进。"""
     root = Path(home.owner_home_dir)
     owner = str(home.owner_id)
-    state = _load_receipt(root, owner)
+    state = loaded = _load_receipt(root, owner)
     if state.get("state") == "complete":
         return state
     state = {key: value for key, value in state.items() if key not in ("step_failures", "retry_at", "error_code")}
@@ -2863,7 +2875,9 @@ def advance_business_retirement(home) -> dict:
         state = {"schema": "business_retirement.v1", "owner_id": owner, "state": "complete",
                  "session_selection": "default", "stores_covered": len(state["stores"]),
                  "quarantined": state.get("quarantined") or {}}
-    _publish(root, _RECEIPT, state)
+    if state != loaded:
+        # 本拍没有任何推进时不重写收据。
+        _publish(root, _RECEIPT, state)
     return state
 
 

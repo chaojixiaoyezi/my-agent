@@ -151,6 +151,12 @@ class LocalStoreMaintenanceMixin:
                         conn.commit()
 
                 write(convert)
+                # VACUUM可能重排rowid并清掉对齐证明：提示本进程FTS升级，不等空闲冷发现退避。
+                try:
+                    from .fts_upgrade import note_active_store
+                    note_active_store(self.db_path)
+                except Exception:  # noqa: BLE001 可丢提示不影响已提交的转换。
+                    pass
                 mode_name = "converted"
             elif due:
                 statement = f"PRAGMA incremental_vacuum({int(max_pages)})"

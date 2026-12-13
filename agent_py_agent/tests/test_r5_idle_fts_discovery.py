@@ -177,6 +177,126 @@ def _aligned(path):
     return row is not None and row[0] == 'true'
 
 
+def _settled(tmp_path):
+    (home,) = _owners(tmp_path, 1)
+    _drain_hints(home)
+    run_owner_retention_if_due(home, now=_T0)
+    assert not owner_maintenance_due(home.owner_home_dir, now=_T0 + 61)
+    return home
+
+
+@pytest.mark.usefixtures('fts_slice_clock')
+def test_noop_hints_in_backoff_rewrite_nothing_and_keep_minute_throttle(tmp_path):
+    home = _settled(tmp_path)
+    state = home.owner_data_dir / 'maintenance.json'
+    before = state.read_bytes()
+    # 退避中新建空库（无对齐标记、无索引行）：无需升级，状态文件逐字节不变。
+    fresh = _workspace_store(home.owner_home_dir, 'fresh')
+    fresh.parent.mkdir(parents=True)
+    LocalStore(fresh)
+    run_owner_retention_if_due(home, now=_T0 + 90)
+    assert state.read_bytes() == before
+    # 过期提示（库已对齐）：唤醒一次无事可做，续点与退避原样保留，不重写；冷却一个常规间隔才再被提示唤醒。
+    aligned = _workspace_store(home.owner_home_dir, 'scope')
+    fts_upgrade.note_active_store(aligned)
+    assert owner_maintenance_due(home.owner_home_dir, now=_T0 + 120)
+    run_owner_retention_if_due(home, now=_T0 + 120)
+    assert state.read_bytes() == before
+    fts_upgrade.note_active_store(aligned)
+    assert not owner_maintenance_due(home.owner_home_dir, now=_T0 + 150)
+    assert owner_maintenance_due(home.owner_home_dir, now=_T0 + 181)
+
+
+def test_fresh_empty_store_leaves_no_upgrade_hint(tmp_path):
+    (home,) = _owners(tmp_path, 1)
+    _drain_hints(home)
+    path = _workspace_store(home.owner_home_dir, 'fresh')
+    path.parent.mkdir(parents=True)
+    LocalStore(path)
+    assert fts_upgrade._take_active_store(home.owner_home_dir, ()) is None
+
+
+@pytest.mark.usefixtures('fts_slice_clock')
+def test_unchanged_projection_still_drops_lagging_storage_snapshot(tmp_path):
+    from agent_py_agent.agent.user_space.owner_maintenance import _write_local_fts_projection
+
+    home = _settled(tmp_path)
+    path = home.owner_data_dir / 'maintenance.json'
+    previous = json.loads(path.read_text())
+    previous['storage_maintenance'] = {'schema_generation': previous['schema_generation'],
+                                       'maintenance_epoch': previous['maintenance_epoch'] - 1}
+    path.write_text(json.dumps(previous))
+    _write_local_fts_projection(path, previous, previous['local_store_fts_upgrade'])
+    assert 'storage_maintenance' not in json.loads(path.read_text())
+
+
+def test_vacuum_conversion_hints_fts_upgrade(tmp_path):
+    (home,) = _owners(tmp_path, 1)
+    path = _workspace_store(home.owner_home_dir, 'vacuumed')
+    path.parent.mkdir(parents=True)
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE ballast(body BLOB)')
+    store = LocalStore(path)
+    store.upsert_record(source_type='memory', source_id='one', title='one', content='one body')
+    with store._connection() as conn:
+        conn.executemany('INSERT INTO ballast VALUES(?)', [(b'x' * 4000,)] * 100)
+        conn.execute('DELETE FROM ballast')
+        conn.commit()
+    _drain_hints(home)
+    assert store.incremental_vacuum_step(max_pages=1, allow_convert=True)['mode'] == 'converted'
+    assert fts_upgrade._take_active_store(home.owner_home_dir, ()) == path.relative_to(home.owner_home_dir).as_posix()
+
+
+@pytest.mark.usefixtures('fts_slice_clock')
+def test_restart_and_clock_rollback_reanchor_idle_backoff(tmp_path, monkeypatch):
+    home = _settled(tmp_path)
+    # 墙钟回拨到退避开始之前：不能等到回拨前算出的期限。
+    assert owner_maintenance_due(home.owner_home_dir, now=_T0 - 2 * fts_upgrade.FTS_UPGRADE_IDLE_DISCOVERY_SECONDS)
+    # 进程重启（提示代次换新）：重启前的提示已丢，退避中的owner补一轮冷发现，收口后再退避。
+    monkeypatch.setattr(fts_upgrade, '_HINTS_TOKEN', 'restarted', raising=False)
+    assert owner_maintenance_due(home.owner_home_dir, now=_T0 + 61)
+    for minute in range(1, 6):
+        run_owner_retention_if_due(home, now=_T0 + 61 * minute)
+        if not owner_maintenance_due(home.owner_home_dir, now=_T0 + 61 * minute + 61):
+            break
+    assert not owner_maintenance_due(home.owner_home_dir, now=_T0 + 61 * minute + 61)
+
+
+@pytest.mark.usefixtures('fts_slice_clock')
+def test_evicted_hint_reanchors_idle_backoff(tmp_path, monkeypatch):
+    from collections import OrderedDict
+    from threading import Lock
+
+    home = _settled(tmp_path)
+    monkeypatch.setattr(fts_upgrade, '_HOT_HINTS', (os.getpid(), Lock(), OrderedDict()))
+    # 超过64个owner的待升级提示挤掉了最早的一个：退避中的owner不能干等6小时。
+    for number in range(fts_upgrade._FTS_HINT_OWNER_MAX_COUNT + 1):
+        fts_upgrade.note_active_store(tmp_path / 'other' / str(number) / 'data' / 'local_store' / 'local.db')
+    assert owner_maintenance_due(home.owner_home_dir, now=_T0 + 61)
+
+
+def test_c5_mid_cycle_cursor_does_not_back_off_after_partial_cycle(tmp_path):
+    (home,) = _owners(tmp_path, 1)
+    _drain_hints(home)
+
+    def last_page(*args, **kwargs):
+        return [], {}, True
+    # c5写的半轮续点没有cycle_found：前半轮可能已见到忙碌/延后的库，收口不能直接退避6小时。
+    legacy = {'local_store_fts_upgrade': {'next_at': _T0, 'cursor': {
+        'fixed': len(fts_upgrade._FIXED), 'directory': {'after': 'w'}, 'discover_next': True}}}
+    report = fts_upgrade.advance_upgrade(home.owner_home_dir, legacy, _T0, directory_page=last_page)
+    assert report['next_at'] <= _T0 + fts_upgrade.FTS_UPGRADE_INTERVAL_SECONDS, report
+
+
+def test_drained_hints_leave_no_empty_owner_entry(tmp_path):
+    (home,) = _owners(tmp_path, 1)
+    _drain_hints(home)
+    path = _workspace_store(home.owner_home_dir, 'scope')
+    fts_upgrade.note_active_store(path)
+    assert fts_upgrade._take_active_store(home.owner_home_dir, ()) == path.relative_to(home.owner_home_dir).as_posix()
+    assert os.path.realpath(home.owner_home_dir) not in fts_upgrade._HOT_HINTS[2]
+
+
 @pytest.fixture(autouse=True)
 def _isolated_env(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))

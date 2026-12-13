@@ -131,6 +131,15 @@ class OwnerActivityIndex:
             revisions = conn.execute("SELECT kind,revision FROM deadline_revisions WHERE provider=? AND owner_kind=? AND owner_id=?", key).fetchall()
         return {**dict(row), "deadline_revisions": {row["kind"]: row["revision"] for row in revisions}}
 
+    def due_owners(self, kind, *, now, limit):
+        """只取某类期限已到的头部（按期限先后、有界）；一次短连接，不逐owner读行。"""
+        column = _DEADLINES[kind]
+        with closing(self._connect()) as conn:
+            return [tuple(row) for row in conn.execute(
+                f"SELECT provider,owner_kind,owner_id FROM owner_activity WHERE {column}<=? ORDER BY {column} LIMIT ?",
+                (now, max(1, int(limit))),
+            )]
+
     def priority_owners(self, *, now, facts_before, limit):
         """到期项保留席位，读失败的 owner 到复核时刻后按最早尝试顺序重试。"""
         limit = max(1, int(limit))

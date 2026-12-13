@@ -645,7 +645,7 @@ def mirror_skill_events(owner_home, conn, *, limit=2000) -> dict:
     conn.executemany("INSERT OR IGNORE INTO usage_skill_events VALUES(?,?,?,?,?,?,?)", values)
     if fresh:
         state["sequence"] = fresh[-1]["sequence"]
-    _save_state(conn, "skill_mirror", state)
+        _save_state(conn, "skill_mirror", state)
     return {"copied": len(values), "gaps": state["gaps"]}
 
 
@@ -781,18 +781,32 @@ def refresh_owner_usage_if_due(home, *, interval_seconds, now=None, max_seconds=
         return {"executed": False, "reason": "disabled"}
     try:
         owner_home = Path(home.owner_home_dir)
-        if not Path(home.owner_scheduler_history_jsonl).is_file():
+        try:
+            info = Path(home.owner_scheduler_history_jsonl).stat()
+        except FileNotFoundError:
             return {"executed": False, "reason": "no_scheduler_history"}
+        if not stat.S_ISREG(info.st_mode):
+            return {"executed": False, "reason": "no_scheduler_history"}
+        # 调度历史自上次完整刷新以来没有追加或改写时零写入；技能/执行器镜像与时间窗修剪仍由每日留存维护推进。
+        #   未到间隔但历史已变时带changed，网关据此再来这个owner；只有完整跑完的一片才记下历史签名。
+        source = [info.st_size, info.st_mtime_ns]
         stamp = _stored_state(owner_home, "refresh")
-        last = stamp.get("at") if isinstance(stamp, dict) else None
+        stamp = stamp if isinstance(stamp, dict) else {}
+        last = stamp.get("at")
         if type(last) is float and 0 <= current - last < interval_seconds:
-            return {"executed": False, "reason": "not_due"}
+            return {"executed": False, "reason": "not_due", **({"changed": True} if stamp.get("source") != source else {})}
+        if stamp.get("source") == source:
+            return {"executed": False, "reason": "unchanged"}
         with usage_connection(owner_home) as conn:
             last = _state(conn, "refresh", {}).get("at")
             if type(last) is float and 0 <= current - last < interval_seconds:
-                return {"executed": False, "reason": "not_due"}
+                return {"executed": False, "reason": "not_due", "changed": True}
             _save_state(conn, "refresh", {"at": current})
-        return run_owner_usage_maintenance(home, now=current, max_seconds=max_seconds)
+        result = run_owner_usage_maintenance(home, now=current, max_seconds=max_seconds)
+        if result.get("executed") and not result.get("partial"):
+            with usage_connection(owner_home) as conn:
+                _save_state(conn, "refresh", {"at": current, "source": source})
+        return result
     except Exception as exc:  # noqa: BLE001 - 派生使用账故障不能拖垮所在的维护拍。
         _LOGGER.warning("ASSET_USAGE_REFRESH_FAILED error_type=%s", type(exc).__name__)
         return {"executed": False, "reason": "asset_usage_unavailable", "error_type": type(exc).__name__}

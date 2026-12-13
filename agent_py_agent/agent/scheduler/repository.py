@@ -91,6 +91,7 @@ from .history_index import (
     deferred_history_projections,
     history_source_anchor,
     history_source_extends,
+    note_history_change,
 )
 from .monitor_attention import (
     missing_monitor_model,
@@ -3337,6 +3338,7 @@ class _SchedulerStoreSupport:
             except SchedulerHistorySourceChanged as exc:
                 raise SchedulerHistoryIndexPending() from exc
             self._history_source_seen = True
+            note_history_change(self.history_path)
         if preimage_pending:
             capture_store_preimage(self.root)
         self._store_preimage_ready = True
