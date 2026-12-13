@@ -249,12 +249,17 @@ def home_paths_with_owner(paths: MyAgentHomePaths, owner: OwnerHomeResult) -> My
 # LLM: local/user必须与账号库共享同一物理目录；手工构造的main/user也必须拒绝，不初始化home。
 # 函数用途: 按规范身份选择唯一用户空间路径。
 def _owner_home_dir(root: Path, identity: OwnerIdentity) -> Path:
+    return _owner_home_in(root / "owners", identity)
+
+
+def _owner_home_in(owners: Path, identity: OwnerIdentity) -> Path:
+    """只拼接规范布局；发现器已拿到 owners 目录，不从其父目录重新猜测目录名。"""
     if identity.provider == "local" and identity.owner_kind == "main":
-        return root / "owners" / "local" / "main"
+        return owners / "local" / "main"
     if identity.provider == "local" and identity.owner_kind == "user":
-        return root / "owners" / "local" / OwnerIdentity.local_user(identity.owner_id).owner_id
+        return owners / "local" / OwnerIdentity.local_user(identity.owner_id).owner_id
     bucket = "users" if identity.owner_kind == "user" else "groups"
-    return root / "owners" / "providers" / identity.provider / bucket / identity.owner_id
+    return owners / "providers" / identity.provider / bucket / identity.owner_id
 
 
 # LLM: 与 home_layout_v2 的本地主用户路径保持一致，新增权威字段须同步两侧及 owner 隔离测试；
