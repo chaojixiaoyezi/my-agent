@@ -55,6 +55,8 @@ LOOP_GUARD_WINDOW_SECONDS = 600.0
 LOOP_GUARD_LIMIT_COUNT = 3
 # 重启标记文件超过 10 分钟视为过期：避免旧标记误判为新重启。
 MARKER_MAX_AGE_SECONDS = 600.0
+# 两代 Gateway 共用墙钟时间戳；容忍校时回拨最多 60 秒，不延长普通标记的过期时间。
+MARKER_MAX_FUTURE_SKEW_SECONDS = 60.0
 CONTINUATION_EVENT_TYPE = "gateway_restart_completed"
 CANCELLED_EVENT_TYPE = "gateway_restart_cancelled"
 # 排空轮询间隔 0.25 秒：平滑等待在途请求排空后重启。
@@ -767,13 +769,23 @@ def consume_restart_marker(
     old_pid = marker.get("old_pid")
     if type(old_pid) is not int or old_pid <= 0:
         return None
+    drained_at = marker.get("drained_at")
+    current = time.time() if now is None else float(now)
+    if (type(drained_at) not in (int, float) or drained_at <= 0
+            or (type(drained_at) is float and not math.isfinite(drained_at)) or not math.isfinite(current)):
+        return None
+    if drained_at > current + MARKER_MAX_FUTURE_SKEW_SECONDS:
+        logging.getLogger(__name__).warning(
+            "gateway_restart_marker_refused reason=drained_at_too_far_in_future max_skew_seconds=%g "
+            "side_effect_state=marker_retained next_step=核对两代 Gateway 的系统时间，同步时钟后重新确认交接标记",
+            MARKER_MAX_FUTURE_SKEW_SECONDS,
+        )
+        return None
     checkpoint = update_checkpoint_requested(marker)
     cleanup = marker.get("cleanup_result")
     if ("old_process_identity" in marker or "target_process_identity" in marker
             or "cleanup_result" in marker or marker.get("operation") == "stop_for_update"):
-        drained_at = marker.get("drained_at")
-        if (type(drained_at) not in (int, float) or not 0 < drained_at <= (time.time() if now is None else now)
-                or not _confirmed_restart_exit(marker, old_pid, cleanup)):
+        if not _confirmed_restart_exit(marker, old_pid, cleanup):
             return None
     elif old_pid_alive(old_pid):
         # 只兼容早于两阶段收尾且不含代次字段的普通排空标记。
@@ -809,8 +821,7 @@ def consume_restart_marker(
                 path.unlink()
         except (FileNotFoundError, ValueError):
             return None
-    current = time.time() if now is None else float(now)
-    if not checkpoint and current - float(marker.get("drained_at") or 0.0) > MARKER_MAX_AGE_SECONDS:
+    if not checkpoint and current - drained_at > MARKER_MAX_AGE_SECONDS:
         return None
     return marker
 
