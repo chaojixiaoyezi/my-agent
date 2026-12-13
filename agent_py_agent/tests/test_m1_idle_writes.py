@@ -228,37 +228,62 @@ def test_adapter_heartbeat_period(tmp_path, monkeypatch):
     assert writes == [10., 20.]
 
 
-def test_terminal_rotates_during_coalescing_and_flushes_debt_change(tmp_path, monkeypatch):
+@pytest.mark.parametrize("expire_checkpoint", [False, True])
+def test_terminal_rotates_during_coalescing_and_flushes_debt_change(tmp_path, monkeypatch, expire_checkpoint):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     ensure_gateway_folders(paths)
     position = paths.root / "projection_state/terminal_cursor.json"
     now = [time.time()]
+    clock = [time.monotonic()]
     after = []
     drained = [False]
     fake = NS(blocking=False, discovery_advanced=False, terminal_work_state=lambda: (drained[0], 0))
 
     def page(index, directory, **options):
         after.append(options["after"])
+        if len(after) > 4:
+            return (), 0
         return ((f"test-{len(after)}", 1),), None
 
+    # 位置合并看墙钟；单独的末次写入预算与底层原子写必须共用单调钟。
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(recovery, "time", NS(monotonic=time.monotonic, time=lambda: now[0]))
     monkeypatch.setattr(recovery, "RecoveryPendingIndex", lambda *a, **kw: fake)
     monkeypatch.setattr(recovery, "_recorded_terminal_page", page)
     monkeypatch.setattr(recovery, "_refresh_terminal_discovery", lambda *a, **kw: True)
     monkeypatch.setattr(recovery, "_ack_terminal_projection", lambda *a: True)
 
-    def tick():
-        assert recovery.repair_gateway_terminal_projections(paths, agent=None, slice_ms=5000) == (0, [])
+    def tick(*, deferred=False):
+        report = {}
+        assert recovery.repair_gateway_terminal_projections(paths, agent=None, slice_ms=5000, page_report=report) == (0, [])
+        assert report["cursor_contended"] is deferred
+        assert report.get("budget_exhausted", False) is deferred
+        assert report["scan_pending"] is (not drained[0] or deferred)
         return json.loads(position.read_text())
 
     first = tick()
+    assert first["settlement_pending"] is True
     now[0] += 5
     assert tick() == first
     now[0] += 55
-    assert tick()["last_name"] == "test-3.json"
+    third = tick()
+    assert third["last_name"] == "test-3.json"
     assert after == ["", "test-1", "test-2"]
     drained[0] = True
+    if expire_checkpoint:
+        write = recovery._write_terminal_projection_cursor
+
+        def slow_write(path, state, **kwargs):
+            assert state.settlement_pending is False
+            clock[0] += recovery._TERMINAL_RECOVERY_FINAL_IO_SECONDS
+            return write(path, state, **kwargs)
+
+        # 精确耗尽末次写入预算：旧盘面不得冒充已清账，下一拍即使空页也要补写。
+        with monkeypatch.context() as mp:
+            mp.setattr(recovery, "_write_terminal_projection_cursor", slow_write)
+            assert tick(deferred=True) == third
     assert tick()["settlement_pending"] is False
+    assert after[3:] == (["test-3", "test-4"] if expire_checkpoint else ["test-3"])
 
 
 def test_terminal_archive_scan_progress_is_not_rewritten_each_page(tmp_path):
