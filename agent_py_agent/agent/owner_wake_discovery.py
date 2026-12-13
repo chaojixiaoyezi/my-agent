@@ -4529,6 +4529,8 @@ def _wake_record_matches(owner_home, path):
 
 def _has_pending_wake_signal(store_root: Path, *, owner_home=None, deadline_out=None) -> bool | None:
     partial = False
+    # 分页要看到本页已读退避的到点时刻，调用方不收集时也要有地方记。
+    dues = [] if deadline_out is None else deadline_out
     for kind in ("urgent", "normal"):
         directory = store_root / "wake_queue" / kind
         if owner_home is None:
@@ -4540,9 +4542,9 @@ def _has_pending_wake_signal(store_root: Path, *, owner_home=None, deadline_out=
                 continue
         else:
             matched, complete = _recovery_source_page(
-                owner_home, directory, deadline_out, recheck_wake=True,
+                owner_home, directory, dues, store_root=store_root, recheck_wake=True,
                 matches=lambda path: _wake_record_matches(owner_home, path)
-                and not _wake_backoff_waits(owner_home, path, deadline_out),
+                and not _wake_backoff_waits(owner_home, path, dues),
             )
             if matched:
                 return True
@@ -4575,36 +4577,49 @@ def _has_enabled_progress_policy(
     if owner_home is None:
         matched, complete = any(matches(path) for path in directory.glob("*.json")), True
     else:
-        matched, complete = _recovery_source_page(owner_home, directory, deadline_out, matches=matches)
+        matched, complete = _recovery_source_page(owner_home, directory, upcoming, store_root=store_root,
+                                                  matches=matches)
     if upcoming:
         _add_deadline(deadline_out, min(upcoming))
     return True if matched else (False if complete else None)
 
 
-def _recovery_source_page(home, directory, deadline_out, *, matches, recheck_wake=False):
-    """读取一页，保存首个正事实之后尚未消费的目录项。"""
+def _recovery_source_page(home, directory, deadline_out, *, matches, store_root, recheck_wake=False):
+    """读取一页，保存首个正事实之后尚未消费的目录项。
+
+    ``matches`` 把已读未命中来源的未来到点时刻记进 ``deadline_out``。续页回执带着其中最早者和
+    日程凭据（同 owner_wake_schedule）：到点或本进程又写过这个根即从头重读，已读的退避不算结案。
+    别的进程（含重启前）写下的凭据看不到它之后的写入，那时沿用目录代次，续页照常跨重启。"""
     home, directory = Path(home), Path(directory)
     matched = False
     deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+    seen = 0 if deadline_out is None else len(deadline_out)
     try:
         parts = directory.relative_to(home).parts
         generation = _pending_source_stamp(directory)
         if generation is None:
             return False, True
+        # 先取凭据再读目录：读期间的同进程写入只会让下一片从头重读。
+        stamp = list(pending_schedule_stamp(store_root))
         source = hashlib.sha256(os.fsencode(str(Path(*parts)))).hexdigest()
         receipt_path = (*_OWNER_SCAN_RECEIPT_DIR, source + ".json")
         old = _scan_receipt(home, receipt_path)
         if old and old.get("page"):
             _WAKE_SOURCE_PAGED.set(True)
-        page, witness = {}, None
-        if old and old.get("generation") == generation:
+        page, witness, due = {}, None, None
+        held = old.get("stamp") if old else None
+        written = isinstance(held, list) and held[:2] == stamp[:2] and held != stamp
+        if old and old.get("generation") == generation and not written:
             try:
                 saved = dict(_validated_directory_cursor(old.get("page")))
+                kept = None if old.get("due") is None else float(old["due"])
+                if kept is not None and not time.time() < kept < math.inf:
+                    raise ValueError("owner scan cursor passed a consumed due time")
                 if recheck_wake and "witness" in saved:
                     _validated_directory_cursor({"pending": [saved["witness"]]})
                     witness = saved.pop("witness")
-                page = saved
-            except ValueError:
+                page, due = saved, kept
+            except (ValueError, TypeError):
                 pass
         # 先推进原页；为上次的正事实留一个复核名额。锁文件不构成未读信号。
         page = _directory_cursor_next(home, parts, page, 63 if witness else 64)
@@ -4629,6 +4644,10 @@ def _recovery_source_page(home, directory, deadline_out, *, matches, recheck_wak
             matched = matches(directory / witness)
         if generation != _pending_source_stamp(directory):
             raise BlockingIOError("owner wake directory generation changed")
+        # 本片已读未命中来源的到点时刻（matches 已记进 deadline_out）并上回执带来的。
+        consumed = [moment for moment in deadline_out[seen:] if math.isfinite(moment)] if deadline_out else []
+        if due is not None:
+            consumed.append(due)
         complete = page["eof"] and not pending
         if not complete:
             _WAKE_SOURCE_PAGED.set(True)
@@ -4638,11 +4657,16 @@ def _recovery_source_page(home, directory, deadline_out, *, matches, recheck_wak
                 next_page["witness"] = witness
             following = {"schema": _OWNER_SCAN_RECEIPT_SCHEMA}
             if next_page:
-                following.update(generation=generation, page=next_page)
+                following.update(generation=generation, stamp=stamp, page=next_page)
+                if consumed:
+                    following["due"] = min(consumed)
             _publish_scan_receipt(
                 home, receipt_path, old, following, deadline=max(deadline, time.monotonic() + 0.005),
             )
         if complete:
+            # 前几片读过的退避只在回执里：结论也只到它为止。
+            if due is not None:
+                _add_deadline(deadline_out, due)
             return matched, True
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, sqlite3.Error):
         # 不完整的游标不提供静默证据。已核实的正事实仍会沿原消费入口再验。
