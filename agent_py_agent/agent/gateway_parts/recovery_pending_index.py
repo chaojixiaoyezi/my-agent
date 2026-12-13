@@ -14,6 +14,7 @@ from collections.abc import Callable
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.json_io import check_io_deadline, locked_json_path
 from ..io.bounded_directory import directory_page as directory_page
 from ..io.readonly_sqlite import (
@@ -77,8 +78,12 @@ _WRITE_TOKEN_MAX_ENTRIES = 512
 _IDLE_PROOFS: OrderedDict[tuple, tuple] = OrderedDict()
 # 空载证明表的容量上限，超出按最久未用淘汰。
 _IDLE_PROOF_MAX_ENTRIES = 64
-# 空载证明最长沿用秒数；到期必须重新读库，兜住同一时间粒度内大小不变、戳看不出的写入。
+# 空载证明最长沿用秒数；到期必须重新读库。
 _IDLE_PROOF_MAX_AGE_SECONDS = 30.0
+# R5-D：本进程已确认“目录自上次完整发现以来没有未登记写入”的 (库身份, 类别) → 目录身份，同用扫描游标锁。
+_DISCOVERY_CONFIRMED: OrderedDict[tuple, str] = OrderedDict()
+# 发现确认表的容量上限，超出按最久未用淘汰；淘汰只会让该库回到精确目录戳比对。
+_DISCOVERY_CONFIRMED_MAX_ENTRIES = 512
 
 
 # 函数用途: 取一个库（或库内类别）当前的进程内写代次令牌；首次取时登记一个新令牌。
@@ -87,8 +92,9 @@ def projection_write_token(key: tuple) -> object:
         token = _WRITE_TOKENS.get(key)
         if token is None:
             token = _WRITE_TOKENS[key] = object()
-            while len(_WRITE_TOKENS) > _WRITE_TOKEN_MAX_ENTRIES:
-                _WRITE_TOKENS.popitem(last=False)
+        _WRITE_TOKENS.move_to_end(key)
+        while len(_WRITE_TOKENS) > _WRITE_TOKEN_MAX_ENTRIES:
+            _WRITE_TOKENS.popitem(last=False)
         return token
 
 
@@ -101,22 +107,43 @@ def note_projection_write(key: tuple) -> None:
             _WRITE_TOKENS.popitem(last=False)
 
 
-# LLM: 主库与 WAL 的 no-follow lstat 事实（inode、大小、mtime、ctime）；任何进程的提交都会改其中之一。主库缺失返回 None。
-# 函数用途: 取一个 SQLite 库文件族的两次 lstat 观测戳，首项含库文件身份 (dev, ino)。
+# LLM: R5-D：WAL 文件头前 32 字节（含检查点序号与两个盐值）。WAL 每次从头重写都会换盐值重写文件头，不重写的提交只会
+#   追加、使大小增长，所以“大小 + 文件头”在时间戳粗粒度的文件系统上也能看出任何进程的提交。SQLite 不对 -wal 加
+#   POSIX 记录锁，本进程另开只读描述符再关闭不会释放本进程连接持有的锁（-shm 与主库会，所以不读它们）。
+# 函数用途: 读取一个 SQLite 库的 WAL 文件头；不存在或读不到时返回 None。
+def _wal_header(path: Path) -> bytes | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(f"{path}-wal", flags)
+    except OSError:
+        return None
+    try:
+        return os.pread(descriptor, 32, 0)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+
+
+# LLM: R5-D：空载证明的库文件族戳 = 已核读缓存同一套 O(1) 观测（叶目录身份、权限、属主与真实位置，主库单链接普通文件，
+#   WAL/日志/恢复意图的完整版本，-shm/代次锁身份；父链换链接、权限漂移或侧车变化都会改戳）+ WAL 文件头 + “是否仍在
+#   2 秒粗粒度窗口内”。窗口内立起的证明只沿用到戳离开窗口（标志翻转即戳变，重读一次库）：同一粗时间片里另一进程的
+#   提交可能既不改大小也不改时间戳，这样最多晚 2 秒被看见；离开窗口后的提交必然改时间戳。只在 WAL 模式（-wal 存在）
+#   下给戳；平台不支持、主库缺失、不是 WAL 或任何观测失败都返回 None（调用方回到原读库路径）。
+# 函数用途: 取一个 SQLite 库文件族的观测戳，首项为主库身份 (dev, ino)。
 def database_files_stamp(path: Path) -> tuple | None:
-    observed = []
-    for leaf in (path, path.with_name(path.name + "-wal")):
-        try:
-            info = leaf.lstat()
-        except FileNotFoundError:
-            observed.append(None)
-            continue
-        except OSError:
-            return None
-        if not stat.S_ISREG(info.st_mode):
-            return None
-        observed.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-    return None if observed[0] is None else tuple(observed)
+    from ..io.verified_read_cache import projection_file_stamp as verified_files_stamp
+
+    verified = verified_files_stamp(path)
+    if verified is None or verified[2][1] is None:
+        return None
+    header = _wal_header(path)
+    if header is None:
+        return None
+    main = verified[2][0]
+    young = any(leaf is not None and len(leaf) >= 9 and not cache_entry_trustworthy(max(leaf[7], leaf[8]))
+                for leaf in verified[2])
+    return (main[4], main[5]), verified, header, young
 
 
 # LLM: 证明前提 = (本进程写代次令牌, 库文件戳)，必须在读库之前取得：读后才发生的任何写入都会换令牌或改戳。
@@ -142,11 +169,36 @@ def remember_idle_proof(key: tuple, basis: tuple, *conclusion) -> None:
 
 
 # LLM: 回执与终态的 canonical 写者全部经 write_json_file_atomic → record_canonical_change 写前登记（新键或改写都先成为
-#   pending 行；终态没有改名移入，保留期只移出），所以完整发现扫描之后目录项的增删只需原登记与待核页处理，不再因目录
-#   mtime 变化重扫全目录；目录换代（dev/ino 变化）仍立即重扫，整点全量扫描（scan_after / 终态 full_scan）仍是兜底。
+#   pending 行；终态没有改名移入，保留期只移出），所以本进程确认过目录之后，目录项的增删只需原登记与待核页处理，不再
+#   因目录 mtime 变化重扫全目录。确认 = 本进程见到目录戳与记录完全相同，或本进程走完一轮发现。确认之前（进程刚启动、
+#   库被换）仍按精确目录戳比对：回滚到旧版本、离线恢复或解包期间未登记写入的文件由启动后的这一轮发现找回。
+#   目录换代（dev/ino 变化）立即重扫，整点全量扫描（scan_after / 终态 full_scan）仍是兜底。
 # 函数用途: 判断最近一次完整发现扫描记下的目录戳是否仍覆盖当前目录。
-def _discovery_covers(recorded: str, info: os.stat_result) -> bool:
-    return str(recorded or "").startswith(f"{info.st_dev}:{info.st_ino}:")
+def _discovery_covers(database_identity, kind: str, recorded: str, info: os.stat_result) -> bool:
+    current = f"{info.st_dev}:{info.st_ino}"
+    recorded = str(recorded or "")
+    if not recorded.startswith(current + ":"):
+        return False
+    key = (database_identity, kind)
+    with _INPROC_SCAN_CURSORS_LOCK:
+        if database_identity is not None and _DISCOVERY_CONFIRMED.get(key) == current:
+            _DISCOVERY_CONFIRMED.move_to_end(key)
+            return True
+    if recorded != f"{current}:{info.st_mtime_ns}:{info.st_ctime_ns}":
+        return False
+    _confirm_discovery(database_identity, kind, current)
+    return True
+
+
+# 函数用途: 记下本进程已确认某库某类别的目录覆盖（见到精确目录戳或走完一轮发现）。
+def _confirm_discovery(database_identity, kind: str, directory_identity: str) -> None:
+    if database_identity is None or not directory_identity:
+        return
+    with _INPROC_SCAN_CURSORS_LOCK:
+        _DISCOVERY_CONFIRMED[(database_identity, kind)] = directory_identity
+        _DISCOVERY_CONFIRMED.move_to_end((database_identity, kind))
+        while len(_DISCOVERY_CONFIRMED) > _DISCOVERY_CONFIRMED_MAX_ENTRIES:
+            _DISCOVERY_CONFIRMED.popitem(last=False)
 
 
 def _resolved_db_key(path: Path) -> str:
@@ -900,7 +952,7 @@ class RecoveryPendingIndex:
                 cookie = db_cookie
                 pass_stamp = db_pass_stamp if cookie else stamp
             scan = bool(cookie or force or time.time() >= float(scan_after or 0)
-                        or not _discovery_covers(directory_stamp, info))
+                        or not _discovery_covers(database_identity, kind, directory_stamp, info))
             if scan:
                 with segment_stage("refresh_dir_page"):
                     check_io_deadline(self.deadline)
@@ -1032,6 +1084,8 @@ class RecoveryPendingIndex:
             _clear_inproc_scan_cursor(self.path, database_identity, kind)
             self.discovery_advanced = self.discovery_advanced or new_row_safe
             self._note_kind_change(kind)
+            if complete and new_row_safe:
+                _confirm_discovery(database_identity, kind, directory_identity)
         _set_inproc_audit_cursor(self.path, database_identity, kind, next_after)
         if invalid:
             _logger.warning("RECOVERY_DISCOVERY_INVALID_NAMES directory=%s names=%r", directory, invalid[:8])
@@ -1096,7 +1150,8 @@ class RecoveryPendingIndex:
         except FileNotFoundError:
             return None
         current = f"{info.st_dev}:{info.st_ino}"
-        if not stat.S_ISDIR(info.st_mode) or identity != current or not _discovery_covers(stamp, info):
+        if (not stat.S_ISDIR(info.st_mode) or identity != current
+                or not _discovery_covers(database_identity, kind, stamp, info)):
             return None
         return quarantined
 
@@ -1219,7 +1274,8 @@ class RecoveryPendingIndex:
         except FileNotFoundError:
             return None
         current = f"{info.st_dev}:{info.st_ino}"
-        if not stat.S_ISDIR(info.st_mode) or identity != current or not _discovery_covers(stamp, info):
+        if (not stat.S_ISDIR(info.st_mode) or identity != current
+                or not _discovery_covers(database_identity, kind, stamp, info)):
             return None
         return max(0, int(self._get(db, f"quarantined_{kind}", "0") or "0"))
 
@@ -1332,7 +1388,9 @@ class RecoveryPendingIndex:
         if not stat.S_ISDIR(info.st_mode):
             return False
         with self._read_connection() as db:
-            return self._caught_up(db, kind) and _discovery_covers(self._get(db, f"directory_{kind}"), info)
+            return self._caught_up(db, kind) and _discovery_covers(
+                _regular_identity(self.path), kind, self._get(db, f"directory_{kind}"), info,
+            )
 
     # LLM: S4-5f：只读快照，不登记、不改游标。T5A-05：签名 = 本类进展计数（_note_progress 在写前登记、审计发现、确认、
     #   唤醒、隔离、删除的同一事务里递增），只读 meta 一行，O(1)：不再按 pending!=0 扫全表（部分索引只覆盖 pending=1，

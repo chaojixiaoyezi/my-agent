@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2037,
+  "count": 2038,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7492,12 +7492,20 @@
       "description": "退避仅为调度提示；精确版本仍由原待核索引持久保存。"
     },
     {
+      "name": "_DISCOVERY_CONFIRMED_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
+      "value": 512,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "发现确认表的容量上限，超出按最久未用淘汰；淘汰只会让该库回到精确目录戳比对。"
+    },
+    {
       "name": "_IDLE_PROOF_MAX_AGE_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/recovery_pending_index.py",
       "value": 30.0,
       "unit": "秒",
       "category": "上限预算",
-      "description": "空载证明最长沿用秒数；到期必须重新读库，兜住同一时间粒度内大小不变、戳看不出的写入。"
+      "description": "空载证明最长沿用秒数；到期必须重新读库。"
     },
     {
       "name": "_IDLE_PROOF_MAX_ENTRIES",

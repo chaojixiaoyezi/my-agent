@@ -6,12 +6,17 @@
 - 就绪索引、入箱账本与回执域都已结论时，空载拍不开 SQLite（库文件刚写过、已核读缓存不可信时也一样）；
 - 写前登记的新回执、外部放入或崩溃留下脏行的待派发请求、到期的延期收尾，都在下一拍被处理；
 - 延期收尾遇到整进程争用（预算耗尽、锁或投影读忙）时本步即停，其余条目保持到期、下一步再取。
+- 进程确认目录之前仍按精确目录戳比对：未经登记写入的离线回执由首轮发现找回；
+- 空载证明的库戳与已核读缓存同一套核验（父链、权限、侧车）并带 WAL 文件头，粗粒度时间戳下也看得出 WAL 重写；
+  被轮询的写代次令牌不因其它库的写入被淘汰。
 local/main 与飞书 owner 的回执、请求与收尾走同一条路径，各带一例。
 """
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
+import stat
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -103,6 +108,8 @@ def connects(monkeypatch):
 
     monkeypatch.setattr(sqlite3, "connect", counting)
     verified_read_cache.clear_verified_read_cache()
+    # 空载证明在 2 秒粗粒度窗口内立起时，戳离开窗口要再读一次库；负载高时几拍就跨过 2 秒，这里按已离开窗口计。
+    monkeypatch.setattr(recovery_pending_index, "cache_entry_trustworthy", lambda _ns: True, raising=False)
     return opened
 
 
@@ -306,3 +313,94 @@ def test_terminal_write_is_picked_up_in_one_tick_and_idle_ticks_open_nothing(tmp
     pages = _settle_terminal(paths)
     assert not any(page.get("discovery_advanced") or page.get("selected") for page in pages), pages
     assert len(connects) <= 1, f"写后至多读一次库重建证明，不重扫终态目录：{connects}"
+
+
+@pytest.mark.parametrize("owner", _OWNERS)
+def test_receipt_written_while_no_gateway_ran_is_found_by_the_first_pass(tmp_path, connects, owner):
+    # 回滚到旧版本、离线恢复或解包时写入的回执不经写前登记、目录身份不变；本进程确认目录之前仍按精确目录戳比对，
+    #   首轮发现找回它，不能先报已结论再等整点全量扫描。
+    paths, receipt_dir, agent = _home(tmp_path, 64)
+    request_id = "rcpt-offline-001"
+    (receipt_dir / f"{request_id}.json").write_text(json.dumps(
+        {"schema_version": "gateway_input_receipt.v1", "id": request_id, "owner_id": owner, "state": "consumed"}),
+        encoding="utf-8")
+    index = recovery_pending_index.RecoveryPendingIndex(paths.root)
+    query = "SELECT 1 FROM entries WHERE kind='receipt' AND request_id=?"
+    for _ in range(12):
+        summary = _input_tick(paths, agent)
+        with index._read_connection() as db:
+            if db.execute(query, (request_id,)).fetchone() is not None:
+                return
+        assert summary.get("receipt_domain_settled") is not True, "离线回执尚未发现就报了已结论"
+    pytest.fail("离线写入的回执没有在 12 拍内被首轮发现找回")
+
+
+def test_idle_proof_is_not_reused_after_projection_directory_permission_drift(tmp_path, connects):
+    paths, _receipt_dir, agent = _home(tmp_path, 64)
+    _settle_all(paths, agent)
+    _input_tick(paths, agent)
+    connects.clear()
+    assert _input_tick(paths, agent).get("receipt_domain_settled") is True
+    assert not [db for db in connects if "recovery_pending" in db], connects
+    state = paths.root / "projection_state"
+    mode = stat.S_IMODE(state.stat().st_mode)
+    state.chmod(0o777)
+    try:
+        summary = _input_tick(paths, agent)
+    finally:
+        state.chmod(mode)
+    # 进程内证明不能越过原读口的父链与权限核验：这一拍回到原读库路径，按原规则失败关闭。
+    assert summary.get("receipt_domain_settled") is not True and summary.get("errors"), summary
+
+
+def test_wal_restart_at_unchanged_size_changes_the_stamp_on_coarse_timestamps(tmp_path, monkeypatch):
+    paths, _receipt_dir, _agent = _home(tmp_path, 64)
+    db_path = recovery_pending_index.RecoveryPendingIndex(paths.root).path
+    wal = Path(f"{db_path}-wal")
+    external = sqlite3.connect(db_path)  # 另一进程的写者：不换本进程的写代次令牌。
+    try:
+        for number in range(8):
+            external.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (f"r5-grow-{number}", "x" * 512))
+            external.commit()
+        assert external.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()[0] == 0
+        size = wal.stat().st_size
+        real_stat, real_lstat = os.stat, os.lstat
+
+        class _Coarse:
+            # 模拟时间戳粒度很粗的文件系统：同一时间片内的提交不改 mtime/ctime。
+            def __init__(self, info):
+                self._info = info
+
+            def __getattr__(self, name):
+                return 0 if name in {"st_mtime_ns", "st_ctime_ns"} else getattr(self._info, name)
+
+        monkeypatch.setattr(os, "stat", lambda *a, **kw: _Coarse(real_stat(*a, **kw)))
+        monkeypatch.setattr(os, "lstat", lambda *a, **kw: _Coarse(real_lstat(*a, **kw)))
+        before = recovery_pending_index.database_files_stamp(db_path)
+        external.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('r5-external', '1')")
+        external.commit()
+        assert wal.stat().st_size == size, "WAL 从头重写，大小不变"
+        assert before is not None and recovery_pending_index.database_files_stamp(db_path) != before
+    finally:
+        external.close()
+
+
+def test_polled_write_token_survives_churn_of_other_keys():
+    hot = ("r5-hot-db", 1, "receipt")
+    token = recovery_pending_index.projection_write_token(hot)
+    for number in range(4 * recovery_pending_index._WRITE_TOKEN_MAX_ENTRIES):
+        recovery_pending_index.note_projection_write(("r5-churn-db", number))
+        if number % 64 == 0:
+            assert recovery_pending_index.projection_write_token(hot) is token, f"第 {number} 次写后热令牌被淘汰"
+    assert recovery_pending_index.projection_write_token(hot) is token
+
+
+def test_proof_taken_inside_the_coarse_window_is_rechecked_once_the_stamp_ages(tmp_path, monkeypatch):
+    paths, _receipt_dir, _agent = _home(tmp_path, 64)
+    db_path = recovery_pending_index.RecoveryPendingIndex(paths.root).path
+    monkeypatch.setattr(recovery_pending_index, "cache_entry_trustworthy", lambda _ns: False, raising=False)
+    young = recovery_pending_index.database_files_stamp(db_path)
+    monkeypatch.setattr(recovery_pending_index, "cache_entry_trustworthy", lambda _ns: True)
+    aged = recovery_pending_index.database_files_stamp(db_path)
+    # 同一粗时间片里的提交可能不改戳：窗口内立起的证明只沿用到戳离开窗口，届时戳变、必须重读一次库。
+    assert young is not None and aged is not None and young != aged
