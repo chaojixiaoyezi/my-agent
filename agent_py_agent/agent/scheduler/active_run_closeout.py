@@ -916,7 +916,6 @@ def repair_unsettled_round(agent, run, *, now) -> bool:
 
 def _committed_task_status(agent, run) -> str | None:
     from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
-    from .service import scheduler_terminal_status_for_task
 
     run_id = str(run['run_id'])
     try:
@@ -924,8 +923,9 @@ def _committed_task_status(agent, run) -> str | None:
     except Exception:  # noqa: BLE001 - 读不出的任务链接改看 RuntimeDB 已提交的执行总账
         link, error = None, 'unreadable'
     if error is None and link is not None:
+        # 非 active 的状态原样交给 settle_waiting_from_task 按原映射判定；映射外的状态在那里不结清。
         status = str(getattr(link, 'status', '') or '').strip().lower()
-        return status if scheduler_terminal_status_for_task(status) is not None else None
+        return status if status and status != 'active' else None
     runtime = getattr(getattr(agent, 'subagents', None), 'runtime_db', None)
     try:
         rows = runtime.task_runs_for_task(run_id) if runtime is not None else []
