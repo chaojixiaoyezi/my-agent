@@ -610,15 +610,23 @@ class RecoveryPendingIndex:
     def _read_snapshot(self, reader):
         # 先让原只读边界依据本次借用的进度回调区分预算中断和普通 SQL 异常。
         # 不能仅凭 SQLITE_INTERRUPT 或当前时钟推断截止，更不能提前丢掉回调证据。
+        query_error = None
         try:
             with reader as db:
-                db.execute("BEGIN")
-                version = db.execute("PRAGMA user_version").fetchone()[0]
-                yield db, version
+                try:
+                    db.execute("BEGIN")
+                    version = db.execute("PRAGMA user_version").fetchone()[0]
+                    yield db, version
+                except sqlite3.Error as error:
+                    query_error = error
+                    raise
         except sqlite3.Error as exc:
-            if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK:
+            # 只转换读门原样交回的查询异常；准入、收尾或读门另报的异常仍按原类型上抛。
+            if exc is not query_error or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK:
                 raise
             raise projection_read_failure(exc, self.path, "started") from exc
+        finally:
+            query_error = None
 
     @contextmanager
     def _read_connection(self):

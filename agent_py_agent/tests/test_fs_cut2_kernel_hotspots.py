@@ -217,6 +217,33 @@ def test_recovery_read_preserves_deadline_interrupt(tmp_path, monkeypatch, refre
     )
 
 
+@pytest.mark.parametrize("phase", ["open", "query", "close"])
+def test_recovery_snapshot_only_translates_the_original_query_error(tmp_path, phase):
+    error = sqlite3.OperationalError("mock boundary error")
+    error.sqlite_errorcode = sqlite3.SQLITE_INTERRUPT
+
+    @contextmanager
+    def reader_context():
+        if phase == "open":
+            raise error
+        with closing(sqlite3.connect(":memory:")) as db:
+            yield db
+        if phase == "close":
+            raise error
+
+    index = RecoveryPendingIndex(tmp_path)
+    expected = ProjectionReadUnavailableError if phase == "query" else sqlite3.OperationalError
+    with pytest.raises(expected) as caught:
+        with index._read_snapshot(reader_context()):
+            if phase == "query":
+                raise error
+    if phase == "query":
+        assert caught.value.__cause__ is error
+        assert caught.value.reason == "unverified_read" and not caught.value.retryable
+    else:
+        assert caught.value is error
+
+
 def test_ready_read_defers_only_typed_retryable_deadline_interrupts(tmp_path):
     budget = _ReadyDeadline(time.monotonic() + 1)
     cause = sqlite3.OperationalError("synthetic interrupt")
