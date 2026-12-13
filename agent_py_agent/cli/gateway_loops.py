@@ -98,7 +98,7 @@ from ..agent.gateway_parts.request_worker import (
     terminalize_unhandled_claimed_gateway_request,
 )
 from ..agent.gateway_parts.restart_service import RESTART_DRAIN_HOLD_REASON, restart_draining
-from ..agent.local_storage.owner_read_index import take_schedule_changes
+from ..agent.local_storage.owner_read_index import schedule_changes_pending, take_schedule_changes
 from ..agent.observability import gc_pause_meter
 from ..agent.observability.concurrency_metrics import background_tick_inflight
 from ..agent.owner_activity_index import (
@@ -145,6 +145,7 @@ from ..agent.user_space.owner_resolver import (
 from ..agent.user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
 from .gateway_lane_retry import BackgroundLaneRetry, LaneRetrySnapshot
 from .gateway_loop_backoff import (
+    GATEWAY_IDLE_BACKOFF_CAP_SECONDS,
     GATEWAY_IDLE_BACKOFF_JITTER_PERCENT,
     IdleBackoff,
     LaneContinue,
@@ -182,6 +183,9 @@ _OWNER_WORKER_IDLE_SECONDS = 0.25
 _DISPATCH_SEGMENT_SLOW_LOG_SECONDS = 1.0
 # 一次失败最多等一秒再读同一页；新唤醒提示也不跳过磁盘错误冷却。
 _OWNER_DISCOVERY_FAILURE_RETRY_SECONDS = 1.0
+# 终态和回执均有写前唤醒；长睡眠期间，跨进程变化仍以不慢于旧封顶的固定文件族观察兜底。
+_RECOVERY_IDLE_AUDIT_SECONDS = 3 * GATEWAY_IDLE_BACKOFF_CAP_SECONDS
+_RECOVERY_OBSERVE_SECONDS = GATEWAY_IDLE_BACKOFF_CAP_SECONDS * (1 - GATEWAY_IDLE_BACKOFF_JITTER_PERCENT / 100)
 # 后台主循环每拍规划就绪会话（逐 owner 的 prepare/ready 查询）的时间预算秒数；用尽后下一拍从 owner 游标处继续。
 _THREAD_PLAN_STAGE_BUDGET_SECONDS = 0.25
 # Gateway 派发循环单次同步的所有者数量上限。
@@ -1322,6 +1326,63 @@ class _DispatcherMaintenanceLanes:
             self._ready_backed_off = wait > steady
         return wait
 
+    def _recovery_idle_stamp(self, site):
+        """只在长等待前后看固定来源；不扫描页。无法观察则退回旧的跨进程检查上界。"""
+        import stat
+
+        from ..agent.gateway_parts.inbox_fairness import _ledger
+        from ..agent.gateway_parts.recovery_pending_index import (
+            RecoveryPendingIndex,
+            database_files_stamp,
+        )
+
+        paths = self._dispatcher.paths
+        try:
+            databases = [RecoveryPendingIndex(paths.root).path]
+            if site is _RECONCILE_SITE:
+                directories = (paths.root / "input_receipts", paths.inbox, paths.processing, paths.terminal)
+                databases.append(_ledger(paths))
+            else:
+                directories = (paths.terminal,)
+            markers = []
+            for path in directories:
+                try:
+                    st = path.lstat()
+                except FileNotFoundError:
+                    markers.append(None)
+                else:
+                    if not stat.S_ISDIR(st.st_mode):
+                        return None
+                    markers.append((st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns))
+            for path in databases:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    markers.append(None)
+                else:
+                    stamp = database_files_stamp(path)
+                    if stamp is None or stamp[-1]:  # 文件刚写过时不能作安静证明。
+                        return None
+                    markers.append(stamp)
+            return tuple(markers)
+        except Exception:
+            return None  # 跨进程提示失效不能中止兜底车道。
+
+    def _wait_recovery_lane(self, site, wait, signal, wake, before):
+        deadline = time.monotonic() + wait
+        while True:
+            portion = min(wait, _RECOVERY_OBSERVE_SECONDS)
+            woke = signal.wait(portion, self._stop) if signal is not None else wake.wait(portion)
+            if woke:
+                return True
+            if self._stop.is_set() or wait <= portion or before is None:
+                return False
+            if self._recovery_idle_stamp(site) != before:
+                return True
+            wait = deadline - time.monotonic()
+            if wait <= 0:
+                return False
+
     def _stop_and_closing_step(self):
         dispatcher = self._dispatcher
         schedule = getattr(dispatcher, '_schedule_stop_proofs', None)
@@ -1415,7 +1476,7 @@ class _DispatcherMaintenanceLanes:
 
             # T4-15：回执写入（pending/queued/terminal_unknown/consumed）只经写前登记唤醒，不发布 hub("input")；
             #   有事件中心时同样登记，回调改为唤醒信号等待（SignalView.wake 只置事件，不发布、不调消费方）。
-            # T5A-11：终态投影车道对称登记终态写前唤醒：事件中心关闭（ring=0）时不再盲等空载封顶（最长 30 秒），
+            # T5A-11：终态投影车道对称登记终态写前唤醒：事件中心关闭（ring=0）时不再盲等空载封顶（最长 90 秒），
             #   开启时没有另发 hub("terminal") 的本进程终态写入也能唤醒。
             projection = site is _PROJECTION_SITE
             fallback = self._projection_wake if projection else self._reconcile_wake
@@ -1438,7 +1499,8 @@ class _DispatcherMaintenanceLanes:
                 else self._projection_wake if site is _PROJECTION_SITE and signal is None
                 else self._reconcile_wake if site is _RECONCILE_SITE and signal is None else None)
         backoff = LoopErrorBackoff()
-        idle = IdleBackoff()
+        idle = IdleBackoff(cap_seconds=_RECOVERY_IDLE_AUDIT_SECONDS) if site is _RECONCILE_SITE else IdleBackoff()
+        observe = False
         poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
         try:
             while not self._stop.is_set():
@@ -1449,6 +1511,8 @@ class _DispatcherMaintenanceLanes:
                     with self._ready_hint_gate:
                         self._ready_inbox_hint = False
                 earliest = time.monotonic() + poll
+                # 读前取代次，不能用读后才到达的写入为旧的“空”结果续期。
+                before = self._recovery_idle_stamp(site) if observe else None
                 try:
                     wait = step()
                 except BackgroundCommitRefused:
@@ -1474,10 +1538,11 @@ class _DispatcherMaintenanceLanes:
                     # 争用推迟后必须真正等完短暂退避窗口，避免 _ready_wake 立刻零毫秒唤醒再次撞锁。
                     woken = False
                     self._stop.wait(wait)
+                elif topic is not None:
+                    woken = self._wait_recovery_lane(site, wait, signal, wake, before)
+                    observe = not woken and wait >= _RECOVERY_OBSERVE_SECONDS / 2
                 elif wake is not None:
                     woken = wake.wait(wait)
-                elif signal is not None:
-                    woken = signal.wait(wait, self._stop)
                 else:
                     woken = self._stop.wait(wait)
                 if woken:
@@ -2278,16 +2343,18 @@ class _RequestDispatcher:
             or page.get("cursor_contended")))
 
     # LLM: 终态投影是兜底（正常完成路径自己写投影）。目录自上一拍无增删、本拍没领取也无待核时按空载退避（S4-5：独立于
-    #   错误退避，不再把健康的空转记成失败），倍增空转间隔，封顶 30 秒；目录一变、片内未做完或本拍抛错立即回到 0.75 秒。
+    #   错误退避，不再把健康的空转记成失败），倍增空转间隔，封顶 90 秒；目录一变、片内未做完或本拍抛错立即回到 0.75 秒。
     #   S4-5f / R5 fix3：领取过行或仍有待核的页（不论长短）也可能是同一批永远确认不了的待核行（如能力收口未确认的
     #   终态、未到重试、交接未完成）。只有连续两拍目录未变、且恢复投影的进展签名完全相同——即这一拍没有任何确认、
-    #   新登记、唤醒或隔离——才按空载退避，并且不早于本页待结算行最早的重试到期；签名读不到一律按有活。真有进展时
+    #   新登记、唤醒或隔离——才按空载退避，已知重试到期则等至到期或较早的审计上限；签名读不到一律按有活。真有进展时
     #   签名必变，节奏不变。不改结算、确认、游标与小时级全量复核合同。
     # 函数用途: 返回终态投影段因空转应额外推迟的秒数。
     def _projection_idle_delay(self) -> float:
         from ..agent.gateway_parts.recovery import _terminal_directory_stamp
 
-        idle = self.__dict__.setdefault("_projection_idle_backoff", IdleBackoff())
+        idle = self.__dict__.get("_projection_idle_backoff")
+        if idle is None:
+            self._projection_idle_backoff = idle = IdleBackoff(cap_seconds=_RECOVERY_IDLE_AUDIT_SECONDS)
         stamp = _terminal_directory_stamp(self.paths.terminal)
         same_directory = stamp is not None and stamp == self.__dict__.get("_projection_stamp")
         if self.__dict__.get("_projection_page_deferred", False):
@@ -2305,7 +2372,7 @@ class _RequestDispatcher:
             # 节拍与下方 max(0.75, …) 的终态投影平常节拍一致；待结算行都未到重试时刻时睡到最早到期（唤醒照常打断）。
             wait = idle.next_wait(LaneIdle(0.75))
             due_at = self.__dict__.get("_projection_retry_due_at")
-            return wait if due_at is None else max(wait, due_at - time.monotonic())
+            return wait if due_at is None else min(_RECOVERY_IDLE_AUDIT_SECONDS, max(0.0, due_at - time.monotonic()))
         idle.reset()
         return 0.0
 
@@ -2839,6 +2906,10 @@ class _OwnerWakeHints:
             return
         self._enqueue_runtime_notice(owner, path, revision, changed=True)
 
+    def planner_pending(self):
+        with self._due_work_lock:
+            return bool(self._planner_runtime or self._planner_overflow)
+
     def take_planner_runtime(self, limit):
         with self._due_work_lock:
             notices = self._planner_runtime
@@ -3052,6 +3123,7 @@ class _OwnerWakeHints:
         with self._notice_lock:
             if self._closed:
                 return
+        epoch = None
         try:
             try:
                 epoch = self.due_index.source_projection_epoch()
@@ -3071,12 +3143,18 @@ class _OwnerWakeHints:
             if self._closed:
                 return
             self._enqueue_runtime_notice(owner, runtime_db_path(home), next_hint_revision(), changed=False)
-            self._publish(owner, "scheduler_due", self.due_index.next_due_at(owner))
+            due = self.due_index.next_due_at(owner)
+            self._publish(owner, "scheduler_due", due)
             self.note_maintenance(owner, home)
+            if (not recovering and not self._source_repair_failed and epoch == self._source_repair_epoch
+                    and self._armed.get((owner, "scheduler_due")) == due):
+                return epoch, due
 
     def _source_current(self):
-        return (not self._source_repair_failed and self._source_repair_epoch == self.due_index.source_projection_epoch()
-                and self.due_index.source_discovery_ready())
+        if (not self._source_repair_failed and self._source_repair_epoch == self.due_index.source_projection_epoch()
+                and self.due_index.source_discovery_ready()):
+            return self._source_repair_epoch
+        return None
 
     def _source_sweep_complete(self, successful):
         from ..agent.scheduler.source_owner_recovery import repair_source_owner
@@ -3309,7 +3387,7 @@ def _gateway_background_main_loop(context: GatewayRunContext, stop_event: thread
         )
 
 
-# LLM: 后台主循环节奏与派发循环同一套：有活立刻下一拍，空闲等 poll_interval，连续出错按 LoopErrorBackoff 退避并限流打印。
+# LLM: 有活立刻下一拍，空闲按脏位和最早到期跳拍，连续出错仍按 LoopErrorBackoff 退避并限流打印。
 # 函数用途: 跑后台主循环直到 stop_event 置位。
 def _run_background_main_ticks(
     supervisor: object,
@@ -3320,8 +3398,17 @@ def _run_background_main_ticks(
     site = _LoopSite("background-main", "gateway_background_main.tick", "background-main", poll_interval)
     while not stop_event.is_set():
         wait_seconds = _supervisor_tick_survives(supervisor, backoff, site)
-        if wait_seconds > 0:
-            stop_event.wait(wait_seconds)
+        if wait_seconds <= 0:
+            continue
+        idle = getattr(supervisor, "_wait_for_idle_change", None)
+        if idle is not None and wait_seconds == poll_interval and not backoff.consecutive_failures:
+            try:
+                if idle(stop_event, poll_interval):
+                    continue
+            except Exception as exc:
+                # 可丢弃提示出错退回原轮询，不能终止后台主循环。
+                _print_gateway_loop_error("gateway_background_main.idle", "background-main", exc)
+        stop_event.wait(wait_seconds)
 
 
 # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
@@ -5238,6 +5325,62 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         except Exception as exc:
             _print_gateway_loop_error("gateway_background_main.owner_result", str(key), exc)
             return []
+
+    def _idle_dispatch_delay(self, now):
+        """下一个真实截止点。无变更时不执行 collect/retire/sync/curate/plan。"""
+        ready = getattr(self, "_planner_ready", None)
+        retirement = getattr(self, "_owner_retire_maintenance", None)
+        if (ready is None or ready.order or ready.following or ready.probe_due(now)
+                or self._owner_schedulers.changed or self._owner_warmups or self._inflight
+                or getattr(self, "_urgent_schedulers", None) or getattr(self, "_retiring_schedulers", None)
+                or getattr(self, "_owner_discovery_pending", None) or getattr(retirement, "future", None)
+                or self._curator_inflight or self._curator_owner_inflight or self._curator_retire_futures
+                or self._curator_pending_teardowns or not self._owner_backoff_cap()
+                or self._shutdown_control.stopping or restart_draining()):
+            return 0.0
+        # 未接入通知的生产者仍按原一秒上界观察。只读已有合并位，不取走键，也不扫描 owner。
+        pools = _iter_loaded_owner_pools(self)
+        if (self._registry.planner_pending() or self._wake_hints.planner_pending()
+                or schedule_changes_pending() or any(pool.planner_pending() for pool in pools)):
+            return 0.0
+        delay = min(_HEARTBEAT_INTERVAL_SECONDS, self._next_heartbeat_at - time.time(), self._next_wake_rescan_at - now)
+        if self._next_curator_run_at:
+            delay = min(delay, self._next_curator_run_at - now)
+        if pools:
+            delay = min(delay, self._next_owner_retire_at - now, getattr(self, "_scheduler_audit_at", now) - now)
+        if ready.deadlines.rows:
+            delay = min(delay, ready.deadlines.rows[0][0] - now)
+        if ready.probes:
+            delay = min(delay, next(iter(ready.probes.values()))[1] - now)
+        return delay
+
+    def _wait_for_idle_change(self, stop_event, poll):
+        # 只在无在途且具备可中断等待时跳拍。先登记停止，再读到期与脏位，绝不清除发现方的事件。
+        event = getattr(self, "_wake_event", None)
+        subscribe = getattr(stop_event, "subscribe_wake", None)
+        if event is None or not callable(subscribe) or self._wake_rescan_interval <= 0:
+            return False
+        now = time.monotonic()
+        if now < getattr(self, "_wake_discovery_retry_at", 0.0):
+            return False
+        delay = self._idle_dispatch_delay(now)
+        if delay <= 0:
+            return False
+        deadline = now + delay
+        release = subscribe(event.set)
+        try:
+            while not stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or event.wait(min(poll, remaining)):
+                    break
+                now = time.monotonic()
+                remaining = self._idle_dispatch_delay(now)
+                if remaining <= 0:
+                    break
+                deadline = min(deadline, now + remaining)
+            return True
+        finally:
+            release()
 
     def _maybe_seed_wake_pending_owners(self) -> None:
         """只消费已完成的发现页。本拍从不等 owner 磁盘读。"""

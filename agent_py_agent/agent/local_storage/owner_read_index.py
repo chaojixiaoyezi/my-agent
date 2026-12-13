@@ -110,6 +110,12 @@ def note_pending_projection_dirty(home, domain, reference=""):
             _PENDING_DIRTY.popitem(last=False)
 
 
+def schedule_changes_pending():
+    """只观察原有的合并队列；定位与领取仍归规划拍。"""
+    with _PROCESS_MEMO_LOCK:
+        return bool(_SCHEDULE_CHANGES)
+
+
 def take_schedule_changes(limit):
     """单 Gateway 规划线程取写提示；丢提示只等原盘探测，不影响凭据失效。"""
     with _PROCESS_MEMO_LOCK:

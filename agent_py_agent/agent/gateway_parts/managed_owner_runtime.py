@@ -270,6 +270,10 @@ class ManagedOwnerPool:
             self._scheduler_exits.subscribe(key, agent)
             return True
 
+    def planner_pending(self):
+        with self._lock:
+            return bool(self._leases or self._scheduler_exits.gone)
+
     def scheduler_exits(self):
         with self._lock:
             return self._scheduler_exits.take()
