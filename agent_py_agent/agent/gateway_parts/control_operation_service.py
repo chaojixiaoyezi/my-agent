@@ -61,6 +61,8 @@ from .io import (
     GatewayLockDeadlineExpired,
     bind_gateway_http_effect_reference,
     gateway_initial_write_path,
+    gateway_post_action_commit_scope,
+    gateway_request_remaining_seconds,
     gateway_stop_lock_scope,
     gateway_terminal_cleanup_scope,
     gateway_turn_transition,
@@ -716,12 +718,15 @@ def _submit_control_operation(agent, paths, command, scope, command_text):
     operation_input = _ControlOperationInput(command_text, input_digest, secret_command_sha256)
     try:
         return _admit_control_operation(agent, paths, command, scope, operation_id, operation_input)
-    except (GatewayInitialWriteConflict, GatewayLockDeadlineExpired) as error:
+    except (GatewayInitialWriteConflict, BlockingIOError) as error:
         if command.kind != "stop" and not isinstance(error, GatewayInitialWriteConflict):
             raise
         saved = read_gateway_control_operation(paths, operation_id, read_only=True)
         if saved is None:
-            raise
+            if isinstance(error, GatewayLockDeadlineExpired) or not isinstance(error, BlockingIOError):
+                raise
+            # 本地 IO 预算或非阻塞锁忙时尚无回执：停止未开始，按原 message_id 有界重试，不报 500。
+            raise GatewayLockDeadlineExpired() from error
         if not control_input_matches_receipt(saved, scope, digest_text, input_digest):
             raise GatewayControlOperationConflict("gateway control message id was reused with different input") from error
         if saved.command_kind == "stop" and saved.stop_manifest is not None and _stop_needs_drive(saved):
@@ -786,7 +791,8 @@ def _record_waiting_stop(agent, paths, operation_id, operation_input, command, s
         manifest = {**manifest, "frozen_at": time.time()}
     pending = replace(receipt, stop_manifest=manifest, state="prepared" if prepare else "executing")
     _validate_control_operation_receipt(pending)
-    with gateway_initial_write_path.set(gateway_control_operation_path(paths, operation_id)):
+    with (gateway_initial_write_path.set(gateway_control_operation_path(paths, operation_id)),
+          gateway_post_action_commit_scope(action_committed=True)):
         _write_control_receipt(paths, operation_id, pending)
     note_stop_obligation(paths, operation_id, noted_at=_stop_deadline_origin(manifest) or receipt.updated_at)
 
@@ -820,7 +826,7 @@ def _execute_gateway_control_operation_locked(
                     and stop_handoff_available(paths, receipt)):
                 return receipt
             return _continue_stop_operation_locked(agent, paths, receipt)
-        except GatewayLockDeadlineExpired:
+        except BlockingIOError:
             # 子步骤仍可能有自己的期限。只有同一操作锁下已持久化的原清单才能交给 watcher，
             # 不能把尚未发表的草稿当作已受理，也不在这里按当前会话重选目标。
             saved = read_gateway_control_operation(paths, operation_id, read_only=True)
@@ -1130,7 +1136,8 @@ def _begin_frozen_stop(agent, paths, receipt, scope, manifest, *, fence, deadlin
                 _stop_receipt_write(paths, pending)
             return pending
     executing = replace(receipt, state="executing", stop_manifest=manifest, updated_at=time.time())
-    _stop_receipt_write(paths, executing)
+    with gateway_post_action_commit_scope(action_committed=True):
+        _stop_receipt_write(paths, executing)
     return executing
 
 
@@ -1167,9 +1174,13 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     has_fence_targets = fence and _has_frozen_stop_targets(manifest)
     keep_prepared = has_fence_targets or (fence and _has_incomplete_stop_inventory(manifest))
     if keep_prepared:
-        with gateway_initial_write_path.set(gateway_control_operation_path(paths, receipt.operation_id)):
+        # 负载下冻结可能耗尽首个 POST 的锁期限；原清单另给有界提交期限落盘，锁期限已尽时发表与首送交停止车道。
+        with (gateway_initial_write_path.set(gateway_control_operation_path(paths, receipt.operation_id)),
+              gateway_post_action_commit_scope(action_committed=True)):
             _stop_receipt_write(paths, replace(receipt, stop_manifest=manifest))
         note_stop_obligation(paths, receipt.operation_id, noted_at=manifest.get("stop_started_at", receipt.updated_at))
+        if gateway_request_remaining_seconds() == 0.0:
+            return replace(receipt, stop_manifest=manifest)
     with (nullcontext() if keep_prepared else
           gateway_initial_write_path.set(gateway_control_operation_path(paths, receipt.operation_id))):
         executing = _begin_frozen_stop(agent, paths, execution_receipt, effect_scope, manifest, fence=fence,
@@ -1225,8 +1236,6 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
 
 
 def _first_stop_wait_seconds(limit: float, *, reserve_response_margin: bool = True) -> float:
-    from .io import gateway_request_remaining_seconds
-
     remaining = gateway_request_remaining_seconds()
     margin = _STOP_RESPONSE_MARGIN_SECONDS if reserve_response_margin else 0.0
     return limit if remaining is None else max(0.0, min(limit, remaining - margin))

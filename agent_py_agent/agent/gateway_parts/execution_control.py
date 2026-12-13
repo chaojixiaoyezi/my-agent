@@ -148,6 +148,9 @@ def execute_running_stop(agent, paths, scope, command):
             requeued = _stop_requeued_exact_turn(paths, scope, conversation_store=getattr(owner, "conversation_store", None))
             if requeued is not None:
                 return requeued
+            ended = _stop_frozen_root_of_ended_request(agent, scope)
+            if ended is not None:
+                return ended
         return _execution_changed_result("stop", str(scope.metadata.get("expected_turn_id") or ""))
     bound = bind_execution_scope(scope, target)
     if bound is None and command.operation != "interrupt":
@@ -161,6 +164,34 @@ def execute_running_stop(agent, paths, scope, command):
             agent, paths, active.linked_request or active, bound, interrupt_only=command.operation == "interrupt",
         )
     return _stop_active_task(agent, active, bound, interrupt_only=command.operation == "interrupt")
+
+
+# LLM: 负载下围栏先发表，原前台请求在首送前于工具边界自行结束；它的同号根链接仍 active，原代次可被唤醒续跑。
+#   首次受理时随该请求冻结的同号根仍须收到同一停止：沿无快照停止的根任务入口关闭链接与执行权。
+#   TUI 与飞书同一路径：运行绑定只取首次受理冻结的请求代次，不取客户端快照；原代次已换（新回合接管）时按原规则拒绝，不停新代。
+# 函数用途: 停止已结束前台请求在冻结清单里的同号根任务；不在冻结范围、无冻结代次或链接已不活动时返回空。
+def _stop_frozen_root_of_ended_request(agent, scope):
+    from .control_service import (
+        _active_conversation_task,
+        _request_agent_for_scope,
+        _steer_expected_turn_id,
+        _stop_active_task,
+    )
+    from .stop_convergence import frozen_stop_request_generation, stop_target_allowed
+
+    request_id = _steer_expected_turn_id(scope)
+    generation = frozen_stop_request_generation(request_id)
+    if not generation or not generation[2] or not stop_target_allowed("roots", request_id):
+        return None
+    task = _active_conversation_task(agent, scope, task_id=request_id, ordinary_only=True)
+    if task is None:
+        return None
+    run = _request_agent_for_scope(agent, scope).subagents.runtime_db.main_agent_run_for_task(request_id)
+    if run is None or run["agent_run_id"] != generation[2]:
+        return None
+    authority = {"task_id": request_id, "run_id": str(run["run_id"]), "agent_run_id": generation[2],
+                 "attempt_id": generation[3]}
+    return _stop_active_task(agent, fast_replace(task, payload={**task.payload, "stop_runtime_authority": authority}), scope)
 
 
 __all__ = [
