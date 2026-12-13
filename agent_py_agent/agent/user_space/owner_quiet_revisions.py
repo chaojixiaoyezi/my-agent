@@ -7,6 +7,7 @@ import stat
 import sys
 from collections import OrderedDict
 
+from ..common.keyed_heap import KeyedHeap
 from ..common.nofollow_fs import open_directory_beneath
 
 
@@ -41,6 +42,9 @@ class QuietOwnerRevisions:
         self.retry = OrderedDict()
         self.storage = OrderedDict()
         self.dirty = OrderedDict()
+        # 只收已有 vnode 票据的定时 owner。原到期索引唤醒执行，堆另保留磁盘发现的复查点。
+        self.deadlines = KeyedHeap()
+        self.source_epoch = None
         self.topology = self.database = None
         self.audit_at = 0.0
         self.queue = select.kqueue() if queue is None else queue
@@ -59,6 +63,7 @@ class QuietOwnerRevisions:
         self.retry.clear()
         self.storage.clear()
         self.dirty.clear()
+        self.deadlines = KeyedHeap()
 
     def _release(self, key):
         for fd in self.watched.pop(key, ()):
@@ -67,6 +72,7 @@ class QuietOwnerRevisions:
 
     def discard(self, key):
         self._release(key)
+        self.deadlines.discard(key)
         self.retry.pop(key, None)
         self.storage.pop(key, None)
         self.dirty.pop(key, None)
@@ -81,6 +87,34 @@ class QuietOwnerRevisions:
         self.queue.control([change], 0, 0)
         return os.fstat(fd)
 
+    def _observe_layout(self, key, directory, name, metadata, children):
+        # 目录本身已订阅。只略过不承载唤醒事实的已知旁件，不能略过运行库、影子库、未知目录或链接。
+        # 有旁件时只签发唤醒观察，不签发“无存储”票据；升级器继续沿原路径检查。
+        present = False
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name == name:
+                    present = True
+                    continue
+                self.storage[key] = None
+                if entry.name in children:
+                    if len(self.handles) >= self.capacity:
+                        raise ValueError("owner revision capacity")
+                    status = entry.stat(follow_symlinks=False)
+                    if not stat.S_ISDIR(status.st_mode) or status.st_dev != os.fstat(directory).st_dev:
+                        raise ValueError("unverified side directory")
+                    fd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+                    if not os.path.samestat(self._subscribe(fd, key), status):
+                        raise ValueError("side directory changed")
+                    self._observe_layout(key, fd, None, *children[entry.name])
+                    continue
+                if entry.name not in metadata:
+                    raise ValueError("unknown owner entry")
+                status = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(status.st_mode) or status.st_nlink != 1:
+                    raise ValueError("unverified metadata")
+        return present
+
     def begin(self, key, home, *, local_volume):
         self.discard(key)
         if len(self.watched) + len(self.retry) >= self.max_owners or len(self.storage) >= self.max_owners:
@@ -90,18 +124,31 @@ class QuietOwnerRevisions:
             parts = home.relative_to(self.owners).parts
             if len(self.handles) + 4 > self.capacity:
                 return False
-            # 这里只证明没有运行库、影子切换、账本或其他嵌套事实；不遍历未知子树。
+            # 只认完全可观察的无运行库布局。任何未知项都保留原复查，不遍历未知子树。
             directory = open_directory_beneath(self.owners, parts, require_dir_fd=True)
             root = self._subscribe(directory, key)
             if not local_volume(directory):
                 return False
-            for name in ("data", "scheduler", "store.json"):
-                with os.scandir(directory) as entries:
-                    entry = next(entries, None)
-                    if entry is None:
-                        break
-                    if entry.name != name or next(entries, None) is not None:
+            # 维护首轮会留下固定旁件。memory 必须为空；各级目录照常订阅，出现任何新项就撤票复查。
+            layout = (
+                ("data", {".asset-batch.lock", ".owner-quota.lock", ".owner-quota-ledger.json",
+                          "audit_log.jsonl", "audit_log.jsonl.lock"}, {
+                    "memory": ((), {}),
+                    "trash": ((".memory-retention-v2.lock",), {}),
+                }),
+                ("scheduler", {"maintenance.json", "maintenance.json.lock"}, {
+                    "storage-migration": ({"manifest.json", "manifest.json.lock", "checkpoint.json", "runner.lock"}, {}),
+                    "retired_business": ((), {"v1": (("receipt.json",), {})}),
+                }),
+                ("store.json", {"store.json.lock", "store.preimage.json", "history.index.v2.sqlite3"}, {}),
+            )
+            for name, metadata, children in layout:
+                if not self._observe_layout(key, directory, name, metadata, children):
+                    if key in self.storage:
                         return False
+                    break
+                if len(self.handles) >= self.capacity:
+                    return False
                 status = os.stat(name, dir_fd=directory, follow_symlinks=False)
                 if name == "store.json":
                     if not stat.S_ISREG(status.st_mode) or status.st_nlink != 1:
@@ -134,10 +181,25 @@ class QuietOwnerRevisions:
             self.dirty[key] = None
             self.storage[key] = None
 
-    def pending(self, now):
-        return bool(self.dirty or (self.retry and next(iter(self.retry.values())) <= now))
+    def remember_due(self, key, epoch, due):
+        if self.deadlines and self.source_epoch != epoch:
+            return False
+        self.source_epoch = epoch
+        self.deadlines.put(key, due)
+        self.storage[key] = None  # 调度账本不是无存储票据。
+        return True
 
-    def take(self, now, limit):
+    def pending(self, now, wall):
+        return bool(self.dirty or (self.retry and next(iter(self.retry.values())) <= now)
+                    or (self.deadlines and self.deadlines.first()[0] <= wall))
+
+    def take(self, now, limit, wall):
+        while self.deadlines and len(self.dirty) < limit:
+            at, key = self.deadlines.first()
+            if at > wall:
+                break
+            self.deadlines.discard(key)
+            self.dirty[key] = None
         # 未证明的条目以相同的原退避时间入队；探测完成才重新排在队尾。
         while self.retry and len(self.dirty) < limit:
             key, at = next(iter(self.retry.items()))

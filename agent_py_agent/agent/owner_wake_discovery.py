@@ -252,8 +252,10 @@ class _ActivityDiscovery:
                 if self._scan_stamp is None:
                     raise OSError("unverified owner topology")
                 if feed.topology is not None:
-                    if started >= self.next_sweep_at and not self.source_current():
-                        raise OSError("source projection changed")
+                    if feed.deadlines or started >= self.next_sweep_at:
+                        epoch = self.source_current()
+                        if not epoch or (feed.deadlines and feed.source_epoch != epoch):
+                            raise OSError("source projection changed")
                     if feed.topology == self._scan_stamp:
                         if started >= self.next_sweep_at:
                             self.next_sweep_at = started + self.sweep_seconds
@@ -262,7 +264,7 @@ class _ActivityDiscovery:
                     else:
                         self.next_sweep_at = started
             if feed.topology is not None and not self._priority_tail:
-                return feed.take(started, limit)
+                return feed.take(started, limit, time.time())
         except Exception:
             self._drop_revisions()
             self.next_sweep_at = 0.0
@@ -410,7 +412,7 @@ class _ActivityDiscovery:
                     pass  # 辅助恢复失败不能抹掉本页已证明的原hard/soft事实。
         # 仅余提示时也让消费方下一拍续取；不能把提示续点当成新一轮磁盘发现。
         pending = bool(self._priority_tail or self._priority_cursor
-                       or (self.revisions and self.revisions.pending(started)))
+                       or (self.revisions and self.revisions.pending(started, time.time())))
         if cursor is None and (pending or self._priority_refresh):
             cursor = ("", "", "")
         if not pending:
@@ -457,6 +459,30 @@ class _ActivityDiscovery:
             return None
         return OwnerHomeDiscoveryTarget(identity, home)
 
+    def _observe_future_schedule(self, key, home, payload, publication):
+        """只有来源、所有者与最早到期三方一致才可等通知。未完成的播种不沿用票据。"""
+        from .scheduler.due_index import _earliest_due_at
+        from .scheduler.repository import parse_scheduler_job, validate_scheduler_store
+
+        if not isinstance(publication, tuple) or len(publication) != 2:
+            return False
+        epoch, published = publication
+        if not epoch or not published:
+            return False
+        owner = {"provider": key[0], "kind": key[1], "id": _pending_owner_id(home)}
+        try:
+            store = validate_scheduler_store(payload, None, owner)
+            for identifier, raw in store["jobs"].items():
+                job, error = parse_scheduler_job(raw, owner)
+                if error or not job or job["job_id"] != identifier:
+                    return False
+            now = time.time()
+            due = _earliest_due_at(store, now=now)
+        except Exception:
+            return False  # 辅助确认失败：保留原有事实和有界复查。
+        return (math.isfinite(due) and due > now and due == published
+                and self.revisions.remember_due(key, epoch, due))
+
     def _probe(self, key, target):
         # note_facts 已按身份 UPSERT；无需在整页判定前逐个开库写入空占位。
         from .owner_activity_index import next_hint_revision
@@ -474,6 +500,7 @@ class _ActivityDiscovery:
         try:
             kind = _owner_fact_kind(target.home_dir)
             # 原谓词为登记表容错会吞部分读取错误；idle投影不能把这些错误当False。
+            scheduled = None
             for relative in ("data/scheduler/store.json", "memory/curator/state.json"):
                 path = target.home_dir / relative
                 try:
@@ -482,17 +509,25 @@ class _ActivityDiscovery:
                     continue
                 if not isinstance(value, dict):
                     raise ValueError("owner fact store must be an object")
-                if value.get("jobs") or value.get("runs"):
-                    observed = False  # 时间条件尚在，不能只等文件变更。
+                if value.get("runs"):
+                    observed = False
+                if value.get("jobs"):
+                    if relative == "data/scheduler/store.json":
+                        scheduled = value
+                    else:
+                        observed = False
             if self._closed.is_set():
                 return "none"
-            if self.note_owner is not None:
-                self.note_owner(key, target.home_dir)
+            publication = self.note_owner(key, target.home_dir) if self.note_owner is not None else None
             if kind == "unknown":
                 self.index.note_facts(key, None, None, revision=revision)
             else:
                 self.index.note_facts(key, kind == "hard", kind == "soft", revision=revision)
                 quiet = observed and kind == "none"
+                if quiet and scheduled is not None:
+                    quiet = self._observe_future_schedule(key, target.home_dir, scheduled, publication)
+                elif quiet and key in self.revisions.storage:
+                    quiet = False  # 新识别的旁件布局仍须有可核实的账本与定时来源。
         except Exception:
             self._sweep_failed = True
             try:
