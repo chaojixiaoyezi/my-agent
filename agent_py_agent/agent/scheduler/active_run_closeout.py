@@ -374,11 +374,13 @@ def _task_execution_claim_live_or_unknown(
 
 # LLM: TaskLink completed 只说明模型工作结束，不代表后台交付已提交；复用原 claim 和 FollowUpQuery 的 pending_wakes
 #   事实。原 wake 仅在交付确认后 handled，因此冻结重投期间也不能结束 run 或推进 checkpoint；未知保持 waiting。
+#   task_missing：任务记录缺失或读不出（看门狗按 RuntimeDB 终态修复）时两种车道的执行权都核。
 # 函数用途: 在等待任务成功收口前，检查是否还有执行者或待确认的生命周期通知，不读取回复正文。
-def waiting_completion_pending(service: SchedulerService, run: dict[str, object], *, now: float | None) -> bool:
+def waiting_completion_pending(service: SchedulerService, run: dict[str, object], *, now: float | None,
+                               task_missing: bool = False) -> bool:
     from ..conversation.task_follow_up import FOLLOW_UP_PENDING_WAKES
 
-    if _task_execution_claim_live_or_unknown(service, run):
+    if _task_execution_claim_live_or_unknown(service, run, task_missing=task_missing):
         return True
     facts = _follow_up(service, run, (), now=now)
     return (facts is None or FOLLOW_UP_PENDING_WAKES in facts.present
@@ -881,13 +883,17 @@ class RoundSupervision:
 
 # 已过期限、任务记录读不出且无终态事实、也没有执行者时给本人的一句话（经原监控提醒路径送达）。
 _TIMED_OUT_MESSAGE = "这一轮超过应结束时间仍没有结果，也没有在运行的执行者，系统已按超时结束这一轮"
+# 任务记录读不出、一轮占满一天上限时的一句话：结清这一轮，不停止仍在运行的子任务或后台命令。
+_CAPPED_MESSAGE = "这一轮已超过一天上限，任务记录读不出，系统已按超时结束这一轮；仍在运行的子任务或后台命令没有被停止"
 
 
 # LLM: 看门狗在维护工位（不受调度拍 75 ms 分片限制，也不是定时任务）修复迟迟不能收口的轮次，只凭已提交事实：
-#   等待中且任务已终态（TaskLink 终态，或 TaskLink 缺失/读不出时 RuntimeDB 执行总账已全部关闭）→ 未过修复期限走原对账，
-#   过了期限按原映射直接结清；TaskLink 仍 active 的由原看门狗按进展观察（停滞即停止并结清），这里不插手；
-#   TaskLink 缺失/读不出、无终态事实、过期限且无存活执行者 → 本轮记 failed（SCHEDULED_TASK_TIMEOUT），原监控提醒
-#   路径告诉本人一次；领取后一直没开工 → 交回重派一次，再逾期按排队过期如实跳过。
+#   TaskLink 终态 → 走原对账（done 先等执行者和最终回执，见 waiting_completion_pending）；TaskLink 仍 active 的由原看门狗
+#   按进展观察（停滞即停止并结清），这里不插手；TaskLink 缺失/读不出/身份不符时看 RuntimeDB 执行总账：全部关闭 → 过修复
+#   期限按原映射结清（done 同样先等回执），读错误只推迟到下次复核；无终态事实、过修复期限且没有执行者（会话执行权、任何
+#   纪元的子代理、后台命令）也没有待审批 → 记 failed（SCHEDULED_TASK_TIMEOUT），原监控提醒路径告诉本人一次。
+#   一轮最多占一天（watchdog.HARD_CAP_SECONDS）：到上限不再等执行者或回执，按已提交终态或超时结清，不停止仍在跑的工作；
+#   等本人审批不受此限。领取后一直没开工、租约过期且没有会话执行权 → 交回重派一次，再逾期在原领取上按排队过期如实跳过。
 # 函数用途: 看门狗复核到期的 waiting/claimed 轮次，修复后返回 True。
 def repair_unsettled_round(agent, run, *, now) -> bool:
     from ..conversation.background_delivery import flush_attention
@@ -900,62 +906,89 @@ def repair_unsettled_round(agent, run, *, now) -> bool:
     if run['status'] == 'claimed':
         repaired = overdue and not run.get('started_at') and _redispatch_or_skip_unstarted(service, run, now=now)
     else:
-        try:
-            link, error = agent.conversation_store.tasks.load_report(str(run['run_id']))
-        except Exception:  # noqa: BLE001 - 读不出的任务记录改看 RuntimeDB 已提交的执行总账
-            link, error = None, 'unreadable'
-        if error is None and link is not None:
-            # 非 active 的状态原样交给 settle_waiting_from_task 按原映射判定；映射外的状态在那里不结清。
-            task_status = str(getattr(link, 'status', '') or '').strip().lower()
-            if task_status == 'active':
-                return False
-        else:
-            task_status = _closed_runtime_status(agent, run)
-        if task_status is None:
-            repaired = overdue and _settle_timed_out(agent, run, now=now)
-        else:
-            if overdue:
-                settled = service.settle_waiting_from_task(run, task_status, now=now)
-            else:
-                settled = service.reconcile_waiting_run(run['run_id'], now=now)
-            repaired = settled is not None
-            if repaired:
-                _log_repair('settle_from_facts' if overdue else 'reconcile', run, task_status)
+        repaired = _repair_waiting(agent, run, now=now, overdue=overdue)
     if repaired:
         # 与后台收口同一出口：本轮产生的监控提醒在事务外经原路由发出。
         flush_attention(agent, str(run['job_id']), now=now)
     return repaired
 
 
-# 函数用途: TaskLink 缺失或读不出时，RuntimeDB 中本轮执行总账已全部关闭则返回最后一条的终态，否则 None。
+# 函数用途: 按已提交事实修复一条 waiting 轮次（规则见 repair_unsettled_round），修复后返回 True。
+def _repair_waiting(agent, run, *, now, overdue) -> bool:
+    service = agent.scheduler_service
+    capped = now >= float(run.get('started_at') or run.get('waiting_since') or 0) + watchdog.HARD_CAP_SECONDS
+    try:
+        link, error = agent.conversation_store.tasks.load_report(str(run['run_id']))
+    except Exception:  # noqa: BLE001 - 读不出的任务记录改看 RuntimeDB 已提交的执行总账
+        link, error = None, 'unreadable'
+    if error is None and link is not None and (link.thread_id, link.task_id) == (run['thread_id'], run['run_id']):
+        task_status = str(getattr(link, 'status', '') or '').strip().lower()
+        if task_status == 'active':
+            return False
+        # 映射外的状态在两个出口都不结清。
+        settled = (service.settle_waiting_from_task(run, task_status, now=now) if capped
+                   else service.reconcile_waiting_run(str(run['run_id']), now=now))
+    else:
+        try:
+            task_status = _closed_runtime_status(agent, run)
+        except (OSError, sqlite3.Error):
+            # 一次读错误不是"没有终态"：交原延期处理下次重读；到一天上限仍读不出才按没有终态事实处理。
+            if not capped:
+                raise
+            task_status = None
+        if task_status is None:
+            return overdue and _settle_timed_out(agent, run, now=now, capped=capped)
+        if not overdue or (task_status == 'done' and not capped
+                           and waiting_completion_pending(service, run, now=now, task_missing=True)):
+            return False
+        settled = service.settle_waiting_from_task(run, task_status, now=now)
+    if settled is not None:
+        _log_repair('settle_at_cap' if capped else 'settle_from_facts', run, task_status)
+    return settled is not None
+
+
+# 函数用途: TaskLink 缺失或读不出时，RuntimeDB 中本轮执行总账已全部关闭则返回最后一条的终态，否则 None；读错误原样抛出。
 def _closed_runtime_status(agent, run) -> str | None:
     from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
 
     runtime = getattr(getattr(agent, 'subagents', None), 'runtime_db', None)
-    try:
-        rows = runtime.task_runs_for_task(str(run['run_id'])) if runtime is not None else []
-    except (OSError, sqlite3.Error):
-        return None
+    rows = runtime.task_runs_for_task(str(run['run_id'])) if runtime is not None else []
     if rows and all(float(row['closed_at'] or 0) > 0 for row in rows):
         status = str(rows[-1]['status'] or '')
         return status if status in AGENT_RUN_TERMINAL_STATUSES else None
     return None
 
 
-# 函数用途: TaskLink 缺失或读不出、过期限且无执行者时按超时结清本轮；有执行者或正当等待时返回 False。
-def _settle_timed_out(agent, run, *, now) -> bool:
+# LLM: TaskLink 读不出时血缘选择按损坏纪元（-1）得到空集，后续事实会漏掉活着的子代理；这里按全部纪元数本轮请求树
+#   仍活跃的子代理（只会多算，未结提交按活跃计）。子代理索引读不全按仍有处理，不能证明没有执行者。
+# 函数用途: 判断本轮请求树是否可能还有未结束的子代理。
+def _children_open_or_unknown(agent, run_id) -> bool:
+    try:
+        persistence = agent.subagents.persistence
+        persistence.prepare_run_index_for_read()
+        return persistence.run_index.active_counts({run_id}, run_id, None)[1] > 0
+    except Exception:  # noqa: BLE001 - 索引读不全不能证明没有子代理
+        return True
+
+
+# 函数用途: TaskLink 缺失或读不出、过修复期限且没有执行者时按超时结清本轮；到一天上限不再等执行者；
+#   有执行者、后续事实读不全或待审批时返回 False。
+def _settle_timed_out(agent, run, *, now, capped) -> bool:
     from ..conversation.agent_tool_approval import list_pending_agent_tool_approvals_report
     from ..conversation.task_follow_up import FOLLOW_UP_OPEN_SUBAGENTS, FOLLOW_UP_PENDING_PROCESS
 
     service = agent.scheduler_service
     run_id = str(run['run_id'])
-    if _task_execution_claim_live_or_unknown(service, run, task_missing=True):
-        return False
-    # 本轮的子代理或后台命令仍未结束也算执行者，交原看门狗观察，不按超时结束。
-    facts = _follow_up(service, run, (), now=now)
-    if facts is None or {FOLLOW_UP_OPEN_SUBAGENTS, FOLLOW_UP_PENDING_PROCESS} & set(facts.present):
-        return False
-    # 等本人审批是正当等待（与看门狗观察同口径），不按超时结束。
+    if not capped:
+        # 会话执行权、本轮任何纪元的子代理或后台命令仍未结束都算执行者，交原看门狗观察，不按超时结束。
+        if (_task_execution_claim_live_or_unknown(service, run, task_missing=True)
+                or _children_open_or_unknown(agent, run_id)):
+            return False
+        facts = _follow_up(service, run, (), now=now)
+        if (facts is None or facts.unreadable
+                or {FOLLOW_UP_OPEN_SUBAGENTS, FOLLOW_UP_PENDING_PROCESS} & set(facts.present)):
+            return False
+    # 等本人审批是正当等待（与看门狗观察同口径），一天上限也不越过。
     approvals, complete = list_pending_agent_tool_approvals_report(
         agent, root_task_id=run_id, deadline=time.monotonic() + watchdog.EVIDENCE_DB_WAIT_SECONDS,
         scan_limit=watchdog.EVIDENCE_LIMIT_COUNT)
@@ -963,25 +996,36 @@ def _settle_timed_out(agent, run, *, now) -> bool:
         return False
     try:
         service.repository.finish_waiting_run(run_id, SchedulerRunFinish(
-            status='failed', response=str(run.get('response') or ''), error_code='SCHEDULED_TASK_TIMEOUT',
-            error_message=_TIMED_OUT_MESSAGE, reexecutable=False, now=now), expected_waiting=run)
+            status='failed', response=str(run.get('response') or ''),
+            delivery_status=str(run.get('delivery_status') or ''),
+            delivery_reason=str(run.get('delivery_reason') or ''),
+            transcript_delivered=run.get('transcript_delivered') is True, error_code='SCHEDULED_TASK_TIMEOUT',
+            error_message=_CAPPED_MESSAGE if capped else _TIMED_OUT_MESSAGE, reexecutable=False, now=now),
+            expected_waiting=run)
     except (SchedulerConflictError, SchedulerNotFoundError):
         return False
     if service.task_run_closeout is not None:
         service.task_run_closeout(run_id)
-    _log_repair('timeout', run, '')
+    _log_repair('timeout_at_cap' if capped else 'timeout', run, '')
     return True
 
 
 def _redispatch_or_skip_unstarted(service: SchedulerService, run, *, now) -> bool:
-    queued = service.repository.release_unstarted_claim(run, now=now)
-    if queued is None:
+    from .execution import close_unstarted_task
+
+    # 会话执行权仍在或核不清都算执行者在：不收回，只隔一个观察窗再看。
+    released = service.repository.release_unstarted_claim(
+        run, now=now, executor_live=_task_execution_claim_live_or_unknown(service, run, task_missing=True))
+    if released is None:
         return False
-    if not run.get('start_redispatched_at'):
+    if released['status'] == 'queued':
         _log_repair('redispatch', run, '')
         return True
-    # 已交回重派过一次仍没开工：从未开工，按排队过期如实跳过，原任务链接随之取消。
-    service._fail_without_execution(queued, 'SCHEDULER_QUEUE_EXPIRED', now=now, status='skipped', expected_queued=queued)
+    # 已交回重派过一次仍没开工：在接管的同一条领取上按排队过期如实跳过（与 fail_unstarted 同序：先取消原任务链接）。
+    close_unstarted_task(service, released, now=now)
+    service.repository.finish_run(str(released['run_id']), str(released['claim_id']), SchedulerRunFinish(
+        status='skipped', error_code='SCHEDULER_QUEUE_EXPIRED', error_message='scheduled run failed before model execution',
+        now=now))
     _log_repair('skip_unstarted', run, '')
     return True
 

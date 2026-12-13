@@ -117,9 +117,10 @@ def check_at(run, job, next_slot):
     if run.get('cancel_requested_at') and run.get('cancel_initiated_by') != 'system':
         return 0
     if run.get('status') == 'claimed':
-        # 领取后一直没开工的轮次到开工期限后三十分钟复核一次（交回重派或如实结清）；已请求取消的归取消阶段收口。
+        # 领取后一直没开工的轮次到开工期限后三十分钟复核一次（交回重派或如实结清）；执行者仍在时到 start_check_at 再看；
+        # 已请求取消的归取消阶段收口。
         deadline = 0 if run.get('started_at') or run.get('cancel_requested_at') else round_deadline(run, job, next_slot)
-        return deadline + UNSETTLED_REPAIR_SECONDS if deadline else 0
+        return max(deadline + UNSETTLED_REPAIR_SECONDS, float(run.get('start_check_at') or 0)) if deadline else 0
     if run.get('status') not in ('running', 'waiting'):
         return 0
     watch = run.get('watchdog')

@@ -14,6 +14,7 @@ from heapq import heappop, heappush
 
 from ..assets import AssetLockBusy
 from ..common.cancellation import ToolCancelled
+from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
 from .repository import (
     _TERMINAL_RUN_STATUSES,
@@ -548,7 +549,7 @@ class _AttentionWake:
 
 # LLM: 每条等待运行各自对账。拿到至少半个分片仍写不进（读事实超出本片）或报本条专属错误时，只给这一条记重试时刻和
 #   SCHEDULER_SETTLEMENT_DEFERRED 异常日志并让出续点，同页其它运行与后续 due/dispatch 照常推进，退避期内不再占拍。
-#   owner 级的锁忙、换代、历史待补、资产恢复和取消仍按原阶段处理；过期仍未收口的由看门狗在维护工位按已提交事实修复。
+#   owner 级的锁忙、换代、历史待补、资产恢复、配额和取消仍按原阶段处理；过期仍未收口的由看门狗在维护工位按已提交事实修复。
 # 函数用途: 调度拍 waiting 阶段：逐条有界结清已终结任务的等待运行。
 def _reconcile_waiting_page(service, page, *, retries, now):
     from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
@@ -561,7 +562,8 @@ def _reconcile_waiting_page(service, page, *, retries, now):
         fair_share = page.deadline - time.monotonic() >= STORAGE_LANE_SLICE_MS / 2000.0
         try:
             result = service.reconcile_waiting_run(run_id, now=now, include_clock=False)
-        except (ToolCancelled, AssetLockBusy, SchedulerStoreBusyError, SchedulerHistoryIndexPending):
+        except (ToolCancelled, AssetLockBusy, SchedulerStoreBusyError, SchedulerHistoryIndexPending,
+                OwnerQuotaExceeded, OwnerQuotaUnavailable):
             raise
         except SchedulerTickBudgetExhausted as exc:
             if not fair_share:
