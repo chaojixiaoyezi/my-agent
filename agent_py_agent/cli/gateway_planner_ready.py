@@ -113,7 +113,10 @@ class OwnerReadiness:
             else:
                 tags.append((owner.provider, owner.owner_kind, owner.owner_id))
         if root is not None:
-            tags.append(str(Path(root).absolute()))
+            try:
+                tags.append(str(Path(root).absolute()))
+            except (OSError, TypeError, ValueError):
+                pass  # 不能为单个不可用目录中断整个队列，原规划路径仍会核验来源。
         self.links[key] = tags
         for tag in tags:
             self.targets.setdefault(tag, {})[key] = None

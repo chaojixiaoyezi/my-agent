@@ -82,7 +82,7 @@ _PROCESS_APPENDS = OrderedDict()
 _PENDING_DIRTY = OrderedDict()
 _pending_dirty_sequence = 0
 # 日程没有逐条确认者；凭据与可丢弃的调度提示分离。容量与规划快照一致。
-SCHEDULE_ROOT_LIMIT = 1024
+MAX_SCHEDULE_ROOT_COUNT = 1024
 _SCHEDULE_STAMPS = OrderedDict()
 _SCHEDULE_CHANGES = OrderedDict()
 
@@ -96,7 +96,7 @@ def note_pending_projection_dirty(home, domain, reference=""):
             root = key[0]
             _SCHEDULE_STAMPS.pop(root, None)
             _SCHEDULE_CHANGES[root] = None
-            if len(_SCHEDULE_CHANGES) > SCHEDULE_ROOT_LIMIT:
+            if len(_SCHEDULE_CHANGES) > MAX_SCHEDULE_ROOT_COUNT:
                 _SCHEDULE_CHANGES.popitem(last=False)
             return
         refs = _PENDING_DIRTY.setdefault(key, {})
@@ -123,7 +123,7 @@ def pending_schedule_stamp(root):
         token = _SCHEDULE_STAMPS.get(key)
         if token is None:
             token = _SCHEDULE_STAMPS[key] = object()
-            if len(_SCHEDULE_STAMPS) > SCHEDULE_ROOT_LIMIT:
+            if len(_SCHEDULE_STAMPS) > MAX_SCHEDULE_ROOT_COUNT:
                 _SCHEDULE_STAMPS.popitem(last=False)
         else:
             _SCHEDULE_STAMPS.move_to_end(key)

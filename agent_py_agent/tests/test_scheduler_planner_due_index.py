@@ -8,7 +8,11 @@ import pytest
 from agent_py_agent.agent import owner_wake_discovery as wake
 from agent_py_agent.agent.common import nofollow_fs
 from agent_py_agent.agent.local_storage import owner_read_index as index
-from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry, OwnerScopedAgentPool, discovery_record_scope
+from agent_py_agent.agent.owner_scoped_pool import (
+    ActiveOwnerRegistry,
+    OwnerScopedAgentPool,
+    discovery_record_scope,
+)
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_loops as loops
 
@@ -150,11 +154,11 @@ def test_evicted_generation_never_reuses_an_old_blank_stamp(tmp_path):
     root = tmp_path / "first"
     before = index.pending_schedule_stamp(root)
     index.note_pending_projection_dirty(root, "schedule")
-    for i in range(index.SCHEDULE_ROOT_LIMIT + 1):
+    for i in range(index.MAX_SCHEDULE_ROOT_COUNT + 1):
         other = tmp_path / f"store-{i}"
         index.note_pending_projection_dirty(other, "schedule")
         index.pending_schedule_stamp(other)
-    assert len(index._SCHEDULE_STAMPS) == len(index._SCHEDULE_CHANGES) == index.SCHEDULE_ROOT_LIMIT
+    assert len(index._SCHEDULE_STAMPS) == len(index._SCHEDULE_CHANGES) == index.MAX_SCHEDULE_ROOT_COUNT
     assert index.pending_schedule_stamp(root) != before
 
 
@@ -290,3 +294,26 @@ def test_new_pin_reaches_sleeping_owner_without_a_pool_scan(planner):
     p.sup._submit_ready_thread_ticks()
     assert p.visits == p.submitted == [1]
     assert not pool.take_planner_pins(1)
+
+
+def test_disabling_backoff_uses_available_slice_immediately(planner):
+    p = planner
+    p.add(0)
+    p.add(1)
+    p.sup._submit_ready_thread_ticks()
+    p.sup._base_agent.config.background_idle_owner_max_backoff_seconds = 0
+    p.sup._submit_ready_thread_ticks()
+    p.sup._submit_ready_thread_ticks()
+    assert p.visits == p.submitted == ["base", 1]
+
+
+def test_existing_lane_wakes_owner_for_its_other_thread(planner):
+    p = planner
+    for i in range(201):
+        p.add(i)
+    p.sup._base_agent.config.background_owner_workers = 2
+    p.sup._base_agent.config.background_threads_per_owner = 2
+    p.sup._submit_ready_thread_ticks()
+    p.sup._inflight[(200, "running")] = object()
+    p.sup._submit_ready_thread_ticks()
+    assert p.visits == p.submitted == [200]

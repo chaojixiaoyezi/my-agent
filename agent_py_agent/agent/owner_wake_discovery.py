@@ -73,7 +73,7 @@ from .io.sqlite_probe import probe_file_signature as _file_signature
 from .io.sqlite_probe import quiescent_sqlite_probe
 from .io.verified_read_cache import resolve_directory_cached
 from .local_storage.owner_read_index import (
-    SCHEDULE_ROOT_LIMIT,
+    MAX_SCHEDULE_ROOT_COUNT,
     OwnerReadIndex,
     acknowledge_pending_projection_changes,
     pending_projection_changes,
@@ -146,7 +146,7 @@ _SNAPSHOT_LOCK = threading.Lock()
 _FACT_TTL_SECONDS = 600.0
 # 条目上界按"一页 owner 数 × 若干页"取:太小时大 owners 目录会 LRU 抖动(实测 500 owner/页
 # 时 256 条会让后半页每轮重新现读)。条目本身只有摘要与时刻,1024 条约 200KB。
-_FACT_MAX_ENTRY_COUNT = SCHEDULE_ROOT_LIMIT
+_FACT_MAX_ENTRY_COUNT = 1024
 # 执行锁被占用时重新探测的间隔秒数；避免忙等锁释放。
 _EXEC_LOCK_REPROBE_SECONDS = 30.0
 # 自适应下限:现读判定比这个还快时不为它维护签名(签名要遍历目录元数据,可能比判定本身贵)。
@@ -2425,7 +2425,7 @@ def _planner_schedule(key, home, root, parts, deadline, advance):
             return False, False, None
         _PLANNER_SCHEDULES[key] = _PlannerSchedule(stamp, memo.expires, source, page, pending, due)
         _PLANNER_SCHEDULES.move_to_end(key)
-        if len(_PLANNER_SCHEDULES) > _FACT_MAX_ENTRY_COUNT:
+        if len(_PLANNER_SCHEDULES) > min(_FACT_MAX_ENTRY_COUNT, MAX_SCHEDULE_ROOT_COUNT):
             _PLANNER_SCHEDULES.popitem(last=False)
     return (True, pending, due) if source == len(parts) else (False, False, None)
 

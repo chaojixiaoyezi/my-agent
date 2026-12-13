@@ -3715,17 +3715,17 @@ class _BackgroundOwnerPlannerMixin:
                 activity = stamps.get((owner.provider, owner.owner_kind, owner.owner_id), 0.0)
         return activity
 
+    def _owner_backoff_cap(self):
+        config = getattr(self._base_agent, "config", None)
+        return _positive_float(getattr(config, "background_idle_owner_max_backoff_seconds", 0.0))
+
     # LLM: 0/非法配置或未知来源维持每拍规划；活动、新代次、已到点或条件型重试才清零，普通冷却及表内旧身份不算新活动。
     # 函数用途: 决定这个owner能否等待下一次空闲规划截止点。
     def _owner_plan_backoff_state(self, key: object, scheduler: object, *, active: bool) -> tuple:
         streaks = self.__dict__.setdefault("_owner_idle_streaks", {})
         checks = self.__dict__.setdefault("_owner_next_check_at", {})
         signatures = self.__dict__.setdefault("_owner_plan_signatures", {})
-        try:
-            cap = float(getattr(self._base_agent.config, "background_idle_owner_max_backoff_seconds", 0.0))
-        except (TypeError, ValueError):
-            cap = 0.0
-        cap = cap if math.isfinite(cap) and cap > 0 else 0.0
+        cap = self._owner_backoff_cap()
         now = time.monotonic()
         probes = self.__dict__.setdefault("_owner_signature_probes", {})
         previous = signatures.get(key)
@@ -4088,13 +4088,17 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         candidates: list[tuple[object, BackgroundMainAgentScheduler, list[str]]] = []
         planned_at = time.time()
         pool = getattr(self, "_owner_pool", None)
+        segment_limit = min(available, owner_count)
+        self._wake_planner_owners(ready, segment_limit)
         active_by_owner: dict[object, set[str]] = {}
         for key in self._inflight:
             if isinstance(key, tuple) and len(key) == 2:
+                if key[0] in ready.probes:
+                    ready.activate(key[0])
                 active_by_owner.setdefault(key[0], set()).add(str(key[1]))
-        segment_limit = min(available, owner_count)
-        self._wake_planner_owners(ready, segment_limit)
-        ready.promote(planned_mono, segment_limit)
+        # 关闭退避时，旧截止点全部到期；仍只按原有可用工位分片。
+        due_until = planned_mono if self._owner_backoff_cap() else math.inf
+        ready.promote(due_until, segment_limit)
         queued = len(ready.order)
         remaining = min(queued, getattr(self, "_thread_plan_remaining", 0) or queued)
         visited = segments = candidates_planned = 0
@@ -4157,7 +4161,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 self._submit_thread_candidates(candidates, available=available)
         finally:
             self._thread_submit_counts = (segments, candidates_planned)
-            more_due = ready.deadlines.due(planned_mono) or (
+            more_due = ready.deadlines.due(due_until) or (
                 queued < segment_limit and ready.probe_due(planned_mono)
             )
             self._thread_plan_remaining = (
