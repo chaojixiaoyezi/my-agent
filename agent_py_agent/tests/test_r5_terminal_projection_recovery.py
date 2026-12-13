@@ -147,6 +147,7 @@ def test_incomplete_derived_record_does_not_cancel_canonical_commit_or_skip_inpu
 
 
 def test_stale_stamp_read_cannot_abort_other_terminal_repairs(paths, monkeypatch, caplog):
+    monkeypatch.setattr(time, "time", lambda: 1_800_000_000.0)
     first = _archive(paths, "a")
     recovery._project_recovered_terminal_response(paths, first.stem, True)
     assert recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True) == (0, [])
@@ -162,16 +163,19 @@ def test_stale_stamp_read_cannot_abort_other_terminal_repairs(paths, monkeypatch
             raise DataCorruptionError("gateway_terminal_segment_readback_invalid")
         return lookup(owner, directory, name, **options)
 
-    monkeypatch.setattr(segments, "lookup_gateway_terminal_segment", interrupted)
-    for _ in range(3):
-        _, errors = recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True)
-        assert not errors
+    with monkeypatch.context() as patch:
+        patch.setattr(segments, "lookup_gateway_terminal_segment", interrupted)
+        for _ in range(3):
+            _, errors = recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True)
+            assert not errors
+        assert first.is_file() and not (paths.responses / first.name).exists()
+        assert recovery._terminal_projection_marker_matches(paths, second)
+        assert [key for key, _ in RecoveryPendingIndex(paths.root).page("terminal")] == [first.stem]
+        assert not any("GATEWAY_TERMINAL_PROJECTION_REBUILT" in rec.message for rec in caplog.records)
+    assert recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True) == (0, [])
     assert recovery._terminal_projection_marker_matches(paths, first)
-    assert recovery._terminal_projection_marker_matches(paths, second)
     assert io.read_json_file(paths.responses / first.name) == io.read_json_file(first)["terminal_response"]
     assert not RecoveryPendingIndex(paths.root).page("terminal")
-    warnings = [rec.message for rec in caplog.records if "GATEWAY_TERMINAL_PROJECTION_REBUILT" in rec.message]
-    assert len(warnings) == 1 and "artifact=responses" in warnings[0]
 
 
 def test_display_writer_preserves_settlement_debt_recorded_while_it_checked_stamps(paths, monkeypatch):

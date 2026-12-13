@@ -999,7 +999,7 @@ def _decode(frame, *, deadline=None):
     return record, raw
 
 
-def _read_row(paths, row, relative, *, stamp_only=False, deadline=None):
+def _read_row(paths, row, relative, *, stamp_only=False, deadline=None, expected_raw=None):
     segment, offset, length, digest, original, packed, legacy = row
     if (not isinstance(segment, str) or not _SEGMENT.fullmatch(segment) or original != relative
             or type(offset) is not int or offset < 0 or type(length) is not int or not 0 < length <= _MAX_FRAME):
@@ -1028,8 +1028,10 @@ def _read_row(paths, row, relative, *, stamp_only=False, deadline=None):
         if (len(frame) != length or record["sha256"] != digest or record["original_relpath"] != relative
                 or record["packed_at"] != packed or record["is_legacy"] != legacy):
             raise ValueError("gateway_terminal_segment_locator_mismatch")
+        if expected_raw is not None and raw != expected_raw:
+            raise DataCorruptionError("gateway_terminal_segment_publication_missing")
         if stamp_only:
-            if type(record.get("source_mtime_ns")) is not int:
+            if type(record.get("source_mtime_ns")) is not int or record["source_mtime_ns"] <= 0:
                 raise ValueError("gateway_terminal_segment_source_stamp_invalid")
             return {"size": len(raw), "mtime_ns": record["source_mtime_ns"]}
         return raw
@@ -1149,10 +1151,18 @@ def _publish(paths, members, *, legacy, now, period, max_bytes, deadline=None, d
 def _verify_publication(paths, members, rows):
     # 原件回收前重开正式定位器。提交在已被替换或移走的 SQLite inode 上不能作为删原件证明。
     with _segment_index(paths) as db:
-        for (directory, name, raw, _), row in zip(members, rows, strict=True):
-            current = db.execute(_ROW, (directory, name)).fetchone() if db is not None else None
-            if current != row or _read_row(paths, current, f"{directory}/{name}") != raw:
+        for (directory, name, raw, mtime_ns), row in zip(members, rows, strict=True):
+            current = _segment_lookup(paths, db, _ROW, (directory, name))
+            if current != row:
                 raise DataCorruptionError("gateway_terminal_segment_publication_missing")
+            # 冷件须能接替 marker 的精确指纹。正文与时间戳取自同一次读取，不能以热件可读代替。
+            stamped = name.endswith(".json") and directory in (
+                "requests/terminal", "responses", "requests/done", "requests/failed",
+            )
+            observed = _read_row(paths, current, f"{directory}/{name}", stamp_only=stamped, expected_raw=raw)
+            if stamped and mtime_ns is not None and observed != {"size": len(raw), "mtime_ns": mtime_ns}:
+                raise DataCorruptionError("gateway_terminal_segment_stamp_mismatch",
+                                          record_family="gateway_terminal", invariant="segment_stamp_mismatch")
 
 
 def _snapshot(paths, parts, *, max_bytes=_MAX_BODY):

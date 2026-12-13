@@ -18,7 +18,6 @@ processing liveness 直接读取 lease_service，不再经过 runtime 聚合层�
 
 import heapq
 import json
-import logging
 import math
 import os
 import sqlite3
@@ -1576,9 +1575,9 @@ def mark_gateway_terminal_projection_complete(
         repair_incomplete_terminal_projection(paths.root, marker, {"request_id": selected, "settlement_pending": True})
     closeout_pending = _capability_closeout_pending(canonical_report.payload)
     stamps = {
-        "canonical_stamp": _terminal_projection_file_stamp(canonical),
-        "projection_stamp": _terminal_projection_file_stamp(projection),
-        "response_stamp": _terminal_projection_file_stamp(response_path),
+        "canonical_stamp": _required_terminal_stamp(canonical),
+        "projection_stamp": _required_terminal_stamp(projection),
+        "response_stamp": _required_terminal_stamp(response_path),
     }
 
     def complete(current):
@@ -1694,6 +1693,8 @@ def _terminal_projection_current_marker(paths: GatewayPaths, canonical: Path, *,
         and marker.get("display_derivation_version") == 1
         and marker.get("settlement_pending", False) is False
         and str(marker.get("request_id") or "").strip() == canonical.stem
+        and all(_valid_terminal_stamp(marker.get(field))
+                for field in ("canonical_stamp", "projection_stamp", "response_stamp"))
         and marker.get("canonical_stamp")
         == _terminal_projection_file_stamp(canonical)
         and marker.get("projection_stamp")
@@ -1755,6 +1756,18 @@ class _TerminalStampUnavailable(DataCorruptionError):
         self.artifact = path.parent.name
 
 
+def _valid_terminal_stamp(stamp):
+    return (isinstance(stamp, dict) and stamp.keys() == {"size", "mtime_ns"}
+            and all(type(value) is int and value > 0 for value in stamp.values()))
+
+
+def _required_terminal_stamp(path):
+    stamp = _terminal_projection_file_stamp(path)
+    if not _valid_terminal_stamp(stamp):
+        raise _TerminalStampUnavailable(path)
+    return stamp
+
+
 # LLM: File stamps are projection freshness hints, never task-completion authority. Missing files
 # use an explicit zero stamp so marker validation fails closed without raising in the hot loop.
 # 函数用途: 返回投影文件的大小与纳秒修改时间，用于低成本发现丢失或外部改写。
@@ -1777,6 +1790,8 @@ def _terminal_projection_file_stamp(path: Path) -> dict[str, int]:
             except DataCorruptionError as exc:
                 raise _TerminalStampUnavailable(path) from exc
             if stamp is not None:
+                if not _valid_terminal_stamp(stamp):
+                    raise _TerminalStampUnavailable(path) from None
                 return stamp
         return {"size": 0, "mtime_ns": 0}
     except OSError:
@@ -2136,12 +2151,7 @@ def _repair_gateway_terminal_projection_page(
         try:
             with segment_stage("read"):
                 observed_stamp = projection_file_stamp(canonical)
-                failed_stamp = None
-                try:
-                    marker_matches = observed_stamp != "missing" and _terminal_projection_settled(paths, canonical)
-                except _TerminalStampUnavailable as error:
-                    marker_matches = False
-                    failed_stamp = error.artifact
+                marker_matches = observed_stamp != "missing" and _terminal_projection_settled(paths, canonical)
             if observed_stamp == "missing" or marker_matches:
                 with segment_stage("ack"):
                     if _ack_terminal_projection(paths, canonical, index, version):
@@ -2183,6 +2193,11 @@ def _repair_gateway_terminal_projection_page(
                     _defer_terminal_projection(canonical, version)
                     settlement_pending = True
                     continue
+        except _TerminalStampUnavailable:
+            # 冷件指纹未核实：本键继续待核，不生成会遮蔽该错误的热副本，也不隔离规范终态。
+            _defer_terminal_projection(canonical, version)
+            settlement_pending = True
+            continue
         except Exception as exc:
             if deadline is not None and _retryable_recovery_io(exc):
                 _defer_terminal_projection(canonical, version)
@@ -2222,10 +2237,6 @@ def _repair_gateway_terminal_projection_page(
         with segment_stage("ack"):
             acknowledged = _ack_terminal_projection(paths, canonical, index, version)
         if acknowledged:
-            if failed_stamp:
-                logging.getLogger(__name__).warning(
-                    "GATEWAY_TERMINAL_PROJECTION_REBUILT artifact=%s reason=segment_stamp_unreadable", failed_stamp,
-                )
             _clear_terminal_retry(canonical, version)
         else:
             _defer_terminal_projection(canonical, version)
