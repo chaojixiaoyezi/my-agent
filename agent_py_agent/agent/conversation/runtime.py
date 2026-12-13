@@ -3596,6 +3596,8 @@ def _is_scheduler_attention_wake(signal: WakeSignal) -> bool:
 def _scheduled_wake_waits_for_user_turn(scheduler, signal, current):
     # 会话车道由执行范围决定，手动触发等排队轮次与到期轮次都不能越过同一前台。
     # 这里只做让行提示，真正执行仍须经过两层持久领取。
+    if getattr(signal, "reason", None) == USER_INPUT_YIELD_WAKE_REASON:
+        return _yielded_wake_waits_for_user_turn(scheduler, signal, current)
     if (not _is_scheduler_wake_signal(signal) or _is_scheduler_attention_wake(signal)
             or cached_owner_delivery(signal) is not None):
         return False
@@ -3618,17 +3620,43 @@ def _scheduled_wake_waits_for_user_turn(scheduler, signal, current):
             and not queue_expired(run, current)
             and not _background_claim_scope_id(scheduler.store, signal.thread_id, signal.root_task_id)):
         return False
+    return _due_waits_for_turn_boundary(scheduler, run, current)
+
+
+def _yielded_wake_waits_for_user_turn(scheduler, signal, current):
+    # 每个工具轮仍可主动让出。续跑唤醒号不同于首片，只能沿同一有效任务和 waiting 轮次继承原计划年龄。
+    if not (user_input_turn_on_lane(scheduler.store, signal.thread_id, agent=scheduler.runtime.agent)
+            or scheduler.store.claims.foreground_blocks_background(signal.thread_id, current=current)):
+        return False
+    from .technical_continuation import user_input_yield_wake_valid
+
+    service = getattr(scheduler, "scheduler_service", None)
+    repo = getattr(service, "repository", None)
+    if repo is None or not user_input_yield_wake_valid(scheduler.store, signal):
+        return True
+    metadata = signal.metadata
+    run = repo.get_active_run(signal.root_task_id, include_clock=False)
+    if not (run and run.get("status") == "waiting" and run.get("started_at")
+            and run.get("run_id") == signal.root_task_id and run.get("thread_id") == signal.thread_id
+            and run.get("job_id") == metadata.get("scheduler_job_id") and metadata.get("yielded_wake_signal_id")
+            and run.get("use_llm") is True and not run.get("cancel_requested_at")
+            and not _background_claim_scope_id(scheduler.store, signal.thread_id, signal.root_task_id)):
+        return True
+    return _due_waits_for_turn_boundary(scheduler, run, current)
+
+
+def _due_waits_for_turn_boundary(scheduler, run, current):
     if run.get("trigger") != "due":
         return True
     # 只扣除计划错峰；dispatch_after 还可能包含真实预留延迟，不能据此重新开始等候。
     from ..scheduler.schedule import monitor_pickup_at
 
-    eligible = monitor_pickup_at(run, owner_id=repo.owner["id"],
+    eligible = monitor_pickup_at(run, owner_id=scheduler.scheduler_service.repository.owner["id"],
                                  window_seconds=scheduler.scheduler_service.monitor_jitter_window_seconds)
     if current - eligible <= scheduler.scheduler_service.slow_transition_seconds():
         return True
     try:
-        claim, error = scheduler.store.claims.load_report(signal.thread_id)
+        claim, error = scheduler.store.claims.load_report(run["thread_id"])
     except (KeyError, OSError):
         return True
     # 任何在跑（含已过期、已钉住）或无法确认的车道都不是回合边界。这里不修改或夺取租约。
@@ -3751,11 +3779,6 @@ def _skip_pending_wake_signal(
         return True
     from .input_dependencies import task_has_waiting_input
     if signal.reason not in {'task_input_resolved', 'incoming_channel_message', 'session_message'} and task_has_waiting_input(scheduler.runtime.agent, signal.root_task_id):
-        return True
-    if signal.reason == USER_INPUT_YIELD_WAKE_REASON and user_input_turn_on_lane(
-        scheduler.store, signal.thread_id, agent=scheduler.runtime.agent,
-    ):
-        # 让出续跑排在用户回合之后（S11）：本拍不跑、不消费，用户回合离开车道后的下一拍再领。
         return True
     if current < scheduler._wake_retry_after.get(signal.wake_signal_id, 0.0):
         return True
