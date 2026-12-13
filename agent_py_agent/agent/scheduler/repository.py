@@ -207,17 +207,17 @@ def _history_read_error(exc):
 # LLM: 完整扫描后才能给负结果；可选谓词仅收紧本批匹配，不保存lifetime行或ID。
 #      start只由派生索引证明[0,start)已覆盖时传入，且必须是行首；负结果仍只对扫描区间成立。
 #      max_bytes/deadline 只由调度拍传入：[start,EOF)超上限、到期、读取中来源变化或读取失败一律报 PENDING，
-#      且只对含本批 run_id 原文的行做 JSON 解析；两者缺省时与原整段扫描逐字节同一行为。
+#      冷证明核验全部终态，其余有界读取只解析含本批 run_id 的原文。两者缺省时走原整段扫描。
 # 函数用途: 流式查询历史身份或合法终态，保留坏行诊断与读取失败关闭。
 def _history_membership_fallback(
     path: Path, requested: frozenset[str], *, allow_missing: bool,
     accept: Callable[[dict[str, Any]], bool] | None = None, start: int = 0,
-    max_bytes: int | None = None, deadline: float | None = None,
+    max_bytes: int | None = None, deadline: float | None = None, verify_terminal=None,
 ) -> frozenset[str]:
     bounded = max_bytes is not None or deadline is not None
     # 规范写者按 JSON 字符串原样写 run_id；两种 ensure_ascii 写法都作为预筛词，预筛只省解析不改变命中。
     tokens = ({json.dumps(rid, ensure_ascii=ascii_only)[1:-1] for rid in requested for ascii_only in (False, True)}
-              if bounded else set())
+              if bounded and verify_terminal is None else set())
     try:
         try:
             descriptor = open_readonly_file_beneath(path.parent, (path.name,))
@@ -238,16 +238,23 @@ def _history_membership_fallback(
                     check_io_deadline(deadline)
                 if not line.strip():
                     continue
-                if bounded and not any(token in line for token in tokens):
+                # 从零开始的冷证明没有任何已校验前缀：逐行核验 owner、终态和运行身份。
+                if verify_terminal is not None and not line.endswith("\n"):
+                    raise SchedulerHistoryIndexPending()
+                if bounded and verify_terminal is None and not any(token in line for token in tokens):
                     continue
                 try:
                     row = json.loads(line)
                 except json.JSONDecodeError as exc:
+                    if verify_terminal is not None:
+                        raise SchedulerHistoryIndexPending() from exc
                     _LOGGER.warning("scheduler history dedupe skipped malformed row", extra={
                         "event": "scheduler_history_dedupe_row_skipped", "line_no": line_no,
                         "error_type": type(exc).__name__,
                     })
                     continue
+                if verify_terminal is not None and verify_terminal(row, terminal=True)[0] is None:
+                    raise SchedulerHistoryIndexPending()
                 if not isinstance(row, dict):
                     _LOGGER.warning("scheduler history dedupe skipped non-object row", extra={
                         "event": "scheduler_history_dedupe_row_skipped", "line_no": line_no,
@@ -255,8 +262,12 @@ def _history_membership_fallback(
                     })
                     continue
                 identity = str(row.get("run_id") or "")
-                if identity in requested and (accept is None or accept(row)):
-                    found.add(identity)
+                if identity in requested:
+                    if accept is None or accept(row):
+                        found.add(identity)
+                    elif verify_terminal is not None:
+                        raise SchedulerHistoryIndexPending()
+            check_io_deadline(deadline)
             held = os.fstat(handle.fileno())
             if held.st_nlink != 1 or _history_fd_stamp(held) != before:
                 raise BlockingIOError(errno.EAGAIN, "scheduler history changed during read")
@@ -3700,7 +3711,8 @@ class _SchedulerStoreSupport:
                     if requested - found:
                         found = found | _history_membership_fallback(
                             self.history_path, requested - found, allow_missing=False, start=start,
-                            max_bytes=_TICK_HISTORY_TAIL_MAX_BYTES, deadline=deadline)
+                            max_bytes=_TICK_HISTORY_TAIL_MAX_BYTES, deadline=deadline,
+                            verify_terminal=self._parse_run if not start else None)
                     if found <= requested and _history_file_stamp(self.history_path) == before:
                         return found
             raise SchedulerHistoryIndexPending()
@@ -3804,7 +3816,8 @@ class _SchedulerStoreSupport:
         if before is None or before[1] - start > _TICK_HISTORY_TAIL_MAX_BYTES:
             raise SchedulerHistoryIndexPending()
         _history_membership_fallback(self.history_path, requested, allow_missing=False, accept=accept, start=start,
-                                     max_bytes=_TICK_HISTORY_TAIL_MAX_BYTES, deadline=deadline)
+                                     max_bytes=_TICK_HISTORY_TAIL_MAX_BYTES, deadline=deadline,
+                                     verify_terminal=self._parse_run if not start else None)
         if _history_file_stamp(self.history_path) != before:
             raise SchedulerHistoryIndexPending()
         return terminals

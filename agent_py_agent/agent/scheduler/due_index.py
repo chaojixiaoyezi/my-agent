@@ -1038,7 +1038,7 @@ def _validated_active_runs(store: dict, runs: list[dict]) -> list[dict]:
 
 # LLM: 周期规则同时服从原预约的父 job 时间/退避门槛；活动运行按 job/rule 排除，事件 pending 仍按原事件入口投影。
 # 函数用途: 合并未被占用规则的父子有效到期时间，避免旧顶层退避引起空轮取锁。
-def _job_due_times(job: dict, active_rules, now: float) -> list[float]:
+def _job_due_times(job: dict, active_rules, now: float, *, scheduled_only=False) -> list[float]:
     from .event_sources import event_due_times
     from .monitor_state import retired_workflow
 
@@ -1058,7 +1058,7 @@ def _job_due_times(job: dict, active_rules, now: float) -> list[float]:
     due = [max(gate, value, _positive_timestamp(rule.get("backoff_until"))) for rule in available
            if job_next > 0 and (value := _positive_timestamp(rule.get("next_run_at"))) > 0]
     # 先按原槽位预约。错峰只影响已预约 run 的派发时间。
-    return [*due, *event_due_times(job, now, blocked_rule_ids=active_rules)]
+    return due if scheduled_only else [*due, *event_due_times(job, now, blocked_rule_ids=active_rules)]
 
 
 def _queued_due_at(run: dict, owner_id: str, now: float) -> float:

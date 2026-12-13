@@ -287,13 +287,14 @@ class SchedulerTickProgress:
         operations = (
             *((("watchdog", lambda page: supervisor.tick(now, page)),) if supervisor is not None else ()),
             ("asset", lambda page: _asset_phase(repo)),
-            ("history", lambda page: advance_history(deadline=deadline)),
             ("waiting", lambda page: _reconcile_waiting_page(service, page, retries=self.settle_retries, now=now)),
             ("cancel", lambda page: _retry_cancellations(service, page=page, retries=self.cancel_retries, now=now)),
             ("recover", lambda page: repo.recover_interrupted_executions(now=now, page=page)),
             ("due", lambda page: repo.reserve_due_runs(now=now, limit=limit, page=page)),
             ("event", lambda page: repo.reserve_event_runs(now=now, limit=limit, page=page)),
             ("dispatch", lambda page: _dispatch_queued_runs(service, now=now, limit=limit, page=page)),
+            # 准入自己核对原件，不把首片先花在旧历史上；即使派发耗尽本片，下一片仍先续回填。
+            ("history", lambda page: advance_history(deadline=deadline)),
             ("attention", lambda page: self._publish_pending_attention(service, page, now=now)),
             *((("notify", lambda page: notify()),) if notify is not None else ()),
         )

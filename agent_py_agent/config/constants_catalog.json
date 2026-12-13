@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2064,
+  "count": 2065,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -10602,6 +10602,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "文件时间戳粒度保护秒数：mtime 距记录时刻小于该值的条目视为可能未落定，下次必须重新计算摘要。"
+    },
+    {
+      "name": "SCHEDULER_WARM_LEAD_SECONDS",
+      "file": "agent_py_agent/agent/owner_wake_discovery.py",
+      "value": 60.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "只为下一次真实预约留出一个短窗口；没有下一轮的 owner 不续租。"
     },
     {
       "name": "_DIRECTORY_CACHE_MAX_ENTRIES",

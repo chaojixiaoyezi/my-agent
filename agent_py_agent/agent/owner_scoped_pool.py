@@ -111,9 +111,13 @@ def _pool_make_room_locked(pool, *, hard: bool, extra: int = 1, exclude: tuple |
 
 # LLM: Reservation is atomic with budget checks; same-owner callers wait on one Future outside all pool/lifecycle locks.
 # 函数用途: 只为真正有容量的新构造预留一个槽，缓存竞态命中不重复建实例。
-def _pool_reserve_build(pool, key: tuple, *, hard: bool):
+def _pool_reserve_build(pool, key: tuple, *, hard: bool, spare_only=False):
     with pool._mcp_lifecycle_lock:
         with pool._lock:
+            # 预热不等在途、不更新现有 LRU；已预留槽及退休租用都算占用，满池不为提示逐客。
+            if spare_only and (key in pool._building or key in pool._hard_agents or key in pool._soft_agents
+                               or _pool_total_live_locked(pool) >= pool._max_agents):
+                return None, False
             future, creator, ready = _pool_reserve_build_locked(pool, key, hard=hard)
     pool._close_retired_agents(ready)
     if future is None and hard:
@@ -401,6 +405,14 @@ class OwnerScopedAgentPool:
     def get(self, owner: Any, *, hard: bool = True, touch: bool = True, force_reload: bool = False) -> Any | None:
         return self._get(owner, hard=hard, touch=touch, force_reload=force_reload, pin=False)
 
+    def warm_if_room(self, owner):
+        """只用现有空位提前构造预约实例。进入正常闲置回收轮转，首个真实访问前优先让位。"""
+        self._require_pool_owner(owner)
+        key = (owner.provider, owner.owner_kind, owner.owner_id)
+        agent = self._build_once(key, owner, hard=True, spare_only=True)
+        self._require_pool_owner(owner)
+        return agent
+
     # LLM: Normal hits pin at the original mutex boundary; recovery releases its temporary lease before reload and cleans up all errors.
     # 函数用途: 原子租用后检查目录；有容量则合流重建，在途满池按续作要求原地修复且不泄漏租用。
     def _get(self, owner: Any, *, hard: bool, touch: bool, force_reload: bool, pin: bool,
@@ -456,9 +468,9 @@ class OwnerScopedAgentPool:
     # LLM: Builder/Future waits remain lock-external; waiters iteratively reacquire a current pinned cache entry, never recurse across evicted generations.
     # 函数用途: 合流并有界构造实例；旧代在醒来前已淘汰时循环重查，避免竞争累积调用栈。
     def _build_once(self, key: tuple, owner: Any, *, hard: bool, pin: bool = False,
-                    foreground: bool = False) -> Any | None:
+                    foreground: bool = False, spare_only=False) -> Any | None:
         while True:
-            future, creator = _pool_reserve_build(self, key, hard=hard)
+            future, creator = _pool_reserve_build(self, key, hard=hard, spare_only=spare_only)
             if future is None:
                 return None
             if creator:
@@ -474,7 +486,7 @@ class OwnerScopedAgentPool:
         try:
             options = {"foreground": True} if foreground else {}
             candidate = self._builder(self._base_config, self._root, owner, self._workspace_roots, **options)
-            result = self._store(key, candidate, hard=hard, reservation=future, pin=pin)
+            result = self._store(key, candidate, hard=hard, reservation=future, pin=pin, spare_only=spare_only)
             future.set_result(result)
             return result
         except BaseException as exc:
@@ -745,11 +757,13 @@ class OwnerScopedAgentPool:
 
     # LLM: Lifecycle-before-pool order remains; consume reservation, publish/select and optionally pin before releasing the same pool mutex.
     # 函数用途: 存放初始化结果并回收被逐出或未采用实例的MCP资源，仍保护在途租用。
-    def _store(self, key: tuple, agent: Any, *, hard: bool, reservation: Future | None = None, pin: bool = False) -> Any | None:
+    def _store(self, key: tuple, agent: Any, *, hard: bool, reservation: Future | None = None,
+               pin: bool = False, spare_only=False) -> Any | None:
         ready = []
         exhausted = False
         with self._mcp_lifecycle_lock, self._lock:
-            if reservation is not None and self._building.get(key) is reservation:
+            owned = reservation is not None and self._building.get(key) is reservation
+            if owned:
                 self._building.pop(key)
             # 双检期间多建的候选也须清理；若是同对象，退休检查会保留池内引用。
             existing = self._hard_agents.get(key)
@@ -759,10 +773,14 @@ class OwnerScopedAgentPool:
                 ready = self._retire_agent_locked(agent)
                 result = existing
             else:
-                fits, ready = _pool_make_room_locked(self, hard=hard)
+                if spare_only:
+                    # 预留已撤销、换代或构造期间容量收紧：放弃本次候选，绝不逐出现有对象。
+                    fits = owned and _pool_total_live_locked(self) < self._max_agents
+                else:
+                    fits, ready = _pool_make_room_locked(self, hard=hard)
                 if not fits:
                     ready.extend(self._retire_agent_locked(agent))
-                    result, exhausted = None, hard
+                    result, exhausted = None, hard and not spare_only
                 else:
                     self._last_used[key] = time.monotonic()
                     target = self._hard_agents if hard else self._soft_agents
@@ -772,7 +790,7 @@ class OwnerScopedAgentPool:
                         self._hard_keys.setdefault(id(agent), set()).add(key)
                     else:
                         self._soft_keys.setdefault(id(agent), set()).add(key)
-                    target.move_to_end(key)
+                    target.move_to_end(key, last=not spare_only)
                     # 同对象换键的旧引用不能导致仍在池的对象被关闭。
                     result = agent
             if result is not None:
