@@ -116,6 +116,34 @@ def _idle_context(fixture):
     return SimpleNamespace(agent=agent, paths=fixture.paths), pool, registry
 
 
+def _settle_terminal_projections(dispatch, pending, directory, owners):
+    # 每片最多 16 行，不保证处理满页。原有 96 片无进展预算不变；
+    # 只有首次确认本库合成终态的片才不扣预算，每片最多抵一次，合计不超过 owner 数。
+    confirmed = set()
+    acknowledge = type(pending).acknowledge
+
+    def observe(index, kind, request_id, version, stamp):
+        result = acknowledge(index, kind, request_id, version, stamp)
+        if result and kind == "terminal" and index.path == pending.path and len(confirmed) < owners:
+            confirmed.add(request_id)
+        return result
+
+    # 只观察启动期真实 CAS 的返回值；选中、重试、同键再确认都不延长追平。
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(type(pending), "acknowledge", observe)
+        stalled = 0
+        for _ in range(96 + owners):
+            before = len(confirmed)
+            dispatch._projection_lane_step()
+            if not dispatch._terminal_projection_startup and pending.settled("terminal", directory):
+                return
+            if len(confirmed) == before:
+                stalled += 1
+                if stalled >= 96:
+                    break
+    pytest.fail("终态投影未追平，不得将启动积压计作空闲")
+
+
 def _idle_segments(stack, fixture):
     from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
     from agent_py_agent.cli import gateway_loops as loops
@@ -134,12 +162,7 @@ def _idle_segments(stack, fixture):
     dispatch._next_connection_budget_log_at = time.monotonic() + 60
     # 先追平真正的启动投影；不能拿 200 人的冷启动积压与 20 人的稳态相比。
     pending = RecoveryPendingIndex(paths.root)
-    for _ in range(96):
-        dispatch._projection_lane_step()
-        if not dispatch._terminal_projection_startup and pending.settled("terminal", paths.terminal):
-            break
-    else:
-        pytest.fail("终态投影未追平，不得将启动积压计作空闲")
+    _settle_terminal_projections(dispatch, pending, paths.terminal, len(fixture.owners))
     for _ in range(32):
         if isinstance(lanes._repair_ready_slice(), loops.LaneIdle):
             break
