@@ -8,6 +8,7 @@ import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
@@ -19,6 +20,8 @@ from .candidate_paths import local_store_database_candidate_exists
 
 # 与原owner维护轮询同一节流；不建立线程、队列或另一个重建checkpoint。
 FTS_UPGRADE_INTERVAL_SECONDS = 60
+# 整轮冷发现都无事可做后的下次冷发现间隔；新需升级的库由热提示即时带回，此轮只作有界兜底。
+FTS_UPGRADE_IDLE_DISCOVERY_SECONDS = 6 * 3600
 # 一次冷发现机会最多核8项；共同借首片25ms，不扩张热提示或待办份额。
 FTS_UPGRADE_DISCOVERY_MAX_PAGES_COUNT = 8
 # 单owner一次追赶最多调用的有界片数；仍同时受单owner时间和整拍预算约束。
@@ -105,15 +108,27 @@ _FTS_HINT_STORE_MAX_COUNT = 8
 # 拒绝把异常长配置路径变成常驻提示；不影响原Store路径合同。
 _FTS_HINT_PATH_MAX_CHARS = 4096
 _HOT_HINTS = (os.getpid(), Lock(), OrderedDict())
+# 提示冷却（owner → 墙钟时刻，同上限、同一把锁）：无事可做的提示唤醒后，持续写入的owner至多每个常规间隔被提示唤醒一次。
+_HINT_COOLDOWN = OrderedDict()
+# 提示代次：进程起点、fork与超上限淘汰都换新值。空闲退避记下当时代次，代次变了说明此后可能丢过提示，补一轮冷发现。
+#   提示只来自待升级库（未对齐库的写/删、构造时核实未对齐、VACUUM转换），已对齐库的写不提示，故淘汰罕见。
+_HINTS_TOKEN = f'{os.getpid()}-{time.time_ns()}'
+
+
+def _new_hints_token():
+    global _HINTS_TOKEN
+    _HINTS_TOKEN = f'{os.getpid()}-{time.time_ns()}'
 
 
 def _hot_hint_state():
-    global _HOT_HINTS
+    global _HOT_HINTS, _HINT_COOLDOWN
     state = _HOT_HINTS
     if state[0] != os.getpid():
         # fork只继承字符串建议，不借父进程锁或把旧建议当当前活跃来源。
         state = (os.getpid(), Lock(), OrderedDict())
         _HOT_HINTS = state
+        _HINT_COOLDOWN = OrderedDict()
+        _new_hints_token()
     return state
 
 
@@ -126,7 +141,8 @@ def note_active_store(db_path):
     raw = os.fspath(db_path)
     if not isinstance(raw, str) or len(raw) > _FTS_HINT_PATH_MAX_CHARS:
         return
-    path = Path(os.path.abspath(raw))
+    # 与维护侧同一规范键（真实路径），不因 /tmp 一类别名错过owner。
+    path = Path(os.path.realpath(raw))
     if len(str(path)) > _FTS_HINT_PATH_MAX_CHARS or '\x00' in raw:
         return
     relative = None
@@ -153,23 +169,55 @@ def note_active_store(db_path):
         owners.move_to_end(str(home))
         while len(stores) > _FTS_HINT_STORE_MAX_COUNT:
             stores.popitem(last=False)
+            _new_hints_token()
         while len(owners) > _FTS_HINT_OWNER_MAX_COUNT:
             owners.popitem(last=False)
+            _new_hints_token()
+
+
+def _cooled(key, now) -> bool:
+    return 0 <= _HINT_COOLDOWN.get(key, -1.0) - now <= FTS_UPGRADE_INTERVAL_SECONDS
+
+
+def active_hint_homes(now: float) -> tuple[str, ...]:
+    """当前有待升级提示且不在冷却内的owner根（至多64个），供维护拍直接登记，不扫owner。"""
+    _, lock, owners = _hot_hint_state()
+    with lock:
+        return tuple(key for key in owners if not _cooled(key, now))
+
+
+def _has_active_store(home, now) -> bool:
+    _, lock, owners = _hot_hint_state()
+    key = os.path.realpath(os.fspath(home))
+    with lock:
+        return bool(owners.get(key)) and not _cooled(key, now)
+
+
+def _cool_hints(home, until):
+    _, lock, _ = _hot_hint_state()
+    key = os.path.realpath(os.fspath(home))
+    with lock:
+        _HINT_COOLDOWN[key] = until
+        _HINT_COOLDOWN.move_to_end(key)
+        while len(_HINT_COOLDOWN) > _FTS_HINT_OWNER_MAX_COUNT:
+            _HINT_COOLDOWN.popitem(last=False)
 
 
 def _take_active_store(home, pending):
     _, lock, owners = _hot_hint_state()
-    key = os.path.abspath(os.fspath(home))
+    key = os.path.realpath(os.fspath(home))
     with lock:
         stores = owners.get(key)
         if stores is None:
             return None
-        while stores:
+        taken = None
+        while stores and taken is None:
             relative, _ = stores.popitem(last=True)
             if relative not in pending:
-                return relative
-        owners.pop(key, None)
-    return None
+                taken = relative
+        if not stores:
+            owners.pop(key, None)
+    return taken
 
 
 def next_upgrade_at(home: Path, previous: dict, now: float) -> float | None:
@@ -183,7 +231,18 @@ def next_upgrade_at(home: Path, previous: dict, now: float) -> float | None:
     due = saved.get('next_at', 0)
     if type(due) not in (int, float) or not math.isfinite(due) or due < 0:
         raise ValueError('invalid FTS maintenance deadline')
-    return max(float(due), 0.0)
+    due = max(float(due), 0.0)
+    if due <= now + FTS_UPGRADE_INTERVAL_SECONDS:
+        return due
+    # 只提前空闲冷发现退避，原60秒节流照旧：墙钟回拨后远超退避上限的期限、退避后提示代次已换（进程重启、fork、
+    #   超上限淘汰，可能丢过提示）、或本进程刚打开/写入的待升级库，都补一轮；提示仍只在原维护片内取用。
+    _hot_hint_state()
+    cursor = saved.get('cursor', {})
+    if (due > now + FTS_UPGRADE_IDLE_DISCOVERY_SECONDS + FTS_UPGRADE_INTERVAL_SECONDS
+            or not isinstance(cursor, dict) or cursor.get('hints_token') != _HINTS_TOKEN
+            or _has_active_store(home, now)):
+        return now
+    return due
 
 
 def _candidate(home, cursor, *, directory_page: DirectoryPage, selected_only=False,
@@ -238,6 +297,10 @@ def next_owner_local_store_database(home: Path, cursor: dict, *, directory_page:
     return path, bool(cursor.get('_discovery_complete'))
 
 
+# 这些结果表示本片没有需要升级或退役的库；预算到期的候选已留在pending，由pending阻止退避。
+_FTS_NOTHING_FOUND_STATUSES = frozenset({'discovery', 'current', 'unavailable', 'budget_exhausted'})
+
+
 def _retain_pending_store(cursor, relative):
     # 热提示/发现游标已经交出这个候选；预算到期也须把原责任交给同一个有界续点。
     pending = cursor['pending']
@@ -250,8 +313,6 @@ def _advance_upgrade_slice(
     home, previous, now, *, directory_page: DirectoryPage, deadline=None, resume_only=False, cold_only=False,
 ):
     """一拍一个原job；独立短连接不借用或改动业务缓存连接的等待策略。"""
-    from copy import deepcopy
-
     from ..contracts.storage_lane_budget import (
         STORAGE_LANE_SLICE_BYTES,
         STORAGE_LANE_SLICE_ENTRIES,
@@ -431,6 +492,7 @@ def advance_upgrade(home, previous, now, *, directory_page: DirectoryPage):
     discovery_deadline = min(deadline, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
     cold_followup, cold_pages = False, 0
     working, report, attempts, progressed, single_bytes = previous, None, 0, False, 0
+    found, cycle_complete = False, False
     for step in range(FTS_UPGRADE_CATCHUP_MAX_STEPS_COUNT):
         if time.monotonic() >= deadline or (budget is not None and not budget.reserve()):
             break
@@ -441,6 +503,8 @@ def advance_upgrade(home, previous, now, *, directory_page: DirectoryPage):
         if result is None:
             break
         report = result
+        found = found or result['status'] not in _FTS_NOTHING_FOUND_STATUSES
+        cycle_complete = cycle_complete or bool(result.get('discovery_complete'))
         progressed = progressed or result['progressed']
         single_bytes = max(single_bytes, result.get('single_document_bytes', 0))
         working = {**previous, 'local_store_fts_upgrade': result}
@@ -464,7 +528,33 @@ def advance_upgrade(home, previous, now, *, directory_page: DirectoryPage):
     if report is None:
         # 不刷新未获资源owner的到期时刻：保留原优先续作顺序，hint由controller统一节流。
         return None
-    report['cursor']['discover_next'] = True
+    cursor = report['cursor']
+    cursor['discover_next'] = True
+    saved = previous.get('local_store_fts_upgrade', {})
+    # 整轮冷发现（可跨多拍）都没有可做的库时，下次冷发现退避；有事的一轮后照原间隔再核一轮。
+    cycle_found = cursor.pop('cycle_found', None)
+    if cycle_found is None:
+        # 旧版续点不记本轮结果：轮中途接手时保守视作本轮已有事，再核一整轮。
+        start = saved.get('cursor', {})
+        cycle_found = isinstance(start, dict) and bool(start.get('fixed') or start.get('directory'))
+    if type(cycle_found) is not bool:
+        raise ValueError('invalid FTS discovery cycle state')
+    found = found or cycle_found
+    idle = not found and not cursor.get('pending')
+    if cycle_complete:
+        if idle:
+            report['next_at'] = now + FTS_UPGRADE_IDLE_DISCOVERY_SECONDS
+            cursor['hints_token'] = _HINTS_TOKEN
+    else:
+        cursor['cycle_found'] = found
+    # 入口next_upgrade_at已校验原到期时刻；这里取未被提前的原值。
+    saved_due = saved.get('next_at', 0)
+    if idle and not cycle_complete and not cold_pages and saved_due > now + FTS_UPGRADE_INTERVAL_SECONDS:
+        # 热提示提前唤醒却无事可做：续点与退避原样保留，状态不变即不重写，也不把空闲owner拉回每分钟一轮；
+        #   提示冷却一个常规间隔，持续写入时也守原60秒节流。
+        report['cursor'] = deepcopy(saved.get('cursor', {}))
+        report['next_at'] = saved_due
+        _cool_hints(home, now + FTS_UPGRADE_INTERVAL_SECONDS)
     report['catchup'] = {'steps': attempts, 'progressed': progressed,
                          'single_document_max_bytes': single_bytes, 'cold_pages': cold_pages}
     return report

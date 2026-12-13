@@ -76,19 +76,27 @@ def _running(repo, home, job_id, start, calls):
 def test_refresh_is_gated_per_owner_by_its_own_stamp(tmp_path, owner):
     owners = _owners(tmp_path)
     home, other = owners[owner], owners["feishu" if owner == "local" else "local"]
+    jobs = {}
     for item in (home, other):
         repo = _repository(item)
-        _round(repo, item, _job(repo), BASE, EXIT10, seconds=278)
+        jobs[item.owner_id] = (repo, _job(repo))
+        _round(repo, item, jobs[item.owner_id][1], BASE, EXIT10, seconds=278)
     first = usage_store.refresh_owner_usage_if_due(home, interval_seconds=900, now=BASE + 600)
     assert first["executed"] is True and first["rounds"] == 1, first
     assert usage_store.refresh_owner_usage_if_due(home, interval_seconds=900, now=BASE + 1499) == {
         "executed": False, "reason": "not_due"}
     # 另一个 owner 的戳独立：同一时刻照样到期。
     assert usage_store.refresh_owner_usage_if_due(other, interval_seconds=900, now=BASE + 1499)["executed"] is True
+    # 间隔到了但调度历史没有新追加：零写入跳过；历史有新一轮才再刷新。
+    assert usage_store.refresh_owner_usage_if_due(home, interval_seconds=900, now=BASE + 1500) == {
+        "executed": False, "reason": "unchanged"}
+    repo, job_id = jobs[home.owner_id]
+    _round(repo, home, job_id, BASE + 1200, EXIT0)
     assert usage_store.refresh_owner_usage_if_due(home, interval_seconds=900, now=BASE + 1500)["executed"] is True
     # 墙钟回拨不会把戳卡死在未来。
+    _round(repo, home, job_id, BASE + 2400, EXIT0)
     assert usage_store.refresh_owner_usage_if_due(home, interval_seconds=900, now=BASE)["executed"] is True
-    assert _rows(home, "SELECT payload FROM usage_state WHERE key='refresh'") == [(json.dumps({"at": float(BASE)}),)]
+    assert json.loads(_rows(home, "SELECT payload FROM usage_state WHERE key='refresh'")[0][0])["at"] == float(BASE)
 
 
 def test_refresh_disabled_or_without_history_writes_nothing(tmp_path):
@@ -144,7 +152,8 @@ def test_refresh_interval_comes_from_capability_settings(tmp_path):
     assert CapabilityConfig().asset_usage_refresh_seconds == 900
     home = _owners(tmp_path)["local"]
     repo = _repository(home)
-    _round(repo, home, _job(repo), BASE, EXIT0)
+    job_id = _job(repo)
+    _round(repo, home, job_id, BASE, EXIT0)
     config = tmp_path / "capability_config.yaml"
     config.write_text("asset_usage_refresh_seconds: 0\n", encoding="utf-8")
     agent = SimpleNamespace(root=tmp_path, capability_config_path=str(config))
@@ -152,6 +161,7 @@ def test_refresh_interval_comes_from_capability_settings(tmp_path):
     config.write_text("asset_usage_refresh_seconds: 60\n", encoding="utf-8")
     assert owner_maintenance.refresh_owner_asset_usage(agent, home, now=BASE + 600)["executed"] is True
     assert owner_maintenance.refresh_owner_asset_usage(agent, home, now=BASE + 659)["reason"] == "not_due"
+    _round(repo, home, job_id, BASE + 1200, EXIT0)
     assert owner_maintenance.refresh_owner_asset_usage(agent, home, now=BASE + 660)["executed"] is True
 
 

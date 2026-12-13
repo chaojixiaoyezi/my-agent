@@ -202,6 +202,34 @@ def history_source_extends(path: Path, anchor, *, deadline=None) -> bool:
         return False
 
 
+# 本进程刚追加调度历史的owner根，供维护拍只看有变化的owner；超出上限的最早提示丢弃，由维护兜底轮补上。
+_HISTORY_CHANGE_HINT_MAX_COUNT = 256
+_HISTORY_CHANGE_HINTS: dict[str, None] = {}
+
+
+def note_history_change(history_path) -> None:
+    """纯进程提示：只记owner根字符串，不读写文件；字典单步操作即可，不加锁。"""
+    path = Path(os.path.abspath(os.fspath(history_path)))
+    if path.parts[-3:] != ("data", "scheduler", "history.jsonl"):
+        return
+    key = str(path.parents[2])
+    _HISTORY_CHANGE_HINTS.pop(key, None)
+    _HISTORY_CHANGE_HINTS[key] = None
+    while len(_HISTORY_CHANGE_HINTS) > _HISTORY_CHANGE_HINT_MAX_COUNT:
+        try:
+            _HISTORY_CHANGE_HINTS.pop(next(iter(_HISTORY_CHANGE_HINTS)), None)
+        except (StopIteration, RuntimeError):
+            break
+
+
+def take_history_changes() -> list[str]:
+    """取走当前全部提示；并发新到的提示留给下一拍。"""
+    taken = list(_HISTORY_CHANGE_HINTS)
+    for key in taken:
+        _HISTORY_CHANGE_HINTS.pop(key, None)
+    return taken
+
+
 # LLM: 索引只有查询和重放进度；原owner/schema解析器仍是行可信度裁决，所有连接均短借用并关闭。
 # 类用途: 按run_id点查及job/时间顺序分页，按有界批次重建旧JSONL。
 @dataclass(frozen=True)

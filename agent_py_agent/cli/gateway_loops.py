@@ -3062,6 +3062,7 @@ class _OwnerWakeHints:
         from ..agent.user_space.owner_maintenance import (
             _maintenance_state_path,
             _read_fts_maintenance_state,
+            retirement_retry_at,
         )
 
         current = time.time()
@@ -3084,6 +3085,10 @@ class _OwnerWakeHints:
             if not_before is not None:
                 index_due = max(index_due, not_before)
             due = index_due if due is None else min(due, index_due)
+        # 已开始的退役迁移按自己的退避到期；维护拍只看索引头部，这一期限也须发表。
+        retire_due = retirement_retry_at(Path(home), now=current)
+        if retire_due is not None:
+            due = retire_due if due is None else min(due, retire_due)
         if due is not None and startup_not_before is not None:
             due = max(due, startup_not_before)
         with self._notice_lock:
@@ -3202,19 +3207,6 @@ def _run_hinted_controller(controller, stop_event, site):
             return None
         # 先清事件再读权威源：扫描期间到达的通知保留到下一轮。
         event.clear()
-        if controller._hint_kind == "maintenance":
-            now = time.time()
-            try:
-                for key in hints.index.priority_owners(now=now, facts_before=now - hints.backstop,
-                                                      limit=_OWNER_MAINTENANCE_PRIORITY_OWNERS_COUNT):
-                    row = hints.index.row(key)
-                    if (key != ("local", "main", "main") and row is not None
-                            and row["next_maintenance_at"] is not None and row["next_maintenance_at"] <= now
-                            and (key in controller._priority
-                                 or len(controller._priority) < _OWNER_MAINTENANCE_PRIORITY_OWNERS_COUNT)):
-                        controller._priority[key] = OwnerIdentity(*key)
-            except Exception:
-                hints._hint_failures += 1
         before = hints._scheduler_changes
         cpu_started, wall_started = _thread_time(), time.monotonic()
         result = controller.tick()
@@ -6820,6 +6812,8 @@ class _GatewayOwnerMaintenanceController:
         self._priority: OrderedDict[tuple, object] = OrderedDict()
         self._discovery_debt = False
         self._discovery_turn = True
+        # 启动后第一轮完整磁盘发现走完前仍逐页全扫，用来给活动索引补齐各owner的维护期限。
+        self._discovery_seeded = False
         self._base_yield = False
         self._base_idle_first = False
         self._scheduler_history_observed = OrderedDict()
@@ -6946,6 +6940,12 @@ class _GatewayOwnerMaintenanceController:
         )
         started = time.monotonic()
         deadline = started + _OWNER_MAINTENANCE_TICK_BUDGET_SECONDS
+        hints = getattr(self, "_wake_hints", None)
+        if getattr(hints, "index", None) is not None:
+            try:
+                self._note_due_owners(hints, current)
+            except Exception:
+                hints._hint_failures += 1
         self._advance_global_index_compaction(current)
         self._fts_hint_not_before = None
         with fts_upgrade_tick_scope(deadline=deadline) as fts_budget:
@@ -7101,7 +7101,11 @@ class _GatewayOwnerMaintenanceController:
     def _discover_maintenance_owners(self, current, reports, visited, deadline, limit):
         """发现不因超时停摆；无法服务或入FIFO的首项钉住原身份游标，下拍先偿还。"""
         scanned, pages = 0, 0
-        while pages < _OWNER_MAINTENANCE_MAX_PAGES_COUNT and (pages == 0 or time.monotonic() < deadline):
+        # 首轮完整发现后，到期owner由活动索引头部和进程提示给出；磁盘发现只剩每拍一页的有界兜底轮，
+        #   照顾进程外改动的owner。没有活动索引（提示设施未装配）时沿原每拍全扫。
+        paced = self._discovery_seeded and getattr(getattr(self, "_wake_hints", None), "index", None) is not None
+        max_pages = 1 if paced else _OWNER_MAINTENANCE_MAX_PAGES_COUNT
+        while pages < max_pages and (pages == 0 or time.monotonic() < deadline):
             page = discover_owner_home_page(self._base_home.owners_dir,
                 limit=min(limit, _OWNER_MAINTENANCE_PAGE_OWNERS_COUNT), after_cursor=self._cursor)
             pages += 1
@@ -7126,8 +7130,36 @@ class _GatewayOwnerMaintenanceController:
             self._cursor = page.next_cursor
             self._discovery_debt = False
             if page.next_cursor is None:
+                self._discovery_seeded = True
                 break
         return scanned
+
+    # LLM: 每拍只看三处头部：活动索引里维护期限已到的owner（一次有界查询）、本进程FTS待升级提示、本进程刚追加调度历史的owner；
+    #   都进原有界优先FIFO，满了的历史提示放回下拍。不逐owner读行，不扫磁盘。
+    # 函数用途: 把已到期或刚有变化的owner登记进本拍优先维护队列。
+    def _note_due_owners(self, hints, now) -> None:
+        from ..agent.local_storage.fts_upgrade import active_hint_homes
+        from ..agent.scheduler.history_index import note_history_change, take_history_changes
+
+        base = ("local", "main", "main")
+        cap = _OWNER_MAINTENANCE_PRIORITY_OWNERS_COUNT
+        for key in hints.index.due_owners("maintenance", now=now, limit=cap):
+            if key != base and (key in self._priority or len(self._priority) < cap):
+                self._priority[key] = OwnerIdentity(*key)
+        owners_dir = Path(os.path.realpath(self._base_home.owners_dir))
+        changed = take_history_changes()
+        for home, history in [*((home, False) for home in active_hint_homes(now)), *((home, True) for home in changed)]:
+            try:
+                identity = owner_identity_from_owner_id(Path(home).relative_to(owners_dir).as_posix())
+            except (ValueError, KeyError, IndexError):
+                continue
+            key = (identity.provider, identity.owner_kind, identity.owner_id)
+            if key == base:
+                continue
+            if key in self._priority or len(self._priority) < cap:
+                self._priority[key] = identity
+            elif history:
+                note_history_change(Path(home, "data", "scheduler", "history.jsonl"))
 
     # LLM: 仅解析该 owner 的目录并调用原维护入口；单 owner 异常隔离，成功后只将仍到期者放入有界 FIFO。
     # 函数用途: 维护一个 scoped owner 并登记下拍需要优先续作的对象。
@@ -7215,7 +7247,12 @@ class _GatewayOwnerMaintenanceController:
         if progress.checkpoint.complete and not _startup_grace_active(self):
             # 使用账高频刷新：base 与有调度历史的 scoped owner 每个维护拍都经过这里，历史投影刚确认完整；启动保护期内不跑。
             #   按 owner 戳到期才真跑（默认 15 分钟、单次 5 s 预算），在同一后台提交门内、任何调度锁之外，故障内部隔离。
-            refresh_owner_asset_usage(getattr(self, "_base_agent", None), home)
+            usage = refresh_owner_asset_usage(getattr(self, "_base_agent", None), home)
+            if isinstance(usage, dict) and (usage.get("changed") or usage.get("partial")):
+                # 历史已变但刷新间隔未到，或本片没跑完：保留提示，下一拍只再看这个owner，不等兜底轮。
+                from ..agent.scheduler.history_index import note_history_change
+
+                note_history_change(home.owner_scheduler_history_jsonl)
             # 固化候选与修复任务（S5）：紧跟使用账刷新、同一间隔与到期戳语义，不调用模型，故障内部隔离。
             refresh_owner_asset_candidates(getattr(self, "_base_agent", None), home)
             run_owner_description_backfill(getattr(self, "_base_agent", None), home)

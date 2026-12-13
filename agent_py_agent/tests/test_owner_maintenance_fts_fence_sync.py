@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.local_storage import fts_upgrade
 from agent_py_agent.agent.user_space import owner_maintenance, owner_quota
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import (
@@ -55,7 +56,7 @@ def _make_owner(base, channel):
     else:
         identity = OwnerIdentity.provider_user("feishu", "u-1")
         home = home_paths_with_owner(base, ensure_owner_home(base.root, identity))
-    # 现场 owner 都有 workspace 目录，FTS 发现每 60 秒到期一次（无库时 complete 恒为 False）。
+    # 现场 owner 都有 workspace 目录；夹具让FTS冷发现每 60 秒到期一次（无库时 complete 恒为 False），作围栏序列的载体。
     (home.owner_home_dir / "workspace" / "runtime" / "workspaces").mkdir(parents=True, exist_ok=True)
     seeded = owner_maintenance.run_owner_retention_if_due(home, now=START, config=CONFIG)
     assert seeded.ran and seeded.apply_outcome == "applied"
@@ -86,6 +87,8 @@ def _bind_probe_lane(monkeypatch):
 
 @pytest.fixture(params=["tui", "feishu"])
 def owner(tmp_path, monkeypatch, request):
+    # 空闲退避外的原60秒冷发现节拍只作本文件围栏序列的写者载体；退避本身由test_r5_idle_fts_discovery覆盖。
+    monkeypatch.setattr(fts_upgrade, "FTS_UPGRADE_IDLE_DISCOVERY_SECONDS", fts_upgrade.FTS_UPGRADE_INTERVAL_SECONDS)
     seen = _bind_probe_lane(monkeypatch)
     fixture = _make_owner(ensure_my_agent_home(tmp_path / "home"), request.param)
     fixture.lane_cursors = seen

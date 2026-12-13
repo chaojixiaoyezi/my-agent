@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2047,
+  "count": 2049,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8660,6 +8660,14 @@
       "description": "一次冷发现机会最多核8项；共同借首片25ms，不扩张热提示或待办份额。"
     },
     {
+      "name": "FTS_UPGRADE_IDLE_DISCOVERY_SECONDS",
+      "file": "agent_py_agent/agent/local_storage/fts_upgrade.py",
+      "value": 21600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "整轮冷发现都无事可做后的下次冷发现间隔；新需升级的库由热提示即时带回，此轮只作有界兜底。"
+    },
+    {
       "name": "FTS_UPGRADE_INTERVAL_SECONDS",
       "file": "agent_py_agent/agent/local_storage/fts_upgrade.py",
       "value": 60,
@@ -11602,6 +11610,14 @@
       "unit": "个路径",
       "category": "上限预算",
       "description": "调度事件历史报告缓存最多跟踪的文件路径数。"
+    },
+    {
+      "name": "_HISTORY_CHANGE_HINT_MAX_COUNT",
+      "file": "agent_py_agent/agent/scheduler/history_index.py",
+      "value": 256,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "本进程刚追加调度历史的owner根，供维护拍只看有变化的owner；超出上限的最早提示丢弃，由维护兜底轮补上。"
     },
     {
       "name": "LEGACY_NOTICE_REPLAY_SECONDS",
