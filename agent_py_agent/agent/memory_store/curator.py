@@ -129,6 +129,7 @@ from .curator_state import (
     CuratorSuccessCommit,
     MemoryCuratorStateStore,
     _sha256_file,
+    first_enable_state,
 )
 from .curator_validation import CuratorCursorAdvance, next_cursors, validate_extraction
 from .daily import DailyMemoryEvent, DailyMemoryStore
@@ -938,7 +939,7 @@ class _CuratorLifecycleMixin:
             ))
         config_revision = live_cfg.revision()
         exclusions_revision = self._read_exclusions_revision()
-        state = _first_enable_state(state, current, live_cfg.interval_seconds)
+        state = first_enable_state(state, current.timestamp() - live_cfg.interval_seconds)
         interval_due_elapsed = interval_elapsed(state, current, live_cfg.interval_seconds)
         batch = self._collect(
             state,
@@ -1020,20 +1021,9 @@ class _CuratorLifecycleMixin:
         effective_config: MemoryCuratorConfig | None = None,
     ) -> CuratorRunResult:
         live_cfg = effective_config or self._effective_config()
-        last_failure = _parse_time(state.last_failure_at)
-        retry_after = curator_failure_retry_seconds(
-            state.last_failure_code,
-            max(30, min(300, live_cfg.interval_seconds)),
-            consecutive_failures=max(0, int(getattr(state, "consecutive_failures", 0) or 0)),
-        )
-        from .curator_due import range_failure_backoff
+        from .curator_dispatch import retry_deadline
 
-        if (
-            state.last_failure_code
-            and last_failure is not None
-            and (current - last_failure).total_seconds() < retry_after
-            and not range_failure_backoff(state)
-        ):
+        if retry_deadline(self._maintenance_owner_home(), state, current.timestamp(), config=live_cfg) is not None:
             return self._result(status="not_due", reason=pending)
         return self.run(reason=pending, now=current, scheduled=True)
 
@@ -1101,7 +1091,8 @@ class _CuratorLifecycleMixin:
                                               "failure_count": count, "retry_at": retry_at},
                                "previous_date_work": None if detach else work, "detach_range": detach}
             self.state_store.commit_failure(
-                lease_id=context.lease_id, failure_code=state_code, now=finished_at, **date_fields,
+                lease_id=context.lease_id, failure_code=state_code, now=finished_at,
+                failure_revision=context.route.get("failure_revision", ""), **date_fields,
             )
             from ..settings.curator_profile import record_auxiliary_profile_failure
             profile_to_cool = str(context.route.get("group_key") or getattr(live_cfg, "model_profile", "") or "").strip()
@@ -2338,6 +2329,10 @@ class _CuratorRunMixin:
             release_curator_lease(self.state_store, context.lease_id)
             return self._result(status="not_due", reason=reason), 0
         context.route["_effective_config"] = live_cfg
+        from .curator_dispatch import source_revision
+
+        # 取样先于采集和模型调用；期间的新请求、消息或配置不能被旧失败按住。
+        context.route["failure_revision"] = source_revision(self._maintenance_owner_home(), context.state_before)
         if scheduled:
             context.route["scheduled"] = True
         if date_replay is not None:
@@ -3448,15 +3443,6 @@ def _interval_due(
     if not _has_committable_input(batch):
         return False
     return interval_elapsed(state, now, interval_seconds)
-
-
-# LLM: 收尾日期只由成功的 daily_finalize 事务写入，并取自已领取运行的时钟，不能另读墙钟。
-# 函数用途: 按本次 lease 的结构化开始时间生成每日收尾日期，测试/重放不读取另一时钟。
-def _first_enable_state(state, current, interval_seconds):
-    if (state.first_enable_after or state.last_run_at or state.last_success_at
-            or state.per_thread_cursors or state.last_processed_audit_event_id):
-        return state
-    return replace(state, first_enable_after=max(0.0, current.timestamp() - interval_seconds))
 
 
 def _date_input_state(context):

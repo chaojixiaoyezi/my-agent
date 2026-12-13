@@ -2660,6 +2660,7 @@ class _OwnerWakeHints:
             self._removers.append(self.due_index.add_gateway_due_consumer(self._due_changed, self._enqueue_later_due))
             self._removers.append(add_wake_listener(self._runtime_changed))
             self.discovery = bind_owner_activity_index(self.home.owners_dir, self.index,
+                curator_config_provider=getattr(getattr(self.base, "memory_curator", None), "_effective_config", None),
                 sweep_seconds=self.rescan, freshness_seconds=self.backstop, note_owner=self.note_owner, forget_owner=self.forget_owner,
                 on_sweep_complete=self._source_sweep_complete, shared_sweep=True)
             self.base._owner_wake_hints = self
@@ -5835,7 +5836,13 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         try:
             with control.observe(None) if control is not None else nullcontext():
                 _recover_owner_feedback_reviews(agent, label)
-            if _curator_run_allowed(self, agent):
+            from ..agent.memory_api import pending_curator_retry
+
+            allowed = _curator_run_allowed(self, agent)
+            with control.observe(None) if control is not None else nullcontext():
+                enabled = getattr(getattr(agent, "config", None), "memory_curator_enabled", True)
+                retry = pending_curator_retry(agent, now=time.time(), denied=not allowed and enabled and _agent_memory_enabled(agent))
+            if allowed and retry is None:
                 state = getattr(getattr(agent, "memory_curator", None), "state_store", None)
                 with control.observe_curator(id(agent), state) if control is not None else nullcontext():
                     result = self._run_memory_curator(agent, label)
@@ -6414,6 +6421,12 @@ def _curator_candidate_is_admitted(
             return False
     if _curator_run_allowed(supervisor, agent) or _curator_maintenance_due(agent) or _skill_learning_pending(agent):
         return True
+    # 即使没有确定性维护，也要由同一受控工作车道保存本次拒绝；不能让主拍写盘或消耗模型配额。
+    store = getattr(getattr(agent, "memory_curator", None), "state_store", None)
+    if (callable(getattr(store, "defer_dispatch", None)) and _agent_memory_enabled(agent)
+            and getattr(getattr(agent, "config", None), "memory_curator_enabled", True)
+            and supervisor._curator_has_pending_reason(agent)):
+        return True
     _release_curator_pin(supervisor, key)
     if is_soft:
         managed = getattr(supervisor, "_managed_owner_pool", None)
@@ -6769,10 +6782,16 @@ def _record_quiet_curator(supervisor, agent, ticket, result):
         status, reason, warnings = result.get("status"), result.get("reason"), result.get("warnings")
     else:
         status, reason, warnings = (getattr(result, name, None) for name in ("status", "reason", "warnings"))
-    if status != "not_due" or reason != "interval" or warnings:
-        return
     try:
         if _skill_learning_pending(agent):
+            return
+        if status != "not_due" or reason != "interval" or warnings:
+            from ..agent.memory_api import pending_curator_retry
+
+            now = time.time()
+            due = pending_curator_retry(agent, now=now)
+            if due is not None:
+                supervisor._registry.defer_curator(*ticket, time.monotonic() + due - now)
             return
         deadlines = []
         home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)

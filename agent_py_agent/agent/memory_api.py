@@ -45,6 +45,7 @@ __all__ = [
     "MemoryRetentionService",
     "apply_agents_cleanup",
     "cold_owner_curator_precheck",
+    "pending_curator_retry",
     "plan_agents_cleanup",
     "request_memory_curator_for_session_best_effort",
 ]
@@ -126,6 +127,32 @@ def _cold_curator_activity(home: Path) -> str:
     states = [_store_messages_activity(root) for root in _store_roots(home)]
     states.append(_directory_activity(home / "audit", ".jsonl"))
     return "due" if "due" in states else "unknown" if "unknown" in states else "not_due"
+
+
+def pending_curator_retry(agent, *, now, denied=False):
+    """只在工作车道处理未准入回执。未知仍交原服务核验，绝不把失败/跳过算成消费。"""
+    from .memory_store.curator_dispatch import retry_deadline, source_revision
+    from .memory_store.curator_state import CuratorStateCorruptError
+
+    curator = getattr(agent, "memory_curator", None)
+    store = getattr(curator, "state_store", None)
+    home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
+    if not home or not isinstance(store, MemoryCuratorStateStore):
+        return None
+    try:
+        if not store.path.is_file():
+            return None
+        state = store.load()
+        if state.active_lease or not state.pending_reasons:
+            return None
+        config = curator._effective_config()
+        deadline = retry_deadline(home, state, now, config=config)
+        if deadline is not None or not denied or not config.enabled:
+            return deadline
+        return store.defer_dispatch(state, revision=source_revision(home, state),
+                                    config=config, now=now)
+    except (CuratorStateCorruptError, OSError, ValueError):
+        return None
 
 
 # LLM: 查询仅接宿主可信home/config；保留due/not_due/unknown与urgent组合，自学习due覆盖坏预检。

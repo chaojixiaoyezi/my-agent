@@ -963,6 +963,7 @@ class ActiveOwnerRegistry:
         # Independent coalescing reader: planner, orphan and curator never steal each other's activity.
         self._curator_due = KeyedHeap()
         self._curator_seq = 0
+        self._soft_revisions = {}  # 仅保留在表键最近一份发现摘要。
         # B5B：上一次 record 里离表（被逐出、软满被拒）却留下时刻项的键（每次 record 至多一个）；
         #   下一次 record 开头只删这些，两张时刻表不再每次整表重建。
         self._unlisted: list[tuple] = []
@@ -980,6 +981,13 @@ class ActiveOwnerRegistry:
     # 函数用途: 记录用户的近期活动身份，按既有硬/软优先级维护容量。
     def record(self, owner: Any, *, hard: bool = True) -> bool:
         """登记 owner;返回是否在表内(软满拒入时 False)。硬:满时优先逐软再逐硬;软:满则拒。"""
+        return self._record(owner, hard=hard)
+
+    def record_discovered_soft(self, owner, revision):
+        """同代已排队或已退避不再摸 LRU。新一代使旧工作票失效，即使该身份已经是硬成员。"""
+        return self._record(owner, hard=False, soft_revision=revision)
+
+    def _record(self, owner, *, hard, soft_revision=None):
         key = (owner.provider, owner.owner_kind, owner.owner_id)
         with self._lock:
             for item in self._unlisted:
@@ -987,8 +995,13 @@ class ActiveOwnerRegistry:
                     self._recorded_at.pop(item, None)
                     self._activity_at.pop(item, None)
             self._unlisted.clear()
-            self._recorded_at[key] = time.monotonic()
-            active = not _DISCOVERY_RECORD_SCOPE.get()
+            now = time.monotonic()
+            if soft_revision and self._soft_revisions.get(key) == soft_revision:
+                token = self._curator_due.get(key)
+                if token and (not token[0] or token[0] > now):
+                    return False
+            self._recorded_at[key] = now
+            active = soft_revision is None and not _DISCOVERY_RECORD_SCOPE.get()
             if active:
                 self._activity_at[key] = self._recorded_at[key]
                 self._planner_activity[key] = None
@@ -998,7 +1011,9 @@ class ActiveOwnerRegistry:
                 if key in self._hard:
                     self._checks[key] = True
                 self._note_maintenance_locked(key, owner)
-            if not _DISCOVERY_RECORD_SCOPE.get() or key not in self._curator_due or (hard and key in self._soft):
+            if soft_revision:
+                self._soft_revisions[key] = soft_revision
+            if active or soft_revision or key not in self._curator_due or (hard and key in self._soft):
                 self._curator_seq += 1
                 self._curator_due.put(key, (0.0, self._curator_seq))
             if hard:
@@ -1022,6 +1037,7 @@ class ActiveOwnerRegistry:
                     self._unlisted.append(gone)
                     self._curator_due.discard(gone)
                     self._forget_scheduler(gone)
+                self._soft_revisions.pop(self._unlisted[-1], None)
                 return True
             existing = self._soft.get(key)
             if existing is not None:
@@ -1032,6 +1048,7 @@ class ActiveOwnerRegistry:
                 return True
             if len(self._hard) + len(self._soft) >= self._max_owners:
                 self._curator_due.discard(key)
+                self._soft_revisions.pop(key, None)
                 self._unlisted.append(key)  # 未入表，时刻项留到下一次 record 开头删
                 return False  # 登记表满 → 软活等下一轮(绝不挤硬)
             self._soft[key] = owner
@@ -1050,6 +1067,7 @@ class ActiveOwnerRegistry:
                 return False
             self._hard.pop(key, None)
             self._curator_due.discard(key)
+            self._soft_revisions.pop(key, None)
             self._forget_scheduler(key)
             self._soft.pop(key, None)
             self._recorded_at.pop(key, None)

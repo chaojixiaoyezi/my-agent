@@ -8,6 +8,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from agent_py_agent.agent import owner_scoped_pool
 from agent_py_agent.agent import owner_wake_discovery as wake
 from agent_py_agent.agent.memory_store import curator
 from agent_py_agent.agent.memory_store.curator_lease import release_curator_lease
@@ -44,6 +45,7 @@ class _Lane:
                    perf_counter=time.perf_counter)
         patch.setattr(loops, "time", clock)
         patch.setattr(wake, "time", clock)
+        patch.setattr(owner_scoped_pool, "time", clock)
         patch.setattr(curator, "utc_now_iso", lambda: self.now().isoformat())
         for owner in (MAIN, IM):
             home = resolve_owner_home(root, owner).home_dir
