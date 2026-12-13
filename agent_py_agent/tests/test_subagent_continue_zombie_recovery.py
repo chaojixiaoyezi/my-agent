@@ -46,12 +46,13 @@ from agent_py_agent.agent.runtime_context import (
     set_current_subagent_context,
 )
 from agent_py_agent.agent.runtime_db.executor_liveness import mark_exited_attempt_unknown
+from agent_py_agent.agent.runtime_db.operations import RuntimeConflictError
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.scheduler.effect_scope import (
     SchedulerEffectRejected,
     scheduler_effect_scope,
 )
-from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRunFinish
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.subagents.models import RETRYABLE_RUNNER_FAILURE_TYPES, SubAgentTask
 from agent_py_agent.agent.subagents.services.lifecycle_runner_attempts import (
@@ -136,15 +137,15 @@ def _agent(tmp_path: Path, owner: str) -> SimpleAgent:
 
 
 # 函数用途: 用原 task_promotion 派生规则生成续接身份：首个 -continue-<hex>，同请求回访得到 -visit-2。
-def _derived_roots(base_id: str) -> tuple[str, str]:
+def _derived_roots(base_id: str, source_id: str = "om_event") -> tuple[str, str]:
     rows = [SimpleNamespace(task_id=base_id, task_path="/owner/tasks/current", status="active")]
     store = SimpleNamespace(tasks=SimpleNamespace(
         link_report=lambda _thread, task_id: (next((row for row in rows if row.task_id == task_id), None), None),
         context_report=lambda _thread, **_kwargs: ([], [], [], {"history_positions": len(rows)})))
-    first = _terminal_successor_task_id(store, "thread", base_id=base_id, source_id="om_event",
+    first = _terminal_successor_task_id(store, "thread", base_id=base_id, source_id=source_id,
                                         task_path="/owner/tasks/earlier")
     rows.append(SimpleNamespace(task_id=first, task_path="/owner/tasks/earlier", status="superseded"))
-    second = _terminal_successor_task_id(store, "thread", base_id=base_id, source_id="om_event",
+    second = _terminal_successor_task_id(store, "thread", base_id=base_id, source_id=source_id,
                                          task_path="/owner/tasks/earlier")
     assert first.startswith(f"{base_id}-continue-") and second == f"{first}-visit-2"
     return first, second
@@ -185,6 +186,16 @@ def _scheduled_run(agent: SimpleAgent, owner: str) -> SimpleNamespace:
     repo.mark_run_running(run["run_id"], claim["claim_id"], now=1001)
     assert run["run_id"].startswith("srun_")
     return SimpleNamespace(agent=agent, repo=repo, job=job, run=repo.get_active_run(run["run_id"]))
+
+
+# 定时孩子只在原轮活动时准入；造完残留即结清原轮和它自己的唤醒，冷发现不能靠未结调度唤醒。
+def _finish_parent(case):
+    run = case.run
+    case.repo.finish_run(run["run_id"], run["claim_id"], SchedulerRunFinish(status="done", now=1002))
+    wakes = case.agent.conversation_store.wakes
+    wakes.mark_handled(run["wake_signal_id"], now=1002)
+    assert wakes.pending_one(run["wake_signal_id"]) is None
+    assert case.repo.get_active_run(run["run_id"]) is None
 
 
 def _child(agent: SimpleAgent, root: str, goal: str = "定时续接巡检", *, thread_id: str = "") -> SubAgentTask:
@@ -360,21 +371,25 @@ def test_only_exact_derivation_grammar_is_normalized(tmp_path):
 @pytest.mark.parametrize("code", ["SCHEDULER_EVENT_EFFECT_RETIRED", "SCHEDULER_EFFECT_SOURCE_UNAVAILABLE"])
 def test_scheduler_rejection_settles_failed_and_releases_slot_without_retry(tmp_path, monkeypatch, owner, code):
     agent = _agent(tmp_path, owner)
+    case = _scheduled_run(agent, owner)
+    root = _derived_roots(case.run["run_id"])[1]
+    manager = agent.subagents
+    child = _child(agent, root, thread_id=_bind_feishu_root(agent, owner, root))
+    # 创建后、worker 请求模型前才失去来源；创建时已失去来源的请求根本不会占槽。
     if code == "SCHEDULER_EVENT_EFFECT_RETIRED":
-        case = _scheduled_run(agent, owner)
-        root = _derived_roots(case.run["run_id"])[1]
         _pause(case)
     else:
-        root = f"srun_{uuid.uuid4().hex}-continue-0badc0de"
+        with pytest.raises(RuntimeConflictError, match="定时轮次已关闭"):
+            _child(agent, f"srun_{uuid.uuid4().hex}-continue-0badc0de")
     reads = []
     original = type(agent.scheduler_repository).effect_run
 
     def counted(repo, run_id):
         reads.append(run_id)
+        if code == "SCHEDULER_EFFECT_SOURCE_UNAVAILABLE" and run_id == case.run["run_id"]:
+            return None  # 已准入的 worker 再读时找不到原轮。
         return original(repo, run_id)
     monkeypatch.setattr(type(agent.scheduler_repository), "effect_run", counted)
-    manager = agent.subagents
-    child = _child(agent, root, thread_id=_bind_feishu_root(agent, owner, root))
     assert _index_active(manager, child.id) == 1 and oc.owner_active_count(manager) == 1
     backend = _CountingBackend()
 
@@ -415,8 +430,10 @@ def test_gateway_reclaim_heals_production_shaped_zombies_from_full_to_empty(tmp_
     agent = _agent(tmp_path, owner)
     manager = agent.subagents
     assert agent.owner_policy.max_subagents == _OWNER_CAP
-    first, visit = _derived_roots(f"srun_{uuid.uuid4().hex}")
+    case = _scheduled_run(agent, owner)
+    first, visit = _derived_roots(case.run["run_id"])
     zombies = [_production_zombie(agent, first if index % 2 else visit, index) for index in range(_OWNER_CAP)]
+    _finish_parent(case)
     for run_id in zombies:
         root = manager.load(run_id).root_id
         assert root in (first, visit)
@@ -451,7 +468,8 @@ def test_gateway_reclaim_leaves_live_fresh_and_recovery_blocked_runs_alone(tmp_p
 
     agent = _agent(tmp_path, owner)
     manager, repo = agent.subagents, agent.subagents.runtime_db
-    root = _derived_roots(f"srun_{uuid.uuid4().hex}")[0]
+    case = _scheduled_run(agent, owner)
+    root = _derived_roots(case.run["run_id"])[0]
     # 5 个仍在册的 RUNNING 保护项 + 45 个僵尸正好 50/50；受阻运行本就不占名额。
     zombies = [_production_zombie(agent, root, index) for index in range(_OWNER_CAP - 5)]
     protected = {}
@@ -493,6 +511,7 @@ def test_gateway_reclaim_leaves_live_fresh_and_recovery_blocked_runs_alone(tmp_p
         manager.lifecycle.set_status(waiting.id, "BLOCKED")
         _age(manager, waiting.id)
         protected["blocked"] = waiting.id
+        _finish_parent(case)
         before = {name: (manager.load(run_id), _index_active(manager, run_id)) for name, run_id in protected.items()}
         assert oc.owner_active_count(manager) == _OWNER_CAP
 
@@ -540,8 +559,11 @@ def test_reclaim_page_is_bounded_resumable_and_obeys_deadline(tmp_path, owner):
     agent = _agent(tmp_path, owner)
     manager = agent.subagents
     owner_home = agent.home_paths.owner_home_dir
-    zombies = {_production_zombie(agent, _derived_roots(f"srun_{uuid.uuid4().hex}")[0], index)
-               for index in range(_OWNER_CAP)}
+    case = _scheduled_run(agent, owner)
+    roots = [_derived_roots(case.run["run_id"], f"om_event_{i}")[0] for i in range(_OWNER_CAP)]
+    assert len(set(roots)) == _OWNER_CAP
+    zombies = {_production_zombie(agent, root, index) for index, root in enumerate(roots)}
+    _finish_parent(case)
 
     assert settle_orphaned_running_page(manager, owner_home=owner_home, after="", deadline=time.monotonic(),
                                         limit=7) == "", "到期即带原游标返回，一条也不处理"
@@ -637,8 +659,10 @@ def test_cold_feishu_owner_is_discovered_and_healed_by_gateway_reconciler_withou
     scoped = _owner_pool(_gateway_base(tmp_path)).get(identity)
     manager, home = scoped.subagents, Path(scoped.home_paths.owner_home_dir)
     assert home.relative_to(tmp_path / "home").parts == _OWNERS[owner][1]
-    first, visit = _derived_roots(f"srun_{uuid.uuid4().hex}")
+    case = _scheduled_run(scoped, owner)
+    first, visit = _derived_roots(case.run["run_id"])
     zombies = [_production_zombie(scoped, first if index % 2 else visit, index) for index in range(_OWNER_CAP)]
+    _finish_parent(case)
     for run_id in zombies:
         _assert_production_shape(manager, run_id, manager.load(run_id).root_id)
     assert oc.owner_active_count(manager) == _OWNER_CAP
@@ -695,8 +719,10 @@ def test_production_owner_retirement_keeps_feishu_owner_until_orphan_reclaim_com
     base = _gateway_base(tmp_path)
     pool = _owner_pool(base)
     scoped = pool.get(identity)
-    root = _derived_roots(f"srun_{uuid.uuid4().hex}")[0]
+    case = _scheduled_run(scoped, owner)
+    root = _derived_roots(case.run["run_id"])[0]
     zombies = [_production_zombie(scoped, root, index) for index in range(_OWNER_CAP)]
+    _finish_parent(case)
 
     # Gateway 唤醒发现周期性核这个 owner（顺带刷新退役取证要用的待唤醒索引回执）：只剩孤儿残留、没有硬事实。
     #   放在旁线程读：任务账续扫按线程记账，同线程整圈后 60 秒内只回“未知”。
@@ -841,10 +867,12 @@ def test_runtime_done_orphans_settle_done_and_every_terminal_shape_delivers(tmp_
     agent = _agent(tmp_path, owner)
     manager, store = agent.subagents, agent.conversation_store
     thread, _chat_id, _actor = _feishu_origin(agent, owner)
-    root = _derived_roots(f"srun_{uuid.uuid4().hex}")[0]
+    case = _scheduled_run(agent, owner)
+    root = _derived_roots(case.run["run_id"])[0]
     shapes = ("done", "cancelled", "failed")
     runs = {_production_zombie(agent, root, index, thread_id=thread.thread_id, runtime_status=shapes[index % 3]):
             shapes[index % 3] for index in range(_OWNER_CAP)}
+    _finish_parent(case)
     assert {manager.load(run_id).status for run_id in runs} == {"RUNNING"}
     assert oc.owner_active_count(manager) == _OWNER_CAP
 
@@ -883,8 +911,10 @@ def test_orphan_settlement_with_stale_observed_runtime_status_is_still_a_conflic
     agent = _agent(tmp_path, owner)
     manager, store = agent.subagents, agent.conversation_store
     thread, _chat_id, _actor = _feishu_origin(agent, owner)
-    run_id = _production_zombie(agent, _derived_roots(f"srun_{uuid.uuid4().hex}")[0], 0,
-                                thread_id=thread.thread_id, runtime_status="cancelled")
+    case = _scheduled_run(agent, owner)
+    root = _derived_roots(case.run["run_id"])[0]
+    run_id = _production_zombie(agent, root, 0, thread_id=thread.thread_id, runtime_status="cancelled")
+    _finish_parent(case)
     cause = _orphaned_running_proof(manager, manager.load(run_id), now=time.time(), stale_after_seconds=60)
     assert cause is not None and cause["runtime_run_status"] == "cancelled"
     stale = _orphan_settlement_params(run_id, {**cause, "runtime_run_status": "done", "runtime_attempt_status": "done"})
@@ -958,8 +988,10 @@ def test_status_shows_unsupervised_residual_and_returns_to_original_text(tmp_pat
     clean_text = render_conversation_task_status(ConversationTaskStatus(im_task_status=clean))
     assert _subagent_line(clean_text) == _original_line(clean)
 
-    root = _derived_roots(f"srun_{uuid.uuid4().hex}")[0]
+    case = _scheduled_run(agent, owner)
+    root = _derived_roots(case.run["run_id"])[0]
     zombies = [_production_zombie(agent, root, index) for index in range(_OWNER_CAP)]
+    _finish_parent(case)
     _age_index(manager)
     _observed_for(monkeypatch, manager)
     _sweep(manager)

@@ -4,7 +4,7 @@
   且不停止仍在跑的工作。
 - RuntimeDB 一次读锁忙只推迟到下次复核，不能把已 done 的一轮记成超时。
 - 任务已终态但最终回执或执行者未完的一轮，过修复期限后仍等回执，到一天上限才按原映射结清（done 仍是 done）。
-- 领取后未开工的修复不撤有心跳或会话执行权的领取；第二次逾期在同一条领取上跳过，中间不回队列。
+- 只有续租、没有开工证据的领取交回一次；保留会话执行权或执行者不明的领取。再次逾期就地按未开工失败结清。
 - owner 级配额不可读整页让出；超时结清保留已记的投递回执。
 TUI local/main 与飞书用户 owner 走同一调度与看门狗路径（原文件已两种 owner 都测提醒投递），这里用飞书用户 owner。
 """
@@ -19,11 +19,14 @@ from agent_py_agent.agent.scheduler.active_run_closeout import repair_unsettled_
 from agent_py_agent.agent.scheduler.schedule import compute_next_run
 from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaUnavailable
 from agent_py_agent.tests.test_scheduler_cancelled_subagent_cleanup_convergence import _child
-from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import _case
+from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import _case, _notices
 from agent_py_agent.tests.test_scheduler_unsettled_round_self_heal import (
     FEISHU,
     REPAIR_AFTER,
     _claimed,
+    _one_start_notice,
+    _reclaim,
+    _start_timed_out,
     _terminal,
 )
 from agent_py_agent.tests.test_scheduler_waiting_deadlock import _claim_waiting_task
@@ -144,16 +147,32 @@ def test_pending_final_delivery_is_settled_as_done_at_the_cap(tmp_path):
     assert row["status"] == "done" and row["response"] == "第一片", row
 
 
-# P1-2a：领取后还没开工、但领取有心跳续租或会话执行权仍在 → 修复不撤领取。
-@pytest.mark.parametrize("live", ["heartbeat", "thread_claim"])
+# 统一未开工规则：仅有续租不等于开工，修复期限前保留，届时只交回一次，重领换 epoch。
+def test_renewing_unstarted_claim_is_redispatched_at_repair_deadline(tmp_path):
+    agent, repo, claim = _claim(tmp_path)
+    run = repo.get_active_run(claim.run_id)
+    start = float(run["claimed_at"])
+    due = start + REPAIR_AFTER
+    assert repo.heartbeat_run(claim.run_id, claim.claim_id, lease_seconds=4 * REPAIR_AFTER, now=start + 1)
+    assert not _repair(agent, repo, run, due - 1)
+    assert repo.get_active_run(claim.run_id)["claim_id"] == claim.claim_id
+    assert _repair(agent, repo, run, due)
+    assert repo.get_active_run(claim.run_id)["start_redispatched_at"] == due
+    _reclaim(agent, repo, run, due + 1)
+
+
+# 会话执行权仍在、或执行者核不清，两种情况都不能重派。
+@pytest.mark.parametrize("live", ["thread_claim", "unverifiable"])
 def test_unstarted_claim_with_a_live_executor_is_not_revoked(tmp_path, monkeypatch, live):
     agent, repo, claim = _claim(tmp_path)
     run = repo.get_active_run(claim.run_id)
     now = float(run["claimed_at"]) + REPAIR_AFTER + 60
-    if live == "heartbeat":
-        assert repo.heartbeat_run(claim.run_id, claim.claim_id, lease_seconds=300, now=now - 10)
-    else:
+    if live == "thread_claim":
         _claim_waiting_task(monkeypatch, agent.scheduler_service, run)
+    else:
+        from agent_py_agent.agent.scheduler import repository
+
+        monkeypatch.setattr(repository, "_runner_liveness", lambda row: "unverifiable")
 
     assert not _repair(agent, repo, run, now)
     current = repo.get_active_run(claim.run_id)
@@ -162,8 +181,8 @@ def test_unstarted_claim_with_a_live_executor_is_not_revoked(tmp_path, monkeypat
     assert watchdog.check_at(current, repo.get_job(current["job_id"]), compute_next_run) >= now + 300
 
 
-# P1-2b：重派后仍没开工，第二次逾期在原领取上直接跳过，中间不回队列：同时到来的领取拿不到这一轮。
-def test_second_overdue_skip_never_requeues_the_round(tmp_path, monkeypatch):
+# 统一未开工规则：第二次逾期在原领取上按开工超时结清，中间不回队列，同时到来的领取拿不到这一轮。
+def test_second_overdue_start_timeout_never_requeues_the_round(tmp_path, monkeypatch):
     agent, repo, claim = _claim(tmp_path)
     service = agent.scheduler_service
     first = repo.get_active_run(claim.run_id)
@@ -183,9 +202,9 @@ def test_second_overdue_skip_never_requeues_the_round(tmp_path, monkeypatch):
     monkeypatch.setattr(repo, "release_unstarted_claim", release_then_race)
     assert _repair(agent, repo, second, now)
     assert racing and racing[0].status != "claimed", racing
-    assert repo.get_active_run(claim.run_id) is None
-    row = _terminal(repo, second)
-    assert (row["status"], row["error_code"]) == ("skipped", "SCHEDULER_QUEUE_EXPIRED"), row
+    job = repo.get_job(second["job_id"])
+    _start_timed_out(agent, repo, job, second)
+    _one_start_notice(_notices(agent, job))
 
 
 # P2-1a：owner 配额不可读是 owner 级错误：整页让给原阶段退避，不给每条运行各记一次退避。
@@ -196,7 +215,11 @@ def test_owner_quota_unavailable_yields_the_waiting_phase():
         calls.append(run_id)
         raise OwnerQuotaUnavailable("owner quota unreadable", reason_code="usage_unavailable")
 
-    service = SimpleNamespace(repository=SimpleNamespace(waiting_run_id_page=lambda page: ["srun_a", "srun_b"]),
+    def waiting_page(page, *, include):
+        assert include({"status": "claimed", "claim_id": "claim", "wake_signal_id": "wake", "claim_expires_at": 1})
+        return ["srun_a", "srun_b"]
+
+    service = SimpleNamespace(repository=SimpleNamespace(waiting_run_id_page=waiting_page),
                               reconcile_waiting_run=reconcile)
     retries = {}
     with pytest.raises(OwnerQuotaUnavailable):
