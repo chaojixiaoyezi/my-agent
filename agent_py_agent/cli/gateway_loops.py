@@ -4033,9 +4033,18 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             ready.epoch += 1
 
     def _wake_planner_owners(self, ready, limit):
+        # 提示不等于就绪 owner。每个来源另给一小页跳过冷键、软键和重复键，
+        # 满页可能仍有积压，只续一个短拍，不在锁内追空整个队列。
+        hint_limit = limit + _OWNER_SYNC_SLICE_COUNT
+        full_page = matched = False
+
         def activate(tags):
+            nonlocal full_page, matched
+            if len(tags) == hint_limit:
+                full_page = True
             for tag in tags:
                 for key in ready.targets.get(tag, ()):
+                    matched = True
                     getattr(self, "_owner_next_check_at", {}).pop(key, None)
                     ready.activate(key)
 
@@ -4043,20 +4052,21 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         pool = getattr(self, "_owner_pool", None)
         hints = getattr(self, "_wake_hints", None)
         if callable(getattr(registry, "take_planner_activity", None)):
-            activate(registry.take_planner_activity(limit))
+            activate(registry.take_planner_activity(hint_limit))
         if callable(getattr(pool, "take_planner_pins", None)):
-            activate(pool.take_planner_pins(limit))
+            activate(pool.take_planner_pins(hint_limit))
         if callable(getattr(hints, "take_planner_runtime", None)):
-            tags, overflow = hints.take_planner_runtime(limit)
+            tags, overflow = hints.take_planner_runtime(hint_limit)
             activate(tags)
             if overflow:
                 self._invalidate_planner_probes()
-        activate(take_schedule_changes(limit))
+        activate(take_schedule_changes(hint_limit))
         event = getattr(self, "_wake_event", None)
         signaled = bool(event is not None and event.is_set())
         if signaled and not getattr(self, "_planner_event_seen", False):
             self._invalidate_planner_probes()
         self._planner_event_seen = signaled
+        return full_page, matched
 
     def _expire_planner_scopes(self, now, limit):
         # 使用时重新排到末尾，最旧的一项未过期就不再看后面。
@@ -4089,7 +4099,8 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         planned_at = time.time()
         pool = getattr(self, "_owner_pool", None)
         segment_limit = min(available, owner_count)
-        self._wake_planner_owners(ready, segment_limit)
+        before_wakes = len(ready.order) + len(ready.following)
+        more_hints, woken = self._wake_planner_owners(ready, segment_limit)
         active_by_owner: dict[object, set[str]] = {}
         for key in self._inflight:
             if isinstance(key, tuple) and len(key) == 2:
@@ -4101,7 +4112,10 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         ready.promote(due_until, segment_limit)
         queued = len(ready.order)
         total_ready = queued + len(ready.following)
-        remaining = min(total_ready, getattr(self, "_thread_plan_remaining", 0) or total_ready)
+        # 原轮转的尾数可能只有一项，不能让它截断刚刚入队的活动或到期项。
+        remaining = total_ready
+        if not woken and total_ready == before_wakes:
+            remaining = min(total_ready, getattr(self, "_thread_plan_remaining", 0) or total_ready)
         visited = segments = candidates_planned = 0
         # 2.8：规划阶段时间预算；按就绪队列轮转，先给每个 owner 一个首槽。
         plan_deadline = time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS
@@ -4162,7 +4176,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 self._submit_thread_candidates(candidates, available=available)
         finally:
             self._thread_submit_counts = (segments, candidates_planned)
-            more_due = ready.deadlines.due(due_until) or (
+            more_due = more_hints or ready.deadlines.due(due_until) or (
                 queued < segment_limit and ready.probe_due(planned_mono)
             )
             self._thread_plan_remaining = (

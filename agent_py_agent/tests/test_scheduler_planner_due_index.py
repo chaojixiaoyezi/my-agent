@@ -39,9 +39,10 @@ def planner(tmp_path, monkeypatch):
     sup._plan_owner_threads = count
     sup._submit_thread_candidates = lambda rows, **kw: submitted.extend(key for key, _, ids in rows if ids)
 
-    def add(i, delay=16.):
+    def add(i, delay=16., *, owner=None):
         key = i or loops._BASE_SCHEDULER_KEY
-        owner = OwnerIdentity.local_user(f"idle-{i}") if i else OwnerIdentity.local_main()
+        if owner is None:
+            owner = OwnerIdentity.local_user(f"idle-{i}") if i else OwnerIdentity.local_main()
         config = NS(my_agent_owner_provider=owner.provider, my_agent_owner_kind=owner.owner_kind,
                     my_agent_owner_id=owner.owner_id)
         root = tmp_path / f"store-{i}"
@@ -331,3 +332,39 @@ def test_simultaneous_deadlines_finish_a_wave_before_repeats(planner):
         p.sup._submit_ready_thread_ticks()
         assert len(p.visits) - before == 2
     assert p.visits == p.submitted == ["base", *range(1, 9)] * 2
+
+
+def test_soft_prefix_and_duplicate_notices_fill_all_free_slots(planner):
+    p = planner
+    p.sup._base_agent.config.background_owner_workers = 3
+    owners = [p.add(i) for i in range(4)]
+    p.sup._submit_ready_thread_ticks()
+    p.sup._inflight[(3, "running")] = object()
+    p.sup._registry.record(OwnerIdentity.local_user("soft"), hard=False)
+    for owner in owners[:2]:
+        p.sup._registry.record(owner)
+    index.note_pending_projection_dirty(p.sup._base_scheduler.store.storage.root, "schedule")
+
+    def submit(rows, *, available):
+        assert available == 3 - len(p.sup._inflight)
+        for key, _, threads in rows:
+            for thread in threads:
+                p.sup._inflight[(key, thread)] = object()
+
+    p.sup._submit_thread_candidates = submit
+    p.sup._submit_ready_thread_ticks()
+    assert p.visits == ["base", 1]
+    assert set(p.sup._inflight) == {(3, "running"), ("base", "ordinary"), (1, "ordinary")}
+    assert not p.sup._thread_plan_remaining
+
+
+def test_repeat_hint_keeps_its_place_in_the_current_rotation(planner):
+    p = planner
+    first = p.add(0, 0.)
+    p.add(1, 0.)
+    p.sup._submit_ready_thread_ticks()
+    p.sup._registry.record(first)
+    p.sup._submit_ready_thread_ticks()
+    assert p.visits == ["base", 1] and p.sup._thread_plan_remaining
+    p.sup._submit_ready_thread_ticks()
+    assert p.visits == ["base", 1, "base"] and not p.sup._thread_plan_remaining
