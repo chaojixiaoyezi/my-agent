@@ -16,7 +16,11 @@ from agent_py_agent.agent.conversation import store_usage, usage_source_maintena
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.usage_sources import UsageSourceIndex
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
-from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest, validate_lane_receipt
+from agent_py_agent.agent.user_space.storage_lanes import (
+    StorageLaneBudget,
+    StorageLaneRequest,
+    validate_lane_receipt,
+)
 
 
 class _Inline:
