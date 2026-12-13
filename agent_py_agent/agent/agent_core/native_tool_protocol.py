@@ -276,6 +276,12 @@ class NativeToolSurface:
     _tools: str | list[dict[str, Any]] = field(repr=False)
     _snapshot: ToolRuntimeSnapshot = field(repr=False)
 
+    def packed_budget_tools(self) -> str | None:
+        """Already compact JSON for the exact ordinary tree, or no safe shortcut."""
+        if not isinstance(self._tools, str):
+            return None
+        return "null" if self._tools == "[]" else self._tools
+
     def materialize(self) -> list[dict[str, Any]]:
         if isinstance(self._tools, str):
             return json.loads(self._tools)
