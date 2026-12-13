@@ -286,7 +286,7 @@ def test_new_pin_reaches_sleeping_owner_without_a_pool_scan(planner):
     p.add(0)
     p.add(1)
     pool = p.sup._owner_pool = object.__new__(OwnerScopedAgentPool)
-    pool._lock, pool._pins, pool._planner_pins = nullcontext(), {}, OrderedDict()
+    pool._lock, pool._pins, pool._planner_pins, pool._shared_slots = nullcontext(), {}, OrderedDict(), 0
     p.sup._submit_ready_thread_ticks()
     p.visits.clear()
     agent = p.sup._owner_schedulers[1].runtime.agent

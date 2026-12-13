@@ -366,6 +366,17 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         selected_limit = max(1, min(int(limit or 1), 1024))
         lease_until = current + max(1.0, float(lease_seconds or 1.0))
         try:
+            if conservative_legacy:
+                from ..io.verified_read_cache import read_verified_projection_keys
+
+                # 只复用带库和侧车代次证明的索引下界，不缓存可领取行。普通与旧账任一
+                # 可领取时，MAX(next_due_at, lease_until) 必不超过当前时间加完整旧错峰窗。
+                # 临界值仍进原事务；迁移、发布、租约或换库导致的指纹变化均重新点查。
+                first = read_verified_projection_keys(
+                    self.path, ("first",), lambda _: self.next_due_at(), scope="scheduler_due_claim",
+                )["first"]
+                if first is None or first > current + _LEGACY_MONITOR_JITTER_WINDOW_SECONDS:
+                    return []
             with closing(self._connect()) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
                 rows = conn.execute(

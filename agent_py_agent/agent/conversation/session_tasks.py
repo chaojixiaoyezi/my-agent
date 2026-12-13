@@ -274,6 +274,27 @@ def repair_completed_task_learning_wake(host, task_id, *, deadline: float | None
     return wake
 
 
+def _learning_root_stamp(store):
+    root = getattr(getattr(store, "storage", None), "session_tasks_dir", None)
+    if not isinstance(root, Path):
+        return None
+    try:
+        info = root.lstat()
+    except OSError:
+        return None
+    return root, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def completed_learning_repair_due(host):
+    """只跳过已经完整查空的第一页，分页、欠账、未知状态始终进入原工位。"""
+    proof = getattr(host, "_completion_empty_page", None)
+    if not proof or getattr(host, "_completion_repair_pending", None) or getattr(
+            host, "_completion_bounded_repair_cursor", None) is not None:
+        return True
+    stamp, expires = proof
+    return time.monotonic() >= expires or stamp != _learning_root_stamp(host.conversation_store)
+
+
 # LLM: 只取 owed 索引的一页；canonical 重核及原 wake 去重保持，失效从第一页恢复。
 # 函数用途: 修原学习 wake，并为已处理 wake 的旧无材料记录补明确 legacy 结案。
 def repair_pending_completed_task_learning_wakes(host, *, deadline: float | None = None):
@@ -287,18 +308,26 @@ def repair_pending_completed_task_learning_wakes(host, *, deadline: float | None
     if repo is None or not callable(getattr(getattr(store, "session_tasks", None), "list_page", None)):
         return
     pending = getattr(host, "_completion_repair_pending", None) if deadline is not None else None
+    if deadline is not None:
+        host._completion_empty_page = None
     if not pending:
         if deadline is not None and time.monotonic() >= deadline:
             return
         options = {} if deadline is None else {"deadline": deadline, "config": getattr(host, "config", None)}
         cursor_attr = "_completion_bounded_repair_cursor" if deadline is not None else "_completion_repair_cursor"
-        page = store.session_tasks.pending_learning_page(limit=16, cursor=getattr(host, cursor_attr, None), **options)
+        cursor = getattr(host, cursor_attr, None)
+        stamp = _learning_root_stamp(store) if deadline is not None and cursor is None else None
+        page = store.session_tasks.pending_learning_page(limit=16, cursor=cursor, **options)
         if page["coverage"] == "unavailable":
             return
         setattr(host, cursor_attr, page["next_cursor"] if page["coverage"] != "expired" else None)
         pending = deque(page["items"])
         if deadline is not None:
             host._completion_repair_pending = pending
+            if (stamp and not pending and page["coverage"] == "complete" and page.get("load_errors") == []
+                    and page["next_cursor"] is None and stamp == _learning_root_stamp(store)):
+                # 规范任务原子替换会改变目录戳。旧写者原位修改仍由原索引双条探测自愈。
+                host._completion_empty_page = (stamp, time.monotonic() + 5.0)
     while pending and (deadline is None or time.monotonic() < deadline):
         task = pending[0]
         try:

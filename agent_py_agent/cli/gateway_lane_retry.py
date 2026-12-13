@@ -13,7 +13,7 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 
 from ..agent.backends.errors import (
@@ -253,6 +253,16 @@ class BackgroundLaneRetry:
     def discard_owner(self, owner):
         with self._lock:
             self._discard_owner_locked(owner)
+
+    # 摘除只访问退场者的失败车道；主表与反查必须在同一个临界区清空。
+    def discard_owners(self, owners: Iterable[str]) -> None:
+        with self._lock:
+            for owner in owners:
+                self._discard_owner_locked(owner)
+
+    def has_failures(self) -> bool:
+        with self._lock:
+            return bool(self._failures)
 
 
 # LLM: 调用方持锁；只按异常类型和结构化状态码分类，顺序见 BackgroundLaneRetry.failed。额度用完（3a 2026-09-29 裁定）在这里

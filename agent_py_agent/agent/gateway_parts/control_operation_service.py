@@ -500,7 +500,7 @@ class _ControlRetentionProof:
     stamp: tuple
     oldest: float
     audit_after: float
-    recheck: tuple[tuple[str, tuple | None], ...]
+    recheck: OrderedDict[str, tuple | None]
 
 
 @dataclass
@@ -509,8 +509,9 @@ class _ControlRetentionScan:
     audit_after: float
     entries: Any = None
     oldest: float = math.inf
-    remaining: dict[str, tuple | None] = field(default_factory=dict)
-    recheck: dict[str, tuple | None] = field(default_factory=dict)
+    remaining: int = 0
+    recheck: OrderedDict[str, tuple | None] = field(default_factory=OrderedDict)
+    overflowed: bool = False
     interrupted: tuple[str, tuple | None] | None = None
     blocked: bool = False
 
@@ -523,7 +524,10 @@ class _ControlRetentionScan:
             item, self.interrupted = self.interrupted, None
             return item
         if self.entries is None:
-            return self.remaining.popitem() if self.remaining else None
+            if not self.remaining:
+                return None
+            self.remaining -= 1
+            return self.recheck.popitem(last=False)
         entry = next(self.entries, None)
         return (entry.name, None) if entry is not None else None
 
@@ -534,14 +538,16 @@ def _scan_control_receipts(paths, directory, *, cutoff, max_entries, deadline, r
     stamp = _control_retention_stamp(info)
     with _CONTROL_RETENTION_SCAN_LOCK:
         scan = _CONTROL_RETENTION_SCANS.pop(key, None)
-        _CONTROL_RETENTION_PROOFS.pop(key, None)
+        # 仅取到同一份证明的扫描者能接管轮转表；并行片不能共享可变游标。
+        if _CONTROL_RETENTION_PROOFS.pop(key, None) is not proof:
+            proof = None
     if scan is not None and scan.stamp[:2] != stamp[:2]:
         scan.close()
         scan = None
     if scan is None:
         if proof is not None and proof.stamp == stamp:
             scan = _ControlRetentionScan(stamp, proof.audit_after, oldest=proof.oldest,
-                                         remaining=dict(proof.recheck))
+                                         remaining=min(8, len(proof.recheck)), recheck=proof.recheck)
         else:
             scan = _ControlRetentionScan(
                 stamp, time.monotonic() + _CONTROL_FULL_AUDIT_SECONDS, entries=os.scandir(directory),
@@ -569,7 +575,8 @@ def _scan_control_receipts(paths, directory, *, cutoff, max_entries, deadline, r
                 if len(scan.recheck) < _CONTROL_RECHECK_LIMIT:
                     scan.recheck[name] = outcome
                 else:
-                    scan.blocked = True
+                    # 超出缓存上限的条目仍由下一轮目录审计复核；不能因此每拍重读整个目录。
+                    scan.overflowed = True
             else:
                 scan.oldest = min(scan.oldest, outcome)
         result["budget_exhausted"] = True
@@ -592,7 +599,8 @@ def _publish_control_retention_proof(key, directory, scan, fence):
     info = os.fstat(directory) if fence.native else directory.lstat()
     if _control_retention_stamp(info) != scan.stamp:
         return
-    proof = _ControlRetentionProof(scan.stamp, scan.oldest, scan.audit_after, tuple(scan.recheck.items()))
+    audit_after = time.monotonic() + 30.0 if scan.overflowed else scan.audit_after
+    proof = _ControlRetentionProof(scan.stamp, scan.oldest, audit_after, scan.recheck)
     with _CONTROL_RETENTION_SCAN_LOCK:
         _CONTROL_RETENTION_PROOFS[key] = proof
         while len(_CONTROL_RETENTION_PROOFS) > _CONTROL_RETENTION_MAX_CURSORS:

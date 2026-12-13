@@ -68,7 +68,7 @@ def test_unmatched_hints_do_not_spend_a_free_slot(planner, recipient, source, tm
         p.sup._registry.record(recipient.owner)
     elif source == "pin":
         pool = p.sup._owner_pool = object.__new__(OwnerScopedAgentPool)
-        pool._lock, pool._pins, pool._planner_pins = nullcontext(), {}, OrderedDict()
+        pool._lock, pool._pins, pool._planner_pins, pool._shared_slots = nullcontext(), {}, OrderedDict(), 0
         pool._pin_result_locked(cold, pin=True)
         pool._pin_result_locked(recipient.scheduler.runtime.agent, pin=True)
     elif source == "runtime":

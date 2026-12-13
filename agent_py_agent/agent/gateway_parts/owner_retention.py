@@ -207,7 +207,7 @@ def _scan_owner_retirement(supervisor, maintenance, seconds, started):
     deadline = started + STORAGE_LANE_SLICE_MS / 1000
     observations = []
     scanned_bytes = 0
-    for _ in range(min(sum(remaining), STORAGE_LANE_SLICE_ENTRIES)):
+    for _ in range(min(sum(remaining), STORAGE_LANE_SLICE_ENTRIES, 16)):
         if time.monotonic() >= deadline or scanned_bytes >= STORAGE_LANE_SLICE_BYTES:
             break
         index = maintenance.next_pool
@@ -253,7 +253,10 @@ def _verify_owner_retirement(observations, kept_until):
         early = sorted(early, key=lambda item: item.used_at)
         regular.extend(early[:OWNER_MEMORY_PRESSURE_SCAN_COUNT])
 
-    while kept_until and next(iter(kept_until.values())) <= started:
+    # 过期项命中时由原时间判定放行；批量过期不能拖住本片取证。
+    for _ in range(min(16, len(kept_until))):
+        if next(iter(kept_until.values())) > started:
+            break
         kept_until.popitem(last=False)
     releasable = []
     observations.clear()
@@ -274,6 +277,8 @@ def _verify_owner_retirement(observations, kept_until):
         key = (candidate.owner, candidate.used_at)
         kept_until.pop(key, None)
         kept_until[key] = time.monotonic() + OWNER_MEMORY_PRESSURE_RECHECK_SECONDS
+        if len(kept_until) > 4096:
+            kept_until.popitem(last=False)
     return releasable, gate, (time.monotonic() - started) * 1000
 
 
@@ -290,9 +295,10 @@ def _detach_owner_retirement(supervisor, candidates, detached):
             return retired is not None
 
         if supervisor._registry.discard_idle(candidate.owner, candidate.observed_at, detach=detach, blocking=False):
-            supervisor._owner_schedulers.pop(id(candidate.agent), None)
             detached.setdefault(candidate.pool, []).append(retired)
             early += candidate.early
+            # 退场通知由主拍统一收尾，轮转表保留对应调度器直至关闭。
+            supervisor._owner_schedulers.pop(id(candidate.agent), None)
     candidates.clear()
     return early
 
