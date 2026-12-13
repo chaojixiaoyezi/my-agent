@@ -627,6 +627,17 @@ def _control_retention_proven(paths, *, cutoff):
     return None
 
 
+def control_retention_idle_seconds(paths, *, now, retention_days):
+    """只给静置目录算下个硬期限；并发改写、未决停止、损坏或读失败仍沿原节奏。"""
+    if retention_days <= 0 or not isinstance(getattr(paths, "root", None), Path):
+        return None
+    cutoff = now - retention_days * 86400
+    proof = _control_retention_proven(paths, cutoff=cutoff)
+    if proof is None or proof.recheck:
+        return None
+    return max(0.0, min(proof.oldest - cutoff, proof.audit_after - time.monotonic()))
+
+
 # LLM: S4-5g：整轮证明成立时直接返回空结果（budget_exhausted=False），车道据此进入空载退避；证明不成立走原整片逻辑，
 #   退役条件、生命周期锁与续扫游标全部不变。
 # 函数用途: 按原操作事务退役一片超龄终态回执，目录未变且无回执到龄时免扫。

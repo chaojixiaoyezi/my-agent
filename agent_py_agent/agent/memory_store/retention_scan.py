@@ -1163,9 +1163,11 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             Path(context.home.owner_audit_dir),
             Path(context.home.owner_data_dir) / "retention" / "retired_threads.jsonl",
             *(root / "threads" for root in self.roots)}
-        self.pin_ancestors = {parent for root in self.pin_roots for parent in (root, *root.parents)}
-        self.inventory = {Path(context.home.owner_home_dir),
-                          Path(context.home.owner_workspace_dir) / "runtime/workspaces"}
+        self.pin_ancestors = set()
+        for root in self.pin_roots:
+            self._remember_pin_ancestors(root)
+        self.workspace_inventory = Path(context.home.owner_workspace_dir) / "runtime/workspaces"
+        self.inventory = {Path(context.home.owner_home_dir), self.workspace_inventory}
 
     def close(self):
         with self.lock:
@@ -1245,9 +1247,17 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             self.queued_actions.clear()
         return self.value
 
-    def _pin_related(self, path):
-        return path in self.pin_ancestors or any(parent in self.pin_roots and parent not in self.inventory
-                                                 for parent in path.parents)
+    def _remember_pin_ancestors(self, path):
+        # 深层 owner 下各权威目录共享绝大部分前缀；遇到已登记的父级就已覆盖其余祖先。
+        while path not in self.pin_ancestors:
+            self.pin_ancestors.add(path)
+            path = path.parent
+
+    def _filter_inventory(self, directory):
+        # 同一层的所有子项有相同的父链。仅混合目录且不在独立来源根下时，才按子项是否通往来源筛选。
+        return directory in self.inventory and not any(
+            parent in self.pin_roots and parent not in self.inventory for parent in directory.parents
+        )
 
     def _check_parents(self, path):
         owner = Path(self.home.owner_home_dir)
@@ -1565,6 +1575,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             raise OSError(22, "pin discovery root is not a directory", str(path))
         # 页先关闭原生目录FD再交出成员；partial快照只保留有界名字和原生续点。
         total = count = 0
+        filtered = self._filter_inventory(path)
         scope = "settled" if reference_pins._is_settled(stamp) else self.contents["pass_token"]
         with closing(self._directory_members(path, stamp, verifying=verifying)) as members:
             for name, member in members:
@@ -1576,20 +1587,18 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 if verifying:
                     self.metadata_checks[child] = (reference_pins._metadata_stamp(member), self.contents["pass_token"])
                     self._verify_directory_leaf(child, member)
-                runtime = Path(self.home.owner_workspace_dir) / "runtime/workspaces"
-                selected = (path not in self.inventory or self._pin_related(child)
-                            or path == runtime and stat.S_ISDIR(member.st_mode))
+                selected = (not filtered or child in self.pin_ancestors
+                            or path == self.workspace_inventory and stat.S_ISDIR(member.st_mode))
                 if selected:
                     total = (total + int.from_bytes(hashlib.sha256(
                         os.fsencode(name) + b"\0" + str(member.st_ino).encode()).digest(), "big")) % (1 << 256)
                     count += 1
                 if not (stat.S_ISREG(member.st_mode) or stat.S_ISDIR(member.st_mode)):
-                    child = path / name
-                    if path in self.inventory and not self._pin_related(child):
+                    if not selected:
                         yield child, False
                         continue
                     raise OSError(22, "unsafe pin discovery member", str(path / name))
-                yield path / name, stat.S_ISDIR(member.st_mode)
+                yield child, stat.S_ISDIR(member.st_mode)
         if self._stamp(path) != stamp:
             raise _PinReadChanged(11, "pin directory changed", str(path))
         if verifying and path not in self.sources:
@@ -1659,6 +1668,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     def _directory_members(self, path, stamp, *, verifying=False):
         from ..user_space.directory_paging import _native_directory_supported, directory_page
 
+        filtered = path != self.workspace_inventory and self._filter_inventory(path)
         if _native_directory_supported():
             cursor, complete = {}, False
             seen = 0
@@ -1672,9 +1682,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                         or self._stamp(path) != stamp):
                     raise _PinReadChanged(11, "pin directory changed", str(path))
                 for name in names:
-                    if (path in self.inventory
-                            and path != Path(self.home.owner_workspace_dir) / "runtime/workspaces"
-                            and not self._pin_related(path / name)):
+                    if filtered and path / name not in self.pin_ancestors:
                         continue
                     if path in self.thread_directories and not name.endswith(".json"):
                         continue
@@ -1696,8 +1704,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             for member in members:
                 scanned += 1
                 seen += 1
-                related = (path not in self.inventory or path == Path(self.home.owner_workspace_dir) / "runtime/workspaces"
-                           or self._pin_related(path / member.name))
+                related = not filtered or path / member.name in self.pin_ancestors
                 if related and (path not in self.thread_directories or member.name.endswith(".json")):
                     yield member.name, member.stat(follow_symlinks=False)
                 # 已交还的成员可能跨片，按当前预算决定何时为过滤掉的成员交还控制。
@@ -2632,8 +2639,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         with closing(self._entries(owner)) as stream:
             for _ in stream:
                 yield 1
-        runtime = Path(self.home.owner_workspace_dir) / "runtime/workspaces"
-        with closing(self._entries(runtime)) as stream:
+        with closing(self._entries(self.workspace_inventory)) as stream:
             for workspace, directory in stream:
                 if directory:
                     self.inventory.add(workspace)
@@ -2642,7 +2648,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                         self.roots = (*self.roots, conversation)
                         self.thread_directories.add(conversation / "threads")
                         self.pin_roots.add(conversation / "threads")
-                        self.pin_ancestors.update((conversation / "threads", *(conversation / "threads").parents))
+                        self._remember_pin_ancestors(conversation / "threads")
                     with closing(self._entries(workspace)) as stream:
                         for _ in stream:
                             yield 1
