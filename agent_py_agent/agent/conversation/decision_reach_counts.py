@@ -201,11 +201,17 @@ def _limit_labels() -> dict[str, str]:
 # LLM: 立即把本进程所有未落盘计数写出；平时由 note_decision_reach 按节流自动写。调用方是 Gateway 正常停止收尾
 #   （cli/gateway_process._flush_decision_reach_counts）与测试；不注册 atexit，异常退出仍会丢上次合并之后的计数。
 # 函数用途: 强制落盘本进程积攒的到达计数（写文件副作用）。
-def flush_decision_reach_counts() -> None:
+def flush_decision_reach_counts(*, deadline: float | None = None) -> None:
     with _LOCK:
         paths = list(_PENDING)
     for path in paths:
-        _flush(path)
+        if deadline is not None and time.monotonic() >= deadline:
+            _LOGGER.warning("停机预算用尽，剩余决策诊断计数未确认落盘")
+            break
+        if deadline is None:
+            _flush(path)
+        else:
+            _flush(path, deadline=deadline)
 
 
 # LLM: 只读；合并盘上计数与本进程尚未落盘的计数，按小时桶与 since 对齐（桶只要和时间窗有重叠就算入）。
@@ -269,14 +275,17 @@ def _point_row(counts: Mapping[str, int]) -> dict[str, object]:
 
 # LLM: 取走本进程该路径的未落盘计数再持锁合并；写失败把计数放回（同小时同键累加，体量有界），只记日志。
 # 函数用途: 把一个 owner 的待写计数合并进盘上文件（写文件副作用，首次写入时创建目录）。
-def _flush(path: str) -> None:
+def _flush(path: str, *, deadline: float | None = None) -> None:
     with _LOCK:
         pending = _PENDING.pop(path, {})
         _LAST_FLUSH[path] = time.monotonic()
     if not pending:
         return
     try:
-        _merge_file(Path(path), pending)
+        if deadline is None:
+            _merge_file(Path(path), pending)
+        else:
+            _merge_file(Path(path), pending, deadline=deadline)
     except (OSError, ValueError, TypeError):
         _LOGGER.warning("决策点诊断计数写入失败：%d 个计数项已放回待写队列", len(pending))
         _restore(path, pending)
@@ -292,14 +301,16 @@ def _restore(path: str, pending: dict[tuple[int, str, str], int]) -> None:
 
 # LLM: 读-加-写整段在同一把路径锁内完成，多进程同时合并也不丢计数；只保留最近 _RETAIN_SECONDS 的小时桶。
 # 函数用途: 把待写计数加进盘上的小时桶并原子写回（写文件副作用）。
-def _merge_file(path: Path, pending: dict[tuple[int, str, str], int]) -> None:
+def _merge_file(path: Path, pending: dict[tuple[int, str, str], int], *, deadline=None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with locked_json_path(path):
+    with locked_json_path(path, deadline_s=deadline):
         hours = _read_hours(path)
         for key, count in pending.items():
             _add(hours, key, count)
         floor = time.time() - _RETAIN_SECONDS
         kept = {str(hour): points for hour, points in hours.items() if hour >= floor}
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("诊断计数写入已超时")
         write_json_file_atomic_unlocked(path, {"schema": SCHEMA, "hours": kept})
 
 

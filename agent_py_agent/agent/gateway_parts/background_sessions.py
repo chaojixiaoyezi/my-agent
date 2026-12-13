@@ -6,12 +6,13 @@
 # 模块用途: 给 Gateway 停机事件和 my-agent status 提供"停机后还有哪些后台进程在跑"的结构化事实。
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from ..tooling.process_network_status import managed_process_network_status
 from ..tooling.process_registry import process_registry
 from ..tooling.process_session_records import PROCESS_TERMINAL_STATUSES
-from ..tooling.process_session_store import process_session_store_root
+from ..tooling.process_session_store import ProcessSessionStore, process_session_store_root
 
 _SUMMARY_FIELDS = ("session_id", "status", "started_at", "uptime_seconds", "command")
 
@@ -50,4 +51,16 @@ def _listener_facts(session_id: str, store_root: object) -> dict[str, Any]:
     }
 
 
-__all__ = ["surviving_background_sessions"]
+def bounded_session_count(agent: object, *, deadline: float) -> int | None:
+    """普通停止只取原 owner 登记计数，不做逐条实例和监听探测。缺账或读取不全均不签零。"""
+    owner = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
+    if owner is None or time.monotonic() >= deadline:
+        return None
+    root = process_session_store_root(owner, owner)
+    remaining_ms = (deadline - time.monotonic()) * 1000
+    if remaining_ms <= 0:
+        return None
+    return ProcessSessionStore(root).bounded_active_count(max_entries=64, max_ms=min(50.0, remaining_ms))
+
+
+__all__ = ["bounded_session_count", "surviving_background_sessions"]

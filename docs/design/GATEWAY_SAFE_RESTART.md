@@ -302,7 +302,13 @@ HTTP 容量来自本代监听器的观测。前任退出、接班租约和请求
 - 终端 `my-agent gateway restart` 默认改为先停后起：停止段带 `kill=True`、`stop_background=False`（托管后台进程照常保留），
   等待 `gateway_stop_timeout`（默认由 20 秒降为 5 秒）后强制结束旧进程，再按 `--ready-timeout`／`--timeout` 等新进程就绪。
   显式 `--drain`（且未给 `--force`）才走上文“第二批”的安全重启；`--force` 保留为兼容参数，与默认相同。
-- `my-agent gateway stop` 超时后默认强制结束，`--kill` 仅为兼容参数；`--drain` 仍沿离线更新的排空合同、超时不强杀。
+- 普通 `my-agent gateway stop` 从 CLI 解析开始共用 15 秒预算，立即取消在跑回合，不等自然排空。
+  首段按 `--timeout` 或配置等待；超时后仅向仍登记且出生身份匹配的原代请求 TERM，余量内未确认退出则返回 2。
+  `--kill` 仅为兼容参数；`--drain` 与 `--update` 沿各自显式交接合同，不强杀。
+- CLI 默认保留后台进程，不再枚举。只有 `--stop-background` 仍按原身份集处置。
+  普通宿主最多抽取 64 项、50 毫秒的登记计数；不完整时写 `background_session_scan_deferred=true` 和未知数量。
+  接班仅在原代死亡、结算证据齐备、同根责任清单两次一致且受管进程全部有退出证明后，才恢复锁清退权限。
+  未决操作仍留在原 owner 的 processing、租约和排空失败证明里；计数或展示字段不授权运行或重放。
   普通停止收尾也立即中断在跑回合（`cancel_active`），收尾期限仍按 `gateway_stop_timeout` 计算。
 - fast 计划重启：工具或后台片到 `gateway_restart_fast_timeout_seconds` 仍未结清时不再取消，按 `forced_after_drain_timeout`
   带未结引用强制交接，`predecessor_exit_required` 要求接班进程等旧进程退出后再恢复。graceful 与 `stop_for_update` 仍是排空超时即取消。

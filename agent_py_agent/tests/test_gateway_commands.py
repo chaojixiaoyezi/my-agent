@@ -165,9 +165,13 @@ class TestCmdGatewayStop:
             pid=tmp_path / "gateway.pid",
             stop_request=tmp_path / "gateway.stop",
         )
-
+        identity = {"pid": 43210, "host_id": "fixture", "start_time": "fixture-birth"}
+        paths.pid.write_text(json.dumps({**identity, "kind": "my-agent-gateway"}))
         with patch("agent_py_agent.cli.gateway_process.make_agent", return_value=mock_agent), \
              patch("agent_py_agent.cli.gateway_process.gateway_paths", return_value=paths), \
+             patch("agent_py_agent.agent.gateway_parts.daemon_control.build_process_identity", return_value=identity), \
+             patch("agent_py_agent.agent.gateway_parts.daemon_control.process_identity_is_live",
+                   side_effect=lambda actual: actual == identity), \
              patch("agent_py_agent.cli.gateway_process.get_running_pid", return_value=43210), \
              patch("agent_py_agent.cli.gateway_process.wait_for_pid_exit", return_value=True):
             assert cmd_gateway_stop(args) == 0
@@ -175,7 +179,7 @@ class TestCmdGatewayStop:
         payload = json.loads(paths.stop_request.read_text(encoding="utf-8"))
         mock_agent.local_store.log_record.assert_not_called()
         assert payload["reason"] == "测试精确停止"
-        assert payload["target_process"]["pid"] == 43210
+        assert payload["target_process"] == identity
         assert payload["source"] == "gateway_cli"
 
 

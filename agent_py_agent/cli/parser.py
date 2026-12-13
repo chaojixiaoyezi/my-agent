@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -163,7 +164,7 @@ def _build_root_parser() -> argparse.ArgumentParser:
 
 
 # 预解析只识别快速启动的内置命令。无命令仍为 chat，两个 status 入口单独走只读诊断。
-# 目录参数和非内置命令由原解析器处理。
+# 普通停止走轻量入口；显式交接或处置资源仍用完整的解析器和扩展。
 def _interactive_command(argv: Sequence[str]) -> str:
     bootstrap = argparse.ArgumentParser(add_help=False)
     bootstrap.add_argument("--config")
@@ -172,6 +173,11 @@ def _interactive_command(argv: Sequence[str]) -> str:
     _, remaining = bootstrap.parse_known_args(list(argv))
     if not remaining:
         return "chat"
+    if remaining[:2] == ["gateway", "stop"] and all(
+        arg.partition("=")[0] in {"--kill", "--timeout", "--reason"} or not arg.startswith("--")
+        for arg in remaining[2:]
+    ):
+        return "gateway stop"
     if remaining[:2] == ["gateway", "status"]:
         return "gateway status"
     return remaining[0] if remaining[0] in {"chat", "resume", "status"} else ""
@@ -209,6 +215,7 @@ def _is_help_or_version_invocation(argv: Sequence[str]) -> bool:
 # the existing full parser and extension registration behavior. argv injection exists for tests.
 # 函数用途: 交互命令轻量解析，其余命令使用完整解析器。
 def main(argv: Sequence[str] | None = None) -> int:
+    entered = time.monotonic()
     configure_stdio()
     effective_argv = list(sys.argv[1:] if argv is None else argv)
     interactive_command = _interactive_command(effective_argv)
@@ -222,14 +229,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # H3：在模型命令的沙箱里宿主状态只读，CLI 起不来时给结构化错误码（只看宿主设的标记和错误码，见 host_state_guard）。
     with host_state_read_only_guard():
-        if interactive_command in {"status", "gateway status"}:
-            # 内置诊断无需初始化任何配置扩展。参数仍由原注册函数提供。
+        if interactive_command in {"status", "gateway status", "gateway stop"}:
+            # 固有控制命令不构造其他管理命令和扩展，仍在宿主只读门内使用原注册参数。
             parser = _build_root_parser()
             subparsers = parser.add_subparsers(dest="command")
             if interactive_command == "status":
                 from .subcommands_basic import add_status_subcommand
 
                 add_status_subcommand(subparsers)
+            elif interactive_command == "gateway stop":
+                from .subcommands_gateway import add_gateway_stop_route
+
+                add_gateway_stop_route(subparsers)
+                parser.set_defaults(_gateway_stop_started_at=entered)
             else:
                 from .subcommands_gateway import add_gateway_status_route
 
