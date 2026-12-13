@@ -6,7 +6,7 @@ import os
 import sqlite3
 import stat
 import time
-from contextlib import contextmanager, suppress
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 from ..common.directory_lock import FILE_LOCK_RETRY_INTERVAL_SECONDS
@@ -336,15 +336,20 @@ def projection_read_failure(exc, path, stage, *, deadline_interrupted=False):
 
 
 @contextmanager
-def _deadline_progress_guard(db, deadline, *, native_timeout, interrupted_out):
-    """物理连接只保留原生等待上限，当前借用的剩余预算不进入缓存键。"""
-    if deadline is None:
+def _deadline_progress_guard(db, deadline, *, native_timeout, reused, interrupted_out):
+    """连接寿命与借用预算分离；按当前调用的等待上限和剩余预算设置，归还时恢复原值。"""
+    if deadline is None and not reused:
         yield
         return
     check_io_deadline(deadline)
-    native_ms = int(native_timeout * 1000)
-    effective_ms = max(0, int(min(native_timeout, deadline - time.monotonic()) * 1000))
-    adjusted = effective_ms < native_ms
+    previous_ms = int(native_timeout * 1000)
+    if reused:
+        # 物理连接的首次等待预算可能比当前请求更短（甚至零等待），不能沿用为新请求的预算。
+        with closing(db.execute("PRAGMA busy_timeout")) as cursor:
+            previous_ms = cursor.fetchone()[0]
+    effective = native_timeout if deadline is None else min(native_timeout, deadline - time.monotonic())
+    effective_ms = max(0, int(effective * 1000))
+    adjusted = effective_ms != previous_ms
     if adjusted:
         db.execute(f"PRAGMA busy_timeout={effective_ms:d}").close()
 
@@ -354,17 +359,19 @@ def _deadline_progress_guard(db, deadline, *, native_timeout, interrupted_out):
             return 1
         return 0
 
-    db.set_progress_handler(interrupt_on_deadline, 64)
     try:
+        if deadline is not None:
+            db.set_progress_handler(interrupt_on_deadline, 64)
         check_io_deadline(deadline)
         yield
     finally:
         # 租期层会记录 SQLite 错误并退役该连接，清理不能覆盖调用方的首因。
-        with suppress(sqlite3.Error):
-            db.set_progress_handler(None, 0)
+        if deadline is not None:
+            with suppress(sqlite3.Error):
+                db.set_progress_handler(None, 0)
         if adjusted:
             with suppress(sqlite3.Error):
-                db.execute(f"PRAGMA busy_timeout={native_ms:d}").close()
+                db.execute(f"PRAGMA busy_timeout={previous_ms:d}").close()
 
 
 @contextmanager
@@ -510,14 +517,15 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
             # 未持代次共享锁或没有侧车时的稳定快照仍走短连接，绝不缓存 immutable 探针。
             cache_generation = None
             if generation_guarded and not (generation is not None and generation[0]):
-                cache_generation = (identity, lock_identity, require_private_directory, native_timeout, stable_wal_snapshot)
+                cache_generation = (identity, lock_identity, require_private_directory, stable_wal_snapshot)
             with scoped_projection_read(path, open_guarded, generation=cache_generation) as db:
                 check_read_cancelled()
                 if opened_new and not connect_verified:
                     verify_read()
                 check_io_deadline(deadline)
                 with _deadline_progress_guard(
-                    db, deadline, native_timeout=native_timeout, interrupted_out=deadline_interrupted,
+                    db, deadline, native_timeout=native_timeout, reused=not opened_new,
+                    interrupted_out=deadline_interrupted,
                 ):
                     stage = "started"
                     try:
