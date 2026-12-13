@@ -809,7 +809,8 @@ def published_signal(storage: ConversationStorage, thread_id: str, key: str) -> 
         return None
     signal = _installed_signal(storage, frozen)
     if signal is None:
-        raise DataCorruptionError("published wake signal is missing")
+        raise DataCorruptionError("published wake signal is missing", record_family="conversation.wakes",
+                                  invariant="published_wake_missing", record_key=frozen.wake_signal_id)
     return signal
 
 

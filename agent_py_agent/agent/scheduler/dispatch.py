@@ -844,13 +844,15 @@ def enqueue_ready_runs(service, *, now=None, limit=32, cheap_checks=True):
         recover_pending()
     _retry_cancellations(service)
     service.repository.recover_interrupted_executions(now=current)
+    from ..conversation.task_resources import reconcile_direct_dispatches
+    reconcile_direct_dispatches(service, now=current, limit=limit)
     service.repository.reserve_due_runs(now=current, limit=limit, cheap_checks=True)
     service.repository.reserve_event_runs(now=current, limit=limit)
     return _dispatch_queued_runs(service, now=current, limit=limit)
 
 
 def _dispatch_queued_runs(service, *, now, limit, page=None):
-    from ..conversation.store_wake_publication import published_signal
+    from ..conversation.task_resources import WAKE_MISSING_CODE, dispatch_wake
     from ..conversation.wake_poison import WAKE_STATUS_FAILED_PERMANENTLY
     from .monitor_attention import WAKE_QUARANTINED_CODE
     from .policy import queue_expired
@@ -878,11 +880,13 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
             if not service.repository.event_run_is_current(run):
                 failure = "EVENT_SOURCE_RETIRED", "cancelled"
             else:
-                wake = published_signal(service.conversation_store.storage, run["thread_id"], wake_key)
+                wake, missing = dispatch_wake(service.conversation_store.storage, run, wake_key)
                 if wake is not None and (not is_scheduler_run_wake(wake)
                                          or wake.metadata["scheduler_job_id"] != run["job_id"]):
                     wake = None
-                if wake is not None and wake.status == WAKE_STATUS_FAILED_PERMANENTLY:
+                if missing:
+                    failure = WAKE_MISSING_CODE, "failed"
+                elif wake is not None and wake.status == WAKE_STATUS_FAILED_PERMANENTLY:
                     failure = WAKE_QUARANTINED_CODE, "unknown" if run.get("started_at") else "failed"
                 elif queue_expired(run, current):
                     failure = "SCHEDULER_QUEUE_EXPIRED", "skipped"
@@ -907,10 +911,11 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
         guard = {"expected_queued": run} if progress is not None else {}
         if failure is not None:
             code, status = failure
-            if code == WAKE_QUARANTINED_CODE:
+            lost_wake = code in (WAKE_QUARANTINED_CODE, WAKE_MISSING_CODE)
+            if lost_wake:
                 guard["expected_queued"] = run
             settled = service._fail_without_execution(run, code, now=current, status=status, **guard)
-            if code == WAKE_QUARANTINED_CODE and settled is not None:
+            if lost_wake and settled is not None:
                 if page is None:
                     _AttentionWake(run["job_id"]).publish(service)
                 else:

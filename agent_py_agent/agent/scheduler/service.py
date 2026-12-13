@@ -361,6 +361,8 @@ class SchedulerService:
                     raise ValueError("previously started scheduled task link is missing")
                 from .execution_policy import scheduled_run_actor
 
+                # 过期领取可能在等任务门时已被撤回；禁止迟到的首次绑定重建孤立链接。
+                self.repository.check_run_claim(claim.run_id, claim.claim_id)
                 link = tasks.bind({
                     "thread_id": str(claim.run["thread_id"]), "task_id": claim.run_id,
                     "goal": str(claim.run["prompt"]), "status": "active", "now": now,
@@ -547,8 +549,13 @@ class SchedulerService:
             return None
         options = {} if include_clock else {"include_clock": False}
         run = self.repository.get_active_run(selected, **options)
-        if run is None or str(run.get("status") or "") != "waiting":
+        if run is None:
             return None
+        if run.get("status") != "waiting":
+            from ..conversation.task_resources import dispatch_due, reconcile_dispatch
+
+            current = _current_timestamp(now)
+            return reconcile_dispatch(self, selected, now=current) if dispatch_due(run, current) else None
         try:
             link = self.conversation_store.tasks.load(selected)
         except Exception:  # noqa: BLE001 - unreadable task authority must keep the run active
@@ -574,7 +581,7 @@ class SchedulerService:
         if terminal_status == "done" and waiting_completion_pending(self, run, now=now):
             return None
         error_code = "" if terminal_status == "done" else f"SCHEDULED_TASK_{task_status.upper()}"
-        return self.finish(
+        settled = self.finish(
             SchedulerRunClaim(selected, "", run),
             status=terminal_status,
             response=str(run.get("response") or ""),
@@ -587,21 +594,29 @@ class SchedulerService:
             _writer=lambda result: self.repository.finish_waiting_run(selected, result, expected_waiting=run),
         )
 
-    # LLM: Gateway restart and missed lifecycle notifications converge by scanning only scheduler
-    # rows already typed as waiting, then applying the same exact-task reconciliation as live wakes.
-    # LLM: 可选投影只提供waiting行；每条运行仍按准确ID现读原任务并执行同一终态对账。
+        # 执行树可能先于取消链接终结；补齐最后一条边，仍由原 TaskLink + SQL 整树 CAS 决定是否可关。
+        if settled is not None and run.get("cancel_requested_at") and self.task_run_closeout is not None:
+            self.task_run_closeout(selected)
+        return settled
+
+    # LLM: 借用原有界 waiting 页挑出到期未开工/取消候选；现读原任务及续租时钟，不取投影为准。
     # 函数用途: 批量对账当前 owner 的等待定时执行，保证重启后最终状态仍会收口。
     def reconcile_waiting_runs(self, *, now: float | None = None, cheap_checks: bool = True, page=None, periodic=False) -> list[str]:
         if page is None:
             runs, _errors = self.repository.waiting_runs(cheap_checks=True)
             run_ids = (str(run.get("run_id") or "") for run in runs)
         else:
-            run_ids = self.repository.waiting_run_id_page(page)
+            from ..conversation.task_resources import dispatch_due
+
+            current = _current_timestamp(now)
+            run_ids = self.repository.waiting_run_id_page(page, include=lambda row: dispatch_due(row, current))
         settled: list[str] = []
         options = {} if page is None and not periodic else {"include_clock": False}
         for run_id in run_ids:
             if self.reconcile_waiting_run(run_id, now=now, **options) is not None:
                 settled.append(run_id)
+                if page is not None:
+                    page.attention_recheck_due = True
         return settled
 
     def release(self, claim: SchedulerRunClaim, *, now: float | None = None) -> bool:

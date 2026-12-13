@@ -5572,11 +5572,17 @@ def _claim_scheduler_wake(
         return _WakeClaimState(stop=True)
     if result.status != "claimed" or result.claim is None:
         return _WakeClaimState(stop=True)
-    heartbeat = scheduler.scheduler_service.heartbeat(
-        result.claim,
-        lease_seconds=scheduler.claim_ttl_seconds,
-    )
-    heartbeat.start()
+    try:
+        heartbeat = scheduler.scheduler_service.heartbeat(
+            result.claim,
+            lease_seconds=scheduler.claim_ttl_seconds,
+        )
+        heartbeat.start()
+    except Exception:
+        from .task_resources import heartbeat_start_failed
+
+        heartbeat_start_failed(scheduler.scheduler_service, result.claim, now=now)
+        raise
     return _WakeClaimState(claim=result.claim, heartbeat=heartbeat)
 
 
@@ -5747,6 +5753,10 @@ def _execute_wake_signal(
     if current_slice_restart_parked():
         return _WakeExecution()
     if claim is not None and report is None and scheduler.store.wakes.pending_one(signal.wake_signal_id) is None:
+        from .task_resources import reconcile_dispatch
+
+        # 会话领取后才发现任务已终结，来源已退役，没有下次同 wake 回调可替我们归还调度领取。
+        reconcile_dispatch(scheduler.scheduler_service, claim.run_id, now=now, holder=claim)
         return _WakeExecution(terminal=True)
     # LLM: 这一片被取消（用户停止打断了派活回合）时，它**不会**产生正常交付，但这条唤醒必须结案：
     #   否则信封一直留在 pending，调度器每轮重新认领、反复重跑这条已经取消的工作

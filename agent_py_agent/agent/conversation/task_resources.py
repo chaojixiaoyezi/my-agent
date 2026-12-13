@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import sqlite3
 import time
-from contextlib import closing
+from collections.abc import Mapping
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from functools import partial
 from itertools import islice
@@ -380,3 +381,181 @@ def round_claim_guard(agent, run, scope):
         raise PartialEvidence('claim_lane_changed')
     return locked_json_path(agent.conversation_store.storage.background_claim_path(scope or run['thread_id']),
                             blocking=False)
+
+
+# 定时执行领取的终结边：只消费原调度、TaskLink 和会话车道证据，不能按 task_run.created 猜尚未执行。
+WAKE_MISSING_CODE = "SCHEDULER_WAKE_MISSING"
+
+
+def dispatch_wake(storage, run, key):
+    """已发布收据与原运行精确匹配、但规范信封确实丢失；读失败和身份冲突仍上抛。"""
+    from ..runtime_errors import DataCorruptionError
+    from .store_wake_publication import published_signal
+
+    try:
+        return published_signal(storage, run["thread_id"], key), False
+    except DataCorruptionError as exc:
+        if (exc.record_family != "conversation.wakes" or exc.invariant != "published_wake_missing"
+                or not exc.record_key or exc.record_key != run.get("wake_signal_id")
+                or run.get("status") != "queued" or not _no_execution(run)):
+            raise
+        return None, True
+
+
+# 函数用途: 原拍只筛候选；写前还要复核续租时钟、会话车道、任务与整行版本。
+def dispatch_due(row, now):
+    if not isinstance(row, Mapping) or not row.get("claim_id") or not row.get("wake_signal_id"):
+        return False
+    expiry = row.get("claim_expires_at")
+    if type(expiry) not in (int, float) or not 0 < expiry <= now:
+        return False
+    if row.get("cancel_requested_at"):
+        return row.get("status") == "running" and row.get("cancel_initiated_by") != "system"
+    return _unstarted(row)
+
+
+def _unstarted(row):
+    # 首次开工必须先做 mark_run_running。续跑和冻结投递也能再次处于 claimed，不能按新工作处置。
+    return row.get("status") == "claimed" and _no_execution(row)
+
+
+def _no_execution(row):
+    return (not row.get("started_at") and not row.get("cancel_requested_at") and row.get("reexecutable") is not False
+            and not any(row.get(key) for key in ("target_start", "target_outcome", "pending_effects",
+                                                 "effect_receipts", "structured_result", "delivery_status")))
+
+
+def reconcile_direct_dispatches(service, *, now, limit):
+    """无切片的旧入口；只对已过期的领取做有界复核，正常拍复用原 waiting 页。"""
+    from ..scheduler.dispatch import _AttentionWake
+
+    rows = service.repository._store_snapshot(readonly=True)["runs"]
+    candidates = (key for key, row in rows.items() if dispatch_due(row, now))
+    for key in islice(candidates, max(0, limit)):
+        terminal = reconcile_dispatch(service, key, now=now)
+        if terminal is not None:
+            _AttentionWake(terminal["job_id"]).publish(service, now=now)
+
+
+def heartbeat_start_failed(service, claim, *, now):
+    """尚未把执行权交给会话。只交回首代原 wake 一次，已开工的续跑仍按原协议处理。"""
+    if claim.run["claim_epoch"] == 1 or not _unstarted(claim.run):
+        service.release(claim, now=now)
+        return
+    reconcile_dispatch(service, claim.run_id, now=now, holder=claim, heartbeat_failed=True)
+
+
+def _cancelled_lane_exited(store, run, scope, now):
+    """沿 ClaimStore 原接管判据确认过期车道已退出。未知宿主、钉住的前台和新任务均不推断。"""
+    from .store_claims import _safe_process_identity_is_live, running_claim_expiry
+
+    thread = run["thread_id"]
+    claim, error = store.claims.load_report(thread, claim_scope_id=scope)
+    if (error is not None or not claim or claim.get("status") != "running"
+            or claim.get("thread_id") != thread or claim.get("task_id") != run["run_id"]
+            or claim.get("claim_scope_id") != (scope or thread) or not claim.get("claim_id")
+            or claim.get("recover_same_task_only") or claim.get("gateway_execution_identity")
+            or not 0 < running_claim_expiry(claim) <= now):
+        return False
+    live = _safe_process_identity_is_live(claim.get("owner_process"))
+    return live is True and not store.claims._expired_running_claim_holder_live(claim, live)
+
+
+def _finish_for_link(run, link, *, now, heartbeat_failed, retired):
+    from ..scheduler.monitor_attention import CANCEL_UNCONFIRMED_CODE
+    from ..scheduler.repository import SchedulerRunFinish
+    from ..scheduler.service import scheduler_terminal_status_for_task
+
+    status = scheduler_terminal_status_for_task(link.status) if link else None
+    if run.get("cancel_requested_at"):
+        if status != "cancelled" or run.get("delivery_status") == "pending":
+            return None
+        if run.get("cancel_cleanup_confirmed") is not True or run.get("pending_effects"):
+            return SchedulerRunFinish(
+                status="unknown", error_code=CANCEL_UNCONFIRMED_CODE,
+                error_message="已停止本轮，但操作结果或资源退出仍未确认，不会自动重做。",
+                reexecutable=False, now=now,
+            )
+    if status is not None:
+        return SchedulerRunFinish(status=status, now=now, reexecutable=False,
+                                  error_code="" if status == "done" else f"SCHEDULED_TASK_{link.status.upper()}")
+    if link is not None and link.status != "active":
+        return None
+    if retired:
+        return SchedulerRunFinish(status="failed", failure_stage="dispatch", error_code="SCHEDULER_WAKE_RETIRED",
+                                  error_message="唤醒已结束，但本轮未开工。", reexecutable=False, now=now)
+    return SchedulerRunFinish(
+        status="failed", now=now, reexecutable=False, failure_stage="dispatch",
+        error_code="SCHEDULER_HEARTBEAT_START_FAILED" if heartbeat_failed else "SCHEDULER_START_TIMEOUT",
+        error_message=("重试后仍无法启动执行服务，本轮未开工。" if heartbeat_failed
+                       else "任务已被领取，但到期仍未开工，本轮已结束。"),
+    )
+
+
+# LLM: 到期不是死亡证明。只对同一尚未开工的领取撤权，或对已取消任务结清调度占位。
+#   原调度写锁内核整行（含心跳、开工和 epoch），与 mark_run_running 互斥；不改执行树与清理凭据。
+# 函数用途: 收回进程仍在、领取者已失联的孤立运行；同步失败/退役分支只处理调用者自己的领取。
+def reconcile_dispatch(service, run_id, *, now, holder=None, heartbeat_failed=False):
+    from ..scheduler.active_run_closeout import (
+        _task_claim_scope,
+        _task_execution_claim_live_or_unknown,
+    )
+    from ..scheduler.execution import close_unstarted_task
+    from ..scheduler.repository import (
+        SchedulerConflictError,
+        SchedulerNotFoundError,
+        _runner_liveness,
+    )
+    from .background_delivery import cached_owner_delivery
+    from .run_claim import detached_task_claim_scope_id
+
+    repo, store = service.repository, service.conversation_store
+    run = repo.get_active_run(run_id)
+    if run is None or run["run_id"] != run_id:
+        return None
+    if holder is None:
+        if not dispatch_due(run, now) or _runner_liveness(run) != "alive":
+            return None
+    elif (not _unstarted(run) or run["claim_id"] != holder.claim_id
+          or run["wake_signal_id"] != holder.run["wake_signal_id"]):
+        return None
+    wake = service.pending_run_wake(run)
+    if wake is None:
+        if store.wakes.pending_one(run["wake_signal_id"]) is not None:
+            return None  # 错绑不是丢失。
+    elif (cached_owner_delivery(wake) is not None or wake.metadata.get("required_user_action")
+          or (holder is not None and not heartbeat_failed)):
+        if heartbeat_failed:
+            service.release(holder, now=now)
+        return None
+    thread = run["thread_id"]
+    link, error = store.tasks.load_report(run_id)
+    if error is not None or (link is not None and (link.thread_id != thread or link.task_id != run_id)):
+        return None
+    result = _finish_for_link(run, link, now=now, heartbeat_failed=heartbeat_failed,
+                              retired=holder is not None and not heartbeat_failed)
+    if result is None:
+        return None
+    scopes = ("", detached_task_claim_scope_id(thread, run_id)) if link is None else (
+        _task_claim_scope(service, thread, run_id),
+    )
+    if None in scopes:
+        return None
+    try:
+        with ExitStack() as guards:
+            for scope in scopes:
+                guards.enter_context(round_claim_guard(service, run, scope))
+            guards.enter_context(store.tasks.transition_guard(run_id, blocking=False))
+            if store.tasks.load_report(run_id) != (link, None):
+                return None
+            if _task_execution_claim_live_or_unknown(service, run, task_missing=link is None):
+                if not (run.get("cancel_requested_at") and _cancelled_lane_exited(store, run, scopes[0], now)):
+                    return None
+            terminal = repo.finish_run(run_id, run["claim_id"], result, expected_claim=run)
+    except (BlockingIOError, SchedulerConflictError, SchedulerNotFoundError):
+        return None
+    if not run.get("started_at") and link is not None and link.status == "active":
+        close_unstarted_task(service, run, now=now)
+    if service.task_run_closeout is not None:
+        service.task_run_closeout(run_id)
+    return terminal

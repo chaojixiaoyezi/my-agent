@@ -1977,9 +1977,12 @@ class _SchedulerRunOperations:
             run, _error = self._parse_run(raw)
             if run is None or not _claim_matches(run, claim_id):
                 return False
+            # 本次领取已主动归还；用户停止不得退回业务队列，只等原清理与任务终态对账。
+            stopping = bool(run.get("cancel_requested_at") and run.get("cancel_initiated_by") != "system")
             store["runs"][run_id] = {
                 **run,
-                "status": "queued",
+                "status": "waiting" if stopping else "queued",
+                **({"waiting_since": current} if stopping else {}),
                 "claim_id": "",
                 "claimed_at": 0.0,
                 "claim_expires_at": 0.0,
@@ -1995,6 +1998,8 @@ class _SchedulerRunOperations:
         run_id: str,
         claim_id: str,
         result: SchedulerRunFinish,
+        *,
+        expected_claim: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
         terminal_status = result.status
         if terminal_status not in _TERMINAL_RUN_STATUSES:
@@ -2002,6 +2007,10 @@ class _SchedulerRunOperations:
         current = _now(result.now)
         with self._mutation_scope() as (store, admission):
             run = self._require_claim(store, run_id, claim_id)
+            if expected_claim is not None:
+                # 开工与续租不换 claim_id；旧快照不能终结已经开工、续租或已留终态回执的运行。
+                if run != expected_claim or self._history_terminal_runs(store, run_id=run_id):
+                    raise SchedulerConflictError("调度领取已变化，需重新核对开工与结清状态。")
             terminal = _terminal_run_payload(run, result, now=current)
             self._record_terminal_unlocked(store, run, terminal, now=current)
             self._write_store_unlocked(store, admission, history_records=[terminal])
@@ -2497,12 +2506,14 @@ class _SchedulerWaitingRunOperations:
                 return True
             return False
 
-    def waiting_run_id_page(self, page):
+    def waiting_run_id_page(self, page, *, include=None):
         if page.expired():
             return
         candidates = page.prepare_keys(
             lambda: self._tick_store_view()["runs"].items(),
-            lambda key, row: (key,) if isinstance(row, Mapping) and row.get("status") == "waiting" else (),
+            lambda key, row: (key,) if isinstance(row, Mapping) and (
+                row.get("status") == "waiting" or (include is not None and include(row))
+            ) else (),
         )
         if candidates is None:
             return
