@@ -2341,17 +2341,19 @@ class _SchedulerRunOperations:
                 job, _ = self._parse_job(store['jobs'].get(key))
                 if job is None:
                     continue
-                if status == 'no_route' and expected_versions is not None and job['version'] != expected_versions.get(key):
+                outcome = status[key] if isinstance(status, dict) else status
+                if ((outcome == 'no_route' or isinstance(status, dict)) and expected_versions is not None
+                        and job['version'] != expected_versions.get(key)):
                     continue
                 if expected_versions is None or job['version'] == expected_versions.get(key):
                     if member_routes is not None and key in member_routes:
                         checked_routes[key] = member_routes[key]
-                    elif status != 'deferred' and not (job.get('delivery') or {}).get('targets'):
+                    elif outcome != 'deferred' and not (job.get('delivery') or {}).get('targets'):
                         checked_routes[key] = (frozen['route'],)
-                result = status
+                result = outcome
                 if member_routes is not None and key in member_routes:
                     result = dict.fromkeys(member_routes[key])
-                    result[frozen['route']] = status
+                    result[frozen['route']] = outcome
                 updated = record_notice_results(job, dict.fromkeys(ids, result), now=now)
                 store['jobs'][key] = {**updated, 'version': int(job['version']) + 1}
                 update_attention_due(store, updated, now)

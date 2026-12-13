@@ -6,6 +6,7 @@ import time
 import uuid
 from collections.abc import Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 
 from .watchdog import (
     ESCALATION_COUNT,
@@ -730,14 +731,34 @@ def monitor_attention_facts(jobs) -> list[dict]:
     return facts
 
 
-def request_attention_flush(agent):
-    """本人发言仅唤起所在 owner 的调度扫描，不在会话车道上读账或发送。"""
+@dataclass(frozen=True)
+class RecipientRejection:
+    """仅把本次已核目的地的摘要落在原通知中，不保留平台正文。"""
+    destination: str
+    binding_probe: str
+    rejected_ns: int
+
+
+@dataclass(frozen=True)
+class OwnerActivity:
+    owner_id: str
+    occurred_ns: int
+
+
+def request_attention_flush(agent, *, channel='', actor_id='', conversation_id=''):
+    """只在本人新消息已写入后发布边沿；不在会话车道上读账或发送。"""
     progress = getattr(getattr(agent, 'scheduler_service', None), '_tick_progress', None)
-    if progress is not None:
-        progress.attention_request = object()
+    home = getattr(agent, 'home_paths', None)
+    if progress is None or not home:
+        return
+    if channel and channel == home.owner_provider and channel != 'local':
+        subject = conversation_id if home.owner_kind == 'group' else actor_id
+        if not subject or subject != home.owner_id.rsplit('/', 1)[-1]:
+            return
+    progress.attention_request = OwnerActivity(home.owner_id, time.time_ns())
 
 
-def retryable_notices(job):
+def retryable_notices(job, *, include_held=False):
     if not isinstance(job, Mapping) or job.get('status') == 'deleted':
         return ()
     attention = job.get('attention')
@@ -745,7 +766,7 @@ def retryable_notices(job):
     if not isinstance(notices, (list, tuple)):
         return ()
     return tuple(item for item in notices if isinstance(item, Mapping)
-                 and item.get('status') in ('pending', 'undelivered')
+                 and (item.get('status') in ('pending', 'undelivered') or include_held and item.get('status') == 'held')
                  and type(item.get('attempts', 0)) is int)
 
 
@@ -766,12 +787,14 @@ def pending_attention_notices(job, *, now=None):
 
 def notice_needs_rearm(item, *, force):
     # 未尝试过的预约提醒有独立的首次发送时间，提前唤起只适用于失败后的退避。
+    if item.get('status') == 'held':
+        return False
     if item.get('reminder') and not item.get('last_status') and not item.get('attempts'):
         return False
     return item.get('status') == 'undelivered' or bool(force and item.get('retry_at'))
 
 
-def rearm_notices(job, *, force, now=None):
+def rearm_notices(job, *, force, now=None, releases=None):
     """合并过期旧提醒，其余原地恢复，保留尝试次数、已发回执和冻结键。"""
     clock = time.time() if now is None else now
     attention = deepcopy(job['attention'])
@@ -781,12 +804,16 @@ def rearm_notices(job, *, force, now=None):
             merged += int(item.get('merged_count', 1))
             continue
         kept.append(item)
-        if not notice_needs_rearm(item, force=force):
+        released = (releases or {}).get(item['notice_id'], ())
+        if not released and not notice_needs_rearm(item, force=force):
             continue
-        for row in (item, *item.get('route_receipts', {}).values()):
-            if row.get('status', 'pending') in ('pending', 'undelivered'):
+        for key, row in (('', item), *item.get('route_receipts', {}).items()):
+            if row.get('status') == 'held' and (key in released or not key and released):
+                row.pop('rejection', None)
+                row.update(status='pending', retry_at=0)
+            elif row.get('status', 'pending') in ('pending', 'undelivered'):
                 row['status'] = 'pending'
-                if force:
+                if force or not key and released:
                     row['retry_at'] = 0
     if merged:
         attention['notices'] = _bounded_notices(job, kept, clock, merged=merged)
@@ -794,13 +821,20 @@ def rearm_notices(job, *, force, now=None):
 
 
 def route_notice_pending(item, route):
-    return (item.get('route_receipts', {}).get(route) or {}).get('status', 'pending') in ('pending', 'undelivered')
+    return item.get('status') != 'held' and (
+        item.get('route_receipts', {}).get(route) or {}).get('status', 'pending') in ('pending', 'undelivered')
 
 
 def _retry_state(row, status, now):
     attempts = min(NOTICE_ATTEMPTS_MAX_COUNT, int(row.get('attempts') or 0) + int(status != 'deferred'))
+    if isinstance(status, RecipientRejection):
+        # 已明确拒绝的宿主回执是终态；仅当重新核实后才会使用下一代键。
+        return {'status': 'held', 'attempts': attempts, 'last_status': 'recipient_rejected', 'retry_at': 0,
+                'rejection': {'destination': status.destination, 'binding_probe': status.binding_probe,
+                              'rejected_ns': status.rejected_ns}, 'delivery_epoch': uuid.uuid4().hex}
     delay = min(NOTICE_RETRY_CAP_SECONDS, NOTICE_RETRY_SECONDS * 2 ** max(0, attempts - 2))
-    return {'status': 'pending', 'attempts': attempts, 'last_status': status, 'retry_at': now + delay}
+    return {'status': 'pending', 'attempts': attempts, 'last_status': status, 'retry_at': now + delay,
+            **({'delivery_epoch': row['delivery_epoch']} if row.get('delivery_epoch') else {})}
 
 
 def route_notice_retry_at(item, route):
@@ -825,16 +859,22 @@ def _record_route_results(item, results, now):
     outstanding = [r for r in receipts.values() if r.get('status') != 'sent']
     if not outstanding:
         return None
-    return {**item, 'route_receipts': receipts, 'status': 'pending',
-            'attempts': min(r.get('attempts', 0) for r in outstanding),
-            'retry_at': min(r.get('retry_at', 0) for r in outstanding),
-            'last_status': next((r['last_status'] for r in outstanding if 'last_status' in r), 'pending')}
+    # 单个拒收地址既不能拖住其余地址，也不能把它们的退避压回零。
+    pending = [r for r in outstanding if r.get('status') != 'held']
+    return {**item, 'route_receipts': receipts, 'status': 'pending' if pending else 'held',
+            'attempts': min(r.get('attempts', 0) for r in pending or outstanding),
+            'retry_at': min((r.get('retry_at', 0) for r in pending), default=0),
+            'last_status': next((r['last_status'] for r in pending or outstanding if 'last_status' in r), 'pending')}
 
 
 def record_notice_results(job: dict, results: dict, *, now: float) -> dict:
     attention = deepcopy(job.get('attention')) if isinstance(job.get('attention'), dict) else {}
     kept, sent = [], []
     for item in attention.get('notices', []):
+        # 较早发出的唤醒可能比明确拒收更晚返回未知结果，不能凭旧回执重新排队。
+        if item.get('status') == 'held':
+            kept.append(item)
+            continue
         status = results.get(item.get('notice_id'))
         if isinstance(status, dict):
             updated = _record_route_results(item, status, now)

@@ -352,7 +352,9 @@ class ChannelMessageRuntime:
         from .goal_progress_fuse import reset_goal_progress_fuse
 
         reset_goal_progress_fuse(self.store, thread.thread_id)
-        request_attention_flush(self.runtime.agent)
+        request_attention_flush(self.runtime.agent, channel=request.get("channel"),
+                                actor_id=request.get("channel_user_id"),
+                                conversation_id=request.get("channel_conversation_id"))
         if request.get("run_background", True):
             self.runtime.run_once(
                 {
