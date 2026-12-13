@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace as NS
 
@@ -13,6 +14,7 @@ from agent_py_agent.agent import owner_wake_discovery as wake
 from agent_py_agent.agent.memory_store import curator
 from agent_py_agent.agent.memory_store.curator_lease import release_curator_lease
 from agent_py_agent.agent.memory_store.curator_state import MemoryCuratorStateStore
+from agent_py_agent.agent.owner_activity_index import OwnerActivityIndex
 from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry, discovery_record_scope
 from agent_py_agent.agent.settings.model_profiles import model_profiles_path
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
@@ -42,7 +44,7 @@ class _Lane:
         self.count = {owner: Counter() for owner in (MAIN, IM)}
         self.owners = {}
         clock = NS(time=lambda: self.start + self.clock, monotonic=lambda: 1000 + self.clock,
-                   perf_counter=time.perf_counter)
+                   perf_counter=time.perf_counter, time_ns=lambda: int((self.start + self.clock) * 1e9))
         patch.setattr(loops, "time", clock)
         patch.setattr(wake, "time", clock)
         patch.setattr(owner_scoped_pool, "time", clock)
@@ -82,6 +84,8 @@ class _Lane:
         if owner != MAIN:
             count["build"] += 1
         service = _service(data.home, _StaticStructuredBackend(data.output), data.store, timezone_name="UTC")
+        if getattr(self, "live_config", False):
+            service.config_provider = lambda: replace(service.config, model_profile=self.config.memory_curator_model_profile)
         run, collect, maintain = service.run_if_due, service._collect, service.run_maintenance_if_due
 
         def run_if_due():
@@ -178,3 +182,68 @@ def test_duplicate_page_before_worker_does_not_modify_registry_or_resurrect_stal
     assert registry.hard_snapshot() == [IM]
     assert registry.discard_idle(key, float("inf"))
     assert lane.page() == 1
+
+
+def test_live_config_reaches_indexed_discovery_cold_precheck_and_resident_lane(tmp_path, monkeypatch):
+    lane = _Lane(tmp_path, monkeypatch)
+    lane.live_config = True
+    lane.supervisor._base_agent = lane.agent(MAIN)
+    base = lane.supervisor._base_agent.memory_curator
+    binding = wake.bind_owner_activity_index(tmp_path / "owners", OwnerActivityIndex(tmp_path / "hints.sqlite3"),
+                                             sweep_seconds=0, freshness_seconds=10, shared_sweep=True,
+                                             curator_config_provider=base._effective_config)
+    monkeypatch.setattr(wake, "_FACT_MIN_CACHED_SECONDS", 0)
+    try:
+        lane.tick(0)
+        assert lane.count[IM]["build"] == 1
+        assert not lane.page()
+        # 只交换宿主当前配置，不改初始快照，也没有新任务或新消息。
+        lane.model = lane.config.memory_curator_model_profile = "synthetic"
+        assert lane.page() == 1
+        assert loops._cold_curator_precheck(lane.supervisor, IM) == ("due", True)
+        lane.tick(60)
+        for data in lane.owners.values():
+            assert data.state.load().processed_count == 1
+            assert not data.state.load().pending_reasons
+    finally:
+        binding.close()
+
+
+def test_denial_deadline_is_bounded_and_no_stale_snapshot_can_delay_new_input(tmp_path, monkeypatch):
+    lane = _Lane(tmp_path, monkeypatch)
+    for index, (start, delay) in enumerate([(0, 600), (600, 1800), (2400, 3600), (6000, 3600)]):
+        lane.tick(start)
+        assert lane.count[IM]["build"] == index + 1
+        for data in lane.owners.values():
+            state = data.state.load()
+            assert state.dispatch_retry["until"] == lane.start + start + delay
+            assert state.first_enable_after == lane.start - 60
+            assert not state.last_failure_code and not state.consecutive_failures
+            assert not state.active_lease and not state.per_thread_cursors
+        assert not lane.supervisor._curator_has_pending_reason(lane.supervisor._base_agent)
+        lane.clock = start + delay - 1
+        assert not lane.page()
+    store = lane.owners[IM].state
+    snapshot = store.load()
+    current = store.request("task_complete")
+    assert store.defer_dispatch(snapshot, revision=snapshot.dispatch_retry["revision"],
+                                config=lane.supervisor._base_agent.memory_curator.config, now=lane.start + 9600) is None
+    assert store.load() == current and lane.page() == 1
+
+
+def test_new_generation_after_failure_is_urgent_even_without_regular_quota(tmp_path, monkeypatch):
+    lane = _Lane(tmp_path, monkeypatch, model="down")
+    lane.tick(0)
+    assert not lane.page()
+    for data in lane.owners.values():
+        assert data.state.load().last_failure_code
+        data.state.request("task_complete")
+    lane.supervisor._curator_quota_available = lambda: False
+    lane.model = "synthetic"
+    assert lane.page() == 1
+    assert lane.supervisor._curator_has_pending_reason(lane.supervisor._base_agent)
+    lane.tick(60)
+    for data in lane.owners.values():
+        state = data.state.load()
+        assert not state.pending_reasons and not state.dispatch_retry and not state.last_failure_code
+        assert state.processed_count == 1 and state.pending_reason_generations["task_complete"] == 2
