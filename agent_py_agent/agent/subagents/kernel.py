@@ -25,7 +25,7 @@ from .models import (
     task_replacement_successor,
     task_status_in,
 )
-from .protocol import build_task_address, build_task_envelope
+from .protocol import index_tasks_for_lineage, indexed_task_envelope
 from .recovery_eligibility import user_stopped_resume_eligibility
 from .result_registered_artifacts import registry_records
 
@@ -130,7 +130,9 @@ class SubagentKernel:
             warnings.append("owner_history_diagnostic")
         if load_errors:
             warnings.extend(_load_error_warning(error) for error in load_errors)
-        rows = [_task_to_kernel_run(task, include_refs=query.include_refs, all_tasks=selected) for task in selected]
+        # 过滤以后才建索引，不能从完整历史把范围外的祖先带回地址。
+        by_id = index_tasks_for_lineage(selected) if query.include_refs else None
+        rows = [_task_to_kernel_run(task, by_id=by_id) for task in selected]
         root_id = _snapshot_root_id(selected, query)
         return SubagentKernelSnapshot(
             schema_version="subagent_kernel_snapshot.v1",
@@ -214,7 +216,6 @@ def _select_tasks(
     tasks: list[SubAgentTask],
     query: SubagentKernelQuery,
 ) -> tuple[list[SubAgentTask], list[str]]:
-    by_id = {task.id: task for task in tasks}
     warnings: list[str] = []
     if query.scope in {"own_subtree", "subtree"} and query.run_id:
         return _ordered_subtree(tasks, query.run_id), warnings
@@ -222,13 +223,15 @@ def _select_tasks(
         return _select_task_workspace(tasks, query)
     if query.scope == "conversation_thread":
         return _select_conversation_tasks(tasks, query.conversation_thread_id)
-    root_id = query.root_id or _root_for_run(by_id.get(query.run_id))
+    # 这里只需定位一个根，不再为整段未过滤的历史建第二份 id 表。
+    match = next((task for task in reversed(tasks) if task.id == query.run_id), None)
+    root_id = query.root_id or _root_for_run(match)
     if root_id:
         return [task for task in _stable_tasks(tasks) if task.id == root_id or task.root_id == root_id], warnings
-    if query.run_id and query.run_id not in by_id:
+    if query.run_id and match is None:
         warnings.append("run_not_found")
-    if query.run_id and query.run_id in by_id:
-        return [by_id[query.run_id]], warnings
+    if query.run_id and match is not None:
+        return [match], warnings
     return _stable_tasks(tasks), warnings
 
 
@@ -305,9 +308,10 @@ def _child_reasoning_level(task: SubAgentTask) -> str:
 def _task_to_kernel_run(
     task: SubAgentTask,
     *,
-    include_refs: bool,
-    all_tasks: list[SubAgentTask],
+    by_id: dict[str, SubAgentTask] | None,
 ) -> SubagentKernelRun:
+    include_refs = by_id is not None
+    envelope = indexed_task_envelope(task, by_id) if by_id is not None else None
     return SubagentKernelRun(
         task_id=task.id,
         run_id=task.id,
@@ -337,8 +341,8 @@ def _task_to_kernel_run(
         last_progress_summary=str(getattr(task, "last_progress_summary", "") or ""),
         latest_summary=task.latest_summary,
         child_ids=list(task.child_ids),
-        address=build_task_address(task, all_tasks=all_tasks).to_dict() if include_refs else {},
-        task_envelope=build_task_envelope(task, all_tasks=all_tasks).to_dict() if include_refs else {},
+        address=envelope.address.to_dict() if envelope is not None else {},
+        task_envelope=envelope.to_dict() if envelope is not None else {},
         workspace_refs={**model_workspace_refs(task), "final_report": task.agent_run_final_report_md} if include_refs else {},
         recovery_refs=_recovery_refs(task) if include_refs else {},
         tool_contract=_tool_contract(task) if include_refs else {},

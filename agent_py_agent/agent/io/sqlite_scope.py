@@ -671,7 +671,7 @@ def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sq
     def shared_connect() -> sqlite3.Connection:
         conn = checkout_parked_runtime_connection(key)
         if conn is not None:
-            if _parked_header_intact(path):
+            if _parked_header_intact(path, near=getattr(conn, "_header_fd_near", None)):
                 return conn
             suppress_close_checkpoint(conn)
             close_runtime_connection(conn)
@@ -692,7 +692,7 @@ def _shared_connector(path: Path, read_only: bool, tag, connect: Callable[[], sq
 #   POSIX 借已借出连接自己的库 FD 读（不能另开关库 FD，会释放同进程 SQLite 的记录锁），Windows 直接读。读不到头、
 #   文件不对都按不完好处理，调用方改走会重新探头的新开路径。
 # 函数用途: 判断一条刚借出的停放连接背后的库文件仍是 SQLite 格式。
-def _parked_header_intact(path: Path) -> bool:
+def _parked_header_intact(path: Path, *, near: int | None = None) -> bool:
     from .sqlite_probe import _opened_sqlite_header
 
     try:
@@ -705,7 +705,7 @@ def _parked_header_intact(path: Path) -> bool:
             with path.open('rb') as reader:
                 header = reader.read(16)
         else:
-            header = _opened_sqlite_header(path)
+            header = _opened_sqlite_header(path, near=near)
     except OSError:
         return False
     return header[:16] == b'SQLite format 3\0'

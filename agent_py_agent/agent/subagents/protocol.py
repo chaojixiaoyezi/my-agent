@@ -69,7 +69,16 @@ class TaskEnvelope:
         return payload
 
 
+def index_tasks_for_lineage(tasks: list[SubAgentTask]) -> dict[str, SubAgentTask]:
+    """只索引本次可见行，保持空 id 忽略、重复 id 取最后一行的协议。"""
+    return {key: item for item in tasks if (key := _task_text(item, "id"))}
+
+
 def build_task_address(task: SubAgentTask, *, all_tasks: list[SubAgentTask] | None = None) -> TaskAddress:
+    return _task_address(task, index_tasks_for_lineage(all_tasks or []))
+
+
+def _task_address(task: SubAgentTask, by_id: dict[str, SubAgentTask]) -> TaskAddress:
     run_id = _task_text(task, "id")
     return TaskAddress(
         schema_version="subagent_task_address.v1",
@@ -77,7 +86,7 @@ def build_task_address(task: SubAgentTask, *, all_tasks: list[SubAgentTask] | No
         root_id=_task_text(task, "root_id") or run_id,
         parent_id=_task_text(task, "parent_id"),
         depth=_task_int(task, "depth"),
-        lineage=_lineage_for_task(task, all_tasks or []),
+        lineage=_lineage_for_task(task, by_id),
         attempt_id=_task_text(task, "runner_active_attempt_id") or _attempt_from_task(task),
         workspace_ref=_workspace_ref(task),
         session_id=_task_text(task, "subagent_session_id"),
@@ -86,9 +95,13 @@ def build_task_address(task: SubAgentTask, *, all_tasks: list[SubAgentTask] | No
 
 
 def build_task_envelope(task: SubAgentTask, *, all_tasks: list[SubAgentTask] | None = None) -> TaskEnvelope:
+    return indexed_task_envelope(task, index_tasks_for_lineage(all_tasks or []))
+
+
+def indexed_task_envelope(task: SubAgentTask, by_id: dict[str, SubAgentTask]) -> TaskEnvelope:
     return TaskEnvelope(
         schema_version="subagent_task_envelope.v1",
-        address=build_task_address(task, all_tasks=all_tasks),
+        address=_task_address(task, by_id),
         goal=current_model_text(_task_text(task, "goal")),
         role=_task_text(task, "role"),
         display_name=_task_text(task, "agent_name"),
@@ -123,16 +136,16 @@ def _task_float(task: object, name: str) -> float:
         return 0.0
 
 
-def _lineage_for_task(task: SubAgentTask, all_tasks: list[SubAgentTask]) -> list[str]:
+def _lineage_for_task(task: SubAgentTask, by_id: dict[str, SubAgentTask]) -> list[str]:
     task_id = _task_text(task, "id")
-    by_id = {_task_text(item, "id"): item for item in all_tasks if _task_text(item, "id")}
     lineage = [task_id] if task_id else []
     current = task
     seen = {task_id}
-    while _task_text(current, "parent_id") and _task_text(current, "parent_id") in by_id and _task_text(current, "parent_id") not in seen:
-        parent_id = _task_text(current, "parent_id")
+    while parent_id := _task_text(current, "parent_id"):
+        if parent_id in seen or parent_id not in by_id:
+            break
         current = by_id[parent_id]
-        lineage.append(_task_text(current, "id"))
+        lineage.append(parent_id)
         seen.add(parent_id)
     lineage.reverse()
     return lineage
