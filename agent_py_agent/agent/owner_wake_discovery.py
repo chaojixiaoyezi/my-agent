@@ -164,16 +164,19 @@ _ACTIVITY_BINDINGS = {}
 _ACTIVITY_BINDING_LOCK = threading.Lock()
 
 
-def bind_owner_activity_index(owners_dir, index, *, sweep_seconds, freshness_seconds, note_owner=None, forget_owner=None, on_sweep_complete=None):
+def bind_owner_activity_index(owners_dir, index, *, sweep_seconds, freshness_seconds, note_owner=None, forget_owner=None,
+                              on_sweep_complete=None, shared_sweep=False):
     """只在组合根登记投影，不改变原发现器的调用签名或owner权限。"""
-    binding = _ActivityDiscovery(owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner, on_sweep_complete)
+    binding = _ActivityDiscovery(owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner,
+                                 on_sweep_complete, shared_sweep=shared_sweep)
     with _ACTIVITY_BINDING_LOCK:
         _ACTIVITY_BINDINGS[binding.key] = binding
     return binding
 
 
 class _ActivityDiscovery:
-    def __init__(self, owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner, on_sweep_complete=None):
+    def __init__(self, owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner,
+                 on_sweep_complete=None, *, shared_sweep=False):
         self.key = str(Path(owners_dir).resolve())
         self.index = index
         self.sweep_seconds = sweep_seconds
@@ -183,6 +186,10 @@ class _ActivityDiscovery:
         self.next_sweep_at = 0.0
         self.on_sweep_complete = on_sweep_complete
         self._sweep_failed = False
+        # 只有同一 Gateway 的两条播种车道共用游标。独立调用者仍各自按传入位置翻页。
+        self._shared_sweep = shared_sweep
+        self._sweep_cursor = None
+        self._priority_tail = []
         self._page_lock = threading.Lock()
         self._closed = threading.Event()
 
@@ -201,78 +208,123 @@ class _ActivityDiscovery:
             return self._page(owners_dir, limit=limit, after_cursor=after_cursor)
 
     def _page(self, owners_dir, *, limit, after_cursor):
-        from .owner_activity_index import next_hint_revision, owner_key
-        from .user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+        from .owner_activity_index import owner_key
 
+        # 同一登记表的两个消费者交替取下一片；晚到的旧续点不能重置本轮失败位或提前签完成。
+        started = time.monotonic()
+        if self._shared_sweep:
+            after_cursor = self._sweep_cursor
         now = time.time()
-        targets = {}
-        # 优先候选也有页上限，完整发现游标只由原磁盘页推进。
-        for key in self.index.priority_owners(now=now, facts_before=now - self.freshness_seconds, limit=limit):
-            identity = OwnerIdentity(*key)
-            home = resolve_owner_home(Path(owners_dir).parent, identity).home_dir
-            if home.is_dir() and not home.is_symlink() and key != ("local", "main", "main"):
-                targets[key] = OwnerHomeDiscoveryTarget(identity, home)
-            elif key != ("local", "main", "main"):
-                try:
-                    if self.forget_owner is not None:
-                        self.forget_owner(key)
-                finally:
-                    self.index.forget_owner(key)
-        cursor, scanned = None, len(targets)
-        completed_sweep = False
-        if after_cursor is not None or time.monotonic() >= self.next_sweep_at:
+        priorities = self._priority_tail or self.index.priority_owners(
+            now=now, facts_before=now - self.freshness_seconds, limit=limit,
+            **({"include_maintenance": False} if self._shared_sweep else {}),
+        )
+        page = None
+        if after_cursor is not None or started >= self.next_sweep_at:
             if after_cursor is None:
                 self._sweep_failed = False
             page = discover_owner_home_page(owners_dir, limit=limit, after_cursor=after_cursor)
-            self.index.rebuild(owner_key(target.identity) for target in page.targets)
-            for target in page.targets:
-                targets[owner_key(target.identity)] = target
-            scanned += page.scanned
-            cursor = page.next_cursor
-            if cursor is None:
-                completed_sweep = True
-                self.next_sweep_at = time.monotonic() + self.sweep_seconds
-        hard, soft = [], []
-        for key, target in targets.items():
+        disk = page.targets if page else ()
+        cursor = page.next_cursor if page else None
+        seen, hard, soft = set(), [], []
+        # 每轮至少一对：不让常驻到期提示饿死未索引尾部，也不让旧目录阻塞优先提示。
+        for offset in range(max(len(priorities), len(disk))):
+            if self._shared_sweep and offset and time.monotonic() - started >= STORAGE_LANE_SLICE_MS / 1000:
+                self._priority_tail = priorities[offset:]
+                if offset < len(disk):
+                    cursor = _identity_cursor(disk[offset - 1].identity)
+                break
             if self._closed.is_set():
-                return OwnerWakeDiscoveryPage((), after_cursor, scanned)
-            revision = next_hint_revision()
-            kind = "none"
-            try:
-                kind = _owner_fact_kind(target.home_dir)
-                # 原谓词为登记表容错会吞部分读取错误；idle投影不能把这些错误当False。
-                for relative in ("data/scheduler/store.json", "memory/curator/state.json"):
-                    path = target.home_dir / relative
-                    try:
-                        value = json.loads(path.read_text(encoding="utf-8"))
-                    except FileNotFoundError:
-                        continue
-                    if not isinstance(value, dict):
-                        raise ValueError("owner fact store must be an object")
-                if self._closed.is_set():
-                    return OwnerWakeDiscoveryPage((), after_cursor, scanned)
-                if self.note_owner is not None:
-                    self.note_owner(key, target.home_dir)
-                if kind == "unknown":
-                    self.index.note_facts(key, None, None, revision=revision)
-                else:
-                    self.index.note_facts(key, kind == "hard", kind == "soft", revision=revision)
-            except Exception:
-                self._sweep_failed = True
+                return OwnerWakeDiscoveryPage((), after_cursor, len(seen))
+            pair = []
+            if offset < len(priorities):
                 try:
-                    self.index.note_facts(key, None, None, revision=revision)
+                    hint = self._priority_target(owners_dir, priorities[offset])
+                except (OSError, ValueError, sqlite3.Error):
+                    # 单个提示失效不能把续页卡在同一个键；磁盘权威页仍须推进。
+                    self._sweep_failed = True
+                    _LOGGER.warning("owner priority hint unavailable; continuing disk discovery", exc_info=True)
+                else:
+                    if hint is not None:
+                        pair.append(hint)
+            if offset < len(disk):
+                pair.append(disk[offset])
+            for target in pair:
+                key = owner_key(target.identity)
+                if key in seen:
+                    continue
+                seen.add(key)
+                kind = self._probe(key, target)
+                if self._closed.is_set():
+                    return OwnerWakeDiscoveryPage((), after_cursor, len(seen))
+                if kind == "hard":
+                    hard.append(target.identity)
+                elif kind == "soft":
+                    soft.append(target.identity)
+        else:
+            self._priority_tail = []
+        if self._shared_sweep:
+            self._sweep_cursor = cursor
+        if page is not None and cursor is None:
+            self.next_sweep_at = time.monotonic() + self.sweep_seconds
+            if not self._closed.is_set() and self.on_sweep_complete is not None:
+                try:
+                    self.on_sweep_complete(not self._sweep_failed)
                 except Exception:
-                    pass  # 辅助索引故障不能抹掉已由原谓词证实的hard/soft事实。
-            if kind == "hard":
-                hard.append(target.identity)
-            elif kind == "soft":
-                soft.append(target.identity)
-        if completed_sweep and not self._closed.is_set() and self.on_sweep_complete is not None:
+                    pass  # 辅助恢复失败不能抹掉本页已证明的原hard/soft事实。
+        # 仅余提示时也让消费方下一拍续取；不能把提示续点当成新一轮磁盘发现。
+        if cursor is None and self._priority_tail:
+            cursor = ("", "", "")
+        return OwnerWakeDiscoveryPage((*hard, *soft), cursor, len(seen), tuple(hard), tuple(soft))
+
+    def _priority_target(self, owners_dir, key):
+        from .user_space.owner_resolver import OwnerIdentity, resolve_owner_home_location
+
+        if key == ("local", "main", "main"):
+            return None
+        identity = OwnerIdentity(*key)
+        home = resolve_owner_home_location(Path(owners_dir).parent, identity).owner_home_dir
+        if home.is_dir() and not home.is_symlink():
+            return OwnerHomeDiscoveryTarget(identity, home)
+        try:
+            if self.forget_owner is not None:
+                self.forget_owner(key)
+        finally:
+            self.index.forget_owner(key)
+        return None
+
+    def _probe(self, key, target):
+        # note_facts 已按身份 UPSERT；无需在整页判定前逐个开库写入空占位。
+        from .owner_activity_index import next_hint_revision
+
+        revision = next_hint_revision()
+        kind = "none"
+        try:
+            kind = _owner_fact_kind(target.home_dir)
+            # 原谓词为登记表容错会吞部分读取错误；idle投影不能把这些错误当False。
+            for relative in ("data/scheduler/store.json", "memory/curator/state.json"):
+                path = target.home_dir / relative
+                try:
+                    value = json.loads(path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    continue
+                if not isinstance(value, dict):
+                    raise ValueError("owner fact store must be an object")
+            if self._closed.is_set():
+                return "none"
+            if self.note_owner is not None:
+                self.note_owner(key, target.home_dir)
+            if kind == "unknown":
+                self.index.note_facts(key, None, None, revision=revision)
+            else:
+                self.index.note_facts(key, kind == "hard", kind == "soft", revision=revision)
+        except Exception:
+            self._sweep_failed = True
             try:
-                self.on_sweep_complete(not self._sweep_failed)
+                self.index.note_facts(key, None, None, revision=revision)
             except Exception:
-                pass  # 辅助恢复失败不能抹掉本页已证明的原hard/soft事实。
-        return OwnerWakeDiscoveryPage((*hard, *soft), cursor, scanned, tuple(hard), tuple(soft))
+                pass  # 辅助索引故障不能抹掉已由原谓词证实的hard/soft事实。
+        return kind
 
 
 @dataclass(frozen=True)

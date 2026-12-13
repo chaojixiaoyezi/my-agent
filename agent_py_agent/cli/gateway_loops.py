@@ -2463,7 +2463,8 @@ class _OwnerWakeHints:
             self._removers.append(self.due_index.add_gateway_due_consumer(self._due_changed, self._enqueue_later_due))
             self._removers.append(add_wake_listener(self._runtime_changed))
             self.discovery = bind_owner_activity_index(self.home.owners_dir, self.index,
-                sweep_seconds=self.rescan, freshness_seconds=self.backstop, note_owner=self.note_owner, forget_owner=self.forget_owner, on_sweep_complete=self._source_sweep_complete)
+                sweep_seconds=self.rescan, freshness_seconds=self.backstop, note_owner=self.note_owner, forget_owner=self.forget_owner,
+                on_sweep_complete=self._source_sweep_complete, shared_sweep=True)
             self.base._owner_wake_hints = self
         except Exception:
             for remove in self._removers:
@@ -4632,7 +4633,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         interval = min(self._wake_rescan_interval, hints.backstop) if hints is not None else self._wake_rescan_interval
         cursor = self._wake_discovery_cursor
         future = _owner_discovery_executor().submit(
-            discover_wake_pending_owner_page, owners_dir, limit=limit, after_cursor=cursor)
+            discover_wake_pending_owner_page, owners_dir, limit=min(limit, _OWNER_SYNC_SLICE_COUNT), after_cursor=cursor)
         self._owner_discovery_pending = (future, cursor, interval)
 
     def _apply_owner_discovery(self, future, cursor, interval) -> None:
@@ -7086,7 +7087,7 @@ class _GatewayOrphanReconciler:
             page = seed_registry_page_from_disk(
                 self._registry,
                 owners_dir,
-                limit=limit,
+                limit=min(limit, _OWNER_SYNC_SLICE_COUNT),
                 after_cursor=self._discovery_cursor,
             )
         self._discovery_cursor = page.next_cursor

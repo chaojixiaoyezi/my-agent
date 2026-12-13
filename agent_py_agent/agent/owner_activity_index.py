@@ -131,7 +131,7 @@ class OwnerActivityIndex:
             revisions = conn.execute("SELECT kind,revision FROM deadline_revisions WHERE provider=? AND owner_kind=? AND owner_id=?", key).fetchall()
         return {**dict(row), "deadline_revisions": {row["kind"]: row["revision"] for row in revisions}}
 
-    def priority_owners(self, *, now, facts_before, limit):
+    def priority_owners(self, *, now, facts_before, limit, include_maintenance=True):
         """到期项保留席位，读失败的 owner 到复核时刻后按最早尝试顺序重试。"""
         limit = max(1, int(limit))
         with closing(self._connect()) as conn:
@@ -152,7 +152,8 @@ class OwnerActivityIndex:
                     f"WHERE {_DEADLINE_READY_FACTS} AND {column}<=? ORDER BY {column} LIMIT ?",
                     (now, limit),
                 )))
-                for column in _DEADLINES.values()
+                # 保留维护自己的原有候选；仅维护到期不应让唤醒发现反复读取同一批冷 owner。
+                for kind, column in _DEADLINES.items() if include_maintenance or kind != "maintenance"
             ]
 
         candidates = {}
