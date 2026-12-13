@@ -2481,8 +2481,13 @@ def owner_needs_orphan_probe(home: Path, *, deadline: float) -> bool:
             with os.scandir(home / "agents") as entries:
                 if next(entries, None) is not None:
                     return True
-        if all(_file_signature(db) == ("missing",) for db in
-               (runtime_db_path(home), home / "data" / "runtime.db")):
+        for db in (runtime_db_path(home), home / "data" / "runtime.db"):
+            try:
+                db.lstat()
+                break
+            except FileNotFoundError:
+                continue
+        else:
             return False
         with _quiescent_probe_connection(home, deadline=deadline) as conn:
             return conn is None or has_orphan_obligations(conn)

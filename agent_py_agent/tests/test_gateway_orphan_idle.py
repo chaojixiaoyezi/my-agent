@@ -182,6 +182,23 @@ def test_unknown_and_activity_during_completion_do_not_disarm(tmp_path, monkeypa
     assert [at for at, key in f.calls if key == owner] == [0, 60, 120]
 
 
+def test_unreadable_startup_evidence_is_not_a_negative(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from agent_py_agent.agent.owner_wake_discovery import owner_needs_orphan_probe
+
+    assert not owner_needs_orphan_probe(tmp_path, deadline=1)
+    original = Path.lstat
+
+    def blocked(path):
+        if path == tmp_path / "runtime.db":
+            raise PermissionError("synthetic read failure")
+        return original(path)
+
+    monkeypatch.setattr(Path, "lstat", blocked)
+    assert owner_needs_orphan_probe(tmp_path, deadline=1)
+
+
 def test_committed_run_and_exit_publish_but_rollback_does_not(tmp_path, monkeypatch):
     import sqlite3
     from contextlib import closing
