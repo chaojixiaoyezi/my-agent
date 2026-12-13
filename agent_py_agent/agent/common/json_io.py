@@ -34,7 +34,13 @@ from .nofollow_fs import (
 )
 from .value_parsing import decode_json_document
 
-_CHMOD_CAN_NOFOLLOW = os.chmod in os.supports_follow_symlinks
+
+def _ensure_private_stage_mode(fd: int, path: Path) -> None:
+    # 创建模式还会经过 umask。只在属主位缺失时更正原 FD，避免重复改元数据。
+    if os.name == "nt":
+        os.chmod(path, 0o600)
+    elif stat.S_IMODE(os.fstat(fd).st_mode) != 0o600:
+        os.fchmod(fd, 0o600)
 
 
 # LLM: 错误格式化只在实际错误路径加载原实现，避免SDK正常预载拉入模型账本；签名、异常和返回值原样保留。
@@ -196,12 +202,15 @@ def write_text_file_atomic(path: Path, content: str) -> None:
     的 write_text 非原子,崩溃可留半截内容文件)。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    replaced = False
     with _locked_json_path(path):
         try:
             tmp.write_text(content, encoding="utf-8")
             _replace_with_retry(tmp, path)
+            replaced = True
         finally:
-            tmp.unlink(missing_ok=True)
+            if not replaced:
+                tmp.unlink(missing_ok=True)
 
 
 def write_text_file_atomic_unlocked(path: Path, content: str) -> None:
@@ -236,14 +245,17 @@ def write_json_file_atomic_unlocked(path: Path, payload: object, *, sort_keys: b
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    replaced = False
     try:
         tmp.write_text(
             json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=sort_keys) + "\n",
             encoding="utf-8",
         )
         _replace_with_retry(tmp, path)
+        replaced = True
     finally:
-        _unlink_tmp_file(tmp)
+        if not replaced:
+            _unlink_tmp_file(tmp)
 
 
 # LLM: JSONL 的记录边界只有一个：物理 LF。禁止用 str.splitlines()——它会在
@@ -350,11 +362,14 @@ def _jsonl_load_error(path: Path, exc: BaseException, context: str, *, line_no: 
 def _atomic_write_text_unlocked(path: Path, content: str) -> None:
     """temp+replace 原子写文本,不自取锁(调用方已持 _locked_json_path,锁不可重入)。"""
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    replaced = False
     try:
         tmp.write_text(content, encoding="utf-8")
         _replace_with_retry(tmp, path)
+        replaced = True
     finally:
-        _unlink_tmp_file(tmp)
+        if not replaced:
+            _unlink_tmp_file(tmp)
 
 
 # LLM: 默认确保直接父目录存在（缺失按 0700 逐级新建、已存在一律不动，见 nofollow_fs.ensure_private_dir）；
@@ -377,12 +392,13 @@ def write_private_text_file_atomic_unlocked(
     if ensure_parent_private:
         ensure_private_dir(path.parent)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    replaced = False
     try:
         data = (_encode_text(content, newline="", errors="surrogateescape") if preserve_bytes
                 else _encode_text(content))
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as handle:
-            os.chmod(tmp, 0o600)
+            _ensure_private_stage_mode(handle.fileno(), tmp)
             handle.write(data)
             handle.flush()
             if durable:
@@ -391,10 +407,12 @@ def write_private_text_file_atomic_unlocked(
             _replace_with_retry(tmp, path, keep_mode=False, replace_once=True)
         else:
             _replace_with_retry(tmp, path, keep_mode=False)
+        replaced = True
         if durable:
             _sync_parent_directory(path)
     finally:
-        _unlink_tmp_file(tmp)
+        if not replaced:
+            _unlink_tmp_file(tmp)
 
 
 # LLM: 只有目标已是单链接普通文件、权限已收紧到0600且字节与待写正文完全相同才算“未变”；链接、宽权限、
@@ -548,10 +566,11 @@ def write_private_json_file_atomic_no_newline_unlocked(
         ensure_private_dir(path.parent)
     check_io_deadline(deadline)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    replaced = False
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as handle:
-            os.chmod(tmp, 0o600)
+            _ensure_private_stage_mode(handle.fileno(), tmp)
             check_io_deadline(deadline)
             handle.write(_encode_text(content if deadline is not None
                                       else serialize_private_json_no_newline(payload, sort_keys=sort_keys)))
@@ -563,12 +582,14 @@ def write_private_json_file_atomic_no_newline_unlocked(
         if replace_once:
             options["replace_once"] = True
         _replace_with_retry(tmp, path, keep_mode=False, **options)
+        replaced = True
         if durable:
             _sync_parent_directory(path)
             if commit_barrier is not None:
                 commit_barrier(path)
     finally:
-        _unlink_tmp_file(tmp)
+        if not replaced:
+            _unlink_tmp_file(tmp)
 
 
 # LLM: JSON 对象格式（indent=2、可选 sort_keys、尾换行、父目录自动创建），权限走私有：
@@ -866,10 +887,7 @@ def _append_jsonl_capped_unlocked(
 def _stage_capped_file(path: Path, data: bytes) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     with os.fdopen(os.open(path, flags, 0o600), "wb") as handle:
-        if hasattr(os, "fchmod"):
-            os.fchmod(handle.fileno(), 0o600)
-        elif _CHMOD_CAN_NOFOLLOW:
-            os.chmod(path, 0o600, follow_symlinks=False)
+        _ensure_private_stage_mode(handle.fileno(), path)
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
