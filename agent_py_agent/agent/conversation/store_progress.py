@@ -20,6 +20,7 @@ from .models import (
 )
 from .store_io import now
 from .store_layout import ConversationStorage
+from .thread_ready_index import changing, selected_paths
 
 # 无进展退避封顶倍数:间隔最多拉长到 8×(streak≥3 封顶),够让卡死任务把资源让给活任务,
 # 又不至于把守望任务拖到没响应;有进展即归零复原,永不 disable。
@@ -111,6 +112,11 @@ def _read_progress_policy_entry(
     return payload is not None, payload, error
 
 
+def _policy_locator(payload):
+    policy = ProgressPolicy.from_dict(payload)
+    return policy.thread_id, policy.next_due_at if policy.enabled else None
+
+
 # LLM: 依赖仅为同源目录和线程校验；策略状态不能由模型文案或索引裁决。
 # 类用途: 保存进度策略、投影到期队列并执行原更新和归档操作。
 class ProgressStore:
@@ -149,7 +155,9 @@ class ProgressStore:
         return policy
 
     def _write_policy(self, policy: ProgressPolicy) -> None:
-        write_json_file_atomic(self.storage.policy_path(policy.policy_id), policy.to_dict())
+        path = self.storage.policy_path(policy.policy_id)
+        with changing(path):
+            write_json_file_atomic(path, policy.to_dict())
         from ..local_storage.owner_read_index import note_pending_projection_dirty
 
         note_pending_projection_dirty(self.storage.root, "schedule")
@@ -169,15 +177,21 @@ class ProgressStore:
     # LLM: 原目录/usable/read调用不变以保留全部metrics；仅有效索引负载复用对象，过滤/排序和坏账继续原口径。
     # 函数用途: 列出独立策略对象及逐条错误，跳过未变负载的重复建模。
     def list_report(
-        self, *, enabled_only: bool = False
+        self, *, enabled_only: bool = False, thread_id: str = "", due_before: float | None = None
     ) -> tuple[list[ProgressPolicy], list[dict[str, Any]]]:
         policies: list[ProgressPolicy] = []
         load_errors: list[dict[str, Any]] = []
         index = self.storage.indexes.get("progress_policies")
-        paths = index.ordered_paths(self.storage.policies_dir, "*.json")
-        use_index = self.storage.indexes.usable(
-            index, key="progress_policies", directory=self.storage.policies_dir, pattern="*.json"
-        )
+        if thread_id:
+            paths, use_index = selected_paths(
+                self.storage.indexes, index, self.storage.policies_dir, thread_id,
+                _read_progress_policy_entry, "policy_id", project=_policy_locator, due_before=due_before,
+            )
+        else:
+            paths = index.ordered_paths(self.storage.policies_dir, "*.json")
+            use_index = self.storage.indexes.usable(
+                index, key="progress_policies", directory=self.storage.policies_dir, pattern="*.json"
+            )
         for path in paths:
             _ok, payload, error = self.storage.indexes.read(
                 index,
@@ -190,7 +204,8 @@ class ProgressStore:
             if payload is not None:
                 # 负载与解析错误互斥,因此这里换成"建模阶段"的同口径错误,一个文件仍只贡献一条错误。
                 policy, error = _memo_progress_policy(self, path, payload, cacheable=_ok and use_index)
-            if policy is not None:
+            if (policy is not None and (not thread_id or policy.thread_id == thread_id)
+                    and (due_before is None or (policy.enabled and policy.next_due_at <= due_before))):
                 policies.append(policy)
             if error is not None:
                 load_errors.append(error)

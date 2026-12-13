@@ -137,6 +137,7 @@ class ScanIndex:
         self.dir_unreadable = 0
         self._entries: OrderedDict[str, _ScanIndexEntry] = OrderedDict()
         self._records = 0
+        self.thread_files = None
         self._order_names: frozenset[str] | None = None
         self._order_paths: list[Path] | None = None
         self._last_scan: tuple[
@@ -335,6 +336,7 @@ class ScanIndex:
             self._entries.clear()
             self._records = 0
             self._last_scan = None
+            self.thread_files = None
 
     # LLM: 统计是锁内的一致副本，只用于诊断，不能据此裁决唤醒或恢复。
     # 函数用途: 返回该索引的条目/记录占用、淘汰/清理/降级计数与命中统计,供诊断和测试断言。

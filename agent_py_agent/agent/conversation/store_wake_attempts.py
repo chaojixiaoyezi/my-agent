@@ -32,6 +32,7 @@ from .store_wake_publication import (
     remove_task_locator,
     signal_responsibility_guard,
 )
+from .thread_ready_index import changing
 from .wake_poison import (
     WAKE_ATTEMPT_ABANDONED,
     WAKE_ATTEMPT_GATEWAY_STOPPED,
@@ -274,7 +275,8 @@ class WakeAttemptStore:
             record = {**payload, "status": WAKE_STATUS_FAILED_PERMANENTLY, "handled_at": now,
                       "quarantine": _quarantine_facts(decision, ledger, now, provenance=provenance)}
             write_json_file_atomic_unlocked(target, record)
-            unlink_quietly(pending)
+            with changing(pending):
+                unlink_quietly(pending)
             if preserved:
                 _move_aside(attempts, Path(preserved))
             unlink_quietly(attempts)
@@ -441,7 +443,9 @@ class WakeAttemptStore:
                 return WakeReplayResult(False, WAKE_REPLAY_DOMAIN_TERMINAL, signal)
             archive = self._replay_archive_dir(wake_signal_id)
             register_task_locator(self.storage, signal)
-            write_json_file_atomic(self.storage.wake_signal_path(signal), restored)
+            target = self.storage.wake_signal_path(signal)
+            with changing(target):
+                write_json_file_atomic(target, restored)
             write_json_file_atomic(archive / f"{_archive_count(archive) + 1}.json",
                                    {**payload, "quarantine": {**facts, "replayed_at": now}})
             unlink_quietly(source)
@@ -453,7 +457,8 @@ class WakeAttemptStore:
     #   不写结案记录、不在坏内容上补字段；quarantined() 把留档列进 load_errors，replay 对它拒绝。
     # 函数用途: 把一条读不出的 pending 唤醒移出队列并留档；会移、删文件并更新观察回执。
     def _quarantine_unreadable(self, wake_signal_id: str, pending: Path, *, now: float) -> WakeQuarantineResult:
-        _move_aside(pending, self.storage.wake_quarantine_unreadable_path(wake_signal_id))
+        with changing(pending):
+            _move_aside(pending, self.storage.wake_quarantine_unreadable_path(wake_signal_id))
         unlink_quietly(self.storage.wake_attempt_path(wake_signal_id))
         if self._mark_observations_handled_for_wake is not None:
             self._mark_observations_handled_for_wake(wake_signal_id, now=now)

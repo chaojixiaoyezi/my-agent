@@ -48,6 +48,7 @@ from .store_wake_publication import (
     task_responsibility_guard,
     task_responsibility_report,
 )
+from .thread_ready_index import changing, selected_paths
 
 try:
     import fcntl
@@ -389,16 +390,18 @@ class WakeStore:
     def _publish_unkeyed(self, signal: WakeSignal, *, blocking: bool = True) -> WakeSignal:
         with signal_responsibility_guard(self.storage, signal, blocking=blocking):
             register_task_locator(self.storage, signal, blocking=blocking)
-            if not blocking:
-                from ..common.json_io import (
-                    locked_json_path,
-                    write_private_json_file_atomic_no_newline_unlocked,
-                )
+            path = self.storage.wake_signal_path(signal)
+            with changing(path):
+                if not blocking:
+                    from ..common.json_io import (
+                        locked_json_path,
+                        write_private_json_file_atomic_no_newline_unlocked,
+                    )
 
-                with locked_json_path(self.storage.wake_signal_path(signal), blocking=False):
-                    write_private_json_file_atomic_no_newline_unlocked(self.storage.wake_signal_path(signal), signal.to_dict())
-            else:
-                write_json_file_atomic(self.storage.wake_signal_path(signal), signal.to_dict())
+                    with locked_json_path(path, blocking=False):
+                        write_private_json_file_atomic_no_newline_unlocked(path, signal.to_dict())
+                else:
+                    write_json_file_atomic(path, signal.to_dict())
             from ..local_storage.owner_read_index import note_pending_projection_dirty
 
             note_pending_projection_dirty(self.storage.root, "schedule")
@@ -434,8 +437,8 @@ class WakeStore:
 
     # LLM: 保留调用方只取结果的原接口，严格错误处理须调用 pending_report。
     # 函数用途: 读取有界待处理信号，不消费队列。
-    def pending(self, *, limit: int = 100, include_normal: bool = True) -> list[WakeSignal]:
-        signals, _load_errors = self.pending_report(limit=limit, include_normal=include_normal)
+    def pending(self, *, limit: int = 100, include_normal: bool = True, thread_id: str = "") -> list[WakeSignal]:
+        signals, _load_errors = self.pending_report(limit=limit, include_normal=include_normal, thread_id=thread_id)
         return signals
 
     def planning_pending_cursor(self) -> WakePlanningCursor:
@@ -482,7 +485,8 @@ class WakeStore:
             cached = replace(signal, metadata=metadata)
             return cached.to_dict()
 
-        update_json_file_atomic(path, updater, require_existing=True)
+        with changing(path):
+            update_json_file_atomic(path, updater, require_existing=True)
         return cached
 
     # LLM: 仅宿主typed工具结果调用；原pending wake锁内核exact task/thread，首次义务不可覆盖，正文仍归owner_delivery。
@@ -513,18 +517,19 @@ class WakeStore:
             frozen = replace(signal, metadata=metadata)
             return frozen.to_dict()
 
-        update_json_file_atomic(path, updater, require_existing=True)
+        with changing(path):
+            update_json_file_atomic(path, updater, require_existing=True)
         return frozen
 
     # LLM: 紧急级别和创建时间排序、limit 及逐条错误必须保持原语义。
     # 函数用途: 合并所选队列的待处理信号与读取错误。
     def pending_report(
-        self, *, limit: int = 100, include_normal: bool = True
+        self, *, limit: int = 100, include_normal: bool = True, thread_id: str = ""
     ) -> tuple[list[WakeSignal], list[dict[str, Any]]]:
         signals: list[WakeSignal] = []
         load_errors: list[dict[str, Any]] = []
         for kind in _wake_kinds(include_normal):
-            kind_signals, kind_errors = self._pending_kind_report(kind)
+            kind_signals, kind_errors = self._pending_kind_report(kind, thread_id=thread_id)
             signals.extend(kind_signals)
             load_errors.extend(kind_errors)
         signals.sort(key=lambda item: (0 if item.urgency == "urgent" else 1, item.created_at))
@@ -550,8 +555,9 @@ class WakeStore:
             write_json_file_atomic(
                 self.storage.wake_handled_dir / f"{handled.wake_signal_id}.json", handled.to_dict()
             )
-            unlink_quietly(path)
-            _discard_orphan_lock(path)
+            with changing(path):
+                unlink_quietly(path)
+                _discard_orphan_lock(path)
             remove_task_locator(self.storage, handled)
         from ..local_storage.owner_read_index import note_pending_projection_dirty
 
@@ -575,25 +581,26 @@ class WakeStore:
 
     # LLM: 原索引调用/metrics和load_error硬门不变；对象memo仅省成功负载转换，异常仍沿原转换器。
     # 函数用途: 读取原队列pending信号和错误，热拍复用独立模型快照。
-    def _pending_kind_report(self, kind: str) -> tuple[list[WakeSignal], list[dict[str, Any]]]:
+    def _pending_kind_report(self, kind: str, *, thread_id: str = "") -> tuple[list[WakeSignal], list[dict[str, Any]]]:
         signals: list[WakeSignal] = []
         load_errors: list[dict[str, Any]] = []
         directory = self.storage.wake_queue_dir / kind
         index = self.storage.indexes.get(f"wake:{kind}")
-        paths = None
         # 旧锁只在本实例首次查询该目录时清扫；后续结案即时回收，热拍不重复扫描历史。
         with self._wake_obj_cache_lock:
-            if directory not in self._orphan_lock_swept_dirs:
-                paths = index.ordered_paths(directory, "*.json", on_entry=_discard_orphan_lock_entry)
-                self._orphan_lock_swept_dirs.add(directory)
-        if paths is None:
-            paths = index.ordered_paths(directory, "*.json")
-        use_index = self.storage.indexes.usable(
-            index,
-            key=f"wake:{kind}",
-            directory=directory,
-            pattern="*.json",
-        )
+            sweep = directory not in self._orphan_lock_swept_dirs
+            self._orphan_lock_swept_dirs.add(directory)
+        observer = _discard_orphan_lock_entry if sweep else None
+        if thread_id:
+            paths, use_index = selected_paths(
+                self.storage.indexes, index, directory, thread_id, _read_wake_signal_entry,
+                "wake_signal_id", on_entry=observer,
+            )
+        else:
+            paths = index.ordered_paths(directory, "*.json", on_entry=observer)
+            use_index = self.storage.indexes.usable(
+                index, key=f"wake:{kind}", directory=directory, pattern="*.json",
+            )
         for path in paths:
             _ok, payload, error = self.storage.indexes.read(
                 index,
@@ -610,7 +617,7 @@ class WakeStore:
             if signal_error is not None:
                 load_errors.append(signal_error)
                 continue
-            if signal is not None and signal.status == "pending":
+            if signal is not None and signal.status == "pending" and (not thread_id or signal.thread_id == thread_id):
                 signals.append(signal)
         return signals, load_errors
 
