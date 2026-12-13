@@ -67,6 +67,7 @@ class BackgroundLaneRetry:
     # 函数用途: 初始化单个 Gateway supervisor 的退避记录及并发保护。
     def __init__(self) -> None:
         self._failures: dict[tuple[str, str], _LaneFailure] = {}
+        self._owner_threads: dict[str, set[str]] = {}
         self._lock = threading.Lock()
 
     # LLM: 分类顺序固定：先判等模型配置（ModelNotConfiguredError 也命中环境级判定，必须先走这条），再判环境级故障或额度用完，
@@ -90,8 +91,9 @@ class BackgroundLaneRetry:
             if row.waiting_for_user_input:
                 row = replace(row, inbound_marker=wait_for_inbound_marker)
             if key not in self._failures and len(self._failures) >= 1024:
-                self._failures.pop(next(iter(self._failures)))
+                self._discard_locked(next(iter(self._failures)))
             self._failures[key] = row
+            self._owner_threads.setdefault(owner, set()).add(thread_id)
         if row.waiting_for_compact_change and (previous is None or not previous.waiting_for_compact_change):
             _log_lane_event('compact_capacity_wait', key, {
                 'reason_code': 'COMPACT_SAME_INPUT_RETRY_EXHAUSTED',
@@ -147,7 +149,7 @@ class BackgroundLaneRetry:
                 with self._lock:
                     if self._failures.get((owner, thread_id)) is not row:
                         return False
-                    self._failures.pop((owner, thread_id))
+                    self._discard_locked((owner, thread_id))
                 _log_lane_event('compact_capacity_resumed', (owner, thread_id), {'reason_code': 'COMPACT_INPUT_CHANGED'})
                 return True
             if row.waiting_for_compact_change:
@@ -164,7 +166,7 @@ class BackgroundLaneRetry:
                     return False
                 if current == row.inbound_marker:
                     return False
-                self._failures.pop((owner, thread_id))
+                self._discard_locked((owner, thread_id))
             return True
         if row.waiting_for_environment:
             return self._environment_ready((owner, thread_id), row, fingerprint)
@@ -188,7 +190,7 @@ class BackgroundLaneRetry:
                 return False
             changed = current is not None and row.fingerprint is not None and current != row.fingerprint
             if changed:
-                self._failures.pop(key)
+                self._discard_locked(key)
             if current is not None and row.fingerprint is None:
                 self._failures[key] = replace(row, fingerprint=current)
         if changed:
@@ -200,7 +202,7 @@ class BackgroundLaneRetry:
     # 函数用途: 后台工作片成功返回后去掉旧失败标记。
     def succeeded(self, owner: str, thread_id: str) -> None:
         with self._lock:
-            row = self._failures.pop((owner, thread_id), None)
+            row = self._discard_locked((owner, thread_id))
         if row is not None and row.waiting_for_environment:
             _log_lane_event("lane_environment_resumed", (owner, thread_id), {"reason": "probe_succeeded"})
         if row is not None and row.waiting_for_storage:
@@ -210,16 +212,19 @@ class BackgroundLaneRetry:
     # 函数用途: 给调度规划提供冷却条目数，不泄露错误或配置内容。
     def count(self, owner: str) -> int:
         with self._lock:
-            return sum(key[0] == owner for key in self._failures)
+            return len(self._owner_threads.get(owner, ()))
 
     # LLM: 只返回普通计时冷却且尚未到点的线程；等模型/环境/额度存储/新输入的条件型记录不算，仍按原规则每拍复查。
     # 函数用途: 告诉规划方哪些就绪线程还在普通失败冷却里，全部在冷却时可以走空闲退避而不是每秒重规划。
     def cooling(self, owner: str) -> frozenset[str]:
         now = time.monotonic()
         with self._lock:
-            return frozenset(key[1] for key, row in self._failures.items() if key[0] == owner and now < row.retry_at
-                             and not (row.waiting_for_model or row.waiting_for_environment
-                                      or row.waiting_for_storage or row.waiting_for_user_input))
+            return frozenset(
+                thread for thread in self._owner_threads.get(owner, ())
+                if now < (row := self._failures[owner, thread]).retry_at
+                and not (row.waiting_for_model or row.waiting_for_environment
+                         or row.waiting_for_storage or row.waiting_for_user_input)
+            )
 
     def cooling_deadline(self, owner: str, threads: frozenset[str]) -> float:
         """记录已被清除时立即复查，避免旧冷却延误新任务。"""
@@ -232,12 +237,30 @@ class BackgroundLaneRetry:
                 deadline = min(deadline, row.retry_at)
             return deadline
 
+    def _discard_locked(self, key):
+        row = self._failures.pop(key, None)
+        if row is not None:
+            owner, thread = key
+            self._owner_threads[owner].remove(thread)
+            if not self._owner_threads[owner]:
+                del self._owner_threads[owner]
+        return row
+
+    def _discard_owner_locked(self, owner):
+        for thread in self._owner_threads.pop(owner, ()):
+            del self._failures[owner, thread]
+
+    def discard_owner(self, owner):
+        with self._lock:
+            self._discard_owner_locked(owner)
+
     # LLM: 只丢弃已离开本 supervisor 的 owner 临时投影；不能改原事件和任务。
     # 函数用途: owner 缓存淘汰时一并回收退避记录。
     def retain_owners(self, owners: Iterable[str]) -> None:
         retained = set(owners)
         with self._lock:
-            self._failures = {key: row for key, row in self._failures.items() if key[0] in retained}
+            for owner in self._owner_threads.keys() - retained:
+                self._discard_owner_locked(owner)
 
 
 # LLM: 调用方持锁；只按异常类型和结构化状态码分类，顺序见 BackgroundLaneRetry.failed。额度用完（3a 2026-09-29 裁定）在这里

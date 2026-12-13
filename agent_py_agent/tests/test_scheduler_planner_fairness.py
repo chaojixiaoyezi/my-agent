@@ -5,6 +5,8 @@ import pytest
 
 from agent_py_agent.agent.conversation import runtime
 from agent_py_agent.agent.conversation.models import WakeSignal
+from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.test_conveyor_m19_segment_yield import _supervisor_with_ready_owners
 
 
@@ -14,15 +16,28 @@ def _signal(key):
                       metadata={"scheduler_run_id": key, "scheduler_job_id": "job"})
 
 
-def test_backoff_owners_do_not_spend_the_only_planning_slot(monkeypatch):
-    supervisor, _, events = _supervisor_with_ready_owners(monkeypatch, slots=1, owners=40)
-    supervisor._owner_plan_backoff_state = lambda key, *a, **kw: (key != "owner-39", 10., None, False)
+def test_backoff_owners_do_not_spend_the_only_planning_slot(tmp_path, monkeypatch):
+    supervisor, clock, events = _supervisor_with_ready_owners(monkeypatch, slots=1, owners=40)
+    del supervisor._owner_plan_backoff_state, supervisor._note_owner_plan
+    supervisor._base_agent.config.background_idle_owner_max_backoff_seconds = 10
+    supervisor._registry = ActiveOwnerRegistry(max_owners=40)
+
+    def sleep(key, scheduler):
+        signature = supervisor._owner_plan_backoff_state(key, scheduler, active=False)[2]
+        supervisor._note_owner_plan(key, signature, 10., clock[0])
+
+    for key, scheduler in {"base": supervisor._base_scheduler, **supervisor._owner_schedulers}.items():
+        config = NS(my_agent_owner_provider="local", my_agent_owner_kind="user", my_agent_owner_id=key)
+        scheduler.runtime.agent = NS(config=config)
+        scheduler.store = NS(wake_queue_dir=tmp_path / key)
+        sleep(key, scheduler)
+    supervisor._registry.record(OwnerIdentity.local_user("owner-39"))
     supervisor._submit_ready_thread_ticks()
     print("one slot, 39 backed off: first pass", events, supervisor._thread_submit_counts)
     assert events == [("plan", "owner-39"), ("submit", "owner-39")]
     assert supervisor._thread_submit_counts == (1, 1)
     supervisor._inflight.clear()
-    supervisor._owner_plan_backoff_state = lambda *a, **kw: (True, 10., None, False)
+    sleep("owner-39", supervisor._owner_schedulers["owner-39"])
     supervisor._submit_ready_thread_ticks()
     assert supervisor._thread_submit_counts == (0, 0)
     assert not supervisor._thread_plan_remaining
