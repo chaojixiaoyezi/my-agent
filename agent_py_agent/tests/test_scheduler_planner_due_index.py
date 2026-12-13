@@ -175,7 +175,6 @@ def test_idle_does_not_rebuild_membership_or_retention(planner, monkeypatch):
 
     for operation in ("__iter__", "items", "keys", "values"):
         monkeypatch.setattr(type(p.sup._owner_schedulers), operation, walked)
-    monkeypatch.setattr(p.sup._lane_retry, "retain_owners", walked)
     monkeypatch.setattr(p.sup, "_retain_owner_planner_scopes", walked)
     p.sup._submit_ready_thread_ticks()
     assert not p.visits

@@ -13,7 +13,7 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from ..agent.backends.errors import (
@@ -253,14 +253,6 @@ class BackgroundLaneRetry:
     def discard_owner(self, owner):
         with self._lock:
             self._discard_owner_locked(owner)
-
-    # LLM: 只丢弃已离开本 supervisor 的 owner 临时投影；不能改原事件和任务。
-    # 函数用途: owner 缓存淘汰时一并回收退避记录。
-    def retain_owners(self, owners: Iterable[str]) -> None:
-        retained = set(owners)
-        with self._lock:
-            for owner in self._owner_threads.keys() - retained:
-                self._discard_owner_locked(owner)
 
 
 # LLM: 调用方持锁；只按异常类型和结构化状态码分类，顺序见 BackgroundLaneRetry.failed。额度用完（3a 2026-09-29 裁定）在这里

@@ -47,14 +47,13 @@ def test_other_errors_keep_monotonic_cooldown(monkeypatch, error, delay):
     assert retries.ready("a", "t", model_ready=lambda: False)
 
 
-def test_owner_eviction_and_capacity_do_not_accumulate_stale_records():
+def test_retry_capacity_is_shared_across_owners():
     retries = gateway_lane_retry.BackgroundLaneRetry()
     for index in range(1100):
         retries.failed("a", str(index), ModelNotConfiguredError(), delay=30)
     assert retries.count("a") == 1024
     retries.failed("b", "t", RuntimeError(), delay=30)
-    retries.retain_owners(["b"])
-    assert retries.count("a") == 0
+    assert retries.count("a") == 1023
     assert retries.count("b") == 1
 
 
