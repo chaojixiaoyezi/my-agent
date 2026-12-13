@@ -238,10 +238,10 @@ class BackgroundLaneRetry:
         with self._lock:
             return bool(self._failures)
 
-    def discard_owner(self, owner: str) -> None:
+    def discard_owners(self, owners: set[str]) -> None:
         with self._lock:
             if self._failures:
-                self._failures = {key: row for key, row in self._failures.items() if key[0] != owner}
+                self._failures = {key: row for key, row in self._failures.items() if key[0] not in owners}
 
     def retain_owners(self, owners: Iterable[str]) -> None:
         retained = set(owners)

@@ -255,3 +255,70 @@ def test_cold_queue_has_two_slots_and_late_results_do_not_resurrect_discarded_ow
     sup._sync_owner_schedulers()
     assert not sup._owner_warmups
     assert set(sup._owner_schedulers) == {id(pool.peek(o)) for o in owners[1:]}
+
+
+def test_hot_arrival_order_survives_validation_backlog_and_next_cold_is_not_delayed(case, monkeypatch):
+    sup, pool, _ = case
+    owners = [_user(n) for n in range(37)]
+    agents = [pool.get(owner) for owner in owners]
+    for owner in owners:
+        sup._registry.record(owner)
+    sup._sync_owner_schedulers()
+    expected = [id(agent) for agent in agents]
+    assert list(sup._owner_schedulers) == expected
+    assert list(sup._scheduler_order) == ["base", *expected]
+    submitted = []
+
+    def submit(_warm, target, owner, _managed):
+        submitted.append(owner)
+        agent = target.get(owner)
+        return SimpleNamespace(cancelled=lambda: False, exception=lambda: None, result=lambda: agent)
+
+    monkeypatch.setattr(sup, "_get_owner_warmup_executor", lambda: SimpleNamespace(submit=submit))
+    monkeypatch.setattr(sup, "_settle_owner_warmups", lambda warmups: warmups.clear())
+    cold = _user(100)
+    sup._registry.record(cold)
+    sup._sync_owner_schedulers()
+    assert submitted == [cold]
+    assert list(sup._scheduler_order) == ["base", *expected, id(pool.peek(cold))]
+
+
+def test_mid_sync_pool_replacement_drops_old_member_before_planning(case, monkeypatch):
+    sup, pool, _ = case
+    first, second = _user(1), _user(2)
+    old = pool.get(first)
+    sup._registry.record(first)
+    sup._sync_owner_schedulers()
+    pool.get(second)
+    sup._registry.record(second)
+    new = []
+    build = sup._new_owner_scheduler
+
+    def replace(agent):
+        if not new:
+            new.append(pool.get(first, force_reload=True))
+        return build(agent)
+
+    monkeypatch.setattr(sup, "_new_owner_scheduler", replace)
+    sup._sync_owner_schedulers()
+    assert id(old) not in sup._owner_schedulers and id(old) not in sup._scheduler_order
+    sup._sync_owner_schedulers()
+    assert id(new[0]) in sup._owner_schedulers and len(sup._owner_schedulers) == 2
+
+
+def test_retirement_that_already_popped_scheduler_releases_planning_state(case):
+    sup, pool, _ = case
+    owner = _user(1)
+    agent = pool.get(owner)
+    sup._registry.record(owner)
+    sup.tick()
+    assert sup._registry.discard_idle(_key(owner), float("inf"))
+    scheduler = sup._owner_schedulers.pop(id(agent))
+    sup._learning_repair_pending[id(scheduler)] = scheduler
+    sup._scheduler_history_pending[id(scheduler)] = scheduler
+    closed = []
+    scheduler.close_gateway_ready_planning = lambda: closed.append(1)
+    sup.tick()
+    assert not sup._learning_repair_pending and not sup._scheduler_history_pending
+    assert id(agent) not in sup._owner_planner_sqlite_scopes
+    assert closed == [1] and list(sup._scheduler_order) == ["base"]

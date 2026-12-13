@@ -4056,9 +4056,9 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     deadline=plan_deadline,
                 )[:available]
                 if order is not None:
-                    until = min(self._owner_next_check_at.get(owner_key, 0.0),
+                    until = min(getattr(self, "_owner_next_check_at", {}).get(owner_key, 0.0),
                                 getattr(self, "_owner_signature_probes", {}).get(owner_key, 0.0))
-                    if until <= planned_mono or self._owner_plan_signatures.get(owner_key) is None or pending:
+                    if until <= planned_mono or getattr(self, "_owner_plan_signatures", {}).get(owner_key) is None or pending:
                         checked, earliest = 0, math.inf
                     else:
                         checked, earliest = min(owner_count, checked + 1), min(earliest, until)
@@ -4711,7 +4711,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         changes = getattr(registry, "scheduler_changes", None)
         warmups = self.__dict__.setdefault("_owner_warmups", {})
         if changes is not None:
-            if not registry.has_members() and not self._owner_schedulers and not warmups and not self._owner_pool:
+            if (not registry.has_members() and not self._owner_schedulers and not warmups
+                    and getattr(self, "_owner_pool", None) is None):
                 return
         elif not registry.snapshot() and not self._owner_schedulers and not warmups:
             return
@@ -4726,18 +4727,10 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             audit = now >= getattr(self, "_scheduler_audit_at", 0.0)
             if audit:
                 self._scheduler_audit_at = now + 2.0
-            exits = {}
-            for target in (pool, managed):
-                take = getattr(target, "scheduler_exits", None)
-                if take is not None:
-                    exits.update(take())
-            registry.retry_scheduler_checks(exits, first=True)
+            self.__dict__.setdefault("_retiring_schedulers", set())
+            exits = self._take_pool_exits(pool, managed)
             arrivals, gone, checks = changes(_OWNER_SYNC_SLICE_COUNT, audit=audit)
-            retired = self.__dict__.setdefault("_retiring_schedulers", set())
-            retired.update(exits.values())
-            retired.update(gone.values())
-            for identity in tuple(retired):
-                self._drop_owner_scheduler(identity)
+            self._retire_scheduler_batch(self._retiring_schedulers | exits.keys() | gone.keys())
         else:
             # 仅提供快照的旧登记适配器没有增量接口，保留原公平轮转与池快照合同。
             owners = registry.hard_snapshot()
@@ -4747,19 +4740,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             checks = {key: rows[key] for key in islice(order, _OWNER_SYNC_SLICE_COUNT)}
             arrivals = {}
 
-        # 驻留硬实例和冷预热分开：新登记只需查自己的现有实例；不扫描池，不批量构建。
-        # 受管归属/代次必须走下方原复核路径，不以普通池的旧代替代它。
-        for key, owner in arrivals.items():
-            if key in checks or key[:2] == ("local", "user"):
-                continue
-            try:
-                resident = getattr(pool, "resident_scheduler_agent", None)
-                agent = resident(key) if resident is not None else pool.peek(owner)
-                if agent is not None:
-                    self._attach_owner_scheduler(key, owner, pool, agent)
-            except Exception as exc:
-                _print_gateway_loop_error("gateway_background_main.owner_build", str(owner.owner_id), exc)
-
+        inspected = set()
         missed = set()
         builds = 0
         deadline = time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS
@@ -4768,6 +4749,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 if changes is not None:
                     registry.retry_scheduler_checks(reversed(tuple(checks)[index:]), first=True)
                 break
+            inspected.add(key)
             if changes is None:
                 order.rotate(-1)
             try:
@@ -4789,8 +4771,6 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                         continue
                     if peeked is not None:
                         missed.add(id(peeked))
-                        if changes is not None:
-                            self._drop_owner_scheduler(id(peeked))
                 if key in warmups:
                     continue
                 if (builds >= _COLD_OWNER_BUILDS_PER_TICK_COUNT
@@ -4803,10 +4783,24 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             except BackgroundCommitRefused:
                 if changes is not None:
                     registry.retry_scheduler_checks(tuple(checks)[index:])
+                    self._finish_scheduler_changes(pool, managed, missed)
                 return
             except Exception as exc:
                 if changes is not None:
                     registry.retry_scheduler_checks((key,))
+                _print_gateway_loop_error("gateway_background_main.owner_build", str(owner.owner_id), exc)
+
+        # 驻留硬实例和冷预热分开：新登记只需查自己的现有实例；不扫描池，不批量构建。
+        # 受管归属/代次必须走下方原复核路径，不以普通池的旧代替代它。
+        for key, owner in arrivals.items():
+            if key in inspected or key[:2] == ("local", "user"):
+                continue
+            try:
+                resident = getattr(pool, "resident_scheduler_agent", None)
+                agent = resident(key) if resident is not None else pool.peek(owner)
+                if agent is not None:
+                    self._attach_owner_scheduler(key, owner, pool, agent)
+            except Exception as exc:
                 _print_gateway_loop_error("gateway_background_main.owner_build", str(owner.owner_id), exc)
 
         if warmups:
@@ -4833,14 +4827,30 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                         registry.retry_scheduler_checks((key,))
                         _print_gateway_loop_error("gateway_background_main.owner_build", str(owner.owner_id), exc)
 
-        if changes is None:
+        if changes is not None:
+            self._finish_scheduler_changes(pool, managed, missed)
+        else:
             active = {id(agent): agent for target in (pool, managed) if target is not None
                       for agent in target.hard_agents() if id(agent) not in missed}
-            for identity in list(self._owner_schedulers):
-                if identity not in active:
-                    self._drop_owner_scheduler(identity)
+            self._retire_scheduler_batch(self._owner_schedulers.keys() - active.keys())
             for identity, agent in active.items():
                 self._install_owner_scheduler(identity, agent)
+
+    def _take_pool_exits(self, pool, managed):
+        exits = {}
+        for target in (pool, managed):
+            take = getattr(target, "scheduler_exits", None)
+            if take is not None:
+                exits.update(take())
+        if exits:
+            self._registry.retry_scheduler_checks(exits.values(), first=True)
+        return exits
+
+    def _finish_scheduler_changes(self, pool, managed, missed):
+        # 本拍预热/换代也可能逐出另一实例；在进入规划前再交换一次，不再做新构建。
+        exits = self._take_pool_exits(pool, managed)
+        gone = self._registry.scheduler_exits()
+        self._retire_scheduler_batch(missed | exits.keys() | gone.keys())
 
     def _attach_owner_scheduler(self, key, owner, target, agent):
         # 订阅与退出在各自原锁下交换，不叠锁；发布前必须仍为同一登记及池实例。
@@ -4854,7 +4864,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         if self._install_owner_scheduler(identity, agent):
             if identity not in self._scheduler_order:
                 self._idle_rotation = (None, 0, math.inf)
-                self._scheduler_order[identity] = None
+                # 保留到退场通知：异步空闲摘除可能先从 _owner_schedulers 移走它。
+                self._scheduler_order[identity] = self._owner_schedulers[identity]
         else:
             self._registry.retry_scheduler_checks((key,))
 
@@ -4871,23 +4882,42 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 return False
         return True
 
-    def _drop_owner_scheduler(self, identity):
-        # 退场后只等原在途线程，不能再规划新车道。主拍收割后重试，即使此后没有登记变化。
-        retiring = getattr(self, "_retiring_schedulers", None)
-        if retiring is not None:
-            self._scheduler_order.pop(identity, None)
-            self._idle_rotation = (None, 0, math.inf)
-        if self._active_threads_for_owner(identity):
-            if retiring is not None:
-                retiring.add(identity)
+    def _retire_scheduler_batch(self, identities):
+        if not identities:
             return
-        if retiring is not None:
-            retiring.discard(identity)
-        scheduler = self._owner_schedulers.pop(identity, None)
+        # 正常车道由提交/收割同步维护计数；旧适配器最多只遍历一遍在途车道，不做笛卡尔积。
+        busy = getattr(self, "_retire_lane_counts", None)
+        if busy is None:
+            busy = {lane[0] for lane in self._inflight if isinstance(lane, tuple) and len(lane) == 2}
+        retiring = getattr(self, "_retiring_schedulers", None)
+        released = set()
+        first_error = None
+        for identity in identities:
+            previous = None
+            if retiring is not None:
+                previous = self._scheduler_order.pop(identity, None)
+                self._idle_rotation = (None, 0, math.inf)
+            if identity in busy:
+                if retiring is not None:
+                    retiring.add(identity)
+                continue
+            if retiring is not None:
+                retiring.discard(identity)
+            released.add(str(identity))
+            scheduler = self._owner_schedulers.pop(identity, previous)
+            try:
+                self._close_owner_scheduler(identity, scheduler)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if released and hasattr(self, "_lane_retry"):
+            self._lane_retry.discard_owners(released)
+        if first_error is not None:
+            raise first_error
+
+    def _close_owner_scheduler(self, identity, scheduler):
         for name in ("_owner_idle_streaks", "_owner_next_check_at", "_owner_plan_signatures", "_owner_signature_probes"):
             getattr(self, name, {}).pop(identity, None)
-        if hasattr(self, "_lane_retry"):
-            self._lane_retry.discard_owner(str(identity))
         try:
             if scheduler is not None:
                 for name in ("_learning_repair_pending", "_scheduler_history_pending", "_scheduler_history_results"):

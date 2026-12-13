@@ -240,7 +240,7 @@ class ManagedOwnerPool:
             entry = self._by_agent.get(id(agent))
             if entry is None or entry.retired or entry.agent is not agent or entry.key[0] != key[2]:
                 return False
-            self._scheduler_exits.watch[key] = id(agent)
+            self._scheduler_exits.subscribe(key, agent)
             return True
 
     def scheduler_exits(self):

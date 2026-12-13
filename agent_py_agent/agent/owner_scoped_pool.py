@@ -21,6 +21,7 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -313,10 +314,15 @@ class SchedulerExits:
         self.watch = {}
         self.gone = {}
 
+    def subscribe(self, key, agent):
+        identity = id(agent)
+        self.watch[key] = identity
+        self.gone.pop(identity, None)
+
     def detach(self, key):
         identity = self.watch.pop(key, None)
         if identity is not None:
-            self.gone[key] = identity
+            self.gone[identity] = key
 
     def take(self):
         gone, self.gone = self.gone, {}
@@ -802,7 +808,7 @@ class OwnerScopedAgentPool:
         with self._lock:
             if self._hard_agents.get(key) is not agent:
                 return False
-            self._scheduler_exits.watch[key] = id(agent)
+            self._scheduler_exits.subscribe(key, agent)
             return True
 
     def scheduler_exits(self):
@@ -972,8 +978,12 @@ class ActiveOwnerRegistry:
         with self._lock:
             if self._hard.get(key) is not owner:
                 return False
-            self._scheduler_exits.watch[key] = id(agent)
+            self._scheduler_exits.subscribe(key, agent)
             return True
+
+    def scheduler_exits(self):
+        with self._lock:
+            return self._scheduler_exits.take()
 
     def activity_revision(self):
         with self._lock:
@@ -1005,7 +1015,10 @@ class ActiveOwnerRegistry:
                     key = next(iter(self._audit))
                     self._audit.move_to_end(key)
                     self._checks.setdefault(key, None)
+            # 先给本拍新增留一个复核位置，其余继续 FIFO，安全轮转积压不能挡住新到期。
             checks = {}
+            for key in islice(arrivals, min(1, limit)):
+                self._checks.move_to_end(key, last=False)
             for _ in range(min(limit, len(self._checks))):
                 key, _ = self._checks.popitem(last=False)
                 checks[key] = self._hard[key]
@@ -1017,12 +1030,12 @@ class ActiveOwnerRegistry:
             return [*self._hard.values(), *self._soft.values()]
 
     def hard_snapshot(self) -> list[Any]:
-        """仅在表硬 owner 快照(供 _sync_owner_schedulers 按类别建池,硬优先)。"""
+        """仅在表硬 owner 快照，供低频策展与孤儿对账读取。"""
         with self._lock:
             return list(self._hard.values())
 
     def soft_snapshot(self) -> list[Any]:
-        """仅在表软 owner 快照(供 _sync_owner_schedulers 按类别建池,软靠后)。"""
+        """仅在表软 owner 快照，供低频策展读取。"""
         with self._lock:
             return list(self._soft.values())
 
