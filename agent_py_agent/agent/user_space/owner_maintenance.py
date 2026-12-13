@@ -348,9 +348,9 @@ def advance_scheduler_history_slice(
     try:
         before = checkpoint = index.checkpoint(deadline=deadline)
         if before.needs_catch_up(STORAGE_LANE_SLICE_BYTES):
-            if before.generation == 0:
-                index._install(deadline=deadline)
-            result = index.maintain(max_bytes=STORAGE_LANE_SLICE_BYTES, deadline=deadline, io_deadline=deadline)
+            result = index.maintain(
+                max_bytes=STORAGE_LANE_SLICE_BYTES, deadline=deadline, io_deadline=deadline, checkpoint=before,
+            )
             if result["rounds"]:
                 checkpoint = SchedulerHistoryCheckpoint(
                     complete=result["complete"], cursor=result["cursor"], size=result["size"],

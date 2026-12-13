@@ -136,7 +136,8 @@ def test_budgeted_session_count_reports_unknown_not_zero(owner, monkeypatch):
 
 
 @pytest.mark.parametrize("broken", [False, True])
-def test_deferred_session_inventory_requires_fresh_exact_proof(tmp_path, monkeypatch, broken):
+@pytest.mark.parametrize("launch", ["default", "ready", "aborted"])
+def test_deferred_session_inventory_requires_fresh_exact_proof(tmp_path, monkeypatch, broken, launch):
     from agent_py_agent.agent.gateway_parts import standalone_stop_writer as writer
     from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
     from agent_py_agent.tests.test_gateway_standalone_migration import stopped_home
@@ -166,17 +167,27 @@ def test_deferred_session_inventory_requires_fresh_exact_proof(tmp_path, monkeyp
         observed.append(threading.current_thread())
         return writer.recheck_stop_inventory(case.paths, case.config, home)
 
+    options = {} if launch == "default" else {"defer_until_ready": True}
     with standalone_lifecycle_guard(case.paths.root) as held, io.gateway_lock_retirement_scope(
-        case.paths, held, recheck_inventory=verify,
+        case.paths, held, recheck_inventory=verify, **options,
     ) as drained:
         assert not drained
-        end = time.monotonic() + 5
-        while not observed and time.monotonic() < end:
-            time.sleep(.01)
-        assert observed
-        observed[0].join(10)
-        assert not observed[0].is_alive()
-        assert io.gateway_lock_writers_drained(case.paths) is not broken
+        if launch != "default":
+            io.start_gateway_lock_inventory(case.paths, object())
+            assert not observed and not io.gateway_lock_writers_drained(case.paths)
+        if launch == "ready":
+            io.start_gateway_lock_inventory(case.paths, held)
+            io.start_gateway_lock_inventory(case.paths, held)
+        if launch != "aborted":
+            end = time.monotonic() + 5
+            while not observed and time.monotonic() < end:
+                time.sleep(.01)
+            assert observed
+            observed[0].join(10)
+            assert not observed[0].is_alive()
+            assert io.gateway_lock_writers_drained(case.paths) is not broken
+    io.start_gateway_lock_inventory(case.paths, held)
+    assert len(observed) == (0 if launch == "aborted" else 1)
     assert not io.gateway_lock_writers_drained(case.paths)
     assert case.input.read_bytes() == before
 

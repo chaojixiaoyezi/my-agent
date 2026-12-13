@@ -1234,7 +1234,9 @@ class RuntimeSchemaMixin:
     #   Count0/read_only及transaction原生命周期保持，不flush旧缓存，不自动提交。
     # 函数用途: 借用原库连接，C现存库写入结束即关闭，正常请求仍用原F1作用域。
     @contextmanager
-    def _runtime_connection(self, *, deadline: float | None = None) -> Iterator[sqlite3.Connection]:
+    def _runtime_connection(
+        self, *, deadline: float | None = None, prepare_read_facilities: bool = False,
+    ) -> Iterator[sqlite3.Connection]:
         if not self.read_only:
             self._heal_runtime_db_before_open()
         identity = runtime_db_identity(self.db_path)
@@ -1255,6 +1257,8 @@ class RuntimeSchemaMixin:
                 with readonly_sqlite_connection(
                     self.db_path, blocking=not self.existing_only, deadline=deadline,
                     timeout=timeout, require_private_directory=False,
+                    # 只有原进程停机交接显式要求 SQLite 准备读设施；普通发现与收口不创建冷 WAL/SHM。
+                    stable_wal_snapshot=self.existing_only and not prepare_read_facilities,
                 ) as conn:
                     conn.row_factory = sqlite3.Row
                     # 统一只读门安装、归因并清除本租期的进度回调；覆盖它会丢失截止证据。

@@ -104,7 +104,9 @@ def runtime_responsibility_snapshot(owner, *, prepare_read_facilities=False):
         facilities = _sqlite_facilities(owner.home_dir, path.name, descriptor, prepare_read_facilities)
         repo = RuntimeRepository(path, read_only=True, existing_only=True)
         try:
-            with repo._runtime_connection(deadline=check_inventory_deadline()) as conn:
+            with repo._runtime_connection(
+                deadline=check_inventory_deadline(), prepare_read_facilities=prepare_read_facilities,
+            ) as conn:
                 conn.execute("BEGIN")
                 # 准备读口只需实际打开原库并读取架构，不能用它签发责任摘要。
                 if prepare_read_facilities:

@@ -49,8 +49,8 @@ from .gateway_client import ensure_gateway_started
 from .models import AdapterOptions
 
 # 适配器常驻进程每隔多久把自己的状态写进 adapter_state.json（channel_health 按 30 秒判陈旧）。
-ADAPTER_STATE_WRITE_INTERVAL_SECONDS = 5.0
-# 停止请求独立短轮询，不把原五秒状态心跳提高到每秒多次写盘。
+ADAPTER_STATE_WRITE_INTERVAL_SECONDS = 10.0
+# 停止请求独立短轮询，不把状态心跳提高到每秒多次写盘。
 ADAPTER_STOP_POLL_INTERVAL_SECONDS = 0.2
 # 状态写入失败的进程内记录：只记内存，不做 IO；下一次写成功时一并写进状态文件，让恢复过程可见。
 _ADAPTER_STATE_WRITE_HEALTH: dict[str, object] = {"failures": 0, "last_error": {}}

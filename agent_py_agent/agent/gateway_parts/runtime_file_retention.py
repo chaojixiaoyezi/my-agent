@@ -771,6 +771,8 @@ class _TerminalLooseQueue:
     def __init__(self, grace_seconds: float):
         self.grace_seconds = grace_seconds
         self.policy_ready = False
+        # 仅在原 terminal-segment-scan 锁内访问；只缓存可重扫位置，不缓存待回放正文或发表凭证。
+        self.scan_progress: tuple[tuple, str, float] | None = None
         self.lock = threading.Lock()
         self.entries: deque[tuple[float, str]] = deque(maxlen=_TERMINAL_LOOSE_QUEUE_ENTRIES)
         self.names: set[str] = set()
@@ -1779,7 +1781,16 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                     db.execute("INSERT INTO policy VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET "
                                "period=excluded.period,max_bytes=excluded.max_bytes", (period, max_bytes))
             existing = db.execute("SELECT state FROM scan WHERE id=1").fetchone()
-            state = json.loads(existing[0]) if existing else {}
+            with _terminal_loose_roots_lock:
+                queue = _terminal_loose_roots.get(paths.root)
+            # 只合并持有同一个库、同一份已提交续点的常驻扫描。重启从持久位置重扫，不遗漏旧页。
+            basis = (_regular_identity(paths.root / "archive" / _INDEX, require_owner=True), existing)
+            progress = queue.scan_progress if queue is not None else None
+            if progress is not None and progress[0] != basis:
+                queue.scan_progress = progress = None
+            state = json.loads(progress[1] if progress else existing[0]) if existing else {}
+            cursor_only = (state.get("seed_after", "") is None and not state.get("replay_pending")
+                           and not state.get("replay_ready"))
             idx = state.get("directory", 0)
             cursor = state.get("cursor", {})
             pending = state.get("pending", [])
@@ -1935,8 +1946,16 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                 state["replay_time"] = replay_time
             saved = json.dumps(state)
             if not existing or existing[0] != saved:
-                with db:
-                    db.execute("INSERT OR REPLACE INTO scan VALUES(1,?)", (saved,))
+                if (progress and 0 <= timestamp - progress[2] < 60.0 and cursor_only
+                        and not replay["pending"] and not replay_ready and seed_after is None):
+                    queue.scan_progress = (basis, saved, progress[2])
+                else:
+                    with db:
+                        db.execute("INSERT OR REPLACE INTO scan VALUES(1,?)", (saved,))
+                    if queue is not None:
+                        queue.scan_progress = ((basis[0], (saved,)), saved, timestamp)
+            elif progress and progress[1] != saved:
+                queue.scan_progress = (basis, saved, progress[2])
     except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as exc:
         result["errors"].append({"path": _INDEX, "reason": type(exc).__name__})
     return result

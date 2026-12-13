@@ -284,18 +284,72 @@ class SchedulerHistoryIndex:
                 stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
         return tuple(stamps)
 
+    @staticmethod
+    def _schema_status(conn):
+        # 恢复的文件可能保留最后一个索引，却丢了数据表。目录核验不读历史正文或持久游标。
+        tables, marker = conn.execute(
+            "SELECT count(*) FILTER (WHERE type='table'), count(*) FILTER (WHERE type='index') "
+            "FROM sqlite_master WHERE (type='table' AND name IN "
+            "('history_state','history_rows','history_effects','history_line_versions')) "
+            "OR (type='index' AND tbl_name='history_rows' AND name='history_job_status_trigger_time')"
+        ).fetchone()
+        return tables == 4 and marker == 1, 0 < tables < 4
+
+    def _probe(self, *, deadline, schema_only=False):
+        """读取可核实的既有续点；构造器只查安装标记，不读历史或解析进度。"""
+        from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
+
+        try:
+            if not self.path.lstat().st_size:
+                return None
+            with readonly_sqlite_connection(
+                self.path, deadline=deadline, stable_wal_snapshot=True, require_private_directory=False,
+            ) as conn:
+                complete, _ = self._schema_status(conn)
+                if complete:
+                    return True if schema_only else self._state(conn)
+        except FileNotFoundError:
+            return None
+        except ProjectionReadUnavailableError as exc:
+            if exc.reason != "projection_file_missing":
+                raise
+        return None
+
+    def _probe_for_writer(self, *, deadline, schema_only=False):
+        # 只读预检不能挡住原写者恢复热日志或补建 WAL 侧车。权限、预算与损坏错误仍原样交给调用者。
+        from ..io.readonly_sqlite import ProjectionReadUnavailableError
+
+        for attempt in range(2):
+            try:
+                return self._probe(deadline=deadline, schema_only=schema_only)
+            except ProjectionReadUnavailableError as exc:
+                if not exc.retryable or exc.reason not in {"sqlite_hot_journal", "projection_generation_changed"}:
+                    raise
+                if exc.reason == "sqlite_hot_journal" or attempt:
+                    return None
+                check_io_deadline(deadline)
+
     # LLM: 安装只补齐本owner缺失的投影文件和既有schema，不读取、删除或改写规范历史。
-    #      全部DDL在同一事务内创建，最后一个索引存在即schema完整：构造时只做一次只读目录查询，不取写锁、不建索引。
+    #      完整库构造时只做一次只读目录查询；补建时在原事务内复核，不能沿用缺表前的进度。
     # 函数用途: 用构造器原有流程创建私有SQLite文件及全部表索引。
     def _install(self, *, deadline=None):
         ensure_private_dir(self.source.parent)
         ensure_private_sqlite_birth(self.path)
-        with closing(self._connect(**_deadline_options(deadline))) as conn, conn:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
-                            "AND name='history_job_status_trigger_time'").fetchone():
+        if self._probe_for_writer(deadline=deadline, schema_only=True):
+            return
+        with closing(self._connect(**_deadline_options(deadline))) as conn:
+            self._install_schema(conn)
+
+    def _install_schema(self, conn):
+        """安装与首片回填可共用连接；建表事务仍独立提交，重试时沿原 schema 复核。"""
+        with conn:
+            if self._schema_status(conn)[0]:
                 return
             conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("BEGIN IMMEDIATE")
+            complete, partial = self._schema_status(conn)
+            if complete:
+                return
             conn.execute("CREATE TABLE IF NOT EXISTS history_state (key TEXT PRIMARY KEY, payload TEXT NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS history_rows (generation INTEGER, run_id TEXT, job_id TEXT, "
                          "ended_at REAL, payload TEXT, position INTEGER, line_offset INTEGER, line_length INTEGER, "
@@ -314,6 +368,15 @@ class SchedulerHistoryIndex:
                 for prefix, job in (("", ""), ("job_", "job_id,")):
                     conn.execute(f"CREATE INDEX IF NOT EXISTS history_{prefix}{name}_time ON history_rows"
                                  f"(generation,{job}{fields},ended_at DESC,run_id DESC)")
+
+            if partial:
+                # 按三张表主键取代次上界，下次有界回填由 _prepare 换代，不沿用残表中的定位。
+                generation = max(self._state(conn)["generation"], *(
+                    conn.execute(f"SELECT max(generation) FROM {table}").fetchone()[0] or 0
+                    for table in ("history_rows", "history_effects", "history_line_versions")
+                ))
+                self._save(conn, {"generation": generation, "cursor": 0, "owner": self.owner,
+                                  "stamp": [], "stale": True, "rebuilding": True})
 
     # LLM: 只读查询不能建缺库、迁移或修改源；写者由同一history文件锁串行。
     # 函数用途: 打开并由调用者关闭一个原生SQLite连接。
@@ -379,14 +442,8 @@ class SchedulerHistoryIndex:
         check_io_deadline(deadline)
         snapshot = _snapshot(self.source)
         stamp = snapshot["stamp"]
-        try:
-            with closing(self._connect(read_only=True, **_deadline_options(deadline))) as conn:
-                # 创建文件与事务建表之间可以被另一线程读到。
-                has_state = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                                         "AND name='history_state'").fetchone()
-                state = self._state(conn) if has_state else {}
-        except FileNotFoundError:
-            state = {}
+        # 创建文件与事务建表之间可以被另一线程读到。
+        state = self._probe(deadline=deadline) or {}
         size = stamp[2] if stamp else 0
         if not stamp:
             # 已见过规范历史的仓库仍沿原准入规则等待来源恢复。
@@ -617,11 +674,28 @@ class SchedulerHistoryIndex:
     # LLM: 调度后台拍内的有界维护片：同一连接至少一批、再按预算连续多批，每批独立短事务；字节或墙钟预算任一耗尽即让出，
     #      游标与退代清理进度都在索引库内持久，重启后续跑。完整且核验后才退役旧版派生遗留。零预算即恰好一批。
     # 函数用途: 按调用方片预算推进回填与退代清理，不做整文件扫描。
-    def maintain(self, *, max_bytes, deadline, io_deadline=None):
+    def maintain(self, *, max_bytes, deadline, io_deadline=None, checkpoint: SchedulerHistoryCheckpoint | None = None):
         total, result = {"complete": False, "rows": 0, "bytes": 0, "purged": 0, "rounds": 0}, {}
         options = _deadline_options(io_deadline)
         backfill_options = {} if io_deadline is None else {"deadline": io_deadline}
+        # 车道已看到欠账时不再抢一次来源锁、开一次空载探针。续点只决定是否预检，
+        # 不能授权沿用旧位置；backfill 仍在原锁与事务内重取数据库进度、核实来源。
+        install = checkpoint is not None and not checkpoint.generation
+        if install:
+            ensure_private_dir(self.source.parent)
+            ensure_private_sqlite_birth(self.path)
+        elif checkpoint is None or checkpoint.complete:
+            # 不把残余退代清理当作空载。持原来源门比对完整锚点；换代/追加/旧格式都交还原事务。
+            with locked_json_path(self.source, **options):
+                state = self._probe_for_writer(deadline=io_deadline)
+                if (state and state.get("legacy_retired") and not state.get("stale") and not state.get("rebuilding")
+                        and self._complete(state, _snapshot(self.source))):
+                    return {**total, "complete": True, "rounds": 1, "cursor": state["cursor"], "size": state["cursor"],
+                            "generation": state["generation"], "rebuilt_at": state.get("rebuilt_at", 0.0),
+                            "stale": False, "cleanup_pending": False}
         with closing(self._connect(**options)) as conn:
+            if install:
+                self._install_schema(conn)
             while not total["rounds"] or (total["bytes"] < max_bytes and time.monotonic() < deadline):
                 if io_deadline is not None:
                     if time.monotonic() >= io_deadline:

@@ -74,7 +74,9 @@ from ..agent.gateway_parts.io import (
     update_json_file_atomic,
     write_json_file_atomic,
 )
-from ..agent.gateway_parts.lease_service import GATEWAY_HEARTBEAT_INTERVAL_SECONDS
+from ..agent.gateway_parts.lease_service import (
+    GATEWAY_HEARTBEAT_INTERVAL_SECONDS as _REQUEST_LEASE_INTERVAL_SECONDS,
+)
 from ..agent.gateway_parts.loop_health import (
     DISPATCHER_STALL_TIMEOUT_SECONDS,
     collect_segment_stages,
@@ -3404,6 +3406,16 @@ def _run_hinted_controller(controller, stop_event, site):
     _run_loop_with_backoff(_HintedStopWait(stop_event, event, hints.backstop, hints._closed_event), tick, fast_replace(site, interval=hints.backstop))
 
 
+def _ready_for_background_work(ready_event, stop_event) -> bool:
+    """监听与本代 running 由宿主独立发布；绑定失败时只收尾，不先领走到期任务的租约。"""
+    while ready_event is not None and not ready_event.is_set():
+        if stop_event.is_set():
+            return False
+        if ready_event.wait(0.05):
+            break
+    return not stop_event.is_set()
+
+
 def _gateway_background_main_loop(context: GatewayRunContext, stop_event: threading.Event) -> None:
     try:
         supervisor = _BackgroundMainSupervisor(context)
@@ -3427,8 +3439,12 @@ def _gateway_background_main_loop(context: GatewayRunContext, stop_event: thread
     reconcile_thread = _start_orphan_reconcile_loop(context, stop_event)
     maintenance_thread = _start_owner_maintenance_loop(context, stop_event)
     migration_thread = _start_storage_migration_loop(context, stop_event)
-    scheduler_due_thread = _start_scheduler_due_loop(context, stop_event)
+    scheduler_due_thread = None
     try:
+        # 只闸住领取和执行：启动恢复、监听、停机和提示订阅均不依赖本轮首次 tick。
+        if not _ready_for_background_work(getattr(context, "cold_start_ready_event", None), stop_event):
+            return
+        scheduler_due_thread = _start_scheduler_due_loop(context, stop_event)
         _run_background_main_ticks(supervisor, stop_event, poll_interval)
     finally:
         if hints is not None:
@@ -7402,12 +7418,8 @@ class _GatewayOwnerMaintenanceController:
     def _run_cold_start_settled_sweep(self, stop_event: threading.Event) -> None:
         if getattr(self, "_cold_settled_done", True):
             return
-        ready_event = getattr(self, "_cold_ready_event", None)
-        while ready_event is not None and not ready_event.is_set():
-            if stop_event.is_set():
-                return
-            if ready_event.wait(0.05):
-                break
+        if not _ready_for_background_work(getattr(self, "_cold_ready_event", None), stop_event):
+            return
         while not getattr(self, "_cold_settled_done", True) and not stop_event.is_set():
             done = self._advance_cold_settled_sweep(stop_event=stop_event)
             if done or stop_event.is_set():
@@ -8757,7 +8769,7 @@ def _positive_int_config(agent: SimpleAgent, key: str, *, default: int) -> int:
 #   两处调用方都用它再推导 lease 秒数，改公式要一起看。
 # 函数用途: 算后台主循环每拍等多久（默认算出 1 秒）。
 def _background_main_poll_interval() -> float:
-    return max(1.0, min(5.0, GATEWAY_REQUEST_POLL_INTERVAL_SECONDS, GATEWAY_HEARTBEAT_INTERVAL_SECONDS))
+    return max(1.0, min(5.0, GATEWAY_REQUEST_POLL_INTERVAL_SECONDS, _REQUEST_LEASE_INTERVAL_SECONDS))
 
 
 # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
@@ -8809,7 +8821,11 @@ class _RecoverThrottle:
         self._next_at = min(self._next_at, time.monotonic() + delay)
 
 
-# LLM: 心跳文件写入循环：节奏是 lease_service.GATEWAY_HEARTBEAT_INTERVAL_SECONDS（至少 1 秒），写失败只记日志不退出；
+# 网关文件心跳与单请求续租拆开；十秒仍短于进程心跳的十五秒存活观察窗。
+GATEWAY_HEARTBEAT_INTERVAL_SECONDS = 10.0
+
+
+# LLM: 心跳文件写入循环：写失败只记日志不退出；
 #   载荷字段与代际锚点见 _write_gateway_heartbeat。
 # 函数用途: Gateway 主进程的心跳线程主体，stop_event 置位后退出。
 def _gateway_heartbeat_loop(context: GatewayRunContext, stop_event: threading.Event) -> None:

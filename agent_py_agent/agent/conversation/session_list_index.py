@@ -932,6 +932,34 @@ class SessionListIndex:
                     if self._meta(conn, "sent_active_directory") == source_before:
                         self._put_meta(conn, "sent_active_directory", source)
 
+    @contextmanager
+    def _task_page_snapshot(self, *, blocking=True):
+        """维护轮询的冷 WAL 只读快路；旧模式、旧表及代次变化仍交给原路径。"""
+        from contextlib import ExitStack
+
+        from ..io.readonly_sqlite import ProjectionReadUnavailableError
+
+        with ExitStack() as stack:
+            conn = None
+            try:
+                if self.path.is_file():
+                    db = stack.enter_context(readonly_sqlite_connection(
+                        self.path, blocking=blocking, stable_wal_snapshot=True, require_private_directory=False,
+                    ))
+                    db.row_factory = sqlite3.Row
+                    if getattr(db, "_verified_cold_wal", False) or db.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
+                        db.execute("BEGIN")
+                        conn = db
+            except ProjectionReadUnavailableError as exc:
+                if exc.reason not in {"projection_file_missing", "recovery_pending", "sqlite_hot_journal"}:
+                    raise
+                stack.close()
+            except sqlite3.DatabaseError as exc:
+                if not _is_readonly_fallback_sqlite_error(exc):
+                    raise
+                stack.close()
+            yield conn
+
     def task_change_page(self, epoch, after, *, limit):
         """Return an indexed change page at a canonical directory boundary.
 
@@ -939,7 +967,7 @@ class SessionListIndex:
         unaccounted write starts a new epoch. Readers then need a canonical walk.
         """
         source = _stamp(self.root)
-        with self._connection(read_only=True) as conn:
+        with self._task_page_snapshot() as conn:
             if conn is not None:
                 try:
                     current = self._meta(conn, "task_change_epoch")

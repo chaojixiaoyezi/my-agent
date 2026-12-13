@@ -219,18 +219,50 @@ def test_construction_on_complete_index_takes_no_write_lock_and_builds_nothing(t
     root = tmp_path / "scheduler"
     _write_history(root / "history.jsonl", 5)
     SchedulerRepository(root, **_OWNER)
-    statements = []
-    original = sqlite_pool.open_budgeted_sqlite
+    statements, opens = [], []
+    # 原来只拦截写连接池，遗漏了走独立只读预算的 SQLite 连接。
+    original = sqlite3.connect
 
-    def traced(path, *args, **kwargs):
-        conn = original(path, *args, **kwargs)
-        if "history.index" in Path(path).name:
+    def traced(database, *args, **kwargs):
+        conn = original(database, *args, **kwargs)
+        if "history.index" in Path(str(database).partition("?")[0]).name:
+            opens.append(str(database))
             conn.set_trace_callback(statements.append)
         return conn
 
-    monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", traced)
+    monkeypatch.setattr(sqlite3, "connect", traced)
     SchedulerRepository(root, **_OWNER)
-    assert statements and not [s for s in statements if "BEGIN IMMEDIATE" in s or "CREATE" in s.upper()]
+    assert opens and all("mode=ro" in uri for uri in opens)
+    assert any("sqlite_master" in sql and "history_job_status_trigger_time" in sql for sql in statements)
+    assert not [s for s in statements if "BEGIN IMMEDIATE" in s or "CREATE" in s.upper()]
+
+
+def test_restored_history_rechecks_schema_and_never_trusts_progress_after_table_loss(tmp_path):
+    source = tmp_path / "scheduler" / "history.jsonl"
+    _write_history(source, 3)
+    index = _index(source)
+    _drain(index)
+    for missing in ("INDEX history_job_status_trigger_time", "TABLE history_state", "TABLE history_effects"):
+        previous = index.checkpoint()
+        assert previous.complete
+        replacement = index.path.with_suffix(".restore")
+        with closing(sqlite3.connect(index.path)) as old, closing(sqlite3.connect(replacement)) as restored:
+            old.backup(restored)
+            restored.execute(f"DROP {missing}")
+        replacement.chmod(0o600)
+        os.replace(replacement, index.path)
+        assert not index.checkpoint().complete
+        index = _index(source)
+        if missing.startswith("TABLE"):
+            assert not index.checkpoint().complete
+            _drain(index)
+            assert index.checkpoint().generation > previous.generation
+        else:
+            assert index.checkpoint() == previous
+        with closing(sqlite3.connect(index.path)) as conn:
+            assert conn.execute("SELECT count(*) FROM history_effects WHERE generation=?",
+                                (index.checkpoint().generation,)).fetchone()[0] == 3
+            assert conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (missing.split()[1],)).fetchone()
 
 
 def test_index_keeps_locators_and_digests_instead_of_payload_copies(tmp_path):
