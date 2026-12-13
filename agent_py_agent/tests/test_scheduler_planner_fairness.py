@@ -66,13 +66,27 @@ def test_hint_is_lazy_retains_unread_ids_and_cannot_bypass_retry(monkeypatch):
     assert set(turns) == {("t-normal",), ("t-second",)}
 
 
+def test_hint_slot_is_not_spent_again_by_directory_cursor(monkeypatch):
+    events = []
+    scheduler = _scheduler(monkeypatch, events, ("due",))
+
+    def page(*, limit, deadline):
+        events.append(limit)
+        return [_signal("normal")]
+
+    scheduler.store.wakes.planning_pending_cursor = lambda: NS(page=page, done=False)
+    assert scheduler.ready_thread_ids(now=1000, limit=2, deadline=51.) == ("t-due", "t-normal")
+    assert events == ["due", 1]
+
+
 def test_overdue_wakes_age_only_between_clean_turns(monkeypatch):
     signal = _signal("due")
     run = dict(status="queued", job_id="job", thread_id=signal.thread_id, wake_signal_id="due",
                scheduled_for=1000., dispatch_after=1002., trigger="due")
     facts = [{}, None]
     claims = NS(load_report=lambda thread: tuple(facts), foreground_blocks_background=lambda *a, **kw: False)
-    service = NS(repository=NS(get_active_run=lambda *a, **kw: run), slow_transition_seconds=lambda: 5.)
+    service = NS(repository=NS(get_active_run=lambda *a, **kw: run, owner={"id": "u"}),
+                 slow_transition_seconds=lambda: 5., monitor_jitter_window_seconds=30)
     scheduler = NS(runtime=NS(agent=NS()), store=NS(claims=claims), scheduler_service=service)
     monkeypatch.setattr(runtime, "user_input_turn_on_lane", lambda *a, **kw: True)
     monkeypatch.setattr(runtime, "_background_claim_scope_id", lambda *a: "")
@@ -80,7 +94,13 @@ def test_overdue_wakes_age_only_between_clean_turns(monkeypatch):
     def waits(now=1008):
         return runtime._scheduled_wake_waits_for_user_turn(scheduler, signal, now)
 
-    assert waits(1007)
+    assert waits(1005)
+    assert not waits(1006)  # 实际预留慢两秒，不推迟老化边界。
+    from agent_py_agent.agent.scheduler import schedule
+
+    monkeypatch.setattr(schedule, "monitor_jitter_seconds", lambda *args, **kwargs: 2)
+    run["execution_target"] = {"kind": "script"}
+    assert waits(1007)  # 计划错峰才应扣除。
     for state in ({"status": "running"}, {"status": "running", "recover_same_task_only": True}, {"status": "unknown"}):
         facts[0] = state
         assert waits()

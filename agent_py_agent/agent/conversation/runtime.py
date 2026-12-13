@@ -3620,8 +3620,11 @@ def _scheduled_wake_waits_for_user_turn(scheduler, signal, current):
         return False
     if run.get("trigger") != "due":
         return True
-    # 手动轮次不抢创建它的前台。到期轮次扣除计划错峰后超时，只越过尚未取得租约的排队请求。
-    eligible = max(float(run["scheduled_for"]), float(run.get("dispatch_after") or 0))
+    # 只扣除计划错峰；dispatch_after 还可能包含真实预留延迟，不能据此重新开始等候。
+    from ..scheduler.schedule import monitor_pickup_at
+
+    eligible = monitor_pickup_at(run, owner_id=repo.owner["id"],
+                                 window_seconds=scheduler.scheduler_service.monitor_jitter_window_seconds)
     if current - eligible <= scheduler.scheduler_service.slow_transition_seconds():
         return True
     try:
@@ -4430,7 +4433,7 @@ def _consume_due_policies(
             reports.append(report)
 
 
-def _gateway_ready_wakes(scheduler, limit, deadline):
+def _gateway_ready_wakes(scheduler, limit, deadline, ready):
     """优先核对本拍确认的唤醒。提示占满工位时下拍先还目录一页，避免普通唤醒饥饿。"""
     from ..runtime_errors import DataCorruptionError
     from ..scheduler.service import is_scheduler_run_wake
@@ -4444,7 +4447,9 @@ def _gateway_ready_wakes(scheduler, limit, deadline):
         if cursor is None or cursor.done:
             cursor = scheduler.store.wakes.planning_pending_cursor()
             scheduler._gateway_ready_wake_cursor = cursor
-        for signal in cursor.page(limit=max(1, min(limit, 16)), deadline=deadline):
+        # 提示已占的工位不可再次传给游标，免得提前移走来不及检查的普通唤醒。
+        remaining = max(1, min(limit - len(ready), 16))
+        for signal in cursor.page(limit=remaining, deadline=deadline):
             if signal.wake_signal_id not in seen:
                 seen.add(signal.wake_signal_id)
                 yield signal
@@ -4504,7 +4509,7 @@ def _ready_background_thread_ids(
     else:
         # 准备阶段的单次 I/O 可能越过截止点。只给唤醒补一个有界读片，观察和策略仍用原截止点。
         wake_deadline = max(deadline, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
-        signals = _gateway_ready_wakes(scheduler, limit, wake_deadline)
+        signals = _gateway_ready_wakes(scheduler, limit, wake_deadline, ready)
     for signal in signals:
         if limit > 0 and len(ready) >= limit:
             break
