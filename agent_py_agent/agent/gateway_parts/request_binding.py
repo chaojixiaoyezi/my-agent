@@ -57,8 +57,17 @@ GATEWAY_CLAIM_WAIT_SECONDS = 30.0
 # LLM: 只更新同 request/transport attempt/epoch 的顶层遥测，不写签名 metadata、状态或租约；T→JSON 顺序保持。
 # 函数用途: 原子记一段受理到开工时间，并同步本请求 attempt 遥测上下文。
 def record_gateway_request_stage(path: Path, request: dict, stage: str, *, at: float | None = None) -> dict:
-    from ..runtime_db.repository import current_request_stage_timing
+    expected, update, result = _gateway_stage_update(path, request, stage, at)
+    paths = gateway_paths_from_root(path.parent.parent.parent)
+    write_started = time.monotonic()
+    with gateway_turn_transition(paths, expected[0]):
+        locked_at = time.monotonic()
+        update_json_file_atomic(path, update, require_existing=True)
+    return _publish_gateway_stage(request, expected, result, write_started, locked_at)
 
+
+def _gateway_stage_update(path, request, stage, at):
+    """Prepare one strict request/attempt/epoch merge; publish only after the atomic write."""
     expected = (str(request.get("id") or path.stem), str(request.get("execution_attempt_id") or ""), request.get("lease_epoch", 0))
     observed = time.time() if at is None else float(at)
     result = {}
@@ -73,12 +82,13 @@ def record_gateway_request_stage(path: Path, request: dict, stage: str, *, at: f
     # LLM: 原子更新内重核准确代次，旧 worker 不得把阶段覆盖到新 lease；遥测不授控制权。
     # 函数用途: 合并当前代的单个时间点和已经可算的阶段耗时。
     def update(current):
-        nonlocal result
         identity = (str(current.get("id") or path.stem), str(current.get("execution_attempt_id") or ""), current.get("lease_epoch", 0))
         if identity != expected:
             return current
         previous = current.get("request_stage_timing", {})
-        result = dict(previous) if isinstance(previous, dict) and previous.get("execution_attempt_id") == expected[1] and previous.get("lease_epoch") == expected[2] else {}
+        if (isinstance(previous, dict) and previous.get("execution_attempt_id") == expected[1]
+                and previous.get("lease_epoch") == expected[2]):
+            result.update(previous)
         result.update({"request_id": expected[0], "execution_attempt_id": expected[1], "lease_epoch": expected[2]})
         accepted = current.get("created_at") or current.get("submitted_at")
         result.setdefault("accepted_at", float(accepted) if accepted else None)
@@ -113,11 +123,12 @@ def record_gateway_request_stage(path: Path, request: dict, stage: str, *, at: f
         current["request_stage_timing"] = result
         return current
 
-    paths = gateway_paths_from_root(root)
-    write_started = time.monotonic()
-    with gateway_turn_transition(paths, expected[0]):
-        locked_at = time.monotonic()
-        update_json_file_atomic(path, update, require_existing=True)
+    return expected, update, result
+
+
+def _publish_gateway_stage(request, expected, result, write_started, locked_at):
+    from ..runtime_db.repository import current_request_stage_timing
+
     # R3：阶段记录本身就是本请求的持久化写入；取 T 锁的等待单列，供时间线判别锁争用。
     request_timeline.add_db_write(expected[0], (time.monotonic() - write_started) * 1000.0, kind="stage_record",
                                   attempt_id=expected[1], lock_wait_ms=(locked_at - write_started) * 1000.0)
@@ -186,7 +197,8 @@ class GatewayTaskBindingWriter:
     # LLM: Publish the exact request/thread lane before acquiring its recoverable claim. This
     # write-ahead binding lets the sole terminalizer release it even after a crash before execution.
     # 函数用途: 先保存请求的执行车道归属，避免进程中断后留下无法释放的租约。
-    def bind_conversation_claim(self, thread_id: str, *, legacy_dead_epoch: int | None = None) -> bool:
+    def bind_conversation_claim(self, thread_id: str, *, legacy_dead_epoch: int | None = None,
+                                wait_started_at: float | None = None) -> bool:
         if not self.request_id or not thread_id:
             raise ValueError("执行车道必须绑定 request_id 与 thread_id")
         binding = {
@@ -196,9 +208,17 @@ class GatewayTaskBindingWriter:
             "task_id": f"gateway:{self.request_id}",
         }
 
+        timing = None
+        if wait_started_at is not None:
+            timing = _gateway_stage_update(self.request_path, self.request, "lock_wait_started_at", wait_started_at)
+            write_started = time.monotonic()
+
         # LLM: Preserve queue fields under T plus JSON lock; an existing binding cannot change thread.
         # 函数用途: 持久保存唯一请求归属，恢复不能改绑其他会话，失败就不领取执行权。
         def persist() -> bool:
+            if timing is not None:
+                locked_at = time.monotonic()
+
             # LLM: The existing binding is write-ahead authority, not an overwriteable projection.
             # 函数用途: 在原子更新中校验旧绑定，防止恢复失败时丢掉待清理的原始车道。
             def update(current: dict) -> dict:
@@ -212,6 +232,11 @@ class GatewayTaskBindingWriter:
                         raise ConversationPersistenceError("恢复证明的原始请求已变化，请核对原请求后恢复。")
                     updates["active_turn_recovery"] = {**current["active_turn_recovery"],
                                                        "dead_lease_epoch": legacy_dead_epoch}
+                if timing is not None:
+                    _, merge_stage, result = timing
+                    merge_stage(current)
+                    if not result:
+                        raise ConversationPersistenceError("执行车道的请求代次已变化")
                 return {**current, **updates}
 
             saved = update_json_file_atomic(
@@ -221,6 +246,8 @@ class GatewayTaskBindingWriter:
                 self.request["conversation_claim"] = dict(binding)
                 if legacy_dead_epoch is not None:
                     self.request["active_turn_recovery"] = saved["active_turn_recovery"]
+                if timing is not None:
+                    _publish_gateway_stage(self.request, timing[0], timing[2], write_started, locked_at)
             return True
 
         return GatewayActiveTurnTransition(
@@ -722,6 +749,12 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
     while the foreground request is still changing files.
     """
     thread_id = str(thread_id or "").strip()
+    # A fresh claim and its wait-start marker have one pre-acquisition commit point.
+    # Keep the original independent timing write for legacy/recovery proofs and unbound asks.
+    wait_started_at = time.time()
+    if not thread_id or "active_turn_recovery" in context.request or "conversation_claim" in context.request:
+        record_gateway_request_stage(context.request_path, context.request, "lock_wait_started_at", at=wait_started_at)
+        wait_started_at = None
     if not thread_id:
         return nullcontext()
     agent = context.agent
@@ -731,7 +764,7 @@ def gateway_conversation_execution_lane(context: request_context.GatewayAskRunCo
     GatewayTaskBindingWriter(
         context.request_path, request_id, context.request,
         str(context.request.get("execution_attempt_id") or "").strip() or request_id,
-    ).bind_conversation_claim(thread_id, legacy_dead_epoch=legacy_dead_epoch)
+    ).bind_conversation_claim(thread_id, legacy_dead_epoch=legacy_dead_epoch, wait_started_at=wait_started_at)
     from .request_worker import (
         gateway_conversation_execution_identity,
         request_conversation_key,

@@ -118,6 +118,8 @@ class GatewayAskRunContext:
     request_id: str
     on_chunk: object
     stages: dict[str, object] | None = None
+    # Identity only, local to the pre-lane handoff. History is reloaded under the actual claim.
+    resolved_preflight: GatewayConversationContext | None = field(default=None, kw_only=True, repr=False)
 
 
 def admitted_user_input_on_lane(agent: object, thread_id: str) -> bool:
