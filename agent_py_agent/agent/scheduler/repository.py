@@ -1717,9 +1717,10 @@ class _SchedulerRunOperations:
                 return None
             return run
 
-    def _restart_handoff_run_safe(self, store, run) -> bool:
+    def _restart_handoff_run_safe(self, store, run, *, delivery_only=False) -> bool:
         # 只有原后台模型或未开工的领取可由此协议续接；原业务运行和未知运输留给原处置路径。
-        if run.get("cancel_requested_at") or run.get("pending_effects") or run.get("reexecutable") is False:
+        if (run.get("cancel_requested_at") or run.get("pending_effects")
+                or run.get("reexecutable") is False and not delivery_only):
             return False
         if run["status"] == "running" and (run.get("execution_target") or not run.get("use_llm", True)):
             return False
@@ -1731,7 +1732,7 @@ class _SchedulerRunOperations:
         state = (job.get("event_source_state") or {}).get(run.get("rule_id")) or {}
         return event_run_current(job, run) and all(
             lease.get("run_id") != run["run_id"] or (
-                lease.get("kind") == "model" and lease.get("claim_epoch") == run["claim_epoch"]
+                not delivery_only and lease.get("kind") == "model" and lease.get("claim_epoch") == run["claim_epoch"]
                 and lease.get("runner_pid") == run.get("runner_pid")
                 and lease.get("runner_start_time") == run.get("runner_start_time")
             ) for lease in (state.get("active_effects") or {}).values()
@@ -1985,7 +1986,7 @@ class _SchedulerRunOperations:
     # LLM: Release uses the same identity/epoch CAS as heartbeat and finish, so stale owners cannot requeue a newer claim.
     # 函数用途: 只释放当前 runner 的租约，避免旧执行者把新 epoch 退回队列。
     def release_run_claim(self, run_id: str, claim_id: str, *, now: float | None = None,
-                          expected_claim=None, retired=False, heartbeat_failed=False) -> bool:
+                          expected_claim=None, retired=False, heartbeat_failed=False, delivery_only=False) -> bool:
         current = _now(now)
         with self._mutation_scope() as (store, admission):
             raw = store["runs"].get(run_id)
@@ -1994,8 +1995,10 @@ class _SchedulerRunOperations:
                     or expected_claim is not None and run != expected_claim):
                 return False
             # 到期续领退回原队列前，复用同一事务里的事件来源与在途副作用检查。
+            if delivery_only and (expected_claim is None or run["status"] != "claimed" or not run.get("started_at")):
+                return False
             if (expected_claim is not None and not retired and run.get("started_at")
-                    and not self._restart_handoff_run_safe(store, run)):
+                    and not self._restart_handoff_run_safe(store, run, delivery_only=delivery_only)):
                 return False
             # 只在原领取归还事务消耗心跳重试，普通让行、续租和换代均不计数。
             waiting = retired or bool(run.get("cancel_requested_at") and run.get("cancel_initiated_by") != "system")

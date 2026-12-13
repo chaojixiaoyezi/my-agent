@@ -55,6 +55,17 @@ def scheduler_terminal_status_for_task(task_status: str) -> str | None:
     return _TASK_STATUS_TO_RUN_STATUS.get(task_status)
 
 
+def pending_dispatch_delivery(run, signal):
+    """领取和过期移交共用同一投递判据，调用方先校验原 pending 信封的完整身份。"""
+    from ..conversation.background_delivery import cached_owner_delivery
+    from ..conversation.required_user_action import required_notice_for_signal
+    from .execution import target_outcome_for_run
+
+    return (cached_owner_delivery(signal) is not None
+            or bool(run.get("execution_target")) and target_outcome_for_run(run) is not None
+            or required_notice_for_signal(signal) is not None)
+
+
 @dataclass(frozen=True)
 class SchedulerRunClaim:
     run_id: str
@@ -323,8 +334,6 @@ class SchedulerService:
     # LLM: 只从原wake队列回读精确run/job/thread/task身份，再复用原冻结校验；None表示来源不可确认，不是已交付。
     # 函数用途: 区分需要重投的原回复和普通定时工作，读取异常由领取入口释放claim后原样上抛。
     def _pending_delivery_for_claim(self, signal: Any, claim: SchedulerRunClaim) -> bool | None:
-        from ..conversation.background_delivery import cached_owner_delivery
-
         run = claim.run
         wake_id = str(getattr(signal, "wake_signal_id", "") or "")
         if wake_id != run.get("wake_signal_id"):
@@ -332,8 +341,7 @@ class SchedulerService:
         current = self.pending_run_wake(run)
         if current is None:
             return None
-        from .execution import target_outcome_for_run
-        return cached_owner_delivery(current) is not None or (bool(run.get("execution_target")) and target_outcome_for_run(run) is not None)
+        return pending_dispatch_delivery(run, current)
 
     def pending_run_wake(self, run, *, deadline=None):
         wake_id = str(run.get('wake_signal_id') or '')
@@ -564,14 +572,23 @@ class SchedulerService:
             link = self.conversation_store.tasks.load(selected)
         except Exception:  # noqa: BLE001 - unreadable task authority must keep the run active
             return None
-        if run.get("dispatch_retired") and (link is None or link.status == "active"):
-            from ..conversation.task_resources import _no_execution, reconcile_retired_start
+        if run.get("dispatch_retired"):
+            from ..conversation.task_resources import (
+                _before_dispatch_start,
+                reconcile_retired_dispatch,
+            )
 
             if (link is not None and (link.thread_id != run["thread_id"] or link.task_id != selected)
                     or run.get("cancel_initiated_by") == "system"):
                 return None
-            if _no_execution(run):
-                return reconcile_retired_start(self, run, link, now=_current_timestamp(now), periodic=not include_clock)
+            terminal = scheduler_terminal_status_for_task(link.status) if link else None
+            first = _before_dispatch_start(run) and (
+                link is None or link.status == "active" or terminal == "cancelled" and run.get("cancel_requested_at")
+            )
+            saved = (terminal and run.get("execution_target") and run.get("target_outcome")
+                     and not run.get("delivery_status") and not run.get("cancel_requested_at"))
+            if first or saved:
+                return reconcile_retired_dispatch(self, run, link, now=_current_timestamp(now), periodic=not include_clock)
         if link is None:
             from .active_run_closeout import settle_deleted_waiting_without_task
 

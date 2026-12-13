@@ -420,13 +420,16 @@ def _unstarted(row):
 
 
 def _no_execution(row):
-    return not row.get("started_at") and _clean_dispatch(row)
+    return not row.get("cancel_requested_at") and _before_dispatch_start(row)
 
 
-def _clean_dispatch(row):
-    return (not row.get("cancel_requested_at") and row.get("reexecutable") is not False
+def _before_dispatch_start(row):
+    # 停止意图不代表已开工。它只允许结清已退役的首次派发，不能使已取消工作重新进入队列。
+    return (not row.get("started_at") and row.get("reexecutable") is not False
+            and row.get("structured_result") is None
             and not any(row.get(key) for key in ("target_start", "target_outcome", "pending_effects",
-                                                 "effect_receipts", "structured_result", "delivery_status")))
+                                                 "effect_receipts", "delivery_status", "transcript_delivered",
+                                                 "watchdog", "pre_script_observation", "model_call_count")))
 
 
 def reconcile_direct_dispatches(service, *, now, limit):
@@ -495,8 +498,10 @@ def _probe_exit(service, run, link, *, now, periodic):
 
     checks = service._dispatch_checks
     key = run["run_id"]
-    stamp = (run["status"], run["claim_id"], run.get("claim_epoch"), run.get("waiting_since"),
-             run.get("cancel_requested_at"), run.get("updated_at"), link.status if link else None)
+    stamp = (run["status"], run["claim_id"], run.get("claim_epoch"), run.get("claim_expires_at"),
+             run.get("waiting_since"), run.get("cancel_requested_at"), run.get("cancel_cleanup_confirmed"),
+             run.get("delivery_status"), bool(run.get("pending_effects")), run.get("updated_at"),
+             link.status if link else None)
     last = checks.get(key)
     recent = last and last[0] == stamp and 0 <= now - last[1] < _STALE_CHECK_INTERVAL_SECONDS
     if recent and not last[2]:
@@ -519,7 +524,10 @@ def waiting_execution_exited(service, run, link=None, *, now=None, periodic=Fals
         if not generation:
             return False
         exited = _probe_exit(service, run, link, now=now, periodic=periodic)
-        if exited is False:
+        if exited is False and run.get("cancel_cleanup_confirmed") is True:
+            # 确认可能在下一拍前经历 true→false→true；旧的同值节流戳不能遮住新确认。
+            if periodic:
+                service._dispatch_checks.pop(run["run_id"], None)
             repo.record_cancel_cleanup(run["run_id"], confirmed=False, expected_waiting=(run, generation))
         return exited is True
     except OSError:
@@ -625,7 +633,8 @@ def _finish_for_link(run, link, *, now, heartbeat_failed, retired):
 
     status = scheduler_terminal_status_for_task(link.status) if link else None
     if run.get("cancel_requested_at"):
-        if status is None or run.get("delivery_status") == "pending":
+        before_start = retired and _before_dispatch_start(run) and (link is None or link.status == "active")
+        if (status is None and not before_start) or run.get("delivery_status") == "pending":
             return None
         if run.get("cancel_cleanup_confirmed") is not True or run.get("pending_effects"):
             return SchedulerRunFinish(
@@ -633,9 +642,24 @@ def _finish_for_link(run, link, *, now, heartbeat_failed, retired):
                 error_message="已停止本轮，但操作结果或资源退出仍未确认，不会自动重做。",
                 reexecutable=False, now=now,
             )
+        if before_start:
+            return SchedulerRunFinish(status="cancelled", error_code="SCHEDULED_TASK_CANCELLED",
+                                      reexecutable=False, now=now)
     elif run.get("pending_effects") or run.get("delivery_status") == "pending":
         return None
     if status is not None:
+        if run.get("execution_target") and not run.get("delivery_status") and not run.get("cancel_requested_at"):
+            from ..scheduler.execution import target_outcome_for_run
+
+            # 有原信封时在入口优先续投。信封已退役时只保存实际结果，绝不把 completed 当作投递成功。
+            saved = target_outcome_for_run(run)
+            if saved is not None:
+                return SchedulerRunFinish(
+                    status="unknown", response=saved["response"], delivery_status="unknown",
+                    delivery_reason="result_wake_retired", error_code="SCHEDULER_WAKE_RETIRED",
+                    error_message="已保留本轮结果，原唤醒已结束，无法确认投递，不会自动重做。",
+                    reexecutable=False, now=now,
+                )
         return SchedulerRunFinish(status=status, now=now, reexecutable=False,
                                   response=str(run.get("response") or ""),
                                   delivery_status=str(run.get("delivery_status") or ""),
@@ -660,7 +684,7 @@ def _finish_for_link(run, link, *, now, heartbeat_failed, retired):
 # 函数用途: 收回进程仍在、领取者已失联的孤立运行；同步失败/退役分支只处理调用者自己的领取。
 def reconcile_dispatch(service, run_id, *, now, holder=None, heartbeat_failed=False, periodic=False):
     from ..scheduler.repository import _runner_liveness
-    from .background_delivery import cached_owner_delivery
+    from ..scheduler.service import pending_dispatch_delivery, scheduler_terminal_status_for_task
 
     repo, store = service.repository, service.conversation_store
     run = repo.get_active_run(run_id)
@@ -674,11 +698,14 @@ def reconcile_dispatch(service, run_id, *, now, holder=None, heartbeat_failed=Fa
           or run.get("cancel_initiated_by") == "system"
           or heartbeat_failed and not _unstarted(run)):
         return None
+    resumed = (holder is None and run["status"] == "claimed" and run.get("started_at")
+               and not run.get("cancel_requested_at"))
     wake = service.pending_run_wake(run)
+    delivery = wake is not None and pending_dispatch_delivery(run, wake)
     if wake is None:
         if store.wakes.pending_one(run["wake_signal_id"]) is not None:
             return None  # 错绑不是丢失。
-    elif (cached_owner_delivery(wake) is not None or wake.metadata.get("required_user_action")
+    elif ((delivery and not resumed) or (not delivery and wake.metadata.get("required_user_action"))
           or (holder is not None and not heartbeat_failed)):
         if heartbeat_failed:
             service.release(holder, now=now)
@@ -687,26 +714,31 @@ def reconcile_dispatch(service, run_id, *, now, holder=None, heartbeat_failed=Fa
     link, error = store.tasks.load_report(run_id)
     if error is not None or (link is not None and (link.thread_id != thread or link.task_id != run_id)):
         return None
+    if delivery:
+        # 完成的是任务，不是投递。只允许原信封续领，不能拿它作已送达的证明。
+        if (link is None or run.get("pending_effects")
+                or link.status != "active" and not scheduler_terminal_status_for_task(link.status)):
+            return None
+        return _commit_dispatch(service, run, link, None, wake, now=now, periodic=periodic, delivery_only=True)
     result = _finish_for_link(run, link, now=now, heartbeat_failed=heartbeat_failed,
                               retired=holder is not None and not heartbeat_failed)
-    if result is None and not (
-        holder is None and run["status"] == "claimed" and run.get("started_at") and _clean_dispatch(run)
-        and not run.get("execution_target") and run.get("use_llm", True)
-        and link is not None and link.status == "active"
-    ):
+    if result is None and not (resumed and link is not None and link.status == "active"
+                               and not run.get("pending_effects") and run.get("delivery_status") != "pending"):
         return None
     return _commit_dispatch(service, run, link, result, wake, now=now, periodic=periodic)
 
 
-def reconcile_retired_start(service, run, link, *, now, periodic):
-    """原退役回调因车道忙而转 waiting；没有 TaskLink 时也不能新建任务或猜车道。"""
+def reconcile_retired_dispatch(service, run, link, *, now, periodic):
+    """原退役回调可能因车道忙而先转 waiting，不能新建任务或猜测投递成功。"""
     if service.conversation_store.wakes.pending_one(run["wake_signal_id"]) is not None:
         return None
     result = _finish_for_link(run, link, now=now, heartbeat_failed=False, retired=True)
+    if result is None or result.status == "done":
+        return None
     return _commit_dispatch(service, run, link, result, None, now=now, periodic=periodic)
 
 
-def _commit_dispatch(service, run, link, result, wake, *, now, periodic):
+def _commit_dispatch(service, run, link, result, wake, *, now, periodic, delivery_only=False):
     from ..scheduler.active_run_closeout import _task_claim_scope
     from ..scheduler.execution import close_unstarted_task
     from ..scheduler.repository import SchedulerConflictError, SchedulerNotFoundError
@@ -723,12 +755,15 @@ def _commit_dispatch(service, run, link, result, wake, *, now, periodic):
     # 在原门外取有界证据。已确定只能交回等待队列时不查执行树，也不释放作业车道。
     park = ((result is None and wake is None)
             or (result is not None and result.status == "done" and run.get("postcheck"))
-            or (run.get("cancel_requested_at") and not run.get("cancel_cleanup_confirmed")
+            or (not waiting and run.get("cancel_requested_at") and not run.get("cancel_cleanup_confirmed")
                 and service.cancellation_handler is not None))
-    if not park and (waiting or run.get("started_at") or run.get("cancel_requested_at")
-                     or result is not None and result.error_code == "SCHEDULER_WAKE_RETIRED"):
+    if waiting:
+        if not waiting_execution_exited(service, run, link, now=now, periodic=periodic):
+            return None
+    elif not park and (run.get("started_at") or run.get("cancel_requested_at")
+                       or result is not None and result.error_code == "SCHEDULER_WAKE_RETIRED"):
         if _probe_exit(service, run, link, now=now, periodic=periodic) is not True:
-            if waiting or result is None:
+            if result is None:
                 return None
             park = True
     try:
@@ -743,8 +778,14 @@ def _commit_dispatch(service, run, link, result, wake, *, now, periodic):
             if store.wakes.pending_one(run["wake_signal_id"]) != wake:
                 return None
             if park or result is None:
-                # 仅同一仍在队列的信封、无执行和副作用时允许续领；来源退役则保留 waiting。
-                repo.release_run_claim(run_id, run["claim_id"], now=now, expected_claim=run, retired=bool(park))
+                # 原模型可复用已确认回执。无可重投结果的工具或不可重做工作不能再执行。
+                if result is None and not delivery_only and (run.get("reexecutable") is False
+                        or not run.get("use_llm", True) or run.get("execution_target")
+                        or run.get("target_start") or run.get("target_outcome")
+                        or run.get("structured_result") is not None or run.get("delivery_status")):
+                    park = True
+                repo.release_run_claim(run_id, run["claim_id"], now=now, expected_claim=run,
+                                       retired=bool(park), delivery_only=delivery_only)
                 return None
             if waiting:
                 terminal = repo.finish_waiting_run(run_id, result, expected_waiting=run)
