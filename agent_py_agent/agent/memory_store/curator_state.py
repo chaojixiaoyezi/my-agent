@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
+from types import SimpleNamespace
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common.json_io import (
@@ -29,6 +30,7 @@ from .candidate_models import normalize_iso_time, utc_now_iso
 from .curator_models import (
     CURATOR_TRIGGER_REASONS,
     MemoryCuratorState,
+    curator_failure_retry_seconds,
     merge_conflict_pins,
 )
 
@@ -129,8 +131,6 @@ class MemoryCuratorStateStore:
 
     def defer_dispatch(self, expected, *, revision, config, now):
         """在原状态锁内签收未准入的那一代，不能覆盖后来到达的请求、租约或成功。"""
-        from .curator_models import curator_failure_retry_seconds
-
         if not revision or not expected.pending_reasons or expected.active_lease:
             return None
         config_revision = config.revision()
@@ -566,6 +566,53 @@ class MemoryCuratorStateStore:
     # 函数用途: 在原短事务内部原子写入同一state，外层没有真实窗口时拒绝落盘。
     def _write_unlocked(self, state: MemoryCuratorState) -> None:
         write_json_file_atomic_unlocked(self.path, state.to_dict(), sort_keys=True)
+
+
+def curator_source_revision(home, state=None):
+    """目录指纹来自可信 owner 身份和原模型目录版本，不读档案正文；无法取证则保留原重探。"""
+    from ..owner_activity_index import orphan_owner_ref
+    from ..settings.model_profiles import model_catalog_generation
+    from ..user_space.owner_resolver import owner_identity_from_owner_id
+    from .curator_dispatch import dispatch_stamp
+
+    if home is None:
+        return ""
+    try:
+        ref = orphan_owner_ref(home)
+        generation = ""
+        if ref:
+            root, name = ref
+            identity = owner_identity_from_owner_id(name)
+            paths = SimpleNamespace(config_dir=root / "config", owner_provider=identity.provider,
+                                    owner_kind=identity.owner_kind, owner_id=identity.owner_id)
+            generation = model_catalog_generation(paths)
+        return dispatch_stamp(Path(home), state, generation)
+    except (OSError, ValueError):
+        return ""
+
+
+def curator_retry_deadline(home, state, now, *, config=None):
+    """旧版失败仍按原时间与连续失败次数；新回执只约束它实际看到的那一代。"""
+    from .curator_due import parse_time, range_failure_backoff
+
+    if state.active_lease:
+        return None
+    retry = getattr(state, "dispatch_retry", {})
+    if retry:
+        if (config is not None and retry["config"] != config.revision()
+                or retry["revision"] != curator_source_revision(home, state)):
+            return None
+        if retry["attempt"]:
+            return retry["until"] if now < retry["until"] <= now + 3600 else None
+    failure = parse_time(state.last_failure_at)
+    if not state.last_failure_code or failure is None or range_failure_backoff(state):
+        return None
+    delay = curator_failure_retry_seconds(
+        state.last_failure_code, max(30, min(300, config.interval_seconds)) if config else 300,
+        consecutive_failures=max(0, int(state.consecutive_failures or 0)),
+    )
+    due = failure.timestamp() + delay
+    return due if now < due else None
 
 
 def first_enable_state(state, window):

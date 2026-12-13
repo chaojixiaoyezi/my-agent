@@ -22,7 +22,12 @@ from .memory_store.candidate_models import (
     PROMOTION_TARGETS,
     PROPOSED_ACTIONS,
 )
-from .memory_store.curator_state import MemoryCuratorStateStore
+from .memory_store.curator_state import (
+    CuratorStateCorruptError,
+    MemoryCuratorStateStore,
+    curator_retry_deadline,
+    curator_source_revision,
+)
 from .memory_store.daily import DAILY_ACTORS, DAILY_EVENT_TYPES, DailyMemoryStore
 from .memory_store.lessons import LessonRepository
 from .memory_store.lifecycle import request_memory_curator_for_session_best_effort
@@ -133,7 +138,6 @@ def _cold_curator_activity(home: Path) -> str:
 def curator_pending_reason_ready(agent, *, now):
     """紧急车道与发现和执行共用退避资格，保留旧租约的恢复优先级。"""
     from .common.json_io import read_json_object_report
-    from .memory_store.curator_dispatch import retry_deadline
     from .memory_store.curator_models import MemoryCuratorState
 
     home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
@@ -154,16 +158,13 @@ def curator_pending_reason_ready(agent, *, now):
         state = MemoryCuratorState.from_dict({**payload, "active_lease": {}})
         effective = getattr(getattr(agent, "memory_curator", None), "_effective_config", None)
         config = effective() if callable(effective) else None
-        return retry_deadline(home, state, now, config=config) is None
+        return curator_retry_deadline(home, state, now, config=config) is None
     except (OSError, TypeError, ValueError):
         return False
 
 
 def pending_curator_retry(agent, *, now, denied=False):
     """只在工作车道处理未准入回执。未知仍交原服务核验，绝不把失败/跳过算成消费。"""
-    from .memory_store.curator_dispatch import retry_deadline, source_revision
-    from .memory_store.curator_state import CuratorStateCorruptError
-
     curator = getattr(agent, "memory_curator", None)
     store = getattr(curator, "state_store", None)
     home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
@@ -176,10 +177,10 @@ def pending_curator_retry(agent, *, now, denied=False):
         if state.active_lease or not state.pending_reasons:
             return None
         config = curator._effective_config()
-        deadline = retry_deadline(home, state, now, config=config)
+        deadline = curator_retry_deadline(home, state, now, config=config)
         if deadline is not None or not denied or not config.enabled:
             return deadline
-        return store.defer_dispatch(state, revision=source_revision(home, state),
+        return store.defer_dispatch(state, revision=curator_source_revision(home, state),
                                     config=config, now=now)
     except (CuratorStateCorruptError, OSError, ValueError):
         return None

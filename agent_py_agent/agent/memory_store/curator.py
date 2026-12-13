@@ -129,6 +129,8 @@ from .curator_state import (
     CuratorSuccessCommit,
     MemoryCuratorStateStore,
     _sha256_file,
+    curator_retry_deadline,
+    curator_source_revision,
     first_enable_state,
 )
 from .curator_validation import CuratorCursorAdvance, next_cursors, validate_extraction
@@ -1021,9 +1023,7 @@ class _CuratorLifecycleMixin:
         effective_config: MemoryCuratorConfig | None = None,
     ) -> CuratorRunResult:
         live_cfg = effective_config or self._effective_config()
-        from .curator_dispatch import retry_deadline
-
-        if retry_deadline(self._maintenance_owner_home(), state, current.timestamp(), config=live_cfg) is not None:
+        if curator_retry_deadline(self._maintenance_owner_home(), state, current.timestamp(), config=live_cfg) is not None:
             return self._result(status="not_due", reason=pending)
         return self.run(reason=pending, now=current, scheduled=True)
 
@@ -2329,10 +2329,8 @@ class _CuratorRunMixin:
             release_curator_lease(self.state_store, context.lease_id)
             return self._result(status="not_due", reason=reason), 0
         context.route["_effective_config"] = live_cfg
-        from .curator_dispatch import source_revision
-
         # 取样先于采集和模型调用；期间的新请求、消息或配置不能被旧失败按住。
-        context.route["failure_revision"] = source_revision(self._maintenance_owner_home(), context.state_before)
+        context.route["failure_revision"] = curator_source_revision(self._maintenance_owner_home(), context.state_before)
         if scheduled:
             context.route["scheduled"] = True
         if date_replay is not None:

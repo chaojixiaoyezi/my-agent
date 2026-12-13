@@ -81,7 +81,7 @@ from .local_storage.owner_read_index import (
     pending_schedule_stamp,
 )
 from .memory_store import curator_models as _curator_models
-from .memory_store.curator_dispatch import retry_deadline, source_revision
+from .memory_store.curator_state import curator_retry_deadline, curator_source_revision
 from .runtime_db.current_obligations import _RUN_OPEN, has_orphan_obligations
 from .runtime_db.operations import EXEC_LOCK_SCOPE_PREFIX, exec_lock_scope
 from .runtime_db.recovery_guard import classify_sqlite_operational_error
@@ -1970,7 +1970,7 @@ def _owner_runtime_wake_due(owner_home: Path, deadline_out: list[float] | None) 
 
 
 def _soft_revision(home):
-    revision = source_revision(home)
+    revision = curator_source_revision(home)
     config = _DISCOVERY_CURATOR_CONFIG.get()
     return f"{revision}:{config.revision()}" if revision and config is not None else revision
 
@@ -2152,7 +2152,7 @@ def curator_work_is_due(owner_home, state, *, curator_config=None, timezone_name
         return False
     now = time.time()
     current = localized_now(datetime.fromtimestamp(now,timezone.utc),timezone_name)
-    retry = retry_deadline(owner_home, state, now, config=curator_config)
+    retry = curator_retry_deadline(owner_home, state, now, config=curator_config)
     if retry is not None:
         _add_deadline(deadline_out, retry)
         return False
