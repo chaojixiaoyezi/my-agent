@@ -2414,8 +2414,11 @@ def _owner_missing_proofs(agent, paths, scope, manifest, acted, causes) -> list[
 # LLM: 只包装本进程起的清理线程；替身或别的入口发起的清理不登记，证明回落到耐久事实。超出上限时先淘汰最早的已结束
 #   结果，全部仍在清理时才淘汰最早的在途项：在途项一旦被淘汰，退出证明就看不到这次清理还没结束。
 # 函数用途: 记下一个任务资源清理已经开始，供退出证明判断清理是否结束。
-def note_cleanup_started(target_id: str) -> None:
+def note_cleanup_started(target_id: str, *, deduplicate: bool = False) -> bool:
     with _LOCK:
+        # 定时轮次的取消不可恢复，归档重试不得覆盖同一轮在途或已确认的回执。
+        if deduplicate and _CLEANUPS.get(target_id, False) is not False:
+            return False
         _CLEANUPS[target_id] = None
         _CLEANUPS.move_to_end(target_id)
         while len(_CLEANUPS) > _STOP_CLEANUP_OUTCOME_LIMIT_RECORDS:
@@ -2424,6 +2427,7 @@ def note_cleanup_started(target_id: str) -> None:
                 _CLEANUPS.popitem(last=False)
             else:
                 del _CLEANUPS[settled]
+        return True
 
 
 # LLM: T4-05：登记了却没能交给清理池（提交抛错，作业不会执行）时调用：在途项改记结束且未确认，不再占着在途名额；
@@ -2445,11 +2449,15 @@ def report_cleanup_escape(future) -> None:
 
 
 # 函数用途: 在清理线程里运行资源清理，并按清理报告记下是否全部确认。
-def run_tracked_cleanup(target_id: str, cleanup: Callable[[], dict]) -> dict | None:
+def run_tracked_cleanup(target_id: str, cleanup: Callable[[], dict | bool]) -> dict | bool | None:
     confirmed = False
     report = None
     try:
         report = cleanup()
+        if isinstance(report, bool):
+            # 定时轮次沿用自己的严格退出证明（还要核对 PTY、runner 和宿主身份）。
+            confirmed = report
+            return report
         main, children = report.get("main") or {}, report.get("children") or {}
         confirmed = children.get("ok") is True and (
             main.get("status") == "not_selected" or main.get("background_confirmed") is True)
@@ -2487,8 +2495,13 @@ def _local_exit_blockers(target_id):
 #   调用方不能据耐久事实推断清理成功。
 # 函数用途: 判断本进程登记的一次任务资源清理是否已全部确认。
 def cleanup_confirmed(target_id: str) -> bool:
+    return cleanup_state(target_id) is True
+
+
+def cleanup_state(target_id: str) -> bool | None:
+    """只探测本进程的既有登记：None 在途，True 确认，其余（含冷启动）需重核。"""
     with _LOCK:
-        return _CLEANUPS.get(target_id) is True
+        return _CLEANUPS.get(target_id, False)
 
 
 # 类用途: 本进程对某个 spool 根的停止义务索引：缓存义务的登记时间、下次复查时间与连续未收敛次数，以及本进程放弃过、

@@ -4428,13 +4428,16 @@ def _run_named_cleanup(request_id: str, cleanup) -> None:
 def _cancel_request_execution(request_id: str, *, resources: object) -> None:
     from ..conversation.task_resources import cleanup_task_resources
 
-    # S1-4：本进程发起的整树清理登记结束与否，停止回执的“进程已物理退出”证明据此等待。
-    note_cleanup_started(request_id)
+    submit_stop_cleanup(request_id, lambda: cleanup_task_resources(
+        resources, redo_window_seconds=STOP_CHILD_REDO_WINDOW_SECONDS))
+
+
+def submit_stop_cleanup(request_id: str, cleanup, *, deduplicate: bool = False) -> None:
+    """只交接已冻结批次；提交失败撤销在途登记，不在调用线程执行清理。"""
+    if not note_cleanup_started(request_id, deduplicate=deduplicate):
+        return
     try:
-        future = _STOP_CLEANUPS.submit(
-            Context().run, _run_named_cleanup, request_id,
-            lambda: cleanup_task_resources(resources, redo_window_seconds=STOP_CHILD_REDO_WINDOW_SECONDS),
-        )
+        future = _STOP_CLEANUPS.submit(Context().run, _run_named_cleanup, request_id, cleanup)
     except BaseException:
         # T4-05：提交失败时作业不会执行（池的提交是原子的）：登记改记结束且未确认，再原样上抛。
         note_cleanup_abandoned(request_id)

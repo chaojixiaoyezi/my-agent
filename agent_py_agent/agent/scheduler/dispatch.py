@@ -549,7 +549,9 @@ def _retry_cancellations(service, *, page=None, retries=None, now=None):
     if page is None:
         for run in repo.pending_cancellation_runs(include_review=False):
             if run.get("cancel_cleanup_confirmed") is not True and not _watchdog_owns_active_stop(run):
-                service.cancellation_handler(run)
+                facts = service.cancellation_handler(run)
+                if isinstance(facts, dict) and facts.get('cleanup_in_flight'):
+                    continue
                 if run.get("status") in _TERMINAL_RUN_STATUSES:
                     _record_archived_cancel_retry(repo, run)
         return
@@ -617,6 +619,9 @@ def _retry_cancellations(service, *, page=None, retries=None, now=None):
             finally:
                 retries[run_id] = _CancelRetry(requested_at, time.monotonic(), attempts, delay, held)
                 retries.move_to_end(run_id)
+        # 仍在同一次物理清理中，不把轮询计作一次失败重试，也不能提前签收。
+        if isinstance(facts, dict) and facts.get('cleanup_in_flight'):
+            continue
         # 退避到上限时复核等待轮次和仍有取消墓碑的归档轮次，后者只清墓碑。
         settle = getattr(service, "cancel_settlement_handler", None)
         archived = run.get("status") in _TERMINAL_RUN_STATUSES

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import time
 from contextlib import contextmanager
-from contextvars import Context, ContextVar
+from contextvars import ContextVar
+from functools import partial
 
 from ..conversation.host_actor import HostActorError
 from ..user_space.admin_channel_identity import find_admin_channel_identity
@@ -220,6 +221,57 @@ def _observe_round_runner_trees(repository, run, stops):
     return exited
 
 
+def _cleanup_confirmation(resources, cleanup, exited_trees, unmanaged_pty, main_signaled):
+    main = cleanup['main']
+    children = cleanup['children']
+    child_reports = children.get('cancelled', ())
+    failures = children.get('failed', ())
+    outstanding = [failure for failure in failures if not (
+        failure.get('error_code') == 'RUNNER_TOOL_EXIT_UNCONFIRMED' and failure.get('run_id') in exited_trees)]
+    # 旧 runner 缺结束回执可另行核对；任一后台资源、PTY 或仍在执行的线程均须先收口。
+    processes_confirmed = (not resources.unconfirmed and not main_signaled and _process_stop_confirmed(main)
+        and (unmanaged_pty or {}).get('status') in {None, 'not_selected'}
+        and all(child.get('thread_interrupt') != 'attempt_signaled'
+            and _process_stop_confirmed(child.get('resources') or {}) for child in child_reports)
+        and all(failure.get('error_code') in {'RUNNER_EXIT_UNCONFIRMED', 'RUNNER_WORKER_EXIT_UNCONFIRMED'}
+            for failure in outstanding))
+    confirmed = (processes_confirmed and (children.get('ok') is True or (bool(failures) and not outstanding))
+        and all((child.get('pid_report') or {}).get('status') in {'no_pid', 'exited', 'instance_replaced'}
+            for child in child_reports))
+    return processes_confirmed, confirmed
+
+
+def _cleanup_budget_resources(resources, exited_trees, unmanaged_pty):
+    # 工位只消费原冻结清单。主执行线程是否仍在，交给当前拍的活性探测。
+    from ..conversation.task_resources import cleanup_task_resources
+
+    cleanup = cleanup_task_resources(resources)
+    return _cleanup_confirmation(resources, cleanup, exited_trees, unmanaged_pty, False)[1]
+
+
+def _budget_cleanup_receipt(agent, repository, run, state, facts):
+    from ..concurrency.interrupt import is_interruptible_registered
+    from ..conversation.control_commands import conversation_request_interrupt_name
+    from .active_run_closeout import _task_execution_claim_live_or_unknown
+
+    pending = {**facts, 'cleanup_confirmation_pending': True}
+    if state is not True:
+        return {**pending, 'cleanup_in_flight': state is None}
+    task_id = run['run_id']
+    active = run['status'] not in _TERMINAL_RUN_STATUSES
+    if is_interruptible_registered(conversation_request_interrupt_name(task_id)):
+        return pending
+    link, error = agent.conversation_store.tasks.load_report(task_id)
+    if error or (link is None and active) or (link and link.thread_id != run['thread_id']):
+        return pending
+    if _task_execution_claim_live_or_unknown(agent.scheduler_service, run, task_missing=link is None):
+        return pending
+    if _defer_cancel_confirmation(run, active=active):
+        return pending
+    repository.record_cancel_cleanup(task_id, confirmed=True, proof=SchedulerCancelCleanupProof(run, active=active))
+    return facts if active else {**facts, 'status': 'stopped'}
+
+
 # LLM: 先 CG 再 Goal/task guard（MP-00），内层 CG 重入；锁内关闭原 RuntimeDB 权限和输入、固定整树资源，claim 留给原执行者收口。
 # 函数用途: 请求停止准确定时主根及孩子，并报告已确认与仍待收口的区别。
 def cancel_scheduled_task(agent, repository, run):
@@ -246,6 +298,11 @@ def cancel_scheduled_task(agent, repository, run):
         from ..conversation.task_resources import round_claim_guard
         from .active_run_closeout import _task_claim_scope
         system_stop = run.get('cancel_initiated_by') == 'system' and run.get('status') not in _TERMINAL_RUN_STATUSES
+        budget = run.get('cancel_reason') == watchdog.RUN_BUDGET_CODE
+        if budget:
+            state = agent.scheduler_stop_cleanup(run)
+            if state is not False:
+                return _budget_cleanup_receipt(agent, repository, run, state, facts)
         with (agent.subagents.creation_guard(), round_claim_guard(agent, run, _task_claim_scope(agent.scheduler_service, thread_id, task_id)) if system_stop else nullcontext(),
               store.goals.transition_guard(thread_id),
               store.tasks.transition_guard(task_id)):
@@ -299,37 +356,14 @@ def cancel_scheduled_task(agent, repository, run):
             # 观察和记账失败不能跳过已经冻结的原资源停止。
             exited_trees = set()
             facts['runner_tree_observation_error'] = type(exc).__name__
-        if system_stop and run.get('cancel_reason') == watchdog.RUN_BUDGET_CODE:
-            # 原门内已同步撤权、固定整树身份；只将无锁的物理清理交给现有停止池。
-            # 慢进程不能拖住轮次。未确认时由原取消墓碑保留责任，不能报已退出。
-            from ..concurrency.interrupt import _interrupt_cleanups
-
-            grace = watchdog.RUN_CLEANUP_GRACE_SECONDS
-            future = _interrupt_cleanups().submit(Context().run, cleanup_task_resources, resources)
-            try:
-                facts['resources'] = future.result(timeout=max(0., min(grace, run['run_deadline_at'] + grace - time.time())))
-            except TimeoutError:
-                return {**facts, 'cleanup_confirmation_pending': True}
-        else:
-            facts['resources'] = cleanup_task_resources(resources)
-        cleanup = facts['resources']
-        main = cleanup['main']
-        children = cleanup['children']
+        if budget:
+            state = agent.scheduler_stop_cleanup(run, cleanup=partial(
+                _cleanup_budget_resources, resources, exited_trees, unmanaged_pty))
+            return _budget_cleanup_receipt(agent, repository, run, state, facts)
+        facts['resources'] = cleanup_task_resources(resources)
         facts['unmanaged_pty'] = unmanaged_pty
-        child_reports = children.get('cancelled', ())
-        failures = children.get('failed', ())
-        outstanding = [failure for failure in failures if not (
-            failure.get('error_code') == 'RUNNER_TOOL_EXIT_UNCONFIRMED' and failure.get('run_id') in exited_trees)]
-        # 旧 runner 缺结束回执可另行核对；任一后台资源、PTY 或仍在执行的线程均须先收口。
-        processes_confirmed = (not resources.unconfirmed and not main_signaled and _process_stop_confirmed(main)
-            and (unmanaged_pty or {}).get('status') in {None, 'not_selected'}
-            and all(child.get('thread_interrupt') != 'attempt_signaled'
-                and _process_stop_confirmed(child.get('resources') or {}) for child in child_reports)
-            and all(failure.get('error_code') in {'RUNNER_EXIT_UNCONFIRMED', 'RUNNER_WORKER_EXIT_UNCONFIRMED'}
-                for failure in outstanding))
-        confirmed = (processes_confirmed and (children.get('ok') is True or (bool(failures) and not outstanding))
-            and all((child.get('pid_report') or {}).get('status') in {'no_pid', 'exited', 'instance_replaced'}
-                for child in child_reports))
+        processes_confirmed, confirmed = _cleanup_confirmation(
+            resources, facts['resources'], exited_trees, unmanaged_pty, main_signaled)
         execution_pending = service is None or _task_execution_claim_live_or_unknown(
             service, run, task_missing=archived_link_missing)
         cleanup_confirmed = confirmed and (current is not None or not execution_pending)
