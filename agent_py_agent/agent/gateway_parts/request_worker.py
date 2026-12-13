@@ -108,7 +108,6 @@ from .io import (
     gateway_cleanup_deadline,
     gateway_request_deadline_scope,
     gateway_request_fingerprint,
-    gateway_response_path,
     read_json_file_report,
     try_gateway_turn_transition,
     update_json_file_atomic,
@@ -3326,7 +3325,7 @@ def _publish_claimed_terminal_projections(paths, request_id, response):
     try:
         recovery.repair_gateway_chunk_projection(paths, request_id, response)
         display = recovery.gateway_terminal_response_projection(paths, request_id, response)
-        write_json_file_atomic(gateway_response_path(paths, request_id), display)
+        recovery.publish_terminal_response_projection(paths, request_id, display)
     except Exception as exc:  # noqa: BLE001 canonical 已封口，投影待补交。
 
         side_effect_logging._report_gateway_side_effect_error("archive_gateway_chunk_stream", request_id, exc)

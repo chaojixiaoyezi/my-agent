@@ -239,7 +239,7 @@ def test_projection_woken_note_restarts_the_idle_delay_from_cadence(tmp_path):
     dispatcher.paths = paths
     dispatcher._note_projection_woken()
     assert "_projection_idle_backoff" not in dispatcher.__dict__
-    dispatcher._projection_page_full = False
+    dispatcher._projection_page_active = False
     assert dispatcher._projection_idle_delay() == 0.0, "首拍只记目录戳"
     delays = [dispatcher._projection_idle_delay() for _ in range(4)]
     assert delays[0] == 0.75 and delays[-1] > 0.75 * 2

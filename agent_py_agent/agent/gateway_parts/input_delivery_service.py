@@ -946,25 +946,39 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
 
 
 def _commit_consumed_input_locked(paths, receipt):
+    from .io import _return_inbox_after_receipt, _transient_read_failure
     from .runtime_file_retention import (
+        consumed_input_fallback_locked,
         gateway_terminal_packing_policy,
         write_consumed_gateway_input_locked,
     )
 
-    policy = None
+    policy = gateway_terminal_packing_policy(paths, deadline=gateway_cleanup_deadline())
+    failure = None
     try:
-        policy = gateway_terminal_packing_policy(paths)
         if policy is not None and write_consumed_gateway_input_locked(
                 paths, receipt, period=policy[0], max_bytes=policy[1]):
             return
     except (OSError, ValueError, sqlite3.Error) as exc:
-        logging.getLogger(__name__).warning("Gateway 输入暂留热区 request_id=%s error=%s",
-                                            receipt.request_id, type(exc).__name__)
-    payload = receipt.to_dict()
-    if policy is not None:
+        code = getattr(exc, "sqlite_errorcode", None)
+        if (isinstance(exc, (TimeoutError, InterruptedError)) or _transient_read_failure(exc)
+                or type(code) is int and code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+            raise
+        failure = type(exc).__name__
+    # 只有明确不存在已提交正文才允许使用新时间；索引忙、读取失败都由原结算链重试。
+    settled, fallback = consumed_input_fallback_locked(paths, receipt)
+    payload = fallback if fallback is not None else receipt.to_dict()
+    if settled:
+        _return_inbox_after_receipt(gateway_input_receipt_path(paths, receipt.request_id), payload, inbox_paths=paths)
+        return
+    if failure and fallback is None:
+        logging.getLogger(__name__).warning("Gateway 输入暂留热区 request_id=%s error=%s", receipt.request_id, failure)
+    if policy is not None and fallback is None:
         payload["terminal_segment_generation"] = receipt.prepared_payload_digest
     write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), payload,
                            durability="state", inbox_paths=paths)
+    if fallback is not None:
+        logging.getLogger(__name__).warning("GATEWAY_TERMINAL_INPUT_RESTORED reason=published_fallback_replay")
 
 
 def _steer_replay_user_message_committed(receipt: GatewayInputReceipt, store: object | None) -> bool:

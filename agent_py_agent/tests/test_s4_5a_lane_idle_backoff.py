@@ -195,7 +195,7 @@ def test_retention_lane_idles_only_at_directory_tail(tmp_path):
 def test_projection_idle_delay_does_not_record_failures(tmp_path, monkeypatch):
     dispatcher = _closing_dispatcher(tmp_path)
     dispatcher.paths.terminal.mkdir(parents=True)
-    dispatcher._projection_page_full = False
+    dispatcher._projection_page_active = False
 
     def forbidden(self, kind):
         raise AssertionError(f"健康空转不能记成失败: {kind}")

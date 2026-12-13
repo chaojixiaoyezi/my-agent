@@ -245,7 +245,7 @@ def test_project_terminals_once_defers_retryable_projection_unavailable_only(tmp
     dispatcher.paths = paths
     dispatcher.bootstrap_agent = SimpleNamespace(config=SimpleNamespace(retention_scan_slice_ms=25))
     dispatcher._terminal_projection_startup = False
-    dispatcher._projection_page_full = False
+    dispatcher._projection_page_active = False
     dispatcher._projection_progress = None
 
     err = ProjectionReadUnavailableError("sqlite busy", reason="sqlite_busy", retryable=True)

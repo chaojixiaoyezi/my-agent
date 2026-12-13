@@ -556,9 +556,10 @@ def _compact_evidence_count(root: Path) -> tuple[int, bool]:
 
 def _gateway_terminal_count(paths) -> tuple[int, bool]:
     with runtime_file_retention._segment_index(paths) as index:
-        if index is None:
+        count = runtime_file_retention._segment_lookup(paths, index, "SELECT COUNT(*) FROM files")
+        if count is None:
             return 0, False
-        indexed, = index.execute("SELECT COUNT(*) FROM files").fetchone()
+        indexed, = count
     has_volume = any(runtime_file_retention._SEGMENT.fullmatch(name)
                      for name in list_names_beneath(paths.root, runtime_file_retention._SEGMENTS))
     return indexed, bool(indexed or has_volume)

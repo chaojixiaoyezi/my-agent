@@ -262,6 +262,78 @@ def write_json_file_atomic(
     _return_inbox_after_receipt(path, payload, inbox_paths=inbox_paths)
 
 
+def repair_incomplete_terminal_projection(
+    root: Path, path: Path, payload: dict | None, *, duplicate: dict | None = None,
+) -> None:
+    """仅在同一回合已确认终态后使用。父链、原件和提交目标都相对同一受信根核验。"""
+    from ..local_storage.cold_segment_engine import file_stamp, unlink_verified_leaf
+
+    parts = path.relative_to(root).parts
+    if path.suffix != ".json" or path.name.startswith("."):
+        raise ValueError("expected a derived gateway terminal record")
+    if parts[:-1] == ("projection_state", "terminal_complete") and payload is not None:
+        kind = "confirmation"
+    elif parts[:-1] == ("responses",) and payload is not None:
+        kind = "responses"
+    elif parts[:-1] in {("requests", "done"), ("requests", "failed")}:
+        kind = parts[1]
+    else:
+        raise ValueError("expected a derived gateway terminal record")
+    deadline = gateway_cleanup_deadline()
+    parents = []
+    check_io_deadline(deadline)
+    os.close(open_directory_beneath(root, parts[:-1], observations=parents, require_dir_fd=True))
+    with _private_json_lock(path):
+        check_io_deadline(deadline)
+        before = nofollow_fs.read_bytes_snapshot_beneath(
+            root, parts, max_bytes=1024 * 1024, require_dir_fd=True,
+        )
+        if before is None or before.parents != tuple(parents):
+            raise BlockingIOError("gateway terminal projection moved before repair")
+        if before.stat.st_uid != os.geteuid():
+            raise PermissionError("gateway terminal projection owner unconfirmed")
+        try:
+            current = json.loads(before.content)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            if duplicate is not None:
+                raise BlockingIOError("gateway terminal projection changed before repair") from exc
+            reason = type(exc).__name__
+        else:
+            if (payload is not None or duplicate is None
+                    or serialize_private_json_no_newline(current) != serialize_private_json_no_newline(duplicate)):
+                raise BlockingIOError("gateway terminal projection changed before repair")
+            require_schema_generation(current)
+            reason = None
+        expected = file_stamp(before.stat)
+        changed = BlockingIOError("gateway terminal projection changed during repair")
+
+        def recheck():
+            check_io_deadline(deadline)
+            parent = open_directory_beneath(root, parts[:-1], expected_identities=before.parents, require_dir_fd=True)
+            try:
+                if file_stamp(os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)) != expected:
+                    raise changed
+            finally:
+                os.close(parent)
+
+        check_io_deadline(deadline)
+        if payload is None:
+            # 另一展示目录只移走复验过的半截副本或同一终态副本。
+            parent = open_directory_beneath(root, parts[:-1], expected_identities=before.parents, require_dir_fd=True)
+            try:
+                unlink_verified_leaf(parent, parts[-1], expected, changed=changed)
+            finally:
+                os.close(parent)
+        else:
+            require_schema_generation(payload)
+            content = serialize_private_json_no_newline(payload).encode("utf-8")
+            nofollow_fs.write_chunks_atomic_beneath(root, parts, (content,), before_replace=recheck)
+    if reason:
+        logging.getLogger(__name__).warning(
+            "GATEWAY_TERMINAL_PROJECTION_REBUILT artifact=%s reason=%s", kind, reason,
+        )
+
+
 # LLM: Gateway 临时文件清理只吞 OSError，不影响替换首因；调用方负责确定该路径确为自身暂存文件。
 # 函数用途: 尽力删除临时文件；删除失败不影响已经完成或即将重试的替换。
 def _unlink_tmp_file(tmp: Path) -> None:
