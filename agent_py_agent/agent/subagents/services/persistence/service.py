@@ -41,6 +41,7 @@ from ....concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ....concurrency.exceptions import ConcurrencyConflictError
 from ....io.sqlite_pool import nonblocking_sqlite_checkout
 from ....memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
+from ....owner_activity_index import note_orphan_change
 from ....runtime_db.operations import directory_id_for_opaque
 from ....runtime_errors import runtime_error_report
 from ...coordination import (
@@ -1348,6 +1349,8 @@ class SubAgentPersistenceService:
             # locator 内容稳定（不含逐拍时间戳），心跳不再改写它；list_runs 缓存同时核 canonical 指纹，照样看到新心跳。
             if needs_run_index:
                 self.run_index.upsert(after_task)
+        if not same_runner_session:
+            note_orphan_change(getattr(self.manager, "owner_home_dir", None))
         return True
 
 
@@ -2060,6 +2063,10 @@ def _prepare_and_write_state(
     if needs_run_index:
         service.run_index.mark_pending(task.id, task=task)
     write_agent_run_state(state)
+    # canonical 已落盘；即使后续 locator 或读投影发表失败，监督也会看到 pending。
+    if (needs_run_index or previous is None or previous.failure_type != task.failure_type
+            or previous.runner_active_attempt_id != task.runner_active_attempt_id):
+        note_orphan_change(getattr(service.manager, "owner_home_dir", None))
     if state.canonical_path is not None and not defer_projection:
         note_projection_pending(service.workspace, _canonical_state_guard_path(service.workspace, task).parent.name,
                                 task.state_revision)

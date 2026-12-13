@@ -28,6 +28,46 @@ def next_hint_revision() -> int:
         return _REVISION
 
 
+class OrphanChanges:
+    """按提交顺序只记 owner 根；读者各持游标，不抢走别的控制器的提示。"""
+
+    capacity = 16_384
+
+    def __init__(self):
+        self._sequence = 0
+        self._ring: list[Path] = []
+
+    def note(self, home):
+        if not home:
+            return
+        try:
+            path = Path(home).absolute()
+        except (TypeError, ValueError, OSError):
+            return
+        # 旧修订锁只保护内存槽位。路径处理、去重、身份解析和存储操作全部在锁外。
+        with _REVISION_LOCK:
+            if len(self._ring) < self.capacity:
+                self._ring.append(path)
+            else:
+                self._ring[self._sequence % self.capacity] = path
+            self._sequence += 1
+
+    def cursor(self):
+        with _REVISION_LOCK:
+            return self._sequence
+
+    def read(self, after):
+        with _REVISION_LOCK:
+            start = max(after, self._sequence - len(self._ring))
+            end = min(start + 256, self._sequence)
+            paths = tuple(self._ring[i % self.capacity] for i in range(start, end))
+        return end, paths, start != after
+
+
+orphan_changes = OrphanChanges()
+note_orphan_change = orphan_changes.note
+
+
 def owner_key(owner) -> tuple[str, str, str]:
     if isinstance(owner, tuple) and len(owner) == 3:
         return tuple(str(value) for value in owner)

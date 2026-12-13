@@ -78,7 +78,7 @@ from .local_storage.owner_read_index import (
     pending_projection_changes,
 )
 from .memory_store import curator_models as _curator_models
-from .runtime_db.current_obligations import _RUN_OPEN
+from .runtime_db.current_obligations import _RUN_OPEN, has_orphan_obligations
 from .runtime_db.operations import EXEC_LOCK_SCOPE_PREFIX, exec_lock_scope
 from .runtime_db.recovery_guard import classify_sqlite_operational_error
 from .runtime_db.repository import (
@@ -2472,6 +2472,22 @@ def _subagent_run_is_orphan_candidate(owner_home: Path, run_dir: Path, *, now: f
     except (OSError, UnicodeError, ValueError, TypeError, sqlite3.Error):
         return False
     return now - updated_at >= stale_after_seconds
+
+
+def owner_needs_orphan_probe(home: Path, *, deadline: float) -> bool:
+    """启动或漏信补查。只有没有子代理投影且运行账确定空闲才免租用。"""
+    try:
+        if _agents_stamp(home) is not None:
+            with os.scandir(home / "agents") as entries:
+                if next(entries, None) is not None:
+                    return True
+        if all(_file_signature(db) == ("missing",) for db in
+               (runtime_db_path(home), home / "data" / "runtime.db")):
+            return False
+        with _quiescent_probe_connection(home, deadline=deadline) as conn:
+            return conn is None or has_orphan_obligations(conn)
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return True
 
 
 # 函数用途: 有界核对一个 owner 的子代理投影里是否有孤儿回收候选；超大目录沿原分页预算跨轮续扫，只报已见到的候选。

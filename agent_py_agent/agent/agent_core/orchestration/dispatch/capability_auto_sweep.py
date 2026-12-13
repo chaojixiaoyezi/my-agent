@@ -865,6 +865,41 @@ def _has_live_abandoned_runner_attempt(task: Any) -> bool:
     return False
 
 
+def orphan_supervision_idle(agent: Any, report: dict[str, object]) -> bool:
+    """只影响下次巡检。没有动作不代表空闲，退避中的供应重派也仍是义务。"""
+    if "provider_supply_redispatched" not in report or any(report.get(key) for key in (
+        "skipped_locked", "pending_deferred", "canonical_row_load_errors", "direct_parent_waits_errors",
+        "runtime_closeouts_pending", "runtime_closeouts_rejected", "orphan_authority_recovery_blocked",
+    )):
+        return False
+    manager = agent.subagents
+    if manager.runtime_db.has_orphan_obligations():
+        return False
+    page = manager.persistence.run_index.recovery_page(limit=1, tolerate_pending=True)
+    if not page.complete or page.run_ids or page.pending_ids or page.after:
+        return False
+    from ....subagents.models import (
+        PROVIDER_SUPPLY_FAILURE_TYPES,
+        SUBAGENT_RETRYABLE_FAILURE_STATUSES,
+        known_failure_type,
+    )
+    from ...runner.dispatch import RunnerCandidatePolicy, runner_failure_retry_limit
+
+    failures = manager.list_current_runs_report(
+        statuses=tuple(sorted(SUBAGENT_RETRYABLE_FAILURE_STATUSES)), tolerate_pending=True)
+    if not failures.complete or failures.pending_ids or failures.load_errors:
+        return False
+    if not failures.runs:
+        return True
+    policy = RunnerCandidatePolicy(
+        runner_retry_limit=runner_failure_retry_limit(getattr(agent, "config", None)),
+        runtime_guard_policy=getattr(agent, "runtime_guard_policy", None)
+        or getattr(getattr(agent, "config", None), "runtime_guard_policy", None),
+    )
+    return not any(known_failure_type(task.failure_type) in PROVIDER_SUPPLY_FAILURE_TYPES
+                   and not _provider_retry_budget_exhausted(task, policy) for task in failures.runs)
+
+
 # LLM: 周期性 supervision(worker-pool self-healing 的 reconcile 半边):事件唤醒(wake)
 #   只覆盖"有人发信号"的死亡;宿主进程被 SIGKILL/断电/网关重启类静默死亡不发任何 wake,
 #   周期巡查回收已确认退出的 RUNNING 执行轮，并在同一轮重新启动可派的孤儿。

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
 import json
 import logging
 import math
@@ -97,14 +98,16 @@ from ..agent.gateway_parts.request_worker import (
 from ..agent.gateway_parts.restart_service import RESTART_DRAIN_HOLD_REASON, restart_draining
 from ..agent.observability import gc_pause_meter
 from ..agent.observability.concurrency_metrics import background_tick_inflight
-from ..agent.owner_activity_index import OwnerActivityIndex, next_hint_revision
+from ..agent.owner_activity_index import OwnerActivityIndex, next_hint_revision, orphan_changes
 from ..agent.owner_scoped_pool import discovery_record_scope, shared_active_owner_registry
 from ..agent.owner_wake_discovery import (
     OwnerWakeCursor,
+    _owner_has_orphaned_subagent_run,
     bind_owner_activity_index,
     discover_orphaned_subagent_owner_page,
     discover_owner_home_page,
     discover_wake_pending_owner_page,
+    owner_needs_orphan_probe,
     owner_wake_schedule,
     record_discovery_page,
     seed_registry_page_from_disk,
@@ -6777,13 +6780,26 @@ class _GatewayOrphanReconciler:
         self._base_next_at = 0.0
         self._owner_next_at: dict[tuple[str, str, str], float] = {}
         self._next_discovery_at = 0.0
-        # 孤儿子代理残留的冷 owner 名单（有界，只由控制循环线程增删）、本发现游标、各 owner 结清续点、
-        #   结清片自己的节拍（与原巡检节拍分开）和在途的结清片。
+        self._owners_dir = getattr(getattr(self._base_agent, "home_paths", None), "owners_dir", None)
+        self._change_cursor = orphan_changes.cursor()
+        self._bootstrap = True
+        self._backfill = True
+        self._cold_base = False
+        self._overflow = False
+        self._base_pending = True
+        self._watch_limit = max(orphan_changes.capacity, _positive_int_config(
+            self._base_agent, "owner_agent_pool_max_agents", default=_OWNER_POOL_DEFAULT_COUNT))
+        # 仅控制线程修改。一个身份至多占一个待办或在途槽，不用堆墓碑。
+        self._watched: dict[OwnerWakeCursor, OwnerIdentity] = {}
+        self._ready: list[tuple[float, int, OwnerWakeCursor]] = []
+        self._serial = 0
+        self._changed_inflight: set[OwnerWakeCursor] = set()
+        self._idle_until: OrderedDict[OwnerWakeCursor, float] = OrderedDict()
+        self._settle_ready: deque[OwnerWakeCursor] = deque()
+        # 结清队列与到期堆共用在途槽，续页独立推进。同步点查保留原发现游标。
         self._orphan_owners: OrderedDict[tuple[str, str, str], OwnerIdentity] = OrderedDict()
         self._orphan_cursor: OwnerWakeCursor | None = None
-        self._next_orphan_discovery_at = 0.0
         self._orphan_settle_after: dict[tuple[str, str, str], str] = {}
-        self._orphan_next_at: dict[tuple[str, str, str], float] = {}
         self._orphan_inflight: set[tuple[str, str, str]] = set()
 
     # LLM: 孤儿控制器使用有界可运行集合，不得把启动时发现的全部冷所有者预填进执行器私有无界队列。
@@ -6819,6 +6835,7 @@ class _GatewayOrphanReconciler:
     def _async_tick(self, *, now: float | None = None) -> None:
         current = time.monotonic() if now is None else float(now)
         self._collect_finished_sweeps()
+        self._accept_changes(current)
         self._submit_base_sweep(current)
         self._submit_owner_sweeps(current)
 
@@ -6828,7 +6845,9 @@ class _GatewayOrphanReconciler:
         future = self._base_inflight
         if future is not None and getattr(future, "done", lambda: True)():
             self._base_inflight = None
-            self._consume_sweep_result(future, "base")
+            report = self._consume_sweep_result(future, "base")
+            if not isinstance(report, dict) or report.get("orphan_idle") is not True:
+                self._base_pending = True
         for key in list(self._owner_inflight):
             future = self._owner_inflight[key]
             if not getattr(future, "done", lambda: True)():
@@ -6838,6 +6857,25 @@ class _GatewayOrphanReconciler:
             if key in self._orphan_inflight:
                 self._orphan_inflight.discard(key)
                 self._retire_orphan_owner(key, report)
+                if key in self._orphan_owners:
+                    self._settle_ready.append(key)
+            elif key in self._watched:
+                self._finish_owner(key, report)
+
+    def _finish_owner(self, key, report):
+        changed = key in self._changed_inflight
+        self._changed_inflight.discard(key)
+        if (isinstance(report, dict) and report.get("orphan_settle_due")
+                and key not in self._orphan_owners and len(self._orphan_owners) < self._watch_limit):
+            self._orphan_owners[key] = self._watched[key]
+            self._settle_ready.append(key)
+        if not changed and isinstance(report, dict) and report.get("orphan_idle") is True:
+            self._watched.pop(key)
+            self._idle_until[key] = self._owner_next_at.pop(key)
+            if len(self._idle_until) > self._watch_limit:
+                self._idle_until.popitem(last=False)
+        else:
+            self._enqueue_owner(key)
 
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
     # 函数用途: 消费单次扫描结果，分别保留进展、异常和未知状态；返回结果，异常时返回 None。
@@ -6863,75 +6901,171 @@ class _GatewayOrphanReconciler:
     # LLM: 提交时先占据节拍，执行包装器在完成后延长冷却；single-flight仍由原future维护。
     # 函数用途: 有空位且到期时提交base巡检，不把执行耗时算入下一次休息。
     def _submit_base_sweep(self, now: float) -> None:
-        if self._base_inflight is not None or now < self._base_next_at:
+        if not self._base_pending or self._base_inflight is not None or now < self._base_next_at:
             return
         executor = self._base_executor
         if executor is None:
             return
         self._base_next_at = now + self.interval
         self._base_inflight = executor.submit(self._sweep_base)
+        self._base_pending = False
 
     # LLM: 成功及异常都在future完成前写入完成时间冷却；max保留已存在的更晚预约。
     # 函数用途: 执行base巡检并保证结束后至少休息一个interval。
     def _sweep_base(self) -> dict[str, object]:
         try:
-            return self._sweep(self._base_agent, "base")
+            return self._sweep_and_check(self._base_agent, "base")
         finally:
             self._base_next_at = max(self._base_next_at, time.monotonic() + self.interval)
 
-    # LLM: 提交数量不超过真实工作者容量，并优先选择LRU里最近活动的所有者；排队冷所有者不得让刚重连的长任务等在数十次代理构造之后。
-    # 函数用途: 在有界恢复工位内优先扫描最近活跃的用户，未提交者保留到后续 tick。
+    def _enqueue_owner(self, key):
+        self._serial += 1
+        heapq.heappush(self._ready, (self._owner_next_at.get(key, 0.0), self._serial, key))
+
+    def _watch(self, owner, *, changed=False):
+        key = self._owner_key(owner)
+        if key in self._watched:
+            if changed and key in self._owner_inflight and key not in self._orphan_inflight:
+                self._changed_inflight.add(key)
+            return
+        if len(self._watched) >= self._watch_limit:
+            self._overflow = True
+            return
+        self._watched[key] = owner
+        self._owner_next_at[key] = self._idle_until.pop(key, 0.0)
+        self._enqueue_owner(key)
+
+    def _accept_changes(self, now):
+        # 只用精确 owner 根反查身份；提示不提供租用或执行权限。相同根在本拍只入队一次。
+        if not self._owners_dir:
+            return
+        end = orphan_changes.cursor()
+        while self._change_cursor < end:
+            cursor, homes, lost = orphan_changes.read(self._change_cursor)
+            self._overflow |= lost
+            for home in dict.fromkeys(homes):
+                try:
+                    parts = home.relative_to(Path(self._owners_dir).absolute()).parts
+                    if parts == ("local", "main"):
+                        self._base_pending = True
+                        continue
+                    if len(parts) == 2 and parts[0] == "local":
+                        owner = OwnerIdentity.local_user(parts[1])
+                    elif len(parts) == 4 and parts[0] == "providers" and parts[2] == "groups":
+                        owner = OwnerIdentity.provider_group(parts[1], parts[3])
+                    elif (len(parts) == 4 and parts[0] == "providers" and parts[2] == "users"
+                          and parts[1] != "local"):
+                        owner = OwnerIdentity.provider_user(parts[1], parts[3])
+                    else:
+                        continue
+                except ValueError:
+                    continue
+                if owner.owner_id == parts[-1] and owner.provider == (parts[1] if len(parts) == 4 else "local"):
+                    self._watch(owner, changed=True)
+            self._change_cursor = cursor
+        if self._overflow and len(self._watched) < self._watch_limit:
+            self._overflow = False
+            self._base_pending = True
+            self._backfill = True
+            self._cold_base = False
+            self._discovery_cursor = None
+            self._next_discovery_at = now
+
+    def _scan_owner_page(self, now):
+        if not self._owners_dir or now < self._next_discovery_at:
+            return
+        if self._cold_base:
+            self._cold_base = False
+            self._base_pending = True
+            self._next_discovery_at = now + 7200.0
+            return
+        room = self._watch_limit - len(self._watched)
+        if not room:
+            return
+        # 启动/漏信沿有界游标补齐。正常兜底每五秒至多一户，整轮结束至少休眠两小时。
+        limit = min(room, 64) if self._backfill else 1
+        self._next_discovery_at = now + (1.0 if self._backfill else 5.0)
+        deadline = time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS
+        try:
+            page = discover_owner_home_page(self._owners_dir, limit=limit, after_cursor=self._discovery_cursor)
+            for target in page.targets:
+                key = self._owner_key(target.identity)
+                if key in self._watched:
+                    self._watch(target.identity, changed=self._backfill)
+                elif owner_needs_orphan_probe(target.home_dir, deadline=deadline):
+                    self._watch(target.identity)
+                self._discovery_cursor = key
+                if time.monotonic() >= deadline:
+                    return
+            self._discovery_cursor = page.next_cursor
+            if page.next_cursor is None:
+                self._cold_base = not self._backfill
+                self._backfill = False
+                self._next_discovery_at = now + (5.0 if self._cold_base else 7200.0)
+        except Exception as exc:
+            _print_gateway_loop_error("gateway_orphan_reconcile.orphan_discovery", "orphan-reconcile", exc)
+
     def _submit_owner_sweeps(self, now: float) -> None:
-        if now >= self._next_discovery_at:
-            self._seed_owner_registry()
-            self._next_discovery_at = _next_owner_discovery_at(
-                now, self.interval, self._discovery_cursor
-            )
-        if now >= self._next_orphan_discovery_at:
-            self._discover_orphan_owners()
-            self._next_orphan_discovery_at = _next_owner_discovery_at(now, self.interval, self._orphan_cursor)
-        # Orphan supervision is a recovery controller, so it only consumes
-        # owners carrying hard runtime facts (unfinished run/task/watch/job or
-        # an interactive request). Memory-curator-only owners stay on their
-        # dedicated soft lane and must not trigger a full subagent filesystem
-        # sweep every interval.
-        owners = self._registry.hard_snapshot()
-        hard_keys = {self._owner_key(owner) for owner in owners}
-        for key in list(self._owner_next_at):
-            if key not in hard_keys and key not in self._owner_inflight:
-                self._owner_next_at.pop(key, None)
-        for key in list(self._orphan_next_at):
-            if key not in self._orphan_owners and key not in self._owner_inflight:
-                self._orphan_next_at.pop(key, None)
+        if self._bootstrap:
+            # 硬登记只在接管时采一次，包括订阅前已开工、投影尚未来得及发布的任务。
+            for owner in reversed(self._registry.hard_snapshot()):
+                self._watch(owner)
+            self._bootstrap = False
+        self._scan_owner_page(now)
         executor = self._owner_executor
         if executor is None:
             return
-        available_slots = max(0, self._owner_worker_limit - len(self._owner_inflight))
-        if available_slots <= 0:
-            return
-        # ActiveOwnerRegistry 的 LRU 顺序是旧→新；恢复优先新近交互/刚发现的 owner。孤儿名单按登记先后排在全部硬事实
-        #   owner 之后，各按自己的节拍续作：结清中途转成硬事实（收口在途、父级唤醒待消费）的 owner 仍把本轮结清走完，
-        #   同一 owner 任一时刻只有一件在途，到期的原巡检在两片之间先提交。
-        lanes = [(owner, False) for owner in reversed(owners)]
-        lanes.extend((owner, True) for owner in self._orphan_owners.values())
-        for owner, orphan in lanes:
-            key = self._owner_key(owner)
-            if key in self._owner_inflight:
-                continue
-            schedule = self._orphan_next_at if orphan else self._owner_next_at
-            if now < float(schedule.get(key, 0.0) or 0.0):
-                continue
-            schedule[key] = now + self.interval
-            if orphan:
-                self._orphan_inflight.add(key)
-            self._owner_inflight[key] = executor.submit(
-                self._settle_owner_orphans if orphan else self._sweep_owner,
-                owner,
-                "/".join(key),
-            )
-            available_slots -= 1
-            if available_slots <= 0:
+        held = []
+        try:
+            while (len(self._owner_inflight) < self._owner_worker_limit
+                   and self._ready and self._ready[0][0] <= now):
+                entry = heapq.heappop(self._ready)
+                key = entry[2]
+                if key in self._owner_inflight:
+                    held.append(entry)
+                    continue
+                self._owner_next_at[key] = now + self.interval
+                try:
+                    self._owner_inflight[key] = executor.submit(self._sweep_owner, self._watched[key], "/".join(key))
+                except Exception:
+                    self._enqueue_owner(key)
+                    raise
+        finally:
+            for entry in held:
+                heapq.heappush(self._ready, entry)
+        # 冷结清仍单飞；占位冲突最多为在途数，不扫描全部等待者。
+        for _ in range(len(self._settle_ready)):
+            if len(self._owner_inflight) >= self._owner_worker_limit:
                 break
+            key = self._settle_ready.popleft()
+            if key in self._owner_inflight:
+                self._settle_ready.append(key)
+                continue
+            try:
+                self._owner_inflight[key] = executor.submit(
+                    self._settle_owner_orphans, self._orphan_owners[key], "/".join(key))
+            except Exception:
+                self._settle_ready.appendleft(key)
+                raise
+            self._orphan_inflight.add(key)
+
+    def _sweep_and_check(self, agent, label):
+        from ..agent.agent_core.orchestration.dispatch.capability_auto_sweep import orphan_supervision_idle
+
+        report = self._sweep(agent, label)
+        if not isinstance(report, dict):
+            return report
+        try:
+            report["orphan_idle"] = orphan_supervision_idle(agent, report)
+            home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
+            if home and label != "base" and not report["orphan_idle"]:
+                quiet = getattr(getattr(agent, "config", None), "lease_stale_without_heartbeat_seconds", None)
+                report["orphan_settle_due"] = _owner_has_orphaned_subagent_run(
+                    Path(home), stale_after_seconds=quiet if type(quiet) in (float, int) and quiet > 0 else 0.0)
+        except Exception as exc:
+            report["orphan_idle"] = False
+            _print_gateway_loop_error("gateway_orphan_reconcile.idle_probe", label, exc)
+        return report
 
     def _sweep_in_target_pool(
         self,
@@ -6967,32 +7101,27 @@ class _GatewayOrphanReconciler:
         from ..agent.conversation.runtime import PENDING_WAKE_CONSUME_LIMIT_COUNT
 
         key = self._owner_key(owner)
-        pending = False
-        try:
-            pool = self._ensure_owner_pool()
-            managed = self._ensure_managed_owner_pool()
-            target_pool = _pool_for_owner(owner, pool, managed)
-            if target_pool is None:
-                return {"owner": label, "state": "owner_pool_unavailable"}
-            with self._leased_owner(owner, target_pool, managed) as scoped:
-                lifecycle = getattr(getattr(scoped, "subagents", None), "lifecycle", None)
-                home = getattr(getattr(scoped, "home_paths", None), "owner_home_dir", None)
-                if lifecycle is None or not home:
-                    return {"owner": label, "orphan_settle": "unavailable"}
-                following = lifecycle.settle_orphaned_running_page(
-                    owner_home=Path(home), after=self._orphan_settle_after.get(key, ""),
-                    deadline=time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS,
-                    limit=PENDING_WAKE_CONSUME_LIMIT_COUNT,
-                    stale_after_seconds=getattr(
-                        getattr(scoped, "config", None), "lease_stale_without_heartbeat_seconds", None),
-                )
-            pending = following is not None
-            if pending:
-                self._orphan_settle_after[key] = following
-            return {"owner": label, "orphan_settle": "pending" if pending else "complete"}
-        finally:
-            later = time.monotonic() + self.interval
-            self._orphan_next_at[key] = time.monotonic() if pending else max(self._orphan_next_at.get(key, 0.0), later)
+        pool = self._ensure_owner_pool()
+        managed = self._ensure_managed_owner_pool()
+        target_pool = _pool_for_owner(owner, pool, managed)
+        if target_pool is None:
+            return {"owner": label, "state": "owner_pool_unavailable"}
+        with self._leased_owner(owner, target_pool, managed) as scoped:
+            lifecycle = getattr(getattr(scoped, "subagents", None), "lifecycle", None)
+            home = getattr(getattr(scoped, "home_paths", None), "owner_home_dir", None)
+            if lifecycle is None or not home:
+                return {"owner": label, "orphan_settle": "unavailable"}
+            following = lifecycle.settle_orphaned_running_page(
+                owner_home=Path(home), after=self._orphan_settle_after.get(key, ""),
+                deadline=time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS,
+                limit=PENDING_WAKE_CONSUME_LIMIT_COUNT,
+                stale_after_seconds=getattr(
+                    getattr(scoped, "config", None), "lease_stale_without_heartbeat_seconds", None),
+            )
+        pending = following is not None
+        if pending:
+            self._orphan_settle_after[key] = following
+        return {"owner": label, "orphan_settle": "pending" if pending else "complete"}
 
     # LLM: 租用准确实例不续空闲期；初始化/租用/巡检失败都在finally记录完成后冷却，不影响其它owner车道。
     # 函数用途: 安全巡检单个用户，退出后至少休息一个interval，避免慢巡检无间隔重跑。
@@ -7008,7 +7137,8 @@ class _GatewayOrphanReconciler:
             target_pool = _pool_for_owner(owner, pool, managed)
             if target_pool is None:
                 return {"owner": label, "state": "owner_pool_unavailable"}
-            return self._sweep_in_target_pool(owner, label, target_pool, managed)
+            with self._leased_owner(owner, target_pool, managed) as scoped:
+                return self._sweep_and_check(scoped, label)
         finally:
             self._owner_next_at[key] = max(self._owner_next_at.get(key, 0.0), time.monotonic() + self.interval)
 
