@@ -15,6 +15,7 @@ from agent_py_agent.tests.test_scheduler_cancelled_subagent_cleanup_convergence 
     _dead_pid,
     _legacy_cancelled,
 )
+from agent_py_agent.tests.test_scheduler_claim_projection_receipts import claim_projected_wake
 from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import (
     OWNERS,
     _case,
@@ -515,7 +516,7 @@ def test_user_cancel_then_run_now_claims_fresh_round_while_old_exit_is_unknown(t
     service.enqueue_ready_runs(now=at)
     signals = agent.conversation_store.wakes.pending(limit=0)
     fresh = next(w for w in signals if w.root_task_id == new['run_id'])
-    claim = service.claim_wake(fresh, now=at).claim
+    claim = claim_projected_wake(service, fresh, now=at)
     assert claim and claim.run_id == new['run_id']
     repo.mark_run_running(claim.run_id, claim.claim_id, now=at)
     service.finish(claim, status='done', response='新轮已完成', now=at + 1)

@@ -35,6 +35,7 @@ from agent_py_agent.tests.test_scheduler_cancelled_subagent_cleanup_convergence 
     _dead_pid,
     _legacy_cancelled,
 )
+from agent_py_agent.tests.test_scheduler_claim_projection_receipts import claim_projected_wake
 from agent_py_agent.tests.test_scheduler_control_lifecycle import local_case
 
 OWNERS = ("tui-local-main", "feishu-user")
@@ -75,8 +76,7 @@ def _waiting_due_round(agent, repo, job):
     ready = max(due, float(run["dispatch_after"]))
     agent.scheduler_service.enqueue_ready_runs(now=ready)
     signal = next(row for row in agent.conversation_store.wakes.pending() if row.root_task_id == run["run_id"])
-    claim = agent.scheduler_service.claim_wake(signal, now=ready).claim
-    assert claim is not None
+    claim = claim_projected_wake(agent.scheduler_service, signal, now=ready)
     repo.mark_run_running(run["run_id"], claim.claim_id)
     agent.scheduler_service.park_waiting(claim)
     run = repo.get_active_run(run["run_id"])
@@ -85,7 +85,7 @@ def _waiting_due_round(agent, repo, job):
 
 
 # 函数用途: 子代理 runner 硬死（会话停在 running、无 session 身份）后取消当前轮：停止只能记为未确认。
-def _stuck_round(tmp_path, owner, *, alive=False, runner_pid=None):
+def _stuck_round(tmp_path, owner, *, alive=False, runner_pid=None, before_cancel=None):
     agent, repo, job = _case(tmp_path, owner)
     run = _waiting_due_round(agent, repo, job)
     child = _child(agent, run)
@@ -95,6 +95,8 @@ def _stuck_round(tmp_path, owner, *, alive=False, runner_pid=None):
                           fresh_session_id=False)
     else:
         _legacy_cancelled(agent, child, pid=_dead_pid(), session_status="running", fresh_session_id=False)
+    if before_cancel is not None:
+        before_cancel(agent, run["run_id"])
     current = repo.get_job(job["job_id"])
     repo.cancel_job_runs(job["job_id"], expected_version=current["version"])
     facts = cancel_scheduled_task(agent, repo, repo.get_active_run(run["run_id"]))
@@ -588,12 +590,28 @@ def test_self_settled_unknown_parent_reconciles_orphaned_capability_request(tmp_
     )
     from agent_py_agent.tests.test_fw41_w2_capability_and_idle_approvals import _make_blocked_run
 
-    agent, repo, job, stuck, _child_task = _stuck_round(tmp_path, owner)
-    run_id = stuck["run_id"]
-    tick = _ticker(agent, monkeypatch)
-    tick(now=float(job["next_run_at"]) - 30, steps=8)
+    # 子代理必须在原轮仍活动时创建。仅模拟该子代理已撤权后的取消投影写失败，保留待对账的旧申请。
+    pending, missed = [], []
+    close = cancellation._close_projection
+
+    def admit(agent, run_id):
+        pending.append(_make_blocked_run(agent, parent_id=run_id, root_id=run_id, depth=1))
+
+    def write_projection(agent, request, authority, **kwargs):
+        if pending and request.task.id == pending[0][0].id:
+            missed.append(request.task.id)
+            raise OSError("synthetic cancellation projection write failure")
+        return close(agent, request, authority, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cancellation, "_close_projection", write_projection)
+        agent, repo, job, stuck, _child_task = _stuck_round(tmp_path, owner, before_cancel=admit)
+        run_id = stuck["run_id"]
+        tick = _ticker(agent, patch)
+        tick(now=float(job["next_run_at"]) - 30, steps=8)
     assert repo.get_active_run(run_id) is None and repo.effect_run(run_id)["status"] == "unknown"
-    orphan, request_id = _make_blocked_run(agent, parent_id=run_id, root_id=run_id, depth=1)
+    ((orphan, request_id),) = pending
+    assert missed and agent.subagents.load(orphan.id).capability_requests[0].status == "OPEN"
 
     proof = inspect_parent_terminal(agent, run_id)
     assert proof["eligible"] and proof["proof_source"] == "scheduler.effect_run", proof
