@@ -27,6 +27,7 @@ from ..concurrency.restart_gate import (
     open_tool_gate,
     wait_until_no_executing_tools,
 )
+from . import daemon_metadata
 from .daemon_metadata import complete_process_identity
 from .gateway_state_bounds import (
     GATEWAY_STATE_MAX_BYTES,
@@ -337,6 +338,7 @@ def submit_restart_request(
         incumbent_identity = existing.get("target_process_identity")
         if (existing.get("schema") == REQUEST_SCHEMA
                 and existing.get("status") in {"pending", "cleanup_started"}
+                and not _pending_handover_expired(existing, now=current)
                 and existing.get("target_pid") == target_pid
                 and (target_identity is None or incumbent_identity in (None, target_identity))):
             if (existing.get("operation", "restart") != operation
@@ -435,6 +437,19 @@ def pending_restart_request(paths: GatewayPaths, *, pid: int, blocking: bool = T
                 or receipt.get("mode") != "checkpoint"):
             return None
     return payload if payload.get("target_pid") == pid else None
+
+
+def _pending_handover_expired(request: dict, *, now: float) -> bool:
+    # 只替换已过原回执时限、尚未进入不可逆收尾的请求。无时限不等于到期。
+    requested_at = request.get("requested_at")
+    if (request.get("status") != "pending" or type(requested_at) not in (float, int)
+            or not math.isfinite(requested_at)):
+        return False
+    receipt = request.get("restart_receipt")
+    budgets = receipt.get("budgets") if isinstance(receipt, dict) else None
+    timeout = budgets.get("handover_seconds") if isinstance(budgets, dict) else None
+    return (type(timeout) in (int, float) and math.isfinite(timeout) and timeout > 0
+            and restart_request_remaining(request, timeout, now=now) <= 0)
 
 
 def restart_request_remaining(request: dict, budget: float, *, now: float) -> float:
@@ -710,8 +725,7 @@ def _read_restart_marker(path: Path) -> dict[str, object] | None:
     return marker if isinstance(marker, dict) else None
 
 
-# LLM: 新进程启动时、启动恢复之前调用一次；只在旧进程号已不存活且标记未超过 MARKER_MAX_AGE_SECONDS 时返回标记
-# （证明是刚排空完的计划内重启）；默认仍按原时点删除标记。内部consume=False复用同一判据只读预检，不授计划重启权。
+# 预检和消费核对同一旧代。PID 可复用，出生信息未知不等于已退出。
 # 函数用途: 默认消费原完成标记；不支持B4的协调者可只读确认并保留标记，不能先删除再拒绝。
 def consume_restart_marker(
     paths: GatewayPaths,
@@ -731,11 +745,19 @@ def consume_restart_marker(
         marker = _read_restart_marker(path) or {}
     if marker.get("schema") != COMPLETED_SCHEMA or (expected_marker is not None and marker != expected_marker):
         return None
-    old_pid = int(marker.get("old_pid") or 0)
-    if old_pid <= 0 or old_pid_alive(old_pid):
+    old_pid = marker.get("old_pid")
+    if type(old_pid) is not int or old_pid <= 0:
+        return None
+    checkpoint = update_checkpoint_requested(marker)
+    if checkpoint or "old_process_identity" in marker:
+        identity = complete_process_identity(marker.get("old_process_identity"))
+        if (identity is None or identity["pid"] != old_pid
+                or daemon_metadata.process_identity_is_live(identity) is not False):
+            return None
+    elif old_pid_alive(old_pid):
+        # 仅保留不带出生记录的旧版普通排空标记；更新停机绝不降级。
         return None
     cleanup = marker.get("cleanup_result")
-    checkpoint = update_checkpoint_requested(marker)
     if checkpoint:
         if not update_checkpoint_ready(marker):
             return None

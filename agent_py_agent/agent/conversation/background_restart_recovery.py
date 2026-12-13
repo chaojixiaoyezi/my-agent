@@ -234,15 +234,14 @@ def _resolve_stores(agent, ref):
             return None
     except FileNotFoundError:
         return None
-    if owner.home_dir == Path(host.owner_home_dir):
-        store = agent.conversation_store
-        if store.storage.root != conversation_root:
-            return None
-        return host, store
+    same_owner = owner.home_dir == Path(host.owner_home_dir)
+    if same_owner and agent.conversation_store.storage.root == conversation_root:
+        return host, agent.conversation_store
+    # 交接前后的 cwd 可以不同。冷热 owner 都只重开原 owner 规范 workspace 下的已有会话库。
     if (conversation_root.name != "conversations"
             or conversation_root.parent.parent != owner.workspace_dir / "runtime" / "workspaces"):
         return None
-    home = home_paths_with_owner(host, owner)
+    home = host if same_owner else home_paths_with_owner(host, owner)
     return home, ConversationStore(conversation_root, initialize=False, compact_root=home.owner_compact_dir)
 
 

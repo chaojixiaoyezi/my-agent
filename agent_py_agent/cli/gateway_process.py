@@ -545,13 +545,15 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
     scan = startup.scan if startup is not None else ProcessingRecoveryScan()
     config = agent.config
     planned_restart = restart_marker is not None
+    notices = {} if checkpoint else None
+
     def processing_page():
         with measure_restart_startup("request_continuation"):
             return recover_gateway_processing_slice(
                 paths, scan, _RecoveryContext(
                     time.time(), _non_negative_int(config.gateway_request_max_attempts, default=1),
                     max(1, int(config.gateway_processing_timeout_seconds or 1)), True, agent, None,
-                    planned_restart=planned_restart, update_notices={} if checkpoint else None,
+                    planned_restart=planned_restart, update_notices=notices,
                 ),
                 limit=getattr(config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries),
                 slice_ms=getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms),
@@ -564,14 +566,10 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
             check_update_predecessor(restart_marker)
         report = processing_page()
         if checkpoint:
-            def next_user_slice():
-                if scan.more:
-                    extra = processing_page()
-                    report.load_errors.extend(extra.load_errors)
-                    for key, count in extra.summary.items():
-                        report.summary[key] += count
-
-            _resume_update_checkpoint(agent, paths, restart_marker, next_user_slice)
+            # 正常宿主只做首个用户页，其余沿原游标交给恢复车道，不按后台引用数量追加启动工作。
+            if startup is None and scan.more:
+                _finish_uncoordinated_user_pages(agent, scan, processing_page, report)
+            _resume_update_checkpoint(agent, paths, restart_marker)
     except BaseException:
         scan.close()
         raise
@@ -611,7 +609,28 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
     return requeued, pid
 
 
-def _resume_update_checkpoint(agent, paths, marker, next_user_slice):
+def _finish_uncoordinated_user_pages(agent, scan, processing_page, report):
+    """没有后续车道时才同步走完首轮游标。持续忙项超过就绪预算则保留交接标记。"""
+    budget = _gateway_ready_budget_seconds(agent, None)
+    stalled_until = time.monotonic() + budget
+    while scan.more:
+        delay = scan.confirmation_delay()
+        if delay:
+            time.sleep(min(delay, max(0.0, stalled_until - time.monotonic())))
+        if time.monotonic() >= stalled_until:
+            raise TimeoutError("用户回合恢复持续未推进，已保留更新交接标记。请核对处理目录的可用性后重试。")
+        extra = processing_page()
+        report.load_errors.extend(extra.load_errors)
+        for key, count in extra.summary.items():
+            report.summary[key] += count
+        if any(count for key, count in extra.summary.items() if key != "checked"):
+            stalled_until = time.monotonic() + budget
+        elif scan.more and scan.confirmation_delay() is None:
+            # 普通忙项不带确认退避，不在启动线程连续抢同一把文件锁。
+            time.sleep(min(0.01, max(0.0, stalled_until - time.monotonic())))
+
+
+def _resume_update_checkpoint(agent, paths, marker):
     # Original wake/attempt proofs must be consumed before the generic dead-run sweep.
     # Process the first user page first, then due runs before ordinary background work.
     from ..agent.conversation.background_restart_recovery import recover_update_pages
@@ -626,7 +645,6 @@ def _resume_update_checkpoint(agent, paths, marker, next_user_slice):
                     marker["request_id"], len(page["rejected"]),
                     sorted({item["reason"] for item in page["rejected"]}),
                 )
-            next_user_slice()
         if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=marker) is None:
             raise RuntimeError("更新停机交接标记已变更，未启动通用恢复。")
 
@@ -1154,6 +1172,7 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
     report = _finish_gateway_run_cleanup(request, host_stop, natural_drain=natural_drain, finish_http=finish_http,
                                          finish_mcp=finish_mcp)
     if checkpoint:
+        background.finalize_update_commits()
         report["update_resume_refs"] = candidates
     return report
 

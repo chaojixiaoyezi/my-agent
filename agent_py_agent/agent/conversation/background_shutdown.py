@@ -522,6 +522,7 @@ class BackgroundShutdown:
         self._restart_handoff_approved = False
         self._restart_deadline: float | None = None
         self._update_checkpoint = False
+        self._update_commit_refs: list[tuple[BackgroundSlice, list[dict]]] = []
 
     @contextmanager
     def commit_scope(self):
@@ -582,11 +583,26 @@ class BackgroundShutdown:
             for item in self.slices:
                 if item.finished:
                     continue
-                refs.extend(item.checkpoint_candidates(runner_start))
-                if not item.commit_depth:
+                candidates = list(item.checkpoint_candidates(runner_start))
+                if not candidates:
+                    # 调度器可能刚领取但还没绑定会话。没有交接引用时原片必须自行归还领取。
+                    continue
+                refs.extend(candidates)
+                if item.commit_depth:
+                    self._update_commit_refs.append((item, candidates))
+                else:
                     item.restart_parked = True
             self._restart_handoff_approved = True
             return refs
+
+    def finalize_update_commits(self):
+        """只复核冻结时正在提交的原片；不重采已释放或迟到的领取，不再等待。"""
+        with self.lock:
+            for item, candidates in self._update_commit_refs:
+                if not item.commit_depth:
+                    for ref in candidates:
+                        ref["commit_unsettled"] = False
+            self._update_commit_refs.clear()
 
     def pause_for_restart(self, *, deadline=None, cleanup_deadline=None, stop_requested=lambda: False):
         """关闭新片准入，给原工作自然收尾时间；可逆阶段不发送中断。"""

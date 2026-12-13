@@ -9,15 +9,18 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 import threading
 import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..common.heartbeat import process_start_time, start_time_matches
 from ..scheduler.repository import _process_state
+from .identity import runtime_db_identity
 from .operations import RuntimeConflictError
 
 _EPOCH = uuid.uuid4().hex
@@ -31,6 +34,21 @@ class _ExecutorScope:
     repo: Any
     run_id: str
     attempt_id: str
+    db_path: Path | None
+    db_identity: tuple[int, int] | None
+
+    def can_reopen(self) -> bool:
+        path = self.db_path
+        if path is None or self.db_identity is None or path != self.repo.db_path:
+            return False
+        try:
+            info = path.lstat()
+            return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    and (info.st_dev, info.st_ino) == self.db_identity
+                    and path.resolve(strict=True) == path
+                    and runtime_db_identity(path) == self.db_identity)
+        except (OSError, RuntimeError):
+            return False
 
 
 _ACTIVE: dict[str, _ExecutorScope] = {}
@@ -52,8 +70,14 @@ def attempt_executor(repo: Any, run_id: str, attempt_id: str):
         "pid": os.getpid(), "start_time": process_start_time(os.getpid()),
         "status": "running", "started_at": time.time(),
     }
+    # 只给停机诊断保留原物理库身份；观察失败不改变正常执行，也不在登记锁内做 I/O。
+    path = getattr(repo, "db_path", None)
+    try:
+        identity = runtime_db_identity(path) if isinstance(path, Path) and path.is_absolute() else None
+    except OSError:
+        identity = None
     with _LOCK:
-        _ACTIVE[token] = _ExecutorScope(threading.current_thread(), repo, run_id, attempt_id)
+        _ACTIVE[token] = _ExecutorScope(threading.current_thread(), repo, run_id, attempt_id, path, identity)
     try:
         _write_executor(repo, run_id, attempt_id, executor, starting=True)
         try:
@@ -182,11 +206,12 @@ def mark_in_process_executors_host_shutdown(*, deadline: float | None = None) ->
 def _mark_host_shutdown(token: str, scope: _ExecutorScope, *, deadline=None) -> int:
     repo = scope.repo
     if deadline is not None:
-        # The first lock is taken by transaction() itself. Never initialize a DB or
-        # wait for a busy writer just to add a best-effort diagnostic on the way out.
-        repo = type(repo)(repo.db_path, existing_only=True, existing_write_busy_timeout_ms=0)
+        # 只对原库做零等待诊断。重开前核查路径和身份，进入原代次门后再核一次。
+        if not scope.can_reopen() or time.monotonic() >= deadline:
+            return 0
+        repo = type(repo)(scope.db_path, existing_only=True, existing_write_busy_timeout_ms=0)
     with repo.transaction() as conn:
-        if deadline is not None and time.monotonic() >= deadline:
+        if deadline is not None and (time.monotonic() >= deadline or not scope.can_reopen()):
             return 0
         row = conn.execute(
             "SELECT a.metadata_json FROM agent_attempts a JOIN agent_runs r ON r.agent_run_id=a.agent_run_id "
@@ -196,6 +221,8 @@ def _mark_host_shutdown(token: str, scope: _ExecutorScope, *, deadline=None) -> 
         metadata = json.loads(row["metadata_json"] or "{}") if row is not None else {}
         executor = metadata.get("executor")
         if not isinstance(executor, dict) or executor.get("token") != token or executor.get("status") != "running":
+            return 0
+        if deadline is not None and time.monotonic() >= deadline:
             return 0
         metadata["executor"] = {**executor, "host_shutdown": {"pid": os.getpid(), "marked_at": time.time()}}
         conn.execute("UPDATE agent_attempts SET metadata_json=? WHERE attempt_id=?",

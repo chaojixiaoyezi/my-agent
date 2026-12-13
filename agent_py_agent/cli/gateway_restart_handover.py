@@ -16,7 +16,7 @@ from pathlib import Path
 
 from ..agent.common.json_io import check_io_deadline
 from ..agent.conversation.background_shutdown import SHUTDOWN_WAIT_SECONDS
-from ..agent.gateway_parts import is_pid_alive, wait_for_pid_exit
+from ..agent.gateway_parts import daemon_metadata, is_pid_alive, wait_for_pid_exit
 from ..agent.gateway_parts.daemon_control import (
     GATEWAY_SERVICE_RESTART_EXIT_CODE,
     build_process_identity,
@@ -717,8 +717,8 @@ def checkpoint_stop_for_update(agent, paths, pid, *, started_at, timeout=None):
 
 
 def safe_stop_for_update(agent, paths, pid, *, update_deadline=None):
-    original_identity = build_process_identity(pid)
-    if original_identity.get("start_time") is None:
+    original_identity = daemon_metadata.complete_process_identity(build_process_identity(pid))
+    if original_identity is None or original_identity["pid"] != pid:
         print(f"GATEWAY_RESTART_IDENTITY_UNCONFIRMED：无法确认原进程 PID {pid} 的出生身份，尚未提交更新停机。"
               "请用 my-agent gateway status 核验原实例后再更新。", file=sys.stderr)
         return 2
@@ -758,14 +758,13 @@ def safe_stop_for_update(agent, paths, pid, *, update_deadline=None):
         if phase.get('request_id')==request_id and phase.get('phase') in {'cancelled', 'cleanup_failed'}:
             _report_unsuccessful_drain({**phase, "restart_receipt": phase.get("restart_receipt") or state.get("restart_receipt")}, pid)
             return 2
-        # 先核 PID 再读最终标记，避免先读到 pending、下一刻见 PID 已退而误拒。
-        alive = is_pid_alive(pid)
+        # 先核原代再读最终标记；同号新进程不是前驱，无法确认时仍等原预算。
+        alive = daemon_metadata.process_identity_is_live(original_identity) is not False
         marker_report = read_json_file_report(restart_completed_path(paths), blocking=False)
         marker = marker_report.payload or {}
         cleanup = marker.get('cleanup_result') or {}
         original = (marker.get('request_id') == request_id and marker.get('old_pid') == pid
                     and marker.get('operation') == 'stop_for_update'
-                    and original_identity.get('start_time') is not None
                     and marker.get('old_process_identity') == original_identity
                     and cleanup.get('handover_allowed') is True)
         safe_background = (cleanup.get('status') == 'safe_background_handoff'
