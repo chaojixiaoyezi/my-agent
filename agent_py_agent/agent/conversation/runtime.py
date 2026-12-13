@@ -3596,6 +3596,8 @@ def _is_scheduler_attention_wake(signal: WakeSignal) -> bool:
 def _scheduled_wake_waits_for_user_turn(scheduler, signal, current):
     # 会话车道由执行范围决定，手动触发等排队轮次与到期轮次都不能越过同一前台。
     # 这里只做让行提示，真正执行仍须经过两层持久领取。
+    if getattr(signal, "reason", None) == USER_INPUT_YIELD_WAKE_REASON:
+        return _yielded_wake_waits_for_user_turn(scheduler, signal, current)
     if (not _is_scheduler_wake_signal(signal) or _is_scheduler_attention_wake(signal)
             or cached_owner_delivery(signal) is not None):
         return False
@@ -3611,12 +3613,54 @@ def _scheduled_wake_waits_for_user_turn(scheduler, signal, current):
     from ..scheduler.policy import queue_expired
 
     run = repo.get_active_run(signal.root_task_id, include_clock=False)
-    return bool(run and run["status"] == "queued"
-                and run["job_id"] == metadata.get("scheduler_job_id")
-                and run["thread_id"] == signal.thread_id and run["wake_signal_id"] == signal.wake_signal_id
-                and not run.get("started_at") and not run.get("cancel_requested_at")
-                and not queue_expired(run, current)
-                and not _background_claim_scope_id(scheduler.store, signal.thread_id, signal.root_task_id))
+    if not (run and run["status"] == "queued"
+            and run["job_id"] == metadata.get("scheduler_job_id")
+            and run["thread_id"] == signal.thread_id and run["wake_signal_id"] == signal.wake_signal_id
+            and not run.get("started_at") and not run.get("cancel_requested_at")
+            and not queue_expired(run, current)
+            and not _background_claim_scope_id(scheduler.store, signal.thread_id, signal.root_task_id)):
+        return False
+    return _due_waits_for_turn_boundary(scheduler, run, current)
+
+
+def _yielded_wake_waits_for_user_turn(scheduler, signal, current):
+    # 每个工具轮仍可主动让出。续跑唤醒号不同于首片，只能沿同一有效任务和 waiting 轮次继承原计划年龄。
+    if not (user_input_turn_on_lane(scheduler.store, signal.thread_id, agent=scheduler.runtime.agent)
+            or scheduler.store.claims.foreground_blocks_background(signal.thread_id, current=current)):
+        return False
+    from .technical_continuation import user_input_yield_wake_valid
+
+    service = getattr(scheduler, "scheduler_service", None)
+    repo = getattr(service, "repository", None)
+    if repo is None or not user_input_yield_wake_valid(scheduler.store, signal):
+        return True
+    metadata = signal.metadata
+    run = repo.get_active_run(signal.root_task_id, include_clock=False)
+    if not (run and run.get("status") == "waiting" and run.get("started_at")
+            and run.get("run_id") == signal.root_task_id and run.get("thread_id") == signal.thread_id
+            and run.get("job_id") == metadata.get("scheduler_job_id") and metadata.get("yielded_wake_signal_id")
+            and run.get("use_llm") is True and not run.get("cancel_requested_at")
+            and not _background_claim_scope_id(scheduler.store, signal.thread_id, signal.root_task_id)):
+        return True
+    return _due_waits_for_turn_boundary(scheduler, run, current)
+
+
+def _due_waits_for_turn_boundary(scheduler, run, current):
+    if run.get("trigger") != "due":
+        return True
+    # 只扣除计划错峰；dispatch_after 还可能包含真实预留延迟，不能据此重新开始等候。
+    from ..scheduler.schedule import monitor_pickup_at
+
+    eligible = monitor_pickup_at(run, owner_id=scheduler.scheduler_service.repository.owner["id"],
+                                 window_seconds=scheduler.scheduler_service.monitor_jitter_window_seconds)
+    if current - eligible <= scheduler.scheduler_service.slow_transition_seconds():
+        return True
+    try:
+        claim, error = scheduler.store.claims.load_report(run["thread_id"])
+    except (KeyError, OSError):
+        return True
+    # 任何在跑（含已过期、已钉住）或无法确认的车道都不是回合边界。这里不修改或夺取租约。
+    return error is not None or bool(claim and claim.get("status") not in ("finished", "failed", "cancelled"))
 
 
 # LLM: pending wake 的 runnable limit 必须在 recovery-block 过滤后计算，且被
@@ -3735,11 +3779,6 @@ def _skip_pending_wake_signal(
         return True
     from .input_dependencies import task_has_waiting_input
     if signal.reason not in {'task_input_resolved', 'incoming_channel_message', 'session_message'} and task_has_waiting_input(scheduler.runtime.agent, signal.root_task_id):
-        return True
-    if signal.reason == USER_INPUT_YIELD_WAKE_REASON and user_input_turn_on_lane(
-        scheduler.store, signal.thread_id, agent=scheduler.runtime.agent,
-    ):
-        # 让出续跑排在用户回合之后（S11）：本拍不跑、不消费，用户回合离开车道后的下一拍再领。
         return True
     if current < scheduler._wake_retry_after.get(signal.wake_signal_id, 0.0):
         return True
@@ -4417,29 +4456,48 @@ def _consume_due_policies(
             reports.append(report)
 
 
-def _gateway_ready_wakes(scheduler, page, deadline):
-    """先让原分页取得工位，空位再查本次派发已确认的信号，不等目录游标绕回。"""
-    yield from page
-    if time.monotonic() >= deadline:
-        return
-    hints = scheduler.__dict__.pop("_gateway_scheduler_wake_ids", ())
-    if not hints:
-        return
+def _gateway_ready_wakes(scheduler, limit, deadline, ready):
+    """优先核对本拍确认的唤醒。提示占满工位时下拍先还目录一页，避免普通唤醒饥饿。"""
     from ..runtime_errors import DataCorruptionError
     from ..scheduler.service import is_scheduler_run_wake
 
-    seen = {signal.wake_signal_id for signal in page}
-    for wake_id in hints:
+    seen = set()
+
+    def directory():
+        if time.monotonic() >= deadline:
+            return
+        cursor = getattr(scheduler, "_gateway_ready_wake_cursor", None)
+        if cursor is None or cursor.done:
+            cursor = scheduler.store.wakes.planning_pending_cursor()
+            scheduler._gateway_ready_wake_cursor = cursor
+        # 提示已占的工位不可再次传给游标，免得提前移走来不及检查的普通唤醒。
+        remaining = max(1, min(limit - len(ready), 16))
+        for signal in cursor.page(limit=remaining, deadline=deadline):
+            if signal.wake_signal_id not in seen:
+                seen.add(signal.wake_signal_id)
+                yield signal
+
+    page_first = scheduler.__dict__.pop("_gateway_ready_page_due", False)
+    if page_first:
+        yield from directory()
+    hints = getattr(scheduler, "_gateway_scheduler_wake_ids", ())
+    for index, wake_id in enumerate(hints):
         if time.monotonic() >= deadline:
             break
+        scheduler._gateway_scheduler_wake_ids = hints[index + 1:]
         if wake_id in seen:
             continue
         try:
             signal = scheduler.store.wakes.pending_one(wake_id, deadline=deadline)
         except (OSError, ValueError, DataCorruptionError):
-            continue  # 提示不接管坏行或锁忙，原派发和目录游标仍会复核。
+            continue  # 失效提示不接管原队列或消费资格。
         if signal is not None and signal.wake_signal_id == wake_id and is_scheduler_run_wake(signal):
+            seen.add(wake_id)
+            scheduler._gateway_ready_page_due = True
             yield signal
+    if not page_first and time.monotonic() < deadline:
+        scheduler.__dict__.pop("_gateway_ready_page_due", None)
+        yield from directory()
 
 
 # LLM: Ready-thread discovery may inspect durable sources but must not claim, consume, or run them;
@@ -4471,15 +4529,10 @@ def _ready_background_thread_ids(
 
     if deadline is None:
         signals = scheduler.store.wakes.pending(limit=0)
-    elif time.monotonic() < deadline:
-        wake_cursor = getattr(scheduler, "_gateway_ready_wake_cursor", None)
-        if wake_cursor is None or wake_cursor.done:
-            wake_cursor = scheduler.store.wakes.planning_pending_cursor()
-            scheduler._gateway_ready_wake_cursor = wake_cursor
-        page = wake_cursor.page(limit=max(1, min(limit, 16)), deadline=deadline)
-        signals = _gateway_ready_wakes(scheduler, page, deadline)
     else:
-        return ()
+        # 准备阶段的单次 I/O 可能越过截止点。只给唤醒补一个有界读片，观察和策略仍用原截止点。
+        wake_deadline = max(deadline, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
+        signals = _gateway_ready_wakes(scheduler, limit, wake_deadline, ready)
     for signal in signals:
         if limit > 0 and len(ready) >= limit:
             break
@@ -4730,6 +4783,8 @@ class _BackgroundSchedulerThreadLaneMixin:
                 or (callable(scheduler_pending) and scheduler_pending())
                 or self.__dict__.get("_wake_reconcile_job") is not None
                 or self.__dict__.get("_wake_reconcile_retry", False)
+                or bool(getattr(self, "_gateway_scheduler_wake_ids", ()))
+                or bool(getattr(self, "_gateway_ready_page_due", False))
                 or (cursor is not None and not cursor.done)
                 or getattr(self, "_gateway_ready_observations_incomplete", False)
                 or bool(getattr(self, "_gateway_ready_progress_names", ()))
@@ -4745,6 +4800,7 @@ class _BackgroundSchedulerThreadLaneMixin:
             cursor.close()
             self._gateway_ready_wake_cursor = None
         self.__dict__.pop("_gateway_scheduler_wake_ids", None)
+        self.__dict__.pop("_gateway_ready_page_due", None)
         self._gateway_ready_observation_cursor = None
         self._gateway_ready_observations_incomplete = False
         self._gateway_ready_progress_names = []
@@ -5326,8 +5382,9 @@ class _BackgroundSchedulerTickMixin:
                         now=now, deadline=deadline, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT,
                     )
                     if wake_ids:
-                        # 只留最近一页定位提示。执行权仍取自原唤醒、调度租约和会话车道。
-                        self._gateway_scheduler_wake_ids = wake_ids
+                        # 未核验提示排在新提示之前，合并后最多保留一页；溢出仍由持久目录补读。
+                        previous = getattr(self, "_gateway_scheduler_wake_ids", ())
+                        self._gateway_scheduler_wake_ids = tuple(dict.fromkeys((*previous, *wake_ids)))[:PENDING_WAKE_CONSUME_LIMIT_COUNT]
         except (OwnerQuotaUnavailable, SchedulerStoreBusyError, AssetLockBusy) as exc:
             if isinstance(exc, OwnerQuotaUnavailable):
                 reason = exc.reason_code or "owner_quota_unavailable"

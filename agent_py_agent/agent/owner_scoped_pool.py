@@ -347,6 +347,7 @@ class OwnerScopedAgentPool:
         self._mcp_lifecycle_lock = threading.RLock()
         self._last_used: dict[tuple, float] = {}
         self._pins: dict[int, int] = {}
+        self._planner_pins = OrderedDict()
         self._retired_agents: dict[int, Any] = {}
         self._mcp_closing: dict[int, threading.Event] = {}
         self._building: dict[tuple, Future] = {}
@@ -454,7 +455,7 @@ class OwnerScopedAgentPool:
                 )
                 fits, ready = (True, []) if in_pool or identity in self._retired_agents else _pool_make_room_locked(self, hard=True)
                 if fits:
-                    self._pins[identity] = self._pins.get(identity, 0) + 1
+                    self._pin_result_locked(agent, pin=True)
                 if fits and not in_pool:
                     self._retired_agents[identity] = agent
                     closing_map = getattr(self, "_mcp_closing", None)
@@ -487,6 +488,7 @@ class OwnerScopedAgentPool:
                 self._pins[identity] = count
             else:
                 self._pins.pop(identity, None)
+                self._planner_pins.pop(identity, None)
                 if identity in self._retired_agents:
                     ready = self._retire_agent_locked(agent)
             for key, value in (*self._hard_agents.items(), *self._soft_agents.items()):
@@ -679,8 +681,17 @@ class OwnerScopedAgentPool:
     # 函数用途: 在缓存仍持有对象时登记一个租用，供命中和构建发布共用。
     def _pin_result_locked(self, agent: Any, *, pin: bool) -> Any:
         if pin:
-            self._pins[id(agent)] = self._pins.get(id(agent), 0) + 1
+            identity = id(agent)
+            if not self._pins.get(identity):
+                self._planner_pins[identity] = None
+            self._pins[identity] = self._pins.get(identity, 0) + 1
         return agent
+
+    def take_planner_pins(self, limit):
+        """只交付从空闲变为租用的实例；末次归还也删去尚未消费的提示。"""
+        with self._lock:
+            pending = self._planner_pins
+            return [pending.popitem(last=False)[0] for _ in range(min(limit, len(pending)))]
 
     # LLM: Lifecycle-before-pool order remains; consume reservation, publish/select and optionally pin before releasing the same pool mutex.
     # 函数用途: 存放初始化结果并回收被逐出或未采用实例的MCP资源，仍保护在途租用。
@@ -839,6 +850,7 @@ class ActiveOwnerRegistry:
         self._recorded_at: dict[tuple, float] = {}
         # S4-5g：owner 新活动时刻（真实入站、到期调度认领等），后台发现补登记不推进；后台规划器的空闲退避只看它。
         self._activity_at: dict[tuple, float] = {}
+        self._planner_activity = OrderedDict()
         # B5B：上一次 record 里离表（被逐出、软满被拒）却留下时刻项的键（每次 record 至多一个）；
         #   下一次 record 开头只删这些，两张时刻表不再每次整表重建。
         self._unlisted: list[tuple] = []
@@ -859,6 +871,9 @@ class ActiveOwnerRegistry:
             self._recorded_at[key] = time.monotonic()
             if not _DISCOVERY_RECORD_SCOPE.get():
                 self._activity_at[key] = self._recorded_at[key]
+                self._planner_activity[key] = None
+                if len(self._planner_activity) > self._max_owners:
+                    self._planner_activity.popitem(last=False)
             if hard:
                 existing = self._hard.get(key)
                 if existing is not None:
@@ -902,9 +917,16 @@ class ActiveOwnerRegistry:
             self._soft.pop(key, None)
             self._recorded_at.pop(key, None)
             self._activity_at.pop(key, None)
+            self._planner_activity.pop(key, None)
             return True
         finally:
             self._lock.release()
+
+    def take_planner_activity(self, limit):
+        """只交付新入站/到期活动；登记表和原时刻仍供其他读者使用。"""
+        with self._lock:
+            pending = self._planner_activity
+            return [pending.popitem(last=False)[0] for _ in range(min(limit, len(pending)))]
 
     def snapshot(self) -> list[Any]:
         """全部在表 owner(硬先软后),按 LRU 活跃序。"""

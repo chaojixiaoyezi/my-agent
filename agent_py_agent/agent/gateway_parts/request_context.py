@@ -122,11 +122,90 @@ class GatewayAskRunContext:
     resolved_preflight: GatewayConversationContext | None = field(default=None, kw_only=True, repr=False)
 
 
+# 只留不可变的车道定位信息。跨 owner 共享解析结果，绝不保存正文或会话解析结果。
+_ADMITTED_LANES: OrderedDict[Path, tuple] = OrderedDict()
+
+
+def _admitted_lane(row, request_id):
+    from .request_owner_binding import frozen_request_owner
+
+    if (not row or row.get("id") != request_id or row.get("kind", "ask") != "ask"
+            or row.get("cancel_requested") or row.get("request_identity_error")
+            or row.get("status") != "processing" or row.get("turn_phase") != "open"):
+        return ()
+    try:
+        owner = frozen_request_owner(row)
+    except DataCorruptionError:
+        return ()
+    if owner is None:
+        return ()
+    claim = row.get("conversation_claim")
+    if claim is not None:
+        if (isinstance(claim, dict) and claim.get("schema_version") == "gateway_conversation_claim.v1"
+                and claim.get("request_id") == request_id and claim.get("task_id") == f"gateway:{request_id}"
+                and isinstance(claim.get("thread_id"), str) and claim["thread_id"]):
+            return owner, claim["thread_id"], ()
+        return ()
+    conversation = row.get("conversation")
+    if not isinstance(conversation, dict):
+        return ()
+    thread = conversation.get("thread_id")
+    if thread:
+        return (owner, thread, ()) if isinstance(thread, str) else ()
+    if not conversation.get("channel_conversation_id"):
+        return ()
+    return owner, "", (str(conversation.get("channel") or "chat"), str(conversation["channel_conversation_id"]),
+                       str(conversation.get("channel_user_id") or "local-cli"))
+
+
+def _processing_stamp(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _processing_lane(entry):
+    from .io import read_json_file_report, read_json_snapshot
+
+    path = Path(entry.path)
+    info = entry.stat(follow_symlinks=False)
+    if not stat.S_ISREG(info.st_mode):
+        return ()
+    stamp = _processing_stamp(info)
+    with _HISTORY_REPAIR_LOCK:
+        cached = _ADMITTED_LANES.get(path)
+        if cached is not None and cached[0] == stamp:
+            _ADMITTED_LANES.move_to_end(path)
+            return cached[1]
+    for _ in range(2):
+        report = read_json_file_report(path, context="gateway.s11.admitted_request", blocking=False)
+        if report.lock_busy:
+            # processing 写者原子发布。只读提示不等文件锁，后续持久领取仍须独立核验。
+            report = read_json_snapshot(path, context="gateway.s11.admitted_request", trusted_root=path.parent)
+        current = path.lstat()
+        if not stat.S_ISREG(current.st_mode):
+            return ()
+        observed = _processing_stamp(current)
+        if observed == stamp:
+            if report.load_error or not report.payload:
+                return ()
+            lane = _admitted_lane(report.payload, path.stem)
+            break
+        # DirEntry 会记住第一次 stat；普通更新改用刚核实的版本重读，不复用旧提示。
+        stamp = observed
+    else:
+        # 连续更新时仅取一次当前原子快照作让行提示，不把它绑定到未经核实的版本。
+        report = read_json_snapshot(path, context="gateway.s11.admitted_request", trusted_root=path.parent)
+        return () if report.load_error or not report.payload else _admitted_lane(report.payload, path.stem)
+    with _HISTORY_REPAIR_LOCK:
+        _ADMITTED_LANES[path] = stamp, lane
+        _ADMITTED_LANES.move_to_end(path)
+        if len(_ADMITTED_LANES) > _HISTORY_REPAIR_LIMIT:
+            _ADMITTED_LANES.popitem(last=False)
+    return lane
+
+
 def admitted_user_input_on_lane(agent: object, thread_id: str) -> bool:
     """只读取当前准入请求，按宿主冻结的 owner 和会话归属确认用户回合。"""
-    from .io import read_json_file_report
     from .paths import gateway_paths
-    from .request_owner_binding import frozen_request_owner
 
     if not getattr(getattr(agent, "config", None), "gateway_workspace", None):
         return False
@@ -142,51 +221,29 @@ def admitted_user_input_on_lane(agent: object, thread_id: str) -> bool:
             return False
     paths = gateway_paths(agent)
 
-    def matches(path):
-        report = read_json_file_report(path, context="gateway.s11.admitted_request")
-        row = report.payload
-        if (report.load_error or not row or row.get("id") != path.stem or row.get("kind", "ask") != "ask"
-                or row.get("cancel_requested") or row.get("request_identity_error")):
-            return False
-        if row.get("status") != "processing" or row.get("turn_phase") != "open":
-            return False
+    def matches(entry):
         try:
-            if frozen_request_owner(row) != identity:
-                return False
-        except DataCorruptionError:
+            lane = _processing_lane(entry)
+        except OSError:
+            return False  # 该请求已经离开处理队列，继续核对其它文件。
+        if not lane or lane[0] != identity:
             return False
-        claim = row.get("conversation_claim")
-        if claim is not None:
-            return (isinstance(claim, dict) and claim.get("schema_version") == "gateway_conversation_claim.v1"
-                    and claim.get("request_id") == path.stem and claim.get("task_id") == f"gateway:{path.stem}"
-                    and claim.get("thread_id") == thread_id)
-        conversation = row.get("conversation")
-        if not isinstance(conversation, dict):
-            return False
-        if conversation.get("thread_id"):
-            return conversation["thread_id"] == thread_id
-        return bool(conversation.get("channel_conversation_id")) and channel_thread(conversation) == thread_id
-
-    def channel_thread(conversation):
+        _, thread, route = lane
+        if thread:
+            return thread == thread_id
         store = getattr(agent, "conversation_store", None)
         if store is None:
-            return ""
+            return False
         selected, error = store.threads.resolve_report(
-            channel=str(conversation.get("channel") or "chat"),
-            channel_conversation_id=str(conversation["channel_conversation_id"]),
-            channel_user_id=str(conversation.get("channel_user_id") or "local-cli"),
+            channel=route[0], channel_conversation_id=route[1], channel_user_id=route[2],
         )
-        return selected.thread_id if selected is not None and not error else ""
+        return selected is not None and not error and selected.thread_id == thread_id
 
-    # processing 只包含活跃请求。已结算的历史和待准入队列不参与轮询。
     try:
         with os.scandir(paths.processing) as entries:
-            if any(entry.name.endswith(".json") and entry.is_file(follow_symlinks=False)
-                   and matches(Path(entry.path)) for entry in entries):
-                return True
+            return any(entry.name.endswith(".json") and matches(entry) for entry in entries)
     except OSError:
-        pass
-    return False
+        return False
 
 
 # LLM: 这里只表示准确请求、目标或活动任务选出的合格工作区，不证明当前回合已执行任务；生命周期仍在首个可升级工具调用时激活。

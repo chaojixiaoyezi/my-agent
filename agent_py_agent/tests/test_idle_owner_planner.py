@@ -74,7 +74,12 @@ def test_paged_cooling_respects_retry_and_schedule(planner, monkeypatch):
     monkeypatch.setattr(supervisor, "_thread_lane_can_retry", lambda *a: False)
     monkeypatch.setattr(supervisor, "_planner_sqlite_scope", lambda key: nullcontext())
     schedule = [True, True, None]
-    monkeypatch.setattr(loops, "owner_wake_schedule", lambda *a: tuple(schedule))
+
+    def read_schedule(owner_home, owner_id, store_root, *, planner_deadline):
+        assert clock[0] < planner_deadline <= 110
+        return tuple(schedule)
+
+    monkeypatch.setattr(loops, "owner_wake_schedule", read_schedule)
 
     def plan():
         supervisor._owner_next_check_at = {}

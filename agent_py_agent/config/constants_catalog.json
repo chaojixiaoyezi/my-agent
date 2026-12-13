@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2037,
+  "count": 2039,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8714,6 +8714,14 @@
       "unit": "字符",
       "category": "其它",
       "description": "存储记录预览正文的最大字符数；列表/详情展示时截断，避免整篇内容进展示。"
+    },
+    {
+      "name": "MAX_SCHEDULE_ROOT_COUNT",
+      "file": "agent_py_agent/agent/local_storage/owner_read_index.py",
+      "value": 1024,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "日程没有逐条确认者；凭据与可丢弃的调度提示分离。容量与规划快照一致。"
     },
     {
       "name": "_ANCHOR_BYTES",
