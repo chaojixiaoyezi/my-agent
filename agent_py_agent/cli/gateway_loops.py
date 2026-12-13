@@ -4724,16 +4724,11 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         active = {id(agent): agent for agent in pool.hard_agents() if id(agent) not in missed}
         if managed is not None:
             active.update((id(agent), agent) for agent in managed.hard_agents() if id(agent) not in missed)
+        from ..agent.gateway_parts.owner_retention import release_owner_scheduler
+
         for key in list(self._owner_schedulers):
             if key not in active and not self._active_threads_for_owner(key):
-                scheduler = self._owner_schedulers.pop(key)
-                self._learning_repair_pending.pop(id(scheduler), None)
-                self._scheduler_history_pending.pop(id(scheduler), None)
-                self._scheduler_history_results.pop(id(scheduler), None)
-                close_planning = getattr(scheduler, "close_gateway_ready_planning", None)
-                if close_planning is not None:
-                    close_planning()
-                self._drop_owner_planner_scope(key)
+                release_owner_scheduler(self, key)
         for key, scoped_agent in active.items():
             if key not in self._owner_schedulers:
                 try:

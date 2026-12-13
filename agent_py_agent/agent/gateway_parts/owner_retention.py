@@ -265,16 +265,36 @@ def _verify_owner_retirement(observations, kept_until):
         home = getattr(getattr(candidate.agent, "home_paths", None), "owner_home_dir", None)
         store = getattr(candidate.agent, "conversation_store", None)
         current_store = getattr(getattr(store, "storage", None), "root", None)
-        if home and owner_retirement_readiness(
+        state = owner_retirement_readiness(
             Path(home), current_store=current_store, deadline=deadline,
-        ) is OwnerRetirementState.SETTLED:
+        ) if home else None
+        if state is OwnerRetirementState.SETTLED:
             releasable.append(candidate)
             continue
-        # 常规空闲与压力逐出共用保留冷却。新活动更新 used_at 后重新复核。
+        if state is OwnerRetirementState.UNKNOWN:
+            # 取证没下结论（本拍预算用尽、证据分片未完或读错）不等于仍有工作：不进保留冷却，下一轮扫描到时接着取证。
+            continue
+        # 有工作的 owner 进保留冷却，常规空闲与压力逐出共用。新活动更新 used_at 后重新复核。
         key = (candidate.owner, candidate.used_at)
         kept_until.pop(key, None)
         kept_until[key] = time.monotonic() + OWNER_MEMORY_PRESSURE_RECHECK_SECONDS
     return releasable, gate, (time.monotonic() - started) * 1000
+
+
+# LLM: 退役摘除与调度器同步共用同一收尾：调度器离表时，它排着的学习/历史维护项、就绪规划游标和规划连接一并释放，
+#   否则这些进程内队列继续强引用调度器及其 owner 实例。只在后台主拍线程（规划连接的创建线程）调用，不新增锁。
+# 函数用途: 卸下一个 owner 实例的会话调度器及其进程内维护状态。
+def release_owner_scheduler(supervisor, agent_id) -> None:
+    scheduler = supervisor._owner_schedulers.pop(agent_id, None)
+    if scheduler is not None:
+        for queue in ("_learning_repair_pending", "_scheduler_history_pending", "_scheduler_history_results"):
+            getattr(supervisor, queue, {}).pop(id(scheduler), None)
+        close_planning = getattr(scheduler, "close_gateway_ready_planning", None)
+        if close_planning is not None:
+            close_planning()
+    drop_scope = getattr(supervisor, "_drop_owner_planner_scope", None)
+    if drop_scope is not None:
+        drop_scope(agent_id)
 
 
 def _detach_owner_retirement(supervisor, candidates, detached):
@@ -290,7 +310,7 @@ def _detach_owner_retirement(supervisor, candidates, detached):
             return retired is not None
 
         if supervisor._registry.discard_idle(candidate.owner, candidate.observed_at, detach=detach, blocking=False):
-            supervisor._owner_schedulers.pop(id(candidate.agent), None)
+            release_owner_scheduler(supervisor, id(candidate.agent))
             detached.setdefault(candidate.pool, []).append(retired)
             early += candidate.early
     candidates.clear()
