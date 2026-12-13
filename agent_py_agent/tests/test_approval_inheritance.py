@@ -429,7 +429,7 @@ def test_waiting_parent_reviews_only_exact_children(tmp_path, monkeypatch, respo
 
     def decide(request):
         calls.append(request)
-        assert request.tools == [] and request.run_id == parent
+        assert request.tools is None and request.run_id == parent
         if request.on_submitted:
             request.on_submitted("aux-review-call")
         assert len(json.loads(request.prompt)["requests"]) == 2
@@ -513,7 +513,7 @@ def test_parent_review_at_model_boundary(tmp_path, monkeypatch, state):
     try:
         guidance.refresh_runtime_direct_children_snapshot(agent, params)
         guidance.inject_pending_turn_input(agent, params)
-        assert len(calls) == 1 and calls[0].tools == []
+        assert len(calls) == 1 and calls[0].tools is None
         assert manager.load(child.id).capability_requests[0].status == "CLOSED"
     finally:
         if state == "yielded":
