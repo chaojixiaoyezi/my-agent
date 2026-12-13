@@ -40,7 +40,7 @@ from ..agent.gateway_parts.response_renderer import (
 from .bootstrap import resume_context_override
 from .chat import cmd_chat
 from .common import make_agent, make_lightweight_cli_agent_context
-from .gateway_process import cmd_gateway_start
+from .gateway_start_command import cmd_gateway_start
 from .thinking_spinner import ThinkingSpinner
 
 

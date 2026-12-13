@@ -55,7 +55,7 @@ def _add_gateway_start_stop_subcommands(gateway_sub):
         type=float,
         help="等待就绪的秒数，默认使用配置 gateway_ready_timeout_seconds；冷启动慢可显式加长",
     )
-    gateway_start.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_start"))
+    gateway_start.set_defaults(func=deferred_cli_handler(".gateway_start_command", "cmd_gateway_start"))
 
     _add_gateway_stop_subcommand(gateway_sub)
     _add_gateway_restart_and_logs(gateway_sub)

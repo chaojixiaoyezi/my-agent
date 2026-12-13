@@ -1130,6 +1130,7 @@ class _TurnLockScope:
 class _LockRetirement:
     lifecycle: object
     sources: dict | None
+    pending: list[Callable[[], None]] = field(default_factory=list)
 
 
 _DRAINED_LOCK_LIFECYCLES: dict[Path, _LockRetirement] = {}
@@ -1143,7 +1144,7 @@ class _RetiredTurnSidecar(RuntimeError):
 
 
 @contextmanager
-def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inventory=None):
+def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inventory=None, defer_until_ready=False):
     """复用原启动锁和上代完整停机事实，限定进程内清退权限的存活窗口。"""
     from .daemon_metadata import process_identity_is_live
     from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
@@ -1230,16 +1231,31 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inv
                 if _retirement_scope(paths) is scope:
                     scope.sources = sources
 
-            try:
-                threading.Thread(target=verify, name="gateway-stop-inventory", daemon=True).start()
-            except RuntimeError as exc:
-                logging.getLogger(__name__).warning(
-                    "STOP_INVENTORY_NOT_STARTED error_type=%s lock_retirement=disabled next_action=next_normal_stop",
-                    type(exc).__name__,
-                )
+            scope.pending.append(verify)
+            if not defer_until_ready:
+                start_gateway_lock_inventory(paths, lifecycle)
         yield not deferred
     finally:
         _DRAINED_LOCK_LIFECYCLES.pop(root, None)
+        scope.pending.clear()
+
+
+def start_gateway_lock_inventory(paths: GatewayPaths, lifecycle) -> None:
+    """本代持锁且确有待复核项才允许启动一次。提前退出或线程不可用都不授予清退权。"""
+    scope = _retirement_scope(paths)
+    if scope is None or scope.lifecycle is not lifecycle:
+        return
+    try:
+        verify = scope.pending.pop()
+    except IndexError:
+        return
+    try:
+        threading.Thread(target=verify, name="gateway-stop-inventory", daemon=True).start()
+    except RuntimeError as exc:
+        logging.getLogger(__name__).warning(
+            "STOP_INVENTORY_NOT_STARTED error_type=%s lock_retirement=disabled next_action=next_normal_stop",
+            type(exc).__name__,
+        )
 
 
 def _complete_stop_sources(sources):

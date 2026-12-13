@@ -86,7 +86,10 @@ class TestCmdGatewayStart:
              patch("agent_py_agent.cli.gateway_process._wait_for_gateway_start_ready", return_value=True), \
              patch("agent_py_agent.cli.gateway_process.write_json_file"), \
              patch("subprocess.Popen", return_value=mock_process), \
-             patch("agent_py_agent.agent.gateway_parts.daemon_control._get_process_start_time", return_value="2026-01-01T00:00:00"), \
+             patch("agent_py_agent.agent.gateway_parts.daemon_control.build_process_identity",
+                   return_value={"pid": 12345, "host_id": "test-host", "start_time": "old-generation"}), \
+             patch("agent_py_agent.cli.gateway_start_command.build_process_identity",
+                   return_value={"pid": 99999, "host_id": "test-host", "start_time": "new-generation"}), \
              patch("agent_py_agent.agent.gateway_parts.daemon_control._utc_now_iso", return_value="2026-01-01T00:00:00"):
             result = cmd_gateway_start(args)
             # force 模式会尝试停止旧进程然后启动新的
@@ -1097,7 +1100,7 @@ def test_cmd_gateway_start_failure_keeps_exit_code_two_with_typed_reason(tmp_pat
     with patch("agent_py_agent.cli.gateway_process.make_agent", return_value=agent), \
          patch("agent_py_agent.cli.gateway_process.gateway_paths", return_value=paths), \
          patch("agent_py_agent.cli.gateway_process.get_running_pid", return_value=None), \
-         patch("agent_py_agent.cli.gateway_process.build_process_identity",
+         patch("agent_py_agent.cli.gateway_start_command.build_process_identity",
                return_value={"pid": 99999, "host_id": "test-host", "start_time": None}), \
          patch("agent_py_agent.cli.gateway_process._wait_for_gateway_start_ready", return_value=False), \
          patch("subprocess.Popen", return_value=mock_process):
