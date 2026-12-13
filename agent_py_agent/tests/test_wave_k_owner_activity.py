@@ -21,7 +21,6 @@ def test_due_owner_keeps_a_slot_when_other_owners_fail(tmp_path, monkeypatch, du
     path = tmp_path / "activity.sqlite3"
     index = OwnerActivityIndex(path)
     broken = [("feishu", "user", f"broken-{number:02}") for number in range(12)]
-    index.rebuild(broken)
     for owner in broken:
         index.note_deadline(owner, kind, now - 1, revision=next_hint_revision())
         index.note_facts(owner, None, None, revision=next_hint_revision())

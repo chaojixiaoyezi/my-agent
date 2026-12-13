@@ -216,7 +216,9 @@ def test_periodic_discovery_advances_despite_a_permanently_unknown_hint(tmp_path
     monkeypatch.setattr(discovery, "_owner_fact_kind", lambda home: "hard")
     index = OwnerActivityIndex(tmp_path / "activity.db")
     stuck = ("feishu", "user", "a-stuck")
-    index.rebuild([stuck])
+    with monkeypatch.context() as patch:
+        patch.setattr("agent_py_agent.agent.owner_activity_index.time.time", lambda: NOW)
+        index.note_facts(stuck, None, None, revision=1)
     index.note_facts(("feishu", "user", "b-fresh"), False, False, revision=1)
     binding = discovery.bind_owner_activity_index(owners, index, sweep_seconds=1800, freshness_seconds=60)
     try:

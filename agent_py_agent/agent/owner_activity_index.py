@@ -169,22 +169,6 @@ class OwnerActivityIndex:
             conn.execute("DELETE FROM owner_activity WHERE provider=? AND owner_kind=? AND owner_id=?", key)
             conn.execute("DELETE FROM deadline_revisions WHERE provider=? AND owner_kind=? AND owner_id=?", key)
 
-    def rebuild(self, owner_iter):
-        """按调用方给的有界页补投影，允许重启续页；不清除并发通知刚发表的期限。"""
-        for item in owner_iter:
-            owner, data = item if len(item) == 2 and isinstance(item[1], dict) else (item, {})
-            revision = data.get("facts_revision", next_hint_revision())
-            if data:
-                self.note_facts(owner, data.get("hard_facts"), data.get("soft_facts"), revision=revision)
-                for kind, column in _DEADLINES.items():
-                    if column in data:
-                        self.note_deadline(owner, kind, data[column], revision=revision)
-                if data.get("last_activity_at") is not None:
-                    self.note_activity(owner, data["last_activity_at"])
-            else:
-                with closing(self._connect()) as conn, conn:
-                    conn.execute("INSERT OR IGNORE INTO owner_activity(provider,owner_kind,owner_id) VALUES(?,?,?)", owner_key(owner))
-
 
 def _take_priority_candidates(frontiers, candidates, limit):
     active = deque(frontier for frontier in frontiers if frontier)
