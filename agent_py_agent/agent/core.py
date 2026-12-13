@@ -945,7 +945,7 @@ class SimpleAgent(
         """按 owner 目录和准确取消代次复用停止工位，线程名不暴露 owner 身份。"""
         import hashlib
 
-        from .gateway_parts.stop_convergence import cleanup_state
+        from .gateway_parts.stop_convergence import take_scheduler_cleanup
 
         identity = (str(self.home_paths.owner_home_dir), run['run_id'], run['cancel_requested_at'])
         key = 'scheduler:' + hashlib.sha256(repr(identity).encode()).hexdigest()
@@ -953,7 +953,7 @@ class SimpleAgent(
             from .gateway_parts.control_service import submit_stop_cleanup
 
             submit_stop_cleanup(key, cleanup, deduplicate=True)
-        return cleanup_state(key)
+        return take_scheduler_cleanup(key)
 
     def stop_freeze_selection_scope(
         self,

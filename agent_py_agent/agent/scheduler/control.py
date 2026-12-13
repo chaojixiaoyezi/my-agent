@@ -246,7 +246,7 @@ def _cleanup_budget_resources(resources, exited_trees, unmanaged_pty):
     from ..conversation.task_resources import cleanup_task_resources
 
     cleanup = cleanup_task_resources(resources)
-    return _cleanup_confirmation(resources, cleanup, exited_trees, unmanaged_pty, False)[1]
+    return _cleanup_confirmation(resources, cleanup, exited_trees, unmanaged_pty, False)
 
 
 def _budget_cleanup_receipt(agent, repository, run, state, facts):
@@ -255,12 +255,15 @@ def _budget_cleanup_receipt(agent, repository, run, state, facts):
     from .active_run_closeout import _task_execution_claim_live_or_unknown
 
     pending = {**facts, 'cleanup_confirmation_pending': True}
-    if state is not True:
-        return {**pending, 'cleanup_in_flight': state is None}
+    if state is None:
+        return {**pending, 'cleanup_in_flight': True}
     task_id = run['run_id']
     active = run['status'] not in _TERMINAL_RUN_STATUSES
     if is_interruptible_registered(conversation_request_interrupt_name(task_id)):
         return pending
+    if state is not True:
+        return {**pending, 'cleanup_in_flight': False,
+                'round_processes_confirmed': isinstance(state, tuple) and state[0] is True}
     link, error = agent.conversation_store.tasks.load_report(task_id)
     if error or (link is None and active) or (link and link.thread_id != run['thread_id']):
         return pending
@@ -357,8 +360,15 @@ def cancel_scheduled_task(agent, repository, run):
             exited_trees = set()
             facts['runner_tree_observation_error'] = type(exc).__name__
         if budget:
-            state = agent.scheduler_stop_cleanup(run, cleanup=partial(
-                _cleanup_budget_resources, resources, exited_trees, unmanaged_pty))
+            try:
+                state = agent.scheduler_stop_cleanup(run, cleanup=partial(
+                    _cleanup_budget_resources, resources, exited_trees, unmanaged_pty))
+            except (OSError, RuntimeError) as exc:
+                # 已撤权并冻结；工位拒收也有未确认回执，不能让活动轮无限等待提交。
+                state = agent.scheduler_stop_cleanup(run)
+                if state != (False, False):
+                    raise
+                facts['cleanup_submit_error'] = type(exc).__name__
             return _budget_cleanup_receipt(agent, repository, run, state, facts)
         facts['resources'] = cleanup_task_resources(resources)
         facts['unmanaged_pty'] = unmanaged_pty

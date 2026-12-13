@@ -85,8 +85,8 @@ _STOP_CLEANUP_OUTCOME_LIMIT_RECORDS = 1024
 _LOCK = threading.Lock()
 _WAKERS: dict[str, set[Callable[[], object]]] = {}
 _INDEXES: dict[str, _ObligationIndex] = {}
-# 本进程发起的任务资源清理：None 表示仍在清理，True/False 表示清理结束时是否全部确认。
-_CLEANUPS: OrderedDict[str, bool | None] = OrderedDict()
+# None 在途，True 全部确认，False 未确认；定时轮次另保留（进程确认，全部确认）供归档重试领取。
+_CLEANUPS: OrderedDict[str, bool | tuple[bool, bool] | None] = OrderedDict()
 _NO_CLEANUP = object()
 
 
@@ -2416,8 +2416,8 @@ def _owner_missing_proofs(agent, paths, scope, manifest, acted, causes) -> list[
 # 函数用途: 记下一个任务资源清理已经开始，供退出证明判断清理是否结束。
 def note_cleanup_started(target_id: str, *, deduplicate: bool = False) -> bool:
     with _LOCK:
-        # 定时轮次的取消不可恢复，归档重试不得覆盖同一轮在途或已确认的回执。
-        if deduplicate and _CLEANUPS.get(target_id, False) is not False:
+        # 定时轮次在途、已确认或尚未领取的失败回执都不能被重复提交覆盖。
+        if deduplicate and target_id in _CLEANUPS:
             return False
         _CLEANUPS[target_id] = None
         _CLEANUPS.move_to_end(target_id)
@@ -2449,14 +2449,14 @@ def report_cleanup_escape(future) -> None:
 
 
 # 函数用途: 在清理线程里运行资源清理，并按清理报告记下是否全部确认。
-def run_tracked_cleanup(target_id: str, cleanup: Callable[[], dict | bool]) -> dict | bool | None:
+def run_tracked_cleanup(target_id: str, cleanup: Callable[[], dict | tuple[bool, bool]]) -> dict | tuple[bool, bool]:
     confirmed = False
     report = None
     try:
         report = cleanup()
-        if isinstance(report, bool):
-            # 定时轮次沿用自己的严格退出证明（还要核对 PTY、runner 和宿主身份）。
-            confirmed = report
+        if isinstance(report, tuple):
+            # 部分确认不能当作整树退出；仅定时轮次自己的结清入口能消费该事实。
+            confirmed = True if report[1] is True else report
             return report
         main, children = report.get("main") or {}, report.get("children") or {}
         confirmed = children.get("ok") is True and (
@@ -2495,13 +2495,20 @@ def _local_exit_blockers(target_id):
 #   调用方不能据耐久事实推断清理成功。
 # 函数用途: 判断本进程登记的一次任务资源清理是否已全部确认。
 def cleanup_confirmed(target_id: str) -> bool:
-    return cleanup_state(target_id) is True
-
-
-def cleanup_state(target_id: str) -> bool | None:
-    """只探测本进程的既有登记：None 在途，True 确认，其余（含冷启动）需重核。"""
     with _LOCK:
-        return _CLEANUPS.get(target_id, False)
+        return _CLEANUPS.get(target_id) is True
+
+
+def take_scheduler_cleanup(target_id: str) -> bool | tuple[bool, bool] | None:
+    """False 未启动，None 在途，True 已确认；未确认或异常结束的回执只交给一次重试。"""
+    with _LOCK:
+        state = _CLEANUPS.get(target_id, _NO_CLEANUP)
+        if state is _NO_CLEANUP:
+            return False
+        if state is True or state is None:
+            return state
+        del _CLEANUPS[target_id]
+        return state if isinstance(state, tuple) else (False, False)
 
 
 # 类用途: 本进程对某个 spool 根的停止义务索引：缓存义务的登记时间、下次复查时间与连续未收敛次数，以及本进程放弃过、

@@ -553,6 +553,12 @@ def _retry_cancellations(service, *, page=None, retries=None, now=None):
                 if isinstance(facts, dict) and facts.get('cleanup_in_flight'):
                     continue
                 if run.get("status") in _TERMINAL_RUN_STATUSES:
+                    settle = getattr(service, "cancel_settlement_handler", None)
+                    if settle and isinstance(facts, dict) and facts.get('round_processes_confirmed') is True:
+                        outcome = settle(run, attempts=1, held=False, processes_confirmed=True)
+                        if proof := outcome.get('cleanup_proof'):
+                            repo.record_cancel_cleanup(run['run_id'], confirmed=True, proof=proof)
+                            continue
                     _record_archived_cancel_retry(repo, run)
         return
     if page.after is not None and page.after.draft is not None:
@@ -614,11 +620,13 @@ def _retry_cancellations(service, *, page=None, retries=None, now=None):
             if page.expired():
                 page.resume_phase = True
                 return
+            facts = None
             try:
                 facts = service.cancellation_handler(run)
             finally:
-                retries[run_id] = _CancelRetry(requested_at, time.monotonic(), attempts, delay, held)
-                retries.move_to_end(run_id)
+                if not (isinstance(facts, dict) and facts.get('cleanup_in_flight')):
+                    retries[run_id] = _CancelRetry(requested_at, time.monotonic(), attempts, delay, held)
+                    retries.move_to_end(run_id)
         # 仍在同一次物理清理中，不把轮询计作一次失败重试，也不能提前签收。
         if isinstance(facts, dict) and facts.get('cleanup_in_flight'):
             continue
