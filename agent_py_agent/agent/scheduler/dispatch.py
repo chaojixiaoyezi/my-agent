@@ -476,7 +476,7 @@ class _CancelRetry:
     attempted_at: float
     attempts: int
     delay: float
-    # 只压制重复的等待日志，不能用重试次数代替执行退出证明。
+    # 退避到上限后系统结清时，旧执行可能仍在而已扣留过一次（下一次到上限的重试仍不齐即结清）。
     held: bool = False
 
 
@@ -798,13 +798,12 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
     if link is not None and (link.thread_id != run.get('thread_id') or scheduler_terminal_status_for_task(
             str(getattr(link, 'status', '') or '').strip().lower()) is None):
         return {**item, 'reason_code': 'SCHEDULED_TASK_ACTIVE'}
-    from ..conversation.task_resources import dispatch_execution_exited, dispatch_lane_exited
+    from ..conversation.task_resources import dispatch_lane_exited
 
+    # 只有车道仍在（或核不清且无已取消车道的退出证明）才算原轮还占着；执行证据缺失不拦本人重跑，也不拦到上限结清。
     if service is None or (not dispatch_lane_exited(service, run, now=current) if link is not None else
                            _task_execution_claim_live_or_unknown(service, run, task_missing=True)):
         return {**item, 'reason_code': 'SCHEDULER_CLAIM_LIVE_OR_UNKNOWN'}
-    if active is not None and not dispatch_execution_exited(service, run):
-        return {**item, 'reason_code': 'SCHEDULER_ROUND_EXECUTION_UNCONFIRMED'}
     runtime = getattr(agent.subagents, 'runtime_db', None)
     try:
         main = runtime.main_agent_run_for_task(run_id) if runtime is not None else None
@@ -853,8 +852,13 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
             'next_action': 'scheduler_retries_pending_resources'}
 
 
-# 退避饱和只改变复核频率。主/子执行、进程或精准归属仍未确认时保留 waiting 与取消墓碑。
-# 证明资源已退出后按原事务记录 unknown，不重放工具，不覆盖用户裁决。
+# LLM: 只由调度停止重试在退避到上限、本次重试仍未确认清理时调用（_retry_cancellations，TUI 与飞书 owner 同一路径），
+#   与管理员显式结清共用 _stale_cancellation_item 的同一组证明。证明齐全即结清；旧执行可能仍在（任务仍 active、claim
+#   存活或不明、主执行账未终态、子代理未终态或宿主确认存活、记录读不出）时只扣留一次——本次重试已沿原停止路径再发停止/升级，
+#   下一次到上限的重试仍不齐也结清，作业不因一轮无限冻结。结清 = 原行同事务记终态 unknown + 结清回执（未确认/存活宿主事实留给
+#   后台继续清理与管理员隔离清单）+ apply_attention 记未确认轮次并排一条提醒（/schedule settle）；不重做、不改子代理事实、不发信号。
+#   计划已删除（含被删后重建替换）或已不存在时同样按同一上限结清，只留终态历史与结清回执，不发提醒、不碰替换它的新计划。
+# 函数用途: 结清等待轮次，或为已归档轮次返回可提交的清理证明。
 def settle_unconfirmed_cancellation(agent, repository, run, *, attempts, held, processes_confirmed, now=None):
     from .monitor_attention import CANCEL_UNCONFIRMED_CODE
     from .repository import SchedulerConflictError, SchedulerRunFinish
@@ -875,18 +879,20 @@ def settle_unconfirmed_cancellation(agent, repository, run, *, attempts, held, p
         deleted = repository.get_job(item['job_id'], include_deleted=True).get('status') == 'deleted'
     except SchedulerNotFoundError:
         deleted = True
-    if not item['eligible']:
-        if not held:
-            _LOGGER.warning(
-                "SCHEDULER_CANCEL_SELF_HEAL_HELD run_id=%s job_id=%s reason_code=%s attempts=%d "
-                "effect_outcome=not_started next_action=retry_stop_and_verify_exit",
-                run_id, item['job_id'], item['reason_code'], attempts,
-            )
-        return {**item, 'held': True, 'settled': False}
+    if not item['eligible'] and not held:
+        _LOGGER.warning(
+            "SCHEDULER_CANCEL_SELF_HEAL_HELD run_id=%s job_id=%s reason_code=%s attempts=%d "
+            "effect_outcome=not_started next_action=retry_stop_then_settle_as_uncertain_at_next_saturated_retry",
+            run_id, item['job_id'], item['reason_code'], attempts,
+        )
+        return {**item, 'held': True}
+    held_facts = {} if item['eligible'] else {
+        'held_reason_code': item['reason_code'],
+        **{key: item[key] for key in ('child_run_id', 'children', 'alive_pids', 'error_type') if key in item}}
     receipt = {**(item.get('settlement') or {}), 'schema': 'scheduler-cancel-self-heal.v1',
                'source': 'scheduler_stop_retry_saturated', 'admin_authorized': False, 'settled_by': 'system',
                'settled_at': current, 'stop_retry_attempts': attempts,
-               'cancel_requested_at': active.get('cancel_requested_at')}
+               'cancel_requested_at': active.get('cancel_requested_at'), **held_facts}
     try:
         terminal = repository.finish_waiting_run(run_id, SchedulerRunFinish(
             status='unknown', response=str(active.get('response') or ''),
@@ -897,9 +903,9 @@ def settle_unconfirmed_cancellation(agent, repository, run, *, attempts, held, p
     except (SchedulerConflictError, SchedulerNotFoundError):
         return {**item, 'settled': False, 'reason_code': 'SOURCE_CHANGED'}
     _LOGGER.warning(
-        "SCHEDULER_CANCEL_SELF_HEALED run_id=%s job_id=%s attempts=%d "
+        "SCHEDULER_CANCEL_SELF_HEALED run_id=%s job_id=%s held_reason_code=%s attempts=%d "
         "effect_outcome=unknown next_action=user_decides_via_schedule_settle",
-        run_id, item['job_id'], attempts,
+        run_id, item['job_id'], held_facts.get('held_reason_code', '-'), attempts,
     )
     return {**item, 'settled': True, 'status': str(terminal.get('status') or ''), 'settlement': receipt,
             'job_deleted': deleted}

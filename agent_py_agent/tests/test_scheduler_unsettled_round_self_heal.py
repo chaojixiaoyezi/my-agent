@@ -230,9 +230,10 @@ def test_claimed_round_whose_lease_lapses_is_redispatched_at_once_then_times_out
 
 
 # LLM: 统一规则②③：租约一直在续、却始终没开工的领取 → 开工期限后 30 分钟由看门狗交回重派一次（旧领取按 epoch 失效）；
-#   重派后仍这样 → 在原领取上按开工超时如实结清，提醒本人一次。
-def test_live_claim_that_never_starts_is_redispatched_once_then_times_out(tmp_path, monkeypatch):
-    agent, repo, job = _case(tmp_path, FEISHU)
+#   重派后仍这样 → 在原领取上按开工超时如实结清，提醒本人一次（飞书走渠道、TUI 写回来源会话，两种 owner 都测）。
+@pytest.mark.parametrize("owner_kind", OWNERS)
+def test_live_claim_that_never_starts_is_redispatched_once_then_times_out(tmp_path, owner_kind, monkeypatch):
+    agent, repo, job = _case(tmp_path, owner_kind)
     (claim,) = _claimed(agent, repo, [repo.get_job(job["job_id"])], float(job["next_run_at"]) + 1)
     run = repo.get_active_run(claim.run_id)
     owner = _Owner(agent, monkeypatch)
