@@ -485,7 +485,8 @@ def _recover_processing_paths(paths, entries, context, *, deadline=None, retry=N
 # LLM: S1-3 定向收尾：只取 due 账已到期的有界一页，逐条复用 _recover_one_processing_request（意图分支持有
 #   terminal_closeout_attempt，同代不会重复发布）。已归档/回队/收口、processing 已不存在、已换代或已无可结清的意图，
 #   都视为结清并删 due；返回空串（另一方正在收尾）与抛错都只推迟本条（持久化下次重试时间，连续未结清转毒记录长退避），
-#   异常不抛给车道，免得一条坏记录拖住全量扫描与其他 owner。全量恢复扫描（900/3 s）不变，仍兜底跨进程与重启。
+#   异常不抛给车道，免得一条坏记录拖住全量扫描与其他 owner。瞬时争用（预算耗尽、锁或投影读忙）推迟本条后本页即停，
+#   其余条目保持到期留给下一步。全量恢复扫描（900/3 s）不变，仍兜底跨进程与重启。
 # 函数用途: 结清已到期的延期终态收尾，返回距下一条到期记录的秒数（账空时 None）。
 def recover_deferred_terminal_closeouts(paths: GatewayPaths, params: _RecoveryContext) -> float | None:
     from .terminal_closeout_due import (
@@ -505,6 +506,10 @@ def recover_deferred_terminal_closeouts(paths: GatewayPaths, params: _RecoveryCo
         except Exception as error:
             retry_due_closeout(paths, entry, error=error)
             _report_gateway_side_effect_error("drain_deferred_terminal_closeout", entry.request_id, error)
+            if _retryable_recovery_io(error):
+                # R5-D：收尾预算耗尽、锁或投影读忙是整进程的争用，本页其余条目照样会耗尽各自预算；
+                #   它们保持原到期时刻，下一步再取，一步至多等完一条失败的收尾预算。
+                break
             continue
         if settled:
             settle_due_closeout(paths, entry)
