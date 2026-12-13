@@ -158,6 +158,7 @@ class _SqlAlchemyCapacity:
         self.ordinary_limit = ordinary_limit
         self.lock = threading.RLock()
         self.records = {}
+        self._idle_count = 0
         self.close = engine.dialect.do_close
         self.terminate = engine.dialect.do_terminate
         engine.dialect.do_close = self._close
@@ -207,6 +208,7 @@ class _SqlAlchemyCapacity:
         with self.lock:
             self.records[identity] = record
             retain_connection_pool(self, active=True)
+            self._publish_budget_locked()
         return connection
 
     def checkout(self, connection, _owner, _proxy):
@@ -216,8 +218,10 @@ class _SqlAlchemyCapacity:
             raise DisconnectionError("inherited storage engine requires a new backend")
         with self.lock:
             record = self.records.get(id(connection))
-            if record is not None:
+            if record is not None and record.idle_since is not None:
                 record.idle_since = None
+                self._idle_count -= 1
+                self._publish_budget_locked()
 
     def checkin(self, connection, owner):
         from .io.sqlite_pool import (
@@ -233,7 +237,10 @@ class _SqlAlchemyCapacity:
                 return
             close_reserved = record.capacity.lane != "ordinary" and not self.memory
             if not close_reserved:
+                if record.idle_since is None:
+                    self._idle_count += 1
                 record.idle_since = time.monotonic()
+                self._publish_budget_locked()
         if close_reserved:
             # 预留连接不留给普通 checkout 复用。
             owner.invalidate()
@@ -279,6 +286,9 @@ class _SqlAlchemyCapacity:
         if record is not None:
             with self.lock:
                 if self.records.pop(identity, None) is record:
+                    if record.idle_since is not None:
+                        self._idle_count -= 1
+                    self._publish_budget_locked()
                     record.capacity.release()
                     retain_connection_pool(self, active=bool(self.records))
 
@@ -288,9 +298,14 @@ class _SqlAlchemyCapacity:
     def _terminate(self, connection):
         self._end(connection, self.terminate)
 
+    def _publish_budget_locked(self):
+        from .io.sqlite_pool import note_engine_budget
+
+        note_engine_budget(self, self.budget_snapshot() if self.records else None)
+
     def budget_snapshot(self):
         with self.lock:
-            idle = sum(record.idle_since is not None for record in self.records.values())
+            idle = self._idle_count
             return {"backend": self.backend, "database": self.name, "in_use": len(self.records) - idle,
                     "idle": idle, "ordinary_limit": self.ordinary_limit}
 

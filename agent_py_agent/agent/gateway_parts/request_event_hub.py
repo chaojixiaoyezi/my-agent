@@ -272,7 +272,16 @@ class RequestEventHub:
         self._topics: dict[tuple[str, ...], _Topic] = {}
         self._idle: OrderedDict[tuple[str, ...], float] = OrderedDict()
         self._owner_hints: dict[str, str] = {}
+        self._queue_changes = {}
+        self._queue_gap = False
         self._closed = False
+
+    def take_queue_changes(self):
+        """Independent, lossy heartbeat cursor; never attaches a dispatch subscriber."""
+        with self._lock:
+            changes, self._queue_changes = self._queue_changes, {}
+            gap, self._queue_gap = self._queue_gap, False
+        return changes, gap
 
     def _scope_lock(self, key: tuple[str, ...] | None):
         return self._scope_locks[hash(key) % len(self._scope_locks)]
@@ -351,6 +360,12 @@ class RequestEventHub:
             metadata = _safe_ref(ref)
             with self._scope_lock(key):
                 with self._lock:
+                    if (not self._closed and key[0] == "request" and request_id
+                            and kind in ("written", "claimed", "released", "terminal")):
+                        if len(self._queue_changes) < min(self.topic_capacity, 4096):
+                            self._queue_changes[request_id] = None
+                        else:
+                            self._queue_gap = True
                     state = None if self._closed else self._topic_locked(key)
                     memberships = state.subscribers if state is not None else ()
                 if state is None:

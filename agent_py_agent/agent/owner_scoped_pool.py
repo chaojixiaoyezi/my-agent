@@ -27,6 +27,7 @@ from typing import Any
 
 from .common import cache_capacity
 from .common.capacity_profile import capacity_floor, derived_at_least
+from .common.keyed_heap import KeyedHeap
 from .delivery import RuntimeHealthProvider
 from .settings.defaults import register_resident_owner_capacity
 
@@ -959,6 +960,9 @@ class ActiveOwnerRegistry:
         # 两条低频维护车道各自消费真实活动提示，不复制整张登记表。丢失只延至原磁盘轮转。
         self._view_activity = OrderedDict()
         self._migration_activity = OrderedDict()
+        # Independent coalescing reader: planner, orphan and curator never steal each other's activity.
+        self._curator_due = KeyedHeap()
+        self._curator_seq = 0
         # B5B：上一次 record 里离表（被逐出、软满被拒）却留下时刻项的键（每次 record 至多一个）；
         #   下一次 record 开头只删这些，两张时刻表不再每次整表重建。
         self._unlisted: list[tuple] = []
@@ -994,6 +998,9 @@ class ActiveOwnerRegistry:
                 if key in self._hard:
                     self._checks[key] = True
                 self._note_maintenance_locked(key, owner)
+            if not _DISCOVERY_RECORD_SCOPE.get() or key not in self._curator_due or (hard and key in self._soft):
+                self._curator_seq += 1
+                self._curator_due.put(key, (0.0, self._curator_seq))
             if hard:
                 existing = self._hard.get(key)
                 if existing is not None:
@@ -1008,10 +1015,12 @@ class ActiveOwnerRegistry:
                 if len(self._hard) + len(self._soft) <= self._max_owners:
                     return True
                 if self._soft:
-                    self._unlisted.append(self._soft.popitem(last=False)[0])  # 逐出最久未活跃的软 owner
+                    self._unlisted.append(self._soft.popitem(last=False)[0])
+                    self._curator_due.discard(self._unlisted[-1])  # 逐出最久未活跃的软 owner
                 else:
                     gone, _ = self._hard.popitem(last=False)
                     self._unlisted.append(gone)
+                    self._curator_due.discard(gone)
                     self._forget_scheduler(gone)
                 return True
             existing = self._soft.get(key)
@@ -1022,6 +1031,7 @@ class ActiveOwnerRegistry:
                 self._hard.move_to_end(key)  # 已硬不降级,只刷新活跃位置
                 return True
             if len(self._hard) + len(self._soft) >= self._max_owners:
+                self._curator_due.discard(key)
                 self._unlisted.append(key)  # 未入表，时刻项留到下一次 record 开头删
                 return False  # 登记表满 → 软活等下一轮(绝不挤硬)
             self._soft[key] = owner
@@ -1039,6 +1049,7 @@ class ActiveOwnerRegistry:
             if detach is not None and not detach():
                 return False
             self._hard.pop(key, None)
+            self._curator_due.discard(key)
             self._forget_scheduler(key)
             self._soft.pop(key, None)
             self._recorded_at.pop(key, None)
@@ -1048,6 +1059,27 @@ class ActiveOwnerRegistry:
             return True
         finally:
             self._lock.release()
+
+    def curator_page(self, now, limit):
+        """Peek due work without dequeuing the tail when worker capacity runs out."""
+        with self._lock:
+            due = self._curator_due
+            if not due or due.first()[0][0] > now:
+                return []
+            page = []
+            for key in due.top(limit):
+                token = due.get(key)
+                if token[0] > now:
+                    break
+                hard = key in self._hard
+                page.append((key, token, self._hard[key] if hard else self._soft[key], hard))
+            return page
+
+    def defer_curator(self, key, token, deadline):
+        with self._lock:
+            if self._curator_due.get(key) == token:
+                self._curator_seq += 1
+                self._curator_due.put(key, (deadline, self._curator_seq))
 
     def take_planner_activity(self, limit):
         """只交付新入站/到期活动；登记表和原时刻仍供其他读者使用。"""

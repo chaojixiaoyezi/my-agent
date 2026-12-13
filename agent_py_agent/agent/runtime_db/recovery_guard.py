@@ -19,6 +19,7 @@ from typing import Any, Literal, TypeVar
 
 from ..common import json_io
 from ..common.nofollow_fs import NoFollowPathError
+from ..io.sqlite_gauges import GaugeFeed
 from ..observability import health_metrics
 
 _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
@@ -27,6 +28,7 @@ T = TypeVar("T")
 _EXCLUSIVE = ContextVar("runtime_database_exclusive", default=None)
 _CONNECTIONS = threading.local()
 _HELD_CONNECTIONS = {}
+_HELD_FEED = GaugeFeed()
 _HELD_LOCK = threading.Lock()
 # S3-11a：跨线程停放的受守护连接，键为 (库绝对路径, 是否只读, 开启方标签)，值为后进先出的登记记录列表。
 #   停放中的记录不属于任何线程（不在任何线程的 _CONNECTIONS 里），仍留在 _HELD_CONNECTIONS 里按闲置计入 /status。
@@ -52,8 +54,9 @@ SQLITE_PARKED_PER_DB_COUNT = 3
 # LLM: fork 回调里不调 SQLite C 接口、不关任何 FD；继承的停放栈只留引用（S3-11a）。
 # 函数用途: 子进程重置登记锁并换一个空的停放栈。
 def _after_fork():
-    global _HELD_LOCK, _PARKED, _PARKED_LRU, _PARKED_LOCK, _UNCLOSED_PARKED, _UNCLOSED_RETIREMENT_CURSOR
+    global _HELD_FEED, _HELD_LOCK, _PARKED, _PARKED_LRU, _PARKED_LOCK, _UNCLOSED_PARKED, _UNCLOSED_RETIREMENT_CURSOR
     _HELD_LOCK = threading.Lock()
+    _HELD_FEED = GaugeFeed()
     _INHERITED_PARKED.extend((_PARKED, _UNCLOSED_PARKED))
     _PARKED, _PARKED_LRU, _UNCLOSED_PARKED = OrderedDict(), OrderedDict(), []
     _UNCLOSED_RETIREMENT_CURSOR = 0
@@ -549,6 +552,10 @@ def guarded_runtime_connect(
     return _register_runtime_connection(path, conn, guard, capacity, readonly=readonly)
 
 
+def _note_held_locked(record):
+    _HELD_FEED.set(id(record["conn"]), (record["path"], not record["idle"], False, record.get("leased_since")))
+
+
 def _register_runtime_connection(path, conn, guard, capacity, *, idle=False, readonly=False):
     """工厂成功与初始化关闭失败共用同一物理寿命登记。"""
     by_id, by_path = _records()
@@ -569,6 +576,7 @@ def _register_runtime_connection(path, conn, guard, capacity, *, idle=False, rea
     # 线程退出不是物理关闭证明，未确认的连接及容量保留。
     with _HELD_LOCK:
         _HELD_CONNECTIONS[(record["pid"], id(conn))] = record
+        _note_held_locked(record)
     return conn
 
 
@@ -599,6 +607,8 @@ def mark_runtime_connection_idle(conn, idle, detach=None):
             # S2-8：借出起点供健康快照报最老租期（WAL 回绕被长读者挡住时的诊断）。
             record["leased_since"] = None if idle else health_metrics.monotonic()
         record["idle"] = idle
+        with _HELD_LOCK:
+            _note_held_locked(record)
         if detach is not None:
             record["detach"] = detach
 
@@ -606,6 +616,7 @@ def mark_runtime_connection_idle(conn, idle, detach=None):
 def _release_confirmed_runtime_connection(record) -> None:
     with _HELD_LOCK:
         _HELD_CONNECTIONS.pop((record["pid"], id(record["conn"])), None)
+        _HELD_FEED.set(id(record["conn"]), None)
     try:
         record["guard"].__exit__(None, None, None)
     finally:
@@ -814,6 +825,8 @@ def park_runtime_connection(conn) -> bool:
     if not group:
         by_path.pop(path)
     record.update(thread=None, idle=True, detach=None, leased_since=None)
+    with _HELD_LOCK:
+        _note_held_locked(record)
     with _PARKED_LOCK:
         same_db = sum(len(stack) for key, stack in _PARKED.items() if key[0] == path)
         total = len(_PARKED_LRU)
@@ -876,6 +889,8 @@ def checkout_parked_runtime_connection(key):
             retire_parked_runtime_connections(path)
             return None
         record.update(thread=threading.current_thread(), idle=False, leased_since=health_metrics.monotonic())
+        with _HELD_LOCK:
+            _note_held_locked(record)
         record.pop("parked_since", None)
         by_id, by_path = _records()
         conn = record["conn"]

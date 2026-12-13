@@ -41,6 +41,7 @@ from ..common.json_io import (
 from ..common.json_io import (
     locked_json_path as locked_private_json_path,
 )
+from ..common.keyed_heap import KeyedHeap
 from ..common.logical_reference_ids import GATEWAY_REQUEST_ID_PREFIX
 from ..common.nofollow_fs import (
     open_directory_beneath,
@@ -1940,13 +1941,153 @@ class GatewayQueueStats:
         }
 
 
+class _QueueDirectory:
+    """The normal live projection is keyed by basename, with no per-event tombstones."""
+
+    def __init__(self):
+        self.files = KeyedHeap()
+        self.count = 0
+        self.oldest = None
+        self.overflow = False
+
+    def observe(self, name, info):
+        mtime = info.st_mtime if info is not None and stat.S_ISREG(info.st_mode) else None
+        if mtime is None:
+            self.files.discard(name)
+        elif len(self.files) < 65536 or name in self.files:
+            self.files.put(name, mtime)
+        else:
+            # Beyond the resident projection limit use streaming snapshots, never truncate totals.
+            self.overflow = True
+            self.count += 1
+            self.oldest = mtime if self.oldest is None else min(self.oldest, mtime)
+
+    def summary(self):
+        oldest = self.oldest
+        if self.files:
+            oldest = self.files.first()[0] if oldest is None else min(oldest, self.files.first()[0])
+        return len(self.files) + self.count, oldest
+
+
+class GatewayQueueCensus:
+    """Single heartbeat reader. Incomplete repairs never replace the last published pair."""
+
+    def __init__(self, paths, *, page=128):
+        self.paths = paths
+        self.directories = (paths.inbox, paths.processing)
+        self.page = page
+        self.rows = self.scan = self.stamp = self.scan_stamp = None
+        self.hints = {}
+        self.audit_at = 0.0
+
+    def note(self, request_id):
+        if (not isinstance(request_id, str) or not request_id or "/" in request_id
+                or "\\" in request_id or "\0" in request_id or ":" in request_id):
+            self.audit_at = 0.0
+        elif len(self.hints) < 4096:
+            self.hints[request_id + ".json"] = None
+        else:
+            self.audit_at = 0.0
+
+    def close(self):
+        if self.scan is not None:
+            self.scan.close()
+            self.scan = None
+
+    def _entries(self):
+        rows = (_QueueDirectory(), _QueueDirectory())
+        for directory, row in zip(self.directories, rows, strict=True):
+            with os.scandir(directory) as entries:
+                for item in entries:
+                    if item.name.endswith(".json"):
+                        try:
+                            row.observe(item.name, item.stat())
+                        except FileNotFoundError:
+                            pass
+                    yield
+        return rows
+
+    def _stamp(self):
+        return tuple((s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns)
+                     for s in (directory.stat() for directory in self.directories))
+
+    def _snapshot(self):
+        pending, processing = self.rows
+        left, oldest_left = pending.summary()
+        right, oldest_right = processing.summary()
+        return GatewayQueueStats(time.time(), left, right, oldest_left, oldest_right)
+
+    def sample(self, *, before_entry=None):
+        from .request_event_hub import hub_for_paths
+
+        hub = hub_for_paths(self.paths)
+        if hub is not None:
+            changes, gap = hub.take_queue_changes()
+            for request_id in changes:
+                self.note(request_id)
+            if gap:
+                self.audit_at = 0.0
+        stamp = self._stamp()
+        now = time.monotonic()
+        deadline = now + 0.075
+        changed = stamp != self.stamp
+        can_patch = self.rows is not None and not any(row.overflow for row in self.rows)
+        if self.hints and can_patch and self.scan is None and now < self.audit_at:
+            # Never read request JSON or infer a lifecycle transition from a notice.
+            # One ID may have been written, claimed and released between two samples.
+            for _ in range(min(len(self.hints), self.page)):
+                if (before_entry and not before_entry()) or time.monotonic() >= deadline:
+                    return None
+                name = next(iter(self.hints))
+                for directory, row in zip(self.directories, self.rows, strict=True):
+                    try:
+                        info = (directory / name).stat()
+                    except FileNotFoundError:
+                        info = None
+                    row.observe(name, info)
+                del self.hints[name]
+            if self.hints:
+                return None
+            if not any(row.overflow for row in self.rows):
+                self.stamp = stamp
+                return self._snapshot()
+        if self.scan is None:
+            if self.rows is not None and not changed and now < self.audit_at and not self.hints:
+                return self._snapshot()
+            self.scan_stamp = stamp
+            self.scan = self._entries()
+            self.hints.clear()
+            self.audit_at = now + 300.0
+        try:
+            for _ in range(self.page):
+                if (before_entry and not before_entry()) or time.monotonic() >= deadline:
+                    return None
+                next(self.scan)
+        except StopIteration as end:
+            self.scan = None
+            if self._stamp() != self.scan_stamp or self.hints:
+                self.audit_at = 0.0
+                return None
+            self.rows = end.value
+            self.stamp = stamp
+            return self._snapshot()
+        except BaseException:
+            self.close()
+            self.audit_at = 0.0
+            raise
+        return None
+
+
 def gateway_queue_stats(
     paths: GatewayPaths,
     *,
     before_entry: Callable[[], bool] | None = None,
     require_readable: bool = False,
+    census: GatewayQueueCensus | None = None,
 ) -> GatewayQueueStats | None:
     """一次遍历同时取数量与最老 mtime，只用于观测。中断时丢弃未完成样本。"""
+    if census is not None:
+        return census.sample(before_entry=before_entry)
     sampled_at = time.time()
 
     def scan(path: Path) -> tuple[int, float | None] | None:

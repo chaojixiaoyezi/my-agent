@@ -71,18 +71,22 @@ def _fd_trend(total) -> dict:
 # LLM: 在 ReadView 的后台刷新线程里运行；只读，不回收、不开连接。
 # 函数用途: 清点 FD（按类）与斜率、每库连接数（含池外受管连接）与 WAL 大小。
 def _sample() -> tuple[dict, str]:
-    budget = sqlite_pool.connection_budget_snapshot()
+    budget = sqlite_pool.periodic_budget_snapshot(_VIEW_LOCK, limit=HEALTH_SQLITE_TOP_COUNT,
+                                                   wal_limit=HEALTH_WAL_TOP_COUNT)
     fds = budget["fds"]
     total, usable = fds.get("total"), usable_fd_limit(fds.get("soft_limit"))
     percent = round(total * 100.0 / usable, 2) if total is not None and usable else None
     by_db = budget["sqlite"]["by_db"]
-    wal = []
-    for path in by_db:
-        try:
-            wal.append((os.stat(str(path) + "-wal").st_size, str(path)))
-        except OSError:
-            continue
-    wal.sort(reverse=True)
+    wal = budget["sqlite"].get("wal")
+    if wal is None:
+        # Full snapshot providers have no WAL projection.
+        wal = []
+        for path in by_db:
+            try:
+                wal.append((os.stat(str(path) + "-wal").st_size, str(path)))
+            except OSError:
+                continue
+        wal.sort(reverse=True)
     busiest = sorted(by_db.items(), key=lambda item: -(item[1]["in_use"] + item[1]["idle"]))
     return {
         "fds": {"total": total, "soft_limit": fds.get("soft_limit"), "usable": usable, "usage_percent": percent,
@@ -120,18 +124,13 @@ def _gc_summary() -> dict:
 #   （S3-11e，按 1/N 次持锁采样，计数约为前者的 1/N），两者都按 reserve / release 分组。
 # 函数用途: 汇总每库连接状态：总计、预约加排队最多的前几个库与全局最久借出时长。
 def _sqlite_summary() -> dict:
-    light = sqlite_pool.sqlite_health_snapshot()
-    by_db = light["by_db"]
-    totals = {"databases": len(by_db)}
-    for key in ("reserved", "in_use", "idle", "closing", "queued"):
-        totals[key] = sum(row[key] for row in by_db.values())
-    busiest = sorted(by_db.items(), key=lambda item: (-(item[1]["reserved"] + item[1]["queued"] + item[1]["closing"]),
-                                                      -item[1]["oldest_lease_seconds"], -item[1]["in_use"]))
+    with _VIEW_LOCK:
+        light = sqlite_pool.periodic_health_snapshot(HEALTH_SQLITE_TOP_COUNT)
     return {
-        "totals": totals,
-        "oldest_lease_seconds": max((row["oldest_lease_seconds"] for row in by_db.values()), default=0.0),
-        "top": {_label(path): row for path, row in busiest[:HEALTH_SQLITE_TOP_COUNT]},
-        "ledger": {key: value for key, value in light["ledger"].items() if key != "sqlite_cached_by_db"},
+        "totals": light["totals"],
+        "oldest_lease_seconds": light["oldest"],
+        "top": {_label(path): row for path, row in light["by_db"].items()},
+        "ledger": light["ledger"],
         "admission_wait": health_metrics.SQLITE_WAIT.snapshot(),
         "write_wait": health_metrics.SQLITE_WRITE_WAIT.snapshot(),
         # S5-10：按物理库的最近窗口写等待与写持有，写等待 p95 最高的前几个库。

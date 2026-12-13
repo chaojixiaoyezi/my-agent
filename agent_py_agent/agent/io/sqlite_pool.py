@@ -28,6 +28,7 @@ from ..concurrency.lock_order import held_locks
 from ..observability import health_metrics
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
 from .sqlite_connection import TrackedSQLiteConnection
+from .sqlite_gauges import GaugeFeed, PoolGauges
 
 # 空闲达到此时长后即可由任意线程关闭连接，持续借用的连接不计入空闲。
 SQLITE_POOL_IDLE_TIMEOUT_SECONDS = 60
@@ -156,6 +157,9 @@ class _Entry:
 class _Registry:
     def __init__(self):
         self.lock = threading.Lock()
+        self.pool_feed = GaugeFeed()
+        self.engine_feed = GaugeFeed()
+        self.gauges = PoolGauges()
         self.paths: WeakValueDictionary[Path, _PathState] = WeakValueDictionary()
         self.entries: dict[Path, set[_Entry]] = {}
         # S3-7：每个 (库路径, 池种类) 一个跨线程共享的空闲栈（后进先出），只放已缓存、未借出的条目。
@@ -177,14 +181,19 @@ class _Registry:
                 self.paths[path] = state = _PathState(path)
             return state
 
+    def _note_locked(self, entry):
+        self.pool_feed.set(id(entry.conn), (entry.state.path, entry.leased, entry.closed, entry.leased_since))
+
     def add(self, entry: _Entry) -> None:
         with self.lock:
             self.entries.setdefault(entry.state.path, set()).add(entry)
+            self._note_locked(entry)
             self.retirement_order[entry] = None
 
     def push_idle(self, entry: _Entry) -> None:
         with self.lock:
             entry.idle_since = _now()
+            self._note_locked(entry)
             self.idle.setdefault((entry.state.path, entry.cache_kind), []).append(entry)
             self.idle_lru[entry] = None
 
@@ -202,6 +211,8 @@ class _Registry:
 
     def close(self, entry: _Entry) -> None:
         # 调用方已独占租期或已标记关闭。保留登记直到物理关闭完成。
+        with self.lock:
+            self._note_locked(entry)
         try:
             if entry.prepare_close is not None:
                 entry.prepare_close(entry.conn)
@@ -211,6 +222,7 @@ class _Registry:
                 entry.generation = -1
                 entry.closed = False
                 with self.lock:
+                    self._note_locked(entry)
                     self.idle_lru.pop(entry, None)
             raise
         if entry.capacity is not None:
@@ -219,6 +231,7 @@ class _Registry:
             path = entry.state.path
             group = self.entries[path]
             group.remove(entry)
+            self.pool_feed.set(id(entry.conn), None)
             del self.retirement_order[entry]
             self.idle_lru.pop(entry, None)
             if not group:
@@ -574,6 +587,9 @@ class _CapacityLedger:
         self.wakeups = {}
         self.cached = Counter()
         self.waiters = {}
+        self.reserved_feed = GaugeFeed()
+        self.queued_feed = GaugeFeed()
+        self.queued_total = 0
         self.cache_total = 0
         self.by_type = Counter()
         self.by_db = Counter()
@@ -655,6 +671,8 @@ class _CapacityLedger:
             elif not refusal:
                 self.by_type[ticket.type_key] += 1
                 self.by_db[ticket.db_key] += 1
+                if ticket.backend == "sqlite":
+                    self.reserved_feed.set(ticket.db_key, self.by_db[ticket.db_key])
                 if ticket.source_key is not None:
                     self.by_source[ticket.source_key] += 1
                 self.pending_fd += ticket.fds
@@ -827,6 +845,8 @@ class _CapacityLedger:
                 queue = self.waiters[database] = fresh
             head = not queue
             queue.append(entry)
+            self.queued_total += 1
+            self.queued_feed.set(database, len(queue))
         try:
             if head:
                 ready.set()
@@ -842,6 +862,8 @@ class _CapacityLedger:
             with self.lock:
                 first = queue[0][0] is ready
                 queue.remove(entry)
+                self.queued_total -= 1
+                self.queued_feed.set(database, len(queue) or None)
                 if not queue:
                     del self.waiters[database]
                 elif first:
@@ -870,6 +892,8 @@ class _CapacityLedger:
                 self.cache_total -= 1
             self._decrement(self.by_type, ticket.type_key)
             self._decrement(self.by_db, ticket.db_key)
+            if ticket.backend == "sqlite":
+                self.reserved_feed.set(ticket.db_key, self.by_db.get(ticket.db_key))
             if ticket.source_key is not None:
                 self._decrement(self.by_source, ticket.source_key)
             if ticket.fds:
@@ -895,14 +919,14 @@ class _CapacityLedger:
         if not counter[key]:
             del counter[key]
 
-    def snapshot(self):
+    def snapshot(self, *, compact=False):
         with self.lock:
             return {"pending_open_fds": self.pending_fd, "tracked_fds": self.live_fd,
-                    "sqlite_queued": sum(len(queue) for queue in self.waiters.values()),
+                    "sqlite_queued": self.queued_total if compact else sum(len(queue) for queue in self.waiters.values()),
                     "fds_by_lane": {lane: self.fd_by_lane[lane] for lane in sorted(_CAPACITY_CLASSES)},
                     "sqlite_by_lane": {lane: self.by_type["sqlite", lane] for lane in sorted(_CAPACITY_CLASSES)},
                     "sqlite_cached": self.cache_total,
-                    "sqlite_cached_by_db": {str(path): count for path, count in self.cached.items()}}
+                    **({} if compact else {"sqlite_cached_by_db": {str(path): count for path, count in self.cached.items()}})}
 
 
 # LLM: S3-11e：backend / database / lane / source 构造后不再改；账本按这几个字段计数用的键与进展格号在构造时（账本锁外）
@@ -1380,6 +1404,8 @@ def checkout_budgeted_writer(path: Path, identity: tuple, *,
             if reusable:
                 entry.leased = True
                 entry.leased_since = health_metrics.monotonic()
+                with registry.lock:
+                    registry._note_locked(entry)
             elif can_close:
                 entry.closed = True
         if not reusable:
@@ -1485,6 +1511,12 @@ def reclaim_scope_cache_slot(path):
     from .sqlite_scope import evict_idle_scope_connection
 
     return evict_idle_scope_connection(None) or _REGISTRY.reclaim_oldest_idle()
+
+
+def note_engine_budget(pool, row):
+    # The engine's own lock serializes its changes. Never enter it from a reader.
+    with _EXTERNAL_POOL_LOCK:
+        _REGISTRY.engine_feed.set(id(pool), (pool.database, row) if row else None)
 
 
 def register_connection_pool(pool) -> None:
@@ -1681,7 +1713,7 @@ def _fd_path(fd: int) -> str:
 #   （fstat 与 dup 之间 FD 可被关闭复用；对普通文件 dup 后 socket() 报 ENOTSOCK 会泄漏副本）；PG 连接数由
 #   已登记的外部池回调报告（快照的 pools）。
 # 函数用途: 返回本进程 FD 总数、软上限、余量、保留数与按类型计数。
-def _fd_breakdown(db_paths: set[str]) -> dict[str, object]:
+def _fd_breakdown(db_paths: set[str] | dict) -> dict[str, object]:
     fds = _open_fds()
     if fds is None:
         return {"total": None}
@@ -1714,8 +1746,8 @@ def _fd_breakdown(db_paths: set[str]) -> dict[str, object]:
         kinds[kind] = kinds.get(kind, 0) + 1
     # 只用于本次诊断归类：内核给出的路径已精确命中时，不再逐层解析库名。
     # 还剩未归类的 FD 时，才对未匹配的登记路径（如相对路径）沿用 realpath。
-    matched = db_paths.intersection(ordinary)
-    if len(matched) < len(ordinary):
+    matched = {path for path in ordinary if path in db_paths}
+    if isinstance(db_paths, set) and len(matched) < len(ordinary):
         matched.update(os.path.realpath(path) for path in db_paths - matched)
     for path, count in ordinary.items():
         kind = "sqlite_db" if path in matched else "file"
@@ -1727,11 +1759,67 @@ def _fd_breakdown(db_paths: set[str]) -> dict[str, object]:
             "by_kind": dict(sorted(kinds.items()))}
 
 
+def _refresh_gauges():
+    """Called under the gateway health projection lock; writer locks never nest."""
+    from ..runtime_db import recovery_guard
+
+    registry = _REGISTRY
+    with registry.lock:
+        pooled = registry.pool_feed.take()
+    with recovery_guard._HELD_LOCK:
+        guarded = recovery_guard._HELD_FEED.take()
+    with _CAPACITY.lock:
+        reserved = _CAPACITY.reserved_feed.take()
+        queued = _CAPACITY.queued_feed.take()
+    with _EXTERNAL_POOL_LOCK:
+        external = registry.engine_feed.take()
+    registry.gauges.update(pooled, guarded, reserved, queued, external)
+    return registry.gauges
+
+
+def periodic_health_snapshot(limit):
+    rows, totals, oldest = _refresh_gauges().health(health_metrics.monotonic(), limit)
+    return dict(by_db=rows, totals=totals, oldest=oldest, ledger=_CAPACITY.snapshot(compact=True),
+                limits=sqlite_capacity_limits())
+
+
+# Periodic publishers need only the leaders; explicit diagnostic calls retain the full contract.
+_PERIODIC_BUDGET = ContextVar("periodic_connection_budget", default=None)
+
+
+def periodic_budget_snapshot(view_lock, *, limit, wal_limit=0):
+    token = _PERIODIC_BUDGET.set((view_lock, limit, wal_limit))
+    try:
+        return connection_budget_snapshot()
+    finally:
+        _PERIODIC_BUDGET.reset(token)
+
+
+def _periodic_budget(view_lock, limit, wal_limit):
+    with view_lock:
+        gauges = _refresh_gauges()
+        sqlite, engines = gauges.budget_top(limit)
+        batch = gauges.wal_batch(limit) if wal_limit else {}
+    # FD and WAL inspection stay off the publication lock and off the request thread.
+    if wal_limit:
+        for path in batch:
+            try:
+                batch[path] = os.stat(path + "-wal").st_size
+            except OSError:
+                pass
+        with view_lock:
+            sqlite["wal"] = gauges.wal_result(batch, wal_limit)
+    return {"pid": os.getpid(), "sqlite": sqlite, "pools": engines,
+            "fds": {**_fd_breakdown(gauges.budget), **_CAPACITY.snapshot(compact=True)}}
+
+
 # LLM: 进程级清点：受管 SQLite 连接按库分在用/闲置，外部池（PG）按登记回调汇报，FD 按类型（含管道、socket、PG socket）计数。
 #   只读，不回收也不新开连接；成本与 FD 数成正比，调用方须限频。
 # 函数用途: 返回本进程 SQLite/PG 连接、FD 与管道的预算快照，供 Gateway 定期日志与排空探针使用。
 def connection_budget_snapshot() -> dict[str, object]:
     drain_collected_releases()
+    if (periodic := _PERIODIC_BUDGET.get()) is not None:
+        return _periodic_budget(*periodic)
     by_db = held_connections_by_db()
     pools: dict[str, dict] = {}
     for pool in _external_pools():
@@ -1954,6 +2042,8 @@ class PooledSqlite:
             entry.closed = not reusable
             if reusable:
                 entry.leased_since = health_metrics.monotonic()
+                with registry.lock:
+                    registry._note_locked(entry)
         if not reusable:
             registry.close(entry)
             return False

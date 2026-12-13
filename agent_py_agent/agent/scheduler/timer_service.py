@@ -1,16 +1,16 @@
 """进程内可丢失的时间提示；回调只有 Event.set，执行权仍在原事务。"""
 from __future__ import annotations
 
-import heapq
 import math
 import os
 import threading
 import time
 from contextvars import Context
 
+from ..common.keyed_heap import KeyedHeap
 from ..concurrency.daemon_executor import RUNTIME_DEADLINES, DeferredCall
 
-# 墙钟与单调时钟的偏移跨过此不变量边界时，重算全部活跃闹钟。
+# 墙钟与单调时钟的偏移跨过此不变量边界时，只校准下一次单调唤醒，墙钟排序不变。
 TIMER_WALL_CLOCK_JUMP_SECONDS = 1.0
 
 
@@ -23,8 +23,7 @@ class TimerService:
         self.resample_seconds = float(resample_seconds)
         self._pid = os.getpid()
         self._condition = threading.Condition()
-        self._heap = []
-        self._live = {}
+        self._heap = KeyedHeap()
         self._firing = {}
         self._events = {}
         self._generation = 0
@@ -52,12 +51,9 @@ class TimerService:
             generation = self._generation
             self._firing.pop(key, None)
             if due_wall is None:
-                self._live.pop(key, None)
+                self._heap.discard(key)
             else:
-                wall = float(due_wall)
-                self._live[key] = (wall, generation)
-                heapq.heappush(self._heap, (wall - self._offset, generation, generation, key))
-            self._compact_locked()
+                self._heap.put(key, (float(due_wall), generation))
             self._arm_locked()
             return generation
 
@@ -94,18 +90,12 @@ class TimerService:
         self._local_process()
         with self._condition:
             return {
-                "live_keys": len(self._live), "heap_entries": len(self._heap),
-                "stale_entries": len(self._heap) - len(self._live),
+                "live_keys": len(self._heap), "heap_entries": len(self._heap),
+                "stale_entries": 0,
                 "last_drift": self._last_drift, "generation": self._generation,
                 "callback_failures": self._callback_failures,
                 "running": self._running,
             }
-
-    def _compact_locked(self) -> None:
-        if len(self._heap) > 2 * len(self._live):
-            self._heap = [(wall - self._offset, generation, generation, key)
-                          for key, (wall, generation) in self._live.items()]
-            heapq.heapify(self._heap)
 
     def _resample_locked(self, now: float) -> None:
         if now < self._sample_at:
@@ -116,21 +106,16 @@ class TimerService:
         if abs(drift) > TIMER_WALL_CLOCK_JUMP_SECONDS:
             self._last_drift = drift
             self._offset = offset
-            self._heap = [(wall - offset, generation, generation, key)
-                          for key, (wall, generation) in self._live.items()]
-            heapq.heapify(self._heap)
 
     def _take_due_locked(self, now: float, *, limit=None) -> list:
         ready = []
-        while self._heap and self._heap[0][0] <= now and (limit is None or len(ready) < limit):
-            _due, generation, _seq, key = heapq.heappop(self._heap)
-            live = self._live.get(key)
-            if live is None or live[1] != generation:
-                continue
-            del self._live[key]
+        while self._heap and (limit is None or len(ready) < limit):
+            (wall, generation), key = self._heap.first()
+            if wall - self._offset > now:
+                break
+            self._heap.discard(key)
             self._firing[key] = generation
             ready.append((key, generation))
-        self._compact_locked()
         return ready
 
     def _dispatch(self, ready: list) -> None:
@@ -151,7 +136,7 @@ class TimerService:
     def _arm_locked(self) -> None:
         if not self._running:
             return
-        due = min(self._sample_at, self._heap[0][0]) if self._heap else self._sample_at
+        due = min(self._sample_at, self._heap.first()[0][0] - self._offset) if self._heap else self._sample_at
         if self._call is not None and self._call_at <= due:
             return
         if self._call is not None:

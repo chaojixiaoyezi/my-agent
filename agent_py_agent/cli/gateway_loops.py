@@ -2378,10 +2378,10 @@ class _RequestDispatcher:
 
         def collect():
             try:
-                from ..agent.gateway_parts.status_health import FD_ALARM_PERCENT, usable_fd_limit
-                from ..agent.io.sqlite_pool import connection_budget_snapshot
+                from ..agent.gateway_parts.status_health import FD_ALARM_PERCENT, _VIEW_LOCK, usable_fd_limit
+                from ..agent.io.sqlite_pool import periodic_budget_snapshot
 
-                snapshot = connection_budget_snapshot()
+                snapshot = periodic_budget_snapshot(_VIEW_LOCK, limit=_CONNECTION_BUDGET_LOG_TOP_DB_COUNT)
                 # S0-5：FD 相对水位（占可用上限的百分比）随定期清点一起记录，达到告警线时 fd_alarm=true。
                 fds = snapshot["fds"]
                 usable = usable_fd_limit(fds.get("soft_limit"))
@@ -5688,15 +5688,18 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         if available <= 0:
             return
         registry = getattr(self, "_registry", None)
-        soft_snapshot = getattr(registry, "soft_snapshot", None)
-        hard_snapshot = getattr(registry, "hard_snapshot", None)
-        if getattr(self, "_managed_owner_pool", None) is None and (
-            (callable(soft_snapshot) and soft_snapshot())
-            or (callable(hard_snapshot) and hard_snapshot())
-        ):
-            self._ensure_managed_owner_pool()
+        if getattr(self, "_managed_owner_pool", None) is None:
+            has_members = getattr(registry, "has_members", None)
+            if callable(has_members):
+                needed = has_members()
+            else:
+                needed = any(getattr(registry, name, lambda: [])() for name in ("soft_snapshot", "hard_snapshot"))
+            if needed:
+                self._ensure_managed_owner_pool()
         candidates = _curator_candidates(self, pool)
         if not candidates:
+            if hasattr(registry, "curator_page") and registry.curator_page(now, 1):
+                self._next_curator_run_at = min(self._next_curator_run_at, now + 1.0)
             return
         self._curator_candidate_cursor = _submit_due_curators(
             self,
@@ -5705,6 +5708,10 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             soft_agent_ids,
             pool,
         )
+
+        # A full page or a saturated worker pool must not postpone the unexamined tail by a minute.
+        if hasattr(registry, "curator_page") and registry.curator_page(now, 1):
+            self._next_curator_run_at = min(self._next_curator_run_at, now + 1.0)
 
     def _curator_daily_quota(self) -> int:
         default = AgentConfig.curator_daily_quota
@@ -6210,6 +6217,32 @@ def _curator_candidates(
     supervisor: object,
     pool: object | None,
 ) -> list[tuple[str, object]]:
+    registry = supervisor._registry
+    page = getattr(registry, "curator_page", None)
+    if callable(page):
+        now = time.monotonic()
+        rows = []
+        supervisor._curator_tokens = {}
+        if now >= getattr(supervisor, "_curator_base_due", 0.0):
+            rows.append(("agent", supervisor._base_agent))
+        for key, token, owner, hard in page(now, _OWNER_SYNC_SLICE_COUNT):
+            candidate = owner
+            if hard:
+                target = _pool_for_owner(owner, pool, getattr(supervisor, "_managed_owner_pool", None))
+                lookup = getattr(target, "resident_scheduler_agent", None)
+                try:
+                    candidate = lookup(key) if callable(lookup) else getattr(target, "peek", lambda _: None)(owner)
+                except Exception as exc:
+                    _print_gateway_loop_error("gateway_memory_curator.owner_pool", "memory-curator", exc)
+                    candidate = None
+                if candidate is None or candidate is supervisor._base_agent:
+                    registry.defer_curator(key, token, now + 60.0)
+                    continue
+            rows.append(("agent" if hard else "owner", candidate))
+            supervisor._curator_tokens[id(candidate)] = (key, token)
+        return rows
+
+    # Compatibility for snapshot-only pool adapters without a membership journal.
     candidates: list[tuple[str, object]] = [("agent", supervisor._base_agent)]
     seen_agent_ids = {id(supervisor._base_agent)}
     for current_pool in _iter_loaded_owner_pools(supervisor, pool):
@@ -6671,6 +6704,28 @@ def _warm_and_submit_curator(
 
 # LLM: 每检查一个候选即推进游标；每拍两个冷构建，保护期仅延迟非紧急策展，不阻止 future 核收。
 # 函数用途: 公平扫描候选，限制冷实例初始化成本并保存下轮位置。
+def _ack_curator_candidate(supervisor, candidate, *, retry):
+    registry = getattr(supervisor, "_registry", None)
+    if not hasattr(registry, "defer_curator"):
+        return
+    now = time.monotonic()
+    cadence = _positive_int_config(supervisor._base_agent, "owner_maintenance_scan_interval_seconds", default=60)
+    if candidate is supervisor._base_agent:
+        supervisor._curator_base_due = now + cadence
+        return
+    token = getattr(supervisor, "_curator_tokens", {}).get(id(candidate))
+    if token is None:
+        return
+    # Active attempts, startup suppression and cold/unknown probes retain their retry cadence.
+    # A quiet resident needs only its maintenance deadline; any new activity supersedes this ticket.
+    delay = cadence
+    if not retry:
+        interval = _positive_int_config(candidate, "memory_curator_interval_seconds",
+                                        default=AgentConfig.memory_curator_interval_seconds)
+        delay = max(cadence, min(interval, 300))
+    registry.defer_curator(*token, now + delay)
+
+
 def _submit_due_curators(
     supervisor: object,
     candidates: list[tuple[str, object]],
@@ -6710,6 +6765,7 @@ def _submit_due_curators(
                 break
             index = (index + 1) % len(candidates)
             examined += 1
+            _ack_curator_candidate(supervisor, candidate, retry=True)
             if in_warmup or in_run:
                 continue
             with _curator_state_lock(supervisor):
@@ -6742,13 +6798,17 @@ def _submit_due_curators(
         examined += 1
         if (kind != "owner" and _startup_grace_active(supervisor)
                 and not supervisor._curator_has_pending_reason(candidate) and not _skill_learning_pending(candidate)):
+            _ack_curator_candidate(supervisor, candidate, retry=True)
             continue
         if kind != "owner":
             with _curator_state_lock(supervisor):
-                if id(candidate) in getattr(supervisor, "_curator_inflight", {}):
-                    continue
+                running = id(candidate) in getattr(supervisor, "_curator_inflight", {})
+            if running:
+                _ack_curator_candidate(supervisor, candidate, retry=True)
+                continue
         agent, is_soft = _resolve_curator_candidate(kind, candidate, pool, supervisor=supervisor)
         if agent is None:
+            _ack_curator_candidate(supervisor, candidate, retry=True)
             continue
         if not _curator_candidate_is_admitted(
             supervisor,
@@ -6756,6 +6816,7 @@ def _submit_due_curators(
             is_soft=is_soft,
             pool=pool,
         ):
+            _ack_curator_candidate(supervisor, candidate, retry=is_soft)
             with _curator_state_lock(supervisor):
                 still_inflight = id(agent) in getattr(supervisor, "_curator_inflight", {})
             if not still_inflight:
@@ -6767,6 +6828,7 @@ def _submit_due_curators(
                         managed_pool=getattr(supervisor, "_managed_owner_pool", None),
                     )
             continue
+        _ack_curator_candidate(supervisor, candidate, retry=True)
         _submit_curator_candidate(
             supervisor,
             agent,
@@ -8010,6 +8072,7 @@ _LOOP_CONFIG_READERS = {
     for key in (
         "owner_agent_pool_max_agents",
         "owner_maintenance_scan_interval_seconds",
+        "memory_curator_interval_seconds",
         "retention_scan_slice_ms",
         "orphan_supervision_interval_seconds",
         "gateway_processing_timeout_seconds",
@@ -8090,46 +8153,22 @@ class _RecoverThrottle:
 # 函数用途: Gateway 主进程的心跳线程主体，stop_event 置位后退出。
 def _gateway_heartbeat_loop(context: GatewayRunContext, stop_event: threading.Event) -> None:
     from ..agent.contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES
-    from ..agent.gateway_parts.io import GatewayQueueStats, gateway_queue_stats
+    from ..agent.gateway_parts.io import GatewayQueueCensus, GatewayQueueStats, gateway_queue_stats
 
     paths = context.paths
     agent = getattr(context, "agent", None)
     stats_lock = threading.Lock()
     stats_stop = threading.Event()
     stats = GatewayQueueStats(None)
-    last_stamp = None
-    reconcile_at = 0.0
-    slice_seconds = STORAGE_LANE_SLICE_MS / 1000.0
+    census = GatewayQueueCensus(paths, page=STORAGE_LANE_SLICE_ENTRIES)
 
     def sample() -> None:
-        nonlocal stats, last_stamp, reconcile_at
-        stamp = []
-        for directory in (paths.inbox, paths.processing):
-            info = directory.stat()
-            stamp.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
-        if stamp == last_stamp and time.monotonic() < reconcile_at:
-            return
-
-        slice_end = time.monotonic() + slice_seconds
-        slice_entries = 0
-
-        def before_entry() -> bool:
-            nonlocal slice_end, slice_entries
-            if slice_entries >= STORAGE_LANE_SLICE_ENTRIES or time.monotonic() >= slice_end:
-                if stats_stop.wait(slice_seconds):
-                    return False
-                slice_end = time.monotonic() + slice_seconds
-                slice_entries = 0
-            slice_entries += 1
-            return not stats_stop.is_set()
-
-        observed = gateway_queue_stats(paths, before_entry=before_entry, require_readable=True)
+        nonlocal stats
+        observed = gateway_queue_stats(paths, before_entry=lambda: not stats_stop.is_set(),
+                                       require_readable=True, census=census)
         if observed is not None and not stats_stop.is_set():
             with stats_lock:
                 stats = observed
-            last_stamp = stamp
-            # processing 文件可原地更新时间，目录戳未变仍需定期核对。
-            reconcile_at = time.monotonic() + 2 * cadence(None)
 
     def tick() -> None:
         with stats_lock:
@@ -8143,8 +8182,14 @@ def _gateway_heartbeat_loop(context: GatewayRunContext, stop_event: threading.Ev
     stats_site = _LoopSite("heartbeat-queue-stats", "gateway_heartbeat.queue_stats", "heartbeat-queue-stats")
     if stop_event.is_set():
         return
+    def run_stats(*args, **kwargs):
+        try:
+            _run_periodic_ticks(*args, **kwargs)
+        finally:
+            census.close()
+
     threading.Thread(
-        target=_run_periodic_ticks,
+        target=run_stats,
         args=(stats_stop, sample, stats_site, cadence),
         kwargs={"error_wait": cadence},
         name="gateway-heartbeat-queue-stats",
