@@ -28,6 +28,7 @@ from agent_py_agent.agent.scheduler.monitor_attention import (
     retryable_notices,
 )
 from agent_py_agent.tests.test_schedule_attention_targets import _destinations, _enqueue, _flush
+from agent_py_agent.tests.test_schedule_control import _agent, _job
 from agent_py_agent.tests.test_scheduler_str3_review import _attention_wakes
 from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import _case
 
@@ -48,7 +49,9 @@ def http(tmp_path, monkeypatch):
         }).encode()
         if transport.status >= 400:
             raise HTTPError(request.full_url, transport.status, 'synthetic', {}, BytesIO(payload))
-        return BytesIO(payload)
+        response = BytesIO(payload)
+        response.status = transport.status
+        return response
 
     monkeypatch.setattr(feishu, 'open_authenticated_request', send)
     monkeypatch.setattr(feishu, 'time', SimpleNamespace(time=time.time, monotonic=time.monotonic,
@@ -98,6 +101,7 @@ def _queue(repo, job, event, now):
 @pytest.mark.parametrize(('status', 'code', 'event'), [
     (400, 230034, 'pickup'), (400, 230002, 'decision'), (400, 230013, 'uncertain'),
     (400, 230029, 'failure'), (200, 230034, 'recovered'),
+    (400, 99992351, 'pickup'), (200, 99992361, 'failure'),
 ])
 def test_one_post_then_hold_until_next_owner_turn(tmp_path, monkeypatch, http, status, code, event):
     agent, repo, job = _case(tmp_path, 'feishu-user')
@@ -135,11 +139,47 @@ def test_one_post_then_hold_until_next_owner_turn(tmp_path, monkeypatch, http, s
     assert not repo.get_job(key)['attention']['notices']
 
 
+# 独立于实现的官方数字对照；每个码从调度入口穿过真实宿主存储和模拟 HTTP。
+_PERSONAL = (
+    10004, 11101, 11105, 11225, 11236, 20008, 20010, 20021, 20023, 40007, 40051, 41012, 42006,
+    99991675, 99992351, 99992352, 99992353, 99992359, 99992360, 99992361, 99992363, 99992364, 99992381,
+)
+_CHAT = (
+    10002, 10029, 10030, 10034, 11213, 11231, 11237, 11242, 12011, 40010, 230018, 232009, 99992355, 99992356,
+)
+_DIRECT_DENIAL = (10010, 230038, 230053)
+
+
+@pytest.mark.parametrize(('target', 'code'), [
+    *(('ou_st_user', code) for code in _PERSONAL + _DIRECT_DENIAL),
+    *(('oc_group', code) for code in _CHAT + _DIRECT_DENIAL),
+])
+def test_exact_recipient_code_holds_pickup_after_one_post(tmp_path, http, target, code):
+    if target == 'oc_group':
+        agent = _agent(tmp_path, group=target)
+        repo, job = agent.scheduler_repository, _job(agent, 'ou_one', '合成群监控')
+    else:
+        agent, repo, job = _case(tmp_path, 'feishu-user')
+    agent.delivery_service = http.service
+    http.code = code
+    now = time.time()
+    _queue(repo, job, 'pickup', now)
+    _flush(agent, job, 'pickup', now)
+    current = repo.get_job(job['job_id'])
+    notice, = current['attention']['notices']
+    assert notice['status'] == 'held' and notice['last_status'] == 'recipient_rejected'
+    assert not retryable_notices(current) and not http.service._host_delivery_store.pending()
+    _flush(agent, job, 'pickup', now + 10**6)
+    assert [recipient for recipient, _uuid in http.posts] == [target]
+
+
 @pytest.mark.parametrize(('status', 'code', 'raw'), [
     (429, 230034, None), (503, 230034, None), (None, 230034, None),
     (401, 230034, None), (403, 99991672, None), (400, 230035, None),
     (400, 230006, None), (400, 230001, None), (400, '230034', None),
     (400, 230034, b'not-json'), (400, 230034, b'{"code":230034}' + b' ' * 65536),
+    (429, 99992351, None), (503, 99992361, None), (400, 99992356, None),
+    (400, 230027, None), (400, 99992500, None), (400, 230020, None), (400, 99992354, None),
 ])
 def test_unproven_rejections_keep_bounded_backoff_and_original_uuid(tmp_path, http, status, code, raw):
     agent, repo, job = _case(tmp_path, 'feishu-user')
@@ -161,6 +201,46 @@ def test_unproven_rejections_keep_bounded_backoff_and_original_uuid(tmp_path, ht
     http.status, http.code, http.raw = 200, 0, None
     assert flush_attention(agent, key, now=now)
     assert not repo.get_job(key)['attention']['notices'] and len(set(http.posts)) == 1
+
+
+@pytest.mark.parametrize(('status', 'code', 'raw', 'logged'), [
+    (400, 99992351, None, 99992351), (200, 230053, None, 230053),
+    (200, 230001, None, 230001), (429, 99992361, None, 99992361),
+    (503, 230034, None, 230034), (None, None, None, None),
+    (400, '99992351', None, None), (400, 99992351.0, None, None), (400, True, None, None),
+    (400, None, b'{"code":0,"code":99992351}', None),
+    (200, None, b'{"msg":"\xff","code":99992351}', None),
+    (400, None, b'{"error":{"code":99992351}}', None),
+    (400, None, b'{"code":99992351}' + b' ' * 16384, None),
+    (400, None, b'not-json', None), (200, None, b'not-json', None),
+    (400, 98765432, None, 98765432),
+])
+def test_each_failed_attempt_logs_only_numeric_facts(http, caplog, status, code, raw, logged):
+    http.status, http.code, http.raw = status, code, raw
+    context = DeliveryContext('feishu', 'ou_private', mode='proactive', idempotency_key='private-key',
+                              hold_recipient_rejection=True)
+    receipt = http.service.deliver(context, ReplyEnvelope('合成私信'))
+    assert (receipt.error_code == 'CHANNEL_RECIPIENT_REJECTED') == (
+        status in (200, 400) and logged in (99992351, 230053))
+    expected = f'飞书 send_message 失败 http_status={status} provider_code={logged}'
+    logs = [r.getMessage() for r in caplog.records if r.name == feishu.__name__]
+    assert http.posts and logs == [expected] * len(http.posts)
+    assert not any(value in caplog.text for value in (
+        'synthetic', 'ou_private', 'private-key', '合成私信', 'open.feishu.cn', http.posts[0][1]))
+
+
+@pytest.mark.parametrize(('target', 'code'), [
+    ('oc_group', 99992351), ('oc_group', 99992364), ('ou_private', 232009), ('ou_private', 10034),
+    ('ou_private', 40008), ('ou_private', 11102), ('ou_private', 99991672), ('ou_private', 11232),
+    ('ou_private', 20022), ('ou_private', 230049), ('ou_private', 99992357), ('ou_private', 99992402),
+])
+def test_unrelated_or_ambiguous_code_never_discards_notice(http, target, code):
+    http.code = code
+    context = DeliveryContext('feishu', target, mode='proactive', idempotency_key='pending',
+                              hold_recipient_rejection=True)
+    receipt = http.service.deliver(context, ReplyEnvelope('合成提醒'))
+    assert receipt.error_code != 'CHANNEL_RECIPIENT_REJECTED'
+    assert len(http.posts) == 1 and http.service._host_delivery_store.pending()
 
 
 @pytest.mark.parametrize('event', ['failure', 'decision'])

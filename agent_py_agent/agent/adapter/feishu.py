@@ -30,6 +30,7 @@ from urllib.parse import quote
 from ..common.authenticated_http import NoAuthenticatedRedirect
 from ..common.authenticated_http import open_authenticated_request as _open_authenticated_request
 from ..common.nofollow_fs import write_bytes_atomic_beneath
+from ..common.strict_json import decode_strict_json, load_strict_json
 from ..gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
 from ..settings.config import (
     DEFAULT_FEISHU_MEDIA_DOWNLOAD_TIMEOUT_SECONDS,
@@ -70,9 +71,22 @@ _FEIHSU_API_BASE = "https://open.feishu.cn/open-apis"
 # 幂等发送最多尝试 3 次：飞书接口偶发网络错误时重发，靠 message_id 去重防止重复投递。
 _FEISHU_IDEMPOTENT_SEND_ATTEMPT_COUNT = 3
 _FEISHU_RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
-# 飞书创建消息：机器人不在群、收件人不在可用范围、已离职、receive_id 无效。
-# 仅凭这些结构化回执中止本次发送；鉴权、限流和其它错误沿原路径处理。
-_RECIPIENT_REJECTIONS = frozenset({230002, 230013, 230029, 230034})
+# 仅用于消息创建，不能把回复、卡片内容、鉴权或其它接口中的同号错误当作收件人拒绝。
+# https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US
+# 原四码、跨租户单聊、用户屏蔽机器人及下表的跨企业禁发 10010。单聊也可用 chat_id。230035 可能是租户策略。
+_RECIPIENT_REJECTIONS = frozenset({230002, 230013, 230029, 230034, 230038, 230053, 10010})
+# https://open.feishu.cn/document/server-docs/api-call-guide/generic-error-code
+# 通用码只认对应路由：用户不存在、标识非法、不可见、离职或跨应用/租户。99992364 两义均指错误用户。
+_USER_REJECTIONS = frozenset({
+    10004, 11101, 11105, 11225, 11236, 20008, 20010, 20021, 20023, 40007, 40051, 41012, 42006,
+    99991675, 99992351, 99992352, 99992353, 99992359, 99992360, 99992361, 99992363, 99992364, 99992381,
+})
+# 会话不存在、已解散、禁止发言、机器人不在群或会话租户不匹配。230018 与 232009 来自创建接口。
+_CHAT_REJECTIONS = frozenset({
+    10002, 10029, 10030, 10034, 11213, 11231, 11237, 11242, 12011, 40010, 230018, 232009, 99992355, 99992356,
+})
+# 飞书发送失败时最多解析 16 KiB 错误体；超限不作为收件人拒绝的依据。
+_SEND_ERROR_BYTES = 16_384
 _FEISHU_IDENTITY_NAME_WRITE_BUSY = "FEISHU_IDENTITY_NAME_WRITE_BUSY"
 
 
@@ -140,8 +154,70 @@ def _feishu_msg_api(method: str, path: str, body: dict[str, Any], token: str, *,
         headers={"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {token}"},
         method=method,
     )
+    if method == 'POST' and (path.startswith('/im/v1/messages?') or path.endswith('/reply')):
+        return _post_feishu_message(req, timeout)
     with open_authenticated_request(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def _provider_code(result: object) -> int | None:
+    code = result.get('code') if isinstance(result, dict) else None
+    return code if type(code) is int else None
+
+
+def _log_send_failure(status: int | None, code: int | None) -> None:
+    status = int(status) if isinstance(status, int) and 100 <= status <= 599 else None
+    logger.error('飞书 send_message 失败 http_status=%s provider_code=%s', status, code)
+
+
+class _SendFailure(dict):
+    """业务错误只向上交付数值；HTTP 状态不取自供应商正文。"""
+
+    def __init__(self, status: int | None, code: int | None):
+        super().__init__(code=code)
+        self.http_status = status
+
+
+def _post_feishu_message(request: urllib.request.Request, timeout: float) -> dict[str, Any]:
+    status = None
+    try:
+        with open_authenticated_request(request, timeout=timeout) as response:
+            status = getattr(response, 'status', None)
+            raw = response.read()
+        result = decode_strict_json(raw)
+        if _provider_code(result) == 0:
+            return result
+        # 成功响应可能含长消息回显；错误体必须有界，畸形或超限时不提供拒收证明。
+        return _SendFailure(status, _send_error_code(raw))
+    except Exception as exc:
+        code = None
+        if isinstance(exc, urllib.error.HTTPError):
+            status = exc.code
+            code = _http_error_code(exc)
+        # 一次 POST 只记一次数字。异常继续原样上抛，由原 UUID 逻辑判断是否重试。
+        exc._feishu_send_code = code
+        _log_send_failure(status, code)
+        raise
+
+
+def _send_error_code(raw: bytes) -> int | None:
+    return _provider_code(load_strict_json(raw)) if len(raw) <= _SEND_ERROR_BYTES else None
+
+
+def _http_error_code(error: urllib.error.HTTPError) -> int | None:
+    try:
+        with error:
+            return _send_error_code(error.read(_SEND_ERROR_BYTES + 1))
+    except (OSError, ValueError, TypeError, RecursionError, http.client.HTTPException):
+        return None
+
+
+def _send_succeeded(result: dict) -> bool:
+    code = _provider_code(result)
+    if code == 0:
+        return True
+    _log_send_failure(getattr(result, 'http_status', None), code)
+    return False
 
 
 # LLM: 只读取明确 message_id，不查历史；caller 必须核验 exact ID/chat/deleted/topic。凭据不进入响应事实。
@@ -255,16 +331,15 @@ def _send_with_fallback(text: str, send: Callable[[str, str], dict[str, Any]], *
             return state.receipts[component_id]
         receipt = prepared
     result = send(msg_type, content_json)
-    if result.get('code') == 0:
+    if _send_succeeded(result):
         return _confirm_feishu_fragment(state, receipt, result, require_message_id=require_message_id)
     if require_message_id:
         return receipt
     if msg_type == 'post' and type(result.get('code')) is int:
         fallback = json.dumps({'text': strip_markdown_to_plain_text(text)}, ensure_ascii=False)
         result = send('text', fallback)
-        if result.get('code') == 0:
+        if _send_succeeded(result):
             return _confirm_feishu_fragment(state, receipt, result, require_message_id=require_message_id)
-    logger.error('飞书发送失败 provider_code=%s', result.get('code') if type(result.get('code')) is int else None)
     return state.finish(receipt, result) if state is not None else False
 
 
@@ -308,19 +383,21 @@ def _send_feishu_rendered(
                 _message_body(receive_id=user_id, msg_type=kind, content=content, uuid_value=uuid_value), token)
         except urllib.error.HTTPError as exc:
             # 不把 429、5xx 或认证错误正文中的码当作收件人拒绝。
-            if not component_id or exc.code != 400:
+            code = getattr(exc, '_feishu_send_code', None)
+            if not component_id or exc.code != 400 or not _recipient_rejection(user_id, code):
                 raise
-            result = _rejection_body(exc)
-            if not _recipient_rejection(result):
-                raise
-        if component_id and _recipient_rejection(result):
-            # 只保存明确的数字回执；不降级为纯文本再投，也不向同一无效地址发送后续分片。
-            state = current_component_delivery()
-            if state is not None:
-                state.save(replace(state.receipts[component_id], phase='recipient_rejected',
-                                   effect_outcome='not_started', provider_code=result['code']))
-            raise _RecipientRejected
-        return result
+        else:
+            code = _provider_code(result)
+            status = getattr(result, 'http_status', None)
+            if not component_id or status not in (None, 200) or not _recipient_rejection(user_id, code):
+                return result
+            _log_send_failure(status, code)
+        # 只保存明确的数字回执；不降级为纯文本再投，也不向同一无效地址发送后续分片。
+        state = current_component_delivery()
+        if state is not None:
+            state.save(replace(state.receipts[component_id], phase='recipient_rejected',
+                               effect_outcome='not_started', provider_code=code))
+        raise _RecipientRejected
 
     return _send_with_fallback(text, send, component_id=component_id, message_key=uuid_value, provider=provider)
 
@@ -329,18 +406,12 @@ class _RecipientRejected(Exception):
     pass
 
 
-def _rejection_body(error):
-    try:
-        with error:
-            raw = error.read(16385)
-        return json.loads(raw) if len(raw) <= 16384 else None
-    except (OSError, ValueError, RecursionError, http.client.HTTPException):
-        return None
-
-
-def _recipient_rejection(result):
-    code = result.get('code') if isinstance(result, dict) else None
-    return type(code) is int and code in _RECIPIENT_REJECTIONS
+def _recipient_rejection(target: str, code: int | None) -> bool:
+    return type(code) is int and (
+        code in _RECIPIENT_REJECTIONS
+        or target.startswith('ou_') and code in _USER_REJECTIONS
+        or target.startswith('oc_') and code in _CHAT_REJECTIONS
+    )
 
 
 def _reply_feishu_rendered(
@@ -440,12 +511,8 @@ def _send_feishu_media(
         body,
         token,
     )
-    if state is not None:
-        return state.finish(component_receipt, result)
-    if result.get("code") == 0:
-        return True
-    logger.error('飞书媒体消息发送失败 provider_code=%s', result.get('code') if type(result.get('code')) is int else None)
-    return False
+    success = _send_succeeded(result)
+    return state.finish(component_receipt, result) if state is not None else success
 
 
 def _send_feishu_image(
@@ -1671,7 +1738,7 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         try:
             token = self._get_tenant_access_token()
             if not token:
-                logger.error("飞书: 无法获取 tenant_access_token")
+                _log_send_failure(None, None)
                 return False
             # markdown→post 渲染 + 长消息(>8000字符)分片;逐片全发(list 不短路),任一失败即整体失败。
             pieces = split_message(message.content)
@@ -1699,7 +1766,8 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         except _RecipientRejected:
             return False
         except Exception as exc:
-            logger.error('飞书 send_message 异常 error_type=%s', type(exc).__name__)
+            if not hasattr(exc, '_feishu_send_code'):
+                _log_send_failure(None, None)
             return False
 
     def reply_message(
@@ -2137,9 +2205,10 @@ def _start_feishu_progress(adapter: FeishuAdapter, user_id: str, text: str, *, r
         if not reply_to:
             body["receive_id"] = user_id
         result = _feishu_msg_api_with_retry("POST", path, body, token)
+        success = _send_succeeded(result)
         if state is not None:
             state.finish(receipt, result)
-        if result.get("code") == 0:
+        if success:
             identities.append(str((result.get("data") or {}).get("message_id") or ""))
         return result
 
@@ -2166,10 +2235,12 @@ def _send_feishu_control_card(
     else:
         require_active()
         result = _feishu_msg_api("POST", path, body, token)
-    code = result.get("code")
-    if isinstance(code, int) and not isinstance(code, bool) and code != 0:
+    if not _send_succeeded(result):
+        code = _provider_code(result)
+        if code is None:
+            return {}
         return {"error_code": "CHANNEL_CONTROL_PROVIDER_REJECTED", "provider_code": code, "effect_outcome": "not_started"}
-    data = result.get("data") if code == 0 else None
+    data = result.get("data")
     if not isinstance(data, dict):
         return {}
     return {"message_id": str(data.get("message_id") or ""), "chat_id": str(data.get("chat_id") or "")}
