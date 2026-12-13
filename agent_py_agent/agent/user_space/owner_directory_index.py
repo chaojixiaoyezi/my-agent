@@ -9,6 +9,9 @@ import time
 class OwnerDirectoryProjection:
     """临时 SQLite 保存排序键，固定内存页缓存；冷建和重新核对都分片推进。"""
 
+    # None 仍表示普通跳过项。不可读则需在后续分页和缓存命中时继续报告本代不完整。
+    INCOMPLETE = object()
+
     def __init__(self):
         # 空文件名由 SQLite 创建独占临时库并在 close 时移除，不写 owner 目录。
         self.connection = sqlite3.connect('', check_same_thread=False)
@@ -20,6 +23,7 @@ class OwnerDirectoryProjection:
         self.iterator = None
         self.signature = None
         self.generation = 0
+        self.incomplete = False
         self.ready = False
         self.next_scan = 0.0
 
@@ -36,6 +40,7 @@ class OwnerDirectoryProjection:
             now = time.monotonic()
             if self.iterator is None and (not self.ready or signature != self.signature or now >= self.next_scan):
                 self.generation += 1
+                self.incomplete = False
                 self.signature = signature
                 self.iterator = stream()
             scanned = 0
@@ -51,7 +56,9 @@ class OwnerDirectoryProjection:
                                 self.next_scan = now + rescan_seconds
                                 break
                             scanned += 1
-                            if row is not None:
+                            if row is self.INCOMPLETE:
+                                self.incomplete = True
+                            elif row is not None:
                                 self.connection.execute('INSERT INTO homes VALUES(?,?,?,?,?) '
                                     'ON CONFLICT(provider,kind,id) DO UPDATE SET path=excluded.path,generation=excluded.generation',
                                     (*row, self.generation))

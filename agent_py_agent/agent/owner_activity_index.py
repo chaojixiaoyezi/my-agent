@@ -7,6 +7,7 @@ import threading
 import time
 from collections import deque
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 
 from .storage_backend import ensure_sqlite_wal
@@ -34,6 +35,14 @@ def owner_key(owner) -> tuple[str, str, str]:
     if isinstance(owner, dict):
         return str(owner["provider"]), str(owner.get("kind", owner.get("owner_kind"))), str(owner.get("id", owner.get("owner_id")))
     return owner.provider, owner.owner_kind, owner.owner_id
+
+
+@dataclass(frozen=True)
+class _WakePriorityCursor:
+    database: tuple[int, int]
+    now: float
+    facts_before: float
+    positions: dict[str, tuple]
 
 
 class OwnerActivityIndex:
@@ -133,33 +142,62 @@ class OwnerActivityIndex:
 
     def priority_owners(self, *, now, facts_before, limit):
         """到期项保留席位，读失败的 owner 到复核时刻后按最早尝试顺序重试。"""
+        owners, _ = self._priority_page(now, facts_before, limit, paging=False)
+        return owners
+
+    def wake_database_identity(self) -> tuple[int, int]:
+        # 同库 note_facts 会推进修改时间，不能据此让常驻到期项重复占据表头。
+        status = self.path.stat()
+        return status.st_dev, status.st_ino
+
+    def wake_priority_page(self, *, now, facts_before, limit, after, expected_database=None):
+        """两条共享唤醒车道按前沿续取；换库后 rowid 和已耗尽的前沿都不再有效。"""
+        database = expected_database if expected_database is not None else self.wake_database_identity()
+        if after is None or after.database != database:
+            after = _WakePriorityCursor(database, now, facts_before, {})
+        # 只在同一库的同一轮冻结上界，否则慢盘下刚复核过的行可能在轮末再次变旧。
+        owners, following = self._priority_page(
+            after.now, after.facts_before, limit, paging=True, positions=after.positions)
+        if self.wake_database_identity() != database:
+            # 读页跨过换库，不发表混合结果。只保留续拍标记，下拍再从新库头部开始。
+            return [], _WakePriorityCursor(database, now, facts_before, {})
+        cursor = _WakePriorityCursor(database, after.now, after.facts_before, following) if following else None
+        return owners, cursor
+
+    def _priority_page(self, now, facts_before, limit, *, paging, positions=None):
         limit = max(1, int(limit))
+        positions = positions or {}
+        following = {}
         with closing(self._connect()) as conn:
-            unknown = deque(map(tuple, conn.execute(
-                f"SELECT provider,owner_kind,owner_id FROM owner_activity "
-                f"WHERE {_UNKNOWN_FACTS} AND {_LAST_FACT_ATTEMPT}<=MAX(0,?) "
-                f"ORDER BY {_LAST_FACT_ATTEMPT},provider,owner_kind,owner_id LIMIT ?",
-                (facts_before, limit),
-            )))
-            stale = deque(map(tuple, conn.execute(
-                "SELECT provider,owner_kind,owner_id FROM owner_activity INDEXED BY owner_activity_known_checked "
-                f"WHERE {_KNOWN_FACTS} AND facts_checked_at<=? ORDER BY facts_checked_at LIMIT ?",
-                (facts_before, limit),
-            )))
+            def frontier(index, predicate, stamp, ceiling, *, by_owner=False):
+                if positions and index not in positions:
+                    return deque()  # 这一前沿已经耗尽。
+                rows = _frontier_rows(conn, index, predicate, stamp, ceiling, positions.get(index),
+                                      limit + int(paging), by_owner=by_owner)
+                if len(rows) > limit:
+                    rows.pop()
+                    last = rows[-1]
+                    following[index] = (last[3], last[:3] if by_owner else (last[4],))
+                return deque(row[:3] for row in rows)
+
+            unknown = frontier("owner_activity_unknown_attempt", _UNKNOWN_FACTS,
+                               _LAST_FACT_ATTEMPT, max(0, facts_before), by_owner=True)
+            stale = frontier("owner_activity_known_checked", _KNOWN_FACTS, "facts_checked_at", facts_before)
             deadlines = [
-                deque(map(tuple, conn.execute(
-                    f"SELECT provider,owner_kind,owner_id FROM owner_activity INDEXED BY owner_activity_ready_{column} "
-                    f"WHERE {_DEADLINE_READY_FACTS} AND {column}<=? ORDER BY {column} LIMIT ?",
-                    (now, limit),
-                )))
-                for column in _DEADLINES.values()
+                frontier(f"owner_activity_ready_{column}", _DEADLINE_READY_FACTS, column, now)
+                for kind, column in _DEADLINES.items() if not paging or kind != "maintenance"
             ]
 
         candidates = {}
-        _take_priority_candidates(deadlines, candidates, (limit + 1) // 2)
-        _take_priority_candidates([unknown, stale], candidates, limit)
-        _take_priority_candidates(deadlines, candidates, limit)
-        return list(candidates)
+        if paging:
+            # 每个前沿只取一片；整批交给发现器按数量和时间分拍，连 limit=1 时也不会饿死次前沿。
+            frontiers = [*deadlines, unknown, stale]
+            _take_priority_candidates(frontiers, candidates, sum(map(len, frontiers)))
+        else:
+            _take_priority_candidates(deadlines, candidates, (limit + 1) // 2)
+            _take_priority_candidates([unknown, stale], candidates, limit)
+            _take_priority_candidates(deadlines, candidates, limit)
+        return list(candidates), following
 
     def forget_owner(self, owner):
         """只清失效投影，不删除任何owner权威文件。"""
@@ -168,21 +206,27 @@ class OwnerActivityIndex:
             conn.execute("DELETE FROM owner_activity WHERE provider=? AND owner_kind=? AND owner_id=?", key)
             conn.execute("DELETE FROM deadline_revisions WHERE provider=? AND owner_kind=? AND owner_id=?", key)
 
-    def rebuild(self, owner_iter):
-        """按调用方给的有界页补投影，允许重启续页；不清除并发通知刚发表的期限。"""
-        for item in owner_iter:
-            owner, data = item if len(item) == 2 and isinstance(item[1], dict) else (item, {})
-            revision = data.get("facts_revision", next_hint_revision())
-            if data:
-                self.note_facts(owner, data.get("hard_facts"), data.get("soft_facts"), revision=revision)
-                for kind, column in _DEADLINES.items():
-                    if column in data:
-                        self.note_deadline(owner, kind, data[column], revision=revision)
-                if data.get("last_activity_at") is not None:
-                    self.note_activity(owner, data["last_activity_at"])
-            else:
-                with closing(self._connect()) as conn, conn:
-                    conn.execute("INSERT OR IGNORE INTO owner_activity(provider,owner_kind,owner_id) VALUES(?,?,?)", owner_key(owner))
+
+def _frontier_rows(conn, index, predicate, stamp, ceiling, after, count, *, by_owner):
+    """沿已有部分索引定位。相同时间可能覆盖整库，先精确续完同值段，再取更晚的时间段。"""
+    tie = "provider,owner_kind,owner_id" if by_owner else "rowid"
+    query = (f"SELECT provider,owner_kind,owner_id,{stamp},rowid FROM owner_activity "
+             f"INDEXED BY {index} WHERE {predicate} AND {stamp}<=?")
+    rows = []
+    args = [ceiling]
+    if after is not None:
+        value, last = after
+        marks = ",".join("?" for _ in last)
+        rows = conn.execute(
+            f"{query} AND {stamp}=? AND ({tie})>({marks}) ORDER BY {tie} LIMIT ?",
+            (ceiling, value, *last, count),
+        ).fetchall()
+        if len(rows) == count:
+            return rows
+        query += f" AND {stamp}>?"
+        args.append(value)
+    rows.extend(conn.execute(f"{query} ORDER BY {stamp},{tie} LIMIT ?", (*args, count - len(rows))))
+    return rows
 
 
 def _take_priority_candidates(frontiers, candidates, limit):

@@ -48,26 +48,6 @@ def test_deadlines_update_and_activity_never_regresses(tmp_path):
     assert index.row(OWNER)["last_activity_at"] == 99
 
 
-def test_rebuild_matches_incremental_updates(tmp_path):
-    first = OwnerActivityIndex(tmp_path / "first.sqlite3")
-    second = OwnerActivityIndex(tmp_path / "second.sqlite3")
-    records = []
-    for value in range(21):
-        owner = ("feishu", "group", str(value))
-        data = {"hard_facts": bool(value % 2), "soft_facts": False, "facts_revision": value + 1,
-                "next_wake_at": 200 + value, "last_activity_at": 5}
-        records.append((owner, data))
-        first.note_facts(owner, data["hard_facts"], False, revision=value + 1)
-        first.note_deadline(owner, "runtime_wake", 200 + value, revision=value + 1)
-        first.note_activity(owner, 5)
-    second.rebuild(iter(records))
-    for owner, _data in records:
-        left, right = first.row(owner), second.row(owner)
-        left.pop("facts_checked_at")
-        right.pop("facts_checked_at")
-        assert left == right
-
-
 def test_index_first_discovery_matches_full_sweep_and_preserves_unknown(tmp_path, monkeypatch):
     import json
     import random
@@ -184,7 +164,11 @@ def test_deleted_owner_projection_is_pruned_without_starving_next_owner(tmp_path
     home.mkdir(parents=True)
     monkeypatch.setattr(discovery, "_owner_fact_kind", lambda home: "hard")
     index = OwnerActivityIndex(tmp_path / "activity.sqlite3")
-    index.rebuild([("feishu", "user", key) for key in ("a-gone", "b-gone", "z-real")])
+    # 这些提示已有一次失败记录，且重试窗口已到。
+    with monkeypatch.context() as patch:
+        patch.setattr("agent_py_agent.agent.owner_activity_index.time.time", lambda: 1000)
+        for key in ("a-gone", "b-gone", "z-real"):
+            index.note_facts(("feishu", "user", key), None, None, revision=1)
     binding = discovery.bind_owner_activity_index(owners, index, sweep_seconds=1800, freshness_seconds=60)
     binding.next_sweep_at = float("inf")
     try:

@@ -47,7 +47,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from fnmatch import fnmatchcase
 from pathlib import Path
-from stat import S_ISDIR, S_ISLNK, S_ISREG
+from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any
 
 from .common.bounded_byte_cache import ShardedByteBudgetCache
@@ -164,16 +164,19 @@ _ACTIVITY_BINDINGS = {}
 _ACTIVITY_BINDING_LOCK = threading.Lock()
 
 
-def bind_owner_activity_index(owners_dir, index, *, sweep_seconds, freshness_seconds, note_owner=None, forget_owner=None, on_sweep_complete=None):
+def bind_owner_activity_index(owners_dir, index, *, sweep_seconds, freshness_seconds, note_owner=None, forget_owner=None,
+                              on_sweep_complete=None, shared_sweep=False):
     """只在组合根登记投影，不改变原发现器的调用签名或owner权限。"""
-    binding = _ActivityDiscovery(owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner, on_sweep_complete)
+    binding = _ActivityDiscovery(owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner,
+                                 on_sweep_complete, shared_sweep=shared_sweep)
     with _ACTIVITY_BINDING_LOCK:
         _ACTIVITY_BINDINGS[binding.key] = binding
     return binding
 
 
 class _ActivityDiscovery:
-    def __init__(self, owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner, on_sweep_complete=None):
+    def __init__(self, owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner,
+                 on_sweep_complete=None, *, shared_sweep=False):
         self.key = str(Path(owners_dir).resolve())
         self.index = index
         self.sweep_seconds = sweep_seconds
@@ -183,6 +186,12 @@ class _ActivityDiscovery:
         self.next_sweep_at = 0.0
         self.on_sweep_complete = on_sweep_complete
         self._sweep_failed = False
+        # 只有同一 Gateway 的两条播种车道共用游标。独立调用者仍各自按传入位置翻页。
+        self._shared_sweep = shared_sweep
+        self._sweep_cursor = None
+        self._priority_tail = None
+        self._priority_cursor = None
+        self._priority_refresh = False
         self._page_lock = threading.Lock()
         self._closed = threading.Event()
 
@@ -192,87 +201,171 @@ class _ActivityDiscovery:
             if _ACTIVITY_BINDINGS.get(self.key) is self:
                 del _ACTIVITY_BINDINGS[self.key]
 
-    def page(self, owners_dir, *, limit, after_cursor):
+    def page(self, owners_dir, *, limit, after_cursor, priority_wake=False):
         # 原 orphan 与后台 wake 车道可能同时取页。串行保护同代 sweep 提示；
         # 关闭只撤销登记并置位，不等待慢盘或锁中的读取。
         with self._page_lock:
             if self._closed.is_set():
                 return OwnerWakeDiscoveryPage((), after_cursor, 0)
+            if priority_wake and (self._priority_tail or self._priority_cursor):
+                # 新到期时间可能落在旧续点之前；先续完原批，再从头检查一次，不能每次通知都重置。
+                self._priority_refresh = True
             return self._page(owners_dir, limit=limit, after_cursor=after_cursor)
 
     def _page(self, owners_dir, *, limit, after_cursor):
-        from .owner_activity_index import next_hint_revision, owner_key
-        from .user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+        from .owner_activity_index import owner_key
 
+        # 同一登记表的两个消费者交替取下一片；晚到的旧续点不能重置本轮失败位或提前签完成。
+        started = time.monotonic()
+        if self._shared_sweep:
+            after_cursor = self._sweep_cursor
         now = time.time()
-        targets = {}
-        # 优先候选也有页上限，完整发现游标只由原磁盘页推进。
-        for key in self.index.priority_owners(now=now, facts_before=now - self.freshness_seconds, limit=limit):
-            identity = OwnerIdentity(*key)
-            home = resolve_owner_home(Path(owners_dir).parent, identity).home_dir
-            if home.is_dir() and not home.is_symlink() and key != ("local", "main", "main"):
-                targets[key] = OwnerHomeDiscoveryTarget(identity, home)
-            elif key != ("local", "main", "main"):
-                try:
-                    if self.forget_owner is not None:
-                        self.forget_owner(key)
-                finally:
-                    self.index.forget_owner(key)
-        cursor, scanned = None, len(targets)
-        completed_sweep = False
-        if after_cursor is not None or time.monotonic() >= self.next_sweep_at:
+        priority_cursor = self._priority_cursor
+        tail = None
+        if self._shared_sweep:
+            # 最后一页也可能分拍，不能只校验 SQL 续点而沿用旧库剩余的提示。
+            database = self.index.wake_database_identity()
+            if self._priority_tail and self._priority_tail[0] == database:
+                priorities = self._priority_tail[1]
+            else:
+                priorities, priority_cursor = self.index.wake_priority_page(
+                    now=now, facts_before=now - self.freshness_seconds, limit=limit,
+                    after=priority_cursor, expected_database=database)
+        else:
+            priorities = self.index.priority_owners(now=now, facts_before=now - self.freshness_seconds, limit=limit)
+        page = None
+        if after_cursor is not None or started >= self.next_sweep_at:
             if after_cursor is None:
                 self._sweep_failed = False
-            page = discover_owner_home_page(owners_dir, limit=limit, after_cursor=after_cursor)
-            self.index.rebuild(owner_key(target.identity) for target in page.targets)
-            for target in page.targets:
-                targets[owner_key(target.identity)] = target
-            scanned += page.scanned
-            cursor = page.next_cursor
-            if cursor is None:
-                completed_sweep = True
-                self.next_sweep_at = time.monotonic() + self.sweep_seconds
-        hard, soft = [], []
-        for key, target in targets.items():
+            try:
+                page = discover_owner_home_page(owners_dir, limit=limit, after_cursor=after_cursor)
+            except OSError:
+                # 连分页本身都不可读时仍消费已取出的优先提示，并走同一轮末退避。
+                page = OwnerHomeDiscoveryPage((), None, 0, incomplete=True)
+            self._sweep_failed |= page.incomplete
+        disk = page.targets if page else ()
+        cursor = page.next_cursor if page else None
+        seen, hard, soft = set(), [], []
+        # 每轮至少一对：不让常驻到期提示饿死未索引尾部，也不让旧目录阻塞优先提示。
+        for offset in range(max(len(priorities), len(disk))):
+            if self._shared_sweep and offset and (
+                offset >= limit or time.monotonic() - started >= STORAGE_LANE_SLICE_MS / 1000
+            ):
+                if offset < len(priorities):
+                    tail = database, priorities[offset:]
+                if offset < len(disk):
+                    cursor = _identity_cursor(disk[offset - 1].identity)
+                break
             if self._closed.is_set():
-                return OwnerWakeDiscoveryPage((), after_cursor, scanned)
-            revision = next_hint_revision()
-            kind = "none"
-            try:
-                kind = _owner_fact_kind(target.home_dir)
-                # 原谓词为登记表容错会吞部分读取错误；idle投影不能把这些错误当False。
-                for relative in ("data/scheduler/store.json", "memory/curator/state.json"):
-                    path = target.home_dir / relative
-                    try:
-                        value = json.loads(path.read_text(encoding="utf-8"))
-                    except FileNotFoundError:
-                        continue
-                    if not isinstance(value, dict):
-                        raise ValueError("owner fact store must be an object")
+                return OwnerWakeDiscoveryPage((), after_cursor, len(seen))
+            pair = []
+            if offset < len(priorities):
+                hint = self._priority_hint(owners_dir, priorities[offset])
+                if hint is not None:
+                    pair.append(hint)
+            if offset < len(disk):
+                pair.append(disk[offset])
+            for target in pair:
+                key = owner_key(target.identity)
+                if key in seen:
+                    continue
+                seen.add(key)
+                kind = self._probe(key, target)
                 if self._closed.is_set():
-                    return OwnerWakeDiscoveryPage((), after_cursor, scanned)
-                if self.note_owner is not None:
-                    self.note_owner(key, target.home_dir)
-                if kind == "unknown":
-                    self.index.note_facts(key, None, None, revision=revision)
-                else:
-                    self.index.note_facts(key, kind == "hard", kind == "soft", revision=revision)
-            except Exception:
-                self._sweep_failed = True
+                    return OwnerWakeDiscoveryPage((), after_cursor, len(seen))
+                if kind == "hard":
+                    hard.append(target.identity)
+                elif kind == "soft":
+                    soft.append(target.identity)
+        if self._shared_sweep:
+            self._priority_tail = tail
+            self._sweep_cursor = cursor
+            self._priority_cursor = priority_cursor
+        if page is not None and cursor is None:
+            self.next_sweep_at = time.monotonic() + self.sweep_seconds
+            if not self._closed.is_set() and self.on_sweep_complete is not None:
                 try:
-                    self.index.note_facts(key, None, None, revision=revision)
+                    self.on_sweep_complete(not self._sweep_failed)
                 except Exception:
-                    pass  # 辅助索引故障不能抹掉已由原谓词证实的hard/soft事实。
-            if kind == "hard":
-                hard.append(target.identity)
-            elif kind == "soft":
-                soft.append(target.identity)
-        if completed_sweep and not self._closed.is_set() and self.on_sweep_complete is not None:
+                    pass  # 辅助恢复失败不能抹掉本页已证明的原hard/soft事实。
+        # 仅余提示时也让消费方下一拍续取；不能把提示续点当成新一轮磁盘发现。
+        pending = bool(self._priority_tail or self._priority_cursor)
+        if cursor is None and (pending or self._priority_refresh):
+            cursor = ("", "", "")
+        if not pending:
+            self._priority_refresh = False
+        return OwnerWakeDiscoveryPage((*hard, *soft), cursor, len(seen), tuple(hard), tuple(soft))
+
+    def _priority_hint(self, owners_dir, key):
+        from .owner_activity_index import next_hint_revision
+
+        if key == ("local", "main", "main"):
+            return None  # 主身份由 base 车道单独驱动。
+        # 在读取前取修订，避免迟到的失败覆盖并发发表的新事实。提示不参与磁盘全扫签收。
+        revision = next_hint_revision()
+        try:
             try:
-                self.on_sweep_complete(not self._sweep_failed)
+                target = self._priority_target(owners_dir, key)
+            except ValueError:
+                target = None
+            except (OSError, sqlite3.Error):
+                self.index.note_facts(key, None, None, revision=revision)
+                return None
+            if target is not None:
+                return target
+            try:
+                if self.forget_owner is not None:
+                    self.forget_owner(key)
+            finally:
+                self.index.forget_owner(key)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            _LOGGER.warning("owner priority hint repair deferred (%s)", type(exc).__name__)
+        return None
+
+    def _priority_target(self, owners_dir, key):
+        identity = _identity(*key)
+        if _identity_cursor(identity) != key:
+            raise ValueError("noncanonical owner priority key")
+        owners = Path(owners_dir)
+        # 保持原有父目录规范化，owners 本身仍由逐段 lstat 核验。
+        owners = resolve_directory_cached(owners.parent) / owners.name
+        home = _canonical_owner_home(owners, identity)
+        if home is None or _owner_directory_status(owners, home) is None:
+            return None
+        return OwnerHomeDiscoveryTarget(identity, home)
+
+    def _probe(self, key, target):
+        # note_facts 已按身份 UPSERT；无需在整页判定前逐个开库写入空占位。
+        from .owner_activity_index import next_hint_revision
+
+        revision = next_hint_revision()
+        kind = "none"
+        try:
+            kind = _owner_fact_kind(target.home_dir)
+            # 原谓词为登记表容错会吞部分读取错误；idle投影不能把这些错误当False。
+            for relative in ("data/scheduler/store.json", "memory/curator/state.json"):
+                path = target.home_dir / relative
+                try:
+                    value = json.loads(path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    continue
+                if not isinstance(value, dict):
+                    raise ValueError("owner fact store must be an object")
+            if self._closed.is_set():
+                return "none"
+            if self.note_owner is not None:
+                self.note_owner(key, target.home_dir)
+            if kind == "unknown":
+                self.index.note_facts(key, None, None, revision=revision)
+            else:
+                self.index.note_facts(key, kind == "hard", kind == "soft", revision=revision)
+        except Exception:
+            self._sweep_failed = True
+            try:
+                self.index.note_facts(key, None, None, revision=revision)
             except Exception:
-                pass  # 辅助恢复失败不能抹掉本页已证明的原hard/soft事实。
-        return OwnerWakeDiscoveryPage((*hard, *soft), cursor, scanned, tuple(hard), tuple(soft))
+                pass  # 辅助索引故障不能抹掉已由原谓词证实的hard/soft事实。
+        return kind
 
 
 @dataclass(frozen=True)
@@ -286,6 +379,7 @@ class OwnerHomeDiscoveryPage:
     targets: tuple[OwnerHomeDiscoveryTarget, ...]
     next_cursor: OwnerWakeCursor | None
     scanned: int
+    incomplete: bool = False
 
 
 @dataclass(frozen=True)
@@ -363,6 +457,7 @@ def discover_wake_pending_owner_page(
     *,
     limit: int = 64,
     after_cursor: OwnerWakeCursor | None = None,
+    priority_wake: bool = False,
 ) -> OwnerWakeDiscoveryPage:
     """Return one bounded, ordered page without starving owners after the cap.
 
@@ -374,7 +469,7 @@ def discover_wake_pending_owner_page(
         activity = _ACTIVITY_BINDINGS.get(str(Path(owners_dir).resolve()))
     if activity is not None:
         try:
-            return activity.page(owners_dir, limit=limit, after_cursor=after_cursor)
+            return activity.page(owners_dir, limit=limit, after_cursor=after_cursor, priority_wake=priority_wake)
         except Exception:
             # 投影不是权威；索引读写失败仍执行下方同一原扫描，不另造事实判据。
             _LOGGER.warning("owner activity projection unavailable", exc_info=True)
@@ -415,22 +510,91 @@ def discover_owner_home_page(
     LLM: 候选按唯一身份去重并归一到规范 home;游标是身份键,所以同一个身份在
     旧位置与规范位置同时存在时也只出现一次,limit=1 连翻两页也不会跳过规范目标。
     """
-    providers_root = Path(owners_dir) / "providers"
-    if not providers_root.is_dir() and not (Path(owners_dir) / "local").is_dir():
-        return OwnerHomeDiscoveryPage((), None, 0)
+    owners = Path(owners_dir)
+    providers_root = owners / "providers"
+    read = _OwnerDirectoryRead(owners)
+    if read.status(providers_root) is None and read.status(owners / "local") is None:
+        return OwnerHomeDiscoveryPage((), None, 0, incomplete=read.incomplete)
     with _ACTIVITY_BINDING_LOCK:
         activity = _ACTIVITY_BINDINGS.get(str(Path(owners_dir).resolve()))
     with _owner_home_snapshot(providers_root) as projection:
         rows, cursor, _scanned = projection.page(
-            signature=_owner_home_quick_signature(providers_root),
+            signature=_owner_home_quick_signature(providers_root, read),
             stream=lambda: _canonical_owner_candidates(providers_root), cursor=after_cursor,
             limit=max(1, limit), scan_budget=128,
             rescan_seconds=activity.sweep_seconds if activity is not None else _SNAPSHOT_TTL_SECONDS,
         )
+        # 热投影可能在本轮枚举结束前先返回旧页；未读到流末尾就不能签收整轮。
+        read.incomplete |= projection.incomplete or (cursor is None and projection.iterator is not None)
     targets = tuple(OwnerHomeDiscoveryTarget(_identity(provider, kind, identifier), Path(path))
-                    for provider, kind, identifier, path in rows
-                    if Path(path).is_dir() and not Path(path).is_symlink())
-    return OwnerHomeDiscoveryPage(targets, cursor, len(rows))
+                    for provider, kind, identifier, path in rows if read.status(Path(path)) is not None)
+    return OwnerHomeDiscoveryPage(targets, cursor, len(rows), incomplete=read.incomplete)
+
+
+def _owner_directory_status(owners: Path, directory: Path) -> os.stat_result | None:
+    """提示和磁盘投影都只认规范树内的普通目录。临时 I/O 错误交回调用方退避。"""
+    parts = directory.relative_to(owners).parts
+    if ".." in parts:
+        raise ValueError("owner directory must be beneath the owners root")
+    current = owners
+    try:
+        # 固定层数，先检查 owners 本身；末段 lstat 不能排除父目录是链接。
+        for part in ("", *parts):
+            current /= part
+            status = current.lstat()
+            if not S_ISDIR(status.st_mode) or getattr(status, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                return None
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return status
+
+
+@dataclass
+class _OwnerDirectoryRead:
+    """只在枚举时隔离局部 I/O 失败；优先提示仍区分不可读与已不存在。"""
+
+    owners: Path
+    incomplete: bool = False
+
+    def status(self, path: Path) -> os.stat_result | None:
+        try:
+            return _owner_directory_status(self.owners, path)
+        except OSError:
+            self.incomplete = True
+            return None
+
+    def buckets(self, providers_root: Path):
+        if self.status(providers_root) is None:
+            return
+        try:
+            providers = sorted(providers_root.iterdir())
+        except OSError:
+            self.incomplete = True
+            return
+        for provider in providers:
+            if self.status(provider) is None:
+                continue
+            for bucket, kind in _PROVIDER_BUCKET_KINDS.items():
+                # local 用户旧位置只诊断；local 群组仍是规范位置。
+                if provider.name == _LEGACY_LOCAL_PROVIDER and bucket == _LEGACY_LOCAL_USER_BUCKET:
+                    continue
+                yield provider.name, kind, provider / bucket
+
+    def entries(self, bucket: Path):
+        if self.status(bucket) is None:
+            return
+        try:
+            with os.scandir(bucket) as entries:
+                for entry in entries:
+                    try:
+                        directory = entry.is_dir(follow_symlinks=False)
+                    except OSError:
+                        self.incomplete = True
+                        directory = False
+                    # 不可读的条目也消耗原单页预算。
+                    yield Path(entry.path) if directory else None
+        except OSError:
+            self.incomplete = True
 
 
 @contextmanager
@@ -454,15 +618,21 @@ def _owner_home_snapshot(providers_root: Path):
         projection.lock.release()
 
 
-def _owner_home_quick_signature(providers_root: Path) -> tuple[Any, ...]:
+def _owner_home_quick_signature(providers_root: Path, read: _OwnerDirectoryRead | None = None) -> tuple[Any, ...]:
     """索引接线后，相邻页只核目录代次，不为每四个owner重复列整个bucket。
 
     元数据变化立即失效；粗粒度mtime风险仍由原快照TTL和扫描兜底限制。
     """
-    return (_dir_own_signature(providers_root), _dir_own_signature(providers_root.parent / "local"),
-            _dir_own_signature(providers_root / "local" / "users"),
-            tuple((str(bucket), _dir_own_signature(bucket))
-                  for _provider, _kind, bucket in _provider_buckets(providers_root)))
+    read = read or _OwnerDirectoryRead(providers_root.parent)
+
+    def signature(path):
+        status = read.status(path)
+        return _directory_metadata(status) if status is not None else (-1,)
+
+    return (signature(providers_root), signature(providers_root.parent / "local"),
+            signature(providers_root / "local" / "users"),
+            tuple((str(bucket), signature(bucket))
+                  for _provider, _kind, bucket in read.buckets(providers_root)))
 
 
 def _directory_metadata(status) -> tuple[int, ...]:
@@ -492,58 +662,64 @@ def _owner_identity_key(identity: Any) -> str:
 # 函数用途: 合并两类规范owner目录作为原发现器的候选输入。
 def _candidate_owner_homes(providers_root: Path):
     # 一条目录项就消耗一个扫描额度，包括无效文件和链接；不能先排序整个owner目录。
-    for provider_dir, owner_kind, bucket_dir in _provider_buckets(providers_root):
-        if bucket_dir.is_symlink() or not bucket_dir.is_dir():
-            continue
-        with os.scandir(bucket_dir) as entries:
-            for entry in entries:
-                yield ((provider_dir.name, owner_kind, Path(entry.path))
-                       if entry.is_dir(follow_symlinks=False) else None)
-    local = providers_root.parent / "local"
-    if local.is_dir() and not local.is_symlink():
-        with os.scandir(local) as entries:
-            for entry in entries:
-                yield (("local", "user", Path(entry.path))
-                       if entry.name != "main" and not entry.name.startswith(".")
-                       and entry.is_dir(follow_symlinks=False) else None)
+    owners = providers_root.parent
+    read = _OwnerDirectoryRead(owners)
+    for provider, kind, bucket in read.buckets(providers_root):
+        for home in read.entries(bucket):
+            yield (provider, kind, home) if home is not None else None
+    for home in read.entries(owners / "local"):
+        yield (("local", "user", home)
+               if home is not None and home.name != "main" and not home.name.startswith(".") else None)
     # 历史位置只诊断，仍按目录项计量，绝不种入第二份owner。
     legacy = providers_root / _LEGACY_LOCAL_PROVIDER / _LEGACY_LOCAL_USER_BUCKET
-    if legacy.is_dir() and not legacy.is_symlink():
-        with os.scandir(legacy) as entries:
-            for entry in entries:
-                if entry.is_dir(follow_symlinks=False):
-                    identity = _identity("local", "user", entry.name)
-                    canonical = _canonical_owner_home(providers_root.parent.parent, identity)
-                    if canonical is not None:
-                        if canonical.is_dir():
-                            _report_owner_home_conflict(identity, Path(entry.path), canonical)
-                        else:
-                            _report_owner_home_legacy(identity, Path(entry.path), canonical)
-                yield None
+    for home in read.entries(legacy):
+        if home is not None:
+            identity = _identity("local", "user", home.name)
+            canonical = _canonical_owner_home(owners, identity)
+            if canonical is not None:
+                try:
+                    present = _owner_directory_status(owners, canonical) is not None
+                except OSError:
+                    read.incomplete = True
+                else:
+                    report = _report_owner_home_conflict if present else _report_owner_home_legacy
+                    report(identity, home, canonical)
+        yield None
+    if read.incomplete:
+        yield OwnerDirectoryProjection.INCOMPLETE
 
 
 def _canonical_owner_candidates(providers_root: Path):
     """流式归一化候选，身份去重与排序由临时SQLite主键完成。"""
-    root = providers_root.parent.parent
+    owners = providers_root.parent
     for candidate in _candidate_owner_homes(providers_root):
-        if candidate is None:
-            yield None
+        if candidate is None or candidate is OwnerDirectoryProjection.INCOMPLETE:
+            yield candidate
             continue
         provider, kind, home = candidate
         identity = _identity(provider, kind, home.name)
-        canonical = _canonical_owner_home(root, identity)
-        if canonical is None or canonical.is_symlink():
+        canonical = _canonical_owner_home(owners, identity)
+        if canonical is None:
             yield None
             continue
-        chosen = canonical if canonical.is_dir() else home
-        yield (*_identity_cursor(identity), str(chosen))
+        try:
+            if canonical != home and _owner_directory_status(owners, canonical.parent) is not None:
+                if canonical.is_symlink():
+                    yield None
+                    continue
+                if _owner_directory_status(owners, canonical) is not None:
+                    home = canonical
+        except OSError:
+            yield OwnerDirectoryProjection.INCOMPLETE
+            continue
+        yield (*_identity_cursor(identity), str(home))
 
 
-def _canonical_owner_home(root: Path, identity: Any) -> Path | None:
-    from .user_space.owner_resolver import _owner_home_dir
+def _canonical_owner_home(owners: Path, identity: Any) -> Path | None:
+    from .user_space.owner_resolver import _owner_home_in
 
     try:
-        return _owner_home_dir(root, identity)
+        return _owner_home_in(owners, identity)
     except ValueError:
         return None
 
@@ -590,23 +766,6 @@ def _report_owner_home_conflict(identity: Any, legacy_home: Path, canonical_home
             }
         },
     )
-
-
-def _provider_buckets(providers_root: Path):
-    for provider_dir in _dirs_of(providers_root):
-        for bucket, owner_kind in _PROVIDER_BUCKET_KINDS.items():
-            # local 用户的规范位置是 owners/local/<id>：旧位置 providers/local/users
-            # 只做迁移诊断，不进候选（同一身份不得产出两次）。
-            # providers/local/groups 仍是 local 群组的规范位置，保持原枚举。
-            if provider_dir.name == _LEGACY_LOCAL_PROVIDER and bucket == _LEGACY_LOCAL_USER_BUCKET:
-                continue
-            yield provider_dir, owner_kind, provider_dir / bucket
-
-
-def _dirs_of(root: Path) -> list[Path]:
-    if not root.is_dir():
-        return []
-    return [path for path in sorted(root.iterdir()) if path.is_dir()]
 
 
 def seed_registry_from_disk(registry: Any, owners_dir: str | Path, *, limit: int = 64) -> int:
@@ -2507,10 +2666,10 @@ def discover_orphaned_subagent_owner_page(
     found: list[OwnerHomeDiscoveryTarget] = []
     for index, target in enumerate(page.targets):
         if index and time.monotonic() >= deadline:
-            return OwnerHomeDiscoveryPage(tuple(found), _identity_cursor(page.targets[index - 1].identity), page.scanned)
+            return replace(page, targets=tuple(found), next_cursor=_identity_cursor(page.targets[index - 1].identity))
         if _owner_has_orphaned_subagent_run(target.home_dir, stale_after_seconds=quiet):
             found.append(target)
-    return OwnerHomeDiscoveryPage(tuple(found), page.next_cursor, page.scanned)
+    return replace(page, targets=tuple(found))
 
 
 # 任务状态指纹缓存的最大条目数上限。
