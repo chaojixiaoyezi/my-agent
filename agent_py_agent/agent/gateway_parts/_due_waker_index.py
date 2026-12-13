@@ -73,6 +73,9 @@ class DueIndex:
     def merge(self, fresh):
         self.records.update(fresh)
 
+    def discard(self, key):
+        self.records.pop(key, None)
+
     def page(self, lock, directory, *, names, read, field, limit, clock, now, suffix="", due_on_discovery=False):
         try:
             stamp = directory.stat().st_mtime_ns
@@ -99,7 +102,7 @@ class DueIndex:
                     fresh[key] = record
             with lock:
                 for key in known - keys:
-                    self.records.pop(key, None)
+                    self.discard(key)
                 self.merge(fresh)
         if current is None:
             current = clock()

@@ -107,6 +107,7 @@ class _StopTargets:
         "stop_attempts",
         "pending_input_cleanup",
         "pending_authority_close",
+        "checkpoint_close",
         "stop_id",
     )
 
@@ -135,6 +136,7 @@ class _StopTargets:
         )
         self.pending_input_cleanup: set[tuple[str, str, str]] = set()
         self.pending_authority_close: dict[str, dict] = {}
+        self.checkpoint_close = None
         self.stop_id = str(stop_id or "")
 
 
@@ -144,7 +146,7 @@ _ACTIVE_TARGETS: ContextVar[_StopTargets | None] = ContextVar("gateway_stop_targ
 # LLM: 冻结清单是停止目标的唯一来源；上下文之外（其他命令、测试直调停止函数）不做任何限制。
 # 函数用途: 在一次停止执行期间安装冻结候选目标的过滤器，并收集实际停止的目标。
 @contextmanager
-def stop_targets_scope(manifest: dict, *, stop_id: str = "") -> Iterator[_StopTargets]:
+def stop_targets_scope(manifest: dict, *, stop_id: str = "", checkpoint_close=None) -> Iterator[_StopTargets]:
     candidates = manifest["candidates"]
     targets = _StopTargets(
         {
@@ -160,6 +162,7 @@ def stop_targets_scope(manifest: dict, *, stop_id: str = "") -> Iterator[_StopTa
         stop_id,
         {key: frozenset(ref[6]["processes"]) for key, ref in manifest.get("activated_first_claims", {}).items()},
     )
+    targets.checkpoint_close = checkpoint_close
     token = _ACTIVE_TARGETS.set(targets)
     try:
         yield targets
@@ -278,13 +281,15 @@ def defer_stop_empty_task_input_cleanup(task_id, thread_id, run_id) -> bool:
     return True
 
 
-# LLM: 只认连接准入在事务开始前被拒（可重试且未开始）这一种；执行权冲突、结构性库错误与须离线恢复的库都不在此列。
+# LLM: 明确标有执行结果的准入拒绝仍只认可重试且未开始；原生 BUSY 与锁预算耗尽可按原代 CAS 重核。
+#   执行权冲突、结构性库错误与须离线恢复的库都不在此列。
 # 函数用途: 判断一次原执行权关闭失败是否可登记为停止车道的待重做义务。
 def deferrable_authority_close_error(exc: BaseException) -> bool:
     from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 
-    return (isinstance(exc, RuntimeDatabaseDeferred) and exc.retryable is True
-            and exc.effect_outcome == "not_started")
+    if isinstance(exc, RuntimeDatabaseDeferred):
+        return exc.retryable is True and exc.effect_outcome == "not_started" and retryable_stop_busy(exc)
+    return retryable_stop_busy(exc)
 
 
 # LLM: 显式标为不可重试的暂缓（如原控制者才能恢复、物理关闭未确认）虽带 SQLITE_BUSY 也不能续等，须如实失败。
@@ -303,12 +308,12 @@ def stop_authority_close_key(target_id: str) -> str:
 
 # LLM: 只在本次停止的冻结作用域内登记：原目标须是首次受理的候选，已知的精确代次须在冻结的 stop_attempts 里（已晋升根
 #   无热请求绑定时代次留空，重做时按冻结的 stop_attempts 核对）。登记成功表示关闭原执行权与冻结主资源改由停止车道在原
-#   补证窗口内重做，调用方不再记 acted_partial；任何前提不满足都返回 False，调用方保持原来的未确认处理。
+#   代次上重做，不因补证到期撤销，调用方不再记 acted_partial；任何前提不满足都返回 False，调用方保持原来的未确认处理。
 # 函数用途: 把一次可重试的原执行权关闭拒绝登记为本次停止的待重做义务。
-def defer_stop_authority_close(exc, *, target_id, mode, thread_id, task_id, binding=None, link_status="",
-                               process_session_ids=None) -> bool:
+def _register_stop_authority_close(*, target_id, mode, thread_id, task_id, binding=None, link_status="",
+                                   process_session_ids=None) -> bool:
     targets = _ACTIVE_TARGETS.get()
-    if (targets is None or not deferrable_authority_close_error(exc) or not targets.stop_attempts
+    if (targets is None or not targets.stop_attempts
             or not target_id or not thread_id or not task_id or target_id in targets.pending_authority_close):
         return False
     run_id = attempt_id = ""
@@ -331,6 +336,26 @@ def defer_stop_authority_close(exc, *, target_id, mode, thread_id, task_id, bind
         "process_session_ids": None if process_session_ids is None else sorted(set(process_session_ids)),
     }
     return True
+
+
+def checkpoint_stop_authority_close(*, target_id, **original):
+    """在原身份和任务锁下先写关权意图。登记失败不得越过这一写入继续修改链接。
+
+    仅磁盘检查点预留本项。正常收敛覆盖它；只有真正暂忙才留在本轮待办中。
+    若两次写入之间中断，重做仍须核原执行轮和实际落盘的链接状态。
+    """
+    targets = _ACTIVE_TARGETS.get()
+    if targets is None or targets.checkpoint_close is None:
+        return
+    if _register_stop_authority_close(target_id=target_id, **original):
+        try:
+            targets.checkpoint_close(targets)
+        finally:
+            del targets.pending_authority_close[target_id]
+
+
+def defer_stop_authority_close(exc, **original) -> bool:
+    return deferrable_authority_close_error(exc) and _register_stop_authority_close(**original)
 
 
 # LLM: 执行权关闭已登记延后时，原任务还欠的空输入期限清理随关闭一起重做（关闭前不知道原 run，不能另记输入清理）。
@@ -1137,7 +1162,7 @@ def refresh_stop_input_cleanup(agent, scope, manifest, *, expired):
 
 # LLM: 只在停止车道或同 ID 重试的原操作锁内运行，只处理首次受理时登记的原目标：主链当前代次与登记不符（含后台换代）
 #   按冲突收为未确认，不改投新代；关闭生效前遇到可重试的准入拒绝或锁忙的项留到下一拍，其余错误（含不可重试的暂缓，
-#   保留其原因）与原补证窗口到期都记 authority_close 失败。主资源一旦冻结并交出清理，该项不再重做（不会二次关闭或
+#   保留其原因）记 authority_close 失败。补证到期不能撤销待关权项。主资源一旦冻结并交出清理，该项不再重做（不会二次关闭或
 #   二次提交清理）：仍欠的空输入期限清理交回 pending_input_cleanup 按原规则续核，其余后续失败直接收为未确认。
 # 函数用途: 推进停止回执里延后的原执行权关闭与主资源冻结，返回更新后的清单。
 def refresh_stop_authority_close(agent, scope, manifest, *, expired):
@@ -1145,26 +1170,23 @@ def refresh_stop_authority_close(agent, scope, manifest, *, expired):
 
     entries = manifest["pending_authority_close"]
     failed, pending, owed = None, [], []
-    if expired:
-        failed = "window_expired"
-    else:
-        owner = _request_agent_for_scope(agent, scope)
-        attempts = {tuple(row) for row in manifest.get("stop_attempts", ())}
-        for entry in entries:
-            try:
-                inputs, failure = _redo_stop_authority_close(owner, entry, attempts)
-            except Exception as exc:  # 关闭生效前：只有可重试的准入拒绝与锁忙可续核，不能忽略其他故障。
-                if retryable_stop_busy(exc):
-                    pending.append(entry)
-                    continue
-                reason = getattr(exc, "reason", None)
-                inputs, failure = None, (reason if isinstance(reason, str) and reason
-                                         else sqlite_error_details(exc).get("sqlite_errorname") or type(exc).__name__)
-            if failure:
-                failed = failure
-                logger.warning("GATEWAY_STOP_AUTHORITY_CLOSE_UNVERIFIED target=%s reason=%s", entry["target"], failure)
-            if inputs is not None:
-                owed.append(tuple(inputs))
+    owner = _request_agent_for_scope(agent, scope)
+    attempts = {tuple(row) for row in manifest.get("stop_attempts", ())}
+    for entry in entries:
+        try:
+            inputs, failure = _redo_stop_authority_close(owner, entry, attempts)
+        except Exception as exc:  # 关闭生效前：只有可重试的准入拒绝与锁忙可续核，不能忽略其他故障。
+            if retryable_stop_busy(exc):
+                pending.append(entry)
+                continue
+            reason = getattr(exc, "reason", None)
+            inputs, failure = None, (reason if isinstance(reason, str) and reason
+                                     else sqlite_error_details(exc).get("sqlite_errorname") or type(exc).__name__)
+        if failure:
+            failed = failure
+            logger.warning("GATEWAY_STOP_AUTHORITY_CLOSE_UNVERIFIED target=%s reason=%s", entry["target"], failure)
+        if inputs is not None:
+            owed.append(tuple(inputs))
     if pending == entries:
         return manifest
     result = dict(manifest)
@@ -1172,7 +1194,9 @@ def refresh_stop_authority_close(agent, scope, manifest, *, expired):
         result["pending_authority_close"] = pending
     else:
         result.pop("pending_authority_close")
-    if owed:
+    if owed and expired:
+        result = _with_delivery_failure(result, "input_cleanup", "window_expired")
+    elif owed:
         merged = {tuple(row) for row in result.get("pending_input_cleanup", ())} | set(owed)
         if len(merged) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
             result = _with_delivery_failure(result, "input_cleanup", "target_limit")
@@ -1955,11 +1979,17 @@ def deliver_late_first_claims(agent, paths, scope, manifest, stop_id, acted, *, 
                     manifest = observe_stop_ptys(agent, scope, manifest, operation_id=stop_id)
                 manifest = refresh_stop_runner_freeze(agent, scope, manifest)
             local_manifest["activated_first_claims"] = manifest["activated_first_claims"]
-            with stop_targets_scope(local_manifest, stop_id=stop_id) as targets:
-                result = _stop_live_window_request(agent, paths, _GatewayRequestRecord(path, payload), local)
+
+            def checkpoint_close(targets):
+                persist(merge_stop_input_cleanup(manifest, targets))
+
+            with stop_targets_scope(local_manifest, stop_id=stop_id, checkpoint_close=checkpoint_close) as targets:
+                try:
+                    result = _stop_live_window_request(agent, paths, _GatewayRequestRecord(path, payload), local)
+                finally:
+                    manifest = merge_stop_input_cleanup(manifest, targets)
             acted = merge_acted(acted, acted_lists(targets))
             partial = partial or targets.partial or bool(result.error_code and not (result.details or {}).get(STOP_REDO_PENDING_DETAIL))
-            manifest = merge_stop_input_cleanup(manifest, targets)
             outcome = result.to_dict()
         except (OSError, sqlite3.Error, RecoverableRuntimeError, ConversationPersistenceError, DataCorruptionError, ValueError):
             # 原传输、claim 或库暂不可核时保留本次原首送义务，仍不触碰继任。
@@ -2111,7 +2141,7 @@ def redeliver_stop_interrupts(paths, manifest: dict, *, agent: object = None, sc
 # 函数用途: 把已受理停止的排队目标推进到排队终态。
 def settle_marked_queued_stops(agent: object, paths, scope, manifest: dict) -> None:
     from .control_service import _request_agent_for_scope
-    from .io import GatewayLockDeadlineExpired, try_gateway_turn_transition
+    from .io import try_gateway_turn_transition
     from .logging import _report_gateway_side_effect_error
     from .queue_service import QueuedStopCleanupPending, settle_pending_stop_locked
 
@@ -2131,7 +2161,7 @@ def settle_marked_queued_stops(agent: object, paths, scope, manifest: dict) -> N
                          if payload.get("conversation_claim") is not None else None)
                 if settle_pending_stop_locked(paths, path, payload, conversation_store=store):
                     count_stop_outcome("queued_settled")
-        except GatewayLockDeadlineExpired:
+        except BlockingIOError:  # 包括 GatewayLockDeadlineExpired；余项保留供下一拍继续。
             return
         except QueuedStopCleanupPending:
             count_stop_outcome("queued_cleanup_pending")
@@ -2507,8 +2537,30 @@ class _ObligationIndex(due_index.DueIndex):
     def __init__(self) -> None:
         super().__init__()
         self.abandoned: OrderedDict[str, None] = OrderedDict()
-        # 停止证明读的事实有变化（见 _note_stop_facts_changed），车道下一拍把退到兜底节拍的义务提前复查。
+        # 清理结果仍是进程级提示。终态按目标反查，不在 JSON 写者里遍历义务。
         self.changed = False
+        self.watching: dict[str, frozenset[str]] = {}
+        self.waiters: dict[str, set[str]] = {}
+        self.changed_targets: set[str] = set()
+
+    def watch(self, operation_id, targets):
+        # 每根最多登记 4096 条义务，每条至多三类各 512 个目标；脏提示仅能来自仍有登记的目标。
+        if self.watching.get(operation_id) == targets:
+            return
+        for target in self.watching.pop(operation_id, ()):
+            group = self.waiters[target]
+            group.remove(operation_id)
+            if not group:
+                del self.waiters[target]
+                self.changed_targets.discard(target)
+        if targets and len(self.watching) < _STOP_OBLIGATION_LIMIT_RECORDS:
+            self.watching[operation_id] = targets
+            for target in targets:
+                self.waiters.setdefault(target, set()).add(operation_id)
+
+    def discard(self, key):
+        self.watch(key, None)
+        super().discard(key)
 
     def merge(self, fresh):
         # 扫描期间可能已经登记，不能重置已发生的检查次数和下一次检查时间。
@@ -2569,6 +2621,7 @@ def note_stop_obligation(paths, operation_id: str, *, noted_at: float | None = N
         with _LOCK:
             index = _INDEXES.get(_root_key(paths))
             if index is not None:
+                index.watch(operation_id, None)
                 index.records[operation_id] = {"noted_at": anchor, "next_check_at": now, "checks": 0}
         _wake(paths)
         _counted("obligation_noted")
@@ -2623,16 +2676,22 @@ def _wake(paths) -> None:
     due_index.wake(_LOCK, _WAKERS, paths, logger, "GATEWAY_STOP_OBLIGATION_WAKE_FAILED")
 
 
-# LLM: 停止证明读的事实变了：本 spool 写终态（写前钩子，key 为该根）或本进程资源清理出了结果（不分根，key 为 None）。
-#   只给账本记一笔变化并唤醒车道，常数时间且不抛错；退到兜底节拍的义务由车道下一拍提前复查（见 _rouse_quiet_records）。
-# 函数用途: 记下停止事实有变化并唤醒对应收敛车道。
-def _note_stop_facts_changed(key: str | None) -> None:
+# LLM: 写前钩子按根和请求点查，只记一次尚未消费的提示，既不查回执也不把提示当作证明。
+def _note_stop_facts_changed(key: str | None, target: str = "") -> None:
     with _LOCK:
-        for root, index in _INDEXES.items():
-            if key is None or root == key:
+        if key is not None:
+            index = _INDEXES.get(key)
+            if index is None or target not in index.waiters:
+                return
+            wake = not index.changed_targets
+            index.changed_targets.add(target)
+            if not wake:
+                return
+            callbacks = tuple(_WAKERS.get(key, ()))
+        else:
+            for index in _INDEXES.values():
                 index.changed = True
-        callbacks = [callback for root, registered in _WAKERS.items() if key is None or root == key
-                     for callback in registered]
+            callbacks = tuple(callback for registered in _WAKERS.values() for callback in registered)
     for callback in callbacks:
         try:
             callback()
@@ -2640,25 +2699,34 @@ def _note_stop_facts_changed(key: str | None) -> None:
             logger.warning("GATEWAY_STOP_OBLIGATION_WAKE_FAILED", exc_info=True)
 
 
-# LLM: 终态写前钩子在写入落盘之前调用，所以只把复查提前到一个基础间隔之后，并让间隔从基础值重新翻倍，落盘稍晚也能在
-#   几秒内看到。只动下次复查晚于平常封顶的义务：写终态频繁时每条义务的复查仍不快于原来的平常节拍。
-# 函数用途: 把已退到兜底节拍的义务提前到下一拍复查（车道线程、本账锁内调用，O(未结义务)，不做 IO）。
+# LLM: 终态写前提示只碰命中的义务，留一个基础间隔等写入落盘。上次复查后至少等原封顶间隔；
+#   不把后续退避也重置成 0.25 秒。原清理结果通知仍沿用进程级语义。
 def _rouse_quiet_records(index: _ObligationIndex, now: float) -> None:
-    for operation_id, record in index.records.items():
+    if index.changed:
+        selected = index.records.keys()
+    else:
+        selected = {op for target in index.changed_targets for op in index.waiters.get(target, ())}
+    for operation_id in selected:
+        record = index.records[operation_id]
         if record["next_check_at"] > now + _STOP_CHECK_MAX_SECONDS:
-            index.records[operation_id] = dict(record, next_check_at=now + _STOP_CHECK_BASE_SECONDS,
-                                               delay=_STOP_CHECK_BASE_SECONDS)
+            when = now + _STOP_CHECK_BASE_SECONDS
+            if not index.changed:
+                when = max(when, record["last_check_at"] + _STOP_CHECK_MAX_SECONDS)
+            index.records[operation_id] = dict(
+                record, next_check_at=when, delay=_STOP_CHECK_BASE_SECONDS if index.changed else _STOP_CHECK_MAX_SECONDS)
+    index.changed_targets.clear()
+    index.changed = False
 
 
 # 函数用途: 由收敛车道启动时登记唤醒回调（含本 spool 的终态写前钩子），返回注销函数。
 def register_stop_obligation_waker(paths, callback: Callable[[], object]) -> Callable[[], None]:
-    from .recovery_pending_index import register_recovery_change_waker
+    from .recovery_pending_index import register_terminal_target_waker
 
     key = _root_key(paths)
     unregister = due_index.register_waker(_LOCK, _WAKERS, key, callback)
     try:
-        unregister_terminal = register_recovery_change_waker(
-            Path(paths.root), "terminal", lambda: _note_stop_facts_changed(key))
+        unregister_terminal = register_terminal_target_waker(
+            Path(paths.root), lambda target: _note_stop_facts_changed(key, target))
     except BaseException:
         unregister()
         raise
@@ -2679,8 +2747,7 @@ def due_stop_obligations(paths, *, now: float | None = None) -> tuple[list[str],
     key = _root_key(paths)
     with _LOCK:
         index = _INDEXES.setdefault(key, _ObligationIndex())
-        if index.changed:
-            index.changed = False
+        if index.changed or index.changed_targets:
             _rouse_quiet_records(index, time.time() if now is None else now)
     page, wait = index.page(
         _LOCK, directory, names=_obligation_names, read=_new_obligation_record,
@@ -2722,7 +2789,7 @@ def settle_stop_obligation(paths, operation_id: str) -> None:
     with _LOCK:
         index = _INDEXES.get(_root_key(paths))
         if index is not None:
-            index.records.pop(operation_id, None)
+            index.discard(operation_id)
 
 
 # LLM: 先记下放弃再删义务文件，并发的补登记看到文件已删时必然也看到记录。记录按根保存在本进程，条数与同时登记的义务共用
@@ -2759,20 +2826,25 @@ def defer_stop_obligation(paths, operation_id: str, *, now: float | None = None,
         next_check_at = current + delay if quiet_until is None else min(current + delay, max(current, quiet_until))
         failures = int(record.get("failures", 0)) + 1 if failed else 0
         index.records[operation_id] = dict(
-            record, checks=checks, failures=failures, delay=delay, next_check_at=next_check_at)
+            record, checks=checks, failures=failures, delay=delay, next_check_at=next_check_at, last_check_at=current)
     deadline = float(record["noted_at"]) + STOP_CONVERGENCE_DEADLINE_SECONDS
     expired = current >= max(deadline, record.get("late_deadline", 0.0))
-    return failures, failures >= _STOP_OBLIGATION_FAILURE_LIMIT_COUNT and expired
+    return failures, failures >= _STOP_OBLIGATION_FAILURE_LIMIT_COUNT and expired and not record.get("closing")
 
 
-def mark_stop_obligation_state(paths, operation_id, late_deadline) -> None:
+def mark_stop_obligation_state(paths, operation_id, late_deadline, *, manifest=None) -> None:
     # 只给已有的有界车道索引标出确证的阶段；磁盘回执仍是唯一权威。
     key = _root_key(paths)
+    acted = (manifest or {}).get("acted") or {}
+    targets = frozenset(target for kind in ("requests", "roots", "turns")
+                        for target in acted.get(kind, ())[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS])
     with _LOCK:
         index = _INDEXES.get(key)
         record = index.records.get(operation_id) if index is not None else None
         if record is not None:
-            index.records[operation_id] = dict(record, late_deadline=late_deadline)
+            index.records[operation_id] = dict(record, late_deadline=late_deadline,
+                                               closing=bool(manifest and manifest.get("pending_authority_close")))
+            index.watch(operation_id, targets)
 
 
 # LLM: /status 的停止水位（S0-5 表中的“收尾与停止”一行）：只读本进程索引与计数，不做 IO、不持业务锁。索引还没建
