@@ -193,8 +193,8 @@ def next_upgrade_at(home: Path, previous: dict, now: float) -> float | None:
     if type(due) not in (int, float) or not math.isfinite(due) or due < 0:
         raise ValueError('invalid FTS maintenance deadline')
     due = max(float(due), 0.0)
-    # 本进程刚打开或写入的待升级库不等冷发现退避；提示仍只在原维护片内取用。
-    return now if due > now and _has_active_store(home) else due
+    # 本进程刚打开或写入的待升级库不等空闲冷发现退避；原60秒节流照旧，提示仍只在原维护片内取用。
+    return now if due > now + FTS_UPGRADE_INTERVAL_SECONDS and _has_active_store(home) else due
 
 
 def _candidate(home, cursor, *, directory_page: DirectoryPage, selected_only=False,
@@ -458,7 +458,7 @@ def advance_upgrade(home, previous, now, *, directory_page: DirectoryPage):
             break
         report = result
         found = found or result['status'] not in _FTS_NOTHING_FOUND_STATUSES
-        cycle_complete = cycle_complete or bool(result['discovery_complete'])
+        cycle_complete = cycle_complete or bool(result.get('discovery_complete'))
         progressed = progressed or result['progressed']
         single_bytes = max(single_bytes, result.get('single_document_bytes', 0))
         working = {**previous, 'local_store_fts_upgrade': result}
@@ -489,7 +489,7 @@ def advance_upgrade(home, previous, now, *, directory_page: DirectoryPage):
     if type(cycle_found) is not bool:
         raise ValueError('invalid FTS discovery cycle state')
     found = found or cycle_found
-    idle = not found and not cursor['pending']
+    idle = not found and not cursor.get('pending')
     if cycle_complete:
         if idle:
             report['next_at'] = now + FTS_UPGRADE_IDLE_DISCOVERY_SECONDS

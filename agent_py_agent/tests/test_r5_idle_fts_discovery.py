@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
+from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.local_storage import LocalStore, fts_upgrade
+from agent_py_agent.agent.local_storage import LocalStore, fts_upgrade, maintenance
 from agent_py_agent.agent.local_storage.search import FTS_ROWID_ALIGNED_KEY
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_maintenance import (
@@ -104,6 +106,18 @@ def test_idle_owner_maintenance_writes_do_not_scale_with_owner_count(tmp_path):
         assert large[key] <= small[key] + 8, (key, small, large)
 
 
+@pytest.fixture
+def fts_slice_clock(monkeypatch):
+    """同r8夹具：片内单调钟冻结，只控资格/内容片，不改SQLite、行/字节/step预算。"""
+    clock = SimpleNamespace(now=time.monotonic())
+    proxy = SimpleNamespace(**vars(time))
+    proxy.monotonic = lambda: clock.now
+    monkeypatch.setattr(fts_upgrade, 'time', proxy)
+    monkeypatch.setattr(maintenance, 'time', proxy)
+    return clock
+
+
+@pytest.mark.usefixtures('fts_slice_clock')
 def test_new_store_needing_upgrade_is_picked_up_promptly_by_hot_hint(tmp_path):
     (home,) = _owners(tmp_path, 1)
     _drain_hints(home)
@@ -121,6 +135,7 @@ def test_new_store_needing_upgrade_is_picked_up_promptly_by_hot_hint(tmp_path):
     assert _aligned(path)
 
 
+@pytest.mark.usefixtures('fts_slice_clock')
 def test_legacy_store_without_hint_is_upgraded_by_rare_cold_pass(tmp_path):
     (home,) = _owners(tmp_path, 1)
     _drain_hints(home)
