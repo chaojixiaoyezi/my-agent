@@ -729,11 +729,19 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
                         return notify(kwargs)
     usage = model_call_ledger(agent).cumulative_summary(run_id=claim.run_id)
     count = int(usage['physical_model_attempt_count']) if usage is not None else 0
-    service.repository.record_target_usage(claim.run_id, claim.claim_id, count)
+    # 只有成功且没有模型消耗时才把零计数折进结果提交；失败/非零仍先落账。
+    # 读脚本补充事实前照旧核领取，结果写入时再在原事务内核一次。
+    merge_zero = ok and count == 0
+    if merge_zero:
+        service.repository.check_run_claim(claim.run_id, claim.claim_id)
+    else:
+        service.repository.record_target_usage(claim.run_id, claim.claim_id, count)
     try:
         parsed = json.loads(output)
     except (ValueError, TypeError):
         if ok:
+            if merge_zero:
+                service.repository.record_target_usage(claim.run_id, claim.claim_id, count)
             raise
         parsed = output
     message, error_line = ('', '') if ok else tool_failure_detail(parsed)
@@ -759,7 +767,8 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
             outcome['started'] = receipt['started']
         if type(receipt.get('exit_code')) is int:
             outcome['exit_code'] = receipt['exit_code']
-    service.repository.record_rule_result(claim.run_id, claim.claim_id, parsed, target_outcome=outcome)
+    service.repository.record_rule_result(claim.run_id, claim.claim_id, parsed, target_outcome=outcome,
+                                          model_call_count=0 if merge_zero else None)
     if not ok and notify is not None and (claim.run.get('execution_target') or {}).get('kind') == 'script':
         from .pre_script import inject_pre_script_context, observation_from_result
         from .script_repair import repair_turn, script_failure
