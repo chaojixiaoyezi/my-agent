@@ -241,8 +241,10 @@ def verify_model_read(operation, deadline):
     from ..common.cancellation import current_cancellation_token, raise_if_cancelled
     from ..concurrency.interrupt import wait_interruptibly
     from ..concurrency.retry import jittered_backoff
+    from ..io.readonly_sqlite import ProjectionReadUnavailableError
     from .recovery_guard import (
         RuntimeDatabaseDeferred,
+        classify_sqlite_operational_error,
         is_transient_sqlite_busy_error,
         model_read_budget,
     )
@@ -265,9 +267,15 @@ def verify_model_read(operation, deadline):
         try:
             with model_read_budget(deadline):
                 result = operation()
-        except sqlite3.OperationalError as exc:
+        except (sqlite3.OperationalError, ProjectionReadUnavailableError) as exc:
             check_stop()
-            if not is_transient_sqlite_busy_error(exc):
+            if isinstance(exc, ProjectionReadUnavailableError):
+                # 这里重做的是发送前的纯读，允许已开始的查询用完本片后重新借读。
+                if (not exc.retryable or exc.reason not in {"sqlite_read_busy", "projection_read_deadline"}
+                        or getattr(exc, "_busy_retry_exhausted", False)
+                        or classify_sqlite_operational_error(exc) == "integrity_review"):
+                    raise
+            elif not is_transient_sqlite_busy_error(exc):
                 raise
             remaining = deadline - time.monotonic()
             if remaining > 0:
@@ -281,6 +289,8 @@ def verify_model_read(operation, deadline):
                 check_stop()
                 if time.monotonic() < deadline:
                     continue
+            if isinstance(exc, ProjectionReadUnavailableError) and exc.reason == "projection_read_deadline":
+                check_budget()
             exc._busy_retry_exhausted = True
             exc.error_code = "LOCAL_MODEL_STORE_BUSY"
             raise

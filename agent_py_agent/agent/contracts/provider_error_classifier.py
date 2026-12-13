@@ -25,6 +25,7 @@ from ..backends.errors import (
     is_provider_transient_error,
     provider_error_http_status,
 )
+from ..io.readonly_sqlite import ProjectionReadUnavailableError
 
 
 class ProviderFailureReason(str, Enum):
@@ -95,8 +96,8 @@ _PROGRAMMING_ERROR_TYPES: tuple[type[BaseException], ...] = (
 # 函数用途: 给一个 provider 异常定性:什么错、能不能重试、要不要先压缩。
 def classify_provider_error(exc: BaseException) -> ClassifiedProviderError:
     message = str(exc or "")[:500]
-    # 运行库延后/恢复异常也是 sqlite3.Error；本地压力不能用文字升级为远端故障。
-    if isinstance(exc, sqlite3.Error):
+    # 本地库与投影有各自的重试预算；错误里的 deadline 不是远端超时。
+    if isinstance(exc, (sqlite3.Error, ProjectionReadUnavailableError)):
         return ClassifiedProviderError(ProviderFailureReason.UNKNOWN, retryable=False, message=message)
     if isinstance(exc, ProviderConfigurationError):
         status = provider_error_http_status(exc)

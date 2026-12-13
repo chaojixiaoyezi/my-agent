@@ -12,6 +12,7 @@ from ..common.json_io import (
     write_private_text_file_atomic,
 )
 from ..common.nofollow_fs import (
+    NoFollowPathError,
     ensure_private_dir,
     open_readonly_file_beneath,
     open_verified_nofollow_directory,
@@ -228,6 +229,24 @@ def _normalized_json(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _archive_under_configured_home(root: Path) -> Path:
+    """只规范化明确配置的 Home；其下 owner 和归档各段仍交给原 no-follow 读口。"""
+    if ".." in root.parts:
+        raise NoFollowPathError("archive path contains a parent reference")
+    configured = os.environ.get("MY_AGENT_HOME")
+    if not configured:
+        return root
+    home = Path(configured)
+    if not home.is_absolute() or not root.parent.is_relative_to(home):
+        return root
+    # 不能直接 resolve 归档父目录：那会把受管目录本身也当成受信锚点。
+    before = home.stat()
+    canonical = home.resolve(strict=True)
+    if not stat.S_ISDIR(before.st_mode) or not os.path.samestat(before, canonical.stat(follow_symlinks=False)):
+        raise NoFollowPathError("configured home identity unavailable")
+    return canonical / root.relative_to(home)
+
+
 # LLM: None保原统计/递归，原callback逐chmod取得短门，遍历门外；不跟随链接、不把撤权计作权限失败。
 #   只收紧不放松：宽于 0700/0600（group/other 任一位）才 chmod；符号链接既不收紧也不进入目标；
 #   chmod 失败按稳定原因码计数并继续，绝不抛给调用方。返回结构化事实：收紧数（文件/目录分开）、
@@ -243,9 +262,16 @@ def tighten_memory_archive_permissions(archive: str | Path, *, commit_transition
         "failure_codes": {},
         "symlink_skipped_count": 0,
     }
-    marker = root.parent / f".{root.name}.permissions-verified.json"
     identity = _archive_identity(root)
-    if identity is None or _permission_marker_valid(marker, identity, now=time.time()):
+    if identity is None:
+        return result
+    try:
+        root = _archive_under_configured_home(root)
+    except OSError as error:
+        _record_archive_io_error(result, error)
+        return result
+    marker = root.parent / f".{root.name}.permissions-verified.json"
+    if _permission_marker_valid(marker, identity, now=time.time()):
         return result
     if not _ARCHIVE_FD_ACCESS:
         _record_tighten_failure(result, "os_error")
