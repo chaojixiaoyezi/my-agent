@@ -1211,14 +1211,21 @@ class _MacosGitMarkerCache:
     lock = threading.RLock()
 
 
-# 函数用途: 保留路径解析及目录变化事实；仅缺失/非目录可略过，其他IO错误仍失败关闭。
+# 函数用途: 保留目录身份与链接变化事实（命中免 resolve）；仅缺失/非目录可略过，其他IO错误仍失败关闭。
 def _macos_git_directory_stamp(directory: Path) -> tuple:
+    try:
+        linfo = directory.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return (None, None)
+    link_sig = (linfo.st_dev, linfo.st_ino, linfo.st_mtime_ns, linfo.st_mode)
+    if not stat.S_ISLNK(linfo.st_mode):
+        return (link_sig, None)
     actual = directory.resolve(strict=False)
     try:
-        info = directory.stat()
+        tinfo = directory.stat()
     except (FileNotFoundError, NotADirectoryError):
-        return (actual, None)
-    return (actual, info.st_mtime_ns, info.st_ino, info.st_mode)
+        return (link_sig, (actual, None))
+    return (link_sig, (actual, tinfo.st_dev, tinfo.st_ino, tinfo.st_mtime_ns, tinfo.st_mode))
 
 
 # LLM: 每根及全部祖先始终查.git；向下仅查3层/128目录并剪重目录，广度优先按realpath去环。
@@ -1249,15 +1256,15 @@ def _macos_git_root_markers(root: Path, *, ttl_seconds: float, discoveries: dict
                 cache.entries.move_to_end(root)
                 return markers
             del cache.entries[root]
-        pending = deque([(root, 0)])
+        pending = deque([(root, root, 0)])
         traversed: set[Path] = set()
         signatures, found = [], set()
         while pending and len(traversed) < 128:
-            directory, depth = pending.popleft()
-            actual = directory.resolve(strict=False)
+            directory, candidate_actual, depth = pending.popleft()
+            stamp = _macos_git_directory_stamp(directory)
+            actual = stamp[1][0] if stamp[1] is not None else candidate_actual
             if actual in traversed:
                 continue
-            stamp = _macos_git_directory_stamp(directory)
             signatures.append((directory, stamp))
             traversed.add(actual)
             # 仅同次调用的重叠根复用原枚举，跨调用快照仍严格按各自root及签名单独校验。
@@ -1270,7 +1277,7 @@ def _macos_git_root_markers(root: Path, *, ttl_seconds: float, discoveries: dict
             if marker is not None:
                 found.add(marker)
             if depth < 3:
-                pending.extend((child, depth + 1) for child in children)
+                pending.extend((child, actual / child.name, depth + 1) for child in children)
         markers = tuple(sorted(found))
         if all(_macos_git_directory_stamp(path) == stamp for path, stamp in signatures):
             cache.entries[root] = (now, tuple(signatures), markers)
