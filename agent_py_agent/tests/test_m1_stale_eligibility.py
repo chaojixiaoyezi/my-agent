@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -11,20 +12,47 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent import owner_wake_discovery as discovery
-from agent_py_agent.agent.agent_core.orchestration.dispatch.capability_auto_sweep import orphan_supervision_idle
-from agent_py_agent.agent.agent_core.runner.session_pool import RunnerSessionPoolLease, _new_runner_session
+from agent_py_agent.agent.agent_core.orchestration.dispatch.capability_auto_sweep import (
+    orphan_supervision_idle,
+)
+from agent_py_agent.agent.agent_core.runner.session_pool import (
+    RunnerSessionPoolLease,
+    _new_runner_session,
+)
 from agent_py_agent.agent.gateway_parts import control_operation_service as operations
 from agent_py_agent.agent.gateway_parts import stop_convergence as stop
-from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer, GatewayHTTPServerParams
+from agent_py_agent.agent.gateway_parts.http_service import (
+    GatewayHTTPServer,
+    GatewayHTTPServerParams,
+)
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
-from agent_py_agent.agent.subagents.services.persistence.locator_hygiene import projection_runtime_facts
-from agent_py_agent.agent.tooling.process_registry import capture_process_birth_token
+from agent_py_agent.agent.subagents.services.persistence.locator_hygiene import (
+    projection_runtime_facts,
+)
+from agent_py_agent.agent.subagents.services.persistence.projections import (
+    repair_terminal_projection,
+)
+from agent_py_agent.agent.subagents.services.stale_eligibility import advance_stale_eligibility
+from agent_py_agent.agent.tooling.process_registry import (
+    capture_process_birth_token,
+    observed_process_identity_gone,
+)
+from agent_py_agent.agent.tooling.process_session_cleanup import stop_process_session
+from agent_py_agent.agent.tooling.process_session_store import (
+    ProcessSessionStore,
+    process_session_store_root,
+)
 from agent_py_agent.cli.gateway_loops import _GatewayOrphanReconciler
+from agent_py_agent.tests.test_process_session_active_history_split import _record
 from agent_py_agent.tests.test_r3_stop_runner_proofs import _queued_child
 from agent_py_agent.tests.test_s1_stop_obligation_self_heal import _Clock
-from agent_py_agent.tests.test_stop_convergence_state_machine import _obligations, _receipt_path, _stop
+from agent_py_agent.tests.test_stop_convergence_state_machine import (
+    _obligations,
+    _receipt_path,
+    _stop,
+)
 from agent_py_agent.tests.test_subagent_continue_zombie_recovery import _agent, _index_active
 
 
@@ -42,7 +70,7 @@ def _sweep(agent):
     return loop._sweep_and_check(agent, agent.home_paths.owner_id, probe=True)
 
 
-def _family(agent, *, status="BLOCKED", blocked=True):
+def _family(agent, *, status="BLOCKED", blocked=True, close_parent=True):
     manager = agent.subagents
     repo = manager.runtime_db
     root = repo.record_run_creation(owner_id=agent.home_paths.owner_id, goal="巡检",
@@ -55,8 +83,9 @@ def _family(agent, *, status="BLOCKED", blocked=True):
         assert repo.settle_agent_attempt(agent_run_id=ref["agent_run_id"], attempt_id=ref["attempt_id"],
                                          payload={"runtime_status": "blocked"})["settled"]
     manager.mutate(child.id, lambda current: setattr(current, "status", status))
-    assert repo.settle_agent_run(agent_run_id=root["agent_run_id"], status="done",
-                                 attempt_id=root["attempt_id"])["settled"]
+    if close_parent:
+        assert repo.settle_agent_run(agent_run_id=root["agent_run_id"], status="done",
+                                     attempt_id=root["attempt_id"])["settled"]
     return manager.load(child.id), ref, root
 
 
@@ -71,6 +100,7 @@ def test_only_a_plain_never_initialized_secondary_is_absent(owner):
     legacy.touch()
     assert projection_runtime_facts(home, "run", {}) == ("", False)
     assert not _probe(home)
+    assert discovery._read_discovery_task_authority(home, "synthetic-absent", time.monotonic() + 10) is True
     assert legacy.is_file() and not legacy.read_bytes()
     for content in (b"invalid", b"SQLite format 3\0" + bytes(100)):
         legacy.write_bytes(content)
@@ -98,11 +128,11 @@ def test_closed_parent_child_converges_once_and_leaves_eligibility(owner, status
     assert manager.load(child.id).state_revision == current.state_revision
 
 
-@pytest.mark.parametrize("evidence", ("attempt", "lease", "wake", "unknown", "generation", "pending", "session"))
+@pytest.mark.parametrize("evidence", ("attempt", "lease", "wake", "unknown", "generation", "pending", "session", "parent"))
 def test_non_quiescent_or_changed_generation_cannot_be_cancelled(owner, evidence):
     manager = owner.subagents
     repo = manager.runtime_db
-    child, ref, root = _family(owner, blocked=evidence not in {"lease", "attempt"})
+    child, ref, root = _family(owner, blocked=evidence not in {"lease", "attempt"}, close_parent=evidence != "parent")
     if evidence == "wake":
         repo.upsert_wake(root_task_id=root["task_id"], root_run_id="root", next_due_at=time.time() + 900)
     elif evidence == "session":
@@ -189,6 +219,12 @@ def test_frozen_stopped_runner_exit_uses_birth_identity_after_late_window(stoppe
         assert read_json_file(path)["state"] == "physical_exit_unconfirmed"
         assert _obligations(gateway) == [op] and stop.next_stop_obligation_seconds(paths) > 0
         assert manager.load(child.id).attributes["runner_session"]["ended_at"] == 0
+        snapshot = path.read_bytes()
+        operations.drain_stop_obligations(agent, paths)
+        assert path.read_bytes() == snapshot
+        stop.settle_stop_obligation(paths, op)  # 旧版本在晚窗结束时丢弃了车道登记。
+        operations.prune_terminal_control_operations(paths, now=clock.now, retention_days=7)
+        assert _obligations(gateway) == [op] and path.read_bytes() == snapshot
     clock.now += 60
     operations.drain_stop_obligations(agent, paths)
     assert read_json_file(path)["state"] == "completed" and not _obligations(gateway)
@@ -196,3 +232,78 @@ def test_frozen_stopped_runner_exit_uses_birth_identity_after_late_window(stoppe
     assert saved.status == "CANCELLED"
     assert saved.attributes["runner_session"]["ended_at"] > 0
     assert saved.attributes["runner_session"]["worker_birth_token"] == token
+
+
+def test_wake_committed_after_selection_keeps_original_generation(owner, monkeypatch):
+    manager = owner.subagents
+    repo = manager.runtime_db
+    child, ref, root = _family(owner)
+    original, arrivals = repo.settle_agent_run, []
+
+    def before_commit(**kwargs):
+        if kwargs.get("quiet_child"):
+            repo.upsert_wake(root_task_id=root["task_id"], root_run_id="root", next_due_at=time.time() + 60)
+            arrivals.append(kwargs["agent_run_id"])
+        return original(**kwargs)
+
+    monkeypatch.setattr(repo, "settle_agent_run", before_commit)
+    assert not _sweep(owner)["orphan_idle"]
+    assert arrivals == [ref["agent_run_id"]]
+    assert repo.get_agent_run(ref["agent_run_id"])["status"] == "created"
+    assert manager.load(child.id).state_revision == child.state_revision
+
+
+def test_terminal_revision_cas_and_directory_continuation(owner):
+    manager = owner.subagents
+    child, ref, _ = _family(owner, status="RUNNING")
+    path = _projection(owner, child.id)
+    stale = path.read_bytes()
+    assert manager.runtime_db.settle_agent_run(agent_run_id=ref["agent_run_id"], status="cancelled",
+                                              attempt_id=ref["attempt_id"])["settled"]
+    old = manager.mutate(child.id, lambda task: setattr(task, "status", "CANCELLED"))
+    current = manager.mutate(child.id, lambda task: setattr(task, "updated_at", task.updated_at + 1))
+    assert old.state_revision != current.state_revision
+    path.write_bytes(stale)
+    repair_terminal_projection(manager, old, lambda _: pytest.fail("old canonical snapshot cannot commit"))
+    assert path.read_bytes() == stale
+    for number in range(4):
+        (path.parent.parent / f"old-{number}").mkdir()
+    assert advance_stale_eligibility(owner, deadline=0, limit=1)
+    assert path.read_bytes() == stale
+    for page in range(32):
+        if not advance_stale_eligibility(owner, deadline=time.monotonic() + 10, limit=1):
+            break
+    else:
+        pytest.fail("bounded inventory did not drain")
+    assert page >= 4 and read_json_file(path)["status"] == "CANCELLED"
+    assert manager.load(child.id).state_revision == current.state_revision
+
+
+def test_managed_stop_observes_only_exact_exited_instances(owner):
+    home = str(owner.home_paths.owner_home_dir)
+    store = ProcessSessionStore(process_session_store_root(home, home))
+    args = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+    manifest = {"thread_ids": ["thread-a"]}
+    with subprocess.Popen(args, stdin=subprocess.PIPE) as host, subprocess.Popen(args, stdin=subprocess.PIPE) as child:
+        record = _record(status="unknown", stop_requested=True, handoff_confirmed=True,
+                         launcher_pid=os.getpid(), launcher_birth_token=capture_process_birth_token(os.getpid()),
+                         pid=host.pid, pid_birth_token=capture_process_birth_token(host.pid),
+                         child_pid=child.pid, child_pid_birth_token=capture_process_birth_token(child.pid),
+                         termination={"cleanup": {"confirmed": False, "instances": []}})
+        record["access_scope"].update(owner_home=home, owner_id=owner.home_paths.owner_id)
+        record["execution_scope"].update(owner_home=home)
+        key = record["session_id"]
+        written = store.write(record)
+        assert not observed_process_identity_gone(host.pid, "unreadable")
+        assert stop._checkpoint_missing_process(owner, manifest, key) == "unknown"
+        assert store.load(key).record == written
+    assert not observed_process_identity_gone(host.pid, "")
+    for evidence in ({"tree_observation_complete": False}, {"unresolved_pids": [host.pid]}):
+        stale = {**written, "termination": {"cleanup": {"confirmed": False, "instances": [], **evidence}}}
+        assert not stop_process_session(store, stale, observe_only=True).confirmed
+    advanced = store.write(written)
+    assert advanced["revision"] != written["revision"]
+    assert not stop_process_session(store, written, observe_only=True).confirmed
+    assert store.load(key).record == advanced
+    assert stop._checkpoint_missing_process(owner, manifest, key) == "observed"
+    assert store.load(key).record["termination"]["cleanup"]["confirmed"] is True

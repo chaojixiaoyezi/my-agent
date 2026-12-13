@@ -214,6 +214,39 @@ def _without_runner_heartbeat(payload: dict[str, Any]) -> dict[str, Any]:
     return fields
 
 
+def repair_terminal_projection(manager, expected, confirm_quiescent):
+    """源和发表门均只尝试一次；即使发表水位已是该版，也能修复旧的状态和成员关系。"""
+    from ....contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES
+    from .locator_hygiene import read_projection_object
+
+    workspace = Path(manager.workspace)
+    key = validate_opaque_id(expected.id, kind="run_id")
+    with ExitStack() as stack:
+        if (not _enter_canonical_guard(stack, workspace, key) or _awaiting_index_recovery(manager, workspace, key)
+                or not _enter_publication_lock(stack, workspace, key, blocking=False)):
+            raise BlockingIOError("terminal projection busy")
+        snapshot = _read_canonical_snapshot(workspace, key)
+        if (snapshot is None or snapshot.revision != _revision(expected)
+                or snapshot.path != canonical_state_path_for_task(expected)
+                or snapshot.payload.get("status") not in SUBAGENT_TERMINAL_STATUSES):
+            return
+        task = manager.persistence.task_from_payload(snapshot.payload)
+        current = read_projection_object(Path(manager.owner_home_dir) / "agents" / key / "state.json",
+                                         optional=True, max_bytes=MAX_PROJECTION_STATE_CHECK_BYTES)
+        if (current and (current.get("run_id") != key or current.get("owner_id") != task.owner
+                         or current.get("canonical_state_ref") != str(snapshot.path)
+                         or current.get("runtime_closeout_pending"))):
+            return
+        confirm_quiescent(task)
+        index = manager.persistence.run_index
+        stale = not index.has_published_projection(index._prepare_projection(task))
+        if stale:
+            index.upsert(task)
+        if not current or current.get("status") != task.status or stale:
+            register_owner_runtime_indexes(manager, task)
+            _write_owner_agent_projection(manager, task, build_owner_agent_projection(task, build_agent_run_state(task)))
+
+
 def _committed_replay_snapshot(manager: Any, workspace: Path, key: str) -> _CanonicalProjectionSnapshot | None:
     with ExitStack() as stack:
         if not _enter_canonical_guard(stack, workspace, key):

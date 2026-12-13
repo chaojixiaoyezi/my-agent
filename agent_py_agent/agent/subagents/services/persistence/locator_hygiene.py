@@ -29,6 +29,7 @@ from ....common.nofollow_fs import open_directory_beneath, open_readonly_file_be
 from ....common.opaque_id import validate_opaque_id
 from ....contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES
 from ....io.sqlite_probe import sqlite_readonly_probe_uri
+from ....runtime_db.current_obligations import runtime_evidence_paths
 from ....runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
 from ....runtime_db.schema import runtime_db_path
 
@@ -163,9 +164,7 @@ def projection_workspace_missing(run_dir: Path, payload: dict[str, Any]) -> bool
 # 函数用途: 返回同run的runtime状态及未消费闹钟；无库或无行不是活跃记录。
 def projection_runtime_facts(owner_home: Path, run_id: str, payload: dict[str, Any]) -> tuple[str, bool]:
     statuses, pending = set(), False
-    for db in (runtime_db_path(owner_home), owner_home / "data/runtime.db"):
-        if not db.exists() and not db.is_symlink():
-            continue
+    for db in runtime_evidence_paths(owner_home):
         status, debt = _runtime_file_facts(db, run_id, payload)
         if status:
             statuses.add(status)
@@ -1042,7 +1041,7 @@ def _classify(owner_home, run_dir, *, now, active_run_ids, pinned_run_ids, slim_
                         for request in state_doc.get('capability_requests', ()) if isinstance(request, dict))):
                 result['reason'] = 'authority_missing_reference_unproven'
                 return result
-            if not any(path.is_file() for path in (runtime_db_path(owner_home), owner_home / 'data/runtime.db')):
+            if not any(runtime_evidence_paths(owner_home)):
                 result['reason'] = 'authority_missing_coverage_unknown'
                 return result
             runtime_status, pending = projection_runtime_facts(owner_home, run_dir.name, state_doc)

@@ -81,7 +81,11 @@ from .local_storage.owner_read_index import (
     pending_schedule_stamp,
 )
 from .memory_store import curator_models as _curator_models
-from .runtime_db.current_obligations import _RUN_OPEN, has_orphan_obligations
+from .runtime_db.current_obligations import (
+    _RUN_OPEN,
+    has_orphan_obligations,
+    runtime_evidence_paths,
+)
 from .runtime_db.operations import EXEC_LOCK_SCOPE_PREFIX, exec_lock_scope
 from .runtime_db.recovery_guard import classify_sqlite_operational_error
 from .runtime_db.repository import (
@@ -2936,11 +2940,7 @@ def owner_needs_orphan_probe(home: Path, *, deadline: float) -> bool:
     """启动或冷兜底预筛，不租用实例。两本运行账（规范库与存量 data 库）各自核义务，
     子代理投影只认未终态、可重试失败或收口待办；读不出、超时都按需要探测。"""
     try:
-        for db in (runtime_db_path(home), home / "data" / "runtime.db"):
-            try:
-                db.lstat()
-            except FileNotFoundError:
-                continue
+        for db in runtime_evidence_paths(home):
             # 新建的空规范库不能遮蔽存量库里的未结运行：逐库精确打开，不走缺省回退。
             with _quiescent_probe_connection(home, deadline=deadline, database=db) as conn:
                 if conn is None or has_orphan_obligations(conn):
@@ -4183,13 +4183,12 @@ class _TaskDiscoveryScan:
 
 def _read_discovery_task_authority(home, task_id, deadline):
     """只读最新主执行代次与精确执行锁，发现回执不能写终态。"""
-    candidates = (runtime_db_path(home), home / "data" / "runtime.db")
-    present = [path for path in candidates if _retirement_source_stamp(path) is not None]
+    present = tuple(runtime_evidence_paths(home))
     if not present:
         return True
     if len(present) != 1:
         return None
-    with _quiescent_probe_connection(home, deadline=deadline) as conn:
+    with _quiescent_probe_connection(home, deadline=deadline, database=present[0]) as conn:
         if conn is None:
             return None
         conn.execute("BEGIN")

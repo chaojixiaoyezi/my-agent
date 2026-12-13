@@ -881,7 +881,8 @@ def _stop_receipt_with_sessions(receipt, task, attempt_id):
 #   显式 PAUSED/ABANDONED 投影只核同一代 requested 回执后改写这一 run，不写 cancel_subagents、取消失败类型或取消经验；
 #   暂停保留未决授权申请、必要输入和原 runner 会话句柄，句柄由原宿主收尾随正向清理证明结束。
 # 函数用途: 暂停精确子目标、取消其必要输入并记录投影；兄弟输入和既有业务终态保持。
-def _close_projection(agent: object, request: CancelSubagentTaskRequest, authority: dict, *, by_id, stop_receipt=None) -> dict[str, object]:
+def _close_projection(agent: object, request: CancelSubagentTaskRequest, authority: dict, *, by_id, stop_receipt=None,
+                      confirm_quiescent=None) -> dict[str, object]:
     task = request.task
     projection = request.projection
     now, closed_requests = time.time(), []
@@ -896,6 +897,8 @@ def _close_projection(agent: object, request: CancelSubagentTaskRequest, authori
     #   S1 重做：上一次尝试已写入同一取消投影（失败发生在其后的步骤）时原样保留，不重写取消记录、不重复记工作日志。
     # 函数用途: 撤销原文件启动，把可停止任务收为请求的投影；保留业务终态和废弃轮记录。
     def close(current: SubAgentTask) -> None:
+        if confirm_quiescent is not None:
+            confirm_quiescent(current)
         applied[0] = not (not preserved and projection == TaskStatus.CANCELLED.value
                           and _cancel_projection_applied(current, attempt_id))
         if not applied[0] and not authority_absent:
@@ -966,7 +969,10 @@ def _close_projection(agent: object, request: CancelSubagentTaskRequest, authori
         current.updated_at = now
         current.runner_active_attempt_id = ""
 
-    if authority_absent or not preserved or agent.subagents.runtime_db is None:
+    if confirm_quiescent is not None:
+        # 维护只结清已静止的原代，不发进程信号。提交后立即走同版索引和投影发表。
+        task = agent.subagents.mutate(task.id, close, expected_revision=task.state_revision)
+    elif authority_absent or not preserved or agent.subagents.runtime_db is None:
         task = agent.subagents.mutate(task.id, close, defer_projection=True)
     if not preserved and applied[0]:
         label = "cancel_subagents" if projection == TaskStatus.CANCELLED.value else "task_control"

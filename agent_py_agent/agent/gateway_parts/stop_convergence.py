@@ -1442,6 +1442,106 @@ def checkpoint_frozen_runner_exits(agent, scope, manifest):
     manager.persistence.checkpoint_runner_exits(selected)
 
 
+def _checkpoint_missing_runner(manager, run_id, attempt, sid):
+    from ..subagents.cancellation import _runner_never_started_handler
+    from ..subagents.runner_session_liveness import runner_session_matches_stop
+    from ..tooling.process_registry import observed_process_identity_gone
+
+    task = manager.load(run_id)
+    attrs = task.attributes or {}
+    session = attrs.get("runner_session") or {}
+    receipt = (attrs.get("cancel_subagents") or {}).get("stop_receipt") or {}
+    pid, birth = session.get("worker_pid"), session.get("worker_birth_token")
+    if (task.status != "CANCELLED" or session.get("schema_version") != "runner_session_pool.v1"
+            or session.get("run_id") != run_id or session.get("attempt_id") != attempt
+            or sid and session.get("session_id") != sid
+            or session.get("session_id") not in (receipt.get("runner_session_ids") or ())
+            or receipt.get("pid") and (receipt["pid"], receipt.get("birth_token")) != (pid, birth)
+            or receipt.get("launch_id") and receipt["launch_id"] != session.get("launch_id")):
+        return "unknown"
+    if _runner_has_exited(session):
+        return "observed" if session.get("exit_evidence") == "worker_identity_gone" else "original"
+    if (session.get("status") not in {"starting", "running"} or not runner_session_matches_stop(task, session)
+            or runner_attempt_occupies_slot(run_id, attempt)
+            or is_interruptible_registered(f"subagent-runner-attempt:{run_id}:{attempt}")
+            or not observed_process_identity_gone(pid, birth)):
+        return "unknown"
+    repo = manager.runtime_db
+    row = repo.runner_attempt_stop_status(run_id, attempt)
+    if (row is None or row["current_attempt_id"] != attempt or row["status"] != "cancelled"
+            or not _runner_never_started_handler(manager, receipt)):
+        # worker 消失不证明由它启动的外部工具已经退出。
+        return "unknown"
+    now = time.time()
+    observation = {**session, "ended_at": now, "status": "failed", "exit_evidence": "worker_identity_gone"}
+    return ("observed" if manager.persistence.save_runner_session(
+        run_id, observation, now=now, verify_exit_identity=True) else "unknown")
+
+
+def _acted_runner_roots(manifest, acted):
+    roots = set(acted["roots"]) | set(acted["requests"])
+    claims = manifest.get("turn_claims", {})
+    roots.update(claims[turn][1] for turn in acted["turns"] if turn in claims)
+    return roots
+
+
+def pending_identity_targets(manifest, convergence):
+    """详情只列前十六项；若被截断则从有界冻结集合轮转取证，不把后面的目标饿死。"""
+    pending = convergence.get("pending", ())
+    truncated = convergence.get("pending_count", len(pending)) > len(pending)
+    missing = {(item["kind"], item["id"]) for item in pending if "physical_exit" in item.get("missing", ())}
+    acted = manifest["acted"]
+    roots = _acted_runner_roots(manifest, acted)
+    runners = {("runner", run_id, attempt, sid) for root, run_id, attempt, sid in manifest.get("runner_refs", ())
+               if root in roots and (truncated or ("runner", run_id) in missing)}
+    processes = {("process", sid) for sid in acted["processes"] if truncated or ("process", sid) in missing}
+    return sorted(runners | processes)
+
+
+def _checkpoint_missing_process(owner, manifest, session_id):
+    from ..tooling.process_session_cleanup import stop_process_session
+    from ..tooling.process_session_store import ProcessSessionStore, process_session_store_root
+
+    record, _ = _frozen_process_record(owner, manifest, session_id)
+    if record is None or not record.get("stop_requested"):
+        return "unknown"
+    cleanup = (record.get("termination") or {}).get("cleanup") or {}
+    if cleanup.get("confirmed") is True:
+        return "observed"
+    home = str(owner.home_paths.owner_home_dir)
+    store = ProcessSessionStore(process_session_store_root(home, home))
+    result = stop_process_session(store, record, observe_only=True, lock_wait_seconds=0.05)
+    return "observed" if result.confirmed else "unknown"
+
+
+def checkpoint_stopped_identities(agent, paths, scope, receipt, targets):
+    """只核对原停止清单，过期后也只补物证，不重选目标、不重发动作。"""
+    from .control_service import _request_agent_for_scope
+    from .io import gateway_request_remaining_seconds
+
+    with _LOCK:
+        index = _INDEXES.get(_root_key(paths))
+        record = index.records.get(receipt.operation_id) if index else None
+        turn = int(record["checks"]) if record else 0
+    cap = _STOP_PENDING_DETAIL_RECORDS
+    start = (turn % ((len(targets) + cap - 1) // cap)) * cap
+    owner = _request_agent_for_scope(agent, scope)
+    states = {"unknown"} if len(targets) > cap else set()
+    for kind, *target in targets[start:start + cap]:
+        if not gateway_request_remaining_seconds():
+            states.add("unknown")
+            break
+        try:
+            if kind == "runner":
+                states.add(_checkpoint_missing_runner(owner.subagents, *target))
+            else:
+                states.add(_checkpoint_missing_process(owner, receipt.stop_manifest, *target))
+        except Exception:
+            # 读不出原代、锁忙都保留原义务，不能阻止同页其他目标退出。
+            states.add("unknown")
+    return "observed" if "observed" in states else "unknown" if "unknown" in states else "original"
+
+
 def _descendant_missing_proofs(owner, refs, acted_roots):
     pending = []
     inventory = {}
@@ -2206,9 +2306,7 @@ def evaluate_stop_proofs(agent: object, paths, scope, manifest: dict) -> dict:
                 causes["request", request_id] = observed_reasons
     if acted["roots"] or acted["turns"] or acted["processes"] or manifest.get("activated_first_claims"):
         pending.extend(_owner_missing_proofs(agent, paths, scope, manifest, acted, causes))
-    roots = set(acted["roots"]) | set(acted["requests"])
-    claims = manifest.get("turn_claims", {})
-    roots.update(claims[turn][1] for turn in acted["turns"] if turn in claims)
+    roots = _acted_runner_roots(manifest, acted)
     if (manifest.get("pending_runner_freeze") or
             roots and ("runner_refs" not in manifest or "runner_freeze" in manifest.get("fence_errors", {}))):
         # 旧在途回执没有冻结子代身份，重启后的当前树不能用来证明旧树已退出。
