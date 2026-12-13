@@ -6992,7 +6992,8 @@ class _GatewayOrphanReconciler:
             self._base_pending = True
             self._base_seq = max(self._base_seq, seq)
             return True
-        if not self._watch(owner, changed=changed):
+        # 在途扫描可能早于这条标记背后的提交开始，不能凭它证实空闲：按变化处理，收割后再扫一次。
+        if not self._watch(owner, changed=changed or key in self._owner_inflight):
             return False
         if seq:
             self._journal_seq[key] = max(self._journal_seq.get(key, 0), seq)

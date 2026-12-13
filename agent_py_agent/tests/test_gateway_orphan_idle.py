@@ -652,6 +652,42 @@ def test_deleted_owner_with_failing_lane_leaves_the_watch_list(tmp_path, monkeyp
     assert list(f.loop._watched.values()) == [kept]
 
 
+def test_mark_first_read_while_owner_sweep_in_flight_needs_one_more_sweep(tmp_path, monkeypatch):
+    f = _fixture(tmp_path, monkeypatch)
+    owner = f.owners[0]
+    f.loop._registry.record(owner)
+    done, busy = [False], [True]
+    real_last_seq = activity.OrphanJournalReader.last_seq
+
+    def last_seq(reader):
+        if busy[0]:
+            raise sqlite3.OperationalError("synthetic busy journal")
+        return real_last_seq(reader)
+
+    class Deferred(_Executor):
+        def submit(self, callback, *args):
+            future = super().submit(callback, *args)
+            future.done = lambda: done[0]
+            return future
+
+    monkeypatch.setattr(activity.OrphanJournalReader, "last_seq", last_seq)
+    f.loop._owner_executor = Deferred()
+    f.tick(0)  # 首读失败；该 owner 的扫描在途，观测早于下面的提交。
+    assert len(f.loop._owner_inflight) == 1
+    root, ref = activity.orphan_owner_ref(f.agents[owner].home_paths.owner_home_dir)
+    assert activity._note_orphan_journal(root, ref)  # 另一进程提交后只留下盘上标记。
+    busy[0] = False
+    f.tick(60)  # 首次读到它，算启动标记；扫描仍在途。
+    done[0] = True
+    f.tick(61)
+    # 在途扫描可能早于该标记背后的提交，不能凭它退役删行：再扫一次。
+    assert owner in f.loop._watched.values()
+    assert f.loop._journal.read(0) == [(ref, 1)]
+    f.tick(121)  # t=0 那次只是启动探测；这次是完整巡检，之后才退役删行。
+    assert [at for at, key in f.calls if key == owner] == [121]
+    assert not f.loop._watched and f.loop._journal.read(0) == []
+
+
 @pytest.mark.parametrize("identity", [
     OwnerIdentity.local_main(), OwnerIdentity.local_user("alice"), OwnerIdentity.provider_user("feishu", "user0"),
     OwnerIdentity.provider_group("feishu", "g001"), OwnerIdentity.provider_group("local", "g002"),
