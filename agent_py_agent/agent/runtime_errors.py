@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -554,6 +555,10 @@ def _report(
 
 def _compact_diagnostic_fields(exc: BaseException) -> dict[str, Any]:
     """只投影本次压缩已经确认的typed标量；不遍历异常正文或重新估算另一套容量。"""
+    # 压缩异常的类只在 compact_guard 已加载时存在；未加载就不可能是它，不为一次报错拉起记忆归档与子代理整套模块。
+    guard = sys.modules.get(f"{__name__.rpartition('.')[0]}.conversation.compact_guard")
+    if guard is None or not isinstance(exc, guard.ConversationCompactError):
+        return {}
     from dataclasses import fields
 
     from .conversation.compact_guard import (
