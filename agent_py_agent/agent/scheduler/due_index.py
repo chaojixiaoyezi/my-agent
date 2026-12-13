@@ -177,7 +177,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 )
             return min((float(due) for due, in conn.execute(query, args) if due is not None), default=None)
 
-    def _notify_due_change(self, owner, *, deadline=None, wake_before=None, committed_due=None):
+    def _notify_due_change(self, owner, *, deadline=None, wake_before=None, committed_hint=None):
         key = str(self.path)
         with _DUE_LISTENER_LOCK:
             listeners = tuple(_DUE_LISTENERS.get(key, {}).values())
@@ -193,13 +193,13 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 )
         if not listeners:
             return
-        revision = next_hint_revision()
+        revision = next_hint_revision() if committed_hint is None else committed_hint[1]
         options = {} if deadline is None else {"deadline": deadline}
         for listener in listeners:
             try:
                 # 续租后移的有效时刻来自同一条 CAS；提交耗完写片时不再开连接或丢弃本次通知。
-                if committed_due is not None:
-                    listener(owner, committed_due, revision)
+                if committed_hint is not None:
+                    listener(owner, committed_hint[0], revision)
                 elif deadline is None or time.monotonic() < deadline:
                     listener(owner, self.next_due_at(owner, **options), revision)
                 else:
@@ -385,12 +385,15 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                     "RETURNING MAX(next_due_at, lease_until)",
                     (next_due_at, confirmed_at, confirmed_at, confirmed_at, *key, next_due_at, confirmed_at),
                 ).fetchall()
+                # 在 SQLite 仍串行化写者时为 CAS 快照定序；回滚可以留号，绝不能发布。
+                # 提交后才取号会让晚送达的旧快照压过另一个写者已经发布的新提示。
+                hint = (float(changed[0][0]), next_hint_revision()) if changed else None
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
             raise SchedulerDueIndexError("scheduler later due index update failed") from exc
-        if changed:
-            self._notify_due_change(key, committed_due=float(changed[0][0]))
-        return bool(changed)
+        if hint is not None:
+            self._notify_due_change(key, committed_hint=hint)
+        return hint is not None
 
     # 按到期顺序在同一事务内领取并登记租期，释放连接后才发布变更。
     def claim_due_owners(

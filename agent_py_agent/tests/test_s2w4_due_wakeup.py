@@ -515,3 +515,30 @@ def test_committed_heartbeat_hint_survives_exhausted_sqlite_slice(tmp_path, monk
         assert len(seen) == count + 1
     finally:
         remove()
+
+
+@pytest.mark.parametrize("newer", [950, 1050, 0])
+def test_late_heartbeat_reordered_notification_cannot_supersede_newer_commit(tmp_path, monkeypatch, newer):
+    """首次提交后切到另一写者，再恢复首次通知；按修订取最新值必须与权威相符。"""
+    index = SchedulerDueIndex(tmp_path / "due.sqlite3")
+    other = SchedulerDueIndex(index.path)
+    index.publish_due(OWNER, 1040, now=1010)
+    seen = []
+    remove = index.add_due_listener(lambda key, due, revision: seen.append((revision, due)))
+    notify = index._notify_due_change
+
+    def after_second_commit(*args, **kwargs):
+        assert other.next_due_at(OWNER) == 1041
+        if newer < 1041:
+            other.publish_due(OWNER, newer, now=1012)
+        else:
+            assert other.publish_later_due(OWNER, newer, confirmed_at=1012, deadline=time.monotonic() + 1)
+        return notify(*args, **kwargs)
+
+    monkeypatch.setattr(index, "_notify_due_change", after_second_commit)
+    try:
+        assert index.publish_later_due(OWNER, 1041, confirmed_at=1011, deadline=time.monotonic() + 1)
+        assert len(seen) == 2 and seen[0][0] != seen[1][0]
+        assert max(seen)[1] == index.next_due_at(OWNER) == (newer or None)
+    finally:
+        remove()
