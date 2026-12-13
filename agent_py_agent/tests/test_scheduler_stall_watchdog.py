@@ -413,7 +413,7 @@ def test_direct_rule_without_dispatched_tool_uses_one_makeup(tmp_path, owner, to
     assert _terminal(repo, run)['status'] == 'failed'
     assert sum(r.get('makeup_for') == run['run_id'] for r in _job_runs(repo, job['job_id'])) == 1
     current = repo.get_job(job['job_id'])
-    assert _job_projection(current, include_prompt=False)['self_heal']['count'] == 1
+    assert _job_projection(current)['self_heal']['count'] == 1
     assert '自动恢复 1 次' in _monitor_attention_text(monitor_attention_facts([current]))
     assert not agent.delivery_service.sent
 
