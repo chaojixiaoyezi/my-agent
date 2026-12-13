@@ -317,3 +317,17 @@ def test_existing_lane_wakes_owner_for_its_other_thread(planner):
     p.sup._inflight[(200, "running")] = object()
     p.sup._submit_ready_thread_ticks()
     assert p.visits == p.submitted == [200]
+
+
+def test_simultaneous_deadlines_finish_a_wave_before_repeats(planner):
+    p = planner
+    for i in range(9):
+        p.add(i, 1.)
+    p.sup._base_agent.config.background_owner_workers = 2
+    p.sup._submit_ready_thread_ticks()
+    p.clock[0] += 1.
+    for _ in range(9):
+        before = len(p.visits)
+        p.sup._submit_ready_thread_ticks()
+        assert len(p.visits) - before == 2
+    assert p.visits == p.submitted == ["base", *range(1, 9)] * 2

@@ -91,6 +91,8 @@ class OwnerReadiness:
 
     def __init__(self):
         self.order = _ReadyOrder()
+        self.following = OrderedDict()
+        self.batch_until = None
         self.deadlines = _Deadlines()
         self.probes = OrderedDict()
         self.epoch = 0
@@ -123,6 +125,7 @@ class OwnerReadiness:
 
     def remove(self, key):
         self.order.pop(key, None)
+        self.following.pop(key, None)
         self.probes.pop(key, None)
         self.deadlines.discard(key)
         for tag in self.links.pop(key, ()):
@@ -134,22 +137,40 @@ class OwnerReadiness:
     def activate(self, key):
         self.probes.pop(key, None)
         self.deadlines.discard(key)
-        self.order[key] = None
+        if key not in self.order:
+            queue = self.following if self.batch_until is not None or self.following else self.order
+            queue[key] = None
 
     def schedule(self, key, check, probe, now):
         if check <= now:
             self.activate(key)
             return
         self.order.pop(key, None)
+        self.following.pop(key, None)
         self.deadlines.set(key, check)
         self.probes[key] = (self.epoch, probe)
         self.probes.move_to_end(key)
 
+    def _fill(self, limit):
+        while self.following and len(self.order) < limit:
+            self.order[self.following.popitem(last=False)[0]] = None
+
     def promote(self, now, limit):
+        # 截止点成批到期时固定本轮水位，先前已访问的 owner 不得抢到同批的第二次机会。
+        # 新一批开始之前先给上轮留队者机会，持续到期也不饿死活跃车道。
+        if self.batch_until is None:
+            self._fill(limit)
+        cutoff = now if self.batch_until is None else min(now, self.batch_until)
         for _ in range(limit):
-            if not self.deadlines.due(now):
+            if not self.deadlines.due(cutoff):
                 break
-            self.activate(self.deadlines.rows[0][2])
+            key = self.deadlines.rows[0][2]
+            self.probes.pop(key, None)
+            self.deadlines.discard(key)
+            self.order[key] = None
+        self.batch_until = cutoff if self.deadlines.due(cutoff) else None
+        if self.batch_until is None:
+            self._fill(limit)
 
     def probe_due(self, now):
         if not self.probes:

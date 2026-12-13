@@ -4100,7 +4100,8 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         due_until = planned_mono if self._owner_backoff_cap() else math.inf
         ready.promote(due_until, segment_limit)
         queued = len(ready.order)
-        remaining = min(queued, getattr(self, "_thread_plan_remaining", 0) or queued)
+        total_ready = queued + len(ready.following)
+        remaining = min(total_ready, getattr(self, "_thread_plan_remaining", 0) or total_ready)
         visited = segments = candidates_planned = 0
         # 2.8：规划阶段时间预算；按就绪队列轮转，先给每个 owner 一个首槽。
         plan_deadline = time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS
