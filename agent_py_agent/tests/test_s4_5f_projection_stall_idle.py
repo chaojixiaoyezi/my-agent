@@ -214,3 +214,124 @@ def test_completed_full_page_returning_at_deadline_still_checks_progress(tmp_pat
         assert max(dispatcher._projection_lane_step() for _ in range(5)) > 0.75
         report[flag] = True
         assert [dispatcher._projection_lane_step() for _ in range(4)] == [0.75] * 4
+
+
+_OWNERS = ["local/main", "providers/feishu/users/fixture"]
+
+
+# 函数用途: 在 owner 网关根下建派发者、真实恢复投影库与 count 个已登记的待核终态。
+def _owner_pending(tmp_path, owner, count):
+    root = tmp_path / "owners" / owner / "workspace/runtime/services/gateway"
+    dispatcher, terminal = _dispatcher(root)
+    index = RecoveryPendingIndex(root)
+    for number in range(count):
+        (terminal / f"pending-{number:02d}.json").write_text("{}", encoding="utf-8")
+    for _ in range(2):
+        index.refresh("terminal", terminal)
+    return dispatcher, terminal, index
+
+
+# 函数用途: 只按拍推进单调钟，终态投影走真实领取路径并记下每拍页报告。
+def _real_pages(monkeypatch, clock):
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    pages = []
+
+    def repair(*args, **kwargs):
+        result = recovery.repair_gateway_terminal_projections(*args, **kwargs)
+        pages.append(dict(kwargs["page_report"]))
+        return result
+
+    monkeypatch.setattr(gateway_loops, "repair_gateway_terminal_projections", repair)
+    return pages
+
+
+# LLM: R5 fix3 P1-1：1–15 条仍待结算（未到重试）的短页与满页同口径，无进展时空载退避，不再每 0.75 秒一步。
+# 函数用途: 锁定短待核页无进展时的空载退避。
+@pytest.mark.parametrize("owner", _OWNERS)
+@pytest.mark.parametrize("count", [1, 15])
+def test_short_pending_page_without_progress_backs_off(tmp_path, monkeypatch, owner, count):
+    dispatcher, _terminal, index = _owner_pending(tmp_path, owner, count)
+    before = index.progress_signature("terminal")
+    clock = [time.monotonic()]
+    pages = _real_pages(monkeypatch, clock)
+    monkeypatch.setattr(recovery, "_terminal_retry_due", lambda *_: False)
+    waits = []
+    for _ in range(12):
+        waits.append(dispatcher._projection_lane_step())
+        clock[0] += waits[-1]
+    assert all(page["selected"] == count and page["scan_pending"] for page in pages), pages
+    assert not any(page.get("budget_exhausted") or page["cursor_contended"] or page["discovery_pending"]
+                   for page in pages), pages
+    assert not any(page["discovery_advanced"] for page in pages[-8:]), pages
+    assert index.progress_signature("terminal") == before
+    # 前几拍是启动发现推进（真进展）与首次记签名；之后不再有 0.75 秒一步。
+    assert waits.count(0.75) <= 5 and min(waits[-2:]) >= 24, waits
+
+
+# LLM: P1-1：仍待结算的行都未到重试时刻时，车道睡到最早到期，不按 0.75 秒空查。
+# 函数用途: 锁定短待核页按最早重试到期休眠。
+@pytest.mark.parametrize("owner", _OWNERS)
+def test_pending_page_sleeps_until_earliest_retry_due(tmp_path, monkeypatch, owner):
+    dispatcher, terminal, index = _owner_pending(tmp_path, owner, 3)
+    clock = [time.monotonic()]
+    pages = _real_pages(monkeypatch, clock)
+    due = clock[0] + 10.0
+    for number, (key, version) in enumerate(index.page("terminal")):
+        monkeypatch.setitem(recovery._TERMINAL_RETRY, terminal / f"{key}.json", (version, 5, due + number))
+    waits = []
+    while clock[0] < due:
+        waits.append(dispatcher._projection_lane_step())
+        clock[0] += waits[-1]
+    # 启动发现推进与首次记签名之后，下一步直接睡到最早到期（原实现 10 秒内约 14 步）。
+    assert len(waits) <= 5 and clock[0] == pytest.approx(due), waits
+    assert all(page["selected"] == 3 and page["scan_pending"] and page.get("retry_due_at") == due
+               for page in pages), pages
+
+
+# LLM: P1-1：短页完整返回后外层才越过时限不算片内中断，与满页一样由进展签名判断。
+# 函数用途: 锁定短页返回后才到时的空载退避与新登记复位。
+@pytest.mark.parametrize("scan_pending", [True, False])
+def test_completed_short_page_returning_at_deadline_backs_off(tmp_path, monkeypatch, scan_pending):
+    dispatcher, _ = _dispatcher(tmp_path)
+    index = RecoveryPendingIndex(tmp_path)
+    for number in range(3):
+        index.begin("terminal", f"pending-{number:02d}")
+    clock = [1000.0]
+    monkeypatch.setattr(gateway_loops, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def repair(*args, page_report, deadline, **kwargs):
+        page_report.update(selected=3, scan_pending=scan_pending)
+        clock[0] = deadline
+        return 0, []
+
+    monkeypatch.setattr(gateway_loops, "repair_gateway_terminal_projections", repair)
+    assert _steps_within(dispatcher, 120.0) <= 12
+    index.begin("terminal", "pending-00")
+    assert dispatcher._projection_lane_step() == 0.75
+
+
+# LLM: R5 fix3 P1-2：空载退避中出现同名再登记或唤醒（目录戳不变），短页领取后下一步立即回到 0.75 秒。
+# 函数用途: 锁定短页新活复位空载退避。
+@pytest.mark.parametrize("owner", _OWNERS)
+@pytest.mark.parametrize("event", ["begin", "wake"])
+def test_short_page_registration_or_wake_restores_cadence(tmp_path, monkeypatch, owner, event):
+    dispatcher, _terminal, index = _owner_pending(tmp_path, owner, 3)
+    monkeypatch.setattr(gateway_loops, "time", SimpleNamespace(monotonic=lambda: 1000.0))
+    settled = {}
+
+    def repair(*args, page_report, **kwargs):
+        page = index.page("terminal", limit=16)
+        for key, version in page:
+            assert index.acknowledge("terminal", key, version, "stamp")
+            settled[key] = version
+        page_report.update(selected=len(page), scan_pending=False)
+        return len(page), []
+
+    monkeypatch.setattr(gateway_loops, "repair_gateway_terminal_projections", repair)
+    waits = [dispatcher._projection_lane_step() for _ in range(12)]
+    assert len(settled) == 3 and min(waits[-2:]) >= 24, waits
+    if event == "begin":
+        index.begin("terminal", "pending-00")  # 同名再登记不会改变目录戳。
+    else:
+        index.wake("terminal", "pending-01", settled["pending-01"])
+    assert dispatcher._projection_lane_step() == 0.75

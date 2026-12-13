@@ -2034,6 +2034,14 @@ def _defer_terminal_projection(canonical: Path, version: int) -> None:
             _TERMINAL_RETRY.popitem(last=False)
 
 
+# 函数用途: 本页仍在重试退避中的版本里最早的到期时刻（单调钟）；O(本页)，没有则为 None。
+def _terminal_retry_due_at(selected) -> float | None:
+    with _TERMINAL_RETRY_GATE:
+        due = [entry[2] for canonical, version in selected
+               if (entry := _TERMINAL_RETRY.get(canonical)) is not None and entry[0] == version]
+    return min(due, default=None)
+
+
 def _clear_terminal_retry(canonical: Path, version: int) -> None:
     with _TERMINAL_RETRY_GATE:
         entry = _TERMINAL_RETRY.get(canonical)
@@ -2292,6 +2300,8 @@ def _repair_gateway_terminal_projection_page(
         # 推进了发现游标（真进展）或游标锁忙未存档（争用）都不是“仅超时”的空拍。
         page_report["discovery_advanced"] = index.discovery_advanced
         page_report["cursor_contended"] = contended
+        # 待结算行的最早重试到期；车道空载时不早于它醒来。
+        page_report["retry_due_at"] = _terminal_retry_due_at(selected) if settlement_pending else None
         if budget_exhausted:
             page_report["budget_exhausted"] = True
     return projected, errors

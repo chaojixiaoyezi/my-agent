@@ -2038,7 +2038,7 @@ class _RequestDispatcher:
         slice_ms = getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms)
         deadline = time.monotonic() + slice_ms / 1000
         startup, self._terminal_projection_startup = self._terminal_projection_startup, False
-        limit, self._projection_page_full = 16, True
+        limit = 16
         self._projection_page_deferred = True
         self._projection_deadline_yield = False
         page: dict = {}
@@ -2074,29 +2074,25 @@ class _RequestDispatcher:
                                       attempt=(backoff.consecutive_failures if backoff is not None else 0) + 1)
             raise
         # 领取数包含只需确认的行；无页报告时按处理数判断是否满页。
-        self._projection_page_full = max(projected + len(errors), int(page.get("selected") or 0)) >= limit
-        if self._projection_page_full:
-            # scan_pending 也包含已遍历但仍待结算的行。完整页返回后才到时不算片内中断，
-            # 由进展签名区分重复待核与真实积压；发现续扫、争用或片内耗尽仍须尽快重试。
-            self._projection_page_deferred = bool(
-                page.get("budget_exhausted") or page.get("cursor_contended")
-                or page.get("discovery_pending") or page.get("discovery_advanced")
-            )
-            return
-        expired = page.get("budget_exhausted") or time.monotonic() >= deadline
-        self._projection_page_deferred = bool(expired or page.get("scan_pending"))
+        page_full = max(projected + len(errors), int(page.get("selected") or 0)) >= limit
+        # 不论页长短：scan_pending 也包含已遍历但仍待结算的行，完整页返回后才到时不算片内中断，都由进展签名区分
+        #   重复待核与真实进展；只有片内耗尽、发现续扫或推进、游标争用须尽快重试。领取过行或仍有待核的页才读签名。
+        expired = bool(page.get("budget_exhausted"))
+        self._projection_page_deferred = bool(
+            expired or page.get("cursor_contended") or page.get("discovery_pending") or page.get("discovery_advanced"))
+        self._projection_page_active = bool(page_full or page.get("selected") or page.get("scan_pending"))
+        self._projection_retry_due_at = page.get("retry_due_at")
         # 推进了发现游标（真进展）或游标锁忙（争用）都不按“仅超时”退避，沿 0.75 秒节拍续跑。
         self._projection_deadline_yield = bool(expired and not (
-            page.get("selected") or projected or errors or page.get("discovery_advanced")
+            page_full or page.get("selected") or projected or errors or page.get("discovery_advanced")
             or page.get("cursor_contended")))
 
-    # LLM: 终态投影是兜底（正常完成路径自己写投影）。终态目录自上一拍无增删且本拍未满一页时，剩下的只是上一拍已试过、
-    #   仍无法结算的同一批（如前台恢复交接未完成），按空载退避（S4-5：独立于错误退避，不再把健康的空转记成失败）
-    #   倍增空转间隔，封顶 30 秒；目录一变、满页（积压追平中）或本拍抛错立即回到 0.75 秒节奏。
-    #   S4-5f：满页也可能是同一批永远确认不了的待核行（如能力收口未确认的终态，每拍重投影 16 条、标记照旧不匹配）。
-    #   只有连续两拍目录未变、满页、且恢复投影的进展签名（库文件身份 + 终态进展计数）完全相同——即这一拍没有任何
-    #   确认、新登记、唤醒或隔离——才按空载退避；签名读不到一律按有活。真有积压时每拍都会确认或登记，签名必变，节奏不变。
-    #   不改结算、确认、游标与小时级全量复核合同。
+    # LLM: 终态投影是兜底（正常完成路径自己写投影）。目录自上一拍无增删、本拍没领取也无待核时按空载退避（S4-5：独立于
+    #   错误退避，不再把健康的空转记成失败），倍增空转间隔，封顶 30 秒；目录一变、片内未做完或本拍抛错立即回到 0.75 秒。
+    #   S4-5f / R5 fix3：领取过行或仍有待核的页（不论长短）也可能是同一批永远确认不了的待核行（如能力收口未确认的
+    #   终态、未到重试、交接未完成）。只有连续两拍目录未变、且恢复投影的进展签名完全相同——即这一拍没有任何确认、
+    #   新登记、唤醒或隔离——才按空载退避，并且不早于本页待结算行最早的重试到期；签名读不到一律按有活。真有进展时
+    #   签名必变，节奏不变。不改结算、确认、游标与小时级全量复核合同。
     # 函数用途: 返回终态投影段因空转应额外推迟的秒数。
     def _projection_idle_delay(self) -> float:
         from ..agent.gateway_parts.recovery import _terminal_directory_stamp
@@ -2111,13 +2107,15 @@ class _RequestDispatcher:
                 return idle.next_wait(LaneIdle(0.75, _EMPTY_DEADLINE_RETRY_CAP_SECONDS))
             idle.reset()
             return 0.0
-        page_full = self.__dict__.get("_projection_page_full", True)
-        progress = self._projection_progress_signature() if same_directory and page_full else None
+        active = self.__dict__.get("_projection_page_active", True)
+        progress = self._projection_progress_signature() if same_directory and active else None
         stalled = progress is not None and progress == self.__dict__.get("_projection_progress")
         self._projection_stamp, self._projection_progress = stamp, progress
-        if same_directory and (not page_full or stalled):
-            # 节拍与下方 max(0.75, …) 的终态投影平常节拍一致。
-            return idle.next_wait(LaneIdle(0.75))
+        if same_directory and (not active or stalled):
+            # 节拍与下方 max(0.75, …) 的终态投影平常节拍一致；待结算行都未到重试时刻时睡到最早到期（唤醒照常打断）。
+            wait = idle.next_wait(LaneIdle(0.75))
+            due_at = self.__dict__.get("_projection_retry_due_at")
+            return wait if due_at is None else max(wait, due_at - time.monotonic())
         idle.reset()
         return 0.0
 
