@@ -4188,7 +4188,7 @@ def _prepare_main_task_stop(
     preparation_errors = []
     authority_deferred = False
     with owner_agent.subagents.creation_guard():
-        binding = _fresh_stop_runtime_binding(active.linked_request, scope)
+        binding = active.payload.get("stop_runtime_authority") or _fresh_stop_runtime_binding(active.linked_request, scope)
         if binding:
             from .stop_convergence import (
                 active_stop_operation_id,

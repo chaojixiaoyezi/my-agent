@@ -148,6 +148,9 @@ def execute_running_stop(agent, paths, scope, command):
             requeued = _stop_requeued_exact_turn(paths, scope, conversation_store=getattr(owner, "conversation_store", None))
             if requeued is not None:
                 return requeued
+            ended = _stop_frozen_root_of_ended_request(agent, scope)
+            if ended is not None:
+                return ended
         return _execution_changed_result("stop", str(scope.metadata.get("expected_turn_id") or ""))
     bound = bind_execution_scope(scope, target)
     if bound is None and command.operation != "interrupt":
@@ -161,6 +164,25 @@ def execute_running_stop(agent, paths, scope, command):
             agent, paths, active.linked_request or active, bound, interrupt_only=command.operation == "interrupt",
         )
     return _stop_active_task(agent, active, bound, interrupt_only=command.operation == "interrupt")
+
+
+# LLM: 负载下围栏先发表，原前台请求在首送前于工具边界自行结束；它的同号根链接仍 active，原代次可被唤醒续跑。
+#   首次受理时随该请求冻结的根仍须收到同一停止：沿无快照停止的根任务入口关闭链接与执行权，只认冻结作用域里的原根，
+#   并带原快照的运行绑定，原代次已换（新回合接管）时按原规则拒绝，不停新代。
+# 函数用途: 停止已结束前台请求在冻结清单里的原根任务；不在冻结范围或链接已不活动时返回空。
+def _stop_frozen_root_of_ended_request(agent, scope):
+    from .control_service import _active_conversation_task, _stop_active_task
+    from .stop_convergence import allowed_stop_request_ids, stop_target_allowed
+
+    expected = GatewayExecutionTarget.from_dict(scope.metadata.get("expected_execution"))
+    authority = expected.runtime_authority if expected is not None and expected.kind == "request" else {}
+    task_id = str(authority.get("task_id") or "")
+    if not task_id or allowed_stop_request_ids() is None or not stop_target_allowed("roots", task_id):
+        return None
+    task = _active_conversation_task(agent, scope, task_id=task_id, ordinary_only=True)
+    if task is None:
+        return None
+    return _stop_active_task(agent, fast_replace(task, payload={**task.payload, "stop_runtime_authority": authority}), scope)
 
 
 __all__ = [
