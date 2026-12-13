@@ -479,3 +479,39 @@ def test_gateway_later_due_reports_actual_sqlite_busy_and_keeps_covered_row(tmp_
         assert hints._due_work_thread.is_alive()
     finally:
         hints.close()
+
+
+@pytest.mark.parametrize("owner", [OWNER, {"provider": "local", "kind": "main", "id": "main"}])
+@pytest.mark.parametrize("leased", [False, True])
+def test_committed_heartbeat_hint_survives_exhausted_sqlite_slice(tmp_path, monkeypatch, owner, leased):
+    """提交成功即使耗尽写片，也应通知本次生效时间；领取租期优先，旧代次不发。"""
+    index = SchedulerDueIndex(tmp_path / "due.sqlite3")
+    seen = []
+    remove = index.add_due_listener(lambda key, due, revision: seen.append((key, due, revision)))
+    try:
+        index.publish_due(owner, 1040, now=1010)
+        if leased:
+            assert len(index.claim_due_owners(now=1040, lease_seconds=20)) == 1
+        prior = seen[-1]
+        count = len(seen)
+        notify = index._notify_due_change
+        wall = time.monotonic
+        elapsed = 0.0
+
+        def after_commit(*args, **kwargs):
+            nonlocal elapsed
+            elapsed += 2.0
+            return notify(*args, **kwargs)
+
+        monkeypatch.setattr(time, "monotonic", lambda: wall() + elapsed)
+        monkeypatch.setattr(index, "_notify_due_change", after_commit)
+        confirmed = 1041 if leased else 1011
+        assert index.publish_later_due(owner, 1041, confirmed_at=confirmed, deadline=time.monotonic() + 1)
+        expected = 1060 if leased else 1041
+        assert index.next_due_at(owner) == expected
+        assert seen[-1][1] == expected
+        assert len(seen) == count + 1 and seen[-1][0] == prior[0] and seen[-1][2] > prior[2]
+        assert not index.publish_later_due(owner, 1070, confirmed_at=confirmed, deadline=time.monotonic() + 1)
+        assert len(seen) == count + 1
+    finally:
+        remove()

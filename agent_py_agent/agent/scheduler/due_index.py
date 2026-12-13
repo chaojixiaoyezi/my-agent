@@ -177,7 +177,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 )
             return min((float(due) for due, in conn.execute(query, args) if due is not None), default=None)
 
-    def _notify_due_change(self, owner, *, deadline=None, wake_before=None):
+    def _notify_due_change(self, owner, *, deadline=None, wake_before=None, committed_due=None):
         key = str(self.path)
         with _DUE_LISTENER_LOCK:
             listeners = tuple(_DUE_LISTENERS.get(key, {}).values())
@@ -196,10 +196,14 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         revision = next_hint_revision()
         options = {} if deadline is None else {"deadline": deadline}
         for listener in listeners:
-            if deadline is not None and time.monotonic() >= deadline:
-                return  # 到期索引已提交；提示可丢失，原轮询仍会读取。
             try:
-                listener(owner, self.next_due_at(owner, **options), revision)
+                # 续租后移的有效时刻来自同一条 CAS；提交耗完写片时不再开连接或丢弃本次通知。
+                if committed_due is not None:
+                    listener(owner, committed_due, revision)
+                elif deadline is None or time.monotonic() < deadline:
+                    listener(owner, self.next_due_at(owner, **options), revision)
+                else:
+                    return
             except Exception:
                 # 已提交的权威结果不被可丢失提示或索引读失败反转。
                 with _DUE_LISTENER_LOCK:
@@ -377,14 +381,15 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                     "projection_at=CASE WHEN projection_at IS updated_at THEN ? ELSE projection_at END, "
                     "lease_until=CASE WHEN lease_until>? THEN lease_until ELSE 0 END "
                     "WHERE provider=? AND owner_kind=? AND owner_id=? "
-                    "AND next_due_at>0 AND next_due_at<? AND updated_at<?",
+                    "AND next_due_at>0 AND next_due_at<? AND updated_at<? "
+                    "RETURNING MAX(next_due_at, lease_until)",
                     (next_due_at, confirmed_at, confirmed_at, confirmed_at, *key, next_due_at, confirmed_at),
-                ).rowcount
+                ).fetchall()
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
             raise SchedulerDueIndexError("scheduler later due index update failed") from exc
         if changed:
-            self._notify_due_change(key, deadline=deadline)
+            self._notify_due_change(key, committed_due=float(changed[0][0]))
         return bool(changed)
 
     # 按到期顺序在同一事务内领取并登记租期，释放连接后才发布变更。
