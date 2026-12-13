@@ -22,6 +22,8 @@ DEFAULT_BUDGET_SECONDS = 3600
 STALL_WINDOW_SECONDS = 300
 # 即使不断产生输出，一轮执行最多占用一天；显式等输入不受此限。
 HARD_CAP_SECONDS = 86400
+# 一轮过了应结束时刻（开工加观察预算；领取后未开工从领取时刻算）三十分钟仍未收口，由看门狗按已提交事实修复。
+UNSETTLED_REPAIR_SECONDS = 1800
 # 每个维护片最多核验四个到时身份。
 CHECK_PAGE_COUNT = 4
 # 单个身份查询超过此数即保留为未知，不按截断的集合取消。
@@ -110,6 +112,20 @@ def budget_blocks_effect(run, now, *, kind):
     return budget_expired(run, now) and not (kind == 'delivery' and run.get('ended_at'))
 
 
+def round_deadline(run, job, next_slot):
+    """本轮应结束的时刻：开工（或首次等待）加原观察预算；领取后一直没开工的以领取时刻为开工期限。"""
+    if run.get('status') == 'claimed' and not run.get('started_at'):
+        return float(run.get('claimed_at') or 0)
+    started = run.get('started_at') or run.get('waiting_since')
+    if not started:
+        return 0.
+    watch = run.get('watchdog')
+    budget = watch.get('budget_seconds') if isinstance(watch, Mapping) else None
+    if type(budget) not in (int, float):
+        budget = start_watch(job, run, started, next_slot)['budget_seconds']
+    return started + budget
+
+
 def check_at(run, job, next_slot):
     # 活动期限一次冻结，进度、供应侧退避或已开工后让回队列均不能推迟它。
     due = _observation_at(run, job, next_slot)
@@ -124,6 +140,11 @@ def _observation_at(run, job, next_slot):
         return queued_pickup_at(run, job)
     if run.get('cancel_requested_at') and run.get('cancel_initiated_by') != 'system':
         return 0
+    if run.get('status') == 'claimed':
+        # 领取后一直没开工的轮次到开工期限后三十分钟复核一次（交回重派或如实结清）；执行者仍在时到 start_check_at 再看；
+        # 已请求取消的归取消阶段收口。
+        deadline = 0 if run.get('started_at') or run.get('cancel_requested_at') else round_deadline(run, job, next_slot)
+        return max(deadline + UNSETTLED_REPAIR_SECONDS, float(run.get('start_check_at') or 0)) if deadline else 0
     if run.get('status') not in ('running', 'waiting'):
         return 0
     watch = run.get('watchdog')

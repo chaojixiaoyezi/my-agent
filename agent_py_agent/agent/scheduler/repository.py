@@ -1993,6 +1993,37 @@ class _SchedulerRunOperations:
             self._write_store_unlocked(store, admission)
         return True
 
+    # LLM: 看门狗只收回"领取后一直没开工、执行者已不在"的原领取：在原事务里 CAS 原 claim、未开工和续租后的租约；
+    #   会话执行权由调用方先核（executor_live）。执行者仍在（心跳续租或会话执行权）时不收回，只记 start_check_at，
+    #   看门狗隔一个观察窗再看，不在维护工位每拍重访同一条。首次交回队列并记 start_redispatched_at；已重派过的不回队列，
+    #   原地接管这条领取（新 epoch、本进程、与 fail_unstarted 相同的 30 秒租约），调用方在同一领取上按排队过期跳过。
+    #   旧领取者之后的开工/心跳/收口按 claim epoch 失效，不需要新锁。
+    # 函数用途: 收回逾期未开工的领取：首次返回排队记录，重派过的返回接管后的领取；记录已变化或执行者仍在时返回 None。
+    def release_unstarted_claim(self, expected: Mapping[str, object], *, now: float,
+                                executor_live: bool = False) -> dict[str, object] | None:
+        key = str(expected["run_id"])
+        with self._mutation_scope() as (store, admission):
+            run, _error = self._parse_run(store["runs"].get(key))
+            if (run is None or run["status"] != "claimed" or run.get("started_at")
+                    or run.get("claim_id") != expected.get("claim_id")):
+                return None
+            kept = {name: value for name, value in run.items() if name != "start_check_at"}
+            if executor_live or float(run.get("claim_expires_at") or 0.0) > now:
+                store["runs"][key] = {**kept, "start_check_at": now + watchdog.STALL_WINDOW_SECONDS}
+                self._write_store_unlocked(store, admission)
+                return None
+            if run.get("start_redispatched_at"):
+                epoch = int(run.get("claim_epoch") or 0) + 1
+                updated = {**kept, "claim_id": f"claim_{epoch}_{uuid.uuid4().hex}", "claim_epoch": epoch,
+                           "claimed_at": now, "claim_expires_at": now + 30, "runner_pid": os.getpid(),
+                           "runner_start_time": process_start_time(os.getpid()), "updated_at": now}
+            else:
+                updated = {**kept, "status": "queued", "claim_id": "", "claimed_at": 0.0, "claim_expires_at": 0.0,
+                           "start_redispatched_at": now, "updated_at": now}
+            store["runs"][key] = updated
+            self._write_store_unlocked(store, admission)
+        return deepcopy(updated)
+
     # LLM: 终态必须匹配原 claim/epoch，在原 quota→锁事务移出活动 run、更新 job 并追加历史，不能由回复正文触发。
     # 函数用途: 保存准确领取者的执行结果；与 waiting 和死亡恢复共用原终态状态变更入口。
     def finish_run(

@@ -1194,7 +1194,7 @@ class TestPendingProcessCompletion:
         from agent_py_agent.agent.tooling.process_registry import ProcessSessionAuthorityError
         from agent_py_agent.tests.test_process_completion_events import _fixture
 
-        agent, params, authority = _fixture(tmp_path, managed=True)
+        agent, params, authority = _fixture(tmp_path)
         [valid] = authority.list_records()[0]
         assert reconcile_process_completions(agent) == 1
         _write_broken_process_record(authority, valid, target)
@@ -1212,7 +1212,7 @@ class TestPendingProcessCompletion:
         )
         from agent_py_agent.tests.test_process_completion_events import _fixture
 
-        agent, params, authority = _fixture(tmp_path, managed=True)
+        agent, params, authority = _fixture(tmp_path)
         [valid] = authority.list_records()[0]
         _write_broken_process_record(authority, valid, target)
         assert task_has_pending_process_completion(agent, params.task_id) is True
