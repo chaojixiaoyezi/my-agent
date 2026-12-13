@@ -276,6 +276,11 @@ def _write_local_fts_projection(path, previous, projection):
     """只保存原发现游标；重建事实由同一SQLite job持有，不签删除许可。"""
     if projection is None:
         return OwnerMaintenanceResult(False, 'not_due')
+    saved = previous.get('local_store_fts_upgrade')
+    if (isinstance(saved, dict) and saved.get('cursor') == projection['cursor']
+            and saved.get('next_at') == projection['next_at']):
+        # 续点与到期时刻都没变：不重写状态、不推进轮次，也不刷新配额行。
+        return OwnerMaintenanceResult(False, 'not_due')
     from .home_retention import require_maintenance_fence
     from .owner_quota import refresh_owner_quota_host_rows
 

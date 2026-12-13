@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2034,
+  "count": 2035,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8594,6 +8594,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "一次冷发现机会最多核8项；共同借首片25ms，不扩张热提示或待办份额。"
+    },
+    {
+      "name": "FTS_UPGRADE_IDLE_DISCOVERY_SECONDS",
+      "file": "agent_py_agent/agent/local_storage/fts_upgrade.py",
+      "value": 21600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "整轮冷发现都无事可做后的下次冷发现间隔；新需升级的库由热提示即时带回，此轮只作有界兜底。"
     },
     {
       "name": "FTS_UPGRADE_INTERVAL_SECONDS",

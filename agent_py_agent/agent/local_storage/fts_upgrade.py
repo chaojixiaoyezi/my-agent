@@ -19,6 +19,8 @@ from .candidate_paths import local_store_database_candidate_exists
 
 # 与原owner维护轮询同一节流；不建立线程、队列或另一个重建checkpoint。
 FTS_UPGRADE_INTERVAL_SECONDS = 60
+# 整轮冷发现都无事可做后的下次冷发现间隔；新需升级的库由热提示即时带回，此轮只作有界兜底。
+FTS_UPGRADE_IDLE_DISCOVERY_SECONDS = 6 * 3600
 # 一次冷发现机会最多核8项；共同借首片25ms，不扩张热提示或待办份额。
 FTS_UPGRADE_DISCOVERY_MAX_PAGES_COUNT = 8
 # 单owner一次追赶最多调用的有界片数；仍同时受单owner时间和整拍预算约束。
@@ -157,6 +159,13 @@ def note_active_store(db_path):
             owners.popitem(last=False)
 
 
+def _has_active_store(home) -> bool:
+    _, lock, owners = _hot_hint_state()
+    key = os.path.abspath(os.fspath(home))
+    with lock:
+        return bool(owners.get(key))
+
+
 def _take_active_store(home, pending):
     _, lock, owners = _hot_hint_state()
     key = os.path.abspath(os.fspath(home))
@@ -183,7 +192,9 @@ def next_upgrade_at(home: Path, previous: dict, now: float) -> float | None:
     due = saved.get('next_at', 0)
     if type(due) not in (int, float) or not math.isfinite(due) or due < 0:
         raise ValueError('invalid FTS maintenance deadline')
-    return max(float(due), 0.0)
+    due = max(float(due), 0.0)
+    # 本进程刚打开或写入的待升级库不等冷发现退避；提示仍只在原维护片内取用。
+    return now if due > now and _has_active_store(home) else due
 
 
 def _candidate(home, cursor, *, directory_page: DirectoryPage, selected_only=False,
@@ -236,6 +247,10 @@ def next_owner_local_store_database(home: Path, cursor: dict, *, directory_page:
     cursor.pop('selected', None)
     path = _candidate(home, cursor, directory_page=directory_page, inspect_candidate=inspect_candidate)
     return path, bool(cursor.get('_discovery_complete'))
+
+
+# 这些结果表示本片没有需要升级或退役的库；预算到期的候选已留在pending，由pending阻止退避。
+_FTS_NOTHING_FOUND_STATUSES = frozenset({'discovery', 'current', 'unavailable', 'budget_exhausted'})
 
 
 def _retain_pending_store(cursor, relative):
@@ -431,6 +446,7 @@ def advance_upgrade(home, previous, now, *, directory_page: DirectoryPage):
     discovery_deadline = min(deadline, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
     cold_followup, cold_pages = False, 0
     working, report, attempts, progressed, single_bytes = previous, None, 0, False, 0
+    found, cycle_complete = False, False
     for step in range(FTS_UPGRADE_CATCHUP_MAX_STEPS_COUNT):
         if time.monotonic() >= deadline or (budget is not None and not budget.reserve()):
             break
@@ -441,6 +457,8 @@ def advance_upgrade(home, previous, now, *, directory_page: DirectoryPage):
         if result is None:
             break
         report = result
+        found = found or result['status'] not in _FTS_NOTHING_FOUND_STATUSES
+        cycle_complete = cycle_complete or bool(result['discovery_complete'])
         progressed = progressed or result['progressed']
         single_bytes = max(single_bytes, result.get('single_document_bytes', 0))
         working = {**previous, 'local_store_fts_upgrade': result}
@@ -464,7 +482,24 @@ def advance_upgrade(home, previous, now, *, directory_page: DirectoryPage):
     if report is None:
         # 不刷新未获资源owner的到期时刻：保留原优先续作顺序，hint由controller统一节流。
         return None
-    report['cursor']['discover_next'] = True
+    cursor = report['cursor']
+    cursor['discover_next'] = True
+    # 整轮冷发现（可跨多拍）都没有可做的库时，下次冷发现退避；有事的一轮后照原间隔再核一轮。
+    cycle_found = cursor.pop('cycle_found', False)
+    if type(cycle_found) is not bool:
+        raise ValueError('invalid FTS discovery cycle state')
+    found = found or cycle_found
+    idle = not found and not cursor['pending']
+    if cycle_complete:
+        if idle:
+            report['next_at'] = now + FTS_UPGRADE_IDLE_DISCOVERY_SECONDS
+    elif found:
+        cursor['cycle_found'] = True
+    # 入口next_upgrade_at已校验原到期时刻；这里取未被热提示提前的原值。
+    saved_due = previous.get('local_store_fts_upgrade', {}).get('next_at', 0)
+    if idle and not cycle_complete and saved_due > now:
+        # 热提示提前唤醒却无事可做：保留原冷发现退避，不让提示把空闲owner拉回每分钟一轮。
+        report['next_at'] = saved_due
     report['catchup'] = {'steps': attempts, 'progressed': progressed,
                          'single_document_max_bytes': single_bytes, 'cold_pages': cold_pages}
     return report
