@@ -24,7 +24,7 @@ from ...settings.services.runtime_config_task import apply_task_runtime_config_o
 from ...subagents.authorization_gate import OperationRequest, authorize_operation
 from ...subagents.manager_runner_result_payload import RecordRunnerResultParams
 from ...subagents.models import FailureType, SubAgentRunnerResult
-from ...subagents.runner_control import runner_attempt_cancelled
+from ...subagents.runner_control import runner_attempt_cancelled, scheduled_remaining
 from ...user_space.managed_owner_generation import current_managed_owner_generation
 from ..subagent.params import SubagentRunParams
 from .activity_diagnostics import observe_runner_activity
@@ -450,6 +450,10 @@ def _run_bound_subagent_worker(worker, params):
             elif params.timeout_seconds <= 0:
                 result = _run_subagent_worker_interruptibly(worker, params, attempt_id=attempt_id)
             else:
+                # 启动限流和接纳等待也占用原轮的时间，不再从此刻另给一次预算。
+                remaining = scheduled_remaining(prepared)
+                if remaining is not None:
+                    params = replace(params, timeout_seconds=min(params.timeout_seconds, remaining))
                 timed_state.session_exit_callback = weakref.ref(after_exit)
                 result = _run_subagent_worker_with_timeout(worker, params, attempt_id=attempt_id)
                 if not timed_state.timed_out:

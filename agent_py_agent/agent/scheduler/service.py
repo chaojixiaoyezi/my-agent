@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 from ..conversation.learning_source import LEARNING_SOURCE_KEY, schedule_projection
 from ..runtime_errors import DataCorruptionError
 from ..settings.defaults import default_config_int
+from . import watchdog
 from .active_run_closeout import settle_stale_waiting, waiting_completion_pending
 from .postcheck import evaluate_postcheck, snapshot_execution_root, verify_execution_root
 from .recovery import fail_unstarted, prepare_repository
@@ -75,7 +76,9 @@ class SchedulerRunHeartbeat:
         claim: SchedulerRunClaim,
         *,
         lease_seconds: int,
+        supervision=None,
     ) -> None:
+        self.supervision = supervision
         self.repository = repository
         self.claim = claim
         self.lease_seconds = max(1, int(lease_seconds or 1))
@@ -105,8 +108,23 @@ class SchedulerRunHeartbeat:
         # alive=False(租约被回收)仍退出; stop event 在退避 sleep 中也能打断
         # (用 _stop.wait 做退避, 而非裸 sleep)。
         consecutive_failures = 0
-        while not self._stop.wait(self.interval_seconds):
+        budget = self.claim.run.get('run_timeout_seconds') if self.supervision is not None else None
+        delay = min(budget, self.interval_seconds) if budget else self.interval_seconds
+        while not self._stop.wait(delay):
             try:
+                # 只在显式开启的轮次使用已有心跳；模型阻塞期间也沿同一轮次检查与撤权。
+                if budget:
+                    run = self.repository.get_active_run(self.claim.run_id, include_clock=False)
+                    if not run or run.get('claim_id') != self.claim.claim_id:
+                        return
+                    now = time.time()
+                    if watchdog.budget_expired(run, now):
+                        if self.supervision._check(run, now):
+                            return
+                        delay = 1.
+                        continue
+                    if run.get('run_deadline_at'):
+                        delay = min(self.interval_seconds, run['run_deadline_at'] - now)
                 alive = self.repository.heartbeat_run(
                     self.claim.run_id,
                     self.claim.claim_id,
@@ -290,6 +308,12 @@ class SchedulerService:
             return SchedulerWakeClaimResult("busy")
         from .policy import queue_expired
 
+        if not pending_delivery and watchdog.budget_expired(claimed, _current_timestamp(now)):
+            supervisor = getattr(self, 'round_supervision', None)
+            if supervisor is not None and supervisor._check(claimed, _current_timestamp(now)):
+                return SchedulerWakeClaimResult("stale")
+            self.release(claim, now=now)
+            return SchedulerWakeClaimResult("busy")
         if not pending_delivery and queue_expired(claimed, float(time.time() if now is None else now)):
             from .execution import close_unstarted_task
 
@@ -379,6 +403,7 @@ class SchedulerService:
             self.repository,
             claim,
             lease_seconds=lease_seconds,
+            supervision=getattr(self, 'round_supervision', None) if claim.run.get('run_timeout_seconds') else None,
         )
 
     def _postcheck_root(self, claim: SchedulerRunClaim) -> object:
@@ -481,6 +506,21 @@ class SchedulerService:
                 final_error_code = str(eval_result.get("code") or final_error_code or "SCHEDULER_POSTCHECK_UNAVAILABLE")
                 final_failure_kind = str(eval_result.get("failure_kind") or "postcheck_unavailable")
                 final_error_message = final_error_message or _format_postcheck_message(eval_result)
+        if claim.run.get('run_timeout_seconds'):
+            # claim 通常取自开工前，不能拿这份旧快照判断截止或覆盖已换代的结果。
+            run = self.repository.get_active_run(claim.run_id, include_clock=False)
+            current = _current_timestamp(now)
+            if run and watchdog.budget_expired(run, current):
+                if run.get('claim_id') != claim.claim_id:
+                    return None
+                if response and run['status'] == 'running':
+                    run = self.park_waiting(claim, response=response, delivery_status=delivery_status,
+                                            delivery_reason=delivery_reason, transcript_delivered=transcript_delivered,
+                                            now=current)
+                supervisor = getattr(self, 'round_supervision', None)
+                if run and supervisor is not None:
+                    supervisor._check(run, current)
+                return None
         writer = (
             _writer
             if _writer is not None
@@ -548,6 +588,11 @@ class SchedulerService:
         options = {} if include_clock else {"include_clock": False}
         run = self.repository.get_active_run(selected, **options)
         if run is None or str(run.get("status") or "") != "waiting":
+            return None
+        if watchdog.budget_expired(run, _current_timestamp(now)):
+            supervisor = getattr(self, 'round_supervision', None)
+            if include_clock and supervisor is not None:
+                supervisor._check(run, _current_timestamp(now))
             return None
         try:
             link = self.conversation_store.tasks.load(selected)
@@ -710,6 +755,13 @@ def _format_postcheck_message(eval_result: dict[str, object]) -> str:
 
 
 def _wake_metadata(run: dict[str, object]) -> dict[str, object]:
+    prompt = str(run["prompt"])
+    if pending := run.get('pending_rounds'):
+        from .monitor_attention import clock_text
+
+        prompt += (f"\n\n上轮合并检查因达到时限中止，{clock_text(pending['from_at'])} 至 "
+                   f"{clock_text(pending['through_at'])} 仍待核对（历史轮次 {pending['run_id']}）。"
+                   "先核对已完成的结果，只接续未完成的检查；结果未确认的外部操作不要自动重做。")
     return {
         "schema_version": "scheduler_wake.v1",
         "scheduler_job_id": str(run["job_id"]),
@@ -717,7 +769,7 @@ def _wake_metadata(run: dict[str, object]) -> dict[str, object]:
         "scheduler_job_version": int(run["job_version"]),
         "scheduler_trigger": str(run["trigger"]),
         "scheduler_scheduled_for": float(run["scheduled_for"]),
-        "scheduler_prompt": str(run["prompt"]),
+        "scheduler_prompt": prompt,
         "scheduler_skill_refs": list(run.get("skill_refs") or []),
         "scheduler_source_task_id": str(run.get("source_task_id") or ""),
         LEARNING_SOURCE_KEY: schedule_projection(),

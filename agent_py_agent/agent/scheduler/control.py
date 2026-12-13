@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import time
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar
 
 from ..conversation.host_actor import HostActorError
 from ..user_space.admin_channel_identity import find_admin_channel_identity
+from . import watchdog
 from .notification_binding import SCHEMA, bound_notification_thread
 from .repository import (
     _TERMINAL_RUN_STATUSES,
@@ -298,7 +299,19 @@ def cancel_scheduled_task(agent, repository, run):
             # 观察和记账失败不能跳过已经冻结的原资源停止。
             exited_trees = set()
             facts['runner_tree_observation_error'] = type(exc).__name__
-        facts['resources'] = cleanup_task_resources(resources)
+        if system_stop and run.get('cancel_reason') == watchdog.RUN_BUDGET_CODE:
+            # 原门内已同步撤权、固定整树身份；只将无锁的物理清理交给现有停止池。
+            # 慢进程不能拖住轮次。未确认时由原取消墓碑保留责任，不能报已退出。
+            from ..concurrency.interrupt import _interrupt_cleanups
+
+            grace = watchdog.RUN_CLEANUP_GRACE_SECONDS
+            future = _interrupt_cleanups().submit(Context().run, cleanup_task_resources, resources)
+            try:
+                facts['resources'] = future.result(timeout=max(0., min(grace, run['run_deadline_at'] + grace - time.time())))
+            except TimeoutError:
+                return {**facts, 'cleanup_confirmation_pending': True}
+        else:
+            facts['resources'] = cleanup_task_resources(resources)
         cleanup = facts['resources']
         main = cleanup['main']
         children = cleanup['children']

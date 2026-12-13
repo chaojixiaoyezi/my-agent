@@ -301,9 +301,8 @@ def target_effects_possible(run):
         target.get('effects') == 'read_only' and target.get('epoch') == run.get('claim_epoch'))
 
 
-def observe_round(agent, run, scope):
-    from .agent_tool_approval import list_pending_agent_tool_approvals_report
-
+def round_claim_identity(agent, run, scope):
+    # 原任务、车道和领取身份同证；硬期限不依赖进度、心跳、审批等待或供应商恢复。
     store = agent.conversation_store
     task, error = store.tasks.load_report(run['run_id'])
     if error or task is None or task.thread_id != run['thread_id'] or task.task_id != run['run_id']:
@@ -318,6 +317,14 @@ def observe_round(agent, run, scope):
         if not claim.get('claim_id') or claim.get('claim_scope_id') != (scope or run['thread_id']):
             raise PartialEvidence('claim_identity_unknown')
         claim_id = claim['claim_id']
+    return task, claim_id
+
+
+def observe_round(agent, run, scope):
+    from .agent_tool_approval import list_pending_agent_tool_approvals_report
+
+    task, claim_id = round_claim_identity(agent, run, scope)
+    store = agent.conversation_store
     children = _bounded(agent.subagent_runs_for_request(run['run_id'], limit=EVIDENCE_LIMIT_COUNT + 1))
     cursor, last, effects, visited, approval_pending = round_runtime_facts(agent, run, children)
     approvals, complete = list_pending_agent_tool_approvals_report(agent, root_task_id=run['run_id'],

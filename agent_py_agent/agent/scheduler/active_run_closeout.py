@@ -663,7 +663,9 @@ class RoundSupervision:
                     _AttentionWake(key).publish(self.agent.scheduler_service)
                 else:
                     run = repo.get_active_run(key, include_clock=False)
-                    if run and run.get('status') == 'queued':
+                    if run and watchdog.budget_expired(run, now):
+                        changed |= bool(self._check(run, now))
+                    elif run and run.get('status') == 'queued':
                         repo.observe_queued_pickup(key, now)
                     elif run and run.get('status') in ('running', 'waiting'):
                         if not run.get('cancel_requested_at'):
@@ -782,30 +784,40 @@ class RoundSupervision:
         from ..conversation.task_resources import (
             decision,
             round_claim_guard,
+            round_claim_identity,
         )
         try:
-            facts = self.observe(run)
-            provider_until = max(watch.get('provider_until', 0), self.provider_ready_at(run['thread_id'])
-                                 if self.provider_ready_at is not None else 0)
-            state = 'waiting' if provider_until > now else decision(run, facts, now)
-            if provider_until > now:
-                next_watch.update(provider_until=provider_until, check_at=provider_until)
-            next_watch.update(cursor=list(facts.cursor), stream=list(facts.stream), claim_id=facts.claim_id, state=state)
-            if state != 'stalled':
-                repo.update_round_check(run, next_watch)
-                return
+            expired = watchdog.budget_expired(run, now)
+            if not expired:
+                facts = self.observe(run)
+                provider_until = max(watch.get('provider_until', 0), self.provider_ready_at(run['thread_id'])
+                                     if self.provider_ready_at is not None else 0)
+                state = 'waiting' if provider_until > now else decision(run, facts, now)
+                if provider_until > now:
+                    next_watch.update(provider_until=provider_until, check_at=provider_until)
+                next_watch.update(cursor=list(facts.cursor), stream=list(facts.stream), claim_id=facts.claim_id, state=state)
+                if state != 'stalled':
+                    repo.update_round_check(run, next_watch)
+                    return
             task_id, thread = run['run_id'], run['thread_id']
             store = agent.conversation_store
             from ..conversation.store_wake_publication import _task_index_guard
-            with (agent.subagents.creation_guard(blocking=False), round_claim_guard(agent, run, _task_claim_scope(agent.scheduler_service, thread, task_id)),
+            scope = _task_claim_scope(agent.scheduler_service, thread, task_id)
+            with (agent.subagents.creation_guard(blocking=False), round_claim_guard(agent, run, scope),
                   store.goals.transition_guard(thread), _task_index_guard(store.storage, exclusive=True, blocking=False),
                   store.tasks.transition_guard(task_id, blocking=False)):
-                fresh = self.observe(run)
-                if fresh != facts or self.provider_ready_at is not None and self.provider_ready_at(thread) > now:
-                    repo.update_round_check(run, {**watch, 'state': 'changed', 'check_at': next_watch['check_at']})
-                    return
-                next_watch.update(effects_possible=fresh.effects, check_at=now,
-                                  original_claim_id=run.get('claim_id') or '')
+                if expired:
+                    # 仅复核本轮身份，不再由旧的进度观察窗口延后截止。
+                    _, claim_id = round_claim_identity(agent, run, scope)
+                    next_watch.update(state='budget_exhausted', claim_id=claim_id,
+                                      effects_possible=bool(run.get('active_effects') or run.get('effect_receipts')))
+                else:
+                    fresh = self.observe(run)
+                    if fresh != facts or self.provider_ready_at is not None and self.provider_ready_at(thread) > now:
+                        repo.update_round_check(run, {**watch, 'state': 'changed', 'check_at': next_watch['check_at']})
+                        return
+                    next_watch.update(effects_possible=fresh.effects)
+                next_watch.update(check_at=now, original_claim_id=run.get('claim_id') or '')
                 marked = repo.update_round_check(run, next_watch, cancel_at=now)
                 if marked is None:
                     return
@@ -833,7 +845,9 @@ class RoundSupervision:
         if not finished:
             current = repo.get_active_run(run['run_id'], include_clock=False)
             if current and current.get('cancel_initiated_by') == 'system':
-                repo.update_round_check(current, {**current['watchdog'], 'check_at': now + watchdog.STALL_WINDOW_SECONDS})
+                retry = (watchdog.RUN_CLEANUP_GRACE_SECONDS if current.get('cancel_reason') == watchdog.RUN_BUDGET_CODE
+                         else watchdog.STALL_WINDOW_SECONDS)
+                repo.update_round_check(current, {**current['watchdog'], 'check_at': now + retry})
         return finished
 
     def _settle_stopped(self, run, now, *, stop=None):
@@ -857,20 +871,42 @@ class RoundSupervision:
         )
         effects = (watch['effects_possible'] or target_effects_possible(current)
                    or current.get('delivery_status') in ('sent', 'pending'))
-        if not effects:
-            # 只有准备判为可补跑时才需重证无副作用；已确认可能生效的旧轮始终按结果未知收口。
-            children = agent.subagent_runs_for_request(run['run_id'], limit=watchdog.EVIDENCE_LIMIT_COUNT + 1)
-            if len(children) > watchdog.EVIDENCE_LIMIT_COUNT:
-                return
-            _, _, effects, _, _ = round_runtime_facts(agent, current, children)
-            if not effects:
-                _, effects, _ = round_process_facts(agent, current, children)
-        status, code = ('unknown', watchdog.UNKNOWN_CODE) if effects else ('failed', watchdog.STALL_CODE)
+        budget = current.get('cancel_reason') == watchdog.RUN_BUDGET_CODE
+        reason = watchdog.RUN_BUDGET_CODE if budget else watchdog.STALL_CODE
+        if budget and not current.get('cancel_cleanup_confirmed'):
+            effects = True
+        parts = []
+        if budget and current.get('response'):
+            parts.append(current['response'])
+        if budget or not effects:
+            try:
+                children = agent.subagent_runs_for_request(run['run_id'], limit=watchdog.EVIDENCE_LIMIT_COUNT + 1)
+                if budget:
+                    parts.extend(f"{child.id}：{child.result[:4000]}" for child in children[:watchdog.EVIDENCE_LIMIT_COUNT]
+                                 if child.status == 'DONE' and child.result)
+                if len(children) > watchdog.EVIDENCE_LIMIT_COUNT:
+                    if not budget:
+                        return
+                    effects = True
+                if not effects:
+                    _, _, effects, _, _ = round_runtime_facts(agent, current, children)
+                    if not effects:
+                        _, effects, _ = round_process_facts(agent, current, children)
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                if not budget:
+                    raise
+                effects = True
+        if budget:
+            now = max(now, time.time())
+        status, code = ('unknown', watchdog.UNKNOWN_CODE) if effects else ('failed', reason)
         receipt = {'schema': 'scheduler-round-stall.v1', 'settled_by': 'system', 'settled_at': now,
-                   'reason_code': watchdog.STALL_CODE, 'cleanup_confirmed': bool(current.get('cancel_cleanup_confirmed')),
+                   'reason_code': reason, 'cleanup_confirmed': bool(current.get('cancel_cleanup_confirmed')),
                    'effects_possible': effects, 'original_claim_id': watch['original_claim_id']}
         repo.finish_waiting_run(run['run_id'], SchedulerRunFinish(status=status, error_code=code,
-            error_message='本轮执行停滞，已由调度器结束本轮。', reexecutable=False, now=now),
+            error_message='本轮已到执行时限，未完成部分已请求停止。' if budget else '本轮执行停滞，已由调度器结束本轮。',
+            response=('部分结果：\n' + '\n'.join(parts)) if parts else '',
+            delivery_status=current.get('delivery_status') or '', delivery_reason=current.get('delivery_reason') or '',
+            transcript_delivered=current.get('transcript_delivered') is True, reexecutable=False, now=now),
             expected_waiting=current, cancel_settlement=receipt)
         return True
 

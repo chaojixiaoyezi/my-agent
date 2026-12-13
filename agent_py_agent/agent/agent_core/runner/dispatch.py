@@ -309,7 +309,9 @@ def _is_dispatch_runner_candidate(
         return False
     from ...subagents.direct_parent_lifecycle import parent_wait_blocks_dispatch
 
-    if parent_wait_blocks_dispatch(task):
+    from ...subagents.runner_control import scheduled_remaining
+
+    if scheduled_remaining(task) == 0 or parent_wait_blocks_dispatch(task):
         return False
     if runner_launch_in_progress(task, effective_policy):
         return False

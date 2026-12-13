@@ -181,6 +181,10 @@ def _assert_runner_attempt_start_allowed(
     *,
     resumable_user_stop: bool,
 ) -> None:
+    from ..runner_control import scheduled_remaining
+
+    if scheduled_remaining(task) == 0:
+        raise RuntimeConflictError(f"定时轮次已到时限，不能启动子代理：run_id={task.id}")
     if is_retired_audit_run(task):
         raise RuntimeConflictError(f"retired_audit_run: 旧 /audit 任务不能再启动：run_id={task.id}。可通过原任务记录查阅历史。")
     if recovery_count(task, "recovery_history_unknown_count"):

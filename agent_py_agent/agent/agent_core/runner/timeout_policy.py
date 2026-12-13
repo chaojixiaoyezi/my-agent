@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from ...subagents.role_templates import role_template_snapshot_for_task
+from ...subagents.runner_control import scheduled_remaining
 
 if TYPE_CHECKING:
     from ...subagents import SubAgentTask
@@ -21,6 +22,15 @@ def runner_timeout_disabled(config: Any) -> bool:
 
 
 def get_task_timeout(task: SubAgentTask, runner_timeout_seconds: float, config: Any) -> float:
+    configured = _configured_task_timeout(task, runner_timeout_seconds, config)
+    remaining = scheduled_remaining(task)
+    if remaining is None:
+        return configured
+    # 到期由领取、激活门拒绝，不得把 0 作为「关闭超时」传给 worker。
+    return max(0.001, min(configured, remaining) if configured > 0 else remaining)
+
+
+def _configured_task_timeout(task: SubAgentTask, runner_timeout_seconds: float, config: Any) -> float:
     from ..dynamic_timeout import calculate_dynamic_timeout, estimate_task_tokens
     from .dispatch import _resolve_runner_timeout_seconds
 
