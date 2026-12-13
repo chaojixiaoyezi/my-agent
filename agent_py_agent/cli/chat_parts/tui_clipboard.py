@@ -11,6 +11,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from ...agent.common.process_spawn import spawn_run
+
 
 # LLM: native/tmux 的 None 表示未尝试，False 表示失败；OSC sent 仅说明写控制序列，不证明终端授权或接收。
 # 类用途: 保存一次复制的分通道结果，不把应用内剪贴板、tmux 缓冲和系统剪贴板混为一谈。
@@ -130,7 +132,7 @@ class ClipboardProjector:
 # 函数用途: 执行一个本机复制命令，失败不清空任何剪贴板，也不泄露选区。
 def _run_clipboard_tool(args: list[str], text: str) -> bool:
     try:
-        result = subprocess.run(
+        result = spawn_run(
             args,
             input=str(text or ""),
             text=True,
@@ -157,7 +159,7 @@ def _load_tmux_clipboard_buffer(text: str) -> bool:
         args = ["tmux", "set-buffer", "-w", "--", normalized]
         run_kwargs = {}
     try:
-        result = subprocess.run(
+        result = spawn_run(
             args,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

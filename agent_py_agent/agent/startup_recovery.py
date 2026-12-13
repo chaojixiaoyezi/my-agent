@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+from .common.process_spawn import spawn_run
 from .contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES
 from .contracts.subagent_activity import is_recent_board_item
 from .memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
@@ -254,7 +255,7 @@ def _process_cmdline(pid: int) -> str:
         # 下 ps 默认把 command 列截到 ~80 字符,会把孤儿身份特征
         # (subagents-dispatch / agent_py_agent)截掉 → 真实孤儿漏报。my-agent 正以
         # 后台 daemon 形态运行(无终端),这是生产可观测性缺陷,非仅测试问题。
-        result = subprocess.run(
+        result = spawn_run(
             ["ps", "-ww", "-p", str(pid), "-o", "command="],
             capture_output=True,
             text=True,

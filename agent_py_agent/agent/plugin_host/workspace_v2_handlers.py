@@ -24,6 +24,7 @@ from ..common.nofollow_fs import (
     open_directory_beneath,
     open_readonly_file_beneath,
 )
+from ..common.process_spawn import spawn_popen
 from ..conversation.workspace_context import validate_workspace_directory
 from ..path_access_policy import HOST_STATE_OWNER_DIRS
 from ..user_space.owner_resolver import OwnerIdentity
@@ -232,7 +233,7 @@ def _git(descriptor, arguments, deadline=None):
     if shared_deadline:
         git[1:1] = ["--git-dir=.git", "--work-tree=."]
     command = [sys.executable, "-c", "import os,sys; os.fchdir(int(sys.argv[1])); os.execvpe(sys.argv[2],sys.argv[2:],os.environ)", str(descriptor), *git]
-    with subprocess.Popen(command, cwd="/", pass_fds=(descriptor,), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
+    with spawn_popen(command, cwd="/", pass_fds=(descriptor,), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
         try:
             while fd_ready(process.stdout, timeout=_git_remaining(deadline, retryable=shared_deadline)):
                 chunk = os.read(process.stdout.fileno(), min(65536, _GIT_MAX + 1 - len(output)))

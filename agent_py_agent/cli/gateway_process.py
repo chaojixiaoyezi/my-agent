@@ -42,6 +42,7 @@ from ..agent.auth.configuration import (
 from ..agent.auth.configuration import (
     build_gateway_auth_middleware as _build_gateway_auth_middleware,
 )
+from ..agent.common.process_spawn import spawn_popen
 from ..agent.conversation.background_shutdown import SHUTDOWN_WAIT_SECONDS
 from ..agent.gateway_parts import (
     GatewayPaths,
@@ -438,7 +439,7 @@ def _spawn_gateway_process(paths, command: list[str], *, cwd: Path):
         {**os.environ, "PYTHONSAFEPATH": "1", "MY_AGENT_DAEMON_LOG_PATH": str(paths.log)})
     apply_gateway_allocator_defaults(environment)
     with paths.log.open("ab") as log_file:
-        return subprocess.Popen(
+        return spawn_popen(
             command,
             cwd=paths.root,
             env=environment,

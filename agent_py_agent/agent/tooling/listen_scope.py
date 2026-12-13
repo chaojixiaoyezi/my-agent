@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..common.process_spawn import spawn_popen, spawn_run
+
 LISTEN_SCOPES = ("loopback", "lan")
 DEFAULT_LISTEN_SCOPE = "loopback"
 LISTEN_SCOPE_VIOLATION = "listen_scope_violation"
@@ -88,7 +90,7 @@ class ExternalListenerProbe:
         if self._cancelled.is_set():
             raise OSError("listener probe cancelled")
         deadline = time.monotonic() + _LSOF_TIMEOUT_SECONDS
-        with subprocess.Popen(
+        with spawn_popen(
             argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={**os.environ, "LC_ALL": "C"}, text=True, errors="replace", start_new_session=True,
         ) as process:
@@ -161,7 +163,7 @@ def _observe_via_lsof(
             if completed.returncode not in (0, 1):
                 return [], "lsof_failed"
         else:
-            completed = subprocess.run(
+            completed = spawn_run(
                 argv, capture_output=True, text=True, timeout=_LSOF_TIMEOUT_SECONDS, check=False,
                 **({"stdin": subprocess.DEVNULL, "env": {**os.environ, "LC_ALL": "C"}}
                    if subprocess.run is _STDLIB_SUBPROCESS_RUN else {}),
@@ -206,7 +208,7 @@ def _read_posix_process_snapshot(
 ) -> tuple[dict[int, list[int]], set[int]]:
     native = subprocess.run is _STDLIB_SUBPROCESS_RUN
     argv = ["ps", "-axo", "pid=,ppid="]
-    completed = probe.run(argv) if probe is not None else subprocess.run(
+    completed = probe.run(argv) if probe is not None else spawn_run(
         argv, capture_output=True, text=True, timeout=_LSOF_TIMEOUT_SECONDS, check=False,
         **({"stdin": subprocess.DEVNULL, "env": {**os.environ, "LC_ALL": "C"}} if native else {}),
     )

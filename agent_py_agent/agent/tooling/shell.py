@@ -51,7 +51,7 @@ from ..common.cancellation import (
     register_cancellation_callback,
 )
 from ..common.nofollow_fs import ensure_private_dir
-from ..common.process_spawn import SpawnPopen
+from ..common.process_spawn import SpawnPopen, spawn_popen
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
     global_subprocess_admission,
@@ -2741,7 +2741,8 @@ def _run_shell_command(
             try:
                 run_timeout = _run_timeout_after_admission(timeout)
                 _refuse_launch_after_host_deadline(timeout)
-                proc = subprocess.Popen(
+                popen = spawn_popen if subprocess.Popen is SpawnPopen.__base__ else subprocess.Popen
+                proc = popen(
                     ["powershell.exe", "-NoProfile", "-Command", command],
                     cwd=str(target),
                     stdin=subprocess.DEVNULL,
@@ -2908,9 +2909,7 @@ def _start_attempt_shell_process(
         }
         pass_fds = tuple(dict.fromkeys((*pass_fds, int(cred_runtime.cred_file.read_fd))))
     # 调用方若已替换标准库构造器，保留该绑定；原生构造器复用统一的 POSIX 派生。
-    popen = subprocess.Popen
-    if os.name == "posix" and popen is SpawnPopen.__base__:
-        popen = SpawnPopen
+    popen = spawn_popen if subprocess.Popen is SpawnPopen.__base__ else subprocess.Popen
     try:
         return popen(
             exec_arg,

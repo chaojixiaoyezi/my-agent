@@ -20,6 +20,7 @@ from ....backends.provider_headers import provider_agent_owner_scope
 from ....common.cancellation import cancellation_requested
 from ....common.fast_dataclass import fast_frozen, fast_replace
 from ....common.fast_time import utc_iso_from_ns, utc_now_iso
+from ....common.process_spawn import spawn_popen
 from ....common.queued_launch_registry import hold_queued_launch, release_queued_launch
 from ....common.value_parsing import bool_value
 from ....concurrency.interrupt import is_interrupted, register_interruptible
@@ -627,7 +628,7 @@ def _spawn_background_dispatch_process(agent, request: _BackgroundDispatchReques
                       opener=lambda path, flags: os.open(path, flags | getattr(os, 'O_NOFOLLOW', 0), 0o600))
     try:
         pin_dispatch_log(log_handle)
-        process = subprocess.Popen(
+        process = spawn_popen(
             command,
             cwd=str(_project_root()),
             stdout=log_handle,

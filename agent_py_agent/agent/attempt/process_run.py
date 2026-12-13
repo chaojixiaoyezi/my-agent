@@ -16,6 +16,7 @@ from ..common.cancellation import (
     raise_if_cancelled,
     register_cancellation_callback,
 )
+from ..common.process_spawn import spawn_popen
 from ..tooling.process_output_capture import ProcessOutputCapture
 from ..tooling.sandbox import prune_transient_bwrap_sidecar_mounts
 
@@ -155,7 +156,7 @@ def _run_sandbox_process_once(argv: list[str], options: SandboxProcessOptions) -
                 )
                 if lease.state == "active" and options.timeout > 0 and run_timeout <= 0:
                     return _admission_timeout_result(argv, options)
-                proc = subprocess.Popen(
+                proc = spawn_popen(
                     argv,
                     cwd=options.cwd,
                     stdin=subprocess.DEVNULL,

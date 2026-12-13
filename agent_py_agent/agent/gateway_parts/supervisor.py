@@ -17,6 +17,7 @@ from itertools import islice
 from pathlib import Path
 
 from ..common.nofollow_fs import read_bytes_beneath
+from ..common.process_spawn import SpawnPopen, spawn_popen
 from ..common.runtime_manifest import (
     apply_gateway_allocator_defaults,
     strip_free_threaded_tracemalloc,
@@ -162,7 +163,7 @@ def _observe_supervisor_failure(supervisor, reason: str = "") -> None:
                 fields.update(first_failure_reason=reason, first_failure_at=now)
         child = getattr(supervisor, "_gateway_child", None)
         if (type(child) is SpawnedGateway and child is getattr(supervisor, "_gateway_child_origin", None)
-                and type(child.process) is subprocess.Popen and child.parent_pid == os.getpid()):
+                and type(child.process) in _REAL_POPEN_TYPES and child.parent_pid == os.getpid()):
             code = child.process.poll()
             if type(code) is int:
                 fields.update(last_exit_code=code, last_exit_pid=child.process.pid,
@@ -426,7 +427,7 @@ def _spawn_gateway_process(supervisor, cmd: list[str], creationflags: int, start
     # S0-4：free-threaded 子进程不继承分配追踪（GIL 关闭时多线程分配会死锁）。
     environment = strip_free_threaded_tracemalloc(environment)
     with supervisor._paths.log.open("ab") as log_file:
-        return subprocess.Popen(
+        return spawn_popen(
             cmd, cwd=str(Path(supervisor.config_path).resolve().parent.parent),
             env=environment, stdin=subprocess.DEVNULL, stdout=log_file, stderr=subprocess.STDOUT,
             creationflags=creationflags, start_new_session=start_new_session,
@@ -625,10 +626,13 @@ class SpawnedGateway:
     parent_pid: int
 
 
+_REAL_POPEN_TYPES = (SpawnPopen.__base__, SpawnPopen)
+
+
 # 保留原 Popen 和出生身份。启动超时后仍由创建它的监护者回收。
 # 函数用途: 保存本监护者创建的直接子进程，避免依赖subprocess全局隐式清理。
 def retain_spawned_gateway(supervisor, process):
-    if type(process) is not subprocess.Popen:
+    if type(process) not in _REAL_POPEN_TYPES:
         return
     child = SpawnedGateway(process, {}, os.getpid())
     supervisor._gateway_child = supervisor._gateway_child_origin = child
@@ -640,7 +644,7 @@ def retain_spawned_gateway(supervisor, process):
 # LLM: ready还须原Popen启动前已捕获birth与Gateway原PID记录一致；未知不补出生或把原Popen.pid直接当ready。
 # 函数用途: 在健康回执返回前再次绑定准确原child。
 def require_ready_child(supervisor, process, identity):
-    if type(process) is not subprocess.Popen:
+    if type(process) not in _REAL_POPEN_TYPES:
         return
     child = getattr(supervisor, '_gateway_child', None)
     if (child is not getattr(supervisor, '_gateway_child_origin', None) or type(child) is not SpawnedGateway
@@ -655,7 +659,7 @@ def wait_spawned_gateway_exit(supervisor, pid, identity, timeout):
     if child is None:
         return None
     if (child is not getattr(supervisor, '_gateway_child_origin', None) or type(child) is not SpawnedGateway
-            or type(child.process) is not subprocess.Popen or child.parent_pid != os.getpid()
+            or type(child.process) not in _REAL_POPEN_TYPES or child.parent_pid != os.getpid()
             or child.process.pid != pid or child.identity != identity):
         return None
     deadline = time.monotonic() + max(0.0, timeout)

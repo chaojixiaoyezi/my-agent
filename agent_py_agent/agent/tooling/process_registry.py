@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from weakref import WeakSet, WeakValueDictionary
 
 from ..common.cancellation import current_cancellation_token, raise_if_cancelled
+from ..common.process_spawn import spawn_run
 from ..common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
 from ..common.subprocess_supervision import pidfd_signal_verified, pidfd_supported
 from .process_scope import ProcessAccessScope
@@ -1142,7 +1143,7 @@ def _terminate_windows_tree(
     pid: int, proc: subprocess.Popen | None, *, deadline: float | None = None
 ) -> ProcessTerminationReceipt:
     try:
-        result = subprocess.run(
+        result = spawn_run(
             ["taskkill", "/PID", str(pid), "/T", "/F"],
             capture_output=True,
             text=True,
@@ -1272,7 +1273,7 @@ def _darwin_zombie_root_info(pid: int) -> tuple[int, str] | None:
             member, allow_exiting=True))
         return (group, token) if token else None
     try:
-        result = subprocess.run(
+        result = spawn_run(
             ["ps", "-p", str(pid), "-o", "pid=,pgid=,stat=,lstart="],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1, check=False,
             env={**os.environ, "LC_ALL": "C"},
@@ -1533,7 +1534,7 @@ def _ps_relation_map(relation: str) -> tuple[dict[int, int], bool]:
 # 函数用途: 保留原ps父/组表命令和各自空表完整性合同，集中解析一次观察。
 def _read_ps_relation_map(relation: str) -> tuple[dict[int, int], bool]:
     try:
-        completed = subprocess.run(
+        completed = spawn_run(
             ["ps", "-axo", f"pid=,{relation}="], stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=1, check=False,
             env={**os.environ, "LC_ALL": "C"},
@@ -1692,7 +1693,7 @@ def _process_is_zombie(pid: int) -> bool:
     if sys.platform == "darwin":
         return _darwin_zombie_kernel_identity(pid) is not None
     try:
-        result = subprocess.run(
+        result = spawn_run(
             ["ps", "-o", "stat=", "-p", str(pid)],
             stdin=subprocess.DEVNULL,
             capture_output=True, text=True, timeout=1, check=False,
@@ -1995,7 +1996,7 @@ def _read_host_birth_token(pid: int, *, kernel_birth: str | None = None) -> str:
     else:
         argv = ["ps", "-o", "lstart=", "-p", str(int(pid))]
     try:
-        completed = subprocess.run(
+        completed = spawn_run(
             argv,
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -2082,8 +2083,8 @@ def _legacy_locale_birth_matches(pid: int, expected: str, current: str) -> bool:
                 break
         flight.wait()
     try:
-        observed = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], stdin=subprocess.DEVNULL,
-                                  capture_output=True, text=True, timeout=2, check=False)
+        observed = spawn_run(["ps", "-p", str(pid), "-o", "lstart="], stdin=subprocess.DEVNULL,
+                             capture_output=True, text=True, timeout=2, check=False)
         if observed.returncode or not observed.stdout.strip():
             raise OSError("native process birth observation unavailable")
         if observed.stdout.split() != expected[5:].split():

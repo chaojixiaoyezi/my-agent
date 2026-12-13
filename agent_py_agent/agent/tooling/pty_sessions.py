@@ -32,7 +32,8 @@ from ..capability.agents_source_processes import (
 )
 from ..common.cancellation import ToolCancelled, cancellation_requested, raise_if_cancelled
 from ..common.fd_wait import fd_ready
-from ..common.process_spawn import SpawnPopen
+from ..common.process_spawn import SpawnPopen as SpawnPopen
+from ..common.process_spawn import spawn_popen
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..contracts.gates.command_policy import evaluate_command_policy
 from ..io.process_pipe_pump import watch_native_reads
@@ -581,10 +582,7 @@ class PtySessionRegistry:
                         if launch.cancelled:
                             raise ToolCancelled("PTY 启动已被取消")
                     raise_if_cancelled()
-                    popen = subprocess.Popen
-                    if os.name == "posix" and popen is SpawnPopen.__base__:
-                        popen = SpawnPopen
-                    process = popen(
+                    process = spawn_popen(
                         exec_arg, shell=use_shell, cwd=str(target),
                         stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
                         start_new_session=True, close_fds=True, env=env,

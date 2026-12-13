@@ -27,6 +27,7 @@ from ..common.nofollow_fs import (
     open_private_lock_beneath_tightened,
     split_existing_anchor,
 )
+from ..common.process_spawn import spawn_run
 
 try:
     import fcntl
@@ -96,7 +97,7 @@ def _query_legacy_start_time(pid: int) -> str | None:
         birth = _read_darwin_starttime(pid)
         return (darwin_lstart(birth.replace(".", ":"), localized=True) or None) if birth else None
     try:
-        completed = subprocess.run(
+        completed = spawn_run(
             ["ps", "-o", "lstart=", "-p", str(int(pid))],
             capture_output=True, text=True, timeout=5,
         )

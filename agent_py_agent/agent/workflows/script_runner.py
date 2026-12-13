@@ -61,6 +61,7 @@ from ..common.nofollow_fs import (
     read_text_beneath,
     write_text_atomic_beneath,
 )
+from ..common.process_spawn import spawn_popen, spawn_run
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
     global_subprocess_admission,
@@ -799,9 +800,9 @@ def _outer_seatbelt_active():
     if sys.platform != 'darwin':
         return False
     try:
-        res = subprocess.run([shutil.which('sandbox-exec') or '/usr/bin/sandbox-exec', '-p',
-                              '(version 1)(allow default)(deny file-write* (literal "/dev/null"))', '/usr/bin/true'],
-                             capture_output=True, timeout=5, check=False)
+        res = spawn_run([shutil.which('sandbox-exec') or '/usr/bin/sandbox-exec', '-p',
+                         '(version 1)(allow default)(deny file-write* (literal "/dev/null"))', '/usr/bin/true'],
+                        capture_output=True, timeout=5, check=False)
         return res.returncode == 71 and b'sandbox_apply: Operation not permitted' in (res.stderr or b'')
     except (OSError, subprocess.SubprocessError):
         return False
@@ -1228,7 +1229,7 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                     if prelaunch_check is not None:
                         prelaunch_check()
                     launching = time.monotonic()
-                    process = subprocess.Popen(
+                    process = spawn_popen(
                         spawn_cmd,
                         cwd=folder,
                         env=environment,
@@ -1597,7 +1598,7 @@ body=json.dumps(list(dict.fromkeys(paths)))
 if len(body)>65536: raise RuntimeError('SDK_NATIVE_PATH_BUDGET_EXCEEDED')
 print(body)
 '''
-    result = subprocess.run([executable, '-I', '-B', '-S', '-c', probe, str(Path(__file__).resolve().parents[3])],
+    result = spawn_run([executable, '-I', '-B', '-S', '-c', probe, str(Path(__file__).resolve().parents[3])],
         env={'PATH': os.defpath}, capture_output=True, timeout=10, check=False)
     if result.returncode or len(result.stdout) > 65536:
         summary = redact_sensitive_output_text(result.stderr.decode('utf-8', errors='replace'))[-512:]
@@ -1609,7 +1610,7 @@ print(body)
                                           or not Path(value).is_file() for value in values):
         raise SandboxUnavailableError('SANDBOX_UNAVAILABLE: SDK_NATIVE_DEPENDENCIES_INVALID')
     # dyld返回规范镜像名，而load command可使用opt等软链接别名；仅补解析到已加载叶的原拼写，避免扩父目录。
-    links = subprocess.run(['/usr/bin/otool', '-L', *values], env={'PATH': os.defpath},
+    links = spawn_run(['/usr/bin/otool', '-L', *values], env={'PATH': os.defpath},
         capture_output=True, timeout=10, check=False)
     if links.returncode or len(links.stdout) > 262144:
         raise SandboxUnavailableError('SANDBOX_UNAVAILABLE: SDK_NATIVE_LINKS_UNAVAILABLE '

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from ..common.cancellation import raise_if_cancelled
 from ..common.json_io import write_private_json_file_atomic_unlocked
-from ..common.process_spawn import SpawnPopen
+from ..common.process_spawn import spawn_popen
 from ..common.subprocess_supervision import (
     SubprocessBirthIdentity,
     new_spawn_nonce,
@@ -263,10 +263,7 @@ def start_background_process(
             current = transaction.load(session_id)
             if current is None or current["stop_requested"] or current["status"] != "starting":
                 raise RuntimeError("managed background reservation revoked")
-            popen = subprocess.Popen
-            if os.name == "posix" and popen is SpawnPopen.__base__:
-                popen = SpawnPopen
-            process = popen(
+            process = spawn_popen(
                 [
                     sys.executable,
                     "-u",

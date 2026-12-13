@@ -6,7 +6,6 @@ import logging
 import os
 import re
 import stat
-import subprocess
 import threading
 import time
 import uuid
@@ -30,6 +29,7 @@ from ..common.nofollow_fs import (
     write_bytes_atomic_beneath,
     write_text_atomic_beneath,
 )
+from ..common.process_spawn import spawn_run
 from ..tooling.input_schema import clone_json_value
 from . import (
     _FATAL_ASSET_READ_ERRORS,
@@ -1043,7 +1043,7 @@ def _validate_code(code, options):
     if re.fullmatch(r'python(?:\d+(?:\.\d+)*)?', interpreter):
         compile(code, options['entrypoint'], 'exec', dont_inherit=True)
     elif interpreter in {'sh', 'bash'}:
-        checked = subprocess.run(['/bin/' + interpreter, '-n'], input=code, text=True, capture_output=True, timeout=5)
+        checked = spawn_run(['/bin/' + interpreter, '-n'], input=code, text=True, capture_output=True, timeout=5)
         if checked.returncode:
             raise ValueError('脚本Shell语法无效')
     else:

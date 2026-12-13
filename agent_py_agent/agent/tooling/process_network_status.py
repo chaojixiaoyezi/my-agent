@@ -15,6 +15,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from ..common.process_spawn import spawn_run
+
 NETWORK_STATUS_SCHEMA = "managed_process_network_status.v1"
 _LISTEN_STATE = "0A"
 # 查防火墙状态超时 1.5 秒：网络状态回执不能因防火墙查询拖太久。
@@ -279,7 +281,7 @@ def _firewall_command(
     binary: str, arguments: tuple[str, ...],
 ) -> subprocess.CompletedProcess[str] | None:
     try:
-        return subprocess.run(
+        return spawn_run(
             [binary, *arguments],
             capture_output=True,
             text=True,

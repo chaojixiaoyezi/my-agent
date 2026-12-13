@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 
 from ..common.cancellation import cancellation_requested
 from ..common.json_io import append_private_text
-from ..common.process_spawn import SpawnPopen
+from ..common.process_spawn import spawn_popen
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
     global_subprocess_admission,
@@ -161,10 +161,7 @@ def _run_subprocess_with_budget(
             try:
                 if lease.state == "active" and timeout_seconds > 0 and deadline <= time.monotonic():
                     raise SubprocessAdmissionTimeout("Subprocess admission deadline exhausted before launch")
-                popen = subprocess.Popen
-                if os.name == "posix" and popen is SpawnPopen.__base__:
-                    popen = SpawnPopen
-                process = popen(
+                process = spawn_popen(
                     decision.argv,
                     cwd=decision.cwd,
                     stdin=subprocess.DEVNULL,

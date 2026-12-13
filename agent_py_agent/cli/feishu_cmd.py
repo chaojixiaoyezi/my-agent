@@ -25,6 +25,7 @@ from agent_py_agent.agent.adapter.feishu_app_registration import (
     FeishuRegistrationError,
     register_feishu_app_by_scan,
 )
+from agent_py_agent.agent.common.process_spawn import spawn_run
 from agent_py_agent.agent.settings.config import load_config
 from agent_py_agent.agent.settings.config_io import validate_config_scalar_text
 from agent_py_agent.agent.settings.parameter_changes import (
@@ -99,7 +100,7 @@ def _restart_services() -> bool:
     ok = True
     for svc in ("my-agent-gateway.service", "my-agent-feishu.service"):
         try:
-            subprocess.run(["systemctl", "restart", svc], check=True, timeout=60)
+            spawn_run(["systemctl", "restart", svc], check=True, timeout=60)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as exc:
             print(f"⚠️ 重启 {svc} 失败:{exc}")
             ok = False

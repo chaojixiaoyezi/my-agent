@@ -8,6 +8,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from ...agent.common.process_spawn import spawn_run
+
 
 # LLM: 平台命令参数固定且无 shell；读取有超时，失败清理临时文件，不回显剪贴板内容。
 # 函数用途: 将显式选择粘贴的系统 PNG 图片写入私有临时文件，调用方负责导入后删除。
@@ -20,15 +22,15 @@ def clipboard_image() -> Path | None:
                       'set targetFile to open for access POSIX file (item 1 of argv) with write permission\n'
                       'try\nset eof targetFile to 0\nwrite imageData to targetFile\n'
                       'close access targetFile\non error\nclose access targetFile\nend try\nend run')
-            subprocess.run(["osascript", "-e", script, str(path)], check=True, timeout=5,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            spawn_run(["osascript", "-e", script, str(path)], check=True, timeout=5,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         else:
             command = (["wl-paste", "--no-newline", "--type", "image/png"] if shutil.which("wl-paste")
                        else ["xclip", "-selection", "clipboard", "-t", "image/png", "-o"] if shutil.which("xclip") else [])
             if not command:
                 return None
             with path.open("wb") as target:
-                subprocess.run(command, stdout=target, stderr=subprocess.DEVNULL, check=True, timeout=5)
+                spawn_run(command, stdout=target, stderr=subprocess.DEVNULL, check=True, timeout=5)
         with path.open("rb") as reader:
             if reader.read(8) == b"\x89PNG\r\n\x1a\n":
                 return path

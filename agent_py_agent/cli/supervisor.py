@@ -22,6 +22,7 @@ from pathlib import Path
 
 from ..agent.common.json_io import write_private_text_file_atomic
 from ..agent.common.nofollow_fs import ensure_private_dir
+from ..agent.common.process_spawn import spawn_popen, spawn_run
 from ..agent.common.runtime_manifest import (
     apply_gateway_allocator_defaults,
     refuse_free_threaded_tracemalloc,
@@ -107,7 +108,7 @@ def _run_user_systemctl(actions: list[list[str]]) -> tuple[bool, list[str]]:
     errors = []
     for action in actions:
         try:
-            result = subprocess.run([executable, "--user", *action], capture_output=True, text=True, timeout=15)
+            result = spawn_run([executable, "--user", *action], capture_output=True, text=True, timeout=15)
             if result.returncode:
                 errors.append(f"{' '.join(action)}: {result.stderr or result.stdout or result.returncode}")
         except (OSError, subprocess.TimeoutExpired) as error:
@@ -122,7 +123,7 @@ def _user_systemctl_output(action: list[str]) -> str:
     if not executable:
         return ""
     try:
-        result = subprocess.run([executable, "--user", *action], capture_output=True, text=True, timeout=15)
+        result = spawn_run([executable, "--user", *action], capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return (result.stdout or "").strip()
@@ -259,7 +260,7 @@ def _spawn_daemon(cmd: list[str], log_path: Path) -> subprocess.Popen:
     environment = strip_free_threaded_tracemalloc({**os.environ, "MY_AGENT_DAEMON_LOG_PATH": str(log_path)})
     apply_gateway_allocator_defaults(environment)
     with log_path.open("ab") as log_file:
-        return subprocess.Popen(
+        return spawn_popen(
             cmd, cwd=ROOT.parent, stdin=subprocess.DEVNULL,
             env=environment,
             stdout=log_file, stderr=subprocess.STDOUT,

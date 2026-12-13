@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from ..agent.common.process_spawn import spawn_run
 from ..agent.gateway_parts.daemon_control import GATEWAY_SERVICE_RESTART_EXIT_CODE
 from .bootstrap import default_config_path
 
@@ -62,7 +63,7 @@ def supports_systemd_services() -> bool:
     if shutil.which("systemctl") is None:
         return False
     try:
-        result = subprocess.run(
+        result = spawn_run(
             ["systemctl", "list-timers", "--no-pager"],
             capture_output=True,
             text=True,
@@ -268,7 +269,7 @@ def _run_systemctl(
     args: list[str], system: bool = False, check: bool = True, timeout: int = 30
 ) -> subprocess.CompletedProcess:
     cmd = _systemctl_cmd(system) + args
-    return subprocess.run(cmd, check=check, capture_output=True, text=True, timeout=timeout)
+    return spawn_run(cmd, check=check, capture_output=True, text=True, timeout=timeout)
 
 
 def _service_scope_label(system: bool) -> str:
@@ -373,7 +374,7 @@ def install_launchd(force: bool = False, *, config_path: str | Path | None = Non
     _write_service_definition(plist_path, text, config_path=selected, home=home)
 
     try:
-        subprocess.run(
+        spawn_run(
             ["launchctl", "bootstrap", _launchd_domain(), str(plist_path)],
             check=True,
             capture_output=True,
@@ -402,7 +403,7 @@ def uninstall_launchd() -> bool:
     label = _get_launchd_label()
 
     try:
-        subprocess.run(
+        spawn_run(
             ["launchctl", "bootout", f"{_launchd_domain()}/{label}"],
             check=False,
             capture_output=True,

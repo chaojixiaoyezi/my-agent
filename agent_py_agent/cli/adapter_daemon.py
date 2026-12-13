@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..agent.common.json_io import JsonObjectReadReport, read_json_object_report
+from ..agent.common.process_spawn import spawn_popen
 from ..agent.gateway_parts.daemon_control import (
     get_running_pid,
     remove_pid_file_if_owned,
@@ -65,7 +66,7 @@ def _start_adapter_daemon_process(agent, gpaths, options: AdapterOptions) -> sub
     ]
     creationflags, start_new_session = _daemon_subprocess_flags()
     with gpaths.log.open("ab") as log_file:
-        return subprocess.Popen(
+        return spawn_popen(
             cmd,
             cwd=str(agent.root),
             env={**os.environ, "MY_AGENT_DAEMON_LOG_PATH": str(gpaths.log)},
