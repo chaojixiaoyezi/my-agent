@@ -484,7 +484,6 @@ def dispatch_execution_exited(service, run):
     """不能用主车道退出、清理请求成功或最新主行替代整树事实；截断和读取失败保留占位。"""
     import logging
 
-    from ..io.readonly_sqlite import ProjectionReadUnavailableError
     from ..subagents.cancellation import admin_stop_settlement_facts
 
     agent = getattr(getattr(service, "round_supervision", None), "agent", None)
@@ -499,12 +498,6 @@ def dispatch_execution_exited(service, run):
         if round_process_facts(agent, run, children)[0]:
             return False
         runtime = RuntimeRepository(agent.subagents.runtime_db.db_path, read_only=True, existing_only=True)
-        try:
-            return _attempts_exited(runtime, run["run_id"])
-        except ProjectionReadUnavailableError as exc:
-            if exc.reason not in {"projection_read_deadline", "projection_generation_changed"}:
-                raise
-        # 与 RoundSupervision 同一短读策略：重新取一次完整同代快照，仍读不到则留给下一拍。
         return _attempts_exited(runtime, run["run_id"])
     except (AttributeError, KeyError, TypeError, OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
         logging.getLogger(__name__).debug(
@@ -516,20 +509,32 @@ def dispatch_execution_exited(service, run):
 
 def _attempts_exited(runtime, task_id):
     """不能只读 current_attempt_id：同一任务历史树内可能仍有未退出的旧代或子代。"""
+    from ..io.readonly_sqlite import ProjectionReadUnavailableError
     from ..runtime_db.operations import ATTEMPT_STATUS_UNKNOWN, attempt_status_is_terminal
 
-    with runtime._runtime_connection(deadline=time.monotonic() + EVIDENCE_DB_WAIT_SECONDS) as conn:
-        rows = _bounded(conn.execute(
-            "SELECT a.status, g.current_attempt_id, a.attempt_id FROM task_runs t "
-            "JOIN agent_runs g USING(task_run_id) LEFT JOIN agent_attempts a USING(agent_run_id) "
-            "WHERE t.task_id=? LIMIT ?", (task_id, EVIDENCE_LIMIT_COUNT + 1)))
+    deadline = time.monotonic() + EVIDENCE_DB_WAIT_SECONDS
+    for retry in (False, True):
+        opened = False
+        try:
+            with runtime._runtime_connection(deadline=deadline) as conn:
+                opened = True
+                rows = _bounded(conn.execute(
+                    "SELECT g.agent_run_id, a.status, g.current_attempt_id, a.attempt_id FROM task_runs t "
+                    "JOIN agent_runs g USING(task_run_id) LEFT JOIN agent_attempts a USING(agent_run_id) "
+                    "WHERE t.task_id=? LIMIT ?", (task_id, EVIDENCE_LIMIT_COUNT + 1)))
+            break
+        except ProjectionReadUnavailableError as exc:
+            # 只在尚未取到连接且原预算有余量时再开一次。只跑一次查询，不跨快照拼接行。
+            if (opened or retry or time.monotonic() >= deadline
+                    or exc.reason not in {"projection_read_deadline", "projection_generation_changed"}):
+                raise
     current = set()
     observed = set()
-    for status, head, attempt in rows:
+    for agent_id, status, head, attempt in rows:
         if head:
-            current.add(head)
+            current.add((agent_id, head))
         if attempt:
-            observed.add(attempt)
+            observed.add((agent_id, attempt))
             if status == ATTEMPT_STATUS_UNKNOWN or not attempt_status_is_terminal(status):
                 return False
     return current <= observed

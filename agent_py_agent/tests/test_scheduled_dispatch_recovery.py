@@ -242,19 +242,40 @@ def test_unverified_projection_is_not_empty_and_next_complete_sweep_can_close(ro
     claim = _cancelled(c, confirmed=True)
     _change(c, pending_effects={"model:turn": "receipt-pending"})
     assert c.service.release(claim, now=1005)
-    original = task_resources._attempts_exited
+    original = task_resources.RuntimeRepository._runtime_connection
     reads = []
 
-    def unavailable(repo, task_id):
-        reads.append(task_id)
-        if len(reads) <= 3:
-            raise ProjectionReadUnavailableError("synthetic change", reason="projection_generation_changed")
-        return original(repo, task_id)
+    def unavailable(repo, *, deadline=None):
+        if repo.read_only and repo.db_path == c.db.db_path:
+            reads.append(deadline)
+            if len(reads) <= 3:
+                raise ProjectionReadUnavailableError("synthetic change", reason="projection_generation_changed")
+        return original(repo, deadline=deadline)
 
-    monkeypatch.setattr(task_resources, "_attempts_exited", unavailable)
+    monkeypatch.setattr(task_resources.RuntimeRepository, "_runtime_connection", unavailable)
     _sweep(c, "page", 1012)
     assert c.repo.get_active_run(c.key)["status"] == "waiting" and c.repo.history() == ([], [])
-    assert reads == [c.key] * 2
+    assert len(reads) == 2 and reads[0] == reads[1]
     _sweep(c, "page", 1013)
-    assert reads == [c.key] * 4
+    assert len(reads) == 4 and reads[2] == reads[3]
     assert _closed(c, "unknown")["cancel_cleanup_confirmed"] is False
+
+
+def test_elapsed_snapshot_budget_never_starts_a_second_open(round_case, monkeypatch):
+    from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
+
+    c = round_case
+    _cancelled(c, confirmed=False)
+    reads = []
+    clock = [20.0]
+
+    def timeout(*, deadline):
+        reads.append(deadline)
+        clock[0] = deadline
+        raise ProjectionReadUnavailableError("synthetic timeout", reason="projection_read_deadline")
+
+    monkeypatch.setattr(task_resources, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(task_resources, "RuntimeRepository", lambda *_a, **_kw: SimpleNamespace(_runtime_connection=timeout))
+    _sweep(c, "page", 1012)
+    assert reads == [20.0 + task_resources.EVIDENCE_DB_WAIT_SECONDS]
+    assert c.repo.get_active_run(c.key)["status"] == "waiting" and c.repo.history() == ([], [])
