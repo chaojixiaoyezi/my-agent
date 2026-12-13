@@ -1952,15 +1952,19 @@ class _RequestDispatcher:
     #   拿不到摘要或证明读取失败时按有活处理，回到 0.75 秒节奏。
     # 函数用途: 输入对账车道的一步；车道上不必为派发让路，对账片按原条数上限跑完，回执域追平时进入空载退避。
     def _reconcile_lane_step(self) -> float:
+        previous = self.__dict__.pop("_receipt_rotation", None)
         delay, summary = self._run_lane_segment_result(
             _RECONCILE_SITE, self._reconcile_backoff, lambda: self._reconcile_inputs_once(yield_to_dispatch=False),
         )
         if (not delay and isinstance(summary, dict)
-                and not any(summary.get(key) for key in ("checked", "errors", "terminal_unknown_errors",
-                                                         "deferred_busy"))):
+                and not any(summary.get(key) for key in ("errors", "terminal_unknown_errors", "deferred_busy",
+                                                         "pending_ack", "discovery_advanced"))):
             wait = self.__dict__.get("_inbox_recheck_wait")
             if wait is None or wait > 0:
-                if summary.get("yielded"):
+                if summary.get("checked"):
+                    if not summary.get("yielded") and "cached_queued_wrapped" in summary:
+                        return self._queued_rotation_wait(previous, summary["cached_queued_wrapped"], wait)
+                elif summary.get("yielded"):
                     # 只对空拍耗尽时限短退避，不能把让路、忙锁或已领取的工作当作空载证明。
                     if summary.get("deadline_yield"):
                         cap = _EMPTY_DEADLINE_RETRY_CAP_SECONDS
@@ -1968,6 +1972,20 @@ class _RequestDispatcher:
                 elif summary.get("receipt_domain_settled") or self._receipt_domain_settled():
                     return LaneIdle(0.75, wait)
         return max(0.75, delay)
+
+    # 只有跨过第一道页边界后，再完整核过一轮、且所有页都只命中未变化的 queued，才可在边界退避。
+    # 中途仍逐拍轮转，发现、让路、忙、重查或写者换代均从头证明；绝不据此报告回执域已结清。
+    def _queued_rotation_wait(self, previous, wrapped: bool, wait: float | None) -> float:
+        from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+
+        signature = RecoveryPendingIndex(self.paths.root).pending_signature("receipt")
+        if signature is None:
+            return 0.75
+        started = previous is not None and previous[0] == signature and previous[1]
+        self._receipt_rotation = (signature, started or wrapped)
+        if not started:
+            return 0.75
+        return LaneIdle(0.75, wait) if wrapped else LaneContinue(0.75)
 
     # LLM: 只读证明，失败（含投影忙、库缺失）一律按未追平处理；回执目录不存在时域为空。
     # 函数用途: 判断输入回执域此刻是否无待核、无未发现的目录变化。
@@ -2290,27 +2308,11 @@ class _RequestDispatcher:
         idle.reset()
         return 0.0
 
-    # LLM: S4-5f / R5-D：签名 = 恢复投影库身份（主库 no-follow lstat 的 dev/ino）+ 本进程终态类别写代次令牌（写前登记、
-    #   发现、确认、唤醒、隔离、删除的写事务退出即换新，与库内进展计数同一批事件），不开库、不登记、不改游标；库缺失或
-    #   不是普通文件返回 None（调用方按有活处理）。只决定退避节拍，不跳过任何读口核验；其它进程的终态写入会改终态目录戳，
-    #   由调用方的目录比较兜住。
-    # 函数用途: 取终态恢复投影的进展签名，供终态投影段判断满页的一拍是否毫无持久进展。
+    # 函数用途: 复用维护快照与写代次判断待核进展，游标轮转不计；签名缺失仍按有活处理。
     def _projection_progress_signature(self) -> tuple | None:
-        import stat
+        from ..agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 
-        from ..agent.gateway_parts.recovery_pending_index import (
-            RecoveryPendingIndex,
-            projection_write_token,
-        )
-
-        try:
-            info = RecoveryPendingIndex(self.paths.root).path.lstat()
-        except OSError:
-            return None
-        if not stat.S_ISREG(info.st_mode):
-            return None
-        identity = (info.st_dev, info.st_ino)
-        return identity, projection_write_token((*identity, "terminal"))
+        return RecoveryPendingIndex(self.paths.root).pending_signature("terminal")
 
     # LLM: T4-18：投影车道被 hub 终态提示提前唤醒时由车道调用；只复位终态投影段自己的空载档位，下一拍按平常节拍复查
     #   目录（粗粒度 mtime 的文件系统上目录戳可能没变，档位不能靠戳复位）。不做 IO。
