@@ -27,6 +27,7 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.subagents import cancellation
 from agent_py_agent.agent.tooling.process_registry import capture_process_birth_token
 from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
+from agent_py_agent.tests._scheduler_delivery import RecordingDelivery as _Delivery
 from agent_py_agent.tests.test_schedule_control import _job
 from agent_py_agent.tests.test_scheduler_cancelled_subagent_cleanup_convergence import (
     _child,
@@ -45,17 +46,6 @@ CANCEL_UNCONFIRMED = "SCHEDULER_CANCEL_CLEANUP_UNCONFIRMED"
 def _fresh_stop_log_state(monkeypatch):
     monkeypatch.setattr(cancellation, "_stop_failure_signatures", OrderedDict())
     monkeypatch.setattr(cancellation, "_stop_failure_escalations", OrderedDict(), raising=False)
-
-
-class _Delivery:
-    """记录主动提醒；TUI 会话没有推送渠道（not_applicable → 写进来源会话），飞书按渠道送达。"""
-
-    def __init__(self, status):
-        self.status, self.sent = status, []
-
-    def deliver(self, context, envelope):
-        self.sent.append(envelope.content)
-        return SimpleNamespace(delivery_status=self.status)
 
 
 def _case(tmp_path, owner):

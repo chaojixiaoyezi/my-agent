@@ -10,6 +10,7 @@ from agent_py_agent.agent.agent_core.runner.timeout_policy import get_task_timeo
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.conversation.background_delivery import flush_attention
+from agent_py_agent.agent.conversation.channels import DeliveryContext, ReplyEnvelope
 from agent_py_agent.agent.conversation.host_actor import actor_from_scope
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.runtime_db.operations import RuntimeConflictError
@@ -24,6 +25,7 @@ from agent_py_agent.agent.scheduler.schedule import compute_next_run
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.subagents.runner_start import reserve_runner_start
+from agent_py_agent.tests._scheduler_delivery import RecordingDelivery
 
 OWNERS = ('local/main', 'feishu/user')
 
@@ -52,14 +54,21 @@ def _case(tmp_path, owner):
     assert result.ok, result
     repo = agent.scheduler_repository
     job, = repo.list_jobs()[0]
-    sent = []
-
-    def deliver(context, envelope):
-        sent.append(envelope.content)
-        return SimpleNamespace(delivery_status='not_applicable' if local else 'sent')
-
-    agent.delivery_service = SimpleNamespace(deliver=deliver, sent=sent)
+    agent.delivery_service = RecordingDelivery('not_applicable' if local else 'sent')
     return agent, repo, job
+
+
+@pytest.mark.parametrize('channel, status', [('tui', 'not_applicable'), ('feishu', 'sent')])
+def test_notice_recorder_separates_channel_capabilities_from_receipt(channel, status):
+    delivery = RecordingDelivery(status)
+    assert delivery.supports_proactive('feishu') is True
+    assert delivery.supports_proactive('tui') is False
+    assert delivery.supports_proactive('unregistered') is False
+    assert delivery.supports_transcript(channel) is (channel == 'tui')
+    assert not delivery.sent
+    receipt = delivery.deliver(DeliveryContext(channel, 'synthetic'), ReplyEnvelope(content='合成提醒'))
+    assert receipt.delivery_status == status
+    assert delivery.sent == ['合成提醒']
 
 
 def _job_runs(repo, job_id):
