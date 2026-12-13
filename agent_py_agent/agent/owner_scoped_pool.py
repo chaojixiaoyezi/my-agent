@@ -21,6 +21,7 @@ from collections import OrderedDict
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -99,9 +100,9 @@ def _pool_make_room_locked(pool, *, hard: bool, extra: int = 1, exclude: tuple |
         table.pop(key)
         if table is pool._hard_agents:
             pool._idle_scan.pop(key, None)
-            pool._background_roster.discard(key, agent)
+            pool._forget_key(key, agent, hard=True)
         else:
-            pool._forget_soft_key(key, agent)
+            pool._forget_key(key, agent, hard=False)
         pool._last_used.pop(key, None)
         ready.extend(pool._retire_agent_locked(agent))
     return True, ready
@@ -149,10 +150,10 @@ def _pool_reload_owner_locked(pool, key: tuple, *, hard: bool) -> list[Any]:
             ready.extend(evicted)
         if replace:
             if pool._hard_agents.pop(key, None) is not None:
-                pool._background_roster.discard(key, existing)
+                pool._forget_key(key, existing, hard=True)
             pool._idle_scan.pop(key, None)
             if pool._soft_agents.pop(key, None) is not None:
-                pool._forget_soft_key(key, existing)
+                pool._forget_key(key, existing, hard=False)
             pool._last_used.pop(key, None)
             ready.extend(pool._retire_agent_locked(existing))
     return ready
@@ -305,70 +306,30 @@ def _restore_cached_owner_home(pool, owner: Any, agent: Any) -> None:
     agent.conversation_store.storage.ensure_dirs()
 
 
-class BackgroundOwnerRotation:
-    """与源表同锁更新；新登记优先，保留独立轮转位置，不触碰容量 LRU。"""
+class SchedulerExits:
+    """在原池锁内跟踪主拍已接管的精确实例。只有订阅过的键才产生一次退场通知。
+
+    不持有实例。watch 只含当前成员，gone 只含上次主拍以来卸载的已订阅成员；
+    发布订阅只在主拍消费通知后进行，两个集合分别以宿主容量为界。
+    """
 
     def __init__(self):
-        self.current = OrderedDict()
-        self.pending = OrderedDict()
+        self.watch = {}
+        self.gone = {}
 
-    def record(self, key, value, *, changed=True):
-        if changed or key not in self.current:
-            self.pending[key] = None
-        self.current[key] = value
+    def subscribe(self, key, agent):
+        identity = id(agent)
+        self.watch[key] = identity
+        self.gone.pop(identity, None)
 
-    def remove(self, key):
-        self.current.pop(key, None)
-        self.pending.pop(key, None)
+    def detach(self, key):
+        identity = self.watch.pop(key, None)
+        if identity is not None:
+            self.gone[identity] = key
 
-    def page(self, limit, *, audit=True):
-        # 两个有序表均为原表子集；持续新增时仍给原有记录至少一个复核位置。
-        page = {}
-        for _ in range(min(len(self.pending), max(1, limit - int(audit)))):
-            key, _ = self.pending.popitem(last=False)
-            page[key] = (self.current[key], True)
-            self.current.move_to_end(key)
-        if not audit:
-            return tuple(page.values())
-        for _ in range(min(len(self.current) - len(page), limit - len(page))):
-            key = next(iter(self.current))
-            page[key] = (self.current[key], key in self.pending)
-            self.pending.pop(key, None)
-            self.current.move_to_end(key)
-        return tuple(page.values())
-
-
-class BackgroundPoolRoster:
-    """硬实例按对象身份去重，卸载通知只保存编号；丢失通知可在规划前按当前成员复核。"""
-
-    def __init__(self, capacity):
-        self.capacity = capacity
-        self.rotation = BackgroundOwnerRotation()
-        self.gone = OrderedDict()
-        self.keys = {}
-
-    def add(self, key, agent):
-        ident = id(agent)
-        self.keys.setdefault(ident, set()).add(key)
-        self.gone.pop(ident, None)
-        self.rotation.record(ident, agent)
-
-    def discard(self, key, agent):
-        ident = id(agent)
-        keys = self.keys.get(ident)
-        if not keys:
-            return
-        keys.discard(key)
-        if not keys:
-            del self.keys[ident]
-            self.rotation.remove(ident)
-            self.gone[ident] = None
-            if len(self.gone) > self.capacity:
-                self.gone.popitem(last=False)
-
-    def page(self, limit, *, audit):
-        removed = tuple(self.gone.popitem(last=False)[0] for _ in range(min(limit, len(self.gone))))
-        return self.rotation.page(limit, audit=audit), removed, self.capacity
+    def take(self):
+        gone, self.gone = self.gone, {}
+        return gone
 
 
 # LLM: 同owner合流及缓存寿命不变；已登记本地账号冷读闸门。
@@ -411,7 +372,9 @@ class OwnerScopedAgentPool:
             channel_runtime_health_provider=channel_runtime_health_provider,
         )
         self._hard_agents: OrderedDict[tuple, Any] = OrderedDict()
-        self._background_roster = BackgroundPoolRoster(self._max_agents)
+        self._scheduler_exits = SchedulerExits()
+        # 反查只索引本池现有键；硬、软键总数受同一个池容量限制。
+        self._hard_keys: dict[int, set] = {}
         self._soft_keys: dict[int, set] = {}
         # 扫描独立轮转，读取空闲候选不改变容量逐出的 LRU。
         self._idle_scan: OrderedDict[tuple, None] = OrderedDict()
@@ -521,7 +484,7 @@ class OwnerScopedAgentPool:
         reopen, closing = False, None
         with self._mcp_lifecycle_lock:
             with self._lock:
-                in_pool = identity in self._background_roster.keys or identity in self._soft_keys
+                in_pool = identity in self._hard_keys or identity in self._soft_keys
                 fits, ready = (True, []) if in_pool or identity in self._retired_agents else _pool_make_room_locked(self, hard=True)
                 if fits:
                     self._pins[identity] = self._pins.get(identity, 0) + 1
@@ -560,7 +523,7 @@ class OwnerScopedAgentPool:
                 if identity in self._retired_agents:
                     ready = self._retire_agent_locked(agent)
             if touch:
-                for keys in (self._background_roster.keys, self._soft_keys):
+                for keys in (self._hard_keys, self._soft_keys):
                     for key in keys.get(identity, ()):
                         self._last_used[key] = time.monotonic()
         self._close_retired_agents(ready)
@@ -617,7 +580,7 @@ class OwnerScopedAgentPool:
     # 函数用途: 区分仍在池、等待最后租用释放和可以立即清理的实例，不在锁内关闭资源。
     def _retire_agent_locked(self, agent: Any) -> list[Any]:
         identity = id(agent)
-        if identity in self._background_roster.keys or identity in self._soft_keys:
+        if identity in self._hard_keys or identity in self._soft_keys:
             return []
         if self._pins.get(identity, 0) > 0:
             self._retired_agents[identity] = agent
@@ -680,7 +643,7 @@ class OwnerScopedAgentPool:
                     or self._last_used.get(key, 0.0) != touched_at):
                 return None
             self._hard_agents.pop(key)
-            self._background_roster.discard(key, agent)
+            self._forget_key(key, agent, hard=True)
             self._idle_scan.pop(key, None)
             self._last_used.pop(key, None)
             return agent
@@ -736,9 +699,9 @@ class OwnerScopedAgentPool:
                     return None
                 if hard:
                     secondary.pop(key)
-                    self._forget_soft_key(key, existing)
+                    self._forget_key(key, existing, hard=False)
                     primary[key] = existing
-                    self._background_roster.add(key, existing)
+                    self._hard_keys.setdefault(id(existing), set()).add(key)
                     self._idle_scan[key] = None
                 else:
                     primary = secondary
@@ -781,7 +744,7 @@ class OwnerScopedAgentPool:
                     target[key] = agent
                     if hard:
                         self._idle_scan[key] = None
-                        self._background_roster.add(key, agent)
+                        self._hard_keys.setdefault(id(agent), set()).add(key)
                     else:
                         self._soft_keys.setdefault(id(agent), set()).add(key)
                     target.move_to_end(key)
@@ -836,25 +799,24 @@ class OwnerScopedAgentPool:
     def pinned_count(self) -> int:
         return self.gauges()["pinned_count"]
 
-    def _forget_soft_key(self, key, agent):
-        keys = self._soft_keys[id(agent)]
-        keys.discard(key)
+    def _forget_key(self, key, agent, *, hard):
+        if hard:
+            self._scheduler_exits.detach(key)
+        index = self._hard_keys if hard else self._soft_keys
+        keys = index[id(agent)]
+        keys.remove(key)
         if not keys:
-            del self._soft_keys[id(agent)]
-
-    def background_page(self, limit, *, audit):
-        with self._lock:
-            return self._background_roster.page(limit, audit=audit)
+            del index[id(agent)]
 
     def has_hard_agent(self, agent):
         with self._lock:
-            return self._background_roster.rotation.current.get(id(agent)) is agent
+            return id(agent) in self._hard_keys
 
     @contextmanager
     def pin_background(self, agent):
         # 与原命中租用一样在同一把池锁内验证并计数。后台绝不复活已被逐出的旧代。
         with self._lock:
-            resident = self._background_roster.rotation.current.get(id(agent)) is agent
+            resident = id(agent) in self._hard_keys
             if resident:
                 self._pin_result_locked(agent, pin=True)
         try:
@@ -874,6 +836,23 @@ class OwnerScopedAgentPool:
         并发 get/逐出影响;快照瞬时,遍历期间被逐出的 agent 仍在列表里(无害:多 tick 一次)。"""
         with self._lock:
             return [*self._hard_agents.values(), *self._soft_agents.values()]
+
+    def watch_scheduler(self, key, agent):
+        """只订阅仍驻留的硬实例，换代只由原池锁裁决。"""
+        with self._lock:
+            if self._hard_agents.get(key) is not agent:
+                return False
+            self._scheduler_exits.subscribe(key, agent)
+            return True
+
+    def scheduler_exits(self):
+        with self._lock:
+            return self._scheduler_exits.take()
+
+    def resident_scheduler_agent(self, key):
+        """仅按登记增量查硬实例，和 hard_agents 一样不续租、不升级软实例。"""
+        with self._lock:
+            return self._hard_agents.get(key)
 
     # LLM: Background conversation/watch schedulers must only retain agents backed by
     # hard durable work; soft curator-only instances are admitted separately by worker slots.
@@ -896,7 +875,7 @@ class OwnerScopedAgentPool:
             if matched_key is None:
                 return False
             agent = self._soft_agents.pop(matched_key)
-            self._forget_soft_key(matched_key, agent)
+            self._forget_key(matched_key, agent, hard=False)
             self._last_used.pop(matched_key, None)
             ready = self._retire_agent_locked(agent)
         self._close_retired_agents(ready)
@@ -938,7 +917,6 @@ class ActiveOwnerRegistry:
     def __init__(self, *, max_owners: int = _DEFAULT_MAX_AGENT_COUNT) -> None:
         self._max_owners = _resolved_max_agents(max_owners)
         self._hard: OrderedDict[tuple, Any] = OrderedDict()
-        self._background = BackgroundOwnerRotation()
         self._soft: OrderedDict[tuple, Any] = OrderedDict()
         self._lock = threading.Lock()
         self._recorded_at: dict[tuple, float] = {}
@@ -947,6 +925,12 @@ class ActiveOwnerRegistry:
         # B5B：上一次 record 里离表（被逐出、软满被拒）却留下时刻项的键（每次 record 至多一个）；
         #   下一次 record 开头只删这些，两张时刻表不再每次整表重建。
         self._unlisted: list[tuple] = []
+        # 单一后台主拍消费。新增/待验证/轮转各只含当前硬成员；退场按订阅实例合并。
+        self._scheduler_exits = SchedulerExits()
+        self._arrivals: dict[tuple, Any] = {}
+        self._checks: OrderedDict[tuple, bool] = OrderedDict()  # 真值表示已有硬成员收到新活动
+        self._audit: OrderedDict[tuple, None] = OrderedDict()
+        self._activity_revision = 0
 
     # LLM: 每次真实入站/发现更新单调时刻，退休扫描必须重检，不能抹掉并发新登记。S4-5g：发现补登记作用域内只刷新
     #   登记时刻，不刷新活动时刻；两张时刻表随在表身份一起有界修剪。B5B：修剪只删上一次 record 记下的离表键
@@ -964,23 +948,28 @@ class ActiveOwnerRegistry:
             self._recorded_at[key] = time.monotonic()
             if not _DISCOVERY_RECORD_SCOPE.get():
                 self._activity_at[key] = self._recorded_at[key]
+                self._activity_revision += 1
+                if key in self._hard:
+                    self._checks[key] = True
             if hard:
-                self._background.record(key, owner, changed=not _DISCOVERY_RECORD_SCOPE.get())
                 existing = self._hard.get(key)
                 if existing is not None:
                     self._hard.move_to_end(key)  # LRU touch:最近活跃留到最后
                     return True
                 self._soft.pop(key, None)  # 软 owner 升级为硬
                 self._hard[key] = owner
+                self._arrivals[key] = owner
+                self._checks[key] = False
+                self._audit[key] = None
                 self._hard.move_to_end(key)
                 if len(self._hard) + len(self._soft) <= self._max_owners:
                     return True
                 if self._soft:
                     self._unlisted.append(self._soft.popitem(last=False)[0])  # 逐出最久未活跃的软 owner
                 else:
-                    evicted, _ = self._hard.popitem(last=False)
-                    self._unlisted.append(evicted)
-                    self._background.remove(evicted)
+                    gone, _ = self._hard.popitem(last=False)
+                    self._unlisted.append(gone)
+                    self._forget_scheduler(gone)
                 return True
             existing = self._soft.get(key)
             if existing is not None:
@@ -1007,7 +996,7 @@ class ActiveOwnerRegistry:
             if detach is not None and not detach():
                 return False
             self._hard.pop(key, None)
-            self._background.remove(key)
+            self._forget_scheduler(key)
             self._soft.pop(key, None)
             self._recorded_at.pop(key, None)
             self._activity_at.pop(key, None)
@@ -1015,17 +1004,63 @@ class ActiveOwnerRegistry:
         finally:
             self._lock.release()
 
-    def background_page(self, limit, *, audit):
-        with self._lock:
-            return self._background.page(limit, audit=audit)
+    def _forget_scheduler(self, key):
+        self._arrivals.pop(key, None)
+        self._checks.pop(key, None)
+        self._audit.pop(key, None)
+        self._scheduler_exits.detach(key)
 
-    def resume_background_page(self, keys):
-        # 超时截断已领取页时保留未访问后缀，持续慢的首项不能反复挤掉后续身份。
+    def watch_scheduler(self, key, owner, agent):
         with self._lock:
-            for key in reversed(keys):
+            if self._hard.get(key) is not owner:
+                return False
+            self._scheduler_exits.subscribe(key, agent)
+            return True
+
+    def scheduler_exits(self):
+        with self._lock:
+            return self._scheduler_exits.take()
+
+    def activity_revision(self):
+        with self._lock:
+            return self._activity_revision
+
+    def has_members(self):
+        with self._lock:
+            return bool(self._hard or self._soft)
+
+    def scheduler_owner(self, key):
+        with self._lock:
+            return self._hard.get(key)
+
+    def retry_scheduler_checks(self, keys, *, first=False, activated=()):
+        with self._lock:
+            for key in keys:
                 if key in self._hard:
-                    self._background.pending[key] = None
-                    self._background.pending.move_to_end(key, last=False)
+                    self._checks[key] = key in activated or self._checks.get(key, False)
+                    if first:
+                        self._checks.move_to_end(key, last=False)
+
+    def scheduler_changes(self, limit, *, audit=False, activated=None):
+        """交换本拍硬成员变更；冷构建、活动复核与磁盘安全轮转共用原分片。"""
+        with self._lock:
+            arrivals, self._arrivals = self._arrivals, {}
+            gone = self._scheduler_exits.take()
+            if audit:
+                for _ in range(min(limit, len(self._audit))):
+                    key = next(iter(self._audit))
+                    self._audit.move_to_end(key)
+                    self._checks.setdefault(key, False)
+            # 先给本拍新增留一个复核位置，其余继续 FIFO，安全轮转积压不能挡住新到期。
+            checks = {}
+            for key in islice(arrivals, min(1, limit)):
+                self._checks.move_to_end(key, last=False)
+            for _ in range(min(limit, len(self._checks))):
+                key, active = self._checks.popitem(last=False)
+                if active and activated is not None:
+                    activated.add(key)
+                checks[key] = self._hard[key]
+            return arrivals, gone, checks
 
     def snapshot(self) -> list[Any]:
         """全部在表 owner(硬先软后),按 LRU 活跃序。"""
@@ -1033,12 +1068,12 @@ class ActiveOwnerRegistry:
             return [*self._hard.values(), *self._soft.values()]
 
     def hard_snapshot(self) -> list[Any]:
-        """仅在表硬 owner 快照(供 _sync_owner_schedulers 按类别建池,硬优先)。"""
+        """仅在表硬 owner 快照，供低频策展与孤儿对账读取。"""
         with self._lock:
             return list(self._hard.values())
 
     def soft_snapshot(self) -> list[Any]:
-        """仅在表软 owner 快照(供 _sync_owner_schedulers 按类别建池,软靠后)。"""
+        """仅在表软 owner 快照，供低频策展读取。"""
         with self._lock:
             return list(self._soft.values())
 

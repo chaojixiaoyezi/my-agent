@@ -297,14 +297,8 @@ def _detach_owner_retirement(supervisor, candidates, detached):
         if supervisor._registry.discard_idle(candidate.owner, candidate.observed_at, detach=detach, blocking=False):
             detached.setdefault(candidate.pool, []).append(retired)
             early += candidate.early
-            drop = getattr(supervisor, "_drop_owner_scheduler", None)
-            if drop is None:
-                supervisor._owner_schedulers.pop(id(candidate.agent), None)
-            else:
-                try:
-                    drop(id(candidate.agent))
-                except Exception as exc:
-                    _LOG.warning("GATEWAY_OWNER_PLANNER_CLOSE_FAILED error_type=%s detached=true", type(exc).__name__)
+            # 退场通知由主拍统一收尾，轮转表保留对应调度器直至关闭。
+            supervisor._owner_schedulers.pop(id(candidate.agent), None)
     candidates.clear()
     return early
 

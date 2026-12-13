@@ -80,8 +80,11 @@ class BackgroundLaneRetry:
                 del self._by_owner[owner]
         return row
 
-    def discard_owner(self, owner):
-        with self._lock:
+    def discard_owner(self, owner: str) -> None:
+        self.discard_owners((owner,))
+
+    def _discard_owners_locked(self, owners: Iterable[str]) -> None:
+        for owner in owners:
             for thread in self._by_owner.pop(owner, ()):
                 del self._failures[owner, thread]
 
@@ -250,14 +253,19 @@ class BackgroundLaneRetry:
                 deadline = min(deadline, row.retry_at)
             return deadline
 
-    # LLM: 只丢弃已离开本 supervisor 的 owner 临时投影；不能改原事件和任务。
-    # 函数用途: owner 缓存淘汰时一并回收退避记录。
+    def has_failures(self) -> bool:
+        with self._lock:
+            return bool(self._failures)
+
+    # 摘除只访问退场者的失败车道；主表与反查必须在同一个临界区清空。
+    def discard_owners(self, owners: Iterable[str]) -> None:
+        with self._lock:
+            self._discard_owners_locked(owners)
+
     def retain_owners(self, owners: Iterable[str]) -> None:
         retained = set(owners)
         with self._lock:
-            for owner in self._by_owner.keys() - retained:
-                for thread in self._by_owner.pop(owner):
-                    del self._failures[owner, thread]
+            self._discard_owners_locked(self._by_owner.keys() - retained)
 
 
 # LLM: 调用方持锁；只按异常类型和结构化状态码分类，顺序见 BackgroundLaneRetry.failed。额度用完（3a 2026-09-29 裁定）在这里

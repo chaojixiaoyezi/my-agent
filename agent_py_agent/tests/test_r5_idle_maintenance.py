@@ -92,7 +92,7 @@ def test_tick_does_not_rematerialize_resident_tables(tmp_path, monkeypatch, size
 
 def test_activity_bypasses_rotation_and_forced_reload_forgets_old_scheduler(tmp_path):
     supervisor, owners, agents, planned = _world(tmp_path, 40)
-    last = next(i for i, agent in enumerate(agents) if id(agent) not in list(supervisor._thread_plan_order)[:5])
+    last = next(i for i, agent in enumerate(agents) if id(agent) not in list(supervisor._scheduler_order)[:5])
     supervisor._registry.record(owners[last])
     supervisor._sync_owner_schedulers()
     supervisor._submit_ready_thread_ticks()
@@ -184,7 +184,7 @@ def test_overflow_and_lost_notices_recover_from_current_pool(tmp_path, monkeypat
     for _ in range(3):
         for owner in owners:
             pool.get(owner, force_reload=True)
-    assert len(pool._background_roster.gone) <= 20
+    assert len(pool._scheduler_exits.gone) == 20
     current = set(map(id, pool.hard_agents()))
     assert not current.intersection(map(id, agents))
     now = [100_000_000.0]
@@ -195,7 +195,8 @@ def test_overflow_and_lost_notices_recover_from_current_pool(tmp_path, monkeypat
         supervisor._submit_ready_thread_ticks()
     assert set(supervisor._owner_schedulers) == current
     assert set(planned) == current | {loops._BASE_SCHEDULER_KEY}
-    assert len(supervisor._scheduler_membership) == 20
+    assert len(pool._scheduler_exits.watch) == 20
+    assert set(supervisor._scheduler_order) == current | {loops._BASE_SCHEDULER_KEY}
 
 
 def test_repair_pin_requires_current_generation_and_does_not_touch_idle(tmp_path):
@@ -218,15 +219,15 @@ def test_real_registry_stale_page_cannot_requeue_a_discarded_owner():
     registry = ActiveOwnerRegistry(max_owners=20)
     for i in range(40):
         registry.record(OwnerIdentity.provider_user("feishu", f"owner-{i}"))
-    first = registry.background_page(16, audit=True)
-    assert len(first) == 16
-    assert len(registry._background.current) == 20
-    keys = [(owner.provider, owner.owner_kind, owner.owner_id) for owner, _ in first[1:]]
+    arrivals, gone, first = registry.scheduler_changes(16, audit=True)
+    assert len(first) == 16 and not gone
+    assert len(arrivals) == len(registry._audit) == 20
+    keys = list(first)[1:]
     assert registry.discard_idle(keys[0], float("inf"))
-    registry.resume_background_page(keys)
-    resumed = registry.background_page(16, audit=False)
-    assert [owner.owner_id for owner, _ in resumed[:14]] == [key[-1] for key in keys[1:]]
-    assert keys[0] not in registry._background.pending
+    registry.retry_scheduler_checks(reversed(keys), first=True)
+    resumed = registry.scheduler_changes(16)[2]
+    assert list(resumed)[:14] == keys[1:]
+    assert keys[0] not in resumed and keys[0] not in registry._checks
 
 
 def test_history_due_order_updates_and_running_duplicate_do_not_starve_peers(monkeypatch):
@@ -276,3 +277,78 @@ def test_learning_skips_only_complete_empty_page_and_rechecks_new_change(tmp_pat
     assert not tasks.completed_learning_repair_due(host)
     clock[0] += 6.0
     assert tasks.completed_learning_repair_due(host)
+
+
+@pytest.mark.parametrize("size", [20, 200])
+def test_planning_does_not_walk_pins_or_lanes_or_cap_free_slots(tmp_path):
+    supervisor, _, agents, _ = _world(tmp_path, size)
+    visits = []
+
+    class Indexed(dict):
+        def __iter__(self):
+            pytest.fail("逐拍枚举全部租用或在途车道")
+
+        items = values = keys = __iter__
+
+        def get(self, key, default=None):
+            visits.append(key)
+            return super().get(key, default)
+
+    supervisor._owner_pool._pins = Indexed({id(agent): 1 for agent in agents})
+    supervisor._inflight = Indexed({(id(agent), "active"): object() for agent in agents})
+    supervisor._active_by_owner = {id(agent): {"active"} for agent in agents}
+    supervisor._base_agent.config.background_owner_workers = size + 24
+    planned = []
+
+    def observe(key, *_args, active_agents, active_threads, **_kw):
+        planned.append(key)
+        if key == loops._BASE_SCHEDULER_KEY:
+            assert not active_agents and not active_threads
+        else:
+            assert active_agents == {key} and active_threads == {"active"}
+        return []
+
+    supervisor._plan_owner_threads = observe
+    supervisor._submit_ready_thread_ticks()
+    assert len(set(planned)) == len(planned) == min(size + 1, 24)
+    assert len(visits) <= len(planned)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+def test_busy_exit_reaps_last_lane_and_both_retry_indexes(tmp_path, index):
+    supervisor, owners, agents, _ = _world(tmp_path, 20)
+    owner, agent = owners[index], agents[index]
+    key = id(agent)
+    retry = supervisor._lane_retry
+    retry.failed(str(key), "active", RuntimeError("synthetic"), delay=60)
+    retry.failed("base", "sibling", RuntimeError("synthetic"), delay=60)
+    supervisor._active_by_owner = {}
+    supervisor._executor = SimpleNamespace(submit=lambda *_: SimpleNamespace(done=lambda: True, result=list))
+    scheduler = supervisor._owner_schedulers[key]
+    closed = []
+    scheduler.close_gateway_ready_planning = lambda: closed.append(key)
+    loops._BackgroundMainSupervisor._submit_thread_candidates(
+        supervisor, [(key, scheduler, ["active"])], available=1)
+    assert supervisor._registry.discard_idle((owner.provider, owner.owner_kind, owner.owner_id), float("inf"))
+    supervisor._sync_owner_schedulers()
+    assert key in supervisor._retiring_schedulers and key not in supervisor._scheduler_order
+    assert not closed and retry.count(str(key)) == 1
+    supervisor._collect_finished_ticks()
+    assert closed == [key] and not supervisor._retiring_schedulers
+    assert key not in supervisor._owner_schedulers and not supervisor._active_by_owner
+    assert retry.count(str(key)) == 0 and retry.cooling(str(key)) == set()
+    assert retry.cooling("base") == {"sibling"}
+    retry.succeeded("base", "sibling")
+    assert not retry.has_failures() and not retry._by_owner
+
+
+def test_single_slot_activity_leaves_every_other_turn_for_rotation(tmp_path):
+    supervisor, owners, agents, planned = _world(tmp_path, 20)
+    supervisor._base_agent.config.background_owner_workers = 1
+    for _ in range(2 * (len(owners) + 1)):
+        supervisor._registry.record(owners[0])
+        supervisor._sync_owner_schedulers()
+        supervisor._submit_ready_thread_ticks()
+    assert len(planned) == 42
+    assert set(planned) == {loops._BASE_SCHEDULER_KEY, *map(id, agents)}
+    assert planned.count(id(agents[0])) >= 21
