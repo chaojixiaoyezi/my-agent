@@ -1543,12 +1543,21 @@ class _SchedulerReservationOperations:
     def _publish_skipped_pickup(self, store, rows):
         # 同一批预留共享 owner 和观察时刻。只认真正新增的历史，不把条件未满足或重算草稿算成迟到。
         for row in rows:
-            if (row.get('error_code') == 'SCHEDULER_MISFIRE_GRACE_EXPIRED' and row.get('trigger') == 'due'
-                    and not row.get('rule_id')):
-                job = store['jobs'][row['job_id']]
-                if (job.get('schedule') or {}).get('kind') == 'every' and watchdog.pickup_streak(job):
-                    self._publish_pickup_lag(row['ended_at'])
-                    return
+            if (not isinstance(row, Mapping) or row.get('error_code') != 'SCHEDULER_MISFIRE_GRACE_EXPIRED'
+                    or row.get('trigger') != 'due' or row.get('rule_id') or row.get('owner') != self.owner):
+                continue
+            job_id, ended = row.get('job_id'), row.get('ended_at')
+            job = store['jobs'].get(job_id) if isinstance(job_id, str) else None
+            if (not isinstance(job, Mapping) or job.get('job_id') != job_id or job.get('owner') != self.owner
+                    or not isinstance(job.get('schedule'), Mapping) or job['schedule'].get('kind') != 'every'
+                    or job.get('rules') or not watchdog.pickup_streak(job)):
+                continue
+            generation = job.get('definition_generation', 1)
+            if (type(generation) is int and generation > 0 and type(row.get('definition_generation')) is int
+                    and generation == row['definition_generation'] and type(ended) in (int, float)
+                    and 0 < ended < math.inf):
+                self._publish_pickup_lag(ended)
+                return
 
     def _reserve_due_views(self, store, views, active_runs, current, limit):
         from .monitor_state import condition_matches, merge_rule_view

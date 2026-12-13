@@ -419,3 +419,54 @@ def test_skip_batch_is_one_owner_observation_without_closeout_registry_work(tmp_
     repo.mark_run_running(manual["run_id"], claim["claim_id"], now=1015)
     repo.finish_run(manual["run_id"], claim["claim_id"], SchedulerRunFinish(status="done", now=1016))
     assert events == ["committed"] * 4
+
+
+def test_committed_misfire_ignores_missing_invalid_and_stale_job(tmp_path, monkeypatch):
+    repo = _repository(tmp_path)
+    job, _ = _create(repo, grace=5)
+    assert not repo.reserve_due_runs(now=1006)
+    job = repo.get_job(job["job_id"])
+    row = {"owner": job["owner"], "job_id": job["job_id"], "trigger": "due", "ended_at": 1006,
+           "definition_generation": job["definition_generation"], "error_code": "SCHEDULER_MISFIRE_GRACE_EXPIRED"}
+    published = []
+    monkeypatch.setattr(repo, "_publish_pickup_lag", published.append)
+    repo._publish_skipped_pickup({"jobs": {}}, [row])
+    for stale in (None, [], {**job, "schedule": "invalid"}, {**job, "definition_generation": 0}):
+        repo._publish_skipped_pickup({"jobs": {job["job_id"]: stale}}, [row])
+    store = {"jobs": {job["job_id"]: job}}
+    repo._publish_skipped_pickup(store, [{**row, "definition_generation": 99}, {**row, "ended_at": None}])
+    assert not published
+    repo._publish_skipped_pickup(store, [row])
+    assert published == [1006]
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_legacy_expired_queue_emits_only_on_first_canonical_append(tmp_path, paged, monkeypatch):
+    from agent_py_agent.agent.assets import asset_root_lock_held
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
+    from agent_py_agent.agent.scheduler.repository import scheduler_tick_deadline
+
+    repo = _repository(tmp_path)
+    _create(repo)
+    run, = repo.reserve_due_runs(now=1000)
+    legacy = {**run, "status": "unknown", "ended_at": 1200, "error_code": "SCHEDULER_QUEUE_EXPIRED"}
+    observed = []
+    monkeypatch.setattr(repo, "_publish_pickup_lag",
+                        lambda at: observed.append((at, asset_root_lock_held(repo.root.parent.parent))))
+    for _ in range(2):
+        with repo._mutation_scope() as (store, admission):
+            store["runs"][run["run_id"]] = dict(legacy)
+            repo._write_store_unlocked(store, admission)
+        if paged:
+            after = None
+            for _slice in range(8):
+                page = SchedulerTickPage(time.monotonic() + .075, 16, after)
+                with scheduler_tick_deadline(page.deadline):
+                    recovered = repo.recover_interrupted_executions(now=1300, page=page)
+                if recovered:
+                    break
+                after = page.after
+        else:
+            recovered = repo.recover_interrupted_executions(now=1300)
+        assert recovered == [run["run_id"]]
+        assert observed == [(1200, False)]
