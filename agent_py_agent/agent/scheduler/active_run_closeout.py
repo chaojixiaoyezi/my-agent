@@ -939,6 +939,7 @@ def _committed_task_status(agent, run) -> str | None:
 
 def _settle_timed_out(agent, run, *, now) -> bool:
     from ..conversation.agent_tool_approval import list_pending_agent_tool_approvals_report
+    from ..conversation.task_follow_up import FOLLOW_UP_OPEN_SUBAGENTS, FOLLOW_UP_PENDING_PROCESS
     from .execution import close_scheduled_successor_links
 
     service = agent.scheduler_service
@@ -946,6 +947,10 @@ def _settle_timed_out(agent, run, *, now) -> bool:
     store = service.conversation_store
     link, error = store.tasks.load_report(run_id)
     if _task_execution_claim_live_or_unknown(service, run, task_missing=error is not None or link is None):
+        return False
+    # 本轮的子代理或后台命令仍未结束也算执行者，交原看门狗观察，不按超时结束。
+    facts = _follow_up(service, run, (), now=now)
+    if facts is None or {FOLLOW_UP_OPEN_SUBAGENTS, FOLLOW_UP_PENDING_PROCESS} & set(facts.present):
         return False
     # 等本人审批或输入是正当等待（与看门狗观察同口径），不按超时结束。
     approvals, complete = list_pending_agent_tool_approvals_report(
