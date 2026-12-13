@@ -6986,6 +6986,8 @@ class _GatewayOwnerMaintenanceController:
         self._last_maintenance_audit = None
         self._published_maintenance_audit = None
         self._maintenance_pages_left = 0
+        # 只有 not_due 后实际读到的新到期项才借一次快续片。仅标记现有 FIFO 键及 base，不重排普通积压。
+        self._maintenance_rechecks: set[tuple] = set()
         self._base_yield = False
         self._base_idle_first = False
         self._scheduler_history_observed = OrderedDict()
@@ -7098,7 +7100,8 @@ class _GatewayOwnerMaintenanceController:
         last = self._last_maintenance_audit
         before_audit = last is not None and last <= current < last + self.interval
         if (self._scheduler_history_needs_wake() and started < self._next_scheduler_history_owner_scan
-                and not self._maintenance_pages_left and (last is None or before_audit)):
+                and not self._maintenance_pages_left and not self._maintenance_rechecks
+                and (last is None or before_audit)):
             self._refresh_base_deadline = self._scheduler_history_base_catchup
             self._resume_scheduler_history()
             return _maintenance_summary([], 0)
@@ -7108,8 +7111,8 @@ class _GatewayOwnerMaintenanceController:
         hints = getattr(self, "_wake_hints", None)
         indexed = getattr(hints, "index", None) is not None
         startup = _startup_grace_active(self)
-        audit = not before_audit or (not indexed and not self._maintenance_pages_left)
-        base_due = audit or self._base_yield
+        audit = not before_audit or (not indexed and not self._maintenance_pages_left and not self._maintenance_rechecks)
+        base_due = audit or self._base_yield or ("local", "main", "main") in self._maintenance_rechecks
         if indexed and not startup:
             try:
                 base_due = self._note_due_owners(hints, current) or base_due
@@ -7248,8 +7251,13 @@ class _GatewayOwnerMaintenanceController:
                         self._maintain_egress_audit(report, deadline)
                         return report
 
+                    key = ("local", "main", "main")
+                    self._maintenance_rechecks.discard(key)
                     report = self._commit_base_maintenance(maintain, watermark="retention")
                     reports.append(report)
+                    if getattr(report, "status", None) == "not_due" and self._recheck_due(
+                            self._base_home.owner_home_dir, current, retention_only=True):
+                        self._maintenance_rechecks.add(key)
                 else:
                     from ..agent.gateway_parts.compact_operations import (
                         idle_compact_maintenance_tick,
@@ -7367,10 +7375,23 @@ class _GatewayOwnerMaintenanceController:
                 note_history_change(Path(home, "data", "scheduler", "history.jsonl"))
         return base_due
 
+    @staticmethod
+    def _recheck_due(owner_home, current, *, retention_only=False):
+        try:
+            # base 没有 scoped 前置探测；FTS 片预算用尽也会返回 not_due，不能把原索引欠账误当新通知。
+            if retention_only:
+                at = owner_retention_maintenance_at(owner_home, now=current)
+                return at is not None and at <= current
+            return owner_maintenance_due(owner_home, now=current) is True
+        except Exception:
+            # 额外分类失败不能抹掉已完成的维护回执；沿原定期发现重试。
+            return False
+
     # LLM: 仅解析该 owner 的目录并调用原维护入口；单 owner 异常隔离，成功后只将仍到期者放入有界 FIFO。
     # 函数用途: 维护一个 scoped owner 并登记下拍需要优先续作的对象。
     def _run_scoped_owner(self, identity, current, reports) -> None:
         key = (identity.provider, identity.owner_kind, identity.owner_id)
+        self._maintenance_rechecks.discard(key)
         try:
             from ..agent.user_space.managed_owner_generation import require_managed_owner_generation
 
@@ -7408,7 +7429,8 @@ class _GatewayOwnerMaintenanceController:
             _print_gateway_loop_error("gateway_owner_maintenance.owner", label, exc)
             return
         hints = getattr(self, "_wake_hints", None)
-        refresh = hints is None and due is not False
+        # 前置探测只能省本次执行，不能用作执行后的事实。优先复用发布时的新读；没有结论就独立复核。
+        next_due = None
         if hints is not None:
             from ..agent.local_storage.fts_upgrade import (
                 FTS_UPGRADE_INTERVAL_SECONDS,
@@ -7417,17 +7439,15 @@ class _GatewayOwnerMaintenanceController:
             budget = current_tick_budget()
             not_before = current + max(self.interval, FTS_UPGRADE_INTERVAL_SECONDS) if budget is not None and budget.exhausted() else None
             try:
-                due = hints.note_maintenance(key, owner_home, not_before=not_before)
+                next_due = hints.note_maintenance(key, owner_home, not_before=not_before)
             except Exception:
                 hints._hint_failures += 1
-                refresh = True
-        if refresh:
-            try:
-                due = owner_maintenance_due(owner_home, now=current)
-            except Exception:
-                return
-        if due and len(self._priority) < _OWNER_MAINTENANCE_PRIORITY_OWNERS_COUNT:
+        if type(next_due) is not bool:
+            next_due = self._recheck_due(owner_home, current)
+        if next_due and len(self._priority) < _OWNER_MAINTENANCE_PRIORITY_OWNERS_COUNT:
             self._priority[key] = identity
+            if due is False:
+                self._maintenance_rechecks.add(key)
 
     def _advance_scheduler_history(self, home, *, publish_status=False) -> bool:
         from ..agent.assets.asset_candidates import refresh_owner_asset_candidates
@@ -7523,7 +7543,8 @@ class _GatewayOwnerMaintenanceController:
 
     def _scheduler_history_wait(self) -> float:
         return (min(self.interval, STORAGE_LANE_SLICE_MS / 1000)
-                if self._maintenance_pages_left or self._scheduler_history_needs_wake() else self.interval)
+                if self._maintenance_pages_left or self._maintenance_rechecks or self._scheduler_history_needs_wake()
+                else self.interval)
 
     def _publish_scheduler_history_continuation(self, hints) -> None:
         # 提示会重置相对等待，绝对审计时间不能被临近到期的单户通知顺延。
@@ -7534,8 +7555,8 @@ class _GatewayOwnerMaintenanceController:
         if self._scheduler_history_needs_wake():
             pause = max(STORAGE_LANE_SLICE_MS / 1000, hints._continuation_pause or 0)
             hints.timer.schedule(("scheduler-history", "maintenance"), time.time() + pause)
-        if self._maintenance_pages_left:
-            # 首轮仅让出一个分片，不沿用重型清理的限速而推迟新 owner 的首次发现。
+        if self._maintenance_pages_left or self._maintenance_rechecks:
+            # 首轮和刚读到的新工作只让出一个分片，不借重型清理的限速延后它们。
             hints.timer.schedule(("maintenance-seed", "maintenance"), time.time() + STORAGE_LANE_SLICE_MS / 1000)
 
 

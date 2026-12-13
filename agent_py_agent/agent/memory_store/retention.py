@@ -146,12 +146,13 @@ class MemoryRetentionService:
         current = normalize_utc_now(now)
         from . import retention_scan_budget as budgets
 
+        # 装载上次续点属于固定前奏；两条入口都在装载完成后才计本片的扫描时间。
         lock_anchor = _retention_lock_anchor(self.home)
         if commit_transition is not None:
             from .retention_transition import RetentionPolicyChangedError, apply_with_transition
 
-            plan = self.plan(now=current, scan_budget=_call_retention_callback(budgets.RetentionScanBudget.default, config=self.config),
-                             scan_cursor=budgets.load_scan_cursor(self.home))
+            plan = self.plan(now=current, scan_cursor=budgets.load_scan_cursor(self.home),
+                             scan_budget=_call_retention_callback(budgets.RetentionScanBudget.default, config=self.config))
             if expected_policy_fingerprint is not None and plan.policy_fingerprint != expected_policy_fingerprint:
                 raise RetentionPolicyChangedError("original_retention_source_changed_before_plan")
             report = apply_with_transition(self, plan, current, commit_transition, scan_cursor=plan.scan_cursor)
@@ -171,8 +172,8 @@ class MemoryRetentionService:
 
             return commit_transition(advance)
         with locked_json_path(lock_anchor):
-            plan = self.plan(now=current, scan_budget=_call_retention_callback(budgets.RetentionScanBudget.default, config=self.config),
-                             scan_cursor=budgets.load_scan_cursor(self.home))
+            plan = self.plan(now=current, scan_cursor=budgets.load_scan_cursor(self.home),
+                             scan_budget=_call_retention_callback(budgets.RetentionScanBudget.default, config=self.config))
             if plan.legal_hold or _has_policy_level_error(plan.errors):
                 stopped = MemoryRetentionReport(
                     applied=False,
