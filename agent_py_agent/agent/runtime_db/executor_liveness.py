@@ -184,9 +184,7 @@ def _mark_host_shutdown(token: str, scope: _ExecutorScope, *, deadline=None) -> 
     if deadline is not None:
         # The first lock is taken by transaction() itself. Never initialize a DB or
         # wait for a busy writer just to add a best-effort diagnostic on the way out.
-        from .repository import RuntimeRepository
-
-        repo = RuntimeRepository(repo.db_path, existing_only=True, existing_write_busy_timeout_ms=0)
+        repo = type(repo)(repo.db_path, existing_only=True, existing_write_busy_timeout_ms=0)
     with repo.transaction() as conn:
         if deadline is not None and time.monotonic() >= deadline:
             return 0

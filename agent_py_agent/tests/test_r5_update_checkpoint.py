@@ -420,3 +420,36 @@ def test_silent_tui_still_resets_turn_and_closes_tools():
     BufferedChunkStreamWriter.write_turn_resumed(writer, "gateway_restart")
     assert _close_resumed_turn_generation(adapter, chunks[-1])
     assert output == ["tool_failed", "system_message"] and adapter._resume_generation == 2
+
+
+def test_executor_marker_reopens_existing_sqlite_with_no_busy_wait(tmp_path, monkeypatch):
+    import json
+
+    from agent_py_agent.agent.runtime_db import executor_liveness as executor
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.agent.runtime_db.schema import runtime_db_path
+
+    repo = RuntimeRepository(runtime_db_path(tmp_path))
+    task = repo.create_task(owner_id="local/main")
+    run = repo.create_task_run(task_id=task["task_id"])
+    worker = repo.create_agent_run(task_run_id=run["task_run_id"], run_id="run-test")
+    attempt = repo.create_attempt(worker["agent_run_id"])["attempt_id"]
+    connections = []
+    connect = RuntimeRepository._runtime_connect
+
+    def observe_open(instance):
+        assert instance is not repo and instance.existing_only and instance.db_path == repo.db_path
+        conn = connect(instance)
+        connections.append(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+        return conn
+
+    with executor.attempt_executor(repo, "run-test", attempt):
+        with monkeypatch.context() as mp:
+            mp.setattr(RuntimeRepository, "_runtime_connect", observe_open)
+            assert executor.mark_in_process_executors_host_shutdown(deadline=time.monotonic() - 1) == 0
+            assert not connections
+            assert executor.mark_in_process_executors_host_shutdown(deadline=time.monotonic() + 2) == 1
+        assert connections == [0]
+        metadata = json.loads(repo.get_attempt(attempt)["metadata_json"])
+        assert metadata["executor"]["host_shutdown"]["pid"] == os.getpid()
+        assert metadata["executor"]["status"] == "running"
