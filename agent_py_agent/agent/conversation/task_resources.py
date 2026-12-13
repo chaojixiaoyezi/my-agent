@@ -805,8 +805,8 @@ def _commit_dispatch(service, run, link, result, wake, *, now, periodic, deliver
             if (result.error_code == "SCHEDULER_START_TIMEOUT" and wake is not None
                     and not run.get("start_redispatched_at")):
                 # 证明未开工（续租到期、车道已退、无开工与副作用、原行原 epoch）：立即沿原信封交回重派一次，不等看门狗。
-                repo.release_unstarted_claim(run, now=now, exact=True)
-                return None
+                # 返回交回后的排队行，本人恢复与对账页把它计为已收口；结清仍只在重派后再次到期时发生。
+                return repo.release_unstarted_claim(run, now=now, exact=True)
             if waiting:
                 terminal = repo.finish_waiting_run(run_id, result, expected_waiting=run)
             else:

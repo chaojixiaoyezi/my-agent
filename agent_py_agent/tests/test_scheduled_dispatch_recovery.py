@@ -176,12 +176,18 @@ def test_recover_selected_monitor_consumes_only_expired_start(round_case):
     ))
     c.service.enqueue_ready_runs(now=1000)
     signal, = [item for item in c.store.wakes.pending() if item.metadata.get("scheduler_job_id") == job["job_id"]]
-    row = c.repo.claim_run(signal.root_task_id, now=1001, lease_seconds=10, wake_signal_id=signal.wake_signal_id)
-    result = control.recover_monitor(c.agent, c.repo, job["job_id"], c.repo.get_job(job["job_id"])["version"],
-                                     actor=actor)
-    assert result["recovered_run_ids"] == [row["run_id"]] and result["runs"] == []
+    for now in (1001, 1013):
+        row = c.repo.claim_run(signal.root_task_id, now=now, lease_seconds=10, wake_signal_id=signal.wake_signal_id)
+        result = control.recover_monitor(c.agent, c.repo, job["job_id"], c.repo.get_job(job["job_id"])["version"],
+                                         actor=actor)
+        assert result["recovered_run_ids"] == [row["run_id"]]
+        if now == 1001:
+            # 证明未开工：本人恢复先沿原信封交回重派一次，不结清、不提醒。
+            queued = c.repo.get_active_run(row["run_id"])
+            assert queued["status"] == "queued" and queued["start_redispatched_at"] and not c.repo.history()[0]
+    assert result["runs"] == []
     assert c.repo.get_active_run(c.key)["claim_id"] == untouched.claim_id
-    assert c.notices == [job["job_id"]]
+    assert c.notices[-1:] == [job["job_id"]]
     assert c.repo.history(job_id=job["job_id"])[0][0]["error_code"] == "SCHEDULER_START_TIMEOUT"
 
 

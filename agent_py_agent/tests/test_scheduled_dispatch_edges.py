@@ -42,11 +42,16 @@ def test_expires_before_first_bind_and_late_worker_cannot_resurrect_a_link(case)
     from agent_py_agent.agent.scheduler.repository import SchedulerNotFoundError
 
     c = case
-    row = c.repo.claim_run(c.key, now=1001, lease_seconds=10, wake_signal_id=c.signal.wake_signal_id)
-    _sweep(c, "page", 1012)
+    rows = []
+    for now in (1001, 1013):
+        rows.append(c.repo.claim_run(c.key, now=now, lease_seconds=10, wake_signal_id=c.signal.wake_signal_id))
+        _sweep(c, "page", now + 11)
+    # 首次到期只交回重派（下次领取换 epoch），重派后再次到期才如实结清；两代迟到的领取都不能再建任务链接。
+    assert rows[1]["claim_epoch"] == rows[0]["claim_epoch"] + 1
     assert _closed(c, "failed")["error_code"] == "SCHEDULER_START_TIMEOUT"
-    with pytest.raises(SchedulerNotFoundError):
-        c.service._prepare_task_link(SchedulerRunClaim(c.key, row["claim_id"], row), now=1013)
+    for row in rows:
+        with pytest.raises(SchedulerNotFoundError):
+            c.service._prepare_task_link(SchedulerRunClaim(c.key, row["claim_id"], row), now=1025)
     assert c.store.tasks.load(c.key) is None
 
 
