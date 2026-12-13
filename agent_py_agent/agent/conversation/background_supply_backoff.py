@@ -646,23 +646,13 @@ def _thread_outage(backoff, thread_id, task_id, now):
     return (key, route, row) if row else None
 
 
-def foreground_outage(agent, thread_id):
-    # No background visits may remain (e.g. after cancellation). On/after a quota reset let
-    # this input claim the same cheap probe; never race it with a foreground business call.
+def foreground_outage(agent):
+    # A user's new input always tries the route itself; only a quota reset still ahead holds it.
     from ..settings.model_scope import provider_availability_key
 
     if not availability.outages_pending():
         return None
-    key = provider_availability_key(agent, agent.config)
-    row = availability.user_input(key)
-    if row is None or row.kind != "quota":
-        return row
-
-    def resolve():
-        return _thread_config(agent, _thread_choice(agent, thread_id, ""))
-
-    availability.check(key, time.time(), partial(_probe, agent, resolve, key), _submit_provider_work)
-    return availability.current(key)
+    return availability.user_input(provider_availability_key(agent, agent.config), time.time())
 
 
 def curator_available(agent, *, now=None):

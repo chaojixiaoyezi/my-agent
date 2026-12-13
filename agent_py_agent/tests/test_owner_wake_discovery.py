@@ -2123,7 +2123,7 @@ def test_slow_wake_directory_page_publishes_unconsumed_names(tmp_path, monkeypat
         return False
 
     for _ in range(len(names) + 1):
-        matched, complete = discovery._recovery_source_page(tmp_path, directory, [], matches=slow_record)
+        matched, complete = discovery._recovery_source_page(tmp_path, directory, [], matches=slow_record, store_root=store)
         assert not matched
         if complete:
             break

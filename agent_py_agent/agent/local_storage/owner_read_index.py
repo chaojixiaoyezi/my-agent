@@ -85,6 +85,9 @@ _pending_dirty_sequence = 0
 MAX_SCHEDULE_ROOT_COUNT = 1024
 _SCHEDULE_STAMPS = OrderedDict()
 _SCHEDULE_CHANGES = OrderedDict()
+# 日程凭据可写进续页回执：进程随机前缀加只增序号，重启或复用 pid 都不会与旧回执相等。
+_SCHEDULE_NONCE = secrets.token_hex(8)
+_schedule_sequence = 0
 
 
 def note_pending_projection_dirty(home, domain, reference=""):
@@ -117,17 +120,19 @@ def take_schedule_changes(limit):
 
 
 def pending_schedule_stamp(root):
-    """写入或淘汰只撤销这个根的身份；旧读者仍持有旧对象，不可能与重建后的空白相等。"""
+    """写入或淘汰只撤销这个根的身份；旧读者仍持有旧序号，不可能与重建后的新序号相等。"""
+    global _schedule_sequence
     key = str(Path(root).absolute())
     with _PROCESS_MEMO_LOCK:
         token = _SCHEDULE_STAMPS.get(key)
         if token is None:
-            token = _SCHEDULE_STAMPS[key] = object()
+            _schedule_sequence += 1
+            token = _SCHEDULE_STAMPS[key] = _schedule_sequence
             if len(_SCHEDULE_STAMPS) > MAX_SCHEDULE_ROOT_COUNT:
                 _SCHEDULE_STAMPS.popitem(last=False)
         else:
             _SCHEDULE_STAMPS.move_to_end(key)
-        return os.getpid(), token
+        return os.getpid(), _SCHEDULE_NONCE, token
 
 
 def pending_projection_changes(home, domain):

@@ -5938,7 +5938,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             retry = None
             if getattr(getattr(agent, "config", None), "memory_curator_enabled", True) and _agent_memory_enabled(agent):
                 with control.observe(None) if control is not None else nullcontext():
-                    retry = pending_curator_retry(agent, now=time.time(), denied=not allowed)
+                    retry = pending_curator_retry(agent, now=time.time(), denied=allowed is False)
             if allowed and retry is None:
                 state = getattr(getattr(agent, "memory_curator", None), "state_store", None)
                 with control.observe_curator(id(agent), state) if control is not None else nullcontext():
@@ -6533,8 +6533,9 @@ def _curator_candidate_is_admitted(
 
 # LLM: 记忆整理准入条件：全局 memory_curator_enabled、owner 记忆总闸开启、后台辅助模型已配置且不在冷却期，
 #   并且有紧急原因（pending reason/active lease）或当日配额。辅助模型未配置时返回 False（0次后台LLM调用）。
+#   准入通过但模型线路正处于进程内供应窗口时返回 None：本次只跳过模型调用，不能签收成持久拒绝。
 # 函数用途: 判断这个 agent 现在能否运行记忆整理。
-def _curator_run_allowed(supervisor: object, agent: object) -> bool:
+def _curator_run_allowed(supervisor: object, agent: object) -> bool | None:
     from ..agent.settings.curator_profile import (
         auxiliary_profile_cooldown_remaining,
         effective_auxiliary_model_profile,
@@ -6551,6 +6552,11 @@ def _curator_run_allowed(supervisor: object, agent: object) -> bool:
             return False
     if not (supervisor._curator_has_pending_reason(agent) or supervisor._curator_quota_available()):
         return False
+    return True if _curator_provider_ready(agent) else None
+
+
+# 函数用途: 记忆整理的模型线路是否不在进程内供应窗口里（到点时由这次读取领取共享探针）。
+def _curator_provider_ready(agent: object) -> bool:
     ready = getattr(getattr(getattr(agent, "memory_curator", None), "dependencies", None), "provider_ready", None)
     return ready is None or ready(None)
 
@@ -6892,6 +6898,9 @@ def _record_quiet_curator(supervisor, agent, ticket, result):
             due = pending_curator_retry(agent, now=now)
             if due is not None:
                 supervisor._registry.defer_curator(*ticket, time.monotonic() + due - now)
+            elif not _curator_provider_ready(agent):
+                # 供应窗口不写持久回执：只在内存里按安静节拍推迟，线路恢复后的下次到访照常运行。
+                _delay_quiet_curator(supervisor, agent, ticket)
             return
         deadlines = []
         home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)

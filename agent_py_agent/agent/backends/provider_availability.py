@@ -165,12 +165,15 @@ def current(key):
         return _windows.get(key)
 
 
-def user_input(key):
-    """Fresh interactive input ends transient suppression, but cannot override an upstream reset."""
+def user_input(key, now):
+    """Fresh interactive input ends transient suppression and gets one honest try.
+
+    Returns only a quota window whose upstream reset is still ahead; anything else is cleared."""
     with _guard:
         row = _windows.get(key)
-        if row and row.kind != "quota":
+        if row and (row.kind != "quota" or now >= row.deadline):
             del _windows[key]
+            return None
         return row
 
 

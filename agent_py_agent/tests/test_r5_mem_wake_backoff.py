@@ -169,14 +169,14 @@ def test_paged_wake_rechecks_one_live_witness_without_starving_a_later_wake(tmp_
     monkeypatch.setattr(discovery, "directory_page", directory_page)
     for _ in range(8):
         reads.clear()
-        found, complete = discovery._recovery_source_page(tmp_path, queue, [], matches=matches, recheck_wake=True)
+        found, complete = discovery._recovery_source_page(tmp_path, queue, [], matches=matches, store_root=tmp_path, recheck_wake=True)
         assert found and len(reads) <= 64
         if complete:
             break
     assert complete and reads[-1] == names[-1]
     live.remove(names[0])
     reads.clear()
-    assert discovery._recovery_source_page(tmp_path, queue, [], matches=matches, recheck_wake=True) == (True, False)
+    assert discovery._recovery_source_page(tmp_path, queue, [], matches=matches, store_root=tmp_path, recheck_wake=True) == (True, False)
     assert len(reads) <= 64 and reads[-1] == names[-1]
     live.clear()
-    assert not discovery._recovery_source_page(tmp_path, queue, [], matches=matches, recheck_wake=True)[0]
+    assert not discovery._recovery_source_page(tmp_path, queue, [], matches=matches, store_root=tmp_path, recheck_wake=True)[0]
