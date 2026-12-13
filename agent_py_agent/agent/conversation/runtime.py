@@ -2115,6 +2115,10 @@ def _source_child_awaits_parent_decision(agent: object, signal: object) -> bool:
         task = manager.load(run_id)
     except Exception:
         return False
+    return _child_awaits_parent_decision(task)
+
+
+def _child_awaits_parent_decision(task: object | None) -> bool:
     if task is None:
         return False
     from ..subagents.model_capabilities import capability_request_requires_parent_resolution
@@ -4237,8 +4241,13 @@ def _run_observation_batch(
         route_target,
     )
     reason, wake_signal = _observation_batch_semantics(observations)
-    report = background_claim.run_claimed(
+    # 混合事件仍按原通用原因执行；结案凭据只随本次领取，不注入模型或下次调度。
+    dependencies = replace(
         _background_claim_dependencies(scheduler),
+        retire_terminal_batch=partial(_retire_claimed_observations, scheduler, tuple(observations)),
+    )
+    report = background_claim.run_claimed(
+        dependencies,
         {
             "thread_id": thread_id,
             "task_id": first_root_task_id(observations),
@@ -7362,6 +7371,104 @@ def _record_recovery_blocked_policy(
     )
 
 
+def _settled_lifecycle_batch(agent: object, batch: tuple[ObservationEvent, ...]) -> bool:
+    """通用观察不能由根任务终态推断结案；混合批仅识别同一孩子的完成和活动提醒。"""
+    from ..contracts.protocol_status import SUBAGENT_RECOVERY_CLOSED_STATUSES
+
+    kinds = {item.event_type for item in batch}
+    mixed = len(kinds) > 1
+    if not kinds <= SUBAGENT_LIFECYCLE_WAKE_REASONS:
+        return False
+    children = {item.source_agent_id for item in batch}
+    finished: dict[str, ObservationEvent] = {}
+    if mixed:
+        if kinds != {"subagent_runner_finished", "subagent_activity_notice"} or not all(children):
+            return False
+        for item in batch:
+            if item.metadata.get("task_id", item.source_agent_id) != item.source_agent_id:
+                return False
+            if item.event_type == "subagent_runner_finished":
+                if (item.source_agent_id in finished
+                        or str(item.metadata.get("status")) not in SUBAGENT_RECOVERY_CLOSED_STATUSES):
+                    return False
+                finished[item.source_agent_id] = item
+        if finished.keys() != children:
+            return False
+        for item in batch:
+            completion = finished[item.source_agent_id]
+            if item.observed_at >= completion.observed_at and item.metadata.get("status") != completion.metadata["status"]:
+                return False
+    closed = all(str(item.metadata.get("status")) in SUBAGENT_RECOVERY_CLOSED_STATUSES for item in batch)
+    manager = getattr(agent, "subagents", None)
+    for run_id in children:
+        if not run_id or manager is None:
+            if mixed:
+                return False
+            continue
+        try:
+            task = manager.load(run_id)
+        except FileNotFoundError:
+            # 已清理的旧运行只接受封存的确定终态；活动、阻塞、失败等非确定状态均保留。
+            if mixed and not closed:
+                return False
+            continue
+        except Exception:  # noqa: BLE001 - 权威暂不可读不能结案
+            return False
+        if _child_awaits_parent_decision(task):
+            return False
+        if mixed and (getattr(task, "id", None) != run_id or getattr(task, "root_id", None) != batch[0].root_task_id
+                      or getattr(task, "status", None) != finished[run_id].metadata.get("status")):
+            return False
+    return True
+
+
+def _retire_claimed_observations(
+    scheduler: BackgroundMainAgentScheduler, batch: tuple[ObservationEvent, ...], request: dict, receipt: dict,
+) -> None:
+    """终态 CAS 后复核原批，未知来源、换代、恢复中和待裁决的孩子均留给下拍。"""
+    task_id, thread_id = request["task_id"], request["thread_id"]
+    if not task_id or any(not item.observation_id or item.thread_id != thread_id or item.root_task_id != task_id
+                          for item in batch):
+        return
+    if current_slice_stopping() or current_slice_restart_parked() or is_interrupted():
+        return
+    store, agent = scheduler.store, scheduler.runtime.agent
+    if not _settled_lifecycle_batch(agent, batch):
+        return
+    selected = {item.observation_id: item for item in batch}
+    ids = _terminal_observation_ids(store, thread_id, task_id, selected)
+    if len(ids) != len(batch):
+        return
+    if scheduler._recovery_guard.block_for_task(task_id) is not None:
+        return
+    if not _claimed_background_task_is_terminal(agent, store, request):
+        return
+    current, error = store.claims.load_report(thread_id, claim_scope_id=receipt["claim_scope_id"])
+    if error or current != receipt:
+        return  # 复核期间另一份工作已接管这条车道。
+    if not (current_slice_stopping() or current_slice_restart_parked() or is_interrupted()):
+        store.observations.mark_handled(ids, now=now())
+
+
+def _terminal_observation_ids(
+    store: object, thread_id: str, task_id: str, requested: dict[str, ObservationEvent | None],
+) -> list[str]:
+    """只复核原观察 ID，不能用归档历史或同一线程的后到观察替代。"""
+    if not requested:
+        return []
+    events, errors = store.observations.unhandled_requiring_main_report(thread_id, observation_ids=tuple(requested))
+    if errors:
+        return []
+    link, error = store.tasks.load_report(task_id)
+    if (error or link is None or link.thread_id != thread_id
+            or str(link.status or "").strip().upper() not in _TASK_LINK_TERMINAL_STATUSES):
+        return []
+    return [item.observation_id for item in events if item.observation_id in requested
+            and item.thread_id == thread_id and item.root_task_id == task_id
+            and (requested[item.observation_id] is None or requested[item.observation_id] == item)
+            and not _observation_waits_for_linked_wake(store, item)]
+
+
 # LLM: 只结案本次确切的来源：唤醒 mark_handled、进度策略 disable；两种调用时机——任务已终态（terminal_task_link），
 #   或领取后准入判定来源已处理完（会话消息内容已被消费，background_claim._SOURCE_FINISHED_ADMISSIONS）。写失败只吞掉，
 #   来源留在原队列下次再判。副作用：写唤醒 handled 回执 / 停用策略。
@@ -7382,17 +7489,8 @@ def _retire_terminal_background_source(store: object, kwargs: dict) -> None:
         thread_id, task_id = str(kwargs.get("thread_id") or ""), str(kwargs.get("task_id") or "")
         if not task_id or wake.get("root_task_id") != task_id:
             return
-        link, error = store.tasks.load_report(task_id)
-        # 终态集合与领取准入 terminal_task_link 的判定（_claimed_background_task_is_terminal）一致，否则判了终态却结不掉、每拍重领。
-        if (error or link is None or link.thread_id != thread_id
-                or str(link.status or "").strip().upper() not in _TASK_LINK_TERMINAL_STATUSES):
-            return
-        events, errors = store.observations.recent_report(thread_id, limit=0)
-        if errors:
-            return
-        requested = set(wake.get("observation_ids") or ())
-        ids = [item.observation_id for item in events if item.observation_id in requested
-               and item.thread_id == thread_id and item.root_task_id == task_id]
+        requested = dict.fromkeys(wake.get("observation_ids") or ())
+        ids = _terminal_observation_ids(store, thread_id, task_id, requested)
         if ids:
             # 观察账只收一个位置参数（精确 ID 列表）；写失败照常上抛，观察留在原账下一拍再结。
             store.observations.mark_handled(ids, now=now())

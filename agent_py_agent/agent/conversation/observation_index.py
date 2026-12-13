@@ -957,8 +957,17 @@ class ObservationIndex:
 
     # LLM: 每次 SQL 最多 128 个活跃候选；limit<=0 的旧调用合同只放开活跃结果量，不触碰 handled 历史。
     # 函数用途: 通过 keyset 分页取请求涉及的 pending 引用。
-    def _candidates(self, conn, limit, wake=None, thread_id=None, *, after=None):
+    def _candidates(self, conn, limit, wake=None, thread_id=None, *, after=None, observation_ids=None):
         rows = []
+        if observation_ids is not None:
+            # 只按本批主键定位。与普通读取一样，下游还须逐条复核原分片及确认账。
+            path = self.storage.observation_path(thread_id).name
+            for key in dict.fromkeys(observation_ids):
+                row = conn.execute("SELECT * FROM pending WHERE id=?", (key,)).fetchone()
+                if (row is not None and row["status"] == "pending" and row["needs_main"] == 1
+                        and row["thread"] == thread_id and row["path"] == path):
+                    rows.append(row)
+            return rows
         while limit <= 0 or len(rows) < limit:
             size = min(128, limit - len(rows)) if limit > 0 else 128
             clause = " AND (due,id)>(?,?)" if after else ""
@@ -977,8 +986,8 @@ class ObservationIndex:
 
     # LLM: LIMIT 下推到 pending 索引，仅读候选 canonical 字节；未知 legacy 覆盖明确拒绝，不用空表推断未处理。
     # 函数用途: 返回指定数量的活跃待处理观察，不扫描历史；旧 limit<=0 返回全部活跃项。
-    def pending(self, limit, *, wake=None, thread_id=None):
-        return self._pending_result(limit, wake=wake, thread_id=thread_id)[0]
+    def pending(self, limit, *, wake=None, thread_id=None, observation_ids=None):
+        return self._pending_result(limit, wake=wake, thread_id=thread_id, observation_ids=observation_ids)[0]
 
     def planning_pending_page(self, limit, *, after=None, deadline=None):
         if type(limit) is not int or not 1 <= limit <= 128:
@@ -1028,10 +1037,13 @@ class ObservationIndex:
             while len(self._thread_batches) > _THREAD_BATCH_CACHE_MAX_COUNT:
                 self._thread_batches.popitem(last=False)
 
-    def _pending_result(self, limit, *, wake=None, thread_id=None, after=None, paging=False, deadline=None):
+    def _pending_result(self, limit, *, wake=None, thread_id=None, after=None, paging=False, deadline=None,
+                        observation_ids=None):
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
+        # 精确复核既不能拿整线程快照充数，也不能把小集合覆盖到整线程缓存。
+        cacheable = not paging and observation_ids is None
         scope = (limit, wake, thread_id)
-        signature, quiet = self._quiet_lookup(scope) if not paging else (None, False)
+        signature, quiet = self._quiet_lookup(scope) if cacheable else (None, False)
         if quiet:
             self.last_work = {**work, "candidate_rows": 0}
             return [], None
@@ -1039,6 +1051,7 @@ class ObservationIndex:
         if batch is not None:
             self.last_work = {**work, "candidate_rows": 0}
             return batch, None
+        selection = {} if observation_ids is None else {"observation_ids": observation_ids}
         for _ in range(3):
             work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
             fast_payload = None
@@ -1048,7 +1061,7 @@ class ObservationIndex:
                     options["confirm_schema"] = self._planning_schema_ready
                 with self._read_connection(blocking=False, **options) as conn:
                     if conn is not None and self._sources_current_readonly(conn, thread_id=thread_id):
-                        rows = self._candidates(conn, limit + 1 if paging else limit, wake, thread_id, after=after)
+                        rows = self._candidates(conn, limit + 1 if paging else limit, wake, thread_id, after=after, **selection)
                         fast_cursor = None
                         if paging and len(rows) > limit:
                             rows = rows[:limit]
@@ -1106,7 +1119,7 @@ class ObservationIndex:
                 fast_result, fast_cursor, candidate_rows, earliest_due = fast_payload
                 work["candidate_rows"] = candidate_rows
                 self.last_work = work
-                if not paging:
+                if cacheable:
                     self._remember_pending(scope, signature, fast_result, work, earliest_due)
                 return fast_result, fast_cursor
             break
@@ -1124,7 +1137,7 @@ class ObservationIndex:
             rows = []
             complete = synced and sources
             if complete:
-                rows = self._candidates(conn, limit + 1 if paging else limit, wake, thread_id, after=after)
+                rows = self._candidates(conn, limit + 1 if paging else limit, wake, thread_id, after=after, **selection)
                 if paging and len(rows) > limit:
                     rows = rows[:limit]
                     cursor = (rows[-1]["due"], rows[-1]["id"])
@@ -1157,6 +1170,6 @@ class ObservationIndex:
         self.last_work = work
         if not complete:
             raise ObservationIndexIncomplete("observation pending coverage is partial; retry continues its cursor")
-        if not paging:
+        if cacheable:
             self._remember_pending(scope, signature, result, work, min((row["due"] for row in rows), default=math.inf))
         return result, cursor

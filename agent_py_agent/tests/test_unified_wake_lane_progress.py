@@ -21,7 +21,7 @@ def test_terminal_observation_fallback_retires_only_matching_ids(monkeypatch):
     events = [SimpleNamespace(observation_id="one", root_task_id="root", thread_id="thread")]
     store = SimpleNamespace(threads=SimpleNamespace(require=lambda _: SimpleNamespace(owner_id="owner")),
                             tasks=SimpleNamespace(load_report=lambda _: (SimpleNamespace(thread_id="thread", status="completed"), None)),
-                            observations=SimpleNamespace(recent_report=lambda *a, **k: (events, []),
+                            observations=SimpleNamespace(unhandled_requiring_main_report=lambda *a, **k: (events, []),
                                                          mark_handled=lambda *a, **k: handled.append((a, k))))
     runtime._retire_terminal_background_source(store, {"thread_id": "thread", "task_id": "root", "wake_signal": {
         "kind": "observation_fallback", "root_task_id": "root", "observation_ids": ["one", "foreign"]}})
