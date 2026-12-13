@@ -955,7 +955,9 @@ class MCPStdioClient:
                 raise MCPError(f"MCP server '{self.config.name}' 启动失败：{exc}", code="MCP_SERVER_START_FAILED") from exc
             raise
 
-    def _stop_unclaimed_process(self, process: subprocess.Popen) -> ProcessTerminationReceipt:
+    def _stop_unclaimed_process(
+        self, process: subprocess.Popen, *, grace_seconds: float | None = None,
+    ) -> ProcessTerminationReceipt:
         """回收尚未交付给 transport 的直系进程及其管道。"""
         with self._pre_transport_cleanup_lock:
             with self._state_lock:
@@ -963,8 +965,12 @@ class MCPStdioClient:
                     return ProcessTerminationReceipt("already_reaped", True, process.returncode, 0)
                 previous, birth = self._unclaimed_receipt, self._unclaimed_birth_token
             try:
+                # 启动失败仍立即清理。根已回收后只重试原回执的确切后代，沿用正常 stop
+                # 的宽限，避免把 TERM 退出中的瞬间当作第二次树快照的观察缺口。
+                if previous is None or process.returncode is None:
+                    grace_seconds = 0
                 receipt, birth = terminate_native_mcp_process(
-                    process, birth, previous, grace_seconds=0,
+                    process, birth, previous, grace_seconds=3.0 if grace_seconds is None else grace_seconds,
                 )
                 with self._state_lock:
                     self._unclaimed_birth_token, self._unclaimed_receipt = birth, receipt
@@ -1195,7 +1201,7 @@ class MCPStdioClient:
                     _untrack_live_client_locked(self)
             return receipt
         if unclaimed is not None:
-            return self._stop_unclaimed_process(unclaimed)
+            return self._stop_unclaimed_process(unclaimed, grace_seconds=grace_seconds)
         if launch_cleanup is not None:
             return launch_cleanup
         if failure is not None:
