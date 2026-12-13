@@ -1227,8 +1227,8 @@ class RuntimeSchemaMixin:
                 with readonly_sqlite_connection(
                     self.db_path, blocking=not self.existing_only, deadline=deadline,
                     timeout=timeout, require_private_directory=False,
-                    # 有界发现只读现存库：冷 WAL 复核前后代次，不因一次点查造出 WAL/SHM。
-                    stable_wal_snapshot=self.existing_only and deadline is not None,
+                    # 发现与收口只读现存库：冷 WAL 复核前后代次，不因一次点查造出 WAL/SHM。
+                    stable_wal_snapshot=self.existing_only,
                 ) as conn:
                     conn.row_factory = sqlite3.Row
                     # 统一只读门安装、归因并清除本租期的进度回调；覆盖它会丢失截止证据。

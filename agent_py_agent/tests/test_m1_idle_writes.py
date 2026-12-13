@@ -332,3 +332,93 @@ def test_legacy_early_claim_and_active_wal_visibility(tmp_path):
         assert index.claim_due_owners(now=89, conservative_legacy=True) == []
         assert len(index.claim_due_owners(now=90, conservative_legacy=True)) == 1
         assert index.claim_due_owners(now=90, conservative_legacy=True) == []
+
+
+def test_scheduler_history_installed_checkpoint_and_idle_maintenance(tmp_path):
+    from agent_py_agent.agent.scheduler.history_index import SchedulerHistoryIndex
+
+    source = tmp_path / "history.jsonl"
+    source.write_bytes(b"")
+    owner = {"provider": "feishu", "kind": "user", "id": "fixture"}
+    index = SchedulerHistoryIndex(source, owner, None)
+    assert index.maintain(max_bytes=64, deadline=0)["complete"]
+    before = _mark(tmp_path)
+    reopened = SchedulerHistoryIndex(source, owner, None)
+    assert reopened.checkpoint(deadline=time.monotonic() + 5).complete
+    quiet = reopened.maintain(max_bytes=64, deadline=0)
+    assert quiet["complete"] and not quiet["cleanup_pending"]
+    assert not quiet["rows"] and not quiet["bytes"] and not quiet["purged"]
+    assert tmp_path.stat().st_mtime_ns == before
+    source.write_bytes(b"\n")
+    assert not reopened.checkpoint().complete
+    assert reopened.maintain(max_bytes=64, deadline=0)["cursor"] == 1
+    assert index.checkpoint().complete
+
+
+def test_runtime_idle_closeout_read_and_cursor_rewind(tmp_path):
+    writer = RuntimeRepository(tmp_path / "runtime.db")
+    repo = RuntimeRepository(writer.db_path, existing_only=True)
+    before = _mark(tmp_path)
+    assert repo.next_open_task_runs_reconcile_page() == []
+    assert tmp_path.stat().st_mtime_ns == before
+    key = "task_run_closeout.cursor"
+    with writer.transaction() as db:
+        db.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES(?,?)",
+                   (key, json.dumps({"after_created_at": 123, "after_task_run_id": "prior"})))
+    assert repo.next_open_task_runs_reconcile_page() == []
+    with closing(sqlite3.connect(writer.db_path)) as db:
+        assert db.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone() == ("{}",)
+
+
+@pytest.mark.parametrize("reason", ["sqlite_hot_journal", "projection_generation_changed"])
+def test_history_observation_failure_preserves_writer_recovery(tmp_path, monkeypatch, reason):
+    from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
+    from agent_py_agent.agent.scheduler.history_index import SchedulerHistoryIndex
+
+    source = tmp_path / "history.jsonl"
+    source.write_bytes(b"")
+    owner = {"provider": "local", "kind": "main", "id": "main"}
+    origin = SchedulerHistoryIndex(source, owner, None)
+
+    def busy(*args, **kwargs):
+        raise ProjectionReadUnavailableError(reason, reason=reason, retryable=True)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(SchedulerHistoryIndex, "_probe", busy)
+        with pytest.raises(ProjectionReadUnavailableError):
+            origin.checkpoint()
+        reopened = SchedulerHistoryIndex(source, owner, None)
+        assert reopened.maintain(max_bytes=64, deadline=0)["complete"]
+    assert origin.checkpoint().complete
+
+
+def test_history_transient_generation_retries_without_writable_open(tmp_path, monkeypatch):
+    from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
+    from agent_py_agent.agent.scheduler.history_index import SchedulerHistoryIndex
+
+    source = tmp_path / "history.jsonl"
+    source.write_bytes(b"")
+    index = SchedulerHistoryIndex(source, {}, None)
+    assert index.maintain(max_bytes=64, deadline=0)["complete"]
+    before = _mark(tmp_path)
+    probe = index._probe
+    probes = []
+
+    def once(**kwargs):
+        probes.append(True)
+        if len(probes) == 1:
+            raise ProjectionReadUnavailableError("retry", reason="projection_generation_changed", retryable=True)
+        return probe(**kwargs)
+
+    monkeypatch.setattr(index, "_probe", once)
+    assert index.maintain(max_bytes=64, deadline=0)["complete"]
+    assert len(probes) == 2
+    assert tmp_path.stat().st_mtime_ns == before
+
+    def unknown(**kwargs):
+        raise ProjectionReadUnavailableError("unverified")
+
+    monkeypatch.setattr(index, "_probe", unknown)
+    with pytest.raises(ProjectionReadUnavailableError):
+        index.maintain(max_bytes=64, deadline=0)
+    assert tmp_path.stat().st_mtime_ns == before

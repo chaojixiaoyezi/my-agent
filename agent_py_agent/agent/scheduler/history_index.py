@@ -284,12 +284,50 @@ class SchedulerHistoryIndex:
                 stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
         return tuple(stamps)
 
+    def _probe(self, *, deadline, schema_only=False):
+        """读取可核实的既有续点；构造器只查安装标记，不读历史或解析进度。"""
+        from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
+
+        try:
+            if not self.path.lstat().st_size:
+                return None
+            with readonly_sqlite_connection(
+                self.path, deadline=deadline, stable_wal_snapshot=True, require_private_directory=False,
+            ) as conn:
+                if schema_only:
+                    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
+                                        "AND name='history_job_status_trigger_time'").fetchone()
+                if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_state'").fetchone():
+                    return self._state(conn)
+        except FileNotFoundError:
+            return None
+        except ProjectionReadUnavailableError as exc:
+            if exc.reason != "projection_file_missing":
+                raise
+        return None
+
+    def _probe_for_writer(self, *, deadline, schema_only=False):
+        # 只读预检不能挡住原写者恢复热日志或补建 WAL 侧车。权限、预算与损坏错误仍原样交给调用者。
+        from ..io.readonly_sqlite import ProjectionReadUnavailableError
+
+        for attempt in range(2):
+            try:
+                return self._probe(deadline=deadline, schema_only=schema_only)
+            except ProjectionReadUnavailableError as exc:
+                if not exc.retryable or exc.reason not in {"sqlite_hot_journal", "projection_generation_changed"}:
+                    raise
+                if exc.reason == "sqlite_hot_journal" or attempt:
+                    return None
+                check_io_deadline(deadline)
+
     # LLM: 安装只补齐本owner缺失的投影文件和既有schema，不读取、删除或改写规范历史。
     #      全部DDL在同一事务内创建，最后一个索引存在即schema完整：构造时只做一次只读目录查询，不取写锁、不建索引。
     # 函数用途: 用构造器原有流程创建私有SQLite文件及全部表索引。
     def _install(self, *, deadline=None):
         ensure_private_dir(self.source.parent)
         ensure_private_sqlite_birth(self.path)
+        if self._probe_for_writer(deadline=deadline, schema_only=True):
+            return
         with closing(self._connect(**_deadline_options(deadline))) as conn, conn:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
                             "AND name='history_job_status_trigger_time'").fetchone():
@@ -379,14 +417,8 @@ class SchedulerHistoryIndex:
         check_io_deadline(deadline)
         snapshot = _snapshot(self.source)
         stamp = snapshot["stamp"]
-        try:
-            with closing(self._connect(read_only=True, **_deadline_options(deadline))) as conn:
-                # 创建文件与事务建表之间可以被另一线程读到。
-                has_state = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
-                                         "AND name='history_state'").fetchone()
-                state = self._state(conn) if has_state else {}
-        except FileNotFoundError:
-            state = {}
+        # 创建文件与事务建表之间可以被另一线程读到。
+        state = self._probe(deadline=deadline) or {}
         size = stamp[2] if stamp else 0
         if not stamp:
             # 已见过规范历史的仓库仍沿原准入规则等待来源恢复。
@@ -621,6 +653,14 @@ class SchedulerHistoryIndex:
         total, result = {"complete": False, "rows": 0, "bytes": 0, "purged": 0, "rounds": 0}, {}
         options = _deadline_options(io_deadline)
         backfill_options = {} if io_deadline is None else {"deadline": io_deadline}
+        # 不把残余退代清理当作空载。持原来源门比对完整锚点；换代/追加/旧格式都交还原事务。
+        with locked_json_path(self.source, **options):
+            state = self._probe_for_writer(deadline=io_deadline)
+            if (state and state.get("legacy_retired") and not state.get("stale") and not state.get("rebuilding")
+                    and self._complete(state, _snapshot(self.source))):
+                return {**total, "complete": True, "rounds": 1, "cursor": state["cursor"], "size": state["cursor"],
+                        "generation": state["generation"], "rebuilt_at": state.get("rebuilt_at", 0.0),
+                        "stale": False, "cleanup_pending": False}
         with closing(self._connect(**options)) as conn:
             while not total["rounds"] or (total["bytes"] < max_bytes and time.monotonic() < deadline):
                 if io_deadline is not None:
