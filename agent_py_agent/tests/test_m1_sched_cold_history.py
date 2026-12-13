@@ -409,3 +409,65 @@ def test_planner_lane_handoff_preserves_dispatch_cursor_and_one_history_turn(tmp
     advance(True)
     assert order[-3:] == ["pause", "resumed", "direct"]
     assert progress.phase == 0 and not progress.history_pending and not progress._phase_waits
+
+
+@BOTH
+def test_publication_crossing_slice_deadline_resumes_attach_without_touching_renewal(tmp_path, owner, monkeypatch):
+    from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
+
+    store, thread, _ = _setup(tmp_path / "conversation-fixture")
+    repo = _open(tmp_path, owner)
+    due = repo.due_index = SchedulerDueIndex(tmp_path / "due.sqlite3")
+    service = SchedulerService(repo, conversation_store=store)
+    _create(repo, thread.thread_id, name="已续租的执行")
+    active, = repo.reserve_due_runs(now=1000)
+    claim = repo.claim_run(active["run_id"], lease_seconds=30, now=1001)
+    _create(repo, thread.thread_id, name="发布后让出本片")
+    queued, = repo.reserve_due_runs(now=1002)
+    assert repo.heartbeat_run(active["run_id"], claim["claim_id"], lease_seconds=90, now=1003)
+    projection = due.owner_due_projection(repo.due_owner, deadline=time.monotonic() + 1)
+    clock = [time.monotonic()]
+    published = []
+    original_publish, original_dispatch = store.wakes.raise_signal, dispatch._dispatch_queued_runs
+
+    def publish_then_expire(*args, **kwargs):
+        signal = original_publish(*args, **kwargs)
+        published.append(signal.wake_signal_id)
+        clock[0] += 1
+        return signal
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("queued dispatch consulted the claim clock")
+
+    def guarded_dispatch(*args, **kwargs):
+        with monkeypatch.context() as guard:
+            guard.setattr(repo._claim_clock, "apply_renewals", unexpected)
+            guard.setattr(repo._claim_clock, "write_scope", unexpected)
+            return original_dispatch(*args, **kwargs)
+
+    def step(direct):
+        return service.prepare_tick_slice(now=1004, deadline=clock[0] + 1, limit=16, direct_history=direct)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "monotonic", lambda: clock[0])
+        patch.setattr(store.wakes, "raise_signal", publish_then_expire)
+        patch.setattr(dispatch, "_dispatch_queued_runs", guarded_dispatch)
+        assert step(True) == []
+        signal, = store.wakes.pending()
+        assert signal.root_task_id == queued["run_id"]
+        retained = service._tick_progress.after["dispatch"]
+        assert retained.phase == "attach" and retained.wake_id == signal.wake_signal_id
+        reserved = repo.get_active_run(queued["run_id"])
+        assert reserved["dispatch_reserved"] and not reserved["wake_signal_id"]
+        assert not service._tick_progress._phase_waits
+        assert step(False) == [signal.wake_signal_id]
+
+    assert published == [signal.wake_signal_id]
+    assert [w.wake_signal_id for w in store.wakes.pending()] == published
+    attached = repo.get_active_run(queued["run_id"])
+    assert attached["wake_signal_id"] == signal.wake_signal_id and attached["claim_epoch"] == 0
+    assert attached["dispatch_admitted"] and not attached.get("dispatch_reserved")
+    assert due.owner_due_projection(repo.due_owner, deadline=time.monotonic() + 1) == projection
+    assert repo.get_active_run(active["run_id"])["claim_expires_at"] == 1093
+    assert repo.heartbeat_run(active["run_id"], claim["claim_id"], lease_seconds=90, now=1005)
+    assert repo.get_active_run(active["run_id"])["claim_expires_at"] == 1095
