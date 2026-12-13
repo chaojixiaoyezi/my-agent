@@ -25,9 +25,8 @@ from agent_py_agent.agent.conversation.runtime import (
     BackgroundMainAgentScheduler,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
-from agent_py_agent.agent.gateway_parts import daemon_metadata
+from agent_py_agent.agent.gateway_parts import daemon_metadata, restart_service
 from agent_py_agent.agent.gateway_parts import io as gateway_io
-from agent_py_agent.agent.gateway_parts import restart_service
 from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
