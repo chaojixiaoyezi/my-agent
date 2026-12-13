@@ -23,6 +23,7 @@ from agent_py_agent.agent.gateway_parts.request_worker import admission
 from agent_py_agent.cli import gateway_process as process
 from agent_py_agent.cli import gateway_restart_handover as handover
 from agent_py_agent.cli.models import GatewayRunContext
+from agent_py_agent.tests._restart_marker import consume_for_generation
 
 # 线程与屏障等待上界（秒），只作失败兜底；正常路径由 Event 立即唤醒。
 _WAIT = 5
@@ -149,7 +150,7 @@ def test_planned_restart_hands_parked_foreground_turn_to_successor(tmp_path, mon
             assert cleanup_result["unresolved_operation_refs"] == []
             assert cleanup_result["continuation_refs"] == [_CONTINUATION]
         assert marker["active_turns_at_exit"] == 1
-        assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _p: False) == marker
+        assert consume_for_generation(monkeypatch, context, alive=False) == marker
     finally:
         restart_service.reset_restart_drain_state()
         turn.release.set()
@@ -176,7 +177,7 @@ def test_tool_still_executing_at_cleanup_blocks_unforced_handover(tmp_path, monk
         marker = read_json_file(restart_service.restart_completed_path(context.paths))
         assert [row.get("operation_id") for row in marker["cleanup_result"]["unresolved_operation_refs"]] == ["next-tool"]
         assert cleanup_result["continuation_refs"] == [_CONTINUATION]
-        assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _p: False) is None
+        assert consume_for_generation(monkeypatch, context, alive=False) is None
     finally:
         turn.release.set()
         turn.thread.join(_WAIT)
@@ -203,7 +204,7 @@ def test_continuation_never_overrides_other_cleanup_vetoes(tmp_path, monkeypatch
     assert result["handover_allowed"] is (veto is None)
     assert result["status"] == ("clean_drain" if veto is None else "incomplete")
     assert result["continuation_refs"] == [_CONTINUATION]
-    consumed = restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _p: False)
+    consumed = consume_for_generation(monkeypatch, context, alive=False)
     assert (consumed is not None) is (veto is None)
 
 

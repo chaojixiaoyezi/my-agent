@@ -21,6 +21,7 @@ from agent_py_agent.agent.user_space.owner_resolver import (
 from agent_py_agent.agent.user_space.runtime_paths import resolve_runtime_paths_for_agent
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli import gateway_restart_handover as handover
+from agent_py_agent.tests._restart_marker import consume_for_generation
 
 
 class Clock:
@@ -204,3 +205,27 @@ def test_ordinary_handover_waits_for_exact_exit_without_overriding_vetoes(host, 
     else:
         assert successor["cleanup_result"]["status"] == status
         assert not rs.restart_completed_path(host.paths).exists()
+
+
+@pytest.mark.parametrize("operation", ["restart", "stop_for_update"])
+def test_pending_wake_needs_final_approval_and_original_exit(host, monkeypatch, operation):
+    request = submit(host, operation)["request"]
+    refs = [{"resume": True, "pending_wake": "wake", "lane": "lane"}]
+
+    def verify(items, *, deadline):
+        assert items == refs
+        return []
+
+    host.background_shutdown = SimpleNamespace(verify_restart_resume=verify)
+    marker = rs.mark_restart_drained(
+        host.paths, {**request, "background_resume_refs": refs}, old_pid=17, old_process_started_at=1,
+        old_process_identity=host.process_identity, active_turns_at_exit=1, cleanup_result={"status": "pending"},
+    )
+    assert consume_for_generation(monkeypatch, host, alive=False) is None
+    result = handover.finalize_restart_cleanup(host, marker, {
+        "drain_complete": False, "background_blockers": [{"reason": "background_slice_running", "ref": "lane"}],
+    })
+    assert result["status"] == "safe_background_handoff"
+    assert consume_for_generation(monkeypatch, host, alive=True) is None
+    assert consume_for_generation(monkeypatch, host, alive=None) is None
+    assert consume_for_generation(monkeypatch, host, alive=False)["background_resume_refs"] == refs

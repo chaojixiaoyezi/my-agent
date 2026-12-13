@@ -14,6 +14,7 @@ import pytest
 from agent_py_agent.agent.concurrency import restart_gate
 from agent_py_agent.agent.gateway_parts import restart_service as service
 from agent_py_agent.cli.gateway_process import _join_gateway_loops
+from agent_py_agent.tests._restart_marker import consume_for_generation
 
 
 @pytest.fixture(autouse=True)
@@ -148,7 +149,7 @@ def test_handoff_preserves_model_refs_and_rejects_unknown_operations(tmp_path, m
 
     paths = gateway_paths_from_root(tmp_path / "gateway")
     paths.root.mkdir()
-    identity = {"pid": os.getpid(), "instance_id": "original"}
+    identity = {"pid": os.getpid(), "host_id": "fixture", "start_time": "original-birth"}
     context = SimpleNamespace(paths=paths, process_identity=identity, agent=SimpleNamespace())
     write_json_file_atomic(paths.state, {"pid": os.getpid(), "process_identity": identity, "started_at": 1.0})
     marker = service.mark_restart_drained(paths, {"request_id": "original", "restart_mode": "fast"},
@@ -161,16 +162,16 @@ def test_handoff_preserves_model_refs_and_rejects_unknown_operations(tmp_path, m
         "unresolved_operation_refs": [foreground],
     })
     assert result["handover_allowed"] is allowed
-    assert service.consume_restart_marker(paths, old_pid_alive=lambda pid: True) is None
+    assert consume_for_generation(monkeypatch, context, alive=True) is None
     if allowed:
         assert result["status"] == "safe_model_handoff"
         assert blocker in result["continuation_refs"]
         assert result["predecessor_exit_required"]
-        successor = service.consume_restart_marker(paths, old_pid_alive=lambda pid: False)
+        successor = consume_for_generation(monkeypatch, context, alive=False)
         assert successor["cleanup_result"]["continuation_refs"] == result["continuation_refs"]
     else:
         assert blocker in result["unresolved_operation_refs"]
-        assert service.consume_restart_marker(paths, old_pid_alive=lambda pid: False) is None
+        assert consume_for_generation(monkeypatch, context, alive=False) is None
 
 
 def test_bounded_call_purpose_defaults_unknown_and_cannot_be_reassigned():
@@ -194,6 +195,7 @@ from types import SimpleNamespace
 from agent_py_agent.agent.backends.bounded_call import call_with_deadline, BoundedCallTimeoutError
 from agent_py_agent.agent.conversation.background_shutdown import model_shutdown_blockers
 from agent_py_agent.agent.gateway_parts import restart_service as service
+from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.cli import gateway_restart_handover as handover
@@ -203,7 +205,7 @@ try:
                     resource_key='original-model',purpose='model')
 except BoundedCallTimeoutError:
  pass
-identity={'pid':os.getpid(),'instance_id':'original'}
+identity=build_process_identity()
 write_json_file_atomic(paths.state,{'pid':os.getpid(),'process_identity':identity,'started_at':1.0})
 context=SimpleNamespace(paths=paths,process_identity=identity,agent=SimpleNamespace())
 t0=time.monotonic()
