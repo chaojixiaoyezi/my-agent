@@ -5,11 +5,14 @@ from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace as NS
 
+import pytest
+
 from agent_py_agent.agent.conversation import runtime
 from agent_py_agent.agent.conversation.background_shutdown import BackgroundShutdown
 from agent_py_agent.agent.scheduler.dispatch import SchedulerTickProgress
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.test_conveyor_m19_segment_yield import _supervisor_with_ready_owners
+from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import OWNERS, _case
 
 FEISHU = "providers/feishu/users/ou_m1_lane"
 MAIN = "local/main"
@@ -37,7 +40,8 @@ def _scheduler_with_slices(monkeypatch, plan, *, waits=()):
     slices = iter(plan)
     state = {"continuable": False, "calls": 0}
 
-    def tick_slice(*, now, deadline):
+    def tick_slice(*, now, deadline, direct_history=False):
+        assert direct_history  # 车道不碰规划线程独占的 Gateway 历史修复状态
         state["calls"] += 1
         wake_ids, state["continuable"] = next(slices)
         return wake_ids
@@ -203,3 +207,17 @@ def test_planner_never_blocks_on_cold_builds_and_reticks_while_work_settles(monk
     supervisor._inflight[(loops._BASE_SCHEDULER_KEY, loops._SCHEDULER_LANE_ID)] = Future()
     supervisor._submit_ready_thread_ticks()
     assert supervisor._thread_plan_remaining >= 1  # 调度车道在途同样按分片节拍收割
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_lane_slices_advance_history_directly_for_feishu_and_main(tmp_path, owner):
+    # 规划线程独占 Gateway 单工历史修复的状态；调度车道在后台池里只走本 owner 仓库自己的历史分片。
+    agent, _repo, _job = _case(tmp_path, owner)
+    service = agent.scheduler_service
+    gateway_calls = []
+    service._gateway_history_repair = lambda **kw: gateway_calls.append(kw) or {"complete": False}
+    service._tick_progress = SchedulerTickProgress()
+    service.prepare_tick_slice(now=time.time(), deadline=time.monotonic() + 30, limit=16, direct_history=True)
+    assert gateway_calls == [] and service._tick_progress.phase == 0
+    service.prepare_tick_slice(now=time.time(), deadline=time.monotonic() + 30, limit=16)
+    assert len(gateway_calls) == 1

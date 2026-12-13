@@ -5380,7 +5380,7 @@ class _BackgroundSchedulerTickMixin:
         self._note_gateway_scheduler_wake_ids(self._scheduler_tick_slice(now=now, deadline=deadline))
 
     # 函数用途: 推进一片调度拍并返回新发唤醒编号；提示由调用线程合并（Gateway 调度车道交回规划线程合并）。
-    def _scheduler_tick_slice(self, *, now: float, deadline: float | None = None) -> list[str]:
+    def _scheduler_tick_slice(self, *, now: float, deadline: float | None = None, direct_history=False) -> list[str]:
         if self.scheduler_service is None:
             return []
         from ..assets import AssetLockBusy
@@ -5414,6 +5414,7 @@ class _BackgroundSchedulerTickMixin:
                 else:
                     wake_ids = self.scheduler_service.prepare_tick_slice(
                         now=now, deadline=deadline, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT,
+                        **({"direct_history": True} if direct_history else {}),
                     )
         except (OwnerQuotaUnavailable, SchedulerStoreBusyError, AssetLockBusy) as exc:
             if isinstance(exc, OwnerQuotaUnavailable):
@@ -5440,7 +5441,8 @@ class _BackgroundSchedulerTickMixin:
             self._gateway_scheduler_wake_ids = tuple(dict.fromkeys((*previous, *wake_ids)))[:PENDING_WAKE_CONSUME_LIMIT_COUNT]
 
     # LLM: Gateway 调度车道在有界后台池里调用；同一 owner 同时至多一条（规划线程按在途车道键去重）。
-    #   每片仍守原 STORAGE_LANE_SLICE_MS 预算与阶段退避，只是本轮未完的阶段直接续下一片，不再等下一次规划访问。
+    #   每片仍守原 STORAGE_LANE_SLICE_MS 预算与阶段退避，只是本轮未完的阶段直接续下一片，不再等下一次规划访问；
+    #   历史索引分片在本车道直接推进（Gateway 单工历史修复的状态只归规划线程，车道不碰）。
     # 函数用途: 背靠背推进本 owner 的调度拍分片，直到本轮无可续分片、停机或车道期限；返回新发唤醒编号由规划线程合并。
     def advance_scheduler_runs(self, *, deadline: float, stopping=lambda: False) -> list[str]:
         service = self.scheduler_service
@@ -5448,7 +5450,7 @@ class _BackgroundSchedulerTickMixin:
         for _ in range(SCHEDULER_LANE_SLICE_COUNT if service is not None else 0):
             if stopping():
                 break
-            wake_ids.extend(self._scheduler_tick_slice(now=time.time(), deadline=deadline))
+            wake_ids.extend(self._scheduler_tick_slice(now=time.time(), deadline=deadline, direct_history=True))
             wait = getattr(self, "_scheduler_storage_wait", None)
             # 存储等待退避中或本轮已无可续分片时交回规划线程，不空转到期限。
             if (time.monotonic() >= deadline or not service.tick_slice_continuable()
