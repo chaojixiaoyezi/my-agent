@@ -57,7 +57,9 @@ class CollaborationHistoryIndex:
     # LLM: 原case和名册不动，缺cases目录视为无旧case；尚有来源时保持partial并沿原后台回填。
     # 函数用途: 在当前连接安装原投影表和覆盖标记。
     def _install(self, db):
+        # executescript 在入口提交上一事务；两组表放在同一个显式事务里，由 connect 复核身份后提交。
         db.executescript("""
+                    BEGIN;
                     CREATE TABLE IF NOT EXISTS agents (
                         agent_id TEXT PRIMARY KEY, payload TEXT NOT NULL, source TEXT NOT NULL
                     );
@@ -111,8 +113,24 @@ class CollaborationHistoryIndex:
                     CREATE INDEX IF NOT EXISTS remaining_inventory ON inventory(done,seq);
                     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS roster_seen (agent_id TEXT PRIMARY KEY);
+                    CREATE TABLE IF NOT EXISTS handoff_rows (
+                        seq INTEGER PRIMARY KEY, case_id TEXT NOT NULL, item_id TEXT NOT NULL,
+                        state TEXT NOT NULL, actor TEXT NOT NULL, payload TEXT NOT NULL,
+                        UNIQUE(case_id,item_id)
+                    );
+                    CREATE INDEX IF NOT EXISTS handoff_case_order ON handoff_rows(case_id,seq);
+                    CREATE TABLE IF NOT EXISTS handoff_routes (
+                        scope TEXT NOT NULL, case_id TEXT NOT NULL, seq INTEGER NOT NULL
+                            REFERENCES handoff_rows(seq) ON DELETE CASCADE,
+                        PRIMARY KEY(scope,case_id,seq)
+                    ) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS handoff_counts (scope TEXT PRIMARY KEY, n INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS handoff_sources (case_id TEXT PRIMARY KEY, signature TEXT);
+                    CREATE INDEX IF NOT EXISTS handoff_dirty ON handoff_sources(case_id) WHERE signature IS NULL;
         """)
-        self._install_handoffs(db)
+        if not db.execute("SELECT 1 FROM meta WHERE key='handoffs_complete'").fetchone():
+            complete = "0" if (self.root / "handoff_items").exists() else "1"
+            db.execute("INSERT INTO meta VALUES ('handoffs_complete',?)", (complete,))
         if not db.execute("SELECT 1 FROM meta WHERE key='cases_complete'").fetchone():
             try:
                 with os.scandir(self.root / "cases") as entries:
@@ -133,26 +151,6 @@ class CollaborationHistoryIndex:
                 raise
         self._install(db)
         return True
-
-    def _install_handoffs(self, db):
-        db.executescript("""
-            CREATE TABLE IF NOT EXISTS handoff_rows (
-                seq INTEGER PRIMARY KEY, case_id TEXT NOT NULL, item_id TEXT NOT NULL,
-                state TEXT NOT NULL, actor TEXT NOT NULL, payload TEXT NOT NULL,
-                UNIQUE(case_id,item_id)
-            );
-            CREATE INDEX IF NOT EXISTS handoff_case_order ON handoff_rows(case_id,seq);
-            CREATE TABLE IF NOT EXISTS handoff_routes (
-                scope TEXT NOT NULL, case_id TEXT NOT NULL, seq INTEGER NOT NULL
-                    REFERENCES handoff_rows(seq) ON DELETE CASCADE,
-                PRIMARY KEY(scope,case_id,seq)
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS handoff_counts (scope TEXT PRIMARY KEY, n INTEGER NOT NULL);
-            CREATE TABLE IF NOT EXISTS handoff_sources (case_id TEXT PRIMARY KEY, signature TEXT);
-            CREATE INDEX IF NOT EXISTS handoff_dirty ON handoff_sources(case_id) WHERE signature IS NULL;
-        """)
-        complete = "0" if (self.root / "handoff_items").exists() else "1"
-        db.execute("INSERT OR IGNORE INTO meta VALUES ('handoffs_complete',?)", (complete,))
 
     @contextmanager
     def _read_handoffs(self):

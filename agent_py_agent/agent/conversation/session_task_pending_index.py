@@ -2,8 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import sqlite3
 
-from .session_list_index import SessionListIndex, _stamp
+from .session_list_index import SessionListIndex, _is_readonly_fallback_sqlite_error, _stamp
 
 
 class LearningDebtShapeError(ValueError):
@@ -83,6 +84,22 @@ class SessionTaskPendingIndex(SessionListIndex):
     def _open_projection(self, *, timeout=5.0, projection_page=False):
         return super()._open_projection(timeout=timeout, projection_page=projection_page)
 
+    def refresh_page(self, *, budget) -> dict:
+        """无定位行的已发布空页没有需要轮转的文件，目录、脏标记或代次变化即回原有界修复。"""
+        with self._task_page_snapshot(blocking=False) as conn:
+            if conn is not None:
+                try:
+                    if (self._meta(conn, "page_epoch")
+                            and not conn.execute("SELECT 1 FROM task_references LIMIT 1").fetchone()
+                            and not conn.execute("SELECT 1 FROM entries LIMIT 1").fetchone()
+                            and self._readonly_index_ready(conn)[0]):
+                        return {"coverage": "complete", "generation": self._page_generation(conn),
+                                "publication_position": int(self._meta(conn, "task_change_position", "0"))}
+                except sqlite3.DatabaseError as exc:
+                    if not _is_readonly_fallback_sqlite_error(exc):
+                        raise
+        return super().refresh_page(budget=budget)
+
     # LLM: 仍用原目录 stamp 和分批枚举；仅在一轮完整回填结束时清理失效定位，不给热页加全表扫描。
     # 函数用途: 随原回填代次清理全量引用表中已经删除的任务。
     def _refresh(self, conn, *, budget=None, ensure_progress=False):
@@ -143,7 +160,8 @@ class SessionTaskPendingIndex(SessionListIndex):
             if budget is not None:
                 budget.charge(entries=1)
             last = row["path"]
-        self._put_meta(conn, "reference_probe_after", last)
+        if after != last:
+            self._put_meta(conn, "reference_probe_after", last)
         if changed:
             self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
         return changed

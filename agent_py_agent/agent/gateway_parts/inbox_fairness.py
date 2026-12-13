@@ -703,9 +703,20 @@ def _reap_page(paths, limit, hints=None, slice_ms=None):
             return False, None if proof[1] is None else max(0.0, proof[1] - time.time())
 
         def _probe_next(_key):
-            with _connect(paths, wait=wait) as conn:
-                if conn is None:
+            from ..io.readonly_sqlite import readonly_sqlite_connection
+
+            path = _ledger(paths)
+            if _hot_identity(path) is None:
+                raise _InboxReapDone((False, None))
+            # 只读探针沿用原短预算，核实账本代次；实际退票仍走写连接及票据 CAS。
+            with readonly_sqlite_connection(
+                path, timeout=wait, deadline=min(deadline, time.monotonic() + wait), stable_wal_snapshot=True,
+            ) as conn:
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
                     raise _InboxReapDone((False, None))
+                if version != 1:
+                    raise OSError("gateway inbox ledger schema is unsupported")
                 older = conn.execute(
                     f"{columns} WHERE probe_at <= ? ORDER BY probe_at LIMIT ?", (now, limit),
                 ).fetchall()

@@ -74,7 +74,9 @@ from ..agent.gateway_parts.io import (
     update_json_file_atomic,
     write_json_file_atomic,
 )
-from ..agent.gateway_parts.lease_service import GATEWAY_HEARTBEAT_INTERVAL_SECONDS
+from ..agent.gateway_parts.lease_service import (
+    GATEWAY_HEARTBEAT_INTERVAL_SECONDS as _REQUEST_LEASE_INTERVAL_SECONDS,
+)
 from ..agent.gateway_parts.loop_health import (
     DISPATCHER_STALL_TIMEOUT_SECONDS,
     collect_segment_stages,
@@ -8290,7 +8292,7 @@ def _positive_int_config(agent: SimpleAgent, key: str, *, default: int) -> int:
 #   两处调用方都用它再推导 lease 秒数，改公式要一起看。
 # 函数用途: 算后台主循环每拍等多久（默认算出 1 秒）。
 def _background_main_poll_interval() -> float:
-    return max(1.0, min(5.0, GATEWAY_REQUEST_POLL_INTERVAL_SECONDS, GATEWAY_HEARTBEAT_INTERVAL_SECONDS))
+    return max(1.0, min(5.0, GATEWAY_REQUEST_POLL_INTERVAL_SECONDS, _REQUEST_LEASE_INTERVAL_SECONDS))
 
 
 # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
@@ -8342,7 +8344,11 @@ class _RecoverThrottle:
         self._next_at = min(self._next_at, time.monotonic() + delay)
 
 
-# LLM: 心跳文件写入循环：节奏是 lease_service.GATEWAY_HEARTBEAT_INTERVAL_SECONDS（至少 1 秒），写失败只记日志不退出；
+# 网关文件心跳与单请求续租拆开；十秒仍短于进程心跳的十五秒存活观察窗。
+GATEWAY_HEARTBEAT_INTERVAL_SECONDS = 10.0
+
+
+# LLM: 心跳文件写入循环：写失败只记日志不退出；
 #   载荷字段与代际锚点见 _write_gateway_heartbeat。
 # 函数用途: Gateway 主进程的心跳线程主体，stop_event 置位后退出。
 def _gateway_heartbeat_loop(context: GatewayRunContext, stop_event: threading.Event) -> None:

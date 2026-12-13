@@ -72,12 +72,25 @@ class SchedulerSourceOwnerIndex:
         return bool(row and row[0] == 'complete')
 
     def mark_source_discovery_complete(self, *, expected_epoch=None):
+        def complete(conn):
+            row = conn.execute(
+                "SELECT value, EXISTS(SELECT 1 FROM scheduler_due_meta "
+                "WHERE key='event_source_discovery_v1' AND value='complete') "
+                "FROM scheduler_due_meta WHERE key='event_source_epoch_v1'"
+            ).fetchone()
+            if not row or expected_epoch is not None and row[0] != expected_epoch:
+                raise SourceOwnerIndexError('EVENT_SOURCE_INDEX_EPOCH_CHANGED')
+            return bool(row[1])
+
+        # 同快照核对 epoch 和完成标记；新代次第一次发表仍在写锁内重查。
+        with _source_connection(self) as conn:
+            if complete(conn):
+                return
         with closing(self._connect()) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
-            epoch = conn.execute("SELECT value FROM scheduler_due_meta WHERE key='event_source_epoch_v1'").fetchone()
-            if not epoch or expected_epoch is not None and epoch[0] != expected_epoch:
-                raise SourceOwnerIndexError('EVENT_SOURCE_INDEX_EPOCH_CHANGED')
-            conn.execute("INSERT OR REPLACE INTO scheduler_due_meta(key,value,updated_at) VALUES ('event_source_discovery_v1','complete',0)")
+            if not complete(conn):
+                conn.execute("INSERT OR REPLACE INTO scheduler_due_meta(key,value,updated_at) "
+                             "VALUES ('event_source_discovery_v1','complete',0)")
 
     def source_owner_page(self, event, *, after=None):
         """一次只取一个精确来源的 owner；不按历史或整个 owner 树枚举。"""
@@ -153,7 +166,7 @@ def _source_owner_key(owner):
 @contextmanager
 def _source_connection(index):
     try:
-        with closing(index._connect()) as conn:
+        with index._read_connection() as conn:
             yield conn
     except (OSError, sqlite3.Error) as exc:
         raise SourceOwnerIndexError('EVENT_SOURCE_INDEX_UNAVAILABLE') from exc

@@ -7,7 +7,7 @@ import sqlite3
 import threading
 import time
 from collections import deque
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -295,9 +295,19 @@ class OwnerActivityIndex:
                 last_activity_at=MAX(COALESCE(last_activity_at,excluded.last_activity_at),excluded.last_activity_at)""",
                 (*owner_key(owner), at))
 
+    @contextmanager
+    def _read_connection(self):
+        from .io.readonly_sqlite import readonly_sqlite_connection
+
+        with readonly_sqlite_connection(
+            self.path, stable_wal_snapshot=True, require_private_directory=False,
+        ) as conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
+
     def row(self, owner):
         key = owner_key(owner)
-        with closing(self._connect()) as conn:
+        with self._read_connection() as conn:
             row = conn.execute("SELECT * FROM owner_activity WHERE provider=? AND owner_kind=? AND owner_id=?", key).fetchone()
             if row is None:
                 return None
@@ -307,7 +317,7 @@ class OwnerActivityIndex:
     def due_owners(self, kind, *, now, limit):
         """只取某类期限已到的头部（按期限先后、有界）；一次短连接，不逐owner读行。"""
         column = _DEADLINES[kind]
-        with closing(self._connect()) as conn:
+        with self._read_connection() as conn:
             return [tuple(row) for row in conn.execute(
                 f"SELECT provider,owner_kind,owner_id FROM owner_activity WHERE {column}<=? ORDER BY {column} LIMIT ?",
                 (now, max(1, int(limit))),
@@ -341,7 +351,7 @@ class OwnerActivityIndex:
         limit = max(1, int(limit))
         positions = positions or {}
         following = {}
-        with closing(self._connect()) as conn:
+        with self._read_connection() as conn:
             def frontier(index, predicate, stamp, ceiling, *, by_owner=False):
                 if positions and index not in positions:
                     return deque()  # 这一前沿已经耗尽。

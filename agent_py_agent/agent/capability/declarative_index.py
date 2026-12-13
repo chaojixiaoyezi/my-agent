@@ -6,15 +6,26 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from ..common.nofollow_fs import (
+    ManagedFileReadLimitExceeded,
+    read_bytes_beneath,
+    write_bytes_atomic_beneath,
+)
+
 
 # LLM: 此叶子只发布共享role-template派生索引，原load_role_template_store等读取不加门；不据路径猜权限。
 # 函数用途: 建目录写共享索引之前拒绝受限写者，默认写法与返回数量不变。
 def _write_index(index_jsonl: Path, records: list[dict[str, object]]) -> int:
     index_jsonl.parent.mkdir(parents=True, exist_ok=True)
-    index_jsonl.write_text(
-        "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records),
-        encoding="utf-8",
-    )
+    payload = "".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records).encode("utf-8")
+    # 比较磁盘字节而非进程内上次结果；缺失、换代或其它进程改过的索引仍能修复。
+    target = (index_jsonl.name,)
+    try:
+        matches = read_bytes_beneath(index_jsonl.parent, target, max_bytes=len(payload)) == payload
+    except (FileNotFoundError, ManagedFileReadLimitExceeded):
+        matches = False
+    if not matches:
+        write_bytes_atomic_beneath(index_jsonl.parent, target, payload)
     return len(records)
 
 

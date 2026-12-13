@@ -8,6 +8,7 @@ import json
 import math
 import os
 import sqlite3
+import stat
 import threading
 from contextlib import contextmanager
 from pathlib import Path
@@ -64,7 +65,7 @@ class GuidancePendingIndex(ObservationIndex):
     #   busy_timeout 与安装核对在 prepare 里按次执行，物理连接在作用域里复用、可跨线程停放（按类区分开启方）。
     # 函数用途: 打开一次私有SQLite事务，必要时仅重建损坏投影。
     @contextmanager
-    def _connection(self, *, blocking=True, deadline=None):
+    def _connection(self, *, blocking=True, deadline=None, immediate=True):
         check_io_deadline(deadline)
         ensure_private_dir(self.path.parent)
         with locked_json_path(self.path, blocking=blocking, deadline_s=deadline if blocking else None):
@@ -73,7 +74,8 @@ class GuidancePendingIndex(ObservationIndex):
                 fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
                 os.close(fd)
             _identity(self.path)
-            os.chmod(self.path, 0o600, follow_symlinks=False)
+            if stat.S_IMODE(self.path.lstat().st_mode) != 0o600:
+                os.chmod(self.path, 0o600, follow_symlinks=False)
             for suffix in ('-wal', '-shm', '-journal'):
                 _identity(Path(str(self.path) + suffix))
             try:
@@ -83,7 +85,7 @@ class GuidancePendingIndex(ObservationIndex):
                                        shared=(type(self).__qualname__, 'write'),
                                        prepare=lambda conn: self._prepare_bounded(conn, blocking, deadline)) as conn:
                     try:
-                        conn.execute('BEGIN IMMEDIATE')
+                        conn.execute('BEGIN IMMEDIATE' if immediate else 'BEGIN')
                         yield conn
                         check_io_deadline(deadline)
                         conn.commit()
@@ -295,7 +297,8 @@ class GuidancePendingIndex(ObservationIndex):
     # 函数用途: 从已提交规范回执维护目标/状态/次序投影。
     def publish(self, receipt, *, blocking=True, deadline=None):
         entry = receipt.entry
-        with self._connection(blocking=blocking, deadline=deadline) as conn:
+        # 持原索引锁读同一快照，只有投影真变化才升级为写事务；队列追加仍须预先持写锁。
+        with self._connection(blocking=blocking, deadline=deadline, immediate=False) as conn:
             row = conn.execute('SELECT sequence FROM entries WHERE id=?', (entry.guidance_id,)).fetchone()
             sequence = row[0] if row else -1
             previous = conn.execute('SELECT target_type,target_id,status,sequence FROM pending WHERE id=?', (entry.guidance_id,)).fetchone()
@@ -355,7 +358,7 @@ class GuidancePendingIndex(ObservationIndex):
     # 函数用途: 推进一个目标的恢复切片，返回(是否完整, 已就地读出的结果或 None)。
     def _refresh(self, target_type, target_id, read=None):
         dirty_complete = self._repair_dirty(target=(target_type, target_id))
-        with self._connection() as conn:
+        with self._connection(immediate=False) as conn:
             ack_complete = self._prepare_acks(conn)
             queue_complete = self._queue_slice(conn, target_type, target_id)
             rows = conn.execute("SELECT e.* FROM entries e JOIN pending p ON e.id=p.id WHERE p.target_type=? AND p.target_id=? AND p.status='unknown' ORDER BY p.sequence LIMIT 64", (target_type, target_id)).fetchall()
@@ -369,7 +372,7 @@ class GuidancePendingIndex(ObservationIndex):
                 if receipt is None or receipt.entry.guidance_id != row['id']:
                     raise DataCorruptionError('guidance indexed receipt is missing or mismatched')
                 self.publish(receipt)
-        with self._connection() as conn:
+        with self._connection(immediate=False) as conn:
             unknown = conn.execute("SELECT 1 FROM pending WHERE target_type=? AND target_id=? AND status='unknown' LIMIT 1", (target_type, target_id)).fetchone()
         return bool(dirty_complete and ack_complete and queue_complete and not unknown), None
 
@@ -487,7 +490,7 @@ class GuidancePendingIndex(ObservationIndex):
         if not complete:
             raise GuidanceIndexIncomplete('guidance index recovery is partial; retry continues its cursor')
         if found is None:
-            with self._connection() as conn:
+            with self._connection(immediate=False) as conn:
                 found = self._target_rows(conn, target_type, target_id, limit, include_delivered)
         rows, errors = found
         if not rows and not errors:

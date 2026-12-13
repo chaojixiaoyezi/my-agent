@@ -125,22 +125,31 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         with _DUE_LISTENER_LOCK:
             return _DUE_LISTENER_FAILURES.get(str(self.path), 0)
 
+    @contextmanager
+    def _read_connection(self, *, deadline=None):
+        """仅观察既有到期索引；冷 WAL 从已核实的快照读取，热 WAL 仍由 SQLite 协调。"""
+        from ..io.readonly_sqlite import readonly_sqlite_connection
+
+        with readonly_sqlite_connection(
+            self.path, deadline=deadline, timeout=10.0, stable_wal_snapshot=True, require_private_directory=False,
+        ) as conn:
+            yield conn
+
     def next_due_at(self, owner=None, *, deadline=None, conservative_legacy=False) -> float | None:
         """返回可再次领取的时间，保留现有有效租约而不制造忙醒。"""
         where, args = "", ()
         if owner is not None:
             where = "WHERE provider=? AND owner_kind=? AND owner_id=?"
             args = _owner_key(owner) if isinstance(owner, dict) else tuple(owner)
-        options = {} if deadline is None else {"deadline": deadline}
-        with closing(self._connect(**options)) as conn:
-            row = conn.execute(f"SELECT MIN(MAX(next_due_at,lease_until)) FROM scheduler_due_owners {where}", args).fetchone()
-            legacy = None
+        with self._read_connection(deadline=deadline) as conn:
+            query = f"SELECT MIN(MAX(next_due_at,lease_until)) FROM scheduler_due_owners {where}"
             if conservative_legacy and owner is None:
-                legacy = conn.execute(
-                    f"SELECT MIN(MAX(next_due_at - {_LEGACY_MONITOR_JITTER_WINDOW_SECONDS}, lease_until)) "
+                # 一条语句、同一快照，两侧均保留原有 MIN 表达式索引。
+                query += (
+                    f"UNION ALL SELECT MIN(MAX(next_due_at - {_LEGACY_MONITOR_JITTER_WINDOW_SECONDS}, lease_until)) "
                     "FROM scheduler_due_owners WHERE projection_at IS NOT updated_at"
-                ).fetchone()[0]
-        return min((float(due) for due in (row[0], legacy) if due is not None), default=None)
+                )
+            return min((float(due) for due, in conn.execute(query, args) if due is not None), default=None)
 
     def _notify_due_change(self, owner, *, deadline=None, wake_before=None):
         key = str(self.path)
@@ -259,7 +268,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
     def owner_due_projection(self, owner: dict[str, object], *, deadline: float) -> tuple[float, float] | None:
         """点查已发表到期与代次，派发租约单独保留，不作为原账覆盖证明。"""
         try:
-            with closing(self._connect(deadline=deadline)) as conn:
+            with self._read_connection(deadline=deadline) as conn:
                 row = conn.execute(
                     "SELECT next_due_at, updated_at FROM scheduler_due_owners "
                     "WHERE provider=? AND owner_kind=? AND owner_id=?",
@@ -277,7 +286,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         from .repository import SchedulerRepository, SchedulerStateError
 
         deadline = time.monotonic() + slice_seconds
-        with closing(self._connect(deadline=deadline)) as conn:
+        with self._read_connection(deadline=deadline) as conn:
             rows = conn.execute(
                 "SELECT provider, owner_kind, owner_id, next_due_at, updated_at FROM scheduler_due_owners "
                 "WHERE projection_at IS NOT updated_at AND projection_retry_at <= ? "
@@ -323,7 +332,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                     )
                 _LOGGER.warning("SCHEDULER_DUE_PROJECTION_RETRY reason=%s next_action=retry_projection",
                                 getattr(exc, "error_code", type(exc).__name__))
-        with closing(self._connect(deadline=time.monotonic() + slice_seconds)) as conn:
+        with self._read_connection(deadline=time.monotonic() + slice_seconds) as conn:
             retry_at = conn.execute(
                 "SELECT MIN(projection_retry_at) FROM scheduler_due_owners WHERE projection_at IS NOT updated_at",
             ).fetchone()[0]
@@ -369,15 +378,19 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
             if conservative_legacy:
                 from ..io.verified_read_cache import read_verified_projection_keys
 
-                # 只复用带库和侧车代次证明的索引下界，不缓存可领取行。普通与旧账任一
-                # 可领取时，MAX(next_due_at, lease_until) 必不超过当前时间加完整旧错峰窗。
-                # 临界值仍进原事务；迁移、发布、租约或换库导致的指纹变化均重新点查。
+                # 沿用原侧车代次证明。仅旧账提前；已知未来的当前投影不因错峰窗进入空写事务。
                 first = read_verified_projection_keys(
-                    self.path, ("first",), lambda _: self.next_due_at(), scope="scheduler_due_claim",
+                    self.path, ("first",), lambda _: self.next_due_at(conservative_legacy=True),
+                    scope="scheduler_due_claim",
                 )["first"]
-                if first is None or first > current + _LEGACY_MONITOR_JITTER_WINDOW_SECONDS:
+                if first is None or first > current:
                     return []
             with closing(self._connect()) as conn, conn:
+                if not conservative_legacy and conn.execute(
+                    "SELECT 1 FROM scheduler_due_owners WHERE next_due_at<=? AND lease_until<=? LIMIT 1",
+                    (current, current),
+                ).fetchone() is None:
+                    return []
                 conn.execute("BEGIN IMMEDIATE")
                 rows = conn.execute(
                     """

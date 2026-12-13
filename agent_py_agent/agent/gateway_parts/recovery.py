@@ -102,7 +102,7 @@ _TERMINAL_RETRY: OrderedDict[Path, tuple[int, int, float]] = OrderedDict()
 _TERMINAL_SYNCED: OrderedDict[Path, tuple[object, str]] = OrderedDict()
 # 预结算完成后仍须重核输入；缓存只省去同一规范版本的重复预结算。
 _TERMINAL_GUIDANCE_PROGRESS: OrderedDict[Path, tuple[int, str]] = OrderedDict()
-# 游标写门忙时，同一进程可从刚访问的位置继续；磁盘版本变化后重新对齐。
+# 游标写门忙或合并位置写入时，同一进程可从刚访问的位置继续；磁盘版本变化后重新对齐。
 _TERMINAL_VISIT_PROGRESS: OrderedDict[Path, tuple[tuple, str]] = OrderedDict()
 _ACTIVE_TURN_RECOVERY_SCHEMA = "gateway_active_turn_recovery.v1"
 GATEWAY_SAFE_RESTART_CAUSE = "gateway_safe_restart"
@@ -1870,7 +1870,7 @@ def _write_terminal_projection_cursor(
 
 
 # LLM: S5-1c P3：游标除 updated_at 外的全部字段与盘上上一份相同就不再原子重写（稳态每拍省一次锁+临时文件+rename）；
-#   读不出、schema不同或任一字段不同都照常写，updated_at 不参与任何判断。
+#   读不出、schema不同或任一字段不同都照常写，updated_at 仅用于限制单纯位置的落盘频率。
 # 函数用途: 判断本拍游标状态是否与盘上已有游标完全相同。
 def _terminal_projection_cursor_unchanged(previous: dict, state: _TerminalProjectionCursor) -> bool:
     return bool(
@@ -2297,16 +2297,25 @@ def _repair_gateway_terminal_projection_page(
             quarantined=quarantined,
         )
         if not _terminal_projection_cursor_unchanged(cursor, state):
-            checkpoint_deferred = _checkpoint_terminal_visit(cursor_path, state, deadline)
-            budget_exhausted = budget_exhausted or checkpoint_deferred
-            contended = checkpoint_deferred
+            # 只有访问位置是可重放提示。欠账、隔离数、目录代次及全扫完成仍立即成组发表。
+            updated_at = cursor.get("updated_at")
+            coalesce = (deadline is not None and not full_scan and type(updated_at) is float
+                        and 0 <= now_epoch - updated_at < 60.0
+                        and _terminal_projection_cursor_unchanged({**cursor, "last_name": last_name}, state))
+            contended = not coalesce and _checkpoint_terminal_visit(cursor_path, state, deadline)
+            budget_exhausted = budget_exhausted or contended
             with _TERMINAL_RETRY_GATE:
-                if checkpoint_deferred:
+                if coalesce or contended:
                     _TERMINAL_VISIT_PROGRESS[cursor_path] = (cursor_generation, last_name)
                     _TERMINAL_VISIT_PROGRESS.move_to_end(cursor_path)
                     if len(_TERMINAL_VISIT_PROGRESS) > _TERMINAL_CANDIDATES_CACHE_MAX_COUNT:
                         _TERMINAL_VISIT_PROGRESS.popitem(last=False)
                 else:
+                    _TERMINAL_VISIT_PROGRESS.pop(cursor_path, None)
+        elif visit is not None:
+            # 回绕至磁盘位置：不保留上一片的内存位置，也不撤销另一片新发布的进展。
+            with _TERMINAL_RETRY_GATE:
+                if _TERMINAL_VISIT_PROGRESS.get(cursor_path) is visit:
                     _TERMINAL_VISIT_PROGRESS.pop(cursor_path, None)
     if page_report is not None:
         page_report["selected"] = len(selected)
