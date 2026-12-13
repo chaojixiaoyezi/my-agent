@@ -1019,6 +1019,12 @@ def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: f
     if not has_hints and not hint_names:
         from ..io.verified_read_cache import read_verified_projection_keys
 
+        # R5-D：本进程未写过就绪库、库与目录戳未变、审计未到期时沿用上次读库的已结论，不开库。
+        proof = _ready_settled_proof(db_path, current, now)
+        if proof is not None and proof[0] is None:
+            sweep, audit = proof[1]
+            return sweep, audit, (), (), True, False, None, None
+
         def probe(_key):
             result = _read_ready_page_open(db_path, budget, current, now, (), limit)
             sweep, audit, _dirty, _audit_names, settled, migrating, _chains, _rows = result
@@ -1034,8 +1040,38 @@ def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: f
             return bypassed.result
         sweep, audit = cached
         if sweep[2] and sweep[0] == current and audit[1] > now:
+            _remember_ready_settled(proof, current, sweep, audit)
             return sweep, audit, (), (), True, False, None, None
     return _read_ready_page_open(db_path, budget, current, now, hint_names, limit)
+
+
+# LLM: R5-D：就绪库已结论的进程内沿用。可沿用的前提：本进程没有就绪库写事务（private_projection_connection 写退出即
+#   换令牌，含写前登记脏行、发表、领取、活跃成员与审计检查点）、库文件戳（任何进程的提交都会改）与读库前相同、待派发
+#   目录戳仍是证明时的戳、下一次审计未到期、没有恢复意图、证明未超龄。返回 (None, (sweep, audit)) 表示可沿用；
+#   (读库前前提, None) 供读后登记；库不可观测时返回 None。
+# 函数用途: 不开库地判断就绪索引是否仍已结论，或为本次读库准备证明前提。
+def _ready_settled_proof(db_path: Path, current: str, now: float):
+    from ..runtime_db.recovery_guard import runtime_db_recovery_pending
+    from .recovery_pending_index import database_files_stamp, idle_proof
+
+    stamp = database_files_stamp(db_path)
+    if stamp is None:
+        return None
+    identity = stamp[0][:2]
+    key = ("ready_settled", *identity)
+    proof, basis = idle_proof(key, identity, stamp)
+    if proof is not None and proof[2] == current and proof[4][1] > now and not runtime_db_recovery_pending(db_path):
+        return None, (proof[3], proof[4])
+    return (key, basis), None
+
+
+# 函数用途: 读库确认就绪索引已结论后，按读库前取到的前提登记进程内证明。
+def _remember_ready_settled(proof, current: str, sweep: tuple, audit: tuple) -> None:
+    from .recovery_pending_index import remember_idle_proof
+
+    if proof is None or proof[0] is None:
+        return
+    remember_idle_proof(*proof[0], current, tuple(sweep), tuple(audit))
 
 
 def _ready_page_rows(db: sqlite3.Connection, current: str, now: float, has_hints: bool, limit: int):
