@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2036,
+  "count": 2034,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8442,22 +8442,6 @@
       "unit": "个",
       "category": "其它",
       "description": "账本锁内 CPU 时长的采样间隔（次）：预约与归还各自每这么多次持锁测一次本线程 CPU 时间，摊到每次持锁约几十纳秒。"
-    },
-    {
-      "name": "_PROC_FDINFO_BYTES",
-      "file": "agent_py_agent/agent/io/sqlite_pool.py",
-      "value": 8,
-      "unit": "字节",
-      "category": "其它",
-      "description": ""
-    },
-    {
-      "name": "_PROC_PIDLISTFDS",
-      "file": "agent_py_agent/agent/io/sqlite_pool.py",
-      "value": 1,
-      "unit": "",
-      "category": "其它",
-      "description": ""
     },
     {
       "name": "_PROGRESS_STRIPES_COUNT",

@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import ctypes
 import errno
 import logging
 import os
 import queue
 import sqlite3
 import stat
-import sys
 import threading
 import time
 from collections import Counter, OrderedDict, deque
@@ -611,7 +609,7 @@ class _CapacityLedger:
         near = soft - estimate - self.pending_fd < 2 * (keep + ticket.fds)
         return ("fd_reserve_exhausted" if estimate + self.pending_fd + ticket.fds + keep > soft else ""), near
 
-    # LLM: 锁外采样一次（Darwin 原生查询或 /dev/fd）。样本时间和 live_fd 取自采样前，这期间打开的连接可能被重复计入，
+    # LLM: 锁外列一次 /dev/fd。样本的时刻取列目录之前，live_fd 也在列目录之前读取，这期间打开的连接可能被重复计入，
     #   估算只会偏保守。新样本与旧估算相差超过 FD 预留时计 fd_estimate_drift，并以实数为准。
     #   S3-11e：新样本元组在锁外建好，锁内只交换引用。
     # 函数用途: 确保 FD 样本不早于 stale_before：已经够新就直接返回；否则单飞测量，并发请求排在同一把采样锁后复用结果。
@@ -629,12 +627,11 @@ class _CapacityLedger:
             fds = _open_fds()
             if fds is None:
                 return
-            fd_count = len(fds)
-            sample = (started, fd_count, live)
+            sample = (started, len(fds), live)
             with self.lock:
                 previous, self.fd_sample = self.fd_sample, sample
         if previous is not None:
-            drift = abs(fd_count - (previous[1] + max(0, live - previous[2])))
+            drift = abs(len(fds) - (previous[1] + max(0, live - previous[2])))
             if drift > max(SQLITE_FD_RESERVE_COUNT, _APPLIED_LIMITS.fd_reserve):
                 health_metrics.SQLITE_ADMISSION.add("fd_estimate_drift")
 
@@ -1583,58 +1580,8 @@ def _fd_soft_limit() -> int | None:
     return None if soft == resource.RLIM_INFINITY or soft <= 0 else int(soft)
 
 
-_PROC_PIDLISTFDS = 1
-_PROC_FDINFO_BYTES = 8
-
-
-def _load_darwin_proc_pidinfo():
-    if sys.platform != "darwin":
-        return None
-    try:
-        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-        fn = lib.proc_pidinfo
-        fn.argtypes = [
-            ctypes.c_int,
-            ctypes.c_int,
-            ctypes.c_uint64,
-            ctypes.c_void_p,
-            ctypes.c_int,
-        ]
-        fn.restype = ctypes.c_int
-        return fn
-    except (AttributeError, OSError):
-        return None
-
-
-_DARWIN_PROC_PIDINFO = _load_darwin_proc_pidinfo()
-
-
-def _darwin_proc_fd_buffer():
-    if _DARWIN_PROC_PIDINFO is None:
-        return None
-    pid = os.getpid()
-    needed = _DARWIN_PROC_PIDINFO(pid, _PROC_PIDLISTFDS, 0, None, 0)
-    if needed <= 0:
-        return None
-    capacity = max(needed, 64 * _PROC_FDINFO_BYTES)
-    for _ in range(4):
-        buf = ctypes.create_string_buffer(capacity)
-        used = _DARWIN_PROC_PIDINFO(pid, _PROC_PIDLISTFDS, 0, buf, capacity)
-        if used <= 0 or used % _PROC_FDINFO_BYTES:
-            return None
-        if used < capacity:
-            return buf, used
-        capacity *= 2
-    return None
-
-
-# 函数用途: 返回本进程打开的 FD 编号；Darwin 优先经 proc_pidinfo(PROC_PIDLISTFDS) 无目录扫描读取，其它平台回退 /dev/fd。
+# 函数用途: 返回本进程打开的 FD 编号；平台没有 /dev/fd 时返回 None（列目录自身的临时 FD 由调用方 fstat 时剔除）。
 def _open_fds() -> list[int] | None:
-    darwin_fds = _darwin_proc_fd_buffer()
-    if darwin_fds is not None:
-        buf, used = darwin_fds
-        words = (ctypes.c_int32 * (used // 4)).from_buffer(buf)
-        return words[::2]  # 每条记录由 32 位的 fd 和 fdtype 组成。
     try:
         return [int(name) for name in os.listdir("/dev/fd") if name.isdigit()]
     except OSError:

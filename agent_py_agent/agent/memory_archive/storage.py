@@ -293,14 +293,8 @@ def _write_permission_marker(marker: Path, identity: dict[str, int]) -> None:
 #   先收紧当前目录，再逐项处理子项；scandir 的 follow_symlinks=False 保证不进入符号链接目录、
 #   也不 chmod 链接目标。计数与失败码都写进同一个 result，调用方不需要第二份账。
 # 函数用途: 递归收紧一个目录树的权限（副作用：chmod 目录与文件、累加 result 计数）。
-def _tighten_tree(
-    directory: Path,
-    result: dict[str, Any],
-    *,
-    commit_transition=None,
-    dir_entry: os.DirEntry[str] | None = None,
-) -> None:
-    operation = partial(_tighten_entry, directory, result, is_directory=True, dir_entry=dir_entry)
+def _tighten_tree(directory: Path, result: dict[str, Any], *, commit_transition=None) -> None:
+    operation = partial(_tighten_entry, directory, result, is_directory=True)
     if commit_transition is None:
         operation()
     else:
@@ -315,21 +309,10 @@ def _tighten_tree(
                 result["symlink_skipped_count"] += 1
                 continue
             if entry.is_dir(follow_symlinks=False):
-                _tighten_tree(
-                    Path(entry.path),
-                    result,
-                    commit_transition=commit_transition,
-                    dir_entry=entry,
-                )
+                _tighten_tree(Path(entry.path), result, commit_transition=commit_transition)
                 continue
             if entry.is_file(follow_symlinks=False):
-                operation = partial(
-                    _tighten_entry,
-                    Path(entry.path),
-                    result,
-                    is_directory=False,
-                    dir_entry=entry,
-                )
+                operation = partial(_tighten_entry, Path(entry.path), result, is_directory=False)
                 if commit_transition is None:
                     operation()
                 else:
@@ -339,23 +322,9 @@ def _tighten_tree(
 # LLM: 目标权限目录 0700、文件 0600；已经不比目标宽就不动（不放松更严的既有权限）。成功才计入
 #   tightened_*；PermissionError 与其它 OSError 分开记原因码，单点失败不影响后续条目。
 # 函数用途: 按目标权限收紧单个路径，成功或失败都记进 result。
-def _tighten_entry(
-    path: Path,
-    result: dict[str, Any],
-    *,
-    is_directory: bool,
-    dir_entry: os.DirEntry[str] | None = None,
-) -> None:
+def _tighten_entry(path: Path, result: dict[str, Any], *, is_directory: bool) -> None:
     try:
-        info = (
-            dir_entry.stat(follow_symlinks=False)
-            if dir_entry is not None
-            else path.stat(follow_symlinks=False)
-        )
-        if stat.S_ISLNK(info.st_mode):
-            result["symlink_skipped_count"] += 1
-            return
-        if stat.S_IMODE(info.st_mode) & 0o077 == 0:
+        if stat.S_IMODE(path.stat().st_mode) & 0o077 == 0:
             return
         os.chmod(path, 0o700 if is_directory else 0o600)
     except PermissionError:

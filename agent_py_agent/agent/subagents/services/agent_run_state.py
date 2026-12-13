@@ -9,13 +9,11 @@ loaders jump back to the canonical payload when it exists.
 from __future__ import annotations
 
 import json
-import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from ...common.json_io import write_private_json_file_atomic
-from ...common.nofollow_fs import directory_real_path
 from ...model_visible_refs import has_placeholder_path_segment
 from ..models import SubAgentTask
 
@@ -137,26 +135,6 @@ def _payload_task_workspace_root(payload: dict[str, Any]) -> Path | None:
     return path
 
 
-def _resolve_workspace_anchor(workspace: Path) -> Path:
-    raw = Path(workspace).expanduser()
-    o_dir = getattr(os, "O_DIRECTORY", 0)
-    if os.name != "nt" and o_dir and raw.is_absolute():
-        flags = os.O_RDONLY | o_dir | getattr(os, "O_CLOEXEC", 0)
-        try:
-            descriptor = os.open(raw, flags)
-        except OSError:
-            descriptor = -1
-        if descriptor >= 0:
-            try:
-                real = directory_real_path(descriptor)
-            finally:
-                os.close(descriptor)
-            if real == os.fsencode(str(raw)):
-                return raw
-    # 未取得同一绝对路径的证据（含符号链接、大小写差异）时沿用原解析。
-    return raw.resolve(strict=False)
-
-
 def _bounded_workspace_path(path: Path, workspace: Path | None) -> Path | None:
     """把自报工作区路径收敛到合法域；非法返回 None。
 
@@ -171,7 +149,7 @@ def _bounded_workspace_path(path: Path, workspace: Path | None) -> Path | None:
         return path if len(path.parts) > 1 else None
     try:
         candidate = path.resolve(strict=False)
-        anchor = _resolve_workspace_anchor(workspace)
+        anchor = Path(workspace).expanduser().resolve(strict=False)
         candidate.relative_to(anchor)
         return candidate
     except (OSError, ValueError):
@@ -185,22 +163,16 @@ def read_agent_state_payload(path: Path, workspace: Path | None = None) -> dict[
     if not isinstance(data, dict):
         raise TypeError("subagent task state must be a JSON object")
     canonical_path = canonical_state_path_from_payload(data, workspace=workspace)
-    canonical_stat: os.stat_result | None = None
-    if canonical_path is not None:
-        try:
-            canonical_stat = canonical_path.stat()
-        except OSError:
-            canonical_stat = None
-        if canonical_stat is not None and _different_path(canonical_path, path, left_stat=canonical_stat):
-            canonical = json.loads(canonical_path.read_text(encoding="utf-8"))
-            if isinstance(canonical, dict):
-                return canonical
+    if canonical_path and canonical_path.exists() and _different_path(canonical_path, path):
+        canonical = json.loads(canonical_path.read_text(encoding="utf-8"))
+        if isinstance(canonical, dict):
+            return canonical
     if is_agent_state_locator(data):
         err = FileNotFoundError(f"canonical subagent state missing for locator: {canonical_path}")
         declared_raw = str(data.get("agent_run_workspace_dir") or "").strip()
         if (
             canonical_path is not None
-            and canonical_stat is None
+            and not canonical_path.exists()
             and declared_raw
             and Path(declared_raw) == canonical_path.parent
         ):
@@ -247,15 +219,7 @@ def _string_list(value: Any) -> list[str]:
     return []
 
 
-def _different_path(left: Path, right: Path, *, left_stat: os.stat_result) -> bool:
-    if left == right:
-        return False
-    try:
-        if not os.path.samestat(left_stat, right.stat()):
-            return True
-    except OSError:
-        pass
-    # 同一文件也可能有不同硬链接名；沿用原来的路径比较语义。
+def _different_path(left: Path, right: Path) -> bool:
     try:
         return left.resolve() != right.resolve()
     except OSError:
