@@ -2,6 +2,7 @@
 # 模块用途: 按 ID 保存确认并以固定切片索引观察账，不在热路读取或改写整图。
 from __future__ import annotations
 
+import copy
 import errno
 import itertools
 import json
@@ -98,6 +99,9 @@ _ACK_READ_BYTES = 65536
 _DISCOVER_ENTRIES_COUNT = 1024
 # 每个索引实例最多记住的空结果查询范围数，超出时淘汰最早记住的
 _QUIET_SCOPE_CACHE_MAX_ENTRIES_COUNT = 512
+# 只保留短的未决批；长批每次仍按原分片预算核验。
+_THREAD_BATCH_CACHE_MAX_COUNT = 16
+_THREAD_BATCH_CACHE_MAX_BYTES = 16384
 
 
 def _directory_stamp(path):
@@ -202,6 +206,7 @@ class ObservationIndex:
         self.last_work = {}
         self._probe_after = ""
         self._quiet = None
+        self._thread_batches = OrderedDict()
         self._state_lock = threading.Lock()
 
     # LLM: busy/磁盘写错不是损坏，只允许 CORRUPT/NOTADB 重建投影，且保留 ack 日志。
@@ -483,8 +488,11 @@ class ObservationIndex:
                 and self._get(conn, "journal_stamp", "") == json.dumps(identity))
 
     def _quiet_signature(self, scope=None):
-        return (_identity(self.journal_path),
-                _directory_stamp(self.storage.observations_dir))
+        signature = (_identity(self.journal_path), _directory_stamp(self.storage.observations_dir))
+        # 已有分片追加不会改变目录版本；按线程读必须同时核对这一个文件。
+        if scope is not None and scope[2] is not None:
+            return (*signature, _identity(self.storage.observation_path(scope[2])))
+        return signature
 
     # LLM: 同一回合轮流询问多个 scope（插话的 thread/request/agent_run/task 目标、观察的不同 wake）；单槽空结果
     #   会被下一个 scope 顶掉，每次询问都重开 SQLite 写事务。按 scope 各留一份，来源签名与可信窗口规则不变；
@@ -532,10 +540,9 @@ class ObservationIndex:
                 quiet[scope] = ((after, database), earliest_due, now, settled)
             self._quiet = quiet
 
-    # LLM: 观察签名只含目录代次，已有线程账本的追加不改签名，空结果只能在单片信任期内命中；子类签名覆盖追加时可覆写。
-    # 函数用途: 判断一次空结果能否超出单片信任期继续命中。
+    # 全局查询只核目录，仍限单片；准确线程签名还覆盖分片追加。
     def _quiet_settled(self, signature):
-        return False
+        return len(signature) == 3 and _quiet_sources_settled(signature)
 
     # LLM: 某一 scope 查到待处理项只说明该 scope 不再安静；其他 scope 的条目仍由各自签名把关。
     # 函数用途: 只撤下一个 scope 的空结果记录。
@@ -986,6 +993,41 @@ class ObservationIndex:
                   OR (type='index' AND name IN ('pending_wake','source_work'))"""
         ).fetchone()[0]
 
+    def _thread_batch(self, scope, signature):
+        if signature is None or scope[2] is None:
+            return None
+        with self._state_lock:
+            entry = self._thread_batches.get(scope)
+        if entry is None or entry[0] != signature:
+            return None
+        try:
+            if entry[1] == (_identity(self.path) or ())[:2]:
+                return copy.deepcopy(entry[2])
+        except ObservationIndexError:
+            pass
+        return None
+
+    def _remember_pending(self, scope, signature, events, work, earliest_due):
+        if not events:
+            self._remember_quiet(scope, signature, earliest_due)
+            return
+        self._forget_quiet(scope)
+        if (scope[2] is None or signature is None or work["bytes_read"] > _THREAD_BATCH_CACHE_MAX_BYTES):
+            return
+        try:
+            if signature != self._quiet_signature(scope):
+                return
+            database = (_identity(self.path) or ())[:2]
+        except ObservationIndexError:
+            return
+        # 只缓存观察原文的独立快照。关联唤醒、恢复门、打断和退避仍须逐拍判断。
+        snapshot = copy.deepcopy(events)
+        with self._state_lock:
+            self._thread_batches[scope] = (signature, database, snapshot)
+            self._thread_batches.move_to_end(scope)
+            while len(self._thread_batches) > _THREAD_BATCH_CACHE_MAX_COUNT:
+                self._thread_batches.popitem(last=False)
+
     def _pending_result(self, limit, *, wake=None, thread_id=None, after=None, paging=False, deadline=None):
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
         scope = (limit, wake, thread_id)
@@ -993,6 +1035,10 @@ class ObservationIndex:
         if quiet:
             self.last_work = {**work, "candidate_rows": 0}
             return [], None
+        batch = self._thread_batch(scope, signature)
+        if batch is not None:
+            self.last_work = {**work, "candidate_rows": 0}
+            return batch, None
         for _ in range(3):
             work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
             fast_payload = None
@@ -1061,10 +1107,7 @@ class ObservationIndex:
                 work["candidate_rows"] = candidate_rows
                 self.last_work = work
                 if not paging:
-                    if not fast_result:
-                        self._remember_quiet(scope, signature, earliest_due)
-                    else:
-                        self._forget_quiet(scope)
+                    self._remember_pending(scope, signature, fast_result, work, earliest_due)
                 return fast_result, fast_cursor
             break
         if deadline is not None:
@@ -1074,6 +1117,9 @@ class ObservationIndex:
         result, complete, cursor = [], False, None
         with self._connection() as conn:
             synced = self._sync(conn, work)
+            # 只读快路可能因目标追加而失效；不能只轮询另外两个分片后就签发空结果。
+            if synced and thread_id is not None:
+                self._source(conn, self.storage.observation_path(thread_id))
             sources = self._refresh(conn, work) if synced else False
             rows = []
             complete = synced and sources
@@ -1112,8 +1158,5 @@ class ObservationIndex:
         if not complete:
             raise ObservationIndexIncomplete("observation pending coverage is partial; retry continues its cursor")
         if not paging:
-            if not result:
-                self._remember_quiet(scope, signature, min((row["due"] for row in rows), default=math.inf))
-            else:
-                self._forget_quiet(scope)
+            self._remember_pending(scope, signature, result, work, min((row["due"] for row in rows), default=math.inf))
         return result, cursor

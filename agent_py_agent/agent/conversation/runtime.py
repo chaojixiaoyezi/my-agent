@@ -3676,9 +3676,9 @@ def _consume_pending_wake_signals(
     handled: set[str] = set()
     attempted: set[str] = set()
     wake_limit = PENDING_WAKE_CONSUME_LIMIT_COUNT
-    # Store 本来就会读取全部 pending 后再切片；这里保留完整队列，令前排被
-    # recovery block 保留的旧事件不占掉新任务的消费窗口。
-    wake_signals = scheduler.store.wakes.pending(limit=0)
+    # 只下推线程边界。保留完整同线程候选，恢复阻断不占消费窗口、合批不丢兄弟。
+    wakes = scheduler.store.wakes
+    wake_signals = wakes.pending(limit=0, thread_id=target_thread_id) if target_thread_id else wakes.pending(limit=0)
     for signal in wake_signals:
         if current_slice_stopping() or current_slice_restart_parked():
             break
@@ -4421,15 +4421,14 @@ def _consume_due_policies(
     *,
     target_thread_id: str = "",
 ) -> None:
-    enabled, load_errors = scheduler.store.progress.list_report(enabled_only=True)
+    progress = scheduler.store.progress
+    if target_thread_id:
+        policies, load_errors = progress.list_report(enabled_only=True, thread_id=target_thread_id, due_before=current)
+    else:
+        enabled, load_errors = progress.list_report(enabled_only=True)
+        policies = [policy for policy in enabled if policy.next_due_at <= current]
     scheduler.last_progress_policy_load_errors = load_errors
     scheduler.last_progress_policy_suppressed = []
-    policies = [
-        policy
-        for policy in enabled
-        if policy.next_due_at <= current
-        and (not target_thread_id or policy.thread_id == target_thread_id)
-    ]
     agent = getattr(scheduler.runtime, "agent", None)
     runnable, suppressed = _runnable_due_policies(
         scheduler.store, policies, now=current, agent=agent
