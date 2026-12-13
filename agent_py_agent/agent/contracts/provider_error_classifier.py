@@ -25,7 +25,7 @@ from ..backends.errors import (
     is_provider_transient_error,
     provider_error_http_status,
 )
-from ..io.readonly_sqlite import ProjectionReadUnavailableError
+from ..io.projection_read_error import ProjectionReadUnavailableError
 
 
 class ProviderFailureReason(str, Enum):

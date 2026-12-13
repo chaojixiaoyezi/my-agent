@@ -9,7 +9,7 @@ import sqlite3
 import time
 
 from ..common.nofollow_fs import open_readonly_file_beneath
-from ..io.readonly_sqlite import ProjectionReadUnavailableError
+from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..runtime_db.operations import (
     AGENT_RUN_TERMINAL_STATUSES,
     ATTEMPT_STATUS_PENDING,

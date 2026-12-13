@@ -241,7 +241,7 @@ def verify_model_read(operation, deadline):
     from ..common.cancellation import current_cancellation_token, raise_if_cancelled
     from ..concurrency.interrupt import wait_interruptibly
     from ..concurrency.retry import jittered_backoff
-    from ..io.readonly_sqlite import ProjectionReadUnavailableError
+    from ..io.projection_read_error import ProjectionReadUnavailableError
     from .recovery_guard import (
         RuntimeDatabaseDeferred,
         classify_sqlite_operational_error,

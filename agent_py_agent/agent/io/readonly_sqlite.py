@@ -12,6 +12,7 @@ from pathlib import Path
 from ..common.directory_lock import FILE_LOCK_RETRY_INTERVAL_SECONDS
 from ..common.json_io import check_io_deadline
 from ..common.nofollow_fs import directory_real_path as _directory_real_path
+from .projection_read_error import ProjectionReadUnavailableError as ProjectionReadUnavailableError
 from .sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
 
 _OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
@@ -263,24 +264,6 @@ class _ProjectionSQLiteConnection(TrackedSQLiteConnection):
     """只读投影连接：租期归还只回滚、收游标（跟踪连接归还从不 checkpoint，S2-8）。"""
 
     _verified_cold_wal = False
-
-
-class ProjectionReadUnavailableError(OSError):
-    """现存投影无法只读核实；调用方保留未知，按结构化原因决定是否延期。"""
-
-    error_code = "PROJECTION_READ_UNAVAILABLE"
-    effect_scope = "projection_read"
-
-    def __init__(self, message, *, reason="unverified_read", retryable=False, effect_outcome="unknown",
-                 database=None, operation=None, sqlite_errorcode=None, sqlite_errorname=None):
-        super().__init__(message)
-        self.reason = reason
-        self.retryable = retryable
-        self.effect_outcome = effect_outcome
-        self.database = database
-        self.operation = operation
-        self.sqlite_errorcode = sqlite_errorcode
-        self.sqlite_errorname = sqlite_errorname
 
 
 def projection_read_failure(exc, path, stage, *, deadline_interrupted=False):
