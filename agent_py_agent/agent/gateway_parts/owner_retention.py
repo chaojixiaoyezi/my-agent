@@ -1198,6 +1198,7 @@ def _read_packed_maintenance_receipt(paths, relative, deadline):
         _ROW,
         _read_row,
         _segment_index,
+        _segment_lookup,
         is_gateway_terminal_segment_key,
     )
 
@@ -1205,7 +1206,7 @@ def _read_packed_maintenance_receipt(paths, relative, deadline):
     if not is_gateway_terminal_segment_key(directory, name):
         return None
     with _segment_index(paths, deadline=deadline) as index:
-        row = index.execute(_ROW, (directory, name)).fetchone() if index is not None else None
+        row = _segment_lookup(paths, index, _ROW, (directory, name))
     check_io_deadline(deadline)
     if row is not None:
         return _materialize_maintenance_receipt(relative, lambda: _read_row(paths, row, relative, deadline=deadline))
