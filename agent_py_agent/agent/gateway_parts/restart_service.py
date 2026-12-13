@@ -28,7 +28,13 @@ from ..concurrency.restart_gate import (
     wait_until_no_executing_tools,
 )
 from .daemon_metadata import complete_process_identity
-from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES, project_refs, ref_count
+from .gateway_state_bounds import (
+    GATEWAY_STATE_MAX_BYTES,
+    project_gateway_state_lists,
+    project_refs,
+    ref_count,
+    refs_digest,
+)
 from .io import (
     _transient_read_failure,
     read_json_file_report,
@@ -39,6 +45,7 @@ from .paths import GatewayPaths
 
 HOSTING_GATEWAY_PID_ENV = "MY_AGENT_HOSTING_GATEWAY_PID"
 REQUEST_SCHEMA = "gateway_restart_request.v1"
+UPDATE_CHECKPOINT = "gateway_update_checkpoint.v1"
 COMPLETED_SCHEMA = "gateway_restart_completed.v1"
 STATE_SCHEMA = "gateway_restart_state.v1"
 # 重启循环守卫窗口 10 分钟：窗口内连续重启达到上限就停止自动重启。
@@ -144,6 +151,28 @@ def restart_budget_options(config):
     }
 
 
+def update_checkpoint_requested(request: dict) -> bool:
+    """Only the explicitly versioned offline request can select checkpoint stop."""
+    return request.get("operation") == "stop_for_update" and request.get("update_policy") == UPDATE_CHECKPOINT
+
+
+def update_checkpoint_ready(marker: dict) -> bool:
+    """Never treat a pending checkpoint, an ordinary drain or a changed process as a transfer."""
+    cleanup = marker.get("cleanup_result")
+    refs = marker.get("update_resume_refs")
+    identity = complete_process_identity(marker.get("old_process_identity"))
+    return bool(
+        update_checkpoint_requested(marker) and marker.get("schema") == COMPLETED_SCHEMA
+        and identity is not None and identity == marker.get("target_process_identity")
+        and identity["pid"] == marker.get("old_pid") == marker.get("target_pid")
+        and marker.get("request_id") and isinstance(cleanup, dict)
+        and cleanup.get("status") == "update_checkpoint" and cleanup.get("handover_allowed") is True
+        and cleanup.get("predecessor_exit_required") is True and not cleanup.get("cleanup_error")
+        and isinstance(refs, list) and cleanup.get("checkpoint_count") == len(refs)
+        and cleanup.get("checkpoint_digest") == refs_digest(refs)
+    )
+
+
 def restart_receipt(*, operation="restart", mode="graceful", fast_timeout_seconds=2.0, turn_wait_seconds=0.0,
                     drain_timeout_seconds=0.0, http_capacity=None, handover_timeout_seconds=None):
     fast = mode == "fast" and operation == "restart"
@@ -185,6 +214,9 @@ def render_restart_receipt(receipt):
         if 0 < drain < total:
             budget_text += f"，工具排空阶段最多 {drain:g} 秒"
     mode = "快速模式" if receipt["mode"] == "fast" else "排空模式"
+    if receipt["mode"] == "checkpoint":
+        mode = "更新交接"
+        budget_text = f"停机总预算 {budgets['handover_seconds']:g} 秒"
     wait = min(budgets["turn_wait_seconds"], budgets.get("handover_seconds", math.inf))
     phases = [f"{phase['name']} {phase['ms']:.1f} ms" if phase["status"] == "complete"
               else f"{phase['name']} {phase['status']}"
@@ -273,6 +305,7 @@ def submit_restart_request(
     now: float | None = None,
     config: object | None = None,
     target_identity: dict[str, object] | None = None,
+    update_timeout_seconds: float | None = None,
 ) -> dict[str, object]:
     if operation not in {"restart", "stop_for_update"}:
         raise ValueError("排空操作无效")
@@ -291,13 +324,23 @@ def submit_restart_request(
     planned = restart_receipt(operation=operation, **restart_budget_options(config),
                               http_capacity=live_restart_capacity(paths, target_pid))
 
+    checkpoint = update_timeout_seconds is not None
+    if checkpoint:
+        if (operation != "stop_for_update" or target_identity is None
+                or not math.isfinite(update_timeout_seconds) or not 0 < update_timeout_seconds <= 15):
+            raise ValueError("快速更新停机须指定完整进程身份和不超过 15 秒的正时限")
+        planned.update(mode="checkpoint", budgets={
+            "turn_wait_seconds": 0.0, "drain_seconds": 0.0, "handover_seconds": update_timeout_seconds,
+        })
+
     def updater(existing: dict) -> dict:
         incumbent_identity = existing.get("target_process_identity")
         if (existing.get("schema") == REQUEST_SCHEMA
                 and existing.get("status") in {"pending", "cleanup_started"}
                 and existing.get("target_pid") == target_pid
                 and (target_identity is None or incumbent_identity in (None, target_identity))):
-            if existing.get("operation", "restart") != operation:
+            if (existing.get("operation", "restart") != operation
+                    or update_checkpoint_requested(existing) != checkpoint):
                 outcome.update(status="conflict")
                 return existing
             extra = list(existing.get("additional_requesters") or [])
@@ -311,6 +354,7 @@ def submit_restart_request(
             "request_id": f"gwrestart-{int(current)}-{uuid.uuid4().hex[:12]}",
             "status": "pending",
             "operation": operation,
+            **({"update_policy": UPDATE_CHECKPOINT} if checkpoint else {}),
             "target_pid": int(target_pid),
             **({"target_process_identity": target_identity} if target_identity is not None else {}),
             "reason": str(reason or "").strip()[:200],
@@ -381,6 +425,15 @@ def pending_restart_request(paths: GatewayPaths, *, pid: int, blocking: bool = T
     payload = read_json_file_report(restart_request_path(paths), blocking=blocking).payload or {}
     if payload.get("schema") != REQUEST_SCHEMA or payload.get("status") != "pending":
         return None
+    if "update_policy" in payload:
+        receipt = payload.get("restart_receipt")
+        budgets = receipt.get("budgets") if isinstance(receipt, dict) else None
+        timeout = budgets.get("handover_seconds") if isinstance(budgets, dict) else None
+        target = complete_process_identity(payload.get("target_process_identity"))
+        if (not update_checkpoint_requested(payload) or not target or target["pid"] != pid
+                or type(timeout) not in (int, float) or not 0 < timeout <= 15
+                or receipt.get("mode") != "checkpoint"):
+            return None
     return payload if payload.get("target_pid") == pid else None
 
 
@@ -405,7 +458,8 @@ def admit_restart_request(paths: GatewayPaths, request: dict, *, process_identit
     def update(current):
         nonlocal admitted, reason
         if (current.get("schema") != REQUEST_SCHEMA or current.get("status") != "pending"
-                or not _same_restart_request(current, request)):
+                or not _same_restart_request(current, request)
+                or (update_checkpoint_requested(request) and current.get("restart_receipt") != request.get("restart_receipt"))):
             return current
         target_identity = current.get("target_process_identity")
         if target_identity is not None and target_identity != process_identity:
@@ -430,7 +484,7 @@ def admit_restart_request(paths: GatewayPaths, request: dict, *, process_identit
 def _same_restart_request(current: dict, request: dict) -> bool:
     return bool(request.get("request_id")) and all(
         current.get(key) == request.get(key)
-        for key in ("request_id", "target_pid", "target_process_identity", "requested_at")
+        for key in ("request_id", "target_pid", "target_process_identity", "requested_at", "operation", "update_policy")
     )
 
 
@@ -481,6 +535,17 @@ def run_restart_drain(
 
     def finish(result, blockers=()):
         return {**result, "restart_receipt": receipt_with_blockers(receipt, blockers)}
+
+    if update_checkpoint_requested(request):
+        # No turn wait and no per-tool wait. Existing durable operation ledgers, not this
+        # marker, determine whether anything may be retried after physical exit.
+        if stop_requested():
+            return {"ok": False, "reason": "stop_requested", "request_id": request_id}
+        _set_phase("exiting", request_id)
+        close_tool_gate()
+        tools = executing_tool_snapshot(limit=None)
+        return {"ok": True, "request_id": request_id, "active_turns_at_exit": int(active_turns()),
+                "restart_receipt": receipt_with_blockers(planned, tools), "unresolved_operation_refs": tools}
 
     _set_phase("turn_wait", request_id)
     report = on_progress or (lambda _facts: None)
@@ -670,7 +735,19 @@ def consume_restart_marker(
     if old_pid <= 0 or old_pid_alive(old_pid):
         return None
     cleanup = marker.get("cleanup_result")
-    if isinstance(cleanup, dict) and (cleanup.get("status") not in {"clean_drain", "forced_after_drain_timeout", "safe_model_handoff", "safe_background_handoff"}
+    checkpoint = update_checkpoint_requested(marker)
+    if checkpoint:
+        if not update_checkpoint_ready(marker):
+            return None
+        # An offline upgrade can outlast the ordinary ten-minute restart TTL.
+        # Never extend that TTL across a different host or a superseding decision.
+        state = read_json_file_report(paths.state).payload or {}
+        if (state.get("restart_request_id") != marker["request_id"]
+                or state.get("pid") != old_pid or state.get("process_identity") != marker["old_process_identity"]
+                or state.get("started_at") != marker.get("old_process_started_at")
+                or state.get("cleanup_result") != project_gateway_state_lists(cleanup)):
+            return None
+    if not checkpoint and isinstance(cleanup, dict) and (cleanup.get("status") not in {"clean_drain", "forced_after_drain_timeout", "safe_model_handoff", "safe_background_handoff"}
                                       or cleanup.get("handover_allowed") is not True):
         return None
     if (isinstance(cleanup, dict) and cleanup.get("status") == "safe_model_handoff"
@@ -689,7 +766,7 @@ def consume_restart_marker(
         except (FileNotFoundError, ValueError):
             return None
     current = time.time() if now is None else float(now)
-    if current - float(marker.get("drained_at") or 0.0) > MARKER_MAX_AGE_SECONDS:
+    if not checkpoint and current - float(marker.get("drained_at") or 0.0) > MARKER_MAX_AGE_SECONDS:
         return None
     return marker
 

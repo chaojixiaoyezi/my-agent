@@ -162,13 +162,16 @@ def exited_attempt_facts(repo: Any, run_id: str, attempt_id: str) -> dict[str, A
 #   只覆盖本进程的执行器（子进程 runner 不在 _ACTIVE 里，不受影响）；kill -9 这类非正常退出不会走到这里，没有记号。
 #   单个写入失败只记日志、继续下一个，不能卡住停机。改动同步 test_executor_exit_recovery。
 # 函数用途: 停机时给本进程在跑的子代理执行器打上“被宿主停机中断”的记号，返回打上记号的个数（写库副作用）。
-def mark_in_process_executors_host_shutdown() -> int:
+def mark_in_process_executors_host_shutdown(*, deadline: float | None = None) -> int:
     with _LOCK:
         scopes = list(_ACTIVE.items())
     marked = 0
     for token, scope in scopes:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         try:
-            marked += _mark_host_shutdown(token, scope)
+            marked += (_mark_host_shutdown(token, scope) if deadline is None
+                       else _mark_host_shutdown(token, scope, deadline=deadline))
         except Exception:
             _LOGGER.exception("执行器停机记号写入失败: run_id=%s attempt_id=%s", scope.run_id, scope.attempt_id)
     return marked
@@ -176,8 +179,17 @@ def mark_in_process_executors_host_shutdown() -> int:
 
 # LLM: 只改仍是 current attempt、token 仍是这个执行区间、状态仍为 running 的记录；别的执行器或已退出的记录不动。
 # 函数用途: 在一个执行区间自己的 attempt 元数据上写停机记号，写了返回 1，否则 0。
-def _mark_host_shutdown(token: str, scope: _ExecutorScope) -> int:
-    with scope.repo.transaction() as conn:
+def _mark_host_shutdown(token: str, scope: _ExecutorScope, *, deadline=None) -> int:
+    repo = scope.repo
+    if deadline is not None:
+        # The first lock is taken by transaction() itself. Never initialize a DB or
+        # wait for a busy writer just to add a best-effort diagnostic on the way out.
+        from .repository import RuntimeRepository
+
+        repo = RuntimeRepository(repo.db_path, existing_only=True, existing_write_busy_timeout_ms=0)
+    with repo.transaction() as conn:
+        if deadline is not None and time.monotonic() >= deadline:
+            return 0
         row = conn.execute(
             "SELECT a.metadata_json FROM agent_attempts a JOIN agent_runs r ON r.agent_run_id=a.agent_run_id "
             "WHERE r.run_id=? AND r.current_attempt_id=a.attempt_id AND a.attempt_id=?",
