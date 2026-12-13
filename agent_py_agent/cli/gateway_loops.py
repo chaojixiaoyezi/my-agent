@@ -4006,7 +4006,10 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     active_by_owner.setdefault(key[0], set()).add(str(key[1]))
         owner_count = len(order) if order is not None else len(schedulers)
         remaining = min(owner_count, getattr(self, "_thread_plan_remaining", 0) or owner_count)
-        priority = self.__dict__.pop("_active_scheduler_hint", None)
+        urgent = self.__dict__.setdefault("_urgent_schedulers", OrderedDict())
+        take_main = getattr(getattr(self, "_registry", None), "take_main_activity", None)
+        if take_main is not None and take_main() and order is not None:
+            urgent[_BASE_SCHEDULER_KEY] = None
         if order is not None:
             # 连续完整一圈均已承诺空闲退避时，最早复查前无须再次枚举。
             # 不推迟任何截止点；新活动、提示、pin、在途、失败、配置变化都退回原就绪判断。
@@ -4016,14 +4019,15 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             probes = getattr(self, "_owner_signature_probes", {})
             stamp = (revision, cap)
             previous, checked, earliest = getattr(self, "_idle_rotation", (None, 0, math.inf))
-            if (previous != stamp or earliest <= planned_mono or leased_pools or self._inflight or priority is not None
-                    or self._lane_retry.has_failures() or (wake is not None and wake.is_set())
+            if (previous != stamp or earliest <= planned_mono or leased_pools or self._inflight or urgent
+                    or self._lane_retry.has_failures() or wake is None or wake.is_set()
                     or len(probes) < checked):
                 checked, earliest = 0, math.inf
             elif checked >= owner_count:
                 self._thread_plan_remaining = 0
                 return
             self._idle_rotation = (stamp, 0, math.inf)
+        deferred = []
         segments = candidates_planned = 0
         # 2.8：规划阶段时间预算；至少规划一个 owner，用尽即停，下一拍从游标处继续，后面的 owner 不被饿死。
         plan_deadline = time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS
@@ -4037,13 +4041,13 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     owner_order.rotate(-1)
                     scheduler = schedulers[owner_key]
                 else:
-                    # 一个活动提示最多提前一个位置取用机会。若只剩一槽或首项超时，
-                    # 下一个机会必须先给原队首；所有选中项仍在同一轮转表里移尾。
-                    use_hint = priority in order and not getattr(self, "_rotation_due", False)
-                    owner_key = priority if use_hint else next(iter(order))
+                    # 活动与常规轮转交替。只有拿到实际分片才消费，常规头命中时一并去重。
+                    # 每个活动键都有在册调度器，最多一条；余量不足保留余项，不截断或覆盖。
+                    use_hint = bool(urgent) and not getattr(self, "_rotation_due", False)
+                    owner_key = next(iter(urgent if use_hint else order))
                     self._rotation_due = use_hint
-                    if owner_key == priority:
-                        priority = None
+                    prompted = owner_key in urgent
+                    urgent.pop(owner_key, None)
                     order.move_to_end(owner_key)
                     if owner_key == _BASE_SCHEDULER_KEY:
                         scheduler = self._base_scheduler
@@ -4051,7 +4055,9 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                         scheduler, target = order[owner_key]
                         contains = getattr(target, "has_hard_agent", None)
                         if contains is not None and not contains(scheduler.runtime.agent):
-                            # 交接通知之后又发生换代：不规划旧实例，不把漏查算进空闲证明。
+                            # 换代时将未兑现的活动留到退场交接，不把漏查算进空闲证明。
+                            if prompted:
+                                deferred.append(owner_key)
                             segments += 1
                             checked, earliest = 0, math.inf
                             continue
@@ -4066,6 +4072,9 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     if owner_key == _BASE_SCHEDULER_KEY or getattr(owner_key, "owner_kind", None) == "main"
                     else per_owner_limit
                 )
+                if order is not None and prompted and len(active_by_owner.get(owner_key, ())) >= owner_limit:
+                    # owner 工位已满并非已完成规划；延后至本拍结束，避免挤掉其它 owner。
+                    deferred.append(owner_key)
                 pending = self._plan_owner_threads(
                     owner_key,
                     scheduler,
@@ -4098,6 +4107,8 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                 self._submit_thread_candidates(candidates, available=available)
         finally:
             if order is not None:
+                for key in deferred:
+                    urgent[key] = None
                 self._idle_rotation = stamp, checked, earliest
             self._thread_submit_counts = (segments, candidates_planned)
             self._thread_plan_remaining = max(0, remaining - segments) if len(self._inflight) < global_limit else 0
@@ -4768,6 +4779,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             self.__dict__.setdefault("_retiring_schedulers", set())
             exits = self._take_pool_exits(pool, managed)
             activated = set()
+            # 只记录两槽预热中的活动；收割、失败或离表时交给规划队列或原复核队列。
+            warming = self.__dict__.setdefault("_active_warmups", set())
             arrivals, gone, checks = changes(_OWNER_SYNC_SLICE_COUNT, audit=audit, activated=activated)
             retired = exits.keys() | gone.keys()
             if not hasattr(self, "_retire_lane_counts"):
@@ -4810,21 +4823,23 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                         agent = cached_only(owner, hard=True, touch=False)
                     if agent is not None:
                         if changes is not None:
-                            self._attach_owner_scheduler(key, owner, target, agent)
-                            if key in activated and id(agent) in self._scheduler_order:
-                                self.__dict__.setdefault("_active_scheduler_hint", id(agent))
+                            self._attach_owner_scheduler(key, owner, target, agent, active=key in activated)
                         continue
                     if peeked is not None:
                         missed.add(id(peeked))
                 if key in warmups:
+                    if changes is not None and key in activated:
+                        warming.add(key)
                     continue
                 if (builds >= _COLD_OWNER_BUILDS_PER_TICK_COUNT
                         or len(warmups) >= _COLD_OWNER_BUILDS_PER_TICK_COUNT):
                     if changes is not None:
-                        registry.retry_scheduler_checks((key,))
+                        registry.retry_scheduler_checks((key,), activated=activated)
                     continue
                 builds += 1
                 warmups[key] = self._get_owner_warmup_executor().submit(self._warm_owner, target, owner, is_managed)
+                if changes is not None and key in activated:
+                    warming.add(key)
             except BackgroundCommitRefused:
                 if changes is not None:
                     registry.retry_scheduler_checks(tuple(checks)[index:], activated=activated)
@@ -4832,7 +4847,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 return
             except Exception as exc:
                 if changes is not None:
-                    registry.retry_scheduler_checks((key,))
+                    registry.retry_scheduler_checks((key,), activated=activated)
                 _print_gateway_loop_error("gateway_background_main.owner_build", str(owner.owner_id), exc)
 
         # 驻留硬实例和冷预热分开：新登记只需查自己的现有实例；不扫描池，不批量构建。
@@ -4844,7 +4859,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 resident = getattr(pool, "resident_scheduler_agent", None)
                 agent = resident(key) if resident is not None else pool.peek(owner)
                 if agent is not None:
-                    self._attach_owner_scheduler(key, owner, pool, agent)
+                    self._attach_owner_scheduler(key, owner, pool, agent, arrival=True)
             except Exception as exc:
                 _print_gateway_loop_error("gateway_background_main.owner_build", str(owner.owner_id), exc)
 
@@ -4855,21 +4870,24 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 for key, future in submitted.items():
                     if key in warmups:
                         continue
+                    if key in warming:
+                        warming.remove(key)
+                        activated.add(key)
                     owner = registry.scheduler_owner(key)
                     if owner is None:
                         continue
                     if future.cancelled() or future.exception() is not None:
-                        registry.retry_scheduler_checks((key,))
+                        registry.retry_scheduler_checks((key,), activated=activated)
                         continue
                     try:
                         target = _pool_for_owner(owner, pool, managed)
                         agent = future.result()
                         if agent is None or id(agent) in missed or target.peek(owner) is not agent:
-                            registry.retry_scheduler_checks((key,))
+                            registry.retry_scheduler_checks((key,), activated=activated)
                             continue
-                        self._attach_owner_scheduler(key, owner, target, agent)
+                        self._attach_owner_scheduler(key, owner, target, agent, active=key in activated)
                     except Exception as exc:
-                        registry.retry_scheduler_checks((key,))
+                        registry.retry_scheduler_checks((key,), activated=activated)
                         _print_gateway_loop_error("gateway_background_main.owner_build", str(owner.owner_id), exc)
 
         if changes is not None:
@@ -4888,7 +4906,9 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             if take is not None:
                 exits.update(take())
         if exits:
-            self._registry.retry_scheduler_checks(exits.values(), first=True)
+            urgent = getattr(self, "_urgent_schedulers", {})
+            pending = {key for identity, key in exits.items() if identity in urgent}
+            self._registry.retry_scheduler_checks(exits.values(), first=True, activated=pending)
         return exits
 
     def _finish_scheduler_changes(self, pool, managed, missed):
@@ -4897,12 +4917,13 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         gone = self._registry.scheduler_exits()
         self._retire_scheduler_batch(missed | exits.keys() | gone.keys())
 
-    def _attach_owner_scheduler(self, key, owner, target, agent):
+    def _attach_owner_scheduler(self, key, owner, target, agent, *, active=False, arrival=False):
+        activated = (key,) if active else ()
         # 订阅与退出在各自原锁下交换，不叠锁；发布前必须仍为同一登记及池实例。
         watch = getattr(target, "watch_scheduler", None)
         if ((watch is not None and not watch(key, agent))
                 or not self._registry.watch_scheduler(key, owner, agent)):
-            self._registry.retry_scheduler_checks((key,))
+            self._registry.retry_scheduler_checks((key,), activated=activated)
             return
         identity = id(agent)
         self._retiring_schedulers.discard(identity)
@@ -4911,8 +4932,10 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 self._idle_rotation = (None, 0, math.inf)
                 # 保留到退场通知：异步空闲摘除可能先从 _owner_schedulers 移走它。
                 self._scheduler_order[identity] = (self._owner_schedulers[identity], target)
+            if active or (arrival and self._registry.take_arrival_activity(key, agent)):
+                self.__dict__.setdefault("_urgent_schedulers", OrderedDict())[identity] = None
         else:
-            self._registry.retry_scheduler_checks((key,))
+            self._registry.retry_scheduler_checks((key,), activated=activated)
 
     def _install_owner_scheduler(self, identity, agent):
         if identity not in self._owner_schedulers:
@@ -4940,6 +4963,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         for identity in identities:
             previous = None
             if retiring is not None:
+                getattr(self, "_urgent_schedulers", {}).pop(identity, None)
                 removed = self._scheduler_order.pop(identity, None)
                 if removed is not None:
                     previous, _ = removed
@@ -6947,7 +6971,7 @@ class _GatewaySchedulerDueController:
         if hints is not None:
             hints.timer.schedule(("scheduler-projection-repair", "scheduler_due"), self._projection_repair_at)
 
-    # LLM: 登记表实际提供 snapshot；每次 record 前按同一身份键检查活跃状态，只抑制重复宣告不跳过登记刷新。
+    # LLM: 每行只查询同一身份键，不物化全表；主身份也须唤醒，但不进入 scoped 登记或宣告。
     # 函数用途: 先唤醒已索引 owner，再于保护期后补旧索引，不重复刷屏宣告。
     def tick(self, *, now: float | None = None) -> int:
         current = time.time() if now is None else now
@@ -6962,13 +6986,13 @@ class _GatewaySchedulerDueController:
         announced = 0
         for row in rows:
             if row.provider == "local" and row.owner_kind == "main":
+                self._registry.note_main_activity()
                 continue
             if row.owner_kind == "group":
                 owner = OwnerIdentity.provider_group(row.provider, row.owner_id)
             else:
                 owner = OwnerIdentity.provider_user(row.provider, row.owner_id)
-            active = {(item.provider, item.owner_kind, item.owner_id) for item in self._registry.snapshot()}
-            already_active = (owner.provider, owner.owner_kind, owner.owner_id) in active
+            already_active = self._registry.contains(owner)
             self._registry.record(owner)
             if not already_active:
                 announced += 1

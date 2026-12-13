@@ -949,9 +949,10 @@ class ActiveOwnerRegistry:
         # 单一后台主拍消费。新增/待验证/轮转各只含当前硬成员；退场按订阅实例合并。
         self._scheduler_exits = SchedulerExits()
         self._arrivals: dict[tuple, Any] = {}
-        self._checks: OrderedDict[tuple, bool] = OrderedDict()  # 真值表示已有硬成员收到新活动
+        self._checks: OrderedDict[tuple, bool] = OrderedDict()  # 真值表示待接管的真实活动；发现和安全轮转不能清除它
         self._audit: OrderedDict[tuple, None] = OrderedDict()
         self._activity_revision = 0
+        self._main_pending = False
 
     # LLM: 每次真实入站/发现更新单调时刻，退休扫描必须重检，不能抹掉并发新登记。S4-5g：发现补登记作用域内只刷新
     #   登记时刻，不刷新活动时刻；两张时刻表随在表身份一起有界修剪。B5B：修剪只删上一次 record 记下的离表键
@@ -967,7 +968,8 @@ class ActiveOwnerRegistry:
                     self._activity_at.pop(item, None)
             self._unlisted.clear()
             self._recorded_at[key] = time.monotonic()
-            if not _DISCOVERY_RECORD_SCOPE.get():
+            active = not _DISCOVERY_RECORD_SCOPE.get()
+            if active:
                 self._activity_at[key] = self._recorded_at[key]
                 self._activity_revision += 1
                 if key in self._hard:
@@ -980,7 +982,7 @@ class ActiveOwnerRegistry:
                 self._soft.pop(key, None)  # 软 owner 升级为硬
                 self._hard[key] = owner
                 self._arrivals[key] = owner
-                self._checks[key] = False
+                self._checks[key] = active
                 self._audit[key] = None
                 self._hard.move_to_end(key)
                 if len(self._hard) + len(self._soft) <= self._max_owners:
@@ -1042,9 +1044,34 @@ class ActiveOwnerRegistry:
         with self._lock:
             return self._scheduler_exits.take()
 
+    def take_arrival_activity(self, key, agent):
+        # 超出复核分片的驻留到达可立即接管；只转交活动位，保留后续正常复核。
+        with self._lock:
+            if self._scheduler_exits.watch.get(key) == id(agent) and self._checks.get(key):
+                self._checks[key] = False
+                return True
+            return False
+
     def activity_revision(self):
         with self._lock:
             return self._activity_revision
+
+    def note_main_activity(self):
+        # 主身份有独立常驻调度器，不占 scoped LRU。活动戳与待规划位在原锁内一起发布。
+        with self._lock:
+            self._activity_at[("local", "main", "main")] = time.monotonic()
+            self._activity_revision += 1
+            self._main_pending = True
+
+    def take_main_activity(self):
+        with self._lock:
+            pending, self._main_pending = self._main_pending, False
+            return pending
+
+    def contains(self, owner):
+        key = (owner.provider, owner.owner_kind, owner.owner_id)
+        with self._lock:
+            return key in self._hard or key in self._soft
 
     def has_members(self):
         with self._lock:

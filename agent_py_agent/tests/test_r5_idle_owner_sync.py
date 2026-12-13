@@ -174,7 +174,10 @@ def test_idle_rotation_wakes_for_activity_expiry_and_hints(case, monkeypatch, tm
     sup, pool, context = case
     owner = _user(1)
     agent = pool.get(owner)
-    sup._registry.record(owner)
+    # 只验证静默驻留的轮转；真实活动有独立优先级，无提示源的磁盘变化不得跳拍。
+    with discovery_record_scope():
+        sup._registry.record(owner)
+    sup._wake_event = SimpleNamespace(is_set=lambda: False)
     clock = [100.0]
     monkeypatch.setattr(loops, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 500.0))
     sup._base_scheduler.scheduler_service.repository = SimpleNamespace(store_path=tmp_path / "base")
