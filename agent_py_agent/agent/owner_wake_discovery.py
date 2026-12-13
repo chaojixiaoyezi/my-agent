@@ -81,6 +81,7 @@ from .local_storage.owner_read_index import (
     pending_schedule_stamp,
 )
 from .memory_store import curator_models as _curator_models
+from .memory_store.curator_state import curator_retry_deadline, curator_source_revision
 from .runtime_db.current_obligations import _RUN_OPEN, has_orphan_obligations
 from .runtime_db.operations import EXEC_LOCK_SCOPE_PREFIX, exec_lock_scope
 from .runtime_db.recovery_guard import classify_sqlite_operational_error
@@ -101,6 +102,7 @@ from .user_space.owner_quiet_revisions import QuietOwnerRevisions
 from .user_space.run_workspace import FinishRunWorkspaceRequest, finish_run_workspace
 
 _LOGGER = logging.getLogger(__name__)
+_DISCOVERY_CURATOR_CONFIG = ContextVar("owner_discovery_curator_config", default=None)
 _WAKE_REPAIR_TICK = ContextVar("owner_wake_repair_tick", default=None)
 _WAKE_SOURCE_PAGED = ContextVar("owner_wake_source_paged", default=False)
 
@@ -169,10 +171,11 @@ _ACTIVITY_BINDING_LOCK = threading.Lock()
 
 
 def bind_owner_activity_index(owners_dir, index, *, sweep_seconds, freshness_seconds, note_owner=None, forget_owner=None,
-                              on_sweep_complete=None, shared_sweep=False):
+                              on_sweep_complete=None, shared_sweep=False, curator_config_provider=None):
     """只在组合根登记投影，不改变原发现器的调用签名或owner权限。"""
     binding = _ActivityDiscovery(owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner,
                                  on_sweep_complete, shared_sweep=shared_sweep)
+    binding.curator_config_provider = curator_config_provider
     with _ACTIVITY_BINDING_LOCK:
         previous = _ACTIVITY_BINDINGS.get(binding.key)
         _ACTIVITY_BINDINGS[binding.key] = binding
@@ -353,7 +356,7 @@ class _ActivityDiscovery:
             self._sweep_failed |= page.incomplete
         disk = page.targets if page else ()
         cursor = page.next_cursor if page else None
-        seen, hard, soft = set(), [], []
+        seen, hard, soft, revisions = set(), [], [], []
         # 每轮至少一对：不让常驻到期提示饿死未索引尾部，也不让旧目录阻塞优先提示。
         for offset in range(max(len(priorities), len(disk))):
             if self._shared_sweep and offset and (
@@ -387,6 +390,7 @@ class _ActivityDiscovery:
                     hard.append(target.identity)
                 elif kind == "soft":
                     soft.append(target.identity)
+                    revisions.append(_soft_revision(target.home_dir))
         if self._shared_sweep:
             self._priority_tail = tail
             self._sweep_cursor = cursor
@@ -411,7 +415,7 @@ class _ActivityDiscovery:
             cursor = ("", "", "")
         if not pending:
             self._priority_refresh = False
-        return OwnerWakeDiscoveryPage((*hard, *soft), cursor, len(seen), tuple(hard), tuple(soft))
+        return OwnerWakeDiscoveryPage((*hard, *soft), cursor, len(seen), tuple(hard), tuple(soft), tuple(revisions))
 
     def _priority_hint(self, owners_dir, key):
         from .owner_activity_index import next_hint_revision
@@ -523,6 +527,7 @@ class OwnerWakeDiscoveryPage:
     # owners = hard + soft,保持旧「全部待唤醒 owner」语义。
     hard_owners: tuple[Any, ...] = ()
     soft_owners: tuple[Any, ...] = ()
+    soft_revisions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -601,7 +606,12 @@ def discover_wake_pending_owner_page(
         activity = _ACTIVITY_BINDINGS.get(str(Path(owners_dir).resolve()))
     if activity is not None:
         try:
-            return activity.page(owners_dir, limit=limit, after_cursor=after_cursor, priority_wake=priority_wake)
+            provider = getattr(activity, "curator_config_provider", None)
+            token = _DISCOVERY_CURATOR_CONFIG.set(provider() if callable(provider) else None)
+            try:
+                return activity.page(owners_dir, limit=limit, after_cursor=after_cursor, priority_wake=priority_wake)
+            finally:
+                _DISCOVERY_CURATOR_CONFIG.reset(token)
         except Exception:
             # 投影不是权威；索引读写失败仍执行下方同一原扫描，不另造事实判据。
             _LOGGER.warning("owner activity projection unavailable", exc_info=True)
@@ -610,15 +620,16 @@ def discover_wake_pending_owner_page(
         limit=limit,
         after_cursor=after_cursor,
     )
-    kinds = [(_owner_fact_kind(target.home_dir), target.identity) for target in page.targets]
-    hard = tuple(identity for kind, identity in kinds if kind == "hard")
-    soft = tuple(identity for kind, identity in kinds if kind == "soft")
+    kinds = [(_owner_fact_kind(target.home_dir), target) for target in page.targets]
+    hard = tuple(target.identity for kind, target in kinds if kind == "hard")
+    soft = tuple(target.identity for kind, target in kinds if kind == "soft")
     return OwnerWakeDiscoveryPage(
         (*hard, *soft),
         page.next_cursor,
         page.scanned,
         hard_owners=hard,
         soft_owners=soft,
+        soft_revisions=tuple(_soft_revision(target.home_dir) for kind, target in kinds if kind == "soft"),
     )
 
 
@@ -944,8 +955,12 @@ def record_discovery_page(registry: Any, page: OwnerWakeDiscoveryPage) -> int:
     for owner in page.hard_owners:
         if registry.record(owner, hard=True):
             seeded += 1
-    for owner in page.soft_owners:
-        if registry.record(owner, hard=False):
+    record_soft = getattr(registry, "record_discovered_soft", None)
+    revisions = getattr(page, "soft_revisions", ())
+    for index, owner in enumerate(page.soft_owners):
+        if callable(record_soft) and index < len(revisions):
+            seeded += int(record_soft(owner, revisions[index]))
+        elif registry.record(owner, hard=False):
             seeded += 1
     return seeded
 
@@ -1166,6 +1181,8 @@ def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]]
         "data/scheduler/store.json",
     ):
         parts.append((relative, _file_signature(owner_home / relative)))
+    if (owner_home / "memory/curator/state.json").is_file():
+        parts.append(("curator_inputs", (_soft_revision(owner_home),)))
     # runtime.db 走 WAL:只 stat 主库会漏掉"提交只写了 -wal"的变化,三个文件一起签。
     db_path = runtime_db_path(owner_home)
     for suffix in ("", "-wal", "-shm"):
@@ -1952,8 +1969,15 @@ def _owner_runtime_wake_due(owner_home: Path, deadline_out: list[float] | None) 
     return False
 
 
+def _soft_revision(home):
+    revision = curator_source_revision(home)
+    config = _DISCOVERY_CURATOR_CONFIG.get()
+    return f"{revision}:{config.revision()}" if revision and config is not None else revision
+
+
 def _owner_has_soft_facts(owner_home: Path, *, deadline_out: list[float] | None = None) -> bool:
-    return _has_pending_memory_curator_work(owner_home, deadline_out=deadline_out)
+    return _has_pending_memory_curator_work(owner_home, deadline_out=deadline_out,
+                                            curator_config=_DISCOVERY_CURATOR_CONFIG.get())
 
 
 # LLM: 发现层只认结构化信号,与 CuratorService.run_if_due 同源;「无法证明没活=有活」已删——
@@ -2119,25 +2143,18 @@ def curator_work_is_due(owner_home, state, *, curator_config=None, timezone_name
         localized_now,
         next_local_boundary,
         parse_time,
-        range_failure_backoff,
         unresolved_local_range,
     )
-    from .memory_store.curator_models import MemoryCuratorConfig, curator_failure_retry_seconds
+    from .memory_store.curator_models import MemoryCuratorConfig
 
     config = MemoryCuratorConfig() if curator_config is None else curator_config
     if not config.enabled or not _owner_memory_enabled(owner_home):
         return False
     now = time.time()
     current = localized_now(datetime.fromtimestamp(now,timezone.utc),timezone_name)
-    failure = parse_time(state.last_failure_at)
-    backoff = curator_failure_retry_seconds(
-        state.last_failure_code,
-        max(30, min(300, config.interval_seconds)),
-        consecutive_failures=max(0, int(getattr(state, "consecutive_failures", 0) or 0)),
-    )
-    if (state.last_failure_code and failure is not None and now-failure.timestamp() < backoff
-            and not range_failure_backoff(state)):
-        _add_deadline(deadline_out,failure.timestamp()+backoff)
+    retry = curator_retry_deadline(owner_home, state, now, config=curator_config)
+    if retry is not None:
+        _add_deadline(deadline_out, retry)
         return False
     if unresolved_local_range(state, current) is not None:
         return True

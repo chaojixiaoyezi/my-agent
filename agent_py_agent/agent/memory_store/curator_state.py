@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from itertools import islice
 from pathlib import Path
+from types import SimpleNamespace
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common.json_io import (
@@ -29,6 +30,7 @@ from .candidate_models import normalize_iso_time, utc_now_iso
 from .curator_models import (
     CURATOR_TRIGGER_REASONS,
     MemoryCuratorState,
+    curator_failure_retry_seconds,
     merge_conflict_pins,
 )
 
@@ -126,6 +128,28 @@ class MemoryCuratorStateStore:
             )
             self._write_unlocked(updated)
             return updated
+
+    def defer_dispatch(self, expected, *, revision, config, now):
+        """在原状态锁内签收未准入的那一代，不能覆盖后来到达的请求、租约或成功。"""
+        if not revision or not expected.pending_reasons or expected.active_lease:
+            return None
+        config_revision = config.revision()
+        with locked_json_path(self.path):
+            current = self._load_unlocked()
+            if current != expected:
+                return None
+            previous = current.dispatch_retry
+            attempt = 1
+            if previous and previous["revision"] == revision and previous["config"] == config_revision:
+                if now < previous["until"] <= now + 3600:
+                    return previous["until"]
+                attempt = min(3, previous["attempt"] + 1)
+            delay = curator_failure_retry_seconds("", 300, consecutive_failures=attempt)
+            retry = {"revision": revision, "config": config_revision, "attempt": attempt, "until": now + delay}
+            # 第一次准入就冻结可见窗口；等到模型恢复时再算，会跳过退避前本应采集的消息。
+            initial = first_enable_state(current, now - config.interval_seconds)
+            self._write_unlocked(replace(initial, dispatch_retry=retry))
+            return retry["until"]
 
     def record_compact_scan(self, stamp: str, *, expected: str) -> MemoryCuratorState:
         with locked_json_path(self.path):
@@ -302,6 +326,7 @@ class MemoryCuratorStateStore:
         date_work=None,
         previous_date_work=None,
         detach_range: bool = False,
+        failure_revision: str = "",
     ) -> MemoryCuratorState:
         failed_at = normalize_iso_time(now, default=utc_now_iso(), allow_empty=False)
         with locked_json_path(self.path):
@@ -322,6 +347,8 @@ class MemoryCuratorStateStore:
                 last_failure_at=failed_at,
                 last_failure_code=str(failure_code or "CURATOR_FAILED").strip(),
                 consecutive_failures=next_failures,
+                dispatch_retry=({"revision": failure_revision, "config": current.config_revision,
+                                 "attempt": 0, "until": 0} if failure_revision and current.config_revision else {}),
                 active_lease={},
             )
             self._write_unlocked(updated)
@@ -541,6 +568,60 @@ class MemoryCuratorStateStore:
         write_json_file_atomic_unlocked(self.path, state.to_dict(), sort_keys=True)
 
 
+def curator_source_revision(home, state=None):
+    """目录指纹来自可信 owner 身份和原模型目录版本，不读档案正文；无法取证则保留原重探。"""
+    from ..owner_activity_index import orphan_owner_ref
+    from ..settings.model_profiles import model_catalog_generation
+    from ..user_space.owner_resolver import owner_identity_from_owner_id
+    from .curator_dispatch import dispatch_stamp
+
+    if home is None:
+        return ""
+    try:
+        ref = orphan_owner_ref(home)
+        generation = ""
+        if ref:
+            root, name = ref
+            identity = owner_identity_from_owner_id(name)
+            paths = SimpleNamespace(config_dir=root / "config", owner_provider=identity.provider,
+                                    owner_kind=identity.owner_kind, owner_id=identity.owner_id)
+            generation = model_catalog_generation(paths)
+        return dispatch_stamp(Path(home), state, generation)
+    except (OSError, ValueError):
+        return ""
+
+
+def curator_retry_deadline(home, state, now, *, config=None):
+    """旧版失败仍按原时间与连续失败次数；新回执只约束它实际看到的那一代。"""
+    from .curator_due import parse_time, range_failure_backoff
+
+    if state.active_lease:
+        return None
+    retry = getattr(state, "dispatch_retry", {})
+    if retry:
+        if (config is not None and retry["config"] != config.revision()
+                or retry["revision"] != curator_source_revision(home, state)):
+            return None
+        if retry["attempt"]:
+            return retry["until"] if now < retry["until"] <= now + 3600 else None
+    failure = parse_time(state.last_failure_at)
+    if not state.last_failure_code or failure is None or range_failure_backoff(state):
+        return None
+    delay = curator_failure_retry_seconds(
+        state.last_failure_code, max(30, min(300, config.interval_seconds)) if config else 300,
+        consecutive_failures=max(0, int(state.consecutive_failures or 0)),
+    )
+    due = failure.timestamp() + delay
+    return due if now < due else None
+
+
+def first_enable_state(state, window):
+    if (state.first_enable_after or state.last_run_at or state.last_success_at
+            or state.per_thread_cursors or state.last_processed_audit_event_id):
+        return state
+    return replace(state, first_enable_after=max(0.0, window))
+
+
 # LLM: 只投影新租约状态；死亡、过期和请求代次沿原共享判据，不在这里读写文件。
 # 函数用途: 从锁内最新状态生成下一租约状态，持有者仍活着时返回空。
 def _leased_state(state: MemoryCuratorState, request: CuratorLeaseRequest):
@@ -567,16 +648,14 @@ def _leased_state(state: MemoryCuratorState, request: CuratorLeaseRequest):
     lease["reason_generation"] = generations.get(request.reason, 0)
     if request.purpose == "candidate_scan":
         lease["purpose"] = request.purpose
-    first_enable_after = state.first_enable_after
-    if (request.purpose == "extract" and not (first_enable_after or state.last_run_at or state.last_success_at
-            or state.per_thread_cursors or state.last_processed_audit_event_id)):
-        first_enable_after = request.first_enable_after
+    if request.purpose == "extract":
+        state = first_enable_state(state, request.first_enable_after)
     return replace(
         state,
-        first_enable_after=first_enable_after,
         pending_local_dates=dates,
         last_run_at=current.isoformat() if request.purpose == "extract" else state.last_run_at,
         active_lease=lease,
+        dispatch_retry={} if state.dispatch_retry.get("attempt") else state.dispatch_retry,
         config_revision=str(request.config_revision or "").strip(),
         pending_reasons=pending,
         pending_reason_generations=generations,
@@ -734,6 +813,7 @@ def build_success_state(
         per_thread_cursors=cursors,
         last_success_at=committed_at,
         last_failure_code="",
+        dispatch_retry={},
         consecutive_failures=0,
         active_lease=({**current.active_lease, "phase": "promotion"} if commit.retain_lease else {}),
         processed_count=current.processed_count

@@ -276,6 +276,8 @@ class MemoryCuratorState:
     compact_consumption_cursors: dict[str, dict[str, object]] = field(default_factory=dict)
     compact_scan_stamp: str = ""
     compact_wake_generation: int = 0
+    # 仅一条可丢弃的调度回执；不是成功游标、任务或租约。
+    dispatch_retry: dict = field(default_factory=dict)
 
     # LLM: 空对象=首次初始化(允许); 非空但无任何已知字段=纯未知字段
     # fail-closed(seq1625 P0 遗留: {"not":"a state"} 不得静默复用默认 state);
@@ -292,6 +294,8 @@ class MemoryCuratorState:
             raise ValueError(
                 f"memory curator state contains only unknown fields: {unknown}"
             )
+        if not _valid_dispatch_retry(filtered.get("dispatch_retry")):
+            filtered.pop("dispatch_retry", None)  # 坏提示只触发重探，不丢弃权威游标。
         if "conflict_pin_ids" in filtered:
             # 置顶只是加速线索：坏值按规则清洗，不让它拖垮整份游标权威。
             filtered["conflict_pin_ids"] = merge_conflict_pins((), add=filtered["conflict_pin_ids"])
@@ -400,6 +404,13 @@ class CuratorRunResult:
 CANDIDATE_SCAN_MAX_RETRY_ENTRIES = 128
 
 
+def _valid_dispatch_retry(value):
+    return (isinstance(value, dict) and set(value) == {"revision", "config", "attempt", "until"}
+            and all(isinstance(value[k], str) and 0 < len(value[k]) <= 64 for k in ("revision", "config"))
+            and type(value["attempt"]) is int and 0 <= value["attempt"] <= 3
+            and type(value["until"]) in (int, float) and 0 <= value["until"] < float("inf"))
+
+
 def _valid_candidate_scan_retry(retry) -> bool:
     from .curator_due import parse_time
 
@@ -427,6 +438,8 @@ def validate_curator_state(state: MemoryCuratorState) -> None:
             or not _valid_candidate_scan_retry(state.candidate_scan_cursor.get("retry", {}))
             or type(state.candidate_scan_cursor.get("scan_active", False)) is not bool):
         raise ValueError("memory curator candidate scan cursor is invalid")
+    if state.dispatch_retry != {} and not _valid_dispatch_retry(state.dispatch_retry):
+        raise ValueError("invalid curator dispatch retry")
     if not isinstance(state.active_lease, dict):
         raise ValueError("memory curator active_lease must be an object")
     if any(

@@ -238,8 +238,9 @@ def _cold_curator_precheck(supervisor, owner) -> tuple[str, bool]:
     try:
         base = supervisor._base_agent
         home = resolve_owner_home(base.home_paths.root, owner).home_dir
+        curator = getattr(base, "memory_curator", None)
         return cold_owner_curator_precheck(home, config=base.config,
-            curator_config_provider=lambda: getattr(getattr(base, "memory_curator", None), "config", None))
+            curator_config_provider=getattr(curator, "_effective_config", None) or (lambda: getattr(curator, "config", None)))
     except (OSError, ValueError, TypeError, AttributeError):
         return "unknown", False
 
@@ -2660,6 +2661,7 @@ class _OwnerWakeHints:
             self._removers.append(self.due_index.add_gateway_due_consumer(self._due_changed, self._enqueue_later_due))
             self._removers.append(add_wake_listener(self._runtime_changed))
             self.discovery = bind_owner_activity_index(self.home.owners_dir, self.index,
+                curator_config_provider=getattr(getattr(self.base, "memory_curator", None), "_effective_config", None),
                 sweep_seconds=self.rescan, freshness_seconds=self.backstop, note_owner=self.note_owner, forget_owner=self.forget_owner,
                 on_sweep_complete=self._source_sweep_complete, shared_sweep=True)
             self.base._owner_wake_hints = self
@@ -5815,36 +5817,9 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
     # 函数用途: 只读Curator待处理原因或活动lease，决定是否进入紧急车道。
     def _curator_has_pending_reason(self, agent: object) -> bool:
-        """紧急车道判定:该 agent 的 curator state 是否有 pending reason/active lease(纯读 state.json)。"""
-        owner_home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", "")
-        if not owner_home:
-            return False
-        state_path = Path(str(owner_home)) / "memory" / "curator" / "state.json"
-        try:
-            payload = json.loads(state_path.read_bytes().decode("utf-8"))
-        except (OSError, UnicodeError, ValueError):
-            return False
-        if not isinstance(payload, dict):
-            return False
-        if payload.get("active_lease"):
-            return True
-        if not payload.get("pending_reasons"):
-            return False
-        last_failure_code = str(payload.get("last_failure_code") or "").strip()
-        last_failure_at = str(payload.get("last_failure_at") or "").strip()
-        if last_failure_code:
-            try:
-                failure_dt = datetime.fromisoformat(last_failure_at)
-                if failure_dt.tzinfo is None:
-                    failure_dt = failure_dt.replace(tzinfo=timezone.utc)
-                elapsed = time.time() - failure_dt.timestamp()
-                backoff = 3600.0 if last_failure_code in ("CURATOR_REPLAY_BREAKER_OPEN", "CURATOR_MODEL_NOT_CONFIGURED") else 300.0
-                if elapsed < backoff:
-                    return False
-            except (ValueError, TypeError):
-                if last_failure_code in ("CURATOR_REPLAY_BREAKER_OPEN", "CURATOR_MODEL_NOT_CONFIGURED"):
-                    return False
-        return True
+        from ..agent.memory_api import curator_pending_reason_ready
+
+        return curator_pending_reason_ready(agent, now=time.time())
 
     # LLM: 记忆整理仍按原准入条件（记忆总闸、紧急原因或当日配额）决定是否运行；辅助模型缺席或冷却时仅允许跑零模型确定性维护；
     #   自动总结 Skill 在其后独立运行，两者失败互不影响。
@@ -5856,7 +5831,14 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         try:
             with control.observe(None) if control is not None else nullcontext():
                 _recover_owner_feedback_reviews(agent, label)
-            if _curator_run_allowed(self, agent):
+            from ..agent.memory_api import pending_curator_retry
+
+            allowed = _curator_run_allowed(self, agent)
+            retry = None
+            if getattr(getattr(agent, "config", None), "memory_curator_enabled", True) and _agent_memory_enabled(agent):
+                with control.observe(None) if control is not None else nullcontext():
+                    retry = pending_curator_retry(agent, now=time.time(), denied=not allowed)
+            if allowed and retry is None:
                 state = getattr(getattr(agent, "memory_curator", None), "state_store", None)
                 with control.observe_curator(id(agent), state) if control is not None else nullcontext():
                     result = self._run_memory_curator(agent, label)
@@ -6435,6 +6417,12 @@ def _curator_candidate_is_admitted(
             return False
     if _curator_run_allowed(supervisor, agent) or _curator_maintenance_due(agent) or _skill_learning_pending(agent):
         return True
+    # 即使没有确定性维护，也要由同一受控工作车道保存本次拒绝；不能让主拍写盘或消耗模型配额。
+    store = getattr(getattr(agent, "memory_curator", None), "state_store", None)
+    if (callable(getattr(store, "defer_dispatch", None)) and _agent_memory_enabled(agent)
+            and getattr(getattr(agent, "config", None), "memory_curator_enabled", True)
+            and supervisor._curator_has_pending_reason(agent)):
+        return True
     _release_curator_pin(supervisor, key)
     if is_soft:
         managed = getattr(supervisor, "_managed_owner_pool", None)
@@ -6790,10 +6778,16 @@ def _record_quiet_curator(supervisor, agent, ticket, result):
         status, reason, warnings = result.get("status"), result.get("reason"), result.get("warnings")
     else:
         status, reason, warnings = (getattr(result, name, None) for name in ("status", "reason", "warnings"))
-    if status != "not_due" or reason != "interval" or warnings:
-        return
     try:
         if _skill_learning_pending(agent):
+            return
+        if status != "not_due" or reason != "interval" or warnings:
+            from ..agent.memory_api import pending_curator_retry
+
+            now = time.time()
+            due = pending_curator_retry(agent, now=now)
+            if due is not None:
+                supervisor._registry.defer_curator(*ticket, time.monotonic() + due - now)
             return
         deadlines = []
         home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
