@@ -9,6 +9,8 @@ from agent_py_agent.agent.gateway_parts import request_binding, request_context,
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.tooling import registry
+from agent_py_agent.agent.tooling.mcp_registration import MCPProxyTool
+from agent_py_agent.agent.tooling.models import EffectResolverPolicy, ToolModelSpec, ToolRuntimePolicy
 
 
 @pytest.mark.parametrize("owner", ["local/main", "feishu/user/mock"])
@@ -56,6 +58,41 @@ def test_explicit_thread_prepares_once_and_claim_is_durable_before_lane(tmp_path
     assert (len(reads), len(writes)) == (1, 1)
 
 
+@pytest.mark.parametrize("live", [None, {}, {"execution_attempt_id": " r "}])
+def test_claim_uses_transition_attempt_even_without_live_attempt(tmp_path, live):
+    paths = gateway_paths_from_root(tmp_path / "queue")
+    ensure_gateway_folders(paths)
+    path = paths.processing / "r.json"
+    payload = {"id": "r", "status": "processing", "execution_attempt_id": "r", "lease_epoch": 2}
+    path.write_text(json.dumps(payload))
+    request = None if live is None else {"id": "r", "lease_epoch": 2, **live}
+    writer = request_binding.GatewayTaskBindingWriter(path, "r", request, "r")
+    assert writer.bind_conversation_claim("t", wait_started_at=5.0)
+    saved = json.loads(path.read_text())
+    assert saved["conversation_claim"]["thread_id"] == "t"
+    if request is None:
+        assert "request_stage_timing" not in saved
+    else:
+        stage = saved["request_stage_timing"]
+        assert stage == request["request_stage_timing"]
+        assert (stage["execution_attempt_id"], stage["lease_epoch"], stage["lock_wait_started_at"]) == ("r", 2, 5.0)
+
+
+@pytest.mark.parametrize("stale", [{"execution_attempt_id": "older"}, {"lease_epoch": 1}])
+def test_coalesced_claim_keeps_attempt_and_epoch_checks(tmp_path, stale):
+    paths = gateway_paths_from_root(tmp_path / "queue")
+    ensure_gateway_folders(paths)
+    path = paths.processing / "r.json"
+    payload = {"id": "r", "status": "processing", "execution_attempt_id": "r", "lease_epoch": 2}
+    path.write_text(json.dumps(payload))
+    request = {**payload, **stale}
+    writer = request_binding.GatewayTaskBindingWriter(path, "r", request, "r")
+    with pytest.raises(request_binding.ConversationPersistenceError):
+        writer.bind_conversation_claim("t", wait_started_at=5.0)
+    assert json.loads(path.read_text()) == payload
+    assert "conversation_claim" not in request and "request_stage_timing" not in request
+
+
 def _registry():
     result = SimpleNamespace(_mcp_closed=SimpleNamespace(is_set=lambda: False), _mcp_borrow_released=False,
                              _tool_catalog_lock=nullcontext(), _plugin_projection_lock=nullcontext(),
@@ -67,9 +104,9 @@ def _registry():
 
 
 @pytest.mark.parametrize(("eager", "allowed", "waits"), [
-    (False, None, 0), (True, None, 1), (False, ["mcp__fake__read"], 1), (False, ["other"], 0),
+    (False, None, 1), (True, None, 1), (False, ["mcp__fake__read"], 1), (False, ["other"], 0),
 ])
-def test_dynamic_catalog_uses_background_for_optional_dependencies(eager, allowed, waits):
+def test_dynamic_catalog_joins_only_relevant_inflight_discovery(eager, allowed, waits):
     owner = _registry()
     config = SimpleNamespace(name="fake", connect_timeout=2, eager_surfaces=("chat",) if eager else ())
     client = SimpleNamespace(config=config, catalog_requested=True, refusal=("MCP_SERVER_START_FAILED", "fixture"))
@@ -81,7 +118,7 @@ def test_dynamic_catalog_uses_background_for_optional_dependencies(eager, allowe
     assert len(waited) == waits
 
 
-def test_optional_cold_discovery_starts_but_does_not_join(monkeypatch):
+def test_cold_discovery_waits_once_then_observes_retry_deadline(monkeypatch):
     owner = _registry()
     config = SimpleNamespace(name="fake", connect_timeout=2)
     client = SimpleNamespace(config=config, catalog_requested=True, is_running=lambda: False,
@@ -103,10 +140,58 @@ def test_optional_cold_discovery_starts_but_does_not_join(monkeypatch):
     monkeypatch.setattr(registry, "_run_registry_connections", fake_discovery)
     registry._await_registry_mcp_dependencies(owner, None, None, "run", "")
     assert attempts == [client]
-    assert not waits
+    assert len(waits) == 1 and 0 < waits[0] <= config.connect_timeout
     registry._finish_registry_connection(owner, client, owner._mcp_connecting[id(client)], (1, float("inf")))
     registry._await_registry_mcp_dependencies(owner, None, None, "run", "")
     assert attempts == [client]
+    assert len(waits) == 1
+
+
+@pytest.mark.parametrize("surface", ["tui", "feishu"])
+@pytest.mark.parametrize("refresh", [False, True])
+def test_snapshot_freezes_new_non_eager_catalog_before_return(monkeypatch, tmp_path, surface, refresh):
+    owner = _registry()
+    owner.owner_scope_root = "" if surface == "tui" else str(tmp_path / "feishu" / "mock")
+    owner.owner_type, owner.path_access_mode = "main_agent", "normal"
+    owner._construction_params = SimpleNamespace()
+    owner.disabled_tool_names = owner.default_hidden_tool_names = frozenset()
+    owner.catalog_deferred_categories, owner._live_tool_gates = (), {}
+    config = SimpleNamespace(name="fake", connect_timeout=2, allowed_surfaces=(surface,))
+    client = SimpleNamespace(config=config, catalog_requested=True, tools_changed=refresh, running=refresh,
+                             is_running=lambda: client.running, is_closed=lambda: False)
+    owner._mcp_clients.append(client)
+    policy = ToolRuntimePolicy(EffectResolverPolicy("read_only"))
+
+    def publish(label):
+        spec = ToolModelSpec("mcp__fake__read", label, {"type": "object", "properties": {}})
+        owner.tools[spec.name] = MCPProxyTool(client, "read", spec, policy)
+
+    if refresh:
+        publish("stale")
+
+    # 只在本轮真正等待时完成假发现，避免靠线程时序碰巧赶上快照。
+    def fake_discovery(registry_owner, claims, *, asynchronous):
+        assert registry_owner is owner and asynchronous
+        for target, event, *_ in claims:
+            assert target is client
+
+            def finish(delay):
+                assert 0 < delay <= config.connect_timeout
+                client.running, client.tools_changed = True, False
+                publish("current")
+                registry._finish_registry_connection(owner, client, event, None)
+
+            monkeypatch.setattr(event, "wait", finish)
+
+    monkeypatch.setattr(registry, "_run_registry_connections", fake_discovery)
+    snapshot = registry.ToolRegistry.runtime_snapshot
+    assert not snapshot(owner, surface="hidden").available_tool_names
+    snapshot(owner, surface=surface, mcp_deadline=0)
+    assert not owner._mcp_connecting and client.running == refresh and client.tools_changed == refresh
+    result = snapshot(owner, surface=surface)
+    assert result.available_tool_names == {"mcp__fake__read"}
+    assert result.runtime("mcp__fake__read").model_spec.description == "current"
+    assert not owner._mcp_connecting
 
 
 def test_disabled_empty_plugin_shard_skips_projection_but_enabled_does_not(monkeypatch):
