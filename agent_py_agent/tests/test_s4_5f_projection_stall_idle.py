@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -152,7 +153,6 @@ def test_unreadable_signature_keeps_full_page_cadence(tmp_path, monkeypatch):
 def test_rotating_pending_full_page_without_progress_backs_off(tmp_path, monkeypatch, owner):
     root = tmp_path / "owners" / owner / "workspace/runtime/services/gateway"
     dispatcher, terminal = _dispatcher(root)
-    dispatcher.bootstrap_agent.config.retention_scan_slice_ms = 5000
     index = RecoveryPendingIndex(root)
     for number in range(19):
         (terminal / f"pending-{number:02d}.json").write_text("{}", encoding="utf-8")
@@ -160,7 +160,10 @@ def test_rotating_pending_full_page_without_progress_backs_off(tmp_path, monkeyp
         index.refresh("terminal", terminal)
     before = index.progress_signature("terminal")
     assert len(index.page("terminal")) == 19
-    # 只模拟每键仍未到重试时间，领取、轮转、审计、游标落盘及 scan_pending 均走真实路径。
+    # 只按拍推进时钟，不把宿主调度耗时混进游标落盘的独立时限；另测片内耗尽和争用。
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    # 模拟每键仍未到重试时间，领取、轮转、审计、游标落盘及 scan_pending 均走真实路径。
     monkeypatch.setattr(recovery, "_terminal_retry_due", lambda *_: False)
     pages = []
 
@@ -170,9 +173,15 @@ def test_rotating_pending_full_page_without_progress_backs_off(tmp_path, monkeyp
         return result
 
     monkeypatch.setattr(gateway_loops, "repair_gateway_terminal_projections", repair)
-    waits = [dispatcher._projection_lane_step() for _ in range(12)]
+    waits = []
+    for _ in range(12):
+        waits.append(dispatcher._projection_lane_step())
+        clock[0] += waits[-1]
     assert len(pages) == len(waits)
     assert all(page["selected"] == 16 and page["scan_pending"] for page in pages)
+    assert not any(page.get("budget_exhausted") or page["cursor_contended"] or page["discovery_pending"]
+                   for page in pages), pages
+    assert not any(page["discovery_advanced"] for page in pages[-9:]), pages
     assert index.progress_signature("terminal") == before
     assert min(waits[-2:]) >= 24, waits
     for key, _ in index.page("terminal", limit=3):
