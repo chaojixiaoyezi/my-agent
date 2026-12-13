@@ -464,7 +464,7 @@ def _request_budget_input_identity(request: ModelGenerateParams) -> str:
             cached = memo.get("budget_digest") if isinstance(memo, dict) else None
             if cached is not None and cached[0] is surface and cached[1] == first and cached[2] == last:
                 return cached[3]
-            digest = hashlib.sha256(f"[{first},{packed},{last}]".encode("utf-8")).hexdigest()
+            digest = hashlib.sha256(f"[{first},{packed},{last}]".encode()).hexdigest()
             if isinstance(memo, dict):
                 memo["budget_digest"] = surface, first, last, digest
             return digest
