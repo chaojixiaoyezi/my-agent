@@ -979,13 +979,16 @@ class OwnerReadIndex:
                 if not isinstance(receipt, dict) or not receipt["complete"]:
                     return receipt, False, None
                 initial = (self._owner_id, receipt["generation"])
+                # 尝试账退避中的唤醒到点前只给到点时刻（同进度策略），到点起按待处理信号算，不靠重建摘要翻转。
+                now = time.time()
                 signal = connection.execute(
-                    "SELECT 1 FROM ori_wake_pending WHERE owner_id=? AND generation=? AND kind='signal' LIMIT 1",
-                    initial,
+                    "SELECT 1 FROM ori_wake_pending WHERE owner_id=? AND generation=? "
+                    "AND (kind='signal' OR (kind='backoff' AND next_due_at<=?)) LIMIT 1", (*initial, now),
                 ).fetchone()
                 due = connection.execute(
                     "SELECT next_due_at FROM ori_wake_pending WHERE owner_id=? AND generation=? "
-                    "AND kind='progress' ORDER BY next_due_at LIMIT 1", initial,
+                    "AND (kind='progress' OR (kind='backoff' AND next_due_at>?)) ORDER BY next_due_at LIMIT 1",
+                    (*initial, now),
                 ).fetchone()
                 return receipt, signal is not None, due[0] if due is not None else None
         except (_Issue, sqlite3.Error, OSError, ValueError, KeyError):

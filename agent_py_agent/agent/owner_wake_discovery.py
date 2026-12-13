@@ -825,6 +825,7 @@ def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]]
     for root in store_roots:
         parts.append((f"wake_urgent:{root}", _dir_entries_signature(root / "wake_queue" / "urgent", "*.json")))
         parts.append((f"wake_normal:{root}", _dir_entries_signature(root / "wake_queue" / "normal", "*.json")))
+        parts.append((f"wake_attempts:{root}", _dir_own_signature(root / "wake_queue" / "attempts")))
         parts.append((f"policies:{root}", _dir_entries_signature(root / "progress_policies", "*.json")))
         parts.append((f"messages:{root}", _dir_entries_signature(root / "messages", "*.jsonl")))
     parts.append(("agents", _pending_subagent_signature(owner_home)))
@@ -1339,7 +1340,7 @@ def _retirement_active_link(home, link, read):
 def _retirement_conversation_present(home, root, read, now):
     if read.stamp(root, directory=True) is None:
         return False
-    for parts in (("wake_queue", "urgent"), ("wake_queue", "normal"), ("progress_policies",)):
+    for parts in (("wake_queue", "urgent"), ("wake_queue", "normal"), ("wake_queue", "attempts"), ("progress_policies",)):
         read.stamp(root.joinpath(*parts), directory=True)
     complete, signals, due = owner_wake_schedule(
         home, _pending_owner_id(home), root, advance=False, deadline=read.deadline,
@@ -1356,7 +1357,10 @@ def _retirement_conversation_present(home, root, read, now):
                     if name.endswith(".json"):
                         if read.json_object(root, ("wake_queue", kind, name)) is None:
                             raise BlockingIOError("owner retirement wake record disappeared")
-                        return True
+                        due = _wake_backoff_due(read.json_object(root, ("wake_queue", "attempts", name)), name[:-5], now)
+                        if due is None:
+                            return True
+                        read.future_due = min(read.future_due, due)
         with closing(read.names(root / "progress_policies")) as names:
             for name in names:
                 if not name.endswith(".json"):
@@ -2317,7 +2321,7 @@ def owner_wake_schedule(owner_home, owner_id, store_root, *, advance=True, deadl
         parts = tuple(relative.parts + source for source in sources)
         index = OwnerReadIndex(owner_home, owner_id=owner_id)
         key = "wake_schedule:" + hashlib.sha256(str(relative).encode()).hexdigest()
-        stamp = [_pending_source_stamp(owner_home.joinpath(*source)) for source in parts]
+        stamp = _wake_schedule_stamp(owner_home, parts)
         old, pending, due = index.pending_schedule_summary(key, deadline=deadline)
         now = time.time()
         changes = pending_projection_changes(store_root, "schedule")
@@ -2333,6 +2337,52 @@ def owner_wake_schedule(owner_home, owner_id, store_root, *, advance=True, deadl
         return _repair_owner_schedule(owner_home, index, key, parts, old, receipt, now, store_root, changes)
     except (AttributeError, OSError, ValueError, TypeError, KeyError):
         return False, False, None
+
+
+# LLM: 与唤醒车道 _wake_attempt_waits 同一判据的只读投影：尝试账在时间退避内（无环境暂停、无在途）才算未到点；
+#   没账、坏账、账与信号对不上、在途或已到点一律按现在可处理返回 None，宁可多唤醒，不丢唤醒。
+# 函数用途: 取一条待处理唤醒在尝试账里仍未到的下次可试时刻。
+def _wake_backoff_due(ledger, wake_signal_id, now) -> float | None:
+    from .conversation.wake_poison import WakePoisonState
+
+    if not isinstance(ledger, dict) or ledger.get("wake_signal_id") != wake_signal_id or ledger.get("in_flight"):
+        return None
+    try:
+        state = WakePoisonState.from_dict(ledger.get("state") or {})
+    except (TypeError, ValueError):
+        return None
+    if state.environment_pause_reason or not now < state.next_attempt_at:
+        return None
+    return state.next_attempt_at
+
+
+# 函数用途: 读唤醒队列旁的尝试账（wake_queue/attempts/<唤醒>.json）；没有或读不出返回 None，按可处理对待。
+def _read_wake_attempt(home, parts):
+    try:
+        raw = read_text_beneath(home, parts)
+        return json.loads(raw) if raw is not None else None
+    except (OSError, ValueError):
+        return None
+
+
+# 函数用途: 发现兜底按尝试账判断这条唤醒是否仍在退避：在退避内登记到点时刻并返回 True，本轮不算待处理。
+def _wake_backoff_waits(owner_home, path, deadline_out) -> bool:
+    home = Path(owner_home)
+    try:
+        parts = path.parent.parent.joinpath("attempts", path.name).relative_to(home).parts
+    except ValueError:
+        return False
+    due = _wake_backoff_due(_read_wake_attempt(home, parts), path.stem, time.time())
+    if due is None:
+        return False
+    _add_deadline(deadline_out, due)
+    return True
+
+
+# 函数用途: 签日程来源目录与尝试账目录；尝试账换代（新 inode、替换、删除）同样让日程摘要失效重建。
+def _wake_schedule_stamp(home, parts):
+    attempts = (*parts[0][:-1], "attempts")
+    return [_pending_source_stamp(home.joinpath(*source)) for source in (*parts, attempts)]
 
 
 def _repair_owner_schedule(home, index, key, parts, old, receipt, now, store_root, changes):
@@ -2356,13 +2406,15 @@ def _repair_owner_schedule(home, index, key, parts, old, receipt, now, store_roo
                 else:
                     signal = WakeSignal.from_dict(value)
                     if signal.status == "pending":
-                        rows.append((signal.thread_id, "signal", None, ref))
+                        due = _wake_backoff_due(
+                            _read_wake_attempt(home, (*source[:-1], "attempts", name)), signal.wake_signal_id, now)
+                        rows.append((signal.thread_id, "signal" if due is None else "backoff", due, ref))
         remaining -= cursor.get("last_scanned", len(names))
         receipt["cursor"] = {} if complete else cursor
         if not complete:
             break
         receipt["source"] += 1
-    if receipt["stamp"] != [_pending_source_stamp(home.joinpath(*source)) for source in parts]:
+    if receipt["stamp"] != _wake_schedule_stamp(home, parts):
         return False, False, None
     if receipt["source"] == len(parts):
         receipt.update(coverage="complete", complete=True, rebuilt_at=now, next_repair_at=now + _HISTORY_REVERIFY_SECONDS)
@@ -4049,7 +4101,9 @@ def _has_pending_wake_signal(store_root: Path, *, owner_home=None, deadline_out=
                 continue
         else:
             matched, complete = _recovery_source_page(
-                owner_home, directory, deadline_out, matches=lambda path: _wake_record_matches(owner_home, path),
+                owner_home, directory, deadline_out,
+                matches=lambda path: _wake_record_matches(owner_home, path)
+                and not _wake_backoff_waits(owner_home, path, deadline_out),
             )
             if matched:
                 return True
