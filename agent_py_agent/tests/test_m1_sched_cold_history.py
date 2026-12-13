@@ -363,3 +363,49 @@ def test_spare_publication_loses_reservation_without_evicting_anyone(tmp_path, o
     assert pool.peek(occupied) is live and pool.peek(owner) is None
     assert len(retired) == 1 and retired[0] is candidate
     assert pool.gauges()["total_live_instances"] == 1
+
+
+@BOTH
+@pytest.mark.parametrize("start_direct", [False, True])
+def test_planner_lane_handoff_preserves_dispatch_cursor_and_one_history_turn(tmp_path, owner, monkeypatch, start_direct):
+    repo, store, _, _ = _fixture(tmp_path, owner)
+    service = SchedulerService(repo, conversation_store=store)
+    progress = SchedulerTickProgress()
+    order, marker = [], object()
+
+    def dispatch_page(_service, *, now, page, limit):
+        if page.after is None:
+            order.append("pause")
+            page.after = marker
+            page.resume_phase = True
+        else:
+            assert page.after is marker
+            order.append("resumed")
+            page.after = None
+        return []
+
+    def planner(*, deadline):
+        order.append("planner")
+        return {"complete": False}
+
+    def direct(*, deadline):
+        order.append("direct")
+        return {"complete": True}
+
+    monkeypatch.setattr(dispatch, "_dispatch_queued_runs", dispatch_page)
+    monkeypatch.setattr(repo, "_advance_history_index_slice", direct)
+    service._gateway_history_repair = planner
+
+    def advance(on_lane):
+        progress.run(service, now=1001, deadline=time.monotonic() + 30, limit=8, notify=None,
+                     ready_wake_ids=[], direct_history=on_lane)
+
+    advance(start_direct)
+    assert progress.after["dispatch"] is marker
+    advance(not start_direct)
+    assert order == (["pause", "resumed", "planner"] if start_direct else ["planner", "pause", "resumed"])
+    assert progress.phase == 0 and progress.history_pending and not progress._phase_waits
+    advance(True)
+    advance(True)
+    assert order[-3:] == ["pause", "resumed", "direct"]
+    assert progress.phase == 0 and not progress.history_pending and not progress._phase_waits

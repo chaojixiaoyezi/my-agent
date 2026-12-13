@@ -131,6 +131,7 @@ class SchedulerTickProgress:
         self.after = {}
         self._exhausted_phase = None
         self.history_pending = False
+        self._history_offered = False
         self._phase_waits = {}
         self._held_log_at = {}
         self._latency_started = {}
@@ -275,9 +276,12 @@ class SchedulerTickProgress:
     def run(self, service, *, now, deadline, limit, notify, ready_wake_ids, direct_history=False):
         repo = service.repository
         idle = self._try_idle_fast_path(service, repo, now=now)
-        # Gateway 调度车道在后台池里直接推进本 owner 的历史索引分片；规划线程上的同步分片仍交给 Gateway 的单工历史修复。
-        advance_history = ((None if direct_history else getattr(service, "_gateway_history_repair", None))
-                           or repo._advance_history_index_slice)
+        # 规划线程只做异步投递，不能被本 owner 的准入核验拖到片末。车道自己回填时先派发。
+        planner_repair = None if direct_history else getattr(service, "_gateway_history_repair", None)
+        advance_history = planner_repair or repo._advance_history_index_slice
+        history = ("history", lambda page: advance_history(deadline=deadline))
+        if self.phase == 0:
+            self._history_offered = False
         supervisor = getattr(service, "round_supervision", None)
         # 让出一个分片不代表上一页已提交。保留下一阶段的游标，不能让本拍
         # 自己的监督写入把到期预留送进锁忙退避。其它 owner 仍可继续。
@@ -287,14 +291,14 @@ class SchedulerTickProgress:
         operations = (
             *((("watchdog", lambda page: supervisor.tick(now, page)),) if supervisor is not None else ()),
             ("asset", lambda page: _asset_phase(repo)),
+            history if planner_repair else None,
             ("waiting", lambda page: _reconcile_waiting_page(service, page, retries=self.settle_retries, now=now)),
             ("cancel", lambda page: _retry_cancellations(service, page=page, retries=self.cancel_retries, now=now)),
             ("recover", lambda page: repo.recover_interrupted_executions(now=now, page=page)),
             ("due", lambda page: repo.reserve_due_runs(now=now, limit=limit, page=page)),
             ("event", lambda page: repo.reserve_event_runs(now=now, limit=limit, page=page)),
             ("dispatch", lambda page: _dispatch_queued_runs(service, now=now, limit=limit, page=page)),
-            # 准入自己核对原件，不把首片先花在旧历史上；即使派发耗尽本片，下一片仍先续回填。
-            ("history", lambda page: advance_history(deadline=deadline)),
+            history,
             ("attention", lambda page: self._publish_pending_attention(service, page, now=now)),
             *((("notify", lambda page: notify()),) if notify is not None else ()),
         )
@@ -303,7 +307,12 @@ class SchedulerTickProgress:
                 if idle:
                     # 有预算才移到原通知阶段；过期的空拍不能让下一拍跳过新工作。
                     self.phase = len(operations) - 1
-                name, operation = operations[self.phase]
+                # 一轮中途可在规划线程和调度车道间交接。槽位不随调用方移动，未投递才在派发后补一次。
+                stage = operations[self.phase]
+                if stage is None or (stage is history and self._history_offered):
+                    self.phase += 1
+                    continue
+                name, operation = stage
                 retry_at, interval = self._phase_waits.get(name, (0.0, 0.0))
                 if time.monotonic() < retry_at:
                     self.phase += 1
@@ -369,6 +378,8 @@ class SchedulerTickProgress:
                     except Exception:
                         # 观测不改变既有拍进度，也不能覆盖调度错误。
                         _LOGGER.debug("scheduler stage latency measurement unavailable", exc_info=True)
+                if name == "history":
+                    self._history_offered = True
                 self.phase += 1
                 if page.yield_after:
                     return
