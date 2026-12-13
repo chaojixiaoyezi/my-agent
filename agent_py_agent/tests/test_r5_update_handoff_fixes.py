@@ -19,7 +19,11 @@ from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.runtime_db import executor_liveness as executor
 from agent_py_agent.agent.user_space.home_layout import home_paths
-from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    home_paths_with_owner,
+    resolve_owner_home,
+)
 from agent_py_agent.agent.user_space.runtime_paths import resolve_runtime_paths_for_agent
 from agent_py_agent.cli import gateway_process as gateway
 from agent_py_agent.cli import gateway_restart_handover as handover
