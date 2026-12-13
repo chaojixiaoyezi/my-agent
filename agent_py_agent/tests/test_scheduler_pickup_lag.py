@@ -124,7 +124,7 @@ def test_late_interval_keeps_one_current_slot_without_drift(tmp_path, owner, sec
 
 @pytest.mark.parametrize("owner", OWNERS)
 @pytest.mark.parametrize("cause", ["queued", "grace"])
-def test_delay_uses_one_durable_notice_and_recovers_on_time(tmp_path, owner, cause):
+def test_ambiguous_delay_stays_silent_and_recovers_on_time(tmp_path, owner, cause):
     from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import _notices
 
     agent, repo, job = _case(tmp_path, owner)
@@ -150,10 +150,10 @@ def test_delay_uses_one_durable_notice_and_recovers_on_time(tmp_path, owner, cau
         if cause == "grace":
             assert not repo.reserve_due_runs(now=1126)
         advance(1181 if cause == "queued" else 1126, 6)
-        assert len(_notices(agent, job)) == 1
+        assert repo.get_job(job["job_id"])["attention"]["pickup_delay"]["count"] == 3
+        assert not _notices(agent, job)
         advance(1306, 6)
-    notices = _notices(agent, job)
-    assert len(notices) == 1 and "按时" in notices[0] and "暂停监控" in notices[0]
+    assert not _notices(agent, job)
     current = repo.get_job(job["job_id"])
     assert current["status"] == "active" and not current["consecutive_failures"]
     if cause == "queued":
@@ -166,7 +166,7 @@ def test_delay_uses_one_durable_notice_and_recovers_on_time(tmp_path, owner, cau
         assert not repo.reserve_due_runs(now=1309)
         assert repo.get_job(job["job_id"])["next_run_at"] == 1360
     else:
-        # 如期启动一轮后，下一段独立的连续漏跑再提醒一次。
+        # 如期启动一轮后重新计数；再漏跑也不能推断用户应该修改间隔。
         now = current["next_run_at"]
         assert now > 1306
         agent.scheduler_service.enqueue_ready_runs(now=now)
@@ -179,7 +179,8 @@ def test_delay_uses_one_durable_notice_and_recovers_on_time(tmp_path, owner, cau
         for step in range(1, 4):
             assert not repo.reserve_due_runs(now=now + 60 * step + 6)
         advance(now + 190, 6)
-        assert len(_notices(agent, job)) == 2
+        assert repo.get_job(job['job_id'])['attention']['pickup_delay']['count'] == 3
+        assert not _notices(agent, job)
 
 
 @pytest.mark.parametrize("owner", OWNERS)
@@ -376,7 +377,6 @@ def test_healthy_dispatch_clears_delay_even_with_strict_grace_or_jitter(tmp_path
         service.finish(claim, status="done", now=start + .1)
         attention = repo.get_job(job["job_id"]).get("attention") or {}
         streaks.append((attention.get("pickup_delay") or {}).get("count", 0))
-        if step == 2:
-            assert [n["event"] for n in attention.get("notices", ())].count("pickup_delay") == 1
+        assert not any(n["event"] == "pickup_delay" for n in attention.get("notices", ()))
     assert streaks == [1, 2, 3, 0, 0, 0, 0]
     assert not any(n["event"] == "pickup_delay" for n in attention.get("notices", ()))

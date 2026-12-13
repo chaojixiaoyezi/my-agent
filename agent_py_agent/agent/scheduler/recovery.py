@@ -139,6 +139,7 @@ def settle_dead_run(
     *,
     current: float,
     terminal_by_run: Mapping[str, dict] | None = None,
+    late_ids: set[str] | None = None,
 ) -> dict:
     from .repository import SchedulerRunFinish, _terminal_run_payload
 
@@ -157,7 +158,10 @@ def settle_dead_run(
             delivery_reason=str(run.get("delivery_reason") or ""), error_code=code,
             error_message=message, now=ended), now=ended)
         terminal["recovered_claim_id"] = str(run.get("claim_id") or "")
-    repository._record_terminal_unlocked(store, run, terminal, now=float(terminal.get("ended_at") or current))
+    late = repository._record_terminal_unlocked(store, run, terminal, now=float(terminal.get("ended_at") or current))
+    # 旧 unknown 也可能是尚未开工就排队过期。仅将本次结算命中的编号带到事务外，不重放历史。
+    if late and late_ids is not None:
+        late_ids.add(terminal["run_id"])
     return terminal
 
 
@@ -177,6 +181,7 @@ class _RecoveryObservation:
     ready: bool = False
     store: dict | None = None
     records: list | None = None
+    late_ids: set[str] | None = None
     patch: object = None
     encoding: object = None
     append_proof: tuple | None = None
@@ -358,7 +363,7 @@ def _recover_key(repository, key, current, page):
                 encoding = repository._encode_store_write(store)
             if page.expired():
                 return False, False
-            repository._write_store_unlocked(
+            committed = repository._write_store_unlocked(
                 store, admission, history_records=observation.records,
                 prepared=encoding, history_proof=observation.append_proof, due_deadline=page.deadline,
             )
@@ -373,7 +378,15 @@ def _recover_key(repository, key, current, page):
             sweep.inputs = None
         raise
     sweep.draft = None
+    if observation.late_ids and committed:
+        _publish_recovered_pickups(repository, observation.late_ids, committed)
     return True, True
+
+
+def _publish_recovered_pickups(repository, late_ids, committed):
+    for row in committed:
+        if row["run_id"] in late_ids:
+            repository._publish_pickup_lag(row["ended_at"])
 
 
 def _observe_recovery(repository, observation, key, current, resolve_expired_claim):
@@ -392,7 +405,9 @@ def _observe_recovery(repository, observation, key, current, resolve_expired_cla
         else:
             repository._apply_history_terminal_unlocked(store, key, terminal)
     elif observation.legacy_unknown or resolved["status"] == "unknown":
-        observation.records = [settle_dead_run(repository, store, run, current=current, terminal_by_run={})]
+        observation.late_ids = set()
+        observation.records = [settle_dead_run(repository, store, run, current=current, terminal_by_run={},
+                                               late_ids=observation.late_ids)]
     else:
         store["runs"][key] = resolved
 
@@ -427,6 +442,7 @@ def recover_runs(repository, *, current: float, job_id: str = '', expected_versi
             else {}
         )
         history = []
+        late_ids = set()
         for identifier, resolved in changes.items():
             if resolved["status"] == "unknown":
                 history.append(
@@ -435,15 +451,17 @@ def recover_runs(repository, *, current: float, job_id: str = '', expected_versi
                         store,
                         dead_originals[identifier],
                         current=current,
-                        terminal_by_run=terminal_by_run,
+                        terminal_by_run=terminal_by_run, late_ids=late_ids,
                     )
                 )
             else:
                 store["runs"][identifier] = resolved
             recovered.append(identifier)
         if recovered:
-            repository._write_store_unlocked(store, admission, history_records=history)
+            committed = repository._write_store_unlocked(store, admission, history_records=history)
     if recovered:
+        if late_ids and committed:
+            _publish_recovered_pickups(repository, late_ids, committed)
         logging.getLogger(__name__).info("定时运行崩溃恢复完成", extra={"event": "scheduler_run_recovery",
             "owner": dict(repository.owner), "recovered_run_ids": recovered,
             "terminal_statuses": {str(row["run_id"]): row["status"] for row in history}})

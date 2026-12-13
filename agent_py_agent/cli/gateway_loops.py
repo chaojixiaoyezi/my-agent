@@ -2707,6 +2707,7 @@ class _OwnerWakeHints:
     # 函数用途: 装配可丢失的唤醒提示，失败不留下订阅。
     def __init__(self, context):
         from ..agent.runtime_db.input_lifecycle import add_wake_listener
+        from ..agent.scheduler.watchdog import GatewayPickupWindow
 
         self.base = _gateway_agent_from_context(context)
         self.home = self.base.home_paths
@@ -2739,6 +2740,7 @@ class _OwnerWakeHints:
         self._scheduler_changes = 0
         self._due_work_lock = threading.Lock()
         self._due_work_event = threading.Event()
+        self._pickup_pressure = GatewayPickupWindow(self._due_work_lock, self._due_work_event)
         self._due_work_thread = None
         self._due_notices = OrderedDict()
         self._due_notice_inflight = None
@@ -2771,6 +2773,7 @@ class _OwnerWakeHints:
                 curator_config_provider=getattr(getattr(self.base, "memory_curator", None), "_effective_config", None),
                 sweep_seconds=self.rescan, freshness_seconds=self.backstop, note_owner=self.note_owner, forget_owner=self.forget_owner,
                 on_sweep_complete=self._source_sweep_complete, shared_sweep=True)
+            self._removers.append(self.due_index.bind_gateway_pickups(self._pickup_pressure))
             self.base._owner_wake_hints = self
         except Exception:
             for remove in self._removers:
@@ -2918,7 +2921,7 @@ class _OwnerWakeHints:
         # 连接池准入和实际 SQL 各有一段资源预算，均不借用已经结束的 owner 写片。
         budget = max(self._continuation_floor, 2 * SQLITE_POOLED_CAPACITY_WAIT_SECONDS)
         while not self._closed_event.is_set():
-            self._due_work_event.wait()
+            self._due_work_event.wait(self._pickup_pressure.retry_delay())
             with self._due_work_lock:
                 later = self._due_later.popitem(last=False) if self._due_later else None
                 notice = self._due_notices.popitem(last=False) if self._due_notices else None
@@ -2932,6 +2935,20 @@ class _OwnerWakeHints:
                 self._perform_later_due_work(owner, due, confirmed_at, budget)
             if notice and not self._closed_event.is_set():
                 self._refresh_due_notice(*notice, budget)
+            if not self._closed_event.is_set() and (key := self._pickup_pressure.due_notice()):
+                self._deliver_pickup_notice(key)
+
+    def _deliver_pickup_notice(self, key):
+        from ..agent.conversation.background_delivery import deliver_pickup_pressure
+        from ..agent.scheduler.monitor_attention import NOTICE_RETRY_SECONDS
+
+        try:
+            sent = deliver_pickup_pressure(self.base, key)
+        except Exception as exc:  # 附加通知失效不能阻断到期投影或使工位退出。
+            logging.getLogger(__name__).warning(
+                "GATEWAY_PICKUP_NOTICE_DEFERRED error_type=%s next_action=retry_local_admin", type(exc).__name__)
+            sent = False
+        self._pickup_pressure.finish_notice(key, sent=sent, retry_seconds=NOTICE_RETRY_SECONDS)
 
     def _perform_later_due_work(self, owner, due, confirmed_at, budget):
         provider, kind, identity = owner

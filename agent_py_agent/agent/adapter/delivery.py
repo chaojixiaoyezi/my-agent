@@ -2544,11 +2544,17 @@ def deliver_host_envelope(service, store, context, envelope, *, reply_policy: st
     base = ComponentDeliveryReceipt(context.channel, context.target, envelope.content,
         thread_id=context.thread_id, task_id=context.task_id, delivery_status='unknown',
         receipt_id=stable_id)
+    hold = context.mode == 'proactive' and getattr(context, 'hold_recipient_rejection', False) is True
     terminal = store.terminal_receipt(stable_id)
     if terminal is not None:
         same = (terminal.get('channel'), terminal.get('target'), terminal.get('reply_to'),
             terminal.get('conversation_id'), terminal.get('reply_policy'), terminal.get('payload_sha256')) == (
             context.channel, context.target, context.reply_to, context.conversation_id, reply_policy, digest)
+        if (hold and same and terminal.get('disposition') == 'discarded'
+                and terminal.get('reason') == 'CHANNEL_RECIPIENT_REJECTED'):
+            return replace(base, delivery_status='failed', error_code='CHANNEL_RECIPIENT_REJECTED',
+                phase='recipient_rejected', effect_outcome='not_started',
+                component_receipts=tuple(terminal.get('component_receipts') or ()))
         return replace(base, delivery_status='sent' if same and terminal.get('disposition') == 'sent' else 'unknown',
             component_receipts=tuple(terminal.get('component_receipts') or ()))
     pending = PendingGatewayReply(stable_id, context.channel, context.target, context.reply_to,
@@ -2576,6 +2582,12 @@ def deliver_host_envelope(service, store, context, envelope, *, reply_policy: st
     if started is not None:
         if sent:
             worker._record_sent(started)
+        elif (hold and receipts and getattr(receipts[-1], 'error_code', '') == 'CHANNEL_RECIPIENT_REJECTED'
+              and getattr(receipts[-1], 'effect_outcome', '') == 'not_started'):
+            # 这代投递明确未发生。原键重复进入时仍能恢复同一个拒收事实，不积压宿主 pending。
+            if not store.mark_terminal_claimed(started, owner=worker._claim_owner, epoch=started.claim_epoch,
+                                               disposition='discarded', reason='CHANNEL_RECIPIENT_REJECTED'):
+                return base
         else:
             worker._dispatch_failed(started)
         base = replace(base, component_receipts=tuple(started.dispatch.get('component_receipts') or ()))

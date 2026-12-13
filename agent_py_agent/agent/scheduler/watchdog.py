@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Mapping
 
 # 每条规则保留最近二十个成功耗时，足以分辨一个长尾样本。
@@ -36,6 +37,8 @@ EVIDENCE_DB_WAIT_SECONDS = .05
 ESCALATION_COUNT = 3
 # 同一批故障先合并两分钟，再放行补跑。
 SHARED_WINDOW_SECONDS = 120
+# 半小时内反复迟到算同一段负载；单项监控也不会因一轮恢复就再次打扰。
+PICKUP_COOLDOWN_SECONDS = 1800
 # 三个不同监控且至少半数在跑轮次停滞才推断共享故障。
 SHARED_MIN_COUNT = 3
 # 至少一半在跑监控同时停滞才按同一窗口合并。
@@ -87,6 +90,69 @@ def pickup_streak(job):
             and type(episode.get('count')) is int and 0 < episode['count'] <= ESCALATION_COUNT):
         return episode
     return {}
+
+
+def current_pickup_notice(job, row):
+    # 旧版本由排队时间推断要用户修改间隔，升级后不能把积压的旧提示重新投递。
+    return row.get('event') != 'pickup_delay' or (
+        row.get('cause_key') == 'interval_overrun' and job.get('status') == 'active'
+        and row.get('generation') == job.get('definition_generation', 1) and not job.get('rules'))
+
+
+class GatewayPickupWindow:
+    """仅存同一网关最近三个不同归属的观测，加一条管理员通知。复用到期投影的锁和工位。"""
+
+    def __init__(self, lock, wake):
+        self._lock = lock
+        self._wake = wake
+        self._latest = {}
+        self._shared_at = None
+        self._notice = ''
+        self._retry_at = self._expires = 0.
+
+    def observe(self, owner, at):
+        with self._lock:
+            # 并发提交可乱序；只需最近三个不同归属即可证明两分钟内是否有三方迟到。
+            self._latest[owner] = max(at, self._latest.get(owner, at))
+            if len(self._latest) > SHARED_MIN_COUNT:
+                del self._latest[min(self._latest, key=self._latest.get)]
+            latest = max(self._latest.values())
+            if (len(self._latest) < SHARED_MIN_COUNT or latest - min(self._latest.values()) > SHARED_WINDOW_SECONDS
+                    or self._shared_at is not None and latest <= self._shared_at):
+                return
+            if self._shared_at is None or latest - self._shared_at >= PICKUP_COOLDOWN_SECONDS:
+                self._notice = f'gateway:pickup:{int(latest // PICKUP_COOLDOWN_SECONDS)}'
+                self._retry_at = 0.
+                self._expires = time.monotonic() + PICKUP_COOLDOWN_SECONDS
+                self._wake.set()
+            self._shared_at = latest
+
+    def overlaps(self, since, now):
+        with self._lock:
+            return self._shared_at is not None and since - SHARED_WINDOW_SECONDS <= self._shared_at <= now + SHARED_WINDOW_SECONDS
+
+    def retry_delay(self):
+        with self._lock:
+            if self._notice:
+                return max(0., self._retry_at - time.monotonic())
+            return None
+
+    def due_notice(self):
+        # 只由原单工位取件，先放锁再核实本地收件人和写会话。
+        with self._lock:
+            now = time.monotonic()
+            if now >= self._expires:
+                self._notice = ''
+            return self._notice if now >= self._retry_at else ''
+
+    def finish_notice(self, key, *, sent, retry_seconds):
+        with self._lock:
+            if key != self._notice:
+                return
+            if sent:
+                self._notice = ''
+            else:
+                self._retry_at = min(self._expires, time.monotonic() + retry_seconds)
 
 
 def queued_pickup_at(run, job):
@@ -173,7 +239,8 @@ def next_notice_time(job, now, *, events=STALL_DECISIONS | JOB_WAKE_EVENTS):
         return 0.
     notices = (job.get('attention') or {}).get('notices', ())
     return min((max(float(row['created_at']), float(row.get('retry_at') or 0))
-                for row in notices if row.get('status') == 'pending' and row.get('event') in events), default=0.)
+                for row in notices if row.get('status') == 'pending' and row.get('event') in events
+                and current_pickup_notice(job, row)), default=0.)
 
 
 def due_entries(store, next_slot):

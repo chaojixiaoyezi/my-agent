@@ -1481,20 +1481,15 @@ def _verified_primary_route(agent, job):
 
     from ..scheduler.delivery_policy import available_delivery_targets, verified_target_thread
     from ..user_space.owner_resolver import owner_identity_from_owner_id
-    from .channels import LOCAL_AGENT_USER_ID, LOCAL_CHAT_CHANNEL
 
     home = agent.home_paths
     owner = owner_identity_from_owner_id(home.owner_id)
     if (job.get('owner') or {}).get('id') != home.owner_id:
         return None
     if owner.provider == 'local' and owner.owner_kind == 'main':
-        thread, error = agent.conversation_store.threads.resolve_report(channel=LOCAL_CHAT_CHANNEL,
-            channel_user_id=LOCAL_AGENT_USER_ID, channel_conversation_id='default')
-        if error or thread is None:
-            return None
-        row = {'channel': LOCAL_CHAT_CHANNEL, 'account_id': LOCAL_AGENT_USER_ID, 'chat_id': 'default'}
-        thread = verified_target_thread(agent, row, thread.thread_id)
-        return thread, 'internal', thread.thread_id, json.dumps(('thread', thread.thread_id))
+        thread = _local_primary_thread(agent)
+        if thread is not None:
+            return thread, 'internal', thread.thread_id, json.dumps(('thread', thread.thread_id))
     if owner.owner_kind == 'user' and owner.provider in PROACTIVE_PUSH_CHANNELS:
         rows = [row for row in available_delivery_targets(agent)
                 if row['channel'] == owner.provider and row['account_id'] == owner.owner_id]
@@ -1502,6 +1497,36 @@ def _verified_primary_route(agent, job):
             thread = verified_target_thread(agent, rows[0], rows[0]['thread_id'])
             return thread, owner.provider, owner.owner_id, json.dumps(('channel', owner.provider, owner.owner_id))
     return None
+
+
+def _local_primary_thread(agent):
+    from ..scheduler.delivery_policy import verified_target_thread
+    from .channels import LOCAL_AGENT_USER_ID, LOCAL_CHAT_CHANNEL
+
+    thread, error = agent.conversation_store.threads.resolve_report(channel=LOCAL_CHAT_CHANNEL,
+        channel_user_id=LOCAL_AGENT_USER_ID, channel_conversation_id='default')
+    if error or thread is None:
+        return None
+    row = {'channel': LOCAL_CHAT_CHANNEL, 'account_id': LOCAL_AGENT_USER_ID, 'chat_id': 'default'}
+    return verified_target_thread(agent, row, thread.thread_id)
+
+
+def deliver_pickup_pressure(agent, key):
+    """网关级提醒只进本机管理员已核实的默认会话，不接收任何监控数据、通知目标或外部地址。"""
+    from .channels import LOCAL_PRIVATE_CHANNELS
+
+    home = agent.home_paths
+    if (home.owner_provider, home.owner_kind, home.owner_id) != ('local', 'main', 'local/main'):
+        return False
+    thread = _local_primary_thread(agent)
+    if thread is None or not all(row.channel in LOCAL_PRIVATE_CHANNELS for row in thread.channel_bindings):
+        return False
+    context = DeliveryContext(channel='internal', target=thread.thread_id, thread_id=thread.thread_id,
+                              mode='proactive', idempotency_key=key)
+    text = '多位用户的监控在同一时段出现调度延迟。系统会继续调度，不会逐轮补跑。无需逐个修改监控。'
+    metadata = {'background_delivery_reason': 'gateway_pickup_delay'}
+    return deliver_thread_attention(agent.conversation_store, agent.delivery_service, thread, context, text,
+                                    metadata, exact_local=True) == 'sent'
 
 
 def _delivery_failure_routes(agent, job):
@@ -1590,6 +1615,112 @@ def attention_routes(agent, job, *, decision):
     return routes
 
 
+def _route_digest(value):
+    import hashlib
+    import json
+
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _binding_probe(agent, job):
+    """便宜的变更提示，不作路由证明。未改绑定的定期扫描不解析会话或遍历目录。"""
+    from ..scheduler.repository import _thaw_store_payload
+    from .store_index import _file_fingerprint
+
+    storage = agent.conversation_store.storage
+    admin = None
+    if agent.home_paths.owner_kind == 'main':
+        from ..user_space.admin_channel_identity import admin_channel_identities_path
+        admin = _file_fingerprint(admin_channel_identities_path(agent.home_paths.root))
+    return _route_digest((_file_fingerprint(storage.bindings_path), admin,
+                          _thaw_store_payload(job.get('notification_binding')),
+                          _thaw_store_payload(job.get('delivery'))))
+
+
+def _destination_stamp(agent, job, destination, *, event):
+    """只接受同一 owner 下已按该类通知的既有规则重新核过的有效绑定。"""
+    from ..scheduler.monitor_attention import STALL_DECISIONS
+
+    thread, channel, target = destination
+    home = agent.home_paths
+    if (thread.owner_id != home.owner_id or thread.owner_home != str(home.owner_home_dir)
+            or (job.get('owner') or {}).get('id') != home.owner_id):
+        return ''
+    notification = (job.get('notification_binding') or {}) if event in STALL_DECISIONS else {}
+    matching = next(((row.channel_user_id, row.channel_conversation_id)
+                     for row in reversed(thread.channel_bindings) if row.channel == channel
+                     and target in (row.channel_user_id, row.channel_conversation_id)), None)
+    bound_at = None
+    if home.owner_kind == 'main' and channel in PROACTIVE_PUSH_CHANNELS:
+        from ..user_space.admin_channel_identity import find_admin_channel_identity
+        identity = find_admin_channel_identity(home.root, channel, target)
+        if identity is None:
+            return ''
+        bound_at = identity.bound_at
+    return _route_digest((thread.thread_id, channel, target, matching, bound_at, notification.get('version')))
+
+
+def _rejection(agent, job, destination, event, rejected_ns):
+    from ..scheduler.monitor_attention import RecipientRejection
+
+    return RecipientRejection(_destination_stamp(agent, job, destination, event=event),
+                              _binding_probe(agent, job), rejected_ns)
+
+
+def _current_notice_routes(agent, job, event):
+    from ..scheduler.monitor_attention import STALL_DECISIONS
+    from ..scheduler.thread_fallback import creator_pause_route
+
+    if event == 'creator_pause':
+        return {'creator': creator_pause_route(agent.scheduler_repository, agent.conversation_store, job)}
+    if event == 'delivery_failed':
+        return _delivery_failure_routes(agent, job)
+    return attention_routes(agent, job, decision=event in STALL_DECISIONS)
+
+
+def held_notice_releases(agent, job, notices, activity):
+    """按通知和地址解冻。旧请求、重连、无关的绑定目录写入都不是送达条件改变的证明。"""
+    from ..scheduler.monitor_attention import OwnerActivity
+
+    releases = {}
+    probe = None
+    routes = {}
+    for item in notices:
+        rows = item.get('route_receipts') or {'': item}
+        for key, row in rows.items():
+            failure = row.get('rejection')
+            if row.get('status') != 'held' or not failure:
+                continue
+            if (isinstance(activity, OwnerActivity) and activity.owner_id == job['owner']['id']
+                    and activity.occurred_ns > failure['rejected_ns']):
+                releases.setdefault(item['notice_id'], set()).add(key)
+                continue
+            probe = probe or _binding_probe(agent, job)
+            if probe == failure['binding_probe']:
+                continue
+            event = item['event']
+            if event not in routes:
+                try:
+                    routes[event] = _current_notice_routes(agent, job, event)
+                except (OSError, KeyError, ValueError):
+                    # 目录暂时失读不等于绑定变了，其他提醒继续处理。
+                    routes[event] = {}
+            current = routes[event]
+            if not current or not all(current.values()):
+                continue
+            effective = {r: _destination_stamp(agent, job, dest, event=event) for r, dest in current.items()}
+            if not all(effective.values()) or not failure['destination']:
+                continue
+            changed = (effective.get(key) != failure['destination'] if key
+                       else set(effective.values()) != {failure['destination']})
+            if changed:
+                releases.setdefault(item['notice_id'], set()).add(key)
+            elif key and any(r not in rows for r in current):
+                # 新增独立目标只唤醒整条提醒，不触碰仍被拒绝的旧地址。
+                releases.setdefault(item['notice_id'], set()).update(set(current) - set(rows))
+    return releases
+
+
 def send_attention_notices(agent, job, *, now=None, selection=None, expected_route=None, expected_thread_id='', channels=None):
     import hashlib
 
@@ -1603,7 +1734,8 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
     if job.get('status') == 'deleted':
         return {}
     clock = time.time() if now is None else now
-    pending = pending_attention_notices(job, now=clock) if selection is None else selection
+    pending = pending_attention_notices(job, now=clock) if selection is None else [
+        item for item in selection if item.get('status') != 'held']
     service = resolve_delivery_channels(agent, channels)
     if not pending or service is None:
         return {}
@@ -1648,10 +1780,12 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
             dispatch_key = base_key
             if explicit:
                 dispatch_key += ':' + hashlib.sha256(key.encode()).hexdigest()
-            routed = {**item, 'text': text, 'dispatch_key': dispatch_key}
+            row = (item.get('route_receipts') or {}).get(key, item)
+            routed = {**item, 'text': text, 'dispatch_key': dispatch_key, 'delivery_epoch': row.get('delivery_epoch')}
             statuses[key] = _deliver_attention(agent, service, job, routed, dest,
                 decision=expected_route is not None, exact_local=explicit and dest[1] == 'internal')
-        if explicit and expected_route is None and routes and all(not route_notice_pending(item, k) for k in routes):
+        if explicit and expected_route is None and routes and all(
+                (item.get('route_receipts', {}).get(k) or {}).get('status') == 'sent' for k in routes):
             # 消失的地址回落到了本次已成功的目的地，直接核销旧欠账。
             results[item['notice_id']] = 'sent'
         elif any(status is not None for status in statuses.values()):
@@ -1661,13 +1795,19 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
 
 def _deliver_attention(agent, service, job, item, destination, *, decision, exact_local):
     thread, channel, target = destination
+    dispatch_key = item['dispatch_key']
+    if item.get('delivery_epoch'):
+        dispatch_key += ':' + item['delivery_epoch']
     context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id, task_id=str(job['job_id']),
-                              mode='proactive', idempotency_key=item['dispatch_key'])
+                              mode='proactive', idempotency_key=dispatch_key, hold_recipient_rejection=True)
     metadata = {'background_delivery_reason': 'monitor_attention',
                 'monitor_attention_notice': {'job_id': str(job['job_id']), 'notice_id': item['notice_id'],
                                              'event': str(item.get('event') or '')}}
-    return deliver_thread_attention(agent.conversation_store, service, thread, context, item['text'], metadata,
-                                    decision=decision, exact_local=exact_local)
+    status = deliver_thread_attention(agent.conversation_store, service, thread, context, item['text'], metadata,
+                                      decision=decision, exact_local=exact_local)
+    if status == 'recipient_rejected':
+        return _rejection(agent, job, destination, item['event'], time.time_ns())
+    return status
 
 
 def deliver_thread_attention(store, service, thread, context, text, metadata, *, decision=True, exact_local=False):
@@ -1678,6 +1818,10 @@ def deliver_thread_attention(store, service, thread, context, text, metadata, *,
         status = str(getattr(receipt, 'delivery_status', '') or 'failed')
     except (OSError, RuntimeError, ValueError) as exc:
         return f'failed:{type(exc).__name__}'
+    if (status == 'failed' and channel in PROACTIVE_PUSH_CHANNELS
+            and getattr(receipt, 'error_code', '') == 'CHANNEL_RECIPIENT_REJECTED'
+            and getattr(receipt, 'effect_outcome', '') == 'not_started'):
+        return 'recipient_rejected'
     if status == 'not_applicable' and decision and channel in PROACTIVE_PUSH_CHANNELS:
         return 'no_route'
     if supports_transcript_delivery(channel) and (
@@ -1710,7 +1854,7 @@ def _append_attention_to_transcript(store, thread, context, text, metadata, *, e
 def flush_attention(agent, job_id: str, *, now=None, escalation=None, expected_thread_id='', channels=None) -> bool:
     import logging
 
-    from ..scheduler.monitor_attention import record_notice_results
+    from ..scheduler.monitor_attention import RecipientRejection, record_notice_results
     from ..scheduler.repository import SchedulerNotFoundError
 
     repository = getattr(agent, 'scheduler_repository', None)
@@ -1728,7 +1872,7 @@ def flush_attention(agent, job_id: str, *, now=None, escalation=None, expected_t
             # 发送前重新核对整组来源。绑定被接管或线程被删除时，不能拿旧组的正文投到新路由。
             snapshot = repository._store_snapshot(readonly=True, include_clock=False)
             versions = {key: (snapshot['jobs'].get(key) or {}).get('version') for key in members}
-            member_routes = {}
+            member_routes, destinations = {}, {}
             status = 'deferred'
             try:
                 for key in members:
@@ -1738,16 +1882,23 @@ def flush_attention(agent, job_id: str, *, now=None, escalation=None, expected_t
                         member_routes[key] = tuple(resolved)
                     if not resolved.get(route):
                         status = 'no_route'
+                    else:
+                        destinations[key] = resolved[route]
                 if status != 'no_route':
                     results = send_attention_notices(agent, job, selection=[selected], expected_route=route, channels=channels)
                     status = results.get(selected['notice_id'], 'deferred')
             except OSError:
                 status = 'deferred'
+            if isinstance(status, RecipientRejection):
+                # 同一收件人的多个监控可来自不同会话，变更判断必须使用各自的原绑定。
+                status = {key: _rejection(agent, snapshot['jobs'][key], dest, selected['event'], status.rejected_ns)
+                          for key, dest in destinations.items()}
             repository.record_owner_notice_results(frozen, status, clock, expected_versions=versions, member_routes=member_routes)
             return True
         results = send_attention_notices(agent, job, expected_thread_id=expected_thread_id, channels=channels, **options)
         if results:
-            if (job.get('delivery') or {}).get('targets') or all(status == 'no_route' for status in results.values()):
+            if ((job.get('delivery') or {}).get('targets') or all(status == 'no_route' for status in results.values())
+                    or any(isinstance(status, RecipientRejection) for status in results.values())):
                 options['expected_version'] = job['version']
             repository.update_job_attention(job_id, lambda current: record_notice_results(current, results, now=clock), **options)
     except SchedulerNotFoundError:

@@ -98,6 +98,7 @@ from .monitor_attention import (
     normalize_notice_policy,
     pause_for_missing_model,
     pause_for_retired_space,
+    record_interval_overrun,
     record_model_choice,
     record_pickup,
     retired_space_monitor,
@@ -1430,6 +1431,7 @@ class _SchedulerReservationOperations:
             return []
         from .monitor_state import due_rule_views
 
+        committed = ()
         with self._mutation_scope(asset_lock=False) as (store, admission):
             reconciled = self._reconcile_history_runs_unlocked(store)
             active_runs = self._valid_runs(store)[0]
@@ -1441,7 +1443,9 @@ class _SchedulerReservationOperations:
             reserved, skipped = self._reserve_due_views(store, views, active_runs, current, limit)
             if reserved or skipped or reconciled:
                 reserved = self._freeze_legacy_reservations(store, reserved)
-                self._write_store_unlocked(store, admission, history_records=skipped)
+                committed = self._write_store_unlocked(store, admission, history_records=skipped)
+        if committed:
+            self._publish_skipped_pickup(store, committed)
         return deepcopy(reserved)
 
     def _reserve_due_page(self, page, *, current, limit):
@@ -1515,7 +1519,7 @@ class _SchedulerReservationOperations:
                     store = {**store, 'jobs': dict(store['jobs']), 'runs': dict(store['runs'])}
                     reserved = self._freeze_legacy_reservations(store, reserved)
                     encoding = None
-                self._write_store_unlocked(
+                committed = self._write_store_unlocked(
                     store, admission, history_records=plan.skipped, prepared=encoding or self._encode_store_write(store),
                     history_proof=plan.history,
                 )
@@ -1543,7 +1547,28 @@ class _SchedulerReservationOperations:
         page.examined = plan.examined
         sweep.draft = None
         page.complete_keys()
+        if committed:
+            self._publish_skipped_pickup(store, committed)
         return deepcopy(reserved)
+
+    def _publish_skipped_pickup(self, store, rows):
+        # 同一批预留共享 owner 和观察时刻。只认真正新增的历史，不把条件未满足或重算草稿算成迟到。
+        for row in rows:
+            if (not isinstance(row, Mapping) or row.get('error_code') != 'SCHEDULER_MISFIRE_GRACE_EXPIRED'
+                    or row.get('trigger') != 'due' or row.get('rule_id') or row.get('owner') != self.owner):
+                continue
+            job_id, ended = row.get('job_id'), row.get('ended_at')
+            job = store['jobs'].get(job_id) if isinstance(job_id, str) else None
+            if (not isinstance(job, Mapping) or job.get('job_id') != job_id or job.get('owner') != self.owner
+                    or not isinstance(job.get('schedule'), Mapping) or job['schedule'].get('kind') != 'every'
+                    or job.get('rules') or not watchdog.pickup_streak(job)):
+                continue
+            generation = job.get('definition_generation', 1)
+            if (type(generation) is int and generation > 0 and type(row.get('definition_generation')) is int
+                    and generation == row['definition_generation'] and type(ended) in (int, float)
+                    and 0 < ended < math.inf):
+                self._publish_pickup_lag(ended)
+                return
 
     def _reserve_due_views(self, store, views, active_runs, current, limit):
         from .monitor_state import condition_matches, merge_rule_view
@@ -1959,7 +1984,7 @@ class _SchedulerRunOperations:
             if watchdog.budget_expired(run, current):
                 raise SchedulerConflictError('定时轮次已到执行时限，不能重新开工')
             from .monitor_state import record_run_start
-            record_run_start(self, store, run, current)
+            late = record_run_start(self, store, run, current)
             if not run.get('watchdog'):
                 job = store['jobs'][run['job_id']]
                 samples = job.get('round_durations') or {}
@@ -1984,6 +2009,8 @@ class _SchedulerRunOperations:
                 "updated_at": current,
             }
             self._write_store_unlocked(store, admission)
+        if late:
+            self._publish_pickup_lag(current)
 
     # LLM: Heartbeat is a CAS on claim identity and monotonic epoch; a late old owner cannot extend a replacement.
     # 函数用途: 仅为当前 claim epoch 续租，旧 runner 的迟到心跳返回 False。
@@ -2088,9 +2115,11 @@ class _SchedulerRunOperations:
                 if run != expected_claim or self._history_terminal_runs(store, run_id=run_id):
                     raise SchedulerConflictError("调度领取已变化，需重新核对开工与结清状态。")
             terminal = _terminal_run_payload(run, result, now=current)
-            self._record_terminal_unlocked(store, run, terminal, now=current)
+            late = self._record_terminal_unlocked(store, run, terminal, now=current)
             prepared = self._encode_store_write(store) if run.get('execution_target') else None
-            self._write_store_unlocked(store, admission, history_records=[terminal], prepared=prepared)
+            committed = self._write_store_unlocked(store, admission, history_records=[terminal], prepared=prepared)
+        if late and committed:
+            self._publish_pickup_lag(current)
         return deepcopy(terminal)
 
     def record_target_start(self, run_id, claim_id, target, effects, operation):
@@ -2124,7 +2153,8 @@ class _SchedulerRunOperations:
 
     # LLM: 正常 claim、waiting 与死亡恢复共用同一终态状态变更；调用方必须先持原锁并证明自己的状态或死亡事实。
     # 函数用途: 移出活动 run 并更新原 job；历史提交仍由同一 _write_store_unlocked 事务入口执行。
-    def _record_terminal_unlocked(self, store, run, terminal, *, now: float) -> None:
+    def _record_terminal_unlocked(self, store, run, terminal, *, now: float) -> bool:
+        late = False
         store["runs"].pop(str(run["run_id"]), None)
         job_id = str(run["job_id"])
         job, _error = self._parse_job(store["jobs"].get(job_id))
@@ -2144,7 +2174,7 @@ class _SchedulerRunOperations:
                     job = pause(job, terminal, now)
                     update_attention_due(store, job, now)
                 store['jobs'][job_id] = job
-                return
+                return False
             fallback = terminal.get('model_fallback_profile_id') or (job.get('attention') or {}).get('model_fallbacks')
             if fallback and _current_monitor_definition(job, terminal):
                 job = record_model_choice(job, terminal, now)
@@ -2164,9 +2194,15 @@ class _SchedulerRunOperations:
             # 同一终态事务里更新需处理事项、同因计数与退避（P0-3）；提醒正文在事务外发送。
             from .monitor_attention import apply_attention
             updated = watchdog.remember_duration(store["jobs"][job_id], terminal)
-            if (terminal.get('error_code') == 'SCHEDULER_QUEUE_EXPIRED' and terminal.get('trigger') == 'due'
-                    and not terminal.get('started_at') and run_matches_definition(updated, terminal)):
-                updated = record_pickup(updated, terminal['scheduled_for'], now, skipped=True)
+            if (terminal.get('trigger') == 'due' and job.get('rules') is None
+                    and job['schedule']['kind'] == 'every' and run_matches_definition(updated, terminal)):
+                if terminal.get('error_code') == 'SCHEDULER_QUEUE_EXPIRED' and not terminal.get('started_at'):
+                    updated = record_pickup(updated, terminal['scheduled_for'], now, skipped=True)
+                    late = True
+                prior = updated
+                updated = record_interval_overrun(updated, terminal, next_due=job.get('next_run_at') or 0,
+                                                   now=now, shared_delay=self._shared_pickup_delay)
+                late = late or (updated is not prior and 'pickup_overrun' in updated['attention'])
             automatic_stop = (terminal.get('cancel_initiated_by') == 'system' and
                               (terminal.get('cancel_cleanup_settlement') or {}).get('source') != 'owner_requested_new_round')
             updated = _pending_rounds_after(updated, terminal)
@@ -2182,6 +2218,7 @@ class _SchedulerRunOperations:
             if automatic_stop and terminal.get('cancel_reason') != watchdog.RUN_BUDGET_CODE:
                 from .monitor_state import register_shared_decisions
                 register_shared_decisions(store, now)
+        return late
 
     def observe_queued_pickup(self, run_id, now):
         # 观察索引只是候选。与开工、改计划、取消共用原事务，已换代的候选不能提醒。
@@ -2194,7 +2231,8 @@ class _SchedulerRunOperations:
             store['jobs'][job['job_id']] = {**updated, 'version': job['version'] + 1}
             update_attention_due(store, updated, now)
             self._write_store_unlocked(store, admission)
-            return True
+        self._publish_pickup_lag(now)
+        return True
 
     # 只改 attention 一个字段（提醒发送结果、未确认轮次裁决）；沿原变更事务与版本号，不新增锁。
     # 函数用途: 在原事务内用 update(job)->job 更新监控的 attention。
@@ -2323,17 +2361,19 @@ class _SchedulerRunOperations:
                 job, _ = self._parse_job(store['jobs'].get(key))
                 if job is None:
                     continue
-                if status == 'no_route' and expected_versions is not None and job['version'] != expected_versions.get(key):
+                outcome = status[key] if isinstance(status, dict) else status
+                if ((outcome == 'no_route' or isinstance(status, dict)) and expected_versions is not None
+                        and job['version'] != expected_versions.get(key)):
                     continue
                 if expected_versions is None or job['version'] == expected_versions.get(key):
                     if member_routes is not None and key in member_routes:
                         checked_routes[key] = member_routes[key]
-                    elif status != 'deferred' and not (job.get('delivery') or {}).get('targets'):
+                    elif outcome != 'deferred' and not (job.get('delivery') or {}).get('targets'):
                         checked_routes[key] = (frozen['route'],)
-                result = status
+                result = outcome
                 if member_routes is not None and key in member_routes:
                     result = dict.fromkeys(member_routes[key])
-                    result[frozen['route']] = status
+                    result[frozen['route']] = outcome
                 updated = record_notice_results(job, dict.fromkeys(ids, result), now=now)
                 store['jobs'][key] = {**updated, 'version': int(job['version']) + 1}
                 update_attention_due(store, updated, now)
@@ -2684,8 +2724,10 @@ class _SchedulerWaitingRunOperations:
                     self._write_store_unlocked(store, admission)
                     return deepcopy(recorded)
             terminal = _terminal_run_payload(run, result, now=current)
-            self._record_terminal_unlocked(store, run, terminal, now=current)
-            self._write_store_unlocked(store, admission, history_records=[terminal])
+            late = self._record_terminal_unlocked(store, run, terminal, now=current)
+            committed = self._write_store_unlocked(store, admission, history_records=[terminal])
+        if late and committed:
+            self._publish_pickup_lag(current)
         return deepcopy(terminal)
 
 
@@ -3354,6 +3396,16 @@ class _SchedulerStoreSupport:
         checks = watchdog.due_entries(store, compute_next_run)
         return _SchedulerStoreEncoding(text, _store_text_bytes(text), _due_components(store, now=now, round_checks=checks), checks)
 
+    def _shared_pickup_delay(self, since, now):
+        window = self.due_index.gateway_pickups() if self.due_index is not None else None
+        return window is not None and window.overlaps(since, now)
+
+    def _publish_pickup_lag(self, now):
+        # 只有本次提交的迟到事实才在释放 owner 写锁后交给网关；失败的草稿和旧历史均不重放。
+        if self.due_index is not None and now and (pressure := self.due_index.gateway_pickups()):
+            owner = self.due_owner
+            pressure.observe((owner["provider"], owner["kind"], owner["id"]), now)
+
     def _write_store_unlocked(
         self,
         store: dict[str, Any],
@@ -3367,7 +3419,7 @@ class _SchedulerStoreSupport:
         publish_due: bool = True,
         refresh_clock: bool = True,
         due_deadline: float | None = None,
-    ) -> None:
+    ) -> list[dict[str, object]]:
         if prepared is None:
             store["updated_at"] = time.time()
         deadline = _SCHEDULER_TICK_DEADLINE.get()
@@ -3473,6 +3525,7 @@ class _SchedulerStoreSupport:
             except (OSError, sqlite3.Error):
                 # 规范提交已成功；旧路由最多导致额外核验，不能倒称订阅写入失败。
                 logging.getLogger(__name__).warning('SCHEDULER_SOURCE_PROJECTION_RETIRE_DEFERRED')
+        return history_rows
 
     def _sync_due_index_unlocked(
         self, store: dict[str, Any], *, refresh_clock: bool = True, prepared_due: float | None = None,
@@ -6433,6 +6486,12 @@ def parse_scheduler_job(raw, owner):
         from .event_source_lifecycle import validate_event_job
         validate_event_job(raw)
         job = adapt_definition_generations(raw)
+        attention = job.get('attention')
+        notices = attention.get('notices') if isinstance(attention, Mapping) else None
+        if isinstance(notices, list) and notices:
+            kept = [item for item in notices if not isinstance(item, Mapping) or watchdog.current_pickup_notice(job, item)]
+            if len(kept) != len(notices):
+                job['attention'] = {**attention, 'notices': kept}
         if 'pending_rounds' in job:
             _parse_job_pending_rounds(job)
         return job, ""
