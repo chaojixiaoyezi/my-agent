@@ -1,16 +1,63 @@
 """退役、过期续跑与取消重核：同一 owner 的独立运行账、TaskLink 与模拟资源。"""
 from __future__ import annotations
 
+import time
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.conversation import task_resources as resources
+from agent_py_agent.agent.io import readonly_sqlite
+from agent_py_agent.agent.runtime_db import schema
 from agent_py_agent.agent.scheduler.service import SchedulerRunClaim
 from agent_py_agent.tests.test_scheduled_claim_convergence import _cancelled, _claim, _closed, _sweep
 from agent_py_agent.tests.test_scheduled_claim_convergence import case as case
 from agent_py_agent.tests.test_scheduled_dispatch_recovery import _change
 from agent_py_agent.tests.test_scheduled_dispatch_recovery import round_case as round_case
+
+
+@pytest.fixture(autouse=True)
+def projection_clock(round_case, monkeypatch):
+    # 只给本用例的限时只读连接注入逻辑钟：截止点前/正好到期。目录、SQL 和代次守卫仍走原实现。
+    state = SimpleNamespace(expired=False, reads=0)
+    open_original = resources.RuntimeRepository._runtime_connection
+
+    @contextmanager
+    def controlled(repo, *, deadline=None):
+        connection = open_original(repo, deadline=deadline)
+        if not (repo.read_only and repo.existing_only and deadline is not None and repo.db_path == round_case.db.db_path):
+            with connection as db:
+                yield db
+            return
+        state.reads += 1
+        snapshot = deadline if state.expired else deadline - resources.EVIDENCE_DB_WAIT_SECONDS
+        clock = SimpleNamespace(**vars(time))
+        clock.monotonic = lambda: snapshot
+        with monkeypatch.context() as patch:
+            for module in (json_io, readonly_sqlite, schema):
+                patch.setattr(module, "time", clock)
+            with connection as db:
+                yield db
+
+    monkeypatch.setattr(resources.RuntimeRepository, "_runtime_connection", controlled)
+    return state
+
+
+def test_incomplete_projection_preserves_confirmation_until_next_complete_sweep(round_case, projection_clock):
+    c = round_case
+    assert c.service.release(_cancelled(c, confirmed=True), now=1005)
+    before = c.repo.get_active_run(c.key)
+    generation = c.repo._claim_store_generation()
+    projection_clock.expired = True
+    _sweep(c, "page", 1012)
+    assert projection_clock.reads > 0 and c.repo._claim_store_generation() == generation
+    assert c.repo.get_active_run(c.key) == before and before["cancel_cleanup_confirmed"] is True
+    assert c.repo.history() == ([], [])
+    projection_clock.expired = False
+    _sweep(c, "page", 1013)
+    assert _closed(c, "cancelled")["cancel_cleanup_confirmed"] is True
 
 
 def _node(c, task, key):
