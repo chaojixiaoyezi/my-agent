@@ -535,7 +535,8 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
         runner_failure_retry_limit,
     )
 
-    summary: dict[str, object] = {"provider_supply_redispatched": 0}
+    # provider_supply_waiting：过了会话门、额度未尽的供应失败数；为零时巡检节奏可以退役。
+    summary: dict[str, object] = {"provider_supply_redispatched": 0, "provider_supply_waiting": 0}
     manager = getattr(agent, "subagents", None)
     if manager is None:
         return summary
@@ -561,6 +562,7 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
     exhausted: list[Any] = []
     # run_id -> 本 run 自身失败终态投影出的会话关联状态；其余门全部放行后才在启动前 CAS 重开。
     reopen: dict[str, str] = {}
+    waiting = 0
     for task in tasks:
         decision = decisions.get(str(getattr(task, "id", "") or ""))
         if decision is None:
@@ -570,12 +572,15 @@ def redispatch_provider_supply_failures(agent: Any) -> dict[str, object]:
             if not closed_status:
                 continue
             reopen[str(task.id)] = closed_status
+        waiting += 1
         if has_fresh_runner_session(task) or _has_live_abandoned_runner_attempt(task):
             continue
         if _is_dispatch_runner_candidate(task, policy=policy):
             eligible.append(task)
         elif _provider_retry_budget_exhausted(task, policy):
             exhausted.append(task)
+            waiting -= 1
+    summary["provider_supply_waiting"] = waiting
     if exhausted:
         summary["provider_supply_budget_exhausted"] = _record_provider_budget_exhausted(manager, exhausted, policy)
     if not eligible:
@@ -863,6 +868,46 @@ def _has_live_abandoned_runner_attempt(task: Any) -> bool:
         if selected and is_interruptible_registered(f"subagent-runner-attempt:{run_id}:{selected}"):
             return True
     return False
+
+
+def orphan_supervision_idle(agent: Any, report: dict[str, object] | None = None) -> bool:
+    """只影响下次巡检。没有动作不代表空闲，退避中的供应重派也仍是义务。"""
+    if report is not None and ("provider_supply_redispatched" not in report or any(report.get(key) for key in (
+        "skipped_locked", "pending_deferred", "canonical_row_load_errors", "direct_parent_waits_errors",
+        "runtime_closeouts_pending", "runtime_closeouts_rejected", "orphan_authority_recovery_blocked",
+    ))):
+        return False
+    manager = agent.subagents
+    if manager.runtime_db.has_orphan_obligations():
+        return False
+    page = manager.persistence.run_index.recovery_page(limit=1, tolerate_pending=True)
+    if not page.complete or page.run_ids or page.pending_ids or page.after:
+        return False
+    if report is not None and type(report.get("provider_supply_waiting")) is int:
+        # 本轮重派已按会话门与额度判过：父级已关闭等永不重派的历史失败不再把 owner 钉在 60 秒节奏，也不重读全部失败。
+        return report["provider_supply_waiting"] == 0
+    from ....subagents.models import (
+        PROVIDER_SUPPLY_FAILURE_TYPES,
+        SUBAGENT_RETRYABLE_FAILURE_STATUSES,
+        known_failure_type,
+    )
+    from ...runner.dispatch import RunnerCandidatePolicy, runner_failure_retry_limit
+
+    failures = manager.list_current_runs_report(
+        statuses=tuple(sorted(SUBAGENT_RETRYABLE_FAILURE_STATUSES)), tolerate_pending=True)
+    if not failures.complete or failures.pending_ids or failures.load_errors:
+        return False
+    if not failures.runs:
+        return True
+    if report is None:
+        return False  # 首次必须让原监督判断供应预算并补写尚未发表的耗尽回执。
+    policy = RunnerCandidatePolicy(
+        runner_retry_limit=runner_failure_retry_limit(getattr(agent, "config", None)),
+        runtime_guard_policy=getattr(agent, "runtime_guard_policy", None)
+        or getattr(getattr(agent, "config", None), "runtime_guard_policy", None),
+    )
+    return not any(known_failure_type(task.failure_type) in PROVIDER_SUPPLY_FAILURE_TYPES
+                   and not _provider_retry_budget_exhausted(task, policy) for task in failures.runs)
 
 
 # LLM: 周期性 supervision(worker-pool self-healing 的 reconcile 半边):事件唤醒(wake)

@@ -1,7 +1,13 @@
 """按主键和当前义务partial索引证明终态，不枚举同实体全部历史运行。"""
 from __future__ import annotations
 
-from .operations import AGENT_RUN_TERMINAL_STATUSES, ATTEMPT_STATUS_RECOVERED
+from .operations import (
+    AGENT_RUN_TERMINAL_STATUSES,
+    ATTEMPT_STATUS_PENDING,
+    ATTEMPT_STATUS_RECOVERED,
+    OP_CLAIMED,
+    OP_EXECUTING,
+)
 
 _RUN_OPEN = ' AND '.join("status IS NOT '" + value + "'" for value in sorted(AGENT_RUN_TERMINAL_STATUSES))
 _WAKE_OPEN = "status IS NOT 'consumed' AND status IS NOT 'cancelled' AND status IS NOT 'done'"
@@ -13,6 +19,18 @@ CURRENT_OBLIGATION_INDEX_SQL = (
     f'CREATE INDEX IF NOT EXISTS idx_wake_queue_current_task ON wake_queue(root_task_id) WHERE {_WAKE_OPEN}',
     f'CREATE INDEX IF NOT EXISTS idx_wake_queue_current_run ON wake_queue(root_run_id) WHERE {_WAKE_OPEN}',
 )
+
+
+def has_orphan_obligations(conn) -> bool:
+    """只决定是否继续巡检；旧 schema 缺索引、读失败交调用方按未知保留。"""
+    return bool(conn.execute(
+        f"SELECT EXISTS(SELECT 1 FROM agent_runs INDEXED BY idx_agent_runs_current_run WHERE {_RUN_OPEN}) "
+        "OR EXISTS(SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_status_ended "
+        "WHERE status IN ('created', ?, 'running')) "
+        "OR EXISTS(SELECT 1 FROM tool_operations INDEXED BY idx_tool_operations_status "
+        "WHERE status=? OR (status=? AND handler_started_at>0))",
+        (ATTEMPT_STATUS_PENDING, OP_EXECUTING, OP_CLAIMED),
+    ).fetchone()[0])
 
 
 def _identities(values):

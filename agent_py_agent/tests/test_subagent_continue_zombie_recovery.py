@@ -608,10 +608,6 @@ def _gateway_base(tmp_path: Path, **options) -> SimpleAgent:
                                    memory_path="memory.jsonl", gateway_per_user_owner_scoping=True, **options), root)
 
 
-def _owner_key(identity: OwnerIdentity) -> tuple[str, str, str]:
-    return identity.provider, identity.owner_kind, identity.owner_id
-
-
 def _scoped_identity(owner: str) -> OwnerIdentity:
     options = _OWNERS[owner][0]
     if options["my_agent_owner_kind"] == "group":
@@ -627,11 +623,9 @@ def _runtime_event_count(agent: SimpleAgent, event_type: str) -> int:
 
 
 # LLM: 事故现场：Gateway 重启后冷飞书 owner 名下只有运行账已 cancelled 的 RUNNING 残留——唤醒规则有意不把它当活，owner 不进硬登记、
-#   没有常驻调度器，也没有用户来消息。Gateway 孤儿回收控制器（常驻循环与同步入口）自己发现并分片结清，原唤醒合同不变。
-#   常驻循环里结清片与种入发现并发，收口在途时 owner 会被短暂判成硬事实登记进硬登记表；tick_turns_hard 把这一步确定化：
-#   转硬后控制器照样把本轮结清走完，不停在等常驻调度器接手的空档里。
-@pytest.mark.parametrize(("owner", "entry"), [("feishu_user", "loop"), ("feishu_group", "tick"),
-                                              ("feishu_user", "tick_turns_hard")])
+#   没有常驻调度器，也没有用户来消息。Gateway 孤儿回收控制器的常驻循环靠启动发现自己找到并分片结清，原唤醒合同不变。
+#   同步 tick 入口已删除，用户与群两类 owner 都走常驻循环。
+@pytest.mark.parametrize(("owner", "entry"), [("feishu_user", "loop"), ("feishu_group", "loop")])
 def test_cold_feishu_owner_is_discovered_and_healed_by_gateway_reconciler_without_traffic(
         tmp_path, monkeypatch, owner, entry):
     from agent_py_agent.agent import owner_wake_discovery as discovery
@@ -656,29 +650,20 @@ def test_cold_feishu_owner_is_discovered_and_healed_by_gateway_reconciler_withou
     monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda _context: restarted)
     reconciler = gateway_loops._GatewayOrphanReconciler(SimpleNamespace(agent=restarted, config_path=tmp_path / "x"))
     registry = shared_active_owner_registry(restarted)
-    if entry == "loop":
-        stop = threading.Event()
-        loop = threading.Thread(target=reconciler.run, args=(stop,), name="orphan-reconcile-probe", daemon=True)
-        loop.start()
-        try:
-            deadline = time.monotonic() + 180
-            while (oc.owner_active_count(manager) or reconciler._orphan_owners) and time.monotonic() < deadline:
-                time.sleep(0.2)
-        finally:
-            stop.set()
-            loop.join(30)
-            for future in list(reconciler._owner_inflight.values()):
-                future.result(timeout=60)
-        assert not loop.is_alive()
-    else:
-        for index in range(200):
-            reconciler.tick()
-            if index == 0 and entry == "tick_turns_hard":
-                assert list(reconciler._orphan_owners) == [_owner_key(identity)]
-                assert 0 < oc.owner_active_count(manager) < _OWNER_CAP, "第一片只结清了一部分"
-                registry.record(identity)
-            if not oc.owner_active_count(manager) and not reconciler._orphan_owners:
-                break
+    assert entry == "loop"
+    stop = threading.Event()
+    loop = threading.Thread(target=reconciler.run, args=(stop,), name="orphan-reconcile-probe", daemon=True)
+    loop.start()
+    try:
+        deadline = time.monotonic() + 180
+        while (oc.owner_active_count(manager) or reconciler._orphan_owners) and time.monotonic() < deadline:
+            time.sleep(0.2)
+    finally:
+        stop.set()
+        loop.join(30)
+        for future in list(reconciler._owner_inflight.values()):
+            future.result(timeout=60)
+    assert not loop.is_alive()
 
     assert oc.owner_active_count(manager) == 0, "冷 owner 的占槽残留全部结清"
     for run_id in zombies:
@@ -688,8 +673,7 @@ def test_cold_feishu_owner_is_discovered_and_healed_by_gateway_reconciler_withou
         assert manager.runtime_db.agent_run_for_run_id(run_id)["status"] == "cancelled", "运行账终态原样保留"
         assert _index_active(manager, run_id) == 0 and pending_closeout(task) is None
     assert _runtime_event_count(scoped, "closeout_blocked") == 0
-    if entry == "tick":
-        assert registry.hard_snapshot() == [], "全程没有入站流量，也没有把残留当成唤醒硬事实"
+    assert registry.hard_snapshot() == [], "全程没有入站流量，也没有把残留当成唤醒硬事实"
     assert not reconciler._orphan_owners and not reconciler._orphan_settle_after, "走完即出名单、不留续点"
     admitted = _owner_reservation(scoped)
     assert isinstance(admitted, oc.OwnerCapacityReservation), "名额从 50/50 恢复，新的创建可获准"

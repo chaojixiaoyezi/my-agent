@@ -81,7 +81,7 @@ from .local_storage.owner_read_index import (
     pending_schedule_stamp,
 )
 from .memory_store import curator_models as _curator_models
-from .runtime_db.current_obligations import _RUN_OPEN
+from .runtime_db.current_obligations import _RUN_OPEN, has_orphan_obligations
 from .runtime_db.operations import EXEC_LOCK_SCOPE_PREFIX, exec_lock_scope
 from .runtime_db.recovery_guard import classify_sqlite_operational_error
 from .runtime_db.repository import (
@@ -2932,6 +2932,45 @@ def _subagent_run_is_orphan_candidate(owner_home: Path, run_dir: Path, *, now: f
     return now - updated_at >= stale_after_seconds
 
 
+def owner_needs_orphan_probe(home: Path, *, deadline: float) -> bool:
+    """启动或冷兜底预筛，不租用实例。两本运行账（规范库与存量 data 库）各自核义务，
+    子代理投影只认未终态、可重试失败或收口待办；读不出、超时都按需要探测。"""
+    try:
+        for db in (runtime_db_path(home), home / "data" / "runtime.db"):
+            try:
+                db.lstat()
+            except FileNotFoundError:
+                continue
+            # 新建的空规范库不能遮蔽存量库里的未结运行：逐库精确打开，不走缺省回退。
+            with _quiescent_probe_connection(home, deadline=deadline, database=db) as conn:
+                if conn is None or has_orphan_obligations(conn):
+                    return True
+        return _agent_projections_need_orphan_probe(home, deadline=deadline)
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        return True
+
+
+def _agent_projections_need_orphan_probe(home: Path, *, deadline: float) -> bool:
+    from .subagents.models import SUBAGENT_RETRYABLE_FAILURE_STATUSES, SUBAGENT_TERMINAL_STATUSES
+    from .subagents.services.persistence.locator_hygiene import read_projection_object
+
+    if _agents_stamp(home) is None:
+        return False
+    with os.scandir(home / "agents") as entries:
+        for entry in entries:
+            # 归档 jsonl、索引和锁文件不是运行投影；历史 DONE 等终态目录不触发租用。
+            if entry.name.startswith(".") or not entry.is_dir(follow_symlinks=False):
+                continue
+            if time.monotonic() >= deadline:
+                return True
+            payload = read_projection_object(Path(entry.path) / "state.json", optional=True)
+            status = str(payload.get("status") or "").strip().upper()
+            if (not status or status not in SUBAGENT_TERMINAL_STATUSES or payload.get("runtime_closeout_pending")
+                    or status in SUBAGENT_RETRYABLE_FAILURE_STATUSES):
+                return True
+    return False
+
+
 # 函数用途: 有界核对一个 owner 的子代理投影里是否有孤儿回收候选；超大目录沿原分页预算跨轮续扫，只报已见到的候选。
 def _owner_has_orphaned_subagent_run(owner_home: Path, *, stale_after_seconds: float) -> bool:
     from .subagents.services.persistence.locator_hygiene import agent_projection_page
@@ -2946,29 +2985,6 @@ def _owner_has_orphaned_subagent_run(owner_home: Path, *, stale_after_seconds: f
     except OSError:
         return False
     return positive
-
-
-# LLM: Gateway 孤儿回收用的冷 owner 发现：沿原有界 owner 目录分页（唤醒种入、owner 维护与本发现各持游标），每个 owner
-#   只做一次有界投影预筛；到期带“最后已核对 owner”的游标返回且每次至少核对一个，不写盘、不登记、不建实例。
-#   阈值缺失或非正时不做静默预筛（只多一次无效核对）；权威证明与结清仍在 settle_orphaned_running_page 的创建锁内完成。
-# 函数用途: 分页找出名下有“运行账已收口、投影仍 RUNNING 且静默超过阈值”子代理的 owner。
-def discover_orphaned_subagent_owner_page(
-    owners_dir: str | Path,
-    *,
-    limit: int,
-    after_cursor: OwnerWakeCursor | None,
-    stale_after_seconds: object,
-    deadline: float,
-) -> OwnerHomeDiscoveryPage:
-    quiet = float(stale_after_seconds) if type(stale_after_seconds) in (int, float) and stale_after_seconds > 0 else 0.0
-    page = discover_owner_home_page(owners_dir, limit=limit, after_cursor=after_cursor)
-    found: list[OwnerHomeDiscoveryTarget] = []
-    for index, target in enumerate(page.targets):
-        if index and time.monotonic() >= deadline:
-            return replace(page, targets=tuple(found), next_cursor=_identity_cursor(page.targets[index - 1].identity))
-        if _owner_has_orphaned_subagent_run(target.home_dir, stale_after_seconds=quiet):
-            found.append(target)
-    return replace(page, targets=tuple(found))
 
 
 # 任务状态指纹缓存的最大条目数上限。
@@ -4639,7 +4655,6 @@ __all__ = [
     "OwnerWakeCursor",
     "OwnerWakeDiscoveryPage",
     "OwnerWakeSeedPage",
-    "discover_orphaned_subagent_owner_page",
     "discover_owner_home_page",
     "discover_wake_pending_owner_page",
     "discover_wake_pending_owners",

@@ -29,6 +29,42 @@ from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_loops
 
 
+# LLM: 同步 tick 已删除；测试改为驱动一拍异步控制器：已登记 owner 按变更立即全量巡检，同步执行器收集报告。
+# 函数用途: 同步跑一拍孤儿控制器（base 与全部在册 owner 到期），返回本拍各车道报告。
+def _drive(reconciler) -> list[dict[str, object]]:
+    from concurrent.futures import Future
+
+    reports: list[dict[str, object]] = []
+
+    # 类用途: 立即执行提交并把结果或异常放进已结 future，供原收割入口读取。
+    class _Sync:
+        # 函数用途: 同步执行一次提交并记录结果。
+        def submit(self, fn, *args):
+            future = Future()
+            try:
+                result = fn(*args)
+            except Exception as exc:
+                future.set_exception(exc)
+            else:
+                reports.append(result)
+                future.set_result(result)
+            return future
+
+    reconciler._base_executor = reconciler._owner_executor = _Sync()
+    if reconciler._bootstrap:
+        for owner in reversed(reconciler._registry.hard_snapshot()):
+            reconciler._watch(owner, changed=True)
+        reconciler._bootstrap = False
+    reconciler._base_pending, reconciler._base_next_at = True, 0.0
+    reconciler._ready.clear()
+    for key in reconciler._watched:
+        reconciler._owner_next_at[key] = 0.0
+        reconciler._enqueue_owner(key)
+    reconciler._async_tick(now=time.monotonic())
+    reconciler._collect_finished_sweeps()
+    return reports
+
+
 # LLM: 巡检冷却从实际完成计算，慢调用和异常均不能缩短下一轮等待。
 # 函数用途: 验证基础及owner巡检在慢速结束后仍保留完整冷却期。
 @pytest.mark.parametrize("lane", ["base", "owner"])
@@ -247,7 +283,7 @@ def test_reconciler_reclaims_after_heartbeat_stales_without_another_model_tick(
     monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda _context: base_agent)
     reconciler = gateway_loops._GatewayOrphanReconciler(_context(base_agent, tmp_path))
 
-    first = reconciler.tick()
+    first = _drive(reconciler)
 
     assert scoped.subagents.load(task.id).status == "RUNNING"
     assert not any(int(report.get("running_reclaimed") or 0) for report in first)
@@ -256,7 +292,7 @@ def test_reconciler_reclaims_after_heartbeat_stales_without_another_model_tick(
     stale.attributes["runner_session"] = _runner_session(heartbeat_at=time.time() - 120.0)
     scoped.subagents.save(stale)
 
-    second = reconciler.tick()
+    second = _drive(reconciler)
 
     recovered = scoped.subagents.load(task.id)
     assert recovered.status == "PENDING"
@@ -302,7 +338,6 @@ def test_reconciler_stuck_owner_does_not_delay_base_or_other_owner(
         _context(base_agent, tmp_path)
     )
     reconciler.interval = 0.05
-    monkeypatch.setattr(reconciler, "_seed_owner_registry", lambda: None)
     monkeypatch.setattr(
         reconciler,
         "_ensure_owner_pool",
@@ -410,7 +445,6 @@ def test_reconciler_does_not_sweep_memory_curator_only_owner(
     reconciler = gateway_loops._GatewayOrphanReconciler(
         _context(base_agent, tmp_path)
     )
-    monkeypatch.setattr(reconciler, "_seed_owner_registry", lambda: None)
     monkeypatch.setattr(
         reconciler,
         "_ensure_owner_pool",
@@ -426,7 +460,7 @@ def test_reconciler_does_not_sweep_memory_curator_only_owner(
 
     monkeypatch.setattr(reconciler, "_sweep", _sweep)
 
-    reports = reconciler.tick()
+    reports = _drive(reconciler)
 
     assert labels == ["base", "feishu/user/u-running"]
     assert [report["owner"] for report in reports] == labels
@@ -451,7 +485,7 @@ def test_reconciler_does_not_replay_completed_runner_session(
     starts = _capture_background_starts(monkeypatch)
     monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda _context: base_agent)
 
-    reports = gateway_loops._GatewayOrphanReconciler(_context(base_agent, tmp_path)).tick()
+    reports = _drive(gateway_loops._GatewayOrphanReconciler(_context(base_agent, tmp_path)))
 
     recovered = scoped.subagents.load(task.id)
     assert recovered.status == "RUNNING"
@@ -485,7 +519,7 @@ def test_reconciler_cold_start_discovers_owner_projection_and_reclaims(
     monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda _context: after_restart)
     reconciler = gateway_loops._GatewayOrphanReconciler(_context(after_restart, tmp_path))
 
-    reports = reconciler.tick()
+    reports = _drive(reconciler)
 
     recovered_scoped = _owner_pool(after_restart).get(owner)
     recovered = recovered_scoped.subagents.load(task.id)
@@ -509,7 +543,7 @@ def test_reconciler_recovers_scoped_run_only_while_parent_and_run_are_active(
     starts = _capture_background_starts(monkeypatch)
     monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda _context: base_agent)
 
-    reports = gateway_loops._GatewayOrphanReconciler(_context(base_agent, tmp_path)).tick()
+    reports = _drive(gateway_loops._GatewayOrphanReconciler(_context(base_agent, tmp_path)))
 
     assert scoped.subagents.load(task.id).status == "PENDING"
     assert starts == [[task.id]]
@@ -532,7 +566,7 @@ def test_reconciler_cancels_old_run_when_parent_conversation_completed(
     starts = _capture_background_starts(monkeypatch)
     monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda _context: base_agent)
 
-    reports = gateway_loops._GatewayOrphanReconciler(_context(base_agent, tmp_path)).tick()
+    reports = _drive(gateway_loops._GatewayOrphanReconciler(_context(base_agent, tmp_path)))
 
     assert scoped.subagents.load(task.id).status == "CANCELLED"
     assert starts == []
@@ -590,7 +624,7 @@ def test_reconciler_cancels_old_run_when_parent_conversation_interrupted(
     starts = _capture_background_starts(monkeypatch)
     monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda _context: base_agent)
 
-    reports = gateway_loops._GatewayOrphanReconciler(_context(base_agent, tmp_path)).tick()
+    reports = _drive(gateway_loops._GatewayOrphanReconciler(_context(base_agent, tmp_path)))
 
     assert scoped.subagents.load(task.id).status == "CANCELLED"
     assert starts == []
@@ -624,7 +658,7 @@ def test_reconciler_holds_scoped_run_when_parent_link_is_missing(
     starts = _capture_background_starts(monkeypatch)
     monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda _context: base_agent)
 
-    reports = gateway_loops._GatewayOrphanReconciler(_context(base_agent, tmp_path)).tick()
+    reports = _drive(gateway_loops._GatewayOrphanReconciler(_context(base_agent, tmp_path)))
 
     assert scoped.subagents.load(task.id).status == "RUNNING"
     assert starts == []
@@ -648,7 +682,7 @@ def test_reconciler_holds_scoped_run_when_parent_link_is_corrupt(
     starts = _capture_background_starts(monkeypatch)
     monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda _context: base_agent)
 
-    reports = gateway_loops._GatewayOrphanReconciler(_context(base_agent, tmp_path)).tick()
+    reports = _drive(gateway_loops._GatewayOrphanReconciler(_context(base_agent, tmp_path)))
 
     assert scoped.subagents.load(task.id).status == "RUNNING"
     assert starts == []

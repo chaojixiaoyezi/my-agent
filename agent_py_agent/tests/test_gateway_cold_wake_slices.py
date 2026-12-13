@@ -39,7 +39,7 @@ def _homes(root, count):
         yield home
 
 
-def test_two_cold_consumers_share_a_sweep_instead_of_replaying_the_same_owners(tmp_path, monkeypatch):
+def test_cold_wake_sweep_visits_each_owner_once_in_slices(tmp_path, monkeypatch):
     homes = list(_homes(tmp_path, 37))
     context = _context(tmp_path)
     hints = loops._OwnerWakeHints(context)
@@ -61,16 +61,15 @@ def test_two_cold_consumers_share_a_sweep_instead_of_replaying_the_same_owners(t
     supervisor._owner_schedulers = {}
     supervisor._ensure_owner_pool = lambda: pytest.fail("idle owner reached the pool")
     hints.bind_controller("runtime_wake", supervisor)
-    reconciler = loops._GatewayOrphanReconciler(context)
+    # 孤儿车道改读持久变更账，不再消费共享唤醒发现；这里只剩唤醒车道一个冷消费者。
     try:
         for _ in range(100):
             before = len(visited)
             supervisor._maybe_seed_wake_pending_owners()
             assert len(visited) - before <= loops._OWNER_SYNC_SLICE_COUNT
-            reconciler._seed_owner_registry()
             supervisor._maybe_seed_wake_pending_owners()
             supervisor._sync_owner_schedulers()
-            if completed and supervisor._wake_discovery_cursor is None and reconciler._discovery_cursor is None:
+            if completed and supervisor._wake_discovery_cursor is None:
                 break
         assert visited == homes
         assert completed == [True]
@@ -108,17 +107,20 @@ def test_slow_owner_yields_and_an_inbound_turn_does_not_need_the_sweep(tmp_path,
         hints.close()
 
 
-def test_cold_probe_count_is_not_sized_by_the_agent_pool(tmp_path):
+def test_cold_probe_count_is_not_sized_by_the_agent_pool(tmp_path, monkeypatch):
     homes = list(_homes(tmp_path, 65))
     context = _context(tmp_path)
     hints = loops._OwnerWakeHints(context)
-    visited = []
+    visited, probed = [], []
     hints.discovery.note_owner = lambda owner, home: visited.append(home)
     hints.discovery.on_sweep_complete = lambda ok: None
+    monkeypatch.setattr(loops, "owner_needs_orphan_probe", lambda home, **_: probed.append(home) and False)
     try:
         reconciler = loops._GatewayOrphanReconciler(context)
-        reconciler._seed_owner_registry()
-        assert 0 < len(visited) <= loops._OWNER_SYNC_SLICE_COUNT < len(homes)
+        reconciler._scan_owner_page(0.0)
+        # 孤儿补齐页按自身 64 上限分页，不按 256 的池容量，也不重放共享唤醒发现。
+        assert not visited
+        assert 0 < len(probed) <= 64 < len(homes)
         assert reconciler._discovery_cursor
     finally:
         hints.close()

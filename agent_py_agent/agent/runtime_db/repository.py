@@ -87,9 +87,11 @@ from ..contracts.effect_settlement import (
     classify_effect_settlement,
 )
 from ..conversation.business_contracts import BusinessExecutionContext, HostParentExecutionRef
+from ..owner_activity_index import note_orphan_change
 from ..scheduler.repository import (
     _process_state as _proc_state,
 )
+from .current_obligations import has_orphan_obligations
 from .delivery_operations import RuntimeDeliveryMixin, conn_row_to_event
 from .executor_liveness import executor_exit_reason
 from .host_commands import (
@@ -1146,6 +1148,7 @@ class RuntimeRepository(
                         )
                     conn.commit()
                     committed = True
+                    note_orphan_change(self.db_path.parent)
                     return result
                 except BaseException as exc:
                     if committed:
@@ -1221,7 +1224,10 @@ class RuntimeRepository(
             existing = read_host_command(conn, request)
             if existing is not None:
                 return existing
-            return insert_host_command(conn, request, now=time.time())
+            binding = insert_host_command(conn, request, now=time.time())
+        # 新开的宿主命令运行与执行轮同样是孤儿监督义务；提交后才发表。
+        note_orphan_change(self.db_path.parent)
+        return binding
 
     # LLM: 只读原请求绑定，查询不能补建链、重开 attempt 或消除 UNKNOWN；联测请求冲突和损坏记录。
     # 函数用途: 供宿主命令查询或重送前取得原始执行身份。
@@ -1430,6 +1436,7 @@ class RuntimeRepository(
                 now,
             )
             conn.commit()
+        note_orphan_change(self.db_path.parent)
         row = self.get_agent_run(agent_run_id)
         assert row is not None
         return row
@@ -2569,7 +2576,7 @@ class RuntimeRepository(
                 if exact:
                     raise RuntimeConflictError("准确后继预留不能替换或复用尚未启动的原轮")
                 return reusable
-            return self._insert_pending_attempt_conn(
+            queued = self._insert_pending_attempt_conn(
                 conn,
                 run=run,
                 current=current,
@@ -2578,6 +2585,8 @@ class RuntimeRepository(
                 now=now,
                 attempt_id=pending_attempt_id or new_id("attempt_id"),
             )
+        note_orphan_change(self.db_path.parent)
+        return queued
 
     # LLM: RuntimeDB 排队写事务必须一起读取 run 指针及其准确 attempt；缺失是损坏/冲突，不得视作空闲代理。
     # 函数用途: 在排队事务中读取同一 AgentRun 的 current pointer 和执行轮。
@@ -2873,6 +2882,7 @@ class RuntimeRepository(
                     now,
                 )
                 conn.commit()
+                note_orphan_change(self.db_path.parent)
                 return activated
             if (
                 reject_running
@@ -3028,6 +3038,7 @@ class RuntimeRepository(
                 extra_cleanup_attempt_ids=(old_attempt_id,),
             )
             conn.commit()
+        note_orphan_change(self.db_path.parent)
         row = self.get_attempt(attempt_id)
         assert row is not None
         return row
@@ -3157,6 +3168,8 @@ class RuntimeRepository(
                 (self._runner_exit_event_id(run_id, attempt_id, sid), json.dumps(session), session["ended_at"], attempt_id, run_id),
             )
             conn.commit()
+            if cursor.rowcount:
+                note_orphan_change(self.db_path.parent)
             return bool(cursor.rowcount)
 
     def runner_session_exits(self, refs) -> list[dict]:
@@ -3188,6 +3201,10 @@ class RuntimeRepository(
                 "LEFT JOIN agent_attempts a ON a.agent_run_id=r.agent_run_id AND a.attempt_id=? WHERE r.run_id=?",
                 (attempt_id, run_id),
             ).fetchone()
+
+    def has_orphan_obligations(self) -> bool:
+        with self._runtime_connection() as conn:
+            return has_orphan_obligations(conn)
 
     def open_subagent_attempt_run_ids(self, *, limit: int | None = None) -> tuple[frozenset[str], bool]:
         """只从非终态运行/尝试部分索引点查仍未结清的 run_id；不扫描已终态历史行。"""
@@ -3658,6 +3675,7 @@ class RuntimeRepository(
                 task_run_id=str(row["task_run_id"] or ""),
                 payload={"status": "done", "run_status": run_status, **(payload or {})},
             )
+        note_orphan_change(self.db_path.parent)
         return {"settled": True, "attempt_id": normalized_attempt_id}
 
     # LLM: 终态与精确 attempt/status CAS 同事务；未启动回执另要求原 attempt 无 operation，UNKNOWN 锁不清除。
@@ -3823,6 +3841,7 @@ class RuntimeRepository(
                 (event_id, "agent_run.completed", attempt_id, agent_run_id, task_run_id,
                  json.dumps(payload or {}, ensure_ascii=False), now),
             )
+        note_orphan_change(self.db_path.parent)
         return {"settled": True, "event_id": event_id, "attempt_id": attempt_id}
 
     def runner_closeout_evidence_revision(
