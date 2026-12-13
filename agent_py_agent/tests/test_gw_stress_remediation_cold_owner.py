@@ -142,10 +142,16 @@ def test_failed_cold_warmup_is_reported_and_retried_on_later_ticks(monkeypatch):
 
     pool = _FlakyPool([])
     supervisor = _supervisor(pool, [owner])
-    supervisor._sync_owner_schedulers()
+    # 规划线程不等构建：失败在随后某拍收割时上报，不在提交拍内阻塞等待。
+    deadline = time.monotonic() + 10
+    while not errors:
+        assert time.monotonic() < deadline, "失败的冷构建应在后续拍收割并上报"
+        supervisor._sync_owner_schedulers()
     assert errors == [("gateway_background_main.owner_build", "flaky", "OSError")]
     assert not supervisor._owner_warmups and not supervisor._owner_schedulers
-    supervisor._sync_owner_schedulers()
+    while not supervisor._owner_schedulers:
+        assert time.monotonic() < deadline, "失败后的下一拍应重新提交并接上调度器"
+        supervisor._sync_owner_schedulers()
     assert attempts == ["flaky", "flaky"] and len(supervisor._owner_schedulers) == 1
     supervisor._owner_warmup_executor.shutdown(wait=True)
 
@@ -386,7 +392,8 @@ def test_warmup_after_gate_closes_reconciles_builds_and_publishes_nothing(manage
         # 重启取消后 owner 仍是冷的，由后续拍重新提交。
         control.resume_after_restart_cancel()
         assert _tick_until(supervisor, lambda: _scheduled(host, "alice"))
-        assert builds.calls == ["alice"] and reconciles == ["alice"]
+        # 规划线程不等构建：预热完成后的拍经 peek 命中接上调度器，热 owner 的原复核可再跑一次，构建只发生一次。
+        assert builds.calls == ["alice"] and reconciles[:1] == ["alice"] and set(reconciles) == {"alice"}
 
 
 def test_constructor_error_and_cancelled_queue_leave_no_pins_or_slices(managed_host, monkeypatch):

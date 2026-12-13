@@ -264,10 +264,20 @@ class SchedulerTickProgress:
             or any(key is not None for key in self.after.values())
         )
 
-    def run(self, service, *, now, deadline, limit, notify, ready_wake_ids):
+    def continuable(self):
+        """本轮阶段推进中途、连续耗尽待重试或未退避阶段的分页续点；历史回填与退避等待留给下一次访问。"""
+        current = time.monotonic()
+        return bool(self.phase or self._exhausted_phase or any(
+            key is not None and self._phase_waits.get(name, (0.0, 0.0))[0] <= current
+            for name, key in self.after.items()
+        ))
+
+    def run(self, service, *, now, deadline, limit, notify, ready_wake_ids, direct_history=False):
         repo = service.repository
         idle = self._try_idle_fast_path(service, repo, now=now)
-        advance_history = getattr(service, "_gateway_history_repair", None) or repo._advance_history_index_slice
+        # Gateway 调度车道在后台池里直接推进本 owner 的历史索引分片；规划线程上的同步分片仍交给 Gateway 的单工历史修复。
+        advance_history = ((None if direct_history else getattr(service, "_gateway_history_repair", None))
+                           or repo._advance_history_index_slice)
         supervisor = getattr(service, "round_supervision", None)
         # 让出一个分片不代表上一页已提交。保留下一阶段的游标，不能让本拍
         # 自己的监督写入把到期预留送进锁忙退避。其它 owner 仍可继续。
