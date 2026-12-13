@@ -49,6 +49,7 @@ def prepare_repository(repository, conversation_store, *, now: float):
 # LLM: 开始前失败仍先领取原 claim 再关闭精确 TaskLink，终态只走原 repository CAS；不能代替已开跑死亡的 unknown。
 # 函数用途: 结算排队过期或执行准备失败，释放原任务车道，不新建或重放工作。
 def fail_unstarted(service, run: dict, error_code: str, *, now: float, status: str, expected_queued=None) -> dict | None:
+    from ..conversation.task_resources import WAKE_MISSING_CODE
     from .execution import close_unstarted_task
     from .monitor_attention import WAKE_QUARANTINED_CODE
     from .repository import SchedulerRunFinish
@@ -60,13 +61,16 @@ def fail_unstarted(service, run: dict, error_code: str, *, now: float, status: s
         return None
     close_unstarted_task(service, claimed, now=now)
     message = "scheduled run failed before model execution"
-    if error_code == WAKE_QUARANTINED_CODE:
+    if error_code in (WAKE_QUARANTINED_CODE, WAKE_MISSING_CODE):
         message = "本轮唤醒已隔离，执行尚未开始。" if status == "failed" else "本轮唤醒已隔离，原执行结果无法确认。"
+        if error_code == WAKE_MISSING_CODE:
+            message = "已发出的唤醒丢失，本轮未开工，已结束。"
         if not claimed.get("started_at") and service.task_run_closeout is not None:
             service.task_run_closeout(run["run_id"])
     return service.repository.finish_run(str(run["run_id"]), str(claimed.get("claim_id") or ""),
         SchedulerRunFinish(status=status, error_code=error_code, error_message=message,
-                           reexecutable=False if status == "unknown" else None, now=now))
+                           failure_stage="dispatch" if error_code == WAKE_MISSING_CODE else "",
+                           reexecutable=False if status == "unknown" or error_code == WAKE_MISSING_CODE else None, now=now))
 
 
 # LLM: 预检查只省掉无候选时的写锁；最终死亡判定、claim 和终态记录都在原事务中重读。

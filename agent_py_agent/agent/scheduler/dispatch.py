@@ -552,10 +552,13 @@ class _AttentionWake:
 #   owner 级的锁忙、换代、历史待补、资产恢复、配额和取消仍按原阶段处理；过期仍未收口的由看门狗在维护工位按已提交事实修复。
 # 函数用途: 调度拍 waiting 阶段：逐条有界结清已终结任务的等待运行。
 def _reconcile_waiting_page(service, page, *, retries, now):
+    from ..conversation.task_resources import dispatch_due
     from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
 
     settled = []
-    for run_id in service.repository.waiting_run_id_page(page):
+    # 同页还挑出续租已到期的领取（未开工重派/结清、取消收口），仍按准确 ID 现读原行复核。
+    current = float(time.time() if now is None else now)
+    for run_id in service.repository.waiting_run_id_page(page, include=lambda row: dispatch_due(row, current)):
         retry = retries.get(run_id)
         if retry is not None and time.monotonic() < retry[1]:
             continue
@@ -579,6 +582,7 @@ def _reconcile_waiting_page(service, page, *, retries, now):
         retries.pop(run_id, None)
         if result is not None:
             settled.append(run_id)
+            page.attention_recheck_due = True
     return settled
 
 
@@ -794,7 +798,11 @@ def _stale_cancellation_item(agent, repository, service, run, *, current, older_
     if link is not None and (link.thread_id != run.get('thread_id') or scheduler_terminal_status_for_task(
             str(getattr(link, 'status', '') or '').strip().lower()) is None):
         return {**item, 'reason_code': 'SCHEDULED_TASK_ACTIVE'}
-    if service is None or _task_execution_claim_live_or_unknown(service, run, task_missing=link is None):
+    from ..conversation.task_resources import dispatch_lane_exited
+
+    # 只有车道仍在（或核不清且无已取消车道的退出证明）才算原轮还占着；执行证据缺失不拦本人重跑，也不拦到上限结清。
+    if service is None or (not dispatch_lane_exited(service, run, now=current) if link is not None else
+                           _task_execution_claim_live_or_unknown(service, run, task_missing=True)):
         return {**item, 'reason_code': 'SCHEDULER_CLAIM_LIVE_OR_UNKNOWN'}
     runtime = getattr(agent.subagents, 'runtime_db', None)
     try:
@@ -864,7 +872,7 @@ def settle_unconfirmed_cancellation(agent, repository, run, *, attempts, held, p
     active = repository.get_active_run(run_id)
     if active is None and run.get('status') in _TERMINAL_RUN_STATUSES and item['eligible']:
         return {**item, 'cleanup_proof': SchedulerCancelCleanupProof(run, active=False)}
-    if (active is None or active.get('status') != 'waiting' or not active.get('cancel_requested_at')
+    if (active is None or active != run or active.get('status') != 'waiting' or not active.get('cancel_requested_at')
             or active.get('cancel_cleanup_confirmed') is True or item['reason_code'] == 'SCHEDULER_RUN_NOT_WAITING'):
         return {**item, 'settled': False}
     try:
@@ -913,13 +921,15 @@ def enqueue_ready_runs(service, *, now=None, limit=32, cheap_checks=True):
         recover_pending()
     _retry_cancellations(service)
     service.repository.recover_interrupted_executions(now=current)
+    from ..conversation.task_resources import reconcile_direct_dispatches
+    reconcile_direct_dispatches(service, now=current, limit=limit)
     service.repository.reserve_due_runs(now=current, limit=limit, cheap_checks=True)
     service.repository.reserve_event_runs(now=current, limit=limit)
     return _dispatch_queued_runs(service, now=current, limit=limit)
 
 
 def _dispatch_queued_runs(service, *, now, limit, page=None):
-    from ..conversation.store_wake_publication import published_signal
+    from ..conversation.task_resources import WAKE_MISSING_CODE, dispatch_wake
     from ..conversation.wake_poison import WAKE_STATUS_FAILED_PERMANENTLY
     from .monitor_attention import WAKE_QUARANTINED_CODE
     from .policy import queue_expired
@@ -947,11 +957,13 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
             if not service.repository.event_run_is_current(run):
                 failure = "EVENT_SOURCE_RETIRED", "cancelled"
             else:
-                wake = published_signal(service.conversation_store.storage, run["thread_id"], wake_key)
+                wake, missing = dispatch_wake(service.conversation_store.storage, run, wake_key)
                 if wake is not None and (not is_scheduler_run_wake(wake)
                                          or wake.metadata["scheduler_job_id"] != run["job_id"]):
                     wake = None
-                if wake is not None and wake.status == WAKE_STATUS_FAILED_PERMANENTLY:
+                if missing:
+                    failure = WAKE_MISSING_CODE, "failed"
+                elif wake is not None and wake.status == WAKE_STATUS_FAILED_PERMANENTLY:
                     failure = WAKE_QUARANTINED_CODE, "unknown" if run.get("started_at") else "failed"
                 elif queue_expired(run, current):
                     failure = "SCHEDULER_QUEUE_EXPIRED", "skipped"
@@ -976,10 +988,11 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
         guard = {"expected_queued": run} if progress is not None else {}
         if failure is not None:
             code, status = failure
-            if code == WAKE_QUARANTINED_CODE:
+            lost_wake = code in (WAKE_QUARANTINED_CODE, WAKE_MISSING_CODE)
+            if lost_wake:
                 guard["expected_queued"] = run
             settled = service._fail_without_execution(run, code, now=current, status=status, **guard)
-            if code == WAKE_QUARANTINED_CODE and settled is not None:
+            if lost_wake and settled is not None:
                 if page is None:
                     _AttentionWake(run["job_id"]).publish(service)
                 else:

@@ -5617,10 +5617,11 @@ def _claim_scheduler_wake(
         return _WakeClaimState()
     if scheduler.scheduler_service is None:
         return _WakeClaimState(stop=True)
+    claim_time = now if _EXPLICIT_BACKGROUND_CLOCK.get() else time.time()
     result = scheduler.scheduler_service.claim_wake(
         signal,
         lease_seconds=scheduler.claim_ttl_seconds,
-        now=now if _EXPLICIT_BACKGROUND_CLOCK.get() else time.time(),
+        now=claim_time,
     )
     if result.status == "stale":
         if _scheduled_delivery_pending(scheduler, signal):
@@ -5629,11 +5630,17 @@ def _claim_scheduler_wake(
         return _WakeClaimState(stop=True)
     if result.status != "claimed" or result.claim is None:
         return _WakeClaimState(stop=True)
-    heartbeat = scheduler.scheduler_service.heartbeat(
-        result.claim,
-        lease_seconds=scheduler.claim_ttl_seconds,
-    )
-    heartbeat.start()
+    try:
+        heartbeat = scheduler.scheduler_service.heartbeat(
+            result.claim,
+            lease_seconds=scheduler.claim_ttl_seconds,
+        )
+        heartbeat.start()
+    except Exception:
+        from .task_resources import heartbeat_start_failed
+
+        heartbeat_start_failed(scheduler.scheduler_service, result.claim, now=claim_time)
+        raise
     return _WakeClaimState(claim=result.claim, heartbeat=heartbeat)
 
 
@@ -5724,7 +5731,9 @@ def _refresh_wake_before_execution(
     refreshed = _refresh_pending_wake_signal(scheduler.store.wakes.pending_one, signal)
     if refreshed is None:
         if claim is not None:
-            scheduler.scheduler_service.release(claim, now=now)
+            from .task_resources import retire_dispatch
+
+            return signal, _WakeExecution(terminal=retire_dispatch(scheduler.scheduler_service, claim, now=now))
         return signal, _WakeExecution(terminal=True)
     if _is_legacy_audit_wake(refreshed):
         scheduler.store.wakes.mark_handled(refreshed.wake_signal_id, now=now)
@@ -5819,7 +5828,10 @@ def _execute_wake_signal(
     if current_slice_restart_parked():
         return _WakeExecution()
     if claim is not None and report is None and scheduler.store.wakes.pending_one(signal.wake_signal_id) is None:
-        return _WakeExecution(terminal=True)
+        from .task_resources import retire_dispatch
+
+        # 已退役的来源不能重新排队；只有写入历史才报告终态，否则由原 waiting 路径继续核实。
+        return _WakeExecution(terminal=retire_dispatch(scheduler.scheduler_service, claim, now=now))
     # LLM: 这一片被取消（用户停止打断了派活回合）时，它**不会**产生正常交付，但这条唤醒必须结案：
     #   否则信封一直留在 pending，调度器每轮重新认领、反复重跑这条已经取消的工作
     #   （dev 明确要求"跳过/取消时唤醒必须被结算，不能留 pending 被反复认领"）。

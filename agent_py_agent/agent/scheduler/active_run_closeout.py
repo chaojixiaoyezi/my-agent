@@ -177,6 +177,12 @@ def settle_stale_waiting(
         return None
     if not code or service.repository.get_active_run(run_id, include_clock=False) != run:
         return None
+    if run.get("dispatch_retired"):
+        from ..conversation.task_resources import dispatch_execution_exited
+
+        if (run.get("delivery_status") == "pending" or run.get("pending_effects")
+                or dispatch_execution_exited(service, run) is not True):
+            return None
     if supervisor := getattr(service, 'round_supervision', None):
         if unsafe_for_absence(supervisor.agent, run):
             return None
@@ -946,7 +952,8 @@ _CAPPED_MESSAGE = "这一轮已超过一天上限，任务记录读不出，系�
 #   期限按原映射结清（done 同样先等回执），读错误只推迟到下次复核；无终态事实、过修复期限且没有执行者（会话执行权、任何
 #   纪元的子代理、后台命令）也没有待审批 → 记 failed（SCHEDULED_TASK_TIMEOUT），原监控提醒路径告诉本人一次。
 #   一轮最多占一天（watchdog.HARD_CAP_SECONDS）：到上限不再等执行者或回执，按已提交终态或超时结清，不停止仍在跑的工作；
-#   等本人审批不受此限。领取后一直没开工、租约过期且没有会话执行权 → 交回重派一次，再逾期在原领取上按排队过期如实跳过。
+#   等本人审批不受此限。领取后一直没开工（租约仍在续）且没有会话执行权 → 开工期限后三十分钟交回重派一次；重派后仍没开工
+#   → 在原领取上按开工超时如实结清（failed、不可重做、取消原任务、提醒本人一次）。租约已到期的由派发对账立即交回。
 # 函数用途: 看门狗复核到期的 waiting/claimed 轮次，修复后返回 True。
 def repair_unsettled_round(agent, run, *, now) -> bool:
     from ..conversation.background_delivery import flush_attention
@@ -957,7 +964,7 @@ def repair_unsettled_round(agent, run, *, now) -> bool:
     job = agent.scheduler_repository.get_job(run['job_id'], include_deleted=True)
     overdue = now >= watchdog.round_deadline(run, job, compute_next_run) + watchdog.UNSETTLED_REPAIR_SECONDS
     if run['status'] == 'claimed':
-        repaired = overdue and not run.get('started_at') and _redispatch_or_skip_unstarted(service, run, now=now)
+        repaired = overdue and not run.get('started_at') and _redispatch_or_fail_unstarted(service, run, now=now)
     else:
         repaired = _repair_waiting(agent, run, now=now, overdue=overdue)
     if repaired:
@@ -1063,23 +1070,24 @@ def _settle_timed_out(agent, run, *, now, capped) -> bool:
     return True
 
 
-def _redispatch_or_skip_unstarted(service: SchedulerService, run, *, now) -> bool:
+def _redispatch_or_fail_unstarted(service: SchedulerService, run, *, now) -> bool:
+    from ..conversation.task_resources import start_timeout_finish
     from .execution import close_unstarted_task
+    from .repository import _runner_liveness
 
-    # 会话执行权仍在或核不清都算执行者在：不收回，只隔一个观察窗再看。
+    # 会话执行权仍在或核不清、领取进程核不清都算有疑：不收回，只隔一个观察窗再看。仍在续租本身不是开工证据。
     released = service.repository.release_unstarted_claim(
-        run, now=now, executor_live=_task_execution_claim_live_or_unknown(service, run, task_missing=True))
+        run, now=now, executor_live=(_runner_liveness(run) == "unverifiable"
+                                     or _task_execution_claim_live_or_unknown(service, run, task_missing=True)))
     if released is None:
         return False
     if released['status'] == 'queued':
         _log_repair('redispatch', run, '')
         return True
-    # 已交回重派过一次仍没开工：在接管的同一条领取上按排队过期如实跳过（与 fail_unstarted 同序：先取消原任务链接）。
+    # 已交回重派过一次仍没开工：在接管的同一条领取上按开工超时如实结清（与 fail_unstarted 同序：先取消原任务链接）。
     close_unstarted_task(service, released, now=now)
-    service.repository.finish_run(str(released['run_id']), str(released['claim_id']), SchedulerRunFinish(
-        status='skipped', error_code='SCHEDULER_QUEUE_EXPIRED', error_message='scheduled run failed before model execution',
-        now=now))
-    _log_repair('skip_unstarted', run, '')
+    service.repository.finish_run(str(released['run_id']), str(released['claim_id']), start_timeout_finish(now))
+    _log_repair('fail_unstarted', run, '')
     return True
 
 

@@ -81,9 +81,14 @@ def required_notice(agent, request):
     signal = agent.conversation_store.wakes.pending_one(str(wake.get('wake_signal_id') or ''))
     if signal is None or signal.thread_id != request.thread_id or signal.root_task_id != request.task_id:
         return None
+    return required_notice_for_signal(signal)
+
+
+def required_notice_for_signal(signal):
+    """只解析调用方刚复核的原信封；通知仍须在原领取范围核验后才能发送。"""
     value = signal.metadata.get('required_user_action')
     if (not isinstance(value, dict) or value.get('schema') != 'wake-required-user-action.v1'
-            or value.get('thread_id') != request.thread_id or value.get('task_id') != request.task_id):
+            or value.get('thread_id') != signal.thread_id or value.get('task_id') != signal.root_task_id):
         return None
     actions = [action for item in value.get('actions', ()) if (action := normalize_required_action(item)) is not None]
     return {**value, 'actions': actions} if actions else None
