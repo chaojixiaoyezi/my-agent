@@ -830,10 +830,10 @@ def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
     if getattr(_HISTORY_REPAIR_IN_POOL, "active", False):
         # 修复作业里不能再发起一轮（池满时会在自己的池上互等）；在取作业之前拒绝，不留下占着运行位的作业。
         raise RuntimeError("history repair must not wait on its own worker pool")
-    now = time.monotonic()
     with _HISTORY_REPAIR_LOCK:
         maximum = min(max(0, limit), _HISTORY_REPAIR_PARALLELISM - len(_HISTORY_REPAIR_RUNNING))
-        jobs = _indexed_history_queue().take(maximum, now, _HISTORY_REPAIR_RUNNING)
+        queue = _indexed_history_queue()
+        jobs = queue.take(maximum, time.monotonic(), _HISTORY_REPAIR_RUNNING)
         for key, _, _ in jobs:
             _HISTORY_REPAIR_RUNNING.add(key)
     if len(jobs) == 1:
