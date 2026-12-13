@@ -10,6 +10,7 @@ import pytest
 from agent_py_agent.agent.conversation import runtime
 from agent_py_agent.agent.conversation.background_shutdown import BackgroundShutdown
 from agent_py_agent.agent.scheduler.dispatch import SchedulerTickProgress
+from agent_py_agent.agent.user_space import storage_lanes
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.test_conveyor_m19_segment_yield import _supervisor_with_ready_owners
 from agent_py_agent.tests.test_scheduler_stuck_round_self_heal import OWNERS, _case
@@ -213,8 +214,10 @@ def test_planner_never_blocks_on_cold_builds_and_reticks_while_work_settles(monk
 
 
 @pytest.mark.parametrize("owner", OWNERS)
-def test_lane_slices_advance_history_directly_for_feishu_and_main(tmp_path, owner):
+def test_lane_slices_advance_history_directly_for_feishu_and_main(tmp_path, monkeypatch, owner):
     # 规划线程独占 Gateway 单工历史修复的状态；调度车道在后台池里只走本 owner 仓库自己的历史分片。
+    # 放宽单片墙钟上限：主机负载下一片也走完整轮，断言只看历史分片走哪条路。
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 60_000)
     agent, _repo, _job = _case(tmp_path, owner)
     service = agent.scheduler_service
     gateway_calls = []
