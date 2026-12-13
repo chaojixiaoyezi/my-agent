@@ -71,6 +71,8 @@ STOP_CONVERGENCE_POLL_SECONDS = 0.1
 _STOP_CHECK_BASE_SECONDS = 0.25
 # 后台车道复查间隔的封顶（秒）。
 _STOP_CHECK_MAX_SECONDS = 2.0
+# 只等证明的义务复查后回执未变时，复查间隔继续翻倍到的兜底上限（秒）；新登记、终态写入、清理结果与期限到点仍提前复查。
+_STOP_QUIET_MAX_SECONDS = 30.0
 # 后台车道每一步最多推进的停止义务条数。
 _STOP_OBLIGATION_PAGE_RECORDS = 16
 # 同时登记的停止义务上限（条）；达到上限时新义务暂不登记，回执仍进行中时由 GET 与回执保留扫描补登记。
@@ -2439,6 +2441,7 @@ def note_cleanup_abandoned(target_id: str) -> None:
     with _LOCK:
         if target_id in _CLEANUPS and _CLEANUPS[target_id] is None:
             _CLEANUPS[target_id] = False
+    _note_stop_facts_changed(None)
 
 
 # LLM: T4-05：清理作业里漏出的异常原先随线程退出打到 threading.excepthook；改用池后 Future 无人读取，异常静默消失。
@@ -2466,6 +2469,7 @@ def run_tracked_cleanup(target_id: str, cleanup: Callable[[], dict]) -> dict | N
         with _LOCK:
             if target_id in _CLEANUPS:
                 _CLEANUPS[target_id] = confirmed
+        _note_stop_facts_changed(None)
     return report
 
 
@@ -2503,6 +2507,8 @@ class _ObligationIndex(due_index.DueIndex):
     def __init__(self) -> None:
         super().__init__()
         self.abandoned: OrderedDict[str, None] = OrderedDict()
+        # 停止证明读的事实有变化（见 _note_stop_facts_changed），车道下一拍把退到兜底节拍的义务提前复查。
+        self.changed = False
 
     def merge(self, fresh):
         # 扫描期间可能已经登记，不能重置已发生的检查次数和下一次检查时间。
@@ -2617,12 +2623,55 @@ def _wake(paths) -> None:
     due_index.wake(_LOCK, _WAKERS, paths, logger, "GATEWAY_STOP_OBLIGATION_WAKE_FAILED")
 
 
-# 函数用途: 由收敛车道启动时登记唤醒回调，返回注销函数。
+# LLM: 停止证明读的事实变了：本 spool 写终态（写前钩子，key 为该根）或本进程资源清理出了结果（不分根，key 为 None）。
+#   只给账本记一笔变化并唤醒车道，常数时间且不抛错；退到兜底节拍的义务由车道下一拍提前复查（见 _rouse_quiet_records）。
+# 函数用途: 记下停止事实有变化并唤醒对应收敛车道。
+def _note_stop_facts_changed(key: str | None) -> None:
+    with _LOCK:
+        for root, index in _INDEXES.items():
+            if key is None or root == key:
+                index.changed = True
+        callbacks = [callback for root, registered in _WAKERS.items() if key is None or root == key
+                     for callback in registered]
+    for callback in callbacks:
+        try:
+            callback()
+        except Exception:  # noqa: BLE001 - 唤醒失败只推迟到兜底复查
+            logger.warning("GATEWAY_STOP_OBLIGATION_WAKE_FAILED", exc_info=True)
+
+
+# LLM: 终态写前钩子在写入落盘之前调用，所以只把复查提前到一个基础间隔之后，并让间隔从基础值重新翻倍，落盘稍晚也能在
+#   几秒内看到。只动下次复查晚于平常封顶的义务：写终态频繁时每条义务的复查仍不快于原来的平常节拍。
+# 函数用途: 把已退到兜底节拍的义务提前到下一拍复查（车道线程、本账锁内调用，O(未结义务)，不做 IO）。
+def _rouse_quiet_records(index: _ObligationIndex, now: float) -> None:
+    for operation_id, record in index.records.items():
+        if record["next_check_at"] > now + _STOP_CHECK_MAX_SECONDS:
+            index.records[operation_id] = dict(record, next_check_at=now + _STOP_CHECK_BASE_SECONDS,
+                                               delay=_STOP_CHECK_BASE_SECONDS)
+
+
+# 函数用途: 由收敛车道启动时登记唤醒回调（含本 spool 的终态写前钩子），返回注销函数。
 def register_stop_obligation_waker(paths, callback: Callable[[], object]) -> Callable[[], None]:
-    return due_index.register_waker(_LOCK, _WAKERS, _root_key(paths), callback)
+    from .recovery_pending_index import register_recovery_change_waker
+
+    key = _root_key(paths)
+    unregister = due_index.register_waker(_LOCK, _WAKERS, key, callback)
+    try:
+        unregister_terminal = register_recovery_change_waker(
+            Path(paths.root), "terminal", lambda: _note_stop_facts_changed(key))
+    except BaseException:
+        unregister()
+        raise
+
+    def unregister_both() -> None:
+        unregister_terminal()
+        unregister()
+
+    return unregister_both
 
 
 # LLM: 目录 mtime 未变且本进程没有新登记时只做一次 stat；有变化才补读新出现的义务（重启后的旧义务一律立即到期）。
+#   停止事实记过变化时先把退到兜底节拍的义务提前（只改内存账）。
 #   返回按到期先后排的至多一页 operation_id，以及距下一条未到期义务的秒数（账空时 None）。
 # 函数用途: 取停止义务里已到期的有界工作页。
 def due_stop_obligations(paths, *, now: float | None = None) -> tuple[list[str], float | None]:
@@ -2630,6 +2679,9 @@ def due_stop_obligations(paths, *, now: float | None = None) -> tuple[list[str],
     key = _root_key(paths)
     with _LOCK:
         index = _INDEXES.setdefault(key, _ObligationIndex())
+        if index.changed:
+            index.changed = False
+            _rouse_quiet_records(index, time.time() if now is None else now)
     page, wait = index.page(
         _LOCK, directory, names=_obligation_names, read=_new_obligation_record,
         field="next_check_at", limit=_STOP_OBLIGATION_PAGE_RECORDS, clock=time.time, now=now,
@@ -2690,9 +2742,11 @@ def abandon_stop_obligation(paths, operation_id: str) -> None:
 
 # LLM: 未收敛与锁忙只是推迟；推进抛错另计连续失败次数（一次成功推进即清零）。收敛期限过后连续失败到上限时让调用方
 #   放弃该义务：期限内的失败照常重试，坏回执或确定性错误不会以 2 s 节拍永久重试。
+#   quiet_until：本次复查只等证明、回执没有任何变化时由调用方给出下一个期限时刻（没有则 inf）；间隔继续翻倍到兜底上限，
+#   但不晚于该期限，期限到点的状态转换不会迟到。其它推迟（有进展、锁忙、补投、补栅栏）仍按原封顶。
 # 函数用途: 推迟一条停止义务（间隔按连续次数翻倍并封顶），返回 (连续失败次数, 是否应放弃)。
 def defer_stop_obligation(paths, operation_id: str, *, now: float | None = None,
-                          failed: bool = False) -> tuple[int, bool]:
+                          failed: bool = False, quiet_until: float | None = None) -> tuple[int, bool]:
     current = time.time() if now is None else now
     with _LOCK:
         index = _INDEXES.get(_root_key(paths))
@@ -2700,10 +2754,12 @@ def defer_stop_obligation(paths, operation_id: str, *, now: float | None = None,
         if record is None:
             return 0, False
         checks = int(record["checks"]) + 1
-        delay = min(_STOP_CHECK_MAX_SECONDS, 2 * record["delay"] if "delay" in record else _STOP_CHECK_BASE_SECONDS)
+        ceiling = _STOP_CHECK_MAX_SECONDS if quiet_until is None else _STOP_QUIET_MAX_SECONDS
+        delay = min(ceiling, 2 * record["delay"] if "delay" in record else _STOP_CHECK_BASE_SECONDS)
+        next_check_at = current + delay if quiet_until is None else min(current + delay, max(current, quiet_until))
         failures = int(record.get("failures", 0)) + 1 if failed else 0
         index.records[operation_id] = dict(
-            record, checks=checks, failures=failures, delay=delay, next_check_at=current + delay)
+            record, checks=checks, failures=failures, delay=delay, next_check_at=next_check_at)
     deadline = float(record["noted_at"]) + STOP_CONVERGENCE_DEADLINE_SECONDS
     expired = current >= max(deadline, record.get("late_deadline", 0.0))
     return failures, failures >= _STOP_OBLIGATION_FAILURE_LIMIT_COUNT and expired

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2034,
+  "count": 2035,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8122,6 +8122,14 @@
       "unit": "条",
       "category": "其它",
       "description": "回执详情里最多列出的未证明目标条数。"
+    },
+    {
+      "name": "_STOP_QUIET_MAX_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/stop_convergence.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "只等证明的义务复查后回执未变时，复查间隔继续翻倍到的兜底上限（秒）；新登记、终态写入、清理结果与期限到点仍提前复查。"
     },
     {
       "name": "_THINKING_FLUSH_IDLE_MAX_TURNS",

@@ -1811,8 +1811,10 @@ def _legacy_stop_unconfirmed(paths, receipt):
 #   推进抛错（含读不出的回执：EMFILE 等瞬时错误同样表现为读失败，不能一次就判坏）按连续失败计数，每段连续失败只报
 #   首次；收敛期限过后连续失败到上限即放弃该义务并报一次。回执仍进行中时 GET 与回执保留扫描会补登记，本进程放弃过的
 #   义务除外（不会"放弃→补登记"无界循环）。
+#   只等证明、本次复查没有改动回执的义务按兜底节拍退避（不晚于下一个期限），空载时每拍核证的条数随变化而不随未结义务数增长。
 # 函数用途: 推进一页到期的停止义务，返回距下一条到期义务的秒数（账空时 None）。
 def drain_stop_obligations(agent, paths) -> float | None:
+    from ..owner_scoped_pool import discovery_record_scope
     from .io import gateway_request_deadline_scope, gateway_request_remaining_seconds
     from .logging import _report_gateway_side_effect_error
     from .stop_convergence import (
@@ -1825,7 +1827,8 @@ def drain_stop_obligations(agent, paths) -> float | None:
     )
 
     # 整拍共用收尾期限。已提交副作用仍有耐久回执，未处理的项保留原到期顺序。
-    with gateway_request_deadline_scope(_STOP_LANE_STEP_SECONDS, cleanup=True):
+    # 车道复核原 owner 只是维护，不是新入站：解析 owner 时不推进后台规划器看的 owner 活动时刻，不打断其空闲退避。
+    with gateway_request_deadline_scope(_STOP_LANE_STEP_SECONDS, cleanup=True), discovery_record_scope():
         page, wait = due_stop_obligations(paths)
         if not page:
             return wait
@@ -1839,10 +1842,12 @@ def drain_stop_obligations(agent, paths) -> float | None:
                 settled = False
             except Exception as exc:  # noqa: BLE001 - 单条失败只推迟，不影响其他义务
                 error, settled = exc, False
-            if settled:
+            if settled is True:
                 settle_stop_obligation(paths, operation_id)
                 continue
-            failures, abandon = defer_stop_obligation(paths, operation_id, failed=error is not None)
+            quiet_until = None if isinstance(settled, bool) else settled
+            failures, abandon = defer_stop_obligation(paths, operation_id, failed=error is not None,
+                                                      quiet_until=quiet_until)
             if error is not None:
                 count_stop_outcome("drain_stop_obligation_error")
             if failures == 1:
@@ -1854,7 +1859,8 @@ def drain_stop_obligations(agent, paths) -> float | None:
     return next_stop_obligation_seconds(paths)
 
 
-def _advance_stop_obligation(agent, paths, operation_id) -> bool:
+# 函数用途: 推进一条停止义务：True 表示已结清；False 表示按原节拍重试；浮点数表示只等证明且回执未变，值为下一个期限时刻。
+def _advance_stop_obligation(agent, paths, operation_id) -> bool | float:
     def due(receipt):
         if receipt is None or receipt.command_kind != "stop" or receipt.stop_manifest is None:
             return False
@@ -1891,7 +1897,30 @@ def _advance_stop_obligation(agent, paths, operation_id) -> bool:
             # 超过收敛期限的持续写锁也沿原车道的有界失败退避，保留回执供准确重试。
             code = updated.stop_manifest["fence_errors"]["database_publish"]
             raise TimeoutError(f"database fence remains pending: {code}")
-        return not _stop_needs_drive(updated)
+        if not _stop_needs_drive(updated):
+            return True
+        if updated == receipt and _stop_awaits_proofs_only(updated.stop_manifest):
+            return _stop_quiet_until(updated.stop_manifest)
+        return False
+
+
+# LLM: 首送已结、没有任何待补的栅栏/冻结/队列/清理/关权项时，回执只等目标退出的耐久事实；这些事实变化会经终态写入或
+#   本进程清理结果唤醒车道，其余靠兜底复查。待补项涉及锁忙等不落盘的暂态，仍按原节拍重试。
+# 函数用途: 判断停止清单是否只剩等待退出证明。
+def _stop_awaits_proofs_only(manifest) -> bool:
+    return manifest["acted"] is not None and not any(manifest.get(flag) for flag in (
+        "pending_first_delivery", "pending_database_fence", "pending_runner_freeze", "pending_queue_coverage",
+        "pending_input_cleanup", "pending_authority_close"))
+
+
+# 函数用途: 返回停止回执下一个会改变结论的期限时刻（收敛期限、首送/晚证窗口），都已过去时返回 inf。
+def _stop_quiet_until(manifest) -> float:
+    from .stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS
+
+    now = time.time()
+    moments = (_stop_deadline_origin(manifest) + STOP_CONVERGENCE_DEADLINE_SECONDS,
+               _stop_first_delivery_deadline(manifest), _late_stop_proof_deadline(manifest))
+    return min((moment for moment in moments if moment > now), default=math.inf)
 
 
 # LLM: v2（tref2）：命令事件要用权威会话线程（与工具事件同源）。新执行的回执在写盘前按冻结的渠道
