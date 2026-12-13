@@ -160,3 +160,98 @@ def test_failed_scheduler_retries_and_departure_waits_for_its_lane(case, monkeyp
         sup._inflight.pop(lane)
     sup._sync_owner_schedulers()
     assert not sup._owner_schedulers and len(attempts) == 2
+
+
+def test_idle_rotation_wakes_for_activity_expiry_and_hints(case, monkeypatch, tmp_path):
+    sup, pool, context = case
+    owner = _user(1)
+    agent = pool.get(owner)
+    sup._registry.record(owner)
+    clock = [100.0]
+    monkeypatch.setattr(loops, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: 500.0))
+    sup._base_scheduler.scheduler_service.repository = SimpleNamespace(store_path=tmp_path / "base")
+    agent.scheduler_repository = SimpleNamespace(store_path=tmp_path / "scoped")
+    observed = []
+    plan = sup._plan_owner_threads
+
+    def trace(key, *args, **kwargs):
+        observed.append(key)
+        return plan(key, *args, **kwargs)
+
+    monkeypatch.setattr(sup, "_plan_owner_threads", trace)
+    sup.tick()
+    assert observed == ["base", id(agent)]
+    observed.clear()
+    sup.tick()
+    assert not observed
+    clock[0] = 101.0
+    sup.tick()
+    assert observed == ["base", id(agent)]
+    observed.clear()
+    sup._wake_event = SimpleNamespace(is_set=lambda: True)
+    sup.tick()
+    assert observed == ["base", id(agent)]
+    observed.clear()
+    sup._wake_event = None
+    sup._registry.record(owner)
+    sup.tick()
+    assert id(agent) in observed and sup._owner_next_check_at[id(agent)] == 0
+
+
+def test_paced_audit_reaches_every_key_without_refreshing_lru():
+    registry = ActiveOwnerRegistry(max_owners=19)
+    owners = [_user(i) for i in range(19)]
+    for owner in owners:
+        registry.record(owner)
+    first, gone, checks = registry.scheduler_changes(16)
+    assert len(first) == 19 and not gone and len(checks) == 16
+    assert len(registry.scheduler_changes(16)[2]) == 3
+    assert registry.scheduler_changes(16) == ({}, {}, {})
+    audited = set()
+    for _ in range(2):
+        page = registry.scheduler_changes(16, audit=True)[2]
+        assert len(page) == 16
+        audited.update(page)
+    assert audited == {_key(owner) for owner in owners}
+    assert registry.hard_snapshot() == owners
+    for i in range(19, 219):
+        registry.record(_user(i))
+    arrivals, gone, checks = registry.scheduler_changes(16)
+    assert len(arrivals) == 19 and not gone and len(checks) == 16
+
+
+def test_cold_queue_has_two_slots_and_late_results_do_not_resurrect_discarded_owners(case, monkeypatch):
+    sup, pool, _ = case
+    submitted, done = [], []
+
+    def submit(_warm, target, owner, _managed):
+        submitted.append(owner)
+        return SimpleNamespace(cancelled=lambda: False, exception=lambda: None, result=lambda: target.peek(owner))
+
+    def settle(warmups):
+        for owner in done:
+            pool.get(owner)
+            warmups.pop(_key(owner))
+        done.clear()
+
+    monkeypatch.setattr(sup, "_get_owner_warmup_executor", lambda: SimpleNamespace(submit=submit))
+    monkeypatch.setattr(sup, "_settle_owner_warmups", settle)
+    owners = [_user(n) for n in range(5)]
+    for owner in owners:
+        sup._registry.record(owner)
+    sup._sync_owner_schedulers()
+    assert submitted == owners[:2] and not sup._owner_schedulers
+    sup._registry.discard_idle(_key(owners[0]), float("inf"))
+    done.extend(owners[:2])
+    sup._sync_owner_schedulers()
+    assert list(sup._owner_schedulers) == [id(pool.peek(owners[1]))]
+    sup._sync_owner_schedulers()
+    assert submitted == owners[:4]
+    done.extend(owners[2:4])
+    sup._sync_owner_schedulers()
+    sup._sync_owner_schedulers()
+    assert submitted == owners
+    done.append(owners[-1])
+    sup._sync_owner_schedulers()
+    assert not sup._owner_warmups
+    assert set(sup._owner_schedulers) == {id(pool.peek(o)) for o in owners[1:]}

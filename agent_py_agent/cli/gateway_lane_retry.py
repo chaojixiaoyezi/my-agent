@@ -234,6 +234,15 @@ class BackgroundLaneRetry:
 
     # LLM: 只丢弃已离开本 supervisor 的 owner 临时投影；不能改原事件和任务。
     # 函数用途: owner 缓存淘汰时一并回收退避记录。
+    def has_failures(self) -> bool:
+        with self._lock:
+            return bool(self._failures)
+
+    def discard_owner(self, owner: str) -> None:
+        with self._lock:
+            if self._failures:
+                self._failures = {key: row for key, row in self._failures.items() if key[0] != owner}
+
     def retain_owners(self, owners: Iterable[str]) -> None:
         retained = set(owners)
         with self._lock:
