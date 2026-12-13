@@ -68,16 +68,19 @@ def install_daemon_log_rotation(log_path: str | None) -> bool:
 def _rotation_loop(log_path, stop=None):
     next_warning = 0.0
     while stop is None or not stop.is_set():
+        delay = DAEMON_LOG_CHECK_INTERVAL_SECONDS
         try:
-            rotate_log_volumes_once(log_path, now=time.time(), stop_event=stop)
+            report = rotate_log_volumes_once(log_path, now=time.time(), stop_event=stop)
+            if report["total_bytes"] is None:
+                delay = min(1.0, DAEMON_LOG_CHECK_INTERVAL_SECONDS)
         except Exception:
             if time.monotonic() >= next_warning:
                 next_warning = time.monotonic() + 3600
                 _LOGGER.warning('daemon日志轮转失败，保留原日志并等待下一拍', exc_info=True)
         if stop is not None:
-            stop.wait(DAEMON_LOG_CHECK_INTERVAL_SECONDS)
+            stop.wait(delay)
         else:
-            time.sleep(DAEMON_LOG_CHECK_INTERVAL_SECONDS)
+            time.sleep(delay)
 
 
 # LLM: 仅比较内核文件身份，不从路径字符串或长度推测重开是否完成。
@@ -139,7 +142,7 @@ class _SealedFIFO:
         return (_identity(info), info.st_mtime_ns, info.st_ctime_ns)
 
     def add(self, path, stamp, info, now):
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or path in self.sizes:
             return
         self.total += info.st_size
         # Keep the earliest live prefix even if an old release left an oversized archive.
@@ -298,7 +301,7 @@ def rotate_log_volumes_once(log_path: Path, *, now: float, stop_event=None) -> d
             report['reopened'] = _reopen_stdio(log_path, stop_event=None if report['rotated'] else stop_event)
         if active is None or report['reopened']:
             active = log_path.stat()
-        if seal is not None and fifo.audit_at:
+        if seal is not None:
             fifo.add(seal, stamp, seal.lstat(), now)
         if seal is not None or report['reopened']:
             fifo.stamp = fifo.directory_stamp()

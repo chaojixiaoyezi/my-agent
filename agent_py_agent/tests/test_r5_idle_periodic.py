@@ -274,3 +274,121 @@ def test_incremental_health_and_budget_track_lease_changes(tmp_path, monkeypatch
     for entry in entries:
         registry.close(entry)
     assert status_health._sqlite_summary()["totals"]["databases"] == 0
+
+
+@pytest.mark.parametrize("provider", ["local", "feishu"])
+def test_activity_is_not_lost_to_a_late_idle_receipt(monkeypatch, provider):
+    clock = NS(monotonic=lambda: 100.0)
+    monkeypatch.setattr(loops, "time", clock)
+    owner = NS(provider=provider, owner_kind="main" if provider == "local" else "user", owner_id="sample")
+    registry = ActiveOwnerRegistry(max_owners=4)
+    registry.record(owner, hard=False)
+    registry.record(owner)
+    agent = NS(config=NS())
+    supervisor = NS(_registry=registry, _base_agent=NS(config=NS()))
+    key, token, _, hard = registry.curator_page(100.0, 1)[0]
+    assert hard
+    ticket = registry.defer_curator(key, token, 160.0)
+    result = NS(status="not_due", reason="interval")
+    loops._record_quiet_curator(supervisor, agent, ticket, result)
+    assert not registry.curator_page(160.0, 1)
+    registry.record(owner)
+    loops._record_quiet_curator(supervisor, agent, ticket, result)
+    assert registry.curator_page(160.0, 1)[0][0] == key
+    assert registry.take_planner_activity(1) == [key]
+    assert registry.discard_idle(key, float("inf"))
+    assert not registry.curator_page(1000.0, 1)
+
+
+def test_queue_hub_claim_and_release_are_coalesced_during_census(tmp_path):
+    from agent_py_agent.agent.gateway_parts import request_event_hub as events
+
+    paths = NS(root=tmp_path, inbox=tmp_path / "pending", processing=tmp_path / "processing")
+    paths.inbox.mkdir()
+    paths.processing.mkdir()
+    hub = events.RequestEventHub(ring_events=2, topic_capacity=8, subscribers_per_topic=2, idle_seconds=1)
+    events.bind_hub(paths, hub)
+    census = io.GatewayQueueCensus(paths, page=2)
+    try:
+        for i in range(6):
+            (paths.inbox / f"row{i}.json").touch()
+        assert census.sample() is None
+        slot = paths.processing / "row0.json"
+        (paths.inbox / slot.name).rename(slot)
+        events.notify_committed(paths, "row0", "claimed")
+        for _ in range(8):
+            stats = census.sample()
+        assert stats.counts() == {"pending": 5, "processing": 1}
+        os.utime(slot, (99, 99))
+        assert census.sample().oldest_processing_mtime == 99
+        slot.unlink()
+        events.notify_committed(paths, "row0", "released")
+        events.notify_committed(paths, "row0", "terminal")
+        assert census.sample().counts() == {"pending": 5, "processing": 0}
+    finally:
+        census.close()
+        events.unbind_hub(paths, hub)
+        hub.close()
+
+
+def test_log_repair_resumes_and_only_expires_old_volumes(tmp_path, monkeypatch):
+    now = 2_000_000_000
+    active = tmp_path / "example"
+    active.write_bytes(b"123")
+    monkeypatch.setattr(logs, "_stdio_matches", lambda _: True)
+    monkeypatch.setattr(logs, "_reopen_stdio", lambda *a, **kw: pytest.fail("unexpected stdio reopen"))
+    for i in range(130):
+        stamp = int((now - 31 * 86400 + i) * 10**9)
+        (tmp_path / f"example.{stamp:019d}").write_bytes(b"x")
+    current = tmp_path / f"example.{now * 10**9:019d}"
+    current.write_bytes(b"abc")
+    first = logs.rotate_log_volumes_once(active, now=now)
+    assert first["total_bytes"] is None and first["deleted"] == 0
+    second = logs.rotate_log_volumes_once(active, now=now)
+    third = logs.rotate_log_volumes_once(active, now=now)
+    assert second["deleted"] + third["deleted"] == 130
+    assert third["total_bytes"] == 6 and current.exists()
+
+
+def test_guard_pool_duplicate_and_ledger_changes_have_exact_top():
+    from agent_py_agent.agent.io.sqlite_gauges import GaugeFeed, PoolGauges
+
+    view = PoolGauges()
+    rows = {i: (str(i), True, False, float(i)) for i in range(40)}
+    view.update(rows, {9: ("9", False, False, None)}, {("sqlite", "9", "ordinary"): 2},
+                {("9", "ordinary"): 1}, {})
+    top, totals, oldest = view.health(100.0, 8)
+    assert len(top) == 8 and next(iter(top)) == "9" and totals["in_use"] == 40
+    assert totals["reserved"] == 2 and totals["queued"] == 1 and oldest == 100
+    assert view.budget_top(8)[0]["total"] == {"in_use": 39, "idle": 1, "databases": 40}
+    view.update({9: None}, {}, {("sqlite", "9", "ordinary"): None}, {("9", "ordinary"): None}, {})
+    _, totals, _ = view.health(110.0, 8)
+    assert totals["idle"] == 1 and totals["in_use"] == 39 and totals["queued"] == 0
+    view.update({}, {9: None}, {}, {}, {})
+    assert view.health(110.0, 8)[1]["databases"] == 39
+    journal = GaugeFeed()
+    for i in range(1000):
+        journal.set(i, i)
+        journal.set(i, None)
+    assert not journal.take()
+
+
+def test_dirty_wal_refresh_and_pool_removal(tmp_path, monkeypatch):
+    registry = pools._Registry()
+    monkeypatch.setattr(pools, "_REGISTRY", registry)
+    monkeypatch.setattr(pools, "_CAPACITY", pools._CapacityLedger())
+    monkeypatch.setattr(pools, "_fd_breakdown", lambda _: {"total": None})
+    entries = []
+    for i in range(20):
+        path = tmp_path / f"db{i}"
+        path.with_name(path.name + "-wal").write_bytes(b"x" * (i + 1))
+        entry = pools._Entry(registry.state(path), NS(close=lambda: None), (), 0)
+        registry.add(entry)
+        entries.append(entry)
+    assert [row["bytes"] for row in status_health._sample()[0]["wal_bytes_top"]] == [20, 19, 18, 17, 16]
+    registry.close(entries[-1])
+    pools.PooledSqlite._release(registry, entries[0], keep=True)
+    (tmp_path / "db0-wal").write_bytes(b"x" * 21)
+    sample = status_health._sample()[0]
+    assert sample["sqlite_connections"]["total"] == {"in_use": 18, "idle": 1, "databases": 19}
+    assert [row["bytes"] for row in sample["wal_bytes_top"]] == [21, 19, 18, 17, 16]

@@ -2378,7 +2378,11 @@ class _RequestDispatcher:
 
         def collect():
             try:
-                from ..agent.gateway_parts.status_health import FD_ALARM_PERCENT, _VIEW_LOCK, usable_fd_limit
+                from ..agent.gateway_parts.status_health import (
+                    _VIEW_LOCK,
+                    FD_ALARM_PERCENT,
+                    usable_fd_limit,
+                )
                 from ..agent.io.sqlite_pool import periodic_budget_snapshot
 
                 snapshot = periodic_budget_snapshot(_VIEW_LOCK, limit=_CONNECTION_BUDGET_LOG_TOP_DB_COUNT)
@@ -6210,9 +6214,8 @@ def _evict_soft_curator_agent(
             _print_gateway_loop_error("gateway_memory_curator.soft_evict", str(key), exc)
 
 
-# LLM: 公平性输入按基础代理、常驻硬事实所有者、有界登记表快照排序；公平轮转由游标负责，而不是此收集器。
-# 此函数不得按到期状态或额度筛选候选。
-# 函数用途: 收集本轮可轮转的基础 agent、硬 owner agent 与软 owner 身份。
+# The registry owns the due prefix. A peek holds no pin and acknowledging an old token
+# never suppresses concurrent inbound activity or an eviction followed by re-registration.
 def _curator_candidates(
     supervisor: object,
     pool: object | None,
@@ -6307,6 +6310,8 @@ def _resolve_curator_candidate(
                 return loaded, True
         if supervisor is not None:
             state, urgent = _cold_curator_precheck(supervisor, candidate)
+            if state == "not_due" and getattr(_curator_async_warmup_local, "active", False):
+                _curator_async_warmup_local.not_due = True
             if state == "not_due" or (_startup_grace_active(supervisor) and not urgent):
                 return None, True
             if not getattr(_curator_async_warmup_local, "active", False):
@@ -6584,6 +6589,7 @@ def _submit_curator_candidate(
     soft_agent_ids: set[object],
     pool: object | None,
     owner_key: object = None,
+    ticket=None,
 ) -> None:
     key = id(agent)
     managed = getattr(supervisor, "_managed_owner_pool", None)
@@ -6593,8 +6599,14 @@ def _submit_curator_candidate(
             inflight = getattr(supervisor, "_curator_inflight", {})
             if key in inflight:
                 return
+            def execute(target, label):
+                result = supervisor._safe_run_curator(target, label)
+                if ticket is not None:
+                    _record_quiet_curator(supervisor, target, ticket, result)
+                return result
+
             future = supervisor._get_curator_executor().submit(
-                supervisor._safe_run_curator,
+                execute,
                 agent,
                 str(getattr(agent, "owner_id", "local")),
             )
@@ -6619,6 +6631,7 @@ def _warm_and_submit_curator(
     soft_agent_ids: set[object],
     pool: object | None,
     owner_key: object,
+    ticket=None,
 ) -> None:
     shutdown_control = getattr(supervisor, "_shutdown_control", None)
     if shutdown_control is not None and getattr(shutdown_control, "stopping", False):
@@ -6634,11 +6647,14 @@ def _warm_and_submit_curator(
         scope = observe(None) if callable(observe) else nullcontext()
         with scope:
             _curator_async_warmup_local.active = True
+            _curator_async_warmup_local.not_due = False
             try:
                 agent, is_soft = _resolve_curator_candidate(kind, candidate, pool, supervisor=supervisor)
             finally:
                 _curator_async_warmup_local.active = False
             if agent is None:
+                if ticket and _curator_async_warmup_local.not_due:
+                    _delay_quiet_curator(supervisor, supervisor._base_agent, ticket)
                 return
             if not _curator_candidate_is_admitted(
                 supervisor,
@@ -6676,6 +6692,7 @@ def _warm_and_submit_curator(
                     soft_agent_ids=soft_agent_ids,
                     pool=pool,
                     owner_key=owner_key,
+                    ticket=ticket,
                 )
     except (BackgroundCommitRefused, InterruptedError):
         if agent is not None:
@@ -6702,8 +6719,46 @@ def _warm_and_submit_curator(
                 owner_inflight.pop(owner_key, None)
 
 
-# LLM: 每检查一个候选即推进游标；每拍两个冷构建，保护期仅延迟非紧急策展，不阻止 future 核收。
-# 函数用途: 公平扫描候选，限制冷实例初始化成本并保存下轮位置。
+def _delay_quiet_curator(supervisor, agent, ticket, deadlines=()):
+    now = time.monotonic()
+    cadence = _positive_int_config(supervisor._base_agent, "owner_maintenance_scan_interval_seconds", default=60)
+    interval = _positive_int_config(agent, "memory_curator_interval_seconds",
+                                    default=AgentConfig.memory_curator_interval_seconds)
+    delay = min(interval, 300)
+    if deadlines:
+        delay = min(delay, min(deadlines) - time.time())
+    last = getattr(getattr(agent, "memory_curator", None), "_maintenance_at", None)
+    if isinstance(last, (int, float)):
+        delay = min(delay, last + interval - now)
+    return supervisor._registry.defer_curator(*ticket, now + max(cadence, delay))
+
+
+def _record_quiet_curator(supervisor, agent, ticket, result):
+    """Only a confirmed idle receipt may extend a retry. Never read state in the coordinator."""
+    if isinstance(result, dict):
+        status, reason, warnings = result.get("status"), result.get("reason"), result.get("warnings")
+    else:
+        status, reason, warnings = (getattr(result, name, None) for name in ("status", "reason", "warnings"))
+    if status != "not_due" or reason != "interval" or warnings:
+        return
+    try:
+        if _skill_learning_pending(agent):
+            return
+        deadlines = []
+        home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
+        if home:
+            from ..agent.owner_wake_discovery import curator_work_is_due
+
+            curator = agent.memory_curator
+            if curator_work_is_due(Path(home), curator.state_store.load(), curator_config=curator._effective_config(),
+                                   timezone_name=curator.timezone_name, deadline_out=deadlines):
+                return
+        _delay_quiet_curator(supervisor, agent, ticket, deadlines)
+    except Exception:
+        # The scheduled short retry remains valid when a proof cannot be obtained.
+        return
+
+
 def _ack_curator_candidate(supervisor, candidate, *, retry):
     registry = getattr(supervisor, "_registry", None)
     if not hasattr(registry, "defer_curator"):
@@ -6716,16 +6771,13 @@ def _ack_curator_candidate(supervisor, candidate, *, retry):
     token = getattr(supervisor, "_curator_tokens", {}).get(id(candidate))
     if token is None:
         return
-    # Active attempts, startup suppression and cold/unknown probes retain their retry cadence.
-    # A quiet resident needs only its maintenance deadline; any new activity supersedes this ticket.
-    delay = cadence
     if not retry:
-        interval = _positive_int_config(candidate, "memory_curator_interval_seconds",
-                                        default=AgentConfig.memory_curator_interval_seconds)
-        delay = max(cadence, min(interval, 300))
-    registry.defer_curator(*token, now + delay)
+        return _delay_quiet_curator(supervisor, candidate, token)
+    return registry.defer_curator(*token, now + cadence)
 
 
+# LLM: 每检查一个候选即推进游标；每拍两个冷构建，保护期仅延迟非紧急策展，不阻止 future 核收。
+# 函数用途: 公平扫描候选，限制冷实例初始化成本并保存下轮位置。
 def _submit_due_curators(
     supervisor: object,
     candidates: list[tuple[str, object]],
@@ -6765,7 +6817,7 @@ def _submit_due_curators(
                 break
             index = (index + 1) % len(candidates)
             examined += 1
-            _ack_curator_candidate(supervisor, candidate, retry=True)
+            ticket = _ack_curator_candidate(supervisor, candidate, retry=True)
             if in_warmup or in_run:
                 continue
             with _curator_state_lock(supervisor):
@@ -6781,6 +6833,7 @@ def _submit_due_curators(
                         soft_agent_ids,
                         pool,
                         owner_key,
+                        ticket,
                     )
                 except Exception:
                     if isinstance(owner_inflight, dict):
@@ -6828,13 +6881,14 @@ def _submit_due_curators(
                         managed_pool=getattr(supervisor, "_managed_owner_pool", None),
                     )
             continue
-        _ack_curator_candidate(supervisor, candidate, retry=True)
+        ticket = _ack_curator_candidate(supervisor, candidate, retry=True)
         _submit_curator_candidate(
             supervisor,
             agent,
             is_soft=is_soft,
             soft_agent_ids=soft_agent_ids,
             pool=pool,
+            ticket=ticket,
         )
         available -= 1
     return index
@@ -8182,6 +8236,11 @@ def _gateway_heartbeat_loop(context: GatewayRunContext, stop_event: threading.Ev
     stats_site = _LoopSite("heartbeat-queue-stats", "gateway_heartbeat.queue_stats", "heartbeat-queue-stats")
     if stop_event.is_set():
         return
+    def stats_cadence(_unused):
+        if census.scan is not None or census.hints or not census.audit_at:
+            return STORAGE_LANE_SLICE_MS / 1000.0
+        return cadence(None)
+
     def run_stats(*args, **kwargs):
         try:
             _run_periodic_ticks(*args, **kwargs)
@@ -8190,7 +8249,7 @@ def _gateway_heartbeat_loop(context: GatewayRunContext, stop_event: threading.Ev
 
     threading.Thread(
         target=run_stats,
-        args=(stats_stop, sample, stats_site, cadence),
+        args=(stats_stop, sample, stats_site, stats_cadence),
         kwargs={"error_wait": cadence},
         name="gateway-heartbeat-queue-stats",
         daemon=True,

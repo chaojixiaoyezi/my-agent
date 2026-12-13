@@ -1080,6 +1080,8 @@ class ActiveOwnerRegistry:
             if self._curator_due.get(key) == token:
                 self._curator_seq += 1
                 self._curator_due.put(key, (deadline, self._curator_seq))
+                return key, self._curator_due.get(key)
+            return None
 
     def take_planner_activity(self, limit):
         """只交付新入站/到期活动；登记表和原时刻仍供其他读者使用。"""

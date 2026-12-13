@@ -21,6 +21,7 @@ import stat
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -51,6 +52,7 @@ from ..common.nofollow_fs import (
 )
 from ..concurrency.retry import bind_retry_remaining
 from ..contracts.optimization_contracts import require_schema_generation
+from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from .paths import GatewayPaths, gateway_paths_from_root
 from .standalone_stop import NORMAL_STOP_KINDS, STANDALONE_STOP_SCHEMA
@@ -1972,12 +1974,12 @@ class _QueueDirectory:
 class GatewayQueueCensus:
     """Single heartbeat reader. Incomplete repairs never replace the last published pair."""
 
-    def __init__(self, paths, *, page=128):
+    def __init__(self, paths, *, page=STORAGE_LANE_SLICE_ENTRIES):
         self.paths = paths
         self.directories = (paths.inbox, paths.processing)
         self.page = page
         self.rows = self.scan = self.stamp = self.scan_stamp = None
-        self.hints = {}
+        self.hints = OrderedDict()
         self.audit_at = 0.0
 
     def note(self, request_id):
@@ -2011,11 +2013,40 @@ class GatewayQueueCensus:
         return tuple((s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns)
                      for s in (directory.stat() for directory in self.directories))
 
+    @staticmethod
+    def _refresh(directory, row, name):
+        try:
+            info = (directory / name).stat()
+        except FileNotFoundError:
+            info = None
+        row.observe(name, info)
+
     def _snapshot(self):
+        # A worker may touch the oldest file in place without changing the directory.
+        # Verify the two current heads; the paced audit also covers a backdated non-head.
+        for directory, row in zip(self.directories, self.rows, strict=True):
+            if row.files and not row.overflow:
+                self._refresh(directory, row, row.files.first()[1])
         pending, processing = self.rows
         left, oldest_left = pending.summary()
         right, oldest_right = processing.summary()
         return GatewayQueueStats(time.time(), left, right, oldest_left, oldest_right)
+
+    def _apply(self, stamp, deadline, before_entry):
+        for _ in range(min(len(self.hints), self.page)):
+            if (before_entry and not before_entry()) or time.monotonic() >= deadline:
+                return None
+            name = next(iter(self.hints))
+            for directory, row in zip(self.directories, self.rows, strict=True):
+                self._refresh(directory, row, name)
+            del self.hints[name]
+            if any(row.overflow for row in self.rows):
+                self.audit_at = 0.0
+                return None
+        if self.hints:
+            return None
+        self.stamp = stamp
+        return self._snapshot()
 
     def sample(self, *, before_entry=None):
         from .request_event_hub import hub_for_paths
@@ -2029,28 +2060,14 @@ class GatewayQueueCensus:
                 self.audit_at = 0.0
         stamp = self._stamp()
         now = time.monotonic()
-        deadline = now + 0.075
+        deadline = now + STORAGE_LANE_SLICE_MS / 1000.0
         changed = stamp != self.stamp
         can_patch = self.rows is not None and not any(row.overflow for row in self.rows)
         if self.hints and can_patch and self.scan is None and now < self.audit_at:
-            # Never read request JSON or infer a lifecycle transition from a notice.
-            # One ID may have been written, claimed and released between two samples.
-            for _ in range(min(len(self.hints), self.page)):
-                if (before_entry and not before_entry()) or time.monotonic() >= deadline:
-                    return None
-                name = next(iter(self.hints))
-                for directory, row in zip(self.directories, self.rows, strict=True):
-                    try:
-                        info = (directory / name).stat()
-                    except FileNotFoundError:
-                        info = None
-                    row.observe(name, info)
-                del self.hints[name]
-            if self.hints:
-                return None
-            if not any(row.overflow for row in self.rows):
-                self.stamp = stamp
-                return self._snapshot()
+            # Never infer a lifecycle transition from a notice. One ID may already have
+            # been written, claimed, and released by the time the reader gets to it.
+            if all(a[:2] == b[:2] for a, b in zip(stamp, self.stamp, strict=True)):
+                return self._apply(stamp, deadline, before_entry)
         if self.scan is None:
             if self.rows is not None and not changed and now < self.audit_at and not self.hints:
                 return self._snapshot()
@@ -2065,11 +2082,18 @@ class GatewayQueueCensus:
                 next(self.scan)
         except StopIteration as end:
             self.scan = None
-            if self._stamp() != self.scan_stamp or self.hints:
+            final = self._stamp()
+            replaced = any(a[:2] != b[:2] for a, b in zip(final, self.scan_stamp, strict=True))
+            if (replaced or not self.audit_at or (final != self.scan_stamp and not self.hints)
+                    or (self.hints and any(row.overflow for row in end.value))):
                 self.audit_at = 0.0
                 return None
             self.rows = end.value
-            self.stamp = stamp
+            self.stamp = final
+            if self.hints:
+                # Reconcile intervening commits before publishing; repeated known mutations
+                # need not restart the same cold scan at entry zero forever.
+                return self._apply(final, deadline, before_entry)
             return self._snapshot()
         except BaseException:
             self.close()

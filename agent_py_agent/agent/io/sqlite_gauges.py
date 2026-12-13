@@ -7,6 +7,7 @@ The gateway serializes projection updates with its existing health view lock.
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+from itertools import islice
 
 from ..common.keyed_heap import KeyedHeap
 
@@ -177,7 +178,7 @@ class PoolGauges:
         pools = {}
         for name in self.engine_rank.top(limit):
             group = self.external[name]
-            pools[name] = dict(group, engines=list(group["engines"].values()))
+            pools[name] = dict(group, engines=list(islice(group["engines"].values(), limit)))
         return dict(total=totals, by_db=top), pools
 
     def wal_batch(self, limit):
@@ -187,7 +188,9 @@ class PoolGauges:
             first = next(iter(self.wal_audit))
             self.wal_audit.move_to_end(first)
             batch[first] = None
-        while self.wal_dirty and len(batch) < limit:
+        # New or changed DBs take precedence over unchanged pages. The audit slot
+        # above advances even on a sustained write burst.
+        while self.wal_dirty and len(batch) < max(128, limit):
             path, _ = self.wal_dirty.popitem(last=False)
             batch[path] = None
         return batch

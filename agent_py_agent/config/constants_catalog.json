@@ -11937,7 +11937,7 @@
       "value": 1.0,
       "unit": "秒",
       "category": "其它",
-      "description": "墙钟与单调时钟的偏移跨过此不变量边界时，重算全部活跃闹钟。"
+      "description": "墙钟与单调时钟的偏移跨过此不变量边界时，只校准下一次单调唤醒，墙钟排序不变。"
     },
     {
       "name": "BUDGET_CAP_SECONDS",
