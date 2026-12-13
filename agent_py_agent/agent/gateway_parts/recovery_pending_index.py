@@ -607,18 +607,34 @@ class RecoveryPendingIndex:
             yield db
 
     @contextmanager
+    def _read_snapshot(self, reader):
+        # 先让原只读边界依据本次借用的进度回调区分预算中断和普通 SQL 异常。
+        # 不能仅凭 SQLITE_INTERRUPT 或当前时钟推断截止，更不能提前丢掉回调证据。
+        query_error = None
+        try:
+            with reader as db:
+                try:
+                    db.execute("BEGIN")
+                    version = db.execute("PRAGMA user_version").fetchone()[0]
+                    yield db, version
+                except sqlite3.Error as error:
+                    query_error = error
+                    raise
+        except sqlite3.Error as exc:
+            # 只转换读门原样交回的查询异常；准入、收尾或读门另报的异常仍按原类型上抛。
+            if exc is not query_error or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK:
+                raise
+            raise projection_read_failure(exc, self.path, "started") from exc
+        finally:
+            query_error = None
+
+    @contextmanager
     def _read_connection(self):
-        with readonly_sqlite_connection(self.path, blocking=False, deadline=self.deadline, stable_wal_snapshot=True) as db:
-            try:
-                db.execute("BEGIN")
-                version = db.execute("PRAGMA user_version").fetchone()[0]
-                if version != 1:
-                    raise _recovery_read_failure("schema_unavailable", f"user_version={version}, expected=1")
-                yield db
-            except sqlite3.Error as exc:
-                if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK:
-                    raise  # 交由通用只读边界保留扩展码与写端恢复指引。
-                raise projection_read_failure(exc, self.path, "started") from exc
+        reader = readonly_sqlite_connection(self.path, blocking=False, deadline=self.deadline, stable_wal_snapshot=True)
+        with self._read_snapshot(reader) as (db, version):
+            if version != 1:
+                raise _recovery_read_failure("schema_unavailable", f"user_version={version}, expected=1")
+            yield db
 
     # LLM: 单个元数据值是游标提示，不是执行或结算裁决。
     # 函数用途: 在已持投影事务时读取持久位置。
@@ -735,18 +751,12 @@ class RecoveryPendingIndex:
             return database_identity, position, sequence, progress, after, rows
 
         try:
-            with private_projection_connection(
+            reader = private_projection_connection(
                 self.path, blocking=self.blocking, deadline=self.deadline, read_only=True,
-            ) as db:
-                try:
-                    db.execute("BEGIN")
-                    version = db.execute("PRAGMA user_version").fetchone()[0]
-                    if version == 1 and projection_uses_wal(db):
-                        return read_from(db)
-                except sqlite3.Error as exc:
-                    if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_READONLY_ROLLBACK:
-                        raise
-                    raise projection_read_failure(exc, self.path, "started") from exc
+            )
+            with self._read_snapshot(reader) as (db, version):
+                if version == 1 and projection_uses_wal(db):
+                    return read_from(db)
         except ProjectionReadUnavailableError as exc:
             if exc.reason not in {"projection_file_missing", "projection_permission_repair_required", "sqlite_hot_journal"}:
                 if exc.retryable and not self.blocking:

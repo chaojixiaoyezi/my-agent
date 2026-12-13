@@ -11,7 +11,12 @@ from ..common.json_io import (
     write_private_json_file_atomic,
     write_private_text_file_atomic,
 )
-from ..common.nofollow_fs import ensure_private_dir, open_readonly_file_beneath
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    ensure_private_dir,
+    open_readonly_file_beneath,
+    open_verified_nofollow_directory,
+)
 
 _default_append_private_jsonl_records = append_private_jsonl_records
 
@@ -22,6 +27,7 @@ _default_append_private_jsonl_records = append_private_jsonl_records
 它不决定什么时候压缩、不调用模型，也不读取配置；以后接入真实流程时，外层负责判断时机，这里负责可靠落盘。
 """
 
+import errno
 import json
 import math
 import os
@@ -35,6 +41,12 @@ from ._storage_dates import (
     _date_key,
 )
 from .models import CompressionSnapshot, RawMemoryEvent
+
+# 能力在导入时固定；没有安全的目录描述符或 fchmod 时不降级成路径写。
+_ARCHIVE_FD_ACCESS = (
+    os.open in os.supports_dir_fd and os.scandir in os.supports_fd and os.stat in os.supports_dir_fd
+    and hasattr(os, "fchmod") and all(getattr(os, flag, 0) for flag in ("O_NOFOLLOW", "O_DIRECTORY", "O_CLOEXEC"))
+)
 
 
 class MemoryArchiveError(RuntimeError):
@@ -217,6 +229,24 @@ def _normalized_json(payload: dict[str, Any]) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def _archive_under_configured_home(root: Path) -> Path:
+    """只规范化明确配置的 Home；其下 owner 和归档各段仍交给原 no-follow 读口。"""
+    if ".." in root.parts:
+        raise NoFollowPathError("archive path contains a parent reference")
+    configured = os.environ.get("MY_AGENT_HOME")
+    if not configured:
+        return root
+    home = Path(configured)
+    if not home.is_absolute() or not root.parent.is_relative_to(home):
+        return root
+    # 不能直接 resolve 归档父目录：那会把受管目录本身也当成受信锚点。
+    before = home.stat()
+    canonical = home.resolve(strict=True)
+    if not stat.S_ISDIR(before.st_mode) or not os.path.samestat(before, canonical.stat(follow_symlinks=False)):
+        raise NoFollowPathError("configured home identity unavailable")
+    return canonical / root.relative_to(home)
+
+
 # LLM: None保原统计/递归，原callback逐chmod取得短门，遍历门外；不跟随链接、不把撤权计作权限失败。
 #   只收紧不放松：宽于 0700/0600（group/other 任一位）才 chmod；符号链接既不收紧也不进入目标；
 #   chmod 失败按稳定原因码计数并继续，绝不抛给调用方。返回结构化事实：收紧数（文件/目录分开）、
@@ -232,14 +262,38 @@ def tighten_memory_archive_permissions(archive: str | Path, *, commit_transition
         "failure_codes": {},
         "symlink_skipped_count": 0,
     }
-    if root.is_symlink() or not root.is_dir():
+    identity = _archive_identity(root)
+    if identity is None:
+        return result
+    try:
+        root = _archive_under_configured_home(root)
+    except OSError as error:
+        _record_archive_io_error(result, error)
         return result
     marker = root.parent / f".{root.name}.permissions-verified.json"
-    identity = _archive_identity(root)
-    if identity is not None and _permission_marker_valid(marker, identity, now=time.time()):
+    if _permission_marker_valid(marker, identity, now=time.time()):
         return result
-    _tighten_tree(root, result, commit_transition=commit_transition)
-    if identity is not None and result["failed_count"] == 0:
+    if not _ARCHIVE_FD_ACCESS:
+        _record_tighten_failure(result, "os_error")
+        return result
+    try:
+        descriptor = open_verified_nofollow_directory(root)
+    except OSError as error:
+        _record_archive_io_error(result, error)
+        return result
+    try:
+        try:
+            opened = os.fstat(descriptor)
+        except OSError as error:
+            _record_archive_io_error(result, error)
+            return result
+        if (opened.st_dev, opened.st_ino) != (identity["dev"], identity["ino"]):
+            _record_tighten_failure(result, "os_error")
+            return result
+        _tighten_tree(descriptor, result, commit_transition=commit_transition)
+    finally:
+        os.close(descriptor)
+    if result["failed_count"] == 0 and _archive_identity(root) == identity:
         write = partial(_write_permission_marker, marker, identity)
         if commit_transition is None:
             write()
@@ -250,7 +304,9 @@ def tighten_memory_archive_permissions(archive: str | Path, *, commit_transition
 
 def _archive_identity(root: Path) -> dict[str, int] | None:
     try:
-        info = root.stat()
+        info = root.stat(follow_symlinks=False)
+        if not stat.S_ISDIR(info.st_mode):
+            return None
         return {"dev": info.st_dev, "ino": info.st_ino}
     except OSError:
         return None
@@ -289,80 +345,94 @@ def _write_permission_marker(marker: Path, identity: dict[str, int]) -> None:
         pass
 
 
-# LLM: 原callback只包单entry写，目录扫描不持T；None原调用，不捕获实际未结。
-#   先收紧当前目录，再逐项处理子项；scandir 的 follow_symlinks=False 保证不进入符号链接目录、
-#   也不 chmod 链接目标。计数与失败码都写进同一个 result，调用方不需要第二份账。
-# 函数用途: 递归收紧一个目录树的权限（副作用：chmod 目录与文件、累加 result 计数）。
+def _record_archive_io_error(result: dict[str, Any], error: OSError) -> None:
+    _record_tighten_failure(result, "permission_denied" if isinstance(error, PermissionError) else "os_error")
+
+
+def _open_archive_entry(
+    parent_fd: int, entry: os.DirEntry[str], result: dict[str, Any],
+) -> tuple[int, bool] | None:
+    """只打开本级普通子项；扫描信息只用于过滤和比对，绝不据此用完整路径写权限。"""
+    try:
+        observed = entry.stat(follow_symlinks=False)
+        if stat.S_ISLNK(observed.st_mode):
+            result["symlink_skipped_count"] += 1
+            return None
+        directory = stat.S_ISDIR(observed.st_mode)
+        if not directory and (not stat.S_ISREG(observed.st_mode) or not observed.st_mode & 0o077):
+            return None
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | (os.O_DIRECTORY if directory else os.O_NONBLOCK)
+        child = os.open(entry.name, flags, dir_fd=parent_fd)
+        try:
+            opened = os.fstat(child)
+            if not os.path.samestat(observed, opened) or stat.S_IFMT(observed.st_mode) != stat.S_IFMT(opened.st_mode):
+                raise OSError("archive entry changed during open")
+        except BaseException:
+            os.close(child)
+            raise
+        return child, directory
+    except OSError as error:
+        # O_DIRECTORY 与 O_NOFOLLOW 同用时，部分平台拒绝链接返回 ENOTDIR 而不是 ELOOP。
+        link = error.errno == errno.ELOOP
+        if error.errno == errno.ENOTDIR:
+            try:
+                link = stat.S_ISLNK(os.stat(entry.name, dir_fd=parent_fd, follow_symlinks=False).st_mode)
+            except OSError:
+                pass
+        if link:
+            result["symlink_skipped_count"] += 1
+        else:
+            _record_archive_io_error(result, error)
+        return None
+
+
 def _tighten_tree(
-    directory: Path,
+    descriptor: int,
     result: dict[str, Any],
     *,
     commit_transition=None,
-    dir_entry: os.DirEntry[str] | None = None,
+    is_directory: bool = True,
 ) -> None:
-    operation = partial(_tighten_entry, directory, result, is_directory=True, dir_entry=dir_entry)
+    """原短写门只包单项收紧；扫描与下降共用已核实的目录 FD。回调中断不能当作扫描失败。"""
+    operation = partial(_tighten_entry, descriptor, result, is_directory=is_directory)
     if commit_transition is None:
         operation()
     else:
         commit_transition(operation)
+    if not is_directory:
+        return
     try:
-        entries = os.scandir(directory)
-    except OSError:
+        entries = os.scandir(descriptor)
+    except OSError as error:
+        _record_archive_io_error(result, error)
         return
     with entries as iterator:
-        for entry in iterator:
-            if entry.is_symlink():
-                result["symlink_skipped_count"] += 1
+        while True:
+            try:
+                entry = next(iterator)
+            except StopIteration:
+                return
+            except OSError as error:
+                _record_archive_io_error(result, error)
+                return
+            opened = _open_archive_entry(descriptor, entry, result)
+            if opened is None:
                 continue
-            if entry.is_dir(follow_symlinks=False):
-                _tighten_tree(
-                    Path(entry.path),
-                    result,
-                    commit_transition=commit_transition,
-                    dir_entry=entry,
-                )
-                continue
-            if entry.is_file(follow_symlinks=False):
-                operation = partial(
-                    _tighten_entry,
-                    Path(entry.path),
-                    result,
-                    is_directory=False,
-                    dir_entry=entry,
-                )
-                if commit_transition is None:
-                    operation()
-                else:
-                    commit_transition(operation)
+            child, directory = opened
+            try:
+                _tighten_tree(child, result, commit_transition=commit_transition, is_directory=directory)
+            finally:
+                os.close(child)
 
 
-# LLM: 目标权限目录 0700、文件 0600；已经不比目标宽就不动（不放松更严的既有权限）。成功才计入
-#   tightened_*；PermissionError 与其它 OSError 分开记原因码，单点失败不影响后续条目。
-# 函数用途: 按目标权限收紧单个路径，成功或失败都记进 result。
-def _tighten_entry(
-    path: Path,
-    result: dict[str, Any],
-    *,
-    is_directory: bool,
-    dir_entry: os.DirEntry[str] | None = None,
-) -> None:
+def _tighten_entry(descriptor: int, result: dict[str, Any], *, is_directory: bool) -> None:
+    """在原写门内重看已打开对象的权限；仅通过同一描述符收紧，不重新解析名字。"""
     try:
-        info = (
-            dir_entry.stat(follow_symlinks=False)
-            if dir_entry is not None
-            else path.stat(follow_symlinks=False)
-        )
-        if stat.S_ISLNK(info.st_mode):
-            result["symlink_skipped_count"] += 1
+        if not os.fstat(descriptor).st_mode & 0o077:
             return
-        if stat.S_IMODE(info.st_mode) & 0o077 == 0:
-            return
-        os.chmod(path, 0o700 if is_directory else 0o600)
-    except PermissionError:
-        _record_tighten_failure(result, "permission_denied")
-        return
-    except OSError:
-        _record_tighten_failure(result, "os_error")
+        os.fchmod(descriptor, 0o700 if is_directory else 0o600)
+    except OSError as error:
+        _record_archive_io_error(result, error)
         return
     result["tightened_count"] += 1
     result["tightened_directories" if is_directory else "tightened_files"] += 1

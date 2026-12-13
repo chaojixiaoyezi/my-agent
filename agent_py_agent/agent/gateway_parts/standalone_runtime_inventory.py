@@ -9,6 +9,7 @@ import sqlite3
 import time
 
 from ..common.nofollow_fs import open_readonly_file_beneath
+from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..runtime_db.operations import (
     AGENT_RUN_TERMINAL_STATUSES,
     ATTEMPT_STATUS_PENDING,
@@ -117,8 +118,10 @@ def runtime_responsibility_snapshot(owner, *, prepare_read_facilities=False):
                     check_inventory_deadline()
                     _validate_runtime_rows(rows, owner.owner_id)
                 _same_database(owner.home_dir, path.name, origin)
-        except (sqlite3.Error, TimeoutError):
-            check_inventory_deadline()
+        except (sqlite3.Error, TimeoutError, ProjectionReadUnavailableError) as exc:
+            # 读租期超时须由停机预算再次确认；其他投影拒绝不能借逾期改成可交接。
+            if not isinstance(exc, ProjectionReadUnavailableError) or exc.reason == "projection_read_deadline":
+                check_inventory_deadline()
             raise
         _same_database(owner.home_dir, path.name, origin)
         latest = _sqlite_facilities(owner.home_dir, path.name, descriptor, False)

@@ -885,15 +885,20 @@ class _ReadyDeadline:
     def deferral(self, error: Exception) -> ReadyReconcileDeferral | None:
         if isinstance(error, _ReadyDeadlineExpired):
             return ReadyReconcileDeferral(self.phase, "deadline")
+        read_interrupted = False
         while isinstance(error, (ProjectionReadUnavailableError, BlockingIOError)) and isinstance(
                 error.__cause__, Exception):
+            # 读门的进度回调独立于写事务 sql()；拆开异常链前保留其明确的截止证据。
+            if (isinstance(error, ProjectionReadUnavailableError) and error.retryable
+                    and error.reason == "projection_read_deadline" and error.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT):
+                read_interrupted = True
             error = error.__cause__
         if isinstance(error, sqlite3.Error):
             details = sqlite_error_details(error)
             raw_code = details.get("sqlite_errorcode")
             code = raw_code if type(raw_code) is int else None
             category = details.get("category")
-            if self.interrupted and code == sqlite3.SQLITE_INTERRUPT and category != "structural":
+            if (self.interrupted or read_interrupted) and code == sqlite3.SQLITE_INTERRUPT and category != "structural":
                 return ReadyReconcileDeferral(self.phase, "deadline", code)
             if code == sqlite3.SQLITE_READONLY_ROLLBACK and category != "structural":
                 return ReadyReconcileDeferral(self.phase, "contention", code)
