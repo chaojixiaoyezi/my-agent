@@ -6,15 +6,20 @@ import hashlib
 import logging
 import os
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 from ..common.host_path_safety import is_real_directory_within
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS
 from ..settings.defaults import config_value_or_default
 from .directory_paging import directory_page
+from .storage_lane_proof import StorageLaneProofs
 from .storage_lanes import StorageLaneBudget
 
 _LOGGER = logging.getLogger(__name__)
+# 每轮至多四个普通冷候选。活动、已到期的备份和未完的续作各有独立机会。
+_STORAGE_UPGRADE_COLD_COUNT = 4
+
 
 def _local_upgrade_candidate(owner, db):
     from ..local_storage.candidate_paths import local_store_database_candidate_exists
@@ -44,8 +49,83 @@ class AutomaticStorageUpgrade:
         # 只保留当前 owner、库和备份页，走到本 owner 的最后一个候选才交给下一 owner。
         self._store_progress = {}
         self._pass_finished = False
+        self._proofs = StorageLaneProofs("upgrade")
+        self._retry = OrderedDict()
+        self._steady = False
+        self._candidates = None
+
+    def _policy(self, owner):
+        from ..local_storage.maintenance import LOCAL_STORE_VACUUM_FREE_PERCENT
+        from ..local_storage.shadow_rebuild import SHADOW_REBUILD_BACKUP_RETENTION_DAYS
+        from ..runtime_db.operation_index_contract import TOOL_OPERATION_CREATED_INDEX_SQL
+        from ..runtime_db.schema import RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION
+
+        config = self.agent.config
+        store = getattr(self.agent, "local_store", None) if owner == self.base_home else None
+        return (RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION, TOOL_OPERATION_CREATED_INDEX_SQL,
+                SHADOW_REBUILD_BACKUP_RETENTION_DAYS, LOCAL_STORE_VACUUM_FREE_PERCENT,
+                getattr(config, "runtime_db_operation_index_budget_ms", 0),
+                getattr(config, "local_store_shadow_rebuild_budget_seconds", 0),
+                (str(store.db_path), str(store.files_dir)) if store is not None else None)
 
     def _next_owner(self):
+        if self._steady:
+            if self._candidates is None:
+                self._candidates = self._steady_owners()
+            owner = next(self._candidates, None)
+            if owner is None:
+                self._candidates = None
+            return owner
+        owner = self._discover()
+        if self._pass_finished or (owner is None and self._owner_cursor is None):
+            self._steady = True
+        return owner
+
+    def _steady_owners(self):
+        from .owner_resolver import owner_identity_from_owner_id, resolve_owner_home_location
+
+        selected = {}
+        take = getattr(getattr(self.agent, "_active_owner_registry", None), "take_upgrade_activity", None)
+        for _ in range(_STORAGE_UPGRADE_COLD_COUNT):
+            if take is None or (identity := take()) is None:
+                break
+            try:
+                home = resolve_owner_home_location(self.owners_dir.parent, identity).owner_home_dir
+                if owner_identity_from_owner_id(home.relative_to(self.owners_dir).as_posix()) == identity:
+                    selected[home] = None
+            except (OSError, RuntimeError, ValueError):
+                continue
+        for _ in range(_STORAGE_UPGRADE_COLD_COUNT):
+            owner = self._proofs.take_due()
+            if owner is None:
+                break
+            selected[owner] = None
+        # 仍用原发现器；小批复核来源代次，不再按 owner 总数构建一轮。
+        for _ in range(_STORAGE_UPGRADE_COLD_COUNT):
+            owner = self._discover()
+            if owner is None:
+                break
+            selected[owner] = None
+            if self._pass_finished:
+                self._pass_finished = False
+                break
+        for owner in selected:
+            self._retry.pop(owner, None)
+            yield owner
+        # 只续本轮开始前的积压；本轮又延期的条目不得立即进入忙循环。
+        now = time.monotonic()
+        while self._retry and next(iter(self._retry.values())) <= now:
+            owner = self._retry.popitem(last=False)[0]
+            if owner not in selected:
+                yield owner
+
+    def _later(self, owner):
+        self._retry[owner] = time.monotonic() + self.idle_seconds
+        self._retry.move_to_end(owner)
+        if len(self._retry) > self._proofs.max_owners:
+            self._retry.popitem(last=False)
+
+    def _discover(self):
         from ..owner_wake_discovery import discover_owner_home_page
 
         if self._base_pending:
@@ -63,7 +143,7 @@ class AutomaticStorageUpgrade:
         page = discover_owner_home_page(self.owners_dir, limit=1, after_cursor=self._owner_cursor)
         self._owner_cursor = page.next_cursor
         if not page.targets:
-            self._base_pending = self.base_home is not None
+            self._base_pending = page.next_cursor is None and self.base_home is not None
             return None
         if page.next_cursor is None:
             self._base_pending = self.base_home is not None
@@ -93,16 +173,46 @@ class AutomaticStorageUpgrade:
                     if self._current_owner is None:
                         stop_event.wait(self.idle_seconds)
                         continue
+                    owner = self._current_owner
+                    if owner != self.base_home and not is_real_directory_within(self.owners_dir.parent, owner):
+                        self._current_owner = None
+                        if stop_event.wait(min(self.idle_seconds, STORAGE_LANE_SLICE_MS / 1000)):
+                            return
+                        continue
+                    proof = self._proofs.begin(owner, self._policy(owner))
+                    if proof is None:
+                        self._current_owner = None
+                        if not self._steady and stop_event.wait(min(self.idle_seconds, STORAGE_LANE_SLICE_MS / 1000)):
+                            return
+                        continue
+                    from ..local_storage.fts_upgrade import _WORKSPACES
+                    from ..runtime_db.schema import runtime_db_path
+                    from .storage_migration import RETENTION_POLICY_PARTS
+
+                    proof.database(runtime_db_path(owner))
+                    proof.watch(owner.joinpath(*RETENTION_POLICY_PARTS))
+                    proof.watch(owner.joinpath(*_WORKSPACES))
+                    self._store_progress["proof"] = proof
                 if self._advance_owner(self._current_owner, is_idle):
+                    owner = self._current_owner
+                    proof = self._store_progress["proof"]
+                    # 无库的纯空身份不为提示新建目录，否则会破坏共享发现器的无库事实。
+                    durable = self._store_progress.get("has_store") or proof.sources.get("runtime.db") is not None
+                    if not self._proofs.finish(proof, self._policy(owner), durable=durable):
+                        self._later(owner)
                     self._current_owner = None
                     self._store_progress.clear()
                     if not self._pass_finished and stop_event.wait(min(self.idle_seconds, STORAGE_LANE_SLICE_MS / 1000)):
                         return
             except Exception as error:
                 _LOGGER.warning("STORAGE_AUTO_UPGRADE_DEFERRED error_type=%s", type(error).__name__)
+                if "proof" in self._store_progress:
+                    self._store_progress["proof"].valid = False
                 if "selected" in self._store_progress:
                     self._finish_store()
                 else:
+                    if self._current_owner is not None:
+                        self._later(self._current_owner)
                     self._current_owner = None
                     self._store_progress.clear()
                 stop_event.wait(self.idle_seconds)
@@ -121,17 +231,21 @@ class AutomaticStorageUpgrade:
 
         config = self.agent.config
         progress = self._store_progress
+        proof = progress.get("proof")
         if not is_idle():
             return False
         if not progress.get("runtime_index_checked"):
             budget = getattr(config, "runtime_db_operation_index_budget_ms", 0)
             if budget > 0:
-                scan = IdleStorageScan(runtime_db_path(owner), "runtime_index", budget)
+                version = proof.version if proof else None
+                scan = IdleStorageScan(runtime_db_path(owner), "runtime_index", budget, version)
                 if not scan.unchanged(time.time()):
                     result = advance_owner_operation_created_index(owner, config, is_idle=is_idle)
                     self._report(owner, "runtime_index", result)
                     if result.get("status") == "already_present":
                         scan.remember()
+                    elif proof and result.get("status") not in {"installed", "missing"}:
+                        proof.valid = False
             progress["runtime_index_checked"] = True
         if not is_idle():
             return False
@@ -140,23 +254,31 @@ class AutomaticStorageUpgrade:
             if selected is None:
                 return bool(progress.get("store_scan_finished"))
             progress["selected"] = selected
+            progress["has_store"] = True
+            if proof:
+                proof.database(selected[0])
+                proof.watch(_journal(selected[0]))
         if not is_idle():
             return False
         db, files = progress["selected"]
         if not is_real_directory_within(owner, db.parent):
+            if proof:
+                proof.valid = False
             self._report(owner, "local_shadow", {"status": "deferred", "reason": "local_store_path_unverified"})
             return self._finish_store()
 
         if "backup_cursor" not in progress:
             fence = SHADOW_REBUILD_AUTO_SWITCH_WINDOW_SECONDS
             if os.path.lexists(_journal(db)):
+                if proof:
+                    proof.valid = False  # 恢复完成也要以新代次重新检查。
                 recovery = recover_interrupted_shadow_rebuild(db, deadline=time.monotonic() + fence)
                 self._report(owner, "local_recovery", recovery)
                 if recovery.get("outcome") == "recovery_pending":
                     return self._finish_store()
             budget = getattr(config, "local_store_shadow_rebuild_budget_seconds", 0)
             # 只跳过未变化的库判定；切换恢复与有时间条件的备份到期照常检查。
-            scan = IdleStorageScan(db, "local_shadow", files, budget)
+            scan = IdleStorageScan(db, "local_shadow", files, budget, proof.version if proof else None)
             if budget > 0 and not scan.unchanged(time.time()):
                 if not is_idle():
                     return False
@@ -179,6 +301,8 @@ class AutomaticStorageUpgrade:
                     "shadow_background_below_free_page_ratio",
                 }:
                     scan.remember()
+                elif proof:
+                    proof.valid = False
             progress["backup_cursor"] = {}
 
         if not is_idle():
@@ -193,6 +317,7 @@ class AutomaticStorageUpgrade:
         progress = self._store_progress
         progress.pop("selected")
         progress.pop("backup_cursor", None)
+        progress.pop("backup_basis", None)
         return bool(progress.get("store_scan_finished"))
 
     def _advance_backup_expiration(self, owner, db, cursor, is_idle):
@@ -206,7 +331,10 @@ class AutomaticStorageUpgrade:
         def may_delete():
             return is_idle() and local_events_deletion_veto(*_load_policy(policy_path)) is None
 
+        proof = self._store_progress.get("proof")
         if not may_delete():
+            if proof:
+                proof.valid = False
             return None
         try:
             result = prune_expired_shadow_backups(
@@ -214,9 +342,26 @@ class AutomaticStorageUpgrade:
                 budget=_local_page_budget(),
             )
         except BlockingIOError:
+            if proof:
+                proof.valid = False
             return None
+        if proof:
+            if result.get("reason") or result.get("deferred"):
+                proof.valid = False
+            proof.expires(result.get("next_expiry"))
+            stamp = result.get("directory_stamp")
+            if stamp is not None and not result["removed"]:
+                basis = self._store_progress.setdefault("backup_basis", stamp)
+                if result["complete"]:
+                    proof.watch(db.parent)
+                    if basis != proof.sources.get(db.parent.relative_to(owner).as_posix()):
+                        proof.valid = False
         if result["removed"]:
             self._report(owner, "local_backup_expiration", {"status": "removed", **result})
+            if proof and proof.valid:
+                # 删除会移动目录偏移。以新目录代次再收尾，不能给变化前的目录签收。
+                self._store_progress.pop("backup_basis", None)
+                return {}
         return result["cursor"] if not result["complete"] else None
 
     def _next_store(self, owner, is_idle):
@@ -235,11 +380,20 @@ class AutomaticStorageUpgrade:
                 self._report(owner, "local_shadow", {"status": "deferred", "reason": "configured_store_outside_owner"})
         budget = _local_page_budget()
         discovered = progress.setdefault("discovery", {})
+
+        def inspect(root, db):
+            from ..local_storage.shadow_rebuild import _journal
+
+            if proof := progress.get("proof"):
+                proof.watch(db)
+                proof.watch(_journal(db))
+            return _local_upgrade_candidate(root, db)
+
         for scanned in range(STORAGE_LANE_SLICE_ENTRIES):
             if not is_idle() or budget.exhausted(scanned):
                 return None
             db, complete = next_owner_local_store_database(
-                owner, discovered, directory_page=directory_page, inspect_candidate=_local_upgrade_candidate,
+                owner, discovered, directory_page=directory_page, inspect_candidate=inspect,
             )
             if complete:
                 progress["store_scan_finished"] = True

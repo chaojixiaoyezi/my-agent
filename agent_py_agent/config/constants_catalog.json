@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2051,
+  "count": 2055,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14572,6 +14572,14 @@
       "description": "scrypt 块大小 r=8（无物理单位）：与 N、p 搭配的标准推荐值。"
     },
     {
+      "name": "_STORAGE_UPGRADE_COLD_COUNT",
+      "file": "agent_py_agent/agent/user_space/automatic_storage_upgrade.py",
+      "value": 4,
+      "unit": "个",
+      "category": "其它",
+      "description": "每轮至多四个普通冷候选。活动、已到期的备份和未完的续作各有独立机会。"
+    },
+    {
       "name": "MAIN_CONTEXT_BUNDLE_PROMPT_MAX_CHARS",
       "file": "agent_py_agent/agent/user_space/context_bundle_contracts.py",
       "value": 1600,
@@ -15066,6 +15074,30 @@
       "unit": "个",
       "category": "其它",
       "description": "主体投影映射的哈希分片数。"
+    },
+    {
+      "name": "_STORAGE_LANE_AUDIT_SECONDS",
+      "file": "agent_py_agent/agent/user_space/storage_lane_proof.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": "完结时间不随命中续期。外部改写即使没有活动提示且元数据碰撞，也由每日限页复核接手。"
+    },
+    {
+      "name": "_STORAGE_PROOF_MAX_BYTES",
+      "file": "agent_py_agent/agent/user_space/storage_lane_proof.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "单份车道完结提示的编码字节上限，越界即按未证处理。"
+    },
+    {
+      "name": "_STORAGE_PROOF_MAX_SOURCES",
+      "file": "agent_py_agent/agent/user_space/storage_lane_proof.py",
+      "value": 384,
+      "unit": "个来源",
+      "category": "上限预算",
+      "description": "单个 owner 一条车道最多跟踪的库文件、侧车、旧件和发现目录数。"
     },
     {
       "name": "OWNER_RETENTION_OVERRIDE_MAX_DAYS",

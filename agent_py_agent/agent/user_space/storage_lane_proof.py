@@ -1,0 +1,243 @@
+"""可丢的车道完结证明。只省略无变化的复查，不能替代域游标、恢复日志或删除授权。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import stat
+import time
+from collections import OrderedDict
+from pathlib import Path
+
+from ..common.keyed_heap import KeyedHeap
+from ..common.nofollow_fs import read_bytes_beneath, write_bytes_atomic_beneath
+from ..local_storage.cold_segment_engine import file_stamp
+
+# 完结时间不随命中续期。外部改写即使没有活动提示且元数据碰撞，也由每日限页复核接手。
+_STORAGE_LANE_AUDIT_SECONDS = 86400
+# 单份车道完结提示的编码字节上限，越界即按未证处理。
+_STORAGE_PROOF_MAX_BYTES = 64 * 1024
+# 单个 owner 一条车道最多跟踪的库文件、侧车、旧件和发现目录数。
+_STORAGE_PROOF_MAX_SOURCES = 384
+_VERSION = "storage-lane-idle.v1"
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def _stamp(root, relative, parents):
+    # 票据会跨进程读取；目录名来自上次观察，不把它当成任意路径的读取许可。
+    parts = relative.split("/")
+    if len(parts) > 16 or any(p in ("", ".", "..") or "\\" in p or "\0" in p for p in parts):
+        raise ValueError("invalid storage source")
+    path = root
+    try:
+        for part in parts[:-1]:
+            path = path / part
+            if path not in parents:
+                if not stat.S_ISDIR(path.lstat().st_mode):
+                    raise ValueError("unverified storage directory")
+                parents.add(path)
+        info = (path / parts[-1]).lstat()
+    except FileNotFoundError:
+        return None
+    if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+        raise ValueError("unverified storage source")
+    return list(file_stamp(info))
+
+
+def _owner_identity(owner):
+    info = owner.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("unverified storage owner")
+    return [info.st_dev, info.st_ino]
+
+
+class StorageObservation:
+    """先观察、后推进、发表前复核。每个库单独记主文件、侧车及发现目录的代次。"""
+
+    def __init__(self, owner, version):
+        self.owner = owner
+        self.version = version
+        self.sources = {}
+        self._parents = set()
+        self.due = None
+        self.valid = True
+        try:
+            self.identity = _owner_identity(owner)
+        except (OSError, ValueError):
+            self.valid = False
+
+    def watch(self, path):
+        if not self.valid:
+            return
+        try:
+            name = path.relative_to(self.owner).as_posix()
+            if name not in self.sources:
+                if len(self.sources) >= _STORAGE_PROOF_MAX_SOURCES:
+                    self.valid = False
+                    return
+                self.sources[name] = _stamp(self.owner, name, self._parents)
+        except (OSError, ValueError):
+            self.valid = False
+
+    def database(self, path):
+        for suffix in ("", "-wal", "-journal"):
+            self.watch(path.with_name(path.name + suffix))
+
+    def expires(self, deadline):
+        if deadline is not None:
+            if type(deadline) not in (int, float) or not math.isfinite(deadline):
+                self.valid = False
+            elif self.due is None or deadline < self.due:
+                self.due = deadline
+
+
+class StorageLaneProofs:
+    """一条车道只由原线程使用。最近票据与定时提醒各有界，淘汰后由原有磁盘页接管。"""
+
+    max_owners = 16384
+    max_cached_sources = 65536
+
+    def __init__(self, lane):
+        self.parts = ("data", "storage-migration", f"{lane}-idle.json")
+        self._recent = OrderedDict()
+        self._count = 0
+        self._deadlines = KeyedHeap()
+
+    def take_due(self):
+        now = time.time()
+        if self._deadlines and self._deadlines.first()[0] <= now:
+            owner = self._deadlines.first()[1]
+            self._deadlines.discard(owner)
+            return owner
+        return None
+
+    def _forget(self, owner):
+        old = self._recent.pop(owner, None)
+        if old is not None:
+            self._count -= len(old["sources"])
+
+    def _keep(self, owner, record):
+        self._forget(owner)
+        self._recent[owner] = record
+        self._count += len(record["sources"])
+        while self._count > self.max_cached_sources or len(self._recent) > self.max_owners:
+            self._forget(next(iter(self._recent)))
+        self._deadlines.discard(owner)
+        if record["due"] is not None and len(self._deadlines) < self.max_owners:
+            self._deadlines.put(owner, record["due"])
+
+    def _read(self, owner):
+        if _stamp(owner, "/".join(self.parts), set()) is None:
+            return None
+        data = read_bytes_beneath(owner, self.parts, max_bytes=_STORAGE_PROOF_MAX_BYTES)
+        if not data:
+            return None
+        payload = json.loads(data)
+        record = payload["record"]
+        if (not isinstance(record, dict) or payload["sha256"] != _digest(record)
+                or record["schema"] != _VERSION or record["lane"] != self.parts[-1]):
+            return None
+        return record
+
+    @staticmethod
+    def _matches(owner, record, version, now):
+        completed = record["completed"]
+        due = record["due"]
+        sources = record["sources"]
+        if not (type(completed) in (int, float) and completed <= now < completed + _STORAGE_LANE_AUDIT_SECONDS
+                and (due is None or type(due) in (int, float) and now < due)
+                and isinstance(sources, dict) and 0 < len(sources) <= _STORAGE_PROOF_MAX_SOURCES
+                and record["version"] == version and record["identity"] == _owner_identity(owner)):
+            return False
+        parents = set()
+        return all(stamp == _stamp(owner, name, parents) for name, stamp in sources.items())
+
+    def begin(self, owner, policy):
+        """只从原有的分页、活动、重试和到期入口调用，不逐拍遍历缓存或读票。"""
+        now = time.time()
+        version = _digest(policy)
+        try:
+            record = self._recent.get(owner)
+            if record is None:
+                record = self._read(owner)
+            if record and self._matches(owner, record, version, now):
+                self._keep(owner, record)
+                return None
+        except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+            pass  # 损坏、读不到或无法核对，必须按原流程推进。
+        self._forget(owner)
+        self._deadlines.discard(owner)
+        return StorageObservation(owner, version)
+
+    def finish(self, observation, policy, *, durable=True):
+        now = time.time()
+        if not observation.valid or policy is None:
+            return False
+        owner = observation.owner
+        record = {"schema": _VERSION, "lane": self.parts[-1], "identity": observation.identity,
+                  "version": observation.version, "completed": now, "due": observation.due,
+                  "sources": observation.sources}
+        try:
+            if not self._matches(owner, record, _digest(policy), now):
+                return False
+            if durable:
+                raw = json.dumps({"record": record, "sha256": _digest(record)}, separators=(",", ":")).encode()
+                if len(raw) > _STORAGE_PROOF_MAX_BYTES:
+                    return False
+                write_bytes_atomic_beneath(owner, self.parts, raw)
+        except (OSError, TypeError, ValueError, OverflowError):
+            return False
+        self._keep(owner, record)
+        return True
+
+
+class LegacySweep:
+    """分页合包只能用同一轮从头到尾的有界来源。中途接管或丢失前缀时，不签本轮。"""
+
+    max_sources = _STORAGE_PROOF_MAX_SOURCES
+
+    def __init__(self, owner):
+        self.owner = owner
+        self.cursor = None
+        self.index = None
+        self.sources = {}
+        self.valid = False
+        self.due = None
+
+    def page(self, scan, before, after, due=None):
+        if before is None:
+            self.sources.clear()
+            self.valid = True
+        elif self.cursor != _digest(before):
+            self.valid = False
+        self.cursor = None if after is None else _digest(after)
+        self.index = Path(scan.key[0])
+        self.due = due
+        if not self.valid or scan.overflow:
+            self.valid = False
+            return
+        for name, stamp in scan.stamps.items():
+            # 索引按分页推进持续写游标，不属于散文件；只在完整轮末核对最终索引代次。
+            if name in (scan.key[0], scan.key[0] + "-wal", scan.key[0] + "-journal"):
+                continue
+            if self.sources.setdefault(name, stamp) != stamp or len(self.sources) > _STORAGE_PROOF_MAX_SOURCES:
+                self.valid = False
+                break
+
+    def seal(self, proof):
+        if self.cursor is not None or not self.valid or not self.sources:
+            proof.valid = False
+            return
+        for name, stamp in self.sources.items():
+            path = Path(name)
+            proof.watch(path)
+            expected = list(stamp) if stamp is not None else None
+            if proof.sources.get(path.relative_to(self.owner).as_posix()) != expected:
+                proof.valid = False
+                return
+        proof.database(self.index)
+        proof.expires(self.due)

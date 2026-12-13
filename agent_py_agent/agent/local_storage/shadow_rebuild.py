@@ -40,6 +40,7 @@ from ..settings.defaults import (
     DEFAULT_LOCAL_STORE_SHADOW_REBUILD_OWNER_QUIET_SECONDS,
 )
 from . import schema
+from .cold_segment_engine import file_stamp
 from .maintenance import (
     _FTS_TABLES,
     STEADY_STATE_EVENTS_KEEP_LAST,
@@ -1639,16 +1640,16 @@ def _prune_shadow_backup(backup, current_time, retention_seconds, check):
     try:
         info = backup.lstat()
     except FileNotFoundError:
-        return 0, 0
+        return 0, 0, None
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        return 0, 0
+        return 0, 0, None
     try:
         recorded = _read_backup_retention(backup)
         deadline = info.st_mtime + retention_seconds
         if recorded is not None:
             deadline = max(deadline, recorded)
         if current_time < deadline:
-            return 0, 0
+            return 0, 0, deadline
 
         def check_generation():
             if check is not None:
@@ -1658,8 +1659,8 @@ def _prune_shadow_backup(backup, current_time, retention_seconds, check):
 
         _discard(backup, remove_retention=True, before_unlink=check_generation)
     except (OSError, sqlite3.Error, ValueError):
-        return 0, 1
-    return 1, 0
+        return 0, 1, None
+    return 1, 0, None
 
 
 def _prune_shadow_orphan(meta, check):
@@ -1716,11 +1717,13 @@ def prune_expired_shadow_backups(
     removed = deferred = items = 0
     complete = False
     resume = cursor or {}
+    next_expiry = directory_stamp = None
 
     def receipt(reason=None):
         result = {"removed": removed, "deferred": deferred}
         if budget is not None:
-            result.update(items=items, complete=complete, cursor=resume if not complete else {})
+            result.update(items=items, complete=complete, cursor=resume if not complete else {},
+                          next_expiry=next_expiry, directory_stamp=directory_stamp)
         if reason is not None:
             result["reason"] = reason
         return result
@@ -1739,13 +1742,17 @@ def prune_expired_shadow_backups(
             if _load(db) is not None:
                 complete = True
                 return receipt("rebuild_pending")
+            if budget is not None:
+                directory_stamp = list(file_stamp(db.parent.lstat()))
             for name, position, scanned, finished in _shadow_backup_names(db, resume, budget, available, directory_page):
                 if not available(0):
                     break
                 if name is not None:
                     path = db.with_name(name)
                     if backup_pattern.fullmatch(name):
-                        adjusted, skipped = _prune_shadow_backup(path, current_time, retention_seconds, check)
+                        adjusted, skipped, due = _prune_shadow_backup(path, current_time, retention_seconds, check)
+                        if due is not None and (next_expiry is None or due < next_expiry):
+                            next_expiry = due
                         removed += adjusted
                         deferred += skipped
                     elif retention_pattern.fullmatch(name):

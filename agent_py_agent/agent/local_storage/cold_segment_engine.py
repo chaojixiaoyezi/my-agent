@@ -54,11 +54,13 @@ class IdleStorageScan:
 
     max_paths, max_proofs, max_proof_paths, audit_seconds = 4096, 1024, 64, 3600.0
 
-    def __init__(self, index: Path, *policy):
+    def __init__(self, index: Path, *policy, sweep=None):
         policy = tuple(os.fspath(part) if isinstance(part, os.PathLike) else part for part in policy)
         self.key = (os.fspath(Path(index).absolute()), policy)
         self.stamps: dict[str, tuple | None] = {}
         self.valid = True
+        self.sweep = sweep
+        self.overflow = False
         self.state = vars(_idle_scans)
         self.cache = self.state.setdefault("entries", {})
         self.state.setdefault("paths", 0)
@@ -72,6 +74,9 @@ class IdleStorageScan:
                 if (time.monotonic() < audit and now < due
                         and all(self._stamp(path) == stamp for path, stamp in stamps)):
                     self._store(previous)
+                    if self.sweep is not None:
+                        self.stamps = dict(stamps)
+                        self.sweep.page(self, None, None, due if due != float("inf") else None)
                     return True
             except OSError:
                 pass
@@ -91,11 +96,12 @@ class IdleStorageScan:
 
     def watch(self, path: Path | str, *, parent_tracked=False):
         path = os.fspath(path)
-        if not self.valid or path in self.stamps:
+        if self.overflow or (not self.valid and self.sweep is None) or path in self.stamps:
             return
         try:
             stamp = self._stamp(path)
         except OSError:
+            self.overflow = True
             self.valid = False
             return
         # 不存在的分片由父目录代次覆盖，避免每拍为每个 owner 重查 256 个空目录。
@@ -103,7 +109,9 @@ class IdleStorageScan:
             return
         if len(self.stamps) >= self.max_proof_paths:
             self.valid = False
-            return
+            if self.sweep is None or len(self.stamps) >= self.sweep.max_sources:
+                self.overflow = True
+                return
         self.stamps[path] = stamp
 
     def remember(self, due: float = float("inf")):

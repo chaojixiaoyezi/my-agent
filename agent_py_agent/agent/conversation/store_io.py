@@ -1797,7 +1797,7 @@ def _due_sources(db, cutoff, now, limit):
 def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: int = 128, max_ms: int = 75,
                                           period: str = 'day', max_bytes: int = 50 * 1024 * 1024,
                                           unlink_grace_seconds: float = 7 * 86400, now: float | None = None,
-                                          allow_unlink: bool = True,
+                                          allow_unlink: bool = True, idle_sweep=None,
                                           unlink_guard: Callable[[float], AbstractContextManager[bool]] | None = None) -> dict:
     """有界复制证据，删除须在精确原件的打包时刻通过宿主最新策略。"""
     root, now = Path(compact_root), time.time() if now is None else now
@@ -1822,7 +1822,7 @@ def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: in
         result['errors'][reason] = result['errors'].get(reason, 0) + 1
         result['skipped'] += 1
 
-    scan = IdleStorageScan(root / 'segments' / _INDEX, unlink_grace_seconds, allow_unlink)
+    scan = IdleStorageScan(root / 'segments' / _INDEX, unlink_grace_seconds, allow_unlink, sweep=idle_sweep)
     if scan.unchanged(now):
         return {**result, 'complete': True}
     deadline = _SLICE_END.set(end)
@@ -1892,12 +1892,19 @@ def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: in
                     db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?)', ('scan', saved))
                 result['complete'] = not frames and not queued and (
                     not allow_unlink or not _due_sources(db, now - unlink_grace_seconds, now, 1))
-                if (scan.valid and result['complete'] and not (due or page or result['skipped'])
-                        and not db.execute('SELECT 1 FROM vacuum_due LIMIT 1').fetchone()
-                        and not db.execute('SELECT 1 FROM spill_cleanup LIMIT 1').fetchone()
-                        and not db.execute('SELECT 1 FROM pending WHERE retry>0 LIMIT 1').fetchone()):
-                    first = db.execute('SELECT packed FROM pending WHERE retry=0 ORDER BY packed,path LIMIT 1').fetchone()
-                    scan.remember(first[0] + unlink_grace_seconds if first else math.inf)
+                if (scan.valid or idle_sweep is not None) and not (due or result['skipped']):
+                    if not result['complete']:
+                        if idle_sweep is not None and saved:
+                            idle_sweep.page(scan, (start[0] or None) if start else None, saved)
+                    elif not (db.execute('SELECT 1 FROM vacuum_due LIMIT 1').fetchone()
+                              or db.execute('SELECT 1 FROM spill_cleanup LIMIT 1').fetchone()
+                              or db.execute('SELECT 1 FROM pending WHERE retry>0 LIMIT 1').fetchone()):
+                        first = db.execute('SELECT packed FROM pending WHERE retry=0 ORDER BY packed,path LIMIT 1').fetchone()
+                        due_at = first[0] + unlink_grace_seconds if first and allow_unlink else None
+                        if not page:
+                            scan.remember(due_at if due_at is not None else math.inf)
+                        if idle_sweep is not None:
+                            idle_sweep.page(scan, (start[0] or None) if start else None, None, due_at)
     except _ERRORS as exc:
         skipped(exc)
     finally:
