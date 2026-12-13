@@ -5,11 +5,13 @@ import os
 import sqlite3
 from copy import deepcopy
 from pathlib import Path
+from time import monotonic
 
 from ..common.nofollow_fs import open_directory_beneath
 from ..user_space.directory_paging import directory_page
 from ..user_space.storage_lanes import StorageLaneRequest
 from .store import ConversationStore
+from .usage_sources import UsageSourcePaths
 
 
 def _prepare(request, parts, limit, deadline):
@@ -49,6 +51,13 @@ def maintain_usage_sources_lane(request: StorageLaneRequest) -> dict:
         raise ValueError('invalid_usage_source_maintenance_phase')
     owner = Path(request.home.owner_home_dir)
     workspace_parts = Path(request.home.owner_workspace_dir).relative_to(owner).parts + ('runtime', 'workspaces')
+    visit, state = UsageSourcePaths.visit(owner, owner.joinpath(*workspace_parts),
+                                         continuing=bool(cursor), now=monotonic(), requested_at=request.now)
+    if state == 'settled':
+        return {**result, 'cursor': dict(request.cursor), 'complete': True}
+    if state == 'paced':
+        # 已到安全复核期但别的 owner 刚开工；保留待办，不能把本轮算作已核。
+        return {**result, 'cursor': dict(request.cursor), 'deferred_reason': 'source_recheck_paced'}
     while not budget.exhausted(result['items']):
         phase = cursor.get('phase', 'direct')
         if phase == 'workspaces' and not cursor.get('workspace'):
@@ -60,6 +69,8 @@ def maintain_usage_sources_lane(request: StorageLaneRequest) -> dict:
                 cursor['complete'] = complete
                 if cursor.get('unknown_seen'):
                     result['deferred_reason'] = 'source_coverage_unknown'
+                elif complete and visit is not None:
+                    UsageSourcePaths.finished(visit, monotonic())
                 return result
             cursor['workspace'] = names[0]
             if budget.exhausted(result['items']):
