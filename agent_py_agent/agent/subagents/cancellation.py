@@ -17,6 +17,7 @@ from functools import partial
 from pathlib import Path
 from threading import Lock
 
+from ..common.subprocess_admission import runner_attempt_occupies_slot
 from ..concurrency.interrupt import is_interruptible_registered
 from ..conversation.goal_delegation import transition_delegated_goal
 from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES, RuntimeConflictError
@@ -27,6 +28,7 @@ from ..runtime_db.run_cancellation import (
 )
 from ..runtime_errors import runtime_error_report
 from ..tooling import process_resource_stop as process_resources
+from ..tooling.process_registry import observed_process_identity_gone
 from ..tooling.process_resource_stop import FrozenProcessStop
 from ..tooling.process_scope import ProcessExecutionScope
 from . import cancellation_hosts
@@ -48,7 +50,11 @@ from .models import (
     SubAgentTask,
     TaskStatus,
 )
-from .runner_session_liveness import has_fresh_runner_session, runner_session_of
+from .runner_session_liveness import (
+    has_fresh_runner_session,
+    runner_session_matches_stop,
+    runner_session_of,
+)
 from .task_control import TASK_CONTROL_ATTR
 
 # 停止后的投影：默认仍是原 CANCELLED；显式任务控制只可选择 PAUSED/ABANDONED，且必须带已落盘的精确控制代次。
@@ -771,6 +777,43 @@ def _confirm_orphan_cleanup(manager, request, authority) -> None:
         if manager.runtime_db is None or manager.runtime_db.agent_run_for_run_id(request.task.id) is not None:
             raise RuntimeConflictError("缺权威取消的执行账已变化，需重新核对原 run")
         manager.mutate(request.task.id, confirm, defer_projection=True)
+
+
+def checkpoint_stopped_runner(manager, run_id, attempt, sid, *, now):
+    """核销已撤权的精确 runner 会话；不依据心跳年龄推测物理退出。"""
+
+    task = manager.load(run_id)
+    attrs = task.attributes or {}
+    session = attrs.get("runner_session") or {}
+    receipt = (attrs.get("cancel_subagents") or {}).get("stop_receipt") or {}
+    pid, birth = session.get("worker_pid"), session.get("worker_birth_token")
+    if (session.get("schema_version") != "runner_session_pool.v1" or session.get("run_id") != run_id
+            or session.get("attempt_id") != attempt or sid and session.get("session_id") != sid
+            or not sid and session.get("session_id") not in (receipt.get("runner_session_ids") or ())):
+        return "unknown"
+    if session.get("status") in {"completed", "failed"}:
+        ended = session.get("ended_at")
+        if not (type(ended) in (int, float) and math.isfinite(ended)
+                and ended > 0 and ended >= session.get("started_at", 0)):
+            return "unknown"
+        return "observed" if session.get("exit_evidence") == "worker_identity_gone" else "original"
+    if (task.status != "CANCELLED" or session.get("session_id") not in (receipt.get("runner_session_ids") or ())
+            or receipt.get("pid") and (receipt["pid"], receipt.get("birth_token")) != (pid, birth)
+            or receipt.get("launch_id") and receipt["launch_id"] != session.get("launch_id")
+            or session.get("status") not in {"starting", "running"} or not runner_session_matches_stop(task, session)
+            or runner_attempt_occupies_slot(run_id, attempt)
+            or is_interruptible_registered(f"subagent-runner-attempt:{run_id}:{attempt}")
+            or not observed_process_identity_gone(pid, birth)):
+        return "unknown"
+    repo = manager.runtime_db
+    row = repo.runner_attempt_stop_status(run_id, attempt)
+    if (row is None or row["current_attempt_id"] != attempt or row["status"] != "cancelled"
+            or not _runner_never_started_handler(manager, receipt)):
+        # worker 消失不证明由它启动的外部工具已经退出。
+        return "unknown"
+    observation = {**session, "ended_at": now, "status": "failed", "exit_evidence": "worker_identity_gone"}
+    return ("observed" if manager.persistence.save_runner_session(
+        run_id, observation, now=now, verify_exit_identity=True) else "unknown")
 
 
 def _runner_never_started_handler(manager, authority) -> bool:

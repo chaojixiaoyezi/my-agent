@@ -25,6 +25,7 @@ import logging
 import os
 import re
 import sqlite3
+import stat
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
@@ -152,6 +153,33 @@ RUNTIME_DB_FILENAME = "runtime.db"
 def runtime_db_path(home_root: Path) -> Path:
     """owner home 根 → 权威库路径。"""
     return Path(home_root) / RUNTIME_DB_FILENAME
+
+
+def runtime_evidence_paths(home: Path):
+    """只跳过从未初始化的存量空库；有日志、换代、读错和空规范库均不能证明无债。"""
+    primary = runtime_db_path(home)
+    for db in (primary, home / "data/runtime.db"):
+        try:
+            parent = db.parent.lstat()
+            if not stat.S_ISDIR(parent.st_mode):
+                raise ValueError("runtime evidence parent is not a directory")
+            info = db.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("runtime evidence is not a single regular file")
+        if db != primary and info.st_size == 0:
+            for suffix in ("-wal", "-shm", "-journal"):
+                try:
+                    Path(f"{db}{suffix}").lstat()
+                except FileNotFoundError:
+                    continue
+                raise ValueError("empty legacy runtime database has a sidecar")
+            # 不另开、关闭 SQLite 的 fd，避免释放本进程持有的 POSIX 文件锁。
+            if not os.access(db, os.R_OK) or db.lstat() != info or db.parent.lstat() != parent:
+                raise ValueError("legacy runtime database unavailable or changed during inspection")
+            continue
+        yield db
 
 
 # 表达式索引和原操作查找共用 SQLite 表达式，存量坏记录依旧按无匹配处理。

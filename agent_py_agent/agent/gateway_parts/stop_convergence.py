@@ -1442,42 +1442,6 @@ def checkpoint_frozen_runner_exits(agent, scope, manifest):
     manager.persistence.checkpoint_runner_exits(selected)
 
 
-def _checkpoint_missing_runner(manager, run_id, attempt, sid):
-    from ..subagents.cancellation import _runner_never_started_handler
-    from ..subagents.runner_session_liveness import runner_session_matches_stop
-    from ..tooling.process_registry import observed_process_identity_gone
-
-    task = manager.load(run_id)
-    attrs = task.attributes or {}
-    session = attrs.get("runner_session") or {}
-    receipt = (attrs.get("cancel_subagents") or {}).get("stop_receipt") or {}
-    pid, birth = session.get("worker_pid"), session.get("worker_birth_token")
-    if (task.status != "CANCELLED" or session.get("schema_version") != "runner_session_pool.v1"
-            or session.get("run_id") != run_id or session.get("attempt_id") != attempt
-            or sid and session.get("session_id") != sid
-            or session.get("session_id") not in (receipt.get("runner_session_ids") or ())
-            or receipt.get("pid") and (receipt["pid"], receipt.get("birth_token")) != (pid, birth)
-            or receipt.get("launch_id") and receipt["launch_id"] != session.get("launch_id")):
-        return "unknown"
-    if _runner_has_exited(session):
-        return "observed" if session.get("exit_evidence") == "worker_identity_gone" else "original"
-    if (session.get("status") not in {"starting", "running"} or not runner_session_matches_stop(task, session)
-            or runner_attempt_occupies_slot(run_id, attempt)
-            or is_interruptible_registered(f"subagent-runner-attempt:{run_id}:{attempt}")
-            or not observed_process_identity_gone(pid, birth)):
-        return "unknown"
-    repo = manager.runtime_db
-    row = repo.runner_attempt_stop_status(run_id, attempt)
-    if (row is None or row["current_attempt_id"] != attempt or row["status"] != "cancelled"
-            or not _runner_never_started_handler(manager, receipt)):
-        # worker 消失不证明由它启动的外部工具已经退出。
-        return "unknown"
-    now = time.time()
-    observation = {**session, "ended_at": now, "status": "failed", "exit_evidence": "worker_identity_gone"}
-    return ("observed" if manager.persistence.save_runner_session(
-        run_id, observation, now=now, verify_exit_identity=True) else "unknown")
-
-
 def _acted_runner_roots(manifest, acted):
     roots = set(acted["roots"]) | set(acted["requests"])
     claims = manifest.get("turn_claims", {})
@@ -1533,7 +1497,7 @@ def checkpoint_stopped_identities(agent, paths, scope, receipt, targets):
             break
         try:
             if kind == "runner":
-                states.add(_checkpoint_missing_runner(owner.subagents, *target))
+                states.add(owner.subagents.lifecycle.checkpoint_stopped_runner(*target, now=time.time()))
             else:
                 states.add(_checkpoint_missing_process(owner, receipt.stop_manifest, *target))
         except Exception:

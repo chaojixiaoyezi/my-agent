@@ -2,9 +2,7 @@
 from __future__ import annotations
 
 import math
-import stat
 from dataclasses import dataclass
-from pathlib import Path
 
 from .operations import (
     AGENT_RUN_TERMINAL_STATUSES,
@@ -27,34 +25,6 @@ CURRENT_OBLIGATION_INDEX_SQL = (
     f'CREATE INDEX IF NOT EXISTS idx_wake_queue_current_task ON wake_queue(root_task_id) WHERE {_WAKE_OPEN}',
     f'CREATE INDEX IF NOT EXISTS idx_wake_queue_current_run ON wake_queue(root_run_id) WHERE {_WAKE_OPEN}',
 )
-
-
-def runtime_evidence_paths(home: Path):
-    """只跳过从未初始化的存量空库；有日志、换代、读错和空规范库均不能证明无债。"""
-    from .schema import runtime_db_path
-
-    primary = runtime_db_path(home)
-    for db in (primary, home / "data/runtime.db"):
-        try:
-            parent = db.parent.lstat()
-            if not stat.S_ISDIR(parent.st_mode):
-                raise ValueError("runtime evidence parent is not a directory")
-            info = db.lstat()
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("runtime evidence is not a single regular file")
-        if db != primary and info.st_size == 0:
-            for suffix in ("-wal", "-shm", "-journal"):
-                try:
-                    Path(f"{db}{suffix}").lstat()
-                except FileNotFoundError:
-                    continue
-                raise ValueError("empty legacy runtime database has a sidecar")
-            if db.lstat() != info or db.parent.lstat() != parent:
-                raise ValueError("legacy runtime database changed during inspection")
-            continue
-        yield db
 
 
 def has_orphan_obligations(conn) -> bool:
@@ -157,7 +127,8 @@ class ChildBinding:
     require_closed_parent: bool
 
     def wake_ids(self):
-        return tuple(dict.fromkeys(filter(None, (self.task_id, self.run_id, self.parent_id, self.root_id))))
+        ids = self.task_id, self.task_run_id, self.agent_run_id, self.run_id, self.parent_id, self.root_id
+        return tuple(dict.fromkeys(filter(None, ids)))
 
 
 def _quiet_run(conn, run):
@@ -168,7 +139,8 @@ def _quiet_run(conn, run):
     attempts = conn.execute(
         "SELECT a.attempt_id,a.attempt_generation,a.status,a.ended_at,"
         "EXISTS(SELECT 1 FROM resource_locks WHERE attempt_id=a.attempt_id) AS locked,"
-        "EXISTS(SELECT 1 FROM resource_mutations WHERE attempt_id=a.attempt_id AND state IN ('DIRTY','MUTATING')) AS dirty "
+        "(EXISTS(SELECT 1 FROM resource_mutations WHERE attempt_id=a.attempt_id AND state<'STABLE') OR "
+        " EXISTS(SELECT 1 FROM resource_mutations WHERE attempt_id=a.attempt_id AND state>'STABLE')) AS dirty "
         "FROM agent_attempts a WHERE agent_run_id=? ORDER BY attempt_generation DESC LIMIT 65", (key,),
     ).fetchall()
     if len(attempts) > 64 or any(
@@ -208,6 +180,10 @@ def quiet_child_status(conn, binding: ChildBinding):
                               (run["parent_agent_run_id"], binding.task_run_id)).fetchone()
         if (not binding.parent_id or not parent or parent["run_id"] != binding.parent_id
                 or parent["status"] not in AGENT_RUN_TERMINAL_STATUSES or not _quiet_run(conn, parent)):
+            return None
+        root = conn.execute("SELECT task_run_id,parent_agent_run_id FROM agent_runs WHERE run_id=? LIMIT 2",
+                            (binding.root_id,)).fetchall()
+        if len(root) != 1 or root[0]["task_run_id"] != binding.task_run_id or root[0]["parent_agent_run_id"]:
             return None
     children = conn.execute("SELECT status FROM agent_runs WHERE parent_agent_run_id=? LIMIT 65",
                             (binding.agent_run_id,)).fetchall()

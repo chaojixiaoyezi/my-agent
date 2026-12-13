@@ -503,6 +503,20 @@ class SubAgentLifecycleService:
     # LLM: This is the only task-lifecycle bridge from a dead runner-session
     # projection to runtime.db attempt authority; ready=False forbids requeue.
     # 函数用途: 在孤儿监督重新排队前，确认旧 runner attempt 已经安全结算。
+    def checkpoint_stopped_runner(self, run_id: str, attempt: str, sid: str, *, now: float) -> str:
+        """只补写原停止代次的退出物证，不重新停止。"""
+        from ..cancellation import checkpoint_stopped_runner
+
+        return checkpoint_stopped_runner(self.manager, run_id, attempt, sid, now=now)
+
+    def advance_stale_eligibility(self, agent, *, deadline: float) -> bool:
+        """只在原 owner 的监督车道推进一页。"""
+        from .lifecycle_runner_attempts import advance_stale_eligibility
+
+        if agent.subagents is not self.manager:
+            raise ValueError("orphan supervision manager changed")
+        return advance_stale_eligibility(agent, deadline=deadline)
+
     def reconcile_dead_runner_attempt(
         self,
         run_id: str,

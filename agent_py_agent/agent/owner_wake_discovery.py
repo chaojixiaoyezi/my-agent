@@ -81,11 +81,7 @@ from .local_storage.owner_read_index import (
     pending_schedule_stamp,
 )
 from .memory_store import curator_models as _curator_models
-from .runtime_db.current_obligations import (
-    _RUN_OPEN,
-    has_orphan_obligations,
-    runtime_evidence_paths,
-)
+from .runtime_db.current_obligations import _RUN_OPEN, has_orphan_obligations
 from .runtime_db.operations import EXEC_LOCK_SCOPE_PREFIX, exec_lock_scope
 from .runtime_db.recovery_guard import classify_sqlite_operational_error
 from .runtime_db.repository import (
@@ -97,7 +93,7 @@ from .runtime_db.repository import (
     _preview_task_run_agent_tree,
     _quiescent_nonterminal_agent_runs,
 )
-from .runtime_db.schema import runtime_db_path
+from .runtime_db.schema import runtime_db_path, runtime_evidence_paths
 from .runtime_db.user_interrupt import user_interrupt_resume_until
 from .user_space.directory_paging import directory_page
 from .user_space.owner_directory_index import OwnerDirectoryProjection
@@ -1553,9 +1549,10 @@ def _runtime_retirement_present(home, read):
         journal = read.stamp(Path(f"{path}-journal"))
         if journal is not None or (wal is not None and stamp is None):
             raise BlockingIOError("owner retirement runtime publication pending")
-    if not any(stamps):
+    present = tuple(runtime_evidence_paths(home))
+    if not present:
         return False
-    if all(stamps):
+    if len(present) > 1:
         raise BlockingIOError("owner retirement runtime authority is ambiguous")
 
     with _quiescent_probe_connection(home, deadline=read.deadline) as conn:
@@ -2372,12 +2369,21 @@ def _main_run_row_for_task(repo: RuntimeRepository, task_id: str):
 
 # LLM: 现行根目录权威优先，兼容data布局；不经写repo，由SQLite管理旁文件及并发读锁。
 # 函数用途: 为静止探针提供短时只读连接，读取期间权威变化或缺失时放弃静止证明。
+@contextmanager
 def _quiescent_probe_connection(
     owner_home: Path, *, deadline: float | None = None, database: Path | None = None,
 ):
-    primary = database if database is not None else runtime_db_path(owner_home)
-    return quiescent_sqlite_probe(owner_home, primary, deadline=deadline,
-                                 legacy=owner_home / "data" / "runtime.db" if database is None else None)
+    primary = runtime_db_path(owner_home)
+    legacy = owner_home / "data" / "runtime.db"
+    # 存量库探针除 SQLite 自身的文件围栏，还要覆盖选库前后根权威出现或更替的窗口。
+    checking_legacy = database == legacy or (database is None and not primary.exists())
+    witnesses = (primary, Path(f"{legacy}-wal")) if checking_legacy else ()
+    before = tuple(_file_signature(path) for path in witnesses)
+    with quiescent_sqlite_probe(owner_home, database or primary, deadline=deadline,
+                                legacy=legacy if database is None else None) as conn:
+        yield conn
+    if witnesses and before != tuple(_file_signature(path) for path in witnesses):
+        raise sqlite3.DatabaseError("runtime authority changed during legacy probe")
 
 
 # LLM: 仅复用Runtime原静止判据；身份解析和全树查询在同一只读事务，不初始化schema或借用可写repo缓存。

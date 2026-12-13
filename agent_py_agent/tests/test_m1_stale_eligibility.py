@@ -28,13 +28,15 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+from agent_py_agent.agent.subagents.services.lifecycle_runner_attempts import (
+    advance_stale_eligibility,
+)
 from agent_py_agent.agent.subagents.services.persistence.locator_hygiene import (
     projection_runtime_facts,
 )
 from agent_py_agent.agent.subagents.services.persistence.projections import (
     repair_terminal_projection,
 )
-from agent_py_agent.agent.subagents.services.stale_eligibility import advance_stale_eligibility
 from agent_py_agent.agent.tooling.process_registry import (
     capture_process_birth_token,
     observed_process_identity_gone,
@@ -100,6 +102,8 @@ def test_only_a_plain_never_initialized_secondary_is_absent(owner):
     legacy.touch()
     assert projection_runtime_facts(home, "run", {}) == ("", False)
     assert not _probe(home)
+    read = discovery._RetirementRead(deadline=time.monotonic() + 10, home=home)
+    assert discovery._runtime_retirement_present(home, read) is False
     assert discovery._read_discovery_task_authority(home, "synthetic-absent", time.monotonic() + 10) is True
     assert legacy.is_file() and not legacy.read_bytes()
     for content in (b"invalid", b"SQLite format 3\0" + bytes(100)):

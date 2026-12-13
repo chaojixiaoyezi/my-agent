@@ -1478,10 +1478,10 @@ def _late_stop_proof_deadline(manifest) -> float:
 def _pending_process_proof(receipt):
     """仅有原代物证缺口的准确停止可另行核销，不延长普通回复或首送窗口。"""
     if receipt is None or receipt.state != "physical_exit_unconfirmed":
-        return False
+        return ()
     manifest = receipt.stop_manifest or {}
     if not manifest or not _has_late_stop_witnesses(manifest) or not _late_stop_proof_deadline(manifest):
-        return False
+        return ()
     from .stop_convergence import pending_identity_targets
 
     convergence = (receipt.result.get("details") or {}).get("convergence") or {}

@@ -29,9 +29,8 @@ from ....common.nofollow_fs import open_directory_beneath, open_readonly_file_be
 from ....common.opaque_id import validate_opaque_id
 from ....contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES
 from ....io.sqlite_probe import sqlite_readonly_probe_uri
-from ....runtime_db.current_obligations import runtime_evidence_paths
 from ....runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
-from ....runtime_db.schema import runtime_db_path
+from ....runtime_db.schema import runtime_db_path, runtime_evidence_paths
 
 _SCANDIR_BY_FD = os.scandir in os.supports_fd
 

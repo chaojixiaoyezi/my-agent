@@ -8056,11 +8056,12 @@ class _GatewayOrphanReconciler:
         from ..agent.agent_core.orchestration.dispatch.capability_auto_sweep import (
             orphan_supervision_idle,
         )
-        from ..agent.subagents.services.stale_eligibility import advance_stale_eligibility
 
         # 冷启动可能仅剩过期的 owner 投影，早退前也要核对；这里只发一片，不在 tick 上扩扫。
         try:
-            more = advance_stale_eligibility(agent, deadline=time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS)
+            lifecycle = getattr(getattr(agent, "subagents", None), "lifecycle", None)
+            advance = getattr(lifecycle, "advance_stale_eligibility", None)
+            more = bool(advance and advance(agent, deadline=time.monotonic() + _THREAD_PLAN_STAGE_BUDGET_SECONDS))
         except Exception as exc:
             # 该页不完整时仍执行原有监督（含索引恢复），不把异常解释为空闲。
             more = True

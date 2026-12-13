@@ -5,21 +5,28 @@ from __future__ import annotations
 
 """Runner attempt lifecycle helpers for subagent runs."""
 
+import logging
+import math
 import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ...common.id_generator import new_id as _framework_new_id
 from ...runtime_db.operations import RuntimeConflictError
 from ...runtime_errors import DataCorruptionError
+from ..model_capabilities import capability_request_requires_parent_resolution
 from ..models import (
     SUBAGENT_RECOVERY_CLOSED_STATUSES,
+    SUBAGENT_TERMINAL_STATUSES,
     FailureType,
     SubAgentTask,
     TaskStatus,
     task_status_in,
 )
 from ..recovery_eligibility import is_retired_audit_run, user_stopped_run_is_resumable
-from ..task_control import task_control_blocks_execution
+from ..task_control import task_control_blocks_execution, task_control_cleanup_pending_for
 from .recovery.strategy import (
     SubagentRecoveryStrategyRequest,
     build_subagent_recovery_strategy,
@@ -550,6 +557,209 @@ def _rebindable_previous_attempt_ids(
     )
 
 
+_LOG = logging.getLogger(__name__)
+_PARENT_SETTLE_STATUSES = {"BLOCKED", "PLANNING", "PENDING"}
+# 每轮同一 owner 结清候选条数上限。
+_STALE_ELIGIBILITY_PAGE_LIMIT_COUNT = 16
+# 兼容旧投影的目录兜底最短间隔（秒），日常只看当前索引。
+_STALE_PROJECTION_REFRESH_SECONDS = 7200
+
+
+@dataclass
+class _StaleEligibilityCursor:
+    runtime: str | None = ""
+    membership: str | None = ""
+    directory: dict | None = field(default_factory=dict)
+    remaining: deque = field(default_factory=deque)
+
+
+class _NotQuiet(Exception):
+    """非终态、在途或身份不匹配，退出 reducer，不写规范版本。"""
+
+
+def _quiet_child_binding(task, owner_id):
+    from ...common.subprocess_admission import runner_attempt_occupies_slot
+    from ...concurrency.interrupt import is_interruptible_registered
+    from ...runtime_db.current_obligations import ChildBinding
+    from ...tooling.process_registry import observed_process_identity_gone
+    from .persistence.locator_hygiene import _pending_obligation
+    from .runtime_closeout import pending_closeout
+
+    attrs = task.attributes or {}
+    authority = attrs.get("runtime_authority") or {}
+    if (task.owner != owner_id or task.runner_active_attempt_id or pending_closeout(task)
+            or task_control_blocks_execution(task) or _pending_obligation(attrs)
+            or not all(authority.get(key) for key in ("task_id", "task_run_id", "agent_run_id"))
+            or not isinstance(authority.get("attempt_id"), str)):
+        raise _NotQuiet
+    attempt = authority["attempt_id"]
+    if (attrs.get("orphan_stop_pending") or task_control_cleanup_pending_for(task, attempt)
+            or attrs.get("runner_pid") or attrs.get("pending_inputs")):
+        raise _NotQuiet
+    abandoned = task.runner_abandoned_attempt_ids or ()
+    if len(abandoned) > 64 or len(task.capability_requests) > 64:
+        raise _NotQuiet
+    if any(capability_request_requires_parent_resolution(req.status) for req in task.capability_requests):
+        raise _NotQuiet
+    for candidate in (attempt, *abandoned):
+        if candidate and (runner_attempt_occupies_slot(task.id, candidate)
+                          or is_interruptible_registered(f"subagent-runner-attempt:{task.id}:{candidate}")):
+            raise _NotQuiet
+    start = attrs.get("background_start") or {}
+    if start and start.get("status") not in {"completed", "failed", "cancelled", "exited"}:
+        raise _NotQuiet
+    session = attrs.get("runner_session") or {}
+    history = attrs.get("runner_session_history") or ()
+    if len(history) > 64 or session and session.get("attempt_id") != attempt:
+        raise _NotQuiet
+    sessions = [*history, session] if session else history
+    for prior in sessions:
+        ended = prior.get("ended_at")
+        if (prior.get("run_id") != task.id or not prior.get("attempt_id")
+                or prior.get("status") not in {"completed", "failed"} or type(ended) not in (int, float)
+                or not math.isfinite(ended) or ended <= 0 or ended < prior.get("started_at", 0)):
+            raise _NotQuiet
+    if sessions or start or attrs.get("cancel_subagents"):
+        from ..cancellation import legacy_runner_exit_basis
+
+        basis = legacy_runner_exit_basis(task)
+        if (not basis or not basis.complete
+                or any(not observed_process_identity_gone(pid, birth) for pid, birth in basis.hosts)):
+            raise _NotQuiet
+    return ChildBinding(owner_id, authority["task_id"], authority["task_run_id"], authority["agent_run_id"],
+                        task.id, attempt, task.parent_id, task.root_id, task.status in _PARENT_SETTLE_STATUSES)
+
+
+def _reconcile_quiet_child(agent, key, home):
+    from ...conversation.store_wake_publication import _task_index_guard, root_wake_pending
+    from ...runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES, RUN_STATUS_LEGACY_CREATED
+    from ...runtime_db.schema import runtime_evidence_paths
+    from ..cancellation import CancelSubagentTaskRequest, _close_projection
+    from .persistence.projections import repair_terminal_projection
+    from .runtime_closeout import closeout_target_run_status
+
+    manager = agent.subagents
+    repo = manager.runtime_db
+    task = manager.load(key)
+    if task.id != key or task.status not in _PARENT_SETTLE_STATUSES | SUBAGENT_TERMINAL_STATUSES:
+        return
+    binding = _quiet_child_binding(task, agent.home_paths.owner_id)
+    prior = repo.quiet_child_status(binding)
+    target = "cancelled" if task.status in _PARENT_SETTLE_STATUSES else closeout_target_run_status(None, None, task)
+    if prior is None or not target or (prior in AGENT_RUN_TERMINAL_STATUSES and prior != target):
+        return
+    storage = agent.conversation_store.storage
+
+    def confirm(current):
+        if (current.status != task.status or _quiet_child_binding(current, binding.owner_id) != binding
+                or tuple(runtime_evidence_paths(home)) != (repo.db_path,)):
+            raise _NotQuiet
+        # 与原唤醒发表共用索引门，不把读取不到的历史索引当成空队列。
+        with _task_index_guard(storage, exclusive=True, blocking=False):
+            if root_wake_pending(storage, binding.wake_ids(), "", 64):
+                raise _NotQuiet
+            if prior in RUN_STATUS_LEGACY_CREATED:
+                result = repo.settle_agent_run(
+                    agent_run_id=binding.agent_run_id, attempt_id=binding.attempt_id, status=target,
+                    quiet_child=binding, payload={"status": target, "runtime_reason": "terminal_parent_quiescent_child",
+                                                  "run_id": key, "parent_run_id": binding.parent_id},
+                )
+                if not result["settled"]:
+                    raise _NotQuiet
+            elif repo.quiet_child_status(binding) != prior:
+                raise _NotQuiet
+
+    with manager.creation_guard(blocking=False):
+        if task.status in SUBAGENT_TERMINAL_STATUSES:
+            repair_terminal_projection(manager, task, confirm)
+        else:
+            request = CancelSubagentTaskRequest(task, "terminal_parent_quiescent_child", kill_process=False,
+                                                source="parent_lifecycle_reconciler")
+            _close_projection(agent, request, {"status": "cancelled", "attempt_id": binding.attempt_id},
+                              by_id={key: task}, confirm_quiescent=confirm)
+
+
+def _stale_candidates(manager, home, cursor, limit):
+    from ...user_space.directory_paging import directory_page
+
+    # 三个续点各自走到末尾，不因某一处只有一页就反复读取它的首页。
+    direct = {}
+    if cursor.runtime is not None:
+        ids, after = manager.runtime_db.unfinished_child_page(after=cursor.runtime, limit=limit)
+        cursor.runtime = after or None
+        direct.update(dict.fromkeys(ids, False))
+    if cursor.membership is not None:
+        page = manager.persistence.run_index.recovery_page(after=cursor.membership, limit=limit, tolerate_pending=True)
+        cursor.membership = page.after or None
+        direct.update(dict.fromkeys(page.run_ids, False))
+    if cursor.directory is not None:
+        names, following, complete = directory_page(home, ("agents",), cursor.directory, limit, require_dir_fd=False)
+        for name in names:
+            if not name.startswith("."):
+                direct.setdefault(name, True)
+        cursor.directory = None if complete else following
+    cursor.remaining.extend(direct.items())
+
+
+def _stale_projection(home, key):
+    from .persistence.locator_hygiene import read_projection_object
+    from .persistence.projections import MAX_PROJECTION_STATE_CHECK_BYTES
+
+    directory = home / "agents" / key
+    if directory.is_symlink() or not directory.is_dir():
+        return False
+    row = read_projection_object(directory / "state.json", optional=True, max_bytes=MAX_PROJECTION_STATE_CHECK_BYTES)
+    return row.get("status") in _PARENT_SETTLE_STATUSES | {"RUNNING"} and row.get("run_id") == key
+
+
+def advance_stale_eligibility(agent, *, deadline, limit=_STALE_ELIGIBILITY_PAGE_LIMIT_COUNT):
+    """True 表示还欠一页；一个 owner 的原巡检单飞，冷重启重新取当前索引。"""
+    from ...common.opaque_id import validate_opaque_id
+    from ...runtime_db.execution_mode import ExecutionMode
+
+    manager = getattr(agent, "subagents", None)
+    if getattr(manager, "execution_mode", None) is not ExecutionMode.MANAGED:
+        return False
+    home = Path(agent.home_paths.owner_home_dir)
+    if (manager.owner_home_dir != str(home) or manager.runtime_db is None
+            or not Path(manager.workspace).resolve().is_relative_to(home.resolve())):
+        return False
+    service = manager.persistence
+    cursor = getattr(service, "_stale_eligibility_cursor", None)
+    if cursor is None:
+        cursor = _StaleEligibilityCursor()
+        # 只有旧版本留下的投影可能完全不在两个当前索引里。每个实例启动一次，兜底不早于两小时。
+        if time.monotonic() < getattr(service, "_stale_projection_scan_at", 0):
+            cursor.directory = None
+        service._stale_eligibility_cursor = cursor
+    limit = max(1, min(limit, _STALE_ELIGIBILITY_PAGE_LIMIT_COUNT))
+    if time.monotonic() >= deadline:
+        return True
+    if not cursor.remaining:
+        scanning = cursor.directory is not None
+        _stale_candidates(manager, home, cursor, limit)
+        if scanning and cursor.directory is None:
+            service._stale_projection_scan_at = time.monotonic() + _STALE_PROJECTION_REFRESH_SECONDS
+    for _ in range(min(limit, len(cursor.remaining))):
+        if time.monotonic() >= deadline:
+            break
+        key, projection_only = cursor.remaining.popleft()
+        try:
+            if not projection_only or _stale_projection(home, key):
+                _reconcile_quiet_child(agent, validate_opaque_id(key, kind="run_id"), home)
+        except (_NotQuiet, FileNotFoundError):
+            pass
+        except Exception:
+            # 只跳过这一条，下一轮从权威重新取；损坏的行不能挡住后继。
+            _LOG.warning("stale child reconciliation deferred run_id=%s", key, exc_info=True)
+            if projection_only:
+                service._stale_projection_scan_at = 0
+    if cursor.remaining or any(value is not None for value in (cursor.directory, cursor.runtime, cursor.membership)):
+        return True
+    service._stale_eligibility_cursor = None
+    return False
+
+
 # LLM: Gateway 孤儿回收的子代理残留段：一页 RUNNING 候选来自本地运行索引的状态成员（有界、按 run_id 续读），
 #   逐条在原创建锁内复核后收口；创建锁忙或到期就停在已处理的最后一条，下片接着读，不在锁外等待。
 #   只处理托管且工作区位于本 owner home 下的管理器；索引覆盖不全时结束本轮，等下个回收周期，不在规划拍里热重试。
@@ -563,9 +773,6 @@ def settle_orphaned_running_page(
     limit: int,
     stale_after_seconds: object = None,
 ) -> str | None:
-    import logging
-    from pathlib import Path
-
     from ...common.owner_write_errors import SubagentCreationGuardBusy
     from ...runtime_db.execution_mode import ExecutionMode
     from .persistence.run_index import SubagentRunIndexUnavailable
