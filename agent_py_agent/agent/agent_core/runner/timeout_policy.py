@@ -27,7 +27,8 @@ def get_task_timeout(task: SubAgentTask, runner_timeout_seconds: float, config: 
     if remaining is None:
         return configured
     # 到期由领取、激活门拒绝，不得把 0 作为「关闭超时」传给 worker。
-    return max(0.001, min(configured, remaining) if configured > 0 else remaining)
+    cap = remaining or 0.001
+    return min(configured, cap) if configured > 0 else cap
 
 
 def _configured_task_timeout(task: SubAgentTask, runner_timeout_seconds: float, config: Any) -> float:

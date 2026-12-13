@@ -29,6 +29,7 @@ local/none 不逐轮发送 IM 回执，结果保留原内部运行线程和原 r
 | `execution.model_policy=fixed` | 显式启用 | 必须给出具体 `profile_id`，不接受可变 `default` 别名 |
 | `policy.misfire` | `skip` | 跳过过期时点，普通间隔监控保留当前轮，`coalesce` 只补一次 |
 | `policy.queue_timeout_seconds` | `0` | 预留后尚未实际开始的最长等待；0 关闭 |
+| `policy.run_timeout_seconds` | `0` | 每轮首次开工后的总时限，含子任务和等待；0 关闭，最多 604800 秒 |
 | `policy.failure_pause_after` | `0` | 连续 failed/unknown 达阈值暂停未来周期；0 关闭 |
 | `policy.failure_backoff_seconds` | `0` | 未来新 run 的指数退避基数；0 关闭，最长七天 |
 | `precheck` | `null` | 关闭；对象显式指定只读工具及观察字段 |
@@ -68,6 +69,12 @@ local/none 不逐轮发送 IM 回执，结果保留原内部运行线程和原 r
 `started_at` 只在取得后台车道后首次写入。车道繁忙、准入未通过或开始前退出仍不产生开始事实。领取后再次校验原 claim/epoch，旧领取者不能确认新领取者的 wake。
 
 队列期限冻结于预留时刻。未开始的 run 到期记 skipped 和 `SCHEDULER_QUEUE_EXPIRED`；已经执行、等待子任务或欠投递结果不按队列期限终止。期限不是模型总运行时长上限。
+
+需要十分钟的**执行**时限时，明确设置 `policy.run_timeout_seconds=600`。间隔十分钟、排队期限十分钟、停滞观察窗口和单个 runner 的超时都不等于它。存量计划不自动转换。预留时冻结时长，首次写 `started_at` 时计算 `run_deadline_at`。退回队列、续接、等待子代理、模型退避和心跳都不重置时限。
+
+到期后不再准入新子任务，原轮次检查与取消路径撤回执行权。锁外等待原资源的停止回执最多到截止后五秒；未确认退出不记成已退出，沿用取消清理记录。调度暂停、账本不可读或无法核实身份时不保证墙钟结清时间。历史保留部分答复与已完成子结果摘要，按 `failed` 或 `unknown` 收口（`cancel_reason=SCHEDULER_RUN_BUDGET_EXHAUSTED`），不当作停滞触发补跑，提醒沿用原投递策略。
+
+合并多个时点的轮次到期中止后，`pending_rounds` 按规则保存待核对的时间范围和原轮次号；后续到期轮次携带该信息，跳过、排队过期或失败不核销。只有携带相同记录的正常完成轮次核销；定义换代不自动继承旧定义的工作。此记录不是重放未知结果操作的授权。
 
 领取但未执行的进程死亡沿原身份恢复；已开始后死亡继续使用原 unknown/恢复合同，不能用“只是定时任务”作为重放副作用的依据。
 

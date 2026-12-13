@@ -14,13 +14,16 @@ from agent_py_agent.agent.conversation.host_actor import actor_from_scope
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.runtime_db.operations import RuntimeConflictError
 from agent_py_agent.agent.scheduler import watchdog
-from agent_py_agent.agent.scheduler.effect_scope import SchedulerEffectRejected, scheduler_effect_scope
+from agent_py_agent.agent.scheduler.effect_scope import (
+    SchedulerEffectRejected,
+    scheduler_effect_scope,
+)
 from agent_py_agent.agent.scheduler.policy import queue_expired
 from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
 from agent_py_agent.agent.scheduler.schedule import compute_next_run
-from agent_py_agent.agent.subagents.runner_start import reserve_runner_start
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.subagents.runner_start import reserve_runner_start
 
 OWNERS = ('local/main', 'feishu/user')
 
@@ -236,4 +239,3 @@ def test_late_owner_of_active_claim_cannot_turn_timeout_into_success(tmp_path, c
     row, = repo.history(job_id=job['job_id'])[0]
     assert row.get('cancel_reason') == 'SCHEDULER_RUN_BUDGET_EXHAUSTED'
     assert row['status'] != 'done' and '超时才到' in row['response']
-
