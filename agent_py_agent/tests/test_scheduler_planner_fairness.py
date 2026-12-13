@@ -58,7 +58,7 @@ def _scheduler(monkeypatch, events, hints):
     scheduler = object.__new__(runtime.BackgroundMainAgentScheduler)
     scheduler.store = NS(wakes=NS(planning_pending_cursor=lambda: NS(page=page, done=False), pending_one=one))
     scheduler._gateway_scheduler_wake_ids = hints
-    scheduler._supply_backoff = NS(should_attempt=lambda key, now: key != "t-cooling")
+    scheduler._supply_backoff = NS(should_attempt=lambda key, now, **_kw: key != "t-cooling")
     scheduler._recovery_guard = NS(block_for_task=lambda key: None)
     return scheduler
 

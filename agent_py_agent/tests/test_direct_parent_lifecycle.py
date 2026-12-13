@@ -673,7 +673,7 @@ def test_ready_scan_never_uses_tree_as_completion_barrier(monkeypatch) -> None:
         _config_limit=lambda _name: 0,
         store=store,
         _wake_retry_after={},
-        _supply_backoff=SimpleNamespace(should_attempt=lambda _thread_id, _now: True),
+        _supply_backoff=SimpleNamespace(should_attempt=lambda _thread_id, _now, **_kw: True),
     )
     checked: list[str] = []
 

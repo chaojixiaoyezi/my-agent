@@ -268,7 +268,7 @@ def _ready_case(monkeypatch, wakes=(), observations=(), policies=()):
     )
     scheduler = SimpleNamespace(
         store=store, runtime=SimpleNamespace(agent=None),
-        _supply_backoff=SimpleNamespace(should_attempt=lambda thread, _now: thread != "cooldown"),
+        _supply_backoff=SimpleNamespace(should_attempt=lambda thread, _now, **_kw: thread != "cooldown"),
         _recovery_guard=SimpleNamespace(block_for_task=lambda task: object() if task == "blocked" else None),
     )
     monkeypatch.setattr(runtime_module, "_wake_waits_this_tick", lambda _s, signal, _now: signal.thread_id == "waiting")
