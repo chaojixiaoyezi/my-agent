@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler
 from io import BytesIO
@@ -70,6 +70,9 @@ _FEIHSU_API_BASE = "https://open.feishu.cn/open-apis"
 # 幂等发送最多尝试 3 次：飞书接口偶发网络错误时重发，靠 message_id 去重防止重复投递。
 _FEISHU_IDEMPOTENT_SEND_ATTEMPT_COUNT = 3
 _FEISHU_RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+# 飞书创建消息：机器人不在群、收件人不在可用范围、已离职、receive_id 无效。
+# 仅凭这些结构化回执中止本次发送；鉴权、限流和其它错误沿原路径处理。
+_RECIPIENT_REJECTIONS = frozenset({230002, 230013, 230029, 230034})
 _FEISHU_IDENTITY_NAME_WRITE_BUSY = "FEISHU_IDENTITY_NAME_WRITE_BUSY"
 
 
@@ -296,10 +299,48 @@ def _send_feishu_rendered(
     component_id: str = '', provider=None,
 ):
     """普通文字沿原渲染发送，可选记录同一分片的提供方事实。"""
-    return _send_with_fallback(text, lambda mt, cj: _feishu_msg_api_with_retry(
-        'POST', _message_send_path(user_id),
-        _message_body(receive_id=user_id, msg_type=mt, content=cj, uuid_value=uuid_value), token),
-        component_id=component_id, message_key=uuid_value, provider=provider)
+    from ..delivery.registry import current_component_delivery
+
+    def send(kind, content):
+        try:
+            result = _feishu_msg_api_with_retry(
+                'POST', _message_send_path(user_id),
+                _message_body(receive_id=user_id, msg_type=kind, content=content, uuid_value=uuid_value), token)
+        except urllib.error.HTTPError as exc:
+            # 不把 429、5xx 或认证错误正文中的码当作收件人拒绝。
+            if not component_id or exc.code != 400:
+                raise
+            result = _rejection_body(exc)
+            if not _recipient_rejection(result):
+                raise
+        if component_id and _recipient_rejection(result):
+            # 只保存明确的数字回执；不降级为纯文本再投，也不向同一无效地址发送后续分片。
+            state = current_component_delivery()
+            if state is not None:
+                state.save(replace(state.receipts[component_id], phase='recipient_rejected',
+                                   effect_outcome='not_started', provider_code=result['code']))
+            raise _RecipientRejected
+        return result
+
+    return _send_with_fallback(text, send, component_id=component_id, message_key=uuid_value, provider=provider)
+
+
+class _RecipientRejected(Exception):
+    pass
+
+
+def _rejection_body(error):
+    try:
+        with error:
+            raw = error.read(16385)
+        return json.loads(raw) if len(raw) <= 16384 else None
+    except (OSError, ValueError, RecursionError, http.client.HTTPException):
+        return None
+
+
+def _recipient_rejection(result):
+    code = result.get('code') if isinstance(result, dict) else None
+    return type(code) is int and code in _RECIPIENT_REJECTIONS
 
 
 def _reply_feishu_rendered(
@@ -1655,6 +1696,8 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
                 for index, piece in enumerate(pieces)
             ]
             return all(results)
+        except _RecipientRejected:
+            return False
         except Exception as exc:
             logger.error('飞书 send_message 异常 error_type=%s', type(exc).__name__)
             return False

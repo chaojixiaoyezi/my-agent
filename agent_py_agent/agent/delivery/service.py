@@ -252,6 +252,13 @@ class DeliveryService:
             state.reply_policy = policy
         with component_delivery_scope(state):
             status, error_code = self._safe_deliver(attempt)
+        # 已确认或结果不明的分片不能因另一分片拒收而被当作整封未发送。
+        facts = tuple(state.receipts.values())
+        if (status == 'failed' and facts and all(
+                row.phase == 'recipient_rejected' and row.effect_outcome == 'not_started' for row in facts)):
+            return replace(prepared.receipt, delivery_status='failed', error_code='CHANNEL_RECIPIENT_REJECTED',
+                           phase='recipient_rejected', effect_outcome='not_started',
+                           provider_code=facts[0].provider_code, component_receipts=state.snapshot())
         return replace(prepared.receipt, delivery_status=status, error_code=error_code,
             component_receipts=state.snapshot())
 

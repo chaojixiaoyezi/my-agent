@@ -378,6 +378,7 @@ class SchedulerTickProgress:
                 repo._release_tick_store_source()
 
     def _publish_pending_attention(self, service, page, *, now=None):
+        from ..conversation.background_delivery import held_notice_releases
         from .monitor_attention import notice_needs_rearm, rearm_notices, retryable_notices
 
         # 只在原有有界扫描中消费请求。跨页期间收到的新请求留到下一轮。
@@ -390,7 +391,7 @@ class SchedulerTickProgress:
         repo = service.repository
         candidates = page.prepare_keys(
             lambda: repo._tick_store_view()["jobs"].items(),
-            lambda job_id, raw: ((job_id,),) if retryable_notices(raw) else (),
+            lambda job_id, raw: ((job_id,),) if retryable_notices(raw, include_held=True) else (),
         )
         if candidates is None:
             return
@@ -403,15 +404,21 @@ class SchedulerTickProgress:
             jobs = repo._tick_store_view()["jobs"]
             for (job_id,) in page.consume_keys(candidates):
                 raw = jobs.get(job_id)
-                notices = retryable_notices(raw)
+                notices = retryable_notices(raw, include_held=True)
                 if not notices:
                     continue
                 job, _error = repo._parse_job(raw)
                 if job is not None and job["job_id"] == job_id:
                     try:
-                        if any(notice_needs_rearm(n, force=force) for n in notices):
+                        agent = getattr(getattr(service, 'round_supervision', None), 'agent', None)
+                        if agent is None and any(n.get('status') == 'held' for n in notices):
+                            from .delivery_policy import _repository_delivery_agent
+                            agent = _repository_delivery_agent(repo)
+                        # 即使上一页错过版本 CAS，边沿仍可重核；新拒收有更晚的时间，不会被旧边沿重放。
+                        releases = held_notice_releases(agent, job, notices, sweep.inputs) if agent is not None else {}
+                        if releases or any(notice_needs_rearm(n, force=force) for n in notices):
                             job = repo.update_job_attention(
-                                job_id, lambda current: rearm_notices(current, force=force, now=now),
+                                job_id, lambda current: rearm_notices(current, force=force, now=now, releases=releases),
                                 expected_version=job['version'], now=now)
                         _AttentionWake(job_id).publish(service, job=job, now=now)
                     except SchedulerTickBudgetExhausted:
