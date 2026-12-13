@@ -2073,9 +2073,16 @@ class _RequestDispatcher:
             _annotate_segment_failure(exc, phase="terminal_projection",
                                       attempt=(backoff.consecutive_failures if backoff is not None else 0) + 1)
             raise
-        # 本拍未满一页：现存待结算条目已全部看过一遍；只有积压追平中才会满页。S5-1c：满页按本拍领取的待核页条数算（含只需确认
-        #   的行），积压只剩“确认即可”的行时也保持平常节拍；替身没回报页条数时沿用处理数。
+        # 领取数包含只需确认的行；无页报告时按处理数判断是否满页。
         self._projection_page_full = max(projected + len(errors), int(page.get("selected") or 0)) >= limit
+        if self._projection_page_full:
+            # scan_pending 也包含已遍历但仍待结算的行。完整页返回后才到时不算片内中断，
+            # 由进展签名区分重复待核与真实积压；发现续扫、争用或片内耗尽仍须尽快重试。
+            self._projection_page_deferred = bool(
+                page.get("budget_exhausted") or page.get("cursor_contended")
+                or page.get("discovery_pending") or page.get("discovery_advanced")
+            )
+            return
         expired = page.get("budget_exhausted") or time.monotonic() >= deadline
         self._projection_page_deferred = bool(expired or page.get("scan_pending"))
         # 推进了发现游标（真进展）或游标锁忙（争用）都不按“仅超时”退避，沿 0.75 秒节拍续跑。
@@ -2087,7 +2094,7 @@ class _RequestDispatcher:
     #   仍无法结算的同一批（如前台恢复交接未完成），按空载退避（S4-5：独立于错误退避，不再把健康的空转记成失败）
     #   倍增空转间隔，封顶 30 秒；目录一变、满页（积压追平中）或本拍抛错立即回到 0.75 秒节奏。
     #   S4-5f：满页也可能是同一批永远确认不了的待核行（如能力收口未确认的终态，每拍重投影 16 条、标记照旧不匹配）。
-    #   只有连续两拍目录未变、满页、且恢复投影的进展签名（变更序号 + 全部待核行及其版本）完全相同——即这一拍没有任何
+    #   只有连续两拍目录未变、满页、且恢复投影的进展签名（库文件身份 + 终态进展计数）完全相同——即这一拍没有任何
     #   确认、新登记、唤醒或隔离——才按空载退避；签名读不到一律按有活。真有积压时每拍都会确认或登记，签名必变，节奏不变。
     #   不改结算、确认、游标与小时级全量复核合同。
     # 函数用途: 返回终态投影段因空转应额外推迟的秒数。

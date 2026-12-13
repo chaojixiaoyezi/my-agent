@@ -14,6 +14,9 @@ from __future__ import annotations
 import threading
 from types import SimpleNamespace
 
+import pytest
+
+from agent_py_agent.agent.gateway_parts import recovery
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loop_backoff import LoopErrorBackoff
@@ -143,3 +146,62 @@ def test_unreadable_signature_keeps_full_page_cadence(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway_loops, "repair_gateway_terminal_projections", lambda paths, **kwargs: (16, []))
     waits = [float(dispatcher._projection_lane_step()) for _ in range(8)]
     assert waits == [0.75] * 8, waits
+
+
+@pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/fixture"])
+def test_rotating_pending_full_page_without_progress_backs_off(tmp_path, monkeypatch, owner):
+    root = tmp_path / "owners" / owner / "workspace/runtime/services/gateway"
+    dispatcher, terminal = _dispatcher(root)
+    dispatcher.bootstrap_agent.config.retention_scan_slice_ms = 5000
+    index = RecoveryPendingIndex(root)
+    for number in range(19):
+        (terminal / f"pending-{number:02d}.json").write_text("{}", encoding="utf-8")
+    for _ in range(2):
+        index.refresh("terminal", terminal)
+    before = index.progress_signature("terminal")
+    assert len(index.page("terminal")) == 19
+    # 只模拟每键仍未到重试时间，领取、轮转、审计、游标落盘及 scan_pending 均走真实路径。
+    monkeypatch.setattr(recovery, "_terminal_retry_due", lambda *_: False)
+    pages = []
+
+    def repair(*args, **kwargs):
+        result = recovery.repair_gateway_terminal_projections(*args, **kwargs)
+        pages.append(kwargs["page_report"])
+        return result
+
+    monkeypatch.setattr(gateway_loops, "repair_gateway_terminal_projections", repair)
+    waits = [dispatcher._projection_lane_step() for _ in range(12)]
+    assert len(pages) == len(waits)
+    assert all(page["selected"] == 16 and page["scan_pending"] for page in pages)
+    assert index.progress_signature("terminal") == before
+    assert min(waits[-2:]) >= 24, waits
+    for key, _ in index.page("terminal", limit=3):
+        index.begin("terminal", key)  # 同名再登记不会改变目录戳。
+        assert dispatcher._projection_lane_step() == 0.75
+    assert all(page["selected"] == 16 for page in pages[-3:])
+
+
+def test_completed_full_page_returning_at_deadline_still_checks_progress(tmp_path, monkeypatch):
+    dispatcher, _ = _dispatcher(tmp_path)
+    index = RecoveryPendingIndex(tmp_path)
+    for number in range(19):
+        index.begin("terminal", f"pending-{number:02d}")
+    clock = [1000.0]
+    monkeypatch.setattr(gateway_loops, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    report = {}
+
+    def repair(*args, page_report, deadline, **kwargs):
+        page_report.update(report)
+        clock[0] = deadline  # 完整一页已经返回；外层复查时才越过时限。
+        return 16, []
+
+    monkeypatch.setattr(gateway_loops, "repair_gateway_terminal_projections", repair)
+    assert _steps_within(dispatcher, 120.0) <= 12
+    index.begin("terminal", "new")
+    assert dispatcher._projection_lane_step() == 0.75
+    for flag in ("discovery_advanced", "cursor_contended", "discovery_pending", "budget_exhausted"):
+        report.clear()
+        report.update(selected=16, scan_pending=True)
+        assert max(dispatcher._projection_lane_step() for _ in range(5)) > 0.75
+        report[flag] = True
+        assert [dispatcher._projection_lane_step() for _ in range(4)] == [0.75] * 4
