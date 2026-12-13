@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2036,
+  "count": 2037,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -11962,6 +11962,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "补跑通过原队列额外打散一分钟。"
+    },
+    {
+      "name": "RUN_CLEANUP_GRACE_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/watchdog.py",
+      "value": 5,
+      "unit": "秒",
+      "category": "其它",
+      "description": "轮次截止后只等原资源的清理回执五秒；超时保留取消墓碑，不推迟后续轮次。"
     },
     {
       "name": "SHARED_MIN_COUNT",

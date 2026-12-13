@@ -2,10 +2,18 @@
 # 模块用途: 让 runner 在自己的进程里识别原执行轮已被停止，避免按共享 PID 杀掉其它任务。
 from __future__ import annotations
 
+import time
+
 from ..contracts.protocol_status import SUBAGENT_HANDLED_TERMINAL_STATUSES
 
 # 60TUI-W1：runner 停止事实探针借用 runtime.db 停放连接时用的开启方标签（S3-11a shared 键的一部分）。
 RUNNER_STOP_PROBE_SQLITE_OPENER = "runner_control.stop_probe"
+
+
+def scheduled_remaining(task: object) -> float | None:
+    """原轮的绝对期限，不能因排队、角色超时关闭或重新领取而重置。"""
+    deadline = (getattr(task, "attributes", None) or {}).get("scheduled_run_deadline_at")
+    return max(0.0, deadline - time.time()) if type(deadline) in (int, float) else None
 
 
 # LLM: 只把明确取消、UNKNOWN、废弃、代次替换或显式暂停/待生效控制当原轮失效；自然完成/失败不在正常结果提交途中制造中断。
@@ -44,7 +52,8 @@ def runner_attempt_cancelled(manager: object, run_id: str, attempt_id: str) -> b
     from .capability_updates import observe_capability_updates
     observe_capability_updates(manager, task)
     return (
-        task.status in SUBAGENT_HANDLED_TERMINAL_STATUSES
+        scheduled_remaining(task) == 0
+        or task.status in SUBAGENT_HANDLED_TERMINAL_STATUSES
         or task_control_blocks_execution(task)
         or attempt_id in task.runner_abandoned_attempt_ids
         or bool(task.runner_active_attempt_id and task.runner_active_attempt_id != attempt_id)

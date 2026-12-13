@@ -62,7 +62,10 @@ def prepare_runner_attempt(
         # 函数用途: 在最新任务上发布准确执行轮，保留准备期间产生的其它状态。
         def activate(current: SubAgentTask) -> None:
             nonlocal continuation_event_payload
-            _assert_runner_attempt_start_allowed(current, resumable_user_stop=resumable_user_stop)
+            # 受管模式在上面的 DB 激活处已取得本轮，不能因落盘期间到点而遗留只写了一半的执行轮。
+            # 文件模式在这里才激活，仍须复核；两种模式进入业务前都由原停止探针再次核对。
+            _assert_runner_attempt_start_allowed(current, resumable_user_stop=resumable_user_stop,
+                                                 check_deadline=manager.runtime_db is None)
             if manager.runtime_db is None:
                 from ..file_runner_start import activate_file_runner_start
 
@@ -180,7 +183,12 @@ def _assert_runner_attempt_start_allowed(
     task: SubAgentTask,
     *,
     resumable_user_stop: bool,
+    check_deadline: bool = True,
 ) -> None:
+    from ..runner_control import scheduled_remaining
+
+    if check_deadline and scheduled_remaining(task) == 0:
+        raise RuntimeConflictError(f"定时轮次已到时限，不能启动子代理：run_id={task.id}")
     if is_retired_audit_run(task):
         raise RuntimeConflictError(f"retired_audit_run: 旧 /audit 任务不能再启动：run_id={task.id}。可通过原任务记录查阅历史。")
     if recovery_count(task, "recovery_history_unknown_count"):

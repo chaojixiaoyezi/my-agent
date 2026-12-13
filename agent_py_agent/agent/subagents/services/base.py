@@ -490,6 +490,17 @@ class SubAgentBaseService:
                 else self._validated_prepared_run(params, prepared)
             )
             task = prepared.task
+            # 在原创建门内重新求值；预览、重试与续接都不能提交自报的剩余时间。
+            task.attributes.pop("scheduled_run_deadline_at", None)
+            lookup = getattr(self.manager, "scheduled_child_deadline", None)
+            if lookup is not None and (task.root_id or "").startswith("srun_"):
+                deadline = lookup(task.root_id)
+                if deadline is not None:
+                    if time.time() >= deadline:
+                        from ...runtime_db.operations import RuntimeConflictError
+
+                        raise RuntimeConflictError("定时轮次已到时限，不能再创建子代理")
+                    task.attributes["scheduled_run_deadline_at"] = deadline
             had_existing_thread, had_existing_goal = self._existing_thread_and_goal_flags(task)
             materialized = False
             try:

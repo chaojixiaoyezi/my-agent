@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from .schedule import ScheduleValidationError
 
-POLICY_DEFAULTS = {"misfire": "skip", "queue_timeout_seconds": 0,
+POLICY_DEFAULTS = {"misfire": "skip", "queue_timeout_seconds": 0, "run_timeout_seconds": 0,
                    "failure_pause_after": 0, "failure_backoff_seconds": 0,
                    "on_failure": None}
 # 宿主安排的"整理成工作流"轮（资产维护通道预约）：与 failure_investigation 一样不是业务轮，不计失败、不动退避。
@@ -61,10 +61,13 @@ def normalize_policy(value: object) -> dict:
     result["on_failure"] = _normalize_on_failure(result.get("on_failure"))
     if result["misfire"] not in ("skip", "coalesce"):
         raise ScheduleValidationError("policy.misfire 必须是 skip 或 coalesce")
-    for key in ("queue_timeout_seconds", "failure_pause_after", "failure_backoff_seconds"):
+    for key in ("queue_timeout_seconds", "run_timeout_seconds", "failure_pause_after", "failure_backoff_seconds"):
         number = result[key]
         if type(number) is not int or not 0 <= number <= 604800:
             raise ScheduleValidationError(f"policy.{key} 必须是 0 到 604800 的整数")
+    # 关闭时不写入新键，保留存量定义指纹，旧版本也仍能读取未启用时限的计划。
+    if not result["run_timeout_seconds"]:
+        result.pop("run_timeout_seconds")
     return result
 
 

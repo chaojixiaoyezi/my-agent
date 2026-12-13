@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 
+from . import watchdog
 from .delivery_policy import (
     TARGET_DELIVERY_MODES,
     ScheduleDeliveryTargetUnauthorized,
@@ -40,7 +41,23 @@ def delivery_event_key(request, context, *, content="", frozen=None, artifacts=(
         if frozen is not None and frozen.message_metadata.get("scheduler_delivery_event_key"):
             return frozen.message_metadata["scheduler_delivery_event_key"]
         identity = ("idempotency_key", token) if token else ("payload", [content, list(artifacts)])
+    return _delivery_event_digest(identity)
+
+
+def _delivery_event_digest(identity):
     return hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def budget_delivery_sent(repository, run, cached):
+    """首个 wake 快照可能只是未发种子；只核同轮同一 wake 的目标回执。"""
+    if cached and cached.get("external_sent") is True:
+        return True
+    wake_id = run.get("wake_signal_id")
+    if not wake_id or (run.get("delivery") or {}).get("mode") not in TARGET_DELIVERY_MODES:
+        return False
+    key = _delivery_event_digest(("wake_signal_id", wake_id))
+    receipts = repository.delivery_receipts(run["run_id"], event_key=key)
+    return any(row.get("external_sent") is True for row in receipts.values())
 
 
 # LLM: 目标目录来自同owner真实认证绑定；origin走原冻结路由和显式继任链，local仅指向原执行线程，不接任意地址。
@@ -125,7 +142,7 @@ def _context_identity(context):
 
 # LLM: 已发送路线先按可信原回执补账，未发送路线逐一复核当前绑定；某一路撤权不扩大其它路线权限。
 # 函数用途: 建立独立目标计划并把同一绑定的origin别名去重。
-def _alert_delivery_plans(agent, request, context, run, receipts):
+def _alert_delivery_plans(agent, request, context, run, receipts, *, sent_only=False):
     policy = normalize_delivery(run["delivery"])
     specs = delivery_specs(policy, request)
     plans = {}
@@ -133,6 +150,8 @@ def _alert_delivery_plans(agent, request, context, run, receipts):
         token = spec.get("binding_id") or spec["target_kind"]
         prior_key = next((key for key, row in receipts.items() if token in row.get("specs", [])), token)
         previous = receipts.get(prior_key, {})
+        if sent_only and previous.get("external_sent") is not True:
+            continue
         key, target, local, error = prior_key, None, bool(previous.get("local")), ""
         try:
             if previous.get("state") == "committed" or previous.get("external_sent") is True:
@@ -341,15 +360,22 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
             from ..conversation.background_delivery import _uncommitted_delivery
 
             return _uncommitted_delivery('', 'suppressed')
-    if (run.get('makeup_for') and not (frozen and frozen.external_sent)
-            and delivery.task_status(request) in ('active', 'completed')):
+    # 先于多目标 outbox 和本机 transcript。迟到内容只交回调度历史，不生成待发信封。
+    stopped = watchdog.budget_blocks_effect(run, time.time(), kind='delivery')
+    mode = normalize_delivery(run.get("delivery"))["mode"]
+    # 冻结的多目标种子本身不证明外发；先进入只读回执筛选，不能直接放行原目标列表。
+    repair = frozen and (frozen.external_sent or stopped and mode in TARGET_DELIVERY_MODES)
+    if (not repair and
+            (stopped or run.get('makeup_for') and delivery.task_status(request) in ('active', 'completed'))):
         from ..conversation.background_delivery import _uncommitted_delivery
         business, *_ = _credential_safe_business(delivery, request, _business_result(content, options, {}), options)
         return _uncommitted_delivery(project_user_reply(business['content'], finalized=True).content, 'suppressed')
-    if normalize_delivery(run.get("delivery"))["mode"] not in TARGET_DELIVERY_MODES:
+    if stopped:
+        options['repair_sent_budget_receipt'] = True
+    if mode not in TARGET_DELIVERY_MODES:
         topic = _topic_delivery(delivery, request, reconcile_only=options.get('frozen_retry') is not None)
         return (record_one(topic, request, context, content, **options)
-            if topic is not delivery else None)
+            if topic is not delivery or stopped else None)
     if not options.get("deliver") and not options.get("local_transcript_only"):
         return None
     repository = delivery.agent.scheduler_repository
@@ -357,8 +383,11 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
     event_key = delivery_event_key(request, context, content=content, frozen=incoming, artifacts=options.get("delivery_artifacts", ()))
     context = replace(context, idempotency_key=f"scheduler-event:{event_key}")
     receipts = repository.delivery_receipts(run["run_id"], event_key=event_key)
-    targets = _alert_delivery_plans(delivery.agent, request, context, run, receipts)
-    mode = normalize_delivery(run.get('delivery'))['mode']
+    targets = _alert_delivery_plans(delivery.agent, request, context, run, receipts, sent_only=stopped)
+    if stopped and not targets:
+        from ..conversation.background_delivery import _uncommitted_delivery
+
+        return _uncommitted_delivery('', 'suppressed')
     planned_specs = [spec for plan in targets.values() for spec in plan['specs']]
     business, withheld, cred_verified, cred_diagnostics = _credential_safe_business(
         delivery, request, _business_result(content, options, receipts), options)
@@ -408,11 +437,17 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
             and (original_target == key if original_target else target.channel == context.channel and target.target == context.target))
         retry = frozen_owner_delivery(previous["frozen"]) if previous.get("frozen") else incoming if primary_sent else (
             frozen_owner_delivery(seed) if options.get("frozen_retry") is not None else None)
-        if retry is not None and not previous.get("external_sent") and not primary_sent:
+        if stopped:
+            # 即使旧回执只有原 wake 种子，也只能补账；不把它当作新运输交给 sender。
+            retry = replace(retry, external_sent=True, receipt_id=previous.get("receipt_id") or retry.receipt_id)
+        elif retry is not None and not previous.get("external_sent") and not primary_sent:
             retry = replace(retry, external_sent=False, receipt_id="")
         # LLM: 闭包保存当前目标实际状态；只有sent才记external_sent，本地失败也冻原wake，不持锁跨网络或改执行身份。
         # 函数用途: 在canonical前保存目标回执；首条本地路线失败时同样保留整封结果供重投。
         def observe(freeze, *, key=key, target=target, saved=saved):
+            if stopped:
+                # 原目标已签收，补账失败也不能用本次校验结果改写运输事实。
+                return
             sent = freeze.delivery_status == "sent"
             frozen = {"schema_version": "wake-owner-delivery.v2", "task_id": request.task_id, "reason": request.reason,
                 "created_at": time.time(), "content": freeze.content, "delivery_artifacts": list(freeze.delivery_artifacts),
@@ -450,7 +485,8 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
         repository.record_delivery_receipt(run["run_id"], key, {**saved,
             "state": "committed" if commit.persisted and (commit.delivery_status == "sent" or local and commit.delivery_status == "local_only")
                 else "sent" if saved.get("external_sent") else "pending",
-            "delivery_status": commit.delivery_status, "context": _context_identity(target), "message_id": commit.message_id}, event_key=event_key)
+            "delivery_status": "sent" if stopped else commit.delivery_status,
+            "context": _context_identity(target), "message_id": commit.message_id}, event_key=event_key)
         if mode == 'fallback_on_failure' and (commit.persisted or saved.get('external_sent')):
             break
     receipts = repository.delivery_receipts(run["run_id"], event_key=event_key)

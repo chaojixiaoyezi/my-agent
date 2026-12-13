@@ -941,6 +941,20 @@ class SimpleAgent(
             freeze_ctx.seen_ids.update(str(getattr(task, "id", "") or "").strip() for task in runs if getattr(task, "id", ""))
         return runs
 
+    def scheduler_stop_cleanup(self, run, *, cleanup=None):
+        """按 owner 目录和准确取消代次复用停止工位，线程名不暴露 owner 身份。"""
+        import hashlib
+
+        from .gateway_parts.stop_convergence import take_scheduler_cleanup
+
+        identity = (str(self.home_paths.owner_home_dir), run['run_id'], run['cancel_requested_at'])
+        key = 'scheduler:' + hashlib.sha256(repr(identity).encode()).hexdigest()
+        if cleanup is not None:
+            from .gateway_parts.control_service import submit_stop_cleanup
+
+            submit_stop_cleanup(key, cleanup, deduplicate=True)
+        return take_scheduler_cleanup(key)
+
     def stop_freeze_selection_scope(
         self,
         *,
@@ -1286,7 +1300,10 @@ def _build_subagent_manager(agent: SimpleAgent, paths: dict) -> SubAgentManager:
         owner_scope_root=child_owner_scope_root,
         owner_policy_snapshot=lambda: owner_policy_for_new_work(agent).to_dict(),
     )
+    from .scheduler.effect_scope import scheduled_child_deadline
+
     manager.home_paths = agent.home_paths
+    manager.scheduled_child_deadline = partial(scheduled_child_deadline, agent.scheduler_repository)
     # 保留原构造root及准确覆盖路径，每次恢复读取同一配置权威，不从owner或任务目录猜位置。
     manager.recovery_capability_config = partial(
         capability_config_for_paths, root=agent.root, user_path=agent.capability_config_path,

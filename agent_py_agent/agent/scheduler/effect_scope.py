@@ -6,8 +6,11 @@ import hashlib
 import json
 import logging
 import re
+import time
 from contextlib import contextmanager
 from dataclasses import asdict
+
+from . import watchdog
 
 
 # LLM: 只有开始CAS明确未获准才抛此类型；运输已开始后的中断不能冒充not_started。
@@ -31,6 +34,18 @@ _DERIVED_SCHEDULED_ROOT = re.compile(r'(srun_[0-9A-Za-z_]+)-continue-[0-9a-f]{8}
 def _canonical_scheduled_root(value):
     match = _DERIVED_SCHEDULED_ROOT.fullmatch(value)
     return match.group(1) if match else value
+
+
+def scheduled_child_deadline(repository, root_id):
+    # 只从已核实的任务根读取冻结时刻；模型参数和可改写的会话属性都不是权限来源。
+    if not root_id.startswith('srun_'):
+        return None
+    run = repository.get_active_run(_canonical_scheduled_root(root_id), include_clock=False)
+    if run is None or run.get('cancel_requested_at'):
+        from ..runtime_db.operations import RuntimeConflictError
+
+        raise RuntimeConflictError('定时轮次已关闭，不能再创建子代理')
+    return run.get('run_deadline_at')
 
 
 # LLM: 子代理根只取原SubAgentTask.root_id，当前runner上下文不允许以模型自报参数冒充其它run。
@@ -78,6 +93,8 @@ def scheduler_effect_scope(agent, task_id, operation_key, *, kind, allow_termina
         raise SchedulerEffectRejected('SCHEDULER_EFFECT_SOURCE_UNAVAILABLE') from exc
     if candidate is None:
         raise SchedulerEffectRejected('SCHEDULER_EFFECT_SOURCE_UNAVAILABLE')
+    if kind in ('model', 'delivery') and watchdog.budget_blocks_effect(candidate, time.time(), kind=kind):
+        raise SchedulerEffectRejected(watchdog.RUN_BUDGET_CODE)
     if candidate.get('event_source') is None and replay_key is None:
         yield
         return
@@ -89,6 +106,8 @@ def scheduler_effect_scope(agent, task_id, operation_key, *, kind, allow_termina
         else:
             lease = repository.begin_event_effect(candidate, operation_key, kind=kind, allow_terminal=allow_terminal)
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+        if getattr(exc, 'error_code', '') == watchdog.RUN_BUDGET_CODE:
+            raise SchedulerEffectRejected(watchdog.RUN_BUDGET_CODE) from exc
         raise SchedulerEffectRejected('SCHEDULER_EVENT_EFFECT_RETIRED') from exc
     try:
         yield lease if replay_key is not None else None

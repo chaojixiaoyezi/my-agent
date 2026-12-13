@@ -147,6 +147,7 @@ def _record_background_owner_response(
     route_supports_transcript: bool | None = None,
     frozen_retry: FrozenOwnerDelivery | None = None,
     local_transcript_only: bool = False,
+    repair_sent_budget_receipt: bool = False,
     delivery_observer: Callable | None = None,
     delivery_target_key: str = "",
     delivery_event_key: str = "",
@@ -182,7 +183,7 @@ def _record_background_owner_response(
                                               has_attachments=bool(_channel_attachments(delivery_artifacts)), frozen_retry=frozen_retry):
         return _uncommitted_delivery("", block)
     projection = project_user_reply(internal_content, finalized=True)
-    if _background_reply_suppressed(
+    if not (repair_sent_budget_receipt and frozen_retry and frozen_retry.external_sent) and _background_reply_suppressed(
         delivery,
         request,
         delivery_reason=delivery_reason,
@@ -241,6 +242,10 @@ def _record_background_owner_response(
         external_options=_ExternalDeliveryOptions(frozen_retry=frozen_retry, local_transcript_only=local_transcript_only, request=request),
         message_metadata=message_metadata,
     )
+    from ..scheduler.watchdog import RUN_BUDGET_CODE
+
+    if getattr(receipt, 'error_code', '') == RUN_BUDGET_CODE:
+        return _uncommitted_delivery(projection.content, 'suppressed')
     # 投递服务执行最终脱敏，历史保存其回执正文；缺少正文的既有替身保留已净化投影。
     committed_content = str(getattr(receipt, "content", projection.content) or "")
     if delivery_status == "sent":

@@ -308,8 +308,9 @@ def _is_dispatch_runner_candidate(
     if is_retired_audit_run(task):
         return False
     from ...subagents.direct_parent_lifecycle import parent_wait_blocks_dispatch
+    from ...subagents.runner_control import scheduled_remaining
 
-    if parent_wait_blocks_dispatch(task):
+    if scheduled_remaining(task) == 0 or parent_wait_blocks_dispatch(task):
         return False
     if runner_launch_in_progress(task, effective_policy):
         return False

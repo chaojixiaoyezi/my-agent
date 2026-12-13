@@ -137,6 +137,14 @@ def sync_definition_generations(job, previous=None, *, retire=False, installatio
             rule.pop('definition_generation', None)
         else:
             rule['definition_generation'] = generation
+    if result.get('pending_rounds'):
+        current = {str(r['id']) if result.get('rules') else '': definition_generation(r) for r in definitions}
+        pending = {key: item for key, item in result['pending_rounds'].items()
+                   if current.get(key) == item['definition_generation']}
+        if pending:
+            result['pending_rounds'] = pending
+        else:
+            result.pop('pending_rounds')
     coalesced = result.get('coalesced_occurrences')
     if isinstance(coalesced, dict):
         retained = {key: receipt for key, receipt in coalesced.items() if key in active_keys}

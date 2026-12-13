@@ -9,6 +9,7 @@ from copy import deepcopy
 
 from .watchdog import (
     ESCALATION_COUNT,
+    RUN_BUDGET_CODE,
     STALL_CODE,
     STALL_DECISIONS,
     next_notice_time,
@@ -537,7 +538,8 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=(), r
             notices.append(_notice(event, cause_key, text, now))
 
     owner_restarted = (run.get('cancel_cleanup_settlement') or {}).get('source') == 'owner_requested_new_round'
-    stall = run.get('cancel_initiated_by') == 'system' and not owner_restarted
+    budget = run.get('cancel_reason') == RUN_BUDGET_CODE
+    stall = run.get('cancel_initiated_by') == 'system' and not owner_restarted and not budget
     healed = dict(attention.get('self_heal') or {})
     prior_stall = bool(healed.get('consecutive'))
     if stall:
@@ -562,7 +564,7 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=(), r
             return job
         # 部分失败是业务结果；未确认轮次按 Q1 绝不延后或暂停后续轮次；额度用完按额度结算约定「job 周期不动、不自动暂停（节奏交给供应侧的车道暂停）」
         #   （runtime._finish_quota_scheduler_run）：三者都照常按原因提醒一次，但不退避、不暂停，下一个到期照常执行。
-        escalate = not (stall or partial or uncertain or run.get('error_code') == 'PROVIDER_QUOTA_EXHAUSTED')
+        escalate = not (budget or stall or partial or uncertain or run.get('error_code') == 'PROVIDER_QUOTA_EXHAUSTED')
         cause = failure_cause_key(run)
         if episode.get('cause_key') == cause:
             episode = {**episode, 'count': int(episode.get('count') or 0) + 1, 'last_at': now}
@@ -589,7 +591,16 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=(), r
                 overflow = previous_overflow + undecided_dropped
                 attention['uncertain_overflow'] = overflow
             attention['uncertain'] = items
-        if repair_question:
+        if budget:
+            # 时限按轮提醒，不创建停滞升级、补跑或下一轮恢复提醒。
+            attention.pop('episode', None)
+            if policy['notify_on_uncertain' if uncertain else 'notify_on_failure']:
+                saved = '，部分结果已保留在本轮记录中' if run.get('response') else ''
+                pending = '，合并漏检的时段仍待核对' if (updated.get('pending_rounds') or {}).get(run.get('rule_id') or '') else ''
+                unknown = '，尚未确认的操作不会自动重做' if uncertain else ''
+                tell('run_budget', str(run['run_id']), f"监控「{monitor_name(job)}」本轮达到执行时限，"
+                     f"已请求停止未完成的工作{saved}{pending}{unknown}。")
+        elif repair_question:
             escalate = False
             notices.append(_notice('script_repair', cause, repair_question, now))
         elif stall:

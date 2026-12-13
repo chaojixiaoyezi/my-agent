@@ -1929,6 +1929,8 @@ class _SchedulerRunOperations:
             from .event_sources import event_run_current
             if not event_run_current(self._require_job(store, run['job_id']), run):
                 raise SchedulerConflictError('事件订阅已停止或更新')
+            if watchdog.budget_expired(run, current):
+                raise SchedulerConflictError('定时轮次已到执行时限，不能重新开工')
             from .monitor_state import record_run_start
             record_run_start(self, store, run, current)
             if not run.get('watchdog'):
@@ -1945,10 +1947,13 @@ class _SchedulerRunOperations:
                 run = {**run, "execution_root_ref": deepcopy(execution_root_ref)}
             if skill_refs is not None and not run.get('started_at'):
                 run = {**run, 'skill_refs': _normalize_skill_refs(skill_refs)}
+            started = float(run.get("started_at") or current)
+            if run.get("run_timeout_seconds") and not run.get("run_deadline_at"):
+                run = {**run, "run_deadline_at": started + run["run_timeout_seconds"]}
             store["runs"][run_id] = {
                 **run,
                 "status": "running",
-                "started_at": float(run.get("started_at") or current),
+                "started_at": started,
                 "updated_at": current,
             }
             self._write_store_unlocked(store, admission)
@@ -2002,6 +2007,8 @@ class _SchedulerRunOperations:
         current = _now(result.now)
         with self._mutation_scope() as (store, admission):
             run = self._require_claim(store, run_id, claim_id)
+            if watchdog.budget_expired(run, current):
+                raise SchedulerConflictError('定时轮次已到执行时限，等待原轮撤权收口')
             terminal = _terminal_run_payload(run, result, now=current)
             self._record_terminal_unlocked(store, run, terminal, now=current)
             self._write_store_unlocked(store, admission, history_records=[terminal])
@@ -2013,7 +2020,7 @@ class _SchedulerRunOperations:
         """在实际固定的目标调用前随原 claim 撤权，旧代或已取消的调用不能越过此边界。"""
         with self._mutation_scope() as (store, admission):
             run = self._require_claim(store, run_id, claim_id)
-            if run.get('cancel_requested_at') or run['status'] != 'running':
+            if run.get('cancel_requested_at') or run['status'] != 'running' or watchdog.budget_expired(run, time.time()):
                 raise SchedulerConflictError('本轮已停止，定时目标尚未开始')
             store['runs'][run_id] = {**run, 'target_start': {'phase': 'started', 'effects': effects,
                 'operation': operation, 'definition': target['execution_definition_ref'], 'epoch': run['claim_epoch']}}
@@ -2083,7 +2090,8 @@ class _SchedulerRunOperations:
                 updated = record_pickup(updated, terminal['scheduled_for'], now, skipped=True)
             automatic_stop = (terminal.get('cancel_initiated_by') == 'system' and
                               (terminal.get('cancel_cleanup_settlement') or {}).get('source') != 'owner_requested_new_round')
-            if automatic_stop:
+            updated = _pending_rounds_after(updated, terminal)
+            if automatic_stop and terminal.get('cancel_reason') != watchdog.RUN_BUDGET_CODE:
                 updated = register_stall(store, updated, terminal, now)
             question = ''
             if not automatic_stop and terminal['status'] == 'failed':
@@ -2092,7 +2100,7 @@ class _SchedulerRunOperations:
                 frozen_notice_ids={i for batch in _notice_batches(store).values()
                                    for i in batch['members'].get(job_id, ())})
             update_attention_due(store, store["jobs"][job_id], now)
-            if automatic_stop:
+            if automatic_stop and terminal.get('cancel_reason') != watchdog.RUN_BUDGET_CODE:
                 from .monitor_state import register_shared_decisions
                 register_shared_decisions(store, now)
 
@@ -2483,7 +2491,8 @@ class _SchedulerWaitingRunOperations:
                 if current.get('cancel_requested_at'):
                     return None
                 updated.update(cancel_requested_at=cancel_at, cancel_initiated_by='system',
-                               cancel_reason=watchdog.STALL_CODE, cancel_cleanup_confirmed=False,
+                               cancel_reason=(watchdog.RUN_BUDGET_CODE if watchdog.budget_expired(current, cancel_at)
+                                              else watchdog.STALL_CODE), cancel_cleanup_confirmed=False,
                                status='waiting', claim_id='', claim_expires_at=0,
                                waiting_since=current.get('waiting_since') or cancel_at)
             store['runs'][key] = updated
@@ -2571,6 +2580,8 @@ class _SchedulerWaitingRunOperations:
                 raise SchedulerConflictError("scheduler run is not waiting for task completion")
             if expected_waiting is not None and run != expected_waiting:
                 raise SchedulerConflictError("定时运行的等待状态已变化，请从当前任务与取消记录重新核对。")
+            if watchdog.budget_expired(run, current):
+                raise SchedulerConflictError('定时轮次已到执行时限，等待原轮撤权收口')
             if cancel_settlement is not None:
                 # 停止重试退避到上限后的系统结清：结清回执与终态同一事务落账，只收口取消已请求而清理仍未确认的原行。
                 if not run.get("cancel_requested_at") or (run.get("cancel_cleanup_confirmed") is True
@@ -3866,6 +3877,13 @@ class _SchedulerRecordParsing:
             binding = normalize_notification_binding(raw.get('notification_binding'))
             if binding is not None and binding['owner'] != self.owner:
                 raise ValueError('notification owner')
+            timeout = raw.get('run_timeout_seconds', 0)
+            if type(timeout) is not int or not 0 <= timeout <= 604800:
+                raise ValueError('run timeout')
+            deadline = raw.get('run_deadline_at')
+            if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)
+                    or not timeout or not raw.get('started_at') or deadline != raw['started_at'] + timeout):
+                raise ValueError('run deadline')
             requested = raw.get('cancel_requested_at', 0)
             if (isinstance(requested, bool) or not isinstance(requested, (int, float))
                     or not math.isfinite(requested) or requested < 0
@@ -3878,6 +3896,10 @@ class _SchedulerRecordParsing:
             if type(generation) is not int or generation < 1:
                 raise ValueError('definition generation')
             parsed['definition_generation'] = generation
+            if 'pending_rounds' in raw:
+                _validate_pending_round(raw['pending_rounds'])
+                if raw.get('misfire_policy') != 'coalesce':
+                    parsed.pop('pending_rounds')
             return parsed, ""
         except (TypeError, ValueError):
             return None, "SCHEDULER_RUN_INVALID"
@@ -5491,6 +5513,7 @@ def _reserved_run(
         raise SchedulerConflictError('脚本出错，监控正在等用户决定，未重跑。请先确认修改或暂停。')
     run_id = f"srun_{uuid.uuid4().hex}"
     execution = normalize_execution(job.get("execution"))
+    policy = normalize_policy(job.get("policy"))
     payload = {
         "schema_version": _RUN_SCHEMA,
         "run_id": run_id,
@@ -5522,9 +5545,9 @@ def _reserved_run(
         "trigger": trigger,
         "scheduled_for": float(scheduled_for),
         "dispatch_after": float(dispatch_after),
-        "queue_deadline_at": now + normalize_policy(job.get("policy"))["queue_timeout_seconds"]
-                             if normalize_policy(job.get("policy"))["queue_timeout_seconds"] else 0.0,
-        "misfire_policy": normalize_policy(job.get("policy"))["misfire"],
+        "queue_deadline_at": now + policy["queue_timeout_seconds"] if policy["queue_timeout_seconds"] else 0.0,
+        **({"run_timeout_seconds": policy["run_timeout_seconds"]} if policy.get("run_timeout_seconds") else {}),
+        "misfire_policy": policy["misfire"],
         "lateness_seconds": max(0.0, now - scheduled_for),
         "status": "queued",
         "wake_signal_id": "",
@@ -5542,6 +5565,10 @@ def _reserved_run(
         "error_code": "",
         "error_message": "",
     }
+    pending = (job.get('pending_rounds') or {}).get(payload['rule_id'])
+    if (trigger == 'due' and policy['misfire'] == 'coalesce' and pending
+            and pending['definition_generation'] == payload['definition_generation']):
+        payload['pending_rounds'] = deepcopy(pending)
     # 旧定义在锁内提交时接管，锁外草稿须保留缺字段与显式空列表的区别。
     if "credential_targets" in job:
         payload["credential_targets"] = job["credential_targets"].copy()
@@ -5627,6 +5654,39 @@ def _advance_after_misfire(job: dict[str, object], now: float) -> dict[str, obje
         "last_run_status": "skipped",
         "last_error_code": "SCHEDULER_MISFIRE_GRACE_EXPIRED",
     }
+
+
+def _pending_rounds_after(job, run):
+    # 每条规则一段待核实的时间范围，不展开积压，也不自动重放可能有副作用的旧轮。
+    # 原轮过期被系统撤权，不能用 run_matches_definition 把它算成已完成。
+    if run.get('trigger') != 'due':
+        return job
+    key = run.get('rule_id') or ''
+    pending = dict(job.get('pending_rounds') or {})
+    if run.get('status') == 'done' and run.get('pending_rounds') and pending.get(key) == run['pending_rounds']:
+        pending.pop(key)
+    elif run.get('cancel_reason') == watchdog.RUN_BUDGET_CODE and run.get('misfire_policy') == 'coalesce':
+        view = next((r for r in job.get('rules') or () if r['id'] == key), None) if key else job
+        if (not view or definition_generation(view) != run.get('definition_generation')
+                or normalize_policy(view.get('policy'))['misfire'] != 'coalesce'):
+            return job
+        schedule = view.get('schedule') or {}
+        if schedule.get('kind') not in ('every', 'cron'):
+            return job
+        start = run['scheduled_for']
+        previous = run.get('pending_rounds') or {}
+        if not previous and compute_next_run(schedule, after=start) > run['started_at']:
+            return job
+        pending[key] = {'from_at': min(start, previous.get('from_at', start)), 'through_at': run['started_at'],
+                        'run_id': run['run_id'], 'definition_generation': run['definition_generation']}
+    else:
+        return job
+    updated = dict(job)
+    if pending:
+        updated['pending_rounds'] = pending
+    else:
+        updated.pop('pending_rounds', None)
+    return updated
 
 
 def _current_monitor_definition(job, run):
@@ -6175,6 +6235,45 @@ def validate_scheduler_store(payload, load_error, owner):
 
 
 # 同一规范解析器供原Repository和只读投影恢复复用，不创建执行宿主。
+def _validate_pending_round(item):
+    # 对齐唤醒展示的时钟范围；异常统一留给 job/run 原有的坏行隔离。
+    if not isinstance(item, dict):
+        raise ValueError('pending round')
+    start, end = item.get('from_at'), item.get('through_at')
+    generation, origin = item.get('definition_generation'), item.get('run_id')
+    if (type(generation) is not int or generation < 1 or not isinstance(origin, str)
+            or not re.fullmatch(r'srun_[0-9A-Za-z_]+', origin)):
+        raise ValueError('pending round identity')
+    for stamp in (start, end):
+        if type(stamp) not in (int, float) or stamp < 0 or (type(stamp) is float and not math.isfinite(stamp)):
+            raise ValueError('pending round timestamp')
+        try:
+            time.localtime(stamp)
+        except (OSError, OverflowError, ValueError) as exc:
+            raise ValueError('pending round timestamp') from exc
+    if start > end:
+        raise ValueError('pending round interval')
+
+
+def _parse_job_pending_rounds(job):
+    pending = job['pending_rounds']
+    views = {rule['id']: rule for rule in job.get('rules') or ()} or {'': job}
+    if not isinstance(pending, dict) or not pending.keys() <= views.keys():
+        raise ValueError('pending round rules')
+    kept = {}
+    for key, item in pending.items():
+        _validate_pending_round(item)
+        # 老版本曾给 skip 轮写出合法形状的假窗口；读适配只保留仍适用的合并义务。
+        view = views[key]
+        if (normalize_policy(view.get('policy'))['misfire'] == 'coalesce'
+                and definition_generation(view) == item['definition_generation']):
+            kept[key] = item
+    if kept:
+        job['pending_rounds'] = kept
+    else:
+        job.pop('pending_rounds')
+
+
 def parse_scheduler_job(raw, owner):
     if isinstance(raw, MappingProxyType):
         raw = _thaw_store_payload(raw)
@@ -6232,6 +6331,9 @@ def parse_scheduler_job(raw, owner):
             raise ValueError("job version")
         from .event_source_lifecycle import validate_event_job
         validate_event_job(raw)
-        return adapt_definition_generations(raw), ""
+        job = adapt_definition_generations(raw)
+        if 'pending_rounds' in job:
+            _parse_job_pending_rounds(job)
+        return job, ""
     except (TypeError, ValueError, ScheduleValidationError):
         return None, "SCHEDULER_JOB_INVALID"

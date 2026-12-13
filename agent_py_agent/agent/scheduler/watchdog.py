@@ -41,6 +41,9 @@ SHARED_MIN_PERCENT = 50
 # 补跑通过原队列额外打散一分钟。
 MAKEUP_JITTER_SECONDS = 60
 
+# 轮次截止后只等原资源的清理回执五秒；超时保留取消墓碑，不推迟后续轮次。
+RUN_CLEANUP_GRACE_SECONDS = 5
+RUN_BUDGET_CODE = 'SCHEDULER_RUN_BUDGET_EXHAUSTED'
 STALL_CODE = 'SCHEDULER_OUTPUT_STALLED'
 UNKNOWN_CODE = 'SCHEDULER_RUN_OUTCOME_UNKNOWN'
 
@@ -95,7 +98,28 @@ def queued_pickup_at(run, job):
     return run['scheduled_for'] + remaining * schedule['every_seconds'] if remaining > 0 else 0
 
 
+def budget_expired(run, now):
+    deadline = run.get('run_deadline_at')
+    return bool(deadline and now >= deadline and not run.get('cancel_requested_at'))
+
+
+def budget_blocks_effect(run, now, *, kind):
+    # 按时完成但渠道暂时拒收的轮次，执行时限不抹去已存在的投递义务。
+    if run.get('cancel_reason') == RUN_BUDGET_CODE:
+        return True
+    return budget_expired(run, now) and not (kind == 'delivery' and run.get('ended_at'))
+
+
 def check_at(run, job, next_slot):
+    # 活动期限一次冻结，进度、供应侧退避或已开工后让回队列均不能推迟它。
+    due = _observation_at(run, job, next_slot)
+    deadline = run.get('run_deadline_at')
+    if deadline and not run.get('cancel_requested_at'):
+        return min(due, deadline) if due else deadline
+    return due
+
+
+def _observation_at(run, job, next_slot):
     if run.get('status') == 'queued':
         return queued_pickup_at(run, job)
     if run.get('cancel_requested_at') and run.get('cancel_initiated_by') != 'system':
@@ -120,7 +144,7 @@ def defer_read(watch, now, error):
 STALL_DECISIONS = frozenset({'stall_escalation', 'stall_uncertain', 'wake_read_unavailable'})
 # 单个监控的变更和延迟按原会话投递，不与跨监控的停滞裁决合并。
 JOB_WAKE_EVENTS = frozenset({'monitor_changed', 'pickup_delay', 'model_paused', 'space_paused', 'model_fallback',
-                             'script_repair', 'creator_pause'})
+                             'script_repair', 'creator_pause', 'run_budget'})
 
 
 def next_notice_time(job, now, *, events=STALL_DECISIONS | JOB_WAKE_EVENTS):

@@ -11,6 +11,7 @@ from copy import copy, deepcopy
 from dataclasses import asdict, replace
 from functools import partial
 
+from . import watchdog
 from .delivery_policy import TARGET_DELIVERY_MODES
 from .effect_scope import _canonical_scheduled_root
 from .execution_policy import (
@@ -1127,8 +1128,9 @@ def execution_run(agent, request) -> dict | None:
             candidate = repository.effect_run(run_id)
             wake = getattr(request, 'wake_signal', None) or {}
             cached = (wake.get('metadata') or {}).get('owner_delivery')
-            if candidate is not None and (candidate.get('event_source') is not None or cached
-                    and (candidate.get('delivery') or {}).get('mode') in TARGET_DELIVERY_MODES):
+            if candidate is not None and (candidate.get('event_source') is not None
+                    or candidate.get('cancel_reason') == watchdog.RUN_BUDGET_CODE
+                    or cached and (candidate.get('delivery') or {}).get('mode') in TARGET_DELIVERY_MODES):
                 run = candidate
             elif cached:
                 # P1-1：本轮已收口、投递仍 pending 时，同一唤醒重投冻结结果仍按原运行的来源线程与绑定核对，
@@ -1310,7 +1312,9 @@ def resolve_delivery(agent, thread, request, channel: str, target: str):
 # 函数用途: 核原来源后继或多线认证目标与事件代次；已发送目标只按原outbox补账，不授权任意目标。
 def validate_delivery_origin(agent, request, context, *, admitted_completion=False) -> bool:
     run = execution_run(agent, request)
-    if run is not None and not admitted_completion and not agent.scheduler_repository.event_run_is_current(run):
+    if run is not None and not admitted_completion and (
+            watchdog.budget_blocks_effect(run, time.time(), kind='delivery')
+            or not agent.scheduler_repository.event_run_is_current(run)):
         return False
     if run is not None and scheduled_local_delivery(agent, request):
         return context.thread_id == run["thread_id"] and context.channel == "internal" and context.target == run["thread_id"]
