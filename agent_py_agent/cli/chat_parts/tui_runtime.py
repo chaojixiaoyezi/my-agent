@@ -1334,6 +1334,7 @@ class _TuiBackgroundActivityRuntimeMixin:
             adapter = next((value for local_id, value in self._completing_turns.items()
                             if self._foreground_gateway_bindings.get(local_id) == normalized), None)
             if (adapter is not None and adapter._displayed_response_text
+                    and (completed or adapter._terminal_response_text)
                     and normalized not in self._recovered_gateway_requests):
                 self._delivered_foreground_requests.add(
                     (normalized, adapter._thread_id, adapter._conversation_reset_generation))
@@ -3068,17 +3069,13 @@ class TuiTurnEventAdapter:
             )
         return True
 
-    # LLM: typed summary确认终态；首次计时优先用网关数字，稳定请求后缀幂等去重，运输未知保留 request_id 等摘要且不误结算。
+    # LLM: typed summary确认终态；首次计时优先用网关数字，稳定请求后缀幂等去重，运输未知只提示一次并交还同页后台消息流，不输出客户端错误。
     # 函数用途: 发布确认终态和消息流计时尾标，保留旧 CLI 文本合同；温和提示不发红字 turn_failed。
     def _publish_turn_terminal(self, summary: TuiTurnSummary) -> None:
         if summary.outcome_unknown:
-            detail = str(summary.error or "").strip()
-            console_msg = "最终状态待确认，请查询原请求；本地观察退出不表示任务结束。"
-            if detail:
-                console_msg = f"{console_msg}（{detail}）"
             with self.runtime._lock:
                 if self._display_current():
-                    self.runtime.write_console(console_msg)
+                    self.runtime.write_console("暂时没能确认这次回复，稍后收到时会自动显示在这里。")
             self._publish("turn_observation_ended", "updated", self.turn_block_id, {}, request_id=self.request_id)
             return
         if summary.interrupted:

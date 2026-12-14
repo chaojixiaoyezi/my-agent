@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2074,
+  "count": 2076,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -16074,6 +16074,22 @@
       "unit": "个",
       "category": "上限预算",
       "description": "LLM: 已确认身份集合上界:确认是终态,条目只保留最近若干条身份即可挡住现实的迟到/重放事件。"
+    },
+    {
+      "name": "_CONFIRM_REPLY_SECONDS",
+      "file": "agent_py_agent/cli/chat_parts/tui_worker_paths.py",
+      "value": 180.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "首次失联后仅给原观察器一段前台确认时间；之后由现有的同会话消息页继续显示。"
+    },
+    {
+      "name": "_CONFIRM_RETRY_SECONDS",
+      "file": "agent_py_agent/cli/chat_parts/tui_worker_paths.py",
+      "value": 5.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": ""
     },
     {
       "name": "DAEMON_COUNT",

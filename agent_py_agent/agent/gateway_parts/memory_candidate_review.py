@@ -147,11 +147,14 @@ def _save_receipt(paths, receipt, details, *, error=''):
     return result
 
 
+_MEMORY_UNCONFIRMED = "暂时无法确认这次记忆变更是否生效，系统不会重复操作。"
+
+
 # LLM: 纯投影原业务状态/文案，不改transport或写文件；不能由文案推导授权。
 # 函数用途: 为同一预览取消、消费和实际晋升结果生成原控制回执。
 def _preview_receipt_result(details, *, error=''):
     state = details['state']
-    message = {'consumed_unknown': '操作结果未确认，禁止重放；请查询原候选和正式记忆。',
+    message = {'consumed_unknown': _MEMORY_UNCONFIRMED,
                'completed': '已按预览确认正式保存。', 'rejected': '已拒绝该候选，未提交正式内容。',
                'cancelled': '已取消本次预览，候选保持原状态。',
                'not_committed': '正式内容未提交，请核对原因后重新预览。'}[state]
@@ -224,7 +227,8 @@ def _resolve_preview(services, paths, command, scope, thread_id):
         except ValueError:
             return memory_control_failure('MEMORY_PREVIEW_BINDING_MISMATCH')
         if details['state'] != 'preview' or command.operation == 'receipt':
-            return _result(receipt.result['ok'], receipt.result['message'], details, receipt.result.get('error_code', ''))
+            message = _MEMORY_UNCONFIRMED if details['state'] == 'consumed_unknown' else receipt.result['message']
+            return _result(receipt.result['ok'], message, details, receipt.result.get('error_code', ''))
         if not details['issued_at'] <= time.time() < details['expires_at']:
             return memory_control_failure('MEMORY_PREVIEW_EXPIRED')
         if command.operation == 'cancel':
@@ -267,8 +271,7 @@ def _apply_review(services, paths, receipt, details, candidate, action):
         return _save_receipt(paths, receipt, finished, error='' if result.promoted else result.reason_code)
     except Exception:
         # 任一步可能已提交；保留原耐久unknown，不在错误出口重新读写候选或暴露异常正文。
-        return _result(False, '操作结果未确认，禁止重放；请查询原候选和正式记忆。',
-                       details, 'MEMORY_CONTROL_RESULT_UNKNOWN')
+        return _result(False, _MEMORY_UNCONFIRMED, details, 'MEMORY_CONTROL_RESULT_UNKNOWN')
 
 
 # LLM: 仅认证直接控制组合根调用；所有读写保持同owner，错误不能把候选改成成功或回退到模型。

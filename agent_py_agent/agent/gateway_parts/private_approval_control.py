@@ -337,7 +337,7 @@ def private_approval_status(receipt):
     if receipt.state == 'terminal_unknown':
         return {'ok': False, 'status': 'unknown', 'operation_id': receipt.operation_id,
                 'decision': 'pending', 'error_code': 'CONTROL_OPERATION_DELIVERY_UNKNOWN',
-                'message': '原审批点击的结果尚未确认；系统不会重复批准，请查询原任务状态。'}
+                'message': '暂时无法确认这次审批是否生效，系统不会重复批准。'}
     return {'ok': True, 'status': 'queued', 'operation_id': receipt.operation_id, 'decision': 'pending',
             'message': '审批点击已受理，仍待原执行者核验；尚未批准或拒绝本次调用。'}
 

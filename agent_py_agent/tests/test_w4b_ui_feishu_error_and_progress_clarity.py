@@ -505,7 +505,7 @@ def test_tui_gateway_failure_echoes_the_submitted_request_id_never_the_record_id
     assert "record-internal-id" not in summary.error
 
 
-def test_tui_runtime_normal_progress_and_timeout_request_id_preserved() -> None:
+def test_tui_runtime_normal_progress_and_unknown_timeout_hides_request_id() -> None:
     runtime = TuiRuntime("w4b-runtime")
     runtime.enqueue_prompt("req-norm", "hello", queued=False)
     turn = runtime.begin_turn("req-norm")
@@ -530,7 +530,8 @@ def test_tui_runtime_normal_progress_and_timeout_request_id_preserved() -> None:
         ),
     )
     snap = runtime.store.snapshot()
-    assert any(b.role == "system" and "gw-timeout-99" in b.text for b in snap.stable_blocks)
+    assert not any("gw-timeout-99" in b.text or "请查询" in b.text for b in snap.stable_blocks)
+    assert sum(b.role == "system" and "没能确认" in b.text for b in snap.stable_blocks) == 1
 
 
 def test_tui_worker_empty_exception_and_local_worker_code_mapping(monkeypatch: pytest.MonkeyPatch) -> None:

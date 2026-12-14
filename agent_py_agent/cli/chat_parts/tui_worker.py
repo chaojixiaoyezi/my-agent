@@ -197,6 +197,12 @@ def _tui_prepare_gateway_job(cfg: TuiWorkerConfig, job: Any) -> None:
 # stop_event 只在任务之间检查，不能唤醒空闲的 get()；退出还必须调用 jobs.shutdown()。
 # 函数用途: 后台循环串行处理聊天任务，必要时保证完整 prompt 先于最终回答显示。
 def _tui_worker_body(cfg: TuiWorkerConfig) -> None:
+    from ...agent.gateway_parts.request_http_client import (
+        GatewayAskSubmissionRejected,
+        GatewayAskSubmissionUnconfirmed,
+    )
+    from .tui_worker_paths import _ConfirmationDenied, _recheck_submission, _rejection_reason
+
     runtime = _required_runtime(cfg)
     while not cfg.stop_event.is_set():
         try:
@@ -209,12 +215,14 @@ def _tui_worker_body(cfg: TuiWorkerConfig) -> None:
         except Exception as exc:  # noqa: BLE001 - submission failure still closes this queued turn.
             prepare_error = exc
         _tui_update_running_state(cfg, job)
+        reserved = isinstance(prepare_error, (GatewayAskSubmissionRejected, GatewayAskSubmissionUnconfirmed, _ConfirmationDenied))
         with runtime._lock:
             generation = runtime.conversation_reset_generation
             turn_adapter = runtime.begin_turn(
                 job.request_id,
                 task_progress_generation_id=(
                     str(getattr(job, "gateway_request_id", "") or "").strip()
+                    or (prepare_error.request_id if reserved else "")
                     or job.request_id
                 ),
                 defer_assistant_display=bool(getattr(job, "show_prompt", False)),
@@ -223,13 +231,19 @@ def _tui_worker_body(cfg: TuiWorkerConfig) -> None:
         response_recorded = False
         summary = TuiTurnSummary(ok=False, error="TUI worker did not produce a result")
         try:
-            if prepare_error is not None:
+            if isinstance(prepare_error, GatewayAskSubmissionUnconfirmed):
+                _recheck_submission(cfg, job, prepare_error)
+            elif prepare_error is not None:
                 raise prepare_error
             agent_response_text, response_recorded, summary = _tui_process_job(
                 cfg,
                 job,
                 turn_adapter,
             )
+        except _ConfirmationDenied as exc:
+            summary = TuiTurnSummary(ok=False, error=str(exc))
+        except GatewayAskSubmissionRejected as exc:
+            summary = TuiTurnSummary(ok=False, error=_rejection_reason(exc))
         except InterruptedError:
             remote = bool(getattr(cfg, "use_gateway", False))
             summary = TuiTurnSummary(ok=False, interrupted=not remote, outcome_unknown=remote)
@@ -243,7 +257,11 @@ def _tui_worker_body(cfg: TuiWorkerConfig) -> None:
             raw = redact_sensitive_text(str(exc)).strip()
             empty_oserror = isinstance(exc, OSError) and not (exc.strerror or "").strip()
             detail = "" if empty_oserror else raw
-            if not detail:
+            if exc is prepare_error and cfg.use_gateway and isinstance(exc, PermissionError):
+                detail = "没有权限发送这条消息，系统没有接收。"
+            elif exc is prepare_error and cfg.use_gateway and isinstance(exc, ConnectionError):
+                detail = "暂时连不上服务，这条消息没有送达。"
+            elif not detail:
                 detail = f"执行异常（{type(exc).__name__}{errno_part}），请稍后重试或查看运行日志。"
             summary = TuiTurnSummary(ok=False, error=detail)
         finally:

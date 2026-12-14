@@ -457,8 +457,9 @@ def test_durable_gateway_job_keeps_receipt_across_gateway_restart(tmp_path, monk
             tui_worker_paths._worker_gateway_path(ctx)
         assert not polls
     elif not terminal_ready:
-        with pytest.raises(TimeoutError, match="gwreq-existing"):
-            tui_worker_paths._worker_gateway_path(ctx)
+        monkeypatch.setattr(tui_worker_paths, "_CONFIRM_REPLY_SECONDS", 0)
+        text, _, summary = tui_worker_paths._worker_gateway_path(ctx)
+        assert not text and summary.outcome_unknown and not summary.error
     else:
         text, _recorded, summary = tui_worker_paths._worker_gateway_path(ctx)
         assert text == "原请求的最终回复" and summary.ok

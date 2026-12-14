@@ -76,7 +76,7 @@ def _advance(manager, message_id, state):
 
 @pytest.mark.parametrize("chat_type", ["p2p", "group"])
 @pytest.mark.parametrize(("status", "code", "reason", "action"), [
-    (409, "IDEMPOTENCY_CONFLICT", "标识", "/new"),
+    (409, "IDEMPOTENCY_CONFLICT", "标识", "冲突"),
     (413, "GATEWAY_INBOX_PAYLOAD_TOO_LARGE", "上限", "精简"),
     (400, "GATEWAY_WORKSPACE_INVALID", "工作目录", "核对"),
 ])
@@ -93,6 +93,7 @@ def test_refused_head_replies_and_releases_queued_new(tmp_path, chat_type, statu
         assert receipt == {"ok": False, "kind": "input_error", "error_code": code, "message": message}
         assert all(word in message for word in (code, reason, "未受理", action))
         assert "internal-detail-canary" not in message
+        assert "/status" not in message and "/new" not in message
         _advance(manager, "om_head", "submitted")
         assert [reply.content for _, reply in adapter._send_calls] == [message]
         for state in ("prepared", "payload_ready", "submitted"):

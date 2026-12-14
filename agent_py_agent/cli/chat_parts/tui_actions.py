@@ -982,7 +982,7 @@ def _steer_unconfirmed_notice(text: str) -> str:
     preview = " ".join(str(text or "").split())
     if len(preview) > 32:
         preview = preview[:31].rstrip() + "…"
-    base = "插话未获模型确认，已停止等待，不会自动重发；如仍需要请重新发送"
+    base = "这条插话未获模型确认，为避免重复，我不会自动重发"
     return f"{base}：{preview}" if preview else base
 
 

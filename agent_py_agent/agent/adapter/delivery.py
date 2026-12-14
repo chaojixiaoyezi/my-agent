@@ -1917,6 +1917,16 @@ class GatewayReplyDeliveryWorker(
                 state = str(self._poll_input_receipt(record) or "").strip().lower()
                 if state in {"pending", "active_pending"}:
                     return None
+                if state == "standalone_unknown":
+                    # 回执已结算不代表没有答案。仍在原 claim 上交付，不从旁路发送或切换请求。
+                    response = self._poll_response(record)
+                    if response is not None:
+                        return partial(self._deliver_final, text=response)
+                    if not record.created_at or time.time() - record.created_at < 180:
+                        return None
+                    state = "input_unconfirmed"
+                if state == "input_unconfirmed":
+                    return partial(self._deliver_final, text="暂时无法确认这条消息的处理结果，系统不会重复提交。")
                 return lambda claimed: self._process_input_receipt(claimed, state)
             if record.watch_kind == "control_receipt":
                 return self._observe_control(record, initial_controls=initial_controls)
