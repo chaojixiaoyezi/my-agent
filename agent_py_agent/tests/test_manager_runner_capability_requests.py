@@ -119,6 +119,8 @@ def _sample_task_fields(tmp_path) -> dict:
         "latest_summary": "",
         "budget_used": {},
         "checkpoint_ref": "",
+        "child_ids": [],
+        "attributes": {},
         "capability_requests": [],
         "capability_grants": [],
         "allowed_tools": ["tool_a", "tool_b"],

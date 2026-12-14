@@ -180,7 +180,9 @@ def test_edits_publish_renamed_script_and_skill(history):
         {'kind': 'script', 'id': script['script_id'], 'new_id': 'renamed_script', 'title': '改名脚本', 'body': 'def main(inputs: dict) -> dict:\n    return {"ok": True}\n'},
         {'kind': 'skill', 'id': skill['name'], 'new_id': 'renamed_skill'}])
     assert ScriptStore(home).get_script('renamed_script')
-    assert (home / 'skills/renamed_skill/SKILL.md').exists()
+    skill_path = home / 'skills/learned/renamed_skill/SKILL.md'
+    assert 'name: "renamed_skill"' in skill_path.read_text(encoding='utf-8').splitlines()
+    assert not (home / 'skills/learned' / skill['name']).exists()
 
 
 # LLM: 编辑后重名不能覆盖字典中的前一个候选，失败前不得发表任何脚本。

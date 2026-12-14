@@ -74,17 +74,36 @@ def test_batch3_uncertain_effects_and_read_only_backoff_preserve_concrete_codes(
     groups = {
         (RecoveryAction.MANUAL_REVIEW, False): (
             "SKILL_LEARNING_REQUEST_CORRUPT", "REVIEW_DISPATCH_CHILD_STATUS_UNKNOWN", "REVIEW_DISPATCH_HISTORY_LIMIT",
-            "WORKFLOW_QUEUE_TICKET_UNCONFIRMED", "WORKFLOW_QUEUE_START_EFFECT_UNCONFIRMED",
-            "WORKFLOW_QUEUE_RECOVERY_UNAVAILABLE", "SCRIPT_WINDOWS_PROCESS_TREE_UNOBSERVED"),
-        (RecoveryAction.REPORT_BLOCKER, False): ("SKILL_LEARNING_CONFIG_UNAVAILABLE", "WORKFLOW_QUEUE_AUTHORIZATION_CHANGED"),
+            "SCRIPT_WINDOWS_PROCESS_TREE_UNOBSERVED"),
+        (RecoveryAction.REPORT_BLOCKER, False): ("SKILL_LEARNING_CONFIG_UNAVAILABLE",),
         (RecoveryAction.REQUEST_USER_INPUT, False): ("SKILL_LEARNING_OBSERVE_ONLY",),
-        (RecoveryAction.CHANGE_STRATEGY, False): ("REVIEW_PENDING_BINDING_STALE", "WORKFLOW_QUEUED_INITIAL_START_CANNOT_BE_REPLACED"),
+        (RecoveryAction.CHANGE_STRATEGY, False): ("REVIEW_PENDING_BINDING_STALE",),
         (RecoveryAction.RETRY_AFTER_BACKOFF, True): ("SKILL_PROPOSAL_INDEX_BUSY", "SKILL_PROPOSAL_INDEX_WARMING"),
     }
     for (action, retryable), codes in groups.items():
         for code in codes:
             contract = error_contract(code)
             assert (contract.code, contract.retryable, contract.recommended_action) == (code, retryable, action.value)
+
+
+def test_dispatch_delivery_and_tool_diagnostics_never_authorize_replay():
+    from agent_py_agent.agent.contracts.error_taxonomy import error_contract
+
+    expected = {
+        "CHANNEL_RECIPIENT_REJECTED": RecoveryAction.REPAIR_CHANNEL,
+        "LOCAL_MODEL_STORE_BUSY": RecoveryAction.REPORT_BLOCKER,
+        "MODEL_PREFLIGHT_TIMEOUT": RecoveryAction.REPORT_BLOCKER,
+        "SCHEDULER_HEARTBEAT_START_FAILED": RecoveryAction.REPORT_BLOCKER,
+        "SCHEDULER_START_TIMEOUT": RecoveryAction.REPORT_BLOCKER,
+        "SCHEDULER_WAKE_RETIRED": RecoveryAction.MANUAL_REVIEW,
+        "TOOL_RETIRED_REDIRECT": RecoveryAction.CHOOSE_REGISTERED_TOOL,
+    }
+    for code, action in expected.items():
+        contract = error_contract(code)
+        assert (contract.code, contract.recommended_action) == (code, action.value)
+        assert contract.recovery_hint and not contract.retryable
+        for outcome in ("not_started", "unknown"):
+            assert not contract.for_effect_outcome(outcome, read_only=True).retryable
 
 
 def test_missing_authority_and_uncertain_side_effects_never_auto_retry():

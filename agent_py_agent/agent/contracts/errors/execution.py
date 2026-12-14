@@ -2396,6 +2396,14 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
     ),
     _error_entry(
+        "MODEL_PREFLIGHT_TIMEOUT", "state", RecoveryAction.REPORT_BLOCKER,
+        "执行状态核对超时，本次模型请求未发送。请稍后在原会话发送“继续”。",
+    ),
+    _error_entry(
+        "LOCAL_MODEL_STORE_BUSY", "state", RecoveryAction.REPORT_BLOCKER,
+        "本地存储持续繁忙，无法确认执行状态，本次模型请求未发送。请稍后在原会话发送“继续”。",
+    ),
+    _error_entry(
         code='MODEL_METADATA_BUSY',
         category='transient',
         action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,

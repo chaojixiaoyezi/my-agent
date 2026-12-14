@@ -82,6 +82,12 @@ def test_staging_uses_original_owner_network(tmp_path, monkeypatch, entry, mode)
         with bind_promotion_host(host):
             return run_entry()
 
+    if entry == 'workflow':
+        # 旧工作流不再晋升；即使提供已登记的步骤，也不可进入脚本规划或执行。
+        assert execute() is None
+        assert not plans and not specs and not calls
+        return
+
     refused = {'disabled': 'NETWORK_DISABLED', 'invalid': 'OWNER_PERMISSIONS_INVALID',
                'unbound': 'OWNER_PERMISSIONS_UNAVAILABLE', 'unavailable': 'SANDBOX_UNAVAILABLE'}
     if mode in refused:

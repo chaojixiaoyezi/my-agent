@@ -161,6 +161,4 @@ def test_owner_entrypoints_share_deletion_gate_and_preserve_error_records(
     assert result.apply_outcome == marker["apply_outcome"] == "applied"
     assert marker["last_success_at"] == 0.0
     assert marker["load_errors"] == ([path_error.to_dict()] if safe else ["bad"])
-    assert marker["workflow_maintenance"]["reason"] == (
-            "no_workflow_index" if safe else "retention_not_safe"
-        )
+    assert "workflow_maintenance" not in marker
