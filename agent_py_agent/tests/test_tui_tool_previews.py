@@ -105,9 +105,9 @@ def test_empty_and_many_items_have_bounded_safe_labels():
 
 @pytest.mark.parametrize("tool,data,expected", [
     ("scripts", {"scripts": [{"name": "脚本甲"}, {"title": "脚本乙"}]}, "脚本乙"),
-    ("spaces", {"items": [{"display_name": "空间甲"}]}, "空间甲"),
+    ("schedule", {"items": [{"display_name": "计划甲"}]}, "计划甲"),
     ("scripts", {"script": {"descriptor": {"name": "单个脚本"}}}, "单个脚本"),
-    ("background_agents", [{"name": "代理甲"}], "代理甲"),
+    ("schedule", [{"name": "计划乙"}], "计划乙"),
     ("scripts", {"entries": [{"name": "通用集合"}]}, "通用集合"),
 ])
 def test_preview_supports_names_single_entities_and_open_collection_keys(tool, data, expected):

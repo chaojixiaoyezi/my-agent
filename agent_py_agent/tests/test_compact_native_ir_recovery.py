@@ -231,6 +231,11 @@ def _live_handoff_text() -> str:
 
 # 第8步行为变化的回归：恢复宿主领取本次 Compact 时，build 跳过共享预算回收，
 # 由宿主在发送前用同次完整计量把超预算原生历史收进窗口。
+# 精简工具表后，原四份 14,822 字的合成正文在短 CI 路径下可能低于真实触发线。
+# 每份再加 800 字，仍按原文件读取、四对工具、128k 窗口及原模型输出预算验证。
+_OVER_BUDGET_BODY = "OVER_BUDGET_TOOL_BODY_" + "资料核对" * 3_900
+
+
 @pytest.mark.parametrize("recovering", [False, True])
 def test_owned_recovery_fits_over_budget_native_history_before_business_request(
     tmp_path, monkeypatch, recovering,
@@ -243,11 +248,9 @@ def test_owned_recovery_fits_over_budget_native_history_before_business_request(
     from agent_py_agent.agent.backends import http
     from agent_py_agent.agent.model_request_selection import request_owns_compact
 
-    body = "OVER_BUDGET_TOOL_BODY_" + "资料核对" * 3_700
+    body = _OVER_BUDGET_BODY
     agent, store, thread, execution, sink, history, params, context, recorded = _native_ir_attempt(
         tmp_path, monkeypatch, backend="anthropic_compatible", full_result=body, pairs=4,
-        # 真实模型量级的128k窗口；当前脚本/工作流Schema固定输入已超过旧60k夹具的45k物理门。
-        # 输出仍由原公式推出32k，四对历史仍超96k输入门；不靠减小输出让正向恢复变绿。
         context_window_tokens=128_000,
     )
     ceiling = compact._compact_request_input_ceiling(agent, history.compact_source.policy)
@@ -473,7 +476,7 @@ def _committed_background_attempt(tmp_path, monkeypatch, respond):
     from agent_py_agent.agent.backends import http
     from agent_py_agent.agent.model_request_selection import _HOST
 
-    body = "OVER_BUDGET_TOOL_BODY_" + "资料核对" * 3_700
+    body = _OVER_BUDGET_BODY
     agent, store, thread, execution, sink, history, params, context, _recorded = _native_ir_attempt(
         tmp_path, monkeypatch, backend="anthropic_compatible", full_result=body, pairs=4,
         context_window_tokens=128_000,

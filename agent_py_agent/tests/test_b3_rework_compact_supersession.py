@@ -1,6 +1,7 @@
 """真实工具回合和适配器载荷上的 Compact 让位回归。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
@@ -70,22 +71,23 @@ def test_running_native_turn_uses_same_summary_with_fresh_exposure(tmp_path, mon
     thread = store.threads.require(thread.thread_id)
     entered, release = Event(), Event()
     business, summaries, executed, exposures = [], [], [], []
-    summary_running = Event()
+    # 同一个后端可同时处理预先摘要和前台工具请求；只能给本次辅助调用的运输打标。
+    summary_running = ContextVar("b3_summary_running", default=False)
     generate = compact_request_budget.generate_auxiliary_model_response
 
     def summarize(request):
-        summary_running.set()
+        marker = summary_running.set(True)
         try:
             return generate(request)
         finally:
-            summary_running.clear()
+            summary_running.reset(marker)
 
     def send(request):
         if probe is not None and [tool["name"] for tool in request.payload.get("tools", ())] == ["my_agent_capability_probe"]:
             status, response = probe.reply("/messages", request.payload)
             assert status == 200
             return response
-        if summary_running.is_set():
+        if summary_running.get():
             summaries.append(request.payload)
             entered.set()
             assert release.wait(10)

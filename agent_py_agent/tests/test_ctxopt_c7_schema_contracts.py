@@ -68,7 +68,6 @@ _DESCRIPTION_HASHES = {
     'skill_search': '72f0664286f9fc4e6e8675c6c38b2bdcc77f63fa4bcadbac41128c747ff8c182',
     'remember': 'ffca44e00346e6369415f45d0673fa9585f247ef8c6c702c9fd1754de7d7c206',
     'create_subagents': 'ad176f66559221beea4c8c0dde2348086bdecda95d3d7ff74b942b4d9dd89521',
-    'request_credentials': '12e3922caf0e15e3281e12f2e0c621021a817d2a4f12f5a0afbd9518799b4dae',
     'audit_records': '1ceff33be0da344da95719da2845095ee1919ed2eec7d6b1ce8fd9336a83ee81',
 }
 
@@ -268,7 +267,8 @@ _DESCRIPTION_HASHES = {
     'create_subagents': '401587150a826337d30bc785eb34633f55bc569224e86e25c09007f0f17cfd53',
     'task_progress': '94d82078e87c120893bf3a7eeb0b0da2d7e6ad3253b5ac592903c46595bdb4a5',
     'remember': '76559007c2450169afa2b3bdafce8c7743ea7ec0b67673240f7acbe9c258a234',
-    'request_credentials': 'f52e6aeff61ce9b36dee644bb1e22658107b851b94db69f04a27ea5effeb83a4',
+    # 仅说明更新：查询范围与停止条件、别名查账和固定脚本的宿主调用说明。输入快照不变。
+    'request_credentials': '2f352b42efdf9b3965fbe2946ff5b8be60c30ad145cd6e13e53c52c3aae66b9e',
     'memory_search': '76bc3cecf07b2d896983ee76a03e3578e233bd355099dda78157b05c03429b05',
     'channel_messages': 'c22b941c0c12027b5a2e1d965090c1e3888cad1960046cc2cd1be09bb9966124',
 }
