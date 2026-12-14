@@ -92,7 +92,7 @@ def test_E09_pause_committed_before_model_backend_entry_blocks_sampling(tmp_path
     # 准入拒绝不是后台失败：原定时运行仍由暂停收口成 cancelled，不记 failed、不进失败退避。
     case.scheduler.tick(now=1100)
     history = [json.loads(line) for line in case.repo.history_path.read_text().splitlines() if line.strip()]
-    expected = 'job_paused' if timing == 'before_tick' else 'EVENT_SOURCE_RETIRED'
+    expected = 'job_paused' if timing == 'before_tick' else 'SCHEDULED_TASK_CANCELLED'
     assert [(row['status'], row['error_code']) for row in history] == [('cancelled', expected)]
     assert len(case.backend.prompts) == 0 and case.channels.attempts == []
 

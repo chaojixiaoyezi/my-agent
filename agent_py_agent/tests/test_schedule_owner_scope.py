@@ -71,7 +71,10 @@ def test_creator_names_from_identity_index_never_authorize_names(tmp_path,monkey
     seed_provider_identity(agent.home_paths,ProviderIdentityRecord('feishu','ou_b','user','ou_b',display_name='同名甲'))
     agent._current_run_params.host_channel_actor=replace(actor,actor_id='ou_b')
     data=json.loads(tool.execute({'action':'list'}).output)
-    assert data['total']==1 and data['jobs'][0]['creator_display']=='同名甲（feishu:ou_a）'
+    assert data['total']==1 and data['jobs'][0]['job_id']==job['job_id']
+    assert 'creator_display' not in data['jobs'][0]
+    detail=json.loads(tool.execute({'action':'get','job_id':job['job_id']}).output)
+    assert detail['found'] and detail['job']['creator_display']=='同名甲（feishu:ou_a）'
     monkeypatch.setattr(creator_access,'current_group_members',lambda *a:{'ou_a','ou_b'})
     version=agent.scheduler_repository.get_job(job['job_id'])['version']
     result=tool.execute({'action':'delete','job_id':job['job_id'],'expected_version':version})

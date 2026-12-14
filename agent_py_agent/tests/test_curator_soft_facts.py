@@ -37,7 +37,8 @@ def _submit(fn, *args):
 
 
 class _Lane:
-    def __init__(self, root, patch, *, model="off", asynchronous=True):
+    def __init__(self, root, patch, *, model="off", asynchronous=True, maintenance_interval=60):
+        self.maintenance_interval = maintenance_interval
         self.clock = 0
         self.start = datetime(2026, 1, 2, 12, tzinfo=timezone.utc).timestamp()
         self.root, self.model = root, model
@@ -48,6 +49,7 @@ class _Lane:
         patch.setattr(loops, "time", clock)
         patch.setattr(wake, "time", clock)
         patch.setattr(owner_scoped_pool, "time", clock)
+        patch.setattr(curator, "time", clock)
         patch.setattr(curator, "utc_now_iso", lambda: self.now().isoformat())
         for owner in (MAIN, IM):
             home = resolve_owner_home(root, owner).home_dir
@@ -84,6 +86,7 @@ class _Lane:
         if owner != MAIN:
             count["build"] += 1
         service = _service(data.home, _StaticStructuredBackend(data.output), data.store, timezone_name="UTC")
+        service.config = replace(service.config, interval_seconds=self.maintenance_interval)
         if getattr(self, "live_config", False):
             service.config_provider = lambda: replace(service.config, model_profile=self.config.memory_curator_model_profile)
         run, collect, maintain = service.run_if_due, service._collect, service.run_maintenance_if_due
@@ -120,15 +123,17 @@ class _Lane:
 
 @pytest.mark.parametrize("asynchronous", [True, False])
 @pytest.mark.parametrize("model", ["off", "down"])
-def test_ten_minute_pending_then_recover(tmp_path, monkeypatch, model, asynchronous):
-    lane = _Lane(tmp_path, monkeypatch, model=model, asynchronous=asynchronous)
+@pytest.mark.parametrize("interval", [60, 600])
+def test_ten_minute_pending_then_recover(tmp_path, monkeypatch, model, asynchronous, interval):
+    # 冷启动主机和长期开机的主机都使用同一个模拟时钟；维护按间隔运行，模型采集仍受软退避约束。
+    lane = _Lane(tmp_path, monkeypatch, model=model, asynchronous=asynchronous, maintenance_interval=interval)
     for second in range(0, 600, 10):
         lane.tick(second)
     assert lane.count[IM]["register"] == lane.count[IM]["build"] == 1, lane.count
     assert lane.count[MAIN]["register"] == lane.count[MAIN]["build"] == 0
     for owner, data in lane.owners.items():
         assert lane.count[owner]["collect"] == int(model == "down"), lane.count
-        assert lane.count[owner]["maintain"] <= 1, lane.count
+        assert lane.count[owner]["maintain"] == (600 // interval if owner == MAIN else 1), lane.count
         assert data.state.load().pending_reasons == ["task_complete"]
         assert not wake._has_pending_memory_curator_work(data.home), lane.count
     # 清空进程投影，退避仍来自落盘事实；到期不需新入站即可再次消费。

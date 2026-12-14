@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.backends.base import EchoBackend
 from agent_py_agent.agent.backends.errors import (
     ModelNotConfiguredError,
@@ -19,6 +21,7 @@ from agent_py_agent.agent.conversation import (
 )
 from agent_py_agent.agent.conversation.host_actor import actor_from_scope
 from agent_py_agent.agent.scheduler.execution import scheduled_direct_model_scope
+from agent_py_agent.agent.scheduler.execution_policy import resolve_execution_target
 from agent_py_agent.agent.scheduler.tool import ScheduleTool
 from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
 from agent_py_agent.agent.settings.model_scope import current_model_selection
@@ -148,11 +151,15 @@ def test_no_default_closes_wake_and_pauses_until_chat_resume(monitor, missing):
 
 def test_direct_scope_defers_missing_model_until_called_and_uses_owner_default(monitor):
     c = monitor
-    # 旧的直接执行规则仍走同一选模与终态路径。仅模拟旧目标内的模型步骤和执行回执。
+    # 只测试直接执行边界的惰性选模和执行回执，使用当前支持的脚本目标。
+    scripts = ScriptStore(c.agent.home_paths.owner_home_dir, workspace_root=c.agent.root)
+    scripts.save_script(AssetDescriptor(id="direct_check", kind="script", name="合成检查",
+                                         metadata={"effects": "read_only"}), 'print("{}")')
+    target, _ = resolve_execution_target(c.agent, {"kind": "script", "asset_id": "direct_check"})
     job = c.repo.get_job(c.job_id)
     rule = {"id": "check", "name": "检查", "use_llm": False, "schedule": job["schedule"],
             "execution": job["execution"],
-            "execution_target": {"kind": "workflow", "asset_id": "legacy_check", "pinned_version": 1}}
+            "execution_target": target}
     c.repo.update_job(c.job_id, patch={"rules": [rule]}, expected_version=job["version"])
     service = c.agent.scheduler_service
 

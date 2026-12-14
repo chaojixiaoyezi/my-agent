@@ -160,7 +160,7 @@ def test_process_completion_slice_keeps_unconsumed_authority_after_deadline(tmp_
 
     from agent_py_agent.agent.conversation import process_events
 
-    agent, _params, authority = _fixture(tmp_path, managed=True)
+    agent, _params, authority = _fixture(tmp_path)
     deadline = time.monotonic() + 20
     clock = [deadline - 1]
     monkeypatch.setattr(process_events, "time", SimpleNamespace(monotonic=lambda: clock[0]))

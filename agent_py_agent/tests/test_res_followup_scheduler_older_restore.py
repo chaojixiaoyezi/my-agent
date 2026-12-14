@@ -127,8 +127,9 @@ def test_history_without_matching_valid_terminal_does_not_clear_run(tmp_path, hi
         repository.history_path.write_text(json.dumps(terminal) + "\n")
     repository = _restore(repository, backup, False)
     history = repository.history_path.read_bytes() if repository.history_path.exists() else None
-    with pytest.raises(SchedulerConflictError, match="active run"):
+    with pytest.raises(SchedulerConflictError, match="此监控已有未结束的轮次，未预约新一轮。") as conflict:
         repository.reserve_manual_run(job_id, now=1005)
+    assert conflict.value.details["effect_outcome"] == "not_started"
     claim = repository.claim_run(run_id, lease_seconds=30, now=1005)
     assert claim is not None and claim["run_id"] == run_id
     assert repository.history_path.read_bytes() == history if history is not None else not repository.history_path.exists()

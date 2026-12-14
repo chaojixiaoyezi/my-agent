@@ -6,7 +6,6 @@ import sqlite3
 import subprocess
 import sys
 import time
-import uuid
 from collections import OrderedDict
 from contextlib import closing
 from types import SimpleNamespace
@@ -352,8 +351,23 @@ def _finished_srun(agent, repo, template):
     signal = next(row for row in agent.conversation_store.wakes.pending() if row.root_task_id == run["run_id"])
     claim = agent.scheduler_service.claim_wake(signal, now=run["dispatch_after"]).claim
     repo.mark_run_running(run["run_id"], claim.claim_id)
+    child, _ = _make_blocked_run(agent, parent_id=run["run_id"], root_id=run["run_id"], depth=1)
     repo.finish_run(run["run_id"], claim.claim_id, SchedulerRunFinish(status="cancelled"))
-    return run["run_id"]
+    return run["run_id"], child
+
+
+def _gone_srun(agent, repo, template, count):
+    # 先在真实活动根下登记，再模拟该临时账本的旧父行已经消失，不能在失效父级下新建。
+    job, _ = repo.create_job(SchedulerJobCreateRequest(
+        name=f"历史监控{count}", prompt="合成检查", thread_id=template["thread_id"],
+        schedule=template["schedule"], creator=template.get("creator")))
+    parent = repo.reserve_manual_run(job["job_id"])["run_id"]
+    children = [_make_blocked_run(agent, parent_id=parent, root_id=parent, depth=1)[0] for _ in range(count)]
+    with repo._mutation_scope() as (ledger, admission):
+        assert ledger["runs"].pop(parent)["status"] == "queued"
+        repo._write_store_unlocked(ledger, admission)
+    assert repo.get_active_run(parent) is None
+    return parent, children
 
 
 # 函数用途: 把能力申请行的创建/更新时间回拨到 days 天前（旧申请投影）。
@@ -379,21 +393,18 @@ def test_capability_rows_under_ended_or_gone_srun_parents_settle_and_live_parent
     agent, repo, live_run = _waiting_scheduler_run(tmp_path, owner)
     paths = gateway_paths(agent)
     ensure_gateway_folders(paths)
-    ended = _finished_srun(agent, repo, repo.get_job(live_run["job_id"]))
+    template = repo.get_job(live_run["job_id"])
+    ended, ended_row = _finished_srun(agent, repo, template)
     # 原实现把 v2 历史索引的行摘要当 JSON 解析，任何已有历史的 srun 父级都报 PROOF_INCOMPLETE。
     assert inspect_parent_terminal(agent, ended)["reason_code"] == "DURABLE_TASK_ACTIVE"
     agent.conversation_store.tasks.update_status({"task_id": ended, "status": "cancelled"})
     proof = inspect_parent_terminal(agent, ended)
     assert proof["eligible"] is True and proof["proof_source"] == "scheduler.effect_run", proof
-    ended_row, _ = _make_blocked_run(agent, parent_id=ended, root_id=ended, depth=1)
 
-    gone = f"srun_{uuid.uuid4().hex}"
-    gone_old, _ = _make_blocked_run(agent, parent_id=gone, root_id=gone, depth=1)
+    _, (gone_old, gone_recent) = _gone_srun(agent, repo, template, 2)
     _age_capability_row(agent, gone_old.id, 30)
-    gone_recent, _ = _make_blocked_run(agent, parent_id=gone, root_id=gone, depth=1)
-    processing = f"srun_{uuid.uuid4().hex}"
+    processing, (processing_old,) = _gone_srun(agent, repo, template, 1)
     write_json_file_atomic(paths.processing / f"{processing}.json", {"id": processing, "status": "running"})
-    processing_old, _ = _make_blocked_run(agent, parent_id=processing, root_id=processing, depth=1)
     _age_capability_row(agent, processing_old.id, 30)
     live_old, _ = _make_blocked_run(agent, parent_id=live_run["run_id"], root_id=live_run["run_id"], depth=1)
     _age_capability_row(agent, live_old.id, 30)

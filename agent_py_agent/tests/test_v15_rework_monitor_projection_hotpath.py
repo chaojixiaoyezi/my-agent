@@ -23,6 +23,7 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.scheduler.repository import (
     SchedulerJobCreateRequest,
     SchedulerRepository,
+    SchedulerStateError,
 )
 from agent_py_agent.agent.scheduler.tool import _skill_refs
 from agent_py_agent.agent.settings import AgentConfig
@@ -118,13 +119,23 @@ def test_rule_tool_target_projection(tmp_path, tool_name, identifier, expected):
                                      owner_kind="main", owner_id="local/main")
     schedule = {"kind": "every", "every_seconds": 3600, "anchor_at": 1000, "timezone": "UTC"}
     argument = "workflow_id" if tool_name == "workflows" else "script_id"
-    job, _ = repository.create_job(SchedulerJobCreateRequest(
+    request = SchedulerJobCreateRequest(
         name="规则监控", prompt="", thread_id="thread_fixture", schedule=None, now=1000,
         rules=[{"id": "patrol", "name": "巡检", "enabled": True, "use_llm": False,
                 "schedule": schedule,
                 "tool": {"name": tool_name, "arguments": {"action": "run", argument: identifier}}}],
-    ))
-    rows = monitors.list_monitor_descriptors(tmp_path)
+    )
+    if tool_name == "workflows":
+        # 旧快照仍要能投影，但不能通过写接口新建已退役目标。
+        with pytest.raises(SchedulerStateError) as retired:
+            repository.create_job(request)
+        assert retired.value.error_code == "SCHEDULER_WORKFLOW_RETIRED"
+        assert not monitors.list_monitor_descriptors(tmp_path)
+        job = {"job_id": "legacy-projection", "name": request.name, "status": "active", "rules": request.rules}
+        rows = monitors.list_monitor_descriptors(tmp_path, scheduler_jobs=[job])
+    else:
+        job, _ = repository.create_job(request)
+        rows = monitors.list_monitor_descriptors(tmp_path)
     assert len(rows) == 1 and rows[0]["id"] == job["job_id"]
     assert rows[0]["refs"] == expected
 

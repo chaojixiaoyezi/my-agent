@@ -274,7 +274,8 @@ def test_backpressure_does_not_rearm_overdue_deadlines_in_a_hot_loop(tmp_path):
         index.sync_owner(OWNER, store(time.time() - 10))
         hints.timer.cancel((KEY, "scheduler_due"))
         hints.refresh_scheduler()
-        due, _revision = hints.timer._live[("scheduler-backstop", "scheduler_due")]
+        with hints.timer._condition:
+            due, _revision = hints.timer._heap.get(("scheduler-backstop", "scheduler_due"))
         assert due > time.time()
         hints._publish(KEY, "maintenance", time.time() - 10)
         before = hints.timer.snapshot()["generation"]

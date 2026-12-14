@@ -242,7 +242,7 @@ def test_script_exception_notice_cause_is_the_last_stderr_line(tmp_path, monkeyp
     else:
         delivered = [item[1].content for item in case.agent.delivery_service.attempts]
     assert len(delivered) == 1, delivered
-    assert ("执行失败（SCRIPT_EXIT_NONZERO：PermissionError: [Errno 13] Permission denied: "
+    assert ("执行失败（SCRIPT_EXIT_NONZERO：脚本执行失败（退出码 1）：PermissionError: [Errno 13] Permission denied: "
             "'/private/tmp/side.txt'）") in delivered[0], delivered[0]
     assert 'Traceback' not in delivered[0] and 'xxxx' not in delivered[0], delivered[0]
 

@@ -356,7 +356,7 @@ def test_takeover_foreign_actor_and_expired_admin_binding_do_not_change_job(tmp_
     assert repo.store_path.read_bytes() == before
 
 
-def test_restart_preserves_cancel_intent_after_dead_running_run_archived(tmp_path):
+def test_restart_preserves_cancel_intent_until_dead_runner_children_settle(tmp_path):
     agent, source, _private, job, _actor, _scope = local_case(tmp_path)
     repo = agent.scheduler_repository
     run = repo.reserve_manual_run(job['job_id'])
@@ -379,19 +379,23 @@ def test_restart_preserves_cancel_intent_after_dead_running_run_archived(tmp_pat
     service.cancellation_handler = None
     try:
         for _ in range(24):
-            if reopened.scheduler_repository.get_active_run(run['run_id']) is None:
+            if reopened.scheduler_repository.get_active_run(run['run_id'])['status'] == 'waiting':
                 break
             assert service.tick_slice_pending()
             service.prepare_tick_slice(now=time.time(), deadline=time.monotonic() + 0.025, limit=16, notify=lambda: None)
     finally:
         service.cancellation_handler = cancel
-    assert reopened.scheduler_repository.get_active_run(run['run_id']) is None
+    waiting = reopened.scheduler_repository.get_active_run(run['run_id'])
+    assert waiting['status'] == 'waiting' and waiting['cancel_reason'] == 'job_deleted'
+    assert not reopened.scheduler_repository.history(job_id=job['job_id'])[0]
     assert any(row['run_id'] == run['run_id'] for row in reopened.scheduler_repository.pending_cancellation_runs())
     reopened.scheduler_service.enqueue_ready_runs()
     assert reopened.conversation_store.tasks.load(run['run_id']).status == 'cancelled'
     assert reopened.subagents.load(child.id).status == 'CANCELLED'
+    reopened.scheduler_service.reconcile_waiting_run(run['run_id'])
     history, errors = reopened.scheduler_repository.history(job_id=job['job_id'])
-    assert not errors and history[0]['status'] == 'unknown'
+    assert not errors and [(row['run_id'], row['status']) for row in history] == [(run['run_id'], 'cancelled')]
+    assert reopened.scheduler_repository.get_active_run(run['run_id']) is None
 
 
 @pytest.mark.parametrize('operation', ['delete', 'cancel'])

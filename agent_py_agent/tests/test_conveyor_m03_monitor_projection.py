@@ -399,8 +399,8 @@ def test_receipt_fact_distinguishes_json_boolean_from_number(kit, location):
 @pytest.mark.parametrize('before,after', [(1, True), (0, False)])
 def test_typed_rule_edit_before_first_tick_keeps_receipt_blocked(kit, before, after):
     source = round2_seed_monitor(kit, True)
-    source = _sender_edit(kit, source, {'tool': {'name': 'workflows',
-        'arguments': {'workflow_id': 'flow', 'inputs': {'value': before}}}})
+    source = _sender_edit(kit, source, {'tool': {'name': 'scripts',
+        'arguments': {'script_id': 'collect', 'inputs': {'value': before}}}})
     sent = kit.service.send_bundle('local/main', 'local/alice', 'monitor', source['job_id'])
     round3_crash(kit, sent['delivery_id'], source['job_id'], point='committed', enabled=True)
     repo = round2_repo(kit.alice, 'local/alice')
@@ -415,8 +415,8 @@ def test_typed_rule_edit_before_first_tick_keeps_receipt_blocked(kit, before, af
 # 函数用途: 旧代运行晚到收口不发布到类型已改的规则。
 def test_typed_rule_edit_during_run_withholds_old_result_and_receipt(kit):
     source = round2_seed_monitor(kit, True)
-    source = _sender_edit(kit, source, {'tool': {'name': 'workflows',
-        'arguments': {'workflow_id': 'flow', 'inputs': {'value': 1}}}})
+    source = _sender_edit(kit, source, {'tool': {'name': 'scripts',
+        'arguments': {'script_id': 'collect', 'inputs': {'value': 1}}}})
     sent = kit.service.send_bundle('local/main', 'local/alice', 'monitor', source['job_id'])
     round3_crash(kit, sent['delivery_id'], source['job_id'], point='committed', enabled=True)
     repo = round2_repo(kit.alice, 'local/alice')

@@ -105,7 +105,8 @@ def test_forget_owner_cannot_resurrect_an_inflight_deadline(tmp_path, monkeypatc
         release.set()
         assert finished.wait(3)
         assert hints.index.row(owner) is None
-        assert (owner, "runtime_wake") not in hints.timer._live
+        with hints.timer._condition:
+            assert (owner, "runtime_wake") not in hints.timer._heap
     finally:
         release.set()
         hints.close()

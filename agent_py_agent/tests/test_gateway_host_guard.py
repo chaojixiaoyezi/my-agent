@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -19,7 +20,7 @@ _HOST_PID = 43210
 
 # LLM: CLI公开入口先冻结真实YAML；本夹具仅提供等值Count0配置，不替换freeze或托管自停闸，原进程/stop/spawn仍由各测试控制。
 # 函数用途: 准备临时配置与旧Agent替身，避免不存在的示例文件抢先遮住原自停拒绝断言。
-def _agent_and_paths(tmp_path):
+def _agent_and_paths(tmp_path, pid=_HOST_PID):
     (tmp_path / "c.yaml").write_text(
         "model_backend: echo\ngateway_stop_timeout: 5\ngateway_port: 0\n"
         + f"my_agent_home: {tmp_path / 'home'}\n",
@@ -30,6 +31,9 @@ def _agent_and_paths(tmp_path):
     paths = MagicMock()
     paths.root, paths.pid, paths.stop_request = tmp_path, tmp_path / "gateway.pid", tmp_path / "stop.json"
     paths.state = tmp_path / "gateway_state.json"
+    paths.pid.write_text(json.dumps({
+        "kind": "my-agent-gateway", "host_id": "synthetic", "pid": pid, "start_time": "fixture",
+    }), encoding="utf-8")
     return agent, paths
 
 
@@ -86,7 +90,7 @@ def test_forced_start_refuses_to_replace_the_hosting_gateway(monkeypatch, tmp_pa
 
 def test_other_gateway_is_still_stoppable_from_a_hosted_tool(monkeypatch, tmp_path):
     monkeypatch.setenv(HOSTING_GATEWAY_PID_ENV, str(_HOST_PID))
-    agent, paths = _agent_and_paths(tmp_path)
+    agent, paths = _agent_and_paths(tmp_path, _HOST_PID + 7)
     args = SimpleNamespace(config=str(tmp_path / "c.yaml"), reason="", timeout=1, kill=False)
     with patch.object(gateway_process, "make_agent", return_value=agent), \
          patch.object(gateway_process, "gateway_paths", return_value=paths), \
@@ -95,3 +99,6 @@ def test_other_gateway_is_still_stoppable_from_a_hosted_tool(monkeypatch, tmp_pa
          patch.object(gateway_process, "wait_for_pid_exit", return_value=True):
         assert gateway_process.cmd_gateway_stop(args) == 0
     stop_request.assert_called_once()
+    assert stop_request.call_args.kwargs["expected_identity"] == {
+        "host_id": "synthetic", "pid": _HOST_PID + 7, "start_time": "fixture",
+    }

@@ -68,8 +68,8 @@ def test_wait_observes_stop_request_within_one_short_slice(wait_case, monkeypatc
     assert not case.stop_path.exists()
 
 
-# LLM: 轮询缩短不等于增加状态IO；原五秒心跳和requested_channel必须保留。
-# 函数用途: 验证短片等待期间状态仍仅在第5秒和第10秒刷新。
+# LLM: 轮询缩短不等于增加状态IO；十秒心跳和requested_channel必须保留。
+# 函数用途: 验证短片等待期间状态仍仅在第10秒和第20秒刷新。
 def test_short_polling_preserves_state_write_interval(wait_case, monkeypatch):
     case = wait_case
     clock, delays, write_times = [0.0], [], []
@@ -77,19 +77,19 @@ def test_short_polling_preserves_state_write_interval(wait_case, monkeypatch):
     case.writes.side_effect = lambda *_: write_times.append(clock[0])
 
     # LLM: 虚拟等待有次数上限，不能靠永不返回的替身掩盖产品忙循环。
-    # 函数用途: 推进十秒正常等待后设置停止事件。
+    # 函数用途: 推进二十秒正常等待后设置停止事件。
     def advance(timeout):
         assert 0 < timeout <= 0.2
-        assert len(delays) < 100
+        assert len(delays) < 110
         delays.append(timeout)
         clock[0] += timeout
-        if clock[0] >= 10.1:
+        if clock[0] >= 20.1:
             case.event.set()
         return case.event.is_set()
 
     monkeypatch.setattr(case.event, "wait", advance)
     adapter._wait_for_adapter_shutdown(case.manager, case.paths, case.event, requested_channel="all")
-    assert write_times == pytest.approx([5.0, 10.0])
+    assert write_times == pytest.approx([10.0, 20.0])
     assert case.writes.call_args_list == [call(case.paths, "running", {
         "channels": [{"name": "feishu"}], "requested_channel": "all",
     })] * 2

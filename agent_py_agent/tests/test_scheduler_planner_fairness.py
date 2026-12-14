@@ -38,6 +38,8 @@ def test_backoff_owners_do_not_spend_the_only_planning_slot(tmp_path, monkeypatc
     assert supervisor._thread_submit_counts == (1, 1)
     supervisor._inflight.clear()
     sleep("owner-39", supervisor._owner_schedulers["owner-39"])
+    # 模拟上一次真实空规划的收尾：退避记录和就绪堆必须一起更新。
+    supervisor._project_owner_readiness(supervisor._planner_ready, "owner-39", clock[0])
     supervisor._submit_ready_thread_ticks()
     assert supervisor._thread_submit_counts == (0, 0)
     assert not supervisor._thread_plan_remaining

@@ -1100,6 +1100,7 @@ def test_notices_from_different_jobs_stay_separate(tmp_path):
 # 函数用途: 用真实后台运行时跑一轮定时执行；模型尝试替换成"工具结果无法确认、回合没做完"的结构化结果。
 def _tick_with_unknown_tool_outcome(tmp_path, monkeypatch):
     from agent_py_agent.agent.agent_core.models import AgentRunResult
+    from agent_py_agent.agent.backends.base import EchoBackend
     from agent_py_agent.agent.conversation import (
         BackgroundMainAgentRuntime,
         BackgroundMainAgentScheduler,
@@ -1112,6 +1113,8 @@ def _tick_with_unknown_tool_outcome(tmp_path, monkeypatch):
         "canonical_user_id": "user-1", "channel": "internal", "channel_conversation_id": "thread-e2e",
         "channel_user_id": "user-1", "now": 900.0,
     })
+    # 先通过真实的调度选模；只注入离线后端，不能让空模型目录在工具回执前暂停本轮。
+    agent.backend = EchoBackend()
     _create_job(agent, thread.thread_id, "diag")
     monkeypatch.setattr(agent, "run", lambda prompt, **_kwargs: AgentRunResult(
         prompt=prompt, response="有一个命令的结果无法确认，已停下。", backend="fake", used_memories=0,

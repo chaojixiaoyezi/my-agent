@@ -1,4 +1,5 @@
 """Q3：空规划指数降频，但新事实、活动车道与真实入站登记不能被退避挡住。"""
+from collections import OrderedDict
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -75,6 +76,8 @@ def test_disabled_backoff_keeps_original_planning(tmp_path, monkeypatch):
 @pytest.mark.parametrize("source", ["wake_queue_dir", "policies_dir", "tasks_dir", "observations_dir", "database", "wal"])
 def test_new_owner_fact_resets_backoff(tmp_path, monkeypatch, source):
     supervisor, scheduler, clock, calls, _submitted = _supervisor(tmp_path, monkeypatch)
+    # 生产调度器有常驻顺序；无唤醒事件时完成一圈才会主动复查冷却中的磁盘事实。
+    supervisor._scheduler_order = OrderedDict.fromkeys(("base",))
     supervisor._submit_ready_thread_ticks()
     clock[0] += 0.1
     if source in {"database", "wal"}:

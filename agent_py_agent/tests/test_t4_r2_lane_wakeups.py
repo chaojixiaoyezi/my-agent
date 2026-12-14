@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from contextvars import Context
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,7 +34,7 @@ from agent_py_agent.agent.gateway_parts.request_ready_index import (
     pending_ready_change,
     register_ready_dirty_waker,
 )
-from agent_py_agent.agent.io import sqlite_scope
+from agent_py_agent.agent.io import sqlite_pool, sqlite_scope
 from agent_py_agent.agent.runtime_db import recovery_guard
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loop_backoff import IdleBackoff, LaneContinue, LaneIdle
@@ -256,15 +257,30 @@ def _seed(path):
 
 # 函数用途: 在新线程里借一条可停放的投影连接用一次，线程结束前归还（归还即停放）。
 def _park_one(path):
-    def run():
-        opener = lambda: sqlite_scope.connect_projection_sqlite(path, read_only=False, timeout=0)  # noqa: E731
-        with sqlite_scope.scoped_connection(path, False, opener, shared=TAG) as conn:
-            conn.execute("SELECT count(*) FROM proof").fetchone()
+    errors = []
 
-    thread = threading.Thread(target=run)
+    def run():
+        try:
+            # 大批次共享进程可能已占满闲置缓存；走普通车道的实际回收口，不能伪造停放状态。
+            if not sqlite_pool.sqlite_cache_has_room(path):
+                assert sqlite_pool.reclaim_scope_cache_slot(path)
+            assert sqlite_pool.sqlite_cache_has_room(path)
+
+            def opener():
+                return sqlite_scope.connect_projection_sqlite(path, read_only=False, timeout=0)
+
+            with sqlite_scope.scoped_connection(path, False, opener, shared=TAG) as conn:
+                assert conn.execute("SELECT count(*) FROM proof").fetchone()[0] == 0
+        except Exception as exc:
+            errors.append(exc)
+
+    # 线程独立借还，避免继承外层执行段的保留容量上下文；在线程退出后将异常回传主线程。
+    thread = threading.Thread(target=Context().run, args=(run,))
     thread.start()
     thread.join(30)
     assert not thread.is_alive()
+    if errors:
+        raise errors[0]
 
 
 def _retention_dispatcher(result):
@@ -283,6 +299,8 @@ def test_retention_lane_caps_its_idle_wait_only_while_connections_are_parked(tmp
     path = tmp_path / "parked.sqlite3"
     _seed(path)
     _park_one(path)
+    with recovery_guard._PARKED_LOCK:
+        assert len(recovery_guard._PARKED[(Path(os.path.abspath(path)), False, TAG)]) == 1
     assert recovery_guard.parked_runtime_connections_present()
     result = dispatcher._retention_lane_step()
     assert isinstance(result, LaneIdle)

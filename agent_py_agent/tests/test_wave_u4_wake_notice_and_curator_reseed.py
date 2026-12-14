@@ -1,8 +1,10 @@
 """Wake 通知分页和 Curator 降版游标接管的双 owner 回归。"""
 
 import json
+import sqlite3
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timedelta
 
 import pytest
@@ -60,19 +62,24 @@ def test_runtime_notice_finishes_with_continuous_real_wal_writes(tmp_path, monke
 
     monkeypatch.setattr(RuntimeRepository, "runtime_wake_page", read_and_churn)
     monkeypatch.setattr(hints.timer, "schedule", schedule_and_signal)
-    hints.start()
-    try:
-        candidate = writer.upsert_wake(root_task_id="ready", next_due_at=due)
-        assert scheduled.wait(5)
-        with hints._due_work_lock:
-            assert hints._runtime_armed[scope] == due
-        assert hints.index.row(scope)["next_wake_at"] == due
-        assert 4 <= len(pages) <= 8 and pages.count(None) == 2
-        assert hints.events["runtime_wake"].is_set()
-        assert writer.next_runtime_wake()["wake_id"] == candidate["wake_id"]
-        assert hints._hint_failures == 0
-    finally:
-        hints.close()
+    # 冷库的有界只读查询不会创建 WAL。保留真实读快照，确保跨页期间 WAL 一直存在，写者仍可追加。
+    with closing(sqlite3.connect(writer.db_path, timeout=0)) as observer:
+        assert observer.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        observer.execute("BEGIN")
+        assert observer.execute("SELECT count(*) FROM wake_queue").fetchone()[0] == 768
+        hints.start()
+        try:
+            candidate = writer.upsert_wake(root_task_id="ready", next_due_at=due)
+            assert scheduled.wait(5)
+            with hints._due_work_lock:
+                assert hints._runtime_armed[scope] == due
+            assert hints.index.row(scope)["next_wake_at"] == due
+            assert 4 <= len(pages) <= 8 and pages.count(None) == 2
+            assert hints.events["runtime_wake"].is_set()
+            assert writer.next_runtime_wake()["wake_id"] == candidate["wake_id"]
+            assert hints._hint_failures == 0
+        finally:
+            hints.close()
 
 
 def _overwrite_legacy_cursor(curator, when):
