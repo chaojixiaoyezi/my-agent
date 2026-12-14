@@ -1,8 +1,8 @@
 # LLM: 这里只保存有界、进程内的 owner/thread 失败退避；持久唤醒、Goal 与执行权仍由原会话存储管理。
-#   三类失败：等模型配置（不靠计时，模型配好即放行）；环境暂停（backends.errors.is_provider_environment_fault 判定的环境级故障，
+#   失败分流：等模型配置（不靠计时，模型配好即放行）；环境暂停（backends.errors.is_provider_environment_fault 判定的环境级故障，
 #   加上只在车道这层显式并入的额度用完，额度用完按会话层唯一判定 is_provider_quota_failure，含压缩调用撞额度的包装；
 #   会话模型指纹变了立即放行，否则到探测时刻放行一次真实尝试，间隔 60 秒起翻倍封顶 900 秒）；
-#   普通失败从调用方给的时长起步，连续失败逐次翻倍，封顶 LANE_ENVIRONMENT_PROBE_MAX_SECONDS。
+#   调度存储拥堵独立短试，连续两分钟后回普通退避；普通失败从调用方给的时长起步，连续失败逐次翻倍，封顶 LANE_ENVIRONMENT_PROBE_MAX_SECONDS。
 #   分类只看异常类型和结构化状态码；状态不落盘，重启即清。环境暂停与恢复各打一行 [gateway-lane-retry]。
 # 模块用途: 分清等待模型配置、等待环境恢复与普通错误冷却，避免后台对坏掉的环境反复发请求；不新增调度器、模型调用或落盘状态。
 
@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import logging
 import math
+import random
+import sqlite3
 import threading
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -30,7 +32,10 @@ from ..agent.conversation.compact_guard import (
 )
 from ..agent.conversation.wake_poison import is_disabled_model_profile
 from ..agent.gateway_parts.loop_health import loop_health
+from ..agent.io.projection_read_error import ProjectionReadUnavailableError
 from ..agent.runtime_db.operations import RuntimeRecoveryRequiredError
+from ..agent.scheduler.due_index import SchedulerDueIndexError
+from ..agent.scheduler.repository import SchedulerRepositoryError, SchedulerStoreBusyError
 from ..agent.user_space.owner_quota import OwnerQuotaUnavailable
 
 # 环境级故障暂停后的探测间隔：首次 60 秒，每次探测再失败翻倍，封顶 900 秒。安全兜底用内部常量，不进配置。
@@ -39,6 +44,10 @@ LANE_ENVIRONMENT_PROBE_BASE_SECONDS = 60.0
 LANE_ENVIRONMENT_PROBE_MAX_SECONDS = 900.0
 # 后台 headless (thread-bg-*) 车道连续失败自动重试上限（达到后暂停等待新输入/新任务派发）
 _MAX_HEADLESS_CONSECUTIVE_RETRY_COUNT = 3
+# 同一会话连续遇到调度存储拥堵，经过这段时间后改回普通错误退避。
+_STORE_SHORT_RETRY_WINDOW_SECONDS = 120.0
+# 调度存储拥堵时，每次短暂等待的上限；不延长投影读预算，也不授予写入重试权。
+_STORE_SHORT_RETRY_MAX_SECONDS = 8.0
 
 
 # LLM: 不保存异常正文、配置或密钥；模型依赖不靠计时解除，普通错误仍按单调时钟冷却。
@@ -59,6 +68,8 @@ class _LaneFailure:
     compact_capacity_failures: int = 0
     compact_fingerprint: str | None = None
     waiting_for_compact_change: bool = False
+    scheduler_store_since: float | None = None
+    scheduler_store_exhausted: bool = False
 
     @property
     def deadline(self) -> float:
@@ -128,6 +139,11 @@ class BackgroundLaneRetry:
                     owner, thread_id, type(exc).__name__,
                     extra={"failure_class": "waiting_for_user_input"},
                 )
+        if row.scheduler_store_exhausted and previous is not None and not previous.scheduler_store_exhausted:
+            _log_lane_event("scheduler_store_backoff_exhausted", key, {
+                "error_type": type(exc).__name__, "short_attempts": previous.wait_count,
+                "next_check_at": row.retry_at,
+            })
         if row.waiting_for_storage and row.wait_count == 1:
             _log_lane_event("storage_wait", key, {"wait_count": row.wait_count,
                 "next_check_at": row.retry_at, "error_type": type(exc).__name__})
@@ -257,6 +273,7 @@ class BackgroundLaneRetry:
             thread for thread, row in self.snapshot(owner).items()
             if now < row.retry_at and not (row.waiting_for_model or row.waiting_for_environment
                                           or row.waiting_for_storage or row.waiting_for_user_input)
+            and (row.scheduler_store_since is None or row.scheduler_store_exhausted)
         )
 
     def _discard_locked(self, key):
@@ -287,6 +304,56 @@ class BackgroundLaneRetry:
             return bool(self._failures)
 
 
+def is_scheduler_store_contention(exc: Exception) -> bool:
+    """只采信调度器本身的结构化错误，不沿隐式上下文或穿过其它异常找可重试原因。"""
+    if not isinstance(exc, (SchedulerRepositoryError, SchedulerDueIndexError)):
+        return False
+    if is_provider_environment_fault(exc) or is_provider_quota_failure(exc):
+        return False
+    cause = exc
+    for _ in range(8):  # 允许到期索引重复包装，防循环；首条投影读原因决定，不向内猜测。
+        details = getattr(cause, "details", {})
+        if (getattr(cause, "effect_outcome", "not_started") != "not_started"
+                or not isinstance(details, Mapping) or details.get("effect_outcome", "not_started") != "not_started"):
+            return False
+        if isinstance(cause, SchedulerRepositoryError):
+            return cause is exc and (isinstance(cause, SchedulerStoreBusyError)
+                                     or cause.error_code == "SCHEDULER_STORE_BUSY")
+        if not isinstance(cause, SchedulerDueIndexError):
+            return False
+        cause = cause.__cause__
+        if isinstance(cause, ProjectionReadUnavailableError):
+            if (cause.retryable is not True or cause.operation != "open" or cause.effect_outcome != "not_started"
+                    or cause.effect_scope != "projection_read"):
+                return False
+            code = cause.sqlite_errorcode
+            if cause.reason == "projection_read_deadline":
+                return code is None
+            return (cause.reason == "sqlite_read_busy" and type(code) is int
+                    and code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+    return False
+
+
+def _plain_interval(delay: float, count: int) -> float:
+    return min(LANE_ENVIRONMENT_PROBE_MAX_SECONDS, max(0.0, delay) * 2.0 ** min(count - 1, 5))
+
+
+def _store_retry(previous: _LaneFailure | None, now: float, delay: float) -> _LaneFailure:
+    since = previous.scheduler_store_since if previous is not None else None
+    if since is None:
+        since, count = now, 1
+    elif now - since >= _STORE_SHORT_RETRY_WINDOW_SECONDS:
+        # 保留这段连续拥堵的起点，直到成功或遇到另一类错误，避免反复进入快重试。
+        count = previous.wait_count + 1 if previous.scheduler_store_exhausted else 1
+        return _LaneFailure(now + _plain_interval(delay, count), False, wait_count=count,
+                            scheduler_store_since=since, scheduler_store_exhausted=True)
+    else:
+        count = previous.wait_count + 1
+    ceiling = min(_STORE_SHORT_RETRY_MAX_SECONDS, 0.625 * 2 ** min(count - 1, 4))
+    interval = random.uniform(0.8 * ceiling, ceiling)
+    return _LaneFailure(now + interval, False, wait_count=count, scheduler_store_since=since)
+
+
 # LLM: 调用方持锁；只按异常类型和结构化状态码分类，顺序见 BackgroundLaneRetry.failed。额度用完（3a 2026-09-29 裁定）在这里
 #   显式并入环境暂停：重试同一额度不会恢复，换模型或额度重置后由指纹或探测放行；is_provider_environment_fault 本身不含额度
 #   （毒丸也用它，额度在毒丸那边按瞬时类不计数）。额度用完只读会话层唯一判定 compact_guard.is_provider_quota_failure，
@@ -305,6 +372,11 @@ def _next_failure(
     # 档案停用只等配置恢复，自动后台车道也不消耗连续失败次数。
     if is_disabled_model_profile(exc):
         return _LaneFailure(0.0, True)
+    # 资源等待不消耗无人会话的业务失败次数，也不能使下一次业务失败直接封顶。
+    if is_scheduler_store_contention(exc):
+        return _store_retry(previous, now, delay)
+    if previous is not None and previous.scheduler_store_since is not None:
+        previous = None
     if isinstance(exc, BackgroundCompactPreflightDeferred) and exc.code == 'COMPACT_CIRCUIT_OPEN':
         remaining = exc.retry_after_seconds
         if type(remaining) in (int, float) and math.isfinite(remaining) and remaining >= 0:
@@ -320,7 +392,7 @@ def _next_failure(
         if isinstance(exc, ModelNotConfiguredError):
             return _LaneFailure(0.0, True, wait_count=attempt)
         if not (is_provider_environment_fault(exc) or is_provider_quota_failure(exc)):
-            interval = min(LANE_ENVIRONMENT_PROBE_MAX_SECONDS, max(0.0, delay) * 2.0 ** min(attempt - 1, 5))
+            interval = _plain_interval(delay, attempt)
             return _LaneFailure(now + interval, False, wait_count=attempt)
         interval = LANE_ENVIRONMENT_PROBE_BASE_SECONDS
         if previous is not None and previous.waiting_for_environment:
@@ -346,7 +418,7 @@ def _next_failure(
         plain = previous is not None and not (previous.waiting_for_model or previous.waiting_for_environment
                                               or previous.waiting_for_storage or previous.waiting_for_user_input)
         count = previous.wait_count + 1 if plain else 1
-        interval = min(LANE_ENVIRONMENT_PROBE_MAX_SECONDS, max(0.0, delay) * 2.0 ** min(count - 1, 5))
+        interval = _plain_interval(delay, count)
         return _LaneFailure(now + interval, False, wait_count=count)
     interval = LANE_ENVIRONMENT_PROBE_BASE_SECONDS
     if previous is not None and previous.waiting_for_environment:

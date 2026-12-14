@@ -148,7 +148,11 @@ from ..agent.user_space.owner_resolver import (
     resolve_owner_home_location,
 )
 from ..agent.user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
-from .gateway_lane_retry import BackgroundLaneRetry, LaneRetrySnapshot
+from .gateway_lane_retry import (
+    BackgroundLaneRetry,
+    LaneRetrySnapshot,
+    is_scheduler_store_contention,
+)
 from .gateway_loop_backoff import (
     GATEWAY_IDLE_BACKOFF_CAP_SECONDS,
     GATEWAY_IDLE_BACKOFF_JITTER_PERCENT,
@@ -5042,7 +5046,6 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
 
         from ..agent.conversation.compact_guard import ConversationCompactError
         from ..agent.runtime_db.operations import RuntimeRecoveryRequiredError
-        from ..agent.scheduler.repository import SchedulerStoreBusyError
         from ..agent.user_space.owner_quota import OwnerQuotaUnavailable
 
         is_headless = str(thread_id or "").startswith("thread-bg-")
@@ -5055,8 +5058,8 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         self._lane_retry.failed(label, thread_id, exc, **kwargs)
 
         if isinstance(exc, (
-            OwnerQuotaUnavailable, RuntimeRecoveryRequiredError, ConversationCompactError, SchedulerStoreBusyError,
-        )) or getattr(exc, "error_code", "") == "SCHEDULER_STORE_BUSY":
+            OwnerQuotaUnavailable, RuntimeRecoveryRequiredError, ConversationCompactError,
+        )) or is_scheduler_store_contention(exc):
             return
         _print_gateway_loop_error(
             "gateway_background_main.iteration", f"background-main:{label}:{thread_id}", exc,

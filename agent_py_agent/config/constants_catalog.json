@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2067,
+  "count": 2072,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -16122,6 +16122,22 @@
       "unit": "个",
       "category": "重试",
       "description": "后台 headless (thread-bg-*) 车道连续失败自动重试上限（达到后暂停等待新输入/新任务派发）"
+    },
+    {
+      "name": "_STORE_SHORT_RETRY_MAX_SECONDS",
+      "file": "agent_py_agent/cli/gateway_lane_retry.py",
+      "value": 8.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "调度存储拥堵时，每次短暂等待的上限；不延长投影读预算，也不授予写入重试权。"
+    },
+    {
+      "name": "_STORE_SHORT_RETRY_WINDOW_SECONDS",
+      "file": "agent_py_agent/cli/gateway_lane_retry.py",
+      "value": 120.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "同一会话连续遇到调度存储拥堵，经过这段时间后改回普通错误退避。"
     },
     {
       "name": "GATEWAY_IDLE_BACKOFF_CAP_SECONDS",
