@@ -392,8 +392,9 @@ def test_structured_quota_hints_and_local_pressure():
     assert not background_supply_backoff.is_supply_outage(busy)
 
 
-def test_failed_notice_not_retried_across_owner_reopen(owners):
+def test_failed_quota_notice_not_retried_across_owner_reopen(owners):
     fake, (local, other) = owners
+    fake.failure = "quota"
     local.tick(now=100)
     assert other.ready_thread_ids(now=110) == ()
     assert fake.notices["feishu", False] == 1
@@ -403,6 +404,20 @@ def test_failed_notice_not_retried_across_owner_reopen(owners):
     assert reopened.ready_thread_ids(now=190) == ()
     assert fake.notices["feishu", False] == 1
     assert reopened.store.wakes.pending()
+
+
+def test_simultaneous_failures_log_one_transition_and_restore_no_notice(owners, capsys):
+    fake, (local, _) = owners
+    key = _key(local)
+    error = ProviderTransientError("synthetic", status_code=503)
+    error.supply_provider_key = key
+    error.supply_route_key = "synthetic"
+    for _ in range(16):
+        assert background_supply_backoff._absorb_provider_supply_failure(
+            local._supply_backoff, "thread", 100, error, "", lambda notice: fake.notice(local, notice),
+        )
+    assert capsys.readouterr().out.count("provider_route_backoff") == 1
+    assert not fake.notices and availability.current(key).deadline == 130
 
 
 def test_no_probe_for_stale_authority(owners, monkeypatch):

@@ -331,11 +331,20 @@ def _auxiliary_first_event_estimate(
 
         if not has_dynamic_timeout_config(request.agent):
             return None
+        from ..backends.provider_availability import background_attempt_active
+
+        options = first_token_timeout_options(request.agent)
+        if background_attempt_active() and _is_compact_purpose(getattr(request, "purpose", "")):
+            # 调整估算下限而非结果：排队只加一次，既有上限、历史样本及首包超时升级仍然生效。
+            backend = getattr(request.agent, "backend", None)
+            floor = min(options.max_timeout_seconds, _probe_timeouts(backend).first_event_budget_seconds)
+            if floor > options.min_timeout_seconds:
+                options = replace(options, min_timeout_seconds=floor)
         estimate = estimate_first_token_timeout(
             FirstTokenTimeoutParams(
                 input_tokens=max(0, int(input_tokens)),
                 ledger=model_call_ledger(request.agent),
-                options=first_token_timeout_options(request.agent),
+                options=options,
                 model=model_name(request.agent),
             )
         )
@@ -1150,6 +1159,15 @@ __all__ = [
 ]
 
 
+def _probe_timeouts(backend) -> AuxiliaryTimeoutPlan:
+    # HTTP 首事件在连接就绪后计时，墙钟必须另留建连时间和收尾余量。
+    # 两个阶段各至多 30 秒；慢路给出最多两个建连窗口等首事件，小配置不缩短原 8 秒。
+    connect = min(30.0, max(0.0, float(getattr(backend, "connect_timeout", 0) or 0)))
+    read = float(getattr(backend, "request_timeout", 0) or 0)
+    first = min(30.0, max(8.0, connect, min(read, 2 * connect)))
+    return AuxiliaryTimeoutPlan(first_event_budget_seconds=first, total_deadline_seconds=connect + first + 2.0)
+
+
 def probe_background_provider(agent, resolve, key):
     from ..backends.http import _fail_probe_call, _finish_probe_call, _start_probe_call
     from ..backends.provider_backoff import ProviderRetryScope, provider_attempt_scope
@@ -1164,8 +1182,7 @@ def probe_background_provider(agent, resolve, key):
     check_background_admission()
     check_maintenance_admission()
     # A claim is not authority. Re-resolve the actual route (including revocation) in the worker.
-    with (provider_runtime_scope(agent, None), provider_request_budget(10),
-          global_llm_admission_slot(wait_timeout=1)):
+    with provider_runtime_scope(agent, None), global_llm_admission_slot(wait_timeout=1):
         config = resolve()
         if provider_availability_key(agent, config) != key:
             return None
@@ -1173,13 +1190,16 @@ def probe_background_provider(agent, resolve, key):
         if dependencies is None:
             return None
         backend = dict(dependencies.values)["backend"]
+        timeouts = _probe_timeouts(backend)
         prompt = "Reply OK."
         scope = ProbeAccountingScope(model_call_ledger(agent))
         call_id = _start_probe_call(scope, backend, prompt, purpose="probe:availability")
         try:
-            with provider_attempt_scope(ProviderRetryScope()):
+            with (provider_request_budget(timeouts.total_deadline_seconds),
+                  provider_attempt_scope(ProviderRetryScope())):
                 response = backend.generate(prompt, request_options=ProviderRequestOptions(
-                    is_probe=True, max_output_tokens=16, total_deadline_seconds=10, first_event_timeout_seconds=8,
+                    is_probe=True, max_output_tokens=16, total_deadline_seconds=timeouts.total_deadline_seconds,
+                    first_event_timeout_seconds=timeouts.first_event_budget_seconds,
                 ))
         except Exception as exc:
             _fail_probe_call(scope, call_id, exc)
