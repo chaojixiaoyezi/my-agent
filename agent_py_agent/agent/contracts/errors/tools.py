@@ -38,6 +38,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "当前 owner 工具策略禁用了该工具，不绕过禁用状态。",
     ),
     error_entry(
+        "TOOL_RETIRED_REDIRECT", "tool", RecoveryAction.CHOOSE_REGISTERED_TOOL,
+        "原工具已退役，本次未执行。请按回执指引在当前授权工具中选择替代项，不要重复调用原工具。",
+    ),
+    error_entry(
         'TOOL_UNAVAILABLE', 'tool', RecoveryAction.CHOOSE_REGISTERED_TOOL,
         '该工具在本轮不可用。调 tool_search(action="catalog") 查找可用替代；子代理确需缺失工具时用 capability_request 申请，其他情况告知本人。',
     ),

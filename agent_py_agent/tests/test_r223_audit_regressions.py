@@ -235,11 +235,13 @@ def test_idle_status_uses_owner_model_choice_without_changing_active_request(mon
     assert agent.config.model_name == "gateway-placeholder"
 
 
-def test_schedule_list_honors_limit(tmp_path, monkeypatch):
+def test_schedule_list_honors_limit(tmp_path):
     from agent_py_agent.agent.scheduler import tool as schedules
-    monkeypatch.setattr(schedules, "_job_projection", lambda job, **kwargs: job)
-    # 列表会读监控描述旁路文件（S1），替身仓库需要给出 root 与 owner；目录不存在时就是没有描述。
-    repository = SimpleNamespace(list_jobs=lambda: ([{"job_id": str(i)} for i in range(6)], []),
+
+    # 列表按状态与事件类型交错分页，走真实摘要投影。
+    jobs = [{"job_id": str(i), "name": f"巡检{i}", "status": "active",
+             "schedule": {"kind": "every", "every_seconds": 600}} for i in range(6)]
+    repository = SimpleNamespace(list_jobs=lambda: (jobs, []),
                                  active_runs_by_job=lambda: ({}, []), root=tmp_path / "scheduler",
                                  owner={"provider": "local", "kind": "main", "id": "local/main"})
     from agent_py_agent.agent.user_space.home_layout import home_paths
@@ -247,8 +249,8 @@ def test_schedule_list_honors_limit(tmp_path, monkeypatch):
     tool = schedules.ScheduleTool(SimpleNamespace(home_paths=home_paths(tmp_path / "home"), _current_run_params=None))
     result = tool._execute(repository, "list", {"limit": 2})
     payload = json.loads(result.output)
-    assert len(payload["jobs"]) == 2
-    assert payload["total"] == 6 and payload["has_more"] is True
+    assert [job["job_id"] for job in payload["jobs"]] == ["0", "1"]
+    assert payload["total"] == 6 and payload["has_more"] is True and payload["next_offset"] == 2
 
 
 def test_search_provider_fallback_happens_after_domain_filter():

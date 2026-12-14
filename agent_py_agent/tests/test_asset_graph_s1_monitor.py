@@ -497,14 +497,20 @@ def test_scale_200_monitors_full_descriptions_no_store_amplification(tmp_path, m
     assert detail.ok and "描述：" in detail.message and "第21版" not in detail.message and "逻辑版本" not in detail.message
     assert detail.message.count("描") >= 3999
     assert list_seconds < 5.0 and detail_seconds < 2.0, (list_seconds, detail_seconds)
+    # 默认仍是 8 条；显式大页另受 50 条和 24,000 字节双重限制。
+    result, first = _call(agent, action="list")
+    assert result.ok and len(first["jobs"]) == first["next_offset"] == 8
     listed = []
     while len(listed) < len(jobs):
         result, payload = _call(agent, action="list", limit=200, offset=len(listed))
-        assert result.ok and payload["total"] == 200 and 0 < len(payload["jobs"]) <= 8
+        assert result.ok and payload["total"] == 200 and 0 < len(payload["jobs"]) <= 50
+        assert payload["offset"] == len(listed)
+        assert sum(len(json.dumps(row, ensure_ascii=False).encode("utf-8")) + 2 for row in payload["jobs"]) <= 24_000
         listed.extend(payload["jobs"])
         assert payload["next_offset"] == (len(listed) if len(listed) < 200 else None)
     assert len(listed) == 200 and {row["job_id"] for row in listed} == {job["job_id"] for job in jobs}
-    assert all(row["description_revision"] == 21 and len(row["description"]) == 200 for row in listed)
+    assert listed[:8] == first["jobs"]
+    assert all(row["description_revision"] == 21 and row["description"] == text[:80] for row in listed)
 
 
 # ---------------------------------------------------------------- 工作流改了：结果里列出用到它的监控（本机 main 与飞书 owner）

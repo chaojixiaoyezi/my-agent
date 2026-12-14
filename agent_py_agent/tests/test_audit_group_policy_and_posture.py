@@ -149,24 +149,24 @@ def posture_assets(root):
     lifecycle = member(root)
     account(root, "bob")
     asset(root, "script", "main-script")
-    for owner, kind in (("alice", "skill"), ("bob", "workflow")):
-        folder = root / "owners/local" / owner / ("skills" if kind == "skill" else "workflows") / "local-asset"
-        folder.mkdir(parents=True)
-        if kind == "skill":
-            (folder / "SKILL.md").write_text("---\nname: local-asset\ndescription: fixture\n---\nbody")
-        else:
-            (folder / "workflow.json").write_text(json.dumps({"id": "local-asset", "kind": kind, "enabled": True}))
+    skill = root / "owners/local/alice/skills/local-asset"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: local-asset\ndescription: fixture\n---\nbody")
+    scheduler = root / "owners/local/bob/data/scheduler"
+    scheduler.mkdir(parents=True, exist_ok=True)
+    job = {"job_id": "local-asset", "name": "巡检", "status": "active", "version": 1}
+    (scheduler / "store.json").write_text(json.dumps({"jobs": {job["job_id"]: job}, "runs": {}}))
     return lifecycle
 
 
 @pytest.mark.parametrize("entry", ["service", "tool"])
 @pytest.mark.parametrize("filters,owners,counts", [
-    ({}, 3, {"script": 1, "skill": 1, "workflow": 1, "monitor": 0}),
-    ({"owner_ids": ["local/main", "local/main"]}, 1, {"script": 1, "skill": 0, "workflow": 0, "monitor": 0}),
-    ({"target_owner": "local/alice"}, 1, {"script": 0, "skill": 1, "workflow": 0, "monitor": 0}),
-    ({"owner_ids": []}, 0, {"script": 0, "skill": 0, "workflow": 0, "monitor": 0}),
+    ({}, 3, {"script": 1, "skill": 1, "monitor": 1}),
+    ({"owner_ids": ["local/main", "local/main"]}, 1, {"script": 1, "skill": 0, "monitor": 0}),
+    ({"target_owner": "local/alice"}, 1, {"script": 0, "skill": 1, "monitor": 0}),
+    ({"owner_ids": []}, 0, {"script": 0, "skill": 0, "monitor": 0}),
     ({"owner_ids": ["local/bob"], "target_owner": "local/main"}, 1,
-     {"script": 1, "skill": 0, "workflow": 0, "monitor": 0}),
+     {"script": 1, "skill": 0, "monitor": 0}),
 ])
 def test_posture_service_and_query_tool_use_same_owner_filters(tmp_path, entry, filters, owners, counts):
     posture_assets(tmp_path)
@@ -270,9 +270,9 @@ def test_r3_either_skill_policy_path_fail_closes(tmp_path, layout, damage):
 # LLM: 使用真实Host授权、schema与领域转发，不能只验证服务已支持target_owner而忽略Host漏传。
 # 函数用途: 验证Host的指定目标与双参数优先级，不把单目标查询扩大成全局态势。
 @pytest.mark.parametrize("filters,counts", [
-    ({"target_owner": "local/alice"}, {"script": 0, "skill": 1, "workflow": 0, "monitor": 0}),
-    ({"owner_ids": ["local/main"], "target_owner": "local/bob"}, {"script": 0, "skill": 0, "workflow": 1, "monitor": 0}),
-    ({"owner_ids": [], "target_owner": "local/main"}, {"script": 1, "skill": 0, "workflow": 0, "monitor": 0}),
+    ({"target_owner": "local/alice"}, {"script": 0, "skill": 1, "monitor": 0}),
+    ({"owner_ids": ["local/main"], "target_owner": "local/bob"}, {"script": 0, "skill": 0, "monitor": 1}),
+    ({"owner_ids": [], "target_owner": "local/main"}, {"script": 1, "skill": 0, "monitor": 0}),
 ])
 def test_r3_host_posture_forwards_target_owner(wired_host, filters, counts):
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity

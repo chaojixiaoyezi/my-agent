@@ -227,6 +227,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "子代理通道错误来自结构化状态；先修通道、取消或接管，不要从错误文案推断完成。",
     ),
     error_entry(
+        "CHANNEL_RECIPIENT_REJECTED", "orchestration", RecoveryAction.REPAIR_CHANNEL,
+        "平台拒绝向原接收人投递，本次未发送。请核对接收人及可达状态，不自动重发或改投其他人。",
+    ),
+    error_entry(
         "CHANNEL_TARGET_INVALID", "orchestration",
         RecoveryAction.REPAIR_CHANNEL,
         "外部通道目标与声明的 ID 类型不匹配；修正结构化路由绑定，不要盲目重发。",

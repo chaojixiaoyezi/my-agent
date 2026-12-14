@@ -57,6 +57,18 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "WORKFLOW_CONCURRENCY_IDENTITY_UNAVAILABLE",
     )),
     error_entry(
+        "SCHEDULER_HEARTBEAT_START_FAILED", "state", RecoveryAction.REPORT_BLOCKER,
+        "执行服务多次启动失败，本轮未开工。请检查执行服务状态，不自动重做本轮。",
+    ),
+    error_entry(
+        "SCHEDULER_START_TIMEOUT", "state", RecoveryAction.REPORT_BLOCKER,
+        "任务已被领取但到期仍未开工，本轮已结束。请核对调度记录，不自动重做本轮。",
+    ),
+    error_entry(
+        "SCHEDULER_WAKE_RETIRED", "state", RecoveryAction.MANUAL_REVIEW,
+        "原唤醒已结束。请核对本轮执行及投递记录，不推断已送达，也不自动重做。",
+    ),
+    error_entry(
         'SCHEDULER_EXECUTION_TARGET_UNAVAILABLE', 'state',
         RecoveryAction.REPORT_BLOCKER,
         '定时执行目标工具或资产当前不可用；核对原 workflow/script 是否存在并启用，不改走模型执行，也不重放已开始的业务。',

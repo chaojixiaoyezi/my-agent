@@ -50,7 +50,7 @@ def _pins(monkeypatch):
     return seen
 
 
-# 基线为 f88e709f 的真实 get/search 回执与归档 envelope，避免抽取时悄悄改字段或分页协议。
+# 保留原 get/search 回执与归档 envelope；模型入参指纹另含全名检索和显式 get 的字段说明。
 @pytest.mark.parametrize("preview,action,output_sha,envelope_sha", [
     (0, "get", "1fb0c10880a64a6b0c546c382b2fd9cce8088a3eb928fe45152e5a39c333af95",
      "b59b747b8d785cfc17bd0b5f144b25874a20a87756944d6c41324cf9e4b5e526"),
@@ -76,7 +76,7 @@ def test_original_tool_receipt_schema_and_archive_envelope_bytes_unchanged(
     assert hashlib.sha256(result.output.encode()).hexdigest() == output_sha
     envelope = json.dumps(result.result_envelope, ensure_ascii=False, sort_keys=True).encode()
     assert hashlib.sha256(envelope).hexdigest() == envelope_sha
-    assert SkillSearchTool.model_spec.schema_hash == "sha256:0d700a6cb832477927f005285ee38f3a4e9f5373dc738cb4df5dd069e23bb56a"
+    assert SkillSearchTool.model_spec.schema_hash == "sha256:a600a76616279d5e4c9dde1ffa0de5d083a3b414cf3050b7a7257e757878aec6"
 
 
 def test_shared_entry_is_paginated_exact_text_without_following_links_or_rewriting_bytes(monkeypatch):
