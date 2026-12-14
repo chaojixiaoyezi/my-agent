@@ -1542,9 +1542,14 @@ def _has_queue_order_timestamp(payload: dict) -> bool:
 # 函数用途: 等待起点=首次记录的时刻,缺失时回退请求进队时刻(created_at/submitted_at)。
 def mark_pending_retry_wait(payload: dict, path: Path) -> None:
     """退避发表时记录等待事实，以后未到期无需再打开正文。"""
-    if _request_deferred_until_later(_PendingGatewayRequest(path, payload)):
-        fields = {"admission_wait_at": time.time(), "admission_wait_reason": "retry_backoff"}
-        payload.update(_current_admission_wait_fields(payload, path, fields))
+    if recovery.history_preparation_waiting(payload):
+        reason = "history_preparation_waiting"
+    elif _request_deferred_until_later(_PendingGatewayRequest(path, payload)):
+        reason = "retry_backoff"
+    else:
+        return
+    fields = {"admission_wait_at": time.time(), "admission_wait_reason": reason}
+    payload.update(_current_admission_wait_fields(payload, path, fields))
 
 
 def _admission_wait_since(payload: dict, request_path: Path) -> float:
@@ -2574,7 +2579,9 @@ def _register_deferred_history_wait(paths, claim, store, thread_id):
     ):
         return
     try:
-        request_context.register_waiting_history_repair(store, thread_id, required_revision=episode.get("required_revision"))
+        request_context.register_waiting_history_repair(
+            store, thread_id, required_revision=episode.get("required_revision"), pending_path=path,
+        )
     except Exception as error:  # noqa: BLE001 原请求已在等待，通知失败由后台从该记录重建。
         side_effect_logging._report_gateway_side_effect_error("register_gateway_history_wait", claim.request_id, error)
 

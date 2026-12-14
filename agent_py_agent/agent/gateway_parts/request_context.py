@@ -20,6 +20,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import partial
 from hashlib import sha256
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -77,6 +78,8 @@ logger = logging.getLogger(__name__)
 _MAX_RECENT_TASK_WORKSPACES_COUNT = 4
 # 会话历史修复队列和有限诊断记录分别可保留的条目上限。
 _HISTORY_REPAIR_LIMIT = 1024
+# 快速重查每片最多处理的等待提示数，持久索引的兜底页面独立限流。
+HISTORY_WAIT_SIGNAL_PAGE = 8
 # 对话历史一次修复切片可检查的记录条数。
 _HISTORY_REPAIR_ENTRIES = 128
 # 会话历史一次修复切片的时间预算。
@@ -86,7 +89,7 @@ _LEDGER_READ_TIMEOUT_SECONDS = 0.02
 _HISTORY_REPAIR_LOCK = threading.Lock()
 
 
-class _HistoryRepairQueue(MutableMapping):
+class _HistoryRepairHeap(MutableMapping):
     """由原队列锁保护；每键一个堆位，覆写重排而不积累过期节点。"""
 
     def __init__(self):
@@ -160,6 +163,91 @@ class _HistoryRepairQueue(MutableMapping):
             self._rows[entry[2]] = row
             self._order.append(entry)
             self._restore(len(self._order) - 1, entry)
+        return jobs
+
+
+class _HistoryRepairQueue(_HistoryRepairHeap):
+    """只在原锁内移动堆位。优先级跟随原库和线程，不覆盖作业自己的重试时刻。"""
+
+    def __init__(self):
+        super().__init__()
+        self._foreground = _HistoryRepairHeap()
+        self._demand = set()
+        self._waiting = {}
+        self._signals = {}
+        self._signals_count = 0
+
+    def __len__(self):
+        return super().__len__() + len(self._foreground)
+
+    def __iter__(self):
+        return chain(super().__iter__(), self._foreground)
+
+    def __getitem__(self, key):
+        return self._foreground[key] if key in self._demand else super().__getitem__(key)
+
+    def __setitem__(self, key, row):
+        if key in self._demand:
+            self._foreground[key] = row
+        else:
+            super().__setitem__(key, row)
+
+    def __delitem__(self, key):
+        if key in self._demand:
+            del self._foreground[key]
+        else:
+            super().__delitem__(key)
+
+    def prioritize(self, key, pending_path=None):
+        if key in self._rows:
+            row = self._rows[key]
+            super().__delitem__(key)
+            self._foreground[key] = row
+        self._demand.add(key)
+        if pending_path is not None:
+            # 同一线程正常只有一个占道者。旧记录并发时只留一页提示，其余由持久游标重建。
+            waiting = self._waiting.setdefault(key, {})
+            if len(waiting) < HISTORY_WAIT_SIGNAL_PAGE:
+                waiting[pending_path] = None
+
+    def signal(self, path, *, retried=False):
+        if path is not None and self._signals_count < _HISTORY_REPAIR_LIMIT:
+            bucket = self._signals.setdefault(path.parent, OrderedDict())
+            if path not in bucket:
+                bucket[path] = retried
+                self._signals_count += 1
+
+    def take_signal(self, inbox):
+        bucket = self._signals.get(inbox)
+        if not bucket:
+            return None
+        item = bucket.popitem(last=False)
+        if not bucket:
+            del self._signals[inbox]
+        self._signals_count -= 1
+        return item
+
+    def signals_pending(self, inbox):
+        return inbox in self._signals
+
+    def completed(self, key):
+        if key not in self._foreground:
+            self._demand.discard(key)
+            for path in self._waiting.pop(key, ()):
+                self.signal(path)
+
+    def next_due(self):
+        return min((due for due in (self._foreground.next_due(), super().next_due())
+                    if due is not None), default=None)
+
+    def take(self, maximum, now, running):
+        # 一批有多个槽且普通作业到期时留一个，避免连续大库追赶饿死维护。
+        due = super().next_due()
+        reserve = int(maximum > 1 and due is not None and due <= now)
+        jobs = self._foreground.take(maximum - reserve, now, running)
+        jobs.extend(super().take(maximum - len(jobs), now, running))
+        if reserve and len(jobs) < maximum:
+            jobs.extend(self._foreground.take(maximum - len(jobs), now, running))
         return jobs
 
 
@@ -557,14 +645,17 @@ def ledger_identity_failed(cause):
 
 def _repair_gateway_history(store, thread_id, load_errors, *, revision, purpose: HistoryReadPurpose):
     verified, cause = _verified_history_progress(store, thread_id, revision=revision, purpose=purpose)
+    foreground = purpose is HistoryReadPurpose.PRE_EXECUTION
     if verified is not None:
         if not verified["index_ready"]:
-            _schedule_history_repair(store, thread_id)
+            _schedule_history_repair(store, thread_id, foreground=foreground)
         return verified
     key = (str(getattr(getattr(store, "storage", None), "root", "")), str(thread_id))
     with _HISTORY_REPAIR_LOCK:
         failed = _HISTORY_REPAIR_FAILURES.get(key)
-    enqueued = not failed and not ledger_identity_failed(cause) and _schedule_history_repair(store, thread_id)
+    enqueued = not failed and not ledger_identity_failed(cause) and _schedule_history_repair(
+        store, thread_id, foreground=foreground,
+    )
     projected_cause = "history_state_unreadable" if cause == "GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING" else cause
     _degrade(load_errors, {
         "code": "history_repair_pending", "context": "gateway.conversation.history_repair",
@@ -741,17 +832,22 @@ def _notify_history_repairs():
             logger.warning("GATEWAY_HISTORY_REPAIR_NOTIFY_FAILED", exc_info=True)
 
 
-def _schedule_history_repair(store, thread_id):
+def _schedule_history_repair(store, thread_id, *, foreground=False):
     root = getattr(getattr(store, "storage", None), "root", None)
     if root is None or not thread_id:
         return False
     key = (str(root), str(thread_id))
     with _HISTORY_REPAIR_LOCK:
-        if key in _HISTORY_REPAIR_QUEUE:
+        queue = _indexed_history_queue()
+        if key in queue:
+            if foreground:
+                queue.prioritize(key)
             return True
-        if key in _HISTORY_REPAIR_FAILURES or len(_HISTORY_REPAIR_QUEUE) >= _HISTORY_REPAIR_LIMIT:
+        if key in _HISTORY_REPAIR_FAILURES or len(queue) >= _HISTORY_REPAIR_LIMIT:
             return False
-        _HISTORY_REPAIR_QUEUE[key] = (store, 0, 0.0, "")
+        queue[key] = (store, 0, 0.0, "")
+        if foreground:
+            queue.prioritize(key)
     _notify_history_repairs()
     return True
 
@@ -805,26 +901,52 @@ def _history_repair_generation(store):
     return tuple(identities)
 
 
-def _waiting_history_state(store, thread_id, required_revision):
+def _waiting_history_state(store, thread_id, required_revision, *, pending_path=None):
     state = history_repair_status(store, thread_id, required_revision=required_revision)
     if state["error_code"] == "canonical_history_changed" and state["covered_revision"] is not None:
         # 修复自己可能追加原延迟正文。等待证据保留旧修订 CAS，资格使用已证明覆盖的新修订。
         return dict(state, status="ready", error_code="", index_ready=True,
                     required_revision=state["covered_revision"])
-    if state["status"] == "unknown" and _schedule_history_repair(store, thread_id):
-        return dict(state, status="queued")
+    if state["status"] == "unknown" and _schedule_history_repair(store, thread_id, foreground=True):
+        state = dict(state, status="queued")
+    if state["status"] in {"queued", "running", "backoff"}:
+        key = (str(store.storage.root), str(thread_id))
+        with _HISTORY_REPAIR_LOCK:
+            queue = _indexed_history_queue()
+            if key in queue or key in _HISTORY_REPAIR_RUNNING:
+                queue.prioritize(key, pending_path)
+            else:
+                # 修复在上面的状态读取与登记之间结束，不能丢掉这次唤醒。
+                queue.signal(pending_path)
     return state
 
 
-def register_waiting_history_repair(store, thread_id, *, required_revision=None):
+def register_waiting_history_repair(store, thread_id, *, required_revision=None, pending_path=None):
     """已耐久 park 后登记原线程修复；处理完成先于 waiter 发表的窗口。"""
-    result = _waiting_history_state(store, thread_id, required_revision)
+    result = _waiting_history_state(store, thread_id, required_revision, pending_path=pending_path)
     if result["status"] in {"ready", "failed"}:
-        _notify_history_repairs()
+        with _HISTORY_REPAIR_LOCK:
+            _indexed_history_queue().signal(pending_path)
+    _notify_history_repairs()
     return result
 
 
-def waiting_history_preparation_proof(paths, pending_payload, *, agent):
+def take_history_wait_signal(inbox):
+    """只给原网关交付重查路径，不携带准入证明或历史正文。"""
+    with _HISTORY_REPAIR_LOCK:
+        return _indexed_history_queue().take_signal(inbox)
+
+
+def history_wait_signals_pending(inbox, *, retry=()):
+    """只给瞬时冲突再排一个快片，不在同一片反复读取；持久等待区负责后续恢复。"""
+    with _HISTORY_REPAIR_LOCK:
+        queue = _indexed_history_queue()
+        for path in retry:
+            queue.signal(path, retried=True)
+        return queue.signals_pending(inbox)
+
+
+def waiting_history_preparation_proof(paths, pending_payload, *, agent, pending_path=None):
     """沿冻结 owner 只读定位原库并核实耐久覆盖，缺投影时重登记维护。"""
     from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
     from .owner_conversation_store import owner_conversation_store
@@ -860,7 +982,7 @@ def waiting_history_preparation_proof(paths, pending_payload, *, agent):
         wait["owner_id"] = home.owner_id
         root = Path(store.storage.root)
         namespace = _waiting_history_namespace(root)
-        result = _waiting_history_state(store, thread_id, required)
+        result = _waiting_history_state(store, thread_id, required, pending_path=pending_path)
         if _waiting_history_namespace(root) != namespace:
             return dict(wait, status="unknown", error_code="GATEWAY_HISTORY_WAIT_NAMESPACE_CHANGED")
     except HistoryNamespaceUnsafe as exc:
@@ -990,6 +1112,8 @@ def _maintain_history_repair(job):
                 _HISTORY_REPAIR_FAILURES[key] = (error, generation)
                 if len(_HISTORY_REPAIR_FAILURES) > _HISTORY_REPAIR_LIMIT:
                     _HISTORY_REPAIR_FAILURES.popitem(last=False)
+            if not retry:
+                _indexed_history_queue().completed(key)
             _HISTORY_REPAIR_IDLE.notify_all()
         _notify_history_repairs()
 

@@ -436,6 +436,9 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
         return actual_requeue(context, paths, pending)
 
     monkeypatch.setattr(request_worker, '_requeue_history_preparation', observe_requeue)
+    from agent_py_agent.cli.gateway_loops import _GatewayHistoryWaitSweep
+
+    sweep = _GatewayHistoryWaitSweep()
     deferred = 0
     previous_pending = None
     retries_deadline = time.monotonic() + 12
@@ -475,13 +478,19 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
         if previous_pending is not None:
             assert pending['lease_epoch'] > previous_pending['lease_epoch']
         previous_pending = pending
-        not_before = pending['not_before_at']
-        delay = max(0, not_before - time.time())
-        assert delay < retries_deadline - time.monotonic()
-        # 宿主的独立历史车道在原请求退避时仍会推进。手动派发也须继续驱动它，不能每次退避只处理一片。
-        while time.monotonic() < retries_deadline and (delay := not_before - time.time()) > 0:
-            if not maintain_gateway_history_repairs(limit=4):
-                time.sleep(min(.01, delay))
+        assert pending['not_before_at'] == 0 and pending['history_preparation_episode']['status'] == 'waiting'
+        # 手动宿主与正式车道一样，修复完成后还须核验已提交覆盖，不能推进墙钟来领取。
+        while time.monotonic() < retries_deadline:
+            repaired_count = maintain_gateway_history_repairs(limit=4)
+            sweep.step(paths, agent)
+            observed = json.loads(request_path.read_text())
+            if observed['history_preparation_episode']['status'] == 'active':
+                assert observed['history_preparation_episode']['last_observation']['status'] == 'ready'
+                previous_pending = observed
+                break
+            assert observed == pending
+            if not repaired_count:
+                time.sleep(.01)
     assert response.is_file(), (request_id, previous_pending)
     result = json.loads(response.read_text())
     if cancel_before_requeue:

@@ -860,30 +860,61 @@ class _GatewayHistoryWaitSweep:
     def __init__(self):
         self._after = ""
         self._next_at = 0.0
+        self.more_signals = False
 
-    def step(self, paths, agent):
-        if agent is None or time.monotonic() < self._next_at:
-            return
+    @staticmethod
+    def _recheck(paths, agent, path, payload):
         from ..agent.gateway_parts.recovery import rearm_history_preparation
         from ..agent.gateway_parts.request_context import waiting_history_preparation_proof
+
+        if payload.get("id") != path.stem or payload.get("cancel_requested"):
+            return
+        proof = waiting_history_preparation_proof(paths, payload, agent=agent, pending_path=path)
+        if proof.get("status") in {"ready", "failed"}:
+            return rearm_history_preparation(paths, path, episode_id=proof.get("episode_id"), proof=proof)
+
+    def step(self, paths, agent):
+        if agent is None:
+            return
+        from ..agent.gateway_parts.io import read_json_snapshot
+        from ..agent.gateway_parts.request_context import (
+            HISTORY_WAIT_SIGNAL_PAGE,
+            history_wait_signals_pending,
+            take_history_wait_signal,
+        )
         from ..agent.gateway_parts.request_ready_index import waiting_history_page
 
-        candidates, next_page = waiting_history_page(paths.inbox, after=self._after)
+        # 完成提示不等冷启动对账周期。每条先复读原件，再走相同 owner / 修订核验和等待代次 CAS。
         budget_end = time.monotonic() + 0.05
-        for path, payload in candidates:
-            if time.monotonic() >= budget_end and self._after:
+        retry = []
+        for _ in range(HISTORY_WAIT_SIGNAL_PAGE):
+            signal = take_history_wait_signal(paths.inbox)
+            if signal is None:
+                break
+            path, retried = signal
+            snapshot = read_json_snapshot(path, trusted_root=paths.root, context="gateway.history_preparation.wake")
+            busy = snapshot.lock_busy or snapshot.transient
+            if not busy and not snapshot.load_error:
+                busy = self._recheck(paths, agent, path, snapshot.payload) is False
+            if busy and not retried:
+                retry.append(path)
+            if time.monotonic() >= budget_end:
+                break
+        self.more_signals = history_wait_signals_pending(paths.inbox, retry=retry)
+        if time.monotonic() < self._next_at:
+            return
+        candidates, next_page = waiting_history_page(paths.inbox, after=self._after)
+        for index, (path, payload) in enumerate(candidates):
+            if index and time.monotonic() >= budget_end:
                 next_page = self._after
                 break
             # 推进已观察的候选，即使单个请求的规范证明读取失败，下一轮仍可轮转。
             self._after = path.name
-            episode = payload["history_preparation_episode"]
-            proof = waiting_history_preparation_proof(paths, payload, agent=agent)
-            if proof.get("status") in {"ready", "failed"}:
-                rearm_history_preparation(paths, path, episode_id=episode.get("episode_id"), proof=proof)
+            self._recheck(paths, agent, path, payload)
         self._after = next_page
         self._next_at = time.monotonic() + (0.5 if self._after else random.uniform(3.0, 5.0))
 
-    # LLM: OPT-O11：step 只在 _next_at 到点后才做事（没有外部钩子会提前它），车道空载等待不越过这个时刻即不漏复查。
+    # 提示由修复车道主动唤醒，空载等待仍不能越过冷启动对账时刻。
     # 函数用途: 返回下次复查距今还有几秒（已到点返回 0）。
     def due_seconds(self) -> float:
         return max(0.0, self._next_at - time.monotonic())
@@ -2193,6 +2224,11 @@ class _RequestDispatcher:
         def maintain():
             phase = "history_repairs"
             try:
+                # 接班首次取作业前，先让持久等待页中的线程进入优先堆。完成后同片再消费提示。
+                if getattr(self.__dict__.get("_history_wait"), "_next_at", None) == 0.0:
+                    phase = "history_wait_step"
+                    self._history_wait.step(self.paths, self.bootstrap_agent)
+                    phase = "history_repairs"
                 _maintain_gateway_history_repairs()
                 if "_history_wait" in self.__dict__:
                     phase = "history_wait_step"
@@ -2206,6 +2242,8 @@ class _RequestDispatcher:
             return max(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS, delay)
         from ..agent.gateway_parts.request_context import gateway_history_repair_due_seconds
 
+        if getattr(self.__dict__.get("_history_wait"), "more_signals", False):
+            return GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
         due = gateway_history_repair_due_seconds()
         if due is not None and due <= 0.0:
             return _LOCK_SIDECAR_SLICE_PAUSE_SECONDS
