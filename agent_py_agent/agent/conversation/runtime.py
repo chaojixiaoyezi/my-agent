@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from contextlib import ExitStack
 from contextvars import ContextVar
 from dataclasses import field, replace
 from functools import partial
@@ -3675,6 +3676,19 @@ def _due_waits_for_turn_boundary(scheduler, run, current):
     return error is not None or bool(claim and claim.get("status") not in ("finished", "failed", "cancelled"))
 
 
+def _scheduled_wake_source(scheduler, signal):
+    if _is_scheduler_wake_signal(signal):
+        return getattr(scheduler, "scheduler_service", None), signal
+    return None
+
+
+def _wake_supply_ready(scheduler, signal, now):
+    return cached_owner_delivery(signal) is not None or scheduler._supply_backoff.should_attempt(
+        signal.thread_id, now, task_id=signal.root_task_id, notify=partial(_send_supply_notice, scheduler),
+        scheduled_wake=_scheduled_wake_source(scheduler, signal),
+    )
+
+
 # LLM: pending wake 的 runnable limit 必须在 recovery-block 过滤后计算，且被
 # unknown 挡住的信号不可标 handled 或 attempted。
 # 函数用途: 消费本轮可运行的 durable wake，并保留等待恢复的旧信号。
@@ -3713,13 +3727,9 @@ def _consume_pending_wake_signals(
             attempted=attempted,
         ):
             continue
-        wake_batch = isolate_wake_batch(scheduler, _select_wake_batch(scheduler, signal, wake_signals))
-        # 一批唤醒一次尝试：执行与执行后的确认都在里面，退出时按结构化事实逐条记账（唤醒毒丸第 3 步）。
-        with (background_slice_commit_scope(),
-              track_wake_attempt(scheduler, wake_batch, current, turn_id=_wake_turn_id(wake_batch[0]))):
-            _consume_wake_signal_batch(
-                scheduler, signal, wake_batch, reports, reported, handled, attempted, current,
-            )
+        _consume_wake_signal_batch(
+            scheduler, signal, wake_signals, reports, reported, handled, attempted, current,
+        )
     return reported
 
 
@@ -3841,53 +3851,61 @@ def _skip_pending_wake_signal(
 def _consume_wake_signal_batch(
     scheduler: BackgroundMainAgentScheduler,
     signal: WakeSignal,
-    wake_batch: tuple[WakeSignal, ...],
+    candidates: list[WakeSignal],
     reports: list[BackgroundMainAgentReport],
     reported: set[str],
     handled: set[str],
     attempted: set[str],
     current: float,
 ) -> None:
-    execution_signal = _batched_wake_signal(wake_batch)
-    attempted.update(member.wake_signal_id for member in wake_batch)
-    report = consume_with_supply_guard(
-        scheduler._supply_backoff,
-        execution_signal.thread_id,
-        current,
-        partial(scheduler._run_wake_signal, execution_signal, now=current),
-        task_id=execution_signal.root_task_id or str((execution_signal.metadata or {}).get("session_task_id") or "").strip(),
-        notify=partial(_send_supply_notice, scheduler),
-        delivery_only=cached_owner_delivery(execution_signal) is not None,
-    )
-    if report is None and current_slice_stopping():
-        return
-    if report is None:
-        if scheduler.store.wakes.pending_one(execution_signal.wake_signal_id) is None:
-            handled.add(execution_signal.wake_signal_id)
-            for member in wake_batch[1:]:
-                if scheduler.store.wakes.pending_one(member.wake_signal_id) is None:
-                    handled.add(member.wake_signal_id)
-                else:
-                    attempted.discard(member.wake_signal_id)
+    wake_batch = ()
+
+    def run():
+        # 先准入再选同源兄弟。缺供应的消息不占额度、不开尝试账，也不反复扫描整批候选。
+        nonlocal wake_batch
+        wake_batch = isolate_wake_batch(scheduler, _select_wake_batch(scheduler, signal, candidates))
+        stack.enter_context(track_wake_attempt(scheduler, wake_batch, current, turn_id=_wake_turn_id(signal)))
+        attempted.update(member.wake_signal_id for member in wake_batch)
+        return scheduler._run_wake_signal(_batched_wake_signal(wake_batch), now=current)
+
+    # 跟踪范围仍覆盖领取、执行与执行后的确认，确保每个信封只结一次尝试。
+    with background_slice_commit_scope(), ExitStack() as stack:
+        report = consume_with_supply_guard(
+            scheduler._supply_backoff, signal.thread_id, current, run,
+            task_id=signal.root_task_id or str((signal.metadata or {}).get("session_task_id") or "").strip(),
+            notify=partial(_send_supply_notice, scheduler),
+            delivery_only=cached_owner_delivery(signal) is not None,
+            scheduled_wake=_scheduled_wake_source(scheduler, signal),
+        )
+        if not wake_batch or report is None and current_slice_stopping():
             return
-        _defer_failed_wake_batch(scheduler, wake_batch, execution_signal, current)
-        return
-    # 正文由 runtime 统一提交；所有后台车道只把调度报告放进返回列表。
-    reports.append(report)
-    if _is_scheduler_wake_signal(signal):
-        return
-    reported.add(report.thread_id)
-    scheduler._mark_sibling_signals(
-        list(wake_batch),
-        signal,
-        current,
-        handled,
-        sampled_at=report.created_at,
-    )
-    if len(wake_batch) > 1:
-        for member in wake_batch:
-            if member.wake_signal_id not in handled:
-                scheduler._mark_signal(member, current, handled)
+        if report is None:
+            if scheduler.store.wakes.pending_one(signal.wake_signal_id) is None:
+                handled.add(signal.wake_signal_id)
+                for member in wake_batch[1:]:
+                    if scheduler.store.wakes.pending_one(member.wake_signal_id) is None:
+                        handled.add(member.wake_signal_id)
+                    else:
+                        attempted.discard(member.wake_signal_id)
+                return
+            _defer_failed_wake_batch(scheduler, wake_batch, signal, current)
+            return
+        # 正文由 runtime 统一提交；所有后台车道只把调度报告放进返回列表。
+        reports.append(report)
+        if _is_scheduler_wake_signal(signal):
+            return
+        reported.add(report.thread_id)
+        scheduler._mark_sibling_signals(
+            list(wake_batch),
+            signal,
+            current,
+            handled,
+            sampled_at=report.created_at,
+        )
+        if len(wake_batch) > 1:
+            for member in wake_batch:
+                if member.wake_signal_id not in handled:
+                    scheduler._mark_signal(member, current, handled)
 
 
 def _defer_failed_wake_batch(
@@ -3921,6 +3939,8 @@ def _select_wake_batch(
     primary: WakeSignal,
     signals: list[WakeSignal],
 ) -> tuple[WakeSignal, ...]:
+    if _is_scheduler_wake_signal(primary):
+        return (primary,)  # 每个定时运行的领取、步骤与供应判定只属于自己的信封。
     if _successful_completion_signal(primary):
         return _select_successful_completion_batch(scheduler, primary, signals)
     return _select_same_reason_wake_batch(scheduler, primary, signals)
@@ -4536,19 +4556,22 @@ def _ready_background_thread_ids(
     ready: list[str] = []
     seen: set[str] = set()
 
-    def append(thread_id: object, task_id: object = "", *, retirement=False, delivery_only=False) -> None:
+    def append(thread_id: object, task_id: object = "", *, retirement=False, wake=None) -> None:
         normalized = str(thread_id or "").strip()
         if not normalized or normalized in seen:
             return
         if limit > 0 and len(ready) >= limit:
             return
-        if not retirement and (
-            scheduler._recovery_guard.block_for_task(str(task_id or "").strip()) is not None
-            or not delivery_only and not scheduler._supply_backoff.should_attempt(
+        if not retirement:
+            if scheduler._recovery_guard.block_for_task(str(task_id or "").strip()) is not None:
+                return
+            if wake is not None:
+                if not _wake_supply_ready(scheduler, wake, current):
+                    return
+            elif not scheduler._supply_backoff.should_attempt(
                 normalized, current, task_id=task_id, notify=partial(_send_supply_notice, scheduler),
-            )
-        ):
-            return
+            ):
+                return
         seen.add(normalized)
         ready.append(normalized)
 
@@ -4568,7 +4591,7 @@ def _ready_background_thread_ids(
         if not retirement and _wake_waits_this_tick(scheduler, signal, current):
             continue
         append(normalized, signal.root_task_id, retirement=retirement or _is_scheduler_attention_wake(signal),
-               delivery_only=cached_owner_delivery(signal) is not None)
+               wake=signal)
         if limit > 0 and len(ready) >= limit:
             return tuple(ready)
     if limit > 0 and len(ready) >= limit:
@@ -4792,9 +4815,7 @@ class _BackgroundSchedulerThreadLaneMixin:
                     continue
                 if (not _wake_waits_this_tick(self, signal, now)
                         and self._recovery_guard.block_for_task(signal.root_task_id) is None
-                        and (cached_owner_delivery(signal) is not None or self._supply_backoff.should_attempt(
-                            signal.thread_id, now, task_id=signal.root_task_id, notify=partial(_send_supply_notice, self),
-                        ))):
+                        and _wake_supply_ready(self, signal, now)):
                     return True
             return False
         finally:
@@ -5879,9 +5900,21 @@ def _execute_wake_signal(
     )
     dependencies = _background_claim_dependencies(scheduler, attempt=current_wake_attempt(scheduler, signal.thread_id))
     if claim is not None:
-        from ..scheduler.execution import with_scheduled_work
+        from ..scheduler.execution import ScheduledModelDeferred, with_scheduled_work
 
-        dependencies = with_scheduled_work(dependencies, scheduler.runtime.agent, scheduler.scheduler_service, claim, signal, now=now)
+        run_model = dependencies.run_once
+
+        def guarded_model_step(kwargs):
+            # 脚本输出、修复建议和必要说明直到真正转入模型轮才需要供应。这里不继承脚本资格。
+            current = now if _EXPLICIT_BACKGROUND_CLOCK.get() else time.time()
+            if not scheduler._supply_backoff.should_attempt(
+                signal.thread_id, current, task_id=claim.run_id, notify=partial(_send_supply_notice, scheduler),
+            ):
+                raise ScheduledModelDeferred("模型暂不可用，保留本轮原唤醒与已记录的脚本结果，恢复后继续。")
+            return run_model(kwargs)
+
+        dependencies = with_scheduled_work(replace(dependencies, run_once=guarded_model_step),
+            scheduler.runtime.agent, scheduler.scheduler_service, claim, signal, now=now)
         repository = getattr(scheduler.scheduler_service, "repository", None)
         restart_run_reader = getattr(repository, "restart_handoff_run", None)
         if callable(restart_run_reader):

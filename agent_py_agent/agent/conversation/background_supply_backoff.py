@@ -272,9 +272,18 @@ class ProviderSupplyBackoff:
             _print_supply_event("provider_supply_save_failed", {"error_type": type(exc).__name__})
 
     # 规划和消费都先按原运行绑定核对。只发起异步探针，不拿会话 claim，不触碰原唤醒。
-    def should_attempt(self, thread_id: str, now: float, *, task_id="", notify=None) -> bool:
+    def should_attempt(self, thread_id: str, now: float, *, task_id="", notify=None, scheduled_wake=None) -> bool:
         streak = self._streaks.get(str(thread_id))
-        if streak is not None and now < streak.retry_at:
+        cooling = streak is not None and now < streak.retry_at
+        # 只有真的可能被拦时才核对这条唤醒的调度账。脚本不探测模型、不记断供，也不替同会话解冻。
+        if scheduled_wake is not None and (cooling or availability.outages_pending()):
+            from ..scheduler.execution import pending_script_step
+
+            service, signal = scheduled_wake
+            if (signal.thread_id == thread_id and signal.root_task_id == task_id
+                    and pending_script_step(self._agent, service, signal, now)):
+                return True
+        if cooling:
             return False
         outage = _thread_outage(self, thread_id, task_id, now)
         if not outage:
@@ -479,8 +488,11 @@ def consume_with_supply_guard(
     task_id: str = "",
     notify: _Notify | None = None,
     delivery_only: bool = False,
+    scheduled_wake=None,
 ) -> _Report | None:
-    if not delivery_only and not backoff.should_attempt(thread_id, now, task_id=task_id, notify=notify):
+    if not delivery_only and not backoff.should_attempt(
+        thread_id, now, task_id=task_id, notify=notify, scheduled_wake=scheduled_wake,
+    ):
         return None
     accepted = {}
 
