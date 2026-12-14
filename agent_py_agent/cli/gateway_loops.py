@@ -2974,9 +2974,23 @@ class _OwnerWakeHints:
                 reason, type(cause).__name__, code, exc_info=not contended,
             )
 
+    def _read_owner_due(self, owner, budget):
+        from ..agent.io.projection_read_error import ProjectionReadUnavailableError
+
+        deadline = time.monotonic() + budget
+        # 写者换代只让这一次只读核实落空；不重读就只能等到期租约兜底（约 30 秒）。有界短停，关停即止。
+        for pause in (0.01, 0.02, 0.04):
+            try:
+                return self.due_index.next_due_at(owner, deadline=deadline)
+            except ProjectionReadUnavailableError as exc:
+                if (exc.retryable is not True or exc.reason not in ("projection_generation_changed", "sqlite_read_busy")
+                        or time.monotonic() + pause >= deadline or self._closed_event.wait(pause)):
+                    raise
+        return self.due_index.next_due_at(owner, deadline=deadline)
+
     def _refresh_due_notice(self, owner, generation, budget):
         try:
-            due = self.due_index.next_due_at(owner, deadline=time.monotonic() + budget)
+            due = self._read_owner_due(owner, budget)
             with self._notice_lock:
                 if self._closed:
                     return
