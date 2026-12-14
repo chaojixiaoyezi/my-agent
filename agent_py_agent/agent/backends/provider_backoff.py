@@ -623,19 +623,29 @@ def provider_retry_scope(
         _RETRY_SCOPE.reset(token)
 
 
-def current_provider_retry_scope(*, unvalidated_call: bool = False) -> ProviderRetryScope:
+def current_provider_retry_scope(
+    *, unvalidated_call: bool = False, admission_deadline: float | None = None,
+) -> ProviderRetryScope:
     scope = _RETRY_SCOPE.get()
     if scope is None:
         return ProviderRetryScope()
     if _ATTEMPT.get() is not None or (unvalidated_call and scope.acknowledge_episode is not None):
         # 辅助调用有自己的连续失败预算，不能占用带主采样确认权的恢复期。
-        return ProviderRetryScope(
+        child = ProviderRetryScope(
             budget_seconds=scope.budget_seconds,
             request_eligible=scope.request_eligible,
             in_slot_backoff_max_seconds=scope.in_slot_backoff_max_seconds,
             retry_jitter_ratio=scope.retry_jitter_ratio,
             retry_after_max_seconds=scope.retry_after_max_seconds,
         )
+        if admission_deadline is not None:
+            # 摘要继承更早的准入截止，不继承主采样成功确认权。
+            # 让排队和物理发送前的最后检查也看到同一绝对时刻，不延长已发送请求。
+            if scope.budget_seconds > 0:
+                admission_deadline = min(admission_deadline, time.monotonic() + scope.budget_seconds)
+            child._deadline_monotonic = admission_deadline
+            child.deadline_wall = time.time() + (admission_deadline - time.monotonic())
+        return child
     return scope
 
 

@@ -59,11 +59,13 @@ def remote_compaction_enabled(agent: object) -> bool:
 # LLM: 预算与单次缓存面同源（compact_request_budget.compact_cache_surface_budget）；计量按 request.calibration 换算（与
 #   compact_request_budget._single_request_source 同一口径）；瘦身后仍超预算返回 None。
 #   辅助调用走 generate_auxiliary_model_response（账本、准入、期限、缓存诊断都沿用），用途 conversation_compact_remote。
-#   除中断外的任何异常都记一行 warning（只记异常类名）并返回 None，让调用方回退客户端压缩。
+#   除中断、额度用完及供应瞬断外的异常都记一行 warning（只记异常类名）并返回 None，让调用方回退客户端压缩。
 # 函数用途: 发一次带压缩触发项的请求，返回检查点要存的 provider_compaction 记录；不可行返回 None。
 def request_remote_compaction(request: RemoteCompactionRequest) -> dict[str, Any] | None:
     from ..common.cancellation import ToolCancelled
     from .auxiliary_model_call import AuxiliaryModelCallRequest, generate_auxiliary_model_response
+    from .compact_guard import is_provider_quota_failure
+    from .compact_request_budget import compact_retryable_error, run_compact_sample
 
     try:
         messages = _messages_within_budget(request)
@@ -79,10 +81,13 @@ def request_remote_compaction(request: RemoteCompactionRequest) -> dict[str, Any
         )
         auxiliary = freeze_compact_request_budget(auxiliary,
             input_tokens=calibrated_compact_request_tokens(_request_tokens(auxiliary), request.calibration))
-        response = generate_auxiliary_model_response(auxiliary)
+        response = run_compact_sample(request.agent, lambda: generate_auxiliary_model_response(auxiliary))
     except (InterruptedError, ToolCancelled):
         raise
     except Exception as exc:  # noqa: BLE001 - 服务端压缩是增强路径，失败形状交给调用方回退客户端压缩
+        # 额度耗尽或已用完同一路线的退避预算时，客户端摘要不能再发一轮。
+        if is_provider_quota_failure(exc) or compact_retryable_error(exc) or getattr(exc, "provider_retry_eligible", True) is False:
+            raise
         _LOGGER.warning("remote compaction request failed (%s); falling back to client-side compaction", type(exc).__name__)
         return None
     item = _compaction_item_from_response(response)

@@ -419,7 +419,7 @@ def test_missing_seed_cannot_restore_unknown_or_nonempty_transcript(monkeypatch,
     assert not params.compact_degradation_stubs and not host.degraded
 
 
-def test_gateway_failure_keeps_compact_exact_budget_in_user_notice(monkeypatch):
+def test_gateway_failure_keeps_exact_admin_budget_and_plain_user_notice(monkeypatch):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.conversation.compact_guard import CompactCapacityFacts
@@ -436,9 +436,18 @@ def test_gateway_failure_keeps_compact_exact_budget_in_user_notice(monkeypatch):
     _apply_gateway_request_failure(agent, {'request': {}}, response, error)
     assert response['compact_capacity']['candidate_tokens'] == 120000
     assert response['compact_recovery']['next_request_sent'] is False
-    assert '触发100000' in response['user_error']
-    assert 'memory_compact_auto_trigger_max_tokens' in response['user_error']
-    assert 'memory_compact_trigger_percent' in response['user_error']
+    from agent_py_agent.agent.runtime_errors import runtime_error_report
+
+    admin = runtime_error_report(error)
+    assert response['compact_recovery']['trigger_tokens'] == 100000
+    assert response['compact_recovery'] == admin['compact_recovery']
+    assert response['compact_capacity'] == admin['compact_capacity']
+    assert '触发100000' in admin['message']
+    assert 'memory_compact_auto_trigger_max_tokens' in admin['message']
+    assert 'memory_compact_trigger_percent' in admin['message']
+    message = response['user_error']
+    assert '保留' in message and '停止' in message
+    assert all(word not in message for word in ('memory_compact_', '诊断', '切换', '管理员', '/model'))
 
 
 def test_local_trim_updates_host_attached_projection_without_changing_canonical_ir(monkeypatch):
