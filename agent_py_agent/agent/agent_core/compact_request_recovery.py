@@ -968,7 +968,7 @@ def _apply_tool_table_to_material(agent, material, *, baseline, committed):
 
 
 # LLM: 仅在本次 Compact CAS 成功后调用，与轮内 native 提交同一采用规则（tool_discovery.adopt_committed_loop_tool_names）：
-#   提交没改线程工具表时原样返回；否则运行中请求跟随提交表（提交时的删除与按 pins/重入并入的名字，并入须在本轮快照授权内），
+#   线程表没变且运行表不缺可用项时原样返回；否则运行中请求跟随提交表（并入须在本轮快照授权内），
 #   本回合归档调用过、本回合新发现或基线外独有的名字保留。候选参数是冻结 dataclass：loaded_tool_names 经 replace 换成
 #   新容器（共享原容器不就地改写），loaded_tool_order 与既有写法一样改本回合共享 state；快照、allowed_tools 与授权不变，
 #   被删名仍可 tool_search 找回。

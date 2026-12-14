@@ -1373,7 +1373,7 @@ def _native_candidate_input_ceiling(agent, plan) -> int:
 
 # LLM: 仅在原生 Compact CAS 获胜后调用（输掉或失败的 CAS 走不到这里）；与请求前恢复同一采用规则
 #   （tool_discovery.adopt_committed_loop_tool_names）。冻结参数与既有写法一样经 object.__setattr__ 换新容器；
-#   提交没改线程工具表或运行表已与之一致时不动任何对象，普通会话缓存前缀不变；不改快照、allowed_tools 与授权。
+#   线程表没变且运行表不缺可用项时不动任何对象，普通会话缓存前缀不变；不改快照、allowed_tools 与授权。
 # 函数用途: 让运行中回合在同一提交边界采用提交后的线程工具表，续轮、计量与重启发送同一份工具 schema。
 def _adopt_native_compact_tool_table(
     params: ToolLoopExecuteParams,
