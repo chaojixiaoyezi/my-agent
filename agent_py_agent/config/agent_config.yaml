@@ -995,8 +995,8 @@ responses_ws_idle_ttl_seconds: 300
 # Responses会话WebSocket进程内空闲连接池最大保留连接数（0至256，0表示关闭连接复用）。
 responses_ws_max_idle_connections: 32
 
-# 主模型 HTTP 调用（Chat Completions/Anthropic 兼容接口）每条线路保留的空闲长连接上限，0~256。0 表示不复用连接（原行为）；大于 0 时同一服务商线路的回合复用 TCP/TLS 连接，空闲超过 60 秒自动关闭。
-model_http_max_idle_connections: 0
+# 主模型 HTTP 每条线路最多保留的空闲连接数（0~256）。默认 64，复用同一线路的 TCP/TLS 连接；显式设为 0 关闭复用。空闲满 60 秒的连接下次取用时丢弃。
+model_http_max_idle_connections: 64
 
 
 # HTTP 基础超时秒数：非流式请求把它当总时长下限；流式请求把它当首包后的滚动空闲窗口。

@@ -59,5 +59,8 @@
   "required_capabilities": [],
   "repetitions": 3,
   "deadline_seconds": 55,
-  "interactive_approvals": true
+  "interactive_approvals": true,
+  "config": {
+    "model_http_max_idle_connections": 0
+  }
 }

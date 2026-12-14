@@ -150,6 +150,7 @@
   "deadline_seconds": 90,
   "hold_background_main": true,
   "config": {
+    "model_http_max_idle_connections": 0,
     "enable_subagents": true
   }
 }

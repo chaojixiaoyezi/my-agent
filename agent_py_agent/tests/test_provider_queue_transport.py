@@ -352,21 +352,40 @@ def test_strict_http_error_consumer_uses_cache_independently_of_admission(monkey
     assert http._http_error_detail(exc) == ("cached-body" if cached else "{}")
 
 
-@pytest.mark.parametrize("protocol", ["openai_compatible", "anthropic_compatible"])
-def test_model_completion_closes_retained_real_stream_before_tool_or_child_wait(monkeypatch, protocol):
+# 只替换两条传输的最后一步；仍经过真实请求排队、流式读取和终态清理。
+def _retained_stream_backend(monkeypatch, protocol, capacity, limit, body):
     from agent_py_agent.agent.backends.factory import get_backend
     from agent_py_agent.agent.settings import AgentConfig
 
-    config = AgentConfig(model_backend=protocol, api_base="http://transport.invalid", api_key="fake", model_name="fake")
-    config.provider_max_concurrent_requests = 1
-    backend = get_backend(protocol, config)
+    config = AgentConfig(model_backend=protocol, api_base="http://127.0.0.1", api_key="fake", model_name="fake")
+    config.provider_max_concurrent_requests = limit
+    if capacity == 0:
+        config.model_http_max_idle_connections = 0
+    opened = []
+
+    def direct(*args, **kwargs):
+        opened.append(0)
+        return body
+
+    def pooled(target, req, options):
+        opened.append(target.pool.max_idle_per_key)
+        return body
+
+    opener(monkeypatch, direct)
+    monkeypatch.setattr(http, "pooled_urlopen", pooled)
+    return get_backend(protocol, config), opened
+
+
+@pytest.mark.parametrize("capacity", [0, 64])
+@pytest.mark.parametrize("protocol", ["openai_compatible", "anthropic_compatible"])
+def test_model_completion_closes_retained_real_stream_before_tool_or_child_wait(monkeypatch, protocol, capacity):
     data = (b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
             if protocol == "openai_compatible" else
             b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n'
             b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
             b'data: {"type":"message_stop"}\n\n')
     body = io.BytesIO(data + b'data: tail-not-consumed\n\n')
-    opener(monkeypatch, lambda *a, **k: body)
+    backend, opened = _retained_stream_backend(monkeypatch, protocol, capacity, 1, body)
     retained = []
     original = backend.request_stream_iter
 
@@ -381,11 +400,12 @@ def test_model_completion_closes_retained_real_stream_before_tool_or_child_wait(
         assert response.text == "ok"
         assert retained  # 外部仍持有生成器：不能靠引用计数或 GC 归还。
         assert body.closed
-        assert scope.provider_endpoint_counts(request()) == (0, 0)
+        assert scope.provider_endpoint_counts(backend) == (0, 0)
         # 与父回合 _FOREGROUND 区分：即使仍在整轮内，工具/子等待期间也能马上发送下一请求。
         with scope.foreground_model_scope(backend):
             assert scope.foreground_model_active(backend)
-            scope.acquire_provider_request(request()).release()
+            scope.acquire_provider_request(backend).release()
+        assert opened == [capacity]
     finally:
         for stream in retained:
             stream.close()
@@ -521,20 +541,16 @@ def test_late_open_response_is_closed_and_slot_released(monkeypatch, http_error)
     assert scope.provider_endpoint_counts(req) == (0, 0)
 
 
+@pytest.mark.parametrize("capacity", [0, 64])
 @pytest.mark.parametrize("protocol", ["openai_compatible", "anthropic_compatible"])
-def test_disabled_limiter_preserves_retained_stream_lifecycle(monkeypatch, protocol):
-    from agent_py_agent.agent.backends.factory import get_backend
-    from agent_py_agent.agent.settings import AgentConfig
-
-    config = AgentConfig(model_backend=protocol, api_base="http://transport.invalid", api_key="fake", model_name="fake")
-    backend = get_backend(protocol, config)
+def test_disabled_limiter_preserves_retained_stream_lifecycle(monkeypatch, protocol, capacity):
     data = (b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
             if protocol == "openai_compatible" else
             b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n'
             b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
             b'data: {"type":"message_stop"}\n\n')
     body = io.BytesIO(data + b'data: retained-tail\n\n')
-    opener(monkeypatch, lambda *args, **kwargs: body)
+    backend, opened = _retained_stream_backend(monkeypatch, protocol, capacity, 0, body)
     retained = []
     original = backend.request_stream_iter
 
@@ -548,7 +564,8 @@ def test_disabled_limiter_preserves_retained_stream_lifecycle(monkeypatch, proto
         assert backend.generate("hello", on_chunk=lambda _: None).text == "ok"
         # 对齐 responses.py，关闭流与并发限流无关，收集完成后立即释放底层响应。
         assert retained and body.closed
-        assert scope.provider_endpoint_counts(request()) == (0, 0)
+        assert scope.provider_endpoint_counts(backend) == (0, 0)
+        assert opened == [capacity]
     finally:
         for stream in retained:
             stream.close()

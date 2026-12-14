@@ -31,6 +31,8 @@ DEFAULT_RETENTION_SCAN_SLICE_MS = 75
 DEFAULT_TOOL_ARTIFACT_INDEX_LOOKUP_TIMEOUT_MS = 500
 # 模型单次回答的输出上限（含推理），所有模型统一 64K（用户 2026-09-27 要求）；随包 YAML 的 max_tokens 必须同值。
 DEFAULT_MODEL_MAX_TOKENS = 65_536
+# 主模型 HTTP 每条线路默认保留的空闲连接数上限；部署可显式设为 0 关闭复用。
+DEFAULT_MODEL_HTTP_MAX_IDLE_CONNECTION_COUNT = 64
 # 输出上限最多占已知上下文窗口的几分之一：给输入留出至少四分之三窗口，避免输入加输出超窗被供应商拒绝。
 MODEL_OUTPUT_WINDOW_DIVISOR = 4
 # 上下文窗口没填（留空）、服务商也没报告时的兜底容量；随包 YAML 里 model_context_window_tokens 的说明必须同值。

@@ -25,6 +25,7 @@ from ..common.cancellation import ToolCancelled
 from ..common.fast_dataclass import fast_replace
 from ..common.mapping_types import is_mapping
 from ..concurrency.interrupt import wait_interruptibly
+from ..settings.defaults import DEFAULT_MODEL_HTTP_MAX_IDLE_CONNECTION_COUNT
 from ..tooling.runtime_contracts import (
     ProviderToolCapability,
     ToolCapabilityStatus,
@@ -938,7 +939,8 @@ class HttpBackend(BaseBackend):
         self.request_timeout = int(options.request_timeout)
         self.connect_timeout = float(options.connect_timeout)
         self.provider_max_concurrent_requests = max(0, int(options.provider_max_concurrent_requests))
-        self.model_http_max_idle_connections = max(0, int(getattr(options, "model_http_max_idle_connections", 0) or 0))
+        capacity = getattr(options, "model_http_max_idle_connections", DEFAULT_MODEL_HTTP_MAX_IDLE_CONNECTION_COUNT)
+        self.model_http_max_idle_connections = max(0, int(capacity or 0))
         self.max_tokens = int(options.max_tokens)
         self.configured_output_ceiling = int(options.configured_output_ceiling or options.max_tokens)
         self.custom_headers = dict(options.custom_headers)
@@ -1644,7 +1646,7 @@ class HttpBackend(BaseBackend):
         options = options or StreamCallOptions()
         deadline = stream_call_deadline(options)
         api_base, path = endpoint_parts(self.api_base, path)
-        capacity = getattr(self, "model_http_max_idle_connections", 0)
+        capacity = getattr(self, "model_http_max_idle_connections", DEFAULT_MODEL_HTTP_MAX_IDLE_CONNECTION_COUNT)
         pool = main_connection_pool(capacity) if payload is not None and capacity > 0 else None
         return GatewayRequest(
             api_base=api_base,

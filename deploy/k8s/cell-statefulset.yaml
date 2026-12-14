@@ -31,8 +31,8 @@ data:
     gateway_http_control_lane_workers: 4
     # S1-INT 注册的长流并发上限。
     gateway_native_stream_max: 256
-    # S1-INT 注册的模型 HTTP 空闲连接池容量。
-    model_http_max_idle_connections: 32
+    # 主模型 HTTP 每条线路的空闲连接上限，默认 64；设为 0 关闭复用。
+    model_http_max_idle_connections: 64
     # gateway_auth_token 只能由 MY_AGENT_RUNTIME_CONFIG_LAYERS 指定的 Secret 文件提供。
 ---
 apiVersion: v1

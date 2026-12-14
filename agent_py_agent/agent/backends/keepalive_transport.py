@@ -1,4 +1,4 @@
-# LLM: 长连接只服务显式带池的请求；决策池保持零重试、禁止重定向、有绝对期限的合同，主模型按空闲容量配置显式启用。
+# LLM: 长连接只服务显式带池的请求；决策池保持零重试、禁止重定向、有绝对期限的合同，主模型默认启用，空闲容量设为 0 时关闭。
 #   主池允许现有有界重试循环接管失败，每次发送单独记账；没有池的请求完全走原 urllib 路径，字节与行为不变。
 #   打开语义与 urllib.request.AbstractHTTPHandler.do_open 对齐：同一代理解析（环境/系统代理、回环直连、绕过表）、同一
 #   双超时连接类与中断守卫、同一请求头（只把 Connection: close 换成 keep-alive）、非 2xx 一律抛 urllib HTTPError；
@@ -6,7 +6,7 @@
 #   连接只在关闭响应前证明正文已读到 EOF、服务端没要求关闭、守卫没中止过时归还；其余一律关闭。
 #   池按（协议, 主机, 端口, 代理）分组，凭据不进身份：同一 TLS 连接上的每个请求自带 Authorization。
 #   空闲超过 KEEPALIVE_MAX_IDLE_SECONDS 或对端已关（套接字可读）的连接取出时直接丢弃。改动须同步 test_keepalive_transport.py。
-# 模块用途: 让显式启用的主模型及决策请求复用长连接，省去重复建连、代理隧道与 TLS 握手。
+# 模块用途: 让带池的主模型及决策请求复用长连接，省去重复建连、代理隧道与 TLS 握手。
 from __future__ import annotations
 
 import http.client
