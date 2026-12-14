@@ -267,15 +267,18 @@ def test_synthetic_case_preserves_index_and_native_tool_pairs(tmp_path, tool_res
 
 
 def test_remote_rejection_does_not_materialize_unbudgeted_history(tmp_path):
-    from agent_py_agent.agent.conversation.compact import _remote_transcript_summary
+    from agent_py_agent.agent.conversation.compact import (
+        _CompactSummaryCall,
+        _remote_transcript_summary,
+    )
     from agent_py_agent.agent.conversation.compact_message_source import CompactMessageSource
 
     agent, _, _ = synthetic_case(tmp_path, 2)
     agent.config.memory_compact_remote_enabled = True
     agent.config.model_context_window_tokens = 1000
     agent.backend.supports_remote_compaction = lambda: True
-    call = SimpleNamespace(provider_surface=ConversationCompactProviderSurface('前缀', None, '系统'),
-                           request_id='', run_id='', task_id='', thread_id='', calibration=None)
+    call = _CompactSummaryCall(provider_surface=ConversationCompactProviderSurface('前缀', None, '系统'),
+                               attempt_id='synthetic-over-budget')
 
     def history():
         for index in range(64):

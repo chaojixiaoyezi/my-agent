@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.conversation import background_process_view as bg
+from agent_py_agent.agent.tooling import process_registry
 from agent_py_agent.agent.tooling.process_session_store import process_session_store_root
 from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
 from agent_py_agent.cli.chat_parts.tui_block_renderer import (
@@ -683,8 +684,8 @@ def test_actual_v4_records_are_observed_without_recovery_or_wake_consumption(tmp
     from agent_py_agent.tests import test_process_completion_events as fixtures
 
     # 夹具中的 PID 为伪终态实例；本测试只验真实 v4 文件读取，不探测伪实例出生时间。
-    monkeypatch.setattr(fixtures, "capture_process_birth_token", lambda pid: "fixture-launcher")
-    agent, _, authority = fixtures._fixture(tmp_path, managed=True)
+    monkeypatch.setattr(process_registry, "capture_process_birth_token", lambda pid: "fixture-launcher")
+    agent, _, authority = fixtures._fixture(tmp_path)
     home = agent.home_paths.owner_home_dir
     before = _files(tmp_path)
 
@@ -1852,8 +1853,8 @@ def test_b1_native_record_reuses_schema_validation_without_store_load(tmp_path, 
     from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore
     from agent_py_agent.tests import test_process_completion_events as fixtures
 
-    monkeypatch.setattr(fixtures, "capture_process_birth_token", lambda pid: "fixture-launcher")
-    agent, _, authority = fixtures._fixture(tmp_path, managed=True)
+    monkeypatch.setattr(process_registry, "capture_process_birth_token", lambda pid: "fixture-launcher")
+    agent, _, authority = fixtures._fixture(tmp_path)
     home, old = agent.home_paths.owner_home_dir, time.time() - 10
     for path in authority.root.glob("bg-*.json"):
         os.utime(path, (old, old))
@@ -2237,8 +2238,8 @@ def test_b1r2_directory_growth_during_scan_cannot_claim_complete(tmp_path, monke
     assert not result["unrelated_errors"] and not bg._DIRECTORY_CACHE
 
 
-# LLM: 三类正常记录先由真实schema验证器确认合法，再仅污染待测归属；不使用invalid schema或替代reader。
-# 函数用途: 构造无schema、合法v1/v4后台记录，不创建或启动真实进程。
+# LLM: 受管记录先由真实schema验证器确认合法，再仅污染待测归属；不使用invalid schema或替代reader。
+# 函数用途: 构造无schema、合法v4后台记录，不创建或启动真实进程。
 def _b1r3_payload(home, version):
     from agent_py_agent.agent.tooling.process_session_records import (
         PROCESS_SESSION_SCHEMA,
@@ -2261,7 +2262,7 @@ def _b1r3_payload(home, version):
     return payload
 
 
-# LLM: 三种版本均保留原拒绝、文件不变与ValueError兼容断言；owner字段另须携带明确拒绝双字段。
+# LLM: 两种格式均保留原拒绝、文件不变与ValueError兼容断言；owner字段另须携带明确拒绝双字段。
 # 函数用途: 验证全量归属反例及owner分类不会误标其它字段。
 @pytest.mark.parametrize("version", ["schemaless", "managed"])
 @pytest.mark.parametrize("location", [None, "metadata"])
@@ -2485,48 +2486,28 @@ def test_b1r4_corrupt_owner_id_never_excused_as_foreign(tmp_path, location, valu
     assert result["projection_ok"] is False and result["errors"] and not result["unrelated_errors"]
 
 
-@pytest.mark.parametrize("field", ["owner_id", "conversation_id"])
-def test_b1r4_v1_schema_still_rejects_required_empty_binding(tmp_path, field):
-    home = tmp_path / "owner"
-    root = _b1_records(home, count=1)
-    payload = _b1r3_payload(home, "legacy")
-    payload["access_scope"][field] = ""
-    with pytest.raises(ValueError):
-        bg.validate_process_record(payload)
-    (root / "bg-corrupt.json").write_text(json.dumps(payload))
-    result = bg.list_background_processes(home, thread_id="thread-one")
-    assert result["projection_ok"] is False and result["errors"] and not result["unrelated_errors"]
-
-
-# LLM: v2不带激活和保留字段，v3不带保留字段；先通过真实原生验证器，再由调用测试单点污染。
-# 函数用途: 复用已有记录构造合法v2/v3/v4普通任务元数据，不启动进程。
+# 仅 v3、v4 是现行受管记录。v3 不带保留字段；先通过原生验证器，再单独变更待核对字段。
 def _b1r5_payload(home, version):
     payload = _b1r3_payload(home, "managed")
     payload["schema"] = f"managed_process_session.{version}"
-    if version != "v4":
+    if version == "v3":
         payload.pop("retain_until_consumed")
-    if version == "v2":
-        payload.pop("activation_scope")
     bg.validate_process_record(payload)
     return payload
 
 
 # LLM: 成对空home复现原生schema仍接受的绕过；独立scope也必须由投影门报指定错误，冷热错误不可豁免。
-# 函数用途: 锁住v2/v3/v4必需owner_home非空，保留当前记录展示与全程不写盘。
-@pytest.mark.parametrize("version", ["v2", "v3", "v4"])
+# 函数用途: 锁住v3/v4必需owner_home非空，保留当前记录展示与全程不写盘。
+@pytest.mark.parametrize("version", ["v3", "v4"])
 @pytest.mark.parametrize("location", ["paired", "access_scope", "execution_scope", "activation_scope"])
-def test_b1r5_v2_v3_v4_reject_empty_scope_owner_home(tmp_path, version, location):
+def test_b1r5_v3_v4_reject_empty_scope_owner_home(tmp_path, version, location):
     home = tmp_path / "owner"
     root = _b1_records(home, count=1)
-    payload = (_b1r4_shared_payload(home, version) if location == "activation_scope" and version != "v2"
+    payload = (_b1r4_shared_payload(home, version) if location == "activation_scope"
                else _b1r5_payload(home, version))
     if location == "paired":
         payload["access_scope"]["owner_home"] = payload["execution_scope"]["owner_home"] = ""
         bg.validate_process_record(payload)
-    elif location == "activation_scope":
-        if version == "v2":
-            payload[location] = {"owner_id": "fixture", "plugin_id": "mcp-demo", "activation_id": "a" * 64}
-        payload[location]["owner_home"] = ""
     else:
         payload[location]["owner_home"] = ""
     path = root / "bg-corrupt.json"
@@ -2543,15 +2524,13 @@ def test_b1r5_v2_v3_v4_reject_empty_scope_owner_home(tmp_path, version, location
         bg._validate_session_payload(payload, "bg-corrupt", home)
 
 
-# LLM: 激活owner_id不能借可选未绑定空串规则过关；v2夹带激活也先报归属错误，不伪称合法v2共享资源。
+# LLM: 激活owner_id不能借可选未绑定空串规则过关。
 # 函数用途: 验证激活必需owner_id空串在原生schema转换之前被拒绝。
-@pytest.mark.parametrize("version", ["v2", "v3", "v4"])
+@pytest.mark.parametrize("version", ["v3", "v4"])
 def test_b1r5_activation_rejects_empty_owner_id(tmp_path, version):
     home = tmp_path / "owner"
     root = _b1_records(home, count=1)
-    payload = _b1r4_shared_payload(home, version) if version != "v2" else _b1r5_payload(home, version)
-    if version == "v2":
-        payload["activation_scope"] = {"owner_home": str(home), "plugin_id": "mcp-demo", "activation_id": "a" * 64}
+    payload = _b1r4_shared_payload(home, version)
     payload["activation_scope"]["owner_id"] = ""
     (root / "bg-corrupt.json").write_text(json.dumps(payload))
     result = bg.list_background_processes(home, thread_id="thread-one")

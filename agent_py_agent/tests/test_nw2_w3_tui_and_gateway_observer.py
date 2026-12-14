@@ -85,7 +85,9 @@ def test_nw06_navigation_eviction_releases_wake_and_cadence_stores() -> None:
         assert active_store in wake.states
         assert active_store in cadence.subscribed
 
-        # Active view still triggers both wake and cadence refresh signals.
+        # 快拍期间控制通知仍立即唤醒；刷新线程只在停泊或退避时才需要额外唤醒。
+        with cadence.lock:
+            cadence.parked = True
         wake.event.clear()
         cadence.signals.event.clear()
         seq = TuiEventSequencer("nw06-active", clock=lambda: 1.0)

@@ -22,6 +22,7 @@ from agent_py_agent.agent.runtime_context import (
     restore_current_subagent_context,
     set_current_subagent_context,
 )
+from agent_py_agent.agent.subagents.capability_auto_grant import current_context_grants
 from agent_py_agent.agent.subagents.services.hierarchy.scheduler_models import (
     HierarchyChildSpec,
     HierarchyScheduleRequest,
@@ -192,7 +193,9 @@ def test_child_compact_and_grandchild_keep_later_canonical_package_grant(tmp_pat
     task = agent.subagents.list_runs()[0]
     original_refs = list(task.attributes["skill_snapshot_refs"])
     agent.subagents.lifecycle.record_capability_grant(task.id, params=RecordCapabilityGrantParams(
-        request_id="grant-b", skills=["capability:story-b"], capability_cards=[refs["story-b"]], reason="补充范围内的资料包",
+        # 孙任务在父任务结束后才创建；只有明确跨任务有效的授权可参与此时的版本继承。
+        expires_after_task=False, request_id="grant-b", skills=["capability:story-b"],
+        capability_cards=[refs["story-b"]], reason="补充范围内的资料包",
     ))
     append_prior_turn(agent, task.agent_thread_id)
     calls = _capture_search(monkeypatch)
@@ -219,6 +222,11 @@ def test_child_compact_and_grandchild_keep_later_canonical_package_grant(tmp_pat
     parent = agent.subagents.load(task.id)
     assert parent.attributes["skill_snapshot_refs"] == original_refs
     assert {row["package_id"] for row in task_skill_references(parent)} == {"story-a", "story-b"}
+    grant, = parent.capability_grants
+    assert list(current_context_grants(agent.subagents, parent)) == [grant]
+    # 相同任务、相同卡片若仅在任务内有效，结束后就不再是可继承的授权。
+    expired = replace(parent, capability_grants=[replace(grant, expires_after_task=True)])
+    assert not list(current_context_grants(agent.subagents, expired))
     denied = agent.subagents.hierarchy.schedule_child_runs(params=HierarchyScheduleRequest(parent_run_id=task.id,
         child_specs=[HierarchyChildSpec(goal="未授权的分工", allowed_skills=["capability:story-c"])], apply=True))
     assert denied.blocked and not denied.created_run_ids
