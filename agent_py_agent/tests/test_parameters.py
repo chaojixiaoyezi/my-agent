@@ -5,14 +5,19 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.agent_core.parameters import (
-    _bool_param,
-    _non_negative_int,
     _one_shot_tool_call_key,
     _one_shot_tool_call_keys,
-    _positive_int,
     _sleep_with_stop,
 )
-from agent_py_agent.agent.common.value_parsing import TOOL_TEXT_LIST_OPTIONS, string_list
+
+# 9ce904dda 删除了 parameters 里的 bool_value/positive_int/non_negative_int 包装；这里直接测它们原来转调的共享函数。
+from agent_py_agent.agent.common.value_parsing import (
+    TOOL_TEXT_LIST_OPTIONS,
+    bool_value,
+    non_negative_int,
+    positive_int,
+    string_list,
+)
 
 
 class TestOneShotToolCallKey:
@@ -118,69 +123,69 @@ class TestStringList:
 
 
 class TestBoolParam:
-    """测试 _bool_param 布尔参数解析。"""
+    """测试 bool_value 布尔参数解析。"""
 
     def test_bool_param_true_values(self):
         """验证真值解析。"""
         for val in [True, "true", "1"]:
-            assert _bool_param(val) is True
+            assert bool_value(val) is True
 
     def test_bool_param_false_values(self):
         """验证假值解析。"""
         for val in [False, "false", "0"]:
-            assert _bool_param(val) is False
+            assert bool_value(val) is False
 
     def test_bool_param_default(self):
         """验证默认值。"""
-        assert _bool_param(None) is False
-        assert _bool_param(None, default=True) is True
+        assert bool_value(None) is False
+        assert bool_value(None, default=True) is True
 
     def test_bool_param_unknown_value(self):
         """验证未知值返回默认值。"""
-        assert _bool_param("unknown") is False
-        assert _bool_param("unknown", default=True) is True
+        assert bool_value("unknown") is False
+        assert bool_value("unknown", default=True) is True
 
 
 class TestPositiveInt:
-    """测试 _positive_int 正整数解析。"""
+    """测试 positive_int 正整数解析。"""
 
     def test_positive_int_from_int(self):
         """验证从整数解析。"""
-        assert _positive_int(5, default=0) == 5
+        assert positive_int(5, default=0) == 5
 
     def test_positive_int_from_string(self):
         """验证从字符串解析。"""
-        assert _positive_int("10", default=0) == 10
+        assert positive_int("10", default=0) == 10
 
     def test_positive_int_negative_clamped_to_zero(self):
         """验证负数被钳制为 0。"""
-        assert _positive_int(-5, default=0) == 0
+        assert positive_int(-5, default=0) == 0
 
     def test_positive_int_none_uses_default(self):
         """验证 None 使用默认值。"""
-        assert _positive_int(None, default=0) == 0
-        assert _positive_int(None, default=5) == 5
+        assert positive_int(None, default=0) == 0
+        assert positive_int(None, default=5) == 5
 
     def test_positive_int_invalid_value(self):
         """验证无效值使用默认值。"""
-        assert _positive_int("invalid", default=0) == 0
+        assert positive_int("invalid", default=0) == 0
 
 
 class TestNonNegativeInt:
-    """测试 _non_negative_int 非负整数解析。"""
+    """测试 non_negative_int 非负整数解析。"""
 
     def test_non_negative_int_from_int(self):
         """验证从整数解析。"""
-        assert _non_negative_int(0, default=0) == 0
-        assert _non_negative_int(5, default=0) == 5
+        assert non_negative_int(0, default=0) == 0
+        assert non_negative_int(5, default=0) == 5
 
     def test_non_negative_int_from_string(self):
         """验证从字符串解析。"""
-        assert _non_negative_int("10", default=0) == 10
+        assert non_negative_int("10", default=0) == 10
 
     def test_non_negative_int_none_uses_default(self):
         """验证 None 使用默认值。"""
-        assert _non_negative_int(None, default=0) == 0
+        assert non_negative_int(None, default=0) == 0
 
 
 class TestSleepWithStop:

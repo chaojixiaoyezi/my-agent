@@ -21,16 +21,17 @@ from agent_py_agent.agent.user_space.home_doctor import (
     _config_warnings,
     _index_payload,
     _memory_config_payload,
-    _resolve_index_path,
     _route_payload,
 )
+from agent_py_agent.agent.user_space.home_layout import resolve_route_index_target
 
-# ── _resolve_index_path 测试 ───────────────────────────────────────────────
+# ── resolve_route_index_target 测试 ───────────────────────────────────────────────
+# aef6e0407 删除了 home_doctor._resolve_index_path 包装；这里直接测它原来转调的函数。
 
 def test_resolve_index_path_default():
     """测试默认索引路径。"""
     root = Path("/tmp/project")
-    result = _resolve_index_path(root, None)
+    result = resolve_route_index_target(root, None).path
     expected = root / "memory" / "routing" / "INDEX.md"
     assert result == expected.resolve()
 
@@ -38,7 +39,7 @@ def test_resolve_index_path_default():
 def test_resolve_index_path_relative():
     """测试相对路径解析。"""
     root = Path("/tmp/project")
-    result = _resolve_index_path(root, "custom/index.md")
+    result = resolve_route_index_target(root, "custom/index.md").path
     assert result == (root / "custom" / "index.md").resolve()
 
 
@@ -46,14 +47,14 @@ def test_resolve_index_path_absolute():
     """测试绝对路径直接返回。"""
     root = Path("/tmp/project")
     abs_path = "/absolute/path.md"
-    result = _resolve_index_path(root, abs_path)
+    result = resolve_route_index_target(root, abs_path).path
     assert result == Path(abs_path).resolve()
 
 
 def test_resolve_index_path_expands_user():
     """测试波浪号路径展开。"""
     root = Path("/tmp/project")
-    result = _resolve_index_path(root, "~/memory/INDEX.md")
+    result = resolve_route_index_target(root, "~/memory/INDEX.md").path
     assert str(result).startswith(str(Path.home()))
 
 
@@ -65,7 +66,7 @@ def test_resolve_index_path_falls_back_to_owner_route_index(tmp_path):
     root.mkdir()
     home = ensure_my_agent_home(tmp_path / "home")
 
-    result = _resolve_index_path(root, None, home_paths=home)
+    result = resolve_route_index_target(root, None, home_paths=home).path
 
     assert result == home.owner_memory_routing_index_md
 
@@ -85,7 +86,7 @@ def test_resolve_index_path_falls_back_to_provider_owner_route_index(tmp_path):
     owner = ensure_owner_home(home.root, OwnerIdentity.provider_user("feishu", "ou_123"))
     owner_home = home_paths_with_owner(home, owner)
 
-    result = _resolve_index_path(root, None, home_paths=owner_home)
+    result = resolve_route_index_target(root, None, home_paths=owner_home).path
 
     assert result == owner_home.owner_memory_routing_index_md
 

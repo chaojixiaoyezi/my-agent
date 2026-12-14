@@ -425,11 +425,9 @@ def test_live_tool_summary_uses_thread_reasoning_options(level):
     assert summary.startswith("[compact-semantic-summary]")
     assert compact_payload["tools"] == main_payload["tools"]
     assert compact_payload["tool_choice"] == main_payload["tool_choice"] == "auto"
-    assert compact_payload["messages"][:-1] == main_payload["messages"][:-1]
-    assert compact_payload["messages"][-1]["role"] == "user"
-    assert compact_payload["messages"][-1]["content"] == (
-        f'{main_payload["messages"][-1]["content"]}\n\n{instruction}'
-    )
+    # d77a5a7c6: the main messages stay a byte-identical prefix; the instruction is its own trailing user message.
+    assert compact_payload["messages"][:-1] == main_payload["messages"]
+    assert compact_payload["messages"][-1] == {"role": "user", "content": instruction.strip()}
     assert compact_payload.get("thinking") == main_payload.get("thinking")
     assert compact_payload.get("reasoning_effort") == main_payload.get("reasoning_effort")
 
