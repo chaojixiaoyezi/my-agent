@@ -709,7 +709,7 @@ def _remember_ledger_idle(proof, first) -> None:
 
     if proof is None or proof[0] is None:
         return
-    remember_idle_proof(*proof[0], first)
+    remember_idle_proof(*proof[0], (first,))
 
 
 def _reap(paths) -> bool:

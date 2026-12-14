@@ -1076,7 +1076,7 @@ def _remember_ready_settled(proof, current: str, sweep: tuple, audit: tuple) -> 
 
     if proof is None or proof[0] is None:
         return
-    remember_idle_proof(*proof[0], current, tuple(sweep), tuple(audit))
+    remember_idle_proof(*proof[0], (current, tuple(sweep), tuple(audit)))
 
 
 def _ready_page_rows(db: sqlite3.Connection, current: str, now: float, has_hints: bool, limit: int):

@@ -129,6 +129,12 @@ def record_background_response(
                 object.__delattr__(request, "_background_publication_sink")
 
 
+@dataclass(frozen=True, slots=True)
+class BudgetStopReceipt:
+    """预算截止前已经外发的原信封，只能补账，不能再运输。"""
+    frozen: FrozenOwnerDelivery
+
+
 # LLM: 原owner信封提交保留冻结回执、代次、渠道与canonical的完整顺序；仅由上层排除未外发委派内部结果。
 # 函数用途: 执行单路线通知或补账；观察器在运输回执后canonical前保存准确状态，本地写失败也可冻结整封。
 def _record_background_owner_response(
@@ -145,15 +151,18 @@ def _record_background_owner_response(
     deliver: bool,
     delivery_reason: str,
     route_supports_transcript: bool | None = None,
-    frozen_retry: FrozenOwnerDelivery | None = None,
+    frozen_retry: FrozenOwnerDelivery | BudgetStopReceipt | None = None,
     local_transcript_only: bool = False,
-    repair_sent_budget_receipt: bool = False,
     delivery_observer: Callable | None = None,
     delivery_target_key: str = "",
     delivery_event_key: str = "",
     tool_call_count: int | None = None,
     goal_slice_facts: dict[str, object] | None = None,
 ) -> BackgroundDeliveryCommit:
+    budget_receipt = None
+    if isinstance(frozen_retry, BudgetStopReceipt):
+        budget_receipt = frozen_retry.frozen
+        frozen_retry = budget_receipt
     local_transcript_only = local_transcript_only or scheduled_local_delivery(delivery.agent, request)
     (
         internal_content,
@@ -183,7 +192,7 @@ def _record_background_owner_response(
                                               has_attachments=bool(_channel_attachments(delivery_artifacts)), frozen_retry=frozen_retry):
         return _uncommitted_delivery("", block)
     projection = project_user_reply(internal_content, finalized=True)
-    if not (repair_sent_budget_receipt and frozen_retry and frozen_retry.external_sent) and _background_reply_suppressed(
+    if not (budget_receipt and budget_receipt.external_sent) and _background_reply_suppressed(
         delivery,
         request,
         delivery_reason=delivery_reason,

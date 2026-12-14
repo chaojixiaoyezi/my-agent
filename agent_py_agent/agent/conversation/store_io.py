@@ -1822,7 +1822,7 @@ def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: in
         result['errors'][reason] = result['errors'].get(reason, 0) + 1
         result['skipped'] += 1
 
-    scan = IdleStorageScan(root / 'segments' / _INDEX, unlink_grace_seconds, allow_unlink, sweep=idle_sweep)
+    scan = IdleStorageScan(root / 'segments' / _INDEX, (unlink_grace_seconds, allow_unlink), sweep=idle_sweep)
     if scan.unchanged(now):
         return {**result, 'complete': True}
     deadline = _SLICE_END.set(end)

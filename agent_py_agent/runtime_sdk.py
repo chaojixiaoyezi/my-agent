@@ -41,9 +41,10 @@ def credential_request(target, method, path_or_url, *, headers=None, body=None):
     return reply
 
 
-def credential_json(target, method, path_or_url, **kwargs):
+def credential_json(target: str, method: str, path_or_url: str, *,
+                    headers: dict[str, str] | None = None, body: object = None):
     """按 JSON 解析业务响应。"""
-    reply = credential_request(target, method, path_or_url, **kwargs)
+    reply = credential_request(target, method, path_or_url, headers=headers, body=body)
     if reply["body"] is not None:
         return json.loads(reply["body"])
     with open(reply["body_path"], "rb") as stream:

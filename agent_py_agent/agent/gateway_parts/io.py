@@ -1143,8 +1143,19 @@ class _RetiredTurnSidecar(RuntimeError):
     pass
 
 
+def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inventory=None):
+    """直接接班时一旦登记待核清单就启动复核。"""
+    return _lock_retirement_scope(paths, lifecycle, recheck_inventory, start_gateway_lock_inventory)
+
+
+def gateway_startup_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inventory):
+    """启动阶段只登记清单；本代就绪后才由宿主显式启动复核。"""
+    return _lock_retirement_scope(paths, lifecycle, recheck_inventory, None)
+
+
 @contextmanager
-def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inventory=None, defer_until_ready=False):
+def _lock_retirement_scope(paths: GatewayPaths, lifecycle, recheck_inventory,
+                           on_pending: Callable[[GatewayPaths, object], None] | None):
     """复用原启动锁和上代完整停机事实，限定进程内清退权限的存活窗口。"""
     from .daemon_metadata import process_identity_is_live
     from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES
@@ -1232,8 +1243,8 @@ def gateway_lock_retirement_scope(paths: GatewayPaths, lifecycle, *, recheck_inv
                     scope.sources = sources
 
             scope.pending.append(verify)
-            if not defer_until_ready:
-                start_gateway_lock_inventory(paths, lifecycle)
+            if on_pending is not None:
+                on_pending(paths, lifecycle)
         yield not deferred
     finally:
         _DRAINED_LOCK_LIFECYCLES.pop(root, None)

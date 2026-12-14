@@ -26,6 +26,8 @@ JUNK_NAME_BASELINE = {
 FORBIDDEN_CLASS_BASELINE: set[str] = set()
 
 BUNDLE_VARARG_FUNCTION_EXEMPTIONS = {
+    "agent_py_agent/agent/common/process_spawn.py:spawn_popen": "Forwards all positional arguments to Popen or its SpawnPopen subclass.",
+    "agent_py_agent/agent/common/process_spawn.py:spawn_run": "Preserves subprocess.run positional Popen arguments for both native and patched run.",
     "agent_py_agent/agent/adapter/feishu_ws.py:connect_kwargs": (
         "Transparent lark-oapi SDK adapter: older releases call without arguments and newer releases "
         "pass connection_headers positionally or by keyword. Preserve the SDK callable protocol; "
@@ -90,6 +92,8 @@ BUNDLE_VARARG_FUNCTION_EXEMPTIONS = {
 }
 
 BUNDLE_KWARG_FUNCTION_EXEMPTIONS = {
+    "agent_py_agent/agent/common/process_spawn.py:spawn_popen": "Forwards platform-specific keywords unchanged to Popen or its SpawnPopen subclass.",
+    "agent_py_agent/agent/common/process_spawn.py:spawn_run": "Forwards the unmodified subprocess.run keyword set, preserving even omitted options for patched run.",
     "agent_py_agent/agent/adapter/feishu_ws.py:connect_kwargs": (
         "Transparent lark-oapi SDK adapter forwards the original cross-version callable protocol "
         "unchanged before adjusting timeout/proxy options; covered by positional/keyword header tests. "

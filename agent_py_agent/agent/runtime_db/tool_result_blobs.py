@@ -852,7 +852,7 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
         return {**facts, "complete": True}
     if max_entries <= 0 or max_ms <= 0:
         return facts
-    scan = IdleStorageScan(home.joinpath(*SEGMENTS, "index.sqlite3"), unlink_grace_seconds, allow_unlink,
+    scan = IdleStorageScan(home.joinpath(*SEGMENTS, "index.sqlite3"), (unlink_grace_seconds, allow_unlink),
                            sweep=idle_sweep)
     if scan.unchanged(now):
         return {**facts, "complete": True}

@@ -60,7 +60,12 @@ def gateway_run(monkeypatch, tmp_path):
     monkeypatch.setattr(standalone_lifecycle, "standalone_lifecycle_guard", lifecycle_guard)
     monkeypatch.setattr(cli_common, "cold_gateway_paths", lambda _args: SimpleNamespace(root=tmp_path))
     monkeypatch.setattr(standalone_sources, "require_standalone_sources", noop)
-    monkeypatch.setattr(gateway_io, "gateway_lock_retirement_scope", lambda _paths, _lifecycle: nullcontext())
+
+    def startup_retirement(_paths, _lifecycle, *, recheck_inventory):
+        assert lock["held"] and callable(recheck_inventory)
+        return nullcontext()
+
+    monkeypatch.setattr(gateway_io, "gateway_startup_retirement_scope", startup_retirement)
     monkeypatch.setattr(gateway_transport_admission, "gateway_transport_binding", lambda _root, _limit: nullcontext())
     monkeypatch.setattr(work_item_pool, "gateway_work_item_retirement", lambda _frozen: nullcontext())
     assert not cp.is_gateway_hosted()

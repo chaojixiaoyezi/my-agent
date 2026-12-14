@@ -4778,11 +4778,13 @@ class _BackgroundSchedulerThreadLaneMixin:
     # LLM: Gateway 规划拍把本 owner 的调度拍交给有界后台池里的调度车道（与学习修复同一注入方式），规划线程不再串行承担各 owner 的账本写；
     #   直接调度器和未注入的宿主仍在本拍内同步推进原分片。
     # 函数用途: 推进或提交本 owner 的调度拍分片。
-    def _advance_scheduler_runs_step(self, *, now: float, **resume_kwargs) -> None:
-        submit = getattr(self, "_gateway_submit_scheduler_lane", None)
-        if resume_kwargs and submit is not None and submit(self, now):
+    def _advance_scheduler_runs_step(self, *, now: float, deadline: float | None = None) -> None:
+        if deadline is None:
+            self._enqueue_scheduler_runs(now=now)
             return
-        self._enqueue_scheduler_runs(now=now, **resume_kwargs)
+        submit = getattr(self, "_gateway_submit_scheduler_lane", None)
+        if submit is None or not submit(self, now):
+            self._enqueue_scheduler_runs(now=now, deadline=deadline)
 
     def _repair_completed_task_learning_wakes(self, *, deadline: float | None = None):
         submit = getattr(self, "_gateway_submit_learning_repair", None)

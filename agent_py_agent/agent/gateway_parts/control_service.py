@@ -130,6 +130,7 @@ from .status_rendering import snapshot_status_model_name
 from .stop_convergence import (
     STOP_CHILD_REDO_WINDOW_SECONDS,
     STOP_REDO_PENDING_DETAIL,
+    StopAuthorityClose,
     StopRequestLockBusy,
     active_stop_operation_id,
     allowed_stop_process_ids,
@@ -3748,10 +3749,11 @@ def _stop_unpromoted_main(
             if store.goals.load(thread.thread_id, task_id=binding["task_id"]) is not None:
                 raise ValueError("任务已有持续目标，不能跳过目标控制")
             process_ids = first_claim_stop_process_ids(request_id)
-            checkpoint_stop_authority_close(
+            original_close = StopAuthorityClose(
                 target_id=request_id, mode="unpromoted", thread_id=thread.thread_id,
                 task_id=binding["task_id"], binding=binding, process_session_ids=process_ids,
             )
+            checkpoint_stop_authority_close(original_close)
             try:
                 selected = close_main_task_authority(
                     getattr(getattr(owner_agent, "subagents", None), "runtime_db", None),
@@ -3764,10 +3766,7 @@ def _stop_unpromoted_main(
                 from .logging import _report_gateway_side_effect_error
 
                 _report_gateway_side_effect_error("close_main_task_authority", request_id, exc)
-                authority_deferred = defer_stop_authority_close(
-                    exc, target_id=request_id, mode="unpromoted", thread_id=thread.thread_id,
-                    task_id=binding["task_id"], binding=binding, process_session_ids=process_ids,
-                )
+                authority_deferred = defer_stop_authority_close(exc, original_close)
                 if not authority_deferred:
                     raise
                 selected = None
@@ -4240,10 +4239,11 @@ def _prepare_main_task_stop(
                     and not _linked_conversation_task_id(active.linked_request))
                 # 冻结和条件核对均已完成。先把原代关闭意图写入同一回执，再修改任务链接。
                 link_status = "cancelled" if same_request_promotion else "interrupted"
-                checkpoint_stop_authority_close(
+                original_close = StopAuthorityClose(
                     target_id=task_id, mode="promoted", thread_id=thread_id, task_id=task_id,
                     binding=binding, link_status=link_status,
                 )
+                checkpoint_stop_authority_close(original_close)
                 stopped = store.tasks.update_status({
                     "task_id": task_id, "status": link_status,
                     "expected_status": expected_status,
@@ -4262,8 +4262,7 @@ def _prepare_main_task_stop(
                     except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                         # 链接已关闭后遇到可重试准入拒绝：登记由停止车道按冻结的精确代次重做关闭与主资源冻结，不记部分停止。
                         authority_deferred = defer_stop_authority_close(
-                            exc, target_id=task_id, mode="promoted", thread_id=thread_id, task_id=task_id,
-                            binding=binding, link_status=stopped.status,
+                            exc, fast_replace(original_close, link_status=stopped.status),
                         )
                         if not authority_deferred:
                             preparation_errors.append(f"authority_close:{type(exc).__name__}")

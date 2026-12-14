@@ -1596,7 +1596,10 @@ class RegistryMCPClient:
 
         return server.publish_tools(transport, publish)
 
-    def call_tool(self, tool_name, arguments, *, transport=None, authority_check=None, catalog=None, **options):
+    def call_tool(self, tool_name: str, arguments: dict[str, Any], *, transport: MCPTransport | None = None,
+                  authority_check: Callable[[], None] | None = None, catalog: _SharedCatalog | None = None,
+                  request_meta: dict[str, object] | None = None,
+                  parallel_safe: bool | None = None) -> dict[str, Any]:
         with self.reserve_call(acquire=False) as server:
             selected = transport if transport is not None else self.connection()
 
@@ -1611,7 +1614,8 @@ class RegistryMCPClient:
                     raise MCPError("原连接或目录已失效，请在下一轮重新选择工具", code="MCP_CONNECTION_CLOSED",
                                    effect_outcome="not_started")
 
-            return server.call_tool(tool_name, arguments, transport=selected, authority_check=check, **options)
+            return server.call_tool(tool_name, arguments, transport=selected, authority_check=check,
+                                    request_meta=request_meta, parallel_safe=parallel_safe)
 
     def idle_stop_if_due(self, now, idle_stop_seconds):
         server = self._server

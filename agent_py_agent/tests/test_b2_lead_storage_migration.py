@@ -1662,7 +1662,7 @@ def test_idle_scan_proof_cache_keeps_string_paths_under_total_bound(tmp_path):
         limit = engine.IdleStorageScan
         for key in range(limit.max_proofs + 8):
             owner = tmp_path / f"owner-{key}"
-            scan = engine.IdleStorageScan(owner / "index.sqlite3", 1, owner)
+            scan = engine.IdleStorageScan(owner / "index.sqlite3", (1, owner))
             assert not scan.unchanged(1.0)
             for name in range(limit.max_proof_paths - 3):
                 scan.watch(owner / f"source-{name}")
@@ -1670,7 +1670,7 @@ def test_idle_scan_proof_cache_keeps_string_paths_under_total_bound(tmp_path):
         state = vars(engine._idle_scans)
         stored = [path for _, _, stamps in state["entries"].values() for path, _ in stamps]
         kinds = {type(path) for path in stored} | {type(part) for key in state["entries"] for part in (key[0], *key[1])}
-        hits = [engine.IdleStorageScan(tmp_path / f"owner-{key}" / "index.sqlite3", 1, tmp_path / f"owner-{key}")
+        hits = [engine.IdleStorageScan(tmp_path / f"owner-{key}" / "index.sqlite3", (1, tmp_path / f"owner-{key}"))
                 .unchanged(1.0) for key in (0, limit.max_proofs + 7)]
         out.append((state["paths"], len(stored), len(state["entries"]), kinds, hits))
 
