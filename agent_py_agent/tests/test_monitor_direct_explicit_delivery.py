@@ -4,10 +4,22 @@ from __future__ import annotations
 
 import pytest
 
-from agent_py_agent.tests.test_plan_w8_schedule_target import asset_case
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests import test_plan_w8_schedule_target as w8
 
 EXPLICIT = {"mode": "origin", "reply_policy": "explicit"}
 FAILING_SCRIPT = 'import sys\nsys.stderr.write("upstream host down\\n")\nsys.exit(3)'
+
+
+@pytest.fixture
+def asset_case(monkeypatch, origin_channel):
+    # 飞书私聊用自己的普通用户空间；不把未绑定的飞书身份当成 local/main 的管理员。
+    if origin_channel == "feishu":
+        monkeypatch.setattr(w8, "_agent", lambda path: SimpleAgent(AgentConfig(
+            model_backend="echo", my_agent_home=str(path / "home"), my_agent_owner_provider="feishu",
+            my_agent_owner_kind="user", my_agent_owner_id="synthetic", enable_plugins=False), path))
+    return w8.asset_case
 
 
 def _round(case):
@@ -21,7 +33,7 @@ def _round(case):
 
 
 @pytest.mark.parametrize("origin_channel", ["local", "feishu"])
-def test_clean_direct_round_with_explicit_policy_is_internal_success(tmp_path, origin_channel):
+def test_clean_direct_round_with_explicit_policy_is_internal_success(tmp_path, origin_channel, asset_case):
     case = asset_case(tmp_path, "script", origin_channel=origin_channel, delivery=dict(EXPLICIT))
     row = _round(case)
     assert row["status"] == "done", row
@@ -31,7 +43,7 @@ def test_clean_direct_round_with_explicit_policy_is_internal_success(tmp_path, o
 
 
 @pytest.mark.parametrize("origin_channel", ["local", "feishu"])
-def test_failed_direct_round_with_explicit_policy_notifies(tmp_path, origin_channel):
+def test_failed_direct_round_with_explicit_policy_notifies(tmp_path, origin_channel, asset_case):
     # 脚本只读（只写 stderr）：按 effects 声明，失败是确定失败；未声明的脚本失败会另有一条"结果未确认"裁决提醒。
     case = asset_case(tmp_path, "script", origin_channel=origin_channel, delivery=dict(EXPLICIT), script_code=FAILING_SCRIPT,
                       script_effects="read_only")

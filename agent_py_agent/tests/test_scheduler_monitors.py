@@ -10,6 +10,7 @@ from agent_py_agent.agent.scheduler.repository import (
     SchedulerJobCreateRequest,
     SchedulerRepository,
     SchedulerRunFinish,
+    SchedulerStateError,
 )
 from agent_py_agent.agent.scheduler.schedule import ScheduleValidationError
 from agent_py_agent.tests.legacy_asset_records import legacy_monitor
@@ -163,7 +164,7 @@ def test_no_llm_rule_uses_real_executor_and_scheduler_closeout(tmp_path):
 
 # LLM: 沿真实创建、预留、领取和TaskLink准备，仅取消夹具旧运行；文件全部在临时Owner。
 # 函数用途: 准备零模型探测和依赖needs_repair的到期修复规则。
-def _monitor_work_case(tmp_path, *, tool_name='workflows', prompt='', claim_run=True):
+def _monitor_work_case(tmp_path, *, tool_name='scripts', prompt='', claim_run=True):
     from agent_py_agent.tests.test_scheduler_execution import execution_case
 
     case = execution_case(tmp_path)
@@ -171,8 +172,9 @@ def _monitor_work_case(tmp_path, *, tool_name='workflows', prompt='', claim_run=
     old = repo.claim_run(case.signal.root_task_id, lease_seconds=60, now=1001)
     repo.finish_run(old['run_id'], old['claim_id'], SchedulerRunFinish(status='cancelled', now=1002))
     case.store.wakes.mark_handled(case.signal.wake_signal_id, now=1002)
-    rules = [dict(id='probe', name='确定性工作流', use_llm=False, prompt=prompt,
-        tool={'name': tool_name, 'arguments': {'workflow_id': 'wf_1', 'action': 'run'}},
+    arguments = {'script_id': 'probe', 'action': 'run'} if tool_name == 'scripts' else {'path': 'probe.json'}
+    rules = [dict(id='probe', name='确定性探测', use_llm=False, prompt=prompt,
+        tool={'name': tool_name, 'arguments': arguments},
         schedule={'kind': 'every', 'every_seconds': 3600, 'anchor_at': 1060, 'timezone': 'UTC'}),
         dict(id='repair', name='失败自愈', use_llm=True, prompt='按结构化断点修复并续跑', depends_on=['probe'],
         condition={'rule_id': 'probe', 'pointer': '/needs_repair', 'op': 'eq', 'value': True},
@@ -198,83 +200,85 @@ def _monitor_tool_reply(monkeypatch, case, output, *, ok=False):
     from agent_py_agent.agent.tooling.runtime_contracts import ToolResult
 
     result = ToolResult(call_id='probe_call', tool_name=case.tool_name,
-        status='succeeded' if ok else 'failed', handler_executed=True, error_code='' if ok else 'WORKFLOW_PAUSED')
+        status='succeeded' if ok else 'failed', handler_executed=True, error_code='' if ok else 'SCRIPT_EXIT_NONZERO',
+        metadata={} if ok else {'handler_details': {'error_message': '合成失败'}})
     monkeypatch.setattr(tool_only_execution, 'execute_tool_work', lambda *args, **kwargs:
         (SimpleNamespace(result=result, call=SimpleNamespace(call_id='probe_call')), output))
     monkeypatch.setattr(tool_work.time, 'time', lambda: 1070)
     return result
 
 
-# LLM: 断点回执经真实finish成为依赖规则确认结果，不把工作流本身改成成功。
-# 函数用途: 验证零模型探测持久保存断点后正常预留下游LLM修复规则。
-@pytest.mark.parametrize('tool_name', ['workflows', 'scripts'])
-def test_paused_tool_result_persists_and_triggers_repair_rule(tmp_path, monkeypatch, tool_name):
-    from agent_py_agent.agent.scheduler.tool_work import execute_scheduled_tool
-
-    case = _monitor_work_case(tmp_path, tool_name=tool_name)
-    paused = {'status': 'paused_for_resume', 'needs_repair': True, 'workflow_run_id': 'run_1', 'failed_step_id': 'step_1'}
-    result = _monitor_tool_reply(monkeypatch, case, json.dumps(paused))
-    execute_scheduled_tool(case.agent, case.agent.scheduler_service, case.claim, case.signal, case.kwargs)
+def _assert_repair_result(case):
     repo = case.agent.scheduler_repository
     history, errors = repo.history(limit=5)
-    row = next(row for row in history if row['run_id'] == case.claim.run_id)
-    assert not errors and row.get('structured_result') == paused
-    assert row['status'] == 'done' and result.ok is False
-    assert repo.get_job(case.job['job_id'])['rules'][0]['result']['value'] == paused
-    assert [(row['rule_id'], row['use_llm']) for row in repo.reserve_due_runs(now=1120)] == [('repair', True)]
+    row, = [row for row in history if row.get('rule_id') == 'probe']
+    expected = {'needs_repair': True, 'status': 'failed', 'error_code': 'SCRIPT_EXIT_NONZERO', 'error_message': '合成失败'}
+    assert not errors and row['structured_result'] == expected
+    assert row['status'] == 'failed' and row['error_code'] == 'SCRIPT_EXIT_NONZERO'
+    assert repo.get_job(case.job['job_id'])['rules'][0]['result']['value'] == expected
+    assert [(item['rule_id'], item['use_llm']) for item in repo.reserve_due_runs(now=1120)] == [('repair', True)]
     assert not case.backend.prompts
 
 
-# LLM: 仅显式结构化升级和非空prompt借原notify，必须先入账再通知且不能提前终结。
-# 函数用途: 验证同一领取内的修复唤醒与返回值透传。
+# 显式修复事实可供下一条规则读取，但失败不能变成成功，也不能在原领取里额外调用模型。
+def test_paused_tool_result_persists_and_triggers_repair_rule(tmp_path, monkeypatch):
+    from agent_py_agent.agent.scheduler.tool_work import execute_scheduled_tool
+
+    case = _monitor_work_case(tmp_path)
+    result = _monitor_tool_reply(monkeypatch, case, '{"status":"paused_for_resume","needs_repair":true}')
+    execute_scheduled_tool(case.agent, case.agent.scheduler_service, case.claim, case.signal, case.kwargs)
+    assert result.ok is False
+    _assert_repair_result(case)
+
+
 @pytest.mark.parametrize('paused', [{'needs_repair': True}, {'status': 'paused_for_resume'}])
-def test_paused_tool_notifies_after_recording_before_closeout(tmp_path, monkeypatch, paused):
+def test_paused_script_finishes_without_inline_notification(tmp_path, monkeypatch, paused):
+    from unittest.mock import Mock
+
     from agent_py_agent.agent.scheduler.tool_work import execute_scheduled_tool
 
     case = _monitor_work_case(tmp_path, prompt='修复当前断点后继续')
     _monitor_tool_reply(monkeypatch, case, json.dumps(paused))
-    observed = []
-
-    # LLM: 只观察原run的持久结构，不修改账本；缺失入账或过早收口直接失败。
-    # 函数用途: 捕获一次修复续跑原参数，确认任务仍active。
-    def notify(kwargs):
-        run = case.agent.scheduler_repository.get_active_run(case.claim.run_id)
-        assert run['structured_result'] == paused
-        assert case.store.tasks.load(case.claim.run_id).status == 'active'
-        observed.append(kwargs)
-        return 'repair-dispatched'
-
-    returned = execute_scheduled_tool(case.agent, case.agent.scheduler_service, case.claim, case.signal, case.kwargs, notify=notify)
-    assert returned == 'repair-dispatched' and observed == [case.kwargs]
-    assert case.store.wakes.pending_one(case.signal.wake_signal_id) is not None
+    notify = Mock(side_effect=AssertionError('不能唤醒模型'))
+    execute_scheduled_tool(case.agent, case.agent.scheduler_service, case.claim, case.signal, case.kwargs, notify=notify)
+    notify.assert_not_called()
+    assert case.agent.scheduler_repository.get_active_run(case.claim.run_id) is None
+    assert case.store.tasks.load(case.claim.run_id).status == 'abandoned'
+    assert case.store.wakes.pending_one(case.signal.wake_signal_id) is None
+    assert not case.backend.prompts
 
 
-# LLM: 模糊真值、其它工具和非对象JSON不能伪装修复；无prompt时保持零模型。
-# 函数用途: 锁住修复升级的工具名、数据形状和显式提示词边界。
 @pytest.mark.parametrize('tool_name,prompt,output,confirmed', [
-    ('workflows', '  ', '{"needs_repair":true}', True),
+    ('scripts', '  ', '{"needs_repair":true}', True),
     ('scripts', '', '{"status":"paused_for_resume"}', True),
-    ('workflows', 'repair', '{"needs_repair":1}', False),
+    ('scripts', 'repair', '{"needs_repair":1}', False),
+    ('scripts', 'repair', '{"status":"paused_for_resume","needs_repair":false}', False),
     ('read_file', 'repair', '{"needs_repair":true}', False),
-    ('workflows', 'repair', '[{"needs_repair":true}]', False),
-    ('workflows', 'repair', 'not json', False),
+    ('scripts', 'repair', '[{"needs_repair":true}]', False),
+    ('scripts', 'repair', 'not json', False),
 ])
-def test_tool_repair_requires_explicit_object_and_workflow_action(tmp_path, monkeypatch, tool_name, prompt, output, confirmed):
+def test_tool_repair_requires_explicit_object_and_script_action(tmp_path, monkeypatch, tool_name, prompt, output, confirmed):
     from unittest.mock import Mock
 
     from agent_py_agent.agent.scheduler.tool_work import execute_scheduled_tool
 
     case = _monitor_work_case(tmp_path, tool_name=tool_name, prompt=prompt)
     if confirmed:
-        # 仓库会把空规则prompt物化成名称；此处专测入口显式空白分支，真实物化路径另测。
         assert case.claim.run['prompt'] == case.job['name']
         case.claim = replace(case.claim, run={**case.claim.run, 'prompt': prompt})
     _monitor_tool_reply(monkeypatch, case, output)
     notify = Mock(side_effect=AssertionError('不能唤醒模型'))
     execute_scheduled_tool(case.agent, case.agent.scheduler_service, case.claim, case.signal, case.kwargs, notify=notify)
-    row = next(row for row in case.agent.scheduler_repository.history()[0] if row['run_id'] == case.claim.run_id)
-    assert row.get('structured_result') == (json.loads(output) if confirmed else None)
-    assert row['status'] == ('done' if confirmed else 'failed')
+    repo = case.agent.scheduler_repository
+    row = next(row for row in repo.history()[0] if row['run_id'] == case.claim.run_id)
+    expected = None
+    if confirmed:
+        expected = dict(json.loads(output), error_code='SCRIPT_EXIT_NONZERO', error_message='合成失败')
+        if 'status' in expected:
+            expected['status'] = 'failed'
+    assert row.get('structured_result') == expected
+    assert row['status'] == 'failed'
+    assert bool(repo.get_job(case.job['job_id'])['rules'][0].get('result')) is (confirmed and 'needs_repair' in expected)
     notify.assert_not_called()
     assert not case.backend.prompts
 
@@ -305,7 +309,13 @@ def test_monitor_descriptor_extracts_rule_and_precheck_asset_refs(tmp_path):
     rules = [dict(req.rules[1], tool={'name': 'workflows', 'arguments': {'workflow_id': 'wf_1', 'action': 'run'}}),
         dict(req.rules[0], precheck={'tool_name': 'scripts', 'arguments': {'script_id': 'sc_1', 'action': 'get'}}),
         dict(req.rules[2], precheck={'tool_name': 'workflows', 'arguments': {'workflow_id': 'wf_2', 'action': 'get'}})]
-    job = repo.update_job(job['job_id'], patch={'rules': rules}, expected_version=job['version'], now=950)
+    with pytest.raises(SchedulerStateError) as rejected:
+        repo.update_job(job['job_id'], patch={'rules': rules}, expected_version=job['version'], now=950)
+    assert rejected.value.error_code == 'SCHEDULER_WORKFLOW_RETIRED'
+    assert repo.get_job(job['job_id'])['version'] == job['version']
+    # 不允许创建已退役的规则；描述符仍须支持旧快照中的引用。
+    stored = {rule['id']: rule for rule in job['rules']}
+    job = dict(job, rules=[{**stored[rule['id']], **rule} for rule in rules])
     home = tmp_path / 'owner'
     legacy_monitor(home, job['job_id'], workflow_ids=['bound_wf', 'wf_1'], script_ids=['bound_sc'])
     job['precheck'] = {'tool_name': 'scripts', 'arguments': {'script_id': 'sc_top'}}
@@ -345,19 +355,12 @@ def test_monitor_descriptor_rejects_unsafe_monitor_id(tmp_path):
         get_monitor_descriptor(tmp_path / 'owner', '../escape', job)
 
 
-# LLM: 使用真实tick、默认名称prompt与原后台notify/模型收口，工具边界和模型提供者可控，不修改状态迁就结果。
-# 函数用途: 验证物化后默认NO断点经真实修复入口完成，rule.result回填后下游能够预留。
-def test_paused_workflow_real_background_notify_confirms_downstream_result(tmp_path, monkeypatch):
+# 真实 tick 同样按失败收口，下一轮只由依赖条件触发，不在原 claim 内发起修复。
+def test_failed_script_real_background_tick_confirms_downstream_result(tmp_path, monkeypatch):
     case = _monitor_work_case(tmp_path, claim_run=False)
-    paused = {'status': 'paused_for_resume', 'needs_repair': True, 'workflow_run_id': 'run_1', 'failed_step_id': 'step_1'}
-    _monitor_tool_reply(monkeypatch, case, json.dumps(paused))
+    _monitor_tool_reply(monkeypatch, case, '{"status":"paused_for_resume","needs_repair":true}')
     case.scheduler.tick(now=1060)
-    repo = case.agent.scheduler_repository
-    row = next(row for row in repo.history()[0] if row.get('rule_id') == 'probe')
-    assert row['status'] == 'done' and row['structured_result'] == paused
-    assert repo.get_job(case.job['job_id'])['rules'][0]['result']['value'] == paused
-    assert len(case.backend.prompts) == 1
-    assert [(r['rule_id'], r['use_llm']) for r in repo.reserve_due_runs(now=1120)] == [('repair', True)]
+    _assert_repair_result(case)
 
 
 # LLM: 使用原typed认证入口验证工具名排他，不用monkeypatch制造不可能的通知义务。

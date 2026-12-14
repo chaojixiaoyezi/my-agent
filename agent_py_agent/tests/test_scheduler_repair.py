@@ -59,17 +59,32 @@ def test_read_queries_need_neither_writable_lock_nor_write_admission(tmp_path, m
     assert case.repo.store_path.read_bytes() == before
 
 
-def test_recovery_writes_unknown_history_once_and_preserves_deleted_job(tmp_path, monkeypatch):
+def test_recovery_preserves_deleted_job_until_cancel_cleanup(tmp_path, monkeypatch):
     case = _case(tmp_path)
     run = _dead_run(case, monkeypatch)
     case.repo.delete_job(case.job["job_id"], expected_version=None, now=1080)
     assert case.repo.get_active_run(run["run_id"])["status"] == "running"
+    assert case.repo.recover_interrupted_executions(now=1090) == [run["run_id"]]
+    waiting = case.repo.get_active_run(run["run_id"])
+    assert waiting["status"] == "waiting" and waiting["claim_epoch"] == 1
+    assert waiting["cancel_reason"] == "job_deleted" and waiting["cancel_requested_at"] == 1080
+    assert case.repo.pending_cancellation_runs() == [waiting]
+    assert case.repo.get_job(case.job["job_id"], include_deleted=True)["status"] == "deleted"
+    assert case.repo.recover_interrupted_executions(now=1100) == []
+    assert case.repo.history(job_id=case.job["job_id"]) == ([], [])
+    assert not case.repo.corruption_report()["corrupt"]
+
+
+def test_dead_runner_without_cancel_writes_unknown_history_once(tmp_path, monkeypatch):
+    case = _case(tmp_path)
+    run = _dead_run(case, monkeypatch)
     assert case.repo.recover_interrupted_executions(now=1090) == [run["run_id"]]
     assert run["run_id"] not in case.repo._store_snapshot()["runs"]
     history, errors = case.repo.history(job_id=case.job["job_id"])
     assert errors == [] and len(history) == 1 and history[0]["status"] == "unknown"
     assert history[0]["claim_epoch"] == 1
     assert history[0]["error_code"] == "SCHEDULER_RUNNER_DIED"
+    case.repo.delete_job(case.job["job_id"], expected_version=None, now=1095)
     assert case.repo.get_job(case.job["job_id"], include_deleted=True)["status"] == "deleted"
     assert case.repo.recover_interrupted_executions(now=1100) == []
     assert len(case.repo.history()[0]) == 1 and not case.repo.corruption_report()["corrupt"]

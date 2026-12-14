@@ -102,7 +102,7 @@ def test_receipt_gate_does_not_hide_unconsumed_later_page(tmp_path, monkeypatch)
     assert delivery.read_gateway_input_receipt(paths, receipt.request_id).state == "queued"
 
 
-@pytest.mark.parametrize("change", ["new", "replace"])
+@pytest.mark.parametrize("change", ["new", "replace", "offline"])
 def test_receipt_directory_change_invalidates_gate(tmp_path, monkeypatch, change):
     paths = _settled_directory(tmp_path, 2)
     scans, commits = _observe_passes(monkeypatch)
@@ -113,20 +113,25 @@ def test_receipt_directory_change_invalidates_gate(tmp_path, monkeypatch, change
     assert idle["checked"] == idle["consumed"] == idle["errors"] == 0
     receipt = delivery.read_gateway_input_receipt(paths, "receipt-001")
     untouched = delivery.gateway_input_receipt_path(paths, "receipt-000").read_bytes()
+    target = paths.root / "input_receipts" / "receipt-new.json"
     if change == "new":
-        target = paths.root / "input_receipts" / "receipt-new.json"
+        write_json_file_atomic(target, {})
+    elif change == "offline":
+        # 离线文件没有经过写前登记，由有界定期复核兜底。
         target.write_text("{}")
+        after_audit = time.time() + recovery_index._RECOVERY_FULL_AUDIT_SECONDS + 1
+        monkeypatch.setattr(recovery_index.time, "time", lambda: after_audit)
     else:
         write_json_file_atomic(delivery.gateway_input_receipt_path(paths, receipt.request_id), replace(receipt, state="queued").to_dict())
     summary = delivery.reconcile_gateway_input_receipts(paths, object())
-    assert summary["checked"] == (0 if change == "new" else 1)
-    assert summary["errors"] == (1 if change == "new" else 0)
-    assert summary["queued"] == (0 if change == "new" else 1)
+    assert summary["checked"] == (1 if change == "replace" else 0)
+    assert summary["errors"] == (0 if change == "replace" else 1)
+    assert summary["queued"] == (1 if change == "replace" else 0)
     assert summary["consumed"] == 0
-    assert scans[-1] == (("receipt-new",) if change == "new" else (receipt.request_id,))
+    assert scans[-1] == ((receipt.request_id,) if change == "replace" else ("receipt-new",))
     assert delivery.gateway_input_receipt_path(paths, "receipt-000").read_bytes() == untouched
     assert len(scans) == 3 and len(commits) == 2
-    assert len(enumerations) == 3
+    assert len(enumerations) == (3 if change == "offline" else 2)
 
 
 def test_receipt_in_place_change_is_visible_before_sweep_expiry(tmp_path, monkeypatch):

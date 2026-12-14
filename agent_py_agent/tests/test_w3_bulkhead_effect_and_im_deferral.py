@@ -360,7 +360,8 @@ def test_request_worker_owner_resolution_defers_with_pacing_and_terminates_at_ca
         def get(self, _owner):
             raise SubagentRunIndexUnavailable("cold index busy")
 
-        def acquire_pinned(self, _owner):
+        def acquire_pinned(self, _owner, *, foreground):
+            assert foreground is True
             raise SubagentRunIndexUnavailable("cold index busy")
 
     gw_root = tmp_path / "gw-q"
@@ -453,7 +454,8 @@ def test_request_worker_owner_resolution_defers_with_pacing_and_terminates_at_ca
 
     # PoolCapacityExceededError retains uncapped immediate capacity requeue without owner_resolution_retry_count
     class _PoolCapFull:
-        def acquire_pinned(self, _owner):
+        def acquire_pinned(self, _owner, *, foreground):
+            assert foreground is True
             raise request_worker.PoolCapacityExceededError("pool full")
 
     cap_agent = SimpleNamespace(**{**vars(agent), "_owner_pool": _PoolCapFull()})

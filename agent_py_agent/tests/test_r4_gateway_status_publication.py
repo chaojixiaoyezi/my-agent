@@ -230,7 +230,8 @@ def test_concurrent_status_clients_read_one_frame_while_state_writer_holds_lock(
         server.stop()
 
 
-def test_status_counts_wake_once_for_new_complete_frame_without_maintenance(tmp_path, monkeypatch):
+@pytest.mark.parametrize("finished_before_stop", [True, False])
+def test_status_counts_wake_once_for_new_complete_frame_without_maintenance(tmp_path, monkeypatch, finished_before_stop):
     import os
     from queue import Queue
     from threading import Event, current_thread
@@ -386,11 +387,12 @@ def test_status_counts_wake_once_for_new_complete_frame_without_maintenance(tmp_
         # 即使首次采集超出等待预算，完成后的下一拍也必须报告不可用。
         tick()
         wait_parked()
-        assert read() == ("unavailable", None)
+        assert read() == ("unavailable", 3)  # 标注不可用，仍保留上个完整快照的数值。
         assert wakes.empty()
 
         paths.processing.mkdir()
-        late = plan()
+        # 停机前已数完和停机时仍未数完都不能唤醒或替换最终发布值。
+        late = plan(freeze_counts=finished_before_stop)
         tick()
         assert late.entered.wait(5)
         wait_parked()
@@ -399,7 +401,8 @@ def test_status_counts_wake_once_for_new_complete_frame_without_maintenance(tmp_
         wakes.get(timeout=5)  # 停止信号
         late.release.set()
         frame, error = builds.get(timeout=5)
-        assert frame.coverage == "complete" and not error
+        expected = ("complete", 5) if finished_before_stop else ("unavailable", 3)
+        assert not error and (frame.coverage, frame.data["pending"]) == expected
         assert publisher.current is last and wakes.empty()
     finally:
         for release in releases:

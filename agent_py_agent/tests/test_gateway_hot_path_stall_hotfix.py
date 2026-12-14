@@ -182,7 +182,7 @@ def _pending_and_settled(tmp_path: Path, count: int) -> ProcessSessionStore:
     _agent, _params, authority = _fixture(tmp_path)
     payload = authority.load("bg-test-notice").record
     for index in range(count):
-        authority.write({**payload, "session_id": f"bg-settled-{index}", "completion_notice_id": "explicit_stop"})
+        authority.write({**payload, "revision": 0, "session_id": f"bg-settled-{index}", "completion_notice_id": "explicit_stop"})
     return authority
 
 
@@ -219,7 +219,7 @@ def test_pending_report_sees_new_replaced_and_deleted_records(tmp_path):
     _settle_files_keep_directory_hot(authority.root)
     authority.list_pending_completion_records_report()
 
-    authority.write({**payload, "session_id": "bg-new"})  # 新出现的待通知记录
+    authority.write({**payload, "revision": 0, "session_id": "bg-new"})  # 新出现的待通知记录
     (authority.root / "bg-settled-0.json").unlink()  # 已结清记录被清理
     replaced = authority.root / "bg-settled-1.json"  # 原子替换(换 inode)的文件必须重读
     staging = authority.root / "staging.tmp"
@@ -347,7 +347,7 @@ def test_reconcile_safe_points_do_not_reparse_settled_history(tmp_path, monkeypa
     agent, _params, authority = _fixture(tmp_path)
     payload = authority.load("bg-test-notice").record
     for index in range(5):
-        authority.write({**payload, "session_id": f"bg-settled-{index}", "completion_notice_id": "explicit_stop"})
+        authority.write({**payload, "revision": 0, "session_id": f"bg-settled-{index}", "completion_notice_id": "explicit_stop"})
     assert reconcile_process_completions(agent) == 1  # 发出唯一欠报通知；明确结清的历史沿原事务归档。
     assert {path.stem for path in (authority.root / "finished").glob("bg-*.json")} == {
         f"bg-settled-{index}" for index in range(5)}

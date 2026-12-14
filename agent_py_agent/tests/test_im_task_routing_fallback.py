@@ -84,7 +84,7 @@ def test_gateway_route_completes_and_reuses_persisted_chat(
     scope = GatewayControlScope(owner.owner_id, channel, "route-session", resolved_owner=owner)
     control = execute_gateway_conversation_control(agent, paths, parse_conversation_command("/route true"), scope)
     assert control.ok, control.message
-    dispatch, _ = capture_gateway_input_context_for_owner(
+    dispatch = capture_gateway_input_context_for_owner(
         home_paths=agent.home_paths, config=agent.config, scope=scope, capability_root=agent.root,
     )
     assert dispatch["mode"] == "delegated" and dispatch["channel"] == channel
