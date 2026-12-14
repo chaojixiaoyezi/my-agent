@@ -652,18 +652,20 @@ def verify_gateway_history_preparation(agent, request, conversation):
         store, thread_id, revision=revision, purpose=request_context.HistoryReadPurpose.PRE_EXECUTION)
     if report is not None and report["index_ready"]:
         return dict(report, thread_id=thread_id, status="ready")
+    if request_context.ledger_identity_failed(cause):
+        raise DataCorruptionError(f"{cause}: history ledger identity changed before preparation acknowledgement")
     status = request_context.history_repair_status(store, thread_id, required_revision=revision)
     if status["status"] == "failed":
         raise DataCorruptionError(
             f'GATEWAY_HISTORY_REPAIR_FAILED: {status["error_code"]}; '
             'preparation not_started; inspect the original conversation ledger before retry')
     enqueued = request_context._schedule_history_repair(store, thread_id)
-    if not enqueued:
+    if not enqueued and cause != HistoryLedgerChanged.error_code:
         raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: preparation not_started; retry original request")
     reason = cause if cause == "canonical_history_changed" else "background_repair_pending"
     raise GatewayHistoryPreparationPending(request, thread_id, dict(
         status, preflight_reason=reason, history_repair_cause=cause,
-        history_repair_enqueued=True,
+        history_repair_enqueued=enqueued,
     ))
 
 

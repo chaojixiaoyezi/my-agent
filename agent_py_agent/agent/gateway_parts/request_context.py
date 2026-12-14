@@ -551,6 +551,10 @@ class HistoryReadPurpose(Enum):
     PRE_EXECUTION = "pre_execution"
 
 
+def ledger_identity_failed(cause):
+    return cause in {"GATEWAY_HISTORY_LEDGER_REPLACED", "GATEWAY_HISTORY_LEDGER_UNSAFE"}
+
+
 def _repair_gateway_history(store, thread_id, load_errors, *, revision, purpose: HistoryReadPurpose):
     verified, cause = _verified_history_progress(store, thread_id, revision=revision, purpose=purpose)
     if verified is not None:
@@ -560,7 +564,7 @@ def _repair_gateway_history(store, thread_id, load_errors, *, revision, purpose:
     key = (str(getattr(getattr(store, "storage", None), "root", "")), str(thread_id))
     with _HISTORY_REPAIR_LOCK:
         failed = _HISTORY_REPAIR_FAILURES.get(key)
-    enqueued = not failed and _schedule_history_repair(store, thread_id)
+    enqueued = not failed and not ledger_identity_failed(cause) and _schedule_history_repair(store, thread_id)
     projected_cause = "history_state_unreadable" if cause == "GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING" else cause
     _degrade(load_errors, {
         "code": "history_repair_pending", "context": "gateway.conversation.history_repair",
@@ -644,10 +648,32 @@ def _ledger_member(path: Path):
     return info
 
 
-def _ledger_read_state(path: Path, thread_id: str, *, include_revision=False):
+def _same_ledger(path, before):
+    current = _ledger_member(path)
+    if current is None or not os.path.samestat(before, current):
+        raise DataCorruptionError("GATEWAY_HISTORY_LEDGER_REPLACED: original SQLite file changed")
+    return current
+
+
+def _ledger_read_state(path: Path, thread_id: str, *, include_revision=False, retry=True):
+    # 前台在同一个短预算内最多再读两次；后台由原有的修复队列退避，不在维护片里循环。
+    deadline = time.monotonic() + _LEDGER_READ_TIMEOUT_SECONDS
     before = _ledger_member(path)
     if before is None:
         return (False, None, None) if include_revision else (False, None)
+    retries = 2 if retry else 0
+    while True:
+        try:
+            return _ledger_snapshot(path, thread_id, before, include_revision, deadline)
+        except HistoryLedgerChanged:
+            # 上一次只读连接已关闭。续读可以换侧文件，但不能顺手接受换过的主库。
+            before = _same_ledger(path, before)
+            if not retries or time.monotonic() >= deadline:
+                raise
+            retries -= 1
+
+
+def _ledger_snapshot(path, thread_id, before, include_revision, deadline):
     wal, shm = (Path(str(path) + extension) for extension in ("-wal", "-shm"))
     wal_before, shm_before = _ledger_member(wal), _ledger_member(shm)
     if wal_before and not shm_before:
@@ -656,7 +682,8 @@ def _ledger_read_state(path: Path, thread_id: str, *, include_revision=False):
     from ..io.sqlite_pool import open_budgeted_sqlite
 
     try:
-        connection = open_budgeted_sqlite(path, uri, uri=True, timeout=_LEDGER_READ_TIMEOUT_SECONDS,
+        remaining = max(0.0, deadline - time.monotonic())
+        connection = open_budgeted_sqlite(path, uri, uri=True, timeout=remaining,
                                           factory=sqlite_connection_factory())
     except RuntimeDatabaseDeferred as exc:
         # 此处只登记只读连接。不能给 BEGIN 后的 SQL 错误补签未开始。
@@ -677,16 +704,14 @@ def _ledger_read_state(path: Path, thread_id: str, *, include_revision=False):
         coverage = conn.execute("SELECT identity,cursor,stamp FROM coverage WHERE thread=?", (thread_id,)).fetchone()
         covered = (GatewayHistoryLedger.covered_revision(conn, thread_id, coverage)
                    if include_revision and "coverage_revision" in schema else None)
-        after = _ledger_member(path)
-        if after is None or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
-            raise DataCorruptionError("GATEWAY_HISTORY_LEDGER_REPLACED: original SQLite file changed")
+        after = _same_ledger(path, before)
         wal_after, shm_after = _ledger_member(wal), _ledger_member(shm)
         if wal_before:
             for old, new in ((wal_before, wal_after), (shm_before, shm_after)):
                 if new is None:
                     raise HistoryLedgerChanged("history WAL closed during verification")
-                if (old.st_dev, old.st_ino) != (new.st_dev, new.st_ino):
-                    raise DataCorruptionError("GATEWAY_HISTORY_LEDGER_REPLACED: active SQLite sidecar changed")
+                if not os.path.samestat(old, new):
+                    raise HistoryLedgerChanged("history WAL/SHM reopened during verification")
         elif wal_after or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
             after.st_size, after.st_mtime_ns, after.st_ctime_ns
         ):
@@ -751,6 +776,8 @@ def history_repair_status(store, thread_id, *, required_revision=None):
             failed = _HISTORY_REPAIR_FAILURES.get(key)
     report, cause = _verified_history_progress(store, thread_id)
     if report is None or not report["index_ready"]:
+        if ledger_identity_failed(cause):
+            return dict(result, status="failed", error_code=cause)
         if failed is not None:
             return dict(result, status="failed", error_code=failed[0])
         return dict(result, error_code=cause or "GATEWAY_HISTORY_INDEX_PENDING")
@@ -979,13 +1006,13 @@ def _catch_up_history_index(store, thread_id):
     present = _ledger_member(ledger.path)
     if present is not None and present.st_size:
         try:
-            _ledger_read_state(ledger.path, thread_id, include_revision=True)
+            _ledger_read_state(ledger.path, thread_id, include_revision=True, retry=False)
         except DataCorruptionError as exc:
             if request_history.history_repair_error_code(exc) != "GATEWAY_HISTORY_REPAIR_SCHEMA_MISSING":
                 raise
             # 新账本在 WAL 事务提交前也可能尚未看到表；先排除同 owner 正在初始化。
             with locked_json_path(ledger.path, blocking=False):
-                _ledger_read_state(ledger.path, thread_id, include_revision=True)
+                _ledger_read_state(ledger.path, thread_id, include_revision=True, retry=False)
     if not legacy_verified or present is None or not present.st_size:
         with ledger.connection(blocking=False, sqlite_timeout=_LEDGER_READ_TIMEOUT_SECONDS, durable=not legacy_verified) as conn:
             if not legacy_verified:
@@ -1079,6 +1106,8 @@ def _measure_context_prep_step(steps: dict[str, float], name: str):
 
 
 def _mark_gateway_history_revision_changed(progress, load_errors) -> None:
+    if ledger_identity_failed(progress.get("history_repair_cause")):
+        return
     progress.update(verified_read_only=False, index_ready=False, covered_revision=None,
                     history_repair_cause="canonical_history_changed")
     _degrade(load_errors, {"code": "history_revision_changed", "coverage": "partial",

@@ -2688,6 +2688,9 @@ def _parked_history_failure(context):
     if not isinstance(code, str) or not 0 < len(code) <= 128:
         raise DataCorruptionError("history preparation failure observation has no exact error code")
 
+    # 本等待代次已观察到换库或非法成员；新库可读不能反证原库安全。只拒绝本次，不标坏线程。
+    if request_context.ledger_identity_failed(code):
+        return code
     progress = request_context.history_repair_status(context.agent.conversation_store, episode["thread_id"])
     if progress.get("status") == "ready":
         # 最近一次失败唤醒后修复亦可完成；新正文仍须在同一个会话 lane 核对。
