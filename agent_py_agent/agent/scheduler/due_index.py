@@ -200,7 +200,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 )
             return min((float(due) for due, in conn.execute(query, args) if due is not None), default=None)
 
-    def _notify_due_change(self, owner, *, deadline=None, wake_before=None):
+    def _notify_due_change(self, owner, *, deadline=None, wake_before=None, committed_hint=None):
         key = str(self.path)
         with _DUE_LISTENER_LOCK:
             listeners = tuple(_DUE_LISTENERS.get(key, {}).values())
@@ -216,13 +216,17 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 )
         if not listeners:
             return
-        revision = next_hint_revision()
+        revision = next_hint_revision() if committed_hint is None else committed_hint[1]
         options = {} if deadline is None else {"deadline": deadline}
         for listener in listeners:
-            if deadline is not None and time.monotonic() >= deadline:
-                return  # 到期索引已提交；提示可丢失，原轮询仍会读取。
             try:
-                listener(owner, self.next_due_at(owner, **options), revision)
+                # 续租后移的有效时刻来自同一条 CAS；提交耗完写片时不再开连接或丢弃本次通知。
+                if committed_hint is not None:
+                    listener(owner, committed_hint[0], revision)
+                elif deadline is None or time.monotonic() < deadline:
+                    listener(owner, self.next_due_at(owner, **options), revision)
+                else:
+                    return
             except Exception:
                 # 已提交的权威结果不被可丢失提示或索引读失败反转。
                 with _DUE_LISTENER_LOCK:
@@ -400,15 +404,19 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                     "projection_at=CASE WHEN projection_at IS updated_at THEN ? ELSE projection_at END, "
                     "lease_until=CASE WHEN lease_until>? THEN lease_until ELSE 0 END "
                     "WHERE provider=? AND owner_kind=? AND owner_id=? "
-                    "AND next_due_at>0 AND next_due_at<? AND updated_at<?",
+                    "AND next_due_at>0 AND next_due_at<? AND updated_at<? "
+                    "RETURNING MAX(next_due_at, lease_until)",
                     (next_due_at, confirmed_at, confirmed_at, confirmed_at, *key, next_due_at, confirmed_at),
-                ).rowcount
+                ).fetchall()
+                # 在 SQLite 仍串行化写者时为 CAS 快照定序；回滚可以留号，绝不能发布。
+                # 提交后才取号会让晚送达的旧快照压过另一个写者已经发布的新提示。
+                hint = (float(changed[0][0]), next_hint_revision()) if changed else None
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
             raise SchedulerDueIndexError("scheduler later due index update failed") from exc
-        if changed:
-            self._notify_due_change(key, deadline=deadline)
-        return bool(changed)
+        if hint is not None:
+            self._notify_due_change(key, committed_hint=hint)
+        return hint is not None
 
     # 按到期顺序在同一事务内领取并登记租期，释放连接后才发布变更。
     def claim_due_owners(
@@ -1125,7 +1133,7 @@ def _validated_active_runs(store: dict, runs: list[dict]) -> list[dict]:
 
 # LLM: 周期规则同时服从原预约的父 job 时间/退避门槛；活动运行按 job/rule 排除，事件 pending 仍按原事件入口投影。
 # 函数用途: 合并未被占用规则的父子有效到期时间，避免旧顶层退避引起空轮取锁。
-def _job_due_times(job: dict, active_rules, now: float) -> list[float]:
+def _job_due_times(job: dict, active_rules, now: float, *, scheduled_only=False) -> list[float]:
     from .event_sources import event_due_times
     from .monitor_state import retired_workflow
 
@@ -1145,7 +1153,7 @@ def _job_due_times(job: dict, active_rules, now: float) -> list[float]:
     due = [max(gate, value, _positive_timestamp(rule.get("backoff_until"))) for rule in available
            if job_next > 0 and (value := _positive_timestamp(rule.get("next_run_at"))) > 0]
     # 先按原槽位预约。错峰只影响已预约 run 的派发时间。
-    return [*due, *event_due_times(job, now, blocked_rule_ids=active_rules)]
+    return due if scheduled_only else [*due, *event_due_times(job, now, blocked_rule_ids=active_rules)]
 
 
 def _queued_due_at(run: dict, owner_id: str, now: float) -> float:
