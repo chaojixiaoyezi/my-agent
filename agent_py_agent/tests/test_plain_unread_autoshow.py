@@ -68,7 +68,7 @@ def test_notice_has_no_command_or_id_and_is_remembered(tmp_path, monkeypatch, ca
     out = capsys.readouterr().out
     assert "my-agent" not in out and "gateway result" not in out and RID1 not in out
     assert "不用重发" in out and "自动补上" in out
-    assert cfg.unread_ref[0] == [RID1, 0]
+    assert cfg.unread_ref[0][0] == RID1
 
 
 def test_next_turn_shows_earlier_answer_once_without_resubmit(tmp_path, monkeypatch, capsys, handled):
@@ -98,14 +98,127 @@ def test_newest_unread_replaces_older(tmp_path, monkeypatch, capsys, handled):
     assert out.count(ANSWER) == 1 and "旧答案" not in out
 
 
-def test_dropped_after_three_unreadable_turns(tmp_path, monkeypatch, capsys, handled):
+class _Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def test_dropped_after_time_bound_and_never_shown_late(tmp_path, monkeypatch, capsys, handled):
     cfg = _cfg(tmp_path)
+    clock = _Clock()
+    monkeypatch.setattr(plain_handlers, "time", clock)
     _miss(cfg, RID1, monkeypatch)
-    for n in range(3):
-        assert cfg.unread_ref[0] is not None
-        plain_worker._plain_process_job(cfg, _job(f"t{n}"))
+    plain_worker._plain_process_job(cfg, _job("t0"))
+    assert cfg.unread_ref[0] is not None
+    clock.now += plain_handlers._UNREAD_RECHECK_SECONDS + 1
+    plain_worker._plain_process_job(cfg, _job("t1"))
     assert cfg.unread_ref[0] is None
     _publish(cfg.paths, RID1)
     capsys.readouterr()
-    plain_worker._plain_process_job(cfg, _job("t3"))
+    plain_worker._plain_process_job(cfg, _job("t2"))
     assert ANSWER not in capsys.readouterr().out
+
+
+def test_idle_worker_shows_answer_without_next_message(tmp_path, monkeypatch, capsys):
+    cfg = _cfg(tmp_path)
+    _miss(cfg, RID1, monkeypatch)
+    capsys.readouterr()
+    sentinel = object()
+
+    class Jobs:
+        calls: list = []
+
+        def get(self, timeout=None):
+            import queue
+
+            self.calls.append(timeout)
+            if len(self.calls) == 1:
+                raise queue.Empty  # 5 秒内没有新消息：空闲重读，此时终态尚未发表
+            if len(self.calls) == 2:
+                _publish(cfg.paths, RID1)
+                raise queue.Empty
+            assert timeout is None, "槽位清空后恢复无限阻塞"
+            return sentinel
+
+    cfg.jobs = Jobs()
+    assert plain_worker._next_plain_job(cfg) is sentinel
+    out = capsys.readouterr().out
+    assert out.count(ANSWER) == 1 and "补上之前" in out
+    assert cfg.jobs.calls == [5, 5, None]
+    assert cfg.unread_ref[0] is None
+
+
+def test_timeout_path_prints_no_second_line_asking_user_to_query(tmp_path, monkeypatch, capsys):
+    cfg = _cfg(tmp_path)
+    cfg.jobs = SimpleNamespace(task_done=lambda: None)
+    cfg.conversation_history, cfg.history_lock = [], threading.Lock()
+    cfg.is_running_ref, cfg.running_prompt_ref, cfg.running_started_at_ref = [True], [""], [0.0]
+
+    def handle(ctx):
+        _miss_ctx_hint(ctx)
+        err = TimeoutError("x")
+        err.user_notified = True
+        raise err
+
+    def _miss_ctx_hint(ctx):
+        plain_handlers._print_unread_result_hint(RID1, ctx.unread_ref)
+
+    monkeypatch.setattr(plain_worker, "_plain_gateway_handle", handle)
+    job = _job("q")
+    job.completion_clock = SimpleNamespace(finish=lambda status: status)
+    try:
+        agent_text, started = plain_worker._plain_process_job(cfg, job)
+    except TimeoutError as exc:
+        assert getattr(exc, "user_notified", False)
+    out = capsys.readouterr().out
+    assert "查询" not in out and "my-agent" not in out and RID1 not in out
+    assert "不用重发" in out
+
+
+def test_unnotified_timeout_says_plain_words_without_command(tmp_path, monkeypatch, capsys):
+    import queue as _q
+
+    cfg = _cfg(tmp_path)
+    jobs = _q.Queue()
+    job = _job("q")
+    job.completion_clock = SimpleNamespace(finish=lambda status: status)
+    jobs.put(job)
+    cfg.jobs = jobs
+    cfg.conversation_history, cfg.history_lock = [], threading.Lock()
+    cfg.is_running_ref, cfg.running_prompt_ref, cfg.running_started_at_ref = [True], [""], [0.0]
+    cfg.pending_jobs_ref = [1]
+    monkeypatch.setattr(plain_worker, "_plain_gateway_handle", lambda ctx: (_ for _ in ()).throw(TimeoutError("x")))
+    monkeypatch.setattr(plain_worker, "_next_plain_job", lambda c: c.jobs.get_nowait())
+    done = threading.Event()
+    cfg.jobs.task_done = done.set
+    t = threading.Thread(target=plain_worker._plain_worker, args=(cfg,), daemon=True)
+    t.start()
+    assert done.wait(5)
+    out = capsys.readouterr().out
+    assert "可以再发一次" in out and "查询" not in out and "my-agent" not in out
+
+
+def test_network_mode_does_not_promise_auto_fill(tmp_path, monkeypatch, capsys):
+    cfg = _cfg(tmp_path)
+    monkeypatch.setenv("MY_AGENT_TUI_NETWORK", "1")
+    ctx = PlainJobContext(job=_job("x"), agent=cfg.agent, args=cfg.args, paths=cfg.paths, assistant_outputs=[],
+                          build_history_context=lambda: "", unread_ref=cfg.unread_ref)
+    monkeypatch.setattr(plain_handlers, "network_gateway_observer", lambda _a: SimpleNamespace())
+    monkeypatch.setattr(plain_handlers, "submit_chat_request",
+                        lambda paths, **_k: (RID1, gateway_chunk_path(paths, RID1), None))
+    with pytest.raises(TimeoutError) as info:
+        _plain_gateway_handle(ctx, observer=lambda _r: {})
+    out = capsys.readouterr().out
+    assert "我会自动补上" not in out and "不用重发" not in out and "my-agent" not in out and RID1 not in out
+    assert "没法自动补上" in out
+    assert cfg.unread_ref[0] is None
+    assert info.value.user_notified is True

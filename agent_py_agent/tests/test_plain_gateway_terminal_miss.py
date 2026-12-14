@@ -129,7 +129,7 @@ def test_plain_unconfirmed_receipt_gives_up_bounded_and_names_request(tmp_path, 
     assert ANSWER not in out
     assert "my-agent gateway result" not in out and request_id not in out
     assert plain_handlers._UNREAD_NOTICE in out
-    assert ctx.unread_ref[0] == [request_id, 0]
+    assert ctx.unread_ref[0][0] == request_id
 
 
 class _FakeClock:
@@ -224,4 +224,4 @@ def test_plain_poll_timeout_names_request_and_lookup(tmp_path, monkeypatch, caps
     out = capsys.readouterr().out
     assert "my-agent gateway result" not in out and "gwreq-msg-" not in out
     assert plain_handlers._UNREAD_NOTICE in out
-    assert ctx.unread_ref[0] == ["gwreq-msg-" + "3" * 32, 0]
+    assert ctx.unread_ref[0][0] == "gwreq-msg-" + "3" * 32

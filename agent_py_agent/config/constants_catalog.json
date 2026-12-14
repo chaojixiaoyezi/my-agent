@@ -15540,12 +15540,12 @@
       "description": "参数减量第 3 批：长输出折叠时保留的预览行数/字数不再是配置项。"
     },
     {
-      "name": "_UNREAD_RECHECK_MAX_TURNS",
+      "name": "_UNREAD_RECHECK_SECONDS",
       "file": "agent_py_agent/cli/chat_parts/plain_handlers.py",
-      "value": 3,
-      "unit": "轮",
-      "category": "上限预算",
-      "description": "后续回合内仍读不到就放弃自动补显的回合数上限。"
+      "value": 180.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "自动补显的时间上限（秒，单调时钟）；超时仍读不到就丢弃。"
     },
     {
       "name": "COLLAPSE_PREVIEW_CHARS",
