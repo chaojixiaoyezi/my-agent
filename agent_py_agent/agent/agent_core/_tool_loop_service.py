@@ -4102,7 +4102,7 @@ def _record_successful_tool(loop_params, result) -> None:
 # hints only append to that shared display and never change results, ledgers or refs.
 #   收起的工具被盲调且参数校验失败时，reload_schema_after_blind_call 把它加进下一次请求的临时可见名单并附一行提示。
 # 函数用途: 记录一次工具调用、更新运行事实，并把安全结果及可忽略的可选建议续入下一轮模型上下文。
-def _record_tool_call(agent, record: ToolCallRecordParams) -> None:
+def _record_tool_call(agent, record: ToolCallRecordParams, *, live_prompt=True) -> None:
 
     settle_required_action(
         record.params.effective_contract_snapshot,
@@ -4121,8 +4121,9 @@ def _record_tool_call(agent, record: ToolCallRecordParams) -> None:
     if record.result.ok:
         _record_successful_tool(record.params, record.result)
     archive_record = archive_tool_call_record(agent, record)
-    _load_discovered_tools(record.params, archive_record, agent=agent)
-    schema_hint = reload_schema_after_blind_call(agent, record.params, archive_record)
+    if live_prompt:
+        _load_discovered_tools(record.params, archive_record, agent=agent)
+        schema_hint = reload_schema_after_blind_call(agent, record.params, archive_record)
     archive_tool_call_if_enabled(
         agent,
         record.params,
@@ -4133,30 +4134,32 @@ def _record_tool_call(agent, record: ToolCallRecordParams) -> None:
     persist_tool_runtime_ledger(agent, archive_record)
     record.params.archive_tool_calls.append(archive_record)
     update_runtime_fact_progress_if_enabled(agent, record.params, tool_round=record.tool_rounds)
-    result_rendered = render_tool_result_for_live_prompt(record.result, archive_record)
-    result_rendered += _optional_result_hints(agent, record, archive_record) + schema_hint
-    # 决策发起的宿主调用换 [host-action-record] 标签并标 actor：text 下同链展示；native 下它不是 IR 承载条目，
-    # 会按 runtime.guidance 转发到模型，不伪造 assistant tool_use。
-    tag, suffix = ("tool", "") if record.actor == "model" else ("host-action", f" actor={record.actor}")
-    record.params.tool_context.append(
-        f"[{tag}-record round={record.tool_rounds} index={record.idx}{suffix}]\n"
-        f"{render_tool_payload_for_live_prompt(record.model_payload)}\n"
-        f"[{tag}-output-record round={record.tool_rounds} index={record.idx}{suffix}]\n"
-        f"{result_rendered}"
-    )
-    # 灰度双轨：native 下同时把这次「调用+结果」记进结构化 IR 历史（与上面的文本
-    # tool_context 共存），供出站翻成原生 messages；text 协议下完全不走这里。
-    _record_tool_post_archive(agent, record, archive_record, result_rendered)
+    if live_prompt:
+        result_rendered = render_tool_result_for_live_prompt(record.result, archive_record)
+        result_rendered += _optional_result_hints(agent, record, archive_record) + schema_hint
+        # 决策发起的宿主调用换 [host-action-record] 标签并标 actor：text 下同链展示；native 下它不是 IR 承载条目，
+        # 会按 runtime.guidance 转发到模型，不伪造 assistant tool_use。
+        tag, suffix = ("tool", "") if record.actor == "model" else ("host-action", f" actor={record.actor}")
+        record.params.tool_context.append(
+            f"[{tag}-record round={record.tool_rounds} index={record.idx}{suffix}]\n"
+            f"{render_tool_payload_for_live_prompt(record.model_payload)}\n"
+            f"[{tag}-output-record round={record.tool_rounds} index={record.idx}{suffix}]\n"
+            f"{result_rendered}"
+        )
+        # 灰度双轨：native 下同时把这次「调用+结果」记进结构化 IR 历史（与上面的文本
+        # tool_context 共存），供出站翻成原生 messages；text 协议下完全不走这里。
+        _record_tool_post_archive(agent, record, archive_record, result_rendered)
     record_input_wait(agent, record.params, record.result)
     task_rejected_actions.sync_task_rejected_actions(agent, record.params)
-    if guardrail_hint:
-        record.params.tool_context.append(f"[tool-loop-guardrail-hint]\n{guardrail_hint}")
-    append_long_content_recovery_context(record)
+    if live_prompt:
+        if guardrail_hint:
+            record.params.tool_context.append(f"[tool-loop-guardrail-hint]\n{guardrail_hint}")
+        append_long_content_recovery_context(record)
     progress = record_runtime_subagent_tool_progress(agent, record)
     # 使用同次真实阶段产物投影，不能把读工具成功/心跳当作合同进展。
     if not deferred:
         record_readonly_stall(agent, record, stage_progress=progress)
-    if progress:
+    if live_prompt and progress:
         record.params.tool_context.append(_task_local_progress_context(progress))
 
 

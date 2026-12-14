@@ -610,6 +610,8 @@ class RoundSupervision:
                 self.future = None
         repo = self.agent.scheduler_repository
         generation = repo._claim_store_generation()
+        # 同拍复用已核实的来源身份，仅用于跳过仍然判空的候选发现。
+        page.store_witness = (repo, generation)
         hint = repo._round_check_hint
         if hint and hint[0] == generation and (not hint[1] or hint[1] > now):
             return
