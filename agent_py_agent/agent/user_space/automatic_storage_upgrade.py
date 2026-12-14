@@ -236,7 +236,7 @@ class AutomaticStorageUpgrade:
             budget = getattr(config, "runtime_db_operation_index_budget_ms", 0)
             if budget > 0:
                 # 直调和巡检共享输入版本；有无外层票据不改变内层判定。
-                scan = IdleStorageScan(runtime_db_path(owner), "runtime_index", self._policy(owner))
+                scan = IdleStorageScan(runtime_db_path(owner), ("runtime_index", self._policy(owner)))
                 if not scan.unchanged(time.time()):
                     result = advance_owner_operation_created_index(owner, config, is_idle=is_idle)
                     self._report(owner, "runtime_index", result)
@@ -276,7 +276,7 @@ class AutomaticStorageUpgrade:
                     return self._finish_store()
             budget = getattr(config, "local_store_shadow_rebuild_budget_seconds", 0)
             # 只跳过未变化的库判定；切换恢复与有时间条件的备份到期照常检查。
-            scan = IdleStorageScan(db, "local_shadow", files, self._policy(owner))
+            scan = IdleStorageScan(db, ("local_shadow", files, self._policy(owner)))
             if budget > 0 and not scan.unchanged(time.time()):
                 if not is_idle():
                     return False

@@ -23,6 +23,7 @@ import signal
 import stat
 import subprocess
 import sys
+from typing import Any
 
 # macOS <sys/syslimits.h> 的 OPEN_MAX：libc 的 posix_spawn 文件动作拒绝不小于它的 fd 号（与 RLIMIT_NOFILE 无关），用到时改走原 Popen。
 _DARWIN_OPEN_MAX_FILES = 10240
@@ -328,14 +329,12 @@ def spawn_popen(*args, **kwargs) -> subprocess.Popen:
 
 
 # 函数用途: 基于 SpawnPopen 执行与 subprocess.run 等价的同步子进程调用、超时强杀回收与退出码检查。
-def _spawn_run(
-    *popenargs,
-    input=None,
-    capture_output: bool = False,
-    timeout: float | None = None,
-    check: bool = False,
-    **kwargs,
-) -> subprocess.CompletedProcess:
+def _spawn_run(popenargs: tuple[object, ...], kwargs: dict[str, Any]) -> subprocess.CompletedProcess:
+    # kwargs 是转发入口本次调用的私有字典。先取出 run 专用选项，再把其余参数交给 Popen。
+    input = kwargs.pop("input", None)
+    capture_output = kwargs.pop("capture_output", False)
+    timeout = kwargs.pop("timeout", None)
+    check = kwargs.pop("check", False)
     if input is not None:
         if kwargs.get("stdin") is not None:
             raise ValueError("stdin and input arguments may not both be used.")
@@ -369,10 +368,10 @@ def spawn_run(*popenargs, **kwargs) -> subprocess.CompletedProcess:
     run = subprocess.run
     if run is not _STDLIB_RUN:
         return run(*popenargs, **kwargs)
-    return _spawn_run(*popenargs, **kwargs)
+    return _spawn_run(popenargs, kwargs)
 
 
-spawn_run.__signature__ = inspect.signature(_spawn_run)
+spawn_run.__signature__ = inspect.signature(_STDLIB_RUN)
 
 
 __all__ = ["SpawnPopen", "spawn_popen", "spawn_run"]

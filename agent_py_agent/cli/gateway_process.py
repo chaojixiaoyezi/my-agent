@@ -1841,14 +1841,13 @@ def _cmd_gateway_run_timed(args) -> int:
             # T6-02：托管作用域只在持有生命周期锁期间生效。ExitStack 后进先出，停机回调在锁释放之前跑完；
             #   拒绝启动（前任未退出、生命周期锁不可得）不进入托管作用域，也不跑停机回调。
             stack.enter_context(gateway_hosted_scope())
-            from ..agent.gateway_parts.io import gateway_lock_retirement_scope
+            from ..agent.gateway_parts.io import gateway_startup_retirement_scope
             from ..agent.gateway_parts.standalone_sources import require_standalone_sources
 
             require_standalone_sources(paths, lifecycle)
             # 此时仍可读取上代原停止状态，且原生命周期锁会持续覆盖本次服务和清理。
-            stack.enter_context(gateway_lock_retirement_scope(
+            stack.enter_context(gateway_startup_retirement_scope(
                 paths, lifecycle, recheck_inventory=partial(recheck_stop_inventory, paths, args._gateway_frozen_config),
-                defer_until_ready=True,
             ))
             with measure_restart_startup("db_open"):
                 _heal_runtime_db_before_agent(args)

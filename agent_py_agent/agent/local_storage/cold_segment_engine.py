@@ -6,7 +6,7 @@ import os
 import stat
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Hashable, Iterable
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import BinaryIO, Protocol, TypeVar
@@ -54,7 +54,7 @@ class IdleStorageScan:
 
     max_paths, max_proofs, max_proof_paths, audit_seconds = 4096, 1024, 64, 3600.0
 
-    def __init__(self, index: Path, *policy, sweep=None):
+    def __init__(self, index: Path, policy: tuple[Hashable, ...] = (), *, sweep=None):
         policy = tuple(os.fspath(part) if isinstance(part, os.PathLike) else part for part in policy)
         self.key = (os.fspath(Path(index).absolute()), policy)
         self.stamps: dict[str, tuple | None] = {}

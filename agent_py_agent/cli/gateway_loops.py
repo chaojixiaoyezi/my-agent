@@ -8976,9 +8976,10 @@ def _gateway_heartbeat_loop(context: GatewayRunContext, stop_event: threading.Ev
             return STORAGE_LANE_SLICE_MS / 1000.0
         return cadence(None)
 
-    def run_stats(*args, **kwargs):
+    def run_stats(stop: threading.Event, collect: Callable[[], object], site: _LoopSite,
+                  success_wait: Callable[[object], float], *, error_wait: Callable[[LoopErrorBackoff], float]) -> None:
         try:
-            _run_periodic_ticks(*args, **kwargs)
+            _run_periodic_ticks(stop, collect, site, success_wait, error_wait=error_wait)
         finally:
             census.close()
 

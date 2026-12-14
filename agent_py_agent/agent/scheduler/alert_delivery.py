@@ -340,6 +340,7 @@ def _cache_alert_delivery(delivery, request, frozen):
 # 函数用途: 完成多线告警或冻结欠账，已成功的目标在后续重投中直接跳过。
 def record_alert_delivery(delivery, request, context, content, *, record_one, options):
     from ..conversation.background_delivery import (
+        BudgetStopReceipt,
         _background_evidence_refs_for,
         _background_owner_message_metadata,
         frozen_owner_delivery,
@@ -370,10 +371,10 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
         from ..conversation.background_delivery import _uncommitted_delivery
         business, *_ = _credential_safe_business(delivery, request, _business_result(content, options, {}), options)
         return _uncommitted_delivery(project_user_reply(business['content'], finalized=True).content, 'suppressed')
-    if stopped:
-        options['repair_sent_budget_receipt'] = True
     if mode not in TARGET_DELIVERY_MODES:
-        topic = _topic_delivery(delivery, request, reconcile_only=options.get('frozen_retry') is not None)
+        topic = _topic_delivery(delivery, request, reconcile_only=frozen is not None)
+        if stopped:
+            options['frozen_retry'] = BudgetStopReceipt(frozen)
         return (record_one(topic, request, context, content, **options)
             if topic is not delivery or stopped else None)
     if not options.get("deliver") and not options.get("local_transcript_only"):
@@ -463,7 +464,8 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
             _cache_alert_delivery(delivery, request, frozen)
         kwargs = {**options, **{name: business[name] for name in ("operation_verification", "public_receipt", "display_snapshot")},
             "delivery_artifacts": tuple(business["delivery_artifacts"]), "assistant_commentaries": tuple(business["assistant_commentaries"]),
-            "frozen_retry": retry, "local_transcript_only": local or options.get("local_transcript_only", False),
+            "frozen_retry": BudgetStopReceipt(retry) if stopped else retry,
+            "local_transcript_only": local or options.get("local_transcript_only", False),
             "route_supports_transcript": True if local else None,
             "delivery_observer": observe, "delivery_target_key": key, "delivery_event_key": event_key}
         if retry is not None:

@@ -21,8 +21,10 @@ from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Literal
 
 from ..common.json_io import (
     check_io_deadline,
@@ -306,12 +308,25 @@ def stop_authority_close_key(target_id: str) -> str:
     return f"{target_id}/authority_close"
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class StopAuthorityClose:
+    """一次关权的原目标。检查点与暂忙重做共用，不从当前任务重新选择。"""
+    target_id: str
+    mode: Literal["promoted", "unpromoted"]
+    thread_id: str
+    task_id: str
+    binding: dict[str, object] | None
+    link_status: str = ""
+    process_session_ids: frozenset[str] | None = None
+
+
 # LLM: 只在本次停止的冻结作用域内登记：原目标须是首次受理的候选，已知的精确代次须在冻结的 stop_attempts 里（已晋升根
 #   无热请求绑定时代次留空，重做时按冻结的 stop_attempts 核对）。登记成功表示关闭原执行权与冻结主资源改由停止车道在原
 #   代次上重做，不因补证到期撤销，调用方不再记 acted_partial；任何前提不满足都返回 False，调用方保持原来的未确认处理。
 # 函数用途: 把一次可重试的原执行权关闭拒绝登记为本次停止的待重做义务。
-def _register_stop_authority_close(*, target_id, mode, thread_id, task_id, binding=None, link_status="",
-                                   process_session_ids=None) -> bool:
+def _register_stop_authority_close(original: StopAuthorityClose) -> bool:
+    target_id, mode, thread_id, task_id = original.target_id, original.mode, original.thread_id, original.task_id
+    binding, link_status, process_session_ids = original.binding, original.link_status, original.process_session_ids
     targets = _ACTIVE_TARGETS.get()
     if (targets is None or not targets.stop_attempts
             or not target_id or not thread_id or not task_id or target_id in targets.pending_authority_close):
@@ -338,7 +353,7 @@ def _register_stop_authority_close(*, target_id, mode, thread_id, task_id, bindi
     return True
 
 
-def checkpoint_stop_authority_close(*, target_id, **original):
+def checkpoint_stop_authority_close(original: StopAuthorityClose) -> None:
     """在原身份和任务锁下先写关权意图。登记失败不得越过这一写入继续修改链接。
 
     仅磁盘检查点预留本项。正常收敛覆盖它；只有真正暂忙才留在本轮待办中。
@@ -347,15 +362,15 @@ def checkpoint_stop_authority_close(*, target_id, **original):
     targets = _ACTIVE_TARGETS.get()
     if targets is None or targets.checkpoint_close is None:
         return
-    if _register_stop_authority_close(target_id=target_id, **original):
+    if _register_stop_authority_close(original):
         try:
             targets.checkpoint_close(targets)
         finally:
-            del targets.pending_authority_close[target_id]
+            del targets.pending_authority_close[original.target_id]
 
 
-def defer_stop_authority_close(exc, **original) -> bool:
-    return deferrable_authority_close_error(exc) and _register_stop_authority_close(**original)
+def defer_stop_authority_close(exc: BaseException, original: StopAuthorityClose) -> bool:
+    return deferrable_authority_close_error(exc) and _register_stop_authority_close(original)
 
 
 # LLM: 执行权关闭已登记延后时，原任务还欠的空输入期限清理随关闭一起重做（关闭前不知道原 run，不能另记输入清理）。

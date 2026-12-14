@@ -167,9 +167,9 @@ def test_deferred_session_inventory_requires_fresh_exact_proof(tmp_path, monkeyp
         observed.append(threading.current_thread())
         return writer.recheck_stop_inventory(case.paths, case.config, home)
 
-    options = {} if launch == "default" else {"defer_until_ready": True}
-    with standalone_lifecycle_guard(case.paths.root) as held, io.gateway_lock_retirement_scope(
-        case.paths, held, recheck_inventory=verify, **options,
+    retirement = io.gateway_lock_retirement_scope if launch == "default" else io.gateway_startup_retirement_scope
+    with standalone_lifecycle_guard(case.paths.root) as held, retirement(
+        case.paths, held, recheck_inventory=verify,
     ) as drained:
         assert not drained
         if launch != "default":

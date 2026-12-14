@@ -169,7 +169,7 @@ def idle_proof(key: tuple, token_key: tuple, stamp: tuple) -> tuple[tuple | None
 
 
 # 函数用途: 读库得到空载结论后，按读库前取得的前提登记进程内证明（证明 = 前提 + 结论 + 单调钟证明时刻）。
-def remember_idle_proof(key: tuple, basis: tuple, *conclusion) -> None:
+def remember_idle_proof(key: tuple, basis: tuple, conclusion: tuple[object, ...]) -> None:
     with _INPROC_SCAN_CURSORS_LOCK:
         _IDLE_PROOFS[key] = (*basis, *conclusion, time.monotonic())
         _IDLE_PROOFS.move_to_end(key)
@@ -1188,7 +1188,7 @@ class RecoveryPendingIndex:
             scan_after = float(position[5] or 0)
         except (TypeError, ValueError, IndexError):
             return
-        remember_idle_proof(*proof[0], scan_after, count)
+        remember_idle_proof(*proof[0], (scan_after, count))
 
     def _idle_count_for_position(self, kind, directory, position, database_identity, quarantined: int) -> int | None:
         _, identity, cookie, stamp, _, scan_after = position

@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import os
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +76,7 @@ def _memory_archive_root(home_paths: Any) -> Path:
 
 # LLM: 写入寻址与读取校验共用 SHA-256，改动需同步验证清单旧引用。
 # 函数用途: 对字节串计算 sha256 十六进制摘要（文本与文件校验共用同一实现）。
-def _sha256_bytes(*parts: bytes) -> str:
+def _sha256_bytes(parts: Iterable[bytes]) -> str:
     digest = hashlib.sha256()
     for part in parts:
         digest.update(part)
@@ -182,7 +183,7 @@ def build_tool_manifest_summary(
 def _manifest_summary(
     payload: dict[str, Any], home_paths: Any | None, parts: list[bytes], *, save: bool,
 ) -> dict[str, Any]:
-    sha = _sha256_bytes(*parts)
+    sha = _sha256_bytes(parts)
     if home_paths is None or not save:
         manifest_ref = ""
     else:
@@ -231,7 +232,7 @@ def load_bundle_tool_manifest(
         raise ToolManifestLoadError("tool_manifest_sha256_invalid", manifest_ref=ref)
     path = _resolve_manifest_path(snapshot_path, sha, ref)
     raw = _read_manifest_bytes(path, ref)
-    if _sha256_bytes(raw) != sha:
+    if _sha256_bytes((raw,)) != sha:
         raise ToolManifestLoadError("tool_manifest_sha256_mismatch", manifest_ref=ref)
     return _parse_manifest_bytes(raw, ref)
 

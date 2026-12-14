@@ -789,7 +789,7 @@ class _SchedulerJobOperations:
                  ) else nullcontext())
         with guard, self._mutation_scope() as (store, admission):
             original = store['jobs'].get(str(job_id or '').strip())
-            job = self._require_mutable_job(store, job_id, expected_version, freeze_queued=True)
+            job = self._require_job_for_definition_change(store, job_id, expected_version)
             require_current_monitor(job)
             # 撤销的前像须在写兼容账以前核对，冲突时连临时授权也不能投影。
             revision = getattr(asset_change, 'reverted_revision', None)
@@ -3682,8 +3682,25 @@ class _SchedulerStoreSupport:
         store: dict[str, Any],
         job_id: str,
         expected_version: int | None,
-        *,
-        freeze_queued: bool = False,
+    ) -> dict[str, object]:
+        job = self._checked_mutable_job(store, job_id, expected_version)
+        return self._adopt_job_targets(store, job) if 'credential_targets' not in job else job
+
+    def _require_job_for_definition_change(
+        self, store: dict[str, Any], job_id: str, expected_version: int | None,
+    ) -> dict[str, object]:
+        job = self._checked_mutable_job(store, job_id, expected_version)
+        if 'credential_targets' in job:
+            return job
+        job = self._adopt_job_targets(store, job)
+        # 只在更改旧定义前固定 12-11 排队轮的绑定。无法核对的旧轮仍允许单独取消。
+        for run in self._runs_for_jobs(store, {job_id}):
+            if run['status'] == 'queued' and 'credential_targets' not in run:
+                store['runs'][run['run_id']] = _legacy_run_targets(job, run)
+        return job
+
+    def _checked_mutable_job(
+        self, store: dict[str, Any], job_id: str, expected_version: int | None,
     ) -> dict[str, object]:
         job = self._require_job(store, job_id)
         if job["status"] == "deleted":
@@ -3698,13 +3715,6 @@ class _SchedulerStoreSupport:
             error.next_action = ("监控不用传版本号：去掉 expected_version 原样重试，宿主按当前内容改；"
                                  "不放心时先用 schedule get 看一眼当前定义。")
             raise error
-        if 'credential_targets' not in job:
-            job = self._adopt_job_targets(store, job)
-            if freeze_queued:
-                # 在更改定义前固定 12-11 旧轮的绑定。无法核对的旧轮仍允许单独取消。
-                for run in self._runs_for_jobs(store, {job_id}):
-                    if run['status'] == 'queued' and 'credential_targets' not in run:
-                        store['runs'][run['run_id']] = _legacy_run_targets(job, run)
         return job
 
     def _require_run(self, store: dict[str, Any], run_id: str) -> dict[str, object]:
