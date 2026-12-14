@@ -809,7 +809,10 @@ class SessionListIndex:
                     pre_sort_at = float(payload.get("created_at" if self.kind == "session_task" else "updated_at") or 0)
                     pre_filter_key = str(payload.get(self._filter_field()) or "")
             fast_skip = False
-            with self._connection(read_only=True, blocking=blocking) as ro_conn:
+            # 本线程自有作用域内的阻塞发布改走作用域写连接，写连接在 BEGIN IMMEDIATE 之前做同一核对、未变即返回，
+            #   线程列表的写守卫为空上下文，所以这里不再另开一条只读连接（每次发布少开一次库）。
+            scoped_write = blocking and owns_connection_scope()
+            with (nullcontext() if scoped_write else self._connection(read_only=True, blocking=blocking)) as ro_conn:
                 if ro_conn is not None:
                     try:
                         schema_ver = ro_conn.execute("PRAGMA schema_version").fetchone()[0]
