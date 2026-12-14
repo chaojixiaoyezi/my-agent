@@ -70,6 +70,44 @@ def _claim_matches(claim: GatewayClaim, row: dict) -> bool:
             and row.get("lease_owner") == claim.lease_owner)
 
 
+def user_stop_requested(row: dict) -> bool:
+    """用户停止先发工具围栏，不能用停机信号覆盖随后才提交的取消。"""
+    return row.get("cancel_requested") is True or bool(row.get("tool_stop_fence"))
+
+
+def checkpoint_host_stop(claim: GatewayClaim, request: dict) -> str:
+    """借用当前续片的 T→JSON 提交边界；只记录原因，不授予新执行权。"""
+    from .io import gateway_turn_transition, validated_gateway_request_fingerprint
+
+    reason = "stale"
+
+    def checkpoint(row):
+        nonlocal reason
+        if (not _claim_matches(claim, row)
+                or validated_gateway_request_fingerprint(row, claim.request_id)
+                != validated_gateway_request_fingerprint(request, claim.request_id)):
+            raise _UnmatchedModelClaim
+        wait = read_model_wait_closeout(row)
+        if user_stop_requested(row) or (wait and wait["phase"] == "stop" and wait.get("reason") != "gateway_shutdown"):
+            reason = "request_cancelled"
+            return row
+        if (row.get("turn_phase", "open") != "open" or row.get("terminal_response") is not None
+                or ("model_wait_closeout" in row and (not wait or wait["phase"] == "timeout"))):
+            return row
+        reason = "gateway_shutdown"
+        return {**row, "interruption_reason": reason, "status_phase": "closing",
+                "status_message": "服务正在重启，稍后会自动接着处理。"}
+
+    paths = gateway_paths_from_root(claim.path.parent.parent.parent)
+    try:
+        # 最后一片退出后不能再投递 retry，直接复用原短事务；只等当前写者，不等工具或模型。
+        with continuation_interrupt_scope(None), gateway_turn_transition(paths, claim.request_id):
+            update_json_file_atomic(claim.path, checkpoint, require_existing=True)
+    except (_UnmatchedModelClaim, FileNotFoundError):
+        return "stale"
+    return reason
+
+
 def read_model_wait_closeout(row: dict) -> dict | None:
     """只投影同一持久领取代次的宿主模型等待检查点。"""
     record = _validated_model_wait_closeout(row)
@@ -161,12 +199,16 @@ def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str, *, s
         fingerprint = row.get("request_fingerprint")
         record["request_fingerprint"] = fingerprint if isinstance(fingerprint, str) and fingerprint else None
         if phase == "stop":
-            record["reason"] = "gateway_shutdown" if shutdown and row.get("cancel_requested") is not True else "request_cancelled"
+            record["reason"] = ("gateway_shutdown" if shutdown and not user_stop_requested(row) else "request_cancelled")
         elif phase == "timeout":
             record["reason"] = "provider_wall_deadline"
+        previous = read_model_wait_closeout(row)
+        if (phase == "stop" and previous and previous["model_call_id"] == model_call_id
+                and previous["phase"] in {"stop", "timeout"} and not user_stop_requested(row)):
+            # 超时或用户停止已先提交，迟到的关机通知不能把它改成新的续跑机会。
+            return row
         if phase == "prepared":
-            previous = read_model_wait_closeout(row)
-            if (row.get("cancel_requested") is True or row.get("tool_stop_fence")
+            if (user_stop_requested(row)
                     or (previous is not None and previous["phase"] != "prepared"
                         and (previous["phase"] == "stop" or previous["model_call_id"] == model_call_id))):
                 raise _ClosedModelClaim
@@ -175,7 +217,8 @@ def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str, *, s
         if phase == "stop":
             message = ("Gateway 正在关闭，模型调用已停止接收结果，正在等待底层退出。"
                        if record["reason"] == "gateway_shutdown" else "模型调用已停止接收结果，正在等待底层退出。")
-            return {**row, _MODEL_WAIT_CLOSEOUT_KEY: record, "status_phase": "closing", "status_message": message}
+            return {**row, _MODEL_WAIT_CLOSEOUT_KEY: record, "status_phase": "closing", "status_message": message,
+                    "interruption_reason": record["reason"]}
         if phase == "timeout":
             return {**row, _MODEL_WAIT_CLOSEOUT_KEY: record, "status_phase": "closing",
                     "status_message": "模型接口请求超时，正在等待底层调用退出。"}

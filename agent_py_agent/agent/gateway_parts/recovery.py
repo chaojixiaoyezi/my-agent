@@ -785,6 +785,12 @@ def _settle_stale_processing(
     failures = _gateway_processing_failure_count(payload) + (0 if context.startup else 1)
     base = {"paths": paths, "request_path": request_path, "payload": payload, "agent": context.agent,
             "startup": context.startup}
+    if payload.get("cancel_requested") is True or payload.get("tool_stop_fence"):
+        failure = {**base, "status": "interrupted", "error_code": "INTERRUPTED", "error": "你已停止这一轮。",
+                   "event_type": "gateway_request_processing_failed"}
+        response = _build_gateway_failure_response(failure)
+        response.update(interruption_reason="request_cancelled", side_effect_state="unknown")
+        return _commit_stale_processing_failure(base, failure, response, wait_for_turn=context.wait_for_terminal_turn)
     if not context.startup and context.max_attempts > 0 and failures >= context.max_attempts:
         return _fail_stale_processing({
             **base,
@@ -846,19 +852,73 @@ def _model_wait_recovery_proof(payload: dict) -> tuple[str, dict]:
     return generation, marker
 
 
+def restart_needs_receipt_check(context, conversation, repo, binding, facts):
+    """核对同一个 owner/线程的精确主执行，包括已被运行层记为 cancelled 的代次。只读，不改 UNKNOWN。"""
+    from ..runtime_db.repository import (
+        _active_turn_effect_recovery_report,
+        _attempt_effect_blocker,
+        _normalize_recorded_operation_facts,
+    )
+    from .request_errors import ConversationPersistenceError
+
+    attempt_id = binding["attempt_id"]
+    with repo._runtime_connection() as conn:
+        row = conn.execute(
+            "SELECT a.attempt_generation, r.current_attempt_id FROM agent_attempts a "
+            "JOIN agent_runs r ON r.agent_run_id=a.agent_run_id "
+            "JOIN task_runs s ON s.task_run_id=r.task_run_id JOIN tasks t ON t.task_id=s.task_id "
+            "WHERE a.attempt_id=? AND r.agent_run_id=? AND r.run_id=? AND t.task_id=? "
+            "AND r.role='main' AND r.parent_agent_run_id='' AND t.owner_id=? AND t.thread_id=?",
+            (attempt_id, binding["agent_run_id"], binding["run_id"], binding["task_id"],
+             context.agent.home_paths.owner_id, conversation.thread_id),
+        ).fetchone()
+        if row is None:
+            raise ConversationPersistenceError("无法确认中断操作属于当前会话，已暂停，不会重复操作。")
+        # 普通恢复会独立核对 current 指针与进程死亡。此处不得因 cancelled 或 failed 就跳过副作用核验。
+        report = _active_turn_effect_recovery_report(conn, attempt_id, _normalize_recorded_operation_facts(facts))
+        if report.get("mismatched_operation_ids"):
+            raise ConversationPersistenceError("操作记录与原回执不一致，已暂停，不会重复操作。")
+        uncertain = report.get("ok") is not True or _attempt_effect_blocker(
+            conn, binding["agent_run_id"], attempt_id, row["attempt_generation"],
+        ) is not None
+        if uncertain and row["current_attempt_id"] != attempt_id:
+            raise ConversationPersistenceError("原任务的执行记录已经变化，已暂停，不会重复操作。")
+        return uncertain
+
+
+def _bound_restart_wait(payload, context) -> bool:
+    """仅在启动且具备精确任务与车道绑定时允许接班核验；不凭工具名或模型正文认定只读。"""
+    from .request_binding import gateway_runtime_authority
+
+    rid = payload.get("id")
+    claim = payload.get("conversation_claim")
+    if (not context.startup or context.agent is None or not isinstance(claim, dict)
+            or claim.get("schema_version") != "gateway_conversation_claim.v1"
+            or claim.get("request_id") != rid or claim.get("task_id") != f"gateway:{rid}"
+            or not claim.get("thread_id") or not payload.get("request_fingerprint")
+            or payload.get("turn_phase", "open") != "open"):
+        return False
+    authority = gateway_runtime_authority(payload, rid)
+    return authority.get("task_id") == rid and authority.get("request_id") == rid
+
+
 def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
     generation, marker = _model_wait_recovery_proof(payload)
     phase = marker["phase"]
-    cancelled = payload.get("cancel_requested") is True
+    cancelled = payload.get("cancel_requested") is True or bool(payload.get("tool_stop_fence"))
     stop_reason = marker.get("reason")
-    # 宿主停机（gateway_shutdown，非用户停止）中断的同代模型等待与 prepared 同规则续跑：被丢弃的只是模型调用本身，
-    # 已启动的变更型工具、用户停止、重试/续跑上限仍按原规则 fail-closed 收口。
+    # 同代原进程已退出。绑定齐全时接班仍须核 RuntimeDB；无证据的操作不能再派工。
+    # 无绑定的旧记录仍须证明没有变更。
     host_stopped = phase == "stop" and stop_reason == "gateway_shutdown"
     if (
         not cancelled
         and (phase == "prepared" or host_stopped)
         and generation == "same_generation"
-        and _model_wait_has_no_mutating_operations(request_path.stem, payload, context)
+        and ((host_stopped and _bound_restart_wait(payload, context))
+             or _model_wait_has_no_mutating_operations(
+                 request_path.stem, payload, context,
+                 allow_published_write=phase == "prepared" and _bound_restart_wait(payload, context),
+             ))
     ):
         resumes = _unplanned_resume_count(payload)
         failures = _gateway_processing_failure_count(payload) + (0 if context.startup else 1)
@@ -873,7 +933,8 @@ def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
         reason = stop_reason
     if cancelled or phase == "stop":
         code, status = "INTERRUPTED", "interrupted"
-        message = "模型调用已停止。请查看原会话记录，确认已执行的操作后再继续。"
+        message = ("你已停止这一轮。" if reason == "request_cancelled" else
+                   "服务重启后无法确认上一步的结果，已暂停，不会重复操作。请告诉我是否只核对结果。")
     elif phase == "timeout":
         code, status = "PROVIDER_TIMEOUT", "failed"
         message = "原模型请求已超时，原执行进程已退出。请查看该会话中的已执行操作后再继续。"
@@ -918,29 +979,40 @@ def _model_wait_runtime_repo(record: dict, agent: object):
     return getattr(getattr(agent, "subagents", None), "runtime_db", None) or getattr(agent, "runtime_db", None)
 
 
-def _is_declared_readonly_operation(agent: object, op_type: str) -> bool:
-    if op_type == "read_only":
-        return True
+def _declared_readonly_operations(agent: object, names: set[str]) -> bool:
+    """一次取宿主已发布的快照；不能根据旧工具输出判断副作用，也不能为恢复启动工具发现。"""
+    from ..tooling.models import EffectResolverPolicy, ToolRuntimePolicy
+    from ..tooling.registry import ToolRegistry
+
     tools = getattr(agent, "tools", None)
-    snapshot_fn = getattr(tools, "runtime_snapshot", None)
-    if not callable(snapshot_fn):
-        return False
     try:
-        snapshot = snapshot_fn()
-        runtime = snapshot.runtime(op_type) if callable(getattr(snapshot, "runtime", None)) else None
-        resolver = getattr(getattr(runtime, "runtime_policy", None), "effect_resolver", None)
-        if resolver is None:
+        snapshot = tools.runtime_snapshot(wait_for_mcp=False) if isinstance(tools, ToolRegistry) else tools.runtime_snapshot()
+        if not names.issubset(snapshot.available_tool_names):
             return False
-        strategy = str(getattr(resolver, "strategy", "") or "").strip().lower()
-        default_effect = str(getattr(resolver, "default", "") or "").strip().lower()
-        by_param = getattr(resolver, "by_parameter", ())
-        return strategy == "declared" and default_effect == "read_only" and not by_param
+        if snapshot.allowed_tools is not None and not names.issubset(snapshot.allowed_tools):
+            return False
+        for name in names:
+            runtime = snapshot.runtime(name)
+            if runtime is None or runtime.model_spec.name != name:
+                return False
+            policy = runtime.runtime_policy
+            resolver = policy.effect_resolver
+            # 这里只知道工具名，没有原始参数。动态策略、组合分支或不允许只读委托的能力均不推断。
+            if (not isinstance(policy, ToolRuntimePolicy) or not isinstance(resolver, EffectResolverPolicy)
+                    or resolver.strategy != "declared" or resolver.default_effect != "read_only"
+                    or resolver.by_parameter or resolver.by_parameter_combinations
+                    or policy.mutates_workspace is not False or policy.writes_files or policy.executes_commands
+                    or not policy.allow_delegated_read_only):
+                return False
     except Exception:
         return False
+    return True
 
 
-def _model_wait_has_no_mutating_operations(request_id: str, record: dict, context) -> bool:
-    """确认本轮中断的模型等待尚未启动任何变更型工具调用时才允许安全重排，无法确证一律保持 fail-closed。"""
+def _model_wait_has_no_mutating_operations(
+    request_id: str, record: dict, context, *, allow_published_write: bool = False,
+) -> bool:
+    """只有绑定齐全的启动恢复允许已结算且有发布证明的写入；其它模型等待仍须无副作用。"""
     agent = getattr(context, "agent", None)
     if agent is None:
         return False
@@ -963,40 +1035,32 @@ def _model_wait_has_no_mutating_operations(request_id: str, record: dict, contex
             return False
         with repo._runtime_connection() as conn:
             rows = conn.execute(
-                "SELECT operation_type, status, handler_started_at, outcome_json FROM tool_operations WHERE attempt_id = ?",
+                "SELECT operation_type, status, handler_started_at, settled_at, "
+                "CASE WHEN operation_type='write_file' AND json_valid(outcome_json) THEN "
+                "json_extract(outcome_json,'$.atomic_publication.identity.operation')=operation_id "
+                "AND json_extract(outcome_json,'$.atomic_publication.identity.attempt')=attempt_id "
+                "AND json_extract(outcome_json,'$.atomic_publication.identity.generation')=tool_operation_generation "
+                "AND json_extract(outcome_json,'$.result.effect_outcome')='committed' END AS published "
+                "FROM tool_operations WHERE attempt_id = ?",
                 (attempt_id,),
             ).fetchall()
     except Exception:
         return False
-    if not rows:
-        return True
+    names: set[str] = set()
     for row in rows:
         status = str(row["status"] or "").strip().lower()
-        op_type = str(row["operation_type"] or "").strip().lower()
-        started_at = row["handler_started_at"] or 0
-        if status in {"cancelled", "not_started"} or (started_at <= 0 and status == "claimed"):
+        if row["handler_started_at"] == 0 and status in {"cancelled", "not_started", "claimed"}:
             continue
-        if _is_declared_readonly_operation(agent, op_type):
+        settled = row["settled_at"]
+        name = row["operation_type"]
+        if (status not in {"succeeded", "failed"} or type(settled) not in (int, float)
+                or not math.isfinite(settled) or settled <= 0 or not isinstance(name, str) or not name):
+            return False
+        if allow_published_write and status == "succeeded" and row["published"]:
+            # 仍须由恢复入口按原 attempt 的完整归档和当前执行权复验；普通命令不借此放行。
             continue
-        raw_outcome = row["outcome_json"]
-        if isinstance(raw_outcome, str) and raw_outcome.strip():
-            try:
-                outcome = json.loads(raw_outcome)
-            except Exception:
-                return False
-            if isinstance(outcome, dict):
-                nested = outcome.get("result") if isinstance(outcome.get("result"), dict) else {}
-                if (
-                    outcome.get("effect_outcome") == "not_started"
-                    or outcome.get("handler_executed") is False
-                    or outcome.get("resolved_effect") == "read_only"
-                    or outcome.get("effect") == "read_only"
-                    or nested.get("effect_outcome") == "not_started"
-                    or nested.get("handler_executed") is False
-                ):
-                    continue
-        return False
-    return True
+        names.add(name)
+    return not names or _declared_readonly_operations(agent, names)
 
 
 def _fail_unreadable_processing(
@@ -3003,6 +3067,34 @@ def _episode_field_mismatch(identity: tuple, episode: dict | None) -> str:
             f"file_episode_generation={repr(expected[1])[:40]}")
 
 
+def _remember_restart_lane(fresh: dict, marker: dict, store) -> None:
+    """二次重启可能只接管了车道，没有新建 RuntimeDB 执行。分别保存两个前任，不靠任务编号猜代次。"""
+    previous = fresh.get("active_turn_recovery")
+    binding = fresh.get("conversation_claim")
+    rid = marker["request_id"]
+    if (not isinstance(previous, dict) or previous.get("schema_version") != _ACTIVE_TURN_RECOVERY_SCHEMA
+            or previous.get("request_id") != rid or store is None or not isinstance(binding, dict)
+            or binding.get("schema_version") != "gateway_conversation_claim.v1" or binding.get("request_id") != rid
+            or binding.get("task_id") != f"gateway:{rid}" or not binding.get("thread_id")):
+        return
+    thread = binding["thread_id"]
+    holder, error = store.claims.load_report(thread)
+    if (error or holder.get("status") != "running" or holder.get("recover_same_task_only") is not True
+            or holder.get("task_id") != binding["task_id"] or holder.get("thread_id") != thread
+            or holder.get("claim_scope_id") != thread):
+        return
+    held = holder.get("gateway_execution_identity")
+    if (not isinstance(held, dict) or type(held.get("lease_epoch")) is not int
+            or not isinstance(held.get("execution_attempt_id"), str) or not held["execution_attempt_id"]):
+        return
+    # 只允许刚退出的运输、上次交接证明中的运输或它已经核实的车道。最终接管仍在原 claim 锁下核死亡及 CAS。
+    if held == previous.get("lane_predecessor") or any(
+        held == {"execution_attempt_id": proof.get("dead_execution_attempt_id"), "lease_epoch": proof.get("dead_lease_epoch")}
+        for proof in (marker, previous)
+    ):
+        marker["lane_predecessor"] = held
+
+
 # LLM: 续跑标记只由 recovery 写：身份字段供续跑核对，cause 供排序和提示；unplanned_resume_count 在旧标记基础上
 #   按 _counts_as_unplanned_resume 累加，安全重启接班和服务内租约过期原样带过去。认领时整条请求记录原样保留，
 #   所以计数能跨重启累计；用户发的新请求没有这个标记，从 0 开始。provider_resume_count 是供应商故障
@@ -3678,6 +3770,10 @@ def _finish_gateway_conversation_claim(
         release_gateway_conversation_pin(payload, request_id)
         # 截止或取消可能在新执行取得会话车道之前结束。终态只可结清请求仍引用的旧代次。
         previous = _provider_recovery_pin_execution(payload)
+        if isinstance(payload.get("active_turn_recovery"), dict):
+            from .request_binding import gateway_lane_recovery_predecessor
+
+            previous = gateway_lane_recovery_predecessor(payload, request_id) or previous
         if previous and previous != identity:
             if finished is None:
                 conversation_store.claims.finish({**finish_request, "expected_gateway_execution_identity": previous})
@@ -4597,6 +4693,14 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context, leas
         if context.startup and not context.wait_for_terminal_turn:
             raise BlockingIOError("原回合已发表终态，留给同一启动恢复核对")
         return ""
+    if (fresh.get("cancel_requested") is True or fresh.get("tool_stop_fence")
+            or any(fresh.get(k) != payload.get(k) for k in (
+                "model_wait_closeout", "runtime_authority", "conversation_claim", "turn_phase",
+                "lease_owner", "lease_process_identity", "owner_id", REQUEST_OWNER_KEY,
+            )) or validated_gateway_request_fingerprint(fresh, request_id)
+            != validated_gateway_request_fingerprint(payload, request_id)):
+        # 取消或更换车道与预检交错，不得把旧判断带给新记录。
+        return ""
     dead_attempt_id = str(fresh.get("execution_attempt_id") or "").strip()
     if MANAGED_BUSINESS_INGRESS_KEY in fresh or MANAGED_BUSINESS_INGRESS_KEY in payload:
         conversation_store = managed_store if _same_managed_recovery_scope(fresh, payload) else None
@@ -4604,7 +4708,10 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context, leas
         conversation_store = _recovery_conversation_store(context.agent, fresh, paths, leases)
     _release_dead_attempt_guidance(conversation_store, request_id, dead_attempt_id=dead_attempt_id)
     requeued = dict(fresh)
-    if requeued.pop("model_wait_closeout", None) is not None and requeued.get("status_phase") == "closing":
+    had_wait = requeued.pop("model_wait_closeout", None) is not None
+    # 恢复标志只证明同一请求的交接；原有委托、工作区和插件授权另走正常核验。
+    requeued.pop("restart_read_only", None)
+    if (had_wait or requeued.get("interruption_reason") == "gateway_shutdown") and requeued.get("status_phase") == "closing":
         # 停机中断时写下的“正在关闭”展示随原等待检查点一并撤下，续跑请求不再显示关闭中。
         requeued.pop("status_phase", None)
         requeued.pop("status_message", None)
@@ -4628,6 +4735,7 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context, leas
             ),
         }
     )
+    _remember_restart_lane(fresh, requeued["active_turn_recovery"], conversation_store)
     _clear_processing_lease(requeued)
     _publish_pending_retry(paths, request_path, paths.inbox / request_path.name, requeued)
     return "requeued"
