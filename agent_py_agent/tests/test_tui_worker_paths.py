@@ -658,9 +658,9 @@ def test_gateway_worker_does_not_duplicate_client_history_context() -> None:
 
 
 @pytest.mark.parametrize("code,detail", [
-    ("COMPACT_RECOVERY_EXHAUSTED", "连续 8 次上下文恢复没有确认的新工具执行进展"),
-    ("COMPACT_SOURCE_EMPTY", "没有可压缩的新来源"),
-    ("COMPACT_CANDIDATE_TOO_LARGE", "候选未提交"),
+    ("COMPACT_RECOVERY_EXHAUSTED", "会话无法再缩短"),
+    ("COMPACT_SOURCE_EMPTY", "会话无法再缩短"),
+    ("COMPACT_CANDIDATE_TOO_LARGE", "压缩未完成"),
 ])
 def test_compact_failure_public_response_reaches_tui_with_safe_action(code, detail):
     from agent_py_agent.agent.gateway_parts.http_handlers import _public_result
@@ -670,9 +670,11 @@ def test_compact_failure_public_response_reaches_tui_with_safe_action(code, deta
     public = _public_result({"ok": False, "status": "failed", "error_code": code,
                              "error": "private internal trace", "user_error": gateway_client_error_message(code)})
     text, recorded, summary = _gateway_outcome(ctx, public)
+    # Plain words for every user: the turn stopped, records are kept, earlier steps may already have taken effect,
+    # so do not resend. No model switching, diagnostics or commands.
     assert public["error_code"] == code and detail in summary.error
-    assert "已有工具操作可能已产生副作用" in summary.error or "此前工具操作可能已产生副作用" in summary.error
-    assert "不要原样重发或重放已执行操作" in summary.error
+    assert "之前的操作可能已生效" in summary.error and "请不要重复提交" in summary.error
+    assert not any(word in summary.error for word in ("切换", "/model", "诊断", "模型容量"))
     assert "private" not in summary.error and "会话记录当前不可用" not in summary.error
     assert not summary.ok and not text and not recorded
     adapter = runtime.begin_turn("compact-failed")

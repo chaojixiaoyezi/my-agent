@@ -225,7 +225,8 @@ def gateway_client_error_message(error_code: object) -> str:
         return "会话无法再缩短，本轮已停止。已有记录保留，之前的操作可能已生效，请不要重复提交。"
     if code in {"COMPACT_CANDIDATE_TOO_LARGE", "COMPACT_PREFIX_TOO_LARGE", "COMPACT_BUDGET_EXCEEDED",
                 "COMPACT_MODEL_CONTEXT_WINDOW_EXCEEDED", "COMPACT_NO_PROGRESS"}:
-        return "会话内容仍然太长，压缩未完成，本轮已停止。原始历史和已完成的工作仍保留，后续可以分成较小的任务继续。"
+        return ("会话内容仍然太长，压缩未完成，本轮已停止。原始历史和已完成的工作仍保留，之前的操作可能已生效，请不要重复提交；"
+                "之后可以分成较小的任务继续。")
     if code.startswith("COMPACT_"):
         return "会话压缩未完成，本轮已停止。原始历史和任务文件仍保留，之前的操作可能已生效。"
     messages = {
