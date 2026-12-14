@@ -393,11 +393,13 @@ def _due_projection_contended(error: SchedulerDueIndexError) -> bool:
     return isinstance(cause, BlockingIOError) or _sqlite_lock_contended(cause)
 
 
-def _projection_open_expired(error: SchedulerDueIndexError) -> bool:
+def _projection_read_transient(error: SchedulerDueIndexError) -> bool:
+    """只读投影一时读不到：写者换代、读忙或本片读超时；其余读错误照旧上抛。"""
     cause = error.__cause__
-    return (isinstance(cause, ProjectionReadUnavailableError) and cause.reason == "projection_read_deadline"
-            and cause.retryable is True and cause.operation == "open" and cause.effect_outcome == "not_started"
-            and cause.sqlite_errorcode is None)
+    return (isinstance(cause, ProjectionReadUnavailableError) and cause.retryable is True
+            and cause.effect_scope == "projection_read" and cause.operation in ("open", "query")
+            and cause.effect_outcome in ("not_started", "started")
+            and cause.reason in ("projection_generation_changed", "sqlite_read_busy", "projection_read_deadline"))
 
 
 def _check_scheduler_write_budget(deadline):
@@ -1947,12 +1949,16 @@ class _SchedulerRunOperations:
         queued_due = _queued_due_at(previous, self.owner["id"], store["updated_at"])
         deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
         projection = None
-        reading_projection = False
         try:
             if previous_updated_at and 0 < queued_due <= release_due and next_due > 0:
-                reading_projection = True
-                projection = self.due_index.owner_due_projection(self.due_owner, deadline=deadline)
-                reading_projection = False
+                try:
+                    projection = self.due_index.owner_due_projection(self.due_owner, deadline=deadline)
+                except SchedulerDueIndexError as exc:
+                    if not _projection_read_transient(exc):
+                        raise
+                    # 覆盖核对只是只读优化：一时读不到即覆盖未知，按未覆盖随本次账本写发布，领取照常继续；
+                    # 不退回排队、不让整条线程退避。读超时已用掉本片，发布另给一片。
+                    deadline = max(deadline, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0)
             covered = (projection is not None and 0 < projection[0] <= next_due
                        and projection[1] >= previous_updated_at)
             self._write_store_unlocked(
@@ -1961,8 +1967,8 @@ class _SchedulerRunOperations:
         except (SchedulerStoreBusyError, SchedulerTickBudgetExhausted) as exc:
             raise SchedulerClaimProjectionPending() from exc
         except SchedulerDueIndexError as exc:
-            # 仅本次领取写入前的投影开库超时可按原 wake 重试，不能把写入期的未知结果当作未开始。
-            if not (_due_projection_contended(exc) or (reading_projection and _projection_open_expired(exc))):
+            # 写入期只有锁竞争可按原 wake 重试，不能把写入期的未知结果当作未开始。
+            if not _due_projection_contended(exc):
                 raise
             raise SchedulerClaimProjectionPending() from exc
         return (next_due, time.time()) if covered and projection[0] < next_due else None
