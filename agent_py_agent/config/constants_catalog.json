@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2073,
+  "count": 2074,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -2178,6 +2178,14 @@
       "unit": "",
       "category": "上限预算",
       "description": "只保留最近使用的后台故障线路；在途探针不能被逐出。"
+    },
+    {
+      "name": "_QUOTA_RECHECK_SECONDS",
+      "file": "agent_py_agent/agent/backends/provider_availability.py",
+      "value": 300.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "Token Plan 余量只读检查的最短间隔；上游明确要求更长静默时按上游执行。"
     },
     {
       "name": "PROVIDER_BACKOFF_MAX_KEYS_COUNT",
