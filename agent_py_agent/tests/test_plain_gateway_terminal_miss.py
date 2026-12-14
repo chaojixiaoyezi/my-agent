@@ -116,6 +116,7 @@ def test_plain_lost_ask_receipt_still_shows_finished_answer_once(tmp_path, monke
 
 def test_plain_unconfirmed_receipt_gives_up_bounded_and_names_request(tmp_path, monkeypatch, capsys):
     ctx = _plain_ctx(tmp_path, cap_seconds=0.3)
+    ctx.unread_ref = [None]
     calls = _lost_receipt_gateway(monkeypatch, ctx, input_status=None)
 
     with pytest.raises(request_http_client.GatewayAskSubmissionUnconfirmed):
@@ -126,7 +127,9 @@ def test_plain_unconfirmed_receipt_gives_up_bounded_and_names_request(tmp_path, 
     assert len(calls["posts"]) == 1
     assert calls["gets"] and set(calls["gets"]) == {f"/input-status/{request_id}"}
     assert ANSWER not in out
-    assert f"my-agent gateway result {request_id}" in out
+    assert "my-agent gateway result" not in out and request_id not in out
+    assert plain_handlers._UNREAD_NOTICE in out
+    assert ctx.unread_ref[0] == [request_id, 0]
 
 
 class _FakeClock:
@@ -206,6 +209,7 @@ def test_poll_give_up_diagnostic_names_read_outcome_without_text(tmp_path, monke
 
 def test_plain_poll_timeout_names_request_and_lookup(tmp_path, monkeypatch, capsys):
     ctx = _plain_ctx(tmp_path, cap_seconds=2.0)
+    ctx.unread_ref = [None]
     monkeypatch.delenv("MY_AGENT_TUI_NETWORK", raising=False)
     monkeypatch.delenv("MY_AGENT_GATEWAY_URL", raising=False)
     monkeypatch.setattr(plain_handlers, "check_gateway_alive", lambda _paths: True)
@@ -218,5 +222,6 @@ def test_plain_poll_timeout_names_request_and_lookup(tmp_path, monkeypatch, caps
         _plain_gateway_handle(ctx, observer=lambda _request: {})
 
     out = capsys.readouterr().out
-    assert f"my-agent gateway result gwreq-msg-{'3' * 32}" in out
-    assert out.count("gwreq-msg-") == 2
+    assert "my-agent gateway result" not in out and "gwreq-msg-" not in out
+    assert plain_handlers._UNREAD_NOTICE in out
+    assert ctx.unread_ref[0] == ["gwreq-msg-" + "3" * 32, 0]

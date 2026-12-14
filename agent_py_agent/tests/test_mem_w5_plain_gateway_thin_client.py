@@ -67,7 +67,7 @@ def test_plain_worker_publishes_allocated_target_without_changing_message(monkey
 
     cfg = SimpleNamespace(agent=object(), args=object(), paths=object(), assistant_outputs=[],
                           build_history_context=lambda: "", current_session_id="session",
-                          local_run_ref=[None], state_lock=PublicationLock(), running_request_id_ref=[job.request_id],
+                          local_run_ref=[None], unread_ref=[None], state_lock=PublicationLock(), running_request_id_ref=[job.request_id],
                           use_gateway=True)
 
     def handle(ctx):

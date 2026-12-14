@@ -38,6 +38,8 @@ class PlainWorkerConfig:
     build_history_context: Callable[[], str]
     current_session_id: str = ""
     local_run_ref: list = field(default_factory=lambda: [None])
+    # 未显示结果单槽位，仅 worker 线程使用。
+    unread_ref: list = field(default_factory=lambda: [None])
 
 
 # LLM: 运行快照由 worker 在 state_lock 内更新，local_run_ref 仅传递本次调用的控制句柄。

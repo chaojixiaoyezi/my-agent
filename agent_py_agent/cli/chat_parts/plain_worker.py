@@ -25,6 +25,12 @@ def _plain_process_job(
     cfg: PlainWorkerConfig,
     job,
 ) -> tuple[str, bool]:
+    if cfg.use_gateway and cfg.unread_ref[0]:
+        from .plain_handlers import _show_unread_result_if_ready
+
+        _show_unread_result_if_ready(
+            cfg.unread_ref, cfg.paths, cfg.agent.config.agent_name, cfg.assistant_outputs,
+        )
     print(f"\n正在处理: {job.user}", flush=True)
 
     # LLM: 同步回调只在原状态锁内发布目标，不改消息幂等身份，也不证明宿主已受理。
@@ -43,6 +49,7 @@ def _plain_process_job(
         current_session_id=cfg.current_session_id,
         local_run=cfg.local_run_ref[0],
         on_request_allocated=on_request_allocated,
+        unread_ref=cfg.unread_ref,
     )
     if cfg.use_gateway:
         return _plain_gateway_handle(job_ctx)
