@@ -62,7 +62,10 @@ from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import (
 )
 
 _DAY = 86400
-_RECORDS = 1024
+# 迁移每片最多 512 项，W3 每片最多合包 128 个原件（每任务两件）。两边都必须跨片。
+_MIGRATION_ENTRIES = 512
+_RECORDS = _MIGRATION_ENTRIES + 1
+_TASKS = 65
 
 
 @pytest.mark.parametrize("publish_hold", [False, True], ids=["deployed-grace", "owner-hold"])
@@ -133,6 +136,8 @@ def _legacy_owner_files(owner, channel, start):
         originals[path] = blob.data
         results.append((receipt, result, blob))
 
+    # W3 合包前还要逐项核验任务头和轮次，单个目录项至少占一拍，复扫也要重新走。
+    for index in range(_TASKS):
         task_id = f"legacy-{index:04d}"
         meta, frames, round_row = old_task(task_dir, owner_id, task_id, int(start) + index)
         originals[task_dir / f"{task_id}.json"] = meta
@@ -191,7 +196,7 @@ def _verify_reads(owners, paths, inputs):
         assert delivery.read_gateway_input_receipt(paths, key, snapshot_only=True) == receipt
 
 
-# 双渠道 10,240 份原件须经历真实持久化、策略复扫和回收，保留每拍的生产额度。
+# 双渠道各域跨片，使用真实持久化、策略复扫和回收，保留每拍的生产额度。
 @pytest.mark.timeout(1200)
 def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, monkeypatch):
     base = ensure_my_agent_home(tmp_path / "home")
@@ -229,7 +234,7 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
                 "storage_migration_cpu_budget_percent: 100\n"
                 "owner_maintenance_scan_interval_seconds: 1\n"
                 "retention_scan_slice_ms: 75\n"
-                "retention_scan_slice_entries: 512\n"
+                f"retention_scan_slice_entries: {_MIGRATION_ENTRIES}\n"
                 f"legacy_segment_unlink_grace_days: {days}\n",
                 encoding="utf-8",
             )
@@ -258,7 +263,7 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     migration_unlinked = Counter()
     migration_calls = Counter()
     migration_completed = Counter()
-    owner_calls = Counter()
+    owner_cursor = {}
     owner_completed = Counter()
     owner_graces = Counter()
     active_owner = None
@@ -285,14 +290,16 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     def observe_owner_lane(request):
         nonlocal active_owner
         if request.cursor.get("phase") != "legacy_pack":
-            return maintain(request)
+            receipt = maintain(request)
+            owner_cursor[request.home.owner_home_dir] = receipt["cursor"]
+            return receipt
         active_owner = request.home.owner_home_dir
         if request.kind != "task_call_telemetry" or request.legal_hold:
             receipt_errors.append((request.kind, active_owner, "owner 留存授权不匹配", request.legal_hold))
         try:
             receipt = maintain(request)
             observation = active_owner, now
-            owner_calls[observation] += 1
+            owner_cursor[active_owner] = receipt["cursor"]
             owner_completed[observation] += receipt["complete"]
             return receipt
         finally:
@@ -357,7 +364,12 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     def periodic_until(predicate, *, advance_migration=True, migration_complete=None, retention_pending=None):
         nonlocal offset, migration_elapsed, retention_now
         retention_now = max(now, retention_now)
-        for _ in range(8_000):
+        roots = [owner for owner, *_ in owners]
+        window_start = monotonic()
+        last_progress = None
+        unchanged = 0
+        phase_limit = 2_000
+        for tick in range(1, phase_limit + 1):
             pending_owners = retention_pending() if retention_pending is not None else []
             if pending_owners:
                 previous_progress = w3_progress(pending_owners)
@@ -375,25 +387,44 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
                 finally:
                     offset = 0.0
                 assert not receipt_errors, receipt_errors
-            if predicate():
+            done = predicate()
+            if tick % 50 and not done and tick < phase_limit:
+                continue
+            # 观察轮次页续点而不只看合包数。重复调度、无变化的已完成回执不算新进度。
+            packed = tuple(migration_packed[key] for key in expected)
+            unlinked = tuple(migration_unlinked[key] for key in expected)
+            completed = tuple(key for key, count in migration_completed.items() if count)
+            progress = packed, unlinked, completed, w3_progress(roots), tuple(owner_cursor.get(o) for o in roots)
+            unchanged = unchanged + 1 if progress == last_progress else 0
+            last_progress = progress
+            duration = (monotonic() - window_start) * 1000 / (tick % 50 or 50)
+            phases = tuple(owner_cursor.get(o, {}).get("phase") for o in roots)
+            status = (
+                f"tick={tick} ms/tick={duration:.1f} grace={config.legacy_segment_unlink_grace_days} "
+                f"migration_packed={packed} unlinked={unlinked} "
+                f"task_packed={tuple(task_packed[o] for o in roots)} "
+                f"w3_progress={w3_progress(roots)} phases={phases}"
+            )
+            print(status)
+            if done:
                 return
-        pytest.fail(
-            f"周期维护未达到预期状态: now={now} retention_now={retention_now} "
-            f"grace={config.legacy_segment_unlink_grace_days} "
-            f"packed={migration_packed} unlinked={migration_unlinked} "
-            f"task_packed={task_packed} task_unlinked={task_unlinked} "
-            f"owner_calls={owner_calls} owner_graces={owner_graces}"
-        )
+            if unchanged >= 5:
+                pytest.fail(f"周期维护连续 250 拍无可见进展：{status}")
+            if tick == phase_limit:
+                pytest.fail(f"周期维护达到分阶段拍数上限：{status}")
+            window_start = monotonic()
 
     def migration_packed_all():
         return migration_packed == expected
 
     def pending_pack_owners():
-        return [owner for owner, *_ in owners if task_packed[owner] != 2 * _RECORDS]
+        return [owner for owner, *_ in owners if task_packed[owner] != 2 * _TASKS]
 
     # 两条车道交替推进至各自达标，已达标车道停止发送额外拍。
     periodic_until(lambda: migration_packed_all() and not pending_pack_owners(),
                    migration_complete=migration_packed_all, retention_pending=pending_pack_owners)
+    assert all(migration_calls[kind, source, 7 * _DAY, now] > 1 for kind, source in expected)
+    assert all(owner_graces[owner, 7 * _DAY, now] > 1 for owner, *_ in owners)
     assert not (migration_unlinked.total() or task_unlinked.total())
     assert all(path.read_bytes() == raw for path, raw in originals.items())
     _verify_reads(owners, paths, inputs)
@@ -423,7 +454,7 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     publish_config(0)
     now += 2
     periodic_until(
-        lambda: task_unlinked[base.owner_home_dir] == 2 * (_RECORDS - 1),
+        lambda: task_unlinked[base.owner_home_dir] == 2 * (_TASKS - 1),
         advance_migration=False,
         retention_pending=lambda: [base.owner_home_dir],
     )
@@ -442,7 +473,7 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     set_policy(scoped.retention_json)
     now += 2
     periodic_until(
-        lambda: task_unlinked[scoped.home_dir] == 2 * (_RECORDS - 1),
+        lambda: task_unlinked[scoped.home_dir] == 2 * (_TASKS - 1),
         advance_migration=False,
         retention_pending=lambda: [scoped.home_dir],
     )
