@@ -104,7 +104,8 @@ def _positive(value):
     return value if math.isfinite(value) and value > 0 else 0.0
 
 
-def _reset_delay(exc, now):
+def provider_reset_delay(exc, now):
+    """供应商明确给出的恢复时间差（秒）；未知返回零，不使用后台探测默认时间。"""
     # Only structured provider hints. Never put a provider message in state or diagnostics.
     delay = _positive(getattr(exc, "provider_retry_after_seconds", None))
     details = getattr(exc, "details", None)
@@ -129,7 +130,7 @@ def _reset_delay(exc, now):
 
 
 def _new_window(kind, exc, now, previous=None):
-    delay = _reset_delay(exc, now)
+    delay = provider_reset_delay(exc, now)
     if kind == "quota":
         delay = delay or 3600.0
     else:

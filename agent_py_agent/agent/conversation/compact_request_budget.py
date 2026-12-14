@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import cache
+from urllib.error import HTTPError
 
 from ..agent_core.model.call_runtime import (
     compact_summary_output_reserve_tokens,
@@ -23,8 +24,18 @@ from ..agent_core.model.call_runtime import (
 )
 from ..agent_core.model.context_window import resolve_model_context_window_tokens
 from ..backends.base import ModelResponse
-from ..backends.errors import ProviderContextWindowError, is_empty_provider_response_error
+from ..backends.errors import (
+    ProviderConfigurationError,
+    ProviderContextWindowError,
+    ProviderResponseError,
+    ProviderTimeoutError,
+    is_empty_provider_response_error,
+    is_provider_stream_timeout_error,
+    is_provider_transient_error,
+    provider_error_http_status,
+)
 from ..backends.gateway_helpers import provider_attempt_admission
+from ..backends.provider_backoff import current_provider_circuit_deadline
 from ..backends.reply_diagnostics import reported_token_counts
 from ..backends.request_budget import (
     REQUEST_INPUT_SAFETY_TOKENS,
@@ -32,6 +43,7 @@ from ..backends.request_budget import (
     resolve_request_token_budget,
 )
 from ..backends.request_content import text_messages_supported
+from ..backends.request_scope import provider_request_deadline
 from ..llm_scale.admission import admit_execution_provider
 from ..prompting_parts.cache_layout import CacheStructuredPrompt, prompt_cache_layout
 from ..tooling.runtime_contracts import ToolChoice
@@ -52,6 +64,7 @@ from .compact_guard import (
     CompactInterruptCheck,
     ConversationCompactError,
     compact_handoff_unavailable,
+    is_provider_quota_failure,
     raise_if_compact_interrupted,
 )
 from .compact_guard import (
@@ -701,20 +714,82 @@ class _CompactDispatch:
 _COMPACT_DISPATCH: ContextVar[_CompactDispatch | None] = ContextVar("compact_dispatch", default=None)
 
 
+_WAIT_NOTICE = ContextVar("compact_wait_notice", default=None)
+_WAIT_TEXT = "模型服务繁忙，压缩稍后自动重试。"
+
+
+@contextmanager
+def compact_wait_notice(on_chunk):
+    """同一请求只提示一次。只发运行状态，不进入模型消息和摘要。"""
+    sent = False
+
+    def notify():
+        nonlocal sent
+        if sent or on_chunk is None:
+            return
+        sent = True
+        try:
+            writer = getattr(on_chunk, "write_compact_wait", None)
+            if callable(writer):
+                writer(_WAIT_TEXT + "\n")
+                return
+            if callable(on_chunk):
+                on_chunk(_WAIT_TEXT + "\n")
+        except Exception:
+            # 展示失败不能影响本轮实际重试。
+            pass
+
+    token = _WAIT_NOTICE.set(notify)
+    try:
+        yield
+    finally:
+        _WAIT_NOTICE.reset(token)
+
+
+def compact_retryable_error(exc: Exception) -> bool:
+    """只接受有瞬态证据的供应错误；硬拒绝、额度、上层禁重放等信号优先。"""
+    if (is_provider_quota_failure(exc) or getattr(exc, "provider_retry_eligible", True) is False
+            or isinstance(exc, (ProviderConfigurationError, ProviderResponseError, InterruptedError))):
+        return False
+    code = getattr(exc, "error_code", None)
+    if code in ("PROVIDER_QUOTA_EXHAUSTED", "INSUFFICIENT_QUOTA", "MODEL_CONTEXT_WINDOW_EXCEEDED"):
+        return False
+    status = exc.code if isinstance(exc, HTTPError) and type(exc.code) is int else provider_error_http_status(exc)
+    if status is not None and 400 <= status < 500 and status not in (408, 409, 429):
+        return False
+    if isinstance(exc, ProviderTimeoutError):
+        return is_provider_stream_timeout_error(exc)
+    return (is_provider_transient_error(exc) or isinstance(exc, ConnectionResetError)
+            or status == 429 or (status is not None and 500 <= status <= 599)
+            or code in ("PROVIDER_RATE_LIMITED", "PROVIDER_UNAVAILABLE", "PROVIDER_TIMEOUT", "TRANSIENT_ERROR"))
+
+
+def run_compact_sample(agent, sample, *, retry_guard=None):
+    from ..agent_core.provider_transient_auto_resume import (
+        ProviderTransientRetryCallbacks,
+        run_with_provider_transient_auto_resume,
+    )
+
+    # 辅助调用自有逻辑调用号。进入该作用域前固定外层两种准入期限中更早的一个。
+    deadline = provider_request_deadline(explicit=current_provider_circuit_deadline())
+    return run_with_provider_transient_auto_resume(
+        sample, policy=getattr(agent, "runtime_guard_policy", None),
+        callbacks=ProviderTransientRetryCallbacks(
+            retry_guard=retry_guard, retryable_error=compact_retryable_error,
+            on_wait=_WAIT_NOTICE.get(), deadline=deadline,
+        ),
+    )
+
+
 # LLM: 与主回合模型采样同一退避口径（provider_transient_auto_resume，间隔读运行护栏配置
 #   provider_transient_auto_resume_delays_seconds）：只重发结构化瞬时错误；用户中断立即上抛，窗口错误、额度、认证、
 #   请求拒绝照旧直接上抛（窗口错误仍由调用方减半分段处理）。每次尝试各自进辅助调用账本。摘要请求不向界面流式输出，
 #   重发不会重复显示内容。09-30：订阅 WebSocket 偶发中途断开，一段摘要断一次不应让整次压缩失败。
 # 函数用途: 发一次摘要辅助请求，遇到可恢复的网络故障时按配置间隔自动重发。
 def _generate_auxiliary_with_retry(request: AuxiliaryModelCallRequest) -> object:
-    from ..agent_core.provider_transient_auto_resume import (
-        ProviderTransientRetryCallbacks,
-        run_with_provider_transient_auto_resume,
-    )
-
     dispatch = _COMPACT_DISPATCH.get()
     if dispatch is None or dispatch.attempt.attempt_budget is None:
-        return run_with_provider_transient_auto_resume(lambda: generate_auxiliary_model_response(request))
+        return run_compact_sample(request.agent, lambda: generate_auxiliary_model_response(request))
     budget = dispatch.attempt.attempt_budget
     stage = dispatch.stage
 
@@ -725,17 +800,14 @@ def _generate_auxiliary_with_retry(request: AuxiliaryModelCallRequest) -> object
 
     def admit_retry():
         raise_if_compact_interrupted(dispatch.attempt.interrupt_check)
-        # 退避阶梯为空时运行器在唯一一次发送前也会询问；按即将发送的阶段判定，片段首发仍可用来源推进的额度。
+        # 瞬断不是请求形状错误，不得在等待前跳到独立摘要、绕掉供应商退避。
         if budget.remaining == 1 and dispatch.attempt.reserve_independent:
-            raise _UseIndependentSummary
+            return False
         if not budget.admits(stage):
             raise _compact_attempt_exhausted(budget, stage)
         return True
 
-    return run_with_provider_transient_auto_resume(
-        sample, policy=getattr(request.agent, "runtime_guard_policy", None),
-        callbacks=ProviderTransientRetryCallbacks(retry_guard=admit_retry),
-    )
+    return run_compact_sample(request.agent, sample, retry_guard=admit_retry)
 
 
 def _send_compact_attempt(request, dispatch, budget, stage):

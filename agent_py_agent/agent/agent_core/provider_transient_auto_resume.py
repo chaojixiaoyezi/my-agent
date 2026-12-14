@@ -60,6 +60,10 @@ class ProviderTransientRetryCallbacks:
     retry_guard: Callable[[], bool] | None = None
     should_retry_result: Callable[[object], bool] | None = None
     accept_result: Callable[[object], bool] | None = None
+    # 摘要可收窄到结构化错误、复用外层准入期限；不把业务回合的成功确认权交给辅助调用。
+    retryable_error: Callable[[Exception], bool] | None = None
+    on_wait: Callable[[], None] | None = None
+    deadline: float | None = None
 
 
 # LLM: 策略已严格验证且冻结，空阶梯关闭重试；此消费点不维护默认副本或修补坏配置。
@@ -216,7 +220,9 @@ def run_with_provider_transient_auto_resume_steps(
     resolved = callbacks or ProviderTransientRetryCallbacks()
     delays = provider_transient_retry_delays(policy)
     budget = provider_transient_total_budget_seconds(policy)
-    scope = current_provider_retry_scope(unvalidated_call=resolved.accept_result is None)
+    scope = current_provider_retry_scope(
+        unvalidated_call=resolved.accept_result is None, admission_deadline=resolved.deadline,
+    )
     identity = scope.begin_call()
     started = time.monotonic()
     index = 0
@@ -233,6 +239,11 @@ def run_with_provider_transient_auto_resume_steps(
     while True:
         _raise_if_interrupted()
         check_provider_retry_start(scope)
+        if resolved.deadline is not None and time.monotonic() >= resolved.deadline:
+            expired_error = scope.budget_expired_error()
+            scope.annotate(expired_error)
+            expired_error.provider_retry_eligible = False
+            raise expired_error
         error = None
         result = None
         logical_attempts += 1
@@ -244,9 +255,14 @@ def run_with_provider_transient_auto_resume_steps(
             except (InterruptedError, ProviderRetryBudgetExpired):
                 raise
             except Exception as exc:
+                if resolved.retryable_error is not None and getattr(exc, "provider_retry_eligible", True) is False:
+                    raise
                 extra_reason = ""
                 try:
-                    _raise_unless_provider_transient(exc)
+                    if resolved.retryable_error is None:
+                        _raise_unless_provider_transient(exc)
+                    elif not resolved.retryable_error(exc):
+                        raise
                 except Exception:
                     extra_reason = _bounded_extra_retry_reason(exc, extra_counts, has_delays=bool(delays))
                     if not extra_reason:
@@ -270,7 +286,17 @@ def run_with_provider_transient_auto_resume_steps(
         incomplete_result = (result,) if error is None else None
         notice_error = error or ProviderStreamIncompleteError("model stream ended before completion")
         step_wait = _apply_configured_jitter(delays[index], jitter_ratio) if index < len(delays) else 0.0
-        bounded_after = _error_retry_after_seconds(error, shared, retry_after_cap)
+        # 摘要不能比服务商指定的时间更早重发，也不放宽部署上限。
+        if resolved.retryable_error is not None and error is not None:
+            header = retry_after_seconds_from_headers(getattr(error, "headers", None))
+            retry_after = _error_retry_after_seconds(error, max(header or 0.0, shared), float("inf"))
+            if retry_after > retry_after_cap:
+                scope.annotate(error)
+                error.provider_retry_eligible = False
+                raise error
+            bounded_after = retry_after
+        else:
+            bounded_after = _error_retry_after_seconds(error, shared, retry_after_cap)
         wait = max(step_wait, bounded_after)
         notice = _RetryNotice(max(1, index + 1), max(1, len(delays)) if delays else 1, wait, notice_error)
         if callable(resolved.retry_guard) and not resolved.retry_guard():
@@ -291,6 +317,9 @@ def run_with_provider_transient_auto_resume_steps(
                 scope.annotate(error)
                 raise error
         remaining = scope.remaining()
+        if resolved.deadline is not None:
+            outer = resolved.deadline - time.monotonic()
+            remaining = outer if remaining is None else min(outer, remaining)
         # 显式 Gateway 期限从真实失败起算；没有该作用域的原调用仍保留原总预算口径。
         local_expired = use_local_budget and budget > 0 and time.monotonic() - started + wait >= budget
         expired = local_expired or (remaining is not None and wait >= remaining)
@@ -304,6 +333,8 @@ def run_with_provider_transient_auto_resume_steps(
                 _record_final_failure_context(scope, final, started=started, logical_attempts=logical_attempts)
                 scope.annotate(final)
                 _mark_budget_exceeded(final, scope.budget_seconds or budget)
+                if resolved.retryable_error is not None:
+                    final.provider_retry_eligible = False
                 raise final
             return result
         now = time.monotonic()
@@ -323,10 +354,12 @@ def run_with_provider_transient_auto_resume_steps(
             if error is not None:
                 final = last_failure or error
                 _record_final_failure_context(scope, final, started=started, logical_attempts=logical_attempts)
-                scope.annotate(final)
+                scope.annotate(final, wait=bounded_after if resolved.retryable_error is not None else 0.0)
                 raise final
             return result
         index += 1
+        if resolved.on_wait is not None:
+            resolved.on_wait()
         _log_retry_decision(notice, budget_exhausted=False, reason="retry")
         _wait_before_retry(on_chunk, _RetryNotice(notice.attempt, len(delays), wait, notice_error))
 

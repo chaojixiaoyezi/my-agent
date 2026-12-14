@@ -541,7 +541,10 @@ def _run_gateway_ask_steps(context: request_context.GatewayAskRunContext, *, par
             and not context.request.keys() & {"workspace", GATEWAY_WORKSPACE_RECEIPT_KEY,
                                               request_context.MANAGED_BUSINESS_INGRESS_KEY, "active_turn_recovery"}):
         context = fast_replace(context, resolved_preflight=preflight)
-    with capture_selected_model_read() as captured, selected_model_scope(context.agent, thread_id=preflight.thread_id):
+    from ..conversation.compact_request_budget import compact_wait_notice
+
+    with (compact_wait_notice(context.on_chunk), capture_selected_model_read() as captured,
+          selected_model_scope(context.agent, thread_id=preflight.thread_id)):
         model = captured[0] if captured else None
         if park:
             return (yield from _run_gateway_ask_with_model_steps(context, captured=model))
@@ -1084,7 +1087,7 @@ def _run_gateway_turn_with_conversation_compact_steps(
     raise ConversationCompactError(
         f"同一请求连续{consecutive_no_progress}次上下文恢复没有确认的新工具执行进展，仍无法安全继续；"
         f"最后触发来源={last_trigger_source or 'unknown'}。原历史、已提交检查点与工具记录保留。"
-        "此前工具操作可能已产生副作用，不得原样重发或重放；先核对原请求与工具结果，再调整模型容量并继续原任务。",
+        "之前的操作可能已生效，不得原样重发或重放。",
         code="COMPACT_RECOVERY_EXHAUSTED",
     )
 
@@ -1152,7 +1155,7 @@ def _gateway_compact_overflowing_turn(
 
     raise ConversationCompactError(
         "上下文恢复没有可提交的新摘要来源或推进的检查点；当前容量未获释放，原记录保留。"
-        "先核对原请求的已执行工具结果与压缩诊断，再调整模型容量继续原任务，不得原样重放。",
+        "之前的操作可能已生效，请不要重复提交。",
         code="COMPACT_SOURCE_EMPTY",
     )
 
@@ -2064,9 +2067,17 @@ def _apply_gateway_request_failure(agent, context, response, error):
         for field in ("compact_capacity", "compact_recovery"):
             if field in compact:
                 response[field] = compact[field]
-        if "compact_recovery" in compact:
-            # 通配符文案只能兜未知错误，不能覆盖本次已经确认的预算、未提交证明及配置动作。
-            response["user_error"] = sanitize_credentials(compact["message"])
+        # 容量与执行证据保留在结构化字段；不把管理员配置说明写回用户窗口。
+        if _is_compact_transient_failure(error):
+            from .request_errors import COMPACT_SUPPLY_ENDED
+
+            response["user_error"] = COMPACT_SUPPLY_ENDED
+    from ..conversation.compact_guard import is_provider_quota_failure
+
+    if is_provider_quota_failure(error):
+        from .request_errors import gateway_quota_message
+
+        response["user_error"] = gateway_quota_message(error)
 
 
 
@@ -2382,41 +2393,25 @@ def _host_stop_drained_resume_marker(context, response: dict, failure: Exception
             "reason_code": "gateway_shutdown"}
 
 
-# LLM: 委托给 compact_guard.is_compact_transient_provider_failure（若存在），否则检查异常链 up to depth 6。
-# 函数用途: 跨 worktree 兼容地判定压缩异常是否由底层 ProviderTransientError 导致。
 def _is_compact_transient_failure(exc: BaseException | None) -> bool:
-    if exc is None:
-        return False
-    from ..backends.errors import ProviderTimeoutError, ProviderTransientError
-    from ..conversation import compact_guard
+    # 只使用会话层判据。额度判定为否后不能再沿旧的异常上下文把它改判为可重试。
+    from ..conversation.compact_guard import (
+        is_compact_transient_provider_failure,
+        is_provider_quota_failure,
+    )
+    from ..conversation.compact_request_budget import compact_retryable_error
 
-    checker = getattr(compact_guard, "is_compact_transient_provider_failure", None)
-    if callable(checker):
-        try:
-            if checker(exc):
-                return True
-        except Exception:
-            pass
-    current: BaseException | None = exc
+    if exc is None or is_provider_quota_failure(exc):
+        return False
+    if is_compact_transient_provider_failure(exc):
+        return True
+    # 个别后端只在原异常上保留结构化 HTTP 状态；压缩包装不一定带回该字段。
     for _ in range(6):
-        if current is None:
+        if exc is None:
             break
-        if isinstance(current, (ProviderTransientError, ProviderTimeoutError, TimeoutError, ConnectionError)):
+        if compact_retryable_error(exc):
             return True
-        code = str(getattr(current, "error_code", "") or getattr(current, "code", "") or "").strip().upper()
-        if (
-            code in {
-                "PROVIDER_RATE_LIMITED",
-                "PROVIDER_UNAVAILABLE",
-                "PROVIDER_TIMEOUT",
-                "TRANSIENT_ERROR",
-                "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED",
-                "COMPACT_TRANSIENT_FAILURE",
-            }
-            or (code.startswith("COMPACT_") and any(sub in code for sub in ("TIMEOUT", "TRANSIENT", "RATE_LIMIT", "UNAVAILABLE", "503", "429")))
-        ):
-            return True
-        current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+        exc = exc.__cause__
     return False
 
 
@@ -2492,7 +2487,9 @@ def _provider_transient_turn_resume_marker(
     except DataCorruptionError:
         return None
     if count >= max_count and not admission_deferred:
-        response.update({"user_error": PROVIDER_RESUME_LIMIT_NOTICE, "error": PROVIDER_RESUME_LIMIT_NOTICE})
+        # 压缩已按供应原因给出收口提示，不能再覆盖成让用户发指令。
+        if not error_code.startswith("COMPACT_"):
+            response.update({"user_error": PROVIDER_RESUME_LIMIT_NOTICE, "error": PROVIDER_RESUME_LIMIT_NOTICE})
         return None
 
     plan = provider_retry_plan(failure)
@@ -2519,13 +2516,16 @@ def _provider_transient_turn_resume_marker(
         deadline_at = (plan.deadline_at if plan is not None and (plan.deadline_at or plan.logical_call_id)
                        else first_failed_at + budget if first_failed_at and budget else 0.0)
     not_before = plan.not_before_at if plan is not None else _provider_retry_not_before(failure)
-    if not not_before and not admission_deferred:
+    if (not not_before or error_code.startswith("COMPACT_")) and not admission_deferred:
         resume_delays = _provider_transient_resume_delays(agent)
         if resume_delays:
             delay_value = resume_delays[min(count, len(resume_delays) - 1)]
             if delay_value > 0:
                 candidate_not_before = now + delay_value
-                if not deadline_at or candidate_not_before < deadline_at:
+                if error_code.startswith("COMPACT_"):
+                    # 摘要限流最早重排时间同时受已有回合阶梯和服务商提示约束。
+                    not_before = max(not_before, candidate_not_before)
+                elif not deadline_at or candidate_not_before < deadline_at:
                     not_before = candidate_not_before
     if deadline_at and max(now, not_before) >= deadline_at:
         return None

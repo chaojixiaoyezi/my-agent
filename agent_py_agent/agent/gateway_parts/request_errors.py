@@ -168,10 +168,30 @@ class SystemCommandRoutingError(RuntimeError):
     error_code = "SYSTEM_COMMAND_ROUTING_ERROR"
 
 
-# LLM: 客户端错误仅按结构化 error_code 映射；未配置模型引导 /model（IM 里可用编号选择共享模型），不虚构默认模型或泄露异常原文。
-# COMPACT_REQUEST_NON_TEXT 先于通用 COMPACT_ 前缀匹配：它现在表示"无法摘要的非文本内容"（unknown 块，或 compact_media_policy=off 时的图片），
-# 文案要点明这一点并给出可行动的出路；已知图片在 auto/archived_refs 下会走归档引用，不再报这个码。
-# COMPACT_VISION_SUMMARY_FAILED 同样先于前缀匹配：随图摘要本次失败，同代次下一次压缩自动改走归档引用，文案说明不必换模型。
+def gateway_quota_message(error=None) -> str:
+    """只展示结构化重置提示，不透出供应商原文、接口信息或内部探测冷却时间。"""
+    from math import ceil
+
+    from ..backends.errors import is_provider_quota_exhausted_error
+    from ..backends.provider_availability import provider_reset_delay
+
+    seconds = 0
+    for _ in range(8):
+        if error is None:
+            break
+        if is_provider_quota_exhausted_error(error):
+            seconds = provider_reset_delay(error, time.time())
+            break
+        error = error.__cause__
+    if seconds:
+        estimate = f" {ceil(seconds / 60)} 分钟后" if seconds >= 60 else f" {ceil(seconds)} 秒后"
+        return f"模型服务的额度已用完，预计{estimate}恢复。本轮已停止，已有进度保留。"
+    return "模型服务的额度已用完，服务商还没说明何时恢复。本轮已停止，已有进度保留。"
+
+
+COMPACT_SUPPLY_ENDED = "模型服务一直没恢复，压缩未完成，本轮已停止。已有进度和会话记录保留。"
+
+
 # ACTIVE_TURN_OUTCOME_UNCERTAIN 与 RUN_RECOVERY_REQUIRED 都是执行结果未确认的人工恢复点：文案只指向 /recover，重试不会自行解除。
 # PROVIDER_REQUEST_SHAPE_INVALID 是出站协议合同在发送前查出的结构违规，请求没有发出；文案不说"服务拒绝"，只请用户反馈诊断。
 # PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED 是回合层自动重试到总时长上限的收口码：文案说明本轮已停止、
@@ -180,43 +200,34 @@ class SystemCommandRoutingError(RuntimeError):
 # 函数用途: 区分尚未配置、压缩、截断、持久化、媒体转交与请求结构错误，不公开内部细节或建议不安全重放。
 def gateway_client_error_message(error_code: object) -> str:
     code = str(error_code or "").strip().upper()
+    if code in {"PROVIDER_QUOTA_EXHAUSTED", "COMPACT_PROVIDER_QUOTA_EXHAUSTED"}:
+        return gateway_quota_message()
+    if code in {"COMPACT_PROVIDERUSAGELIMITERROR", "COMPACT_PROVIDERTRANSIENTERROR", "COMPACT_PROVIDERTIMEOUTERROR",
+                "COMPACT_PROVIDER_RATE_LIMITED", "COMPACT_PROVIDER_TIMEOUT", "COMPACT_PROVIDER_UNAVAILABLE",
+                "COMPACT_PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED", "COMPACT_TRANSIENT_ERROR",
+                "COMPACT_TRANSIENT_FAILURE"}:
+        return COMPACT_SUPPLY_ENDED
+    # tool_discovery._compact_send_error：首发已尝试、这次没有重发，不能误报成摘要失败。
+    if code in {
+        "COMPACT_RETRY_ATTEMPT_CONFLICT", "COMPACT_RETRY_IDENTITY_CHANGED",
+        "COMPACT_RETRY_AUTHORIZATION_CHANGED", "COMPACT_RETRY_SURFACE_CHANGED",
+        "COMPACT_RETRY_CHECKPOINT_CHANGED", "COMPACT_RETRY_EXPOSURE_CHANGED",
+        "COMPACT_RETRY_SCOPE_CHANGED", "COMPACT_RETRY_PAYLOAD_CHANGED",
+    }:
+        return "前一次已尝试向模型发送请求，结果还没确认。为避免重复操作，这次没有重发，已有记录保留。"
     if code == "COMPACT_REQUEST_NON_TEXT":
-        return (
-            "会话里有无法摘要的非文本内容（compact_media_policy 为 off 时图片也算），上下文无法压缩，已超出模型可用窗口，本轮没有继续执行；"
-            "原始历史和任务文件仍保留。可切换更大上下文的模型后继续原会话，或新开会话继续。"
-        )
+        return "会话里有图片等内容暂时无法压缩，已经超过模型一次能处理的长度。本轮已停止，原始历史和任务文件仍保留。"
     if code == "COMPACT_VISION_SUMMARY_FAILED":
-        return (
-            "本次随图摘要未完成（预算、供应商窗口、媒体拒绝或截断），原始历史和附件仍保留，本轮没有继续执行；"
-            "下一次压缩会自动把旧图降级为归档引用后重试，不需要换模型。"
-        )
+        return "这次没能整理好图片，本轮已停止，原始历史和附件仍保留。下次压缩时会自动改用旧图的归档引用。"
     if code == "COMPACT_OSERROR":
-        return (
-            "压缩恢复记录读取或校验失败，本轮没有继续执行；原始历史和任务文件仍保留。"
-            "请查看压缩诊断并修复读取问题，切换更大上下文的模型不能保证解决。"
-        )
-    if code == "COMPACT_RECOVERY_EXHAUSTED":
-        return (
-            "同一请求连续 8 次上下文恢复没有确认的新工具执行进展，仍无法安全继续，本轮已停止；"
-            "原历史、已提交检查点与工具记录保留，已有工具操作可能已产生副作用。"
-            "请先核对原请求和工具结果，再切换更大上下文的模型继续原任务；不要原样重发或重放已执行操作。"
-        )
-    if code == "COMPACT_SOURCE_EMPTY":
-        return (
-            "上下文恢复没有可压缩的新来源或可推进的检查点，本轮已停止；原记录保留，已有工具操作可能已产生副作用。"
-            "请先核对压缩诊断及原请求的工具结果，再调整模型容量继续原任务；不要原样重发或重放已执行操作。"
-        )
-    if code == "COMPACT_CANDIDATE_TOO_LARGE":
-        return (
-            "压缩候选的完整下一请求仍超过输入上限，候选未提交，本轮已停止；"
-            "原历史、已有检查点与工具记录保留，此前工具操作可能已产生副作用。"
-            "请查看候选容量、固定开销及保留历史诊断，调整模型容量后继续原任务；不要原样重发或重放已执行操作。"
-        )
+        return "暂时读不到完整的会话记录，本轮已停止，原始历史和任务文件仍保留。"
+    if code in {"COMPACT_RECOVERY_EXHAUSTED", "COMPACT_LOCAL_RECOVERY_EXHAUSTED", "COMPACT_SOURCE_EMPTY"}:
+        return "会话无法再缩短，本轮已停止。已有记录保留，之前的操作可能已生效，请不要重复提交。"
+    if code in {"COMPACT_CANDIDATE_TOO_LARGE", "COMPACT_PREFIX_TOO_LARGE", "COMPACT_BUDGET_EXCEEDED",
+                "COMPACT_MODEL_CONTEXT_WINDOW_EXCEEDED", "COMPACT_NO_PROGRESS"}:
+        return "会话内容仍然太长，压缩未完成，本轮已停止。原始历史和已完成的工作仍保留，后续可以分成较小的任务继续。"
     if code.startswith("COMPACT_"):
-        return (
-            "上下文压缩未完成，原始历史和任务文件仍保留，本轮没有继续执行。"
-            "请查看压缩诊断；切换更大上下文的模型后可继续原会话。"
-        )
+        return "会话压缩未完成，本轮已停止。原始历史和任务文件仍保留，之前的操作可能已生效。"
     messages = {
         "EXPIRED_TARGET_TURN": "目标回合已被停止，这条补充消息没有送入，也没有开始新回合；如仍需要，请重新发送。",
         "MODEL_NOT_CONFIGURED": (
@@ -277,7 +288,6 @@ def gateway_client_error_message(error_code: object) -> str:
         "TOOL_PROTOCOL_CAPABILITY_UNAVAILABLE": (
             "模型工具能力检查未通过，当前任务尚未开始。请检查模型是否支持原生工具调用，或用 /model 更换模型。"
         ),
-        "PROVIDER_QUOTA_EXHAUSTED": "模型服务当前没有可用额度（已完成历史工作保留），请补充额度或使用 /model 切换可用配置后重试。",
         "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED": (
             "模型接口持续不可用，已到本轮自动重试的总时长上限，本轮已停止（已完成步骤与历史保留）；"
             "可以稍后发送“继续”重试，或用 /model 改用其它模型。"
