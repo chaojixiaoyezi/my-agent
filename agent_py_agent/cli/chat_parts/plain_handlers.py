@@ -29,6 +29,7 @@ from .gateway_client import (
     gateway_request_activity_paths,
     network_gateway_observer,
     poll_gateway_chunks,
+    probe_gateway_input_status,
     submit_chat_request,
 )
 from .plain_state import _CHAT_RESPONSE_STYLE_INJECT
@@ -40,6 +41,19 @@ from .rendering import _cprint
 _CHAT_COLLAPSE_PREVIEW_LINE_COUNT = 12
 # 聊天长输出折叠保留预览 900 字符
 _CHAT_COLLAPSE_PREVIEW_CHARS = 900
+
+
+# LLM: plain 没有观察退出事件；受理核对的退避只按原间隔睡眠，不新增锁或同步对象，上限仍由核对自身时限约束。
+# 类用途: 给原受理核对提供“永不取消”的等待入口。
+class _PlainProbeWait:
+    @staticmethod
+    def wait(timeout: float) -> bool:
+        time.sleep(max(0.0, float(timeout)))
+        return False
+
+    @staticmethod
+    def is_set() -> bool:
+        return False
 
 
 # LLM: direct local_run 必须是 worker 事先发布的原句柄；Gateway 不携带本地运行权威。
@@ -70,22 +84,37 @@ def _plain_gateway_handle(
         _next_message_id(ctx),
         preview_chars=_CHAT_COLLAPSE_PREVIEW_CHARS,
     )
-    request_id, chunk_path, _response_path = submit_chat_request(
-        ctx.paths,
-        content=ChatRequestContent(
-            prompt=ctx.job.user,
-            inject=_turn_inject(ctx, include_history=False),
-            prompt_files=ctx.job.prompt_files,
-            save=not ctx.args.no_save,
-            show_prompt=ctx.job.show_prompt,
-            resume_context=resume_context_override(ctx.args),
-            chat_session_id=ctx.current_session_id,
-            original_prompt=getattr(ctx.job, "original_prompt", None),
-            client_message_id=str(getattr(ctx.job, "client_message_id", "") or getattr(ctx.job, "request_id", "")),
-        ),
-        agent=ctx.agent,
-        on_request_allocated=ctx.on_request_allocated,
-    )
+    from ...agent.gateway_parts.request_http_client import GatewayAskSubmissionUnconfirmed
+
+    try:
+        request_id, chunk_path, _response_path = submit_chat_request(
+            ctx.paths,
+            content=ChatRequestContent(
+                prompt=ctx.job.user,
+                inject=_turn_inject(ctx, include_history=False),
+                prompt_files=ctx.job.prompt_files,
+                save=not ctx.args.no_save,
+                show_prompt=ctx.job.show_prompt,
+                resume_context=resume_context_override(ctx.args),
+                chat_session_id=ctx.current_session_id,
+                original_prompt=getattr(ctx.job, "original_prompt", None),
+                client_message_id=str(getattr(ctx.job, "client_message_id", "") or getattr(ctx.job, "request_id", "")),
+            ),
+            agent=ctx.agent,
+            on_request_allocated=ctx.on_request_allocated,
+        )
+    except GatewayAskSubmissionUnconfirmed as error:
+        # 回执丢失不等于未受理：与TUI同一恢复，只按原编号核对受理再续接原请求观察，绝不重投；
+        # 有界核对仍未确认时原异常照旧交worker显示“状态未知”。
+        from ...agent.gateway_parts.paths import gateway_chunk_path
+
+        request_id = error.request_id
+        try:
+            probe_gateway_input_status(ctx.agent, request_id, stop_event=_PlainProbeWait)
+        except GatewayAskSubmissionUnconfirmed:
+            _print_unread_result_hint(request_id)
+            raise
+        chunk_path = gateway_chunk_path(ctx.paths, request_id)
     terminal_response_streamed_ref = [0]
     inactivity_timeout = _gateway_timeout_seconds(ctx)
     # 注入仅改变宿主观察入口，提交认证、终态路径及显示计数仍沿原合同。
@@ -107,6 +136,7 @@ def _plain_gateway_handle(
         )
     )
     if not response and request_id:
+        _print_unread_result_hint(request_id)
         raise TimeoutError(f"gateway 请求等待超时: request_id={request_id}")
     response = project_gateway_result_for_delivery(response)
     if is_silent_user_stop(response):
@@ -193,6 +223,12 @@ def _plain_local_handle(ctx: PlainJobContext) -> tuple[str, bool]:
             _cprint(f"[提示] {notice}")
     _print_local_timing(result)
     return agent_response_text, stream_started_ref[0]
+
+
+# 函数用途: 本终端读不到结果时不静默，给出原请求编号和只读查看办法，避免用户重发。
+def _print_unread_result_hint(request_id: str) -> None:
+    print(f"本终端没能显示请求 {request_id} 的结果。结果可能已经生成，可运行 "
+          f"my-agent gateway result {request_id} 查看，不要重发。", flush=True)
 
 
 def _next_message_id(ctx: PlainJobContext) -> int:
