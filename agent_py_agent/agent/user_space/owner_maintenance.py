@@ -13,7 +13,7 @@ import sqlite3
 import time
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -312,12 +312,30 @@ def _storage_fence_lagging(marker: dict) -> bool:
     return storage_generation == generation and storage_epoch < epoch
 
 
+# 只复用最近已核实的历史索引完整性；冻结窗口不随命中顺延。
+_HISTORY_COVERAGE_RECHECK_SECONDS = 300.0
+
+
+# LLM: 仅作单进程维护提示，不授权调度、删除或派发；身份或四件套变化时重新读原历史与投影。
+# 函数用途: 在完整性检查两侧取同一代指纹。异常只撤销复用机会，不取代原检查的报错与续点。
+def _history_coverage_key(index, home):
+    try:
+        stamp = index.maintenance_stamp()
+    except (OSError, ValueError):
+        return None
+    if stamp is None:
+        return None
+    return (home.owner_provider, home.owner_kind, home.owner_id, index.source, stamp)
+
+
 @dataclass(frozen=True)
 class SchedulerHistoryMaintenance:
     checkpoint: SchedulerHistoryCheckpoint
     progressed: bool
     logged_at: float | None
     error: str = ""
+    coverage_key: tuple | None = field(default=None, repr=False, compare=False)
+    verified_at: float = field(default=0.0, repr=False, compare=False)
 
     @property
     def status(self) -> dict[str, bool | int]:
@@ -337,17 +355,30 @@ def advance_scheduler_history_slice(
     from ..scheduler.repository import _SchedulerRecordParsing
     from .managed_owner_generation import require_managed_owner_generation
 
-    require_managed_owner_generation("request_admission")
+    managed = require_managed_owner_generation("request_admission")
     parser = _SchedulerRecordParsing()
     parser.owner = {"provider": home.owner_provider or "local", "kind": home.owner_kind or "main",
                     "id": home.owner_id or "local/main"}
     index = SchedulerHistoryIndex(home.owner_scheduler_history_jsonl, parser.owner, parser._parse_run, read_only=True)
-    deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+    # 完整时原路径只读取账本锚点与 SQLite 续点。保留到期判断、资产刷新和留存维护的独立入口。
+    started = time.monotonic()
+    deadline = started + STORAGE_LANE_SLICE_MS / 1000
+    verified_at = started if now is None else now
+    key = _history_coverage_key(index, home) if managed is None else None
+    if (key is not None and time.monotonic() < deadline and previous is not None and previous.checkpoint.complete
+            and not previous.checkpoint.stale and not previous.error and previous.coverage_key == key
+            and 0 <= verified_at - previous.verified_at < _HISTORY_COVERAGE_RECHECK_SECONDS):
+        return replace(previous, progressed=False) if previous.progressed else previous
     checkpoint = previous.checkpoint if previous else SchedulerHistoryCheckpoint(False, 0, 0, 0)
     progressed, error = False, ""
     try:
         before = checkpoint = index.checkpoint(deadline=deadline)
-        if before.needs_catch_up(STORAGE_LANE_SLICE_BYTES):
+        if (not before.complete or before.stale or key is None or time.monotonic() >= deadline
+                or key != _history_coverage_key(index, home) or time.monotonic() >= deadline):
+            key = None
+        # 首次追加也能留下完整但尚未清退旧代的投影。删除最后一个作业后，不能只等调度拍再处理。
+        # 沿用同一片预算、锁与事务核实，不从结果签回执，也不把清退本身当作续片进展。
+        if before.needs_catch_up(STORAGE_LANE_SLICE_BYTES) or (before.complete and before.stale):
             result = index.maintain(
                 max_bytes=STORAGE_LANE_SLICE_BYTES, deadline=deadline, io_deadline=deadline, checkpoint=before,
             )
@@ -360,6 +391,7 @@ def advance_scheduler_history_slice(
                       or previous is not None and (checkpoint.generation, checkpoint.cursor) >
                       (previous.checkpoint.generation, previous.checkpoint.cursor))
     except (OSError, ValueError, sqlite3.Error) as exc:
+        key = None
         error = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
         # 争用或读取失败不发表完整覆盖；保留最后已观察的续点供诊断。
         checkpoint = SchedulerHistoryCheckpoint(
@@ -379,7 +411,7 @@ def advance_scheduler_history_slice(
             checkpoint.rebuilt_at, parser.owner["id"], error,
         )
         logged_at = current
-    return SchedulerHistoryMaintenance(checkpoint, progressed, logged_at, error)
+    return SchedulerHistoryMaintenance(checkpoint, progressed, logged_at, error, key, verified_at)
 
 
 @contextmanager
