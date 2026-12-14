@@ -24,6 +24,7 @@ from ...agent.gateway_parts.response_renderer import (
     GatewayResponsePollState,
     StreamEventDisposition,
     project_gateway_stream_chunk,
+    read_gateway_terminal_envelope_report,
     read_gateway_terminal_response_file_when_ready,
 )
 from ...agent.settings.defaults import config_value_or_default
@@ -237,6 +238,7 @@ def poll_gateway_chunks(request: GatewayChunkPollRequest) -> dict:
     }
     poll_interval = _BASE_POLL_INTERVAL_SECONDS
     wait = request.wait_for_cancel or time.sleep
+    started = time.monotonic()
     while True:
         if request.is_wait_cancelled is not None and request.is_wait_cancelled():
             raise InterruptedError("Gateway 请求观察已退出")
@@ -267,6 +269,9 @@ def poll_gateway_chunks(request: GatewayChunkPollRequest) -> dict:
             request_id=request.terminal_path.stem,
             context="gateway.chat.terminal.read",
         )
+        now = time.monotonic()
+        if not response and now > deadline and request.on_wait_timeout is None:
+            response = _terminal_response_before_giving_up(request, waited_seconds=now - started)
         if response:
             while True:
                 if request.is_wait_cancelled is not None and request.is_wait_cancelled():
@@ -285,7 +290,6 @@ def poll_gateway_chunks(request: GatewayChunkPollRequest) -> dict:
                 if chunk_offset <= previous_offset or time.monotonic() >= deadline:
                     break
             break
-        now = time.monotonic()
         chunk_active = chunk_offset != previous_offset
         if now > deadline:
             if request.on_wait_timeout is None:
@@ -300,6 +304,34 @@ def poll_gateway_chunks(request: GatewayChunkPollRequest) -> dict:
     if request.chunk_offset_ref is not None:
         request.chunk_offset_ref[0] = chunk_offset
     return response
+
+
+# LLM: 只在放弃等待的一刻调用一次：沿网关同一规范读口（含封存段）终核，只认已确认持久的终态；
+#   诊断行只含请求ID、读取类别和等待秒数，不含正文。
+# 函数用途: 避免最后一拍发表或刚封存的终态被报成“状态未知”，并为下次漏显留下可解释的记录。
+def _terminal_response_before_giving_up(request: GatewayChunkPollRequest, *, waited_seconds: float) -> dict:
+    request_id = request.terminal_path.stem
+    report = read_gateway_terminal_envelope_report(
+        request.terminal_path,
+        request_id=request_id,
+        context="gateway.chat.terminal.final_read",
+        include_sealed=True,
+    )
+    terminal = report.payload.get("terminal_response")
+    if report.load_error is not None:
+        outcome = "load_error:" + str(report.load_error.get("error_type") or report.load_error.get("category") or "")
+    elif report.durability_pending:
+        outcome = "durability_pending"
+    elif isinstance(terminal, dict) and terminal:
+        outcome = "recovered"
+    else:
+        outcome = "missing"
+    print(
+        f"gateway chat terminal wait_end request_id={request_id} final_read={outcome} "
+        f"waited_s={waited_seconds:.1f}",
+        file=sys.stderr,
+    )
+    return dict(terminal) if outcome == "recovered" else {}
 
 
 # LLM: deadline 属于当前进程单调时钟；只按请求租约/chunk 文件活动续租，
