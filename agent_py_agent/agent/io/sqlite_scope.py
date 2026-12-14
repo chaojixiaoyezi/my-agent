@@ -838,7 +838,7 @@ def scoped_budgeted_connection(path: Path, kind: str, connect, *, prepare, share
             yield conn
         return
     key = _BudgetedKey(scope.pid, scope.thread_id, path, ("budgeted", kind))
-    with _scope_connection(scope, key, lambda: connect(factory=TrackedSQLiteConnection)) as conn:
+    with _scope_connection(scope, key, connect) as conn:
         prepare(conn)
         yield conn
 

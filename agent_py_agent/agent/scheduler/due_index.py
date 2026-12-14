@@ -25,7 +25,11 @@ from typing import Any
 
 from ..common.json_io import check_io_deadline
 from ..common.nofollow_fs import open_directory_beneath
-from ..io.sqlite_scope import scoped_budgeted_connection
+from ..io.sqlite_scope import (
+    current_sqlite_owner,
+    scoped_budgeted_connection,
+    sqlite_connection_factory,
+)
 from ..owner_activity_index import next_hint_revision
 from ..storage_backend import ensure_sqlite_wal
 from .source_owner_index import (
@@ -49,6 +53,16 @@ _GATEWAY_PICKUP_WINDOWS = {}
 _LOGGER = logging.getLogger(__name__)
 # 只在开连接的同步调用中绑定读租期，连接及游标都不放进跨请求状态。
 _DUE_READ_SCOPE = ContextVar("scheduler_due_read_scope", default=None)
+
+
+def _open_options(deadline):
+    # 物理工厂是车道内部选择，保留原连接入口和逐次 deadline 观察点。
+    from ..io.sqlite_pool import capacity_class
+
+    options = {} if deadline is None else {"before_connect": lambda: check_io_deadline(deadline)}
+    if current_sqlite_owner() is not None and capacity_class() == "ordinary":
+        options["factory"] = sqlite_connection_factory()
+    return options
 
 
 def _reset_timeout(db, timeout, deadline):
@@ -576,7 +590,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                                         prepare=lambda db: _reset_timeout(db, 10.0, deadline), shared_index=True) as db:
             yield db
 
-    def _connect(self, *, deadline=None, factory=sqlite3.Connection) -> sqlite3.Connection:
+    def _connect(self, *, deadline=None) -> sqlite3.Connection:
         scope = _DUE_READ_SCOPE.get()
         if scope is not None and scope[0] is self:
             from ..io.readonly_sqlite import readonly_sqlite_connection
@@ -586,12 +600,11 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
             ))
         from ..io.sqlite_pool import open_budgeted_sqlite
         timeout = 10.0 if deadline is None else max(0.0, min(10.0, deadline - time.monotonic()))
-        options = {} if deadline is None else {"before_connect": lambda: check_io_deadline(deadline)}
-        conn = open_budgeted_sqlite(self.path, timeout=timeout, isolation_level=None, factory=factory, **options)
+        options = _open_options(deadline)
+        conn = open_budgeted_sqlite(self.path, timeout=timeout, isolation_level=None, **options)
         try:
             conn.row_factory = sqlite3.Row
-            if factory is sqlite3.Connection:
-                _reset_timeout(conn, timeout, deadline)
+            _reset_timeout(conn, timeout, deadline)
             return conn
         except BaseException:
             conn.close()
@@ -826,7 +839,6 @@ class SchedulerClaimClock:
 
     def connect(
         self, *, write: bool = False, timeout: float = 5.0, deadline: float | None = None,
-        factory=sqlite3.Connection,
     ) -> sqlite3.Connection:
         from ..io.sqlite_pool import open_budgeted_sqlite
         exists = self.exists()
@@ -835,10 +847,10 @@ class SchedulerClaimClock:
             os.close(fd)
         uri = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
         check_io_deadline(deadline)
-        options = {} if deadline is None else {"before_connect": lambda: check_io_deadline(deadline)}
+        options = _open_options(deadline)
         if deadline is not None:
             timeout = max(0.0, min(timeout, deadline - time.monotonic()))
-        return open_budgeted_sqlite(self.path, uri, uri=True, isolation_level=None, timeout=timeout, factory=factory, **options)
+        return open_budgeted_sqlite(self.path, uri, uri=True, isolation_level=None, timeout=timeout, **options)
 
     @contextmanager
     def _connection(self, *, write=False, timeout=5.0, deadline=None):
