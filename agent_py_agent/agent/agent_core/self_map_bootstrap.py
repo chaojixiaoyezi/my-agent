@@ -95,7 +95,7 @@ def _script_delivery_handler(agent, params):
 # LLM: 只读取一次可信边界，公开scope与执行器共用归一化正根；绝对保护、普通拒写及私密来源独立透传，不从脚本推导授权。
 #   有效owner墙取自同一快照，无RunParams或快照缺墙时由唯一权威按宿主agent状态补齐，不读HOME、业务输入或模型参数。
 # 函数用途: 冻结本次脚本的正负路径、owner墙、来源擦洗、投递端口及Owner归档配额。
-def _script_runtime_options(agent):
+def _script_runtime_options(agent, *, boundary=None):
     from pathlib import Path
 
     from ..path_access_policy import (
@@ -109,7 +109,8 @@ def _script_runtime_options(agent):
     from .tool_runtime_ledger import _attach_owner_network_scope, write_boundary_with_runtime_ledger
 
     params = getattr(agent, '_current_run_params', None)
-    boundary = write_boundary_with_runtime_ledger(agent, params) if params is not None else {}
+    if boundary is None:
+        boundary = write_boundary_with_runtime_ledger(agent, params) if params is not None else {}
     boundary = boundary or {}
     if params is None:
         # 无 RunParams 的原生/定时入口同样复核 owner 网络总开关与出站策略（与工具入口同一判定），不沿空边界开网。
@@ -150,6 +151,31 @@ def _script_runtime_options(agent):
         'network_enabled': boundary.get('network_access_mode') != 'disabled',
         # Layer 3：与命令沙箱同一份宿主下发的 owner 出站记录（含子代理封顶）。
         'network_egress': boundary.get('network_egress')}
+
+
+def bind_scheduled_script_runtime(agent, tool, params, boundary, snapshot):
+    """只绑定本次宿主工具副本，复用派发时的工作区和正负根；启动前仍按当前权限和原上界复核出站。"""
+    from .tool_runtime_ledger import _attach_owner_network_scope
+
+    if not (isinstance(tool, ScriptsTool) and tool.agent is agent and tool.store is None and tool.runner is None
+            and getattr(tool.workspace_root_provider, "func", None) is _active_agent_workspace_root
+            and getattr(tool.runner_options_provider, "func", None) is _script_runtime_options):
+        return  # 独立注入的工具沿自身工作区和运行器约定，不以外层的边界替换。
+    owner_home = tool.owner_home
+    if params is not agent._current_run_params or owner_home != agent.home_paths.owner_home_dir:
+        raise ValueError("固定脚本的本轮权限范围无法确认，未执行。请核对当前用户和运行。")
+    tool.workspace_root = boundary.get("execution_cwd") or agent.effective_workspace_root
+    tool.workspace_root_provider = None
+    tool.store = tool._store()
+
+    def options():
+        if agent._current_run_params is not params or owner_home != agent.home_paths.owner_home_dir:
+            raise ValueError("固定脚本执行身份已变化，未启动。请核对本轮记录。")
+        current = dict(boundary)
+        _attach_owner_network_scope(current, agent, snapshot, cap_existing=True)
+        return _script_runtime_options(agent, boundary=current)
+
+    tool.runner_options_provider = options
 
 
 # LLM: 仅投递至当前Owner已绑定且支持proactive的同一渠道；无通道返回no_channel，发送异常或失败返回unavailable。

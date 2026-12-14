@@ -153,7 +153,7 @@ def close_scheduled_successor_links(store, *, run_id, thread_id, status, now=Non
 
 # LLM: 原claim/车道不变；已冻结需处理义务只通知、不重业务，预检与NO沿同一工具执行器，首次拒绝转原零工具表达。
 # 函数用途: 在同一领取范围执行一次工作，失败通知重投不会再次认证或执行写操作。
-def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: float):
+def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: float, on_quiet_close=None):
     # LLM: 原wake义务优先，只有新工作写started；通知的原TaskLink保持active到确认或明确结束，不另建任务。
     # 函数用途: 分离一次实际工作与其失败通知，重启后不重新执行失败业务。
     def run_work(kwargs):
@@ -226,8 +226,13 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
         check_background_admission()
         if claim.run.get('execution_target') is not None:
             try:
-                with scheduled_direct_model_scope(agent, service, claim, request):
-                    return execute_scheduled_target(agent, service, claim, signal, kwargs, notify=dependencies.run_once)
+                # 固定脚本不选模、不创建提示；只有失败修复或必要通知才进入原模型入口。
+                def notify(work):
+                    with scheduled_direct_model_scope(agent, service, claim, request):
+                        return dependencies.run_once(work)
+
+                return execute_scheduled_target(agent, service, claim, signal, kwargs, notify=notify,
+                                                on_quiet_close=on_quiet_close)
             except BaseException:
                 _release_interrupted_target(agent, claim)
                 raise
@@ -343,18 +348,39 @@ def _release_interrupted_target(agent, claim) -> None:
 def _execute_target_tool(agent, params, target, *, on_target_start=None):
     from ..agent_core._tool_loop_service import _record_tool_call
     from ..agent_core.host_turn_scope import host_turn_scope
-    from ..agent_core.tool_call_runtime import ToolCallRuntimeRequest, execute_traced_tool_call
+    from ..agent_core.tool_call_runtime import (
+        ScheduledScriptDispatch,
+        ToolCallRuntimeRequest,
+        execute_traced_tool_call,
+    )
     from ..agent_core.tool_loop.round_execution import ToolCallExecuteParams, ToolCallRecordParams
     from ..agent_core.tool_only_execution import _tool_only_params
     from ..common.cancellation import CancellationToken
     from ..concurrency.interrupt import is_interrupted, register_interrupt_callback
+    from ..settings.model_scope import model_dependencies_scope, prepare_host_tool_dependencies
+    from ..settings.owner_permission_config import ApprovalModeError
     from ..tooling.runtime_contracts import ToolCall
     from ..workflows.datasource_runtime import bind_asset_im_notifier
-    from .execution_policy import ExecutionTargetError, resolve_execution_target
+    from .execution_policy import (
+        ExecutionTargetError,
+        normalize_execution_target,
+        resolve_script_definition,
+    )
 
     name = 'scripts'
+    target = normalize_execution_target(target, require_reference=False)
+    if target is None:
+        raise ExecutionTargetError('未提供定时脚本目标，本轮未执行。请核对监控配置。',
+                                   error_code='SCHEDULER_EXECUTION_TARGET_UNAVAILABLE')
+    try:
+        dependencies = prepare_host_tool_dependencies(agent, name, 'run')
+    except ApprovalModeError as exc:
+        raise ExecutionTargetError(str(exc), error_code='SCHEDULER_EXECUTION_TARGET_UNAVAILABLE',
+                                   reason='owner_tool_policy') from exc
     cancellation = CancellationToken(_external_check=is_interrupted)
-    with host_turn_scope(agent, params.root_user_prompt, params, reason='host_tool_work', tool_rounds=1) as turn:
+    with (model_dependencies_scope(agent, dependencies),
+          host_turn_scope(agent, params.root_user_prompt, params, reason='host_tool_work',
+                          tool_rounds=1, conversation=False) as turn):
         bound = turn.params
         with register_interrupt_callback(cancellation.cancel), ExitStack() as scope:
             if is_interrupted():
@@ -363,11 +389,10 @@ def _execute_target_tool(agent, params, target, *, on_target_start=None):
             runtime = snapshot.runtime(name)
             if runtime is None:
                 raise ExecutionTargetError('定时执行目标工具当前不可用', error_code='SCHEDULER_EXECUTION_TARGET_UNAVAILABLE')
-            target, definition = resolve_execution_target(agent, target, runtime=runtime)
+            if getattr(runtime.handler, 'owner_home', None) != agent.home_paths.owner_home_dir:
+                raise ExecutionTargetError('执行目标 owner 不一致', error_code='SCHEDULER_EXECUTION_TARGET_UNAVAILABLE')
+            original_snapshot = snapshot
             tool = copy(runtime.handler)
-            if target['kind'] == 'script':
-                tool.scheduled_script = (target['asset_id'], definition.get('source_scope', 'owner'),
-                                         target['execution_definition_ref']['definition_sha256'])
             # 只有 scheduler 冻结的结果出口可通知，不能按当前会话另发一条。
             tool.im_notifier = None
             scope.enter_context(bind_asset_im_notifier(tool.owner_home, lambda _notice: 'suppressed'))
@@ -379,17 +404,24 @@ def _execute_target_tool(agent, params, target, *, on_target_start=None):
             call = ToolCall(call_id=f'host-tool-{params.request_id}', tool_name=name, arguments=arguments,
                 source_protocol='text', schema_hash=runtime.model_spec.schema_hash,
                 run_id=bound.run_id, turn_id=bound.request_id, attempt_id=bound.attempt_id)
-            if on_target_start is not None:
+
+            def prepare_target():
                 from ..assets.script_effects import script_effects
                 from ..tooling.executor import _operation_identity
-                effects = script_effects(definition) if target['kind'] == 'script' else 'undeclared'
-                on_target_start(target, effects, _operation_identity(call, runtime))
+
+                current, definition = resolve_script_definition(agent, target, tool)
+                tool.scheduled_script = (current['asset_id'], definition.get('source_scope', 'owner'),
+                                         current['execution_definition_ref']['definition_sha256'])
+                if on_target_start is not None:
+                    on_target_start(current, script_effects(definition), _operation_identity(call, runtime))
+
             loop = _tool_only_params(bound, snapshot, cancellation, name)
             outputs = []
             execution = execute_traced_tool_call(ToolCallRuntimeRequest(agent,
-                ToolCallExecuteParams(loop, 1, 1, call, actor='host'), call, outputs.append))
+                ToolCallExecuteParams(loop, 1, 1, call, actor='host'), call, outputs.append),
+                scheduled_script=ScheduledScriptDispatch(tool, bound, original_snapshot, prepare_target))
             _record_tool_call(agent, ToolCallRecordParams(loop, 1, 1, execution.call, execution.result,
-                execution_states=execution.states, actor='host'))
+                execution_states=execution.states, actor='host'), live_prompt=False)
             if is_interrupted():
                 raise InterruptedError('定时资产执行已中断')
             # 已确认失败的脚本要在同一任务上交给修复轮；业务结果另存 target_outcome。
@@ -731,7 +763,7 @@ def _close_skipped_target_claim(service, claim, signal, *, response, error_code,
 
 # LLM: 业务仅执行一次，原claim停止传入worker且返回后重查；仅在真实 worker 退出后清理终态工具资源，异常不掩盖原中断。
 # 函数用途: 执行固定目标并沿原TaskLink、终态和冻结通知收口，保留相同运输身份且不重跑业务。
-def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=None):
+def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=None, on_quiet_close=None):
     import threading
 
     from ..agent_core.model.call_runtime import model_call_ledger
@@ -754,11 +786,18 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
             service.repository.record_rule_result(claim.run_id, claim.claim_id, claim.run.get('structured_result'),
                                                   target_outcome=prior)
             return _repair_or_finish_target(agent, service, claim, signal, kwargs, prior,
-                claim.run.get('structured_result'), claim.run.get('model_call_count', 0), notify)
+                claim.run.get('structured_result'), claim.run.get('model_call_count', 0), notify,
+                on_quiet_close=on_quiet_close)
         return _finish_target_execution(agent, service, claim, signal, kwargs, prior['response'],
             ok=prior['status'] == 'succeeded', code=prior['error_code'], count=claim.run.get('model_call_count', 0),
-            error_message=prior.get('error_message', ''))
+            error_message=prior.get('error_message', ''), on_quiet_close=on_quiet_close)
+    from ..settings.thread_model_selection import _require_owner
+
     thread = service.conversation_store.threads.require(claim.run['thread_id'])
+    _require_owner(agent, thread)
+    origin_id = claim.run.get('origin_thread_id') or thread.thread_id
+    if origin_id != thread.thread_id:
+        _require_owner(agent, service.conversation_store.threads.require(origin_id))
     params = RunParams(request_id=claim.run_id, run_id=claim.run_id, task_id=claim.run_id,
         source='scheduler_tool', root_user_prompt=claim.run['name'],
         conversation_task_binding_callback=_BackgroundRunControl(
@@ -766,6 +805,13 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
         task_attributes=_background_task_attributes(thread.thread_id, _run_request(kwargs), agent, thread=thread),
         write_boundary={'task_id': claim.run_id})
     script_receipt = None
+    script_facts = {}
+
+    def record_start(current, effects, operation):
+        service.repository.record_target_start(claim.run_id, claim.claim_id, current, effects, operation)
+        # 原 worker 返回后读取同一次开工事实；脚本执行中的新编辑不属于这次结果。
+        script_facts.update(script_id=current['asset_id'], script_effects=effects)
+
     try:
         from .execution_policy import scheduled_business_context
 
@@ -778,9 +824,9 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
         with register_interrupt_callback(early.set):
             future = service.monitor_pool.submit(agent.home_paths.owner_home_dir, claim.run['job_id'], claim.run_id,
                 partial(_run_with_claim_interrupts, _claim_interrupt_names(kwargs), early,
-                    partial(_execute_target_tool, agent, params, claim.run['execution_target'],
-                            on_target_start=partial(service.repository.record_target_start, claim.run_id, claim.claim_id))),
-                run_params=params, bind_run_params=partial(current_prompt_scope, agent, params.root_user_prompt))
+                    partial(_execute_target_tool, agent, params, claim.run['execution_target'], on_target_start=record_start)),
+                run_params=params, bind_run_params=partial(current_prompt_scope, agent, params.root_user_prompt,
+                                                          conversation=False))
             result = future.result()
         if is_interrupted():
             raise InterruptedError('定时资产执行已中断')
@@ -802,6 +848,8 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
         if reason in ('target_missing', 'workflow_retired'):
             detail.update(error_message=str(exc), effect_outcome='not_started',
                           next_action='choose_monitor_target_or_pause')
+        elif reason == 'owner_tool_policy':
+            detail.update(error_message=str(exc), effect_outcome='not_started', started=False)
         ok, output = False, json.dumps(detail, ensure_ascii=False)
     else:
         ok, code = execution.result.ok, execution.result.error_code or ''
@@ -822,11 +870,9 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
     usage = model_call_ledger(agent).cumulative_summary(run_id=claim.run_id)
     count = int(usage['physical_model_attempt_count']) if usage is not None else 0
     # 只有成功且没有模型消耗时才把零计数折进结果提交；失败/非零仍先落账。
-    # 读脚本补充事实前照旧核领取，结果写入时再在原事务内核一次。
+    # 已不再重读脚本，原 record_rule_result 事务内仍会核验准确领取。
     merge_zero = ok and count == 0
-    if merge_zero:
-        service.repository.check_run_claim(claim.run_id, claim.claim_id)
-    else:
+    if not merge_zero:
         service.repository.record_target_usage(claim.run_id, claim.claim_id, count)
     try:
         parsed = json.loads(output)
@@ -851,20 +897,24 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
         for extra_key in ('effect_outcome', 'next_action'):
             if extra_key in parsed:
                 outcome[extra_key] = parsed[extra_key]
-    elif (script_facts := _round_script_facts(agent, claim.run)):
+    elif script_facts:
         outcome['script'] = script_facts
     receipt = script_receipt if isinstance(script_receipt, dict) else parsed
-    if not ok and claim.run['execution_target']['kind'] == 'script' and isinstance(receipt, dict):
+    target = claim.run.get('execution_target')
+    script_target = isinstance(target, dict) and target.get('kind') == 'script'
+    if not ok and script_target and isinstance(receipt, dict):
         if type(receipt.get('started')) is bool:
             outcome['started'] = receipt['started']
         if type(receipt.get('exit_code')) is int:
             outcome['exit_code'] = receipt['exit_code']
     service.repository.record_rule_result(claim.run_id, claim.claim_id, parsed, target_outcome=outcome,
                                           model_call_count=0 if merge_zero else None)
-    return _repair_or_finish_target(agent, service, claim, signal, kwargs, outcome, receipt, count, notify)
+    return _repair_or_finish_target(agent, service, claim, signal, kwargs, outcome, receipt, count, notify,
+                                    on_quiet_close=on_quiet_close)
 
 
-def _repair_or_finish_target(agent, service, claim, signal, kwargs, outcome, receipt, count, notify):
+def _repair_or_finish_target(agent, service, claim, signal, kwargs, outcome, receipt, count, notify, *,
+                             on_quiet_close=None):
     from ..agent_core.model.call_runtime import model_call_ledger
 
     ok = outcome['status'] == 'succeeded'
@@ -893,7 +943,8 @@ def _repair_or_finish_target(agent, service, claim, signal, kwargs, outcome, rec
                     service.repository.record_target_usage(claim.run_id, claim.claim_id, int(usage['physical_model_attempt_count']))
                 return report
     return _finish_target_execution(agent, service, claim, signal, kwargs, outcome['response'],
-        ok=ok, code=outcome['error_code'], count=count, error_message=outcome['error_message'])
+        ok=ok, code=outcome['error_code'], count=count, error_message=outcome['error_message'],
+        on_quiet_close=on_quiet_close)
 
 
 def tool_failure_detail(receipt) -> tuple[str, str]:
@@ -922,26 +973,8 @@ def tool_failure_detail(receipt) -> tuple[str, str]:
     return message, ''
 
 
-# LLM: 脚本目标的未确认回执是宿主账本包装，脚本编号与副作用声明只在预览文字里；按目标编号读脚本库的正式记录，
-#   读不到就不记，不从回执正文猜（与工作流目标读运行账本同一做法）。
-# 函数用途: 取本轮脚本目标的提醒事实（脚本编号、副作用声明），非脚本目标返回空。
-def _round_script_facts(agent, run) -> dict:
-    from ..assets.script_effects import script_effects
-    from ..assets.script_store import ScriptStore
-
-    target = run.get('execution_target') if isinstance(run.get('execution_target'), dict) else {}
-    if target.get('kind') != 'script' or not target.get('asset_id'):
-        return {}
-    try:
-        record = ScriptStore(agent.home_paths.owner_home_dir).get_script(str(target['asset_id']))
-    except (OSError, ValueError, KeyError, TypeError):
-        return {}
-    if not isinstance(record, dict):
-        return {}
-    return {'script_id': str(target['asset_id']), 'script_effects': script_effects(record)}
-
-
-def _finish_target_execution(agent, service, claim, signal, kwargs, output, *, ok, code, count, error_message=''):
+def _finish_target_execution(agent, service, claim, signal, kwargs, output, *, ok, code, count, error_message='',
+                             on_quiet_close=None):
     from ..conversation.task_run_closeout import settle_terminal_task_run
     now = time.time()
     service.conversation_store.tasks.update_status({'task_id': claim.run_id, 'status': 'completed' if ok else 'abandoned',
@@ -969,16 +1002,22 @@ def _finish_target_execution(agent, service, claim, signal, kwargs, output, *, o
     terminal_status = scheduler_terminal_status_for_task(current_status) or ('done' if ok else 'failed')
     if terminal_status == 'cancelled':
         code, error_message = 'SCHEDULED_TASK_CANCELLED', 'scheduled task cancelled before delivery'
-    service.finish(claim, status=terminal_status, response=output,
+    terminal = service.finish(claim, status=terminal_status, response=output,
         delivery_status='pending' if frozen else (commit.delivery_status if commit is not None else 'suppressed'),
         delivery_reason=(f'result_pending_delivery:{commit.delivery_status or "unknown"}' if frozen
                          else 'execution_target_result'), error_code=code,
         error_message=error_message, model_call_count=count, now=now)
-    if not frozen:
+    if terminal is not None and not frozen:
         service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
     settle_terminal_task_run(getattr(getattr(agent, 'subagents', None), 'runtime_db', None), service.conversation_store, task_id=claim.run_id)
     from ..conversation.background_delivery import flush_attention
     flush_attention(agent, str(claim.run.get('job_id') or ''))
+    if (on_quiet_close is not None and not frozen and terminal is not None
+            and terminal.get('status') == 'done' and terminal.get('run_id') == claim.run_id
+            and terminal.get('claim_epoch') == claim.run.get('claim_epoch')
+            and terminal.get('wake_signal_id') == signal.wake_signal_id
+            and terminal.get('delivery_status') in {'local_only', 'suppressed'}):
+        on_quiet_close(terminal['run_id'])
 
 
 def scheduled_target_outcome(agent, request):

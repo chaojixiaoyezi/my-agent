@@ -51,7 +51,7 @@ class HostTurn:
 # LLM: 原core先绑定，prompt scope覆盖全部副作用；四actual不写普通终态，正常失败/取消沿原精确attempt结算。
 # 函数用途: 共用宿主工作轮的进入和退出，避免表达内部提前结束投递仍要使用的身份。
 @contextmanager
-def host_turn_scope(agent, prompt, params, *, reason, tool_rounds):
+def host_turn_scope(agent, prompt, params, *, reason, tool_rounds, conversation=True):
     from .runtime_mixin import (
         RunCloseoutFacts,
         _bind_main_agent_turn_params,
@@ -63,7 +63,7 @@ def host_turn_scope(agent, prompt, params, *, reason, tool_rounds):
     turn = HostTurn(agent, bound, reason, tool_rounds)
     unsettled = False
     try:
-        with current_prompt_scope(agent, prompt, bound):
+        with current_prompt_scope(agent, prompt, bound, conversation=conversation):
             turn.active = True
             turn._token = _CURRENT_HOST_TURN.set(turn)
             try:

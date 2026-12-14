@@ -32,6 +32,7 @@ from ..backends.errors import (
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.interrupt import is_interrupted as is_interrupted
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_MS
+from ..io.sqlite_scope import sqlite_owner_lane
 from ..runtime_errors import compact_error_message, fallback_error_code
 from ..scheduler.monitor_attention import ATTENTION_DELIVERY_WAKE_FIELD, request_attention_flush
 from ..settings.config import DEFAULT_EXECUTION_PERSISTENCE
@@ -4882,7 +4883,8 @@ class _BackgroundSchedulerThreadLaneMixin:
         token = _EXPLICIT_BACKGROUND_CLOCK.set(now is not None)
         try:
             # 仅复用短借用；领取事务仍独立，模型/工具长等待沿用既有闲置连接释放点。
-            with parked_runtime_connection_reuse("conversation.tick_thread"):
+            repo = getattr(getattr(self, "scheduler_service", None), "repository", None)
+            with parked_runtime_connection_reuse("conversation.tick_thread"), sqlite_owner_lane(getattr(repo, "root", None)):
                 return self._consume_ready_sources(now=current, target_thread_id=normalized)
         finally:
             _EXPLICIT_BACKGROUND_CLOCK.reset(token)
@@ -5480,15 +5482,17 @@ class _BackgroundSchedulerTickMixin:
     def advance_scheduler_runs(self, *, deadline: float, stopping=lambda: False) -> list[str]:
         service = self.scheduler_service
         wake_ids: list[str] = []
-        for _ in range(SCHEDULER_LANE_SLICE_COUNT if service is not None else 0):
-            if stopping():
-                break
-            wake_ids.extend(self._scheduler_tick_slice(now=time.time(), deadline=deadline, direct_history=True))
-            wait = getattr(self, "_scheduler_storage_wait", None)
-            # 存储等待退避中或本轮已无可续分片时交回规划线程，不空转到期限。
-            if (time.monotonic() >= deadline or not service.tick_slice_continuable()
-                    or (wait is not None and not wait.ready(time.time()))):
-                break
+        repo = getattr(service, "repository", None)
+        with sqlite_owner_lane(getattr(repo, "root", None)):
+            for _ in range(SCHEDULER_LANE_SLICE_COUNT if service is not None else 0):
+                if stopping():
+                    break
+                wake_ids.extend(self._scheduler_tick_slice(now=time.time(), deadline=deadline, direct_history=True))
+                wait = getattr(self, "_scheduler_storage_wait", None)
+                # 存储等待退避中或本轮已无可续分片时交回规划线程，不空转到期限。
+                if (time.monotonic() >= deadline or not service.tick_slice_continuable()
+                        or (wait is not None and not wait.ready(time.time()))):
+                    break
         return wake_ids
 
 
@@ -5913,8 +5917,10 @@ def _execute_wake_signal(
                 raise ScheduledModelDeferred("模型暂不可用，保留本轮原唤醒与已记录的脚本结果，恢复后继续。")
             return run_model(kwargs)
 
+        quiet_close = []
         dependencies = with_scheduled_work(replace(dependencies, run_once=guarded_model_step),
-            scheduler.runtime.agent, scheduler.scheduler_service, claim, signal, now=now)
+            scheduler.runtime.agent, scheduler.scheduler_service, claim, signal, now=now,
+            on_quiet_close=quiet_close.append)
         repository = getattr(scheduler.scheduler_service, "repository", None)
         restart_run_reader = getattr(repository, "restart_handoff_run", None)
         if callable(restart_run_reader):
@@ -5934,6 +5940,9 @@ def _execute_wake_signal(
     if current_slice_restart_parked():
         return _WakeExecution()
     if claim is not None and report is None and scheduler.store.wakes.pending_one(signal.wake_signal_id) is None:
+        # 本次领取已写唯一终态、确认该 wake 并投递提醒，不再重读已移除的 run、退还其领取或重发提醒。
+        if quiet_close == [claim.run_id]:
+            return _WakeExecution(terminal=True)
         from .task_resources import retire_dispatch
 
         # 已退役的来源不能重新排队；只有写入历史才报告终态，否则由原 waiting 路径继续核实。

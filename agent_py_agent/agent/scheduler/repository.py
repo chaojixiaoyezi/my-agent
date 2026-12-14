@@ -53,6 +53,7 @@ from ..common.nofollow_fs import (
     open_readonly_file_beneath,
     regular_file_exists_beneath,
 )
+from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..local_storage.owner_read_index import OwnerReadIndex
 from ..runtime_errors import RecoverableRuntimeError, runtime_error_report
 from ..user_space.owner_quota import (
@@ -390,6 +391,13 @@ def _sqlite_lock_contended(error: BaseException | None) -> bool:
 def _due_projection_contended(error: SchedulerDueIndexError) -> bool:
     cause = error.__cause__
     return isinstance(cause, BlockingIOError) or _sqlite_lock_contended(cause)
+
+
+def _projection_open_expired(error: SchedulerDueIndexError) -> bool:
+    cause = error.__cause__
+    return (isinstance(cause, ProjectionReadUnavailableError) and cause.reason == "projection_read_deadline"
+            and cause.retryable is True and cause.operation == "open" and cause.effect_outcome == "not_started"
+            and cause.sqlite_errorcode is None)
 
 
 def _check_scheduler_write_budget(deadline):
@@ -1190,7 +1198,7 @@ class _SchedulerJobOperations:
 
     def pending_cancellation_run_page(self, page):
         def load_rows():
-            store = self._tick_store_view()
+            store = self._tick_store_view(page)
             runs = store["runs"]
             return chain(
                 (("", key, row, runs) for key, row in runs.items()),
@@ -1463,7 +1471,7 @@ class _SchedulerReservationOperations:
     def _reserve_tick_page(self, page, *, keys_for_row, candidate_job, plan_reservations):
         """先推进发现、车道检查与编码；原事务只接收当前仍相符的提交。"""
         candidates = page.prepare_keys(
-            lambda: self._tick_store_source(asset_lock=False).store["jobs"].items(), keys_for_row,
+            lambda: self._tick_discovery_source(page).store["jobs"].items(), keys_for_row,
         )
         if candidates is None:
             return []
@@ -1680,7 +1688,7 @@ class _SchedulerRunOperations:
             hit = self._cheap_projection_hit()
             if hit is not None and not hit.queued_keys:
                 return
-            store = self._tick_store_view()
+            store = self._tick_store_view(page)
             sweep = page.after = _DispatchRunSweep(now, iter(store["runs"].items()))
 
         delivered = 0
@@ -1939,9 +1947,12 @@ class _SchedulerRunOperations:
         queued_due = _queued_due_at(previous, self.owner["id"], store["updated_at"])
         deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
         projection = None
+        reading_projection = False
         try:
             if previous_updated_at and 0 < queued_due <= release_due and next_due > 0:
+                reading_projection = True
                 projection = self.due_index.owner_due_projection(self.due_owner, deadline=deadline)
+                reading_projection = False
             covered = (projection is not None and 0 < projection[0] <= next_due
                        and projection[1] >= previous_updated_at)
             self._write_store_unlocked(
@@ -1950,7 +1961,8 @@ class _SchedulerRunOperations:
         except (SchedulerStoreBusyError, SchedulerTickBudgetExhausted) as exc:
             raise SchedulerClaimProjectionPending() from exc
         except SchedulerDueIndexError as exc:
-            if not _due_projection_contended(exc):
+            # 仅本次领取写入前的投影开库超时可按原 wake 重试，不能把写入期的未知结果当作未开始。
+            if not (_due_projection_contended(exc) or (reading_projection and _projection_open_expired(exc))):
                 raise
             raise SchedulerClaimProjectionPending() from exc
         return (next_due, time.time()) if covered and projection[0] < next_due else None
@@ -2629,7 +2641,7 @@ class _SchedulerWaitingRunOperations:
         if page.expired():
             return
         candidates = page.prepare_keys(
-            lambda: self._tick_store_view()["runs"].items(),
+            lambda: self._tick_store_view(page)["runs"].items(),
             lambda key, row: (key,) if isinstance(row, Mapping) and (
                 row.get("status") == "waiting" or (include is not None and include(row))
             ) else (),
@@ -2776,21 +2788,33 @@ def _thaw_store_payload(value):
 class _SchedulerStoreSupport:
     """Private owner-store parsing, locking, quota admission, and validation support."""
 
+    def _tick_source_candidate(self):
+        """仅用轻量指纹淘汰旧候选；返回值仍须正式核验或写锁下 CAS。"""
+        source = self._bounded_store_source
+        if source is None or source.generation is None or source.store["owner"] != self.owner:
+            return None
+        try:
+            stamp = cache_stat_signature(self.store_path.stat(follow_symlinks=False))
+        except OSError:
+            return None
+        if source.generation != json.dumps(stamp) or self._foreign_asset_batch_visible():
+            return None
+        return source
+
     def _tick_store_source(self, *, asset_lock=True):
         """调度拍内复用一代原账本。选中记录修改前由原事务校验文件指纹。"""
-        generation = self._claim_store_generation()
-        cached = self._bounded_store_source
-        if (cached is not None and generation is not None and cached.generation == generation
-                and cached.store["owner"] == self.owner and not self._foreign_asset_batch_visible()
-                and self._claim_store_generation() == generation):
+        cached = self._tick_source_candidate()
+        if (cached is not None and self._claim_store_generation() == cached.generation
+                and self._bounded_store_source is cached):
             return cached
         with self._asset_read_scope() if asset_lock else nullcontext():
             if not asset_lock and self._foreign_asset_batch_visible():
                 raise _asset_batch_pending_error()
             generation = self._claim_store_generation()
+            # 可信窗口冻结在读取之前；耗时读解码不能把刚写入的来源变成可跨拍的判空证明。
+            trusted = generation is not None and cache_entry_trustworthy(max(json.loads(generation)[3:]))
+            # 原子读取自己会核验读前后身份。解析之后仍须核对完整代次和资产门。
             content = _read_store_bytes(self.store_path)
-            if self._claim_store_generation() != generation:
-                raise _scheduler_store_changed()
         # 账本解码只消费已读出的字节，原资产读锁无须覆盖耗时解析。
         store = (self._load_store_from_bytes_unlocked(content) if content is not None
                  else self._validate_store_unlocked({}, None))
@@ -2798,14 +2822,21 @@ class _SchedulerStoreSupport:
             raise _asset_batch_pending_error()
         if self._claim_store_generation() != generation:
             raise _scheduler_store_changed()
-        source = _SchedulerStoreSource(generation, store, content)
+        source = _SchedulerStoreSource(generation, store, content, trusted_at_read=trusted)
         self._bounded_store_source = source
         return source
 
-    def _tick_store_view(self):
+    def _tick_discovery_source(self, page):
+        """仅供候选发现；消费、执行和变更不接收页内提示。"""
+        source = getattr(page, "discovery", None)
+        if source is not None and source is self._bounded_store_source and source.store["owner"] == self.owner:
+            return source
+        return self._tick_store_source(asset_lock=False)
+
+    def _tick_store_view(self, page=None):
         if _SCHEDULER_TICK_DEADLINE.get() is None:
             return self._store_snapshot(readonly=True, include_clock=False)
-        return self._tick_store_source(asset_lock=False).store
+        return self._tick_discovery_source(page).store
 
     def _release_tick_store_source(self):
         self._bounded_store_source = None
@@ -3047,7 +3078,8 @@ class _SchedulerStoreSupport:
     ) -> Iterator[tuple[dict[str, Any], OwnerQuotaAdmission]]:
         current = source
         if current is None and _SCHEDULER_TICK_DEADLINE.get() is not None:
-            current = self._tick_store_source(asset_lock=asset_lock)
+            # 候选在锁外不消费；原叶锁内 _check_tick_write_source 仍逐次检查代次、正文和 owner。
+            current = self._tick_source_candidate() or self._tick_store_source(asset_lock=asset_lock)
         with self._owned_store_write(asset_lock=asset_lock) as admission:
             if current is None:
                 store = self._load_store_unlocked(recover=False, include_clock=include_clock)
@@ -3184,10 +3216,11 @@ class _SchedulerStoreSupport:
 
     def _refresh_claim_clock(
         self, store: dict[str, Any], *, admission: OwnerQuotaAdmission | None = None, components=None,
-        wait_for_clock: bool = True, round_checks=None,
+        wait_for_clock: bool = True, round_checks=None, generation=None,
     ) -> None:
         clock = self._claim_clock
-        generation = self._claim_store_generation()
+        if generation is None:
+            generation = self._claim_store_generation()
         if generation is None:
             return
         if round_checks is None:
@@ -3490,6 +3523,7 @@ class _SchedulerStoreSupport:
         else:
             write_text_file_atomic_unlocked(self.store_path, store_blob)
         self._invalidate_store_payload()
+        generation = None
         if _SCHEDULER_TICK_DEADLINE.get() is not None:
             # 当前事务可继续替换个别记录，缓存各集合在本次成功发表时的版本。
             try:
@@ -3504,7 +3538,8 @@ class _SchedulerStoreSupport:
                 self._refresh_claim_clock(
                     store, admission=admission, components=prepared.components if prepared is not None else None,
                     round_checks=prepared.round_checks if prepared is not None else None,
-                    wait_for_clock=False,
+                    # 同一原账叶锁内只取一次提交后的指纹；不合并续租时钟的读写。
+                    wait_for_clock=False, generation=generation,
                 )
             except (OSError, sqlite3.Error, SchedulerDueIndexError, OwnerQuotaExceeded, OwnerQuotaUnavailable, ToolCancelled) as exc:
                 # 主账已提交。辅助时钟不等待其他 SQLite 写者，下次续租按当前身份修复。
@@ -4598,6 +4633,7 @@ class _SchedulerStoreSource:
     store: dict
     content: bytes | None
     _runs_by_job: dict | None = None
+    trusted_at_read: bool = False
 
     def editable_rows(self):
         # 预约者只替换选中的行，原缓存中的嵌套记录仍归来源快照持有。

@@ -196,7 +196,7 @@ def recover_run_page(repository, *, current, page):
     if page.expired():
         return []
     candidates = page.prepare_keys(
-        lambda: repository._tick_store_view()["runs"].items(),
+        lambda: repository._tick_store_view(page)["runs"].items(),
         lambda key, row: (key,),
     )
     if candidates is None:
