@@ -27,6 +27,7 @@ from .recovery import fail_unstarted, prepare_repository
 from .repository import (
     SchedulerClaimProjectionPending,
     SchedulerConflictError,
+    SchedulerHistoryIndexPending,
     SchedulerNotFoundError,
     SchedulerRepository,
     SchedulerRunFinish,
@@ -314,6 +315,12 @@ class SchedulerService:
                 now=now,
                 wake_signal_id=wake_id,
             )
+        except SchedulerHistoryIndexPending as exc:
+            # 尚未取得领取权。释放账本与配额锁后只推进一片，保留同一唤醒，下一次重新证明。
+            from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
+
+            self.repository._advance_history_index_slice(deadline=time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0)
+            return SchedulerWakeClaimResult("busy", reason_code=exc.error_code)
         except SchedulerClaimProjectionPending as exc:
             logger.info("SCHEDULER_CLAIM_PROJECTION_PENDING reason_code=%s source=%s effect_outcome=%s",
                         exc.error_code, exc.details["lock_kind"], exc.details["effect_outcome"])

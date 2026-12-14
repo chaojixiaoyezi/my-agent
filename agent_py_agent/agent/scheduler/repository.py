@@ -16,6 +16,7 @@ the durable pre-admission pattern used by 通道运行时 and 长期助手.
 
 import errno
 import hashlib
+import io
 import json
 import logging
 import math
@@ -208,8 +209,8 @@ def _history_read_error(exc):
 
 # LLM: 完整扫描后才能给负结果；可选谓词仅收紧本批匹配，不保存lifetime行或ID。
 #      start只由派生索引证明[0,start)已覆盖时传入，且必须是行首；负结果仍只对扫描区间成立。
-#      max_bytes/deadline 只由调度拍传入：[start,EOF)超上限、到期、读取中来源变化或读取失败一律报 PENDING，
-#      冷证明核验全部终态，其余有界读取只解析含本批 run_id 的原文。两者缺省时走原整段扫描。
+#      调度拍传 deadline，冷证明核验全部终态，其余拍内读取只解析含本批 run_id 的原文。
+#      拍外领取只传 max_bytes，检查全部尾段；超上限或读取中来源变化报 PENDING。两者缺省时走原整段扫描。
 # 函数用途: 流式查询历史身份或合法终态，保留坏行诊断与读取失败关闭。
 def _history_membership_fallback(
     path: Path, requested: frozenset[str], *, allow_missing: bool,
@@ -219,7 +220,7 @@ def _history_membership_fallback(
     bounded = max_bytes is not None or deadline is not None
     # 规范写者按 JSON 字符串原样写 run_id；两种 ensure_ascii 写法都作为预筛词，预筛只省解析不改变命中。
     tokens = ({json.dumps(rid, ensure_ascii=ascii_only)[1:-1] for rid in requested for ascii_only in (False, True)}
-              if bounded and verify_terminal is None else set())
+              if deadline is not None and verify_terminal is None else set())
     try:
         try:
             descriptor = open_readonly_file_beneath(path.parent, (path.name,))
@@ -232,10 +233,17 @@ def _history_membership_fallback(
         found: set[str] = set()
         with os.fdopen(descriptor, "r", encoding="utf-8", newline=None) as handle:
             before = _history_fd_stamp(os.fstat(handle.fileno()))
-            if max_bytes is not None and before[1] - start > max_bytes:
+            if max_bytes is not None and not 0 <= before[1] - start <= max_bytes:
                 raise SchedulerHistoryIndexPending()
             check_io_deadline(deadline)
-            for line_no, line in enumerate(handle, start=1):
+            lines = handle
+            if max_bytes is not None and deadline is None:
+                # 拍外只读已验证长度，读取期间再有追加也不会追着增长的 EOF 扫下去。
+                tail = handle.buffer.read(before[1] - start)
+                if len(tail) != before[1] - start:
+                    raise SchedulerHistoryIndexPending()
+                lines = io.StringIO(tail.decode("utf-8"), newline=None)
+            for line_no, line in enumerate(lines, start=1):
                 if bounded and not line_no % 64:
                     check_io_deadline(deadline)
                 if not line.strip():
@@ -243,7 +251,7 @@ def _history_membership_fallback(
                 # 从零开始的冷证明没有任何已校验前缀：逐行核验 owner、终态和运行身份。
                 if verify_terminal is not None and not line.endswith("\n"):
                     raise SchedulerHistoryIndexPending()
-                if bounded and verify_terminal is None and not any(token in line for token in tokens):
+                if tokens and not any(token in line for token in tokens):
                     continue
                 try:
                     row = json.loads(line)
@@ -282,7 +290,7 @@ def _history_membership_fallback(
             os.close(check)
         return frozenset(found)
     except (OSError, UnicodeError) as exc:
-        if bounded:
+        if deadline is not None or (bounded and isinstance(exc, BlockingIOError)):
             raise SchedulerHistoryIndexPending() from exc
         raise _history_read_error(exc) from exc
 
@@ -444,6 +452,17 @@ class SchedulerHistoryIndexUnreadable(SchedulerStateError):
 
 
 _SCHEDULER_TICK_DEADLINE = ContextVar("scheduler_tick_deadline", default=None)
+_CLAIM_HISTORY = ContextVar("scheduler_claim_history", default=None)
+
+
+@contextmanager
+def _claim_history_scope(repository):
+    """领取中也可能结算死亡执行者；身份、终态和追加去重共用同一后备读量限制。"""
+    token = _CLAIM_HISTORY.set(repository)
+    try:
+        yield
+    finally:
+        _CLAIM_HISTORY.reset(token)
 
 
 @contextmanager
@@ -1740,11 +1759,13 @@ class _SchedulerRunOperations:
 
         key = str(run_id or "")
         if _SCHEDULER_TICK_DEADLINE.get() is None:
-            raw = self._store_snapshot(readonly=True, include_clock=include_clock)["runs"].get(key)
+            raw = self._store_snapshot(readonly=True, include_clock=False)["runs"].get(key)
         else:
             raw = self._tick_store_view()["runs"].get(key)
-            if include_clock and isinstance(raw, Mapping) and raw.get("status") in {"claimed", "running"}:
-                raw = self._with_claim_clock({"runs": {key: raw}})["runs"][key]
+        # 续租时钟只对持有 claim 的运行生效；不为查询一条排队记录而合并其它运行的续租。
+        if include_clock and isinstance(raw, Mapping) and raw.get("status") in {"claimed", "running"}:
+            # 合并会产生浅层 dict；仍需标为只读，让解析器解冻内嵌 owner、策略等字段。
+            raw = self._with_claim_clock({"runs": {key: raw}}, readonly=True)["runs"][key]
         run, _error = self._parse_run(raw)
         return deepcopy(run) if run is not None else None
 
@@ -1863,7 +1884,7 @@ class _SchedulerRunOperations:
         current = _now(now)
         history = self._dispatch_history_proof(run_id, expected_queued)
         later_due = None
-        with self._mutation_scope() as (store, admission):
+        with self._mutation_scope() as (store, admission), _claim_history_scope(self):
             run = None
             if expected_queued is not None:
                 run, _error = self._parse_run(store["runs"].get(run_id))
@@ -3788,6 +3809,18 @@ class _SchedulerStoreSupport:
         self._history_source_seen = True
         return False
 
+    def _claim_history_tail(self, before, start, requested, *, accept=None):
+        # 拍外原始 JSON 可能有非规范转义：保留逐行解析，不用拍内写者的原文预筛。
+        if not 0 <= start <= before[1] or before[1] - start > _TICK_HISTORY_TAIL_MAX_BYTES:
+            raise SchedulerHistoryIndexPending()
+        found = _history_membership_fallback(
+            self.history_path, requested, allow_missing=False, accept=accept,
+            start=start, max_bytes=_TICK_HISTORY_TAIL_MAX_BYTES,
+        )
+        if _history_file_stamp(self.history_path) != before:
+            raise SchedulerHistoryIndexPending()
+        return found
+
     # 同一来源代次内只读本批命中行；落后或不可用时沿用规范去重的后备校验。
     def _history_membership_unlocked(self, requested: frozenset[str]) -> frozenset[str]:
         if not requested:
@@ -3820,10 +3853,17 @@ class _SchedulerStoreSupport:
                     if found <= requested and _history_file_stamp(self.history_path) == before:
                         return found
             raise SchedulerHistoryIndexPending()
+        claiming = _CLAIM_HISTORY.get() is self
+        if claiming and before is not None:
+            covered = self._history_index.prefix_membership(requested)
+            found, start = covered if covered is not None else (frozenset(), 0)
+            return found | self._claim_history_tail(before, start, requested - found)
         index = self._history_read_index
         if index is not None and len(requested) <= 4096:
             try:
-                view = index.advance("scheduler", self._history_source_parts)
+                # 领取仅在原件缺失时查删除标记；文件并发出现也不能在写锁内回放通用索引。
+                options = {"max_rows": 1, "max_bytes": 1, "max_ms": STORAGE_LANE_SLICE_MS} if claiming else {}
+                view = index.advance("scheduler", self._history_source_parts, **options)
                 if view.get("reason") == "source_deleted":
                     self._history_source_seen = True
                 if (
@@ -3862,6 +3902,10 @@ class _SchedulerStoreSupport:
                         self.history_path, requested - found, allow_missing=False)
                 if found <= requested and _history_file_stamp(self.history_path) == before:
                     return found
+        if claiming:
+            if self._tick_history_is_new():
+                return frozenset()
+            raise SchedulerHistoryIndexPending()
         if source_missing:
             self._history_source_seen = False
         found = _history_membership_fallback(self.history_path, requested,
@@ -3886,7 +3930,14 @@ class _SchedulerStoreSupport:
         elif deadline is None:
             raise SchedulerHistoryIndexPending()
         requested = frozenset(run_ids)
-        if check_membership and since is None:
+        claiming = deadline is None and _CLAIM_HISTORY.get() is self
+        claim_source = _history_file_stamp(self.history_path) if claiming else None
+        if claiming and claim_source is None:
+            # 仍核对通用索引的已删除标记，不能把历史丢失解释成首次领取。
+            if self._history_membership_unlocked(requested):
+                raise SchedulerHistoryIndexPending()
+            return {}
+        if check_membership and since is None and not claiming:
             requested = self._history_membership_unlocked(requested)
         if not requested:
             return {}
@@ -3899,6 +3950,15 @@ class _SchedulerStoreSupport:
             terminals[str(terminal["run_id"])] = terminal
             return True
 
+        if claiming:
+            # 索引滞后时一次验证前缀终态和尾段；不得先整查身份再从头找终态。
+            located = self._history_index.prefix_terminals(requested, matches, parser=self._parse_run)
+            start = 0
+            if located is not None:
+                terminals.update(located[0])
+                start = located[1]
+            self._claim_history_tail(claim_source, start, requested, accept=accept)
+            return terminals
         if deadline is None:
             _history_membership_fallback(self.history_path, requested, allow_missing=allow_missing, accept=accept)
             return terminals

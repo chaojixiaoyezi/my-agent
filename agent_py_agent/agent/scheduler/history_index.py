@@ -26,7 +26,12 @@ from ..common.json_io import (
     seal_private_jsonl_tail_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir, open_readonly_file_beneath
-from ..io.sqlite_scope import ensure_private_sqlite_birth
+from ..io.sqlite_scope import (
+    current_sqlite_owner,
+    ensure_private_sqlite_birth,
+    scoped_budgeted_connection,
+    sqlite_connection_factory,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -393,9 +398,24 @@ class SchedulerHistoryIndex:
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError("invalid history index file")
         uri = self.path.as_uri() + ("?mode=ro" if read_only else "?mode=rw")
-        with close_sqlite_on_error(open_budgeted_sqlite(self.path, uri, uri=True, timeout=_sqlite_timeout(deadline_s))) as conn:
+        options = {}
+        if read_only and current_sqlite_owner() == self.path.parent:
+            # 每次读取都有显式 BEGIN；只读连接归还时由车道回滚，写连接沿用原事务策略。
+            options.update(factory=sqlite_connection_factory(), isolation_level=None)
+        with close_sqlite_on_error(open_budgeted_sqlite(
+            self.path, uri, uri=True, timeout=_sqlite_timeout(deadline_s), **options,
+        )) as conn:
             conn.row_factory = sqlite3.Row
             return conn
+
+    def _read_connection(self, deadline):
+        """仅在本 owner 车道内复用物理连接；每笔查询重新取事务、源锚点与剩余预算。"""
+        def prepare(conn):
+            check_io_deadline(deadline)
+            conn.execute(f"PRAGMA busy_timeout={int(_sqlite_timeout(deadline) * 1000)}")
+
+        connect = partial(self._connect, read_only=True, **_deadline_options(deadline))
+        return scoped_budgeted_connection(self.path, "history_ro", connect, prepare=prepare)
 
     # LLM: 单行持久进度绑定完整owner，不能把其他owner的索引当本人的结果。
     # 函数用途: 读取投影游标和已覆盖来源版本。
@@ -421,12 +441,12 @@ class SchedulerHistoryIndex:
     def _matches(self, state, snapshot):
         return state.get("owner") == self.owner and all(state.get(key) == value for key, value in snapshot.items())
 
-    # LLM: 同设备同inode且只增不减，且上次快照末尾4KiB与开头4KiB摘要在原长度处逐字节一致，才认作追加。
+    # LLM: 同设备同inode且长度严格变大，且上次快照末尾4KiB与开头4KiB摘要在原长度处逐字节一致，才认作追加。
     # 函数用途: 证明当前来源只是在已记录长度之后追加，不需要从头重放。
     def _extends(self, state, snapshot):
         old, new = state.get("stamp") or [], snapshot["stamp"]
         if (state.get("owner") != self.owner or len(old) != 5 or len(new) != 5 or old[:2] != new[:2]
-                or new[2] < old[2] or state.get("cursor", 0) > old[2]):
+                or new[2] <= old[2] or state.get("cursor", 0) > old[2]):
             return False
         prefix = _snapshot(self.source, prefix=old[2])
         return (prefix["stamp"][:2] == new[:2] and prefix["stamp"][2] >= old[2]
@@ -816,7 +836,7 @@ class SchedulerHistoryIndex:
              classify_read_failure=False):
         try:
             options = _deadline_options(deadline)
-            with locked_json_path(self.source, **options), closing(self._connect(read_only=True, **options)) as conn:
+            with locked_json_path(self.source, **options), self._read_connection(deadline) as conn:
                 check_io_deadline(deadline)
                 conn.execute("BEGIN")
                 state = self._state(conn)
@@ -886,7 +906,7 @@ class SchedulerHistoryIndex:
         try:
             targets = tuple(rid for rid in dict.fromkeys(str(item or "") for item in run_ids) if rid)
             options = _deadline_options(deadline)
-            with locked_json_path(self.source, **options), closing(self._connect(read_only=True, **options)) as conn:
+            with locked_json_path(self.source, **options), self._read_connection(deadline) as conn:
                 conn.execute("BEGIN")
                 snapshot = _snapshot(self.source)
                 state = self._state(conn)
@@ -919,7 +939,7 @@ class SchedulerHistoryIndex:
             check_io_deadline(deadline)
             targets = tuple(rid for rid in dict.fromkeys(str(item or "") for item in run_ids) if rid)
             options = _deadline_options(deadline)
-            with locked_json_path(self.source, **options), closing(self._connect(read_only=True, **options)) as conn:
+            with locked_json_path(self.source, **options), self._read_connection(deadline) as conn:
                 conn.execute("BEGIN")
                 snapshot = _snapshot(self.source)
                 state = self._state(conn)
@@ -944,7 +964,7 @@ class SchedulerHistoryIndex:
         try:
             check_io_deadline(deadline)
             options = _deadline_options(deadline)
-            with locked_json_path(self.source, **options), closing(self._connect(read_only=True, **options)) as conn:
+            with locked_json_path(self.source, **options), self._read_connection(deadline) as conn:
                 conn.execute("BEGIN")
                 snapshot = _snapshot(self.source)
                 state = self._state(conn)
@@ -992,7 +1012,7 @@ class SchedulerHistoryIndex:
         """定位每个运行最新的匹配终态，保留同一运行的历史回执顺序。"""
         try:
             options = _deadline_options(deadline)
-            with locked_json_path(self.source, **options), closing(self._connect(read_only=True, **options)) as conn:
+            with locked_json_path(self.source, **options), self._read_connection(deadline) as conn:
                 conn.execute("BEGIN")
                 state, snapshot = self._state(conn), _snapshot(self.source)
                 if (not self._complete(state, snapshot)
