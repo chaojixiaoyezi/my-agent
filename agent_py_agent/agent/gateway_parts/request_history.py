@@ -659,7 +659,7 @@ def verify_gateway_history_preparation(agent, request, conversation):
         raise DataCorruptionError(
             f'GATEWAY_HISTORY_REPAIR_FAILED: {status["error_code"]}; '
             'preparation not_started; inspect the original conversation ledger before retry')
-    enqueued = request_context._schedule_history_repair(store, thread_id)
+    enqueued = request_context._schedule_history_repair(store, thread_id, foreground=True)
     if not enqueued and cause != HistoryLedgerChanged.error_code:
         raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: preparation not_started; retry original request")
     reason = cause if cause == "canonical_history_changed" else "background_repair_pending"
@@ -702,7 +702,7 @@ def _validate_first_user_append_preflight(
         stamp is not None and request_context._legacy_repairs_present(repair_dir) is not False
     )
     if remaining or legacy_changed:
-        if request_context._schedule_history_repair(store, conversation.thread_id):
+        if request_context._schedule_history_repair(store, conversation.thread_id, foreground=True):
             raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
                 **source_progress, "preflight_reason": "background_repair_pending",
             })
@@ -843,7 +843,7 @@ def append_gateway_conversation_message(
                                     ledger_conn, conversation.thread_id, progress=verify_progress
                                 )
                             if not ready and needs_revision:
-                                if request_context._schedule_history_repair(store, conversation.thread_id):
+                                if request_context._schedule_history_repair(store, conversation.thread_id, foreground=True):
                                     raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
                                         **source_progress, "preflight_reason": "background_repair_pending",
                                     })

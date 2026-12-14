@@ -4386,7 +4386,7 @@ def _history_revision_valid(revision) -> bool:
     )
 
 
-def _history_preparation_episode(fresh, claim, current, progress, exhausted):
+def _history_preparation_episode(fresh, claim, current, progress):
     from uuid import uuid4
 
     thread_id = progress.get("thread_id")
@@ -4394,7 +4394,7 @@ def _history_preparation_episode(fresh, claim, current, progress, exhausted):
     bound_thread_id = binding.get("thread_id") if isinstance(binding, dict) else None
     if thread_id is None:
         thread_id = bound_thread_id
-    if (thread_id is not None and (not isinstance(thread_id, str) or not thread_id)
+    if (not isinstance(thread_id, str) or not thread_id.strip()
             or bound_thread_id is not None and thread_id != bound_thread_id):
         raise DataCorruptionError("history preparation observation thread differs from conversation claim")
     current = {} if current is None else current
@@ -4412,8 +4412,8 @@ def _history_preparation_episode(fresh, claim, current, progress, exhausted):
         raise DataCorruptionError("invalid history preparation wait_generation")
     return {"schema_version": _HISTORY_PREPARATION_EPISODE_SCHEMA, "request_id": claim.request_id,
             "episode_id": current.get("episode_id") or uuid4().hex, "thread_id": thread_id,
-            "status": "waiting" if exhausted else "active", "required_revision": required,
-            "wait_generation": wait_generation + int(exhausted), "error_code": progress.get("error_code")}
+            "status": "waiting", "required_revision": required,
+            "wait_generation": wait_generation + 1, "error_code": progress.get("error_code")}
 
 
 def _freeze_history_preparation_owner(payload, progress) -> dict:
@@ -4592,20 +4592,14 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
             raise DataCorruptionError("invalid history preparation observation")
         if history_preparation is not None and history_preparation.get("status") == "failed":
             return False
-        if history_preparation is not None:
-            active_delay = min(1.0, 0.1 * 2 ** min(history_count, 4))
-            not_before_at = max(not_before_at or 0.0, time.time() + active_delay)
-        exhausted = (history_count >= history_retry_limit
-                     or not_before_at >= history_first + _HISTORY_PREPARATION_RETRY_SECONDS)
-        if exhausted and history_preparation is None:
-            return False
-        if history_preparation is not None:
-            history_episode = _history_preparation_episode(
-                fresh, claim, history_episode, history_preparation, exhausted,
-            )
+        if history_preparation is None:
+            if (history_count >= history_retry_limit
+                    or not_before_at >= history_first + _HISTORY_PREPARATION_RETRY_SECONDS):
+                return False
+        else:
+            # 有明确依赖时第一片就停放，不靠反复认领来探测进度。只有原代次的覆盖证明可重发。
+            history_episode = _history_preparation_episode(fresh, claim, history_episode, history_preparation)
             fresh = _freeze_history_preparation_owner(fresh, history_preparation)
-        if exhausted:
-            # 等待记录由历史进度唤醒；不再给调度器制造周期到期请求。
             not_before_at = 0.0
     retain_recovery_authority = False
     recovery = fresh.get("active_turn_recovery")

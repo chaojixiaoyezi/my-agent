@@ -7708,6 +7708,14 @@
       "description": "一条请求最多保留 8 条能力观测记录：正常每轮一次，防异常循环撑爆。"
     },
     {
+      "name": "HISTORY_WAIT_SIGNAL_PAGE",
+      "file": "agent_py_agent/agent/gateway_parts/request_context.py",
+      "value": 8,
+      "unit": "",
+      "category": "其它",
+      "description": "快速重查每片最多处理的等待提示数，持久索引的兜底页面独立限流。"
+    },
+    {
       "name": "_CONTEXT_PREP_SLOW_LOG_MS",
       "file": "agent_py_agent/agent/gateway_parts/request_context.py",
       "value": 1000,

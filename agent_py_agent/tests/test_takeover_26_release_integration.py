@@ -176,13 +176,13 @@ class _World:
             assert next_pin["lease_epoch"] == queued["lease_epoch"] > previous_pin["lease_epoch"]
         # 此 wire 手动派送，没有生产后台循环。Tick 真实维修入口，不改待办/规范原文。
         self.collect(deadline=deadline)
-        while not request_context.history_repair_worker_idle(0):
+        while recovery.history_preparation_waiting(self.pending(request_id)):
             remaining = deadline - time.monotonic()
             assert remaining > 0, "history preparation outlived the original wire deadline"
             request_context.maintain_gateway_history_repairs(limit=4)
+            self.dispatcher._history_wait.step(self.paths, self.agent)
             request_context.history_repair_worker_idle(min(0.05, remaining))
         assert time.monotonic() < deadline, "history preparation outlived the original wire deadline"
-        self.clock.advance_to(max(self.clock.now, float(queued["not_before_at"])))
         assert self.submit(first_probe_only=first_probe_only) == 1
         return True
 
