@@ -68,6 +68,7 @@ from .defaults import (
     DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_INITIAL_SECONDS,
     DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_MAX_SECONDS,
     DEFAULT_LOCAL_STORE_SHADOW_REBUILD_OWNER_QUIET_SECONDS,
+    DEFAULT_MODEL_HTTP_MAX_IDLE_CONNECTION_COUNT,
     DEFAULT_MODEL_MAX_TOKENS,
     DEFAULT_RETENTION_SCAN_SLICE_BYTES,
     DEFAULT_RETENTION_SCAN_SLICE_ENTRIES,
@@ -2670,9 +2671,9 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     # 宿主内部擦洗上界：配置解析/克隆时冻结，不能由 YAML、参数中心或模型覆盖，也不含密钥值。
     host_credential_env_names: tuple[str, ...] = field(default=(), repr=False, metadata={"host_only": True})
 
-    # 新部署字段追加在末尾，保留既有位置参数顺序；0 保持主模型 HTTP 不复用连接。
+    # 新部署字段追加在末尾，保留既有位置参数顺序；主模型 HTTP 默认复用连接，显式设为 0 关闭。
     model_http_max_idle_connections: int = field(
-        default=0,
+        default=DEFAULT_MODEL_HTTP_MAX_IDLE_CONNECTION_COUNT,
         metadata={
             "bounds": (0, 256),
             "unit": "个连接",

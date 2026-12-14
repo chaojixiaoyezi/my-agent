@@ -22,7 +22,7 @@ YAML = ROOT / "config" / "agent_config.yaml"
 # LLM: 只读随包声明并经正式 loader 验证默认；不调用模型、外部服务或写部署文件。
 # 函数用途: 核对三项默认、紧邻中文说明及部署只读层级。
 @pytest.mark.parametrize("key,default", [
-    ("model_http_max_idle_connections", 0),
+    ("model_http_max_idle_connections", 64),
     ("scale_owner_snapshot_mode", "full"),
     ("gateway_edge_identity_required", False),
 ])
@@ -33,6 +33,7 @@ def test_defaults_comments_and_deployment_tier(key, default):
     index = next(i for i, line in enumerate(lines) if line.startswith(key + ":"))
     assert lines[index - 1].startswith("#") and re.search(r"[\u4e00-\u9fff]", lines[index - 1])
     spec = parameter_registry()[key]
+    assert spec.default == default
     assert spec.tier == "deployment" and not spec.writable and not spec.user_editable
 
 
@@ -65,7 +66,8 @@ def test_same_middleware_follows_live_file_and_rejects_invalid_auth(tmp_path):
     ("model_http_max_idle_connections", "257", 256, True),
     ("model_http_max_idle_connections", "256", 256, False),
     ("model_http_max_idle_connections", "32", 32, False),
-    ("model_http_max_idle_connections", '"bad"', 0, True),
+    ("model_http_max_idle_connections", "0", 0, False),
+    ("model_http_max_idle_connections", '"bad"', 64, True),
     ("scale_owner_snapshot_mode", "invalid", "full", True),
     ("scale_owner_snapshot_mode", "delta_compat", "delta_compat", False),
     ("scale_owner_snapshot_mode", "DELTA", "delta", False),
@@ -88,7 +90,17 @@ def test_cell_template_values_are_loaded():
     config = load_config(ROOT.parent / "deploy" / "cell-template" / "agent_config.cell.yaml")
     assert not [warning for warning in config.config_warnings if "unknown config key" in warning]
     assert config.gateway_edge_identity_required is True
-    assert config.model_http_max_idle_connections == 32
+    assert config.model_http_max_idle_connections == 64
+
+
+@pytest.mark.parametrize("template,indent", [
+    ("agent_py_agent/config/agent_config.yaml", ""),
+    ("deploy/cell-template/agent_config.cell.yaml", ""),
+    ("deploy/k8s/cell-statefulset.yaml", "    "),
+])
+def test_http_pool_default_is_explicit_in_every_template(template, indent):
+    text = (ROOT.parent / template).read_text(encoding="utf-8")
+    assert re.findall(rf"^{indent}model_http_max_idle_connections:[ \t]*(\d+)[ \t]*$", text, re.M) == ["64"]
 
 
 # LLM: 无config沿原flag；给config后以逐次读取为准，G1和角色验证仍走原入口。

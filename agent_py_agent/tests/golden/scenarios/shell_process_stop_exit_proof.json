@@ -55,5 +55,8 @@
     "background_launcher_identity"
   ],
   "repetitions": 3,
-  "deadline_seconds": 90
+  "deadline_seconds": 90,
+  "config": {
+    "model_http_max_idle_connections": 0
+  }
 }

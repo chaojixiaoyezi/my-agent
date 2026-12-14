@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import pytest
 
@@ -90,6 +91,22 @@ def test_initialize_data_resolves_bundled_runtime_template(tmp_path, python_dir,
 def _value(text, key):
     matches = re.findall(rf"^{re.escape(key)}:[ \t]*([^\r\n#]*?)(?:[ \t]*#.*)?$", text, re.M)
     return matches[0].strip() if len(matches) == 1 else None
+
+
+# 使用实际随包模板；只初始化临时目录，不启动安装服务或触碰用户配置。
+@pytest.mark.parametrize("existing,expected", [(None, "64"), ("", None), ("0", "0"), ("32", "32")])
+def test_main_http_pool_fresh_install_and_upgrade(tmp_path, existing, expected):
+    from agent_py_agent.agent.settings.config import load_config
+
+    key = "model_http_max_idle_connections"
+    template = Path(__file__).resolve().parents[1] / "config" / "agent_config.yaml"
+    initial = f"{key}: {existing}\n" if existing else ""
+    prefix, release, config = _prepare(tmp_path, config_text=initial, template=template.read_text(encoding="utf-8"))
+    if existing is None:
+        config.unlink()
+    installer.initialize_data(prefix, release)
+    assert _value(config.read_text(encoding="utf-8"), key) == expected
+    assert load_config(config).model_http_max_idle_connections == int(expected or "64")
 
 
 # LLM: 走initialize_data既有配置分支，保留非迁移数据的精确内容与用户端口。

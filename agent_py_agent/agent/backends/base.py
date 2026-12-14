@@ -11,7 +11,10 @@ from typing import Any
 from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen
 from ..common.fast_time import utc_now_iso as _utc_now_iso
-from ..settings.defaults import DEFAULT_MODEL_MAX_TOKENS
+from ..settings.defaults import (
+    DEFAULT_MODEL_HTTP_MAX_IDLE_CONNECTION_COUNT,
+    DEFAULT_MODEL_MAX_TOKENS,
+)
 from ..tooling.runtime_contracts import ProviderToolCapability, ToolChoice
 from .errors import (
     ModelNotConfiguredError,
@@ -104,8 +107,8 @@ class BackendOptions:
     responses_ws_idle_ttl_seconds: int = 300
     responses_ws_max_idle_connections: int = 32
     configured_output_ceiling: int = 0
-    # 主模型 HTTP 每条线路的空闲连接上限，零保持原无池路径。
-    model_http_max_idle_connections: int = 0
+    # 主模型 HTTP 每条线路的空闲连接上限，显式设为 0 走无池路径。
+    model_http_max_idle_connections: int = DEFAULT_MODEL_HTTP_MAX_IDLE_CONNECTION_COUNT
 
 
 # LLM: 供应商级请求控制集中在 typed options；首包预算必须保持 request-local，不能通过修改共享 backend 传递。

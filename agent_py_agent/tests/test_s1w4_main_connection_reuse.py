@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -129,7 +129,7 @@ def _request(state, pool=None, path="/json", **changes):
 
 
 @pytest.mark.parametrize("capacity,connections,header", [(4, 1, "keep-alive"), (0, 2, "close")])
-def test_post_json_reuses_only_an_opted_in_pool(capacity, connections, header):
+def test_post_json_respects_explicit_pool_capacity(capacity, connections, header):
     pool = transport.main_connection_pool(capacity)
     with _serve() as state:
         for _ in range(2):
@@ -333,9 +333,39 @@ def test_factory_wires_capacity_and_reuses_the_registry_object(name):
     assert first.connection_pool is second.connection_pool is transport.main_connection_pool(4)
 
 
-def test_zero_capacity_preserves_the_legacy_envelope_and_missing_attribute_default():
+def test_default_and_legacy_missing_attributes_share_the_main_pool():
+    options = BackendOptions("http://127.0.0.1", "local-test", "test")
+    assert options.model_http_max_idle_connections == 64
+    legacy = asdict(options)
+    del legacy["model_http_max_idle_connections"]
+    pool = transport.main_connection_pool(64)
+    call = StreamCall("/json", {"q": 1}, {})
+    for backend in (HttpBackend(options), HttpBackend(SimpleNamespace(**legacy)),
+                    get_backend("openai_compatible", SimpleNamespace(**legacy))):
+        assert backend.model_http_max_idle_connections == 64
+        assert backend._gateway_request(call).connection_pool is pool
+        del backend.model_http_max_idle_connections
+        assert backend._gateway_request(call).connection_pool is pool
+
+
+def test_default_discards_a_peer_closed_before_checkout_without_retry():
+    with _serve() as state:
+        backend = HttpBackend(BackendOptions(state.url, "local-test", "test", request_timeout=2))
+        request = backend._gateway_request(StreamCall("/stale", {"q": 1}, {}))
+        assert gateway.post_json(request)["ok"] is True
+        assert request.connection_pool.idle_count() == 1
+        state.close_idle.set()
+        assert state.idle_closed.wait(2)
+        events = []
+        with gateway.provider_attempt_observer(events.append):
+            assert gateway.post_json(request)["ok"] is True
+        assert [e["status"] for e in events] == ["started", "response_opened"]
+        assert len(state.accepted) == len(state.requests) == 2
+
+
+def test_zero_capacity_preserves_the_legacy_envelope():
     options = BackendOptions(api_base="http://127.0.0.1", api_key="local-test", model_name="test")
-    assert options.model_http_max_idle_connections == 0
+    options = replace(options, model_http_max_idle_connections=0)
     backend = HttpBackend(options)
     call = StreamCall("/json", {"q": 1}, {"Content-Type": "application/json"})
     expected = gateway.GatewayRequest(api_base=backend.api_base, api_key=backend.api_key, path=call.path,
@@ -346,9 +376,7 @@ def test_zero_capacity_preserves_the_legacy_envelope_and_missing_attribute_defau
                                       retry_jitter_ratio=0.5)
     actual = backend._gateway_request(call)
     assert actual.connection_pool is None and actual == replace(expected, connection_pool=None)
-    del backend.model_http_max_idle_connections
-    assert backend._gateway_request(call).connection_pool is None
-    config = AgentConfig()
+    config = AgentConfig(model_http_max_idle_connections=0)
     config.api_base, config.api_key, config.model_name = backend.api_base, "local-test", "test"
     assert get_backend("openai_compatible", config).model_http_max_idle_connections == 0
 

@@ -352,6 +352,8 @@ class _RealWallGuardServer:
                     self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
                     self.wfile.flush()
                     # 不发送 0\r\n\r\n 结束块直接断开，触发真实 IncompleteRead -> ProviderTransientError
+                    # HTTP/1.1 复用时，仅从 do_POST 返回会等待下一请求，并不会断开连接。
+                    self.close_connection = True
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")

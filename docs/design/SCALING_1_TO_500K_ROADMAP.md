@@ -626,10 +626,10 @@ CREATE TABLE feishu_event_seen (event_id TEXT PRIMARY KEY, seen_at INTEGER NOT N
 
 | 文件 | 符号与行号 | 改动 |
 |---|---|---|
-| `agent/backends/keepalive_transport.py` | 常量 `:27-29`；`KeepAlivePool` `:49-97`；`DECISION_CONNECTION_POOL` `:101`；`pooled_urlopen` `:153-175`；`release_pooled_response` `:181-189`；`_prepare_reused` `:215-228` | ① 新增 `MAIN_CONNECTION_POOL = KeepAlivePool(max_idle_per_key=MAIN_KEEPALIVE_IDLE_PER_ROUTE_COUNT)` 和 `allows_retrying_requests=True` 标记。<br>② `pooled_urlopen` 增加陈旧连接重试：只在**复用**连接、且在读到状态行之前出现 `RemoteDisconnected`/`ConnectionResetError`/`BrokenPipeError` 时，关闭该连接，发出 `status=progress, reason=stale_connection` 的尝试事件，再在新连接上重发**一次**（同 `responses_websocket.py:105` 的两次尝试模式）。<br>③ `release_pooled_response` 的归还条件不变。 |
+| `agent/backends/keepalive_transport.py` | `main_connection_pool`、`pooled_urlopen` | 主模型按容量共享池。池内只标记复用时的零响应字节断连并上抛，不自行重发；是否重试由现有重试层决定。 |
 | `agent/backends/gateway_request_limits.py` | `validate_request_limits` `:27-47`（池检查 `:44-47`） | 带池请求的严格性检查改为"池未声明 `allows_retrying_requests` 时才要求严格"。决策池保持严格 |
-| `agent/backends/gateway_helpers.py` | `_gateway_urlopen_unlimited` `:887-932`（`:905`、`:918`、`:924`） | 池化响应遇到 3xx 且 `request.allow_redirects` 为真时，关闭该连接，本次尝试改走原 `opener.open` 路径（3xx 表示服务端没有处理推理请求，不另外计为一次推理尝试） |
-| `agent/backends/http.py` | `_gateway_request` `:421-447`（`GatewayRequest(...)` 在 `:436`） | `MAIN_CONNECTION_REUSE_ENABLED` 为真时传 `connection_pool=MAIN_CONNECTION_POOL` |
+| `agent/backends/gateway_helpers.py` | 请求尝试与重试 | 复用失败和新连接重试分别记账；池化请求收到 3xx 不自动重发。 |
+| `agent/backends/http.py` | `_gateway_request` | 有请求体且容量为正时传入主模型池。 |
 | 新增测试 | `tests/test_s1w4_main_connection_reuse.py` | 本地 TLS 测试服务器统计 accept 与握手次数；代理隧道场景用本地 CONNECT 代理 |
 
 **③ 数据结构、不变量与开关**
@@ -642,18 +642,18 @@ CREATE TABLE feishu_event_seen (event_id TEXT PRIMARY KEY, seen_at INTEGER NOT N
   - W4-I4：代理带凭据，或明文 HTTP 经代理时，不复用连接（沿用 `keepalive_route` `:132-150`）。
   - W4-I5：用户停止或到期时关闭连接，绝不放回池。
   - W4-I6：Responses WS 池（F11）不改。
-- **新常量**：
-  - `MAIN_KEEPALIVE_IDLE_PER_ROUTE_COUNT = 32`：同一路由的并发回合多于 4 个，所以不沿用决策池的 4；
+- **部署默认值**：
+  - `DEFAULT_MODEL_HTTP_MAX_IDLE_CONNECTION_COUNT = 64`：主模型每条线路的空闲连接上限，独立于决策池；
   - 空闲上限沿用 `KEEPALIVE_MAX_IDLE_SECONDS = 60.0`，代理链约在 103 s 断开（`:24-27` 注释）。
-- **开关**：`MAIN_CONNECTION_REUSE_ENABLED = True`；设为 False 时完全回到原 urllib 路径，字节与行为不变。
+- **开关**：`model_http_max_idle_connections`（0～256），缺省与新安装均为 64；显式 0 关闭复用，升级保留已有值。
 
 **④ 验证门禁与基准**
 
 - **新测试**：
   1. 同一路由 10 次调用只握手 1 次；
-  2. 服务端在空闲期间关闭连接后，陈旧连接重试成功，账本里有两次发送；
+  2. 取用时已关闭的连接直接丢弃；取用后才断开时，仅在允许重试时另记一次新连接尝试；
   3. 读到部分响应字节后断开时不重试，按原错误分类处理；
-  4. 3xx 走 opener 路径；
+  4. 池化请求遇到 3xx 不自动跟随重定向；
   5. 用户中断时连接被关闭、不放回；
   6. 代理带凭据时不复用；
   7. 决策池仍拒绝非严格请求。
