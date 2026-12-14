@@ -798,10 +798,11 @@ def test_unconfirmed_tui_prepare_uses_original_finally_without_poll_or_host_term
     from agent_py_agent.agent.gateway_parts import request_http_client
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.settings import AgentConfig
-    from agent_py_agent.cli.chat_parts import gateway_client, tui_worker
+    from agent_py_agent.cli.chat_parts import gateway_client, tui_worker, tui_worker_paths
     from agent_py_agent.cli.chat_parts.plain_state import ChatJob
     from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
 
+    monkeypatch.setattr(tui_worker_paths, "_CONFIRM_REPLY_SECONDS", 0.05)
     runtime = TuiRuntime("unconfirmed-local")
     job = ChatJob(
         user="普通输入", show_prompt=False, inject=[], prompt_files=[], request_id="local-unknown"
@@ -862,14 +863,16 @@ def test_unconfirmed_tui_prepare_uses_original_finally_without_poll_or_host_term
     )
     tui_worker._tui_worker_body(cfg)
     assert calls[0] == "post" and len(summaries) == 1
-    request_id, = runtime._owned_gateway_requests
+    assert not runtime._owned_gateway_requests
     assert len(calls) == 2
+    request_id = calls[1][1]
+    assert request_id not in runtime._completed_gateway_requests
     assert calls[1][:2] == ("get", request_id)
     assert 0 < calls[1][2] <= 0.1
-    assert "受理未确认" in summaries[0].error and "请勿重发" in summaries[0].error
-    assert (
-        "这不表示宿主任务失败或未受理" in summaries[0].error and "gwreq-msg-" in summaries[0].error
-    )
+    assert summaries[0].outcome_unknown
+    shown = [b.text for b in runtime.store.snapshot().stable_blocks if b.role == "system"]
+    assert len(shown) == 1 and "没能确认" in shown[0]
+    assert "查询" not in shown[0] and request_id not in shown[0]
     assert (
         cfg.is_running_ref == [False]
         and cfg.pending_jobs_ref == [0]

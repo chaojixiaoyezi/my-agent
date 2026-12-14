@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import time
 from functools import partial
+from http.client import IncompleteRead
 from typing import TYPE_CHECKING, Any
 
 from .tui_runtime import TuiTurnSummary
@@ -34,6 +35,73 @@ _DIAGNOSTIC_ERROR_CODES = frozenset({
 })
 
 
+# 首次失联后仅给原观察器一段前台确认时间；之后由现有的同会话消息页继续显示。
+_CONFIRM_REPLY_SECONDS = 180.0
+_CONFIRM_RETRY_SECONDS = 5.0
+_CONFIRMING_REPLY = "正在确认这次回复，收到后会自动显示。"
+
+
+class _ConfirmationDenied(PermissionError):
+    def __init__(self, request_id):
+        self.request_id = request_id
+        super().__init__("没有权限确认这条消息的处理结果。")
+
+
+class _WaitExpired(Exception):
+    pass
+
+
+class _Confirmation:
+    """复用原 stop_event。初始正常观察不限总时长，首次超时后才启动单调时限。"""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.until = None
+
+    def begin(self):
+        if self.until is None:
+            self.until = time.monotonic() + _CONFIRM_REPLY_SECONDS
+            runtime = self.cfg.tui_runtime
+            if getattr(runtime, "notice_kind", lambda: "")() != "gateway_wait_timeout":
+                runtime.set_notice(
+                    _CONFIRMING_REPLY, duration_seconds=_CONFIRM_REPLY_SECONDS, notice_kind="gateway_wait_timeout",
+                )
+        self._check()
+
+    def _check(self):
+        if self.until is not None and time.monotonic() >= self.until:
+            raise _WaitExpired
+
+    def wait(self, seconds):
+        self._check()
+        if self.until is not None:
+            seconds = min(seconds, max(0.0, self.until - time.monotonic()))
+        return self.cfg.stop_event.wait(seconds)
+
+    def is_set(self):
+        self._check()
+        return self.cfg.stop_event.is_set()
+
+
+# 函数用途: 运输断开时复用同一观察器、请求编号、流游标与权限回调；交还后台页之前不释放显示权。
+def _observe_original(observe, request, window):
+    try:
+        while not window.is_set():
+            try:
+                response = observe(request)
+            except (TimeoutError, ConnectionError, IncompleteRead):
+                response = None
+            if response:
+                return response
+            if window.cfg.stop_event.is_set():
+                break
+            window.begin()
+            window.wait(_CONFIRM_RETRY_SECONDS)
+    except _WaitExpired:
+        return {}
+    raise InterruptedError("Gateway 请求观察已退出")
+
+
 # 已分配的 Gateway 请求只续接同一编号的观察；提交回执丢失时先只读查询。
 # 未提交请求仍检查服务；观察超时不是任务终态，页面存活时保留同一请求与流游标，不重提业务。
 # 函数用途: 持续等原请求的真实终态；长时间无活动只提示，退出页面及时停止观察，不取消服务端任务。
@@ -53,7 +121,7 @@ def _worker_gateway_path(
         raise InterruptedError("Gateway 请求观察已退出")
     network = network_gateway_observer(ctx.cfg.agent)
     if network is None and not str(getattr(ctx.job, "gateway_request_id", "") or "").strip() and not check_gateway_alive(ctx.cfg.paths):
-        raise RuntimeError("gateway 已停止。请先执行 my-agent gateway start")
+        raise RuntimeError("gateway 已停止，这条消息没有送达。")
     request_id, chunk_path, terminal_path = _submit_gateway_job(ctx)
     _publish_gateway_request_id(ctx, request_id)
     timeout = _gateway_timeout(ctx.cfg)
@@ -64,7 +132,9 @@ def _worker_gateway_path(
     try:
         # 宿主观察器仍受原审批 sink 与退出清理包围，不重投或取消服务端请求。
         observe = observer if observer is not None else network if network is not None else poll_gateway_chunks
-        response = observe(
+        window = _Confirmation(ctx.cfg)
+        response = _observe_original(
+            observe,
             GatewayChunkPollRequest(
                 chunk_path,
                 terminal_path,
@@ -80,15 +150,11 @@ def _worker_gateway_path(
                 ),
                 inactivity_timeout_seconds=max(0.0, timeout),
                 on_event=ctx.turn_adapter.on_gateway_event,
-                on_wait_timeout=partial(
-                    ctx.cfg.tui_runtime.set_notice,
-                    "暂未收到最终结果，继续等待原请求；无需重新发送。",
-                    duration_seconds=3.0,
-                    notice_kind="gateway_wait_timeout",
-                ),
-                is_wait_cancelled=ctx.cfg.stop_event.is_set,
-                wait_for_cancel=ctx.cfg.stop_event.wait,
-            )
+                on_wait_timeout=window.begin,
+                is_wait_cancelled=ctx.cfg.stop_event.is_set if network is None else window.is_set,
+                wait_for_cancel=window.wait,
+            ),
+            window,
         )
     finally:
         ctx.turn_adapter.clear_gateway_permission_sink()
@@ -96,9 +162,7 @@ def _worker_gateway_path(
     if ctx.cfg.stop_event.is_set():
         raise InterruptedError("Gateway 请求观察已退出")
     if not response:
-        raise TimeoutError(
-            f"gateway 请求等待超时: request_id={request_id} terminal={terminal_path}"
-        )
+        return "", False, TuiTurnSummary(ok=False, outcome_unknown=True)
     if not response.get("request_id"):
         # 失败诊断只回显公开 request_id；终态载荷常只有记录内部 id，这里补入本客户端提交并核验过的原请求编号。
         response = {**response, "request_id": request_id}
@@ -145,6 +209,15 @@ def _submit_new_gateway_job(cfg: Any, job: Any, turn_inject: list[str]):
         rich_transcript=job.rich_transcript,
         tui_streaming=job.tui_streaming,
     )
+    allocated = ""
+    runtime = getattr(cfg, "tui_runtime", None)
+
+    def reserve(rid):
+        nonlocal allocated
+        if callable(register := getattr(runtime, "register_gateway_request", None)):
+            register(rid)
+            allocated = rid
+
     try:
         request_id, chunk_path, _response_path = submit_chat_request(
             cfg.paths,
@@ -152,14 +225,68 @@ def _submit_new_gateway_job(cfg: Any, job: Any, turn_inject: list[str]):
             agent=cfg.agent,
             workspace_root=getattr(cfg.agent, "root", ""),
             workspace_roots=getattr(cfg.agent, "workspace_roots", None),
-            on_request_allocated=getattr(getattr(cfg, "tui_runtime", None), "register_gateway_request", None),
+            on_request_allocated=reserve,
         )
     except GatewayAskSubmissionUnconfirmed as error:
         request_id = error.request_id
-        probe_gateway_input_status(cfg.agent, request_id, stop_event=cfg.stop_event)
+        cfg.tui_runtime.set_notice(
+            _CONFIRMING_REPLY, duration_seconds=_CONFIRM_REPLY_SECONDS, notice_kind="gateway_wait_timeout",
+        )
+        try:
+            probe_gateway_input_status(cfg.agent, request_id, stop_event=cfg.stop_event)
+        except GatewayAskSubmissionUnconfirmed:
+            raise
+        except (PermissionError, ValueError, InterruptedError) as failure:
+            cfg.tui_runtime.clear_notice(expected_kind="gateway_wait_timeout")
+            if isinstance(failure, PermissionError):
+                raise _ConfirmationDenied(request_id) from None
+            raise
         chunk_path = gateway_chunk_path(cfg.paths, request_id)
+    except (PermissionError, ConnectionError, ValueError):
+        # 明确拒绝时不接回观察，也不能遗留提交前预留的显示权。
+        if allocated and callable(release := getattr(runtime, "release_gateway_request", None)):
+            release(allocated, replay_deferred=False, completed=False)
+        raise
     job.gateway_request_id = request_id
     return request_id, chunk_path, cfg.paths.terminal / f"{request_id}.json"
+
+
+# 函数用途: 初次确认耗尽后，沿已分配编号继续只读核验；拒绝、不匹配和退出都不能落入未授权观察。
+def _recheck_submission(cfg, job, error):
+    from ...agent.gateway_parts.request_http_client import GatewayAskSubmissionUnconfirmed
+    from .gateway_client import probe_gateway_input_status
+
+    window = _Confirmation(cfg)
+    window.until = time.monotonic() + _CONFIRM_REPLY_SECONDS
+    try:
+        while not window.wait(_CONFIRM_RETRY_SECONDS) and not window.is_set():
+            try:
+                probe_gateway_input_status(cfg.agent, error.request_id, stop_event=window)
+            except GatewayAskSubmissionUnconfirmed:
+                continue
+            except PermissionError:
+                raise _ConfirmationDenied(error.request_id) from None
+            job.gateway_request_id = error.request_id
+            return
+    except _WaitExpired:
+        raise error from None
+    finally:
+        cfg.tui_runtime.clear_notice(expected_kind="gateway_wait_timeout")
+    raise InterruptedError("Gateway 请求观察已退出")
+
+
+def _rejection_reason(error):
+    if error.error_code == "GATEWAY_INBOX_PAYLOAD_TOO_LARGE" or error.status == 413:
+        return "这条消息太长，没能送达，请缩短或拆成几条发送。"
+    if error.error_code == "GATEWAY_WORKSPACE_INVALID":
+        return "当前工作目录不可用，这条消息没能送达，请换一个可以使用的目录。"
+    if error.error_code == "INPUT_SUBMISSION_NOT_STARTED":
+        return "系统暂时无法保存消息，这条消息没有送达，请稍后再发一次。"
+    if error.error_code in {"GATEWAY_INBOX_SATURATED", "GATEWAY_INBOX_ADMISSION_BUSY", "GATEWAY_HTTP_BUSY"} or error.status in {429, 503}:
+        return "系统这会儿太忙，这条消息没有送达，请稍后再发一次。"
+    if error.status == 409:
+        return "这条消息与现有记录冲突，系统没有再次处理。"
+    return "系统没有接收这条消息，请核对当前会话和输入内容。"
 
 
 # LLM: stop/control只携带同canonical公式的请求ID作目标提示；执行权限仍由原宿主门核验，已知ID不证明已经受理。

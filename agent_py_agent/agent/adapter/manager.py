@@ -23,9 +23,10 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from functools import partial
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 from ..command_catalog import sensitive_command_name
 from ..common.authenticated_http import open_authenticated_request
@@ -483,6 +484,28 @@ def _gateway_identity_headers(msg: IncomingMessage, credentials: GatewayClientCr
     return headers
 
 
+# 函数用途: 普通消息回包中断时，只按原 HTTP 身份接回受理回执；不推断已入队，也不把控制指令当普通消息。
+def _unconfirmed_input(payload, msg):
+    from ..conversation.control_commands import parse_conversation_control
+    from ..gateway_parts.input_identity import http_input_identity
+
+    metadata = payload.get("metadata")
+    prompt = payload.get("prompt")
+    if not isinstance(metadata, dict) or not isinstance(prompt, str) or not prompt:
+        return None
+    if parse_conversation_control(prompt, reject_unknown_slash=True) is not None:
+        return None
+    request_id, _ = http_input_identity(
+        user_id=msg.user_id, channel=msg.channel,
+        conversation_id=payload.get("conversation_id") or metadata.get("channel_conversation_id") or "default",
+        message_id=metadata.get("message_id"),
+    )
+    if request_id:
+        return GatewayAskSubmission(request_id, status="delivery_unknown", ok=False,
+                                    input_state="pending", delivery_status="unknown")
+    return None
+
+
 # LLM: The initial watcher is selected only from Gateway's structured disposition/state. An ask
 # without an input receipt may still explicitly return queued status and therefore watch results.
 # 函数用途: 决定待回送记录先对账输入去向，还是直接等待任务结果。
@@ -580,7 +603,7 @@ def _gateway_ask_input_receipt(status: int, code: str) -> dict[str, object]:
     size_hint = "消息超过入队大小上限。请精简或拆分消息后重新发送。"
     argument_hint = "消息参数未通过校验。请核对当前会话和提交内容后重新发送。"
     known = {
-        "IDEMPOTENCY_CONFLICT": "消息标识或会话状态与现有请求冲突。请先用 /status 查看当前会话，需要重建时发送 /new，再发送新消息。",
+        "IDEMPOTENCY_CONFLICT": "消息标识与现有记录冲突，系统没有再次处理。",
         "GATEWAY_INBOX_PAYLOAD_TOO_LARGE": size_hint,
         "GATEWAY_WORKSPACE_INVALID": "工作目录无效或超出允许范围。请核对当前会话的工作区设置后重新发送。",
         "INVALID_ARGUMENTS": argument_hint,
@@ -592,7 +615,7 @@ def _gateway_ask_input_receipt(status: int, code: str) -> dict[str, object]:
         label = f"HTTP_{status}"
         guidance = {
             400: argument_hint,
-            409: "消息与当前请求状态冲突。请用 /status 查看当前会话，需要重建时发送 /new，再发送新消息。",
+            409: "消息与当前会话状态冲突，系统没有再次处理。",
             413: size_hint,
         }.get(status, "Gateway 拒绝了这条消息。请联系管理员核对 Gateway 接入配置后重新发送。")
     return {"ok": False, "kind": "input_error", "error_code": code or label,
@@ -1207,13 +1230,22 @@ class _GatewayReplyPollClient:
         except urllib.error.HTTPError as exc:
             denial_code = _gateway_poll_denial_code(exc)
             if _gateway_poll_http_wait(exc.code, denial_code):
+                if exc.code == 404 and pending.created_at > 0 and time.time() - pending.created_at >= 180:
+                    return "input_unconfirmed"
                 return "pending"
             raise GatewayReplyQuarantineError(
                 _gateway_poll_quarantine_reason("input_status", exc.code, denial_code),
                 denial_code,
                 _gateway_poll_quarantine_category(exc.code, denial_code),
             ) from exc
+        if body.get("request_id", pending.request_id) != pending.request_id:
+            raise ValueError("gateway input status response has different request_id")
         state = str(body.get("input_state") or "").strip().lower()
+        if state == "terminal_unknown" and body.get("request_id") == pending.request_id:
+            # 只有明确无挂靠目标的独立输入，才可接续原结果；插话不能误读另一回合。
+            if not pending.target_turn_id and body.get("target_turn_id") == "":
+                return "standalone_unknown"
+            return "input_unconfirmed"
         if state not in {
             "pending",
             "active_pending",
@@ -1318,6 +1350,9 @@ class _GatewayReplyPollClient:
         try:
             with open_authenticated_request(req, timeout=5) as resp:
                 body = json.loads(resp.read().decode("utf-8", "replace"))
+            if (resp.status == 200 and pending.watch_kind == "input_receipt"
+                    and (body.get("id") != pending.request_id or body.get("request_id", pending.request_id) != pending.request_id)):
+                return None
             if resp.status == 200 and (body.get("ok") or body.get("status") == "work_pending"):
                 text = _reply_text_with_host_notices(body)
                 if body.get("ok") and isinstance(text, str):
@@ -1892,6 +1927,13 @@ class ChannelManager:
 
             body = _gateway_http_error_body(exc)
             code = _structured_error_code(body.get("error_code"))
+            if exc.code >= 500 and body.get("effect_outcome") != "not_started" and (
+                code in {"INPUT_SUBMISSION_UNCONFIRMED", "INPUT_QUEUE_RECEIPT_FINALIZATION_FAILED"}
+                or body.get("reason_code") in ("HTTP_ACCEPTANCE_UNCONFIRMED", "HTTP_RESUME_UNAVAILABLE")
+                or body.get("effect_outcome") in ("unknown", "action_committed")
+            ):
+                if original := _unconfirmed_input(payload, msg):
+                    return original
             if exc.code == 503 and body.get("control_state") == "prepared":
                 exc.retry_notice = control_retry_notice(
                     code, body.get("delivery_status"), body.get("details"), body.get("message"),
@@ -1904,9 +1946,24 @@ class ChannelManager:
             if exc.quarantine_category == "auth":
                 raise _ask_auth_denial_error(code) from exc
             raise
+        except (URLError, TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
+                HTTPException, json.JSONDecodeError) as exc:
+            if isinstance(exc, URLError) and not isinstance(
+                exc.reason, (TimeoutError, ConnectionResetError, ConnectionAbortedError, BrokenPipeError, HTTPException)
+            ):
+                raise
+            if original := _unconfirmed_input(payload, msg):
+                return original
+            raise
+        if not isinstance(result, dict):
+            if original := _unconfirmed_input(payload, msg):
+                return original
+            raise ValueError("invalid gateway response")
         request_id = str(result.get("request_id") or "").strip()
         status = str(result.get("status") or "queued").strip().lower()
         if not request_id and status != "control":
+            if original := _unconfirmed_input(payload, msg):
+                return original
             logger.error('gateway /ask 未返回 request_id result_type=%s', type(result).__name__)
         return GatewayAskSubmission(
             request_id=request_id,
