@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, TypeVar
 
 from ..common.heartbeat import process_start_time, windows_process_alive
 from ..common.json_io import check_io_deadline
+from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..observability import health_metrics
 from ..runtime_errors import DataCorruptionError
 from ..settings.defaults import DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS
@@ -48,6 +49,7 @@ _ABORTED_TICKETS_LIMIT = 4096
 _RETURN_ROOTS_COUNT = 8
 # 同一 Gateway 入箱账本持续复核失败时两次告警之间的最短间隔。
 _INBOX_RECHECK_WARNING_SECONDS = 30.0
+_RECHECK_CODE = "GATEWAY_INBOX_RECHECK_DEFERRED"
 _RECHECK_WARNED_AT: OrderedDict[Path, float] = OrderedDict()
 # 网关入队达到容量上限时建议客户端等待的时间。
 _INBOX_RETRY_AFTER = 2  # 健康 D09 完成吞吐约 0.59 请求/秒，跨一个完成窗口后再重试。
@@ -612,6 +614,46 @@ def _reservation_left_inbox(paths, request_id, owner, source, pid, started, tick
     return aborted or _original_process_is_gone(pid, started)
 
 
+# 截止、换代等只读失败没有原生 SQLite 原因；投影异常的属性存在但为 None，不是忙锁证据。
+def _ledger_failure_details(exc: BaseException) -> tuple[int | None, bool]:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if type(code) is not int:
+        code = None
+    busy = (isinstance(exc, (BlockingIOError, TimeoutError))
+            or (code is not None and (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)))
+    return code, busy
+
+
+# 投影 reason 不是强制枚举；诊断只允许直接暴露只读层定义的原因码。
+def _projection_reason(exc: ProjectionReadUnavailableError) -> str:
+    from ..io.sqlite_pool import SQLITE_READ_CAPACITY_REASONS
+
+    reason = exc.reason
+    if type(reason) is str and (reason in SQLITE_READ_CAPACITY_REASONS or reason in {
+        "projection_read_deadline", "projection_generation_changed", "projection_file_missing",
+        "projection_permission_repair_required", "projection_path_access_denied", "projection_path_unverified",
+        "fd_open_exhausted", "sqlite_read_busy", "sqlite_hot_journal", "recovery_pending", "schema_unavailable",
+    }):
+        return reason
+    return "unverified_read"
+
+
+def _warn_recheck(paths: GatewayPaths, stage: str, error_type: str, reason: str, sqlite_code: int | None) -> None:
+    with _ABORTED_TICKETS_LOCK:
+        now = time.monotonic()
+        last = _RECHECK_WARNED_AT.get(paths.root)
+        if last is not None and now - last < _INBOX_RECHECK_WARNING_SECONDS:
+            return
+        _RECHECK_WARNED_AT[paths.root] = now
+        _RECHECK_WARNED_AT.move_to_end(paths.root)
+        if len(_RECHECK_WARNED_AT) > _RETURN_ROOTS_COUNT:
+            _RECHECK_WARNED_AT.popitem(last=False)
+    logging.getLogger(__name__).warning(
+        "%s stage=%s error_type=%s reason=%s sqlite_code=%s 入箱归还未确认，保留票据等待自动复核",
+        _RECHECK_CODE, stage, error_type, reason, sqlite_code,
+    )
+
+
 def reconcile_gateway_inbox(paths: GatewayPaths, *, limit: int, slice_ms: int) -> float | None:
     """取半页即时提示并为持久到期票保留位置。返回下次复核前的最长等待秒数。"""
     limit = min(_RECHECK_LIMIT, max(1, limit))
@@ -623,27 +665,21 @@ def reconcile_gateway_inbox(paths: GatewayPaths, *, limit: int, slice_ms: int) -
     except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as exc:
         from .loop_health import loop_health
 
-        code = "GATEWAY_INBOX_RECHECK_DEFERRED"
-        sqlite_code = getattr(exc, "sqlite_errorcode", 0)
-        if (isinstance(exc, (BlockingIOError, TimeoutError))
-                or (sqlite_code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)):
+        sqlite_code, busy = _ledger_failure_details(exc)
+        projection = isinstance(exc, ProjectionReadUnavailableError)
+        reason = _projection_reason(exc) if projection else "ledger_unverified"
+        if busy or (projection and exc.retryable is True):
             loop_health.note_loop_deferral("dispatcher")
         else:
-            loop_health.note_loop_error("dispatcher", code, exc)
-        with _ABORTED_TICKETS_LOCK:
-            now = time.monotonic()
-            last = _RECHECK_WARNED_AT.get(paths.root)
-            warn = last is None or now - last >= _INBOX_RECHECK_WARNING_SECONDS
-            if warn:
-                _RECHECK_WARNED_AT[paths.root] = now
-                _RECHECK_WARNED_AT.move_to_end(paths.root)
-                if len(_RECHECK_WARNED_AT) > _RETURN_ROOTS_COUNT:
-                    _RECHECK_WARNED_AT.popitem(last=False)
-        if warn:
-            logging.getLogger(__name__).warning(
-                "%s error_type=%s sqlite_code=%s 入箱归还未确认，保留票据等待自动复核",
-                code, type(exc).__name__, sqlite_code,
-            )
+            # 健康摘要会展示异常消息；投影读只保留结构化原因，不转发底层路径和详情。
+            diagnostic = exc
+            if projection:
+                diagnostic = ProjectionReadUnavailableError(
+                    f"{_RECHECK_CODE} reason={reason} sqlite_code={sqlite_code}",
+                    reason=reason, sqlite_errorcode=sqlite_code,
+                )
+            loop_health.note_loop_error("dispatcher", _RECHECK_CODE, diagnostic)
+        _warn_recheck(paths, "ledger", type(exc).__name__, reason, sqlite_code)
         # 不把账本故障当作即时待办。回执仍独立推进，空载时沿车道原有上限退避。
         return None
     return wait
@@ -769,6 +805,7 @@ def _reap_page(paths, limit, hints=None, slice_ms=None):
         deadline = min(deadline, time.monotonic() + slice_ms / 1000)
     retire, defer = [], []
     interrupted = None
+    ticket_warning = None
     for request_id, ticket, owner, source, pid, started in due:
         if time.monotonic() >= deadline:
             break
@@ -777,7 +814,10 @@ def _reap_page(paths, limit, hints=None, slice_ms=None):
             transitioned = _reservation_left_inbox(paths, request_id, owner, source, pid, started, ticket, deadline)
             # 状态读取期间可能回队，写入时仍须按原票据做 CAS。
             transitioned = transitioned and not _is_regular(paths.inbox / f"{request_id}.json")
-        except (OSError, ValueError, DataCorruptionError, sqlite3.Error):
+        except (OSError, ValueError, DataCorruptionError, sqlite3.Error) as exc:
+            if ticket_warning is None and isinstance(exc, ProjectionReadUnavailableError):
+                # 沿用逐票延期；只留本页第一条结构化原因，完成后续票据核验和 CAS 再报告。
+                ticket_warning = type(exc).__name__, _projection_reason(exc), _ledger_failure_details(exc)[0]
             transitioned = False
         if time.monotonic() >= deadline:
             if maintenance and transitioned:
@@ -808,6 +848,8 @@ def _reap_page(paths, limit, hints=None, slice_ms=None):
             _ABORTED_TICKETS.pop(ticket, None)
     if maintenance:
         _finish_hints(paths, hints, due, retire, defer, interrupted)
+    if ticket_warning is not None:
+        _warn_recheck(paths, "ticket", *ticket_warning)
     return released, 0.0
 
 
@@ -854,12 +896,9 @@ def reserve_gateway_inbox(paths: GatewayPaths, payload: dict, *, source: str):
             if not refusal.retryable or not _reap(paths):
                 raise
             ticket = _admit(paths, policy, request_id, owner, size, source)
-    except (BlockingIOError, TimeoutError) as exc:
-        raise GatewayInboxRefused("GATEWAY_INBOX_ADMISSION_BUSY") from exc
     except (sqlite3.Error, OSError, ValueError) as exc:
-        sqlite_code = getattr(exc, "sqlite_errorcode", 0) & 255
-        code = ("GATEWAY_INBOX_ADMISSION_BUSY" if sqlite_code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
-                else "GATEWAY_INBOX_ADMISSION_UNAVAILABLE")
+        _, busy = _ledger_failure_details(exc)
+        code = "GATEWAY_INBOX_ADMISSION_BUSY" if busy else "GATEWAY_INBOX_ADMISSION_UNAVAILABLE"
         raise GatewayInboxRefused(code) from exc
     try:
         yield
