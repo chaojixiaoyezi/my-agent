@@ -483,7 +483,9 @@ def _auto_recover_unknown_for_foreground_user_turn(agent, repo, row, params: Run
             thread_id=thread_id, attempt_ids=pending,
         )
 
+    # 原请求的自动接班不是用户的新消息，不可替人放弃本线程主、子链的未知操作。
     if (str(getattr(params, "source", "") or "") != "gateway"
+            or getattr(params, "restart_read_only", False)
             or int(getattr(params, "continuation_seq", 0) or 0) != 0
             or int(getattr(params, "compact_auto_continue_depth", 0) or 0) != 0
             or not bool(getattr(getattr(agent, "config", None), "foreground_unknown_auto_recover", True))

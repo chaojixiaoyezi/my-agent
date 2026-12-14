@@ -10,6 +10,7 @@ from __future__ import annotations
 
 # 已知 cause 的提示；宿主停机准入拒绝的回合重启后按 gateway_restart / gateway_safe_restart 续跑，和进程消失的回合同一句话。
 TURN_RESUMED_NOTICES = {
+    "gateway_shutdown": "服务刚刚重启，正在自动接着处理这一轮，你不用重发。",
     "gateway_safe_restart": "Gateway 安全重启打断了这一轮，已进入恢复流程。",
     "gateway_restart": "Gateway 重启打断了这一轮，已进入恢复流程。",
     "processing_lease_expired": "这一轮执行超时中断，Gateway 已进入恢复流程。",

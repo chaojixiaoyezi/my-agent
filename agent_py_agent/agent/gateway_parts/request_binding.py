@@ -636,6 +636,22 @@ def record_capability_presentation_observation(context: object, observation: dic
     context.request[CAPABILITY_OBSERVATION_KEY] = saved[CAPABILITY_OBSERVATION_KEY]
 
 
+def gateway_lane_recovery_predecessor(request: dict, request_id: str) -> dict:
+    """接续车道不接任未决工具。车道前任必须有原请求、原线程的独立重启见证。"""
+    predecessor = gateway_runtime_recovery_predecessor(request, request_id)
+    marker = request.get("active_turn_recovery")
+    if not predecessor or "lane_predecessor" not in marker:
+        return predecessor
+    lane = marker["lane_predecessor"]
+    dead_epoch = marker.get("dead_lease_epoch")
+    if (not isinstance(lane, dict) or type(dead_epoch) is not int or type(lane.get("lease_epoch")) is not int
+            or not 0 < lane["lease_epoch"] <= dead_epoch <= request["lease_epoch"]
+            or not isinstance(lane.get("execution_attempt_id"), str) or not lane["execution_attempt_id"]
+            or (lane["lease_epoch"] == dead_epoch) != (lane["execution_attempt_id"] == marker.get("dead_execution_attempt_id"))):
+        return {}
+    return lane
+
+
 # LLM: Transport owns this persisted projection, RuntimeDB owns the identity. Validate request
 # and transport-attempt provenance before passing any field to recovery or a resumed RunParams.
 # 函数用途: 读取已绑定的执行身份，拒绝错请求、错代次或残缺凭据，不解析模型正文。
@@ -827,7 +843,7 @@ def _pinned_lane_acquire(transition, thread_id: str, expected_identity: dict, ph
     with transition.scope(phase) as fresh:
         if gateway_conversation_execution_identity(fresh) != expected_identity:
             raise InterruptedError("Gateway 执行车道的请求代次已变化。")
-        predecessor = gateway_runtime_recovery_predecessor(fresh, transition.request_id)
+        predecessor = gateway_lane_recovery_predecessor(fresh, transition.request_id)
         binding = fresh.get("conversation_claim")
         outcome = fresh.get("execution_outcome")
         if (predecessor and not (isinstance(outcome, dict) and outcome.get("status") == "unknown")

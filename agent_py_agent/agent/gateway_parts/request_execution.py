@@ -279,6 +279,7 @@ class _GatewayRunParamsRequest:
 
 @dataclass
 class _GatewayRunParams(RunParams):
+    restart_read_only: bool = field(default=False, kw_only=True, repr=False)
     # 阶段计时只沿宿主运行参数传递，不写入任务属性或恢复记录。
     stages: dict[str, object] | None = field(default=None, kw_only=True, repr=False, compare=False)
 
@@ -406,8 +407,12 @@ def _update_response_from_result(response: dict, result, request: dict) -> None:
         result, public_response=public_response, channel_delivery=public_delivery,
     ))
 
+    if getattr(result, "runtime_source", "") == "gateway_restart_check":
+        response.update(side_effect_state="unknown", effect_outcome="unknown")
     if response_renderer.is_silent_user_stop(result):
         _apply_cancelled_gateway_response(response, delivery=public_delivery)
+        if getattr(result, "runtime_source", "") == "input_dependency":
+            response["runtime_source"] = "input_dependency"
 
 
 # LLM: 续跑回合（gateway_request_is_active_turn_recovery，只认 recovery 写下的结构化标记）在最终结果 channel_delivery.host_notices
@@ -421,7 +426,8 @@ def _turn_resumed_host_notice(request: dict, request_id: str) -> HostNotice | No
     if isinstance(marker, dict) and marker.get("update_notice") is False:
         return None
     cause = str(marker.get("cause") or "").strip() if isinstance(marker, dict) else ""
-    return host_notice("gateway_turn_resume", cause or "resumed", turn_resumed_notice_text(cause))
+    display = "gateway_shutdown" if request.get("interruption_reason") == "gateway_shutdown" else cause
+    return host_notice("gateway_turn_resume", cause or "resumed", turn_resumed_notice_text(display))
 
 
 # LLM: Gateway 客户端不需要服务器 path；跨轮复用引用只进 owner transcript metadata，不进公开响应。
@@ -698,7 +704,7 @@ def _execute_gateway_conversation_turn_steps(
     *, observer=None, park=True,
 ):
     request = context.request
-    delegated_read_only = request_context.gateway_request_delegated_read_only(request)
+    delegated_read_only = request_context.gateway_request_delegated_read_only(request) or _restart_read_only(request)
     confirmed_workspace = _revalidate_gateway_execution_workspace(context, conversation)
     if confirmed_workspace is not None:
         _accepted_gateway_workspace_ref(context, confirmed_workspace, None)
@@ -969,7 +975,10 @@ def _run_gateway_turn_with_conversation_compact_steps(
     request = context.request
     current = conversation
     carried_archive_tool_calls = _gateway_recovered_active_turn_tool_calls(context)
-    _recover_gateway_active_turn_authority(context, carried_archive_tool_calls)
+    check_receipt = _recover_gateway_active_turn_authority(context, carried_archive_tool_calls, conversation)
+    if check_receipt:
+        result = yield from _explain_missing_receipt_steps(context, conversation, prompt, park=park)
+        return result, conversation
     carried_active_turn_user_inputs: list[dict[str, object]] = []
     native_compact_carry = None
     runtime_rejected_actions: list[dict[str, str]] = []
@@ -1206,6 +1215,61 @@ def _gateway_recovered_active_turn_tool_calls(
         ) from exc
 
 
+def _explain_missing_receipt_steps(context, conversation, prompt, *, park):
+    """沿当前会话和模型解释已保存的事实；即使模型提出调用，也没有工具、重放、派工或释放旧执行权的出口。"""
+    from ..conversation.auxiliary_model_call import (
+        AuxiliaryModelCallRequest,
+        auxiliary_outer_wall_limits,
+        generate_auxiliary_model_response,
+        park_auxiliary_call_steps,
+    )
+    from ..core import AgentRunResult
+
+    rid = context.request_id
+    binding = request_binding.gateway_runtime_authority(context.request, rid)
+    transport = context.request["execution_attempt_id"]
+    transition = request_binding.GatewayActiveTurnTransition(context.request_path, rid, transport)
+
+    def check_claim():
+        # 与正常入口用同一请求事务。只在原车道提交模型与接收文本，不持锁等待。
+        with transition.scope("reserve") as row:
+            if (row.get("tool_stop_fence") or row.get("runtime_authority") != binding
+                    or row.get("lease_epoch") != context.request.get("lease_epoch")
+                    or row.get("lease_owner") != context.request.get("lease_owner")
+                    or row.get("conversation_claim") != context.request.get("conversation_claim")):
+                raise InterruptedError("服务重启后的核对已停止。")
+
+    check_claim()
+    repo = context.agent.subagents.runtime_db
+    operations = repo.unsettled_attempt_operations(binding["attempt_id"])
+    request = AuxiliaryModelCallRequest(
+        context.agent, json.dumps({
+            "原请求": prompt, "已保存摘要": conversation.compact_summary,
+            "正在核对的操作": [item["operation_type"] for item in operations],
+        }, ensure_ascii=False),
+        system_instruction="服务重启时上一步结果未知，不能假设成功或失败。你可以核对已保存的信息。"
+                           "不要重做、调用工具或另派任务。向用户说明能确认的进度和需核实的结果，不要让用户输入命令。",
+        request_id=rid, thread_id=conversation.thread_id, task_id=binding["task_id"],
+        run_id=binding["run_id"], attempt_id=transport, purpose="gateway_restart_check",
+    )
+    if park:
+        timeout, bounded = auxiliary_outer_wall_limits(context.agent)
+        reply = yield from park_auxiliary_call_steps(
+            "restart-check:" + transport, partial(generate_auxiliary_model_response, request),
+            agent=context.agent, timeout=timeout, has_deadline=bounded,
+        )
+    else:
+        reply = generate_auxiliary_model_response(request)
+    check_claim()
+    text = "服务重启时，上一步的结果未知。我没有重复操作。"
+    if (reply.runtime_status == "ok" and not reply.tool_use_blocks and not reply.truncated
+            and not reply.tool_protocol_violations and reply.text.strip()):
+        text += "\n" + reply.text.strip()
+    else:
+        text += "目前没有足够的记录确认是否生效，已暂停。"
+    return AgentRunResult(prompt, text, reply.backend, 0, runtime_source="gateway_restart_check")
+
+
 # LLM: The transport marker only identifies the reclaimed request. RuntimeDB independently proves
 # exact task+run ownership and complete terminal operation records before releasing UNKNOWN. Keep
 # this bridge before agent.run so generic authority binding remains fail-closed for every other case.
@@ -1215,14 +1279,18 @@ def _gateway_recovered_active_turn_tool_calls(
 def _recover_gateway_active_turn_authority(
     context: request_context.GatewayAskRunContext,
     carried_archive_tool_calls: list[dict[str, object]],
-) -> None:
+    conversation=None,
+) -> bool | None:
     if not request_binding.gateway_request_is_active_turn_recovery(context.request, context.request_id):
-        return
+        return None
     repo = getattr(getattr(context.agent, "subagents", None), "runtime_db", None)
     recover = getattr(repo, "recover_recorded_active_turn_attempt", None)
     if not callable(recover):
-        return
+        if _restart_read_only(context.request) and context.request.get("runtime_authority"):
+            raise ConversationPersistenceError("找不到原操作记录，已暂停，不会重复操作。")
+        return None
     runtime = request_binding.gateway_runtime_authority(context.request, context.request_id)
+    restart_binding = runtime if _restart_read_only(context.request) else None
     if not runtime:
         # 旧请求只沿用其原有精确 task+request 证明，不能按最新 run 或展示路径猜另一个执行。
         runtime = context.request.get("conversation_runtime")
@@ -1241,6 +1309,10 @@ def _recover_gateway_active_turn_authority(
         if previous is not None and previous != facts:
             raise ConversationPersistenceError("当前回合工具记录互相冲突，已停止自动续跑")
         operation_facts[operation_id] = facts
+    if restart_binding and conversation is not None:
+        if recovery_module.restart_needs_receipt_check(context, conversation, repo, restart_binding, operation_facts):
+            # 不能先把尚未确认的执行按“已记录”结清再去说明；核对分支始终不接手旧执行。
+            return True
     result = recover(
         task_id=task_id,
         run_id=str(runtime.get("run_id") or context.request_id),
@@ -1251,9 +1323,9 @@ def _recover_gateway_active_turn_authority(
     )
     recovery_status = str(result.get("status") or "")
     if recovery_status in {"recovered", "not_required"}:
-        return
-    if recovery_status == "absent" and not carried_archive_tool_calls:
-        return
+        return None
+    if recovery_status == "absent" and not carried_archive_tool_calls and not restart_binding:
+        return None
     # 诊断同时给出网关侧身份：发布绑定的执行代次、当前认领的执行代次与租约代次，配合 RuntimeDB 的 binding_mismatch
     # 能直接看出是哪一个 ID 变了（60-TUI w39 的回执只有 execution_binding_changed，无法区分）。
     result = {**result, "gateway_binding": _gateway_binding_diagnostics(context.request, runtime)}
@@ -1304,7 +1376,9 @@ def _publish_gateway_turn_resumed(writer: BufferedChunkStreamWriter, request: di
         return
     marker = request.get("active_turn_recovery")
     options = {"silent": True} if isinstance(marker, dict) and marker.get("update_notice") is False else {}
-    writer.write_turn_resumed(str(marker.get("cause") or "") if isinstance(marker, dict) else "", **options)
+    cause = str(marker.get("cause") or "") if isinstance(marker, dict) else ""
+    display = "gateway_shutdown" if request.get("interruption_reason") == "gateway_shutdown" else cause
+    writer.write_turn_resumed(display, **options)
 
 
 def _acknowledge_gateway_history_preparation(context, conversation):
@@ -1390,6 +1464,16 @@ def _gateway_bot_execution_params(inputs, policy, attrs):
     return ([] if inputs.request.get("host_im_task_ack") else names), frozen, attrs, boundary
 
 
+def _restart_read_only(request: dict) -> bool:
+    """同一回合重启不是新的操作授权。旧版本的重排只有 cause，后续供应商重排保留限制。"""
+    marker = request.get("active_turn_recovery")
+    return request.get("restart_read_only") is True or (
+        isinstance(marker, dict) and marker.get("cause") in (
+            "gateway_restart", recovery_module.GATEWAY_SAFE_RESTART_CAUSE, "processing_lease_expired",
+        )
+    )
+
+
 # LLM: 仅已核canonical owner/线程/代次的Bot策略可启用原快照交集；普通插件tool_names非空继续失败关闭。
 # LLM: 离线/根/预算仅从已核receipt冻结为宿主参数；约束投影进attrs但不从模型attrs反授执行权。
 # 函数用途: 在原worker参数接缝应用Bot工具与目录预算限制，不扩大handler或使用旧成员资格。
@@ -1397,7 +1481,8 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
     request = inputs.request
     context = inputs.context
     conversation = inputs.conversation
-    delegated_read_only = request_context.gateway_request_delegated_read_only(request)
+    restart_read_only = _restart_read_only(request)
+    delegated_read_only = request_context.gateway_request_delegated_read_only(request) or restart_read_only
     attrs = _gateway_run_task_attributes(conversation, request, context.request_id)
     if isinstance(request.get("host_im_task_ack"), dict):
         attrs = {**(attrs or {}), "host_im_task_ack": dict(request["host_im_task_ack"])}
@@ -1431,6 +1516,9 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
     references = _gateway_message_references(request, conversation)
 
     injections = request_prompt.gateway_injections(request, conversation)
+    if restart_read_only:
+        injections.append("服务重启后正在接着处理原任务。请根据已保存的历史继续，只做只读核对；"
+                          "不要重复已经发起的操作，也不要另派任务。需要新操作时先告诉用户原因。")
     quoted = quoted_context.quoted_context_facts(context.agent, request, conversation, references=references)
     if quoted:
         # 原引用身份先核验；正文只进入本轮易变输入，不进入属性、历史或固定前缀。
@@ -1472,6 +1560,7 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
     return params_type(
         **({"bot_execution_policy": bot_policy} if bot_policy is not None else {}),
         stages=context.stages,
+        restart_read_only=restart_read_only,
         delegated_read_only=delegated_read_only,
         inject=injections,
         allowed_tools=allowed_tools,
@@ -1493,7 +1582,7 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
         on_chunk=context.on_chunk,
         root_user_prompt=inputs.prompt,
         task_attributes=attrs,
-        host_foreground_interactive=_gateway_foreground_interactive(inputs, actor),
+        host_foreground_interactive=not restart_read_only and _gateway_foreground_interactive(inputs, actor),
         host_channel_actor=actor,
         host_message_references=references,
         host_message_context=host_input,
@@ -2039,6 +2128,10 @@ def _apply_gateway_request_failure(agent, context, response, error):
         GatewayHistoryRepairUnsettledError,
     )
 
+    if (isinstance(error, ConversationPersistenceError) and _restart_read_only(context["request"])
+            and not isinstance(error.__cause__, (OSError, sqlite3.Error, DataCorruptionError))):
+        response.update(user_error="服务重启后，暂时核对不上原会话或操作记录。已暂停，不会重复操作。"
+                        "如果你愿意，我可以帮你核对已有结果。", effect_outcome="unknown")
     if isinstance(error, GatewayHistoryRecoveryProofUnavailable):
         response["user_error"] = "旧回合执行证明无法核对，本次未再次调用模型。请核实原请求的执行记录后再恢复。"
         response["effect_outcome"] = "unknown"
@@ -2112,8 +2205,10 @@ def _handle_gateway_request_steps(
     response = context["response"]
     response["owner_id"] = _executing_owner_id(agent)
     skip_execution = context.get("skip_execution")
-    if not skip_execution and request_binding.gateway_cancel_requested(request_path, context["request_id"]):
+    if not skip_execution and ((_restart_read_only(context["request"]) and _has_user_stop(context["request"]))
+                               or request_binding.gateway_cancel_requested(request_path, context["request_id"])):
         _apply_cancelled_gateway_response(response)
+        response["interruption_reason"] = "request_cancelled"
         skip_execution = True
     if skip_execution:
         _finalize_gateway_response(context, response)
@@ -2198,9 +2293,7 @@ def _handle_gateway_request_steps(
             cleanup_only = retirement_observation.pending_error is failure and failure is not None
             with _measure_gateway_stage(stage_timings, "resume_check_ms"):
                 skip_resume = uncertain or cleanup_only or history_preparation_pending
-                restart_marker = None if skip_resume else (
-                    _host_shutdown_resume_marker(failure, request_path, context["request_id"])
-                    or _host_stop_drained_resume_marker(context, response, failure))
+                restart_marker = None if skip_resume else _checkpoint_restart(context, response, failure)
                 resume_marker = None if skip_resume else restart_marker if restart_marker is not None else _provider_transient_turn_resume_marker(
                     agent, context, response, chunk_writer, failure=failure
                 )
@@ -2234,11 +2327,11 @@ def _handle_gateway_request_steps(
 # LLM: 实际设施未知先核原合同；pure退休只有原词法观察可写同claim未知；不恢复Params、不替换异常，普通错误沿原response。
 # 函数用途: 为原请求catch记录准确未知观察，告诉外层保同异常到原Future并跳过正常收尾。
 def _observe_gateway_execution_failure(agent, context, response, error):
+    from ..common.cancellation import ToolCancelled
     from ..conversation.agent_tool_approval import (
         approval_retirement_obligation,
         find_approval_retirement_error,
     )
-    from ..conversation.compact_guard import CompactInterruptedByUser
     from .request_errors import request_resource_exit_unconfirmed
 
     request, path = context["request"], context["request_path"]
@@ -2267,13 +2360,26 @@ def _observe_gateway_execution_failure(agent, context, response, error):
     if request_resource_exit_unconfirmed(error) or debt is not None:
         # 外层错误不冒充原native写诊断/收口；只保原异常链与Future，不能将清理故障洗成ordinary终态。
         return True
-    if (type(error) is request_errors.GatewayStoppedBeforeRuntimeBinding and _matches_original_runtime_stop(context, error)
-            or isinstance(error, CompactInterruptedByUser)
-            and _compact_request_stopped(path, context["request_id"])):
+    from ..conversation.compact_guard import CompactInterruptedByUser
+    from .request_continuation import request_host_stop_drained
+
+    binding_stop = type(error) is request_errors.GatewayStoppedBeforeRuntimeBinding
+    stop_signal = (isinstance(error, CompactInterruptedByUser)
+                   or isinstance(error, (InterruptedError, ToolCancelled)) and (
+                       request_host_stop_drained() or _restart_read_only(request)))
+    if (_matches_original_runtime_stop(context, error) if binding_stop else
+            stop_signal and _request_stopped(path, context["request_id"])):
         _apply_cancelled_gateway_response(response)
         response["interruption_reason"] = "request_cancelled"
         return False
-    if isinstance(error, InterruptedError) and _apply_model_wait_interruption(context, response):
+    if not binding_stop and isinstance(error, (InterruptedError, ToolCancelled)):
+        if _apply_model_wait_interruption(context, response):
+            return False
+        if request_host_stop_drained():
+            _apply_host_shutdown_interruption(response)
+            return False
+    if model_call_ledger.find_model_call_admission_error(error) is not None:
+        _apply_host_shutdown_interruption(response)
         return False
     _apply_gateway_request_failure(agent, context, response, error)
     if response.get("error_code") == "UNKNOWN_ERROR":
@@ -2318,9 +2424,15 @@ def _matching_model_wait_closeout(context) -> dict | None:
             or any(type(marker.get(k)) is not type(request.get(k)) or marker.get(k) != request.get(k)
                    for k in ("execution_attempt_id", "lease_epoch", "lease_owner"))):
         return None
-    if marker["phase"] == "stop" and current.get("cancel_requested") is True:
+    if marker["phase"] == "stop" and _has_user_stop(current):
         return {**marker, "reason": "request_cancelled"}
     return marker
+
+
+def _apply_host_shutdown_interruption(response):
+    """服务关闭是可恢复的系统中断，不是用户停止或未分类的请求错误。"""
+    response.update(ok=False, status="interrupted", error_code="INTERRUPTED", response="", error="",
+                    interruption_reason="gateway_shutdown", user_error="服务正在重启，稍后会自动接着处理。")
 
 
 def _apply_model_wait_interruption(context, response) -> bool:
@@ -2329,57 +2441,61 @@ def _apply_model_wait_interruption(context, response) -> bool:
         return False
     reason = marker.get("reason") or "request_cancelled"
     if reason == "gateway_shutdown":
-        response.update(ok=False, status="interrupted", error_code="INTERRUPTED", response="",
-                        user_error="Gateway 关闭时中断了本轮模型调用。请查看本轮已执行的操作后再继续。")
+        _apply_host_shutdown_interruption(response)
     else:
         _apply_cancelled_gateway_response(response)
     response["interruption_reason"] = reason
     return True
 
 
-# LLM: I4（第 8 条②，统一续跑规则）：宿主停机准入拒绝（find_model_call_admission_error，只沿显式原因链）打断的回合不写失败终态，
-#   原样留在 processing，和随进程消失的回合走同一条重启恢复（recovery 按死进程重排、续跑时写 turn_resumed 边界并给 IM 补宿主提示）。
-#   用户已对这条请求发过停止（cancel_requested）时以用户为准，返回 None、照常按取消收尾。只读结构化事实，不读异常文本。
-# 函数用途: 判断这次失败要不要留给重启续跑；要就返回结构化标记（准入拒绝码与关门原因码），否则 None。
-def _host_shutdown_resume_marker(failure: Exception | None, request_path: Path, request_id: str) -> dict | None:
-
-    admission = model_call_ledger.find_model_call_admission_error(failure)
-    if admission is None or request_binding.gateway_cancel_requested(request_path, request_id):
-        return None
-    return {"schema_version": "gateway_restart_resume.v1", "error_code": admission.error_code,
-            "reason_code": admission.closure.error_code}
-
-
 def _has_user_stop(current: dict) -> bool:
-    # 停止先发布工具栅栏，再投递取消；两者间的压缩检查也是正常的用户中断。
-    return current.get("cancel_requested") is True or bool(current.get("tool_stop_fence"))
+    from .request_continuation import user_stop_requested
+
+    return user_stop_requested(current)
 
 
-def _compact_request_stopped(path: Path, request_id: str) -> bool:
-    report = read_json_snapshot(path, context="gateway.control.compact.stop")
+def _request_stopped(path: Path, request_id: str) -> bool:
+    report = read_json_snapshot(path, context="gateway.control.stop")
     current = report.payload
     return (report.load_error is None and bool(current)
             and str(current.get("id") or path.stem) == request_id and _has_user_stop(current))
 
 
-# LLM: I4 同一续跑规则也覆盖被宿主停机排空打断的回合：本请求续片已被宿主停机排空取消（续片结构化事实，见
-#   request_continuation.request_host_stop_drained），回合以中断收尾（InterruptedError，或工具轮把取消收成的 interrupted 结果），
-#   且用户未对它发停止（cancel_requested / tool_stop_fence）时，不写 interrupted 终态、原样留在 processing，由下一代 Gateway
-#   启动恢复按原安全核对（同代、未启动变更型工具、未知写入 fail-closed、续跑上限）重排。真正完成的结果照常收口。
-#   只读结构化事实，不读异常文本；读不到当前请求时按原规则收口。
-# 函数用途: 判断被宿主停机排空打断的回合要不要留给重启续跑；要就返回续跑标记，否则 None。
-def _host_stop_drained_resume_marker(context, response: dict, failure: Exception | None) -> dict | None:
-    from .request_continuation import request_host_stop_drained
+def _checkpoint_restart(context, response, failure):
+    """只认原请求续片的停机或模型准入关门。成功、输入换代、用户取消和未知物理退出都不走这里。"""
+    from .queue_service import GatewayClaim
+    from .request_continuation import checkpoint_host_stop, request_host_stop_drained
 
-    interrupted = isinstance(failure, InterruptedError) or (failure is None and response.get("status") == "interrupted")
-    if not interrupted or not request_host_stop_drained():
+    admission = model_call_ledger.find_model_call_admission_error(failure)
+    if response.get("interruption_reason") == "request_cancelled":
         return None
-    report = read_json_snapshot(context["request_path"], context="gateway.host_stop.resume")
-    current = report.payload
-    if report.load_error is not None or _has_user_stop(current):
+    stopped_result = (failure is None and response.get("status") == "interrupted"
+                      and response.get("runtime_source") != "input_dependency" and request_host_stop_drained())
+    if not (admission or stopped_result or response.get("interruption_reason") == "gateway_shutdown"):
         return None
-    return {"schema_version": "gateway_restart_resume.v1", "error_code": "INTERRUPTED",
-            "reason_code": "gateway_shutdown"}
+    request, path, rid = context["request"], context["request_path"], context["request_id"]
+    epoch = request.get("lease_epoch")
+    if type(epoch) is int and epoch > 0 and request.get("execution_attempt_id") and request.get("lease_owner"):
+        claim = GatewayClaim(path, rid, request["execution_attempt_id"], epoch, request["lease_owner"])
+        try:
+            reason = checkpoint_host_stop(claim, request)
+        except (OSError, DataCorruptionError):
+            # 保持原领取，不因停机写失败改发终态或授予恢复权。接班仍核进程、指纹和工具账。
+            reason = "retry"
+        if reason != "gateway_shutdown":
+            logger.info("GATEWAY_STOP_CHECKPOINT request_id=%s state=%s", rid, reason)
+    else:
+        # 旧版无代次的请求只能沿原准入关门协议留置，不能补签现代领取。
+        reason = "request_cancelled" if _request_stopped(path, rid) else "legacy"
+    if reason == "request_cancelled":
+        _apply_cancelled_gateway_response(response)
+        response["interruption_reason"] = reason
+        return None
+    _apply_host_shutdown_interruption(response)
+    logger.info("GATEWAY_REQUEST_HOST_STOP request_id=%s reason=gateway_shutdown", rid)
+    return {"schema_version": "gateway_restart_resume.v1",
+            "error_code": admission.error_code if admission else "INTERRUPTED",
+            "reason_code": admission.closure.error_code if admission else "gateway_shutdown"}
 
 
 # LLM: 委托给 compact_guard.is_compact_transient_provider_failure（若存在），否则检查异常链 up to depth 6。
