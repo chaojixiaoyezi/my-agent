@@ -88,6 +88,7 @@ from .responses_ws_pool import (
     remember_completed,
     session_pool_key,
 )
+from .retry_diagnostics import note_route, transport_retry
 
 # Responses WebSocket 协议版本头；与官方命令行使用的取值一致，服务端据此启用 response.create 消息。
 BETA_HEADER_VALUE = "responses_websockets=2026-02-06"
@@ -137,6 +138,7 @@ def _iter_responses_websocket(request: GatewayRequest, *, provider_id: str, idle
         raise ValueError("previous_response_id 只能由本次会话连接的完整历史锚点生成。")
     check_current_provider_retry_start()
     remaining_deadline_seconds(request.deadline)
+    note_route(request)
     key = session_pool_key(request, provider_id)
     state = _POOL.state(key, idle_ttl_seconds, max_idle)
     for attempt in range(2):
@@ -197,6 +199,7 @@ def _iter_responses_websocket(request: GatewayRequest, *, provider_id: str, idle
                 retry = False  # 真实传输失败交原回合退避；结构化旧锚点拒绝仍可安全全量重投。
             if not retry or _provider_is_interrupted():
                 raise
+            transport_retry(request, exc, attempt + 1, 0.0)
         finally:
             if connection is not None:
                 release_provider_response(connection)
@@ -399,8 +402,17 @@ def _open_connection(request: GatewayRequest):
                         )
                     else:
                         delay_seconds = local_delay
+                fields = {}
+                if retry:
+                    body = getattr(getattr(exc, "response", None), "body", None)
+                    try:
+                        payload = json.loads(body) if isinstance(body, (str, bytes)) else None
+                    except (ValueError, RecursionError):
+                        payload = None
+                    fields = transport_retry(request, exc, attempt + 1, delay_seconds, status=status, payload=payload)
                 _emit_provider_attempt({
                     **event,
+                    **fields,
                     "status": "failed",
                     "error_type": type(exc).__name__,
                     "http_status": status,

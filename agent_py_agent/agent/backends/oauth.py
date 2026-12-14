@@ -19,6 +19,7 @@ from .http import (
 from .openai_chat import OpenAICompatibleBackend
 from .provider_headers import endpoint_parts, request_headers
 from .responses import OpenAIResponsesBackend
+from .retry_diagnostics import backend_profile
 
 
 # LLM: 每个实例持有无秘密的冻结引用；令牌不会缓存在工作片中，也不能修改共享 Agent 配置。
@@ -89,7 +90,7 @@ class _OAuthMixin:
             retry_after_max_seconds=request_retry_after_max_seconds(self),
             retry_jitter_ratio=request_retry_jitter_ratio(self),
             provider_max_concurrent_requests=self.provider_max_concurrent_requests,
-            backoff_profile=self.provider_backoff_profile())
+            backoff_profile=self.provider_backoff_profile(), retry_profile=backend_profile(self))
         if isinstance(self, OpenAIResponsesBackend) and self.auth_ref["mode"] != "chatgpt":
             return self._prepare_http_responses_request(request)
         return request

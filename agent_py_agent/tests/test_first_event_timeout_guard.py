@@ -565,9 +565,9 @@ def test_stream_timeout_error_logs_structured_warning_without_secrets(caplog) ->
 
     lines = _warning_lines(caplog, "MODEL_STREAM_TIMEOUT")
     assert lines == [
-        "MODEL_STREAM_TIMEOUT stage=first_event timeout_s=164.5 host=api.example.test wait_phase=handshake",
-        "MODEL_STREAM_TIMEOUT stage=stream_idle timeout_s=240 host=api.example.test wait_phase=-",
-        "MODEL_STREAM_TIMEOUT stage=wall_clock timeout_s=- host=api.example.test wait_phase=-",
+        "MODEL_STREAM_TIMEOUT stage=first_event timeout_s=164.5 provider=- model=- wait_phase=handshake",
+        "MODEL_STREAM_TIMEOUT stage=stream_idle timeout_s=240 provider=- model=- wait_phase=-",
+        "MODEL_STREAM_TIMEOUT stage=wall_clock timeout_s=- provider=- model=- wait_phase=-",
     ]
     _secret_free(caplog.text)
 
@@ -594,8 +594,8 @@ def test_iter_sse_first_event_and_idle_timeouts_log_structured_warning(caplog, m
     assert lines == ["{\"n\":1}"] and idle.value.stage == "stream_idle"
 
     assert _warning_lines(caplog, "MODEL_STREAM_TIMEOUT") == [
-        "MODEL_STREAM_TIMEOUT stage=first_event timeout_s=164 host=api.example.test wait_phase=-",
-        "MODEL_STREAM_TIMEOUT stage=stream_idle timeout_s=30 host=api.example.test wait_phase=-",
+        "MODEL_STREAM_TIMEOUT stage=first_event timeout_s=164 provider=- model=- wait_phase=-",
+        "MODEL_STREAM_TIMEOUT stage=stream_idle timeout_s=30 provider=- model=- wait_phase=-",
     ]
     _secret_free(caplog.text)
 
@@ -618,11 +618,11 @@ def test_auto_resume_logs_retry_and_attempt_budget_exhaustion(caplog, monkeypatc
 
     assert _warning_lines(caplog, "PROVIDER_TRANSIENT_AUTO_RESUME") == [
         "PROVIDER_TRANSIENT_AUTO_RESUME attempt=1 total=2 wait_s=2.0 error_type=ProviderTimeoutError "
-        "stage=first_event budget_exhausted=false reason=retry",
+        "stage=first_event budget_exhausted=false reason=retry provider=- model=- http_status=- error_code=-",
         "PROVIDER_TRANSIENT_AUTO_RESUME attempt=2 total=2 wait_s=5.0 error_type=ProviderTimeoutError "
-        "stage=first_event budget_exhausted=false reason=retry",
+        "stage=first_event budget_exhausted=false reason=retry provider=- model=- http_status=- error_code=-",
         "PROVIDER_TRANSIENT_AUTO_RESUME attempt=3 total=2 wait_s=0.0 error_type=ProviderTimeoutError "
-        "stage=first_event budget_exhausted=true reason=attempts_exhausted",
+        "stage=first_event budget_exhausted=true reason=attempts_exhausted provider=- model=- http_status=- error_code=-",
     ]
     _secret_free(caplog.text)
 
@@ -643,7 +643,7 @@ def test_auto_resume_logs_time_budget_exhaustion(caplog, monkeypatch) -> None:
         provider_transient_auto_resume.run_with_provider_transient_auto_resume(idle)
     assert _warning_lines(caplog, "PROVIDER_TRANSIENT_AUTO_RESUME") == [
         "PROVIDER_TRANSIENT_AUTO_RESUME attempt=1 total=1 wait_s=600.0 error_type=ProviderTimeoutError "
-        "stage=stream_idle budget_exhausted=true reason=time_budget",
+        "stage=stream_idle budget_exhausted=true reason=time_budget provider=- model=- http_status=- error_code=-",
     ]
     _secret_free(caplog.text)
 
@@ -714,6 +714,6 @@ def test_real_loopback_first_event_stall_times_out_then_recovers_via_auto_resume
                                 for line in stream_lines)
     assert _warning_lines(caplog, "PROVIDER_TRANSIENT_AUTO_RESUME") == [
         "PROVIDER_TRANSIENT_AUTO_RESUME attempt=1 total=1 wait_s=0.0 error_type=ProviderTimeoutError "
-        "stage=first_event budget_exhausted=false reason=retry",
+        "stage=first_event budget_exhausted=false reason=retry provider=- model=fast-stream-model http_status=- error_code=-",
     ]
     _secret_free(caplog.text)

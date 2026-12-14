@@ -348,7 +348,7 @@ class ProviderSupplyBackoff:
         streak = self._streaks.get(str(thread_id))
         hint = self._provider_threads.get(str(thread_id))
         window = availability.current(hint[0]) if hint else None
-        return max(streak.retry_at if streak else 0.0, window.deadline if window else 0.0)
+        return max(streak.retry_at if streak else 0.0, window.next_check if window else 0.0)
 
     # LLM: now 是失败时刻；保持原指数、封顶和日志字段，不能改成持久 policy 的失败计数。
     # 函数用途: 增加该会话的内存失败次数并推迟下次尝试，返回供日志使用的事实。
@@ -505,9 +505,11 @@ def consume_with_supply_guard(
             if episode := backoff._episodes.get(route):
                 accepted[route] = episode
 
+    from ..backends.retry_diagnostics import trace_attempt
+
     started = time.monotonic()
     try:
-        with collect_background_samples(observe):
+        with collect_background_samples(observe), trace_attempt() as trace:
             try:
                 report = run()
             finally:
@@ -516,7 +518,7 @@ def consume_with_supply_guard(
     except Exception as exc:
         # 回合内短重试可能持续数分钟；按失败时刻起算，避免沿用 tick 起点导致冷却已过期。
         failed_at = now + (time.monotonic() - started)
-        if not _absorb_provider_supply_failure(backoff, thread_id, failed_at, exc, task_id, notify):
+        if not _absorb_provider_supply_failure(backoff, thread_id, failed_at, exc, task_id, notify, trace=trace):
             raise
         return None
     if report is not None:
@@ -529,15 +531,21 @@ def consume_with_supply_guard(
 # 函数用途: 为临时供应失败登记内存退避并打印结构化日志，返回是否已处理该异常。
 def _absorb_provider_supply_failure(
     backoff: ProviderSupplyBackoff, thread_id: str, now: float, exc: BaseException,
-    task_id: str, notify: _Notify | None,
+    task_id: str, notify: _Notify | None, *, trace=None,
 ) -> bool:
+    from ..backends.retry_diagnostics import retry_facts
     from .compact_guard import is_provider_quota_failure
 
+    route = getattr(exc, "_retry_route", trace.route if trace else ("-", "-"))
+    key_hash = getattr(exc, "_retry_key_hash", trace.key_hash if trace else None)
     key = getattr(exc, "supply_provider_key", "")
     kind = "quota" if key and is_provider_quota_failure(exc) else _outage_kind(exc)
     if key and kind:
         row = availability.record_failure(key, kind, exc, now)
         backoff.provider_blocked(key, row, exc.supply_route_key, thread_id, task_id, notify)
+        _print_supply_event("provider_route_backoff", retry_facts(
+            route, exc, 1, max(0.0, row.next_check - now), key_hash=key_hash,
+        ))
         return True
     if not kind and not is_provider_transient_error(exc):
         return False
@@ -545,7 +553,8 @@ def _absorb_provider_supply_failure(
                                      notify=notify if kind and getattr(exc, "supply_route_key", "") else None,
                                      binding_key=getattr(exc, "supply_binding_key", ""),
                                      route_key=getattr(exc, "supply_route_key", ""))
-    payload["error_type"] = exc.__class__.__name__
+    payload.update(retry_facts(route, exc, payload["consecutive_failures"], payload["retry_delay_seconds"],
+                               key_hash=key_hash))
     _print_supply_event("provider_supply_backoff", payload)
     return True
 
@@ -621,6 +630,29 @@ def _probe(agent, resolve, key):
     return probe_background_provider(agent, resolve, key)
 
 
+def _quota_probe(agent, resolve, key):
+    from ..backends.gateway_helpers import quota_available
+    from ..backends.provider_headers import provider_runtime_scope
+    from ..llm_scale.hot_path import global_llm_admission_slot
+    from ..settings.model_scope import provider_availability_key
+    from .background_shutdown import check_background_admission, check_maintenance_admission
+
+    check_background_admission()
+    check_maintenance_admission()
+    with provider_runtime_scope(agent, None), global_llm_admission_slot(wait_timeout=1):
+        config = resolve()
+        if not key or provider_availability_key(agent, config) != key:
+            return None
+        if quota_available(config) is not True:
+            return False
+        return provider_availability_key(agent, resolve()) == key
+
+
+def _check_route(agent, resolve, key, now):
+    return availability.check(key, now, partial(_probe, agent, resolve, key), _submit_provider_work,
+                              quota_probe=partial(_quota_probe, agent, resolve, key))
+
+
 def _thread_outage(backoff, thread_id, task_id, now):
     agent = backoff._agent
     if not availability.outages_pending() or agent is None:
@@ -654,7 +686,7 @@ def _thread_outage(backoff, thread_id, task_id, now):
     except (ModelNotConfiguredError, ModelProfileError, OSError, ValueError, AttributeError):
         return None  # Let the existing admission and configuration error paths adjudicate.
     key, route = hint
-    row = availability.check(key, now, partial(_probe, agent, resolve, key), _submit_provider_work)
+    row = _check_route(agent, resolve, key, now)
     return (key, route, row) if row else None
 
 
@@ -664,7 +696,24 @@ def foreground_outage(agent):
 
     if not availability.outages_pending():
         return None
-    return availability.user_input(provider_availability_key(agent, agent.config), time.time())
+    now = time.time()
+    config = agent.config
+    key = provider_availability_key(agent, config)
+    row = availability.user_input(key, now)
+    if row is None or row.probing or now < row.recheck_at:
+        return row
+
+    from ..backends.provider_quota_status import status_origin
+    from ..settings.model_profiles import selected_model_config
+
+    if not status_origin(config):
+        return row
+    profile = config.config_sources["model_name"]["profile_id"]
+    resolve = partial(selected_model_config, agent, profile_id=profile)
+    # No retained request, direct user input or replay in the probe. An overdue
+    # reader checks at most once; any concurrent reader still sees the window.
+    availability.check(key, now, None, lambda run: run(), quota_probe=partial(_quota_probe, agent, resolve, key))
+    return availability.current(key)
 
 
 def curator_available(agent, *, now=None):
@@ -684,4 +733,4 @@ def curator_available(agent, *, now=None):
     if not key:
         return True
     observed = time.time() if now is None else now.timestamp()
-    return availability.check(key, observed, partial(_probe, agent, resolve, key), _submit_provider_work) is None
+    return _check_route(agent, resolve, key, observed) is None

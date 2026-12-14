@@ -66,7 +66,9 @@ from .provider_backoff import (
     provider_first_event_callback,
     provider_transport_scope,
 )
+from .provider_quota_status import quiet_delay, status_healthy, status_origin
 from .request_scope import ProviderLease, acquire_provider_request, release_provider_response
+from .retry_diagnostics import note_route, request_route, transport_retry
 from .transport_timing import (
     PROGRESS_STATUS,
     AttemptTiming,
@@ -243,6 +245,7 @@ class GatewayRequest:
     # 从 AgentConfig 注入的 Retry-After 上限与独立抖动比例；裸信封保持零抖动兼容既有确定性单测。
     retry_after_max_seconds: float = _MAX_RETRY_AFTER_SECONDS
     retry_jitter_ratio: float = 0.0
+    retry_profile: str = field(default="", repr=False, compare=False)
 
     # LLM: 新限制在信封创建时校验，不修改共享 backend 或普通请求默认值；校验失败不产生网络副作用。
     # 许可请求另须零重试、禁止重定向且有绝对期限，由同一校验入口拒绝。
@@ -425,7 +428,7 @@ def _is_unlabeled_provider_rejection(exc: urllib.error.HTTPError) -> bool:
 
 
 # 函数用途: 对"无定位信息的 400"做一次有界重试，其它异常原样抛出。
-def _retry_unlabeled_rejection(operation):
+def _retry_unlabeled_rejection(operation, *, request=None):
     last: urllib.error.HTTPError | None = None
     for attempt in range(_UNLABELED_REJECTION_ATTEMPT_COUNT):
         try:
@@ -435,6 +438,7 @@ def _retry_unlabeled_rejection(operation):
             last = exc
             if not _is_unlabeled_provider_rejection(exc) or attempt + 1 >= _UNLABELED_REJECTION_ATTEMPT_COUNT:
                 raise _runtime_http_error(exc) from exc
+            transport_retry(request, exc, attempt + 1, 0.0, status=400)
     raise _runtime_http_error(last) from last  # pragma: no cover - 循环内必已 raise
 
 
@@ -469,7 +473,7 @@ def _post_json(request: GatewayRequest) -> dict[str, Any]:
                 return body
 
     try:
-        raw = _retry_unlabeled_rejection(_once) if request.max_retries is None else _once()
+        raw = _retry_unlabeled_rejection(_once, request=request) if request.max_retries is None else _once()
     except InterruptedError:
         raise
     except urllib.error.HTTPError as exc:
@@ -484,6 +488,54 @@ def _post_json(request: GatewayRequest) -> dict[str, Any]:
         return decode_response_json(raw, request)
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise _runtime_decode_error(exc, request) from exc
+
+
+# One tiny metadata response and a short absolute deadline, including admission and reads.
+_STATUS_TIMEOUT_SECONDS = 3.0
+_STATUS_MAX_BYTES = 64 * 1024
+
+
+def _check_quota_quiet(headers, data, status):
+    # Project only explicit wait guidance from the metadata response.
+    quiet = quiet_delay(retry_after_seconds_from_headers(headers), data)
+    if quiet or status != 200:
+        refusal = ProviderTransientError("quota status unavailable", status_code=status)
+        refusal.provider_retry_after_seconds = quiet
+        raise refusal from None
+
+
+def quota_available(config):
+    """Check only the approved, read-only plan resource of this exact route. Never issue a generation."""
+    origin = status_origin(config)
+    if not origin:
+        return None
+    request = GatewayRequest(
+        api_base=origin, api_key=config.api_key, path="/v1/token_plan/remains", payload={},
+        headers={"Authorization": "Bearer " + config.api_key, "Accept": "application/json", "Cache-Control": "no-cache"},
+        allow_redirects=False, timeout=_STATUS_TIMEOUT_SECONDS, connect_timeout=_STATUS_TIMEOUT_SECONDS,
+        deadline=time.monotonic() + _STATUS_TIMEOUT_SECONDS, max_response_bytes=_STATUS_MAX_BYTES, max_retries=0,
+        provider_max_concurrent_requests=getattr(config, "provider_max_concurrent_requests", 0),
+    )
+    req = urllib.request.Request(request.url, method="GET", headers=request.headers)
+    try:
+        # Reuse gateway admission, cancellation and response lifetime. No rejection dumps.
+        with _gateway_response_scope(_gateway_urlopen(req, request, read_error_body=True)) as (response, guard):
+            if response.status != 200 or response.geturl() != request.url:
+                return False
+            with _provider_interrupt_callback(guard.cancel), _request_deadline_scope(request, guard):
+                data = decode_response_json(read_response_body(response, request), request)
+            _check_quota_quiet(getattr(response, "headers", None), data, response.status)
+            return not guard.settle_completion() and status_healthy(data, config.model_name)
+    except urllib.error.HTTPError as exc:
+        # A leased open already bounded and closed this body. An unleased one has not.
+        try:
+            _consume_http_error(exc, request, read_body=True)
+        except InterruptedError:
+            raise
+        except Exception:
+            _check_quota_quiet(exc.headers, {}, exc.code)
+            raise
+        _check_quota_quiet(exc.headers, _provider_error_payload(_http_error_detail(exc)), exc.code)
 
 
 # LLM: Metadata GET shares the body-read error/interrupt boundary with inference but must not interpret incomplete HTTP bytes as capability evidence.
@@ -838,7 +890,7 @@ class _StreamIdleWatchdog:
 def _stream_timeout_error(request: GatewayRequest, stage: str, wait_phase: str = "") -> ProviderTimeoutError:
     host = _sanitized_host(request.url) or _sanitized_host(request.api_base)
     if stage == "wall_clock":
-        _log_stream_timeout("wall_clock", None, host, wait_phase)
+        _log_stream_timeout("wall_clock", None, request, wait_phase)
         return ProviderTimeoutError(
             "模型接口请求总期限已耗尽",
             stage="wall_clock",
@@ -846,7 +898,7 @@ def _stream_timeout_error(request: GatewayRequest, stage: str, wait_phase: str =
         )
     if stage == "first_event":
         budget = _stream_first_event_timeout(request)
-        _log_stream_timeout("first_event", budget, host, wait_phase)
+        _log_stream_timeout("first_event", budget, request, wait_phase)
         return ProviderTimeoutError(
             "模型接口等待首个流式事件超时: "
             f"first_event_timeout={budget:g}s url={request.url}",
@@ -859,7 +911,7 @@ def _stream_timeout_error(request: GatewayRequest, stage: str, wait_phase: str =
                 **({"wait_phase": wait_phase} if wait_phase else {}),
             },
         )
-    _log_stream_timeout("stream_idle", request.timeout, host, wait_phase)
+    _log_stream_timeout("stream_idle", request.timeout, request, wait_phase)
     return ProviderTimeoutError(
         f"模型接口流式响应空闲超时: request_timeout={request.timeout}s url={request.url}",
         stage="stream_idle",
@@ -873,16 +925,16 @@ def _stream_timeout_error(request: GatewayRequest, stage: str, wait_phase: str =
     )
 
 
-# LLM: 只写阶段、预算秒数、脱敏主机名与等待位置，绝不写 URL 路径/查询串、提示词、响应正文、请求头或凭据；
+# LLM: 只写阶段、预算秒数、档案和模型名与等待位置，绝不写 URL 路径/查询串、提示词、响应正文、请求头或凭据；
 #   网关未配 handler 时落到 stderr，由网关收进 gateway.log，运维据此看清一次长时间等待为何被掐断。
 # 函数用途: 在抛出流式超时（首事件、流空闲、总期限）前打一行可 grep 的结构化 WARNING。
-def _log_stream_timeout(stage: str, timeout_seconds: float | None, host: str, wait_phase: str = "") -> None:
+def _log_stream_timeout(stage: str, timeout_seconds: float | None, request: GatewayRequest | None, wait_phase: str = "") -> None:
     _logger.warning(
-        "MODEL_STREAM_TIMEOUT stage=%s timeout_s=%s host=%s wait_phase=%s",
+        "MODEL_STREAM_TIMEOUT stage=%s timeout_s=%s provider=%s model=%s wait_phase=%s",
         stage,
         "-" if timeout_seconds is None else f"{float(timeout_seconds):g}",
-        host or "-",
-        wait_phase or "-",
+        *request_route(request),
+        wait_phase if wait_phase and wait_phase in ProviderTimeoutError._KNOWN_WAIT_PHASES else "-",
     )
 
 
@@ -1076,6 +1128,7 @@ def _physical_admission_enabled(request):
 # LLM: 显式 max_retries 是整次 HTTP 调用的唯一重试计数；None 维持普通请求既有策略，期限耗尽前不再发请求。
 # 函数用途: 每次重试先取得物理名额再执行有限次 HTTP open；零重试仍在每次物理发送前生效。
 def _open_gateway_request(request: GatewayRequest):
+    note_route(request)
     last_attempt = _request_retry_limit(request)
     for attempt in range(last_attempt + 1):
         remaining_deadline_seconds(request.deadline)
@@ -1187,6 +1240,8 @@ def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt
                 "retry_attempt": attempt + 1 if retry_scheduled else 0,
                 "retry_total": last_attempt,
                 "retry_wait_seconds": retry_wait_seconds,
+                **(transport_retry(request, exc, attempt + 1, retry_wait_seconds, status=code,
+                                   payload=_provider_error_payload(_http_error_detail(exc))) if retry_scheduled else {}),
             },
             timing,
         )
@@ -1215,6 +1270,7 @@ def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt
                 "retry_attempt": attempt + 1 if retry_scheduled else 0,
                 "retry_total": last_attempt,
                 "retry_wait_seconds": retry_wait_seconds,
+                **(transport_retry(request, exc, attempt + 1, retry_wait_seconds) if retry_scheduled else {}),
             },
             timing,
         )
@@ -1272,7 +1328,8 @@ def _request_http_retry(exc: urllib.error.HTTPError, request: GatewayRequest, at
 
 # LLM: 名额仅覆盖物理 open 到正文读完/关闭；零开关原样走既有传输，HTTP 错误读完并关闭后先归还再退避。
 # 函数用途: 为 urllib/保活物理请求申请公平名额，响应接管归还责任，所有打开失败即时释放。
-def _gateway_urlopen(req: urllib.request.Request, request: GatewayRequest, *, provider_lease=None):
+def _gateway_urlopen(req: urllib.request.Request, request: GatewayRequest, *, provider_lease=None,
+                     read_error_body=False):
     lease = provider_lease if provider_lease is not None else acquire_provider_request(request, _emit_provider_queue)
     if lease is None:
         return _gateway_urlopen_unlimited(req, request)
@@ -1282,7 +1339,7 @@ def _gateway_urlopen(req: urllib.request.Request, request: GatewayRequest, *, pr
         return response
     except urllib.error.HTTPError as exc:
         try:
-            _consume_http_error(exc, request, read_body=request.max_retries != 0, require_body=True)
+            _consume_http_error(exc, request, read_body=read_error_body or request.max_retries != 0, require_body=True)
         finally:
             lease.release()
         raise
@@ -2204,6 +2261,9 @@ def _provider_error_indicates_quota_exhausted(detail: str) -> bool:
     """Recognize provider-declared hard quota using error payload facts, not user text."""
     payload = _provider_error_payload(detail)
     codes = _provider_error_codes(payload)
+    if isinstance(payload, dict) and isinstance(base := payload.get("base_resp"), dict):
+        if str(base.get("status_code")) == "2067":
+            return True
     if codes & _HARD_QUOTA_ERROR_CODES:
         return True
     windows = _provider_quota_windows(payload)
@@ -2213,7 +2273,7 @@ def _provider_error_indicates_quota_exhausted(detail: str) -> bool:
     normalized = str(detail or "").lower().replace("-", "_").replace(" ", "_")
     if any(code in normalized for code in _HARD_QUOTA_ERROR_CODES):
         return True
-    if "2056" in codes:
+    if codes & {"2056", "2067"}:
         return True
     return "token_plan" in normalized and any(
         marker in normalized for marker in ("用量上限", "购买积分", "upgrade", "exhausted")
@@ -2277,7 +2337,7 @@ def _quota_window_unit_seconds(unit: str) -> float:
 def _provider_error_payload(detail: str) -> object:
     try:
         return json.loads(detail)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         return {}
 
 
@@ -2380,7 +2440,7 @@ def _iter_sse_data_lines(
                 logged_budget = None
             elif stage == "first_event" and first_event_timeout is not None:
                 logged_budget = first_event_timeout
-            _log_stream_timeout(stage, logged_budget, _sanitized_host(url))
+            _log_stream_timeout(stage, logged_budget, None)
             raise ProviderTimeoutError(
                 f"模型接口{label}超时: timeout={timeout}s url={url}",
                 stage=stage,

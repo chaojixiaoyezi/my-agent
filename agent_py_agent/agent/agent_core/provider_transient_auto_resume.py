@@ -28,6 +28,7 @@ from ..backends.provider_backoff import (
     provider_gateway_retry_active,
     reserve_known_provider_route,
 )
+from ..backends.retry_diagnostics import retry_facts, trace_attempt
 from ..concurrency.interrupt import is_interrupted, wait_interruptibly
 from ..concurrency.retry import apply_retry_jitter
 from ..contracts.diagnostics import redact_diagnostic_text
@@ -48,6 +49,8 @@ class _RetryNotice:
     error: BaseException
     # 到总时长上限的收口提示：不再有下一次等待，文案与普通重试进度不同。
     final: bool = False
+    route: tuple[str, str] = ("-", "-")
+    key_hash: int | None = None
 
 
 # LLM: 两个重试回调收成一个不可变载体，保持主入口参数不增长（code-size 参数守卫）：
@@ -236,6 +239,7 @@ def run_with_provider_transient_auto_resume_steps(
     jitter_ratio = scope.effective_jitter_ratio()
     retry_after_cap = scope.effective_retry_after_max_seconds()
     blocked_key = ""
+    trace = None
     while True:
         _raise_if_interrupted()
         check_provider_retry_start(scope)
@@ -247,7 +251,7 @@ def run_with_provider_transient_auto_resume_steps(
         error = None
         result = None
         logical_attempts += 1
-        with provider_attempt_scope(scope) as physical:
+        with provider_attempt_scope(scope) as physical, trace_attempt(trace) as trace:
             try:
                 if blocked_key:
                     reserve_known_provider_route(physical, blocked_key)
@@ -255,6 +259,9 @@ def run_with_provider_transient_auto_resume_steps(
             except (InterruptedError, ProviderRetryBudgetExpired):
                 raise
             except Exception as exc:
+                if is_provider_recoverable_error(exc):
+                    exc._retry_route = trace.route
+                    exc._retry_key_hash = trace.key_hash
                 if resolved.retryable_error is not None and getattr(exc, "provider_retry_eligible", True) is False:
                     raise
                 extra_reason = ""
@@ -298,7 +305,8 @@ def run_with_provider_transient_auto_resume_steps(
         else:
             bounded_after = _error_retry_after_seconds(error, shared, retry_after_cap)
         wait = max(step_wait, bounded_after)
-        notice = _RetryNotice(max(1, index + 1), max(1, len(delays)) if delays else 1, wait, notice_error)
+        notice = _RetryNotice(max(1, index + 1), max(1, len(delays)) if delays else 1, wait, notice_error,
+                              route=trace.route, key_hash=trace.key_hash)
         if callable(resolved.retry_guard) and not resolved.retry_guard():
             scope.replay_allowed = False
             if error is not None:
@@ -364,21 +372,16 @@ def run_with_provider_transient_auto_resume_steps(
         _wait_before_retry(on_chunk, _RetryNotice(notice.attempt, len(delays), wait, notice_error))
 
 
-# LLM: 只写序号、等待秒数、异常类名、超时阶段（仅 ProviderTimeoutError 的结构化 stage）与是否耗尽，
-#   绝不写异常消息（可能含 URL）、提示词、响应正文或凭据；网关把 stderr 收进 gateway.log 供运维定位长等待。
-# 函数用途: 进入退避等待或放弃重试时打一行可 grep 的结构化 WARNING。
+# 函数用途: 日志行与结构化记录共用白名单；不向 UI、请求或错误正文添加诊断字段。
 def _log_retry_decision(notice: _RetryNotice, *, budget_exhausted: bool, reason: str) -> None:
-    stage = notice.error.stage if isinstance(notice.error, ProviderTimeoutError) else ""
+    facts = retry_facts(notice.route, notice.error, notice.attempt, notice.delay, key_hash=notice.key_hash)
     _logger.warning(
         "PROVIDER_TRANSIENT_AUTO_RESUME attempt=%d total=%d wait_s=%.1f error_type=%s stage=%s "
-        "budget_exhausted=%s reason=%s",
-        notice.attempt,
-        notice.total,
-        max(0.0, float(notice.delay)),
-        type(notice.error).__name__,
-        redact_diagnostic_text(str(stage or "")).strip()[:40] or "-",
-        "true" if budget_exhausted else "false",
-        reason,
+        "budget_exhausted=%s reason=%s provider=%s model=%s http_status=%s error_code=%s",
+        notice.attempt, notice.total, facts["wait_s"], facts["error_type"], facts["stage"],
+        "true" if budget_exhausted else "false", reason, facts["provider"], facts["model"],
+        facts["http_status"] or "-", facts["error_code"],
+        extra={"provider_retry": facts},
     )
 
 

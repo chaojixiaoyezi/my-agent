@@ -58,6 +58,7 @@ from .gateway_request_limits import remaining_deadline_seconds
 from .model_metadata import ProviderMetadataOptions, discover_provider_model_metadata
 from .provider_headers import current_probe_accounting, endpoint_parts, request_headers
 from .request_budget import RequestBudgetExceeded, RequestTokenBudget
+from .retry_diagnostics import backend_profile
 from .stream_parsers import STREAM_RECEIPT_STATUS, StreamProgress, remember_decoded_line
 
 # 探针只缓存成功证据；短暂失败允许之后重试，但单次探测有界。
@@ -1664,6 +1665,7 @@ class HttpBackend(BaseBackend):
             connection_pool=pool,
             provider_max_concurrent_requests=getattr(self, "provider_max_concurrent_requests", 0),
             backoff_profile=self.provider_backoff_profile(),
+            retry_profile=backend_profile(self),
         )
 
     # LLM: 供应商上下文窗口只从模型 metadata API 的结构化字段读取；失败或字段缺失返回 0，
