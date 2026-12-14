@@ -514,7 +514,8 @@ def upgrade_existing_config_defaults(config_path: Path, template_content: str) -
 _FEISHU_PROGRESS_MIGRATION = 'feishu-progress-default-v1'
 
 
-def _migrate_config_once(prefix: Path, release: Path, config: Path, migration: str, transform) -> None:
+def _migrate_config_once(prefix: Path, release: Path, config: Path, migration: str, transform, *,
+                         preserve_format: bool = False) -> None:
     """在原安装锁内一次采用明确的新默认；意图/完成均记原安装metadata，重试不重开用户false。"""
     marker = prefix / MARKER
     if not marker.exists():
@@ -526,18 +527,24 @@ def _migrate_config_once(prefix: Path, release: Path, config: Path, migration: s
     previous = migrations.get(migration)
     if isinstance(previous, dict) and previous.get('phase') == 'completed':
         return
-    original = config.read_text(encoding='utf-8')
+    if preserve_format:
+        try:
+            original = config.read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            return  # upgrade_existing_config_defaults 已提示并保留非 UTF-8 原件。
+    else:
+        original = config.read_text(encoding='utf-8')
     before_hash = hashlib.sha256(original.encode('utf-8')).hexdigest()
     if previous is not None:
         if not isinstance(previous, dict) or previous.get('phase') != 'prepared':
-            raise ValueError('飞书过程卡迁移状态不可确认')
+            raise ValueError(f'配置迁移 {migration} 状态不可确认')
         if before_hash == previous.get('after_sha256'):
             completed = {**previous, 'phase': 'completed', 'completed_at': time.time()}
             _atomic_write_config(marker, json.dumps({**record, 'config_migrations': {**migrations,
                 migration: completed}}, ensure_ascii=False, indent=2) + '\n')
             return
         if before_hash != previous.get('before_sha256'):
-            raise ValueError('飞书过程卡迁移期间配置已改变，保留原配置')
+            raise ValueError(f'配置迁移 {migration} 期间配置已改变，保留原配置')
     updated, old, new = transform(original)
     prepared = {'phase': 'prepared', 'release': release.name, 'old_value': old,
         'new_value': new, 'before_sha256': before_hash,
@@ -545,7 +552,12 @@ def _migrate_config_once(prefix: Path, release: Path, config: Path, migration: s
     _atomic_write_config(marker, json.dumps({**record, 'config_migrations': {**migrations,
         migration: prepared}}, ensure_ascii=False, indent=2) + '\n')
     if updated != original:
-        _atomic_write_config(config, updated)
+        if preserve_format:
+            from agent_py_agent.agent.settings.config_io import write_config_bytes_atomic_unlocked
+
+            write_config_bytes_atomic_unlocked(config, updated.encode("utf-8"))
+        else:
+            _atomic_write_config(config, updated)
     completed = {**prepared, 'phase': 'completed', 'completed_at': time.time()}
     _atomic_write_config(marker, json.dumps({**record, 'config_migrations': {**migrations,
         migration: completed}}, ensure_ascii=False, indent=2) + '\n')
@@ -691,6 +703,79 @@ def migrate_feishu_history_default(prefix: Path, release: Path, package: Path) -
     _migrate_config_once(prefix, release, config, 'feishu-chat-history-default-v1', transform)
 
 
+# 只认随包旧版的原文；不能凭 0 推断为出厂值，也不匹配缩进、引号或行内说明。
+_HTTP_REUSE_MIGRATION = "model-http-reuse-default-v1"
+_HTTP_REUSE_KEY = "model_http_max_idle_connections"
+_HTTP_REUSE_COMMENT = (
+    "# 主模型 HTTP 调用（Chat Completions/Anthropic 兼容接口）每条线路保留的空闲长连接上限，0~256。"
+    "0 表示不复用连接（原行为）；大于 0 时同一服务商线路的回合复用 TCP/TLS 连接，空闲超过 60 秒自动关闭。"
+)
+
+
+def _legacy_http_default_line(lines: list[str]) -> int | None:
+    """只允许唯一键紧跟旧注释，排除重复或改写的键。"""
+    indices = [i for i, line in enumerate(lines)
+               if ":" in line and line.split(":", 1)[0].lstrip("\ufeff").strip().strip("\"'") == _HTTP_REUSE_KEY]
+    if len(indices) != 1 or indices[0] == 0:
+        return None
+    index = indices[0]
+    if (lines[index - 1].rstrip("\r\n") == _HTTP_REUSE_COMMENT
+            and lines[index].rstrip("\r\n") == f"{_HTTP_REUSE_KEY}: 0"):
+        return index
+    return None
+
+
+def _legacy_http_template(prefix: Path, release: Path) -> bool:
+    """核对旧发行清单中的模板，而非只看 current：中间版本可能已改为 64，但没有迁移既有配置。"""
+    # 旧安装器首次初始化时也登记过程卡迁移，保留该次发行名。更早的安装没有这项时只核 current。
+    record = json.loads((prefix / MARKER).read_bytes())
+    progress = record.get("config_migrations", {}).get(_FEISHU_PROGRESS_MIGRATION)
+    origin = progress.get("release") if isinstance(progress, dict) else None
+    releases = prefix / "releases"
+    source = _current_release_dir(prefix)
+    if (isinstance(origin, str) and origin != release.name and re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", origin)
+            and (releases / origin).is_dir()):
+        source = releases / origin
+    if source is None:
+        return False
+    try:
+        manifest = source / "release.json"
+        if source.resolve().parent != releases or manifest.resolve() != manifest:
+            return False
+        row = json.loads(manifest.read_bytes())
+        if row["schema"] != SCHEMA or row["version"] != source.name:
+            return False
+        templates = [(name, entry) for name, entry in row["files"].items() if re.fullmatch(
+            r"runtime/lib/python3\.\d+t?/site-packages/agent_py_agent/config/agent_config\.yaml", name)]
+        if len(templates) != 1:
+            return False
+        name, entry = templates[0]
+        path = source / name
+        if path.resolve() != path:
+            return False
+        data = path.read_bytes()
+        return (hashlib.sha256(data).hexdigest() == entry["sha256"]
+                and _legacy_http_default_line(data.decode("utf-8").splitlines()) is not None)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
+def migrate_model_http_default(prefix: Path, release: Path, config: Path, template: str) -> None:
+    """只替换旧模板中的数字；检查完也记录未改动的选择，后续升级不重新解释用户意图。"""
+    if f"{_HTTP_REUSE_KEY}: 64" not in template.splitlines():
+        return
+
+    def transform(original):
+        lines = original.splitlines(keepends=True)
+        index = _legacy_http_default_line(lines)
+        if index is None or not _legacy_http_template(prefix, release):
+            return original, None, None
+        lines[index] = lines[index].replace(": 0", ": 64", 1)
+        return "".join(lines), 0, 64
+
+    _migrate_config_once(prefix, release, config, _HTTP_REUSE_MIGRATION, transform, preserve_format=True)
+
+
 # LLM: 首装保留原owner目录权威；模板优先随包3.14/3.14t并兼容旧目录，更新不覆盖用户模型、凭据或路径。
 # 函数用途: 初始化空白数据，已有配置通过受限的升级迁移入口更新。
 def initialize_data(prefix: Path, release: Path, python_layout: str | None = None) -> None:
@@ -714,6 +799,7 @@ def initialize_data(prefix: Path, release: Path, python_layout: str | None = Non
     if config.exists():
         upgrade_existing_config_defaults(config, content)
         migrate_feishu_progress_default(prefix, release, config, content)
+        migrate_model_http_default(prefix, release, config, content)
         return
     # 空工作区配置保留原 owner-home 权威；环境绑定 data 后无需另建外部目录或放宽权限。
     content = re.sub(r'^gateway_port:.*$', 'gateway_port: 18420', content, flags=re.M)
@@ -964,7 +1050,21 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
             except Exception:
                 pass
             raise
-    return {"version": manifest["version"], **record, "runtime_db_generation_adoption": adoption_receipt}
+        # 激活成功后才交付一次摘要。若配置已写但上次切换失败，重试仍须告知；期间手动关闭则不误报。
+        reuse = record.get("config_migrations", {}).get(_HTTP_REUSE_MIGRATION)
+        summary = {}
+        if (isinstance(reuse, dict) and reuse.get("phase") == "completed"
+                and reuse.get("new_value") == 64 and "reported_at" not in reuse):
+            from agent_py_agent.agent.settings.config_io import load_simple_yaml
+
+            if load_simple_yaml(prefix / "data/config/agent_config.yaml").get(_HTTP_REUSE_KEY) == 64:
+                summary["config_upgrade_summary"] = (
+                    "主模型 HTTP 连接复用已开启，每条线路最多保留 64 条空闲连接。"
+                    "如需关闭，在 data/config/agent_config.yaml 中设置 model_http_max_idle_connections: 0。"
+                )
+            reuse["reported_at"] = time.time()
+            _atomic_write_config(marker, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+    return {"version": manifest["version"], **record, **summary, "runtime_db_generation_adoption": adoption_receipt}
 
 
 # LLM: CLI 是唯一安装入口；仅打印原 gateway start 与 TUI 命令，不在安装时启动后台或联网。
@@ -1606,6 +1706,8 @@ def main() -> int:
         return 1
     command = shlex.quote(str(Path(result["prefix"]) / "bin" / "my-agent-preview"))
     print(f"安装完成：{result['version']}\n程序及更新目录：{result['prefix']}\n数据目录：{result['data']}")
+    if summary := result.get("config_upgrade_summary"):
+        print(summary)
     print(f"首次配置模型：{command} --configure-model\n启动后台：{command} gateway start --ready-timeout 30\n进入 TUI：{command}")
     print(f"更新：退出 TUI 后，执行 {command} update --package 新包.run；也可 bash 新包.run --update（自动识别原目录）")
     if warning := _linux_bwrap_preflight(Path(result["prefix"])):
