@@ -272,7 +272,8 @@ def test_progress_does_not_forward_notices_and_im_puts_them_before_the_body(tmp_
         return _Response()
 
     monkeypatch.setattr("agent_py_agent.agent.adapter.manager.open_authenticated_request", fake_transport)
-    pending = SimpleNamespace(request_id="req", user_id="u", channel="feishu")
+    # 6fa22e5d6 起 poll_response 读取 watch_kind；真实 PendingGatewayReply 的默认值就是 request_result。
+    pending = SimpleNamespace(request_id="req", user_id="u", channel="feishu", watch_kind="request_result")
     client = _GatewayReplyPollClient(8420)
     client.credentials = credentials
     assert client.poll_response(pending, 0.0) == f"【提示】{_TEXT}\n\n模型回复"
