@@ -323,14 +323,14 @@ def is_scheduler_store_contention(exc: Exception) -> bool:
             return False
         cause = cause.__cause__
         if isinstance(cause, ProjectionReadUnavailableError):
-            if (cause.retryable is not True or cause.operation != "open" or cause.effect_outcome != "not_started"
-                    or cause.effect_scope != "projection_read"):
+            # 操作名和结果分别验证；query 本身不证明尚未开始。
+            if (cause.retryable is not True or cause.effect_scope != "projection_read"
+                    or cause.effect_outcome != "not_started" or cause.operation not in ("open", "query")
+                    or cause.reason not in ("projection_generation_changed", "projection_read_deadline", "sqlite_read_busy")):
                 return False
             code = cause.sqlite_errorcode
-            if cause.reason == "projection_read_deadline":
-                return code is None
-            return (cause.reason == "sqlite_read_busy" and type(code) is int
-                    and code & 0xff in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+            return code is None or (type(code) is int and code >= 0
+                                    and code & 0xff in (sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
     return False
 
 

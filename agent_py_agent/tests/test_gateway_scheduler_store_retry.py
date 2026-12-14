@@ -1,5 +1,6 @@
 """调度存储短暂拥堵不应冻结整条会话；不改持久唤醒或执行权。"""
 
+import errno
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -112,7 +113,11 @@ def test_two_minute_window_then_one_diagnostic_and_plain_backoff(lane, tid, caps
     SchedulerStateError("busy", error_code="SCHEDULER_STORE_BUSY", details={"effect_outcome": "unknown"}),
     SchedulerStoreBusyError("busy", details={"effect_outcome": "started"}),
     _projection(), _due(PermissionError()), _due(_projection(reason="projection_path_access_denied")),
-    _due(_projection(reason="projection_generation_changed")), _due(_projection(reason="sqlite_hot_journal")),
+    _due(_projection(reason="sqlite_hot_journal")), _due(_projection(reason="fd_open_exhausted")),
+    _due(_projection(reason="projection_generation_changed", operation="query", effect_outcome="started")),
+    _due(_projection(retryable=1)), _due(_projection(sqlite_errorcode=-251)),
+    _due(_projection(sqlite_errorcode=True)), _due(_projection(sqlite_errorcode=5.0)),
+    _due(_projection(sqlite_errorcode="5")),
     _due(_projection(reason="sqlite_read_busy", sqlite_errorcode=sqlite3.SQLITE_CORRUPT)),
     _due(_projection(sqlite_errorcode=sqlite3.SQLITE_IOERR)), _due(_projection(retryable=False)),
     _due(_projection(operation="query", effect_outcome="started")), _due(_projection(operation="write")),
@@ -156,3 +161,47 @@ def test_actual_due_projection_open_deadline_retries_the_same_lane(lane, tmp_pat
         index.owner_due_projection({"provider": "local", "owner_kind": "main", "owner_id": "main"}, deadline=0.)
     assert isinstance(caught.value.__cause__, ProjectionReadUnavailableError)
     assert 0.5 <= lane.fail(caught.value).deadline <= 0.625
+
+
+@pytest.mark.parametrize("reason", ["projection_generation_changed", "projection_read_deadline", "sqlite_read_busy"])
+@pytest.mark.parametrize("operation", ["open", "query"])
+@pytest.mark.parametrize("code", [
+    None, sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
+    sqlite3.SQLITE_BUSY_SNAPSHOT, sqlite3.SQLITE_LOCKED_SHAREDCACHE,
+])
+def test_retryable_read_shapes_before_effect(lane, reason, operation, code):
+    error = _due(_projection(reason=reason, operation=operation, sqlite_errorcode=code))
+    assert 0.5 <= lane.fail(error).deadline <= 0.625
+
+
+def test_query_that_really_started_is_not_a_pre_effect_error(lane, tmp_path):
+    from agent_py_agent.agent.io.readonly_sqlite import projection_read_failure
+
+    interrupted = sqlite3.OperationalError("synthetic interrupt")
+    interrupted.sqlite_errorcode = sqlite3.SQLITE_INTERRUPT
+    read = projection_read_failure(interrupted, tmp_path / "due.sqlite3", "started", deadline_interrupted=True)
+    assert (read.reason, read.operation, read.effect_outcome) == ("projection_read_deadline", "query", "started")
+    assert lane.fail(_due(read)).deadline == 30.
+
+
+def test_scope_implicit_context_and_untrusted_codes_do_not_authorize_short_retry(lane):
+    wrong_scope = _projection()
+    wrong_scope.effect_scope = "write"
+    busy = RuntimeError("synthetic")
+    busy.error_code = "SCHEDULER_STORE_BUSY"
+    context = SchedulerDueIndexError()
+    context.__context__ = _projection()
+    unknown = _due(_projection())
+    unknown.details = {"effect_outcome": "unknown"}
+    for exc in (_due(wrong_scope), busy, context, unknown):
+        assert lane.fail(exc).deadline == 30.
+        lane.tick()
+
+
+def test_generation_change_during_open_comes_from_the_read_only_producer(lane, tmp_path):
+    from agent_py_agent.agent.io.readonly_sqlite import projection_read_failure
+
+    changed = BlockingIOError(errno.EAGAIN, "synthetic change")
+    read = projection_read_failure(changed, tmp_path / "due.sqlite3", "not_started")
+    assert (read.reason, read.operation, read.effect_outcome) == ("projection_generation_changed", "open", "not_started")
+    assert 0.5 <= lane.fail(_due(read)).deadline <= 0.625
