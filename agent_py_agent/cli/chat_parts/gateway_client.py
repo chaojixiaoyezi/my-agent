@@ -479,7 +479,8 @@ def network_gateway_observer(agent):
     return observer
 
 
-def probe_gateway_input_status(agent, request_id: str, *, stop_event) -> None:
+# 函数用途: 按原编号核对受理；确认后返回网关原回执（调用方据 input_state 区分已入队与仍待入队），未确认则抛原异常。
+def probe_gateway_input_status(agent, request_id: str, *, stop_event) -> dict:
     from ...agent.gateway_parts.request_http_client import (
         GatewayAskSubmissionUnconfirmed,
         gateway_input_status_path,
@@ -520,7 +521,7 @@ def probe_gateway_input_status(agent, request_id: str, *, stop_event) -> None:
                 and receipt.get("disposition") == "queued"
                 and receipt.get("delivery_status") == "accepted"
             ):
-                return
+                return receipt
             if input_state == "terminal_unknown" and receipt.get("target_turn_id") == "":
                 # 独立入队的回执可能先被对账收口。只让原结果端点确认规范终态，
                 # 由现有观察器继续交付同一请求及其进度。
@@ -543,7 +544,7 @@ def probe_gateway_input_status(agent, request_id: str, *, stop_event) -> None:
                 if result_status == 200:
                     if result.get("id") != request_id or result.get("request_id", request_id) != request_id:
                         raise ValueError("Gateway返回的请求身份不一致，不能接续其它任务。")
-                    return
+                    return receipt
                 if result_status in (0, 202, 503):
                     continue
             break

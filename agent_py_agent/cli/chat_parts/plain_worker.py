@@ -32,7 +32,8 @@ def _plain_process_job(
         _show_unread_result_if_ready(
             cfg.unread_ref, cfg.paths, cfg.agent.config.agent_name, cfg.assistant_outputs,
         )
-    print(f"\n正在处理: {job.user}", flush=True)
+    # 整行一次写出：输入线程此刻正打印下一个提示符，分两次写会让提示符夹进本行末尾。
+    print(f"\n正在处理: {job.user}\n", end="", flush=True)
 
     # LLM: 同步回调只在原状态锁内发布目标，不改消息幂等身份，也不证明宿主已受理。
     # 函数用途: 分配规范请求ID后，让普通终端的插话和停止指向同一回合。

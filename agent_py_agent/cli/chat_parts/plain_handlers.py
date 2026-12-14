@@ -9,6 +9,7 @@ import contextlib
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import chain, repeat
 
 from ...agent.concurrency.interrupt import register_interruptible
 from ...agent.conversation.control_commands import (
@@ -22,6 +23,7 @@ from ...agent.gateway_parts.response_renderer import (
 )
 from ..bootstrap import resume_context_override
 from .gateway_client import (
+    GATEWAY_BUSY_RETRY_DELAYS,
     ChatRequestContent,
     GatewayChatObserver,
     GatewayChunkPollRequest,
@@ -86,38 +88,7 @@ def _plain_gateway_handle(
         _next_message_id(ctx),
         preview_chars=_CHAT_COLLAPSE_PREVIEW_CHARS,
     )
-    from ...agent.gateway_parts.request_http_client import GatewayAskSubmissionUnconfirmed
-
-    try:
-        request_id, chunk_path, _response_path = submit_chat_request(
-            ctx.paths,
-            content=ChatRequestContent(
-                prompt=ctx.job.user,
-                inject=_turn_inject(ctx, include_history=False),
-                prompt_files=ctx.job.prompt_files,
-                save=not ctx.args.no_save,
-                show_prompt=ctx.job.show_prompt,
-                resume_context=resume_context_override(ctx.args),
-                chat_session_id=ctx.current_session_id,
-                original_prompt=getattr(ctx.job, "original_prompt", None),
-                client_message_id=str(getattr(ctx.job, "client_message_id", "") or getattr(ctx.job, "request_id", "")),
-            ),
-            agent=ctx.agent,
-            on_request_allocated=ctx.on_request_allocated,
-        )
-    except GatewayAskSubmissionUnconfirmed as error:
-        # 回执丢失不等于未受理：与TUI同一恢复，只按原编号核对受理再续接原请求观察，绝不重投；
-        # 有界核对仍未确认时原异常照旧交worker显示“状态未知”。
-        from ...agent.gateway_parts.paths import gateway_chunk_path
-
-        request_id = error.request_id
-        try:
-            probe_gateway_input_status(ctx.agent, request_id, stop_event=_PlainProbeWait)
-        except GatewayAskSubmissionUnconfirmed as unconfirmed:
-            _print_unread_result_hint(request_id, ctx.unread_ref, network=network is not None)
-            unconfirmed.user_notified = True
-            raise
-        chunk_path = gateway_chunk_path(ctx.paths, request_id)
+    request_id, chunk_path = _submit_plain_ask(ctx, network)
     terminal_response_streamed_ref = [0]
     inactivity_timeout = _gateway_timeout_seconds(ctx)
     # 注入仅改变宿主观察入口，提交认证、终态路径及显示计数仍沿原合同。
@@ -168,6 +139,74 @@ def _plain_gateway_handle(
             _cprint(f"[提示] {notice}")
     _print_gateway_timing(response)
     return response_text, terminal_response_streamed
+
+
+# 网关忙到提交时限用尽仍未收下这条消息时给用户的说明（不含命令和编号）。
+_BUSY_NOT_DELIVERED_NOTICE = "系统这会儿太忙，这条消息没有送达。请稍后再发一次。"
+
+
+# LLM: 同一消息编号即同一请求编号，网关按原回执幂等：重交只发生在网关明确“未开始、可重试”（不留回执）或核对到
+#   回执仍停在 pending（已记下但未入队，没人会再把它入队）时，由网关同一 /ask 入口补入队；已入队或核对不到时照旧
+#   不重交。整段受原提交时限约束，只按 Retry-After/原退避睡眠，不加锁。
+# 函数用途: 提交本轮输入，被忙碌拒绝或卡在待入队时在时限内按原编号再交，返回原请求编号与 chunk 路径。
+def _submit_plain_ask(ctx: PlainJobContext, network) -> tuple[str, object]:
+    from ...agent.gateway_parts.paths import gateway_chunk_path
+    from ...agent.gateway_parts.request_http_client import (
+        GatewayAskSubmissionRejected,
+        GatewayAskSubmissionUnconfirmed,
+        gateway_submission_timeout,
+    )
+
+    content = ChatRequestContent(
+        prompt=ctx.job.user,
+        inject=_turn_inject(ctx, include_history=False),
+        prompt_files=ctx.job.prompt_files,
+        save=not ctx.args.no_save,
+        show_prompt=ctx.job.show_prompt,
+        resume_context=resume_context_override(ctx.args),
+        chat_session_id=ctx.current_session_id,
+        original_prompt=getattr(ctx.job, "original_prompt", None),
+        client_message_id=str(getattr(ctx.job, "client_message_id", "") or getattr(ctx.job, "request_id", "")),
+    )
+    deadline = time.monotonic() + gateway_submission_timeout(ctx.agent)
+    pauses = chain(GATEWAY_BUSY_RETRY_DELAYS, repeat(GATEWAY_BUSY_RETRY_DELAYS[-1]))
+    while True:
+        try:
+            request_id, chunk_path, _response_path = submit_chat_request(
+                ctx.paths, content=content, agent=ctx.agent, on_request_allocated=ctx.on_request_allocated,
+            )
+            return request_id, chunk_path
+        except GatewayAskSubmissionRejected as error:
+            # 拒绝都是“未开始”；网关标可重试或给了 Retry-After（HTTP 层忙碌回包只带后者）才再交。
+            if not (error.retryable or error.retry_after):
+                raise
+            pause = _retry_after_seconds(error.retry_after) or next(pauses)
+            if time.monotonic() + pause >= deadline:
+                print(_BUSY_NOT_DELIVERED_NOTICE, flush=True)
+                error.user_notified = True
+                raise
+        except GatewayAskSubmissionUnconfirmed as error:
+            # 回执丢失不等于未受理：先按原编号核对；已入队只续接观察，有界核对仍未确认时原异常交worker。
+            request_id = error.request_id
+            try:
+                receipt = probe_gateway_input_status(ctx.agent, request_id, stop_event=_PlainProbeWait)
+            except GatewayAskSubmissionUnconfirmed as unconfirmed:
+                _print_unread_result_hint(request_id, ctx.unread_ref, network=network is not None)
+                unconfirmed.user_notified = True
+                raise
+            pause = next(pauses)
+            if (receipt or {}).get("input_state") != "pending" or time.monotonic() + pause >= deadline:
+                return request_id, gateway_chunk_path(ctx.paths, request_id)
+        time.sleep(pause)
+
+
+# 函数用途: 读网关给的 Retry-After 秒数；缺失或非正数时返回 0，由调用方沿原退避。
+def _retry_after_seconds(value: object) -> float:
+    try:
+        seconds = float(str(value or "").strip())
+    except ValueError:
+        return 0.0
+    return seconds if seconds > 0 else 0.0
 
 
 # LLM: direct保留原句柄/绑定和单次历史注入；候选未公开，真实response提交后才显示过程，受阻/未完成不能归成完成。
