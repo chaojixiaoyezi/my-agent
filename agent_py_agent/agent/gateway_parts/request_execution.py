@@ -1126,7 +1126,7 @@ def _gateway_compact_overflowing_turn(
         if not progress or progress.get("verified_read_only"):
             break
         cause = progress.get("history_repair_cause") or ""
-        if cause != "canonical_history_changed" and not progress.get("history_repair_enqueued"):
+        if cause != "canonical_history_changed" and not _gateway_history_can_wait(progress):
             break
         from ..concurrency.interrupt import wait_interruptibly
 
@@ -1330,6 +1330,12 @@ def _acknowledge_gateway_history_preparation(context, conversation):
             "会话历史已读，但原请求与执行租约未能确认准备完成。请核对原请求状态，模型和工具尚未开始。")
 
 
+def _gateway_history_can_wait(progress):
+    # 同库版本竞争时，即便通知队列已满，也可在预算内复核。只有业务前才能耐久回队补登记。
+    return (progress.get("history_repair_enqueued")
+            or progress.get("history_repair_cause") == progress.get("error_code") == request_context.HistoryLedgerChanged.error_code)
+
+
 def _require_gateway_history_coverage(context, conversation, *, deferred):
     progress = conversation.history_repair_progress
     if not progress or progress.get("verified_read_only"):
@@ -1340,7 +1346,7 @@ def _require_gateway_history_coverage(context, conversation, *, deferred):
     if deferred and cause == "canonical_history_changed":
         raise GatewayHistoryPreparationPending(context.request, conversation.thread_id,
                                                {**progress, "preflight_reason": cause})
-    if deferred and progress.get("history_repair_enqueued"):
+    if deferred and _gateway_history_can_wait(progress):
         raise GatewayHistoryPreparationPending(context.request, conversation.thread_id,
                                                {**progress, "preflight_reason": "background_repair_pending"})
     if deferred:
