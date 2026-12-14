@@ -857,13 +857,13 @@ class _LockSidecarSweeper:
 class _GatewayHistoryWaitSweep:
     """独立维护片只复查持久等待的依赖；证明满足后由原请求事务重新发布。"""
 
-    def __init__(self):
+    def __init__(self, on_ready=None):
         self._after = ""
         self._next_at = 0.0
         self.more_signals = False
+        self._on_ready = on_ready
 
-    @staticmethod
-    def _recheck(paths, agent, path, payload):
+    def _recheck(self, paths, agent, path, payload):
         from ..agent.gateway_parts.recovery import rearm_history_preparation
         from ..agent.gateway_parts.request_context import waiting_history_preparation_proof
 
@@ -871,7 +871,10 @@ class _GatewayHistoryWaitSweep:
             return
         proof = waiting_history_preparation_proof(paths, payload, agent=agent, pending_path=path)
         if proof.get("status") in {"ready", "failed"}:
-            return rearm_history_preparation(paths, path, episode_id=proof.get("episode_id"), proof=proof)
+            published = rearm_history_preparation(paths, path, episode_id=proof.get("episode_id"), proof=proof)
+            if published and proof["status"] == "ready" and self._on_ready is not None:
+                self._on_ready(path, payload)
+            return published
 
     def step(self, paths, agent):
         if agent is None:
@@ -1800,7 +1803,7 @@ class _RequestDispatcher:
         self._startup_processing_recovery = getattr(context, "startup_recovery", None)
         startup = self._startup_processing_recovery
         self._processing_recovery_scan = startup.scan if startup is not None else ProcessingRecoveryScan()
-        self._history_wait = _GatewayHistoryWaitSweep()
+        self._history_wait = _GatewayHistoryWaitSweep(self._scan_gate.claims.note_history_ready)
         self._next_input_reconcile_at = 0.0
         self._next_terminal_projection_at = 0.0
         # 启动后的第一次终态投影扫描走全量（崩溃恢复保证）；之后按目录时间戳节流。

@@ -383,6 +383,9 @@ class GatewayClaimContinuations:
         self._initial_window = self._window
         self._hold_page = False
         self._page = _DispatchPage(deque())
+        self._history_hints = OrderedDict()
+        self._history_refresh = False
+        self._history_prefix = 0
         self._pending: dict[str, _ClaimWork] = {}
         self._conversations: set[str] = set()
         # 本派发者认领时投影锁忙、索引未同步登记的请求名（有界，先进先出）；读页据此免除自己留下的陈旧提示。
@@ -544,6 +547,59 @@ class GatewayClaimContinuations:
             raise failure
         return claimed
 
+    def note_history_ready(self, path, payload):
+        """只接收本派发者已核验并成功重发的原件提示，不接收它作为认领候选。"""
+        ticket = _history_ready_ticket(payload)
+        with self._gate:
+            self._history_hints[path] = ticket
+            if len(self._history_hints) > request_context.HISTORY_WAIT_SIGNAL_PAGE:
+                self._history_hints.popitem(last=False)
+        self._wake()
+
+    def _merge_history_ready(self, refreshed):
+        # 新页只补入有代次证明且不在途的行。原页按原序穿插，穿插区耗尽前不再抢占。
+        fresh = {row[2].path: row for row in refreshed if row[2].path.stem not in self._pending}
+        if not fresh:
+            return
+        ordinary = deque(row for row in self._page.rows if row[2].path not in fresh)
+        merged = deque()
+        for row in fresh.values():
+            merged.append(row)
+            if ordinary:
+                merged.append(ordinary.popleft())
+        self._history_prefix = len(merged)
+        merged.extend(ordinary)
+        self._page.rows = merged
+
+    def _refresh_history_ready(self, paths, lane, scan_gate, hold_reason):
+        if self._history_refresh:
+            reading = self._reading
+            if not reading.ready(time.monotonic() - self._poll_seconds):
+                return
+            self._reading = None
+            self._history_refresh = False
+            refreshed = reading.result()
+            if not hold_reason:
+                self._merge_history_ready(refreshed)
+            return
+        if self._reading is not None or not self._page.rows or hold_reason or self._history_prefix:
+            return
+        with self._gate:
+            if not self._history_hints:
+                return
+            hints, self._history_hints = self._history_hints, OrderedDict()
+        # 仍只有一个读页工位；读完前原页照常推进。原窗口、工位和每条候选的核准一律不变。
+        scan_gate.moved_names = frozenset(self._moved)
+        reading = _DispatchWork(partial(_history_ready_rows, paths, lane[0], scan_gate, hints))
+        if self._ready_executor.saturated():
+            self._merge_history_ready(reading.run())
+            return
+        reading.submitted = time.monotonic()
+        reading.future = self._ready_executor.submit(reading.run)
+        self._reading = reading
+        self._history_refresh = True
+        reading.future.add_done_callback(partial(self._page_done, scan_gate))
+
     def _advance(self, paths, lane, scan_gate, hold_reason) -> int:
         deadline = time.monotonic() + GATEWAY_DISPATCH_LOCK_WAIT_SECONDS
         claimed = self._collect()
@@ -552,6 +608,10 @@ class GatewayClaimContinuations:
         # 停领页没有调和会话钉住或排序；重启取消后只从正式就绪页重新开始。
         if self._hold_page and not hold_reason and self._reading is None:
             self._page.rows.clear()
+            self._history_prefix = 0
+        self._refresh_history_ready(paths, lane, scan_gate, hold_reason)
+        if not self._page.rows and self._history_refresh:
+            return claimed
         if not self._page.rows and self._reading is not None:
             if not self._reading.ready(time.monotonic() - self._poll_seconds):
                 return claimed
@@ -585,6 +645,8 @@ class GatewayClaimContinuations:
                 return claimed
         while self._page.rows and len(self._pending) < self._capacity and self._reserved < self._window:
             row = self._page.rows.popleft()
+            if self._history_prefix:
+                self._history_prefix -= 1
             request = row[2]
             if not request.busy and request.path.stem not in self._pending:
                 claimed += self._start(paths, lane, row, hold_reason)
@@ -1196,6 +1258,39 @@ def _dispatch_page(paths, limits, scan_gate, hold_reason, *, checked=False):
         scan_gate.record_scan(paths.inbox, processed=0, deferred_present=deferred or bool(rows))
     _maintain_conversation_pins(paths, limits, scan_gate)
     return rows
+
+
+def _history_ready_ticket(payload):
+    episode = payload.get("history_preparation_episode") or {}
+    return (payload.get("id"), payload.get("owner_id"), payload.get("lease_epoch"),
+            payload.get("request_fingerprint"), episode.get("thread_id"),
+            episode.get("episode_id"), episode.get("wait_generation"))
+
+
+def _history_ready_rows(paths, limits, scan_gate, hints):
+    # 只借原就绪页重查，不让这次有界补读跳过普通页。投影滞后或未在本页命中时仍走原游标。
+    cursor = scan_gate._ready_cursor
+    try:
+        scan_gate._ready_cursor = None
+        rows = _dispatch_page(paths, limits, scan_gate, "", checked=True)
+    finally:
+        scan_gate._ready_cursor = cursor
+        scan_gate._scan_required = True
+    result = []
+    for row in rows:
+        request = row[2]
+        payload = request.payload
+        if request.path not in hints or request.busy or not payload or payload.get("cancel_requested"):
+            continue
+        episode = payload.get("history_preparation_episode")
+        if not isinstance(episode, dict) or episode.get("status") != "active":
+            continue
+        proof = episode.get("last_observation")
+        if (isinstance(proof, dict) and proof.get("status") == "ready"
+                and proof.get("wait_generation") == episode.get("wait_generation")
+                and _history_ready_ticket(payload) == hints[request.path]):
+            result.append(row)
+    return result
 
 
 def _dispatch_order(requests, pins, fairness, scan_gate):

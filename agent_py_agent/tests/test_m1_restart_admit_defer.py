@@ -256,3 +256,107 @@ def test_parked_priority_follows_slices_but_never_runs_a_delayed_or_busy_key(tmp
     assert not queue._demand and not queue._waiting
     signals = [history.take_history_wait_signal(tmp_path)[0].name for _ in keys[3:]]
     assert sorted(signals) == [f"{key[1]}.json" for key in keys[3:]]
+
+
+@pytest.mark.parametrize("mode", ["two-ready", "async", "stale-generation", "rebound-owner", "already-claimed"])
+def test_committed_wait_rejoins_partial_dispatch_page_without_skipping_ordinary_rows(
+    tmp_path, monkeypatch, mode,
+):
+    from agent_py_agent.agent.gateway_parts.request_client import (
+        GatewayAskParams,
+        submit_gateway_ask,
+    )
+    from agent_py_agent.cli.models import GatewayRunContext
+
+    base = _gateway(tmp_path)
+    paths = gateway_paths(base)
+    ensure_gateway_folders(paths)
+    monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+    _install_echo(base, OwnerIdentity.local_main())
+    waits = {}
+    for channel in (["tui", "feishu"] if mode in ("two-ready", "async") else ["tui"]):
+        rid, pending, _ = _ask(paths, base, channel, "有原文待补的合成回合")
+        request = read_json_file(pending)
+        if channel == "feishu":
+            _install_echo(base, request_worker._resolve_request_owner_identity(base, request))
+        agent = request_worker._resolve_request_agent(base, request)
+        conversation = dict(request["conversation"], owner_id=agent.home_paths.owner_id)
+        thread = agent.conversation_store.threads.get_or_create(conversation).thread_id
+        request_history._queue_gateway_conversation_repair(
+            agent, {}, SimpleNamespace(thread_id=thread), request_id="earlier-" + channel,
+            role="assistant", content="旧合成回执",
+        )
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            _drive(base, paths, claim_request(paths, pending), GatewayRequestContinuations(pool))
+        waits[pending] = read_json_file(pending)
+        assert recovery.history_preparation_waiting(waits[pending]) and waits[pending]["id"] == rid
+
+    user = base.home_paths.owner_id
+    ordinary = [submit_gateway_ask(paths, params=GatewayAskParams(
+        prompt="普通合成回合", chat_session_id=f"normal-{i}", canonical_user_id=user, channel_user_id=user,
+    ))[0] for i in range(5)]
+    host = _RequestDispatcher(GatewayRunContext(base, paths, tmp_path / "fixture.yaml"), paths)
+    gate = host._scan_gate
+    claims = gate.claims
+    accepted = []
+
+    def submit(claim, *args):
+        accepted.append(claim.request_id)
+        host._submit(claim, *args)
+
+    def advance():
+        request_worker.dispatch_pending_requests(paths, host.limits, submit, scan_gate=gate)
+
+    try:
+        # 先取真实就绪页，两个已停放的原件都不该在这一页。固定走池忙时的正式同步接手路径。
+        claims._page.rows = request_worker._dispatch_page(paths, host.limits, gate, "")
+        ordinary_order = [row[2].path.stem for row in claims._page.rows]
+        assert sorted(ordinary_order) == sorted(ordinary)
+        monkeypatch.setattr(claims, "_executor", SimpleNamespace(saturated=lambda: True))
+        if mode != "async":
+            monkeypatch.setattr(claims, "_ready_executor", SimpleNamespace(saturated=lambda: True))
+        deadline = time.monotonic() + 15
+        while any(recovery.history_preparation_waiting(read_json_file(p)) for p in waits):
+            assert time.monotonic() < deadline
+            history.maintain_gateway_history_repairs()
+            host._history_wait.step(paths, base)
+        for pending in waits:
+            row = read_json_file(pending)
+            assert row["history_preparation_episode"]["last_observation"]["status"] == "ready"
+        if mode in ("stale-generation", "rebound-owner"):
+            stale = dict(waits[pending])
+            if mode == "stale-generation":
+                stale["history_preparation_episode"] = dict(stale["history_preparation_episode"], wait_generation=0)
+            else:
+                stale["owner_id"] = "different-owner"
+            if hasattr(claims, "note_history_ready"):
+                claims.note_history_ready(pending, stale)
+        if mode == "already-claimed":
+            assert claim_request(paths, pending).request_id == pending.stem
+        with monkeypatch.context() as full:
+            full.setattr(claims, "_capacity", 0)
+            advance()
+            if mode == "async":
+                assert claims._reading is not None and claims._reading.future is not None
+                claims._reading.future.result(timeout=10)
+                advance()
+            assert not accepted
+        with monkeypatch.context() as limited:
+            limited.setattr(claims, "_reserved", claims._window)
+            advance()
+            assert not accepted
+        while len(accepted) < (len(ordinary) + 2 if mode in ("two-ready", "async") else 1):
+            assert time.monotonic() < deadline, accepted
+            advance()
+        if mode in ("two-ready", "async"):
+            assert accepted[0] in {p.stem for p in waits}
+            assert accepted[1] == ordinary_order[0]
+            assert {accepted[0], accepted[2]} == {p.stem for p in waits}
+            assert [rid for rid in accepted if rid in ordinary] == ordinary_order
+            assert len(accepted) == len(set(accepted)) == len(ordinary) + len(waits)
+        else:
+            assert accepted[0] == ordinary_order[0]
+    finally:
+        host.shutdown()
+        for pool in (host._ready_executor, host._executor, host._continuations._publish_executor):
+            pool.shutdown(wait=True)
