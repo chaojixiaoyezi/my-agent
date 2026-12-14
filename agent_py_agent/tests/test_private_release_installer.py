@@ -1,7 +1,11 @@
 """安装升级仅迁移已知旧并发默认；所有文件都在pytest临时目录。"""
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -236,3 +240,139 @@ def test_upgrade_handles_other_historical_defaults(tmp_path):
     installer.upgrade_existing_config_defaults(config, _TEMPLATE)
     expected = original.replace("workers: 64", "workers: 32").replace("workers: 8", "workers: 128").replace("owner: 16", "owner: 64")
     assert config.read_text(encoding="utf-8") == expected
+
+
+# 独立固定旧版出厂原文；不能从待测实现导入，以免签名写错时测试仍绿。
+_HTTP_KEY = "model_http_max_idle_connections"
+_OLD_COMMENT = (
+    "# 主模型 HTTP 调用（Chat Completions/Anthropic 兼容接口）每条线路保留的空闲长连接上限，0~256。"
+    "0 表示不复用连接（原行为）；大于 0 时同一服务商线路的回合复用 TCP/TLS 连接，空闲超过 60 秒自动关闭。"
+)
+_OLD_PAIR = f"{_OLD_COMMENT}\n{_HTTP_KEY}: 0"
+_HTTP_MIGRATION = "model-http-reuse-default-v1"
+
+
+def _http_bundle(tmp_path, version, pair):
+    bundle = tmp_path / version
+    path = bundle / "runtime/lib/python3.14t/site-packages/agent_py_agent/config/agent_config.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text(f"{_TEMPLATE}im_progress_cards_enabled: true\n{pair}\n", encoding="utf-8")
+    manifest = {
+        "schema": installer.SCHEMA, "version": version, "architecture": os.uname().machine,
+        "python_layout": "python3.14t",
+        "files": {str(path.relative_to(bundle)): {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}},
+    }
+    (bundle / "release.json").write_text(json.dumps(manifest))
+    return bundle
+
+
+@pytest.fixture
+def http_install(tmp_path, monkeypatch):
+    # 两份最小合成发行包：真实校验、写回、切换；无可执行服务、无进程或系统单元发现。
+    monkeypatch.setattr(installer, "active_processes", lambda _: [])
+    prefix = tmp_path / "prefix"
+    installer.install(_http_bundle(tmp_path, "old", _OLD_PAIR), prefix)
+    upgrade = _http_bundle(tmp_path, "new", f"{_HTTP_KEY}: 64")
+    return prefix, prefix / "data/config/agent_config.yaml", upgrade
+
+
+def test_http_reuse_upgrade_once_with_summary_and_later_manual_off(http_install, monkeypatch, capsys):
+    prefix, config, upgrade = http_install
+    before = config.read_bytes().replace(b"\n", b"\r\n") + b"# custom\r\n"
+    config.write_bytes(before)
+    config.chmod(0o640)
+    # CLI 仅模拟停启服务和宿主发现，不替换安装、迁移、回执或摘要。
+    monkeypatch.setattr(installer, "__file__", str(upgrade / "installer.py"))
+    monkeypatch.setattr(sys, "argv", ["installer", "--prefix", str(prefix), "--update"])
+    monkeypatch.setattr(installer, "resolve_install_prefix", lambda selected: selected)
+    monkeypatch.setattr(installer, "skill_link_preflight", lambda _: [])
+    monkeypatch.setattr(installer, "plan_supervisor_unit_reconcile",
+                        lambda *_: {"unit_path": prefix / "absent", "unit_after": None})
+    monkeypatch.setattr(installer, "update_services", lambda _, restore=None: (False, False, "all"))
+    monkeypatch.setattr(installer, "_linux_bwrap_preflight", lambda _: None)
+    assert installer.main() == 0
+    assert config.read_bytes() == before.replace(f"{_HTTP_KEY}: 0".encode(), f"{_HTTP_KEY}: 64".encode())
+    summary = capsys.readouterr().out
+    assert "连接复用" in summary and "已开启" in summary and f"{_HTTP_KEY}: 0" in summary
+    assert config.stat().st_mode & 0o777 == 0o640
+    marker = prefix / installer.MARKER
+    record = json.loads(marker.read_bytes())["config_migrations"][_HTTP_MIGRATION]
+    assert (record["phase"], record["old_value"], record["new_value"]) == ("completed", 0, 64)
+    snapshot = config.stat(), marker.read_bytes()
+    assert installer.main() == 0
+    assert "连接复用" not in capsys.readouterr().out
+    assert (config.stat().st_ino, config.stat().st_mtime_ns) == (snapshot[0].st_ino, snapshot[0].st_mtime_ns)
+    assert marker.read_bytes() == snapshot[1]
+    config.write_bytes(before)
+    assert installer.main() == 0
+    assert config.read_bytes() == before and "连接复用" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("pair", [
+    f"{_HTTP_KEY}: 0", f"# 手动关闭\n{_HTTP_KEY}: 0", _OLD_PAIR.replace(": 0", ": 32"),
+    _OLD_PAIR + " # off", _OLD_PAIR + " ", _OLD_PAIR.replace(": 0", ":  0"),
+    _OLD_PAIR.replace(": 0", ': "0"'), _OLD_PAIR.replace("\n", "\n\n"),
+    _OLD_PAIR + f"\n{_HTTP_KEY}: 32", f"{_HTTP_KEY} : 32\n" + _OLD_PAIR, "",
+], ids=["no-comment", "changed-comment", "32", "inline", "space", "spacing", "quoted", "gap",
+        "duplicate-last", "duplicate-first", "absent"])
+def test_http_reuse_never_rewrites_user_settings(http_install, pair):
+    prefix, config, upgrade = http_install
+    original = config.read_text().replace(_OLD_PAIR, pair)
+    config.write_text(original)
+    stat = config.stat()
+    installer.install(upgrade, prefix)
+    assert config.read_text() == original
+    assert config.stat().st_ino == stat.st_ino and config.stat().st_mtime_ns == stat.st_mtime_ns
+    config.write_text(original.replace(pair, _OLD_PAIR, 1) if pair else original + _OLD_PAIR)
+    opted_out = config.read_bytes()
+    installer.install(upgrade, prefix)
+    assert config.read_bytes() == opted_out
+
+
+def test_http_reuse_checks_previous_install_template(tmp_path, monkeypatch):
+    monkeypatch.setattr(installer, "active_processes", lambda _: [])
+    prefix = tmp_path / "prefix"
+    installer.install(_http_bundle(tmp_path, "first", f"{_HTTP_KEY}: 64"), prefix)
+    config = prefix / "data/config/agent_config.yaml"
+    manual = config.read_text().replace(f"{_HTTP_KEY}: 64", _OLD_PAIR)
+    config.write_text(manual)
+    installer.install(_http_bundle(tmp_path, "next", f"{_HTTP_KEY}: 64"), prefix)
+    assert config.read_text() == manual
+
+
+@pytest.mark.parametrize("stage", ["config", "completion"])
+def test_http_reuse_resumes_atomic_publication(http_install, monkeypatch, stage):
+    prefix, config, upgrade = http_install
+    original = config.read_bytes()
+    marker = prefix / installer.MARKER
+    native = os.replace
+
+    def interrupt(source, target):
+        if (stage == "config" and Path(target) == config) or (
+            stage == "completion" and Path(target) == marker
+            and json.loads(Path(source).read_bytes()).get("config_migrations", {}).get(
+                _HTTP_MIGRATION, {}).get("phase") == "completed"
+        ):
+            raise OSError("interrupted")
+        native(source, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            installer.install(upgrade, prefix)
+    changed = original.replace(f"{_HTTP_KEY}: 0".encode(), f"{_HTTP_KEY}: 64".encode())
+    assert config.read_bytes() == (original if stage == "config" else changed)
+    assert json.loads(marker.read_bytes())["config_migrations"][_HTTP_MIGRATION]["phase"] == "prepared"
+    installer.install(upgrade, prefix)
+    assert config.read_bytes() == changed
+    assert json.loads(marker.read_bytes())["config_migrations"][_HTTP_MIGRATION]["phase"] == "completed"
+
+
+def test_http_reuse_survives_intermediate_template_update(http_install):
+    prefix, config, upgrade = http_install
+    # 曾换到默认 64、尚未带本迁移的发行版：current 已是 64，首装记录仍指向旧模板。
+    intermediate = _http_bundle(prefix / "releases", "middle", f"{_HTTP_KEY}: 64")
+    (prefix / "current").unlink()
+    (prefix / "current").symlink_to(intermediate)
+    installer.install(upgrade, prefix)
+    assert _value(config.read_text(), _HTTP_KEY) == "64"
