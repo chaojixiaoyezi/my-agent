@@ -17,6 +17,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 from ..conversation.learning_source import LEARNING_SOURCE_KEY, schedule_projection
+from ..io.sqlite_scope import sqlite_owner_lane
 from ..runtime_errors import DataCorruptionError
 from ..settings.defaults import default_config_int
 from . import watchdog
@@ -245,8 +246,9 @@ class SchedulerService:
         if progress is None:
             progress = self._tick_progress = SchedulerTickProgress()
         ready_wake_ids: list[str] = []
-        progress.run(self, now=now, deadline=deadline, limit=limit, notify=notify, ready_wake_ids=ready_wake_ids,
-                     direct_history=direct_history)
+        with sqlite_owner_lane(getattr(self.repository, "root", None)):
+            progress.run(self, now=now, deadline=deadline, limit=limit, notify=notify, ready_wake_ids=ready_wake_ids,
+                         direct_history=direct_history)
         return ready_wake_ids
 
     def tick_slice_pending(self) -> bool:

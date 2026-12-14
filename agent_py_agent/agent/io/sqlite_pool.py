@@ -152,6 +152,8 @@ class _Entry:
     factories: tuple = (None, str)
     lock: threading.Lock = field(default_factory=threading.Lock)
     prepare_close: Callable[[sqlite3.Connection], None] | None = None
+    # 只排清退优先级；绝不作为连接身份或授权依据。
+    last_owner: Path | None = None
 
 
 class _Registry:
@@ -166,6 +168,10 @@ class _Registry:
         self.idle: dict[tuple, list[_Entry]] = {}
         # 每个栈仍按后进先出借用。跨栈按实际归还次序回收，与后台轮转游标无关。
         self.idle_lru: OrderedDict[_Entry, None] = OrderedDict()
+        # 按车道所在 owner 分组。仅空闲条目入组，活跃 owner 暂离候选队列。
+        self.active_owners: Counter[Path] = Counter()
+        self.owner_idle: dict[Path, OrderedDict[_Entry, None]] = {}
+        self.owner_lru: OrderedDict[Path, None] = OrderedDict()
         self.next_retirement = float("-inf")
         self.retirement_order = OrderedDict()
         self.retirement_slice_lock = threading.Lock()
@@ -190,12 +196,54 @@ class _Registry:
             self._note_locked(entry)
             self.retirement_order[entry] = None
 
+    @contextmanager
+    def owner_lane(self, owner: Path):
+        with self.lock:
+            self.active_owners[owner] += 1
+            self.owner_lru.pop(owner, None)
+        try:
+            yield
+        finally:
+            if self is _REGISTRY:
+                with self.lock:
+                    self.active_owners[owner] -= 1
+                    if not self.active_owners[owner]:
+                        del self.active_owners[owner]
+                        if owner in self.owner_idle:
+                            self.owner_lru[owner] = None
+
+    def owner_share(self, owner: Path) -> int:
+        # 先按活跃 owner 平分，再分给同一 owner 的并发车道；已占用项不强退。
+        limit = max(SQLITE_CACHE_PER_PROCESS_COUNT, _APPLIED_LIMITS.cache_per_process)
+        with self.lock:
+            return max(1, limit // max(1, len(self.active_owners)) // max(1, self.active_owners[owner]))
+
+    def _unlink_idle_locked(self, entry: _Entry) -> None:
+        self.idle_lru.pop(entry, None)
+        owner = entry.last_owner
+        if owner is not None:
+            group = self.owner_idle.get(owner)
+            if group is not None:
+                group.pop(entry, None)
+                if not group:
+                    del self.owner_idle[owner]
+                    self.owner_lru.pop(owner, None)
+
     def push_idle(self, entry: _Entry) -> None:
+        from .sqlite_scope import current_sqlite_owner
+
+        owner = current_sqlite_owner()
         with self.lock:
             entry.idle_since = _now()
             self._note_locked(entry)
             self.idle.setdefault((entry.state.path, entry.cache_kind), []).append(entry)
             self.idle_lru[entry] = None
+            entry.last_owner = owner
+            if owner is not None:
+                self.owner_idle.setdefault(owner, OrderedDict())[entry] = None
+                if owner not in self.active_owners:
+                    self.owner_lru[owner] = None
+                    self.owner_lru.move_to_end(owner)
 
     # 函数用途: 取该池种类最近归还的一条空闲条目；栈空返回 None（取到的条目仍须由调用方在条目锁下确认可借）。
     def pop_idle(self, key: tuple) -> _Entry | None:
@@ -204,7 +252,7 @@ class _Registry:
             if not stack:
                 return None
             entry = stack.pop()
-            self.idle_lru.pop(entry, None)
+            self._unlink_idle_locked(entry)
             if not stack:
                 del self.idle[key]
             return entry
@@ -223,7 +271,7 @@ class _Registry:
                 entry.closed = False
                 with self.lock:
                     self._note_locked(entry)
-                    self.idle_lru.pop(entry, None)
+                    self._unlink_idle_locked(entry)
             raise
         if entry.capacity is not None:
             entry.capacity.release()
@@ -233,7 +281,7 @@ class _Registry:
             group.remove(entry)
             self.pool_feed.set(id(entry.conn), None)
             del self.retirement_order[entry]
-            self.idle_lru.pop(entry, None)
+            self._unlink_idle_locked(entry)
             if not group:
                 del self.entries[path]
             key = path, entry.cache_kind
@@ -294,12 +342,22 @@ class _Registry:
                     retired = 1
             yield retired
 
-    def reclaim_oldest_idle(self) -> bool:
+    def _oldest_idle_locked(self, by_owner):
+        if by_owner:
+            owner = next(iter(self.owner_lru), None)
+            if owner is not None:
+                return next(iter(self.owner_idle[owner]))
+        item = next(iter(self.idle_lru), None)
+        if by_owner and item is not None and item.last_owner in self.active_owners:
+            return None
+        return item
+
+    def reclaim_oldest_idle(self, *, by_owner=False) -> bool:
         from ..runtime_db.recovery_guard import evict_parked_runtime_connection
 
         # 两处空闲登记锁不嵌套。若候选已借出或归还过，放弃本次可选回收。
         with self.lock:
-            entry = next(iter(self.idle_lru), None)
+            entry = self._oldest_idle_locked(by_owner)
             since = entry.idle_since if entry is not None else None
         if evict_parked_runtime_connection(before=since):
             return True
@@ -310,9 +368,9 @@ class _Registry:
                     or entry.idle_since != since):
                 return False
             with self.lock:
-                if entry not in self.idle_lru:
+                if entry not in self.idle_lru or (by_owner and self._oldest_idle_locked(True) is not entry):
                     return False
-                del self.idle_lru[entry]
+                self._unlink_idle_locked(entry)
                 entry.closed = True
         try:
             self.close(entry)
@@ -433,19 +491,28 @@ def schedule_idle_retirement(*, max_entries: int, max_ms: int) -> bool:
     return _schedule_idle_retirement(_REGISTRY, max_entries=max_entries, max_ms=max_ms)
 
 
+def schedule_owner_reclaim(path: Path) -> None:
+    """只为一次已发生的满缓存借用请求一个名额；沿用异步清退工位与其在途合并。"""
+    try:
+        _schedule_idle_retirement(_REGISTRY, max_entries=1, max_ms=SQLITE_CHECKOUT_RETIREMENT_SLICE_MS,
+                                  checkout_at=_now(), owner_pressure=path)
+    except Exception:
+        logging.getLogger(__name__).warning("SQLITE_IDLE_RETIREMENT_SUBMIT_FAILED 将在后续维护重试", exc_info=True)
+
+
 def _schedule_idle_retirement(registry: _Registry, *, max_entries: int, max_ms: int,
-                              checkout_at: float | None = None) -> bool:
+                              checkout_at: float | None = None, owner_pressure: Path | None = None) -> bool:
     from ..concurrency.daemon_executor import DeferredCall
     from ..runtime_db.recovery_guard import parked_runtime_connections_present
 
     if not registry.retirement_request_lock.acquire(blocking=False):
         return True
     try:
-        if checkout_at is not None:
+        if checkout_at is not None and owner_pressure is None:
             if checkout_at < registry.next_retirement:
                 return False
             registry.next_retirement = checkout_at + SQLITE_POOL_IDLE_TIMEOUT_SECONDS
-        elif registry.retirement_failure is not None:
+        elif checkout_at is None and registry.retirement_failure is not None:
             failure, registry.retirement_failure = registry.retirement_failure, None
             raise failure
         previous = registry.retirement_future
@@ -472,7 +539,11 @@ def _schedule_idle_retirement(registry: _Registry, *, max_entries: int, max_ms: 
 
         def retire():
             try:
-                closed = retire_idle_connections(max_entries=max_entries, deadline=_now() + max_ms / 1000)
+                if owner_pressure is None:
+                    closed = retire_idle_connections(max_entries=max_entries, deadline=_now() + max_ms / 1000)
+                else:
+                    # 只在空上下文清退。此时若已释放名额、单库已满或候选重新活跃，放弃本次。
+                    closed = int(registry is _REGISTRY and reclaim_scope_cache_slot(owner_pressure, by_owner=True))
             except BaseException as exc:
                 future.set_exception(exc)
             else:
@@ -1494,7 +1565,7 @@ def sqlite_cache_has_room(path):
         return ledger.cache_total < process_room and ledger.cached[database] < database_room
 
 
-def reclaim_scope_cache_slot(path):
+def reclaim_scope_cache_slot(path, *, by_owner=False):
     """进程缓存被空闲池占满时让出一个位置，实际归属仍由原票据竞争。"""
     if (capacity_class() != "ordinary" or not sqlite_checkout_may_wait() or held_locks()
             or thread_holds_sqlite_transaction()):
@@ -1510,6 +1581,8 @@ def reclaim_scope_cache_slot(path):
             return False
     from .sqlite_scope import evict_idle_scope_connection
 
+    if by_owner:
+        return _REGISTRY.reclaim_oldest_idle(by_owner=True)
     return evict_idle_scope_connection(None) or _REGISTRY.reclaim_oldest_idle()
 
 

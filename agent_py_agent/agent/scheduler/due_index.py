@@ -18,12 +18,18 @@ from collections.abc import Mapping
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import Any
 
 from ..common.json_io import check_io_deadline
 from ..common.nofollow_fs import open_directory_beneath
+from ..io.sqlite_scope import (
+    current_sqlite_owner,
+    scoped_budgeted_connection,
+    sqlite_connection_factory,
+)
 from ..owner_activity_index import next_hint_revision
 from ..storage_backend import ensure_sqlite_wal
 from .source_owner_index import (
@@ -47,6 +53,23 @@ _GATEWAY_PICKUP_WINDOWS = {}
 _LOGGER = logging.getLogger(__name__)
 # 只在开连接的同步调用中绑定读租期，连接及游标都不放进跨请求状态。
 _DUE_READ_SCOPE = ContextVar("scheduler_due_read_scope", default=None)
+
+
+def _open_options(deadline):
+    # 物理工厂是车道内部选择，保留原连接入口和逐次 deadline 观察点。
+    from ..io.sqlite_pool import capacity_class
+
+    options = {} if deadline is None else {"before_connect": lambda: check_io_deadline(deadline)}
+    if current_sqlite_owner() is not None and capacity_class() == "ordinary":
+        options["factory"] = sqlite_connection_factory()
+    return options
+
+
+def _reset_timeout(db, timeout, deadline):
+    check_io_deadline(deadline)
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+    db.execute(f"PRAGMA busy_timeout={max(0, int(timeout * 1000))}")
 
 
 class SchedulerDueIndexError(RuntimeError):
@@ -222,7 +245,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         return f"job{number:02d}"
 
     # LLM: 索引仍非执行权威；新时间相等或有效租约内向后推进不得清租，更早工作才能提前重新领取。
-    #   原提交/回滚完成后立即关闭连接，异常归类和租约门不变。
+    #   原提交/回滚完成后立即归还连接，异常归类和租约门不变。
     # 函数用途: 更新 owner 到期投影并释放连接，保留未过期且不阻挡更早工作的领取租约。
     def sync_owner(
         self,
@@ -244,7 +267,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         options = {} if deadline is None else {"deadline": deadline}
         wake_before = None
         try:
-            with closing(self._connect(**options)) as conn, conn:
+            with self._projection_writer(**options) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if expected_projection is not None:
                     row = conn.execute(
@@ -374,7 +397,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         """刷新既有偏早投影，保留更新的发表及已移除的 owner 行。"""
         key = _owner_key(owner)
         try:
-            with closing(self._connect(deadline=deadline)) as conn, conn:
+            with self._projection_writer(deadline=deadline) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
                 changed = conn.execute(
                     "UPDATE scheduler_due_owners SET next_due_at=?, updated_at=?, "
@@ -566,6 +589,15 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
             for row in rows
         ]
 
+    @contextmanager
+    def _projection_writer(self, *, deadline=None):
+        # 只缓存写投影用的物理句柄，读仍走原只读代次门和 WAL 覆盖核验。
+        options = {} if deadline is None else {"deadline": deadline}
+        check_io_deadline(deadline)
+        with scoped_budgeted_connection(self.path, "due", partial(self._connect, **options),
+                                        prepare=lambda db: _reset_timeout(db, 10.0, deadline), shared_index=True) as db:
+            yield db
+
     def _connect(self, *, deadline=None) -> sqlite3.Connection:
         scope = _DUE_READ_SCOPE.get()
         if scope is not None and scope[0] is self:
@@ -576,14 +608,11 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
             ))
         from ..io.sqlite_pool import open_budgeted_sqlite
         timeout = 10.0 if deadline is None else max(0.0, min(10.0, deadline - time.monotonic()))
-        options = {} if deadline is None else {"before_connect": lambda: check_io_deadline(deadline)}
+        options = _open_options(deadline)
         conn = open_budgeted_sqlite(self.path, timeout=timeout, isolation_level=None, **options)
         try:
-            check_io_deadline(deadline)
-            if deadline is not None:
-                timeout = max(0.0, min(timeout, deadline - time.monotonic()))
             conn.row_factory = sqlite3.Row
-            conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+            _reset_timeout(conn, timeout, deadline)
             return conn
         except BaseException:
             conn.close()
@@ -826,15 +855,24 @@ class SchedulerClaimClock:
             os.close(fd)
         uri = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
         check_io_deadline(deadline)
-        options = {} if deadline is None else {"before_connect": lambda: check_io_deadline(deadline)}
+        options = _open_options(deadline)
         if deadline is not None:
             timeout = max(0.0, min(timeout, deadline - time.monotonic()))
         return open_budgeted_sqlite(self.path, uri, uri=True, isolation_level=None, timeout=timeout, **options)
 
     @contextmanager
+    def _connection(self, *, write=False, timeout=5.0, deadline=None):
+        # mode=ro 不向写句柄借；每次重新计算这一笔操作的忙等上限。
+        check_io_deadline(deadline)
+        connect = partial(self.connect, write=write, timeout=timeout, deadline=deadline)
+        with scoped_budgeted_connection(self.path, "clock_rw" if write else "clock_ro", connect,
+                                        prepare=lambda db: _reset_timeout(db, timeout, deadline)) as db:
+            yield db
+
+    @contextmanager
     def write_scope(self, *, timeout: float = 5.0):
         """初始化与首次数据写共用事务，配额拒绝时不提交新 schema。"""
-        with closing(self.connect(write=True, timeout=timeout)) as conn, conn:
+        with self._connection(write=True, timeout=timeout) as conn, conn:
             initialize = conn.execute("PRAGMA user_version").fetchone()[0] == 0
             if initialize:
                 conn.execute(f"PRAGMA page_size={self.BOOTSTRAP_BYTES}")
@@ -875,7 +913,7 @@ class SchedulerClaimClock:
         if not runs or not self.exists():
             return store
         result = None
-        with closing(self.connect()) as conn:
+        with self._connection() as conn:
             # 安全创建空文件后，首个 schema 事务可能尚未提交。
             if not conn.execute("PRAGMA user_version").fetchone()[0]:
                 return store
@@ -915,7 +953,7 @@ class SchedulerClaimClock:
             check_io_deadline(deadline)
             conn.execute(f"PRAGMA busy_timeout={max(0, int((deadline - time.monotonic()) * 1000))}")
 
-        with closing(self.connect(write=static_projection is not None, deadline=deadline)) as conn:
+        with self._connection(write=static_projection is not None, deadline=deadline) as conn:
             set_remaining_timeout(conn)
             if not conn.execute("PRAGMA user_version").fetchone()[0]:
                 check_io_deadline(deadline)
@@ -953,7 +991,7 @@ class SchedulerClaimClock:
         """与 claim 原代次同事务维护的只读索引；旧代或未播种交给维护工位。"""
         if not self.exists():
             return None
-        with closing(self.connect(timeout=0, deadline=deadline)) as conn:
+        with self._connection(timeout=0, deadline=deadline) as conn:
             conn.execute('BEGIN')
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='round_checks'").fetchone():
                 return None

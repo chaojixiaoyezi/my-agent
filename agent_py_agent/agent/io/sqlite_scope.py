@@ -10,7 +10,7 @@ import stat
 import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -139,7 +139,14 @@ class _GuardedKey(NamedTuple):
     timeout: float | None
 
 
-_ScopeKey = _GuardedKey | tuple[int, int, Path, tuple]
+class _BudgetedKey(NamedTuple):
+    pid: int
+    thread_id: int
+    path: Path
+    kind: tuple
+
+
+_ScopeKey = _GuardedKey | _BudgetedKey | tuple[int, int, Path, tuple]
 
 
 # LLM: 每项只持有一条物理连接及打开时文件身份；在用时绝不能再次借出，避免内层提交外层事务。
@@ -147,7 +154,7 @@ _ScopeKey = _GuardedKey | tuple[int, int, Path, tuple]
 @dataclass
 class _ConnectionEntry:
     conn: sqlite3.Connection
-    file_identity: tuple[int, int]
+    file_identity: tuple
     in_use: bool = True
     cacheable: bool = False
 
@@ -160,6 +167,8 @@ class _ConnectionScope:
     thread_id: int = field(default_factory=threading.get_ident)
     thread: threading.Thread = field(default_factory=threading.current_thread)
     closed: bool = field(default=False, init=False)
+    owner: Path | None = None
+    pressure: Path | None = None
     entries: OrderedDict[_ScopeKey, _ConnectionEntry] = field(default_factory=OrderedDict)
     uncached: dict[int, sqlite3.Connection] = field(default_factory=dict, init=False)
 
@@ -263,9 +272,21 @@ def _park_entry(scope: _ConnectionScope, key: _ScopeKey) -> None:
         pass
 
 
+def _scope_identity(key: _ScopeKey) -> tuple | None:
+    if not isinstance(key, _BudgetedKey):
+        return _file_identity(key[2])
+    try:
+        root, db = key.path.parent.lstat(), key.path.lstat()
+    except OSError:
+        return None
+    if stat.S_ISDIR(root.st_mode) and stat.S_ISREG(db.st_mode) and db.st_nlink == 1:
+        return root.st_dev, root.st_ino, db.st_dev, db.st_ino
+    return None
+
+
 def _retire_stale_entries(scope: _ConnectionScope) -> None:
     for key, entry in tuple(scope.entries.items()):
-        if not entry.in_use and _file_identity(key[2]) != entry.file_identity:
+        if not entry.in_use and _scope_identity(key) != entry.file_identity:
             _discard_entry(scope, key)
 
 
@@ -275,28 +296,40 @@ def _acquire_entry(scope: _ConnectionScope, key: _ScopeKey, connect: Callable[[]
     entry = scope.entries.get(key)
     if entry is not None and entry.in_use:
         return None
-    if entry is not None and _file_identity(key[2]) == entry.file_identity:
+    if entry is not None and _scope_identity(key) == entry.file_identity:
         entry.in_use = True
         mark_runtime_connection_idle(entry.conn, False)
         return entry
     if entry is not None:
         _discard_entry(scope, key)
     _retire_stale_entries(scope)
-    if len(scope.entries) >= _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT:
+    limit = _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT
+    if scope.owner is not None:
+        limit = min(limit, sqlite_pool._REGISTRY.owner_share(scope.owner))
+    if len(scope.entries) >= limit:
         return None
     if not sqlite_pool.sqlite_cache_has_room(key[2]):
+        # 车道内可能正持业务锁或有很短的到期预算：只留一笔需求，片后异步清退。
+        if scope.owner is not None:
+            if isinstance(key, _BudgetedKey):
+                scope.pressure = key.path
+            return None
         # 关闭最后一条连接可能触发 WAL 检查点，短于常规准入上限的借用不为缓存付出这次同步 I/O。
         if (not isinstance(key, _GuardedKey) or key.read_only or key.shared is not None
                 or (key.timeout is not None and key.timeout < sqlite_pool.SQLITE_POOLED_CAPACITY_WAIT_SECONDS)
                 or not sqlite_pool.reclaim_scope_cache_slot(key[2])):
             return None
-    before = _file_identity(key[2])
+    before = _scope_identity(key)
     conn = connect()
-    after = _file_identity(key[2])
+    after = _scope_identity(key)
     if after is None or (before is not None and before != after):
         _close_connection(conn)
+        if isinstance(key, _BudgetedKey):
+            raise BlockingIOError("owner SQLite file changed during open")
         return None
-    entry = _ConnectionEntry(conn, after, cacheable=offer_runtime_connection_cache(conn))
+    # 预算直连在打开时已取票，不能再经运行库代次门重复预约。
+    cacheable = conn._capacity_ticket.offer_cache() if isinstance(key, _BudgetedKey) else offer_runtime_connection_cache(conn)
+    entry = _ConnectionEntry(conn, after, cacheable=cacheable)
     scope.entries[key] = entry
     mark_runtime_connection_idle(conn, False,
         lambda: scope.entries.pop(key, None) if scope.entries.get(key) is entry else None)
@@ -323,7 +356,13 @@ def _release_entry(scope: _ConnectionScope, key: _ScopeKey, entry: _ConnectionEn
             _discard_entry(scope, key)
             return
         entry.conn.close_lease_cursors()
-        if _file_identity(key[2]) != entry.file_identity or runtime_db_recovery_pending(key[2]):
+        if isinstance(key, _BudgetedKey):
+            entry.conn.set_trace_callback(None)
+            entry.conn.text_factory = str
+            if entry.conn.isolation_level is not None:
+                _discard_entry(scope, key)
+                return
+        if _scope_identity(key) != entry.file_identity or runtime_db_recovery_pending(key[2]):
             _discard_entry(scope, key)
             return
         entry.in_use = False
@@ -762,6 +801,46 @@ def _shared_short_connection(connect: Callable[[], sqlite3.Connection]) -> Itera
             else:
                 close_runtime_connection(conn)
         _cleanup_preserving_error(finish, original)
+
+
+def current_sqlite_owner() -> Path | None:
+    scope = _SQLITE_ACTIVE_SCOPE.get()
+    return scope.owner if scope is not None and _scope_owned(scope) else None
+
+
+@contextmanager
+def sqlite_owner_lane(root: Path | None):
+    """调度拍内连续分片共用连接。其它 owner、线程或派生进程不继承物理租期。"""
+    if not isinstance(root, Path):
+        yield
+        return
+    if current_sqlite_owner() == root:
+        scope = _SQLITE_ACTIVE_SCOPE.get()
+        yield
+    else:
+        with sqlite_pool._REGISTRY.owner_lane(root), sqlite_connection_scope(True):
+            scope = _SQLITE_ACTIVE_SCOPE.get()
+            scope.owner = root
+            yield
+    if scope.pressure is not None and scope.pid == os.getpid() and scope.thread is threading.current_thread():
+        path, scope.pressure = scope.pressure, None
+        sqlite_pool.schedule_owner_reclaim(path)
+
+
+@contextmanager
+def scoped_budgeted_connection(path: Path, kind: str, connect, *, prepare, shared_index=False):
+    """只复用调度车道内已明确分离模式的预算直连。关闭仍随车道，不跨线程停放。"""
+    scope = _SQLITE_ACTIVE_SCOPE.get()
+    owner = current_sqlite_owner()
+    if (owner is None or (not shared_index and owner != path.parent)
+            or sqlite_pool.capacity_class() != "ordinary"):
+        with closing(connect()) as conn:
+            yield conn
+        return
+    key = _BudgetedKey(scope.pid, scope.thread_id, path, ("budgeted", kind))
+    with _scope_connection(scope, key, connect) as conn:
+        prepare(conn)
+        yield conn
 
 
 # 已登记的工厂在初始化前持门；缓存命中复用同一物理连接，不再重入锁。
