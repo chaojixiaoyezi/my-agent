@@ -480,6 +480,18 @@ def project_native_prompt_history(
     return provider_prompt, history
 
 
+# LLM: 只在临时副本应用主调用的待发指引，不能推进原回合已转发集合。
+# 函数用途: 让 live 摘要和主请求预算按相同的来源、顺序投影运行时指引。
+def project_native_guidance(history: object, tool_context: object, forwarded_guidance: object) -> list[Any]:
+    from .tool_ir_guidance import unforwarded_runtime_guidance
+
+    projected = SimpleNamespace(tool_ir_history=list(history or ()))
+    guidance = unforwarded_runtime_guidance(list(tool_context or ()), set(forwarded_guidance or ()))
+    if guidance:
+        record_runtime_facts_turn_ir(projected, "\n\n".join(guidance), source="runtime.guidance")
+    return projected.tool_ir_history
+
+
 # LLM: 真实guidance先在副本投影再冻键；唯一布局及applied来源保持。只读借用返回新外列表，嵌套不得改写。
 #   默认发送逐项调用message_adapter.deepcopy，隔离prior及缓存的派生消息，不消费seen或写原IR。
 # 函数用途: 让容量、指纹及发送复用未变化的消息投影，默认发送仍是独立深副本。
@@ -488,14 +500,10 @@ def project_native_provider_messages(
     tool_context: object = (), forwarded_guidance: object = (), copy_prior: bool = True,
 ) -> list[dict[str, Any]]:
     from ..backends import message_adapter
-    from .tool_ir_guidance import unforwarded_runtime_guidance
 
     prior_list = list(prior_messages or ())
-    projected = SimpleNamespace(tool_ir_history=list(history or ()))
-    guidance = unforwarded_runtime_guidance(list(tool_context or ()), set(forwarded_guidance or ()))
-    if guidance:
-        record_runtime_facts_turn_ir(projected, "\n\n".join(guidance), source="runtime.guidance")
-    messages, cacheable = _cached_native_projection(projected.tool_ir_history, prior_list)
+    projected = project_native_guidance(history, tool_context, forwarded_guidance)
+    messages, cacheable = _cached_native_projection(projected, prior_list)
     if not cacheable:
         return [message_adapter.deepcopy(item) for item in messages] if copy_prior else list(messages)
     if copy_prior:

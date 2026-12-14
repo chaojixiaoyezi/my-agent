@@ -668,6 +668,8 @@ def _compact_cache_safe_prompt(
         str(compact_instruction or "").strip(),
         stable_user_prefix=layout.stable_user_prefix,
         canonical_user_turn=layout.canonical_user_turn,
+        stable_components=layout.stable_components,
+        separate_volatile_user=True,
     )
 
 
