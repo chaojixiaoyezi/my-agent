@@ -38,7 +38,7 @@ def max_output_tokens(agent: object) -> int:
 #   test_compact_request_budget。
 #   2026-10-08 生产事故（step17x，mc3 DeepSeek v4-flash max 档）：16384 只对"压缩调用真的降到了低档"成立；DeepSeek/MiniMax
 #   的压缩调用仍按线程档位推理，推理 token 算进输出上限，摘要正好在 16384 被截断（COMPACT_SUMMARY_TRUNCATED，回合失败）。
-#   所以配置的预留只在后端能用 configuration_update 降档且配置了压缩档位时生效，其它后端沿用主请求上限（部署前口径）。
+#   只有支持尾部降档或能通过聊天模板关闭思考时才收紧；其它后端继续沿用主请求上限。
 # 函数用途: 返回压缩摘要调用的输出 token 上限；allow_tail_downshift=False 时沿用保留原档位的输出预留。
 def compact_summary_output_reserve_tokens(
     agent: object,
@@ -63,8 +63,7 @@ def compact_summary_output_reserve_tokens(
     return legacy
 
 
-# LLM: 只读两个结构化事实：后端的 supports_reasoning_update_items()（GPT-6 Responses 的 configuration_update 项）和配置的
-#   memory_compact_reasoning_level（空/auto/off 表示不降档）。两者都成立，压缩调用才会在低档下写摘要，输出预留才能收紧。
+# LLM: 仅按正式运输能力与配置判断降档，不按模型名称猜测。聊天模板与辅助调用的关思考判定同源。
 # 函数用途: 判断这个 agent 的压缩调用能不能被安全地降档（决定能不能用小的输出预留）。
 def _compact_reasoning_downshift_available(agent: object) -> bool:
     from .reasoning_control import compact_reasoning_target, normalize_reasoning_level
@@ -72,6 +71,9 @@ def _compact_reasoning_downshift_available(agent: object) -> bool:
     backend = getattr(agent, "backend", None)
     supports = getattr(backend, "supports_reasoning_update_items", None)
     level = getattr(getattr(agent, "config", None), "memory_compact_reasoning_level", "")
+    if getattr(backend, "reasoning_control", "") == "chat_template":
+        target, _reason = compact_reasoning_target(backend, level, configured_output_ceiling(agent))
+        return target == "off"
     if not callable(supports) or not supports() or normalize_reasoning_level(level) in {"", "auto", "off"}:
         return False
     # 旧能力投影/auto档案只声明尾项支持；保留其原预留合同，显式控制方式仍验证可表示性。

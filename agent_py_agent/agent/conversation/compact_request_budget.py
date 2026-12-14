@@ -623,7 +623,8 @@ def _cached_compact_repair_request(request: AuxiliaryModelCallRequest, reason: s
     prompt = (CacheStructuredPrompt(layout.stable_prefix, f'{layout.volatile_suffix}\n\n{instruction}',
                                     stable_user_prefix=layout.stable_user_prefix,
                                     canonical_user_turn=layout.canonical_user_turn,
-                                    stable_components=layout.stable_components)
+                                    stable_components=layout.stable_components,
+                                    separate_volatile_user=layout.separate_volatile_user)
               if layout is not None else f'{request.prompt}\n\n{instruction}')
     choice = ToolChoice.none('compact_summary_only')
     return replace(request, prompt=prompt, tool_choice=choice, token_budget=None)

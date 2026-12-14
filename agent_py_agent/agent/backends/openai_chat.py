@@ -575,6 +575,7 @@ def _openai_messages_from_native(
             stable_system_prefix=layout.stable_prefix,
             stable_user_prefix=layout.stable_user_prefix,
             volatile_suffix=layout.volatile_suffix,
+            separate_volatile_user=layout.separate_volatile_user,
             system_instruction=system_instruction,
         )
     translated: list[dict[str, Any]] = []
@@ -596,6 +597,7 @@ def _openai_messages_from_cache_layout(
     stable_user_prefix: str,
     volatile_suffix: str,
     system_instruction: str,
+    separate_volatile_user: bool = False,
 ) -> list[dict[str, Any]]:
     translated: list[dict[str, Any]] = []
     system_text = "\n\n".join(
@@ -609,6 +611,9 @@ def _openai_messages_from_cache_layout(
         translated.append({"role": "user", "content": str(stable_user_prefix)})
     for message in messages:
         translated.extend(_openai_message_from_native(message))
+    if separate_volatile_user and volatile_suffix:
+        translated.append({"role": "user", "content": volatile_suffix})
+        return translated
     return _append_openai_volatile_user_text(translated, volatile_suffix)
 
 

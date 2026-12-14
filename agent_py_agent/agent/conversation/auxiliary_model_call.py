@@ -408,8 +408,8 @@ def _invoke_auxiliary_generate(
     def _observe_provider_attempt(event: dict[str, object]) -> None:
         record_model_provider_attempt(ledger, call_id, event)
 
-    # 压缩类调用也算请求前缀诊断（backends/cache_diagnostics）：和上一次主请求比 system/工具/历史链，账本里留变化码，
-    # 用来回答"压缩请求有没有复用主请求前缀"；不记正文，不改请求。
+    # 压缩类调用也算请求前缀诊断：账本按线程（或 run）和用途比较 system/工具/历史链。
+    # live 摘要对比的是上次同用途摘要，不是上一条主请求；变化码不代表服务端命中。
     # 普通进度插话不带主工具上下文，独立其传输锚点/缓存亲和；账本、权限和真实线程保持原身份。
     transport_purpose = 'active_turn_input_reply' if request.purpose == 'active_turn_input_reply' else ''
     # 辅助模型的准入排队和同步 HTTPS/SSE 等待期间不占用当前线程的 SQLite 连接作用域或闲置缓存连接。

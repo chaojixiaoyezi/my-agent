@@ -1385,11 +1385,11 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     )
     # 压缩摘要请求的输出上限（含思考），0 = 沿用主请求的输出上限。预算与实际发送同源（call_runtime.compact_summary_output_reserve_tokens）：
     # 27.2 万窗口按 90% 触发时，单次缓存面请求（窗口 − 本值）要装得下才不会退到不复用缓存的分段路径。
-    # 只对压缩调用能降档的后端生效（GPT-6 Responses 走 configuration_update）；DeepSeek/MiniMax 的压缩调用仍按线程档位推理，
+    # 只在压缩能降档时生效（Responses 尾项或 Chat 模板关闭思考）；其它仍按线程档位推理的模型，
     # 推理 token 算进上限，16384 会截断摘要（2026-10-08 生产事故），它们沿用主请求上限。
     memory_compact_summary_max_output_tokens: int = 16_384
-    # 压缩摘要调用的思考档位，空 = 沿用会话档位。只在后端能用 configuration_update 项降档时生效（GPT-6 系列 Responses 接口），
-    # 请求级 reasoning.effort 不变、前缀缓存不失配；其它后端仍沿用会话档位。
+    # 压缩摘要调用的思考档位；留空/auto/off 沿用会话。Responses 可用 configuration_update 尾项降档，
+    # Chat 模板开关型后端在指定降档目标时关闭思考，不改主请求。
     memory_compact_reasoning_level: str = "low"
     # 服务端压缩开关：后端声明支持时（目前是 ChatGPT 订阅登录的 Responses 接口）压缩改为让服务端返回压缩项，不再发摘要请求；
     # 关掉或后端不支持都走客户端摘要。换到读不了压缩项的后端时程序自动从归档原文重新压缩（conversation/compact_remote）。

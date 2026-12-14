@@ -1949,10 +1949,14 @@ def _native_live_summary_request(
     interrupt_check: Callable[[], bool],
     precomputed: bool = False,
 ) -> object | None:
+    from types import SimpleNamespace
+
     from ..memory_archive.compact_semantic_summary import (
         LiveToolHistorySummaryRequest,
         semantic_summary_config,
     )
+    from ..prompting_parts.cache_layout import prompt_cache_layout
+    from .tool_ir_history import project_native_guidance, project_native_prompt_history
 
     if sum(isinstance(item, tool_ir.ToolResult) for item in history) <= 1:
         return None
@@ -1960,8 +1964,24 @@ def _native_live_summary_request(
     if not config.enabled:
         return None
     surface = _native_compact_summary_surface(agent, params)
+    calibration = _native_compact_calibration(agent, params, provider_prompt)
+    source = history
+    if prompt_cache_layout(provider_prompt) is not None:
+        # 预检发生在主调用物化动态事实之前。用本次冻结的 IR 分来源去重，不能把诊断全文
+        # 当作一个新 user 再发一次；临时展示和待转发指引均不得污染检查点或机械兜底。
+        stubs = getattr(params, "compact_degradation_stubs", None)
+        view = SimpleNamespace(tool_ir_history=source, compact_degradation_stubs=deepcopy(stubs) if precomputed else stubs)
+        provider_prompt, projected = project_native_prompt_history(
+            view, provider_prompt, conversation_state=conversation_runtime_state_section(params),
+        )
+        state = getattr(params, "live_archive_state", None)
+        forwarded = state.get("_forwarded_runtime_guidance") if isinstance(state, dict) else None
+        history = project_native_guidance(
+            projected, getattr(params, "tool_context", None), forwarded if isinstance(forwarded, set) else (),
+        )
     return LiveToolHistorySummaryRequest(
         history=history,
+        fallback_history=source if history is not source else None,
         backend=getattr(agent, "backend", None),
         agent=agent,
         request_id=str(getattr(params, "request_id", "") or ""),
@@ -1978,7 +1998,7 @@ def _native_live_summary_request(
         system_instruction=surface.system_instruction,
         interrupt_check=interrupt_check,
         provider_outcome=provider_outcome,
-        calibration=_native_compact_calibration(agent, params, provider_prompt),
+        calibration=calibration,
         precomputed=precomputed,
     )
 

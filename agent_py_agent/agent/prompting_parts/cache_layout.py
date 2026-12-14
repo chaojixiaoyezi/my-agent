@@ -25,6 +25,8 @@ class PromptCacheLayout:
     volatile_sections: tuple[tuple[str, str], ...] = ()
     # RF-W5：稳定前缀逐组件 (名称, 16 位摘要)，只供 request_surface.v3 诊断，不参与 render。
     stable_components: tuple[tuple[str, str], ...] = ()
+    # 追加独立用户项时，不把新指令并入末条历史消息（尤其是带图的用户项）。
+    separate_volatile_user: bool = False
 
     # LLM: 分段与整段只能提供一种输入；冻结分段后生成唯一整段投影，不能让两份正文各自漂移。
     # 函数用途: 检查宿主来源不为空或重复，并无损拼出诊断和摘要模型继续使用的动态正文。
@@ -74,6 +76,7 @@ class CacheStructuredPrompt(str):
         canonical_user_turn: str = "",
         volatile_sections: tuple[tuple[str, str], ...] = (),
         stable_components: tuple[tuple[str, str], ...] = (),
+        separate_volatile_user: bool = False,
     ) -> CacheStructuredPrompt:
         layout = PromptCacheLayout(
             stable_prefix=str(stable_prefix or ""),
@@ -82,6 +85,7 @@ class CacheStructuredPrompt(str):
             canonical_user_turn=str(canonical_user_turn or ""),
             volatile_sections=volatile_sections,
             stable_components=tuple(stable_components or ()),
+            separate_volatile_user=separate_volatile_user,
         )
         value = super().__new__(cls, layout.render())
         value.cache_layout = layout

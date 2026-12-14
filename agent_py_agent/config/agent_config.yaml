@@ -316,7 +316,7 @@ memory_compact_auto_trigger_max_tokens: 300000
 memory_compact_recovery_target_percent: 60
 # 压缩摘要输出预留（tokens，含思考），默认16384；准入、尾部分区、发送和记账共用一个实际值 C。
 # 0 优先继承常规天花板：显式共享窗口且能计量时可继承原始 max_tokens，否则继承旧四分之一窗口上限。
-# 正值只在 memory_compact_reasoning_level 的目标可由真实协议/档案表示时取 min(本值,常规天花板)；
+# 正值在可用尾项降档或 chat_template 关闭思考时取 min(本值,常规天花板)，如本地模板模型可设 4096；
 # 不支持降档或留空/auto/off 时沿用旧输出预留，记录 downshift_unavailable/downshift_disabled，绝不暗中改成4096。
 # 尾部更新 off 时使用请求级低档；auto 且仅新增尾部项被精确400拒绝时，仅撤掉该尾部项并保留原请求/线程思考强度重发，C 不因此变大。已关闭思考的请求保持关闭。
 # 准入用完整校准输入加 C 和2048工程余量；16K/低档不保证摘要完整，严格截断仍拒绝并保留原文。

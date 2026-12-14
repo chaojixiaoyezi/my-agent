@@ -31,7 +31,7 @@ from agent_py_agent.tests.test_provider_queue import wait_until
 def test_enabled_queue_keeps_f6_native_prefix_and_counts_only_actual_summary_send(tmp_path, monkeypatch):
     agent = SimpleAgent(AgentConfig(model_backend='anthropic_compatible', model_name='synthetic-model',
         api_base='https://provider.invalid/v1', api_key='synthetic-no-network', stream_enabled=False,
-        enable_tools=False, provider_max_concurrent_requests=1, model_context_window_tokens=200_000,
+        enable_tools=False, model_http_max_idle_connections=0, provider_max_concurrent_requests=1, model_context_window_tokens=200_000,
         model_input_modalities=['text', 'image'], my_agent_home=str(tmp_path / 'home'), prompt_files=[]), tmp_path)
     assert agent.home_paths.root.resolve() == (tmp_path / 'home').resolve()
     image_path = tmp_path / 'history.png'
