@@ -57,7 +57,21 @@ def default_tool_policy_payload() -> dict[str, object]:
 def permission_config(config: object, home: object, *, inherited: bool = False):
     if not hasattr(home, "owner_tool_policy_json"):
         return config
+    return _apply_permission_mode(config, read_owner_tool_policy(home), inherited=inherited)
+
+
+def host_tool_config(config: object, home: object, tool: str, action: str):
+    """从同一份已校验的权限文件取本片的模式与显式禁用；只能进一步收窄原注册表。"""
     data = read_owner_tool_policy(home)
+    disabled = data.get("disabled_tools", [])
+    if not isinstance(disabled, list) or any(not isinstance(value, str) for value in disabled):
+        raise ApprovalModeError("工具禁用列表格式无效，未执行。请核对本用户的工具策略。")
+    if any(value.strip() == tool or value.strip() == f"{tool}:{action}" for value in disabled):
+        raise ApprovalModeError("定时执行目标工具已停用，本轮未执行。请核对本用户的工具策略。")
+    return _apply_permission_mode(config, data, inherited=False)
+
+
+def _apply_permission_mode(config, data, *, inherited):
     mode = data.get("permission_mode", "ask")
     if "permission_mode" not in data and not inherited:
         return config

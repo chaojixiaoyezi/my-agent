@@ -5885,7 +5885,9 @@ def _execute_wake_signal(
     if claim is not None:
         from ..scheduler.execution import with_scheduled_work
 
-        dependencies = with_scheduled_work(dependencies, scheduler.runtime.agent, scheduler.scheduler_service, claim, signal, now=now)
+        quiet_close = []
+        dependencies = with_scheduled_work(dependencies, scheduler.runtime.agent, scheduler.scheduler_service,
+                                           claim, signal, now=now, on_quiet_close=quiet_close.append)
         repository = getattr(scheduler.scheduler_service, "repository", None)
         restart_run_reader = getattr(repository, "restart_handoff_run", None)
         if callable(restart_run_reader):
@@ -5905,6 +5907,9 @@ def _execute_wake_signal(
     if current_slice_restart_parked():
         return _WakeExecution()
     if claim is not None and report is None and scheduler.store.wakes.pending_one(signal.wake_signal_id) is None:
+        # 本次领取已写唯一终态、确认该 wake 并投递提醒，不再重读已移除的 run、退还其领取或重发提醒。
+        if quiet_close == [claim.run_id]:
+            return _WakeExecution(terminal=True)
         from .task_resources import retire_dispatch
 
         # 已退役的来源不能重新排队；只有写入历史才报告终态，否则由原 waiting 路径继续核实。

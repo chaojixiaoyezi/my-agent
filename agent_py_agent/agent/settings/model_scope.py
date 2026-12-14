@@ -208,6 +208,19 @@ def prepare_model_dependencies(agent: object, model_config: object, *, inherited
         ),
         "prompts": prompts,
     }
+    return _with_tool_view(agent, values)
+
+
+def prepare_host_tool_dependencies(agent: object, tool: str, action: str) -> ModelScopeDependencies:
+    """无模型的宿主片仍按本次 owner 权限装配同一工具视图，不构造模型、选档或提示。"""
+    from .owner_permission_config import host_tool_config
+
+    config = host_tool_config(deployment_model_config(agent), agent.home_paths, tool, action)
+    return _with_tool_view(agent, {"config": config})
+
+
+def _with_tool_view(agent, values):
+    config = values["config"]
     if isinstance(getattr(type(agent), "tools", None), ModelScopedAttribute):
         from ..contracts.owner_access import resolve_owner_scope_and_access
 

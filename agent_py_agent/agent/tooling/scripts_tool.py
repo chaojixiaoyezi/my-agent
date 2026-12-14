@@ -1127,6 +1127,7 @@ def execute_fixed_script(
         return old
 
     launch_scope = contextlib.nullcontext()
+    def_ref = ""
     if scheduled_script is not None:
         from ..workflows.datasource_runtime import bind_script_execution_record
 
@@ -1135,7 +1136,8 @@ def execute_fixed_script(
                 "CREDENTIAL_NOT_AUTHORIZED", "定时直接执行不接受交互凭据，脚本未启动。请在监控上绑定凭据。"
             )
         # 调度已按本轮定义登记副作用，授权后只允许执行相同作用域与内容的当前记录。
-        if scheduled_script != (script_id, old.get("source_scope", "owner"), execution_definition_ref(old, kind="script")):
+        def_ref = execution_definition_ref(old, kind="script")
+        if scheduled_script != (script_id, old.get("source_scope", "owner"), def_ref):
             return _prestart_error("SCRIPT_REVISION_DRIFT", "固定脚本在调度后已变化，未启动。请核对当前脚本后重试。")
         launch_scope = bind_script_execution_record(resolved_home, script_id, resolved_ws, old)
 
@@ -1146,9 +1148,9 @@ def execute_fixed_script(
             f'脚本已停用："{script_id}" 已被停用，未启动。{err.details.get("next_action", "")}'.strip(),
         )
 
-    def_ref = ""
-    with contextlib.suppress(Exception):
-        def_ref = execution_definition_ref(old, kind="script")
+    if scheduled_script is None:
+        with contextlib.suppress(Exception):
+            def_ref = execution_definition_ref(old, kind="script")
 
     lease_entries: list[tuple[str, ScriptCredentialLease]] = []
     resolutions: list[dict[str, object]] = []
@@ -1388,6 +1390,7 @@ def execute_fixed_script(
                 workspace_root=resolved_ws,
                 timeout_seconds=timeout_seconds,
                 options=run_options,
+                scheduled=scheduled_script is not None,
             )
     except ToolCancelled as exc:
         if getattr(exc, "script_result", None) is not None:

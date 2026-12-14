@@ -141,7 +141,7 @@ def normalize_execution_target(value, *, require_reference=True):
             f'execution_target 字段无效{"：不支持 " + "、".join(extra) if extra else "：必须是 JSON 对象"}；'
             '例: {"kind":"script","asset_id":"<脚本ID>","input_ref":{"inputs":{}}}')
     kind, identifier = value.get('kind'), value.get('asset_id')
-    if kind not in {'workflow', 'script'} or not isinstance(identifier, str):
+    if kind not in ('workflow', 'script') or not isinstance(identifier, str):
         raise ScheduleValidationError('execution_target 需要 script 与准确 asset_id')
     safe_asset_id(identifier)
     reference = value.get('execution_definition_ref')
@@ -189,7 +189,13 @@ def resolve_execution_target(agent, value, *, runtime=None):
     runtime = runtime or agent.tools.runtime_snapshot(allowed_tools=[name]).runtime(name)
     if runtime is None:
         raise ScheduleValidationError('定时执行目标工具当前不可用')
-    tool = runtime.handler
+    return resolve_script_definition(agent, target, runtime.handler)
+
+
+def resolve_script_definition(agent, target, tool):
+    """调度与新建复用同一解析；派发方在本次工具工作区确定后才读一次当前资产。"""
+    if target['kind'] != 'script':
+        raise ExecutionTargetError(RETIRED_WORKFLOW_MESSAGE, error_code=RETIRED_WORKFLOW_CODE, reason='workflow_retired')
     if getattr(tool, 'owner_home', None) != agent.home_paths.owner_home_dir:
         raise ScheduleValidationError('执行目标 owner 不一致')
     store = tool._store()

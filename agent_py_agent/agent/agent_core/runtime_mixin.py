@@ -104,7 +104,7 @@ def release_active_turn_inputs_for_compact(
 # LLM: 安装参数/能力后按本轮规范thread冻结压缩比例；同try/finally恢复临时状态，live/finalization不重读变动设置。
 # 函数用途: 进入逐 run prompt/能力快照范围，并冻结会话方法名单；退出恢复原线程状态。
 @contextmanager
-def current_prompt_scope(agent, user_prompt: str, params: RunParams | None = None):
+def current_prompt_scope(agent, user_prompt: str, params: RunParams | None = None, *, conversation=True):
     from ..capability.method_carry import freeze_conversation_methods
 
     """Expose one thread-local run/tool scope without requiring a model turn."""
@@ -134,6 +134,11 @@ def current_prompt_scope(agent, user_prompt: str, params: RunParams | None = Non
             agent._current_user_prompt = user_prompt
             if params is not None:
                 agent._current_run_params = params
+            if not conversation:
+                # 固定脚本只有宿主身份和本轮参数；修复/通知另进原模型回合。不可沿用线程上层的技能。
+                agent._current_skill_snapshot = None
+                yield
+                return
             agent._current_skill_snapshot = _turn_skill_snapshot(agent)
             freeze_conversation_methods(agent)
             from ..conversation.compact_threshold_policy import compact_policy_scope

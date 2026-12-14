@@ -170,10 +170,33 @@ def _business_scope_preflight(runtime_request):
             host_error={'source': 'business_host', 'code': code, 'http_status': status, 'next_action': next_action})
 
 
+@dataclass(frozen=True, slots=True)
+class ScheduledScriptDispatch:
+    """本轮固定脚本的私有工具副本和开工登记。只有工具执行层可访问运行边界。"""
+
+    tool: object
+    params: object
+    snapshot: object
+    start: Callable[[], None]
+
+    def prepare(self, runtime_request, boundary):
+        from .self_map_bootstrap import bind_scheduled_script_runtime
+
+        request = runtime_request.request
+        call = runtime_request.call
+        active = request.params.tool_runtime_snapshot.runtime("scripts")
+        if (request.actor != "host" or call.tool_name != "scripts" or call.arguments.get("action") != "run"
+                or active is None or active.handler is not self.tool
+                or call.run_id != self.params.run_id or call.attempt_id != self.params.attempt_id):
+            raise ValueError("定时脚本执行身份与当前任务不一致，未启动。请核对本轮记录。")
+        bind_scheduled_script_runtime(runtime_request.agent, self.tool, self.params, boundary, self.snapshot)
+        self.start()
+
+
 # LLM: 最终 Tool Gateway 携带同一 run 快照、宿主审批消费者存在事实和事件身份；interactive/actor 不从模型参数读，不能扩大工具宇宙。
 # 首个工作工具在权限快照前登记运行身份，供归档与停止查询使用；晋升前后 cwd 和 owner 文件范围不变。
 # 函数用途: 执行并审计一个已追踪工具调用，连接可选 IM 展示心跳，归档后把完整正文交给可选宿主观察者，再生成模型投影。
-def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
+def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest, *, scheduled_script: ScheduledScriptDispatch | None = None):
     delegated = is_delegated_read_only(getattr(runtime_request.request.params, "delegated_read_only", False))
     runtime_request, prepared_promotion_outcome = _prepare_traced_tool_runtime_request(
         runtime_request
@@ -228,6 +251,11 @@ def execute_traced_tool_call(runtime_request: ToolCallRuntimeRequest):
             runtime_request, _runtime_ledger_deferred_execution(runtime_request.call, error, boundary_started_at),
             one_shot_keys)
 
+    if scheduled_script is not None:
+        # 晋升/边界计算后沿同一事务绑定目标，先记开工再分派；审批、网络复核和操作账仍由执行器负责。
+        scheduled_script.prepare(runtime_request, {
+            key: value for key, value in write_boundary.items() if key != "_host_output_redaction"
+        })
     execution = runtime_request.agent.tools.execute_tool(
         runtime_request.call,
         write_boundary=write_boundary,

@@ -124,7 +124,7 @@ def _script_deadline(record, options, started):
 # 函数用途: 绑定本次核验的定义，只执行一次，原样返回运行器的副作用判定。
 def run_bound_script(
     owner_home, script_id, inputs=None, *, runner=None, workspace_root=None,
-    timeout_seconds=None, network_access=None, options=None,
+    timeout_seconds=None, network_access=None, options=None, scheduled=False,
 ):
     from .script_runner import ScriptRunner, _EntrypointMissing, load_script
 
@@ -134,16 +134,27 @@ def run_bound_script(
         if val is not None:
             run_opts[key] = val
     with bind_script_workspace(owner_home, workspace_root):
-        try:
-            record = load_script(owner_home, script_id)[1]
-        except _EntrypointMissing:
-            return _preflight_failure(script_id, {}, 'ENTRYPOINT_MISSING', {})
+        # 仅定时固定脚本二次核验后可以复用本栈绑定，前台与注入的运行器完全保留原约定。
+        # _prepare 仍用同一 key 取独立副本、校验入口和冻结实际启动定义。
+        record = None
+        if scheduled and type(runner) is ScriptRunner:
+            record = script_execution_record(owner_home, script_id, workspace_root)
+            if record is None:
+                return _preflight_failure(script_id, {}, 'SCRIPT_REVISION_DRIFT', {})
+        bound = record is not None and record.get('code') and not record.get('descriptor')
+        if not bound:
+            try:
+                record = load_script(owner_home, script_id)[1]
+            except _EntrypointMissing:
+                return _preflight_failure(script_id, {}, 'ENTRYPOINT_MISSING', {})
         deadline = _script_deadline(record, run_opts, started)
         if deadline is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return _preflight_failure(script_id, record, 'SCRIPT_TIMEOUT', {})
             run_opts['timeout_seconds'] = remaining
+        if bound:
+            return runner.run_script(script_id, inputs, **run_opts)
         runner = runner or ScriptRunner(owner_home, workspace_root=workspace_root)
         with bind_script_execution_record(owner_home, script_id, workspace_root, record):
             return runner.run_script(script_id, inputs, **run_opts)
