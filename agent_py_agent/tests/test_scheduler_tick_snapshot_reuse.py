@@ -173,3 +173,32 @@ def test_pending_continuation_not_consumed_by_empty_phase_index(case, monkeypatc
     assert not case.tick(935)
     assert len(calls) == 1
     assert progress.after["event"] is None and not progress.pending()
+
+
+def test_due_turn_observes_cancellation_published_during_waiting(case, monkeypatch):
+    # 活跃运行刚完成等待检查，另一仓库才发布取消。不能等下拍才把取消交给原处理器。
+    job = case.create(case.repo, "active", 2000)
+    queued = case.repo.reserve_manual_run(job["job_id"], now=940)
+    key = queued["run_id"]
+    claim = case.repo.claim_run(key, now=queued["dispatch_after"], lease_seconds=600)
+    case.repo.mark_run_running(key, claim["claim_id"], now=950)
+    waiting = case.repo.waiting_run_id_page
+    reserve = case.repo.reserve_due_runs
+    events = []
+
+    def cancel_after_waiting(page, **kwargs):
+        yield from waiting(page, **kwargs)
+        latest = case.other.get_job(job["job_id"])
+        case.other.cancel_job_runs(job["job_id"], expected_version=latest["version"])
+        events.append("requested")
+
+    def reserve_due(**kwargs):
+        events.append("reserve")
+        return reserve(**kwargs)
+
+    case.service.cancellation_handler = lambda run: events.append(run["run_id"])
+    monkeypatch.setattr(case.repo, "waiting_run_id_page", cancel_after_waiting)
+    monkeypatch.setattr(case.repo, "reserve_due_runs", reserve_due)
+    case.tick(1000)
+    assert events == ["requested", key, "reserve"]
+    assert case.repo.get_active_run(key)["cancel_requested_at"]

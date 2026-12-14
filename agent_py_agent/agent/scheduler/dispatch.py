@@ -430,6 +430,11 @@ class SchedulerTickProgress:
                         page.discovery = discovery
                         skip = known_empty or (index is not None and not index.needs(name, now)
                                                and not (name == "cancel" and self.cancel_retries))
+                        # 跨过到期点是新决策。等待对账期间另一写者可能已请求取消；
+                        # 先让原取消阶段按当前代次推进，不能沿用等待前的判空或候选。
+                        if name == "cancel" and index is not None and now >= index.due:
+                            page.discovery = None
+                            skip = False
                         # 只有 queued、且规范历史从未创建时，无死亡领取或旧终态需要恢复。
                         if not skip and name == "recover" and index is not None and not index.waiting:
                             skip = repo._tick_history_is_new()
