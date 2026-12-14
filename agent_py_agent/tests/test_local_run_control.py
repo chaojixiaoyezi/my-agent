@@ -304,6 +304,7 @@ def test_worker_classifies_structured_interruption_without_failure(surface, monk
         jobs=jobs, state_lock=threading.Lock(), pending_jobs_ref=[1], is_running_ref=[False],
         running_prompt_ref=[""], running_request_id_ref=[""], running_started_at_ref=[0], local_run_ref=[None],
         use_gateway=False, stop_event=threading.Event(), tui_runtime=TuiRuntime("session"),
+        unread_ref=[None],
     )
     summaries, controls = [], []
 

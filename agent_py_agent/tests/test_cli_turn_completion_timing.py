@@ -66,7 +66,8 @@ def test_t4_plain_worker_finally_has_one_completion(tmp_path, monkeypatch, capsy
     jobs = SimpleNamespace(get=iter([job]).__next__, task_done=lambda: None)
     cfg = SimpleNamespace(jobs=jobs, state_lock=threading.RLock(), pending_jobs_ref=[1], is_running_ref=[False],
         running_prompt_ref=[""], running_request_id_ref=[""], running_started_at_ref=[0.0], use_gateway=True,
-        local_run_ref=[None], assistant_outputs=[], conversation_history=[], history_lock=threading.RLock(), agent=object())
+        local_run_ref=[None], assistant_outputs=[], conversation_history=[], history_lock=threading.RLock(), agent=object(),
+        unread_ref=[None])
 
     # LLM: 仅替换执行边界，不替换 finally 或打印，错误对象原样抛出。
     # 函数用途: 模拟执行结果，成功用空正文避开历史领域无关依赖。
@@ -79,7 +80,8 @@ def test_t4_plain_worker_finally_has_one_completion(tmp_path, monkeypatch, capsy
         plain_worker._plain_worker(cfg)
     output = capsys.readouterr().out
     if isinstance(error, TimeoutError):
-        assert "用时 " not in output and "未知" in output
+        # 状态未知时不打印完成行；用户只看到白话说明，没有命令或"查询"。
+        assert "用时 " not in output and "可能没有送达" in output and "查询" not in output
     else:
         assert output.count("用时 ") == 1 and label in output
 

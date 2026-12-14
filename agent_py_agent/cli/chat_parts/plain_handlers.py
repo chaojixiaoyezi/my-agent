@@ -69,6 +69,8 @@ class PlainJobContext:
     current_session_id: str = ""
     local_run: object | None = None
     on_request_allocated: Callable[[str], None] | None = None
+    # 未显示结果的单槽位 [request_id, 已过后续回合数]；仅 worker 线程串行读写，不加锁。
+    unread_ref: list | None = None
 
 
 # LLM: plain与TUI共用认证HTTP，原输入和消息ID只作运输事实；未知显式收口不重投，确认后原canonical终态负责正文。
@@ -111,8 +113,9 @@ def _plain_gateway_handle(
         request_id = error.request_id
         try:
             probe_gateway_input_status(ctx.agent, request_id, stop_event=_PlainProbeWait)
-        except GatewayAskSubmissionUnconfirmed:
-            _print_unread_result_hint(request_id)
+        except GatewayAskSubmissionUnconfirmed as unconfirmed:
+            _print_unread_result_hint(request_id, ctx.unread_ref, network=network is not None)
+            unconfirmed.user_notified = True
             raise
         chunk_path = gateway_chunk_path(ctx.paths, request_id)
     terminal_response_streamed_ref = [0]
@@ -136,8 +139,10 @@ def _plain_gateway_handle(
         )
     )
     if not response and request_id:
-        _print_unread_result_hint(request_id)
-        raise TimeoutError(f"gateway 请求等待超时: request_id={request_id}")
+        _print_unread_result_hint(request_id, ctx.unread_ref, network=network is not None)
+        timeout_error = TimeoutError(f"gateway 请求等待超时: request_id={request_id}")
+        timeout_error.user_notified = True
+        raise timeout_error
     response = project_gateway_result_for_delivery(response)
     if is_silent_user_stop(response):
         ctx.job.completion_status = "interrupted"
@@ -225,10 +230,69 @@ def _plain_local_handle(ctx: PlainJobContext) -> tuple[str, bool]:
     return agent_response_text, stream_started_ref[0]
 
 
-# 函数用途: 本终端读不到结果时不静默，给出原请求编号和只读查看办法，避免用户重发。
-def _print_unread_result_hint(request_id: str) -> None:
-    print(f"本终端没能显示请求 {request_id} 的结果。结果可能已经生成，可运行 "
-          f"my-agent gateway result {request_id} 查看，不要重发。", flush=True)
+# 自动补显的时间上限（秒，单调时钟）；超时仍读不到就丢弃。
+_UNREAD_RECHECK_SECONDS = 180.0
+_UNREAD_NOTICE = "这次的回答已经生成，但这个窗口刚才没能显示。不用重发，我会自动补上。"
+# 网络模式下本机读不到终态文件，不能承诺自动补上。
+_UNREAD_NETWORK_NOTICE = "这次的回答可能已经生成，但这个窗口没能显示，这种连接方式下我没法自动补上。需要的话请再问我一次。"
+
+
+# 函数用途: 本终端读不到结果时只说人话：本机连接时承诺自动补上并把原请求编号记入进程内单槽位
+#   [request_id, 截止单调时刻]（新的覆盖旧的）；网络模式不记槽位也不承诺。输出不含命令和编号。
+def _print_unread_result_hint(request_id: str, unread_ref: list | None = None, *, network: bool = False) -> None:
+    if network:
+        print(_UNREAD_NETWORK_NOTICE, flush=True)
+        return
+    print(_UNREAD_NOTICE, flush=True)
+    if unread_ref is not None and request_id:
+        unread_ref[0] = [str(request_id), time.monotonic() + _UNREAD_RECHECK_SECONDS]
+
+
+# LLM: 只用请求编号经网关同一规范读口（含封存段）重读原终态，绝不重投；已确认持久才显示，显示后立即清槽位，
+#   读不到时到时限即丢弃。无锁：仅 worker 线程在两条消息之间调用。
+# 函数用途: 下一条消息处理前补显上次没读到的回答，至多一次。
+def _show_unread_result_if_ready(unread_ref: list, paths, agent_name: str, assistant_outputs: list[str]) -> bool:
+    pending = unread_ref[0]
+    if not pending:
+        return False
+    request_id = pending[0]
+    from ...agent.gateway_parts.response_renderer import read_gateway_terminal_envelope_report
+
+    terminal: dict = {}
+    try:
+        report = read_gateway_terminal_envelope_report(
+            paths.terminal / f"{request_id}.json",
+            request_id=request_id,
+            context="gateway.chat.terminal.unread_recheck",
+            include_sealed=True,
+        )
+        raw = report.payload.get("terminal_response")
+        if report.load_error is None and not report.durability_pending and isinstance(raw, dict):
+            terminal = raw
+    except Exception:
+        terminal = {}
+    if not terminal:
+        if time.monotonic() >= pending[1]:
+            unread_ref[0] = None
+        return False
+    unread_ref[0] = None
+    response = project_gateway_result_for_delivery(dict(terminal))
+    text = response.get("response", "")
+    if is_silent_user_stop(response) or not isinstance(text, str) or not text.strip():
+        return False
+    from .plain_ui import AssistantResponseRenderRequest
+
+    _cprint("【补上之前那条没显示出来的回答】")
+    _render_assistant_response(
+        AssistantResponseRenderRequest(
+            text=text,
+            assistant_outputs=assistant_outputs,
+            agent_name=agent_name,
+            preview_lines=_CHAT_COLLAPSE_PREVIEW_LINE_COUNT,
+            preview_chars=_CHAT_COLLAPSE_PREVIEW_CHARS,
+        )
+    )
+    return True
 
 
 def _next_message_id(ctx: PlainJobContext) -> int:

@@ -3,6 +3,7 @@
 # 模块用途: 串行执行普通终端消息，维护运行快照、控制句柄与历史。
 from __future__ import annotations
 
+import queue
 import threading
 import time
 
@@ -25,6 +26,12 @@ def _plain_process_job(
     cfg: PlainWorkerConfig,
     job,
 ) -> tuple[str, bool]:
+    if cfg.use_gateway and cfg.unread_ref[0]:
+        from .plain_handlers import _show_unread_result_if_ready
+
+        _show_unread_result_if_ready(
+            cfg.unread_ref, cfg.paths, cfg.agent.config.agent_name, cfg.assistant_outputs,
+        )
     print(f"\n正在处理: {job.user}", flush=True)
 
     # LLM: 同步回调只在原状态锁内发布目标，不改消息幂等身份，也不证明宿主已受理。
@@ -43,6 +50,7 @@ def _plain_process_job(
         current_session_id=cfg.current_session_id,
         local_run=cfg.local_run_ref[0],
         on_request_allocated=on_request_allocated,
+        unread_ref=cfg.unread_ref,
     )
     if cfg.use_gateway:
         return _plain_gateway_handle(job_ctx)
@@ -77,11 +85,27 @@ def _plain_finish_job(
     cfg.jobs.task_done()
 
 
+# LLM: 有待补显的未读结果时每 5 秒醒来重读一次（空闲也补显）；无待补时与原来一样阻塞等待。仅 worker 线程触碰槽位。
+# 函数用途: 取下一条消息，同时在空闲时自动补显上次没读到的回答。
+def _next_plain_job(cfg: PlainWorkerConfig):
+    while True:
+        if not cfg.unread_ref[0]:
+            return cfg.jobs.get()
+        try:
+            return cfg.jobs.get(timeout=5)
+        except queue.Empty:
+            from .plain_handlers import _show_unread_result_if_ready
+
+            _show_unread_result_if_ready(
+                cfg.unread_ref, cfg.paths, cfg.agent.config.agent_name, cfg.assistant_outputs,
+            )
+
+
 # LLM: direct 句柄原子发布；finally 用 job 接受时钟打印唯一完成行，准备错误和中断保留各自终态。
 # 函数用途: 消费消息队列，在模型执行前开放精确的本地控制入口。
 def _plain_worker(cfg: PlainWorkerConfig) -> None:
     while True:
-        job = cfg.jobs.get()
+        job = _next_plain_job(cfg)
         with cfg.state_lock:
             cfg.pending_jobs_ref[0] -= 1
             cfg.is_running_ref[0] = True
@@ -100,11 +124,14 @@ def _plain_worker(cfg: PlainWorkerConfig) -> None:
             status = getattr(job, "completion_status", "completed")
         except InterruptedError:
             status = "interrupted"
-        except TimeoutError:
+        except TimeoutError as exc:
             status = "unknown"
-            print("连接或交付状态未知，请查询原请求；这不表示任务结束。", flush=True)
+            # 已向用户说明（自动补上或无法补上）时不再追加第二句；否则请求可能根本没送达。
+            if not getattr(exc, "user_notified", False):
+                print("这条消息可能没有送达，可以再发一次。", flush=True)
         except Exception as exc:
-            print(f"错误: {exc}")
+            if not getattr(exc, "user_notified", False):
+                print(f"错误: {exc}")
         finally:
             _plain_finish_job(cfg, job, agent_response_text, stream_started)
             from ..turn_completion import render_completion

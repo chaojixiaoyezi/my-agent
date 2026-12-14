@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2072,
+  "count": 2073,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15538,6 +15538,14 @@
       "unit": "个",
       "category": "其它",
       "description": "参数减量第 3 批：长输出折叠时保留的预览行数/字数不再是配置项。"
+    },
+    {
+      "name": "_UNREAD_RECHECK_SECONDS",
+      "file": "agent_py_agent/cli/chat_parts/plain_handlers.py",
+      "value": 180.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "自动补显的时间上限（秒，单调时钟）；超时仍读不到就丢弃。"
     },
     {
       "name": "COLLAPSE_PREVIEW_CHARS",
