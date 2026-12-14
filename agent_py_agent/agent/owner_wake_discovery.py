@@ -1829,6 +1829,33 @@ def _scheduler_attention_pending(ledger):
                                          for job in jobs.values() for row in retryable_notices(job))
 
 
+# 只为下一次真实预约留出一个短窗口；没有下一轮的 owner 不续租。
+SCHEDULER_WARM_LEAD_SECONDS = 60.0
+
+
+def _upcoming_scheduler_round(ledger, now, *, expected=None):
+    from .scheduler.due_index import _job_due_times
+
+    return any(now < due <= now + SCHEDULER_WARM_LEAD_SECONDS and (expected is None or due == expected)
+               for job in ledger["jobs"].values() if job.get("status") == "active" and job.get("next_run_at")
+               for due in _job_due_times(job, (), now, scheduled_only=True))
+
+
+def scheduler_warm_candidate(root, owner, *, now, due):
+    """索引只给时间提示；冷构建前在工位核对规范 owner、监控和时间，不为已删目录补建用户。"""
+    from .user_space.owner_resolver import resolve_owner_home
+
+    home = resolve_owner_home(root, owner)
+    raw = read_bytes_beneath(home.root, (*home.scheduler_dir.relative_to(home.root).parts, "store.json"),
+                             max_bytes=STORAGE_LANE_SLICE_BYTES)
+    if not raw:
+        return False
+    ledger = json.loads(raw)
+    expected = {"provider": owner.provider, "kind": owner.owner_kind, "id": home.owner_id}
+    return (ledger.get("owner") == expected and not ledger.get("runs")
+            and _upcoming_scheduler_round(ledger, now, expected=due))
+
+
 def _retirement_scheduler_present(home, read, now):
     from .assets.workspace_assets import _BATCH_FILE
     from .scheduler.due_index import _earliest_due_at
@@ -1849,7 +1876,8 @@ def _retirement_scheduler_present(home, read, now):
     due = _earliest_due_at(ledger, now=now)
     if due:
         read.future_due = min(read.future_due, due)
-    return 0 < due <= now
+    return 0 < due <= now or (now < due <= now + SCHEDULER_WARM_LEAD_SECONDS
+                              and _upcoming_scheduler_round(ledger, now))
 
 
 def _retirement_receipt_parts(current_store):
