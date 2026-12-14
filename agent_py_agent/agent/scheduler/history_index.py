@@ -901,6 +901,15 @@ class SchedulerHistoryIndex:
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             return frozenset(), False
 
+    def _empty_tick_prefix(self, state, snapshot, deadline):
+        # 尚未见过来源的空投影只能证明空前缀。调用方仍须在原字节/时间预算内核对**全部**原件；
+        # 旧水位丢失、换代、截断和坏行不能用本分支宣告无回执。
+        return (deadline is not None and snapshot["stamp"] and state.get("owner") == self.owner
+                and state.get("generation") == 1 and not state.get("line_index")
+                and state.get("stamp") == [] and state.get("cursor") == 0
+                and state.get("head") == state.get("tail") == "" and state.get("errors") == []
+                and not state.get("pending") and not state.get("skipping"))
+
     # LLM: 索引未完成时只在本代投影等于或可证明为当前来源前缀时使用；命中逐行回读原文核验，
     #      未覆盖区[起点,EOF)由调用方顺扫补齐，结果与整文件扫描一致而读量随剩余回填量收敛。
     #      deadline 只给调度拍：取源锁/SQLite 与逐行核验沿拍截止，到期返回None，与 membership() 同一取锁方式。
@@ -914,6 +923,8 @@ class SchedulerHistoryIndex:
                 conn.execute("BEGIN")
                 snapshot = _snapshot(self.source)
                 state = self._state(conn)
+                if self._empty_tick_prefix(state, snapshot, deadline):
+                    return frozenset(), 0
                 if (not snapshot["stamp"] or not state.get("line_index") or state.get("skipping")
                         or {"SCHEDULER_HISTORY_ROW_TOO_LARGE", "UnicodeDecodeError"}.intersection(state["errors"])
                         or not (self._matches(state, snapshot) or self._extends(state, snapshot))):
@@ -937,6 +948,8 @@ class SchedulerHistoryIndex:
                 conn.execute("BEGIN")
                 snapshot = _snapshot(self.source)
                 state = self._state(conn)
+                if self._empty_tick_prefix(state, snapshot, deadline):
+                    return {}, 0
                 if (not snapshot["stamp"] or not state.get("line_index") or state.get("skipping")
                         or {"SCHEDULER_HISTORY_ROW_TOO_LARGE", "UnicodeDecodeError"}.intersection(state["errors"])
                         or not (self._matches(state, snapshot) or self._extends(state, snapshot))):

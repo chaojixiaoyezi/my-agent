@@ -41,6 +41,7 @@ from ..agent.common import hot_json
 from ..agent.common.capacity_profile import capacity_floor, derived_at_least
 from ..agent.common.fast_dataclass import fast_frozen, fast_replace
 from ..agent.common.fast_time import utc_now_iso
+from ..agent.common.keyed_heap import KeyedHeap
 from ..agent.concurrency import DurableDaemonThreadPoolExecutor
 from ..agent.concurrency.daemon_executor import gateway_worker_idle_timeout
 from ..agent.concurrency.wake_event import WakeableEvent
@@ -112,6 +113,7 @@ from ..agent.owner_activity_index import (
 )
 from ..agent.owner_scoped_pool import discovery_record_scope, shared_active_owner_registry
 from ..agent.owner_wake_discovery import (
+    SCHEDULER_WARM_LEAD_SECONDS,
     OwnerWakeCursor,
     _owner_has_orphaned_subagent_run,
     bind_owner_activity_index,
@@ -120,6 +122,7 @@ from ..agent.owner_wake_discovery import (
     owner_needs_orphan_probe,
     owner_wake_schedule,
     record_discovery_page,
+    scheduler_warm_candidate,
 )
 from ..agent.runtime_errors import DataCorruptionError, runtime_error_report
 from ..agent.scheduler import SchedulerDueIndex
@@ -2743,6 +2746,9 @@ class _OwnerWakeHints:
         self._due_notice_inflight = None
         self._due_later = OrderedDict()
         self._due_fast_at = None
+        self._warm_due = KeyedHeap()
+        self._warm_latest = KeyedHeap()
+        self._warm_at = None
         self._runtime_owners_dir = Path(self.home.owners_dir).absolute()
         self._runtime_work_event = threading.Event()
         self._runtime_work_thread = None
@@ -2798,6 +2804,9 @@ class _OwnerWakeHints:
         with self._due_work_lock:
             self._due_notices.clear()
             self._due_later.clear()
+            self._warm_due = KeyedHeap()
+            self._warm_latest = KeyedHeap()
+            self._warm_at = None
             self._runtime_notices.clear()
             self._planner_runtime.clear()
             self._runtime_discovered.clear()
@@ -2827,10 +2836,54 @@ class _OwnerWakeHints:
         if force or key not in self._armed or self._armed[key] != due:
             self.timer.schedule(key, due)
             self.index.note_deadline(owner, kind, due, revision=next_hint_revision())
+            if kind == "scheduler_due":
+                with self._due_work_lock:
+                    self._note_scheduler_warmup(owner, due)
             if due is None:
                 self._armed.pop(key, None)
             else:
                 self._armed[key] = due
+
+    def _arm_scheduler_warmup(self, *, consumed=False):
+        # 共用原到期提示锁和后台主拍的事件。只设一个最近时间，不重复重排同一截止点。
+        first = self._warm_due.first()[0] - SCHEDULER_WARM_LEAD_SECONDS if self._warm_due else None
+        if consumed and first is not None:
+            first = max(first, time.time() + _COLD_OWNER_WARMUP_WAIT_SECONDS)
+        if first != self._warm_at:
+            self._warm_at = first
+            self.timer.schedule(("scheduler-warm", "runtime_wake"), first)
+
+    def _note_scheduler_warmup(self, owner, due):
+        if due is None or due <= time.time():
+            self._warm_due.discard(owner)
+            self._warm_latest.discard(owner)
+        else:
+            # 容量等于原通知上限。只放弃最远的预热提示，真正的到期定时器和登记不变。
+            if owner not in self._warm_due and len(self._warm_due) >= self._due_work_limit:
+                last, key = self._warm_latest.first()
+                if -last <= due:
+                    return
+                self._warm_due.discard(key)
+                self._warm_latest.discard(key)
+            self._warm_due.put(owner, due)
+            self._warm_latest.put(owner, -due)
+        self._arm_scheduler_warmup()
+
+    def take_scheduler_warmups(self, *, now, limit):
+        if self._warm_at is None or now < self._warm_at:
+            return []
+        ready = []
+        with self._due_work_lock:
+            for _ in range(min(limit, len(self._warm_due))):
+                due, key = self._warm_due.first()
+                if due > now + SCHEDULER_WARM_LEAD_SECONDS:
+                    break
+                self._warm_due.discard(key)
+                self._warm_latest.discard(key)
+                if due > now:
+                    ready.append((key, due))
+            self._arm_scheduler_warmup(consumed=True)
+        return ready
 
     def _due_changed(self, owner, wake_before):
         """权威提交只排入通知，较早期限经轻量计时器立即提示原到期领取端。"""
@@ -2927,6 +2980,8 @@ class _OwnerWakeHints:
                     if self._due_notice_inflight != (owner, generation):
                         return  # 读期间有新提交或 owner 已退役，旧观察不布防。
                     key = (owner, "scheduler_due")
+                    if self._armed.get(key) != due:
+                        self._note_scheduler_warmup(owner, due)
                     self.timer.schedule(key, due)
                     revision = next_hint_revision()
                     if due is None:
@@ -3143,6 +3198,7 @@ class _OwnerWakeHints:
         with self._notice_lock:
             with self._due_work_lock:
                 self._due_notices.pop(owner, None)
+                self._note_scheduler_warmup(owner, None)
                 self._due_later.pop(owner, None)
                 if self._due_notice_inflight is not None and self._due_notice_inflight[0] == owner:
                     self._due_notice_inflight = None
@@ -5669,9 +5725,12 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         registry = self._registry
         changes = getattr(registry, "scheduler_changes", None)
         warmups = self.__dict__.setdefault("_owner_warmups", {})
+        hints = getattr(self, "_wake_hints", None)
+        warm_at = getattr(hints, "_warm_at", None)
+        warming_due = warm_at is not None and warm_at <= time.time()
         if changes is not None:
             if (not registry.has_members() and not self._owner_schedulers and not warmups
-                    and getattr(self, "_owner_pool", None) is None):
+                    and getattr(self, "_owner_pool", None) is None and not warming_due):
                 return
         elif not registry.snapshot() and not self._owner_schedulers and not warmups:
             return
@@ -5772,6 +5831,10 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                     self._attach_owner_scheduler(key, owner, pool, agent, arrival=True)
             except Exception as exc:
                 _print_gateway_loop_error("gateway_background_main.owner_build", str(owner.owner_id), exc)
+
+        if warming_due and changes is not None and len(warmups) < _COLD_OWNER_BUILDS_PER_TICK_COUNT:
+            # 真实活动和已到期冷构建先占位。提前构建不登记活动、不提前挂调度器，更不领取租约。
+            self._warm_upcoming_owners(hints, pool, managed, warmups)
 
         if warmups:
             submitted = dict(warmups)
@@ -6249,7 +6312,32 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             )
         return self._curator_executor
 
-    # LLM: 冷 owner 构建只走原池 get（同 owner 合流、容量与构造槽位不变）；独立于会话与策展池，不占它们的工位。
+    # 函数用途: 按预约先后使用空闲预热槽，不抢占真实活动的构建名额。
+    def _warm_upcoming_owners(self, hints, pool, managed, warmups):
+        room = _COLD_OWNER_BUILDS_PER_TICK_COUNT - len(warmups)
+        for key, due in hints.take_scheduler_warmups(now=time.time(), limit=room):
+            # 主身份已由基础实例承载；只有正式到期才 note_main_activity。
+            if key[0] == "local" or key in warmups:
+                continue
+            provider, kind, uid = key
+            try:
+                if kind == "group":
+                    owner = OwnerIdentity.provider_group(provider, uid)
+                elif kind == "user":
+                    owner = OwnerIdentity.provider_user(provider, uid)
+                else:
+                    continue
+                if managed is not None and managed.handles(owner):
+                    continue  # 不由时间提示触发受管交接。
+                if pool.peek(owner) is None:
+                    warmups[key] = self._get_owner_warmup_executor().submit(
+                        self._warm_owner, pool, owner, False, due)
+            except BackgroundCommitRefused:
+                return
+            except Exception as exc:
+                _print_gateway_loop_error("gateway_background_main.owner_build", str(uid), exc)
+
+    # LLM: 冷 owner 构建只走原池（同 owner 合流、容量与构造槽位不变）；独立于会话与策展池，不占它们的工位。
     # 函数用途: 惰性创建有界冷 owner 预热池，让后台单拍不再同步等待冷构建。
     def _get_owner_warmup_executor(self) -> object:
         executor = getattr(self, "_owner_warmup_executor", None)
@@ -6273,8 +6361,14 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
 
     # LLM: C7：首个副作用前登记现成停机执行片，覆盖受管交接、构建到池发布；停机或重启暂停后 observe 拒绝新片。
     # 函数用途: 在有界预热池里冷构建一个 owner（受管先交接旧派单），停机证明可见其在途。
-    def _warm_owner(self, target, owner, managed: bool):
+    def _warm_owner(self, target, owner, managed: bool, upcoming=None):
         with self._shutdown_control.observe(None):
+            if upcoming is not None:
+                now = time.time()
+                if not (now < upcoming <= now + SCHEDULER_WARM_LEAD_SECONDS
+                        and scheduler_warm_candidate(self._base_agent.home_paths.root, owner, now=now, due=upcoming)):
+                    return None
+                return target.warm_if_room(owner)
             if managed:
                 self._reconcile_managed_owner(target, owner)
                 return target.get(owner)
