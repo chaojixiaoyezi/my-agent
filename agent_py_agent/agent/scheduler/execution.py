@@ -24,6 +24,90 @@ from .execution_policy import (
 )
 
 
+class ScheduledModelDeferred(InterruptedError):
+    """只交回当前片的两层领取；保留唤醒和任务，沿原中断分路不记失败。"""
+
+
+def pending_script_step(agent, service, signal, now):
+    """仅凭同 owner 的当前运行、同代定义与准确的派发信封判断下一步；不领取或开启工具。"""
+    from ..conversation.required_user_action import required_notice_for_signal
+    from ..runtime_errors import DataCorruptionError
+    from ..settings.thread_model_selection import _require_owner
+    from .event_sources import event_run_current
+    from .monitor_state import _view, run_matches_definition
+    from .policy import queue_expired
+    from .repository import SchedulerRepositoryError
+    from .service import is_scheduler_run_wake
+
+    try:
+        if (service is None or service.conversation_store is not agent.conversation_store
+                or service.repository is not agent.scheduler_repository or not is_scheduler_run_wake(signal)
+                or signal.status != 'pending' or signal.reason != 'scheduled_job_due'
+                or signal.metadata.get('schema_version') != 'scheduler_wake.v1'
+                or required_notice_for_signal(signal) is not None):
+            return False
+        repo = service.repository
+        home = agent.home_paths
+        if repo.owner != {'provider': home.owner_provider, 'kind': home.owner_kind, 'id': home.owner_id}:
+            return False
+        run = repo.get_active_run(signal.root_task_id, include_clock=False)
+        meta = signal.metadata
+        if (not run or run['owner'] != repo.owner or run['status'] != 'queued' or run.get('claim_id')
+                or run.get('cancel_requested_at') or run.get('dispatch_retired') or run.get('business_context') is not None
+                or run['run_id'] != signal.root_task_id or run['thread_id'] != signal.thread_id
+                or not signal.wake_signal_id or run['wake_signal_id'] != signal.wake_signal_id
+                or run['job_id'] != meta.get('scheduler_job_id') or run['job_version'] != meta.get('scheduler_job_version')
+                or run['trigger'] != meta.get('scheduler_trigger')
+                or run['trigger'] not in {'due', 'manual', 'event', 'stall_makeup', 'failure_retry'}
+                or run['scheduled_for'] != meta.get('scheduler_scheduled_for') or run['dispatch_after'] > now
+                or queue_expired(run, now) or watchdog.budget_expired(run, now)):
+            return False
+        job = repo.get_job(run['job_id'])
+        if (job['job_id'] != run['job_id'] or job['owner'] != run['owner'] or not event_run_current(job, run)
+                or run['origin_thread_id'] != (job.get('source_thread_id') or job['thread_id'])):
+            return False
+        if job.get('rules'):
+            rule = next((r for r in job['rules'] if r['id'] == run.get('rule_id')), None)
+            if not rule:
+                return False
+            job = _view(job, rule)
+        expected_thread = f"thread-{run['run_id']}" if job['execution']['mode'] == 'isolated' else job['thread_id']
+        if (expected_thread != run['thread_id'] or not run_matches_definition(job, run)
+                or not _script_step_matches(job, run)):
+            return False
+        for thread_id in {run['thread_id'], run['origin_thread_id']}:
+            thread = service.conversation_store.threads.load(thread_id)
+            if thread is None or thread.thread_id != thread_id:
+                return False
+            _require_owner(agent, thread)
+        return True
+    except (SchedulerRepositoryError, DataCorruptionError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        # 证据不完整时不推断无模型；仍由原供应门和原领取决定是否执行、如何结案。
+        return False
+
+
+def _script_step_matches(job, run):
+    from .monitor_state import same_definition_value
+
+    if any(not same_definition_value(job.get(k), run.get(k))
+           for k in ('execution_target', 'tool', 'pre_script', 'pre_script_inputs')):
+        return False
+    target, tool, pre = run.get('execution_target'), run.get('tool'), run.get('pre_script')
+    if target is not None:
+        reference = target.get('execution_definition_ref')
+        return (run.get('use_llm') is False and tool is None and not pre and target.get('kind') == 'script'
+                and reference is not None and reference == run.get('execution_definition_ref')
+                and (('target_start' not in run and 'target_outcome' not in run)
+                     or (target_outcome_for_run(run) or {}).get('status') == 'succeeded'))
+    if tool is not None:
+        args = tool.get('arguments') or {}
+        return (run.get('use_llm') is False and job.get('use_llm') is False and not pre
+                and tool.get('name') == 'scripts' and args.get('action') == 'run'
+                and isinstance(args.get('script_id'), str) and bool(args['script_id'].strip()))
+    return (run.get('use_llm') is True and isinstance(pre, str) and bool(pre.strip())
+            and run.get('pre_script_observation') is None)
+
+
 # LLM: 只关闭原 run 精确绑定且尚未开始的 TaskLink；缺失或损坏不补建，跨线程记录不修改，运行收口仍由 scheduler CAS。
 # 函数用途: 排队过期或执行前失败时收回已准备的活动链接，避免留下没有执行者的任务。
 def close_unstarted_task(service, run: dict, *, now: float) -> None:
@@ -663,6 +747,14 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
 
     prior = scheduled_target_outcome(agent, _run_request(kwargs))
     if prior is not None:
+        if prior.get('repair_waiting_for_supply') is True and notify is not None:
+            # 只恢复尚未进入模型的修复步骤。先按原领取清标记，不能因之后的投递重试再做修复。
+            prior = dict(prior)
+            del prior['repair_waiting_for_supply']
+            service.repository.record_rule_result(claim.run_id, claim.claim_id, claim.run.get('structured_result'),
+                                                  target_outcome=prior)
+            return _repair_or_finish_target(agent, service, claim, signal, kwargs, prior,
+                claim.run.get('structured_result'), claim.run.get('model_call_count', 0), notify)
         return _finish_target_execution(agent, service, claim, signal, kwargs, prior['response'],
             ok=prior['status'] == 'succeeded', code=prior['error_code'], count=claim.run.get('model_call_count', 0),
             error_message=prior.get('error_message', ''))
@@ -769,6 +861,13 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
             outcome['exit_code'] = receipt['exit_code']
     service.repository.record_rule_result(claim.run_id, claim.claim_id, parsed, target_outcome=outcome,
                                           model_call_count=0 if merge_zero else None)
+    return _repair_or_finish_target(agent, service, claim, signal, kwargs, outcome, receipt, count, notify)
+
+
+def _repair_or_finish_target(agent, service, claim, signal, kwargs, outcome, receipt, count, notify):
+    from ..agent_core.model.call_runtime import model_call_ledger
+
+    ok = outcome['status'] == 'succeeded'
     if not ok and notify is not None and (claim.run.get('execution_target') or {}).get('kind') == 'script':
         from .pre_script import inject_pre_script_context, observation_from_result
         from .script_repair import repair_turn, script_failure
@@ -777,9 +876,13 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
         if current and (failure := script_failure(current)):
             script_id, _ = failure
             observed = observation_from_result(False, receipt)
-            observed['error_code'] = observed['error_code'] or resolved_code
+            observed['error_code'] = observed['error_code'] or outcome['error_code']
             try:
                 report = repair_turn(claim, notify, inject_pre_script_context(kwargs, {'pre_script': script_id}, observed))
+            except ScheduledModelDeferred:
+                service.repository.record_rule_result(claim.run_id, claim.claim_id, current.get('structured_result'),
+                    target_outcome={**outcome, 'repair_waiting_for_supply': True})
+                raise
             except RuntimeError as exc:
                 # 当前模型不能使用工具，仍要按脚本原始失败交给提醒，不能丢掉已落账的业务结果。
                 if getattr(exc, 'error_code', '') != 'TOOL_PROTOCOL_CAPABILITY_UNAVAILABLE':
@@ -789,8 +892,8 @@ def execute_scheduled_target(agent, service, claim, signal, kwargs, *, notify=No
                 if usage is not None:
                     service.repository.record_target_usage(claim.run_id, claim.claim_id, int(usage['physical_model_attempt_count']))
                 return report
-    return _finish_target_execution(agent, service, claim, signal, kwargs, output, ok=ok, code=outcome['error_code'], count=count,
-        error_message=outcome['error_message'])
+    return _finish_target_execution(agent, service, claim, signal, kwargs, outcome['response'],
+        ok=ok, code=outcome['error_code'], count=count, error_message=outcome['error_message'])
 
 
 def tool_failure_detail(receipt) -> tuple[str, str]:
