@@ -292,7 +292,9 @@ class ManagedOperationStore:
                 SELECT ar.agent_run_id, ar.current_attempt_id,
                        ar.current_attempt_generation, ar.workspace_epoch,
                        ar.status AS agent_run_status,
-                       at.status AS attempt_status, tr.task_id, t.owner_id
+                       at.status AS attempt_status, tr.task_id, t.owner_id,
+                       CASE WHEN at.attempt_generation > 1
+                         THEN json_extract(at.metadata_json,'$.restart_predecessors') END AS restart_predecessors
                 FROM agent_runs ar
                 JOIN agent_attempts at
                   ON at.attempt_id = ? AND at.agent_run_id = ar.agent_run_id
@@ -357,6 +359,14 @@ class ManagedOperationStore:
                 decision = _existing_operation_decision(conn, unresolved, request, now)
                 conn.commit()
                 return _rehydrated_claim(self._repo, decision)
+            if run["restart_predecessors"] and request.idempotency_scope == "operation":
+                previous = _previous_restart_effect(conn, run, request)
+                if previous is not None:
+                    prior = replace(request, operation_id=previous["operation_id"],
+                                    idempotency_key=_outcome_payload(previous)["idempotency_key"])
+                    decision = _existing_operation_decision(conn, previous, prior, now)
+                    conn.commit()
+                    return _rehydrated_claim(self._repo, decision)
             _insert_executing_operation(conn, run, request, now)
             claimed_row = conn.execute(
                 """
@@ -2221,3 +2231,89 @@ __all__ = [
     "ManagedOperationStore",
     "settle_pending_verification",
 ]
+
+
+def _previous_restart_effect(conn, run, request):
+    """只复用本请求已确认的效果回执。新请求、未执行的审批和不同参数不在防重集合里。"""
+    from .repository import _operation_effect
+
+    rows = conn.execute(
+        "SELECT o.* FROM json_each(?) AS p JOIN tool_operations o ON o.attempt_id=p.value "
+        "WHERE o.agent_run_id=? AND o.operation_type=? AND o.status IN ('SUCCEEDED','FAILED') "
+        "AND o.handler_started_at>0 AND o.settled_at>0 AND o.attempt_generation<? "
+        "AND json_extract(o.outcome_json,'$.args_hash')=? "
+        "AND json_extract(o.outcome_json,'$.idempotency_scope')='operation' "
+        "AND json_extract(o.outcome_json,'$.idempotency_namespace')=? "
+        "ORDER BY o.attempt_generation DESC,o.tool_operation_generation DESC",
+        (run["restart_predecessors"], run["agent_run_id"], request.tool,
+         run["current_attempt_generation"], request.args_hash, request.idempotency_namespace),
+    )
+    for row in rows:
+        if _operation_effect(row) == SETTLEMENT_APPLIED:
+            return row
+    return None
+
+
+def publication_stamp(info) -> list[int]:
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def _publication_identity(row, payload):
+    return {
+        "operation": row["operation_id"], "generation": row["tool_operation_generation"],
+        "attempt": row["attempt_id"], "attempt_generation": row["attempt_generation"],
+        "args": payload["args_hash"], "holder": payload["holder"]["holder_id"],
+        "epoch": payload["workspace_epoch"], "host": payload["holder"]["host"],
+        "pid": payload["holder"]["pid"], "start": payload["holder"]["process_start_token"],
+    }
+
+
+def record_publication(store, record, target, installed):
+    """发布后只记文件身份，不存正文。该私有记录不进入工具输出，也不能代替正常终态。"""
+    with store._repo.transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT o.*,t.owner_id,r.run_id,t.task_id FROM tool_operations o "
+            "JOIN agent_runs r ON r.agent_run_id=o.agent_run_id JOIN task_runs s ON s.task_run_id=r.task_run_id "
+            "JOIN tasks t ON t.task_id=s.task_id JOIN agent_attempts a ON a.attempt_id=o.attempt_id "
+            "WHERE o.operation_id=? AND o.status='EXECUTING' AND o.operation_type='write_file' "
+            "AND o.handler_started_at>0 AND o.settled_at=0 AND r.role='main' AND r.parent_agent_run_id='' "
+            "AND json_extract(a.metadata_json,'$.invocation_source')='gateway' "
+            "AND json_extract(a.metadata_json,'$.runner_pid')=json_extract(o.outcome_json,'$.holder.pid') "
+            "AND json_extract(a.metadata_json,'$.runner_start_time')=json_extract(o.outcome_json,'$.holder.process_start_token')",
+            (record.operation_id,),
+        ).fetchone()
+        if row is None:
+            return
+        payload = _checked_operation_payload(row["outcome_json"])
+        if (payload.get("resource_scopes") != [] or payload.get("idempotency_scope") != "operation"
+                or payload.get("reconciliation_claim") or "atomic_publication" in payload):
+            return
+        observed = _record_from_row(row, owner_id=row["owner_id"], run_id=row["run_id"], task_id=row["task_id"])
+        if (not observed.lease_expires_at > time.time()
+                or record.holder_pid != os.getpid() or record.holder_host != tool_operation_host_id()
+                or not record.holder_process_start_token or record.holder_process_start_token != observed.holder_process_start_token
+                or observed.holder_pid != record.holder_pid or observed.holder_host != record.holder_host
+                or not record.holder_id or not record.args_hash or record.holder_id != observed.holder_id
+                or record.generation != observed.generation or record.attempt_id != observed.attempt_id
+                or record.owner_id != observed.owner_id or record.run_id != observed.run_id
+                or record.args_hash != observed.args_hash or record.task_id != observed.task_id):
+            return
+        require_unfenced_attempt(conn, record.attempt_id)
+        from .operation_reconciliation_authority import assert_reconciliation_completion
+        assert_reconciliation_completion(conn, row, payload)
+        payload["atomic_publication"] = {
+            "identity": _publication_identity(row, payload), "path": str(target), "stamp": publication_stamp(installed),
+        }
+        conn.execute("UPDATE tool_operations SET outcome_json=?,updated_at=? WHERE operation_id=? "
+                     "AND tool_operation_generation=? AND status='EXECUTING'",
+                     (json.dumps(payload, ensure_ascii=False), time.time(), record.operation_id, record.generation))
+
+
+def verified_publication_result(payload, row, owner):
+    payload["result"] = {
+        "schema_version": TOOL_EXECUTION_RESULT_SCHEMA, "tool": "write_file", "ok": True,
+        "handler_executed": True, "effect_outcome": "committed", "output": "原操作的原子写入已核实，没有重复写入。",
+    }
+    payload.update(verified_publication=True, unknown_reason="", error_code="", lease_expires_at=0.0)
+    return _manual_result_replayable(row, payload, "SUCCEEDED", owner)

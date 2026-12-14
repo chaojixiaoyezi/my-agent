@@ -907,7 +907,7 @@ def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
     phase = marker["phase"]
     cancelled = payload.get("cancel_requested") is True or bool(payload.get("tool_stop_fence"))
     stop_reason = marker.get("reason")
-    # 同代原进程已退出。绑定齐全时接班仍须核 RuntimeDB；不确定的操作只可交无工具模型解释，不能再派工。
+    # 同代原进程已退出。绑定齐全时接班仍须核 RuntimeDB；无证据的操作不能再派工。
     # 无绑定的旧记录仍须证明没有变更。
     host_stopped = phase == "stop" and stop_reason == "gateway_shutdown"
     if (
@@ -915,7 +915,10 @@ def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
         and (phase == "prepared" or host_stopped)
         and generation == "same_generation"
         and ((host_stopped and _bound_restart_wait(payload, context))
-             or _model_wait_has_no_mutating_operations(request_path.stem, payload, context))
+             or _model_wait_has_no_mutating_operations(
+                 request_path.stem, payload, context,
+                 allow_published_write=phase == "prepared" and _bound_restart_wait(payload, context),
+             ))
     ):
         resumes = _unplanned_resume_count(payload)
         failures = _gateway_processing_failure_count(payload) + (0 if context.startup else 1)
@@ -1006,8 +1009,10 @@ def _declared_readonly_operations(agent: object, names: set[str]) -> bool:
     return True
 
 
-def _model_wait_has_no_mutating_operations(request_id: str, record: dict, context) -> bool:
-    """确认本轮中断的模型等待尚未启动任何变更型工具调用时才允许安全重排，无法确证一律保持 fail-closed。"""
+def _model_wait_has_no_mutating_operations(
+    request_id: str, record: dict, context, *, allow_published_write: bool = False,
+) -> bool:
+    """只有绑定齐全的启动恢复允许已结算且有发布证明的写入；其它模型等待仍须无副作用。"""
     agent = getattr(context, "agent", None)
     if agent is None:
         return False
@@ -1030,7 +1035,13 @@ def _model_wait_has_no_mutating_operations(request_id: str, record: dict, contex
             return False
         with repo._runtime_connection() as conn:
             rows = conn.execute(
-                "SELECT operation_type, status, handler_started_at, settled_at FROM tool_operations WHERE attempt_id = ?",
+                "SELECT operation_type, status, handler_started_at, settled_at, "
+                "CASE WHEN operation_type='write_file' AND json_valid(outcome_json) THEN "
+                "json_extract(outcome_json,'$.atomic_publication.identity.operation')=operation_id "
+                "AND json_extract(outcome_json,'$.atomic_publication.identity.attempt')=attempt_id "
+                "AND json_extract(outcome_json,'$.atomic_publication.identity.generation')=tool_operation_generation "
+                "AND json_extract(outcome_json,'$.result.effect_outcome')='committed' END AS published "
+                "FROM tool_operations WHERE attempt_id = ?",
                 (attempt_id,),
             ).fetchall()
     except Exception:
@@ -1045,6 +1056,9 @@ def _model_wait_has_no_mutating_operations(request_id: str, record: dict, contex
         if (status not in {"succeeded", "failed"} or type(settled) not in (int, float)
                 or not math.isfinite(settled) or settled <= 0 or not isinstance(name, str) or not name):
             return False
+        if allow_published_write and status == "succeeded" and row["published"]:
+            # 仍须由恢复入口按原 attempt 的完整归档和当前执行权复验；普通命令不借此放行。
+            continue
         names.add(name)
     return not names or _declared_readonly_operations(agent, names)
 
@@ -3756,7 +3770,7 @@ def _finish_gateway_conversation_claim(
         release_gateway_conversation_pin(payload, request_id)
         # 截止或取消可能在新执行取得会话车道之前结束。终态只可结清请求仍引用的旧代次。
         previous = _provider_recovery_pin_execution(payload)
-        if payload.get("restart_read_only") is True:
+        if isinstance(payload.get("active_turn_recovery"), dict):
             from .request_binding import gateway_lane_recovery_predecessor
 
             previous = gateway_lane_recovery_predecessor(payload, request_id) or previous
@@ -4695,8 +4709,8 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context, leas
     _release_dead_attempt_guidance(conversation_store, request_id, dead_attempt_id=dead_attempt_id)
     requeued = dict(fresh)
     had_wait = requeued.pop("model_wait_closeout", None) is not None
-    # 约束随同一请求跨再次重启、供应商退避和车道重排保留，不把恢复识别成新增授权。
-    requeued["restart_read_only"] = True
+    # 恢复标志只证明同一请求的交接；原有委托、工作区和插件授权另走正常核验。
+    requeued.pop("restart_read_only", None)
     if (had_wait or requeued.get("interruption_reason") == "gateway_shutdown") and requeued.get("status_phase") == "closing":
         # 停机中断时写下的“正在关闭”展示随原等待检查点一并撤下，续跑请求不再显示关闭中。
         requeued.pop("status_phase", None)

@@ -485,7 +485,7 @@ def _auto_recover_unknown_for_foreground_user_turn(agent, repo, row, params: Run
 
     # 原请求的自动接班不是用户的新消息，不可替人放弃本线程主、子链的未知操作。
     if (str(getattr(params, "source", "") or "") != "gateway"
-            or getattr(params, "restart_read_only", False)
+            or getattr(params, "restart_recovery", False)
             or int(getattr(params, "continuation_seq", 0) or 0) != 0
             or int(getattr(params, "compact_auto_continue_depth", 0) or 0) != 0
             or not bool(getattr(getattr(agent, "config", None), "foreground_unknown_auto_recover", True))
@@ -649,7 +649,11 @@ def _bind_main_agent_authority(agent, params: RunParams, *, _task_guard_held: bo
                 authorization["authorized_failed_attempt_id"] = str(row["current_attempt_id"])
             attempt = repo.create_attempt(str(row["agent_run_id"]), invocation_source=params.source, **authorization)
         else:
-            attempt = repo.create_attempt(str(row["agent_run_id"]), invocation_source=params.source)
+            # 只在同一请求自动接班时继承已执行操作的防重边界；用户新发的一轮没有这个标记。
+            resume = {}
+            if params.source == "gateway" and getattr(params, "restart_predecessor", None):
+                resume["restart_predecessor"] = params.restart_predecessor
+            attempt = repo.create_attempt(str(row["agent_run_id"]), invocation_source=params.source, **resume)
         attempt_id = str(attempt["attempt_id"] or "").strip()
         agent_run_id = str(row["agent_run_id"] or "")
         authority_run_id = str(row["run_id"] or "")

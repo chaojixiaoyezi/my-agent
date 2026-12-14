@@ -278,8 +278,16 @@ class _GatewayRunParamsRequest:
 
 
 @dataclass
+class _RestartProof:
+    # RuntimeDB 已核准的前任和原请求实际绑定的操作代次；只在未发布新绑定的无工具代次上有区别。
+    predecessor: tuple[str, str] | None = None
+    verified_writes: list[str] = field(default_factory=list)
+
+
+@dataclass
 class _GatewayRunParams(RunParams):
-    restart_read_only: bool = field(default=False, kw_only=True, repr=False)
+    restart_predecessor: tuple[str, str] | None = field(default=None, kw_only=True, repr=False)
+    restart_recovery: bool = field(default=False, kw_only=True, repr=False)
     # 阶段计时只沿宿主运行参数传递，不写入任务属性或恢复记录。
     stages: dict[str, object] | None = field(default=None, kw_only=True, repr=False, compare=False)
 
@@ -704,7 +712,7 @@ def _execute_gateway_conversation_turn_steps(
     *, observer=None, park=True,
 ):
     request = context.request
-    delegated_read_only = request_context.gateway_request_delegated_read_only(request) or _restart_read_only(request)
+    delegated_read_only = request_context.gateway_request_delegated_read_only(request)
     confirmed_workspace = _revalidate_gateway_execution_workspace(context, conversation)
     if confirmed_workspace is not None:
         _accepted_gateway_workspace_ref(context, confirmed_workspace, None)
@@ -975,7 +983,10 @@ def _run_gateway_turn_with_conversation_compact_steps(
     request = context.request
     current = conversation
     carried_archive_tool_calls = _gateway_recovered_active_turn_tool_calls(context)
-    check_receipt = _recover_gateway_active_turn_authority(context, carried_archive_tool_calls, conversation)
+    proof = _RestartProof()
+    check_receipt = _recover_gateway_active_turn_authority(
+        context, carried_archive_tool_calls, conversation, proof,
+    )
     if check_receipt:
         result = yield from _explain_missing_receipt_steps(context, conversation, prompt, park=park)
         return result, conversation
@@ -1015,6 +1026,18 @@ def _run_gateway_turn_with_conversation_compact_steps(
                 workspace_ref=workspace_ref,
             )
         )
+        if proof.predecessor and run_params.restart_recovery:
+            bound_attempt_id = request_binding.gateway_runtime_authority(request, context.request_id).get("attempt_id")
+            # Compact 真正绑定过新的本轮执行后，继续从那一代继承防重记录。
+            if bound_attempt_id and bound_attempt_id != proof.predecessor[1]:
+                proof.predecessor = (bound_attempt_id, bound_attempt_id)
+            run_params.restart_predecessor = proof.predecessor
+        if proof.verified_writes:
+            run_params.inject.append(
+                "重启时以下 write_file 调用结果未知，不能重做：" + "、".join(proof.verified_writes)
+                + "。宿主已只读核对原操作的原子发布记录和目标文件，确认已生效。"
+                "如后续任务依赖具体内容，请先用 read_file 核对再继续其余步骤。"
+            )
         delegable_scope = run_params.delegable_scope
         workspace_ref = run_params.workspace_ref
         run_params.runtime_rejected_actions = runtime_rejected_actions
@@ -1215,6 +1238,34 @@ def _gateway_recovered_active_turn_tool_calls(
         ) from exc
 
 
+def verify_interrupted_writes(context, conversation, repo, binding, facts) -> list[str]:
+    from ..runtime_db.managed_operation_store import publication_stamp
+    from ..runtime_db.repository import confirm_publications
+    from .restart_receipt import publication_checker
+
+    request = context.request
+    if (request_context.gateway_request_delegated_read_only(request) or request.get("host_im_task_ack")
+            or request.get("system_task") or request.get("source") == "plugin"
+            or (request.get("metadata") or {}).get("plugin_execution_policy")):
+        return []
+    agent = context.agent
+    check = publication_checker(agent, binding, publication_stamp)
+    if check is None:
+        return []
+
+    rid = context.request_id
+    transition = request_binding.GatewayActiveTurnTransition(context.request_path, rid, request["execution_attempt_id"])
+    with transition.scope("reserve") as row:
+        if (row.get("tool_stop_fence") or row.get("runtime_authority") != binding
+                or not row.get("request_fingerprint")
+                or recovery_module.validated_gateway_request_fingerprint(row, rid) != request.get("request_fingerprint")
+                or any(row.get(key) != request.get(key) for key in (
+                    "lease_epoch", "lease_owner", "lease_process_identity", "conversation_claim", "active_turn_recovery",
+                ))):
+            raise InterruptedError("原请求已停止或换代，不能接管。")
+        return confirm_publications(repo, binding, agent.home_paths.owner_id, conversation.thread_id, facts, check)
+
+
 def _explain_missing_receipt_steps(context, conversation, prompt, *, park):
     """沿当前会话和模型解释已保存的事实；即使模型提出调用，也没有工具、重放、派工或释放旧执行权的出口。"""
     from ..conversation.auxiliary_model_call import (
@@ -1245,10 +1296,10 @@ def _explain_missing_receipt_steps(context, conversation, prompt, *, park):
     request = AuxiliaryModelCallRequest(
         context.agent, json.dumps({
             "原请求": prompt, "已保存摘要": conversation.compact_summary,
-            "正在核对的操作": [item["operation_type"] for item in operations],
+            "正在核对的操作": [{"工具": item["operation_type"], "调用": item["operation_id"]} for item in operations],
         }, ensure_ascii=False),
         system_instruction="服务重启时上一步结果未知，不能假设成功或失败。你可以核对已保存的信息。"
-                           "不要重做、调用工具或另派任务。向用户说明能确认的进度和需核实的结果，不要让用户输入命令。",
+                           "不可重做、调用工具或派工。此处没有可用的只读凭据。只说明进度和需要用户决定的事项，不要让用户输入命令。",
         request_id=rid, thread_id=conversation.thread_id, task_id=binding["task_id"],
         run_id=binding["run_id"], attempt_id=transport, purpose="gateway_restart_check",
     )
@@ -1280,17 +1331,18 @@ def _recover_gateway_active_turn_authority(
     context: request_context.GatewayAskRunContext,
     carried_archive_tool_calls: list[dict[str, object]],
     conversation=None,
+    proof: _RestartProof | None = None,
 ) -> bool | None:
     if not request_binding.gateway_request_is_active_turn_recovery(context.request, context.request_id):
         return None
     repo = getattr(getattr(context.agent, "subagents", None), "runtime_db", None)
     recover = getattr(repo, "recover_recorded_active_turn_attempt", None)
     if not callable(recover):
-        if _restart_read_only(context.request) and context.request.get("runtime_authority"):
+        if _restart_recovery(context.request) and context.request.get("runtime_authority"):
             raise ConversationPersistenceError("找不到原操作记录，已暂停，不会重复操作。")
         return None
     runtime = request_binding.gateway_runtime_authority(context.request, context.request_id)
-    restart_binding = runtime if _restart_read_only(context.request) else None
+    restart_binding = runtime if _restart_recovery(context.request) else None
     if not runtime:
         # 旧请求只沿用其原有精确 task+request 证明，不能按最新 run 或展示路径猜另一个执行。
         runtime = context.request.get("conversation_runtime")
@@ -1311,8 +1363,14 @@ def _recover_gateway_active_turn_authority(
         operation_facts[operation_id] = facts
     if restart_binding and conversation is not None:
         if recovery_module.restart_needs_receipt_check(context, conversation, repo, restart_binding, operation_facts):
-            # 不能先把尚未确认的执行按“已记录”结清再去说明；核对分支始终不接手旧执行。
-            return True
+            verified = verify_interrupted_writes(context, conversation, repo, restart_binding, operation_facts)
+            if not verified or recovery_module.restart_needs_receipt_check(
+                context, conversation, repo, restart_binding, operation_facts,
+            ):
+                # 无法自证的操作保留原账；核对分支不能接手旧执行。
+                return True
+            if proof is not None:
+                proof.verified_writes.extend(verified)
     result = recover(
         task_id=task_id,
         run_id=str(runtime.get("run_id") or context.request_id),
@@ -1323,6 +1381,9 @@ def _recover_gateway_active_turn_authority(
     )
     recovery_status = str(result.get("status") or "")
     if recovery_status in {"recovered", "not_required"}:
+        if proof is not None and restart_binding:
+            original = restart_binding["attempt_id"]
+            proof.predecessor = (result.get("attempt_id") or original, original)
         return None
     if recovery_status == "absent" and not carried_archive_tool_calls and not restart_binding:
         return None
@@ -1464,14 +1525,12 @@ def _gateway_bot_execution_params(inputs, policy, attrs):
     return ([] if inputs.request.get("host_im_task_ack") else names), frozen, attrs, boundary
 
 
-def _restart_read_only(request: dict) -> bool:
-    """同一回合重启不是新的操作授权。旧版本的重排只有 cause，后续供应商重排保留限制。"""
+def _restart_recovery(request: dict) -> bool:
+    """标记仅用于核对原操作和防重复，不取代原权限；租约到期不是重启。"""
     marker = request.get("active_turn_recovery")
-    return request.get("restart_read_only") is True or (
-        isinstance(marker, dict) and marker.get("cause") in (
-            "gateway_restart", recovery_module.GATEWAY_SAFE_RESTART_CAUSE, "processing_lease_expired",
-        )
-    )
+    return (isinstance(marker, dict)
+            and marker.get("cause") in ("gateway_restart", recovery_module.GATEWAY_SAFE_RESTART_CAUSE)
+            and request_binding.gateway_request_is_active_turn_recovery(request, request.get("id", "")))
 
 
 # LLM: 仅已核canonical owner/线程/代次的Bot策略可启用原快照交集；普通插件tool_names非空继续失败关闭。
@@ -1481,8 +1540,7 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
     request = inputs.request
     context = inputs.context
     conversation = inputs.conversation
-    restart_read_only = _restart_read_only(request)
-    delegated_read_only = request_context.gateway_request_delegated_read_only(request) or restart_read_only
+    delegated_read_only = request_context.gateway_request_delegated_read_only(request)
     attrs = _gateway_run_task_attributes(conversation, request, context.request_id)
     if isinstance(request.get("host_im_task_ack"), dict):
         attrs = {**(attrs or {}), "host_im_task_ack": dict(request["host_im_task_ack"])}
@@ -1516,9 +1574,6 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
     references = _gateway_message_references(request, conversation)
 
     injections = request_prompt.gateway_injections(request, conversation)
-    if restart_read_only:
-        injections.append("服务重启后正在接着处理原任务。请根据已保存的历史继续，只做只读核对；"
-                          "不要重复已经发起的操作，也不要另派任务。需要新操作时先告诉用户原因。")
     quoted = quoted_context.quoted_context_facts(context.agent, request, conversation, references=references)
     if quoted:
         # 原引用身份先核验；正文只进入本轮易变输入，不进入属性、历史或固定前缀。
@@ -1560,7 +1615,7 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
     return params_type(
         **({"bot_execution_policy": bot_policy} if bot_policy is not None else {}),
         stages=context.stages,
-        restart_read_only=restart_read_only,
+        restart_recovery=_restart_recovery(request),
         delegated_read_only=delegated_read_only,
         inject=injections,
         allowed_tools=allowed_tools,
@@ -1582,7 +1637,7 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
         on_chunk=context.on_chunk,
         root_user_prompt=inputs.prompt,
         task_attributes=attrs,
-        host_foreground_interactive=not restart_read_only and _gateway_foreground_interactive(inputs, actor),
+        host_foreground_interactive=_gateway_foreground_interactive(inputs, actor),
         host_channel_actor=actor,
         host_message_references=references,
         host_message_context=host_input,
@@ -2128,7 +2183,7 @@ def _apply_gateway_request_failure(agent, context, response, error):
         GatewayHistoryRepairUnsettledError,
     )
 
-    if (isinstance(error, ConversationPersistenceError) and _restart_read_only(context["request"])
+    if (isinstance(error, ConversationPersistenceError) and _restart_recovery(context["request"])
             and not isinstance(error.__cause__, (OSError, sqlite3.Error, DataCorruptionError))):
         response.update(user_error="服务重启后，暂时核对不上原会话或操作记录。已暂停，不会重复操作。"
                         "如果你愿意，我可以帮你核对已有结果。", effect_outcome="unknown")
@@ -2205,7 +2260,7 @@ def _handle_gateway_request_steps(
     response = context["response"]
     response["owner_id"] = _executing_owner_id(agent)
     skip_execution = context.get("skip_execution")
-    if not skip_execution and ((_restart_read_only(context["request"]) and _has_user_stop(context["request"]))
+    if not skip_execution and ((_restart_recovery(context["request"]) and _has_user_stop(context["request"]))
                                or request_binding.gateway_cancel_requested(request_path, context["request_id"])):
         _apply_cancelled_gateway_response(response)
         response["interruption_reason"] = "request_cancelled"
@@ -2366,7 +2421,7 @@ def _observe_gateway_execution_failure(agent, context, response, error):
     binding_stop = type(error) is request_errors.GatewayStoppedBeforeRuntimeBinding
     stop_signal = (isinstance(error, CompactInterruptedByUser)
                    or isinstance(error, (InterruptedError, ToolCancelled)) and (
-                       request_host_stop_drained() or _restart_read_only(request)))
+                       request_host_stop_drained() or _restart_recovery(request)))
     if (_matches_original_runtime_stop(context, error) if binding_stop else
             stop_signal and _request_stopped(path, context["request_id"])):
         _apply_cancelled_gateway_response(response)

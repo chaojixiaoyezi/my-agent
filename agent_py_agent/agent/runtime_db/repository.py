@@ -2772,6 +2772,7 @@ class RuntimeRepository(
         authorized_failed_attempt_id: str | None = None,
         compact_predecessor_attempt_id: str = "",
         invocation_source: str = "",
+        restart_predecessor: tuple[str, str] | None = None,
     ) -> sqlite3.Row:
         """单事务创建新 attempt + 原子取得执行权（R1-03 v5）。
 
@@ -2979,6 +2980,19 @@ class RuntimeRepository(
                 meta["takeover_generation"] = generation
             if recovered_from:
                 meta["recovered_from_attempt_id"] = recovered_from
+            if restart_predecessor:
+                current, bound = restart_predecessor
+                if (invocation_source != "gateway" or old_attempt_id != current
+                        or latest_attempt is None or latest_attempt["attempt_id"] != current):
+                    raise RuntimeConflictError("原请求接班前执行代次已变化")
+                source = latest_attempt if current == bound else conn.execute(
+                    "SELECT metadata_json FROM agent_attempts WHERE agent_run_id=? AND attempt_id=?",
+                    (agent_run_id, bound),
+                ).fetchone()
+                if source is None:
+                    raise RuntimeConflictError("原请求绑定的执行代次不存在")
+                previous = _json_object(source["metadata_json"])
+                meta["restart_predecessors"] = [*previous.get("restart_predecessors", []), bound]
             meta_json = json.dumps(meta, ensure_ascii=False)
             conn.execute(
                 """
@@ -4915,3 +4929,79 @@ def _roots_overlap(canonical: str, other: str) -> bool:
     except OSError:
         pass
     return False
+
+
+def confirm_publications(repo, binding, owner, thread, facts, check) -> list[str]:
+    """只补精确 current 主执行轮丢失的文件回执。任何不明结果、资源变化、接管或停机围栏均不放行。"""
+    from ..local_storage.tool_operations import tool_operation_host_id
+    from .managed_operation_store import (
+        _checked_operation_payload,
+        _publication_identity,
+        verified_publication_result,
+    )
+
+    attempt = binding["attempt_id"]
+    with repo.transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        run = _exact_active_turn_run(conn, binding["task_id"], binding["run_id"])
+        if (run is None or run["current_attempt_id"] != attempt or run["agent_run_id"] != binding["agent_run_id"]
+                or _uncertain_attempt_mutation_ids(conn, attempt)):
+            return []
+        require_unfenced_attempt(conn, attempt)
+        rows = conn.execute(
+            "SELECT o.*,r.workspace_epoch FROM tool_operations o "
+            "JOIN agent_runs r ON r.agent_run_id=o.agent_run_id AND r.current_attempt_id=o.attempt_id "
+            "AND r.current_attempt_generation=o.attempt_generation JOIN task_runs s ON s.task_run_id=r.task_run_id "
+            "JOIN tasks t ON t.task_id=s.task_id WHERE o.attempt_id=? AND r.agent_run_id=? "
+            "AND t.owner_id=? AND t.thread_id=? AND s.status NOT IN ('done','failed','cancelled') "
+            "AND o.operation_type='write_file' AND o.handler_started_at>0 "
+            "AND o.status IN ('EXECUTING','UNKNOWN','SUCCEEDED')",
+            (attempt, binding["agent_run_id"], owner, thread),
+        ).fetchall()
+        verified, pending = [], []
+        for row in rows:
+            operation = row["operation_id"]
+            if operation in facts:
+                continue
+            payload = _checked_operation_payload(row["outcome_json"])
+            publication = payload.get("atomic_publication")
+            if (not isinstance(publication, dict) or publication.get("identity") != _publication_identity(row, payload)
+                    or payload["workspace_epoch"] != row["workspace_epoch"] or payload.get("resource_scopes") != []
+                    or payload.get("reconciliation_claim") or payload.get("reconciliation_only")
+                    or payload.get("task_id") != binding["task_id"] or not check(publication)):
+                return []
+            metadata = _json_object(run["metadata_json"])
+            if (not metadata.get("runner_start_time") or metadata.get("runner_pid") != payload["holder"]["pid"]
+                    or metadata["runner_start_time"] != payload["holder"]["process_start_token"]
+                    or payload["holder"]["host"] != tool_operation_host_id()
+                    or metadata.get("invocation_source") != "gateway"):
+                return []
+            if row["status"] != "SUCCEEDED":
+                if (row["settled_at"] or payload.get("result") or payload.get("unknown_reason")
+                        or not verified_publication_result(payload, row, owner)):
+                    return []
+                pending.append((row, payload))
+            elif not row["settled_at"] or not payload.get("result", {}).get("ok"):
+                return []
+            verified.append(operation)
+        if pending:
+            # 仅在完整旧进程死亡证明和原子发布双重成立时补账；不能使用旧 holder 执行或发起重试。
+            now = time.time()
+            if not ((run["attempt_status"] == "unknown" and _recorded_runner_exit(run["metadata_json"]))
+                    or (run["attempt_status"] == "running" and _mark_dead_runner_attempt_unknown(conn, run, now))):
+                return []
+            for row, payload in pending:
+                written = conn.execute(
+                    "UPDATE tool_operations SET status='SUCCEEDED',settled_at=?,updated_at=?,outcome_json=? "
+                    "WHERE operation_id=? AND attempt_id=? AND tool_operation_generation=? "
+                    "AND status=? AND settled_at=0 AND outcome_json=?",
+                    (now, now, json.dumps(payload, ensure_ascii=False), row["operation_id"], attempt,
+                     row["tool_operation_generation"], row["status"], row["outcome_json"]),
+                )
+                if written.rowcount != 1:
+                    raise RuntimeError("原操作回执已变化，不能自动恢复。")
+                repo._append_event_conn(conn, event_type="tool_operation_verified", attempt_id=attempt,
+                                        agent_run_id=binding["agent_run_id"],
+                                        payload={"operation_id": row["operation_id"], "source": "atomic_publication"})
+    facts.update({item: {"operation_type": "write_file", "status": "SUCCEEDED"} for item in verified})
+    return verified

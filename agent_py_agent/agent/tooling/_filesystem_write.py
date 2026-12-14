@@ -763,7 +763,9 @@ def _atomic_write_bytes(
                 os.link(tmp_name, target)
                 _unlink_temp_file(tmp_name)
             else:
+                candidate = os.lstat(tmp_name)
                 os.replace(tmp_name, target)
+                _note_atomic_publication(target, candidate)
         return observation
     except Exception:
         _unlink_temp_file(tmp_name)
@@ -789,6 +791,24 @@ def _write_temp_bytes(
             except Exception:
                 return unavailable_observation(target)
     return None
+
+
+def _note_atomic_publication(target: Path, candidate: os.stat_result) -> None:
+    """仅原 write_file 领取在原子替换成功后留证；临时文件、候选内容或工具输出均不是提交。"""
+    import threading
+
+    from ..runtime_db.managed_operation_store import ManagedOperationStore, record_publication
+    from .tool_operation_coordinator import _ACTIVE_DISPATCH
+
+    cell = _ACTIVE_DISPATCH.get()
+    if (cell is None or not cell.active or not cell.allow_dispatch or cell.pid != os.getpid()
+            or cell.thread_id != threading.get_ident() or cell.request.tool_name != WRITE_FILE_NAME
+            or not isinstance(cell.request.store, ManagedOperationStore)):
+        return
+    installed = os.lstat(target)
+    if (candidate.st_dev, candidate.st_ino) != (installed.st_dev, installed.st_ino):
+        return
+    record_publication(cell.request.store, cell.record, target, installed)
 
 
 def _copy_existing_for_append(file: object, target: Path, mode: str) -> None:
