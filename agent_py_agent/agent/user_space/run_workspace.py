@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import stat
 import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timezone
@@ -11,13 +12,14 @@ from typing import TYPE_CHECKING
 from ..common.json_io import (
     append_private_jsonl_records,
     locked_json_path,
+    workspace_pin_owner,
     workspace_pin_publication,
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
     write_private_text_file_atomic,
     write_private_text_file_if_changed,
 )
-from ..common.nofollow_fs import ensure_private_dir
+from ..common.nofollow_fs import BinaryFileSnapshot, ensure_private_dir, read_bytes_snapshot_beneath
 from ..contracts.state_machine import REGISTERED_STATES, VERIFICATION_STATES
 from .home_layout import task_workspace_path
 from .task_title import (
@@ -304,13 +306,20 @@ def activate_run_workspace(
             payload["delivery_contract"] = frozen
         elif request.delivery_contract is not None:
             payload["delivery_contract"] = request.delivery_contract
-        write_private_json_file_atomic_unlocked(paths.workspace_json, payload)
+        # 每次工作工具都会重新晋升。仅同一已激活执行、冻结合同及私有身份文件完全一致时，
+        # updated_at 仍表示上次投影变更；不把每次工具调用变成一次新激活。
+        repeated = _same_workspace_projection(paths, request, current, payload) if same_activation else None
+        if repeated is None:
+            write_private_json_file_atomic_unlocked(paths.workspace_json, payload)
     paths = replace(paths, delivery_contract=payload.get("delivery_contract"))
     _write_seed_file(paths.collab_blackboard_md, "# Blackboard\n\n")
     _write_seed_file(paths.collab_messages_jsonl, "")
     _write_seed_file(paths.collab_findings_jsonl, "")
     _activate_artifact_manifest(paths.artifact_manifest_json, request)
-    _activate_task_state(paths.state_json, request)
+    if repeated is None:
+        _activate_task_state(paths.state_json, request)
+    else:
+        _activate_task_state(paths.state_json, request, repeated=repeated)
     if not same_activation:
         append_private_jsonl_records(paths.timeline_jsonl, [_timeline_payload(request)], sort_keys=True)
     return paths
@@ -625,9 +634,66 @@ def _write_seed_file(path: Path, content: str) -> None:
         write_private_text_file_atomic(path, content)
 
 
+# LLM: 只在原叶锁内比较；严格 FD 快照核父链、普通单链接、文件身份和代次，宽权限或平台不支持时仍走原私有耐久写。
+# 函数用途: 核对磁盘是否已是这份投影的规范字节（仅复用原更新时间）。
+def _matching_projection(owner: Path, path: Path, payload: dict, stamp: object) -> BinaryFileSnapshot | None:
+    expected = (json.dumps({**payload, "updated_at": stamp}, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
+    try:
+        snapshot = read_bytes_snapshot_beneath(
+            owner, path.relative_to(owner).parts, max_bytes=len(expected), require_dir_fd=True,
+        )
+    except (ValueError, OSError):
+        return None
+    if snapshot is None or stat.S_IMODE(snapshot.stat.st_mode) != 0o600 or snapshot.content != expected:
+        return None
+    return snapshot
+
+
+# LLM: 身份不全、换请求、换运行、换属主或非受管工作区均不复用；旧时间戳须是原写入口生成的有效 UTC 时间。
+# 函数用途: 仅为已存在且完全相同的运行身份投影生成本次激活内的短期见证。
+def _same_workspace_projection(paths, request, current, payload) -> BinaryFileSnapshot | None:
+    if not all((request.run_id, request.request_id, request.task_id, request.owner_id, request.owner_home)):
+        return None
+    owner = Path(request.owner_home)
+    if owner != Path(request.home) or workspace_pin_owner(paths.state_json) != owner:
+        return None
+    stamp = current.get("updated_at")
+    if not isinstance(stamp, str):
+        return None
+    try:
+        prior = datetime.fromisoformat(stamp)
+        if prior.tzinfo != timezone.utc or prior.isoformat() != stamp or prior > datetime.fromisoformat(payload["updated_at"]):
+            return None
+    except ValueError:
+        return None
+    return _matching_projection(owner, paths.workspace_json, payload, stamp)
+
+
+# LLM: 不把工作区见证当作执行授权。持状态锁读回完整目标状态，复核同一父链、同一身份文件和正文；变化时保留原 pin 提交。
+# 函数用途: 确认该运行仍在同一目录，且本次刷新只会重复发布已经落盘的运行中状态。
+def _same_active_projection(path, owner, state, stamp, repeated: BinaryFileSnapshot) -> bool:
+    if type(stamp) is not float or not 0 < stamp <= state["updated_at"]:
+        return False
+    same = _matching_projection(owner, path, state, stamp)
+    if same is None or same.parents != repeated.parents:
+        return False
+    try:
+        current = read_bytes_snapshot_beneath(
+            owner, path.with_name("run_workspace.json").relative_to(owner).parts,
+            max_bytes=len(repeated.content), require_dir_fd=True,
+        )
+    except (ValueError, OSError):
+        return False
+    return (current is not None and current.parents == repeated.parents and current.content == repeated.content
+            and current.changed_ns == repeated.changed_ns and stat.S_IMODE(current.stat.st_mode) == 0o600
+            and (current.stat.st_dev, current.stat.st_ino) == (repeated.stat.st_dev, repeated.stat.st_ino))
+
+
 # LLM: 任务状态 JSON 走私有写（0600/0700）；结构不变。
 # 函数用途: 写入运行工作区的任务状态文件。
-def _activate_task_state(path: Path, request: EnsureRunWorkspaceRequest) -> None:
+def _activate_task_state(
+    path: Path, request: EnsureRunWorkspaceRequest, *, repeated: BinaryFileSnapshot | None = None,
+) -> None:
     """Keep the single workspace projection aligned with its current execution."""
 
     incoming = _task_state_payload(request)
@@ -649,6 +715,7 @@ def _activate_task_state(path: Path, request: EnsureRunWorkspaceRequest) -> None
             # finished_status)必须重置——否则 materialize_promoted_task_workspace
             # 把 finished 投影当终态拒绝复用, 工具全被 BINDING_FAILED 拦。
             # 只重置本轮执行投影字段, 不碰 artifact/evidence 历史。
+            previous_stamp = current.get("updated_at")
             for key in ("finished_at", "finished_status", "runtime_reason"):
                 current.pop(key, None)
             current.update(
@@ -661,6 +728,10 @@ def _activate_task_state(path: Path, request: EnsureRunWorkspaceRequest) -> None
                     "updated_at": incoming["updated_at"],
                 }
             )
+            if repeated is not None and _same_active_projection(
+                path, Path(request.owner_home), current, previous_stamp, repeated,
+            ):
+                return
             with workspace_pin_publication(path):
                 write_private_json_file_atomic_unlocked(path, current)
             return
