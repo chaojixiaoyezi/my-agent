@@ -1,9 +1,10 @@
 # LLM: 派发仍使用原 Repository、SessionTask 和 Wake；事件与时间只是同一原运行的不同触发器，不新增队列或执行循环。
-#   到期/队列候选统一先探测可信投影，取消、重启恢复、事件预留与通知仍逐拍现算。
+#   同拍共享候选发现和有界判空索引，已持有的续点、消费核查、续租、历史和通知仍按各自事实推进。
 # 模块用途: 组合原 scheduler 派发步骤并在唤醒前收口退休事件，避免服务类增长为第二执行器。
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import time
@@ -13,14 +14,17 @@ from dataclasses import dataclass, field, replace
 from heapq import heappop, heappush
 
 from ..assets import AssetLockBusy
+from ..common import cache_freshness
 from ..common.cancellation import ToolCancelled
 from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
 from .repository import (
+    _STORE_PAYLOAD_CACHE_MAX_BYTES,
     _TERMINAL_RUN_STATUSES,
     SchedulerCancelCleanupProof,
     SchedulerHistoryIndexPending,
     SchedulerNotFoundError,
+    SchedulerRepository,
     SchedulerStateError,
     SchedulerStoreBusyError,
     SchedulerTickBudgetExhausted,
@@ -50,6 +54,8 @@ class SchedulerTickPage:
     resume_phase: bool = field(default=False, init=False)
     attention_recheck_due: bool = field(default=False, init=False)
     yield_after: bool = field(default=False, init=False)
+    store_witness: tuple | None = field(default=None, init=False, repr=False)
+    discovery: object = field(default=None, init=False, repr=False)
     trace_run: dict | None = field(default=None, init=False)
     trace_stage: str = field(default="", init=False)
     trace_outcome: str = field(default="", init=False)
@@ -123,6 +129,88 @@ def _asset_phase(repo):
     return result
 
 
+# 只缓存“肯定没有候选”的条件，不缓存授权、续租、历史结论或已准备的操作。
+_DISCOVERY_PHASES = frozenset({"waiting", "cancel", "recover", "due", "event", "dispatch"})
+
+
+@dataclass(frozen=True)
+class _PhaseIndex:
+    identity: tuple
+    trusted: bool
+    waiting: bool
+    cancel: bool
+    recover: bool
+    due: float
+    event: bool
+    dispatch: float
+
+    @classmethod
+    def select(cls, source, jitter, previous):
+        """每代只索引一片以内的账本；大账本继续按各阶段现有分页续点推进。"""
+        store = source.store
+        runs, jobs = store["runs"], store["jobs"]
+        if (source.generation is None or source.content is None or len(source.content) > _STORE_PAYLOAD_CACHE_MAX_BYTES
+                or len(runs) + len(jobs) > STORAGE_LANE_SLICE_ENTRIES):
+            return None
+        # 时间戳不代替正文。跨拍只留下微型判空索引，不保留 owner 账本和运行上下文。
+        trusted = source.trusted_at_read
+        identity = (source.generation, tuple(sorted(store["owner"].items())), jitter,
+                    None if trusted else hashlib.blake2b(source.content, digest_size=16).digest())
+        if previous is not None and previous.identity == identity and previous.trusted == trusted:
+            return previous
+        waiting = cancel = event = False
+        due = dispatch = math.inf
+        try:
+            for job in jobs.values():
+                if not isinstance(job, Mapping):
+                    return None
+                cancel |= bool(job.get("cancel_pending_run_ids"))
+                event |= bool(job.get("event_source_state"))
+                if job.get("status") == "active":
+                    at = float(job.get("next_run_at") or 0.0)
+                    backoff = float(job.get("backoff_until") or 0.0)
+                    if at > 0:
+                        due = min(due, max(at, backoff))
+            for run in runs.values():
+                if not isinstance(run, Mapping):
+                    return None
+                status = run.get("status")
+                cancel |= bool(run.get("cancel_requested_at"))
+                if status == "queued":
+                    dispatch = min(dispatch, monitor_dispatch_after(
+                        run, owner_id=store["owner"]["id"], window_seconds=jitter,
+                    ))
+                elif status in ("claimed", "running"):
+                    # 时钟可以独立换代；不从 JSON 领取期限推测是否跳过对账或恢复。
+                    waiting = True
+                else:
+                    # 等待、旧版终态或不完整记录交还原始流程。
+                    return None
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return cls(identity, trusted, waiting, cancel, bool(runs), due, event, dispatch)
+
+    def still_empty(self, repo, witness, jitter, now):
+        # 只有监督阶段本拍已验、跨过粗时间窗口且所有候选都为空时才整段省去正文。
+        if (not self.trusted or self.recover or self.cancel or self.event or now >= self.due
+                or not witness or witness[0] is not repo or witness[1] != self.identity[0]
+                or tuple(sorted(repo.owner.items())) != self.identity[1] or jitter != self.identity[2]):
+            return False
+        try:
+            stamp = cache_freshness.cache_stat_signature(repo.store_path.stat(follow_symlinks=False))
+        except OSError:
+            return False
+        return (cache_freshness.cache_entry_trustworthy(max(stamp[3:]))
+                and self.identity[0] == json.dumps(stamp) and not repo._foreign_asset_batch_visible())
+
+    def needs(self, phase, now):
+        if phase == "due":
+            return now >= self.due
+        if phase == "dispatch":
+            return now >= self.dispatch
+        return getattr(self, phase)
+
+
 class SchedulerTickProgress:
     """一个 owner 的准备阶段轮询；权威操作各自按原账本提交。"""
 
@@ -141,6 +229,7 @@ class SchedulerTickProgress:
         self.cancel_retries = OrderedDict()
         self.settle_retries = {}
         self._idle_proof = None
+        self._phase_index = None
 
     def _has_pending_asset_batch(self, repo) -> bool:
         from ..assets.workspace_assets import _BATCH_FILE
@@ -212,8 +301,6 @@ class SchedulerTickProgress:
         return True
 
     def _record_idle_proof(self, service, repo) -> None:
-        from ..common import cache_freshness
-
         self._idle_proof = None
         if (self.cancel_retries or self.history_pending
                 or getattr(service, "round_supervision", None) is not None
@@ -297,6 +384,8 @@ class SchedulerTickProgress:
             ("attention", lambda page: self._publish_pending_attention(service, page, now=now)),
             *((("notify", lambda page: notify()),) if notify is not None else ()),
         )
+        discovery = witness = index = None
+        known_empty = False
         with scheduler_tick_deadline(deadline):
             while self.phase < len(operations) and time.monotonic() < deadline:
                 if idle:
@@ -314,7 +403,31 @@ class SchedulerTickProgress:
                 retrying = self._exhausted_phase == name
                 self._exhausted_phase = None
                 try:
-                    result = operation(page)
+                    skip = False
+                    if (name in _DISCOVERY_PHASES and page.after is None and not retrying
+                            and not interval and isinstance(repo, SchedulerRepository)):
+                        if name == "waiting" and self._phase_index is not None and not (
+                            self._phase_waits or self.cancel_retries or self.history_pending or any(self.after.values())
+                        ):
+                            known_empty = self._phase_index.still_empty(
+                                repo, witness, service.monitor_jitter_window_seconds, now,
+                            )
+                        if not known_empty and (discovery is None or discovery is not repo._bounded_store_source):
+                            discovery = repo._tick_store_source(asset_lock=False)
+                            index = self._phase_index = _PhaseIndex.select(
+                                discovery, service.monitor_jitter_window_seconds, self._phase_index,
+                            )
+                        page.discovery = discovery
+                        skip = known_empty or (index is not None and not index.needs(name, now)
+                                               and not (name == "cancel" and self.cancel_retries))
+                        # 只有 queued、且规范历史从未创建时，无死亡领取或旧终态需要恢复。
+                        if not skip and name == "recover" and index is not None and not index.waiting:
+                            skip = repo._tick_history_is_new()
+                    elif name == "attention":
+                        page.discovery = discovery
+                    result = () if skip else operation(page)
+                    if name == "watchdog":
+                        witness = page.store_witness
                 except SchedulerHistoryIndexPending:
                     # 历史下次推进持久位置，其余阶段仍能处理不依赖该证明的事实。
                     self.history_pending = True
@@ -390,7 +503,7 @@ class SchedulerTickProgress:
         sweep = page.after
         repo = service.repository
         candidates = page.prepare_keys(
-            lambda: repo._tick_store_view()["jobs"].items(),
+            lambda: repo._tick_store_view(page)["jobs"].items(),
             lambda job_id, raw: ((job_id,),) if retryable_notices(raw, include_held=True) else (),
         )
         if candidates is None:
