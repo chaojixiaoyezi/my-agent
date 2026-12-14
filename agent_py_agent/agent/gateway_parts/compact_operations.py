@@ -619,6 +619,17 @@ def _compact_idle_candidate(agent, store, thread, *, now=None):
     previous = metadata.get("idle_auto_compact", {})
     if (previous.get("last_idle_compacted_activity_gen") == generation and previous.get("message_tail") == marker):
         return {**result, "reason": "already_compacted"}
+    from ..conversation.background_supply_backoff import idle_compact_supply
+
+    with idle_compact_supply(agent, latest.thread_id, current) as ready:
+        if not ready:
+            return {**result, "reason": "provider_backoff"}
+        return _compact_available_idle_session(agent, store, latest, generation, marker, idle_threshold, policy)
+
+
+def _compact_available_idle_session(agent, store, latest, generation, marker, idle_threshold, policy):
+    metadata = latest.metadata or {}
+    result = {"thread_id": latest.thread_id, "compacted": False}
     usage = inspect_conversation_context(agent, store, latest)
     used, window = usage.projected_tokens, usage.context_window_tokens
     # 闲置水位相对于同次普通压缩的真实触发线（已含 memory_compact_auto_trigger_max_tokens 与容量封顶），

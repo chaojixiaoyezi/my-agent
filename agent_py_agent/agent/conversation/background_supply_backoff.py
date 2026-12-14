@@ -296,6 +296,9 @@ class ProviderSupplyBackoff:
         return False
 
     def provider_blocked(self, key, row, route, thread, task, notify):
+        # 后台断线与探活只保留等待状态，不投递故障或恢复消息；明确的额度事件沿原路。
+        if row.kind != "quota":
+            notify = None
         with self._guard:
             prior = self._provider_threads.get(thread)
             self._provider_threads[thread] = (key, row.deadline if notify else None)
@@ -312,7 +315,7 @@ class ProviderSupplyBackoff:
         def send():
             try:
                 active = availability.current(key)
-                if active and active.since == row.since:
+                if active and active.kind == "quota" and active.since == row.since:
                     destination = self._destination(thread) if self._destination else thread
                     if destination:
                         self._record_outage(route, destination, thread, task, row.since, row.kind, row.delay,
@@ -541,11 +544,12 @@ def _absorb_provider_supply_failure(
     key = getattr(exc, "supply_provider_key", "")
     kind = "quota" if key and is_provider_quota_failure(exc) else _outage_kind(exc)
     if key and kind:
-        row = availability.record_failure(key, kind, exc, now)
+        row, changed = availability.record_failure_transition(key, kind, exc, now)
         backoff.provider_blocked(key, row, exc.supply_route_key, thread_id, task_id, notify)
-        _print_supply_event("provider_route_backoff", retry_facts(
-            route, exc, 1, max(0.0, row.next_check - now), key_hash=key_hash,
-        ))
+        if changed:
+            _print_supply_event("provider_route_backoff", retry_facts(
+                route, exc, 1, max(0.0, row.next_check - now), key_hash=key_hash,
+            ))
         return True
     if not kind and not is_provider_transient_error(exc):
         return False
@@ -651,6 +655,28 @@ def _quota_probe(agent, resolve, key):
 def _check_route(agent, resolve, key, now):
     return availability.check(key, now, partial(_probe, agent, resolve, key), _submit_provider_work,
                               quota_probe=partial(_quota_probe, agent, resolve, key))
+
+
+@contextmanager
+def idle_compact_supply(agent, thread_id, now):
+    """闲置维护没有调度器唤醒，借同一模型故障窗口，不占用会话或投递通知。"""
+    from ..settings.model_scope import provider_availability_key
+
+    def resolve():
+        return _thread_config(agent, _thread_choice(agent, thread_id, ""))
+
+    key = provider_availability_key(agent, getattr(agent, "config", None))
+    if key and availability.outages_pending() and _check_route(agent, resolve, key, now):
+        yield False
+        return
+    started = time.monotonic()
+    with availability.one_attempt(key):
+        try:
+            yield True
+        except Exception as exc:
+            if key and (kind := _outage_kind(exc)):
+                availability.record_failure(key, kind, exc, now + (time.monotonic() - started))
+            raise
 
 
 def _thread_outage(backoff, thread_id, task_id, now):

@@ -531,14 +531,9 @@ class ForegroundSupply:
     def unavailable(self):
         from .scheduler.monitor_attention import clock_text
 
-        stop = ("在飞书私聊的进度卡片中选中对应分支，点「停止当前分支」，再点「确认停止」。"
-                if self.channel == "feishu" else "等本轮结束后，在这个会话的主界面按 Esc 停止活动的后台任务。")
-        other = f"备用模型（{self.alternate}）也连不上。" if self.alternate else ""
-        if not other and self._provisional:
-            other = "还没找到能处理这段会话全部内容的备用模型。"
+        other = f"和备用模型（{self.alternate}）" if self.alternate else ""
         raise ForegroundSupplyUnavailable(
-            f"从 {clock_text(self.since)} 起，模型服务（{self.original}）一直连不上。{other}"
-            f"这条消息还没处理。等待模型恢复的后台任务会自动重试。要停止任务，{stop}"
+            f"从 {clock_text(self.since)} 起连不上模型（{self.original}）{other}，这条消息还没处理，等待中的后台任务会自动重试。"
         ) from None
 
     def before_probe(self, agent):

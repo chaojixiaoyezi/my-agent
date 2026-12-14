@@ -95,12 +95,13 @@ def test_one_reply_uses_owner_default_before_profile_order(turn):
     assert turn.primary.calls == ["春风"] and backup.calls == ["秋月"] and not other.calls
 
 
-def test_all_dead_show_local_stop_control(turn):
+def test_all_dead_show_one_plain_sentence(turn):
     _, backup = turn.route("秋月", 530)
     reply = _ask(turn)
     assert "春风" in reply and "连不上" in reply and "自动重试" in reply
     assert re.search(r"\d\d-\d\d \d\d:\d\d", reply)
-    assert ("Esc" if turn.channel == "chat" else "停止当前分支") in reply
+    assert reply.count("。") == 1 and "这条消息还没处理" in reply
+    assert "Esc" not in reply and "停止" not in reply
     assert turn.primary.calls == ["春风"] and backup.calls == ["秋月"]
 
 
@@ -121,7 +122,7 @@ def test_probe_outage_uses_first_enabled_chat_profile(turn):
     assert first.business and first.probes
 
 
-def test_background_outage_skips_exact_dead_binding_only(turn):
+def test_background_outage_cools_until_fresh_foreground_retries_once(turn):
     import time
 
     from agent_py_agent.agent.conversation import (
@@ -142,9 +143,12 @@ def test_background_outage_skips_exact_dead_binding_only(turn):
     assert scheduler.tick(now=now + 1) == []
     assert turn.primary.calls and not backup.calls
     before = list(turn.primary.calls)
-    assert _ask(turn).startswith("这个会话原来用的模型（春风）现在连不上，这次先用 秋月 回答你。")
-    assert turn.primary.calls == before and backup.calls == ["秋月"]
+    # 后台仍在退避；新输入解除瞬断抑制，先试原线路一次，不能直接跳到备用线路。
     assert not scheduler._supply_backoff.should_attempt(turn.thread_id, now + 2)
+    assert turn.primary.calls == before and not backup.calls
+    assert _ask(turn).startswith("这个会话原来用的模型（春风）现在连不上，这次先用 秋月 回答你。")
+    assert turn.primary.calls == before + ["春风"] and backup.calls == ["秋月"]
+    assert scheduler._supply_backoff.should_attempt(turn.thread_id, now + 3)
 
 
 def test_permanent_error_never_changes_route(turn):

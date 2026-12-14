@@ -98,8 +98,12 @@ def one_attempt(enabled):
         _SINGLE_ATTEMPT.reset(token)
 
 
+def background_attempt_active():
+    return _SINGLE_ATTEMPT.get()
+
+
 def defer_to_probe(error):
-    return _SINGLE_ATTEMPT.get() and bool(failure_kind(error))
+    return background_attempt_active() and bool(failure_kind(error))
 
 
 def _quiet_delay(exc):
@@ -143,22 +147,27 @@ def _new_window(kind, exc, now, previous=None):
 
 
 def record_failure(key, kind, exc, now):
+    return record_failure_transition(key, kind, exc, now)[0]
+
+
+def record_failure_transition(key, kind, exc, now):
+    """在原锁内同时裁定是否首次进入该故障状态，避免同刻失败的多个线程重复打日志。"""
     if not key or not kind:
-        return None
+        return None, False
     row = _new_window(kind, exc, now)
     with _guard:
         current = _windows.get(key)
         if current is not None:
             # A cohort of calls already running is one failure. Quota trumps transient errors.
             if kind != "quota":
-                return current
+                return current, False
             if current.kind == "quota":
                 # A newer quota refusal invalidates even a positive late result. Do not
                 # slide the reset by another default hour on every overlapping failure.
                 deadline = max(current.deadline, now + provider_reset_delay(exc, now))
                 recheck = max(current.recheck_at, now + _quiet_delay(exc))
                 if not current.probing and (deadline, recheck) == (current.deadline, current.recheck_at):
-                    return current
+                    return current, False
                 row = replace(current, probing=False, deadline=deadline, recheck_at=recheck,
                               delay=max(current.delay, deadline - now))
             else:
@@ -167,7 +176,7 @@ def record_failure(key, kind, exc, now):
             victim = next(k for k in _windows if k not in _inflight)
             del _windows[victim]
         _windows[key] = row
-        return row
+        return row, current is None or current.kind != kind
 
 
 def outages_pending():
