@@ -191,12 +191,15 @@ class _PhaseIndex:
         return cls(identity, trusted, waiting, cancel, bool(runs), due, event, dispatch)
 
     def still_empty(self, repo, witness, jitter, now):
-        # 只有监督阶段本拍已验、跨过粗时间窗口且所有候选都为空时才整段省去正文。
+        # 监督未提供本拍证据时自己复核同一代；不接受有冲突的证据，也不越过到期或活动运行。
         if (not self.trusted or self.recover or self.cancel or self.event or now >= self.due
-                or not witness or witness[0] is not repo or witness[1] != self.identity[0]
                 or tuple(sorted(repo.owner.items())) != self.identity[1] or jitter != self.identity[2]):
             return False
         try:
+            if witness is None:
+                witness = (repo, repo._claim_store_generation())
+            if not witness or witness[0] is not repo or witness[1] != self.identity[0]:
+                return False
             stamp = cache_freshness.cache_stat_signature(repo.store_path.stat(follow_symlinks=False))
         except OSError:
             return False
