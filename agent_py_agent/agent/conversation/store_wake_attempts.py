@@ -37,6 +37,7 @@ from .wake_poison import (
     WAKE_ATTEMPT_ABANDONED,
     WAKE_ATTEMPT_GATEWAY_STOPPED,
     WAKE_REASON_HOST_RESTART_PARK,
+    WAKE_REASON_RUN_CANCELLED,
     WAKE_STATUS_FAILED_PERMANENTLY,
     WAKE_VERDICT_FAILURE,
     WAKE_VERDICT_NEUTRAL,
@@ -225,10 +226,18 @@ class WakeAttemptStore:
     # 函数用途: 记下一次尝试的结果，返回最新状态、是否该结案和是否该发提醒；会写或删尝试账。
     def record(
         self, signal: WakeSignal, verdict: WakeAttemptVerdict, *, now: float, error: BaseException | None = None,
+        cancelled_cutoff_claim: str = "",
     ) -> WakeAttemptOutcome:
         path = self.storage.wake_attempt_path(signal.wake_signal_id)
         with locked_file_transition(path):
             ledger = self._read_ledger(path, signal)
+            # 仅把这次已领取且仍在途的单条截断取消记作同因失败。停机标记与这里共用原账锁。
+            if cancelled_cutoff_claim and verdict.reason_code == WAKE_REASON_RUN_CANCELLED:
+                flight = ledger.get("in_flight")
+                if not _in_flight_owned_here(flight, cancelled_cutoff_claim):
+                    return WakeAttemptOutcome(_ledger_state(ledger), None)
+                if _batch_size(flight) == 1 and not _stopping_marked(flight):
+                    verdict = WakeAttemptVerdict(WAKE_VERDICT_FAILURE, WAKE_REASON_RUN_CANCELLED)
             state = next_poison_state(_ledger_state(ledger), verdict, now=now)
             if state == WakePoisonState():
                 unlink_quietly(path)

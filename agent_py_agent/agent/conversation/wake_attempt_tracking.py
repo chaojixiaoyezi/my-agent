@@ -34,6 +34,7 @@ from .wake_poison import (
     WAKE_POISON_SAME_CAUSE_LIMIT_COUNT,
     WAKE_REASON_LEDGER_CORRUPT,
     WAKE_REASON_MODEL_PROFILE_DISABLED,
+    WAKE_REASON_RUN_CANCELLED,
     WAKE_VERDICT_FAILURE,
     WAKE_VERDICT_NEUTRAL,
     QuarantineDecision,
@@ -249,7 +250,24 @@ class WakeAttemptTracker:
             _log("wake_attempt_facts_invalid", member, {"path": facts.path, "claim_status": facts.claim_status})
             verdict = WakeAttemptVerdict(WAKE_VERDICT_NEUTRAL, "attempt:facts_invalid")
         try:
-            outcome = attempts.record(member, verdict, now=now, error=self.error)
+            options = {}
+            if (verdict.reason_code == WAKE_REASON_RUN_CANCELLED and not facts.admission
+                    and self.claim_id and member.wake_signal_id in self._begun and len(self.members) == 1
+                    and facts.path == WAKE_ATTEMPT_PATH_CLAIMED and facts.report is None
+                    and not facts.delivery_frozen and facts.error is None):
+                from .background_shutdown import (
+                    current_slice_restart_parked,
+                    current_slice_stopping,
+                )
+                from .technical_continuation import WAKE_REASON
+
+                key = member.dedupe_key
+                prefix = f"cutoff:{member.root_task_id}:"
+                if (member.reason == WAKE_REASON and member.root_task_id and key.startswith(prefix)
+                        and key[len(prefix):].strip() and key == member.metadata.get("cutoff_receipt_key")
+                        and not current_slice_stopping() and not current_slice_restart_parked()):
+                    options["cancelled_cutoff_claim"] = self.claim_id
+            outcome = attempts.record(member, verdict, now=now, error=self.error, **options)
         except DataCorruptionError:
             quarantine_wake(self._scheduler, member, ledger_corrupt_decision(), now=now)
             return
