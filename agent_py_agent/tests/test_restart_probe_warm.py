@@ -113,8 +113,8 @@ def test_legacy_readable_private_dir_still_reuses_but_writable_one_does_not(tmp_
         assert provider.probes == (_TRIPLE if reused else _TRIPLE * 2)
 
 
-@pytest.mark.parametrize("change", ["profile", "model", "token", "route", "endpoint", "schema", "provider"])
-def test_changed_identity_does_not_reuse_ram_or_disk(tmp_path, change):
+@pytest.mark.parametrize("change", ["profile", "model", "token", "route", "endpoint", "probe_contract", "provider"])
+def test_changed_identity_does_not_reuse_ram_or_disk(tmp_path, change, monkeypatch):
     provider = _Provider()
     with _serve(provider) as endpoint, _serve(provider) as other, _owner(tmp_path) as owner:
         snapshot = owner.tools.runtime_snapshot(run_id="before")
@@ -122,13 +122,15 @@ def test_changed_identity_does_not_reuse_ram_or_disk(tmp_path, change):
         assert provider.probes == _TRIPLE
         options = {"profile": {"profile": _OTHER}, "model": {"model": "another-model"}, "token": {"token": "rotated"},
                    "route": {"route": "changed-route"}, "provider": {"adapter": "anthropic_compatible"}}.get(change, {})
-        if change == "schema":
-            runtime = next(r for r in snapshot.runtimes if r.model_spec.name != "tool_search")
-            schema = runtime.model_spec.input_schema
-            changed = replace(runtime.model_spec, input_schema={**schema, "properties": {
-                **schema["properties"], "probe_sample_field": {"type": "boolean"}}}, schema_hash="")
-            snapshot = replace(snapshot, snapshot_hash="", runtimes=tuple(
-                replace(r, model_spec=changed) if r is runtime else r for r in snapshot.runtimes))
+        if change == "probe_contract":
+            original = http._shallow_probe_args
+
+            def changed_args(nonce):
+                args = original(nonce)
+                args["detail"]["probe_sample_field"] = True
+                return args
+
+            monkeypatch.setattr(http, "_shallow_probe_args", changed_args)
         # 既不清现有 memo，也不删持久层；两层都必须区分新身份。
         _call(_backend(owner, other if change == "endpoint" else endpoint, **options), snapshot)
         assert provider.probes == _TRIPLE * 2
