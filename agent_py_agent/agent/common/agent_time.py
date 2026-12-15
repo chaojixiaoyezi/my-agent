@@ -52,18 +52,28 @@ def week_start_date(today: date, week_start: str = "monday") -> date:
 
 
 Period = Literal["day", "week"]
+StreamPeriod = Literal["day", "week", "month"]
 
 
 def cold_segment_bucket(period: Period, timestamp: float) -> str:
     """返回日历分桶键，按 UTC 日或以周一为首日的 UTC 周。"""
     if period not in ("day", "week"):
         raise ValueError("COLD_INVALID_PERIOD: use day or week; not_started")
+    return stream_segment_bucket(period, timestamp)
+
+
+def stream_segment_bucket(period: StreamPeriod, timestamp: float) -> str:
+    """仅新段流允许月桶；旧写入口必须继续拒绝无法回读的 month 名称。"""
+    if period not in ("day", "week", "month"):
+        raise ValueError("SEGMENT_INVALID_PERIOD: use day, week or month; not_started")
     if type(timestamp) not in (float, int):
         raise ValueError("COLD_INVALID_TIMESTAMP: use a finite UTC POSIX timestamp; not_started")
     try:
         date = datetime.fromtimestamp(timestamp, UTC).date()
         if period == "week":
             date -= timedelta(days=date.weekday())
+        elif period == "month":
+            date = date.replace(day=1)
     except (ValueError, OverflowError, OSError) as exc:
         raise ValueError("COLD_INVALID_TIMESTAMP: use a representable UTC POSIX timestamp; not_started") from exc
     return f"{period}-{date.isoformat()}"
