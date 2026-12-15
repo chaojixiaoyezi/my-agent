@@ -99,5 +99,7 @@ def test_builtin_skill_loads_through_the_existing_service(tmp_path):
     assert entry is not None, snapshot.errors
     assert entry.source == 'builtin'
     text = Path(entry.path).read_text()
-    assert 'manifest_register' in text and 'source_report' in text
-    assert 'credential_ref' in text and 'confirmed=true' in text
+    assert 'manifest_register' not in text and 'source_report' not in text
+    assert 'credential_ref' in text and '确认后复用' in text
+    assert '已授权只读接口验证' in text
+    assert 'scripts(action="save")' in text and 'MY_AGENT_SCRIPT_DATA_DIR' in text

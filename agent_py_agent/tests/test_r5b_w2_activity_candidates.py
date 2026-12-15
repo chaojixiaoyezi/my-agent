@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 import pytest
 
@@ -53,10 +53,10 @@ def _populate(index, count, case):
 
 def _measure(index, monkeypatch, *, limit=4):
     observations, steps = [], [0]
-    original = index._connect
+    original = index._read_connection
 
+    @contextmanager
     def connect():
-        conn = original()
 
         def trace(sql):
             observations.append({"sql": sql, "rows": []})
@@ -69,16 +69,24 @@ def _measure(index, monkeypatch, *, limit=4):
             steps[0] += 1
             return 0
 
-        conn.set_trace_callback(trace)
-        conn.row_factory = row_factory
-        conn.set_progress_handler(progress, 1)
-        return conn
+        # 只计实际候选查询，不把只读快照的建立、验证和关闭算进 VM 步数。
+        with original() as conn:
+            previous = conn.row_factory
+            conn.set_trace_callback(trace)
+            conn.row_factory = row_factory
+            conn.set_progress_handler(progress, 1)
+            try:
+                yield conn
+            finally:
+                conn.set_progress_handler(None, 0)
+                conn.set_trace_callback(None)
+                conn.row_factory = previous
 
     with monkeypatch.context() as patch:
-        patch.setattr(index, "_connect", connect)
+        patch.setattr(index, "_read_connection", connect)
         result = index.priority_owners(now=NOW, facts_before=FACTS_BEFORE, limit=limit)
     # EXPLAIN 和夹具构建不计入查询指令数；SQL 来自实际执行的 trace。
-    with closing(original()) as conn:
+    with original() as conn:
         for observation in observations:
             observation["plan"] = [row[3] for row in conn.execute(
                 "EXPLAIN QUERY PLAN " + observation["sql"]
@@ -153,7 +161,7 @@ def test_limit_normalization_and_duplicate_frontiers(tmp_path, monkeypatch, limi
     _assert_bounded(result, observations, steps, limit=expected_limit)
     assert len(result) == expected_limit
     # 同一身份确实出现在多个实际前沿，不以空集合充当去重证明。
-    flattened = [key for item in observations for key in item["rows"]]
+    flattened = [row[:3] for item in observations for row in item["rows"]]
     assert len(flattened) > len(set(flattened))
     assert index.priority_owners(now=NOW, facts_before=FACTS_BEFORE, limit=limit) == result
 

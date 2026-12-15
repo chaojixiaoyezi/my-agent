@@ -83,12 +83,13 @@ def test_active_source_revoke_drops_old_bytes_once_and_blocks_old_render(scene, 
     first, _ = prefix_and_updates(builder, request())
     assert "REVOKED_SOURCE_MARKER" in first
     from agent_py_agent.agent.prompting_parts import builder as module
-    original = module._render_persona_sections
+    # 无论是否命中纯渲染缓存，都在作用域复核之前撤回来源。
+    original = module._owner_persona_projection
     def render_then_revoke(*args, **kwargs):
         rendered = original(*args, **kwargs)
         source._enabled = lambda: False
         return rendered
-    monkeypatch.setattr(module, "_render_persona_sections", render_then_revoke)
+    monkeypatch.setattr(module, "_owner_persona_projection", render_then_revoke)
     prefix, updates = prefix_and_updates(builder, request())
     assert "REVOKED_SOURCE_MARKER" not in prefix + updates
     assert _read_persona_epoch(source.owner_home) == 1

@@ -455,25 +455,33 @@ def test_replacement_connection_failure_uses_initial_backoff(tmp_path, monkeypat
     registry = make_registry(tmp_path, mcp_servers_provider=lambda: selected)
     registry.prepare_for_run_and_wait()
     original, = registry._mcp_clients
-    assert attempts == [original]
-    assert registry._mcp_retry_state[id(original)] == (1, 101.0)
+    # 配置对应注册表租约；连接尝试和退避归共享物理服务，不能按租约重记。
+    first = original._server
+    assert attempts == [first]
+    assert (first.attempts, first.retry_at) == (1, 101.0)
+    assert original.refusal[0] == "MCP_CONNECTION_FAILED"
+    assert registry._mcp_retry_state == {}
 
     selected["sample"] = {"command": "second"}
     registry.prepare_for_run_and_wait()
     replacement, = registry._mcp_clients
     assert replacement is not original and original.is_closed()
-    assert attempts == [original, replacement]
-    assert registry._mcp_retry_state == {id(replacement): (1, 101.0)}
+    second = replacement._server
+    assert second is not first and attempts == [first, second]
+    assert (second.attempts, second.retry_at) == (1, 101.0)
+    assert replacement.refusal[0] == "MCP_CONNECTION_FAILED"
+    assert registry._mcp_retry_state == {}
 
     now = 100.5
     registry.prepare_for_run_and_wait()
-    assert attempts == [original, replacement]
-    assert registry._mcp_retry_state[id(replacement)] == (1, 101.0)
+    assert attempts == [first, second]
+    assert (second.attempts, second.retry_at) == (1, 101.0)
 
     now = 101.0
     registry.prepare_for_run_and_wait()
-    assert attempts == [original, replacement, replacement]
-    assert registry._mcp_retry_state[id(replacement)] == (2, 103.0)
+    assert attempts == [first, second, second]
+    assert (second.attempts, second.retry_at) == (2, 103.0)
+    assert registry._mcp_retry_state == {}
     registry.close_mcp_clients()
 
 

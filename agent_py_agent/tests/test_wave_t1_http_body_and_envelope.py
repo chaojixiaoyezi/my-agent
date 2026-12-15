@@ -84,7 +84,8 @@ def _post(gateway, owner, path, body=None):
 
 @pytest.fixture
 def routed_responses(monkeypatch):
-    def control(handler, server, body, command, command_text, user_id, channel, *, read_only):
+    def control(handler, server, body, command, command_text, user_id, channel, *, read_only, registered):
+        assert registered is None
         handler._send_json(200, {"owner": [channel, user_id], "command": command_text})
 
     def history(agent, *, scope, max_turns, before_message_cursor):
@@ -241,7 +242,8 @@ def test_unexpected_failure_returns_existing_effect_reference(gateway, owner, mo
 
 
 def test_unexpected_failure_after_headers_closes_once(gateway, owner, monkeypatch):
-    def fail(handler, server, body, command, command_text, user_id, channel, *, read_only):
+    def fail(handler, server, body, command, command_text, user_id, channel, *, read_only, registered):
+        assert registered is None
         handler.send_response(200)
         handler.send_header("Content-Type", "application/json")
         handler.end_headers()

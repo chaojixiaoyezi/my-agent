@@ -260,7 +260,8 @@ def test_stale_render_interleaving_event_controlled_never_consumes_refresh_pendi
     stale_freeze_results: list[tuple[list[str], str]] = []
     stale_errors: list[BaseException] = []
 
-    orig_render = builder_mod._render_persona_sections
+    # 缓存命中也要在读取本次代次之后、写入冻结快照之前停住。
+    orig_render = builder_mod._owner_persona_projection
     orig_freeze = builder_mod.freeze_thread_persona
 
     def _pausing_render(*args, **kwargs):
@@ -274,7 +275,7 @@ def test_stale_render_interleaving_event_controlled_never_consumes_refresh_pendi
         stale_freeze_results.append(result)
         return result
 
-    monkeypatch.setattr(builder_mod, "_render_persona_sections", _pausing_render)
+    monkeypatch.setattr(builder_mod, "_owner_persona_projection", _pausing_render)
     monkeypatch.setattr(builder_mod, "freeze_thread_persona", _capturing_freeze)
 
     def _run_stale_turn() -> None:

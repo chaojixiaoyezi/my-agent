@@ -355,6 +355,10 @@ def test_started_control_replies_before_unlock_and_status_closes_without_reexecu
     effect_path = paths.root / "control-effect.json"
 
     def apply_once(_agent, _paths, command, _scope):
+        from agent_py_agent.agent.settings.thread_setting_write import setting_updater
+
+        # 模拟设置事务通过 CAS 后的更新点，仍由生产回执逻辑发布 executing。
+        setting_updater(lambda current: current)(SimpleNamespace(thread_id="control-cleanup"))
         effects.append(command.kind)
         write_json_file_atomic(effect_path, {"kind": command.kind, "effects": len(effects)})
         with gateway_turn_transition(paths, "control-cleanup"):
@@ -371,7 +375,9 @@ def test_started_control_replies_before_unlock_and_status_closes_without_reexecu
         assert body["reconciliation_owner"] == "gateway_control_status_reconcile"
         assert effects == ["verbose"]
         durable = gateway_control_operation_path(paths, body["operation_id"])
-        assert json.loads(durable.read_text())["state"] == "executing"
+        receipt = json.loads(durable.read_text())
+        assert receipt["state"] == "executing"
+        assert receipt["conversation_thread_id"] == "control-cleanup"
         assert _request(server, "GET", "/status")[0] == 200
     status, _, data, _ = _request(server, "GET", body["status_path"])
     assert status == 200 and json.loads(data)["control_state"] == "terminal_unknown"

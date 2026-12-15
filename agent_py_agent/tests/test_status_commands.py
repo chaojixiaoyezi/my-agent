@@ -550,7 +550,8 @@ def test_status_surviving_background_sessions(tmp_path, capsys, json_mode):
     if json_mode:
         assert output["gateway"]["surviving_background_sessions"] == 2
     else:
-        assert "- background_sessions_after_stop=2" in output and "background_process" in output
+        assert ("- background_sessions_after_stop=2"
+                "（Gateway 停机时登记为非终态的后台进程会话；未逐一核实进程存活）") in output
 
 
 def test_status_zero_surviving_background_sessions_prints_no_line(tmp_path, capsys):

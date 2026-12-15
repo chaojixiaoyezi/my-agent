@@ -487,14 +487,16 @@ def test_http_timeout_and_externalization_have_the_correct_tiers():
 
 
 # LLM: 现存目录包含两项高级池容量及宿主拓扑；只恢复拓扑部署归属，不搬无关键凑精确计数。
-# 函数用途: 核证当前目录的精确分层、新池与拓扑边界、部署守卫拆分和后台身份默认上限。
+# 函数用途: 核证当前目录的精确分层、新池与拓扑边界、部署守卫拆分和父级裁决默认值。
 def test_listed_parameter_classification_has_exact_counts():
+    from agent_py_agent.agent.capability.config import CapabilityConfig
+
     registry = listed_parameters()
-    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 246, "deployment": 206}
-    assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 23
-    assert len(DEPLOYMENT_ONLY_KEYS) == 181
+    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 237, "deployment": 201}
+    assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 22
+    assert len(DEPLOYMENT_ONLY_KEYS) == 177
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
-    assert len(registry) == 466
+    assert len(registry) == 452
     for key in (
         "model_retry_after_max_seconds",
         "model_retry_jitter_ratio",
@@ -570,9 +572,11 @@ def test_listed_parameter_classification_has_exact_counts():
     for key in ("gateway_http_control_lane_workers", "gateway_native_stream_max"):
         assert registry[key].tier == "advanced" and registry[key].writable and registry[key].user_editable
     assert "gateway_worker_process_count" not in registry
-    assert registry["max_background_agents"].default == AgentConfig().max_background_agents == 8
-    assert registry["max_background_agents"].tier == "deployment"
-    assert not registry["max_background_agents"].writable and not registry["max_background_agents"].user_editable
+    assert {"max_background_agents", "max_background_agents_per_user", "background_agent_idle_retire_hours"}.isdisjoint(registry)
+    parent_review = registry["parent_capability_review_enabled"]
+    assert parent_review.default is CapabilityConfig().parent_capability_review_enabled is True
+    assert parent_review.tier == "deployment"
+    assert not parent_review.writable and not parent_review.user_editable
     assert registry["im_topic_aggregation_enabled"].tier == "advanced"
     assert registry["im_progress_cards_enabled"].tier == "advanced"
     for key in (

@@ -262,12 +262,12 @@ def test_sweeper_thread_registers_and_unregisters_the_waker(tmp_path):
 
 
 def test_refresh_contract_results_are_what_the_proof_reads(tmp_path):
-    # 证明读取的是 refresh_page 的原返回值：两片都要带 coverage/generation/publication_position。
+    # 证明读取的是 refresh_page 的原返回值：仅保留的会话任务投影要带 coverage/generation/publication_position。
     views, store = _maintenance(tmp_path)
     _task(store, "seed")
     seen = []
     owner_conversation_store.refresh_owner_conversation_views(
         store, config=views.config, run_slice=lambda operation: seen.append(operation()), stop_requested=lambda: False,
     )
-    assert len(seen) == 2
+    assert len(seen) == 1
     assert all({"coverage", "generation", "publication_position"} <= set(row) for row in seen)

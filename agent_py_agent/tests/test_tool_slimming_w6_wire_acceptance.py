@@ -277,6 +277,7 @@ def test_effect_replay_single_faults(tmp_path: Path, monkeypatch: pytest.MonkeyP
         monkeypatch.setattr(script_store, "_get", _failing_readback_get)
         script_args = {
             "action": "save",
+            "effects": "read_only",
             "description": "测试描述",
             "script_id": "w6_demo_script",
             "code": 'print("{}")\n',
