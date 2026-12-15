@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2085,
+  "count": 2087,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3930,6 +3930,22 @@
       "unit": "个文件",
       "category": "上限预算",
       "description": "macOS <sys/syslimits.h> 的 OPEN_MAX：libc 的 posix_spawn 文件动作拒绝不小于它的 fd 号（与 RLIMIT_NOFILE 无关），用到时改走原 Popen。"
+    },
+    {
+      "name": "STORAGE_FENCE_RECHECK_SECONDS",
+      "file": "agent_py_agent/agent/common/runtime_process_discovery.py",
+      "value": 60,
+      "unit": "秒",
+      "category": "其它",
+      "description": "旧运行时未退出或清单不可核实时，既有维护通道再次检查的最小间隔。"
+    },
+    {
+      "name": "STORAGE_FENCE_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/common/runtime_process_discovery.py",
+      "value": 30,
+      "unit": "秒",
+      "category": "其它",
+      "description": "部署后等待旧运行时自然退出的最长秒数；未排空时保持旧布局。"
     },
     {
       "name": "_ROUTING_CACHE_MAX_ENTRIES_COUNT",
