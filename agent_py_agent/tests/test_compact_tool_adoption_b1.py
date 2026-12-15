@@ -154,6 +154,28 @@ def test_q02_adoption_follows_committed_order_keeps_turn_names_and_never_widens(
     assert _rendered_discovered(agent, params) == ("package_build", local, "schedule")
 
 
+@pytest.mark.parametrize("grants", [None, ["new"], ["existing"], []])
+def test_q02_reloaded_baseline_only_adopts_missing_authorized_tools(grants):
+    from agent_py_agent.agent.conversation.tool_discovery import adopt_committed_loop_tool_names
+
+    # 预摘要启动后线程表前进，触发时重读的基线已包含发现，活参数尚未跟进。
+    table = ("existing", "new", "unavailable", "other_scope")
+    order = ("turn_only", "existing")
+    snapshot = SimpleNamespace(
+        specs=tuple(SimpleNamespace(name=name) for name in ("existing", "new", "other_scope", "turn_only")),
+        allowed_tools=frozenset(("existing", "new", "turn_only")),
+    )
+    params = SimpleNamespace(tool_runtime_snapshot=snapshot, allowed_tools=grants,
+                             loaded_tool_names=set(order), live_archive_state={"loaded_tool_order": order})
+    adopted = adopt_committed_loop_tool_names(params, baseline=table, committed=table)
+    assert params.loaded_tool_names == set(order) and params.allowed_tools is grants
+    if grants is None or "new" in grants:
+        assert adopted == {"existing", "new", "turn_only"}
+        assert params.live_archive_state["loaded_tool_order"] == ("existing", "new", "turn_only")
+    else:
+        assert adopted is None and params.live_archive_state["loaded_tool_order"] is order
+
+
 # 函数用途: 缓存不变量与失败边界：提交表与基线相同时参数对象原样；CAS 失败时运行中参数一点不变。
 def test_q02_unchanged_commit_and_lost_cas_leave_running_params_untouched(tmp_path, monkeypatch):
     agent, params = _native_turn(tmp_path, monkeypatch)

@@ -868,8 +868,8 @@ def archived_tool_names(records: Iterable[object]) -> tuple[str, ...]:
                                for record in records if isinstance(record, dict)])
 
 
-# LLM: 仅 Compact CAS 获胜后调用的纯计算：提交表与提交前基线同名同序（本次提交没改线程工具表）时返回 None，调用方
-#   不动运行中参数以保住缓存前缀。否则提交表按其顺序在前（运行表里没有的名字须在本轮快照授权内），其后接运行表里
+# LLM: 准入预演和获胜提交共用；线程表没变且运行表不缺可用项时不动缓存前缀。
+#   否则提交表按其顺序在前（运行表里没有的名字须在本轮快照授权内），其后接运行表里
 #   提交表没有、但本回合仍合法持有的名字（基线外的本回合独有项、本回合归档调用过或本回合新发现的名字），各自相对
 #   顺序不变、无重复；与下一回合按线程表播种的顺序一致。删除不撤销授权，被删名仍可 tool_search 找回。
 # 函数用途: 计算运行中回合在一次 Compact 提交后应采用的有序工具表；无须变化时返回 None。
@@ -877,11 +877,18 @@ def committed_loop_tool_order(
     params: object, *, baseline: Iterable[str], committed: Iterable[str],
 ) -> tuple[str, ...] | None:
     before, after = normalized_loaded_tools(list(baseline)), normalized_loaded_tools(list(committed))
-    if before == after:
+    # 预摘要期间的发现可能已在触发时重读的基线里，却还没进入本轮。不要单凭两张线程表相等跳过采用。
+    missing = frozenset(after).difference(getattr(params, "loaded_tool_names", ()) or ())
+    if before == after and not missing:
         return None
-    current = ordered_loop_loaded_tool_names(params)
     snapshot = getattr(params, "tool_runtime_snapshot", None)
     allowed = frozenset(spec.name for spec in (getattr(snapshot, "specs", None) or ()))
+    for grants in (getattr(snapshot, "allowed_tools", None), getattr(params, "allowed_tools", None)):
+        if grants is not None:
+            allowed = allowed.intersection(grants)
+    if before == after and missing.isdisjoint(allowed):
+        return None
+    current = ordered_loop_loaded_tool_names(params)
     held = frozenset(turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ()))
     present, prior = frozenset(current), frozenset(before)
     lead = tuple(name for name in after if name in present or name in allowed)
@@ -890,7 +897,7 @@ def committed_loop_tool_order(
     return None if order == current else order
 
 
-# LLM: 仅 Compact CAS 获胜后调用；顺序规则见 committed_loop_tool_order，无须变化时返回 None 且不写任何状态。只写本回合
+# LLM: 准入时只传副本，CAS 获胜后才传活参数；无须变化时返回 None 且不写任何状态。只写本回合
 #   共享 state 已有的 loaded_tool_order（缺时下一次渲染按已提交线程表播种出同一顺序），返回与原 loaded_tool_names 同类型的
 #   新容器，由调用方按冻结参数的既有写法装回；不就地改调用方共享的集合/列表，不改快照、allowed_tools 与授权。
 # 函数用途: 给 native 轮内与请求前恢复两条采用路径共用：算出运行中回合跟随提交后工具表所需的新加载名容器。
