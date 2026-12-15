@@ -999,12 +999,12 @@ def test_poison_receipt_quarantined_once(tmp_path, caplog):
     assert all(row['quarantined'] == 1 and row['errors'] == 0 for row in results[3:])
     assert sum('GATEWAY_INPUT_RECEIPT_QUARANTINED' in row.message for row in caplog.records) == 1
     assert path.read_text() == '{broken'
-    # 改正文而不改目录mtime；同名变代必须解除隔离，不能等目录重新扫描。
+    # 同名修复按规范写者先登记；恢复目录 mtime 后仍须当拍解除隔离，不能等目录重新扫描。
     directory_stamp = path.parent.stat().st_mtime_ns
     row = receipt_seed(paths, 'fixed')
     prepared = {**row.prepared_request, 'id': 'broken'}
-    path.write_text(receipt_json.dumps(receipt_replace(row, request_id='broken',
-        prepared_request=prepared, prepared_payload_digest=receipt_delivery._prepared_payload_digest(prepared)).to_dict()))
+    receipt_write(path, receipt_replace(row, request_id='broken',
+        prepared_request=prepared, prepared_payload_digest=receipt_delivery._prepared_payload_digest(prepared)).to_dict())
     receipt_os.utime(path.parent, ns=(directory_stamp, directory_stamp))
     recovered = receipt_delivery.reconcile_gateway_input_receipts(paths, object())
     assert recovered['errors'] == 0 and recovered['consumed'] == 2 and recovered['quarantined'] == 0

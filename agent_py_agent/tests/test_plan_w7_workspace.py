@@ -226,20 +226,28 @@ def test_later_delivery_admission_failure_preserves_confirmed_original_operation
     assert result.escalation_context['effect_basis'] == 'delivery_unverified'
 
 
-# LLM: effects=read_only 只管脚本进程自己；宿主受理投递途中出错时消息可能已发出，不能判成可自动重放的确定失败。
-#   宿主入口带错误码的明确拒绝发生在持久受理前，仍按原声明判确定失败。
-# 函数用途: 验证首条受理途中的异常判 unknown/delivery_unverified，首条明确拒绝仍是 declared_read_only 的 failed。
-@pytest.mark.parametrize('error', ['io', 'refused'])
+# LLM: read_only 在受理前即拒绝。用显式外写声明验证首条受理途中的 I/O 未知和带码拒绝。
+# 函数用途: 入口调用次数与效果裁决必须同时符合投递合同。
+@pytest.mark.parametrize('error', ['io', 'refused', 'read_only'])
 def test_first_delivery_admission_error_is_never_a_replay_safe_failure(tmp_path, error):
+    calls = []
+
     # LLM: 受理入口第一次调用就出错；refused 是宿主入口在持久受理前的带码拒绝。
     # 函数用途: 按参数抛出受理途中 I/O 错误或明确拒绝。
     def admit(**kwargs):
+        calls.append(kwargs['request_key'])
         if error == 'io':
             raise OSError('admission journal unavailable')
         raise ValueError('CHANNEL_ADAPTER_UNAVAILABLE: 当前运行没有可用的宿主投递目标')
 
     intents = [{'request_key': 'first', 'message': 'first', 'output_refs': ['report-1']}]
-    result = _delivery_runner(tmp_path, intents=intents, handler=admit, effects='read_only').run_script('sample')
+    effects = 'read_only' if error == 'read_only' else 'external'
+    result = _delivery_runner(tmp_path, intents=intents, handler=admit, effects=effects).run_script('sample')
     assert not result.ok and result.delivery_receipts == ()
-    expected = ('unknown', 'delivery_unverified') if error == 'io' else ('failed', 'declared_read_only')
-    assert (result.effect_outcome, result.escalation_context['effect_basis']) == expected
+    assert calls == ([] if error == 'read_only' else ['first'])
+    expected = {
+        'io': ('SCRIPT_RESULT_UNAVAILABLE', 'unknown', 'delivery_unverified'),
+        'refused': ('SCRIPT_CONFIGURATION_ERROR', 'failed', 'process_completed'),
+        'read_only': ('SCRIPT_DELIVERY_REQUEST_INVALID', 'failed', 'declared_read_only'),
+    }
+    assert (result.error_code, result.effect_outcome, result.escalation_context['effect_basis']) == expected[error]
