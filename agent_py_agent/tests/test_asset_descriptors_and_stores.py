@@ -787,7 +787,9 @@ def test_global_lock_conflicts_fail_closed(api, tmp_path, monkeypatch, kind, cha
     user = scoped_store(api, tmp_path / 'owners/local/main', kind)
     if change == 'born_during_read':
         lock.unlink()
-    original_read, original_flock = module._AssetStore._read, module._flock_shared_descriptor
+    # 27c5c403e: the full script read goes through _metadata_text (the list read still uses _read, which calls it),
+    # so the hook sits on _metadata_text to stay inside every locked read.
+    original_read, original_flock = module._AssetStore._metadata_text, module._flock_shared_descriptor
 
     # LLM: 仅替换测试共享锁的真实inode，保留数据及其它锁不变；复现不能依赖随机sleep。
     # 函数用途: 制造可确定观测到的全局锁身份变化。
@@ -811,7 +813,7 @@ def test_global_lock_conflicts_fail_closed(api, tmp_path, monkeypatch, kind, cha
         if change == 'replaced_after_lock':
             replace_lock()
 
-    monkeypatch.setattr(module._AssetStore, '_read', read_during_change)
+    monkeypatch.setattr(module._AssetStore, '_metadata_text', read_during_change)
     monkeypatch.setattr(module, '_flock_shared_descriptor', lock_after_change)
     with pytest.raises(BlockingIOError, match='全局.*锁'):
         getattr(user, f'get_{kind}')('shared')
@@ -828,7 +830,7 @@ def test_global_lock_change_is_checked_when_read_raises(api, tmp_path, monkeypat
     lock, journal = collection / '.assets.lock', collection / 'shared/asset-transaction.json'
     if change == 'born_during_read':
         lock.unlink()
-    original_read = module._AssetStore._read
+    original_read = module._AssetStore._metadata_text  # 27c5c403e: the full read no longer calls _read
 
     # LLM: 准确在全局元数据读取前模拟锁及undo出生，随后仍走原_read抛错，不伪造异常类型。
     # 函数用途: 触发需要后置锁复核区分的正在发布与残留事务。
@@ -841,7 +843,7 @@ def test_global_lock_change_is_checked_when_read_raises(api, tmp_path, monkeypat
             journal.write_text('pending')
         return original_read(store, asset_id)
 
-    monkeypatch.setattr(module._AssetStore, '_read', read_with_pending_transaction)
+    monkeypatch.setattr(module._AssetStore, '_metadata_text', read_with_pending_transaction)
     user = scoped_store(api, tmp_path / 'owners/local/main', kind)
     expected = ValueError if change == 'stable' else BlockingIOError
     with pytest.raises(expected, match='全局.*(?:锁|事务)'):

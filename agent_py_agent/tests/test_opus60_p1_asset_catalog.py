@@ -50,8 +50,8 @@ def _root_reads(monkeypatch):
 
 def test_commit_publishes_redacted_catalog_and_reader_takes_no_lock(tmp_path, monkeypatch):
     home = _home(tmp_path)
-    assert sorted(path.name for path in home.iterdir()) == [".asset-batch.lock", "data", "scripts"], \
-        "目录只在进程内发布，owner 根不多出任何派生文件或闸门文件"
+    assert sorted(path.name for path in home.iterdir()) == [".asset-batch.lock", "scripts"], \
+        "直接保存脚本不再发布历史版本，owner 根不应生成 data 或额外的闸门文件"
     overlay = wa.WorkspaceAssetOverlay(owner_home=home)
     expected = [{key: value for key, value in row.items() if key not in wa._CATALOG_HIDDEN_FIELDS}
                 for row in overlay.list_assets("script")]
@@ -201,7 +201,7 @@ def test_full_list_monitor_snapshot_retries_only_safe_atomic_replacement(tmp_pat
 
     home = _home(tmp_path)
     scheduler = home / "data" / "scheduler"
-    scheduler.mkdir(exist_ok=True)
+    scheduler.mkdir(parents=True, exist_ok=True)
     target = scheduler / "store.json"
     target.write_text('{"jobs": {}}')
     replacement = scheduler / "replacement.json"
@@ -429,7 +429,7 @@ def test_legacy_monitor_badges_never_lock_or_repair_asset_history(tmp_path, monk
 
     home = _home(tmp_path)
     bindings = home / "data" / "monitors"
-    bindings.mkdir()
+    bindings.mkdir(parents=True)
     (bindings / "watch.json").write_text(
         '{"id":"watch","name":"watch","metadata":{"base_target":{"kind":"script","asset_id":"collect"},'
         '"pinned_version":1}}', encoding="utf-8",
