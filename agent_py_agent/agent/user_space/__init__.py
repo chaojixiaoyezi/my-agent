@@ -54,6 +54,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "apply_owner_retention": ("home_retention", "apply_owner_retention"),
     "plan_owner_retention": ("home_retention", "plan_owner_retention"),
     "build_home_doctor_report": ("home_doctor", "build_home_doctor_report"),
+    "CoreStateIO": ("core_state", "CoreStateIO"),
     "OwnerMaintenanceResult": ("owner_maintenance", "OwnerMaintenanceResult"),
     "owner_maintenance_due": ("owner_maintenance", "owner_maintenance_due"),
     "run_owner_retention_if_due": ("owner_maintenance", "run_owner_retention_if_due"),

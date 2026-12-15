@@ -11,8 +11,10 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TypeVar
@@ -50,6 +52,18 @@ _T = TypeVar("_T")
 _LOCK = threading.Lock()
 _PENDING: dict[str, dict[tuple[int, str, str], int]] = {}
 _LAST_FLUSH: dict[str, float] = {}
+
+
+class _Batch(dict):
+    """同一批的重试必须沿用原身份，不能把此后新到的计数混入。"""
+
+    def __init__(self, counts):
+        super().__init__(counts)
+        self.identity = uuid.uuid4().hex
+        self.moved = False
+
+
+_UNCONFIRMED: dict[str, dict[str, _Batch]] = {}
 # 原因码 → 给不懂技术的用户看的大白话；键是宿主短标识。
 _LABELS = {
     CALLED: "已调用决策模型",
@@ -203,7 +217,7 @@ def _limit_labels() -> dict[str, str]:
 # 函数用途: 强制落盘本进程积攒的到达计数（写文件副作用）。
 def flush_decision_reach_counts(*, deadline: float | None = None) -> None:
     with _LOCK:
-        paths = list(_PENDING)
+        paths = list(dict.fromkeys((*_UNCONFIRMED, *_PENDING)))
     for path in paths:
         if deadline is not None and time.monotonic() >= deadline:
             _LOGGER.warning("停机预算用尽，剩余决策诊断计数未确认落盘")
@@ -276,19 +290,30 @@ def _point_row(counts: Mapping[str, int]) -> dict[str, object]:
 # LLM: 取走本进程该路径的未落盘计数再持锁合并；写失败把计数放回（同小时同键累加，体量有界），只记日志。
 # 函数用途: 把一个 owner 的待写计数合并进盘上文件（写文件副作用，首次写入时创建目录）。
 def _flush(path: str, *, deadline: float | None = None) -> None:
+    from ..user_space import CoreStateIO
+
     with _LOCK:
         pending = _PENDING.pop(path, {})
+        batches = list(_UNCONFIRMED.pop(path, {}).values())
         _LAST_FLUSH[path] = time.monotonic()
-    if not pending:
-        return
-    try:
-        if deadline is None:
-            _merge_file(Path(path), pending)
-        else:
-            _merge_file(Path(path), pending, deadline=deadline)
-    except (OSError, ValueError, TypeError):
-        _LOGGER.warning("决策点诊断计数写入失败：%d 个计数项已放回待写队列", len(pending))
-        _restore(path, pending)
+    if pending:
+        batches.append(_Batch(pending))
+    for index, batch in enumerate(batches):
+        try:
+            if deadline is None:
+                _merge_file(Path(path), batch)
+            else:
+                _merge_file(Path(path), batch, deadline=deadline)
+        except (OSError, ValueError, TypeError, CoreStateIO.Error, sqlite3.Error) as exc:
+            reason = exc.code if isinstance(exc, CoreStateIO.Error) else type(exc).__name__
+            _LOGGER.warning("决策点诊断计数写入未确认（%s）；保留原批次，下次刷新重试", reason)
+            for waiting in batches[index:]:
+                if waiting.moved:
+                    with _LOCK:
+                        _UNCONFIRMED.setdefault(path, {})[waiting.identity] = waiting
+                else:
+                    _restore(path, waiting)
+            break
 
 
 # 函数用途: 写盘失败时把取走的计数放回本进程待写队列。
@@ -302,8 +327,18 @@ def _restore(path: str, pending: dict[tuple[int, str, str], int]) -> None:
 # LLM: 读-加-写整段在同一把路径锁内完成，多进程同时合并也不丢计数；只保留最近 _RETAIN_SECONDS 的小时桶。
 # 函数用途: 把待写计数加进盘上的小时桶并原子写回（写文件副作用）。
 def _merge_file(path: Path, pending: dict[tuple[int, str, str], int], *, deadline=None) -> None:
+    from ..user_space import CoreStateIO
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    with locked_json_path(path, deadline_s=deadline):
+    with CoreStateIO.decision.writer(path, lock=locked_json_path, deadline=deadline) as current:
+        if current.moved:
+            batch = pending if isinstance(pending, _Batch) else _Batch(pending)
+            batch.moved = True
+            floor = time.time() - _RETAIN_SECONDS
+            current.update(lambda doc: _apply_batch(doc, batch, floor, deadline))
+            return
+        if isinstance(pending, _Batch) and pending.moved:
+            raise CoreStateIO.Conflict("DECISION_BATCH_LAYOUT_CHANGED")
         hours = _read_hours(path)
         for key, count in pending.items():
             _add(hours, key, count)
@@ -314,11 +349,51 @@ def _merge_file(path: Path, pending: dict[tuple[int, str, str], int], *, deadlin
         write_json_file_atomic_unlocked(path, {"schema": SCHEMA, "hours": kept})
 
 
+def _apply_batch(doc, batch, floor, deadline):
+    from ..user_space import CoreStateIO
+
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("诊断计数写入已超时")
+    hours = doc.get("hours")
+    seen = doc.get(CoreStateIO.batch_field, {})
+    if (doc.get("schema") != SCHEMA or not isinstance(hours, dict) or not isinstance(seen, dict)
+            or any(not k.isdecimal() or not isinstance(v, list) or not all(isinstance(i, str) for i in v)
+                   for k, v in seen.items())):
+        raise CoreStateIO.Conflict("DECISION_BATCH_FORMAT_CONFLICT")
+    stamp = str(max(key[0] for key in batch))
+    if batch.identity in seen.get(stamp, ()):
+        return doc
+    for (hour, point, reason), count in batch.items():
+        if hour < floor:
+            continue
+        points = hours.setdefault(str(hour), {})
+        reasons = points.setdefault(point, {}) if isinstance(points, dict) else None
+        if not isinstance(reasons, dict) or type(reasons.get(reason, 0)) is not int:
+            raise CoreStateIO.Conflict("DECISION_BUCKET_FORMAT_CONFLICT")
+        reasons[reason] = reasons.get(reason, 0) + count
+    if int(stamp) >= floor:
+        seen.setdefault(stamp, []).append(batch.identity)
+    doc["hours"] = {k: v for k, v in hours.items() if not k.isdecimal() or int(k) >= floor}
+    doc[CoreStateIO.batch_field] = {k: v for k, v in seen.items() if int(k) >= floor}
+    return doc
+
+
 # LLM: 形状不对的桶、点位或计数整条忽略（诊断数据，不为坏行报错）；文件缺失或损坏按空处理。
 # 函数用途: 读取盘上的小时桶计数，返回 {小时起点: {点位: {原因: 次数}}}。
 def _read_hours(path: Path) -> dict[int, dict[str, dict[str, int]]]:
-    report = read_json_object_report(path, context="decision_reach_counts.read")
-    raw = report.payload.get("hours") if report.load_error is None and report.payload.get("schema") == SCHEMA else None
+    from ..user_space import CoreStateIO
+
+    current = CoreStateIO.decision.route(path)
+    if current.routed():
+        payload = current.snapshot().payload(current.domain)
+        with _LOCK:
+            retries = tuple(_UNCONFIRMED.get(str(path), {}).values())
+        for batch in retries:
+            _apply_batch(payload, batch, time.time() - _RETAIN_SECONDS, None)
+    else:
+        report = read_json_object_report(path, context="decision_reach_counts.read")
+        payload = report.payload if report.load_error is None else {}
+    raw = payload.get("hours") if payload.get("schema") == SCHEMA else None
     hours: dict[int, dict[str, dict[str, int]]] = {}
     for hour, points in (raw.items() if isinstance(raw, dict) else ()):
         if str(hour).isdigit() and isinstance(points, dict):
