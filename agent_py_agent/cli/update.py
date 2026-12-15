@@ -15,7 +15,7 @@ from ..agent.common.installation_maintenance import (
 
 
 def add_update_subcommand(sub: argparse._SubParsersAction) -> None:
-    parser = sub.add_parser("update", help="自更新:拉取最新代码并刷新依赖")
+    parser = sub.add_parser("update", allow_abbrev=False, help="自更新:拉取最新代码并刷新依赖")
     parser.add_argument("--check", action="store_true", help="只检查有没有更新,不实际更新")
     parser.add_argument("--package", type=Path, help="离线更新包 .run；保留当前安装目录、配置和数据")
     parser.set_defaults(func=cmd_update)
@@ -28,12 +28,36 @@ def cmd_update(args, *, rehearsal=None) -> int:
 
         return rehearse_rollback(getattr(args, "package", None), rehearsal)
     if package := getattr(args, "package", None):
-        reason = installation_maintenance.apply_offline_update(package, storage_check=_check_package_storage)
+        check_only = bool(getattr(args, "check", False))
+        reported = False
+
+        def prepare(prefix):
+            nonlocal reported
+            from .storage_export import package_scope
+
+            try:
+                scope = package_scope(prefix)
+            except Exception:
+                return "storage_inventory_unknown"
+            reason = _check_package_storage(prefix, expected=scope)
+            if reason == "storage_export_required" and not check_only:
+                from .storage_export import rollback
+
+                reported = True
+                if rollback(args, prefix=prefix, expected=scope) != 0:
+                    return "storage_export_required"
+                reported = False
+                return _check_package_storage(prefix, expected=scope)
+            return reason
+
+        reason = installation_maintenance.apply_offline_update(package, storage_check=prepare, check_only=check_only)
+        if reported:
+            return 1
+        if check_only and reason == "ready":
+            print("离线包与代际预检通过，未停服或安装。")
+            return 0
         print({
-            "storage_export_required": (
-                "已有运行库使用第 3 代存储，无法确认此包兼容，未启动安装器。"
-                "回退必须由新版先反向导出数据（export-back）；此功能尚未提供，暂不能回退。"
-            ),
+            "storage_export_required": "storage_export_required：已有第三代运行库或待完成交接，须由新版完成 export-back，暂不能回退。",
             "storage_inventory_unknown": "无法核实所有运行库的代际，未启动安装器。请保留当前版本，待配置或数据可用后重试。",
             "invalid_package": "请指定存在的离线 .run 更新包。",
             "offline_install_not_found": "当前程序不是离线安装实例，请用 bash 新包.run --update 识别已有实例。",
@@ -49,35 +73,21 @@ def cmd_update(args, *, rehearsal=None) -> int:
     return _apply_update(source.repo)
 
 
-def _check_package_storage(prefix: Path) -> str:
-    # 只在已核验离线身份后加载。配置优先级与安装器 _resolve_adoption_roots 一致。
+def _check_package_storage(prefix: Path, *, expected=None) -> str:
     try:
-        from ..agent.common.configured_home import configured_home_root
         from ..agent.runtime_db.offline_generation_adoption import check_update_storage
-        from ..agent.settings import load_config
+        from ..agent.user_space.storage_control import pending
+        from .storage_export import package_scope
 
-        default = prefix / "data"
-        roots = [default]
-        path = default / "config" / "agent_config.yaml"
-        try:
-            path.lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            if path.resolve(strict=True) != path or not path.is_file():
-                return "storage_inventory_unknown"
-            config = load_config(path)
-            if config.config_parse_diagnostics:
-                return "storage_inventory_unknown"
-            configured = configured_home_root(config, env={"MY_AGENT_HOME": str(default)})
-            if configured:
-                root = Path(configured).expanduser()
-                if not root.is_absolute():
-                    return "storage_inventory_unknown"
-                if root != default:
-                    roots.append(root)
-        return check_update_storage(roots)
-    except (ImportError, OSError, ValueError, RuntimeError):
+        scope = package_scope(prefix)
+        if expected is not None and scope != expected:
+            return "storage_inventory_unknown"
+        roots = scope.roots
+        reason = check_update_storage(roots)
+        if reason == "ready" and any(pending(home) for home in roots):
+            reason = "storage_export_required"
+        return reason if package_scope(prefix) == scope else "storage_inventory_unknown"
+    except Exception:
         return "storage_inventory_unknown"
 
 

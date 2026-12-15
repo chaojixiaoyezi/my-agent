@@ -72,7 +72,7 @@ def detect_install_source() -> InstallSource:
 
 
 def apply_offline_update(
-    package: Path, *, storage_check: Callable[[Path], str] | None = None,
+    package: Path, *, storage_check: Callable[[Path], str] | None = None, check_only: bool = False,
 ) -> str:
     """校验安装身份和更新包，成功时将当前进程交给原离线安装器。"""
     package = package.expanduser().resolve()
@@ -87,9 +87,21 @@ def apply_offline_update(
     # 上层用本安装的真实数据根检查代际。无检查或无法证明兼容时不把控制权交给包。
     if storage_check is None:
         return "storage_inventory_unknown"
+    identity = package.stat()
     reason = storage_check(prefix)
     if reason != "ready":
         return reason if reason == "storage_export_required" else "storage_inventory_unknown"
+    if check_only:
+        return "ready"
+    # 导回可持续数分钟，不能把等待前核验的权限交给换过的包或路径。
+    try:
+        if _private_release_marker() != marker or package.resolve(strict=True) != package:
+            return "offline_marker_invalid"
+        current = package.stat()
+        if current != identity or current.st_ctime_ns != identity.st_ctime_ns:
+            return "invalid_package"
+    except OSError:
+        return "invalid_package"
     os.execvp("bash", ["bash", str(package), "--update", "--prefix", str(prefix)])
 
 

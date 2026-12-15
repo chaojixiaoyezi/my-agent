@@ -34,17 +34,17 @@ def add_basic_subcommands(sub: argparse._SubParsersAction) -> None:
 
 
 def add_storage_subcommand(sub: argparse._SubParsersAction) -> None:
-    storage = sub.add_parser("storage", help="只读查看新流分片与回导计划")
+    storage = sub.add_parser("storage", help="查看存储切换进度、分片或执行旧布局回导")
     commands = storage.add_subparsers(dest="storage_command", required=True)
     inspect = commands.add_parser("inspect", help="按用户或 UTC 日期查看已提交的分片范围")
     inspect.add_argument("--home", help="宿主目录，默认 MY_AGENT_HOME")
     inspect.add_argument("--owner", help="规范用户编号，如 local/main；默认列出整个宿主")
     inspect.add_argument("--date", type=date.fromisoformat, help="UTC 日期 YYYY-MM-DD")
     bind_json_cli_handler(inspect, ".storage_inspect", "cmd_storage_inspect")
-    export = commands.add_parser("export-back", help="预览旧布局回导步骤，未启用线上回导")
+    export = commands.add_parser("export-back", allow_abbrev=False, help="全户回导会立即停止网关；只预览请加 --dry-run")
     scope = export.add_mutually_exclusive_group()
     scope.add_argument("--owner", help="规范用户编号，如 local/main")
-    scope.add_argument("--all", action="store_true", help="计划覆盖全部用户（默认）")
+    scope.add_argument("--all", action="store_true", help="显式授权停机并回导全部用户，不切换版本")
     export.add_argument("--dry-run", action="store_true", help="只列步骤，不读取资料或停服")
     bind_json_cli_handler(export, ".storage_export", "cmd_storage_export_back")
 

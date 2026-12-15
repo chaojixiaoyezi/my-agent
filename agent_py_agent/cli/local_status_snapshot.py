@@ -495,6 +495,9 @@ def cmd_status(args) -> int:
             "停机未完成后台进程盘点，数量未知。已登记的进程不会随网关停止。",
         )
     payload["gateway"]["build_identity"] = identity
+    from ..agent.user_space.storage_control import status, status_line
+
+    payload["storage_activation"] = status(getattr(getattr(agent, "home_paths", None), "root", None))
     payload["coverage"] = coverage
     payload["suggestions"] = build_status_suggestions(payload)
     if args.json:
@@ -508,4 +511,5 @@ def cmd_status(args) -> int:
             unidentified_stale_attempts=unidentified, surviving_background_sessions=surviving,
             gateway_build_identity=identity, coverage=coverage,
         ))
+        print(status_line(payload["storage_activation"]))
     return 0

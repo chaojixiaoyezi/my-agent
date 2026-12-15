@@ -891,8 +891,8 @@ class Cursor:
     done: bool = False
 
 
-def advance_slice(owners_dir: Path, domain: Domain, *, cursor: Cursor, limit: int, ready: bool = False,
-                  discover_page: Callable | None = None):
+def advance_slice(owners_dir: Path, domain: Domain | None, *, cursor: Cursor, limit: int, ready: bool = False,
+                  discover_page: Callable | None = None, visit: Callable | None = None):
     """复用维护发现页；由维护方保存游标，完成后只由新的脏事件发起下一轮。"""
     if type(limit) is not int or not 1 <= limit <= _OWNER_STATE_MAX_ENTRIES:
         raise ValueError("OWNER_STATE_INVALID_SLICE")
@@ -918,7 +918,12 @@ def advance_slice(owners_dir: Path, domain: Domain, *, cursor: Cursor, limit: in
     results = []
     for root in roots:
         with sqlite_owner_lane(root):
-            results.append(activate(root, domain, ready=ready))
+            if visit is not None:
+                results.append(visit(root, ready=ready))
+            elif domain is not None:
+                results.append(activate(root, domain, ready=ready))
+            else:
+                raise ValueError("OWNER_STATE_ENTRY_REQUIRED")
     return following, tuple(results)
 
 

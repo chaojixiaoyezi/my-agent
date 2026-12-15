@@ -133,10 +133,15 @@ def inspect_storage(home: Path, *, owner: str | None = None, day: date | None = 
 
 
 def cmd_storage_inspect(args) -> int:
-    result = inspect_storage(resolve_my_agent_home(args.home), owner=args.owner, day=args.date)
+    from ..agent.user_space.storage_control import status, status_line
+
+    home = resolve_my_agent_home(args.home)
+    result = inspect_storage(home, owner=args.owner, day=args.date)
+    result["activation"] = status(home)
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:
+        print(status_line(result["activation"]))
         if result["status"] != "ok":
             print("snapshot_unavailable：目录库缺失、正在写入或无法安全读取，请稍后检查静置快照。")
         print("用户 流 周期 分片 已提交条数 已提交字节 最早UTC秒 最晚UTC秒 状态 保留原因")

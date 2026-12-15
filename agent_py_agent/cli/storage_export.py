@@ -1,10 +1,14 @@
-"""回导计划和受控演练。无默认发布控制器，不连接服务、不启动安装器。"""
+"""明确的全户回导、无副作用预览和隔离演练。"""
 from __future__ import annotations
 
 import json
+import os
+import stat
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from ..agent.user_space.owner_resolver import _owner_id, owner_identity_from_owner_id
@@ -15,10 +19,224 @@ if TYPE_CHECKING:
 _STEPS = ("fast_stop", "discover", "export", "restore", "handoff")
 
 
+_ERRORS = {
+    "disabled": "迁移域未启用，无法核实导回授权，未停服。请由保有原域注册的新版完成 export-back，暂不能回退。",
+    "install_unverified": "安装身份与当前运行版本未核实，未停服。请从当前安装的新版重试 export-back，暂不能回退。",
+    "fast_stop_failed": "网关快速停服未获确认，请核对服务状态并保持当前版本。",
+    "discover_failed": "未确认仅剩本导出进程，请保持停写，待其他运行时退出并补齐见证后重试。",
+    "export_failed": "用户清单、来源或旧布局复核未通过，请保持停写并以原授权续办。",
+    "restore_failed": "原代际尚未全部恢复，请保持停写并以原批次续办。",
+    "handoff_failed": "交接尚未确认，请保持停写并核对原批次，不要切换版本。",
+}
+
+
+def _emit(args, step, reason="ok"):
+    text = _ERRORS.get(reason, "已完成。")
+    payload = {"step": step, "reason": reason, "message": text}
+    print(json.dumps(payload, ensure_ascii=False) if getattr(args, "json", False)
+          else f"{step} {reason}：{text}", flush=True)
+
+
+def _stop(args, prefix):
+    import subprocess
+    import sys
+
+    from ..agent.common import process_spawn
+
+    command = [sys.executable, "-m", "agent_py_agent"]
+    if prefix is not None:
+        command = [str(prefix / "bin/my-agent")]
+    elif config := getattr(args, "config", None):
+        command += ["--config", str(config)]
+    stopped = process_spawn.spawn_run(command + ["gateway", "stop", "--timeout", "10"],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL, timeout=30)
+    return stopped.returncode == 0
+
+
+@dataclass(frozen=True)
+class OperatorScope:
+    roots: tuple[Path, ...]
+    evidence: tuple
+
+
+def _config_stamp(info):
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+        raise ValueError("storage_inventory_unknown")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _operator_child(fd, part, parent, verify, observe):
+    """只有同一可信父 FD 上两次缺席且目录版本稳定，才允许使用安装默认目录。"""
+    try:
+        return observe(part, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        verify()
+    try:
+        observe(part, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        current = os.fstat(fd)
+        verify()
+        if ((parent.st_dev, parent.st_ino, parent.st_mtime_ns, parent.st_ctime_ns)
+                == (current.st_dev, current.st_ino, current.st_mtime_ns, current.st_ctime_ns)):
+            return None
+    raise ValueError("storage_inventory_unknown")
+
+
+def _operator_home(base, parts, *, optional):
+    """仅从受信父目录确认缺席；有件则用同一 FD 的前后身份及正文，不再按路径重开。"""
+    from ..agent.common.nofollow_fs import read_bytes_snapshot_beneath
+    from ..agent.io.readonly_sqlite import _projection_directory
+    from ..agent.settings.config_io import parse_simple_yaml_text
+
+    if not base.is_absolute() or ".." in base.parts:
+        raise ValueError("storage_inventory_unknown")
+    parents = []
+    path = base
+    with ExitStack() as stack:
+        for part in parts:
+            path /= part
+            fd, verify = stack.enter_context(_projection_directory(
+                path, read_only=True, require_private_directory=False))
+            stack.callback(verify)
+            parent = os.fstat(fd)
+            parents.append((parent.st_dev, parent.st_ino))
+            info = _operator_child(fd, part, parent, verify, os.stat)
+            if info is None:
+                if not optional:
+                    raise ValueError("storage_inventory_unknown")
+                return "", (tuple(parents), None)
+            if part != parts[-1] and (not stat.S_ISDIR(info.st_mode)
+                                      or info.st_uid != os.geteuid() or info.st_mode & 0o022):
+                raise ValueError("storage_inventory_unknown")
+        stamp = _config_stamp(info)
+        snap = read_bytes_snapshot_beneath(base, parts, max_bytes=4 << 20, require_dir_fd=True)
+        if not snap or snap.parents != tuple(parents) or _config_stamp(snap.stat) != stamp:
+            raise ValueError("storage_inventory_unknown")
+        diagnostics = []
+        raw = parse_simple_yaml_text(snap.content.decode("utf-8-sig"), diagnostics=diagnostics)
+        value = raw.get("my_agent_home", "")
+        if diagnostics or not isinstance(value, str):
+            raise ValueError("storage_inventory_unknown")
+        return value, (tuple(parents), stamp)
+
+
+def package_scope(prefix: Path | None, config_path=None):
+    """离线安装保留默认根及显式自定义根；独立 CLI 沿用 --config 和宿主默认优先级。"""
+    from ..agent.common.configured_home import configured_home_root
+    from ..agent.common.home_paths import resolve_my_agent_home
+    from ..agent.io.readonly_sqlite import _projection_directory
+
+    if prefix is not None:
+        default = prefix / "data"
+        value, evidence = _operator_home(prefix, ("data", "config", "agent_config.yaml"), optional=True)
+        env = {"MY_AGENT_HOME": str(default)}
+    else:
+        # 独立运行的启动器可能另合并运行层；不能把未经本次授权的覆盖当作已核实的停服目标。
+        if not config_path or any(os.environ.get(key, "").strip()
+                                  for key in ("MY_AGENT_RUNTIME_CONFIG", "MY_AGENT_RUNTIME_CONFIG_LAYERS")):
+            raise ValueError("storage_inventory_unknown")
+        path = Path(config_path).expanduser().absolute()
+        value, evidence = _operator_home(path.parent, (path.name,), optional=False)
+        default, env = None, None
+    selected = configured_home_root(SimpleNamespace(my_agent_home=value), env=env)
+    root = Path(selected or "~/.my-agent").expanduser()
+    if not root.is_absolute() or ".." in root.parts or resolve_my_agent_home(selected, env=env) != root:
+        raise ValueError("storage_inventory_unknown")
+    if root == default:
+        return OperatorScope((root,), evidence)
+    with _projection_directory(root / "runtime.db", read_only=True, require_private_directory=False) as (fd, verify):
+        info = os.fstat(fd)
+        verify()
+    roots = (root,) if default is None else (default, root)
+    return OperatorScope(roots, (*evidence, (info.st_dev, info.st_ino)))
+
+
+def rollback(args, *, prefix=None, expected=None):
+    """仅由显式 --all 或已核验的主动离线更新调用，不切换 current，不自动启动旧程序。"""
+    import time
+
+    from ..agent.common import installation_maintenance
+    from ..agent.user_space import storage_activation as activation
+    from ..agent.user_space import storage_control as control
+    from ..agent.user_space import storage_export as export
+    from ..agent.user_space import storage_handoff as batch
+
+    if not control.ENABLED:
+        _emit(args, "fast_stop", "disabled")
+        return 1
+    step, reason = "fast_stop", "install_unverified"
+    try:
+        marker = installation_maintenance._private_release_marker()
+        if marker is not None:
+            if not marker[1] or (prefix is not None and marker[0] != prefix):
+                raise ValueError
+            prefix = marker[0]
+        if prefix is not None and marker != (prefix, True):
+            raise ValueError
+        config = getattr(args, "config", None)
+        scope = package_scope(prefix, config)
+        if expected is not None and scope != expected:
+            raise ValueError
+        roots = scope.roots
+
+        def confirm_scope():
+            if installation_maintenance._private_release_marker() != marker or package_scope(prefix, config) != scope:
+                raise RuntimeError
+
+        layout = activation.current_layout(prefix)
+        stamp = layout.stamp()
+        confirm_scope()
+
+        reason = "fast_stop_failed"
+        if _stop(args, prefix) is not True:
+            raise RuntimeError
+        _emit(args, step)
+        step, reason = "discover", "discover_failed"
+
+        def publish():
+            if activation.current_layout(prefix) != layout or layout.stamp() != stamp:
+                raise RuntimeError
+            scan = activation.discover(layout)
+            return export.ExportObservation(scan, True, time.monotonic_ns())
+
+        observation = publish()
+        if len(observation.result.targets) != 1 or observation.result.status != "ready":
+            raise RuntimeError
+        fence = export.ExportFence(observation.result.targets[0], publish)
+        fence.check()
+        _emit(args, step)
+        step, reason = "export", "export_failed"
+        confirm_scope()
+        saved, specs = batch.freeze(roots)
+
+        def restoring():
+            nonlocal step, reason
+            confirm_scope()
+            _emit(args, step)
+            step, reason = "restore", "restore_failed"
+
+        count = export.export_back(specs, sealed=True, fence=fence, before_restore=restoring)
+        if count != len(specs) or step != "restore":
+            raise RuntimeError
+        _emit(args, step)
+        step, reason = "handoff", "handoff_failed"
+        confirm_scope()
+        batch.handoff(roots, saved, fence)
+        _emit(args, step)
+        return 0
+    except Exception:
+        _emit(args, step, reason)
+        return 1
+
+
 def cmd_storage_export_back(args) -> int:
+    if not args.dry_run and args.owner is None and getattr(args, "all", False) is True:
+        return rollback(args)
     status, reason = "plan_only", "仅预览快速停服、核对进程、导回、恢复代际和交接顺序；未检查实际数据。"
     if not args.dry_run:
-        status, reason = "deployment_required", "真实域回导未启用，未写入或停服。需先由发布控制器证明可以安全回导。"
+        status, reason = "all_required", "单户或隐式范围未启用，未写入或停服。正式导回需明确选择 --all。"
     if args.owner is not None:
         try:
             identity = owner_identity_from_owner_id(args.owner)
