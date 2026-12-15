@@ -216,7 +216,7 @@ def _writer(base):
         path = home / A
         _expect(receive, "start")
         with json_io.locked_json_path(path, deadline_s=time.monotonic() + 30):
-            assert not state.domain_moved(home, MOVED)
+            assert not state.domain_moved_exact(home, MOVED)
             _say(send, "admitted")
             _expect(receive, "finish")
             json_io.write_private_json_file_atomic_unlocked(path, [["alpha", 2, "value2"]])
@@ -241,7 +241,7 @@ def _writer(base):
 
         with json_io.locked_json_path(path, deadline_s=time.monotonic() + 30, on_file_busy=busy, birth_commit=observe):
             assert waiting and len(opens) == 3
-            assert state.domain_moved(home, MOVED)
+            assert state.domain_moved_exact(home, MOVED)
             assert _rows(home) == [("alpha", 2, b"value2")]
             assert state.write_rows(home, MOVED, [state.Row("alpha", 3, b"value3")], expected_rev=2, ready=True) == 3
         _say(send, "committed")

@@ -11,14 +11,16 @@ import os
 import sqlite3
 import stat
 import time
+from collections.abc import Callable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from itertools import chain
 from pathlib import Path
 
 from ..common.json_io import locked_json_path
+from ..common.runtime_process_discovery import FenceResult, RuntimeProcess
 from ..io.readonly_sqlite import _projection_directory, _regular_file_stat
-from ..io.sqlite_scope import sqlite_owner_lane
+from ..io.sqlite_scope import current_connection_scope, sqlite_owner_lane
 from ..runtime_db.schema import runtime_db_path
 from ..runtime_db.storage_generation import (
     EXPORT_TOKEN_KEY,
@@ -26,7 +28,48 @@ from ..runtime_db.storage_generation import (
     storage_headers,
 )
 from . import owner_state as state
+from . import storage_rebind
 from .owner_state import Domain, OwnerStateError, Row, canonical_digest
+
+
+@dataclass(frozen=True)
+class ExportObservation:
+    """可信发布控制器的全范围 290 结果；受限 PID 范围不能用于回导。"""
+    result: FenceResult
+    full_inventory: bool
+    observed_ns: int
+
+
+@dataclass(frozen=True)
+class ExportFence:
+    """发布者须自停服起持续封住重启和写者；新鲜观测不能替代该合同。"""
+    exporter: RuntimeProcess
+    publish: Callable[[], ExportObservation]
+
+    def check(self):
+        before = time.monotonic_ns()
+        observation = self.publish()
+        _require(type(observation) is ExportObservation and observation.full_inventory is True
+                 and type(observation.observed_ns) is int
+                 and before <= observation.observed_ns <= time.monotonic_ns(), "FENCE_STALE")
+        result, expected = observation.result, self.exporter
+        _require(type(result) is FenceResult and result.status == "ready" and result.old == ()
+                 and result.unattributed == () and result.retry_at is None, "FENCE_UNCERTAIN")
+        _require(type(expected) is RuntimeProcess and type(expected.pid) is int and expected.pid == os.getpid()
+                 and type(expected.start_ns) is int and expected.start_ns > 0 and expected.kind == "target"
+                 and isinstance(expected.runtime_path, Path)
+                 and expected.runtime_path.parts == (expected.runtime_path.name,)
+                 and expected.runtime_path.name not in ("", "..") and expected.reason == "exec_path"
+                 and type(result.targets) is tuple and len(result.targets) == 1
+                 and type(result.targets[0]) is RuntimeProcess and type(result.targets[0].pid) is int
+                 and type(result.targets[0].start_ns) is int and result.targets[0] == expected, "FENCE_NOT_ALONE")
+        seen = {expected.pid}
+        _require(type(result.foreign_python) is tuple, "FENCE_UNCERTAIN")
+        for identity in result.foreign_python:
+            _require(type(identity) is tuple and len(identity) == 2
+                     and all(type(n) is int and n > 0 for n in identity)
+                     and identity[0] not in seen, "FENCE_UNCERTAIN")
+            seen.add(identity[0])
 
 
 @dataclass(frozen=True)
@@ -193,15 +236,15 @@ def _finish_retire(spec, pending):
         raise error
 
 
-def _header(owner, epoch, *, claim=None):
+def _header(owner, spec, *, claim=None):
     # 写端同一次借用核定见证和代际，避免先走一次只读准入再开写连接。
     with state._runtime(owner) as db:
-        ticket = state._ticket(db, owner)
-        _require(ticket and ticket.published and ticket.epoch == epoch, "WITNESS_CHANGED")
+        ticket = storage_rebind.export_ticket(db, owner, spec)
         prior, raised = storage_headers(db)
         marker = db.execute("SELECT value FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,)).fetchone()
         marker = tuple(marker) if marker is not None else None
         if claim is not None:
+            _require(ticket.epoch == spec.epoch, "WITNESS_CHANGED")
             _require(raised and prior == claim[0] and marker in (None, (claim[1],)), "HEADER_CHANGED")
             if marker is None:
                 db.execute("INSERT INTO metadata VALUES (?,?)", (EXPORT_TOKEN_KEY, claim[1]))
@@ -237,6 +280,7 @@ def _plans(owner, ticket, spec, prior, raised, marker, *, resume=True):
     inputs, pending = [], []
     with state._state(owner, ticket) as (db, _):
         phase = _waterline(db, ticket, spec.grants)
+        receipt = storage_rebind.check_receipt(db, ticket, spec, phase)
         _require(raised or phase == "exported", "PHASE")
         _require(phase != "imported" or marker is None, "HEADER_CHANGED")
         for grant in spec.grants:
@@ -262,7 +306,8 @@ def _plans(owner, ticket, spec, prior, raised, marker, *, resume=True):
         plans.append(plan)
     vector = [(p.grant.domain.name, p.grant.domain.layout_version, p.grant.rev, p.digest,
                [(f.name, f.sqlite, f.lock_id, f.sha) for f in p.files]) for p in plans]
-    token = hashlib.sha256(json.dumps((ticket.epoch, prior, vector), sort_keys=True).encode()).hexdigest()
+    token = hashlib.sha256(json.dumps((spec.epoch, prior, vector), sort_keys=True).encode()).hexdigest()
+    _require(ticket.epoch == spec.epoch or receipt == token, "BINDING_CHANGED")
     return phase, plans, token
 
 
@@ -426,7 +471,7 @@ def _install(owner, ticket, plan, item, token, candidate):
     with _existing_sidecar(path, item) as (fd, verify):
         def recheck():
             owner.check()
-            owner.state_file(ticket.epoch)
+            owner.state_file(ticket)
             verify()
             _require(_lock_id(path, optional=True) == item.lock_id, "SIDECAR_CHANGED")
 
@@ -484,9 +529,9 @@ def _publish(owner, ticket, spec, plans, snapshots):
             state._bump(db, grant.domain, grant.rev + 1, "exported")
 
 
-def _process(spec, *, restore):
-    with sqlite_owner_lane(spec.root), state._owner(spec.root) as owner:
-        ticket, prior, raised, marker = _header(owner, spec.epoch)
+def _prepare(owner, spec, *, restore):
+    with sqlite_owner_lane(spec.root):
+        ticket, prior, raised, marker = _header(owner, spec)
         phase, plans, token = _plans(owner, ticket, spec, prior, raised, marker)
         _require((raised or phase == "exported") and (not restore or phase == "exported"), "PHASE")
         if phase == "exported":
@@ -495,7 +540,7 @@ def _process(spec, *, restore):
             _require(marker in (None, (token,)), "HEADER_CHANGED")
         candidates = _intent(owner, ticket, spec, plans, token, phase)
         if phase != "exported":
-            _header(owner, ticket.epoch, claim=(prior, token))
+            _header(owner, spec, claim=(prior, token))
             for plan in plans:
                 for item in plan.files:
                     key = (plan.grant.domain.name, item.name)
@@ -506,18 +551,37 @@ def _process(spec, *, restore):
                          for plan, snaps in zip(plans, snapshots)), "MANIFEST_CHANGED")
         else:
             _publish(owner, ticket, spec, plans, snapshots)
+        return ticket, prior, raised, token
+
+
+def _process(spec, fence, *, restore):
+    with state._owner(spec.root) as owner:
+        ticket, prior, raised, token = _prepare(owner, spec, restore=restore)
+        if not restore and raised:
+            storage_rebind.rotate(owner, ticket, spec, prior, token, fence)
         if restore and raised:
+            _require(ticket.epoch != spec.epoch, "BINDING_REQUIRED")
+            fence.check()
             owner.check()
             _require(restore_storage_generation(runtime_db_path(spec.root), export_token=token,
                                                 expected_prior=prior), "RESTORE_FAILED")
             owner.check()
 
 
-def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False) -> int:
+def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence: ExportFence | None = None) -> int:
     """仅适用已封口的小域；旧件须持原锁，已退 JSON 只在缺席时重建；分两遍串行，重试须使用同一冻结清单。"""
     _require(sealed is True and isinstance(owners, tuple) and owners, "NOT_SEALED")
     _require(len({spec.epoch for spec in owners}) == len(owners), "DUPLICATE_OWNER")
-    for restore in (False, True):
-        for spec in owners:
-            _process(spec, restore=restore)
+    _require(type(fence) is ExportFence and callable(fence.publish), "FENCE_REQUIRED")
+    _require(current_connection_scope() is None, "ACTIVE_LEASE")
+    fence.check()
+    # 导出器本身也可能预读过，不能在失败重入时命中尚未换件的旧正例。
+    state._MOVED.clear()
+    try:
+        for restore in (False, True):
+            for spec in owners:
+                fence.check()
+                _process(spec, fence, restore=restore)
+    finally:
+        state._MOVED.clear()
     return len(owners)

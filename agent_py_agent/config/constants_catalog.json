@@ -15180,6 +15180,14 @@
       "description": "核验一个目录时每层nofollow打开按这么多次lstat计入额度；打开比单项lstat贵一个数量级。"
     },
     {
+      "name": "_MOVED_CACHE_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/user_space/owner_state.py",
+      "value": 4096,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "进程内已迁域提示的文件身份上限，满后整表丢弃。"
+    },
+    {
       "name": "_OWNER_STATE_BUSY_TIMEOUT_MS",
       "file": "agent_py_agent/agent/user_space/owner_state.py",
       "value": 3000,

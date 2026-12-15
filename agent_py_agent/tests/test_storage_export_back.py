@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.runtime_process_discovery import FenceResult, RuntimeProcess
 from agent_py_agent.agent.io.sqlite_scope import ensure_private_sqlite_birth
 from agent_py_agent.agent.runtime_db import schema
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
@@ -28,6 +30,16 @@ from agent_py_agent.cli.update import cmd_update
 OWNERS = ("local/main", "providers/feishu/users/synthetic")
 HEADERS = ("schema_generation", schema.TOOL_RESULT_BLOB_GENERATION_OWNER_KEY, schema.TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY)
 UPDATED = (state.Row("open", 2, b"active"), state.Row("state", 3, b"changed"), state.Row("tiny", 4, b"saved"))
+
+
+def _toy_fence():
+    # 仅限这个临时清单：出生标识为合成值，不盘点机器。
+    me = RuntimeProcess(os.getpid(), 123, Path("runtime-toy"), "target", "exec_path")
+
+    def observe():
+        return export.ExportObservation(FenceResult("ready", targets=(me,)), True, time.monotonic_ns())
+
+    return export.ExportFence(me, observe)
 
 
 def _json(rows):
@@ -118,7 +130,13 @@ def _prepare(base, owner=OWNERS[0], generation="1", names=("toy",)):
 def _check(spec, before):
     restored = _metadata(spec.root)
     assert {k: restored[k] for k in HEADERS if k in restored} == {k: before[k] for k in HEADERS if k in before}
-    assert restored == {**before, "owner_state_epoch": spec.epoch}
+    path = spec.root / "owner_state.sqlite3"
+    info = path.lstat()
+    epoch = f"{spec.epoch.rsplit(':', 2)[0]}:{info.st_dev}:{info.st_ino}"
+    assert epoch != spec.epoch and restored == {**before, "owner_state_epoch": epoch}
+    assert _query(path, "SELECT epoch FROM owner_header") == [(epoch,)]
+    assert _query(path, "SELECT DISTINCT epoch FROM meta") == [(epoch,)]
+    assert _query(path, "SELECT original,current FROM export_binding") == [(spec.epoch, epoch)]
     for grant in spec.grants:
         root = spec.root / grant.domain.name
         assert (root / "state.json").read_bytes() == b'[["state",3,"changed"]]\n'
@@ -137,12 +155,12 @@ def test_exact_bytes_generation_and_second_upgrade(tmp_path, owner, generation):
     root = spec.root
     grant, = spec.grants
     initial = {p: p.stat().st_ino for p in (root / "toy").iterdir()}
-    assert export.export_back((spec,), sealed=True) == 1
+    assert export.export_back((spec,), sealed=True, fence=_toy_fence()) == 1
     _check(spec, before)
     final = {p: p.stat().st_ino for p in (root / "toy").iterdir()}
     assert final.keys() - initial.keys() == {root / "toy/active.json"}
     assert all((final[p] == i) == p.name.endswith(".lock") for p, i in initial.items())
-    assert export.export_back((spec,), sealed=True) == 1
+    assert export.export_back((spec,), sealed=True, fence=_toy_fence()) == 1
     assert all(p.stat().st_ino == i for p, i in final.items())
     with pytest.raises(state.OwnerStateError, match="REUPGRADE_REQUIRED"):
         state.activate(root, grant.domain, ready=True)
@@ -155,7 +173,7 @@ def test_old_writer_restarts_revision_and_missing_key_needs_evidence(tmp_path):
     spec, _ = _prepare(tmp_path)
     grant, = spec.grants
     root = spec.root
-    export.export_back((spec,), sealed=True)
+    export.export_back((spec,), sealed=True, fence=_toy_fence())
     path = root / "toy/state.json"
     path.write_bytes(b"[]\n")
     assert raise_storage_generation(root / "runtime.db")
@@ -165,7 +183,7 @@ def test_old_writer_restarts_revision_and_missing_key_needs_evidence(tmp_path):
     path.write_bytes(b'[["state",1,"old-version-write"]]\n')
     fresh = state.activate(root, grant.domain, ready=True)
     assert _rows(root, grant.domain)[1] == state.Row("state", 1, b"old-version-write")
-    assert export.export_back((replace(spec, grants=(_grant(grant.domain, fresh.rev),)),), sealed=True) == 1
+    assert export.export_back((replace(spec, epoch=_metadata(root)["owner_state_epoch"], grants=(_grant(grant.domain, fresh.rev),)),), sealed=True, fence=_toy_fence()) == 1
     assert path.read_bytes() == b'[["state",1,"old-version-write"]]\n'
 
 
@@ -197,7 +215,7 @@ def test_unverified_plan_keeps_originals(tmp_path, case):
     files = {p: p.read_bytes() for folder in ("a", "b") for p in (root / folder).iterdir()}
     gs = (replace(grant, domain=domain),) if case == "missing_domain" else (replace(grant, domain=domain), other)
     with pytest.raises(state.OwnerStateError, match="EXPORT_"):
-        export.export_back((replace(spec, grants=gs),), sealed=case != "unsealed")
+        export.export_back((replace(spec, grants=gs),), sealed=case != "unsealed", fence=_toy_fence())
     assert all(p.read_bytes() == data for p, data in files.items())
     assert _metadata(root)["schema_generation"] == "3"
     assert _query(root / "owner_state.sqlite3", "SELECT DISTINCT state FROM meta") == [("imported",)]
@@ -215,7 +233,7 @@ def _simulate(specs, record, events):
 
     package = Path("inert.run")
     controls = Rehearsal(package, lambda: event("stop"), lambda: event("discover"),
-                         lambda: specs, accept, lambda: event("restart"))
+                         lambda: specs, accept, lambda: event("restart"), export_fence=_toy_fence())
     return cmd_update(SimpleNamespace(package=package), rehearsal=controls)
 
 
@@ -294,10 +312,10 @@ def test_verified_before_restore_and_partial_restoration_resumable(tmp_path, mon
     with monkeypatch.context() as patch:
         patch.setattr(export, "restore_storage_generation", pause)
         with pytest.raises(InterruptedError):
-            export.export_back((one, two), sealed=True)
+            export.export_back((one, two), sealed=True, fence=_toy_fence())
     _check(one, first)
     assert _metadata(two.root)["schema_generation"] == "3"
-    assert export.export_back((one, two), sealed=True) == 2
+    assert export.export_back((one, two), sealed=True, fence=_toy_fence()) == 2
     _check(one, first)
     _check(two, second)
 
@@ -315,8 +333,8 @@ def test_independent_disk_verification_prevents_restore(tmp_path):
 
     bad = replace(grant, domain=replace(grant.domain, verifier=verifier))
     with pytest.raises(state.OwnerStateError, match="DIGEST_MISMATCH"):
-        export.export_back((replace(spec, grants=(bad,)),), sealed=True)
+        export.export_back((replace(spec, grants=(bad,)),), sealed=True, fence=_toy_fence())
     assert _metadata(spec.root)["schema_generation"] == "3"
     assert _query(spec.root / "owner_state.sqlite3", "SELECT DISTINCT state FROM meta") == [("exporting",)]
-    assert export.export_back((spec,), sealed=True) == 1
+    assert export.export_back((spec,), sealed=True, fence=_toy_fence()) == 1
     _check(spec, before)

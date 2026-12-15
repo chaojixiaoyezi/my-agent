@@ -17,7 +17,7 @@ from agent_py_agent.agent.runtime_db.storage_generation import raise_storage_gen
 from agent_py_agent.agent.user_space import owner_state as state
 from agent_py_agent.agent.user_space import storage_export as export
 from agent_py_agent.tests.test_owner_state_retire import KINDS, A, _phase, _proof, _rows
-from agent_py_agent.tests.test_storage_export_back import _metadata, _query
+from agent_py_agent.tests.test_storage_export_back import _metadata, _query, _toy_fence
 
 DATA = {"alpha": [1, "one"]}
 
@@ -89,7 +89,7 @@ def _prepare(base, kind, phase, monkeypatch):
 
 
 def _export(spec):
-    assert export.export_back((spec,), sealed=True) == 1
+    assert export.export_back((spec,), sealed=True, fence=_toy_fence()) == 1
     assert _phase(spec.root) == "exported"
     assert "schema_generation" not in _metadata(spec.root)
 
@@ -123,7 +123,7 @@ def test_retire_cannot_finish(tmp_path, monkeypatch, reason):
         else:
             attempt = replace(spec, grants=(replace(spec.grants[0], retire_proofs=()),))
         with pytest.raises(state.OwnerStateError, match="EXPORT_RETIRE_IN_PROGRESS"):
-            export.export_back((attempt,), sealed=True)
+            export.export_back((attempt,), sealed=True, fence=_toy_fence())
     assert _phase(spec.root) == "verified" and _metadata(spec.root)["schema_generation"] == "3"
     _export(spec)
 
@@ -135,7 +135,7 @@ def test_durable_boundaries(tmp_path, point, monkeypatch):
         with monkeypatch.context() as patch:
             patch.setattr(export, point, _stop)
             with pytest.raises(_Stopped):
-                export.export_back((spec,), sealed=True)
+                export.export_back((spec,), sealed=True, fence=_toy_fence())
         target = spec.root / A
         [(name, candidate)] = _query(spec.root / "owner_state.sqlite3", "SELECT temp_name,candidate FROM export_targets")
         assert name and "/" not in name and name.startswith(".export-")
@@ -174,11 +174,11 @@ def test_later_revision_needs_new_seal(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(export, "_install", _stop)
         with pytest.raises(_Stopped):
-            export.export_back((spec,), sealed=True)
+            export.export_back((spec,), sealed=True, fence=_toy_fence())
     assert _rows(spec.root) == [("alpha", 2, b"two")]
     json_io.write_private_json_file_atomic(target, {"alpha": [3, "three"]})
     with pytest.raises(state.OwnerStateError, match="EXPORT_TARGET_REAPPEARED"):
-        export.export_back((spec,), sealed=True)
+        export.export_back((spec,), sealed=True, fence=_toy_fence())
     assert _rows(spec.root) == [("alpha", 2, b"two")]
     assert _metadata(spec.root)["schema_generation"] == "3"
     assert json_io.read_json_object(target) == {"alpha": [3, "three"]}

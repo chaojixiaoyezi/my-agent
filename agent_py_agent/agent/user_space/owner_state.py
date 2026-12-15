@@ -64,6 +64,9 @@ _OWNER_STATE_MAX_ENTRIES = 512
 _OWNER_STATE_MAX_BYTES = 8 * 1024 * 1024
 # 小域一次导入或按版写入的行数上限，超过时整批保留待处理。
 _OWNER_STATE_MAX_ROWS = 8192
+# 进程内已迁域提示的文件身份上限，满后整表丢弃。
+_MOVED_CACHE_MAX_ENTRIES = 4096
+_MOVED: dict[tuple, tuple[str, frozenset[tuple[str, int]]]] = {}
 
 
 class OwnerStateError(RuntimeError):
@@ -770,18 +773,68 @@ def advance_slice(owners_dir: Path, domain: Domain, *, cursor: Cursor, limit: in
     return following, tuple(results)
 
 
+def _moved_key(root, directory, runtime, main):
+    return (os.getpid(), root, _identity(directory), _identity(runtime), _identity(main), main.st_ctime_ns)
+
+
+def _observe_moved(root):
+    # 这里只提供读路由提示，不授权写入。身份不明时原精确路径决定具体拒绝原因。
+    try:
+        main = _regular_file_stat(root / _FILE, require_owner=True)
+        if not main or not main.st_size or stat.S_IMODE(main.st_mode) != 0o600:
+            return None
+        directory = root.lstat()
+        if (not stat.S_ISDIR(directory.st_mode) or directory.st_mode & 0o077
+                or directory.st_uid != os.geteuid()):
+            return None
+        runtime = _regular_file_stat(runtime_db_path(root), require_owner=True)
+        if runtime and runtime.st_size and not runtime.st_mode & 0o077:
+            return _moved_key(root, directory, runtime, main)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _remember_moved(key, epoch, item):
+    # 并发更新至多丢一个热项；不可变值不在读者手里变化，也不拼接不同 epoch。
+    old = _MOVED.get(key)
+    domains = old[1] if old and old[0] == epoch else frozenset()
+    if len(_MOVED) >= _MOVED_CACHE_MAX_ENTRIES:
+        _MOVED.clear()
+    _MOVED[key] = epoch, domains | {item}
+    if len(_MOVED) > _MOVED_CACHE_MAX_ENTRIES:
+        _MOVED.clear()
+
+
 def domain_moved(owner_root: Path, domain: Domain) -> bool:
-    """仅明确的未迁域返回 False。已切而待处理的域不得回写旧文件。"""
-    # 主库缺失不能区分未迁和有见证的丢库；inode 也不证明库内见证与布局未变。
+    """只缓存已确认的正向读路由；写者取得原旁锁后必须用 domain_moved_exact。"""
+    root = owner_root if isinstance(owner_root, Path) else Path(owner_root)
+    key = _observe_moved(root) if os.name == "posix" and root.is_absolute() and ".." not in root.parts else None
+    item = domain.name, domain.layout_version
+    hit = _MOVED.get(key)
+    if hit and item in hit[1]:
+        return True
+    epoch = _moved_epoch(root, domain)
+    # 必须等两个读租约都正常返回，再核对同一文件、同户身份及检查点版本。
+    if epoch and key is not None and key == _observe_moved(root):
+        _remember_moved(key, epoch, item)
+    return epoch is not None
+
+
+def domain_moved_exact(owner_root: Path, domain: Domain) -> bool:
+    """写者持既有旁锁重读，既不使用也不填充读路由缓存。"""
+    return _moved_epoch(owner_root, domain) is not None
+
+
+def _moved_epoch(owner_root, domain):
     with _owner(owner_root) as owner:
         if not owner.runtime_id:
             if owner.state_file() is not None:
                 raise OwnerStateError("OWNER_STATE_WITNESS_DB_MISSING")
-            return False
-        # 不走准备/修复路径；短只读租约同时覆盖冷 WAL 和仍在写入的 WAL。
+            return None
         ticket = _read_ticket(owner)
         if ticket is None:
-            return False
+            return None
         if not ticket.published:
             raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
         with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True) as db:
@@ -792,10 +845,22 @@ def domain_moved(owner_root: Path, domain: Domain) -> bool:
             if not row or row[0] != ticket.epoch:
                 raise OwnerStateError(_MISSING)
             if row[1] is None:
-                return False
-            if row[1:3] != (domain.layout_version, ticket.epoch) or row[3] not in ("imported", "delta_pending") or row[4] < 1:
+                return None
+            if row[1:3] != (domain.layout_version, ticket.epoch) or row[4] < 1:
                 raise OwnerStateError("OWNER_STATE_LAYOUT_OR_EPOCH_MISMATCH")
-            return True
+            if row[3] in ("imported", "delta_pending"):
+                return ticket.epoch
+            if row[3] != "exported":
+                raise OwnerStateError("OWNER_STATE_LAYOUT_OR_EPOCH_MISMATCH")
+        # exported 早于换库和全户复核。令牌未消费时绝不把它读成旧件写许可。
+        repo = RuntimeRepository(runtime_db_path(owner_root), read_only=True, existing_only=True)
+        with repo._runtime_connection() as db:
+            owner.check()
+            if (_ticket(db, owner) != ticket or storage_headers(db)[1]
+                    or db.execute("SELECT 1 FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,)).fetchone()):
+                raise OwnerStateError("OWNER_STATE_EXPORT_PENDING")
+            owner.check()
+        return None
 
 
 @dataclass(frozen=True)

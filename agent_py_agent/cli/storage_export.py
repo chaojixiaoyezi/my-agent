@@ -5,8 +5,12 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from ..agent.user_space.owner_resolver import _owner_id, owner_identity_from_owner_id
+
+if TYPE_CHECKING:
+    from ..agent.user_space.storage_export import ExportFence
 
 _STEPS = ("fast_stop", "discover", "export", "restore", "handoff")
 
@@ -37,6 +41,7 @@ class Rehearsal:
     inventory: Callable[[], tuple]
     record_handoff: Callable[[], bool]
     restart_current: Callable[[], bool]
+    export_fence: ExportFence | None = None
 
 
 def rehearse_rollback(package, controls: Rehearsal) -> int:
@@ -54,7 +59,7 @@ def rehearse_rollback(package, controls: Rehearsal) -> int:
             raise RuntimeError
         reason = "导回清单、旧格式或代际核验未通过"
         grants = controls.inventory()
-        export_back(grants, sealed=True)
+        export_back(grants, sealed=True, fence=controls.export_fence)
         reason = "交接前进程核验未通过"
         if controls.target_only() is not True:
             raise RuntimeError
