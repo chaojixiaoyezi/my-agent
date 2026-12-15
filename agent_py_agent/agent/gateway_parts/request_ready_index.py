@@ -1573,6 +1573,7 @@ class PendingReadyRecheck:
 
         combined = (*page.candidates, *candidates)
         pins = ()
+        retry_pins = False
         if include_pins and combined:
             conversations = {key for _, payload in combined if (key := request_conversation_key(payload))}
             pending_conversations = conversations if not covered else set()
@@ -1605,7 +1606,10 @@ class PendingReadyRecheck:
                              if request_conversation_key(payload) not in pending_conversations)
             retry.update(path.name for path, payload in candidates
                          if request_conversation_key(payload) in pending_conversations)
-            if require_clean and pending_conversations:
+            # 目录读完只证明原件已枚举。已发表行不在补核的 candidates 里，前驱未核实也须保留下拍重查，
+            # 不能让派发门把过滤后的空页当成空闲，等到下次索引审计。
+            retry_pins = bool(pending_conversations)
+            if require_clean and retry_pins:
                 covered = False
         if covered and proof != 2:
             self._complete_stamp = eof_stamp
@@ -1616,7 +1620,7 @@ class PendingReadyRecheck:
             self._complete_requires_clean = False
         if retry or unpublished:
             enqueue_coalesced_ready_names(inbox, tuple(dict.fromkeys((*retry, *unpublished))), wake=True)
-        return ReadySelection(combined, not covered or bool(retry),
+        return ReadySelection(combined, not covered or bool(retry) or retry_pins,
                               next_due if math.isfinite(next_due) else None, pins=pins)
 
 
