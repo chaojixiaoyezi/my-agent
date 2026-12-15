@@ -78,7 +78,11 @@ def test_inventory_link_keeps_real_derived_and_fast_lane_gates_open(tmp_path, qu
             break
     assert store.get_record(record.id) is None
     assert marker["derived_records_pruned"]["executed"]
-    assert marker["workflow_maintenance"].get("reason") != "retention_not_safe"
+    # 工作流回执已经退役；确认当前维护轮实际发布了保留放行裁决。
+    storage = marker["storage_maintenance"]
+    assert storage["maintenance_epoch"] == marker["maintenance_epoch"]
+    assert storage["retention_deletion_safe"] is True
+    assert storage.get("deferred_reason") != "retention_not_safe"
     assert sentinel.read_text() == "project" and link.is_symlink()
 
 
@@ -192,16 +196,38 @@ def test_inventory_scope_uses_lexical_ancestors_without_scanning_roots(tmp_path,
     home, candidates, _service = runtime(tmp_path)
     policy, error = scan._load_policy(home.owner_retention_json)
     assert error is None
-    roots = tuple(home.owner_workspace_dir / f"project-{index}/conversations" for index in range(1000))
-    context = scan._RetentionScanContext(home, candidates, policy, roots, NOW)
+    projects = home.owner_workspace_dir / "runtime/workspaces"
+    roots = tuple(projects / f"project-{index}/conversations" for index in range(1000))
+    workspace = roots[-1].parent
+    threads = roots[-1] / "threads"
+    old_file(workspace / "unrelated.json")
+    old_file(threads / "pin.json")
+    old_file(home.owner_home_dir / "stray-link")
+    context = scan._RetentionScanContext(home, candidates, policy, roots, NOW,
+        scan_budget=RetentionScanBudget(1, 8388608, float("inf")))
 
     class DirectRoots(set):
         def __iter__(self):
             raise AssertionError("inventory lookup scanned all pin roots")
 
     with closing(scan._PinProjection(context)) as snapshot, monkeypatch.context() as patch:
+        # 发现工作区后，混合库存按祖先索引收窄；真实线程目录下的成员仍全部按合同读取。
+        snapshot.inventory.add(workspace)
         snapshot.pin_roots = DirectRoots(snapshot.pin_roots)
+        snapshot.pin_ancestors = DirectRoots(snapshot.pin_ancestors)
         patch.setattr(Path, "resolve", lambda *args, **kwargs: pytest.fail("inventory followed a path"))
-        assert not snapshot._pin_related(home.owner_home_dir / "stray-link")
-        assert snapshot._pin_related(roots[-1] / "threads/pin.json")
-        assert snapshot._pin_related(roots[-1])
+
+        def members(path):
+            rows = list(snapshot._directory_members(path, snapshot._stamp(path)))
+            if path == workspace:
+                # 每页一项，过滤掉的无关成员也必须交还该页的执行预算。
+                assert sum(name is None for name, _ in rows) >= 2
+            selected = [path / name for name, _ in rows if name is not None]
+            assert len(selected) == len(set(selected))
+            return set(selected)
+
+        owner_members = members(home.owner_home_dir)
+        assert home.owner_home_dir / "stray-link" not in owner_members
+        assert home.owner_retention_json in owner_members
+        assert members(workspace) == {roots[-1]}
+        assert members(threads) == {threads / "pin.json"}
