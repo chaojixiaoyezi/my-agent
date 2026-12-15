@@ -660,7 +660,7 @@ def _patch(db, domain, batch, removed=()):
     return changed
 
 
-def _verify_and_merge(db, domain, snap):
+def _verify_and_merge(db, domain, snap) -> bool:
     # 先逐源核对事务内回读与事务外已验摘要的有序元组。主表可有更高修订，
     # 不能拿合并后的行数或某个旧源的摘要冒充逐源证明。
     table = f"{domain.name}_incoming"
@@ -672,8 +672,7 @@ def _verify_and_merge(db, domain, snap):
         raise OwnerStateError("OWNER_STATE_DIGEST_MISMATCH")
     db.execute(f"DROP TABLE temp.{table}")
     if domain.unversioned_delta is None:
-        _merge(db, domain, actual, delta=True)
-        return
+        return _merge(db, domain, actual, delta=True)
     previous = db.execute("SELECT row_count,digest,phase FROM domain_sources WHERE domain=? AND source=?",
                           (domain.name, domain.sources[0].pattern)).fetchone()
     current = _read_all(db, domain)
@@ -689,7 +688,7 @@ def _verify_and_merge(db, domain, snap):
         desired = _checked_rows(domain.unversioned_delta(current, actual, previous[-1]))
     after = {r.key: r for r in desired}
     before = {r.key: r for r in current}
-    _patch(db, domain, [r for r in desired if before.get(r.key) != r], before.keys() - after.keys())
+    changed = _patch(db, domain, [r for r in desired if before.get(r.key) != r], before.keys() - after.keys())
     if _read_all(db, domain) != desired:
         raise OwnerStateError("OWNER_STATE_ROW_MISMATCH")
     # 无版输入有可能是增量而非合并结果，退源时必须验证整个已接收后像。
@@ -698,6 +697,7 @@ def _verify_and_merge(db, domain, snap):
     db.execute("""INSERT INTO unversioned_receipts VALUES(?,?,?) ON CONFLICT(domain) DO UPDATE SET
                   source_sha=excluded.source_sha,merged_digest=excluded.merged_digest""",
                (domain.name, snap.stamp[-1], canonical_digest(desired)[1]))
+    return changed
 
 
 def _reimport(db, domain, snaps, previous):
@@ -718,13 +718,23 @@ def _reimport(db, domain, snaps, previous):
     db.execute("DELETE FROM export_targets WHERE domain=?", (domain.name,))
 
 
+def _fixed_json_sources(domain):
+    return all(not s.sqlite and re.fullmatch(r"(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\.json", s.pattern)
+               for s in domain.sources)
+
+
 def _apply(db, domain, ticket, current, snaps):
     previous = {r[0]: r[1:] for r in db.execute(
         "SELECT source,dev,ino,size,mtime_ns,sha256,row_count,digest,phase FROM domain_sources WHERE domain=?",
         (domain.name,))}
-    # 退源断点不能被再次导入误判成旧件缺失；必须持同一授权完成原退源。
-    if any(record[-1] in ("retiring", "verified") for record in previous.values()):
-        return current
+    pending = {name for name, record in previous.items() if record[-1] in ("retiring", "verified")}
+    if pending:
+        # 只接收域原先声明的发布入口，不能将暂名或通配枚举结果当成新源。
+        if not _fixed_json_sources(domain) or any(s.writer_lock != "json_io" for s in domain.sources):
+            return Result("source_unverified", current.rev, retained=current.retained)
+        # 无行修订的单源增量可能是累计数；退源结束前无法区分绝对量与差量。
+        if domain.unversioned_delta is not None:
+            return current
     if current.state == "exported":
         _reimport(db, domain, snaps, previous)
     if not current.rev:
@@ -734,6 +744,12 @@ def _apply(db, domain, ticket, current, snaps):
     changed = current.state != "imported"
     for name, snap in snaps.items():
         signature = (*snap.stamp, len(snap.rows), snap.digest, "retained")
+        if name in pending:
+            # 原名另经正常快照、域解析和摘要核验。只按修订更新行，不改旧清单、
+            # 授权或阶段。重放同一原名时没有行变化就不推进 CAS 版本。
+            if previous[name][:-1] != signature[:-1]:
+                changed |= _verify_and_merge(db, domain, snap)
+            continue
         if previous.get(name) == signature:
             continue
         if name in previous and previous[name][-1] in ("absent", "retired"):
@@ -745,13 +761,13 @@ def _apply(db, domain, ticket, current, snaps):
                    (domain.name, name, *signature))
         changed = True
     # 缺文件不是业务删除。保留上次版本，等待有修订号的变更；绝不补种。
-    for name in previous.keys() - snaps.keys():
+    for name in previous.keys() - snaps.keys() - pending:
         if previous[name][-1] not in ("absent", "retired"):
             db.execute("UPDATE domain_sources SET phase='absent' WHERE domain=? AND source=?", (domain.name, name))
             changed = True
     if changed:
         _bump(db, domain, current.rev, "imported")
-    return Result("imported", current.rev + int(changed), changed, len(snaps))
+    return Result("imported", current.rev + int(changed), changed, len(snaps) + len(pending - snaps.keys()))
 
 
 def _confirm(owner, domain, ticket, result, snaps):
@@ -1294,8 +1310,7 @@ def retire_source(root: Path, domain: Domain, *, proof: RetireProof | None = Non
         return RetireResult("RETIRE_LOCKLESS_WRITER")
     if any(s.writer_lock != "json_io" for s in domain.sources):
         return RetireResult("RETIRE_WRITER_UNPROVEN")
-    if (json_io.fcntl is None or any(s.sqlite or not re.fullmatch(r"(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\.json",
-                                                                 s.pattern) for s in domain.sources)):
+    if json_io.fcntl is None or not _fixed_json_sources(domain):
         return RetireResult("RETIRE_UNSUPPORTED_SOURCE")
     if (not proof or proof.root != root or proof.domain != domain.name or proof.layout_version != domain.layout_version
             or not proof.parents or len(proof.parents) != len(proof.source.split("/"))
