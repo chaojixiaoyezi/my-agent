@@ -1,4 +1,4 @@
-# LLM: 只替换 urllib 最后 open 返回；真实 F6 冻结/媒体/辅助调用与 F2 物理队列、原 ledger/checkpoint 全链执行。
+# LLM: 只替换模型 HTTP 两条路径的末跳返回；真实 F6 冻结/媒体/辅助调用与 F2 物理队列、原 ledger/checkpoint 全链执行。
 # 模块用途: 证明排队开启时摘要仍保留同一原生图片前缀，等待不虚增 HTTP 尝试或创建第二个 checkpoint。
 import io
 import json
@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 from agent_py_agent.agent.agent_core.model.call_runtime import model_call_ledger, model_call_summary
-from agent_py_agent.agent.backends import gateway_helpers, request_scope
+from agent_py_agent.agent.backends import request_scope
 from agent_py_agent.agent.conversation import compact, compact_request_budget
 from agent_py_agent.agent.conversation.compact_checkpoint import committed_compact_checkpoint_chain
 from agent_py_agent.agent.conversation.compact_provider_surface import (
@@ -28,10 +28,10 @@ from agent_py_agent.tests.test_f7_request_surface_contract import PNG, _image_by
 from agent_py_agent.tests.test_provider_queue import wait_until
 
 
-def test_enabled_queue_keeps_f6_native_prefix_and_counts_only_actual_summary_send(tmp_path, monkeypatch):
+def test_enabled_queue_keeps_f6_native_prefix_and_counts_only_actual_summary_send(tmp_path, monkeypatch, fake_model_http):
     agent = SimpleAgent(AgentConfig(model_backend='anthropic_compatible', model_name='synthetic-model',
         api_base='https://provider.invalid/v1', api_key='synthetic-no-network', stream_enabled=False,
-        enable_tools=False, model_http_max_idle_connections=0, provider_max_concurrent_requests=1, model_context_window_tokens=200_000,
+        enable_tools=False, provider_max_concurrent_requests=1, model_context_window_tokens=200_000,
         model_input_modalities=['text', 'image'], my_agent_home=str(tmp_path / 'home'), prompt_files=[]), tmp_path)
     assert agent.home_paths.root.resolve() == (tmp_path / 'home').resolve()
     image_path = tmp_path / 'history.png'
@@ -65,8 +65,8 @@ def test_enabled_queue_keeps_f6_native_prefix_and_counts_only_actual_summary_sen
                 'output_tokens': 10}}).encode())
 
     monkeypatch.setattr(compact_request_budget, 'generate_auxiliary_model_response', observe)
-    monkeypatch.setattr(gateway_helpers.urllib.request, 'build_opener',
-        lambda *args: SimpleNamespace(open=open_request))
+    fake_model_http.assert_missing(agent.backend.api_base)
+    fake_model_http.respond(open_request)
     resource = SimpleNamespace(api_base=agent.backend.api_base, provider_max_concurrent_requests=1)
     held = request_scope.acquire_provider_request(resource)
     try:
@@ -84,6 +84,7 @@ def test_enabled_queue_keeps_f6_native_prefix_and_counts_only_actual_summary_sen
     finally:
         held.release()
     assert request_scope.provider_endpoint_counts(resource) == (0, 0)
+    assert fake_model_http.capacities == [64]
     assert result.compacted and result.thread.compact_generation == 1
     assert len(sent) == len(frozen) == 1 and list(_image_bytes(sent[0])) == [PNG]
     assert tuple(frozen[0]) == expected_prefix

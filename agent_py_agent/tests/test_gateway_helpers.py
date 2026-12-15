@@ -36,7 +36,7 @@ def _request(api_key: str = "test-key", payload: dict | None = None) -> GatewayR
     )
 
 
-def test_gateway_transport_splits_short_connect_and_long_read_timeouts():
+def test_gateway_transport_splits_short_connect_and_long_read_timeouts(fake_model_http):
     from agent_py_agent.agent.backends import gateway_helpers
 
     request = GatewayRequest(
@@ -49,10 +49,11 @@ def test_gateway_transport_splits_short_connect_and_long_read_timeouts():
         connect_timeout=10,
     )
     opener = MagicMock()
-    with patch("urllib.request.build_opener", return_value=opener) as build_opener:
-        gateway_helpers._gateway_urlopen(gateway_helpers._urllib_request(request), request)
+    fake_model_http.assert_missing(request.url)
+    fake_model_http.respond(opener.open)
+    gateway_helpers._gateway_urlopen(gateway_helpers._urllib_request(request), request)
 
-    proxy_handler, http_handler, https_handler = build_opener.call_args.args
+    proxy_handler, http_handler, https_handler = fake_model_http.handlers
     assert isinstance(proxy_handler, urllib.request.ProxyHandler)
     assert http_handler.transport_options.connect_timeout == 10
     assert https_handler.transport_options.connect_timeout == 10
@@ -62,7 +63,7 @@ def test_gateway_transport_splits_short_connect_and_long_read_timeouts():
     assert opener.open.call_args.kwargs["timeout"] == 600
 
 
-def test_gateway_transport_keeps_external_provider_proxy_configuration():
+def test_gateway_transport_keeps_external_provider_proxy_configuration(fake_model_http):
     from agent_py_agent.agent.backends import gateway_helpers
 
     request = GatewayRequest(
@@ -74,19 +75,10 @@ def test_gateway_transport_keeps_external_provider_proxy_configuration():
         timeout=30,
     )
     opener = MagicMock()
-    with (
-        patch(
-            "urllib.request.getproxies",
-            return_value={"https": "http://127.0.0.1:7890"},
-        ),
-        patch("urllib.request.build_opener", return_value=opener) as build_opener,
-    ):
-        gateway_helpers._gateway_urlopen(
-            gateway_helpers._urllib_request(request),
-            request,
-        )
+    fake_model_http.respond(opener.open, proxies={"https": "http://127.0.0.1:7890"})
+    gateway_helpers._gateway_urlopen(gateway_helpers._urllib_request(request), request)
 
-    proxy_handler = build_opener.call_args.args[0]
+    proxy_handler = fake_model_http.handlers[0]
     assert proxy_handler.proxies == {"https": "http://127.0.0.1:7890"}
 
 
@@ -94,7 +86,7 @@ def test_gateway_transport_keeps_external_provider_proxy_configuration():
     "host",
     ["127.0.0.1", "127.99.4.3", "[::1]", "[::ffff:127.0.0.1]", "localhost", "model.localhost"],
 )
-def test_gateway_transport_bypasses_proxy_for_all_explicit_loopback_hosts(host):
+def test_gateway_transport_bypasses_proxy_for_all_explicit_loopback_hosts(host, fake_model_http):
     from agent_py_agent.agent.backends import gateway_helpers
 
     request = GatewayRequest(
@@ -106,19 +98,10 @@ def test_gateway_transport_bypasses_proxy_for_all_explicit_loopback_hosts(host):
         timeout=30,
     )
     opener = MagicMock()
-    with (
-        patch(
-            "urllib.request.getproxies",
-            return_value={"http": "http://127.0.0.1:7890"},
-        ),
-        patch("urllib.request.build_opener", return_value=opener) as build_opener,
-    ):
-        gateway_helpers._gateway_urlopen(
-            gateway_helpers._urllib_request(request),
-            request,
-        )
+    fake_model_http.respond(opener.open, proxies={"http": "http://127.0.0.1:7890"})
+    gateway_helpers._gateway_urlopen(gateway_helpers._urllib_request(request), request)
 
-    proxy_handler = build_opener.call_args.args[0]
+    proxy_handler = fake_model_http.handlers[0]
     assert proxy_handler.proxies == {}
 
 
@@ -974,7 +957,7 @@ def test_user_interrupt_aborts_response_header_wait_before_http_response_exists(
 @pytest.mark.parametrize("operation", ["post_json", "get_json", "post_stream"])
 @pytest.mark.parametrize("error_type", [http.client.ResponseNotReady, AttributeError])
 @pytest.mark.parametrize("cancelled", [True, False])
-def test_header_open_error_uses_current_interrupt_without_retry(operation, error_type, cancelled):
+def test_header_open_error_uses_current_interrupt_without_retry(operation, error_type, cancelled, fake_model_http):
     from agent_py_agent.agent.backends import gateway_helpers
     from agent_py_agent.agent.concurrency.interrupt import interrupt_by_name, register_interruptible
 
@@ -990,10 +973,10 @@ def test_header_open_error_uses_current_interrupt_without_retry(operation, error
 
     opener.open.side_effect = open_with_error
     expected = InterruptedError if cancelled else error_type
+    fake_model_http.respond(opener.open)
     with register_interruptible("header-error-boundary"):
-        with patch("urllib.request.build_opener", return_value=opener):
-            with pytest.raises(expected) as caught:
-                getattr(gateway_helpers, operation)(_request())
+        with pytest.raises(expected) as caught:
+            getattr(gateway_helpers, operation)(_request())
     assert (caught.value.__cause__ if cancelled else caught.value) is error
     opener.open.assert_called_once()
 

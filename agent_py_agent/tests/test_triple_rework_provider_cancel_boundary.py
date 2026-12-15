@@ -185,7 +185,7 @@ def test_open_guard_cancel_records_proof_and_late_cancel_is_ignored():
         gateway._close_failed_provider_open(None, ConnectionResetError(), cancelled=True)
 
 
-def test_stop_during_open_phase_is_a_user_stop_not_a_transport_failure(monkeypatch):
+def test_stop_during_open_phase_is_a_user_stop_not_a_transport_failure(monkeypatch, fake_model_http):
     callbacks = _capture_stop_callbacks(monkeypatch)
 
     class _Opener:
@@ -194,10 +194,11 @@ def test_stop_during_open_phase_is_a_user_stop_not_a_transport_failure(monkeypat
             callbacks[-1]()
             raise ConnectionResetError("reset by stop")
 
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: _Opener())
     request = gateway.GatewayRequest("http://127.0.0.1:9", "local-test", "/sample", {"stream": True}, {},
                                      timeout=4, first_event_timeout=2, max_retries=0)
     req = urllib.request.Request(request.url, data=json.dumps({}).encode(), method="POST")
+    fake_model_http.assert_missing(request.url)
+    fake_model_http.respond(_Opener().open)
     with pytest.raises(InterruptedError):
         gateway._gateway_urlopen_unlimited(req, request)
 
@@ -205,7 +206,7 @@ def test_stop_during_open_phase_is_a_user_stop_not_a_transport_failure(monkeypat
         def open(self, _req, timeout=None):
             raise ConnectionResetError("reset by peer")
 
-    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: _PlainFailure())
+    fake_model_http.respond(_PlainFailure().open)
     with pytest.raises(ConnectionResetError):
         gateway._gateway_urlopen_unlimited(req, request)
 

@@ -167,7 +167,7 @@ def test_depth_scan_allows_64_levels_and_ignores_quoted_brackets(monkeypatch):
 
 
 @pytest.mark.parametrize("http_error", [False, True])
-def test_response_arriving_after_open_deadline_is_closed(http_error, monkeypatch):
+def test_response_arriving_after_open_deadline_is_closed(http_error, monkeypatch, fake_model_http):
     clock = [100.0]
     monkeypatch.setattr(gateway.time, "monotonic", lambda: clock[0])
     body = BytesIO(b'{}')
@@ -178,11 +178,11 @@ def test_response_arriving_after_open_deadline_is_closed(http_error, monkeypatch
             raise urllib.error.HTTPError("http://provider.invalid", 503, "error", {}, body)
         return body
 
-    opener = Mock()
-    opener.open.side_effect = open_after_expiration
-    monkeypatch.setattr(gateway.urllib.request, "build_opener", lambda *_: opener)
+    request = _request(deadline=101.0)
+    fake_model_http.assert_missing(request.url)
+    fake_model_http.respond(open_after_expiration)
     with pytest.raises(ProviderTimeoutError):
-        gateway.post_json(_request(deadline=101.0))
+        gateway.post_json(request)
     assert body.closed
 
 

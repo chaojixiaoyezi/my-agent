@@ -4,9 +4,7 @@ import http.client
 import socket
 import threading
 import urllib.error
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 
 import pytest
 
@@ -29,7 +27,7 @@ from agent_py_agent.agent.concurrency.interrupt import set_interrupt
     ],
 )
 def test_stopped_live_http_error_closes_without_more_peer_bytes(
-    monkeypatch, operation, code, limit, strict, close_delimited,
+    monkeypatch, fake_model_http, operation, code, limit, strict, close_delimited,
 ):
     request = gateway.GatewayRequest(
         "http://127.0.0.1:1", "local-fixture", "/sample", {}, {}, timeout=240,
@@ -71,7 +69,7 @@ def test_stopped_live_http_error_closes_without_more_peer_bytes(
             release(lease)
 
         monkeypatch.setattr(request_scope.ProviderLease, "release", release_slot)
-        monkeypatch.setattr(urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_error))
+        fake_model_http.respond(open_error)
 
         def run():
             tid.append(threading.get_ident())
@@ -127,12 +125,13 @@ def test_metadata_only_probes_the_second_endpoint_after_an_ordinary_failure(monk
 
 
 @pytest.mark.parametrize("stop", [False, True])
-def test_stop_precedes_error_body_size_limit_when_buffered_bytes_arrive(monkeypatch, stop):
+def test_stop_precedes_error_body_size_limit_when_buffered_bytes_arrive(monkeypatch, stop, fake_model_http):
     request = gateway.GatewayRequest(
         "http://127.0.0.1:1", "local-fixture", "/sample", {}, {}, timeout=4, max_response_bytes=2,
     )
     backoff = provider_backoff.ProviderBackoff(jitter=lambda: 0.5)
     monkeypatch.setattr(provider_backoff, "SHARED_PROVIDER_BACKOFF", backoff)
+    fake_model_http.assert_missing(request.url)
     body_read = threading.Event()
     return_body = threading.Event()
     client, peer = socket.socketpair()
@@ -163,7 +162,7 @@ def test_stop_precedes_error_body_size_limit_when_buffered_bytes_arrive(monkeypa
                 set_interrupt(False)
 
         monkeypatch.setattr(response, "read1", read_body)
-        monkeypatch.setattr(urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_error))
+        fake_model_http.respond(open_error)
         with ThreadPoolExecutor(max_workers=1) as pool:
             job = pool.submit(run)
             try:
