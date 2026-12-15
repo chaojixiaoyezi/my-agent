@@ -251,15 +251,13 @@ def _shallow_probe_args(nonce: str) -> dict:
     return {"nonce": nonce, "detail": {"nested_nonce": nonce, "nested_list": [], "nested_map": {}}}
 
 
-def _capability_probe_key(backend: object, *, shape: str | None = None) -> tuple[object, ...]:
+def _capability_probe_key(backend: object) -> tuple[object, ...]:
     profile = getattr(backend, "_probe_profile", None)
-    if shape is None:
-        shape = getattr(current_probe_accounting(), "tool_schema", "") if profile is not None else ""
-    # 探针合同与本轮冻结工具的结构共同决定证据；模型开关、权限与实际选模仍走各自原校验。
+    # 内存与重启证明共用合成探针合同。业务工具不参与探测；展示和授权仍按每轮快照判定。
     contract = (getattr(backend, "name", ""), getattr(backend, "native_schema_dialect", ""),
                 getattr(backend, "session_header", ""), getattr(backend, "anthropic_version", ""),
                 hashlib.sha256(hot_json.dumps([_capability_probe_tool(), _capability_probe_tool(shallow=True),
-                                               _shallow_probe_args("")]).encode()).hexdigest(), shape)
+                                               _shallow_probe_args("")]).encode()).hexdigest())
     return (
         type(backend).__qualname__,
         _safe_tool_endpoint(backend),
@@ -1253,9 +1251,8 @@ class HttpBackend(BaseBackend):
             self._native_schema_evidence = (key, generation, validity, proof)
 
     def native_schema_evidence_is_current(self, capability: ProviderToolCapability) -> bool:
-        # 展示发生在探针 scope 退出后；重核相同冻结形态的线路、代次和实例对象身份。
-        memo_key = getattr(self, "_provider_tool_capability_memo_key", None)
-        key = _capability_probe_key(self, shape=memo_key[-2][-1] if memo_key else "")
+        # 展示发生在探针 scope 退出后；重核线路、代次和实例对象身份。
+        key = _capability_probe_key(self)
         generation = _probe_revocation_generation(key[-1])
         with _capability_probe_lock:
             proof = self._deployment_schema_proof_locked(key, generation)

@@ -34,7 +34,6 @@ class ProbeAccountingScope:
     reasoning_effort: str = ""
     # 仅供同一调用的能力判定；不写入账本或传输层。
     owner_home: object | None = None
-    tool_schema: str = ""
     verify_schema: bool = False
 
 
