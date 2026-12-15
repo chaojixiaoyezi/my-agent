@@ -7,6 +7,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,7 +19,11 @@ from agent_py_agent.agent.conversation import compact_index_lifecycle, message_s
 from agent_py_agent.agent.conversation.models import ConversationCompactCommit
 from agent_py_agent.agent.gateway_parts import recovery
 from agent_py_agent.agent.gateway_parts import recovery_pending_index as pending
-from agent_py_agent.agent.gateway_parts.io import gateway_cleanup_deadline, write_gateway_request
+from agent_py_agent.agent.gateway_parts.io import (
+    gateway_cleanup_deadline,
+    write_gateway_request,
+    write_json_file_atomic,
+)
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
@@ -96,13 +101,20 @@ def test_recovery_pending_index_no_change_refresh_skips_write_transactions_at_sc
     assert len(seen_audited) == 2400, "进程内审计游标仍应跨页轮转覆盖全部已知条目"
     assert elapsed < 3.0
 
-    # 新增文件与改写旧文件仍须在有界页扫描推进后被发现并重新入待核队列。
+    # 同进程新增走真实写前登记，不能等待全量重扫；离线补入的另一份文件须在定时兜底中发现。
+    registered = directory / "gwreq-scale-registered.json"
+    write_json_file_atomic(registered, {"id": registered.stem})
+    assert any(key == registered.stem for key, _v in index.page("receipt"))
+
     added = directory / "gwreq-scale-new.json"
     added.write_text('{"id":"gwreq-scale-new"}', encoding="utf-8")
-    for _ in range(25):
-        index.refresh("receipt", directory)
-        if any(key == "gwreq-scale-new" for key, _v in index.page("receipt")):
-            break
+    due = time.time() + pending._RECOVERY_FULL_AUDIT_SECONDS + 1
+    with monkeypatch.context() as clock:
+        clock.setattr(pending, "time", SimpleNamespace(**{**vars(time), "time": lambda: due}))
+        for _ in range(25):
+            index.refresh("receipt", directory)
+            if any(key == "gwreq-scale-new" for key, _v in index.page("receipt")):
+                break
     assert any(key == "gwreq-scale-new" for key, _v in index.page("receipt"))
 
     # 删除已索引文件后，待核审计到达该页时可触发状态变更唤醒或移除。

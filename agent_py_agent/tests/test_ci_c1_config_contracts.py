@@ -41,7 +41,7 @@ def test_invalid_idle_owner_backoff_reports_warning(raw):
     ("HOST_NOT_READY", "state", False, RecoveryAction.REPORT_BLOCKER),
     ("SCHEDULER_ASSET_RECOVERY_REQUIRED", "state", False, RecoveryAction.MANUAL_REVIEW),
     ("SCRIPT_REVISION_DRIFT", "state", False, RecoveryAction.REQUEST_USER_INPUT),
-    ("WORKFLOW_OUTPUT_CONTRACT_VIOLATION", "contract", False, RecoveryAction.CHANGE_STRATEGY),
+    ("WORKFLOW_CONCURRENCY_UNSUPPORTED", "contract", False, RecoveryAction.CHANGE_STRATEGY),
     ("WORKSPACE_CONTROL_INVALID", "contract", False, RecoveryAction.CHANGE_STRATEGY),
     ("WORKSPACE_DIR_INVALID", "contract", False, RecoveryAction.CHANGE_STRATEGY),
     ("WORKSPACE_REVISION_CONFLICT", "state", False, RecoveryAction.CHANGE_STRATEGY),

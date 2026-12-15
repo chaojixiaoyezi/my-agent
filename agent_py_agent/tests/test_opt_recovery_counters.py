@@ -319,6 +319,7 @@ def test_recovery_config_reaches_real_prepare_and_public_reports(tmp_path, caplo
     from types import SimpleNamespace
 
     from agent_py_agent.agent import core
+    from agent_py_agent.agent.scheduler.repository import SchedulerRepository
     from agent_py_agent.agent.subagents.services.hierarchy.recovery import (
         HierarchyRecoveryRequest,
     )
@@ -334,6 +335,10 @@ def test_recovery_config_reaches_real_prepare_and_public_reports(tmp_path, caplo
         config=SimpleNamespace(subagent_role_template_dirs=[], subagent_debug_trace_level=0,
                                subagent_takeover_chain_max_depth=0, execution_mode="local_unmanaged"),
         local_store=None, collaboration_store=None, conversation_store=None, memory_candidates=None,
+        scheduler_repository=SchedulerRepository(
+            tmp_path / "scheduler", owner_provider="local", owner_kind="main",
+            owner_id="local/main", initialize_storage=False,
+        ),
         owner_policy=SimpleNamespace(to_dict=lambda: {}), capability_router=SimpleNamespace(),
         ensure_mcp_catalog_ready=lambda _router: None,
     )

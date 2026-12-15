@@ -50,9 +50,10 @@ def test_search_text_numeric_and_bool_params_precise():
     assert p["literal"]["default"] is False
     assert p["ignore_case"]["type"] == "boolean"
     assert p["include_ignored"]["type"] == "boolean"
-    assert "只在当前本地工作区" in spec.description
-    assert "不联网" in spec.description
-    assert "不做语义搜索" in spec.description
+    assert "在本地工作区搜正则" in spec.description
+    assert "原文用 literal=true" in spec.description
+    assert any("互联网" in hint and "语义答案" in hint and "本工具只搜本地文件" in hint
+               for hint in spec.hints.avoid_when)
     assert "ripgrep 正则语义" in p["query"]["description"]
 
 

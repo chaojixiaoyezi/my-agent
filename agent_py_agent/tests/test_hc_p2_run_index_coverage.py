@@ -88,15 +88,17 @@ def test_known_ids_uses_one_sql_transaction_during_concurrent_commit(tmp_path, m
         assert db.execute("SELECT count(*) FROM runs WHERE active=1").fetchone() == (1,)
         return original(db, candidate_ids)
 
-    monkeypatch.setattr(SubagentRunIndex, "_known_ids", staticmethod(barrier))
-    thread = Thread(target=lambda: answers.append(reader.known_ids(["initial", "new"])))
-    thread.start()
-    try:
-        assert reached.wait(8)
-        writer.upsert(task("new"))
-    finally:
-        committed.set()
-        thread.join(8)
+    # 只在首个读事务中固定旧快照；下方复查必须开启提交后的新读事务。
+    with monkeypatch.context() as pinned:
+        pinned.setattr(SubagentRunIndex, "_known_ids", staticmethod(barrier))
+        thread = Thread(target=lambda: answers.append(reader.known_ids(["initial", "new"])))
+        thread.start()
+        try:
+            assert reached.wait(8)
+            writer.upsert(task("new"))
+        finally:
+            committed.set()
+            thread.join(8)
     assert not thread.is_alive()
     assert answers == [{"initial"}]
     assert reader.active_counts()[0] == 2

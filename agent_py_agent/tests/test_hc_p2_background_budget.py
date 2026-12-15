@@ -17,8 +17,11 @@ def test_planner_keeps_unvisited_owner_ahead_of_continuously_added_owners(monkey
     assert planned == ["base"]
     for i in range(4):
         key = f"new-{i}"
-        # 重建当前集合且始终在前面加入一个新 owner，原有未访问者须继续优先。
-        supervisor._owner_schedulers = {key: supervisor._base_scheduler, **supervisor._owner_schedulers}
+        # 通过生产增量表登记，保留“新 owner 排在最前面”的对照，不重置老成员的登记代次。
+        schedulers = supervisor._owner_schedulers
+        schedulers[key] = supervisor._base_scheduler
+        schedulers.data = {key: schedulers[key], **schedulers.data}
+        assert next(iter(schedulers)) == key
         supervisor._inflight.clear()
         supervisor._submit_ready_thread_ticks()
         assert supervisor._thread_submit_counts[0] == 1

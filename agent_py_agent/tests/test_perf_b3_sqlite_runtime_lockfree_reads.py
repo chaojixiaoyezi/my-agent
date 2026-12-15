@@ -5,7 +5,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
@@ -25,6 +25,16 @@ from agent_py_agent.agent.runtime_db import recovery_guard
 
 def _retire_parked(path: Path) -> None:
     recovery_guard.retire_parked_runtime_connections(path)
+
+
+def _prepare_cold_wal(path: Path) -> None:
+    # 读/写连接独立停放，若最后关闭的是只读连接，不能保证 WAL 已回写。
+    # 只在测量前让可写连接最后正常关闭；不删侧车、不改读路径或关锁。
+    with closing(sqlite3.connect(path)) as writer:
+        writer.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
+        _retire_parked(path)
+    assert not Path(f"{path}-wal").exists()
+    assert not Path(f"{path}-shm").exists()
 
 
 def _trace_sqlite(monkeypatch, target_name: str):
@@ -232,7 +242,7 @@ def test_guidance_pending_index_rows_and_queries_are_lockfree_and_no_commit(tmp_
     assert errors == []
 
     if wal_mode == "cold":
-        _retire_parked(index.path)
+        _prepare_cold_wal(index.path)
         assert not Path(f"{index.path}-wal").exists()
         assert not Path(f"{index.path}-shm").exists()
 
@@ -559,13 +569,13 @@ def test_cold_wal_batch_lookup_rejects_split_snapshot_and_retries(tmp_path, monk
     store = ConversationStore(tmp_path / "conversations")
     index = store.guidance.ledger.pending_index() if kind == "guidance" else store.observations._index
     write = index.mark_delivered if kind == "guidance" else index.ack
-    read = index.delivered_many if kind == "guidance" else (lambda keys: index.handled(keys, include_legacy=False))
+    read = index.delivered_many if kind == "guidance" else index.handled
 
     filler = [f"k-{i:04d}" for i in range(600)]
     write(filler, 10.0)
     if kind == "guidance":
         read([filler[0]])
-    _retire_parked(index.path)
+    _prepare_cold_wal(index.path)
 
     keeper = None
     if transition == "warm_close_writer":
@@ -708,12 +718,12 @@ def test_cold_wal_unchanged_reads_write_no_sidecars_and_deadline_closes_cleanly(
     obs.ack(["obs-1"], 10.0)
     assert obs.pending(20) == []
     assert obs.maintenance()["coverage"] == "complete"
-    _retire_parked(obs.path)
+    _prepare_cold_wal(obs.path)
 
     guid = store.guidance.ledger.pending_index()
     guid.mark_delivered(["g-1"], 10.0)
     assert guid.rows("thread", "target", 20, False) == ([], [])
-    _retire_parked(guid.path)
+    _prepare_cold_wal(guid.path)
 
     ledger = GatewayHistoryLedger(store)
     store.messages.append({"thread_id": thread, "role": "user", "content": "hi", "metadata": {"gateway_request_id": "r1"}})
@@ -726,7 +736,7 @@ def test_cold_wal_unchanged_reads_write_no_sidecars_and_deadline_closes_cleanly(
         assert not Path(f"{p}-shm").exists()
         assert not Path(f"{p}-journal").exists()
 
-    assert obs.handled(["obs-1", "missing"], include_legacy=False) == {"obs-1": 10.0}
+    assert obs.handled(["obs-1", "missing"]) == {"obs-1": 10.0}
     assert obs.maintenance()["coverage"] == "complete"
     assert guid.delivered_many(["g-1", "missing"]) == {"g-1": 10.0}
     assert guid.pending_presence("thread", "target") is False

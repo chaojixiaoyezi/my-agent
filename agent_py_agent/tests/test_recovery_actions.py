@@ -113,13 +113,13 @@ def _constant_string(node: ast.AST) -> str:
 
 @pytest.mark.parametrize('code,action', [
     ('GATEWAY_HISTORY_INDEX_PENDING', 'wait_for_local_progress'),
-    ('WORKFLOW_ARTIFACT_RUN_LOCATOR_INCOMPLETE', 'read_artifact_ref'),
-    ('WORKFLOW_COMPLETION_CLOCK_FAILED', 'wait_for_existing_operation'),
-    ('WORKFLOW_ISOLATION_UNAVAILABLE', 'change_strategy'),
-    ('WORKFLOW_REPLAN_READY', 'repair_against_acceptance_findings'),
-    ('WORKFLOW_REPLAN_FAILED', 'report_blocker'),
-    ('WORKFLOW_REWORK_LIMIT_REACHED', 'request_user_input'),
-    ('WORKFLOW_REWORK_NO_PROGRESS', 'request_user_input'),
+    ('WORKFLOW_CONCURRENCY_UNSUPPORTED', 'change_strategy'),
+    ('WORKFLOW_RUN_SKIPPED_ALREADY_RUNNING', 'change_strategy'),
+    ('WORKFLOW_RUN_QUEUE_FULL', 'change_strategy'),
+    ('WORKFLOW_CONCURRENCY_IDENTITY_UNAVAILABLE', 'report_blocker'),
+    ('SCRIPT_CLEANUP_ERROR', 'manual_review'),
+    ('SCHEDULER_START_TIMEOUT', 'report_blocker'),
+    ('SCHEDULER_WAKE_RETIRED', 'manual_review'),
 ])
 def test_exact_recovery_state_never_grants_automatic_effect_replay(code, action):
     from agent_py_agent.agent.contracts.error_taxonomy import error_contract
@@ -130,6 +130,18 @@ def test_exact_recovery_state_never_grants_automatic_effect_replay(code, action)
     assert contract.retryable is False and contract.recovery_hint
     assert recovery_action_value(contract.recommended_action) == action
     assert not hasattr(contract, 'effect_outcome')  # 分类本身不能补造执行事实。
+
+
+def test_retired_workflow_execution_codes_remain_unregistered():
+    from agent_py_agent.agent.contracts.error_taxonomy import ERROR_CONTRACTS
+
+    retired = {
+        "WORKFLOW_ARTIFACT_RUN_LOCATOR_INCOMPLETE", "WORKFLOW_COMPLETION_CLOCK_FAILED",
+        "WORKFLOW_ISOLATION_UNAVAILABLE", "WORKFLOW_OUTPUT_CONTRACT_VIOLATION",
+        "WORKFLOW_REPLAN_READY", "WORKFLOW_REPLAN_FAILED",
+        "WORKFLOW_REWORK_LIMIT_REACHED", "WORKFLOW_REWORK_NO_PROGRESS",
+    }
+    assert retired.isdisjoint(ERROR_CONTRACTS)
 
 
 def test_history_scope_denial_remains_precise_without_retry_or_authority_ticket():

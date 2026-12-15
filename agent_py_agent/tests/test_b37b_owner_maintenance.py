@@ -112,7 +112,9 @@ def test_quota_cooldown_arms_original_owner_timer_and_retries(owner_homes, monke
             retry_at = wall + 300
             assert hints.index.row(key)["next_maintenance_at"] == retry_at
             timer_key = (key, "maintenance")
-            assert hints.timer._live[timer_key][0] == retry_at
+            with hints.timer._condition:
+                due, generation = hints.timer._heap.get(timer_key)
+                assert due == retry_at
             assert key not in controller._priority
 
         # 锁已经释放。发现页本轮不覆盖目标，只有原期限可唤醒该 Feishu owner。
@@ -129,7 +131,7 @@ def test_quota_cooldown_arms_original_owner_timer_and_retries(owner_homes, monke
         wall = retry_at
         with hints.timer._condition:
             ready = hints.timer._take_due_locked(clock.monotonic())
-        assert any(ready_key == timer_key for ready_key, _generation in ready)
+        assert (timer_key, generation) in ready
         hints.timer._dispatch(ready)
         assert maintenance_event.is_set()
         _drive_maintenance_once(monkeypatch, controller)
