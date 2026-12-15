@@ -284,6 +284,58 @@ def test_cooperative_yield_keeps_committed_prefix_and_resumes_next_row(tmp_path,
     _missing(_path(env.store, items[1]))
 
 
+@pytest.mark.parametrize("boundary", ["proof", "checkpoint", "reserve", "entries", "bytes", "foreground"])
+def test_slice_progress_and_stop_boundary(tmp_path, monkeypatch, boundary):
+    env = _fixture(tmp_path, monkeypatch)
+    items = [_write(env.store, f"row{i}") for i in range(2)]
+    assert _activate(env)["state"] == "active"
+    # 只控制本页的时钟，不让主机负载、真实睡眠或本进程其他 SQLite 时钟决定断言。
+    clock = time.monotonic()
+    make_budget = domain.RetentionScanBudget
+    prove, publish = domain._proof, domain._publish_pending
+
+    def after_proof(*args):
+        proof = prove(*args)
+        if boundary == "proof":
+            budget.deadline = 0.0
+        elif boundary == "entries":
+            budget.entries = budget.max_entries - 1
+        elif boundary == "bytes":
+            budget.size = budget.max_bytes
+        return proof
+
+    def after_publish(page, pending):
+        nonlocal clock
+        publish(page, pending)
+        if boundary == "checkpoint":
+            budget.deadline = 0.0
+        elif boundary == "reserve":
+            clock += 16
+        elif boundary == "foreground":
+            with foreground_activity():
+                pass
+
+    with monkeypatch.context() as step:
+        step.setattr(domain, "RetentionScanBudget", SimpleNamespace(default=lambda: budget))
+        step.setattr(domain, "monotonic", lambda: clock, raising=False)
+        step.setattr(domain, "_proof", after_proof)
+        step.setattr(domain, "_publish_pending", after_publish)
+        for _ in range(32):
+            budget = make_budget(128, 8 * 1024 * 1024, clock + 30)
+            result = _retire(env)
+            if result["state"] != "references_pending":
+                break
+    finished = int(boundary not in {"bytes", "foreground"})
+    assert result["checked"] == finished
+    assert result["counts"].get("retired", 0) == finished
+    for item in items[:finished]:
+        _missing(_path(env.store, item))
+    for item in items[finished:]:
+        path = _path(env.store, item)
+        assert path.is_file() and path.with_suffix(".txt.lock").is_file()
+    assert _complete(env) == dict.fromkeys(("bodies", "locks", "retired"), 2 - finished)
+
+
 class _Pause(Exception):
     pass
 
