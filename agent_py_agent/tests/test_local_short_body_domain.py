@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from datetime import datetime, timezone
@@ -11,9 +12,13 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.capability.session_search_tool import SessionSearchTool
+from agent_py_agent.agent.common.json_io import write_private_json_file_atomic
 from agent_py_agent.agent.common.runtime_launch_paths import RuntimeLayout
 from agent_py_agent.agent.common.runtime_process_discovery import FenceResult, RuntimeProcess
+from agent_py_agent.agent.conversation.models import ConversationThread
+from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
 from agent_py_agent.agent.local_storage import LocalRecordInput, LocalStore, short_body_export
+from agent_py_agent.agent.memory_store import retention_scan
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.storage_generation import raise_storage_generation
 from agent_py_agent.agent.user_space import local_store_short_body as domain
@@ -334,6 +339,85 @@ def test_slice_progress_and_stop_boundary(tmp_path, monkeypatch, boundary):
         path = _path(env.store, item)
         assert path.is_file() and path.with_suffix(".txt.lock").is_file()
     assert _complete(env) == dict.fromkeys(("bodies", "locks", "retired"), 2 - finished)
+
+
+@pytest.mark.parametrize("feishu", [False, True])
+def test_pin_budget_cannot_starve_a_verified_slice(tmp_path, monkeypatch, feishu):
+    env = _fixture(tmp_path, monkeypatch, feishu=feishu)
+    item = _write(env.store, "old")
+    assert _activate(env)["state"] == "active"
+    current = domain.current_retention_pins
+
+    def last_entry(*args, scan_budget, **kwargs):
+        pins, complete = current(*args, scan_budget=scan_budget, **kwargs)
+        if complete:
+            # 真实投影在提交扫完成时恰好用完本片，不能再给正文消耗同一份余额。
+            scan_budget.charge(entries=scan_budget.max_entries - scan_budget.entries,
+                               size=scan_budget.max_bytes - scan_budget.size)
+            scan_budget.deadline = 0
+        return pins, complete
+
+    monkeypatch.setattr(domain, "current_retention_pins", last_entry)
+    for _ in range(32):
+        result = _retire(env)
+        if result["state"] != "references_pending":
+            break
+    assert result["state"] == "complete" and result["checked"] == 1
+    assert result["bytes"] == len(item.content.encode())
+    _missing(_path(env.store, item))
+
+
+def test_reused_view_must_recheck_new_reference(tmp_path, monkeypatch):
+    env = _fixture(tmp_path, monkeypatch)
+    first, second = [_write(env.store, key) for key in ("one", "two")]
+    source = env.root / "conversations" / "threads" / "demo.json"
+    write_private_json_file_atomic(source, ConversationThread("demo", "sample").to_dict())
+    assert _activate(env)["state"] == "active"
+    scan, sweep = domain._scan, retention_scan._PinProjection._batch_sweep
+    observations = []
+
+    def one(store, ticket, conn, pins, plan, budget, idle):
+        budget.max_entries = budget.entries + 1
+        return scan(store, ticket, conn, pins, plan, budget, idle)
+
+    def observe(snapshot):
+        result = sweep(snapshot)
+        observations.append(result)
+        return result
+
+    monkeypatch.setattr(domain, "_scan", one)
+    monkeypatch.setattr(retention_scan._PinProjection, "_batch_sweep", observe)
+    for _ in range(32):
+        result = _retire(env)
+        if result.get("checked"):
+            break
+    assert result.get("checked") == 1
+    _missing(_path(env.store, first))
+    updated = ConversationThread("demo", "sample", metadata={"source_ref": second.id})
+    write_private_json_file_atomic(source, updated.to_dict())
+    assert _retire(env)["state"] == "references_pending"
+    assert observations == [False]
+    assert _complete(env) == {"referenced_or_open": 1}
+    assert _path(env.store, second).read_bytes() == second.content.encode()
+
+
+@pytest.mark.parametrize("retryable", [False, True])
+def test_projection_refusal_never_advances_cursor(tmp_path, monkeypatch, caplog, retryable):
+    env = _fixture(tmp_path, monkeypatch)
+    item = _write(env.store, "old")
+    assert _activate(env)["state"] == "active"
+
+    def unavailable():
+        reason = "projection_generation_changed" if retryable else "projection_path_unverified"
+        raise ProjectionReadUnavailableError("omit-this-detail", reason=reason, retryable=retryable)
+
+    with monkeypatch.context() as step, caplog.at_level(logging.INFO, logger=domain.__name__):
+        step.setattr(env.store, "_passive_connection", unavailable)
+        result = _retire(env)
+    assert result["state"] == ("yielded" if retryable else "dormant")
+    assert "ProjectionReadUnavailableError" in caplog.text and "omit-this-detail" not in caplog.text
+    assert _path(env.store, item).is_file()
+    assert _complete(env)["retired"] == 1
 
 
 class _Pause(Exception):
