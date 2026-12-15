@@ -8,7 +8,7 @@ import errno
 import json
 import os
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -114,6 +114,72 @@ def _write_json_file(path: Path, payload: dict, *, can_replace=None, deadline=No
         write_private_text_file_atomic_unlocked(path, content, ensure_parent_private=False, durable=False, **options)
 
 
+class GatewayStartUnverified(RuntimeError):
+    error_code = _PID_IDENTITY_UNVERIFIABLE
+
+
+def read_stop_registration(pid_path: Path, *, deadline: float) -> PidRecordReadReport:
+    """只在空槽且启动写者可能正持锁时复读。已有代次不能换成锁后出现的另一代。"""
+    first = read_pid_record_report(pid_path)
+    if (first.payload is not None or first.load_error is not None
+            or not pid_path.with_name(pid_path.name + ".wlock").exists()):
+        return first
+    with _write_sidecar(pid_path, deadline):
+        return read_pid_record_report(pid_path)
+
+
+@contextmanager
+def gateway_start_slot(pid_path: Path):
+    """只串行化末次查重和原 PID 的原子发表。取生命周期锁必须非阻塞，绝不在此等子进程就绪。"""
+    ensure_private_dir(pid_path.parent)
+    with _flocked_sidecar(pid_path):
+        yield partial(_inspect_gateway_start, pid_path)
+
+
+def _inspect_gateway_start(pid_path):
+    report = read_pid_record_report(pid_path)
+    prior = report.payload
+    if report.load_error or (os.path.lexists(pid_path) and (
+        not prior or prior.get("kind") != "my-agent-gateway" or (_pid_from_record(prior) or 0) <= 0
+        or type(prior.get("pid")) is not int or not pid_path.is_file() or pid_path.is_symlink()
+    )):
+        raise GatewayStartUnverified("无法核验原 Gateway 登记，已保留现场；请先核对 PID 文件。")
+    running = check_running_pid_record(prior)
+    if running.load_error:
+        raise GatewayStartUnverified("无法核验原 Gateway 身份，请检查主机与权限，勿重复启动。")
+
+    def publish(record):
+        if read_pid_record_report(pid_path) != report:
+            raise GatewayStartUnverified("Gateway 启动登记发生变化，已保留新登记；请核对服务状态。")
+        write_private_text_file_atomic_unlocked(pid_path, json.dumps(record), ensure_parent_private=False,
+                                                durable=False)
+
+    return prior if running.pid is not None else None, publish
+
+
+def starting_pid_record(identity, started_at):
+    return {**_build_pid_record(process_identity=identity, started_at=started_at), "status": "starting"}
+
+
+def gateway_seed_record(identity, command, spawned_at):
+    return {**identity, "kind": "my-agent-gateway", "argv": command, "status": "starting",
+            "spawned_at": spawned_at, "updated_at": _utc_now_iso()}
+
+
+def finish_gateway_start(pid_path, expected, *, ready=False):
+    """只有原启动者能升级/撤销自己仍未被替代的精确登记。"""
+    if ready:
+        def require_same():
+            if read_pid_record_report(pid_path) != PidRecordReadReport(expected):
+                raise GatewayStartUnverified("Gateway 启动登记已变更，禁止发布就绪。请核对服务状态。")
+            return True
+
+        _write_json_file(pid_path, {key: value for key, value in expected.items() if key != "status"},
+                         can_replace=require_same)
+    else:
+        _cleanup_stale_pid_file(pid_path, True, expected=PidRecordReadReport(expected))
+
+
 def write_pid_record(pid_path: Path, *, process_identity=None, started_at=None) -> None:
     pid_path.parent.mkdir(parents=True, exist_ok=True)
     record = (_build_pid_record() if process_identity is None and started_at is None
@@ -126,9 +192,7 @@ def seed_gateway_pid_record(pid_path: Path, identity: dict, command: list[str], 
     def slot_empty():
         return not os.path.lexists(pid_path)
 
-    _write_json_file(pid_path, {**identity, "kind": "my-agent-gateway", "argv": command,
-                               "spawned_at": spawned_at, "updated_at": _utc_now_iso()},
-                     can_replace=slot_empty)
+    _write_json_file(pid_path, gateway_seed_record(identity, command, spawned_at), can_replace=slot_empty)
 
 
 def read_pid_record(pid_path: Path) -> dict | None:
@@ -378,9 +442,12 @@ def remove_gateway_stop_request_if_owned(
     process_identity: object,
     *,
     process_started_at: float = 0.0,
+    expected: dict | None = None,
 ) -> bool:
     with _flocked_sidecar(stop_request_path):
         payload = _read_json_file(stop_request_path)
+        if expected is not None and payload != expected:
+            return False
         if not stop_request_targets_process(
             payload,
             process_identity,

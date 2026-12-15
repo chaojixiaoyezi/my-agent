@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 import stat
 import uuid
@@ -14,6 +13,7 @@ from pathlib import Path
 
 from ..common import json_io
 from ..common.nofollow_fs import read_bytes_beneath
+from ..common.startup_checkpoint import startup_checkpoint
 from ..contracts.optimization_contracts import StoreSchemaNewerError
 from ..io import sqlite_probe
 from ..io.sqlite_connection import sqlite_error_details
@@ -128,6 +128,7 @@ def _copy_events(conn, batch_rows):
         names = ",".join(map(_quote, columns))
         placeholders = ",".join("?" for _ in columns)
         while True:
+            startup_checkpoint(paced=True)
             batch = []
             try:
                 with closing(conn.execute(
@@ -210,6 +211,7 @@ def salvage_runtime_db(source: Path, target: Path, *, batch_rows: int | None = N
             else:
                 for table in _tables(conn, "main"):
                     if table in source_tables:
+                        startup_checkpoint(paced=True)
                         tables[table] = _copy_table(conn, table)
                 events_copied, events_last_seq, events_error = _copy_events(conn, batch_rows)
                 watermark_error = _restore_watermark(conn, events_last_seq)
@@ -318,6 +320,7 @@ def _source_signature(db):
 def _copy_backup(db, backup):
     """固定四文件、流式复制并 fsync；不 checkpoint 源，不改动原 WAL 字节。"""
     for suffix in _RECOVERY_SUFFIXES:
+        startup_checkpoint()
         source, target = Path(f"{db}{suffix}"), Path(f"{backup}{suffix}")
         try:
             descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -330,7 +333,9 @@ def _copy_backup(db, backup):
             with os.fdopen(descriptor, "rb") as reader:
                 writer_fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 with os.fdopen(writer_fd, "wb") as writer:
-                    shutil.copyfileobj(reader, writer)
+                    while chunk := reader.read(1024 * 1024):
+                        startup_checkpoint(paced=True)
+                        writer.write(chunk)
                     writer.flush()
                     os.fsync(writer.fileno())
             os.replace(temporary, target)
@@ -342,7 +347,11 @@ def _copy_backup(db, backup):
 def _file_digest(db):
     descriptor = os.open(db, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     with os.fdopen(descriptor, "rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        digest = hashlib.sha256()
+        while chunk := stream.read(1024 * 1024):
+            startup_checkpoint(paced=True)
+            digest.update(chunk)
+        return digest.hexdigest()
 
 
 def _validate_candidate(candidate, receipt, facts):

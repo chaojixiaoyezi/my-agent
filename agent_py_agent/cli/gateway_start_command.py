@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from ..agent.common.process_spawn import spawn_popen
+from ..agent.gateway_parts import daemon_control, daemon_metadata
 from ..agent.gateway_parts.daemon_control import (
     build_process_identity,
     seed_gateway_pid_record,
@@ -46,11 +47,9 @@ def _gateway_start_options_from_args(args, *, workspace_root: str | Path = "") -
     )
 
 
-def _clear_gateway_stop_request(paths) -> None:
-    try:
-        paths.stop_request.unlink()
-    except OSError:
-        pass
+def _clear_gateway_stop_request(paths, identity, payload) -> None:
+    """启动者仅撤销自己实际消费的请求，父进程不清空其他代次的信箱。"""
+    daemon_control.remove_gateway_stop_request_if_owned(paths.stop_request, identity, expected=payload)
 
 
 # LLM: CLI start/restart writes the same target-bound stop contract as HTTP, supervisor, and
@@ -61,6 +60,7 @@ def _write_gateway_stop_request(
     *,
     reason: str,
     target_pid: int | None = None,
+    expected_identity: dict | None = None,
 ) -> dict[str, object] | None:
     return write_targeted_gateway_stop_request(
         paths.pid,
@@ -68,6 +68,7 @@ def _write_gateway_stop_request(
         reason=reason,
         target_pid=target_pid,
         source="gateway_cli",
+        expected_identity=expected_identity,
     )
 
 
@@ -166,6 +167,15 @@ def _refuse_retired_gateway_replacement(paths) -> bool:
     return False
 
 
+def _report_existing(paths, pid, record):
+    status = "正在启动" if record and record.get("status") == "starting" else "已在运行"
+    print(f"gateway {status} pid={pid}")
+    print(f"status: {paths.state}")
+    if record:
+        print(f"start_time: {record.get('start_time')}")
+    return 0
+
+
 def cmd_gateway_start(args) -> int:
     return run_gateway_start(args, sys.modules[__name__])
 
@@ -180,30 +190,43 @@ def run_gateway_start(args, cli) -> int:
     if args.force and cli._refuse_retired_gateway_replacement(paths):
         return 2
     paths.root.mkdir(parents=True, exist_ok=True)
-    pid = cli.get_running_pid(paths.pid)
-    if pid and cli.is_pid_alive(pid) and not args.force:
-        record = cli.read_pid_record(paths.pid)
-        print(f"gateway 已在运行 pid={pid}")
-        print(f"status: {paths.state}")
-        if record:
-            print(f"start_time: {record.get('start_time')}")
-        return 0
-    if pid and cli.is_pid_alive(pid) and args.force:
-        if cli.refuse_stopping_hosting_gateway(pid):
+    snapshot = cli.read_pid_record(paths.pid) if args.force else None
+    pid = cli.get_running_pid(paths.pid, cleanup_stale=False)
+    if pid:
+        record = cli.read_pid_record(paths.pid) or {}
+        if args.force and cli.refuse_stopping_hosting_gateway(pid):
             return 2
-        cli._write_gateway_stop_request(
-            paths,
-            reason="force restart before start",
-            target_pid=pid,
-        )
+        if not args.force or record.get("status") == "starting":
+            return _report_existing(paths, pid, record)
+        if record != (snapshot or {}):
+            print("原 Gateway 登记已更改，未执行强制换代。请核对服务登记。", file=sys.stderr)
+            return 2
+        bound = daemon_metadata.complete_process_identity(record)
+        withdrawn = not record and not os.path.lexists(paths.pid)
+        if not withdrawn and (not bound or bound["pid"] != pid or not cli._write_gateway_stop_request(
+            paths, reason="force restart before start", target_pid=pid, expected_identity=bound,
+        )):
+            print("原 Gateway 代次无法确认，未执行强制换代。请核对服务登记。", file=sys.stderr)
+            return 2
         if not cli.wait_for_pid_exit(pid, agent.config.gateway_stop_timeout):
-            cli.terminate_pid(pid)
-            cli.wait_for_pid_exit(pid, 5)
-    cli._clear_gateway_stop_request(paths)
+            current = cli.read_pid_record(paths.pid) or {}
+            if bound and current == record and daemon_metadata.process_identity_is_live(bound) is True:
+                cli.terminate_pid(pid)
+            if not cli.wait_for_pid_exit(pid, 5):
+                print("未确认原 Gateway 退出，未启动新进程。请核对原服务状态。", file=sys.stderr)
+                return 2
     command = cli._gateway_start_command(cli._gateway_start_options_from_args(args, workspace_root=agent.root))
-    spawned_at = time.time()
-    process = cli._spawn_gateway_process(paths, command, cwd=ROOT.parent)
-    cli._write_gateway_start_files(paths, pid=process.pid, command=command, spawned_at=spawned_at)
+    with daemon_control.gateway_start_slot(paths.pid) as inspect_slot:
+        try:
+            existing, publish = inspect_slot()
+        except daemon_control.GatewayStartUnverified as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if existing:
+            return _report_existing(paths, existing["pid"], existing)
+        spawned_at = time.time()
+        process = cli._spawn_gateway_process(paths, command, cwd=ROOT.parent)
+        publish(daemon_control.gateway_seed_record(build_process_identity(process.pid), command, spawned_at))
     ready = cli._wait_for_gateway_start_ready(
         paths,
         process,

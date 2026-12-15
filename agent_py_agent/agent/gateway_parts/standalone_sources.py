@@ -53,18 +53,21 @@ def require_standalone_request(payload: dict) -> None:
 
 # LLM: 仅在原生命周期锁内、Agent/凭据/恢复前调用；坏格式/危险路径不转换为空来源。
 # 函数用途: 容许空根和单进程状态，拒绝旧角色和不可确认的来源。
-def require_standalone_sources(paths, lifecycle) -> None:
+def require_standalone_sources(paths, lifecycle) -> bytes | None:
+    """返回通过原两次有界核验的旧状态，供本代首次写入时复核，不能从诊断文件取得所有权。"""
     lifecycle.require_held()
-    check_standalone_sources(paths, verify_stable=True)
+    original = check_standalone_sources(paths, verify_stable=True)
     lifecycle.require_held()
+    return original
 
 
-def check_standalone_sources(paths, *, verify_stable=False) -> None:
+def check_standalone_sources(paths, *, verify_stable=False) -> bytes | None:
     """换代前读取当前来源；持生命周期锁的启动入口还需复核来源稳定。"""
     try:
         before = _source_snapshot(paths.root)
         if verify_stable and _source_snapshot(paths.root) != before:
             raise StandaloneSourceUnproven("原启动来源在读取期间变化。")
+        return before[0] if verify_stable else None
     except StandaloneSourceUnproven:
         raise
     except ManagedFileReadLimitExceeded as exc:
