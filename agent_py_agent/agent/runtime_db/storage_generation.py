@@ -15,6 +15,7 @@ from .schema import (
 )
 
 _STORAGE_PRIOR_KEY = "storage_layout_prior_headers.v1"
+EXPORT_TOKEN_KEY = "storage_layout_export.v1"
 _HEADER_KEYS = ("schema_generation", TOOL_RESULT_BLOB_GENERATION_OWNER_KEY, TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY)
 _STORAGE_GENERATION = str(RUNTIME_DB_SCHEMA_GENERATION_STORAGE)
 
@@ -36,12 +37,33 @@ def _checked_prior(headers):
     return headers
 
 
-def _transition(db_path: Path, *, restore: bool) -> bool:
+def storage_headers(conn):
+    """当前旧代头，或第三代记录的原始头；不接受推测值。"""
+    headers, record = _state(conn)
+    if headers["schema_generation"] == _STORAGE_GENERATION:
+        if not isinstance(record, str):
+            raise ValueError("STORAGE_FENCE_MISSING_PRIOR")
+        return _checked_prior(load_strict_json(record)), True
+    if record is not None:
+        raise ValueError("STORAGE_FENCE_STALE_PRIOR")
+    return _checked_prior(headers), False
+
+
+def _transition(db_path: Path, *, restore: bool, export_token=None, expected_prior=None) -> bool:
     # transaction 使用独立物理连接和 RuntimeWriteFence。既有库模式不建库、不跑迁移。
     with RuntimeRepository(db_path, existing_only=True).transaction() as conn:
         before = _state(conn)
         conn.execute("BEGIN IMMEDIATE")
         headers, record = _state(conn)
+        if restore:
+            marker = conn.execute("SELECT value FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,)).fetchone()
+            marker = tuple(marker) if marker is not None else None
+            if marker != ((export_token,) if export_token is not None else None):
+                raise RuntimeError("STORAGE_FENCE_EXPORT_CONFLICT: 导出批次不符，需核对原批次。")
+            if export_token is not None:
+                if not export_token or storage_headers(conn) != (expected_prior, True):
+                    raise RuntimeError("STORAGE_FENCE_HEADER_CHANGED: 导出时记录的原代际已变化。")
+                conn.execute("DELETE FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,))
         # 栅栏可能在首写时接管无标记的旧 blob；不得把接管后的值当成切换前的原值。
         if (headers, record) != before:
             raise RuntimeError("STORAGE_FENCE_HEADER_CHANGED: 代际已变化，撤销本次操作，待稳定后重试。")
@@ -80,6 +102,6 @@ def raise_storage_generation(db_path: Path) -> bool:
     return _transition(db_path, restore=False)
 
 
-def restore_storage_generation(db_path: Path) -> bool:
+def restore_storage_generation(db_path: Path, *, export_token: str | None = None, expected_prior=None) -> bool:
     """仅在所有域已导回后调用；返回这次是否复原。不能替代导出或排空旧进程。"""
-    return _transition(db_path, restore=True)
+    return _transition(db_path, restore=True, export_token=export_token, expected_prior=expected_prior)

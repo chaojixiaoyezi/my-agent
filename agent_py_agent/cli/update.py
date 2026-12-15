@@ -21,7 +21,12 @@ def add_update_subcommand(sub: argparse._SubParsersAction) -> None:
     parser.set_defaults(func=cmd_update)
 
 
-def cmd_update(args) -> int:
+def cmd_update(args, *, rehearsal=None) -> int:
+    if rehearsal is not None:
+        # 仅显式注入、无真实安装器的演练。参数解析器及真实安装路径均不提供此对象。
+        from .storage_export import rehearse_rollback
+
+        return rehearse_rollback(getattr(args, "package", None), rehearsal)
     if package := getattr(args, "package", None):
         reason = installation_maintenance.apply_offline_update(package, storage_check=_check_package_storage)
         print({
