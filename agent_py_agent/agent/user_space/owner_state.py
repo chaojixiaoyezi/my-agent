@@ -1,4 +1,4 @@
-"""按域导入小型 owner 状态。尚未接通真实域；未封住所有旧写者时保留原件。
+"""按域导入小型 owner 状态。生产尚未开放迁移；未封住所有旧写者时保留原件。
 
 首迁顺序：runtime 写准备意图 → 绑定私有库 → 单库提交 → runtime 确认见证。
 未确认时不开放新写。没有跨 WAL 原子提交，也不把同户车道当作写锁。
@@ -46,7 +46,6 @@ from ..io.sqlite_scope import (
     sqlite_connection_scope,
     sqlite_owner_lane,
 )
-from ..owner_wake_discovery import discover_owner_home_page
 from ..runtime_db.repository import RuntimeRepository
 from ..runtime_db.schema import runtime_db_path
 from ..runtime_db.storage_generation import EXPORT_TOKEN_KEY, storage_headers
@@ -105,7 +104,14 @@ class Domain:
     # 交付给导出器时必须明确声明，即便该域没有未结项（显式返回空序列）。
     export_live: Callable[[Iterable[Row]], Iterable[tuple[str, bytes]]] | None = None
 
+    # 旧 JSON 没有逐行版本，只有域 CAS。必须显式定义无版差量的合并语义；
+    # 不得向回导 JSON 注入伪修订，也不得改变有版域的单调性。
+    unversioned_delta: Callable[[tuple[Row, ...], tuple[Row, ...], str], Iterable[Row]] | None = None
+
     def __post_init__(self):
+        if self.unversioned_delta is not None and (len(self.sources) != 1 or self.sources[0].sqlite
+                or any(ch in self.sources[0].pattern for ch in "*?[")):
+            raise ValueError("OWNER_STATE_SINGLE_SOURCE_REQUIRED")
         if (not re.fullmatch("[a-z][a-z0-9_]{0,47}", self.name) or self.name.startswith("sqlite")
                 or type(self.layout_version) is not int or self.layout_version < 1
                 or not 1 <= len(self.sources) <= _OWNER_STATE_MAX_ENTRIES):
@@ -572,6 +578,31 @@ def _merge(db, domain, rows, *, delta):
     return changed
 
 
+def _read_all(db, domain):
+    return _checked_rows(Row(*r) for r in db.execute(f"SELECT key,revision,value FROM {domain.name}_rows"))
+
+
+def _patch(db, domain, batch, removed=()):
+    """仅供无内生版本的单源域；调用方已在同一写事务核对域修订。"""
+    table = f"{domain.name}_rows"
+    if any(row.revision != 0 for row in batch) or set(removed).intersection(row.key for row in batch):
+        raise OwnerStateError("OWNER_STATE_INVALID_PATCH")
+    changed = False
+    for key in removed:
+        if db.execute(f"DELETE FROM {table} WHERE key=? AND revision=0", (key,)).rowcount != 1:
+            raise OwnerStateError("OWNER_STATE_ROW_CONFLICT")
+        changed = True
+    for row in batch:
+        changed |= bool(db.execute(f"INSERT INTO {table} VALUES(?,0,?) ON CONFLICT(key) DO UPDATE SET "
+                                   "value=excluded.value WHERE revision=0 AND value<>excluded.value",
+                                   (row.key, row.value)).rowcount)
+        if db.execute(f"SELECT revision,value FROM {table} WHERE key=?", (row.key,)).fetchone() != (0, row.value):
+            raise OwnerStateError("OWNER_STATE_ROW_MISMATCH")
+    if db.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] > _OWNER_STATE_MAX_ROWS:
+        raise OwnerStateError("OWNER_STATE_ROW_LIMIT_OR_DUPLICATE")
+    return changed
+
+
 def _verify_and_merge(db, domain, snap):
     # 先逐源核对事务内回读与事务外已验摘要的有序元组。主表可有更高修订，
     # 不能拿合并后的行数或某个旧源的摘要冒充逐源证明。
@@ -583,7 +614,33 @@ def _verify_and_merge(db, domain, snap):
     if actual != snap.rows:
         raise OwnerStateError("OWNER_STATE_DIGEST_MISMATCH")
     db.execute(f"DROP TABLE temp.{table}")
-    _merge(db, domain, actual, delta=True)
+    if domain.unversioned_delta is None:
+        _merge(db, domain, actual, delta=True)
+        return
+    previous = db.execute("SELECT row_count,digest,phase FROM domain_sources WHERE domain=? AND source=?",
+                          (domain.name, domain.sources[0].pattern)).fetchone()
+    current = _read_all(db, domain)
+    # 旧名尚未退、且现行表仍等于上次源：旧写者一次完整的替换。
+    # 已退后重现的 JSON 则是新差量，不能用其缺键删掉表中其他事实。
+    if previous is None or previous[-1] == "exported":
+        desired = actual
+    elif previous[-1] == "retained" and canonical_digest(current) == previous[:2]:
+        if {r.key for r in current} - {r.key for r in actual}:
+            raise OwnerStateError("OWNER_STATE_DELETE_UNCONFIRMED")
+        desired = actual
+    else:
+        desired = _checked_rows(domain.unversioned_delta(current, actual, previous[-1]))
+    after = {r.key: r for r in desired}
+    before = {r.key: r for r in current}
+    _patch(db, domain, [r for r in desired if before.get(r.key) != r], before.keys() - after.keys())
+    if _read_all(db, domain) != desired:
+        raise OwnerStateError("OWNER_STATE_ROW_MISMATCH")
+    # 无版输入有可能是增量而非合并结果，退源时必须验证整个已接收后像。
+    db.execute("""CREATE TABLE IF NOT EXISTS unversioned_receipts(
+        domain TEXT PRIMARY KEY REFERENCES meta(domain),source_sha TEXT NOT NULL,merged_digest TEXT NOT NULL)""")
+    db.execute("""INSERT INTO unversioned_receipts VALUES(?,?,?) ON CONFLICT(domain) DO UPDATE SET
+                  source_sha=excluded.source_sha,merged_digest=excluded.merged_digest""",
+               (domain.name, snap.stamp[-1], canonical_digest(desired)[1]))
 
 
 def _reimport(db, domain, snaps, previous):
@@ -709,22 +766,49 @@ def _activate(root, domain):
         return _confirm(owner, domain, _Ticket(ticket.epoch, True), result, snaps)
 
 
-def write_rows(root: Path, domain: Domain, rows: Iterable[Row], *, expected_rev: int, ready: bool = False) -> int:
+def read_snapshot(root: Path, domain: Domain) -> tuple[int, tuple[Row, ...], str]:
+    """同一只读快照返回 CAS 前像；缺见证、待差量、正在回导都不是空数据。"""
+    with _owner(root) as owner:
+        ticket = _read_ticket(owner) if owner.runtime_id else None
+        if not ticket or not ticket.published:
+            raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
+        with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True) as db:
+            db.execute("BEGIN")
+            if db.execute("SELECT epoch FROM owner_header WHERE id=1").fetchone() != (ticket.epoch,):
+                raise OwnerStateError(_MISSING)
+            current = _status(db, domain, ticket)
+            if current.state != "imported" or not current.rev:
+                raise OwnerStateError("OWNER_STATE_DELTA_PENDING")
+            rows = _read_all(db, domain)
+            owner.check()
+            owner.state_file(ticket)
+            return current.rev, rows, ticket.epoch
+
+
+def write_rows(root: Path, domain: Domain, rows: Iterable[Row], *, expected_rev: int, ready: bool = False,
+               removed: Iterable[str] = (), expected_epoch: str | None = None) -> int:
     """已确认域的短事务 CAS，不创建文件、不碰旧源。"""
     if ready is not True:
         raise OwnerStateError("OWNER_STATE_FENCED")
     batch = _checked_rows(rows)
+    deletes = tuple(islice(removed, _OWNER_STATE_MAX_ROWS + 1))
+    if deletes and (domain.unversioned_delta is None or len(deletes) > _OWNER_STATE_MAX_ROWS):
+        raise OwnerStateError("OWNER_STATE_INVALID_PATCH")
     with _owner(root) as owner:
         ticket = _admit(owner)
         if not ticket or not ticket.published:
             raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
+        if expected_epoch is not None and expected_epoch != ticket.epoch:
+            raise OwnerStateError("OWNER_STATE_IDENTITY_CHANGED")
         with _state(owner, ticket, write=True) as (db, _):
             current = _status(db, domain, ticket)
             if not current.rev or type(expected_rev) is not int or current.rev != expected_rev:
                 raise OwnerStateError("OWNER_STATE_REV_CONFLICT")
             if current.state != "imported":
                 raise OwnerStateError("OWNER_STATE_DELTA_PENDING")
-            if not _merge(db, domain, batch, delta=False):
+            changed = (_patch(db, domain, batch, deletes) if domain.unversioned_delta is not None
+                       else _merge(db, domain, batch, delta=False))
+            if not changed:
                 return current.rev
             _bump(db, domain, current.rev, current.state)
             return current.rev + 1
@@ -737,7 +821,8 @@ class Cursor:
     done: bool = False
 
 
-def advance_slice(owners_dir: Path, domain: Domain, *, cursor: Cursor, limit: int, ready: bool = False):
+def advance_slice(owners_dir: Path, domain: Domain, *, cursor: Cursor, limit: int, ready: bool = False,
+                  discover_page: Callable | None = None):
     """复用维护发现页；由维护方保存游标，完成后只由新的脏事件发起下一轮。"""
     if type(limit) is not int or not 1 <= limit <= _OWNER_STATE_MAX_ENTRIES:
         raise ValueError("OWNER_STATE_INVALID_SLICE")
@@ -750,7 +835,12 @@ def advance_slice(owners_dir: Path, domain: Domain, *, cursor: Cursor, limit: in
             roots.append(main)
     following = Cursor(main_checked=True)
     if len(roots) < limit:
-        page = discover_owner_home_page(owners_dir, after_cursor=cursor.after, limit=limit - len(roots))
+        # 发现层加载策展、续扫等消费者；普通域读写不应反向装入这些业务。
+        if discover_page is None:
+            from ..owner_wake_discovery import discover_owner_home_page
+
+            discover_page = discover_owner_home_page
+        page = discover_page(owners_dir, after_cursor=cursor.after, limit=limit - len(roots))
         if page.incomplete:
             raise OwnerStateError("OWNER_STATE_DISCOVERY_INCOMPLETE")
         roots.extend(target.home_dir for target in page.targets)
@@ -889,10 +979,16 @@ def _prepare_retire(owner, domain, ticket, proof, data):
             _bump(db, domain, status.rev, "imported")
         elif record[5:7] != (count, digest):
             raise OwnerStateError("OWNER_STATE_DIGEST_MISMATCH")
-        for row in rows:
-            actual = db.execute(f"SELECT revision,value FROM {domain.name}_rows WHERE key=?", (row.key,)).fetchone()
-            if not actual or actual[0] < row.revision or (actual[0] == row.revision and actual[1] != row.value):
-                raise OwnerStateError("OWNER_STATE_ROW_MISMATCH")
+        if domain.unversioned_delta is not None:
+            receipt = db.execute("SELECT source_sha,merged_digest FROM unversioned_receipts WHERE domain=?",
+                                 (domain.name,)).fetchone()
+            if receipt != (proof.stamp[-1], canonical_digest(_read_all(db, domain))[1]):
+                raise OwnerStateError("RETIRE_MERGED_IMAGE_CHANGED")
+        else:
+            for row in rows:
+                actual = db.execute(f"SELECT revision,value FROM {domain.name}_rows WHERE key=?", (row.key,)).fetchone()
+                if not actual or actual[0] < row.revision or (actual[0] == row.revision and actual[1] != row.value):
+                    raise OwnerStateError("OWNER_STATE_ROW_MISMATCH")
         if record[-1] == "retained":
             db.execute("""CREATE TABLE IF NOT EXISTS retire_intents(
                 domain TEXT,source TEXT,proof TEXT NOT NULL,PRIMARY KEY(domain,source),
