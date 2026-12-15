@@ -384,7 +384,7 @@ def _read_hours(path: Path) -> dict[int, dict[str, dict[str, int]]]:
     from ..user_space import CoreStateIO
 
     current = CoreStateIO.decision.route(path)
-    if current.routed():
+    if current.require_route():
         payload = current.snapshot().payload(current.domain)
         with _LOCK:
             retries = tuple(_UNCONFIRMED.get(str(path), {}).values())

@@ -15,6 +15,7 @@ from pathlib import Path
 from threading import get_ident
 
 from ..common.json_io import locked_json_path, serialize_private_json_no_newline
+from ..common.nofollow_fs import open_private_lock_beneath
 from . import owner_state as state
 from .owner_state import Domain, OwnerStateError, Row, Source
 
@@ -208,7 +209,7 @@ class Pass:
     domain: Domain
     thread: int
     root: Path | None
-    moved: bool | None = None
+    moved: bool | state.Refusal | None = None
     first: Snapshot | None = None
     active: bool = True
 
@@ -219,17 +220,26 @@ class Pass:
     def routed(self, *, locked=False):
         if self.root is None:
             return False
-        if self.moved:
-            return True
+        if self.moved is True or isinstance(self.moved, state.Refusal):
+            return self.moved
         try:
             self.root.lstat()
         except FileNotFoundError:
             return False
+        except PermissionError:
+            self.moved = state.Refusal("OWNER_STATE_PERMISSION_DENIED")
+            return self.moved
         # 已迁只判一次。未迁若在等旧锁时已有域开始交接，必须在锁内再查，
         # 不能拿锁外的 False 作为覆盖旧名的凭据。
         if self.moved is None or (locked and not self.moved and os.path.lexists(self.root / "owner_state.sqlite3")):
             self.moved = state.domain_moved(self.root, self.domain)
         return self.moved
+
+    def require_route(self, *, locked=False):
+        decision = self.routed(locked=locked)
+        if isinstance(decision, state.Refusal):
+            raise state.AccessDenied(decision.code)
+        return decision
 
     def snapshot(self):
         snap = Snapshot(*state.read_snapshot(self.root, self.domain))
@@ -316,12 +326,28 @@ def pass_scope(path, domain):
 def writer(path, domain, *, lock=locked_json_path, deadline=None):
     """已迁不重新创建旁锁；若已在旧锁前排队，须等拿到同一锁再决定走哪边。"""
     with pass_scope(path, domain) as current:
-        if current.routed():
+        if current.require_route():
             yield current
             return
         options = {} if deadline is None else {"deadline_s": deadline}
+        if current.root is not None and current.moved is False:
+            # 不走通用锁的 chmod 修复；既有旁锁按原身份核对，缺锁仍由原私有原语创建。
+            name = domain.sources[0].pattern
+
+            def existing_or_new(_create):
+                state._legacy_source(current.root, name)
+                fd = open_private_lock_beneath(current.root, tuple((name + ".lock").split("/")))
+                try:
+                    state._private_source(os.fstat(fd))
+                except BaseException:
+                    os.close(fd)
+                    raise
+                return fd
+
+            options["birth_commit"] = existing_or_new
         with lock(path, **options):
-            current.routed(locked=True)
+            if not current.require_route(locked=True) and current.root is not None:
+                state._legacy_source(current.root, domain.sources[0].pattern)
             yield current
 
 
@@ -346,4 +372,5 @@ class CoreStateIO:
     decision = _Access(DECISION)
     batch_field = BATCH_FIELD
     Error = OwnerStateError
+    AccessDenied = state.AccessDenied
     Conflict = CoreConflict

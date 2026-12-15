@@ -266,14 +266,14 @@ def maintain_owner_local_events_lane(request: StorageLaneRequest) -> dict:
 
 def _maintenance_marker(path, *, context):
     current = CoreStateIO.maintenance.route(path)
-    if current.routed():
+    if current.require_route():
         return current.snapshot().payload(current.domain)
     return read_json_object_report(path, context=context).payload
 
 
 def _publish_marker(path, payload, expected):
     current = CoreStateIO.maintenance.route(path)
-    if current.routed():
+    if current.require_route():
         from .home_retention import require_maintenance_fence
 
         current.publish(payload, validate=lambda doc: require_maintenance_fence(doc, expected))
@@ -283,7 +283,7 @@ def _publish_marker(path, payload, expected):
 
 def _read_fts_maintenance_state(path):
     current = CoreStateIO.maintenance.route(path)
-    if current.routed():
+    if current.require_route():
         return current.snapshot().payload(current.domain)
     report = read_json_object_report(path, context='owner_maintenance.fts_source')
     if report.load_error is not None:
@@ -483,7 +483,13 @@ def owner_maintenance_due(owner_home: str | Path, *, now: float | None = None) -
         if not current_owner:
             return False
     current = float(now if now is not None else time.time())
-    previous = _read_fts_maintenance_state(_maintenance_state_path(home))
+    try:
+        previous = _read_fts_maintenance_state(_maintenance_state_path(home))
+    except CoreStateIO.AccessDenied as exc:
+        if CoreStateIO.maintenance.route(_maintenance_state_path(home)).scoped:
+            raise
+        _logger.warning("%s: 本户维护状态不可用；保留原件，等待下次核验", exc.code)
+        return False
     maintenance_fence(previous)
     maintenance_fence(previous.get('storage_maintenance', {}))
     # 已开始未完成的退役迁移按退避自行到期；尚无收据时随下一次到期维护开始，不打乱维护节奏。
@@ -540,7 +546,13 @@ def owner_retention_maintenance_at(
     if interval <= 0:
         return None
     if marker is None:
-        marker = _maintenance_marker(_maintenance_state_path(home), context="owner_maintenance.state")
+        try:
+            marker = _maintenance_marker(_maintenance_state_path(home), context="owner_maintenance.state")
+        except CoreStateIO.AccessDenied as exc:
+            if CoreStateIO.maintenance.route(_maintenance_state_path(home)).scoped:
+                raise
+            _logger.warning("%s: 本户维护状态不可用，暂缓排期", exc.code)
+            return None
     maintenance_fence(marker)
     maintenance_fence(marker.get('storage_maintenance', {}))
     last_attempt = _timestamp(marker.get("last_attempt_at"))
@@ -848,13 +860,17 @@ def run_owner_retention_if_due(
 
     require_managed_owner_generation("request_admission")
     current = float(now if now is not None else time.time())
-    with CoreStateIO.maintenance.scope(_maintenance_state_path(home.owner_home_dir)):
-        if not owner_maintenance_due(home.owner_home_dir, now=current):
-            return OwnerMaintenanceResult(False, 'not_due')
-        with owner_maintenance_target(home.owner_home_dir) as current_owner:
-            if not current_owner:
+    try:
+        with CoreStateIO.maintenance.scope(_maintenance_state_path(home.owner_home_dir)):
+            if not owner_maintenance_due(home.owner_home_dir, now=current):
                 return OwnerMaintenanceResult(False, 'not_due')
-            return _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config)
+            with owner_maintenance_target(home.owner_home_dir) as current_owner:
+                if not current_owner:
+                    return OwnerMaintenanceResult(False, 'not_due')
+                return _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config)
+    except CoreStateIO.AccessDenied as exc:
+        _logger.warning("%s: 本户维护未完成；保留原件，等待下次核验", exc.code)
+        return OwnerMaintenanceResult(False, exc.code)
 
 
 def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config):

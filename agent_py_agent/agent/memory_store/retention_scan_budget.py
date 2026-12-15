@@ -94,7 +94,7 @@ def load_scan_cursor(home) -> dict:
 
     path = Path(home.owner_data_dir) / "retention_scan_cursor.json"
     current = CoreStateIO.cursor.route(path)
-    if current.routed():
+    if current.require_route():
         snapshot = current.snapshot()
         payload = snapshot.payload(current.domain)
         if current.scoped:
