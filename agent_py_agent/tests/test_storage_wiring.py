@@ -296,6 +296,21 @@ def test_rollback_steps_and_installer(toy, via_package, fail, monkeypatch, capsy
     assert all(markers(toy.home / "owners" / key) == old for key, old in toy.before.items())
 
 
+@pytest.mark.parametrize("owner", [LOCAL, USER])
+def test_rollback_skips_never_initialized_legacy_runtime_db(toy, owner, capsys):
+    # 线上 local/main 自 10-22 起有一个 0 字节、0644 的 data/runtime.db；它是旧位置目标，没有任何表。
+    stray = toy.home / "owners" / owner / "data" / "runtime.db"
+    stray.parent.mkdir(exist_ok=True)
+    stray.touch()
+    stray.chmod(0o644)
+    finish(toy)
+    assert all(markers(toy.home / "owners" / key)[0] == "3" for key in toy.before)
+    assert main(["storage", "export-back", "--all"]) == 0
+    assert [line.split()[0] for line in capsys.readouterr().out.splitlines()] == STEPS
+    assert all(markers(toy.home / "owners" / key) == old for key, old in toy.before.items())
+    assert stray.stat().st_size == 0
+
+
 def test_no_implicit_stop_or_unsafe_handoff(toy, capsys):
     finish(toy)
     toy.events.clear()

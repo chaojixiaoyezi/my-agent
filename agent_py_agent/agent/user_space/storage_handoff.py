@@ -25,6 +25,12 @@ def _inventory(roots):
             _require(not os.path.lexists(target.owner_home / "owner_state.sqlite3"))
             continue
         with control.runtime_snapshot(target.db_path) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone() is None:
+                # 从未建表的库（线上 local/main 有 0 字节的 data/runtime.db）没有代际头，不可能已升代或持有导出票；
+                # 但同目录若已有 owner_state，说明见证丢失，不能当作未升代跳过。
+                _require(not os.path.lexists(target.owner_home / "owner_state.sqlite3"))
+                result[str(target.db_path)] = target, None, False
+                continue
             prior, raised = storage_headers(db)
             token = db.execute("SELECT 1 FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,)).fetchone()
             _require(raised or not token)
