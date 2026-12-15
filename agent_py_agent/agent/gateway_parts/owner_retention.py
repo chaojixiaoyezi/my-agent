@@ -40,6 +40,7 @@ from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..contracts.optimization_contracts import StoreSchemaNewerError, require_schema_generation
 from ..io.bounded_directory import directory_generation, directory_page
+from ..io.sqlite_pool import sqlite_fd_sampling_slice
 from ..owner_scoped_pool import DetachedSettlement, OwnerScopedAgentPool
 from ..runtime_errors import DataCorruptionError
 from ..settings.config import AgentConfig
@@ -334,9 +335,10 @@ def _verify_owner_retirement(observations, kept_until):
         current_store = getattr(getattr(store, "storage", None), "root", None)
         hint = candidate.recheck
         options = {"recheck": hint} if hint else {}
-        state = owner_retirement_readiness(
-            Path(home), current_store=current_store, deadline=deadline, **options,
-        ) if home else None
+        with sqlite_fd_sampling_slice(deadline):
+            state = owner_retirement_readiness(
+                Path(home), current_store=current_store, deadline=deadline, **options,
+            ) if home else None
         if state is OwnerRetirementState.RECHECK:
             if hint and _matching_recheck(candidate, hint) and time.monotonic() < deadline:
                 releasable.append(candidate)

@@ -28,7 +28,12 @@ from ..io.readonly_sqlite import (
     readonly_sqlite_connection,
 )
 from ..io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
-from ..io.sqlite_pool import checkout_budgeted_writer, discard_budgeted_writer, open_budgeted_sqlite
+from ..io.sqlite_pool import (
+    checkout_budgeted_writer,
+    discard_budgeted_writer,
+    open_budgeted_sqlite,
+    sqlite_fd_sampling_slice,
+)
 from ..observability import health_metrics
 from ..runtime_db.recovery_guard import (
     RuntimeDatabaseRecoveryRequired,
@@ -1408,7 +1413,7 @@ class RecoveryPendingIndex:
 
     def terminal_work_state(self) -> tuple[bool, int]:
         """同一只读快照分别读可运行投影及隔离数量。"""
-        with self._read_connection() as db:
+        with sqlite_fd_sampling_slice(self.deadline), self._read_connection() as db:
             count = int(self._get(db, "quarantined_terminal", "0") or "0")
             return self._caught_up(db, "terminal"), count
 

@@ -615,6 +615,19 @@ def capacity_class() -> str:
     return _CAPACITY_CLASS.get()
 
 
+@contextmanager
+def sqlite_fd_sampling_slice(deadline: float | None) -> Iterator[None]:
+    """只给可续读的维护片使用：不排队等别人的 FD 校准，不改变容量车道和写锁策略。"""
+    previous = getattr(_CHECKOUT_POLICY, "fd_sample_deadline", None)
+    if previous is not None:
+        deadline = previous if deadline is None else min(previous, deadline)
+    _CHECKOUT_POLICY.fd_sample_deadline = deadline
+    try:
+        yield
+    finally:
+        _CHECKOUT_POLICY.fd_sample_deadline = previous
+
+
 # LLM: S3-5：账本只有一把锁，锁内只做常数时间的计数，不列目录、不做系统调用。
 #   - FD 校准（列 /dev/fd，3k 个 FD 约 0.5–1 ms）在锁外进行，同一时刻只有一个线程测量，并发请求复用足够新的结果。
 #     两次校准之间，按 SQLite 连接 FD 的增量估算（只加不减，偏保守）。离软限过近时，以本次请求之后的一次测量为准。
@@ -701,29 +714,40 @@ class _CapacityLedger:
     # LLM: 锁外采样一次（Darwin 原生查询或 /dev/fd）。样本时间和 live_fd 取自采样前，这期间打开的连接可能被重复计入，
     #   估算只会偏保守。新样本与旧估算相差超过 FD 预留时计 fd_estimate_drift，并以实数为准。
     #   S3-11e：新样本元组在锁外建好，锁内只交换引用。
-    # 函数用途: 确保 FD 样本不早于 stale_before：已经够新就直接返回；否则单飞测量，并发请求排在同一把采样锁后复用结果。
-    def calibrate(self, stale_before):
+    # 函数用途: 普通预约仍排队复用测量；可续读的限时片遇忙直接退让，不跳过复测。平台无法计数时沿用原估算。
+    def calibrate(self, stale_before) -> str | None:
         sample = self.fd_sample
         if sample is not None and sample[0] >= stale_before:
-            return
-        with self.sampling:
+            return None
+        deadline = getattr(_CHECKOUT_POLICY, "fd_sample_deadline", None)
+        if not self.sampling.acquire(blocking=deadline is None):
+            return "fd_sampling_busy"
+        try:
             sample = self.fd_sample
             if sample is not None and sample[0] >= stale_before:
-                return
+                return None
             with self.lock:
                 live = self.live_fd
             started = _now()
+            if deadline is not None and started >= deadline:
+                return "fd_sampling_deadline"
             fds = _open_fds()
+            # 系统调用本身不可抢占。超片返回时既不发票也不发布迟到的采样。
+            if deadline is not None and _now() >= deadline:
+                return "fd_sampling_deadline"
             if fds is None:
-                return
+                return None
             fd_count = len(fds)
             sample = (started, fd_count, live)
             with self.lock:
                 previous, self.fd_sample = self.fd_sample, sample
+        finally:
+            self.sampling.release()
         if previous is not None:
             drift = abs(fd_count - (previous[1] + max(0, live - previous[2])))
             if drift > max(SQLITE_FD_RESERVE_COUNT, _APPLIED_LIMITS.fd_reserve):
                 health_metrics.SQLITE_ADMISSION.add("fd_estimate_drift")
+        return None
 
     # LLM: S3-11e：记账用票据上现成的计数键（锁内不分配）。墙钟窗口（ledger_hold）每次都记，语义不变：取锁之后到
     #   放锁之前；每 _LEDGER_CPU_SAMPLE_EVERY_COUNT 次预约持锁在同一窗口内再测一次本线程 CPU 时长（ledger_hold_cpu），
@@ -761,11 +785,12 @@ class _CapacityLedger:
     def reserve(self, ticket, db_limit, process_limit, source_limit):
         soft = _fd_soft_limit() if ticket.fds else None
         requested = _now()
-        if soft is not None:
-            self.calibrate(requested - FD_SAMPLE_INTERVAL_SECONDS)
+        if soft is not None and (refusal := self.calibrate(requested - FD_SAMPLE_INTERVAL_SECONDS)):
+            return refusal
         refusal, recheck = self._admit(ticket, db_limit, process_limit, source_limit, soft, decide=False)
         if recheck:
-            self.calibrate(requested)
+            if refusal := self.calibrate(requested):
+                return refusal
             refusal, _ = self._admit(ticket, db_limit, process_limit, source_limit, soft, decide=True)
         return refusal
 
@@ -1115,6 +1140,8 @@ def _reserve_waiting(path, reserve, *, deadline, wait_key, check, may_wait=None)
             try:
                 return reserve()
             except RuntimeDatabaseDeferred as refreshed:
+                if refreshed.reason not in SQLITE_READ_CAPACITY_REASONS:
+                    raise
                 refusal = refreshed
         else:
             refusal = initial
