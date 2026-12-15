@@ -111,7 +111,12 @@ from ..agent.owner_activity_index import (
     next_hint_revision,
     orphan_changes,
 )
-from ..agent.owner_scoped_pool import discovery_record_scope, shared_active_owner_registry
+from ..agent.owner_scoped_pool import (
+    ActiveOwnerRegistry,
+    OwnerScopedAgentPool,
+    discovery_record_scope,
+    shared_active_owner_registry,
+)
 from ..agent.owner_wake_discovery import (
     SCHEDULER_WARM_LEAD_SECONDS,
     OwnerWakeCursor,
@@ -232,10 +237,15 @@ def _startup_grace_active(controller) -> bool:
 # LLM: 不构造冷owner，复用原repo死亡证明/CAS；每repo失败只报warning，不阻断其它owner或retention。
 # 函数用途: 维护首拍及周期清理基础和已加载 owner 的运行欠账。
 def _cleanup_loaded_runtime_safety(agent) -> None:
-    agents = [agent]
     pool = getattr(agent, "_owner_pool", None)
-    if pool is not None:
-        agents.extend(pool.active_agents())
+    if type(pool) is OwnerScopedAgentPool:
+        with pool.maintenance_agents() as agents:
+            _cleanup_runtime_repositories([agent, *agents])
+    else:
+        _cleanup_runtime_repositories([agent, *(pool.active_agents() if pool is not None else [])])
+
+
+def _cleanup_runtime_repositories(agents):
     seen = set()
     for item in agents:
         repo = getattr(getattr(item, "subagents", None), "runtime_db", None)
@@ -5670,6 +5680,12 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         scheduler._note_gateway_scheduler_wake_ids(wake_ids)
         if wake_ids or continuable:
             self.__dict__.setdefault("_urgent_schedulers", OrderedDict())[owner_key] = None
+        if not wake_ids and getattr(self, "_owner_schedulers", {}).get(owner_key) is scheduler:
+            service = getattr(scheduler, "scheduler_service", None)
+            take = getattr(getattr(service, "_tick_progress", None), "take_settlement_check", None)
+            pool = getattr(self, "_owner_pool", None)
+            if type(pool) is OwnerScopedAgentPool and take and take():
+                pool.request_settlement_check(scheduler.runtime.agent)
 
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
     # 函数用途: 解析一次维护future的真实结果，不把异常写成成功。
@@ -5854,7 +5870,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 is_managed = managed is not None and managed.handles(owner)
                 target = managed if is_managed else pool
                 peek = getattr(target, "peek", None)
-                peeked = peek(owner) if callable(peek) else None
+                options = {"planner": True} if type(target) is OwnerScopedAgentPool else {}
+                peeked = peek(owner, **options) if callable(peek) else None
                 if not callable(peek) or peeked is not None:
                     if is_managed:
                         self._reconcile_managed_owner(managed, owner)
@@ -5862,7 +5879,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                     if peeked is None or not callable(cached_only):
                         agent = managed.get(owner) if is_managed else pool.get(owner, hard=True, touch=False)
                     else:
-                        agent = cached_only(owner, hard=True, touch=False)
+                        agent = cached_only(owner, hard=True, touch=False, **options)
                     if agent is not None:
                         if changes is not None:
                             self._attach_owner_scheduler(key, owner, target, agent, active=key in activated)
@@ -5928,7 +5945,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                     try:
                         target = _pool_for_owner(owner, pool, managed)
                         agent = future.result()
-                        if agent is None or id(agent) in missed or target.peek(owner) is not agent:
+                        options = {"planner": True} if type(target) is OwnerScopedAgentPool else {}
+                        if agent is None or id(agent) in missed or target.peek(owner, **options) is not agent:
                             registry.retry_scheduler_checks((key,), activated=activated)
                             continue
                         self._attach_owner_scheduler(key, owner, target, agent, active=key in activated)
@@ -6066,6 +6084,20 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 return self._advance_scheduler_history_repair(current, deadline)
 
             service._gateway_history_repair = advance_history
+            supervisor_ref = weakref.ref(self)
+
+            def private_settlement():
+                supervisor, current = supervisor_ref(), scheduler_ref()
+                pool = getattr(supervisor, "_owner_pool", None)
+                if (current is None or type(pool) is not OwnerScopedAgentPool
+                        or getattr(current, "_gateway_scheduler_wake_ids", ())):
+                    return False
+                instance = current.runtime.agent
+                key = pool.private_settlement_key(instance)
+                return (key is not None and supervisor._owner_schedulers.get(id(instance)) is current
+                        and supervisor._registry.settlement_only(key))
+
+            service._gateway_private_settlement = private_settlement
         return scheduler
 
     def _advance_scheduler_history_repair(self, scheduler, deadline):
@@ -6445,6 +6477,13 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             if managed:
                 self._reconcile_managed_owner(target, owner)
                 return target.get(owner)
+            if type(target) is OwnerScopedAgentPool:
+                registry = getattr(self, "_registry", None)
+                predicate = getattr(registry, "settlement_only", None)
+                # 至多 1ms，只在预热工作者认领之前。仍不明就按普通外借代构建，绝不追认。
+                options = {"timeout": 0.001} if type(registry) is ActiveOwnerRegistry else {}
+                if predicate and predicate((owner.provider, owner.owner_kind, owner.owner_id), **options):
+                    return target.warm_settlement(owner)
             return target.get(owner, hard=True, touch=False)
 
     # LLM: 规划线程只为构建让出一小段：收割已完成的预热，未完成的留在预热池继续，下拍 peek 命中后再接调度器；失败沿原 owner_build 诊断。
@@ -6616,11 +6655,15 @@ def _pin_loaded_curator_agent(
         pin = getattr(current_pool, "pin", None)
         if not callable(hard_agents) or not callable(pin):
             continue
-        if not any(item is agent for item in hard_agents()):
+        if type(current_pool) is OwnerScopedAgentPool:
+            if not current_pool.has_hard_agent(agent):
+                continue
+        elif not any(item is agent for item in hard_agents()):
             continue
         stack = ExitStack()
         try:
-            stack.enter_context(pin(agent, touch=False))
+            options = {"planner": True} if type(current_pool) is OwnerScopedAgentPool else {}
+            stack.enter_context(pin(agent, touch=False, **options))
         except BaseException:
             stack.close()
             raise

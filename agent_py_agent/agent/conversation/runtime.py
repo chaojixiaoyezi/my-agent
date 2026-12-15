@@ -7052,9 +7052,8 @@ class BackgroundMainAgentScheduler(
             supervision.provider_ready_at = self._supply_backoff.next_attempt_at
         self._wake_retry_after: dict[str, float] = {}
         self._quota_fallback_wakes: set[str] = set()
-        self._recovery_guard = BackgroundRecoveryGuard(
-            lambda: _background_recovery_checker(self.runtime)
-        )
+        # 只捕获运行时；经 self 反指调度器会让全部已退场 owner 一直等到循环回收。
+        self._recovery_guard = BackgroundRecoveryGuard(partial(_background_recovery_checker, self.runtime))
 
 
 # LLM: 只投影当前进度策略及其显式请求代次，不从等待原因正文推导调度或执行身份。

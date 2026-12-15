@@ -117,6 +117,8 @@ class _OrderedKeySweep:
     inputs: object = None
     draft: object = None
     reservation_limit: int | None = None
+    retired_generation: str | None = None
+    reviewed_retry: tuple[str, _CancelRetry] | None = None
 
 
 # LLM: 资产批量恢复照旧先做；随后收敛 owner 构造时因写锁繁忙延后的旧监控别名迁移（同一拍预算，忙则按原阶段退避重试）。
@@ -230,10 +232,40 @@ class SchedulerTickProgress:
         self._attention_scan_after = 0.0
         self.attention_request = self._attention_seen = None
         self._healthy_channels = None
+        self._retired_generation = self._attention_start_generation = None
+        self._reviewed_retry = None
         self.cancel_retries = OrderedDict()
+        self.deleted_recheck = None
+        self.deleted_write_retry = None
+        self._offered_recheck = None
+        self._cleanup_check_due = False
         self.settle_retries = {}
         self._idle_proof = None
         self._phase_index = None
+
+    def take_settlement_check(self):
+        """主拍收割本代车道后只消费一次提示，不代替退役车道的持久核验。"""
+        if self._cleanup_check_due:
+            self._cleanup_check_due = False
+            return True
+        if self.deleted_recheck is self._offered_recheck or self.cold_recheck() is None:
+            return False
+        self._offered_recheck = self.deleted_recheck
+        return True
+
+    def cold_recheck(self):
+        """等待任务查无后续、首次取消也查无任务，且没有别的在途阶段。"""
+        hint = self.deleted_recheck
+        if (hint is None or not hint.current() or self.pending() or self.settle_retries
+                or len(self.cancel_retries) != 1):
+            return None
+        retry = self.cancel_retries.get(hint.run_id)
+        if (type(retry) is not _CancelRetry or not retry.unavailable or retry.archived or retry.attempts != 1
+                or retry.held or retry.requested_at != hint.requested_at
+                or retry.attempted_at + retry.delay < hint.due):
+            # 若停止阶段配置的复查更早，仍由原实例按原时点继续，不能推迟到第二份证据。
+            return None
+        return hint
 
     def _has_pending_asset_batch(self, repo) -> bool:
         from ..assets.workspace_assets import _BATCH_FILE
@@ -271,6 +303,26 @@ class SchedulerTickProgress:
         except OSError:
             return None
 
+    def _trusted_attention_start(self, repo):
+        from ..common import cache_freshness
+
+        # A ledger read inside the coarse timestamp window cannot become a
+        # negative witness by merely aging in a paginated sweep or tick cache.
+        path = getattr(repo, "store_path", None)
+        if (path is None or not callable(getattr(repo, "_claim_store_generation", None))
+                or getattr(repo, "_bounded_store_source", None) is not None):
+            return None
+        generation = self._idle_store_generation(repo)
+        if generation is None:
+            return None
+        try:
+            st = path.stat(follow_symlinks=False)
+        except OSError:
+            return None
+        if not cache_freshness.cache_entry_trustworthy(max(st.st_mtime_ns, st.st_ctime_ns)):
+            return None
+        return generation if self._idle_store_generation(repo) == generation else None
+
     def _has_pending_recovery_intent(self, repo) -> bool:
         from ..runtime_db.recovery_guard import runtime_db_recovery_pending
 
@@ -280,11 +332,44 @@ class SchedulerTickProgress:
                 return True
         return False
 
+    def _supervision_idle(self, service, repo, generation):
+        from .active_run_closeout import RoundSupervision
+
+        supervisor = getattr(service, "round_supervision", None)
+        repair = getattr(service, "_gateway_history_repair", None)
+        if supervisor is None and repair is None:
+            return True
+        if (generation is None or generation != self._retired_generation or not callable(repair)
+                or type(supervisor) is not RoundSupervision or supervisor.agent.scheduler_repository is not repo
+                or supervisor.future is not None):
+            return False
+        # Only a completed, empty check for this exact ledger can stand in for the watchdog.
+        # A delayed deadline is still work; completed futures have to be harvested as well.
+        if supervisor._generation == generation and supervisor._next_at != 0:
+            return False
+        hint = getattr(repo, "_round_check_hint", None)
+        if hint is not None:
+            if not isinstance(hint, tuple) or len(hint) != 2:
+                return False
+            if hint[0] == generation:
+                return hint[1] == 0
+        return supervisor._generation == generation and supervisor._next_at == 0
+
+    def _retry_idle(self, generation):
+        # Preserve the retry ledger and its ordinary expiry. Only a single, unchanged
+        # frozen entry can be rechecked in constant time against this generation's review.
+        if not self.cancel_retries:
+            return True
+        if (generation is None or generation != self._retired_generation
+                or self._reviewed_retry is None or len(self.cancel_retries) != 1):
+            return False
+        key, retry = self._reviewed_retry
+        return self.cancel_retries.get(key) is retry
+
     def _try_idle_fast_path(self, service, repo, *, now) -> bool:
         proof = self._idle_proof
-        if (proof is None or self.phase or self.pending() or self.cancel_retries
-                or getattr(service, "round_supervision", None) is not None
-                or getattr(service, "_gateway_history_repair", None) is not None
+        if (proof is None or self.pending() or not self._retry_idle(proof[0])
+                or not self._supervision_idle(service, repo, proof[0])
                 or getattr(repo, "_monitor_aliases_deferred", False)):
             return False
         store_gen, history_token, next_due_at, attention_seen = proof
@@ -306,10 +391,7 @@ class SchedulerTickProgress:
 
     def _record_idle_proof(self, service, repo) -> None:
         self._idle_proof = None
-        if (self.cancel_retries or self.history_pending
-                or getattr(service, "round_supervision", None) is not None
-                or getattr(service, "_gateway_history_repair", None) is not None
-                or getattr(repo, "_monitor_aliases_deferred", False)):
+        if self.history_pending or getattr(repo, "_monitor_aliases_deferred", False):
             return
         claim_gen = getattr(repo, "_claim_store_generation", None)
         hist_index = getattr(repo, "_history_index", None)
@@ -320,10 +402,15 @@ class SchedulerTickProgress:
         if self._has_pending_asset_batch(repo) or self._has_pending_recovery_intent(repo):
             return
         store = source.store
-        if store.get("runs"):
+        generation = getattr(source, "generation", None)
+        if (store.get("runs") or generation is None or not self._retry_idle(generation)
+                or not self._supervision_idle(service, repo, generation)):
             return
         min_due = math.inf
-        for job in (store.get("jobs") or {}).values():
+        # The ordinary bounded attention sweep already visited these tombstones. Never
+        # enumerate them again at the end of a gateway tick.
+        jobs = {} if self._retired_generation == generation else store.get("jobs") or {}
+        for job in jobs.values():
             if not isinstance(job, Mapping) or job.get("status") != "active":
                 continue
             if job.get("event_source") or job.get("event_source_state") or job.get("rules"):
@@ -370,9 +457,15 @@ class SchedulerTickProgress:
         planner_repair = None if direct_history else getattr(service, "_gateway_history_repair", None)
         advance_history = planner_repair or repo._advance_history_index_slice
         history = ("history", lambda page: advance_history(deadline=deadline))
+        supervisor = getattr(service, "round_supervision", None)
         if self.phase == 0:
             self._history_offered = False
-        supervisor = getattr(service, "round_supervision", None)
+            self._attention_start_generation = None
+            if (not idle and supervisor is not None and callable(getattr(service, "_gateway_history_repair", None))
+                    and self.after.get("attention") is None and time.monotonic() < deadline
+                    and (self.attention_request is not self._attention_seen
+                         or time.monotonic() >= self._attention_scan_after)):
+                self._attention_start_generation = self._trusted_attention_start(repo)
         # 让出一个分片不代表上一页已提交。保留下一阶段的游标，不能让本拍
         # 自己的监督写入把到期预留送进锁忙退避。其它 owner 仍可继续。
         future = getattr(supervisor, "future", None)
@@ -513,6 +606,7 @@ class SchedulerTickProgress:
     def _publish_pending_attention(self, service, page, *, now=None):
         from ..conversation.background_delivery import held_notice_releases
         from .monitor_attention import notice_needs_rearm, rearm_notices, retryable_notices
+        from .monitor_state import cancellation_pending
 
         # 只在原有有界扫描中消费请求。跨页期间收到的新请求留到下一轮。
         if page.after is None:
@@ -522,10 +616,35 @@ class SchedulerTickProgress:
             page.after = _OrderedKeySweep(inputs=request)
         sweep = page.after
         repo = service.repository
-        candidates = page.prepare_keys(
-            lambda: repo._tick_store_view(page)["jobs"].items(),
-            lambda job_id, raw: ((job_id,),) if retryable_notices(raw, include_held=True) else (),
-        )
+
+        def load_jobs():
+            store = repo._tick_store_view(page)
+            source = getattr(repo, "_bounded_store_source", None)
+            if (self._attention_start_generation is not None and getattr(source, "store", None) is store
+                    and getattr(source, "generation", None) == self._attention_start_generation
+                    and not store.get("runs") and not store.get("stall_batch")
+                    and not store.get("health_dispatch") and not store.get("health_due")):
+                sweep.retired_generation = getattr(source, "generation", None)
+            return store["jobs"].items()
+
+        def attention_keys(job_id, raw):
+            if (sweep.retired_generation is not None
+                    and (sweep.retired_generation != self._retired_generation or len(self.cancel_retries) == 1)):
+                if (not isinstance(raw, Mapping) or raw.get("status") != "deleted"
+                        or raw.get("next_run_at") != 0 or raw.get("pending_rounds")
+                        or raw.get("job_id") != job_id or raw.get("owner") != repo.owner
+                        or cancellation_pending(raw) or repo._parse_job(raw)[0] is None):
+                    sweep.retired_generation = None
+                elif len(self.cancel_retries) == 1:
+                    # Parsing above checked every receipt's run membership, cap and outcome time.
+                    key, retry = next(iter(self.cancel_retries.items()))
+                    check = raw.get("cancel_cleanup_checks", {}).get(key)
+                    if (type(retry) is _CancelRetry and check and check.get("outcome") == "unknown"
+                            and check.get("attempts") == retry.attempts):
+                        sweep.reviewed_retry = key, retry
+            return ((job_id,),) if retryable_notices(raw, include_held=True) else ()
+
+        candidates = page.prepare_keys(load_jobs, attention_keys)
         if candidates is None:
             return
         if not candidates:
@@ -559,6 +678,8 @@ class SchedulerTickProgress:
                         continue
         if page.after is None:
             self._attention_seen = sweep.inputs
+            self._retired_generation = sweep.retired_generation
+            self._reviewed_retry = sweep.reviewed_retry if sweep.retired_generation is not None else None
             self._attention_scan_after = time.monotonic() + _ATTENTION_WAKE_SCAN_INTERVAL_SECONDS
 
     def _adapter_recovered(self, service):
@@ -628,6 +749,8 @@ class _CancelRetry:
     delay: float
     # 退避到上限后系统结清时，旧执行可能仍在而已扣留过一次（下一次到上限的重试仍不齐即结清）。
     held: bool = False
+    archived: bool = False
+    unavailable: bool = False
 
 
 @dataclass(frozen=True)
@@ -719,7 +842,8 @@ def _reconcile_waiting_page(service, page, *, retries, now):
                 OwnerQuotaExceeded, OwnerQuotaUnavailable):
             raise
         except SchedulerTickBudgetExhausted as exc:
-            if not fair_share:
+            pending = getattr(getattr(service, "_tick_progress", None), "deleted_write_retry", None)
+            if not fair_share or (pending and pending.run_id == run_id):
                 # 前面的运行用掉了本片：原阶段下一拍用整片从这一条续做。
                 raise
             _defer_settlement(retries, run_id, exc)
@@ -785,6 +909,11 @@ def _retry_cancellations(service, *, page=None, retries=None, now=None):
                 page.attention_recheck_due = True
         else:
             repo.record_cancel_cleanup(draft.run["run_id"], confirmed=True, proof=draft)
+            # 事务也可能因换代而拒绝旧回执。只催一次取证，绝不从返回值推定已经结案。
+            if getattr(draft, "active", True) is False and isinstance(
+                progress := getattr(service, "_tick_progress", None), SchedulerTickProgress,
+            ):
+                progress._cleanup_check_due = True
             page.after.draft = None
         page.examined = 1
         page.complete_keys()
@@ -816,7 +945,13 @@ def _retry_cancellations(service, *, page=None, retries=None, now=None):
         requested_at = run.get("cancel_requested_at")
         current = time.monotonic()
         previous = retries.get(run_id)
-        if previous is not None and previous.requested_at != requested_at:
+        archived = run.get("status") in _TERMINAL_RUN_STATUSES
+        # 活动期查无任务的停止尝试不能让刚归档的同一轮再等一次退避。
+        # 同阶段重试、已持有的资源和归档清理的人工复核上限仍沿用原规则。
+        if previous is not None and (previous.requested_at != requested_at
+                                     or (archived and previous.unavailable and not previous.archived
+                                         and not previous.held
+                                         and run.get("error_code") == "SCHEDULED_DELETED_JOB_TASK_ABSENT")):
             previous = None
         if previous is not None and current < previous.attempted_at + min(previous.delay, maximum):
             continue
@@ -835,14 +970,17 @@ def _retry_cancellations(service, *, page=None, retries=None, now=None):
                 facts = service.cancellation_handler(run)
             finally:
                 if not (isinstance(facts, dict) and facts.get('cleanup_in_flight')):
-                    retries[run_id] = _CancelRetry(requested_at, time.monotonic(), attempts, delay, held)
+                    unavailable = (isinstance(facts, dict) and not archived and not held
+                                   and run.get("status") == "waiting" and run.get("cancel_initiated_by") != "system"
+                                   and facts.get("error_code") == "SCHEDULER_TASK_UNAVAILABLE")
+                    retries[run_id] = _CancelRetry(requested_at, time.monotonic(), attempts, delay, held,
+                                                   archived, unavailable)
                     retries.move_to_end(run_id)
         # 仍在同一次物理清理中，不把轮询计作一次失败重试，也不能提前签收。
         if isinstance(facts, dict) and facts.get('cleanup_in_flight'):
             continue
         # 退避到上限时复核等待轮次和仍有取消墓碑的归档轮次，后者只清墓碑。
         settle = getattr(service, "cancel_settlement_handler", None)
-        archived = run.get("status") in _TERMINAL_RUN_STATUSES
         processes_confirmed = isinstance(facts, dict) and facts.get('round_processes_confirmed') is True
         if (not receipts and (saturated or (archived and processes_confirmed))
                 and settle is not None and (archived or run.get("status") == "waiting")):
@@ -851,6 +989,9 @@ def _retry_cancellations(service, *, page=None, retries=None, now=None):
             if cleanup := outcome.get("cleanup_proof"):
                 receipts.append(cleanup)
             if outcome.get("settled"):
+                # 等待轮已结清归档，这条停止退避已用完。归档墓碑下次访问即按新观察复核，
+                # 不再空等一整个退避上限；owner 也不必为它常驻。
+                retries.pop(run_id, None)
                 if not outcome.get("job_deleted"):
                     # 本轮结清后，提醒走原会话车道投递，避免外部延迟耗尽调度写回预算。
                     page.after.draft = _AttentionWake(run["job_id"])

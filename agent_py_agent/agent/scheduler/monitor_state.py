@@ -201,6 +201,35 @@ def validate_monitor(job):
             raise ScheduleValidationError('监控运行字段无效')
 
 
+def cancellation_pending(job):
+    """Only unconfirmed stop work needs a worker. Bounded, manual-review receipts remain durable."""
+    if not isinstance(job, Mapping):
+        return False
+    pending = job.get('cancel_pending_run_ids', ())
+    checks = job.get('cancel_cleanup_checks', {})
+    if not isinstance(pending, (list, tuple)) or not isinstance(checks, Mapping):
+        return True
+    for key in pending:
+        check = checks.get(key) if isinstance(key, str) else None
+        if not isinstance(check, Mapping) or check.get('outcome') != 'unknown':
+            return True
+    return False
+
+
+def _prune_deleted_health(store):
+    # health_due is a projection, not notice history. Do not edit the original transaction's mapping.
+    due = store.get('health_due')
+    jobs = store.get('jobs')
+    if isinstance(due, dict) and due and isinstance(jobs, dict) and isinstance(store.get('owner'), Mapping):
+        def obsolete(key):
+            job = jobs.get(key)
+            return (isinstance(job, Mapping) and job.get('status') == 'deleted'
+                    and job.get('job_id') == key and job.get('owner') == store.get('owner'))
+
+        store['health_due'] = {key: at for key, at in due.items() if not obsolete(key)}
+    return store
+
+
 # LLM: 只在写 store.json 时调用，不改内存账本。规则内 failure_streak 是运行计数，移到监控顶层映射；本版本新增且
 #   取缺省值 None 的定义字段(规则 postcheck、job/规则 policy.on_failure)不落盘，读回时由下方还原为同一缺省值。旧版本的
 #   严格白名单(3db9d1300 拒绝未知规则/策略字段→SCHEDULER_JOB_INVALID，日志 actual_type=mappingproxy 只是冻结快照的
@@ -210,7 +239,7 @@ def persisted_store(store):
     jobs = store.get('jobs')
     if not isinstance(jobs, dict):
         return store
-    return {**store, 'jobs': {identifier: _persisted_job(job) for identifier, job in jobs.items()}}
+    return _prune_deleted_health({**store, 'jobs': {key: _persisted_job(job) for key, job in jobs.items()}})
 
 
 def _persisted_definition(entry, *, rule):
@@ -263,7 +292,7 @@ def restore_persisted_store(store):
                 rule.setdefault('postcheck', None)
                 if isinstance(streaks, dict) and 'failure_streak' not in rule and str(rule.get('id')) in streaks:
                     rule['failure_streak'] = streaks[str(rule.get('id'))]
-    return store
+    return _prune_deleted_health(store)
 
 
 # LLM: 对规则的修改仅影响未来预留；旧单任务显式迁移为 rule1 并保留时间、统计和 checkpoint，来源不可改绑。

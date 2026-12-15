@@ -22,7 +22,7 @@ from bisect import bisect_right
 from collections import OrderedDict, deque
 from concurrent.futures import Future
 from contextlib import ExitStack, closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -40,8 +40,10 @@ from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..contracts.optimization_contracts import StoreSchemaNewerError, require_schema_generation
 from ..io.bounded_directory import directory_generation, directory_page
+from ..owner_scoped_pool import DetachedSettlement, OwnerScopedAgentPool
 from ..runtime_errors import DataCorruptionError
 from ..settings.config import AgentConfig
+from ..user_space.runtime_paths import RuntimePathResolution
 from ..user_space.storage_lanes import (
     STORAGE_LANE_SLICE_BYTES,
     STORAGE_LANE_SLICE_ENTRIES,
@@ -156,7 +158,7 @@ def _glibc_malloc_trim():
         return None
 
 
-# 从一次回收结束到下一次扫描至少相隔五秒。
+# 全池轮转之间至少五秒。单户写回提示不改变轮转时刻。
 _OWNER_RETIRE_PERIOD_SECONDS = 5.0
 _LOG = logging.getLogger(__name__)
 
@@ -171,6 +173,9 @@ class _OwnerIdleObservation:
     used_at: float
     observed_at: float
     early: bool
+    settling: bool = False
+    recheck: object = None
+    targeted: bool = False
 
 
 @dataclass
@@ -179,8 +184,11 @@ class _OwnerRetireMaintenance:
     future: Future | None = None
     checking: bool = False
     next_pool: int = 0
+    targeted: bool = False
     kept_until: OrderedDict = field(default_factory=OrderedDict)
     deferred: list[_OwnerIdleObservation] = field(default_factory=list)
+    # 单飞工位续办一批已核验的连接；只留路径，不跨批积压或持有 Agent。
+    pending_databases: list[tuple[str, Path]] = field(default_factory=list)
 
 
 # LLM: 只剩孤儿残留的 owner 没有唤醒硬事实，退役取证会判它可退；调度器的孤儿回收还有在途分片（含已完成未收割的）或
@@ -196,6 +204,13 @@ def _owner_has_active_orphan_reclaim(supervisor: object, agent_id: int) -> bool:
 def _owner_retirement_busy(supervisor, agent_id):
     future = supervisor._curator_inflight.get(agent_id)
     busy = getattr(supervisor, "_owner_retirement_busy", None) or supervisor._active_threads_for_owner
+    scheduler = (getattr(supervisor, "_owner_schedulers", None) or {}).get(agent_id)
+    service = getattr(scheduler, "scheduler_service", None)
+    round_job = getattr(service, "round_supervision", None)
+    for task in (round_job, getattr(scheduler, "_wake_reconcile_job", None)):
+        pending = getattr(task, "future", None)
+        if pending is not None and not pending.done():
+            return True
     return (future is not None and not future.done()) or busy(agent_id) \
         or _owner_has_active_orphan_reclaim(supervisor, agent_id)
 
@@ -206,6 +221,7 @@ def _scan_owner_retirement(supervisor, maintenance, seconds, started):
     cutoff = started - min(seconds, OWNER_MEMORY_PRESSURE_IDLE_SECONDS)
     deadline = started + STORAGE_LANE_SLICE_MS / 1000
     observations = []
+    settling = getattr(getattr(supervisor, "_registry", None), "settlement_only", None)
     scanned_bytes = 0
     for _ in range(min(sum(remaining), STORAGE_LANE_SLICE_ENTRIES, 16)):
         if time.monotonic() >= deadline or scanned_bytes >= STORAGE_LANE_SLICE_BYTES:
@@ -216,7 +232,8 @@ def _scan_owner_retirement(supervisor, maintenance, seconds, started):
         maintenance.next_pool = 1 - index
         remaining[index] -= 1
         pool = pools[index]
-        row = pool.scan_idle(started - seconds if index else cutoff)
+        # 同一轮转、同一 16 户上限。先取未租用版本，再按身份决定年龄下限，避免另扫一次池。
+        row = pool.scan_idle(started)
         if row is None:
             remaining[index] = 0
             if not any(remaining):
@@ -227,16 +244,63 @@ def _scan_owner_retirement(supervisor, maintenance, seconds, started):
         if candidate is None or scanned_bytes > STORAGE_LANE_SLICE_BYTES:
             continue
         _, version, used_at = candidate
+        owner = ("local", "user", key[0]) if index else key
+        cold = settling is not None and settling(owner)
+        if not cold and used_at > (started - seconds if index else cutoff):
+            continue
         agent = version.agent if index else version
         if _owner_retirement_busy(supervisor, id(agent)):
             continue
-        owner = ("local", "user", key[0]) if index else key
         if maintenance.kept_until.get((owner, used_at), 0) > started:
             continue
-        observations.append(_OwnerIdleObservation(
-            pool, key, owner, agent, version, used_at, started, used_at > started - seconds,
-        ))
+        # 纯收尾户无用户闲置期：仍要核完原持久事实、忙状态、租用与身份版本。
+        observed = _OwnerIdleObservation(
+            pool, key, owner, agent, version, used_at, started, not cold and used_at > started - seconds, cold,
+        )
+        # 只在主拍确认无在途阶段时看调度续点；异步车道只拿不可变提示和持久快照。
+        hint = _cold_recheck(observed)
+        observations.append(replace(observed, recheck=hint) if hint else observed)
     return observations
+
+
+def _changed_settlements(supervisor, started):
+    """只取首证或签收发生变化的席位，不为一个回执提前遍历其它空闲户。"""
+    pool = getattr(supervisor, "_owner_pool", None)
+    if type(pool) is not OwnerScopedAgentPool:
+        return []
+    rows = []
+    scanned_bytes = 0
+    for key, agent, used_at in pool.take_settlement_checks(min(STORAGE_LANE_SLICE_ENTRIES, 16)):
+        scanned_bytes += sum(len(str(part).encode("utf-8", errors="surrogatepass")) for part in key)
+        if scanned_bytes > STORAGE_LANE_SLICE_BYTES or time.monotonic() - started >= STORAGE_LANE_SLICE_MS / 1000:
+            break
+        if (used_at > started or not supervisor._registry.settlement_only(key)
+                or _owner_retirement_busy(supervisor, id(agent))):
+            continue
+        observation = _OwnerIdleObservation(pool, key, key, agent, agent, used_at, started, False, True, targeted=True)
+        rows.append(replace(observation, recheck=_cold_recheck(observation)))
+    return rows
+
+
+def _cold_recheck(candidate):
+    if not candidate.settling or type(candidate.pool) is not OwnerScopedAgentPool:
+        return None
+    service = getattr(candidate.agent, "scheduler_service", None)
+    if getattr(getattr(service, "round_supervision", None), "future", None) is not None:
+        return None
+    progress = getattr(service, "_tick_progress", None)
+    check = getattr(progress, "cold_recheck", None)
+    return check() if check else None
+
+
+def _matching_recheck(candidate, hint):
+    repo = candidate.agent.scheduler_repository
+    try:
+        return (repo._claim_store_generation() == hint.generation
+                and candidate.agent.conversation_store.tasks.load(hint.run_id) is None
+                and hint.current())
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def _verify_owner_retirement(observations, kept_until):
@@ -268,16 +332,31 @@ def _verify_owner_retirement(observations, kept_until):
         home = getattr(getattr(candidate.agent, "home_paths", None), "owner_home_dir", None)
         store = getattr(candidate.agent, "conversation_store", None)
         current_store = getattr(getattr(store, "storage", None), "root", None)
+        hint = candidate.recheck
+        options = {"recheck": hint} if hint else {}
         state = owner_retirement_readiness(
-            Path(home), current_store=current_store, deadline=deadline,
+            Path(home), current_store=current_store, deadline=deadline, **options,
         ) if home else None
+        if state is OwnerRetirementState.RECHECK:
+            if hint and _matching_recheck(candidate, hint) and time.monotonic() < deadline:
+                releasable.append(candidate)
+            continue
         if state is OwnerRetirementState.SETTLED:
+            if hint:
+                candidate = replace(candidate, recheck=None)
             releasable.append(candidate)
             continue
         if state is OwnerRetirementState.UNKNOWN:
+            if index and candidate.settling:
+                # 本户只拿到上一户用剩的尾片。下一拍首位给足一片；首位仍未知就回常规轮转。
+                observations.extend(regular[index:])
+                break
             # 取证没下结论（本拍预算用尽、证据分片未完或读错）不等于仍有工作：不进保留冷却，下一轮扫描到时接着取证。
             continue
         # 有工作的 owner 进保留冷却，常规空闲与压力逐出共用。新活动更新 used_at 后重新复核。
+        if candidate.settling:
+            # 下次仍按原五秒节拍、每批 75ms 的上限取证，不能让一次看到“尚未收完”白占席位整分钟。
+            continue
         key = (candidate.owner, candidate.used_at)
         kept_until.pop(key, None)
         kept_until[key] = time.monotonic() + OWNER_MEMORY_PRESSURE_RECHECK_SECONDS
@@ -304,14 +383,29 @@ def _detach_owner_retirement(supervisor, candidates, detached):
     for candidate in candidates:
         if _owner_retirement_busy(supervisor, id(candidate.agent)):
             continue
+        if candidate.recheck is not None and _cold_recheck(candidate) is not candidate.recheck:
+            continue
         retired = None
 
         def detach():
             nonlocal retired
-            retired = candidate.pool.detach_idle(candidate.key, candidate.version, candidate.used_at, blocking=False)
+            private = candidate.settling and type(candidate.pool) is OwnerScopedAgentPool
+            options = {"settlement": True} if private else {}
+            if candidate.targeted or candidate.recheck is not None:
+                options["require_private"] = True
+            retired = candidate.pool.detach_idle(
+                candidate.key, candidate.version, candidate.used_at, blocking=False, **options,
+            )
             return retired is not None
 
-        if supervisor._registry.discard_idle(candidate.owner, candidate.observed_at, detach=detach, blocking=False):
+        options = {"closing": candidate.version} if candidate.settling else {}
+        if candidate.recheck is not None:
+            options["recheck_at"] = candidate.recheck.due
+        if supervisor._registry.discard_idle(candidate.owner, candidate.observed_at, detach=detach, blocking=False,
+                                             **options):
+            if isinstance(retired, DetachedSettlement):
+                scheduler = supervisor._owner_schedulers.get(id(candidate.agent))
+                retired = replace(retired, runtime=getattr(scheduler, "runtime", None))
             detached.setdefault(candidate.pool, []).append(retired)
             early += candidate.early
             # 摘除即走主拍原退场收尾；随后的退场通知对同一实例只是空操作。
@@ -320,21 +414,148 @@ def _detach_owner_retirement(supervisor, candidates, detached):
     return early
 
 
-def _finish_owner_retirement(supervisor, ready, detached, detach_stats, gate, facts_ms, seconds, slow_seconds):
+def _retire_detached_owner_index(agent, observed_at):
+    """只扫已摘除实例的私有索引栈。借用和重新归还由原池在条目锁内按摘除前的时刻复核。"""
+    paths = getattr(agent, "home_paths", None)
+    home = getattr(paths, "owner_home_dir", None)
+    resolution = getattr(agent, "runtime_path_resolution", None)
+    if not isinstance(home, Path) or not home.is_absolute() or not isinstance(resolution, RuntimePathResolution):
+        return
+    # 使用本实例构造时按实际工作区解析的原快照，不从 owner 的固定服务目录另猜索引根。
+    if resolution.reason != "owner_home_runtime" or "subagent_workspace" in resolution.explicit_overrides:
+        return
+    workspace = resolution.paths.get("subagent_workspace")
+    manager = getattr(agent, "subagents", None)
+    if not isinstance(workspace, Path) or not workspace.is_relative_to(home) or ".." in workspace.parts:
+        return
+    if getattr(manager, "home_paths", None) is not paths or workspace != getattr(manager, "workspace", None):
+        return
+    index = getattr(getattr(manager, "persistence", None), "run_index", None)
+    path = workspace / ".run-index.sqlite3"
+    if getattr(index, "workspace", None) == workspace and getattr(index, "path", None) == path:
+        from ..io.sqlite_pool import retire_idle_connections
+
+        retire_idle_connections(path=path, now=observed_at)
+
+
+def _retire_detached_owner_capacity(agent, deferred=None):
+    """容量库走共享的 SQLite 池，按该户路径换代；借用者仍可用到本次归还。"""
+    from ..contracts.owner_capacity_residual import (
+        OWNER_CAPACITY_DATABASE_NAME,
+        owner_capacity_directory,
+    )
+    from ..io.sqlite_pool import invalidate
+
+    paths = getattr(agent, "home_paths", None)
+    manager = getattr(agent, "subagents", None)
+    home = getattr(paths, "owner_home_dir", None)
+    workspace = getattr(paths, "owner_workspace_dir", None)
+    if (not isinstance(home, Path) or not home.is_absolute() or ".." in home.parts
+            or workspace != home / "workspace" or getattr(manager, "home_paths", None) is not paths):
+        return
+    directory = owner_capacity_directory(workspace)
+    index = getattr(getattr(manager, "persistence", None), "run_index", None)
+    if getattr(index, "capacity_directory", directory) == directory:
+        path = directory / OWNER_CAPACITY_DATABASE_NAME
+        if deferred is None:
+            invalidate(path)
+        else:
+            deferred.append(("capacity", path))
+
+
+def _retire_detached_owner_runtime_db(agent, deferred=None):
+    """已判定可退场、已摘除实例的权威 runtime.db：关闭跨线程停放栈里该库的连接。
+
+    停放连接不属于任何线程，也不随实例关闭；owner 不再常驻后只占缓存名额、FD 和连接内存。
+    退役只换该库停放代次：仍借出的连接归还时直接关闭，下次需要时按原路径重开。不等待、不加锁。
+    """
+    paths = getattr(agent, "home_paths", None)
+    home = getattr(paths, "owner_home_dir", None)
+    manager = getattr(agent, "subagents", None)
+    if not isinstance(home, Path) or not home.is_absolute() or getattr(manager, "home_paths", None) is not paths:
+        return
+    from ..runtime_db.recovery_guard import retire_parked_runtime_connections
+    from ..runtime_db.schema import runtime_db_path
+
+    # 只认本实例按自己 owner home 挂载的权威库，不从其它目录另猜。
+    path = runtime_db_path(home)
+    if getattr(getattr(manager, "runtime_db", None), "db_path", None) == path:
+        absolute = Path(os.path.abspath(path))
+        if deferred is None:
+            retire_parked_runtime_connections(absolute)
+        else:
+            deferred.append(("runtime", absolute))
+
+
+def _finish_parked_databases(pending):
+    """续办上批未进入预算的连接换代。每个路径只尝试一次，失败留给原存储清退。"""
+    from ..io.sqlite_pool import invalidate
+    from ..runtime_db.recovery_guard import retire_parked_runtime_connections
+
+    deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+    while pending and time.monotonic() < deadline:
+        kind, path = pending.pop()
+        try:
+            if kind == "capacity":
+                invalidate(path)
+            else:
+                retire_parked_runtime_connections(path)
+        except Exception as exc:
+            _LOG.warning("GATEWAY_OWNER_DB_RETIRE_FAILED kind=%s error_type=%s", kind, type(exc).__name__)
+    return time.monotonic()
+
+
+def _finish_owner_retirement(supervisor, ready, detached, detach_stats, gate, facts_ms, seconds, slow_seconds,
+                             observed_at):
     ready.wait()
     early, evict_ms = detach_stats
     started = time.monotonic()
     released = 0
+    maintenance = getattr(supervisor, "_owner_retire_maintenance", None)
+    pending = getattr(maintenance, "pending_databases", None)
+    finish = getattr(getattr(supervisor, "_registry", None), "finish_settlement_close", None)
+    deadline = started + STORAGE_LANE_SLICE_MS / 1000
     for pool, entries in detached.items():
-        for entry in entries:
+        entries.reverse()
+        while entries:
+            entry = entries.pop()
+            private = isinstance(entry, DetachedSettlement)
+            runtime = entry.runtime if private else None
+            if private:
+                entry = entry.agent
             released += 1
             try:
-                pool.close_idle([entry])
-            except Exception as exc:
-                _LOG.warning("GATEWAY_OWNER_RETIRE_CLOSE_FAILED error_type=%s detached=true", type(exc).__name__)
-        entries.clear()
-    # entries 已清空，避免下一段堆回收仍持有最后一个对象。
-    entry = None
+                try:
+                    pool.close_idle([entry])
+                except Exception as exc:
+                    _LOG.warning("GATEWAY_OWNER_RETIRE_CLOSE_FAILED error_type=%s detached=true", type(exc).__name__)
+                    continue
+                managed = pool is getattr(supervisor, "_managed_owner_pool", None)
+                agent = entry.agent if managed else entry
+                if time.monotonic() < deadline:
+                    try:
+                        _retire_detached_owner_index(agent, observed_at)
+                    except Exception as exc:
+                        _LOG.warning("GATEWAY_OWNER_INDEX_RETIRE_FAILED error_type=%s", type(exc).__name__)
+                for clean in (_retire_detached_owner_runtime_db, _retire_detached_owner_capacity):
+                    try:
+                        if time.monotonic() < deadline:
+                            clean(agent)
+                        elif pending is not None:
+                            clean(agent, pending)
+                    except Exception as exc:
+                        _LOG.warning("GATEWAY_OWNER_DB_RETIRE_FAILED lane=%s error_type=%s",
+                                     clean.__name__, type(exc).__name__)
+                if private:
+                    # 仅独占冷代可走临时 worker 的拆环路径。先交接 DB 路径，且不得在池锁内关闭。
+                    try:
+                        agent.dispose_closed_settlement_references(runtime)
+                    except Exception as exc:
+                        _LOG.warning("GATEWAY_OWNER_RETIRE_DISPOSE_FAILED error_type=%s", type(exc).__name__)
+            finally:
+                if finish is not None:
+                    finish(entry)
+                agent = entry = runtime = None
     evict_close_ms = evict_ms + (time.monotonic() - started) * 1000
     gc_ms = trim_ms = 0.0
     if early and gate is not None:
@@ -374,7 +595,7 @@ def tick_owner_retirement(supervisor, *, slow_seconds: float) -> None:
             ready, detached, detach_stats = threading.Event(), {}, [0, 0.0]
             maintenance.future = maintenance.executor.submit(
                 _finish_owner_retirement, supervisor, ready, detached, detach_stats, gate, facts_ms, seconds,
-                slow_seconds,
+                slow_seconds, now,
             )
             maintenance.checking = False
             started = time.monotonic()
@@ -385,20 +606,34 @@ def tick_owner_retirement(supervisor, *, slow_seconds: float) -> None:
                 detach_stats[1] = (time.monotonic() - started) * 1000
                 ready.set()
             return
-        supervisor._next_owner_retire_at = result + _OWNER_RETIRE_PERIOD_SECONDS
+        if maintenance.pending_databases:
+            maintenance.future = maintenance.executor.submit(_finish_parked_databases, maintenance.pending_databases)
+            return
+        # 前一片尚未核查的冷候选已占席；下一拍仍按 75ms 单飞续做，不等下一次全池轮转。
+        if not maintenance.targeted:
+            resume = any(item.settling for item in maintenance.deferred)
+            supervisor._next_owner_retire_at = result if resume else result + _OWNER_RETIRE_PERIOD_SECONDS
     if seconds <= 0:
         if maintenance is not None:
             maintenance.deferred.clear()
         return
-    if now < supervisor._next_owner_retire_at:
-        return
+    targeted = now < supervisor._next_owner_retire_at
+    changed = []
+    if targeted and not (maintenance and maintenance.targeted and maintenance.deferred):
+        if maintenance and maintenance.deferred:
+            return
+        changed = _changed_settlements(supervisor, now)
+        if not changed:
+            return
     if maintenance is None:
         maintenance = supervisor._owner_retire_maintenance = _OwnerRetireMaintenance(
             DurableDaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="bg-owner-retire"),
         )
     candidates = maintenance.deferred
     if not candidates:
-        candidates = _scan_owner_retirement(supervisor, maintenance, seconds, now)
+        # 点查不改常规扫描周期；连续写回也不能让普通 owner 饥饿。
+        maintenance.targeted = targeted
+        candidates = changed if targeted else _scan_owner_retirement(supervisor, maintenance, seconds, now)
         maintenance.deferred = candidates
     if candidates:
         maintenance.checking = True

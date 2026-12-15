@@ -48,7 +48,7 @@ from enum import Enum
 from fnmatch import fnmatchcase
 from pathlib import Path
 from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
-from typing import Any
+from typing import Any, Literal
 
 from .common import bounded_walk, nofollow_fs
 from .common.bounded_byte_cache import ShardedByteBudgetCache
@@ -202,6 +202,7 @@ class _ActivityDiscovery:
         self._priority_tail = None
         self._priority_cursor = None
         self._priority_refresh = False
+        self._retired_ledgers = OrderedDict()
         self.revisions = None
         self._scan_stamp = None
         self._page_lock = threading.Lock()
@@ -358,7 +359,7 @@ class _ActivityDiscovery:
             self._sweep_failed |= page.incomplete
         disk = page.targets if page else ()
         cursor = page.next_cursor if page else None
-        seen, hard, soft, revisions = set(), [], [], []
+        seen, hard, soft, revisions, settling = set(), [], [], [], []
         # 每轮至少一对：不让常驻到期提示饿死未索引尾部，也不让旧目录阻塞优先提示。
         for offset in range(max(len(priorities), len(disk))):
             if self._shared_sweep and offset and (
@@ -388,8 +389,10 @@ class _ActivityDiscovery:
                 kind = self._probe(key, target)
                 if self._closed.is_set():
                     return OwnerWakeDiscoveryPage((), after_cursor, len(seen))
-                if kind == "hard":
+                if kind in ("hard", "settling"):
                     hard.append(target.identity)
+                    if kind == "settling":
+                        settling.append(target.identity)
                 elif kind == "soft":
                     soft.append(target.identity)
                     revisions.append(_soft_revision(target.home_dir))
@@ -417,7 +420,8 @@ class _ActivityDiscovery:
             cursor = ("", "", "")
         if not pending:
             self._priority_refresh = False
-        return OwnerWakeDiscoveryPage((*hard, *soft), cursor, len(seen), tuple(hard), tuple(soft), tuple(revisions))
+        return OwnerWakeDiscoveryPage((*hard, *soft), cursor, len(seen), tuple(hard), tuple(soft), tuple(revisions),
+                                      tuple(settling))
 
     def _priority_hint(self, owners_dir, key):
         from .owner_activity_index import next_hint_revision
@@ -459,7 +463,24 @@ class _ActivityDiscovery:
             return None
         return OwnerHomeDiscoveryTarget(identity, home)
 
-    def _observe_future_schedule(self, key, home, payload, publication):
+    @staticmethod
+    def _ledger_revision(home):
+        from .common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
+
+        try:
+            path = home / "data" / "scheduler" / "store.json"
+            stat = path.lstat()
+            if (not S_ISREG(stat.st_mode) or stat.st_nlink != 1
+                    or not cache_entry_trustworthy(max(stat.st_ctime_ns, stat.st_mtime_ns))):
+                return None
+            parents = (home.lstat(), path.parent.parent.lstat(), path.parent.lstat())
+            if all(S_ISDIR(row.st_mode) for row in parents):
+                return (home, *(row.st_ino for row in parents), cache_stat_signature(stat))
+        except OSError:
+            pass
+        return None
+
+    def _observe_future_schedule(self, key, home, payload, publication, *, ledger_only=False):
         """只有来源、所有者与最早到期三方一致才可等通知。未完成的播种不沿用票据。"""
         from .scheduler.due_index import _earliest_due_at
         from .scheduler.repository import parse_scheduler_job, validate_scheduler_store
@@ -467,20 +488,33 @@ class _ActivityDiscovery:
         if not isinstance(publication, tuple) or len(publication) != 2:
             return False
         epoch, published = publication
-        if not epoch or not published:
+        if not epoch or (ledger_only and published is not None):
             return False
         owner = {"provider": key[0], "kind": key[1], "id": _pending_owner_id(home)}
         try:
+            from .scheduler.monitor_state import cancellation_pending
+
             store = validate_scheduler_store(payload, None, owner)
+            retired = (bool(store["jobs"]) and not store["runs"] and not store.get("stall_batch")
+                       and not store.get("health_dispatch") and not store.get("health_due"))
             for identifier, raw in store["jobs"].items():
                 job, error = parse_scheduler_job(raw, owner)
-                if error or not job or job["job_id"] != identifier:
+                if error or not job or job["job_id"] != identifier or cancellation_pending(job):
                     return False
+                retired &= (job["status"] == "deleted" and job.get("next_run_at") == 0
+                            and not job.get("pending_rounds"))
             now = time.time()
             due = _earliest_due_at(store, now=now)
         except Exception:
             return False  # 辅助确认失败：保留原有事实和有界复查。
-        return (math.isfinite(due) and due > now and due == published
+        if retired and due == 0 and published is None:
+            if ledger_only:
+                return True
+            # The caller already witnessed the full vnode layout. Keep storage upgrades eligible,
+            # but there is no timer to arm. A change or the existing paced audit rechecks the ledger.
+            self.revisions.storage[key] = None
+            return True
+        return (not ledger_only and math.isfinite(due) and due > now and due == published
                 and self.revisions.remember_due(key, epoch, due))
 
     def _probe(self, key, target):
@@ -500,9 +534,17 @@ class _ActivityDiscovery:
         try:
             kind = _owner_fact_kind(target.home_dir)
             # 原谓词为登记表容错会吞部分读取错误；idle投影不能把这些错误当False。
-            scheduled = None
+            scheduled = stamp = None
             for relative in ("data/scheduler/store.json", "memory/curator/state.json"):
                 path = target.home_dir / relative
+                # With a runtime DB the layout cannot be fully watched. Skip only this *second*
+                # decode, never the primary facts above or the repair and publication below.
+                if not observed and kind == "none" and relative == "data/scheduler/store.json":
+                    stamp = self._ledger_revision(target.home_dir)
+                    old = self._retired_ledgers.get(key)
+                    if (stamp is not None and old and stamp == old[0] and time.monotonic() < old[1]
+                            and self._ledger_revision(target.home_dir) == stamp):
+                        continue
                 try:
                     value = json.loads(path.read_text(encoding="utf-8"))
                 except FileNotFoundError:
@@ -522,10 +564,18 @@ class _ActivityDiscovery:
             if kind == "unknown":
                 self.index.note_facts(key, None, None, revision=revision)
             else:
-                self.index.note_facts(key, kind == "hard", kind == "soft", revision=revision)
+                self.index.note_facts(key, kind in ("hard", "settling"), kind == "soft", revision=revision)
                 quiet = observed and kind == "none"
                 if quiet and scheduled is not None:
                     quiet = self._observe_future_schedule(key, target.home_dir, scheduled, publication)
+                elif (stamp is not None and scheduled is not None and kind == "none"
+                      and self._observe_future_schedule(key, target.home_dir, scheduled, publication, ledger_only=True)
+                      and self._ledger_revision(target.home_dir) == stamp):
+                    # The existing page cursor serializes this small non-renewing witness set.
+                    self._retired_ledgers[key] = stamp, time.monotonic() + 60
+                    self._retired_ledgers.move_to_end(key)
+                    if len(self._retired_ledgers) > _FACT_MAX_ENTRY_COUNT:
+                        self._retired_ledgers.popitem(last=False)
                 elif quiet and key in self.revisions.storage:
                     quiet = False  # 新识别的旁件布局仍须有可核实的账本与定时来源。
         except Exception:
@@ -563,6 +613,8 @@ class OwnerWakeDiscoveryPage:
     hard_owners: tuple[Any, ...] = ()
     soft_owners: tuple[Any, ...] = ()
     soft_revisions: tuple[str, ...] = ()
+    # 硬事实子集。仅收尾的冷身份可以在登记本中排队，不丢失硬事实或改动软队列。
+    settling_owners: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -656,13 +708,14 @@ def discover_wake_pending_owner_page(
         after_cursor=after_cursor,
     )
     kinds = [(_owner_fact_kind(target.home_dir), target) for target in page.targets]
-    hard = tuple(target.identity for kind, target in kinds if kind == "hard")
+    hard = tuple(target.identity for kind, target in kinds if kind in ("hard", "settling"))
     soft = tuple(target.identity for kind, target in kinds if kind == "soft")
     return OwnerWakeDiscoveryPage(
         (*hard, *soft),
         page.next_cursor,
         page.scanned,
         hard_owners=hard,
+        settling_owners=tuple(target.identity for kind, target in kinds if kind == "settling"),
         soft_owners=soft,
         soft_revisions=tuple(_soft_revision(target.home_dir) for kind, target in kinds if kind == "soft"),
     )
@@ -987,8 +1040,12 @@ def seed_registry_from_disk(registry: Any, owners_dir: str | Path, *, limit: int
 # 函数用途: 把一页发现结果按硬先软后写入登记表，返回新种入数。
 def record_discovery_page(registry: Any, page: OwnerWakeDiscoveryPage) -> int:
     seeded = 0
+    record_settlement = getattr(registry, "record_settlement", None)
+    settling = {_identity_cursor(owner) for owner in getattr(page, "settling_owners", ())}
     for owner in page.hard_owners:
-        if registry.record(owner, hard=True):
+        if settling and callable(record_settlement) and _identity_cursor(owner) in settling:
+            seeded += int(record_settlement(owner))
+        elif registry.record(owner, hard=True):
             seeded += 1
     record_soft = getattr(registry, "record_discovered_soft", None)
     revisions = getattr(page, "soft_revisions", ())
@@ -1086,7 +1143,7 @@ def _owner_fact_kind_cached(owner_home: Path) -> str:
             _bump_fact_stat("fallback")
             return kind
         rechecked = _evaluate_owner_fact_kind(owner_home, deadlines)
-        if kind == "hard" and rechecked != "hard":
+        if kind in ("hard", "settling") and rechecked not in ("hard", "settling"):
             _drop_owner_fact_kind(cache_key)
             return kind
         kind = rechecked
@@ -1148,7 +1205,7 @@ def _evaluate_owner_fact_kind(owner_home: Path, deadlines: list[float]) -> str:
     """
     hard = _owner_has_hard_facts(owner_home, deadline_out=deadlines)
     if hard:
-        return "hard"
+        return "settling" if hard == "settling" else "hard"
     if _owner_has_soft_facts(owner_home, deadline_out=deadlines):
         return "soft"
     return "unknown" if hard is None else "none"
@@ -1253,6 +1310,7 @@ def _dir_own_signature(root: Path) -> tuple[int, ...]:
 
 
 class OwnerRetirementState(Enum):
+    RECHECK = "recheck"
     PRESENT = "present"
     SETTLED = "settled"
     UNKNOWN = "unknown"
@@ -1820,13 +1878,26 @@ def _retirement_processes_present(home, read):
     return False
 
 
-def _scheduler_attention_pending(ledger):
+def _scheduler_recovery_pending(ledger):
     from .scheduler.monitor_attention import retryable_notices
+    from .scheduler.monitor_state import cancellation_pending
+    from .scheduler.repository import parse_scheduler_job
 
     jobs = ledger.get("jobs")
     now = time.time()
-    return isinstance(jobs, dict) and any(row.get('retry_at', 0) <= now
-                                         for job in jobs.values() for row in retryable_notices(job))
+    # A deletion can archive a queued run before publishing its wake. The existing cancel
+    # phase still has to verify the exact terminal and resources once after a cold restart.
+    for job in jobs.values() if isinstance(jobs, dict) else ():
+        if cancellation_pending(job):
+            return True
+        # The retry cap is authoritative only on a validated manual-review receipt.
+        if isinstance(job, dict) and job.get("cancel_pending_run_ids"):
+            _parsed, error = parse_scheduler_job(job, ledger.get("owner"))
+            if error:
+                return True
+        if any(row.get("retry_at", 0) <= now for row in retryable_notices(job)):
+            return True
+    return False
 
 
 # 只为下一次真实预约留出一个短窗口；没有下一轮的 owner 不续租。
@@ -1856,7 +1927,26 @@ def scheduler_warm_candidate(root, owner, *, now, due):
             and _upcoming_scheduler_round(ledger, now, expected=due))
 
 
-def _retirement_scheduler_present(home, read, now):
+def _rechecking_one_cancellation(home, ledger, hint):
+    from .scheduler import watchdog
+    from .scheduler.schedule import compute_next_run
+
+    # 原始墓碑、唯一等待轮和取消版本都要匹配；有第二个义务就不能为此次复查让位。
+    if len(ledger["runs"]) != 1 or len(ledger["jobs"]) != 1 or not hint.current():
+        return False
+    run = ledger["runs"].get(hint.run_id)
+    job = ledger["jobs"].get(hint.job_id)
+    return (bool(run) and bool(job) and run.get("thread_id") == hint.thread_id
+            and run.get("job_id") == hint.job_id and run.get("cancel_requested_at") == hint.requested_at
+            and not run.get("dispatch_retired") and not run.get("pending_effects")
+            and not run.get("wake_signal_id") and not run.get("runner_pid")
+            and not run.get("active_effects") and run.get("delivery_status") != "pending"
+            and not watchdog.due_entries(ledger, compute_next_run)
+            and job.get("cancel_pending_run_ids") == [hint.run_id]
+            and _only_deleted_cancellations(ledger, home))
+
+
+def _retirement_scheduler_present(home, read, now, recheck=None):
     from .assets.workspace_assets import _BATCH_FILE
     from .scheduler.due_index import _earliest_due_at
 
@@ -1869,9 +1959,11 @@ def _retirement_scheduler_present(home, read, now):
             or any(not isinstance(row, dict) or not isinstance(row.get("status"), str)
                    for name in ("runs", "jobs") for row in ledger[name].values())):
         raise ValueError("owner retirement scheduler ledger is malformed")
+    if recheck is not None and _rechecking_one_cancellation(home, ledger, recheck):
+        return OwnerRetirementState.RECHECK
     if any(row["status"] in {"queued", "claimed", "running", "waiting"} for row in ledger["runs"].values()):
         return True
-    if _scheduler_attention_pending(ledger):
+    if _scheduler_recovery_pending(ledger):
         return True
     due = _earliest_due_at(ledger, now=now)
     if due:
@@ -1924,7 +2016,7 @@ def _finish_retirement_receipt(home, parts, old, read, now, *, partial=False):
     _publish_scan_receipt(home, parts, old, updated, deadline=read.deadline)
 
 
-def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None) -> OwnerRetirementState:
+def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None, recheck=None) -> OwnerRetirementState:
     """只读活跃权威及有界旧格式；跨片证据完整且同代才允许退役。"""
     home = Path(home)
     if deadline is None:
@@ -1952,8 +2044,10 @@ def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None)
                 if result is True:
                     return OwnerRetirementState.PRESENT
                 unknown |= result is None
-        if (_retirement_subagents_present(home, read) or _retirement_processes_present(home, read)
-                or _retirement_scheduler_present(home, read, now)):
+        if _retirement_subagents_present(home, read) or _retirement_processes_present(home, read):
+            return OwnerRetirementState.PRESENT
+        schedule = _retirement_scheduler_present(home, read, now, recheck)
+        if schedule is True:
             return OwnerRetirementState.PRESENT
         if unknown or read.incomplete:
             # 精确状态缺失时旧目录可以补正事实，部分覆盖不能签发负事实。
@@ -1962,7 +2056,12 @@ def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None)
             result = OwnerRetirementState.UNKNOWN
         else:
             read.verify()
-            result = OwnerRetirementState.SETTLED
+            if schedule is OwnerRetirementState.RECHECK:
+                if read.future_due < time.time() + (recheck.due - time.monotonic()):
+                    return OwnerRetirementState.PRESENT
+                result = OwnerRetirementState.RECHECK
+            else:
+                result = OwnerRetirementState.SETTLED
         _finish_retirement_receipt(home, parts, old, read, now)
         return result
     except _RetirementSlice:
@@ -1978,7 +2077,9 @@ def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None)
     return OwnerRetirementState.UNKNOWN
 
 
-def _owner_has_hard_facts(owner_home: Path, *, deadline_out: list[float] | None = None) -> bool | None:
+def _owner_has_hard_facts(
+    owner_home: Path, *, deadline_out: list[float] | None = None,
+) -> bool | None | Literal["settling"]:
     from .conversation.process_events import owner_has_pending_process_completions
 
     partial = False
@@ -2000,11 +2101,17 @@ def _owner_has_hard_facts(owner_home: Path, *, deadline_out: list[float] | None 
     if owner_has_pending_process_completions(owner_home):
         return True
     runtime_wake = _owner_runtime_wake_due(owner_home, deadline_out)
-    if (runtime_wake is True
-            or _has_unfinished_subagent_run(owner_home, deadline_out=deadline_out)
-            or _has_due_scheduler_fact(owner_home, deadline_out=deadline_out)):
+    if runtime_wake is True or _has_unfinished_subagent_run(owner_home, deadline_out=deadline_out):
+        return True
+    scheduler = _has_due_scheduler_fact(owner_home, deadline_out=deadline_out, classify_settlement=True)
+    if scheduler is True:
         return True
     ledger = _has_unfinished_task_ledger(owner_home, deadline_out=deadline_out)
+    if scheduler == "settling":
+        # 已发现的硬事实只有已删除计划的取消。其它源超时/未完页不等于新入站：
+        # 仍登记硬事实并继续发现，但不让一次未完成观察冲掉席位。任何正唤醒、
+        # 活动任务及独立的请求路登记都越过队列。退场另须完整的 SETTLED 证明。
+        return True if ledger is True else "settling"
     return None if ledger is False and (partial or runtime_wake is None) else ledger
 
 
@@ -2301,11 +2408,45 @@ def _curator_entry_newer_than(entry: os.DirEntry, timestamp: float) -> bool:
 # LLM: deadline_out 收集最近一个可触发 job/rule 的有效到期时间（含 backoff_until 并跳过已有 waiting/活动 run 的规则），
 #   到点时结论从 none 变成 hard；不传参时保持布尔语义。
 # 函数用途: 从 owner 调度账本发现真正到期或待恢复的运行，避免 waiting 运行或退避期规则每秒空唤醒。
+def _only_deleted_cancellations(payload, owner_home):
+    """只给已删除且无其它投递或调度义务的取消留冷入口；有疑义仍走原硬登记。"""
+    from .scheduler.monitor_attention import retryable_notices
+    from .scheduler.monitor_state import cancellation_pending
+    from .scheduler.repository import parse_scheduler_job, validate_scheduler_store
+
+    try:
+        owner = payload["owner"]
+        if owner["id"] != _pending_owner_id(owner_home):
+            return False
+        store = validate_scheduler_store(payload, None, owner)
+        if store.get("stall_batch") or store.get("health_dispatch") or store.get("health_due"):
+            return False
+        pending = False
+        pending_ids = {}
+        for key, raw in store["jobs"].items():
+            job, error = parse_scheduler_job(raw, owner)
+            if (error or not job or job["job_id"] != key or job["status"] != "deleted"
+                    or job.get("next_run_at") != 0 or job.get("pending_rounds")
+                    or retryable_notices(job, include_held=True)):
+                return False
+            pending |= cancellation_pending(job)
+            pending_ids[key] = set(job.get("cancel_pending_run_ids", ()))
+        for key, run in store["runs"].items():
+            if (run["status"] != "waiting" or not run.get("cancel_requested_at")
+                    or run.get("cancel_initiated_by") == "system"
+                    or key != run["run_id"] or key not in pending_ids[run["job_id"]]):
+                return False
+        return pending
+    except Exception:
+        return False
+
+
 def _has_due_scheduler_fact(
     owner_home: Path,
     *,
     deadline_out: list[float] | None = None,
-) -> bool:
+    classify_settlement: bool = False,
+) -> bool | Literal["settling"]:
     """Discover due jobs and recoverable nonterminal runs from the owner ledger."""
 
     path = owner_home / "data" / "scheduler" / "store.json"
@@ -2320,7 +2461,9 @@ def _has_due_scheduler_fact(
     if not isinstance(payload, dict):
         return True
     # 进程可能在写入提醒后、发布唤醒前退出；已暂停的作业也有投递工作。
-    if _scheduler_attention_pending(payload):
+    if _scheduler_recovery_pending(payload):
+        if classify_settlement and _only_deleted_cancellations(payload, owner_home):
+            return "settling"
         return True
     runs = payload.get("runs")
     current = time.time()
@@ -2331,9 +2474,9 @@ def _has_due_scheduler_fact(
             status = str(run.get("status") or "")
             if status in {"queued", "claimed", "running"}:
                 return True
-            if status == "waiting" and _waiting_scheduler_run_needs_wake(
+            if status == "waiting" and (run.get("cancel_requested_at") or _waiting_scheduler_run_needs_wake(
                 owner_home, run, now=current, deadline_out=deadline_out
-            ):
+            )):
                 return True
     from .scheduler.due_index import _earliest_due_at
 
@@ -2755,24 +2898,68 @@ def _portable_schedule_stamp(home, part):
     return _directory_metadata(info)
 
 
-def _schedule_source_stamp(home, part):
-    if not (bounded_walk._native_directory_supported() and nofollow_fs._supports_dir_fd()):
-        return _portable_schedule_stamp(home, part)
-    # 叶目录尚未创建也要逐段核实；只有已验证前缀后的缺失才是空来源。
+@contextmanager
+def _schedule_directory(parent, name):
     try:
-        descriptor = open_directory_beneath(home, part, require_dir_fd=True)
+        descriptor = nofollow_fs._openat_directory(parent, name)
     except FileNotFoundError:
-        return None
+        yield None
+        return
     try:
-        return _directory_metadata(os.fstat(descriptor))
+        yield descriptor
     finally:
         os.close(descriptor)
 
 
+def _schedule_leaf_stamp(parent, name):
+    with _schedule_directory(parent, name) as leaf:
+        return None if leaf is None else _directory_metadata(os.fstat(leaf))
+
+
+def _native_schedule_stamps(home, parts):
+    # 四处固定来源共享本次已核验的会话目录；没有跨次缓存或长期持有的句柄。
+    prefix = parts[2][:-1]
+    identities = []
+    try:
+        store = open_directory_beneath(home, prefix, require_dir_fd=True, observations=identities)
+    except FileNotFoundError:
+        return (None,) * 4
+    try:
+        store_stamp = _directory_metadata(os.fstat(store))
+        with _schedule_directory(store, "wake_queue") as queue:
+            if queue is None:
+                urgent = normal = attempts = expected = None
+            else:
+                expected = _directory_metadata(os.fstat(queue))
+                urgent = _schedule_leaf_stamp(queue, parts[0][-1])
+                normal = _schedule_leaf_stamp(queue, parts[1][-1])
+                attempts = _schedule_leaf_stamp(queue, "attempts")
+            policies = _schedule_leaf_stamp(store, parts[2][-1])
+            # 只认仍挂在同一已验证父链上的队列；中途变化按未完成处理。
+            try:
+                current = _directory_metadata(os.stat("wake_queue", dir_fd=store, follow_symlinks=False))
+            except FileNotFoundError:
+                current = None
+            if current != expected:
+                raise nofollow_fs.NoFollowPathError("schedule queue changed during observation")
+        verified = open_directory_beneath(home, prefix, require_dir_fd=True, expected_identities=tuple(identities))
+        try:
+            if _directory_metadata(os.fstat(verified)) != store_stamp:
+                raise nofollow_fs.NoFollowPathError("schedule root changed during observation")
+        finally:
+            os.close(verified)
+        return urgent, normal, policies, attempts
+    finally:
+        os.close(store)
+
+
 def _schedule_evidence(home, root, parts):
-    # 尝试账目录换代（新账、替换、删除）同样让快照失效；它排在来源之后，不改来源下标。
-    attempts = (*parts[0][:-1], "attempts")
-    directories = tuple(_schedule_source_stamp(home, part) for part in (*parts, attempts))
+    # 尝试账排在唤醒和策略之后，不改来源下标。拒读不是空目录。
+    if bounded_walk._native_directory_supported() and nofollow_fs._supports_dir_fd():
+        directories = _native_schedule_stamps(home, parts)
+    else:
+        attempts = (*parts[0][:-1], "attempts")
+        directories = tuple(_portable_schedule_stamp(home, part) for part in (*parts, attempts))
     return directories, pending_schedule_stamp(root)
 
 
@@ -4507,6 +4694,37 @@ def _source_recovery_blocked(owner_home: Path | None, payload: dict) -> bool:
 _OWNER_SCAN_RECEIPT_DIR = ("cache", "owner_wake_scan")
 _OWNER_SCAN_RECEIPT_SCHEMA = "owner-wake-scan.v1"
 
+# 首片写回被预算打断时的单次交接；只保留最近 16 份短游标（合计至多 256 KiB 正文），不持有 owner。
+_INTERRUPTED_SOURCE_COUNT = 16
+_INTERRUPTED_SOURCE_BYTES = 16 * 1024
+_INTERRUPTED_SOURCES: OrderedDict[tuple[str, str], tuple[float, bytes]] = OrderedDict()
+
+
+def _remember_interrupted_source(home, source, following):
+    """没有落盘过的首片仍是未决，不借新预算重试写盘；热进程下一次可接上。"""
+    encoded = json.dumps(following, allow_nan=False).encode()
+    if len(encoded) > _INTERRUPTED_SOURCE_BYTES:
+        return
+    key = str(home), source
+    until = time.monotonic() + _EXEC_LOCK_REPROBE_SECONDS
+    with _OWNER_FACT_LOCK:
+        _INTERRUPTED_SOURCES[key] = (until, encoded)
+        _INTERRUPTED_SOURCES.move_to_end(key)
+        if len(_INTERRUPTED_SOURCES) > _INTERRUPTED_SOURCE_COUNT:
+            _INTERRUPTED_SOURCES.popitem(last=False)
+
+
+def _take_source_receipt(home, source, stored, stamp):
+    """磁盘优先。交接只用一次，只认同进程、同排程代次；目录代次和已读到点仍由原续页协议校验。"""
+    if not _INTERRUPTED_SOURCES:
+        return stored
+    with _OWNER_FACT_LOCK:
+        handoff = _INTERRUPTED_SOURCES.pop((str(home), source), None)
+    if stored is not None or handoff is None or time.monotonic() >= handoff[0]:
+        return stored
+    resumed = json.loads(handoff[1])
+    return resumed if resumed["stamp"] == stamp else None
+
 
 def _scan_receipt(home, parts):
     raw = read_bytes_beneath(home, parts, max_bytes=STORAGE_LANE_SLICE_BYTES)
@@ -4521,21 +4739,34 @@ def _scan_receipt(home, parts):
     return None
 
 
+class _ScanPublicationExpired(BlockingIOError):
+    """仅限准入或提交的原有预算检查超时；文件读写错误或 CAS 丢失不交接。"""
+
+
+def _check_scan_publish_deadline(deadline):
+    try:
+        check_io_deadline(deadline)
+    except BlockingIOError as exc:
+        raise _ScanPublicationExpired from exc
+
+
 def _publish_scan_receipt(home, parts, expected, updated, *, deadline):
     if updated == expected:
-        return
-    check_io_deadline(deadline)
+        return True
+    _check_scan_publish_deadline(deadline)
     data = json.dumps({**updated, "schema": _OWNER_SCAN_RECEIPT_SCHEMA}, allow_nan=False).encode()
     if len(data) > STORAGE_LANE_SLICE_BYTES:
         raise ValueError("owner scan receipt exceeds bounded size")
     os.close(open_directory_beneath(home, parts[:-1], create=True))
     with locked_private_directory(
         home, lock_name=".cursor.lock", relative_parts=parts[:-1],
-        wait_check=lambda: check_io_deadline(deadline),
+        wait_check=lambda: _check_scan_publish_deadline(deadline),
     ):
         if _scan_receipt(home, parts) == expected:
-            check_io_deadline(deadline)
+            _check_scan_publish_deadline(deadline)
             write_bytes_atomic_beneath(home, parts, data)
+            return True
+    return False
 
 
 def _directory_cursor_next(home, parts, page, limit):
@@ -4671,7 +4902,8 @@ def _recovery_source_page(home, directory, deadline_out, *, matches, store_root,
         stamp = list(pending_schedule_stamp(store_root))
         source = hashlib.sha256(os.fsencode(str(Path(*parts)))).hexdigest()
         receipt_path = (*_OWNER_SCAN_RECEIPT_DIR, source + ".json")
-        old = _scan_receipt(home, receipt_path)
+        stored = _scan_receipt(home, receipt_path)
+        old = _take_source_receipt(home, source, stored, stamp)
         if old and old.get("page"):
             _WAKE_SOURCE_PAGED.set(True)
         page, witness, due = {}, None, None
@@ -4719,6 +4951,8 @@ def _recovery_source_page(home, directory, deadline_out, *, matches, store_root,
         complete = page["eof"] and not pending
         if not complete:
             _WAKE_SOURCE_PAGED.set(True)
+        if old is not stored and list(pending_schedule_stamp(store_root)) != stamp:
+            raise BlockingIOError("owner wake schedule changed during recovery")
         if not complete or (old and old.get("page")):
             next_page = {} if complete else {**page, "pending": pending}
             if recheck_wake and matched:
@@ -4728,9 +4962,18 @@ def _recovery_source_page(home, directory, deadline_out, *, matches, store_root,
                 following.update(generation=generation, stamp=stamp, page=next_page)
                 if consumed:
                     following["due"] = min(consumed)
-            _publish_scan_receipt(
-                home, receipt_path, old, following, deadline=max(deadline, time.monotonic() + 0.005),
-            )
+            try:
+                published = _publish_scan_receipt(
+                    home, receipt_path, stored, following, deadline=max(deadline, time.monotonic() + 0.005),
+                )
+            except _ScanPublicationExpired:
+                if stored is None and not complete:
+                    _remember_interrupted_source(home, source, following)
+                raise
+            # 热交接同样在原游标锁内比较并发布（完成也写空页），不能跨过已完成或刚出现的赢家。
+            if old is not stored and (not published or list(pending_schedule_stamp(store_root)) != stamp
+                                      or generation != _pending_source_stamp(directory)):
+                raise BlockingIOError("owner wake handoff lost its source")
         if complete:
             # 前几片读过的退避只在回执里：结论也只到它为止。
             if due is not None:

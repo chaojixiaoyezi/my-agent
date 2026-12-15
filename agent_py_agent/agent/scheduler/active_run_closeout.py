@@ -22,8 +22,10 @@ from . import watchdog
 from .repository import (
     _CANCEL_CLEANUP_IDENTITY,
     SchedulerConflictError,
+    SchedulerHistoryIndexPending,
     SchedulerNotFoundError,
     SchedulerRunFinish,
+    SchedulerTickBudgetExhausted,
     _sqlite_lock_contended,
 )
 from .schedule import compute_next_run
@@ -203,7 +205,58 @@ def settle_stale_waiting(
         return None
 
 
-def settle_deleted_waiting_without_task(service: SchedulerService, run, *, now):
+@dataclass(frozen=True, slots=True)
+class DeletedWaitingRecheck:
+    """只用于主动归还空等席位；不是结清或跳过核查的证据。"""
+
+    run_id: str
+    job_id: str
+    thread_id: str
+    requested_at: float
+    first_at: float
+    due: float
+    generation: str
+
+    def current(self):
+        return self.due > time.monotonic() and _absent_since.get(self.run_id) == self.first_at
+
+
+@dataclass(frozen=True, slots=True)
+class _DeletedWriteRetry:
+    """只在两次核验已足、落账尚未开始时再给一次取证机会。不缓存任何核验结论。"""
+
+    run_id: str
+    job_id: str
+    thread_id: str
+    requested_at: float
+    generation: str
+    first_at: float
+    checked_at: float
+    guard: object
+
+    def current(self, service, run, generation, now):
+        if (self.generation != generation or self.run_id != run["run_id"] or self.job_id != run["job_id"]
+                or self.thread_id != run["thread_id"] or self.requested_at != run.get("cancel_requested_at")
+                or self.guard is not getattr(service, "_gateway_private_settlement", None)
+                or self.first_at != _absent_since.get(self.run_id)
+                or self.checked_at != _stale_checked_at.get(self.run_id)
+                or self.checked_at - self.first_at < _STALE_CHECK_INTERVAL_SECONDS
+                or not 0 <= now - self.checked_at < _STALE_CHECK_INTERVAL_SECONDS
+                or not _private_cancel(service, run)):
+            return False
+        try:
+            return service.repository._claim_store_generation() == generation
+        except OSError:
+            return False
+
+
+def _private_cancel(service, run):
+    check = getattr(service, "_gateway_private_settlement", None)
+    return (run.get("cancel_requested_at") and run.get("cancel_initiated_by") != "system"
+            and not run.get("dispatch_retired") and check is not None and check())
+
+
+def settle_deleted_waiting_without_task(service: SchedulerService, run, *, now, retry=None):
     """已删计划的等待记录需要两次无任务、无后续义务的肯定证据。"""
     from ..conversation.task_follow_up import GRACE_BOUND_FACTS
 
@@ -223,18 +276,33 @@ def settle_deleted_waiting_without_task(service: SchedulerService, run, *, now):
     if _task_execution_claim_live_or_unknown(service, run, task_missing=True):
         _absent_since.pop(run_id, None)
         return None
-    if _throttled(_stale_checked_at, run_id, current, _STALE_CHECK_INTERVAL_SECONDS):
+    progress = getattr(service, "_tick_progress", None)
+    generation = getattr(getattr(service.repository, "_bounded_store_source", None), "generation", None)
+    # 本轮仍重读任务、租约、后续义务与历史。只略过第三次整分钟节流，绝不改全局证明时钟。
+    resume = retry is not None and retry.current(service, run, generation, current)
+    if not resume and _throttled(_stale_checked_at, run_id, current, _STALE_CHECK_INTERVAL_SECONDS):
         return None
     facts = _follow_up(service, run, (), now=current)
     absent = (facts is not None and not facts.unreadable
               and not any(item not in GRACE_BOUND_FACTS for item in facts.present))
     code = SCHEDULED_TASK_WAITING_WITHOUT_FOLLOW_UP if absent else ""
-    if not _absence_confirmed(run_id, code, current) or not absent:
+    confirmed = _absence_confirmed(run_id, code, current)
+    if progress is not None:
+        progress.deleted_recheck = None
+        if (absent and not confirmed and generation and run.get("cancel_requested_at")
+                and run.get("cancel_initiated_by") != "system" and not run.get("dispatch_retired")):
+            progress.deleted_recheck = DeletedWaitingRecheck(
+                run_id, run["job_id"], run["thread_id"], run["cancel_requested_at"], current,
+                time.monotonic() + _STALE_CHECK_INTERVAL_SECONDS, generation,
+            )
+    if not confirmed or not absent:
         return None
     try:
         if service.conversation_store.tasks.load(run_id) is not None:
             return None
     except Exception:  # noqa: BLE001 - 读取不明不能证明原任务已不存在。
+        return None
+    if resume and not retry.current(service, run, generation, current):
         return None
     try:
         return service.repository.finish_waiting_run(run_id, SchedulerRunFinish(
@@ -245,6 +313,18 @@ def settle_deleted_waiting_without_task(service: SchedulerService, run, *, now):
             error_message="已删除计划多次确认无对应任务、活跃执行者或待办回执，保留原运行历史。",
             now=current,
         ), expected_waiting=run, expected_deleted_job=job)
+    except (SchedulerTickBudgetExhausted, SchedulerHistoryIndexPending) as exc:
+        first = _absent_since.get(run_id)
+        if (retry is None and progress is not None and generation and first is not None
+                and current - first >= _STALE_CHECK_INTERVAL_SECONDS and _stale_checked_at.get(run_id) == current
+                and type(exc) in (SchedulerTickBudgetExhausted, SchedulerHistoryIndexPending)
+                and exc.details.get("effect_outcome") == "not_started" and exc.__cause__ is None
+                and _private_cancel(service, run)):
+            progress.deleted_write_retry = _DeletedWriteRetry(
+                run_id, run["job_id"], run["thread_id"], run["cancel_requested_at"], generation, first, current,
+                service._gateway_private_settlement,
+            )
+        raise
     except (SchedulerConflictError, SchedulerNotFoundError):
         return None
 

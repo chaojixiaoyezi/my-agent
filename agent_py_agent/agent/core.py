@@ -741,6 +741,33 @@ class SimpleAgent(
                 logging.getLogger(__name__).warning("AGENT_MCP_CLEANUP_UNAVAILABLE", exc_info=True)
             raise
 
+    def dispose_closed_settlement_references(self, runtime=None) -> None:
+        """仅供从未外借的冷收尾实例，池已关闭本代 MCP 后调用。借用或关闭未完则保留原对象。"""
+        registry = self.tools
+        with registry._mcp_lifecycle_lock:
+            if (registry._mcp_catalog_owner is not registry or not registry._mcp_closed.is_set()
+                    or registry._mcp_borrow_count[0] or registry._mcp_view_leases
+                    or registry._mcp_connecting or registry._mcp_cleaning or registry._mcp_clients):
+                return
+            # 已离场的调度器、回调或失败重试可以比关闭更晚释放。只拆本代私有回指；
+            # 不能触碰新一代、共享监控池或常规用户实例。
+            if runtime is not None and runtime.agent is self:
+                runtime.agent = None
+            service = self.scheduler_service
+            service.skill_snapshot_provider = service.follow_up = None
+            service.cancellation_handler = service.cancel_settlement_handler = None
+            service.read_bytes_provider = service.task_run_closeout = None
+            service._gateway_history_repair = None
+            supervision = service.round_supervision
+            if supervision.agent is self:
+                supervision.agent = supervision.provider_ready_at = None
+            backoff = getattr(self, "_background_supply_backoff", None)
+            if backoff is not None and backoff._agent is self:
+                backoff._agent = backoff._destination = None
+            self.dispose_ephemeral_runtime_references()
+            # 空目录仍指向自己；只有终态独占代不再接受 reopen 或门面借用。
+            registry._mcp_catalog_owner = None
+
     def dispose_ephemeral_runtime_references(self) -> None:
         """独占 worker 退场后断开实例回指，让引用计数立即释放它。"""
         owned = vars(self)
@@ -770,6 +797,8 @@ class SimpleAgent(
         self.conversation_store.threads.model_default = None
         self.scheduler_service.cancel_retry_config_provider = None
         self.scheduler_repository.dispose_ephemeral_runtime_references()
+        # 子任务管理器自身有环，绑定的截止时间查询会把整份调度仓库也留住。
+        self.subagents.scheduled_child_deadline = None
         # 运行中还会按需创建持有本实例的服务（例如 subagent lifecycle）；一起释放正向引用。
         owned.clear()
 

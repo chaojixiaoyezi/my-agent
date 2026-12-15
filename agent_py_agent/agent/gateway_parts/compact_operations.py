@@ -666,10 +666,19 @@ def _compact_available_idle_session(agent, store, latest, generation, marker, id
 # LLM: 易失目录流只选规范线程，实际条目读取与业务检查各守配置预算；不迁移模型，不新建冷Agent。
 # 函数用途: 有界维护基础及已加载owner的空闲会话，坏记录只计失败，不阻挡后续线程。
 def idle_compact_maintenance_tick(base_agent, *, cursor, now=None):
+    from ..owner_scoped_pool import OwnerScopedAgentPool
+
     pool = getattr(base_agent, "_owner_pool", None)
+    if type(pool) is OwnerScopedAgentPool:
+        with pool.maintenance_agents() as agents:
+            return _compact_snapshot(base_agent, pool, agents, cursor, now, scoped=True)
+    return _compact_snapshot(base_agent, pool, pool.active_agents() if pool is not None else [], cursor, now)
+
+
+def _compact_snapshot(base_agent, pool, snapshot, cursor, now, *, scoped=False):
     candidates = [
         item
-        for item in [base_agent, *(pool.active_agents() if pool is not None else [])]
+        for item in [base_agent, *snapshot]
         if getattr(getattr(item, "home_paths", None), "owner_home_dir", None) is not None
     ]
     scans = cursor.setdefault("directories", {})
@@ -776,9 +785,20 @@ def idle_compact_maintenance_tick(base_agent, *, cursor, now=None):
             report["failed"] += 1
             continue
         try:
-            pin = pool.pin(agent, touch=False) if pool is not None and agent is not base_agent else nullcontext()
+            # 仅精确池的维护快照：资格检查全程仍 pin，禁用、未到期或低水位不算把实例交给外部。
+            # 真压缩、失败、其它不明结果和上面的修复写入仍永久放弃本代的私有释放资格。
+            check_only = scoped and agent is not base_agent
+            options = {"planner": True} if check_only else {}
+            pin = pool.pin(agent, touch=False, **options) if pool is not None and agent is not base_agent else nullcontext()
             with pin:
-                outcome = maybe_auto_compact_idle_session(agent, store, row, now=now)
+                outcome = None
+                try:
+                    outcome = maybe_auto_compact_idle_session(agent, store, row, now=now)
+                finally:
+                    if check_only and (not isinstance(outcome, dict) or outcome.get("compacted") or outcome.get("reason") not in {
+                        "disabled", "not_idle", "below_threshold", "already_compacted", "regular_compacted",
+                    }):
+                        pool.note_maintenance_use(agent)
             report["compacted"] += bool(outcome["compacted"])
             if is_continuation and not outcome.get("cas_aborted"):
                 _retire_stale_approval_cursor(
