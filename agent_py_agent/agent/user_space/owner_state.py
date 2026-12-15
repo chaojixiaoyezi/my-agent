@@ -116,6 +116,17 @@ class Domain:
 
 
 @dataclass(frozen=True)
+class _LocalStoreDomain:
+    """原位域只登记工作区，既不采集整个 local.db，也不接管正文。"""
+    name: str = "local_store_short_body"
+    layout_version: int = 1
+    sources: tuple[Source, ...] = ()
+
+
+LOCAL_STORE_SHORT_BODY = _LocalStoreDomain()
+
+
+@dataclass(frozen=True)
 class Result:
     state: str
     rev: int = 0
@@ -615,7 +626,7 @@ def _reimport(db, domain, snaps, previous):
     db.execute("DELETE FROM export_targets WHERE domain=?", (domain.name,))
 
 
-def _apply(db, domain, ticket, current, snaps):
+def _apply(db, domain, ticket, current, snaps, *, workspace=None):
     previous = {r[0]: r[1:] for r in db.execute(
         "SELECT source,dev,ino,size,mtime_ns,sha256,row_count,digest,phase FROM domain_sources WHERE domain=?",
         (domain.name,))}
@@ -623,12 +634,21 @@ def _apply(db, domain, ticket, current, snaps):
     if any(record[-1] in ("retiring", "verified") for record in previous.values()):
         return current
     if current.state == "exported":
-        _reimport(db, domain, snaps, previous)
+        if domain is LOCAL_STORE_SHORT_BODY:
+            # 已整户回导并换代。新一代只为重新过门的工作区负责。
+            db.execute("DELETE FROM local_store_short_body_rows")
+        else:
+            _reimport(db, domain, snaps, previous)
     if not current.rev:
         db.execute("INSERT INTO meta VALUES (?,?,?,?,?,0)",
                    (domain.name, domain.layout_version, "imported", ticket.epoch, time.time()))
         db.execute(f"CREATE TABLE {domain.name}_rows(key TEXT PRIMARY KEY, revision INTEGER NOT NULL, value BLOB NOT NULL) WITHOUT ROWID")
     changed = current.state != "imported"
+    if domain is LOCAL_STORE_SHORT_BODY:
+        changed = _merge(db, domain, (workspace,), delta=False) or changed
+        if db.execute("SELECT 1 FROM local_store_short_body_rows LIMIT 1 OFFSET ?",
+                      (_OWNER_STATE_MAX_ROWS,)).fetchone():
+            raise OwnerStateError("OWNER_STATE_ROW_LIMIT_OR_DUPLICATE")
     for name, snap in snaps.items():
         signature = (*snap.stamp, len(snap.rows), snap.digest, "retained")
         if previous.get(name) == signature:
@@ -668,21 +688,31 @@ def _confirm(owner, domain, ticket, result, snaps):
     return Result("delta_pending", result.rev + 1, True, result.retained)
 
 
-def activate(root: Path, domain: Domain, *, ready: bool = False, reason: str = "fence_not_ready") -> Result:
+def activate(root: Path, domain: Domain | _LocalStoreDomain, *, ready: bool = False,
+             reason: str = "fence_not_ready", workspace: Row | None = None) -> Result:
     """只在调用方明确放行时推进；小域预读和散列不持有写事务。"""
     if ready is not True:
         _LOG.info("OWNER_STATE_FENCED domain=%s reason=%s", domain.name, reason)
         return Result("fenced")
     try:
+        if domain is LOCAL_STORE_SHORT_BODY:
+            if type(workspace) is not Row or workspace.revision != 1:
+                raise OwnerStateError("LOCAL_STORE_WORKSPACE_REQUIRED")
+            _checked_rows((workspace,))
+            return _activate(root, domain, workspace=workspace)
+        if workspace is not None or domain.name == LOCAL_STORE_SHORT_BODY.name:
+            raise OwnerStateError("LOCAL_STORE_DOMAIN_REQUIRED")
         return _activate(root, domain)
     except _ReadBusy:
         # 见证只读、第二次准入和状态库租约均可能撞到同一轮创建。
         return Result("busy")
 
 
-def _activate(root, domain):
+def _activate(root, domain, *, workspace=None):
     with _owner(root) as owner:
         ticket = _admit(owner)
+        if workspace is not None and (not ticket or not ticket.published or ticket.epoch.count(":") != 3):
+            raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
         before = Result("idle")
         if ticket and ticket.epoch.count(":") == 3:
             with _state(owner, ticket) as (db, empty):
@@ -700,7 +730,7 @@ def _activate(root, domain):
                     if not storage_headers(witness)[1]:
                         raise OwnerStateError("OWNER_STATE_REUPGRADE_REQUIRED")
         snaps = _snapshots(root, domain)
-        if not snaps and not before.rev:
+        if not snaps and not before.rev and workspace is None:
             return before
         if not ticket or not ticket.published:
             ticket = _admit(owner, create=True)
@@ -711,9 +741,9 @@ def _activate(root, domain):
             if db.execute("SELECT 1 FROM meta WHERE state='exporting' LIMIT 1").fetchone():
                 raise OwnerStateError("OWNER_STATE_EXPORT_PENDING")
             if current.rev != before.rev:
-                result = current
+                result = current if workspace is None else Result("busy")
             else:
-                result = _apply(db, domain, ticket, current, snaps)
+                result = _apply(db, domain, ticket, current, snaps, workspace=workspace)
         _publish(owner, ticket)
         if not result.changed:
             return result
@@ -724,6 +754,8 @@ def write_rows(root: Path, domain: Domain, rows: Iterable[Row], *, expected_rev:
     """已确认域的短事务 CAS，不创建文件、不碰旧源。"""
     if ready is not True:
         raise OwnerStateError("OWNER_STATE_FENCED")
+    if domain.name == LOCAL_STORE_SHORT_BODY.name:
+        raise OwnerStateError("LOCAL_STORE_ACTIVATION_REQUIRED")
     batch = _checked_rows(rows)
     with _owner(root) as owner:
         ticket = _admit(owner)

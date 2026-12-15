@@ -1,0 +1,356 @@
+"""仅在测试临时根上用真实的小域、代际、回导和两种工作区；不盘点宿主或启动服务。"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.capability.session_search_tool import SessionSearchTool
+from agent_py_agent.agent.common.runtime_launch_paths import RuntimeLayout
+from agent_py_agent.agent.common.runtime_process_discovery import FenceResult, RuntimeProcess
+from agent_py_agent.agent.local_storage import LocalRecordInput, LocalStore, short_body_export
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.runtime_db.storage_generation import raise_storage_generation
+from agent_py_agent.agent.user_space import local_store_short_body as domain
+from agent_py_agent.agent.user_space import owner_state as state
+from agent_py_agent.agent.user_space import storage_export as export
+from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
+from agent_py_agent.agent.user_space.storage_migration import foreground_activity
+
+
+def _seed(root):
+    db = root / "runtime.db"
+    with RuntimeRepository(db).transaction() as conn:
+        conn.execute("INSERT INTO metadata VALUES('schema_generation','1')")
+
+
+def _witness(root):
+    def decode(key, raw):
+        return (state.Row(key, 1, raw),)
+
+    anchor = root / "toy.json"
+    anchor.write_bytes(b"{}")
+    anchor.chmod(0o600)
+    anchor.with_suffix(".json.lock").touch(mode=0o600)
+    toy = state.Domain("toy", 1, (state.Source("toy.json"),), decode,
+                       lambda key, raw: state.canonical_digest(decode(key, raw)),
+                       lambda rows: ((r.key, r.value) for r in rows), lambda rows: ())
+    result = state.activate(root, toy, ready=True)
+    assert result.state == "imported"
+    return export.Grant(toy, result.rev, ("toy.json",))
+
+
+def _fixture(tmp_path, monkeypatch, *, feishu=False, raised=True, main_raised=True, witness=True):
+    home = ensure_my_agent_home(tmp_path.resolve() / "demo")
+    main = home.owner_home_dir
+    root = main
+    if feishu:
+        root = ensure_owner_home(home.root, OwnerIdentity.provider_user("feishu", "example")).home_dir
+        _seed(main)
+        if main_raised:
+            assert raise_storage_generation(main / "runtime.db")
+    _seed(root)
+    if raised:
+        assert raise_storage_generation(root / "runtime.db")
+    toy = _witness(root) if witness else None
+    store = LocalStore(root / "workspace/runtime/workspaces/ws-one/local_store/local.db")
+    layout = RuntimeLayout(home.root / "runtime-toy", home.root)
+    env = SimpleNamespace(root=root, store=store, layout=layout, discovery=FenceResult("ready"),
+                          toy=toy, now=datetime.fromtimestamp(time.time() + 8 * 86400, timezone.utc))
+
+    def observe(target, *, inventory_factory):
+        assert target is layout and inventory_factory is domain.HostInventory
+        return env.discovery
+
+    monkeypatch.setattr(domain, "discover_runtime_processes", observe)
+    return env
+
+
+def _activate(env, store=None):
+    return domain.activate_workspace(env.root, store or env.store, layout=env.layout)
+
+
+def _write(store, source, content="needle 正文", status="done", **extra):
+    return store.upsert_record(source_type="gateway_request", source_id=source, title=source, content=content,
+                               metadata={"status": status, **extra})
+
+
+def _path(store, row):
+    return store._content_file(row.id)
+
+
+def _missing(path):
+    assert not path.exists() and not path.with_suffix(".txt.lock").exists()
+
+
+def _read(store, row):
+    item = store.get_record(row.id)
+    assert item.content == row.content and not item.content_path
+    assert store.record_matches(LocalRecordInput(item.source_type, item.source_id, item.title, item.content,
+                                                item.metadata, record_id=item.id))
+    assert store.search("needle")[0].content == row.content
+    reply = SessionSearchTool(SimpleNamespace(local_store=store)).execute({"mode": "search", "query": "needle"})
+    assert reply.ok and json.loads(reply.output)["count"] == 1
+
+
+def _retire(env):
+    return domain.retire_owner_short_bodies(env.root, env.store, now=env.now)
+
+
+def _complete(env):
+    totals = {}
+    for _ in range(64):
+        result = _retire(env)
+        assert result["state"] in {"complete", "more", "references_pending", "yielded"}, result
+        for reason, count in result.get("counts", {}).items():
+            totals[reason] = totals.get(reason, 0) + count
+        if result["state"] == "complete":
+            return totals
+    pytest.fail(f"未完成：{result}")
+
+
+def _spec(env, *receipts):
+    last = receipts[-1]
+    grant = export.Grant(state.LOCAL_STORE_SHORT_BODY, last["rev"],
+                         tuple(sorted(r["workspace"] for r in receipts)))
+    return export.OwnerExport(env.root, last["epoch"], (env.toy, grant))
+
+
+def _export(spec):
+    me = RuntimeProcess(os.getpid(), 123, Path("runtime-toy"), "target", "exec_path")
+
+    def observe():
+        return export.ExportObservation(FenceResult("ready", targets=(me,)), True, time.monotonic_ns())
+
+    return export.export_back((spec,), sealed=True, fence=export.ExportFence(me, observe))
+
+
+@pytest.mark.parametrize(("options", "reason"), [
+    ({"raised": False, "witness": False}, "LOCAL_STORE_OWNER_GENERATION_REQUIRED"),
+    ({"witness": False}, "LOCAL_STORE_OWNER_WITNESS_REQUIRED"),
+    ({"feishu": True, "main_raised": False}, "LOCAL_STORE_MAIN_GENERATION_REQUIRED"),
+    ({}, "LOCAL_STORE_FENCE_NOT_READY"),
+])
+def test_not_activated_keeps_old_files(tmp_path, monkeypatch, options, reason):
+    env = _fixture(tmp_path, monkeypatch, **options)
+    if not options:
+        env.discovery = FenceResult("inventory_gap")
+    assert _activate(env) == {"state": "dormant", "reason": reason}
+    row = _write(env.store, "first")
+    path = _path(env.store, row)
+    assert path.read_bytes() == row.content.encode() and path.with_suffix(".txt.lock").is_file()
+    assert _retire(env)["reason"] == "LOCAL_STORE_NOT_ACTIVATED"
+
+
+@pytest.mark.parametrize("feishu", [False, True])
+def test_born_short_grows_and_old_body_is_rewritten(tmp_path, monkeypatch, feishu):
+    env = _fixture(tmp_path, monkeypatch, feishu=feishu)
+    store = env.store
+    previous = _write(store, "existing", "original")
+    assert _activate(env)["state"] == "active"
+    item = _write(store, "new", "needle" + "文" * 11994)
+    _missing(_path(store, item))
+    _read(store, item)
+    assert store.missing_content_files() == []
+    longer = _write(store, "new", item.content + "长")
+    assert longer.id == item.id and _path(store, longer).read_bytes() == longer.content.encode()
+    assert _path(store, longer).with_suffix(".txt.lock").exists()
+    for source in ("new", "existing"):
+        updated = _write(store, source, "another 短文")
+        assert _path(store, updated).read_text() == store.get_record(updated.id).content == "another 短文"
+    assert _path(store, previous).read_text() == "another 短文"
+
+
+@pytest.mark.parametrize("feishu", [False, True])
+@pytest.mark.parametrize("flat", [False, True])
+def test_retire_erase_and_rebuild(tmp_path, monkeypatch, feishu, flat):
+    env = _fixture(tmp_path, monkeypatch, feishu=feishu)
+    store = env.store
+    row = _write(store, "existing")
+    path = _path(store, row)
+    if flat:
+        flat_path = store._legacy_content_file(row.id)
+        path.rename(flat_path)
+        path.with_suffix(".txt.lock").rename(flat_path.with_suffix(".txt.lock"))
+        with store._connection() as conn:
+            conn.execute("UPDATE records SET content_path=? WHERE id=?", (store._stored_path(flat_path), row.id))
+            conn.commit()
+        path = flat_path
+    assert _activate(env)["state"] == "active"
+    with foreground_activity():
+        assert _retire(env)["state"] == "foreground"
+    assert _complete(env) == {"bodies": 1, "locks": 1, "retired": 1}
+    _missing(path)
+    _read(store, row)
+    assert _retire(env) == {"state": "complete", "checked": 0}
+    born = _write(store, "born", "unforgettable")
+    with store._connection() as conn:
+        snap = conn.execute("SELECT * FROM records WHERE id=?", (row.id,)).fetchone()
+    assert store.delete_record(row.id) and store.delete_record(born.id)
+    assert store._row_to_result(snap) is None
+    _missing(path)
+    _missing(_path(store, born))
+    assert store.rebuild_fts() == 0
+    assert store.get_record(row.id) is None and not store.search("needle") and not store.search("unforgettable")
+    with store._connection() as conn:
+        assert conn.execute("SELECT count(*) FROM records_fts").fetchone()[0] == 0
+
+
+def test_retire_skips_unproven_and_current_records(tmp_path, monkeypatch):
+    env = _fixture(tmp_path, monkeypatch)
+    store = env.store
+    good = _write(store, "ok")
+    old = [_write(store, "long", "文" * 12001), _write(store, "running", status="running"),
+           _write(store, "group", root_id="bundle"), _write(store, "busy", status="running", root_id="bundle"),
+           _write(store, "space", "edge "), _write(store, "nul", "x\x00y"), _write(store, "cr", "x\ry"),
+           _write(store, "replacement", "x\ufffd"), _write(store, "mismatch"), _write(store, "recent")]
+    _path(store, old[-2]).write_bytes(b"different")
+    recent = env.now.timestamp() - 3600
+    os.utime(_path(store, old[-1]), (recent, recent))
+    assert _activate(env)["state"] == "active"
+    counts = _complete(env)
+    assert counts == dict(bodies=1, locks=1, retired=1, referenced_or_open=3, long_or_hash_mismatch=1,
+                          nul=1, cr=1, whitespace=1, replacement=1, mismatch=1, recent=1)
+    _missing(_path(store, good))
+    assert all(_path(store, item).is_file() for item in old)
+
+
+@pytest.mark.parametrize("activated", [False, True])
+@pytest.mark.parametrize("job", [False, True])
+def test_unfinished_fts_or_metadata_registration_holds_each_pass(tmp_path, monkeypatch, activated, job):
+    env = _fixture(tmp_path, monkeypatch)
+    store = env.store
+    old = _write(store, "existing")
+    _write(store, "other")
+    if activated:
+        assert _activate(env)["state"] == "active"
+    if job:
+        assert store.rebuild_fts_step(max_rows=1, start_new=True)["status"] != "complete"
+    else:
+        # 仅一个空的保留键，无原像或旧工具调用。
+        with store._connection() as conn:
+            conn.execute("INSERT INTO metadata VALUES ('fts_prepare_1117_flat','')")
+            conn.commit()
+    assert (_retire(env) if activated else _activate(env))["reason"] == "LOCAL_STORE_FTS_DOWNGRADE_PENDING"
+    assert _path(store, old).read_bytes() == old.content.encode()
+
+
+def test_export_retires_erase_ticket_before_body_access(tmp_path, monkeypatch):
+    env = _fixture(tmp_path, monkeypatch)
+    result = _activate(env)
+    row = _write(env.store, "born")
+    assert _export(_spec(env, result)) == 1
+    path = _path(env.store, row)
+    assert path.read_bytes() == row.content.encode()
+
+    def no_wipe(*args):
+        pytest.fail("回导后旧句柄不能擦正文")
+
+    monkeypatch.setattr(env.store, "_wipe_record_bodies", no_wipe)
+    with pytest.raises(state.OwnerStateError, match="LOCAL_STORE_WORKSPACE_CHANGED"):
+        env.store.delete_record(row.id)
+    assert not path.with_suffix(".txt.lock").exists()
+    assert LocalStore(env.store.db_path).get_record(row.id).content == row.content
+
+
+def test_cooperative_yield_keeps_committed_prefix_and_resumes_next_row(tmp_path, monkeypatch):
+    env = _fixture(tmp_path, monkeypatch)
+    items = [_write(env.store, f"item{i}") for i in range(2)]
+    assert _activate(env)["state"] == "active"
+    publish = domain._publish_pending
+
+    def pause_after_checkpoint(page, pending):
+        publish(page, pending)
+        if page.counts["retired"]:
+            raise BlockingIOError("synthetic cooperative yield")
+
+    with monkeypatch.context() as step:
+        step.setattr(domain, "_publish_pending", pause_after_checkpoint)
+        for _ in range(32):
+            result = _retire(env)
+            if result.get("counts"):
+                break
+    expected = {"bodies": 1, "locks": 1, "retired": 1}
+    assert result["state"] == "yielded" and result["checked"] == 1 and result["counts"] == expected
+    _missing(_path(env.store, items[0]))
+    assert _path(env.store, items[1]).is_file()
+    assert _complete(env) == expected
+    _missing(_path(env.store, items[1]))
+
+
+class _Pause(Exception):
+    pass
+
+
+@pytest.mark.parametrize("after_body", [False, True])
+def test_retire_checkpoint_resumes(tmp_path, monkeypatch, after_body):
+    env = _fixture(tmp_path, monkeypatch)
+    old = _write(env.store, "existing")
+    assert _activate(env)["state"] == "active"
+    original = domain._unlink
+
+    def pause(fd, name):
+        if after_body:
+            original(fd, name)
+        raise _Pause
+
+    with monkeypatch.context() as step, pytest.raises(_Pause):
+        step.setattr(domain, "_unlink", pause)
+        _complete(env)
+    env.store = LocalStore(env.store.db_path)
+    assert _activate(env)["state"] == "active"
+    _complete(env)
+    _missing(_path(env.store, old))
+    _read(env.store, old)
+
+
+@pytest.mark.parametrize("feishu", [False, True])
+@pytest.mark.parametrize("operation", ["_stage", "_link", "_finish", "restore_storage_generation"])
+def test_two_workspaces_export_resumes_before_generations(tmp_path, monkeypatch, feishu, operation):
+    env = _fixture(tmp_path, monkeypatch, feishu=feishu)
+    store = env.store
+    old = _write(store, "stock")
+    first = _activate(env)
+    assert first["state"] == "active"
+    _complete(env)
+    new = _write(store, "new", "new 文")
+    erased = _write(store, "erase", "erase 文")
+    assert store.delete_record(erased.id)
+    second = LocalStore(env.root / "workspace/runtime/workspaces/ws-two/local_store/local.db")
+    two = _activate(env, second)
+    assert two["state"] == "active"
+    extra = _write(second, "additional")
+    spec = _spec(env, first, two)
+    module = export if operation == "restore_storage_generation" else short_body_export
+    original = getattr(module, operation)
+
+    def pause(*args, **kwargs):
+        if operation in {"_stage", "_link"}:
+            original(*args, **kwargs)
+        raise _Pause
+
+    with monkeypatch.context() as step, pytest.raises(_Pause):
+        step.setattr(module, operation, pause)
+        _export(spec)
+    with RuntimeRepository(env.root / "runtime.db", existing_only=True).transaction() as conn:
+        assert dict(conn.execute("SELECT key,value FROM metadata"))["schema_generation"] == "3"
+    assert _export(spec) == 1
+    assert _export(spec) == 1
+    for owner_store, row in ((store, old), (store, new), (second, extra)):
+        path = _path(owner_store, row)
+        assert path.read_bytes() == row.content.encode() and not path.with_suffix(".txt.lock").exists()
+        assert not list(path.parent.glob(".export-local-*"))
+        assert LocalStore(owner_store.db_path).get_record(row.id).content == row.content
+    _missing(_path(store, erased))
+    assert raise_storage_generation(env.root / "runtime.db")
+    store = env.store = LocalStore(store.db_path)
+    assert _activate(env)["state"] == "active"
+    # 回导不造旁锁，普通更新才重建；重新升代从头经过完整的存量范围。
+    counts = _complete(env)
+    assert counts.get("no_empty_lock") == 2

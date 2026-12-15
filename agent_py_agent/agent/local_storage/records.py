@@ -42,6 +42,7 @@ from ..common.json_io import (
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
+    NoFollowPathError,
     ensure_private_dir,
     open_directory_beneath,
     open_readonly_file_beneath,
@@ -55,6 +56,7 @@ from .schema import _wait_for_local_shadow_fence
 from .search import fts_rowid_aligned
 
 _OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
+SHORT_BODY_CURSOR = "local_store_short_body.v1"
 
 DERIVED_PRUNABLE_SOURCE_TYPES: frozenset[str] = frozenset({
     "subagent_dispatch", "subagent_work_log", "subagent_channel_probe",
@@ -146,16 +148,36 @@ class _LocalStoreRecordHelpers:
     # 函数用途: 判断派生索引的正文和元数据是否已一致，不水合整条记录或保留第二份正文。
     def record_matches(self, record: LocalRecordInput) -> bool:
         with self._connection() as conn:
-            row = conn.execute(
-                'SELECT content_hash, metadata_json, content_path, content_preview FROM records WHERE id = ?',
-                (record.record_id,),
-            ).fetchone()
+            columns = ("*" if getattr(self, "_short_body_ticket", None) else
+                       "content_hash, metadata_json, content_path, content_preview")
+            row = conn.execute(f"SELECT {columns} FROM records WHERE id = ?", (record.record_id,)).fetchone()
         if row is None:
             return False
         if row['content_hash'] != hashlib.sha256(record.content.encode('utf-8')).hexdigest():
             return False
         return (json.loads(row['metadata_json'] or '{}') == (record.metadata or {})
-                and self._content_matches(row, record.content))
+                and self._content_matches(row, record.content) and self._current_body_row(row))
+
+    def _current_body_row(self, row):
+        # 不在旧快照上判断是否已擦除或撤回可见性。未激活的库不增加 SQL。
+        ticket = getattr(self, "_short_body_ticket", None)
+        if not ticket:
+            return True
+        with self._passive_connection() as conn:
+            ticket.check_local(self, conn)
+            fresh = conn.execute("SELECT * FROM records WHERE id=?", (row["id"],)).fetchone()
+            return fresh is not None and all(row[k] == fresh[k] for k in fresh.keys() if k in row.keys())
+
+    def _vanished_short_body(self, row, exc):
+        if (not getattr(self, "_short_body_ticket", None) or not exc.unlinked_during_open
+                or managed_body(self, row) is None or complete_preview(row) is None):
+            return False
+        # 零链接不是读许可。只有原路径确实缺席时才按缺件处理；同名换件或其他结构错误仍拒绝。
+        try:
+            with self._open_content(row["content_path"]):
+                return False
+        except FileNotFoundError:
+            return True
 
     # LLM: 原_read_content的文件存在/preview及errors=replace语义不变；逐块比实际字符，不能仅相信hash而漏掉坏正文文件。
     # 函数用途: 验证派生正文与canonical投影完全一致，内存只多一块，不生成完整返回正文。
@@ -165,6 +187,10 @@ class _LocalStoreRecordHelpers:
                 return _content_stream_matches(handle, content)
         except FileNotFoundError:
             return row['content_preview'] == content
+        except NoFollowPathError as exc:
+            if not self._vanished_short_body(row, exc):
+                raise
+            return row["content_preview"] == content
 
     def _open_content(self, stored_path: str):
         path = self._resolve_content_path(stored_path)
@@ -180,9 +206,11 @@ class _LocalStoreRecordHelpers:
             os.close(descriptor)
             raise
 
-    def _row_to_result(self, row: sqlite3.Row, *, score: float = 0.0) -> LocalSearchResult:
+    def _row_to_result(self, row: sqlite3.Row, *, score: float = 0.0) -> LocalSearchResult | None:
         metadata = json.loads(row["metadata_json"] or "{}")
         content, path = self._read_content_and_path(row)
+        if not self._current_body_row(row):
+            return None
         return LocalSearchResult(
             id=row["id"],
             source_type=row["source_type"],
@@ -198,7 +226,10 @@ class _LocalStoreRecordHelpers:
         )
 
     def _read_content(self, row: sqlite3.Row) -> str:
-        return self._read_content_and_path(row)[0]
+        content = self._read_content_and_path(row)[0]
+        if not self._current_body_row(row):
+            raise BlockingIOError("local_store_rebuild_content_changed")
+        return content
 
     def _read_content_and_path(self, row):
         """在同一次读取中确定路径是否能交给读者；不改库中原路径或旧版缺件回退。"""
@@ -206,6 +237,10 @@ class _LocalStoreRecordHelpers:
             with self._open_content(row["content_path"]) as handle:
                 return handle.read(), row["content_path"]
         except FileNotFoundError:
+            return row["content_preview"], ""
+        except NoFollowPathError as exc:
+            if not self._vanished_short_body(row, exc):
+                raise
             return row["content_preview"], ""
 
     def _content_file(self, record_id: str) -> Path:
@@ -426,8 +461,12 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         clean_id = str(record_id or "").strip()
         if not clean_id:
             return False
+        active = getattr(self, "_short_body_ticket", None)
         with _derived_mutation_lock(self):
             with self._connection() as conn:
+                # 先拒绝回导前的旧句柄，不能擦了已导回的明文才发现票已撤销。
+                if active:
+                    active.check_local(self, conn)
                 row = conn.execute(
                     "SELECT content_path, content_hash, source_type, source_id FROM records WHERE id = ?",
                     (clean_id,),
@@ -437,10 +476,16 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
 
             content_path = self._resolve_content_path(str(row["content_path"] or ""))
             bodies = self._record_bodies(clean_id, content_path)
+            if active:
+                # 已退件和原生短件没有需要擦空的叶；不能凭路径重生正文或旁锁。
+                bodies = tuple(path for path in bodies if os.path.lexists(path))
             self._wipe_record_bodies(bodies)
             with self._connection() as conn:
                 conn.execute("PRAGMA secure_delete=ON")
-                if self.fts_available:
+                if active:
+                    conn.execute("BEGIN IMMEDIATE")
+                    active.check_local(self, conn)
+                if self.fts_available or (active and _records_fts_table_exists(conn)):
                     _delete_record_fts_row(self, conn, clean_id)
                 conn.execute("DELETE FROM records WHERE id = ?", (clean_id,))
                 self._record_event(
@@ -796,7 +841,10 @@ def _upsert_record_serialized(store, params):
     )
 
     with ExitStack() as locks:
-        token = _derived_mutation_shared.set(True)
+        ticket = getattr(store, "_short_body_ticket", None)
+        short = ticket is not None and len(params.content) <= PREVIEW_CHARS
+        # 不建正文锁的写者必须与原来的共享写者互斥，复用已有派生排他门。
+        token = _derived_mutation_shared.set(not short)
         try:
             with local_store_stage("local_store_derived_lock_acquire_ms"):
                 locks.enter_context(_derived_mutation_lock(store))
@@ -812,14 +860,21 @@ def _upsert_record_serialized(store, params):
         # 补目录和建锁文件会改变正文目录代次；须先等本进程影子切换围栏，否则切换会把等待中的写者判为 source_changed。
         _wait_for_local_shadow_fence(store.db_path)
         # 先补齐分桶目录再获取规范正文路径的跨进程排他锁，覆盖读取旧行、写正文与 SQL/FTS/event 提交全临界区。
-        before = _fts_body_parent_version(content_path.parent) if store.fts_available else None
-        _ensure_body_parent_dir(store, content_path)
-        locks.enter_context(locked_json_path(content_path))
-        body_token = _held_record_body_lock_path.set(os.path.abspath(content_path))
+        inline = short and not any(os.path.lexists(p) for p in (
+            content_path, store._legacy_content_file(cpu.record_id)))
+        before = _fts_body_parent_version(content_path.parent) if store.fts_available and not inline else None
+        if not inline:
+            _ensure_body_parent_dir(store, content_path)
+            locks.enter_context(locked_json_path(content_path))
+        body_token = _held_record_body_lock_path.set(None if inline else os.path.abspath(content_path))
         try:
             with store._connection() as conn:
+                if ticket:
+                    ticket.check_local(store, conn)
                 with local_store_stage("local_store_body_write_ms"):
-                    if getattr(store._prepare_record, "__func__", None) is _LocalStoreRecordWriter._prepare_record:
+                    if inline:
+                        prepared = store._prepare_record(params, conn, write_content=False, _cpu_prep=cpu)
+                    elif getattr(store._prepare_record, "__func__", None) is _LocalStoreRecordWriter._prepare_record:
                         prepared = store._prepare_record(params, conn, _cpu_prep=cpu)
                     else:
                         normalized = LocalRecordInput(

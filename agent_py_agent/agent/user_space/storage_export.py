@@ -75,7 +75,7 @@ class ExportFence:
 @dataclass(frozen=True)
 class Grant:
     """冻结清单的域版号及本次允许落回的旧路径（含未结项）。"""
-    domain: Domain
+    domain: Domain | state._LocalStoreDomain
     rev: int
     targets: tuple[str, ...]
     # 续做半退源时必须由原调用方再次提交；不从磁盘上的退源意图推断授权。
@@ -106,6 +106,7 @@ class _Plan:
     files: tuple[_File, ...]
     retained: dict
     delta: dict
+    workspaces: tuple[Row, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -219,7 +220,11 @@ def _sources(db, grant, phase):
             pending.append((grant, name))
         else:
             _require(False, "SOURCE_UNCERTAIN")
-    _require(retained or missing or pending, "SOURCE_UNCERTAIN")
+    if grant.domain.name == state.LOCAL_STORE_SHORT_BODY.name:
+        _require(grant.domain is state.LOCAL_STORE_SHORT_BODY and not grant.retire_proofs
+                 and not (retained or missing or pending), "LOCAL_STORE_SOURCE_CONFLICT")
+    else:
+        _require(retained or missing or pending, "SOURCE_UNCERTAIN")
     return retained, missing, pending
 
 
@@ -293,6 +298,11 @@ def _plans(owner, ticket, spec, prior, raised, marker, *, resume=True):
         return _plans(owner, ticket, spec, prior, raised, marker, resume=False)
     plans, used, paths = [], set(), set()
     for grant, rows, retained, missing in inputs:
+        if grant.domain is state.LOCAL_STORE_SHORT_BODY:
+            # 授权是完整、精确且有序的工作区清单。令牌下的行摘要绑定每个工作区身份。
+            _require(rows and grant.targets == tuple(r.key for r in rows), "LOCAL_STORE_WORKSPACES")
+            plans.append(_Plan(grant, canonical_digest(rows), (), {}, {}, rows))
+            continue
         delta = {}
         if phase == "imported":
             rows, delta = _preview(spec.root, grant.domain, rows, retained, missing)
@@ -500,7 +510,13 @@ def _install(owner, ticket, plan, item, token, candidate):
         return candidate
 
 
-def _verify(root, plan, candidates):
+def _verify(root, plan, candidates, *, token, published):
+    if plan.grant.domain is state.LOCAL_STORE_SHORT_BODY:
+        from ..local_storage.short_body_export import export_workspace
+
+        for workspace in plan.workspaces:
+            export_workspace(root, workspace, token, verify_only=published)
+        return {}
     snaps = state._snapshots(root, plan.grant.domain)
     _require(set(snaps) == set(plan.grant.targets), "OUTPUT_SET")
     for f in plan.files:
@@ -545,7 +561,8 @@ def _prepare(owner, spec, *, restore):
                 for item in plan.files:
                     key = (plan.grant.domain.name, item.name)
                     candidates[key] = _install(owner, ticket, plan, item, token, candidates[key])
-        snapshots = [_verify(spec.root, plan, candidates) for plan in plans]
+        snapshots = [_verify(spec.root, plan, candidates, token=token, published=phase == "exported")
+                     for plan in plans]
         if phase == "exported":
             _require(all({name: snap.stamp for name, snap in snaps.items()} == plan.retained
                          for plan, snaps in zip(plans, snapshots)), "MANIFEST_CHANGED")
