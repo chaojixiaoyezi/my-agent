@@ -53,7 +53,7 @@ from ..io.sqlite_scope import release_idle_scope_connections, sqlite_connection_
 from ..llm_scale import hot_path
 from ..model_guidance import provider_system_instruction
 from ..model_request_selection import _HOST as _MODEL_REQUEST_SELECTION_HOST
-from ..model_request_selection import before_model_request_send
+from ..model_request_selection import before_model_request_send, first_model_checkpoint
 from ..observability.concurrency_metrics import llm_inflight, owner_model_activity_scope
 from ..prompting_parts.cache_layout import prompt_cache_layout
 from ..runtime_context import (
@@ -376,6 +376,7 @@ def _generate_model_response_steps(request: ModelGenerateParams, *, park: bool):
         raise InterruptedError("model generation interrupted")
     if request.context_assembly_started_at <= 0.0:
         request = fast_replace(request, context_assembly_started_at=time.monotonic())
+    first_model_checkpoint(request.agent, getattr(request.params, "request_id", ""), "prompt")
     model_selection.capture_first_request_input(request.agent, request.params, request.prompt)
     request = _materialize_native_prompt_facts(request)
     try:
@@ -387,6 +388,7 @@ def _generate_model_response_steps(request: ModelGenerateParams, *, park: bool):
         return preflight
     runner_admission = _capture_runner_model_admission(request.agent)
     _check_runner_model_admission(runner_admission)
+    first_model_checkpoint(request.agent, getattr(request.params, "request_id", ""), "preflight")
     _trace_model_start(request)
     # LLM: 覆盖的清除归「消费它的这次逻辑调用」：入口判定归属，结束时统一清（含异常路径），
     #   重试与自然回执轮都不再各自碰它。判定只读结构化字段，不读正文。

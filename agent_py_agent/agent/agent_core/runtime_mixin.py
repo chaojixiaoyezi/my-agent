@@ -32,6 +32,7 @@ from ..conversation.background_shutdown import (
     commit_background_slice,
 )
 from ..conversation.task_run_closeout import settle_terminal_task_run
+from ..model_request_selection import first_model_checkpoint
 from ..runtime_context import (
     RunScopeBinding,
     RuntimeStepScope,
@@ -1269,8 +1270,10 @@ def _run_once_with_params(agent, user_prompt: str, params: RunParams, *, park: b
             if getattr(agent, "tools", None) is not None and hasattr(agent.tools, "runtime_guard_policy"):
                 agent.tools.runtime_guard_policy = policy
         with canonical_subagent_model_scope(agent, params.run_id, task_local=params.context_scope == "task_local"), model_dependency_lifetime(agent), current_prompt_scope(agent, user_prompt, params):
+            first_model_checkpoint(agent, params.request_id, "run_setup")
             if agent.config.enable_tools:
                 agent.tools.prepare_for_run()
+            first_model_checkpoint(agent, params.request_id, "tools_prepare")
             prepared = _prepare_runtime_context(
                 agent,
                 RuntimeContextRequest(
@@ -1289,6 +1292,7 @@ def _run_once_with_params(agent, user_prompt: str, params: RunParams, *, park: b
                     workspace_ref=params.workspace_ref,
                 ),
             )
+            first_model_checkpoint(agent, params.request_id, "context")
             _log_run_stage("context_ready", params, started_mono=_run_stage_started)
             loop_params = _runtime_loop_params(user_prompt, prepared, params)
             if park:

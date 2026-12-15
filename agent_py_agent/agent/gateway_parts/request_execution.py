@@ -217,6 +217,9 @@ class _ModelRequestStageTiming:
         self._active = 0
         self._wait_started = 0
         self._settled_wait = 0
+        self._last_checkpoint_ms = 0
+        self._steps: dict[str, int] = {}
+        self._detail_ns: dict[str, tuple[int, int]] = {}
 
     def __enter__(self) -> _ModelRequestStageTiming:
         return self
@@ -234,6 +237,30 @@ class _ModelRequestStageTiming:
                 self._run_started = monotonic_ns()
                 self._agent, self._request_id, self._stages = agent, request_id, stages
 
+    def _before_first(self, agent, request_id):
+        return (not self._closed and self._stages is not None and not self._segments
+                and self._agent is agent and self._request_id == request_id)
+
+    def checkpoint(self, agent, request_id, stage):
+        if stage not in {"run_setup", "tools_prepare", "tools_snapshot", "protocol",
+                         "memory", "context", "prompt", "preflight"}:
+            return
+        with self._lock:
+            if not self._before_first(agent, request_id):
+                return
+            # 相邻整数偏移之差能准确加回原 first_model_request_ms；同请求重入累加，不重置起点。
+            offset = (monotonic_ns() - self._run_started) // 1_000_000
+            self._steps[stage] = self._steps.get(stage, 0) + offset - self._last_checkpoint_ms
+            self._last_checkpoint_ms = offset
+
+    def detail(self, agent, request_id, name, calls, elapsed_ns):
+        if name not in {"mcp_dependencies", "probe_native", "probe_shallow", "probe_off_list"}:
+            return
+        with self._lock:
+            if self._before_first(agent, request_id):
+                count, total = self._detail_ns.get(name, (0, 0))
+                self._detail_ns[name] = count + calls, total + elapsed_ns
+
     def start(self, agent: object, request_id: str) -> dict[str, int | None] | None:
         with self._lock:
             stages = self._stages
@@ -241,7 +268,16 @@ class _ModelRequestStageTiming:
                 return None
             now = monotonic_ns()
             offset = (now - self._run_started) // 1_000_000
-            stages.setdefault("first_model_request_ms", offset)
+            if not self._segments:
+                stages.setdefault("first_model_request_ms", offset)
+                if self._steps:
+                    stages["first_model_steps_ms"] = {**self._steps, "dispatch": offset - self._last_checkpoint_ms}
+                if self._detail_ns:
+                    # 嵌套细项已包含在上面的分段中；不再加到总墙钟。
+                    stages["first_model_detail"] = {
+                        name: {"count": count, "ms": round(total / 1_000_000, 1)}
+                        for name, (count, total) in self._detail_ns.items()
+                    }
             request_timeline.stamp(request_id, "first_model_call", attempt_id=self._attempt_id)
             if not self._active:
                 self._wait_started = now

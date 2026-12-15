@@ -31,6 +31,7 @@ from ..common.cancellation import CancellationToken
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..contracts.tool_manifest_contract import tool_manifest_payload
 from ..memory_archive.artifact.read_modes import ARTIFACT_DEFAULT_READ_CHARS
+from ..model_request_selection import measure_first_model_detail
 from ..path_access_policy import effective_owner_scope_root, path_scope_regime
 from ..settings.defaults import default_config_int
 from . import tool_aliases
@@ -1083,7 +1084,8 @@ class ToolRegistry:
         wait_for_mcp: bool = True,
     ) -> ToolRuntimeSnapshot:
         if wait_for_mcp:
-            _await_registry_mcp_dependencies(self, allowed_tools, mcp_deadline, run_id, surface)
+            with measure_first_model_detail("mcp_dependencies"):
+                _await_registry_mcp_dependencies(self, allowed_tools, mcp_deadline, run_id, surface)
         else:
             _project_shared_mcp_tools(self)
         return _registry_runtime_snapshot(self, allowed_tools, run_id, owner_scope_root, surface)
@@ -2367,7 +2369,7 @@ def _reconnect_registry_client(registry, client, event, attempts, declared) -> N
                     _project_registry_run_tools(registry, getattr(registry, "_plugin_owner", None))
             return
         # 首次启动与恢复都使用被认领的客户端对象。
-        transport = client.reconnect()
+        transport = client.reconnect(claim=event) if type(client) is RegistryMCPClient else client.reconnect()
         if isinstance(client, PluginMCPClient):
             from .plugin_registration import refresh_plugin_client
 
@@ -2429,6 +2431,7 @@ def _await_registry_mcp_dependencies(registry, allowed_tools, deadline, run_id, 
         return
 
     from ..common.cancellation import cancellation_requested
+    from .mcp_client import RegistryMCPClient
     from .mcp_registration import mcp_tool_name
     from .mcp_surface import resolve_run_tool_surface, surface_policy_for, validated_surface
 
@@ -2462,20 +2465,23 @@ def _await_registry_mcp_dependencies(registry, allowed_tools, deadline, run_id, 
         if exact or (allowed is None and (dynamic or eager)):
             expires = deadline if deadline is not None else start + config.connect_timeout
             # eager 只影响首轮展示。冻结快照前，冷目录与变更中的可见目录都要在原预算内等发现完成。
+            optional = client if allowed is None and not eager and type(client) is RegistryMCPClient else None
             if event is not None:
-                pending.append((event, expires))
+                pending.append((event, expires, optional))
             elif not client.is_running() or client.tools_changed:
-                needed.append((client, expires))
+                needed.append((client, expires, optional))
     if needed and not cancellation_requested():
         with owner._mcp_prepare_lock:
             if registry._mcp_borrow_released or owner._mcp_closed.is_set():
                 return
-            claims = _claim_registry_connections(owner, [client for client, end in needed if end > time.monotonic()])
-            pending.extend((owner._mcp_connecting[id(client)], end) for client, end in needed
+            claims = _claim_registry_connections(owner, [client for client, end, _ in needed if end > time.monotonic()])
+            pending.extend((owner._mcp_connecting[id(client)], end, optional) for client, end, optional in needed
                            if id(client) in owner._mcp_connecting)
         _run_registry_connections(owner, claims, asynchronous=True)
-    for event, expires_at in pending:
+    for event, expires_at, optional in pending:
         while not event.is_set() and not cancellation_requested():
+            if optional is not None and optional.discovery_denied_for(event):
+                break
             remaining = expires_at - time.monotonic()
             if remaining <= 0:
                 break

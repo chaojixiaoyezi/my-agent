@@ -25,6 +25,7 @@ from ..common.cancellation import ToolCancelled
 from ..common.fast_dataclass import fast_replace
 from ..common.mapping_types import is_mapping
 from ..concurrency.interrupt import wait_interruptibly
+from ..model_request_selection import measure_first_model_detail
 from ..settings.defaults import DEFAULT_MODEL_HTTP_MAX_IDLE_CONNECTION_COUNT
 from ..tooling.runtime_contracts import (
     ProviderToolCapability,
@@ -1351,15 +1352,19 @@ class HttpBackend(BaseBackend):
                 _count_unaccounted_probe_attempt()
             probe_marker = _physical_probe_marker.set(True)
             try:
-                response = self.generate(
-                    prompt, tools=[descriptor], tool_choice=ToolChoice.auto("native_capability_probe"),
-                    request_options=ProviderRequestOptions(
-                        is_probe=True,
-                        thinking_disabled=getattr(scope, "thinking_disabled", False),
-                        reasoning_effort=getattr(scope, "reasoning_effort", ""),
-                    ),
-                    **({"messages": messages} if messages is not None else {}),
-                )
+                kind = "probe_native"
+                if cache_miss_reason == "native_schema_verification":
+                    kind = "probe_off_list" if messages is not None else "probe_shallow"
+                with measure_first_model_detail(kind):
+                    response = self.generate(
+                        prompt, tools=[descriptor], tool_choice=ToolChoice.auto("native_capability_probe"),
+                        request_options=ProviderRequestOptions(
+                            is_probe=True,
+                            thinking_disabled=getattr(scope, "thinking_disabled", False),
+                            reasoning_effort=getattr(scope, "reasoning_effort", ""),
+                        ),
+                        **({"messages": messages} if messages is not None else {}),
+                    )
             except Exception as exc:
                 _fail_probe_call(scope, call_id, exc)
                 raise
