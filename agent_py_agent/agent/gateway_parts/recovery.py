@@ -2076,6 +2076,9 @@ def _cache_terminal_candidates(
 def _ack_terminal_projection(paths: GatewayPaths, canonical: Path, index: RecoveryPendingIndex, version: int) -> bool:
     try:
         check_io_deadline(index.deadline)
+        if (projection_file_stamp(canonical) == "missing"
+                and index.forget_unpublished_terminal(canonical.stem, version)):
+            return True
         with locked_json_path(canonical, blocking=index.blocking):
             check_io_deadline(index.deadline)
             stamp = projection_file_stamp(canonical)

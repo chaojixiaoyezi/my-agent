@@ -1350,19 +1350,34 @@ class RecoveryPendingIndex:
                 self._note_progress(db, kind)
             return result.rowcount == 1
 
-    # LLM: 仅用于原路径锁内已确认不存在的松散规范文件，不删除任何历史或封存账；新版本CAS不匹配则保留。
-    # 函数用途: 去掉已经不存在文件的调度引用。
+    def forget_unpublished_terminal(self, request_id: str, version: int) -> bool:
+        """只清已缺席的调度引用；不读取正文、不确认终态，也不删除任何锁。"""
+        key = projection_key(request_id)
+        canonical = self.root / "requests" / "terminal" / f"{key}.json"
+        # 原写者先持 canonical 锁，再经同一索引写门登记，最后发表。已登记未发表的
+        # 写者必有侧锁；门内新到的写者不能先登记。只做 lstat，不反向等待路径锁。
+        with self.connect() as db:
+            if (projection_file_stamp(canonical.with_name(canonical.name + ".lock")) != "missing"
+                    or projection_file_stamp(canonical) != "missing"):
+                return False
+            self._forget_version(db, "terminal", key, version)
+            return True
+
     def forget(self, kind: str, request_id: str, version: int) -> None:
+        """调用方在原路径锁内确认松散文件已经不存在。"""
         key = projection_key(request_id)
         with self.connect() as db:
-            row = db.execute("SELECT pending FROM entries WHERE kind=? AND request_id=? AND version=?",
-                             (kind, key, version)).fetchone()
-            result = db.execute("DELETE FROM entries WHERE kind=? AND request_id=? AND version=?",
-                                (kind, key, version))
-            if result.rowcount == 1 and row is not None and row[0] == 2:
-                self._adjust_quarantined_count(db, kind, -1)
-            if result.rowcount == 1 and row is not None and row[0] != 0:
-                self._note_progress(db, kind)
+            self._forget_version(db, kind, key, version)
+
+    def _forget_version(self, db, kind, key, version):
+        row = db.execute("SELECT pending FROM entries WHERE kind=? AND request_id=? AND version=?",
+                         (kind, key, version)).fetchone()
+        result = db.execute("DELETE FROM entries WHERE kind=? AND request_id=? AND version=?",
+                            (kind, key, version))
+        if result.rowcount == 1 and row is not None and row[0] == 2:
+            self._adjust_quarantined_count(db, kind, -1)
+        if result.rowcount == 1 and row is not None and row[0] != 0:
+            self._note_progress(db, kind)
 
     # LLM: 标记/答复损坏只唤醒已知键；不构造终态、不发业务IO、不清其它待办。
     # 函数用途: 将已知完成投影重新排入有界恢复队列。
