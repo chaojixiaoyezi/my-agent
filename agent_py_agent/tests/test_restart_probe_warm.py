@@ -97,6 +97,22 @@ def test_restart_restores_complete_positive_without_probe_or_renewal(tmp_path, a
         assert path.stat().st_mtime_ns == stamp and provider.probes == _TRIPLE
 
 
+@pytest.mark.parametrize(("mode", "reused"), [(0o755, True), (0o775, False), (0o757, False)])
+def test_legacy_readable_private_dir_still_reuses_but_writable_one_does_not(tmp_path, mode, reused):
+    # 真实 TUI owner（local/main）的 data/private_interactions 是早年建的 0755；飞书 owner 是 0700。
+    provider = _Provider()
+    with _serve(provider) as endpoint, _owner(tmp_path) as owner:
+        private = Path(owner.home_paths.owner_home_dir) / "data" / "private_interactions"
+        private.mkdir(parents=True, exist_ok=True)
+        private.chmod(mode)
+        snapshot = owner.tools.runtime_snapshot(run_id="before")
+        _call(_backend(owner, endpoint), snapshot, "before")
+        assert provider.probes == _TRIPLE
+        _forget_ram()
+        _call(_backend(owner, endpoint), owner.tools.runtime_snapshot(run_id="after"), "after")
+        assert provider.probes == (_TRIPLE if reused else _TRIPLE * 2)
+
+
 @pytest.mark.parametrize("change", ["profile", "model", "token", "route", "endpoint", "schema", "provider"])
 def test_changed_identity_does_not_reuse_ram_or_disk(tmp_path, change):
     provider = _Provider()

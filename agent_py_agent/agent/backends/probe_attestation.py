@@ -147,10 +147,12 @@ def begin_probe(backend, key, scope, sign: Callable[[ProbeProfile, bytes, bool],
         return None
     try:
         # 只沿既有的受保护 owner 存储操作，拒绝目录链接、非本用户和公开可写的存储。
+        # 只看写位：老的本机 owner（TUI 的 local/main）这个目录是 0755，按 0o077 判会让 TUI 每次重启都重新探测；
+        # 别人能读到的只是撤销代次（不是密钥），证明文件本身仍是 0600 且带签名。
         fd = open_directory_beneath(profile.root, (*profile.owner, *PRIVATE_INTERACTIONS_OWNER_PARTS), require_dir_fd=True)
         try:
             meta = os.fstat(fd)
-            if meta.st_uid != os.getuid() or meta.st_mode & 0o077:
+            if meta.st_uid != os.getuid() or meta.st_mode & 0o022:
                 return None
         finally:
             os.close(fd)
