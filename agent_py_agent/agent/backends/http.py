@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextvars
 import copy
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -26,6 +27,7 @@ from ..common.fast_dataclass import fast_replace
 from ..common.mapping_types import is_mapping
 from ..concurrency.interrupt import wait_interruptibly
 from ..model_request_selection import measure_first_model_detail
+from ..path_access_policy import PRIVATE_INTERACTIONS_OWNER_PARTS
 from ..settings.defaults import DEFAULT_MODEL_HTTP_MAX_IDLE_CONNECTION_COUNT
 from ..tooling.runtime_contracts import (
     ProviderToolCapability,
@@ -57,6 +59,7 @@ from .gateway_helpers import (
 )
 from .gateway_request_limits import remaining_deadline_seconds
 from .model_metadata import ProviderMetadataOptions, discover_provider_model_metadata
+from .probe_attestation import ProbeProfile, begin_probe
 from .provider_headers import current_probe_accounting, endpoint_parts, request_headers
 from .request_budget import RequestBudgetExceeded, RequestTokenBudget
 from .retry_diagnostics import backend_profile
@@ -102,7 +105,8 @@ _capability_probe_entries: OrderedDict[tuple[object, ...], ProviderToolCapabilit
 _capability_probe_miss_reasons: OrderedDict[tuple[object, ...], str] = OrderedDict()
 _capability_probe_lock = threading.Lock()
 _capability_probe_generation = 0
-_probe_key_field_names = ("backend_type", "endpoint", "model", "stream", "transport", "route_headers", "credential")
+_probe_key_field_names = ("backend_type", "endpoint", "model", "stream", "transport", "route_headers",
+                          "profile", "schema", "credential")
 _capability_probe_transport_lock = threading.RLock()
 _capability_probe_transport_tokens: dict[int, tuple[weakref.ref[Any], int]] = {}
 _capability_probe_transport_seq = 0
@@ -172,6 +176,10 @@ def _capability_probe_transport_identity(backend: object) -> tuple[object, ...]:
         getattr(backend_cls, "_gateway_request", None),
         getattr(backend_cls, "generate", None),
         getattr(backend_cls, "_send_responses_request", None),
+        getattr(backend_cls, "_probe_tool_capability_uncached", None),
+        getattr(backend_cls, "_probe_native_schema_uncached", None),
+        getattr(backend_cls, "_generate_capability_probe", None),
+        getattr(backend_cls, "_observe_schema_probe", None),
     ]
     if is_mapping(backend_dict):
         for attr in (
@@ -239,7 +247,19 @@ def _safe_tool_endpoint(backend: object) -> str:
     return str(getattr(backend, "api_base", "") or "")
 
 
-def _capability_probe_key(backend: object) -> tuple[object, ...]:
+def _shallow_probe_args(nonce: str) -> dict:
+    return {"nonce": nonce, "detail": {"nested_nonce": nonce, "nested_list": [], "nested_map": {}}}
+
+
+def _capability_probe_key(backend: object, *, shape: str | None = None) -> tuple[object, ...]:
+    profile = getattr(backend, "_probe_profile", None)
+    if shape is None:
+        shape = getattr(current_probe_accounting(), "tool_schema", "") if profile is not None else ""
+    # 探针合同与本轮冻结工具的结构共同决定证据；模型开关、权限与实际选模仍走各自原校验。
+    contract = (getattr(backend, "name", ""), getattr(backend, "native_schema_dialect", ""),
+                getattr(backend, "session_header", ""), getattr(backend, "anthropic_version", ""),
+                hashlib.sha256(hot_json.dumps([_capability_probe_tool(), _capability_probe_tool(shallow=True),
+                                               _shallow_probe_args("")]).encode()).hexdigest(), shape)
     return (
         type(backend).__qualname__,
         _safe_tool_endpoint(backend),
@@ -247,12 +267,36 @@ def _capability_probe_key(backend: object) -> tuple[object, ...]:
         bool(getattr(backend, "stream_enabled", False)),
         _capability_probe_transport_identity(backend),
         _route_header_fingerprint(backend),
+        profile or getattr(backend, "_provider_backoff_profile", None),
+        contract,
         _credential_fingerprint(backend),
     )
 
 
 def _logical_probe_identity(key: tuple[object, ...]) -> tuple[object, ...]:
-    return (key[0], key[1], key[2], key[3], key[-1])
+    return (key[0], key[1], key[2], key[3], key[6], key[-1])
+
+
+def _sign_probe_record(profile: ProbeProfile, transcript: bytes, create: bool) -> bytes:
+    # 只使用原 owner 的密钥服务。命中验证只读；只在真实阳性发布时允许原服务首次建钥。
+    from ..user_space.interaction_refs import interaction_key
+
+    home = profile.root.joinpath(*profile.owner)
+    key_parts = (*profile.owner, *PRIVATE_INTERACTIONS_OWNER_PARTS, "key.json")
+    try:
+        profile.read_private(key_parts, 4096, check_only=True)
+    except FileNotFoundError:
+        if not create:
+            raise
+        interaction_key(home, create=True, blocking=False)
+        profile.read_private(key_parts, 4096, check_only=True)
+    issuer = hmac.digest(interaction_key(home), b"provider-tool-probe.v1\0", "sha256")
+    return hmac.digest(issuer, transcript, "sha256")
+
+
+def _revoke_stored_proofs(keys) -> None:
+    for profile in {key[6] for key in keys if isinstance(key[6], ProbeProfile)}:
+        profile.revoke()
 
 
 # X8：同一探针键的冷探测在途最长被跟随多久（秒）；超过后跟随者不再等待、自行探测，避免一条挂死的探测拖住所有 owner。
@@ -473,6 +517,7 @@ def invalidate_capability_probe_memo(
     normalized_reason = str(reason or "").strip() or "explicit"
     if backend is None:
         with _capability_probe_lock:
+            old_keys = tuple(_capability_probe_entries)
             _capability_probe_entries.clear()
             # C3：在途旧 flight 失去发布资格，失效后到达的调用另起新 flight。
             _capability_probe_flights.clear()
@@ -483,14 +528,16 @@ def invalidate_capability_probe_memo(
             for validity in list(_capability_validity_tokens.values()):
                 validity.revoked_reason = normalized_reason
             _capability_validity_tokens.clear()
+        _revoke_stored_proofs(old_keys)
         return
     target_key = _capability_probe_key(backend)
     keys = {target_key}
     logical_targets = {_logical_probe_identity(target_key)}
     previous_key = getattr(backend, "_provider_tool_capability_memo_key", None)
-    if isinstance(previous_key, tuple) and len(previous_key) >= 5:
+    if isinstance(previous_key, tuple) and len(previous_key) == len(target_key):
         keys.add(previous_key)
         logical_targets.add(_logical_probe_identity(previous_key))
+    _revoke_stored_proofs(keys)
     credential_wide = normalized_reason != "http_400_tool" and is_mapping(getattr(backend, "auth_ref", None))
     with _capability_probe_lock:
         if credential_wide:
@@ -1126,7 +1173,18 @@ class HttpBackend(BaseBackend):
             if memo_hit is not None:
                 return memo_hit
             miss_reason = self._resolve_capability_probe_miss_reason(key)
+            scope = current_probe_accounting()
+            ticket = None
+            rejected = False
+
             def physical_probe() -> ProviderToolCapability:
+                nonlocal ticket
+                ticket = begin_probe(self, key, scope, _sign_probe_record)
+                if ticket is not None:
+                    restored = ticket.restore(self, key)
+                    if restored is not None and key == _capability_probe_key(self):
+                        ticket = None
+                        return restored
                 probe_started = time.monotonic()
                 self._active_probe_cache_miss_reason = miss_reason
                 try:
@@ -1141,21 +1199,32 @@ class HttpBackend(BaseBackend):
                     )
                 return result
 
+            def publish(result, error):
+                nonlocal rejected
+                _publish_capability_probe_locked(
+                    key, result, error, revocation_generation=revocation_generation, oauth=oauth)
+                rejected = isinstance(error, ProviderConfigurationError) or (
+                    isinstance(result, ProviderToolCapability) and not result.native_supported)
+
             try:
                 capability = _single_flight_probe(
-                    (*key, revocation_generation), physical_probe,
-                    lambda result, error: _publish_capability_probe_locked(
-                        key, result, error, revocation_generation=revocation_generation, oauth=oauth),
+                    (*key, revocation_generation), physical_probe, publish,
                     memo_identity=(key, revocation_generation),
                 )
             except ProviderConfigurationError:
                 self._provider_tool_capability_miss_reason = None
                 raise
+            finally:
+                if rejected:
+                    _revoke_stored_proofs((key,))
             if isinstance(capability, ProviderToolCapability):
                 # 只有本结论已作为当前事实进入 memo 才缓存到实例；旧 flight 的结果只交给本次调用。
-                self._install_memo_capability(
+                installed, _ = self._install_memo_capability(
                     key, expected=capability, revocation_generation=revocation_generation,
                 )
+                if (ticket is not None and installed is capability and not scope.verify_schema
+                        and key == _capability_probe_key(self)):
+                    ticket.save(self, key, capability)
                 self._provider_tool_capability_miss_reason = None
             return capability
         finally:
@@ -1184,7 +1253,9 @@ class HttpBackend(BaseBackend):
             self._native_schema_evidence = (key, generation, validity, proof)
 
     def native_schema_evidence_is_current(self, capability: ProviderToolCapability) -> bool:
-        key = _capability_probe_key(self)
+        # 展示发生在探针 scope 退出后；重核相同冻结形态的线路、代次和实例对象身份。
+        memo_key = getattr(self, "_provider_tool_capability_memo_key", None)
+        key = _capability_probe_key(self, shape=memo_key[-2][-1] if memo_key else "")
         generation = _probe_revocation_generation(key[-1])
         with _capability_probe_lock:
             proof = self._deployment_schema_proof_locked(key, generation)
@@ -1246,28 +1317,42 @@ class HttpBackend(BaseBackend):
         if current is None or not _schema_probe_due(current):
             return current or native
 
+        ticket = None
+        rejected = False
+
         def physical_probe():
+            nonlocal ticket
             if _capability_probe_key(self) != key:
                 return current
+            ticket = begin_probe(self, key, current_probe_accounting(), _sign_probe_record)
             result = self._probe_native_schema_uncached(current)
             return result if _capability_probe_key(self) == key else current
 
         def publish(result, error):
+            nonlocal rejected
             if not _probe_generation_current_locked(generation) or _capability_probe_entries.get(key) is not current:
                 return
             if result is not None and error is None:
                 _capability_probe_entries[key] = result
                 _capability_probe_entries.move_to_end(key)
             elif isinstance(error, ProviderConfigurationError):
+                rejected = True
                 _publish_capability_probe_locked(key, None, error, revocation_generation=generation,
                                                  oauth=is_mapping(getattr(self, "auth_ref", None)))
 
         # 区分同一身份的两种在途工作，原路由及凭据失效同时撤销两类 flight。
-        result = _single_flight_probe(
-            (*key, (generation, "schema")), physical_probe, publish,
-            memo_identity=(key, generation), require_schema_evidence=True,
-        )
+        try:
+            result = _single_flight_probe(
+                (*key, (generation, "schema")), physical_probe, publish,
+                memo_identity=(key, generation), require_schema_evidence=True,
+            )
+        finally:
+            if rejected:
+                _revoke_stored_proofs((key,))
         installed, _ = self._install_memo_capability(key, expected=result, revocation_generation=generation)
+        if (ticket is not None and installed is result and result is not current
+                and key == _capability_probe_key(self)):
+            ticket.save(self, key, result)
         return installed or current
 
     def _probe_native_schema_uncached(self, native: ProviderToolCapability) -> ProviderToolCapability:
@@ -1278,7 +1363,7 @@ class HttpBackend(BaseBackend):
         # 嵌套的空数组、空对象也必须原样到达：MiniMax-M2.7 在浅表 schema 下把模型写的 [] 和 {} 交成 ""（12-11 实测 3/3），
         # 工作流/脚本描述符里必填的空数组因此怎么写都过不了校验，模型最后编造凭据和数据源凑数。
         # 这类供应商不能用浅表，退回完整 schema（完整 schema 下 [] 原样到达）。
-        shallow_args = {"nonce": shallow_nonce, "detail": {"nested_nonce": shallow_nonce, "nested_list": [], "nested_map": {}}}
+        shallow_args = _shallow_probe_args(shallow_nonce)
         descriptor = _capability_probe_tool(shallow=True)
         shallow_prompt = (f"Call {_PROBE_TOOL_NAME} exactly once with nonce {shallow_nonce}. "
                           f"Pass these exact arguments: {hot_json.dumps(shallow_args)}. Do not answer in prose.")

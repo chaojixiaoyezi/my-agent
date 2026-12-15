@@ -2,8 +2,11 @@
 # 模块用途: 构造用户指定的后端并透传物理并发配置；修改时核对会话模型选择、排队与认证测试。
 from __future__ import annotations
 
+import os
 from typing import Any
+from uuid import UUID
 
+from ..common.configured_home import configured_home_root
 from ..settings.defaults import (
     DEFAULT_MODEL_HTTP_MAX_IDLE_CONNECTION_COUNT,
     config_value_or_default,
@@ -13,10 +16,41 @@ from ..settings.defaults import (
 )
 from .anthropic import AnthropicCompatibleBackend
 from .base import BackendOptions, BaseBackend, EchoBackend, UnconfiguredBackend
+from .http import _capability_probe_transport_identity
 from .openai_chat import OpenAICompatibleBackend
+from .probe_attestation import ProbeProfile, SharedProbeScope
 from .provider_backoff import provider_backoff_digest, provider_backoff_route_identity
 from .reasoning_control import resolved_reasoning_control
 from .structured_output_mode import resolved_structured_output
+
+# 只允许原生 Chat/Messages 传输复用持久证明；运行期注入和自定义适配器只走原进程内缓存。
+_probe_transports = {
+    adapter: _capability_probe_transport_identity(object.__new__(adapter))
+    for adapter in (OpenAICompatibleBackend, AnthropicCompatibleBackend)
+}
+
+
+def _probe_profile_for(config, source) -> ProbeProfile | SharedProbeScope | None:
+    """绑定既有档案解析器的结果。这里只分隔能力证据，不能替代原路由的授权/撤销判定。"""
+    if source.get("source") != "owner_model_profile" or os.name != "posix":
+        return None
+    from ..user_space.owner_resolver import owner_identity_from_config, resolve_owner_home_location
+
+    try:
+        identity = source.get("profile_id")
+        if not isinstance(identity, str) or str(UUID(identity.removeprefix("shared:"))) != identity.removeprefix("shared:"):
+            return None
+        root = configured_home_root(config)
+        if not root:
+            return None
+        location = resolve_owner_home_location(root, owner_identity_from_config(config))
+        generations = (str(source.get("catalog_generation") or ""), str(source.get("shared_generation") or ""))
+        if identity.startswith("shared:"):
+            # 原目录解析已核对发布与来源。完整 RAM 键还绑定端点、模型、静态头、凭据、传输及探针形态。
+            return SharedProbeScope(location.root, identity, generations)
+        return ProbeProfile(location.root, location.owner_home_dir.relative_to(location.root).parts, identity, generations)
+    except (OSError, ValueError, OverflowError, TypeError, RecursionError):
+        return None
 
 
 # LLM: 后端构造与后台调度共用本地缺配置判据；不探测网络、密钥权益或模型能力，未知协议仍由工厂拒绝。
@@ -109,6 +143,9 @@ def get_backend(name: str, config: Any | None = None) -> BaseBackend:
     sources = config_value_or_default(config, "config_sources") or {}
     source = sources.get("model_name", {})
     profile_id = str(source.get("profile_id") or "")
+    if not auth_ref and type(backend) in _probe_transports:
+        backend._probe_profile = _probe_profile_for(config, source)
+        backend._builtin_probe_transport = _probe_transports[type(backend)]
     # 继承同一部署或共享档案的 owner 共用真实线路；只有本人目录的档案带本人发行者。
     issuer = ()
     if source.get("source") == "owner_model_profile" and profile_id and not profile_id.startswith("shared:"):
