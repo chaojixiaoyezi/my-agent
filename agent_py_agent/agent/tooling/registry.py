@@ -212,6 +212,10 @@ class ToolRegistryParams:
     owner_type: str = "main_agent"
     protected_persona_root: str = ""  # 三份 Persona 只走专用入口；admin bypass 也不清空
     remote_push_agent: object | None = field(default=None, repr=False, compare=False)
+    # 只有宿主注入；裸表不获得属主能力，权限视图仍用原表的绑定和执行账本。
+    bind_owner_tools: Callable[[ToolRegistry, dict[str, BaseTool] | None], None] | None = field(
+        default=None, kw_only=True, repr=False, compare=False,
+    )
     # owner 隔离时 Shell 沙箱要拒读的宿主根（my-agent 家目录根，开关打开时对非本机管理员还有用户家目录）
     host_private_roots: tuple[str, ...] = ()
     full_access_other_owner_homes: str = "read_only"
@@ -858,6 +862,8 @@ def _registry_write_inline_max_chars(registry: Any) -> int:
 # 函数用途: 集中登记原生工具，避免给已达尺寸上限的注册表类继续堆装配分支。
 def _register_native_tools(registry, params):
     register_base_tools(registry, params)
+    if params.bind_owner_tools is not None:
+        params.bind_owner_tools(registry, None)
     register_asset_delivery_tool(registry, params)
     register_audit_group_tools(registry, params)
     registry.register(ToolSearchTool(registry))
@@ -1454,6 +1460,8 @@ def _registry_with_access_policy(registry, access_mode, path_access_mode, owner_
         with registry._tool_catalog_lock:
             tools = registry.tools.copy()
             live_gates = registry._live_tool_gates.copy()
+        if params.bind_owner_tools is not None:
+            params.bind_owner_tools(view, tools)
         for name, tool in tools.items():
             if name not in view.tools:
                 view.register(tool, live_gate=live_gates.get(name))
