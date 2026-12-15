@@ -338,5 +338,5 @@ def test_observation_snapshot_admission_has_fixed_scan_budget(tmp_path, monkeypa
             yield (record(entry) for entry in entries)
 
     monkeypatch.setattr(store_observations.os, "scandir", scan)
-    assert store.observations._small_legacy_snapshot() is False
+    assert store.observations._small_observation_snapshot() is False
     assert len(visited) == expected

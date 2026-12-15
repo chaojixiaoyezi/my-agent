@@ -95,8 +95,12 @@ def test_passive_maintenance_releases_managed_shared_slot(managed_host, monkeypa
 
     if poller in ("orphan", "both"):
         assert reconciler.interval > 0
-        reports = reconciler.tick()
-        report = next(item for item in reports if item["owner"] == "local/user/alice")
+        # 控制器不再提供同步全扫；使用原登记身份进入生产巡检车道，不续空闲期。
+        registered = reconciler._registry.hard_snapshot()
+        assert owner in registered
+        report = reconciler._sweep_owner(owner, "/".join(reconciler._owner_key(owner)))
+        assert report["owner"] == "local/user/alice"
+        assert report.get("state") != "owner_pool_unavailable"
         assert not any(report.get(key) for key in ("running_reclaimed", "watch_respawned", "orphans_revived"))
     if poller in ("curator", "both"):
         gateway_loops._pin_loaded_curator_agent(supervisor, agent, shared)

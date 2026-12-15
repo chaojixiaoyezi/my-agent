@@ -224,7 +224,13 @@ def test_recovery_pending_index_600_receipts_skips_midpass_writes_and_discovers_
         version = index.begin("receipt", req_id)
         assert index.acknowledge("receipt", req_id, version, projection_file_stamp(path))
 
-    # 先通过一轮完整刷新并让目录 mtime 发生变化（创建并删除一个临时标记文件），触发新一轮扫描。
+    def restart_discovery():
+        # 只卸掉该临时库的目录证明，模拟进程重启；保留磁盘游标和目录身份。
+        key = (pending_module._regular_identity(index.path), "receipt")
+        with pending_module._INPROC_SCAN_CURSORS_LOCK:
+            assert pending_module._DISCOVERY_CONFIRMED.pop(key)
+
+    # R5-D：同一进程确认过目录后，单纯的 mtime 变化不触发全扫；冷启动必须重扫。
     for _ in range(15):
         index.refresh("receipt", directory)
         if index.settled("receipt", directory):
@@ -234,6 +240,8 @@ def test_recovery_pending_index_600_receipts_skips_midpass_writes_and_discovers_
     marker = directory / ".mtime-bump"
     marker.write_text("x", encoding="utf-8")
     marker.unlink()
+    assert index.settled("receipt", directory)
+    restart_discovery()
     assert not index.settled("receipt", directory)
 
     # 退役写连接让重扫从冷 WAL 开始，直接覆盖 immutable 只读准入。
@@ -268,6 +276,8 @@ def test_recovery_pending_index_600_receipts_skips_midpass_writes_and_discovers_
     write_calls.clear()
     added = directory / "gwreq-b7-new-0001.json"
     added.write_text('{"id":"gwreq-b7-new-0001"}', encoding="utf-8")
+    restart_discovery()
+    assert not index.settled("receipt", directory)
     discovered = False
     for _ in range(15):
         index.refresh("receipt", directory)

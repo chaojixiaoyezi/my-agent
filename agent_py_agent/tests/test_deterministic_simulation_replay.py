@@ -27,14 +27,15 @@ def _agent(root):
                                   gateway_per_user_owner_scoping=False), root / 'workspace')
 
 
-def _assert_footer(frame, total, running):
+def _assert_footer(frame, count):
     footer = fragments_text(frame.footer).rstrip()
     assert '/route' not in footer, 'forbidden_footer_route'
     assert not footer.lstrip().startswith(('简洁', '详细')), 'forbidden_footer_mode'
-    if total == 0:
-        assert '后台Agent' not in footer, 'zero_agent_badge_visible'
+    assert '后台Agent' not in footer, 'retired_agent_badge_visible'
+    if not count:
+        assert '后台驻留' not in footer, 'zero_process_badge_visible'
     else:
-        assert footer.endswith(f'后台Agent：运行 {running} / 总 {total}'), 'agent_badge_not_trailing'
+        assert footer.endswith(f' · ⚡ 后台驻留 {count} 项'), 'process_badge_not_trailing'
 
 
 # LLM: The checks consume the same continuous TuiRuntime/StateStore at every checkpoint,
@@ -50,10 +51,10 @@ def _headless_checkpoint(runtime, store, thread_id, *, retired_ids=()):
         assert not any(identifier in visible for identifier in retired_ids), 'old_ui_reference_leaked'
     for detailed in (False, True):
         for route in (False, True):
-            for total, running in ((0, 0), (3, 0), (3, 2)):
+            for count in (0, 2, 3):
                 context = TuiRenderContext(width=160, detailed_transcript=detailed, route_enabled=route,
-                    background_agent_count=total, background_agent_running_count=running)
-                _assert_footer(render_tui_snapshot(snapshot, context), total, running)
+                    background_process_count=count)
+                _assert_footer(render_tui_snapshot(snapshot, context), count)
 
 
 # LLM: Local controls, guidance, original RuntimeDB authority, task links, thread succession
@@ -164,20 +165,21 @@ def test_headless_bot_steer_stop_new_and_footer_invariants(tmp_path):
     assert runtime._turns == {} and runtime._retired_turns == {} and runtime._completing_turns == {}
 
 
-# LLM: Deliberately break one production boundary only in isolated negative controls;
-# the same positive simulation must detect each omission rather than merely hash its own plan.
-# 函数用途: 证明遗漏真实退役或请求收口时，回放断言确实报错。
-@pytest.mark.parametrize('text,total,running,reason', [
-    ('/route', 0, 0, 'forbidden_footer_route'),
-    ('简洁 · shortcuts', 0, 0, 'forbidden_footer_mode'),
-    ('详细 · shortcuts', 0, 0, 'forbidden_footer_mode'),
-    ('后台Agent：运行 0 / 总 0', 0, 0, 'zero_agent_badge_visible'),
-    ('后台Agent：运行 2 / 总 3 · trailing junk', 3, 2, 'agent_badge_not_trailing'),
+# LLM: 仅替换捕获帧的 footer，不修改渲染器或运行时。
+# 函数用途: 证明禁用标签、零数、错误项数和非尾标等反例确实会被回放断言拒绝。
+@pytest.mark.parametrize('text,count,reason', [
+    ('/route', 0, 'forbidden_footer_route'),
+    ('简洁 · shortcuts', 0, 'forbidden_footer_mode'),
+    ('详细 · shortcuts', 0, 'forbidden_footer_mode'),
+    ('后台Agent：运行 0 / 总 0', 0, 'retired_agent_badge_visible'),
+    (' · ⚡ 后台驻留 0 项', 0, 'zero_process_badge_visible'),
+    (' · ⚡ 后台驻留 2 项 · trailing junk', 2, 'process_badge_not_trailing'),
+    (' · ⚡ 后台驻留 3 项', 2, 'process_badge_not_trailing'),
 ])
-def test_footer_invariants_falsify_bad_frames(text, total, running, reason):
+def test_footer_invariants_falsify_bad_frames(text, count, reason):
     frame = render_tui_snapshot(TuiRuntime('footer-counterexample').store.snapshot(), TuiRenderContext(width=160))
     with pytest.raises(AssertionError, match=reason):
-        _assert_footer(replace(frame, footer=(('', text),)), total, running)
+        _assert_footer(replace(frame, footer=(('', text),)), count)
 
 
 # LLM: Isolate a current-generation W range fault from old-generation retirement. Main's

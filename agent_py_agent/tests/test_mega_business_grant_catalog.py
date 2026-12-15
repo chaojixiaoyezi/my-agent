@@ -183,7 +183,12 @@ def test_retained_plugin_actions_match_frozen_catalog():
                   "schema": spec.payload_schema, "scope_requirements": list(spec.scope_requirements),
                   "any_capabilities": sorted(spec.any_capabilities)}
            for name, spec in specs.items() if not name.startswith("business.") and name not in added_actions}
-    assert len(old) == 140
+    # 从 0b16aca5c 的原 140 项冻结目录只扣除 db24cec43 移除的五项；
+    # 保留项的名称、授权、作用域、模式和整个 schema 仍参与冻结摘要。
+    retired = {"datasources.list", "datasources.save", "datasources.test",
+               "datasources.schema.inspect", "datasources.migrate"}
+    assert retired.isdisjoint(specs)
+    assert len(old) == 135
     # 飞书账号名是原合同唯一批准的变化，先核对完整新 schema，再以原 schema 校验冻结摘要。
     password = {"password": text(4096, 1)}
     user_id = {"user_id": text(256, 1)}
@@ -203,7 +208,7 @@ def test_retained_plugin_actions_match_frozen_catalog():
     ]
     assert canonical_json(old["users.auth.login"]["schema"]) == canonical_json(expected_login)
     old["users.auth.login"]["schema"] = frozen_login
-    assert digest(old) == "382b98e643e96335d2574bcc58b0c8d392a674238bd1842de7b79e01f137ebd1"
+    assert digest(old) == "492b60a59062bc1d39b9523e64c44e02bb5b3f0305838d78472fb460f4488814"
     assert action_spec("tasks.list").validate_payload({"thread_id": "thread-one"}) == {
         "thread_id": "thread-one", "limit": 50}
     assert action_spec("tasks.cancel").mode == "async"

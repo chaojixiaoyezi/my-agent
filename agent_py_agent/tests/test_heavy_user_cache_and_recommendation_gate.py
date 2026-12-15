@@ -45,8 +45,8 @@ from agent_py_agent.agent.conversation.native_history import (
 )
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.prompting_parts.cache_layout import prompt_cache_layout
+from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.tests.legacy_asset_records import legacy_monitor
 
 
 # LLM: 只替代供应商生成与能力声明；目录、工具执行、线程写入和压缩均由原产品实现。
@@ -221,15 +221,6 @@ def _heavy_case(tmp_path, counts):
     assert {(row["kind"], row["id"]) for row in committed["items"]} == {
         ("script", f"fixed-script-{number:03d}") for number in range(script_count)
     }
-    for number in range(5):
-        legacy_monitor(
-            home,
-            f"monitor-{number}",
-            name=f"监控-{number}",
-            alias=f"job{48 + number}",
-            skill_ids=[f"skill-name-{number:03d}"],
-            schedule_spec={"kind": "every", "expression": "3600", "enabled": True},
-        )
     _write_json(
         home / "data/asset_evolution/pitfalls/script/fixed-script-000.json",
         {
@@ -245,7 +236,20 @@ def _heavy_case(tmp_path, counts):
     assert {entry.stable_id for entry in snapshot.enabled_entries()} == {
         f"owner:skill-name-{number:03d}" for number in range(skill_count)
     }
-    assert len(_await_monitor_badges(home)) == 5
+    # 只有实际调度记录才产生启用的监控徽章。只存未来的合成计划，不启动调度器。
+    entries = {entry.stable_id: entry for entry in snapshot.enabled_entries()}
+    anchor = time.time() + 3600
+    for number in range(5):
+        entry = entries[f"owner:skill-name-{number:03d}"]
+        agent.scheduler_repository.create_job(SchedulerJobCreateRequest(
+            name=f"job{48 + number}", prompt="合成监控", thread_id=f"thread_gate1_{number}",
+            schedule={"kind": "every", "every_seconds": 3600, "anchor_at": anchor, "timezone": "UTC"},
+            skill_refs=[{"stable_id": entry.stable_id, "content_sha256": entry.content_sha256}],
+        ))
+    badges = _await_monitor_badges(home)
+    assert len(badges) == 5
+    assert all(row["enabled"] for row in badges)
+    assert {row["metadata"]["alias"] for row in badges} == {f"job{i}" for i in range(48, 53)}
     descriptors = method_descriptors_for_agent(agent)
     assert {
         kind: sum(row["kind"] == kind for row in descriptors)

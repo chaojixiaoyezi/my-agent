@@ -411,16 +411,12 @@ def test_force_reload_and_evict_idle_do_not_hold_mcp_lifecycle_lock_during_close
     assert not pool._mcp_closing
 
 
-def test_partial_pool_without_mcp_closing_attribute_is_safe() -> None:
+def test_partial_pool_without_mcp_closing_attribute_is_safe(tmp_path) -> None:
     closed: list[str] = []
     reopened: list[str] = []
-    pool = object.__new__(OwnerScopedAgentPool)
-    pool._lock = threading.Lock()
-    pool._mcp_lifecycle_lock = threading.RLock()
-    pool._hard_agents, pool._soft_agents = {}, {}
-    pool._pins, pool._retired_agents, pool._last_used = {}, {}, {}
-    pool._max_agents = 2
-    pool._building = {}
+    # 保留当前池的索引和容量账，只去掉本用例针对的旧池缺失字段。
+    pool, _ = _make_pool(tmp_path)
+    del pool._mcp_closing
 
     agent = SimpleNamespace(
         owner_id="partial",

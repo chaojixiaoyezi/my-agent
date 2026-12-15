@@ -1,28 +1,30 @@
-"""冷启动导入顺序、完整分片注册与 W1 HTTP 业务路由的运行时回归。"""
+"""W1 只保留受支持的模型检查往返；已下线的业务动作不能重新注册。"""
 from __future__ import annotations
 
-import subprocess
-import sys
-from pathlib import Path
+import json
 
-import pytest
-
+from agent_py_agent.agent.gateway_parts.http_routes import match_gateway_http_route
+from agent_py_agent.agent.plugin_host.action_specs import action_specs
 from agent_py_agent.tests import test_gap_w1_wire_roundtrip as roundtrip
 
 wire = roundtrip.wire
 
 
+def test_w1_model_check_calls_the_private_model_once(wire):
+    status, _, raw = roundtrip.request(wire, "/api/llm/test", {})
+    assert status == 200
+    result = json.loads(raw)
+    assert result["ok"] is True
+    assert result["model"] == "private-alice"
+    assert "error" not in result
+    assert len(wire[2]) == 1
+    assert wire[2][0]["model"] == "private-alice"
 
 
-@pytest.mark.parametrize("action", ["llm.gateway.test", "llm_records.list"])
-def test_registered_w1_business_routes_roundtrip(wire, action):
-    status, _, envelope = roundtrip.business(wire, action)
-    assert status == 200, envelope
-    assert envelope["state"] == "completed" and envelope["error"] is None
-    if action == "llm.gateway.test":
-        assert envelope["data"]["ok"] is True
-        assert envelope["data"]["model"] == "private-alice"
-        assert len(wire[2]) == 1
-    else:
-        assert envelope["data"]["items"] == []
-        assert wire[2] == []
+def test_retired_w1_business_actions_are_not_registered():
+    assert match_gateway_http_route("POST", "/client/business") is None
+    registered = action_specs()
+    assert registered
+    for name in ("llm.gateway.test", "llm_records.list"):
+        assert name not in registered
+        assert f"business.{name}" not in registered

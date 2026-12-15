@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from agent_py_agent.agent.agent_core.tool_model_generation import (
+    _CallLiveness,
     _invoke_backend_generate,
     _ModelGenerationState,
 )
@@ -247,14 +248,6 @@ def test_invoke_backend_generate_passes_previous_message_count_from_ledger():
             seen_counts.append(current_observer_previous_message_count())
             return SimpleNamespace(text="ok", usage={})
 
-    class _DummyLiveness:
-        def run_if_current(self, operation):
-            operation()
-            return True
-
-        def bind_display_waiter(self, waiter):
-            return None
-
     def _state(call_id: str, thread_id: str, run_id: str) -> _ModelGenerationState:
         params = SimpleNamespace(
             run_id=run_id,
@@ -273,7 +266,7 @@ def test_invoke_backend_generate_passes_previous_message_count_from_ledger():
             first_token_timeout_seconds=5.0,
             on_chunk=lambda _c: None,
             retry_sink=None,
-            liveness=_DummyLiveness(),
+            liveness=_CallLiveness(),
         )
 
     _invoke_backend_generate(_FakeBackend(), "hi", _state("call-t1-3", "thread-1", "run-1"))
