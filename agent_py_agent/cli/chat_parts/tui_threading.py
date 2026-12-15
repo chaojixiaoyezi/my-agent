@@ -1482,7 +1482,9 @@ class _RefreshCadence:
                 self.runtime, self.store, self.snapshot = runtime, store, snapshot
                 self.changed_at = now
             quiet = max(0.0, now - self.changed_at)
-            chosen = base if base < .25 else (1.0 if quiet >= 10 else .5 if quiet >= 2 else base)
+            # 压缩进度条和模型重连行是 8 帧一圈的动画，退避到 1 秒一拍只剩两帧来回闪；这两种行在场时不退避。
+            smooth = any(block.role in {"compact", "model_retry"} for block in getattr(snapshot, "active_blocks", ()))
+            chosen = base if base < .25 or smooth else (1.0 if quiet >= 10 else .5 if quiet >= 2 else base)
             self.last_delay = chosen
         if store is not None and store not in self.subscribed and callable(getattr(store, "subscribe", None)):
             self.subscribed.add(store)

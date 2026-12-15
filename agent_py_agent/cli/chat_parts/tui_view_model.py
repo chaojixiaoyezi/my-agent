@@ -341,6 +341,8 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
             "session_model_selected": self._handle_session_model_selected,
             "connection_started": self._handle_connection_started,
             "connection_resolved": self._handle_connection_resolved,
+            "model_retry_started": self._handle_model_retry_started,
+            "model_retry_settled": self._handle_model_retry_settled,
             "background_sync_changed": self._handle_background_sync_changed,
             "background_activity_started": self._handle_background_activity_started,
             "background_activity_updated": self._handle_background_activity_updated,
@@ -595,6 +597,24 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
         )
         self._append_stable(failed, event)
 
+    # LLM: 模型自动重连是本回合的临时显示块：只由 typed retry 事件开启，模型恢复输出、终态或交接时移除，不写历史。
+    # 函数用途: 显示“模型服务暂时不可用，正在重连”的动画行。
+    def _handle_model_retry_started(self, event: TuiEvent) -> None:
+        self._start_display_block(event, role="model_retry", restart_code="MODEL_RETRY_RESTART_REJECTED")
+
+    # LLM: 收起只移除同 id 的临时块；没有对应块时什么都不做（晚到或重复的收起都安全）。
+    # 函数用途: 模型恢复输出或重试结束后收起重连动画行。
+    def _handle_model_retry_settled(self, event: TuiEvent) -> None:
+        self.active_blocks.pop(event.block_id, None)
+
+    # LLM: 按精确请求清理；request_id 为空时只清理无主的重连行，不碰其它回合。
+    # 函数用途: 回合结束或前台交接时，撤下该回合残留的重连动画行。
+    def _clear_model_retry_blocks(self, request_id: str) -> None:
+        prefix = f"model-retry:{request_id}:"
+        for block_id in [key for key, block in self.active_blocks.items()
+                         if block.role == "model_retry" and key.startswith(prefix)]:
+            self.active_blocks.pop(block_id, None)
+
     # LLM: Background activity is a removable display projection, not a turn or
     # transcript message. Its lifecycle is keyed by one stable session block.
     # 函数用途: 建立前台让出后仍有会话任务运行的常驻 Working 块。
@@ -690,7 +710,12 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
     # LLM: Compact 开始事件必须创建独立 active block，不得复用 thinking 或修改会话 compact generation。
     # 函数用途: 建立一个原位更新的会话 Compact 进度块。
     def _handle_compact_started(self, event: TuiEvent) -> None:
-        self._start_display_block(event, role="compact", restart_code="COMPACT_RESTART_REJECTED")
+        if self._start_display_block(event, role="compact", restart_code="COMPACT_RESTART_REJECTED"):
+            block = self.active_blocks[event.block_id]
+            if not block.metadata.get("started_at") and event.created_at > 0:
+                # 只为显示已用时间：取事件自身的时刻，不作为压缩是否完成的依据。
+                self.active_blocks[event.block_id] = replace(
+                    block, metadata={**block.metadata, "started_at": event.created_at})
 
     # LLM: Compact progress 只能更新同 id 活动块，百分比单调不退但 stage 仍保留底层当前事实。
     # 函数用途: 刷新 Compact 阶段、百分比与压缩前后 token 计数。
@@ -1201,6 +1226,7 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
         terminal = event.kind in {"turn_completed", "turn_unfinished", "turn_failed", "turn_interrupted", "turn_observation_ended"}
         if terminal:
             self._clear_tool_input_blocks()
+            self._clear_model_retry_blocks(event.request_id)
             self._active_turn_phases.pop(event.request_id, None)
         elif event.request_id:
             self._active_turn_phases[event.request_id] = (
@@ -1221,6 +1247,8 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
                     if isinstance(block_id, str):
                         self.active_blocks.pop(block_id, None)
             request_id = event.payload.get("foreground_request_id")
+            if isinstance(request_id, str):
+                self._clear_model_retry_blocks(request_id)
             if isinstance(request_id, str) and request_id in self._active_turn_phases:
                 self._active_turn_phases.pop(request_id)
                 phase = next(reversed(self._active_turn_phases.values())) if self._active_turn_phases else "idle"
@@ -1567,6 +1595,10 @@ def _public_metadata(payload: dict[str, Any]) -> dict[str, Any]:
         "history_incomplete",
         "next_action",
         "effect_outcome",
+        "retry_attempt",
+        "retry_total",
+        "retry_at",
+        "retry_http_status",
         *COMPACT_CAPACITY_PROGRESS_FIELDS,
     }
     metadata = {key: payload[key] for key in allowed if key in payload}

@@ -74,6 +74,23 @@ _BACKGROUND_TRANSCRIPT_KINDS = frozenset(
 _BACKGROUND_TRANSCRIPT_PHASES = frozenset(
     {"started", "delta", "updated", "completed", "failed", "interrupted"}
 )
+# 这些网关事件说明模型已经重新有输出（正文、思考或工具），收到任何一个就收起“正在重连”动画行
+MODEL_RESUMED_EVENT_KINDS = frozenset(
+    {
+        "tool_progress",
+        "assistant_text_delta",
+        "assistant_text_done",
+        "model_delta",
+        "assistant_commentary",
+        "assistant_final",
+        "assistant_thinking",
+        "thinking_delta",
+        "tool_input_progress",
+        "model_metrics_updated",
+    }
+)
+# 重连倒计时只显示这个秒数以内的等待；更长的等待不显示倒计时，避免时钟偏差显示离谱的数字
+MODEL_RETRY_COUNTDOWN_MAX_SECONDS = 3_600
 # 续跑提示按 recovery 标记的结构化 cause 选文案（文案表在 agent.conversation.turn_resume_notice，与 IM 共用）；
 # 表里没有的新原因用通用提示，不拒绝也不显示原始取值。
 
@@ -2105,7 +2122,7 @@ class TuiRuntime(_TuiSessionRuntimeMixin):
             return True
         snapshot = self.store.snapshot()
         return snapshot.has_active_work or any(
-            block.role in {"connection", "thinking", "compact"}
+            block.role in {"connection", "thinking", "compact", "model_retry"}
             for block in snapshot.active_blocks
         )
 
@@ -2315,6 +2332,9 @@ class TuiTurnEventAdapter:
                 kind, phase, block_id, dict(payload), request_id=self.request_id),
         )
         self._runtime_progress_index = 0
+        # 本回合的模型重连动画行：序号只增不减，当前行号为空表示没有在重连。
+        self._model_retry_index = 0
+        self._model_retry_block_id = ""
         self._interrupt_requested = False
         self._finished = False
         self._lock = threading.RLock()
@@ -3029,6 +3049,11 @@ class TuiTurnEventAdapter:
         queue = payload.get("provider_queue") if isinstance(payload.get("provider_queue"), dict) else None
         if level not in {"normal", "on", "full", "stream"} and not (retry and retry.get("final") is True):
             return True
+        if retry is not None and retry.get("final") is not True:
+            # 自动重连期间只显示一条带动画和倒计时的状态行（见 _start_model_retry），不再逐次堆一行网关原文。
+            self._settle_model_retry()
+            self._start_model_retry(retry)
+            return True
         text = str(payload.get("text") or "").strip()
         if retry is not None and retry.get("final") is True and retry.get("error_code"):
             from ...agent.gateway_parts.request_errors import gateway_client_error_message
@@ -3058,6 +3083,9 @@ class TuiTurnEventAdapter:
             status_code = retry.get("http_status")
             if type(status_code) is int and f"HTTP {status_code}" not in text and f" {status_code}" not in text:
                 text = f"{text}（HTTP {status_code}）"
+        if retry is not None:
+            # 重试已收口（final）：先收起重连动画行，再按原样写一行结果。
+            self._settle_model_retry()
         if text:
             self._runtime_progress_index += 1
             self._publish(
@@ -3069,9 +3097,39 @@ class TuiTurnEventAdapter:
             )
         return True
 
+    # LLM: 只用 typed retry 的次数和等待秒数；计划重试时刻按本机时钟换算，仅供倒计时显示，不驱动任何重试。
+    # 函数用途: 模型调用失败、网关安排自动重连时，开启一条带动画的“正在重连”行。
+    def _start_model_retry(self, retry: dict[str, Any]) -> None:
+        payload: dict[str, Any] = {}
+        attempt, total, wait = retry.get("attempt"), retry.get("total"), retry.get("wait_seconds")
+        if type(attempt) is int and attempt > 0:
+            payload["retry_attempt"] = attempt
+        if type(total) is int and total > 0:
+            payload["retry_total"] = total
+        if type(wait) in {int, float} and 0 < float(wait) < MODEL_RETRY_COUNTDOWN_MAX_SECONDS:
+            payload["retry_at"] = time.time() + float(wait)
+        status = retry.get("http_status")
+        if type(status) is int and 100 <= status <= 599:
+            payload["retry_http_status"] = status
+        with self._lock:
+            self._model_retry_index += 1
+            block_id = f"model-retry:{self.request_id}:{self._model_retry_index}"
+        if self._publish("model_retry_started", "started", block_id, payload, request_id=self.request_id).accepted:
+            with self._lock:
+                self._model_retry_block_id = block_id
+
+    # LLM: 模型恢复输出、重试收口或回合结束时调用；重复调用安全，只收起本回合当前那一行。
+    # 函数用途: 收起“正在重连”动画行。
+    def _settle_model_retry(self) -> None:
+        with self._lock:
+            block_id, self._model_retry_block_id = self._model_retry_block_id, ""
+        if block_id:
+            self._publish("model_retry_settled", "completed", block_id, {}, request_id=self.request_id)
+
     # LLM: typed summary确认终态；首次计时优先用网关数字，稳定请求后缀幂等去重，运输未知只提示一次并交还同页后台消息流，不输出客户端错误。
     # 函数用途: 发布确认终态和消息流计时尾标，保留旧 CLI 文本合同；温和提示不发红字 turn_failed。
     def _publish_turn_terminal(self, summary: TuiTurnSummary) -> None:
+        self._settle_model_retry()
         if summary.outcome_unknown:
             with self.runtime._lock:
                 if self._display_current():
@@ -3132,6 +3190,9 @@ def _consume_gateway_turn_event(
         if not _accept_thread_frame(adapter.runtime, payload, kind, own_stream=True):
             return (StreamEventDisposition.REJECTED if kind in
                     {"assistant_commentary", "assistant_final"} else False)
+    if kind in MODEL_RESUMED_EVENT_KINDS:
+        # 模型重新有输出（正文、思考、工具），说明已经重新连上：收起重连动画行。
+        adapter._settle_model_retry()
     if kind == "tool_progress" and isinstance(payload.get("progress"), dict):
         adapter.write_progress(dict(payload["progress"]))
         return True
