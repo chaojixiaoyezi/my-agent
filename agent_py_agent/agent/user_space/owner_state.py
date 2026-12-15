@@ -74,6 +74,11 @@ class OwnerStateError(RuntimeError):
             _LOG.error("%s: 见证存在，暂停导入；需核对并恢复同户、同代的状态库与日志", code)
 
 
+class _ReadBusy(OwnerStateError):
+    def __init__(self):
+        super().__init__("OWNER_STATE_READ_BUSY")
+
+
 @dataclass(frozen=True)
 class Source:
     pattern: str
@@ -257,17 +262,49 @@ class _Owner:
         if not info or self.runtime_id != _identity(info):
             raise OwnerStateError("OWNER_STATE_WITNESS_DB_CHANGED")
 
-    def state_file(self, epoch=None):
+    def _main_file(self, ticket):
+        info = _regular_file_stat(self.path, require_owner=True)
+        if info is not None and stat.S_IMODE(info.st_mode) != 0o600:
+            raise PermissionError("OWNER_STATE_NOT_PRIVATE")
+        if ticket and (not info or not ticket.epoch.endswith(f":{info.st_dev}:{info.st_ino}")):
+            raise OwnerStateError(_MISSING)
+        return info
+
+    def _birth_journal(self):
         try:
-            info = _regular_file_stat(self.path, require_owner=True)
-            _verify_sidefiles(self.path)
+            return os.stat(_FILE + "-journal", dir_fd=self.parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+
+    def _check_birth_sidefiles(self, ticket):
+        # 首次转 WAL 时能观测到刚被 SQLite 摘链的 rollback journal。
+        # 在同一次 stat 上区分失链与多链；不能事后重查或从异常字符串猜测。
+        journal = self._birth_journal()
+        for suffix in ("-wal", "-shm"):
+            info = _regular_file_stat(self.path.with_name(_FILE + suffix), require_owner=True)
             if info is not None and stat.S_IMODE(info.st_mode) != 0o600:
-                raise PermissionError("OWNER_STATE_NOT_PRIVATE")
-            if epoch and (not info or not epoch.endswith(f":{info.st_dev}:{info.st_ino}")):
                 raise OwnerStateError(_MISSING)
+        if journal is None:
+            return
+        if (not stat.S_ISREG(journal.st_mode) or stat.S_IMODE(journal.st_mode) != 0o600
+                or journal.st_uid != os.geteuid() or journal.st_nlink not in (0, 1)):
+            raise OwnerStateError(_MISSING)
+        # 仍有单链接时留给 SQLite 原生恢复，不能因上次中断永远 busy。
+        if journal.st_nlink == 0:
+            self.check()
+            self._main_file(ticket)
+            raise _ReadBusy()
+
+    def state_file(self, ticket: _Ticket | None = None):
+        try:
+            info = self._main_file(ticket)
+            if ticket and not ticket.published and ticket.epoch.count(":") == 3 and self.parent_fd is not None:
+                self._check_birth_sidefiles(ticket)
+            else:
+                _verify_sidefiles(self.path)
             return info
         except (OSError, ValueError) as exc:
-            if epoch:
+            if ticket:
                 raise OwnerStateError(_MISSING) from exc
             raise
 
@@ -313,7 +350,8 @@ def _runtime(owner):
 def _ticket(db, owner):
     marks = dict(db.execute("SELECT key,value FROM metadata WHERE key IN (?,?)", (_WITNESS, _PREPARE)))
     if not marks:
-        if owner.state_file() is None:
+        if owner._main_file(None) is None:
+            _verify_sidefiles(owner.path)
             return None
         # 冷读可能先读到旧标记页，随后另一个导入者已完成出生。沿写端再核一次。
         raise OwnerStateError("OWNER_STATE_WITNESS_MISSING")
@@ -323,13 +361,20 @@ def _ticket(db, owner):
     published = _WITNESS in marks
     if (not isinstance(epoch, str) or not re.fullmatch(owner.key + r":[0-9a-f]{32}(?::[0-9]+:[0-9]+)?", epoch)):
         raise OwnerStateError("OWNER_STATE_IDENTITY_CHANGED")
+    ticket = _Ticket(epoch, published)
     if published or epoch.count(":") != 1:
-        owner.state_file(epoch)
-    return _Ticket(epoch, published)
+        owner.state_file(ticket)
+    return ticket
+
+
+def _sqlite_busy(exc):
+    # 清理失败可能含有独立故障，不能被业务首因的 BUSY 覆盖。
+    return (getattr(exc, "sqlite_cleanup_error", None) is None
+            and sqlite_error_details(exc).get("category") in ("busy", "locked"))
 
 
 def _read_ticket(owner):
-    # 仅见证投影的代次交接可以让出本片，不因短暂读不到 WAL 而走首次建库。
+    # 现存见证投影零等待；本片读不到就交还调用方，不重试、不走首次建库。
     repo = RuntimeRepository(runtime_db_path(owner.path.parent), read_only=True, existing_only=True)
     try:
         with repo._runtime_connection() as db:
@@ -338,14 +383,40 @@ def _read_ticket(owner):
             owner.check()
             return ticket
     except ProjectionReadUnavailableError as exc:
-        if (exc.retryable is not True or exc.effect_scope != "projection_read"
-                or exc.reason != "projection_generation_changed" or exc.sqlite_errorcode is not None):
+        if exc.retryable is not True or exc.effect_scope != "projection_read":
             raise
-        raise OwnerStateError("OWNER_STATE_READ_BUSY") from exc
+        code = exc.sqlite_errorcode
+        changed = exc.reason == "projection_generation_changed" and code is None
+        busy = (exc.reason == "sqlite_read_busy" and exc.database == repo.db_path.name
+                and exc.operation in ("open", "query") and type(code) is int
+                and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                and (exc.__cause__ is None or _sqlite_busy(exc.__cause__)))
+        if not (changed or busy):
+            raise
+        raise _ReadBusy() from exc
+    except sqlite3.Error as exc:
+        if not _sqlite_busy(exc):
+            raise
+        raise _ReadBusy() from exc
     except BlockingIOError as exc:
         if exc.errno != errno.EAGAIN:
             raise
-        raise OwnerStateError("OWNER_STATE_READ_BUSY") from exc
+        raise _ReadBusy() from exc
+
+
+@contextmanager
+def _admission(owner):
+    # 仅捕获准入开库、BEGIN 和读取见证期间的原生忙码。写入、提交及归还不能改报未执行。
+    admitted = False
+    try:
+        with _runtime(owner) as db:
+            ticket = _ticket(db, owner)
+            admitted = True
+            yield db, ticket
+    except sqlite3.Error as exc:
+        if admitted or not _sqlite_busy(exc):
+            raise
+        raise _ReadBusy() from exc
 
 
 def _admit(owner, *, create=False):
@@ -360,18 +431,16 @@ def _admit(owner, *, create=False):
         except OwnerStateError as exc:
             if exc.code != "OWNER_STATE_WITNESS_MISSING":
                 raise
-        with _runtime(owner) as db:
-            return _ticket(db, owner)
+        with _admission(owner) as (_, ticket):
+            return ticket
 
-    with _runtime(owner) as db:
-        ticket = _ticket(db, owner)
+    with _admission(owner) as (db, ticket):
         if ticket is None:
             epoch = f"{owner.key}:{uuid.uuid4().hex}"
             db.execute("INSERT INTO metadata(key,value) VALUES (?,?)", (_PREPARE, epoch))
 
     # 准备记录先落盘。若只建了空文件即中断，只能沿该记录认领未写入的私有空库。
-    with _runtime(owner) as db:
-        ticket = _ticket(db, owner)
+    with _admission(owner) as (db, ticket):
         if ticket is None:
             raise OwnerStateError("OWNER_STATE_WITNESS_MISSING")
         if ticket.published or ticket.epoch.count(":") != 1:
@@ -417,7 +486,7 @@ def _state(owner, ticket, *, write=False):
 
     def verify():
         owner.check()
-        info = owner.state_file(ticket.epoch)
+        info = owner.state_file(ticket)
         if ticket.published and not info.st_size:
             raise OwnerStateError(_MISSING)
 
@@ -593,13 +662,16 @@ def activate(root: Path, domain: Domain, *, ready: bool = False, reason: str = "
     if ready is not True:
         _LOG.info("OWNER_STATE_FENCED domain=%s reason=%s", domain.name, reason)
         return Result("fenced")
+    try:
+        return _activate(root, domain)
+    except _ReadBusy:
+        # 见证只读、第二次准入和状态库租约均可能撞到同一轮创建。
+        return Result("busy")
+
+
+def _activate(root, domain):
     with _owner(root) as owner:
-        try:
-            ticket = _admit(owner)
-        except OwnerStateError as exc:
-            if exc.code != "OWNER_STATE_READ_BUSY":
-                raise
-            return Result("busy")
+        ticket = _admit(owner)
         before = Result("idle")
         if ticket and ticket.epoch.count(":") == 3:
             with _state(owner, ticket) as (db, empty):
@@ -692,6 +764,7 @@ def advance_slice(owners_dir: Path, domain: Domain, *, cursor: Cursor, limit: in
 
 def domain_moved(owner_root: Path, domain: Domain) -> bool:
     """仅明确的未迁域返回 False。已切而待处理的域不得回写旧文件。"""
+    # 主库缺失不能区分未迁和有见证的丢库；inode 也不证明库内见证与布局未变。
     with _owner(owner_root) as owner:
         if not owner.runtime_id:
             if owner.state_file() is not None:
@@ -707,7 +780,7 @@ def domain_moved(owner_root: Path, domain: Domain) -> bool:
             row = db.execute("""SELECT h.epoch,m.layout_version,m.epoch,m.state,m.rev
                 FROM owner_header h LEFT JOIN meta m ON m.domain=? WHERE h.id=1""", (domain.name,)).fetchone()
             owner.check()
-            owner.state_file(ticket.epoch)
+            owner.state_file(ticket)
             if not row or row[0] != ticket.epoch:
                 raise OwnerStateError(_MISSING)
             if row[1] is None:
@@ -879,7 +952,7 @@ def _retire_one(owner, domain, ticket, proof, deadline):
     with _projection_directory(path, read_only=True) as (fd, verify):
         def check():
             owner.check()
-            owner.state_file(ticket.epoch)
+            owner.state_file(ticket)
             verify()
             if _identity(os.fstat(fd)) != proof.parents[-1]:
                 raise OwnerStateError("RETIRE_PARENT_CHANGED")
