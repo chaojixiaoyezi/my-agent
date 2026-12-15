@@ -59,6 +59,7 @@ def select_tool_protocol(
     if callable(probe):
         from ..agent_core.model.call_runtime import model_call_ledger
         from ..backends.provider_headers import ProbeAccountingScope, probe_accounting_scope
+        from ..model_request_selection import first_model_detail_scope
         from ..settings.reasoning_effort import request_reasoning_options
 
         params = getattr(agent, '_current_run_params', None)
@@ -68,7 +69,7 @@ def select_tool_protocol(
         scope = ProbeAccountingScope(model_call_ledger(agent), request_id=str(request_id or ""), run_id=str(run_id or ""),
                                      thinking_disabled=disabled, reasoning_effort=effort)
         freeze = getattr(type(backend), "probe_tool_protocol_snapshot", None)
-        with probe_accounting_scope(scope):
+        with probe_accounting_scope(scope), first_model_detail_scope(agent, request_id):
             if callable(freeze):
                 if runtime_snapshot is not None and schema_detail_can_read(runtime_snapshot):
                     capability = freeze(backend, run_id=run_id, verify_schema=True)

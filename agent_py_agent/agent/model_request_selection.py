@@ -4,8 +4,47 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from threading import get_ident
+from time import monotonic_ns
 
 _HOST: ContextVar[object | None] = ContextVar("model_request_selection_host", default=None)
+_DETAIL: ContextVar[tuple | None] = ContextVar("first_model_detail", default=None)
+
+
+def first_model_checkpoint(agent, request_id, stage):
+    timing = getattr(_HOST.get(), "model_request_stage_timing", None)
+    if timing is not None:
+        timing.checkpoint(agent, request_id, stage)
+
+
+@contextmanager
+def first_model_detail_scope(agent, request_id):
+    """只计入本线程的同步准备；发现线程继承上下文也不能把异步工作加进主路径。"""
+    timing = getattr(_HOST.get(), "model_request_stage_timing", None)
+    # 即使 Context 被线程继承，也不额外持有 Agent、宿主或请求。
+    totals = {}
+    token = _DETAIL.set((get_ident(), totals) if timing is not None else None)
+    try:
+        yield
+    finally:
+        _DETAIL.reset(token)
+        for name, (count, elapsed_ns) in totals.items():
+            timing.detail(agent, request_id, name, count, elapsed_ns)
+
+
+@contextmanager
+def measure_first_model_detail(name):
+    active = _DETAIL.get()
+    if active is None or active[0] != get_ident():
+        yield
+        return
+    _, totals = active
+    started = monotonic_ns()
+    try:
+        yield
+    finally:
+        count, elapsed = totals.get(name, (0, 0))
+        totals[name] = count + 1, elapsed + monotonic_ns() - started
 
 
 # LLM: 仅宿主确认尚未进入 provider 时可抛此类型；普通 HTTP/模型错误不得转换成它，避免重复发送。

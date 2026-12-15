@@ -1218,10 +1218,16 @@ class MCPStdioClient:
     # LLM: 临时失败只关闭调用方持有的 transport；传入旧连接不能改变或清理新连接。
     # 函数用途: 清理一次失败的握手后发现或调用连接，保留客户端在下轮重连的资格。
     def disconnect(self, *, transport: MCPTransport) -> MCPCleanupReceipt:
+        self._revoke_connection(transport)
+        return transport.terminate()
+
+    def _revoke_connection(self, transport: MCPTransport) -> bool:
         with self._state_lock:
             self._revoke_host_identity(transport)
-            transport.revoke()
-        return transport.terminate()
+            revoked = transport.revoke()
+            identity = self._identity_lease
+            return (revoked is True and self._transport is transport and not self.is_closed()
+                    and (identity is None or (identity.transport is transport and not identity.alive())))
 
     # LLM: 重连先确认原树清理；未知保留原句柄，不启动替代进程。新连接不复用队列和事件。
     # 函数用途: 清理断开的原连接并创建下一条连接，返回新的固定句柄。
@@ -1400,7 +1406,12 @@ class _SharedMCPServer(MCPStdioClient):
         self.attempts = 0
         self.retry_at = 0.0
 
-    def discover(self, lease: RegistryMCPClient) -> _SharedCatalog:
+    def _refusal(self, code, exc):
+        detail = sanitize_credentials(str(exc))[:400] if isinstance(exc, MCPError) else type(exc).__name__
+        return code, (f"服务 {self.config.name} 无法提供工具目录（{code}）：{detail}。本次工具未执行。"
+                      "可以先用其他可用工具，或询问用户是否稍后再试；服务恢复后将自动重新连接。")
+
+    def discover(self, lease: RegistryMCPClient, *, claim=None) -> _SharedCatalog:
         deadline = time.monotonic() + self.config.connect_timeout
         # 原连接锁只串行化启动和分页发现。tools/call 继续使用 transport 的逐请求 ID 和读写准入。
         with bounded_mcp_lock(self._connect_lock, deadline, closed=self._closed):
@@ -1411,6 +1422,8 @@ class _SharedMCPServer(MCPStdioClient):
             current = self.catalog
             if current and self.is_running() and not self.tools_changed:
                 return current
+            cold = (claim is not None and current is None and self._transport is None
+                    and self.failure is None and lease.published_catalog is None)
             transport = None
             try:
                 transport = self.reconnect()
@@ -1423,13 +1436,23 @@ class _SharedMCPServer(MCPStdioClient):
                 if code in {"MCP_CANCELLED", "MCP_TIMEOUT"} and current and current.transport is transport:
                     raise
                 self.catalog = None
+                denial = None
                 if transport is not None:
-                    self.disconnect(transport=transport)
+                    if cold and code == "MCP_REMOTE_ERROR":
+                        # 确认本连接和身份已撤销后，只向原认领投影确定的失败。原连接锁、busy、
+                        # 完成事件与退避时钟仍等实际清理，不能因此重试或放行任何代理。
+                        revoked = self._revoke_connection(transport)
+                        try:
+                            if revoked and lease._server is self and not lease.is_closed():
+                                denial = self._refusal(code, exc)
+                                lease._closing_denial = claim, self, denial
+                        finally:
+                            transport.terminate()
+                    else:
+                        self.disconnect(transport=transport)
                 if code == "MCP_CANCELLED" or self.is_closed():
                     raise
-                detail = sanitize_credentials(str(exc))[:400] if isinstance(exc, MCPError) else type(exc).__name__
-                message = (f"服务 {self.config.name} 无法提供工具目录（{code}）：{detail}。本次工具未执行。"
-                           "可以先用其他可用工具，或询问用户是否稍后再试；服务恢复后将自动重新连接。")
+                _, message = denial or self._refusal(code, exc)
                 delay = min(60, 2 ** min(self.attempts, 6))
                 self.attempts += 1
                 self.retry_at = time.monotonic() + delay
@@ -1487,6 +1510,7 @@ class RegistryMCPClient:
         self._released = False
         self.catalog_requested = False
         self.published_catalog: _SharedCatalog | None = None
+        self._closing_denial: tuple[object, _SharedMCPServer, tuple[str, str]] | None = None
         self.publication = None
 
     def is_closed(self):
@@ -1539,7 +1563,15 @@ class RegistryMCPClient:
     @property
     def refusal(self):
         server = self._server
-        return server.failure if server is not None and not self.is_closed() else None
+        if server is None or self.is_closed():
+            return None
+        denial = self._closing_denial
+        return denial[2] if denial is not None and denial[1] is server else server.failure
+
+    def discovery_denied_for(self, claim):
+        denial = self._closing_denial
+        return (denial is not None and denial[0] is claim and denial[1] is self._server
+                and self.published_catalog is None and not self.is_closed())
 
     @property
     def tools_changed(self):
@@ -1560,14 +1592,18 @@ class RegistryMCPClient:
             self.publication = MCPPublication("rejected", code=exc.code, reasons=exc.reasons)
             raise
 
-    def reconnect(self):
+    def reconnect(self, *, claim=None):
         with self.reserve_call() as server:
             try:
-                catalog = server.discover(self)
+                catalog = server.discover(self, claim=claim)
             except MCPError as exc:
                 if not self.publication or self.publication.status != "rejected":
                     self.publication = MCPPublication("unavailable", code=exc.code)
                 raise
+            finally:
+                denial = self._closing_denial
+                if denial is not None and denial[0] is claim:
+                    self._closing_denial = None
             self.require_open()
             self.published_catalog = catalog
             return catalog.transport

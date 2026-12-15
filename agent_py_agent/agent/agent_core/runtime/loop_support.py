@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Protocol
 
+from ... import model_request_selection
 from ...capability.config import CapabilityConfig
 from ...capability.runtime_config_reload import capability_config_for_agent
 from ...conversation.active_turn_input import (
@@ -409,6 +410,7 @@ def _prepare_runtime_context(agent, request: RuntimeContextRequest):
             skip_formal_recall=recall_suppressed,
         )
 
+    model_request_selection.first_model_checkpoint(agent, request.request_id, "memory")
     resume_context_result, resume_context_section = _resume_context_for_request(
         agent,
         request,
@@ -512,10 +514,11 @@ def _tool_snapshots_for_run(
     from ..native_tool_protocol import select_tool_protocol
 
     if agent.config.enable_tools:
-        runtime_snapshot = _frozen_tool_snapshot(agent, request)
+        with model_request_selection.first_model_detail_scope(agent, request.request_id):
+            runtime_snapshot = _frozen_tool_snapshot(agent, request)
     else:
         runtime_snapshot = _empty_tool_runtime_snapshot(agent, request)
-    from ... import model_request_selection
+    model_request_selection.first_model_checkpoint(agent, request.request_id, "tools_snapshot")
     from ...backends.errors import ProviderTimeoutError, ProviderTransientError
 
     supply = model_request_selection.supply_turn(agent, request)
@@ -535,6 +538,7 @@ def _tool_snapshots_for_run(
         except (ProviderTransientError, ProviderTimeoutError) as alternate:
             supply.on_failure(agent, alternate)
             raise
+    model_request_selection.first_model_checkpoint(agent, request.request_id, "protocol")
     return runtime_snapshot, protocol_snapshot
 
 
