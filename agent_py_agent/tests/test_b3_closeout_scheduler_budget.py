@@ -441,7 +441,7 @@ def _due_backlog(root):
     template = _create(repository, thread.thread_id, name="overdue periodic job")
     with repository._mutation_scope() as (state, admission):
         state["jobs"].clear()
-        for index in range(2500):
+        for index in range(4000):
             job_id = f"job_{index:032x}"
             state["jobs"][job_id] = {**template, "job_id": job_id, "source_request_id": job_id}
         repository._write_store_unlocked(state, admission)
@@ -461,7 +461,7 @@ def test_due_backlog_reserves_and_attaches_real_wakes_on_cold_and_warm_slices(tm
 
     for warm in (False, True):
         conversations, seed, options = _due_backlog(tmp_path / str(warm))
-        assert seed.store_path.stat().st_size > 4 * 1024 * 1024
+        assert seed.store_path.stat().st_size > repository_module._STORE_PAYLOAD_CACHE_MAX_BYTES
         assert options["due_index"].next_due_at() == 1000
         repository = SchedulerRepository(seed.root, **options)
         service = SchedulerService(repository, conversation_store=conversations)
