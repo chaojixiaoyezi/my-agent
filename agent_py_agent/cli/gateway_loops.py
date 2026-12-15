@@ -3173,6 +3173,7 @@ class _OwnerWakeHints:
         return identity(path), identity(path.with_name(path.name + "-wal"))
 
     def _refresh_runtime(self, owner, notice, changed, budget):
+        from ..agent.io.projection_read_error import ProjectionReadUnavailableError
         from ..agent.runtime_db.input_lifecycle import (
             remember_runtime_wake_candidate,
             runtime_wake_ready_at,
@@ -3191,18 +3192,32 @@ class _OwnerWakeHints:
         source_version = notice.source_version or version
         source_identity = source_version[0][:2] if source_version[0] is not None else None
         current_identity = version[0][:2] if version[0] is not None else None
-        row, next_cursor = None, None
-        if current_identity is not None and source_identity == current_identity:
-            repo = RuntimeRepository(path, read_only=True, existing_only=True)
-            row, next_cursor = repo.runtime_wake_page(cursor=notice.cursor, deadline=time.monotonic() + budget)
-            if notice.cursor is not None or next_cursor is not None:
-                # 单页已经在同一只读快照定标；只有跨页才需复核源代次。
-                version = self._runtime_source_version(path)
-                current_identity = version[0][:2] if version[0] is not None else None
 
         def is_current():
             with self._due_work_lock:
                 return not self._closed_event.is_set() and self._runtime_notice_inflight == (owner, revision)
+
+        row, next_cursor = None, None
+        if current_identity is not None and source_identity == current_identity:
+            repo = RuntimeRepository(path, read_only=True, existing_only=True)
+            deadline = time.monotonic() + budget
+            try:
+                row, next_cursor = repo.runtime_wake_page(cursor=notice.cursor, deadline=deadline)
+            except ProjectionReadUnavailableError as exc:
+                # 冷 owner 没有已挂的调度器，错过提交提示可能要等下一次磁盘发现。只重读本页，不重放提交。
+                pause = 0.01
+                if (not changed or exc.retryable is not True or exc.reason != "projection_generation_changed"
+                        or time.monotonic() + pause >= deadline):
+                    raise
+                if self._closed_event.wait(pause) or not is_current():
+                    return
+                if time.monotonic() >= deadline:
+                    raise
+                row, next_cursor = repo.runtime_wake_page(cursor=notice.cursor, deadline=deadline)
+            if notice.cursor is not None or next_cursor is not None:
+                # 单页已经在同一只读快照定标；只有跨页才需复核源代次。
+                version = self._runtime_source_version(path)
+                current_identity = version[0][:2] if version[0] is not None else None
 
         with self._due_work_lock:
             if self._closed_event.is_set() or self._runtime_notice_inflight != (owner, revision):
