@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2085,
+  "count": 2089,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15138,6 +15138,38 @@
       "unit": "条",
       "category": "其它",
       "description": "核验一个目录时每层nofollow打开按这么多次lstat计入额度；打开比单项lstat贵一个数量级。"
+    },
+    {
+      "name": "_OWNER_STATE_BUSY_TIMEOUT_MS",
+      "file": "agent_py_agent/agent/user_space/owner_state.py",
+      "value": 3000,
+      "unit": "毫秒",
+      "category": "超时",
+      "description": "导入状态库与见证写事务的 SQLite 忙等上限。"
+    },
+    {
+      "name": "_OWNER_STATE_MAX_BYTES",
+      "file": "agent_py_agent/agent/user_space/owner_state.py",
+      "value": 8388608,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "小域一轮最多采集的旧文件与一致数据库快照总字节数。"
+    },
+    {
+      "name": "_OWNER_STATE_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/user_space/owner_state.py",
+      "value": 512,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "小域一轮的目录项预算，亦限制单片最多触达的户数。"
+    },
+    {
+      "name": "_OWNER_STATE_MAX_ROWS",
+      "file": "agent_py_agent/agent/user_space/owner_state.py",
+      "value": 8192,
+      "unit": "行",
+      "category": "上限预算",
+      "description": "小域一次导入或按版写入的行数上限，超过时整批保留待处理。"
     },
     {
       "name": "PORTAL_CREDENTIAL_MAX_ENTRIES",
