@@ -276,6 +276,7 @@ def sync_task_workspace_status(
     current: float,
     *,
     owner_home: str,
+    waiting_for_children: bool = False,
 ) -> None:
     task_path = str(link.task_path or "").strip()
     owner_path = str(owner_home or "").strip()
@@ -310,6 +311,11 @@ def sync_task_workspace_status(
         str(link.status or "").strip().lower(),
         str(link.status or "UNKNOWN").strip().upper(),
     )
+    # 只改变展示，active 链接仍归原调度器；不得把子任务等待变成暂停或关闭整条父链。
+    waiting = waiting_for_children and link.status == "active"
+    if waiting:
+        projected_status = "PENDING"
+    projected_step = "等待子任务处理结果" if waiting else projected_status
 
     # LLM: 锁内重核身份与三字段；并发同步已满足时返回原payload，不能仅为刷新时间重复写入。
     # 函数用途: 只在当前任务投影尚未一致时更新状态，保留其它任务和已一致记录。
@@ -319,13 +325,15 @@ def sync_task_workspace_status(
         state_task_id = str(data.get("task_id") or "").strip()
         if state_task_id and state_task_id != link.task_id:
             return data
+        if waiting and (state_task_id != link.task_id or data.get("status") not in {"RUNNING", "PENDING"}):
+            return data
         if (data.get("task_id") == link.task_id and data.get("status") == projected_status
-                and data.get("current_step") == projected_status):
+                and data.get("current_step") == projected_step):
             return data
         updated = dict(data)
         updated["task_id"] = link.task_id
         updated["status"] = projected_status
-        updated["current_step"] = projected_status
+        updated["current_step"] = projected_step
         updated["updated_at"] = datetime.fromtimestamp(current, timezone.utc).isoformat()
         return updated
 
@@ -339,7 +347,7 @@ def sync_task_workspace_status(
             if state_task_id and state_task_id != link.task_id:
                 return
             if (existing_raw.get("task_id") == link.task_id and existing_raw.get("status") == projected_status
-                    and existing_raw.get("current_step") == projected_status):
+                    and existing_raw.get("current_step") == projected_step):
                 _sync_task_workspace_summary_status(
                     task_root, state_path.parent / "summaries" / "current_summary.md", existing_raw,
                 )

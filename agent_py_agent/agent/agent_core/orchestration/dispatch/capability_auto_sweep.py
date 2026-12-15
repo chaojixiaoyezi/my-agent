@@ -40,6 +40,8 @@ from ....subagents.manager import (
 )
 from ....subagents.models import (
     SUBAGENT_ENDED_STATUSES,
+    FailureType,
+    TaskStatus,
     task_status_in,
 )
 from ....subagents.services.runtime_closeout import recover_pending_closeouts
@@ -1583,11 +1585,215 @@ def _signal_run_id(signal: Any) -> str:
     return next((text for value in candidates if (text := str(value or "").strip())), "")
 
 
+# 函数用途: 只认同一主体、会话和根的直接子任务，不从目标或回复推断归属。
+def _direct_wait_child(child, signal, owner_id):
+    return (
+        child.owner == owner_id and child.parent_id == child.root_id == signal.root_task_id
+        and child.attributes.get("conversation_thread_id") == signal.thread_id
+        and child.attributes.get("conversation_task_id") == signal.root_task_id
+    )
+
+
+# 函数用途: 持原业务根创建门时排除控制、在途启动、等待子代与旧接续。
+def _idle_wait_child(child):
+    from ....subagents.direct_parent_lifecycle import parent_wait_blocks_dispatch
+    from ....subagents.runner_session_liveness import has_fresh_runner_session
+    from ....subagents.task_control import task_control_blocks_execution
+    from ...runner.dispatch import RunnerCandidatePolicy, runner_launch_in_progress
+
+    return not (
+        child.child_ids or child.runner_attempts or task_control_blocks_execution(child) or parent_wait_blocks_dispatch(child)
+        or has_fresh_runner_session(child) or runner_launch_in_progress(child, RunnerCandidatePolicy())
+        or child.runner_abandoned_attempt_ids or child.capability_grants
+        or child.attributes.get("background_start") or child.attributes.get("runtime_closeout_pending")
+        or child.attributes.get("pending_inputs") or child.attributes.get("runner_pid")
+        or child.attributes.get("capability_resolution_continuation")
+        or child.attributes.get("capability_resolution_continuations_by_request")
+    )
+
+
+# 函数用途: 信封和子任务发布账、申请必须唯一对应；未决申请不是拒绝。
+def _is_same_wait(child, signal, owner_id, outcome, request_id):
+    if (
+        not _direct_wait_child(child, signal, owner_id) or not _idle_wait_child(child)
+        or child.id != signal.source_agent_id
+        or child.status != "PENDING" or child.failure_type != "capability_request"
+        or len(child.capability_requests) != 1
+    ):
+        return False
+    receipt = child.attributes.get("capability_resolution_wake")
+    request = child.capability_requests[0]
+    if not (
+        request.id == request_id and request.from_run_id == child.id
+        and isinstance(receipt, dict)
+        and receipt.get("schema_version") == "capability_resolution_wake.v1"
+        and receipt.get("decision") == ("deny" if outcome == "denied" else "route")
+        and receipt.get("outcome") == outcome
+        and receipt.get("request_ids") == [request_id]
+        and receipt.get("wake_signal_id") == signal.wake_signal_id
+        and receipt.get("status") == "raised"
+    ):
+        return False
+    if outcome == "denied":
+        return request.status == "CLOSED" and not child.capability_gaps
+    if request.status != "GAP" or len(child.capability_gaps) != 1:
+        return False
+    gap = child.capability_gaps[0]
+    return gap.status == "OPEN" and gap.run_id == child.id and gap.request_id == request_id
+
+
+# 函数用途: 同一轮已结束才有收口资格；后继占用、未知状态或换代时不碰原任务。
+def _finished_parent(store, signal, scope, claim_id=""):
+    parent, error = store.tasks.link_report(signal.thread_id, signal.root_task_id)
+    if error or not parent or parent.status != "active" or parent.superseded_by_task_id:
+        return None
+    claim, error = store.claims.load_report(signal.thread_id, claim_scope_id=scope)
+    if (error or not claim or claim.get("status") != "finished" or claim.get("thread_id") != signal.thread_id
+            or claim.get("task_id") != signal.root_task_id or claim.get("reason") != signal.reason
+            or not claim.get("claim_id") or (claim_id and claim["claim_id"] != claim_id)
+            or not claim.get("finished_at", 0) >= claim.get("started_at", 0) >= signal.created_at):
+        return None
+    return parent, claim["claim_id"]
+
+
+# 函数用途: 受管的第一代 pending 只是登记，不是执行；不改运行账，不撤销或替换任何一轮。
+def _unstarted_wait_child(manager, child):
+    repo = manager.runtime_db
+    identity = child.attributes.get("runtime_authority")
+    if repo is None:
+        return identity is None
+    if not isinstance(identity, dict) or repo.agent_run_recovery_block_for_run_id(child.id) is not None:
+        return False
+    row = repo.agent_run_for_run_id(child.id)
+    if (row is None or row["run_id"] != child.id or row["status"] != "created"
+            or row["task_run_id"] != identity.get("task_run_id") or row["agent_run_id"] != identity.get("agent_run_id")
+            or not row["current_attempt_id"] or row["current_attempt_id"] != identity.get("attempt_id")
+            or row["current_attempt_generation"] != 1 or repo.get_agent_run_exec_lock(row["agent_run_id"]) is not None):
+        return False
+    lineage = repo.get_task_run(row["task_run_id"])
+    if not lineage or lineage["task_id"] != identity.get("task_id") or lineage["status"] != "created":
+        return False
+    task = repo.get_task(lineage["task_id"])
+    if (not task or task["owner_id"] != child.owner or task["thread_id"] != child.attributes["conversation_thread_id"]
+            or task["conversation_task_id"] != child.root_id):
+        return False
+    attempt = repo.current_attempt(row["agent_run_id"])
+    return (attempt is not None and attempt["agent_run_id"] == row["agent_run_id"]
+            and attempt["attempt_id"] == row["current_attempt_id"] and attempt["attempt_generation"] == 1
+            and attempt["status"] == "pending" and not attempt["ended_at"])
+
+
+# 函数用途: 不改申请或缺口，只结束原来那一轮。按原 wake 号记收口，跨两份投影重试不重复改 canonical。
+def _block_waiter(manager, store, signal, owner_id, outcome, request_id, now):
+    run_id = signal.source_agent_id
+    with manager.root_creation_guard(signal.root_task_id, blocking=False):
+        link, error = store.tasks.link_report(signal.thread_id, run_id)
+        if error or not link or link.status not in {"active", "blocked"} or link.superseded_by_task_id:
+            return False
+        child = manager.load(run_id)
+        if (child.status == "BLOCKED" and _direct_wait_child(child, signal, owner_id)
+                and child.attributes.get("settled_wait_wake_id") == signal.wake_signal_id):
+            return True
+        if link.status != "active" or not _is_same_wait(child, signal, owner_id, outcome, request_id):
+            return False
+        if not _unstarted_wait_child(manager, child):
+            return False
+        label = "所需能力未获批准" if outcome == "denied" else "没有可用的能力"
+        reason = f"{label}，这项子任务已停止，不再重复尝试。"
+
+        def close(current):
+            if not _is_same_wait(current, signal, owner_id, outcome, request_id):
+                raise ValueError("child wait changed")
+            current.status = TaskStatus.BLOCKED.value
+            current.failure_type = FailureType.STATUS_BLOCKED.value
+            current.blockers = [reason]
+            current.current_step = reason
+            current.current_tool = ""
+            current.ended_at = current.updated_at = now
+            current.attributes["settled_wait_wake_id"] = signal.wake_signal_id
+
+        manager.mutate(run_id, close, expected_revision=child.state_revision)
+        return True
+
+
+# 函数用途: 只续派没有能力申请、缺口、控制或接续记录的普通兄弟；最终资格仍由原启动门复查。
+def _settle_siblings(agent, store, signal, owner_id, thread, scope, claim_id, now):
+    from ....conversation.store_tasks import sync_task_workspace_status
+    from ....subagents.runner_session_liveness import has_fresh_runner_session
+    from ...runner.dispatch import RunnerCandidatePolicy, runner_launch_in_progress
+
+    report = agent.subagents.list_runs_for_root_report(signal.root_task_id)
+    if not report.complete or report.load_errors:
+        return
+    waiting = True
+    for other in report.runs:
+        if other.id == signal.source_agent_id or other.status in {"DONE", "FAILED", "CANCELLED", "TAKEN_OVER"}:
+            continue
+        if (not _direct_wait_child(other, signal, owner_id) or other.status not in {"PENDING", "PAUSED", "BLOCKED"}
+                or has_fresh_runner_session(other) or runner_launch_in_progress(other, RunnerCandidatePolicy())):
+            waiting = False
+            continue
+        if (other.status == "PENDING" and not other.failure_type and not other.blockers
+                and not other.capability_requests and not other.capability_gaps and _idle_wait_child(other)
+                and not other.attributes.get("capability_resolution_wake") and _unstarted_wait_child(agent.subagents, other)):
+            if not _finished_parent(store, signal, scope, claim_id):
+                return
+            result = auto_start_orphan_run(agent, other.id)
+            if result.get("started") or result.get("launch_reused"):
+                waiting = False
+    if waiting:
+        with store.tasks.transition_guard(signal.root_task_id, blocking=False):
+            match = _finished_parent(store, signal, scope, claim_id)
+            if match:
+                sync_task_workspace_status(match[0], now, owner_home=thread.owner_home, waiting_for_children=True)
+
+
+# LLM: 只接收已消费的非授权结果；不产生裁决，不把父轮结束当成申请结论，不重派来源任务。
+# 函数用途: 按原信封、发布账和完成租约三方核对，续派或停下等待；一次性提示走现有会话出口。
+def settle_finished_wait(scheduler, signal, report, *, scope, now):
+    from ....conversation.host_notices import host_notice, queue_host_notice
+    from ....subagents.capability_route_service import capability_resolution_dedupe_key
+
+    store, agent = scheduler.store, scheduler.runtime.agent
+    meta = signal.metadata or {}
+    ids = meta.get("request_ids")
+    outcome = meta.get("outcome")
+    if (outcome not in ("denied", "gap") or signal.reason != f"subagent_capability_{outcome}"
+            or not signal.source_agent_id or not signal.root_task_id or signal.source_agent_id == signal.root_task_id
+            or signal.parent_agent_id != signal.root_task_id or meta.get("run_id") != signal.source_agent_id
+            or meta.get("grant_wake") is not False or not isinstance(ids, list) or len(ids) != 1
+            or not isinstance(ids[0], str) or not ids[0] or report.task_status != "active"
+            or report.thread_id != signal.thread_id or report.task_id != signal.root_task_id
+            or report.reason != signal.reason or not report.wake_handled
+            or signal.dedupe_key != capability_resolution_dedupe_key(outcome, signal.source_agent_id, ids)
+            or store.wakes.pending_one(signal.wake_signal_id) != signal):
+        return
+    owner_id = agent.home_paths.owner_id
+    thread = store.threads.load(signal.thread_id)
+    if (not owner_id or not thread or thread.owner_id != owner_id
+            or thread.owner_home != str(agent.home_paths.owner_home_dir)
+            or store.claims.foreground_blocks_background(signal.thread_id, current=now)):
+        return
+    match = _finished_parent(store, signal, scope)
+    if not match or not _block_waiter(agent.subagents, store, signal, owner_id, outcome, ids[0], now):
+        return
+    store.tasks.update_status({"task_id": signal.source_agent_id, "status": "blocked",
+                               "expected_status": "active", "now": now})
+    cause = "所需能力未获批准" if outcome == "denied" else "缺少所需能力"
+    if not queue_host_notice(store, signal.thread_id, host_notice(
+        "subagent", signal.reason, f"有一项子任务因{cause}已停止。请决定是保留现有结果，还是调整任务范围。",
+        dedupe_key=signal.wake_signal_id,
+    )):
+        raise OSError("child wait notice unavailable")
+    _settle_siblings(agent, store, signal, owner_id, thread, scope, match[1], now)
+
+
 __all__ = [
     "CAPABILITY_SWEEP_REASONS",
     "auto_capability_sweep",
     "auto_start_orphan_run",
     "auto_start_stalled_orphans",
+    "settle_finished_wait",
     "supervise_stalled_orphans",
     "supervision_pending_deferral_snapshot",
     "sweep_applies_to_reason",

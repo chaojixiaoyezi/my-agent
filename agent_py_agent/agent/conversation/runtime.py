@@ -3690,6 +3690,35 @@ def _wake_supply_ready(scheduler, signal, now):
     )
 
 
+_WAIT_RESULTS = frozenset({"subagent_capability_denied", "subagent_capability_gap"})
+
+
+# 函数用途: 在有限的普通等待信封前给同一会话的一项独立到期工作先选片；不在这里领取、跳过或确认任何工作。
+def _prefer_independent_due(wakes, current):
+    from ..scheduler.service import is_scheduler_run_wake
+    from .technical_continuation import WAKE_REASON
+
+    if len(wakes) < 2 or wakes[0].reason not in (*_WAIT_RESULTS, WAKE_REASON):
+        return
+    first = wakes[0]
+    if not first.root_task_id or first.urgency != "normal" or cached_owner_delivery(first) is not None:
+        return
+    for index in range(1, min(len(wakes), PENDING_WAKE_CONSUME_LIMIT_COUNT)):
+        item = wakes[index]
+        if (item.thread_id != first.thread_id or item.urgency != "normal"
+                or cached_owner_delivery(item) is not None):
+            return
+        if item.root_task_id == first.root_task_id and item.reason in (*_WAIT_RESULTS, WAKE_REASON):
+            continue
+        if is_scheduler_run_wake(item) and item.root_task_id != first.root_task_id:
+            meta = item.metadata
+            due = meta.get("scheduler_scheduled_for")
+            if (meta.get("schema_version") == "scheduler_wake.v1" and meta.get("scheduler_trigger") == "due"
+                    and type(due) in (int, float) and 0 < due <= current and not _is_scheduler_attention_wake(item)):
+                wakes.insert(0, wakes.pop(index))
+        return
+
+
 # LLM: pending wake 的 runnable limit 必须在 recovery-block 过滤后计算，且被
 # unknown 挡住的信号不可标 handled 或 attempted。
 # 函数用途: 消费本轮可运行的 durable wake，并保留等待恢复的旧信号。
@@ -3707,6 +3736,7 @@ def _consume_pending_wake_signals(
     # 只下推线程边界。保留完整同线程候选，恢复阻断不占消费窗口、合批不丢兄弟。
     wakes = scheduler.store.wakes
     wake_signals = wakes.pending(limit=0, thread_id=target_thread_id) if target_thread_id else wakes.pending(limit=0)
+    _prefer_independent_due(wake_signals, current)
     for signal in wake_signals:
         if current_slice_stopping() or current_slice_restart_parked():
             break
@@ -3970,6 +4000,7 @@ def _same_reason_wake_batch(primary: WakeSignal, sibling: WakeSignal) -> bool:
     # Goal 续跑每片按自身 wake 记账；已记账的前驱与接替它的后继可能同时待处理，不能并批代确认后继。
     if (
         not reason
+        or reason in _WAIT_RESULTS  # 每个已决申请都要独立核对来源与收口，不能代确认另一个孩子。
         or reason in {"scheduled_job_due", "subagent_runner_finished", "thread_goal_continue"}
         or primary.wake_signal_id == sibling.wake_signal_id
         or primary.thread_id != sibling.thread_id
@@ -5679,7 +5710,8 @@ class _BackgroundSchedulerWakeMixin:
             sweep_applies_to_reason,
         )
 
-        if not sweep_applies_to_reason(lifecycle_reason):
+        # 已拒绝和能力缺口只走父轮后的精确收口；不把旧裁决当成新申请，也不预先重派其来源。
+        if lifecycle_reason in _WAIT_RESULTS or not sweep_applies_to_reason(lifecycle_reason):
             return
         try:
             report = auto_capability_sweep(self.runtime.agent, signal, tolerate_pending=True)
@@ -6339,6 +6371,12 @@ def _complete_wake_report(
         ) != "settled":
             scheduler._wake_retry_after[signal.wake_signal_id] = now + 30.0
             return None
+    if (lifecycle_reason in _WAIT_RESULTS and not cutoff_owns_next and cached_owner_delivery(signal) is None
+            and not current_slice_stopping() and not current_slice_restart_parked()):
+        from ..agent_core.orchestration.dispatch.capability_auto_sweep import settle_finished_wait
+
+        scope = _background_claim_scope_id(scheduler.store, signal.thread_id, signal.root_task_id)
+        settle_finished_wait(scheduler, signal, report, scope=scope, now=now)
     scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
     if cutoff_owns_next:
         publish_pending(scheduler.runtime.agent, scheduler.store, str(signal.root_task_id or ""))

@@ -28,7 +28,12 @@ from .session_tasks import (
     SESSION_TASK_TERMINAL_STATUSES,
     SessionTaskUpdate,
 )
-from .wake_poison import WAKE_STATUS_FAILED_PERMANENTLY, QuarantineDecision, WakeStallAlert
+from .wake_poison import (
+    WAKE_REASON_RUN_CANCELLED,
+    WAKE_STATUS_FAILED_PERMANENTLY,
+    QuarantineDecision,
+    WakeStallAlert,
+)
 
 # 唤醒被毒丸结案时派活任务的失败原因码（登记在 ERROR_CONTRACTS）。
 SESSION_TASK_WAKE_QUARANTINED = "SESSION_TASK_WAKE_QUARANTINED"
@@ -44,6 +49,7 @@ _LOG_PREFIX = "[background-wake-poison]"
 # 函数用途: 唤醒结案后收回原派活或认证通知工作片，普通会话消息仍留待下一回合；不把通知失败当计划被停用。
 def close_out_quarantined_wake(agent: Any, signal: WakeSignal, decision: QuarantineDecision) -> None:
     from ..scheduler.service import is_scheduler_run_wake
+    from .technical_continuation import WAKE_REASON
 
     try:
         _close_required_notice(agent, signal)
@@ -59,7 +65,9 @@ def close_out_quarantined_wake(agent: Any, signal: WakeSignal, decision: Quarant
     text = (f"后台唤醒（{reason or '未知来源'}）同一原因连续失败 {decision.same_cause_count} 次，已停止自动重试。"
             f"原因码：{decision.reason_code}。")
     details: dict[str, str] = {}
-    if reason == SESSION_TASK_WAKE_REASON:
+    if reason == WAKE_REASON and decision.reason_code == WAKE_REASON_RUN_CANCELLED:
+        text = "任务多次中断，已停止自动接续。请告诉我是否还需要继续处理。"
+    elif reason == SESSION_TASK_WAKE_REASON:
         _fail_session_task(agent, signal, SESSION_TASK_WAKE_QUARANTINED)
     elif reason == SESSION_MESSAGE_WAKE_REASON:
         details = _pending_message_details(agent, signal)
