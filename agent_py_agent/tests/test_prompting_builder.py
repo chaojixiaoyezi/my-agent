@@ -366,7 +366,8 @@ with patch('agent_py_agent.agent.prompting_parts.builder._builtin_prompt_root', 
     text = render_prepared_prompt(replace(prepared, native_tool_use=False, task_and_transcript='固定任务记录'))
 assert text.index('固定任务记录') < text.index('# 当前部署')
 assert text.count(package_root) == 1
-origins = {name: str(Path(module.__file__).resolve()) for name, module in sys.modules.items()
+# 核验同一时刻的全部来源，避免解析路径期间新导入的模块干扰遍历。
+origins = {name: str(Path(module.__file__).resolve()) for name, module in sys.modules.copy().items()
     if (name == 'agent_py_agent' or name.startswith('agent_py_agent.')) and getattr(module, '__file__', None)}
 assert origins
 assert all(Path(path).is_relative_to(deployment_root / 'agent_py_agent') and Path(path).suffix in {'.py', '.pyc'}
@@ -376,6 +377,31 @@ print(json.dumps({'origins': origins, 'pid': os.getpid(), 'root': package_root, 
     'tools': [(spec.name, spec.description, spec.input_schema) for spec in registry.specs()],
     'details': [spec.render_detail_entry(max_chars=16000) for spec in registry.specs()]}, ensure_ascii=False))
 """
+
+
+def _deployment_probe_failure(stderr: str) -> str:
+    """只取内置异常类型和栈帧行号，不回显文件名、源码、环境或异常正文。"""
+    import builtins
+    import re
+
+    lines = re.findall(r'^  File "[^"\n]+", line ([0-9]{1,8})(?:, in .*)?$', stderr, re.MULTILINE)
+    error_type = "unknown"
+    for line in stderr.splitlines():
+        name = line.partition(":")[0]
+        error = vars(builtins).get(name)
+        if isinstance(error, type) and issubclass(error, BaseException):
+            error_type = name
+    return f"type={error_type} lines={','.join(lines) or '-'}"
+
+
+def test_deployment_probe_failure_excludes_paths_source_and_messages():
+    stderr = (
+        'Traceback (most recent call last):\n  File "<string>", line 13, in <module>\n'
+        '  File "/private/example.py", line 217, in private_function\n'
+        '    raise ValueError("private")\nValueError: private message\n'
+    )
+    assert _deployment_probe_failure(stderr) == "type=ValueError lines=13,217"
+    assert _deployment_probe_failure("PrivateError: private message") == "type=unknown lines=-"
 
 
 # LLM: 从真实导入包复制源码或pyc，逐字节核对代码；子进程-I-B不加载QA sitecustomize，全部agent模块必须来自明确副本。
@@ -405,11 +431,15 @@ def test_fresh_deployments_preserve_prefix_and_tool_schemas(tmp_path):
             assert hashlib.sha256(path.read_bytes()).digest() == hashlib.sha256((package / path.relative_to(clone)).read_bytes()).digest()
         temporary = root / "temp"
         temporary.mkdir()
-        completed = subprocess.run(
-            [sys.executable, "-I", "-B", "-c", _DEPLOYMENT_PROCESS_PROBE, str(workspace), str(root)], cwd=root,
-            env={"PYTHONPATH": str(root), "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(temporary)},
-            capture_output=True, text=True, check=True, timeout=60,
-        )
+        try:
+            completed = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", _DEPLOYMENT_PROCESS_PROBE, str(workspace), str(root)], cwd=root,
+                env={"PYTHONPATH": str(root), "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(temporary),
+                     "HOME": str(temporary), "MY_AGENT_HOME": str(temporary / ".my-agent")},
+                capture_output=True, text=True, check=True, timeout=60,
+            )
+        except subprocess.CalledProcessError as exc:
+            pytest.fail(f"deployment probe rc={exc.returncode} {_deployment_probe_failure(exc.stderr)}", pytrace=False)
         snapshot = json.loads(completed.stdout)
         for origin in snapshot["origins"].values():
             path = Path(origin)

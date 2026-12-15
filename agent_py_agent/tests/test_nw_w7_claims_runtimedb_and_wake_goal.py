@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1339,19 +1340,41 @@ def _inject_path_read_error(monkeypatch, target: Path, *, persistent: bool = Fal
     return counts
 
 
-def _fd_count() -> int | None:
+def _task_fds(root: Path) -> Counter[Path]:
+    """同一批次的其它任务可能正在收尾；只比较本用例目录内每个路径的打开重数。"""
+    from agent_py_agent.agent.io.sqlite_pool import _fd_path
+
+    root = root.resolve()
     fd_dir = Path("/proc/self/fd") if Path("/proc/self/fd").is_dir() else Path("/dev/fd")
-    return len(os.listdir(fd_dir)) if fd_dir.is_dir() else None
+    counts: Counter[Path] = Counter()
+    for name in os.listdir(fd_dir):
+        if name.isdecimal():
+            target = Path(_fd_path(int(name)))
+            if target.is_relative_to(root):
+                counts[target.relative_to(root)] += 1
+    return counts
 
 
-def test_closeout_retries_one_real_task_io_error(real_goal_io_boundary, monkeypatch):
+def test_task_fds_count_reopened_files_but_not_sibling_activity(tmp_path: Path):
+    root = tmp_path / "task"
+    root.mkdir()
+    leaf = root / "record"
+    leaf.touch()
+    with (tmp_path / "other").open("w"):
+        assert _task_fds(root) == {}
+        with leaf.open(), leaf.open():
+            assert _task_fds(root) == {Path("record"): 2}
+    assert _task_fds(root) == {}
+
+
+def test_closeout_retries_one_real_task_io_error(tmp_path, real_goal_io_boundary, monkeypatch):
     store, thread, task_id, goal, _agent, scheduler, report = real_goal_io_boundary
     signal = raise_goal_continuation_wake(store, goal, now=10.0)
     path = store.storage.task_path(task_id)
     with store_tasks._TASK_LINK_CACHE_LOCK:
         store_tasks._TASK_LINK_CACHE.pop(str(path), None)
     counts = _inject_path_read_error(monkeypatch, path)
-    fd_before = _fd_count()
+    fd_before = _task_fds(tmp_path)
     actual = _complete_wake_report(
         scheduler,
         signal,
@@ -1359,8 +1382,7 @@ def test_closeout_retries_one_real_task_io_error(real_goal_io_boundary, monkeypa
         lifecycle_reason="thread_goal_continue",
         now=20.0,
     )
-    if fd_before is not None:
-        assert (_fd_count() - fd_before) == 0
+    assert _task_fds(tmp_path) == fd_before
     assert actual is report
     assert counts == {"reads": 2, "errors": 1}
     assert store.wakes.pending_one(signal.wake_signal_id) is None
@@ -1371,14 +1393,14 @@ def test_closeout_retries_one_real_task_io_error(real_goal_io_boundary, monkeypa
     assert store.tasks.load(task_id).status == "active"
 
 
-def test_closeout_retains_current_wake_if_task_stays_unreadable(real_goal_io_boundary, monkeypatch):
+def test_closeout_retains_current_wake_if_task_stays_unreadable(tmp_path, real_goal_io_boundary, monkeypatch):
     store, _thread, task_id, goal, _agent, scheduler, report = real_goal_io_boundary
     signal = raise_goal_continuation_wake(store, goal, now=10.0)
     path = store.storage.task_path(task_id)
     with store_tasks._TASK_LINK_CACHE_LOCK:
         store_tasks._TASK_LINK_CACHE.pop(str(path), None)
     counts = _inject_path_read_error(monkeypatch, path, persistent=True)
-    fd_before = _fd_count()
+    fd_before = _task_fds(tmp_path)
     with pytest.raises(DataCorruptionError):
         _complete_wake_report(
             scheduler,
@@ -1387,17 +1409,16 @@ def test_closeout_retains_current_wake_if_task_stays_unreadable(real_goal_io_bou
             lifecycle_reason="thread_goal_continue",
             now=20.0,
         )
-    if fd_before is not None:
-        assert (_fd_count() - fd_before) == 0
+    assert _task_fds(tmp_path) == fd_before
     assert counts == {"reads": 2, "errors": 2}
     assert store.wakes.pending_one(signal.wake_signal_id) is not None
     assert len(store.wakes.pending(limit=20)) == 1
 
 
-def test_ensure_retries_real_goal_reader_error(real_goal_io_boundary, monkeypatch):
+def test_ensure_retries_real_goal_reader_error(tmp_path, real_goal_io_boundary, monkeypatch):
     store, thread, task_id, goal, agent, _scheduler, _report = real_goal_io_boundary
     counts = _inject_path_read_error(monkeypatch, store.storage.goal_path(thread.thread_id))
-    fd_before = _fd_count()
+    fd_before = _task_fds(tmp_path)
     assert (
         ensure_goal_progress_continuation(
             agent,
@@ -1409,8 +1430,7 @@ def test_ensure_retries_real_goal_reader_error(real_goal_io_boundary, monkeypatc
         )
         is True
     )
-    if fd_before is not None:
-        assert (_fd_count() - fd_before) == 0
+    assert _task_fds(tmp_path) == fd_before
     assert counts == {"reads": 2, "errors": 1}
     assert len(store.wakes.pending(limit=20)) == 1
 
@@ -1578,7 +1598,7 @@ def test_scheduled_workflow_single_stat_eio_completes_task_and_guards_missing_or
     }
     task_path = store.storage.task_path(claim.run_id).resolve()
 
-    fd_before = _fd_count()
+    fd_before = _task_fds(tmp_path)
     original_stat = os.stat
     stat_fault = {"faults": 0}
     target_abs = os.path.abspath(task_path)
@@ -1684,6 +1704,5 @@ def test_scheduled_workflow_single_stat_eio_completes_task_and_guards_missing_or
     assert persisted_active is not None
     assert persisted_active.status == "active"
 
-    fd_after = _fd_count()
-    if fd_before is not None and fd_after is not None:
-        assert fd_after - fd_before == 0
+    fd_after = _task_fds(tmp_path)
+    assert fd_after == fd_before
