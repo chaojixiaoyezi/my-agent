@@ -107,6 +107,7 @@ from . import (
     agents_control_service,
     bounded_http_server,
     control_service,
+    managed_portal,
     memory_candidate_control,
     request_worker,
 )
@@ -1672,13 +1673,11 @@ def _delegated_control_allowed(command) -> bool:
 def _registered_ask_user(handler, server, user_id, channel):
     if channel.casefold() != "local" or user_id.casefold() in {"local-agent", "main"}:
         return None
-    from .managed_portal import managed_portal_owner, require_managed_portal_principal
-
     host = getattr(server, "agent", None)
     root = getattr(host, "home_root", None) or getattr(getattr(host, "home_paths", None), "root", None)
-    owner = managed_portal_owner(root, user_id, channel.casefold()) if root else None
+    owner = managed_portal.managed_portal_owner(root, user_id, channel.casefold()) if root else None
     if owner is not None:
-        return require_managed_portal_principal(handler, owner, root, user_id, channel)
+        return managed_portal.require_managed_portal_principal(handler, owner, root, user_id, channel)
     return None
 
 
@@ -1775,10 +1774,8 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str], *, turn_i
         if read_only:
             _deny_delegated_http_control(handler)
             return
-        from .managed_portal import personal_control_server
-
         try:
-            with personal_control_server(server, registered) as service:
+            with managed_portal.personal_control_server(server, registered) as service:
                 _handle_session_lifecycle_signal(handler, service, body, user_id=user_id, channel=channel)
         except HostAPIError as exc:
             _send_personal_control_error(handler, exc)
@@ -1945,18 +1942,15 @@ def _handle_idempotent_ordinary_ask(
 
     def prepare(prepared):
         if registered is not None:
-            from .managed_portal import prepare_portal_input
-
-            return prepare_portal_input(server.agent, scope, prepared, requested_thread=body.get("thread_id"),
-                                        user=registered)
+            return managed_portal.prepare_portal_input(
+                server.agent, scope, prepared, requested_thread=body.get("thread_id"), user=registered,
+            )
         return _prepare_http_gateway_input(server, scope, prepared)
-
-    from .managed_portal import personal_control_server
 
     try:
         with (
             track_gateway_input_submission(request_id) as submission,
-            (personal_control_server(server, registered, resident_only=True)
+            (managed_portal.personal_control_server(server, registered, resident_only=True)
              if registered is not None and allow_active_turn else nullcontext(server)) as active_server,
             gateway_input_transition(server.paths, request_id),
             _admit_portal_user(server, registered),
@@ -1971,9 +1965,7 @@ def _handle_idempotent_ordinary_ask(
                 prepare_request=prepare,
             )
             if registered is not None:
-                from .managed_portal import managed_ingress_owner
-
-                owner = managed_ingress_owner(receipt.prepared_request)
+                owner = managed_portal.managed_ingress_owner(receipt.prepared_request)
                 if owner is None or owner.owner_id != registered.user_id:
                     raise HostAPIError("IDEMPOTENCY_CONFLICT", 409, message="原消息归属不同，请更换消息编号。")
             delegated = (receipt.prepared_request.get(IM_DISPATCH_KEY) or {}).get("mode") == "delegated"
@@ -2230,11 +2222,9 @@ def handle_client_turn_stop(handler, server) -> None:
         body = handler._read_json()
         if _deny_scoped_mutation(handler, body):
             return
-        from .managed_portal import personal_control_server
-
         user_id, channel = _request_channel(handler)
         registered = _registered_ask_user(handler, server, user_id, channel)
-        with _authenticated_control_capacity(handler), personal_control_server(server, registered) as service:
+        with _authenticated_control_capacity(handler), managed_portal.personal_control_server(server, registered) as service:
             # 飞书保留原 /ask 信封和回执摘要；仅改执行车道。/interrupt 不得升级为整个线程停止。
             if channel == "feishu" and isinstance(body, dict) and body.get("kind") == "ask":
                 prompt = body.get("prompt")
@@ -2344,8 +2334,6 @@ def handle_control(handler, server) -> None:
 
 def _dispatch_parsed_conversation_control(handler, server, body, command, command_text, user_id, channel, *,
                                           read_only, registered=None):
-    from .managed_portal import personal_control_server
-
     if server.agent is None:
         handler._send_json(500, {'error': 'server control service not initialized'})
         return
@@ -2373,7 +2361,7 @@ def _dispatch_parsed_conversation_control(handler, server, body, command, comman
             handler._send_json(200, result)
             return
     try:
-        with personal_control_server(server, registered) as service:
+        with managed_portal.personal_control_server(server, registered) as service:
             _handle_persistent_control_operation(handler, service, command=command, command_text=command_text, scope=scope)
     except HostAPIError as exc:
         _send_personal_control_error(handler, exc)

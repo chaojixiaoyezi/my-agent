@@ -1202,7 +1202,8 @@ def _monitor_list_row(job, block, active_run, metadata_only):
         "pre_script_enabled": bool(job.get("pre_script")),
     }
     if not metadata_only:
-        row.update(name=job["name"], prompt_preview=str(job.get("prompt") or "")[:60])
+        row.update(name=job["name"], prompt_preview=str(job.get("prompt") or "")[:60],
+                   creator_display=job["creator_display"])
         fields["description"] = fields["description"][:80]
     else:
         del fields["description"]

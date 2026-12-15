@@ -704,7 +704,7 @@ def _build_scripts_spec():
         category="capability",
         default_deferred=True,
         keywords=("工作流", "workflow", "workflows"),
-        deferred_summary="保存、查找、查看、运行和删除固定脚本；监控脚本修复用 view 查、save 确认；工作流已去掉，用 find 按原名或 ID 只读查步骤",
+        deferred_summary="增删查改、运行固定脚本；监控脚本修复用 view 查、save 确认；工作流已去掉，find 按原名或 ID 只读查步骤",
         use_cases=(
             "把长期要做、不用动脑子的活保存为固定脚本并重复运行",
             "写新脚本前用 find 查找现成脚本，或用 view 查看脚本说明、代码与最近运行结果",

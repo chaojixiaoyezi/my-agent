@@ -657,6 +657,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         ),
     ),
     error_entry(
+        "SESSION_TASK_AUTHORITY_UNAVAILABLE", "orchestration", RecoveryAction.REPORT_BLOCKER,
+        "无法取得原会话任务的权威记录，这次后台模型调用未启动。请按原 task_id 核对任务记录，恢复前不要重新派发。",
+    ),
+    error_entry(
         "SESSION_TASK_NOT_FOUND", "orchestration",
         RecoveryAction.STOP,
         (
@@ -2085,6 +2089,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "GATEWAY_INBOX_PAYLOAD_TOO_LARGE", "resource",
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,
         "请求超过入队字节上限，未受理。按 bound 和 limit 缩小请求后用新请求 ID 提交。",
+    ),
+    error_entry(
+        "GATEWAY_INBOX_RECHECK_DEFERRED", "notice",
+        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        "网关内部复核尚未确认入队票据已归还，票据已保留。等待网关自动复核；按原请求 ID 查看回执，不要重复提交。",
     ),
     error_entry(
         "GATEWAY_INBOX_SATURATED", "resource",

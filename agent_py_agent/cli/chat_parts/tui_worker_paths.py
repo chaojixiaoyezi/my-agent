@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 # 首次失联后仅给原观察器一段前台确认时间；之后由现有的同会话消息页继续显示。
 _CONFIRM_REPLY_SECONDS = 180.0
+# 提交或回复尚未确认时，按原请求编号再次查询前等待的秒数。
 _CONFIRM_RETRY_SECONDS = 5.0
 _CONFIRMING_REPLY = "正在确认这次回复，收到后会自动显示。"
 

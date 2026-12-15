@@ -36,3 +36,21 @@ def test_every_config_field_has_a_reader():
     mapped = {name for domain, name in decision_config_fields().values() if domain in {"agent", "memory"}}
     unread = [item.name for item in fields(AgentConfig) if item.name not in referenced | mapped]
     assert unread == [], f"这些配置项没有任何读取方，改了也不生效：删除它们，或让读取方真正使用它们：{unread}"
+
+
+def test_retired_background_sample_size_is_ignored_without_rewriting_yaml(tmp_path):
+    from agent_py_agent.agent.settings.config import load_config
+    from agent_py_agent.agent.settings.parameter_registry import parameter_registry
+
+    key = "background_report_settled_sample_entries"
+    assert key not in parameter_registry()
+    path = tmp_path / "agent_config.yaml"
+    for value in ("256", "17", "obsolete-value"):
+        original = f"{key}: {value}\nretention_scan_slice_entries: 73\n"
+        path.write_text(original, encoding="utf-8")
+        config = load_config(path)
+        assert not hasattr(config, key) and key not in config.config_sources
+        assert config.retention_scan_slice_entries == 73
+        assert path.read_text(encoding="utf-8") == original
+        warnings = [message for message in config.config_warnings if key in message]
+        assert warnings == ([] if value == "256" else [f"{key}: 此配置已退役，非默认值未生效；原文件已保留。"])

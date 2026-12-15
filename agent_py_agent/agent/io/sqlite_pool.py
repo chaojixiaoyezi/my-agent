@@ -1688,7 +1688,9 @@ def _fd_soft_limit() -> int | None:
     return None if soft == resource.RLIM_INFINITY or soft <= 0 else int(soft)
 
 
+# Darwin 的 proc_pidinfo 枚举本进程文件描述符时使用的查询操作编号。
 _PROC_PIDLISTFDS = 1
+# Darwin 返回的每条 proc_fdinfo 记录占用的字节数，用于分配缓冲区和校验结果。
 _PROC_FDINFO_BYTES = 8
 
 

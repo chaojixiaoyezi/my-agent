@@ -298,3 +298,56 @@ def test_display_enrichment_only_replaces_output_fields(tmp_path):
     assert {key: value for key, value in asdict(updated).items() if key != 'output'} == {
         key: value for key, value in asdict(outcome).items() if key != 'output'}
     assert json.loads(updated.output)['job']['creator_display'] == '合成创建者（feishu:ou_a）'
+
+
+@pytest.mark.parametrize('identity,creator,expected', [
+    (OwnerIdentity.local_main(), {'local': True}, '本机创建者（local）'),
+    (OwnerIdentity.provider_user('feishu', 'ou_synthetic'),
+     {'channel': 'feishu', 'actor_id': 'ou_synthetic'}, '合成创建者（feishu:ou_synthetic）'),
+])
+def test_private_monitor_list_projects_only_visible_creator_labels(tmp_path, identity, creator, expected):
+    import json
+
+    from agent_py_agent.agent.scheduler.repository import (
+        SchedulerJobCreateRequest,
+        SchedulerRepository,
+    )
+    from agent_py_agent.agent.scheduler.tool import ScheduleTool
+    from agent_py_agent.agent.user_space.identity_store import remember_provider_display_names
+
+    home = home_paths_with_owner(home_paths(tmp_path), resolve_owner_home(tmp_path, identity))
+    repository = SchedulerRepository(home.owner_scheduler_dir, owner_provider=identity.provider,
+                                     owner_kind=identity.owner_kind, owner_id=home.owner_id)
+    tool = ScheduleTool(SimpleNamespace(home_paths=home, scheduler_repository=repository))
+    if identity.provider == 'feishu':
+        remember_provider_display_names(home, provider='feishu', names={'ou_synthetic': '合成创建者'})
+    jobs = [repository.create_job(SchedulerJobCreateRequest(
+        name=f'合成监控{i}', prompt='合成任务', thread_id='source', creator=creator,
+        schedule={'kind': 'every', 'every_seconds': 600, 'anchor_at': 1000, 'timezone': 'UTC'}, now=1000,
+    ))[0] for i in range(3)]
+    repository.delete_job(jobs[2]['job_id'], expected_version=jobs[2]['version'], now=1001)
+    before = repository.store_path.read_bytes()
+    for metadata_only in (False, True):
+        result = tool.execute({'action': 'list', 'metadata_only': metadata_only})
+        assert result.ok
+        rows = json.loads(result.output)['jobs']
+        assert len(rows) == 2 and {row['job_id'] for row in rows} == {job['job_id'] for job in jobs[:2]}
+        assert all('creator' not in row for row in rows)
+        if metadata_only:
+            assert all('creator_display' not in row for row in rows) and expected not in result.output
+        else:
+            assert all(row['creator_display'] == expected for row in rows)
+    assert repository.store_path.read_bytes() == before
+
+
+def test_unattributed_group_list_does_not_expose_creator(tmp_path):
+    from agent_py_agent.agent.user_space.identity_store import remember_provider_display_names
+    from agent_py_agent.tests.test_scheduler_host_actor import create, group_case
+
+    agent, _, _, tool = group_case(tmp_path)
+    remember_provider_display_names(agent.home_paths, provider='feishu', names={'ou_a': 'Synthetic-Name-Canary'})
+    create(tool)
+    agent._current_run_params.host_channel_actor = None
+    result = tool.execute({'action': 'list'})
+    assert not result.ok and result.error_code == 'CHANNEL_ACTOR_IDENTITY_REQUIRED'
+    assert 'Synthetic-Name-Canary' not in result.output and 'creator_display' not in result.output

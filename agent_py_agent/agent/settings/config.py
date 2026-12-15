@@ -89,9 +89,6 @@ from .normalize import (
     normalize_agent_config,
 )
 
-# 后台资源报告每轮最多读入的已终结工作流运行条数。
-DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES = 256
-
 # 普通入站沿用四个阶段槽位，部署配置可热调整。
 DEFAULT_IM_INGRESS_STAGE_WORKER_COUNT = 4
 # 单个适配器可以占用的普通入站阶段槽位上限。
@@ -924,14 +921,6 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "choices": ("backlog", "skip", "coalesce"),
             "deployment": True,
             "model_read_only": True,
-        },
-    )
-    background_report_settled_sample_entries: int = field(
-        default=DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES,
-        metadata={
-            "bounds": (1, None),
-            "unit": "条",
-            "deployment": True,
         },
     )
     retention_scan_slice_entries: int = field(
@@ -2946,6 +2935,7 @@ def load_config(config_path: str | Path) -> AgentConfig:
         "acp_bridge_enabled": False, "acp_bridge_agents": {}, "web_terminal_enabled": False,
         "notify_delivery_enabled": False, "business_spaces_enabled": True, "max_background_agents": 8,
         "max_background_agents_per_user": 2, "background_agent_idle_retire_hours": 48,
+        "background_report_settled_sample_entries": 256,
     }
     retired_overrides = []
     for key, default in retired_defaults.items():

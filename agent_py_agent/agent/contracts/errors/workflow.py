@@ -65,6 +65,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "任务已被领取但到期仍未开工，本轮已结束。请核对调度记录，不自动重做本轮。",
     ),
     error_entry(
+        "SCHEDULER_WAKE_MISSING", "state", RecoveryAction.REPORT_BLOCKER,
+        '已发布的唤醒记录丢失，本轮尚未开工就已结束。用 schedule(action="history", job_id=...) 核对原监控的失败轮次并告知用户，不重放本轮。',
+    ),
+    error_entry(
         "SCHEDULER_WAKE_RETIRED", "state", RecoveryAction.MANUAL_REVIEW,
         "原唤醒已结束。请核对本轮执行及投递记录，不推断已送达，也不自动重做。",
     ),
@@ -176,6 +180,19 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,
         "effects 只能是 read_only、idempotent 或 external；本次未写入，改成允许值后重试。",
         retryable=True,
+    ),
+    error_entry(
+        "MONITOR_BINDING_RETIRED", "state", RecoveryAction.CHANGE_STRATEGY,
+        "旧监控资产绑定已停用，本次未写入。请把步骤写入监控说明，需要固定脚本时用 pre_script 指定。",
+    ),
+    # 旧回执仍需给出准确的终态说明；登记不恢复已退役的工作流执行入口。
+    error_entry(
+        "WORKFLOW_CANCELLED", "state", RecoveryAction.STOP,
+        "历史工作流已取消。请停止后续派发，按原回执核对已完成的步骤；取消不代表已回滚，不要重放。",
+    ),
+    error_entry(
+        "WORKFLOW_DRAFT_RETIRED", "state", RecoveryAction.CHANGE_STRATEGY,
+        "工作流草稿已停用，候选未修改。请把可复用步骤保存为固定脚本，再由监控通过 pre_script 调用。",
     ),
     error_entry(
         "SCHEDULER_WORKFLOW_RETIRED", "state",
@@ -350,6 +367,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "FLOW_TRUNCATED", "resource",
         RecoveryAction.CHANGE_STRATEGY,
         "流程图超过节点或连线上限，只返回了前面的部分；改从更小的起点（单个工作流或监控）查询。",
+    ),
+    error_entry(
+        "CANDIDATE_KIND_INVALID", "tool", RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "该类型不支持固化，本次未创建资产。请从候选列表选取固定脚本（script）或技能（skill）。",
     ),
     error_entry(
         "CANDIDATE_NOT_FOUND", "state",
@@ -720,6 +741,22 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         'SCHEDULER_SOURCE_MISSING', 'source',
         RecoveryAction.REPORT_BLOCKER,
         '依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+    ),
+    error_entry(
+        "SCRIPT_DRAWER_UNAVAILABLE", "storage", RecoveryAction.REPORT_BLOCKER,
+        "无法安全打开脚本数据目录，脚本未启动。请由维护者核对原目录的可用性，恢复前不要运行。",
+    ),
+    error_entry(
+        "SCRIPT_DRAWER_CHANGED", "storage", RecoveryAction.MANUAL_REVIEW,
+        "脚本数据目录已变化或无法复核，脚本未启动。请由维护者确认原目录恢复且身份一致，再决定是否运行。",
+    ),
+    error_entry(
+        "SCRIPT_DRAWER_CREDENTIAL_QUARANTINED", "permission", RecoveryAction.MANUAL_REVIEW,
+        "脚本已运行，含凭据的文件已隔离，输出未发布。请核对本轮实际影响，修正脚本使其只保存非敏感状态，不要重放本轮。",
+    ),
+    error_entry(
+        "SCRIPT_DRAWER_QUARANTINE_FAILED", "permission", RecoveryAction.REPORT_BLOCKER,
+        "脚本已运行，含凭据的文件尚未确认隔离，输出未发布。请先停用脚本并由管理员确认隔离状态，不要回传文件或重跑。",
     ),
     error_entry(
         'SCRIPT_CONFIGURATION_ERROR', 'configuration',
