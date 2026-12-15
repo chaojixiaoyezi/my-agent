@@ -160,12 +160,12 @@ def _cancel_wait_if_seed_stopped(paths, *, identity):
     raise _StartupStopped
 
 
-def wait_for_predecessor_exit(pid, **kwargs):
+def wait_for_predecessor_exit(pid, *, checkpoint=None):
     if pid <= 0:
         return True
     from .gateway_restart_handover import wait_for_predecessor_exit as wait
 
-    return wait(pid, **kwargs)
+    return wait(pid, checkpoint=checkpoint)
 
 
 def run_gateway(args, cli, *, load_host=None) -> int:
