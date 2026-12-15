@@ -925,15 +925,20 @@ def test_gateway_history_backfill_does_not_hold_another_owner_dispatch(tmp_path,
     for agent in schedulers:
         assert supervisor._new_owner_scheduler(agent) is schedulers[agent]
     entered, release = Event(), Event()
-    snapshot = history_index._snapshot
+    put_record = index._put_record
 
-    def stalled_snapshot(path, **kwargs):
-        if path == index.source and not entered.is_set():
+    def stalled_backfill_row(conn, state, raw, position, length, line=None):
+        # 只有回填会携带规范历史原行；在其写事务内暂停，不拦同源的派发读和新追加。
+        if line is not None and raw.get("run_id") == historical["run_id"] and not entered.is_set():
+            assert conn.in_transaction
             entered.set()
             assert release.wait(5)
-        return snapshot(path, **kwargs)
+        return put_record(conn, state, raw, position, length, line)
 
-    monkeypatch.setattr(history_index, "_snapshot", stalled_snapshot)
+    monkeypatch.setattr(index, "_put_record", stalled_backfill_row)
+    # 派发也会读同一来源的首尾锚点；即使它先到，也不能被当成回填卡住。
+    assert history_index.history_source_anchor(index.source) is not None
+    assert not entered.is_set()
     with ThreadPoolExecutor(1) as worker:
         monkeypatch.setattr(runtime, "_wake_reconcile_discovery_executor", lambda: worker)
         discovery_entered, discovery_release = Event(), Event()
