@@ -409,6 +409,30 @@ def test_network_gateway_observer_monotonic_and_activity_refreshes(tmp_path: Pat
 
 
 # 7. MCPProxyTool transport binding, run-boundary reconnect and default_timeout propagation
+@pytest.fixture(params=("fresh", "after_gateway_drain"))
+def standalone_mcp_pool(request):
+    from agent_py_agent.agent.gateway_parts.background_resource_report import (
+        begin_gateway_mcp_drain,
+    )
+    from agent_py_agent.agent.tooling import mcp_client
+
+    # 同批的真实 Gateway 停机后会保留进程级收尾状态。只给本例独立的服务表，
+    # 用实际生命周期入口切换代次；退出后原样归还前件的表和状态。
+    with (
+        patch.object(mcp_client, "_SHARED_SERVERS", {}),
+        patch.object(mcp_client, "_SHARED_DRAINING", mcp_client._SHARED_DRAINING),
+    ):
+        if request.param == "after_gateway_drain":
+            assert begin_gateway_mcp_drain()(2) == 0
+            assert mcp_client._SHARED_DRAINING
+        mcp_client.open_gateway_mcp_pool()
+        try:
+            yield
+        finally:
+            assert begin_gateway_mcp_drain()(2) == 0
+
+
+@pytest.mark.usefixtures("standalone_mcp_pool")
 def test_mcp_standalone_run_boundary_reconnect_and_timeout_propagation(tmp_path: Path):
     """Verify the next run reconnects a standalone server and default_timeout propagates."""
     cfg_raw = {
