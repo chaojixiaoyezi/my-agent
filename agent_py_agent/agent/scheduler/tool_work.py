@@ -67,17 +67,22 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
         write_boundary={'task_id': claim.run_id})
     execution, output = execute_tool_work(agent, params, tool_name=action['name'], arguments=action['arguments'])
     ok = execution.result.ok
-    if not ok and notify is not None:
+    internal_reason = 'tool_only_internal_result'
+    if not ok:
         from ..conversation.required_user_action import (
-            freeze_tool_notice,
+            freeze_request_notice,
+            notice_enabled,
             required_action_from_result,
         )
-        if required_action_from_result(execution.result) is not None:
+        action_required = required_action_from_result(execution.result)
+        if action_required is not None and notify is not None:
             from ..conversation.host_notification_scope import notification_scope
             request = _run_request(kwargs)
-            with notification_scope(agent, request):
-                if freeze_tool_notice(agent, request, execution.result):
+            with notification_scope(agent, request) as turn:
+                if turn is not None and freeze_request_notice(agent, request, [action_required]):
                     return notify(kwargs)
+        if action_required is not None and not notice_enabled(agent):
+            internal_reason = 'required_action_superseded'
     try:
         parsed = json.loads(output)
     except (ValueError, TypeError):
@@ -144,7 +149,7 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
             code = 'BACKGROUND_RECEIPT_CONTRACT_INVALID'
     _finish_tool_round(agent, service, claim, signal, status='done' if ok else 'failed', response=output,
         delivery_status=commit.delivery_status if commit is not None else 'suppressed',
-        delivery_reason='tool_rule_result' if commit is not None else 'tool_only_internal_result',
+        delivery_reason='tool_rule_result' if commit is not None else internal_reason,
         error_code=code, error_message=error_message, now=now)
 
 

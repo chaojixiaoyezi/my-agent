@@ -35,19 +35,30 @@ def admit_prechecked_work(agent, service, claim, signal, *, run_kwargs: dict, no
     if observation["status"] == "changed":
         return True
     failed = observation["status"] == "failed"
-    if failed and observation.get('required_user_action') is not None and notify is not None:
+    delivery_reason = "precheck_failed" if failed else "precheck_no_change"
+    if failed and observation.get('required_user_action') is not None:
         from ..conversation.host_notification_scope import notification_scope
-        from ..conversation.required_user_action import freeze_request_notice
+        from ..conversation.required_user_action import (
+            freeze_request_notice,
+            normalize_required_action,
+            notice_enabled,
+        )
         from ..conversation.runtime import _run_request
-        request = _run_request(run_kwargs)
-        with notification_scope(agent, request):
-            if freeze_request_notice(agent, request, [observation['required_user_action']]):
-                return notify(run_kwargs)
+
+        action = normalize_required_action(observation['required_user_action'])
+        if action is not None and notify is not None:
+            request = _run_request(run_kwargs)
+            with notification_scope(agent, request) as turn:
+                if turn is not None and freeze_request_notice(agent, request, [action]):
+                    return notify(run_kwargs)
+        # 初始已关与重投前关闭须给 attention 同一抑制原因；普通预检失败仍按原策略提醒。
+        if action is not None and not notice_enabled(agent):
+            delivery_reason = 'required_action_superseded'
     service.conversation_store.tasks.update_status({
         "task_id": claim.run_id, "status": "abandoned" if failed else "completed", "expected_status": "active", "now": now,
     })
     terminal = service.finish(claim, status="failed" if failed else "skipped", delivery_status="suppressed",
-        delivery_reason="precheck_failed" if failed else "precheck_no_change",
+        delivery_reason=delivery_reason,
         error_code="SCHEDULER_PRECHECK_FAILED" if failed else "", now=now)
     if terminal is not None:
         service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
