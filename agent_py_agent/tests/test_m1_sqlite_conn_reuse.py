@@ -12,7 +12,7 @@ from agent_py_agent.agent.io import sqlite_pool, sqlite_scope
 from agent_py_agent.agent.io.sqlite_connection import TrackedSQLiteConnection
 from agent_py_agent.agent.scheduler.due_index import SchedulerClaimClock, SchedulerDueIndex
 from agent_py_agent.agent.scheduler.service import SchedulerService
-from agent_py_agent.tests.test_sqlite_scope_checkpoint_reset import (
+from agent_py_agent.tests.support.sqlite_cache import (
     isolated_sqlite_cache as isolated_sqlite_cache,
 )
 

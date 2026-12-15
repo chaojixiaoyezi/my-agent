@@ -124,9 +124,33 @@
       "count": 1,
       "reason": "cold-path: optional diagnostic append uses the platform text newline convention"
     },
+    "agent/backends/probe_attestation.py::ProbeTicket.tag::json_dumps_default": {
+      "count": 1,
+      "reason": "cold-path: 仅在能力探测缓存未命中后，恢复或保存一次探测凭据时编码身份。"
+    },
+    "agent/backends/provider_availability.py::check.<locals>.finish::replace_on_fast_frozen": {
+      "count": 1,
+      "reason": "cold-path: 仅提前复核期间又有更新的额度拒绝时合并下一次复核时间。"
+    },
+    "agent/backends/provider_availability.py::check.<locals>.finish_after_reset::replace_on_fast_frozen": {
+      "count": 1,
+      "reason": "cold-path: 仅到期探测无法判定是否恢复时，安排下一次复核。"
+    },
+    "agent/backends/provider_availability.py::check.<locals>.run::replace_on_fast_frozen": {
+      "count": 1,
+      "reason": "cold-path: 仅提前额度探测结束时更新该窗口，不在普通模型调用中执行。"
+    },
+    "agent/backends/provider_availability.py::check::replace_on_fast_frozen": {
+      "count": 3,
+      "reason": "cold-path: 仅到期且取得唯一探测权时建标记；另两处是提交失败时互斥的重排分支。"
+    },
     "agent/backends/responses.py::_GenerationObserver.__getattr__::dyn_getattr": {
       "count": 1,
       "reason": "cold-path: forwards optional extension attributes outside the completion callback"
+    },
+    "agent/contracts/model_call_ledger.py::_ModelCallAggregate._partition_for_write::dyn_getattr": {
+      "count": 1,
+      "reason": "cold-path: 每份聚合仅首次遇到第二种用途时按字段分离原总账。"
     },
     "agent/gateway_parts/bounded_http_server.py::GatewayBoundedHTTPServer.__init__::super0": {
       "count": 1,
@@ -163,6 +187,10 @@
     "agent/gateway_parts/http_body_readiness.py::PrefetchedSocket.__getattr__::dyn_getattr": {
       "count": 1,
       "reason": "cold-path: compatible socket delegation for optional methods; normal reads, writes and shutdown use explicit methods"
+    },
+    "agent/gateway_parts/http_handlers.py::_StatusRequestCounts.__init__::super0": {
+      "count": 1,
+      "reason": "cold-path: 仅在该服务首次登记状态计数视图时构造。"
     },
     "agent/gateway_parts/http_handlers.py::_http_idempotent_request_identity::json_dumps_default": {
       "count": 1,
@@ -212,6 +240,10 @@
       "count": 1,
       "reason": "cold-path: one terminal check per drained SSE page (per stream wake, never per progress row or poll); getattr receives compiler-interned handler attribute names, so A3 already holds (C2.2 has no delegation reason form)"
     },
+    "agent/gateway_parts/request_execution.py::_explain_missing_receipt_steps::json_dumps_default": {
+      "count": 1,
+      "reason": "cold-path: 仅重启接管时上轮操作缺少回执，才生成核对说明。"
+    },
     "agent/gateway_parts/request_execution.py::_finalize_gateway_response::json_dumps_default": {
       "count": 1,
       "reason": "baseline-d9caa95af pending M14"
@@ -259,6 +291,22 @@
     "agent/tooling/tool_operation_coordinator.py::_reconcile_unknown_operation::replace_on_fast_frozen": {
       "count": 1,
       "reason": "cold-path: the unknown-outcome reconciliation branch replaces a storage-layer claim"
+    },
+    "cli/gateway_loops.py::_BackgroundMainSupervisor._close_owner_scheduler::dyn_getattr": {
+      "count": 2,
+      "reason": "cold-path: 仅摘除调度器时清理所属索引和挂起记录。"
+    },
+    "cli/gateway_loops.py::_BackgroundMainSupervisor._run_due_curators::dyn_getattr": {
+      "count": 1,
+      "reason": "cold-path: 仅到期且未建托管池且旧注册表没有 has_members 方法的兼容分支。"
+    },
+    "cli/gateway_loops.py::_BackgroundThreadLaneSupervisorMixin._replace_planner_owner::dyn_getattr": {
+      "count": 1,
+      "reason": "cold-path: 仅替换或移除已登记的调度成员时清除旧投影。"
+    },
+    "cli/gateway_loops.py::_BackgroundThreadLaneSupervisorMixin._shutdown_scheduler_planning::dyn_getattr": {
+      "count": 1,
+      "reason": "cold-path: 仅关闭规划器时一次性清理待处理表。"
     },
     "cli/gateway_loops.py::_gateway_heartbeat_loop::thread_ctor": {
       "count": 1,

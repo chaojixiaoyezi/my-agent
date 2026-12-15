@@ -16,6 +16,7 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     resolve_owner_home_location,
 )
+from agent_py_agent.tests.support.sqlite_cache import sqlite_cache_state
 from agent_py_agent.tests.test_r4_native_retirement_slice import (
     _parked,
 )
@@ -161,11 +162,13 @@ def test_failed_unrelated_close_preserves_ticket_and_reports_through_maintenance
 def earlier_parked_connection(tmp_path_factory):
     # 模拟同一 CI 批次前一份文件已停放的连接，先于函数级独立账本创建。
     path = tmp_path_factory.mktemp("previous") / "parked.db"
-    connection = _parked(path)
-    try:
-        yield connection
-    finally:
-        retire_parked_runtime_connections(path)
+    with sqlite_cache_state():
+        connection = _parked(path)
+        try:
+            yield connection
+        finally:
+            retire_parked_runtime_connections(path)
+            assert sqlite_pool.physical_sqlite_close_confirmed(connection)
 
 
 @pytest.mark.parametrize("close_fails", [False, True])

@@ -180,7 +180,7 @@ def fresh_profile(monkeypatch):
 
 def test_startup_initializes_once_and_logs_the_nofile_outcome(fresh_profile, caplog, capsys):
     assert cp.capacity_profile_status() is None
-    with caplog.at_level(logging.INFO, logger=gateway_process.__name__):
+    with caplog.at_level(logging.INFO, logger=gateway_process._initialize_capacity_profile.__module__):
         gateway_process._initialize_capacity_profile()
         gateway_process._initialize_capacity_profile()
     records = [record for record in caplog.records if hasattr(record, "capacity_profile")]
