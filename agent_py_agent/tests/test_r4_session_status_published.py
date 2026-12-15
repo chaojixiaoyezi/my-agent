@@ -1,28 +1,48 @@
 """真实 /control /status 热查询的受理线程不能回读当前目录、SQLite 或后台刷新条件。"""
 import builtins
+import io
 import os
 import sqlite3
 import statistics
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from functools import wraps
 
+import pytest
+
 from agent_py_agent.agent.gateway_parts import conversation_status_view
 from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPHandler
 from agent_py_agent.tests.test_gateway_delegated_scope_contract import _gateway, _post
 
 
-def test_hot_session_status_uses_published_frame_without_source_access(tmp_path, monkeypatch, record_property):
+@pytest.mark.parametrize(("channel", "actor", "role"), [
+    # 主 owner 是 local/main，但 TUI 发的是 chat/local-agent；local 的主用户别名同样是 local-agent。
+    pytest.param("local", "main", None, id="local-main-literal"),
+    pytest.param("local", "local-agent", "管理员", id="local-main-owner"),
+    pytest.param("chat", "local-agent", "管理员", id="tui-main-owner"),
+    pytest.param("local", "u1", "普通用户", id="local-u1"),
+    pytest.param("feishu", "u1", "普通用户", id="feishu-u1"),
+])
+def test_hot_session_status_uses_published_frame_without_source_access(
+    tmp_path, monkeypatch, record_property, channel, actor, role,
+):
     in_status = ContextVar("http_session_status_handler", default=None)
     active = threading.Event()
     reads = []
+    first_stack = []
     original_read = GatewayHTTPHandler.do_POST
 
     @wraps(original_read)
     def observe_handler(*args, **kwargs):
-        token = in_status.set(threading.get_ident())
+        if not active.is_set():
+            return original_read(*args, **kwargs)
+        # 工作者能连续处理多条请求；不能按线程或总次数抵消多读、漏读。
+        probes = []
+        reads.append(probes)
+        token = in_status.set((threading.get_ident(), probes, {}))
         try:
             return original_read(*args, **kwargs)
         finally:
@@ -33,9 +53,27 @@ def test_hot_session_status_uses_published_frame_without_source_access(tmp_path,
 
         @wraps(original)
         def checked(*args, **kwargs):
-            if active.is_set() and threading.get_ident() == in_status.get():
-                reads.append(name)
-            return original(*args, **kwargs)
+            current = in_status.get()
+            if current is None or threading.get_ident() != current[0]:
+                return original(*args, **kwargs)
+            _, probes, directories = current
+            if probes is reads[0] and not probes:
+                # 只记函数名，不让 traceback 读取源码而污染观测。
+                frame = sys._getframe(1)
+                while frame and len(first_stack) < 24:
+                    first_stack.append(frame.f_code.co_name)
+                    frame = frame.f_back
+            if module is not os:
+                probes.append((module.__name__, name))
+                return original(*args, **kwargs)
+            path = str(args[0] if args else kwargs.get("path"))
+            if (parent := kwargs.get("dir_fd")) is not None:
+                path = os.path.join(directories.get(parent, "<unknown>"), path)
+            probes.append((name, path))
+            result = original(*args, **kwargs)
+            if name == "open":
+                directories[result] = path
+            return result
 
         monkeypatch.setattr(module, name, checked)
         if module is os:
@@ -48,14 +86,28 @@ def test_hot_session_status_uses_published_frame_without_source_access(tmp_path,
     with _gateway(tmp_path, monkeypatch, scoped=True) as (server, agent, paths):
         from types import SimpleNamespace
 
-        from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
         from agent_py_agent.tests.test_gateway_ask_control_parity import _wire
 
-        case = SimpleNamespace(server=server, owner=OwnerIdentity.local_user("u1"))
+        case = SimpleNamespace(server=server, owner=SimpleNamespace(provider=channel))
         query = {"command": "/status", "conversation_id": "view-wire"}
+        expected = []
+        if (channel, actor) == ("local", "u1"):
+            root = agent.home_paths.root
+            accounts = root / "local_users"
+            deleted = accounts / "deleted"
+            # 两个空目录让探测都实际走到叶子；父目录缺失会掩盖查错用户或漏查删除回执。
+            deleted.mkdir(parents=True, exist_ok=True)
+            resolve = [("lstat", str(p)) for p in (*reversed(root.parents[:-1]), root)]
+
+            def probe(path):
+                return [("stat", str(path)), ("open", str(path))]
+
+            prefix = [*resolve, ("lstat", str(root)), ("open", str(root)), *probe(accounts)]
+            expected = [*prefix, *probe(accounts / "u1.json"),
+                        *prefix, *probe(deleted), *probe(deleted / "u1.json")]
 
         def poll():
-            return _wire(case, "POST", "/control", query, actor="u1")
+            return _wire(case, "POST", "/control", query, actor=actor)
 
         deadline = time.monotonic() + 5
         while True:
@@ -69,6 +121,7 @@ def test_hot_session_status_uses_published_frame_without_source_access(tmp_path,
         for fn in ("stat", "lstat", "open"):
             observe(os, fn)
         observe(builtins, "open")
+        observe(io, "open")
         observe(sqlite3, "connect")
         observe(sqlite3.dbapi2, "connect")
         if os.name == "posix":
@@ -101,9 +154,21 @@ def test_hot_session_status_uses_published_frame_without_source_access(tmp_path,
         finally:
             release.set()
             active.clear()
-        assert all(code == 200 and body["read_view"]["generation"] == page["read_view"]["generation"]
-                   for (code, body), _elapsed in results)
-        assert not reads, reads
+        if first_stack:
+            record_property("first_probe_stack", " → ".join(reversed(first_stack)))
+        assert len(reads) == len(results) == 12
+        for probes in reads:
+            assert probes == expected, first_stack
+        if role is None:
+            # 字面量 main 不是主管理员的传输身份，不能把已发布的错误帧当成成功状态。
+            assert page["ok"] is False and page["effect_outcome"] == "not_started"
+            assert page["error_code"] == "CONVERSATION_STATUS_COVERAGE_UNKNOWN"
+            assert "task_status" not in page
+        else:
+            assert page["ok"] is True and page["task_status"]["user_role"] == role
+        for (code, body), _elapsed in results:
+            assert code == 200
+            assert body == page  # 包括发布代次、采样时间、写水位及完整状态或错误。
         durations = sorted(t for _result, t in results)
         record_property("clients", 6)
         record_property("requests", len(durations))
