@@ -8,7 +8,6 @@ import sqlite3
 import time
 from collections import Counter
 from contextlib import closing
-from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -85,9 +84,7 @@ class _Lanes:
         for module in (upgrade, storage_lane_proof, gateway_loops, storage_lanes, shadow_rebuild,
                        operation_index_maintenance, tool_result_blobs, store_io, cold_segment_engine):
             monkeypatch.setattr(module, "time", self.clock)
-        monkeypatch.setattr(gateway_loops, "datetime", SimpleNamespace(
-            now=lambda tz: datetime.fromtimestamp(self.clock.epoch, tz),
-        ))
+        monkeypatch.setattr(gateway_loops, "_calendar_time_ns", lambda: int(self.clock.epoch * 1_000_000_000))
         self.restart()
         step = upgrade.AutomaticStorageUpgrade._advance_owner
         original = migration.run_storage_migration_slice

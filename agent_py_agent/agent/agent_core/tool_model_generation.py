@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import sys
 import time
@@ -30,6 +29,7 @@ from ..backends.request_budget import RequestBudgetExceeded, RequestTokenBudget
 from ..backends.tool_ir import AssistantTurn, ToolResult
 from ..capability import runtime_config_reload
 from ..capability.config import CapabilityConfig
+from ..common import hot_json
 from ..common.cancellation import ToolCancelled, raise_if_cancelled
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..common.mapping_types import is_mapping
@@ -480,8 +480,8 @@ def _request_budget_input_identity(request: ModelGenerateParams) -> str:
         if packed is not None:
             # Re-resolve the authorized surface first. Memoize only the last immutable
             # (surface, logical call, instruction) tuple, not provider send kwargs.
-            first = json.dumps(call, ensure_ascii=False, separators=(",", ":"))
-            last = json.dumps(provider_system_instruction(agent.backend), ensure_ascii=False, separators=(",", ":"))
+            first = hot_json.dumps(call, ensure_ascii=False, compact=True)
+            last = hot_json.dumps(provider_system_instruction(agent.backend), ensure_ascii=False, compact=True)
             cached = memo.get("budget_digest") if isinstance(memo, dict) else None
             if cached is not None and cached[0] is surface and cached[1] == first and cached[2] == last:
                 return cached[3]
@@ -492,8 +492,8 @@ def _request_budget_input_identity(request: ModelGenerateParams) -> str:
         tools = surface.materialize() or None
     else:
         tools = resolve_native_tools(agent, params)
-    value = json.dumps([call, tools, provider_system_instruction(agent.backend)],
-                       ensure_ascii=False, separators=(",", ":"))
+    value = hot_json.dumps([call, tools, provider_system_instruction(agent.backend)],
+                           ensure_ascii=False, compact=True)
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 

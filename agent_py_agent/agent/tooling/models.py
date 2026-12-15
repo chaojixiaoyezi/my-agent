@@ -1127,7 +1127,10 @@ class ToolDeclaration:
     model_spec: ToolModelSpec | None = field(init=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "model_spec", getattr(self.handler, "model_spec", None))
+        _set_declaration_model_spec(self, getattr(self.handler, "model_spec", None))
+
+
+_set_declaration_model_spec = slot_setter(ToolDeclaration, "model_spec")
 
 
 @dataclass(frozen=True)
