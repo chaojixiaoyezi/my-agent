@@ -101,18 +101,21 @@ def test_blocked_stats_keep_publishing_fresh_lease_and_leave_shutdown_free(monke
     stats_thread = None
     try:
         stats_thread = worker.get(timeout=5)
-        for elapsed in (0, 5, 10, 15, 20):
-            assert tick_done.get(timeout=5) == 5.0
+        # 网关文件心跳为 10 秒，独立于单请求的 5 秒续租；仍验证五次发布。
+        interval = 10.0
+        for tick in range(5):
+            elapsed = tick * interval
+            assert tick_done.get(timeout=5) == interval
             row = gateway_io.read_json_file(paths.heartbeat)
             assert row["updated_at"] == context.process_started_at + elapsed
             assert row["queue_stats_sampled_at"] is None
+            assert worker.empty()
             assert process_lease.claim_process_lease(paths, identity) is not None
-            if elapsed < 20:
-                current_time += 5
+            if tick < 4:
+                current_time += interval
                 next_tick.put(None)
 
         assert stats_thread.is_alive()
-        assert worker.empty()
         assert worker.empty()
         stop.set()
         next_tick.put(None)

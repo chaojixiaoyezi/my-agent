@@ -125,7 +125,8 @@ def test_tool_spec_adds_input_media_refs_only_when_switch_is_true(tmp_path):
     item_props = on.input_schema["properties"]["items"]["items"]["properties"]
     assert item_props["input_media_refs"]["type"] == "array"
     assert "media_ref" in item_props["input_media_refs"]["description"]
-    assert "不传路径" in item_props["input_media_refs"]["description"]
+    assert "勿传路径" in item_props["input_media_refs"]["description"]
+    assert "本会话 INPUT_MEDIA_MANIFEST" in item_props["input_media_refs"]["description"]
     mock_agent = MagicMock()
     assert CreateSubagentsTool(mock_agent).model_spec.schema_hash == off.schema_hash, "MagicMock 不算开"
     main_only = SimpleNamespace(config=SimpleNamespace(subagent_input_media_enabled=True), root=tmp_path / "main-only")

@@ -78,7 +78,7 @@ def test_ranges_table_has_no_blank_entries():
 
 
 def test_every_listed_key_has_a_reader():
-    """主配置的 219 个用户可见参数都有读取方与归属模块（加载器元数据不在其中）；推导表本身不读真实文件正文。
+    """主配置的用户可见参数都有读取方与归属模块（加载器元数据不在其中）；推导表本身不读真实文件正文。
     P17 起登记表还含 capability/runtime_guard 两份配置：这些键按各自加载器读取，不在
     parameter_metadata 的 AgentConfig 推导范围内，不强制有读取方。"""
     registry = parameter_registry()
@@ -134,7 +134,7 @@ def test_readers_exclude_definition_normalization_registration_files():
     assert registry["memory_compact_trigger_percent"].reader == "agent/conversation/compact_threshold_policy"
     assert registry["memory_compact_recovery_target_percent"].reader == "agent/agent_core/runtime/context_compactor"
     assert registry["memory_compact_auto_trigger_max_tokens"].reader == "agent/agent_core/runtime/context_compactor"
-    assert registry["memory_curator_interval_seconds"].reader == "agent/memory_store/curator_models"
+    assert registry["memory_curator_interval_seconds"].reader == "cli/gateway_loops"
     assert registry["memory_resume_auto_context_mode"].reader == "agent/memory_archive/resume_context"
     assert registry["log_level"].reader == "agent/settings/services/runtime_config_env"
     assert "api_base" not in registry
@@ -175,19 +175,19 @@ def test_owner_module_is_top_level_without_slash():
         assert spec.reader
 
 
-def _config_with_fields() -> SimpleNamespace:
+def _config_with_fields(tmp_path) -> SimpleNamespace:
     """构造带全部 AgentConfig 默认值和一个用户配置文件路径的配置对象（_show 需要 config_path）。"""
     values = {item.name: item.default for item in __import__(
         "dataclasses").fields(__import__("agent_py_agent.agent.settings.config", fromlist=["AgentConfig"]).AgentConfig)}
-    values["config_path"] = "/tmp/m-ds2-user.yaml"
+    values["config_path"] = str(tmp_path / "m-ds2-user.yaml")
     return SimpleNamespace(**values)
 
 
 # LLM: 空元数据用现存普通字段验证，已退役模型字段由专用入口查看。
 # 函数用途: 验证设置详情按真实元数据展示。
-def test_show_displays_metadata_only_when_present():
+def test_show_displays_metadata_only_when_present(tmp_path):
     """/settings show 显示单位/范围/归属模块/读取方；没推导出的不显示对应行。"""
-    config = _config_with_fields()
+    config = _config_with_fields(tmp_path)
     shown = _show(config, "request_timeout")
     assert "范围：1-600" in shown
     shown_unit = _show(config, "memory_curator_interval_seconds")

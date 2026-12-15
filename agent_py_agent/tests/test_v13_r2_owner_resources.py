@@ -309,9 +309,11 @@ def test_waiting_for_admission_is_not_counted_as_provider_activity(tmp_path, mon
     # LLM: 只替代准入等待，不直接操作owner计数，scope仍由生产worker进入。
     # 函数用途: 把准入前和供应商执行中的观察点拆开。
     @contextmanager
-    def admission(*, optional=False):
+    def admission(*, optional=False, after_wait=None):
         admission_entered.set()
         assert allow_admission.wait(10), '测试未能释放准入等待'
+        if after_wait is not None:
+            after_wait()
         yield
 
     monkeypatch.setattr(hot_path, 'global_llm_admission_slot', admission)

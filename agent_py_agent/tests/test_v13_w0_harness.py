@@ -119,12 +119,9 @@ def v13_fake_provider(name, obj):
         _PROVIDER_BINDINGS.update(previous)
 
 
-# LLM: 既验证真实HTTP也验证闭合信封；没有手写替代响应。
-# 函数用途: 证明共享底座可启动并完成扩展发现调用。
+# LLM: 退役业务入口不可重新暴露；真实 HTTP 响应仍须闭合。
+# 函数用途: 证明共享底座可启动且不会再公开原扩展发现入口。
 def test_harness_starts_real_gateway(v13_native):
     status, body = v13_call(v13_native, 'system.capabilities.extensions', {}, user='business-alice')
-    assert status == 200, body
-    assert body['state'] == 'completed' and body['error'] is None
-    assert 'system.capabilities.extensions' in body['data']['supported_actions']
-    assert set(body) == {'request_id', 'operation_id', 'state', 'data', 'error',
-        'allowed_actions', 'warnings', 'effect_outcome'}
+    assert status == 404
+    assert body == {'error': 'not found'}

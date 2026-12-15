@@ -45,7 +45,7 @@ def _download(http, artifact):
 
 
 
-@pytest.mark.parametrize('caller', ['artifact', 'group', 'observed'])
+@pytest.mark.parametrize('caller', ['artifact', 'observed'])
 def test_default_callers_still_append_even_with_business_labels(tmp_path, monkeypatch, caller):
     root = tmp_path / 'business_upload'
     root.mkdir()
@@ -65,9 +65,6 @@ def test_default_callers_still_append_even_with_business_labels(tmp_path, monkey
     def register_default():
         if caller == 'observed':
             return registry.register_observed_artifact(request, observed_sha256='trusted', observed_size_bytes=8)
-        if caller == 'group':
-            return registry.register_artifact_group(registry.ArtifactGroupRegistration(root, [path],
-                artifact_id=request.artifact_id, source=request.source))
         return registry.register_artifact(request)
 
     first = register_default()

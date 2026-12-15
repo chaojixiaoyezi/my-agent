@@ -101,10 +101,13 @@ def test_query_host_supports_broker_topics_and_read_actions(tmp_path, monkeypatc
     ref.owner_value = SimpleNamespace(identity="local/main", owner_id="local/main", home_dir=tmp_path, plugins_dir=None)
     grant = api._Grant(ref, "harness")
     result = api.query_host(object(), grant, {
-        "topics": ["assets_summary", "topology", "recent_tasks", "recent_tool_calls", "tool_stats", "workflow_runs"],
+        "topics": ["assets_summary", "topology", "recent_tasks", "recent_tool_calls", "tool_stats"],
     })
     assert result["assets_summary"]["ok"] is True and result["topology"]["ok"] is True
-    assert result["tool_stats"]["ok"] is True and result["workflow_runs"]["ok"] is True
+    assert result["tool_stats"]["ok"] is True
+    assert result["recent_tasks"]["ok"] is True and result["recent_tool_calls"]["ok"] is True
+    with pytest.raises(ValueError, match="topics"):
+        api.query_host(object(), grant, {"topics": ["workflow_runs"]})
     listed = api.query_host(object(), grant, {"action": "assets.list", "payload": {"kind": "all"}})
     assert listed == {"ok": True, "data": []}
     denied = api.query_host(object(), grant, {"action": "assets.save", "payload": {"kind": "script"}})
