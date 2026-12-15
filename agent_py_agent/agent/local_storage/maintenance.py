@@ -539,33 +539,36 @@ class LocalStoreMaintenanceMixin:
         return page
 
     def missing_content_files(self, *, limit: int = 20) -> list[dict[str, Any]]:
-        """检查 records 指向的正文文件是否还存在。"""
+        """按索引分页检查；原全文摘要能证明预览完整时，文件缺失不影响读取。"""
+        from .records import complete_preview, managed_body
 
-        with self._connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, source_type, source_id, title, content_path
-                FROM records
-                ORDER BY updated_at DESC
-                """
-            ).fetchall()
         missing: list[dict[str, Any]] = []
-        for row in rows:
-            path = self._resolve_content_path(row["content_path"])
-            if path.exists():
-                continue
-            missing.append(
-                {
-                    "id": row["id"],
-                    "source_type": row["source_type"],
-                    "source_id": row["source_id"],
-                    "title": row["title"],
-                    "content_path": str(path),
-                }
-            )
-            if limit > 0 and len(missing) >= limit:
-                break
-        return missing
+        position = ()
+        with self._connection() as conn:
+            while True:
+                where = "WHERE (updated_at, rowid) < (?, ?)" if position else ""
+                rows = conn.execute(
+                    f"""SELECT rowid, updated_at, id, source_type, source_id, title, content_path,
+                               content_hash, content_preview
+                        FROM records {where} ORDER BY updated_at DESC, rowid DESC LIMIT 128""",
+                    position,
+                ).fetchall()
+                for row in rows:
+                    path = self._resolve_content_path(row["content_path"])
+                    if path.exists():
+                        continue
+                    if ("content_preview" in row.keys() and "content_hash" in row.keys()
+                            and managed_body(self, row) is not None and complete_preview(row) is not None):
+                        continue
+                    missing.append({
+                        "id": row["id"], "source_type": row["source_type"], "source_id": row["source_id"],
+                        "title": row["title"], "content_path": str(path),
+                    })
+                    if limit > 0 and len(missing) >= limit:
+                        return missing
+                if len(rows) < 128:
+                    return missing
+                position = rows[-1]["updated_at"], rows[-1]["rowid"]
 
     def stats(self) -> dict[str, Any]:
         """返回本地事实源的当前状态。"""

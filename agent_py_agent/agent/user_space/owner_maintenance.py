@@ -931,6 +931,36 @@ def _local_events_store_absent(report: dict[str, Any] | None) -> bool:
     return isinstance(report, dict) and report.get('executed') is False and report.get('reason') == 'no_local_store'
 
 
+def sample_owner_short_bodies(home: Path, store, *, now: datetime, cursor=None) -> dict[str, Any]:
+    """按需诊断一份已打开的 owner 库。只返回计数和内存续点，不触发 TTL 或任何定期工作。"""
+    from ..local_storage.candidate_paths import local_store_database_candidate_exists
+    from ..local_storage.records import _resolve_local_store_owner, sample_short_bodies
+    from ..memory_store.retention_scan import _derived_owner_pin_ids, current_retention_pins
+    from ..memory_store.retention_scan_budget import RetentionScanBudget
+    from .home_layout_v2 import owner_retention_view
+    from .storage_migration import idle_foreground_window
+
+    budget = RetentionScanBudget.default()
+    idle = idle_foreground_window()
+    if idle is None:
+        return {"state": "foreground", "cursor": cursor}
+    try:
+        owner = Path(home).resolve()
+        if (_resolve_local_store_owner(store.db_path) != owner
+                or not local_store_database_candidate_exists(owner, store.db_path)
+                or store.files_dir != store.root / "files"):
+            return {"state": "unmanaged", "cursor": cursor}
+        errors = []
+        view = owner_retention_view(owner)
+        pins, complete = current_retention_pins(view, (), errors, now=now, scan_budget=budget)
+        if not complete or errors or not pins.complete:
+            return {"state": "references_pending", "cursor": cursor}
+        protected = _derived_owner_pin_ids(view, pins)
+        return sample_short_bodies(store, now.timestamp(), pins, protected, idle, budget, cursor)
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, OverflowError):
+        return {"state": "unavailable", "cursor": cursor}
+
+
 def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None) -> dict[str, Any]:
     from ..memory_store.retention_scan import owner_protected_ref_ids
 

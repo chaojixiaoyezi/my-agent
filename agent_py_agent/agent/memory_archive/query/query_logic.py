@@ -368,5 +368,6 @@ def _gateway_payload(hit: dict[str, Any]) -> dict[str, Any] | None:
         "request_path": request_path,
         "response_path": response_path,
         "content_path": content_path,
+        **({"content_preview": hit["content_preview"]} if not content_path and "content_preview" in hit else {}),
         "recommended_read_paths": _dedupe_strings([request_path, response_path, content_path]),
     }
