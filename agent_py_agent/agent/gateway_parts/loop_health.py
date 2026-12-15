@@ -11,12 +11,17 @@ import math
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 from ..common.log_redaction import redact_sensitive_text
 from ..runtime_errors import environment_cause_fields
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
 
 # Gateway派发循环判定在途tick卡死或长期饥饿的默认超时阈值
 DISPATCHER_STALL_TIMEOUT_SECONDS = 120.0
@@ -83,16 +88,19 @@ def evaluate_background_main_stall(snapshot: dict[str, object], *, now: float | 
             "background_main_stall_timeout_s": stall_timeout_s}
 
 
-# LLM: RF-W3：维护段分段计时。段守卫（cli/gateway_loops._run_segment）为每次段执行开一个收集作用域，段内代码用
-#   segment_stage(name) 把各阶段（candidates/read/settle/ack/cursor 等）耗时累计成毫秒；作用域外调用什么也不记、几乎零开销。
-#   只记阶段名与毫秒数，不记路径、id 或正文；慢段日志据此带出 stages=，用来分辨锁等待与真实工作量。
-_SEGMENT_STAGES: ContextVar[dict[str, float] | None] = ContextVar("gateway_segment_stages", default=None)
+class _SegmentStages(dict[str, float]):
+    # 顶层映射只放原耗时，旧调用方求和不会重复统计子阶段或把资源计数当成毫秒。
+    cursor_steps: dict[str, float] | None = None
+    cursor_usage: dict[str, float | int | None] | None = None
+
+
+_SEGMENT_STAGES: ContextVar[_SegmentStages | None] = ContextVar("gateway_segment_stages", default=None)
 
 
 # 函数用途: 为一次维护段执行开启分段计时收集，产出本段的阶段累计表（毫秒）。
 @contextmanager
 def collect_segment_stages() -> Iterator[dict[str, float]]:
-    stages: dict[str, float] = {}
+    stages = _SegmentStages()
     token = _SEGMENT_STAGES.set(stages)
     try:
         yield stages
@@ -117,6 +125,67 @@ def segment_stage(name: str) -> Iterator[None]:
 # 函数用途: 把阶段累计表格式化成慢日志字段（name:毫秒,…，保持首次出现顺序）。
 def format_segment_stages(stages: dict[str, float]) -> str:
     return ",".join(f"{name}:{round(ms)}" for name, ms in stages.items())
+
+
+def _cursor_usage() -> dict[str, float | int | None]:
+    # 线程时钟和进程计数各自可缺失。RUSAGE_SELF 覆盖同期其他线程，不能据此归因给投影线程。
+    try:
+        cpu = time.thread_time()
+    except (AttributeError, OSError, ValueError):
+        cpu = None
+    try:
+        usage = resource.getrusage(resource.RUSAGE_SELF) if resource is not None else None
+    except (OSError, ValueError):
+        usage = None
+    return {
+        "thread_cpu_ms": cpu * 1000.0 if cpu is not None else None,
+        "process_majflt": usage.ru_majflt if usage is not None else None,
+        "process_nvcsw": usage.ru_nvcsw if usage is not None else None,
+        "process_nivcsw": usage.ru_nivcsw if usage is not None else None,
+    }
+
+
+@contextmanager
+def terminal_cursor_steps() -> Iterator[Callable[[str], None]]:
+    """相邻边界切分同一段墙钟；取锁抛错也把已等待的时间留给 lock，而非 write。"""
+    stages = _SEGMENT_STAGES.get()
+    if stages is None:
+        yield lambda _name: None
+        return
+    if stages.cursor_steps is None:
+        stages.cursor_steps = {}
+    parts = stages.cursor_steps
+    before = _cursor_usage()
+    current, started = "prepare", time.monotonic()
+
+    def step(name: str) -> None:
+        nonlocal current, started
+        now = time.monotonic()
+        parts[current] = parts.get(current, 0.0) + (now - started) * 1000.0
+        current, started = name, now
+
+    try:
+        yield step
+    finally:
+        step("")
+        totals = stages.cursor_usage or {}
+        for name, end in _cursor_usage().items():
+            start, previous = before[name], totals.get(name, 0)
+            totals[name] = (None if start is None or end is None or previous is None or end < start
+                            else previous + (end - start))
+        stages.cursor_usage = totals
+
+
+def format_cursor_diagnostics(stages: dict[str, float]) -> str:
+    """仅在原慢段警告中格式化；其他车道即使也有 cursor 阶段，日志也不变。"""
+    if not isinstance(stages, _SegmentStages) or not stages.cursor_steps or not stages.cursor_usage:
+        return ""
+    parts = ",".join(f"cursor.{name}:{round(ms)}" for name, ms in stages.cursor_steps.items())
+    counters = " ".join(
+        f"cursor_{name}={'unknown' if value is None else round(value, 3)}"
+        for name, value in stages.cursor_usage.items()
+    )
+    return f" cursor_stages={parts} {counters}"
 
 
 # LLM: 只记类型名、脱敏并截断后的消息、上下文和时间，不存异常对象（避免引用链把线程栈和 agent 留在内存里）；

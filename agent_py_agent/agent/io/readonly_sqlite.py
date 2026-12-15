@@ -493,6 +493,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 return guarded_runtime_connect(
                     path, connect, readonly_parent_fd=parent_fd, generation_present=generation_guarded,
                     readonly_reservation=lambda: reserve_readonly_sqlite_connection(path, deadline=capacity_deadline),
+                    readonly_deadline=deadline,
                 )
 
             verify_read()

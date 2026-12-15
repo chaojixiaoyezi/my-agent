@@ -406,6 +406,7 @@ def _lock_windows_generation(descriptor, *, exclusive, blocking):
 def runtime_db_generation_guard(
     path: Path, *, exclusive: bool = False, blocking: bool = False, create_intent: bool = True,
     readonly_parent_fd: int | None = None, readonly_existing: bool = False, consume_intent: bool = False,
+    readonly_deadline: float | None = None,
 ) -> ContextManager[None]:
     """锁侧车永不换 inode；各平台以 SH 保连接、EX 证明恢复前已排空。"""
     path = _path(path)
@@ -432,11 +433,17 @@ def runtime_db_generation_guard(
     descriptor = None
     state, token, completed = None, None, False
     try:
-        # 进程内互斥只串行本进程“开锁FD+flock”这一有界临界区；同进程线程同时建连不是代次事实，
-        # 须等待而不是报 generation_busy。是否阻塞仍只由下面的 flock 按 blocking 决定。
-        handle.lock.acquire()
+        # 同进程同时建连不是代次冲突。限时投影读只等到原截止点，不把本地等待误报为 generation_busy。
+        if readonly_existing and readonly_deadline is not None:
+            # 等待预算和取锁后 check_io_deadline 的复核必须使用同一投影 I/O 时钟。
+            remaining = max(0.0, readonly_deadline - json_io.time.monotonic())
+            if not remaining or not handle.lock.acquire(timeout=min(remaining, threading.TIMEOUT_MAX)):
+                raise BlockingIOError("projection read deadline expired waiting for generation mutex")
+        else:
+            handle.lock.acquire()
         try:
             if readonly_existing:
+                json_io.check_io_deadline(readonly_deadline)
                 # 只借已有门。只读路径不创建锁、不修权限，POSIX 从原受信父 FD 打开。
                 target = lock if readonly_parent_fd is None else lock.name
                 options = {} if readonly_parent_fd is None else {"dir_fd": readonly_parent_fd}
@@ -502,7 +509,7 @@ def _records():
 
 def guarded_runtime_connect(
     path, connect, *, readonly_parent_fd=None, readonly_reservation=None, generation_present=True,
-    admission_wait_seconds=None,
+    admission_wait_seconds=None, readonly_deadline: float | None = None,
 ):
     """在打开代次门和物理库前预约，并随原连接关闭证明归还。
 
@@ -522,6 +529,7 @@ def guarded_runtime_connect(
     try:
         guard = (runtime_db_generation_guard(
             path, readonly_parent_fd=readonly_parent_fd, readonly_existing=readonly,
+            readonly_deadline=readonly_deadline,
         ) if generation_present else nullcontext())
         guard.__enter__()
     except BaseException:

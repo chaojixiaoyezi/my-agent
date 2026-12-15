@@ -83,6 +83,7 @@ from ..agent.gateway_parts.loop_health import (
     collect_segment_stages,
     evaluate_background_main_stall,
     evaluate_dispatcher_stall,
+    format_cursor_diagnostics,
     format_segment_stages,
     loop_health,
 )
@@ -2321,11 +2322,12 @@ class _RequestDispatcher:
                 # RF-W3：段内登记了阶段计时（终态投影、输入对账）时一并带出，分辨锁等待与真实工作量。
                 if stages:
                     logging.getLogger(__name__).warning(
-                        "GATEWAY_DISPATCH_SEGMENT_SLOW segment=%s elapsed_ms=%d stages=%s gc_overlap_ms=%s",
+                        "GATEWAY_DISPATCH_SEGMENT_SLOW segment=%s elapsed_ms=%d stages=%s gc_overlap_ms=%s%s",
                         site.context,
                         round(elapsed * 1000),
                         format_segment_stages(stages),
                         gc_overlap,
+                        format_cursor_diagnostics(stages),
                     )
                 else:
                     logging.getLogger(__name__).warning(
