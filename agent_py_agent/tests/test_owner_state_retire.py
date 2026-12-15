@@ -229,7 +229,7 @@ def test_source_read_result_does_not_abort_page(tmp_path, monkeypatch, kind, obs
     assert _rows(home)[0][1] == (2 if observation == "moving_json" else 1)
 
 
-def _pause_retire(monkeypatch, proof, checkpoint):
+def _pause_retire(monkeypatch, proof, checkpoint, domain=MOVED):
     original = getattr(state, checkpoint)
 
     def pause(*args):
@@ -239,7 +239,7 @@ def _pause_retire(monkeypatch, proof, checkpoint):
     with monkeypatch.context() as patch:
         patch.setattr(state, checkpoint, pause)
         with pytest.raises(_Interrupted):
-            _run(proof)
+            _run(proof, domain)
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -253,8 +253,11 @@ def test_new_publication_between_retire_calls(tmp_path, monkeypatch, kind, fresh
     json_io.write_private_json_file_atomic(home / A, [["alpha", 2, "value2"], ["beta", 3, "later"]])
     latest = _proof(home)
     assert latest.sidecar == original.sidecar and latest.stamp != original.stamp
-    assert not state.activate(home, MOVED, ready=True).changed
-    assert _rows(home) == [("alpha", 1, b"value1")]
+    # 原名先独立入表，不必等上次退源成功；旧意图仍只绑定原来的版本。
+    assert state.activate(home, MOVED, ready=True) == state.Result("imported", 2, True, 1)
+    assert state.activate(home, MOVED, ready=True) == state.Result("imported", 2, False, 1)
+    assert _rows(home) == [("alpha", 2, b"value2"), ("beta", 3, b"later")]
+    assert _query(home / STATE, "SELECT proof FROM retire_intents") == [(original.binding(),)]
     outcome = _run(latest if fresh else original)
     intent = _query(home / STATE, "SELECT proof FROM retire_intents")
     if checkpoint == "_prepare_retire":
@@ -265,12 +268,107 @@ def test_new_publication_between_retire_calls(tmp_path, monkeypatch, kind, fresh
         assert _phase(home) == "retired" and intent == [(original.binding(),)]
     assert _proof(home) == latest
     assert set((home / "old").iterdir()) == {home / A, home / (A + ".lock")}
-    assert state.activate(home, MOVED, ready=True) == state.Result("imported", 2, True, 1)
+    # 原意图结束后才把清单推进到新原名。此次仅清单变更，行版本不变。
+    assert state.activate(home, MOVED, ready=True) == state.Result("imported", 3, True, 1)
     assert _rows(home) == [("alpha", 2, b"value2"), ("beta", 3, b"later")]
     assert _run(latest) == state.RetireResult("retired", 2)
     assert _run(latest) == state.RetireResult("retired")
     assert _phase(home) == "retired" and not list((home / "old").iterdir())
-    assert state.activate(home, MOVED, ready=True) == state.Result("imported", 2)
+    assert state.activate(home, MOVED, ready=True) == state.Result("imported", 3)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("checkpoint", ["_rename_aside", "_retire_step"])
+def test_pending_aside_does_not_hide_published_revisions(tmp_path, monkeypatch, kind, checkpoint):
+    home = tmp_path.resolve() / "owners" / kind
+    proof = _prepare(home)
+    _pause_retire(monkeypatch, proof, checkpoint)
+    aside = home / f"{A}.retiring-{proof.epoch}"
+
+    def pending():
+        return (_physical(aside), aside.read_bytes(), _physical(home / (A + ".lock")),
+                _query(home / STATE, "SELECT * FROM domain_sources"),
+                _query(home / STATE, "SELECT * FROM retire_intents"))
+
+    before = pending()
+    snapshot = state._retire_snapshot
+
+    def unresolved(current, leaf, *, staged=False):
+        if staged:
+            raise state.OwnerStateError("RETIRE_ASIDE_UNVERIFIED")
+        return snapshot(current, leaf)
+
+    with monkeypatch.context() as patch:
+        # 只模拟暂名核验结果，不改暂名、锁、清单或授权。
+        patch.setattr(state, "_retire_snapshot", unresolved)
+        assert _run(proof) == state.RetireResult("RETIRE_ASIDE_UNVERIFIED")
+        assert state.activate(home, MOVED, ready=True) == state.Result("imported", 1, False, 1)
+        for rev in (2, 3):
+            json_io.write_private_json_file_atomic(home / A, [["alpha", rev, "latest"]])
+            latest = _proof(home)
+            assert _run(latest) == state.RetireResult("RETIRE_ASIDE_UNVERIFIED")
+            assert state.activate(home, MOVED, ready=True) == state.Result("imported", rev, True, 1)
+            assert state.read_snapshot(home, MOVED) == (rev, (state.Row("alpha", rev, b"latest"),), proof.epoch)
+            assert state.activate(home, MOVED, ready=True) == state.Result("imported", rev, False, 1)
+            assert pending() == before and _proof(home) == latest
+
+        # 较高修订不被旧原名回放覆盖。同版冲突连同前一行一起回滚。
+        assert state.write_rows(home, MOVED, [state.Row("alpha", 5, b"current")], expected_rev=3, ready=True) == 4
+        assert state.activate(home, MOVED, ready=True) == state.Result("imported", 4, False, 1)
+        json_io.write_private_json_file_atomic(home / A, [["a", 1, "first"], ["alpha", 5, "conflict"]])
+        with pytest.raises(state.OwnerStateError, match="ROW_CONFLICT"):
+            state.activate(home, MOVED, ready=True)
+        assert state.read_snapshot(home, MOVED) == (4, (state.Row("alpha", 5, b"current"),), proof.epoch)
+        assert pending() == before
+        json_io.write_private_json_file_atomic(home / A, [["alpha", 6, "last"]])
+        latest = _proof(home)
+        assert state.activate(home, MOVED, ready=True) == state.Result("imported", 5, True, 1)
+        assert pending() == before
+
+    assert _run(proof) == state.RetireResult("RETIRE_SOURCE_REAPPEARED", 1)
+    assert _proof(home) == latest and state.activate(home, MOVED, ready=True).changed
+    assert _run(latest) == state.RetireResult("retired", 2)
+    assert _rows(home) == [("alpha", 6, b"last")] and not list(aside.parent.iterdir())
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_absent_pending_source_does_not_freeze_other_sources(tmp_path, monkeypatch, kind):
+    home = _make(tmp_path.resolve() / "owners" / kind)
+    second = "old/b.json"
+    domain = replace(MOVED, sources=(*MOVED.sources, state.Source(second, writer_lock="json_io")))
+    json_io.write_private_json_file_atomic(home / second, [["beta", 1, "first"]])
+    assert state.activate(home, domain, ready=True) == state.Result("imported", 1, True, 2)
+    proof = _proof(home)
+    _pause_retire(monkeypatch, proof, "_rename_aside", domain)
+    json_io.write_private_json_file_atomic(home / second, [["beta", 2, "later"]])
+    assert state.activate(home, domain, ready=True) == state.Result("imported", 2, True, 2)
+    assert state.activate(home, domain, ready=True) == state.Result("imported", 2, False, 2)
+    assert _query(home / STATE, "SELECT source,phase FROM domain_sources ORDER BY source") == [
+        (A, "retiring"), (second, "retained")]
+    assert _rows(home) == [("alpha", 1, b"value1"), ("beta", 2, b"later")]
+    assert _run(proof, domain) == state.RetireResult("retired", 2)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_unversioned_delta_waits_for_retired_then_runs_once(tmp_path, monkeypatch, kind):
+    home = _make(tmp_path.resolve() / "owners" / kind)
+    phases = []
+
+    def add(current, incoming, phase):
+        phases.append(phase)
+        yield state.Row("count", 0, str(int(current[0].value) + int(incoming[0].value)).encode())
+
+    domain = replace(MOVED, unversioned_delta=add)
+    json_io.write_private_json_file_atomic(home / A, [["count", 0, "1"]])
+    assert state.activate(home, domain, ready=True).changed
+    proof = _proof(home)
+    _pause_retire(monkeypatch, proof, "_rename_aside", domain)
+    json_io.write_private_json_file_atomic(home / A, [["count", 0, "2"]])
+    assert state.activate(home, domain, ready=True) == state.Result("imported", 1, False, 1)
+    assert _run(proof, domain) == state.RetireResult("RETIRE_SOURCE_REAPPEARED", 1)
+    assert state.activate(home, domain, ready=True).changed
+    assert not state.activate(home, domain, ready=True).changed
+    assert phases == ["retired"] and _rows(home) == [("count", 0, b"3")]
 
 
 @pytest.mark.parametrize("kind", KINDS)
