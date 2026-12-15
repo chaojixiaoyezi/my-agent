@@ -1,0 +1,628 @@
+"""按域导入小型 owner 状态。尚未接通真实域；未封住所有旧写者时保留原件。
+
+首迁顺序：runtime 写准备意图 → 绑定私有库 → 单库提交 → runtime 确认见证。
+未确认时不开放新写。没有跨 WAL 原子提交，也不把同户车道当作写锁。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import sqlite3
+import stat
+import time
+import uuid
+from collections.abc import Callable, Iterable
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from fnmatch import fnmatchcase
+from itertools import islice
+from pathlib import Path
+
+from ..common.nofollow_fs import list_names_beneath, read_bytes_snapshot_beneath
+from ..io.readonly_sqlite import (
+    _projection_directory,
+    _regular_file_stat,
+    _verify_sidefiles,
+    readonly_sqlite_connection,
+)
+from ..io.sqlite_connection import (
+    SQLITE_JOURNAL_SIZE_LIMIT_BYTES,
+    TrackedSQLiteConnection,
+    sqlite_error_details,
+)
+from ..io.sqlite_pool import open_budgeted_sqlite
+from ..io.sqlite_scope import (
+    SQLiteCommitDurability,
+    ensure_private_sqlite_birth,
+    scoped_budgeted_connection,
+    sqlite_commit_durability,
+    sqlite_connection_scope,
+    sqlite_owner_lane,
+)
+from ..owner_wake_discovery import discover_owner_home_page
+from ..runtime_db.repository import RuntimeRepository
+from ..runtime_db.schema import runtime_db_path
+
+_LOG = logging.getLogger(__name__)
+_FILE = "owner_state.sqlite3"
+_PREPARE = "owner_state_preparing"
+_WITNESS = "owner_state_epoch"
+_MISSING = "OWNER_STATE_MISSING_WITH_WITNESS"
+# 导入状态库与见证写事务的 SQLite 忙等上限。
+_OWNER_STATE_BUSY_TIMEOUT_MS = 3000
+# 小域一轮的目录项预算，亦限制单片最多触达的户数。
+_OWNER_STATE_MAX_ENTRIES = 512
+# 小域一轮最多采集的旧文件与一致数据库快照总字节数。
+_OWNER_STATE_MAX_BYTES = 8 * 1024 * 1024
+# 小域一次导入或按版写入的行数上限，超过时整批保留待处理。
+_OWNER_STATE_MAX_ROWS = 8192
+
+
+class OwnerStateError(RuntimeError):
+    def __init__(self, code: str):
+        self.code = code
+        super().__init__(code)
+        if code == _MISSING:
+            _LOG.error("%s: 见证存在，暂停导入；需核对并恢复同户、同代的状态库与日志", code)
+
+
+@dataclass(frozen=True)
+class Source:
+    pattern: str
+    sqlite: bool = False
+
+
+@dataclass(frozen=True, order=True)
+class Row:
+    key: str
+    revision: int
+    value: bytes
+
+
+@dataclass(frozen=True)
+class Domain:
+    name: str
+    layout_version: int
+    sources: tuple[Source, ...]
+    importer: Callable[[str, bytes | sqlite3.Connection], Iterable[Row]]
+    verifier: Callable[[str, bytes | sqlite3.Connection], tuple[int, str]]
+    exporter: Callable[[Iterable[Row]], Iterable[tuple[str, bytes]]]
+
+    def __post_init__(self):
+        if (not re.fullmatch("[a-z][a-z0-9_]{0,47}", self.name) or self.name.startswith("sqlite")
+                or type(self.layout_version) is not int or self.layout_version < 1
+                or not 1 <= len(self.sources) <= _OWNER_STATE_MAX_ENTRIES):
+            raise ValueError("OWNER_STATE_INVALID_DOMAIN")
+
+
+@dataclass(frozen=True)
+class Result:
+    state: str
+    rev: int = 0
+    changed: bool = False
+    retained: int = 0
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    stamp: tuple[int, int, int, int, str]
+    rows: tuple[Row, ...]
+    digest: str
+
+
+def canonical_digest(rows: Iterable[Row]) -> tuple[int, str]:
+    ordered = sorted(rows)
+    digest = hashlib.sha256()
+    for row in ordered:
+        digest.update(json.dumps([row.key, row.revision, row.value.hex()], separators=(",", ":")).encode())
+    return len(ordered), digest.hexdigest()
+
+
+def _checked_rows(rows, limit=_OWNER_STATE_MAX_ROWS):
+    rows = tuple(islice(rows, limit + 1))
+    if len(rows) > limit or len({r.key for r in rows}) != len(rows):
+        raise OwnerStateError("OWNER_STATE_ROW_LIMIT_OR_DUPLICATE")
+    for row in rows:
+        if (not isinstance(row.key, str) or not row.key or type(row.revision) is not int
+                or not 0 <= row.revision < 2**63 or not isinstance(row.value, bytes)):
+            raise OwnerStateError("OWNER_STATE_INVALID_ROW")
+    return tuple(sorted(rows))
+
+
+def _names(root, domain):
+    names = {}
+    remaining = _OWNER_STATE_MAX_ENTRIES
+    for source in domain.sources:
+        parts = source.pattern.split("/")
+        if (any(p in ("", ".", "..") or "\\" in p for p in parts)
+                or "\x00" in source.pattern or "**" in source.pattern
+                or any(set(p) & set("*?[") for p in parts[:-1])):
+            raise ValueError("OWNER_STATE_INVALID_SOURCE")
+        leaf = parts[-1]
+        if set(leaf) & set("*?["):
+            entries = list_names_beneath(root, tuple(parts[:-1]), limit=remaining + 1)
+            remaining -= len(entries)
+            leaves = [name for name in entries if fnmatchcase(name, leaf)]
+        else:
+            remaining -= 1
+            leaves = [leaf]
+        if remaining < 0:
+            raise OwnerStateError("OWNER_STATE_SOURCE_LIMIT")
+        for item in leaves:
+            name = "/".join([*parts[:-1], item])
+            if (name in names or name.casefold().startswith((_FILE, "runtime.db"))
+                    or name.endswith(("-wal", "-shm", "-journal", ".lock"))):
+                raise ValueError("OWNER_STATE_SOURCE_OVERLAP")
+            names[name] = source.sqlite
+    return names
+
+
+def _stamp(info, data):
+    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise PermissionError("OWNER_STATE_SOURCE_NOT_PRIVATE")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, hashlib.sha256(data).hexdigest()
+
+
+@contextmanager
+def _read_source(root, name, sqlite, budget):
+    if not sqlite:
+        snap = read_bytes_snapshot_beneath(root, tuple(name.split("/")), max_bytes=budget, require_dir_fd=True)
+        if snap is None:
+            yield None
+        else:
+            yield _stamp(snap.stat, snap.content), snap.content, len(snap.content)
+        return
+
+    # SQLite 由原只读门核目录链、主库和侧车；另开裸 FD 再关闭会释放进程内该 inode 的锁。
+    # 独立短租取包含已提交 WAL 的一致页像，不能只散列主文件或使用旧连接的缓存。
+    path = root / name
+    with ExitStack() as scope:
+        try:
+            _, verify = scope.enter_context(_projection_directory(path, read_only=True))
+        except FileNotFoundError:
+            yield None
+            return
+        before = _regular_file_stat(path, require_owner=True)
+        if before is None:
+            if any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-shm", "-journal")):
+                raise OwnerStateError("OWNER_STATE_SOURCE_DB_MISSING")
+            yield None
+            return
+        with sqlite_connection_scope(False), readonly_sqlite_connection(path, stable_wal_snapshot=True) as db:
+            db.execute("BEGIN")
+            try:
+                size = db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
+                if not 0 < size <= budget or not hasattr(db, "serialize"):
+                    raise OwnerStateError("OWNER_STATE_SNAPSHOT_UNAVAILABLE")
+                data = db.serialize()
+                verify()
+                after = _regular_file_stat(path, require_owner=True)
+                if (len(data) != size or after is None or _identity(after) != _identity(before)
+                        or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                        != (before.st_size, before.st_mtime_ns, before.st_ctime_ns)):
+                    raise OwnerStateError("OWNER_STATE_SOURCE_CHANGED")
+                yield _stamp(before, data), db, len(data)
+            finally:
+                db.rollback()
+
+
+def _snapshots(root, domain, *, check_only=False):
+    result = {}
+    remaining, rows_left = _OWNER_STATE_MAX_BYTES, _OWNER_STATE_MAX_ROWS
+    for name, sqlite in _names(root, domain).items():
+        with _read_source(root, name, sqlite, remaining) as source:
+            if source is None:
+                continue
+            stamp, value, size = source
+            remaining -= size
+            if check_only:
+                result[name] = stamp
+                continue
+            rows = _checked_rows(domain.importer(name, value), rows_left)
+            rows_left -= len(rows)
+            count, digest = canonical_digest(rows)
+            if domain.verifier(name, value) != (count, digest):
+                raise OwnerStateError("OWNER_STATE_DIGEST_MISMATCH")
+            result[name] = _Snapshot(stamp, rows, digest)
+    return result
+
+
+def _identity(info):
+    return info.st_dev, info.st_ino
+
+
+@dataclass(frozen=True)
+class _Owner:
+    path: Path
+    parent_fd: int
+    verify: Callable[[], None]
+    runtime_id: tuple[int, int] | None
+    key: str
+
+    def check(self):
+        self.verify()
+        info = _regular_file_stat(runtime_db_path(self.path.parent), require_owner=True)
+        if not info or self.runtime_id != _identity(info):
+            raise OwnerStateError("OWNER_STATE_WITNESS_DB_CHANGED")
+
+    def state_file(self, epoch=None):
+        try:
+            info = _regular_file_stat(self.path, require_owner=True)
+            _verify_sidefiles(self.path)
+            if info is not None and stat.S_IMODE(info.st_mode) != 0o600:
+                raise PermissionError("OWNER_STATE_NOT_PRIVATE")
+            if epoch and (not info or not epoch.endswith(f":{info.st_dev}:{info.st_ino}")):
+                raise OwnerStateError(_MISSING)
+            return info
+        except (OSError, ValueError) as exc:
+            if epoch:
+                raise OwnerStateError(_MISSING) from exc
+            raise
+
+
+@contextmanager
+def _owner(root):
+    root = Path(root)
+    if not root.is_absolute() or ".." in root.parts:
+        raise ValueError("OWNER_STATE_INVALID_ROOT")
+    if root.parts[-3:-1] == ("owners", "local"):
+        logical = ("local", "main" if root.name == "main" else "user", root.name)
+    elif root.parts[-5:-3] == ("owners", "providers") and root.parent.name in ("users", "groups"):
+        logical = root.parts[-3:]
+    else:
+        raise ValueError("OWNER_STATE_INVALID_ROOT")
+    path = root / _FILE
+    with _projection_directory(path, read_only=True) as (fd, verify):
+        info = _regular_file_stat(runtime_db_path(root), require_owner=True)
+        runtime_id = _identity(info) if info else None
+        key = hashlib.sha256(json.dumps((logical, _identity(os.fstat(fd)), runtime_id)).encode()).hexdigest()
+        yield _Owner(path, fd, verify, runtime_id, key)
+
+
+@dataclass(frozen=True)
+class _Ticket:
+    epoch: str
+    published: bool
+
+
+@contextmanager
+def _runtime(owner):
+    owner.check()
+    path = runtime_db_path(owner.path.parent)
+    _verify_sidefiles(path)
+    repo = RuntimeRepository(path, existing_only=True, existing_write_busy_timeout_ms=_OWNER_STATE_BUSY_TIMEOUT_MS)
+    with sqlite_commit_durability(SQLiteCommitDurability.PRE_EFFECT), repo.transaction() as db:
+        db.execute("BEGIN IMMEDIATE")
+        owner.check()
+        yield db
+        owner.check()
+
+
+def _ticket(db, owner):
+    marks = dict(db.execute("SELECT key,value FROM metadata WHERE key IN (?,?)", (_WITNESS, _PREPARE)))
+    if not marks:
+        if owner.state_file() is None:
+            return None
+        # 冷读可能先读到旧标记页，随后另一个导入者已完成出生。沿写端再核一次。
+        raise OwnerStateError("OWNER_STATE_WITNESS_MISSING")
+    if len(marks) != 1:
+        raise OwnerStateError("OWNER_STATE_WITNESS_CONFLICT")
+    epoch = next(iter(marks.values()))
+    published = _WITNESS in marks
+    if (not isinstance(epoch, str) or not re.fullmatch(owner.key + r":[0-9a-f]{32}(?::[0-9]+:[0-9]+)?", epoch)):
+        raise OwnerStateError("OWNER_STATE_IDENTITY_CHANGED")
+    if published or epoch.count(":") != 1:
+        owner.state_file(epoch)
+    return _Ticket(epoch, published)
+
+
+def _admit(owner, *, create=False):
+    if owner.runtime_id is None:
+        if create or owner.state_file() is not None:
+            raise OwnerStateError("OWNER_STATE_WITNESS_DB_MISSING")
+        return None
+    if not create:
+        # 空户发现不得为缺失的运行库、代次锁或 owner_state 建文件。
+        repo = RuntimeRepository(runtime_db_path(owner.path.parent), read_only=True, existing_only=True)
+        try:
+            with repo._runtime_connection() as db:
+                owner.check()
+                ticket = _ticket(db, owner)
+                owner.check()
+                return ticket
+        except OwnerStateError as exc:
+            if exc.code != "OWNER_STATE_WITNESS_MISSING":
+                raise
+        with _runtime(owner) as db:
+            return _ticket(db, owner)
+
+    with _runtime(owner) as db:
+        ticket = _ticket(db, owner)
+        if ticket is None:
+            epoch = f"{owner.key}:{uuid.uuid4().hex}"
+            db.execute("INSERT INTO metadata(key,value) VALUES (?,?)", (_PREPARE, epoch))
+
+    # 准备记录先落盘。若只建了空文件即中断，只能沿该记录认领未写入的私有空库。
+    with _runtime(owner) as db:
+        ticket = _ticket(db, owner)
+        if ticket is None:
+            raise OwnerStateError("OWNER_STATE_WITNESS_MISSING")
+        if ticket.published or ticket.epoch.count(":") != 1:
+            return ticket
+        info = owner.state_file()
+        if info is None:
+            ensure_private_sqlite_birth(owner.path, parent_fd=owner.parent_fd)
+            os.fsync(owner.parent_fd)
+            info = owner.state_file()
+        if info is None or info.st_size or any(os.path.lexists(f"{owner.path}{s}") for s in ("-wal", "-journal", "-shm")):
+            raise OwnerStateError("OWNER_STATE_BIRTH_INCONSISTENT")
+        bound = f"{ticket.epoch}:{info.st_dev}:{info.st_ino}"
+        db.execute("UPDATE metadata SET value=? WHERE key=? AND value=?", (bound, _PREPARE, ticket.epoch))
+        return _Ticket(bound, False)
+
+
+def _publish(owner, ticket):
+    if ticket.published:
+        return
+    with _runtime(owner) as db:
+        live = _ticket(db, owner)
+        if live is None or live.epoch != ticket.epoch:
+            raise OwnerStateError("OWNER_STATE_WITNESS_CONFLICT")
+        if not live.published:
+            db.execute("UPDATE metadata SET key=? WHERE key=? AND value=?", (_WITNESS, _PREPARE, ticket.epoch))
+
+
+def _configure(db, first):
+    db.execute(f"PRAGMA busy_timeout={_OWNER_STATE_BUSY_TIMEOUT_MS}")
+    if first and db.execute("PRAGMA page_count").fetchone()[0] == 0:
+        db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+    if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
+        raise OwnerStateError("OWNER_STATE_WAL_UNAVAILABLE")
+    db.execute("PRAGMA synchronous=FULL")
+    db.execute("PRAGMA foreign_keys=ON")
+    db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
+    db.execute("PRAGMA wal_autocheckpoint=1000")
+
+
+@contextmanager
+def _state(owner, ticket, *, write=False):
+    from ..runtime_db.recovery_guard import retry_transient_sqlite_busy
+
+    def verify():
+        owner.check()
+        info = owner.state_file(ticket.epoch)
+        if ticket.published and not info.st_size:
+            raise OwnerStateError(_MISSING)
+
+    def connect():
+        return open_budgeted_sqlite(
+            owner.path, owner.path.as_uri() + "?mode=rw", uri=True, factory=TrackedSQLiteConnection,
+            before_connect=verify, timeout=_OWNER_STATE_BUSY_TIMEOUT_MS / 1000,
+        )
+
+    verify()
+    try:
+        with scoped_budgeted_connection(owner.path, "owner_state", connect, prepare=lambda db: verify()) as db:
+            verify()
+            retry_transient_sqlite_busy(lambda: _configure(db, not ticket.published), budget_seconds=1)
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            try:
+                verify()
+                empty = db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
+                if empty and ticket.published:
+                    raise OwnerStateError(_MISSING)
+                if not empty:
+                    row = db.execute("SELECT epoch FROM owner_header WHERE id=1").fetchone()
+                    if row != (ticket.epoch,):
+                        raise OwnerStateError(_MISSING if ticket.published else "OWNER_STATE_IDENTITY_CHANGED")
+                yield db, empty
+                verify()
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+    except sqlite3.Error as exc:
+        if ticket.published and sqlite_error_details(exc).get("category") not in ("busy", "locked"):
+            raise OwnerStateError(_MISSING) from exc
+        raise
+
+
+def _init(db, epoch):
+    db.execute("CREATE TABLE owner_header(id INTEGER PRIMARY KEY CHECK(id=1), epoch TEXT NOT NULL, committed_rev INTEGER NOT NULL)")
+    db.execute("INSERT INTO owner_header VALUES(1,?,0)", (epoch,))
+    db.execute("""CREATE TABLE meta(
+        domain TEXT PRIMARY KEY, layout_version INTEGER NOT NULL, state TEXT NOT NULL,
+        epoch TEXT NOT NULL, imported_at REAL NOT NULL, rev INTEGER NOT NULL)""")
+    db.execute("""CREATE TABLE domain_sources(
+        domain TEXT REFERENCES meta(domain), source TEXT, dev INTEGER, ino INTEGER, size INTEGER,
+        mtime_ns INTEGER, sha256 TEXT, row_count INTEGER, digest TEXT, phase TEXT NOT NULL,
+        PRIMARY KEY(domain,source)) WITHOUT ROWID""")
+
+
+def _status(db, domain, ticket):
+    row = db.execute("SELECT state,rev,layout_version,epoch FROM meta WHERE domain=?", (domain.name,)).fetchone()
+    if not row:
+        return Result("idle")
+    if row[2:] != (domain.layout_version, ticket.epoch):
+        raise OwnerStateError("OWNER_STATE_LAYOUT_OR_EPOCH_MISMATCH")
+    count = db.execute("SELECT COUNT(*) FROM domain_sources WHERE domain=? AND phase='retained'", (domain.name,)).fetchone()[0]
+    return Result(row[0], row[1], retained=count)
+
+
+def _bump(db, domain, rev, state):
+    if db.execute("UPDATE meta SET rev=rev+1,state=? WHERE domain=? AND rev=?",
+                  (state, domain.name, rev)).rowcount != 1:
+        raise OwnerStateError("OWNER_STATE_REV_CONFLICT")
+    db.execute("UPDATE owner_header SET committed_rev=committed_rev+1 WHERE id=1")
+
+
+def _merge(db, domain, rows, *, delta):
+    table = f"{domain.name}_rows"
+    changed = False
+    for row in rows:
+        previous = db.execute(f"SELECT revision,value FROM {table} WHERE key=?", (row.key,)).fetchone()
+        if previous is not None:
+            if previous == (row.revision, row.value):
+                continue
+            if delta and previous[0] > row.revision:
+                continue
+            if previous[0] >= row.revision:
+                raise OwnerStateError("OWNER_STATE_ROW_CONFLICT")
+        db.execute(f"INSERT INTO {table} VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET "
+                   "revision=excluded.revision,value=excluded.value", (row.key, row.revision, row.value))
+        if db.execute(f"SELECT revision,value FROM {table} WHERE key=?", (row.key,)).fetchone() != (row.revision, row.value):
+            raise OwnerStateError("OWNER_STATE_ROW_MISMATCH")
+        changed = True
+    return changed
+
+
+def _verify_and_merge(db, domain, snap):
+    # 先逐源核对事务内回读与事务外已验摘要的有序元组。主表可有更高修订，
+    # 不能拿合并后的行数或某个旧源的摘要冒充逐源证明。
+    table = f"{domain.name}_incoming"
+    db.execute(f"CREATE TEMP TABLE {table}(key TEXT PRIMARY KEY, revision INTEGER, value BLOB) WITHOUT ROWID")
+    db.executemany(f"INSERT INTO {table} VALUES (?,?,?)",
+                   ((row.key, row.revision, row.value) for row in snap.rows))
+    actual = tuple(Row(*r) for r in db.execute(f"SELECT key,revision,value FROM {table} ORDER BY key"))
+    if actual != snap.rows:
+        raise OwnerStateError("OWNER_STATE_DIGEST_MISMATCH")
+    db.execute(f"DROP TABLE temp.{table}")
+    _merge(db, domain, actual, delta=True)
+
+
+def _apply(db, domain, ticket, current, snaps):
+    previous = {r[0]: r[1:] for r in db.execute(
+        "SELECT source,dev,ino,size,mtime_ns,sha256,row_count,digest,phase FROM domain_sources WHERE domain=?",
+        (domain.name,))}
+    if not current.rev:
+        db.execute("INSERT INTO meta VALUES (?,?,?,?,?,0)",
+                   (domain.name, domain.layout_version, "imported", ticket.epoch, time.time()))
+        db.execute(f"CREATE TABLE {domain.name}_rows(key TEXT PRIMARY KEY, revision INTEGER NOT NULL, value BLOB NOT NULL) WITHOUT ROWID")
+    changed = current.state != "imported"
+    for name, snap in snaps.items():
+        signature = (*snap.stamp, len(snap.rows), snap.digest, "retained")
+        if previous.get(name) == signature:
+            continue
+        if name in previous and previous[name][-1] == "absent":
+            _LOG.info("OWNER_STATE_SOURCE_REAPPEARED domain=%s", domain.name)
+        _verify_and_merge(db, domain, snap)
+        db.execute("""INSERT INTO domain_sources VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(domain,source)
+            DO UPDATE SET dev=excluded.dev,ino=excluded.ino,size=excluded.size,mtime_ns=excluded.mtime_ns,
+            sha256=excluded.sha256,row_count=excluded.row_count,digest=excluded.digest,phase=excluded.phase""",
+                   (domain.name, name, *signature))
+        changed = True
+    # 缺文件不是业务删除。保留上次版本，等待有修订号的变更；绝不补种。
+    for name in previous.keys() - snaps.keys():
+        if previous[name][-1] != "absent":
+            db.execute("UPDATE domain_sources SET phase='absent' WHERE domain=? AND source=?", (domain.name, name))
+            changed = True
+    if changed:
+        _bump(db, domain, current.rev, "imported")
+    return Result("imported", current.rev + int(changed), changed, len(snaps))
+
+
+def _confirm(owner, domain, ticket, result, snaps):
+    # 这里不是退旧授权：复核末次 stat 与按名字删除之间不能排除换代；保留全部原件。
+    try:
+        latest = _snapshots(owner.path.parent, domain, check_only=True)
+    except (OSError, sqlite3.Error, ValueError, OwnerStateError):
+        latest = None
+    if latest == {name: snap.stamp for name, snap in snaps.items()}:
+        return result
+    _LOG.warning("OWNER_STATE_DELTA_PENDING domain=%s", domain.name)
+    with _state(owner, ticket, write=True) as (db, _):
+        current = _status(db, domain, ticket)
+        if current.rev != result.rev:
+            return current
+        _bump(db, domain, result.rev, "delta_pending")
+    return Result("delta_pending", result.rev + 1, True, result.retained)
+
+
+def activate(root: Path, domain: Domain, *, ready: bool = False, reason: str = "fence_not_ready") -> Result:
+    """只在调用方明确放行时推进；小域预读和散列不持有写事务。"""
+    if ready is not True:
+        _LOG.info("OWNER_STATE_FENCED domain=%s reason=%s", domain.name, reason)
+        return Result("fenced")
+    with _owner(root) as owner:
+        ticket = _admit(owner)
+        before = Result("idle")
+        if ticket and ticket.epoch.count(":") == 3:
+            with _state(owner, ticket) as (db, empty):
+                if not empty:
+                    before = _status(db, domain, ticket)
+            if not empty and not ticket.published:
+                _publish(owner, ticket)
+                ticket = _Ticket(ticket.epoch, True)
+        snaps = _snapshots(root, domain)
+        if not snaps and not before.rev:
+            return before
+        if not ticket or not ticket.published:
+            ticket = _admit(owner, create=True)
+        with _state(owner, ticket, write=True) as (db, empty):
+            if empty:
+                _init(db, ticket.epoch)
+            current = _status(db, domain, ticket)
+            if current.rev != before.rev:
+                result = current
+            else:
+                result = _apply(db, domain, ticket, current, snaps)
+        _publish(owner, ticket)
+        if not result.changed:
+            return result
+        return _confirm(owner, domain, _Ticket(ticket.epoch, True), result, snaps)
+
+
+def write_rows(root: Path, domain: Domain, rows: Iterable[Row], *, expected_rev: int, ready: bool = False) -> int:
+    """已确认域的短事务 CAS，不创建文件、不碰旧源。"""
+    if ready is not True:
+        raise OwnerStateError("OWNER_STATE_FENCED")
+    batch = _checked_rows(rows)
+    with _owner(root) as owner:
+        ticket = _admit(owner)
+        if not ticket or not ticket.published:
+            raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
+        with _state(owner, ticket, write=True) as (db, _):
+            current = _status(db, domain, ticket)
+            if not current.rev or type(expected_rev) is not int or current.rev != expected_rev:
+                raise OwnerStateError("OWNER_STATE_REV_CONFLICT")
+            if current.state != "imported":
+                raise OwnerStateError("OWNER_STATE_DELTA_PENDING")
+            if not _merge(db, domain, batch, delta=False):
+                return current.rev
+            _bump(db, domain, current.rev, current.state)
+            return current.rev + 1
+
+
+@dataclass(frozen=True)
+class Cursor:
+    main_checked: bool = False
+    after: tuple[str, str, str] | None = None
+    done: bool = False
+
+
+def advance_slice(owners_dir: Path, domain: Domain, *, cursor: Cursor, limit: int, ready: bool = False):
+    """复用维护发现页；由维护方保存游标，完成后只由新的脏事件发起下一轮。"""
+    if type(limit) is not int or not 1 <= limit <= _OWNER_STATE_MAX_ENTRIES:
+        raise ValueError("OWNER_STATE_INVALID_SLICE")
+    if cursor.done or ready is not True:
+        return cursor, ()
+    roots = []
+    if not cursor.main_checked:
+        main = owners_dir / "local" / "main"
+        if os.path.lexists(main):
+            roots.append(main)
+    following = Cursor(main_checked=True)
+    if len(roots) < limit:
+        page = discover_owner_home_page(owners_dir, after_cursor=cursor.after, limit=limit - len(roots))
+        if page.incomplete:
+            raise OwnerStateError("OWNER_STATE_DISCOVERY_INCOMPLETE")
+        roots.extend(target.home_dir for target in page.targets)
+        following = Cursor(True, page.next_cursor, page.next_cursor is None)
+    results = []
+    for root in roots:
+        with sqlite_owner_lane(root):
+            results.append(activate(root, domain, ready=ready))
+    return following, tuple(results)
