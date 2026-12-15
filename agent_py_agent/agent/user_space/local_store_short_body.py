@@ -6,7 +6,7 @@ import logging
 import os
 import sqlite3
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
@@ -18,6 +18,7 @@ from ..common.runtime_process_discovery import (
     RuntimeLayout,
     discover_runtime_processes,
 )
+from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_scope import sqlite_owner_lane
 from ..local_storage import records
 from ..local_storage.candidate_paths import local_store_database_candidate_exists
@@ -31,6 +32,7 @@ from ..local_storage.short_body_export import (
 )
 from ..memory_store.retention_scan import _derived_owner_pin_ids, current_retention_pins
 from ..memory_store.retention_scan_budget import RetentionScanBudget
+from ..runtime_db.recovery_guard import classify_sqlite_operational_error
 from ..runtime_db.repository import RuntimeRepository
 from ..runtime_db.schema import runtime_db_path
 from ..runtime_db.storage_generation import EXPORT_TOKEN_KEY, storage_headers
@@ -79,6 +81,7 @@ class _Ticket:
     identity: str
     epoch: str
     done: bool = False
+    pin_batch: object = field(default_factory=object, repr=False, compare=False)
 
     def check_local(self, store, conn):
         raw = _read_local_state(conn, records.SHORT_BODY_CURSOR)
@@ -351,12 +354,17 @@ def _advance(store, ticket, now, idle, budget):
             or state._moved_epoch(root, state.LOCAL_STORE_SHORT_BODY) != ticket.epoch):
         return _refused("LOCAL_STORE_GENERATION_CHANGED")
     view, errors = owner_retention_view(root), []
-    pins, complete = current_retention_pins(view, (), errors, now=now, scan_budget=budget)
+    # 票上只保留批身份，不缓存引用集合。每片仍走规范来源提交扫；变更、热源或不确定则续验。
+    pins, complete = current_retention_pins(view, (), errors, now=now, scan_budget=budget,
+                                            batch=ticket.pin_batch)
     if not complete or errors or not pins.complete:
+        ticket.pin_batch = object()
         return {"state": "references_pending"}
     protected = frozenset(_derived_owner_pin_ids(view, pins))
     plan = records._DerivedPrunePlan(now.timestamp() - 7 * 86400, records.DERIVED_PRUNABLE_SOURCE_TYPES,
                                     protected, protected, 0)
+    # 引用核验与正文扫描各一片，时间、字节、条目独立；前台窗口仍贯穿两片。
+    budget = RetentionScanBudget.default()
     if not _can_work(budget, idle):
         return {"state": "yielded"}
     lock = records._derived_lock_path(store)
@@ -373,6 +381,15 @@ def _advance(store, ticket, now, idle, budget):
             return _scan(store, ticket, conn, pins, plan, budget, idle)
     finally:
         os.close(fd)
+
+
+def _failure_site(exc):
+    trace = exc.__traceback__
+    if trace is None:
+        return type(exc).__name__
+    while trace.tb_next:
+        trace = trace.tb_next
+    return f"{type(exc).__name__}@{Path(trace.tb_frame.f_code.co_filename).name}:{trace.tb_lineno}"
 
 
 def retire_owner_short_bodies(root: Path, store, *, now: datetime):
@@ -393,5 +410,12 @@ def retire_owner_short_bodies(root: Path, store, *, now: datetime):
         return {"state": "yielded"}
     except state.OwnerStateError as exc:
         return _refused(exc.code)
-    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError):
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError) as exc:
+        # 只记录类型和代码位置，不记异常正文、库路径和用户数据。不在当前调用内重放事务。
+        retry = (isinstance(exc, ProjectionReadUnavailableError) and exc.retryable
+                 or isinstance(exc, sqlite3.Error) and classify_sqlite_operational_error(exc) == "bounded_backoff")
+        _LOG.info("local_store_short_body retry=%s error=%s cause=%s", retry, _failure_site(exc),
+                  _failure_site(exc.__cause__) if exc.__cause__ else "-")
+        if retry:
+            return {"state": "yielded"}
         return _refused("LOCAL_STORE_RETIRE_UNAVAILABLE")
