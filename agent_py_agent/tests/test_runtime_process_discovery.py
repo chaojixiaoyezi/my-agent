@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import os
+import select
 import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.common.process_identity import process_birth
 from agent_py_agent.agent.common.runtime_process_discovery import (
     FenceResult,
     NativeInventory,
@@ -26,7 +29,9 @@ def layout(tmp_path):
     target = tmp_path / "runtime-new"
     target.mkdir()
     (target / "my-agent-release.json").write_text("{}")
-    return RuntimeLayout(target, tmp_path, tmp_path / "install/releases")
+    releases = tmp_path / "install/releases"
+    return RuntimeLayout(target, tmp_path, releases, Path("/opt/shared/bin/python"),
+                         (tmp_path / "runtime-older", tmp_path / "runtime-before", releases / "v1"))
 
 
 class _Fixture:
@@ -69,20 +74,20 @@ def test_only_full_launch_paths_and_release_birth_matter(layout, example):
     else:
         assert result.status == "old_runtime_alive" and result.old == (item,)
         assert item.kind == "old_runtime" and item.pid == 17 and item.start_ns == start
-        assert item.reason == ("started_before_release" if example == "overwritten" else "path")
-        assert item.runtime_path == (layout.target if example == "overwritten" else
-                                     layout.releases / "v1" if example == "module" else path)
+        assert item.reason == {"overwritten": "started_before_release", "exe": "exec_path"}.get(example, "inventory")
+        expected = layout.target if example == "overwritten" else layout.releases / "v1" if example == "module" else path
+        assert item.runtime_path == Path(expected.name)
 
 
 @pytest.mark.parametrize("scenario,code", [
     ("reused", "identity_changed"), ("permission", "visibility_unknown"), ("partial", "inventory_gap"),
-    ("shared", "inventory_gap"), ("stamp", "visibility_unknown"), ("changed", "inventory_gap"),
+    ("shared", "unattributed"), ("stamp", "visibility_unknown"), ("changed", "inventory_gap"),
 ])
 def test_inconclusive_never_yields_ready(layout, scenario, code):
     def source():
         if scenario == "permission":
             raise PermissionError
-        facts = _Fixture(Path("/shared/python3"), [1, 2 if scenario == "reused" else 1])
+        facts = _Fixture(layout.shared_python, [1, 2 if scenario == "reused" else 1])
         if scenario == "partial":
             facts.pids = lambda: []
         if scenario == "changed":
@@ -116,7 +121,8 @@ def test_deploy_wait_bound_and_maintenance_recheck_have_no_background_work(layou
     now.append(60)
     assert check(second).status == "ready"
     assert caplog.text.count("STORAGE_FENCE_OLD_RUNTIME_ALIVE pid=17") == 1
-    assert f"path={layout.target} reason=started_before_release" in caplog.text
+    assert f"path={layout.target.name} reason=started_before_release" in caplog.text
+    assert str(layout.local_root) not in caplog.text
 
 
 @contextmanager
@@ -124,11 +130,11 @@ def _cooperative_child(executable):
     # Only a temporary venv-style link, no wheel, config loader or application startup.
     executable.parent.mkdir(parents=True)
     executable.symlink_to(sys.executable)
-    env = {name: os.environ[name] for name in ("HOME", "MY_AGENT_HOME", "MY_AGENT_CONFIG", "TMPDIR") if name in os.environ}
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env = {"HOME": str(executable.parent), "PYTHONDONTWRITEBYTECODE": "1"}
     child = subprocess.Popen([str(executable), "-c", "import sys; print('ok', flush=True); sys.stdin.read(1)"],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
     try:
+        assert select.select([child.stdout], [], [], 10)[0]
         assert child.stdout.readline() == b"ok\n"
         yield child.pid
     finally:
@@ -140,11 +146,11 @@ def _cooperative_child(executable):
 @pytest.mark.skipif(sys.platform not in ("darwin", "linux"), reason="native birth available on macOS and Linux")
 @pytest.mark.parametrize("same_prefix", [False, True])
 def test_only_this_child_is_examined_until_it_exits(layout, same_prefix):
+    layout = replace(layout, shared_python=Path(sys.executable).resolve(strict=True))
     prefix = layout.target if same_prefix else layout.local_root / "runtime-before"
     exe = prefix / "bin/python"
     with _cooperative_child(exe) as owned:
-        source = NativeInventory()
-        source.pids = lambda: [owned]
+        source = NativeInventory({owned: process_birth(owned)})
         start = source.start_ns(owned)
         if same_prefix:
             stamp = layout.target / "my-agent-release.json"
@@ -160,7 +166,7 @@ def test_only_this_child_is_examined_until_it_exits(layout, same_prefix):
 
         blocked = wait_for_storage_fence(scan, timeout=0)
         assert blocked.status == "old_runtime_alive"
-        assert blocked.old[0].reason == ("started_before_release" if same_prefix else "path")
+        assert blocked.old[0].reason == ("started_before_release" if same_prefix else "inventory")
     # Only the synthetic deployment process remains. Do not re-open the departed PID.
     def remaining():
         return _Fixture(layout.target / "bin/python", [layout.stamp()[2] + 1] * 2)
