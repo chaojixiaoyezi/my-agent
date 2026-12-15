@@ -1,4 +1,4 @@
-"""已封口的小域回导。未接真实域、服务或安装器。
+"""已封口的小域回导。进程盘点、停服和交接由调用方负责。
 
 发布方必须冻结写者并交付完整清单；车道、版本和旁锁都不能代替该前提。
 先在户库记录计划，再在运行库绑定令牌；仅全员验证后消费令牌并复原代际。
@@ -585,7 +585,8 @@ def _process(spec, fence, *, restore):
             owner.check()
 
 
-def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence: ExportFence | None = None) -> int:
+def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence: ExportFence | None = None,
+                before_restore: Callable[[], None] | None = None) -> int:
     """仅适用已封口的小域；旧件须持原锁，已退 JSON 只在缺席时重建；分两遍串行，重试须使用同一冻结清单。"""
     _require(sealed is True and isinstance(owners, tuple) and owners, "NOT_SEALED")
     _require(len({spec.epoch for spec in owners}) == len(owners), "DUPLICATE_OWNER")
@@ -596,6 +597,8 @@ def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence:
     state._MOVED.clear()
     try:
         for restore in (False, True):
+            if restore and before_restore is not None:
+                before_restore()
             for spec in owners:
                 fence.check()
                 _process(spec, fence, restore=restore)

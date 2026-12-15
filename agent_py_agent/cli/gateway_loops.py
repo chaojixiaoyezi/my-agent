@@ -139,6 +139,7 @@ from ..agent.settings.thread_model_selection import (
     thread_model_fingerprint,
     thread_model_is_configured,
 )
+from ..agent.user_space import storage_control
 from ..agent.user_space.owner_maintenance import (
     OwnerMaintenanceResult,
     owner_maintenance_due,
@@ -7660,6 +7661,9 @@ class _GatewayOwnerMaintenanceController:
     # 函数用途: 跑维护循环直到 stop_event 置位。
     def run(self, stop_event: threading.Event) -> None:
         try:
+            home = getattr(getattr(self, "_base_home", None), "root", None)
+            if home is not None:
+                storage_control.startup_inventory(home, stop_event)
             self._run_cold_start_settled_sweep(stop_event)
             if getattr(self, "interval", 0.0) <= 0:
                 return
@@ -7692,7 +7696,24 @@ class _GatewayOwnerMaintenanceController:
             getattr(self, "_scheduler_history_scoped", {}).clear()
             return _maintenance_summary([], 0)
 
+    def _tick_storage(self):
+        if not storage_control.ENABLED:
+            return
+        from ..agent.user_space.storage_activation import Activation
+
+        runner = getattr(self, "_storage_pass", None)
+        if runner is None:
+            runner = self._storage_pass = Activation(self._base_home.root)
+        if not runner.idle:
+            try:
+                self._commit_base_maintenance(runner.tick, watermark="storage_activation")
+            except BackgroundCommitRefused:
+                raise
+            except Exception:
+                logging.getLogger(__name__).warning("STORAGE_ACTIVATION_CURSOR_UNAVAILABLE")
+
     def _tick_maintenance(self, *, now: float | None = None) -> dict[str, int]:
+        self._tick_storage()
         self._refresh_base_deadline = True
         started = time.monotonic()
         current = float(now if now is not None else time.time())

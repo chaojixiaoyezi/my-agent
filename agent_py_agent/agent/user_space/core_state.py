@@ -16,6 +16,7 @@ from threading import get_ident
 
 from ..common.json_io import locked_json_path, serialize_private_json_no_newline
 from . import owner_state as state
+from . import storage_control
 from .owner_state import Domain, OwnerStateError, Row, Source
 
 # 只展开有明确边界的集合。空字典也有占位；用户字段名从不充当分隔符。
@@ -221,6 +222,8 @@ class Pass:
             return False
         if self.moved:
             return True
+        if not storage_control.needs_route(self.root, self.domain):
+            return False
         try:
             self.root.lstat()
         except FileNotFoundError:
