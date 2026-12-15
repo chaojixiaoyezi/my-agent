@@ -9,6 +9,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 
 from ..common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
 from ..common.runtime_process_discovery import (
@@ -173,8 +174,14 @@ class _Page:
     counts: Counter
     version: int
 
-    def yielding(self):
-        return self.budget.exhausted() or not self.idle()
+
+def _can_work(budget, idle):
+    return budget.entries < budget.max_entries and budget.size < budget.max_bytes and idle()
+
+
+def _lock_deadline(budget):
+    # _existing_sidecar 固定 blocking=False；首条已无余时只试取，不追加等待窗口。
+    return budget.deadline if monotonic() < budget.deadline else None
 
 
 def _check_row(page, path, row):
@@ -240,7 +247,8 @@ def _under_lock(page, fd, verify, path, row, sidecar, raw):
             if (state._private_leaf(fd, name) != stamp or records._version(before) != records._version(os.fstat(body.fileno()))
                     or stamp[:2] != (before.st_dev, before.st_ino)):
                 return "changed"
-            if page.yielding():
+            # 时间只控制下一行的准入。已提交本行断点后仍须让前台先行。
+            if not page.idle():
                 raise BlockingIOError("LOCAL_STORE_YIELDED")
             _unlink(fd, name)
             page.counts["bodies"] += 1
@@ -277,7 +285,7 @@ def _retire_one(page, row):
         sidecar = state._private_leaf(fd, path.name + ".lock")
         if not sidecar or sidecar[2]:
             return "no_empty_lock" if state._private_leaf(fd, path.name) else "missing"
-        with state._existing_sidecar(path, fd, _Existing(sidecar), page.budget.deadline) as verify:
+        with state._existing_sidecar(path, fd, _Existing(sidecar), _lock_deadline(page.budget)) as verify:
             return _under_lock(page, fd, verify, path, row, sidecar, raw)
     finally:
         os.close(fd)
@@ -296,8 +304,12 @@ def _scan(store, ticket, conn, pins, plan, budget, idle):
                         (cursor["through"], *args, max(0, budget.max_entries - budget.entries))).fetchall()
     checked = 0
     paused = False
+    reserve = 0.0
     for row in rows:
-        if page.yielding():
+        # 引用证明完整后至少尝试一条。逐条看同一个绝对截止点，按本片最慢一条预留收尾；
+        # 这是协作预算，不截断一对已验正文/旁锁，也不保证底层 IO 的完成时间。
+        started = monotonic()
+        if not _can_work(budget, idle) or (checked and started + reserve >= budget.deadline):
             break
         try:
             reason = _retire_one(page, row)
@@ -314,7 +326,8 @@ def _scan(store, ticket, conn, pins, plan, budget, idle):
         budget.charge(entries=1)
         checked += 1
         cursor.update(after=row["scan_id"], pending=None)
-    if (not rows and not page.yielding()) or cursor["after"] == cursor["through"]:
+        reserve = max(reserve, monotonic() - started)
+    if (not rows and _can_work(budget, idle)) or cursor["after"] == cursor["through"]:
         cursor["complete"] = True
     # 重新取事务时已有其他提交，不能把旧断点盖回去；上次 _publish_pending 已提交前缀。
     if not paused or (conn.in_transaction and conn.execute("PRAGMA data_version").fetchone()[0] == page.version):
@@ -344,7 +357,7 @@ def _advance(store, ticket, now, idle, budget):
     protected = frozenset(_derived_owner_pin_ids(view, pins))
     plan = records._DerivedPrunePlan(now.timestamp() - 7 * 86400, records.DERIVED_PRUNABLE_SOURCE_TYPES,
                                     protected, protected, 0)
-    if budget.exhausted() or not idle():
+    if not _can_work(budget, idle):
         return {"state": "yielded"}
     lock = records._derived_lock_path(store)
     fd = open_directory_beneath(root, lock.parent.relative_to(root).parts, require_dir_fd=True)
@@ -352,7 +365,7 @@ def _advance(store, ticket, now, idle, budget):
         sidecar = state._private_leaf(fd, lock.name + ".lock")
         if not sidecar or sidecar[2]:
             return _refused("LOCAL_STORE_MUTATION_GATE_UNAVAILABLE")
-        with state._existing_sidecar(lock, fd, _Existing(sidecar), budget.deadline), store._connection() as conn:
+        with state._existing_sidecar(lock, fd, _Existing(sidecar), _lock_deadline(budget)), store._connection() as conn:
             conn.execute("PRAGMA busy_timeout=0")
             conn.execute("BEGIN IMMEDIATE")
             if downgrade_pending(conn):
