@@ -400,7 +400,7 @@ def test_real_http_session_header_binds_user(tmp_path):
     from agent_py_agent.tests.test_plugin_host_v2_grants import http_request
     users = local_users(tmp_path)
     _, _, _, token = active_install(tmp_path, scope="public")
-    server = GatewayHTTPServer(0, SimpleNamespace(state=tmp_path / "state.json"))
+    server = GatewayHTTPServer(0, SimpleNamespace(state=tmp_path / "state.json", root=tmp_path))
     server.plugin_host.composition.issuer._session_verifier = lambda root, session: (
         users.owner_home("alice").identity if session == "alice-session" else None)
     server.start()

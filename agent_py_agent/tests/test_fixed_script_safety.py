@@ -112,10 +112,12 @@ def test_real_stderr_tail_reaches_summary_and_monitor(space, network_enabled):
         assert result.effect_outcome == receipt["effect_outcome"] == "unknown"
         assert receipt["escalation_context"]["effect_basis"] == "undetermined"
     else:
-        assert result.error_code == "SCRIPT_EXIT_NONZERO"
-        receipt = public
-        assert result.effect_outcome == receipt["effect_outcome"] == "failed"
-        assert receipt["escalation_context"]["effect_basis"] == "sandbox_no_network"
+        # d45094007: a card needs network, so a script declared without network is refused before it starts;
+        # there is no process and no stderr to summarise, and the card value must not leak.
+        assert result.error_code == "NETWORK_DISABLED"
+        assert result.effect_outcome == "not_started" and public.get("started") is not True
+        _no_secret(space, result.output, public)
+        return
     assert receipt["error_code"] == "SCRIPT_EXIT_NONZERO"
     assert receipt["started"] is True and receipt["exit_code"] == 23 and receipt["cleanup_failed"] is False
     preview = receipt["escalation_context"]["stderr_preview"]

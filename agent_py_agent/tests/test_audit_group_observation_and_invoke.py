@@ -413,6 +413,7 @@ def test_t1_access_matrix_and_t2_immediate_revocation(tmp_path):
 
 
 def test_t3_whitelist_schema_monitor_and_source_read_only(tmp_path):
+    from agent_py_agent.agent.audit_group.access_policy import AuditGroupError
     from agent_py_agent.agent.audit_group.observation_service import AuditGroupObservationService
     member(tmp_path)
     schema = {"type": "object", "properties": {"ip": {"type": "string", "default": "/Users/private/source.py",
@@ -429,10 +430,18 @@ def test_t3_whitelist_schema_monitor_and_source_read_only(tmp_path):
         "enabled": True, "schedule_spec": {"enabled": True}}))
     before = inventory(home)
     service = AuditGroupObservationService(tmp_path)
+    with pytest.raises(AuditGroupError) as retired:
+        service.summarize_assets("local/alice", owner_ids=["local/main"],
+                                 kinds=["script", "skill", "workflow", "monitor"])
+    assert (retired.value.code, retired.value.status_code) == ("INVALID_ASSET_KIND", 400)
+    assert inventory(home) == before
     result = service.summarize_assets("local/alice", owner_ids=["local/main"],
-                                      kinds=["script", "skill", "workflow", "monitor"])
+                                      kinds=["script", "skill", "monitor"])
     assert result is not None
-    assert result["coverage"] == "complete" and len(result["items"]) == 4
+    assert result["coverage"] == "complete" and len(result["items"]) == 3
+    assert {(item["kind"], item["id"]) for item in result["items"]} == {
+        ("script", "script1"), ("skill", "skill1"), ("monitor", "monitor1"),
+    }
     assert all(item["kind"] != "datasource" for item in result["items"])
     permitted = {"owner_id", "kind", "id", "name", "summary", "parameters_schema", "enabled", "revision",
                  "updated_at", "run_count", "last_run_at", "last_status", "invocable"}
@@ -498,8 +507,9 @@ def invocation_assets(root):
     return service
 
 
+# 636ec07ce retired workflow execution; the audit group can no longer invoke a workflow (see the retired-kind test).
 @pytest.mark.parametrize("kind,identifier", [("script", "source_script"), ("skill", "source_skill"),
-                                          ("workflow", "source_workflow"), ("monitor", "source_monitor")])
+                                          ("monitor", "source_monitor")])
 def test_t4_four_kind_orchestration_source_unchanged_and_private_receipt(tmp_path, monkeypatch, kind, identifier):
     from agent_py_agent.agent.audit_group.blackbox_invoke_service import (
         AuditGroupBlackboxInvokeService,
@@ -545,7 +555,7 @@ def test_t5_disabled_dependency_and_revision_and_t6_reject_contractless_skill(tm
     assert stale.value.code == "REVISION_CONFLICT" and stale.value.status_code == 409
     asset(tmp_path, "script", "source_script", enabled=False)
     with pytest.raises(AuditGroupError) as disabled:
-        service.invoke_asset("local/alice", source_owner="local/main", asset_type="workflow", asset_id="source_workflow")
+        service.invoke_asset("local/alice", source_owner="local/main", asset_type="script", asset_id="source_script")
     assert disabled.value.code == "ASSET_DISABLED_BY_OWNER" and disabled.value.status_code == 409
     asset(tmp_path, "skill", "plain_skill")
     with pytest.raises(AuditGroupError) as skill:
@@ -556,7 +566,9 @@ def test_t5_disabled_dependency_and_revision_and_t6_reject_contractless_skill(tm
     assert datasource.value.code == "AUDIT_GROUP_ASSET_NOT_INVOCABLE" and datasource.value.status_code == 400
 
 
-def test_t4_workflow_never_resolves_caller_or_global_dependency(tmp_path):
+# 636ec07ce retired workflow execution: invoking a workflow is refused before anything resolves or runs,
+# so the caller's own script is never reached.
+def test_t4_retired_workflow_is_not_invocable(tmp_path):
     from agent_py_agent.agent.audit_group.access_policy import AuditGroupError
     from agent_py_agent.agent.audit_group.blackbox_invoke_service import (
         AuditGroupBlackboxInvokeService,
@@ -566,10 +578,12 @@ def test_t4_workflow_never_resolves_caller_or_global_dependency(tmp_path):
     caller = tmp_path / "owners/local/alice/scripts/caller_only"
     caller.mkdir(parents=True)
     (caller / "script.json").write_text(json.dumps({"id": "caller_only", "enabled": True}))
-    with pytest.raises(AuditGroupError) as missing:
+    before = (caller / "script.json").read_text()
+    with pytest.raises(AuditGroupError) as retired:
         AuditGroupBlackboxInvokeService(tmp_path).invoke_asset("local/alice", source_owner="local/main",
             asset_type="workflow", asset_id="missing_dependency")
-    assert missing.value.code == "ASSET_DEPENDENCY_MISSING"
+    assert (retired.value.code, retired.value.status_code) == ("AUDIT_GROUP_ASSET_NOT_INVOCABLE", 400)
+    assert (caller / "script.json").read_text() == before
 
 
 def test_t2_revoke_during_execution_withholds_results(tmp_path, monkeypatch):
@@ -719,24 +733,6 @@ def test_t4_torn_source_metadata_code_is_rejected_before_execution(tmp_path, mon
     monkeypatch.setattr(ReadonlyAssetStore, "text", replace_between_reads)
     with pytest.raises(AuditGroupError, match="REVISION_CONFLICT"):
         SourceAssetSnapshot.freeze(tmp_path, "local/main", "script", "source_script")
-
-
-def test_t2_workflow_stops_next_unit_after_revocation(tmp_path, monkeypatch):
-    from agent_py_agent.agent.audit_group import blackbox_invoke_service as module
-    from agent_py_agent.agent.audit_group.access_policy import AuditGroupError
-    service = invocation_assets(tmp_path)
-    asset(tmp_path, "workflow", "two_steps", steps=[{"step_id": "first", "mode": "deterministic_script", "script_id": "source_script"},
-        {"step_id": "second", "mode": "deterministic_script", "script_id": "source_script"}])
-    calls = []
-    def execute(*_args, **_kwargs):
-        calls.append(True)
-        service.set_audit_group_membership("alice", in_audit_group=False)
-        return {"value": 1}
-    monkeypatch.setattr(module.IsolatedScriptUnit, "execute", execute)
-    with pytest.raises(AuditGroupError, match="AUDIT_GROUP_ACCESS_DENIED"):
-        module.AuditGroupBlackboxInvokeService(tmp_path).invoke_asset("local/alice", source_owner="local/main",
-            asset_type="workflow", asset_id="two_steps")
-    assert calls == [True]
 
 
 def test_t1_create_can_set_initial_membership_and_actor_is_recorded(tmp_path):
