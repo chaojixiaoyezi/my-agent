@@ -988,9 +988,20 @@ def test_pending_event_draft_cannot_commit_after_subscription_retirement(tmp_pat
 
 
 def test_slow_cancel_cleanup_is_recorded_next_slice_without_reexecuting(tmp_path, monkeypatch):
+    from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.scheduler.control import _defer_cancel_confirmation
+    from agent_py_agent.agent.settings import AgentConfig
 
-    store, thread, repo = _setup(tmp_path)
+    # 取消确认不再等于执行树已退出。用同一属主的真实监督器、任务库和执行账本给出退出证据。
+    agent = SimpleAgent(AgentConfig(
+        model_backend="echo", my_agent_home=str(tmp_path / "home"), enable_plugins=False,
+        my_agent_owner_provider="feishu", my_agent_owner_kind="user", my_agent_owner_id="user-1",
+    ), tmp_path)
+    store, repo = agent.conversation_store, agent.scheduler_repository
+    thread = store.threads.get_or_create({
+        "canonical_user_id": "user-1", "channel": "feishu", "channel_conversation_id": "chat-1",
+        "channel_user_id": "open-1", "owner_id": agent.home_paths.owner_id, "now": 900.0,
+    })
     run_id = _waiting_run(repo, thread, name="deferred cancellation cleanup")
     run = repo.get_active_run(run_id)
     store.tasks.bind({"thread_id": thread.thread_id, "task_id": run_id, "goal": "wait for cancellation"})
@@ -1004,11 +1015,15 @@ def test_slow_cancel_cleanup_is_recorded_next_slice_without_reexecuting(tmp_path
         clock[0] += 0.030
         assert _defer_cancel_confirmation(run, active=True)
 
-    service = SchedulerService(repo, conversation_store=store, cancellation_handler=collect_cleanup)
+    service = agent.scheduler_service
+    service.cancellation_handler = collect_cleanup
     monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
 
     def tick():
         service.prepare_tick_slice(now=950, deadline=clock[0] + 0.025, limit=16, notify=lambda: None)
+        future = service.round_supervision.future
+        if future is not None:
+            future.result(timeout=5)
 
     tick()
     assert seen == [run_id] and service.tick_slice_pending()

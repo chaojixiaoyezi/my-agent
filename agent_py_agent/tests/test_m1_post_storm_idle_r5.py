@@ -17,6 +17,9 @@ from agent_py_agent.agent.owner_scoped_pool import (
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.subagents.services.persistence import owner_capacity as capacity
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests.test_m1_sqlite_churn_session_list_publish import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
 from agent_py_agent.tests.test_scheduler_service import _create
 
 
@@ -143,6 +146,7 @@ def _finish(agent, managed=False):
     finish(supervisor, SimpleNamespace(wait=lambda: None), {pool: [item]}, [0, 0], None, 0, 60, 120, **kwargs)
 
 
+@pytest.mark.usefixtures("isolated_sqlite_cache")
 @pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic", "local/managed"])
 def test_retire_capacity_is_owner_local_and_reopens(tmp_path, owner):
     agent, own = _capacity_agent(tmp_path / owner)
@@ -159,6 +163,7 @@ def test_retire_capacity_is_owner_local_and_reopens(tmp_path, owner):
         sqlite_pool.invalidate(other.path)
 
 
+@pytest.mark.usefixtures("isolated_sqlite_cache")
 def test_active_lease_survives_until_return_and_foreign_workspace_is_skipped(tmp_path):
     agent, own = _capacity_agent(tmp_path / "owner")
     other, foreign = _capacity_agent(tmp_path / "other")

@@ -4,6 +4,7 @@ from __future__ import annotations
 import gc
 import os
 import threading
+import time
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -41,6 +42,14 @@ def test_concurrent_factory_creation_and_repeated_use_share_workers(tmp_path):
     for index in range(20):
         assert _shared() is pool
         assert pool.submit(tmp_path, "monitor", str(index), lambda: "done").result(timeout=10) == "done"
+        # Future 先唤醒 result() 的调用方，再运行归还占位的回调。每轮都核对归还再复用同一键。
+        deadline = time.monotonic() + 1
+        while True:
+            with pool._lock:
+                if not pool._pending:
+                    break
+            assert time.monotonic() < deadline, f"第 {index + 1} 轮结束后仍未归还监控占位"
+            time.sleep(0.001)
     assert len(pool._executor._threads) <= 2
     assert pool._capacity == 4 and not pool._pending
     assert all(not thread.daemon for thread in pool._executor._threads)

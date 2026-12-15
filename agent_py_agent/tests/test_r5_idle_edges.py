@@ -106,10 +106,11 @@ def test_deadline_cut_preserves_unvisited_owner_suffix(tmp_path, monkeypatch):
     monkeypatch.setattr(loops, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0]))
     peek = pool.peek
 
-    def slow(owner):
+    def slow(owner, *, planner):
+        assert planner is True
         seen.append(owner)
         clock[0] += 2.0
-        return peek(owner)
+        return peek(owner, planner=planner)
 
     monkeypatch.setattr(pool, "peek", slow)
     for _ in range(60):
