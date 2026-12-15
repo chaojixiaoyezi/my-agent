@@ -20,6 +20,8 @@ from pathlib import Path
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import read_bytes_beneath
+from ..common.startup_checkpoint import startup_checkpoint
+from ..common.startup_checkpoint import startup_clock as _startup_clock
 from ..concurrency.restart_gate import (
     close_tool_gate,
     executing_tool_count,
@@ -72,7 +74,6 @@ _phase_lock = threading.Lock()
 _phase: dict[str, object] = {"phase": "idle", "request_id": "", "since": 0.0}
 _STARTUP_PHASES = ("import", "config", "db_open", "index_warm", "mcp_spawn", "listener_ready",
                    "epoch_transfer", "request_continuation")
-_startup_clock = threading.local()
 
 
 class _RestartStartupTiming:
@@ -91,6 +92,7 @@ class _RestartStartupTiming:
 
     @contextmanager
     def measure(self, name):
+        startup_checkpoint()
         self._advance()
         previous, self.active = self.active, name
         try:

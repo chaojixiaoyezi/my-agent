@@ -178,6 +178,8 @@ def _interactive_command(argv: Sequence[str]) -> str:
         for arg in remaining[2:]
     ):
         return "gateway stop"
+    if remaining[:2] == ["gateway", "run"]:
+        return "gateway run"
     if remaining[:2] == ["gateway", "status"]:
         return "gateway status"
     return remaining[0] if remaining[0] in {"chat", "resume", "status"} else ""
@@ -229,7 +231,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # H3：在模型命令的沙箱里宿主状态只读，CLI 起不来时给结构化错误码（只看宿主设的标记和错误码，见 host_state_guard）。
     with host_state_read_only_guard():
-        if interactive_command in {"status", "gateway status", "gateway stop"}:
+        if interactive_command in {"status", "gateway status", "gateway stop", "gateway run"}:
             # 固有控制命令不构造其他管理命令和扩展，仍在宿主只读门内使用原注册参数。
             parser = _build_root_parser()
             subparsers = parser.add_subparsers(dest="command")
@@ -237,6 +239,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 from .subcommands_basic import add_status_subcommand
 
                 add_status_subcommand(subparsers)
+            elif interactive_command == "gateway run":
+                from .subcommands_gateway import add_gateway_run_route
+
+                add_gateway_run_route(subparsers)
             elif interactive_command == "gateway stop":
                 from .subcommands_gateway import add_gateway_stop_route
 

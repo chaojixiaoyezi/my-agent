@@ -134,8 +134,23 @@ def _add_gateway_run_subcommand(gateway_sub):
     gateway_run.add_argument("--workspace-root", default="", help=argparse.SUPPRESS)
     # 安全重启的接班进程由旧进程带上这个参数：先等旧进程退出再启动恢复，不对用户公开。
     gateway_run.add_argument("--after-pid", type=int, default=0, help=argparse.SUPPRESS)
-    gateway_run.set_defaults(func=deferred_cli_handler(".gateway_process", "cmd_gateway_run"))
+    gateway_run.set_defaults(func=cmd_gateway_run)
 
+
+def cmd_gateway_run(args):
+    """只注入延迟入口；实际宿主必须在本代 PID 可见后才导入。"""
+    from . import gateway_run_command as startup
+
+    return startup.run_gateway(args, startup, load_host=_load_gateway_host)
+
+
+def _load_gateway_host():
+    from . import gateway_process
+
+    return gateway_process
+
+
+def _add_gateway_observation_subcommands(gateway_sub):
     _add_gateway_status_subcommand(gateway_sub)
     timeline = gateway_sub.add_parser("timeline", help="只读查看一条请求从平台创建到回复送达的阶段耗时")
     timeline.add_argument("request_id", nargs="?", default="", help="Gateway 请求编号；省略时取最近结束的一条")
@@ -251,6 +266,10 @@ def add_gateway_stop_route(sub: argparse._SubParsersAction) -> None:
     _add_gateway_stop_subcommand(_gateway_subparsers(sub), ordinary_only=True)
 
 
+def add_gateway_run_route(sub: argparse._SubParsersAction) -> None:
+    _add_gateway_run_subcommand(_gateway_subparsers(sub))
+
+
 def add_gateway_status_route(sub: argparse._SubParsersAction) -> None:
     _add_gateway_status_subcommand(_gateway_subparsers(sub))
 
@@ -262,6 +281,7 @@ def add_gateway_subcommands(sub: argparse._SubParsersAction) -> None:
 
     _add_gateway_start_stop_subcommands(gateway_sub)
     _add_gateway_run_subcommand(gateway_sub)
+    _add_gateway_observation_subcommands(gateway_sub)
     _add_gateway_ask_result_subcommands(gateway_sub)
     _add_gateway_supervisor_subcommands(gateway_sub)
     _add_gateway_service_subcommands(gateway_sub)

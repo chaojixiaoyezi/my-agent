@@ -530,10 +530,19 @@ def hand_over_to_successor(context: GatewayRunContext, *, pid: int, command: lis
 
 # LLM: 接班进程在创建 Agent 之前调用；旧进程收尾有界（循环 join 与 HTTP 停止），等不到也继续启动，由常规恢复兜底。
 # 函数用途: 等旧 Gateway 进程真正退出，保证启动恢复把它留下的回合当作已死租约立刻重排。
-def wait_for_predecessor_exit(after_pid: int) -> bool:
+def wait_for_predecessor_exit(after_pid: int, *, checkpoint=None) -> bool:
     if after_pid <= 0 or after_pid == os.getpid():
         return True
-    return bool(wait_for_pid_exit(after_pid, PREDECESSOR_EXIT_WAIT_SECONDS))
+    if checkpoint is None:
+        return bool(wait_for_pid_exit(after_pid, PREDECESSOR_EXIT_WAIT_SECONDS))
+    deadline = time.monotonic() + PREDECESSOR_EXIT_WAIT_SECONDS
+    while True:
+        checkpoint()
+        remaining = deadline - time.monotonic()
+        if wait_for_pid_exit(after_pid, min(_RESTART_POLL_SECONDS, max(0.0, remaining))):
+            return True
+        if remaining <= 0:
+            return False
 
 
 def take_restart_marker(paths, *, consume: bool = True) -> dict[str, object] | None:

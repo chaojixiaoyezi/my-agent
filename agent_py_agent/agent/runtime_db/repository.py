@@ -78,6 +78,7 @@ from ..common.heartbeat import (
     start_time_matches,
 )
 from ..common.id_generator import new_id
+from ..common.startup_checkpoint import startup_checkpoint
 from ..common.strict_json import load_strict_json
 from ..contracts.effect_settlement import (
     SETTLEMENT_FAILED,
@@ -1572,6 +1573,7 @@ class RuntimeRepository(
                 """,
             ).fetchall()
             for row in rows:
+                startup_checkpoint(paced=True)
                 if _mark_dead_runner_attempt_unknown(conn, row, current):
                     recovered.append(str(row["agent_run_id"] or ""))
             conn.commit()
@@ -1584,6 +1586,7 @@ class RuntimeRepository(
             rows = self._stale_runtime_rows(conn, limit=0)
         result = []
         for row in rows:
+            startup_checkpoint(paced=True)
             meta = _json_object(row["metadata_json"])
             if row["attempt_status"] != "unknown" and (meta.get("operator_settled_at") or meta.get("settled_at")):
                 continue
