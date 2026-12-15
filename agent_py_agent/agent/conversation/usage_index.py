@@ -40,6 +40,7 @@ from .store_usage import (
     _UNKNOWN_PURPOSE_KEYS_LOCK,
     _display_purpose_key,
     _model_usage_identity_payload,
+    _model_usage_projection,
     _model_usage_scope,
     _purpose_rows,
     _sum_model_call_summaries,
@@ -553,4 +554,5 @@ class UsageIndex(ObservationIndex):
         purposes = calls.get("purpose_breakdown")
         return {"schema": "thread_model_usage_summary.v1", "thread_id": self.thread_id,
                 "event_count": row["count"] if row else 0, "provider": provider, "estimated": estimated,
+                **_model_usage_projection(calls),
                 **({"purpose_breakdown": purposes, "purpose_totals_known": bool(row["known"])} if purposes else {})}

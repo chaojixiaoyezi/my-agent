@@ -483,6 +483,8 @@ def record_model_call_telemetry(ledger: object, record: object) -> None:
                     completion_tokens=max(0, int(record.output_tokens)), cached_tokens=cached_tokens,
                     uncached_tokens=max(0, prompt_tokens - cached_tokens),
                     error_code=str(record.error_code or ""), stop_reason=str(record.stop_reason or ""))
+        if facts := record.usage_facts():
+            data["usage_facts"] = facts
         for key in ('request_prepare_ms', 'pre_call_housekeeping_ms', 'supervision_sweep_ms'):
             value = record.metadata.get(key)
             data[key] = round(max(0.0, _number(value)), 3) if type(value) in (int, float) else None

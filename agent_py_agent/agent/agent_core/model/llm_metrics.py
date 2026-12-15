@@ -252,7 +252,7 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'), sort_keys=True, allow_nan=False)
 
 
-def _metadata(raw):
+def _metadata(raw, *, usage_facts=None):
     """先移除正文再复用参数台账脱敏口；只接纳有界 JSON，不序列化任意对象。"""
     budget = [200]
 
@@ -280,6 +280,10 @@ def _metadata(raw):
     from ...settings.user_config_capability import masked_structure
 
     value = masked_structure('metadata', value)
+    # 保留位只来自已归一的数值事实，不接收调用方伪造值；超限先裁普通元数据。
+    value.pop('usage_facts', None)
+    if usage_facts:
+        value = {'usage_facts': usage_facts, **value}
     encoded = _json(value)
     while len(encoded.encode('utf-8')) > LLM_RECORDS_METADATA_MAX_BYTES and value:
         value.pop(next(reversed(value)))
@@ -327,7 +331,7 @@ def make_record_sink(agent):
             'output_tokens': max(0, record.output_tokens), 'cached_tokens': max(0, record.cached_input_tokens),
             'latency_ms': max(0, round((record.total_latency_seconds or 0) * 1000)),
             'error_code': mask_value('error_code', record.error_code)[:64],
-            'metadata_json': _metadata(metadata),
+            'metadata_json': _metadata(metadata, usage_facts=record.usage_facts()),
             'started_at': max(0, clock_offset + record.started_at),
             'finished_at': max(0, clock_offset + terminal_at), 'created_at': time.time(),
         }

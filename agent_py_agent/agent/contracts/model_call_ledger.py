@@ -251,6 +251,23 @@ class ModelCallRecord:
     def elapsed_to_token(self, observed_at: float) -> float:
         return max(0.0, observed_at - self.started_at - (self.backend_dispatch_wait_seconds or 0.0))
 
+    def usage_facts(self) -> dict[str, int | bool | None]:
+        """只投影首个完成终态。没报缓存不等于零，更不能用首字延迟猜命中。"""
+        if self.status != "finished":
+            return {}
+        reported = self.provider_usage_fields
+        fields = reported or ()
+        read = self.cached_input_tokens if "cache_read_input_tokens" in fields else None
+        write = self.cache_creation_input_tokens if "cache_write_input_tokens" in fields else None
+        return {
+            "input_tokens": self.accounted_input_tokens, "output_tokens": self.output_tokens,
+            "total_tokens": self.accounted_input_tokens + self.output_tokens,
+            "input_reported": "input_tokens" in fields if reported is not None else None,
+            "output_reported": "output_tokens" in fields if reported is not None else None,
+            "cache_read_input_tokens": read, "cache_write_input_tokens": write,
+            "cache_hit": read > 0 if read is not None else None,
+        }
+
     # LLM: 只投影已有结构化事实；None 与空列表分别表示历史来源未知和本次未报告任何已知 token 字段。
     # 函数用途: 生成可序列化的调用明细，保留按字段用量来源以便诊断部分报告。
     def to_dict(self) -> dict[str, Any]:
@@ -520,6 +537,22 @@ def _partitioned_usage(record: ModelCallRecord) -> dict[str, int]:
     return empty
 
 
+def _model_counters(usage: dict[str, int], calls: int, hits: int) -> dict[str, int]:
+    """与原账一样保留估算分量；缓存值为已知数之和，覆盖次数单列。"""
+    inputs = usage["provider_input_tokens"] + usage["estimated_input_tokens"]
+    outputs = usage["provider_output_tokens"] + usage["estimated_output_tokens"]
+    reads = usage["provider_cache_read_input_tokens_reported_call_count"]
+    return {
+        "call_count": calls, "input_tokens": inputs, "output_tokens": outputs, "total_tokens": inputs + outputs,
+        "estimated_input_tokens": usage["estimated_input_tokens"],
+        "estimated_output_tokens": usage["estimated_output_tokens"],
+        "cache_read_input_tokens": usage["provider_cache_read_input_tokens"],
+        "cache_write_input_tokens": usage["provider_cache_write_input_tokens"],
+        "cache_hit_count": hits, "cache_miss_count": reads - hits, "cache_unknown_count": calls - reads,
+        **{name: usage["provider_" + name] for name, _ in _PROVIDER_REPORTED_COUNT_READERS},
+    }
+
+
 # LLM: 用途来自宿主结构化 metadata；未声明 decision 的辅助调用仍归辅助，普通调用默认归主桶，
 #   工具能力探测按显式 purpose 标签独立成桶，与业务调用分开统计。
 # 函数用途: 为累计账选一个互斥用途分区，不读取提示词、后端名或响应正文猜测用途。
@@ -538,6 +571,33 @@ class _ModelCallAggregate(_ModelCallTotals):
     usage_scope_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     _single_purpose: str = ""
     _partitions: dict[str, _ModelCallTotals] | None = None
+    _single_model: str | None = None
+    _single_hits: int = 0
+    _model_groups: dict[str, dict[str, int]] | None = None
+
+    def _model_snapshot(self) -> dict[str, dict[str, int]]:
+        if self._model_groups is not None:
+            return {name: row.copy() for name, row in self._model_groups.items()}
+        if not self._single_model:
+            return {}
+        usage = {name: read(self) for name, read in _PARTITIONED_USAGE_READERS}
+        return {self._single_model: _model_counters(usage, self.status_counts["finished"], self._single_hits)}
+
+    def _finish_model(self, record: ModelCallRecord) -> None:
+        # 只计首个完成终态。单模型复用原总量；第二个模型结算前才分离，不保留调用明细。
+        # 空名字不可归属，仍触发分离，避免把未注明模型的调用算给另一个模型。
+        hit = int(record.cached_input_tokens > 0 and "cache_read_input_tokens" in (record.provider_usage_fields or ()))
+        if self._model_groups is None:
+            if self._single_model is None:
+                self._single_model = record.model or ""
+            if self._single_model == (record.model or ""):
+                self._single_hits += hit
+                return
+            self._model_groups = self._model_snapshot()
+        if record.model:
+            group = self._model_groups.setdefault(record.model, {})
+            for name, value in _model_counters(_partitioned_usage(record), 1, hit).items():
+                group[name] = group.get(name, 0) + value
 
     @property
     def purpose_totals(self) -> dict[str, _ModelCallTotals]:
@@ -565,23 +625,28 @@ class _ModelCallAggregate(_ModelCallTotals):
         return bucket
 
     def observe_new(self, record: ModelCallRecord) -> None:
+        if record.status == "finished":
+            self._finish_model(record)
         bucket = self._partition_for_write(record)
         _ModelCallTotals.observe_new(self, record)
         if bucket is not None:
             bucket.observe_new(record)
 
     def observe_update(self, previous: ModelCallRecord, current: ModelCallRecord) -> None:
+        if current.status == "finished" and previous.status != "finished":
+            self._finish_model(current)
         bucket = self._partition_for_write(current)
         _ModelCallTotals.observe_update(self, previous, current)
         if bucket is not None:
             bucket.observe_update(previous, current)
 
-    def to_summary(self) -> dict[str, object]:
+    def to_summary(self, *, include_model_usage: bool = False) -> dict[str, object]:
         # 每次投影都生成独立的嵌套快照，单用途桶和总计也不能共享可变输出。
         empty = _ModelCallTotals()
         buckets = self.purpose_totals
         return {
             **_ModelCallTotals.to_summary(self),
+            **({"usage_by_model": self._model_snapshot()} if include_model_usage else {}),
             "purpose_breakdown": {
                 "schema": "model_call_purpose_breakdown.v1",
                 **{name: _ModelCallTotals.to_summary(buckets.get(name, empty)) for name in _PURPOSE_BUCKETS},
@@ -591,11 +656,13 @@ class _ModelCallAggregate(_ModelCallTotals):
 
 # LLM: 只供无累计态的旧明细和空摘要使用；运行中的 request/run 必须优先读取原 ledger 的增量累计态。
 # 函数用途: 复用累计规则投影一组保留明细，避免兼容入口另维护用量来源和用途规则。
-def summarize_model_call_records(records: tuple[ModelCallRecord, ...] | list[ModelCallRecord]) -> dict[str, object]:
+def summarize_model_call_records(
+    records: tuple[ModelCallRecord, ...] | list[ModelCallRecord], *, include_model_usage: bool = False,
+) -> dict[str, object]:
     aggregate = _ModelCallAggregate()
     for record in records:
         aggregate.observe_new(record)
-    return aggregate.to_summary()
+    return aggregate.to_summary(include_model_usage=include_model_usage)
 
 
 # LLM: 句柄只能由 ledger.retain_call 建立；每个持有者独立释放，worker 句柄必须随真实退出释放，不能由超时 caller 代劳。
@@ -1084,13 +1151,16 @@ class ModelCallLedger:
         *,
         request_id: str = "",
         run_id: str = "",
+        include_model_usage: bool = False,
     ) -> dict[str, object] | None:
         scope_key = _selected_scope_key(request_id=request_id, run_id=run_id)
         if scope_key is None:
             return None
         with self._lock:
             aggregate = self._scope_aggregates.get(scope_key)
-            return {**aggregate.to_summary(), "usage_scope_id": aggregate.usage_scope_id} if aggregate is not None else None
+            if aggregate is None:
+                return None
+            return {**aggregate.to_summary(include_model_usage=include_model_usage), "usage_scope_id": aggregate.usage_scope_id}
 
     # LLM: 新 call_id 先进入累计态再裁剪明细；重复 call_id 只走 replacement delta，不能重复计数。
     # 函数用途: 新增或替换一条模型调用记录，并维持累计统计与明细索引一致。
