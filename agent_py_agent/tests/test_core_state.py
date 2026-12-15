@@ -22,6 +22,7 @@ from agent_py_agent.agent.user_space import owner_maintenance as maintenance
 from agent_py_agent.agent.user_space import owner_state as state
 from agent_py_agent.agent.user_space import storage_export
 from agent_py_agent.tests.test_owner_state_import import _marks
+from agent_py_agent.tests.test_storage_export_back import _toy_fence
 
 KINDS = ("local/main", "providers/feishu/users/toy", "providers/feishu/groups/room")
 EXT = {"空/字段": [None, True, {}, 0.25], "": "a.b"}
@@ -179,7 +180,7 @@ def test_real_writers_export_reimport(root, tmp_path, monkeypatch):
         rows.append(actual)
     epoch = _marks(root)["owner_state_epoch"]
     spec = storage_export.OwnerExport(root, epoch, tuple(grants))
-    assert storage_export.export_back((spec,), sealed=True) == 1
+    assert storage_export.export_back((spec,), sealed=True, fence=_toy_fence()) == 1
     legacy = tmp_path / "legacy" / "owners" / "local" / "main"
     for domain, doc in zip(core.DOMAINS, expected):
         data = _path(root, domain).read_bytes()
