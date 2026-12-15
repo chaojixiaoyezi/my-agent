@@ -15,10 +15,12 @@ import json
 import math
 import os
 import sqlite3
+import stat
 import threading
 import time
 import uuid
 import weakref
+from collections import Counter
 from collections.abc import Collection
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -28,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.derived_record_facts import (
+    derived_metadata_scopes,
     derived_record_terminal,
     derived_run_keys,
     derived_terminal_expired,
@@ -179,26 +182,31 @@ class _LocalStoreRecordHelpers:
 
     def _row_to_result(self, row: sqlite3.Row, *, score: float = 0.0) -> LocalSearchResult:
         metadata = json.loads(row["metadata_json"] or "{}")
+        content, path = self._read_content_and_path(row)
         return LocalSearchResult(
             id=row["id"],
             source_type=row["source_type"],
             source_id=row["source_id"],
             title=row["title"],
-            content=self._read_content(row),
+            content=content,
             metadata=metadata,
             visibility=row["visibility"],
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
             score=score,
-            content_path=row["content_path"],
+            content_path=path,
         )
 
     def _read_content(self, row: sqlite3.Row) -> str:
+        return self._read_content_and_path(row)[0]
+
+    def _read_content_and_path(self, row):
+        """在同一次读取中确定路径是否能交给读者；不改库中原路径或旧版缺件回退。"""
         try:
             with self._open_content(row["content_path"]) as handle:
-                return handle.read()
+                return handle.read(), row["content_path"]
         except FileNotFoundError:
-            return row["content_preview"]
+            return row["content_preview"], ""
 
     def _content_file(self, record_id: str) -> Path:
         ident = str(record_id)
@@ -1317,6 +1325,12 @@ def _derived_scan_page(conn, job, limit):
     ).fetchall()
 
 
+def _derived_plan_signature(plan):
+    """核对派生投影对应的来源及保护集；签名算法必须和旧维护游标一致。"""
+    return hashlib.sha256(json.dumps([sorted(plan.sources), sorted(plan.protected_records),
+        sorted(plan.protected_sources)], sort_keys=True).encode()).hexdigest()
+
+
 # LLM: 冻结上界保证有限pass；原mutation锁→短事务内先消费dirty再用余量推进，组图不完整/dirty未清不得删。
 # 函数用途: 在正常写入及重开期间有界扫描、核验删除和结算正文，不等待空闲窗口。
 def _prune_derived_step(store, plan, dry_run, limit):
@@ -1325,8 +1339,7 @@ def _prune_derived_step(store, plan, dry_run, limit):
     if dry_run:
         result["reason_code"] = "bounded_preview_requires_complete_projection"
         return result
-    signature = hashlib.sha256(json.dumps([sorted(plan.sources), sorted(plan.protected_records),
-        sorted(plan.protected_sources)], sort_keys=True).encode()).hexdigest()
+    signature = _derived_plan_signature(plan)
     files = {}
 
     # LLM: 旧投影、显式refs或更早cutoff使计划不兼容；普通records写入只走dirty，reset本身同样计费。
@@ -1414,3 +1427,170 @@ def _prune_derived_step(store, plan, dry_run, limit):
             _derived_step_save(conn, job, result)
         _derived_transaction(store, finish_files)
         return result
+
+
+# 只读核对旧短正文。样本不是删除许可；旧读者打开文件时没有参与写端的互斥。
+def complete_preview(row) -> bytes | None:
+    """预览须与写者保存的全文摘要相符；恰好达到上限时也不能只凭长度判断。"""
+    preview = row["content_preview"]
+    if not isinstance(preview, str) or len(preview) > PREVIEW_CHARS:
+        return None
+    raw = preview.encode("utf-8")
+    return raw if hashlib.sha256(raw).hexdigest() == row["content_hash"] else None
+
+
+def managed_body(store, row):
+    """只认该 ID 的规范桶或旧平铺相对路径，不把历史外部路径视为托管正文。"""
+    ident = row["id"]
+    try:
+        for path in (store._content_file(ident), store._legacy_content_file(ident)):
+            if row["content_path"] == store._stored_path(path):
+                return path
+    except ValueError:
+        pass
+    return None
+
+
+def _old_and_closed(row, metadata, plan, cutoff):
+    if metadata is None or _derived_referenced(row, metadata, plan):
+        return False
+    if row["source_type"] in plan.sources:
+        # work_pending 的前台结束不代表后台结束。
+        if metadata.get("status") == "work_pending" or not _derived_row_expired(row, metadata, cutoff):
+            return False
+    elif (row["source_type"] == "memory" and not metadata) or (
+        row["source_type"] == "conversation_message" and metadata.get("role") in {"user", "assistant"}
+        and metadata.get("thread_id") and metadata.get("message_id") and metadata.get("authoritative_transcript")
+        and not metadata.keys() - {"thread_id", "message_id", "role", "channel", "channel_message_id",
+                                   "created_at", "authoritative_transcript"}
+    ):
+        if any(not (0 < (derived_timestamp(row[key]) or 0) < cutoff) for key in ("created_at", "updated_at")):
+            return False
+    else:
+        return False
+    return not any(scope.get(key) in plan.protected_sources for scope in derived_metadata_scopes(metadata)
+                   for key in ("thread_id", "message_id", "session_id", "record_id"))
+
+
+def _unreferenced(conn, row, path, plan, cutoff, proof):
+    """小库限量建图，大库仅点查已完成、无新增脏项的原派生投影。"""
+    metadata = _derived_metadata(row)
+    if not _old_and_closed(row, metadata, plan, cutoff):
+        return False
+    keys = derived_run_keys(metadata, source_id=row["source_id"])
+    if not keys:
+        return False
+    if proof is not None:
+        paths, parents, blocked = proof
+        return paths[os.path.abspath(path).casefold()] == 1 and not any(
+            _derived_group_root(parents, key) in blocked for key in keys)
+    holders = conn.execute("SELECT record_id FROM maintenance_derived_paths WHERE path=? LIMIT 2",
+                           (str(path.resolve()),)).fetchall()
+    if len(holders) != 1 or holders[0][0] != row["id"]:
+        return False
+    for key in keys:
+        if row["source_type"] not in plan.sources and not conn.execute(
+            "SELECT 1 FROM maintenance_derived_groups WHERE key=?", (key,)
+        ).fetchone():
+            continue
+        if _derived_step_root(conn, key, create=False)[1]:
+            return False
+    return True
+
+
+def _regular(info):
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _version(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink, info.st_mode
+
+
+def _matching_bytes(store, conn, row, plan, proof, pins, budget):
+    path = managed_body(store, row)
+    if (path is None or row["id"] != store.make_record_id(row["source_type"], row["source_id"])
+            or row["content_path"] in plan.protected_sources
+            or not _unreferenced(conn, row, path, plan, plan.cutoff, proof)):
+        return None
+    raw = complete_preview(row)
+    # 原文件读取会折叠 CR。即使字节相同，也不能把这种正文计入等价样本。
+    if raw is None or b"\r" in raw or b"\0" in raw or pins.protects(path, []):
+        return None
+    if len(raw) + 1 > budget.max_bytes - budget.size:
+        raise BlockingIOError("short body sample budget exhausted")
+    parts = path.relative_to(pins.home).parts
+    with os.fdopen(open_readonly_file_beneath(pins.home, parts), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        sidecar = path.with_name(path.name + ".lock").lstat()
+        if (not _regular(info) or info.st_size != len(raw) or not 0 < info.st_mtime < plan.cutoff
+                or not _regular(sidecar) or sidecar.st_size):
+            return None
+        budget.charge(size=len(raw) + 1)
+        if handle.read(len(raw) + 1) == raw and _version(info) == _version(path.lstat()):
+            return len(raw)
+    return None
+
+
+def _projection_ready(conn, plan):
+    """只消费上次完整维护的索引，不因诊断建立、更新或补扫大库投影。"""
+    from .schema import _read_local_state
+
+    job = json.loads(_read_local_state(conn, "derived_scan_cursor") or "{}")
+    return (isinstance(job, dict) and job.get("revision") == _DERIVED_STEP_REVISION
+            and job.get("phase") == "complete" and job.get("signature") == _derived_plan_signature(plan)
+            and str(job.get("epoch")) == _read_local_state(conn, "derived_scan_epoch")
+            and not conn.execute("SELECT 1 FROM maintenance_derived_dirty LIMIT 1").fetchone())
+
+
+def sample_short_bodies(store, now, pins, protected, idle, budget, cursor):
+    """只核对一页，不申请任何正文锁。锁是否空闲、读取端是否排空不属于这个计数。"""
+    from .maintenance import _fts_job
+
+    if budget.exhausted() or not idle():
+        return {"state": "yielded", "cursor": cursor}
+    refs = frozenset(protected)
+    plan = _DerivedPrunePlan(now - 7 * 86400, DERIVED_PRUNABLE_SOURCE_TYPES, refs, refs, 0)
+    totals = {"checked": 0, "matched": 0, "matched_bytes": 0}
+    # 已打开的 Store 只借原被动只读连接，不经写端初始化或影子恢复。
+    with store._open_passive_connection() as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        job = _fts_job(conn)
+        if job is not None and job["phase"] != "complete":
+            return {"state": "rebuilding", "cursor": cursor}
+        upper = conn.execute("SELECT coalesce(max(rowid),0) FROM records").fetchone()[0]
+        start = cursor["after"] if cursor is not None else 0
+        if cursor is not None and (type(start) is not int or not 0 <= start <= upper or cursor["through"] != upper):
+            return {"state": "restart", "cursor": None}
+        proof = None
+        # 先确认小库上限；不对大库存量逐页扫全表。
+        if conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone():
+            if not _projection_ready(conn, plan):
+                return {"state": "projection_pending", "cursor": cursor}
+        else:
+            paths = Counter(os.path.abspath(store._resolve_content_path(row[0])).casefold()
+                            for row in conn.execute("SELECT content_path FROM records"))
+            parents, blocked = _derived_protected_groups(conn, plan)
+            proof = paths, parents, blocked
+        position = start
+        rows = conn.execute("SELECT rowid AS scan_id,* FROM records WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?",
+                            (start, upper, budget.max_entries))
+        for row in rows:
+            if budget.exhausted() or not idle():
+                break
+            try:
+                size = _matching_bytes(store, conn, row, plan, proof, pins, budget)
+            except FileNotFoundError:
+                size = None
+            except BlockingIOError:
+                break
+            budget.charge(entries=1)
+            position = row["scan_id"]
+            totals["checked"] += 1
+            if size is not None:
+                totals["matched"] += 1
+                totals["matched_bytes"] += size
+        if position == upper:
+            return {"state": "complete", "cursor": None, **totals}
+        return {"state": "more" if position > start else "yielded",
+                "cursor": {"after": position, "through": upper}, **totals}

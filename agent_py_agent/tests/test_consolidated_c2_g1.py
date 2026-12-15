@@ -1479,7 +1479,8 @@ def _grant(agent, names, *, explicit=(), skills=("capability:sample",), raw=None
     with bind_creation_tool_authority(_authority(names)):
         attrs = create_task_attributes(raw or {})
     task = SimpleNamespace(id="child", parent_id="parent", attributes=attrs)
-    request = SimpleNamespace(id="request", requested_tools=list(explicit), requested_skills=list(skills))
+    request = SimpleNamespace(id="request", requested_tools=list(explicit), requested_skills=list(skills),
+                              requested_commands=[])
     return ResolveCapabilityRequestsTool(agent)._mark_grant(_ResolveContext(task, "grant", {}, "授权"), request)
 
 
@@ -1516,7 +1517,8 @@ def test_legacy_child_without_creation_proof_gets_docs_but_no_implicit_tools():
         attrs = create_task_attributes({})
     attrs.pop("pack_linked_tools_allowed")
     task = SimpleNamespace(id="child", parent_id="parent", attributes=attrs)
-    request = SimpleNamespace(id="request", requested_tools=[], requested_skills=["capability:sample"])
+    request = SimpleNamespace(id="request", requested_tools=[], requested_skills=["capability:sample"],
+                              requested_commands=[])
     result = ResolveCapabilityRequestsTool(agent)._mark_grant(_ResolveContext(task, "grant", {}, "授权"), request)
     assert result["ok"] is True and result["skills"] == ["capability:sample"]
     assert result["tools"] == []

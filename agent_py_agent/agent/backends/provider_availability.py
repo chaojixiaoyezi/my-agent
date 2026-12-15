@@ -168,10 +168,11 @@ def record_failure_transition(key, kind, exc, now):
                 recheck = max(current.recheck_at, now + _quiet_delay(exc))
                 if not current.probing and (deadline, recheck) == (current.deadline, current.recheck_at):
                     return current, False
-                row = replace(current, probing=False, deadline=deadline, recheck_at=recheck,
-                              delay=max(current.delay, deadline - now))
+                delay = max(current.delay, deadline - now)
             else:
-                row = replace(row, since=current.since)
+                deadline, delay, recheck = row.deadline, row.delay, row.recheck_at
+            # 两条分支都进入同一额度窗口，保留首故障时间并使旧探测失效。
+            row = Outage(current.since, deadline, delay, kind, probing=False, recheck_at=recheck)
         elif len(_windows) >= _MAX_ROUTES:
             victim = next(k for k in _windows if k not in _inflight)
             del _windows[victim]

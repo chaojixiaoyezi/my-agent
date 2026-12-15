@@ -462,7 +462,7 @@ class _StatusRequestCounts(ReadView):
         return not self._closed and self._cursor is not None
 
     def _stale(self, entry, snapshot):
-        return not self._closed and (self._cursor is not None or super()._stale(entry, snapshot))
+        return not self._closed and (self._cursor is not None or ReadView._stale(self, entry, snapshot))
 
     def _incomplete(self, coverage):
         if self._last_complete is None:

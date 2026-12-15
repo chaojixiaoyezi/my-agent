@@ -558,7 +558,7 @@ def _rebindable_previous_attempt_ids(
 
 
 _LOG = logging.getLogger(__name__)
-_PARENT_SETTLE_STATUSES = {"BLOCKED", "PLANNING", "PENDING"}
+_PARENT_SETTLE_STATUSES = frozenset({"BLOCKED", "PLANNING", "PENDING"})
 # 每轮同一 owner 结清候选条数上限。
 _STALE_ELIGIBILITY_PAGE_LIMIT_COUNT = 16
 # 兼容旧投影的目录兜底最短间隔（秒），日常只看当前索引。

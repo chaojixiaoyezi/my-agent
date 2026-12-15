@@ -68,10 +68,6 @@
       "count": 1,
       "reason": "cold-path: replaces the request only after a typed pre-dispatch provider rejection, once per inline-discovered tool and only when capability refresh changes its parameters"
     },
-    "agent/agent_core/tool_model_generation.py::_request_budget_input_identity::json_dumps_default": {
-      "count": 1,
-      "reason": "baseline-d9caa95af pending M14"
-    },
     "agent/assets/descriptor.py::AccessTarget.__post_init__::super0": {
       "count": 1,
       "reason": "cooperative-mro: asset record subclasses can add normalization or decoding between this class and the shared record base."

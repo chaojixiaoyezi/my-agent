@@ -29,6 +29,7 @@ from itertools import islice
 from operator import attrgetter
 from pathlib import Path
 from time import thread_time as _thread_time
+from time import time_ns as _calendar_time_ns
 from typing import TYPE_CHECKING, TypeVar
 
 from ..agent.attempt.netns_egress import (
@@ -510,6 +511,8 @@ _HISTORY_REPAIR_SITE = _LoopSite("dispatcher", "gateway_history_repairs.tick", "
 _CANDIDATE_REPAIR_SITE = _LoopSite("dispatcher", "candidate_index_repair.tick", "history-repair")
 _RECONCILE_SITE = _LoopSite("dispatcher", "gateway_input_reconcile.iteration", "input-reconciler")
 _READY_INDEX_SITE = _LoopSite("ready-index", "gateway_ready_index.reconcile", "ready-index")
+# 平台目录描述符能力在模块装入时已确定，不按目录重新查共享集合。
+_SCANDIR_BY_FD = os.scandir in os.supports_fd
 # 锁 sidecar 清扫节拍：孤儿锁宽限 24 小时（gateway_parts.io._ORPHAN_LOCK_MIN_AGE_SECONDS），每小时扫一遍目录就够，不必跟着秒级 tick 跑。
 _LOCK_SIDECAR_CLEANUP_INTERVAL_SECONDS = 3600.0
 # 独立清扫线程每片的墙钟预算：到点即让出，清扫永远不在派发线程上跑，也不长时间独占磁盘元数据 I/O。
@@ -676,7 +679,7 @@ class _LockSidecarSweeper:
         if stamp == self._empty[directory]:
             return
         previous = self._empty.pop(directory)
-        if not stamp or stamp[:2] != previous[:2] or os.scandir not in os.supports_fd:
+        if not stamp or stamp[:2] != previous[:2] or not _SCANDIR_BY_FD:
             return
         try:
             descriptor = open_verified_nofollow_directory(directory)
@@ -3783,6 +3786,7 @@ class _GatewayStorageMigrationController:
         self._audit_cursor = None
         self._audit_base_due = True
         self._audit = OrderedDict()
+        self._period_cache = None
         self._calendar = self._period_key() if self._budget else None
         self._rollover = False
         self._backlog = OrderedDict()
@@ -4001,9 +4005,18 @@ class _GatewayStorageMigrationController:
         # 只用于缩短跨日、周、月的调度延迟；真正的追平与回收仍由各域切片判定。
         from ..agent.contracts.storage_lane_budget import cold_segment_bucket
 
-        now = datetime.now(timezone.utc)
+        # UTC 自然日内月键与周桶均不变。沿用独立的日历墙钟，不用维护车道的计时器。
+        # 每个控制器只保留最近一天；回拨及周期切换与跨日一样重新算，不能只比较大小。
+        seconds = _calendar_time_ns() // 1_000_000_000
+        day = seconds // 86_400
         period = self._budget["cold_segment_period"]
-        return now.year, now.month, cold_segment_bucket(period, now.timestamp()) if period else None
+        cached = self._period_cache
+        if cached is not None and day == cached[0] and period == cached[1]:
+            return cached[2]
+        now = datetime.fromtimestamp(seconds, timezone.utc)
+        key = (now.year, now.month, cold_segment_bucket(period, seconds) if period else None)
+        self._period_cache = (day, period, key)
+        return key
 
     def _next_steady_owner(self):
         """真实推进、未完成重试、入站提示和冷盘页公平交替；任何一路都不能饿死另一路。"""
@@ -7370,7 +7383,9 @@ def _record_quiet_curator(supervisor, agent, ticket, result):
     if isinstance(result, dict):
         status, reason, warnings = result.get("status"), result.get("reason"), result.get("warnings")
     else:
-        status, reason, warnings = (getattr(result, name, None) for name in ("status", "reason", "warnings"))
+        status = getattr(result, "status", None)
+        reason = getattr(result, "reason", None)
+        warnings = getattr(result, "warnings", None)
     try:
         if _skill_learning_pending(agent):
             return
