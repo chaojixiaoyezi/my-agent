@@ -236,18 +236,57 @@ def model_read_deadline(remaining=None):
     return min(active) if active else now + RuntimeGuardPolicy().provider_transient_auto_resume_total_budget_seconds
 
 
-def verify_model_read(operation, deadline):
+def _preflight_retry_code(exc):
+    """Only the pure read inside admission establishes not-sent, never an error code on its own."""
+    from ..io.projection_read_error import ProjectionReadUnavailableError
+    from ..io.sqlite_pool import SQLITE_CONNECTION_CAPACITY_REASONS
+    from .recovery_guard import (
+        RuntimeDatabaseDeferred,
+        classify_sqlite_operational_error,
+        is_transient_sqlite_busy_error,
+    )
+
+    if (getattr(exc, "retryable", True) is not True
+            or getattr(exc, "_busy_retry_exhausted", False) or getattr(exc, "_after_commit", False)
+            or classify_sqlite_operational_error(exc) == "integrity_review"):
+        return None
+    if isinstance(exc, ProjectionReadUnavailableError):
+        # 已开始的是只读查询，不是模型发送；数据代次变化或结果未知不能据此放行。
+        if (exc.error_code != "PROJECTION_READ_UNAVAILABLE" or exc.effect_scope != "projection_read"
+                or exc.effect_outcome not in {"not_started", "started"}):
+            return None
+        if exc.reason == "projection_read_deadline":
+            return "MODEL_PREFLIGHT_TIMEOUT"
+        if exc.reason == "sqlite_read_busy":
+            return "LOCAL_MODEL_STORE_BUSY"
+        # readonly_sqlite 会把进入只读连接前的容量拒绝包装成投影错误。两层都要证明
+        # 同一次准入从未开始；不沿任意异常链寻找可重试的原因。
+        cause = exc.__cause__
+        if (exc.operation == "open" and exc.effect_outcome == "not_started"
+                and exc.reason in SQLITE_CONNECTION_CAPACITY_REASONS
+                and type(cause) is RuntimeDatabaseDeferred and cause.reason == exc.reason
+                and cause.error_code == "RUNTIME_DB_RECOVERY_DEFERRED"
+                and cause.effect_scope == "database_connection_admission" and cause.effect_outcome == "not_started"
+                and cause.retryable is True and not getattr(cause, "_after_commit", False)
+                and cause.__cause__ is None and classify_sqlite_operational_error(cause) == "bounded_backoff"
+                and is_transient_sqlite_busy_error(cause)):
+            return "LOCAL_MODEL_STORE_BUSY"
+        return None
+    if isinstance(exc, RuntimeDatabaseDeferred):
+        if exc.error_code != "RUNTIME_DB_RECOVERY_DEFERRED":
+            return None
+    elif getattr(exc, "error_code", None) or getattr(exc, "effect_outcome", "not_started") != "not_started":
+        return None
+    return "LOCAL_MODEL_STORE_BUSY" if is_transient_sqlite_busy_error(exc) else None
+
+
+def verify_model_read(operation, deadline, *, on_wait=None):
     """只重试尚未发出请求的准入读取。所有连接已归还后才退避，不重启原期限。"""
     from ..common.cancellation import current_cancellation_token, raise_if_cancelled
     from ..concurrency.interrupt import wait_interruptibly
     from ..concurrency.retry import jittered_backoff
     from ..io.projection_read_error import ProjectionReadUnavailableError
-    from .recovery_guard import (
-        RuntimeDatabaseDeferred,
-        classify_sqlite_operational_error,
-        is_transient_sqlite_busy_error,
-        model_read_budget,
-    )
+    from .recovery_guard import RuntimeDatabaseDeferred, model_read_budget
 
     def check_stop():
         if is_interrupted():
@@ -261,6 +300,7 @@ def verify_model_read(operation, deadline):
             raise error
 
     attempt = 0
+    notice_after = time.monotonic() + 2.0
     while True:
         check_stop()
         check_budget()
@@ -269,30 +309,31 @@ def verify_model_read(operation, deadline):
                 result = operation()
         except (sqlite3.OperationalError, ProjectionReadUnavailableError) as exc:
             check_stop()
-            if isinstance(exc, ProjectionReadUnavailableError):
-                # 这里重做的是发送前的纯读，允许已开始的查询用完本片后重新借读。
-                if (not exc.retryable or exc.reason not in {"sqlite_read_busy", "projection_read_deadline"}
-                        or getattr(exc, "_busy_retry_exhausted", False)
-                        or classify_sqlite_operational_error(exc) == "integrity_review"):
-                    raise
-            elif not is_transient_sqlite_busy_error(exc):
+            code = _preflight_retry_code(exc)
+            if not code:
                 raise
-            remaining = deadline - time.monotonic()
-            if remaining > 0:
+            now = time.monotonic()
+            if now < deadline:
                 attempt = min(10, attempt + 1)
-                delay = jittered_backoff(attempt, base_delay=0.025, max_delay=1.0)
-                delay = min(remaining, delay, 1.0)
+                delay = min(deadline - now, jittered_backoff(attempt, base_delay=0.025, max_delay=1.0), 1.0)
                 if current_cancellation_token() is None:
                     wait_interruptibly(delay)
                 else:
                     wait_interruptibly(delay, wake_on_cancel=True)
                 check_stop()
-                if time.monotonic() < deadline:
+                now = time.monotonic()
+                if now < deadline:
+                    # 已归还短租并实际等完一次退避；核验前仍复查停止与原期限。
+                    if on_wait is not None and now >= notice_after:
+                        on_wait(code)
+                        on_wait = None
                     continue
-            if isinstance(exc, ProjectionReadUnavailableError) and exc.reason == "projection_read_deadline":
+            # 总期限已用完，不再由外层重试采样或重放整个回合。
+            if code == "MODEL_PREFLIGHT_TIMEOUT":
                 check_budget()
             exc._busy_retry_exhausted = True
-            exc.error_code = "LOCAL_MODEL_STORE_BUSY"
+            exc.error_code = code
+            exc.retryable = False
             raise
         check_stop()
         check_budget()
@@ -308,7 +349,7 @@ def _model_attempt_name(repo, attempt_id):
 
 
 @contextmanager
-def model_transport_scope(agent, attempt_id, *, runner_admission=None, remaining=None):
+def model_transport_scope(agent, attempt_id, *, runner_admission=None, remaining=None, on_wait=None):
     """物理调用先登记、后查围栏，直至最后一次传输/退避结束。无执行轮的独立调用保持原中断链。"""
     repo = getattr(getattr(agent, "subagents", None), "runtime_db", None) if attempt_id else None
     name = _model_attempt_name(repo, attempt_id) if isinstance(repo, RuntimeOperationsMixin) else None
@@ -334,7 +375,7 @@ def model_transport_scope(agent, attempt_id, *, runner_admission=None, remaining
                 if name is not None and _model_attempt_name(repo, attempt_id) != name:
                     raise RuntimeDatabaseDeferred("connection_generation_conflict")
                 return
-            if verify_model_read(read_stop, deadline):
+            if verify_model_read(read_stop, deadline, on_wait=on_wait):
                 remember_stopped_name(name)
                 raise InterruptedError("原执行轮已被停止，模型请求未发送。")
 

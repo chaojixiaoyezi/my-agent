@@ -86,7 +86,7 @@ def test_rejection_projection_exposes_only_typed_http_status(status):
     assert "private" not in json.dumps(projection)
     if type(status) is int and 100 <= status <= 599:
         assert projection["http_status"] == status
-        assert f"HTTP {status}" in projection["user_error"]
+        assert "拒绝" in projection["user_error"] and "HTTP" not in projection["user_error"]
     else:
         assert "http_status" not in projection
         assert "503" not in projection["user_error"]
@@ -530,7 +530,8 @@ def test_invalid_client_workspace_fails_before_model_and_transcript(
 
     assert response["ok"] is False
     assert response["error_code"] == "GATEWAY_WORKSPACE_INVALID"
-    assert response["user_error"] == "workspace.cwd 目录不存在或不可访问"
+    assert "工作目录不可用" in response["user_error"] and "workspace.cwd" not in response["user_error"]
+    assert "workspace.cwd 目录不存在或不可访问" in response["error"]
     assert agent.conversation_store.threads.list() == []
 
 
@@ -593,7 +594,7 @@ def test_failed_request_preserves_structured_tool_progress_in_terminal_response(
     assert response["tool_rounds"] == 3
     assert response["http_status"] == 400
     assert response["error_origin"] == "model_provider"
-    assert "HTTP 400" in response["user_error"]
+    assert "拒绝" in response["user_error"] and "HTTP" not in response["user_error"]
     assert "private" not in response["user_error"]
 
 
@@ -1376,12 +1377,14 @@ def test_provider_rejection_redacts_credentials_across_response_terminal_and_aud
 
     response = _handle_gateway_request(agent, request_path)
 
-    # 1) 回执：诊断、展示提示、内部 error 全部只剩占位；展示带原因码与请求编号。
+    # 1) 回执：诊断、展示提示、内部 error 全部只剩占位；原因码和请求编号仅留在结构化诊断。
     assert response["ok"] is False and response["status"] == "failed"
     assert secret not in json.dumps(response, ensure_ascii=False)
     assert "[REDACTED]" in response["rejection_diagnostic"]["body_excerpt"]
-    assert "原因码：forbidden_unknown" in response["user_error"]
-    assert "请求编号：x-request-id=req-redact-1" in response["user_error"]
+    assert response["rejection_diagnostic"]["cause_code"] == "forbidden_unknown"
+    assert "forbidden_unknown" not in response["user_error"] and "拒绝" in response["user_error"]
+    assert response["rejection_diagnostic"]["headers"]["x-request-id"] == "req-redact-1"
+    assert "req-redact-1" not in response["user_error"]
 
     _finish_claimed_gateway_request(
         paths, request_path, request_id, response, conversation_store=agent.conversation_store,
@@ -1454,8 +1457,10 @@ def test_rejection_credentials_never_reach_response_files_or_audit(tmp_path, mon
     rendered = json.dumps(response, ensure_ascii=False)
     for secret in secrets:
         assert secret not in rendered, secret
-    assert "原因码：forbidden_unknown" in response["user_error"]
-    assert "x-request-id=" in response["user_error"]
+    assert response["rejection_diagnostic"]["cause_code"] == "forbidden_unknown"
+    assert "forbidden_unknown" not in response["user_error"] and "拒绝" in response["user_error"]
+    assert "x-request-id" in response["rejection_diagnostic"]["headers"]
+    assert "x-request-id=" not in response["user_error"]
 
     _finish_claimed_gateway_request(
         paths, request_path, request_id, response, conversation_store=agent.conversation_store,

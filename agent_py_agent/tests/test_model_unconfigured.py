@@ -42,7 +42,9 @@ def test_missing_model_configuration_never_probes_or_generates(backend):
 def test_missing_model_has_actionable_error_on_all_surfaces():
     error = ModelNotConfiguredError()
     assert "/model" in provider_configuration_report(error)
-    assert "/model" in gateway_client_error_message(error.error_code)
+    notice = gateway_client_error_message(error.error_code)
+    assert "尚未配置模型" in notice and "选择模型" not in notice and "/model" not in notice
+    assert "请勿在聊天里发送密钥" in notice
     report = runtime_error_report(error)
     assert report["recoverable"] is False
     assert "/model" in str(report)

@@ -277,7 +277,8 @@ def test_gateway_restart_not_hosted_never_tells_user_to_run_cli(tmp_path, monkey
         assert "my-agent " not in text
         assert "在终端执行" not in text
     assert "/restart" in hint and "restart_gateway" in hint
-    assert client_msg == hint
+    assert client_msg != hint and client_msg == "当前不能自动重启服务，这次没有重启。"
+    assert "/restart" not in client_msg and "restart_gateway" not in client_msg
 
 
 @pytest.mark.parametrize("surface", ["tui_admin", "feishu_user"])
@@ -345,7 +346,8 @@ def test_model_guidance_sites_point_to_in_chat_decisions_on_tui_and_feishu(tmp_p
         for forbidden in ("my-agent ", "终端", "TUI"):
             assert forbidden not in text, (forbidden, text)
     assert "embedding" in vector_empty and "/model vector" in vector_empty
-    assert "/model" in not_configured and "私人表单" in not_configured
+    assert "尚未配置模型" in not_configured and "请勿在聊天里发送密钥" in not_configured
+    assert "/model" not in not_configured and "选择模型" not in not_configured
     assert "/settings set memory_curator_model_profile" in curator_off and "普通用户请联系管理员" in curator_off
     assert "私聊新增模型" in shared_conn_err and "在对话中让助手单独更新该模型" in shared_conn_err
 
@@ -452,8 +454,9 @@ def test_database_recovery_guidance_covers_tui_and_feishu():
     for forbidden in ("runtime_db_salvage.py", "--source", "--target"):
         assert forbidden not in expected_tui
     assert "等待宿主恢复" in expected_tui and "勿重放" in expected_tui
-    assert gateway_client_error_message("RUNTIME_DB_RECOVERY_REQUIRED") == expected_tui
-    assert _format_gateway_client_failure({"error_code": "RUNTIME_DB_RECOVERY_REQUIRED"}) == expected_tui
+    client_msg = gateway_client_error_message("RUNTIME_DB_RECOVERY_REQUIRED")
+    assert client_msg != expected_tui and client_msg == "服务没能自动恢复，任务已暂停，请不要重复提交。"
+    assert _format_gateway_client_failure({"error_code": "RUNTIME_DB_RECOVERY_REQUIRED"}) == client_msg
 
     im_minimal = _format_gateway_im_error({"error_code": "RUNTIME_DB_RECOVERY_REQUIRED"})
     im_full = _format_gateway_im_error({
@@ -469,7 +472,8 @@ def test_database_recovery_guidance_covers_tui_and_feishu():
     for text in (im_minimal, im_full, im_progress):
         for forbidden in ("runtime_db_salvage.py", "scripts/", "runtime.db", "--source", "--target", ".py"):
             assert forbidden not in text, (forbidden, text)
-        assert "恢复" in text and "已通知管理员" in text and "稍后重试" in text, text
+        assert text == client_msg
+        assert "已通知管理员" not in text and "稍后重试" not in text, text
 
 
 @pytest.mark.parametrize("caller", ["feishu_user", "unbound_feishu_on_main", "tui_admin", "feishu_admin"])

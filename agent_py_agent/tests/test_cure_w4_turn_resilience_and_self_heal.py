@@ -131,12 +131,13 @@ def test_model_profile_and_runtime_db_error_taxonomy():
     assert db_err.error_code == "RUNTIME_DB_RECOVERY_DEFERRED"
     assert fallback_error_code(db_err) == "RUNTIME_DB_RECOVERY_DEFERRED"
     msg_db = gateway_client_error_message(db_err.error_code)
-    assert "运行时数据库正在执行短暂恢复维护" in msg_db
+    assert msg_db == "服务暂时无法确认任务状态，已暂停处理，请不要重复提交。"
 
     prof_err = ModelProfileError("Profile removed")
     assert fallback_error_code(prof_err) == "MODEL_PROFILE_UNAVAILABLE"
     msg_prof = gateway_client_error_message(fallback_error_code(prof_err))
-    assert "当前会话绑定的模型档案不可用或已被移除" in msg_prof
+    assert msg_prof == "这个会话原来的模型已不可用；想换模型就直接说想用哪个。"
+    assert "/model" not in msg_prof
 
 
 def test_response_decision_resets_repairs_after_clean_round(tmp_path):

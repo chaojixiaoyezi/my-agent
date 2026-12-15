@@ -39,6 +39,7 @@ from ..gateway_parts.local_client_token import LocalClientCredentialError
 from ..gateway_parts.request_errors import (
     gateway_client_error_message,
     gateway_im_error_message,
+    gateway_plain_notice,
 )
 from ..gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from ..gateway_parts.response_renderer import OPERATION_VERIFICATION_FAILED
@@ -1424,15 +1425,19 @@ def _format_gateway_im_error(
     raw_user_error = str(body.get("user_error") or "").strip()
     raw_error = str(body.get("error") or "").strip()
     fallback_generic = gateway_client_error_message(None)
-    normalized_code = error_code.upper()
-    mapped = gateway_im_error_message(error_code or "UNKNOWN_ERROR")
 
     primary = ""
-    if normalized_code == "RUNTIME_DB_RECOVERY_REQUIRED":
-        primary = mapped
-    elif raw_user_error and raw_user_error.lower() != "unknown":
+    if raw_user_error and raw_user_error.lower() != "unknown":
         primary = str(redact_sensitive_value(raw_user_error) or "").strip()
-    elif raw_error and raw_error.lower() != "unknown" and (not error_code or mapped == fallback_generic):
+    external = pending is not None and (
+        pending.channel not in {"chat", "local", "cli"} and getattr(pending, "host_path_display", "") != "full"
+    )
+    request_ref = provider_message_reference(request_id) if external and request_id.isprintable() else ""
+    notice = gateway_plain_notice(body, primary, request_ref=request_ref if external else None)
+    if notice is not None:
+        return notice
+    mapped = gateway_im_error_message(error_code or "UNKNOWN_ERROR")
+    if not primary and raw_error and raw_error.lower() != "unknown" and (not error_code or mapped == fallback_generic):
         primary = str(redact_sensitive_value(raw_error) or "").strip()
     if not primary or primary.lower() == "unknown":
         primary = mapped
@@ -1440,42 +1445,33 @@ def _format_gateway_im_error(
     if type(http_status) is int and 100 <= http_status <= 599 and f"HTTP {http_status}" not in primary:
         primary = f"HTTP {http_status}：{primary}"
 
-    if normalized_code != "RUNTIME_DB_RECOVERY_REQUIRED":
-        next_action = str(redact_sensitive_value(str(body.get("next_action") or "").strip()) or "").strip()
-        copy_commands = body.get("copy_commands")
-        first_cmd = ""
-        if isinstance(copy_commands, list):
-            for item in copy_commands:
-                if isinstance(item, str) and item.strip():
-                    first_cmd = str(redact_sensitive_value(item.strip()) or "").strip()
-                    break
-        if not first_cmd:
-            raw_cmd = str(body.get("copy_command") or "").strip()
-            if raw_cmd:
-                first_cmd = str(redact_sensitive_value(raw_cmd) or "").strip()
-        if next_action and next_action not in primary:
-            primary = f"{primary} 建议下一步：{next_action}"
-        elif first_cmd and first_cmd not in primary:
-            primary = f"{primary} 可执行：{first_cmd}"
+    next_action = str(redact_sensitive_value(str(body.get("next_action") or "").strip()) or "").strip()
+    copy_commands = body.get("copy_commands")
+    first_cmd = ""
+    if isinstance(copy_commands, list):
+        for item in copy_commands:
+            if isinstance(item, str) and item.strip():
+                first_cmd = str(redact_sensitive_value(item.strip()) or "").strip()
+                break
+    if not first_cmd:
+        raw_cmd = str(body.get("copy_command") or "").strip()
+        if raw_cmd:
+            first_cmd = str(redact_sensitive_value(raw_cmd) or "").strip()
+    if next_action and next_action not in primary:
+        primary = f"{primary} 建议下一步：{next_action}"
+    elif first_cmd and first_cmd not in primary:
+        primary = f"{primary} 可执行：{first_cmd}"
 
     diag_parts: list[str] = []
     safe_code = error_code or "UNKNOWN_ERROR"
     if safe_code not in primary:
         diag_parts.append(f"错误码 {safe_code[:120]}")
     if request_id and request_id.isprintable():
-        local_visible = pending is not None and (
-            pending.channel in {"chat", "local", "cli"}
-            or getattr(pending, "host_path_display", "") == "full"
-        )
-        if pending is None or local_visible:
+        if not external:
             if request_id not in primary:
                 diag_parts.append(f"请求 {request_id[:120]}")
-        else:
-            # 外部 IM 出站会按 DeliveryContext 把原始 request_id 替换成"当前请求"，
-            # 故此处使用与日志同源的匿名 request_ref，避免对账信息退化。
-            req_ref = provider_message_reference(request_id)
-            if req_ref and req_ref not in primary:
-                diag_parts.append(f"请求参考 {req_ref}")
+        elif request_ref and request_ref not in primary:
+            diag_parts.append(f"请求参考 {request_ref}")
     if diag_parts:
         primary = f"{primary}（{' · '.join(diag_parts)}）"
     return primary

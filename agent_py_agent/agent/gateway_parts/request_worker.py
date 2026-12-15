@@ -2161,12 +2161,6 @@ def admin_private_host_paths(config, home_root, payload: dict, *, binding_snapsh
             and admin_private_full_access_from_config(config, home_root, payload, binding_snapshot=binding_snapshot))
 
 
-_ADMIN_BINDING_HINT = (
-    "如果你是这台电脑的 my-agent 管理员：在与机器人的一对一私聊里发送 /admin <管理员密码>，"
-    "验证后本私聊会使用管理员的模型和设置；发完请撤回那条含密码的消息。"
-)
-
-
 # LLM: 判据全是结构化事实：IM 私聊身份、配置开关 admin_channel_identity_enabled、全局数据根里的管理员密码文件、绑定表；不看正文。
 #   调用方可能是按用户隔离的 agent（owner 池把它的 owner 字段改成了该用户），所以这里不做“基础 owner 是 local/main”的判断：
 #   密码只能由 local/main 的 CLI 设置，未设密码就不提示。/admin 本就在公开命令帮助里；已绑定、群聊、未设密码或开关关闭都返回空串。
@@ -2181,7 +2175,7 @@ def admin_binding_hint_for_request(agent, request_payload: dict) -> str:
 
     if admin_channel_identity.find_admin_channel_identity(home_root, *identity) is not None:
         return ""
-    return _ADMIN_BINDING_HINT if admin_password.admin_password_status(home_root).get("configured") else ""
+    return request_errors.ADMIN_BINDING_HINT if admin_password.admin_password_status(home_root).get("configured") else ""
 
 
 def _config_without_runtime_paths(agent):
