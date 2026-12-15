@@ -1,6 +1,7 @@
 """按主键和当前义务partial索引证明终态，不枚举同实体全部历史运行。"""
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass
 
@@ -17,6 +18,7 @@ from .operations import (
 
 _RUN_OPEN = ' AND '.join("status IS NOT '" + value + "'" for value in sorted(AGENT_RUN_TERMINAL_STATUSES))
 _WAKE_OPEN = "status IS NOT 'consumed' AND status IS NOT 'cancelled' AND status IS NOT 'done'"
+NEVER_STARTED = "never_started_parent_ended"
 
 # 声明由RuntimeSchemaMixin统一安装并进入原schema指纹；读侧INDEXED BY缺失时只能未知保留。
 CURRENT_OBLIGATION_INDEX_SQL = (
@@ -125,6 +127,8 @@ class ChildBinding:
     parent_id: str
     root_id: str
     require_closed_parent: bool
+    # 只有容量维护在原创建者已退出、规范记录仍是首版时提交；普通静止回收不接受 pending。
+    planning_metadata: str = ""
 
     def wake_ids(self):
         ids = self.task_id, self.task_run_id, self.agent_run_id, self.run_id, self.parent_id, self.root_id
@@ -160,6 +164,77 @@ def _quiet_run(conn, run):
     ).fetchone()
 
 
+def _unlaunched_child(conn, run, binding, parent):
+    """同写事务核对完整首代；pending 已被预留、曾有工具或任何其它执行痕迹，都不能算未派发。"""
+    key, attempt = binding.agent_run_id, binding.attempt_id
+    rows = conn.execute("SELECT * FROM agent_attempts WHERE agent_run_id=? LIMIT 2", (key,)).fetchall()
+    if len(rows) != 1 or not attempt or rows[0]["metadata_json"] != binding.planning_metadata:
+        return False
+    row = rows[0]
+    meta = json.loads(binding.planning_metadata)
+    origin = meta["planning_origin"]
+    if (not parent or parent["current_attempt_id"] != origin["parent_attempt_id"]
+            or not parent["current_attempt_id"] or run["workspace_epoch"] != 1
+            or run["current_attempt_generation"] != 1 or row["attempt_generation"] != 1
+            or row["attempt_id"] != attempt or row["started_at"] != run["created_at"]
+            or not math.isfinite(row["started_at"]) or row["started_at"] <= 0):
+        return False
+    ownership = conn.execute(
+        "SELECT t.conversation_task_id,t.thread_id,tr.metadata_json FROM tasks t "
+        "JOIN task_runs tr ON tr.task_id=t.task_id WHERE t.task_id=? AND tr.task_run_id=?",
+        (binding.task_id, binding.task_run_id),
+    ).fetchone()
+    if (parent["role"] != "main" or not ownership or not origin["task"] or not origin["thread"]
+            or tuple(ownership) != (origin["task"], origin["thread"], "{}")):
+        return False
+    parent_attempt = conn.execute(
+        "SELECT status FROM agent_attempts WHERE attempt_id=? AND agent_run_id=?",
+        (parent["current_attempt_id"], parent["agent_run_id"]),
+    ).fetchone()
+    if not parent_attempt or parent_attempt["status"] != parent["status"]:
+        return False
+    expected = {"lifecycle": "pending", "takeover_generation": 1, "planning_origin": origin}
+    if run["status"] == "cancelled":
+        # 上次事务已完成、规范元数据未写完：只补同一条耐久回执，不接管其它取消。
+        expected["planning_outcome"] = NEVER_STARTED
+        if row["status"] != "cancelled" or row["ended_at"] <= 0 or row["ended_at"] != run["updated_at"]:
+            return False
+    elif (run["status"] != "created" or row["status"] != ATTEMPT_STATUS_PENDING or row["ended_at"] != 0
+          or run["updated_at"] != run["created_at"]):
+        return False
+    if meta != expected or type(meta["takeover_generation"]) is not int:
+        return False
+    events = conn.execute(
+        "SELECT event_type,attempt_id,task_run_id,payload_json,created_at FROM runtime_events "
+        "WHERE agent_run_id=? ORDER BY seq LIMIT 4", (key,),
+    ).fetchall()
+    if ([e["event_type"] for e in events] != ["task.created", "agent_run.created"] +
+            (["agent_run.completed"] if run["status"] == "cancelled" else [])
+            or any(e["attempt_id"] != attempt or e["task_run_id"] != binding.task_run_id for e in events)
+            or any(e["payload_json"] != "{}" or e["created_at"] != run["created_at"] for e in events[:2])):
+        return False
+    if len(events) == 3 and (events[2]["created_at"] != run["updated_at"]
+                             or json.loads(events[2]["payload_json"]).get("runtime_reason") != NEVER_STARTED):
+        return False
+    delegation = conn.execute(
+        "SELECT parent_agent_run_id, child_agent_run_id, child_attempt_id FROM delegations WHERE delegation_id=?",
+        (run["delegation_id"],),
+    ).fetchone()
+    if not delegation or tuple(delegation) != (parent["agent_run_id"], key, attempt):
+        return False
+    return not conn.execute(
+        "SELECT 1 WHERE EXISTS(SELECT 1 FROM resource_locks WHERE canonical_scope=? OR attempt_id=?) "
+        "OR EXISTS(SELECT 1 FROM resource_mutations WHERE attempt_id=?) "
+        "OR EXISTS(SELECT 1 FROM workspace_bindings WHERE agent_run_id=?) "
+        "OR EXISTS(SELECT 1 FROM thread_stop_fences WHERE attempt_id=?) "
+        "OR EXISTS(SELECT 1 FROM tool_operations WHERE agent_run_id=? OR attempt_id=?) "
+        "OR EXISTS(SELECT 1 FROM attempt_tool_generations WHERE attempt_id=?) "
+        "OR EXISTS(SELECT 1 FROM runtime_events WHERE attempt_id=? AND agent_run_id<>?) "
+        "OR EXISTS(SELECT 1 FROM agent_runs WHERE parent_agent_run_id=?)",
+        (exec_lock_scope(key), attempt, attempt, key, attempt, key, attempt, attempt, attempt, key, key),
+    ).fetchone()
+
+
 def quiet_child_status(conn, binding: ChildBinding):
     """在同一快照复核 owner、同树直接父级、执行代次、锁和未消费唤醒。None 不允许写入。"""
     rows = conn.execute(
@@ -173,9 +248,9 @@ def quiet_child_status(conn, binding: ChildBinding):
     if ((run["owner_id"], run["task_id"], run["task_run_id"], run["agent_run_id"], run["current_attempt_id"])
             != (binding.owner_id, binding.task_id, binding.task_run_id, binding.agent_run_id, binding.attempt_id)
             or run["status"] not in RUN_STATUS_LEGACY_CREATED | AGENT_RUN_TERMINAL_STATUSES
-            or not _quiet_run(conn, run)):
+            or (not binding.planning_metadata and not _quiet_run(conn, run))):
         return None
-    if binding.require_closed_parent or run["status"] in RUN_STATUS_LEGACY_CREATED:
+    if binding.planning_metadata or binding.require_closed_parent or run["status"] in RUN_STATUS_LEGACY_CREATED:
         parent = conn.execute("SELECT * FROM agent_runs WHERE agent_run_id=? AND task_run_id=?",
                               (run["parent_agent_run_id"], binding.task_run_id)).fetchone()
         if (not binding.parent_id or not parent or parent["run_id"] != binding.parent_id
@@ -185,6 +260,15 @@ def quiet_child_status(conn, binding: ChildBinding):
                             (binding.root_id,)).fetchall()
         if len(root) != 1 or root[0]["task_run_id"] != binding.task_run_id or root[0]["parent_agent_run_id"]:
             return None
+        if binding.planning_metadata and not _unlaunched_child(conn, run, binding, parent):
+            return None
+        if not binding.planning_metadata and run["status"] == "cancelled":
+            # 未派发结清的写盘中断由原证据链续写，不能被普通 quiet 回收改成另一个原因。
+            row = conn.execute("SELECT metadata_json FROM agent_attempts WHERE attempt_id=?",
+                               (binding.attempt_id,)).fetchone()
+            if row and "planning_outcome" in str(row[0]):
+                if json.loads(row[0]).get("planning_outcome") == NEVER_STARTED:
+                    return None
     children = conn.execute("SELECT status FROM agent_runs WHERE parent_agent_run_id=? LIMIT 65",
                             (binding.agent_run_id,)).fetchall()
     if len(children) > 64 or any(row["status"] not in AGENT_RUN_TERMINAL_STATUSES for row in children):

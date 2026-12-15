@@ -91,7 +91,13 @@ from ..owner_activity_index import note_orphan_change
 from ..scheduler.repository import (
     _process_state as _proc_state,
 )
-from .current_obligations import _RUN_OPEN, ChildBinding, has_orphan_obligations, quiet_child_status
+from .current_obligations import (
+    _RUN_OPEN,
+    NEVER_STARTED,
+    ChildBinding,
+    has_orphan_obligations,
+    quiet_child_status,
+)
 from .delivery_operations import RuntimeDeliveryMixin, conn_row_to_event
 from .executor_liveness import executor_exit_reason
 from .host_commands import (
@@ -1052,6 +1058,7 @@ class RuntimeRepository(
         host_parent_execution: HostParentExecutionRef | None = None,
         invocation_source: str = "",
         delegation_scope: dict[str, Any] | str | None = None,
+        planning_origin: dict[str, object] | None = None,
     ) -> dict[str, str]:
         """create_run 权威主链写入（单事务）。
 
@@ -1099,6 +1106,7 @@ class RuntimeRepository(
                         if context.owner_id != owner_id or metadata.get("session_task_ref") != context.task_id:
                             raise ValueError("business context owner/session_task_ref mismatch")
                     effective_parent_run_id = parent_run_id
+                    parent = None
                     if host_parent_execution is not None:
                         parent = self._validated_parent_execution(conn, owner_id, host_parent_execution)
                         if effective_parent_run_id and effective_parent_run_id != host_parent_execution.run_id:
@@ -1109,7 +1117,8 @@ class RuntimeRepository(
                             raise ValueError("child business context conflicts with parent TaskRun")
                     elif effective_parent_run_id:
                         parent = conn.execute(
-                            "SELECT t.owner_id FROM agent_runs ar JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
+                            "SELECT t.owner_id,ar.current_attempt_id FROM agent_runs ar "
+                            "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
                             "JOIN tasks t ON t.task_id=tr.task_id WHERE ar.run_id=?", (effective_parent_run_id,)).fetchone()
                         if parent is not None and parent["owner_id"] != owner_id:
                             raise ValueError("parent owner mismatch")
@@ -1118,6 +1127,11 @@ class RuntimeRepository(
                     existing_task = conn.execute("SELECT owner_id FROM tasks WHERE task_id=?", (conversation_task_id,)).fetchone()
                     if existing_task is not None and existing_task["owner_id"] != owner_id:
                         raise ValueError("task owner mismatch")
+                    # 孩子登记与父代次采样在同一事务。旁路无父、无出生证明或未托管的历史记录不补签。
+                    creation = {}
+                    if (planning_origin and parent and parent["current_attempt_id"]
+                            and normalized_attempt_status == ATTEMPT_STATUS_PENDING):
+                        creation["planning_origin"] = dict(planning_origin, parent_attempt_id=parent["current_attempt_id"])
                     result = create_run_chain(
                         conn,
                         RunCreation(
@@ -1130,6 +1144,7 @@ class RuntimeRepository(
                                    else {"lifecycle": ATTEMPT_STATUS_PENDING}),
                                 **({"invocation_source": invocation_source} if invocation_source else {}),
                                 "takeover_generation": 1,
+                                **creation,
                             },
                         ),
                         now=time.time(),
@@ -2546,6 +2561,7 @@ class RuntimeRepository(
         source: str = "external_input",
         expected_current_attempt_id: str | None = None,
         pending_attempt_id: str | None = None,
+        reuse_only: str | None = None,
     ) -> sqlite3.Row:
         """Create or reuse one unstarted current attempt for an explicit wake."""
 
@@ -2569,6 +2585,12 @@ class RuntimeRepository(
                 conn,
                 agent_run_id,
             )
+            if reuse_only is not None and (exact or not reuse_only or current["attempt_id"] != reuse_only
+                                           or current["status"] != ATTEMPT_STATUS_PENDING or current["ended_at"] != 0):
+                raise RuntimeConflictError("原预留不再等待启动，不能接纳其它执行轮")
+            metadata = _json_object(run["pending_metadata"])
+            if metadata.get("planning_outcome") == NEVER_STARTED:
+                raise RuntimeConflictError("父回合已结束，原子代理未启动即已取消")
             if current["status"] in {ATTEMPT_STATUS_PENDING, "running"}:
                 require_unfenced_attempt(conn, current["attempt_id"])
             if exact and str(current["attempt_id"]) != expected_current_attempt_id:
@@ -2584,6 +2606,11 @@ class RuntimeRepository(
             if reusable is not None:
                 if exact:
                     raise RuntimeConflictError("准确后继预留不能替换或复用尚未启动的原轮")
+                # 初始 pending 本身不是启动；首次接纳（含准确复用和插话）必须先不可逆地消费凭证。
+                if "planning_origin" in metadata:
+                    del metadata["planning_origin"]
+                    conn.execute("UPDATE agent_attempts SET metadata_json=? WHERE attempt_id=?",
+                                 (json.dumps(metadata, ensure_ascii=False), current["attempt_id"]))
                 return reusable
             queued = self._insert_pending_attempt_conn(
                 conn,
@@ -2606,7 +2633,9 @@ class RuntimeRepository(
     ) -> tuple[sqlite3.Row, sqlite3.Row]:
         run = conn.execute(
             "SELECT current_attempt_generation, current_attempt_id, "
-            "status, task_run_id, workspace_epoch FROM agent_runs "
+            "status, task_run_id, workspace_epoch, "
+            "(SELECT metadata_json FROM agent_attempts WHERE attempt_id=current_attempt_id) AS pending_metadata "
+            "FROM agent_runs "
             "WHERE agent_run_id = ?",
             (agent_run_id,),
         ).fetchone()
@@ -2855,6 +2884,9 @@ class RuntimeRepository(
             latest_attempt_status = (
                 str(latest_attempt["status"] or "") if latest_attempt is not None else ""
             )
+            if (latest_attempt_status == "cancelled"
+                    and _json_object(latest_attempt["metadata_json"]).get("planning_outcome") == NEVER_STARTED):
+                raise RuntimeConflictError("父回合已结束，原子代理未启动即已取消")
             if (latest_attempt is not None and latest_attempt["attempt_id"] == run["current_attempt_id"]
                     and (latest_attempt_status in {ATTEMPT_STATUS_PENDING, "running"}
                          or invocation_source in BACKGROUND_INVOCATION_SOURCES)):
@@ -3786,6 +3818,9 @@ class RuntimeRepository(
                 if (quiet_child.agent_run_id != agent_run_id or quiet_child.attempt_id != attempt_id
                         or quiet_child_status(conn, quiet_child) not in RUN_STATUS_LEGACY_CREATED):
                     return {"settled": False, "reason": "child_no_longer_quiescent"}
+                if quiet_child.planning_metadata and (status != "cancelled" or expected_attempt_status != "pending"
+                                                      or not require_no_tool_operations):
+                    return {"settled": False, "reason": "invalid_planning_closeout"}
             row = conn.execute(
                 "SELECT task_run_id, current_attempt_id, status AS run_status "
                 "FROM agent_runs WHERE agent_run_id = ?",
@@ -3859,6 +3894,10 @@ class RuntimeRepository(
             )
             if cur.rowcount == 0:
                 return {"settled": False, "reason": "already_terminal"}
+            if quiet_child is not None and quiet_child.planning_metadata:
+                receipt = dict(json.loads(quiet_child.planning_metadata), planning_outcome=NEVER_STARTED)
+                conn.execute("UPDATE agent_attempts SET metadata_json=? WHERE attempt_id=?",
+                             (json.dumps(receipt, ensure_ascii=False), attempt_id))
             conn.execute(
                 "UPDATE agent_attempts SET status = ?, ended_at = ? "
                 "WHERE agent_run_id = ? AND ended_at = 0",
