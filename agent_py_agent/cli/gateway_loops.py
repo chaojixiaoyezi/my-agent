@@ -3774,6 +3774,7 @@ class _GatewayStorageMigrationController:
         self._host_next_at = 0.0
         self._host_started_in_pass = False
         self._host_pending = False
+        self._host_deferred = False
         self._host_before_owner = False
         self._agent = agent
         self._steady = False
@@ -3853,8 +3854,8 @@ class _GatewayStorageMigrationController:
             if continuing:
                 return self._pack_pause
             wait = self._idle_seconds
-            if self._steady and getattr(self._agent, "_active_owner_registry", None) is not None:
-                # 已绑定入站提示时，空轮的短拍只检查内存，不提前冷盘复查。
+            if self._host_deferred or (self._steady and getattr(self._agent, "_active_owner_registry", None) is not None):
+                # 空轮短拍接收入站提示或重试前台让出的宿主片，不提前冷盘复查 owner。
                 wait = min(wait, 2.0)
             return max(self._pack_pause, wait)
 
@@ -4071,14 +4072,16 @@ class _GatewayStorageMigrationController:
             self._finish_host_turn(pending=False)
             return False
         result = self._pack_slice("gateway_terminal", paths)
-        self._finish_host_turn(pending=bool(result))
+        self._finish_host_turn(pending=bool(result), deferred=result is None)
         return result is not None
 
-    def _finish_host_turn(self, *, pending: bool) -> None:
+    def _finish_host_turn(self, *, pending: bool, deferred: bool = False) -> None:
         self._host_pending = pending
+        self._host_deferred = deferred
         self._host_started_in_pass = True
         self._host_before_owner = True
-        self._host_next_at = time.monotonic() + self._idle_seconds
+        # 前台占用只令本次准入让步，不应视为完成一整轮；下一短拍仍须通过同一安静窗口检查。
+        self._host_next_at = time.monotonic() + (min(2.0, self._idle_seconds) if deferred else self._idle_seconds)
 
     @staticmethod
     def _pack_source_present(directory: Path) -> bool:
