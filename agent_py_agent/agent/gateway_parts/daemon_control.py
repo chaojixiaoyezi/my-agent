@@ -15,6 +15,7 @@ from pathlib import Path
 
 from ..common.heartbeat import _start_fingerprint, start_time_relation
 from ..common.json_io import (
+    _flock_descriptor,
     _flock_until,
     check_io_deadline,
     write_private_text_file_atomic_unlocked,
@@ -128,6 +129,20 @@ def read_stop_registration(pid_path: Path, *, deadline: float) -> PidRecordReadR
         return read_pid_record_report(pid_path)
 
 
+def retire_stale_stop_registration(pid_path: Path, expected: PidRecordReadReport) -> None:
+    """原代确认已退后顺手清理。锁忙就留给下一次启动，不等待、不重新选择目标。"""
+    record = expected.payload
+    if (not record or record.get("kind") != "my-agent-gateway" or not complete_process_identity(record)
+            or check_running_pid_record(record) != RunningPidReport(None)):
+        return
+    try:
+        with _flocked_sidecar(pid_path, acquire=partial(_flock_descriptor, blocking=False)):
+            if pid_path.is_file() and not pid_path.is_symlink() and read_pid_record_report(pid_path) == expected:
+                pid_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 @contextmanager
 def gateway_start_slot(pid_path: Path):
     """只串行化末次查重和原 PID 的原子发表。取生命周期锁必须非阻塞，绝不在此等子进程就绪。"""
@@ -143,14 +158,14 @@ def _inspect_gateway_start(pid_path):
         not prior or prior.get("kind") != "my-agent-gateway" or (_pid_from_record(prior) or 0) <= 0
         or type(prior.get("pid")) is not int or not pid_path.is_file() or pid_path.is_symlink()
     )):
-        raise GatewayStartUnverified("无法核验原 Gateway 登记，已保留现场；请先核对 PID 文件。")
+        raise GatewayStartUnverified("无法确认上次启动记录，已保留原记录，未重复启动。可稍后重试或取消。")
     running = check_running_pid_record(prior)
     if running.load_error:
-        raise GatewayStartUnverified("无法核验原 Gateway 身份，请检查主机与权限，勿重复启动。")
+        raise GatewayStartUnverified("无法确认原服务是否仍在运行，已保留原记录，未重复启动。可稍后重试或取消。")
 
     def publish(record):
         if read_pid_record_report(pid_path) != report:
-            raise GatewayStartUnverified("Gateway 启动登记发生变化，已保留新登记；请核对服务状态。")
+            raise GatewayStartUnverified("已有新的启动记录，未覆盖。可继续等待或取消本次启动。")
         write_private_text_file_atomic_unlocked(pid_path, json.dumps(record), ensure_parent_private=False,
                                                 durable=False)
 
@@ -171,7 +186,7 @@ def finish_gateway_start(pid_path, expected, *, ready=False):
     if ready:
         def require_same():
             if read_pid_record_report(pid_path) != PidRecordReadReport(expected):
-                raise GatewayStartUnverified("Gateway 启动登记已变更，禁止发布就绪。请核对服务状态。")
+                raise GatewayStartUnverified("启动记录已变化，已保留新记录，本次未标为就绪。可稍后重试或取消。")
             return True
 
         _write_json_file(pid_path, {key: value for key, value in expected.items() if key != "status"},
@@ -234,7 +249,7 @@ def _pid_record_load_error(pid_path: Path, exc: BaseException) -> dict:
 def get_running_pid(pid_path: Path, *, cleanup_stale: bool = True) -> int | None:
     report = get_running_pid_report(pid_path, cleanup_stale=cleanup_stale)
     if report.load_error is not None and report.load_error.get("error_code") == _PID_IDENTITY_UNVERIFIABLE:
-        raise RuntimeError("无法核验原 Gateway 进程身份，已保留 PID 记录；请检查同主机权限后重试，勿重复启动。")
+        raise RuntimeError("无法核验原 Gateway 进程身份，已保留原记录。为避免冲突，勿重复启动；可稍后重试或取消。")
     return report.pid
 
 

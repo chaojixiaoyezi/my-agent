@@ -45,7 +45,7 @@ class GatewayStartup:
     def require_owned(self):
         self.lifecycle.require_held()
         if dc.read_pid_record_report(self.paths.pid) != dc.PidRecordReadReport(self.registration):
-            raise StandaloneLifecycleUnavailable("启动登记已变化，未覆盖现有服务。请检查 Gateway 状态。")
+            raise StandaloneLifecycleUnavailable("已保留新的启动记录，本次启动已停止。可稍后重试或取消。")
 
     def pending_stop(self):
         if not self.paths.stop_request.exists():
@@ -72,7 +72,7 @@ class GatewayStartup:
             self.require_owned()
             same = json.dumps(current, sort_keys=True) == json.dumps(self.before, sort_keys=True)
             if not same or (not current and os.path.lexists(self.paths.state)):
-                raise StandaloneLifecycleUnavailable("启动期间 Gateway 状态变化，已保留现场；请核实原服务状态。")
+                raise StandaloneLifecycleUnavailable("启动期间服务状态已变化，已保留新状态。可稍后重试或取消。")
             return fit_or_refuse(state)
 
         self.before = update_json_file_atomic(self.paths.state, update)
@@ -213,9 +213,9 @@ def _cmd_gateway_run_timed(args, cli, *, load_host=None) -> int:
                 prior, publish = inspect_slot()
                 identity = dc.build_process_identity()
                 if os.name != "nt" and metadata.complete_process_identity(identity) is None:
-                    raise StandaloneLifecycleUnavailable("无法核验本次 Gateway 出生身份，未启动。请检查本机进程权限。")
+                    raise StandaloneLifecycleUnavailable("无法确认本次服务的进程身份，未启动，原记录不变。可稍后重试或取消。")
                 if prior and not _same_seed(prior, identity):
-                    raise StandaloneLifecycleUnavailable("已有 Gateway 登记，未启动第二个实例。请核对原服务状态。")
+                    raise StandaloneLifecycleUnavailable("原服务仍在运行，未重复启动。可继续使用原服务或稍后重试。")
                 boot = GatewayStartup(paths, lifecycle, identity, before)
                 lifecycle.require_held()
                 publish(boot.registration)

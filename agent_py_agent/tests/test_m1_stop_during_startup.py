@@ -409,3 +409,155 @@ def test_pending_upgrade_proof_and_replaced_stop_survive_interrupt(boot, monkeyp
     assert receipt["termination_kind"] == "planned_stop" and receipt["process_identity"] == boot.identity
     assert restart.consume_restart_marker(paths, old_pid_alive=_unexpected, expected_marker=marker) == marker
     assert not completed.exists()
+
+
+def test_delivery_releases_both_sidecars_before_wait(boot, monkeypatch):
+    paths = boot.paths
+    dc.seed_gateway_pid_record(paths.pid, boot.identity, ["gateway", "run"], time.time())
+
+    def wait(pid, timeout):
+        assert pid == os.getpid() and timeout > 0
+        assert io.read_json_snapshot(paths.stop_request).payload["target_process"] == boot.identity
+        deadline = time.monotonic() + 1
+        with dc._write_sidecar(paths.pid, deadline), dc._write_sidecar(paths.stop_request, deadline):
+            return True
+
+    monkeypatch.setattr(stop, "wait_for_pid_exit", wait)
+    assert boot.invoke("stop", "--timeout", "10") == 0
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+@pytest.mark.parametrize("exited", [False, True])
+def test_stop_during_confirmed_shutdown_never_blocks_cleanup(boot, monkeypatch, withdrawn, exited):
+    from agent_py_agent.cli.gateway_run_command import GatewayStartup
+
+    paths = boot.paths
+    boot.interrupt = "db"
+    release = GatewayStartup.release
+
+    def after_receipt(startup):
+        receipt = io.read_json_snapshot(paths.state).payload
+        assert receipt["status"] == "stopped" and receipt["process_identity"] == boot.identity
+        assert not paths.stop_request.exists()
+        if withdrawn:
+            release(startup)
+        assert paths.pid.exists() is not withdrawn
+        waited = []
+
+        def wait(pid, timeout):
+            waited.append(pid)
+            assert 0 < timeout <= 1
+            # 正在退场的 Gateway 能拿到 PID 原锁，不受另一个停止命令阻塞。
+            with dc._write_sidecar(paths.pid, time.monotonic() + 1):
+                return exited
+
+        monkeypatch.setattr(stop, "wait_for_pid_exit", wait)
+        monkeypatch.setattr(stop, "STOP_BUDGET_SECONDS", 1.0)
+        # 前一条请求正在完成清理。复用这把锁模拟尚未解锁，不启动另一个服务。
+        with dc._write_sidecar(paths.stop_request, time.monotonic() + 1):
+            result = boot.invoke("stop", "--timeout", "1")
+        assert waited == [os.getpid()]
+        assert result == (0 if exited else 2)
+        assert not paths.stop_request.exists()
+        assert io.read_json_snapshot(paths.state).payload == receipt
+        if not withdrawn:
+            release(startup)
+
+    monkeypatch.setattr(GatewayStartup, "release", after_receipt)
+    assert boot.invoke("run") == 0
+    assert not paths.pid.exists()
+
+
+@pytest.mark.parametrize("changed", ["host_id", "pid", "start_time", "started_at"])
+def test_foreign_stop_receipt_cannot_suppress_new_request(boot, changed):
+    paths = boot.paths
+    started_at = time.time()
+    dc.write_pid_record(paths.pid, process_identity=boot.identity, started_at=started_at)
+    receipt = {"status": "stopped", "process_identity": dict(boot.identity), "exit_code": 0,
+               "pid": os.getpid(), "started_at": started_at, "stopped_at": time.time(),
+               "termination_kind": "planned_stop"}
+    if changed == "started_at":
+        receipt[changed] -= 100
+    else:
+        receipt["process_identity"][changed] = os.getpid() + 1 if changed == "pid" else "previous"
+    io.write_json_file_atomic(paths.state, receipt)
+    assert boot.invoke("stop", "--timeout", "10") == 0
+    assert io.read_json_snapshot(paths.stop_request).payload["target_process"] == boot.identity
+    assert io.read_json_snapshot(paths.state).payload == receipt
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_stop_retires_only_proven_stale_registration(boot, monkeypatch, replaced):
+    paths = boot.paths
+    prior = dict(boot.identity, start_time=1)
+    dc.write_pid_record(paths.pid, process_identity=prior, started_at=time.time() - 60)
+    monkeypatch.setattr(dc, "_process_start_observation", lambda *_: 2)
+
+    def old_is_gone(identity):
+        assert identity == prior
+        if replaced:
+            dc.write_pid_record(paths.pid, process_identity=boot.identity, started_at=time.time())
+        return False
+
+    monkeypatch.setattr(metadata, "process_identity_is_live", old_is_gone)
+    assert boot.invoke("stop", "--timeout", "10") == 0
+    assert not boot.waits and not paths.stop_request.exists()
+    assert metadata.complete_process_identity(dc.read_pid_record(paths.pid)) == (boot.identity if replaced else None)
+
+
+def test_unreadable_start_record_offers_decision_without_host_instructions(boot, capsys):
+    paths = boot.paths
+    paths.root.mkdir()
+    paths.pid.write_text("{")
+    assert boot.invoke("run") == 2
+    error = capsys.readouterr().err
+    assert "保留" in error and "稍后重试" in error
+    assert "请先核对" not in error and "请检查" not in error
+    assert paths.pid.read_text() == "{"
+
+
+def test_receipt_arriving_while_waiting_preserves_normal_stop(boot, monkeypatch):
+    paths = boot.paths
+    started = time.time()
+    dc.write_pid_record(paths.pid, process_identity=boot.identity, started_at=started)
+    receipt = {"status": "stopped", "process_identity": boot.identity, "pid": os.getpid(),
+               "started_at": started, "stopped_at": time.time(), "termination_kind": "planned_stop", "exit_code": 0}
+    waits = []
+
+    def wait(pid, timeout):
+        assert pid == os.getpid()
+        waits.append(timeout)
+        if len(waits) == 1:
+            io.write_json_file_atomic(paths.state, receipt)
+            return False
+        return True
+
+    monkeypatch.setattr(stop, "wait_for_pid_exit", wait)
+    assert boot.invoke("stop", "--timeout", "3") == 0
+    assert len(waits) == 2 and sum(waits) <= stop.STOP_BUDGET_SECONDS
+    assert io.read_json_snapshot(paths.state).payload == receipt
+
+
+@pytest.mark.parametrize("field,value", [
+    ("pid", None), ("exit_code", False), ("status", "running"), ("termination_kind", "planned_update_stop"),
+    ("started_at", None), ("process_identity", None),
+])
+def test_incomplete_receipt_never_names_a_wait_target(boot, field, value):
+    paths = boot.paths
+    receipt = {"status": "stopped", "process_identity": boot.identity, "pid": os.getpid(), "started_at": 1,
+               "stopped_at": time.time(), "termination_kind": "planned_stop", "exit_code": 0, field: value}
+    io.write_json_file_atomic(paths.state, receipt)
+    assert boot.invoke("stop") == 0
+    assert not paths.stop_request.exists() and not boot.waits
+    assert io.read_json_snapshot(paths.state).payload == receipt
+
+
+def test_out_of_range_receipt_never_queries_a_process(boot, monkeypatch):
+    identity = dict(boot.identity, pid=1 << 31)
+    receipt = {"status": "stopped", "process_identity": identity, "pid": identity["pid"], "started_at": 1,
+               "stopped_at": time.time(), "termination_kind": "planned_stop", "exit_code": 0}
+    io.write_json_file_atomic(boot.paths.state, receipt)
+    monkeypatch.setattr(metadata, "process_identity_is_live", _unexpected)
+    assert boot.invoke("stop") == 0
+    assert not boot.waits and not boot.paths.stop_request.exists()
+    assert io.read_json_snapshot(boot.paths.state).payload == receipt

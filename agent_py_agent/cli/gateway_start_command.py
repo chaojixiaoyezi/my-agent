@@ -199,21 +199,21 @@ def run_gateway_start(args, cli) -> int:
         if not args.force or record.get("status") == "starting":
             return _report_existing(paths, pid, record)
         if record != (snapshot or {}):
-            print("原 Gateway 登记已更改，未执行强制换代。请核对服务登记。", file=sys.stderr)
+            print("启动记录已变化，已保留新记录，未强制重启。可稍后重试或取消。", file=sys.stderr)
             return 2
         bound = daemon_metadata.complete_process_identity(record)
         withdrawn = not record and not os.path.lexists(paths.pid)
         if not withdrawn and (not bound or bound["pid"] != pid or not cli._write_gateway_stop_request(
             paths, reason="force restart before start", target_pid=pid, expected_identity=bound,
         )):
-            print("原 Gateway 代次无法确认，未执行强制换代。请核对服务登记。", file=sys.stderr)
+            print("无法确认原服务身份，已保留原记录，未强制重启。可稍后重试或取消。", file=sys.stderr)
             return 2
         if not cli.wait_for_pid_exit(pid, agent.config.gateway_stop_timeout):
             current = cli.read_pid_record(paths.pid) or {}
             if bound and current == record and daemon_metadata.process_identity_is_live(bound) is True:
                 cli.terminate_pid(pid)
             if not cli.wait_for_pid_exit(pid, 5):
-                print("未确认原 Gateway 退出，未启动新进程。请核对原服务状态。", file=sys.stderr)
+                print("未确认原服务退出，未启动新进程。可继续等待或取消本次重启。", file=sys.stderr)
                 return 2
     command = cli._gateway_start_command(cli._gateway_start_options_from_args(args, workspace_root=agent.root))
     with daemon_control.gateway_start_slot(paths.pid) as inspect_slot:

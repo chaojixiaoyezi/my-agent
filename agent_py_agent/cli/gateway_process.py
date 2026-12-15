@@ -1858,7 +1858,7 @@ def _run_standalone_gateway(args, lifecycle) -> int:
         boot.check()
     paths = gateway_paths(agent)
     if boot is not None and boot.paths.root != paths.root:
-        raise RuntimeError("Gateway 工作目录与原启动登记不同，请核对配置后重试。")
+        raise RuntimeError("服务目录与本次启动记录不一致，未接管其他目录。可稍后重试或取消。")
     paths.root.mkdir(parents=True, exist_ok=True)
     run_context = _gateway_run_context_from_args(_GatewayRunBuildRequest(agent, paths, args))
     # 凭据不可用必须先于恢复/线程退出；start() 仍复核同一 G1，防止预检后文件被替换。
