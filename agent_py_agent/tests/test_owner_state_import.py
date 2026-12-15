@@ -289,10 +289,13 @@ def test_private_permissions(home):
 
 
 def test_two_normal_importers(home):
+    # 286 起见证读与建库遇忙返回 busy；调用方按契约有界重试，busy 本身不算导入。
     command = [sys.executable, "-X", "gil=0", "-c",
-               "import sys; from pathlib import Path; "
-               "from agent_py_agent.tests.test_owner_state_import import _activate; "
-               "r=_activate(Path(sys.argv[1])); print(r.state, r.rev, int(r.changed))", str(home)]
+               "import sys, time\nfrom pathlib import Path\n"
+               "from agent_py_agent.tests.test_owner_state_import import _activate\n"
+               "for _ in range(64):\n    r = _activate(Path(sys.argv[1]))\n"
+               "    if r.state != 'busy':\n        break\n    time.sleep(0.05)\n"
+               "print(r.state, r.rev, int(r.changed))", str(home)]
     children = []
     try:
         for _ in range(2):
