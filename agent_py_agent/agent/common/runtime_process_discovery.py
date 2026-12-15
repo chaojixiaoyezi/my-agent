@@ -1,7 +1,7 @@
 """部署时的只读进程围栏。一次 ready 只是排空快照，不代替持续的启动准入或域门。
 
-只检查受管启动器交接的精确实例。不枚举宿主。只有调用者独占、无敏感参数和环境的
-直接子进程才可额外交接启动凭据；否则只接受已核实的启动见证和文件来源。
+同 UID 盘点只比对出生身份与已发布的脱敏归属，不据此读取进程路径、文件或命令行。
+显式交接的私有清单仍可查文件来源，只有调用者独占的无敏感值直接子进程才能额外查启动位置。
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import os
+import stat
 import sys
 import time
 import weakref
@@ -17,7 +18,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from subprocess import Popen
 
-from .process_identity import _darwin_info, linux_stat_birth
+from .process_identity import _darwin_info, _darwin_members, linux_stat_birth
 from .runtime_file_paths import darwin_paths, linux_paths, runtime_prefixes
 from .runtime_launch_paths import Evidence, RuntimeLayout, consume_arguments
 
@@ -44,6 +45,30 @@ class RuntimeProcess:
     runtime_path: Path | None
     kind: str
     reason: str
+
+
+@dataclass(frozen=True, repr=False)
+class PublishedImage:
+    """可信提供方对本次布局发布的 process_birth 和 layout.evidence(..., "exec_path")。"""
+
+    birth: str | int
+    image: Evidence
+
+    def checked(self, layout: RuntimeLayout) -> Evidence:
+        # 只认已归一的映像标签，不接收任意路径、参数推断或自报的豁免理由。
+        item = self.image
+        if type(item) is not Evidence:
+            raise ValueError("inventory_gap")
+        if item.kind in {"unattributed", "unrelated"} and item.folder is None and item.reason == "":
+            return item
+        if item.reason == "exec_path":
+            if item.kind == "target" and item.folder == Path(layout.target.name):
+                return item
+            if item.kind == "old_runtime" and (
+                item.folder is None or any(item.folder == Path(p.name) for p in layout.known)
+            ):
+                return item
+        raise ValueError("inventory_gap")
 
 
 @dataclass(frozen=True)
@@ -75,9 +100,18 @@ def classify_runtime_process(
     mapped: tuple[Path, ...] = (), opened: tuple[Path, ...] = (),
 ) -> RuntimeProcess:
     """可信路径和已脱敏的启动线索。任何旧路径优先，目标目录还要核发布戳。"""
+    resolved = layout.evidence(executable, "exec_path")
+    return _classify_image(layout, stamp_ns, pid, start_ns, resolved, launch_paths,
+                           arguments=arguments, mapped=mapped, opened=opened)
+
+
+def _classify_image(
+    layout: RuntimeLayout, stamp_ns: int, pid: int, start_ns: int, resolved: Evidence,
+    launch_paths: tuple[Path, ...] | None, *, arguments: Evidence | None = None,
+    mapped: tuple[Path, ...] = (), opened: tuple[Path, ...] = (),
+) -> RuntimeProcess:
     if type(pid) is not int or pid <= 0 or start_ns <= 0 or stamp_ns <= 0:
         raise ValueError("inventory_gap")
-    resolved = layout.evidence(executable, "exec_path")
     if resolved.kind == "unrelated":
         return RuntimeProcess(pid, start_ns, None, "unrelated", "")
     match = (arguments or Evidence()).combine(resolved)
@@ -93,36 +127,40 @@ class _IdentityChanged(Exception):
     pass
 
 
-class NativeInventory:
-    """只收完整的 PID → process_birth 清单；缺省不读任何命令行。
+class _BirthInventory:
+    """盘点对象来自系统，不来自发布表。此层没有读取映像、参数和映射文件的接口。"""
 
-    controlled_children 是可选的额外授权，仅适用于清空环境、参数无敏感值、不会换映像的
-    直接子进程。调用者必须独占其生命周期（本次核验完成前不可回收），否则不得传入。
-    """
+    _proc = Path("/proc")
 
-    def __init__(self, managed: Mapping[int, str | int] | None = None, *,
-                 controlled_children: Mapping[int, Popen] | None = None):
+    def __init__(self, managed: Mapping[int, str | int]):
         if sys.platform not in {"darwin", "linux"}:
             raise ValueError("inventory_gap")
-        self._managed = dict(managed or {})
+        self._managed = dict(managed)
         self._children = {}
-        for pid, child in (controlled_children or {}).items():
-            self._require_member(pid)
-            if type(child) is not Popen or child.pid != pid or child.returncode is not None:
-                raise ValueError("inventory_gap")
-            self._children[pid] = weakref.ref(child)
         self.uid = os.geteuid()
-        if sys.platform == "darwin":
-            self._path = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidpath
-            self._path.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-            self._path.restype = ctypes.c_int
-        else:
-            self._proc = Path("/proc")
+        if sys.platform == "linux":
             self._ticks = os.sysconf("SC_CLK_TCK")
             self._epoch = time.time_ns() - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 
     def pids(self) -> Iterable[int]:
-        return self._managed.keys()
+        if sys.platform == "darwin":
+            # sys/proc_info.h: PROC_UID_ONLY。满缓冲区、短读等不完整的结果不能用于放行。
+            members, complete = _darwin_members(4, self.uid)
+            if not complete:
+                raise OSError("visibility_unknown")
+            return members
+        members = []
+        with os.scandir(self._proc) as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.isascii() or not name.isdigit():
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if name.startswith("0") or not stat.S_ISDIR(info.st_mode):
+                    raise ValueError("inventory_gap")
+                if info.st_uid == self.uid:
+                    members.append(int(name))
+        return members
 
     def _require_member(self, pid: int) -> None:
         if type(pid) is not int or not 0 < pid < 1 << 31 or not self._managed.get(pid):
@@ -137,7 +175,8 @@ class NativeInventory:
                 raise _IdentityChanged
         if sys.platform == "darwin":
             info, error = _darwin_info(pid)
-            if info is None or info.prefix[3] != pid or info.prefix[5] != self.uid or not info.start_sec:
+            if (info is None or info.prefix[3] != pid or info.prefix[5] != self.uid
+                    or not info.start_sec or info.start_usec >= 1_000_000):
                 raise OSError(error, "visibility_unknown")
             if controlled and info.prefix[4] != os.getpid():
                 raise _IdentityChanged
@@ -145,7 +184,8 @@ class NativeInventory:
                 raise _IdentityChanged
             return info.start_sec * 1_000_000_000 + info.start_usec * 1_000
         path = self._proc / str(pid)
-        if path.stat().st_uid != self.uid:
+        info = path.stat(follow_symlinks=False)
+        if info.st_uid != self.uid or not stat.S_ISDIR(info.st_mode):
             raise PermissionError
         record = (path / "stat").read_text(errors="replace")
         ticks = linux_stat_birth(record)
@@ -156,6 +196,30 @@ class NativeInventory:
         if controlled and record.rsplit(")", 1)[1].split()[1] != str(os.getpid()):
             raise _IdentityChanged
         return self._epoch + ticks * 1_000_000_000 // self._ticks
+
+
+class NativeInventory(_BirthInventory):
+    """仅供显式交接的私有进程。受信启动方持有精确的 PID → process_birth 清单。
+
+    controlled_children 是可选的额外授权，仅适用于清空环境、参数无敏感值、不会换映像的
+    直接子进程。调用者必须独占其生命周期（本次核验完成前不可回收），否则不得传入。
+    """
+
+    def __init__(self, managed: Mapping[int, str | int] | None = None, *,
+                 controlled_children: Mapping[int, Popen] | None = None):
+        super().__init__(managed or {})
+        for pid, child in (controlled_children or {}).items():
+            self._require_member(pid)
+            if type(child) is not Popen or child.pid != pid or child.returncode is not None:
+                raise ValueError("inventory_gap")
+            self._children[pid] = weakref.ref(child)
+        if sys.platform == "darwin":
+            self._path = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pidpath
+            self._path.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+            self._path.restype = ctypes.c_int
+
+    def pids(self) -> Iterable[int]:
+        return self._managed.keys()
 
     def executable(self, pid: int) -> Path:
         self._require_member(pid)
@@ -250,9 +314,15 @@ def _inspect(layout, stamp_ns, source, pid, first, launch_paths, buffer):
 def discover_runtime_processes(
     layout: RuntimeLayout, *,
     launch_paths: Callable[[int, int], tuple[Path, ...] | None] | None = None,
-    inventory_factory: Callable[[], NativeInventory] = NativeInventory,
+    published_images: Mapping[int, PublishedImage] | None = None,
+    pids: set[int] | frozenset[int] | None = None,
+    inventory_factory: Callable[[], NativeInventory] | None = None,
 ) -> FenceResult:
-    """两次读取出生标识夹住路径查询。任何缺口都不产生 ready，且不输出无关进程。"""
+    """已发布的映像表默认核对整个同 UID 清单，缺项阻断，不把登记项当成全集。
+
+    pids 只收窄核验范围，不授权读取参数。显式私有工厂与公开表互斥；范围受限时
+    ready 只对该范围有效。没交接任一来源时不查宿主，不能得出 ready。
+    """
     old = []
     targets = []
     foreign = []
@@ -261,15 +331,41 @@ def discover_runtime_processes(
     status = "ready"
     try:
         stamp = layout.stamp()
-        source = inventory_factory()
+        images = None
+        if inventory_factory is not None:
+            if published_images is not None:
+                raise ValueError("inventory_gap")
+            source = inventory_factory()
+        elif published_images:
+            images = dict(published_images)
+            if any(type(pid) is not int or not 0 < pid < 1 << 31 or type(item) is not PublishedImage
+                   or type(item.birth) not in (str, int)
+                   for pid, item in images.items()):
+                raise ValueError("inventory_gap")
+            source = _BirthInventory({pid: item.birth for pid, item in images.items()})
+        else:
+            raise ValueError("inventory_gap")
+        if pids is None:
+            scope = source.pids()
+        else:
+            if type(pids) not in (set, frozenset):
+                raise ValueError("inventory_gap")
+            scope = frozenset(pids)
+            if images is None and not scope.issubset(source.pids()):
+                raise ValueError("inventory_gap")
         seen = set()
-        for pid in source.pids():
-            if type(pid) is not int or pid in seen or pid <= 0:
+        for pid in scope:
+            if type(pid) is not int or pid in seen or not 0 < pid < 1 << 31:
                 return FenceResult("inventory_gap", tuple(old))
             seen.add(pid)
             try:
                 first = source.start_ns(pid)
-                process = _inspect(layout, stamp[2], source, pid, first, launch_paths, buffer)
+                if images is None:
+                    process = _inspect(layout, stamp[2], source, pid, first, launch_paths, buffer)
+                else:
+                    image = images[pid].checked(layout)
+                    paths = launch_paths(pid, first) if image.kind == "unattributed" and launch_paths else None
+                    process = _classify_image(layout, stamp[2], pid, first, image, paths)
                 if first != source.start_ns(pid):
                     status = "identity_changed"
                     continue
@@ -287,11 +383,12 @@ def discover_runtime_processes(
                 status = "visibility_unknown"
             except ValueError:
                 status = "inventory_gap"
-        if not seen or stamp != layout.stamp():
+        # 全量清单连调用者都不可见时，可能处于残缺的 PID 视图。
+        if not seen or (images is not None and pids is None and os.getpid() not in seen) or stamp != layout.stamp():
             status = "inventory_gap"
     except (OSError, AttributeError, ctypes.ArgumentError):
         status = "visibility_unknown"
-    except (ValueError, OverflowError, TypeError):
+    except (ValueError, OverflowError, TypeError, LookupError):
         status = "inventory_gap"
     if status == "ready":
         status = "unattributed" if unknown else "old_runtime_alive" if old else "ready"
