@@ -6,7 +6,7 @@
 - 空库与纯内联库保持对 3db9d1300 可读可写；
 - 接管已存在外置引用行但未打标的封版 7e9ce4b0b 库（含指纹已匹配与 existing_only 首写路径）；
 - 读写并发与并发首次接管；
-- 未知更高代际（> 2）统一拒绝为 STORE_SCHEMA_NEWER，且全局其它 store 仍守 supported=1；
+- 未知更高代际（> 3）统一拒绝为 STORE_SCHEMA_NEWER，且全局其它 store 仍守 supported=1；
 - 真实 3db9d1300 子进程在代际 2 库上执行 / 重放收到 STORE_SCHEMA_NEWER（或保留该根因的结构化拒绝）且 handler 执行 0 次，新版读者完整还原 output / result_envelope / redacted_input。
 """
 from __future__ import annotations
@@ -418,7 +418,7 @@ def test_concurrent_writers_readers_and_adoption(tmp_path):
     assert adopted_meta["tool_result_blob_prior_schema_generation"] == "1"
 
 
-def test_future_generation_greater_than_2_rejected_and_other_stores_stay_at_1(tmp_path):
+def test_future_generation_greater_than_3_rejected_and_other_stores_stay_at_1(tmp_path):
     # Global non-runtime stores keep supported=1 unchanged.
     with pytest.raises(StoreSchemaNewerError) as global_err:
         require_schema_generation({"schema_generation": 2})
@@ -426,7 +426,7 @@ def test_future_generation_greater_than_2_rejected_and_other_stores_stay_at_1(tm
 
     home, repo, _, _agent_run_id, _ = _chain(tmp_path, "future")
     with closing(sqlite3.connect(repo.db_path)) as conn:
-        conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES('schema_generation', '3')")
+        conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES('schema_generation', '4')")
         conn.commit()
 
     with pytest.raises(StoreSchemaNewerError) as err:
@@ -443,9 +443,9 @@ def test_future_generation_greater_than_2_rejected_and_other_stores_stay_at_1(tm
         with pytest.raises(StoreSchemaNewerError) as blob_err:
             blobs.commit_tool_result_blob(raw, home, "op-future", blob, shard_locked=True)
         assert blob_err.value.code == "STORE_SCHEMA_NEWER"
-    assert _metadata(repo.db_path)["schema_generation"] == "3"
+    assert _metadata(repo.db_path)["schema_generation"] == "4"
 
-    # Write fence catches mid-borrow upgrade to 3 before committing.
+    # Write fence catches mid-borrow upgrade to 4 before committing.
     with closing(sqlite3.connect(repo.db_path)) as conn:
         conn.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES('schema_generation', '2')")
         conn.commit()
@@ -453,7 +453,7 @@ def test_future_generation_greater_than_2_rejected_and_other_stores_stay_at_1(tm
     with pytest.raises(StoreSchemaNewerError) as fence_err:
         with open_repo._runtime_connection() as conn:
             with closing(sqlite3.connect(repo.db_path)) as other:
-                other.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES('schema_generation', '3')")
+                other.execute("INSERT OR REPLACE INTO metadata(key, value) VALUES('schema_generation', '4')")
                 other.commit()
             conn.execute("INSERT INTO tasks(task_id, owner_id, created_at, updated_at) VALUES('t-3', 'o', 1, 1)")
     assert fence_err.value.code == "STORE_SCHEMA_NEWER"

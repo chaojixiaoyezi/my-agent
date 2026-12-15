@@ -214,7 +214,7 @@ def test_turn_reuses_sibling_projections_under_idle_pressure(home, monkeypatch, 
 
 def _set_future_generation(path):
     with closing(sqlite3.connect(path)) as other:
-        other.execute("INSERT OR REPLACE INTO metadata VALUES('schema_generation', '3')")
+        other.execute("INSERT OR REPLACE INTO metadata VALUES('schema_generation', '4')")
         other.commit()
 
 
