@@ -186,3 +186,29 @@ def test_prepared_queue_time_is_separate_from_backend_first_token(tmp_path, monk
     info, = TaskCallInspector(tmp_path).get_task_call_detail("ttft")["rounds"]
     assert info["stages_ms"]["backend_dispatch_wait_ms"] == 20_000
     assert (info["first_token_wait_ms"], info["duration_ms"]) == (250, 22_000)
+
+
+@pytest.mark.parametrize("unsent", [True, False])
+def test_rejected_prompt_keeps_estimate_but_only_explicit_no_send_excludes_usage(tmp_path, unsent):
+    from agent_py_agent.agent.contracts.model_call_ledger import (
+        MODEL_CALL_NOT_SENT_EVENT,
+        ModelCallFailureParams,
+    )
+    from agent_py_agent.agent.observability.task_call_inspector import (
+        TaskCallInspector,
+        bind_model_call_telemetry,
+        record_model_call_telemetry,
+    )
+
+    ledger, _ = _ledger()
+    _start(ledger, "preflight")
+    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=tmp_path))
+    bind_model_call_telemetry(ledger, "preflight", agent, SimpleNamespace(task_id="usage", run_id="run"))
+    if unsent:
+        ledger.note_event("preflight", MODEL_CALL_NOT_SENT_EVENT)
+    record = ledger.failed(ModelCallFailureParams("preflight", "RuntimeError"))
+    record_model_call_telemetry(ledger, record)
+    detail, = TaskCallInspector(tmp_path).get_task_call_detail("usage")["rounds"]
+    assert detail["estimated_input_tokens"] == 10
+    assert detail["prompt_tokens"] == detail["uncached_tokens"] == (0 if unsent else 10)
+    assert detail.get("effect_outcome") == ("not_started" if unsent else None)

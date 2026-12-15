@@ -344,3 +344,113 @@ def test_projected_capacity_needs_both_layers_of_proof(store, monkeypatch, failu
         store.call()
     assert caught.value is issue and store.reads == ["fence"]
     assert not store.sent and not store.waits and not store.borrowed
+
+
+def _accounting_state(store, monkeypatch, runner=None):
+    from agent_py_agent.agent.contracts.model_call_ledger import (
+        ModelCallLedger,
+        ModelCallStartedParams,
+    )
+    from agent_py_agent.agent.observability import metrics
+
+    monkeypatch.setattr(metrics, "_DEFAULT_REGISTRY", metrics.MetricsRegistry())
+    monkeypatch.setattr(main.llm_metrics, "_METRICS", None)
+    ledger = ModelCallLedger()
+    ledger.started(ModelCallStartedParams("call", "echo", "model", 100, run_id="run"))
+    params = SimpleNamespace(attempt_id="attempt", run_id="run", task_id="", live_archive_state={},
+                             task_attributes={}, effective_on_chunk=None)
+    return main._ModelGenerationState(
+        store.agent, params, None, ledger, "call", 0, 10, None, None, liveness=main._CallLiveness(runner),
+    )
+
+
+def _assert_outcome(state, outcome):
+    from agent_py_agent.agent.observability import metrics
+
+    rendered = metrics.default_registry().render()
+    assert [s for s in rendered.splitlines() if s.startswith("agent_llm_calls_total{")] == [
+        f'agent_llm_calls_total{{backend="_Store",outcome="{outcome}"}} 1'
+    ]
+    record, = state.ledger.records()
+    assert not state.ledger._retained_calls and hot_path._limiter().in_flight() == 0
+    if outcome == "not_sent":
+        assert record.effect_outcome == record.to_dict()["effect_outcome"] == "not_started"
+        assert not record.provider_attempt_count and "agent_llm_duration_seconds_count" not in rendered
+    else:
+        assert not record.effect_outcome and "effect_outcome" not in record.to_dict()
+    return record
+
+
+@pytest.mark.parametrize("runner", [False, True])
+@pytest.mark.parametrize("fault", [InterruptedError, main.ToolCancelled, RuntimeDatabaseDeferred])
+def test_recheck_refusal_and_stop_have_one_distinct_pre_send_outcome(store, monkeypatch, runner, fault):
+    from agent_py_agent.agent.contracts.error_taxonomy import error_contract
+    from agent_py_agent.agent.gateway_parts.request_errors import (
+        gateway_client_error_message,
+        gateway_im_error_message,
+    )
+
+    stop = fault is not RuntimeDatabaseDeferred
+    refusal = fault("stop" if stop else "connection_generation_conflict")
+    read, slot = store.read, hot_path.global_llm_admission_slot
+
+    def read_twice(kind):
+        if store.reads:
+            raise refusal
+        read(kind)
+
+    @contextmanager
+    def queued(*, after_wait):
+        after_wait()
+        with slot():
+            yield
+
+    monkeypatch.setattr(store, "read", read_twice)
+    monkeypatch.setattr(hot_path, "global_llm_admission_slot", queued)
+    state = _accounting_state(store, monkeypatch, (lambda: store.read("runner")) if runner else None)
+    with pytest.raises(fault) as caught:
+        main._invoke_backend_generate(store, "echo", state)
+    main.record_model_call_failed(state.ledger, state.call_id, caught.value)
+    record = _assert_outcome(state, "not_sent")
+    assert record.status == "failed" and not store.sent
+    assert record.events.count(main.MODEL_CALL_SUBMISSION_SKIPPED_EVENT) == int(stop)
+    if stop:
+        assert record.error_code == "MODEL_CALL_ABANDONED_BEFORE_SEND"
+        contract = error_contract(record.error_code)
+        assert contract.code == record.error_code and "用户停止则按停止处理" in contract.recovery_hint
+        assert not state.liveness.commit_if_current(lambda: pytest.fail("不得重发原尝试"))
+        message = gateway_client_error_message(record.error_code)
+        assert "未发送" in message and message == gateway_im_error_message(record.error_code)
+    else:
+        assert caught.value is refusal and refusal.effect_outcome == "unknown"
+        assert record.error_code == refusal.error_code and record.events.count(main.MODEL_CALL_NOT_SENT_EVENT) == 1
+
+
+def test_guard_settles_pre_send_timeout_once_even_before_late_worker_runs(store, monkeypatch):
+    from agent_py_agent.agent.contracts.model_call_ledger import ModelCallTimeoutParams
+
+    state = _accounting_state(store, monkeypatch)
+    main._abandon_call(state)
+    timed_out = state.ledger.timeout(ModelCallTimeoutParams("call", 1, "wall_clock"))
+    assert timed_out.effect_outcome == "not_started"
+    with pytest.raises(main.ModelCallAbandonedError):
+        main._invoke_backend_generate(store, "echo", state)
+    record = _assert_outcome(state, "not_sent")
+    assert record.status == "timed_out" and record.events.count(main.MODEL_CALL_SUBMISSION_SKIPPED_EVENT) == 1
+    assert not store.reads and not store.sent
+
+
+def test_guard_cannot_infer_not_sent_after_handoff_without_http_observer(store, monkeypatch):
+    state = _accounting_state(store, monkeypatch)
+
+    def generate(*args, **kwargs):
+        store.sent.append("entered")
+        raise main._stop_model_call(state)
+
+    monkeypatch.setattr(store, "generate", generate)
+    with pytest.raises(InterruptedError) as caught:
+        main._invoke_backend_generate(store, "echo", state)
+    main.record_model_call_failed(state.ledger, state.call_id, caught.value)
+    record = _assert_outcome(state, "error")
+    assert not record.error_code and main.MODEL_CALL_SUBMISSION_SKIPPED_EVENT not in record.events
+    assert store.sent == ["entered"] and not record.provider_attempt_count

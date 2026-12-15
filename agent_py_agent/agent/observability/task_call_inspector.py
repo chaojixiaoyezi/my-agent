@@ -485,6 +485,9 @@ def record_model_call_telemetry(ledger: object, record: object) -> None:
                     error_code=str(record.error_code or ""), stop_reason=str(record.stop_reason or ""))
         if facts := record.usage_facts():
             data["usage_facts"] = facts
+        if getattr(record, "effect_outcome", "") == "not_started":
+            # 保留装配预估，不把明确未发出的提示词累计为本轮实际用量。
+            data.update(effect_outcome="not_started", prompt_tokens=0, uncached_tokens=0)
         for key in ('request_prepare_ms', 'pre_call_housekeeping_ms', 'supervision_sweep_ms'):
             value = record.metadata.get(key)
             data[key] = round(max(0.0, _number(value)), 3) if type(value) in (int, float) else None

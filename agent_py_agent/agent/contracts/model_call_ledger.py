@@ -36,6 +36,8 @@ TIMEOUT_STAGES = frozenset(
 #   空串 = 调用方没有更细的位置可标注（历史记录与其余路径，读取端不要用空串回推"已连接"）。
 #   值集合保持最小，将来要细分（如显式区分"已连接后等首事件"）再扩展。改动联测 test_responses_websocket。
 TIMEOUT_WAIT_PHASES = frozenset({"", "handshake"})
+MODEL_CALL_SUBMISSION_SKIPPED_EVENT = "submission_skipped_after_abandon"
+MODEL_CALL_NOT_SENT_EVENT = "not_sent"
 _TERMINAL_STATUSES = frozenset({"failed", "finished", "timed_out"})
 # to_summary 输出的状态分布键（顺序即输出顺序）；新增状态只改这里，在途/终态归类随之推导。
 _SUMMARY_STATUSES = ("started", "first_token", "finished", "failed", "timed_out")
@@ -248,6 +250,17 @@ class ModelCallRecord:
     # 从账本准入到物理工作项开始。早期取消或无需调度的账本可没有这个观测。
     backend_dispatch_wait_seconds: float | None = None
 
+    @property
+    def effect_outcome(self) -> str:
+        # 不能用“没有 HTTP 观察”反推没发送；只有发送边界明确拒绝才有这个结论。
+        if self.status not in {"failed", "timed_out"} or self.provider_attempt_count:
+            return ""
+        if self.first_token_at is not None or self.provider_usage_reported:
+            return ""
+        if MODEL_CALL_SUBMISSION_SKIPPED_EVENT in self.events or MODEL_CALL_NOT_SENT_EVENT in self.events:
+            return "not_started"
+        return ""
+
     def elapsed_to_token(self, observed_at: float) -> float:
         return max(0.0, observed_at - self.started_at - (self.backend_dispatch_wait_seconds or 0.0))
 
@@ -304,6 +317,7 @@ class ModelCallRecord:
             "idle_silence_seconds": self.idle_silence_seconds,
             "error_type": self.error_type,
             "error_code": self.error_code,
+            **({"effect_outcome": outcome} if (outcome := self.effect_outcome) else {}),
             "provider_attempt_count": self.provider_attempt_count,
             "provider_attempts": [dict(item) for item in self.provider_attempts],
             "is_probe": self.is_probe,

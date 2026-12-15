@@ -241,6 +241,7 @@ _CLIENT_MESSAGES = {
     "CONVERSATION_TASK_BINDING_CONFLICT": "这次没能确认正在执行的是哪个任务，为避免重复操作，已暂停处理。",
     "GATEWAY_HISTORY_RECOVERY_PROOF_UNAVAILABLE": "上次操作的结果还不确定，这次没有再次调用模型，请不要重复提交。",
     "LOCAL_MODEL_STORE_BUSY": "本地存储一直繁忙，本次模型请求未发送，已停止等待。",
+    "MODEL_CALL_ABANDONED_BEFORE_SEND": "本次模型请求已停止，未发送。之前的操作可能已生效，请不要重复提交。",
     "MODEL_PREFLIGHT_TIMEOUT": "没能及时确认任务状态，本次模型请求未发送，已停止等待。",
     "RUNTIME_DB_RECOVERY_DEFERRED": "服务暂时无法确认任务状态，已暂停处理，请不要重复提交。",
     "RUNTIME_DB_RECOVERY_REQUIRED": "服务没能自动恢复，任务已暂停，请不要重复提交。",
