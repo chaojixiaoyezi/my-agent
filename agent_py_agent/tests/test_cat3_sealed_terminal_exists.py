@@ -179,6 +179,60 @@ def test_unified_json_reader_still_reads_sealed_body(sealed):
     assert response.load_error is None and response.payload == sealed.response
 
 
+def test_receipt_only_projection_uses_verified_archive_version(sealed):
+    paths = sealed.paths
+    canonical = paths.terminal / f'{sealed.key}.json'
+    assert sealed.index.is_file() and not (paths.receipt_archive / 'segments').exists()
+    [segment] = paths.receipt_archive.glob('receipts-seg-*.jsonl')
+    body = archive.lookup_sealed_receipt(paths, f'requests/terminal/{canonical.name}')
+    expected = {'size': len(body), 'mtime_ns': segment.stat().st_mtime_ns}
+    assert recovery._required_terminal_stamp(canonical) == expected
+    # 新写口启用后，其他键已有新段也不改变本键的来源。
+    runtime_file_retention._publish(paths, [('responses', 'other.json', b'{}', 1)],
+                                    legacy=False, now=100, period='day', max_bytes=0)
+    assert recovery._required_terminal_stamp(canonical) == expected
+    assert not canonical.exists()
+    assert recovery._terminal_projection_file_stamp(paths.terminal / 'missing.json') == {'size': 0, 'mtime_ns': 0}
+
+
+def test_new_frame_mismatch_never_uses_intact_older_receipt(sealed, monkeypatch):
+    paths = sealed.paths
+    canonical = paths.terminal / f'{sealed.key}.json'
+    body = archive.lookup_sealed_receipt(paths, f'requests/terminal/{canonical.name}')
+    members = [('requests/terminal', canonical.name, body, 123)]
+    rows, _ = runtime_file_retention._publish(paths, members, legacy=False, now=100, period='day', max_bytes=0)
+    assert recovery._required_terminal_stamp(canonical) == {'size': len(body), 'mtime_ns': 123}
+    with pytest.raises(DataCorruptionError, match='segment_stamp_mismatch'):
+        runtime_file_retention._verify_publication(paths, [('requests/terminal', canonical.name, body, 124)], rows)
+    decode = runtime_file_retention._decode
+
+    def mismatched(frame, **kwargs):
+        record, raw = decode(frame, **kwargs)
+        return dict(record, original_relpath='requests/terminal/other.json'), raw
+
+    monkeypatch.setattr(runtime_file_retention, '_decode', mismatched)
+    with pytest.raises(recovery._TerminalStampUnavailable) as error:
+        recovery._required_terminal_stamp(canonical)
+    assert isinstance(error.value.__cause__, DataCorruptionError)
+
+
+@pytest.mark.parametrize('fault', ['generation', 'permission'])
+def test_unverified_archive_does_not_supply_a_stamp(sealed, monkeypatch, fault):
+    canonical = sealed.paths.terminal / f'{sealed.key}.json'
+    if fault == 'generation':
+        # 模拟读完记录时正式段名已经换代，已打开的句柄仍能读出完整旧正文。
+        monkeypatch.setattr(archive, '_receipt_generation', lambda *_a, **_kw: None)
+    else:
+        def denied(*_a, **_kw):
+            raise PermissionError('synthetic archive unavailable')
+
+        monkeypatch.setattr(runtime_file_retention, 'lookup_gateway_terminal_segment', denied)
+    with pytest.raises(recovery._TerminalStampUnavailable) as error:
+        recovery._terminal_projection_file_stamp(canonical)
+    assert isinstance(error.value.__cause__, DataCorruptionError if fault == 'generation' else PermissionError)
+    assert not canonical.exists()
+
+
 @pytest.mark.parametrize('corrupt', [False, True])
 def test_admission_does_not_reuse_terminal_processing(sealed, corrupt):
     from agent_py_agent.agent.gateway_parts.queue_service import claim_request

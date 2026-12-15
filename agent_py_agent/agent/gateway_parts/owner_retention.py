@@ -1293,6 +1293,18 @@ def _packed_terminal_bytes(paths, relative, deadline, *, wait_for_index: bool = 
                                            wait_for_index=wait_for_index)
 
 
+def lookup_sealed_terminal_stamp(paths, directory, name, *, deadline):
+    """新段明确无此键才查旧回执；正文读口允许的损坏回退不能用于确认指纹。"""
+    from .runtime_file_retention import lookup_gateway_terminal_segment
+
+    stamp = lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline, stamp_only=True)
+    if stamp is not None:
+        return stamp
+    relative = f'{directory}/{name}'
+    row = _sealed_receipt_row(paths, relative, deadline=deadline)
+    return _read_sealed_receipt_row(paths, relative, row, deadline=deadline, stamp_only=True)
+
+
 def _lookup_legacy_sealed_receipt(paths, relative, *, deadline):
     row = _sealed_receipt_row(paths, relative, deadline=deadline)
     return _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
@@ -1318,7 +1330,7 @@ def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True, deadl
     return _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
 
 
-def _read_sealed_receipt_row(paths, relative, row, *, deadline, isolate_permission=False):
+def _read_sealed_receipt_row(paths, relative, row, *, deadline, isolate_permission=False, stamp_only=False):
     if row is None:
         return None
     segment, offset, length, digest = row
@@ -1328,7 +1340,8 @@ def _read_sealed_receipt_row(paths, relative, row, *, deadline, isolate_permissi
             or not 0 < length <= 2 * _RECEIPT_MAX_FILE_BYTES):
         raise DataCorruptionError('gateway_archive_index_invalid')
     check_io_deadline(deadline)
-    directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
+    parents = [] if stamp_only else None
+    directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True, observations=parents)
     descriptor = -1
     try:
         descriptor = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -1358,6 +1371,16 @@ def _read_sealed_receipt_row(paths, relative, row, *, deadline, isolate_permissi
                 or record.get('digest') != digest or hashlib.sha256(body).hexdigest() != digest):
             raise DataCorruptionError('gateway_archive_record_hash_mismatch')
         check_io_deadline(deadline)
+        if stamp_only:
+            # 旧段不含原件 mtime。只在路径仍指向刚核过摘要的已提交段时，用段时间提示投影新鲜度。
+            try:
+                current = _committed_receipt_segment_generation(paths, relative, segment)
+            except _ReceiptArchiveRecordUnreadable as exc:
+                raise DataCorruptionError("gateway_archive_segment_stamp_unreadable") from exc
+            if current != (tuple(parents), _receipt_segment_stamp(after), after.st_ctime_ns):
+                raise _ReceiptArchiveRecordChanged("gateway_archive_segment_changed_during_read")
+            check_io_deadline(deadline)
+            return {"size": len(body), "mtime_ns": after.st_mtime_ns}
         return body
     except PermissionError as error:
         if isolate_permission:

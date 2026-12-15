@@ -62,7 +62,7 @@ from .io import (
 )
 from .logging import _report_gateway_side_effect_error, log_gateway_payload
 from .loop_health import segment_stage
-from .owner_retention import gateway_terminal_exists
+from .owner_retention import gateway_terminal_exists, lookup_sealed_terminal_stamp
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .recovery_pending_index import RecoveryPendingIndex, projection_file_stamp
 from .request_owner_binding import (
@@ -1855,18 +1855,17 @@ def _terminal_projection_file_stamp(path: Path) -> dict[str, int]:
     try:
         stat = path.stat()
     except FileNotFoundError:
-        from .runtime_file_retention import lookup_gateway_terminal_segment
         if path.parent.name in ("terminal", "done", "failed") and path.parent.parent.name == "requests":
             root, directory = path.parent.parent.parent, f"requests/{path.parent.name}"
         elif path.parent.name == "responses":
             root, directory = path.parent.parent, "responses"
         else:
             return {"size": 0, "mtime_ns": 0}
-        if path.suffix == ".json" and (root / "archive" / "segments").is_dir():
+        if path.suffix == ".json":
             try:
-                stamp = lookup_gateway_terminal_segment(gateway_paths_from_root(root), directory, path.name,
-                                                        deadline=gateway_cleanup_deadline(), stamp_only=True)
-            except DataCorruptionError as exc:
+                stamp = lookup_sealed_terminal_stamp(gateway_paths_from_root(root), directory, path.name,
+                                                     deadline=gateway_cleanup_deadline())
+            except (DataCorruptionError, ValueError, FileNotFoundError, PermissionError) as exc:
                 raise _TerminalStampUnavailable(path) from exc
             if stamp is not None:
                 if not _valid_terminal_stamp(stamp):
