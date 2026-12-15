@@ -1850,10 +1850,30 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                 # 暂时故障也推进本轮游标。未完成的请求仍在正式待处理表中，下轮重验。
                 return True
 
+            def next_due(stream_only, after):
+                return db.execute("SELECT completed_at,name FROM terminal_cohort WHERE stream_only=? "
+                                  "AND completed_at<? AND (completed_at,name)>(?,?) "
+                                  "ORDER BY completed_at,name LIMIT 1", (stream_only, before, *after)).fetchone()
+
+            # 首片仍走原巡检；长目录或旧索引跨片时，已发布主件的到期投影不必等到目录尾。
+            # 预取续点独立于轮尾复核：本轮稍后才移走的主件仍要在轮尾取得一次清退机会。
+            early_after = state.get("early_after", (0, ""))
+            early_count = 0
+            if (idx < len(directories) and (idx or cursor or pending or seed_after)
+                    and allow_unlink and not replay_pending and not replay_ready and not state.get("sweep_first")):
+                for _ in range(max(1, min(32, max_entries // 2))):
+                    if time.monotonic() >= deadline:
+                        break
+                    row = next_due(0, early_after)
+                    if row is None or not retire_cohort(row[1], 0):
+                        break
+                    early_after = row
+                    early_count += 1
+
             # 老索引只按原主键补登一页。结束后常规回收只遍历到期待清理键。
-            if seed_after is not None:
+            if seed_after is not None and early_count < max_entries:
                 names = db.execute("SELECT name FROM files WHERE directory='requests/terminal' AND name>? "
-                                   "ORDER BY name LIMIT ?", (seed_after, min(max_entries, 32))).fetchall()
+                                   "ORDER BY name LIMIT ?", (seed_after, min(max_entries - early_count, 32))).fetchall()
                 for (name,) in names:
                     if time.monotonic() >= deadline:
                         break
@@ -1880,9 +1900,7 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                     stream_only = idx - len(directories)
                     row = None
                     if not stream_only or writers_drained:
-                        row = db.execute("SELECT completed_at,name FROM terminal_cohort WHERE stream_only=? "
-                                         "AND completed_at<? AND (completed_at,name)>(?,?) "
-                                         "ORDER BY completed_at,name LIMIT 1", (stream_only, before, *cohort_after)).fetchone()
+                        row = next_due(stream_only, cohort_after)
                     if row is None:
                         cohort_after = (0, "")
                         if not stream_only:
@@ -1941,6 +1959,11 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
             state = dict(directory=idx, cursor=cursor, pending=pending, finished=finished,
                          cohort_after=cohort_after, seed_after=seed_after, replay_pending=replay["pending"],
                          replay_ready=replay_ready)
+            if idx < len(directories) and not result["complete"] and early_after[1]:
+                state["early_after"] = early_after
+                # 一条预算或单个大件已耗光时间时，下片一定先续原巡检。
+                if early_count and result["scanned_entries"] == early_count:
+                    state["sweep_first"] = True
             # 时间只属于未发表的回放批次。空队列不能让每次安静扫描都重写游标。
             if replay["pending"]:
                 state["replay_time"] = replay_time
