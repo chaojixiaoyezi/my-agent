@@ -197,15 +197,15 @@ def test_recovery_preserves_terminal_history_committed_before_store_failure(tmp_
     case = _case(tmp_path)
     run = _dead_run(case, monkeypatch)
     claim = case.repo.get_active_run(run["run_id"])
-    writer = repository_module.write_json_file_atomic_unlocked
+    writer = repository_module.write_text_file_atomic_unlocked
 
     def fail_rename(*_args, **_kwargs):
         raise OSError(errno.EIO, "合成替换失败")
 
-    monkeypatch.setattr(repository_module, "write_json_file_atomic_unlocked", fail_rename)
+    monkeypatch.setattr(repository_module, "write_text_file_atomic_unlocked", fail_rename)
     with pytest.raises(OSError):
         case.repo.finish_run(run["run_id"], claim["claim_id"], SchedulerRunFinish(status="done", now=1070))
-    monkeypatch.setattr(repository_module, "write_json_file_atomic_unlocked", writer)
+    monkeypatch.setattr(repository_module, "write_text_file_atomic_unlocked", writer)
     assert case.repo.get_active_run(run["run_id"]) is not None
     assert case.repo.recover_interrupted_executions(now=1090) == [run["run_id"]]
     history, errors = case.repo.history()

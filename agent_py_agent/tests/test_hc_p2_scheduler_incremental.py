@@ -104,7 +104,7 @@ def test_warm_renewal_writes_only_clock_pages(tmp_path, monkeypatch, definitions
 
     monkeypatch.setattr(repo._claim_clock, "renew", measure)
     monkeypatch.setattr(repository, "_read_store_bytes", unexpected)
-    monkeypatch.setattr(repository, "write_json_file_atomic_unlocked", unexpected)
+    monkeypatch.setattr(repository, "write_text_file_atomic_unlocked", unexpected)
     monkeypatch.setattr(repo, "_new_history_rows_unlocked", unexpected)
     monkeypatch.setattr(due_index, "_due_components", unexpected)
 

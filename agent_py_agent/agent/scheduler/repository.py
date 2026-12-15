@@ -46,7 +46,6 @@ from ..common.heartbeat import process_start_time, start_time_relation
 from ..common.json_io import (
     check_io_deadline,
     locked_json_path,
-    write_json_file_atomic_unlocked,
     write_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
@@ -3452,7 +3451,7 @@ class _SchedulerStoreSupport:
     # 函数用途: 持久化当前owner账本与可重建的有界历史查询投影。
     def _encode_store_write(self, store):
         now = store["updated_at"] = time.time()
-        text = json.dumps(persisted_store(store), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        text = _store_text(store)
         checks = watchdog.due_entries(store, compute_next_run)
         return _SchedulerStoreEncoding(text, _store_text_bytes(text), _due_components(store, now=now, round_checks=checks), checks)
 
@@ -3492,8 +3491,7 @@ class _SchedulerStoreSupport:
             if _history_file_stamp(self.history_path) != history_source:
                 raise SchedulerHistoryIndexPending()
         if prepared is None:
-            persisted = persisted_store(store)
-            store_blob = json.dumps(persisted, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            store_blob = _store_text(store)
             store_bytes = _store_text_bytes(store_blob)
         else:
             store_blob, store_bytes = prepared.text, prepared.data
@@ -3545,10 +3543,7 @@ class _SchedulerStoreSupport:
         if preimage_pending:
             capture_store_preimage(self.root)
         self._store_preimage_ready = True
-        if prepared is None and _SCHEDULER_TICK_DEADLINE.get() is None:
-            write_json_file_atomic_unlocked(self.store_path, persisted)
-        else:
-            write_text_file_atomic_unlocked(self.store_path, store_blob)
+        write_text_file_atomic_unlocked(self.store_path, store_blob)
         self._invalidate_store_payload()
         generation = None
         if _SCHEDULER_TICK_DEADLINE.get() is not None:
@@ -4889,6 +4884,12 @@ def _scheduler_store_changed():
         error_code="SCHEDULER_STORE_CHANGED",
         details={"effect_outcome": "not_started", "next_action": "保留候选页，从当前账本复核后重试。"},
     )
+
+
+# LLM: 旧投递可能以原 ID 重装，接收回执也核对安装前的定义，删除行不能因请求号为空就整行移走。
+# 函数用途: 原 v1 落盘映射只去缩进和分隔空格；配额、发表和调度拍缓存共用同一次 JSON 编码。
+def _store_text(store):
+    return json.dumps(persisted_store(store), ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
 
 
 def _store_text_bytes(text):
