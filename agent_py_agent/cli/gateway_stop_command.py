@@ -71,7 +71,15 @@ def run_gateway_stop(args, cli, *, handover=None) -> int:
         return 0
 
     # 普通停止冻结首次读到的原代身份，投递时仍由原 PID 写锁内的完整核验裁决。
-    registration = daemon_control.read_pid_record_report(paths.pid)
+    try:
+        slot_wait = getattr(args, "timeout", None)
+        slot_budget = STOP_BUDGET_SECONDS
+        if type(slot_wait) in (int, float):
+            slot_budget = min(slot_budget, max(0.0, slot_wait))
+        registration = daemon_control.read_stop_registration(paths.pid, deadline=started_at + slot_budget)
+    except OSError as exc:
+        print(f"未确认 Gateway 启动登记（{type(exc).__name__}），请核实原实例状态。", file=sys.stderr)
+        return 2
     bound = daemon_metadata.complete_process_identity(registration.payload)
     if registration.load_error or (paths.pid.exists() and (
         not bound or registration.payload.get("kind") != "my-agent-gateway"
@@ -121,6 +129,10 @@ def run_gateway_stop(args, cli, *, handover=None) -> int:
     if cli.wait_for_pid_exit(pid, timeout):
         print(f"gateway stopped pid={pid}")
         return finish()
+    if registration.payload.get("status") == "starting":
+        # 可能尚未安装信号处理器；只等同代协作退出，不将未证实的退出当成成功。
+        print(f"gateway stop requested but still running or exit unconfirmed pid={pid}", file=sys.stderr)
+        return 2
     # 既不重置单调时钟的绝对截止，也不把第一段已给出的等待份额再分配一次。
     term_deadline = min(deadline, time.monotonic() + STOP_BUDGET_SECONDS - timeout)
     if cli._force_kill_gateway(cli, paths, pid, stop_payload.get("target_process"), deadline=term_deadline):

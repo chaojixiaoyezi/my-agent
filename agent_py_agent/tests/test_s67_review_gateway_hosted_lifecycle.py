@@ -13,6 +13,7 @@ from agent_py_agent.agent.gateway_parts import (
     standalone_lifecycle,
     standalone_sources,
 )
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.llm_scale import gateway_transport_admission
 from agent_py_agent.agent.observability import log_volume_rotation
 from agent_py_agent.cli import common as cli_common
@@ -26,18 +27,20 @@ def gateway_run(monkeypatch, tmp_path):
     events: list[tuple[str, object]] = []
     behavior = {"predecessor_exited": True, "lock_refused": False}
     lock = {"held": False}
+    original_guard = standalone_lifecycle.standalone_lifecycle_guard
 
     @contextmanager
     def lifecycle_guard(root):
         if behavior["lock_refused"]:
             raise standalone_lifecycle.StandaloneLifecycleUnavailable("lock held by another gateway")
-        lock["held"] = True
-        events.append(("lock", "acquired"))
-        try:
-            yield SimpleNamespace(root=root)
-        finally:
-            lock["held"] = False
-            events.append(("lock", "released"))
+        with original_guard(root) as held:
+            lock["held"] = True
+            events.append(("lock", "acquired"))
+            try:
+                yield held
+            finally:
+                lock["held"] = False
+                events.append(("lock", "released"))
 
     def serve(_args, _lifecycle):
         events.append(("serve", cp.is_gateway_hosted()))
@@ -58,7 +61,7 @@ def gateway_run(monkeypatch, tmp_path):
     monkeypatch.setattr(log_volume_rotation, "install_daemon_log_rotation", noop)
     monkeypatch.setattr(gateway_log_stamp, "install_gateway_log_timestamps", noop)
     monkeypatch.setattr(standalone_lifecycle, "standalone_lifecycle_guard", lifecycle_guard)
-    monkeypatch.setattr(cli_common, "cold_gateway_paths", lambda _args: SimpleNamespace(root=tmp_path))
+    monkeypatch.setattr(cli_common, "cold_gateway_paths", lambda _args: gateway_paths_from_root(tmp_path))
     monkeypatch.setattr(standalone_sources, "require_standalone_sources", noop)
 
     def startup_retirement(_paths, _lifecycle, *, recheck_inventory):

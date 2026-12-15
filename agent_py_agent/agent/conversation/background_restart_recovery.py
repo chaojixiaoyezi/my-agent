@@ -7,6 +7,7 @@ from pathlib import Path
 
 from ..common.heartbeat import start_fingerprint_is_valid
 from ..common.opaque_id import is_opaque_id
+from ..common.startup_checkpoint import startup_checkpoint
 from ..gateway_parts.daemon_metadata import complete_process_identity, process_identity_is_live
 from ..gateway_parts.restart_service import COMPLETED_SCHEMA, update_checkpoint_ready
 from ..runtime_db.recovery_guard import RUNTIME_WRITE_BUSY_TIMEOUT_MS
@@ -56,6 +57,7 @@ def recover_background_handoff(agent, marker: dict | None) -> dict:
         report["rejected"].append({"reason": "background_predecessor_unconfirmed"})
         return report
     for ref in refs:
+        startup_checkpoint(paced=True)
         if isinstance(ref, dict) and (ref.get("curator") is True or ref.get("reselect_lane") is True):
             continue
         if not _valid_ref(ref, identity):
@@ -95,6 +97,7 @@ def recover_update_pages(agent, marker, *, limit):
     count = 0
     for due in (True, False):
         for ref in marker["update_resume_refs"]:
+            startup_checkpoint(paced=True)
             if not isinstance(ref, dict) or not _key(ref.get("claim_id")) or not _key(ref.get("pending_wake")):
                 raise RuntimeError("更新交接引用不完整")
             if (ref.get("scheduler_claim") is not None) != due:

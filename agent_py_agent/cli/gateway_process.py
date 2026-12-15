@@ -32,7 +32,6 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from contextvars import copy_context
 from dataclasses import dataclass, replace
-from functools import partial
 from pathlib import Path
 
 from ..agent.auth.configuration import (
@@ -42,6 +41,7 @@ from ..agent.auth.configuration import (
 from ..agent.auth.configuration import (
     build_gateway_auth_middleware as _build_gateway_auth_middleware,
 )
+from ..agent.common.startup_checkpoint import startup_checkpoint
 from ..agent.conversation.background_shutdown import SHUTDOWN_WAIT_SECONDS
 from ..agent.gateway_parts import (
     GatewayPaths,
@@ -65,10 +65,12 @@ from ..agent.gateway_parts.background_resource_report import (
     background_store_root,
     begin_gateway_mcp_drain,
     freeze_settled_leftover_processes,
-    gateway_memory_tracing,
     list_running_background_processes,
     open_gateway_mcp_pool,
     stop_background_processes,
+)
+from ..agent.gateway_parts.background_resource_report import (
+    gateway_memory_tracing as gateway_memory_tracing,
 )
 from ..agent.gateway_parts.daemon_control import (
     build_process_identity,
@@ -108,12 +110,16 @@ from ..agent.gateway_parts.request_worker import AdmissionLimits
 from ..agent.gateway_parts.restart_service import _POLL_SECONDS as _RESTART_POLL_SECONDS
 from ..agent.gateway_parts.restart_service import (
     measure_restart_startup,
-    restart_startup_timing,
     update_checkpoint_requested,
+)
+from ..agent.gateway_parts.restart_service import (
+    restart_startup_timing as restart_startup_timing,
 )
 from ..agent.gateway_parts.standalone_lifecycle import record_standalone_stop_observation
 from ..agent.gateway_parts.standalone_stop_writer import (
-    recheck_stop_inventory,
+    recheck_stop_inventory as recheck_stop_inventory,
+)
+from ..agent.gateway_parts.standalone_stop_writer import (
     record_standalone_stop,
 )
 
@@ -131,7 +137,7 @@ from ..agent.settings.config import AgentConfig
 from ..agent.settings.config_io import format_config_parse_diagnostic
 from . import gateway_restart_handover
 from .common import ROOT, make_agent, make_lightweight_cli_agent_context
-from .gateway_host_guard import mark_hosting_gateway_process
+from .gateway_host_guard import mark_hosting_gateway_process as mark_hosting_gateway_process
 from .gateway_host_guard import refuse_stopping_hosting_gateway as refuse_stopping_hosting_gateway
 from .gateway_loops import (
     _gateway_background_main_loop,
@@ -148,8 +154,20 @@ from .gateway_restart_handover import (
     hand_over_to_successor,
     safe_restart_from_cli,
     take_restart_marker,
-    wait_for_predecessor_exit,
 )
+from .gateway_restart_handover import (
+    wait_for_predecessor_exit as wait_for_predecessor_exit,
+)
+from .gateway_run_command import (
+    _cmd_gateway_run_timed as _cmd_gateway_run_timed,
+)
+from .gateway_run_command import (
+    _initialize_capacity_profile as _initialize_capacity_profile,
+)
+from .gateway_run_command import (
+    _isolate_gateway_package_path as _isolate_gateway_package_path,
+)
+from .gateway_run_command import run_gateway
 from .gateway_service import (
     install_service,
     uninstall_service,
@@ -220,23 +238,6 @@ def _record_gil_state(stage: str) -> None:
         stage, enabled, disabled_build,
         extra={"gil_stage": stage, "gil_enabled": enabled, "gil_disabled_build": disabled_build},
     )
-
-
-# LLM: select.select 已清零（S0-2）之后才能抬高 NOFILE；setrlimit 失败只记原因并逐级回退，绝不阻断启动。
-# 函数用途: 启动时测一次宿主容量（CPU/内存/NOFILE）并提升 NOFILE 软限，结果写日志，/status 读同一份画像。
-def _initialize_capacity_profile() -> None:
-    from ..agent.common.capacity_profile import initialize_capacity_profile
-
-    profile = initialize_capacity_profile()
-    nofile = profile["inputs"]["nofile"]
-    facts = (profile["inputs"]["cpu"]["value"], profile["inputs"]["memory"]["bytes"],
-             nofile.get("before"), nofile.get("effective"), nofile.get("usable"), nofile.get("reason"))
-    logging.getLogger(__name__).info(
-        "gateway capacity profile cpus=%s memory_bytes=%s nofile=%s->%s usable=%s reason=%s", *facts,
-        extra={"capacity_profile": profile},
-    )
-    # 默认日志级别会滤掉 INFO；与 [gateway-run] 一样直接写一行状态，保证启动日志里总能看到。
-    print("[gateway-capacity-profile] cpus=%s memory_bytes=%s nofile=%s->%s usable=%s reason=%s" % facts, flush=True)
 
 
 # LLM: S3-6：容量画像就绪之后一次性生效 SQLite 上限，现值为下限；运行时 SQLite 未修 WAL-reset 时连接上限保持现值。
@@ -336,14 +337,16 @@ class _GatewayServiceTermination:
 # 保存本代 Gateway 的进程身份和日志起点。
 def _gateway_run_context_from_args(request: _GatewayRunBuildRequest) -> GatewayRunContext:
     args = request.args
+    boot = getattr(args, "_gateway_startup", None)
+    startup = GatewayStartupRecovery(ProcessingRecoveryScan(), launch=boot)
     return GatewayRunContext(
         agent=request.agent,
         paths=request.paths,
         config_path=Path(args.config),
         log_start_offset_bytes=_gateway_log_size(request.paths.log),
-        process_identity=build_process_identity(),
-        process_started_at=time.time(),
-        startup_recovery=GatewayStartupRecovery(ProcessingRecoveryScan()),
+        process_identity=build_process_identity() if boot is None else dict(boot.process_identity),
+        process_started_at=time.time() if boot is None else boot.process_started_at,
+        startup_recovery=startup,
     )
 
 
@@ -438,10 +441,15 @@ def _unidentified_stale_attempts(repo: object) -> list[str]:
 # 函数用途: 先阻止两个 Gateway 重叠运行，再创建目录、调和崩溃遗留（安全重启接班时立即续跑）并写入 starting 状态。
 def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_RESTART_MARKER):
     pid = os.getpid()
-    existing_pid = get_running_pid(paths.pid)
-    if existing_pid and existing_pid != pid:
-        raise RuntimeError(f"gateway already running pid={existing_pid}")
+    boot = getattr(getattr(context, "startup_recovery", None), "launch", None)
+    if boot is not None:
+        boot.require_owned()
+    else:
+        existing_pid = get_running_pid(paths.pid)
+        if existing_pid and existing_pid != pid:
+            raise RuntimeError(f"gateway already running pid={existing_pid}")
     _ensure_recovery_dirs(paths)
+    startup_checkpoint()
     restart_marker = take_restart_marker(paths) if restart_marker is _UNSET_RESTART_MARKER else restart_marker
     if restart_marker and (restart_marker.get("cleanup_result") or {}).get("status") == "safe_background_handoff":
         from ..agent.conversation.background_restart_recovery import recover_background_handoff
@@ -450,6 +458,7 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
         # 接班恢复成功前保留原标记。未结清时不能先让通用死亡恢复把运行标为 unknown。
         with measure_restart_startup("epoch_transfer"):
             resume = recover_background_handoff(agent, restart_marker)
+            startup_checkpoint()
             if resume["rejected"]:
                 logging.getLogger(__name__).warning(
                     "GATEWAY_BACKGROUND_HANDOFF_REJECTED request_id=%.96r count=%d reasons=%s",
@@ -483,6 +492,7 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
 
             check_update_predecessor(restart_marker)
         report = processing_page()
+        startup_checkpoint()
         if checkpoint:
             # 正常宿主只做首个用户页，其余沿原游标交给恢复车道，不按后台引用数量追加启动工作。
             if startup is None and scan.more:
@@ -503,6 +513,7 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
         startup.failed = recovery["failed"]
     requeued = recovery["requeued"]
     attempt_recovery = _recover_gateway_stale_attempts(agent)
+    startup_checkpoint()
     from ..agent.gateway_parts.gateway_state_bounds import fit_or_refuse
 
     # GW-18/C1：starting 也是新状态，携带的完成标记 cleanup_result 先投影并按写预算核对；拒写时不写 PID 与 state。
@@ -521,8 +532,11 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
         "process_identity": dict(context.process_identity) if context is not None else build_process_identity(),
         **_restart_state_fields(restart_marker),
     })
-    write_pid_record(paths.pid, process_identity=starting["process_identity"], started_at=starting["started_at"])
-    write_json_file_atomic(paths.state, starting)
+    if boot is None:
+        write_pid_record(paths.pid, process_identity=starting["process_identity"], started_at=starting["started_at"])
+        write_json_file_atomic(paths.state, starting)
+    else:
+        boot.publish(starting)
     print(f"[gateway-run] status=starting pid={pid}", flush=True)
     return requeued, pid
 
@@ -532,9 +546,13 @@ def _finish_uncoordinated_user_pages(agent, scan, processing_page, report):
     budget = _gateway_ready_budget_seconds(agent, None)
     stalled_until = time.monotonic() + budget
     while scan.more:
+        startup_checkpoint()
         delay = scan.confirmation_delay()
         if delay:
-            time.sleep(min(delay, max(0.0, stalled_until - time.monotonic())))
+            until = min(time.monotonic() + delay, stalled_until)
+            while (remaining := until - time.monotonic()) > 0:
+                time.sleep(min(_RESTART_POLL_SECONDS, remaining))
+                startup_checkpoint()
         if time.monotonic() >= stalled_until:
             raise TimeoutError("用户回合恢复持续未推进，已保留更新交接标记。请核对处理目录的可用性后重试。")
         extra = processing_page()
@@ -557,6 +575,7 @@ def _resume_update_checkpoint(agent, paths, marker):
     limit = getattr(agent.config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries)
     with measure_restart_startup("epoch_transfer"):
         for page in recover_update_pages(agent, marker, limit=limit):
+            startup_checkpoint()
             if page["rejected"]:
                 logging.getLogger(__name__).warning(
                     "gateway_update_recovery_deferred request_id=%.96r count=%d reasons=%s",
@@ -586,6 +605,7 @@ class _GatewayHostStop(threading.Event):
         super().__init__()
         self.cancel_active = True
         self.planned_handover = False
+        self.startup_stop = None
         self.pending_http_stop: threading.Thread | None = None
         self.natural_drain_deadline: float | None = None
         self.cleanup_deadline: float | None = None
@@ -676,6 +696,9 @@ class _GatewayHostStop(threading.Event):
 
 # 在本进程内启动请求、后台和心跳服务。
 def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=None):
+    boot = getattr(getattr(request.context, "startup_recovery", None), "launch", None)
+    if boot is not None:
+        boot.require_owned()
     open_gateway_mcp_pool()
     _record_gil_state("startup")
     _record_runtime_manifest()
@@ -713,16 +736,37 @@ def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=N
     # 就绪信号只能在这里之后发：heartbeat 一旦写了 "running"，父进程 start
     # 就认定网关就绪。若在 HTTP bind 之前启动 heartbeat 线程，绑定失败崩溃时
     # start 会对一个已死的网关谎报成功（旧时序：heartbeat 先写 running，再 bind）。
+    if boot is not None:
+        boot.serving = True
     try:
         with measure_restart_startup("listener_ready"):
-            request_thread.start()
-            background_thread.start()
-            http_server = _start_gateway_http(agent, paths, http_port)
+            if boot is not None:
+                stop_event.startup_stop = boot.pending_stop()
+            if stop_event.startup_stop is None:
+                request_thread.start()
+                background_thread.start()
+                if boot is not None:
+                    stop_event.startup_stop = boot.pending_stop()
+            else:
+                context.startup_recovery.scan.close()
+            if stop_event.startup_stop is None:
+                http_server = _start_gateway_http(agent, paths, http_port)
+            elif http_port > 0:
+                from ..agent.attempt.sandbox import unregister_gateway_bound_port
+
+                unregister_gateway_bound_port(http_port)
             binding = getattr(context, 'stop_lane_binding', None)
             if binding is not None:
                 router = getattr(getattr(http_server, 'server', None), '_lanes', None)
                 binding.set_result(router if router and router._stop_executor else None)
             request = replace(request, http_server=http_server)
+            if boot is not None:
+                stop_event.startup_stop = stop_event.startup_stop or boot.pending_stop()
+                if stop_event.startup_stop:
+                    stop_event.set()
+                    return stop_event, heartbeat_thread, request_thread, background_thread, http_server
+                boot.ready()
+                context.startup_recovery.launch = None
             heartbeat_thread.start()
             state = {**_build_run_state(request, pid), **_restart_state_fields(restart_marker)}
             if not _commit_gateway_state(paths, state, context=context, pid=pid, replace=True):
@@ -1774,98 +1818,8 @@ def _preflight_required_local_credential(agent) -> None:
         raise GatewayLocalCredentialRequired(exc.reason_code) from None
 
 
-# LLM: 当前已导入安装根为唯一包根；仅移除包含同名包的外来路径，保留一般依赖，不清sys.modules或加载新代码。
-# 函数用途: 清理Gateway延迟导入前可能被cwd或PYTHONPATH混入的另一份源码。
-def _isolate_gateway_package_path() -> None:
-    installed = Path(__file__).resolve().parents[2]
-    retained = []
-    for entry in sys.path:
-        try:
-            root = Path(entry or os.curdir).resolve()
-            if root != installed and (root / "agent_py_agent").is_dir():
-                continue
-        except (OSError, ValueError, TypeError):
-            pass
-        retained.append(entry)
-    sys.path[:] = retained
-
-
-# LLM: 先清外来包根再写托管标记及构造Agent；不纠正已经被上层错误导入的包，子进程另以安全环境阻止cwd抢先。
-#   --after-pid 由安全重启的旧进程传入：先等旧进程退出再启动恢复；planned_restart 收尾后交给接班进程或服务管理器。
-# 生命周期锁和旧磁盘来源检查先于恢复及任务执行。
 def cmd_gateway_run(args) -> int:
-    from ..agent.common.runtime_manifest import refuse_free_threaded_tracemalloc
-
-    # S0-4：PYTHONTRACEMALLOC / -X tracemalloc 在 GIL 关闭时会让多线程分配死锁；入口第一步、单线程阶段就停掉。
-    refuse_free_threaded_tracemalloc()
-    with restart_startup_timing():
-        return _cmd_gateway_run_timed(args)
-
-
-def _cmd_gateway_run_timed(args) -> int:
-    with measure_restart_startup("import"):
-        _isolate_gateway_package_path()
-        from ..agent.observability.log_volume_rotation import install_daemon_log_rotation
-        from .common import frozen_gateway_arguments
-        from .gateway_log_stamp import install_gateway_log_timestamps
-
-    # S5-A：容量画像先于冻结配置测得，§2.2 键的 auto 才能在配置边界按本机派生（否则只会取现值）。
-    _initialize_capacity_profile()
-    args = frozen_gateway_arguments(args)
-    mark_hosting_gateway_process()
-    _apply_sqlite_capacity_limits(getattr(args, "_gateway_frozen_config", None))
-    _apply_core_resident_threads()
-    _apply_capacity_auto(getattr(args, "_gateway_frozen_config", None))
-    from ..agent.common.capacity_profile import gateway_hosted_scope
-
-    _install_health_meters()
-
-    install_daemon_log_rotation(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))
-    install_gateway_log_timestamps(os.environ.get("MY_AGENT_DAEMON_LOG_PATH"))
-    with measure_restart_startup("epoch_transfer"):
-        predecessor_exited = wait_for_predecessor_exit(int(getattr(args, "after_pid", 0) or 0))
-    from ..agent.gateway_parts.standalone_lifecycle import (
-        StandaloneLifecycleUnavailable,
-        standalone_lifecycle_guard,
-    )
-    from .common import cold_gateway_paths
-
-    if not predecessor_exited:
-        print(json.dumps({"ok": False, "error_code": "GATEWAY_PREDECESSOR_TIMEOUT"}), file=sys.stderr)
-        return 2
-    try:
-        paths = cold_gateway_paths(args)
-        with ExitStack() as stack:
-            with measure_restart_startup("epoch_transfer"):
-                lifecycle = stack.enter_context(standalone_lifecycle_guard(paths.root))
-            # T6-02：托管作用域只在持有生命周期锁期间生效。ExitStack 后进先出，停机回调在锁释放之前跑完；
-            #   拒绝启动（前任未退出、生命周期锁不可得）不进入托管作用域，也不跑停机回调。
-            stack.enter_context(gateway_hosted_scope())
-            from ..agent.gateway_parts.io import gateway_startup_retirement_scope
-            from ..agent.gateway_parts.standalone_sources import require_standalone_sources
-
-            require_standalone_sources(paths, lifecycle)
-            # 此时仍可读取上代原停止状态，且原生命周期锁会持续覆盖本次服务和清理。
-            stack.enter_context(gateway_startup_retirement_scope(
-                paths, lifecycle, recheck_inventory=partial(recheck_stop_inventory, paths, args._gateway_frozen_config),
-            ))
-            with measure_restart_startup("db_open"):
-                _heal_runtime_db_before_agent(args)
-            with gateway_memory_tracing(getattr(args, "_gateway_frozen_config", None)) as memory_tracing:
-                args._gateway_memory_trace = memory_tracing
-                from ..agent.concurrency.work_item_pool import gateway_work_item_retirement
-                from ..agent.llm_scale.gateway_transport_admission import (
-                    gateway_transport_binding,
-                )
-                frozen = args._gateway_frozen_config
-                with (
-                    gateway_transport_binding(paths.root, getattr(frozen, 'gateway_llm_inflight_limit', 0)),
-                    gateway_work_item_retirement(frozen),
-                ):
-                    return _run_standalone_gateway(args, lifecycle)
-    except StandaloneLifecycleUnavailable as exc:
-        print(json.dumps({"ok": False, "error_code": exc.error_code, "reason": str(exc)}, ensure_ascii=False), file=sys.stderr)
-        return 2
+    return run_gateway(args, sys.modules[__name__])
 
 
 def _heal_runtime_db_before_agent(args) -> None:
@@ -1896,8 +1850,15 @@ def _heal_runtime_db_before_agent(args) -> None:
 # 函数用途: 保持原认证、恢复、循环与收尾顺序，并保存本代真实身份。
 def _run_standalone_gateway(args, lifecycle) -> int:
     _tune_gateway_gil_switch_interval()
+    boot = getattr(args, "_gateway_startup", None)
+    startup_checkpoint()
     agent = make_agent(args)
+    if boot is not None:
+        boot.agent = agent
+        boot.check()
     paths = gateway_paths(agent)
+    if boot is not None and boot.paths.root != paths.root:
+        raise RuntimeError("Gateway 工作目录与原启动登记不同，请核对配置后重试。")
     paths.root.mkdir(parents=True, exist_ok=True)
     run_context = _gateway_run_context_from_args(_GatewayRunBuildRequest(agent, paths, args))
     # 凭据不可用必须先于恢复/线程退出；start() 仍复核同一 G1，防止预检后文件被替换。
@@ -1906,14 +1867,17 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     except (GatewayLocalCredentialRequired, AuthConfigurationError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    startup_checkpoint()
     for diagnostic in deployment_approval_migration_diagnostics(
         workspace_root=agent.root, home_root=agent.home_paths.root,
     ):
         print(format_config_parse_diagnostic(diagnostic), file=sys.stderr)
+    startup_checkpoint()
     restart_marker = take_restart_marker(paths)
     startup = getattr(run_context, "startup_recovery", None)
     try:
         requeued, pid = _cmd_gateway_run_setup(agent, paths, context=run_context, restart_marker=restart_marker)
+        startup_checkpoint()
     except BaseException:
         if startup is not None:
             startup.scan.close()
@@ -1951,7 +1915,9 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     # 接班前已核旧代身份，清退权仍封闭；只在发布本代就绪、唤醒到期轮次后调度全库盘点。
     from ..agent.gateway_parts.io import start_gateway_lock_inventory
 
-    start_gateway_lock_inventory(paths, lifecycle)
+    startup_stop = getattr(stop_event, "startup_stop", None)
+    if not startup_stop:
+        start_gateway_lock_inventory(paths, lifecycle)
     memory_tracing = getattr(args, "_gateway_memory_trace", None)
     memory_kwargs = {}
     if memory_tracing is not None:
@@ -1961,7 +1927,7 @@ def _run_standalone_gateway(args, lifecycle) -> int:
                 return None
             return {"schema": "gateway-memory.v1", "pid": os.getpid(), "observed_at": time.time(), **report}
         memory_kwargs["memory_report"] = memory_report
-    previous_signal_handlers = _install_gateway_signal_handlers(
+    previous_signal_handlers = {} if startup_stop else _install_gateway_signal_handlers(
         paths, _gateway_context_process_identity(run_context), **memory_kwargs,
     )
     exit_code = 0
@@ -1973,7 +1939,8 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     final_proof_deadline = None
     restart_publish_deadline = None
     try:
-        report = _run_gateway_service_loop(run_context, memory_tracing=memory_tracing)
+        report = ({"summary": "stop requested", "stop_request": startup_stop} if startup_stop
+                  else _run_gateway_service_loop(run_context, memory_tracing=memory_tracing))
         termination = _classify_gateway_service_return(run_context, report)
         if isinstance(report, dict):
             planned_marker = report.get("restart")

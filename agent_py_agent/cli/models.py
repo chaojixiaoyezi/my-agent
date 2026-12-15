@@ -93,6 +93,7 @@ class GatewayStartupRecovery:
     requeued: int = 0
     failed: int = 0
     ready_callback: Future[Callable[[], None]] = field(default_factory=Future, repr=False)
+    launch: Any = field(default=None, repr=False, compare=False)
 
 
 # LLM: This immutable value follows one exact Gateway process generation from setup through
