@@ -540,13 +540,14 @@ def model_call_summary(
     *,
     request_id: str = "",
     run_id: str = "",
+    include_model_usage: bool = False,
 ) -> dict[str, object]:
     ledger = getattr(agent, "_model_call_ledger", None)
     if not isinstance(ledger, ModelCallLedger):
         return _empty_model_call_summary()
     request_id = str(request_id or "").strip()
     run_id = str(run_id or "").strip()
-    cumulative = ledger.cumulative_summary(request_id=request_id, run_id=run_id)
+    cumulative = ledger.cumulative_summary(request_id=request_id, run_id=run_id, include_model_usage=include_model_usage)
     if cumulative is not None:
         return {"schema": "model_call_summary.v1", **cumulative}
     records = [
@@ -556,13 +557,13 @@ def model_call_summary(
     ]
     if not records:
         return _empty_model_call_summary()
-    return _retained_model_call_summary(records)
+    return _retained_model_call_summary(records, include_model_usage=include_model_usage)
 
 
 # LLM: 兼容入口只用于没有增量 scope 的保留明细；用量及用途规则复用原统计器，不维护第二份来源判断。
 # 函数用途: 为旧账本或测试注入生成兼容摘要，正常运行仍读取原累计容器。
-def _retained_model_call_summary(records: list[Any]) -> dict[str, object]:
-    return {"schema": "model_call_summary.v1", **summarize_model_call_records(records)}
+def _retained_model_call_summary(records: list[Any], *, include_model_usage: bool = False) -> dict[str, object]:
+    return {"schema": "model_call_summary.v1", **summarize_model_call_records(records, include_model_usage=include_model_usage)}
 
 
 # LLM: 空摘要同样包含用途分区和字段计次；沿用旧空 status_counts，不把无记录解释成失败或已报零。

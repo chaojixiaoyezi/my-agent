@@ -833,7 +833,7 @@ def settle_standalone_model_usage(request: object, *, source: str = "conversatio
         append = getattr(getattr(store, "model_usage", None), "append_snapshot_once", None)
         if not callable(append):
             return
-        summary = model_call_summary(agent, request_id=request.request_id, run_id=request.run_id)
+        summary = model_call_summary(agent, request_id=request.request_id, run_id=request.run_id, include_model_usage=True)
         count = int(summary.get("physical_model_attempt_count") or 0)
         if not count:
             return

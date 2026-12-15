@@ -621,7 +621,7 @@ def _current_model_call_summary(
     from .model.call_runtime import model_call_summary
 
     return model_call_summary(
-        agent,
+        agent, include_model_usage=True,
         request_id=str(getattr(ctx, "request_id", "") or run_request_id or ""),
         run_id=str(getattr(ctx, "run_id", "") or getattr(ctx, "task_id", "") or ""),
     )

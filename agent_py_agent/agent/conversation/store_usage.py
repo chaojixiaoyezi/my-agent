@@ -938,6 +938,7 @@ def _usage_summary_result(thread_id: str, state: dict[str, Any]) -> dict[str, An
         "event_count": state["count"],
         "provider": dict(state["provider"]),
         "estimated": dict(state["estimated"]),
+        **_model_usage_projection(state["calls"]),
         **({"purpose_breakdown": purposes,
             "purpose_totals_known": state["known"]} if purposes else {}),
     }
@@ -1038,6 +1039,17 @@ def _model_usage_snapshot_delta(
         delta[names_key] = names
         if counts is not None:
             delta[counts_key] = counts
+    # 同一模型既可能反复出现，也可能在尝试次数已经入账之后才完成。
+    # 只按完成计数的增量归属，不按名字列表或「最后一次尝试」分摊。
+    if include_purposes and ("usage_by_model" in snapshot or "usage_by_model" in prior):
+        current_models, prior_models = _model_usage_rows(snapshot), _model_usage_rows(prior)
+        groups = {}
+        for name in sorted(current_models.keys() | prior_models.keys()):
+            row = _usage_mapping_delta(current_models.get(name), prior_models.get(name), "usage_by_model")
+            if any(row.values()):
+                groups[name] = row
+        if groups:
+            delta["usage_by_model"] = groups
     snapshot_usage = snapshot.get("usage_breakdown")
     prior_usage = prior.get("usage_breakdown")
     delta["usage_breakdown"] = _usage_breakdown_delta(snapshot_usage, prior_usage)
@@ -1141,6 +1153,34 @@ def _purpose_usage_partition_has_value(usage: dict[str, Any]) -> bool:
     return False
 
 
+def _model_usage_rows(summary: dict[str, Any]) -> dict[str, dict[str, int]]:
+    groups = summary.get("usage_by_model", {})
+    if not isinstance(groups, dict) or any(
+        not isinstance(model, str) or not model or not isinstance(row, dict)
+        or any(type(value) is not int or value < 0 for value in row.values())
+        for model, row in groups.items()
+    ):
+        raise DataCorruptionError("invalid model usage counters")
+    return groups
+
+
+def _model_usage_projection(calls: dict[str, Any]) -> dict[str, Any]:
+    """热索引与冷读同口径；旧账或无模型名的完成记录不能被当成已归属。"""
+    groups = _model_usage_rows(calls)
+    if not groups:
+        return {}
+    assigned = sum(row.get("call_count", 0) for row in groups.values())
+    finished = calls.get("status_counts", {}).get("finished", 0)
+    breakdown = calls.get("usage_breakdown", {})
+    counted = sum(breakdown.get(k, {}).get("call_count", 0) for k in ("provider", "estimated"))
+    known = assigned == finished == counted and all(
+        sum(row.get(key, 0) for row in groups.values())
+        == sum(breakdown.get(k, {}).get(key, 0) for k in ("provider", "estimated"))
+        for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_write_input_tokens")
+    )
+    return {"usage_by_model": {model: row.copy() for model, row in groups.items()}, "model_totals_known": known}
+
+
 # LLM: 持久行已经是增量，不能当作新累计；用途复用同一求和且不递归嵌套，不改变旧字段含义。
 #   按名尝试次数是映射，由 _add_identity_counts 按名相加，不能落进下面的整数求和（会被当成 0，下次增量就重复记名）。
 # 函数用途: 合并用量增量；纯投影维护可关闭读取诊断，不能把写入计作用户读取。
@@ -1154,7 +1194,7 @@ def _sum_model_call_summaries(summaries: list[dict[str, Any]], *, include_purpos
     for summary in summaries:
         for key, value in summary.items():
             if key in {"schema", "usage_scope_id", "ledger_projection", "status_counts", "usage_breakdown", "purpose_breakdown",
-                       "backend_attempt_counts", "model_attempt_counts"}:
+                       "backend_attempt_counts", "model_attempt_counts", "usage_by_model"}:
                 continue
             if key in {"backends", "models"}:
                 known = {str(item) for item in total[key] if str(item)}
@@ -1164,6 +1204,9 @@ def _sum_model_call_summaries(summaries: list[dict[str, Any]], *, include_purpos
                 total[key] = _usage_int(total.get(key)) + _usage_int(value)
         _add_status_counts(total["status_counts"], summary.get("status_counts"))
         _add_identity_counts(total, summary)
+        if include_purposes and "usage_by_model" in summary:
+            for model, row in _model_usage_rows(summary).items():
+                _add_usage_mapping(total.setdefault("usage_by_model", {}).setdefault(model, {}), row)
         usage = summary.get("usage_breakdown")
         usage = usage if isinstance(usage, dict) else {}
         _add_usage_mapping(total["usage_breakdown"]["provider"], usage.get("provider"))
