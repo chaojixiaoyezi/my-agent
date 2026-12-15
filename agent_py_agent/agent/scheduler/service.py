@@ -622,6 +622,12 @@ class SchedulerService:
         selected = str(run_id or "").strip()
         if not selected:
             return None
+        # 先从本服务取走同轮唯一续办提示；下面哪怕任务复现、读取失败或换代也不归还。
+        progress = getattr(self, "_tick_progress", None)
+        retry = getattr(progress, "deleted_write_retry", None)
+        if (retry is not None and (retry.run_id != selected
+                                  or vars(progress).pop("deleted_write_retry", None) is not retry)):
+            retry = None
         options = {} if include_clock else {"include_clock": False}
         run = self.repository.get_active_run(selected, **options)
         if run is None:
@@ -662,7 +668,7 @@ class SchedulerService:
         if link is None:
             from .active_run_closeout import settle_deleted_waiting_without_task
 
-            return settle_deleted_waiting_without_task(self, run, now=now)
+            return settle_deleted_waiting_without_task(self, run, now=now, retry=None if include_clock else retry)
         task_status = str(getattr(link, "status", "") or "").strip().lower()
         terminal_status = scheduler_terminal_status_for_task(task_status)
         if run.get('cancel_initiated_by') == 'system':

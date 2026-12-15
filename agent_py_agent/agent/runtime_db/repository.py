@@ -1357,12 +1357,17 @@ class RuntimeRepository(
     def next_open_task_runs_reconcile_page(self) -> list[sqlite3.Row]:
         """发现轮转游标只保存进度；受保护对象下一轮绕回重试，不扫描终态历史。"""
         key = "task_run_closeout.cursor"
-        # 恢复发现需要保留写入续点的权限，但两次观察不应因此以 rw 打开冷库。
+        # 恢复发现保留原写入续点权限，但冷库观察只借用已核验的只读连接。
         reader = self
         if self.existing_only and not self.read_only:
             reader = RuntimeRepository(self.db_path, instance_id=self.instance_id, existing_only=True, read_only=True)
         with reader._runtime_connection() as conn:
             row = conn.execute("SELECT value FROM metadata WHERE key=?", (key,)).fetchone()
+            # 只有从头开始且无活动行时才不用第二次开库；旧游标仍须回卷，坏值照常修复。
+            # idx_task_runs_open_page 覆盖存在性检查；不跨调用缓存空结论。
+            if (reader.existing_only and reader.read_only and (row is None or row["value"] == "{}")
+                    and conn.execute("SELECT 1 FROM task_runs WHERE closed_at=0 LIMIT 1").fetchone() is None):
+                return []
         try:
             cursor = json.loads(row["value"]) if row else {}
         except (ValueError, TypeError):

@@ -676,6 +676,10 @@ def test_notice_stored_before_upgrade_is_eligible_on_first_three_am_dispatch(tmp
     at = datetime.now().replace(hour=3, minute=0, second=0).timestamp()
     with repo._mutation_scope() as (store, admission):
         record = store['jobs'][job['job_id']]
+        # Keep the unrelated 600s tick outside its 300s misfire grace. Otherwise
+        # wall-clock phase can add a second (missing model) notice at 03:00.
+        anchor = at - 10 * 600 - 420
+        record['schedule']['anchor_at'] = record['next_run_at'] = anchor
         record['attention'] = {'notices': [{'event': 'first_failure', 'cause_key': 'synthetic',
             'text': '此前的运行失败', 'notice_id': 'held-before-upgrade', 'created_at': at - 60,
             'attempts': 0, 'status': 'pending', 'not_before': at + 18000}]}
