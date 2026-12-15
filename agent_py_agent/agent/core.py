@@ -779,7 +779,7 @@ class SimpleAgent(
             registry.tools.clear()
             registry._live_tool_gate_readers.clear()
             registry._construction_params = replace(
-                registry._construction_params, remote_push_agent=None, file_source_resolver=None,
+                registry._construction_params, remote_push_agent=None, bind_owner_tools=None, file_source_resolver=None,
                 capability_provider=None, owner_policy_reader=None, network_boundary_check=None,
                 mcp_servers_provider=None, self_context_provider=None, allowed_private_hosts_provider=None,
             )
@@ -1399,6 +1399,41 @@ def _tool_registry_host_exclusive_kwargs(home_paths: object, config: AgentConfig
     return {'host_exclusive_paths': host_exclusive_paths(home_paths, config)}
 
 
+def _owner_tool_binder(agent: SimpleAgent, operation_store):
+    """原表和权限视图共用宿主检查，不从本轮路径权限、MCP 目录或调用参数推断身份。"""
+    from .user_space.task_credential_http import credential_authenticated_request
+    from .user_space.task_credentials import credential_headers
+
+    home = agent.home_paths
+    owner_id = str(getattr(home, "owner_id", "") or "local/main")
+    owner_root = runtime_owner_root(agent)
+
+    def resolve(ref, url):
+        return credential_headers(agent, ref, url)
+
+    def authenticate(ref, request, send):
+        return credential_authenticated_request(agent, ref, request, send=send)
+
+    def bind(registry, source_tools):
+        if (agent.home_paths is not home or registry.operation_owner_id != owner_id
+                or registry.operation_store is not operation_store
+                or registry._construction_params.artifact_root != owner_root):
+            raise PermissionError("工具表与原属主或操作账本不一致，无法绑定。请重新构造属主工具表。")
+        if source_tools is not None:
+            # 不从别的门面借用绑定，也不把源表已撤下的绑定重新授予视图。
+            source = source_tools.get("web_fetch")
+            if (getattr(source, "network_agent", None) is not agent
+                    or getattr(source, "credential_resolver", None) is not resolve
+                    or getattr(source, "credential_authenticator", None) is not authenticate):
+                raise PermissionError("来源工具的属主绑定已变化，无法构造权限视图。请重新加载属主工具表。")
+        web = registry.tools["web_fetch"]
+        web.network_agent = agent
+        web.credential_resolver = resolve
+        web.credential_authenticator = authenticate
+
+    return bind
+
+
 # LLM: ToolRegistry唯一装配入口；原defer/owner/凭据/审批不变，动态内网名单缺agent.config时按空集关闭而非异常。
 # 函数用途: 按身份和工作区装配工具及动态内网配置，完整agent与显式配置装配宿主共用原接线。
 # LLM: 只给当前owner工具表注入真实Agent供节点库/源会话读取；推送仍走原Registry审批和出站单向网络门，构造不外发。
@@ -1424,6 +1459,7 @@ def _build_tool_registry(agent: SimpleAgent, config: AgentConfig, *, defer_mcp_c
     # 这里只绑定解析入口；使用时仍由原能力授权核验，构造不启动插件。
     source_resolver = partial(resolve_package_resource, agent)
     source_ref_schema = package_resource_reference_schema()
+    operation_store = select_operation_store(agent)
     return ToolRegistry(
         ToolRegistryParams(
             live_config=config,
@@ -1434,6 +1470,7 @@ def _build_tool_registry(agent: SimpleAgent, config: AgentConfig, *, defer_mcp_c
             owner_type=_tool_registry_owner_type(agent),
             protected_persona_root=_protected_persona_root(agent),
             remote_push_agent=agent,
+            bind_owner_tools=_owner_tool_binder(agent, operation_store),
             # 沙箱只在 owner 隔离时用它拒绝读取其它 owner 与配置（开关打开时对非本机管理员还有用户家目录）；
             # full access 视图不生效，所以这里无条件给出。
             host_private_roots=owner_hidden_host_roots(
@@ -1493,7 +1530,7 @@ def _build_tool_registry(agent: SimpleAgent, config: AgentConfig, *, defer_mcp_c
             runtime_repo=getattr(getattr(agent, "subagents", None), "runtime_db", None),
             capability_pack_mcp_idle_stop_seconds=int(getattr(config, "capability_pack_mcp_idle_stop_seconds", 600)),
             tool_embedder=_build_tool_embedder(agent),
-            operation_store=select_operation_store(agent),
+            operation_store=operation_store,
             operation_store_required=True,
             operation_owner_id=str(
                 getattr(agent.home_paths, "owner_id", "") or "local/main"
@@ -1672,7 +1709,6 @@ def _register_orchestration_tools(agent: SimpleAgent) -> None:
     # owner 持久计划使用会话唤醒链；它不是子代理轮询或推进工具。
     agent.tools.register(ScheduleTool(agent))
     from .tooling.task_credential_tool import RequestCredentialsTool
-    from .user_space.task_credentials import credential_headers
     agent.tools.register(RequestCredentialsTool(agent))
     from .tooling.tool_program import ToolProgramTool
 
@@ -1684,12 +1720,6 @@ def _register_orchestration_tools(agent: SimpleAgent) -> None:
     from .tooling.feishu_auth_tool import FeishuAuthTool
 
     agent.tools.register(FeishuAuthTool(agent))
-    if (web_tool := agent.tools.tools.get("web_fetch")) is not None:
-        web_tool.network_agent = agent
-        web_tool.credential_resolver = lambda ref, url: credential_headers(agent, ref, url)
-        from .user_space.task_credential_http import credential_authenticated_request
-
-        web_tool.credential_authenticator = lambda ref, request, send: credential_authenticated_request(agent, ref, request, send=send)
     # 内网主机出站授权:用户点名的内网监控目标(跨机数据源)经属主确认后进白名单,解除
     # NETWORK_PRIVATE_HOST_BLOCKED;不放松出站闸本身,只接通闸已内置的 allowed_private_hosts。
     # 高吞吐数据流盯守摄取层:代码层结构化预聚合/初筛/背压把 100+/s 压成候选批,主代理与
