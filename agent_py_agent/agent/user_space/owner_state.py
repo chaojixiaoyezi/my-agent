@@ -614,6 +614,8 @@ def _publish(owner, ticket):
 def _configure(db, first):
     db.execute(f"PRAGMA busy_timeout={_OWNER_STATE_BUSY_TIMEOUT_MS}")
     if first and db.execute("PRAGMA page_count").fetchone()[0] == 0:
+        # 小域一次通常只补几行。只在空库、进入 WAL 前选页；既有库不改页、不 VACUUM。
+        db.execute("PRAGMA page_size=1024")
         db.execute("PRAGMA auto_vacuum=INCREMENTAL")
     if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
         raise OwnerStateError("OWNER_STATE_WAL_UNAVAILABLE")
@@ -952,6 +954,9 @@ def write_rows(root: Path, domain: Domain, rows: Iterable[Row], *, expected_rev:
             raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
         if expected_epoch is not None and expected_epoch != ticket.epoch:
             raise OwnerStateError("OWNER_STATE_IDENTITY_CHANGED")
+        # 只有已被读路由确认的热域才需要续暖。直接写冷域不能替代下一次精确读或遮蔽忙态。
+        hint = _MOVED.get(_observe_moved(owner.path.parent)) if os.name == "posix" else None
+        warm = hint and hint[0] == ticket.epoch and (domain.name, domain.layout_version) in hint[1]
         with _state(owner, ticket, write=True) as (db, _):
             current = _status(db, domain, ticket)
             if not current.rev or type(expected_rev) is not int or current.rev != expected_rev:
@@ -963,7 +968,10 @@ def write_rows(root: Path, domain: Domain, rows: Iterable[Row], *, expected_rev:
             if not changed:
                 return current.rev
             _bump(db, domain, current.rev, current.state)
-            return current.rev + 1
+        # 返回写租约后，末连接的检查点可能已改变 ctime。提示只能由新一轮精确读重建。
+        if warm:
+            _refresh_committed_hint(owner, ticket, domain)
+        return current.rev + 1
 
 
 @dataclass(frozen=True)
@@ -1035,6 +1043,29 @@ def _remember_moved(key, epoch, item):
     _MOVED[key] = epoch, domains | {item}
     if len(_MOVED) > _MOVED_CACHE_MAX_ENTRIES:
         _MOVED.clear()
+
+
+def _refresh_committed_hint(owner, ticket, domain):
+    """只为刚提交的域重建正提示，不能沿旧键平移，也不能让提示失败触发重复提交。"""
+    if os.name != "posix":
+        return
+    root = owner.path.parent
+    item = domain.name, domain.layout_version
+    try:
+        owner.check()
+        info = owner.state_file(ticket)
+        key = _observe_moved(root)
+        if not key or key[2:5] != (_identity(os.fstat(owner.parent_fd)), owner.runtime_id, _identity(info)):
+            raise _ReadBusy()
+        hit = _MOVED.get(key)
+        if hit and hit[0] == ticket.epoch and item in hit[1]:
+            return
+        if _moved_epoch(root, domain) != ticket.epoch or _observe_moved(root) != key:
+            raise _ReadBusy()
+        _remember_moved(key, ticket.epoch, item)
+    except Exception as exc:
+        # 数据已提交。保留故障类别，后续读照常从见证开始，绝不回落到旧件。
+        _LOG.warning("OWNER_STATE_HINT_DEFERRED domain=%s reason=%s", domain.name, type(exc).__name__)
 
 
 def domain_moved(owner_root: Path, domain: Domain) -> bool | Refusal:
