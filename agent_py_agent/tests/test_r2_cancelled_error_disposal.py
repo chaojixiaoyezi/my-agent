@@ -4,9 +4,7 @@ import http.client
 import socket
 import threading
 import urllib.error
-import urllib.request
 from contextlib import contextmanager
-from types import SimpleNamespace
 
 import pytest
 
@@ -53,7 +51,7 @@ def _observe_stop_callback(monkeypatch):
 @pytest.mark.parametrize("limit", [0, 1])
 @pytest.mark.parametrize("keep_thread_flag", [False, True])
 def test_cancelled_http_error_closes_fd_before_stop_and_skips_shared_backoff(
-    monkeypatch, limit, keep_thread_flag,
+    monkeypatch, fake_model_http, limit, keep_thread_flag,
 ):
     request = _request(limit)
     stopped = _observe_stop_callback(monkeypatch)
@@ -76,7 +74,7 @@ def test_cancelled_http_error_closes_fd_before_stop_and_skips_shared_backoff(
             raise error
 
         monkeypatch.setattr(request_scope.ProviderLease, "release", release_slot)
-        monkeypatch.setattr(urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_error))
+        fake_model_http.respond(open_error)
         try:
             with provider_backoff.provider_retry_scope(slot_release=True) as retry:
                 with pytest.raises(InterruptedError) as stop:
@@ -92,13 +90,14 @@ def test_cancelled_http_error_closes_fd_before_stop_and_skips_shared_backoff(
             set_interrupt(False)
 
 
-def test_ordinary_unlimited_http_error_hands_off_one_readable_body(monkeypatch):
+def test_ordinary_unlimited_http_error_hands_off_one_readable_body(fake_model_http):
     request = _request()
+    fake_model_http.assert_missing(request.url)
     with _socket_error(request) as (client, error):
         def open_error(_req, *, timeout):
             raise error
 
-        monkeypatch.setattr(urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_error))
+        fake_model_http.respond(open_error)
         with pytest.raises(urllib.error.HTTPError) as caught:
             gateway._gateway_urlopen(gateway._urllib_request(request), request)
 
@@ -109,7 +108,7 @@ def test_ordinary_unlimited_http_error_hands_off_one_readable_body(monkeypatch):
         assert client.fileno() == -1
 
 
-def test_ordinary_admitted_http_error_caches_one_read_and_releases_once(monkeypatch):
+def test_ordinary_admitted_http_error_caches_one_read_and_releases_once(monkeypatch, fake_model_http):
     request = _request(limit=1)
     reads = []
     released_with_fd = []
@@ -131,7 +130,7 @@ def test_ordinary_admitted_http_error_caches_one_read_and_releases_once(monkeypa
 
         monkeypatch.setattr(error.fp, "read", read)
         monkeypatch.setattr(request_scope.ProviderLease, "release", release_slot)
-        monkeypatch.setattr(urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_error))
+        fake_model_http.respond(open_error)
         with pytest.raises(urllib.error.HTTPError) as caught:
             with provider_backoff.provider_attempt_scope(provider_backoff.ProviderRetryScope()):
                 gateway._open_gateway_request(request)
@@ -143,7 +142,7 @@ def test_ordinary_admitted_http_error_caches_one_read_and_releases_once(monkeypa
         assert request_scope.provider_endpoint_counts(request) == (0, 0)
 
 
-def test_stop_during_admitted_error_read_discards_body_without_backoff(monkeypatch):
+def test_stop_during_admitted_error_read_discards_body_without_backoff(monkeypatch, fake_model_http):
     request = _request(limit=1)
     stopped = _observe_stop_callback(monkeypatch)
     backoff = provider_backoff.ProviderBackoff(jitter=lambda: 0.5)
@@ -164,7 +163,7 @@ def test_stop_during_admitted_error_read_discards_body_without_backoff(monkeypat
             raise error
 
         monkeypatch.setattr(error.fp, "read", read)
-        monkeypatch.setattr(urllib.request, "build_opener", lambda *_: SimpleNamespace(open=open_error))
+        fake_model_http.respond(open_error)
         try:
             with provider_backoff.provider_retry_scope(slot_release=True) as retry:
                 with pytest.raises(InterruptedError):

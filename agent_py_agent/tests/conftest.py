@@ -951,3 +951,11 @@ def bind_test_subagent_run():
             scopes.callback(restore_current_subagent_context, agent, previous)
 
         yield bind
+
+
+@pytest.fixture
+def fake_model_http(monkeypatch, request):
+    """模型发送替身只在显式请求夹具的用例中安装，并随该用例撤销。"""
+    from agent_py_agent.tests.support.fake_model_http import FakeModelHTTP
+
+    return FakeModelHTTP(monkeypatch, request.node.nodeid)

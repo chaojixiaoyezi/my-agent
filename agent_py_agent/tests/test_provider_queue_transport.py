@@ -32,11 +32,7 @@ def request(limit=1, **options):
     return req
 
 
-def opener(monkeypatch, operation):
-    monkeypatch.setattr(http.urllib.request, "build_opener", lambda *args: SimpleNamespace(open=operation))
-
-
-def test_physical_json_requests_are_limited_through_body_read(monkeypatch):
+def test_physical_json_requests_are_limited_through_body_read(fake_model_http):
     lock = threading.Lock()
     active = peak = 0
 
@@ -56,7 +52,7 @@ def test_physical_json_requests_are_limited_through_body_read(monkeypatch):
             peak = max(peak, active)
         return Body(b'{"ok":true}')
 
-    opener(monkeypatch, send)
+    fake_model_http.respond(send)
     with ThreadPoolExecutor(max_workers=10) as pool:
         results = list(pool.map(lambda i: http.post_json(request(2)), range(10)))
     assert results == [{"ok": True}] * 10
@@ -65,8 +61,8 @@ def test_physical_json_requests_are_limited_through_body_read(monkeypatch):
 
 
 @pytest.mark.parametrize("discard", ["close", "gc"])
-def test_partial_stream_discard_returns_slot(monkeypatch, discard):
-    opener(monkeypatch, lambda *a, **k: io.BytesIO(b"data: first\n\ndata: second\n\n"))
+def test_partial_stream_discard_returns_slot(fake_model_http, discard):
+    fake_model_http.respond(lambda *a, **k: io.BytesIO(b"data: first\n\ndata: second\n\n"))
     req = request()
     stream = http.post_stream_iter(req)
     assert next(stream) == "first"
@@ -80,32 +76,33 @@ def test_partial_stream_discard_returns_slot(monkeypatch, discard):
 
 
 @pytest.mark.parametrize("failure", [ValueError("parser"), TimeoutError("timeout"), InterruptedError("stop")])
-def test_body_failures_return_slot(monkeypatch, failure):
+def test_body_failures_return_slot(fake_model_http, failure):
     class Body(io.BytesIO):
         def read(self, *args):
             assert scope.provider_endpoint_counts(req) == (1, 0)
             raise failure
 
     req = request()
-    opener(monkeypatch, lambda *a, **k: Body())
+    fake_model_http.respond(lambda *a, **k: Body())
     with pytest.raises(ProviderTimeoutError if isinstance(failure, TimeoutError) else type(failure)):
         http.post_json(req)
     assert scope.provider_endpoint_counts(req) == (0, 0)
 
 
-def test_open_failure_returns_slot(monkeypatch):
+def test_open_failure_returns_slot(fake_model_http):
     def send(*a, **k):
         assert scope.provider_endpoint_counts(req) == (1, 0)
         raise ValueError("open failed")
 
     req = request(max_retries=0)
-    opener(monkeypatch, send)
+    fake_model_http.assert_missing(req.url)
+    fake_model_http.respond(send)
     with pytest.raises(ValueError):
         http.post_json(req)
     assert scope.provider_endpoint_counts(req) == (0, 0)
 
 
-def test_429_releases_before_backoff_and_requeues_each_attempt(monkeypatch):
+def test_429_releases_before_backoff_and_requeues_each_attempt(monkeypatch, fake_model_http):
     req = request()
     attempts = []
     waits = []
@@ -121,7 +118,7 @@ def test_429_releases_before_backoff_and_requeues_each_attempt(monkeypatch):
         # 模拟工具/子调用：退避阶段必须允许同一端点另一物理请求获得名额。
         scope.acquire_provider_request(req).release()
 
-    opener(monkeypatch, send)
+    fake_model_http.respond(send)
     monkeypatch.setattr(http, "_provider_retry_wait", backoff)
     with pytest.raises(ProviderTransientError):
         http.post_json(req)
@@ -129,10 +126,10 @@ def test_429_releases_before_backoff_and_requeues_each_attempt(monkeypatch):
     assert scope.provider_endpoint_counts(req) == (0, 0)
 
 
-def test_queue_does_not_spend_first_event_or_idle_timeout(monkeypatch):
+def test_queue_does_not_spend_first_event_or_idle_timeout(fake_model_http):
     req = request(first_event_timeout=1)
     held = scope.acquire_provider_request(req)
-    opener(monkeypatch, lambda *a, **k: io.BytesIO(b"data: first\n\n"))
+    fake_model_http.respond(lambda *a, **k: io.BytesIO(b"data: first\n\n"))
     events = []
 
     def run():
@@ -210,7 +207,7 @@ def queue_clock(monkeypatch):
     return clock, clock_time
 
 
-def test_queue_respects_absolute_budget_across_model_turn_retries(monkeypatch, queue_clock):
+def test_queue_respects_absolute_budget_across_model_turn_retries(monkeypatch, fake_model_http, queue_clock):
     from agent_py_agent.agent.agent_core import provider_transient_auto_resume as retry
 
     req = request()
@@ -228,7 +225,7 @@ def test_queue_respects_absolute_budget_across_model_turn_retries(monkeypatch, q
     monkeypatch.setattr(retry, "provider_transient_retry_delays", lambda _: (0.03125,) * 3)
     monkeypatch.setattr(retry, "apply_retry_jitter", lambda delay: delay)
     monkeypatch.setattr(retry, "wait_interruptibly", wait)
-    opener(monkeypatch, lambda *a, **k: sends.append(1))
+    fake_model_http.respond(lambda *a, **k: sends.append(1))
     with ExitStack() as stack:
         stack.callback(held.release)
         with scope.provider_request_budget(0.375):
@@ -250,12 +247,12 @@ def test_queue_respects_absolute_budget_across_model_turn_retries(monkeypatch, q
     (0.0625, ProviderTimeoutError, 0.0625),
     (0.375, ProviderQueueTimeoutError, 0.125),
 ])
-def test_explicit_envelope_deadline_queue_expiry_never_sends(monkeypatch, queue_clock, deadline, expected, elapsed):
+def test_explicit_envelope_deadline_queue_expiry_never_sends(fake_model_http, queue_clock, deadline, expected, elapsed):
     clock, _ = queue_clock
     req = request(deadline=deadline)
     held = scope.acquire_provider_request(request())
     sends = []
-    opener(monkeypatch, lambda *a, **k: sends.append(1))
+    fake_model_http.respond(lambda *a, **k: sends.append(1))
     try:
         with pytest.raises(expected) as caught:
             http.post_json(req)
@@ -268,7 +265,7 @@ def test_explicit_envelope_deadline_queue_expiry_never_sends(monkeypatch, queue_
         held.release()
 
 
-def test_stream_close_failure_releases_once_without_gc(monkeypatch):
+def test_stream_close_failure_releases_once_without_gc(fake_model_http):
     req = request()
     bodies = []
 
@@ -279,7 +276,7 @@ def test_stream_close_failure_releases_once_without_gc(monkeypatch):
 
     body = Body(b"data: first\n\ndata: second\n\n")
     bodies.append(body)
-    opener(monkeypatch, lambda *a, **k: body)
+    fake_model_http.respond(lambda *a, **k: body)
     stream = http.post_stream_iter(req)
     assert next(stream) == "first"
     assert scope.provider_endpoint_counts(req) == (1, 0)
@@ -293,7 +290,7 @@ def test_stream_close_failure_releases_once_without_gc(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", [False, True])
-def test_zero_matches_old_physical_path_requests_exceptions_events_and_no_lock(monkeypatch, failure):
+def test_zero_matches_old_physical_path_requests_exceptions_events_and_no_lock(monkeypatch, fake_model_http, failure):
     class ForbiddenLock:
         def __enter__(self):
             pytest.fail("zero acquired limiter lock")
@@ -318,7 +315,7 @@ def test_zero_matches_old_physical_path_requests_exceptions_events_and_no_lock(m
         except ValueError as exc:
             return type(exc), str(exc)
 
-    opener(monkeypatch, send)
+    fake_model_http.respond(send)
     monkeypatch.setattr(scope, "_LOCK", ForbiddenLock())
     actual = execute()
     actual_events = [{k: v for k, v in row.items() if k != "attempt_id"} for row in events]
@@ -353,7 +350,7 @@ def test_strict_http_error_consumer_uses_cache_independently_of_admission(monkey
 
 
 # 只替换两条传输的最后一步；仍经过真实请求排队、流式读取和终态清理。
-def _retained_stream_backend(monkeypatch, protocol, capacity, limit, body):
+def _retained_stream_backend(fake_model_http, protocol, capacity, limit, body):
     from agent_py_agent.agent.backends.factory import get_backend
     from agent_py_agent.agent.settings import AgentConfig
 
@@ -361,31 +358,20 @@ def _retained_stream_backend(monkeypatch, protocol, capacity, limit, body):
     config.provider_max_concurrent_requests = limit
     if capacity == 0:
         config.model_http_max_idle_connections = 0
-    opened = []
-
-    def direct(*args, **kwargs):
-        opened.append(0)
-        return body
-
-    def pooled(target, req, options):
-        opened.append(target.pool.max_idle_per_key)
-        return body
-
-    opener(monkeypatch, direct)
-    monkeypatch.setattr(http, "pooled_urlopen", pooled)
-    return get_backend(protocol, config), opened
+    fake_model_http.respond(lambda *args, **kwargs: body)
+    return get_backend(protocol, config), fake_model_http.capacities
 
 
 @pytest.mark.parametrize("capacity", [0, 64])
 @pytest.mark.parametrize("protocol", ["openai_compatible", "anthropic_compatible"])
-def test_model_completion_closes_retained_real_stream_before_tool_or_child_wait(monkeypatch, protocol, capacity):
+def test_model_completion_closes_retained_real_stream_before_tool_or_child_wait(monkeypatch, fake_model_http, protocol, capacity):
     data = (b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
             if protocol == "openai_compatible" else
             b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n'
             b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
             b'data: {"type":"message_stop"}\n\n')
     body = io.BytesIO(data + b'data: tail-not-consumed\n\n')
-    backend, opened = _retained_stream_backend(monkeypatch, protocol, capacity, 1, body)
+    backend, opened = _retained_stream_backend(fake_model_http, protocol, capacity, 1, body)
     retained = []
     original = backend.request_stream_iter
 
@@ -412,7 +398,7 @@ def test_model_completion_closes_retained_real_stream_before_tool_or_child_wait(
 
 
 @pytest.mark.parametrize("transport", ["http", "websocket"])
-def test_queue_timeout_never_starts_a_physical_attempt_or_transport_timing(monkeypatch, transport):
+def test_queue_timeout_never_starts_a_physical_attempt_or_transport_timing(monkeypatch, fake_model_http, transport):
     from agent_py_agent.agent.backends import responses_websocket as ws
 
     req = request(max_retries=0)
@@ -421,7 +407,7 @@ def test_queue_timeout_never_starts_a_physical_attempt_or_transport_timing(monke
     monkeypatch.setattr(scope, "PROVIDER_QUEUE_TIMEOUT_SECONDS", 0.02)
     monkeypatch.setattr(scope, "PROVIDER_QUEUE_NOTICE_SECONDS", 0.005)
     monkeypatch.setattr(http, "_attempt_timing", lambda *args: timings.append(args))
-    opener(monkeypatch, lambda *args, **kwargs: sends.append("http"))
+    fake_model_http.respond(lambda *args, **kwargs: sends.append("http"))
     monkeypatch.setattr(ws, "_connect", lambda *args: sends.append("websocket"))
     try:
         with http.provider_attempt_observer(events.append, transport_timing=True):
@@ -439,7 +425,7 @@ def test_queue_timeout_never_starts_a_physical_attempt_or_transport_timing(monke
 
 
 @pytest.mark.parametrize("transport", ["http", "websocket"])
-def test_queue_notice_survives_one_wake_crossing_notice_and_deadline(monkeypatch, transport):
+def test_queue_notice_survives_one_wake_crossing_notice_and_deadline(monkeypatch, fake_model_http, transport):
     from agent_py_agent.agent.backends import responses_websocket as ws
 
     req = request(max_retries=0)
@@ -460,7 +446,7 @@ def test_queue_notice_survives_one_wake_crossing_notice_and_deadline(monkeypatch
     monkeypatch.setattr(scope, "PROVIDER_QUEUE_TIMEOUT_SECONDS", 0.02)
     monkeypatch.setattr(scope, "PROVIDER_QUEUE_NOTICE_SECONDS", 0.005)
     monkeypatch.setattr(http, "_attempt_timing", lambda *args: timings.append(args))
-    opener(monkeypatch, lambda *args, **kwargs: sends.append("http"))
+    fake_model_http.respond(lambda *args, **kwargs: sends.append("http"))
     monkeypatch.setattr(ws, "_connect", lambda *args: sends.append("websocket"))
     try:
         with http.provider_attempt_observer(events.append, transport_timing=True):
@@ -478,7 +464,7 @@ def test_queue_notice_survives_one_wake_crossing_notice_and_deadline(monkeypatch
         held.release()
 
 
-def test_queue_admission_precedes_attempt_timing_and_started_event(monkeypatch):
+def test_queue_admission_precedes_attempt_timing_and_started_event(monkeypatch, fake_model_http):
     req = request(max_retries=0)
     held = scope.acquire_provider_request(req)
     events, timing_counts = [], []
@@ -494,7 +480,7 @@ def test_queue_admission_precedes_attempt_timing_and_started_event(monkeypatch):
             return http.post_json(req)
 
     monkeypatch.setattr(http, "_attempt_timing", timing)
-    opener(monkeypatch, lambda *args, **kwargs: io.BytesIO(b'{"ok":true}'))
+    fake_model_http.respond(lambda *args, **kwargs: io.BytesIO(b'{"ok":true}'))
     with ThreadPoolExecutor(max_workers=1) as pool:
         job = pool.submit(execute)
         try:
@@ -524,7 +510,7 @@ def test_local_preparation_failure_after_admission_returns_slot(monkeypatch):
 
 
 @pytest.mark.parametrize("http_error", [False, True])
-def test_late_open_response_is_closed_and_slot_released(monkeypatch, http_error):
+def test_late_open_response_is_closed_and_slot_released(fake_model_http, http_error):
     req = request(max_retries=0, deadline=time.monotonic() + 0.15)
     body = io.BytesIO(b"{}")
 
@@ -534,7 +520,7 @@ def test_late_open_response_is_closed_and_slot_released(monkeypatch, http_error)
             raise urllib.error.HTTPError(req.url, 503, "fixture late error", {}, body)
         return body
 
-    opener(monkeypatch, send)
+    fake_model_http.respond(send)
     with pytest.raises(ProviderTimeoutError):
         http.post_json(req)
     assert body.closed
@@ -543,14 +529,14 @@ def test_late_open_response_is_closed_and_slot_released(monkeypatch, http_error)
 
 @pytest.mark.parametrize("capacity", [0, 64])
 @pytest.mark.parametrize("protocol", ["openai_compatible", "anthropic_compatible"])
-def test_disabled_limiter_preserves_retained_stream_lifecycle(monkeypatch, protocol, capacity):
+def test_disabled_limiter_preserves_retained_stream_lifecycle(monkeypatch, fake_model_http, protocol, capacity):
     data = (b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'
             if protocol == "openai_compatible" else
             b'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}\n\n'
             b'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n'
             b'data: {"type":"message_stop"}\n\n')
     body = io.BytesIO(data + b'data: retained-tail\n\n')
-    backend, opened = _retained_stream_backend(monkeypatch, protocol, capacity, 0, body)
+    backend, opened = _retained_stream_backend(fake_model_http, protocol, capacity, 0, body)
     retained = []
     original = backend.request_stream_iter
 
