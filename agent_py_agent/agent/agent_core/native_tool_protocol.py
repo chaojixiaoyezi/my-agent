@@ -6,6 +6,7 @@ from __future__ import annotations
 
 """Run-fixed tool protocol capability, selection and provider schema surface."""
 
+import hashlib
 import json
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -66,12 +67,21 @@ def select_tool_protocol(
         if params is not None and str(getattr(params, 'run_id', '') or '') != str(run_id):
             params = None
         disabled, effort = request_reasoning_options(agent, params, backend, forced=False)
-        scope = ProbeAccountingScope(model_call_ledger(agent), request_id=str(request_id or ""), run_id=str(run_id or ""),
-                                     thinking_disabled=disabled, reasoning_effort=effort)
         freeze = getattr(type(backend), "probe_tool_protocol_snapshot", None)
+        verify_schema = callable(freeze) and runtime_snapshot is not None and schema_detail_can_read(runtime_snapshot)
+        shape = ""
+        if getattr(backend, "_probe_profile", None) is not None and isinstance(runtime_snapshot, ToolRuntimeSnapshot):
+            # 快照构造时已验证 schema_hash；不重复序列化整张表，也不把 run_id、提示或加载顺序作为形态。
+            fields = sorted((spec.name, spec.schema_hash) for spec in runtime_snapshot.specs)
+            shape = hashlib.sha256(hot_json.dumps(fields).encode()).hexdigest()
+        scope = ProbeAccountingScope(
+            model_call_ledger(agent), request_id=str(request_id or ""), run_id=str(run_id or ""),
+            thinking_disabled=disabled, reasoning_effort=effort, verify_schema=verify_schema, tool_schema=shape,
+            owner_home=getattr(getattr(agent, "home_paths", None), "owner_home_dir", None),
+        )
         with probe_accounting_scope(scope), first_model_detail_scope(agent, request_id):
             if callable(freeze):
-                if runtime_snapshot is not None and schema_detail_can_read(runtime_snapshot):
+                if verify_schema:
                     capability = freeze(backend, run_id=run_id, verify_schema=True)
                 else:
                     capability = freeze(backend, run_id=run_id)

@@ -32,6 +32,10 @@ class ProbeAccountingScope:
     run_id: str = ""
     thinking_disabled: bool = False
     reasoning_effort: str = ""
+    # 仅供同一调用的能力判定；不写入账本或传输层。
+    owner_home: object | None = None
+    tool_schema: str = ""
+    verify_schema: bool = False
 
 
 # LLM: 嵌套探测不可能发生（单线程内 select_tool_protocol 同步调用）；scope 退出必须恢复原值，防止串到相邻请求。
