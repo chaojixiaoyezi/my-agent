@@ -506,7 +506,8 @@ def test_terminal_retry_wrap_survives_loss_of_in_memory_progress(tmp_path, monke
     assert advance(2)[0] == last.name
     assert index.page("terminal") == (pending,)
     position, report = advance(1)
-    assert position == first.name and report["retry_due_at"] == due
+    assert position == last.name and report["retry_due_at"] == due
+    assert recovery._TERMINAL_VISIT_PROGRESS[cursor][1] == first.name
     assert index.page("terminal") == (pending,)
     if restart:
         # 只丢掉进程内两项临时状态，重新打开磁盘待核索引和游标。

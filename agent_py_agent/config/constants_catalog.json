@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2083,
+  "count": 2085,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7554,6 +7554,22 @@
       "unit": "个",
       "category": "重试",
       "description": "退避仅为调度提示；精确版本仍由原待核索引持久保存。"
+    },
+    {
+      "name": "_TERMINAL_UNPROVEN_AGE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/recovery.py",
+      "value": 604800,
+      "unit": "秒",
+      "category": "其它",
+      "description": "终态原件和已知完成时间均超过一周仍无完整凭据时，仅停放当前版本。"
+    },
+    {
+      "name": "_TERMINAL_VISIT_CHECKPOINT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/recovery.py",
+      "value": 60.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "无实质进展时，终态游标仅记录遍历位置的最短间隔。"
     },
     {
       "name": "_DISCOVERY_CONFIRMED_MAX_ENTRIES",

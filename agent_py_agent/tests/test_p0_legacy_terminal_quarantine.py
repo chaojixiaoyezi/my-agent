@@ -173,7 +173,8 @@ def test_same_bad_version_is_not_reported_twice_and_unsettled_authority_stays_vi
         assert _cycle(paths, agent)[1] == []
     cursor = _cursor(paths)
     assert cursor["caught_up"] is True
-    assert cursor["settlement_pending"] is True
+    # 游标只报告本轮可运行欠账，原件和隔离票仍在，不能当作结算成功。
+    assert cursor["settlement_pending"] is False
     assert cursor["quarantined"] == 1
     assert index.quarantined_page("terminal") == ((key, version),)
     assert read_json_file(canonical) == bad

@@ -136,7 +136,8 @@ def test_slow_terminal_leaves_exact_pending_version_and_healthy_successor_projec
         retry = recovery._TERMINAL_RETRY[first]
         assert retry[0] == first_version[1] and retry[1] == 1
         assert recovery.repair_gateway_terminal_projections(paths, agent=None, limit=2, slice_ms=25) == (0, [])
-        assert io.read_json_snapshot(cursor).payload["last_name"] == first.name
+        assert io.read_json_snapshot(cursor).payload["last_name"] == successor.name
+        assert recovery._TERMINAL_VISIT_PROGRESS[cursor][1] == first.name
         assert recovery._TERMINAL_RETRY[first] == retry and calls.count(first.stem) == 1
         clock[0] = retry[2] + 0.001
         assert recovery.repair_gateway_terminal_projections(paths, agent=None, limit=2, slice_ms=25) == (0, [])
