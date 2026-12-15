@@ -1065,6 +1065,12 @@ def test_search_text_skips_common_noise_dirs_by_default(tmp_path: Path):
 
 # LLM: 原生匹配只收准入文件，旧glob下发断言迁为更强的显式文件范围断言，仍保留原native输出验证。
 # 函数用途: 确认原生后端匹配参数及宿主前置glob筛选真正接线。
+def _mock_rg_reader(monkeypatch, fake_process):
+    # 搜索现在调用模块导入的统一启动器。只给该模块提供内存流，不替换全局进程或路径查找。
+    monkeypatch.setattr(search_mod, "shutil", types.SimpleNamespace(which=lambda _name: "/usr/bin/rg"))
+    monkeypatch.setattr(search_mod, "spawn_popen", fake_process)
+
+
 def test_search_text_uses_rg_backend_when_available(tmp_path: Path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -1096,17 +1102,12 @@ def test_search_text_uses_rg_backend_when_available(tmp_path: Path, monkeypatch)
         def kill(self):
             self.returncode = -9
 
-    monkeypatch.setattr(search_mod, "shutil", types.SimpleNamespace(which=lambda _name: "/usr/bin/rg"), raising=False)
-    monkeypatch.setattr(
-        search_mod,
-        "subprocess",
-        types.SimpleNamespace(Popen=FakePopen, PIPE=object(), DEVNULL=None, TimeoutExpired=TimeoutError),
-        raising=False,
-    )
+    _mock_rg_reader(monkeypatch, FakePopen)
 
     result = tool.execute({"query": "Needle", "file_glob": "*.py", "literal": True})
 
     assert result.ok
+    assert result.result_envelope["search_result"]["backend"] == "rg"
     assert "a.py:1: Needle one" in result.output
     assert calls
     assert calls[0][0] == "/usr/bin/rg"
@@ -1148,17 +1149,12 @@ def test_search_text_streams_rg_and_stops_after_page(tmp_path: Path, monkeypatch
         def kill(self):
             self.returncode = -9
 
-    monkeypatch.setattr(search_mod, "shutil", types.SimpleNamespace(which=lambda _name: "/usr/bin/rg"), raising=False)
-    monkeypatch.setattr(
-        search_mod,
-        "subprocess",
-        types.SimpleNamespace(Popen=FakePopen, PIPE=object(), DEVNULL=None, TimeoutExpired=TimeoutError),
-        raising=False,
-    )
+    _mock_rg_reader(monkeypatch, FakePopen)
 
     result = tool.execute({"query": "status=", "path": "large.log", "limit": 5})
 
     assert result.ok
+    assert result.result_envelope["search_result"]["backend"] == "rg"
     assert "large.log:1" in result.output
     assert "large.log:5" in result.output
     assert "next_offset=5" in result.output
@@ -1313,17 +1309,7 @@ def test_search_text_rg_reader_stops_when_tool_token_is_cancelled(
             self.returncode = -9
             process_stopped.set()
 
-    monkeypatch.setattr(search_mod.shutil, "which", lambda _name: "/usr/bin/rg")
-    monkeypatch.setattr(
-        search_mod,
-        "subprocess",
-        types.SimpleNamespace(
-            Popen=FakePopen,
-            PIPE=object(),
-            DEVNULL=None,
-            TimeoutExpired=TimeoutError,
-        ),
-    )
+    _mock_rg_reader(monkeypatch, FakePopen)
     token = CancellationToken()
     errors: list[BaseException] = []
 
@@ -1372,13 +1358,7 @@ def test_search_text_treats_rg_no_matches_as_empty_result(tmp_path: Path, monkey
         def kill(self):
             self.returncode = -9
 
-    monkeypatch.setattr(search_mod, "shutil", types.SimpleNamespace(which=lambda _name: "/usr/bin/rg"), raising=False)
-    monkeypatch.setattr(
-        search_mod,
-        "subprocess",
-        types.SimpleNamespace(Popen=FakePopen, PIPE=object(), DEVNULL=None, TimeoutExpired=TimeoutError),
-        raising=False,
-    )
+    _mock_rg_reader(monkeypatch, FakePopen)
 
     result = tool.execute({"query": "Missing", "literal": True})
 

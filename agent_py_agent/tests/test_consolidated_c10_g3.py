@@ -877,25 +877,35 @@ def _commit(kit):
 
 
 def _assert_published(kit, receipt):
-    assert receipt["ok"] is True and receipt["status"] == "COMMITTED" and len(receipt["committed_assets"]) == 3
+    # workflow 已退出提炼；回执、提案、登记表必须精确覆盖本回合的技能和脚本。
+    [skill] = kit.draft["candidate_skills"]
+    [script] = kit.draft["candidate_scripts"]
+    expected = [{"kind": "skill", "id": skill["name"]}, {"kind": "script", "id": script["script_id"]}]
+    assert receipt["ok"] is True and receipt["status"] == "COMMITTED"
+    assert receipt["committed_assets"] == expected
     proposal = extract.get_extraction_proposal(kit.home, kit.draft["proposal_id"])
     assert proposal["status"] == "COMMITTED" and proposal["revision"] == 2
+    assert proposal["committed_assets"] == expected
     registry = SkillLearningStore(kit.home / "data" / "skill_learning", kit.home / "skills").load_registry()
-    assert len(registry.assets) == 3
+    assert len(registry.assets) == 2
+    assert {(row["kind"], row["asset_id"]) for row in registry.assets.values()} == {
+        (item["kind"], item["id"]) for item in expected
+    }
     assert len(ScriptStore(kit.home).list_scripts()) == 2
 
 
 def test_concurrent_extraction_and_delivery_complete_at_1gb_quota(kit, monkeypatch):
     in_assets, delivery_quota = threading.Event(), threading.Event()
     order, results = [], {}
-    real_check, real_scope = extract._check_dependencies, AssetDeliveryService._write_scope
+    real_prepare, real_scope = extract._prepare_files, AssetDeliveryService._write_scope
 
-    def check_dependencies(root, chosen, scripts):
+    def prepare_files(root, files, scope):
+        prepared = real_prepare(root, files, scope)
         # 提炼此刻已持资产根与集合锁；旧顺序下投递能先拿到配额再等资产锁，提炼随后等配额即成环。
         order.append(("extraction-assets", _quota_held(kit.home)))
         in_assets.set()
         delivery_quota.wait(1.0)
-        return real_check(root, chosen, scripts)
+        return prepared
 
     @contextmanager
     def write_scope(self, homes):
@@ -908,7 +918,7 @@ def test_concurrent_extraction_and_delivery_complete_at_1gb_quota(kit, monkeypat
         assert in_assets.wait(15), "extraction did not reach its asset-locked section"
         return kit.service.toggle_asset("local/alice", "script", TOGGLE_SCRIPT, True)
 
-    monkeypatch.setattr(extract, "_check_dependencies", check_dependencies)
+    monkeypatch.setattr(extract, "_prepare_files", prepare_files)
     monkeypatch.setattr(AssetDeliveryService, "_write_scope", write_scope)
     threads = [threading.Thread(target=_run_into, args=(results, "extraction", lambda: _commit(kit)), daemon=True),
                threading.Thread(target=_run_into, args=(results, "delivery", deliver), daemon=True)]
