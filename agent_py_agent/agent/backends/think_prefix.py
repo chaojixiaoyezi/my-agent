@@ -253,7 +253,7 @@ class EmptyThinkPrefixStripper(ThinkPrefixSplitter):
     """只移除开头的空思考块与独占末行的孤立结束标签。"""
 
     def __init__(self) -> None:
-        super().__init__(extract_inline=False)
+        ThinkPrefixSplitter.__init__(self, extract_inline=False)
 
     def feed(self, chunk: str) -> str:
         return self.split(chunk)[1]
