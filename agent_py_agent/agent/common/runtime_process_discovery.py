@@ -2,13 +2,17 @@
 
 同 UID 盘点只比对出生身份与已发布的脱敏归属，不据此读取进程路径、文件或命令行。
 显式交接的私有清单仍可查文件来源，只有调用者独占的无敏感值直接子进程才能额外查启动位置。
+HostInventory（R11）盘点整个同 UID 宿主：受管解释器才读启动参数，解析到参数末尾即清零，
+不读环境、不保留或记录参数值；扫描中途退出的进程跳过。
 """
 
 from __future__ import annotations
 
 import ctypes
+import errno
 import logging
 import os
+import re
 import stat
 import sys
 import time
@@ -127,6 +131,18 @@ class _IdentityChanged(Exception):
     pass
 
 
+class _Gone(Exception):
+    """宿主盘点中进程已退出：它不再是运行时，跳过而不是让整次扫描不可见。"""
+
+
+class _NotRuntime(Exception):
+    """可执行路径不可读、但内核进程名明显不是 Python 或 my-agent：不是运行时，跳过。"""
+
+
+# 运行时进程的内核短名均为解释器名（实测 python3.14t）；不可读路径时只有像解释器或 my-agent 才继续阻断。
+_RUNTIME_PROCESS_NAME = re.compile(r"(?i)python[0-9.]*[td]?|my-agent.*")
+
+
 class _BirthInventory:
     """盘点对象来自系统，不来自发布表。此层没有读取映像、参数和映射文件的接口。"""
 
@@ -240,9 +256,12 @@ class NativeInventory(_BirthInventory):
                     runtime_prefixes(darwin_paths(pid, descriptors=True), layout))
         return runtime_prefixes(linux_paths(self._proc / str(pid)), layout), ()
 
+    def _may_read_arguments(self, pid: int) -> bool:
+        return pid in self._children
+
     def _arguments(self, pid: int, start: int, layout: RuntimeLayout, executable: Path,
                    buffer: bytearray) -> Evidence:
-        if pid not in self._children:
+        if not self._may_read_arguments(pid):
             return Evidence()
         if layout.evidence(executable, "exec_path").kind == "unrelated":
             raise ValueError("inventory_gap")
@@ -295,6 +314,93 @@ class NativeInventory(_BirthInventory):
         finally:
             if self.start_ns(pid) != start or self.executable(pid) != executable:
                 raise _IdentityChanged
+
+
+class HostInventory(NativeInventory):
+    """R11：不依赖启动方名单，盘点整个同 UID 宿主。
+
+    每个 PID 先读出生、再读解析后的可执行文件；不是受管解释器即 unrelated，不再读取。
+    受管解释器才读启动参数（KERN_PROCARGS2 解析到参数末尾并清零；Linux 只读 cmdline），
+    从不读环境，结果、日志和异常只含 PID、出生、分类、原因和版本目录名。
+    共享主机上的测试必须用 pids 只传自己的子进程。
+    """
+
+    def __init__(self):
+        super().__init__({})
+
+    def pids(self) -> Iterable[int]:
+        return _BirthInventory.pids(self)
+
+    def _require_member(self, pid: int) -> None:
+        if type(pid) is not int or not 0 < pid < 1 << 31:
+            raise ValueError("inventory_gap")
+
+    def _may_read_arguments(self, pid: int) -> bool:
+        return True
+
+    def start_ns(self, pid: int) -> int:
+        self._require_member(pid)
+        if sys.platform == "darwin":
+            info, error = _darwin_info(pid)
+            if info is None and error == errno.ESRCH:
+                raise _Gone
+            if (info is None or info.prefix[3] != pid or info.prefix[5] != self.uid
+                    or not info.start_sec or info.start_usec >= 1_000_000):
+                raise OSError(error, "visibility_unknown")
+            return info.start_sec * 1_000_000_000 + info.start_usec * 1_000
+        path = self._proc / str(pid)
+        try:
+            info = path.stat(follow_symlinks=False)
+            record = (path / "stat").read_text(errors="replace")
+        except FileNotFoundError:
+            raise _Gone from None
+        if info.st_uid != self.uid or not stat.S_ISDIR(info.st_mode):
+            raise PermissionError
+        ticks = linux_stat_birth(record)
+        if not ticks or not record.startswith(f"{pid} ("):
+            raise ValueError("inventory_gap")
+        return self._epoch + ticks * 1_000_000_000 // self._ticks
+
+    def _gone_or_raise(self, pid: int) -> None:
+        # 读失败时先确认进程是否已退出；已退出抛 _Gone，否则由调用者重抛原错误。
+        self.start_ns(pid)
+
+    def _process_names(self, pid: int) -> tuple[str, ...] | None:
+        # 只取内核记录的短进程名，不读命令行；取不到时返回 None，由调用者继续阻断。
+        if sys.platform == "darwin":
+            info, _ = _darwin_info(pid)
+            if info is None:
+                return None
+            return tuple(bytes(raw).split(b"\0", 1)[0].decode("utf-8", "replace") for raw in (info.comm, info.name))
+        try:
+            return ((self._proc / str(pid) / "comm").read_text(errors="replace").strip(),)
+        except OSError:
+            return None
+
+    def executable(self, pid: int) -> Path:
+        try:
+            return super().executable(pid)
+        except (OSError, ValueError):
+            self._gone_or_raise(pid)
+            names = self._process_names(pid)
+            if names and any(names) and not any(_RUNTIME_PROCESS_NAME.fullmatch(name) for name in names if name):
+                raise _NotRuntime from None
+            raise
+
+    def file_evidence(self, pid: int, layout: RuntimeLayout) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
+        try:
+            return super().file_evidence(pid, layout)
+        except OSError:
+            self._gone_or_raise(pid)
+            raise
+
+    def _arguments(self, pid: int, start: int, layout: RuntimeLayout, executable: Path,
+                   buffer: bytearray) -> Evidence:
+        try:
+            return super()._arguments(pid, start, layout, executable, buffer)
+        except OSError:
+            self._gone_or_raise(pid)
+            raise
 
 
 def _inspect(layout, stamp_ns, source, pid, first, launch_paths, buffer):
@@ -377,6 +483,8 @@ def discover_runtime_processes(
                     foreign.append((pid, first))
                 elif process.kind == "unattributed":
                     unknown.append((pid, first))
+            except (_Gone, _NotRuntime):
+                continue
             except _IdentityChanged:
                 status = "identity_changed"
             except OSError:
@@ -384,7 +492,8 @@ def discover_runtime_processes(
             except ValueError:
                 status = "inventory_gap"
         # 全量清单连调用者都不可见时，可能处于残缺的 PID 视图。
-        if not seen or (images is not None and pids is None and os.getpid() not in seen) or stamp != layout.stamp():
+        whole_host = pids is None and (images is not None or isinstance(source, HostInventory))
+        if not seen or (whole_host and os.getpid() not in seen) or stamp != layout.stamp():
             status = "inventory_gap"
     except (OSError, AttributeError, ctypes.ArgumentError):
         status = "visibility_unknown"
