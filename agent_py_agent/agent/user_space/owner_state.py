@@ -5,9 +5,11 @@
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -21,8 +23,10 @@ from fnmatch import fnmatchcase
 from itertools import islice
 from pathlib import Path
 
+from ..common import json_io
 from ..common.nofollow_fs import list_names_beneath, read_bytes_snapshot_beneath
 from ..io.readonly_sqlite import (
+    ProjectionReadUnavailableError,
     _projection_directory,
     _regular_file_stat,
     _verify_sidefiles,
@@ -73,6 +77,8 @@ class OwnerStateError(RuntimeError):
 class Source:
     pattern: str
     sqlite: bool = False
+    # 仅在全部写者都已改造时声明 json_io；none 表示存在无锁写者，缺省为未知。
+    writer_lock: str | None = None
 
 
 @dataclass(frozen=True, order=True)
@@ -319,6 +325,26 @@ def _ticket(db, owner):
     return _Ticket(epoch, published)
 
 
+def _read_ticket(owner):
+    # 仅见证投影的代次交接可以让出本片，不因短暂读不到 WAL 而走首次建库。
+    repo = RuntimeRepository(runtime_db_path(owner.path.parent), read_only=True, existing_only=True)
+    try:
+        with repo._runtime_connection() as db:
+            owner.check()
+            ticket = _ticket(db, owner)
+            owner.check()
+            return ticket
+    except ProjectionReadUnavailableError as exc:
+        if (exc.retryable is not True or exc.effect_scope != "projection_read"
+                or exc.reason != "projection_generation_changed" or exc.sqlite_errorcode is not None):
+            raise
+        raise OwnerStateError("OWNER_STATE_READ_BUSY") from exc
+    except BlockingIOError as exc:
+        if exc.errno != errno.EAGAIN:
+            raise
+        raise OwnerStateError("OWNER_STATE_READ_BUSY") from exc
+
+
 def _admit(owner, *, create=False):
     if owner.runtime_id is None:
         if create or owner.state_file() is not None:
@@ -326,13 +352,8 @@ def _admit(owner, *, create=False):
         return None
     if not create:
         # 空户发现不得为缺失的运行库、代次锁或 owner_state 建文件。
-        repo = RuntimeRepository(runtime_db_path(owner.path.parent), read_only=True, existing_only=True)
         try:
-            with repo._runtime_connection() as db:
-                owner.check()
-                ticket = _ticket(db, owner)
-                owner.check()
-                return ticket
+            return _read_ticket(owner)
         except OwnerStateError as exc:
             if exc.code != "OWNER_STATE_WITNESS_MISSING":
                 raise
@@ -448,7 +469,7 @@ def _status(db, domain, ticket):
         return Result("idle")
     if row[2:] != (domain.layout_version, ticket.epoch):
         raise OwnerStateError("OWNER_STATE_LAYOUT_OR_EPOCH_MISMATCH")
-    count = db.execute("SELECT COUNT(*) FROM domain_sources WHERE domain=? AND phase='retained'", (domain.name,)).fetchone()[0]
+    count = db.execute("SELECT COUNT(*) FROM domain_sources WHERE domain=? AND phase IN ('retained','retiring','verified')", (domain.name,)).fetchone()[0]
     return Result(row[0], row[1], retained=count)
 
 
@@ -497,6 +518,9 @@ def _apply(db, domain, ticket, current, snaps):
     previous = {r[0]: r[1:] for r in db.execute(
         "SELECT source,dev,ino,size,mtime_ns,sha256,row_count,digest,phase FROM domain_sources WHERE domain=?",
         (domain.name,))}
+    # 退源断点不能被再次导入误判成旧件缺失；必须持同一授权完成原退源。
+    if any(record[-1] in ("retiring", "verified") for record in previous.values()):
+        return current
     if not current.rev:
         db.execute("INSERT INTO meta VALUES (?,?,?,?,?,0)",
                    (domain.name, domain.layout_version, "imported", ticket.epoch, time.time()))
@@ -506,7 +530,7 @@ def _apply(db, domain, ticket, current, snaps):
         signature = (*snap.stamp, len(snap.rows), snap.digest, "retained")
         if previous.get(name) == signature:
             continue
-        if name in previous and previous[name][-1] == "absent":
+        if name in previous and previous[name][-1] in ("absent", "retired"):
             _LOG.info("OWNER_STATE_SOURCE_REAPPEARED domain=%s", domain.name)
         _verify_and_merge(db, domain, snap)
         db.execute("""INSERT INTO domain_sources VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(domain,source)
@@ -516,7 +540,7 @@ def _apply(db, domain, ticket, current, snaps):
         changed = True
     # 缺文件不是业务删除。保留上次版本，等待有修订号的变更；绝不补种。
     for name in previous.keys() - snaps.keys():
-        if previous[name][-1] != "absent":
+        if previous[name][-1] not in ("absent", "retired"):
             db.execute("UPDATE domain_sources SET phase='absent' WHERE domain=? AND source=?", (domain.name, name))
             changed = True
     if changed:
@@ -547,7 +571,12 @@ def activate(root: Path, domain: Domain, *, ready: bool = False, reason: str = "
         _LOG.info("OWNER_STATE_FENCED domain=%s reason=%s", domain.name, reason)
         return Result("fenced")
     with _owner(root) as owner:
-        ticket = _admit(owner)
+        try:
+            ticket = _admit(owner)
+        except OwnerStateError as exc:
+            if exc.code != "OWNER_STATE_READ_BUSY":
+                raise
+            return Result("busy")
         before = Result("idle")
         if ticket and ticket.epoch.count(":") == 3:
             with _state(owner, ticket) as (db, empty):
@@ -626,3 +655,306 @@ def advance_slice(owners_dir: Path, domain: Domain, *, cursor: Cursor, limit: in
         with sqlite_owner_lane(root):
             results.append(activate(root, domain, ready=ready))
     return following, tuple(results)
+
+
+def domain_moved(owner_root: Path, domain: Domain) -> bool:
+    """仅明确的未迁域返回 False。已切而待处理的域不得回写旧文件。"""
+    with _owner(owner_root) as owner:
+        if not owner.runtime_id:
+            if owner.state_file() is not None:
+                raise OwnerStateError("OWNER_STATE_WITNESS_DB_MISSING")
+            return False
+        # 不走准备/修复路径；短只读租约同时覆盖冷 WAL 和仍在写入的 WAL。
+        ticket = _read_ticket(owner)
+        if ticket is None:
+            return False
+        if not ticket.published:
+            raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
+        with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True) as db:
+            row = db.execute("""SELECT h.epoch,m.layout_version,m.epoch,m.state,m.rev
+                FROM owner_header h LEFT JOIN meta m ON m.domain=? WHERE h.id=1""", (domain.name,)).fetchone()
+            owner.check()
+            owner.state_file(ticket.epoch)
+            if not row or row[0] != ticket.epoch:
+                raise OwnerStateError(_MISSING)
+            if row[1] is None:
+                return False
+            if row[1:3] != (domain.layout_version, ticket.epoch) or row[3] not in ("imported", "delta_pending") or row[4] < 1:
+                raise OwnerStateError("OWNER_STATE_LAYOUT_OR_EPOCH_MISMATCH")
+            return True
+
+
+@dataclass(frozen=True)
+class RetireProof:
+    """由已封口的域给出，不从目录自动生成。重入时必须仍持有同一份授权。
+
+    仅用于独占的平台状态；所有写者、已开句柄和清理者都须服从同一旁锁。
+    parents 为从户根到源父目录的物理身份链；stamp 为最后一次合法发布的完整凭据。
+    """
+    root: Path
+    domain: str
+    layout_version: int
+    epoch: str
+    source: str
+    parents: tuple[tuple[int, int], ...]
+    stamp: tuple[int, int, int, int, str]
+    sidecar: tuple[int, int, int, int]
+
+    def binding(self):
+        return json.dumps([str(self.root), self.domain, self.layout_version, self.epoch,
+                           self.source, self.parents, self.stamp, self.sidecar], separators=(",", ":"))
+
+
+@dataclass(frozen=True)
+class RetireResult:
+    state: str
+    removed: int = 0
+
+
+def _private_leaf(fd, leaf):
+    try:
+        info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600):
+        raise OwnerStateError("RETIRE_UNSAFE_LEAF")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _rename_aside(fd, source, aside):
+    # 普通 rename 会覆盖同名文件；没有原子排他改名的平台只保留，不降级。
+    import ctypes
+    import sys
+
+    api, flag = {"darwin": ("renameatx_np", 4), "linux": ("renameat2", 1)}.get(sys.platform, ("", 0))
+    rename = getattr(ctypes.CDLL(None, use_errno=True), api, None) if api else None
+    if rename is None:
+        raise OwnerStateError("RETIRE_EXCLUSIVE_RENAME_UNAVAILABLE")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    if rename(fd, os.fsencode(source), fd, os.fsencode(aside), flag):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    os.fsync(fd)
+
+
+def _retire_snapshot(proof, leaf):
+    parts = (*proof.source.split("/")[:-1], leaf)
+    snap = read_bytes_snapshot_beneath(proof.root, parts, require_dir_fd=True, max_bytes=_OWNER_STATE_MAX_BYTES)
+    if not snap or snap.parents != proof.parents or _stamp(snap.stat, snap.content) != proof.stamp:
+        raise OwnerStateError("RETIRE_SOURCE_CHANGED")
+    return snap.content
+
+
+def _retire_record(db, domain, ticket, proof):
+    status = _status(db, domain, ticket)
+    if status.state != "imported" or status.rev < 1:
+        raise OwnerStateError("RETIRE_NOT_IMPORTED")
+    record = db.execute("""SELECT dev,ino,size,mtime_ns,sha256,row_count,digest,phase FROM domain_sources
+        WHERE domain=? AND source=?""", (domain.name, proof.source)).fetchone()
+    if not record or record[-1] not in ("retained", "retiring", "verified", "retired"):
+        raise OwnerStateError("RETIRE_MANIFEST_MISSING")
+    if db.execute("""SELECT 1 FROM domain_sources WHERE domain<>? AND
+            (source=? COLLATE NOCASE OR (dev=? AND ino=?)) LIMIT 1""",
+                  (domain.name, proof.source, *proof.stamp[:2])).fetchone():
+        raise OwnerStateError("RETIRE_SHARED_SOURCE")
+    if record[-1] != "retained":
+        binding = db.execute("SELECT proof FROM retire_intents WHERE domain=? AND source=?",
+                             (domain.name, proof.source)).fetchone()
+        if record[:5] != proof.stamp or binding != (proof.binding(),):
+            raise OwnerStateError("RETIRE_PROOF_CHANGED")
+    return status, record
+
+
+def _prepare_retire(owner, domain, ticket, proof, data):
+    # 在旧名仍可用时做完整校验和冲突处理。若写者在导入后正常交付了新版本，
+    # 先持久化该版差量和退源意图；绝不让冲突导致原件被挪走。
+    rows = _checked_rows(domain.importer(proof.source, data))
+    count, digest = canonical_digest(rows)
+    if domain.verifier(proof.source, data) != (count, digest):
+        raise OwnerStateError("OWNER_STATE_DIGEST_MISMATCH")
+    with _state(owner, ticket, write=True) as (db, _):
+        status, record = _retire_record(db, domain, ticket, proof)
+        if record[-1] not in ("retained", "retiring"):
+            raise OwnerStateError("RETIRE_PHASE_CONFLICT")
+        if record[:5] != proof.stamp:
+            _verify_and_merge(db, domain, _Snapshot(proof.stamp, rows, digest))
+            _bump(db, domain, status.rev, "imported")
+        elif record[5:7] != (count, digest):
+            raise OwnerStateError("OWNER_STATE_DIGEST_MISMATCH")
+        for row in rows:
+            actual = db.execute(f"SELECT revision,value FROM {domain.name}_rows WHERE key=?", (row.key,)).fetchone()
+            if not actual or actual[0] < row.revision or (actual[0] == row.revision and actual[1] != row.value):
+                raise OwnerStateError("OWNER_STATE_ROW_MISMATCH")
+        if record[-1] == "retained":
+            db.execute("""CREATE TABLE IF NOT EXISTS retire_intents(
+                domain TEXT,source TEXT,proof TEXT NOT NULL,PRIMARY KEY(domain,source),
+                FOREIGN KEY(domain,source) REFERENCES domain_sources(domain,source)) WITHOUT ROWID""")
+            db.execute("""INSERT INTO retire_intents VALUES (?,?,?)
+                ON CONFLICT(domain,source) DO UPDATE SET proof=excluded.proof""",
+                       (domain.name, proof.source, proof.binding()))
+            db.execute("""UPDATE domain_sources SET dev=?,ino=?,size=?,mtime_ns=?,sha256=?,
+                row_count=?,digest=?,phase='retiring' WHERE domain=? AND source=?""",
+                       (*proof.stamp, count, digest, domain.name, proof.source))
+
+
+def _retire_step(owner, domain, ticket, proof, previous, phase):
+    with _state(owner, ticket, write=True) as (db, _):
+        _, record = _retire_record(db, domain, ticket, proof)
+        if record[-1] == phase:
+            return
+        if record[-1] != previous:
+            raise OwnerStateError("RETIRE_PHASE_CONFLICT")
+        db.execute("UPDATE domain_sources SET phase=? WHERE domain=? AND source=?",
+                   (phase, domain.name, proof.source))
+
+
+@contextmanager
+def _existing_sidecar(path, fd, proof, deadline):
+    descriptor = None
+    lock_path = path.with_name(path.name + ".lock")
+
+    def open_existing(_create):
+        # json_io 仍负责两层锁的获取、重试和关闭。退源只能借原件，不能创建或收紧。
+        nonlocal descriptor
+        if _private_leaf(fd, lock_path.name) != proof.sidecar:
+            raise OwnerStateError("RETIRE_SIDECAR_CHANGED")
+        descriptor = os.open(lock_path.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        return descriptor
+
+    def verify():
+        if (not json_io._descriptor_matches_lock_path(descriptor, lock_path, directory_fd=fd)
+                or _private_leaf(fd, lock_path.name) != proof.sidecar):
+            raise OwnerStateError("RETIRE_SIDECAR_CHANGED")
+
+    with json_io.locked_json_path(path, birth_commit=open_existing, blocking=False, deadline_s=deadline):
+        verify()
+        yield verify
+
+
+def _unlink_aside(fd, leaf, aside, proof):
+    if _private_leaf(fd, leaf) or _private_leaf(fd, aside) != proof.stamp[:4]:
+        raise OwnerStateError("RETIRE_NAME_CONFLICT")
+    os.unlink(aside, dir_fd=fd)
+
+
+def _retire_one(owner, domain, ticket, proof, deadline):
+    path = proof.root / proof.source
+    leaf, lock = path.name, path.name + ".lock"
+    aside = f"{leaf}.retiring-{ticket.epoch}"
+    with _projection_directory(path, read_only=True) as (fd, verify):
+        def check():
+            owner.check()
+            owner.state_file(ticket.epoch)
+            verify()
+            if _identity(os.fstat(fd)) != proof.parents[-1]:
+                raise OwnerStateError("RETIRE_PARENT_CHANGED")
+
+        check()
+        with _state(owner, ticket) as (db, _):
+            _, record = _retire_record(db, domain, ticket, proof)
+            phase = record[-1]
+        missing = _private_leaf(fd, leaf) is None and _private_leaf(fd, aside) is None
+        if phase == "retired":
+            return RetireResult("retired" if missing else "RETIRE_SOURCE_REAPPEARED")
+        if missing and phase == "verified" and _private_leaf(fd, lock) is None:
+            os.fsync(fd)
+            check()
+            _retire_step(owner, domain, ticket, proof, "verified", "retired")
+            return RetireResult("retired")
+        if missing and phase != "verified":
+            raise OwnerStateError("RETIRE_SOURCE_MISSING")
+        # 仅剩旁锁时只允许非阻塞获取；有正文时沿用本片绝对截止点。
+        with _existing_sidecar(path, fd, proof, None if missing else deadline) as verify_lock:
+            check()
+            json_io.check_io_deadline(deadline)
+            with _state(owner, ticket) as (db, _):
+                _, record = _retire_record(db, domain, ticket, proof)
+                phase = record[-1]
+            original, staged = _private_leaf(fd, leaf), _private_leaf(fd, aside)
+            if original is not None:
+                if staged is not None or phase not in ("retained", "retiring"):
+                    raise OwnerStateError("RETIRE_NAME_CONFLICT")
+                data = _retire_snapshot(proof, leaf)
+                _prepare_retire(owner, domain, ticket, proof, data)
+                phase = "retiring"
+                check()
+                verify_lock()
+                json_io.check_io_deadline(deadline)
+                if _private_leaf(fd, leaf) != proof.stamp[:4]:
+                    raise OwnerStateError("RETIRE_SOURCE_CHANGED")
+                _rename_aside(fd, leaf, aside)
+            elif staged is None and phase != "verified":
+                raise OwnerStateError("RETIRE_SOURCE_MISSING")
+            elif phase not in ("retiring", "verified"):
+                raise OwnerStateError("RETIRE_NAME_CONFLICT")
+            removed = 0
+            if original or staged:
+                _retire_snapshot(proof, aside)
+                _retire_step(owner, domain, ticket, proof, "retiring", "verified")
+                check()
+                verify_lock()
+                _unlink_aside(fd, leaf, aside, proof)
+                removed = 1
+            os.fsync(fd)
+            check()
+            verify_lock()
+            if _private_leaf(fd, leaf) or _private_leaf(fd, aside):
+                raise OwnerStateError("RETIRE_NAME_CONFLICT")
+            os.unlink(lock, dir_fd=fd)
+            os.fsync(fd)
+            _retire_step(owner, domain, ticket, proof, "verified", "retired")
+            return RetireResult("retired", removed + 1)
+
+
+def retire_source(root: Path, domain: Domain, *, proof: RetireProof | None = None,
+                  ready: bool = False, deadline_s: float) -> RetireResult:
+    """仅处理一个显式批准的私有叶；没有准入或身份凭据时不推断所有权。"""
+    if ready is not True:
+        return RetireResult("fenced")
+    if any(s.writer_lock == "none" for s in domain.sources):
+        return RetireResult("RETIRE_LOCKLESS_WRITER")
+    if any(s.writer_lock != "json_io" for s in domain.sources):
+        return RetireResult("RETIRE_WRITER_UNPROVEN")
+    if (json_io.fcntl is None or any(s.sqlite or not re.fullmatch(r"(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\.json",
+                                                                 s.pattern) for s in domain.sources)):
+        return RetireResult("RETIRE_UNSUPPORTED_SOURCE")
+    if (not proof or proof.root != root or proof.domain != domain.name or proof.layout_version != domain.layout_version
+            or not proof.parents or len(proof.parents) != len(proof.source.split("/"))
+            or len(proof.sidecar) != 4 or proof.sidecar[2] != 0 or len(proof.stamp) != 5
+            or sum(s.pattern == proof.source for s in domain.sources) != 1):
+        return RetireResult("RETIRE_PROOF_MISSING")
+    if not math.isfinite(deadline_s) or time.monotonic() >= deadline_s:
+        return RetireResult("RETIRE_BUDGET_EXHAUSTED")
+    try:
+        with _owner(root) as owner:
+            ticket = _admit(owner)
+            if not ticket or not ticket.published:
+                return RetireResult("RETIRE_NOT_CONFIRMED")
+            if ticket.epoch != proof.epoch or _identity(os.fstat(owner.parent_fd)) != proof.parents[0]:
+                return RetireResult("RETIRE_PROOF_CHANGED")
+            return _retire_one(owner, domain, ticket, proof, deadline_s)
+    except BlockingIOError:
+        return RetireResult("RETIRE_LOCK_BUSY")
+    except OwnerStateError as exc:
+        return RetireResult(exc.code)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        _LOG.warning("RETIRE_RECHECK_REQUIRED domain=%s error=%s", domain.name, type(exc).__name__)
+        return RetireResult("RETIRE_RECHECK_REQUIRED")
+
+
+def retire_slice(domain: Domain, proofs: Iterable[RetireProof], *, limit: int, deadline_s: float,
+                 ready: bool = False) -> tuple[RetireResult, ...]:
+    """只消费显式待办；调用方按返回数推进游标，忙项单独重排。"""
+    if type(limit) is not int or not 1 <= limit <= _OWNER_STATE_MAX_ENTRIES:
+        raise ValueError("OWNER_STATE_INVALID_SLICE")
+    results = []
+    work = iter(proofs)
+    while ready is True and len(results) < limit and time.monotonic() < deadline_s:
+        proof = next(work, None)
+        if proof is None:
+            break
+        with sqlite_owner_lane(proof.root):
+            results.append(retire_source(proof.root, domain, proof=proof, ready=ready, deadline_s=deadline_s))
+    return tuple(results)
