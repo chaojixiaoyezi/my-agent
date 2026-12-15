@@ -1917,32 +1917,46 @@ def _wait_for_generation_result(
 ):
     started = time.monotonic()
     transport_owns_timeout = _transport_owns_stream_idle_timeout(request.agent)
+    # 同步工位启动前已冻结发送截止。启动和交接耗时不能在这里再领一份预算。
+    fence = getattr(state.liveness, "_stop_fence", None)
+    send_deadline = None if transport_owns_timeout or fence is None else fence[1]
+    deadline = started + timeout
+    if send_deadline is not None:
+        deadline = min(deadline, send_deadline)
+
+    def stopped():
+        return is_interrupted() or (fence is not None and fence[0].is_set())
+
     while True:
-        if is_interrupted():
+        if stopped():
             _raise_generation_interrupted(state, worker, interrupt_registered=interrupt_registered)
-        remaining = timeout - (time.monotonic() - started)
-        if remaining <= 0 and not transport_owns_timeout:
-            _abandon_call(state)
-            _interrupt_generation_worker(worker)
-            worker.join(timeout=_MODEL_INTERRUPT_DRAIN_SECONDS)
-            raise ProviderTimeoutError(
-                f"模型接口请求超时: request_timeout={timeout:g}s",
-                stage="wall_clock",
+        remaining = deadline - time.monotonic()
+        # 启动期间期限耗尽时仍收取已排队的明确拒绝，不把它改成可重试的超时。
+        result = None
+        if transport_owns_timeout or remaining > 0 or send_deadline is not None:
+            result = _poll_generation_result(
+                results, _TOOL_STREAM_POLL_SECONDS if transport_owns_timeout else max(0.0, remaining),
             )
-        result = _poll_generation_result(
-            results,
-            _TOOL_STREAM_POLL_SECONDS if transport_owns_timeout else remaining,
-        )
-        if result is not None:
-            if is_interrupted():
-                _raise_generation_interrupted(state, worker, interrupt_registered=interrupt_registered)
-            if result is _INTERRUPT_WAKE_SENTINEL:
+        if stopped():
+            _raise_generation_interrupted(state, worker, interrupt_registered=interrupt_registered)
+        if result is None or result is _INTERRUPT_WAKE_SENTINEL:
+            if transport_owns_timeout or remaining > 0:
                 continue
-            if result.exc is not None:
-                exc = result.exc
-                del result
-                raise exc
+        elif result.exc is None:
             return result.response
+        elif not (isinstance(result.exc, ModelCallAbandonedError) and send_deadline is not None
+                  and result.completed_mono >= send_deadline):
+            exc = result.exc
+            del result
+            raise exc
+        # 只有原截止到期且没有结果，或工位在该截止后明确放弃本次发送，才按墙钟超时收口。
+        _abandon_call(state)
+        _interrupt_generation_worker(worker)
+        worker.join(timeout=_MODEL_INTERRUPT_DRAIN_SECONDS)
+        raise ProviderTimeoutError(
+            f"模型接口请求超时: request_timeout={timeout:g}s",
+            stage="wall_clock",
+        )
 
 
 # LLM: 先封迟到采纳；外层已有本次精确取消注册时不重复慢close，没有注册才转交；物理退出仍归原shutdown跟踪。

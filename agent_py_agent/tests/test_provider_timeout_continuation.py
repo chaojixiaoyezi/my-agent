@@ -541,3 +541,56 @@ def test_fail_closed_retry_eligibility_is_not_relaxed() -> None:
         is None
     )
     assert provider_timeout_resume_eligible(params) is False
+
+
+def test_sync_wait_respects_original_send_deadline_and_preserves_other_failures(monkeypatch):
+    """首次投入工位时即冻结截止；模拟提交耗时、到期交错和已明确的拒绝。"""
+    import pytest
+
+    from agent_py_agent.agent.agent_core import tool_model_generation as generation
+
+    now = [0.0]
+    monkeypatch.setattr(generation, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    request = SimpleNamespace(agent=SimpleNamespace(backend=None))
+
+    def wait(error, *, finished, stopped=False, late_entry=False):
+        now[0] = 0.0
+        live = generation._CallLiveness()
+        state = SimpleNamespace(liveness=live)
+        wake = SimpleNamespace(is_set=lambda: stopped)
+        worker = SimpleNamespace(interrupt=lambda: None, join=lambda **kwargs: None)
+        polls = []
+
+        def start():
+            now[0] = 1.1 if late_entry else 0.75
+
+        def get(*, timeout):
+            polls.append(timeout)
+            now[0] = finished
+            return generation._BackendGenerateResult(exc=error, completed_mono=finished)
+
+        parked = generation._ParkedModelCall(
+            request, state, SimpleNamespace(get=get), worker, 1.0, wake, start,
+            has_deadline=True, fence_output=False,
+        )
+        parked.start()
+        assert parked.deadline == 1.0
+        with pytest.raises((ProviderTimeoutError, generation.ModelCallAbandonedError, ValueError, InterruptedError)) as caught:
+            generation._wait_for_generation_result(request, state, parked.results, worker, parked.timeout)
+        return caught.value, polls, live.abandoned
+
+    abandoned = generation.ModelCallAbandonedError("late")
+    expiry, polls, closed = wait(abandoned, finished=1.0)
+    assert isinstance(expiry, ProviderTimeoutError) and expiry.stage == "wall_clock"
+    assert polls == [0.25] and closed
+    expiry, polls, closed = wait(abandoned, finished=1.1, late_entry=True)
+    assert isinstance(expiry, ProviderTimeoutError) and expiry.stage == "wall_clock" and closed
+    assert all(delay <= 0 for delay in polls)
+
+    # 非到期拒绝、业务异常、显式停止均不是新的可重试超时。
+    assert wait(abandoned, finished=0.9)[0] is abandoned
+    refused = ValueError("refused")
+    assert wait(refused, finished=0.95)[0] is refused
+    assert wait(refused, finished=1.0)[0] is refused
+    assert wait(refused, finished=1.1, late_entry=True)[0] is refused
+    assert isinstance(wait(abandoned, finished=1.0, stopped=True)[0], InterruptedError)

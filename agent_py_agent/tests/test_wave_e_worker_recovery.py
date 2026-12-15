@@ -320,3 +320,77 @@ def test_pin_maintenance_is_bounded_and_preserves_live_and_replaced_pins(gateway
         "live-conversation": pins["live-conversation"],
         "renewed-conversation": replacement,
     }
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_resident_claim_and_history_read_do_not_probe_unrelated_pin_before_handoff(
+    gateway, admission, monkeypatch, deferred,
+):
+    """用原认领和移交路径，分别在当前拍执行或让工位下一拍再归还。"""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    paths = gateway.paths
+    _enqueue(paths, _ask("ready", time.time()))
+    gate = worker.GatewayInboxScanGate()
+    limits = worker.AdmissionLimits(1, 1, pin_maintenance_ms=1000)
+    admission.pin_conversation("unrelated", worker.ConversationPin("cold"))
+    submitted, probes, work, results = [], [], [], []
+    original = Path.lstat
+
+    def probe(path, *args, **kwargs):
+        if path.name == "cold.json" and path.parent in (paths.inbox, paths.processing):
+            probes.append(tuple(submitted))
+        return original(path, *args, **kwargs)
+
+    def enqueue_claim(run, item):
+        work.append((run, item))
+        return SimpleNamespace(done=lambda: bool(results), result=lambda: results[0],
+                               add_done_callback=lambda callback: None)
+
+    monkeypatch.setattr(Path, "lstat", probe)
+    gate.claims = worker.GatewayClaimContinuations(
+        SimpleNamespace(saturated=lambda: not deferred, submit=enqueue_claim),
+        1, nullcontext(), lambda: 0, gate._fairness, ready_executor=SimpleNamespace(saturated=lambda: True),
+        poll_seconds=1,
+    )
+
+    def poll():
+        return worker.dispatch_pending_requests(
+            paths, limits, lambda claim, *_: submitted.append(claim.request_id), scan_gate=gate,
+        )
+
+    # 历史唤醒补页只复查候选，不替真正的认领消耗清理机会。
+    assert worker._history_ready_rows(paths, limits, gate, {}) == []
+    assert not probes and not submitted
+    if deferred:
+        assert poll() == 0
+        assert not probes and not submitted
+        (run, item), = work
+        results.append(run(item))
+    assert poll() == 1
+    assert submitted == ["ready"]
+    assert probes and all(seen == ("ready",) for seen in probes)
+    assert "unrelated" not in admission.conversation_pins()
+
+
+def test_pin_upkeep_waits_during_hold_then_runs_on_empty_resident_page(gateway, admission):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    paths = gateway.paths
+    gate = worker.GatewayInboxScanGate()
+    inline = SimpleNamespace(saturated=lambda: True)
+    gate.claims = worker.GatewayClaimContinuations(
+        inline, 1, nullcontext(), lambda: 0, gate._fairness, ready_executor=inline, poll_seconds=1,
+    )
+    admission.pin_conversation("unrelated", worker.ConversationPin("cold"))
+    limits = worker.AdmissionLimits(1, 1, pin_maintenance_ms=1000)
+
+    def unused(*args):
+        pytest.fail("空页不应认领任何请求")
+
+    assert worker.dispatch_pending_requests(paths, limits, unused, gate, hold_reason="gateway_safe_restart") == 0
+    assert "unrelated" in admission.conversation_pins()
+    assert worker.dispatch_pending_requests(paths, limits, unused, gate) == 0
+    assert "unrelated" not in admission.conversation_pins()

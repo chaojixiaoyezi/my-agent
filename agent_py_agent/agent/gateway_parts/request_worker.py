@@ -395,6 +395,7 @@ class GatewayClaimContinuations:
         self._closing = False
         # 普通字段，只由派发线程写：本拍是否真正收取了一页（或目录取样证明无变化），最老未完成认领的单调起点（0 为无）。
         self.scanned = False
+        self._claim_settled = False
         self.claim_started = 0.0
         self.wake: Callable[[], None] | None = None
 
@@ -434,6 +435,7 @@ class GatewayClaimContinuations:
     def _finish(self, key, item, *, draining=False) -> int:
         try:
             result = item.result()
+            self._claim_settled = True
         except Exception as error:
             side_effect_logging._report_gateway_side_effect_error("dispatch_claim", key, error)
             if not draining and self._failure is None:
@@ -538,6 +540,7 @@ class GatewayClaimContinuations:
 
     def advance(self, paths, lane, scan_gate, hold_reason) -> int:
         self.scanned = False
+        self._claim_settled = False
         self._failure = None
         self._busy, self._initial_window = False, self._window
         claimed = self._advance(paths, lane, scan_gate, hold_reason)
@@ -545,6 +548,11 @@ class GatewayClaimContinuations:
         if failure is not None:
             # 单条异常已逐条记账，本拍其余收取和新认领已完成；只把这一拍记为失败。
             raise failure
+        # 无关会话的轮转只在真实交接/受阻之后，或确定空闲时做。读页完成、提交给
+        # 认领工位都不等于已交给执行器；历史补页也不能抢占这次维护机会。
+        idle = self.scanned and not self._page.rows and not self._pending
+        if not self._closing and not hold_reason and (self._claim_settled or idle):
+            _maintain_conversation_pins(paths, lane[0], scan_gate)
         return claimed
 
     def note_history_ready(self, path, payload):
@@ -627,7 +635,7 @@ class GatewayClaimContinuations:
         if not self._page.rows:
             # 先在派发线程取一次目录样本：没有变化就不投读页任务，空闲间隔只剩这一次 stat。
             if not hold_reason and not scan_gate.should_scan(paths.inbox):
-                _idle_dispatch_upkeep(paths, lane[0], scan_gate)
+                _recheck_idle_folders(paths, scan_gate)
                 self.scanned = True
                 return claimed
             self._hold_page = bool(hold_reason)
@@ -1212,6 +1220,8 @@ def dispatch_pending_requests(
             claimed += 1
         blocked += int(outcome == "blocked")
     gateway_admission_blocked_set(blocked)
+    if not hold_reason:
+        _maintain_conversation_pins(paths, limits, scan_gate)
     return claimed
 
 
@@ -1229,11 +1239,10 @@ def _dispatch_candidate(paths, request, lane, wait, hold_reason, claims=None) ->
         return "busy"
 
 
-# 函数用途: 空闲拍（目录未变）的有界维护：到期补建目录，按节拍修剪会话钉住。
-def _idle_dispatch_upkeep(paths, limits, scan_gate) -> None:
+# 函数用途: 空闲拍到期补建目录；页外钉住由派发者在处理候选之后维护。
+def _recheck_idle_folders(paths, scan_gate) -> None:
     if scan_gate.folders_recheck_due():
         ensure_gateway_folders(paths)
-    _maintain_conversation_pins(paths, limits, scan_gate)
 
 
 def _dispatch_page(paths, limits, scan_gate, hold_reason, *, checked=False):
@@ -1243,7 +1252,7 @@ def _dispatch_page(paths, limits, scan_gate, hold_reason, *, checked=False):
         return deque((0, gateway_inbox_owner(r.payload), r, GATEWAY_DISPATCH_LOCK_WAIT_SECONDS) for r in requests if not r.busy)
     # checked：驻留派发已在派发线程取过目录样本并决定扫描，这里不再重复取样。
     if scan_gate is not None and not checked and not scan_gate.should_scan(paths.inbox):
-        _idle_dispatch_upkeep(paths, limits, scan_gate)
+        _recheck_idle_folders(paths, scan_gate)
         return deque()
     ensure_gateway_folders(paths)
     if scan_gate is not None:
@@ -1256,7 +1265,6 @@ def _dispatch_page(paths, limits, scan_gate, hold_reason, *, checked=False):
     if scan_gate is not None:
         # 页内候选在本次扫描后才执行，结果未知时必须保留下轮补扫义务。
         scan_gate.record_scan(paths.inbox, processed=0, deferred_present=deferred or bool(rows))
-    _maintain_conversation_pins(paths, limits, scan_gate)
     return rows
 
 
