@@ -10705,7 +10705,7 @@
       "value": 16384,
       "unit": "字节",
       "category": "其它",
-      "description": ""
+      "description": "单份交接游标的 JSON 编码上限，超限时不在内存保留。"
     },
     {
       "name": "_INTERRUPTED_SOURCE_COUNT",

@@ -4696,6 +4696,7 @@ _OWNER_SCAN_RECEIPT_SCHEMA = "owner-wake-scan.v1"
 
 # 首片写回被预算打断时的单次交接；只保留最近 16 份短游标（合计至多 256 KiB 正文），不持有 owner。
 _INTERRUPTED_SOURCE_COUNT = 16
+# 单份交接游标的 JSON 编码上限，超限时不在内存保留。
 _INTERRUPTED_SOURCE_BYTES = 16 * 1024
 _INTERRUPTED_SOURCES: OrderedDict[tuple[str, str], tuple[float, bytes]] = OrderedDict()
 

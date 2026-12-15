@@ -4,9 +4,11 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling import registry as registry_module
 from agent_py_agent.agent.tooling.models import BaseTool, ToolModelHints
-from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolSearchTool
+from agent_py_agent.agent.tooling.registry import ToolSearchTool
 from agent_py_agent.tests._tool_runtime_harness import make_test_model_spec
 from agent_py_agent.tests.test_tool_registry import registry
 
@@ -58,11 +60,22 @@ def test_concurrent_searches_do_not_duplicate_same_projection(registry, monkeypa
     assert calls == ['tenant_probe']
 
 
-def test_equal_schema_hashes_do_not_share_authorized_owner_or_space_views(registry, tmp_path):
+def test_equal_schema_hashes_do_not_share_authorized_owner_or_space_views(tmp_path):
+    # 快照哈希含属主类型。两个同级用户分别装配自己的注册表和操作账本，不能复制后改身份。
+    def user_registry(user_id):
+        root = tmp_path / user_id
+        return SimpleAgent(AgentConfig(
+            model_backend='echo', enable_tools=True, enable_subagents=True,
+            my_agent_home=str(root / 'home'), my_agent_owner_provider='local',
+            my_agent_owner_kind='user', my_agent_owner_id=user_id,
+        ), root / 'workspace').tools
+
+    registry, other = user_registry('first'), user_registry('other')
+    assert registry.operation_owner_id == 'local/first'
+    assert other.operation_owner_id == 'local/other'
+    assert other.operation_store is not registry.operation_store
     _probe(registry)
     own = registry.runtime_snapshot(allowed_tools=['tool_search', 'tenant_probe'], run_id='same-run')
-    other = ToolRegistry(replace(registry._construction_params, workspace_root=tmp_path/'other',
-                                owner_scope_root=str(tmp_path/'other'), operation_owner_id='local/other'))
     _probe(other, keyword='opal')
     theirs = other.runtime_snapshot(allowed_tools=['tool_search', 'tenant_probe'], run_id='same-run')
     assert own.snapshot_hash == theirs.snapshot_hash

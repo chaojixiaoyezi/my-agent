@@ -8,10 +8,16 @@ from contextlib import closing
 import pytest
 
 from agent_py_agent.agent.io import sqlite_pool
-from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
+from agent_py_agent.agent.runtime_db.recovery_guard import (
+    RuntimeDatabaseDeferred,
+    retire_parked_runtime_connections,
+)
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     resolve_owner_home_location,
+)
+from agent_py_agent.tests.test_r4_native_retirement_slice import (
+    _parked,
 )
 from agent_py_agent.tests.test_r4_native_retirement_slice import (
     isolate_retirement_state as isolate_retirement_state,
@@ -151,8 +157,21 @@ def test_failed_unrelated_close_preserves_ticket_and_reports_through_maintenance
         assert cursor.fetchone() == (1025,)
 
 
+@pytest.fixture(scope="module")
+def earlier_parked_connection(tmp_path_factory):
+    # 模拟同一 CI 批次前一份文件已停放的连接，先于函数级独立账本创建。
+    path = tmp_path_factory.mktemp("previous") / "parked.db"
+    connection = _parked(path)
+    try:
+        yield connection
+    finally:
+        retire_parked_runtime_connections(path)
+
+
 @pytest.mark.parametrize("close_fails", [False, True])
-def test_true_capacity_pressure_attempts_only_one_physical_close(owner_pair, registry, monkeypatch, close_fails):
+def test_true_capacity_pressure_attempts_only_one_physical_close(
+    owner_pair, registry, monkeypatch, close_fails, earlier_parked_connection,
+):
     target_owner, retiring_owner = owner_pair
     target = _pool(_database(target_owner, "request"))
     retiring = _database(retiring_owner, "capacity")
@@ -184,3 +203,4 @@ def test_true_capacity_pressure_attempts_only_one_physical_close(owner_pair, reg
         assert attempts == [entry.conn]
         assert registry.retirement_future is None
     assert sqlite_pool.physical_sqlite_close_confirmed(entry.conn)
+    assert not sqlite_pool.physical_sqlite_close_confirmed(earlier_parked_connection)

@@ -1,10 +1,12 @@
 """只用假时钟和合成持久信号验证规划轮转与干净回合边界。"""
+from collections import OrderedDict
 from types import SimpleNamespace as NS
 
 import pytest
 
 from agent_py_agent.agent.conversation import runtime
 from agent_py_agent.agent.conversation.models import WakeSignal
+from agent_py_agent.agent.local_storage import owner_read_index
 from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.test_conveyor_m19_segment_yield import _supervisor_with_ready_owners
@@ -17,6 +19,8 @@ def _signal(key):
 
 
 def test_backoff_owners_do_not_spend_the_only_planning_slot(tmp_path, monkeypatch):
+    # 上一批无关根的写提示填满提示页时，规划器必须续拍；本例只提交下面这一条活动。
+    monkeypatch.setattr(owner_read_index, "_SCHEDULE_CHANGES", OrderedDict())
     supervisor, clock, events = _supervisor_with_ready_owners(monkeypatch, slots=1, owners=40)
     del supervisor._owner_plan_backoff_state, supervisor._note_owner_plan
     supervisor._base_agent.config.background_idle_owner_max_backoff_seconds = 10

@@ -30,6 +30,8 @@ def isolate_retirement_state(monkeypatch):
     # 这里直接驱动退役分片。屏蔽独立到期回调，避免测试的池被其它入口提前关闭。
     monkeypatch.setattr(sqlite_pool, "schedule_external_pool_retirement", lambda _deadline: None)
     monkeypatch.setattr(recovery_guard, "_PARKED", OrderedDict())
+    # 进程级回收从全局 LRU 选记录，再回到同一代停放栈核销。
+    monkeypatch.setattr(recovery_guard, "_PARKED_LRU", OrderedDict())
     monkeypatch.setattr(recovery_guard, "_PARKED_EPOCHS", {})
     monkeypatch.setattr(recovery_guard, "_UNCLOSED_PARKED", [])
     yield
