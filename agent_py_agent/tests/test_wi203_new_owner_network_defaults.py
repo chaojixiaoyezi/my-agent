@@ -267,52 +267,32 @@ def test_seed_write_failure_leaves_no_partial_permissions_and_retry_succeeds(tmp
     import errno
     import os as real_os
 
-    from agent_py_agent.agent.user_space import owner_resolver
+    from agent_py_agent.agent.user_space import home_layout_v2
     from agent_py_agent.agent.user_space.owner_policy import read_owner_network_permissions
 
     class _FailFirstWrite:
-        """只替换 owner_resolver 模块里的 os：首次写入权限种子正文（os.write 或 fdopen 句柄写）抛 ENOSPC，其余原样。"""
+        """只替换原子发布器所在模块的 os；不干扰其他模块写文件。"""
 
         failures = 1
 
         def __getattr__(self, name):
             return getattr(real_os, name)
 
-        def _maybe_fail(self, data):
-            text = bytes(data).decode("utf-8", "replace") if not isinstance(data, str) else data
-            if self.failures and '"network"' in text:
+        def write(self, descriptor, data):
+            if self.failures and b'"network"' in bytes(data):
                 self.failures -= 1
                 raise OSError(errno.ENOSPC, "injected ENOSPC")
-
-        def write(self, descriptor, data):
-            self._maybe_fail(data)
             return real_os.write(descriptor, data)
-
-        def fdopen(self, descriptor, mode="r", encoding=None):
-            inner, outer = real_os.fdopen(descriptor, mode, encoding=encoding), self
-
-            class _Handle:
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *exc_info):
-                    inner.close()
-                    return False
-
-                def write(self, data):
-                    outer._maybe_fail(data)
-                    return inner.write(data)
-
-            return _Handle()
 
     root = tmp_path / "isolated"
     ensure_owner_home(root)
     identity = OwnerIdentity.provider_user("feishu", "ou-enospc")
     injected = _FailFirstWrite()
-    monkeypatch.setattr(owner_resolver, "os", injected)
-    with pytest.raises(OSError):
-        ensure_owner_home(root, identity)
-    monkeypatch.undo()
+    with monkeypatch.context() as fault:
+        fault.setattr(home_layout_v2, "os", injected)
+        with pytest.raises(OSError) as error:
+            ensure_owner_home(root, identity)
+        assert error.value.errno == errno.ENOSPC
     target = resolve_owner_home(root, identity).permissions_json
     assert injected.failures == 0  # 故障确实打在权限种子正文上
     assert not target.exists()

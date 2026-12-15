@@ -6,8 +6,10 @@ from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.common.owner_memory import owner_memory_roots
 from agent_py_agent.agent.path_access_policy import HOST_MANAGED_OWNER_STORE_PARTS
 from agent_py_agent.agent.tooling import sandbox, shell
+from agent_py_agent.agent.user_space.home_layout_v2 import restore_owner_memory_seed
 
 _ZERO_LIMITS = sandbox.ResourceLimits(nice_increment=0, oom_score_adj=0)
 _SIDECARS = ("runtime.db-wal", "runtime.db-shm", "state.json.lock", "work/task.db-wal", "store/index.db-wal")
@@ -149,6 +151,10 @@ def test_multi_owner_wall_invariants_hold_with_and_without_sidecars(tmp_path, mo
         (home / "AGENTS.md").write_text("# rules\n")
         for parts in HOST_MANAGED_OWNER_STORE_PARTS:
             home.joinpath(*parts).mkdir(parents=True, exist_ok=True)
+    # 首次构造参数可能补齐记忆种子；两次比较必须从同一份已初始化的只读文件集合开始。
+    for path, directory in owner_memory_roots(main).items():
+        if not directory:
+            assert restore_owner_memory_seed(root, main, path)
     (main / "work").mkdir()
     read_only = shell.host_readonly_paths_for("", str(main))
     hidden = shell._host_managed_hidden_paths("", str(main))

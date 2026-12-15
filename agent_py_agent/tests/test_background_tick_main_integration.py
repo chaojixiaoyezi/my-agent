@@ -167,16 +167,24 @@ def test_hot_projection_keeps_rule_due_time_creator_delivery_and_cancellation(tm
 
 def test_empty_due_projection_does_not_skip_cancel_recovery_or_event_reservation():
     calls = []
+
+    # 直接派发复核在恢复之后、预留之前只读一次；空运行表不能短路后续预留。
+    def snapshot(*, readonly):
+        assert readonly is True
+        calls.append(("snapshot", readonly))
+        return {"runs": {}}
+
     repo = SimpleNamespace(
         pending_cancellation_runs=lambda *, include_review: [{"run_id": "cancel-me"}] if not include_review else [],
         recover_interrupted_executions=lambda **kwargs: calls.append(("recovery", kwargs["now"])),
+        _store_snapshot=snapshot,
         reserve_due_runs=lambda **kwargs: calls.append(("due", kwargs["cheap_checks"])),
         reserve_event_runs=lambda **kwargs: calls.append(("event", kwargs["now"])),
         queued_runs=lambda **kwargs: [],
     )
     service = SimpleNamespace(repository=repo, cancellation_handler=lambda run: calls.append(("cancel", run["run_id"])))
     assert dispatch.enqueue_ready_runs(service, now=1000, cheap_checks=True) == []
-    assert calls == [("cancel", "cancel-me"), ("recovery", 1000), ("due", True), ("event", 1000)]
+    assert calls == [("cancel", "cancel-me"), ("recovery", 1000), ("snapshot", True), ("due", True), ("event", 1000)]
 
 
 def test_group_event_dispatch_and_retirement_keep_main_creator_and_explicit_delivery(tmp_path, projections):

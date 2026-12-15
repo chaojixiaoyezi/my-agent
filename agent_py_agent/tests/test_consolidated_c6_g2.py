@@ -780,7 +780,8 @@ def test_noncorruption_never_requests_salvage(tmp_path, monkeypatch, error):
     repo = RuntimeRepository(db)
 
     @contextmanager
-    def failing():
+    def failing(identity):
+        assert identity is not None and identity == runtime_db_identity(db)
         raise error
         yield
 
