@@ -7661,9 +7661,6 @@ class _GatewayOwnerMaintenanceController:
     # 函数用途: 跑维护循环直到 stop_event 置位。
     def run(self, stop_event: threading.Event) -> None:
         try:
-            home = getattr(getattr(self, "_base_home", None), "root", None)
-            if home is not None:
-                storage_control.startup_inventory(home, stop_event)
             self._run_cold_start_settled_sweep(stop_event)
             if getattr(self, "interval", 0.0) <= 0:
                 return

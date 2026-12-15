@@ -73,6 +73,8 @@ _OWNER_STATE_MAX_ROWS = 8192
 # 进程内已迁域提示的文件身份上限，满后整表丢弃。
 _MOVED_CACHE_MAX_ENTRIES = 4096
 _MOVED: dict[tuple, tuple[str, frozenset[tuple[str, int]]]] = {}
+# 路由投影与已迁提示分开。按户摘掉整个槽，在途读者只能回填已脱离的旧槽。
+_ROUTE_SLOTS: dict[Path, dict] = {}
 
 
 class OwnerStateError(RuntimeError):
@@ -913,6 +915,9 @@ def activate(root: Path, domain: Domain | _LocalStoreDomain, *, ready: bool = Fa
         return Result("busy")
     except (AccessDenied, PermissionError, ProjectionReadUnavailableError) as exc:
         return Result(_denial(exc))
+    finally:
+        # 抛错或 busy 之前也可能已提交准备记录。
+        _ROUTE_SLOTS.pop(Path(root), None)
 
 
 def _activate(root, domain, *, workspace=None):

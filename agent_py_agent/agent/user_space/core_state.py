@@ -221,6 +221,10 @@ class Pass:
     def routed(self, *, locked=False):
         if self.root is None:
             return False
+        if locked:
+            # 取得旧名锁后不能让锁外结论、进程投影或路径缺席替代权威复查。
+            self.moved = storage_control.locked_route(self.root, self.domain)
+            return self.moved
         if self.moved is True or isinstance(self.moved, state.Refusal):
             return self.moved
         if not storage_control.needs_route(self.root, self.domain):
@@ -232,10 +236,7 @@ class Pass:
         except PermissionError:
             self.moved = state.Refusal("OWNER_STATE_PERMISSION_DENIED")
             return self.moved
-        # 已迁只判一次。未迁若在等旧锁时已有域开始交接，必须在锁内再查，
-        # 不能拿锁外的 False 作为覆盖旧名的凭据。
-        if self.moved is None or (locked and not self.moved and os.path.lexists(self.root / "owner_state.sqlite3")):
-            self.moved = state.domain_moved(self.root, self.domain)
+        self.moved = state.domain_moved(self.root, self.domain)
         return self.moved
 
     def require_route(self, *, locked=False):
