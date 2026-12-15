@@ -1477,7 +1477,14 @@ def test_verified_multi_target_policy_survives_reservation(alert_case):
     assert outcome.ok, outcome.output
     run = case.agent.scheduler_repository.reserve_manual_run(case.job["job_id"])
     assert run["delivery"]["mode"] == "multi" and run["delivery"]["include_origin"] is True
-    assert run["delivery"]["targets"] == refs
+    # 本地目标保持原引用，主 owner 的飞书目标额外冻结已核实的通道、账号和会话。
+    expected = [
+        ref if row["channel"] == "chat" else {
+            **ref, "channel": "feishu", "account_id": row["account_id"], "chat_id": row["chat_id"],
+        }
+        for ref, row in zip(refs, choices, strict=True)
+    ]
+    assert run["delivery"]["targets"] == expected
 
 
 # LLM: 测试真实管理员注销重绑代次，旧引用不能借同名账号继续使用。

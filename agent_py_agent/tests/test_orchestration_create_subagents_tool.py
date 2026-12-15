@@ -278,10 +278,16 @@ class TestCreateSubagentsToolExecute:
         mock_agent.config.enable_subagents = False
 
         tool = CreateSubagentsTool(mock_agent)
-        result = tool.execute({"goal": "测试任务"})
-
-        assert result.ok is False
-        assert "禁用" in result.output
+        # 禁用在解析参数之前生效：旧单项输入和当前 items 都不得创建或启动任务。
+        for params in ({"goal": "测试任务"}, {"items": [{"goal": "测试任务"}]}):
+            result = tool.execute(params)
+            assert result.ok is False
+            assert result.reported_error_code == "TOOL_UNAVAILABLE"
+            assert result.effect_outcome == "not_started"
+            assert "未启用子代理，未创建" in result.output
+            assert "用户决定" in result.output
+        mock_agent.subagents.create_run.assert_not_called()
+        mock_agent.dispatch_subagents.assert_not_called()
 
     def test_missing_goal_returns_error(self):
         """缺少必填 goal 参数时返回错误。"""

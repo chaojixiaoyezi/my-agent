@@ -121,6 +121,8 @@ def _gateway_migration_lane(monkeypatch, owners_dir: Path, base: Path, discovere
     monkeypatch.setattr(sm, "run_storage_migration_slice",
                         lambda owner_root, **options: real_slice(owner_root, now=clock[0], **options))
     monkeypatch.setattr(gateway_loops, "discover_owner_home_page", discover)
+    # 只替换本车道调度钟；磁盘写入、四域迁移、策略重读与退役仍走原实现。
+    monkeypatch.setattr(gateway_loops, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     config = SimpleNamespace(storage_migration_cpu_budget_percent=100, retention_scan_slice_entries=64,
                              retention_scan_slice_bytes=32 * 1024, retention_scan_slice_ms=30_000,
                              owner_maintenance_scan_interval_seconds=60.0)
@@ -144,7 +146,8 @@ def test_h17c01_disabled_maintenance_never_retires_on_gateway_lane_or_cli_for_tu
     clock = [_T0 + 184 * _DAY]
     lane, config = _gateway_migration_lane(monkeypatch, tmp_path / "owners", base, [group], clock)
     for _ in range(200):
-        lane.tick()
+        if not lane.tick():
+            clock[0] += config.owner_maintenance_scan_interval_seconds
     for _ in range(6):
         owner_maintenance._advance_cli_storage_migration(SimpleNamespace(owner_home_dir=base), now=clock[0],
                                                           config=config)
@@ -155,7 +158,8 @@ def test_h17c01_disabled_maintenance_never_retires_on_gateway_lane_or_cli_for_tu
     for root in sealed:
         _write_policy(root, maintenance_enabled=True)
     for _ in range(200):
-        lane.tick()
+        if not lane.tick():
+            clock[0] += config.owner_maintenance_scan_interval_seconds
     for root, runtime in sealed.items():
         assert _runtime_segments(root) == []
         assert sm.read_manifest(root)["domains"]["runtime"]["retired"]["segments"] == len(runtime)

@@ -519,7 +519,9 @@ def test_route_status_uses_canonical_setting_and_unknown_capacity(tmp_path):
     agent.conversation_store.storage.thread_path('thread-unreadable').write_text('{bad', encoding='utf-8')
     result = execute_route_control(agent, ConversationControlCommand('route', value='status'), thread, actor_id='ou_a')
     assert result.ok and result.details['enabled'] is True
-    assert '后台' in result.message and '未知' in result.message
+    # /route 只返回本会话设置；不可读的其他线程不能污染来源，也不能让未知容量显示为零。
+    assert result.details == {'enabled': True, 'source': 'thread', 'revision': 1}
+    assert result.message == 'route：true；来源：thread（当前会话/发送者）。'
 
 
 
