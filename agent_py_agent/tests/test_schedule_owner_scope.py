@@ -72,7 +72,11 @@ def test_creator_names_from_identity_index_never_authorize_names(tmp_path,monkey
     agent._current_run_params.host_channel_actor=replace(actor,actor_id='ou_b')
     data=json.loads(tool.execute({'action':'list'}).output)
     assert data['total']==1 and data['jobs'][0]['job_id']==job['job_id']
-    assert 'creator_display' not in data['jobs'][0]
+    assert data['jobs'][0]['creator_display']=='同名甲（feishu:ou_a）'
+    assert 'creator' not in data['jobs'][0]
+    metadata=tool.execute({'action':'list','metadata_only':True})
+    assert metadata.ok and '同名甲' not in metadata.output and 'ou_a' not in metadata.output
+    assert not {'creator','creator_display'} & json.loads(metadata.output)['jobs'][0].keys()
     detail=json.loads(tool.execute({'action':'get','job_id':job['job_id']}).output)
     assert detail['found'] and detail['job']['creator_display']=='同名甲（feishu:ou_a）'
     monkeypatch.setattr(creator_access,'current_group_members',lambda *a:{'ou_a','ou_b'})

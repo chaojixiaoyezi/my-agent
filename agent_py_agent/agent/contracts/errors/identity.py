@@ -207,6 +207,14 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         ),
     ),
     error_entry(
+        "CREDENTIAL_RESPONSE_HEADERS_TOO_LARGE", "resource", RecoveryAction.MANUAL_REVIEW,
+        "请求已发送，但响应头编码后超过 1 MiB，无法返回结果。先核对原请求的处理结果，请服务方精简响应头，不要重复提交。",
+    ),
+    error_entry(
+        "CREDENTIAL_RPC_FAILED", "execution", RecoveryAction.MANUAL_REVIEW,
+        "宿主处理受管请求时中断，是否已生效尚不明确。请先核对原操作回执；无法确认时报告结果未知，不要重发。",
+    ),
+    error_entry(
         "CREDENTIAL_INPUT_CANCELLED", "state",
         RecoveryAction.NONE,
         "原私人凭据输入已取消、过期或任务结束；不要继续使用旧引用，也不要在群里索取明文。"),

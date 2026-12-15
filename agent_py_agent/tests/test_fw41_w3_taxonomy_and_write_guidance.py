@@ -189,6 +189,8 @@ def test_biz006_all_domain_error_codes_registered_in_taxonomy() -> None:
         "MODEL_PROFILE_REQUIRED",
         "OUTCOME_UNKNOWN",
         "OUTPUT_TARGET_NOT_WRITABLE",
+        "GATEWAY_INBOX_RECHECK_DEFERRED",
+        "SCHEDULER_WAKE_MISSING",
         "NETWORK_PORT_INVALID",
         "NETWORK_SCHEME_BLOCKED",
         "PLUGIN_CLEANUP_UNCONFIRMED",
@@ -205,6 +207,10 @@ def test_biz006_all_domain_error_codes_registered_in_taxonomy() -> None:
         assert contract.recommended_action in RECOVERY_ACTIONS
         assert contract.recovery_hint
 
+    inbox = error_contract("GATEWAY_INBOX_RECHECK_DEFERRED")
+    assert not inbox.retryable and inbox.recommended_action == "wait_for_local_progress"
+    wake = error_contract("SCHEDULER_WAKE_MISSING")
+    assert not wake.retryable and wake.recommended_action == "report_blocker"
     assert ERROR_CONTRACTS["OUTCOME_UNKNOWN"].retryable is False
     assert ERROR_CONTRACTS["RUN_OUTCOME_UNKNOWN"].retryable is False
     assert ERROR_CONTRACTS["MEMORY_CONTROL_RESULT_UNKNOWN"].retryable is False
@@ -226,6 +232,18 @@ def test_biz006_all_domain_error_codes_registered_in_taxonomy() -> None:
         outcome = ToolHandlerOutcome("sample_tool", False, "failed", error_code=sample_code)
         assert outcome.error_code == sample_code
         assert outcome.recommended_action in RECOVERY_ACTIONS
+
+
+def test_cancelled_workflow_receipt_stays_terminal_in_request_audit() -> None:
+    from agent_py_agent.agent.gateway_parts.request_audit_records import _outcome_entry
+
+    receipt = {"id": "synthetic-request", "terminal_response": {
+        "status": "cancelled", "error_code": "WORKFLOW_CANCELLED",
+    }}
+    entry = _outcome_entry(receipt, 1000.0, "synthetic-owner")
+    assert entry["status"] == "cancelled" and entry["error_code"] == "WORKFLOW_CANCELLED"
+    assert entry["error"]["category"] == "state"
+    assert entry["error"]["retryable"] is False and entry["error"]["recommended_action"] == "stop"
 
 
 def test_pd3_output_target_not_writable_warning_and_non_widening(tmp_path: Path) -> None:
