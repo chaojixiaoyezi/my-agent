@@ -57,9 +57,15 @@ def admit_prechecked_work(agent, service, claim, signal, *, run_kwargs: dict, no
     service.conversation_store.tasks.update_status({
         "task_id": claim.run_id, "status": "abandoned" if failed else "completed", "expected_status": "active", "now": now,
     })
+    code, message = ("SCHEDULER_PRECHECK_FAILED" if failed else ""), ""
+    if failed and observation.get("effect_outcome") == "not_started":
+        from ..agent_core.tool_only_execution import host_tool_refusal_text
+
+        message, _ = host_tool_refusal_text(observation.get("error_code"))
+        if message:
+            code = observation["error_code"]
     terminal = service.finish(claim, status="failed" if failed else "skipped", delivery_status="suppressed",
-        delivery_reason=delivery_reason,
-        error_code="SCHEDULER_PRECHECK_FAILED" if failed else "", now=now)
+        delivery_reason=delivery_reason, error_code=code, error_message=message, now=now)
     if terminal is not None:
         service.conversation_store.wakes.mark_handled(signal.wake_signal_id, now=now)
         from ..conversation.task_run_closeout import settle_terminal_task_run
@@ -72,14 +78,23 @@ def admit_prechecked_work(agent, service, claim, signal, *, run_kwargs: dict, no
 # LLM: 只保存摘要、工具编号及原工具错误码；原参数与输出仍归既有工具账，不进入元数据视图。
 # 函数用途: 沿同一后台请求执行预检并比较 checkpoint，错误不伪装成无变化。
 def observe(agent, claim, spec: dict, *, run_kwargs: dict) -> dict:
+    from ..agent_core.tool_only_execution import HostToolRefusal
+
     try:
-        output, call_id = _execute_read_only(agent, claim, spec, run_kwargs=run_kwargs)
+        execution, output = _execute_read_only(agent, claim, spec, run_kwargs=run_kwargs)
+        receipt = execution.result
+        if isinstance(execution, HostToolRefusal):
+            return {"status": "failed", "error_code": receipt.error_code, "tool_error_code": receipt.error_code,
+                    "call_id": receipt.call_id, "effect_outcome": receipt.effect_outcome,
+                    "error_message": output, "next_action": receipt.metadata["next_action"], "observed_at": time.time()}
+        if not receipt.ok:
+            raise PrecheckToolFailure(receipt.error_code or "PRECHECK_TOOL_FAILED", receipt.call_id, receipt)
         value = _json_pointer(json.loads(output), spec["json_pointer"]) if "json_pointer" in spec else output
         raw = json.dumps({"precheck": spec, "value": value}, sort_keys=True, ensure_ascii=False, allow_nan=False)
         fingerprint = hashlib.sha256(raw.encode()).hexdigest()
         previous = claim.run.get("precheck_checkpoint") or {}
         status = "no_change" if previous.get("fingerprint") == fingerprint else "changed"
-        return {"status": status, "fingerprint": fingerprint, "call_id": call_id, "observed_at": time.time()}
+        return {"status": status, "fingerprint": fingerprint, "call_id": receipt.call_id, "observed_at": time.time()}
     except InterruptedError:
         raise
     except Exception as exc:  # noqa: BLE001 - 预检失败沿原 run 留结构化原因，不等于无变化
@@ -103,7 +118,7 @@ def observe(agent, claim, spec: dict, *, run_kwargs: dict) -> dict:
 
 # LLM: 原后台请求唯一装配 cwd、授权根、Skill 和任务属性；schema/effect 与执行同快照，真实 attempt 发布到原 claim。
 # 函数用途: 沿后台实际工作目录执行只读工具并保留原因码，不创建输入消费轮或猜测相对路径。
-def _execute_read_only(agent, claim, spec: dict, *, run_kwargs: dict) -> tuple[str, str]:
+def _execute_read_only(agent, claim, spec: dict, *, run_kwargs: dict):
     from ..agent_core.runtime.loop_models import RunParams
     from ..agent_core.tool_only_execution import execute_read_only_tool
     from ..conversation.background_execution import _BackgroundRunControl
@@ -120,10 +135,7 @@ def _execute_read_only(agent, claim, spec: dict, *, run_kwargs: dict) -> tuple[s
         conversation_task_binding_callback=_BackgroundRunControl(
             claim.run_id, None, workspace_ref=_background_thread_workspace_ref(agent, thread)),
         task_attributes=attributes, write_boundary={"task_id": claim.run_id})
-    execution, output = execute_read_only_tool(agent, params, tool_name=spec["tool_name"], arguments=spec["arguments"])
-    if not execution.result.ok:
-        raise PrecheckToolFailure(execution.result.error_code or "PRECHECK_TOOL_FAILED", execution.call.call_id, execution.result)
-    return output, execution.call.call_id
+    return execute_read_only_tool(agent, params, tool_name=spec["tool_name"], arguments=spec["arguments"])
 
 
 # LLM: JSON 指针只选显式路径，不用文本匹配猜变化；缺字段、非法索引或非 JSON 都是检查失败。
