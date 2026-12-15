@@ -393,7 +393,8 @@ def test_find_reference_conflict_is_rejected_before_host_discovery(discovery_too
 # 函数用途: 核对精简文案仍明确已有凭据引用的状态查询与空匹配边界。
 def test_tool_catalog_distinguishes_reference_status_from_origin_discovery():
     spec = RequestCredentialsTool(SimpleNamespace()).model_spec
-    assert '已有credential_ref用status查安全状态' in spec.description
+    assert '有引用用 status 查状态。' in spec.description
+    assert 'find按真实URL同源查找' in spec.description
     assert '空匹配不证明旧引用未填写' in spec.description
     assert '占位' in spec.input_schema['properties']['url']['description']
     assert '不透明' in spec.input_schema['properties']['credential_ref']['description']

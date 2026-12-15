@@ -17,16 +17,16 @@ from agent_py_agent.agent.backends import request_scope as scope
 from agent_py_agent.agent.gateway_parts import request_worker
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.tests.test_provider_queue import wait_until
-from agent_py_agent.tests.test_provider_queue_transport import opener, request
+from agent_py_agent.tests.test_provider_queue_transport import request
 
 
 @pytest.mark.parametrize("entry", ["dispatch", "timeout", "interruptible"])
 @pytest.mark.parametrize("failure", [False, True])
-def test_resolved_owner_reaches_real_thread_transport_and_resets(monkeypatch, tmp_path, entry, failure):
+def test_resolved_owner_reaches_real_thread_transport_and_resets(monkeypatch, tmp_path, entry, failure, fake_model_http):
     req = request()
     main_ident = threading.get_ident()
     agent, expected = _resolved_owner_agent(monkeypatch)
-    sent = _provider_entry_transport(monkeypatch, agent, failure)
+    sent = _provider_entry_transport(monkeypatch, agent, failure, fake_model_http)
     traces = _trace_entry_threads(monkeypatch)
     params = runner.RunSubagentWorkerParams(agent.config, tmp_path, "child", "", False, 1, False, "", timeout_seconds=2)
     held = scope.acquire_provider_request(req)
@@ -58,7 +58,7 @@ def _resolved_owner_agent(monkeypatch):
     return resolved, expected
 
 
-def _provider_entry_transport(monkeypatch, agent, failure):
+def _provider_entry_transport(monkeypatch, agent, failure, fake_model_http):
     sent = []
 
     def send(*a, **k):
@@ -67,7 +67,7 @@ def _provider_entry_transport(monkeypatch, agent, failure):
             raise ValueError("fixture transport failure")
         return io.BytesIO(b'{"ok":true}')
 
-    opener(monkeypatch, send)
+    fake_model_http.respond(send)
     agent.dispatch_subagents = lambda *a, **k: http.post_json(request())
     agent.run_subagent = lambda *a, **k: http.post_json(request())
     monkeypatch.setattr(dispatch, "mark_background_start", lambda *a, **k: [])

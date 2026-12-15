@@ -7,11 +7,14 @@ from agent_py_agent.agent.agent_core import provider_transient_auto_resume as re
 from agent_py_agent.agent.gateway_parts import request_worker as rw
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.gateway_parts.request_continuation import read_model_wait_closeout
-from agent_py_agent.tests.test_takeover_26_release_integration import _ModelEndpoint
+from agent_py_agent.tests.test_takeover_26_release_integration import (
+    _assert_unanswered_outage,
+    _ModelEndpoint,
+)
 from agent_py_agent.tests.test_takeover_26_release_integration import wire as wire
 
 
-def test_parked_http_503_requeues_with_exact_generation_and_deadline(wire, monkeypatch):
+def _parked_outage(wire, monkeypatch, *, displayed):
     entered, release = Event(), Event()
     post = _ModelEndpoint.do_POST
 
@@ -23,6 +26,8 @@ def test_parked_http_503_requeues_with_exact_generation_and_deadline(wire, monke
 
     monkeypatch.setattr(_ModelEndpoint, "do_POST", hold_first_post)
     request_id = wire.ask("alpha-wire")
+    if displayed:
+        wire.display_before_failure = request_id
     try:
         assert wire.dispatcher._continuations is not None
         assert wire.submit() == 1
@@ -44,6 +49,17 @@ def test_parked_http_503_requeues_with_exact_generation_and_deadline(wire, monke
     finally:
         release.set()
     wire.collect()
+    assert not wire.display_before_failure
+    return request_id, claim, failed_at
+
+
+def test_parked_unanswered_feishu_outage_closes_with_host_answer(wire, monkeypatch):
+    request_id, _, _ = _parked_outage(wire, monkeypatch, displayed=False)
+    _assert_unanswered_outage(wire, request_id)
+
+
+def test_parked_http_503_requeues_with_exact_generation_and_deadline(wire, monkeypatch):
+    request_id, claim, failed_at = _parked_outage(wire, monkeypatch, displayed=True)
     requeued = wire.pending(request_id)
     recovery = requeued["active_turn_recovery"]
     deadline = failed_at + retry.provider_transient_total_budget_seconds(wire.agent.runtime_guard_policy)

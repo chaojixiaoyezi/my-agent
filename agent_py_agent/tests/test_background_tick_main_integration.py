@@ -70,16 +70,23 @@ def test_cached_process_directory_rechecks_link_through_original_transaction(tmp
     store = ProcessSessionStore(tmp_path / "processes")
     store.write(_reservation())
     _age_path(store.root)
-    records, errors = store.list_records(cheap_checks=True)
-    assert len(records) == 1 and errors == []
+    initial, errors = store.list_records(cheap_checks=True)
+    assert len(initial) == 1 and errors == []
     moved = store.root.with_name("moved-processes")
     store.root.replace(moved)
     store.root.symlink_to(moved.name, target_is_directory=True)
     counter = _ProcessScanCounter(monkeypatch)
     records, errors = store.list_records(cheap_checks=True)
-    assert len(records) == 1 and errors == []
+    # 目录描述符现在拒绝链接根；不得交付旧缓存，也不能吞掉本次读取失败。
+    assert records == [] and len(errors) == 1
+    assert errors[0]["error_type"] == "NoFollowPathError"
+    assert errors[0]["context"] == "process_session_store.list"
+    assert errors[0]["path"] == str(store.root)
     counter.assert_reads(1)
     assert process_store_module._lookup_process_records_projection(store.root) is None
+    # 直接读取实际搬迁的测试目录，原来的一条记录仍应完整可见。
+    assert ProcessSessionStore(moved).list_records(cheap_checks=True) == (initial, [])
+    counter.assert_reads(2)
 
 
 def test_same_inode_same_size_coarse_timestamp_rewrite_is_read_in_guard_window(tmp_path, projections):

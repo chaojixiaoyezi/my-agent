@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from agent_py_agent.agent.agent_core import provider_transient_auto_resume as retry
+from agent_py_agent.agent.agent_core import tool_model_generation
 from agent_py_agent.agent.auth.manager import AuthManager
 from agent_py_agent.agent.auth.middleware import AuthMiddleware
 from agent_py_agent.agent.backends import gateway_helpers
@@ -103,6 +104,7 @@ class _World:
     dispatcher: gateway_loops._RequestDispatcher
     endpoint: ThreadingHTTPServer
     clock: _Clock
+    display_before_failure: str = ""
 
     def post(self, path, payload, *, user):
         client = HTTPConnection(*self.gateway.server.server_address, timeout=10)
@@ -281,6 +283,20 @@ def wire(tmp_path, monkeypatch, request):
     dispatcher = gateway_loops._RequestDispatcher(GatewayRunContext(agent, paths, tmp_path / "test.yaml"), paths)
     service.start()
     world = _World(service, agent, paths, dispatcher, endpoint, clock)
+    visible = tool_model_generation._model_visible_chunk_callback
+
+    def first_chunk(params, model_call_id):
+        write = visible(params, model_call_id)
+        # 只给指定请求的第一枪送一条合成展示事件，原显示回调记录调用编号。
+        # 仍走原 Feishu HTTP、真实 503 和供应判断，不改重排结果或等待。
+        if world.display_before_failure and params.request_id == world.display_before_failure:
+            assert model_call_id and callable(write)
+            write("正在核对。")
+            assert params.live_archive_state["_model_output_displayed"] is True
+            world.display_before_failure = ""
+        return write
+
+    monkeypatch.setattr(tool_model_generation, "_model_visible_chunk_callback", first_chunk)
     try:
         yield world
     finally:
@@ -292,11 +308,29 @@ def wire(tmp_path, monkeypatch, request):
         model_thread.join(2)
 
 
+def _assert_unanswered_outage(wire, request_id):
+    response = wire.terminal(request_id)["terminal_response"]
+    assert (response["ok"], response["status"], response["runtime_source"]) == (True, "done", "foreground_supply")
+    assert "连不上模型（wire-model），这条消息还没处理，等待中的后台任务会自动重试。" in response["response"]
+    assert not response.get("provider_transient_resume") and not wire.pending(request_id)
+    assert wire.endpoint.attempts == ["alpha-wire"]
+    assert [event["status"] for event in wire.endpoint.response_events] == [503]
+    assert not wire.endpoint.effects and not rw.admission.conversation_pins()
+
+
+def test_first_unanswered_feishu_outage_closes_with_host_answer(wire):
+    request_id = wire.ask("alpha-wire")
+    assert wire.dispatch() == 1
+    _assert_unanswered_outage(wire, request_id)
+
+
 def _requeue_alpha(wire, *, prepare_owner=False):
     a = wire.ask("alpha-wire")
+    wire.display_before_failure = a
     if prepare_owner:
         rw._resolve_request_agent(wire.agent, wire.pending(a))
     assert wire.dispatch() == 1
+    assert not wire.display_before_failure
     requeued = wire.pending(a)
     assert wire.endpoint.attempts == ["alpha-wire"], (wire.endpoint.attempts, wire.terminal(a).get("terminal_response"), requeued)
     assert requeued["active_turn_recovery"]["provider_resume_count"] == 1

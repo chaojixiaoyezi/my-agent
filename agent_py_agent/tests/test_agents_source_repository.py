@@ -200,7 +200,11 @@ def test_configured_source_identity_cannot_be_replaced_even_with_same_bytes(sour
 
 
 def test_strict_nofollow_unavailable_does_not_fall_back_to_plain_open(source, monkeypatch):
+    from agent_py_agent.agent.capability import agents_source_files
     from agent_py_agent.agent.common import nofollow_fs
+
+    # 快路径和逐段路径分别冻结了目录描述符能力；同时模拟不可用，不能退回普通打开。
+    monkeypatch.setattr(agents_source_files, "_OPEN_BY_DIR_FD", False)
     monkeypatch.setattr(nofollow_fs, "_supports_dir_fd", lambda: False)
     result = source.load()
     assert result.content is None

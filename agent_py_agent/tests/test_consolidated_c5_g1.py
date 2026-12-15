@@ -1433,7 +1433,7 @@ def test_rule_notice_tail_once(tmp_path, monkeypatch):
     monkeypatch.setattr(loop_support, 'build_runtime_main_context_bundle', lambda *a, **kw: None)
     agent = SimpleNamespace(config=SimpleNamespace(memory_top_k=2, memory_rule_notices_enabled=True,
         memory_rule_notices_max_chars=1200), memory=service.long_term, home_paths=SimpleNamespace(owner_home_dir=owner))
-    request = SimpleNamespace(context_scope='default', user_prompt='SYNTHETIC_ONLY_REQUEST', task_id='',
+    request = SimpleNamespace(context_scope='default', user_prompt='SYNTHETIC_ONLY_REQUEST', task_id='', request_id='notices-tail',
         task_attributes={'conversation_thread_id': 'SYNTHETIC_ONLY_THREAD_B'}, inject=['SYNTHETIC_ONLY_EXISTING_TAIL'])
     before = loop_support._prepare_runtime_context(agent, request)
     prefix = memory_context_text(before.memories).encode()
@@ -1481,7 +1481,7 @@ def test_rule_notice_disabled_and_isolated_do_not_consume(tmp_path, monkeypatch)
     monkeypatch.setattr(loop_support, 'build_runtime_main_context_bundle', lambda *a, **kw: None)
     agent = SimpleNamespace(config=SimpleNamespace(memory_top_k=1, memory_rule_notices_enabled=False),
         memory=service.long_term, home_paths=SimpleNamespace(owner_home_dir=service.persona.owner_home))
-    request = SimpleNamespace(context_scope='default', user_prompt='SYNTHETIC_ONLY_INPUT', task_id='',
+    request = SimpleNamespace(context_scope='default', user_prompt='SYNTHETIC_ONLY_INPUT', task_id='', request_id='notices-disabled',
         task_attributes={'conversation_thread_id': 'SYNTHETIC_ONLY_THREAD_B'}, inject=[])
     assert not loop_support._prepare_runtime_context(agent, request).runtime_injections
     agent.config.memory_rule_notices_enabled = True

@@ -569,7 +569,7 @@ def test_empty_truncated_reply_ends_working_without_fake_assistant_body():
     ))
     text, recorded, summary = _gateway_outcome(ctx, response)
     assert text == "" and not recorded and not summary.ok
-    assert "尚未形成完整正文" in summary.error
+    assert summary.error == "回复太长没能写完，已有工具操作和历史保留；想接着做就回复“继续”，想换模型就直接说想用哪个。"
     adapter.finalize(summary)
     snapshot = runtime.store.snapshot()
     assert not snapshot.has_active_work
@@ -609,7 +609,7 @@ def test_gateway_outcome_without_typed_code_uses_safe_generic_error() -> None:
 
     assert (text, recorded) == ("", False)
     assert summary.ok is False
-    assert summary.error == "任务处理失败，请稍后重试；如持续失败，请查看运行诊断。"
+    assert summary.error == "任务处理失败，已有操作可能已生效；可以告诉我需要核对什么，请不要重复提交。"
 
 
 def test_gateway_outcome_prefers_channel_neutral_user_error() -> None:
