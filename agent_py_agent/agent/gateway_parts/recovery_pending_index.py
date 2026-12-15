@@ -736,6 +736,8 @@ class RecoveryPendingIndex:
         self.path = self.root / "projection_state" / _RECOVERY_INDEX_FILENAME
         # 本实例的刷新是否推进了目录发现游标（含走完一轮）；限时车道据此区分真进展与仅超时的空拍。
         self.discovery_advanced = False
+        # 仅暴露小时级目录页中未换代的停放键，不单独遍历隔离表。
+        self.terminal_held_review: tuple[tuple[str, int], ...] = ()
         # R5-D：本实例写事务里记过进展的类别；事务退出后换新该类别的进程内写代次令牌。
         self._changed_kinds: dict[str, str] = {}
         if _initial_change is not None:
@@ -964,6 +966,7 @@ class RecoveryPendingIndex:
         if kind not in {"terminal", "receipt"}:
             raise ValueError("invalid recovery projection kind")
         directory = Path(directory)
+        self.terminal_held_review = ()
         with segment_stage("refresh_snapshot"):
             snapshot = self._read_refresh_snapshot(kind)
         return self._refresh_from_snapshot(kind, directory, snapshot, force=force)
@@ -1057,6 +1060,12 @@ class RecoveryPendingIndex:
         def _skip_fresh(key: str) -> bool:
             return key in fresh_keys and observed[key] in {"missing", "invalid"}
 
+        if kind == "terminal" and scan and 0 < float(scan_after or 0) <= time.time():
+            # 已知键审计页与目录页不同步。按真实目录页复核迟到的完成标记，每轮只看一次。
+            self.terminal_held_review = tuple(
+                (key, row[0]) for key in discovered
+                if (row := known[key]) is not None and row[1] == 2 and not _needs_observe(key, row)
+            )
         entries_need_write = any(_needs_observe(key, original) for key, original in known.items() if not _skip_fresh(key))
         next_after = rows[-1][0] if rows else ""
         if not entries_need_write and (not scan or (not force and not invalid and not complete)):
