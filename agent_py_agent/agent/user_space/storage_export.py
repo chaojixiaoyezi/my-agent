@@ -10,9 +10,9 @@ import json
 import os
 import sqlite3
 import stat
-import uuid
+import time
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import chain
 from pathlib import Path
 
@@ -35,6 +35,8 @@ class Grant:
     domain: Domain
     rev: int
     targets: tuple[str, ...]
+    # 续做半退源时必须由原调用方再次提交；不从磁盘上的退源意图推断授权。
+    retire_proofs: tuple[state.RetireProof, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -49,7 +51,8 @@ class _File:
     name: str
     payload: bytes
     sqlite: bool
-    lock_id: tuple[int, int]
+    lock_id: tuple[int, int] | None
+    parent: tuple[int, int]
     sha: str
 
 
@@ -59,6 +62,14 @@ class _Plan:
     digest: tuple[int, str]
     files: tuple[_File, ...]
     retained: dict
+    delta: dict
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    temp: str
+    stamp: tuple | None
+    reappeared: bool
 
 
 def _require(ok, why):
@@ -82,8 +93,10 @@ def _scratch(item):
         yield db
 
 
-def _lock_id(path):
+def _lock_id(path, *, optional=False):
     lock = _regular_file_stat(path.with_name(path.name + ".lock"), require_owner=True)
+    if lock is None and optional:
+        return None
     _require(lock and stat.S_IMODE(lock.st_mode) == 0o600, "SIDECAR_REQUIRED")
     return state._identity(lock)
 
@@ -92,13 +105,16 @@ def _check_db(path):
     _require(not any(os.path.lexists(f"{path}{ext}") for ext in ("-wal", "-shm", "-journal")), "SQLITE_NOT_DRAINED")
 
 
-def _encode(root, grant, rows, retained):
+def _encode(root, grant, rows, retained, missing, delta, phase):
     domain = grant.domain
     _require(domain.export_live is not None, "LIVE_HOOK_REQUIRED")
     allowed = state._names(root, domain)
     names = set(grant.targets)
-    _require(names and len(names) == len(grant.targets) and retained.keys() <= names <= allowed.keys(),
+    _require(names and len(names) == len(grant.targets) and (retained.keys() | missing) <= names <= allowed.keys(),
              "TARGET_SET")
+    if missing:
+        cooperative = {s.pattern for s in domain.sources if not s.sqlite and s.writer_lock == "json_io"}
+        _require(missing <= cooperative, "SOURCE_UNCERTAIN")
     remaining = state._OWNER_STATE_MAX_BYTES
     files, imported = [], []
     for name, payload in chain(domain.exporter(rows), domain.export_live(rows)):
@@ -107,19 +123,29 @@ def _encode(root, grant, rows, retained):
         remaining -= len(payload)
         _require(remaining >= 0, "BYTE_LIMIT")
         path = root / name
-        with _projection_directory(path, read_only=True):
+        _require(not path.name.startswith(".export-"), "TARGET_UNAPPROVED")
+        with _projection_directory(path, read_only=True) as (fd, _):
             if allowed[name]:
+                _require(name in retained, "SQLITE_SOURCE_REQUIRED")
                 _check_db(path)
-            item = _File(name, payload, allowed[name], _lock_id(path), hashlib.sha256(payload).hexdigest())
-        with _scratch(item) as scratch:
-            batch = state._checked_rows(domain.importer(name, scratch), state._OWNER_STATE_MAX_ROWS - len(imported))
-            _require(domain.verifier(name, scratch) == canonical_digest(batch), "SOURCE_VERIFY")
-            imported.extend(batch)
+            optional = not allowed[name] and (phase == "exported" or (name in missing and name not in delta))
+            lock = _lock_id(path, optional=optional)
+            item = _File(name, payload, allowed[name], lock, state._identity(os.fstat(fd)),
+                         hashlib.sha256(payload).hexdigest())
+        if name in delta:
+            # 只认原写者已经完整交付的最终像。需要拼接、改写或删行时须重新封口。
+            _require(delta[name].stamp[-1] == item.sha, "TARGET_REAPPEARED")
+        if phase != "exported":
+            with _scratch(item) as scratch:
+                batch = state._checked_rows(domain.importer(name, scratch), state._OWNER_STATE_MAX_ROWS - len(imported))
+                _require(domain.verifier(name, scratch) == canonical_digest(batch), "SOURCE_VERIFY")
+                imported.extend(batch)
         files.append(item)
     _require(not names, "TARGET_MISSING")
     digest = canonical_digest(rows)
-    _require(canonical_digest(state._checked_rows(imported)) == digest, "DIGEST_MISMATCH")
-    return _Plan(grant, digest, tuple(files), retained)
+    if phase != "exported":
+        _require(canonical_digest(state._checked_rows(imported)) == digest, "DIGEST_MISMATCH")
+    return _Plan(grant, digest, tuple(files), retained, delta)
 
 
 def _waterline(db, ticket, grants):
@@ -134,19 +160,44 @@ def _waterline(db, ticket, grants):
     return phase
 
 
-def _retained(db, domain, phase):
-    sources = {}
+def _sources(db, grant, phase):
+    retained, missing, pending = {}, set(), []
+    targets = set(grant.targets)
     for name, *stamp, status in db.execute(
-            "SELECT source,dev,ino,size,mtime_ns,sha256,phase FROM domain_sources WHERE domain=?", (domain.name,)):
-        _require(status == ("exported" if phase == "exported" else "retained"), "SOURCE_UNCERTAIN")
-        sources[name] = tuple(stamp)
-    _require(sources, "SOURCE_UNCERTAIN")
-    return sources
+            "SELECT source,dev,ino,size,mtime_ns,sha256,phase FROM domain_sources WHERE domain=?",
+            (grant.domain.name,)):
+        _require(name in targets, "TARGET_SET")
+        _require((phase == "exported") == (status == "exported"), "SOURCE_UNCERTAIN")
+        if status in ("retained", "exported"):
+            retained[name] = tuple(stamp)
+        elif status in ("absent", "retired"):
+            missing.add(name)
+        elif phase == "imported" and status in ("retiring", "verified"):
+            pending.append((grant, name))
+        else:
+            _require(False, "SOURCE_UNCERTAIN")
+    _require(retained or missing or pending, "SOURCE_UNCERTAIN")
+    return retained, missing, pending
 
 
-def _header(owner, ticket, *, claim=None):
+def _finish_retire(spec, pending):
+    deadline = time.monotonic() + state._OWNER_STATE_BUSY_TIMEOUT_MS / 1000
+    for grant, name in pending:
+        proofs = [p for p in grant.retire_proofs if p.source == name]
+        if len(proofs) == 1:
+            result = state.retire_source(spec.root, grant.domain, proof=proofs[0], ready=True, deadline_s=deadline)
+            if result.state == "retired":
+                continue
+        error = OwnerStateError("OWNER_STATE_EXPORT_RETIRE_IN_PROGRESS")
+        error.args = (error.code + "：旧件退源尚未完成；请保持封口，待旧写者退出后用原授权重试。",)
+        raise error
+
+
+def _header(owner, epoch, *, claim=None):
+    # 写端同一次借用核定见证和代际，避免先走一次只读准入再开写连接。
     with state._runtime(owner) as db:
-        _require(state._ticket(db, owner) == ticket, "WITNESS_CHANGED")
+        ticket = state._ticket(db, owner)
+        _require(ticket and ticket.published and ticket.epoch == epoch, "WITNESS_CHANGED")
         prior, raised = storage_headers(db)
         marker = db.execute("SELECT value FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,)).fetchone()
         marker = tuple(marker) if marker is not None else None
@@ -154,25 +205,60 @@ def _header(owner, ticket, *, claim=None):
             _require(raised and prior == claim[0] and marker in (None, (claim[1],)), "HEADER_CHANGED")
             if marker is None:
                 db.execute("INSERT INTO metadata VALUES (?,?)", (EXPORT_TOKEN_KEY, claim[1]))
-        return prior, raised, marker
+        return ticket, prior, raised, marker
 
 
-def _plans(owner, ticket, spec, prior):
-    inputs = []
+def _rows(db, domain):
+    return state._checked_rows(Row(*r) for r in db.execute(
+        f"SELECT key,revision,value FROM {domain.name}_rows ORDER BY key"))
+
+
+def _preview(root, domain, rows, retained, missing):
+    current = state._snapshots(root, domain, check_only=True)
+    _require({n: stamp for n, stamp in current.items() if n not in missing} == retained, "SOURCE_CHANGED")
+    found = missing & current.keys()
+    if not found:
+        return rows, {}
+    sources = tuple(s for s in domain.sources if s.pattern in found and not s.sqlite and s.writer_lock == "json_io")
+    _require(len(sources) == len(found), "TARGET_REAPPEARED")
+    delta = state._snapshots(root, replace(domain, sources=sources))
+    _require({n: snap.stamp for n, snap in delta.items()} == {n: current[n] for n in found}, "TARGET_REAPPEARED")
+    planned = {r.key: r for r in rows}
+    for row in state._checked_rows(r for snap in delta.values() for r in snap.rows):
+        old = planned.get(row.key)
+        if not old or row.revision > old.revision:
+            planned[row.key] = row
+        elif old.revision == row.revision and old != row:
+            raise OwnerStateError("OWNER_STATE_ROW_CONFLICT")
+    return state._checked_rows(planned.values()), delta
+
+
+def _plans(owner, ticket, spec, prior, raised, marker, *, resume=True):
+    inputs, pending = [], []
     with state._state(owner, ticket) as (db, _):
         phase = _waterline(db, ticket, spec.grants)
+        _require(raised or phase == "exported", "PHASE")
+        _require(phase != "imported" or marker is None, "HEADER_CHANGED")
         for grant in spec.grants:
-            rows = state._checked_rows(Row(*r) for r in db.execute(
-                f"SELECT key,revision,value FROM {grant.domain.name}_rows ORDER BY key"))
-            inputs.append((grant, rows, _retained(db, grant.domain, phase)))
-    plans, used = [], set()
-    for grant, rows, retained in inputs:
-        plan = _encode(spec.root, grant, rows, retained)
-        for item in plan.files:
-            _require(item.lock_id not in used, "OVERLAPPING_TARGETS")
-            used.add(item.lock_id)
+            retained, missing, unfinished = _sources(db, grant, phase)
+            pending.extend(unfinished)
+            inputs.append((grant, _rows(db, grant.domain), retained, missing))
+    if pending:
+        _require(resume, "RETIRE_IN_PROGRESS")
+        _finish_retire(spec, pending)
+        return _plans(owner, ticket, spec, prior, raised, marker, resume=False)
+    plans, used, paths = [], set(), set()
+    for grant, rows, retained, missing in inputs:
+        delta = {}
         if phase == "imported":
-            _require(state._snapshots(spec.root, grant.domain, check_only=True) == retained, "SOURCE_CHANGED")
+            rows, delta = _preview(spec.root, grant.domain, rows, retained, missing)
+        plan = _encode(spec.root, grant, rows, retained, missing, delta, phase)
+        for item in plan.files:
+            key = item.parent, Path(item.name).name.casefold()
+            _require(key not in paths and item.lock_id not in used, "OVERLAPPING_TARGETS")
+            paths.add(key)
+            if item.lock_id:
+                used.add(item.lock_id)
         plans.append(plan)
     vector = [(p.grant.domain.name, p.grant.domain.layout_version, p.grant.rev, p.digest,
                [(f.name, f.sqlite, f.lock_id, f.sha) for f in p.files]) for p in plans]
@@ -180,22 +266,57 @@ def _plans(owner, ticket, spec, prior):
     return phase, plans, token
 
 
+def _temp_name(token, domain, item):
+    # 重入时须独立复算单叶及其物理父目录，数据库中的任意字符串都不是路径授权。
+    identity = json.dumps((token, domain, item.name, item.parent)).encode()
+    return ".export-" + hashlib.sha256(identity).hexdigest()
+
+
 def _intent(owner, ticket, spec, plans, token, phase):
-    with state._state(owner, ticket, write=True) as (db, _):
+    targets = {(p.grant.domain.name, f.name): f for p in plans for f in p.files}
+    with state._state(owner, ticket, write=phase != "exported") as (db, _):
         _require(_waterline(db, ticket, spec.grants) == phase, "STALE_WATERLINE")
         if phase == "imported":
             db.execute("""CREATE TABLE IF NOT EXISTS export_targets(
                 domain TEXT REFERENCES meta(domain),source TEXT,token TEXT NOT NULL,sha256 TEXT NOT NULL,
-                candidate TEXT,PRIMARY KEY(domain,source)) WITHOUT ROWID""")
+                candidate TEXT,temp_name TEXT,reappeared INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(domain,source)) WITHOUT ROWID""")
+        legacy = "temp_name" not in {r[1] for r in db.execute("PRAGMA table_info(export_targets)")}
+        if legacy and phase != "exported":
+            db.execute("ALTER TABLE export_targets ADD COLUMN temp_name TEXT")
+            db.execute("ALTER TABLE export_targets ADD COLUMN reappeared INTEGER NOT NULL DEFAULT 0")
+            # 旧批次没有记录过临时名，绝不猜旧暂存归属。续做时只认新登记的名字。
+            for (domain, name), item in targets.items():
+                db.execute("UPDATE export_targets SET temp_name=? WHERE domain=? AND source=? AND token=?",
+                           (_temp_name(token, domain, item), domain, name, token))
+            legacy = False
+        if phase == "imported":
             for plan in plans:
                 grant = plan.grant
-                db.executemany("INSERT INTO export_targets VALUES(?,?,?,?,NULL)",
-                               ((grant.domain.name, f.name, token, f.sha) for f in plan.files))
-                state._bump(db, grant.domain, grant.rev, "exporting")
-        actual = {(r[0], r[1]): r[2:] for r in db.execute("SELECT domain,source,token,sha256,candidate FROM export_targets")}
-        targets = {(p.grant.domain.name, f.name): (token, f.sha) for p in plans for f in p.files}
-        _require({k: v[:2] for k, v in actual.items()} == targets, "MANIFEST_CHANGED")
-        return {k: tuple(json.loads(v[2])) if v[2] is not None else None for k, v in actual.items()}
+                domain = grant.domain
+                for snap in plan.delta.values():
+                    state._verify_and_merge(db, domain, snap)
+                _require(canonical_digest(_rows(db, domain)) == plan.digest, "STALE_WATERLINE")
+                for f in plan.files:
+                    delta = plan.delta.get(f.name)
+                    db.execute("INSERT INTO export_targets VALUES(?,?,?,?,?,?,?)",
+                               (domain.name, f.name, token, f.sha, json.dumps(delta.stamp) if delta else None,
+                                _temp_name(token, domain.name, f), int(delta is not None)))
+                state._bump(db, domain, grant.rev, "exporting")
+        columns = "NULL,0" if legacy else "temp_name,reappeared"
+        actual = {}
+        for domain, name, batch, sha, raw, temp, appeared in db.execute(
+                f"SELECT domain,source,token,sha256,candidate,{columns} FROM export_targets"):
+            item = targets.get((domain, name))
+            _require(item and batch == token and sha == item.sha, "MANIFEST_CHANGED")
+            _require(legacy or temp == _temp_name(token, domain, item), "TEMP_UNVERIFIED")
+            stamp = tuple(json.loads(raw)) if raw is not None else None
+            _require(appeared in (0, 1) and (stamp is not None or not appeared), "MANIFEST_CHANGED")
+            _require(stamp is None or (len(stamp) == 5 and all(type(x) is int for x in stamp[:4])
+                                      and stamp[2] == len(item.payload) and stamp[-1] == sha), "CANDIDATE_CHANGED")
+            actual[domain, name] = _Candidate(temp, stamp, bool(appeared))
+        _require(actual.keys() == targets.keys(), "MANIFEST_CHANGED")
+        return actual
 
 
 def _observe(root, item):
@@ -209,6 +330,12 @@ def _observe(root, item):
 def _existing_sidecar(path, item):
     # 沿用 json_io 的线程锁与文件锁及身份重试；开叶时不允许临时新建旁锁。
     with _projection_directory(path, read_only=True) as (fd, verify):
+        _require(state._identity(os.fstat(fd)) == item.parent, "PARENT_CHANGED")
+        if item.lock_id is None:
+            _require(_lock_id(path, optional=True) is None, "TARGET_REAPPEARED")
+            yield fd, verify
+            return
+
         def existing(_create):
             verify()
             _require(_lock_id(path) == item.lock_id, "SIDECAR_CHANGED")
@@ -220,48 +347,112 @@ def _existing_sidecar(path, item):
             yield fd, verify
 
 
+def _stat(fd, leaf):
+    try:
+        return os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _private(info, links):
+    _require(info and stat.S_ISREG(info.st_mode) and info.st_nlink == links
+             and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600, "TEMP_UNVERIFIED")
+
+
+def _check_temp(fd, item, candidate, *, links):
+    # 只有已登记的 inode、长度、时间、内容、链接数都吻合才可续做或去掉暂名。
+    temp = candidate.temp
+    _require(candidate.stamp and not candidate.reappeared, "TEMP_UNVERIFIED")
+    info = _stat(fd, temp)
+    _private(info, links)
+    _require(state._stamp(info, item.payload) == candidate.stamp, "TEMP_UNVERIFIED")
+    with os.fdopen(os.open(temp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        _private(opened, links)
+        _require(state._identity(opened) == state._identity(info)
+                 and stream.read(len(item.payload) + 1) == item.payload, "TEMP_UNVERIFIED")
+    now = _stat(fd, temp)
+    _private(now, links)
+    _require(state._stamp(now, item.payload) == candidate.stamp, "TEMP_UNVERIFIED")
+
+
+def _stage(owner, ticket, fd, plan, item, token, candidate):
+    # 名字已随意图提交。出生后若来不及记录物理身份，留件拒绝，不按名字猜。
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(candidate.temp, flags, 0o600, dir_fd=fd), "wb") as writer:
+        os.fchmod(writer.fileno(), 0o600)
+        writer.write(item.payload)
+        writer.flush()
+        os.fsync(writer.fileno())
+        info = os.fstat(writer.fileno())
+        _private(info, 1)
+        stamp = state._stamp(info, item.payload)
+        _require(stamp[2] == len(item.payload), "CANDIDATE_CHANGED")
+    with state._state(owner, ticket, write=True) as (db, _):
+        _require(db.execute("""UPDATE export_targets SET candidate=? WHERE domain=? AND source=?
+                          AND token=? AND temp_name=? AND candidate IS ? AND reappeared=0""",
+                            (json.dumps(stamp), plan.grant.domain.name, item.name, token, candidate.temp,
+                             json.dumps(candidate.stamp) if candidate.stamp else None)).rowcount == 1,
+                 "MANIFEST_CHANGED")
+    return replace(candidate, stamp=stamp)
+
+
+def _finish_link(fd, item, candidate):
+    # 两个名字指向同一已验候选，是唯一许可的双链接中间态。
+    _check_temp(fd, item, candidate, links=2)
+    final = _stat(fd, Path(item.name).name)
+    _private(final, 2)
+    _require(state._stamp(final, item.payload) == candidate.stamp, "TEMP_UNVERIFIED")
+    os.unlink(candidate.temp, dir_fd=fd)
+
+
+def _publish_new(fd, item, candidate):
+    try:
+        os.link(candidate.temp, Path(item.name).name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+    except FileExistsError as exc:
+        raise OwnerStateError("OWNER_STATE_EXPORT_TARGET_REAPPEARED") from exc
+    _finish_link(fd, item, candidate)
+
+
+def _sync_directory(fd, verify):
+    os.fsync(fd)
+    verify()
+
+
 def _install(owner, ticket, plan, item, token, candidate):
     root = owner.path.parent
     path = root / item.name
+    create = item.name not in plan.retained
     with _existing_sidecar(path, item) as (fd, verify):
-        before = _observe(root, item)
-        if candidate is not None and before == candidate:
-            os.fsync(fd)
-            return candidate
-        _require(before == plan.retained.get(item.name), "SOURCE_CHANGED")
-        tmp = ".export-" + uuid.uuid4().hex
-        handle = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-        created = state._identity(os.fstat(handle))
-        installed = False
-        try:
-            with os.fdopen(handle, "wb") as writer:
-                writer.write(item.payload)
-                writer.flush()
-                os.fsync(writer.fileno())
-                stamp = state._stamp(os.fstat(writer.fileno()), item.payload)
-            # 先登记候选 inode；重启只认原件或同一次登记的候选，不靠内容相同猜归属。
-            with state._state(owner, ticket, write=True) as (db, _):
-                _require(db.execute("UPDATE export_targets SET candidate=? WHERE domain=? AND source=? AND token=?",
-                                    (json.dumps(stamp), plan.grant.domain.name, item.name, token)).rowcount == 1,
-                         "MANIFEST_CHANGED")
-            verify()
+        def recheck():
             owner.check()
-            _require(_lock_id(path) == item.lock_id and _observe(root, item) == before, "SOURCE_CHANGED")
-            info = os.stat(tmp, dir_fd=fd, follow_symlinks=False)
-            _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                     and state._stamp(info, item.payload) == stamp, "CANDIDATE_CHANGED")
-            os.replace(tmp, path.name, src_dir_fd=fd, dst_dir_fd=fd)
-            installed = True
-            os.fsync(fd)
+            owner.state_file(ticket.epoch)
             verify()
-            return stamp
-        finally:
-            if not installed:
-                try:
-                    if state._identity(os.stat(tmp, dir_fd=fd, follow_symlinks=False)) == created:
-                        os.unlink(tmp, dir_fd=fd)
-                except FileNotFoundError:
-                    pass
+            _require(_lock_id(path, optional=True) == item.lock_id, "SIDECAR_CHANGED")
+
+        temp = _stat(fd, candidate.temp)
+        if temp and temp.st_nlink == 2:
+            _require(create, "TEMP_UNVERIFIED")
+            recheck()
+            _finish_link(fd, item, candidate)
+        else:
+            before = _observe(root, item)
+            if candidate.stamp and before == candidate.stamp:
+                _require(not temp, "TEMP_UNVERIFIED")
+            else:
+                _require(not candidate.reappeared, "TARGET_REAPPEARED")
+                _require(before == plan.retained.get(item.name), "TARGET_REAPPEARED" if create else "SOURCE_CHANGED")
+                if not temp:
+                    candidate = _stage(owner, ticket, fd, plan, item, token, candidate)
+                recheck()
+                _check_temp(fd, item, candidate, links=1)
+                if create:
+                    _publish_new(fd, item, candidate)
+                else:
+                    _require(_observe(root, item) == before, "SOURCE_CHANGED")
+                    os.replace(candidate.temp, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+        _sync_directory(fd, verify)
+        return candidate
 
 
 def _verify(root, plan, candidates):
@@ -269,8 +460,11 @@ def _verify(root, plan, candidates):
     _require(set(snaps) == set(plan.grant.targets), "OUTPUT_SET")
     for f in plan.files:
         stamp = snaps[f.name].stamp
-        _require(stamp == candidates[(plan.grant.domain.name, f.name)] and stamp[-1] == f.sha, "OUTPUT_CHANGED")
-        _require(_lock_id(root / f.name) == f.lock_id, "SIDECAR_CHANGED")
+        candidate = candidates[plan.grant.domain.name, f.name]
+        _require(stamp == candidate.stamp and stamp[-1] == f.sha, "OUTPUT_CHANGED")
+        _require(_lock_id(root / f.name, optional=True) == f.lock_id, "SIDECAR_CHANGED")
+        info = _regular_file_stat(root / f.name, require_owner=True)
+        _require(info and stat.S_IMODE(info.st_mode) == 0o600, "OUTPUT_MODE")
     rows = state._checked_rows(row for snap in snaps.values() for row in snap.rows)
     _require(canonical_digest(rows) == plan.digest, "DIGEST_MISMATCH")
     return snaps
@@ -282,17 +476,18 @@ def _publish(owner, ticket, spec, plans, snapshots):
         for plan, snaps in zip(plans, snapshots):
             grant = plan.grant
             for name, snap in snaps.items():
-                db.execute("""INSERT OR REPLACE INTO domain_sources VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                db.execute("""INSERT INTO domain_sources VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(domain,source)
+                           DO UPDATE SET dev=excluded.dev,ino=excluded.ino,size=excluded.size,
+                           mtime_ns=excluded.mtime_ns,sha256=excluded.sha256,row_count=excluded.row_count,
+                           digest=excluded.digest,phase=excluded.phase""",
                            (grant.domain.name, name, *snap.stamp, len(snap.rows), snap.digest, "exported"))
             state._bump(db, grant.domain, grant.rev + 1, "exported")
 
 
 def _process(spec, *, restore):
     with sqlite_owner_lane(spec.root), state._owner(spec.root) as owner:
-        ticket = state._admit(owner)
-        _require(ticket and ticket.published and ticket.epoch == spec.epoch, "WITNESS_CHANGED")
-        prior, raised, marker = _header(owner, ticket)
-        phase, plans, token = _plans(owner, ticket, spec, prior)
+        ticket, prior, raised, marker = _header(owner, spec.epoch)
+        phase, plans, token = _plans(owner, ticket, spec, prior, raised, marker)
         _require((raised or phase == "exported") and (not restore or phase == "exported"), "PHASE")
         if phase == "exported":
             _require(marker == ((token,) if raised else None), "HEADER_CHANGED")
@@ -300,7 +495,7 @@ def _process(spec, *, restore):
             _require(marker in (None, (token,)), "HEADER_CHANGED")
         candidates = _intent(owner, ticket, spec, plans, token, phase)
         if phase != "exported":
-            _header(owner, ticket, claim=(prior, token))
+            _header(owner, ticket.epoch, claim=(prior, token))
             for plan in plans:
                 for item in plan.files:
                     key = (plan.grant.domain.name, item.name)
@@ -319,7 +514,7 @@ def _process(spec, *, restore):
 
 
 def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False) -> int:
-    """仅适用已静置、无旁件、已有旧旁锁的小域；分两遍串行，重试须使用同一冻结清单。"""
+    """仅适用已封口的小域；旧件须持原锁，已退 JSON 只在缺席时重建；分两遍串行，重试须使用同一冻结清单。"""
     _require(sealed is True and isinstance(owners, tuple) and owners, "NOT_SEALED")
     _require(len({spec.epoch for spec in owners}) == len(owners), "DUPLICATE_OWNER")
     for restore in (False, True):
