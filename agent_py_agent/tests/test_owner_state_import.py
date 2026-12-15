@@ -330,3 +330,22 @@ def test_bounded_idle_pass(tmp_path, capsys):
     assert all(not list(root.iterdir()) for root in roots)
     with capsys.disabled():
         print("owner_slices", counts, "ms", times)
+
+
+def test_transiently_unlinked_wal_reads_as_busy(home, monkeypatch):
+    # 289 第 43 对：另一进程最后一个连接关闭、SQLite 正摘除 -wal 时被观测到无链接；应为忙，不是状态库丢失。
+    from agent_py_agent.agent.io import readonly_sqlite
+
+    assert _activate(home).state == "imported"
+    real = readonly_sqlite._regular_file_stat
+
+    def unlinking(path, **kwargs):
+        if path.name in (STATE + "-wal", STATE + "-shm") and kwargs.get("transient_unlinked"):
+            raise BlockingIOError(11, "readonly SQLite sidefile unlinked during observation")
+        return real(path, **kwargs)
+
+    monkeypatch.setattr(readonly_sqlite, "_regular_file_stat", unlinking)
+    monkeypatch.setattr(state, "_regular_file_stat", unlinking)
+    assert _activate(home).state == "busy"
+    monkeypatch.undo()
+    assert not _activate(home).changed and len(_rows(home)) == 3

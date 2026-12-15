@@ -281,7 +281,12 @@ class _Owner:
         # 在同一次 stat 上区分失链与多链；不能事后重查或从异常字符串猜测。
         journal = self._birth_journal()
         for suffix in ("-wal", "-shm"):
-            info = _regular_file_stat(self.path.with_name(_FILE + suffix), require_owner=True)
+            try:
+                info = _regular_file_stat(self.path.with_name(_FILE + suffix), require_owner=True,
+                                          transient_unlinked=True)
+            except BlockingIOError as exc:
+                # 另一进程的最后一个连接关闭时 SQLite 正在摘除 WAL/SHM：短暂失链只算忙，不当成状态库丢失。
+                raise _ReadBusy() from exc
             if info is not None and stat.S_IMODE(info.st_mode) != 0o600:
                 raise OwnerStateError(_MISSING)
         if journal is None:
@@ -301,7 +306,10 @@ class _Owner:
             if ticket and not ticket.published and ticket.epoch.count(":") == 3 and self.parent_fd is not None:
                 self._check_birth_sidefiles(ticket)
             else:
-                _verify_sidefiles(self.path)
+                try:
+                    _verify_sidefiles(self.path, transient_unlinked=True)
+                except BlockingIOError as exc:
+                    raise _ReadBusy() from exc
             return info
         except (OSError, ValueError) as exc:
             if ticket:
