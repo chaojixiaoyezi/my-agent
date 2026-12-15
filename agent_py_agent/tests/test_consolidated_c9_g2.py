@@ -1529,7 +1529,11 @@ def test_specific_code_mapping_is_byte_identical(code):
         "error_code": code, "request_id": "gwreq-public", "duration_seconds": 85.2,
         "attempts": 2, "error": "private detail",
     })
-    assert summary.error.encode("utf-8") == gateway_client_error_message(code).encode("utf-8")
+    primary = gateway_client_error_message(code)
+    expected = primary + f"（错误码 {code} · 请求 gwreq-public · 用时 85.2s · 尝试 2 次）"
+    assert summary.error.encode("utf-8") == expected.encode("utf-8")
+    plain, _ = _outcome({"error_code": code, "error": "private detail"})
+    assert plain.error.encode("utf-8") == primary.encode("utf-8")
 
 
 def test_no_public_diagnostics_keeps_exact_generic_text_and_never_uses_raw_error():

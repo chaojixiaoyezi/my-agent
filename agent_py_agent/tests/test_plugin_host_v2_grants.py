@@ -335,11 +335,12 @@ def http_host(tmp_path, monkeypatch):
     from agent_py_agent.agent import plugin_host_api as api
     from agent_py_agent.agent.gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
     from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.plugin_host.composition import HostComposition
     from agent_py_agent.agent.plugin_host.http_transport import HostTransport
     monkeypatch.setattr(GatewayBoundedHTTPServer, "max_request_workers", 1)
     _, store, entry, ref = active_grant(tmp_path)
-    server = GatewayHTTPServer(0, SimpleNamespace(state=tmp_path / "state.json"))
+    server = GatewayHTTPServer(0, gateway_paths_from_root(tmp_path / "gateway"))
     server.plugin_host = HostTransport(HostComposition())
     server.start()
     token = api.issue_host_api_env(ref, entry.manifest.plugin_id)[api.HOST_API_TOKEN_ENV]

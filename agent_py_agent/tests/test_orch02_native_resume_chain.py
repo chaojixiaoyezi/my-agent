@@ -47,10 +47,11 @@ def test_native_request_parent_decision_and_child_resumed_execution(tmp_path, re
             self.calls += 1
             self.seen.append(kwargs.get('messages', []))
             if self.calls == 1:
+                # 低风险的工作区读取现在会自动批准；这里要走父级手动裁决和原子任务续跑。
                 return ModelResponse(text='', backend=self.name, tool_use_blocks=[{'id': 'request-read',
                     'name': 'capability_request', 'input': {'problem': '缺少此路径读取范围',
                         'needed_capability': 'read_file', 'capability_type': 'tool',
-                        'requested_tools': ['read_file'], 'path_scope': [str(target)], 'risk_level': 'low'}}])
+                        'requested_tools': ['read_file'], 'path_scope': [str(target)], 'risk_level': 'high'}}])
             if self.calls == 2:
                 return ModelResponse(text='等待父级处理精确读取请求。', backend=self.name)
             if self.calls == 3:
@@ -66,6 +67,7 @@ def test_native_request_parent_decision_and_child_resumed_execution(tmp_path, re
     requests = [r for r in loaded.capability_requests if r.status == 'OPEN']
     assert len(requests) == 1, [b.get('content', '')[:1200] for m in child_backend.seen[-1] for b in m.get('content', []) if isinstance(b, dict) and b.get('type') == 'tool_result']
     assert first.status == "BLOCKED"
+    assert requests[0].risk_level == "high" and not loaded.capability_grants
     request_id = requests[0].id
     assert any(w.reason == 'subagent_capability_request_open' for w in store.wakes.pending())
 

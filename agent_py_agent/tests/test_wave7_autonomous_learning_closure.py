@@ -730,14 +730,30 @@ def test_f10_pending_candidate_can_become_machine_verified(tmp_path):
     assert result.event == 'published'
 
 
-# LLM: 步骤 ID 规范化不能误改 inputs_map 内同名的字面量，否则不同业务输入会得到同一语义指纹。
-# 函数用途: 检查工作流族指纹保留字面输入值的差异。
-def test_f10_workflow_literal_inputs_are_not_rewritten_as_step_ids():
+# Workflow 已停止发布：仍识别旧载体，但不得作为其他载体静默写入。
+@pytest.mark.parametrize("literal", ["a", "b"])
+def test_f10_retired_workflow_literal_inputs_are_not_published(tmp_path, literal):
+    from agent_py_agent.agent.capability.asset_promotion import (
+        promote_verified_asset,
+        select_asset_carrier,
+    )
+
+    candidate = {"kind": "workflow", "steps": [{"step_id": literal, "inputs_map": {"literal": literal}}]}
+    assert select_asset_carrier(candidate) == "workflow"
+    assert promote_verified_asset(tmp_path, candidate) is None
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_f10_script_family_preserves_literal_input_differences():
     from agent_py_agent.agent.capability.asset_promotion import task_family_fingerprint
 
-    a = {'steps':[{'step_id':'a','inputs_map':{'literal':'a'}}]}
-    b = {'steps':[{'step_id':'b','inputs_map':{'literal':'b'}}]}
-    assert task_family_fingerprint('workflow', a) != task_family_fingerprint('workflow', b)
+    def fingerprint(literal):
+        schema = {"type": "object", "properties": {"literal": {"type": "string", "default": literal}}}
+        return task_family_fingerprint("script", {"entry_source": "def main(literal): return literal",
+                                                 "input_schema": schema})
+
+    assert fingerprint("a") == fingerprint("a")
+    assert fingerprint("a") != fingerprint("b")
 
 
 # LLM: 机器验证通过也不能绕过修订和 hash 的 CAS；同一旧请求第二次提交必须拒绝且不改当前正文。

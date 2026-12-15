@@ -966,7 +966,7 @@ class TestChannelManagerDurableDelivery:
         request = urlopen.call_args.args[0]
         assert request.get_header("X-user-id") == "ou_private"
         assert request.get_header("X-channel") == "feishu"
-        assert "执行未成功完成" in text
+        assert text == "错误：这次处理遇到问题，结果还不能确认，请不要重复提交。（错误码 GATEWAY_WORKER_UNHANDLED_ERROR）"
         assert "GATEWAY_WORKER_UNHANDLED_ERROR" in text
         assert "unknown" not in text and "ou_private" not in text
 

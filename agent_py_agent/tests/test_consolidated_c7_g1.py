@@ -357,7 +357,9 @@ def test_authority_change_during_waits_blocks_the_next_effect(host, monkeypatch,
     monkeypatch.setattr(hot_path, "global_llm_admission_slot", slot_wait)
     generated = []
     request = SimpleNamespace(agent=host.agent, purpose="managed-test", task_attributes={}, thread_id="aux")
-    call = SimpleNamespace(ledger=None, call_id="aux-1", timeouts=None)
+    call = auxiliary_model_call._AuxiliaryCallRef(
+        ledger=None, call_id="aux-1", timeouts=auxiliary_model_call.AuxiliaryTimeoutPlan(),
+    )
     assert _code(lambda: auxiliary_model_call._invoke_auxiliary_generate(
         request, lambda *a, **k: generated.append(1), call)) == expected
     assert generated == []

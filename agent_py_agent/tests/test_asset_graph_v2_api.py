@@ -10,9 +10,10 @@ import pytest
 
 from agent_py_agent.agent import plugin_host_api as api
 from agent_py_agent.agent.assets.asset_descriptions import set_asset_description
-from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor, AssetRefs
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.plugin_host import asset_graph_v2_handlers as handlers
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
@@ -45,7 +46,7 @@ def host(tmp_path, monkeypatch):
     feishu = ensure_owner_home(tmp_path, FEISHU).home_dir
     alice = LocalUserStore(tmp_path).owner_home("alice").home_dir
     _, _, _, token = active_install(tmp_path, scope="public", caps=CAPS, selection={"target_user_ids": ["alice"]})
-    server = GatewayHTTPServer(0, SimpleNamespace(state=tmp_path / "state.json"))
+    server = GatewayHTTPServer(0, gateway_paths_from_root(tmp_path / "gateway"))
     server.plugin_host.composition.issuer._session_verifier = lambda root, session: (
         ensure_owner_home(root, FEISHU).identity if session == "bob-session" else None)
     server.start()
@@ -82,7 +83,10 @@ def _script(home, script_id, name=None):
 
 
 def test_list_get_topology_usage_envelope_paging_and_errors(host, monkeypatch):
-    _seed(host.main, scripts=7, skills=1)
+    _seed(host.main, scripts=6, skills=1)
+    # 原来的 workflow 已退役。保留九项分页和真实单一反向引用，不直接写 used_by。
+    caller = AssetDescriptor("script_6", "script", "脚本6", refs=AssetRefs(scripts=("script_0",)))
+    ScriptStore(host.main).save_script(caller, "print(6)\n")
     job_id = _monitor(host.main, ("local", "main", "local/main"), keep=True)
     set_asset_description(host.main, "script", "script_1", "按订单号汇总 bundle。" * 30, by_kind="user")
     result = ok(host, "assets.list", {"kind": "all", "include": ["description", "usage"], "limit": 3})
@@ -121,6 +125,9 @@ def test_list_get_topology_usage_envelope_paging_and_errors(host, monkeypatch):
     assert skill["description_source"] == "none" and skill["lifecycle"] is None
     topology = ok(host, "assets.topology", {"root": "script:script_0"})["data"]
     assert {node["key"] for node in topology["nodes"]} == {"script:script_0"}
+    callers = ok(host, "assets.topology", {"root": "script:script_6"})["data"]
+    assert {node["key"] for node in callers["nodes"]} == {"script:script_6", "script:script_0"}
+    assert callers["edges"] == [{"from": "script:script_6", "to": "script:script_0", "relation": "uses_script"}]
     usage = ok(host, "assets.usage", {"kind": "monitor", "id": job_id, "window_days": 30})
     assert usage["meta"]["provenance"] == "projection" and usage["data"]["window_days"] == 30
     assert error(host, "assets.get", {"kind": "script", "id": "nope"}) == (404, "ASSET_NOT_FOUND")
