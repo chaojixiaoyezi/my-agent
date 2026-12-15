@@ -1242,6 +1242,26 @@ def _rename_aside(fd, source, aside):
     os.fsync(fd)
 
 
+class _AsideMismatch(OwnerStateError):
+    def __init__(self, physical):
+        super().__init__("RETIRE_ASIDE_UNVERIFIED")
+        self.physical = physical
+
+
+def _held_aside(fd, aside, domain, proof, observed):
+    # 只对复核一致的差异分型；相同 inode 不能证明改写者，也不授予解析或清理权。
+    if _private_leaf(fd, aside) != observed:
+        return RetireResult("RETIRE_ASIDE_UNVERIFIED")
+    if observed[:2] != proof.stamp[:2]:
+        return RetireResult("RETIRE_ASIDE_FOREIGN")
+    if domain.unversioned_delta is not None:
+        return RetireResult("RETIRE_ASIDE_UNVERSIONED")
+    # 固定 JSON 源不可能为空；非空不能凭长度判断格式。
+    if observed[2] == 0:
+        return RetireResult("RETIRE_ASIDE_INVALID")
+    return RetireResult("RETIRE_ASIDE_UNVERIFIED")
+
+
 def _retire_snapshot(proof, leaf, *, staged=False):
     parts = (*proof.source.split("/")[:-1], leaf)
     snap = read_bytes_snapshot_beneath(proof.root, parts, require_dir_fd=True, max_bytes=_OWNER_STATE_MAX_BYTES)
@@ -1249,10 +1269,10 @@ def _retire_snapshot(proof, leaf, *, staged=False):
         raise OwnerStateError("RETIRE_SOURCE_MISSING")
     if snap.parents != proof.parents:
         raise OwnerStateError("RETIRE_PARENT_CHANGED")
-    if _stamp(snap.stat, snap.content) != proof.stamp:
+    stamp = _stamp(snap.stat, snap.content)
+    if stamp != proof.stamp:
         if staged:
-            # 暂名不是域的发布入口；原授权未覆盖其内容，不能自动为它签发新凭据。
-            raise OwnerStateError("RETIRE_ASIDE_UNVERIFIED")
+            raise _AsideMismatch(stamp[:4])
         return None
     return snap.content
 
@@ -1437,11 +1457,19 @@ def _retire_one(owner, domain, ticket, requested, deadline):
                 raise OwnerStateError("RETIRE_NAME_CONFLICT")
             removed = 0
             if has_aside:
-                _retire_snapshot(proof, aside, staged=True)
-                _retire_step(owner, domain, ticket, proof, "retiring", "verified")
-                check()
-                verify_lock()
-                _unlink_aside(fd, leaf, aside, proof)
+                try:
+                    # 复用持锁后已经取得的暂名元数据；明确不符时不再打开正文。
+                    if staged is not None and staged != proof.stamp[:4]:
+                        raise _AsideMismatch(staged)
+                    _retire_snapshot(proof, aside, staged=True)
+                    _retire_step(owner, domain, ticket, proof, "retiring", "verified")
+                    check()
+                    verify_lock()
+                    _unlink_aside(fd, leaf, aside, proof)
+                except _AsideMismatch as exc:
+                    check()
+                    verify_lock()
+                    return _held_aside(fd, aside, domain, proof, exc.physical)
                 removed = 1
             os.fsync(fd)
             check()
