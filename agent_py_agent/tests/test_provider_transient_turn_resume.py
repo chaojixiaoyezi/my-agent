@@ -4,7 +4,7 @@
 及 PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED 等）+ 配置开关开启 + 未达续跑上限
 （provider_resume_count 跨 Gateway 重启累计）时，回合不写失败终态；worker 收尾把请求重排回
 inbox（status=pending、not_before_at 退避、active_turn_recovery 标记），下一轮从会话历史继续、
-不重放工具。请求拒绝类、用户已停止、用满上限都照常失败收口。
+不重放工具。请求拒绝或用满上限时按失败收口；供应商错误前已经停止的按中断收口。
 """
 from __future__ import annotations
 

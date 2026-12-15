@@ -172,3 +172,70 @@ def test_stop_winner_is_frozen_before_guidance_and_parent_closeout(turn, monkeyp
     assert proof["reason"] == ("parent_turn_interrupted" if stopped else "parent_turn_ended")
     for row in (terminal, terminal["terminal_response"], proof["terminal_response"]):
         assert (row["status"], row["ok"]) == expected
+
+
+@pytest.mark.parametrize("failure", ["result", "exception"])
+@pytest.mark.parametrize("order", ["stop_first", "stop_marker", "failure_first", "deadline_first", "other_epoch"])
+def test_provider_failure_freezes_stop_order_before_cleanup(turn, monkeypatch, failure, order):
+    from agent_py_agent.tests.test_provider_transient_turn_resume import (
+        _budget_error,
+        _failed_result,
+    )
+
+    agent, paths, claim, user = turn
+
+    def cancel():
+        update_json_file_atomic(claim.path, lambda row: mark_request_stopping_payload(row, user_id=user, now=time.time()))
+
+    def ask(_context):
+        if order == "stop_marker":
+            assert _record_model_wait(claim, "fixture-call", "prepared") == "recorded"
+            assert _record_model_wait(claim, "fixture-call", "stop") == "recorded"
+        elif order != "failure_first":
+            if order == "deadline_first":
+                assert _record_model_wait(claim, "fixture-call", "prepared") == "recorded"
+                assert _record_model_wait(claim, "fixture-call", "timeout") == "recorded"
+            elif order == "other_epoch":
+                update_json_file_atomic(claim.path, lambda row: {**row, "lease_epoch": claim.lease_epoch + 1})
+            cancel()
+        if failure == "exception":
+            raise _budget_error()
+        return _failed_result("MODEL_STREAM_INCOMPLETE", tool_rounds=3)
+
+    stop_lease = execution._stop_gateway_request_lease
+
+    def cleanup(*args):
+        if order == "failure_first":
+            cancel()  # 错误已投影，清理才收到停止；此时不得重排，也不能改口说已停止。
+        return stop_lease(*args)
+
+    monkeypatch.setattr(execution, "_run_gateway_ask", ask)
+    monkeypatch.setattr(execution, "_stop_gateway_request_lease", cleanup)
+    response = execution._handle_gateway_request(agent, claim.path)
+    stopped = order in {"stop_first", "stop_marker"}
+    expected = ("interrupted", True, "已停止") if stopped else ("failed", False, "执行失败")
+
+    def check(row):
+        assert (row["status"], row["ok"], row.get("status_message")) == expected
+        assert "provider_transient_resume" not in row and "restart_resume" not in row
+        if stopped:
+            assert row["interruption_reason"] == "request_cancelled"
+            assert row["error_code"] == "INTERRUPTED" and not row.get("user_error") and not row["error"]
+            assert not row["response"] and row["channel_delivery"]["projection_status"] == "suppressed_user_stop"
+        else:
+            assert row["error_code"] == ("MODEL_STREAM_INCOMPLETE" if failure == "result"
+                                         else "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED")
+        if failure == "result":
+            assert row["tool_rounds"] == 3
+
+    check(response)
+    if order == "other_epoch":
+        return  # 不替后继租约结算。
+    _finish_claimed_gateway_request(paths, claim.path, claim.request_id, response, execution_agent=agent,
+                                    expected_execution_attempt_id=claim.execution_attempt_id,
+                                    expected_lease_epoch=claim.lease_epoch)
+    assert not (paths.inbox / claim.path.name).exists()
+    terminal = read_json_file(paths.terminal / claim.path.name)
+    check(terminal["terminal_response"])
+    check(terminal["capability_closeout"]["terminal_response"])
+    check(read_json_file(paths.responses / claim.path.name))

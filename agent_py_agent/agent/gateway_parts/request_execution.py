@@ -29,7 +29,11 @@ from typing import TYPE_CHECKING
 
 from .. import gateway_compact_recovery, path_access_policy
 from ..agent_core.runtime_mixin import RunParams
-from ..backends.errors import ProviderTimeoutError
+from ..backends.errors import (
+    ProviderConfigurationError,
+    ProviderRecoverableError,
+    ProviderTimeoutError,
+)
 from ..backends.provider_backoff import check_provider_retry_start, provider_retry_scope
 from ..command_catalog import system_slash_command_name, unavailable_command_message
 from ..common.continuation import finish_immediate_steps
@@ -377,7 +381,7 @@ def _build_gateway_response_base(context: _GatewayResponseBaseContext) -> dict:
 
 # LLM: Gateway 对外 response 只放 user-facing projection；模型 token 只转发结构化账本，供应商错误和空正文截断保持 typed 终态。
 # 函数用途: 整理最终响应和 canonical 工具调用数；失败保持 typed 终态，不拿工具轮数冒充调用数。
-def _update_response_from_result(response: dict, result, request: dict) -> None:
+def _update_response_from_result(response: dict, result, request: dict, *, prior_user_stop: bool = False) -> None:
     channel_delivery = dict(getattr(result, "channel_delivery", {}) or {})
     public_delivery = _public_channel_delivery(channel_delivery)
     if notice := _turn_resumed_host_notice(request, str(response.get("id") or "")):
@@ -447,6 +451,11 @@ def _update_response_from_result(response: dict, result, request: dict) -> None:
     evidence = getattr(result, "tool_runtime_evidence", None)
     if isinstance(evidence, dict) and isinstance(evidence.get("declared_file_delivery"), dict):
         response["declared_file_delivery"] = evidence["declared_file_delivery"]
+    # 保留已完成的调用与计量，但不把稍后的供应商失败文案、重试或诊断混进用户停止。
+    if prior_user_stop and request_errors.gateway_model_response_error_projection(result):
+        _apply_cancelled_gateway_response(response)
+        response["interruption_reason"] = "request_cancelled"
+        return
     response.update(response_renderer.project_gateway_run_terminal_outcome(
         result, public_response=public_response, channel_delivery=public_delivery,
     ))
@@ -2013,7 +2022,12 @@ def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
         if str(exc) == _EMPTY_PROMPT_MESSAGE:
             response["error_code"] = "EMPTY_PROMPT"
         raise
-    _update_response_from_result(response, result, context["request"])
+    # 在投影之前固定先后，不采信清理期间才到达的停止；正常结果不增加读取。
+    if (getattr(result, "runtime_status", "") in ("error", "unfinished")
+            and _provider_stop_won(_original_execution_snapshot(context))):
+        _update_response_from_result(response, result, context["request"], prior_user_stop=True)
+    else:
+        _update_response_from_result(response, result, context["request"])
 
 
 # LLM: 队列读取失败必须产生可审计响应并跳过执行；身份和响应路径只按原文件及结构化字段解析。
@@ -2474,7 +2488,9 @@ def _observe_gateway_execution_failure(agent, context, response, error):
                    or isinstance(error, (InterruptedError, ToolCancelled)) and (
                        request_host_stop_drained() or _restart_recovery(request)))
     current = {} if binding_stop else _original_execution_snapshot(context)
-    if (_matches_original_runtime_stop(context, error) if binding_stop else stop_signal and _has_user_stop(current)):
+    provider_stop = isinstance(error, (ProviderRecoverableError, ProviderConfigurationError)) and _provider_stop_won(current)
+    if (_matches_original_runtime_stop(context, error) if binding_stop else
+            provider_stop or stop_signal and _has_user_stop(current)):
         _apply_cancelled_gateway_response(response)
         response["interruption_reason"] = "request_cancelled"
         return False
@@ -2557,6 +2573,14 @@ def _matching_model_wait_closeout(current) -> dict | None:
     if marker and marker["phase"] == "stop" and _has_user_stop(current):
         return {**marker, "reason": "request_cancelled"}
     return marker
+
+
+def _provider_stop_won(current: dict) -> bool:
+    """只认原代次的用户停止；已提交的超时优先，停机中断不算用户取消。"""
+    marker = _matching_model_wait_closeout(current)
+    if marker and marker["phase"] != "prepared":
+        return marker["phase"] == "stop" and marker.get("reason") != "gateway_shutdown"
+    return _has_user_stop(current)
 
 
 def _apply_host_shutdown_interruption(response):
