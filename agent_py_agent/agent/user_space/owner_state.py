@@ -49,6 +49,7 @@ from ..io.sqlite_scope import (
 from ..owner_wake_discovery import discover_owner_home_page
 from ..runtime_db.repository import RuntimeRepository
 from ..runtime_db.schema import runtime_db_path
+from ..runtime_db.storage_generation import EXPORT_TOKEN_KEY, storage_headers
 
 _LOG = logging.getLogger(__name__)
 _FILE = "owner_state.sqlite3"
@@ -96,6 +97,8 @@ class Domain:
     importer: Callable[[str, bytes | sqlite3.Connection], Iterable[Row]]
     verifier: Callable[[str, bytes | sqlite3.Connection], tuple[int, str]]
     exporter: Callable[[Iterable[Row]], Iterable[tuple[str, bytes]]]
+    # 交付给导出器时必须明确声明，即便该域没有未结项（显式返回空序列）。
+    export_live: Callable[[Iterable[Row]], Iterable[tuple[str, bytes]]] | None = None
 
     def __post_init__(self):
         if (not re.fullmatch("[a-z][a-z0-9_]{0,47}", self.name) or self.name.startswith("sqlite")
@@ -514,6 +517,24 @@ def _verify_and_merge(db, domain, snap):
     _merge(db, domain, actual, delta=True)
 
 
+def _reimport(db, domain, snaps, previous):
+    # 旧版可以重置行修订；不能按常规 delta 规则跳过。缺源或缺键不是删除凭证。
+    if (not previous or not previous.keys() <= snaps.keys()
+            or any(record[-1] != "exported" for record in previous.values())):
+        raise OwnerStateError("OWNER_STATE_EXPORT_SOURCE_INCOMPLETE")
+    rows = _checked_rows(row for snap in snaps.values() for row in snap.rows)
+    keys = {row.key for row in rows}
+    if any(key not in keys for key, in db.execute(f"SELECT key FROM {domain.name}_rows")):
+        raise OwnerStateError("OWNER_STATE_EXPORT_DELETE_UNCONFIRMED")
+    db.executemany(f"INSERT INTO {domain.name}_rows VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET "
+                   "revision=excluded.revision,value=excluded.value",
+                   ((row.key, row.revision, row.value) for row in rows))
+    actual = db.execute(f"SELECT key,revision,value FROM {domain.name}_rows")
+    if canonical_digest(Row(*r) for r in actual) != canonical_digest(rows):
+        raise OwnerStateError("OWNER_STATE_DIGEST_MISMATCH")
+    db.execute("DELETE FROM export_targets WHERE domain=?", (domain.name,))
+
+
 def _apply(db, domain, ticket, current, snaps):
     previous = {r[0]: r[1:] for r in db.execute(
         "SELECT source,dev,ino,size,mtime_ns,sha256,row_count,digest,phase FROM domain_sources WHERE domain=?",
@@ -521,6 +542,8 @@ def _apply(db, domain, ticket, current, snaps):
     # 退源断点不能被再次导入误判成旧件缺失；必须持同一授权完成原退源。
     if any(record[-1] in ("retiring", "verified") for record in previous.values()):
         return current
+    if current.state == "exported":
+        _reimport(db, domain, snaps, previous)
     if not current.rev:
         db.execute("INSERT INTO meta VALUES (?,?,?,?,?,0)",
                    (domain.name, domain.layout_version, "imported", ticket.epoch, time.time()))
@@ -582,9 +605,17 @@ def activate(root: Path, domain: Domain, *, ready: bool = False, reason: str = "
             with _state(owner, ticket) as (db, empty):
                 if not empty:
                     before = _status(db, domain, ticket)
+                export_present = not empty and db.execute(
+                    "SELECT 1 FROM meta WHERE state IN ('exporting','exported') LIMIT 1").fetchone()
             if not empty and not ticket.published:
                 _publish(owner, ticket)
                 ticket = _Ticket(ticket.epoch, True)
+            if export_present:
+                with _runtime(owner) as witness:
+                    if witness.execute("SELECT 1 FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,)).fetchone():
+                        raise OwnerStateError("OWNER_STATE_EXPORT_PENDING")
+                    if not storage_headers(witness)[1]:
+                        raise OwnerStateError("OWNER_STATE_REUPGRADE_REQUIRED")
         snaps = _snapshots(root, domain)
         if not snaps and not before.rev:
             return before
@@ -594,6 +625,8 @@ def activate(root: Path, domain: Domain, *, ready: bool = False, reason: str = "
             if empty:
                 _init(db, ticket.epoch)
             current = _status(db, domain, ticket)
+            if db.execute("SELECT 1 FROM meta WHERE state='exporting' LIMIT 1").fetchone():
+                raise OwnerStateError("OWNER_STATE_EXPORT_PENDING")
             if current.rev != before.rev:
                 result = current
             else:
