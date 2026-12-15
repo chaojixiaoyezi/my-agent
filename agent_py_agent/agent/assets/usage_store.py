@@ -12,6 +12,7 @@ import re
 import stat
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -179,13 +180,17 @@ def _timestamp(value) -> float:
         return 0.0
 
 
+def _index_run_id(row, wanted):
+    if not isinstance(row, dict) or str(row.get("kind") or "") not in {"tool_call", "tool_output"}:
+        return ""
+    return next((str(row.get(key) or "") for key in ("task_id", "run_id", "conversation_request_id", "request_id")
+                 if str(row.get(key) or "") in wanted), "")
+
+
 # LLM: 只认结构化身份字段等于本轮 srun 编号的行；退出码只取进程事实里的整数。
 # 函数用途: 把一条工具输出索引行规整成一次调用，非本批轮次返回 None。
 def _call_from_index_row(row, wanted):
-    if not isinstance(row, dict) or str(row.get("kind") or "") not in {"tool_call", "tool_output"}:
-        return None
-    run_id = next((str(row.get(key) or "") for key in ("task_id", "run_id", "conversation_request_id", "request_id")
-                   if str(row.get(key) or "") in wanted), "")
+    run_id = _index_run_id(row, wanted)
     if not run_id:
         return None
     params = row.get("parameters") if isinstance(row.get("parameters"), dict) else {}
@@ -321,8 +326,11 @@ def _page_rows(owner_home, path, run_ids, deadline):
 #   deadline 到期时同样不再读并记 deferred。返回 (各轮调用, unreadable, 新扫描标记, deferred)。
 # 函数用途: 为一批轮次收集各自的工具调用，大索引只读增量。
 def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False, deadline=None,
-                        margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024):
-    from ..common.tool_output_paths import tool_output_index_paths_for_lookup
+                        margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024, timed_out=None):
+    from ..common.tool_output_paths import (
+        ToolOutputIndexLookupTimeout,
+        tool_output_index_paths_for_lookup,
+    )
 
     wanted = frozenset(item["run_id"] for item in rounds)
     found: dict[str, dict[str, dict]] = {run_id: {} for run_id in wanted}
@@ -365,8 +373,21 @@ def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False
                 observed[key] = _with_mark(marks.get(key) or {}, info, [seen_at, end, _anchor(descriptor, end)], keep=keep)
             for raw in lines:
                 try:
-                    parsed = _call_from_index_row(json.loads(raw), wanted)
+                    row = json.loads(raw)
                 except ValueError:
+                    continue
+                try:
+                    if timed_out and _index_run_id(row, wanted) in timed_out:
+                        continue
+                    parsed = _call_from_index_row(row, wanted)
+                except ValueError:
+                    continue
+                except ToolOutputIndexLookupTimeout:
+                    # 同一轮可能有多行，前面已读到的部分也不能结算。无法证明归属则按共享失败处理。
+                    if timed_out is None or not (run_id := _index_run_id(row, wanted)):
+                        raise
+                    timed_out.add(run_id)
+                    deferred.add(run_id)
                     continue
                 if parsed is not None:
                     run_id, call = parsed
@@ -534,34 +555,93 @@ def _round_skill_events(conn, run_ids) -> dict[str, list[dict]]:
     return events
 
 
+# 退避只有两档：到期的第三次失败才结束；墙钟大幅回拨时不让未来的戳卡死本轮。
+def _lookup_delayed(state, now):
+    until = state.get("retry_after")
+    return type(until) in (float, int) and 0 < until - now <= 900.0
+
+
+_PENDING_SOURCE = (
+    " FROM usage_rounds AS r LEFT JOIN usage_state AS s ON s.key='lookup_retry:'||r.run_id "
+    "WHERE r.coverage='pending' "
+)
+
+
+def _still_pending(conn, rounds):
+    # 采集在原锁外。重新入锁后，完成、过期、或已被另一拍记过一次的快照一律不写。
+    live = {}
+    for start in range(0, len(rounds), 200):
+        chunk = rounds[start:start + 200]
+        rows = conn.execute("SELECT r.run_id,r.rowid,s.payload" + _PENDING_SOURCE +
+                            f"AND r.run_id IN ({','.join('?' * len(chunk))})", [item["run_id"] for item in chunk])
+        live.update((run_id, (rowid, payload)) for run_id, rowid, payload in rows)
+    return [item for item in rounds if live.get(item["run_id"]) == item["snapshot"]]
+
+
+def _defer_lookup(conn, run_id, now):
+    key = "lookup_retry:" + run_id
+    previous = _state(conn, key, {}).get("attempts")
+    attempts = previous + 1 if type(previous) is int and previous in (1, 2) else 1
+    if attempts < 3:
+        _save_state(conn, key, {"attempts": attempts, "retry_after": now + 60.0 * attempts})
+        return False
+    # 超时没有调用事实。保留原调度状态，不生成 no_calls、目标调用或 skill 成败记录。
+    conn.execute("UPDATE usage_rounds SET coverage='error',extracted_at=? WHERE run_id=? AND coverage='pending'",
+                 (now, run_id))
+    conn.execute("DELETE FROM usage_state WHERE key=?", (key,))
+    return True
+
+
 # LLM: 抽取在连接外完成（扫描索引、哈希文件），只有读标记与最后的写入进入短事务；skill 事件读与写同属一次连接。
 #   扫描标记与轮次行同一事务提交（标记只是加速提示，并发写者后写覆盖也只会多读一些字节）；deferred 的轮次不写抽取结果，
 #   只保留/补登 pending，留给维护拍。allow_full_scan / deadline 原样交给 collect_round_calls。
 # 函数用途: 抽取并写入一批轮次，返回本批统计。
-def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadline=None) -> dict:
+def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadline=None, pending_only=False) -> dict:
+    from ..common.tool_output_paths import ToolOutputIndexLookupTimeout
+
     current = time.time() if now is None else float(now)
     rounds = [item for item in rounds if item is not None]
     if not rounds:
         return {"rounds": 0, "calls": 0, "unreadable": [], "deferred": []}
     with usage_connection(owner_home) as conn:
         marks = _state(conn, "index_marks", {})
-    calls, unreadable, observed, deferred = collect_round_calls(owner_home, rounds, marks,
-                                                               allow_full_scan=allow_full_scan, deadline=deadline)
+    timed_out = set()
+    calls, unreadable, observed, deferred = collect_round_calls(
+        owner_home, rounds, marks, allow_full_scan=allow_full_scan, deadline=deadline,
+        timed_out=timed_out if pending_only else None)
+    timeouts = errors = 0
     scripts = registered_script_hashes(owner_home)
     hash_file = file_hasher()
     with usage_connection(owner_home) as conn:
+        if pending_only:
+            rounds = _still_pending(conn, rounds)
         skill_events = _round_skill_events(conn, [item["run_id"] for item in rounds])
         built = []
         for item in rounds:
-            if item["run_id"] in deferred:
+            run_id = item["run_id"]
+            if run_id in deferred and run_id not in timed_out:
                 _insert_pending(conn, item, now=current)
                 continue
-            try:
-                built.append(build_round_rows(item, calls.get(item["run_id"], []), skill_events[item["run_id"]],
-                                              scripts, hash_file, now=current))
-            except Exception:  # noqa: BLE001 - 单轮异常数据记为 error 后继续，不能让一轮卡住整个 owner 的补抽。
-                _LOGGER.debug("ASSET_USAGE_ROUND_UNPARSEABLE", exc_info=True)
-                built.append(build_round_rows(item, [], [], {}, hash_file, now=current, coverage="error"))
+            if run_id not in timed_out:
+                try:
+                    built.append(build_round_rows(item, calls.get(run_id, []), skill_events[run_id],
+                                                  scripts, hash_file, now=current))
+                except ToolOutputIndexLookupTimeout:
+                    if not pending_only:
+                        raise
+                    timed_out.add(run_id)
+                except Exception:  # noqa: BLE001 - 其它单轮异常数据沿用原 error 语义。
+                    _LOGGER.debug("ASSET_USAGE_ROUND_UNPARSEABLE", exc_info=True)
+                    built.append(build_round_rows(item, [], [], {}, hash_file, now=current, coverage="error"))
+            if run_id in timed_out:
+                timeouts += 1
+                if _defer_lookup(conn, run_id, current):
+                    errors += 1
+                    deferred.discard(run_id)
+                else:
+                    deferred.add(run_id)
+            elif pending_only and item["snapshot"][1] is not None:
+                conn.execute("DELETE FROM usage_state WHERE key=?", ("lookup_retry:" + run_id,))
         write_round_rows(conn, built)
         if observed:
             # 超过 8 天没有新标记的条目（文件已删除或换代）随这次写入一并丢弃，状态行大小有界。
@@ -571,15 +651,20 @@ def extract_rounds(owner_home, rounds, *, now=None, allow_full_scan=False, deadl
                                               if isinstance(value, dict) and value.get("marks")
                                               and value["marks"][-1][0] >= fresh})
     return {"rounds": len(built), "calls": sum(len(calls.get(item["round"][0], ())) for item in built),
-            "unreadable": unreadable[:8], "deferred": sorted(deferred)}
+            "unreadable": unreadable[:8], "deferred": sorted(deferred),
+            **({"lookup_timeouts": timeouts, "lookup_errors": errors} if timeouts else {})}
 
 
 # LLM: 状态行是 JSON；坏值按缺省处理，不抛错。
 # 函数用途: 读取一个维护续点。
 def _state(conn, key, default):
     row = conn.execute("SELECT payload FROM usage_state WHERE key=?", (key,)).fetchone()
+    return _decode_state(row[0], default) if row else default
+
+
+def _decode_state(payload, default):
     try:
-        value = json.loads(row[0]) if row else default
+        value = json.loads(payload)
     except (TypeError, ValueError):
         value = default
     return value if isinstance(value, type(default)) else default
@@ -692,6 +777,7 @@ def prune_usage(conn, *, now, invocation_days=31, aggregate_days=92, limit=2000)
         _save_state(conn, "prune", state)
     for (run_id,) in conn.execute("SELECT run_id FROM usage_rounds WHERE ended_at<? LIMIT ?",
                                   (aggregate_cut, limit)).fetchall():
+        conn.execute("DELETE FROM usage_state WHERE key=?", ("lookup_retry:" + run_id,))
         for table in ("usage_invocations", "run_asset_usage", "usage_rounds"):
             removed += conn.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,)).rowcount
     # 执行器/引擎镜像行没有轮次行：按 run_id 前缀范围走主键索引。
@@ -704,12 +790,52 @@ def prune_usage(conn, *, now, invocation_days=31, aggregate_days=92, limit=2000)
     return removed
 
 
+@dataclass
+class _UsagePass:
+    phase: str = "history_page"
+    batch_size: int = 0
+    failed_batch: int = 0
+    cause: str = ""
+    timeouts: int = 0
+    errors: int = 0
+
+
+def _record_failure(conn, *, now=None):
+    previous = _state(conn, "maintenance_failure", {}).get("passes")
+    count = previous + 1 if type(previous) is int and previous > 0 else 1
+    state = {"passes": count}
+    if now is not None:  # 只有共享路径发现失败才退避整个 owner 的抽取；历史入账与清理照常推进。
+        state["retry_after"] = now + min(900.0, 60.0 * 2 ** min(count - 1, 4))
+    _save_state(conn, "maintenance_failure", state)
+    return count
+
+
+def _log_failure(home, progress, error_type, *, count=None, event="ASSET_USAGE_MAINTENANCE_FAILED"):
+    # 与 AutomaticStorageUpgrade._report 对齐；即使库本身失效，也不输出原路径、身份、轮号或异常正文。
+    owner_ref = "unavailable"
+    try:
+        owner = home.owner_home_dir
+        owner_ref = hashlib.sha256(os.fsencode(owner)).hexdigest()[:16]
+        if count is None and usage_db_path(owner).is_file():
+            with usage_connection(owner) as conn:
+                count = _record_failure(conn)
+    except Exception:  # noqa: BLE001 - 诊断失败不能覆盖原始错误，未知连续次数不伪报为 1。
+        count = None
+    _LOGGER.warning("%s error_type=%s owner_ref=%s phase=%s batch_size=%d consecutive_failures=%s "
+                    "cause=%s lookup_timeouts=%d lookup_errors=%d", event, error_type, owner_ref,
+                    progress.phase, progress.batch_size, count or "unavailable", progress.cause or "pass",
+                    progress.timeouts, progress.errors)
+
+
 # LLM: 每个 owner（local/main 与飞书 scoped owner 同一入口）的维护片：没有调度历史也没有使用账时什么都不建；
 #   否则依次镜像 skill 事件与执行器运行、按调度历史补登记、抽取 pending 轮次（每批至多 max_rounds 轮且只扫一遍工具索引，批与批之间检查时限），
 #   最后有界清理。返回值很小，会并入 maintenance.json。
 # 函数用途: 为一个 owner 推进一片使用账维护。
 def run_owner_usage_maintenance(home, *, now=None, max_rounds=512, max_seconds=5.0, backfill_days=7,
-                                history_page=512, history_margin_seconds=600.0) -> dict:
+                                history_page=512, history_margin_seconds=600.0, _progress=None) -> dict:
+    from ..common.tool_output_paths import TOOL_OUTPUT_INDEX_DEADLINE, ToolOutputIndexLookupTimeout
+
+    progress = _progress or _UsagePass()
     current = time.time() if now is None else float(now)
     owner_home = Path(home.owner_home_dir)
     history = Path(home.owner_scheduler_history_jsonl)
@@ -721,6 +847,7 @@ def run_owner_usage_maintenance(home, *, now=None, max_rounds=512, max_seconds=5
         result["skills"] = mirror_skill_events(owner_home, conn)
         result["runner"] = mirror_runner_runs(conn)
         cursor = _state(conn, "history_cursor", {"ended_at": current - backfill_days * 86400.0})["ended_at"]
+        failure = _state(conn, "maintenance_failure", {})
     # 本拍内从续点逐页读到当前时刻（页满就折半、页稀就倍增窗口），批与批之间检查时限；读不完留到下拍。
     start, span, reached = cursor, current - cursor, not history.is_file()
     while not reached and time.monotonic() < deadline:
@@ -736,15 +863,41 @@ def run_owner_usage_maintenance(home, *, now=None, max_rounds=512, max_seconds=5
             _save_state(conn, "history_cursor", {"ended_at": max(cursor, until - history_margin_seconds)})
         start, span, reached = until, used * 2, until >= current
     result["partial"] = not reached
+    progress.phase = "pending_extraction"
+    # 按原 coverage/ended_at 索引（含 rowid）翻页，不重复扫描本拍已延期的队头。
+    after = (0.0, 0)
     while time.monotonic() < deadline:
+        if _lookup_delayed(failure, current):
+            break
         with usage_connection(owner_home) as conn:
-            pending = conn.execute("SELECT run_id,job_id,rule_id,status,started_at,ended_at,seconds,target FROM usage_rounds "
-                                   "WHERE coverage='pending' ORDER BY ended_at LIMIT ?", (max_rounds,)).fetchall()
+            pending = conn.execute(
+                "SELECT run_id,job_id,rule_id,status,started_at,ended_at,seconds,target,r.rowid,s.payload" +
+                _PENDING_SOURCE + "AND (ended_at,r.rowid)>(?,?) ORDER BY ended_at,r.rowid LIMIT ?",
+                (*after, max_rounds)).fetchall()
         if not pending:
             break
+        after = (pending[-1][5], pending[-1][8])
         batch = [{"run_id": row[0], "job_id": row[1], "rule_id": row[2], "status": row[3], "started_at": row[4],
-                  "ended_at": row[5], "seconds": row[6], "target": _target_from_text(row[7])} for row in pending]
-        stats = extract_rounds(owner_home, batch, now=current, allow_full_scan=True)
+                  "ended_at": row[5], "seconds": row[6], "target": _target_from_text(row[7]), "snapshot": row[8:]}
+                 for row in pending if row[9] is None or not _lookup_delayed(_decode_state(row[9], {}), current)]
+        if not batch:
+            continue
+        progress.batch_size = len(batch)
+        try:
+            stats = extract_rounds(owner_home, batch, now=current, allow_full_scan=True, pending_only=True)
+        except ToolOutputIndexLookupTimeout:
+            # 枚举的是全批共享路径。不能拆批反复扫同一目录，也不能虚构逐轮失败或 no_calls。
+            outer = TOOL_OUTPUT_INDEX_DEADLINE.get()
+            progress.cause = ("shared_discovery" if outer is None else
+                              "outer_deadline" if time.monotonic() >= outer else "context_discovery")
+            progress.timeouts += 1
+            progress.failed_batch = len(batch)
+            break
+        if stats.get("lookup_timeouts"):
+            progress.cause = "round_lookup"
+            progress.failed_batch = len(batch)
+            progress.timeouts += stats["lookup_timeouts"]
+            progress.errors += stats["lookup_errors"]
         result["rounds"] += stats["rounds"]
         result["calls"] += stats["calls"]
         if stats["unreadable"]:
@@ -753,20 +906,30 @@ def run_owner_usage_maintenance(home, *, now=None, max_rounds=512, max_seconds=5
             break
     else:
         result["partial"] = True
+    progress.phase = "prune"
     with usage_connection(owner_home) as conn:
         result["pruned"] = prune_usage(conn, now=current)
         if conn.execute("SELECT 1 FROM usage_rounds WHERE coverage='pending' LIMIT 1").fetchone():
             result["partial"] = True
+        if progress.timeouts:
+            count = _record_failure(conn, now=current if progress.cause != "round_lookup" else None)
+        elif failure and not result["partial"] and _state(conn, "maintenance_failure", {}) == failure:
+            conn.execute("DELETE FROM usage_state WHERE key='maintenance_failure'")
+    if progress.timeouts:
+        progress.phase, progress.batch_size = "pending_extraction", progress.failed_batch
+        _log_failure(home, progress, "ToolOutputIndexLookupTimeout", count=count)
+        result.update(lookup_timeouts=progress.timeouts, lookup_errors=progress.errors)
     return result
 
 
 # LLM: owner 维护入口的隔离包装：任何异常只返回结构化错误码，不影响原留存维护的其它效果与状态写入。
 # 函数用途: 在原 owner 维护拍里安全地推进使用账维护。
 def run_owner_usage_maintenance_isolated(home, *, now=None) -> dict:
+    progress = _UsagePass()
     try:
-        return run_owner_usage_maintenance(home, now=now)
+        return run_owner_usage_maintenance(home, now=now, _progress=progress)
     except Exception as exc:  # noqa: BLE001 - 派生使用账故障不能拖垮 owner 留存维护。
-        _LOGGER.warning("ASSET_USAGE_MAINTENANCE_FAILED error_type=%s", type(exc).__name__)
+        _log_failure(home, progress, type(exc).__name__)
         return {"executed": False, "reason": "asset_usage_unavailable", "error_type": type(exc).__name__}
 
 
@@ -779,6 +942,7 @@ def refresh_owner_usage_if_due(home, *, interval_seconds, now=None, max_seconds=
     current = time.time() if now is None else float(now)
     if type(interval_seconds) not in (int, float) or not interval_seconds > 0:
         return {"executed": False, "reason": "disabled"}
+    progress = _UsagePass()
     try:
         owner_home = Path(home.owner_home_dir)
         try:
@@ -802,13 +966,13 @@ def refresh_owner_usage_if_due(home, *, interval_seconds, now=None, max_seconds=
             if type(last) is float and 0 <= current - last < interval_seconds:
                 return {"executed": False, "reason": "not_due", "changed": True}
             _save_state(conn, "refresh", {"at": current})
-        result = run_owner_usage_maintenance(home, now=current, max_seconds=max_seconds)
+        result = run_owner_usage_maintenance(home, now=current, max_seconds=max_seconds, _progress=progress)
         if result.get("executed") and not result.get("partial"):
             with usage_connection(owner_home) as conn:
                 _save_state(conn, "refresh", {"at": current, "source": source})
         return result
     except Exception as exc:  # noqa: BLE001 - 派生使用账故障不能拖垮所在的维护拍。
-        _LOGGER.warning("ASSET_USAGE_REFRESH_FAILED error_type=%s", type(exc).__name__)
+        _log_failure(home, progress, type(exc).__name__, event="ASSET_USAGE_REFRESH_FAILED")
         return {"executed": False, "reason": "asset_usage_unavailable", "error_type": type(exc).__name__}
 
 
