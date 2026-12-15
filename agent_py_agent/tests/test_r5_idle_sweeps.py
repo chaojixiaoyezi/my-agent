@@ -401,3 +401,47 @@ def test_unconfirmed_activity_refresh_cancels_idle_proof(tmp_path, monkeypatch):
     assert views._settled_ticks == views._owner_idle.idle_streak == 0
     assert views._owner_next == clock.now + loops._LOCK_SIDECAR_SLICE_PAUSE_SECONDS
     assert context.agent._active_owner_registry.take_view_activity() is None
+
+
+def test_calendar_bucket_uses_independent_utc_day_and_only_recomputes_on_change(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from agent_py_agent.agent.contracts import storage_lane_budget
+
+    context, _ = _fixture(tmp_path, 2)
+    context.agent.config.cold_segment_period = "day"
+    maintenance = _clock(monkeypatch)
+    midnight = int(datetime(2024, 1, 1, tzinfo=timezone.utc).timestamp()) * 1_000_000_000  # Monday
+    wall_ns = midnight - 1
+    calls = []
+    bucket = storage_lane_budget.cold_segment_bucket
+
+    def observe(period, stamp):
+        calls.append(period)
+        return bucket(period, stamp)
+
+    monkeypatch.setattr(loops, "_calendar_time_ns", lambda: wall_ns)
+    monkeypatch.setattr(storage_lane_budget, "cold_segment_bucket", observe)
+    monkeypatch.setattr(migration, "run_storage_migration_slice", lambda *args, **kwargs: {"complete": True})
+    controller = loops._GatewayStorageMigrationController(context)
+
+    def settle(expected, count):
+        _drain(controller)
+        assert controller._calendar == controller._period_key() == expected
+        assert len(calls) == count
+
+    settle((2023, 12, "day-2023-12-31"), 1)
+    for _ in range(8):  # 只推进维护车道，不移动日历墙钟。
+        maintenance.now += 86_400
+        settle((2023, 12, "day-2023-12-31"), 1)
+    wall_ns = midnight
+    settle((2024, 1, "day-2024-01-01"), 2)
+    controller._budget["cold_segment_period"] = "week"
+    settle((2024, 1, "week-2024-01-01"), 3)
+    wall_ns -= 1
+    settle((2023, 12, "week-2023-12-25"), 4)
+    wall_ns = int(datetime(2024, 2, 1, tzinfo=timezone.utc).timestamp()) * 1_000_000_000
+    settle((2024, 2, "week-2024-01-29"), 5)
+    controller._budget["cold_segment_period"] = None
+    settle((2024, 2, None), 5)
+    assert calls == ["day", "day", "week", "week", "week"]
