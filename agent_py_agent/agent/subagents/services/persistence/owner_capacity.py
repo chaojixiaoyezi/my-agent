@@ -21,7 +21,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache, partial
 from itertools import islice
 from pathlib import Path
@@ -1176,6 +1176,7 @@ class _SupervisionCheck:
     after_run: str = ""
     unsupervised_count: int = 0
     unsupervised_ids: tuple = ()
+    planning_wait: bool = False
 
 
 def _inspect_project(path):
@@ -2193,6 +2194,198 @@ def _supervision_window(projection):
     return float(configured), now - since
 
 
+class _PlanningDeferred(Exception):
+    """原证据已变或暂不可证，保留活跃义务。"""
+
+
+def _unchanged_first_state(workspace, home, task):
+    from ..agent_run_state import (
+        build_agent_run_state,
+        build_agent_state_locator,
+        build_owner_agent_projection,
+    )
+    from .locator_hygiene import _pending_obligation, read_projection_object
+    from .projections import MAX_PROJECTION_STATE_CHECK_BYTES, _read_canonical_snapshot
+
+    root = Path(task.task_workspace_dir)
+    directory = root / "work" / "agents" / task.id
+    if (not (root.is_relative_to(home / "runs") or root.is_relative_to(workspace / "tasks"))
+            or ".." in root.parts
+            or str(directory) != task.agent_run_workspace_dir or str(directory) != task.task_dir
+            or directory.resolve(strict=True) != directory
+            or task.attributes.get("canonical_state_ref") != str(directory / "canonical_state.json")):
+        return False
+    state = build_agent_run_state(task)
+    expected = build_agent_state_locator(task, state)
+    owner = read_projection_object(home / "agents" / task.id / "state.json", max_bytes=MAX_PROJECTION_STATE_CHECK_BYTES)
+    if owner != build_owner_agent_projection(task, state):
+        return False
+    for location in (workspace / task.id, directory):
+        for name in ("task.json", "run.json"):
+            found = read_projection_object(location / name, max_bytes=MAX_PROJECTION_STATE_CHECK_BYTES)
+            if found != expected:
+                return False
+    snapshot = _read_canonical_snapshot(workspace, task.id)
+    if not snapshot or snapshot.path != directory / "canonical_state.json" or snapshot.revision != 1:
+        return False
+    data = snapshot.payload
+    if (data.get("status") != "PLANNING" or data.get("heartbeat_at") != task.created_at
+            or data.get("updated_at") != task.created_at or _pending_obligation(data)):
+        return False
+    # 心跳可不升版本；缺字段与空字段不同。首版的统计和执行事实都必须是创建初值。
+    empty = {"runner_attempts": 0, "runner_active_attempt_id": "", "runner_abandoned_attempt_ids": [],
+             "runner_last_attempt_at": 0.0, "runner_last_error": "", "ended_at": 0.0, "progress": 0.0,
+             "last_progress_at": 0.0, "result": "", "current_tool": "", "failure_type": "", "child_ids": [],
+             "used_tools": [], "used_skills": [], "artifact_refs": [], "evidence_refs": [], "evidence": [],
+             "evidence_packets": [], "capability_gaps": [], "last_progress_summary": "", "paused_at": 0.0,
+             "takeover_records": [], "capability_requests": [], "capability_grants": [], "budget_used": {}}
+    if any(type(data.get(k)) is not type(v) or data[k] != v for k, v in empty.items()):
+        return False
+    return not any(key in task.attributes for key in (
+        "runner_session", "runner_session_history", "runner_pid", "background_start", "cancel_subagents",
+        "orphan_stop_pending", "pending_inputs", "task_control", "guidance_recovery", "runtime_closeout_pending",
+    ))
+
+
+def _active_planning_version(service, key, home):
+    directory = _capacity_for_workspace(service.workspace)
+    if directory != service.run_index.capacity_directory or directory != home / "workspace/runtime/services/subagent_capacity":
+        return None
+    generation = _index_generation(service.run_index)
+    with _capacity_index(directory).committed() as db:
+        row = db.execute(
+            "SELECT o.generation,o.version FROM occupancy o JOIN projects p ON p.path=o.project "
+            "WHERE o.project=? AND o.run_id=? AND o.active=1 AND o.deleted=0 AND o.intent IS NULL "
+            "AND p.complete=1 AND p.generation=o.generation AND o.generation=? AND o.version>0",
+            (str(service.workspace), key, generation),
+        ).fetchone()
+    return row
+
+
+def _planning_binding(repo, workspace, task):
+    from ....tooling.process_registry import observed_process_identity_gone
+    from ..lifecycle_runner_attempts import _quiet_child_binding
+    from ..run_authority import planning_identity
+
+    binding = _quiet_child_binding(task, task.owner)
+    row = repo.get_attempt(binding.attempt_id)
+    if not row:
+        return None
+    metadata = row["metadata_json"]
+    origin = json.loads(metadata).get("planning_origin")
+    if not isinstance(origin, dict):
+        return None
+    pid, birth = origin.get("pid"), origin.get("birth")
+    domain = planning_host_domain()
+    if (not domain or not origin.get("parent_attempt_id") or type(pid) is not int or pid <= 0
+            or not isinstance(birth, str) or not birth
+            or origin != dict(planning_identity(workspace, task), pid=pid, birth=birth, domain=domain,
+                              parent_attempt_id=origin["parent_attempt_id"])):
+        return None
+    if not observed_process_identity_gone(pid, birth):
+        raise _PlanningDeferred
+    return replace(binding, require_closed_parent=True, planning_metadata=metadata)
+
+
+def _planning_parent_ended(store, binding):
+    from ....conversation.models import THREAD_TASK_LINK_INACTIVE_STATUSES
+
+    # 对齐 dispatch/conversation_lifecycle_gate：未绑定仍可派发，completed/done 可能仍有后台执行权。
+    # 此处不扫描线程历史；限定为不可接续且不需要额外检查后台执行态的明确关闭。
+    origin = json.loads(binding.planning_metadata)["planning_origin"]
+    link = store.tasks.load(binding.task_id)
+    thread = store.threads.load(origin["thread"])
+    if (not thread or thread.thread_id != origin["thread"] or thread.owner_id != binding.owner_id
+            or thread.owner_home != str(store.storage.root.parents[4])):
+        return False
+    return bool(link and link.task_id == binding.task_id == origin["task"]
+                and link.thread_id == origin["thread"] and link.thread_id
+                and link.status in THREAD_TASK_LINK_INACTIVE_STATUSES - {"completed", "done"}
+                and not link.work_kind and not link.pending_prompt and not link.cutoff_continuation
+                and not link.input_dependency_refs and not link.run_epoch)
+
+
+def _settle_never_started(service, task, now):
+    """先在门外取候选，原创建门→规范守卫→唤醒发表门→权威事务内复核。失败保留原名额。"""
+    from ....conversation.store import ConversationStore
+    from ....conversation.store_wake_publication import _task_index_guard, root_wake_pending
+    from ....runtime_db.current_obligations import NEVER_STARTED
+    from ....runtime_db.repository import RuntimeRepository
+    from ....runtime_db.schema import runtime_db_path, runtime_evidence_paths
+    from ..run_authority import planning_owner_home
+    from .projections import repair_terminal_projection
+    from .service import mutate_existing_subagent_metadata
+
+    workspace = service.workspace
+    home = planning_owner_home(workspace, task)
+    if home is None or tuple(runtime_evidence_paths(home)) != (runtime_db_path(home),):
+        return "unsupervised"
+    if not _unchanged_first_state(workspace, home, task):
+        return "unsupervised"
+    repo = RuntimeRepository(runtime_db_path(home), existing_only=True)
+    binding = _planning_binding(repo, workspace, task)
+    if binding is None:
+        return "unsupervised"
+    version = _active_planning_version(service, task.id, home)
+    if version is None:
+        raise _PlanningDeferred
+    store = ConversationStore(workspace.parent / "conversations", initialize=False)
+    storage = store.storage
+    if not storage.tasks_dir.is_dir() or not storage.wake_queue_dir.is_dir() or not _planning_parent_ended(store, binding):
+        raise _PlanningDeferred
+    prior = repo.quiet_child_status(binding)
+    if prior not in {"created", "cancelled"}:
+        raise _PlanningDeferred
+
+    def close(current):
+        if (current != task or _planning_binding(repo, workspace, current) != binding
+                or not _unchanged_first_state(workspace, home, current)
+                or _active_planning_version(service, task.id, home) != version
+                or not service.run_index.has_published_projection(service.run_index._prepare_projection(current))
+                or tuple(runtime_evidence_paths(home)) != (repo.db_path,)):
+            raise _PlanningDeferred
+        with (_task_index_guard(storage, exclusive=True, blocking=False),
+              locked_json_path(storage.task_path(binding.task_id), blocking=False)):
+            if not _planning_parent_ended(store, binding) or root_wake_pending(storage, binding.wake_ids(), "", 64):
+                raise _PlanningDeferred
+            if prior == "created":
+                result = repo.settle_agent_run(
+                    agent_run_id=binding.agent_run_id, attempt_id=binding.attempt_id, status="cancelled",
+                    expected_attempt_status="pending", require_no_tool_operations=True, quiet_child=binding,
+                    payload={"status": "cancelled", "runtime_reason": NEVER_STARTED, "run_id": task.id,
+                             "parent_run_id": task.parent_id, "effect_outcome": "not_started"},
+                )
+                if not result["settled"]:
+                    raise _PlanningDeferred
+            elif repo.quiet_child_status(binding) != prior:
+                raise _PlanningDeferred
+        current.attributes["cancel_subagents"] = {
+            "cancel_status": "CANCELLED", "source": "owner_capacity", "reason": NEVER_STARTED,
+            "cancelled_at": now, "previous_status": current.status, "abandoned_attempt_id": binding.attempt_id,
+            "effect_outcome": "not_started",
+        }
+        current.status = "CANCELLED"
+        current.failure_type = "cancelled"
+        current.updated_at = current.ended_at = now
+
+    with try_subagent_creation_guard(workspace) as acquired:
+        if not acquired:
+            raise _PlanningDeferred
+        saved = mutate_existing_subagent_metadata(workspace, task.id, close, blocking=False)
+
+        # 冷项目可能没有常驻 Manager 接收投影重放。先补当前 owner 镜像，忙时仍由原耐久登记重放。
+        def confirm(current):
+            if current != saved:
+                raise _PlanningDeferred
+
+        context = SimpleNamespace(workspace=workspace, persistence=service, owner_home_dir=str(home))
+        try:
+            repair_terminal_projection(context, saved, confirm)
+        except (OSError, _PlanningDeferred, sqlite3.Error, SubagentRunIndexUnavailable):
+            logger.debug("planning projection pending run_id=%s", task.id)
+    return "settled"
+
+
 # LLM: 只在本项目自身规范守卫内读权威记录；终态经本地索引提交、退出事务时由原 stage/settle 结清投影占用，
 #   与正常保存同一锁序（规范守卫→本地索引→owner 投影）。规范记录缺失或不可读时不能证明终态，占用保留。
 # 函数用途: 结清一个已终态的活跃占用，或判定它是否仍有存活 runner；返回 settled/supervised/unsupervised。
@@ -2214,13 +2407,33 @@ def _settle_or_classify_run(service, run_id, now, blocking=True):
             return "unsupervised"
         if task.id != run_id:
             return "unsupervised"
-        if not task_status_in(task.status, SUBAGENT_ENDED_STATUSES):
-            return "supervised" if has_fresh_runner_session(task, now=now) else "unsupervised"
-        with service.run_index.upserting(task) as local:
-            # 本地索引早已是终态时 upsert 不记容量变化；按同一已提交行补记，交给事务出口的正常 settle。
-            if run_id not in local.owner_capacity_changes:
-                service.run_index._record_capacity_change(local, run_id)
-    return "settled"
+        if task_status_in(task.status, SUBAGENT_ENDED_STATUSES):
+            with service.run_index.upserting(task) as local:
+                # 本地索引早已是终态时 upsert 不记容量变化；按同一已提交行补记，交给事务出口的正常 settle。
+                if run_id not in local.owner_capacity_changes:
+                    service.run_index._record_capacity_change(local, run_id)
+            return "settled"
+        if has_fresh_runner_session(task, now=now):
+            return "supervised"
+        if task.status != "PLANNING" or task.state_revision != 1 or not task.owner:
+            return "unsupervised"
+    # 不能持规范守卫反取创建锁。外层只筛候选，所有可变事实在原写门内复核。
+    from ....runtime_db.current_obligations import NEVER_STARTED
+    from ..lifecycle_runner_attempts import _NotQuiet
+
+    try:
+        result = _settle_never_started(service, task, now)
+    except _NotQuiet:
+        return "unsupervised"
+    except _PlanningDeferred:
+        return "planning_wait"
+    except Exception as exc:  # noqa: BLE001 一条冷记录异常不能挡住同页其它运行，也不能作为退出证明
+        logger.debug("planning settlement deferred run_id=%s error=%s", run_id, type(exc).__name__)
+        return "planning_wait"
+    if result == "settled":
+        logger.info("CAPACITY_NEVER_STARTED run_id=%s parent_id=%s reason=%s effect=not_started",
+                    run_id, task.parent_id, NEVER_STARTED)
+    return result
 
 
 # LLM: 只处理无未结 intent 的项目；complete=1 做完整无人监管核查与告警，complete=0 只做部分终态结清而不标告警。
@@ -2243,7 +2456,8 @@ def _supervise_project(projection, path, old_issue, window, *, commit=None, allo
         info[3] for info in stamp[1:] if info is not None) / 1e9
     resume = unchanged and bool(prior.after_run)
     if not resume:
-        if unchanged and (prior.marked or time.monotonic() < prior.recheck_at):
+        # 父回合终结和创建者退出都不一定改变项目索引，只让有首版证明的候选复用原节流复核。
+        if unchanged and ((prior.marked and not prior.planning_wait) or time.monotonic() < prior.recheck_at):
             return False
         if not allow_incomplete and not marked and (
             time.time() - quiet_since < stale_after or observed_for < stale_after
@@ -2252,6 +2466,7 @@ def _supervise_project(projection, path, old_issue, window, *, commit=None, allo
     after_run = prior.after_run if resume else ""
     count = prior.unsupervised_count if resume else 0
     listed = list(prior.unsupervised_ids) if resume else []
+    planning_wait = prior.planning_wait if resume else False
     settled = 0
     changed = False
     local_closed_ids: list[str] = []
@@ -2271,7 +2486,8 @@ def _supervise_project(projection, path, old_issue, window, *, commit=None, allo
                 settled += 1
             elif verdict == "settled_local_closed":
                 local_closed_ids.append(run_id)
-            elif verdict == "unsupervised" and not allow_incomplete:
+            elif verdict in {"unsupervised", "planning_wait"} and not allow_incomplete:
+                planning_wait |= verdict == "planning_wait"
                 count += 1
                 if len(listed) < UNSUPERVISED_LISTED_IDS:
                     listed.append(run_id)
@@ -2301,12 +2517,13 @@ def _supervise_project(projection, path, old_issue, window, *, commit=None, allo
             "CAPACITY_RESIDUAL_UNSUPERVISED reason_code=capacity_residual_unsupervised project=%s "
             "unsupervised=%d run_ids=%s effect=occupancy_kept_not_released next_action=%s",
             Path(path).parent.name, count, ",".join(listed) + (f",+{count - len(listed)}" if count > len(listed) else ""),
-            "confirm no process still uses the project, then cancel or take over these runs inside that project",
+            "retained_insufficient_evidence",
         )
     after = _project_source_stamp(path) or stamp
     check = _SupervisionCheck(after, quiet_since, bool(count) and not more and not allow_incomplete,
                               time.monotonic() + _PROJECT_DEFERRAL_RECHECK_SECONDS,
-                              run_ids[-1] if more else "", count if more else 0, tuple(listed) if more else ())
+                              run_ids[-1] if more else "", count if more else 0, tuple(listed) if more else (),
+                              planning_wait)
     with _MIGRATION_LOCK:
         _SUPERVISION_CHECKED[key] = check
         _SUPERVISION_CHECKED.move_to_end(key)
@@ -2570,6 +2787,7 @@ class _ReservationHostDomain:
             self._namespace = None
         self.startup_domain = self.digest(startup_hostname)
         self._stable: str | None = None
+        self.machine_domain = ""
         self._lock = threading.Lock()
 
     def digest(self, source: str) -> str:
@@ -2587,11 +2805,18 @@ class _ReservationHostDomain:
                     )
                 except UnicodeError:
                     source = ""
-                self._stable = self.digest(source) or self.startup_domain or self.digest(host_identity.current_hostname())
+                self.machine_domain = self.digest(source)
+                self._stable = self.machine_domain or self.startup_domain or self.digest(host_identity.current_hostname())
             return self._stable
 
 
 _reservation_host = _ReservationHostDomain(host_identity.process_start_hostname)
+
+
+def planning_host_domain() -> str:
+    """未派发结清必须核对稳定机器与 PID 域；不接受旧预留兼容的主机名兜底。"""
+    _reservation_host.primary()
+    return _reservation_host.machine_domain
 
 
 def _reservation_creator_domain() -> str:

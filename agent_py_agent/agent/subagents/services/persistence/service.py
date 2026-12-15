@@ -1448,12 +1448,12 @@ def _pending_locator_updates(service, task, *, observe=None):
 
 
 @contextmanager
-def _bounded_canonical_guard(guard_path: Path):
+def _bounded_canonical_guard(guard_path: Path, *, blocking: bool = True):
     from ....concurrency.retry import retry_remaining_seconds
 
     remaining = retry_remaining_seconds()
-    if remaining is None:
-        with locked_json_path(guard_path):
+    if not blocking or remaining is None:
+        with locked_json_path(guard_path, blocking=blocking):
             yield
     else:
         if remaining <= 0:
@@ -1464,11 +1464,12 @@ def _bounded_canonical_guard(guard_path: Path):
 
 # LLM: 只改已存在孩子的生命周期元数据；可选selection在同canonical锁内末核，复用原reader，不构造manager、目录或工作单。
 # 函数用途: 在子代理状态锁内更新选定字段，并保留未知字段。
-def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Callable[[SubAgentTask], None], *, selection=None) -> SubAgentTask:
+def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Callable[[SubAgentTask], None], *,
+                                      selection=None, blocking: bool = True) -> SubAgentTask:
     run_id = validate_opaque_id(run_id, kind="run_id")
     locator_path = Path(workspace) / run_id / "task.json"
     initial = load_subagent_task(workspace, run_id)
-    with _bounded_canonical_guard(_canonical_state_guard_path(Path(workspace), initial)):
+    with _bounded_canonical_guard(_canonical_state_guard_path(Path(workspace), initial), blocking=blocking):
         payload = _read_state_payload(locator_path)
         task = task_from_payload(copy.deepcopy(payload))
         if task.id != run_id:

@@ -68,7 +68,7 @@ def reserve_runner_start(
             task, resumable_user_stop=resume_user_stop and user_stopped_run_is_resumable(task),
         )
         if expected_attempt_id is not None:
-            assert_expected_runner_attempt(manager, run_id, expected_attempt_id, pending_only=True)
+            assert_expected_runner_attempt(manager, run_id, expected_attempt_id, pending_only=True, admit=True)
             record = (task.attributes or {}).get("background_start") or {}
             if manager.runtime_db is None and launch_id and record.get("launch_id") != launch_id:
                 raise RuntimeConflictError("文件预留与本次启动不符")
@@ -98,7 +98,7 @@ def reserve_runner_start(
 # LLM: 此检查服务于短锁内接纳/标记；实际激活必须继续在 DB 事务核对，不能把本次读取当激活权。
 # 函数用途: 确认收到的非空编号仍属于这个任务；实际激活在对应原子提交边界再次核对。
 def assert_expected_runner_attempt(
-    manager: object, run_id: str, expected_attempt_id: str, *, pending_only: bool = False,
+    manager: object, run_id: str, expected_attempt_id: str, *, pending_only: bool = False, admit: bool = False,
 ) -> None:
     repo = manager.runtime_db
     if repo is None:
@@ -113,3 +113,9 @@ def assert_expected_runner_attempt(
         attempt = repo.get_attempt(expected_attempt_id)
         if attempt is None or attempt["status"] != "pending" or float(attempt["ended_at"] or 0) != 0:
             raise RuntimeConflictError("预留执行轮不再等待启动")
+        if admit:
+            from ..runtime_db.repository import _json_object
+
+            if "planning_origin" in _json_object(attempt["metadata_json"]):
+                repo.queue_pending_attempt(str(run["agent_run_id"]), source="runner_dispatch",
+                                           reuse_only=expected_attempt_id)

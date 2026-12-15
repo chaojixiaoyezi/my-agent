@@ -321,8 +321,7 @@ def _capacity_residual(agent, coverage):
     if residual["active_runs"]:
         coverage["capacity_residual_unsupervised"] = snapshot_issue(
             "partial", "CAPACITY_RESIDUAL_UNSUPERVISED",
-            "这些活跃占用没有存活 runner、也无人续写，维护不会自动释放名额；确认对应项目已无进程在用后，"
-            "在该项目内取消或接管这些运行。",
+            "这些运行暂时没有新的执行记录。证据不足，当前不会自动释放这些名额。",
             facts=residual,
         )
 
