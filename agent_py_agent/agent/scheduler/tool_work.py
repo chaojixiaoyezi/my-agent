@@ -91,7 +91,7 @@ def execute_scheduled_tool(agent, service, claim, signal, kwargs, *, notify=None
     code = execution.result.error_code or ''
     effect_outcome = execution.result.effect_outcome or ''
     details = execution.result.metadata.get('handler_details')
-    call_id = execution.call.call_id
+    call_id = execution.result.call_id
     needs_repair = (
         action['name'] == 'scripts'
         and isinstance(parsed, dict)

@@ -1088,13 +1088,15 @@ class ToolRegistry:
         surface: str | None = None,
         mcp_deadline: float | None = None,
         wait_for_mcp: bool = True,
+        distinguish_live_gate: bool = False,
     ) -> ToolRuntimeSnapshot:
         if wait_for_mcp:
             with measure_first_model_detail("mcp_dependencies"):
                 _await_registry_mcp_dependencies(self, allowed_tools, mcp_deadline, run_id, surface)
         else:
             _project_shared_mcp_tools(self)
-        return _registry_runtime_snapshot(self, allowed_tools, run_id, owner_scope_root, surface)
+        return _registry_runtime_snapshot(self, allowed_tools, run_id, owner_scope_root, surface,
+                                          distinguish_live_gate=distinguish_live_gate)
 
     # LLM: Lifecycle lock fences final close/reopen; do not hold prepare while stopping, since stop must interrupt blocked discovery.
     # 函数用途: 借用者只释放一次，所有者延迟到最后借用退出才关闭底层连接。
@@ -1695,7 +1697,8 @@ def _issued_tool_authority(registry):
 
 # LLM: 保留原权限交集/禁用/可用性门；旧目录与业务叶grant归一为规范工具+持久化动作令牌，支持精确动作收窄，不连接客户端。
 # 函数用途: 在独立辅助函数里生成同一份工具事实快照，保持所有目录和执行入口一致。
-def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root, surface=None):
+def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root, surface=None, *,
+                               distinguish_live_gate=False):
     from .mcp_surface import resolve_run_tool_surface, surface_policy_for, validated_surface
 
     surface = resolve_run_tool_surface(run_id) if surface is None else (validated_surface(surface) if surface else "")
@@ -1770,7 +1773,9 @@ def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root
             continue
         if declared_actions and not effective_actions:
             continue
-        availability = availability or _safe_tool_availability(tool, registry=registry, gate_binding=gates.get(name, (None, None)))
+        availability = availability or _safe_tool_availability(
+            tool, registry=registry, gate_binding=gates.get(name, (None, None)),
+            distinguish_live_gate=distinguish_live_gate)
         if not availability.available:
             unavailable.append((name, availability.error_code or "TOOL_UNAVAILABLE", availability.reason))
             continue
@@ -2656,7 +2661,7 @@ def _snapshot_runtime(name: str, declaration: ToolDeclaration, availability: Too
 # LLM: 每轮快照复核实时门；旧装配缺少可选配置时门控仍关闭，异常不得放行工具或执行副作用。
 # 函数用途: 读取当前配置门并安全调用工具的只读可用性检查。
 def _safe_tool_availability(tool: BaseTool, *, registry: ToolRegistry | None = None,
-                            gate_binding: tuple | None = None) -> ToolAvailability:
+                            gate_binding: tuple | None = None, distinguish_live_gate: bool = False) -> ToolAvailability:
     try:
         if gate_binding is None and registry is not None:
             name = tool.model_spec.name
@@ -2670,8 +2675,14 @@ def _safe_tool_availability(tool: BaseTool, *, registry: ToolRegistry | None = N
                 source = provider() if provider is not None else None
             else:
                 source = getattr(params, "live_config", None)
-            if not _read_live_bool(reader, source, False):
-                return ToolAvailability.unavailable(f"disabled by {gate}")
+            # 仅对已通过可见性和权限过滤的宿主请求区分显式关停。缺少配置时仍拒绝，但不猜开关值。
+            try:
+                enabled = reader(source)
+            except AttributeError:
+                enabled = None
+            if not enabled:
+                code = "TOOL_DISABLED" if distinguish_live_gate and enabled is False else "TOOL_UNAVAILABLE"
+                return ToolAvailability.unavailable(f"disabled by {gate}", error_code=code)
         return tool.availability()
     except Exception as exc:
         return ToolAvailability.unavailable(f"availability check failed: {type(exc).__name__}")

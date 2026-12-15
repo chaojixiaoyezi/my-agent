@@ -2,9 +2,68 @@
 # 模块用途: 执行显式工具或已有事实的有界自然表达，各自在原attempt内结算，不重执业务。
 from __future__ import annotations
 
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
 from ..common.fast_dataclass import fast_replace
 from .host_turn_scope import HostTurn, host_turn_scope
 from .runtime.loop_models import RunParams
+
+if TYPE_CHECKING:
+    from ..tooling.runtime_contracts import ToolResult
+
+
+@dataclass(frozen=True, slots=True)
+class HostToolRefusal:
+    """没有可执行的调用，不伪造 ToolCall 的 schema 指纹，也不把参数复制进失败记录。"""
+
+    result: ToolResult
+
+
+def _missing_tool_reason(snapshot, name: str) -> str:
+    """只用原轮已可见的登记和禁用事实，不二次查全局工具表或读取可能已变更的权限。"""
+    from ..user_space.owner_policy import network_disabled_tools
+
+    if snapshot.allowed_tools is None or name not in snapshot.allowed_tools:
+        return "TOOL_UNAVAILABLE"
+    if not any(spec.name == name for spec in snapshot.catalog_specs):
+        # 只说明在本空间可见目录中的登记情况，不能区分隐藏项和不存在的名字。
+        return "TOOL_UNAVAILABLE" if snapshot.unavailable_tools else "TOOL_NOT_REGISTERED"
+    for unavailable, code, _ in snapshot.unavailable_tools:
+        if unavailable == name:
+            return "TOOL_DISABLED" if code == "TOOL_DISABLED" else "TOOL_UNAVAILABLE"
+    # 目录保留了登记，但没有运行绑定和就绪失败，说明本轮权限已剔除该工具或其全部动作。
+    ceiling = snapshot.owner_network_ceiling
+    if ceiling is not None and name in network_disabled_tools(ceiling[0]):
+        return "NETWORK_ACCESS_DISABLED"
+    return "TOOL_NOT_ALLOWED"
+
+
+def host_tool_refusal_text(code):
+    """重取原预检时也只用宿主固定说明，不向提醒透传保存的工具或异常正文。"""
+    detail = {
+        "NETWORK_ACCESS_DISABLED": ("这项监控需要联网，当前空间的网络访问已关闭", "可以重新开启网络访问，或暂停监控。"),
+        "TOOL_NOT_REGISTERED": ("当前空间的可见目录中未登记这个工具", "可以改用已登记的工具，或暂停监控。"),
+        "TOOL_NOT_ALLOWED": ("当前空间的权限不允许使用这项工具操作", "可以改用有权限的操作，或暂停监控。"),
+        "TOOL_DISABLED": ("这项工具的开关未开启", "可以启用工具、改用其他工具，或暂停监控。"),
+        "TOOL_UNAVAILABLE": ("这项工具在当前空间本轮不可用", "可以改用其他工具，或暂停监控。"),
+        "WRITE_FORBIDDEN": ("预检只允许只读操作，这项操作可能修改数据", "可以换成只读检查，或暂停监控。"),
+    }.get(code)
+    if not detail:
+        return "", ""
+    reason, choice = detail
+    return f"{reason}，本轮工具未执行。{choice}", choice
+
+
+def _refuse_tool_work(turn, name, code):
+    from ..tooling.runtime_contracts import ToolContentBlock, ToolResult
+
+    message, choice = host_tool_refusal_text(code)
+    result = ToolResult(call_id=f"host-tool-{turn.params.request_id}", tool_name=name, status="failed",
+                        error_code=code, content_blocks=(ToolContentBlock("text", text=message),),
+                        failure_stage="authorization", effect_outcome="not_started", metadata={"next_action": choice})
+    turn.runtime_status = "failed"
+    return HostToolRefusal(result), message
 
 
 # LLM: params 来自准确 task/thread/claim，工具参数不提供身份；调用方持原执行租约和中断登记，停止不降为工具失败。
@@ -30,10 +89,19 @@ def execute_tool_work(agent, params: RunParams, *, tool_name: str, arguments: di
         with register_interrupt_callback(cancellation.cancel):
             if is_interrupted():
                 raise InterruptedError("宿主工具执行已中断")
-            snapshot = agent.tools.runtime_snapshot(allowed_tools=[tool_name], run_id=bound.run_id)
+            snapshot = agent.tools.runtime_snapshot(allowed_tools=[tool_name], run_id=bound.run_id,
+                                                    distinguish_live_gate=True)
             runtime = snapshot.runtime(tool_name)
-            if runtime is None or (read_only and tool_effect_for_runtime_policy(runtime.runtime_policy, arguments) != "read_only"):
-                raise ValueError("宿主只读工具不可用或具有写入副作用")
+            if runtime is None:
+                refusal = _missing_tool_reason(snapshot, tool_name)
+            elif read_only and tool_effect_for_runtime_policy(runtime.runtime_policy, arguments) != "read_only":
+                refusal = "WRITE_FORBIDDEN"
+            else:
+                refusal = None
+            if refusal:
+                if is_interrupted():
+                    raise InterruptedError("宿主工具执行已中断")
+                return _refuse_tool_work(turn, tool_name, refusal)
             call = ToolCall(call_id=f"host-tool-{params.request_id}", tool_name=tool_name, arguments=arguments,
                 source_protocol="text", schema_hash=runtime.model_spec.schema_hash,
                 run_id=bound.run_id, turn_id=bound.request_id, attempt_id=bound.attempt_id)
