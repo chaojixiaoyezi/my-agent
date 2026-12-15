@@ -257,7 +257,8 @@ def _credential_scripts(tmp_path):
                        runner=ScriptRunner(owner_home, workspace_root=agent.tools.workspace_root,
                                            read_scope_mode='exact', owner_scope_root=owner_home,
                                            agent_home_root=agent.home_paths.root))
-    registered = tool.execute({'action': 'save', 'description': '测试描述', 'script_id': 'launch_probe', 'code': _NONZERO_WITH_CHILD})
+    registered = tool.execute({'action': 'save', 'effects': 'external', 'description': '测试描述', 'script_id': 'launch_probe',
+                               'code': _NONZERO_WITH_CHILD})
     assert registered.ok, registered.output
     boundary = write_boundary_with_runtime_ledger(agent, agent._current_run_params)
     redaction = boundary['_host_output_redaction']

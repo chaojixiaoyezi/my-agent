@@ -15,10 +15,11 @@ def test_script_update_preserves_raw_code_and_redacts_display(tmp_path, api, fie
 
     tool = api[0](tmp_path / 'owner')
     code = 'token = 1\nprint("{}")\n'
-    registered = tool.execute({'action': 'save', 'description': '测试描述', 'script_id': 'audit', 'code': code})
+    registered = tool.execute({'action': 'save', 'effects': 'read_only', 'description': '测试描述', 'script_id': 'audit',
+                               'code': code})
     assert registered.ok, registered.output
     replacement = 'token = 2\nprint("new")\n'
-    save_args = {'action': 'save', 'description': '测试描述', 'script_id': 'audit',
+    save_args = {'action': 'save', 'effects': 'read_only', 'description': '测试描述', 'script_id': 'audit',
                  'code': replacement if field == 'code' else code}
     if field == 'timeout_seconds':
         save_args['timeout_seconds'] = 30
@@ -88,7 +89,7 @@ def descriptor(asset_id='collect', kind='script'):
 # LLM: 工具返回的ok和JSON同时核对，不以调用未抛异常充成功。
 # 函数用途: 运行一次预期成功的工具动作并读取完整结构化输出。
 def call(tool, action, **params):
-    effects = {'effects': 'external'} if action in ('register', 'update') and 'code' in params else {}
+    effects = {'effects': 'external'} if action in ('save', 'register', 'update') and 'code' in params else {}
     outcome = tool.execute({'action': action, **effects, **params})
     assert outcome.ok, outcome.output
     return json.loads(outcome.output)
@@ -851,9 +852,15 @@ def test_script_cancellation_reaps_own_process_group_and_preserves_other_run(tmp
             future = pool.submit(execute)
             assert launched.wait(5)
             deadline = time.monotonic() + 5
-            while not (tmp_path / 'group.json').exists() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            group = json.loads((tmp_path / 'group.json').read_text())
+            # write_text creates the file before it writes: wait for a complete document, not just the name.
+            while time.monotonic() < deadline:
+                try:
+                    group = json.loads((tmp_path / 'group.json').read_text())
+                    break
+                except (FileNotFoundError, json.JSONDecodeError):
+                    time.sleep(0.01)
+            else:
+                group = json.loads((tmp_path / 'group.json').read_text())
             child_birth = capture_process_birth_token(group['child'])
             process = processes[0]
             birth = capture_process_birth_token(process.pid)
