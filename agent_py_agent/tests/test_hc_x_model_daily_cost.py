@@ -4,6 +4,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import time
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -137,14 +138,21 @@ def test_model_memory_and_daily_write_failure_share_fixed_metrics(tmp_path, obse
     ledger = llm_metrics.cost_ledger_for_agent(writer)
     assert _normal(writer, "fixture-private-error-main").text == "fixture-secret-response"
     assert _compact(writer, "fixture-private-error-compact").text == "fixture-secret-response"
+    deadline = time.monotonic() + 10
     assert ledger.flush(timeout=10)
     assert ledger.run_cost("fixture-private-error-main") == 3.0
     assert ledger.run_cost("fixture-private-error-compact") == 3.0
     coverage = ledger.coverage()
     assert coverage["process_status"] == "partial" and coverage["process_persistence_errors"] == 2
     assert coverage["last_persistence_error_code"]
+    # flush 只证明队列结算；写者在锁外发指标，回到空队列时再次通知同一个条件。
+    expected = 'agent_llm_cost_accounting_issues_total{reason="write_error"} 2'
+    with ledger._condition:
+        assert ledger._condition.wait_for(
+            lambda: expected in registry.render().splitlines(), timeout=max(0, deadline - time.monotonic())
+        )
     exposition = registry.render()
-    assert 'agent_llm_cost_accounting_issues_total{reason="write_error"} 2' in exposition
+    assert expected in exposition.splitlines()
     assert "fixture-private" not in exposition and "fixture-secret" not in exposition
 
 

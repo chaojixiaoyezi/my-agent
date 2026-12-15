@@ -13,6 +13,9 @@ from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.local_storage.owner_read_index import note_pending_projection_dirty
 from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
 from agent_py_agent.agent.user_space.runtime_paths import resolve_runtime_paths_for_agent
+from agent_py_agent.tests.support.sqlite_cache import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
 
 
 @pytest.fixture
@@ -260,7 +263,7 @@ def _finish(agent, observed_at, managed=False):
 
 
 @pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic", "local/managed"])
-def test_detached_retires_only_its_expired_index(tmp_path, owner):
+def test_detached_retires_only_its_expired_index(tmp_path, owner, isolated_sqlite_cache):
     agent, index = _index_agent(tmp_path / owner)
     _, other = _index_agent(tmp_path / "other")
     try:
@@ -276,7 +279,7 @@ def test_detached_retires_only_its_expired_index(tmp_path, owner):
             sqlite_pool.retire_idle_connections(path=obj.path, now=float("inf"))
 
 
-def test_active_and_reparked_same_path_are_not_closed(tmp_path):
+def test_active_and_reparked_same_path_are_not_closed(tmp_path, isolated_sqlite_cache):
     agent, index = _index_agent(tmp_path)
     try:
         cutoff = time.monotonic()
@@ -296,7 +299,7 @@ def test_active_and_reparked_same_path_are_not_closed(tmp_path):
 
 
 @pytest.mark.parametrize("reason", ["override", "owner", "manager", "workspace", "foreign_owner"])
-def test_custom_or_replaced_owner_scope_is_not_retired(tmp_path, reason):
+def test_custom_or_replaced_owner_scope_is_not_retired(tmp_path, reason, isolated_sqlite_cache):
     agent, index = _index_agent(tmp_path / "private")
     home = agent.home_paths.owner_home_dir
     try:

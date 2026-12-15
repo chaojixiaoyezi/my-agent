@@ -22,29 +22,15 @@ from agent_py_agent.agent.io.sqlite_scope import (
     sqlite_connection_scope,
 )
 from agent_py_agent.agent.local_storage.store import LocalStore
-from agent_py_agent.agent.runtime_db.recovery_guard import retire_parked_runtime_connections
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import parked_runtime_connection_reuse
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
 from agent_py_agent.agent.subagents.services.persistence import run_index
 from agent_py_agent.agent.subagents.services.persistence.run_index import SubagentRunIndex
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
-
-
-@pytest.fixture
-def isolated_sqlite_cache(monkeypatch):
-    # 同一 CI 分片的其他用例可占满进程缓存。用独立的真实账本验证正常有余量时的复用合同。
-    registry, capacity = sqlite_pool._Registry(), sqlite_pool._CapacityLedger()
-    with monkeypatch.context() as isolated:
-        isolated.setattr(sqlite_pool, "_REGISTRY", registry)
-        isolated.setattr(sqlite_pool, "_CAPACITY", capacity)
-        try:
-            yield
-        finally:
-            registry.retire_idle(float("inf"))
-            for path in tuple(capacity.cached):
-                retire_parked_runtime_connections(path)
-            assert not registry.entries and not registry.idle_lru and not capacity.by_type
+from agent_py_agent.tests.support.sqlite_cache import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
 
 
 def _observe_opens(repo, monkeypatch):
