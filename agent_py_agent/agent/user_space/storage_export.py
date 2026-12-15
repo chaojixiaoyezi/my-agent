@@ -426,7 +426,7 @@ def _install(owner, ticket, plan, item, token, candidate):
     with _existing_sidecar(path, item) as (fd, verify):
         def recheck():
             owner.check()
-            owner.state_file(ticket.epoch)
+            owner.state_file(ticket)
             verify()
             _require(_lock_id(path, optional=True) == item.lock_id, "SIDECAR_CHANGED")
 
