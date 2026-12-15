@@ -1860,10 +1860,60 @@ def _has_expired_reservations(directory: Path, *, now: float | None = None, min_
     )
 
 
+def _tighten_legacy_capacity_directory(service, directory):
+    """只由有明确 owner 绑定的写服务收紧旧容量目录；status 保持只读。"""
+    manager = getattr(service, "manager", None)
+    home = getattr(manager, "owner_home_dir", None)
+    if (os.name != "posix" or not hasattr(os, "fchmod") or not _supports_dir_fd()
+            or not getattr(os, "O_NOFOLLOW", 0) or not getattr(os, "O_DIRECTORY", 0)
+            or getattr(service, "read_only", True) or not isinstance(directory, Path)
+            or not isinstance(home, str | Path) or not Path(home).is_absolute()
+            or getattr(manager, "owner_scope_root", None) != home
+            or ".." in directory.parts or directory != owner_capacity_directory(Path(home) / "workspace")):
+        return
+    try:
+        before = directory.lstat()
+    except FileNotFoundError:
+        return  # 新目录仍由原写者按 0700 创建。
+    if (not stat.S_ISDIR(before.st_mode) or before.st_uid != os.geteuid()
+            or stat.S_IMODE(before.st_mode) != 0o755):
+        return
+
+    from ....io.readonly_sqlite import _projection_directory
+    from .run_index import _sqlite_family_absent, _sqlite_file_infos, _verify_sqlite_files
+
+    database = directory / OWNER_CAPACITY_DATABASE_NAME
+    # 只借只读门的逐级 no-follow 和身份复核，不让它补目录或修复可写祖先。
+    with _projection_directory(database, read_only=True, require_private_directory=False) as (fd, verify):
+        verify()
+        if not os.path.samestat(os.fstat(fd), before):
+            raise PermissionError("capacity directory identity changed")
+        for ancestor in directory.parents[:4]:  # services、runtime、workspace、owner
+            info = ancestor.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise PermissionError("capacity owner directory is not trusted")
+        if not _sqlite_family_absent(database):
+            files = _verify_sqlite_files(directory, database, before, _sqlite_file_infos(database))
+            if any(stat.S_IMODE(info.st_mode) != 0o600 for info in files.values()):
+                return
+        verify()
+        current = os.fstat(fd)
+        if (current.st_uid != before.st_uid or current.st_mode != before.st_mode
+                or current.st_ctime_ns != before.st_ctime_ns):
+            return
+        os.fchmod(fd, 0o700)
+        verify()
+
+
 def initialize_owner_capacity(service):
     directory = service.run_index.capacity_directory
     if directory is None:
         return
+    try:
+        _tighten_legacy_capacity_directory(service, directory)
+    except (OSError, ValueError) as error:
+        # 迁移失败仍走原容量核算；status 保留私有门，不把失败当成权限证明。
+        logger.warning("CAPACITY_DIRECTORY_PERMISSION_UNCONVERGED error_type=%s", type(error).__name__)
     try:
         projection = _capacity_index(directory)
         with projection.committed() as db:
