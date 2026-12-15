@@ -40,6 +40,10 @@ from ..concurrency.interrupt import (
     register_interrupt_wakeup,
 )
 from ..concurrency.work_item_pool import MODEL_CALL_POOL, WorkItemHandle, register_item_local_reset
+from ..contracts.model_call_ledger import (
+    MODEL_CALL_NOT_SENT_EVENT,
+    MODEL_CALL_SUBMISSION_SKIPPED_EVENT,
+)
 from ..conversation import background_shutdown, input_media
 from ..conversation.context_usage import capture_context_usage_binding
 from ..conversation.model_metrics import publish_model_metrics
@@ -240,17 +244,21 @@ class _ProviderTimeoutRecord:
     exc: ProviderTimeoutError
 
 
-MODEL_CALL_SUBMISSION_SKIPPED_EVENT = "submission_skipped_after_abandon"
-
-
 # LLM: 只在 worker 线程内抛出并进入无人读取的结果队列；不是 provider 错误，不参与超时重试或模型轮重试判定。
 # 类用途: 表示这次物理调用在发出前已被 guard 放弃，工作线程据此不再提交插话也不再发请求。
 class ModelCallAbandonedError(RuntimeError):
     error_code = "MODEL_CALL_ABANDONED_BEFORE_SEND"
+    effect_outcome = "not_started"
 
 
-class _RunnerModelStoppedBeforeSend(InterruptedError):
+class _ModelCancelledBeforeSend(ToolCancelled):
     error_code = ModelCallAbandonedError.error_code
+    effect_outcome = "not_started"
+
+
+class _ModelStoppedBeforeSend(InterruptedError):
+    error_code = ModelCallAbandonedError.error_code
+    effect_outcome = "not_started"
 
 
 # LLM: 每次物理模型调用一份；guard 放弃（墙钟超时、用户停止）时置位，worker 在发出前于同一把锁内复核。
@@ -262,7 +270,8 @@ class _CallLiveness:
     def __init__(self, runner_admission: Callable[[], None] | None = None) -> None:
         self._lock = Lock()
         self._runner_admission = runner_admission
-        self.runner_admission_failed = False
+        self._backend_entered = False
+        self.not_sent = False
         self.abandoned = False
         self._display_waiter = None
         self._stop_fence = None
@@ -274,7 +283,7 @@ class _CallLiveness:
 
     def accepting(self) -> bool:
         fence = self._stop_fence
-        return not self.abandoned and (
+        return not self.abandoned and not self.not_sent and (
             fence is None or (not fence[0].is_set() and (fence[1] is None or time.monotonic() < fence[1]))
         )
 
@@ -307,13 +316,23 @@ class _CallLiveness:
     def run_if_current(self, operation, *, deadline=None, on_wait=None) -> bool:
         # 读取原执行轮的持久事实时不占名额或取消锁；成功后才在锁内确认活性。
         if self._runner_admission is not None:
-            try:
-                _check_runner_model_admission(self._runner_admission, deadline=deadline, on_wait=on_wait)
-            except Exception:
-                # 状态读取失败只证明本次未发送；把具体异常交还原调用方，不伪造停止。
-                self.runner_admission_failed = True
-                raise
+            _check_runner_model_admission(self._runner_admission, deadline=deadline, on_wait=on_wait)
         return self.commit_if_current(operation)
+
+    def mark_backend_entered(self) -> None:
+        # 仅由最终 commit_if_current 在原锁内调用；交接后即使没有 HTTP 观察也不能再声称未发送。
+        self._backend_entered = True
+
+    def reject_before_send(self, ledger, call_id: str, *, stopped: bool) -> bool:
+        # guard 可能先于 worker 结束，甚至 worker 从未启动。赢家只发布内存事实，锁外记指标。
+        with self._lock:
+            if self._backend_entered or self.not_sent:
+                return False
+            if ledger is not None:
+                event = MODEL_CALL_SUBMISSION_SKIPPED_EVENT if stopped else MODEL_CALL_NOT_SENT_EVENT
+                ledger.note_event(call_id, event)
+            self.not_sent = True
+            return True
 
     def commit_if_current(self, operation: Callable[[], None]) -> bool:
         with self._lock:
@@ -914,7 +933,7 @@ def _retry_once_after_timeout_steps(request: ModelGenerateParams, exc: ProviderT
         _record_provider_timeout(_provider_timeout_record(request, retry_state, exc))
         return None  # 无第三次
     except Exception as exc:
-        if retry_state.liveness.runner_admission_failed:
+        if retry_state.liveness.not_sent:
             record_model_call_failed(retry_state.ledger, retry_state.call_id, exc)
             publish_model_metrics(request.agent, request.params, pending=False)
             _trace_model_failure(request, exc)
@@ -990,7 +1009,7 @@ def _capture_runner_model_admission(agent: object) -> Callable[[], None] | None:
 
     def require_current_attempt() -> None:
         if runner_control.runner_attempt_cancelled(manager, run_id, attempt_id):
-            raise _RunnerModelStoppedBeforeSend(f"子代理执行轮已停止，模型请求未发送（run={run_id}, attempt={attempt_id}）。")
+            raise _ModelStoppedBeforeSend(f"子代理执行轮已停止，模型请求未发送（run={run_id}, attempt={attempt_id}）。")
 
     return require_current_attempt
 
@@ -1715,8 +1734,7 @@ class _ParkedModelCall:
 
     def try_failure(self) -> _BackendGenerateResult | None:
         if self.wake.is_set():
-            _abandon_call(self.state)
-            return _BackendGenerateResult(exc=InterruptedError("模型调用收到停止信号"), guard_outcome="stop")
+            return _BackendGenerateResult(exc=_stop_model_call(self.state), guard_outcome="stop")
         if self._deadline_expired():
             _abandon_call(self.state)
             _interrupt_generation_worker(self.worker)
@@ -1930,11 +1948,11 @@ def _wait_for_generation_result(
 # LLM: 先封迟到采纳；外层已有本次精确取消注册时不重复慢close，没有注册才转交；物理退出仍归原shutdown跟踪。
 # 函数用途: 让用户取消经过唯一真实通道后有界等收尾，不等待展示或把逻辑返回当物理退出。
 def _raise_generation_interrupted(state: _ModelGenerationState, worker: WorkItemHandle, *, interrupt_registered: bool = False) -> None:
-    _abandon_call(state)
+    exc = _stop_model_call(state)
     if not interrupt_registered:
         _interrupt_generation_worker(worker)
     worker.join(timeout=_MODEL_CANCEL_DRAIN_SECONDS)
-    raise InterruptedError("模型接口请求已被用户停止")
+    raise exc
 
 
 def _transport_owns_stream_idle_timeout(agent: object) -> bool:
@@ -1945,9 +1963,24 @@ def _transport_owns_stream_idle_timeout(agent: object) -> bool:
     )
 
 
+def _record_not_sent(state, backend, *, stopped: bool) -> bool:
+    if state.liveness.reject_before_send(state.ledger, state.call_id, stopped=stopped):
+        llm_metrics.record_llm_call(type(backend).__name__, 0.0, None, ok=False, not_sent=True)
+    return state.liveness.not_sent
+
+
 # 放弃只封住本次调用的发送资格，工作线程自行收尾尚未完成的持久提交。
 def _abandon_call(state: _ModelGenerationState) -> None:
     state.liveness.abandon()
+    if isinstance(state, _ModelGenerationState):
+        _record_not_sent(state, state.agent.backend, stopped=True)
+
+
+def _stop_model_call(state: _ModelGenerationState) -> InterruptedError:
+    _abandon_call(state)
+    if getattr(state.liveness, "not_sent", False):
+        return _ModelStoppedBeforeSend("原执行轮已被停止，模型请求未发送。")
+    return InterruptedError("模型接口请求已被用户停止")
 
 
 def _interrupt_generation_worker(worker: WorkItemHandle) -> None:
@@ -1992,7 +2025,9 @@ def _generate_backend_response(
 
 @contextmanager
 def _model_generation_admission(state, profile_wait):
-    """登记停止身份和复核原执行权在槽外；只有进入成功才交给实际调用记账。"""
+    """迟到 worker 不再排队；登记停止身份和复核原执行权仍在槽外。"""
+    if not state.liveness.accepting():
+        raise ModelCallAbandonedError(state.call_id)
     admission_options = {"wait_timeout": profile_wait} if profile_wait is not None else {}
     preflight_wait = profile_wait
     fence = state.liveness._stop_fence
@@ -2016,23 +2051,14 @@ def _model_generation_admission(state, profile_wait):
 
     def verify_runner(deadline):
         if not state.liveness.run_if_current(lambda: None, deadline=deadline, on_wait=on_wait):
-            _raise_abandoned_before_send(state)
+            raise ModelCallAbandonedError(state.call_id)
 
-    admitted = False
-    try:
-        with (model_transport_scope(state.agent, getattr(state.params, "attempt_id", ""),
-                                    runner_admission=verify_runner if runner else None, remaining=preflight_wait,
-                                    on_wait=on_wait) as verify,
-              hot_path.global_llm_admission_slot(**admission_options, **({"after_wait": verify} if verify else {})),
-              owner_model_activity_scope(state.agent)):
-            admitted = True
-            yield runner
-    except InterruptedError:
-        # 注册本身或等槽期间就可能收到停止；进入之后仍由原发送边界处理。
-        if runner and not admitted:
-            state.liveness.runner_admission_failed = True
-            state.ledger.note_event(state.call_id, MODEL_CALL_SUBMISSION_SKIPPED_EVENT)
-        raise
+    with (model_transport_scope(state.agent, getattr(state.params, "attempt_id", ""),
+                                runner_admission=verify_runner if runner else None, remaining=preflight_wait,
+                                on_wait=on_wait) as verify,
+          hot_path.global_llm_admission_slot(**admission_options, **({"after_wait": verify} if verify else {})),
+          owner_model_activity_scope(state.agent)):
+        yield
 
 
 # LLM: 原observer/并发槽内核对宿主最终请求，再提交child/guidance；发送前拒绝HTTP为零，网络开始后不跨模型重发；owner占用随实际worker退出释放。
@@ -2071,31 +2097,33 @@ def _invoke_backend_generate(backend, prompt: str, state: _ModelGenerationState)
         components_unavailable_reason=_prompt_components_unavailable_reason(prompt),
     ):
         profile_wait, _ = _workflow_request_limits(backend, state.params)
-        with _model_generation_admission(state, profile_wait) as runner:
-            llm_inflight(1)
-            try:
-                if is_interrupted():
-                    if runner:
-                        state.liveness.runner_admission_failed = True
-                        raise _RunnerModelStoppedBeforeSend("原执行轮已被停止，模型请求未发送。")
-                    raise InterruptedError("原执行轮已被停止，模型请求未发送。")
-                _workflow_request_limits(backend, state.params)
-                _register_call_before_send(backend, prompt, state)
-                response = _do_backend_generate(backend, prompt, state)
-            except ModelCallAbandonedError:
-                # 被放弃的调用根本没有发出请求：不记成一次失败的 LLM 调用，免得 RED 指标失真。
+        admitted = False
+        try:
+            with _model_generation_admission(state, profile_wait):
+                admitted = True
+                llm_inflight(1)
+                try:
+                    if is_interrupted():
+                        raise _ModelStoppedBeforeSend("原执行轮已被停止，模型请求未发送。")
+                    _workflow_request_limits(backend, state.params)
+                    _register_call_before_send(backend, prompt, state)
+                    response = _do_backend_generate(backend, prompt, state)
+                finally:
+                    llm_inflight(-1)
+        except Exception as exc:
+            # 注册、等槽和唤醒复核都可能拒绝。读失败保留原异常及其数据库副作用，不伪造停止。
+            stopped = isinstance(exc, (InterruptedError, ToolCancelled, ModelCallAbandonedError))
+            if not transport_attempted[0] and (not admitted or stopped or state.liveness.not_sent) and _record_not_sent(
+                state, backend, stopped=stopped,
+            ):
+                if isinstance(exc, ToolCancelled):
+                    raise _ModelCancelledBeforeSend("原执行轮已被停止，模型请求未发送。") from exc
+                if isinstance(exc, InterruptedError) and not isinstance(exc, _ModelStoppedBeforeSend):
+                    raise _ModelStoppedBeforeSend("原执行轮已被停止，模型请求未发送。") from exc
                 raise
-            except Exception as exc:
-                # 发送前的本地拒绝（共享退避未放行、预算拒绝等）且本次没有任何物理尝试：记 not_sent，不冒充上游错误。
-                if isinstance(exc, _RunnerModelStoppedBeforeSend):
-                    state.ledger.note_event(state.call_id, MODEL_CALL_SUBMISSION_SKIPPED_EVENT)
-                not_sent = not transport_attempted[0] and (
-                    state.liveness.runner_admission_failed or llm_metrics.is_pre_send_rejection(exc)
-                )
-                llm_metrics.record_llm_call(label, time.monotonic() - start, None, ok=False, not_sent=not_sent)
-                raise
-            finally:
-                llm_inflight(-1)
+            not_sent = not transport_attempted[0] and llm_metrics.is_pre_send_rejection(exc)
+            llm_metrics.record_llm_call(label, time.monotonic() - start, None, ok=False, not_sent=not_sent)
+            raise
     llm_metrics.record_llm_call(label, time.monotonic() - start, response, ok=True)
     # 真实 USD 成本按 model 累计(审计 #19 残余)；自部署端点上没配单价的模型不记保守默认价。
     llm_metrics.record_llm_cost(model, response, api_base=str(getattr(backend, "api_base", "") or ""))
@@ -2167,20 +2195,15 @@ def _previous_request_message_count(state: _ModelGenerationState) -> int | None:
     return None
 
 
-def _raise_abandoned_before_send(state: _ModelGenerationState) -> None:
-    state.ledger.note_event(state.call_id, MODEL_CALL_SUBMISSION_SKIPPED_EVENT)
-    raise ModelCallAbandonedError(state.call_id)
-
-
 def _register_call_before_send(backend, prompt: str, state: _ModelGenerationState) -> None:
     if not state.liveness.commit_if_current(lambda: None):
-        _raise_abandoned_before_send(state)
+        raise ModelCallAbandonedError(state.call_id)
     _mark_call_before_send(backend, prompt, state)
 
 
 def _submit_guidance_before_send(state: _ModelGenerationState, liveness: _CallLiveness) -> None:
     if not liveness.accepting():
-        _raise_abandoned_before_send(state)
+        raise ModelCallAbandonedError(state.call_id)
     submitted = mark_injected_turn_input_submitted(
         state.agent,
         state.params,
@@ -2189,10 +2212,10 @@ def _submit_guidance_before_send(state: _ModelGenerationState, liveness: _CallLi
         commit_if_current=liveness.commit_if_current,
     )
     # 展示也可能写盘。再次复核后直接进入 backend；若展示期间停止，只退回本次调用。
-    if not liveness.commit_if_current(lambda: None):
+    if not liveness.commit_if_current(liveness.mark_backend_entered):
         if submitted:
             _restore_failed_call_turn_input(state)
-        _raise_abandoned_before_send(state)
+        raise ModelCallAbandonedError(state.call_id)
 
 
 # Gateway 在自己的采用事务前验证候选，child 在写 submitted 前验证。两者最后仍以实际 kwargs 核验。
