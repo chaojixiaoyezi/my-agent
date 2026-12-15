@@ -141,7 +141,7 @@ def _lock_id(path, *, optional=False):
     lock = _regular_file_stat(path.with_name(path.name + ".lock"), require_owner=True)
     if lock is None and optional:
         return None
-    _require(lock and stat.S_IMODE(lock.st_mode) == 0o600, "SIDECAR_REQUIRED")
+    _require(lock and not lock.st_mode & 0o022, "SIDECAR_REQUIRED")
     return state._identity(lock)
 
 
@@ -168,7 +168,8 @@ def _encode(root, grant, rows, retained, missing, delta, phase):
         _require(remaining >= 0, "BYTE_LIMIT")
         path = root / name
         _require(not path.name.startswith(".export-"), "TARGET_UNAPPROVED")
-        with _projection_directory(path, read_only=True) as (fd, _):
+        with _projection_directory(path, read_only=True, require_private_directory=False) as (fd, _):
+            state._legacy_source(root, name, parents_only=True)
             if allowed[name]:
                 _require(name in retained, "SQLITE_SOURCE_REQUIRED")
                 _check_db(path)
@@ -384,7 +385,7 @@ def _observe(root, item):
 @contextmanager
 def _existing_sidecar(path, item):
     # 沿用 json_io 的线程锁与文件锁及身份重试；开叶时不允许临时新建旁锁。
-    with _projection_directory(path, read_only=True) as (fd, verify):
+    with _projection_directory(path, read_only=True, require_private_directory=False) as (fd, verify):
         _require(state._identity(os.fstat(fd)) == item.parent, "PARENT_CHANGED")
         if item.lock_id is None:
             _require(_lock_id(path, optional=True) is None, "TARGET_REAPPEARED")
@@ -483,6 +484,7 @@ def _install(owner, ticket, plan, item, token, candidate):
             owner.check()
             owner.state_file(ticket)
             verify()
+            state._legacy_source(root, item.name, parents_only=True)
             _require(_lock_id(path, optional=True) == item.lock_id, "SIDECAR_CHANGED")
 
         temp = _stat(fd, candidate.temp)
@@ -525,7 +527,8 @@ def _verify(root, plan, candidates, *, token, published):
         _require(stamp == candidate.stamp and stamp[-1] == f.sha, "OUTPUT_CHANGED")
         _require(_lock_id(root / f.name, optional=True) == f.lock_id, "SIDECAR_CHANGED")
         info = _regular_file_stat(root / f.name, require_owner=True)
-        _require(info and stat.S_IMODE(info.st_mode) == 0o600, "OUTPUT_MODE")
+        _require(info and (not info.st_mode & 0o022 if candidate.reappeared
+                           else stat.S_IMODE(info.st_mode) == 0o600), "OUTPUT_MODE")
     rows = state._checked_rows(row for snap in snaps.values() for row in snap.rows)
     _require(canonical_digest(rows) == plan.digest, "DIGEST_MISMATCH")
     return snaps

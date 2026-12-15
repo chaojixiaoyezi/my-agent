@@ -29,6 +29,7 @@ from ..common.nofollow_fs import (
     _SnapshotLeafChanged,
     inspect_file_snapshot_beneath,
     list_names_beneath,
+    open_directory_beneath,
     read_bytes_snapshot_beneath,
 )
 from ..io.readonly_sqlite import (
@@ -85,6 +86,27 @@ class OwnerStateError(RuntimeError):
 class _ReadBusy(OwnerStateError):
     def __init__(self):
         super().__init__("OWNER_STATE_READ_BUSY")
+
+
+class AccessDenied(OwnerStateError):
+    """拒绝不是未迁移。业务方须中止本户操作，不能回写旧件。"""
+
+
+@dataclass(frozen=True)
+class Refusal:
+    code: str
+
+    def __bool__(self):
+        raise AccessDenied(self.code)
+
+
+def _denial(error):
+    if isinstance(error, AccessDenied):
+        return error.code
+    if isinstance(error, PermissionError) or (isinstance(error, ProjectionReadUnavailableError)
+            and error.reason in ("projection_permission_repair_required", "projection_path_access_denied")):
+        return "OWNER_STATE_PERMISSION_DENIED"
+    raise error
 
 
 @dataclass(frozen=True)
@@ -200,20 +222,56 @@ def _names(root, domain):
     return names
 
 
+def _legacy_mode(info):
+    # 只兼容旧属主的只读共享位，不能将组/其它用户的写权限带入新库。
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise AccessDenied("OWNER_STATE_PERMISSION_DENIED")
+
+
 def _private_source(info):
-    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
-        raise PermissionError("OWNER_STATE_SOURCE_NOT_PRIVATE")
+    _legacy_mode(info)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise AccessDenied("OWNER_STATE_SOURCE_UNVERIFIED")
+
+
+def _legacy_source(root, name, *, sqlite=False, parents=None, parents_only=False):
+    # 快照原语核身份，不核权限；另核本户内各级，不能只看直接父目录。
+    parts = tuple(name.split("/"))
+    for depth in range(len(parts)):
+        try:
+            fd = open_directory_beneath(root, parts[:depth], require_dir_fd=True,
+                                        expected_identities=parents[:depth + 1] if parents else None)
+        except FileNotFoundError:
+            if parents:
+                raise _ReadBusy() from None
+            return
+        try:
+            _legacy_mode(os.fstat(fd))
+            if depth + 1 == len(parts) and not parents_only:
+                for suffix in (("", "-wal", "-shm", "-journal", ".lock") if sqlite else ("", ".lock")):
+                    try:
+                        info = os.stat(parts[-1] + suffix, dir_fd=fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    _private_source(info)
+        finally:
+            os.close(fd)
 
 
 def _stamp(info, data):
-    _private_source(info)
+    # 导出的临时文件还可处于已登记的双链接阶段；各入口独立核对允许的链接数。
+    _legacy_mode(info)
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, hashlib.sha256(data).hexdigest()
 
 
 def _source_leaf(root, name, budget, *, recheck=False):
     parts = tuple(name.split("/"))
     try:
-        return read_bytes_snapshot_beneath(root, parts, max_bytes=budget, require_dir_fd=True)
+        _legacy_source(root, name)
+        snap = read_bytes_snapshot_beneath(root, parts, max_bytes=budget, require_dir_fd=True)
+        if snap is not None:
+            _legacy_source(root, name, parents=snap.parents)
+        return snap
     except FileNotFoundError as exc:
         # 正常初始缺叶由快照返回 None；打开后失去名字不能算一次确认的缺失。
         raise _ReadBusy() from exc
@@ -251,17 +309,19 @@ def _read_source(root, name, sqlite, budget):
     path = root / name
     with ExitStack() as scope:
         try:
-            _, verify = scope.enter_context(_projection_directory(path, read_only=True))
+            _, verify = scope.enter_context(_projection_directory(path, read_only=True, require_private_directory=False))
         except FileNotFoundError:
             yield None
             return
+        _legacy_source(root, name, sqlite=True)
         before = _regular_file_stat(path, require_owner=True)
         if before is None:
             if any(os.path.lexists(f"{path}{suffix}") for suffix in ("-wal", "-shm", "-journal")):
                 raise OwnerStateError("OWNER_STATE_SOURCE_DB_MISSING")
             yield None
             return
-        with sqlite_connection_scope(False), readonly_sqlite_connection(path, stable_wal_snapshot=True) as db:
+        with sqlite_connection_scope(False), readonly_sqlite_connection(
+                path, stable_wal_snapshot=True, require_private_directory=False) as db:
             db.execute("BEGIN")
             try:
                 size = db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
@@ -269,6 +329,7 @@ def _read_source(root, name, sqlite, budget):
                     raise OwnerStateError("OWNER_STATE_SNAPSHOT_UNAVAILABLE")
                 data = db.serialize()
                 verify()
+                _legacy_source(root, name, sqlite=True)
                 after = _regular_file_stat(path, require_owner=True)
                 if (len(data) != size or after is None or _identity(after) != _identity(before)
                         or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
@@ -314,6 +375,25 @@ def _identity(info):
     return info.st_dev, info.st_ino
 
 
+def _runtime_info(root):
+    path = runtime_db_path(root)
+    info = _regular_file_stat(path, require_owner=True)
+    if info:
+        _legacy_mode(info)
+        for suffix in ("-wal", "-shm", "-journal", ".generation.lock"):
+            try:
+                side = _regular_file_stat(path.with_name(path.name + suffix), require_owner=True,
+                                          transient_unlinked=True)
+            except BlockingIOError as exc:
+                raise _ReadBusy() from exc
+            if side:
+                _legacy_mode(side)
+                # 运行库的代次锁有独立私有契约；拒绝而非让写门顺手 chmod。
+                if suffix == ".generation.lock" and side.st_mode & 0o077:
+                    raise AccessDenied("OWNER_STATE_GENERATION_LOCK_NOT_PRIVATE")
+    return info
+
+
 @dataclass(frozen=True)
 class _Owner:
     path: Path
@@ -324,7 +404,7 @@ class _Owner:
 
     def check(self):
         self.verify()
-        info = _regular_file_stat(runtime_db_path(self.path.parent), require_owner=True)
+        info = _runtime_info(self.path.parent)
         if not info or self.runtime_id != _identity(info):
             raise OwnerStateError("OWNER_STATE_WITNESS_DB_CHANGED")
 
@@ -395,8 +475,8 @@ def _owner(root):
     else:
         raise ValueError("OWNER_STATE_INVALID_ROOT")
     path = root / _FILE
-    with _projection_directory(path, read_only=True) as (fd, verify):
-        info = _regular_file_stat(runtime_db_path(root), require_owner=True)
+    with _projection_directory(path, read_only=True, require_private_directory=False) as (fd, verify):
+        info = _runtime_info(root)
         runtime_id = _identity(info) if info else None
         key = hashlib.sha256(json.dumps((logical, _identity(os.fstat(fd)), runtime_id)).encode()).hexdigest()
         yield _Owner(path, fd, verify, runtime_id, key)
@@ -545,6 +625,8 @@ def _publish(owner, ticket):
 def _configure(db, first):
     db.execute(f"PRAGMA busy_timeout={_OWNER_STATE_BUSY_TIMEOUT_MS}")
     if first and db.execute("PRAGMA page_count").fetchone()[0] == 0:
+        # 小域一次通常只补几行。只在空库、进入 WAL 前选页；既有库不改页、不 VACUUM。
+        db.execute("PRAGMA page_size=1024")
         db.execute("PRAGMA auto_vacuum=INCREMENTAL")
     if db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
         raise OwnerStateError("OWNER_STATE_WAL_UNAVAILABLE")
@@ -829,6 +911,8 @@ def activate(root: Path, domain: Domain | _LocalStoreDomain, *, ready: bool = Fa
     except _ReadBusy:
         # 见证只读、第二次准入和状态库租约均可能撞到同一轮创建。
         return Result("busy")
+    except (AccessDenied, PermissionError, ProjectionReadUnavailableError) as exc:
+        return Result(_denial(exc))
 
 
 def _activate(root, domain, *, workspace=None):
@@ -888,7 +972,7 @@ def read_snapshot(root: Path, domain: Domain) -> tuple[int, tuple[Row, ...], str
         ticket = _read_ticket(owner) if owner.runtime_id else None
         if not ticket or not ticket.published:
             raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
-        with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True) as db:
+        with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True, require_private_directory=False) as db:
             db.execute("BEGIN")
             if db.execute("SELECT epoch FROM owner_header WHERE id=1").fetchone() != (ticket.epoch,):
                 raise OwnerStateError(_MISSING)
@@ -918,6 +1002,9 @@ def write_rows(root: Path, domain: Domain, rows: Iterable[Row], *, expected_rev:
             raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
         if expected_epoch is not None and expected_epoch != ticket.epoch:
             raise OwnerStateError("OWNER_STATE_IDENTITY_CHANGED")
+        # 只有已被读路由确认的热域才需要续暖。直接写冷域不能替代下一次精确读或遮蔽忙态。
+        hint = _MOVED.get(_observe_moved(owner.path.parent)) if os.name == "posix" else None
+        warm = hint and hint[0] == ticket.epoch and (domain.name, domain.layout_version) in hint[1]
         with _state(owner, ticket, write=True) as (db, _):
             current = _status(db, domain, ticket)
             if not current.rev or type(expected_rev) is not int or current.rev != expected_rev:
@@ -929,7 +1016,10 @@ def write_rows(root: Path, domain: Domain, rows: Iterable[Row], *, expected_rev:
             if not changed:
                 return current.rev
             _bump(db, domain, current.rev, current.state)
-            return current.rev + 1
+        # 返回写租约后，末连接的检查点可能已改变 ctime。提示只能由新一轮精确读重建。
+        if warm:
+            _refresh_committed_hint(owner, ticket, domain)
+        return current.rev + 1
 
 
 @dataclass(frozen=True)
@@ -986,11 +1076,11 @@ def _observe_moved(root):
         if not main or not main.st_size or stat.S_IMODE(main.st_mode) != 0o600:
             return None
         directory = root.lstat()
-        if (not stat.S_ISDIR(directory.st_mode) or directory.st_mode & 0o077
+        if (not stat.S_ISDIR(directory.st_mode) or directory.st_mode & 0o022
                 or directory.st_uid != os.geteuid()):
             return None
         runtime = _regular_file_stat(runtime_db_path(root), require_owner=True)
-        if runtime and runtime.st_size and not runtime.st_mode & 0o077:
+        if runtime and runtime.st_size and not runtime.st_mode & 0o022:
             return _moved_key(root, directory, runtime, main)
     except (OSError, ValueError):
         return None
@@ -1008,8 +1098,38 @@ def _remember_moved(key, epoch, item):
         _MOVED.clear()
 
 
-def domain_moved(owner_root: Path, domain: Domain) -> bool:
+def _refresh_committed_hint(owner, ticket, domain):
+    """只为刚提交的域重建正提示，不能沿旧键平移，也不能让提示失败触发重复提交。"""
+    if os.name != "posix":
+        return
+    root = owner.path.parent
+    item = domain.name, domain.layout_version
+    try:
+        owner.check()
+        info = owner.state_file(ticket)
+        key = _observe_moved(root)
+        if not key or key[2:5] != (_identity(os.fstat(owner.parent_fd)), owner.runtime_id, _identity(info)):
+            raise _ReadBusy()
+        hit = _MOVED.get(key)
+        if hit and hit[0] == ticket.epoch and item in hit[1]:
+            return
+        if _moved_epoch(root, domain) != ticket.epoch or _observe_moved(root) != key:
+            raise _ReadBusy()
+        _remember_moved(key, ticket.epoch, item)
+    except Exception as exc:
+        # 数据已提交。保留故障类别，后续读照常从见证开始，绝不回落到旧件。
+        _LOG.warning("OWNER_STATE_HINT_DEFERRED domain=%s reason=%s", domain.name, type(exc).__name__)
+
+
+def domain_moved(owner_root: Path, domain: Domain) -> bool | Refusal:
     """只缓存已确认的正向读路由；写者取得原旁锁后必须用 domain_moved_exact。"""
+    try:
+        return _route(owner_root, domain)
+    except (AccessDenied, PermissionError, ProjectionReadUnavailableError) as exc:
+        return Refusal(_denial(exc))
+
+
+def _route(owner_root, domain):
     root = owner_root if isinstance(owner_root, Path) else Path(owner_root)
     key = _observe_moved(root) if os.name == "posix" and root.is_absolute() and ".." not in root.parts else None
     item = domain.name, domain.layout_version
@@ -1017,6 +1137,8 @@ def domain_moved(owner_root: Path, domain: Domain) -> bool:
     if hit and item in hit[1]:
         return True
     epoch = _moved_epoch(root, domain)
+    if epoch is None and domain.unversioned_delta is not None:
+        _legacy_source(root, domain.sources[0].pattern)
     # 必须等两个读租约都正常返回，再核对同一文件、同户身份及检查点版本。
     if epoch and key is not None and key == _observe_moved(root):
         _remember_moved(key, epoch, item)
@@ -1039,7 +1161,7 @@ def _moved_epoch(owner_root, domain):
             return None
         if not ticket.published:
             raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
-        with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True) as db:
+        with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True, require_private_directory=False) as db:
             row = db.execute("""SELECT h.epoch,m.layout_version,m.epoch,m.state,m.rev
                 FROM owner_header h LEFT JOIN meta m ON m.domain=? WHERE h.id=1""", (domain.name,)).fetchone()
             owner.check()
@@ -1098,7 +1220,7 @@ def _private_leaf(fd, leaf):
     except FileNotFoundError:
         return None
     if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
-            or stat.S_IMODE(info.st_mode) != 0o600):
+            or info.st_mode & 0o022):
         raise OwnerStateError("RETIRE_UNSAFE_LEAF")
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
@@ -1245,11 +1367,12 @@ def _retire_one(owner, domain, ticket, requested, deadline):
     path = requested.root / requested.source
     leaf, lock = path.name, path.name + ".lock"
     aside = f"{leaf}.retiring-{ticket.epoch}"
-    with _projection_directory(path, read_only=True) as (fd, verify):
+    with _projection_directory(path, read_only=True, require_private_directory=False) as (fd, verify):
         def check():
             owner.check()
             owner.state_file(ticket)
             verify()
+            _legacy_source(requested.root, requested.source, parents=requested.parents)
             if _identity(os.fstat(fd)) != requested.parents[-1]:
                 raise OwnerStateError("RETIRE_PARENT_CHANGED")
 
@@ -1366,6 +1489,8 @@ def retire_source(root: Path, domain: Domain, *, proof: RetireProof | None = Non
             return _retire_one(owner, domain, ticket, proof, deadline_s)
     except BlockingIOError:
         return RetireResult("RETIRE_LOCK_BUSY")
+    except PermissionError:
+        return RetireResult("OWNER_STATE_PERMISSION_DENIED")
     except OwnerStateError as exc:
         return RetireResult(exc.code)
     except (OSError, ValueError, sqlite3.Error) as exc:
