@@ -87,14 +87,18 @@ def _reason(row, now):
 
 def inspect_storage(home: Path, *, owner: str | None = None, day: date | None = None) -> dict:
     """读取指定 home 的既有 owner；日期按 UTC 已发表原时刻的覆盖区间匹配。"""
+    from ..agent.user_space.storage_control import count_inspected_route
+
     home = Path(home).absolute()
     parts, unavailable, now = [], [], time.time()
+    routes = {"scope": "inspection", "decisions": 0, "exact": 0, "reasons": {}}
     seen = False
     try:
         for identity in ([owner] if owner else _owners(home)):
             seen = True
             location = resolve_owner_home_location(home, owner_identity_from_owner_id(identity))
             root = location.owner_home_dir
+            count_inspected_route(routes, root)
             paths = [root / "owner_state.sqlite3"]
             if identity == "local/main":
                 # 不加载插件或用户配置；仅探测宿主标准服务目录，不猜测外置网关的位置。
@@ -129,7 +133,7 @@ def inspect_storage(home: Path, *, owner: str | None = None, day: date | None = 
     except (ValueError, OSError, KeyError, TypeError, OverflowError):
         return {"status": "snapshot_unavailable", "parts": []}
     return {"status": "snapshot_unavailable" if unavailable or not seen else "ok",
-            "unavailable": sorted(set(unavailable)), "parts": parts}
+            "unavailable": sorted(set(unavailable)), "parts": parts, "routes": routes}
 
 
 def cmd_storage_inspect(args) -> int:
@@ -142,6 +146,10 @@ def cmd_storage_inspect(args) -> int:
         print(json.dumps(result, ensure_ascii=False))
     else:
         print(status_line(result["activation"]))
+        if routes := result.get("routes"):
+            print(f"本次离线检查 路由判定={routes['decisions']} 至少一域精查={routes['exact']}（非网关缓存）")
+            for code, item in sorted(routes["reasons"].items()):
+                print(f"{code}={item['count']}：{item['message']}")
         if result["status"] != "ok":
             print("snapshot_unavailable：目录库缺失、正在写入或无法安全读取，请稍后检查静置快照。")
         print("用户 流 周期 分片 已提交条数 已提交字节 最早UTC秒 最晚UTC秒 状态 保留原因")

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -314,29 +315,186 @@ def test_no_implicit_stop_or_unsafe_handoff(toy, capsys):
     assert all(markers(toy.home / "owners" / owner)[0] == "3" for owner in toy.before)
 
 
-def test_route_debt_and_unknown_never_silently_choose_legacy(toy, monkeypatch, caplog):
+def _cold_clock(monkeypatch):
+    # 只推进文件新鲜度判断的时钟，实际数据库、侧车、目录身份与版本仍由产品代码核验。
+    from agent_py_agent.agent.common import cache_freshness
+
+    monkeypatch.setattr(cache_freshness, "time", SimpleNamespace(
+        time=lambda: time.time() + cache_freshness.CACHE_TRUST_AGE_SECONDS + 1))
+
+
+def _cold_runtime(root):
+    # 造样时 markers 的只读连接可留下空 WAL。最后一个普通读写连接正常关闭后才是冷样。
+    with closing(sqlite3.connect(root / "runtime.db")) as db:
+        db.execute("SELECT key FROM metadata LIMIT 1").fetchone()
+    assert all(not (root / name).exists() for name in ("runtime.db-wal", "runtime.db-shm"))
+
+
+def test_lazy_startup_and_verified_cold_users(toy, monkeypatch):
+    from agent_py_agent.agent import owner_wake_discovery
+    from agent_py_agent.agent.user_space import storage_control as control
+    from agent_py_agent.cli.gateway_loops import _GatewayOwnerMaintenanceController as Controller
+
+    monkeypatch.setattr(control, "ENABLED", ())
+    for owner in (LOCAL, USER):
+        _cold_runtime(toy.home / "owners" / owner)
+    _cold_clock(monkeypatch)
+    page = Mock(wraps=owner_wake_discovery.discover_owner_home_page)
+    monkeypatch.setattr(owner_wake_discovery, "discover_owner_home_page", page)
+    opens = Mock(wraps=control.runtime_snapshot)
+    monkeypatch.setattr(control, "runtime_snapshot", opens)
+    probe = Mock(wraps=state.domain_moved)
+    monkeypatch.setattr(state, "domain_moved", probe)
+    controller = object.__new__(Controller)
+    controller._base_home = SimpleNamespace(root=toy.home)
+    controller.run(SimpleNamespace(is_set=lambda: False))
+    assert page.call_count == opens.call_count == 0
+    for n, owner in enumerate((LOCAL, USER), 1):
+        path = toy.home / "owners" / owner / "data/maintenance.json"
+        for _ in range(100):
+            assert not core.CoreStateIO.maintenance.route(path).routed()
+        # 看不到状态库并非未迁移的证明；需先在该户运行库核实没有准备或发表见证。
+        assert opens.call_count == n
+    assert probe.call_count == 0
+
+
+@pytest.mark.parametrize("debt", [LOCAL, USER])
+def test_route_debt_and_unknown_never_silently_choose_legacy(toy, monkeypatch, caplog, capsys, debt):
     from agent_py_agent.agent.user_space import storage_control as control
 
-    monkeypatch.setattr(control, "_routes", None)
+    root = toy.home / "owners" / debt
+    other = toy.home / "owners" / (LOCAL if debt == USER else USER)
+    assert state.activate(root, TOY, ready=True).state == "imported"
     monkeypatch.setattr(control, "ENABLED", ())
-    stop = SimpleNamespace(is_set=lambda: False)
-    control.startup_inventory(toy.home, stop)
-    probe = Mock(return_value=True)
-    monkeypatch.setattr(state, "domain_moved", probe)
-    paths = [toy.home / "owners" / owner / "data/maintenance.json" for owner in (LOCAL, USER)]
-    for _ in range(100):
-        for path in paths:
-            assert not core.CoreStateIO.maintenance.route(path).routed()
-    assert probe.call_count == 0
-    monkeypatch.setattr(control, "_inventory_row", lambda root: (core.MAINTENANCE.name,))
-    control.startup_inventory(toy.home, stop)
+    _cold_clock(monkeypatch)
+    read = control._inventory_row
+    visits = []
+
+    def observe(path):
+        visits.append(path)
+        if path == other:
+            raise state.OwnerStateError("OWNER_STATE_IDENTITY_CHANGED")
+        return read(path)
+
+    monkeypatch.setattr(control, "_inventory_row", observe)
+    assert core.route(root / "toy.json", TOY).routed()
     assert "STORAGE_UNREGISTERED_MOVED_DOMAIN" in caplog.text
-    assert all(core.CoreStateIO.maintenance.route(p).routed() for p in paths)
-    monkeypatch.setattr(control, "_inventory_row", Mock(side_effect=OSError))
-    control.startup_inventory(toy.home, stop)
+    assert control.needs_route(other, core.MAINTENANCE)
+    assert "OWNER_STATE_IDENTITY_CHANGED" in caplog.text
+    assert not control.needs_route(root, core.MAINTENANCE)
+    assert control.needs_route(root, TOY) and visits == [root, other]
+    assert "ou_synth" not in caplog.text
+    visits.clear()
+    main(["storage", "inspect", "--home", str(toy.home), "--owner", debt, "--json"])
+    routes = json.loads(capsys.readouterr().out)["routes"]
+    assert visits == [root] and routes["scope"] == "inspection"
+    assert routes["decisions"] == routes["exact"] == 1
+    assert routes["reasons"]["STORAGE_UNREGISTERED_MOVED_DOMAIN"]["count"] == 1
+    main(["storage", "inspect", "--home", str(toy.home), "--json"])
+    both = json.loads(capsys.readouterr().out)["routes"]
+    assert both["decisions"] == both["exact"] == 2
+    assert both["reasons"]["OWNER_STATE_IDENTITY_CHANGED"]["count"] == 1
+    assert "ou_synth" not in str(both)
+    main(["storage", "inspect", "--home", str(toy.home)])
+    assert "OWNER_STATE_IDENTITY_CHANGED=1" in capsys.readouterr().out
+
+
+def test_activation_and_export_drop_only_visited_slots(toy, monkeypatch):
+    from agent_py_agent.agent.user_space import storage_control as control
+
+    roots = [toy.home / "owners" / owner for owner in (LOCAL, USER)]
+    for root in roots:
+        assert not control.needs_route(root, core.MAINTENANCE)
+        assert root in state._ROUTE_SLOTS
+    toy.runner.tick()
+    assert roots[0] not in state._ROUTE_SLOTS and roots[1] in state._ROUTE_SLOTS
+    finish(toy)
+    assert all(root not in state._ROUTE_SLOTS for root in roots)
+    with monkeypatch.context() as patch:
+        patch.setattr(control, "ENABLED", ())
+        for root in roots:
+            assert core.route(root / "toy.json", TOY).routed()
+    assert main(["storage", "export-back", "--all"]) == 0
+    monkeypatch.setattr(control, "ENABLED", ())
+    for root in roots:
+        assert root not in state._ROUTE_SLOTS
+        assert not core.route(root / "toy.json", TOY).routed()
+
+
+@pytest.mark.parametrize("owner", [LOCAL, USER])
+def test_preparing_without_state_overrides_a_cold_decision(toy, monkeypatch, owner):
+    from agent_py_agent.agent.user_space import storage_control as control
+
+    monkeypatch.setattr(control, "ENABLED", ())
+    _cold_clock(monkeypatch)
+    root = toy.home / "owners" / owner
+    _cold_runtime(root)
+    assert not control.needs_route(root, TOY)
+    assert "row" in state._ROUTE_SLOTS[root]
+    with state._owner(root) as target:
+        epoch = target.key + ":" + "0" * 32
+    with closing(sqlite3.connect(root / "runtime.db")) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        db.execute("SELECT key FROM metadata LIMIT 1").fetchone()
+        assert (root / "runtime.db-wal").exists()
+        assert not control.needs_route(root, TOY)
+        assert "row" not in state._ROUTE_SLOTS[root]
+        db.execute("INSERT INTO metadata VALUES(?,?)", (state._PREPARE, epoch))
+        db.commit()
+        assert control.needs_route(root, TOY)
+        with pytest.raises(state.OwnerStateError, match="OWNER_STATE_NOT_CONFIRMED"):
+            core.route(root / "toy.json", TOY).routed()
+    assert control.needs_route(root, TOY)
+    assert not (root / "owner_state.sqlite3").exists()
+
+
+def test_invalidated_read_cannot_repopulate_slot(toy, monkeypatch, caplog):
+    from agent_py_agent.agent.user_space import storage_control as control
+
+    root = toy.home / "owners" / LOCAL
+    _cold_clock(monkeypatch)
+
+    def detached(path):
+        state._ROUTE_SLOTS.pop(path)
+        return False, ()
+
+    monkeypatch.setattr(control, "_inventory_row", detached)
+    assert control.needs_route(root, core.MAINTENANCE)
+    assert root not in state._ROUTE_SLOTS
     assert "STORAGE_ROUTE_INVENTORY_UNVERIFIED" in caplog.text
-    assert all(core.CoreStateIO.maintenance.route(p).routed() for p in paths)
-    assert probe.call_count == 4
+
+
+@pytest.mark.parametrize("owner", [LOCAL, USER])
+def test_legacy_writers_always_recheck_inside_existing_lock(toy, monkeypatch, owner):
+    from agent_py_agent.agent.user_space import storage_control as control
+
+    root = toy.home / "owners" / owner
+    _cold_runtime(root)
+    monkeypatch.setattr(control, "ENABLED", ())
+    _cold_clock(monkeypatch)
+    exact = Mock(wraps=state.domain_moved_exact)
+    monkeypatch.setattr(state, "domain_moved_exact", exact)
+    for access in (core.CoreStateIO.maintenance, core.CoreStateIO.cursor, core.CoreStateIO.decision):
+        path = root / access.domain.sources[0].pattern
+        path.parent.mkdir(parents=True, exist_ok=True)
+        assert not access.route(path).routed()
+        assert "row" in state._ROUTE_SLOTS[root]
+        with access.writer(path) as current:
+            assert current.moved is False
+            exact.assert_called_once_with(root, access.domain)
+        exact.reset_mock()
+
+
+def test_unstable_two_database_snapshot_does_not_exclude_unlisted_domain(toy, monkeypatch):
+    from agent_py_agent.agent.user_space import storage_control as control
+
+    root = toy.home / "owners" / LOCAL
+    assert state.activate(root, TOY, ready=True).state == "imported"
+    monkeypatch.setattr(control, "ENABLED", ())
+    monkeypatch.setattr(control, "_route_stamp", lambda path: None)
+    assert control.needs_route(root, TOY)
+    assert control.needs_route(root, core.MAINTENANCE)
+    assert "row" not in state._ROUTE_SLOTS[root]
 
 
 def test_status_and_inspect_share_activation_without_identity(toy, monkeypatch, capsys):
@@ -475,16 +633,15 @@ def test_readable_legacy_modes_and_uncertain_route(tmp_path, monkeypatch, caplog
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("INSERT INTO metadata VALUES('schema_generation','1')")
-    monkeypatch.setattr(control, "_routes", None)
-    stop = SimpleNamespace(is_set=lambda: False)
     assert not activation._raised(root)
-    control.startup_inventory(home, stop)
     assert not control.needs_route(root, core.MAINTENANCE)
+    (root / "data").mkdir()
+    with core.CoreStateIO.maintenance.writer(root / "data/maintenance.json") as current:
+        assert current.moved is False
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("INSERT INTO metadata VALUES(?,?)", (state._WITNESS, "incomplete"))
-    control.startup_inventory(home, stop)
     assert control.needs_route(root, core.MAINTENANCE)
-    assert "STORAGE_ROUTE_INVENTORY_UNVERIFIED" in caplog.text
+    assert "OWNER_STATE_MISSING_WITH_WITNESS" in caplog.text
     assert root.stat().st_mode & 0o777 == 0o755
     assert path.stat().st_mode & 0o777 == 0o644
 

@@ -601,7 +601,10 @@ def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence:
                 before_restore()
             for spec in owners:
                 fence.check()
-                _process(spec, fence, restore=restore)
+                try:
+                    _process(spec, fence, restore=restore)
+                finally:
+                    state._ROUTE_SLOTS.pop(spec.root, None)
     finally:
         state._MOVED.clear()
     return len(owners)
