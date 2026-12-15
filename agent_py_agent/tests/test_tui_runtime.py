@@ -769,6 +769,7 @@ def test_gateway_provider_retry_progress_is_immediately_visible() -> None:
     runtime.enqueue_prompt("request-retry", "continue", queued=False)
     turn = runtime.begin_turn("request-retry")
 
+    before = time.time()
     assert turn.on_gateway_event(
         {
             "kind": "runtime_progress",
@@ -783,13 +784,14 @@ def test_gateway_provider_retry_progress_is_immediately_visible() -> None:
         }
     )
 
-    retry = next(
-        block
-        for block in runtime.store.snapshot().stable_blocks
-        if block.kind == "system_message"
-    )
-    assert retry.role == "system"
-    assert retry.text == "模型服务暂时不可用，2 秒后自动重连（连接 1/3）"
+    snapshot = runtime.store.snapshot()
+    retry = [block for block in snapshot.active_blocks if block.role == "model_retry"]
+    assert len(retry) == 1
+    assert retry[0].metadata["retry_attempt"] == 1
+    assert retry[0].metadata["retry_total"] == 3
+    assert before + 2.0 <= retry[0].metadata["retry_at"] <= time.time() + 2.0
+    # 自动重连期间只显示这一条动画行，不再逐次堆一行网关原文。
+    assert not any(block.kind == "system_message" for block in snapshot.stable_blocks)
 
 
 def test_gateway_assistant_final_is_not_duplicated_by_response_finalize() -> None:

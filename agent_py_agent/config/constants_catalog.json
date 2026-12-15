@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2076,
+  "count": 2081,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15588,6 +15588,22 @@
       "description": "折叠输出保留预览 12 行"
     },
     {
+      "name": "COMPACT_SHIMMER_CELL_COUNT",
+      "file": "agent_py_agent/cli/chat_parts/tui_block_renderer.py",
+      "value": 2,
+      "unit": "个",
+      "category": "其它",
+      "description": "压缩进度条已完成部分上扫过的高光段宽度（格数）"
+    },
+    {
+      "name": "COMPACT_SHIMMER_PAUSE_FRAMES",
+      "file": "agent_py_agent/cli/chat_parts/tui_block_renderer.py",
+      "value": 6,
+      "unit": "帧",
+      "category": "其它",
+      "description": "高光扫完一遍后停顿的帧数，避免进度条一直闪"
+    },
+    {
       "name": "INPUT_RECEIPT_EXPANDED_ITEM_COUNT",
       "file": "agent_py_agent/cli/chat_parts/tui_block_renderer.py",
       "value": 4,
@@ -15906,6 +15922,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "“启动中”提示展示 2 秒"
+    },
+    {
+      "name": "MODEL_RETRY_COUNTDOWN_MAX_SECONDS",
+      "file": "agent_py_agent/cli/chat_parts/tui_runtime.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "重试",
+      "description": "重连倒计时只显示这个秒数以内的等待；更长的等待不显示倒计时，避免时钟偏差显示离谱的数字"
     },
     {
       "name": "_GOAL_ACTIVITY_ROW_COUNT",

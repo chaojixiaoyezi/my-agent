@@ -91,6 +91,14 @@ INPUT_RECEIPT_EXPANDED_ITEM_COUNT = 4
 TODO_COLLAPSED_MAX_ITEM_COUNT = 4
 TERMINAL_RENDER_PHASES = frozenset({"completed", "failed", "interrupted"})
 SPINNER_GLYPHS = ("✻", "✢", "✶")
+# 上下文压缩行的旋转环动画帧（盲文点阵，任何终端里都是单宽，逐帧顺时针转一圈）
+COMPACT_SPINNER_GLYPHS = ("⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷")
+# 模型重连行的绕圈小点动画帧（盲文点阵，单宽），和普通“思考”星号区分开
+MODEL_RETRY_GLYPHS = ("⠁", "⠂", "⠄", "⡀", "⢀", "⠠", "⠐", "⠈")
+# 压缩进度条已完成部分上扫过的高光段宽度（格数）
+COMPACT_SHIMMER_CELL_COUNT = 2
+# 高光扫完一遍后停顿的帧数，避免进度条一直闪
+COMPACT_SHIMMER_PAUSE_FRAMES = 6
 SPINNER_WORDS = (
     "Working",
     "Wrangling",
@@ -398,11 +406,17 @@ def tui_render_context_key(
     compact_animation = tuple(
         (
             block.block_id,
-            context.spinner_index % len(SPINNER_GLYPHS),
+            context.spinner_index,
+            int(context.now or 0),
             block.updated_seq,
         )
         for block in snapshot.active_blocks
         if block.role == "compact"
+    )
+    model_retry_animation = tuple(
+        (block.block_id, context.spinner_index, int(context.now or 0), block.updated_seq)
+        for block in snapshot.active_blocks
+        if block.role == "model_retry"
     )
     tool_input_animation = tuple(
         (block.block_id, _tool_input_animation_key(block, context))
@@ -460,6 +474,7 @@ def tui_render_context_key(
         compact_animation,
         tool_input_animation,
         todo_animation,
+        model_retry_animation,
     )
 
 
@@ -732,9 +747,10 @@ def render_tui_snapshot(
         for block in snapshot.active_blocks
         if block.role == "todo"
     }
+    fixed_retry = tuple(block for block in snapshot.active_blocks if block.role == "model_retry")
     active_activity_ids = {
         block.block_id for block in fixed_thinking
-    } | fixed_background_ids | fixed_todo_ids
+    } | fixed_background_ids | fixed_todo_ids | {block.block_id for block in fixed_retry}
     visible_activity = _visible_activity_blocks(snapshot, active_activity)
     active = tuple(block for block in snapshot.active_blocks if block.block_id not in active_activity_ids)
     prefix_lines, prefix_offsets, remaining = _stable_render_prefix(snapshot.stable_blocks, active, context, cache)
@@ -745,6 +761,9 @@ def render_tui_snapshot(
         if rendered:
             offsets.append((block.block_id, len(lines) - len(rendered)))
     for block in visible_activity:
+        rendered = cache.render(block, context) if cache is not None else _render_block(block, context)
+        _append_block(lines, rendered)
+    for block in fixed_retry:
         rendered = cache.render(block, context) if cache is not None else _render_block(block, context)
         _append_block(lines, rendered)
     if _foreground_activity_visible(snapshot):
@@ -845,6 +864,8 @@ def _visible_activity_blocks(
         return ()
     if any(block.role == "tool_input" for block in snapshot.active_blocks):
         return ()
+    if any(block.role == "model_retry" for block in snapshot.active_blocks):
+        return tuple(block for block in activity_blocks if block.role == "thinking" and bool(block.text or block.detail))
     has_visible_assistant_stream = any(
         block.role == "assistant"
         and block.phase not in TERMINAL_RENDER_PHASES
@@ -863,7 +884,7 @@ def _foreground_activity_visible(snapshot: TuiViewSnapshot) -> bool:
     for block in snapshot.active_blocks:
         if block.phase in TERMINAL_RENDER_PHASES:
             continue
-        if block.role in {"connection", "thinking", "compact", "tool_input", "background"}:
+        if block.role in {"connection", "thinking", "compact", "tool_input", "background", "model_retry"}:
             return False
         if block.role == "assistant" and (block.text or block.detail):
             return False
@@ -895,6 +916,8 @@ def _render_block(block: TuiBlock, context: TuiRenderContext) -> tuple[Formatted
         return _render_welcome(block, context)
     if block.role == "connection":
         return _render_connection(block, context)
+    if block.role == "model_retry":
+        return _render_model_retry(block, context)
     if block.role == "background":
         return _render_background_activity(block, context)
     if block.role == "user":
@@ -928,6 +951,38 @@ def _render_connection(
         ("class:tui-spinner", glyph + " "),
         ("class:tui-spinner", label + "…"),
     ),)
+
+
+# LLM: 重连行只投影 typed retry 字段（次数、计划重试时刻），倒计时用渲染时钟；不解析网关文案，不代表连接已恢复。
+# 函数用途: 模型调用失败、等待自动重连时，在消息末尾显示一条带绕圈动画和倒计时的琥珀色状态行。
+def _render_model_retry(
+    block: TuiBlock,
+    context: TuiRenderContext,
+) -> tuple[FormattedLine, ...]:
+    tick = max(0, int(context.spinner_index or 0))
+    glyph = MODEL_RETRY_GLYPHS[tick % len(MODEL_RETRY_GLYPHS)]
+    attempt = _safe_render_int(block.metadata.get("retry_attempt"))
+    total = _safe_render_int(block.metadata.get("retry_total"))
+    retry_at = _safe_render_float(block.metadata.get("retry_at"))
+    remaining = retry_at - float(context.now or 0.0) if retry_at > 0 and context.now else 0.0
+    label = "模型服务暂时不可用，正在重连" + ("" if remaining > 0.05 else "…")
+    details = []
+    if attempt > 0 and total > 0:
+        details.append(f"第 {min(attempt, total)}/{total} 次")
+    if remaining > 0.05:
+        details.append(f"{max(1, round(remaining))} 秒后重试")
+    status = _safe_render_int(block.metadata.get("retry_http_status"))
+    if 100 <= status <= 599:
+        details.append(f"HTTP {status}")
+    return wrap_fragments(
+        (
+            ("class:tui-context-warning", glyph + " "),
+            ("class:tui-context-warning", label),
+            ("class:tui-muted", "".join(" · " + item for item in details)),
+        ),
+        width=context.width,
+        continuation_prefix=(("class:tui-muted", "  "),),
+    )
 
 
 # LLM: 原主活动仍来自规范快照；明确 background_watch 展示投影独立排版并净化日志，不反推执行状态。
@@ -1496,7 +1551,9 @@ def _block_cache_key(block: TuiBlock, context: TuiRenderContext) -> tuple[Any, .
     if block.role == "background" and block.phase not in {"completed", "failed", "interrupted"}:
         key += _background_animation_key(block, context)
     if block.role == "compact" and block.phase not in {"completed", "failed", "interrupted"}:
-        key += (context.spinner_index % len(SPINNER_GLYPHS),)
+        key += (context.spinner_index, int(context.now or 0))
+    if block.role == "model_retry":
+        key += (context.spinner_index, int(context.now or 0))
     if block.role == "tool_input" and block.phase not in {
         "completed",
         "failed",
@@ -1941,22 +1998,24 @@ def _render_compact_progress(
         "failed": "失败",
     }.get(stage_key, "处理中")
     bar_width = min(24, max(8, context.width - 48))
+    tick = max(0, int(context.spinner_index or 0))
     indeterminate = block.metadata.get("indeterminate") is True
     if indeterminate:
         pulse_width = min(5, max(3, bar_width // 4))
         travel = max(1, bar_width - pulse_width)
         cycle = travel * 2
-        offset = context.spinner_index % cycle
+        offset = tick % cycle
         start = offset if offset <= travel else cycle - offset
-        meter = (
-            "─" * start
-            + "━" * pulse_width
-            + "─" * (bar_width - start - pulse_width)
+        meter = _merge_styled_cells(
+            ["class:tui-muted"] * start
+            + ["class:tui-spinner-highlight"] * pulse_width
+            + ["class:tui-muted"] * (bar_width - start - pulse_width),
+            ("─", "━", "─"),
         )
         progress_text = "处理中"
     else:
         filled = min(bar_width, max(0, int(round(percent * bar_width / 100))))
-        meter = "━" * filled + "─" * (bar_width - filled)
+        meter = _compact_meter(filled, bar_width, tick)
         progress_text = f"{percent}% · {stage}"
     source_kind = str(block.metadata.get("source_kind") or "")
     source_label = {
@@ -1964,16 +2023,46 @@ def _render_compact_progress(
         COMPACT_SOURCE_ACTIVE_TURN: "正在整理工具上下文 ",
         COMPACT_SOURCE_TURN_LOCAL: "正在整理当前工具历史 ",
     }.get(source_kind, "正在压缩上下文 ")
-    glyph = SPINNER_GLYPHS[context.spinner_index % len(SPINNER_GLYPHS)]
+    started_at = _safe_render_float(block.metadata.get("started_at"))
+    elapsed = int(context.now - started_at) if started_at > 0 and context.now and context.now >= started_at else -1
+    elapsed_text = f" · {elapsed // 60}:{elapsed % 60:02d}" if 0 <= elapsed < 86_400 else ""
+    glyph = COMPACT_SPINNER_GLYPHS[tick % len(COMPACT_SPINNER_GLYPHS)]
     return wrap_fragments(
         (
             ("class:tui-spinner-highlight", glyph + " "),
             ("class:tui-thinking", source_label),
-            ("class:tui-thinking", f"[{meter}] {progress_text}"),
+            *meter,
+            ("class:tui-thinking", f" {progress_text}{elapsed_text}"),
         ),
         width=context.width,
         continuation_prefix=(("class:tui-thinking", "  "),),
     )
+
+
+# LLM: 只按格数和动画帧决定样式，不读进度来源；高光只扫已完成部分，扫完停顿几帧，进度不变时也看得出仍在工作。
+# 函数用途: 生成压缩进度条：已完成段高亮、上面扫过一小段亮光，未完成段灰色。
+def _compact_meter(filled: int, width: int, tick: int) -> tuple[tuple[str, str], ...]:
+    styles = ["class:tui-spinner-highlight"] * filled + ["class:tui-muted"] * (width - filled)
+    shine = COMPACT_SHIMMER_CELL_COUNT
+    if filled > shine:
+        start = tick % (filled + shine + COMPACT_SHIMMER_PAUSE_FRAMES) - shine
+        for cell in range(max(0, start), min(filled, start + shine)):
+            styles[cell] = "class:tui-strong"
+    return _merge_styled_cells(styles, ("━", "━", "─"))
+
+
+# LLM: 相邻同样式的格合并成一个片段，渲染缓存和换行宽度只看合并后的片段。
+# 函数用途: 把逐格样式转成 (样式, 文本) 片段；字符按 (高亮, 亮光, 灰色) 三种样式选取。
+def _merge_styled_cells(styles: list[str], chars: tuple[str, str, str]) -> tuple[tuple[str, str], ...]:
+    char_for = {"class:tui-spinner-highlight": chars[1], "class:tui-strong": chars[1], "class:tui-muted": chars[2]}
+    fragments: list[tuple[str, str]] = []
+    for style in styles:
+        char = char_for.get(style, chars[0])
+        if fragments and fragments[-1][0] == style:
+            fragments[-1] = (style, fragments[-1][1] + char)
+        else:
+            fragments.append((style, char))
+    return tuple(fragments)
 
 
 # LLM: 该行只能读取已脱敏的工具名/累计字符数与 display timestamp；它不

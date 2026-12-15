@@ -519,9 +519,12 @@ def test_tui_runtime_normal_progress_and_unknown_timeout_hides_request_id() -> N
             "retry": {"http_status": 502, "attempt": 2, "total": 4, "wait_seconds": 3.0},
         }
     )
-    blocks = [b for b in runtime.store.snapshot().stable_blocks if b.kind == "system_message"]
-    assert blocks and blocks[-1].role == "system"
-    assert "HTTP 502" in blocks[-1].text
+    # 自动重连显示为一条动画行，HTTP 状态码在这一行里可见。
+    snap = runtime.store.snapshot()
+    rows = [b for b in snap.active_blocks if b.role == "model_retry"]
+    assert len(rows) == 1 and rows[0].metadata["retry_http_status"] == 502
+    frame = render_tui_snapshot(snap, TuiRenderContext(width=100, now=rows[0].metadata["retry_at"] - 3.0))
+    assert "HTTP 502" in "\n".join("".join(fragment[1] for fragment in line) for line in frame.transcript_lines)
 
     runtime.complete_turn(
         "req-norm",
@@ -534,6 +537,7 @@ def test_tui_runtime_normal_progress_and_unknown_timeout_hides_request_id() -> N
     snap = runtime.store.snapshot()
     assert not any("gw-timeout-99" in b.text or "请查询" in b.text for b in snap.stable_blocks)
     assert sum(b.role == "system" and "没能确认" in b.text for b in snap.stable_blocks) == 1
+    assert not any(b.role == "model_retry" for b in snap.active_blocks)
 
 
 def test_tui_worker_empty_exception_and_local_worker_code_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
