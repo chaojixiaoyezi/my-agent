@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import select
 import subprocess
@@ -169,22 +170,168 @@ class _Interrupted(Exception):
     pass
 
 
-@pytest.mark.parametrize("checkpoint", ["_rename_aside", "_retire_step", "_unlink_aside"])
-def test_interrupted_pass_resumes(tmp_path, monkeypatch, checkpoint):
-    # 自身测试调用的确定性异常；不向任何进程发信号。
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize(("observation", "outcome", "reads"), [
+    ("detached", "busy", 1), ("replaced", "busy", 1), ("missing", "busy", 1),
+    ("drift", "busy", 1), ("unverified", "source_unverified", 1), ("cleanup", "source_unverified", 1),
+    ("moving_json", "busy", 2), ("invalid_json", "source_invalid", 2), ("invalid_utf8", "source_invalid", 2),
+])
+def test_source_read_result_does_not_abort_page(tmp_path, monkeypatch, kind, observation, outcome, reads):
+    owners = tmp_path.resolve() / "owners"
+    home = _make(owners / kind)
+    later = _make(owners / "providers/feishu/users/toy_zzz")
+    json_io.write_private_json_file_atomic(later / A, [["beta", 3, "later"]])
+    read = state.read_bytes_snapshot_beneath
+    first = read(home, tuple(A.split("/")), max_bytes=1024, require_dir_fd=True)
+    if observation == "moving_json":
+        # 两次正常发布均已结束；只重放先前观测，不并发改文件。
+        json_io.write_private_json_file_atomic(home / A, [["alpha", 2, "value2"]])
+    calls = 0
+
+    def observe(root, *args, **kwargs):
+        nonlocal calls
+        if root == home:
+            calls += 1
+            if observation in ("detached", "replaced", "cleanup"):
+                error = state._SnapshotLeafChanged("regular_leaf_replaced" if observation == "replaced"
+                                                   else "regular_leaf_detached")
+                error.cleanup_failed = observation == "cleanup"
+                raise error
+            if observation == "missing":
+                raise FileNotFoundError
+            if observation in ("drift", "unverified"):
+                raise state.NoFollowPathError
+            if calls == 1:
+                return first
+        return read(root, *args, **kwargs)
+
+    def decode(name, data):
+        if data == first.content and observation in ("moving_json", "invalid_json"):
+            raise json.JSONDecodeError("toy", "", 0)
+        return MOVED.importer(name, data)
+
+    def verify(name, data):
+        if data == first.content and observation == "invalid_utf8":
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "toy")
+        return MOVED.verifier(name, data)
+
+    domain = replace(MOVED, importer=decode, verifier=verify)
+    with monkeypatch.context() as patch:
+        patch.setattr(state, "read_bytes_snapshot_beneath", observe)
+        if observation == "unverified":
+            patch.setattr(state, "inspect_file_snapshot_beneath", observe)
+        cursor, results = state.advance_slice(owners, domain, cursor=state.Cursor(), limit=4, ready=True)
+    assert cursor.done and results == (state.Result(outcome), state.Result("imported", 1, True, 1))
+    assert calls == reads + int(observation == "unverified")
+    assert not _marks(home) and not (home / STATE).exists()
+    assert _rows(later) == [("beta", 3, b"later")]
+    assert state.activate(home, MOVED, ready=True) == state.Result("imported", 1, True, 1)
+    assert _rows(home)[0][1] == (2 if observation == "moving_json" else 1)
+
+
+def _pause_retire(monkeypatch, proof, checkpoint):
     original = getattr(state, checkpoint)
 
-    def interrupted(*args):
+    def pause(*args):
         original(*args)
         raise _Interrupted
 
+    with monkeypatch.context() as patch:
+        patch.setattr(state, checkpoint, pause)
+        with pytest.raises(_Interrupted):
+            _run(proof)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize("checkpoint", ["_prepare_retire", "_rename_aside", "_retire_step", "_unlink_aside"])
+def test_new_publication_between_retire_calls(tmp_path, monkeypatch, kind, fresh, checkpoint):
+    home = tmp_path.resolve() / "owners" / kind
+    original = _prepare(home)
+    _pause_retire(monkeypatch, original, checkpoint)
+    # 前一调用已退出并归还旁锁；下一次正常发布使用同一把锁。
+    json_io.write_private_json_file_atomic(home / A, [["alpha", 2, "value2"], ["beta", 3, "later"]])
+    latest = _proof(home)
+    assert latest.sidecar == original.sidecar and latest.stamp != original.stamp
+    assert not state.activate(home, MOVED, ready=True).changed
+    assert _rows(home) == [("alpha", 1, b"value1")]
+    outcome = _run(latest if fresh else original)
+    intent = _query(home / STATE, "SELECT proof FROM retire_intents")
+    if checkpoint == "_prepare_retire":
+        assert outcome == state.RetireResult("RETIRE_SOURCE_CHANGED")
+        assert _phase(home) == "retained" and not intent
+    else:
+        assert outcome == state.RetireResult("RETIRE_SOURCE_REAPPEARED", int(checkpoint != "_unlink_aside"))
+        assert _phase(home) == "retired" and intent == [(original.binding(),)]
+    assert _proof(home) == latest
+    assert set((home / "old").iterdir()) == {home / A, home / (A + ".lock")}
+    assert state.activate(home, MOVED, ready=True) == state.Result("imported", 2, True, 1)
+    assert _rows(home) == [("alpha", 2, b"value2"), ("beta", 3, b"later")]
+    assert _run(latest) == state.RetireResult("retired", 2)
+    assert _run(latest) == state.RetireResult("retired")
+    assert _phase(home) == "retired" and not list((home / "old").iterdir())
+    assert state.activate(home, MOVED, ready=True) == state.Result("imported", 2)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("checkpoint", ["_prepare_retire", "_retire_step"])
+def test_superseded_publication_cannot_resume_intent(tmp_path, monkeypatch, kind, checkpoint):
+    home = tmp_path.resolve() / "owners" / kind
+    original = _prepare(home)
+    _pause_retire(monkeypatch, original, checkpoint)
+    json_io.write_private_json_file_atomic(home / A, [["alpha", 2, "value2"]])
+    superseded = _proof(home)
+    json_io.write_private_json_file_atomic(home / A, [["alpha", 3, "value3"]])
+    latest, phase = _proof(home), _phase(home)
+    assert _run(superseded) == state.RetireResult("RETIRE_PROOF_CHANGED")
+    assert _proof(home) == latest and _phase(home) == phase
+    assert _query(home / STATE, "SELECT proof FROM retire_intents") == [(original.binding(),)]
+    assert _run(latest).state in ("RETIRE_SOURCE_CHANGED", "RETIRE_SOURCE_REAPPEARED")
+    assert state.activate(home, MOVED, ready=True).changed
+    assert _rows(home) == [("alpha", 3, b"value3")]
+    assert _run(latest) == state.RetireResult("retired", 2)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("when", [1, 2])
+def test_unproven_aside_observation_preserves_both_artifacts(tmp_path, monkeypatch, kind, when):
+    home = _make(tmp_path.resolve() / "owners" / kind)
+    read = state.read_bytes_snapshot_beneath
+    earlier = read(home, tuple(A.split("/")), max_bytes=1024, require_dir_fd=True)
+    json_io.write_private_json_file_atomic(home / A, [["alpha", 2, "value2"]])
+    assert state.activate(home, MOVED, ready=True).changed
+    proof = _proof(home)
+    _pause_retire(monkeypatch, proof, "_rename_aside")
+    aside = home / f"{A}.retiring-{proof.epoch}"
+    lock = home / (A + ".lock")
+    before = _physical(aside), aside.read_bytes(), _physical(lock)
+    calls = 0
+
+    def observe(root, parts, **kwargs):
+        nonlocal calls
+        assert root == home and parts[-1] == aside.name
+        calls += 1
+        # 只模拟观测与原始凭据不符。磁盘上的暂名从未被修改。
+        return earlier if calls == when else read(root, parts, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state, "read_bytes_snapshot_beneath", observe)
+        assert _run(proof) == state.RetireResult("RETIRE_ASIDE_UNVERIFIED")
+    assert calls == when and (_physical(aside), aside.read_bytes(), _physical(lock)) == before
+    assert _phase(home) == ("retiring" if when == 1 else "verified")
+    assert _query(home / STATE, "SELECT proof FROM retire_intents") == [(proof.binding(),)]
+    assert _rows(home) == [("alpha", 2, b"value2")]
+    # 恢复真实观测后，仍须同一授权，不能据未知内容另发凭据。
+    assert _run(proof) == state.RetireResult("retired", 2)
+    assert not list((home / "old").iterdir())
+
+
+@pytest.mark.parametrize("checkpoint", ["_rename_aside", "_retire_step", "_unlink_aside"])
+def test_interrupted_pass_resumes(tmp_path, monkeypatch, checkpoint):
     for index in range(20):
         home = _home(tmp_path.resolve(), index)
         proof = _prepare(home)
-        with monkeypatch.context() as patch:
-            patch.setattr(state, checkpoint, interrupted)
-            with pytest.raises(_Interrupted):
-                _run(proof)
+        _pause_retire(monkeypatch, proof, checkpoint)
         phase = "retiring" if checkpoint == "_rename_aside" else "verified"
         assert _phase(home) == phase and _rows(home) == [("alpha", 1, b"value1")]
         assert not (home / A).exists() and (home / (A + ".lock")).exists()
