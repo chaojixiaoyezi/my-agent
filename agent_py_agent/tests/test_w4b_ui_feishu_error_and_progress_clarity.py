@@ -221,7 +221,7 @@ def test_feishu_manager_poll_response_parity_and_calm_notices(caplog: pytest.Log
     assert provider_message_reference("req-feishu-1") in text
     assert "未知失败" in text or "任务处理失败" in text
 
-    # 2. Renders HTTP status, user_error, next_action, and request_id
+    # 2. 保留 HTTP、用户提示和匿名请求参考；旧 next_action 里的命令不进入聊天。
     resp_429 = _ok_http_response(
         {
             "id": "req-feishu-429",
@@ -237,8 +237,10 @@ def test_feishu_manager_poll_response_parity_and_calm_notices(caplog: pytest.Log
     assert text_429 is not None
     assert "HTTP 429" in text_429
     assert "触发限流" in text_429
-    assert "建议下一步：请稍后重试或发送 /model 切换模型。" in text_429
-    assert provider_message_reference("req-feishu-429") in text_429
+    assert "/model" not in text_429 and "建议下一步" not in text_429
+    ref = provider_message_reference("req-feishu-429")
+    assert text_429.endswith(f"（错误码 PROVIDER_RATE_LIMITED · 请求参考 {ref}）")
+    assert "req-feishu-429" not in text_429
 
     # 3. Handled non-uncertain operation_verification & max-tokens render calmly without "错误"
     resp_calm = _ok_http_response(

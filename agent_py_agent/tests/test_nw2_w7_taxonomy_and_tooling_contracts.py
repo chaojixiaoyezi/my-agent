@@ -84,7 +84,8 @@ def test_runtime_db_recovery_required_exception_and_taxonomy_contract(tmp_path: 
     assert "<" not in contract.recovery_hint and ">" not in contract.recovery_hint
 
     client_msg = gateway_client_error_message("RUNTIME_DB_RECOVERY_REQUIRED")
-    assert client_msg == contract.recovery_hint
+    assert client_msg != contract.recovery_hint
+    assert client_msg == "服务没能自动恢复，任务已暂停，请不要重复提交。"
     assert all(part not in client_msg for part in ("scripts/", "--source", "--target"))
     assert "稍后重试" not in client_msg
 

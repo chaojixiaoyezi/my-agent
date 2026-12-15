@@ -174,7 +174,7 @@ def acquire(deadline: float, notify=None, *, before_probe=None, accept=None):
         if is_interrupted():
             raise InterruptedError('Gateway模型运输排队被停止；尚未发送，不重放此前工具')
         if time.monotonic() >= deadline:
-            raise ProviderQueueTimeoutError('GATEWAY_LLM_CAPACITY_WAIT_TIMEOUT: Gateway模型运输槽已满；本次尚未发送，请稍后继续，禁止重放已完成工具')
+            raise ProviderQueueTimeoutError('GATEWAY_LLM_CAPACITY_WAIT_TIMEOUT: Gateway模型运输槽已满；本次尚未发送，禁止重放已完成工具')
         if before_probe is not None:
             before_probe()
         if is_interrupted():

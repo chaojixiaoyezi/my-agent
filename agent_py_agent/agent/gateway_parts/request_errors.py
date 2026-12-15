@@ -5,6 +5,7 @@ from __future__ import annotations
 
 """Shared gateway request error response builders."""
 
+import logging
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -19,6 +20,7 @@ from ..backends.rejection_diagnostics import public_rejection_diagnostic
 from ..backends.reply_diagnostics import public_user_reply_diagnostic
 from ..contracts.diagnostics import redact_diagnostic_text
 from ..contracts.error_taxonomy import error_contract
+from ..conversation.turn_resume_notice import TURN_RESUME_LIMIT_NOTICE
 from ..runtime_errors import runtime_error_report
 from ..turn_end import result_turn_end_reason
 from .loop_health import sqlite_cause_fields
@@ -51,7 +53,7 @@ class GatewayStoppedBeforeRuntimeBinding(InterruptedError):
 class GatewayHistoryRepairUnsettledError(ConversationPersistenceError):
     user_message = (
         "本轮已执行的步骤和文件都已保存，但会话历史仍在整理，最终回复没能生成。"
-        "发送下一条消息即可继续：系统会先完成整理再接着处理；不要重做已完成的操作。"
+        "想接着做就回复“继续”，下次处理前会先整理记录，请不要重做已完成的操作。"
     )
 
 
@@ -192,14 +194,211 @@ def gateway_quota_message(error=None) -> str:
 COMPACT_SUPPLY_ENDED = "模型服务一直没恢复，压缩未完成，本轮已停止。已有进度和会话记录保留。"
 
 
-# ACTIVE_TURN_OUTCOME_UNCERTAIN 与 RUN_RECOVERY_REQUIRED 都是执行结果未确认的人工恢复点：文案只指向 /recover，重试不会自行解除。
-# PROVIDER_REQUEST_SHAPE_INVALID 是出站协议合同在发送前查出的结构违规，请求没有发出；文案不说"服务拒绝"，只请用户反馈诊断。
-# PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED 是回合层自动重试到总时长上限的收口码：文案说明本轮已停止、
-#   可稍后重试或换模型，不写"系统会自动重试"（那时已不会再有自动重试）。
-# COMPACT_OSERROR 表示恢复记录的读取/校验失败，不能向用户承诺换更大窗口可以解决。
-# 函数用途: 区分尚未配置、压缩、截断、持久化、媒体转交与请求结构错误，不公开内部细节或建议不安全重放。
-def gateway_client_error_message(error_code: object) -> str:
+ADMIN_BINDING_HINT = (
+    "如果你是这台电脑的 my-agent 管理员：在与机器人的一对一私聊里发送 /admin <管理员密码>，"
+    "验证后本私聊会使用管理员的模型和设置；发完请撤回那条含密码的消息。"
+)
+
+
+# 只展示可由用户在对话中表达的决定。选择由模型理解，不是再试指令或权限依据。
+_SWITCH_MODEL = "想换模型就直接说想用哪个。"
+_RESUME_OR_SWITCH = "想接着做就回复“继续”，" + _SWITCH_MODEL
+
+# 用户提示和模型恢复合同是两个出口。只按宿主错误码选文案，不读取异常、用户输入或模型生成的提示。
+_CLIENT_MESSAGES = {
+    "EXPIRED_TARGET_TURN": "目标回合已被停止，这条补充消息没有送入，也没有开始新回合；如仍需要，请重新发送。",
+    "MODEL_NOT_CONFIGURED": "尚未配置模型，暂时无法回复，请勿在聊天里发送密钥。",
+    "MODEL_PROFILE_UNAVAILABLE": "这个会话原来的模型已不可用；" + _SWITCH_MODEL,
+    "MODEL_CONTEXT_WINDOW_EXCEEDED": "内容太长，模型一次处理不完，请告诉我先处理哪一部分。",
+    "MODEL_RESPONSE_TRUNCATED": "回复太长没能写完，已有工具操作和历史保留；" + _RESUME_OR_SWITCH,
+    "MODEL_TOOL_ARGUMENTS_INVALID": "模型给的参数不完整或格式无效，本次调用未执行，已有工具操作和历史保留；" + _RESUME_OR_SWITCH,
+    "MODEL_STREAM_INCOMPLETE": "模型回复中途断了，已有进度保留；" + _RESUME_OR_SWITCH,
+    "MODEL_EMPTY_RESPONSE": "模型没有给出有效回复，已有进度保留；" + _RESUME_OR_SWITCH,
+    "MODEL_RESPONSE_NOT_DECODABLE": "这次没能读懂模型返回的内容，已有进度保留；" + _RESUME_OR_SWITCH,
+    "MODEL_RESPONSE_FAILED": "模型服务没能完成这次请求，已有进度保留；" + _RESUME_OR_SWITCH,
+    "MODEL_RESPONSE_INCOMPLETE": "模型没能完成回复，已有进度保留；" + _RESUME_OR_SWITCH,
+    "MODEL_SCHEMA_INVALID": "模型给出的结果格式不对，这一步没有执行；" + _RESUME_OR_SWITCH,
+    "MODEL_RESPONSE_CONTENT_FILTERED": "模型服务过滤了本次回复，已有进度保留；可以告诉我想调整哪部分要求。",
+    "PROVIDER_REQUEST_REJECTED": "模型服务拒绝了这次请求，已完成的操作不会撤销；可以告诉我怎么调整任务，" + _SWITCH_MODEL,
+    "PROVIDER_REQUEST_SHAPE_INVALID": "这次模型请求格式有误，没有发出，本轮已停止。",
+    "PROVIDER_CONFIGURATION_INVALID": "这个模型暂时用不了；" + _SWITCH_MODEL,
+    "MODEL_CAPABILITY_MISMATCH": "这个模型不支持当前的思考或工具设置，本次请求未发送；" + _SWITCH_MODEL,
+    "PROVIDER_CONNECTION_FAILED": "没能连上模型服务，已有进度保留；" + _RESUME_OR_SWITCH,
+    "TOOL_PROTOCOL_CAPABILITY_UNAVAILABLE": "这个模型目前不能使用任务所需的工具，任务还没开始；" + _SWITCH_MODEL,
+    "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED": "模型服务仍不可用，已到自动重试的总时长上限，本轮已停止，已有进度保留；" + _RESUME_OR_SWITCH,
+    "PROVIDER_QUEUE_TIMEOUT": "等候模型的时间已用完，本次请求尚未发出，已有进度保留。",
+    "TRANSIENT_ERROR": "自动重试后模型服务仍不可用，已有进度保留；" + _RESUME_OR_SWITCH,
+    "PROVIDER_TIMEOUT": "等待模型回复超时，已有进度保留；" + _RESUME_OR_SWITCH,
+    "PROVIDER_RATE_LIMITED": "模型服务暂时限制了请求，已有进度保留；" + _RESUME_OR_SWITCH,
+    "PROVIDER_UNAVAILABLE": "模型服务暂时不可用，已有进度保留；" + _RESUME_OR_SWITCH,
+    "GATEWAY_WORKSPACE_INVALID": "当前工作目录不可用，任务还没开始，请告诉我想在哪个目录处理。",
+    "ACTIVE_TURN_OUTCOME_UNCERTAIN": "上一次操作可能已生效，已暂停自动执行；请先核对结果，告诉我哪些操作已经完成，不要直接重做。",
+    "RUN_RECOVERY_REQUIRED": "上一次的结果还不确定，任务已暂停；请先核对结果，告诉我哪些操作已经完成，不要直接重做。",
+    "CONVERSATION_PERSISTENCE_UNAVAILABLE": "这次没能读好或保存会话记录，为避免重复操作，任务已暂停。",
+    "INPUT_MEDIA_INVALID": "附件无效、已更改、过大或当前模型不支持这类附件，本次未发送；可重新添加附件，想换用支持它的模型就直接说想用哪个。",
+    "SUBAGENT_INPUT_MEDIA_DISABLED": "未开启向子代理转交图片/视频的功能，本次未创建子代理。",
+    "SUBAGENT_INPUT_MEDIA_INVALID": "图片/视频的转交引用无效或无法读取，本次未创建子代理，请重新添加原附件。",
+    "CONVERSATION_TASK_BINDING_CONFLICT": "这次没能确认正在执行的是哪个任务，为避免重复操作，已暂停处理。",
+    "GATEWAY_HISTORY_RECOVERY_PROOF_UNAVAILABLE": "上次操作的结果还不确定，这次没有再次调用模型，请不要重复提交。",
+    "LOCAL_MODEL_STORE_BUSY": "本地存储一直繁忙，本次模型请求未发送，已停止等待。",
+    "MODEL_PREFLIGHT_TIMEOUT": "没能及时确认任务状态，本次模型请求未发送，已停止等待。",
+    "RUNTIME_DB_RECOVERY_DEFERRED": "服务暂时无法确认任务状态，已暂停处理，请不要重复提交。",
+    "RUNTIME_DB_RECOVERY_REQUIRED": "服务没能自动恢复，任务已暂停，请不要重复提交。",
+    "RUNTIME_CONFLICT": "任务状态已变化，请先确认最新结果，再告诉我是否调整任务。",
+    "AGENTS_WRITE_USER_ONLY": "只有你本人能修改助手规则，可以先说“看一下改动”，预览后再决定是否保存。",
+    "PLUGIN_CONFIRMATION_REQUIRED": "插件尚未启用，可以先问“它会运行什么”，预览后再决定是否允许。",
+    "END_TASK_LIVE_ATTEMPT": "任务还在运行，暂时不能结束；可以先问“进度如何”，等它停下再决定。",
+    "END_TASK_STATE_CHANGED": "任务状态已改变，这次没有结束任务；可以先问“现在是什么状态”，核对后再决定。",
+    "GOAL_STATE_CONFLICT": "目标状态已改变，可以先问“现在进度如何”，核对后再决定是否恢复。",
+    "REVIEW_REQUIRED": "这项变更还需要你确认，可以先说“看看改动”，预览后再决定是否接受。",
+    "GATEWAY_RESTART_NOT_HOSTED": "当前不能自动重启服务，这次没有重启。",
+    "TURN_RESUME_LIMIT_EXCEEDED": TURN_RESUME_LIMIT_NOTICE,
+    "GATEWAY_WORKER_UNHANDLED_ERROR": "这次处理遇到问题，结果还不能确认，请不要重复提交。",
+    "SYSTEM_COMMAND_ROUTING_ERROR": "这次操作没有交给正确的服务，已停止处理。",
+    "INTERNAL_ERROR": "服务遇到问题，任务没有完成，请不要重复提交。",
+}
+_CLIENT_ALIASES = {
+    "PROVIDERTRANSIENTERROR": "TRANSIENT_ERROR",
+    "PROVIDERTIMEOUTERROR": "PROVIDER_TIMEOUT",
+    "PROVIDERCONNECTIONERROR": "PROVIDER_CONNECTION_FAILED",
+}
+
+# 仅保存固定运维原因。不得转抄异常、会话正文、凭据或模型返回内容。
+_ADMIN_REASONS = {
+    "MODEL_NOT_CONFIGURED": "当前会话没有可用模型；核查共享模型授权和默认选择，不自动换用其他模型。",
+    "PROVIDER_REQUEST_SHAPE_INVALID": "出站消息结构校验失败，未发送；检查消息组装。",
+    "CONVERSATION_TASK_BINDING_CONFLICT": "会话任务与执行身份不一致；核查原执行和绑定，禁止重放。",
+    "CONVERSATION_PERSISTENCE_UNAVAILABLE": "会话读写失败；核查存储及原执行回执。",
+    "GATEWAY_HISTORY_RECOVERY_PROOF_UNAVAILABLE": "无法核验旧回合证明；核查原回执，禁止重放。",
+    "RUNTIME_DB_RECOVERY_REQUIRED": "运行库自动恢复失败；保留原库与回执，核实未决操作。",
+    "RUNTIME_DB_RECOVERY_DEFERRED": "运行库恢复暂缓；核查代次和原操作结果。",
+    "LOCAL_MODEL_STORE_BUSY": "本地存储持续繁忙；准入读取已用完原期限，本次模型请求未发送。",
+    "MODEL_PREFLIGHT_TIMEOUT": "执行状态核验超时；已停止准入，本次模型请求未发送。",
+    "SUBAGENT_INPUT_MEDIA_DISABLED": "附件转交未启用；按原策略拒绝，未创建子代理。",
+    "GATEWAY_RESTART_NOT_HOSTED": "服务缺少托管重启入口。",
+    "GATEWAY_WORKER_UNHANDLED_ERROR": "工作线程异常退出；核查对应工作线程的结构化失败记录。",
+    "SYSTEM_COMMAND_ROUTING_ERROR": "控制请求误入执行队列，未交给模型。",
+    "INTERNAL_ERROR": "宿主内部执行失败，核查原请求审计记录。",
+}
+
+
+def _client_code(error_code: object) -> str:
     code = str(error_code or "").strip().upper()
+    return _CLIENT_ALIASES.get(code, code)
+
+
+def gateway_plain_failure(error_code: object) -> bool:
+    """These human notices are complete; command metadata and diagnostics stay separate."""
+    code = _client_code(error_code)
+    return code in _CLIENT_MESSAGES or code.startswith(("MODEL_", "COMPACT_")) or code == "PROVIDER_QUOTA_EXHAUSTED"
+
+
+def _recorded_notice(code: str) -> str:
+    if code == "MODEL_NOT_CONFIGURED":
+        return "尚未配置模型，问题已记录，请勿在聊天里发送密钥。"
+    return _CLIENT_MESSAGES[code].removesuffix("。") + "，问题已记录。"
+
+
+DIAGNOSTIC_ERROR_CODES = frozenset({
+    "UNKNOWN_ERROR",
+    "GATEWAY_WORKER_UNHANDLED_ERROR",
+    "TRANSIENT_ERROR",
+    "PROVIDER_TIMEOUT",
+    "PROVIDER_QUEUE_TIMEOUT",
+    "PROVIDER_CONNECTION_FAILED",
+    "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED",
+    "PROVIDER_RATE_LIMITED",
+    "PROVIDER_UNAVAILABLE",
+    "PROVIDERTRANSIENTERROR",
+    "PROVIDERTIMEOUTERROR",
+    "PROVIDERCONNECTIONERROR",
+    "MODEL_EMPTY_RESPONSE",
+    "MODEL_STREAM_INCOMPLETE",
+    "MODEL_RESPONSE_FAILED",
+    "MODEL_RESPONSE_NOT_DECODABLE",
+    "MODEL_RESPONSE_INCOMPLETE",
+})
+
+
+# LLM: 只消费公开标量；字段独立校验，不泄露raw error、不让控制字符或巨量数字撑坏终端。
+# 函数用途: 为通用失败提示生成有界错误码、请求编号、耗时和尝试次数后缀。
+def gateway_failure_diagnostics(response: Mapping, *, request_ref: str | None = None, primary: str = "") -> str:
+    import math
+
+    parts = []
+    error_code = response.get("error_code")
+    if isinstance(error_code, str) and error_code.isprintable() and error_code.strip() and error_code.strip() not in primary:
+        parts.append(f"错误码 {error_code.strip()[:120]}")
+    # 外部 IM 只给与日志同源的匿名短引用，不回显原始编号、内部 id 或本机诊断。
+    if request_ref is not None:
+        if request_ref and request_ref not in primary:
+            parts.append(f"请求参考 {request_ref}")
+        return "（" + " · ".join(parts) + "）" if parts else ""
+    # 只展示公开的 request_id；记录内部 id 不作为请求编号回显。
+    request_id = response.get("request_id")
+    if isinstance(request_id, str) and request_id.isprintable() and request_id.strip() and request_id.strip() not in primary:
+        parts.append(f"请求 {request_id.strip()[:120]}")
+    duration = response.get("duration_seconds")
+    if type(duration) in (int, float):
+        try:
+            seconds = float(duration)
+        except (ValueError, OverflowError):
+            seconds = -1.0
+        if math.isfinite(seconds) and seconds >= 0:
+            formatted = f"{seconds:.1f}"
+            if len(formatted) <= 32:
+                parts.append(f"用时 {formatted}s")
+    attempts = response.get("attempts")
+    if type(attempts) is int and attempts >= 0 and attempts.bit_length() <= 64:
+        parts.append(f"尝试 {attempts} 次")
+    return "（" + " · ".join(parts) + "）" if parts else ""
+
+
+def gateway_plain_notice(response: Mapping, user_error: str, *, request_ref: str | None = None) -> str | None:
+    """两端共用正文和诊断；从不拼接供模型或控制面使用的 next_action/copy_commands。"""
+    code = _client_code(response.get("error_code"))
+    if not gateway_plain_failure(code):
+        return None
+    primary = user_error if user_error.strip() else gateway_client_error_message(code)
+    # 旧版数据库恢复文案含离线维护命令。未配置模型时也只展示固定文案与原私聊专属提示；
+    # 不拼接异常、第三方文本或任何口令。这里只校验宿主展示模板，不解析用户回复。
+    if code in {"RUNTIME_DB_RECOVERY_REQUIRED", "MODEL_NOT_CONFIGURED"}:
+        base, recorded = _CLIENT_MESSAGES[code], _recorded_notice(code)
+        if primary not in (base, recorded) and not (
+            code == "MODEL_NOT_CONFIGURED" and primary in (base + ADMIN_BINDING_HINT, recorded + ADMIN_BINDING_HINT)
+        ):
+            primary = base
+    status = _valid_http_status(response.get("http_status"))
+    if status is not None and f"HTTP {status}" not in primary:
+        primary = f"HTTP {status}：{primary}"
+    if (request_ref is not None or response.get("request_id") or status is not None
+            or response.get("retryable") is True or (user_error.strip() and code in DIAGNOSTIC_ERROR_CODES)):
+        primary += gateway_failure_diagnostics(response, request_ref=request_ref, primary=primary)
+    return primary
+
+
+def record_gateway_admin_failure(response: dict) -> dict:
+    """Only a captured technical failure can add a receipt; text lookups never report."""
+    code = _client_code(response.get("error_code"))
+    reason = _ADMIN_REASONS.get(code)
+    if reason:
+        response["admin_diagnostic"] = {"code": code, "reason": reason}
+        logger = logging.getLogger(__name__)
+        if logger.isEnabledFor(logging.ERROR) and logger.hasHandlers():
+            try:
+                logger.error("gateway request failure code=%s reason=%s", code, reason)
+            except Exception:
+                return response
+            if response.get("effect_outcome") != "unknown":
+                # 只保留入口已经核准的固定提示，不从原始异常或用户消息中提取后缀。
+                bound_hint = (code == "MODEL_NOT_CONFIGURED"
+                              and response.get("user_error") == _CLIENT_MESSAGES[code] + ADMIN_BINDING_HINT)
+                response["user_error"] = _recorded_notice(code) + (ADMIN_BINDING_HINT if bound_hint else "")
+    return response
+
+
+def gateway_client_error_message(error_code: object) -> str:
+    code = _client_code(error_code)
     if code in {"PROVIDER_QUOTA_EXHAUSTED", "COMPACT_PROVIDER_QUOTA_EXHAUSTED"}:
         return gateway_quota_message()
     if code in {"COMPACT_PROVIDERUSAGELIMITERROR", "COMPACT_PROVIDERTRANSIENTERROR", "COMPACT_PROVIDERTIMEOUTERROR",
@@ -226,164 +425,32 @@ def gateway_client_error_message(error_code: object) -> str:
     if code in {"COMPACT_CANDIDATE_TOO_LARGE", "COMPACT_PREFIX_TOO_LARGE", "COMPACT_BUDGET_EXCEEDED",
                 "COMPACT_MODEL_CONTEXT_WINDOW_EXCEEDED", "COMPACT_NO_PROGRESS"}:
         return ("会话内容仍然太长，压缩未完成，本轮已停止。原始历史和已完成的工作仍保留，之前的操作可能已生效，请不要重复提交；"
-                "之后可以分成较小的任务继续。")
+                "请告诉我先处理哪一小部分。")
     if code.startswith("COMPACT_"):
         return "会话压缩未完成，本轮已停止。原始历史和任务文件仍保留，之前的操作可能已生效。"
-    messages = {
-        "EXPIRED_TARGET_TURN": "目标回合已被停止，这条补充消息没有送入，也没有开始新回合；如仍需要，请重新发送。",
-        "MODEL_NOT_CONFIGURED": (
-            "尚未配置模型。请发送 /model 查看并选择可用模型（如需新增模型可在 /model 的私人表单中填写，或联系管理员开放共享模型；普通聊天里不收发密钥）。"
-            "系统不会自动使用其它模型。"
-        ),
-        "MODEL_RESPONSE_TRUNCATED": (
-            "本次模型输出达到上限，尚未形成完整正文；已有工具操作和历史保留。"
-            "可直接发送“继续”接着生成，或使用 /model 切换支持更大输出的模型。"
-        ),
-        "MODEL_TOOL_ARGUMENTS_INVALID": (
-            "模型返回的工具调用参数不完整或格式无效，本次调用未执行，本轮已停止；已有工具操作和历史保留。"
-            "请发送“继续”重试，或使用 /model 切换模型。"
-        ),
-        "MODEL_STREAM_INCOMPLETE": (
-            "模型响应流在完成前意外中断，本轮已停止；已有工具操作和历史保留。"
-            "请发送“继续”从断点接着处理，或使用 /model 切换服务。"
-        ),
-        "MODEL_EMPTY_RESPONSE": (
-            "模型返回了空响应（未产生有效正文或工具调用），未执行新工具副作用；已有工具操作和历史保留。"
-            "请发送“继续”或稍后重试，若持续出现请用 /model 切换模型。"
-        ),
-        "MODEL_RESPONSE_NOT_DECODABLE": (
-            "模型接口返回了无法解码或非 JSON 的响应体（常见为网关或反代临时错误页，本次调用结果无效）；"
-            "已有工具操作和历史保留。请稍后发送“继续”重试，或使用 /model 切换服务。"
-        ),
-        "MODEL_RESPONSE_FAILED": (
-            "模型服务在响应流中明确返回了失败事件（非临时限流），本轮未完成；"
-            "已有工具操作和历史保留。请根据附带原因调整请求，或用 /model 切换模型。"
-        ),
-        "MODEL_RESPONSE_INCOMPLETE": (
-            "模型本轮响应未完整结束，本轮已停止；已有工具操作和历史保留。"
-            "请发送“继续”接着处理，或使用 /model 切换模型。"
-        ),
-        "MODEL_SCHEMA_INVALID": (
-            "模型未能按要求的结构化格式返回唯一有效结果，本次未提交新动作，此前历史保留。"
-            "请发送“继续”重试，或使用 /model 切换模型。"
-        ),
-        "MODEL_RESPONSE_CONTENT_FILTERED": "模型服务过滤了本次响应，本轮已停止；已有工具操作和历史保留。",
-        "PROVIDER_REQUEST_REJECTED": (
-            "模型服务拒绝了本次请求，本轮已停止。请核对附带 HTTP 状态码与原因码，此前已执行的工作不会因此撤销。"
-        ),
-        "PROVIDER_REQUEST_SHAPE_INVALID": (
-            "发送前检查发现本次请求的消息结构不合规，请求没有发出，本轮已停止；此前已执行的工作不会因此撤销。"
-            "这是请求组装的问题，请把附带细节反馈给开发者。"
-        ),
-        "PROVIDER_CONFIGURATION_INVALID": (
-            "模型服务配置不可用。请检查接口地址、模型名称和密钥是否属于同一服务后重试，或使用 /model 重新配置。"
-        ),
-        "MODEL_CAPABILITY_MISMATCH": (
-            "所选模型不支持本次思考或工具设置，这次模型请求未发送。"
-            "请按诊断调整设置，或用 /model 切换模型；此前已执行的工作仍保留。"
-        ),
-        "PROVIDER_CONNECTION_FAILED": (
-            "无法连接模型服务（已完成的历史工作不受影响）。"
-            "请检查网络/代理、DNS 与接口地址配置，或用 /model 切换可用模型后重试。"
-        ),
-        "TOOL_PROTOCOL_CAPABILITY_UNAVAILABLE": (
-            "模型工具能力检查未通过，当前任务尚未开始。请检查模型是否支持原生工具调用，或用 /model 更换模型。"
-        ),
-        "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED": (
-            "模型接口持续不可用，已到本轮自动重试的总时长上限，本轮已停止（已完成步骤与历史保留）；"
-            "可以稍后发送“继续”重试，或用 /model 改用其它模型。"
-        ),
-        "PROVIDER_QUEUE_TIMEOUT": (
-            "本地并发队列排队等待超时，本次请求尚未发出（无工具或计费副作用）。"
-            "请稍后发送“继续”重试，或使用 /status 查看当前并发任务。"
-        ),
-        "TRANSIENT_ERROR": (
-            "模型接口遇到临时故障（如限流 HTTP 429、网关过载 5xx 或瞬时断连），自动重试后仍未恢复；"
-            "已完成步骤与会话历史已保留。请稍后发送“继续”接着处理，或使用 /model 切换模型。"
-        ),
-        "PROVIDER_TIMEOUT": (
-            "模型接口请求超时，未能完成本次采样（此前已完成工具与会话历史已保留）。"
-            "请稍后发送“继续”接着处理，或使用 /model 切换更稳定的模型服务。"
-        ),
-        "PROVIDERTRANSIENTERROR": (
-            "模型接口遇到临时故障，自动重试后仍未恢复；已完成步骤与历史保留，请稍后发送“继续”或用 /model 切换模型。"
-        ),
-        "PROVIDERTIMEOUTERROR": (
-            "模型接口请求超时，未能完成本次采样（此前已完成步骤与历史保留）；请稍后发送“继续”或用 /model 切换模型。"
-        ),
-        "PROVIDERCONNECTIONERROR": (
-            "无法连接模型服务（已完成历史保留），请检查网络/代理与接口地址配置，或用 /model 切换模型。"
-        ),
-        "GATEWAY_WORKSPACE_INVALID": (
-            "当前工作目录不可用，任务没有开始。请确认目录存在且重新从该目录启动客户端。"
-        ),
-        "ACTIVE_TURN_OUTCOME_UNCERTAIN": (
-            "上一轮有操作已发起，但执行结果尚不能确认。为避免重复写入或重复启动，"
-            "已停止自动恢复；请输入 /recover 查看未确认的操作，核对后选择处置，不要直接重做整个任务。"
-        ),
-        "RUN_RECOVERY_REQUIRED": (
-            "上一轮执行结果尚未确认，本会话已暂停自动执行，重试不会自行解除。"
-            "请输入 /recover 查看未确认的操作，核对后选择处置。"
-        ),
-        "CONVERSATION_PERSISTENCE_UNAVAILABLE": (
-            "当前会话记录无法可靠读取或保存，本轮已停止，避免在缺少上下文时继续执行。"
-            "请查看运行诊断后再恢复。"
-        ),
-        "INPUT_MEDIA_INVALID": (
-            "附件无效、已改变、超过限制，或当前模型不支持这类附件（例如视频），本次没有发给模型。"
-            "请重新添加图片/视频，或用 /model 换用支持该类附件的模型。"
-        ),
-        "SUBAGENT_INPUT_MEDIA_DISABLED": (
-            "当前未开启向子代理转交图片/视频，本次未创建子代理。"
-            "请联系管理员检查附件转交设置后再继续。"
-        ),
-        "SUBAGENT_INPUT_MEDIA_INVALID": (
-            "图片/视频的转交引用无效或无法读取，本次未创建子代理。请重新添加原附件后再试。"
-        ),
-        "CONVERSATION_TASK_BINDING_CONFLICT": (
-            "当前任务的状态与执行绑定不一致，本轮未继续；不是聊天记录丢失。"
-            "请核对运行诊断；确认旧执行已经停止后，可用 /goal resume 显式恢复目标。"
-        ),
-        "MODEL_PROFILE_UNAVAILABLE": "当前会话绑定的模型档案不可用或已被移除，请使用 /model 切换可用模型后重试。",
-        "LOCAL_MODEL_STORE_BUSY": "本地存储持续繁忙，重试后仍无法确认执行状态，本次模型请求未发送。请稍后发送“继续”。",
-        "MODEL_PREFLIGHT_TIMEOUT": "确认执行状态前等待时间已用完，本次模型请求未发送。请稍后发送“继续”。",
-        "RUNTIME_DB_RECOVERY_DEFERRED": "运行时数据库正在执行短暂恢复维护，本轮尚未开始执行；请稍后重试。",
-        "AGENTS_WRITE_USER_ONLY": (
-            "AGENTS规则修改须由用户通过 /agents 显式预览确认；"
-            "请先发送 /agents show 查看当前规则，不借文件、shell或其他身份绕过确认。"
-        ),
-        "PLUGIN_CONFIRMATION_REQUIRED": (
-            "启用前需要你确认插件会运行的程序；这是等待用户确认的预览回执，不是参数错误。"
-            "请发送 /plugins 查看待确认插件及预览确认命令，不要重复提交其它参数。"
-        ),
-        "END_TASK_LIVE_ATTEMPT": (
-            "任务的执行树里还有没结束的执行；请先发送 /endtask 或 /status 查看任务编号，"
-            "等运行结束后再发起预览，不要强行结束正在跑的工作。"
-        ),
-        "END_TASK_STATE_CHANGED": (
-            "核对之后任务状态被别处改变，/endtask 没有覆盖它；"
-            "请发送 /endtask 查看最新状态后再决定。"
-        ),
-    }
-    if code in messages:
-        return messages[code]
+    if code in _CLIENT_MESSAGES:
+        return _CLIENT_MESSAGES[code]
+    if code.startswith("MODEL_"):
+        return "模型没有完成回复，已有进度保留；" + _SWITCH_MODEL
+    # 恢复合同面向模型，含命令、字段及权限细节；普通界面只取结构化处置类别。
     contract = error_contract(code)
     if contract.code == code:
-        return contract.recovery_hint
-    if code.startswith("MODEL_"):
-        return "模型本轮响应未完成，已有工具操作和历史保留。请发送“继续”重试，或使用 /model 切换模型。"
-    return "任务处理失败，请稍后重试；如持续失败，请查看运行诊断。"
-
-
-_IM_RUNTIME_DB_RECOVERY_REQUIRED_MESSAGE = (
-    "服务正在恢复数据存储，本轮请求尚未处理；已通知管理员，请稍后重试。"
-)
+        if contract.recommended_action == "request_approval":
+            return "这一步需要你先确认，暂时没有执行；可以先问“具体要做什么”，再决定是否同意。"
+        if contract.category == "permission" or contract.recommended_action == "request_permission":
+            return "当前没有执行这一步的权限，已停止处理；可以告诉我是否先做其他部分。"
+        if contract.recommended_action == "manual_review":
+            return "这一步的结果需要先核对，可以告诉我哪些操作已经完成，请不要重复提交。"
+        if contract.recommended_action == "request_user_input":
+            return "还缺少必要的信息，你可以在对话中补充。"
+        if contract.category == "storage":
+            return "暂时无法确认记录是否完整，已暂停处理，请不要重复提交。"
+        if contract.category == "model":
+            return "模型没有完成这一步；" + _SWITCH_MODEL
+    return "任务处理失败，已有操作可能已生效；可以告诉我需要核对什么，请不要重复提交。"
 
 
 def gateway_im_error_message(error_code: object) -> str:
-    code = str(error_code or "").strip().upper()
-    if code == "RUNTIME_DB_RECOVERY_REQUIRED":
-        return _IM_RUNTIME_DB_RECOVERY_REQUIRED_MESSAGE
     return gateway_client_error_message(error_code)
 
 
@@ -614,7 +681,6 @@ def gateway_provider_error_projection(exc: BaseException) -> dict:
     }
     if status is not None:
         projection["http_status"] = status
-        projection["user_error"] = f"模型请求 HTTP {status}：{message}"
     if diagnostic:
         projection["rejection_diagnostic"] = diagnostic
         if diagnostic.get("cause_code"):
@@ -843,7 +909,7 @@ def gateway_owner_scope_error_response(
     """远程请求无法建立隔离 owner 时的终态响应；不得留 processing 重试或共享回退。"""
     now = time.time()
     error_code = str(getattr(error, "error_code", "") or "OWNER_SCOPE_UNAVAILABLE")
-    return {
+    return record_gateway_admin_failure({
         **_failed_response_header(
             request_id, str(request.get("kind") or "ask"), request.get("created_at", 0), now, now,
         ),
@@ -852,7 +918,7 @@ def gateway_owner_scope_error_response(
         "user_error": gateway_client_error_message(error_code),
         **_failed_request_fields(request_path, attempts=int(request.get("attempts") or 0)),
         **_copy_command_fields(error_code),
-    }
+    })
 
 
 # LLM: 原请求时间与 id 保持；worker 报告只追加明确错误合同与 SQLite 原因，不修改执行或重试状态。
@@ -882,7 +948,7 @@ def gateway_unhandled_worker_error_response(
     error_code = str(
         getattr(error, "error_code", "") or "GATEWAY_WORKER_UNHANDLED_ERROR"
     )
-    return {
+    return record_gateway_admin_failure({
         **_failed_response_header(
             request_id, str(request.get("kind") or "ask"), request.get("created_at", 0), started_at, now,
             duration_seconds=round(max(0.0, now - started_at), 3),
@@ -900,4 +966,4 @@ def gateway_unhandled_worker_error_response(
             lease_heartbeat_at=request.get("lease_heartbeat_at", 0),
         ),
         **_copy_command_fields(error_code),
-    }
+    })

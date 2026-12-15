@@ -2187,7 +2187,12 @@ def _gateway_turn_thread_id(agent: SimpleAgent, context: dict, on_chunk) -> str:
 # LLM: 保原错误码/凭据清洗/供应商投影与中文提示顺序；此helper只写当前响应字典，不建立终态或改变claim。
 # 函数用途: 为普通执行异常构建原失败投影，与精确未结执行分开。
 def _apply_gateway_request_failure(agent, context, response, error):
-    from .request_errors import gateway_provider_error_projection, provider_rejection_user_notice
+    from .request_errors import (
+        gateway_plain_failure,
+        gateway_provider_error_projection,
+        provider_rejection_user_notice,
+        record_gateway_admin_failure,
+    )
 
     # LLM: 无码异常不能把类名大写当错误码泄漏给客户端；fallback_error_code 按异常类型映射到
     #   error_taxonomy 登记码（provider timeout→PROVIDER_TIMEOUT、transient→TRANSIENT_ERROR、
@@ -2205,18 +2210,13 @@ def _apply_gateway_request_failure(agent, context, response, error):
             **projection,
         }
     )
-    # rejectdiag2：展示提示（user_error）是 TUI/IM/CLI 共用的失败提示字段，补上结构化拒绝摘要
-    # （原因码 + 请求编号 + 已清洗的服务端说明）；投影键集合不变，只在文案后追加。
-    response["user_error"] = provider_rejection_user_notice(
-        response.get("user_error"), projection)
+    # 受管提示不拼接技术详情；HTTP 状态、原因码、诊断引用仍独立保留。
+    if not gateway_plain_failure(error_code):
+        response["user_error"] = provider_rejection_user_notice(response.get("user_error"), projection)
     repair_limits = _resolved_tool_loop_repair_limits(agent)
     if error_code in {"MODEL_EMPTY_RESPONSE", "MODEL_TOOL_ARGUMENTS_INVALID"} and repair_limits:
         # 仅在不覆盖结构化提示的前提下保证三项工具轮修复上限配置保持真实读取语义
         response.setdefault("repair_limits", repair_limits)
-    if isinstance(error, ConversationPersistenceError) and isinstance(
-        error.__cause__, (OSError, sqlite3.Error, DataCorruptionError)
-    ):
-        response["user_error"] = sanitize_credentials(str(error))
     from .request_errors import (
         GatewayHistoryRecoveryProofUnavailable,
         GatewayHistoryRepairUnsettledError,
@@ -2227,7 +2227,6 @@ def _apply_gateway_request_failure(agent, context, response, error):
         response.update(user_error="服务重启后，暂时核对不上原会话或操作记录。已暂停，不会重复操作。"
                         "如果你愿意，我可以帮你核对已有结果。", effect_outcome="unknown")
     if isinstance(error, GatewayHistoryRecoveryProofUnavailable):
-        response["user_error"] = "旧回合执行证明无法核对，本次未再次调用模型。请核实原请求的执行记录后再恢复。"
         response["effect_outcome"] = "unknown"
     if isinstance(error, GatewayHistoryRepairUnsettledError):
         response["user_error"] = error.user_message
@@ -2235,10 +2234,10 @@ def _apply_gateway_request_failure(agent, context, response, error):
 
     if isinstance(error, (GatewayWorkspaceScopeError, request_context.GatewayDelegatedScopeError,
                           request_context.GatewayDelegatedControlDenied)):
-        response["user_error"] = str(error)
+        if not isinstance(error, GatewayWorkspaceScopeError):
+            response["user_error"] = str(error)
         response["effect_outcome"] = getattr(error, "effect_outcome", "not_started")
     if isinstance(error, SystemCommandRoutingError):
-        response["user_error"] = str(error)
         response["effect_outcome"] = "not_started"
     if isinstance(error, request_space.RetiredRequestSpaceError):
         response["user_error"] = str(error)
@@ -2262,6 +2261,8 @@ def _apply_gateway_request_failure(agent, context, response, error):
         from .request_errors import gateway_quota_message
 
         response["user_error"] = gateway_quota_message(error)
+    if not isinstance(error, GatewayHistoryRepairUnsettledError):
+        record_gateway_admin_failure(response)
 
 
 

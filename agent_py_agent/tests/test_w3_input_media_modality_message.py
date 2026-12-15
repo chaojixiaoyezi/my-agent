@@ -12,7 +12,7 @@ from agent_py_agent.agent.gateway_parts.request_errors import gateway_client_err
 
 def test_user_text_names_the_unsupported_modality_case_and_the_model_switch() -> None:
     text = gateway_client_error_message("INPUT_MEDIA_INVALID")
-    assert "当前模型不支持" in text and "/model" in text and "重新添加" in text
+    assert "当前模型不支持" in text and "/model" not in text and "换用" in text and "重新添加" in text
 
 
 def test_recovery_hint_offers_a_model_that_declares_the_modality() -> None:

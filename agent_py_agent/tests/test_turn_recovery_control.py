@@ -4,7 +4,7 @@
 1. 解析只认结构化处置值，无参数是只读查看。
 2. 查看只列结构化操作事实，不改运行库。
 3. 显式处置走唯一出口 recover_attempt_unknown，解除阻塞后下一轮可以挂载。
-4. 被 unknown 拒绝挂载时抛带错误码的异常，客户端文案指向 /recover。
+4. 被 unknown 拒绝挂载时抛带错误码的异常，客户端要求先核对结果，不要求输入命令。
 """
 
 from __future__ import annotations
@@ -133,8 +133,9 @@ def test_mount_is_refused_with_typed_code_until_explicit_recovery(tmp_path):
         repo.create_attempt(rec["agent_run_id"])
     assert isinstance(refused.value, RuntimeConflictError)
     assert refused.value.error_code == "RUN_RECOVERY_REQUIRED"
-    assert "/recover" in gateway_client_error_message("RUN_RECOVERY_REQUIRED")
-    assert "/recover" in gateway_client_error_message("ACTIVE_TURN_OUTCOME_UNCERTAIN")
+    for code in ("RUN_RECOVERY_REQUIRED", "ACTIVE_TURN_OUTCOME_UNCERTAIN"):
+        notice = gateway_client_error_message(code)
+        assert "核对结果" in notice and "不要直接重做" in notice and "/recover" not in notice
 
     result = execute_turn_recovery_control(owner, thread, parse_conversation_control("/recover recorded"))
 

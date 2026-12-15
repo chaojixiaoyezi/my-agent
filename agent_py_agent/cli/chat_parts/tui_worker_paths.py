@@ -14,27 +14,6 @@ from .tui_runtime import TuiTurnSummary
 if TYPE_CHECKING:
     from .gateway_client import GatewayChatObserver
 
-_DIAGNOSTIC_ERROR_CODES = frozenset({
-    "UNKNOWN_ERROR",
-    "GATEWAY_WORKER_UNHANDLED_ERROR",
-    "TRANSIENT_ERROR",
-    "PROVIDER_TIMEOUT",
-    "PROVIDER_QUEUE_TIMEOUT",
-    "PROVIDER_CONNECTION_FAILED",
-    "PROVIDER_TRANSIENT_RETRY_TIME_BUDGET_EXCEEDED",
-    "PROVIDER_RATE_LIMITED",
-    "PROVIDER_UNAVAILABLE",
-    "PROVIDERTRANSIENTERROR",
-    "PROVIDERTIMEOUTERROR",
-    "PROVIDERCONNECTIONERROR",
-    "MODEL_EMPTY_RESPONSE",
-    "MODEL_STREAM_INCOMPLETE",
-    "MODEL_RESPONSE_FAILED",
-    "MODEL_RESPONSE_NOT_DECODABLE",
-    "MODEL_RESPONSE_INCOMPLETE",
-})
-
-
 # 首次失联后仅给原观察器一段前台确认时间；之后由现有的同会话消息页继续显示。
 _CONFIRM_REPLY_SECONDS = 180.0
 _CONFIRM_RETRY_SECONDS = 5.0
@@ -361,7 +340,12 @@ def _gateway_outcome(ctx: Any, response: dict[str, Any]) -> tuple[str, bool, Tui
 def _format_gateway_client_failure(response: dict[str, Any]) -> str:
     """统一格式化 Gateway 失败响应（user_error -> 错误码文案 -> HTTP状态 -> 下一步 -> 有界诊断）。"""
     from ...agent.common.log_redaction import redact_sensitive_value
-    from ...agent.gateway_parts.request_errors import gateway_client_error_message
+    from ...agent.gateway_parts.request_errors import (
+        DIAGNOSTIC_ERROR_CODES,
+        gateway_client_error_message,
+        gateway_failure_diagnostics,
+        gateway_plain_notice,
+    )
 
     error_code = str(response.get("error_code") or "").strip()
     raw_user_error = str(response.get("user_error") or "")
@@ -369,6 +353,9 @@ def _format_gateway_client_failure(response: dict[str, Any]) -> str:
     error = ""
     if raw_user_error.strip() and raw_user_error.strip().lower() != "unknown":
         error = str(redact_sensitive_value(raw_user_error) or "")
+    notice = gateway_plain_notice(response, error)
+    if notice is not None:
+        return notice
     gateway_text = bool(error.strip())
     if not gateway_text:
         error = gateway_client_error_message(error_code or None)
@@ -398,12 +385,12 @@ def _format_gateway_client_failure(response: dict[str, Any]) -> str:
     # 具体错误码文案与网关原文保持原样；只有通用文案、瞬态/内部错误原文、可重试或带 HTTP 状态时才补公开诊断。
     needs_diag = (
         generic_text
-        or (gateway_text and error_code.upper() in _DIAGNOSTIC_ERROR_CODES)
+        or (gateway_text and error_code.upper() in DIAGNOSTIC_ERROR_CODES)
         or response.get("retryable") is True
         or (type(http_status) is int and 100 <= http_status <= 599)
     )
     if needs_diag and not already_has_diag:
-        error += _public_failure_diagnostics(response)
+        error += gateway_failure_diagnostics(response)
     return error
 
 
@@ -446,35 +433,6 @@ def _calm_turn_notices(value: object) -> str:
     if verification_notice:
         notices.append(verification_notice)
     return " ".join(notices)
-
-
-# LLM: 只消费公开标量；字段独立校验，不泄露raw error、不让控制字符或巨量数字撑坏终端。
-# 函数用途: 为通用失败提示生成有界错误码、请求编号、耗时和尝试次数后缀。
-def _public_failure_diagnostics(response: dict[str, Any]) -> str:
-    import math
-
-    parts = []
-    error_code = response.get("error_code")
-    if isinstance(error_code, str) and error_code.isprintable() and error_code.strip():
-        parts.append(f"错误码 {error_code.strip()[:120]}")
-    # 只展示公开的 request_id；记录内部 id 不作为请求编号回显。
-    request_id = response.get("request_id")
-    if isinstance(request_id, str) and request_id.isprintable() and request_id.strip():
-        parts.append(f"请求 {request_id.strip()[:120]}")
-    duration = response.get("duration_seconds")
-    if type(duration) in (int, float):
-        try:
-            seconds = float(duration)
-        except (ValueError, OverflowError):
-            seconds = -1.0
-        if math.isfinite(seconds) and seconds >= 0:
-            formatted = f"{seconds:.1f}"
-            if len(formatted) <= 32:
-                parts.append(f"用时 {formatted}s")
-    attempts = response.get("attempts")
-    if type(attempts) is int and attempts >= 0 and attempts.bit_length() <= 64:
-        parts.append(f"尝试 {attempts} 次")
-    return "（" + " · ".join(parts) + "）" if parts else ""
 
 
 # LLM: Only host-owned turn_end/runtime fields select this display notice. No prose parsing,

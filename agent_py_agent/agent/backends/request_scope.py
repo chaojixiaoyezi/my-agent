@@ -242,7 +242,7 @@ def _waiter_count(state: _EndpointQueue) -> int:
 def _queue_timeout() -> BaseException:
     from .errors import ProviderQueueTimeoutError
 
-    return ProviderQueueTimeoutError("模型接口排队等待超过上限或队列已满，请稍后继续；此前工具不会重放。")
+    return ProviderQueueTimeoutError("模型接口排队等待超过上限或队列已满，本次请求未发送；此前工具不会重放。")
 
 
 # LLM: 锁内同时登记/授予；资源上限在首次建立前检查，拒绝不残留空状态。

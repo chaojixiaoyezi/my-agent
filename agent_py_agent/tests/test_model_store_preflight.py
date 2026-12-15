@@ -177,7 +177,7 @@ def test_exhaustion_explains_local_pressure(store, monkeypatch):
     assert not scope.failure_count and not scope.first_failed_wall and not store.sent
     render = gateway_im_error_message if store.owner.startswith("feishu/") else gateway_client_error_message
     message = render(fallback_error_code(caught.value))
-    assert "本地" in message and "未发送" in message and "继续" in message
+    assert "本地" in message and "未发送" in message and "继续" not in message and not caught.value.retryable
 
 
 def test_runner_reads_and_loads_before_slot(store):
@@ -277,3 +277,70 @@ def test_shorter_request_caps_active_retry_deadline(store, monkeypatch):
     with (provider_backoff.provider_retry_scope(slot_release=False, deadline_wall=110) as scope,
           provider_backoff.provider_attempt_scope(scope), retry.bind_retry_remaining(lambda: 0.51)):
         assert operations.model_read_deadline() == pytest.approx(0.51)
+
+
+@pytest.mark.parametrize("reason", ["sqlite_connection_capacity_database", "sqlite_connection_capacity_process"])
+def test_projected_open_capacity_is_retried_within_original_read(store, monkeypatch, reason):
+    from agent_py_agent.agent.io.readonly_sqlite import projection_read_failure
+
+    def read(kind):
+        store.reads.append(kind)
+        if len(store.reads) == 1:
+            cause = RuntimeDatabaseDeferred(reason, effect_scope="database_connection_admission",
+                                            effect_outcome="not_started")
+            raise projection_read_failure(cause, store.db_path, "not_started") from cause
+
+    monkeypatch.setattr(store, "read", read)
+    assert store.call().text == "ok"
+    assert store.sent == [(store.now, 1)] and store.waits == [0.025]
+    assert store.reads == ["fence", "fence"] and not store.borrowed
+
+
+@pytest.mark.parametrize("failure", [
+    "no_origin", "terminal", "unknown", "not_capacity", "transaction", "corruption",
+    "wrong_scope", "different_reason", "generation", "already_started", "denied",
+])
+def test_projected_capacity_needs_both_layers_of_proof(store, monkeypatch, failure):
+    from agent_py_agent.agent.io.readonly_sqlite import (
+        ProjectionReadUnavailableError,
+        projection_read_failure,
+    )
+
+    cause = RuntimeDatabaseDeferred("sqlite_connection_capacity_database", effect_scope="database_connection_admission",
+                                    effect_outcome="not_started")
+    issue = projection_read_failure(cause, store.db_path, "not_started")
+    issue.__cause__ = cause
+    if failure == "no_origin":
+        issue.__cause__ = None
+    elif failure == "terminal":
+        cause.retryable = False
+    elif failure == "unknown":
+        cause.effect_outcome = "unknown"
+    elif failure == "not_capacity":
+        cause.reason = issue.reason = "recovery_pending"
+    elif failure == "transaction":
+        cause.admission_wait = "skipped_in_transaction"
+    elif failure == "corruption":
+        cause.sqlite_cleanup_error = sqlite3.OperationalError("synthetic")
+        cause.sqlite_cleanup_error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+    elif failure == "wrong_scope":
+        cause.effect_scope = "projection_write"
+    elif failure == "different_reason":
+        cause.reason = "sqlite_connection_capacity_process"
+    elif failure == "generation":
+        issue.reason = "projection_generation_changed"
+    elif failure == "already_started":
+        issue.effect_outcome = "started"
+    else:
+        cause.error_code = "PERMISSION_DENIED"
+
+    def read(kind):
+        assert not store.reads
+        store.reads.append(kind)
+        raise issue
+
+    monkeypatch.setattr(store, "read", read)
+    with pytest.raises(ProjectionReadUnavailableError) as caught:
+        store.call()
+    assert caught.value is issue and store.reads == ["fence"]
+    assert not store.sent and not store.waits and not store.borrowed

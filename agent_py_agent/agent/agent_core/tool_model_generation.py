@@ -304,11 +304,11 @@ class _CallLiveness:
             waiter.close()
 
     # 复核 runner 持久资格；operation 只能发布内存状态。
-    def run_if_current(self, operation, *, deadline=None) -> bool:
+    def run_if_current(self, operation, *, deadline=None, on_wait=None) -> bool:
         # 读取原执行轮的持久事实时不占名额或取消锁；成功后才在锁内确认活性。
         if self._runner_admission is not None:
             try:
-                _check_runner_model_admission(self._runner_admission, deadline=deadline)
+                _check_runner_model_admission(self._runner_admission, deadline=deadline, on_wait=on_wait)
             except Exception:
                 # 状态读取失败只证明本次未发送；把具体异常交还原调用方，不伪造停止。
                 self.runner_admission_failed = True
@@ -995,7 +995,7 @@ def _capture_runner_model_admission(agent: object) -> Callable[[], None] | None:
     return require_current_attempt
 
 
-def _check_runner_model_admission(runner_admission: Callable[[], None] | None, *, deadline=None) -> None:
+def _check_runner_model_admission(runner_admission: Callable[[], None] | None, *, deadline=None, on_wait=None) -> None:
     raise_if_cancelled()
     if is_interrupted():
         raise InterruptedError("model generation interrupted")
@@ -1005,7 +1005,7 @@ def _check_runner_model_admission(runner_admission: Callable[[], None] | None, *
             with sqlite_connection_scope(enabled=False):
                 runner_admission()
 
-        verify_model_read(read_runner, model_read_deadline() if deadline is None else deadline)
+        verify_model_read(read_runner, model_read_deadline() if deadline is None else deadline, on_wait=on_wait)
 
 
 def _trace_model_start(request: ModelGenerateParams) -> None:
@@ -2001,14 +2001,28 @@ def _model_generation_admission(state, profile_wait):
         preflight_wait = min(wall_remaining, profile_wait) if profile_wait is not None else wall_remaining
     runner = state.liveness._runner_admission is not None
 
+    # 首次核验、等槽后的复核及 runner 共用同一个进度出口；不计作供应商失败或模型正文。
+    writer = getattr(getattr(state, "retry_sink", None), "write_runtime_wait", None)
+
+    def on_wait(_code):
+        nonlocal writer
+        if not callable(writer):
+            return
+        emit, writer = writer, None
+        try:
+            emit("还在确认任务状态，正在自动处理，不用重发。")
+        except Exception:
+            pass  # 显示失败不改变执行资格。
+
     def verify_runner(deadline):
-        if not state.liveness.run_if_current(lambda: None, deadline=deadline):
+        if not state.liveness.run_if_current(lambda: None, deadline=deadline, on_wait=on_wait):
             _raise_abandoned_before_send(state)
 
     admitted = False
     try:
         with (model_transport_scope(state.agent, getattr(state.params, "attempt_id", ""),
-                                    runner_admission=verify_runner if runner else None, remaining=preflight_wait) as verify,
+                                    runner_admission=verify_runner if runner else None, remaining=preflight_wait,
+                                    on_wait=on_wait) as verify,
               hot_path.global_llm_admission_slot(**admission_options, **({"after_wait": verify} if verify else {})),
               owner_model_activity_scope(state.agent)):
             admitted = True

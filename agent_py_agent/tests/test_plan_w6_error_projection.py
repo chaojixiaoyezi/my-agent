@@ -189,7 +189,13 @@ def test_gateway_keeps_explicit_contract_fields_even_when_detail_disagrees():
 def test_gateway_runtime_codes_have_registered_actionable_display(code):
     message = request_errors.gateway_client_error_message(code)
     assert message != request_errors.gateway_client_error_message("W6_UNKNOWN_CODE")
-    assert message == error_contract(code).recovery_hint
+    assert error_contract(code).code == code and error_contract(code).recovery_hint
+    assert "任务状态" in message if code == "RUNTIME_CONFLICT" else "模型" in message
+    assert "/model" not in message
+    if code == "RUNTIME_CONFLICT":
+        assert "继续" not in message and "确认最新结果" in message
+    else:
+        assert "回复“继续”" in message and "直接说想用哪个" in message
 
 
 def test_empty_provider_error_code_cannot_erase_request_or_worker_fallback(tmp_path, monkeypatch):

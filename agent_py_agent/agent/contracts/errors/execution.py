@@ -302,7 +302,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         code="PROVIDER_QUEUE_TIMEOUT",
         category="transient",
         action=RecoveryAction.RETRY_AFTER_BACKOFF,
-        hint="本地并发队列排队等待超时，本次请求尚未发出（无工具或计费副作用）。请稍后发送“继续”重试，或使用 /status 查看当前并发任务。",
+        hint="模型发送名额不足或等候超时，本次请求尚未发出。仅由宿主在原预算内重试当前采样，不重放已执行工具。",
         retryable=True,
     ),
     _error_entry(
@@ -878,8 +878,8 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         category="model",
         action=RecoveryAction.REPORT_BLOCKER,
         hint=(
-            "尚未配置模型：普通用户用 /model 选择管理员共享的模型；如果是本机管理员本人在飞书等 IM 私聊里使用，"
-            "先在该私聊发 /admin <管理员密码> 绑定管理员身份，之后按管理员的模型运行。不发送探针、不自动切换其它模型。"
+            "当前会话没有可用模型，本次模型请求未发送；由宿主核查默认选择和共享模型授权，新增连接须走私人表单。"
+            "不在聊天里索取密码或密钥，不发送探针，不自动切换模型或身份。"
         ),
     ),
     _error_entry(
@@ -1187,7 +1187,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         action=RecoveryAction.RETRY_AFTER_BACKOFF,
         hint=(
             "模型接口请求超时，未能完成本次采样（此前已完成工具与会话历史已保留）。"
-            "请稍后发送“继续”接着处理，或使用 /model 切换更稳定的模型服务。"
+            "只按宿主重试预算和原调用凭据处置，核对已执行操作，禁止盲目重放。"
         ),
         retryable=True,
     ),
@@ -1264,7 +1264,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         action=RecoveryAction.RETRY_AFTER_BACKOFF,
         hint=(
             "模型接口遇到临时故障（如限流 HTTP 429、网关过载 5xx 或瞬时断连），自动重试后仍未恢复；"
-            "已完成步骤与会话历史已保留。请稍后发送“继续”接着处理，或使用 /model 切换模型。"
+            "已完成步骤与会话历史已保留。核对原回执，不重放已有工具操作；变更模型必须由用户选择。"
         ),
         retryable=True,
     ),
@@ -1569,14 +1569,14 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         code="MODEL_RESPONSE_INCOMPLETE",
         category="model",
         action=RecoveryAction.CONTINUE,
-        hint="模型本轮响应未完整结束，此前已完成工具操作和历史已保留。请发送“继续”接着处理，或使用 /model 切换模型。",
+        hint="模型本轮响应未完整结束，此前已完成工具操作和历史已保留。先核对已执行的操作，仅处理缺失部分，不重放已有工具调用。",
         retryable=True,
     ),
     _error_entry(
         code="MODEL_RESPONSE_TRUNCATED",
         category="model",
         action=RecoveryAction.CONTINUE,
-        hint="本次模型输出达到上限，尚未形成完整正文；已有工具操作和历史保留。可直接发送“继续”接着生成，或使用 /model 切换支持更大输出的模型。",
+        hint="本次模型输出达到上限，尚未形成完整正文；已有工具操作和历史保留。缩小单次输出，仅补齐缺失部分，不执行截断的工具调用；切换模型须经用户选择。",
         retryable=True,
     ),
     _error_entry(
@@ -2397,11 +2397,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ),
     _error_entry(
         "MODEL_PREFLIGHT_TIMEOUT", "state", RecoveryAction.REPORT_BLOCKER,
-        "执行状态核对超时，本次模型请求未发送。请稍后在原会话发送“继续”。",
+        "模型发送前核验执行状态已到原期限，本次模型请求未发送。保留执行身份和既有回执，不重放工具或重开整轮。",
     ),
     _error_entry(
         "LOCAL_MODEL_STORE_BUSY", "state", RecoveryAction.REPORT_BLOCKER,
-        "本地存储持续繁忙，无法确认执行状态，本次模型请求未发送。请稍后在原会话发送“继续”。",
+        "本地存储繁忙，准入读取退避至原期限仍未核清执行状态，本次模型请求未发送。不重放工具或重开整轮。",
     ),
     _error_entry(
         code='MODEL_METADATA_BUSY',

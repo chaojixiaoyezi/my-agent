@@ -782,11 +782,13 @@ class BufferedChunkStreamWriter(StreamLiveness):
         self._write_event({"kind": "turn_resumed", "cause": str(cause or "").strip(),
                            **({"silent": True} if silent else {})})
 
-    def write_compact_wait(self, text: str) -> None:
+    def write_runtime_wait(self, text: str) -> None:
         """普通窗口也可见的单行进度；不改变详细模式，不冒充模型答复。"""
         self.flush()
         self._write_event({"kind": "runtime_progress", "text": text, "verbose_level": "normal"},
                           still_current=lambda: not getattr(self, "_liveness_closed", False))
+
+    write_compact_wait = write_runtime_wait
 
     def write_runtime_notice(
         self,
