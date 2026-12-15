@@ -25,7 +25,7 @@ import stat
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
@@ -61,7 +61,7 @@ from .io import (
     write_json_file_atomic,
 )
 from .logging import _report_gateway_side_effect_error, log_gateway_payload
-from .loop_health import segment_stage
+from .loop_health import segment_stage, terminal_cursor_steps
 from .owner_retention import gateway_terminal_exists, lookup_sealed_terminal_stamp
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .recovery_pending_index import RecoveryPendingIndex, projection_file_stamp
@@ -1915,6 +1915,7 @@ class _TerminalProjectionCursor:
 def _write_terminal_projection_cursor(
     cursor_path: Path,
     state: _TerminalProjectionCursor, *, blocking: bool = True,
+    step: Callable[[str], None] | None = None,
 ) -> None:
     write_json_file_atomic(
         cursor_path,
@@ -1929,6 +1930,7 @@ def _write_terminal_projection_cursor(
             "updated_at": time.time(),
         },
         blocking=blocking,
+        write_stage=step,
     )
 
 
@@ -2338,7 +2340,7 @@ def _repair_gateway_terminal_projection_page(
     contended = False
     quarantined = cursor.get("quarantined", 0)
     quarantined = quarantined if type(quarantined) is int and quarantined >= 0 else 0
-    with segment_stage("cursor"):
+    with segment_stage("cursor"), terminal_cursor_steps() as step:
         try:
             check_io_deadline(deadline)
             if idle_count is not None:
@@ -2346,18 +2348,27 @@ def _repair_gateway_terminal_projection_page(
             elif not selected and prefetched_work_state is not None:
                 drained, quarantined = prefetched_work_state
             else:
-                drained, quarantined = index.terminal_work_state()
+                step("state")
+                try:
+                    drained, quarantined = index.terminal_work_state()
+                finally:
+                    step("prepare")
             runnable_pending = (discovery_pending or not drained or settlement_pending
                                 or any(not error.get("quarantined") for error in errors))
         except (BlockingIOError, ProjectionReadUnavailableError) as exc:
             if deadline is None or not _retryable_recovery_io(exc):
                 raise
             budget_exhausted = budget_exhausted or time.monotonic() >= deadline
+        caught_up = False
+        if not runnable_pending:
+            step("restat")
+            caught_up = directory_stamp == _terminal_directory_stamp(paths.terminal)
+            step("prepare")
         state = _TerminalProjectionCursor(
             last_name=last_name,
             directory_stamp=directory_stamp,
             full_scan_at=now_epoch if full_due and not discovery_pending else last_full_scan_at,
-            caught_up=not runnable_pending and directory_stamp == _terminal_directory_stamp(paths.terminal),
+            caught_up=caught_up,
             # 投影可运行队列排空不能核销隔离中的原业务欠账。
             settlement_pending=runnable_pending or quarantined > 0,
             quarantined=quarantined,
@@ -2370,8 +2381,9 @@ def _repair_gateway_terminal_projection_page(
                         and bool(last_name) and Path(last_name).stem > after
                         and 0 <= now_epoch - updated_at < 60.0
                         and _terminal_projection_cursor_unchanged({**cursor, "last_name": last_name}, state))
-            contended = not coalesce and _checkpoint_terminal_visit(cursor_path, state, deadline)
+            contended = not coalesce and _checkpoint_terminal_visit(cursor_path, state, deadline, step)
             budget_exhausted = budget_exhausted or contended
+            step("retry")
             with _TERMINAL_RETRY_GATE:
                 if coalesce or contended:
                     _TERMINAL_VISIT_PROGRESS[cursor_path] = (cursor_generation, last_name)
@@ -2382,6 +2394,7 @@ def _repair_gateway_terminal_projection_page(
                     _TERMINAL_VISIT_PROGRESS.pop(cursor_path, None)
         elif visit is not None:
             # 回绕至磁盘位置：不保留上一片的内存位置，也不撤销另一片新发布的进展。
+            step("retry")
             with _TERMINAL_RETRY_GATE:
                 if _TERMINAL_VISIT_PROGRESS.get(cursor_path) is visit:
                     _TERMINAL_VISIT_PROGRESS.pop(cursor_path, None)
@@ -2409,13 +2422,15 @@ def _terminal_page_deferred(page_report, deadline: float | None, *, contended: b
     return 0, []
 
 
-def _checkpoint_terminal_visit(cursor_path: Path, state: _TerminalProjectionCursor, deadline: float | None) -> bool:
+def _checkpoint_terminal_visit(
+    cursor_path: Path, state: _TerminalProjectionCursor, deadline: float | None, step: Callable[[str], None],
+) -> bool:
     if deadline is None:
-        _write_terminal_projection_cursor(cursor_path, state)
+        _write_terminal_projection_cursor(cursor_path, state, step=step)
         return False
     try:
         with gateway_request_deadline_scope(_TERMINAL_RECOVERY_FINAL_IO_SECONDS, cleanup=True):
-            _write_terminal_projection_cursor(cursor_path, state, blocking=False)
+            _write_terminal_projection_cursor(cursor_path, state, blocking=False, step=step)
     except BlockingIOError:
         return True
     return False

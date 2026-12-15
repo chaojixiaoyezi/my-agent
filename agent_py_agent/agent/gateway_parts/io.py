@@ -218,6 +218,7 @@ def _return_inbox_after_receipt(
 def write_json_file_atomic(
     path: Path, payload: dict, *, blocking: bool = True, deadline: float | None = None, sort_keys: bool = True,
     durability: str = "", inbox_paths: GatewayPaths | None = None,
+    write_stage: Callable[[str], None] | None = None,
 ) -> None:
     from .request_ready_index import pending_ready_directory_stamp
 
@@ -227,7 +228,11 @@ def write_json_file_atomic(
     require_schema_generation(payload)
     ready = ExitStack()
     directory_before = pending_ready_directory_stamp(path)
+    if write_stage is not None:
+        write_stage("lock")
     with _private_json_lock(path, blocking=blocking):
+        if write_stage is not None:
+            write_stage("validate")
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
         if gateway_initial_write_path.get() == path and (_version is not None or os.path.lexists(path)):
@@ -259,7 +264,13 @@ def write_json_file_atomic(
                 from .durable_commit import durable_writer_options
 
                 options.update(durable_writer_options(durability))
-            write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
+            if write_stage is not None:
+                write_stage("write")
+            try:
+                write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
+            finally:
+                if write_stage is not None:
+                    write_stage("release")
     # 唤醒是提交后的提示，消费者此时才可取得原请求文件锁。
     ready.close()
     _return_inbox_after_receipt(path, payload, inbox_paths=inbox_paths)
