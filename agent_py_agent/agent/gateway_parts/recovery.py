@@ -80,6 +80,10 @@ if TYPE_CHECKING:
 _TERMINAL_PROJECTION_MARKER_SCHEMA = "gateway_terminal_projection_complete.v1"
 # 只节流可重建投影；启动和每小时完整复核兜住原位改写，规范终态与结算仍逐条核验。
 _TERMINAL_PROJECTION_FULL_RESCAN_SECONDS = 3600.0
+# 终态原件和已知完成时间均超过一周仍无完整凭据时，仅停放当前版本。
+_TERMINAL_UNPROVEN_AGE_SECONDS = 7 * 86400
+# 无实质进展时，终态游标仅记录遍历位置的最短间隔。
+_TERMINAL_VISIT_CHECKPOINT_SECONDS = 60.0
 # 候选仅是可重建的名称快照，不缓存终态正文或授予结算权限；按目录数有界保留。
 _TERMINAL_CANDIDATES_CACHE: dict[
     Path, tuple[tuple[int, int], tuple[Path, ...], tuple[str, ...]]
@@ -1895,10 +1899,8 @@ def _terminal_directory_stamp(directory: Path) -> tuple[int, int] | None:
     return (int(stat.st_mtime_ns), int(stat.st_size))
 
 
-# LLM: 游标是投影扫描唯一的持久进度：last_name 决定轮转起点，directory_stamp 决定稳态是否跳过，
-#   caught_up 决定"目录没变"能不能跳过（未追平必须继续推进），full_scan_at 决定低频全量复核
-#   何时到期；它们必须一起更新，避免"跳过了却没记录"或"没追平却停止"。收成小数据类是为了
-#   另带整轮settlement_pending，失败重试不能被后页成功或稳态节流吞掉；字段一起原子写入。
+# 精确待核票和发现进度在恢复索引。last_name 只决定轮转起点，进程内访问位置可以丢。
+# settlement_pending 只报可运行欠账；quarantined 另计，绝不代表原业务结算成功。
 # 类用途: 承载终态投影扫描的位置、节奏与整轮欠账观察，不替代原结算账。
 @dataclass(frozen=True)
 class _TerminalProjectionCursor:
@@ -2013,6 +2015,14 @@ def _refresh_terminal_discovery(paths: GatewayPaths, index: RecoveryPendingIndex
         check_io_deadline(index.deadline)
         audited = index.refresh("terminal", paths.terminal, force=force)
         now = time.time()
+        for key, version in index.terminal_held_review:
+            check_io_deadline(index.deadline)
+            try:
+                if _terminal_projection_marker_matches(paths, paths.terminal / f"{key}.json"):
+                    # 迟到的完整证明只唤醒原版本。后续仍须在原路径锁内按原规则确认。
+                    index.wake("terminal", key, version)
+            except _TerminalStampUnavailable:
+                continue
         with _TERMINAL_MARKER_AUDIT_LOCK:
             parked = _TERMINAL_PARKED_UNTIL.get(paths.terminal, {})
             due = {key for key, until in parked.items() if until <= now}
@@ -2094,6 +2104,31 @@ def _ack_terminal_projection(paths: GatewayPaths, canonical: Path, index: Recove
         if index.blocking or not _retryable_recovery_io(exc):
             raise
         return False
+
+
+class _OldTerminalProjectionUnproven(RuntimeError):
+    """超过补交窗口的旧投影缺少完整结算证明，不判定原件损坏。"""
+
+
+def _check_old_terminal_evidence(paths, canonical, stamp, payload, now, *, cold_unavailable=False):
+    # 只在原件和已知完成时间都足够旧时停放。重新发布、锁忙或根本不能核对原件版本时仍留原票。
+    cutoff = now - _TERMINAL_UNPROVEN_AGE_SECONDS
+    ended = payload.get("completed_at")
+    if stamp in {"missing", "invalid"} or (type(ended) in (int, float) and ended >= cutoff):
+        return
+    if canonical.lstat().st_mtime >= cutoff:
+        return
+    # 完成三件一致但能力收口刚到期的行仍沿原路径找原 owner，不能仅凭年龄吞掉这一轮。
+    if not cold_unavailable:
+        try:
+            if _terminal_projection_current_marker(paths, canonical) is not None:
+                return
+        except _TerminalStampUnavailable:
+            pass
+    raise _OldTerminalProjectionUnproven(
+        "GATEWAY_OLD_TERMINAL_PROJECTION_UNPROVEN: 超过七天的原终态缺少一致的完成凭据；"
+        "未重建或重投，保留原件，等待同键更新或每小时复查完成标记。"
+    )
 
 
 def _recovery_retry_delay(attempt: int) -> float:
@@ -2192,7 +2227,6 @@ def _repair_gateway_terminal_projection_page(
     with _TERMINAL_RETRY_GATE:
         visit = _TERMINAL_VISIT_PROGRESS.get(cursor_path)
         previous = visit[1] if visit is not None and visit[0] == cursor_generation else persisted_name
-        leaving_retry = bool(previous) and paths.terminal / previous in _TERMINAL_RETRY
     directory_stamp = _terminal_directory_stamp(paths.terminal)
     now_epoch = time.time()
     try:
@@ -2230,7 +2264,8 @@ def _repair_gateway_terminal_projection_page(
     selected = tuple((paths.terminal / f"{key}.json", version) for key, version in pending)
     _cache_terminal_candidates(paths.terminal, directory_stamp, tuple(path for path, _version in selected))
     settlement_pending = False
-    last_name = previous if selected else ""
+    progressed = False
+    last_name = previous if selected or cursor.get("caught_up") is True else ""
     budget_exhausted = False
     for canonical, version in selected:
         if deadline is not None and time.monotonic() >= deadline:
@@ -2245,10 +2280,20 @@ def _repair_gateway_terminal_projection_page(
         try:
             with segment_stage("read"):
                 observed_stamp = projection_file_stamp(canonical)
-                marker_matches = observed_stamp != "missing" and _terminal_projection_settled(paths, canonical)
+                try:
+                    marker_matches = observed_stamp != "missing" and _terminal_projection_settled(paths, canonical)
+                except _TerminalStampUnavailable:
+                    # 冷段失证不能补写热副本。仅对稳定旧版作调度停放，不标坏、不结清。
+                    report = read_json_snapshot(canonical, context="gateway.recovery.terminal_projector.read",
+                                                deadline=deadline)
+                    if not (report.lock_busy or report.transient):
+                        _check_old_terminal_evidence(paths, canonical, observed_stamp, report.payload, now_epoch,
+                                                     cold_unavailable=True)
+                    raise
             if observed_stamp == "missing" or marker_matches:
                 with segment_stage("ack"):
                     if _ack_terminal_projection(paths, canonical, index, version):
+                        progressed |= observed_stamp != "missing"
                         _clear_terminal_retry(canonical, version)
                     else:
                         _defer_terminal_projection(canonical, version)
@@ -2265,7 +2310,11 @@ def _repair_gateway_terminal_projection_page(
                     settlement_pending = True
                     continue
                 if report.load_error.get("error_type") not in {"JSONDecodeError", "ValueError", "UnicodeDecodeError"}:
+                    if not (report.lock_busy or report.transient):
+                        _check_old_terminal_evidence(paths, canonical, observed_stamp, report.payload, now_epoch)
                     errors.append(dict(report.load_error, path=str(canonical)))
+                    _defer_terminal_projection(canonical, version)
+                    settlement_pending = True
                     continue
                 raise _TerminalAuthorityCorruption(
                     f"canonical gateway terminal archive is invalid: {canonical.stem}"
@@ -2274,6 +2323,7 @@ def _repair_gateway_terminal_projection_page(
                 raise _TerminalAuthorityCorruption(
                     f"canonical gateway terminal archive identity is invalid: {canonical.stem}"
                 )
+            _check_old_terminal_evidence(paths, canonical, observed_stamp, report.payload, now_epoch)
             context = _RecoveryContext(time.time(), 1, 1, False, agent, None, wait_for_terminal_turn=deadline is None,
                                        projection_version=version if deadline is not None else None)
             with segment_stage("settle"):
@@ -2288,7 +2338,7 @@ def _repair_gateway_terminal_projection_page(
                     settlement_pending = True
                     continue
         except _TerminalStampUnavailable:
-            # 冷件指纹未核实：本键继续待核，不生成会遮蔽该错误的热副本，也不隔离规范终态。
+            # 仍在补交窗口的冷件指纹未核实：继续待核，不生成会遮蔽该错误的热副本。
             _defer_terminal_projection(canonical, version)
             settlement_pending = True
             continue
@@ -2313,7 +2363,13 @@ def _repair_gateway_terminal_projection_page(
                     effect_outcome="not_started",
                     next_action="核对原终态文件、同代请求与能力证明。纠正原文件后由维护复查，勿再次执行原请求。",
                 )
-            if isinstance(exc, (_TerminalAuthorityCorruption, StandaloneSourceUnproven)):
+            if isinstance(exc, _OldTerminalProjectionUnproven):
+                failure.update(
+                    error_code="GATEWAY_OLD_TERMINAL_PROJECTION_UNPROVEN",
+                    phase="terminal_projection_validation", reason=str(exc), effect_outcome="not_started",
+                    next_action="原终态同键更新后自动重新核验；迟到的完成凭据按小时复核，无需重发原请求。",
+                )
+            if isinstance(exc, (_TerminalAuthorityCorruption, StandaloneSourceUnproven, _OldTerminalProjectionUnproven)):
                 try:
                     check_io_deadline(deadline)
                     with locked_json_path(canonical, blocking=False):
@@ -2323,14 +2379,23 @@ def _repair_gateway_terminal_projection_page(
                             )
                 except BlockingIOError:
                     failure["quarantined"] = False
-                if failure.get("quarantined"):
-                    _report_gateway_side_effect_error("quarantine_gateway_terminal_authority", canonical.stem, exc)
+            if failure.get("quarantined"):
+                operation = ("hold_old_terminal_projection" if isinstance(exc, _OldTerminalProjectionUnproven)
+                             else "quarantine_gateway_terminal_authority")
+                _report_gateway_side_effect_error(operation, canonical.stem, exc)
+                _clear_terminal_retry(canonical, version)
+                progressed = True
+            else:
+                # 暂缺的目标、争用和版本交接仍留在原队列，不因一次失败隔离新请求。
+                _defer_terminal_projection(canonical, version)
+                settlement_pending = True
             errors.append(failure)
             continue
         projected += 1
         with segment_stage("ack"):
             acknowledged = _ack_terminal_projection(paths, canonical, index, version)
         if acknowledged:
+            progressed = True
             _clear_terminal_retry(canonical, version)
         else:
             _defer_terminal_projection(canonical, version)
@@ -2372,18 +2437,19 @@ def _repair_gateway_terminal_projection_page(
             directory_stamp=directory_stamp,
             full_scan_at=now_epoch if full_due and not discovery_pending else last_full_scan_at,
             caught_up=caught_up,
-            # 投影可运行队列排空不能核销隔离中的原业务欠账。
-            settlement_pending=runnable_pending or quarantined > 0,
+            settlement_pending=runnable_pending,
             quarantined=quarantined,
         )
         if not _terminal_projection_cursor_unchanged(cursor, state):
-            # 只合并顺序推进的成功页。回绕及进出退避的边界要落盘，重启仍按原顺序轮转。
+            # 没有结算或停放的轮转只记内存。未追平时目录侧车变化也不是进展；追平和债务变更立即存。
             updated_at = cursor.get("updated_at")
-            coalesce = (deadline is not None and not full_scan and type(updated_at) is float
-                        and not (leaving_retry or settlement_pending or errors or budget_exhausted)
-                        and bool(last_name) and Path(last_name).stem > after
-                        and 0 <= now_epoch - updated_at < 60.0
-                        and _terminal_projection_cursor_unchanged({**cursor, "last_name": last_name}, state))
+            rotation = {**cursor, "last_name": last_name}
+            if not state.caught_up:
+                rotation["directory_stamp"] = list(directory_stamp) if directory_stamp is not None else None
+            coalesce = (not progressed and not (projected and budget_exhausted)
+                        and type(updated_at) is float
+                        and 0 <= now_epoch - updated_at < _TERMINAL_VISIT_CHECKPOINT_SECONDS
+                        and _terminal_projection_cursor_unchanged(rotation, state))
             contended = not coalesce and _checkpoint_terminal_visit(cursor_path, state, deadline, step)
             budget_exhausted = budget_exhausted or contended
             step("retry")
