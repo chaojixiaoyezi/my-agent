@@ -170,6 +170,10 @@ class CostLedger:
         if self._writer is None:
             self._writer = threading.Thread(target=self._write_pending, name="local-cost-ledger", daemon=False)
             try:
+                # SQLite 准入依赖间接导入线程池模块。它首次导入要注册退出回调，等关停唤醒写者时已太迟。
+                # 只提前完成注册，不建线程池；末批仍由原写者按正常准入和路径校验同步写入。
+                from concurrent.futures import ThreadPoolExecutor  # noqa: F401
+
                 _track_writer(self, True)
                 self._writer.start()
             except RuntimeError:
