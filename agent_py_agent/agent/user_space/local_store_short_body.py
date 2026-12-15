@@ -1,0 +1,384 @@
+"""显式接入的 LocalStore 原位域。没有启动钩子；部署方在停旧且封住旧入口后逐库激活。"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import sqlite3
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from ..common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
+from ..common.runtime_process_discovery import (
+    FenceResult,
+    HostInventory,
+    RuntimeLayout,
+    discover_runtime_processes,
+)
+from ..io.sqlite_scope import sqlite_owner_lane
+from ..local_storage import records
+from ..local_storage.candidate_paths import local_store_database_candidate_exists
+from ..local_storage.events import read_events_db_identity
+from ..local_storage.schema import _read_local_state, _write_local_state
+from ..local_storage.short_body_export import (
+    FTS_PENDING,
+    downgrade_pending,
+    workspace_key,
+    workspace_value,
+)
+from ..memory_store.retention_scan import _derived_owner_pin_ids, current_retention_pins
+from ..memory_store.retention_scan_budget import RetentionScanBudget
+from ..runtime_db.repository import RuntimeRepository
+from ..runtime_db.schema import runtime_db_path
+from ..runtime_db.storage_generation import EXPORT_TOKEN_KEY, storage_headers
+from . import owner_state as state
+from .home_layout_v2 import owner_retention_view
+from .storage_migration import idle_foreground_window
+
+_LOG = logging.getLogger(__name__)
+
+
+def _refused(reason):
+    _LOG.info("local_store_short_body dormant reason=%s", reason)
+    return {"state": "dormant", "reason": reason}
+
+
+def _main(root):
+    if root.parts[-3:-1] == ("owners", "local"):
+        return root.parent / "main"
+    if root.parts[-5:-3] == ("owners", "providers") and root.parent.name in ("users", "groups"):
+        return root.parents[3] / "local" / "main"
+    raise ValueError("LOCAL_STORE_OWNER_REQUIRED")
+
+
+def _generation(root, *, require_ticket):
+    with state._owner(root) as owner:
+        if owner.runtime_id is None:
+            return None
+        repo = RuntimeRepository(runtime_db_path(root), read_only=True, existing_only=True)
+        with repo._runtime_connection() as conn:
+            owner.check()
+            if not storage_headers(conn)[1] or conn.execute(
+                "SELECT 1 FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,)
+            ).fetchone():
+                return None
+            if not require_ticket:
+                return True
+            ticket = state._ticket(conn, owner)
+            owner.check()
+            return ticket.epoch if ticket and ticket.published and ticket.epoch.count(":") == 3 else ""
+
+
+@dataclass
+class _Ticket:
+    root: Path
+    db: Path
+    identity: str
+    epoch: str
+    done: bool = False
+
+    def check_local(self, store, conn):
+        raw = _read_local_state(conn, records.SHORT_BODY_CURSOR)
+        cursor = json.loads(raw) if raw else {}
+        if (store.db_path != self.db or store.files_dir != self.db.parent / "files"
+                or store.root != self.db.parent or cursor.get("epoch") != self.epoch
+                or read_events_db_identity(conn) != self.identity):
+            raise state.OwnerStateError("LOCAL_STORE_WORKSPACE_CHANGED")
+        return cursor
+
+
+def _bind(root, store, epoch):
+    db = store.db_path
+    key = workspace_key(root, db)
+    if (not local_store_database_candidate_exists(root, db) or store.root != db.parent
+            or store.files_dir != db.parent / "files" or store.events_path != db.parent / "events.jsonl"):
+        return _refused("LOCAL_STORE_UNMANAGED")
+    with store._connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if downgrade_pending(conn):
+            return _refused(FTS_PENDING)
+        binding = state.Row(key, 1, workspace_value(db, conn))
+        result = state.activate(root, state.LOCAL_STORE_SHORT_BODY, ready=True, workspace=binding)
+        if result.state != "imported" or state._moved_epoch(root, state.LOCAL_STORE_SHORT_BODY) != epoch:
+            return _refused("LOCAL_STORE_REGISTRATION_PENDING")
+        ticket = _Ticket(root, db, read_events_db_identity(conn), epoch)
+        saved = _read_local_state(conn, records.SHORT_BODY_CURSOR)
+        if saved is None:
+            through = conn.execute("SELECT max(rowid) FROM records").fetchone()[0]
+            cursor = dict(epoch=epoch, after=None, through=through, complete=through is None, pending=None)
+            _save(conn, cursor)
+        else:
+            cursor = ticket.check_local(store, conn)
+        conn.commit()
+    ticket.done = cursor["complete"]
+    store._short_body_ticket = ticket
+    return {"state": "active", "rev": result.rev, "workspace": key, "epoch": epoch}
+
+
+def activate_workspace(root: Path, store, *, layout: RuntimeLayout):
+    """每个工作区的写入句柄须在发布门内取得自己的票；重启后显式重验，不从路径推测激活。"""
+    discovery = discover_runtime_processes(layout, inventory_factory=HostInventory)
+    if (type(discovery) is not FenceResult or discovery.status != "ready" or discovery.old
+            or discovery.unattributed or discovery.retry_at is not None):
+        return _refused("LOCAL_STORE_FENCE_NOT_READY")
+    try:
+        root = Path(root)
+        main = _main(root)
+        epoch = _generation(root, require_ticket=True)
+        if epoch is None:
+            return _refused("LOCAL_STORE_OWNER_GENERATION_REQUIRED")
+        if not epoch:
+            return _refused("LOCAL_STORE_OWNER_WITNESS_REQUIRED")
+        if main != root and not _generation(main, require_ticket=False):
+            return _refused("LOCAL_STORE_MAIN_GENERATION_REQUIRED")
+        with sqlite_owner_lane(root):
+            return _bind(root, store, epoch)
+    except state.OwnerStateError as exc:
+        return _refused(exc.code)
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RuntimeError):
+        return _refused("LOCAL_STORE_ACTIVATION_UNAVAILABLE")
+
+
+def _save(conn, cursor):
+    _write_local_state(conn, records.SHORT_BODY_CURSOR, json.dumps(cursor, sort_keys=True))
+
+
+def _proof(store, conn, plan):
+    if conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone():
+        if not records._projection_ready(conn, plan):
+            raise BlockingIOError("LOCAL_STORE_PROJECTION_PENDING")
+        return None
+    paths = Counter(os.path.abspath(store._resolve_content_path(r[0])).casefold()
+                    for r in conn.execute("SELECT content_path FROM records"))
+    return paths, *records._derived_protected_groups(conn, plan)
+
+
+@dataclass(frozen=True)
+class _Existing:
+    sidecar: tuple
+
+
+@dataclass
+class _Page:
+    store: object
+    conn: sqlite3.Connection
+    cursor: dict
+    plan: records._DerivedPrunePlan
+    proof: object
+    pins: object
+    budget: RetentionScanBudget
+    idle: object
+    counts: Counter
+    version: int
+
+    def yielding(self):
+        return self.budget.exhausted() or not self.idle()
+
+
+def _check_row(page, path, row):
+    fresh = page.conn.execute("SELECT rowid AS scan_id,* FROM records WHERE id=?", (row["id"],)).fetchone()
+    if fresh is None or tuple(fresh) != tuple(row):
+        return "changed"
+    if path is None or row["id"] != page.store.make_record_id(row["source_type"], row["source_id"]):
+        return "unmanaged"
+    if not 0 < row["updated_at"] < page.plan.cutoff:
+        return "recent"
+    if (row["content_path"] in page.plan.protected_sources or page.pins.protects(path, [])
+            or not records._unreferenced(page.conn, row, path, page.plan, page.plan.cutoff, page.proof)):
+        return "referenced_or_open"
+    other = page.store._legacy_content_file(row["id"])
+    if other == path:
+        other = page.store._content_file(row["id"])
+    if os.path.lexists(other) or os.path.lexists(other.with_name(other.name + ".lock")):
+        return "duplicate"
+    return None
+
+
+def _unlink(fd, name):
+    os.unlink(name, dir_fd=fd)
+    os.fsync(fd)
+
+
+def _publish_pending(page, pending):
+    # 仅保存当前行的断点，不保存正文。没有这项证明，孤锁不归本域。
+    page.cursor["pending"] = pending
+    _save(page.conn, page.cursor)
+    page.conn.commit()
+    page.conn.execute("BEGIN IMMEDIATE")
+    if page.conn.execute("PRAGMA data_version").fetchone()[0] != page.version:
+        raise BlockingIOError("LOCAL_STORE_CHANGED")
+
+
+def _under_lock(page, fd, verify, path, row, sidecar, raw):
+    reason = _check_row(page, path, row)
+    if reason:
+        return reason
+    name = path.name
+    stamp = state._private_leaf(fd, name)
+    pending = [row["scan_id"], row["id"], row["content_hash"], row["content_path"], list(sidecar)]
+    if stamp is None:
+        if page.cursor["pending"] != pending:
+            return "missing"
+    else:
+        if stamp[2] != len(raw):
+            return "mismatch"
+        if not 0 < stamp[3] / 1e9 < page.plan.cutoff:
+            return "recent"
+        if page.budget.size + len(raw) + 1 > page.budget.max_bytes:
+            raise BlockingIOError("LOCAL_STORE_BYTES_EXHAUSTED")
+        parts = path.relative_to(page.pins.home).parts
+        with os.fdopen(open_readonly_file_beneath(page.pins.home, parts), "rb") as body:
+            before = os.fstat(body.fileno())
+            data = body.read(len(raw) + 1)
+            page.budget.charge(size=len(data))
+            if data != raw:
+                return "mismatch"
+            _publish_pending(page, pending)
+            verify()
+            if (state._private_leaf(fd, name) != stamp or records._version(before) != records._version(os.fstat(body.fileno()))
+                    or stamp[:2] != (before.st_dev, before.st_ino)):
+                return "changed"
+            if page.yielding():
+                raise BlockingIOError("LOCAL_STORE_YIELDED")
+            _unlink(fd, name)
+            page.counts["bodies"] += 1
+    verify()
+    if state._private_leaf(fd, name) is not None:
+        raise BlockingIOError("LOCAL_STORE_CHANGED")
+    _unlink(fd, name + ".lock")
+    page.counts["locks"] += 1
+    return "retired" if stamp else "resumed_lock"
+
+
+def _retire_one(page, row):
+    path = records.managed_body(page.store, row)
+    if path is None:
+        return "unmanaged"
+    raw = records.complete_preview(row)
+    if raw is None:
+        return "long_or_hash_mismatch"
+    if b"\x00" in raw:
+        return "nul"
+    if b"\r" in raw:
+        return "cr"
+    text = row["content_preview"]
+    if "\ufffd" in text:
+        return "replacement"
+    if not text or text != text.strip():
+        return "whitespace"
+    parts = path.parent.relative_to(page.pins.home).parts
+    try:
+        fd = open_directory_beneath(page.pins.home, parts, require_dir_fd=True)
+    except FileNotFoundError:
+        return "missing"
+    try:
+        sidecar = state._private_leaf(fd, path.name + ".lock")
+        if not sidecar or sidecar[2]:
+            return "no_empty_lock" if state._private_leaf(fd, path.name) else "missing"
+        with state._existing_sidecar(path, fd, _Existing(sidecar), page.budget.deadline) as verify:
+            return _under_lock(page, fd, verify, path, row, sidecar, raw)
+    finally:
+        os.close(fd)
+
+
+def _scan(store, ticket, conn, pins, plan, budget, idle):
+    cursor = ticket.check_local(store, conn)
+    if cursor["complete"]:
+        ticket.done = True
+        return {"state": "complete", "checked": 0}
+    proof = _proof(store, conn, plan)
+    page = _Page(store, conn, cursor, plan, proof, pins, budget, idle, Counter(),
+                 conn.execute("PRAGMA data_version").fetchone()[0])
+    where, args = ("", ()) if cursor["after"] is None else ("AND rowid>?", (cursor["after"],))
+    rows = conn.execute(f"SELECT rowid AS scan_id,* FROM records WHERE rowid<=? {where} ORDER BY rowid LIMIT ?",
+                        (cursor["through"], *args, max(0, budget.max_entries - budget.entries))).fetchall()
+    checked = 0
+    paused = False
+    for row in rows:
+        if page.yielding():
+            break
+        try:
+            reason = _retire_one(page, row)
+        except (BlockingIOError, TimeoutError):
+            # 尚未完成的行不越过。若已发布断点，必须保留当前旁锁证据；
+            # 前面已完成的计数不能因片尾的让步而丢失。
+            paused = True
+            break
+        except state.OwnerStateError as exc:
+            if exc.code != "RETIRE_UNSAFE_LEAF":
+                raise
+            reason = "unsafe"
+        page.counts[reason] += 1
+        budget.charge(entries=1)
+        checked += 1
+        cursor.update(after=row["scan_id"], pending=None)
+    if (not rows and not page.yielding()) or cursor["after"] == cursor["through"]:
+        cursor["complete"] = True
+    # 重新取事务时已有其他提交，不能把旧断点盖回去；上次 _publish_pending 已提交前缀。
+    if not paused or (conn.in_transaction and conn.execute("PRAGMA data_version").fetchone()[0] == page.version):
+        _save(conn, cursor)
+        conn.commit()
+    ticket.done = cursor["complete"]
+    status = "complete" if ticket.done else "yielded" if paused else "more"
+    return {"state": status, "after": cursor["after"],
+            "checked": checked, "bytes": budget.size, "counts": dict(page.counts)}
+
+
+def _advance(store, ticket, now, idle, budget):
+    root = ticket.root
+    # R14 在任何引用扫描和文件操作前拦下；取现有派生排他门后重核，防止排队期间状态改变。
+    with store._passive_connection() as conn:
+        if downgrade_pending(conn):
+            return _refused(FTS_PENDING)
+    main = _main(root)
+    if (_generation(root, require_ticket=True) != ticket.epoch
+            or (main != root and not _generation(main, require_ticket=False))
+            or state._moved_epoch(root, state.LOCAL_STORE_SHORT_BODY) != ticket.epoch):
+        return _refused("LOCAL_STORE_GENERATION_CHANGED")
+    view, errors = owner_retention_view(root), []
+    pins, complete = current_retention_pins(view, (), errors, now=now, scan_budget=budget)
+    if not complete or errors or not pins.complete:
+        return {"state": "references_pending"}
+    protected = frozenset(_derived_owner_pin_ids(view, pins))
+    plan = records._DerivedPrunePlan(now.timestamp() - 7 * 86400, records.DERIVED_PRUNABLE_SOURCE_TYPES,
+                                    protected, protected, 0)
+    if budget.exhausted() or not idle():
+        return {"state": "yielded"}
+    lock = records._derived_lock_path(store)
+    fd = open_directory_beneath(root, lock.parent.relative_to(root).parts, require_dir_fd=True)
+    try:
+        sidecar = state._private_leaf(fd, lock.name + ".lock")
+        if not sidecar or sidecar[2]:
+            return _refused("LOCAL_STORE_MUTATION_GATE_UNAVAILABLE")
+        with state._existing_sidecar(lock, fd, _Existing(sidecar), budget.deadline), store._connection() as conn:
+            conn.execute("PRAGMA busy_timeout=0")
+            conn.execute("BEGIN IMMEDIATE")
+            if downgrade_pending(conn):
+                return _refused(FTS_PENDING)
+            return _scan(store, ticket, conn, pins, plan, budget, idle)
+    finally:
+        os.close(fd)
+
+
+def retire_owner_short_bodies(root: Path, store, *, now: datetime):
+    """维护方每库调用一片，已完成只读内存。上界固定，回导删除断点，下一代重新取上界。"""
+    ticket = getattr(store, "_short_body_ticket", None)
+    if not ticket or ticket.root != root or ticket.db != store.db_path:
+        return _refused("LOCAL_STORE_NOT_ACTIVATED")
+    if ticket.done:
+        return {"state": "complete", "checked": 0}
+    budget = RetentionScanBudget.default()
+    idle = idle_foreground_window()
+    if idle is None:
+        return {"state": "foreground"}
+    try:
+        with sqlite_owner_lane(root):
+            return _advance(store, ticket, now, idle, budget)
+    except (BlockingIOError, TimeoutError):
+        return {"state": "yielded"}
+    except state.OwnerStateError as exc:
+        return _refused(exc.code)
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError):
+        return _refused("LOCAL_STORE_RETIRE_UNAVAILABLE")
