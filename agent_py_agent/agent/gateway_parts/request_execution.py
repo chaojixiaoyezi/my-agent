@@ -2418,7 +2418,10 @@ def _handle_gateway_request_steps(
         turn_ended(event_context, response, (time.monotonic() - execution_started_mono) * 1000)
         return response
     _project_observed_gateway_run_facts(response, chunk_writer)
-    if request_binding.gateway_cancel_requested(request_path, context["request_id"]):
+    # 异常在 catch 里按原代定案。清理期间的新停止不能再把先前失败改成成功中断；
+    # 未投影结果的旧入口默认也是 failed，但没有失败码或诊断，仍允许正常停止。
+    failed_result = response.get("status") == "failed" and (response.get("error_code") or response.get("error"))
+    if failure is None and not failed_result and _original_execution_snapshot(context).get("cancel_requested") is True:
         _apply_cancelled_gateway_response(response)
     _finalize_gateway_response(context, response)
     _complete_gateway_request_audit(agent, context, request_path, response)
@@ -2470,17 +2473,18 @@ def _observe_gateway_execution_failure(agent, context, response, error):
     stop_signal = (isinstance(error, CompactInterruptedByUser)
                    or isinstance(error, (InterruptedError, ToolCancelled)) and (
                        request_host_stop_drained() or _restart_recovery(request)))
-    if (_matches_original_runtime_stop(context, error) if binding_stop else
-            stop_signal and _request_stopped(path, context["request_id"])):
+    current = {} if binding_stop else _original_execution_snapshot(context)
+    if (_matches_original_runtime_stop(context, error) if binding_stop else stop_signal and _has_user_stop(current)):
         _apply_cancelled_gateway_response(response)
         response["interruption_reason"] = "request_cancelled"
         return False
-    if not binding_stop and isinstance(error, (InterruptedError, ToolCancelled)):
-        if _apply_model_wait_interruption(context, response):
-            return False
-        if request_host_stop_drained():
-            _apply_host_shutdown_interruption(response)
-            return False
+    interrupted = isinstance(error, (InterruptedError, ToolCancelled))
+    if not binding_stop and _apply_model_wait_interruption(
+            context, response, current=current, agent=agent, interrupted=interrupted):
+        return False
+    if not binding_stop and interrupted and request_host_stop_drained():
+        _apply_host_shutdown_interruption(response)
+        return False
     if model_call_ledger.find_model_call_admission_error(error) is not None:
         _apply_host_shutdown_interruption(response)
         return False
@@ -2490,7 +2494,7 @@ def _observe_gateway_execution_failure(agent, context, response, error):
         logger.error("GATEWAY_REQUEST_UNKNOWN_ERROR request_id=%s error_type=%s", context["request_id"],
                      type(error).__name__, exc_info=error)
     if isinstance(error, ProviderTimeoutError) and error.stage == "wall_clock":
-        marker = _matching_model_wait_closeout(context)
+        marker = _matching_model_wait_closeout(current)
         if marker is not None and marker["phase"] == "timeout":
             response["interruption_reason"] = "provider_wall_deadline"
     return False
@@ -2516,18 +2520,41 @@ def _matches_original_runtime_stop(context, error: request_errors.GatewayStopped
             and current.get("tool_stop_fence") == error.stop_operation_id and "runtime_authority" not in current)
 
 
-def _matching_model_wait_closeout(context) -> dict | None:
+def _original_execution_snapshot(context) -> dict:
+    """一次观察只认原运输、原租约；无代次的旧件也不能借用现代领取的停止。"""
+    report = read_json_snapshot(context["request_path"], context="gateway.model_wait.interruption")
+    current, request = report.payload, context["request"]
+    if (report.load_error or current.get("id") != context["request_id"]
+            or any(type(current.get(k)) is not type(request.get(k)) or current.get(k) != request.get(k)
+                   for k in ("execution_attempt_id", "lease_epoch", "lease_owner"))):
+        return {}
+    return current
+
+
+def _runtime_attempt_stopped(agent, context, current) -> bool:
+    # publish_thread_stop 先提交原 attempt 的围栏，再唤醒物理模型；外层请求文件此时可能还没有任何停止位。
+    request = context["request"]
+    if (not current.get("runtime_authority") or current["runtime_authority"] != request.get("runtime_authority")
+            or current.get("status") != "processing" or type(current.get("lease_epoch")) is not int
+            or current["lease_epoch"] <= 0 or type(current.get("lease_owner")) is not str or not current["lease_owner"]):
+        return False
+    try:
+        binding = request_binding.gateway_runtime_authority(current, context["request_id"])
+        if binding["gateway_execution_attempt_id"] != request.get("execution_attempt_id"):
+            return False
+        attempt = binding["attempt_id"]
+        row = agent.subagents.runtime_db.runner_attempt_stop_status(binding["run_id"], attempt)
+        return row is not None and row["current_attempt_id"] == attempt and bool(row["stop_requested"])
+    except (ConversationPersistenceError, OSError, sqlite3.Error, DataCorruptionError):
+        # 无法核实不签发成功中断，保留原异常及其诊断。
+        return False
+
+
+def _matching_model_wait_closeout(current) -> dict | None:
     from .request_continuation import read_model_wait_closeout
 
-    report = read_json_snapshot(context["request_path"], context="gateway.model_wait.interruption")
-    current = report.payload
-    request = context["request"]
-    marker = read_model_wait_closeout(current) if not report.load_error else None
-    if (marker is None or marker["request_id"] != context["request_id"]
-            or any(type(marker.get(k)) is not type(request.get(k)) or marker.get(k) != request.get(k)
-                   for k in ("execution_attempt_id", "lease_epoch", "lease_owner"))):
-        return None
-    if marker["phase"] == "stop" and _has_user_stop(current):
+    marker = read_model_wait_closeout(current)
+    if marker and marker["phase"] == "stop" and _has_user_stop(current):
         return {**marker, "reason": "request_cancelled"}
     return marker
 
@@ -2538,11 +2565,23 @@ def _apply_host_shutdown_interruption(response):
                     interruption_reason="gateway_shutdown", user_error="服务正在重启，稍后会自动接着处理。")
 
 
-def _apply_model_wait_interruption(context, response) -> bool:
-    marker = _matching_model_wait_closeout(context)
-    if marker is None or marker["phase"] != "stop":
-        return False
-    reason = marker.get("reason") or "request_cancelled"
+def _apply_model_wait_interruption(context, response, *, current=None, agent=None, interrupted=True) -> bool:
+    current = _original_execution_snapshot(context) if current is None else current
+    marker = _matching_model_wait_closeout(current)
+    # 先提交的 stop 可伴随清理异常；已提交的 timeout 不接受迟到的取消。
+    # prepared 尚未变为 stop 时须有中断异常及同代停止证据，普通 EINTR 仍是失败。
+    if marker and marker["phase"] == "stop":
+        reason = marker.get("reason") or "request_cancelled"
+        if not interrupted and reason != "request_cancelled":
+            return False
+    else:
+        if not interrupted or (marker and marker["phase"] == "timeout"):
+            return False
+        cancelled = current.get("cancel_requested") is True and not context["request"].get("cancel_requested")
+        fenced_wait = marker and current.get("tool_stop_fence")
+        if not (cancelled or fenced_wait or (agent is not None and _runtime_attempt_stopped(agent, context, current))):
+            return False
+        reason = "request_cancelled"
     if reason == "gateway_shutdown":
         _apply_host_shutdown_interruption(response)
     else:

@@ -230,7 +230,7 @@
     "timestamp": 3,
     "method": "POST",
     "path": "/v1/chat/completions",
-    "body_hash": "1398201f7b2d19db0db776b3ad9ffefc2afeb5740a2567d4d011e1ba0b7c702a",
+    "body_hash": "8e09752f9e3e59459e625c4b2d49108c49bb417dfd2b3b97302645729892363c",
     "body_hash_basis": "canonical_json_sha256",
     "body": {
       "model": "fixture",
@@ -238,71 +238,7 @@
       "messages": [
         {
           "role": "user",
-          "content": "Call my_agent_capability_probe exactly once with nonce probe_nonce#3. Do not answer in prose."
-        }
-      ],
-      "tools": [
-        {
-          "type": "function",
-          "function": {
-            "name": "my_agent_capability_probe",
-            "description": "Internal protocol capability probe with no host-side effect.",
-            "parameters": {
-              "additionalProperties": false,
-              "properties": {
-                "nonce": {
-                  "description": "Copy the nonce from the user request exactly.",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "nonce"
-              ],
-              "type": "object"
-            }
-          }
-        }
-      ],
-      "tool_choice": "auto",
-      "stream_options": {
-        "include_usage": true
-      },
-      "stream": true
-    },
-    "referenced_outputs": [],
-    "fixture_root": "fixture_root#1",
-    "source_root": "source_root#1",
-    "provider_origin": "http://127.0.0.1:<provider_origin-port>/v1",
-    "gateway_origin": "http://127.0.0.1:<gateway_origin-port>",
-    "connection_id": "connection_id#3",
-    "is_probe": true,
-    "message_roles": [
-      "user"
-    ],
-    "raw_index": 9
-  },
-  {
-    "source": "provider",
-    "seq": 4,
-    "kind": "model_request",
-    "request_id": "request_id#1",
-    "thread_id": "thread_id#1",
-    "execution_attempt_id": "execution_attempt_id#2",
-    "lease_epoch": 2,
-    "tool_call_id": null,
-    "receipt_id": null,
-    "timestamp": 4,
-    "method": "POST",
-    "path": "/v1/chat/completions",
-    "body_hash": "568a919e7527b572d73349cfb00fb6d1dfdcead0307291a3b9f3eb5d2b3a53f0",
-    "body_hash_basis": "canonical_json_sha256",
-    "body": {
-      "model": "fixture",
-      "max_tokens": 16384,
-      "messages": [
-        {
-          "role": "user",
-          "content": "Call my_agent_capability_probe exactly once with nonce probe_nonce#4. Pass these exact arguments: {\"nonce\": \"probe_nonce#4\", \"detail\": {\"nested_nonce\": \"probe_nonce#4\", \"nested_list\": [], \"nested_map\": {}}}. Do not answer in prose."
+          "content": "Call my_agent_capability_probe exactly once with nonce probe_nonce#3. Pass these exact arguments: {\"nonce\": \"probe_nonce#3\", \"detail\": {\"nested_nonce\": \"probe_nonce#3\", \"nested_list\": [], \"nested_map\": {}}}. Do not answer in prose."
         }
       ],
       "tools": [
@@ -342,16 +278,16 @@
     "source_root": "source_root#1",
     "provider_origin": "http://127.0.0.1:<provider_origin-port>/v1",
     "gateway_origin": "http://127.0.0.1:<gateway_origin-port>",
-    "connection_id": "connection_id#4",
+    "connection_id": "connection_id#3",
     "is_probe": true,
     "message_roles": [
       "user"
     ],
-    "raw_index": 10
+    "raw_index": 9
   },
   {
     "source": "provider",
-    "seq": 5,
+    "seq": 4,
     "kind": "model_request",
     "request_id": "request_id#1",
     "thread_id": "thread_id#1",
@@ -359,7 +295,7 @@
     "lease_epoch": 2,
     "tool_call_id": null,
     "receipt_id": null,
-    "timestamp": 5,
+    "timestamp": 4,
     "method": "POST",
     "path": "/v1/chat/completions",
     "body_hash": "80243082bcdac1a21c5dacc164fe371190cfb7534e362373b18be139c1c03eed",
@@ -2295,7 +2231,7 @@
     "source_root": "source_root#1",
     "provider_origin": "http://127.0.0.1:<provider_origin-port>/v1",
     "gateway_origin": "http://127.0.0.1:<gateway_origin-port>",
-    "connection_id": "connection_id#5",
+    "connection_id": "connection_id#4",
     "is_probe": false,
     "message_roles": [
       "system",
@@ -2307,7 +2243,7 @@
       "user",
       "user"
     ],
-    "raw_index": 11
+    "raw_index": 10
   },
   {
     "source": "session",
@@ -2327,7 +2263,7 @@
     "created_at": 3,
     "turn_end_reason": null,
     "operation_verification": null,
-    "raw_index": 13
+    "raw_index": 12
   },
   {
     "source": "session",
@@ -2362,7 +2298,7 @@
       "schema": "operation_verification.public.v1",
       "status": "none"
     },
-    "raw_index": 14
+    "raw_index": 13
   },
   {
     "source": "queue",
