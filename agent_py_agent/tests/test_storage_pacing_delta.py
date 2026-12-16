@@ -410,6 +410,8 @@ def test_held_workspace_sleeps_between_due_beats_and_recovers(ctx, monkeypatch):
 
 
 def test_due_workspace_visits_the_actual_store_instead_of_multiplying_backoffs(ctx, monkeypatch):
+    from agent_py_agent.agent.memory_store import retention_scan_budget
+
     # 真链路：不替换 eligible、_entry、_record、盘点结果或计划。只记录每户每拍的实访。
     root = ctx.roots[0]
     store = cycle.LocalStore(ctx.stores[root])
@@ -420,7 +422,12 @@ def test_due_workspace_visits_the_actual_store_instead_of_multiplying_backoffs(c
         original = _read_local_state(db, records.SHORT_BODY_CURSOR)
         assert json.loads(original)["complete"] is True
     heal._broken(store, True)
-    start = ctx.now
+    # 到期会重新核验引用。首轮迁移完成后才同步拍内时钟，避免主机停顿耗尽 75 ms 引用片。
+    # 只在拍间推进时间，保留真实文件热窗和条目、字节预算。
+    start, clock = ctx.now, time.monotonic()
+    monkeypatch.setattr(activation.time, "monotonic", lambda: clock + (ctx.now - start))
+    monkeypatch.setattr(retention_scan_budget, "time", activation.time)
+    monkeypatch.setattr(cycle.bodies, "monotonic", activation.time.monotonic)
     visits, inventory = [], []
     activate, workspaces = activation._activate, cycle.bodies._workspaces
 
