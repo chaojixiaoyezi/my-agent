@@ -30,7 +30,11 @@ from ..local_storage.short_body_export import (
     workspace_key,
     workspace_value,
 )
-from ..memory_store.retention_scan import _derived_owner_pin_ids, current_retention_pins
+from ..memory_store.retention_scan import (
+    _derived_owner_pin_ids,
+    _row_has_pinned_id,
+    current_retention_pins,
+)
 from ..memory_store.retention_scan_budget import RetentionScanBudget
 from ..runtime_db.recovery_guard import classify_sqlite_operational_error
 from ..runtime_db.repository import RuntimeRepository
@@ -41,6 +45,8 @@ from .home_layout_v2 import owner_retention_view
 from .storage_migration import idle_foreground_window
 
 _LOG = logging.getLogger(__name__)
+# 只退经核验能由完整预览接管的检索副本。不是派生 TTL 白名单，也不删除权威记录。
+_PREVIEW_SOURCES = frozenset({"conversation_message", "daily_event", "memory"})
 
 
 def _refused(reason):
@@ -187,6 +193,67 @@ def _lock_deadline(budget):
     return budget.deadline if monotonic() < budget.deadline else None
 
 
+def _path_or_group_hold(page, path, row, keys, derived):
+    # 路径投影覆盖所有记录，运行图只覆盖派生类。非派生来源没有对应运行是正常情况；
+    # 命中已有组仍须遵守同一保护，派生来源则必须有组证明。
+    exclusions = isinstance(page.proof, records._ProjectionExclusions)
+    if exclusions:
+        # 大库投影已闭合后，同库新变更只作排除集：脏行、它们现指的路径和受阻组本片都保留。
+        if row["id"] in page.proof.dirty or str(path.resolve()).casefold() in page.proof.paths:
+            return "projection_dirty"
+        if keys.intersection(page.proof.blocked):
+            return "protected_group"
+    elif page.proof is not None:
+        paths, parents, blocked = page.proof
+        if paths[os.path.abspath(path).casefold()] != 1:
+            return "shared_path"
+        if any(records._derived_group_root(parents, key) in blocked for key in keys if key in parents):
+            return "protected_group"
+        if derived and any(key not in parents for key in keys):
+            return "group_unverified"
+        return None
+    holders = page.conn.execute("SELECT record_id FROM maintenance_derived_paths WHERE path=? LIMIT 2",
+                                (str(path.resolve()),)).fetchall()
+    if len(holders) != 1 or holders[0][0] != row["id"]:
+        return "shared_path" if len(holders) > 1 else "path_unverified"
+    for key in keys:
+        if not derived and not page.conn.execute(
+            "SELECT 1 FROM maintenance_derived_groups WHERE key=?", (key,)
+        ).fetchone():
+            continue
+        root, unsafe, _ = records._derived_step_root(page.conn, key, create=False)
+        if unsafe or exclusions and root in page.proof.blocked:
+            return "protected_group"
+    return None
+
+
+def _reference_hold(page, path, row):
+    plan = page.plan
+    derived = row["source_type"] in plan.sources
+    if not derived and row["source_type"] not in _PREVIEW_SOURCES:
+        return "out_of_scope"
+    metadata = records._derived_metadata(row)
+    if metadata is None:
+        return "invalid_metadata"
+    keys = records.derived_run_keys(metadata, source_id=row["source_id"])
+    if (row["id"] in plan.protected_records or row["content_path"] in plan.protected_sources
+            or row["content_path"] + ".lock" in plan.protected_sources
+            or page.pins.protects(path, []) or page.pins.protects(path.with_name(path.name + ".lock"), [])):
+        return "pinned"
+    # Daily 的消息身份还可能嵌在 refs 中；只按结构化 ID 查，不搜索正文，也不改派生投影签名。
+    for refs in (plan.protected_sources, page.pins.held_task_ids, page.pins.curator_threads):
+        if refs and (not keys.isdisjoint(refs) or _row_has_pinned_id(metadata, refs)):
+            return "pinned"
+    if derived:
+        if not keys:
+            return "missing_run_identity"
+        if metadata.get("status") == "work_pending" or not records._derived_state_safe(row, metadata):
+            return "open_run"
+        if not records._old_and_closed(row, metadata, plan, plan.cutoff):
+            return "recent_run"
+    return _path_or_group_hold(page, path, row, keys, derived)
+
+
 def _check_row(page, path, row):
     fresh = page.conn.execute("SELECT rowid AS scan_id,* FROM records WHERE id=?", (row["id"],)).fetchone()
     if fresh is None or tuple(fresh) != tuple(row):
@@ -195,9 +262,9 @@ def _check_row(page, path, row):
         return "unmanaged"
     if not 0 < row["updated_at"] < page.plan.cutoff:
         return "recent"
-    if (row["content_path"] in page.plan.protected_sources or page.pins.protects(path, [])
-            or not records._unreferenced(page.conn, row, path, page.plan, page.plan.cutoff, page.proof)):
-        return "referenced_or_open"
+    reason = _reference_hold(page, path, row)
+    if reason:
+        return reason
     other = page.store._legacy_content_file(row["id"])
     if other == path:
         other = page.store._content_file(row["id"])
