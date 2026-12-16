@@ -141,7 +141,7 @@ def cmd_storage_inspect(args) -> int:
 
     home = resolve_my_agent_home(args.home)
     result = inspect_storage(home, owner=args.owner, day=args.date)
-    result["activation"] = status(home)
+    result["activation"] = status(home, owner=args.owner or "local/main")
     if args.json:
         print(json.dumps(result, ensure_ascii=False))
     else:

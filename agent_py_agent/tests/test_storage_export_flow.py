@@ -10,13 +10,21 @@ from agent_py_agent.cli.parser import build_parser, main
 
 @pytest.mark.parametrize("scope", [["--all"], ["--owner", "local/main"],
                                    ["--owner", "providers/feishu/users/example"]])
-def test_preview_is_not_an_activation(scope, capsys):
+def test_preview_is_not_an_activation(scope, capsys, monkeypatch):
+    from agent_py_agent.agent.user_space import storage_control
+    from agent_py_agent.cli import storage_export
+
+    def unexpected_stop(*args, **kwargs):
+        pytest.fail("预览及未开放域不能进入停服步骤")
+
+    monkeypatch.setattr(storage_export, "_stop", unexpected_stop)
     args = ["storage", "export-back", *scope, "--dry-run", "--json"]
     assert main(args) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "plan_only" and not result["activated"]
     assert result["steps"] == ["fast_stop", "discover", "export", "restore", "handoff"]
     assert build_parser().parse_args(["dev", *args]).func.__name__ == "cmd_storage_export_back"
+    monkeypatch.setattr(storage_control, "ENABLED", ())
     assert main(["storage", "export-back", *scope]) == 1
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 1 and "未启用" in lines[0]

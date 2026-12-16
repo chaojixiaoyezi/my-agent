@@ -1,4 +1,4 @@
-"""显式接入的 LocalStore 原位域。没有启动钩子；部署方在停旧且封住旧入口后逐库激活。"""
+"""LocalStore 原位域。维护片在停旧且封住旧入口后逐库激活。"""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,7 @@ import os
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from time import monotonic
 
@@ -419,3 +419,129 @@ def retire_owner_short_bodies(root: Path, store, *, now: datetime):
         if retry:
             return {"state": "yielded"}
         return _refused("LOCAL_STORE_RETIRE_UNAVAILABLE")
+
+
+def _workspaces(root):
+    from ..local_storage.fts_upgrade import next_owner_local_store_database
+    from .directory_paging import directory_page
+
+    # 与回导共用工作区合同；旧的 local_store.sqlite3 并不是可接管的 local.db。
+    paths = []
+    legacy = root / "data/local.db"
+    if local_store_database_candidate_exists(root, legacy):
+        paths.append(legacy)
+    cursor = {}
+    for _ in range(state._OWNER_STATE_MAX_ENTRIES):
+        path, complete = next_owner_local_store_database(root, cursor, directory_page=directory_page)
+        if path is not None and path.name == "local.db":
+            workspace_key(root, path)
+            paths.append(path)
+        if complete:
+            return paths
+    # 门禁必须覆盖本户所有候选，不把半页结果当成完整工作区集。
+    raise state.OwnerStateError("LOCAL_STORE_INVENTORY_INCOMPLETE")
+
+
+@dataclass
+class WorkspacePass:
+    """只传本片观察；不在注册表、控制库或业务写句柄缓存删除授权。"""
+    layout: RuntimeLayout | None = None
+    reason: str = "idle"
+    selected: Path | None = None
+    more: bool = False
+    batch: object = field(default_factory=object)
+
+    def check(self, root):
+        from ..io.readonly_sqlite import readonly_sqlite_connection
+
+        paths = _workspaces(root)
+        if not paths:
+            return "idle"
+        large = []
+        for path in paths:
+            with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as conn:
+                conn.execute("BEGIN")
+                if downgrade_pending(conn):
+                    return FTS_PENDING
+                if conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone():
+                    large.append(path)
+                raw = _read_local_state(conn, records.SHORT_BODY_CURSOR)
+                if raw is None or json.loads(raw)["complete"] is not True:
+                    if self.selected is None:
+                        self.selected = path
+                    else:
+                        self.more = True
+        now = datetime.now(timezone.utc)
+        view, errors = owner_retention_view(root), []
+        pins, complete = current_retention_pins(view, (), errors, now=now,
+                                                scan_budget=RetentionScanBudget.default(), batch=self.batch)
+        if not complete or errors or not pins.complete:
+            if errors:
+                return errors[0].error_code
+            return "legal_hold" if getattr(pins, "deferred_reason", "") == "legal_hold" else "references_pending"
+        if large:
+            protected = frozenset(_derived_owner_pin_ids(view, pins))
+            plan = records._DerivedPrunePlan(now.timestamp() - 7 * 86400, records.DERIVED_PRUNABLE_SOURCE_TYPES,
+                                            protected, protected, 0)
+            for path in large:
+                with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as conn:
+                    conn.execute("BEGIN")
+                    if not records._projection_ready(conn, plan):
+                        return "LOCAL_STORE_PROJECTION_PENDING"
+        # 全部已有完成断点时仍须经原绑定核代；完成标记不能自行授予激活权。
+        self.selected = self.selected or paths[0]
+        return "ready"
+
+
+def eligible(root, *, work=None):
+    work = work or WorkspacePass()
+    try:
+        work.reason = work.check(root)
+    except state.OwnerStateError as exc:
+        work.reason = exc.code
+    except (OSError, ValueError, sqlite3.Error, RuntimeError, TypeError, KeyError) as exc:
+        work.reason = "busy" if (isinstance(exc, (BlockingIOError, TimeoutError))
+                                  or isinstance(exc, ProjectionReadUnavailableError) and exc.retryable
+                                  or isinstance(exc, sqlite3.Error) and state._sqlite_busy(exc)) else (
+                                      "LOCAL_STORE_ACTIVATION_UNAVAILABLE")
+    return work.reason == "ready"
+
+
+def activate_stores(root, *, ready, proof_for, deadline_s, work):
+    """每次最多一个库的一片正文；其他工作区由原队列再次校验并推进。"""
+    from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_ENTRIES
+    from ..local_storage import LocalStore
+    from ..local_storage.maintenance import _FTS_BATCH_LIMITS
+    from ..local_storage.schema import _LOCAL_CONNECTION_TIMEOUT
+
+    def result(code):
+        return {state.LOCAL_STORE_SHORT_BODY.name: (state.Result(code), None)}
+
+    if ready is not True or work.layout is None or work.reason != "ready" or work.selected is None:
+        return result("LOCAL_STORE_FENCE_NOT_READY")
+    if monotonic() >= deadline_s:
+        return result("RETIRE_BUDGET_EXHAUSTED")
+    if not local_store_database_candidate_exists(root, work.selected):
+        return result("LOCAL_STORE_WORKSPACE_CHANGED")
+    timeout = _LOCAL_CONNECTION_TIMEOUT.set(0.0)
+    try:
+        with _FTS_BATCH_LIMITS.set((STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_BYTES, deadline_s)):
+            store = LocalStore(work.selected)
+        bound = activate_workspace(root, store, layout=work.layout)
+        if bound["state"] != "active":
+            return result(bound["reason"])
+        # 只把本次引用批身份传给同户短件票；退役入口仍会重新核验来源、降级、代际与投影。
+        store._short_body_ticket.pin_batch = work.batch
+        outcome = retire_owner_short_bodies(root, store, now=datetime.now(timezone.utc))
+        if outcome["state"] == "complete":
+            return result("more" if work.more else "imported")
+        return result(outcome.get("reason", outcome["state"]))
+    finally:
+        _LOCAL_CONNECTION_TIMEOUT.reset(timeout)
+
+
+class LocalStoreMigration:
+    """按需装配维护入口，业务冷读不加载引用服务与本地检索。"""
+    prepare = WorkspacePass
+    eligible = staticmethod(eligible)
+    activate = staticmethod(activate_stores)
