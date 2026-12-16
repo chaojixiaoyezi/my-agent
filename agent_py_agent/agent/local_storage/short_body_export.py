@@ -40,7 +40,8 @@ def downgrade_pending(conn):
 
 def _require(ok, reason="BODY_CHANGED"):
     if not ok:
-        raise ValueError(f"LOCAL_STORE_EXPORT_{reason}: 保持封口，核对工作区、原批次和现存正文后重试。")
+        raise ValueError(f"LOCAL_STORE_EXPORT_{reason}: 短正文导回凭据未通过复核。"
+                         "系统保留现有文件及批次进度，下次导回时重新验证，通过后继续。")
 
 
 def workspace_key(root: Path, db: Path) -> str:
@@ -174,16 +175,29 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
             if row["id"] is None:
                 digest.update(json.dumps([rid, "erased"]).encode())
                 continue
-            _require(inventory.version(row) == row["version"], "INVENTORY_CHANGED")
-            path, raw = managed_body(store, row), complete_preview(row)
-            _require(path is not None and raw is not None, "INVENTORY_CHANGED")
+            current = inventory.version(row)
+            changed = current != row["version"]
+            path = managed_body(store, row)
+            raw = None if changed else complete_preview(row)
+            _require(path is not None and (changed or raw is not None), "INVENTORY_CHANGED")
             if path.parent not in directories:
-                fd = open_directory_beneath(store.root, path.parent.relative_to(store.root).parts,
-                                            create=writing, require_dir_fd=True)
+                try:
+                    fd = open_directory_beneath(store.root, path.parent.relative_to(store.root).parts,
+                                                create=writing and not changed, require_dir_fd=True)
+                except FileNotFoundError:
+                    if changed:
+                        _require(False, "INVENTORY_CHANGED")
+                    raise
                 stack.callback(os.close, fd)
                 directories[path.parent] = fd
             fd = directories[path.parent]
             target, stamp = _observe(fd, path.name)
+            if changed:
+                # 前台改写或复用 rowid 后，只有当前行自己的独立私有正文可跳过。
+                # 新件可以是长文；决不拿旧授权补新件，续做也不能追认意图提交后才出现的件。
+                _require(target is not None and stat.S_ISREG(target.st_mode)
+                         and target.st_uid == os.geteuid() and not target.st_mode & 0o077
+                         and target.st_nlink == 1 and (fresh or present is not None), "INVENTORY_CHANGED")
             if fresh:
                 _require(present is None, "INTENT_CHANGED")
                 if stamp is not None:
@@ -191,10 +205,14 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
                     present = stamp
             if present is not None:
                 _require(present == stamp, "PRESENT_CHANGED")
-                inventory.note(result, inventory.reason_for(target, raw), rid)
+                inventory.note(result, "reexternalized" if changed else inventory.reason_for(target, raw), rid)
             else:
                 missing.append((rid, fd, path.name, raw, target))
-            digest.update(json.dumps([rid, row["version"].hex(), present]).encode())
+            # 未改写行保持旧批次的摘要格式；跳过的改写行另绑定当前记录版本。
+            evidence = [rid, row["version"].hex(), present]
+            if changed:
+                evidence.append(current.hex())
+            digest.update(json.dumps(evidence).encode())
         page_digest = digest.hexdigest()
         if writing:
             nonce = _intent(conn, token, page_digest, rows, pending)

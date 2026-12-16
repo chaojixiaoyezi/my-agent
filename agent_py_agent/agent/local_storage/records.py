@@ -151,7 +151,7 @@ class _LocalStoreRecordHelpers:
     def record_matches(self, record: LocalRecordInput) -> bool:
         with self._connection() as conn:
             columns = ("*" if getattr(self, "_short_body_ticket", None) else
-                       "content_hash, metadata_json, content_path, content_preview")
+                       "id, content_hash, metadata_json, content_path, content_preview")
             row = conn.execute(f"SELECT {columns} FROM records WHERE id = ?", (record.record_id,)).fetchone()
         if row is None:
             return False
@@ -171,10 +171,10 @@ class _LocalStoreRecordHelpers:
             return fresh is not None and all(row[k] == fresh[k] for k in fresh.keys() if k in row.keys())
 
     def _vanished_short_body(self, row, exc):
-        if (not getattr(self, "_short_body_ticket", None) or not exc.unlinked_during_open
+        if (not exc.unlinked_during_open
                 or managed_body(self, row) is None or complete_preview(row) is None):
             return False
-        # 零链接不是读许可。只有原路径确实缺席时才按缺件处理；同名换件或其他结构错误仍拒绝。
+        # 维护票不在前台句柄上。只把已确认消失的托管完整件按缺件读，其他结构错误仍拒绝。
         try:
             with self._open_content(row["content_path"]):
                 return False
@@ -477,10 +477,14 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
                 return self._delete_orphan_content(clean_id)
 
             content_path = self._resolve_content_path(str(row["content_path"] or ""))
-            bodies = self._record_bodies(clean_id, content_path)
-            if active:
-                # 已退件和原生短件没有需要擦空的叶；不能凭路径重生正文或旁锁。
-                bodies = tuple(path for path in bodies if os.path.lexists(path))
+            # 不论本句柄是否持维护票，都不能为已退件重建空正文和旁锁。只跳过确定缺席的叶。
+            bodies = []
+            for path in self._record_bodies(clean_id, content_path):
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                bodies.append(path)
             self._wipe_record_bodies(bodies)
             with self._connection() as conn:
                 conn.execute("PRAGMA secure_delete=ON")

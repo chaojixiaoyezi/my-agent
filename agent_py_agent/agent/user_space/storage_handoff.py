@@ -22,6 +22,57 @@ def _require(condition):
         raise state.OwnerStateError("OWNER_STATE_EXPORT_INVENTORY_UNCONFIRMED")
 
 
+def _stopped_db(path, verify):
+    from ..io.readonly_sqlite import _regular_file_stat
+
+    verify()
+    main = _regular_file_stat(path, require_owner=True)
+    _require(main is not None and not main.st_mode & 0o022)
+    control._runtime_sidefiles(path, _regular_file_stat)
+    return main
+
+
+def recover_stopped_wal(roots, fence, confirm_scope):
+    """限定正式停服路径。只让 SQLite 恢复 WAL 视图，不拿这次读作为代际或回退授权。"""
+    from ..io.readonly_sqlite import (
+        _projection_directory,
+        _regular_file_stat,
+        readonly_sqlite_connection,
+    )
+    from .storage_export import ExportFence
+
+    _require(type(fence) is ExportFence)
+    confirm_scope()
+    fence.check()
+    completed = _completion(roots)
+    if completed is not None and completed.receipt is not None:
+        return  # 交接后旧版可能已写入，严格走原来的无副作用复核。
+    for target in inventory._discover_targets_for_roots(roots):
+        path = target.db_path
+        _require(path == target.owner_home / "runtime.db" and any(path.is_relative_to(root) for root in roots))
+        if not inventory._verify_db_target_files(target):
+            continue
+        with _projection_directory(path, read_only=True, require_private_directory=False) as (_, verify):
+            before = _stopped_db(path, verify)
+            wal, shm = (_regular_file_stat(path.with_name(path.name + suffix), require_owner=True)
+                        for suffix in ("-wal", "-shm"))
+            if wal is None and shm is None:
+                continue
+            if wal is not None and not wal.st_size and shm is not None and shm.st_size:
+                continue  # 空 WAL 没有尾帧；保留原旁件供 freeze 严格复核。
+            # 普通稳定投影在缺 SHM 时早于 connect 拒绝。仅在停服围栏内允许原生 mode=ro
+            # 从 WAL 恢复索引，绝不用 immutable 绕过尾帧。复核主件、目录及全部旁件权限。
+            fence.check()
+            confirm_scope()
+            _require(os.path.samestat(before, _stopped_db(path, verify)))
+            with readonly_sqlite_connection(path, blocking=False, require_private_directory=False,
+                                            stable_wal_snapshot=False) as db:
+                db.execute("BEGIN")
+                db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+            _require(os.path.samestat(before, _stopped_db(path, verify)))
+    fence.check()
+
+
 def _inventory(roots, *, readonly_shm=False):
     result = {}
     for target in inventory._discover_targets_for_roots(roots):
