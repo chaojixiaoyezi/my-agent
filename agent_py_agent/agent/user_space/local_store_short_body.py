@@ -20,7 +20,7 @@ from ..common.runtime_process_discovery import (
 )
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..io.sqlite_scope import sqlite_owner_lane
-from ..local_storage import records
+from ..local_storage import records, short_body_inventory
 from ..local_storage.candidate_paths import local_store_database_candidate_exists
 from ..local_storage.events import read_events_db_identity
 from ..local_storage.schema import _read_local_state, _write_local_state
@@ -83,11 +83,15 @@ class _Ticket:
     done: bool = False
     pin_batch: object = field(default_factory=object, repr=False, compare=False)
 
+    # 原位域主动接入写票，通用 records 不回引维护、回导模块。
+    track_write = staticmethod(short_body_inventory.track_write)
+
     def check_local(self, store, conn):
         raw = _read_local_state(conn, records.SHORT_BODY_CURSOR)
         cursor = json.loads(raw) if raw else {}
         if (store.db_path != self.db or store.files_dir != self.db.parent / "files"
                 or store.root != self.db.parent or cursor.get("epoch") != self.epoch
+                or cursor.get("inventory") != 1 or _read_local_state(conn, short_body_inventory.EXPORT_KEY) is not None
                 or read_events_db_identity(conn) != self.identity):
             raise state.OwnerStateError("LOCAL_STORE_WORKSPACE_CHANGED")
         return cursor
@@ -112,6 +116,7 @@ def _bind(root, store, epoch):
         if saved is None:
             through = conn.execute("SELECT max(rowid) FROM records").fetchone()[0]
             cursor = dict(epoch=epoch, after=None, through=through, complete=through is None, pending=None)
+            short_body_inventory.start(conn, cursor)
             _save(conn, cursor)
         else:
             cursor = ticket.check_local(store, conn)
@@ -300,6 +305,8 @@ def _scan(store, ticket, conn, pins, plan, budget, idle):
         ticket.done = True
         return {"state": "complete", "checked": 0}
     proof = _proof(store, conn, plan)
+    # 旧片可能已摘掉正文甚至旁锁，先接住未被后继断点覆盖的最后一件。
+    short_body_inventory.track_pending(conn, cursor)
     page = _Page(store, conn, cursor, plan, proof, pins, budget, idle, Counter(),
                  conn.execute("PRAGMA data_version").fetchone()[0])
     where, args = ("", ()) if cursor["after"] is None else ("AND rowid>?", (cursor["after"],))
@@ -325,6 +332,10 @@ def _scan(store, ticket, conn, pins, plan, budget, idle):
             if exc.code != "RETIRE_UNSAFE_LEAF":
                 raise
             reason = "unsafe"
+        if reason == "retired":
+            short_body_inventory.track_pending(conn, cursor)
+        elif not cursor["pending"] or cursor["pending"][0] != row["scan_id"]:
+            short_body_inventory.observe_skip(store, cursor, row, reason)
         page.counts[reason] += 1
         budget.charge(entries=1)
         checked += 1

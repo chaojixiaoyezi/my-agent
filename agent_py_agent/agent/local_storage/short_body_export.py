@@ -9,19 +9,20 @@ import re
 import sqlite3
 import stat
 import uuid
-from contextlib import closing
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 from ..common.nofollow_fs import open_directory_beneath
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES
 from ..io.readonly_sqlite import _projection_directory, _regular_file_stat, _verify_sidefiles
 from ..io.sqlite_pool import open_budgeted_sqlite
+from . import short_body_inventory as inventory
 from .events import read_events_db_identity
 from .fts_downgrade_flat import _STATE_KEY
 from .records import SHORT_BODY_CURSOR, _LocalStoreRecordHelpers, complete_preview, managed_body
 from .schema import _read_local_state, _write_local_state
 
-_EXPORT_KEY = "local_store_short_body_export.v1"
+_EXPORT_KEY = inventory.EXPORT_KEY
 FTS_PENDING = "LOCAL_STORE_FTS_DOWNGRADE_PENDING"
 
 
@@ -121,73 +122,148 @@ def _finish(fd, temp, name, raw):
     os.fsync(fd)
 
 
-def _publish(root, path, raw, temp):
-    fd = open_directory_beneath(root, path.parent.relative_to(root).parts,
-                                create=temp is not None, require_dir_fd=True)
-    try:
-        saved = _stat(fd, temp) if temp else None
-        target = _stat(fd, path.name)
-        made = target is None
-        if made:
-            _require(temp, "MISSING")
-            _stage(fd, temp, raw, saved)
-            _link(fd, temp, path.name)
-        if made or saved:
-            _finish(fd, temp, path.name, raw)
-        _require(_read(fd, path.name, _stat(fd, path.name), 1, raw) == raw)
-        return int(made)
-    finally:
-        os.close(fd)
+def _publish(fd, name, raw, temp, target):
+    # 只有登记时缺席的目标走这里。即使中断后暂名已经清掉，仍须按本批产物重读验字节。
+    saved = _stat(fd, temp) if temp else None
+    if target is None:
+        _require(temp, "MISSING")
+        _stage(fd, temp, raw, saved)
+        _link(fd, temp, name)
+    if target is None or saved:
+        _finish(fd, temp, name, raw)
+    _require(_read(fd, name, _stat(fd, name), 1, raw) == raw)
 
 
 def _page(conn, after):
-    where, args = ("", ()) if after is None else ("WHERE rowid>?", (after,))
-    return conn.execute(f"SELECT rowid,id,content_path,content_hash,content_preview FROM records {where} "
-                        "ORDER BY rowid LIMIT ?", (*args, STORAGE_LANE_SLICE_ENTRIES)).fetchall()
+    where, args = ("", ()) if after is None else ("WHERE i.rid>?", (after,))
+    # 以正向清单为外表，已删行也消费游标，但不生成任何文件。
+    return conn.execute(
+        "SELECT i.rid AS rowid,i.version,i.present,r.id,r.content_path,r.content_hash,r.content_preview,"
+        "r.created_at,r.updated_at FROM maintenance_short_bodies i LEFT JOIN records r ON r.rowid=i.rid "
+        f"{where} ORDER BY i.rid LIMIT ?", (*args, STORAGE_LANE_SLICE_ENTRIES)).fetchall()
 
 
-def _intent(conn, token, rows, previous):
-    # 一页一个意图，不建逐件账本。行序、正文摘要、路径均进入临时名；登记先于任何文件写入。
-    manifest = [(r["rowid"], r["id"], r["content_path"], r["content_hash"]) for r in rows]
-    digest = hashlib.sha256(json.dumps(manifest).encode()).hexdigest()
+def _intent(conn, token, digest, rows, previous):
     nonce = uuid.uuid4().hex if previous is None else previous["nonce"]
     intent = dict(token=token, nonce=nonce, digest=digest, first=rows[0]["rowid"])
     _require(re.fullmatch("[0-9a-f]{32}", nonce) and previous in (None, intent), "INTENT_CHANGED")
-    names = [".export-local-" + hashlib.sha256(f"{token}:{nonce}:{digest}:{r[0]}".encode()).hexdigest()
-             for r in rows]
     if previous is None:
         _write_local_state(conn, _EXPORT_KEY, json.dumps(intent))
         conn.commit()
-    return names
+    return nonce
 
 
-def _restore_pages(conn, store, token, verify_only):
+def _observe(fd, name):
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None, None
+    return info, json.dumps([info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+                             info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+
+
+def _restore_page(conn, store, rows, token, pending, writing, digest, result):
+    # 页内复用桶 fd；登记时见到的旧件只做不跟随的 stat，绝不开正文、改权限或动链接。
+    # 旧件身份随页意图先于任何暂存提交，续做不能把自己先前暂存的件重归为旧件。
+    fresh = writing and pending is None
+    directories, missing = {}, []
+    with ExitStack() as stack:
+        for row in rows:
+            rid = row["rowid"]
+            present = row["present"]
+            if row["id"] is None:
+                digest.update(json.dumps([rid, "erased"]).encode())
+                continue
+            _require(inventory.version(row) == row["version"], "INVENTORY_CHANGED")
+            path, raw = managed_body(store, row), complete_preview(row)
+            _require(path is not None and raw is not None, "INVENTORY_CHANGED")
+            if path.parent not in directories:
+                fd = open_directory_beneath(store.root, path.parent.relative_to(store.root).parts,
+                                            create=writing, require_dir_fd=True)
+                stack.callback(os.close, fd)
+                directories[path.parent] = fd
+            fd = directories[path.parent]
+            target, stamp = _observe(fd, path.name)
+            if fresh:
+                _require(present is None, "INTENT_CHANGED")
+                if stamp is not None:
+                    conn.execute("UPDATE maintenance_short_bodies SET present=? WHERE rid=?", (stamp, rid))
+                    present = stamp
+            if present is not None:
+                _require(present == stamp, "PRESENT_CHANGED")
+                inventory.note(result, inventory.reason_for(target, raw), rid)
+            else:
+                missing.append((rid, fd, path.name, raw, target))
+            digest.update(json.dumps([rid, row["version"].hex(), present]).encode())
+        page_digest = digest.hexdigest()
+        if writing:
+            nonce = _intent(conn, token, page_digest, rows, pending)
+        for rid, fd, name, raw, target in missing:
+            temp = None
+            if writing:
+                key = f"{token}:{nonce}:{page_digest}:{rid}".encode()
+                temp = ".export-local-" + hashlib.sha256(key).hexdigest()
+            _publish(fd, name, raw, temp, target)
+            result["restored"] += 1
+
+
+def _restore_pages(conn, store, token, cursor, verify_only):
     saved = _read_local_state(conn, _EXPORT_KEY)
     pending = None if saved is None else json.loads(saved)
-    _require(pending is None or not verify_only and pending["token"] == token, "INTENT_CHANGED")
-    after = None
-    restored = 0
+    _require(pending is None or pending.get("token") == token, "INTENT_CHANGED")
+    done = pending if pending and "complete" in pending else None
+    _require(not verify_only or done, "INTENT_CHANGED")
+    if done:
+        pending = None
+    elif pending is None and cursor["pending"]:
+        inventory.track_pending(conn, cursor)
+        cursor["pending"] = None
+        _write_local_state(conn, SHORT_BODY_CURSOR, json.dumps(cursor, sort_keys=True))
+    result = dict(restored=0, skipped=cursor["skipped"], samples=cursor["samples"])
+    after, seen = None, 0
+    digest = hashlib.sha256()
     while rows := _page(conn, after):
-        # 中断重入也重验前面每页，不能把游标当成正文仍在的证据。
-        before_pending = pending is not None and rows[0]["rowid"] < pending["first"]
-        writing = not verify_only and not before_pending
-        names = _intent(conn, token, rows, pending) if writing else [None] * len(rows)
-        for row, temp in zip(rows, names, strict=True):
-            path = managed_body(store, row)
-            raw = complete_preview(row)
-            if path is not None and raw is not None:
-                restored += _publish(store.root, path, raw, temp)
+        # 续做时重验此前每页，页摘要串接前缀，不能只靠最后一个 rowid 证明完整性。
+        before = pending is not None and rows[0]["rowid"] < pending["first"]
+        writing = not done and not before
+        _restore_page(conn, store, rows, token, pending, writing, digest, result)
         if writing:
             pending = None
         after = rows[-1]["rowid"]
-    _require(pending is None, "INTENT_CHANGED")
-    if not verify_only:
-        conn.execute("DELETE FROM metadata WHERE key IN (?,?)", (SHORT_BODY_CURSOR, _EXPORT_KEY))
+        seen += len(rows)
+    _require(pending is None and seen == cursor["entries"], "INVENTORY_CHANGED")
+    receipt = dict(token=token, complete=digest.hexdigest())
+    if done:
+        _require(done == receipt, "INVENTORY_CHANGED")
+    else:
+        _write_local_state(conn, _EXPORT_KEY, json.dumps(receipt))
         conn.commit()
-    return restored
+    return result
 
 
-def export_workspace(root, workspace, token, *, verify_only):
+def _run(conn, store, token, epoch, verify_only, lowered, cleanup):
+    saved = _read_local_state(conn, SHORT_BODY_CURSOR)
+    if saved is None:
+        _require(lowered and _read_local_state(conn, inventory.CLOSED_KEY) == token, "INVENTORY_REQUIRED")
+        return dict(restored=0, skipped={}, samples={})
+    cursor = json.loads(saved)
+    _require(cursor.get("inventory") == 1 and cursor.get("epoch") == epoch
+             and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_short_bodies'"
+                              ).fetchone(), "INVENTORY_REQUIRED")
+    if not cleanup:
+        return _restore_pages(conn, store, token, cursor, verify_only)
+    # runtime.db 已成功降代，才在 local.db 同一次提交中撤销写票、删除清单并签收。
+    # 两库之间中断，原清单仍在，原批次可复验并补收尾；清单不在时必须核对同批签收。
+    conn.execute("BEGIN IMMEDIATE")
+    receipt = json.loads(_read_local_state(conn, _EXPORT_KEY) or "{}")
+    _require(lowered and receipt.get("token") == token and "complete" in receipt, "INTENT_CHANGED")
+    conn.execute("DROP TABLE maintenance_short_bodies")
+    conn.execute("DELETE FROM metadata WHERE key IN (?,?)", (SHORT_BODY_CURSOR, _EXPORT_KEY))
+    _write_local_state(conn, inventory.CLOSED_KEY, token)
+    conn.commit()
+
+
+def export_workspace(root, workspace, token, *, epoch, verify_only, lowered=False, cleanup=False):
     """完整一遍补件，恢复头之前只复验。没有启动 Store、写事件、创建正文锁或替换目标。"""
     db = root / workspace.key
     _require(workspace_key(root, db) == workspace.key and workspace.revision == 1, "WORKSPACE")
@@ -198,7 +274,7 @@ def export_workspace(root, workspace, token, *, verify_only):
         before = _regular_file_stat(db, require_owner=True)
         _require(before, "DATABASE")
         _verify_sidefiles(db)
-        mode = "ro" if verify_only else "rw"
+        mode = "ro" if verify_only and not cleanup else "rw"
         with closing(open_budgeted_sqlite(db, db.as_uri() + "?mode=" + mode, uri=True, timeout=0)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA trusted_schema=OFF")
@@ -206,7 +282,7 @@ def export_workspace(root, workspace, token, *, verify_only):
             _require(workspace_value(db, conn) == workspace.value, "WORKSPACE")
             if downgrade_pending(conn):
                 raise ValueError(FTS_PENDING)
-            result = _restore_pages(conn, store, token, verify_only)
+            result = _run(conn, store, token, epoch, verify_only, lowered, cleanup)
             verify()
             _require(os.path.samestat(before, _regular_file_stat(db, require_owner=True)), "DATABASE")
             return result

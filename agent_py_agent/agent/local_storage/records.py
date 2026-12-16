@@ -895,6 +895,8 @@ def _upsert_record_serialized(store, params):
                             _fts_body_parent_version(content_path.parent),
                         )
                     store._upsert_record_row(conn, prepared)
+                    if ticket:
+                        ticket.track_write(conn, prepared.record_id, inline)
                 with local_store_stage("local_store_fts_ms"):
                     if store.fts_available:
                         rowid = conn.execute("SELECT rowid FROM records WHERE id = ?", (prepared.record_id,)).fetchone()[0]

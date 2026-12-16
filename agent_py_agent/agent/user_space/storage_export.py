@@ -512,12 +512,15 @@ def _install(owner, ticket, plan, item, token, candidate):
         return candidate
 
 
-def _verify(root, plan, candidates, *, token, published):
+def _verify(root, plan, candidates, *, token, published, epoch, lowered, results):
     if plan.grant.domain is state.LOCAL_STORE_SHORT_BODY:
         from ..local_storage.short_body_export import export_workspace
+        from ..local_storage.short_body_inventory import merge
 
         for workspace in plan.workspaces:
-            export_workspace(root, workspace, token, verify_only=published)
+            summary = export_workspace(root, workspace, token, epoch=epoch, verify_only=published, lowered=lowered)
+            if results is not None:
+                merge(results, summary)
         return {}
     snaps = state._snapshots(root, plan.grant.domain)
     _require(set(snaps) == set(plan.grant.targets), "OUTPUT_SET")
@@ -548,7 +551,7 @@ def _publish(owner, ticket, spec, plans, snapshots):
             state._bump(db, grant.domain, grant.rev + 1, "exported")
 
 
-def _prepare(owner, spec, *, restore):
+def _prepare(owner, spec, *, restore, results):
     with sqlite_owner_lane(spec.root):
         ticket, prior, raised, marker = _header(owner, spec)
         phase, plans, token = _plans(owner, ticket, spec, prior, raised, marker)
@@ -564,19 +567,20 @@ def _prepare(owner, spec, *, restore):
                 for item in plan.files:
                     key = (plan.grant.domain.name, item.name)
                     candidates[key] = _install(owner, ticket, plan, item, token, candidates[key])
-        snapshots = [_verify(spec.root, plan, candidates, token=token, published=phase == "exported")
+        snapshots = [_verify(spec.root, plan, candidates, token=token, published=phase == "exported",
+                             epoch=spec.epoch, lowered=not raised, results=results)
                      for plan in plans]
         if phase == "exported":
             _require(all({name: snap.stamp for name, snap in snaps.items()} == plan.retained
                          for plan, snaps in zip(plans, snapshots)), "MANIFEST_CHANGED")
         else:
             _publish(owner, ticket, spec, plans, snapshots)
-        return ticket, prior, raised, token
+        return ticket, prior, raised, token, tuple(w for plan in plans for w in plan.workspaces)
 
 
-def _process(spec, fence, *, restore):
+def _process(spec, fence, *, restore, results):
     with state._owner(spec.root) as owner:
-        ticket, prior, raised, token = _prepare(owner, spec, restore=restore)
+        ticket, prior, raised, token, workspaces = _prepare(owner, spec, restore=restore, results=results)
         if not restore and raised:
             storage_rebind.rotate(owner, ticket, spec, prior, token, fence)
         if restore and raised:
@@ -586,10 +590,18 @@ def _process(spec, fence, *, restore):
             _require(restore_storage_generation(runtime_db_path(spec.root), export_token=token,
                                                 expected_prior=prior), "RESTORE_FAILED")
             owner.check()
+        if restore and workspaces:
+            from ..local_storage.short_body_export import export_workspace
+
+            with sqlite_owner_lane(spec.root):
+                for workspace in workspaces:
+                    owner.check()
+                    export_workspace(spec.root, workspace, token, epoch=spec.epoch, verify_only=True,
+                                     lowered=True, cleanup=True)
 
 
 def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence: ExportFence | None = None,
-                before_restore: Callable[[], None] | None = None) -> int:
+                before_restore: Callable[[], None] | None = None, short_bodies: dict | None = None) -> int:
     """仅适用已封口的小域；旧件须持原锁，已退 JSON 只在缺席时重建；分两遍串行，重试须使用同一冻结清单。"""
     _require(sealed is True and isinstance(owners, tuple) and owners, "NOT_SEALED")
     _require(len({spec.epoch for spec in owners}) == len(owners), "DUPLICATE_OWNER")
@@ -605,7 +617,7 @@ def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence:
             for spec in owners:
                 fence.check()
                 try:
-                    _process(spec, fence, restore=restore)
+                    _process(spec, fence, restore=restore, results=None if restore else short_bodies)
                 finally:
                     state._ROUTE_SLOTS.pop(spec.root, None)
     finally:
