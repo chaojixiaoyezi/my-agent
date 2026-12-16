@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from ..common.strict_json import load_strict_json
@@ -33,7 +34,7 @@ def _stopped_db(path, verify):
 
 
 def recover_stopped_wal(roots, fence, confirm_scope):
-    """限定正式停服路径。只让 SQLite 恢复 WAL 视图，不拿这次读作为代际或回退授权。"""
+    """先在停服围栏内补齐单边日志；是否交接仍只由后续只读清单、代际和回执决定。"""
     from ..io.readonly_sqlite import (
         _projection_directory,
         _regular_file_stat,
@@ -41,36 +42,39 @@ def recover_stopped_wal(roots, fence, confirm_scope):
     )
     from .storage_export import ExportFence
 
-    _require(type(fence) is ExportFence)
-    confirm_scope()
-    fence.check()
-    completed = _completion(roots)
-    if completed is not None and completed.receipt is not None:
-        return  # 交接后旧版可能已写入，严格走原来的无副作用复核。
-    for target in inventory._discover_targets_for_roots(roots):
-        path = target.db_path
-        _require(path == target.owner_home / "runtime.db" and any(path.is_relative_to(root) for root in roots))
-        if not inventory._verify_db_target_files(target):
-            continue
+    def check():
+        confirm_scope()
+        fence.check()
+
+    def recover(path):
         with _projection_directory(path, read_only=True, require_private_directory=False) as (_, verify):
             before = _stopped_db(path, verify)
             wal, shm = (_regular_file_stat(path.with_name(path.name + suffix), require_owner=True)
                         for suffix in ("-wal", "-shm"))
-            if wal is None and shm is None:
-                continue
-            if wal is not None and not wal.st_size and shm is not None and shm.st_size:
-                continue  # 空 WAL 没有尾帧；保留原旁件供 freeze 严格复核。
-            # 普通稳定投影在缺 SHM 时早于 connect 拒绝。仅在停服围栏内允许原生 mode=ro
-            # 从 WAL 恢复索引，绝不用 immutable 绕过尾帧。复核主件、目录及全部旁件权限。
-            fence.check()
-            confirm_scope()
+            if (wal is None) == (shm is None):
+                return  # 冷库、成对旁件（包括空索引）均交给只读快照，不刷新索引。
+            check()
             _require(os.path.samestat(before, _stopped_db(path, verify)))
             with readonly_sqlite_connection(path, blocking=False, require_private_directory=False,
                                             stable_wal_snapshot=False) as db:
                 db.execute("BEGIN")
                 db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
             _require(os.path.samestat(before, _stopped_db(path, verify)))
-    fence.check()
+            check()
+
+    _require(type(fence) is ExportFence)
+    check()
+    for home in roots:
+        with _checked_ledger(home) as path:
+            if path is not None:
+                recover(path)
+    # 旧版交接后也可以写运行库。回执不证明当前旁件完整，不可据此短路。
+    for target in inventory._discover_targets_for_roots(roots):
+        path = target.db_path
+        _require(path == target.owner_home / "runtime.db" and any(path.is_relative_to(root) for root in roots))
+        if inventory._verify_db_target_files(target):
+            recover(path)
+    check()
 
 
 def _inventory(roots, *, readonly_shm=False):
@@ -186,43 +190,51 @@ def _ledger_stamp(path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _completion(roots):
-    """先看待办；只从本安装的主进度库读旧回执。未建库时也不能创建目录、修权限或漏掉孤立旁件。"""
+@contextmanager
+def _checked_ledger(home):
+    """未建库时不创建目录、不修权限；本安装的进度库必须始终是同一私有主件。"""
     from ..io.readonly_sqlite import _projection_directory
 
+    path = control._path(home)
+    with _projection_directory(path.parent, read_only=True, require_private_directory=False) as (fd, verify):
+        try:
+            directory = os.stat(path.parent.name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            verify()
+            yield None
+            return
+        _require(stat.S_ISDIR(directory.st_mode))
+        with _projection_directory(path, read_only=True, require_private_directory=False) as (_, check):
+            before = _ledger_stamp(path)
+            yield path if before is not None else None
+            _require(_ledger_stamp(path) == before)
+            check()
+        verify()
+
+
+def _completion(roots):
+    """先看待办；只从本安装的主进度库读旧回执。"""
     receipt = None
     for home in roots:
-        path = control._path(home)
-        with _projection_directory(path.parent, read_only=True, require_private_directory=False) as (fd, verify):
-            try:
-                directory = os.stat(path.parent.name, dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:
-                verify()
+        with _checked_ledger(home) as path:
+            if path is None:
                 continue
-            _require(stat.S_ISDIR(directory.st_mode))
-            with _projection_directory(path, read_only=True, require_private_directory=False) as (_, check):
-                before = _ledger_stamp(path)
-                if before is not None:
-                    with control.snapshot(home, readonly_shm=True) as db:
-                        _require(db is not None)
-                        if control.has_pending(db):
-                            _require(home == roots[0])
-                            return None  # 必须继续复核冻结批次，即使所有户已经降代。
-                        if home == roots[0]:
-                            receipt = _receipt(db)
-                _require(_ledger_stamp(path) == before)
-                check()
-            verify()
+            with control.snapshot(home, readonly_shm=True) as db:
+                _require(db is not None)
+                if control.has_pending(db):
+                    _require(home == roots[0])
+                    return None  # 必须继续复核冻结批次，即使所有户已经降代。
+                if home == roots[0]:
+                    receipt = _receipt(db)
     return NoExport(receipt)
 
 
 def freeze(roots):
+    completed = _completion(roots)
     targets = _inventory(roots, readonly_shm=True)
-    if not any(raised for _, _, raised in targets.values()):
-        completed = _completion(roots)
-        if completed is not None:
-            _require(inventory.check_update_storage(roots, readonly_shm=True) == "ready")
-            return completed
+    if completed is not None and not any(raised for _, _, raised in targets.values()):
+        _require(inventory.check_update_storage(roots, readonly_shm=True) == "ready")
+        return completed
     with control.ledger(roots[0]) as db:
         saved = control.read(db, "pending")
         if saved is not None:

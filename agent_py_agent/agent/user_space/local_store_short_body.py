@@ -306,7 +306,8 @@ def _under_lock(page, fd, verify, path, row, sidecar, raw):
     stamp = state._private_leaf(fd, name)
     pending = [row["scan_id"], row["id"], row["content_hash"], row["content_path"], list(sidecar)]
     if stamp is None:
-        if page.cursor["pending"] != pending:
+        if (page.cursor["pending"] != pending or page.cursor.get("pending_version")
+                != short_body_inventory.pending_version(page.cursor, pending, row)):
             return "missing"
     else:
         if stamp[2] != len(raw):
@@ -322,6 +323,7 @@ def _under_lock(page, fd, verify, path, row, sidecar, raw):
             page.budget.charge(size=len(data))
             if data != raw:
                 return "mismatch"
+            page.cursor["pending_version"] = short_body_inventory.pending_version(page.cursor, pending, row)
             _publish_pending(page, pending)
             verify()
             if (state._private_leaf(fd, name) != stamp or records._version(before) != records._version(os.fstat(body.fileno()))
@@ -411,7 +413,8 @@ def _scan(store, ticket, conn, pins, plan, budget, idle):
         page.counts[reason] += 1
         budget.charge(entries=1)
         checked += 1
-        cursor.update(after=row["scan_id"], pending=None)
+        cursor["after"] = row["scan_id"]
+        short_body_inventory.clear_pending(cursor)
         reserve = max(reserve, monotonic() - started)
     if (not rows and _can_work(budget, idle)) or cursor["after"] == cursor["through"]:
         cursor["complete"] = True

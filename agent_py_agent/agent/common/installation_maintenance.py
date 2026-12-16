@@ -90,7 +90,7 @@ def apply_offline_update(
     identity = package.stat()
     reason = storage_check(prefix)
     if reason != "ready":
-        return reason if reason == "storage_export_required" else "storage_inventory_unknown"
+        return reason if reason in ("storage_export_required", "storage_wal_incomplete") else "storage_inventory_unknown"
     if check_only:
         return "ready"
     # 导回可持续数分钟，不能把等待前核验的权限交给换过的包或路径。

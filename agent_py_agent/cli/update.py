@@ -40,12 +40,12 @@ def cmd_update(args, *, rehearsal=None) -> int:
             except Exception:
                 return "storage_inventory_unknown"
             reason = _check_package_storage(prefix, expected=scope)
-            if reason == "storage_export_required" and not check_only:
+            if not check_only and reason in ("storage_export_required", "storage_wal_incomplete"):
                 from .storage_export import rollback
 
                 reported = True
                 if rollback(args, prefix=prefix, expected=scope) != 0:
-                    return "storage_export_required"
+                    return reason
                 reported = False
                 return _check_package_storage(prefix, expected=scope)
             return reason
@@ -57,7 +57,12 @@ def cmd_update(args, *, rehearsal=None) -> int:
             print("离线包与代际预检通过，未停服或安装。")
             return 0
         print({
-            "storage_export_required": "storage_export_required：已有第三代运行库或待完成交接，须由新版完成 export-back，暂不能回退。",
+            "storage_export_required": "storage_export_required：已有第三代运行库或待完成交接，须由已安装的新版先执行 export-back，暂不能回退。",
+            "storage_wal_incomplete": (
+                "storage_wal_incomplete：数据库日志与索引缺少一项。本次只检查，未停服或安装。"
+                "正式更新时，系统会先停服修复，再核实数据。" if check_only else
+                "storage_wal_incomplete：停服后仍有数据库缺少日志或索引，未启动安装器。"
+            ),
             "storage_inventory_unknown": "无法核实所有运行库的代际，未启动安装器。请保留当前版本，待配置或数据可用后重试。",
             "invalid_package": "请指定存在的离线 .run 更新包。",
             "offline_install_not_found": "当前程序不是离线安装实例，请用 bash 新包.run --update 识别已有实例。",
@@ -74,7 +79,9 @@ def cmd_update(args, *, rehearsal=None) -> int:
 
 
 def _check_package_storage(prefix: Path, *, expected=None) -> str:
+    roots = ()
     try:
+        from ..agent.io.readonly_sqlite import wal_coverage_unavailable
         from ..agent.runtime_db.offline_generation_adoption import check_update_storage
         from ..agent.user_space.storage_control import pending
         from .storage_export import package_scope
@@ -83,9 +90,22 @@ def _check_package_storage(prefix: Path, *, expected=None) -> str:
         if expected is not None and scope != expected:
             return "storage_inventory_unknown"
         roots = scope.roots
-        reason = check_update_storage(roots)
+        reason = check_update_storage(roots, readonly_shm=True)
         if reason == "ready" and any(pending(home) for home in roots):
             reason = "storage_export_required"
+    except Exception as exc:
+        if not roots or not wal_coverage_unavailable(exc):
+            return "storage_inventory_unknown"
+        reason = "storage_wal_incomplete"
+    try:
+        if reason == "storage_wal_incomplete":
+            # 缺旁件可能先在运行库或首根出现。其余进度库也须可核实，不能吞掉独立的拒绝。
+            for home in roots:
+                try:
+                    pending(home)
+                except OSError as exc:
+                    if not wal_coverage_unavailable(exc):
+                        raise
         return reason if package_scope(prefix) == scope else "storage_inventory_unknown"
     except Exception:
         return "storage_inventory_unknown"

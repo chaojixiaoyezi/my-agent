@@ -565,24 +565,32 @@ def _verify_db_target_files(target: RuntimeDbAdoptionTarget) -> bool:
 
 def check_update_storage(roots: Sequence[Path], *, readonly_shm: bool = False) -> str:
     """包名与自报版本均不能证明兼容。未有可信代际 3 包合同前，凡已切换一律不交接。"""
-    from ..io.readonly_sqlite import readonly_sqlite_connection
+    from ..io.readonly_sqlite import readonly_sqlite_connection, wal_coverage_unavailable
 
     if not roots:
         return "storage_inventory_unknown"
+    incomplete = raised = False
     try:
         for target in _discover_targets_for_roots(roots):
             if not _verify_db_target_files(target):
                 continue
-            with readonly_sqlite_connection(
-                target.db_path, blocking=False, require_private_directory=False, stable_wal_snapshot=True,
-                readonly_shm=readonly_shm,
-            ) as conn:
-                _, generation, _ = read_runtime_schema_generation(conn)
-                if generation >= RUNTIME_DB_SCHEMA_GENERATION_STORAGE:
-                    return "storage_export_required"
+            try:
+                with readonly_sqlite_connection(
+                    target.db_path, blocking=False, require_private_directory=False, stable_wal_snapshot=True,
+                    readonly_shm=readonly_shm,
+                ) as conn:
+                    _, generation, _ = read_runtime_schema_generation(conn)
+                    if generation >= RUNTIME_DB_SCHEMA_GENERATION_STORAGE:
+                        raised = True
+            except OSError as exc:
+                if not wal_coverage_unavailable(exc):
+                    raise
+                incomplete = True  # 继续盘点；其他失败不能按缺旁件处理。
     except (_AdoptionFailure, sqlite3.Error, OSError, ValueError, RuntimeError):
         return "storage_inventory_unknown"
-    return "ready"
+    if incomplete:
+        return "storage_wal_incomplete"
+    return "storage_export_required" if raised else "ready"
 
 
 def _read_adoption_generation(conn):
