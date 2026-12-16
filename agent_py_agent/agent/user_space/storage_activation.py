@@ -22,7 +22,9 @@ from . import storage_control as control
 from .owner_resolver import _owner_id, owner_identity_from_owner_id
 
 _MAIN = "local/main"
-_OLD_PROOF = {"RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED"}
+# 业务行前进不改变旧件身份：续办时仍要逐字核对原绑定，只重新取得本次修订。
+_OLD_PROOF = {"RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED",
+              "RETIRE_MERGED_IMAGE_CHANGED"}
 
 
 class _ReleaseLayout(RuntimeLayout):

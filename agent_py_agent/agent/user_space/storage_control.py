@@ -101,7 +101,8 @@ REASONS = {
     "RETIRE_ASIDE_FOREIGN": "暂存件归属不明，保留原件，等待核对。",
     "RETIRE_ASIDE_INVALID": "暂存件格式异常，保留原件，等待核对。",
     "RETIRE_ASIDE_UNVERSIONED": "暂存件版本无法确认，保留原件，等待核对。",
-    "RETIRE_MERGED_IMAGE_CHANGED": "导入后状态已更新，保留原件，等待核对。",
+    "RETIRE_MERGED_IMAGE_CHANGED": "签发凭据后状态已更新，保留原件，下一片自动复核来源和最新状态后重试。",
+    "RETIRE_MERGED_IMAGE_UNVERIFIED": "状态与已确认的写入记录不符，保留原件，暂停退源并核验写入记录。",
     "OWNER_STATE_PERMISSION_DENIED": "来源归属或权限不符，等待核实原件。",
     "activation_failed": "域核验未通过，保留记录，等待所属域确认。",
     "handoff_pending": "导回尚未交接，请保持停写并由新版续办。",
@@ -112,7 +113,7 @@ DISCOVERY = {"ready", "old_runtime_alive", "unattributed", "identity_changed",
 RETRY = {"OWNER_STATE_READ_BUSY", "more", "yielded", "foreground", "references_pending", "LOCAL_STORE_FENCE_NOT_READY",
          "LOCAL_STORE_PROJECTION_PENDING", "LOCAL_STORE_FTS_DOWNGRADE_PENDING", "LOCAL_STORE_REGISTRATION_PENDING",
          "MEMORY_RETENTION_PIN_SOURCE_CHANGED", "busy", "delta_pending", "RETIRE_SOURCE_REAPPEARED", "RETIRE_SOURCE_CHANGED",
-         "RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED"}
+         "RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED", "RETIRE_MERGED_IMAGE_CHANGED"}
 
 
 def domains():

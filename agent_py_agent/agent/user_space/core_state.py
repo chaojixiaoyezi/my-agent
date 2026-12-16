@@ -253,7 +253,7 @@ def _import_proof(root, domain, previous):
                         or snap.parents[-1] != state._identity(os.fstat(fd))):
                     raise OwnerStateError("RETIRE_PARENT_CHANGED")
                 proof = state.RetireProof(root, domain.name, domain.layout_version, ticket.epoch, source,
-                                          snap.parents, stamp, state._private_leaf(fd, lock))
+                                          snap.parents, stamp, state._private_leaf(fd, lock), image_rev=status.rev)
                 if proof.sidecar != sidecar or previous is not None and previous != proof.binding():
                     raise OwnerStateError("RETIRE_PROOF_CHANGED")
                 return proof
@@ -365,7 +365,8 @@ class Pass:
             removed = prior.keys() - {r.key for r in rows}
             try:
                 rev = state.write_rows(self.root, self.domain, changed, removed=removed,
-                                       expected_rev=snap.revision, expected_epoch=snap.epoch, ready=True)
+                                       expected_rev=snap.revision, expected_epoch=snap.epoch, ready=True,
+                                       images=(snap.rows, rows))
             except OwnerStateError as exc:
                 if exc.code != "OWNER_STATE_REV_CONFLICT":
                     raise

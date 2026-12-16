@@ -990,8 +990,20 @@ def read_snapshot(root: Path, domain: Domain) -> tuple[int, tuple[Row, ...], str
             return current.rev, rows, ticket.epoch
 
 
+def _image_receipt(db, domain, before):
+    # 只承接仍绑在同一旧件上的完整前像。没有连续凭据时，正常写行也不能替退源补签。
+    receipt = db.execute("""SELECT r.source_sha,r.merged_digest FROM unversioned_receipts r
+        JOIN domain_sources s ON s.domain=r.domain AND s.sha256=r.source_sha
+        WHERE s.domain=? AND s.source=? AND s.phase IN ('retained','retiring')""",
+        (domain.name, domain.sources[0].pattern)).fetchone()
+    if receipt and _read_all(db, domain) == before and canonical_digest(before)[1] == receipt[1]:
+        return receipt
+    return None
+
+
 def write_rows(root: Path, domain: Domain, rows: Iterable[Row], *, expected_rev: int, ready: bool = False,
-               removed: Iterable[str] = (), expected_epoch: str | None = None) -> int:
+               removed: Iterable[str] = (), expected_epoch: str | None = None,
+               images: tuple[tuple[Row, ...], tuple[Row, ...]] | None = None) -> int:
     """已确认域的短事务 CAS，不创建文件、不碰旧源。"""
     if ready is not True:
         raise OwnerStateError("OWNER_STATE_FENCED")
@@ -1016,10 +1028,22 @@ def write_rows(root: Path, domain: Domain, rows: Iterable[Row], *, expected_rev:
                 raise OwnerStateError("OWNER_STATE_REV_CONFLICT")
             if current.state != "imported":
                 raise OwnerStateError("OWNER_STATE_DELTA_PENDING")
+            receipt = None
+            if (current.retained and domain.unversioned_delta is not None and expected_epoch is not None
+                    and images is not None and (batch or deletes)):
+                receipt = _image_receipt(db, domain, images[0])
             changed = (_patch(db, domain, batch, deletes) if domain.unversioned_delta is not None
                        else _merge(db, domain, batch, delta=False))
             if not changed:
                 return current.rev
+            if receipt:
+                # 仅在短暂的导入至退源窗口内核对整幅业务后像，与补丁及域修订同事务提交。
+                if _read_all(db, domain) != images[1]:
+                    raise OwnerStateError("OWNER_STATE_ROW_MISMATCH")
+                if db.execute("""UPDATE unversioned_receipts SET merged_digest=?
+                        WHERE domain=? AND source_sha=? AND merged_digest=?""",
+                        (canonical_digest(images[1])[1], domain.name, *receipt)).rowcount != 1:
+                    raise OwnerStateError("OWNER_STATE_REV_CONFLICT")
             _bump(db, domain, current.rev, current.state)
         # 返回写租约后，末连接的检查点可能已改变 ctime。提示只能由新一轮精确读重建。
         if warm:
@@ -1207,6 +1231,8 @@ class RetireProof:
     parents: tuple[tuple[int, int], ...]
     stamp: tuple[int, int, int, int, str]
     sidecar: tuple[int, int, int, int]
+    # 仅供尚未提交意图的新票收窄授权。原源绑定与崩溃恢复格式不变。
+    image_rev: int | None = None
 
     def binding(self):
         return json.dumps([str(self.root), self.domain, self.layout_version, self.epoch,
@@ -1325,6 +1351,8 @@ def _prepare_retire(owner, domain, ticket, proof, data):
             receipt = db.execute("SELECT source_sha,merged_digest FROM unversioned_receipts WHERE domain=?",
                                  (domain.name,)).fetchone()
             if receipt != (proof.stamp[-1], canonical_digest(_read_all(db, domain))[1]):
+                raise OwnerStateError("RETIRE_MERGED_IMAGE_UNVERIFIED")
+            if proof.image_rev is not None and status.rev != proof.image_rev:
                 raise OwnerStateError("RETIRE_MERGED_IMAGE_CHANGED")
         else:
             for row in rows:
