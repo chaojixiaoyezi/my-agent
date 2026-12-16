@@ -19,7 +19,9 @@ if TYPE_CHECKING:
 _STEPS = ("fast_stop", "discover", "export", "restore", "handoff")
 
 
-_ERRORS = {
+_MESSAGES = {
+    "nothing_to_export": "没有待导回的用户，无需操作。",
+    "handed_off": "此前已交接，无需重复导回。以下仅为当时的交接记录。",
     "disabled": "迁移域未启用，无法核实导回授权，未停服。请由保有原域注册的新版完成 export-back，暂不能回退。",
     "install_unverified": "安装身份与当前运行版本未核实，未停服。请从当前安装的新版重试 export-back，暂不能回退。",
     "fast_stop_failed": "网关快速停服未获确认，请核对服务状态并保持当前版本。",
@@ -30,9 +32,12 @@ _ERRORS = {
 }
 
 
-def _emit(args, step, reason="ok", *, short_bodies=None):
-    text = _ERRORS.get(reason, "已完成。")
+def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None):
+    text = _MESSAGES.get(reason, "已完成。")
     payload = {"step": step, "reason": reason, "message": text}
+    if receipt is not None:
+        payload.update(receipt)
+        text += f" 户数={receipt['owners']} 交接时间={receipt['at']} 批次摘要={receipt['batch']}"
     if short_bodies:
         payload["short_bodies"] = short_bodies
         text += " 短件：" + json.dumps(short_bodies, ensure_ascii=False)
@@ -212,7 +217,16 @@ def rollback(args, *, prefix=None, expected=None):
         _emit(args, step)
         step, reason = "export", "export_failed"
         confirm_scope()
-        saved, specs = batch.freeze(roots)
+        frozen = batch.freeze(roots)
+        if isinstance(frozen, batch.NoExport):
+            confirm_scope()
+            fence.check()
+            _emit(args, "export", "nothing_to_export")
+            _emit(args, "restore", "nothing_to_export")
+            outcome = "handed_off" if frozen.receipt is not None else "nothing_to_export"
+            _emit(args, "handoff", outcome, receipt=frozen.receipt)
+            return 0
+        saved, specs = frozen
         short_bodies = {}
 
         def restoring():

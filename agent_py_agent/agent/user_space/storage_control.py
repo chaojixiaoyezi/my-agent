@@ -186,7 +186,7 @@ def write(db, key, value):
 
 
 @contextmanager
-def snapshot(home):
+def snapshot(home, *, readonly_shm=False):
     from ..io.readonly_sqlite import readonly_sqlite_connection
 
     path = _path(home)
@@ -196,7 +196,7 @@ def snapshot(home):
         yield None
         return
     with readonly_sqlite_connection(path, blocking=False, require_private_directory=False,
-                                    stable_wal_snapshot=True) as db:
+                                    stable_wal_snapshot=True, readonly_shm=readonly_shm) as db:
         db.execute("BEGIN")
         yield db
 
@@ -324,7 +324,7 @@ def _runtime_sidefiles(path, observe):
 
 
 @contextmanager
-def runtime_snapshot(path, *, blocking=True):
+def runtime_snapshot(path, *, blocking=True, readonly_shm=False):
     """旧运行库可读但不得由组或其他用户写入；不更改父目录和文件的既有权限。"""
     from ..io.readonly_sqlite import (
         _projection_directory,
@@ -342,7 +342,7 @@ def runtime_snapshot(path, *, blocking=True):
     with _projection_directory(path, read_only=True, require_private_directory=False) as (_, verify):
         expected = identity()
         with readonly_sqlite_connection(path, blocking=blocking, require_private_directory=False,
-                                        stable_wal_snapshot=True) as db:
+                                        stable_wal_snapshot=True, readonly_shm=readonly_shm) as db:
             db.execute("BEGIN")
             yield db
         verify()
