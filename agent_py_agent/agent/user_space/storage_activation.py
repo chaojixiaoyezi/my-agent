@@ -136,6 +136,9 @@ def _entry(root, entry, stored, deadline, options):
             fresh[domain.name] = proof.binding()
         return proof
 
+    # 核验、升代和前一组的耗时不占本组的片；调用方明确指定的绝对截止点不续期。
+    if deadline is None:
+        deadline = time.monotonic() + 2
     outcomes = entry.activate(root, ready=True, proof_for=proof_for, deadline_s=deadline, **options)
     if set(outcomes) != {d.name for d in entry.domains}:
         raise ValueError("missing_domain")
@@ -462,7 +465,8 @@ class Activation:
                 if timed and timed[0] in control.RECHECK:
                     plan.resume_timed_recheck()
             details = {}
-            code = _activate(root, proofs, deadline, layout, details, self._plans)
+            # 页截止只决定是否开始访问下一户，不能让已准入的户每次都拿到过期的片。
+            code = _activate(root, proofs, None, layout, details, self._plans)
             short = details.get(state.LOCAL_STORE_SHORT_BODY.name)
             if short not in control.RETRY and short not in control.RECHECK:
                 self._plans.pop(root, None)
