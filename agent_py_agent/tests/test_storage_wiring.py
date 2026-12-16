@@ -817,3 +817,84 @@ def test_standalone_export_refuses_unbound_overlay_without_read(toy, monkeypatch
     assert "install_unverified" in capsys.readouterr().out
     read.assert_not_called()
     assert not toy.events
+
+
+def _mixed_domains(toy, monkeypatch):
+    from agent_py_agent.agent.local_storage import LocalStore
+    from agent_py_agent.agent.runtime_db.storage_generation import raise_storage_generation
+    from agent_py_agent.agent.user_space import local_store_short_body as short
+    from agent_py_agent.agent.user_space import storage_control as control
+
+    domains = core.DOMAINS + (state.LOCAL_STORE_SHORT_BODY,)
+    monkeypatch.setattr(control, "ENABLED", (control.Entry(domains, None, None, None),))
+    monkeypatch.setattr(short, "discover_runtime_processes", lambda *a, **k: toy.result)
+    records = {}
+    for owner in toy.before:
+        root = toy.home / "owners" / owner
+        assert raise_storage_generation(root / "runtime.db")
+        for domain in core.DOMAINS:
+            json_io.write_private_json_file_atomic(root / domain.sources[0].pattern, {"example": owner})
+            assert state.activate(root, domain, ready=True).state == "imported"
+        (root / "data/runtime.db").touch(mode=0o644)
+        for name in ("z", "a"):
+            db = root / "workspace/runtime/workspaces" / (name + root.name) / "local_store/local.db"
+            store = LocalStore(db)
+            result = short.activate_workspace(root, store, layout=None)
+            assert result["state"] == "active"
+            item = store.upsert_record(source_type="gateway_request", source_id=name, title=name,
+                                       content=f"needle {owner} {name}", metadata={"status": "done"})
+            assert not store._content_file(item.id).exists()
+            records[db] = item
+    return records
+
+
+def test_mixed_domains_freeze_ordered_per_owner_and_resume_all(toy, monkeypatch, capsys):
+    from agent_py_agent.agent.local_storage import LocalStore
+    from agent_py_agent.agent.user_space import storage_control as control
+    from agent_py_agent.agent.user_space import storage_handoff as batch
+
+    records = _mixed_domains(toy, monkeypatch)
+    saved, specs = batch.freeze((toy.home,))
+    assert len(specs) == 2
+    for spec in specs:
+        local, = [g for g in spec.grants if g.domain is state.LOCAL_STORE_SHORT_BODY]
+        assert local.targets == tuple(sorted(str(db.relative_to(spec.root))
+                                             for db in records if db.is_relative_to(spec.root)))
+    first, *rest = saved["owners"]
+    a, b = first["workspaces"]
+    inventory = batch._inventory((toy.home,))
+    for invalid in (None, [], [b, a], [a, a], ["unknown.db"]):
+        with pytest.raises(state.OwnerStateError, match="OWNER_STATE_EXPORT_INVENTORY_UNCONFIRMED"):
+            batch._specs([dict(first, workspaces=invalid), *rest], inventory)
+    # 停在全体导出之后、首户恢复之前。续做时见证已换代，不能靠旧见证重开域库。
+    with monkeypatch.context() as patch:
+        patch.setattr(export, "restore_storage_generation", Mock(side_effect=InterruptedError))
+        assert main(["storage", "export-back", "--all"]) == 1
+    assert "restore_failed" in capsys.readouterr().out
+    assert batch.freeze((toy.home,)) == (saved, specs)
+    assert main(["storage", "export-back", "--all"]) == 0
+    assert [line.split()[0] for line in capsys.readouterr().out.splitlines()] == STEPS
+    assert not control.pending(toy.home)
+    for owner, prior in toy.before.items():
+        root = toy.home / "owners" / owner
+        assert markers(root) == prior and (root / "data/runtime.db").stat().st_size == 0
+        for domain in core.DOMAINS:
+            assert json.loads((root / domain.sources[0].pattern).read_bytes()) == {"example": owner}
+    for db, item in records.items():
+        assert LocalStore(db).get_record(item.id).content == item.content
+
+
+def test_mixed_domains_refuse_unregistered_or_noncanonical_domain(toy, monkeypatch):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.user_space import storage_control as control
+    from agent_py_agent.agent.user_space import storage_handoff as batch
+
+    _mixed_domains(toy, monkeypatch)
+    for domains in (core.DOMAINS, core.DOMAINS + (replace(state.LOCAL_STORE_SHORT_BODY),),
+                    core.DOMAINS + (state.LOCAL_STORE_SHORT_BODY, object())):
+        monkeypatch.setattr(control, "ENABLED", (control.Entry(domains, None, None, None),))
+        with pytest.raises(state.OwnerStateError, match="OWNER_STATE_EXPORT_INVENTORY_UNCONFIRMED"):
+            batch.freeze((toy.home,))
+        assert not control.pending(toy.home)
+        assert all(markers(toy.home / "owners" / key)[0] == "3" for key in toy.before)
