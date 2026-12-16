@@ -181,8 +181,12 @@ def test_deferred_main_only_waits_for_its_own_bodies(ctx, monkeypatch, case, exp
 
 @pytest.mark.parametrize("case", ["once", "denied", "burst", "slice_due"])
 def test_header_retry_preserves_completed_round_and_paces_discovery(ctx, monkeypatch, case):
-    from agent_py_agent.agent.memory_store import retention_scan_budget
+    from agent_py_agent.agent.memory_store import reference_pins, retention_scan_budget
 
+    # 先让合成来源越过 mtime/ctime 的热窗，首轮验源就按稳定历史处理。
+    # 否则同批快扫会因上次的热源再等一拍，与读头重试和 75 ms 引用片都无关。
+    age_ns = int((reference_pins.CACHE_TRUST_AGE_SECONDS + 1) * 1_000_000_000)
+    monkeypatch.setattr(reference_pins, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + age_ns))
     visits = _deferred_main(ctx, monkeypatch, "busy", notices=1)
     start, clock = ctx.now, time.monotonic()
     spent = 0.0
@@ -190,7 +194,7 @@ def test_header_retry_preserves_completed_round_and_paces_discovery(ctx, monkeyp
     def monotonic():
         return clock + (ctx.now - start) + spent
 
-    # 只换三个模块的本地时钟引用，不改全局 time。让真实引用片不受机器忙闲影响。
+    # ctx 已把 activation.time 换成 SimpleNamespace。调度、引用片和正文片共用拍内时钟。
     monkeypatch.setattr(activation.time, "monotonic", monotonic)
     monkeypatch.setattr(retention_scan_budget, "time", activation.time)
     monkeypatch.setattr(cycle.bodies, "monotonic", monotonic)
