@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -101,6 +102,94 @@ def test_main_body_backoff_does_not_revoke_core_readiness_or_restart_a_page(ctx,
     assert ctx.runner.idle and activation._raised(ctx.roots[0])
     assert all(cycle.state.domain_moved_exact(root, cycle.SHORT) for root in ctx.roots[1:])
     assert control.status(ctx.home)["counts"]["feishu"]["activated"] == 2
+
+
+def _deferred_main(ctx, monkeypatch, case):
+    migration = cycle.bodies.LocalStoreMigration
+    eligible = migration.eligible
+    visits = {root: [] for root in ctx.roots}
+
+    def observe(root, *, work):
+        visits[root].append(ctx.now)
+        if root == ctx.roots[0]:
+            work.reason = _PENDING
+            return False
+        return eligible(root, work=work)
+
+    monkeypatch.setattr(migration, "eligible", staticmethod(observe))
+    cycle._finish(ctx.runner)
+    assert activation._raised(ctx.roots[0])
+    with control.ledger(ctx.home) as db, db:
+        progress = control.read(db, "progress")
+        assert progress["done"] and progress["main_checked"]
+        key = "domains:" + _MAIN
+        details = control.read(db, key)
+        names = [d.name for d in cycle.core.DOMAINS]
+        assert all(details[name] == "ready" for name in names) and details[cycle.SHORT.name] == _PENDING
+        if case == "kept":
+            details.update(dict.fromkeys(names, "idle"))
+            details[names[0]] = "RETIRE_SOURCE_KEPT"
+        elif case == "incomplete":
+            del details[names[0]]
+        elif case == "idle":
+            details.update(dict.fromkeys(names, "idle"))
+        control.write(db, key, details)
+        # 只把已存在的主户等待移到封顶的最后一小时，保留真实升代、游标和复查证明。
+        if case != "busy":
+            ctx.now = progress["repass_at"] + 1
+        assert db.execute("UPDATE owner_rechecks SET due=?,delay=3600 WHERE owner=? AND due IS NOT NULL",
+                          (ctx.now + 3600, _MAIN)).rowcount == 1
+    ctx.runner = activation.Activation(ctx.home)
+    if case == "busy":
+        # 独立于每日重扫，两个通知已入队，第一拍就要重验主户的头。
+        for owner in cycle.OWNERS[1:]:
+            ctx.runner.notify(owner)
+    for calls in visits.values():
+        calls.clear()
+    return visits
+
+
+@pytest.mark.parametrize(("case", "expected"), [("repass", 0), ("kept", 0), ("busy", 1), ("repass_busy", 1)])
+def test_deferred_main_only_waits_for_its_own_bodies(ctx, monkeypatch, case, expected):
+    visits = _deferred_main(ctx, monkeypatch, case)
+    start = ctx.now
+    raised = activation._raised
+
+    def once(root):
+        if root == ctx.roots[0] and ctx.now == start:
+            monkeypatch.setattr(activation, "_raised", raised)
+            busy = sqlite3.OperationalError("busy")
+            busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise busy
+        return raised(root)
+
+    if case in ("busy", "repass_busy"):
+        monkeypatch.setattr(activation, "_raised", once)
+    ctx.runner.tick()
+    initial = control.status(ctx.home)
+    for minute in range(1, 62):
+        ctx.now = start + minute * 60
+        ctx.runner.tick()
+    first = tuple((visits[root][0] - start) // 60 if visits[root] else None for root in ctx.roots[1:])
+    assert visits[ctx.roots[0]] == [start + 3600]
+    assert first == (expected, expected), (first, initial["reason"], initial["cursor"])
+    assert initial["reason"] != "main_required"
+    if expected:
+        assert not initial["cursor"]["done"]
+
+
+@pytest.mark.parametrize("case", ["lowered", "incomplete", "idle"])
+def test_deferred_main_still_needs_generation_and_confirmed_core(ctx, monkeypatch, case):
+    visits = _deferred_main(ctx, monkeypatch, case)
+    if case == "lowered":
+        raised = activation._raised
+        monkeypatch.setattr(activation, "_raised", lambda root: root != ctx.roots[0] and raised(root))
+    ctx.runner.tick()
+    ctx.now += 3599
+    ctx.runner.tick()
+    data = control.status(ctx.home)
+    assert ctx.runner.idle and not any(visits.values())
+    assert not data["cursor"]["main_checked"] and data["reason"] == "main_required"
 
 
 def _first_core_busy(ctx, monkeypatch):
