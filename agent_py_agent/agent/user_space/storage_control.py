@@ -53,69 +53,116 @@ ENABLED: tuple[Entry, ...] = (
     Entry((LOCAL_STORE_SHORT_BODY,), _activate_workspaces, None, _workspace_eligible, _workspace_pass),
 )
 
+# 进度库只存代码。旧版的代码仍可显示，不把底层例外、路径或修复步骤送到前台。
 REASONS = {
-    "disabled": "没有启用迁移域，保持原布局。",
-    "not_started": "尚未进行首次盘点，等待维护。",
-    "ready": "本片已通过运行时盘点。",
-    "old_runtime_alive": "仍有旧运行时，退出后自动复查。",
-    "unattributed": "存在未归属的解释器，补齐启动见证后复查。",
-    "identity_changed": "运行时身份变化，等待重新盘点。",
-    "visibility_unknown": "无法读取运行时身份或发布记录，等待复查。",
-    "inventory_gap": "安装或进程清单不完整，暂不激活。",
-    "cursor_unavailable": "进度不可核实，需先恢复本机进度库。",
-    "owner_page_incomplete": "用户目录分页未完成，下片继续。",
-    "main_required": "本地主用户尚未确认升代，暂停其他用户。",
-    "idle": "没有可迁移的旧件，等待域通知。",
-    "busy": "正在写入，下片重排该用户。",
-    "OWNER_STATE_READ_BUSY": "状态库正在更新，下一片重新核对。",
-    "delta_pending": "仍有源增量，下片重新导入。",
-    "source_invalid": "来源格式无效，等待所属域修正。",
-    "source_unverified": "来源未核实，等待所属域确认。",
-    "RETIRE_SOURCE_REAPPEARED": "旧件重新出现，重新导入后申请新凭据。",
-    "RETIRE_SOURCE_CHANGED": "旧件已变化，重新导入后申请新凭据。",
-    "RETIRE_PROOF_CHANGED": "退源凭据待核对，沿用原凭据重试。",
-    "RETIRE_LOCK_BUSY": "旧写者尚未退出，沿用原凭据重试。",
-    "RETIRE_BUDGET_EXHAUSTED": "本片预算用尽，沿用原凭据重试。",
-    "RETIRE_ASIDE_UNVERIFIED": "暂存件无法核实，停止自动清理，等待所属域核验。",
-    "LOCAL_STORE_FTS_DOWNGRADE_PENDING": "全文索引降级尚未完成，暂不切换。",
-    "LOCAL_STORE_PROJECTION_PENDING": "派生索引尚未建完，维护完成后复查。",
-    "LOCAL_STORE_INVENTORY_INCOMPLETE": "工作区清单超出单片核验上限，保留原件，等待完整盘点。",
-    "LOCAL_STORE_WORKSPACE_CHANGED": "工作区身份已变化，保留原件，等待重新核对。",
-    "LOCAL_STORE_FENCE_NOT_READY": "工作区运行时盘点未通过，稍后复查。",
-    "LOCAL_STORE_OWNER_WITNESS_REQUIRED": "本户还没有已确认的状态库，暂不激活。",
-    "LOCAL_STORE_MUTATION_GATE_UNAVAILABLE": "未核实原有写入锁，保留正文，等待维护修复。",
-    "LOCAL_STORE_ACTIVATION_UNAVAILABLE": "工作区核验未完成，将重新盘点。",
-    "LOCAL_STORE_ACTIVATION_RETRY": "工作区正忙或读取中断，保留原件，下一片重新核验。",
-    "LOCAL_STORE_ACTIVATION_HELD": "工作区暂不能核实，保留原件，其他可用库继续处理；系统将间隔复查。",
-    "LOCAL_STORE_RETIRE_UNAVAILABLE": "短正文核验失败，保留原件，等待复核。",
-    "LOCAL_STORE_GENERATION_CHANGED": "工作区代际变化，等待重新核验。",
-    "LOCAL_STORE_REGISTRATION_PENDING": "工作区尚未登记，稍后复查。",
-    "MEMORY_RETENTION_PIN_SOURCE_UNREADABLE": "引用来源不可读，等待修复后复查。",
-    "MEMORY_RETENTION_PIN_SOURCE_CHANGED": "引用来源有更新，正在重新核对。",
-    "MEMORY_RETENTION_CANDIDATES_UNREADABLE": "候选引用不可读，等待修复后复查。",
-    "references_pending": "引用清单尚未核完，保留正文，稍后复查。",
-    "legal_hold": "本户处于保留期，解除保留后再核验。",
-    "more": "本片完成，下一片继续处理剩余正文。",
-    "yielded": "维护已让步，下一片从断点继续。",
-    "foreground": "优先处理前台请求，空闲时继续。",
-    "RETIRE_SIDECAR_CHANGED": "原写入锁缺失或已变化，保留原件，等待核对。",
-    "RETIRE_PARENT_CHANGED": "来源目录已变化，保留原件，等待核对。",
-    "RETIRE_ASIDE_FOREIGN": "暂存件归属不明，保留原件，等待核对。",
-    "RETIRE_ASIDE_INVALID": "暂存件格式异常，保留原件，等待核对。",
-    "RETIRE_ASIDE_UNVERSIONED": "暂存件版本无法确认，保留原件，等待核对。",
-    "RETIRE_MERGED_IMAGE_CHANGED": "签发凭据后状态已更新，保留原件，下一片自动复核来源和最新状态后重试。",
-    "RETIRE_MERGED_IMAGE_UNVERIFIED": "状态与已确认的写入记录不符，保留原件，暂停退源并核验写入记录。",
-    "RETIRE_SOURCE_KEPT": "已有写入与凭据不连续，已保留原件，不再退源，无需操作。",
-    "OWNER_STATE_PERMISSION_DENIED": "来源归属或权限不符，等待核实原件。",
-    "activation_failed": "域核验未通过，保留记录，等待所属域确认。",
-    "handoff_pending": "导回尚未交接，请保持停写并由新版续办。",
-    "handed_off": "已恢复原代际并记录交接。",
+    "disabled": "系统未启用存储切换，继续使用原布局。",
+    "not_started": "系统将自动开始首次检查。",
+    "ready": "系统已完成本轮检查。",
+    "old_runtime_alive": "旧版本仍在运行，系统稍后自动复查。",
+    "unattributed": "有程序的来源尚未确认，系统会自动复查。",
+    "identity_changed": "运行程序已变化，系统会重新检查。",
+    "visibility_unknown": "系统暂时无法核实运行版本，会自动复查。",
+    "inventory_gap": "程序清单还不完整，系统将重新检查。",
+    "cursor_unavailable": "系统暂时无法核实进度，会保留记录并复查。",
+    "updating": "系统正在更新进度，稍后会自动刷新。",
+    "owner_page_incomplete": "用户清单尚未查完，系统会继续检查。",
+    "main_required": "系统将先核实本机主用户，再处理其他用户。",
+    "idle": "暂时没有旧文件要迁移，系统会定期检查。",
+    "busy": "文件正在写入，系统稍后会自动重试。",
+    "OWNER_STATE_READ_BUSY": "状态库正在更新，系统会自动重试。",
+    "delta_pending": "来源有更新，系统将继续导入。",
+    "source_invalid": "来源格式暂时无法识别，系统会保留原件并复查。",
+    "source_unverified": "来源尚未核实，系统会保留原件并复查。",
+    "RETIRE_SOURCE_REAPPEARED": "旧文件重新出现，系统会重新导入并确认。",
+    "RETIRE_SOURCE_CHANGED": "旧文件有更新，系统会重新导入并确认。",
+    "RETIRE_PROOF_CHANGED": "文件记录有变化，系统会重新核对。",
+    "RETIRE_LOCK_BUSY": "旧文件仍在使用，系统会自动重试。",
+    "RETIRE_BUDGET_EXHAUSTED": "本轮时间已到，系统会从断点继续。",
+    "RETIRE_CHECK_UNVERIFIED": "旧文件的清理结果未确认，系统会保留原件并复查。",
+    "RETIRE_RECHECK_REQUIRED": "旧文件检查暂时中断，系统会自动重试。",
+    "RETIRE_ASIDE_UNVERIFIED": "暂存文件尚未核实，系统会保留文件并复查。",
+    "LOCAL_STORE_FTS_DOWNGRADE_PENDING": "系统正在调整全文索引，完成后会自动复查。",
+    "LOCAL_STORE_PROJECTION_PENDING": "系统正在生成索引，完成后会自动复查。",
+    "LOCAL_STORE_INVENTORY_INCOMPLETE": "工作区较多，系统会保留原件并继续检查。",
+    "LOCAL_STORE_WORKSPACE_CHANGED": "工作区有变化，系统会重新检查。",
+    "LOCAL_STORE_FENCE_NOT_READY": "工作区运行版本待确认，系统会自动复查。",
+    "LOCAL_STORE_OWNER_GENERATION_REQUIRED": "当前用户的存储版本正在确认，系统会自动重试。",
+    "LOCAL_STORE_MAIN_GENERATION_REQUIRED": "主用户的存储版本正在确认，系统会自动重试。",
+    "LOCAL_STORE_UNMANAGED": "工作区的归属尚未核实，系统会保留原件并定期复查。",
+    "LOCAL_STORE_NOT_ACTIVATED": "工作区的切换尚未确认，系统会保留原件并定期复查。",
+    "LOCAL_STORE_OWNER_WITNESS_REQUIRED": "当前用户的状态库尚未确认，系统会定期复查。",
+    "LOCAL_STORE_MUTATION_GATE_UNAVAILABLE": "系统暂时无法确认写入状态，会保留正文并复查。",
+    "LOCAL_STORE_ACTIVATION_UNAVAILABLE": "工作区检查尚未完成，系统会重新检查。",
+    "LOCAL_STORE_ACTIVATION_RETRY": "工作区繁忙或读取中断，系统会保留原件并重试。",
+    "LOCAL_STORE_ACTIVATION_HELD": "系统会复查暂时无法核实的工作区，其他工作区照常处理。",
+    "LOCAL_STORE_RETIRE_UNAVAILABLE": "短正文尚未核实，系统会保留原件并复查。",
+    "LOCAL_STORE_GENERATION_CHANGED": "工作区版本有变化，系统会重新检查。",
+    "LOCAL_STORE_REGISTRATION_PENDING": "工作区登记尚未完成，系统会自动复查。",
+    "MEMORY_RETENTION_PIN_SOURCE_UNREADABLE": "系统暂时无法读取引用来源，会自动复查。",
+    "MEMORY_RETENTION_PIN_SOURCE_CHANGED": "引用来源有更新，系统会重新核对。",
+    "MEMORY_RETENTION_CANDIDATES_UNREADABLE": "系统暂时无法读取候选引用，会自动复查。",
+    "references_pending": "引用清单尚未核完，系统会保留正文并继续检查。",
+    "legal_hold": "内容仍在保留期内，系统会保留原件并定期复查。",
+    "more": "本轮已完成，系统会继续处理剩余正文。",
+    "yielded": "系统已暂停维护，稍后会从断点继续。",
+    "foreground": "系统正优先处理前台请求，空闲时会继续。",
+    "RETIRE_SIDECAR_CHANGED": "写入标记缺失或有变化，系统会保留原件并复查。",
+    "RETIRE_PARENT_CHANGED": "来源目录有变化，系统会保留原件并复查。",
+    "RETIRE_ASIDE_FOREIGN": "暂存文件归属不明，系统会保留原件并复查。",
+    "RETIRE_ASIDE_INVALID": "暂存文件格式异常，系统会保留原件并复查。",
+    "RETIRE_ASIDE_UNVERSIONED": "暂存文件版本不明，系统会保留原件并复查。",
+    "RETIRE_MERGED_IMAGE_CHANGED": "状态有更新，系统会重新核对来源和最新记录。",
+    "RETIRE_MERGED_IMAGE_UNVERIFIED": "状态与写入记录不一致，系统会保留原件并复查。",
+    "RETIRE_SOURCE_KEPT": "写入记录不连续，系统已保留原件，不再清理。",
+    "OWNER_STATE_PERMISSION_DENIED": "来源归属或权限未确认，系统会保留原件并复查。",
+    "OWNER_STATE_EXPORT_SOURCE_INCOMPLETE": "导回的文件还不完整，系统会保留已有记录并复查。",
+    "OWNER_STATE_EXPORT_DELETE_UNCONFIRMED": "文件缺少已有记录，系统会保留原记录并复查。",
+    "OWNER_STATE_EXPORT_PENDING": "存储正在导回，系统会在交接后继续检查。",
+    "OWNER_STATE_REUPGRADE_REQUIRED": "存储版本正在切换，系统会重新确认。",
+    "OWNER_STATE_REV_CONFLICT": "记录同时有更新，系统会重新读取。",
+    "OWNER_STATE_SOURCE_CHANGED": "来源有变化，系统会重新读取。",
+    "OWNER_STATE_NOT_CONFIRMED": "状态库登记尚未完成，系统会自动重试。",
+    "RETIRE_NOT_CONFIRMED": "旧文件的登记尚未完成，系统会自动重试。",
+    "RETIRE_NOT_IMPORTED": "导入结果尚未确认，系统会重新检查。",
+    "generation_pending": "存储版本尚未确认，系统会自动重试。",
+    "activation_interrupted": "存储处理暂时中断，系统会自动重试。",
+    "activation_db_unavailable": "状态库尚未核实，系统会保留记录并复查。",
+    "activation_io_unavailable": "文件暂时不可用，系统会保留原件并复查。",
+    "activation_unverified": "切换结果尚未核实，系统会保留记录并复查。",
+    "activation_failed": "上次存储检查未完成，系统会保留记录并复查。",
+    "handoff_pending": "存储仍在交接，系统会保留当前进度。",
+    "handed_off": "系统已恢复原存储版本并记录交接。",
 }
+# 按处置分组，仍保留具体拒绝代码；结构或授权未核实的状态只延期复查，不连续重放。
+for _codes, _message in (
+    (("OWNER_STATE_GENERATION_LOCK_NOT_PRIVATE", "OWNER_STATE_IDENTITY_CHANGED", "OWNER_STATE_NOT_PRIVATE",
+      "OWNER_STATE_MISSING_WITH_WITNESS", "OWNER_STATE_WITNESS_MISSING", "OWNER_STATE_WITNESS_CONFLICT",
+      "OWNER_STATE_WITNESS_DB_CHANGED", "OWNER_STATE_WITNESS_DB_MISSING", "OWNER_STATE_BIRTH_INCONSISTENT",
+      "OWNER_STATE_LAYOUT_OR_EPOCH_MISMATCH"), "状态库身份或版本尚未核实，系统会保留记录并复查。"),
+    (("CORE_STATE_DUPLICATE_FIELD", "CORE_STATE_OBJECT_REQUIRED", "CORE_STATE_INVALID_ROW", "CORE_STATE_PARENT_MISSING",
+      "CORE_STATE_ROUNDTRIP_MISMATCH", "CORE_STATE_WRONG_SOURCE", "CORE_STATE_SOURCE_CONFLICT",
+      "OWNER_STATE_DELETE_UNCONFIRMED", "OWNER_STATE_DIGEST_MISMATCH", "OWNER_STATE_INVALID_PATCH",
+      "OWNER_STATE_INVALID_ROW", "OWNER_STATE_ROW_CONFLICT", "OWNER_STATE_ROW_MISMATCH",
+      "OWNER_STATE_ROW_LIMIT_OR_DUPLICATE", "OWNER_STATE_SOURCE_LIMIT", "OWNER_STATE_SOURCE_INVALID",
+      "OWNER_STATE_SOURCE_UNVERIFIED", "OWNER_STATE_SOURCE_OVERLAP", "OWNER_STATE_SOURCE_DB_MISSING",
+      "OWNER_STATE_SNAPSHOT_UNAVAILABLE", "OWNER_STATE_WAL_UNAVAILABLE"),
+     "来源或内容尚未核实，系统会保留原件并复查。"),
+    (("RETIRE_EXCLUSIVE_RENAME_UNAVAILABLE", "RETIRE_LOCKLESS_WRITER", "RETIRE_MANIFEST_MISSING",
+      "RETIRE_NAME_CONFLICT", "RETIRE_PHASE_CONFLICT", "RETIRE_PROOF_MISSING", "RETIRE_SHARED_SOURCE",
+      "RETIRE_SOURCE_MISSING", "RETIRE_UNSAFE_LEAF", "RETIRE_UNSUPPORTED_SOURCE", "RETIRE_WRITER_UNPROVEN"),
+     "旧文件的清理条件尚未确认，系统会保留原件并复查。"),
+):
+    REASONS.update(dict.fromkeys(_codes, _message))
+REASONS = {code: text.removesuffix("。") + "，无需操作。" for code, text in REASONS.items()}
 DISCOVERY = {"ready", "old_runtime_alive", "unattributed", "identity_changed",
              "visibility_unknown", "inventory_gap"}
 # 仅给延期复查留队，不把未核实的原件当成瞬态错误重放。
 RECHECK = {"LOCAL_STORE_ACTIVATION_HELD"}
-RETRY = {"LOCAL_STORE_ACTIVATION_RETRY", "OWNER_STATE_READ_BUSY", "more", "yielded", "foreground",
+RETRY = {"RETIRE_RECHECK_REQUIRED", "activation_interrupted", "generation_pending",
+         "OWNER_STATE_EXPORT_PENDING", "OWNER_STATE_REUPGRADE_REQUIRED", "OWNER_STATE_REV_CONFLICT",
+         "OWNER_STATE_SOURCE_CHANGED", "OWNER_STATE_NOT_CONFIRMED", "RETIRE_NOT_CONFIRMED", "RETIRE_NOT_IMPORTED",
+         "LOCAL_STORE_OWNER_GENERATION_REQUIRED", "LOCAL_STORE_MAIN_GENERATION_REQUIRED",
+         "LOCAL_STORE_ACTIVATION_RETRY", "OWNER_STATE_READ_BUSY", "more", "yielded", "foreground",
          "references_pending", "LOCAL_STORE_FENCE_NOT_READY",
          "LOCAL_STORE_PROJECTION_PENDING", "LOCAL_STORE_FTS_DOWNGRADE_PENDING", "LOCAL_STORE_REGISTRATION_PENDING",
          "MEMORY_RETENTION_PIN_SOURCE_CHANGED", "busy", "delta_pending", "RETIRE_SOURCE_REAPPEARED", "RETIRE_SOURCE_CHANGED",
@@ -172,6 +219,12 @@ def ledger(home):
             db.execute("""CREATE TABLE IF NOT EXISTS totals(kind TEXT,outcome TEXT,n INTEGER NOT NULL,
                           PRIMARY KEY(kind,outcome)) WITHOUT ROWID""")
             db.execute("""CREATE TABLE IF NOT EXISTS queue(owner TEXT UNIQUE, proofs TEXT NOT NULL)""")
+            # 随结果一起清空（包括导回交接），不把前一轮的延时或凭据带给新版本。
+            db.execute("""CREATE TABLE IF NOT EXISTS owner_rechecks(
+                          owner TEXT PRIMARY KEY REFERENCES results(owner) ON DELETE CASCADE,
+                          due REAL, delay INTEGER NOT NULL, proofs TEXT NOT NULL) WITHOUT ROWID""")
+            db.execute("CREATE INDEX IF NOT EXISTS owner_rechecks_due ON owner_rechecks(due) WHERE due IS NOT NULL")
+            db.execute("CREATE INDEX IF NOT EXISTS owner_rechecks_start ON owner_rechecks(due-delay)")
             yield db
             check()
 
@@ -213,7 +266,7 @@ def pending(home):
 def bucket(code):
     if code == "ready":
         return "activated"
-    if code in RETRY or code in RECHECK or code in {"idle", "not_started", "legal_hold", "RETIRE_SOURCE_KEPT"}:
+    if code in RETRY or code in RECHECK or code in {"idle", "not_started", "legal_hold", "RETIRE_SOURCE_KEPT", "updating"}:
         return "dormant"
     return "failed"
 
@@ -296,10 +349,12 @@ def status(home, *, owner="local/main", include_totals=True):
                     for kind, outcome, total in totals:
                         if kind in counts and outcome in counts[kind] and type(total) is int and total >= 0:
                             counts[kind][outcome] = total
-    except (OSError, ValueError, RuntimeError, sqlite3.Error, AttributeError, TypeError, KeyError):
-        reason, saved = "cursor_unavailable", {}
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, AttributeError, TypeError, KeyError) as exc:
+        from .owner_state import _activation_interrupted
+
+        reason, saved = "updating" if _activation_interrupted(exc) else "cursor_unavailable", {}
     fallback = reason if reason in DISCOVERY - {"ready"} or reason in {
-        "disabled", "cursor_unavailable", "handoff_pending", "handed_off", "main_required"} else "not_started"
+        "disabled", "updating", "cursor_unavailable", "handoff_pending", "handed_off", "main_required"} else "not_started"
     return {"enabled_domains": names, "domains": _details(names, saved, fallback),
             "cursor": cursor, "discovery": discovery, "reason": reason,
             "message": REASONS[reason], "counts": counts}

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2094,
+  "count": 2096,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15306,6 +15306,22 @@
       "unit": "个",
       "category": "其它",
       "description": "主体投影映射的哈希分片数。"
+    },
+    {
+      "name": "_STORAGE_ACTIVATION_REPASS_SECONDS",
+      "file": "agent_py_agent/agent/user_space/storage_activation.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": "已结束的用户发现轮次之间的间隔，重启不从头计时。"
+    },
+    {
+      "name": "_STORAGE_ACTIVATION_RETRY_SECONDS",
+      "file": "agent_py_agent/agent/user_space/storage_activation.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "重试",
+      "description": "首次复查失败用户的等待时间；连续失败加倍，最多等一轮重新发现。"
     },
     {
       "name": "_STORAGE_LANE_AUDIT_SECONDS",

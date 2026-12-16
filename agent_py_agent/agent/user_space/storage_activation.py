@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
 import sqlite3
 import sys
@@ -21,11 +23,15 @@ from . import owner_state as state
 from . import storage_control as control
 from .owner_resolver import _owner_id, owner_identity_from_owner_id
 
+_LOG = logging.getLogger(__name__)
 _MAIN = "local/main"
-_OLD_DROPS = {"LOCAL_STORE_ACTIVATION_UNAVAILABLE", "RETIRE_MERGED_IMAGE_UNVERIFIED"}
+# 首次复查失败用户的等待时间；连续失败加倍，最多等一轮重新发现。
+_STORAGE_ACTIVATION_RETRY_SECONDS = 3600
+# 已结束的用户发现轮次之间的间隔，重启不从头计时。
+_STORAGE_ACTIVATION_REPASS_SECONDS = 24 * 3600
 # 业务行前进不改变旧件身份：续办时仍要逐字核对原绑定，只重新取得本次修订。
 _OLD_PROOF = {"RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED",
-              "RETIRE_MERGED_IMAGE_CHANGED"}
+              "RETIRE_MERGED_IMAGE_CHANGED", "RETIRE_RECHECK_REQUIRED"}
 
 
 class _ReleaseLayout(RuntimeLayout):
@@ -118,7 +124,7 @@ def _entry(root, entry, stored, deadline, options):
                     and domain.name in fresh and domain in control.CoreStateMigration.domains):
                 code = "RETIRE_SOURCE_KEPT"
         if code not in control.REASONS:
-            code = "activation_failed"
+            code = "activation_unverified"
         if code in _OLD_PROOF and domain.name in fresh:
             stored[domain.name] = fresh[domain.name]
         elif code != "busy" and code not in _OLD_PROOF:
@@ -145,7 +151,7 @@ def _activate(root, proofs, deadline, layout, details, plans):
             elif eligible is False:
                 reason = work.reason if work else "idle"
                 if reason not in control.REASONS:
-                    reason = "activation_failed"
+                    reason = "activation_unverified"
                 details.update((d.name, reason) for d in entry.domains)
             else:
                 raise ValueError("domain_gate_unconfirmed")
@@ -159,7 +165,7 @@ def _activate(root, proofs, deadline, layout, details, plans):
                     raise_storage_generation(runtime_db_path(root))
                 owner.check()
                 if not _raised(root):
-                    return "activation_failed"
+                    return "generation_pending"
                 confirmed = {}
                 for entry, options in checked:
                     confirmed.update(_entry(root, entry, proofs, deadline, options))
@@ -175,13 +181,49 @@ def _activate(root, proofs, deadline, layout, details, plans):
                     return code
         return "ready" if "ready" in codes else "idle"
     except state.OwnerStateError as exc:
-        return exc.code if exc.code in control.REASONS else "activation_failed"
-    except BlockingIOError:
-        return "busy"
-    except sqlite3.Error as exc:
-        return "busy" if state._sqlite_busy(exc) else "activation_failed"
-    except Exception:
-        return "activation_failed"
+        return exc.code if exc.code in control.REASONS else "activation_unverified"
+    except (OSError, sqlite3.Error) as exc:
+        if state._activation_interrupted(exc):
+            if isinstance(exc, BlockingIOError) or isinstance(exc, sqlite3.Error) and state._sqlite_busy(exc):
+                return "busy"
+            return "activation_interrupted"
+        return "activation_db_unavailable" if isinstance(exc, sqlite3.Error) else "activation_io_unavailable"
+    except Exception as exc:
+        # 不输出异常正文或路径；未知错误只延期复查，不作立即重放的证明。
+        _LOG.warning("activation_unverified error=%s", type(exc).__name__)
+        return "activation_unverified"
+
+
+def _enqueue_due(db, progress, now):
+    # 到期与入队同一事务。入队后 due 置空，保留原延时供连续失败时翻倍。
+    # 系统时钟若回拨到排期之前，以当前时刻重算原等待期；走表达式索引，仍然一片 16 户。
+    future = db.execute("SELECT owner FROM owner_rechecks WHERE due-delay>? LIMIT 16", (now,)).fetchall()
+    if future:
+        with db:
+            db.executemany("UPDATE owner_rechecks SET due=?+delay WHERE owner=?", ((now, k) for k, in future))
+    if progress.get("main_checked"):
+        due = db.execute("""SELECT owner,proofs FROM owner_rechecks
+                            WHERE due<=? ORDER BY due LIMIT 16""", (now,)).fetchall()
+    else:
+        due = db.execute("SELECT owner,proofs FROM owner_rechecks WHERE owner=? AND due<=?",
+                         (_MAIN, now)).fetchall()
+    if due:
+        with db:
+            db.executemany("INSERT OR IGNORE INTO queue VALUES(?,?)", due)
+            db.executemany("UPDATE owner_rechecks SET due=NULL WHERE owner=?", ((k,) for k, _ in due))
+
+
+def _record(db, owner, code, details, proofs):
+    # record 用 REPLACE；旧结果及其外键行在同一事务内被替换。
+    failed = control.bucket(code) == "failed"
+    if failed:
+        _LOG.warning("storage_activation deferred reason=%s", code)
+        row = db.execute("SELECT delay FROM owner_rechecks WHERE owner=?", (owner,)).fetchone()
+        delay = min(row[0] * 2, _STORAGE_ACTIVATION_REPASS_SECONDS) if row else _STORAGE_ACTIVATION_RETRY_SECONDS
+    control.record(db, owner, code, details)
+    if failed:
+        db.execute("INSERT INTO owner_rechecks VALUES(?,?,?,?)",
+                   (owner, time.time() + delay, delay, json.dumps(proofs)))
 
 
 class Activation:
@@ -191,6 +233,7 @@ class Activation:
         self.home = Path(home)
         self._wake = object()
         self._settled = None
+        self._wake_at = self._settled_at = 0.0
         self._not_before = 0.0
         self._plans = OrderedDict()
         self._old_after = 0
@@ -198,7 +241,22 @@ class Activation:
 
     @property
     def idle(self):
-        return self._settled is self._wake
+        return self._settled is self._wake and self._settled_at <= time.time() < self._wake_at
+
+    def _settle(self, db, progress, token):
+        now = time.time()
+        if self._old_end or db.execute("SELECT 1 FROM owner_rechecks WHERE due-delay>? LIMIT 1", (now,)).fetchone():
+            return
+        self._settled_at = now
+        if progress.get("main_checked"):
+            due = db.execute("SELECT due FROM owner_rechecks WHERE due IS NOT NULL ORDER BY due LIMIT 1").fetchone()
+        else:
+            due = db.execute("SELECT due FROM owner_rechecks WHERE owner=? AND due IS NOT NULL", (_MAIN,)).fetchone()
+        self._wake_at = progress["repass_at"]
+        if due:
+            # 主户未过门时，不为还不能处理的其他用户启动空轮。
+            self._wake_at = min(self._wake_at, due[0]) if progress.get("main_checked") else due[0]
+        self._settled = token
 
     def notify(self, owner):
         if not control.ENABLED:
@@ -217,9 +275,10 @@ class Activation:
             self._old_end = 0
             if not progress.get("done") and not progress.get("main_checked"):
                 return
-            previous = db.execute("SELECT reason FROM results WHERE owner=? AND outcome='failed' LIMIT 1",
+            previous = db.execute("""SELECT 1 FROM results r WHERE owner=? AND outcome='failed'
+                                     AND NOT EXISTS(SELECT 1 FROM owner_rechecks c WHERE c.owner=r.owner)""",
                                   (_MAIN,)).fetchone()
-            if previous and previous[0] in _OLD_DROPS:
+            if previous:
                 progress.update(main_checked=False, after=None, done=False)
                 return
             if not progress.get("main_checked") or not db.execute(
@@ -228,10 +287,11 @@ class Activation:
             # 固定初始上界，正常重排和新写都不会把尾部推远；只走 rowid 范围，不在条件里过滤原因。
             last = db.execute("SELECT rowid FROM results ORDER BY rowid DESC LIMIT 1").fetchone()
             self._old_end = last[0] if last else 0
-        rows = db.execute("""SELECT rowid,kind,outcome,reason FROM results
-                             WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT 16""",
+        rows = db.execute("""SELECT r.rowid,r.kind,r.outcome,c.owner FROM results r
+                             LEFT JOIN owner_rechecks c ON c.owner=r.owner
+                             WHERE r.rowid>? AND r.rowid<=? ORDER BY r.rowid LIMIT 16""",
                           (self._old_after, self._old_end)).fetchall()
-        if any(k == "feishu" and outcome == "failed" and code in _OLD_DROPS for _, k, outcome, code in rows):
+        if any(k == "feishu" and outcome == "failed" and saved is None for _, k, outcome, saved in rows):
             progress.update(after=None, done=False)
             self._old_end = 0
         elif len(rows) < 16 or rows[-1][0] >= self._old_end:
@@ -242,21 +302,44 @@ class Activation:
     def tick(self):
         if not control.ENABLED or self.idle or time.monotonic() < self._not_before:
             return
-        token = self._wake
+        self._settled = None
+        try:
+            self._tick(self._wake)
+        except (OSError, sqlite3.Error) as exc:
+            # 账本自身正忙时也不能把进程内游标标成完成；下一片重读持久化进度。
+            if not state._activation_interrupted(exc):
+                raise
+
+    def _tick(self, token):
         with control.ledger(self.home) as db:
             if control.has_pending(db):
+                self._settled_at = time.time()
+                self._wake_at = self._settled_at + fence.STORAGE_FENCE_RECHECK_SECONDS
                 self._settled = token
                 return
             signature = [[d.name, d.layout_version] for d in control.domains()]
             progress = control.read(db, "progress", {})
             if progress.get("domains") != signature:
                 progress = {"domains": signature}
+            now = time.time()
+            if progress.get("done"):
+                due = progress.get("repass_at")
+                if (type(due) not in (int, float) or not math.isfinite(due)
+                        or due > now + _STORAGE_ACTIVATION_REPASS_SECONDS):
+                    # 兼容无时钟的旧账本和时钟回拨；正常重启不续期。
+                    progress["repass_at"] = now + _STORAGE_ACTIVATION_REPASS_SECONDS
+                    with db:
+                        control.write(db, "progress", progress)
+                if now >= progress["repass_at"]:
+                    # 即使本片主户再次失败并直接进入 done，也必须消费旧轮期限。
+                    progress.pop("repass_at")
+                    progress.update(main_checked=False, after=None, done=False, retry_next=False)
             self._old_drops(db, progress)
+            _enqueue_due(db, progress, now)
             queued = db.execute("SELECT rowid,owner,proofs FROM queue ORDER BY rowid LIMIT 16").fetchall()
             if progress.get("done") and (not queued or (not progress.get("main_checked")
                     and not db.execute("SELECT 1 FROM queue WHERE owner=?", (_MAIN,)).fetchone())):
-                if not self._old_end:
-                    self._settled = token
+                self._settle(db, progress, token)
                 return
             try:
                 layout = current_layout()
@@ -269,10 +352,14 @@ class Activation:
                 self._not_before = time.monotonic() + fence.STORAGE_FENCE_RECHECK_SECONDS
             else:
                 self._advance(db, progress, queued, layout)
+            if progress.get("done"):
+                progress.setdefault("repass_at", time.time() + _STORAGE_ACTIVATION_REPASS_SECONDS)
+            else:
+                progress.pop("repass_at", None)
             with db:
                 control.write(db, "progress", progress)
-            if progress.get("done") and not self._old_end and not db.execute("SELECT 1 FROM queue LIMIT 1").fetchone():
-                self._settled = token
+            if progress.get("done") and not db.execute("SELECT 1 FROM queue LIMIT 1").fetchone():
+                self._settle(db, progress, token)
 
     def _advance(self, db, progress, queued, layout):
         from ..owner_wake_discovery import OwnerHomeDiscoveryPage, OwnerHomeDiscoveryTarget
@@ -293,6 +380,8 @@ class Activation:
                 progress.update(main_checked=False, done=True, reason="main_required")
                 if queued:
                     db.execute("DELETE FROM queue WHERE rowid=?", (queued[0][0],))
+                    db.execute("UPDATE owner_rechecks SET due=? WHERE owner=?",
+                               (time.time() + _STORAGE_ACTIVATION_RETRY_SECONDS, _MAIN))
                 return
         elif not retry:
             queued = []
@@ -305,6 +394,10 @@ class Activation:
                 return None
             _canonical(owner)
             row = db.execute("SELECT rowid,proofs FROM queue WHERE owner=?", (owner,)).fetchone()
+            # 发现页可能先于该户退避截止点到达；未到期的不重放，也不丢掉已保存的凭据。
+            if not row and db.execute("SELECT 1 FROM owner_rechecks WHERE owner=? AND due>?",
+                                      (owner, time.time())).fetchone():
+                return None
             proofs = json.loads(row[1]) if row else {}
             if time.monotonic() >= deadline:
                 # 发现页已越过本户；以原队列承接未执行项，保留原证明和已发布的状态。
@@ -344,7 +437,7 @@ class Activation:
             owner, code, proofs, rowid, details = item
             if rowid is not None:
                 db.execute("DELETE FROM queue WHERE owner=? AND rowid=?", (owner, rowid))
-            if code is None or any(c in control.RETRY or c in control.RECHECK for c in (code, *details.values())):
+            if code is None or code in control.RETRY or code in control.RECHECK:
                 db.execute("""INSERT INTO queue VALUES(?,?) ON CONFLICT(owner)
                               DO UPDATE SET proofs=excluded.proofs""", (owner, json.dumps(proofs)))
             if code is None:
@@ -352,7 +445,7 @@ class Activation:
                 continue
             if code != "ready":
                 progress["reason"] = code
-            control.record(db, owner, code, details)
+            _record(db, owner, code, details, proofs)
             progress["visited"] = progress.get("visited", 0) + 1
         # 留源不是成功。K1 已完成导入并明确不退源时，只放行独立域；主户仍须当场复核升代。
         main_ready = first and results and results[0] and results[0][1] == "ready"
@@ -361,7 +454,7 @@ class Activation:
             confirmed = {"ready", "RETIRE_SOURCE_KEPT"}
             main_ready = bool(confirmed.intersection(checked)) and all(c == "idle" or c in confirmed for c in checked)
         if first and (not main_ready or not _raised(main)):
-            # 不越过本地主用户。非瞬时失败只由新的脏事件唤醒。
+            # 不越过本地主用户；延期复查只由主户到期、主动通知或下轮发现唤醒。
             progress.update(main_checked=False, done=True)
             if not results or progress["reason"] == "ready":
                 progress["reason"] = "main_required"
