@@ -268,16 +268,37 @@ def _retire_proof(db, ticket, spec, grant, name, stamp):
     return core_state._restore_intent(spec.root, grant.domain, ticket.epoch, name, stamp, saved[0])
 
 
-def _retire_error(reason, name, ticket):
-    error = OwnerStateError("OWNER_STATE_EXPORT_RETIRE_IN_PROGRESS")
-    if reason in {"RETIRE_ASIDE_UNVERIFIED", "RETIRE_ASIDE_FOREIGN"}:
-        kept = f"{name}.retiring-{ticket.epoch}"
-        error.args = (f"{error.code}：已保留暂存文件 {kept}（{reason}），其中可能有尚未导入的写入。"
-                      "请由该用户核对后决定保留还是丢弃，单独重跑命令无法解决。",)
-    else:
-        error.args = (f"{error.code}：旧件退源尚未完成（{reason}），进度已保留。"
-                      "再次运行 storage export-back --all 将从这里继续。",)
-    return error
+class RetireBlocked(OwnerStateError):
+    """只交付经核实的结构化退源事实；调用方不解析异常正文。"""
+
+    def __init__(self, reason, name, ticket, root, domain):
+        from .core_state import CoreStateMigration
+        from .owner_resolver import _owner_id, owner_identity_from_owner_id
+
+        super().__init__("OWNER_STATE_EXPORT_RETIRE_IN_PROGRESS")
+        # _owner 核实过两种目录布局；仅重建规范编号，绝不回传绝对路径。
+        owner = "/".join(root.parts[-2:] if root.parent.name == "local" else root.parts[-4:])
+        self.owner = _owner_id(owner_identity_from_owner_id(owner))
+        if self.owner != owner:
+            raise OwnerStateError(self.code)
+        if not isinstance(reason, str) or not re.fullmatch(
+                r"(?:RETIRE|OWNER_STATE)_[A-Z0-9_]{1,64}|fenced|retiring|verified", reason):
+            reason = "RETIRE_RECHECK_REQUIRED"
+        self.reason = reason
+        self.kept_aside = None
+        if self.reason in {"RETIRE_ASIDE_UNVERIFIED", "RETIRE_ASIDE_FOREIGN"}:
+            # 只允许固定核心域声明的相对名。epoch 来自已核实、绑定本户的 ticket。
+            if any(domain is core and name == core.sources[0].pattern for core in CoreStateMigration.domains):
+                self.kept_aside = f"{name}.retiring-{ticket.epoch}"
+            kept = f" {self.kept_aside}" if self.kept_aside else ""
+            advice = (f"已保留暂存文件{kept}，其中可能有尚未导入的写入。"
+                      "请由该用户核对后决定保留还是丢弃，单独重跑命令无法解决。")
+        elif self.reason in {"RETIRE_PROOF_MISSING", "RETIRE_PROOF_CHANGED"}:
+            advice = "退源记录不一致，再次运行 storage export-back --all 也无法继续。请保留当前版本并上报。"
+        else:
+            advice = "旧件退源尚未完成，进度已保留。再次运行 storage export-back --all 将从这里继续。"
+        self.decision = f"用户 {self.owner}（{self.reason}）：{advice}"
+        self.args = (f"{self.code}：{self.decision}",)
 
 
 def _finish_retire(owner, ticket, spec, pending):
@@ -290,7 +311,7 @@ def _finish_retire(owner, ticket, spec, pending):
         with state._state(owner, ticket) as (db, _):
             _, _, remaining = _sources(db, grant, "imported")
         if any(source == name for _, source, _ in remaining):
-            raise _retire_error(result.state, name, ticket)
+            raise RetireBlocked(result.state, name, ticket, spec.root, grant.domain)
 
 
 def _header(owner, spec, *, claim=None):
@@ -345,11 +366,12 @@ def _plans(owner, ticket, spec, prior, raised, marker, *, resume=True):
                 continue
             retained, missing, unfinished = _sources(db, grant, phase)
             for _, name, stamp in unfinished:
-                _require(resume, "RETIRE_IN_PROGRESS")
+                if not resume:
+                    raise RetireBlocked("RETIRE_RECHECK_REQUIRED", name, ticket, spec.root, grant.domain)
                 try:
                     proof = _retire_proof(db, ticket, spec, grant, name, stamp)
                 except OwnerStateError as exc:
-                    raise _retire_error(exc.code, name, ticket) from exc
+                    raise RetireBlocked(exc.code, name, ticket, spec.root, grant.domain) from exc
                 pending.append((grant, name, proof))
             inputs.append((grant, _rows(db, grant.domain), retained, missing))
     if pending:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -10,11 +11,15 @@ import pytest
 from agent_py_agent.agent.common import build_identity, process_spawn
 from agent_py_agent.agent.common import installation_maintenance as install
 from agent_py_agent.agent.gateway_parts import daemon_control
+from agent_py_agent.agent.settings import load_config
+from agent_py_agent.agent.user_space import owner_state as state
 from agent_py_agent.agent.user_space import storage_activation as activation
 from agent_py_agent.agent.user_space import storage_control as control
 from agent_py_agent.agent.user_space import storage_export as export
 from agent_py_agent.agent.user_space import storage_handoff as batch
+from agent_py_agent.cli import storage_export as cli
 from agent_py_agent.cli import supervisor, update
+from agent_py_agent.tests import test_storage_retire_resume as resume
 from agent_py_agent.tests import test_storage_wiring as wiring
 
 _STOP = ("gateway", "stop", "--timeout", "10")
@@ -54,6 +59,7 @@ def app(tmp_path, monkeypatch):
     ctx.timeout = None
     ctx.unknown = None
     ctx.unit = "inactive"
+    ctx.query = supervisor._user_systemctl_output
 
     def observe(path, *, cleanup_stale):
         assert not cleanup_stale and path.parent == ctx.service
@@ -80,7 +86,7 @@ def app(tmp_path, monkeypatch):
             ctx.live.add(service)
         return SimpleNamespace(returncode=0)
 
-    def query(action):
+    def query(action, **kwargs):
         assert action == ["is-active", _UNIT]
         return ctx.unit
 
@@ -117,11 +123,11 @@ def _interrupt(patch, point, before=None):
     patch.setattr(module, method, interrupt)
 
 
-def _error(capsys, *prefix):
+def _error(capsys, *prefix, reason=None):
     assert wiring.main([*prefix, "storage", "export-back", "--all", "--json"]) == 1
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     row = rows[-1]
-    assert row["reason"] == row["step"] + "_failed"
+    assert row["reason"] == (reason or row["step"] + "_failed"), row["message"]
     assert row["code"] in row["message"] and "synthetic private detail" not in row["message"]
     return row
 
@@ -246,14 +252,31 @@ def test_uncertainty_or_prior_pending_never_grants_restart(app, monkeypatch, cap
     assert app.calls == _PAUSE
 
 
-@pytest.mark.parametrize("which", ["adapter", "pid"])
-def test_unconfirmed_intent_refuses_before_stop(app, capsys, which):
-    if which == "adapter":
-        _write(app.adapter, {"channels": [{"name": "unknown"}]})
-    else:
+@pytest.mark.parametrize(("which", "code", "check"), [
+    ("adapter", "adapter_record_unusable", "adapter_state.json"),
+    ("mixed", "adapter_record_unusable", "adapter_state.json"),
+    ("starting", "adapter_start_incomplete", "稍后"),
+    ("unit", "supervisor_unit_record_unusable", "supervisor_service.json"),
+    ("pid", "gateway_record_unusable", "gateway.pid"),
+    ("config", "service_config_unusable", "gateway_workspace"),
+])
+def test_unconfirmed_intent_refuses_before_stop(app, capsys, which, code, check):
+    if which == "pid":
         app.unknown = "gateway"
-    row = _error(capsys)
+    elif which == "unit":
+        _write(app.service / "supervisor_service.json", {"unit_name": 7})
+    elif which == "config":
+        app.config.write_text(f'my_agent_home: "{app.home}"\ngateway_workspace: "{app.package}"\n')
+    elif which == "starting":
+        _write(app.adapter, {"state": "starting"})
+    else:
+        names = ["unknown"] if which == "adapter" else ["feishu", "other"]
+        _write(app.adapter, {"channels": [{"name": name} for name in names]})
+    row = _error(capsys, reason="service_record_unusable")
     assert row["step"] == "fast_stop" and not app.calls
+    assert row["code"] == code and row["pending"] is False and row["gateway"] == "unchanged"
+    assert all(word in row["message"] for word in (check, "未停止", "当前版本"))
+    assert "快速停服未获确认" not in row["message"]
 
 
 def test_timed_out_start_is_not_confirmation(app, monkeypatch, capsys):
@@ -344,8 +367,8 @@ def test_freeze_during_slow_probe_prevents_the_next_start(app, monkeypatch, caps
             freeze()
         return result
 
-    def unit(action):
-        result = query(action)
+    def unit(action, **kwargs):
+        result = query(action, **kwargs)
         freeze()
         return result
 
@@ -358,8 +381,185 @@ def test_freeze_during_slow_probe_prevents_the_next_start(app, monkeypatch, caps
     assert "有已冻结" in row["message"] and "当前版本已恢复服务" not in row["message"]
 
 
-def test_unknown_registered_unit_refuses_before_stop(app, capsys):
+@pytest.mark.parametrize(("result", "active"), [
+    (None, False), (("", 1), False), (("", 0), True), (("deactivating", 3), True), (("failed", 3), False),
+])
+def test_registered_unit_uses_installer_query(app, capsys, monkeypatch, result, active):
+    app.live = {"gateway"}
     _write(app.service / "supervisor_service.json", {"unit_name": _UNIT})
-    app.unit = ""
-    assert _error(capsys)["step"] == "fast_stop"
-    assert not app.calls
+    monkeypatch.setattr(supervisor, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(supervisor, "shutil", SimpleNamespace(which=lambda _: "fake-unit" if result else None))
+
+    def query(argv, **kwargs):
+        assert argv == ["fake-unit", "--user", "is-active", _UNIT] and result
+        output, rc = ("inactive", 3) if app.calls else result
+        return SimpleNamespace(stdout=output, returncode=rc)
+
+    monkeypatch.setattr(supervisor, "spawn_run", query)
+    monkeypatch.setattr(supervisor, "_user_systemctl_output", app.query)
+    assert app.query(["is-active", _UNIT]) == (result[0] if result else "")
+    _interrupt(monkeypatch, "discover")
+    assert _error(capsys)["gateway"] == "running"
+    expected = [_STOP, _START]
+    if active:
+        expected = [("stop", _UNIT), *expected, ("start", _UNIT)]
+    assert app.calls == expected
+
+
+@pytest.mark.parametrize("channel", ["feishu", "all"])
+def test_starting_adapter_can_resume(app, monkeypatch, capsys, channel):
+    _write(app.adapter, {"state": "starting", "requested_channel": channel})
+    _interrupt(monkeypatch, "wal")
+    assert _error(capsys)["gateway"] == "running"
+    assert app.calls == [*_PAUSE, _START, (*_RESUME[1][:-1], channel), _RESUME[2]]
+
+
+@pytest.mark.parametrize("owner", ["10001", '"10001"'])
+def test_paths_agree_with_loaded_config(app, owner):
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        home_paths_with_owner,
+        owner_identity_from_config,
+        resolve_owner_home,
+    )
+    from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+
+    app.config.write_text(f'my_agent_home: "{app.home}"\nmy_agent_owner_provider: feishu\n'
+                          f'my_agent_owner_kind: user\nmy_agent_owner_id: {owner}\ngateway_workspace:\n')
+    config = load_config(app.config)
+    base = home_paths(app.home)
+    user = resolve_owner_home(base.root, owner_identity_from_config(config))
+    expected = runtime_paths_for_agent(config, user.home_dir, home_paths_with_owner(base, user))
+    assert cli._service_paths(cli.package_scope(app.prefix)).root == expected["gateway_workspace"]
+
+
+def _maintenance(app, delta):
+    path = app.service / "maintenance_lock.json"
+    now = time.time()
+    _write(path, {"schema": "my-agent.maintenance-lock.v1", "actor": "installer", "reason": "offline_update",
+                  "created_at": now + delta - 1800, "expires_at": now + delta, "pid": 900})
+    return path
+
+
+def test_unusable_service_still_reports_prior_freeze(app, capsys):
+    _write(app.adapter, {"channels": [{"name": "unknown"}]})
+    with control.ledger(app.home) as db, db:
+        control.write(db, "pending", {"roots": [str(app.home)], "owners": []})
+    row = _error(capsys, reason="service_record_unusable")
+    assert row["pending"] is True and "有已冻结" in row["message"] and not app.calls
+
+
+@pytest.mark.parametrize("invalid", [None, "{}", "{", '{"expires_at":true}', '{"expires_at":NaN}'])
+def test_maintenance_refuses_before_any_stop(app, capsys, invalid):
+    path = _maintenance(app, 600)
+    if invalid:
+        path.write_text(invalid)
+    before = path.read_bytes()
+    row = _error(capsys, reason="service_record_unusable")
+    assert row["code"] == ("maintenance_lock_unreadable" if invalid else "maintenance_lock_active")
+    assert row["pending"] is False and row["gateway"] == "unchanged"
+    assert "安装或更新" in row["message"] and "未停止" in row["message"]
+    assert not app.calls and path.read_bytes() == before
+
+
+def test_expired_maintenance_does_not_block_or_get_removed(app):
+    path = _maintenance(app, -600)
+    before = path.read_bytes()
+    assert wiring.main(["storage", "export-back", "--all"]) == 0
+    assert app.calls == _PAUSE and path.read_bytes() == before
+
+
+@pytest.mark.parametrize("which", ["gateway", "adapter", "supervisor", "unit", "unreadable"])
+def test_lock_appears_while_probing_each_start(app, monkeypatch, capsys, which):
+    probe = daemon_control.get_running_pid_report
+    query = supervisor._user_systemctl_output
+    previous = {"gateway": 0, "adapter": 1, "supervisor": 2, "unit": 2, "unreadable": 0}[which]
+    expected = _PAUSE + _RESUME[:previous]
+    if which == "unit":
+        app.unit = "active"
+        _write(app.service / "supervisor_service.json", {"unit_name": _UNIT})
+        expected = [("stop", _UNIT), *expected]
+
+    def lock():
+        if app.calls == expected:
+            path = _maintenance(app, 600)
+            if which == "unreadable":
+                path.write_text("{")
+
+    def pid(path, **kwargs):
+        observed = probe(path, **kwargs)
+        if path.stem == ("gateway" if which == "unreadable" else which):
+            lock()
+        return observed
+
+    def unit(action, **kwargs):
+        result = query(action, **kwargs)
+        lock()
+        return result
+
+    monkeypatch.setattr(daemon_control, "get_running_pid_report", pid)
+    monkeypatch.setattr(supervisor, "_user_systemctl_output", unit)
+    _interrupt(monkeypatch, "discover")
+    row = _error(capsys)
+    assert "安装或更新" in row["message"] and "未启动" in row["message"], row["message"]
+    assert row["code"] == "InterruptedError" and row["gateway"] == ("running" if previous else "stopped")
+    assert app.calls == expected
+
+
+def test_observed_stopped_gateway_survives_restart_refusal(app, monkeypatch, capsys):
+    run = process_spawn.spawn_run
+
+    def stop(command, **kwargs):
+        result = run(command, **kwargs)
+        if app.calls == [_PAUSE[0]]:
+            app.live.discard("gateway")
+        return result
+
+    monkeypatch.setattr(process_spawn, "spawn_run", stop)
+    app.failure = _PAUSE[1]
+    app.result = wiring.fence.FenceResult("visibility_unknown")
+    row = _error(capsys)
+    assert row["gateway"] == "stopped" and app.calls == _PAUSE[:2]
+    assert "网关已停服" in row["message"]
+
+
+@pytest.mark.parametrize("reason", [
+    "RETIRE_ASIDE_UNVERIFIED", "RETIRE_ASIDE_FOREIGN", "RETIRE_PROOF_MISSING", "RETIRE_PROOF_CHANGED",
+    "RETIRE_BUDGET_EXHAUSTED", "RETIRE_LOCK_BUSY",
+])
+def test_retire_decision_reaches_cli(tmp_path, monkeypatch, capsys, reason):
+    monkeypatch.setattr(build_identity, "get_build_identity", lambda: {"version": "synthetic"})
+    monkeypatch.setattr(daemon_control, "get_running_pid_report",
+                        lambda *a, **kw: daemon_control.RunningPidReport(None))
+    ctx = resume._pending(tmp_path, monkeypatch, "renamed")
+    root = ctx.roots[1]
+    source = ctx.selected[root].sources[0].pattern
+    owner = root.relative_to(ctx.home / "owners").as_posix()
+    kept, = root.glob(source + ".retiring-*")
+    relative = kept.relative_to(root).as_posix()
+
+    if reason.startswith("RETIRE_PROOF"):
+        def refuse(*a):
+            raise state.OwnerStateError(reason)
+
+        monkeypatch.setattr(export, "_retire_proof", refuse)
+    else:
+        monkeypatch.setattr(state, "retire_source", lambda *a, **kw: state.RetireResult(reason))
+    capsys.readouterr()
+    row = _error(capsys)
+    message = row["message"]
+    assert row["code"] == "OWNER_STATE_EXPORT_RETIRE_IN_PROGRESS"
+    assert row["gateway"] == "stopped" and row["pending"] is True
+    assert row.get("owner") == owner and row.get("retire_reason") == reason, message
+    assert owner in message and reason in message and str(tmp_path) not in json.dumps(row)
+    if reason.startswith("RETIRE_ASIDE"):
+        assert row["kept_aside"] == relative and relative in message
+        assert "保留还是丢弃" in message and "重试同一命令" not in message
+        assert "停服" in message and "已冻结" in message
+    elif reason.startswith("RETIRE_PROOF"):
+        assert "kept_aside" not in row and "无法继续" in message and "上报" in message
+        assert "重试同一命令" not in message
+    else:
+        assert "kept_aside" not in row and "从这里继续" in message
+    assert wiring.main(["storage", "export-back", "--all"]) == 1
+    assert message in capsys.readouterr().out
