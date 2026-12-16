@@ -47,6 +47,9 @@ from .home_layout_v2 import owner_retention_view
 from .storage_migration import idle_foreground_window
 
 _LOG = logging.getLogger(__name__)
+_RETRY = "LOCAL_STORE_ACTIVATION_RETRY"
+_HELD = "LOCAL_STORE_ACTIVATION_HELD"
+_STORE_ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RuntimeError, IndexError, OverflowError, AttributeError)
 # 只退经核验能由完整预览接管的检索副本。不是派生 TTL 白名单，也不删除权威记录。
 _PREVIEW_SOURCES = frozenset({"conversation_message", "daily_event", "memory"})
 
@@ -89,7 +92,7 @@ class _Ticket:
     identity: str
     epoch: str
     done: bool = False
-    pin_batch: object = field(default_factory=object, repr=False, compare=False)
+    pin_batch: object | None = field(default_factory=object, repr=False, compare=False)
     deadline_s: float = field(default=float("inf"), repr=False, compare=False)
 
     # 原位域主动接入写票，通用 records 不回引维护、回导模块。
@@ -155,8 +158,8 @@ def activate_workspace(root: Path, store, *, layout: RuntimeLayout):
             return _bind(root, store, epoch)
     except state.OwnerStateError as exc:
         return _refused(exc.code)
-    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RuntimeError):
-        return _refused("LOCAL_STORE_ACTIVATION_UNAVAILABLE")
+    except _STORE_ERRORS as exc:
+        return _refused(_activation_error(exc, "bind"))
 
 
 def _save(conn, cursor):
@@ -443,9 +446,13 @@ def _advance(store, ticket, now, idle):
             or state._moved_epoch(root, state.LOCAL_STORE_SHORT_BODY) != ticket.epoch):
         _rotate_batch(ticket)
         return _refused("LOCAL_STORE_GENERATION_CHANGED")
+    if isinstance(ticket.pin_batch, _UnpublishedBatch):
+        # 资格片之后才建成状态库，不能把发布前的批交给新代，也不跳过新代的资格核对。
+        ticket.pin_batch = _pin_batch(root)
+        return {"state": "yielded"}
     view, errors = owner_retention_view(root), []
     # 排队或换线程后不借旧票。前奏计入整拍，只有真正开始验源时才领引用片。
-    ticket.pin_batch = _pin_batch(root)
+    ticket.pin_batch = object() if ticket.pin_batch is None else _pin_batch(root)
     if not idle():
         return {"state": "yielded"}
     budget = _slice_budget(ticket)
@@ -486,6 +493,24 @@ def _failure_site(exc):
     while trace.tb_next:
         trace = trace.tb_next
     return f"{type(exc).__name__}@{Path(trace.tb_frame.f_code.co_filename).name}:{trace.tb_lineno}"
+
+
+def _activation_error(exc, stage):
+    # 重试只依据原生码或投影层的明确判定。清理也失败时，不能只拿首因的 BUSY 作证。
+    retry = False
+    if getattr(exc, "sqlite_cleanup_error", None) is None:
+        if isinstance(exc, ProjectionReadUnavailableError):
+            retry = (exc.retryable and classify_sqlite_operational_error(exc) != "integrity_review"
+                     and getattr(exc.__cause__, "sqlite_cleanup_error", None) is None)
+        elif isinstance(exc, sqlite3.Error):
+            retry = (classify_sqlite_operational_error(exc) == "bounded_backoff"
+                     or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT)
+        else:
+            retry = isinstance(exc, (BlockingIOError, InterruptedError, TimeoutError))
+    reason = _RETRY if retry else _HELD
+    _LOG.info("local_store_activation stage=%s reason=%s error=%s cause=%s", stage, reason,
+              _failure_site(exc), _failure_site(exc.__cause__) if exc.__cause__ else "-")
+    return reason
 
 
 def retire_owner_short_bodies(root: Path, store, *, now: datetime):
@@ -541,6 +566,11 @@ def _workspaces(root):
 _PIN_BATCHES = local()
 
 
+class _UnpublishedBatch:
+    """取资格批时还没有状态库。只携带阶段，不含引用或授权。"""
+    __slots__ = ()
+
+
 def _pin_file_identity(info, *, owner_root):
     # 根目录的 ctime 会随账本替换变化。无出生戳时单靠 dev/ino 无法排除重建后复用。
     born = getattr(info, "st_birthtime_ns", None) or getattr(info, "st_birthtime", None)
@@ -576,11 +606,36 @@ def _pin_batch(root):
     generation = (os.getpid(), identity(root), identity(runtime_db_path(root)),
                   identity(root / state._FILE), ref(managed) if managed is not None else None)
     if previous != generation or generation[1] is None:
-        token = object()
+        token = _UnpublishedBatch() if generation[3] is None else object()
     batches[root] = generation, token
     if len(batches) > state._OWNER_STATE_MAX_ENTRIES:
         batches.popitem(last=False)
     return token
+
+
+@dataclass
+class _WorkspacePlan:
+    """只记本户负面提示。丢弃或重启只会提早复查，绝不跳过新一轮的核验。"""
+    visit: int = 0
+    held: dict[Path, tuple[int, int, bool]] = field(default_factory=dict)
+    after: Path | None = None
+    recheck_at: int = 0
+    inventory_delay: int = 1
+    fresh_pins: bool = False
+
+    def postpone(self, path, readable):
+        delay = min(64, self.held.get(path, (1, 0, False))[0] * 2)
+        self.held[path] = delay, self.visit + delay, readable
+
+    def order(self, paths):
+        # 只保留当前有界清单中的库，失败库下次排到其他库之后。
+        if self.held:
+            current = set(paths)
+            self.held = {k: v for k, v in self.held.items() if k in current}
+        if self.after in paths:
+            split = paths.index(self.after) + 1
+            return paths[split:] + paths[:split]
+        return paths
 
 
 @dataclass
@@ -591,53 +646,107 @@ class WorkspacePass:
     selected: Path | None = None
     more: bool = False
     batch: object = field(default_factory=object)
+    plan: _WorkspacePlan = field(default_factory=_WorkspacePlan)
+    retry: bool = False
+
+    def _reject(self, path, reason, *, readable=True):
+        if reason == _RETRY:
+            self.retry = True
+        else:
+            self.plan.postpone(path, readable)
+        return reason
+
+    def _remaining(self):
+        if self.retry:
+            return _RETRY
+        if self.plan.held:
+            # 已经没有可前进的库时，空片不再反复枚举目录、打开健康库或索取引用片。
+            self.plan.recheck_at = min(due for _, due, _ in self.plan.held.values())
+            return _HELD
+        return "imported"
 
     def check(self, root):
         from ..io.readonly_sqlite import readonly_sqlite_connection
 
+        self.plan.visit += 1
+        if self.plan.visit < self.plan.recheck_at:
+            return _HELD
         paths = _workspaces(root)
         if not paths:
             return "idle"
-        large = []
+        candidates = []
         pending = False
-        for path in paths:
-            with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as conn:
-                conn.execute("BEGIN")
-                if downgrade_pending(conn):
-                    return FTS_PENDING
-                if conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone():
-                    large.append(path)
+        for path in self.plan.order(paths):
+            _, due, had_metadata = self.plan.held.get(path, (0, 0, False))
+            if due > self.plan.visit and not had_metadata:
+                continue
+            readable = False
+            try:
+                with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as conn:
+                    conn.execute("BEGIN")
+                    if downgrade_pending(conn):
+                        return FTS_PENDING
+                    # 已能查到降级登记的库，即使正文处于退避，也不能跳过整户降级门。
+                    if due > self.plan.visit:
+                        continue
+                    readable = True
+                    large = bool(conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone())
                     # 只可提前拒绝。下方仍用本次实取的保护集重核，删除事务内也要再核。
-                    if not records._projection_ready(conn, None):
-                        pending = True
-                raw = _read_local_state(conn, records.SHORT_BODY_CURSOR)
-                if raw is None or json.loads(raw)["complete"] is not True:
-                    if self.selected is None:
-                        self.selected = path
-                    else:
-                        self.more = True
+                    waiting = large and not records._projection_ready(conn, None)
+                    raw = _read_local_state(conn, records.SHORT_BODY_CURSOR)
+                    complete = False if raw is None else json.loads(raw)["complete"]
+                    if type(complete) is not bool:
+                        raise ValueError("invalid_short_body_cursor")
+                # 包含离开只读上下文时的代际复核；失败的库不能被选中。
+                candidates.append((path, large, complete))
+                pending |= waiting
+            except state.OwnerStateError:
+                raise
+            except _STORE_ERRORS as exc:
+                self._reject(path, _activation_error(exc, "inspect"), readable=readable)
         if pending:
             return "LOCAL_STORE_PROJECTION_PENDING"
+        if not candidates:
+            return self._remaining()
         self.batch = _pin_batch(root)
         now = datetime.now(timezone.utc)
         view, errors = owner_retention_view(root), []
+        # 退避到期时只在该拍独立复核一次，避免热批快扫反复推迟绑定；未完下拍共享续验。
+        due = self.plan.held and self.plan.visit == self.plan.recheck_at
         pins, complete = current_retention_pins(view, (), errors, now=now,
-                                                scan_budget=RetentionScanBudget.default(), batch=self.batch)
+                                                scan_budget=RetentionScanBudget.default(),
+                                                batch=object() if due else self.batch)
         if not complete or errors or not pins.complete:
             if errors:
                 return errors[0].error_code
             return "legal_hold" if getattr(pins, "deferred_reason", "") == "legal_hold" else "references_pending"
-        if large:
-            protected = frozenset(_derived_owner_pin_ids(view, pins))
-            plan = records._DerivedPrunePlan(now.timestamp() - 7 * 86400, records.DERIVED_PRUNABLE_SOURCE_TYPES,
-                                            protected, protected, 0)
-            for path in large:
-                with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as conn:
-                    conn.execute("BEGIN")
-                    if not records._projection_ready(conn, plan):
-                        return "LOCAL_STORE_PROJECTION_PENDING"
-        # 全部已有完成断点时仍须经原绑定核代；完成标记不能自行授予激活权。
-        self.selected = self.selected or paths[0]
+        plan = None
+        for path, large, done in candidates:
+            if large:
+                if plan is None:
+                    protected = frozenset(_derived_owner_pin_ids(view, pins))
+                    plan = records._DerivedPrunePlan(now.timestamp() - 7 * 86400, records.DERIVED_PRUNABLE_SOURCE_TYPES,
+                                                    protected, protected, 0)
+                try:
+                    with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as conn:
+                        conn.execute("BEGIN")
+                        if not records._projection_ready(conn, plan):
+                            return "LOCAL_STORE_PROJECTION_PENDING"
+                except state.OwnerStateError:
+                    raise
+                except _STORE_ERRORS as exc:
+                    self._reject(path, _activation_error(exc, "projection"))
+                    continue
+            if not done or path in self.plan.held:
+                if self.selected is None:
+                    self.selected = path
+                else:
+                    self.more = True
+        if self.selected is None:
+            if self.retry or self.plan.held:
+                return self._remaining()
+            # 全部已有完成断点时仍须经原绑定核代；完成标记不能自行授予激活权。
+            self.selected = candidates[0][0]
         return "ready"
 
 
@@ -645,13 +754,16 @@ def eligible(root, *, work=None):
     work = work or WorkspacePass()
     try:
         work.reason = work.check(root)
+        if work.reason != _HELD:
+            work.plan.inventory_delay = 1
     except state.OwnerStateError as exc:
         work.reason = exc.code
-    except (OSError, ValueError, sqlite3.Error, RuntimeError, TypeError, KeyError) as exc:
-        work.reason = "busy" if (isinstance(exc, (BlockingIOError, TimeoutError))
-                                  or isinstance(exc, ProjectionReadUnavailableError) and exc.retryable
-                                  or isinstance(exc, sqlite3.Error) and state._sqlite_busy(exc)) else (
-                                      "LOCAL_STORE_ACTIVATION_UNAVAILABLE")
+    except _STORE_ERRORS as exc:
+        work.reason = _activation_error(exc, "eligibility")
+        if work.reason == _HELD:
+            # 未定位到库时不借用半份清单；退避后从完整盘点重新开始。
+            work.plan.inventory_delay = min(64, work.plan.inventory_delay * 2)
+            work.plan.recheck_at = work.plan.visit + work.plan.inventory_delay
     return work.reason == "ready"
 
 
@@ -665,6 +777,12 @@ def activate_stores(root, *, ready, proof_for, deadline_s, work):
     def result(code):
         return {state.LOCAL_STORE_SHORT_BODY.name: (state.Result(code), None)}
 
+    def deferred(code):
+        if code in {_HELD, _RETRY, "LOCAL_STORE_RETIRE_UNAVAILABLE"}:
+            work.plan.after = work.selected
+            code = work._reject(work.selected, _RETRY if code == _RETRY else _HELD)
+        return result(code)
+
     if ready is not True or work.layout is None or work.reason != "ready" or work.selected is None:
         return result("LOCAL_STORE_FENCE_NOT_READY")
     if monotonic() >= deadline_s:
@@ -673,18 +791,25 @@ def activate_stores(root, *, ready, proof_for, deadline_s, work):
         return result("LOCAL_STORE_WORKSPACE_CHANGED")
     timeout = _LOCAL_CONNECTION_TIMEOUT.set(0.0)
     try:
-        with _FTS_BATCH_LIMITS.set((STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_BYTES, deadline_s)):
-            store = LocalStore(work.selected)
+        try:
+            with _FTS_BATCH_LIMITS.set((STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_BYTES, deadline_s)):
+                store = LocalStore(work.selected)
+        except state.OwnerStateError as exc:
+            return result(exc.code)
+        except _STORE_ERRORS as exc:
+            return deferred(_activation_error(exc, "open"))
         bound = activate_workspace(root, store, layout=work.layout)
         if bound["state"] != "active":
-            return result(bound["reason"])
-        # 只把本次引用批身份传给同户短件票；退役入口仍会重新核验来源、降级、代际与投影。
-        store._short_body_ticket.pin_batch = work.batch
+            return deferred(bound["reason"])
+        # 热来源要求重核时，None 表示本片进通道后领独立新令牌；跨片仍交还共享批续进。
+        store._short_body_ticket.pin_batch = None if work.plan.fresh_pins else work.batch
         store._short_body_ticket.deadline_s = deadline_s
         outcome = retire_owner_short_bodies(root, store, now=datetime.now(timezone.utc))
+        work.plan.fresh_pins = outcome["state"] == "references_pending" and not work.plan.fresh_pins
         if outcome["state"] == "complete":
-            return result("more" if work.more else "imported")
-        return result(outcome.get("reason", outcome["state"]))
+            work.plan.held.pop(work.selected, None)
+            return result("more" if work.more else work._remaining())
+        return deferred(outcome.get("reason", outcome["state"]))
     finally:
         _LOCAL_CONNECTION_TIMEOUT.reset(timeout)
 

@@ -142,8 +142,24 @@ def test_later_write_does_not_certify_an_older_unwitnessed_image(home):
                      expected_rev=revision, expected_epoch=epoch, ready=True)
     with core.writer(path, domain) as current:
         current.update(lambda doc: {**doc, "later": 2})
-    activation.Activation(home).tick()
-    result = control.status(home)["domains"][domain.name]
-    assert result["state"] == "failed" and result["reason"] == "RETIRE_MERGED_IMAGE_UNVERIFIED"
+    peer = ensure_owner_home(home, OwnerIdentity.provider_user("feishu", "example"))
+    _seed(peer.home_dir)
+    runner = activation.Activation(home)
+    for _ in range(12):
+        runner.tick()
+        if runner.idle:
+            break
+    report = control.status(home)
+    result = report["domains"][domain.name]
+    assert report["counts"]["feishu"]["activated"] == 1, result
+    assert report["counts"]["local"] == {"activated": 0, "dormant": 1, "failed": 0}
+    assert result["state"] == "dormant" and result["reason"] == "RETIRE_SOURCE_KEPT"
+    assert "保留原件" in result["message"] and "无需操作" in result["message"]
+    assert all(report["domains"][d.name]["reason"] == "ready" for d in core.DOMAINS if d is not domain)
+    assert runner.idle
+    # 控制层留源并非给断链补签。底层再次按真实凭据退源仍须拒绝。
+    proof = control.ENABLED[0].proof_for(root, domain, None)
+    denied = state.retire_source(root, domain, ready=True, proof=proof, deadline_s=time.monotonic()+10)
+    assert denied.state == "RETIRE_MERGED_IMAGE_UNVERIFIED"
     assert path.read_bytes() == original
     assert _payload(root, domain) == {"example": "来源", "legacy": 1, "later": 2}

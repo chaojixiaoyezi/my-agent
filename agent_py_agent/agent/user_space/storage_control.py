@@ -84,7 +84,9 @@ REASONS = {
     "LOCAL_STORE_FENCE_NOT_READY": "工作区运行时盘点未通过，稍后复查。",
     "LOCAL_STORE_OWNER_WITNESS_REQUIRED": "本户还没有已确认的状态库，暂不激活。",
     "LOCAL_STORE_MUTATION_GATE_UNAVAILABLE": "未核实原有写入锁，保留正文，等待维护修复。",
-    "LOCAL_STORE_ACTIVATION_UNAVAILABLE": "工作区核验未完成，暂不迁移。",
+    "LOCAL_STORE_ACTIVATION_UNAVAILABLE": "工作区核验未完成，将重新盘点。",
+    "LOCAL_STORE_ACTIVATION_RETRY": "工作区正忙或读取中断，保留原件，下一片重新核验。",
+    "LOCAL_STORE_ACTIVATION_HELD": "工作区暂不能核实，保留原件，其他可用库继续处理；系统将间隔复查。",
     "LOCAL_STORE_RETIRE_UNAVAILABLE": "短正文核验失败，保留原件，等待复核。",
     "LOCAL_STORE_GENERATION_CHANGED": "工作区代际变化，等待重新核验。",
     "LOCAL_STORE_REGISTRATION_PENDING": "工作区尚未登记，稍后复查。",
@@ -103,6 +105,7 @@ REASONS = {
     "RETIRE_ASIDE_UNVERSIONED": "暂存件版本无法确认，保留原件，等待核对。",
     "RETIRE_MERGED_IMAGE_CHANGED": "签发凭据后状态已更新，保留原件，下一片自动复核来源和最新状态后重试。",
     "RETIRE_MERGED_IMAGE_UNVERIFIED": "状态与已确认的写入记录不符，保留原件，暂停退源并核验写入记录。",
+    "RETIRE_SOURCE_KEPT": "已有写入与凭据不连续，已保留原件，不再退源，无需操作。",
     "OWNER_STATE_PERMISSION_DENIED": "来源归属或权限不符，等待核实原件。",
     "activation_failed": "域核验未通过，保留记录，等待所属域确认。",
     "handoff_pending": "导回尚未交接，请保持停写并由新版续办。",
@@ -110,7 +113,10 @@ REASONS = {
 }
 DISCOVERY = {"ready", "old_runtime_alive", "unattributed", "identity_changed",
              "visibility_unknown", "inventory_gap"}
-RETRY = {"OWNER_STATE_READ_BUSY", "more", "yielded", "foreground", "references_pending", "LOCAL_STORE_FENCE_NOT_READY",
+# 仅给延期复查留队，不把未核实的原件当成瞬态错误重放。
+RECHECK = {"LOCAL_STORE_ACTIVATION_HELD"}
+RETRY = {"LOCAL_STORE_ACTIVATION_RETRY", "OWNER_STATE_READ_BUSY", "more", "yielded", "foreground",
+         "references_pending", "LOCAL_STORE_FENCE_NOT_READY",
          "LOCAL_STORE_PROJECTION_PENDING", "LOCAL_STORE_FTS_DOWNGRADE_PENDING", "LOCAL_STORE_REGISTRATION_PENDING",
          "MEMORY_RETENTION_PIN_SOURCE_CHANGED", "busy", "delta_pending", "RETIRE_SOURCE_REAPPEARED", "RETIRE_SOURCE_CHANGED",
          "RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED", "RETIRE_MERGED_IMAGE_CHANGED"}
@@ -207,7 +213,7 @@ def pending(home):
 def bucket(code):
     if code == "ready":
         return "activated"
-    if code in RETRY or code in {"idle", "not_started", "legal_hold"}:
+    if code in RETRY or code in RECHECK or code in {"idle", "not_started", "legal_hold", "RETIRE_SOURCE_KEPT"}:
         return "dormant"
     return "failed"
 
@@ -253,7 +259,11 @@ def owner_status_line(home):
 
 def render_domains(data):
     labels = {"activated": "已激活", "dormant": "待处理", "failed": "暂停"}
-    return "\n".join(f"存储 · {_LABELS.get(name, name)}：{labels[item['state']]}，{item['message']}"
+
+    def label(item):
+        return "保留" if item["reason"] == "RETIRE_SOURCE_KEPT" else labels[item["state"]]
+
+    return "\n".join(f"存储 · {_LABELS.get(name, name)}：{label(item)}，{item['message']}"
                      for name, item in data["domains"].items())
 
 
