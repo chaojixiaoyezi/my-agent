@@ -104,7 +104,7 @@ def test_main_body_backoff_does_not_revoke_core_readiness_or_restart_a_page(ctx,
     assert control.status(ctx.home)["counts"]["feishu"]["activated"] == 2
 
 
-def _deferred_main(ctx, monkeypatch, case):
+def _deferred_main(ctx, monkeypatch, case, *, notices=2):
     migration = cycle.bodies.LocalStoreMigration
     eligible = migration.eligible
     visits = {root: [] for root in ctx.roots}
@@ -141,8 +141,8 @@ def _deferred_main(ctx, monkeypatch, case):
                           (ctx.now + 3600, _MAIN)).rowcount == 1
     ctx.runner = activation.Activation(ctx.home)
     if case == "busy":
-        # 独立于每日重扫，两个通知已入队，第一拍就要重验主户的头。
-        for owner in cycle.OWNERS[1:]:
+        # 独立于每日重扫，通知已入队，第一拍就要重验主户的头。
+        for owner in cycle.OWNERS[1:1 + notices]:
             ctx.runner.notify(owner)
     for calls in visits.values():
         calls.clear()
@@ -175,7 +175,133 @@ def test_deferred_main_only_waits_for_its_own_bodies(ctx, monkeypatch, case, exp
     assert first == (expected, expected), (first, initial["reason"], initial["cursor"])
     assert initial["reason"] != "main_required"
     if expected:
-        assert not initial["cursor"]["done"]
+        # 日常通知不能撤销上一轮完成；已经到期的每日重扫则确实尚未完成。
+        assert initial["cursor"]["done"] is (case == "busy")
+
+
+@pytest.mark.parametrize("case", ["once", "denied", "burst", "slice_due"])
+def test_header_retry_preserves_completed_round_and_paces_discovery(ctx, monkeypatch, case):
+    from agent_py_agent.agent.memory_store import retention_scan_budget
+
+    visits = _deferred_main(ctx, monkeypatch, "busy", notices=1)
+    start, clock = ctx.now, time.monotonic()
+    spent = 0.0
+
+    def monotonic():
+        return clock + (ctx.now - start) + spent
+
+    # 只换三个模块的本地时钟引用，不改全局 time。让真实引用片不受机器忙闲影响。
+    monkeypatch.setattr(activation.time, "monotonic", monotonic)
+    monkeypatch.setattr(retention_scan_budget, "time", activation.time)
+    monkeypatch.setattr(cycle.bodies, "monotonic", monotonic)
+    if case == "slice_due":
+        pins = cycle.bodies.current_retention_pins
+
+        def spend_slice(*args, **kwargs):
+            nonlocal spent
+            if ctx.now == start + 185 and not spent:
+                # 第二次读头已成功。只令甲刚领到的引用片到期，仍由实际核验和调度决定是否续办。
+                budget = kwargs["scan_budget"]
+                assert not budget.exhausted()
+                spent = retention_scan_budget.RETENTION_SCAN_SLICE_MS / 1000
+                assert budget.exhausted()
+            return pins(*args, **kwargs)
+
+        monkeypatch.setattr(cycle.bodies, "current_retention_pins", spend_slice)
+    with control.snapshot(ctx.home) as db:
+        repass = control.read(db, "progress")["repass_at"]
+    raised = activation._raised
+    burst = case in ("burst", "slice_due")
+    remaining = 5 if burst else 1
+
+    def header(root):
+        nonlocal remaining
+        if root == ctx.roots[0]:
+            if case == "denied":
+                if ctx.now < start + 3600:
+                    raise PermissionError
+            elif remaining:
+                remaining -= 1
+                busy = sqlite3.OperationalError("busy")
+                busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise busy
+        return raised(root)
+
+    scan, write = Mock(wraps=activation.discover), Mock(wraps=control.write)
+    pages = Mock(wraps=discovery.discover_owner_home_page)
+    monkeypatch.setattr(discovery, "discover_owner_home_page", pages)
+    monkeypatch.setattr(activation, "_raised", header)
+    monkeypatch.setattr(activation, "discover", scan)
+    monkeypatch.setattr(control, "write", write)
+    if case == "denied":
+        beats = [*range(20), 3599, 3600]
+        expected = [0, 3600]
+    elif burst:
+        # 头三次下一拍再试，第 4、5 次等 60、120 秒。成功后另一条通知重新有短重试。
+        beats = [0, 1, 2, 3, 4, 62, 63, 64, 182, 183, 184, 185, 186]
+        expected = [0, 1, 2, 3, 63, 183, 184, 185]
+        if case == "slice_due":
+            expected.append(186)
+    else:
+        beats = [0, 1, 2, 3]
+        expected = [0, 1]
+
+    # 记录通知前后的排队和正文重试事实；不读取证明或正文。
+    def own_status(db):
+        queue = tuple(cycle.OWNERS.index(key) for key, in db.execute("SELECT owner FROM queue ORDER BY rowid"))
+        reason, due, delay = db.execute(
+            """SELECT r.reason,c.due,c.delay FROM results r LEFT JOIN owner_rechecks c ON c.owner=r.owner
+               WHERE r.owner=?""", (cycle.OWNERS[1],)).fetchone()
+        short = control.read(db, "domains:" + cycle.OWNERS[1])[cycle.SHORT.name]
+        return queue, reason, short, due, delay
+
+    scans, writes, rounds, settled, ledger = [], [], [], [], {}
+    for second in beats:
+        ctx.now = start + second
+        if second == 184:
+            remaining = 1
+            ctx.runner.notify(cycle.OWNERS[1])
+            with control.snapshot(ctx.home) as db:
+                ledger["notify"] = own_status(db)
+        ctx.runner.tick()
+        scans.extend([second] * scan.call_count)
+        writes.extend(second for args, _ in write.call_args_list if args[1] == "progress")
+        scan.reset_mock()
+        write.reset_mock()
+        if ctx.runner.idle:
+            settled.append(second)
+        with control.snapshot(ctx.home) as db:
+            progress = control.read(db, "progress")
+            rounds.append((progress["done"], progress["main_checked"], progress.get("repass_at")))
+            ledger[second] = own_status(db)
+            if second == 0:
+                first = progress["reason"]
+            queued = db.execute("SELECT 1 FROM queue WHERE owner=?", (cycle.OWNERS[1],)).fetchone()
+    actual = [[t - start for t in visits[root]] for root in ctx.roots]
+    trace = f"{scans=} {writes=} {actual=} rounds={set(rounds)} {repass=}"
+    trace += f" pages={pages.call_count} {ledger=}"
+    assert pages.call_count == 0, trace
+    assert scans == writes == expected, trace
+    if case == "denied":
+        assert actual == [[3600], [], []] and settled == beats[:-1], trace
+        assert set(rounds[:-1]) == {(True, False, repass)}
+        assert first == "main_required" and queued
+    else:
+        cleared = ((), "ready", "ready", None, None)
+        notified = ((1,), "ready", "ready", None, None)
+        assert ledger[0] == notified, trace
+        expected_visits = [183, 185] if burst else [1]
+        if burst:
+            assert ledger[183] == ledger[186] == cleared, trace
+            assert ledger["notify"] == ledger[184] == notified, trace
+            if case == "slice_due":
+                assert spent and ledger[185] == ((1,), "references_pending", "references_pending", None, 1), trace
+                expected_visits.append(186)
+            else:
+                assert ledger[185] == cleared, trace
+        assert actual == [[], expected_visits, []], trace
+        assert set(rounds) == {(True, True, repass)}, trace
+        assert first == "updating" and ctx.runner.idle and not queued
 
 
 @pytest.mark.parametrize("case", ["lowered", "incomplete", "idle"])

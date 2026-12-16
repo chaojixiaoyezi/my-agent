@@ -283,20 +283,25 @@ class RetireBlocked(OwnerStateError):
             raise OwnerStateError(self.code)
         if not isinstance(reason, str) or not re.fullmatch(
                 r"(?:RETIRE|OWNER_STATE)_[A-Z0-9_]{1,64}|fenced|retiring|verified", reason):
-            reason = "RETIRE_RECHECK_REQUIRED"
+            reason = "RETIRE_CHECK_UNVERIFIED"
         self.reason = reason
         self.kept_aside = None
-        if self.reason in {"RETIRE_ASIDE_UNVERIFIED", "RETIRE_ASIDE_FOREIGN"}:
+        if self.reason in {"RETIRE_ASIDE_UNVERIFIED", "RETIRE_ASIDE_FOREIGN",
+                           "RETIRE_ASIDE_UNVERSIONED", "RETIRE_ASIDE_INVALID"}:
             # 只允许固定核心域声明的相对名。epoch 来自已核实、绑定本户的 ticket。
             if any(domain is core and name == core.sources[0].pattern for core in CoreStateMigration.domains):
                 self.kept_aside = f"{name}.retiring-{ticket.epoch}"
             kept = f" {self.kept_aside}" if self.kept_aside else ""
-            advice = (f"已保留暂存文件{kept}，其中可能有尚未导入的写入。"
-                      "请由该用户核对后决定保留还是丢弃，单独重跑命令无法解决。")
-        elif self.reason in {"RETIRE_PROOF_MISSING", "RETIRE_PROOF_CHANGED"}:
-            advice = "退源记录不一致，再次运行 storage export-back --all 也无法继续。请保留当前版本并上报。"
-        else:
+            advice = (f"已保留暂存文件{kept}，其中可能有尚未导入的新数据。"
+                      "系统无法判断能否丢弃该文件，重跑命令也无法解决。"
+                      "不要删除或移动它，否则无法在原位置核对来源。请管理员将本条消息交给维护人员。")
+        # 维护任务可以重新取证，冻结批次不能。例如 RETIRE_PROOF_CHANGED 不可按维护重试码处理。
+        elif self.reason in {"RETIRE_BUDGET_EXHAUSTED", "RETIRE_LOCK_BUSY", "RETIRE_RECHECK_REQUIRED",
+                             "OWNER_STATE_READ_BUSY", "fenced", "retiring", "verified"}:
             advice = "旧件退源尚未完成，进度已保留。再次运行 storage export-back --all 将从这里继续。"
+        else:
+            advice = ("退源记录或来源状态异常，再次运行 storage export-back --all 也无法继续。"
+                      "请管理员保留现状，将本条消息交给维护人员。")
         self.decision = f"用户 {self.owner}（{self.reason}）：{advice}"
         self.args = (f"{self.code}：{self.decision}",)
 

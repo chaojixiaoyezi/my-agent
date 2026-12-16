@@ -239,6 +239,13 @@ def _enqueue_due(db, progress, now):
             db.executemany("UPDATE owner_rechecks SET due=NULL WHERE owner=?", ((k,) for k, _ in due))
 
 
+def _retry_delay(previous):
+    # 1..3 表示立即重试的次数，此后才是等待秒数；共用同一套有界节拍。
+    if previous < _IMMEDIATE_RETRY_COUNT:
+        return previous + 1
+    return min(max(_FIRST_RETRY_SECONDS, previous * 2), _STORAGE_ACTIVATION_RETRY_SECONDS)
+
+
 def _record(db, owner, code, details, proofs):
     # record 用 REPLACE；旧结果及其外键行在同一事务内被替换。
     failed = control.bucket(code) == "failed"
@@ -251,10 +258,8 @@ def _record(db, owner, code, details, proofs):
             _LOG.warning("storage_activation deferred reason=%s", code)
             delay = min(row[0] * 2, _STORAGE_ACTIVATION_REPASS_SECONDS) if row else _STORAGE_ACTIVATION_RETRY_SECONDS
         else:
-            # due=NULL 表示已经排队。只有短重试用 1..3 作连续次数；定时入队后保留的是上次秒数。
-            previous = row[0] if row else 0
-            delay = (previous + 1 if previous < _IMMEDIATE_RETRY_COUNT
-                     else min(max(_FIRST_RETRY_SECONDS, previous * 2), _STORAGE_ACTIVATION_RETRY_SECONDS))
+            # due=NULL 表示已经排队；定时入队后保留的是上次秒数。
+            delay = _retry_delay(row[0] if row else 0)
         if failed or delay > _IMMEDIATE_RETRY_COUNT:
             due = time.time() + delay
     control.record(db, owner, code, details)
@@ -272,6 +277,7 @@ class Activation:
         self._settled = None
         self._wake_at = self._settled_at = 0.0
         self._not_before = 0.0
+        self._main_header_delay = 0
         self._plans = OrderedDict()
         self._old_after = 0
         self._old_end = None
@@ -411,12 +417,18 @@ class Activation:
         if not first:
             try:
                 first = not _raised(main)
-            except (OSError, ValueError, RuntimeError, sqlite3.Error):
-                if os.path.lexists(main) and _deferred_main_ready(db):
-                    # 读头失败不是未升代：保留队列与发现位置，下一拍再核实，不睡到正文到期。
-                    progress.update(main_checked=False, done=False, retry_next=bool(queued), reason="updating")
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                if state._activation_interrupted(exc) and os.path.lexists(main) and _deferred_main_ready(db):
+                    self._main_header_delay = _retry_delay(self._main_header_delay)
+                    if self._main_header_delay > _IMMEDIATE_RETRY_COUNT:
+                        self._not_before = time.monotonic() + self._main_header_delay
+                    # 已完成的轮次只欠本次通知；保留游标和重扫期限，下拍仍先核实主户。
+                    progress["reason"] = "updating"
+                    if not progress.get("done"):
+                        progress.update(main_checked=False, retry_next=bool(queued))
                     return
                 first = True
+        self._main_header_delay = 0
         retry = bool(queued) and (progress.get("done") or progress.get("retry_next"))
         if first:
             queued = db.execute("SELECT rowid,owner,proofs FROM queue WHERE owner=?", (_MAIN,)).fetchall()

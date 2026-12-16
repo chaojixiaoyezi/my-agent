@@ -120,6 +120,7 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
                 payload["kept_aside"] = retire.kept_aside
                 if gateway == "stopped" and pending is True:
                     status = "当前版本的网关保持停服。"
+                    batch = "已冻结的导回批次仍保留。"
             closing = retire.decision
         text += f"{_CAUSES.get(code, '')}（{code}）{status}{batch}{note}{closing}"
         if getattr(args, "package", None):
@@ -444,6 +445,7 @@ def _operator_home(base, parts, *, optional):
     from ..agent.common.nofollow_fs import read_bytes_snapshot_beneath
     from ..agent.io.readonly_sqlite import _projection_directory
     from ..agent.settings.config_io import parse_simple_yaml_text
+    from ..agent.settings.defaults import default_config_value
 
     if not base.is_absolute() or ".." in base.parts:
         raise ValueError("storage_inventory_unknown")
@@ -472,6 +474,9 @@ def _operator_home(base, parts, *, optional):
         diagnostics = []
         raw = parse_simple_yaml_text(snap.content.decode("utf-8-sig"), diagnostics=diagnostics)
         value = raw.get("my_agent_home", "")
+        # 空项解析为 []，与 load_config 一样回落到字段默认值，其他非字符串仍拒绝。
+        if value == []:
+            value = default_config_value("my_agent_home")
         if diagnostics or not isinstance(value, str):
             raise ValueError("storage_inventory_unknown")
         # 与根同一次读取得到安装器选服务所用的字段，不按路径重开配置，也不保留整份配置。
