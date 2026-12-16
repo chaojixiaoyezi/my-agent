@@ -117,8 +117,8 @@ def _run_user_systemctl(actions: list[list[str]]) -> tuple[bool, list[str]]:
 
 
 # LLM: 与_run_user_systemctl同一Linux/systemctl门与15秒上限；只读查询本人user unit，无systemctl或查询异常返回空串，不改unit。
-# 函数用途: 返回一次systemctl --user只读查询的输出文本。
-def _user_systemctl_output(action: list[str]) -> str:
+# 函数用途: 默认返回原查询文本；仅回退命令对单个 is-active 采用安装器的成功退出判据。
+def _user_systemctl_output(action: list[str], *, active_on_success: bool = False) -> str:
     executable = shutil.which("systemctl") if sys.platform.startswith("linux") else None
     if not executable:
         return ""
@@ -126,6 +126,8 @@ def _user_systemctl_output(action: list[str]) -> str:
         result = spawn_run([executable, "--user", *action], capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return ""
+    if active_on_success and len(action) == 2 and action[0] == "is-active" and result.returncode == 0:
+        return "active"
     return (result.stdout or "").strip()
 
 

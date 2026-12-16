@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import stat
 from collections.abc import Callable
@@ -25,6 +26,7 @@ _MESSAGES = {
     "handed_off": "此前已交接，无需重复导回。以下仅为当时的交接记录。",
     "disabled": "迁移域未启用，未开始导回。",
     "install_unverified": "未核实安装身份或运行版本。须由已安装的新版先执行 export-back，暂不能回退。",
+    "service_record_unusable": "本次未停止任何服务，未开始导回。当前版本仍按原状态提供服务。",
     "fast_stop_failed": "快速停服未获确认，未开始导回。",
     "discover_failed": "未确认只有导回程序在运行，未开始导回。",
     "export_failed": "用户数据未能全部导回。",
@@ -32,8 +34,16 @@ _MESSAGES = {
     "handoff_failed": "交接结果尚未确认。",
 }
 
-# 只公开已定义的原因，不打印异常原文、文件名或凭据。
+# 只公开已定义的原因和固定记录名，不打印异常原文、主机路径或凭据。
 _CAUSES = {
+    "service_config_unusable": "服务配置不可用，请管理员核对 gateway_workspace 和服务所属用户。",
+    "gateway_record_unusable": "无法核实网关状态，请管理员检查 gateway.pid。",
+    "adapter_record_unusable": "无法核实适配器或其飞书通道，请管理员检查 adapter.pid 和 adapter_state.json。",
+    "adapter_start_incomplete": "适配器仍在启动，尚无可核实的通道。请稍后重试，若仍失败请检查 adapter_state.json。",
+    "supervisor_unit_record_unusable": "无法核实监护服务登记，请管理员检查 supervisor_service.json。",
+    "supervisor_record_unusable": "无法核实监护进程，请管理员检查 supervisor.pid。",
+    "maintenance_lock_active": "安装或更新正在进行，请等待维护结束后重试。",
+    "maintenance_lock_unreadable": "无法确认安装或更新已结束，请管理员检查 maintenance_lock.json。",
     "storage_wal_incomplete": "数据库日志与索引缺少一项。",
     "LOCAL_STORE_EXPORT_INVENTORY_CHANGED": "短正文清单与现件不符，无法确认最新正文完整。",
     "LOCAL_STORE_EXPORT_INVENTORY_REQUIRED": "缺少本批短正文清单。",
@@ -67,11 +77,19 @@ for _codes, _cause in (
     _CAUSES.update({"OWNER_STATE_EXPORT_" + name: _cause for name in _codes.split()})
 
 
+class _ServiceRefusal(RuntimeError):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
 def _failure_code(error):
     from ..agent.io.readonly_sqlite import wal_coverage_unavailable
     from ..agent.user_space.owner_state import OwnerStateError
     from ..agent.user_space.storage_control import REASONS
 
+    if isinstance(error, _ServiceRefusal):
+        return error.code
     if isinstance(error, OwnerStateError):
         if error.code in _CAUSES or error.code in REASONS:
             return error.code
@@ -85,7 +103,7 @@ def _failure_code(error):
 
 
 def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None, gateway="unchanged",
-          pending=None, note=""):
+          pending=None, note="", retire=None):
     text = _MESSAGES.get(reason, "已完成。")
     payload = {"step": step, "reason": reason, "message": text}
     if code is not None:
@@ -93,7 +111,17 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
                   "unchanged": "本次未操作网关，原状态未核实。"}[gateway]
         batch = {True: "有已冻结的导回批次。", False: "没有已冻结的导回批次。",
                  None: "未能确认是否有已冻结的导回批次。"}[pending]
-        text += f"{_CAUSES.get(code, '')}（{code}）{status}{batch}{note}可选择重试同一命令，或保留当前版本。"
+        closing = "可选择重试同一命令，或保留当前版本。"
+        if reason == "service_record_unusable":
+            status = closing = ""
+        if retire is not None:
+            payload.update(retire_reason=retire.reason, owner=retire.owner)
+            if retire.kept_aside is not None:
+                payload["kept_aside"] = retire.kept_aside
+                if gateway == "stopped" and pending is True:
+                    status = "当前版本的网关保持停服。"
+            closing = retire.decision
+        text += f"{_CAUSES.get(code, '')}（{code}）{status}{batch}{note}{closing}"
         if getattr(args, "package", None):
             text += "本次未安装更新。"
         payload.update(message=text, code=code, gateway=gateway, pending=pending)
@@ -184,14 +212,37 @@ def _service_record(path):
     return record
 
 
+def _check_maintenance(paths):
+    """只读已有维护记录；无法验证到期时间时不得假定安装已结束。"""
+    import time
+
+    try:
+        lock = _service_record(paths.maintenance_lock)
+        if lock is None:
+            return
+        expires = lock.get("expires_at")
+        if type(expires) not in (int, float) or not math.isfinite(expires):
+            raise ValueError
+    except Exception as exc:
+        raise _ServiceRefusal("maintenance_lock_unreadable") from exc
+    if expires > time.time():
+        raise _ServiceRefusal("maintenance_lock_active")
+
+
 def _channel(paths):
     # 同安装器 restore_channel：旧记录只接受明确注册的飞书，不把不明通道扩大成 all。
     state = _service_record(paths.root / "adapter_state.json") or {}
+    requested = state.get("requested_channel")
+    if state.get("state") == "starting" and "channels" not in state:
+        if requested in ("feishu", "all"):
+            return requested
+        if requested is None:
+            raise _ServiceRefusal("adapter_start_incomplete")
+        raise ValueError
     rows = state.get("channels")
     if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
             or rows[0].get("name") != "feishu"):
         raise ValueError
-    requested = state.get("requested_channel")
     if requested not in (None, "feishu", "all"):
         raise ValueError
     return requested or "feishu"
@@ -212,12 +263,9 @@ def _registered_unit(paths):
 def _unit_active(unit):
     from .supervisor import _user_systemctl_output
 
-    state = _user_systemctl_output(["is-active", unit])
-    if state in ("active", "activating", "reloading"):
-        return True
-    if state not in ("inactive", "failed"):
-        raise RuntimeError
-    return False
+    # 正在退出的 unit 尚未停稳，仍须在网关前明确停止它。无命令或无总线按安装器视为不活动。
+    state = _user_systemctl_output(["is-active", unit], active_on_success=True)
+    return state in ("active", "activating", "reloading", "deactivating")
 
 
 def _unit_action(unit, action):
@@ -266,17 +314,21 @@ class _Services:
         elif self.supervisor:
             operations.append(("监护", self.paths.supervisor_pid, ("gateway", "supervisor-start")))
         started, failed = [], []
+        refusal = ""
         for index, (name, pid, action) in enumerate(operations):
             try:
                 verify()
                 running = _unit_active(self.unit) if pid is None else _live(pid)
+                if pid == self.paths.pid:
+                    gateway = "running" if running else "stopped"
                 if running:
-                    if pid == self.paths.pid:
-                        gateway = "running"
                     continue
                 # PID 和 unit 探测可能很慢，最后再确认启动许可；一次不确定就终止本轮。
                 before_start()
-            except Exception:
+                _check_maintenance(self.paths)
+            except Exception as exc:
+                if isinstance(exc, _ServiceRefusal):
+                    refusal = _CAUSES[exc.code] + "本次未启动剩余服务。"
                 failed.extend(item[0] for item in operations[index:])
                 break
             try:
@@ -293,22 +345,33 @@ class _Services:
             note = "未导回。"
             if started:
                 note += "已启动：" + "、".join(started) + "。"
-            note += "未恢复或启动未确认：" + "、".join(failed) + "。"
+            note += refusal + "未恢复或启动未确认：" + "、".join(failed) + "。"
         else:
             note = "未导回，当前版本已恢复服务：" + "、".join(started) + "。" if started else ""
         return gateway, note
 
 
 def _record_services(prefix, scope):
-    paths = _service_paths(scope)
-    anchor = _service_anchor(paths)
-    gateway = _live(paths.pid)
-    if prefix is None:
-        return _Services(paths, anchor, gateway)
-    channel = _channel(paths) if _live(paths.adapter_pid) else None
-    unit = _registered_unit(paths)
-    supervisor = _live(paths.supervisor_pid)
-    return _Services(paths, anchor, gateway, channel, supervisor, unit, bool(unit and _unit_active(unit)))
+    code = "service_config_unusable"
+    try:
+        paths = _service_paths(scope)
+        anchor = _service_anchor(paths)
+        _check_maintenance(paths)
+        code = "gateway_record_unusable"
+        gateway = _live(paths.pid)
+        if prefix is None:
+            return _Services(paths, anchor, gateway)
+        code = "adapter_record_unusable"
+        channel = _channel(paths) if _live(paths.adapter_pid) else None
+        code = "supervisor_record_unusable"
+        supervisor = _live(paths.supervisor_pid)
+        code = "supervisor_unit_record_unusable"
+        unit = _registered_unit(paths)
+        return _Services(paths, anchor, gateway, channel, supervisor, unit, bool(unit and _unit_active(unit)))
+    except _ServiceRefusal:
+        raise
+    except Exception as exc:
+        raise _ServiceRefusal(code) from exc
 
 
 def _pending(roots, confirm_scope):
@@ -412,9 +475,22 @@ def _operator_home(base, parts, *, optional):
         if diagnostics or not isinstance(value, str):
             raise ValueError("storage_inventory_unknown")
         # 与根同一次读取得到安装器选服务所用的字段，不按路径重开配置，也不保留整份配置。
-        keys = ("gateway_workspace", "my_agent_owner_provider", "my_agent_owner_kind", "my_agent_owner_id")
-        service = tuple((key, raw[key]) for key in keys if key in raw)
-        return value, (tuple(parents), stamp), service if all(isinstance(v, str) for _, v in service) else None
+        return value, (tuple(parents), stamp), _service_config(raw)
+
+
+def _service_config(raw):
+    """只归一同一快照中的路径字段，不重开配置，也不把数字用户编号猜成字符串。"""
+    from ..agent.settings.defaults import default_agent_config
+    from ..agent.settings.services._normalize import HomeLayoutFieldsService
+
+    keys = ("my_agent_owner_provider", "my_agent_owner_kind", "my_agent_owner_id")
+    owner = {key: raw[key] for key in keys if key in raw}
+    normalized, _ = HomeLayoutFieldsService.normalize(owner, default_agent_config())
+    # runtime_paths._configured_owner_service_path 以空值取默认工作区，包含 YAML 空项 []。
+    workspace = raw.get("gateway_workspace")
+    if isinstance(workspace, dict) or (isinstance(workspace, list) and workspace):
+        return None
+    return (("gateway_workspace", str(workspace or "")),) + tuple((key, normalized[key]) for key in keys)
 
 
 def package_scope(prefix: Path | None, config_path=None):
@@ -485,7 +561,6 @@ def rollback(args, *, prefix=None, expected=None):
         stamp = layout.stamp()
         confirm_scope()
 
-        reason = "fast_stop_failed"
         services = _record_services(prefix, scope)
 
         def confirm_services():
@@ -501,6 +576,8 @@ def rollback(args, *, prefix=None, expected=None):
         exporter = None
         can_restore = _pending(roots, confirm_scope) is False
         confirm_services()
+        _check_maintenance(services.paths)
+        reason = "fast_stop_failed"
         gateway = "unconfirmed"
         services.stop(args, prefix, confirm_services)
         gateway = "stopped"
@@ -565,7 +642,10 @@ def rollback(args, *, prefix=None, expected=None):
     except Exception as exc:
         code = _failure_code(exc)
         pending, note = None, ""
-        if gateway != "unchanged":
+        if gateway == "unchanged" and isinstance(exc, _ServiceRefusal):
+            reason = "service_record_unusable"
+            pending = _pending(roots, confirm_scope)
+        elif gateway != "unchanged":
             pending = _pending(roots, confirm_scope)
             if can_restore and pending is False and not code.startswith("OWNER_STATE_EXPORT_FENCE_"):
                 first = True
@@ -581,7 +661,8 @@ def rollback(args, *, prefix=None, expected=None):
                     confirm_services()
 
                 gateway, note = services.restore(args, prefix, gateway, confirm_services, before_start)
-        _emit(args, step, reason, code=code, gateway=gateway, pending=pending, note=note)
+        _emit(args, step, reason, code=code, gateway=gateway, pending=pending, note=note,
+              retire=exc if isinstance(exc, export.RetireBlocked) else None)
         return 1
 
 
