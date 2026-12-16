@@ -16,7 +16,6 @@ from threading import get_ident
 from types import SimpleNamespace
 
 from ..common.json_io import locked_json_path, serialize_private_json_no_newline
-from ..common.nofollow_fs import open_private_lock_beneath
 from . import owner_state as state
 from .owner_state import Domain, OwnerStateError, Row, Source
 
@@ -147,7 +146,8 @@ def _declare(name, path, maps=()):
         yield path, _encoded(_assemble(rows, maps))
 
     return Domain(name, 1, (Source(path, writer_lock="json_io"),), importer, verifier, exporter,
-                  lambda rows: (), lambda current, incoming, phase: _delta(current, incoming, phase, maps))
+                  lambda rows: (), lambda current, incoming, phase: _delta(current, incoming, phase, maps),
+                  whole_file_after_export=True)
 
 
 MAINTENANCE = _declare("core_maintenance", "data/maintenance.json", _MAINTENANCE_MAPS)
@@ -435,20 +435,7 @@ def writer(path, domain, *, lock=locked_json_path, deadline=None):
             return
         options = {} if deadline is None else {"deadline_s": deadline}
         if current.root is not None and current.moved is False:
-            # 不走通用锁的 chmod 修复；既有旁锁按原身份核对，缺锁仍由原私有原语创建。
-            name = domain.sources[0].pattern
-
-            def existing_or_new(_create):
-                state._legacy_source(current.root, name)
-                fd = open_private_lock_beneath(current.root, tuple((name + ".lock").split("/")))
-                try:
-                    state._private_source(os.fstat(fd))
-                except BaseException:
-                    os.close(fd)
-                    raise
-                return fd
-
-            options["birth_commit"] = existing_or_new
+            options["birth_commit"] = state._legacy_lock_birth(current.root, domain.sources[0].pattern)
         with lock(path, **options):
             if not current.require_route(locked=True) and current.root is not None:
                 state._legacy_source(current.root, domain.sources[0].pattern)

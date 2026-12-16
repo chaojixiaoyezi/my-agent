@@ -30,6 +30,7 @@ from ..common.nofollow_fs import (
     inspect_file_snapshot_beneath,
     list_names_beneath,
     open_directory_beneath,
+    open_private_lock_beneath,
     read_bytes_snapshot_beneath,
 )
 from ..io.readonly_sqlite import (
@@ -141,9 +142,14 @@ class Domain:
     # 不得向回导 JSON 注入伪修订，也不得改变有版域的单调性。
     unversioned_delta: Callable[[tuple[Row, ...], tuple[Row, ...], str], Iterable[Row]] | None = None
 
+    # 仅显式登记的整文件域：旧版在回导后可用单一文件重写整个集合。
+    whole_file_after_export: bool = False
+
     def __post_init__(self):
         if self.unversioned_delta is not None and (len(self.sources) != 1 or self.sources[0].sqlite
                 or any(ch in self.sources[0].pattern for ch in "*?[")):
+            raise ValueError("OWNER_STATE_SINGLE_SOURCE_REQUIRED")
+        if self.whole_file_after_export and (self.unversioned_delta is None or self.sources[0].writer_lock != "json_io"):
             raise ValueError("OWNER_STATE_SINGLE_SOURCE_REQUIRED")
         if (not re.fullmatch("[a-z][a-z0-9_]{0,47}", self.name) or self.name.startswith("sqlite")
                 or type(self.layout_version) is not int or self.layout_version < 1
@@ -154,6 +160,7 @@ class Domain:
 @dataclass(frozen=True)
 class _LocalStoreDomain:
     """原位域只登记工作区，既不采集整个 local.db，也不接管正文。"""
+    whole_file_after_export = False
     name: str = "local_store_short_body"
     layout_version: int = 1
     sources: tuple[Source, ...] = ()
@@ -258,6 +265,21 @@ def _legacy_source(root, name, *, sqlite=False, parents=None, parents_only=False
                     _private_source(info)
         finally:
             os.close(fd)
+
+
+def _legacy_lock_birth(root, name):
+    """前台和重导共用同一把 JSON 锁；核实原件，不收紧或修复已有旁锁。"""
+    def existing_or_new(_create):
+        _legacy_source(root, name)
+        fd = open_private_lock_beneath(root, tuple((name + ".lock").split("/")))
+        try:
+            _private_source(os.fstat(fd))
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    return existing_or_new
 
 
 def _stamp(info, data):
@@ -529,6 +551,21 @@ def _sqlite_busy(exc):
             and sqlite_error_details(exc).get("category") in ("busy", "locked"))
 
 
+def _activation_interrupted(exc):
+    from ..runtime_db.recovery_guard import classify_sqlite_operational_error
+
+    if (getattr(exc, "sqlite_cleanup_error", None) is not None
+            or getattr(exc.__cause__, "sqlite_cleanup_error", None) is not None):
+        return False
+    if isinstance(exc, ProjectionReadUnavailableError):
+        return exc.retryable and classify_sqlite_operational_error(exc) != "integrity_review"
+    if isinstance(exc, sqlite3.Error):
+        return (classify_sqlite_operational_error(exc) == "bounded_backoff"
+                or getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT)
+    return (isinstance(exc, (BlockingIOError, InterruptedError, TimeoutError))
+            or isinstance(exc, OSError) and exc.errno in (errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.ETIMEDOUT))
+
+
 def _read_ticket(owner):
     # 现存见证投影零等待；本片读不到就交还调用方，不重试、不走首次建库。
     repo = RuntimeRepository(runtime_db_path(owner.path.parent), read_only=True, existing_only=True)
@@ -796,10 +833,15 @@ def _verify_and_merge(db, domain, snap) -> bool:
 
 
 def _reimport(db, domain, snaps, previous):
-    # 旧版可以重置行修订；不能按常规 delta 规则跳过。缺源或缺键不是删除凭证。
+    # 缺源不是删除凭证。仅授权的整文件在旧版写回后能表达缺键删除。
     if (not previous or not previous.keys() <= snaps.keys()
             or any(record[-1] != "exported" for record in previous.values())):
         raise OwnerStateError("OWNER_STATE_EXPORT_SOURCE_INCOMPLETE")
+    if domain.whole_file_after_export:
+        # 单源、同 epoch、同一写锁；下方 _verify_and_merge 仍逐行回读并记录整图摘要。
+        # 此处不预写，保留 exported 阶段供其走全量替换；任一步失败连同清单删除回滚。
+        db.execute("DELETE FROM export_targets WHERE domain=?", (domain.name,))
+        return
     rows = _checked_rows(row for snap in snaps.values() for row in snap.rows)
     keys = {row.key for row in rows}
     if any(key not in keys for key, in db.execute(f"SELECT key FROM {domain.name}_rows")):
@@ -920,8 +962,17 @@ def activate(root: Path, domain: Domain | _LocalStoreDomain, *, ready: bool = Fa
         _ROUTE_SLOTS.pop(Path(root), None)
 
 
+def _require_reupgrade(owner, ticket):
+    with _runtime(owner) as witness:
+        if (_ticket(witness, owner) != ticket
+                or witness.execute("SELECT 1 FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,)).fetchone()):
+            raise OwnerStateError("OWNER_STATE_EXPORT_PENDING")
+        if not storage_headers(witness)[1]:
+            raise OwnerStateError("OWNER_STATE_REUPGRADE_REQUIRED")
+
+
 def _activate(root, domain, *, workspace=None):
-    with _owner(root) as owner:
+    with _owner(root) as owner, ExitStack() as locks:
         ticket = _admit(owner)
         if workspace is not None and (not ticket or not ticket.published or ticket.epoch.count(":") != 3):
             raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
@@ -936,11 +987,20 @@ def _activate(root, domain, *, workspace=None):
                 _publish(owner, ticket)
                 ticket = _Ticket(ticket.epoch, True)
             if export_present:
-                with _runtime(owner) as witness:
-                    if witness.execute("SELECT 1 FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,)).fetchone():
-                        raise OwnerStateError("OWNER_STATE_EXPORT_PENDING")
-                    if not storage_headers(witness)[1]:
-                        raise OwnerStateError("OWNER_STATE_REUPGRADE_REQUIRED")
+                _require_reupgrade(owner, ticket)
+            if before.state == "exported" and domain.whole_file_after_export:
+                # 原代写者尚可沿文件写。先验原名，再非阻塞拿原锁，贯穿快照、提交及复核。
+                # 迟到的前台写者在锁内重查路由，已提交则只走新库。
+                name = domain.sources[0].pattern
+                _legacy_source(root, name)
+                if inspect_file_snapshot_beneath(root, tuple(name.split("/")), require_dir_fd=True) is None:
+                    return Result("OWNER_STATE_EXPORT_SOURCE_INCOMPLETE", before.rev)
+                try:
+                    locks.enter_context(json_io.locked_json_path(root / name, blocking=False,
+                                                                 birth_commit=_legacy_lock_birth(root, name)))
+                except BlockingIOError:
+                    return Result("busy")
+                _require_reupgrade(owner, ticket)
         try:
             snaps = _snapshots(root, domain)
         except OwnerStateError as exc:
@@ -1209,8 +1269,11 @@ def _moved_epoch(owner_root, domain):
         repo = RuntimeRepository(runtime_db_path(owner_root), read_only=True, existing_only=True)
         with repo._runtime_connection() as db:
             owner.check()
-            if (_ticket(db, owner) != ticket or storage_headers(db)[1]
-                    or db.execute("SELECT 1 FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,)).fetchone()):
+            # 还原旧代和消费令牌是同一事务。再次升代后，整文件仍是唯一事实，
+            # 直到该域在原写锁内提交 imported；其他域仍要求已降代。
+            if (_ticket(db, owner) != ticket
+                    or db.execute("SELECT 1 FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,)).fetchone()
+                    or (storage_headers(db)[1] and not domain.whole_file_after_export)):
                 raise OwnerStateError("OWNER_STATE_EXPORT_PENDING")
             owner.check()
         return None
@@ -1555,8 +1618,9 @@ def retire_source(root: Path, domain: Domain, *, proof: RetireProof | None = Non
     except OwnerStateError as exc:
         return RetireResult(exc.code)
     except (OSError, ValueError, sqlite3.Error) as exc:
-        _LOG.warning("RETIRE_RECHECK_REQUIRED domain=%s error=%s", domain.name, type(exc).__name__)
-        return RetireResult("RETIRE_RECHECK_REQUIRED")
+        code = "RETIRE_RECHECK_REQUIRED" if _activation_interrupted(exc) else "RETIRE_CHECK_UNVERIFIED"
+        _LOG.warning("%s domain=%s error=%s", code, domain.name, type(exc).__name__)
+        return RetireResult(code)
 
 
 def retire_slice(domain: Domain, proofs: Iterable[RetireProof], *, limit: int, deadline_s: float,
