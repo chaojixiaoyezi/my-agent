@@ -134,23 +134,17 @@ def _birth_probe(root, born):
     return probe
 
 
-@pytest.fixture
-def witnessed_db(tmp_path, monkeypatch):
-    info = tmp_path.stat()
-    if not (getattr(info, "st_birthtime_ns", None) or getattr(info, "st_birthtime", None)):
-        # Linux 等不提供出生戳的平台，正向用例明确使用合成证据，不把它当作宿主可用性证明。
-        monkeypatch.setattr(records, "_derived_window", _birth_probe(tmp_path, 1_700_000_000_000_000_000))
-
-
 def test_rebuild_without_birth_evidence(tmp_path, monkeypatch):
     store = LocalStore(tmp_path / "local.db")
     _pad(store)
-    list(_steps(store))
+    # 先以出生戳见证，再切换到逻辑身份。两种身份不能接续同一见证。
+    with monkeypatch.context() as first:
+        first.setattr(records, "_derived_window", _birth_probe(tmp_path, 1_700_000_000_000_000_000))
+        list(_steps(store))
     monkeypatch.setattr(records, "_derived_window", _birth_probe(tmp_path, None))
     assert next(_steps(store, _CUTOFF + 60))["cursor"]["phase"] == "reset"
 
 
-@pytest.mark.usefixtures("witnessed_db")
 def test_next_pass_reopens_the_delete_window_and_ages_out_conservative_groups(tmp_path):
     store = LocalStore(tmp_path / "local.db")
     held = _write(store, "held", status="running")
@@ -171,7 +165,6 @@ def test_next_pass_reopens_the_delete_window_and_ages_out_conservative_groups(tm
     assert {key for r in released for key in r["deleted_ids"]} == {held.id}
 
 
-@pytest.mark.usefixtures("witnessed_db")
 @pytest.mark.parametrize("reason", ["fixed", "back", "schema", "epoch", "revision", "moved", "restart", "pid"])
 def test_rebuild_when_witness_or_time_progress_is_lost(tmp_path, reason, monkeypatch):
     store = LocalStore(tmp_path / "local.db")
@@ -224,7 +217,6 @@ def _change(store, rows, randomizer):
         db.commit()
 
 
-@pytest.mark.usefixtures("witnessed_db")
 @pytest.mark.parametrize("seed", range(32))
 def test_reused_decisions_are_subset_of_fresh_projection(tmp_path, monkeypatch, seed):
     env = _fixture(tmp_path, monkeypatch, feishu=bool(seed % 2))
@@ -286,7 +278,6 @@ def test_reused_decisions_are_subset_of_fresh_projection(tmp_path, monkeypatch, 
     assert rows[5].id not in retired[0]
 
 
-@pytest.mark.usefixtures("witnessed_db")
 def test_single_slice_rebuild_restarts_age_instead_of_adding_two_absolute_dates(tmp_path):
     store = LocalStore(tmp_path / "local.db")
     held = _write(store, "late", status="running")

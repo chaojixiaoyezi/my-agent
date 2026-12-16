@@ -1491,7 +1491,16 @@ def _derived_window(store, conn, job):
     born = getattr(info, "st_birthtime_ns", None) or getattr(info, "st_birthtime", None)
     db = read_events_db_identity(conn)
     valid = len(db) == 32 and all(char in "0123456789abcdef" for char in db)
-    identity = (os.getpid(), info.st_dev, info.st_ino, born, db) if valid and born and 0 < born < math.inf else ()
+    identity = ()
+    if valid and born and 0 < born < math.inf:
+        identity = (os.getpid(), info.st_dev, info.st_ino, born, db)
+    elif valid and born is None and getattr(info, "st_birthtime_ns", None) is None:
+        # 新库自带随机事件身份；保留事件的影库重建还会推进库代号。缺任一证据都不续用。
+        from .schema import LOCAL_DB_EPOCH_KEY, _read_local_state
+
+        epoch = _read_local_state(conn, LOCAL_DB_EPOCH_KEY)
+        if isinstance(epoch, str) and epoch.isascii() and epoch.isdecimal() and not epoch.startswith("0"):
+            identity = (os.getpid(), info.st_dev, info.st_ino, (LOCAL_DB_EPOCH_KEY, epoch), db)
     schema = conn.execute("PRAGMA schema_version").fetchone()[0]
     inventory = conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='maintenance_short_bodies'").fetchone()
     return _DerivedWindow(identity, schema, bool(inventory), job)

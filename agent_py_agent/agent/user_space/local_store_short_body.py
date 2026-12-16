@@ -452,7 +452,7 @@ def _advance(store, ticket, now, idle):
         return {"state": "yielded"}
     view, errors = owner_retention_view(root), []
     # 排队或换线程后不借旧票。前奏计入整拍，只有真正开始验源时才领引用片。
-    ticket.pin_batch = object() if ticket.pin_batch is None else _pin_batch(root)
+    ticket.pin_batch = _resume_pin_batch(ticket)
     if not idle():
         return {"state": "yielded"}
     budget = _slice_budget(ticket)
@@ -588,26 +588,79 @@ def _rotate_batch(ticket):
         batches[ticket.root] = current[0], ticket.pin_batch
 
 
-def _pin_batch(root):
+def _pin_owner_stamp(root, verified_epoch=None):
+    """只认本次受约束的只读快照；不借用别次资格或据此放宽激活门。"""
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+
+    try:
+        with state._owner(root) as owner:
+            ticket = state._read_ticket(owner) if owner.runtime_id else None
+            if (not ticket or not ticket.published or ticket.epoch.count(":") != 3
+                    or verified_epoch is not None and ticket.epoch != verified_epoch):
+                return None
+            with readonly_sqlite_connection(owner.path, blocking=False, stable_wal_snapshot=True) as db:
+                row = db.execute("SELECT epoch,committed_rev FROM owner_header WHERE id=1").fetchone()
+                owner.check()
+                owner.state_file(ticket)
+            if row and row[0] == ticket.epoch and type(row[1]) is int and row[1] > 0:
+                return ticket.epoch, row[1]
+    except _STORE_ERRORS:
+        # 身份不可读时只放弃跨片共享，不能替代推进前的正式资格核对。
+        return None
+    return None
+
+
+def _pin_generation(root, verified_epoch=None):
     from .managed_owner_generation import current_managed_owner_generation
 
+    revision = 0
+
     def identity(path):
+        nonlocal revision
         try:
             info = path.lstat()
         except FileNotFoundError:
             return None
+        if (path == root and getattr(info, "st_birthtime_ns", None) is None
+                and getattr(info, "st_birthtime", None) is None):
+            stamp = _pin_owner_stamp(root, verified_epoch)
+            if stamp is not None:
+                epoch, revision = stamp
+                return info.st_dev, info.st_ino, epoch
         return _pin_file_identity(info, owner_root=path == root)
 
+    managed = current_managed_owner_generation()
+    generation = (os.getpid(), identity(root), identity(runtime_db_path(root)),
+                  identity(root / state._FILE), ref(managed) if managed is not None else None)
+    return generation, revision
+
+
+def _resume_pin_batch(ticket):
+    if ticket.pin_batch is None:
+        return object()  # 热来源的独立复核，不能发布到共享批。
+    batches = getattr(_PIN_BATCHES, "by_root", None)
+    generation, revision = _pin_generation(ticket.root, ticket.epoch)
+    current = batches.get(ticket.root) if batches else None
+    if (current and current[1] is ticket.pin_batch and generation[1] is not None
+            and current[0] == (generation, revision)):
+        batches.move_to_end(ticket.root)
+        return ticket.pin_batch
+    return _cache_pin_batch(ticket.root, generation, revision)
+
+
+def _pin_batch(root):
+    return _cache_pin_batch(root, *_pin_generation(root))
+
+
+def _cache_pin_batch(root, generation, revision):
     batches = getattr(_PIN_BATCHES, "by_root", None)
     if batches is None:
         batches = _PIN_BATCHES.by_root = OrderedDict()
     previous, token = batches.pop(root, (None, None))
-    managed = current_managed_owner_generation()
-    generation = (os.getpid(), identity(root), identity(runtime_db_path(root)),
-                  identity(root / state._FILE), ref(managed) if managed is not None else None)
-    if previous != generation or generation[1] is None:
+    # 正常提交只推进水位；同代恢复到早先快照时不能沿用较新的核验批。
+    if previous is None or previous[0] != generation or previous[1] > revision or generation[1] is None:
         token = _UnpublishedBatch() if generation[3] is None else object()
-    batches[root] = generation, token
+    batches[root] = (generation, revision), token
     if len(batches) > state._OWNER_STATE_MAX_ENTRIES:
         batches.popitem(last=False)
     return token
