@@ -179,7 +179,7 @@ def test_withdrawn_intent_replans_and_still_checks_the_retained_source(tmp_path,
 
 
 
-def test_pending_aside_with_a_different_publication_is_kept_for_owner_decision(tmp_path, monkeypatch):
+def test_pending_aside_with_a_different_publication_is_kept_for_maintainers(tmp_path, monkeypatch):
     ctx = _pending(tmp_path, monkeypatch, "renamed")
     root = ctx.roots[1]
     domain = ctx.selected[root]
@@ -192,7 +192,7 @@ def test_pending_aside_with_a_different_publication_is_kept_for_owner_decision(t
     assert rc != 0 and len(errors) == 1
     code, message = errors[0]
     assert code == _PROGRESS and "RETIRE_ASIDE_FOREIGN" in message
-    assert aside.name in message and "决定保留还是丢弃" in message
+    assert aside.name in message and "不要删除或移动" in message and "维护人员" in message
     assert "storage export-back --all" not in message and "授权" not in message
     assert _source(root, domain) == ("retiring", False, True, True)
     assert (aside.stat().st_ino, aside.read_bytes()) == before

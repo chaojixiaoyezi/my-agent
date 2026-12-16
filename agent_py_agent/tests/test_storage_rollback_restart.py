@@ -433,6 +433,27 @@ def test_paths_agree_with_loaded_config(app, owner):
     assert cli._service_paths(cli.package_scope(app.prefix)).root == expected["gateway_workspace"]
 
 
+@pytest.mark.parametrize("value", ["", " []"])
+def test_empty_home_uses_same_installation_default_as_load_config(app, capsys, value):
+    from agent_py_agent.agent.common.configured_home import configured_home_root
+
+    app.config.write_text(f'my_agent_home:{value}\ngateway_workspace: "{app.service}"\n')
+    config = load_config(app.config)
+    expected = configured_home_root(config, env={"MY_AGENT_HOME": str(app.prefix / "data")})
+    assert expected == str(app.home)
+    rc = wiring.main(["storage", "export-back", "--all", "--json"])
+    assert rc == 0, capsys.readouterr().out
+    assert cli.package_scope(app.prefix).roots == (app.home,)
+    assert app.calls == _PAUSE
+
+
+@pytest.mark.parametrize("value", ["false", "0", "{}", '["example"]'])
+def test_other_non_string_homes_still_refuse_before_stop(app, capsys, value):
+    app.config.write_text(f'my_agent_home: {value}\ngateway_workspace: "{app.service}"\n')
+    row = _error(capsys, reason="install_unverified")
+    assert row["gateway"] == "unchanged" and not app.calls
+
+
 def _maintenance(app, delta):
     path = app.service / "maintenance_lock.json"
     now = time.time()
@@ -523,11 +544,16 @@ def test_observed_stopped_gateway_survives_restart_refusal(app, monkeypatch, cap
     assert "网关已停服" in row["message"]
 
 
-@pytest.mark.parametrize("reason", [
-    "RETIRE_ASIDE_UNVERIFIED", "RETIRE_ASIDE_FOREIGN", "RETIRE_PROOF_MISSING", "RETIRE_PROOF_CHANGED",
-    "RETIRE_BUDGET_EXHAUSTED", "RETIRE_LOCK_BUSY",
+@pytest.mark.parametrize(("reason", "kind"), [
+    ("RETIRE_ASIDE_UNVERIFIED", "held"), ("RETIRE_ASIDE_FOREIGN", "held"),
+    ("RETIRE_ASIDE_UNVERSIONED", "held"), ("RETIRE_ASIDE_INVALID", "held"),
+    ("RETIRE_PROOF_MISSING", "stop"), ("RETIRE_PROOF_CHANGED", "stop"),
+    ("RETIRE_SOURCE_MISSING", "stop"), ("RETIRE_SIDECAR_CHANGED", "stop"),
+    ("RETIRE_BUDGET_EXHAUSTED", "retry"), ("RETIRE_LOCK_BUSY", "retry"),
+    ("RETIRE_RECHECK_REQUIRED", "retry"), ("OWNER_STATE_READ_BUSY", "retry"),
+    ("fenced", "retry"), ("retiring", "retry"), ("verified", "retry"),
 ])
-def test_retire_decision_reaches_cli(tmp_path, monkeypatch, capsys, reason):
+def test_retire_decision_reaches_cli(tmp_path, monkeypatch, capsys, reason, kind):
     monkeypatch.setattr(build_identity, "get_build_identity", lambda: {"version": "synthetic"})
     monkeypatch.setattr(daemon_control, "get_running_pid_report",
                         lambda *a, **kw: daemon_control.RunningPidReport(None))
@@ -552,14 +578,17 @@ def test_retire_decision_reaches_cli(tmp_path, monkeypatch, capsys, reason):
     assert row["gateway"] == "stopped" and row["pending"] is True
     assert row.get("owner") == owner and row.get("retire_reason") == reason, message
     assert owner in message and reason in message and str(tmp_path) not in json.dumps(row)
-    if reason.startswith("RETIRE_ASIDE"):
+    assert "该用户" not in message and "重试同一命令" not in message, message
+    assert ("从这里继续" in message) is (kind == "retry"), message
+    if kind == "held":
         assert row["kept_aside"] == relative and relative in message
-        assert "保留还是丢弃" in message and "重试同一命令" not in message
-        assert "停服" in message and "已冻结" in message
-    elif reason.startswith("RETIRE_PROOF"):
-        assert "kept_aside" not in row and "无法继续" in message and "上报" in message
-        assert "重试同一命令" not in message
+        assert all(word in message for word in (
+            "已保留暂存文件", "尚未导入", "无法判断", "重跑", "无法解决", "不要删除或移动",
+            "核对", "保持停服", "已冻结", "管理员", "维护人员",
+        )), message
     else:
-        assert "kept_aside" not in row and "从这里继续" in message
+        assert "kept_aside" not in row
+        if kind == "stop":
+            assert all(word in message for word in ("无法继续", "保留现状", "管理员", "维护人员")), message
     assert wiring.main(["storage", "export-back", "--all"]) == 1
     assert message in capsys.readouterr().out
