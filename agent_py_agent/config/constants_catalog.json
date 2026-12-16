@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2085,
+  "count": 2099,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3930,6 +3930,22 @@
       "unit": "个文件",
       "category": "上限预算",
       "description": "macOS <sys/syslimits.h> 的 OPEN_MAX：libc 的 posix_spawn 文件动作拒绝不小于它的 fd 号（与 RLIMIT_NOFILE 无关），用到时改走原 Popen。"
+    },
+    {
+      "name": "STORAGE_FENCE_RECHECK_SECONDS",
+      "file": "agent_py_agent/agent/common/runtime_process_discovery.py",
+      "value": 60,
+      "unit": "秒",
+      "category": "其它",
+      "description": "旧运行时未退出或清单不可核实时，既有维护通道再次检查的最小间隔。"
+    },
+    {
+      "name": "STORAGE_FENCE_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/common/runtime_process_discovery.py",
+      "value": 30,
+      "unit": "秒",
+      "category": "其它",
+      "description": "部署后等待旧运行时自然退出的最长秒数；未排空时保持旧布局。"
     },
     {
       "name": "_ROUTING_CACHE_MAX_ENTRIES_COUNT",
@@ -9130,6 +9146,30 @@
       "unit": "个",
       "category": "其它",
       "description": "SQL 进度回调的协作让步频率，以 SQLite 虚拟机指令计。"
+    },
+    {
+      "name": "STREAM_GATEWAY_MAX_BYTES",
+      "file": "agent_py_agent/agent/local_storage/stream_frames.py",
+      "value": 67108864,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "新流策略表 STREAM_POLICIES：网关共享终态、响应、流、输入等日段编码上限。"
+    },
+    {
+      "name": "STREAM_OWNER_LARGE_MAX_BYTES",
+      "file": "agent_py_agent/agent/local_storage/stream_frames.py",
+      "value": 33554432,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "新流策略表 STREAM_POLICIES：上下文快照、运行事实、子代理结果和检索事件的月段编码上限。"
+    },
+    {
+      "name": "STREAM_OWNER_SMALL_MAX_BYTES",
+      "file": "agent_py_agent/agent/local_storage/stream_frames.py",
+      "value": 16777216,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "新流策略表 STREAM_POLICIES：用量、审计、原始记忆事件和记忆钩子的月段编码上限。"
     },
     {
       "name": "ARTIFACT_OFFSET_APPEND_WITNESS_BYTES",
@@ -15140,6 +15180,46 @@
       "description": "核验一个目录时每层nofollow打开按这么多次lstat计入额度；打开比单项lstat贵一个数量级。"
     },
     {
+      "name": "_MOVED_CACHE_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/user_space/owner_state.py",
+      "value": 4096,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "进程内已迁域提示的文件身份上限，满后整表丢弃。"
+    },
+    {
+      "name": "_OWNER_STATE_BUSY_TIMEOUT_MS",
+      "file": "agent_py_agent/agent/user_space/owner_state.py",
+      "value": 3000,
+      "unit": "毫秒",
+      "category": "超时",
+      "description": "导入状态库与见证写事务的 SQLite 忙等上限。"
+    },
+    {
+      "name": "_OWNER_STATE_MAX_BYTES",
+      "file": "agent_py_agent/agent/user_space/owner_state.py",
+      "value": 8388608,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "小域一轮最多采集的旧文件与一致数据库快照总字节数。"
+    },
+    {
+      "name": "_OWNER_STATE_MAX_ENTRIES",
+      "file": "agent_py_agent/agent/user_space/owner_state.py",
+      "value": 512,
+      "unit": "条",
+      "category": "上限预算",
+      "description": "小域一轮的目录项预算，亦限制单片最多触达的户数。"
+    },
+    {
+      "name": "_OWNER_STATE_MAX_ROWS",
+      "file": "agent_py_agent/agent/user_space/owner_state.py",
+      "value": 8192,
+      "unit": "行",
+      "category": "上限预算",
+      "description": "小域一次导入或按版写入的行数上限，超过时整批保留待处理。"
+    },
+    {
       "name": "PORTAL_CREDENTIAL_MAX_ENTRIES",
       "file": "agent_py_agent/agent/user_space/portal_credentials.py",
       "value": 64,
@@ -15226,6 +15306,38 @@
       "unit": "个",
       "category": "其它",
       "description": "主体投影映射的哈希分片数。"
+    },
+    {
+      "name": "_FIRST_RETRY_SECONDS",
+      "file": "agent_py_agent/agent/user_space/storage_activation.py",
+      "value": 60,
+      "unit": "秒",
+      "category": "重试",
+      "description": "用尽立即重试后首次等待的秒数；此后翻倍，以上述失败用户的首次等待时间封顶。"
+    },
+    {
+      "name": "_IMMEDIATE_RETRY_COUNT",
+      "file": "agent_py_agent/agent/user_space/storage_activation.py",
+      "value": 3,
+      "unit": "个",
+      "category": "重试",
+      "description": "同户无进展时，最多连续安排几次立即重试。"
+    },
+    {
+      "name": "_STORAGE_ACTIVATION_REPASS_SECONDS",
+      "file": "agent_py_agent/agent/user_space/storage_activation.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": "已结束的用户发现轮次之间的间隔，重启不从头计时。"
+    },
+    {
+      "name": "_STORAGE_ACTIVATION_RETRY_SECONDS",
+      "file": "agent_py_agent/agent/user_space/storage_activation.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "重试",
+      "description": "首次复查失败用户的等待时间；连续失败加倍，最多等一轮重新发现。"
     },
     {
       "name": "_STORAGE_LANE_AUDIT_SECONDS",

@@ -141,8 +141,10 @@ def test_offline_marker_and_package_precedence_unchanged(monkeypatch, capsys, tm
 
     monkeypatch.setattr(M.os, 'execvp', execute)
     monkeypatch.setattr(U, 'detect_install_source', lambda: pytest.fail('离线包必须先于来源探测'))
+    assert U.cmd_update(SimpleNamespace(check=True, package=package)) == 0
+    assert '未停服' in capsys.readouterr().out
     with pytest.raises(Executed):
-        U.cmd_update(SimpleNamespace(check=True, package=package))
+        U.cmd_update(SimpleNamespace(check=False, package=package))
     assert capsys.readouterr().out == ''
 
 

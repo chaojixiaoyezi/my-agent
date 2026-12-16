@@ -20,12 +20,13 @@ import threading
 import time
 import uuid
 import weakref
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Collection
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import batched
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +43,7 @@ from ..common.json_io import (
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
+    NoFollowPathError,
     ensure_private_dir,
     open_directory_beneath,
     open_readonly_file_beneath,
@@ -49,12 +51,14 @@ from ..common.nofollow_fs import (
     write_text_atomic_beneath,
 )
 from ..common.sharded_dir_routing import confirm_and_mark_legacy_flat_empty, ensure_routing_manifest
+from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_ENTRIES
 from .diagnostics import local_store_stage
 from .models import PREVIEW_CHARS, LocalSearchResult
 from .schema import _wait_for_local_shadow_fence
 from .search import fts_rowid_aligned
 
 _OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
+SHORT_BODY_CURSOR = "local_store_short_body.v1"
 
 DERIVED_PRUNABLE_SOURCE_TYPES: frozenset[str] = frozenset({
     "subagent_dispatch", "subagent_work_log", "subagent_channel_probe",
@@ -146,16 +150,36 @@ class _LocalStoreRecordHelpers:
     # 函数用途: 判断派生索引的正文和元数据是否已一致，不水合整条记录或保留第二份正文。
     def record_matches(self, record: LocalRecordInput) -> bool:
         with self._connection() as conn:
-            row = conn.execute(
-                'SELECT content_hash, metadata_json, content_path, content_preview FROM records WHERE id = ?',
-                (record.record_id,),
-            ).fetchone()
+            columns = ("*" if getattr(self, "_short_body_ticket", None) else
+                       "id, content_hash, metadata_json, content_path, content_preview")
+            row = conn.execute(f"SELECT {columns} FROM records WHERE id = ?", (record.record_id,)).fetchone()
         if row is None:
             return False
         if row['content_hash'] != hashlib.sha256(record.content.encode('utf-8')).hexdigest():
             return False
         return (json.loads(row['metadata_json'] or '{}') == (record.metadata or {})
-                and self._content_matches(row, record.content))
+                and self._content_matches(row, record.content) and self._current_body_row(row))
+
+    def _current_body_row(self, row):
+        # 不在旧快照上判断是否已擦除或撤回可见性。未激活的库不增加 SQL。
+        ticket = getattr(self, "_short_body_ticket", None)
+        if not ticket:
+            return True
+        with self._passive_connection() as conn:
+            ticket.check_local(self, conn)
+            fresh = conn.execute("SELECT * FROM records WHERE id=?", (row["id"],)).fetchone()
+            return fresh is not None and all(row[k] == fresh[k] for k in fresh.keys() if k in row.keys())
+
+    def _vanished_short_body(self, row, exc):
+        if (not exc.unlinked_during_open
+                or managed_body(self, row) is None or complete_preview(row) is None):
+            return False
+        # 维护票不在前台句柄上。只把已确认消失的托管完整件按缺件读，其他结构错误仍拒绝。
+        try:
+            with self._open_content(row["content_path"]):
+                return False
+        except FileNotFoundError:
+            return True
 
     # LLM: 原_read_content的文件存在/preview及errors=replace语义不变；逐块比实际字符，不能仅相信hash而漏掉坏正文文件。
     # 函数用途: 验证派生正文与canonical投影完全一致，内存只多一块，不生成完整返回正文。
@@ -165,6 +189,10 @@ class _LocalStoreRecordHelpers:
                 return _content_stream_matches(handle, content)
         except FileNotFoundError:
             return row['content_preview'] == content
+        except NoFollowPathError as exc:
+            if not self._vanished_short_body(row, exc):
+                raise
+            return row["content_preview"] == content
 
     def _open_content(self, stored_path: str):
         path = self._resolve_content_path(stored_path)
@@ -180,9 +208,11 @@ class _LocalStoreRecordHelpers:
             os.close(descriptor)
             raise
 
-    def _row_to_result(self, row: sqlite3.Row, *, score: float = 0.0) -> LocalSearchResult:
+    def _row_to_result(self, row: sqlite3.Row, *, score: float = 0.0) -> LocalSearchResult | None:
         metadata = json.loads(row["metadata_json"] or "{}")
         content, path = self._read_content_and_path(row)
+        if not self._current_body_row(row):
+            return None
         return LocalSearchResult(
             id=row["id"],
             source_type=row["source_type"],
@@ -198,7 +228,10 @@ class _LocalStoreRecordHelpers:
         )
 
     def _read_content(self, row: sqlite3.Row) -> str:
-        return self._read_content_and_path(row)[0]
+        content = self._read_content_and_path(row)[0]
+        if not self._current_body_row(row):
+            raise BlockingIOError("local_store_rebuild_content_changed")
+        return content
 
     def _read_content_and_path(self, row):
         """在同一次读取中确定路径是否能交给读者；不改库中原路径或旧版缺件回退。"""
@@ -206,6 +239,10 @@ class _LocalStoreRecordHelpers:
             with self._open_content(row["content_path"]) as handle:
                 return handle.read(), row["content_path"]
         except FileNotFoundError:
+            return row["content_preview"], ""
+        except NoFollowPathError as exc:
+            if not self._vanished_short_body(row, exc):
+                raise
             return row["content_preview"], ""
 
     def _content_file(self, record_id: str) -> Path:
@@ -426,8 +463,12 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         clean_id = str(record_id or "").strip()
         if not clean_id:
             return False
+        active = getattr(self, "_short_body_ticket", None)
         with _derived_mutation_lock(self):
             with self._connection() as conn:
+                # 先拒绝回导前的旧句柄，不能擦了已导回的明文才发现票已撤销。
+                if active:
+                    active.check_local(self, conn)
                 row = conn.execute(
                     "SELECT content_path, content_hash, source_type, source_id FROM records WHERE id = ?",
                     (clean_id,),
@@ -436,11 +477,21 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
                 return self._delete_orphan_content(clean_id)
 
             content_path = self._resolve_content_path(str(row["content_path"] or ""))
-            bodies = self._record_bodies(clean_id, content_path)
+            # 不论本句柄是否持维护票，都不能为已退件重建空正文和旁锁。只跳过确定缺席的叶。
+            bodies = []
+            for path in self._record_bodies(clean_id, content_path):
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                bodies.append(path)
             self._wipe_record_bodies(bodies)
             with self._connection() as conn:
                 conn.execute("PRAGMA secure_delete=ON")
-                if self.fts_available:
+                if active:
+                    conn.execute("BEGIN IMMEDIATE")
+                    active.check_local(self, conn)
+                if self.fts_available or (active and _records_fts_table_exists(conn)):
                     _delete_record_fts_row(self, conn, clean_id)
                 conn.execute("DELETE FROM records WHERE id = ?", (clean_id,))
                 self._record_event(
@@ -621,7 +672,7 @@ class LocalStoreRecordMixin(_LocalStoreRecordWriter, _LocalStoreRecordLogger):
             raise ValueError("derived TTL and cutoff must be finite")
         refs = _derived_owner_ref_ids(self, current) if protected_refs is None else set(protected_refs)
         plan = _DerivedPrunePlan(cutoff, sources, frozenset(protected_record_ids) | refs,
-                                 frozenset(protected_source_ids) | refs, max_delete)
+                                 frozenset(protected_source_ids) | refs, max_delete).for_store(self)
         if max_scan is not None:
             if type(max_scan) is not int or max_scan <= 0:
                 raise ValueError("max_scan must be a positive integer")
@@ -659,6 +710,41 @@ def _derived_owner_ref_ids(store, current):
     return owner_protected_ref_ids(owner, current)
 
 
+def _body_key(path: Path) -> str:
+    """只作比较键，不能代替原始路径的归属、逐级 no-follow 或实际文件核验。"""
+    # 正文可能尚未物化或已退役。其余解析错误不能降级成“不共享”。
+    return os.path.realpath(path, strict=os.path.ALLOW_MISSING)
+
+
+def _body_prefixes(store):
+    """只做正向引用等价比较；不据此前缀授予文件访问权。"""
+    root = store.files_dir
+    return (_body_key(root) + os.sep, str(root) + os.sep, store._stored_path(root) + "/")
+
+
+def _body_pin_keys(store, sources):
+    """只点查本库的增量路径；根以下不能跟随引用去解析任意目标。"""
+    if not sources:
+        return
+    prefixes = _body_prefixes(store)
+    canonical = Path(prefixes[0])
+    for key in sources:
+        if not key.startswith(prefixes):
+            continue
+        tail = Path(next(key[len(p):] for p in prefixes if key.startswith(p)))
+        if tail.anchor or not tail.parts or ".." in tail.parts:
+            raise ValueError("LOCAL_STORE_BODY_REFERENCE_UNVERIFIED")
+        current = canonical
+        for part in tail.parts:
+            current /= part
+            try:
+                if stat.S_ISLNK(current.lstat().st_mode):
+                    raise ValueError("LOCAL_STORE_BODY_REFERENCE_UNVERIFIED")
+            except FileNotFoundError:
+                break
+        yield str(canonical / tail)
+
+
 # LLM: 只携带本批不可变条件，不保存正文、连接或当前提交门的来源。
 # 类用途: 打包TTL批次的白名单、引用保护和资源上限。
 @dataclass(frozen=True)
@@ -668,6 +754,20 @@ class _DerivedPrunePlan:
     protected_records: frozenset[str]
     protected_sources: frozenset[str]
     limit: int
+    body_prefixes: tuple[str, ...] = ()
+
+    def for_store(self, store):
+        # 不遍历全户引用，不改 ID、旧签名或跨库差分。
+        return replace(self, body_prefixes=_body_prefixes(store)) if self.protected_sources else self
+
+    def protects_body(self, path):
+        if path in self.protected_sources:
+            return True
+        for prefix in self.body_prefixes:
+            if path.startswith(prefix):
+                suffix = path[len(prefix):]
+                return any(p + suffix in self.protected_sources for p in self.body_prefixes if p != prefix)
+        return False
 
 
 # LLM: 只活在一次持锁清理内；预算限制本批文件数和hash读取字节，不决定业务状态或丢弃欠账。
@@ -796,7 +896,10 @@ def _upsert_record_serialized(store, params):
     )
 
     with ExitStack() as locks:
-        token = _derived_mutation_shared.set(True)
+        ticket = getattr(store, "_short_body_ticket", None)
+        short = ticket is not None and len(params.content) <= PREVIEW_CHARS
+        # 不建正文锁的写者必须与原来的共享写者互斥，复用已有派生排他门。
+        token = _derived_mutation_shared.set(not short)
         try:
             with local_store_stage("local_store_derived_lock_acquire_ms"):
                 locks.enter_context(_derived_mutation_lock(store))
@@ -812,14 +915,21 @@ def _upsert_record_serialized(store, params):
         # 补目录和建锁文件会改变正文目录代次；须先等本进程影子切换围栏，否则切换会把等待中的写者判为 source_changed。
         _wait_for_local_shadow_fence(store.db_path)
         # 先补齐分桶目录再获取规范正文路径的跨进程排他锁，覆盖读取旧行、写正文与 SQL/FTS/event 提交全临界区。
-        before = _fts_body_parent_version(content_path.parent) if store.fts_available else None
-        _ensure_body_parent_dir(store, content_path)
-        locks.enter_context(locked_json_path(content_path))
-        body_token = _held_record_body_lock_path.set(os.path.abspath(content_path))
+        inline = short and not any(os.path.lexists(p) for p in (
+            content_path, store._legacy_content_file(cpu.record_id)))
+        before = _fts_body_parent_version(content_path.parent) if store.fts_available and not inline else None
+        if not inline:
+            _ensure_body_parent_dir(store, content_path)
+            locks.enter_context(locked_json_path(content_path))
+        body_token = _held_record_body_lock_path.set(None if inline else os.path.abspath(content_path))
         try:
             with store._connection() as conn:
+                if ticket:
+                    ticket.check_local(store, conn)
                 with local_store_stage("local_store_body_write_ms"):
-                    if getattr(store._prepare_record, "__func__", None) is _LocalStoreRecordWriter._prepare_record:
+                    if inline:
+                        prepared = store._prepare_record(params, conn, write_content=False, _cpu_prep=cpu)
+                    elif getattr(store._prepare_record, "__func__", None) is _LocalStoreRecordWriter._prepare_record:
                         prepared = store._prepare_record(params, conn, _cpu_prep=cpu)
                     else:
                         normalized = LocalRecordInput(
@@ -840,6 +950,8 @@ def _upsert_record_serialized(store, params):
                             _fts_body_parent_version(content_path.parent),
                         )
                     store._upsert_record_row(conn, prepared)
+                    if ticket:
+                        ticket.track_write(conn, prepared.record_id, inline)
                 with local_store_stage("local_store_fts_ms"):
                     if store.fts_available:
                         rowid = conn.execute("SELECT rowid FROM records WHERE id = ?", (prepared.record_id,)).fetchone()[0]
@@ -884,7 +996,8 @@ def _derived_metadata(row):
 # LLM: 显式记录和源引用永远优先，使用与活跃组相同的结构化ID全集；不搜索正文。
 # 函数用途: 判断Compact、恢复或记忆候选是否保护这条派生记录。
 def _derived_referenced(row, metadata, plan):
-    return row["id"] in plan.protected_records or bool(derived_run_keys(metadata, source_id=row["source_id"]) & plan.protected_sources)
+    return (row["id"] in plan.protected_records or plan.protects_body(row["content_path"])
+            or bool(derived_run_keys(metadata, source_id=row["source_id"]) & plan.protected_sources))
 
 
 # LLM: 九类来源一律要求明确终态，包括gateway_event；缺状态与挂起事实都保留。
@@ -908,7 +1021,7 @@ def _derived_group_root(parents, key):
 def _derived_protected_groups(conn, plan):
     parents, unsafe = {}, set()
     sources = sorted(DERIVED_PRUNABLE_SOURCE_TYPES)
-    sql = "SELECT id,source_id,source_type,metadata_json FROM records WHERE source_type IN (" + ",".join("?" for _ in sources) + ")"
+    sql = "SELECT id,source_id,source_type,metadata_json,content_path FROM records WHERE source_type IN (" + ",".join("?" for _ in sources) + ")"
     for row in conn.execute(sql, sources):
         metadata = _derived_metadata(row)
         keys = derived_run_keys(metadata, source_id=row["source_id"])
@@ -1116,7 +1229,7 @@ def _derived_file_hash(root, parts, state):
 # LLM: 引用比较规范化实际路径，兼容绝对/相对别名；解析失败不得推导为无引用。
 # 函数用途: 在提交之后核实所有仍被数据库引用的正文路径。
 def _derived_live_paths(store, conn):
-    return {store._resolve_content_path(row[0]).resolve()
+    return {Path(_body_key(store._resolve_content_path(row[0])))
             for row in conn.execute("SELECT DISTINCT content_path FROM records")}
 
 
@@ -1127,13 +1240,14 @@ def _derived_cleanup_file(store, entry, state, plan):
     try:
         sources = entry.get("source_ids", [])
         keys = [value for value in sources if isinstance(value, str)]
-        if entry["id"] in plan.protected_records or any(value in plan.protected_sources for value in keys):
+        if (entry["id"] in plan.protected_records or plan.protects_body(entry["content_path"])
+                or any(value in plan.protected_sources for value in keys)):
             return False
         if any(_derived_group_root(state.parents, key) in state.blocked for key in keys):
             return False
         parts = _derived_file_parts(store, entry)
         root = store.files_dir.resolve()
-        if root.joinpath(*parts).resolve() in state.live_paths:
+        if Path(_body_key(root.joinpath(*parts))) in state.live_paths:
             return False
         if entry.get("legacy_copy") is True:
             return _cleanup_legacy_derived_copy(store, entry, root, parts)
@@ -1192,6 +1306,14 @@ def _prune_derived_records(store, plan, dry_run):
     return result
 
 
+def _derived_publication_sql(action):
+    versions = ("NEW",) if action == "INSERT" else ("OLD",) if action == "DELETE" else ("OLD", "NEW")
+    publish = " ".join("INSERT INTO maintenance_derived_dirty(record_id) VALUES(" + version + ".id) "
+        "ON CONFLICT(record_id) DO NOTHING;" for version in versions)
+    return (f"CREATE TRIGGER maintenance_derived_{action.lower()} AFTER {action} ON records BEGIN "
+        + publish + " UPDATE metadata SET value=CAST(value AS INTEGER)+1 WHERE key='derived_scan_epoch'; END")
+
+
 # LLM: 调用方持原短写事务；升级原地替换三个旧触发器，只盖投影版本，不清records、dirty工作或待删文件账。
 # 函数用途: 初始化同库可重建投影，并事务性发布去重的记录变更。
 def _derived_step_schema(conn):
@@ -1199,18 +1321,15 @@ def _derived_step_schema(conn):
     conn.execute("CREATE TABLE IF NOT EXISTS maintenance_derived_paths (record_id TEXT PRIMARY KEY,path TEXT NOT NULL)")
     conn.execute("CREATE INDEX IF NOT EXISTS maintenance_derived_paths_path ON maintenance_derived_paths(path)")
     conn.execute("CREATE TABLE IF NOT EXISTS maintenance_derived_dirty (record_id TEXT PRIMARY KEY)")
-    conn.execute("INSERT OR IGNORE INTO metadata(key,value) VALUES('derived_scan_epoch','0')")
+    initialized = conn.execute("INSERT OR IGNORE INTO metadata(key,value) VALUES('derived_scan_epoch','0')").rowcount
     revision = conn.execute("SELECT value FROM metadata WHERE key='derived_projection_revision'").fetchone()
-    if revision and revision[0] == _DERIVED_STEP_REVISION:
-        return
+    if not initialized and revision and revision[0] == _DERIVED_STEP_REVISION:
+        return False
     for action in ("INSERT", "UPDATE", "DELETE"):
         conn.execute(f"DROP TRIGGER IF EXISTS maintenance_derived_{action.lower()}")
-        versions = ("NEW",) if action == "INSERT" else ("OLD",) if action == "DELETE" else ("OLD", "NEW")
-        publish = " ".join("INSERT INTO maintenance_derived_dirty(record_id) VALUES(" + version + ".id) "
-            "ON CONFLICT(record_id) DO NOTHING;" for version in versions)
-        conn.execute(f"CREATE TRIGGER maintenance_derived_{action.lower()} AFTER {action} ON records BEGIN "
-            + publish + " UPDATE metadata SET value=CAST(value AS INTEGER)+1 WHERE key='derived_scan_epoch'; END")
+        conn.execute(_derived_publication_sql(action))
     conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('derived_projection_revision',?)", (_DERIVED_STEP_REVISION,))
+    return True
 
 
 # LLM: union按weight合并保证路径有界，坏环不得当作安全组；只在原维护写事务内使用。
@@ -1231,7 +1350,7 @@ def _derived_step_root(conn, key, *, create=True):
 # LLM: scan及dirty消费共用本叶；所有来源刷新路径，派生组只增合并/不安全标志，解除保护最迟等下一有限轮重建。
 # 函数用途: 用当前记录替换路径，并保守合并新增或变化的运行关联。
 def _derived_step_index_row(store, conn, row, plan):
-    path = str(store._resolve_content_path(row["content_path"]).resolve())
+    path = _body_key(store._resolve_content_path(row["content_path"]))
     conn.execute("INSERT OR REPLACE INTO maintenance_derived_paths VALUES(?,?)", (row["id"], path))
     if row["source_type"] not in DERIVED_PRUNABLE_SOURCE_TYPES:
         return
@@ -1240,7 +1359,8 @@ def _derived_step_index_row(store, conn, row, plan):
     if not keys:
         return
     root, unsafe, weight = _derived_step_root(conn, keys[0])
-    unsafe = unsafe or not _derived_state_safe(row, metadata) or _derived_referenced(row, metadata, plan)
+    unsafe = (unsafe or not _derived_state_safe(row, metadata) or plan.protects_body(path)
+              or _derived_referenced(row, metadata, plan))
     for key in keys[1:]:
         other, other_unsafe, other_weight = _derived_step_root(conn, key)
         if root == other:
@@ -1261,12 +1381,12 @@ def _derived_step_files(store, conn, plan, limit):
     live, parents, blocked = set(), {}, set()
     for entry in batch:
         try:
-            path = store._resolve_content_path(entry["content_path"]).resolve()
+            path = _body_key(store._resolve_content_path(entry["content_path"]))
             keys = [key for key in entry.get("source_ids", ()) if isinstance(key, str)]
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if conn.execute("SELECT 1 FROM maintenance_derived_paths WHERE path=? LIMIT 1", (str(path),)).fetchone():
-            live.add(path)
+        if conn.execute("SELECT 1 FROM maintenance_derived_paths WHERE path=? LIMIT 1", (path,)).fetchone():
+            live.add(Path(path))
         for key in keys:
             if not conn.execute("SELECT 1 FROM maintenance_derived_groups WHERE key=?", (key,)).fetchone():
                 continue
@@ -1319,8 +1439,9 @@ def _derived_step_save(conn, job, result):
 
 
 def _derived_scan_page(conn, job, limit):
+    columns = "id,source_id,source_type,metadata_json,content_path" if job["phase"] == "scan" else "*"
     return conn.execute(
-        "SELECT rowid AS scan_id,* FROM records WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?",
+        f"SELECT rowid AS scan_id,{columns} FROM records WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?",
         (job["position"], job["upper_rowid"], limit),
     ).fetchall()
 
@@ -1329,6 +1450,113 @@ def _derived_plan_signature(plan):
     """核对派生投影对应的来源及保护集；签名算法必须和旧维护游标一致。"""
     return hashlib.sha256(json.dumps([sorted(plan.sources), sorted(plan.protected_records),
         sorted(plan.protected_sources)], sort_keys=True).encode()).hexdigest()
+
+
+# 只记本执行上下文上一份不可变保护集。签名未命中（重开、切库等）时点查全部保护键。
+# 不缓存数据库查得的结果；每次仍从当前事务解析根和路径。
+_last_derived_plan = ContextVar("last_derived_plan", default=None)
+
+
+def _derived_pin_roots(store, conn, plan, previous_signature):
+    """Point lookups only. The union graph is independent of the pin generation."""
+    sources, records = plan.protected_sources, plan.protected_records
+    previous = _last_derived_plan.get()
+    if previous and previous[0] == previous_signature:
+        sources = sources - previous[1].protected_sources
+        records = records - previous[1].protected_records
+    keys = set()
+    for chunk in batched(sources, 256):
+        markers = ",".join("?" for _ in chunk)
+        keys.update(row[0] for row in conn.execute(
+            f"SELECT key FROM maintenance_derived_groups WHERE key IN ({markers})", chunk))
+    # 只点查本库规范正文名，不追随来自引用的任意路径。
+    body_paths = _body_pin_keys(store, sources)
+    by_path = set()
+    for chunk in batched(body_paths, 256):
+        markers = ",".join("?" for _ in chunk)
+        by_path.update(row[0] for row in conn.execute(
+            f"SELECT record_id FROM maintenance_derived_paths WHERE path IN ({markers})", chunk))
+    for chunk in batched(records | by_path, 256):
+        markers = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+                f"SELECT source_type,source_id,metadata_json FROM records WHERE id IN ({markers})", chunk):
+            if row["source_type"] in DERIVED_PRUNABLE_SOURCE_TYPES:
+                keys.update(derived_run_keys(_derived_metadata(row), source_id=row["source_id"]))
+    return {_derived_step_root(conn, key, create=False)[0] for key in keys}
+
+
+def _refresh_derived_pins(store, conn, plan, job, signature):
+    # Pins may arrive after the first member of a group was scanned. Positive
+    # changes propagate immediately; obsolete blocks expire at the next finite
+    # rebuild, just like late terminal transitions. Older readers reset on a
+    # nonmatching signature, including the in-progress blank sentinel.
+    if job.get("signature") != signature:
+        if job["phase"] in {"reset", "scan"}:
+            job["signature"] = ""
+        else:
+            roots = _derived_pin_roots(store, conn, plan, job.get("signature"))
+            conn.executemany("UPDATE maintenance_derived_groups SET unsafe=1 WHERE key=? AND unsafe=0",
+                             ((root,) for root in roots))
+            job["signature"] = signature
+
+
+# 只见证本线程从清空到闭合的连续工作，不持有连接、行、引用或删除许可。
+# 进程/线程切换、LRU 淘汰、丢失提交续点都回原有的有限重建。
+_derived_windows = threading.local()
+
+
+@dataclass
+class _DerivedWindow:
+    identity: tuple
+    schema: int
+    inventory: bool
+    cursor: dict
+    expires: float = 0.0
+
+    def start(self, job, cutoff):
+        # 按库身份错开；单片清空和多片清空都从本次截止算起，不能再累加上轮绝对日期。
+        span = DERIVED_RECORD_TTL_SECONDS
+        stagger = int.from_bytes(hashlib.sha256(self.identity[-1].encode()).digest()[:4], "big") % (span / 2)
+        self.cursor = job
+        self.expires = cutoff + (span - stagger)
+
+    def published(self, conn):
+        # 只有正常事务发表的变化可用 FIFO 证明；不能仅凭旧 revision 推断三个触发器齐备。
+        actual = conn.execute("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name IN "
+            "('maintenance_derived_insert','maintenance_derived_update','maintenance_derived_delete')")
+        return {row[0] for row in actual} == {_derived_publication_sql(op) for op in ("INSERT", "UPDATE", "DELETE")}
+
+    def continues(self, previous, job, conn):
+        if not previous or not self.identity or previous.identity != self.identity or previous.cursor != job:
+            return False
+        # 原位域首次激活只增加一张独立的回导清单；其余 DDL 不能据此沿用旧窗口。
+        if self.schema != previous.schema + int(self.inventory and not previous.inventory):
+            return False
+        epoch = int(conn.execute("SELECT value FROM metadata WHERE key='derived_scan_epoch'").fetchone()[0])
+        return epoch == job["epoch"] or (epoch > job["epoch"] and
+            conn.execute("SELECT 1 FROM maintenance_derived_dirty LIMIT 1").fetchone() is not None)
+
+
+def _derived_window(store, conn, job):
+    from .events import read_events_db_identity
+
+    info = store.db_path.stat()
+    born = getattr(info, "st_birthtime_ns", None) or getattr(info, "st_birthtime", None)
+    db = read_events_db_identity(conn)
+    valid = len(db) == 32 and all(char in "0123456789abcdef" for char in db)
+    identity = ()
+    if valid and born and 0 < born < math.inf:
+        identity = (os.getpid(), info.st_dev, info.st_ino, born, db)
+    elif valid and born is None and getattr(info, "st_birthtime_ns", None) is None:
+        # 新库自带随机事件身份；保留事件的影库重建还会推进库代号。缺任一证据都不续用。
+        from .schema import LOCAL_DB_EPOCH_KEY, _read_local_state
+
+        epoch = _read_local_state(conn, LOCAL_DB_EPOCH_KEY)
+        if isinstance(epoch, str) and epoch.isascii() and epoch.isdecimal() and not epoch.startswith("0"):
+            identity = (os.getpid(), info.st_dev, info.st_ino, (LOCAL_DB_EPOCH_KEY, epoch), db)
+    schema = conn.execute("PRAGMA schema_version").fetchone()[0]
+    inventory = conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='maintenance_short_bodies'").fetchone()
+    return _DerivedWindow(identity, schema, bool(inventory), job)
 
 
 # LLM: 冻结上界保证有限pass；原mutation锁→短事务内先消费dirty再用余量推进，组图不完整/dirty未清不得删。
@@ -1341,37 +1569,67 @@ def _prune_derived_step(store, plan, dry_run, limit):
         return result
     signature = _derived_plan_signature(plan)
     files = {}
+    windows = getattr(_derived_windows, "by_db", None)
+    if windows is None:
+        windows = _derived_windows.by_db = OrderedDict()
+    witness = None
 
-    # LLM: 旧投影、显式refs或更早cutoff使计划不兼容；普通records写入只走dirty，reset本身同样计费。
+    # LLM: 旧投影和更早cutoff重建；变更引用只点查关联组，普通写入走dirty。
     # 函数用途: 对账当前保护后，推进有限扫描或删除批次。
     def operation(conn):
-        _derived_step_schema(conn)
+        nonlocal witness
+        upgraded = _derived_step_schema(conn)
         saved = conn.execute("SELECT value FROM metadata WHERE key='derived_scan_cursor'").fetchone()
         job = json.loads(saved[0]) if saved else {}
-        if (job.get("revision") != _DERIVED_STEP_REVISION or job.get("signature") != signature
-                or plan.cutoff < job.get("cutoff", plan.cutoff) or job.get("phase") == "complete"):
+        previous = windows.pop(store.db_path, None)
+        current = _derived_window(store, conn, job)
+        if current.continues(previous, job, conn):
+            witness = current
+            witness.expires = previous.expires
+        restart = (upgraded or job.get("revision") != _DERIVED_STEP_REVISION
+                   or plan.cutoff < job.get("cutoff", plan.cutoff))
+        if restart or job.get("phase") == "complete":
             upper = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM records").fetchone()[0]
-            job = {"revision": _DERIVED_STEP_REVISION, "signature": signature, "phase": "reset",
-                "position": 0, "upper_rowid": upper, "cutoff": plan.cutoff}
+            # 显式冻结截止点时，按龄释放永远不会触发，仍按旧约逐轮重建。
+            if not restart and witness and job["cutoff"] < plan.cutoff < witness.expires:
+                # 保留旧签名，必须先消费 dirty 和传播新增保护，绝不把新签名直接盖到旧图上。
+                job.update(phase="delete", position=0, upper_rowid=upper, cutoff=plan.cutoff)
+            else:
+                witness = None
+                job = {"revision": _DERIVED_STEP_REVISION, "signature": signature, "phase": "reset",
+                    "position": 0, "upper_rowid": upper, "cutoff": plan.cutoff}
         if job["phase"] == "reset":
             result["scanned"], remaining = _derived_step_reset(conn, limit)
             if not remaining:
-                job.update(phase="scan", position=0)
-        if job["phase"] != "reset":
+                # reset 可跨进程、跨多拍。空图和本轮上界须在同一个原写事务内见证。
+                upper = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM records").fetchone()[0]
+                job.update(phase="scan", position=0, upper_rowid=upper)
+                if current.identity and current.published(conn):
+                    witness = current
+                    witness.start(job, plan.cutoff)
+        # The frozen scan itself consumes its dirty IDs under BEGIN IMMEDIATE.
+        # A later publication behind the cursor still enters the FIFO. Do not
+        # charge/index an entire old backlog twice before reaching the boundary.
+        if job["phase"] not in {"reset", "scan"}:
             result["scanned"] += _derived_step_reconcile(store, conn, plan, limit - result["scanned"])
         remaining = limit - result["scanned"]
         dirty = conn.execute("SELECT 1 FROM maintenance_derived_dirty LIMIT 1").fetchone()
         phase = job["phase"]
+        _refresh_derived_pins(store, conn, plan, job, signature)
         if remaining and phase == "scan":
             rows = _derived_scan_page(conn, job, remaining)
             for row in rows:
                 _derived_step_index_row(store, conn, row, plan)
                 job["position"] = row["scan_id"]
+            if dirty:
+                conn.executemany("DELETE FROM maintenance_derived_dirty WHERE record_id=?",
+                                 ((row["id"],) for row in rows))
             result["scanned"] += len(rows)
             if len(rows) < remaining or job["position"] >= job["upper_rowid"]:
                 job.update(phase="delete", position=0)
+                _refresh_derived_pins(store, conn, plan, job, signature)
         elif remaining and phase == "delete" and not dirty:
-            count = min(remaining, max(1, plan.limit))
+            count = min(remaining, plan.limit or remaining)
             rows = _derived_scan_page(conn, job, count)
             has_fts = store.fts_available or _records_fts_table_exists(conn)
             pending = _derived_pending_files(conn)
@@ -1381,9 +1639,11 @@ def _prune_derived_step(store, plan, dry_run, limit):
                     break
                 job["position"] = row["scan_id"]
                 result["scanned"] += 1
+                if not plan.limit or row["source_type"] not in plan.sources:
+                    continue
                 metadata = _derived_metadata(row)
                 keys = derived_run_keys(metadata, source_id=row["source_id"])
-                if (not plan.limit or row["source_type"] not in plan.sources or not _derived_state_safe(row, metadata)
+                if (not _derived_state_safe(row, metadata)
                         or _derived_referenced(row, metadata, plan) or not _derived_row_expired(row, metadata, job["cutoff"])
                         or any(_derived_step_root(conn, key, create=False)[1] for key in keys)):
                     continue
@@ -1402,13 +1662,24 @@ def _prune_derived_step(store, plan, dry_run, limit):
             job["phase"] = "files" if pending else job["after_files"]
         elif remaining and phase == "files" and not dirty:
             files.update(job=job, limit=remaining)
+        elif dirty and phase in {"files", "delete"}:
+            result.update(reason_code="LOCAL_STORE_PROJECTION_PENDING",
+                          next_action="保留记录和正文；下拍继续按顺序核对新增及变更记录。")
         _derived_step_save(conn, job, result)
+        return result
+
+    def remember_commit():
+        if witness is not None:
+            windows[store.db_path] = witness
+            if len(windows) > 512:
+                windows.popitem(last=False)
         return result
 
     with _derived_mutation_lock(store):
         _derived_transaction(store, operation)
+        _last_derived_plan.set((signature, plan))
         if not files:
-            return result
+            return remember_commit()
         job = files["job"]
         with store._connection() as conn:
             # SQL对账和文件准入之间若有不遵守mutation锁的发表，也必须重新消费其事件。
@@ -1426,7 +1697,7 @@ def _prune_derived_step(store, plan, dry_run, limit):
             _derived_write_pending(conn, remaining)
             _derived_step_save(conn, job, result)
         _derived_transaction(store, finish_files)
-        return result
+        return remember_commit()
 
 
 # 只读核对旧短正文。样本不是删除许可；旧读者打开文件时没有参与写端的互斥。
@@ -1473,19 +1744,24 @@ def _old_and_closed(row, metadata, plan, cutoff):
 
 
 def _unreferenced(conn, row, path, plan, cutoff, proof):
-    """小库限量建图，大库仅点查已完成、无新增脏项的原派生投影。"""
+    """小库限量建图，大库只信已闭合的投影及同事务的新变更排除集。"""
     metadata = _derived_metadata(row)
     if not _old_and_closed(row, metadata, plan, cutoff):
         return False
     keys = derived_run_keys(metadata, source_id=row["source_id"])
     if not keys:
         return False
-    if proof is not None:
+    path_key = _body_key(path)
+    if isinstance(proof, _ProjectionExclusions):
+        if (row["id"] in proof.dirty or path_key.casefold() in proof.paths
+                or keys.intersection(proof.blocked)):
+            return False
+    elif proof is not None:
         paths, parents, blocked = proof
-        return paths[os.path.abspath(path).casefold()] == 1 and not any(
+        return paths[path_key.casefold()] == 1 and not any(
             _derived_group_root(parents, key) in blocked for key in keys)
     holders = conn.execute("SELECT record_id FROM maintenance_derived_paths WHERE path=? LIMIT 2",
-                           (str(path.resolve()),)).fetchall()
+                           (path_key,)).fetchall()
     if len(holders) != 1 or holders[0][0] != row["id"]:
         return False
     for key in keys:
@@ -1493,7 +1769,8 @@ def _unreferenced(conn, row, path, plan, cutoff, proof):
             "SELECT 1 FROM maintenance_derived_groups WHERE key=?", (key,)
         ).fetchone():
             continue
-        if _derived_step_root(conn, key, create=False)[1]:
+        root, unsafe, _ = _derived_step_root(conn, key, create=False)
+        if unsafe or isinstance(proof, _ProjectionExclusions) and root in proof.blocked:
             return False
     return True
 
@@ -1509,7 +1786,7 @@ def _version(info):
 def _matching_bytes(store, conn, row, plan, proof, pins, budget):
     path = managed_body(store, row)
     if (path is None or row["id"] != store.make_record_id(row["source_type"], row["source_id"])
-            or row["content_path"] in plan.protected_sources
+            or plan.protects_body(row["content_path"])
             or not _unreferenced(conn, row, path, plan, plan.cutoff, proof)):
         return None
     raw = complete_preview(row)
@@ -1531,15 +1808,67 @@ def _matching_bytes(store, conn, row, plan, proof, pins, budget):
     return None
 
 
+# Only a finite delta may be proved synchronously under the caller's existing
+# snapshot. Larger backlogs must wait for the ordinary maintenance FIFO.
+_PROJECTION_DELTA_LIMIT = DEFAULT_RETENTION_SCAN_SLICE_ENTRIES
+
+
+@dataclass(frozen=True, slots=True)
+class _ProjectionExclusions:
+    dirty: set
+    paths: set
+    blocked: set
+
+
 def _projection_ready(conn, plan):
-    """只消费上次完整维护的索引，不因诊断建立、更新或补扫大库投影。"""
+    """The entire base graph is closed before delete/files, not just after purge."""
     from .schema import _read_local_state
 
     job = json.loads(_read_local_state(conn, "derived_scan_cursor") or "{}")
-    return (isinstance(job, dict) and job.get("revision") == _DERIVED_STEP_REVISION
-            and job.get("phase") == "complete" and job.get("signature") == _derived_plan_signature(plan)
-            and str(job.get("epoch")) == _read_local_state(conn, "derived_scan_epoch")
-            and not conn.execute("SELECT 1 FROM maintenance_derived_dirty LIMIT 1").fetchone())
+    if (not isinstance(job, dict) or job.get("revision") != _DERIVED_STEP_REVISION
+            or job.get("phase") not in {"delete", "files", "complete"}
+            or _read_local_state(conn, "derived_projection_revision") != _DERIVED_STEP_REVISION
+            or not job.get("signature") or type(job.get("epoch")) is not int):
+        return False
+    epoch = _read_local_state(conn, "derived_scan_epoch")
+    if epoch is None or int(epoch) < job["epoch"]:
+        return False
+    dirty = conn.execute("SELECT 1 FROM maintenance_derived_dirty LIMIT ?", (_PROJECTION_DELTA_LIMIT + 1,)).fetchall()
+    return len(dirty) <= _PROJECTION_DELTA_LIMIT and (bool(dirty) or str(job["epoch"]) == epoch)
+
+
+def _projection_exclusions(store, conn, plan):
+    """Deny every dirty row, new shared path, and every end of any new bridge.
+
+    Old group edges and old paths remain conservative until reconciliation.
+    A new edge can affect only components containing one of its endpoints.
+    Never use this as deletion authority outside the same database snapshot.
+    """
+    from .schema import _read_local_state
+
+    job = json.loads(_read_local_state(conn, "derived_scan_cursor"))
+    blocked = set() if job["signature"] == _derived_plan_signature(plan) else _derived_pin_roots(store, conn, plan, job["signature"])
+    dirty, paths = set(), set()
+    rows = conn.execute(
+        "SELECT d.record_id,r.source_id,r.source_type,r.metadata_json,r.content_path FROM maintenance_derived_dirty d "
+        "LEFT JOIN records r ON r.id=d.record_id LIMIT ?", (_PROJECTION_DELTA_LIMIT + 1,))
+    for row in rows:
+        dirty.add(row["record_id"])
+        if len(dirty) > _PROJECTION_DELTA_LIMIT:
+            raise BlockingIOError("LOCAL_STORE_PROJECTION_PENDING")
+        if row["content_path"] is not None:
+            paths.add(_body_key(store._resolve_content_path(row["content_path"])).casefold())
+        if row["source_type"] in DERIVED_PRUNABLE_SOURCE_TYPES:
+            for key in derived_run_keys(_derived_metadata(row), source_id=row["source_id"]):
+                blocked.add(key)
+                blocked.add(_derived_step_root(conn, key, create=False)[0])
+    return _ProjectionExclusions(dirty, paths, blocked)
+
+
+def _small_body_proof(store, conn, plan):
+    paths = Counter(_body_key(store._resolve_content_path(row[0])).casefold()
+                    for row in conn.execute("SELECT content_path FROM records"))
+    return paths, *_derived_protected_groups(conn, plan)
 
 
 def sample_short_bodies(store, now, pins, protected, idle, budget, cursor):
@@ -1549,7 +1878,7 @@ def sample_short_bodies(store, now, pins, protected, idle, budget, cursor):
     if budget.exhausted() or not idle():
         return {"state": "yielded", "cursor": cursor}
     refs = frozenset(protected)
-    plan = _DerivedPrunePlan(now - 7 * 86400, DERIVED_PRUNABLE_SOURCE_TYPES, refs, refs, 0)
+    plan = _DerivedPrunePlan(now - 7 * 86400, DERIVED_PRUNABLE_SOURCE_TYPES, refs, refs, 0).for_store(store)
     totals = {"checked": 0, "matched": 0, "matched_bytes": 0}
     # 已打开的 Store 只借原被动只读连接，不经写端初始化或影子恢复。
     with store._open_passive_connection() as conn:
@@ -1567,11 +1896,9 @@ def sample_short_bodies(store, now, pins, protected, idle, budget, cursor):
         if conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone():
             if not _projection_ready(conn, plan):
                 return {"state": "projection_pending", "cursor": cursor}
+            proof = _projection_exclusions(store, conn, plan)
         else:
-            paths = Counter(os.path.abspath(store._resolve_content_path(row[0])).casefold()
-                            for row in conn.execute("SELECT content_path FROM records"))
-            parents, blocked = _derived_protected_groups(conn, plan)
-            proof = paths, parents, blocked
+            proof = _small_body_proof(store, conn, plan)
         position = start
         rows = conn.execute("SELECT rowid AS scan_id,* FROM records WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?",
                             (start, upper, budget.max_entries))

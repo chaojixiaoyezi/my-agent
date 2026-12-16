@@ -64,6 +64,7 @@ class NoFollowPathError(OSError):
     def __init__(self, message: str = "", *, transient_open_race: bool = False) -> None:
         super().__init__(message)
         self.transient_open_race = bool(transient_open_race)
+        self.unlinked_during_open = False
 
 
 # LLM: 仍是 ValueError 且消息不变（既有调用方按类型/原文匹配）；额外携带上限与实际字节数，供调用方报准确原因。
@@ -1186,7 +1187,9 @@ def _openat_file(
                     and current.st_nlink == 1
                     and not _same_identity(before, current)
                 )
-        raise NoFollowPathError("managed file is not a regular file", transient_open_race=transient)
+        error = NoFollowPathError("managed file is not a regular file", transient_open_race=transient)
+        error.unlinked_during_open = stat.S_ISREG(before.st_mode) and before.st_nlink == 0 and not transient
+        raise error
     descriptor = os.open(
         name,
         flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
@@ -1197,7 +1200,10 @@ def _openat_file(
     if not stat.S_ISREG(after.st_mode) or int(after.st_nlink) != 1:
         os.close(descriptor)
         transient = _is_transient_unlinked_open_race(parent_fd, name, before, after)
-        raise NoFollowPathError("managed file changed during open", transient_open_race=transient)
+        error = NoFollowPathError("managed file changed during open", transient_open_race=transient)
+        error.unlinked_during_open = (not transient and before is not None and stat.S_ISREG(after.st_mode)
+                                      and after.st_nlink == 0 and _same_identity(before, after))
+        raise error
     if before is not None and not _same_identity(before, after):
         os.close(descriptor)
         raise NoFollowPathError("managed file changed during open", transient_open_race=True)

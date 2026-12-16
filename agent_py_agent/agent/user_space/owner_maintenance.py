@@ -46,6 +46,7 @@ from ..memory_store.candidate_index_repair import (
 )
 from ..memory_store.retention import _POLICY_LEVEL_ERROR_CODES, _call_retention_callback
 from ..workflows.models import redact_bearer_values
+from . import CoreStateIO
 from .directory_paging import directory_page
 from .home_layout import MyAgentHomePaths
 from .home_retention import OwnerRetentionPlan, apply_owner_retention, maintenance_fence
@@ -263,7 +264,27 @@ def maintain_owner_local_events_lane(request: StorageLaneRequest) -> dict:
     return maintain_local_events_lane(request, workspace_exists=_real_directory, directory_entry=lane_directory_entry)
 
 
+def _maintenance_marker(path, *, context):
+    current = CoreStateIO.maintenance.route(path)
+    if current.require_route():
+        return current.snapshot().payload(current.domain)
+    return read_json_object_report(path, context=context).payload
+
+
+def _publish_marker(path, payload, expected):
+    current = CoreStateIO.maintenance.route(path)
+    if current.require_route():
+        from .home_retention import require_maintenance_fence
+
+        current.publish(payload, validate=lambda doc: require_maintenance_fence(doc, expected))
+    else:
+        write_json_file_atomic_unlocked(path, payload)
+
+
 def _read_fts_maintenance_state(path):
+    current = CoreStateIO.maintenance.route(path)
+    if current.require_route():
+        return current.snapshot().payload(current.domain)
     report = read_json_object_report(path, context='owner_maintenance.fts_source')
     if report.load_error is not None:
         error = ValueError('FTS_MAINTENANCE_SOURCE_UNREADABLE')
@@ -294,7 +315,7 @@ def _write_local_fts_projection(path, previous, projection):
         payload['storage_maintenance'] = {**storage, 'schema_generation': 1, 'maintenance_epoch': expected[1] + 1}
     elif _storage_fence_lagging(previous):
         del payload['storage_maintenance']
-    write_json_file_atomic_unlocked(path, payload)
+    _publish_marker(path, payload, expected)
     refresh_owner_quota_host_rows(path.parent.parent, ('data', ''))
     return OwnerMaintenanceResult(True, 'index_maintenance')
 
@@ -462,7 +483,13 @@ def owner_maintenance_due(owner_home: str | Path, *, now: float | None = None) -
         if not current_owner:
             return False
     current = float(now if now is not None else time.time())
-    previous = _read_fts_maintenance_state(_maintenance_state_path(home))
+    try:
+        previous = _read_fts_maintenance_state(_maintenance_state_path(home))
+    except CoreStateIO.AccessDenied as exc:
+        if CoreStateIO.maintenance.route(_maintenance_state_path(home)).scoped:
+            raise
+        _logger.warning("%s: 本户维护状态不可用；保留原件，等待下次核验", exc.code)
+        return False
     maintenance_fence(previous)
     maintenance_fence(previous.get('storage_maintenance', {}))
     # 已开始未完成的退役迁移按退避自行到期；尚无收据时随下一次到期维护开始，不打乱维护节奏。
@@ -519,10 +546,13 @@ def owner_retention_maintenance_at(
     if interval <= 0:
         return None
     if marker is None:
-        marker = read_json_object_report(
-            _maintenance_state_path(home),
-            context="owner_maintenance.state",
-        ).payload
+        try:
+            marker = _maintenance_marker(_maintenance_state_path(home), context="owner_maintenance.state")
+        except CoreStateIO.AccessDenied as exc:
+            if CoreStateIO.maintenance.route(_maintenance_state_path(home)).scoped:
+                raise
+            _logger.warning("%s: 本户维护状态不可用，暂缓排期", exc.code)
+            return None
     maintenance_fence(marker)
     maintenance_fence(marker.get('storage_maintenance', {}))
     last_attempt = _timestamp(marker.get("last_attempt_at"))
@@ -645,6 +675,7 @@ def _record_pin_pacing(retention, payload, previous, config):
         'retries': retries, 'parked': retries >= limit,
         'pin_only': not other_pending,
         'candidate_pending': candidate_status in ('partial', 'cleanup'),
+        'next_action': '保留引用和正文；按续点自动复核变更来源，若持续停滞请核对来源可读性和写入状态。',
     }
 
 
@@ -830,18 +861,24 @@ def run_owner_retention_if_due(
 
     require_managed_owner_generation("request_admission")
     current = float(now if now is not None else time.time())
-    if not owner_maintenance_due(home.owner_home_dir, now=current):
-        return OwnerMaintenanceResult(False, 'not_due')
-    with owner_maintenance_target(home.owner_home_dir) as current_owner:
-        if not current_owner:
-            return OwnerMaintenanceResult(False, 'not_due')
-        return _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config)
+    try:
+        with CoreStateIO.maintenance.scope(_maintenance_state_path(home.owner_home_dir)):
+            if not owner_maintenance_due(home.owner_home_dir, now=current):
+                return OwnerMaintenanceResult(False, 'not_due')
+            with owner_maintenance_target(home.owner_home_dir) as current_owner:
+                if not current_owner:
+                    return OwnerMaintenanceResult(False, 'not_due')
+                return _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config)
+    except CoreStateIO.AccessDenied as exc:
+        _logger.warning("%s: 本户维护未完成；保留原件，等待下次核验", exc.code)
+        return OwnerMaintenanceResult(False, exc.code)
 
 
 def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config):
     state_path = _maintenance_state_path(home.owner_home_dir)
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    with locked_json_path(state_path):
+    with CoreStateIO.maintenance.writer(state_path, lock=locked_json_path) as current_pass:
+        current_pass.first = None  # 到期探测不是本拍写入的前像。
         previous = _read_fts_maintenance_state(state_path)
         maintenance_fence(previous)
         maintenance_fence(previous.get('storage_maintenance', {}))
@@ -937,6 +974,7 @@ def sample_owner_short_bodies(home: Path, store, *, now: datetime, cursor=None) 
     from ..local_storage.records import _resolve_local_store_owner, sample_short_bodies
     from ..memory_store.retention_scan import _derived_owner_pin_ids, current_retention_pins
     from ..memory_store.retention_scan_budget import RetentionScanBudget
+    from . import LocalStoreMigration
     from .home_layout_v2 import owner_retention_view
     from .storage_migration import idle_foreground_window
 
@@ -952,7 +990,8 @@ def sample_owner_short_bodies(home: Path, store, *, now: datetime, cursor=None) 
             return {"state": "unmanaged", "cursor": cursor}
         errors = []
         view = owner_retention_view(owner)
-        pins, complete = current_retention_pins(view, (), errors, now=now, scan_budget=budget)
+        pins, complete = current_retention_pins(view, (), errors, now=now, scan_budget=budget,
+                                                batch=LocalStoreMigration.pin_batch(owner))
         if not complete or errors or not pins.complete:
             return {"state": "references_pending", "cursor": cursor}
         protected = _derived_owner_pin_ids(view, pins)
@@ -961,15 +1000,49 @@ def sample_owner_short_bodies(home: Path, store, *, now: datetime, cursor=None) 
         return {"state": "unavailable", "cursor": cursor}
 
 
+def _derived_refs(home, now, tick):
+    from ..common.log_redaction import redact_sensitive_text
+    from ..memory_store.retention_scan import (
+        _derived_owner_pin_ids,
+        current_retention_pins,
+        owner_protected_ref_ids,
+    )
+    from . import LocalStoreMigration
+    from .home_layout_v2 import owner_retention_view
+
+    if tick is None:
+        return owner_protected_ref_ids(Path(home), now.timestamp())
+    # 与 owner_protected_ref_ids 相同的来源和恢复根；仅为同户维护传入批身份。
+    try:
+        root = Path(home).resolve()
+        view, errors = owner_retention_view(root), []
+        pins, complete = current_retention_pins(view, (), errors, now=now,
+                                                batch=LocalStoreMigration.pin_batch(root))
+        if complete and pins.complete and not errors:
+            return _derived_owner_pin_ids(view, pins)
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+        detail = redact_sensitive_text(str(exc))[:200]
+        raise OSError(f"MEMORY_RETENTION_PIN_SOURCE_UNREADABLE ({type(exc).__name__}: {detail}): "
+                      "本次未清理，请核对引用来源后继续维护。") from exc
+    if errors:
+        error = errors[0]
+        source = redact_sensitive_text(error.message)[:300]
+        reason = f"{error.error_code}: {source}"
+    else:
+        reason = pins.deferred_reason or "MEMORY_RETENTION_PIN_SCAN_PENDING"
+    raise OSError(f"MEMORY_RETENTION_PIN_SOURCE_UNREADABLE ({reason}): 本次未清理，请续扫引用或修复不可读来源。")
+
+
 def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None) -> dict[str, Any]:
-    from ..memory_store.retention_scan import owner_protected_ref_ids
+    from ..local_storage.fts_upgrade import current_tick_budget
 
     paths, errors = _local_store_database_paths(Path(home))
     if not paths:
         return {"executed": False, "reason": "error" if errors else "no_local_store", **({"discovery_errors": errors} if errors else {})}
     selected, position = _maintenance_store_page(paths, home, cursor)
+    tick = current_tick_budget()
     try:
-        protected_refs = owner_protected_ref_ids(Path(home), now.timestamp())
+        protected_refs = _derived_refs(home, now, tick)
     except OSError as exc:
         from ..contracts.diagnostics import redact_diagnostic_text
 
@@ -1005,7 +1078,9 @@ def _prune_derived_store(db_path: Path, *, now: datetime, protected_refs=None) -
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception as exc:
-        return {"executed": False, "reason": "error", "error_type": type(exc).__name__, "side_effects_unknown": True}
+        return {"executed": False, "reason": "error", "error_type": type(exc).__name__, "side_effects_unknown": True,
+                "reason_code": "LOCAL_STORE_PROJECTION_UNAVAILABLE",
+                "next_action": "保留现有记录，核对本库及投影可读性后从上次已提交的续点继续维护。"}
 
 
 # LLM: 三个固定库名与workspace一层只发现一次；事件维护显式包含JSONL-only的local.db候选，坏来源只报告一次。
@@ -1043,7 +1118,7 @@ def _write_maintenance_result(state_path, retention, previous, current, effects,
 
     require_schema_generation(previous)
     expected = maintenance_fence(previous)
-    canonical = read_json_object_report(state_path, context='owner_maintenance.fence').payload
+    canonical = _maintenance_marker(state_path, context='owner_maintenance.fence')
     require_maintenance_fence(canonical, expected)
     fields = _outcome_fields(retention, previous, current)
     decision_epoch = expected[1] + 1
@@ -1065,7 +1140,7 @@ def _write_maintenance_result(state_path, retention, previous, current, effects,
     payload.pop('candidate_node_continuation', None)
     _record_pin_pacing(retention, payload, previous, config)
     _record_partial_progress(retention, payload, previous, current)
-    write_json_file_atomic_unlocked(state_path, payload)
+    _publish_marker(state_path, payload, expected)
     # 维护状态在配额准入外写入；写完按当前内容核过data与root目录行并采纳新目录戳（锁忙或核验不过即留给准入核验）。
     refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
     return OwnerMaintenanceResult(True, fields["status"], retention, apply_outcome=fields["apply_outcome"],
@@ -1975,7 +2050,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
 
     # 函数用途: 校验维护CAS前像并写入配额续扫后的维护状态。
     def finish():
-        canonical = read_json_object_report(state_path, context='owner_maintenance.fence').payload
+        canonical = _maintenance_marker(state_path, context='owner_maintenance.fence')
         require_maintenance_fence(canonical, expected)
         payload = {**previous, 'schema_generation': 1, 'maintenance_epoch': expected[1] + 1,
                    'schema_version': 'owner-maintenance.v1', 'maintenance_partial': continuation or pin_pending,
@@ -1993,7 +2068,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
                 and not tools.get('errors'))
         )
         _record_partial_progress(None, payload, previous, current, opaque_progress=opaque_progress)
-        write_json_file_atomic_unlocked(state_path, payload)
+        _publish_marker(state_path, payload, expected)
         refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
         # 续扫会写新的物理维护版本，原保留裁决仍属于其唯一 epoch。
         outcome = str(previous.get('apply_outcome') or '')
@@ -2384,7 +2459,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         advance_candidate_read_index(state)
         return state
     if not state_locked:
-        with locked_json_path(_maintenance_state_path(home.owner_home_dir)):
+        with CoreStateIO.maintenance.writer(_maintenance_state_path(home.owner_home_dir), lock=locked_json_path):
             return run_owner_storage_maintenance_slice(home, previous, retention, now=now,
                 quota_max_ms=raw_ms, quota_max_entries=raw_entries, state_locked=True,
                 config=config, include_global_indexes=include_global_indexes,
@@ -2393,11 +2468,10 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
 
     expected = maintenance_fence(previous)
 
-    # LLM: caller已持原maintenance锁；每次读取原canonical文件二元组，不将旧游标充当租约。
+    # LLM: 旧布局持原锁，已迁布局每次从同一域重读二元组，不将旧游标充当租约。
     # 函数用途: 给统一框架提供动作前/提交前的实时CAS来源。
     def read_fence():
-        return read_json_object_report(_maintenance_state_path(home.owner_home_dir),
-                                      context='owner_maintenance.adapter_fence').payload
+        return _maintenance_marker(_maintenance_state_path(home.owner_home_dir), context='owner_maintenance.adapter_fence')
 
     require_maintenance_fence(read_fence(), expected)
     if isinstance(config, AgentConfig):

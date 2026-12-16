@@ -15,16 +15,55 @@ from ..agent.common.installation_maintenance import (
 
 
 def add_update_subcommand(sub: argparse._SubParsersAction) -> None:
-    parser = sub.add_parser("update", help="自更新:拉取最新代码并刷新依赖")
+    parser = sub.add_parser("update", allow_abbrev=False, help="自更新:拉取最新代码并刷新依赖")
     parser.add_argument("--check", action="store_true", help="只检查有没有更新,不实际更新")
     parser.add_argument("--package", type=Path, help="离线更新包 .run；保留当前安装目录、配置和数据")
     parser.set_defaults(func=cmd_update)
 
 
-def cmd_update(args) -> int:
+def cmd_update(args, *, rehearsal=None) -> int:
+    if rehearsal is not None:
+        # 仅显式注入、无真实安装器的演练。参数解析器及真实安装路径均不提供此对象。
+        from .storage_export import rehearse_rollback
+
+        return rehearse_rollback(getattr(args, "package", None), rehearsal)
     if package := getattr(args, "package", None):
-        reason = installation_maintenance.apply_offline_update(package)
+        check_only = bool(getattr(args, "check", False))
+        reported = False
+
+        def prepare(prefix):
+            nonlocal reported
+            from .storage_export import package_scope
+
+            try:
+                scope = package_scope(prefix)
+            except Exception:
+                return "storage_inventory_unknown"
+            reason = _check_package_storage(prefix, expected=scope)
+            if not check_only and reason in ("storage_export_required", "storage_wal_incomplete"):
+                from .storage_export import rollback
+
+                reported = True
+                if rollback(args, prefix=prefix, expected=scope) != 0:
+                    return reason
+                reported = False
+                return _check_package_storage(prefix, expected=scope)
+            return reason
+
+        reason = installation_maintenance.apply_offline_update(package, storage_check=prepare, check_only=check_only)
+        if reported:
+            return 1
+        if check_only and reason == "ready":
+            print("离线包与代际预检通过，未停服或安装。")
+            return 0
         print({
+            "storage_export_required": "storage_export_required：已有第三代运行库或待完成交接，须由已安装的新版先执行 export-back，暂不能回退。",
+            "storage_wal_incomplete": (
+                "storage_wal_incomplete：数据库日志与索引缺少一项。本次只检查，未停服或安装。"
+                "正式更新时，系统会先停服修复，再核实数据。" if check_only else
+                "storage_wal_incomplete：停服后仍有数据库缺少日志或索引，未启动安装器。"
+            ),
+            "storage_inventory_unknown": "无法核实所有运行库的代际，未启动安装器。请保留当前版本，待配置或数据可用后重试。",
             "invalid_package": "请指定存在的离线 .run 更新包。",
             "offline_install_not_found": "当前程序不是离线安装实例，请用 bash 新包.run --update 识别已有实例。",
             "offline_marker_invalid": "当前离线安装标记不一致，未更新。",
@@ -37,6 +76,39 @@ def cmd_update(args) -> int:
     if bool(getattr(args, "check", False)):
         return _check_update(source.repo)
     return _apply_update(source.repo)
+
+
+def _check_package_storage(prefix: Path, *, expected=None) -> str:
+    roots = ()
+    try:
+        from ..agent.io.readonly_sqlite import wal_coverage_unavailable
+        from ..agent.runtime_db.offline_generation_adoption import check_update_storage
+        from ..agent.user_space.storage_control import pending
+        from .storage_export import package_scope
+
+        scope = package_scope(prefix)
+        if expected is not None and scope != expected:
+            return "storage_inventory_unknown"
+        roots = scope.roots
+        reason = check_update_storage(roots, readonly_shm=True)
+        if reason == "ready" and any(pending(home) for home in roots):
+            reason = "storage_export_required"
+    except Exception as exc:
+        if not roots or not wal_coverage_unavailable(exc):
+            return "storage_inventory_unknown"
+        reason = "storage_wal_incomplete"
+    try:
+        if reason == "storage_wal_incomplete":
+            # 缺旁件可能先在运行库或首根出现。其余进度库也须可核实，不能吞掉独立的拒绝。
+            for home in roots:
+                try:
+                    pending(home)
+                except OSError as exc:
+                    if not wal_coverage_unavailable(exc):
+                        raise
+        return reason if package_scope(prefix) == scope else "storage_inventory_unknown"
+    except Exception:
+        return "storage_inventory_unknown"
 
 
 def _check_update(repo: Path) -> int:

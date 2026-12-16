@@ -33,6 +33,7 @@ from .recovery_guard import (
 )
 from .schema import (
     RUNTIME_DB_FILENAME,
+    RUNTIME_DB_SCHEMA_GENERATION_STORAGE,
     RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS,
     SALVAGE_REQUEST_SUFFIX,
     TOOL_RESULT_BLOB_GENERATION_OWNER,
@@ -562,6 +563,44 @@ def _verify_db_target_files(target: RuntimeDbAdoptionTarget) -> bool:
     return True
 
 
+def check_update_storage(roots: Sequence[Path], *, readonly_shm: bool = False) -> str:
+    """包名与自报版本均不能证明兼容。未有可信代际 3 包合同前，凡已切换一律不交接。"""
+    from ..io.readonly_sqlite import readonly_sqlite_connection, wal_coverage_unavailable
+
+    if not roots:
+        return "storage_inventory_unknown"
+    incomplete = raised = False
+    try:
+        for target in _discover_targets_for_roots(roots):
+            if not _verify_db_target_files(target):
+                continue
+            try:
+                with readonly_sqlite_connection(
+                    target.db_path, blocking=False, require_private_directory=False, stable_wal_snapshot=True,
+                    readonly_shm=readonly_shm,
+                ) as conn:
+                    _, generation, _ = read_runtime_schema_generation(conn)
+                    if generation >= RUNTIME_DB_SCHEMA_GENERATION_STORAGE:
+                        raised = True
+            except OSError as exc:
+                if not wal_coverage_unavailable(exc):
+                    raise
+                incomplete = True  # 继续盘点；其他失败不能按缺旁件处理。
+    except (_AdoptionFailure, sqlite3.Error, OSError, ValueError, RuntimeError):
+        return "storage_inventory_unknown"
+    if incomplete:
+        return "storage_wal_incomplete"
+    return "storage_export_required" if raised else "ready"
+
+
+def _read_adoption_generation(conn):
+    # 安装接管回执只声明代际 2 的能力，不能把 3 误报成 already_generation_2。
+    header = read_runtime_schema_generation(conn)
+    if header[1] > RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS:
+        raise StoreSchemaNewerError("STORE_SCHEMA_NEWER")
+    return header
+
+
 def _read_blob_metadata_headers(conn: sqlite3.Connection) -> tuple[str | None, str | None]:
     rows = conn.execute(
         "SELECT key, value FROM metadata WHERE key IN (?, ?)",
@@ -751,7 +790,7 @@ def _inspect_target(target: RuntimeDbAdoptionTarget) -> tuple[dict[str, Any], bo
                         ),
                         False,
                     )
-                metadata_present, generation, raw_value = read_runtime_schema_generation(conn)
+                metadata_present, generation, raw_value = _read_adoption_generation(conn)
                 has_blobs = has_live_tool_result_blobs(conn)
                 if not metadata_present:
                     if has_blobs:
@@ -853,7 +892,7 @@ def _adopt_target(target: RuntimeDbAdoptionTarget) -> dict[str, Any]:
             conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("BEGIN IMMEDIATE")
             try:
-                metadata_present, generation, raw_value = read_runtime_schema_generation(conn)
+                metadata_present, generation, raw_value = _read_adoption_generation(conn)
                 has_blobs = has_live_tool_result_blobs(conn)
                 if not metadata_present:
                     if has_blobs:
@@ -872,7 +911,7 @@ def _adopt_target(target: RuntimeDbAdoptionTarget) -> dict[str, Any]:
                 owner_meta, prior_meta = _read_blob_metadata_headers(conn)
                 _validate_blob_metadata_headers(owner_meta, prior_meta)
                 adopted = adopt_tool_result_blob_generation_in_tx(conn)
-                _, after_generation, _ = read_runtime_schema_generation(conn)
+                _, after_generation, _ = _read_adoption_generation(conn)
                 after_owner, after_prior = _read_blob_metadata_headers(conn)
                 conn.commit()
             except BaseException:

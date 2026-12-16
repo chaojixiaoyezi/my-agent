@@ -671,10 +671,11 @@ def _table_has_column(conn: sqlite3.Connection, table: str, column: str) -> bool
         return False
 
 
-# 协议代际常数：1=全内联旧格式；2=外置 tool_result_blob.v1；当前库最高支持代际=2。
+# 协议代际常数：1=全内联旧格式；2=外置 tool_result_blob.v1；3=已切换存储布局。仅域激活时显式升代。
 RUNTIME_DB_SCHEMA_GENERATION_INLINE = 1
 RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS = 2
-RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION = RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS
+RUNTIME_DB_SCHEMA_GENERATION_STORAGE = 3
+RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION = RUNTIME_DB_SCHEMA_GENERATION_STORAGE
 
 TOOL_RESULT_BLOB_GENERATION_OWNER_KEY = "tool_result_blob_generation_owner"
 TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY = "tool_result_blob_prior_schema_generation"
@@ -768,7 +769,7 @@ _adopt_tool_result_blob_generation_in_tx = adopt_tool_result_blob_generation_in_
 
 
 # LLM: metadata是原runtime.db唯一header；只查询，不建表，不将忙或坏库当代际0。先发R1到所有写者后才允许提升代际。
-# 函数用途: 每次借用可写连接前拒绝较新存储，旧库缺header按0处理。
+# 函数用途: 每次借用读写或只读连接前拒绝较新存储，旧库缺header按0处理。
 def require_runtime_schema_generation(
     conn: sqlite3.Connection, *, metadata_present: bool | None = None,
 ) -> tuple[bool, int, str | None]:
@@ -1179,16 +1180,15 @@ class RuntimeSchemaMixin:
         )
         conn.row_factory = sqlite3.Row
         try:
-            if not read_only:
-                if existing_only:
-                    require_runtime_schema_generation(conn)
-                else:
-                    present = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone() is not None
-                    if not present and self._install_runtime_schema(conn):
-                        logger.warning("SQLITE_SCHEMA_REINSTALLED store=runtime_db path=%s", self.db_path)
-                    identity = runtime_db_identity(self.db_path) if isinstance(conn, TrackedSQLiteConnection) else None
-                    _verify_runtime_borrow(conn, identity, metadata_present=True)
-            if not read_only and not existing_only:
+            if read_only or existing_only:
+                # transaction() 也可只读直开，不一定经过 _runtime_connection 的只读门。
+                require_runtime_schema_generation(conn)
+            else:
+                present = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone() is not None
+                if not present and self._install_runtime_schema(conn):
+                    logger.warning("SQLITE_SCHEMA_REINSTALLED store=runtime_db path=%s", self.db_path)
+                identity = runtime_db_identity(self.db_path) if isinstance(conn, TrackedSQLiteConnection) else None
+                _verify_runtime_borrow(conn, identity, metadata_present=True)
                 try:
                     conn.execute("PRAGMA journal_mode=WAL")
                 except sqlite3.OperationalError:

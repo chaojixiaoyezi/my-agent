@@ -143,7 +143,12 @@ class MemoryRetentionService:
     # 函数用途: 应用当前时刻重新验证出的 retention 计划，坏的那一棵单独保护。
     def apply(self, *, now: datetime | None = None, commit_transition=None, expected_policy_fingerprint=None,
               scan_budget: bool = True) -> MemoryRetentionReport:
-        current = normalize_utc_now(now)
+        from .retention_scan_budget import cursor_pass
+
+        with cursor_pass(self.home):
+            return self._apply_slice(normalize_utc_now(now), commit_transition, expected_policy_fingerprint)
+
+    def _apply_slice(self, current, commit_transition, expected_policy_fingerprint):
         from . import retention_scan_budget as budgets
 
         # 装载上次续点属于固定前奏；两条入口都在装载完成后才计本片的扫描时间。
@@ -251,10 +256,10 @@ def _retention_lock_anchor(home):
 
 def continue_candidate_node_retention(home, *, now, config, policy_fingerprint) -> dict:
     """使用原留存锁及候选权威续点推进一片，挂起的引用投影不参与。"""
-    from .retention_scan_budget import load_scan_cursor, save_scan_cursor
+    from .retention_scan_budget import cursor_pass, load_scan_cursor, save_scan_cursor
 
     policy_path = Path(home.owner_retention_json)
-    with ExitStack() as stack:
+    with ExitStack() as stack, cursor_pass(home):
         try:
             stack.enter_context(locked_json_path(_retention_lock_anchor(home), blocking=False))
         except BlockingIOError:

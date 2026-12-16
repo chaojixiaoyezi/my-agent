@@ -729,11 +729,14 @@ def _execute_local_control(
             f"/{command.kind} 需要使用 canonical Gateway 会话；请用 chat --gateway。",
         )
     if command.kind == "status":
+        from ...agent.user_space import owner_storage_status
+
         status = _local_status(execution)
+        storage = owner_storage_status(getattr(execution.agent, "home_paths", None))
         return ConversationControlResult(
             "status",
             True,
-            render_conversation_task_status(status),
+            render_conversation_task_status(status, storage_status=storage),
             request_id=request_id,
             status=status,
         )

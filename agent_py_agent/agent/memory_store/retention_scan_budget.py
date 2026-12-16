@@ -73,10 +73,33 @@ class RetentionScanBudget:
 
 # LLM: 缺失、非法、过深JSON或不可读游标均从空续点重扫，不把坏字段伪造为已完成。
 # 函数用途: 只读加载所有者的留存扫描续点。
+class _LoadedCursor(dict):
+    """独立调用 load → 修改 → save 时也保留读到的前像，不影响 JSON 形状。"""
+
+    def __init__(self, root, snapshot, payload):
+        super().__init__(payload)
+        self.owner_root = root
+        self.snapshot = snapshot
+
+
+def cursor_pass(home):
+    from ..user_space import CoreStateIO
+
+    return CoreStateIO.cursor.scope(Path(home.owner_data_dir) / "retention_scan_cursor.json")
+
+
 def load_scan_cursor(home) -> dict:
     from ..common.json_io import read_json_object_report
+    from ..user_space import CoreStateIO
 
     path = Path(home.owner_data_dir) / "retention_scan_cursor.json"
+    current = CoreStateIO.cursor.route(path)
+    if current.require_route():
+        snapshot = current.snapshot()
+        payload = snapshot.payload(current.domain)
+        if current.scoped:
+            return payload
+        return _LoadedCursor(current.root, snapshot, payload)
     try:
         report = read_json_object_report(path, context="retention_scan_budget.cursor")
     except (OSError, ValueError, RecursionError):
@@ -87,9 +110,21 @@ def load_scan_cursor(home) -> dict:
 # LLM: 沿用私有原子 JSON 写者；调用者负责在原留存锁或协调器提交门内调用。
 # 函数用途: 原子保存本片执行后生成的扫描续点。
 def save_scan_cursor(home, cursor: dict) -> None:
-    from ..common.json_io import write_private_json_file_atomic
+    from ..common.json_io import write_private_json_file_atomic_unlocked
+    from ..user_space import CoreStateIO
 
     if not isinstance(cursor, dict):
         raise ValueError("invalid_retention_scan_cursor")
     path = Path(home.owner_data_dir) / "retention_scan_cursor.json"
-    write_private_json_file_atomic(path, cursor)
+    with CoreStateIO.cursor.writer(path) as current:
+        if not current.moved:
+            write_private_json_file_atomic_unlocked(path, cursor)
+        else:
+            if isinstance(cursor, _LoadedCursor):
+                if current.root != cursor.owner_root:
+                    raise ValueError("RETENTION_CURSOR_OWNER_CHANGED")
+                current.first = cursor.snapshot
+            if current.first is None:
+                # 没有提交前像的独立写入仅补交指定项，不能据缺席清除其他键。
+                cursor = {**current.snapshot().payload(current.domain), **cursor}
+            current.publish(cursor)

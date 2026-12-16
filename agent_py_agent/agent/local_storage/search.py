@@ -119,7 +119,7 @@ class LocalStoreSearchMixin:
                 f"SELECT * FROM records {where} ORDER BY updated_at DESC, id DESC LIMIT ?",
                 [*params, limit],
             ).fetchall()
-        return [self._row_to_result(row) for row in rows]
+        return [result for row in rows if (result := self._row_to_result(row)) is not None]
 
     # LLM: 窗口沿锚记录的结构化 thread 取数；旧记录没有归属时仅代表时间邻居。
     # 函数用途: 查询锚点前后各若干条记录，保持 source/visibility 和会话条件一致。
@@ -175,7 +175,7 @@ class LocalStoreSearchMixin:
             if not _fts_active_complete(conn):
                 raise sqlite3.OperationalError('local_store_fts_active_incomplete')
             rows = conn.execute(sql, [*params, limit]).fetchall()
-        return [self._row_to_result(row, score=float(row["rank"])) for row in rows]
+        return [result for row in rows if (result := self._row_to_result(row, score=float(row["rank"]))) is not None]
 
     def _search_like(
         self,
@@ -200,7 +200,7 @@ class LocalStoreSearchMixin:
                 [*params, limit],
                 slice_ms=slice_ms,
             )
-        return [self._row_to_result(row, score=0.0) for row in rows]
+        return [result for row in rows if (result := self._row_to_result(row, score=0.0)) is not None]
 
     def _fts_query(self, query: str) -> str:
         """\u628a\u81ea\u7136\u8bed\u8a00\u67e5\u8be2\u7f16\u8bd1\u6210 records_fts(trigram)\u7684 MATCH \u8868\u8fbe\u5f0f(\u89c1 _compile_fts_match)\u3002"""
@@ -316,8 +316,8 @@ def _records_around(
     with store._connection() as conn:
         after = _fetch_window_side(conn, side, after=True)
         before = _fetch_window_side(conn, side, after=False)
-    before_results = [store._row_to_result(row) for row in before][::-1]
-    after_results = [store._row_to_result(row) for row in after]
+    before_results = [result for row in before if (result := store._row_to_result(row)) is not None][::-1]
+    after_results = [result for row in after if (result := store._row_to_result(row)) is not None]
     return [*before_results, anchor, *after_results], len(before_results), len(after_results)
 
 
@@ -403,7 +403,7 @@ def _search_thread_fts(store: Any, fts_query: str, scope: ThreadSearch) -> list[
         if not _fts_active_complete(conn):
             raise sqlite3.OperationalError('local_store_fts_active_incomplete')
         rows = conn.execute(sql, [*params, scope.thread_id, scope.limit]).fetchall()
-    return [store._row_to_result(row, score=float(row["rank"])) for row in rows]
+    return [result for row in rows if (result := store._row_to_result(row, score=float(row["rank"]))) is not None]
 
 
 # LLM: 兜底只匹配标题、预览和来源编号（与 _search_like 相同口径），会话条件同样在 LIMIT 之前。只读。
@@ -419,7 +419,7 @@ def _search_thread_like(store: Any, query: str, scope: ThreadSearch) -> list[Loc
             [*params, scope.thread_id, scope.limit],
             slice_ms=slice_ms,
         )
-    return [store._row_to_result(row, score=0.0) for row in rows]
+    return [result for row in rows if (result := store._row_to_result(row, score=0.0)) is not None]
 
 
 _CJK_RE = re.compile(r"[一-鿿]")

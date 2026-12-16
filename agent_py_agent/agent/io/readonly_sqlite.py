@@ -104,7 +104,15 @@ def _verify_sidefiles(path: Path, *, transient_unlinked=False, require_wal_cover
 
 
 class _WalCoverageUnavailable(BlockingIOError):
-    """存在 WAL，但暂时缺少只读连接所需的 SHM。"""
+    """WAL 和 SHM 缺少一项，无法取得只读快照。"""
+
+
+def wal_coverage_unavailable(error):
+    """只识别缺旁件本身或投影直接包装的同一原因；一般锁忙和清理失败不触发停服。"""
+    cause = error.__cause__ if type(error) is ProjectionReadUnavailableError else error
+    return (type(cause) is _WalCoverageUnavailable
+            and getattr(error, "sqlite_cleanup_error", None) is None
+            and getattr(cause, "sqlite_cleanup_error", None) is None)
 
 
 # LLM: S3-8a：提交一致性交给 SQLite 原生读事务（调用方 BEGIN 后首读即固定 SHARED 锁或 WAL 快照），换库只认主库
@@ -360,7 +368,7 @@ def _deadline_progress_guard(db, deadline, *, native_timeout, reused, interrupte
 @contextmanager
 def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: float | None = None,
                                require_private_directory: bool = True, timeout: float = 5.0,
-                               stable_wal_snapshot: bool = False):
+                               stable_wal_snapshot: bool = False, readonly_shm: bool = False):
     from ..runtime_db.recovery_guard import (
         RuntimeDatabaseDeferred,
         classify_sqlite_operational_error,
@@ -445,6 +453,19 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 nonlocal connect_verified
                 check_io_deadline(deadline)
                 uri = path.as_uri() + "?mode=ro"
+                if readonly_shm:
+                    # 仅离线盘点选入。mode=ro 仍可能重建或刷新 -shm，连空 WAL 也一样。
+                    # Unix VFS 的 readonly_shm 保留原生 WAL 可见性与锁；无法只读时不降级重开。
+                    if generation is None:
+                        raise ValueError("readonly SHM requires a stable WAL snapshot")
+                    if not generation[0]:
+                        if os.name != "posix" or sqlite3.sqlite_version_info < (3, 22, 0):
+                            raise OSError(errno.ENOTSUP, "readonly SHM unavailable")
+                        wal = _regular_file_stat(path.with_name(path.name + "-wal"), require_owner=True)
+                        shm = _regular_file_stat(path.with_name(path.name + "-shm"), require_owner=True)
+                        if (wal is None) != (shm is None):
+                            raise _WalCoverageUnavailable(errno.EAGAIN, "incomplete WAL pair")
+                        uri += "&vfs=unix&readonly_shm=1"
                 options = {"cached_statements": 0} if stable_wal_snapshot else {}
                 if generation is not None and generation[0]:
                     # 无侧车时先无 SQL 地核实日志格式。冷 WAL 可保留此连接，回滚日志须由 SQLite 原生协调。
@@ -500,7 +521,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
             # 先预约并核实整条目录链，再向作用域借连接；预约可能淘汰闲置项，不能预取旧引用。
             # 未持代次共享锁或没有侧车时的稳定快照仍走短连接，绝不缓存 immutable 探针。
             cache_generation = None
-            if generation_guarded and not (generation is not None and generation[0]):
+            if generation_guarded and not readonly_shm and not (generation is not None and generation[0]):
                 cache_generation = (identity, lock_identity, require_private_directory, stable_wal_snapshot)
             with scoped_projection_read(path, open_guarded, generation=cache_generation) as db:
                 check_read_cancelled()

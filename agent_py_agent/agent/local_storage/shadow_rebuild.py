@@ -51,7 +51,7 @@ from .maintenance import (
     _fts_managed_path,
     _fts_retired_sql,
 )
-from .records import _LocalStoreRecordHelpers
+from .records import SHORT_BODY_CURSOR, _LocalStoreRecordHelpers, complete_preview, managed_body
 from .search import LocalStoreSearchMixin, _fts_index_text
 
 if TYPE_CHECKING:
@@ -703,10 +703,16 @@ def _map_legacy_fts_page(conn, after, check):
 def _index_fts_page(conn, records, after, window):
     previous, indexed_bytes = after, 0
     aligned = schema._read_local_state(conn, schema.FTS_ROWID_ALIGNED_KEY) == "true"
+    # 影子只由仍在 records 的行驱动。已启用域的完整预览优先于旧 FTS 文本；
+    # 事务外的擦除由原库 watcher 阻断该快照发布。
+    inline = schema._read_local_state(conn, SHORT_BODY_CURSOR) is not None
     projection = "rowid,id,title,content_path,content_preview,content_hash"
     with conn, closing(_record_page(conn, projection, "records", after)) as rows:
         for row in rows:
-            content, body_stamp = _shadow_fts_body(records, row, window)
+            if inline and managed_body(records, row) is not None and complete_preview(row) is not None:
+                content, body_stamp = row["content_preview"], None
+            else:
+                content, body_stamp = _shadow_fts_body(records, row, window)
             title = _fts_index_text(row["title"])
             text = _legacy_fts_text(conn, row, body_stamp, aligned) if content is None else _fts_index_text(content)
             # FTS5 接受整篇正文；按条数和字节切片，允许单篇完整文本独占一批。
