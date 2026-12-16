@@ -130,11 +130,11 @@ def test_passive_update_validates_only(tmp_path, monkeypatch):
     assert update.cmd_update(SimpleNamespace(package=package, check=True)) == 0
 
 
-def test_registry_is_empty_and_no_tick_io(tmp_path, monkeypatch):
+def test_closed_registry_has_no_tick_io(tmp_path, monkeypatch):
     from agent_py_agent.agent.user_space import storage_control as control
     from agent_py_agent.cli.gateway_loops import _GatewayOwnerMaintenanceController as Controller
 
-    assert control.ENABLED == ()
+    monkeypatch.setattr(control, "ENABLED", ())
     scan, opens = Mock(), Mock()
     monkeypatch.setattr(control, "ledger", opens)
     monkeypatch.setattr(fence, "discover_runtime_processes", scan)
@@ -649,6 +649,7 @@ def test_readable_legacy_modes_and_uncertain_route(tmp_path, monkeypatch, caplog
         db.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("INSERT INTO metadata VALUES('schema_generation','1')")
     assert not activation._raised(root)
+    monkeypatch.setattr(control, "ENABLED", ())
     assert not control.needs_route(root, core.MAINTENANCE)
     (root / "data").mkdir()
     with core.CoreStateIO.maintenance.writer(root / "data/maintenance.json") as current:

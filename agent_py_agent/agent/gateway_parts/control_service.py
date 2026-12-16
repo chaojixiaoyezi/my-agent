@@ -568,9 +568,10 @@ def _dispatch_gateway_conversation_control(
     from ..user_space.owner_resolver import OwnerIdentity
     from .request_worker import private_channel_identity
 
+    identity = resolve_gateway_scope_owner(agent, scope)
     access = CommandAccessContext(
         surface="local" if supports_transcript_delivery(scope.channel) else "im",
-        is_admin=resolve_gateway_scope_owner(agent, scope) == OwnerIdentity.local_main(),
+        is_admin=identity == OwnerIdentity.local_main(),
         private_chat=private_channel_identity(_scope_request_payload(scope)) is not None,
     )
     spec = COMMAND_INDEX.get(command.kind)
@@ -706,12 +707,16 @@ def _dispatch_gateway_conversation_control(
             )
     if command.kind == "status":
         from ..concurrency.lock_order import lockdep_snapshot
+        from ..user_space import owner_storage_status
 
         active = _active_control_target(agent, paths, scope)
         with ExitStack() as leases:
             status = _gateway_task_status(agent, paths, scope, active, leases)
         diagnostics = lockdep_snapshot()
-        message = render_conversation_task_status(status, preserve_host_paths=preserve_host_paths, local_host=False)
+        root = getattr(getattr(agent, "home_paths", None), "root", None)
+        owner_home = resolve_owner_home(root, identity) if root and identity is not None else None
+        message = render_conversation_task_status(status, preserve_host_paths=preserve_host_paths, local_host=False,
+                                                  storage_status=owner_storage_status(owner_home))
         if diagnostics["violations"] or diagnostics["handler_overruns"]:
             message += f"\n锁顺序违反：{diagnostics['violations']}；邮箱处理超时：{diagnostics['handler_overruns']}。"
         return ConversationControlResult(
@@ -4976,10 +4981,12 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
             subagents_proven=(subagents_proven or thread is None) and store_complete and active_complete,
             thread_proven=thread is not None or not lineage_gap,
         ))
+    from ..user_space import owner_storage_status
+
     wire_status = {key: value for key, value in asdict(status).items() if value is not None}
     wire_status.update({key: value for key, value in task_status.items() if key.startswith("background_roots_")})
     return {**base, "ok": True, "request_id": request_id,
-            "message": render_conversation_task_status(status, local_host=False),
+            "message": render_conversation_task_status(status, local_host=False, storage_status=owner_storage_status(home)),
             "delivery_status": "accepted", "task_status": wire_status}, "partial"
 
 

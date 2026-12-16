@@ -1,4 +1,4 @@
-"""维护、续扫、决策计数的旧 JSON 与共享状态行。只在实验室显式迁移。
+"""维护、续扫、决策计数的旧 JSON 与共享状态行。只在封口后的维护片迁移。
 
 旧格式不保存行版本；行修订恒为 0，域版本和业务前像共同保护写入。
 每次只重算尚未提交的行补丁，不重跑清理、审计或扫描。
@@ -13,11 +13,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from threading import get_ident
+from types import SimpleNamespace
 
 from ..common.json_io import locked_json_path, serialize_private_json_no_newline
 from ..common.nofollow_fs import open_private_lock_beneath
 from . import owner_state as state
-from . import storage_control
 from .owner_state import Domain, OwnerStateError, Row, Source
 
 # 只展开有明确边界的集合。空字典也有占位；用户字段名从不充当分隔符。
@@ -164,10 +164,107 @@ def activate_core_state(root: Path, *, ready: bool, deadline_s: float,
         imported = state.activate(root, domain, ready=ready)
         retired = None
         if imported.state == "imported" and imported.retained:
-            retired = state.retire_source(root, domain, ready=ready, deadline_s=deadline_s,
-                                          proof=proof_for(domain))
+            try:
+                proof = proof_for(domain)
+            except (BlockingIOError, TimeoutError):
+                retired = state.RetireResult("RETIRE_LOCK_BUSY")
+            except OwnerStateError as exc:
+                retired = state.RetireResult(exc.code)
+            else:
+                retired = state.retire_source(root, domain, ready=ready, deadline_s=deadline_s, proof=proof)
         outcomes[domain.name] = imported, retired
     return outcomes
+
+
+def _eligible(root):
+    # 不为纯空户制造第三代：回导必须能找到已登记的域。已迁户仍须续办旧意图。
+    with state._owner(root) as owner:
+        if not owner.runtime_id:
+            return False
+        if owner.state_file() is not None:
+            return True
+        for domain in DOMAINS:
+            name = domain.sources[0].pattern
+            if state._source_leaf(root, name, state._OWNER_STATE_MAX_BYTES) is not None:
+                return True
+    return False
+
+
+def _restore_intent(root, domain, epoch, source, stamp, raw):
+    # 只能续办已提交的意图。绝不将队列里的路径、域或旁锁交给文件系统。
+    try:
+        fields = json.loads(raw)
+        proof = state.RetireProof(root, domain.name, domain.layout_version, epoch, source,
+                                  tuple(tuple(p) for p in fields[5]), stamp, tuple(fields[7]))
+        if proof.binding() == raw and all(
+            len(p) == 2 and all(type(n) is int for n in p) for p in proof.parents
+        ) and all(type(n) is int for n in proof.sidecar):
+            return proof
+    except (ValueError, IndexError, TypeError, KeyError):
+        pass
+    raise OwnerStateError("RETIRE_PROOF_CHANGED")
+
+
+def _import_proof(root, domain, previous):
+    """仅为本版本的固定单源域签权；重启恢复只认同户同代已提交的原意图。"""
+    if not any(domain is item for item in DOMAINS):
+        raise OwnerStateError("RETIRE_PROOF_MISSING")
+    source = domain.sources[0].pattern
+    path = root / source
+    with state._owner(root) as owner:
+        ticket = state._read_ticket(owner)
+        if ticket is None or not ticket.published:
+            raise OwnerStateError("RETIRE_NOT_CONFIRMED")
+        with state._state(owner, ticket) as (db, _):
+            status = state._status(db, domain, ticket)
+            row = db.execute("""SELECT dev,ino,size,mtime_ns,sha256,phase FROM domain_sources
+                WHERE domain=? AND source=?""", (domain.name, source)).fetchone()
+            if not row or status.state != "imported" or status.rev < 1:
+                raise OwnerStateError("RETIRE_NOT_IMPORTED")
+            stamp, phase = row[:5], row[-1]
+            if phase in ("retiring", "verified"):
+                saved = db.execute("SELECT proof FROM retire_intents WHERE domain=? AND source=?",
+                                   (domain.name, source)).fetchone()
+                if not saved or previous is not None and previous != saved[0]:
+                    raise OwnerStateError("RETIRE_PROOF_CHANGED")
+                # 改名后原件/旁锁可能已不存在；原有退源机按阶段、父链、摘要和意图重新校验。
+                return _restore_intent(root, domain, ticket.epoch, source, stamp, saved[0])
+            if phase != "retained":
+                raise OwnerStateError("RETIRE_SOURCE_CHANGED")
+            if previous is not None:
+                # 排队期间若已由正常导入产生新清单，撤下旧凭据，下一片才能另签。
+                old = json.loads(previous)
+                if isinstance(old, list) and len(old) == 8 and old[6] != list(stamp):
+                    raise OwnerStateError("RETIRE_SOURCE_CHANGED")
+        with state._projection_directory(path, read_only=True, require_private_directory=False) as (fd, check):
+            lock = path.name + ".lock"
+            sidecar = state._private_leaf(fd, lock)
+            if sidecar is None or sidecar[2]:
+                raise OwnerStateError("RETIRE_SIDECAR_CHANGED")
+            with state._existing_sidecar(path, fd, SimpleNamespace(sidecar=sidecar), None) as verify:
+                snap = state._source_leaf(root, source, state._OWNER_STATE_MAX_BYTES)
+                if snap is None or state._stamp(snap.stat, snap.content) != stamp:
+                    raise OwnerStateError("RETIRE_SOURCE_CHANGED")
+                owner.check()
+                owner.state_file(ticket)
+                check()
+                verify()
+                if (snap.parents[0] != state._identity(os.fstat(owner.parent_fd))
+                        or snap.parents[-1] != state._identity(os.fstat(fd))):
+                    raise OwnerStateError("RETIRE_PARENT_CHANGED")
+                proof = state.RetireProof(root, domain.name, domain.layout_version, ticket.epoch, source,
+                                          snap.parents, stamp, state._private_leaf(fd, lock))
+                if proof.sidecar != sidecar or previous is not None and previous != proof.binding():
+                    raise OwnerStateError("RETIRE_PROOF_CHANGED")
+                return proof
+
+
+class CoreStateMigration:
+    """与业务读写门面分开；只供封口后的维护通道注册。"""
+    domains = DOMAINS
+    eligible = staticmethod(_eligible)
+    activate = staticmethod(activate_core_state)
+    proof_for = staticmethod(_import_proof)
 
 
 class CoreConflict(OwnerStateError):
@@ -219,6 +316,8 @@ class Pass:
         return _CURRENT.get() is self
 
     def routed(self, *, locked=False):
+        from . import storage_control
+
         if self.root is None:
             return False
         if locked:

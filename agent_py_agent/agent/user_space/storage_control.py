@@ -11,6 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import CoreStateMigration
+from .owner_state import LOCAL_STORE_SHORT_BODY
+
 if TYPE_CHECKING:
     from .owner_state import Domain
 
@@ -20,12 +23,35 @@ class Entry:
     """域组提供唯一激活入口和退源授权方。授权方必须核实重交的旧凭据，不得据路径签权。"""
     domains: tuple[Domain, ...]
     activate: Callable
-    proof_for: Callable
+    proof_for: Callable | None
     eligible: Callable
+    prepare: Callable | None = None
+
+
+def _workspace_pass(layout):
+    from . import LocalStoreMigration
+
+    return LocalStoreMigration.prepare(layout)
+
+
+def _workspace_eligible(root, **options):
+    from . import LocalStoreMigration
+
+    return LocalStoreMigration.eligible(root, **options)
+
+
+def _activate_workspaces(root, **options):
+    from . import LocalStoreMigration
+
+    return LocalStoreMigration.activate(root, **options)
 
 
 # 只有代码评审能开放域；不读取配置、环境变量或磁盘上的域名来决定。
-ENABLED: tuple[Entry, ...] = ()
+ENABLED: tuple[Entry, ...] = (
+    Entry(CoreStateMigration.domains, CoreStateMigration.activate, CoreStateMigration.proof_for,
+          CoreStateMigration.eligible),
+    Entry((LOCAL_STORE_SHORT_BODY,), _activate_workspaces, None, _workspace_eligible, _workspace_pass),
+)
 
 REASONS = {
     "disabled": "没有启用迁移域，保持原布局。",
@@ -41,6 +67,7 @@ REASONS = {
     "main_required": "本地主用户尚未确认升代，暂停其他用户。",
     "idle": "没有可迁移的旧件，等待域通知。",
     "busy": "正在写入，下片重排该用户。",
+    "OWNER_STATE_READ_BUSY": "状态库正在更新，下一片重新核对。",
     "delta_pending": "仍有源增量，下片重新导入。",
     "source_invalid": "来源格式无效，等待所属域修正。",
     "source_unverified": "来源未核实，等待所属域确认。",
@@ -51,13 +78,40 @@ REASONS = {
     "RETIRE_BUDGET_EXHAUSTED": "本片预算用尽，沿用原凭据重试。",
     "RETIRE_ASIDE_UNVERIFIED": "暂存件无法核实，停止自动清理，等待所属域核验。",
     "LOCAL_STORE_FTS_DOWNGRADE_PENDING": "全文索引降级尚未完成，暂不切换。",
+    "LOCAL_STORE_PROJECTION_PENDING": "派生索引尚未建完，维护完成后复查。",
+    "LOCAL_STORE_INVENTORY_INCOMPLETE": "工作区清单超出单片核验上限，保留原件，等待完整盘点。",
+    "LOCAL_STORE_WORKSPACE_CHANGED": "工作区身份已变化，保留原件，等待重新核对。",
+    "LOCAL_STORE_FENCE_NOT_READY": "工作区运行时盘点未通过，稍后复查。",
+    "LOCAL_STORE_OWNER_WITNESS_REQUIRED": "本户还没有已确认的状态库，暂不激活。",
+    "LOCAL_STORE_MUTATION_GATE_UNAVAILABLE": "未核实原有写入锁，保留正文，等待维护修复。",
+    "LOCAL_STORE_ACTIVATION_UNAVAILABLE": "工作区核验未完成，暂不迁移。",
+    "LOCAL_STORE_RETIRE_UNAVAILABLE": "短正文核验失败，保留原件，等待复核。",
+    "LOCAL_STORE_GENERATION_CHANGED": "工作区代际变化，等待重新核验。",
+    "LOCAL_STORE_REGISTRATION_PENDING": "工作区尚未登记，稍后复查。",
+    "MEMORY_RETENTION_PIN_SOURCE_UNREADABLE": "引用来源不可读，等待修复后复查。",
+    "MEMORY_RETENTION_PIN_SOURCE_CHANGED": "引用来源有更新，正在重新核对。",
+    "MEMORY_RETENTION_CANDIDATES_UNREADABLE": "候选引用不可读，等待修复后复查。",
+    "references_pending": "引用清单尚未核完，保留正文，稍后复查。",
+    "legal_hold": "本户处于保留期，解除保留后再核验。",
+    "more": "本片完成，下一片继续处理剩余正文。",
+    "yielded": "维护已让步，下一片从断点继续。",
+    "foreground": "优先处理前台请求，空闲时继续。",
+    "RETIRE_SIDECAR_CHANGED": "原写入锁缺失或已变化，保留原件，等待核对。",
+    "RETIRE_PARENT_CHANGED": "来源目录已变化，保留原件，等待核对。",
+    "RETIRE_ASIDE_FOREIGN": "暂存件归属不明，保留原件，等待核对。",
+    "RETIRE_ASIDE_INVALID": "暂存件格式异常，保留原件，等待核对。",
+    "RETIRE_ASIDE_UNVERSIONED": "暂存件版本无法确认，保留原件，等待核对。",
+    "RETIRE_MERGED_IMAGE_CHANGED": "导入后状态已更新，保留原件，等待核对。",
+    "OWNER_STATE_PERMISSION_DENIED": "来源归属或权限不符，等待核实原件。",
     "activation_failed": "域核验未通过，保留记录，等待所属域确认。",
     "handoff_pending": "导回尚未交接，请保持停写并由新版续办。",
     "handed_off": "已恢复原代际并记录交接。",
 }
 DISCOVERY = {"ready", "old_runtime_alive", "unattributed", "identity_changed",
              "visibility_unknown", "inventory_gap"}
-RETRY = {"busy", "delta_pending", "RETIRE_SOURCE_REAPPEARED", "RETIRE_SOURCE_CHANGED",
+RETRY = {"OWNER_STATE_READ_BUSY", "more", "yielded", "foreground", "references_pending", "LOCAL_STORE_FENCE_NOT_READY",
+         "LOCAL_STORE_PROJECTION_PENDING", "LOCAL_STORE_FTS_DOWNGRADE_PENDING", "LOCAL_STORE_REGISTRATION_PENDING",
+         "MEMORY_RETENTION_PIN_SOURCE_CHANGED", "busy", "delta_pending", "RETIRE_SOURCE_REAPPEARED", "RETIRE_SOURCE_CHANGED",
          "RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED"}
 
 
@@ -152,13 +206,14 @@ def pending(home):
 def bucket(code):
     if code == "ready":
         return "activated"
-    if code in RETRY or code == "idle":
+    if code in RETRY or code in {"idle", "not_started", "legal_hold"}:
         return "dormant"
     return "failed"
 
 
-def record(db, owner, code):
+def record(db, owner, code, details):
     kind = "local" if owner == "local/main" else "feishu"
+    write(db, "domains:" + owner, details)
     old = db.execute("SELECT outcome FROM results WHERE owner=?", (owner,)).fetchone()
     if old:
         db.execute("UPDATE totals SET n=n-1 WHERE kind=? AND outcome=?", (kind, old[0]))
@@ -167,9 +222,44 @@ def record(db, owner, code):
                   DO UPDATE SET n=n+1""", (kind, bucket(code)))
 
 
-def status(home):
+_LABELS = {"core_maintenance": "维护状态", "core_retention_cursor": "续扫进度",
+           "core_decision_hour": "决策计数", "local_store_short_body": "本地短正文"}
+
+
+def _domain_rows(db, owner, names):
+    if db is None or not db.execute("SELECT 1 FROM results WHERE owner=?", (owner,)).fetchone():
+        return {}
+    raw = read(db, "domains:" + owner, {})
+    return {name: code for name, code in raw.items() if name in names and code in REASONS}
+
+
+def _details(names, saved, reason):
+    result = {}
+    for name in names:
+        code = saved.get(name, reason)
+        message = "已完成本轮迁移。" if code == "ready" else REASONS[code]
+        result[name] = {"state": bucket(code), "reason": code, "message": message}
+    return result
+
+
+def owner_status_line(home):
+    """只读已认证用户的固定键，不在会话路径盘点目录或汇总其他用户。"""
+    if home is None or not getattr(home, "root", None) or not getattr(home, "owner_id", None):
+        return ""
+    data = status(home.root, owner=home.owner_id, include_totals=False)
+    return render_domains(data)
+
+
+def render_domains(data):
+    labels = {"activated": "已激活", "dormant": "待处理", "failed": "暂停"}
+    return "\n".join(f"存储 · {_LABELS.get(name, name)}：{labels[item['state']]}，{item['message']}"
+                     for name, item in data["domains"].items())
+
+
+def status(home, *, owner="local/main", include_totals=True):
     """状态只读固定数目的计数器；绝不输出目录游标中的用户编号、进程标识或异常原文。"""
     names = [d.name for d in domains()]
+    saved = {}
     counts = {k: dict(activated=0, dormant=0, failed=0) for k in ("local", "feishu")}
     reason, discovery = ("not_started" if names else "disabled"), "not_started"
     cursor = dict(main_checked=False, done=False, visited=0)
@@ -180,20 +270,27 @@ def status(home):
                     row = read(db, "progress", {})
                     if row.get("discovery") in DISCOVERY:
                         discovery = row["discovery"]
-                    if has_pending(db):
+                    handoff = has_pending(db)
+                    if handoff:
                         reason = "handoff_pending"
                     elif names and row:
                         reason = row["reason"] if row["reason"] in REASONS else "cursor_unavailable"
+                    if names and not handoff and row.get("domains") == [[d.name, d.layout_version] for d in domains()]:
+                        saved = _domain_rows(db, owner, names)
                     for key in ("main_checked", "done"):
                         cursor[key] = row.get(key) is True
                     n = row.get("visited")
                     cursor["visited"] = n if type(n) is int and n >= 0 else 0
-                    for kind, outcome, total in db.execute("SELECT kind,outcome,n FROM totals LIMIT 6"):
+                    totals = db.execute("SELECT kind,outcome,n FROM totals LIMIT 6") if include_totals else ()
+                    for kind, outcome, total in totals:
                         if kind in counts and outcome in counts[kind] and type(total) is int and total >= 0:
                             counts[kind][outcome] = total
     except (OSError, ValueError, RuntimeError, sqlite3.Error, AttributeError, TypeError, KeyError):
-        reason = "cursor_unavailable"
-    return {"enabled_domains": names, "cursor": cursor, "discovery": discovery, "reason": reason,
+        reason, saved = "cursor_unavailable", {}
+    fallback = reason if reason in DISCOVERY - {"ready"} or reason in {
+        "disabled", "cursor_unavailable", "handoff_pending", "handed_off", "main_required"} else "not_started"
+    return {"enabled_domains": names, "domains": _details(names, saved, fallback),
+            "cursor": cursor, "discovery": discovery, "reason": reason,
             "message": REASONS[reason], "counts": counts}
 
 
@@ -201,9 +298,10 @@ def status_line(data):
     cursor = data["cursor"]
     counts = " ".join(f"{kind}={r['activated']}/{r['dormant']}/{r['failed']}"
                       for kind, r in data["counts"].items())
+    details = render_domains(data).replace("\n", "；")
     return (f"存储切换 域={','.join(data['enabled_domains']) or '-'} "
             f"游标={cursor['visited']} 本地={int(cursor['main_checked'])} 完成={int(cursor['done'])} "
-            f"盘点={data['discovery']} 已激活/休眠/失败 {counts} {data['reason']}：{data['message']}")
+            f"盘点={data['discovery']} 已激活/休眠/失败 {counts} {data['reason']}：{data['message']}" + (f" {details}" if details else ""))
 
 
 def _runtime_sidefiles(path, observe):

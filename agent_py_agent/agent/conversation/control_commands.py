@@ -926,6 +926,7 @@ def conversation_compact_interrupt_name(
 # 函数用途:把原任务状态、后台运行和不占执行资源的待输入整理成可读文本，不泄露内部命令、路径或秘密。
 def render_conversation_task_status(
     status: ConversationTaskStatus, *, preserve_host_paths: bool = False, local_host: bool = True,
+    storage_status: str = "",
 ) -> str:
     keep = preserve_host_paths is True
     labels = {
@@ -1021,6 +1022,8 @@ def render_conversation_task_status(
         )
     if status.quarantined_wakes:
         lines.append(f"已结案的后台唤醒：{status.quarantined_wakes} 条（反复失败、不再自动领取；管理员可用 /wakes 查看）")
+    if storage_status:
+        lines.append(storage_status)
     if _status_has_unknown_category(status):
         lines.append("部分详情尚未核验。")
     return "\n".join(lines)

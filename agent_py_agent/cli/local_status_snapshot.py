@@ -497,7 +497,8 @@ def cmd_status(args) -> int:
     payload["gateway"]["build_identity"] = identity
     from ..agent.user_space.storage_control import status, status_line
 
-    payload["storage_activation"] = status(getattr(getattr(agent, "home_paths", None), "root", None))
+    home = getattr(agent, "home_paths", None)
+    payload["storage_activation"] = status(getattr(home, "root", None), owner=getattr(home, "owner_id", "local/main"))
     payload["coverage"] = coverage
     payload["suggestions"] = build_status_suggestions(payload)
     if args.json:
