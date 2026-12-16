@@ -259,8 +259,12 @@ def has_pending(db):
 
 
 def pending(home):
-    with snapshot(home) as db:
-        return db is not None and has_pending(db)
+    with snapshot(home, readonly_shm=True) as db:
+        if db is None:
+            if not _state_absent(_path(home)):
+                raise ValueError("progress_changed")
+            return False
+        return has_pending(db)
 
 
 def bucket(code):

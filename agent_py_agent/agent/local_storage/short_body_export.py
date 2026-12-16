@@ -41,7 +41,7 @@ def downgrade_pending(conn):
 def _require(ok, reason="BODY_CHANGED"):
     if not ok:
         raise ValueError(f"LOCAL_STORE_EXPORT_{reason}: 短正文导回凭据未通过复核。"
-                         "系统保留现有文件及批次进度，下次导回时重新验证，通过后继续。")
+                         "系统停止本次导回，保留现有文件和已保存的进度。")
 
 
 def workspace_key(root: Path, db: Path) -> str:
@@ -235,7 +235,7 @@ def _restore_pages(conn, store, token, cursor, verify_only):
         pending = None
     elif pending is None and cursor["pending"]:
         inventory.track_pending(conn, cursor)
-        cursor["pending"] = None
+        inventory.clear_pending(cursor)
         _write_local_state(conn, SHORT_BODY_CURSOR, json.dumps(cursor, sort_keys=True))
     result = dict(restored=0, skipped=cursor["skipped"], samples=cursor["samples"])
     after, seen = None, 0

@@ -104,7 +104,15 @@ def _verify_sidefiles(path: Path, *, transient_unlinked=False, require_wal_cover
 
 
 class _WalCoverageUnavailable(BlockingIOError):
-    """存在 WAL，但暂时缺少只读连接所需的 SHM。"""
+    """WAL 和 SHM 缺少一项，无法取得只读快照。"""
+
+
+def wal_coverage_unavailable(error):
+    """只识别缺旁件本身或投影直接包装的同一原因；一般锁忙和清理失败不触发停服。"""
+    cause = error.__cause__ if type(error) is ProjectionReadUnavailableError else error
+    return (type(cause) is _WalCoverageUnavailable
+            and getattr(error, "sqlite_cleanup_error", None) is None
+            and getattr(cause, "sqlite_cleanup_error", None) is None)
 
 
 # LLM: S3-8a：提交一致性交给 SQLite 原生读事务（调用方 BEGIN 后首读即固定 SHARED 锁或 WAL 快照），换库只认主库

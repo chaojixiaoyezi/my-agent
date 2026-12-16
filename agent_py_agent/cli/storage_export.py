@@ -22,19 +22,77 @@ _STEPS = ("fast_stop", "discover", "export", "restore", "handoff")
 _MESSAGES = {
     "nothing_to_export": "没有待导回的用户，无需操作。",
     "handed_off": "此前已交接，无需重复导回。以下仅为当时的交接记录。",
-    "disabled": "迁移域未启用，系统未停服。下次导回会重新核实迁移域授权。",
-    "install_unverified": "未核实安装身份或运行版本，系统未停服。下次导回会重新核验。",
-    "fast_stop_failed": "网关快速停服未获确认，系统中止回退。下次导回会重新确认停服结果。",
-    "discover_failed": "未确认仅剩本导出进程，系统未开始写入。下次导回会重新核实运行进程。",
-    "export_failed": "用户清单、来源或旧布局复核未通过。系统保留原件和已保存的进度，下次导回复核通过后续办。",
-    "restore_failed": "原代际尚未全部恢复。系统保留原批次，下次导回会复核已完成的部分并继续恢复。",
-    "handoff_failed": "交接尚未确认。系统暂不切换版本，下次导回会重新核实批次和交接记录。",
+    "disabled": "迁移域未启用，未开始导回。",
+    "install_unverified": "未核实安装身份或运行版本。须由已安装的新版先执行 export-back，暂不能回退。",
+    "fast_stop_failed": "快速停服未获确认，未开始导回。",
+    "discover_failed": "未确认只有导回程序在运行，未开始导回。",
+    "export_failed": "用户数据未能全部导回。",
+    "restore_failed": "尚未恢复所有用户的原存储版本。",
+    "handoff_failed": "交接结果尚未确认。",
 }
 
+# 只公开已定义的原因，不打印异常原文、文件名或凭据。
+_CAUSES = {
+    "storage_wal_incomplete": "数据库日志与索引缺少一项。",
+    "LOCAL_STORE_EXPORT_INVENTORY_CHANGED": "短正文清单与现件不符，无法确认最新正文完整。",
+    "LOCAL_STORE_EXPORT_INVENTORY_REQUIRED": "缺少本批短正文清单。",
+    "LOCAL_STORE_EXPORT_BODY_CHANGED": "短正文与导回记录不符。",
+    "LOCAL_STORE_EXPORT_NOT_PRIVATE": "短正文的归属或权限不符合要求。",
+    "LOCAL_STORE_EXPORT_MISSING": "缺少应有的短正文。",
+    "LOCAL_STORE_EXPORT_TEMP_CHANGED": "短正文暂存文件有变化。",
+    "LOCAL_STORE_EXPORT_INTENT_CHANGED": "短正文导回进度与本批不符。",
+    "LOCAL_STORE_EXPORT_PRESENT_CHANGED": "已有短正文在导回期间有变化。",
+    "LOCAL_STORE_EXPORT_WORKSPACE": "短正文所属的工作区有变化。",
+    "LOCAL_STORE_EXPORT_DATABASE": "无法确认短正文数据库的身份。",
+    "InterruptedError": "操作中断。",
+    "PermissionError": "文件归属或访问权限未获确认。",
+    "ProjectionReadUnavailableError": "无法取得一致的数据库快照。",
+}
+for _codes, _cause in (
+    ("INVENTORY_UNCONFIRMED INCOMPLETE_DOMAINS DUPLICATE_OWNER NOT_SEALED LOCAL_STORE_WORKSPACES",
+     "用户或工作区清单尚未核实。"),
+    ("FENCE_STALE FENCE_UNCERTAIN FENCE_NOT_ALONE FENCE_REQUIRED ACTIVE_LEASE",
+     "尚未确认所有写入都已停止。"),
+    ("WITNESS_CHANGED HEADER_CHANGED STALE_WATERLINE BINDING_CHANGED BINDING_REQUIRED PHASE RESTORE_FAILED",
+     "用户状态或存储版本与本批不符。"),
+    ("OUTPUT_CHANGED OUTPUT_MODE OUTPUT_SET DIGEST_MISMATCH CANDIDATE_CHANGED MANIFEST_CHANGED TEMP_UNVERIFIED",
+     "导回文件或内容摘要与本批不符。"),
+    ("TARGET_MISSING TARGET_REAPPEARED TARGET_SET TARGET_UNAPPROVED OVERLAPPING_TARGETS PARENT_CHANGED "
+     "SIDECAR_CHANGED SIDECAR_REQUIRED", "导回位置或已有文件与记录不符。"),
+    ("SQLITE_CHECK SQLITE_FORMAT SQLITE_NOT_DRAINED SQLITE_SOURCE_REQUIRED", "旧数据库尚未通过完整性检查。"),
+    ("RETIRE_IN_PROGRESS SOURCE_CHANGED SOURCE_UNCERTAIN SOURCE_VERIFY LOCAL_STORE_SOURCE_CONFLICT "
+     "BYTE_LIMIT LIVE_HOOK_REQUIRED", "未能核实全部来源和当前内容。"),
+):
+    _CAUSES.update({"OWNER_STATE_EXPORT_" + name: _cause for name in _codes.split()})
 
-def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None):
+
+def _failure_code(error):
+    from ..agent.io.readonly_sqlite import wal_coverage_unavailable
+    from ..agent.user_space.owner_state import OwnerStateError
+    from ..agent.user_space.storage_control import REASONS
+
+    if isinstance(error, OwnerStateError):
+        if error.code in _CAUSES or error.code in REASONS:
+            return error.code
+    if isinstance(error, ValueError) and error.args and isinstance(error.args[0], str):
+        code = error.args[0].partition(":")[0]
+        if code.startswith("LOCAL_STORE_EXPORT_") and code in _CAUSES:
+            return code
+    if wal_coverage_unavailable(error):
+        return "storage_wal_incomplete"
+    return type(error).__name__
+
+
+def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None, gateway="unchanged", pending=None):
     text = _MESSAGES.get(reason, "已完成。")
     payload = {"step": step, "reason": reason, "message": text}
+    if code is not None:
+        status = {"stopped": "网关已停服。", "unconfirmed": "未能确认网关是否已停服。",
+                  "unchanged": "本次未操作网关，原状态未核实。"}[gateway]
+        batch = {True: "有已冻结的导回批次。", False: "没有已冻结的导回批次。",
+                 None: "未能确认是否有已冻结的导回批次。"}[pending]
+        text += f"{_CAUSES.get(code, '')}（{code}）{status}{batch}可选择重试同一命令，或保留当前版本。"
+        payload.update(message=text, code=code, gateway=gateway, pending=pending)
     if receipt is not None:
         payload.update(receipt)
         text += f" 户数={receipt['owners']} 交接时间={receipt['at']} 批次摘要={receipt['batch']}"
@@ -172,8 +230,9 @@ def rollback(args, *, prefix=None, expected=None):
     from ..agent.user_space import storage_handoff as batch
 
     if not control.ENABLED:
-        _emit(args, "fast_stop", "disabled")
+        _emit(args, "fast_stop", "disabled", code="disabled")
         return 1
+    gateway = "unchanged"
     step, reason = "fast_stop", "install_unverified"
     try:
         marker = installation_maintenance._private_release_marker()
@@ -198,8 +257,10 @@ def rollback(args, *, prefix=None, expected=None):
         confirm_scope()
 
         reason = "fast_stop_failed"
+        gateway = "unconfirmed"
         if _stop(args, prefix) is not True:
             raise RuntimeError
+        gateway = "stopped"
         _emit(args, step)
         step, reason = "discover", "discover_failed"
 
@@ -251,8 +312,17 @@ def rollback(args, *, prefix=None, expected=None):
         batch.handoff(roots, saved, fence)
         _emit(args, step)
         return 0
-    except Exception:
-        _emit(args, step, reason)
+    except Exception as exc:
+        pending = None
+        if gateway != "unchanged":
+            # 停服成功不证明停前在运行。既无原服务意愿也无安全的恢复凭据，不擅自启动。
+            try:
+                confirm_scope()
+                pending = any(control.pending(home) for home in roots)
+                confirm_scope()
+            except Exception:
+                pending = None  # 读不到进度与没有批次不是一回事。
+        _emit(args, step, reason, code=_failure_code(exc), gateway=gateway, pending=pending)
         return 1
 
 

@@ -33,7 +33,10 @@ def _track(conn, cursor, row, inline):
     if not inline:
         cursor["entries"] -= conn.execute("DELETE FROM maintenance_short_bodies WHERE rid=?", (rid,)).rowcount
         return
-    stamp = version(row)
+    _track_version(conn, cursor, rid, version(row))
+
+
+def _track_version(conn, cursor, rid, stamp):
     added = conn.execute("INSERT INTO maintenance_short_bodies(rid,version) VALUES(?,?) "
                          "ON CONFLICT(rid) DO NOTHING", (rid, stamp)).rowcount
     if not added:
@@ -48,21 +51,36 @@ def track_write(conn, record_id, inline):
                        (record_id,)).fetchone()
     _track(conn, cursor, row, inline)
     if cursor["pending"] and cursor["pending"][1] == record_id:
-        cursor["pending"] = None
+        clear_pending(cursor)
     _write_local_state(conn, SHORT_BODY_CURSOR, json.dumps(cursor, sort_keys=True))
 
 
+def clear_pending(cursor):
+    cursor["pending"] = None
+    cursor.pop("pending_version", None)
+
+
+def pending_version(cursor, pending, row):
+    # 五项断点沿用原格式。额外绑定本代与原行版本，才能区分同 ID、同内容的前台重写。
+    data = json.dumps([cursor["epoch"], pending]).encode()
+    return hashlib.sha256(data + version(row)).hexdigest()
+
+
 def track_pending(conn, cursor):
-    # 原断点在 unlink 前已提交。断点本身就是最后一件的授权，不能靠旁锁仍在来判定。
-    # 下一次断点提交（或片尾）同步提交前缀和新版游标，中断时最多重认同一行。
+    # 旧断点没有时间版本，仅凭路径和内容相同不能证明缺件仍属于原行。
+    # 改写或证据不足：33 字节哨兵绝不等于 32 字节行版本，导回仍须核实当前私有单链现件。
     if pending := cursor["pending"]:
         rid, ident, digest, stored, _ = pending
         row = conn.execute("SELECT rowid,id,content_path,content_hash,created_at,updated_at FROM records "
                            "WHERE rowid=? AND id=?", (rid, ident)).fetchone()
-        if row is not None:
-            if (row["content_hash"], row["content_path"]) != (digest, stored):
-                raise ValueError("LOCAL_STORE_EXPORT_INVENTORY_CHANGED")
+        if row is None:
+            return
+        if ((row["content_hash"], row["content_path"]) == (digest, stored)
+                and cursor.get("pending_version") == pending_version(cursor, pending, row)):
             _track(conn, cursor, row, True)
+        else:
+            marker = b"\x00" + hashlib.sha256(json.dumps(pending).encode()).digest()
+            _track_version(conn, cursor, rid, marker)
 
 
 def note(result, reason, rid):
