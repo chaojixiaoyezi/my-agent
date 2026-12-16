@@ -22,13 +22,13 @@ _STEPS = ("fast_stop", "discover", "export", "restore", "handoff")
 _MESSAGES = {
     "nothing_to_export": "没有待导回的用户，无需操作。",
     "handed_off": "此前已交接，无需重复导回。以下仅为当时的交接记录。",
-    "disabled": "迁移域未启用，无法核实导回授权，未停服。请由保有原域注册的新版完成 export-back，暂不能回退。",
-    "install_unverified": "安装身份与当前运行版本未核实，未停服。请从当前安装的新版重试 export-back，暂不能回退。",
-    "fast_stop_failed": "网关快速停服未获确认，请核对服务状态并保持当前版本。",
-    "discover_failed": "未确认仅剩本导出进程，请保持停写，待其他运行时退出并补齐见证后重试。",
-    "export_failed": "用户清单、来源或旧布局复核未通过，请保持停写并以原授权续办。",
-    "restore_failed": "原代际尚未全部恢复，请保持停写并以原批次续办。",
-    "handoff_failed": "交接尚未确认，请保持停写并核对原批次，不要切换版本。",
+    "disabled": "迁移域未启用，系统未停服。下次导回会重新核实迁移域授权。",
+    "install_unverified": "未核实安装身份或运行版本，系统未停服。下次导回会重新核验。",
+    "fast_stop_failed": "网关快速停服未获确认，系统中止回退。下次导回会重新确认停服结果。",
+    "discover_failed": "未确认仅剩本导出进程，系统未开始写入。下次导回会重新核实运行进程。",
+    "export_failed": "用户清单、来源或旧布局复核未通过。系统保留原件和已保存的进度，下次导回复核通过后续办。",
+    "restore_failed": "原代际尚未全部恢复。系统保留原批次，下次导回会复核已完成的部分并继续恢复。",
+    "handoff_failed": "交接尚未确认。系统暂不切换版本，下次导回会重新核实批次和交接记录。",
 }
 
 
@@ -216,6 +216,7 @@ def rollback(args, *, prefix=None, expected=None):
         fence.check()
         _emit(args, step)
         step, reason = "export", "export_failed"
+        batch.recover_stopped_wal(roots, fence, confirm_scope)
         confirm_scope()
         frozen = batch.freeze(roots)
         if isinstance(frozen, batch.NoExport):
