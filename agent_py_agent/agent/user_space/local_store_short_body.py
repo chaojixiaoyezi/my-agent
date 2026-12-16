@@ -171,9 +171,7 @@ def _proof(store, conn, plan):
         if not records._projection_ready(conn, plan):
             raise BlockingIOError("LOCAL_STORE_PROJECTION_PENDING")
         return records._projection_exclusions(store, conn, plan)
-    paths = Counter(os.path.abspath(store._resolve_content_path(r[0])).casefold()
-                    for r in conn.execute("SELECT content_path FROM records"))
-    return paths, *records._derived_protected_groups(conn, plan)
+    return records._small_body_proof(store, conn, plan)
 
 
 @dataclass(frozen=True)
@@ -208,15 +206,16 @@ def _path_or_group_hold(page, path, row, keys, derived):
     # 路径投影覆盖所有记录，运行图只覆盖派生类。非派生来源没有对应运行是正常情况；
     # 命中已有组仍须遵守同一保护，派生来源则必须有组证明。
     exclusions = isinstance(page.proof, records._ProjectionExclusions)
+    path_key = records._body_key(path)
     if exclusions:
         # 大库投影已闭合后，同库新变更只作排除集：脏行、它们现指的路径和受阻组本片都保留。
-        if row["id"] in page.proof.dirty or str(path.resolve()).casefold() in page.proof.paths:
+        if row["id"] in page.proof.dirty or path_key.casefold() in page.proof.paths:
             return "projection_dirty"
         if keys.intersection(page.proof.blocked):
             return "protected_group"
     elif page.proof is not None:
         paths, parents, blocked = page.proof
-        if paths[os.path.abspath(path).casefold()] != 1:
+        if paths[path_key.casefold()] != 1:
             return "shared_path"
         if any(records._derived_group_root(parents, key) in blocked for key in keys if key in parents):
             return "protected_group"
@@ -224,7 +223,7 @@ def _path_or_group_hold(page, path, row, keys, derived):
             return "group_unverified"
         return None
     holders = page.conn.execute("SELECT record_id FROM maintenance_derived_paths WHERE path=? LIMIT 2",
-                                (str(path.resolve()),)).fetchall()
+                                (path_key,)).fetchall()
     if len(holders) != 1 or holders[0][0] != row["id"]:
         return "shared_path" if len(holders) > 1 else "path_unverified"
     for key in keys:
@@ -247,8 +246,8 @@ def _reference_hold(page, path, row):
     if metadata is None:
         return "invalid_metadata"
     keys = records.derived_run_keys(metadata, source_id=row["source_id"])
-    if (row["id"] in plan.protected_records or row["content_path"] in plan.protected_sources
-            or row["content_path"] + ".lock" in plan.protected_sources
+    if (row["id"] in plan.protected_records or plan.protects_body(row["content_path"])
+            or plan.protects_body(row["content_path"] + ".lock")
             or page.pins.protects(path, []) or page.pins.protects(path.with_name(path.name + ".lock"), [])):
         return "pinned"
     # Daily 的消息身份还可能嵌在 refs 中；只按结构化 ID 查，不搜索正文，也不改派生投影签名。
@@ -465,7 +464,7 @@ def _advance(store, ticket, now, idle):
         return {"state": "references_pending"}
     protected = frozenset(_derived_owner_pin_ids(view, pins))
     plan = records._DerivedPrunePlan(now.timestamp() - 7 * 86400, records.DERIVED_PRUNABLE_SOURCE_TYPES,
-                                    protected, protected, 0)
+                                    protected, protected, 0).for_store(store)
     # 引用核验与正文扫描各一片，时间、字节、条目独立；前台窗口仍贯穿两片。
     budget = _slice_budget(ticket)
     if not _can_work(budget, idle):

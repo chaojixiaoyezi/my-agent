@@ -24,7 +24,7 @@ from collections import Counter, OrderedDict
 from collections.abc import Collection
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import batched
 from pathlib import Path
@@ -672,7 +672,7 @@ class LocalStoreRecordMixin(_LocalStoreRecordWriter, _LocalStoreRecordLogger):
             raise ValueError("derived TTL and cutoff must be finite")
         refs = _derived_owner_ref_ids(self, current) if protected_refs is None else set(protected_refs)
         plan = _DerivedPrunePlan(cutoff, sources, frozenset(protected_record_ids) | refs,
-                                 frozenset(protected_source_ids) | refs, max_delete)
+                                 frozenset(protected_source_ids) | refs, max_delete).for_store(self)
         if max_scan is not None:
             if type(max_scan) is not int or max_scan <= 0:
                 raise ValueError("max_scan must be a positive integer")
@@ -710,6 +710,41 @@ def _derived_owner_ref_ids(store, current):
     return owner_protected_ref_ids(owner, current)
 
 
+def _body_key(path: Path) -> str:
+    """只作比较键，不能代替原始路径的归属、逐级 no-follow 或实际文件核验。"""
+    # 正文可能尚未物化或已退役。其余解析错误不能降级成“不共享”。
+    return os.path.realpath(path, strict=os.path.ALLOW_MISSING)
+
+
+def _body_prefixes(store):
+    """只做正向引用等价比较；不据此前缀授予文件访问权。"""
+    root = store.files_dir
+    return (_body_key(root) + os.sep, str(root) + os.sep, store._stored_path(root) + "/")
+
+
+def _body_pin_keys(store, sources):
+    """只点查本库的增量路径；根以下不能跟随引用去解析任意目标。"""
+    if not sources:
+        return
+    prefixes = _body_prefixes(store)
+    canonical = Path(prefixes[0])
+    for key in sources:
+        if not key.startswith(prefixes):
+            continue
+        tail = Path(next(key[len(p):] for p in prefixes if key.startswith(p)))
+        if tail.anchor or not tail.parts or ".." in tail.parts:
+            raise ValueError("LOCAL_STORE_BODY_REFERENCE_UNVERIFIED")
+        current = canonical
+        for part in tail.parts:
+            current /= part
+            try:
+                if stat.S_ISLNK(current.lstat().st_mode):
+                    raise ValueError("LOCAL_STORE_BODY_REFERENCE_UNVERIFIED")
+            except FileNotFoundError:
+                break
+        yield str(canonical / tail)
+
+
 # LLM: 只携带本批不可变条件，不保存正文、连接或当前提交门的来源。
 # 类用途: 打包TTL批次的白名单、引用保护和资源上限。
 @dataclass(frozen=True)
@@ -719,6 +754,20 @@ class _DerivedPrunePlan:
     protected_records: frozenset[str]
     protected_sources: frozenset[str]
     limit: int
+    body_prefixes: tuple[str, ...] = ()
+
+    def for_store(self, store):
+        # 不遍历全户引用，不改 ID、旧签名或跨库差分。
+        return replace(self, body_prefixes=_body_prefixes(store)) if self.protected_sources else self
+
+    def protects_body(self, path):
+        if path in self.protected_sources:
+            return True
+        for prefix in self.body_prefixes:
+            if path.startswith(prefix):
+                suffix = path[len(prefix):]
+                return any(p + suffix in self.protected_sources for p in self.body_prefixes if p != prefix)
+        return False
 
 
 # LLM: 只活在一次持锁清理内；预算限制本批文件数和hash读取字节，不决定业务状态或丢弃欠账。
@@ -947,7 +996,7 @@ def _derived_metadata(row):
 # LLM: 显式记录和源引用永远优先，使用与活跃组相同的结构化ID全集；不搜索正文。
 # 函数用途: 判断Compact、恢复或记忆候选是否保护这条派生记录。
 def _derived_referenced(row, metadata, plan):
-    return (row["id"] in plan.protected_records or row["content_path"] in plan.protected_sources
+    return (row["id"] in plan.protected_records or plan.protects_body(row["content_path"])
             or bool(derived_run_keys(metadata, source_id=row["source_id"]) & plan.protected_sources))
 
 
@@ -1180,7 +1229,7 @@ def _derived_file_hash(root, parts, state):
 # LLM: 引用比较规范化实际路径，兼容绝对/相对别名；解析失败不得推导为无引用。
 # 函数用途: 在提交之后核实所有仍被数据库引用的正文路径。
 def _derived_live_paths(store, conn):
-    return {store._resolve_content_path(row[0]).resolve()
+    return {Path(_body_key(store._resolve_content_path(row[0])))
             for row in conn.execute("SELECT DISTINCT content_path FROM records")}
 
 
@@ -1191,14 +1240,14 @@ def _derived_cleanup_file(store, entry, state, plan):
     try:
         sources = entry.get("source_ids", [])
         keys = [value for value in sources if isinstance(value, str)]
-        if (entry["id"] in plan.protected_records or entry["content_path"] in plan.protected_sources
+        if (entry["id"] in plan.protected_records or plan.protects_body(entry["content_path"])
                 or any(value in plan.protected_sources for value in keys)):
             return False
         if any(_derived_group_root(state.parents, key) in state.blocked for key in keys):
             return False
         parts = _derived_file_parts(store, entry)
         root = store.files_dir.resolve()
-        if root.joinpath(*parts).resolve() in state.live_paths:
+        if Path(_body_key(root.joinpath(*parts))) in state.live_paths:
             return False
         if entry.get("legacy_copy") is True:
             return _cleanup_legacy_derived_copy(store, entry, root, parts)
@@ -1301,7 +1350,7 @@ def _derived_step_root(conn, key, *, create=True):
 # LLM: scan及dirty消费共用本叶；所有来源刷新路径，派生组只增合并/不安全标志，解除保护最迟等下一有限轮重建。
 # 函数用途: 用当前记录替换路径，并保守合并新增或变化的运行关联。
 def _derived_step_index_row(store, conn, row, plan):
-    path = str(store._resolve_content_path(row["content_path"]).resolve())
+    path = _body_key(store._resolve_content_path(row["content_path"]))
     conn.execute("INSERT OR REPLACE INTO maintenance_derived_paths VALUES(?,?)", (row["id"], path))
     if row["source_type"] not in DERIVED_PRUNABLE_SOURCE_TYPES:
         return
@@ -1310,7 +1359,8 @@ def _derived_step_index_row(store, conn, row, plan):
     if not keys:
         return
     root, unsafe, weight = _derived_step_root(conn, keys[0])
-    unsafe = unsafe or not _derived_state_safe(row, metadata) or _derived_referenced(row, metadata, plan)
+    unsafe = (unsafe or not _derived_state_safe(row, metadata) or plan.protects_body(path)
+              or _derived_referenced(row, metadata, plan))
     for key in keys[1:]:
         other, other_unsafe, other_weight = _derived_step_root(conn, key)
         if root == other:
@@ -1331,12 +1381,12 @@ def _derived_step_files(store, conn, plan, limit):
     live, parents, blocked = set(), {}, set()
     for entry in batch:
         try:
-            path = store._resolve_content_path(entry["content_path"]).resolve()
+            path = _body_key(store._resolve_content_path(entry["content_path"]))
             keys = [key for key in entry.get("source_ids", ()) if isinstance(key, str)]
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if conn.execute("SELECT 1 FROM maintenance_derived_paths WHERE path=? LIMIT 1", (str(path),)).fetchone():
-            live.add(path)
+        if conn.execute("SELECT 1 FROM maintenance_derived_paths WHERE path=? LIMIT 1", (path,)).fetchone():
+            live.add(Path(path))
         for key in keys:
             if not conn.execute("SELECT 1 FROM maintenance_derived_groups WHERE key=?", (key,)).fetchone():
                 continue
@@ -1420,8 +1470,7 @@ def _derived_pin_roots(store, conn, plan, previous_signature):
         keys.update(row[0] for row in conn.execute(
             f"SELECT key FROM maintenance_derived_groups WHERE key IN ({markers})", chunk))
     # 只点查本库规范正文名，不追随来自引用的任意路径。
-    body_paths = (str(store._resolve_content_path(key)) for key in sources
-                  if key.startswith("files/") or key.startswith(str(store.files_dir) + "/"))
+    body_paths = _body_pin_keys(store, sources)
     by_path = set()
     for chunk in batched(body_paths, 256):
         markers = ",".join("?" for _ in chunk)
@@ -1543,7 +1592,9 @@ def _prune_derived_step(store, plan, dry_run, limit):
         if job["phase"] == "reset":
             result["scanned"], remaining = _derived_step_reset(conn, limit)
             if not remaining:
-                job.update(phase="scan", position=0)
+                # reset 可跨进程、跨多拍。空图和本轮上界须在同一个原写事务内见证。
+                upper = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM records").fetchone()[0]
+                job.update(phase="scan", position=0, upper_rowid=upper)
                 if current.identity and current.published(conn):
                     witness = current
                     witness.start(job, plan.cutoff)
@@ -1691,16 +1742,17 @@ def _unreferenced(conn, row, path, plan, cutoff, proof):
     keys = derived_run_keys(metadata, source_id=row["source_id"])
     if not keys:
         return False
+    path_key = _body_key(path)
     if isinstance(proof, _ProjectionExclusions):
-        if (row["id"] in proof.dirty or str(path.resolve()).casefold() in proof.paths
+        if (row["id"] in proof.dirty or path_key.casefold() in proof.paths
                 or keys.intersection(proof.blocked)):
             return False
     elif proof is not None:
         paths, parents, blocked = proof
-        return paths[os.path.abspath(path).casefold()] == 1 and not any(
+        return paths[path_key.casefold()] == 1 and not any(
             _derived_group_root(parents, key) in blocked for key in keys)
     holders = conn.execute("SELECT record_id FROM maintenance_derived_paths WHERE path=? LIMIT 2",
-                           (str(path.resolve()),)).fetchall()
+                           (path_key,)).fetchall()
     if len(holders) != 1 or holders[0][0] != row["id"]:
         return False
     for key in keys:
@@ -1725,7 +1777,7 @@ def _version(info):
 def _matching_bytes(store, conn, row, plan, proof, pins, budget):
     path = managed_body(store, row)
     if (path is None or row["id"] != store.make_record_id(row["source_type"], row["source_id"])
-            or row["content_path"] in plan.protected_sources
+            or plan.protects_body(row["content_path"])
             or not _unreferenced(conn, row, path, plan, plan.cutoff, proof)):
         return None
     raw = complete_preview(row)
@@ -1796,12 +1848,18 @@ def _projection_exclusions(store, conn, plan):
         if len(dirty) > _PROJECTION_DELTA_LIMIT:
             raise BlockingIOError("LOCAL_STORE_PROJECTION_PENDING")
         if row["content_path"] is not None:
-            paths.add(str(store._resolve_content_path(row["content_path"]).resolve()).casefold())
+            paths.add(_body_key(store._resolve_content_path(row["content_path"])).casefold())
         if row["source_type"] in DERIVED_PRUNABLE_SOURCE_TYPES:
             for key in derived_run_keys(_derived_metadata(row), source_id=row["source_id"]):
                 blocked.add(key)
                 blocked.add(_derived_step_root(conn, key, create=False)[0])
     return _ProjectionExclusions(dirty, paths, blocked)
+
+
+def _small_body_proof(store, conn, plan):
+    paths = Counter(_body_key(store._resolve_content_path(row[0])).casefold()
+                    for row in conn.execute("SELECT content_path FROM records"))
+    return paths, *_derived_protected_groups(conn, plan)
 
 
 def sample_short_bodies(store, now, pins, protected, idle, budget, cursor):
@@ -1811,7 +1869,7 @@ def sample_short_bodies(store, now, pins, protected, idle, budget, cursor):
     if budget.exhausted() or not idle():
         return {"state": "yielded", "cursor": cursor}
     refs = frozenset(protected)
-    plan = _DerivedPrunePlan(now - 7 * 86400, DERIVED_PRUNABLE_SOURCE_TYPES, refs, refs, 0)
+    plan = _DerivedPrunePlan(now - 7 * 86400, DERIVED_PRUNABLE_SOURCE_TYPES, refs, refs, 0).for_store(store)
     totals = {"checked": 0, "matched": 0, "matched_bytes": 0}
     # 已打开的 Store 只借原被动只读连接，不经写端初始化或影子恢复。
     with store._open_passive_connection() as conn:
@@ -1831,10 +1889,7 @@ def sample_short_bodies(store, now, pins, protected, idle, budget, cursor):
                 return {"state": "projection_pending", "cursor": cursor}
             proof = _projection_exclusions(store, conn, plan)
         else:
-            paths = Counter(os.path.abspath(store._resolve_content_path(row[0])).casefold()
-                            for row in conn.execute("SELECT content_path FROM records"))
-            parents, blocked = _derived_protected_groups(conn, plan)
-            proof = paths, parents, blocked
+            proof = _small_body_proof(store, conn, plan)
         position = start
         rows = conn.execute("SELECT rowid AS scan_id,* FROM records WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?",
                             (start, upper, budget.max_entries))
