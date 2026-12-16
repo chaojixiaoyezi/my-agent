@@ -220,7 +220,7 @@ def test_retire_skips_unproven_and_current_records(tmp_path, monkeypatch):
     os.utime(_path(store, old[-1]), (recent, recent))
     assert _activate(env)["state"] == "active"
     counts = _complete(env)
-    assert counts == dict(bodies=1, locks=1, retired=1, referenced_or_open=3, long_or_hash_mismatch=1,
+    assert counts == dict(bodies=1, locks=1, retired=1, open_run=2, protected_group=1, long_or_hash_mismatch=1,
                           nul=1, cr=1, whitespace=1, replacement=1, mismatch=1, recent=1)
     _missing(_path(store, good))
     assert all(_path(store, item).is_file() for item in old)
@@ -397,7 +397,7 @@ def test_reused_view_must_recheck_new_reference(tmp_path, monkeypatch):
     write_private_json_file_atomic(source, updated.to_dict())
     assert _retire(env)["state"] == "references_pending"
     assert observations == [False]
-    assert _complete(env) == {"referenced_or_open": 1}
+    assert _complete(env) == {"pinned": 1}
     assert _path(env.store, second).read_bytes() == second.content.encode()
 
 
@@ -490,3 +490,137 @@ def test_two_workspaces_export_resumes_before_generations(tmp_path, monkeypatch,
     # 回导不造旁锁，普通更新才重建；重新升代从头经过完整的存量范围。
     counts = _complete(env)
     assert counts.get("no_empty_lock") == 2
+
+
+@pytest.mark.parametrize("feishu", [False, True])
+@pytest.mark.parametrize(("kind", "metadata"), [
+    ("conversation_message", {"thread_id": "t", "message_id": "m", "role": "assistant",
+                              "operation_verification": {"schema": "operation_verification.public.v1"}}),
+    ("daily_event", {"date": "2025-01-02", "event_id": "event", "refs": {"message_refs": []}}),
+    ("memory", {"attributes": {"scope": "sample"}}),
+])
+def test_verified_projection_body_retires_and_follows_existing_writer(tmp_path, monkeypatch, feishu, kind, metadata):
+    env = _fixture(tmp_path, monkeypatch, feishu=feishu)
+    store = env.store
+
+    def write(key, body):
+        return store.upsert_record(source_type=kind, source_id=key, title=key, content=body, metadata=metadata)
+
+    keep = write("keep", "needle" + "文" * 11994)
+    grow = write("grow", "before")
+    erase = write("erase", "disappearing")
+    activation = _activate(env)
+    assert activation["state"] == "active"
+    assert _complete(env) == dict(bodies=3, locks=3, retired=3)
+    for record in (keep, grow, erase):
+        _missing(_path(store, record))
+        item = store.get_record(record.id)
+        assert item.content == record.content and not item.content_path
+        assert store.record_matches(LocalRecordInput(kind, record.source_id, record.title, item.content,
+                                                   metadata, record_id=record.id))
+    assert store.search("needle")[0].content == keep.content
+    assert store.delete_record(erase.id)
+    assert store.get_record(erase.id) is None and not store.search("disappearing")
+    _missing(_path(store, erase))
+    assert write("grow", "updated").id == grow.id
+    assert store.get_record(grow.id).content == "updated"
+    _missing(_path(store, grow))
+    long_body = "长" * 12001
+    assert write("grow", long_body).id == grow.id
+    assert _path(store, grow).read_bytes() == long_body.encode()
+    assert _path(store, grow).with_suffix(".txt.lock").is_file()
+    assert _export(_spec(env, activation)) == 1
+    assert _path(store, keep).read_bytes() == keep.content.encode()
+    _missing(_path(store, erase))
+    again = env.store = LocalStore(store.db_path)
+    assert _activate(env) == {"state": "dormant", "reason": "LOCAL_STORE_OWNER_GENERATION_REQUIRED"}
+    assert raise_storage_generation(env.root / "runtime.db")
+    assert _activate(env)["state"] == "active"
+    assert _complete(env) == dict(no_empty_lock=1, long_or_hash_mismatch=1)
+    assert not _path(again, keep).with_suffix(".txt.lock").exists()
+
+
+def test_projection_pins_protect_paths_and_structured_identities(tmp_path, monkeypatch):
+    env = _fixture(tmp_path, monkeypatch)
+    store = env.store
+
+    def add(key, **fields):
+        return store.upsert_record(source_type="daily_event", source_id=key, title=key, content=key, metadata=fields)
+
+    body, lock, relative = [add(key) for key in ("full", "lock", "relative")]
+    kept = [body, lock, relative, add("by-source"), add("by-event", event_id="held-event"),
+            add("by-message", refs={"message_refs": [{"message_id": "held-message"}]}),
+            add("by-run", run_id="busy")]
+    active = _write(store, "busy", status="running")
+    old_task = _write(store, "late", completed_at=env.now.timestamp() - 60)
+    control = add("control")
+    source = env.root / "conversations" / "threads" / "demo.json"
+    refs = [str(_path(store, body)), str(_path(store, lock)) + ".lock", relative.content_path,
+            "by-source", "held-event", "held-message"]
+    write_private_json_file_atomic(source, ConversationThread("demo", "sample", metadata={"source_ref": refs}).to_dict())
+    assert _activate(env)["state"] == "active"
+    assert _complete(env) == dict(bodies=1, locks=1, retired=1, pinned=6, protected_group=1, open_run=1, recent_run=1)
+    for item in (*kept, active, old_task):
+        assert _path(store, item).read_bytes() == item.content.encode()
+        assert _path(store, item).with_suffix(".txt.lock").is_file()
+    _missing(_path(store, control))
+
+
+def test_projection_keeps_shared_recent_and_unverified_rows(tmp_path, monkeypatch):
+    env = _fixture(tmp_path, monkeypatch)
+    store = env.store
+
+    def write(key, content="same", kind="daily_event"):
+        return store.upsert_record(source_type=kind, source_id=key, title=key, content=content)
+
+    first, other, recent, touched, mismatch = [write(name) for name in ("one", "two", "new", "touched", "mismatch")]
+    kept = [first, other, recent, touched, mismatch, write("long", "文" * 12001), write("edges", " leading"),
+            write("nul", "x\0y"), write("cr", "x\ry"), write("replacement", "x\ufffd"),
+            write("action", kind="subagent_action_apply"), write("unknown", kind="other")]
+    cutoff = env.now.timestamp() - 7 * 86400
+    with store._connection() as conn:
+        conn.execute("UPDATE records SET content_path=? WHERE id=?", (first.content_path, other.id))
+        conn.execute("UPDATE records SET updated_at=? WHERE id=?", (cutoff, recent.id))
+        conn.commit()
+    os.utime(_path(store, touched), (cutoff + 1, cutoff + 1))
+    _path(store, mismatch).write_bytes(b"diff")
+    assert _activate(env)["state"] == "active"
+    assert _complete(env) == dict(shared_path=1, unmanaged=1, recent=2, mismatch=1, long_or_hash_mismatch=1,
+                                  whitespace=1, nul=1, cr=1, replacement=1, out_of_scope=2)
+    assert all(_path(store, item).is_file() for item in kept)
+
+
+def test_large_projection_needs_a_current_path_index(tmp_path, monkeypatch):
+    env = _fixture(tmp_path, monkeypatch)
+    store = env.store
+    with store.connection_batch():
+        items = [store.upsert_record(source_type="daily_event", source_id=str(i), title="event", content="short")
+                 for i in range(257)]
+    assert _activate(env)["state"] == "active"
+
+    def hold():
+        for _ in range(32):
+            attempt = _retire(env)
+            if attempt["state"] != "references_pending":
+                break
+        assert attempt["state"] == "yielded" and not attempt.get("checked")
+        assert all(_path(store, item).is_file() for item in items)
+
+    def project():
+        for _ in range(16):
+            result = store.prune_derived_records(now=env.now, max_scan=128, protected_refs=())
+            assert not result["deleted_ids"]
+            if not result["partial"]:
+                return
+        pytest.fail("大库路径投影未完成")
+
+    hold()
+    project()
+    with store._connection() as conn:
+        conn.execute("UPDATE records SET content_path=? WHERE id=?", (items[0].content_path, items[1].id))
+        conn.commit()
+    hold()
+    project()
+    assert _complete(env) == dict(shared_path=1, unmanaged=1, bodies=255, locks=255, retired=255)
+    assert _path(store, items[0]).read_bytes() == b"short"
+    assert all(not _path(store, item).exists() for item in items[2:])
