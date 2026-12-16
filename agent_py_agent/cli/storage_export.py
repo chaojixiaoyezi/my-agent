@@ -218,7 +218,13 @@ def rollback(args, *, prefix=None, expected=None):
         step, reason = "export", "export_failed"
         batch.recover_stopped_wal(roots, fence, confirm_scope)
         confirm_scope()
-        frozen = batch.freeze(roots)
+        try:
+            frozen = batch.freeze(roots)
+        except batch.DeltaPending:
+            # 普通盘点只读域水位。补导之前重新核实本次范围与停服条件，随后重新冻结全户。
+            confirm_scope()
+            fence.check()
+            frozen = batch.freeze(roots, fence=fence)
         if isinstance(frozen, batch.NoExport):
             confirm_scope()
             fence.check()

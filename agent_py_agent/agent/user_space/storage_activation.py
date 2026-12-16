@@ -29,6 +29,12 @@ _MAIN = "local/main"
 _STORAGE_ACTIVATION_RETRY_SECONDS = 3600
 # 已结束的用户发现轮次之间的间隔，重启不从头计时。
 _STORAGE_ACTIVATION_REPASS_SECONDS = 24 * 3600
+# 续片有独立进度合同；其余瞬态码共享一户的短重试预算，不能靠轮换原因重新取满。
+_PROGRESS = {"more", "yielded", "RETIRE_BUDGET_EXHAUSTED"}
+# 同户无进展时，最多连续安排几次立即重试。
+_IMMEDIATE_RETRY_COUNT = 3
+# 用尽立即重试后首次等待的秒数；此后翻倍，以上述失败用户的首次等待时间封顶。
+_FIRST_RETRY_SECONDS = 60
 # 业务行前进不改变旧件身份：续办时仍要逐字核对原绑定，只重新取得本次修订。
 _OLD_PROOF = {"RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED",
               "RETIRE_MERGED_IMAGE_CHANGED", "RETIRE_RECHECK_REQUIRED"}
@@ -216,14 +222,25 @@ def _enqueue_due(db, progress, now):
 def _record(db, owner, code, details, proofs):
     # record 用 REPLACE；旧结果及其外键行在同一事务内被替换。
     failed = control.bucket(code) == "failed"
-    if failed:
-        _LOG.warning("storage_activation deferred reason=%s", code)
-        row = db.execute("SELECT delay FROM owner_rechecks WHERE owner=?", (owner,)).fetchone()
-        delay = min(row[0] * 2, _STORAGE_ACTIVATION_REPASS_SECONDS) if row else _STORAGE_ACTIVATION_RETRY_SECONDS
+    waiting = failed or code in control.RETRY and code not in _PROGRESS
+    due = None
+    if waiting:
+        row = db.execute("""SELECT c.delay FROM owner_rechecks c JOIN results r ON r.owner=c.owner
+                            WHERE c.owner=? AND r.outcome=?""", (owner, control.bucket(code))).fetchone()
+        if failed:
+            _LOG.warning("storage_activation deferred reason=%s", code)
+            delay = min(row[0] * 2, _STORAGE_ACTIVATION_REPASS_SECONDS) if row else _STORAGE_ACTIVATION_RETRY_SECONDS
+        else:
+            # due=NULL 表示已经排队。只有短重试用 1..3 作连续次数；定时入队后保留的是上次秒数。
+            previous = row[0] if row else 0
+            delay = (previous + 1 if previous < _IMMEDIATE_RETRY_COUNT
+                     else min(max(_FIRST_RETRY_SECONDS, previous * 2), _STORAGE_ACTIVATION_RETRY_SECONDS))
+        if failed or delay > _IMMEDIATE_RETRY_COUNT:
+            due = time.time() + delay
     control.record(db, owner, code, details)
-    if failed:
-        db.execute("INSERT INTO owner_rechecks VALUES(?,?,?,?)",
-                   (owner, time.time() + delay, delay, json.dumps(proofs)))
+    if waiting:
+        db.execute("INSERT INTO owner_rechecks VALUES(?,?,?,?)", (owner, due, delay, json.dumps(proofs)))
+    return due is not None
 
 
 class Activation:
@@ -358,8 +375,11 @@ class Activation:
                 progress.pop("repass_at", None)
             with db:
                 control.write(db, "progress", progress)
-            if progress.get("done") and not db.execute("SELECT 1 FROM queue LIMIT 1").fetchone():
-                self._settle(db, progress, token)
+            if progress.get("done"):
+                active = (db.execute("SELECT 1 FROM queue LIMIT 1") if progress.get("main_checked")
+                          else db.execute("SELECT 1 FROM queue WHERE owner=?", (_MAIN,)))
+                if not active.fetchone():
+                    self._settle(db, progress, token)
 
     def _advance(self, db, progress, queued, layout):
         from ..owner_wake_discovery import OwnerHomeDiscoveryPage, OwnerHomeDiscoveryTarget
@@ -431,13 +451,17 @@ class Activation:
         progress["reason"] = "ready"
         if not retry:
             progress.update(main_checked=following.main_checked, after=following.after, done=following.done)
+        main_waiting = False
         for item in results:
             if not item:
                 continue
             owner, code, proofs, rowid, details = item
             if rowid is not None:
                 db.execute("DELETE FROM queue WHERE owner=? AND rowid=?", (owner, rowid))
-            if code is None or code in control.RETRY or code in control.RECHECK:
+            waiting = code is not None and _record(db, owner, code, details, proofs)
+            if owner == _MAIN and waiting and code in control.RETRY:
+                main_waiting = True
+            if code is None or not waiting and (code in control.RETRY or code in control.RECHECK):
                 db.execute("""INSERT INTO queue VALUES(?,?) ON CONFLICT(owner)
                               DO UPDATE SET proofs=excluded.proofs""", (owner, json.dumps(proofs)))
             if code is None:
@@ -445,7 +469,6 @@ class Activation:
                 continue
             if code != "ready":
                 progress["reason"] = code
-            _record(db, owner, code, details, proofs)
             progress["visited"] = progress.get("visited", 0) + 1
         # 留源不是成功。K1 已完成导入并明确不退源时，只放行独立域；主户仍须当场复核升代。
         main_ready = first and results and results[0] and results[0][1] == "ready"
@@ -453,7 +476,7 @@ class Activation:
             checked = [results[0][4].get(d.name) for e in control.ENABLED if not e.prepare for d in e.domains]
             confirmed = {"ready", "RETIRE_SOURCE_KEPT"}
             main_ready = bool(confirmed.intersection(checked)) and all(c == "idle" or c in confirmed for c in checked)
-        if first and (not main_ready or not _raised(main)):
+        if main_waiting or first and (not main_ready or not _raised(main)):
             # 不越过本地主用户；延期复查只由主户到期、主动通知或下轮发现唤醒。
             progress.update(main_checked=False, done=True)
             if not results or progress["reason"] == "ready":
