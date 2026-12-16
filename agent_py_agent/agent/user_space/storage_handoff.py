@@ -10,7 +10,7 @@ from ..runtime_db import offline_generation_adoption as inventory
 from ..runtime_db.storage_generation import EXPORT_TOKEN_KEY, storage_headers
 from . import owner_state as state
 from . import storage_control as control
-from .storage_export import Grant, OwnerExport
+from .storage_export import Grant, OwnerExport, _rows
 
 
 def _require(condition):
@@ -40,6 +40,7 @@ def _inventory(roots):
 
 def _freeze(target, prior):
     root = target.owner_home
+    extra = {}
     with state._owner(root) as owner:
         ticket = state._read_ticket(owner)
         _require(ticket and ticket.published)
@@ -47,12 +48,40 @@ def _freeze(target, prior):
             rows = db.execute("SELECT domain,layout_version,rev,state,epoch FROM meta ORDER BY domain").fetchall()
             _require(rows and all(phase == "imported" and epoch == ticket.epoch
                                   for _, _, _, phase, epoch in rows))
+            local = state.LOCAL_STORE_SHORT_BODY
+            if any(row[0] == local.name for row in rows):
+                # 域水位与工作区必须来自同一见证、同一快照。换件后不可改用新见证重签目标。
+                bindings = _rows(db, local)
+                _require(bindings and all(r.revision == 1 for r in bindings))
+                extra["workspaces"] = [r.key for r in bindings]
     return {"key": str(target.db_path), "prior": prior, "epoch": ticket.epoch,
-            "domains": [[name, version, rev] for name, version, rev, _, _ in rows]}
+            "domains": [[name, version, rev] for name, version, rev, _, _ in rows], **extra}
+
+
+def _grant_targets(root, domain, row):
+    if domain is state.LOCAL_STORE_SHORT_BODY:
+        from ..local_storage.short_body_export import workspace_key
+
+        # 进度库只保存原授权。实际开库前，_plans 仍须逐项比对本户登记行并绑定完整行摘要。
+        names = row.get("workspaces")
+        _require(type(names) is list and names and all(type(n) is str and n and "\x00" not in n for n in names)
+                 and names == sorted(set(names)))
+        try:
+            _require(all(workspace_key(root, root / n) == n for n in names))
+        except ValueError as exc:
+            raise state.OwnerStateError("OWNER_STATE_EXPORT_INVENTORY_UNCONFIRMED") from exc
+        return tuple(names)
+    _require(domain.export_live is not None)
+    # 仅支持已审查的固定完整旧路径。目录通配域须先交付独立的目标授权合同。
+    names = tuple(s.pattern for s in domain.sources)
+    _require(all(not any(c in name for c in "*?[") for name in names))
+    return names
 
 
 def _specs(rows, targets):
     registered = control.domains()
+    _require(all(d is state.LOCAL_STORE_SHORT_BODY or
+                 (type(d) is state.Domain and d.name != state.LOCAL_STORE_SHORT_BODY.name) for d in registered))
     domains = {domain.name: domain for domain in registered}
     _require(len(domains) == len(registered))
     keys = {row["key"] for row in rows}
@@ -65,12 +94,9 @@ def _specs(rows, targets):
         grants = []
         for name, version, rev in row["domains"]:
             domain = domains.get(name)
-            _require(domain and domain.layout_version == version and type(rev) is int and rev > 0
-                     and domain.export_live is not None)
-            # 仅支持已审查的固定完整旧路径。目录通配域须先交付独立的目标授权合同。
-            names = tuple(s.pattern for s in domain.sources)
-            _require(all(not any(c in name for c in "*?[") for name in names))
-            grants.append(Grant(domain, rev, names))
+            _require(domain and type(version) is int and domain.layout_version == version
+                     and type(rev) is int and rev > 0)
+            grants.append(Grant(domain, rev, _grant_targets(target.owner_home, domain, row)))
         _require(grants)
         specs.append(OwnerExport(target.owner_home, row["epoch"], tuple(grants)))
     return tuple(specs)
