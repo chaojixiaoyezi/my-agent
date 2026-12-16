@@ -26,12 +26,13 @@ def _replaced(root):
 
 
 @pytest.mark.parametrize("feishu", [False, True])
-def test_replacing_ledger_keeps_only_a_witnessed_root_batch(tmp_path, monkeypatch, feishu):
-    root = _fixture(tmp_path, monkeypatch, feishu=feishu).root
+@pytest.mark.parametrize("witness", [False, True])
+def test_replacing_ledger_keeps_only_a_witnessed_root_batch(tmp_path, monkeypatch, feishu, witness):
+    root = _fixture(tmp_path, monkeypatch, feishu=feishu, witness=witness).root
     first = bodies._pin_batch(root)
     _replaced(root)
     stamp = root.lstat()
-    witnessed = bool(getattr(stamp, "st_birthtime_ns", None) or getattr(stamp, "st_birthtime", None))
+    witnessed = witness or bool(getattr(stamp, "st_birthtime_ns", None) or getattr(stamp, "st_birthtime", None))
     assert (bodies._pin_batch(root) is first) == witnessed
 
 
