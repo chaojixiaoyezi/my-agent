@@ -26,6 +26,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import batched
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +51,7 @@ from ..common.nofollow_fs import (
     write_text_atomic_beneath,
 )
 from ..common.sharded_dir_routing import confirm_and_mark_legacy_flat_empty, ensure_routing_manifest
+from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_ENTRIES
 from .diagnostics import local_store_stage
 from .models import PREVIEW_CHARS, LocalSearchResult
 from .schema import _wait_for_local_shadow_fence
@@ -939,7 +941,8 @@ def _derived_metadata(row):
 # LLM: 显式记录和源引用永远优先，使用与活跃组相同的结构化ID全集；不搜索正文。
 # 函数用途: 判断Compact、恢复或记忆候选是否保护这条派生记录。
 def _derived_referenced(row, metadata, plan):
-    return row["id"] in plan.protected_records or bool(derived_run_keys(metadata, source_id=row["source_id"]) & plan.protected_sources)
+    return (row["id"] in plan.protected_records or row["content_path"] in plan.protected_sources
+            or bool(derived_run_keys(metadata, source_id=row["source_id"]) & plan.protected_sources))
 
 
 # LLM: 九类来源一律要求明确终态，包括gateway_event；缺状态与挂起事实都保留。
@@ -963,7 +966,7 @@ def _derived_group_root(parents, key):
 def _derived_protected_groups(conn, plan):
     parents, unsafe = {}, set()
     sources = sorted(DERIVED_PRUNABLE_SOURCE_TYPES)
-    sql = "SELECT id,source_id,source_type,metadata_json FROM records WHERE source_type IN (" + ",".join("?" for _ in sources) + ")"
+    sql = "SELECT id,source_id,source_type,metadata_json,content_path FROM records WHERE source_type IN (" + ",".join("?" for _ in sources) + ")"
     for row in conn.execute(sql, sources):
         metadata = _derived_metadata(row)
         keys = derived_run_keys(metadata, source_id=row["source_id"])
@@ -1182,7 +1185,8 @@ def _derived_cleanup_file(store, entry, state, plan):
     try:
         sources = entry.get("source_ids", [])
         keys = [value for value in sources if isinstance(value, str)]
-        if entry["id"] in plan.protected_records or any(value in plan.protected_sources for value in keys):
+        if (entry["id"] in plan.protected_records or entry["content_path"] in plan.protected_sources
+                or any(value in plan.protected_sources for value in keys)):
             return False
         if any(_derived_group_root(state.parents, key) in state.blocked for key in keys):
             return False
@@ -1374,8 +1378,9 @@ def _derived_step_save(conn, job, result):
 
 
 def _derived_scan_page(conn, job, limit):
+    columns = "id,source_id,source_type,metadata_json,content_path" if job["phase"] == "scan" else "*"
     return conn.execute(
-        "SELECT rowid AS scan_id,* FROM records WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?",
+        f"SELECT rowid AS scan_id,{columns} FROM records WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?",
         (job["position"], job["upper_rowid"], limit),
     ).fetchall()
 
@@ -1384,6 +1389,55 @@ def _derived_plan_signature(plan):
     """核对派生投影对应的来源及保护集；签名算法必须和旧维护游标一致。"""
     return hashlib.sha256(json.dumps([sorted(plan.sources), sorted(plan.protected_records),
         sorted(plan.protected_sources)], sort_keys=True).encode()).hexdigest()
+
+
+# 只记本执行上下文上一份不可变保护集。签名未命中（重开、切库等）时点查全部保护键。
+# 不缓存数据库查得的结果；每次仍从当前事务解析根和路径。
+_last_derived_plan = ContextVar("last_derived_plan", default=None)
+
+
+def _derived_pin_roots(store, conn, plan, previous_signature):
+    """Point lookups only. The union graph is independent of the pin generation."""
+    sources, records = plan.protected_sources, plan.protected_records
+    previous = _last_derived_plan.get()
+    if previous and previous[0] == previous_signature:
+        sources = sources - previous[1].protected_sources
+        records = records - previous[1].protected_records
+    keys = set()
+    for chunk in batched(sources, 256):
+        markers = ",".join("?" for _ in chunk)
+        keys.update(row[0] for row in conn.execute(
+            f"SELECT key FROM maintenance_derived_groups WHERE key IN ({markers})", chunk))
+    # 只点查本库规范正文名，不追随来自引用的任意路径。
+    body_paths = (str(store._resolve_content_path(key)) for key in sources
+                  if key.startswith("files/") or key.startswith(str(store.files_dir) + "/"))
+    by_path = set()
+    for chunk in batched(body_paths, 256):
+        markers = ",".join("?" for _ in chunk)
+        by_path.update(row[0] for row in conn.execute(
+            f"SELECT record_id FROM maintenance_derived_paths WHERE path IN ({markers})", chunk))
+    for chunk in batched(records | by_path, 256):
+        markers = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+                f"SELECT source_type,source_id,metadata_json FROM records WHERE id IN ({markers})", chunk):
+            if row["source_type"] in DERIVED_PRUNABLE_SOURCE_TYPES:
+                keys.update(derived_run_keys(_derived_metadata(row), source_id=row["source_id"]))
+    return {_derived_step_root(conn, key, create=False)[0] for key in keys}
+
+
+def _refresh_derived_pins(store, conn, plan, job, signature):
+    # Pins may arrive after the first member of a group was scanned. Positive
+    # changes propagate immediately; obsolete blocks expire at the next finite
+    # rebuild, just like late terminal transitions. Older readers reset on a
+    # nonmatching signature, including the in-progress blank sentinel.
+    if job.get("signature") != signature:
+        if job["phase"] in {"reset", "scan"}:
+            job["signature"] = ""
+        else:
+            roots = _derived_pin_roots(store, conn, plan, job.get("signature"))
+            conn.executemany("UPDATE maintenance_derived_groups SET unsafe=1 WHERE key=? AND unsafe=0",
+                             ((root,) for root in roots))
+            job["signature"] = signature
 
 
 # LLM: 冻结上界保证有限pass；原mutation锁→短事务内先消费dirty再用余量推进，组图不完整/dirty未清不得删。
@@ -1397,13 +1451,13 @@ def _prune_derived_step(store, plan, dry_run, limit):
     signature = _derived_plan_signature(plan)
     files = {}
 
-    # LLM: 旧投影、显式refs或更早cutoff使计划不兼容；普通records写入只走dirty，reset本身同样计费。
+    # LLM: 旧投影和更早cutoff重建；变更引用只点查关联组，普通写入走dirty。
     # 函数用途: 对账当前保护后，推进有限扫描或删除批次。
     def operation(conn):
         _derived_step_schema(conn)
         saved = conn.execute("SELECT value FROM metadata WHERE key='derived_scan_cursor'").fetchone()
         job = json.loads(saved[0]) if saved else {}
-        if (job.get("revision") != _DERIVED_STEP_REVISION or job.get("signature") != signature
+        if (job.get("revision") != _DERIVED_STEP_REVISION
                 or plan.cutoff < job.get("cutoff", plan.cutoff) or job.get("phase") == "complete"):
             upper = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM records").fetchone()[0]
             job = {"revision": _DERIVED_STEP_REVISION, "signature": signature, "phase": "reset",
@@ -1412,21 +1466,29 @@ def _prune_derived_step(store, plan, dry_run, limit):
             result["scanned"], remaining = _derived_step_reset(conn, limit)
             if not remaining:
                 job.update(phase="scan", position=0)
-        if job["phase"] != "reset":
+        # The frozen scan itself consumes its dirty IDs under BEGIN IMMEDIATE.
+        # A later publication behind the cursor still enters the FIFO. Do not
+        # charge/index an entire old backlog twice before reaching the boundary.
+        if job["phase"] not in {"reset", "scan"}:
             result["scanned"] += _derived_step_reconcile(store, conn, plan, limit - result["scanned"])
         remaining = limit - result["scanned"]
         dirty = conn.execute("SELECT 1 FROM maintenance_derived_dirty LIMIT 1").fetchone()
         phase = job["phase"]
+        _refresh_derived_pins(store, conn, plan, job, signature)
         if remaining and phase == "scan":
             rows = _derived_scan_page(conn, job, remaining)
             for row in rows:
                 _derived_step_index_row(store, conn, row, plan)
                 job["position"] = row["scan_id"]
+            if dirty:
+                conn.executemany("DELETE FROM maintenance_derived_dirty WHERE record_id=?",
+                                 ((row["id"],) for row in rows))
             result["scanned"] += len(rows)
             if len(rows) < remaining or job["position"] >= job["upper_rowid"]:
                 job.update(phase="delete", position=0)
+                _refresh_derived_pins(store, conn, plan, job, signature)
         elif remaining and phase == "delete" and not dirty:
-            count = min(remaining, max(1, plan.limit))
+            count = min(remaining, plan.limit or remaining)
             rows = _derived_scan_page(conn, job, count)
             has_fts = store.fts_available or _records_fts_table_exists(conn)
             pending = _derived_pending_files(conn)
@@ -1436,9 +1498,11 @@ def _prune_derived_step(store, plan, dry_run, limit):
                     break
                 job["position"] = row["scan_id"]
                 result["scanned"] += 1
+                if not plan.limit or row["source_type"] not in plan.sources:
+                    continue
                 metadata = _derived_metadata(row)
                 keys = derived_run_keys(metadata, source_id=row["source_id"])
-                if (not plan.limit or row["source_type"] not in plan.sources or not _derived_state_safe(row, metadata)
+                if (not _derived_state_safe(row, metadata)
                         or _derived_referenced(row, metadata, plan) or not _derived_row_expired(row, metadata, job["cutoff"])
                         or any(_derived_step_root(conn, key, create=False)[1] for key in keys)):
                     continue
@@ -1457,11 +1521,15 @@ def _prune_derived_step(store, plan, dry_run, limit):
             job["phase"] = "files" if pending else job["after_files"]
         elif remaining and phase == "files" and not dirty:
             files.update(job=job, limit=remaining)
+        elif dirty and phase in {"files", "delete"}:
+            result.update(reason_code="LOCAL_STORE_PROJECTION_PENDING",
+                          next_action="保留记录和正文；下拍继续按顺序核对新增及变更记录。")
         _derived_step_save(conn, job, result)
         return result
 
     with _derived_mutation_lock(store):
         _derived_transaction(store, operation)
+        _last_derived_plan.set((signature, plan))
         if not files:
             return result
         job = files["job"]
@@ -1528,14 +1596,18 @@ def _old_and_closed(row, metadata, plan, cutoff):
 
 
 def _unreferenced(conn, row, path, plan, cutoff, proof):
-    """小库限量建图，大库仅点查已完成、无新增脏项的原派生投影。"""
+    """小库限量建图，大库只信已闭合的投影及同事务的新变更排除集。"""
     metadata = _derived_metadata(row)
     if not _old_and_closed(row, metadata, plan, cutoff):
         return False
     keys = derived_run_keys(metadata, source_id=row["source_id"])
     if not keys:
         return False
-    if proof is not None:
+    if isinstance(proof, _ProjectionExclusions):
+        if (row["id"] in proof.dirty or str(path.resolve()).casefold() in proof.paths
+                or keys.intersection(proof.blocked)):
+            return False
+    elif proof is not None:
         paths, parents, blocked = proof
         return paths[os.path.abspath(path).casefold()] == 1 and not any(
             _derived_group_root(parents, key) in blocked for key in keys)
@@ -1548,7 +1620,8 @@ def _unreferenced(conn, row, path, plan, cutoff, proof):
             "SELECT 1 FROM maintenance_derived_groups WHERE key=?", (key,)
         ).fetchone():
             continue
-        if _derived_step_root(conn, key, create=False)[1]:
+        root, unsafe, _ = _derived_step_root(conn, key, create=False)
+        if unsafe or isinstance(proof, _ProjectionExclusions) and root in proof.blocked:
             return False
     return True
 
@@ -1586,15 +1659,61 @@ def _matching_bytes(store, conn, row, plan, proof, pins, budget):
     return None
 
 
+# Only a finite delta may be proved synchronously under the caller's existing
+# snapshot. Larger backlogs must wait for the ordinary maintenance FIFO.
+_PROJECTION_DELTA_LIMIT = DEFAULT_RETENTION_SCAN_SLICE_ENTRIES
+
+
+@dataclass(frozen=True, slots=True)
+class _ProjectionExclusions:
+    dirty: set
+    paths: set
+    blocked: set
+
+
 def _projection_ready(conn, plan):
-    """只消费上次完整维护的索引，不因诊断建立、更新或补扫大库投影。"""
+    """The entire base graph is closed before delete/files, not just after purge."""
     from .schema import _read_local_state
 
     job = json.loads(_read_local_state(conn, "derived_scan_cursor") or "{}")
-    return (isinstance(job, dict) and job.get("revision") == _DERIVED_STEP_REVISION
-            and job.get("phase") == "complete" and job.get("signature") == _derived_plan_signature(plan)
-            and str(job.get("epoch")) == _read_local_state(conn, "derived_scan_epoch")
-            and not conn.execute("SELECT 1 FROM maintenance_derived_dirty LIMIT 1").fetchone())
+    if (not isinstance(job, dict) or job.get("revision") != _DERIVED_STEP_REVISION
+            or job.get("phase") not in {"delete", "files", "complete"}
+            or _read_local_state(conn, "derived_projection_revision") != _DERIVED_STEP_REVISION
+            or not job.get("signature") or type(job.get("epoch")) is not int):
+        return False
+    epoch = _read_local_state(conn, "derived_scan_epoch")
+    if epoch is None or int(epoch) < job["epoch"]:
+        return False
+    dirty = conn.execute("SELECT 1 FROM maintenance_derived_dirty LIMIT ?", (_PROJECTION_DELTA_LIMIT + 1,)).fetchall()
+    return len(dirty) <= _PROJECTION_DELTA_LIMIT and (bool(dirty) or str(job["epoch"]) == epoch)
+
+
+def _projection_exclusions(store, conn, plan):
+    """Deny every dirty row, new shared path, and every end of any new bridge.
+
+    Old group edges and old paths remain conservative until reconciliation.
+    A new edge can affect only components containing one of its endpoints.
+    Never use this as deletion authority outside the same database snapshot.
+    """
+    from .schema import _read_local_state
+
+    job = json.loads(_read_local_state(conn, "derived_scan_cursor"))
+    blocked = set() if job["signature"] == _derived_plan_signature(plan) else _derived_pin_roots(store, conn, plan, job["signature"])
+    dirty, paths = set(), set()
+    rows = conn.execute(
+        "SELECT d.record_id,r.source_id,r.source_type,r.metadata_json,r.content_path FROM maintenance_derived_dirty d "
+        "LEFT JOIN records r ON r.id=d.record_id LIMIT ?", (_PROJECTION_DELTA_LIMIT + 1,))
+    for row in rows:
+        dirty.add(row["record_id"])
+        if len(dirty) > _PROJECTION_DELTA_LIMIT:
+            raise BlockingIOError("LOCAL_STORE_PROJECTION_PENDING")
+        if row["content_path"] is not None:
+            paths.add(str(store._resolve_content_path(row["content_path"]).resolve()).casefold())
+        if row["source_type"] in DERIVED_PRUNABLE_SOURCE_TYPES:
+            for key in derived_run_keys(_derived_metadata(row), source_id=row["source_id"]):
+                blocked.add(key)
+                blocked.add(_derived_step_root(conn, key, create=False)[0])
+    return _ProjectionExclusions(dirty, paths, blocked)
 
 
 def sample_short_bodies(store, now, pins, protected, idle, budget, cursor):
@@ -1622,6 +1741,7 @@ def sample_short_bodies(store, now, pins, protected, idle, budget, cursor):
         if conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone():
             if not _projection_ready(conn, plan):
                 return {"state": "projection_pending", "cursor": cursor}
+            proof = _projection_exclusions(store, conn, plan)
         else:
             paths = Counter(os.path.abspath(store._resolve_content_path(row[0])).casefold()
                             for row in conn.execute("SELECT content_path FROM records"))

@@ -60,6 +60,7 @@ from .candidate_ledger import (
     read_manifest,
 )
 from .candidate_models import MemoryCandidate, normalize_utc_now
+from .candidate_pin_index import CandidatePinIndex
 from .candidates import (
     _COLD_REF,
     CandidateService,
@@ -1124,6 +1125,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.context = context
         self.discovery_done = context.discovery_context is None
         self.queued_actions = {}
+        self.candidate_index = None
         self.candidate_actions = []
         self.candidate_errors = []
         self.closed = False
@@ -1189,6 +1191,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     for key in ("digest_bytes", "verified", "recheck"):
                         self.contents[key].clear()
                     self.queued_actions.clear()
+                    self.candidate_index = None
                     self.candidate_actions.clear()
                     self.candidate_errors.clear()
                     self.post_scopes.clear()
@@ -1438,32 +1441,16 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         missing = shard if shard_directory is not None and stat.S_ISDIR(shard_directory[2]) else flat
         raise ImmutableIndexNodeMissing(2, "immutable index node is missing", str(missing))
 
-    def _candidate_lookup(self, directory, reference, key):
-        route = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()
-        for depth in range(65):
-            if reference is None:
-                return None
-            if type(reference) is not dict or set(reference) != {"ref", "maximum"}:
-                raise ValueError("candidate immutable index root is invalid")
-            raw = yield from self._immutable_bytes(directory, reference["ref"], ".json")
-            node = json.loads(raw)
-            if (type(node) is not dict or set(node) not in ({"entries"}, {"children"})
-                    or type(next(iter(node.values()))) is not dict):
-                raise ValueError("candidate immutable index node is invalid")
-            if "entries" in node:
-                if len(node["entries"]) > 8:
-                    raise ValueError("candidate immutable index leaf exceeds fanout")
-                return node["entries"].get(key)
-            if (depth == 64 or len(node["children"]) > 16
-                    or any(type(digit) is not str or len(digit) != 1 or digit not in "0123456789abcdef"
-                           for digit in node["children"])):
-                raise ValueError("candidate immutable index branch exceeds bounds")
-            reference = node["children"].get(route[depth])
-        return None
-
     def _candidate_rows(self, path):
         try:
             yield from self._candidate_rows_unchecked(path)
+        except FileNotFoundError as exc:
+            # Replacement can immediately remove an obsolete row. Only a different
+            # canonical head makes this a retry; a missing current leaf remains fatal.
+            source = self.sources.get(path)
+            if source and source[0] != self._stamp(path):
+                raise _PinReadChanged(11, "candidate generation changed", str(path)) from exc
+            raise
         except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
             # 候选账的格式/协议损坏仍沿原整份拒绝合同；缺叶等I/O原因保留独立pin诊断。
             raise _CandidatePinSourceUnreadable(22, "candidate ledger is unreadable", str(path)) from exc
@@ -1480,8 +1467,10 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 first = row
                 break
             if first is None:
+                self.candidate_index = None
                 return
             if first.get("candidate_ledger") != FORMAT:
+                self.candidate_index = None
                 yield first
                 yield from stream
                 return
@@ -1491,15 +1480,21 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     raise ValueError("candidate manifest contains extra records")
                 yield None
         directory = candidate_records_directory(path)
-        for position in range(header["count"]):
-            identifier = yield from self._candidate_lookup(directory, header["root"], "pos/" + str(position))
-            entry = (yield from self._candidate_lookup(directory, header["root"], "row/" + identifier)) if identifier else None
-            if not entry or entry["position"] != position:
-                raise ValueError("candidate position index is invalid")
-            raw = yield from self._immutable_bytes(directory, entry["record"], ".row")
+        if self.candidate_index is None:
+            self.candidate_index = CandidatePinIndex()
+        index = self.candidate_index
+        yield from index.refresh(self._immutable_bytes, directory, header)
+        for position in sorted(index.pending):
+            if position >= index.count:
+                index.discard(position)
+                yield None
+                continue
+            identifier, reference = index.lookup(position)
+            raw = yield from self._immutable_bytes(directory, reference, ".row")
             candidate = _parse_candidate_line(raw.decode("utf-8"))
             if candidate.candidate_id != identifier:
                 raise ValueError("candidate identity index mismatches")
+            index.position = position
             yield candidate.to_record()
 
     def _rows(self, path, *, required=False, jsonl=None, strict_lines=False, allow_torn_tail=False):
@@ -1882,7 +1877,10 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self._drop_sources(unit)
         if attempt:
             unit.failures += 1
-        unit.state = "hot" if unit.failures >= _PIN_UNIT_HOT_ATTEMPT_COUNT else "stale"
+        # An indexed candidate has a resumable, sealed frontier. Retry only its
+        # delta instead of waiting for five minutes without any candidate writes.
+        incremental = unit.kind == "candidates" and self.candidate_index is not None
+        unit.state = "hot" if not incremental and unit.failures >= _PIN_UNIT_HOT_ATTEMPT_COUNT else "stale"
         self.retry_units.add(unit.key)
         self.last_change = unit.kind
         path = invalidation or next(iter(paths or unit.primary), None)
@@ -1954,6 +1952,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         except _PinReadChanged as exc:
             self.reading_unit = None
             self._fail_unit(unit, attempt=True, paths=(Path(exc.filename),) if exc.filename else ())
+            if unit.kind == "candidates" and self.candidate_index is not None:
+                yield 1  # A racing open must also return control to the slice budget.
             return
         except FileNotFoundError as exc:
             self.reading_unit = None
@@ -2284,6 +2284,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             if state == "valid" and (unit.kind == "curator_deps" or unit.kind == "task" and unit.extra
                                      or unit.kind in ("formal", "candidates") and aged):
                 state = "stale"
+            if unit.kind == "candidates" and state == "valid" and seed.candidate_index is not None:
+                self.candidate_index = seed.candidate_index.fork()
             copy = replace(unit, paths=set(), state=state, seen=True)
             self.units[key] = copy
             if state != "valid":
@@ -2690,13 +2692,15 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     def _retry_stale(self, policy):
         pending = [self.units[key] for key in self.retry_units if key in self.units and self.units[key].state == "stale"]
         self.retry_units.clear()
-        if not pending or any(unit.kind not in ("task", "thread") for unit in pending):
+        if not pending or any(unit.kind not in ("task", "thread", "candidates") for unit in pending):
             yield from self._scan(policy)
             return
         # 已核目录下的叶更新不需重新遍历冷目录。新增/删除和祖先代次变化仍由目录单元复核。
         for unit in pending:
             path = unit.primary[0]
-            if unit.kind == "task":
+            if unit.kind == "candidates":
+                yield from self._unit_step(unit, lambda pins: self._candidate_unit(pins, policy))
+            elif unit.kind == "task":
                 yield from self._unit_step(unit, lambda pins: self._task_unit(pins, path, policy))
             else:
                 yield from self._unit_step(unit, lambda pins: self._thread_unit(pins, path))
@@ -2804,9 +2808,13 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             if candidate.candidate_id in seen:
                 raise ValueError("duplicate candidate pin source")
             seen.add(candidate.candidate_id)
+            indexed = self.candidate_index
+            if indexed is not None:
+                actions, errors = [], []
             actions.extend(_candidate_actions(candidates=self.context.candidates, policy=policy,
                 now=self.now, errors=errors, records=(candidate,), authority_fingerprint=""))
-            if candidate.cold_detail_ref:
+            cold_detail = bool(candidate.cold_detail_ref)
+            if cold_detail:
                 match = _COLD_REF.fullmatch(candidate.cold_detail_ref)
                 if match is None or match[2] != candidate.candidate_id:
                     raise CandidateStoreCorruptError("candidate cold reference is invalid")
@@ -2824,8 +2832,18 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     cold_cache[match[1]] = monthly
                 candidate = _hydrate_candidate(candidate_path, candidate, cold_cache)
                 row = candidate.to_record()
-            yield from pins.collect_steps(row, candidate_path)
+            contribution = _RetentionPins(pins.home) if indexed is not None else pins
+            yield from contribution.collect_steps(row, candidate_path)
+            if indexed is not None:
+                indexed.record(contribution, actions, errors, cold_detail)
             yield 1
+        if (indexed := self.candidate_index) is not None:
+            if indexed.pending or len(indexed.facts) != indexed.count:
+                raise ValueError("candidate projection incomplete")
+            pins.ids.update(indexed.ids)
+            pins.paths.update(indexed.paths)
+            actions = list(chain.from_iterable(indexed.actions.values()))
+            errors = list(chain.from_iterable(indexed.errors.values()))
         # 同一次有界来源读取已得到完整摘要；不能为每个删除动作再同步hash整份旧JSONL。
         digest = self.sources[candidate_path][1]
         fingerprint = digest.hex() if digest is not None else "missing"
