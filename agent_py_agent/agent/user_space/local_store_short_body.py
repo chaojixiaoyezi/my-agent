@@ -5,11 +5,13 @@ import json
 import logging
 import os
 import sqlite3
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import local
 from time import monotonic
+from weakref import ref
 
 from ..common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
 from ..common.runtime_process_discovery import (
@@ -520,6 +522,41 @@ def _workspaces(root):
     raise state.OwnerStateError("LOCAL_STORE_INVENTORY_INCOMPLETE")
 
 
+# 与执行维护的线程共生；只保留不透明令牌，绝不保存引用、资格或删除结论。
+_PIN_BATCHES = local()
+
+
+def _pin_file_identity(info, *, owner_root):
+    # 缺少出生戳时，根目录变化宁可换批。库的 ctime 会随正常写入前进，不作为换批条件。
+    born = getattr(info, "st_birthtime_ns", None)
+    return info.st_dev, info.st_ino, born, info.st_ctime_ns if owner_root and not born else None
+
+
+def _pin_batch(root):
+    from .managed_owner_generation import current_managed_owner_generation
+
+    def identity(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return None
+        return _pin_file_identity(info, owner_root=path == root)
+
+    batches = getattr(_PIN_BATCHES, "by_root", None)
+    if batches is None:
+        batches = _PIN_BATCHES.by_root = OrderedDict()
+    previous, token = batches.pop(root, (None, None))
+    managed = current_managed_owner_generation()
+    generation = (os.getpid(), identity(root), identity(runtime_db_path(root)),
+                  identity(root / state._FILE), ref(managed) if managed is not None else None)
+    if previous != generation or generation[1] is None:
+        token = object()
+    batches[root] = generation, token
+    if len(batches) > state._OWNER_STATE_MAX_ENTRIES:
+        batches.popitem(last=False)
+    return token
+
+
 @dataclass
 class WorkspacePass:
     """只传本片观察；不在注册表、控制库或业务写句柄缓存删除授权。"""
@@ -536,6 +573,7 @@ class WorkspacePass:
         if not paths:
             return "idle"
         large = []
+        pending = False
         for path in paths:
             with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as conn:
                 conn.execute("BEGIN")
@@ -543,12 +581,18 @@ class WorkspacePass:
                     return FTS_PENDING
                 if conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone():
                     large.append(path)
+                    # 只可提前拒绝。下方仍用本次实取的保护集重核，删除事务内也要再核。
+                    if not records._projection_ready(conn, None):
+                        pending = True
                 raw = _read_local_state(conn, records.SHORT_BODY_CURSOR)
                 if raw is None or json.loads(raw)["complete"] is not True:
                     if self.selected is None:
                         self.selected = path
                     else:
                         self.more = True
+        if pending:
+            return "LOCAL_STORE_PROJECTION_PENDING"
+        self.batch = _pin_batch(root)
         now = datetime.now(timezone.utc)
         view, errors = owner_retention_view(root), []
         pins, complete = current_retention_pins(view, (), errors, now=now,
@@ -620,6 +664,7 @@ def activate_stores(root, *, ready, proof_for, deadline_s, work):
 
 class LocalStoreMigration:
     """按需装配维护入口，业务冷读不加载引用服务与本地检索。"""
+    pin_batch = staticmethod(_pin_batch)
     prepare = WorkspacePass
     eligible = staticmethod(eligible)
     activate = staticmethod(activate_stores)

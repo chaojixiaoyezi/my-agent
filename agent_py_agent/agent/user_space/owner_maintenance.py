@@ -974,6 +974,7 @@ def sample_owner_short_bodies(home: Path, store, *, now: datetime, cursor=None) 
     from ..local_storage.records import _resolve_local_store_owner, sample_short_bodies
     from ..memory_store.retention_scan import _derived_owner_pin_ids, current_retention_pins
     from ..memory_store.retention_scan_budget import RetentionScanBudget
+    from . import LocalStoreMigration
     from .home_layout_v2 import owner_retention_view
     from .storage_migration import idle_foreground_window
 
@@ -989,7 +990,8 @@ def sample_owner_short_bodies(home: Path, store, *, now: datetime, cursor=None) 
             return {"state": "unmanaged", "cursor": cursor}
         errors = []
         view = owner_retention_view(owner)
-        pins, complete = current_retention_pins(view, (), errors, now=now, scan_budget=budget)
+        pins, complete = current_retention_pins(view, (), errors, now=now, scan_budget=budget,
+                                                batch=LocalStoreMigration.pin_batch(owner))
         if not complete or errors or not pins.complete:
             return {"state": "references_pending", "cursor": cursor}
         protected = _derived_owner_pin_ids(view, pins)
@@ -998,15 +1000,49 @@ def sample_owner_short_bodies(home: Path, store, *, now: datetime, cursor=None) 
         return {"state": "unavailable", "cursor": cursor}
 
 
+def _derived_refs(home, now, tick):
+    from ..common.log_redaction import redact_sensitive_text
+    from ..memory_store.retention_scan import (
+        _derived_owner_pin_ids,
+        current_retention_pins,
+        owner_protected_ref_ids,
+    )
+    from . import LocalStoreMigration
+    from .home_layout_v2 import owner_retention_view
+
+    if tick is None:
+        return owner_protected_ref_ids(Path(home), now.timestamp())
+    # 与 owner_protected_ref_ids 相同的来源和恢复根；仅为同户维护传入批身份。
+    try:
+        root = Path(home).resolve()
+        view, errors = owner_retention_view(root), []
+        pins, complete = current_retention_pins(view, (), errors, now=now,
+                                                batch=LocalStoreMigration.pin_batch(root))
+        if complete and pins.complete and not errors:
+            return _derived_owner_pin_ids(view, pins)
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+        detail = redact_sensitive_text(str(exc))[:200]
+        raise OSError(f"MEMORY_RETENTION_PIN_SOURCE_UNREADABLE ({type(exc).__name__}: {detail}): "
+                      "本次未清理，请核对引用来源后继续维护。") from exc
+    if errors:
+        error = errors[0]
+        source = redact_sensitive_text(error.message)[:300]
+        reason = f"{error.error_code}: {source}"
+    else:
+        reason = pins.deferred_reason or "MEMORY_RETENTION_PIN_SCAN_PENDING"
+    raise OSError(f"MEMORY_RETENTION_PIN_SOURCE_UNREADABLE ({reason}): 本次未清理，请续扫引用或修复不可读来源。")
+
+
 def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None) -> dict[str, Any]:
-    from ..memory_store.retention_scan import owner_protected_ref_ids
+    from ..local_storage.fts_upgrade import current_tick_budget
 
     paths, errors = _local_store_database_paths(Path(home))
     if not paths:
         return {"executed": False, "reason": "error" if errors else "no_local_store", **({"discovery_errors": errors} if errors else {})}
     selected, position = _maintenance_store_page(paths, home, cursor)
+    tick = current_tick_budget()
     try:
-        protected_refs = owner_protected_ref_ids(Path(home), now.timestamp())
+        protected_refs = _derived_refs(home, now, tick)
     except OSError as exc:
         from ..contracts.diagnostics import redact_diagnostic_text
 
