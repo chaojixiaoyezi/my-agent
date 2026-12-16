@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -80,6 +81,8 @@ class Grant:
     targets: tuple[str, ...]
     # 续做半退源时必须由原调用方再次提交；不从磁盘上的退源意图推断授权。
     retire_proofs: tuple[state.RetireProof, ...] = ()
+    # 已由上一批交回文件，尚未重导。保留域水位，但没有本轮写目标。
+    file_owned: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,6 +90,8 @@ class OwnerExport:
     root: Path
     epoch: str
     grants: tuple[Grant, ...]
+    # 仅全户冻结清单携带。独立调用不能据当前头推断已经消费过本批令牌。
+    prior: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -197,11 +202,22 @@ def _waterline(db, ticket, grants):
     names = {g.domain.name for g in grants}
     _require(names and len(names) == len(grants)
              and names == {r[0] for r in db.execute("SELECT domain FROM meta")}, "INCOMPLETE_DOMAINS")
-    statuses = [state._status(db, grant.domain, ticket) for grant in grants]
-    phase = statuses[0].state
+    active = []
+    if any(g.file_owned for g in grants):
+        _require(db.execute("SELECT current FROM export_binding").fetchall() == [(ticket.epoch,)], "BINDING_CHANGED")
+    for grant in grants:
+        status = state._status(db, grant.domain, ticket)
+        _require(type(grant.rev) is int and grant.rev > 0, "STALE_WATERLINE")
+        if grant.file_owned:
+            _require(not grant.targets and not grant.retire_proofs and status.state == "exported"
+                     and status.rev == grant.rev and (grant.domain is state.LOCAL_STORE_SHORT_BODY
+                                                    or grant.domain.whole_file_after_export), "STALE_WATERLINE")
+        else:
+            active.append((grant, status))
+    phase = active[0][1].state if active else "exported"
     shift = {"imported": 0, "exporting": 1, "exported": 2}.get(phase)
-    _require(shift is not None and all(s.state == phase and type(g.rev) is int and g.rev > 0
-                                      and s.rev == g.rev + shift for g, s in zip(grants, statuses)), "STALE_WATERLINE")
+    _require(shift is not None and all(s.state == phase and s.rev == g.rev + shift for g, s in active),
+             "STALE_WATERLINE")
     return phase
 
 
@@ -290,6 +306,8 @@ def _plans(owner, ticket, spec, prior, raised, marker, *, resume=True):
         _require(raised or phase == "exported", "PHASE")
         _require(phase != "imported" or marker is None, "HEADER_CHANGED")
         for grant in spec.grants:
+            if grant.file_owned:
+                continue
             retained, missing, unfinished = _sources(db, grant, phase)
             pending.extend(unfinished)
             inputs.append((grant, _rows(db, grant.domain), retained, missing))
@@ -317,6 +335,8 @@ def _plans(owner, ticket, spec, prior, raised, marker, *, resume=True):
         plans.append(plan)
     vector = [(p.grant.domain.name, p.grant.domain.layout_version, p.grant.rev, p.digest,
                [(f.name, f.sqlite, f.lock_id, f.sha) for f in p.files]) for p in plans]
+    vector.extend((g.domain.name, g.domain.layout_version, g.rev, "file_owned", [])
+                  for g in spec.grants if g.file_owned)
     token = hashlib.sha256(json.dumps((spec.epoch, prior, vector), sort_keys=True).encode()).hexdigest()
     _require(ticket.epoch == spec.epoch or receipt == token, "BINDING_CHANGED")
     return phase, plans, token
@@ -361,8 +381,11 @@ def _intent(owner, ticket, spec, plans, token, phase):
                 state._bump(db, domain, grant.rev, "exporting")
         columns = "NULL,0" if legacy else "temp_name,reappeared"
         actual = {}
+        file_owned = {g.domain.name for g in spec.grants if g.file_owned}
         for domain, name, batch, sha, raw, temp, appeared in db.execute(
                 f"SELECT domain,source,token,sha256,candidate,{columns} FROM export_targets"):
+            if domain in file_owned:
+                continue  # 上一批的目标不参与本次发布，留给该域重导时一并撤销。
             item = targets.get((domain, name))
             _require(item and batch == token and sha == item.sha, "MANIFEST_CHANGED")
             _require(legacy or temp == _temp_name(token, domain, item), "TEMP_UNVERIFIED")
@@ -551,11 +574,46 @@ def _publish(owner, ticket, spec, plans, snapshots):
             state._bump(db, grant.domain, grant.rev + 1, "exported")
 
 
+def _lowered(owner, ticket, spec, prior, marker):
+    # 原头复原与消费令牌同一事务。此后旧件可被两版合法改写，旧旁锁也可重建；
+    # 从换件回执取本批令牌，不再从已经归还的文件或正文反推。
+    _require(marker is None and prior == spec.prior and ticket.epoch != spec.epoch, "HEADER_CHANGED")
+    workspaces = ()
+    with state._state(owner, ticket) as (db, _):
+        phase = _waterline(db, ticket, spec.grants)
+        _require(phase == "exported", "PHASE")
+        token = storage_rebind.check_receipt(db, ticket, spec, phase)
+        _require(type(token) is str and re.fullmatch("[0-9a-f]{64}", token), "BINDING_CHANGED")
+        # 只读本批数据库回执。不读取已交出的文件、旧候选 stamp 或保留清单。
+        expected = {(g.domain.name, name) for g in spec.grants
+                    if not g.file_owned and g.domain is not state.LOCAL_STORE_SHORT_BODY for name in g.targets}
+        actual = set(db.execute("SELECT domain,source FROM export_targets WHERE token=?", (token,)))
+        _require(actual == expected, "BINDING_CHANGED")
+        for grant in spec.grants:
+            if grant.domain is state.LOCAL_STORE_SHORT_BODY and not grant.file_owned:
+                workspaces = _rows(db, grant.domain)
+                _require(workspaces and grant.targets == tuple(r.key for r in workspaces), "LOCAL_STORE_WORKSPACES")
+    return ticket, prior, False, token, workspaces
+
+
 def _prepare(owner, spec, *, restore, results):
     with sqlite_owner_lane(spec.root):
         ticket, prior, raised, marker = _header(owner, spec)
+        _require(spec.prior is not None or not any(g.file_owned for g in spec.grants), "HEADER_CHANGED")
+        if spec.prior is not None:
+            _require(prior == spec.prior, "HEADER_CHANGED")
+            if not raised:
+                return _lowered(owner, ticket, spec, prior, marker)
         phase, plans, token = _plans(owner, ticket, spec, prior, raised, marker)
         _require((raised or phase == "exported") and (not restore or phase == "exported"), "PHASE")
+        if not plans:
+            # 全部域尚未重导也要换件、持票并进入全户恢复屏障，不制造空目标或假水位。
+            _require(raised and spec.prior == prior and phase == "exported", "PHASE")
+            if marker is None and not restore:
+                _header(owner, spec, claim=(prior, token))
+            else:
+                _require(marker == (token,), "HEADER_CHANGED")
+            return ticket, prior, raised, token, ()
         if phase == "exported":
             _require(marker == ((token,) if raised else None), "HEADER_CHANGED")
         else:

@@ -14,7 +14,7 @@ from ..runtime_db import offline_generation_adoption as inventory
 from ..runtime_db.storage_generation import EXPORT_TOKEN_KEY, storage_headers
 from . import owner_state as state
 from . import storage_control as control
-from .storage_export import Grant, OwnerExport, _rows
+from .storage_export import ExportFence, Grant, OwnerExport, _rows
 
 
 def _require(condition):
@@ -39,7 +39,6 @@ def recover_stopped_wal(roots, fence, confirm_scope):
         _regular_file_stat,
         readonly_sqlite_connection,
     )
-    from .storage_export import ExportFence
 
     _require(type(fence) is ExportFence)
     confirm_scope()
@@ -93,22 +92,60 @@ def _inventory(roots, *, readonly_shm=False):
     return result
 
 
-def _freeze(target, prior):
-    root = target.owner_home
+class DeltaPending(state.OwnerStateError):
+    """冻结前发现尚未合并的文件差量；只允许持有本次封口的调用方重入。"""
+
+
+def _watermarks(owner, ticket):
     extra = {}
+    with state._state(owner, ticket) as (db, _):
+        rows = db.execute("SELECT domain,layout_version,rev,state,epoch FROM meta ORDER BY domain").fetchall()
+        _require(rows and all(phase in ("imported", "exported", "delta_pending") and epoch == ticket.epoch
+                              for _, _, _, phase, epoch in rows))
+        file_owned = [name for name, _, _, phase, _ in rows if phase == "exported"]
+        if file_owned:
+            _require(db.execute("SELECT current FROM export_binding").fetchall() == [(ticket.epoch,)])
+            extra["file_owned"] = file_owned
+        local = state.LOCAL_STORE_SHORT_BODY
+        if any(row[0] == local.name for row in rows) and local.name not in file_owned:
+            # 域水位与工作区必须来自同一见证、同一快照。换件后不可改用新见证重签目标。
+            bindings = _rows(db, local)
+            _require(bindings and all(r.revision == 1 for r in bindings))
+            extra["workspaces"] = [r.key for r in bindings]
+    return rows, extra
+
+
+def _freeze(target, prior, *, fence=None):
+    root = target.owner_home
     with state._owner(root) as owner:
         ticket = state._read_ticket(owner)
         _require(ticket and ticket.published)
-        with state._state(owner, ticket) as (db, _):
-            rows = db.execute("SELECT domain,layout_version,rev,state,epoch FROM meta ORDER BY domain").fetchall()
-            _require(rows and all(phase == "imported" and epoch == ticket.epoch
-                                  for _, _, _, phase, epoch in rows))
-            local = state.LOCAL_STORE_SHORT_BODY
-            if any(row[0] == local.name for row in rows):
-                # 域水位与工作区必须来自同一见证、同一快照。换件后不可改用新见证重签目标。
-                bindings = _rows(db, local)
-                _require(bindings and all(r.revision == 1 for r in bindings))
-                extra["workspaces"] = [r.key for r in bindings]
+        rows, extra = _watermarks(owner, ticket)
+        pending = [(name, version) for name, version, _, phase, _ in rows if phase == "delta_pending"]
+        if pending:
+            # 普通盘点不构成重导授权。只在本次停服围栏内重走原单源、原合并规则；
+            # 若遇歧义、坏件或再次变化，既不冻结旧水位，也不拿旧行覆盖文件。
+            if fence is None:
+                raise DeltaPending("OWNER_STATE_EXPORT_INVENTORY_UNCONFIRMED")
+            _require(type(fence) is ExportFence)
+            registered = {d.name: d for d in control.domains()}
+            for name, version in pending:
+                domain = registered.get(name)
+                _require(domain and domain.whole_file_after_export and domain.layout_version == version)
+                fence.check()
+                state._require_reupgrade(owner, ticket)
+                # 普通导入将缺源记作 absent 并保留旧行；这不是已接收晚到写入的证据。
+                # 先确认原名存在，仍由 activate 自行取像、逐行合并并复核，发布前再比实盘。
+                source = domain.sources[0].pattern
+                _require(state._snapshots(root, domain, check_only=True).keys() == {source})
+                result = state.activate(root, domain, ready=True)
+                _require(result.state == "imported" and result.retained == 1)
+            fence.check()
+            _require(state._read_ticket(owner) == ticket)
+            rows, extra = _watermarks(owner, ticket)
+            _require(all(phase != "delta_pending" for _, _, _, phase, _ in rows))
+        if pending or "file_owned" in extra:
+            state._require_reupgrade(owner, ticket)
     return {"key": str(target.db_path), "prior": prior, "epoch": ticket.epoch,
             "domains": [[name, version, rev] for name, version, rev, _, _ in rows], **extra}
 
@@ -147,13 +184,20 @@ def _specs(rows, targets):
         target, prior, _ = targets[row["key"]]
         _require(prior == row["prior"] and target.scope in {"primary", "owner"})
         grants = []
+        file_owned = row.get("file_owned", [])
+        _require(type(file_owned) is list and file_owned == sorted(set(file_owned))
+                 and set(file_owned) <= {name for name, _, _ in row["domains"]})
         for name, version, rev in row["domains"]:
             domain = domains.get(name)
             _require(domain and type(version) is int and domain.layout_version == version
                      and type(rev) is int and rev > 0)
-            grants.append(Grant(domain, rev, _grant_targets(target.owner_home, domain, row)))
+            if name in file_owned:
+                _require(domain is state.LOCAL_STORE_SHORT_BODY or domain.whole_file_after_export)
+                grants.append(Grant(domain, rev, (), file_owned=True))
+            else:
+                grants.append(Grant(domain, rev, _grant_targets(target.owner_home, domain, row)))
         _require(grants)
-        specs.append(OwnerExport(target.owner_home, row["epoch"], tuple(grants)))
+        specs.append(OwnerExport(target.owner_home, row["epoch"], tuple(grants), prior=prior))
     return tuple(specs)
 
 
@@ -216,7 +260,7 @@ def _completion(roots):
     return NoExport(receipt)
 
 
-def freeze(roots):
+def freeze(roots, *, fence=None):
     targets = _inventory(roots, readonly_shm=True)
     if not any(raised for _, _, raised in targets.values()):
         completed = _completion(roots)
@@ -228,7 +272,7 @@ def freeze(roots):
         if saved is not None:
             _require(saved["roots"] == list(map(str, roots)))
             return saved, _specs(saved["owners"], targets)
-        rows = [_freeze(target, prior) for target, prior, raised in targets.values() if raised]
+        rows = [_freeze(target, prior, fence=fence) for target, prior, raised in targets.values() if raised]
         specs = _specs(rows, targets)
         saved = {"roots": list(map(str, roots)), "owners": rows}
         with db:
