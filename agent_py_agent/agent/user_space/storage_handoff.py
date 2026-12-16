@@ -4,8 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
+import stat
 import time
+from dataclasses import dataclass
 
+from ..common.strict_json import load_strict_json
 from ..runtime_db import offline_generation_adoption as inventory
 from ..runtime_db.storage_generation import EXPORT_TOKEN_KEY, storage_headers
 from . import owner_state as state
@@ -18,13 +22,13 @@ def _require(condition):
         raise state.OwnerStateError("OWNER_STATE_EXPORT_INVENTORY_UNCONFIRMED")
 
 
-def _inventory(roots):
+def _inventory(roots, *, readonly_shm=False):
     result = {}
     for target in inventory._discover_targets_for_roots(roots):
         if not inventory._verify_db_target_files(target):
             _require(not os.path.lexists(target.owner_home / "owner_state.sqlite3"))
             continue
-        with control.runtime_snapshot(target.db_path) as db:
+        with control.runtime_snapshot(target.db_path, readonly_shm=readonly_shm) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone() is None:
                 # 从未建表的库（线上 local/main 有 0 字节的 data/runtime.db）没有代际头，不可能已升代或持有导出票；
                 # 但同目录若已有 owner_state，说明见证丢失，不能当作未升代跳过。
@@ -102,8 +106,72 @@ def _specs(rows, targets):
     return tuple(specs)
 
 
+@dataclass(frozen=True)
+class NoExport:
+    """没有待办，不是可交给导出器的空授权。历史回执不说明交接后的正文状态。"""
+    receipt: dict | None
+
+
+def _receipt(db):
+    row = db.execute("SELECT value FROM control WHERE key='handoff'").fetchone()
+    if row is None:
+        return None
+    record = load_strict_json(row[0])
+    _require(type(record) is dict and record.keys() == {"owners", "at", "batch"}
+             and type(record["owners"]) is int and record["owners"] > 0
+             and type(record["at"]) in (int, float) and record["at"] > 0
+             and type(record["batch"]) is str and re.fullmatch("[0-9a-f]{64}", record["batch"]))
+    return record
+
+
+def _ledger_stamp(path):
+    from ..io.readonly_sqlite import _regular_file_stat
+
+    info = _regular_file_stat(path, require_owner=True)
+    if info is None:
+        _require(control._state_absent(path))
+        return None
+    _require(stat.S_IMODE(info.st_mode) == 0o600)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _completion(roots):
+    """先看待办；只从本安装的主进度库读旧回执。未建库时也不能创建目录、修权限或漏掉孤立旁件。"""
+    from ..io.readonly_sqlite import _projection_directory
+
+    receipt = None
+    for home in roots:
+        path = control._path(home)
+        with _projection_directory(path.parent, read_only=True, require_private_directory=False) as (fd, verify):
+            try:
+                directory = os.stat(path.parent.name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                verify()
+                continue
+            _require(stat.S_ISDIR(directory.st_mode))
+            with _projection_directory(path, read_only=True, require_private_directory=False) as (_, check):
+                before = _ledger_stamp(path)
+                if before is not None:
+                    with control.snapshot(home, readonly_shm=True) as db:
+                        _require(db is not None)
+                        if control.has_pending(db):
+                            _require(home == roots[0])
+                            return None  # 必须继续复核冻结批次，即使所有户已经降代。
+                        if home == roots[0]:
+                            receipt = _receipt(db)
+                _require(_ledger_stamp(path) == before)
+                check()
+            verify()
+    return NoExport(receipt)
+
+
 def freeze(roots):
-    targets = _inventory(roots)
+    targets = _inventory(roots, readonly_shm=True)
+    if not any(raised for _, _, raised in targets.values()):
+        completed = _completion(roots)
+        if completed is not None:
+            _require(inventory.check_update_storage(roots, readonly_shm=True) == "ready")
+            return completed
     with control.ledger(roots[0]) as db:
         saved = control.read(db, "pending")
         if saved is not None:

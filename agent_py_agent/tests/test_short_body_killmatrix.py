@@ -26,4 +26,6 @@ def fixture_home():
 def test_interrupted_short_body_lifecycle(fixture_home, point, owner, trial):
     result = matrix.run_case(fixture_home, point, owner, trial)
     assert result["recover"]["rc"] == 0
-    assert result["rerun"]["rc"] == 0, result["rerun"]
+    retry = result["rerun"]
+    assert (retry["rc"], retry["reason"], retry["restored"]) == (0, "handed_off", 0), retry
+    assert retry["unchanged_nodes"] > 0

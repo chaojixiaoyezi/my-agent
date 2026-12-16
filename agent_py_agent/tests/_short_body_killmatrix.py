@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 # 只允许在专用测试目录内运行。换机必须另行核对路径和旧版归档。
-LAB = Path("/private/tmp/xh/313")
+LAB = Path("/private/tmp/xh/316")
 OLD = LAB / "rel1215e"
 _ISSUED = None
 SOURCE = Path(__file__).resolve().parents[2]
@@ -42,7 +42,7 @@ def _pin(directory):
 def _check_source():
     if not __debug__:
         raise RuntimeError("assertions required")
-    assert Path("/private/tmp/wt-next-m1-storage-k2a-killmatrix") == SOURCE
+    assert Path("/private/tmp/wt-next-m1-storage-export-back-rerun") == SOURCE
     assert [_pin(p) for p in (LAB, SOURCE, OLD)] == json.loads((LAB / "matrix-pins.json").read_text())
     root = Path.cwd()
     assert root == Path(os.environ["PYTHONPATH"]) and not sys._is_gil_enabled()
@@ -250,7 +250,7 @@ def _retire(data, index, context):
     return _read(data, index, range(TAKEN[index]))
 
 
-def _cli():
+def _cli(receipt=None):
     from agent_py_agent.cli.parser import main
 
     output = io.StringIO()
@@ -259,6 +259,8 @@ def _cli():
     steps = [json.loads(line) for line in output.getvalue().splitlines()]
     if rc == 0:
         assert [s["step"] for s in steps] == ["fast_stop", "discover", "export", "restore", "handoff"]
+        if receipt is not None:
+            assert {key: steps[-1][key] for key in receipt} == receipt
     return dict(rc=rc, reason=steps[-1]["reason"], restored=sum(s.get("short_bodies", {}).get("restored", 0) for s in steps))
 
 
@@ -458,7 +460,19 @@ def _worker():
             _checkpoint(data, index, point, row)
             if len(taking) == 1:
                 verified = _retire(data, index, _activate(data, index, layout, fresh=False))
-        result = _cli()
+        if phase == "rerun":
+            from agent_py_agent.tests.test_storage_export_rerun import _tree
+
+            # 只量命令自身的影响，后续校验会另外打开库。除正文和锁外，也要核进度库、代际头和目录。
+            with storage_control.snapshot(data) as db:
+                receipt = storage_control.read(db, "handoff")
+                assert receipt.keys() == {"owners", "at", "batch"} and receipt["owners"] == 2
+            before = _tree(data)
+            result = _cli(receipt)
+            assert _tree(data) == before
+            result["unchanged_nodes"] = len(before)
+        else:
+            result = _cli()
         assert not storage_control.pending(data), result
         for n in range(2):
             root = _owner(data, n)
