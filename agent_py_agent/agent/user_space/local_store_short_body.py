@@ -648,6 +648,7 @@ class WorkspacePass:
     batch: object = field(default_factory=object)
     plan: _WorkspacePlan = field(default_factory=_WorkspacePlan)
     retry: bool = False
+    projection_waits: dict[Path, str] = field(default_factory=dict)
 
     def _reject(self, path, reason, *, readable=True):
         if reason == _RETRY:
@@ -659,6 +660,11 @@ class WorkspacePass:
     def _remaining(self):
         if self.retry:
             return _RETRY
+        if self.projection_waits:
+            # 另一库确有故障时不能把整户归咎于投影；保留逐库退避，不冻结待建库的复查。
+            if any(path not in self.projection_waits for path in self.plan.held):
+                return _HELD
+            return "LOCAL_STORE_PROJECTION_PENDING"
         if self.plan.held:
             # 已经没有可前进的库时，空片不再反复枚举目录、打开健康库或索取引用片。
             self.plan.recheck_at = min(due for _, due, _ in self.plan.held.values())
@@ -668,6 +674,7 @@ class WorkspacePass:
     def check(self, root):
         from ..io.readonly_sqlite import readonly_sqlite_connection
 
+        self.projection_waits.clear()
         self.plan.visit += 1
         if self.plan.visit < self.plan.recheck_at:
             return _HELD
@@ -675,7 +682,6 @@ class WorkspacePass:
         if not paths:
             return "idle"
         candidates = []
-        pending = False
         for path in self.plan.order(paths):
             _, due, had_metadata = self.plan.held.get(path, (0, 0, False))
             if due > self.plan.visit and not had_metadata:
@@ -698,15 +704,17 @@ class WorkspacePass:
                     if type(complete) is not bool:
                         raise ValueError("invalid_short_body_cursor")
                 # 包含离开只读上下文时的代际复核；失败的库不能被选中。
-                candidates.append((path, large, complete))
-                pending |= waiting
+                if waiting:
+                    self.projection_waits[path] = "LOCAL_STORE_PROJECTION_PENDING"
+                else:
+                    candidates.append((path, large, complete))
             except state.OwnerStateError:
                 raise
             except _STORE_ERRORS as exc:
                 self._reject(path, _activation_error(exc, "inspect"), readable=readable)
-        if pending:
-            return "LOCAL_STORE_PROJECTION_PENDING"
-        if not candidates:
+        # 不让已完成的兄弟库反复借用引用片；真正有工作时仍须先取得完整的整户保护。
+        if not candidates or (self.projection_waits and all(
+                done and path not in self.plan.held for path, _, done in candidates)):
             return self._remaining()
         self.batch = _pin_batch(root)
         now = datetime.now(timezone.utc)
@@ -731,7 +739,8 @@ class WorkspacePass:
                     with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as conn:
                         conn.execute("BEGIN")
                         if not records._projection_ready(conn, plan):
-                            return "LOCAL_STORE_PROJECTION_PENDING"
+                            self.projection_waits[path] = "LOCAL_STORE_PROJECTION_PENDING"
+                            continue
                 except state.OwnerStateError:
                     raise
                 except _STORE_ERRORS as exc:
@@ -743,7 +752,7 @@ class WorkspacePass:
                 else:
                     self.more = True
         if self.selected is None:
-            if self.retry or self.plan.held:
+            if self.retry or self.plan.held or self.projection_waits:
                 return self._remaining()
             # 全部已有完成断点时仍须经原绑定核代；完成标记不能自行授予激活权。
             self.selected = candidates[0][0]

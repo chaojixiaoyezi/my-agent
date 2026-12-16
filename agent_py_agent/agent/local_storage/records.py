@@ -20,7 +20,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Collection
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -1253,6 +1253,14 @@ def _prune_derived_records(store, plan, dry_run):
     return result
 
 
+def _derived_publication_sql(action):
+    versions = ("NEW",) if action == "INSERT" else ("OLD",) if action == "DELETE" else ("OLD", "NEW")
+    publish = " ".join("INSERT INTO maintenance_derived_dirty(record_id) VALUES(" + version + ".id) "
+        "ON CONFLICT(record_id) DO NOTHING;" for version in versions)
+    return (f"CREATE TRIGGER maintenance_derived_{action.lower()} AFTER {action} ON records BEGIN "
+        + publish + " UPDATE metadata SET value=CAST(value AS INTEGER)+1 WHERE key='derived_scan_epoch'; END")
+
+
 # LLM: 调用方持原短写事务；升级原地替换三个旧触发器，只盖投影版本，不清records、dirty工作或待删文件账。
 # 函数用途: 初始化同库可重建投影，并事务性发布去重的记录变更。
 def _derived_step_schema(conn):
@@ -1260,18 +1268,15 @@ def _derived_step_schema(conn):
     conn.execute("CREATE TABLE IF NOT EXISTS maintenance_derived_paths (record_id TEXT PRIMARY KEY,path TEXT NOT NULL)")
     conn.execute("CREATE INDEX IF NOT EXISTS maintenance_derived_paths_path ON maintenance_derived_paths(path)")
     conn.execute("CREATE TABLE IF NOT EXISTS maintenance_derived_dirty (record_id TEXT PRIMARY KEY)")
-    conn.execute("INSERT OR IGNORE INTO metadata(key,value) VALUES('derived_scan_epoch','0')")
+    initialized = conn.execute("INSERT OR IGNORE INTO metadata(key,value) VALUES('derived_scan_epoch','0')").rowcount
     revision = conn.execute("SELECT value FROM metadata WHERE key='derived_projection_revision'").fetchone()
-    if revision and revision[0] == _DERIVED_STEP_REVISION:
-        return
+    if not initialized and revision and revision[0] == _DERIVED_STEP_REVISION:
+        return False
     for action in ("INSERT", "UPDATE", "DELETE"):
         conn.execute(f"DROP TRIGGER IF EXISTS maintenance_derived_{action.lower()}")
-        versions = ("NEW",) if action == "INSERT" else ("OLD",) if action == "DELETE" else ("OLD", "NEW")
-        publish = " ".join("INSERT INTO maintenance_derived_dirty(record_id) VALUES(" + version + ".id) "
-            "ON CONFLICT(record_id) DO NOTHING;" for version in versions)
-        conn.execute(f"CREATE TRIGGER maintenance_derived_{action.lower()} AFTER {action} ON records BEGIN "
-            + publish + " UPDATE metadata SET value=CAST(value AS INTEGER)+1 WHERE key='derived_scan_epoch'; END")
+        conn.execute(_derived_publication_sql(action))
     conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('derived_projection_revision',?)", (_DERIVED_STEP_REVISION,))
+    return True
 
 
 # LLM: union按weight合并保证路径有界，坏环不得当作安全组；只在原维护写事务内使用。
@@ -1442,6 +1447,56 @@ def _refresh_derived_pins(store, conn, plan, job, signature):
             job["signature"] = signature
 
 
+# 只见证本线程从清空到闭合的连续工作，不持有连接、行、引用或删除许可。
+# 进程/线程切换、LRU 淘汰、丢失提交续点都回原有的有限重建。
+_derived_windows = threading.local()
+
+
+@dataclass
+class _DerivedWindow:
+    identity: tuple
+    schema: int
+    inventory: bool
+    cursor: dict
+    expires: float = 0.0
+
+    def start(self, job, cutoff):
+        # 按库身份错开；单片清空和多片清空都从本次截止算起，不能再累加上轮绝对日期。
+        span = DERIVED_RECORD_TTL_SECONDS
+        stagger = int.from_bytes(hashlib.sha256(self.identity[-1].encode()).digest()[:4], "big") % (span / 2)
+        self.cursor = job
+        self.expires = cutoff + (span - stagger)
+
+    def published(self, conn):
+        # 只有正常事务发表的变化可用 FIFO 证明；不能仅凭旧 revision 推断三个触发器齐备。
+        actual = conn.execute("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name IN "
+            "('maintenance_derived_insert','maintenance_derived_update','maintenance_derived_delete')")
+        return {row[0] for row in actual} == {_derived_publication_sql(op) for op in ("INSERT", "UPDATE", "DELETE")}
+
+    def continues(self, previous, job, conn):
+        if not previous or not self.identity or previous.identity != self.identity or previous.cursor != job:
+            return False
+        # 原位域首次激活只增加一张独立的回导清单；其余 DDL 不能据此沿用旧窗口。
+        if self.schema != previous.schema + int(self.inventory and not previous.inventory):
+            return False
+        epoch = int(conn.execute("SELECT value FROM metadata WHERE key='derived_scan_epoch'").fetchone()[0])
+        return epoch == job["epoch"] or (epoch > job["epoch"] and
+            conn.execute("SELECT 1 FROM maintenance_derived_dirty LIMIT 1").fetchone() is not None)
+
+
+def _derived_window(store, conn, job):
+    from .events import read_events_db_identity
+
+    info = store.db_path.stat()
+    born = getattr(info, "st_birthtime_ns", None) or getattr(info, "st_birthtime", None)
+    db = read_events_db_identity(conn)
+    valid = len(db) == 32 and all(char in "0123456789abcdef" for char in db)
+    identity = (os.getpid(), info.st_dev, info.st_ino, born, db) if valid and born and 0 < born < math.inf else ()
+    schema = conn.execute("PRAGMA schema_version").fetchone()[0]
+    inventory = conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='maintenance_short_bodies'").fetchone()
+    return _DerivedWindow(identity, schema, bool(inventory), job)
+
+
 # LLM: 冻结上界保证有限pass；原mutation锁→短事务内先消费dirty再用余量推进，组图不完整/dirty未清不得删。
 # 函数用途: 在正常写入及重开期间有界扫描、核验删除和结算正文，不等待空闲窗口。
 def _prune_derived_step(store, plan, dry_run, limit):
@@ -1452,22 +1507,42 @@ def _prune_derived_step(store, plan, dry_run, limit):
         return result
     signature = _derived_plan_signature(plan)
     files = {}
+    windows = getattr(_derived_windows, "by_db", None)
+    if windows is None:
+        windows = _derived_windows.by_db = OrderedDict()
+    witness = None
 
     # LLM: 旧投影和更早cutoff重建；变更引用只点查关联组，普通写入走dirty。
     # 函数用途: 对账当前保护后，推进有限扫描或删除批次。
     def operation(conn):
-        _derived_step_schema(conn)
+        nonlocal witness
+        upgraded = _derived_step_schema(conn)
         saved = conn.execute("SELECT value FROM metadata WHERE key='derived_scan_cursor'").fetchone()
         job = json.loads(saved[0]) if saved else {}
-        if (job.get("revision") != _DERIVED_STEP_REVISION
-                or plan.cutoff < job.get("cutoff", plan.cutoff) or job.get("phase") == "complete"):
+        previous = windows.pop(store.db_path, None)
+        current = _derived_window(store, conn, job)
+        if current.continues(previous, job, conn):
+            witness = current
+            witness.expires = previous.expires
+        restart = (upgraded or job.get("revision") != _DERIVED_STEP_REVISION
+                   or plan.cutoff < job.get("cutoff", plan.cutoff))
+        if restart or job.get("phase") == "complete":
             upper = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM records").fetchone()[0]
-            job = {"revision": _DERIVED_STEP_REVISION, "signature": signature, "phase": "reset",
-                "position": 0, "upper_rowid": upper, "cutoff": plan.cutoff}
+            # 显式冻结截止点时，按龄释放永远不会触发，仍按旧约逐轮重建。
+            if not restart and witness and job["cutoff"] < plan.cutoff < witness.expires:
+                # 保留旧签名，必须先消费 dirty 和传播新增保护，绝不把新签名直接盖到旧图上。
+                job.update(phase="delete", position=0, upper_rowid=upper, cutoff=plan.cutoff)
+            else:
+                witness = None
+                job = {"revision": _DERIVED_STEP_REVISION, "signature": signature, "phase": "reset",
+                    "position": 0, "upper_rowid": upper, "cutoff": plan.cutoff}
         if job["phase"] == "reset":
             result["scanned"], remaining = _derived_step_reset(conn, limit)
             if not remaining:
                 job.update(phase="scan", position=0)
+                if current.identity and current.published(conn):
+                    witness = current
+                    witness.start(job, plan.cutoff)
         # The frozen scan itself consumes its dirty IDs under BEGIN IMMEDIATE.
         # A later publication behind the cursor still enters the FIFO. Do not
         # charge/index an entire old backlog twice before reaching the boundary.
@@ -1529,11 +1604,18 @@ def _prune_derived_step(store, plan, dry_run, limit):
         _derived_step_save(conn, job, result)
         return result
 
+    def remember_commit():
+        if witness is not None:
+            windows[store.db_path] = witness
+            if len(windows) > 512:
+                windows.popitem(last=False)
+        return result
+
     with _derived_mutation_lock(store):
         _derived_transaction(store, operation)
         _last_derived_plan.set((signature, plan))
         if not files:
-            return result
+            return remember_commit()
         job = files["job"]
         with store._connection() as conn:
             # SQL对账和文件准入之间若有不遵守mutation锁的发表，也必须重新消费其事件。
@@ -1551,7 +1633,7 @@ def _prune_derived_step(store, plan, dry_run, limit):
             _derived_write_pending(conn, remaining)
             _derived_step_save(conn, job, result)
         _derived_transaction(store, finish_files)
-        return result
+        return remember_commit()
 
 
 # 只读核对旧短正文。样本不是删除许可；旧读者打开文件时没有参与写端的互斥。
