@@ -30,9 +30,12 @@ _ERRORS = {
 }
 
 
-def _emit(args, step, reason="ok"):
+def _emit(args, step, reason="ok", *, short_bodies=None):
     text = _ERRORS.get(reason, "已完成。")
     payload = {"step": step, "reason": reason, "message": text}
+    if short_bodies:
+        payload["short_bodies"] = short_bodies
+        text += " 短件：" + json.dumps(short_bodies, ensure_ascii=False)
     print(json.dumps(payload, ensure_ascii=False) if getattr(args, "json", False)
           else f"{step} {reason}：{text}", flush=True)
 
@@ -210,14 +213,15 @@ def rollback(args, *, prefix=None, expected=None):
         step, reason = "export", "export_failed"
         confirm_scope()
         saved, specs = batch.freeze(roots)
+        short_bodies = {}
 
         def restoring():
             nonlocal step, reason
             confirm_scope()
-            _emit(args, step)
+            _emit(args, step, short_bodies=short_bodies)
             step, reason = "restore", "restore_failed"
 
-        count = export.export_back(specs, sealed=True, fence=fence, before_restore=restoring)
+        count = export.export_back(specs, sealed=True, fence=fence, before_restore=restoring, short_bodies=short_bodies)
         if count != len(specs) or step != "restore":
             raise RuntimeError
         _emit(args, step)

@@ -1,0 +1,114 @@
+"""仅票据生效期间存在的回导清单。不根据缺件、行号范围或预览完整性推导授权。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import stat
+
+from ..common.nofollow_fs import open_directory_beneath
+from .records import SHORT_BODY_CURSOR, complete_preview, managed_body
+from .schema import _read_local_state, _write_local_state
+
+EXPORT_KEY = "local_store_short_body_export.v1"
+CLOSED_KEY = "local_store_short_body_closed.v1"
+
+
+def start(conn, cursor):
+    # 绝不领用上代遗留的表。和首个游标一起提交；影子重建随 local.db 复制。
+    conn.execute("""CREATE TABLE maintenance_short_bodies(
+        rid INTEGER PRIMARY KEY, version BLOB NOT NULL, present TEXT)""")
+    conn.execute("DELETE FROM metadata WHERE key=?", (CLOSED_KEY,))
+    cursor.update(inventory=1, entries=0, skipped={}, samples={})
+
+
+def version(row):
+    # 不写入正文或可供开文件的路径。SQLite 可重用最高 rowid，仍要复核记录身份和版本。
+    data = [row[k] for k in ("id", "content_path", "content_hash", "created_at", "updated_at")]
+    return hashlib.sha256(json.dumps(data).encode()).digest()
+
+
+def _track(conn, cursor, row, inline):
+    rid = row["rowid"]
+    if not inline:
+        cursor["entries"] -= conn.execute("DELETE FROM maintenance_short_bodies WHERE rid=?", (rid,)).rowcount
+        return
+    stamp = version(row)
+    added = conn.execute("INSERT INTO maintenance_short_bodies(rid,version) VALUES(?,?) "
+                         "ON CONFLICT(rid) DO NOTHING", (rid, stamp)).rowcount
+    if not added:
+        conn.execute("UPDATE maintenance_short_bodies SET version=? WHERE rid=? AND version<>?", (stamp, rid, stamp))
+    cursor["entries"] += added
+
+
+def track_write(conn, record_id, inline):
+    # 在原 records/FTS 事务内。短改长或改回外置不再补旧短件；新短写仍须兼容旧读者。
+    cursor = json.loads(_read_local_state(conn, SHORT_BODY_CURSOR))
+    row = conn.execute("SELECT rowid,id,content_path,content_hash,created_at,updated_at FROM records WHERE id=?",
+                       (record_id,)).fetchone()
+    _track(conn, cursor, row, inline)
+    if cursor["pending"] and cursor["pending"][1] == record_id:
+        cursor["pending"] = None
+    _write_local_state(conn, SHORT_BODY_CURSOR, json.dumps(cursor, sort_keys=True))
+
+
+def track_pending(conn, cursor):
+    # 原断点在 unlink 前已提交。断点本身就是最后一件的授权，不能靠旁锁仍在来判定。
+    # 下一次断点提交（或片尾）同步提交前缀和新版游标，中断时最多重认同一行。
+    if pending := cursor["pending"]:
+        rid, ident, digest, stored, _ = pending
+        row = conn.execute("SELECT rowid,id,content_path,content_hash,created_at,updated_at FROM records "
+                           "WHERE rowid=? AND id=?", (rid, ident)).fetchone()
+        if row is not None:
+            if (row["content_hash"], row["content_path"]) != (digest, stored):
+                raise ValueError("LOCAL_STORE_EXPORT_INVENTORY_CHANGED")
+            _track(conn, cursor, row, True)
+
+
+def note(result, reason, rid):
+    totals = result.setdefault("skipped", {})
+    totals[reason] = totals.get(reason, 0) + 1
+    sample = result.setdefault("samples", {}).setdefault(reason, [])
+    if len(sample) < 5:
+        sample.append(rid)
+
+
+def merge(total, result):
+    total["restored"] = total.get("restored", 0) + result["restored"]
+    totals = total.setdefault("skipped", {})
+    samples = total.setdefault("samples", {})
+    for reason, count in result["skipped"].items():
+        totals[reason] = totals.get(reason, 0) + count
+        samples[reason] = (samples.get(reason, []) + result["samples"][reason])[:5]
+
+
+def reason_for(info, raw, *, mismatch=False):
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        return "not_private"
+    if info.st_nlink != 1:
+        return "links"
+    if info.st_size > len(raw):
+        return "larger"
+    if mismatch or info.st_size != len(raw):
+        return "differs"
+    return "present"
+
+
+def observe_skip(store, cursor, row, reason):
+    # 不在回导时扫描未退行。只汇总原维护片已见的异常；同长且未比较的文件不声称内容相同。
+    if reason not in {"mismatch", "unsafe", "whitespace", "no_empty_lock"}:
+        return
+    path, raw = managed_body(store, row), complete_preview(row)
+    if path is None or raw is None:
+        return
+    try:
+        fd = open_directory_beneath(store.root, path.parent.relative_to(store.root).parts, require_dir_fd=True)
+        try:
+            info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        finally:
+            os.close(fd)
+    except OSError:
+        return
+    kind = reason_for(info, raw, mismatch=reason == "mismatch")
+    if kind != "present":
+        note(cursor, kind, row["scan_id"])
