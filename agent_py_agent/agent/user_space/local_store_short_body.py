@@ -90,6 +90,7 @@ class _Ticket:
     epoch: str
     done: bool = False
     pin_batch: object = field(default_factory=object, repr=False, compare=False)
+    deadline_s: float = field(default=float("inf"), repr=False, compare=False)
 
     # 原位域主动接入写票，通用 records 不回引维护、回导模块。
     track_write = staticmethod(short_body_inventory.track_write)
@@ -422,8 +423,16 @@ def _scan(store, ticket, conn, pins, plan, budget, idle):
             "checked": checked, "bytes": budget.size, "counts": dict(page.counts)}
 
 
-def _advance(store, ticket, now, idle, budget):
+def _slice_budget(ticket):
+    budget = RetentionScanBudget.default()
+    budget.deadline = min(budget.deadline, ticket.deadline_s)
+    return budget
+
+
+def _advance(store, ticket, now, idle):
     root = ticket.root
+    if not idle():
+        return {"state": "yielded"}
     # R14 在任何引用扫描和文件操作前拦下；取现有派生排他门后重核，防止排队期间状态改变。
     with store._passive_connection() as conn:
         if downgrade_pending(conn):
@@ -432,19 +441,26 @@ def _advance(store, ticket, now, idle, budget):
     if (_generation(root, require_ticket=True) != ticket.epoch
             or (main != root and not _generation(main, require_ticket=False))
             or state._moved_epoch(root, state.LOCAL_STORE_SHORT_BODY) != ticket.epoch):
+        _rotate_batch(ticket)
         return _refused("LOCAL_STORE_GENERATION_CHANGED")
     view, errors = owner_retention_view(root), []
-    # 票上只保留批身份，不缓存引用集合。每片仍走规范来源提交扫；变更、热源或不确定则续验。
+    # 排队或换线程后不借旧票。前奏计入整拍，只有真正开始验源时才领引用片。
+    ticket.pin_batch = _pin_batch(root)
+    if not idle():
+        return {"state": "yielded"}
+    budget = _slice_budget(ticket)
     pins, complete = current_retention_pins(view, (), errors, now=now, scan_budget=budget,
                                             batch=ticket.pin_batch)
     if not complete or errors or not pins.complete:
-        ticket.pin_batch = object()
+        # 提交扫失配会撤下发布值并交回续验；预算用尽、锁忙或法律保留不是换批证据。
+        if not complete and budget.entries and not budget.exhausted() and not errors and not pins.deferred_reason:
+            _rotate_batch(ticket)
         return {"state": "references_pending"}
     protected = frozenset(_derived_owner_pin_ids(view, pins))
     plan = records._DerivedPrunePlan(now.timestamp() - 7 * 86400, records.DERIVED_PRUNABLE_SOURCE_TYPES,
                                     protected, protected, 0)
     # 引用核验与正文扫描各一片，时间、字节、条目独立；前台窗口仍贯穿两片。
-    budget = RetentionScanBudget.default()
+    budget = _slice_budget(ticket)
     if not _can_work(budget, idle):
         return {"state": "yielded"}
     lock = records._derived_lock_path(store)
@@ -479,13 +495,12 @@ def retire_owner_short_bodies(root: Path, store, *, now: datetime):
         return _refused("LOCAL_STORE_NOT_ACTIVATED")
     if ticket.done:
         return {"state": "complete", "checked": 0}
-    budget = RetentionScanBudget.default()
     idle = idle_foreground_window()
     if idle is None:
         return {"state": "foreground"}
     try:
         with sqlite_owner_lane(root):
-            return _advance(store, ticket, now, idle, budget)
+            return _advance(store, ticket, now, lambda: monotonic() < ticket.deadline_s and idle())
     except (BlockingIOError, TimeoutError):
         return {"state": "yielded"}
     except state.OwnerStateError as exc:
@@ -527,9 +542,20 @@ _PIN_BATCHES = local()
 
 
 def _pin_file_identity(info, *, owner_root):
-    # 缺少出生戳时，根目录变化宁可换批。库的 ctime 会随正常写入前进，不作为换批条件。
-    born = getattr(info, "st_birthtime_ns", None)
-    return info.st_dev, info.st_ino, born, info.st_ctime_ns if owner_root and not born else None
+    # 根目录的 ctime 会随账本替换变化。无出生戳时单靠 dev/ino 无法排除重建后复用。
+    born = getattr(info, "st_birthtime_ns", None) or getattr(info, "st_birthtime", None)
+    if owner_root and not (born and 0 < born < float("inf")):
+        born = object()
+    return info.st_dev, info.st_ino, born
+
+
+def _rotate_batch(ticket):
+    # 只撤销同一线程、同一户的原令牌，不能覆盖另一调用已换好的批。
+    batches = getattr(_PIN_BATCHES, "by_root", {})
+    current = batches.get(ticket.root)
+    previous, ticket.pin_batch = ticket.pin_batch, object()
+    if current and current[1] is previous:
+        batches[ticket.root] = current[0], ticket.pin_batch
 
 
 def _pin_batch(root):
@@ -654,6 +680,7 @@ def activate_stores(root, *, ready, proof_for, deadline_s, work):
             return result(bound["reason"])
         # 只把本次引用批身份传给同户短件票；退役入口仍会重新核验来源、降级、代际与投影。
         store._short_body_ticket.pin_batch = work.batch
+        store._short_body_ticket.deadline_s = deadline_s
         outcome = retire_owner_short_bodies(root, store, now=datetime.now(timezone.utc))
         if outcome["state"] == "complete":
             return result("more" if work.more else "imported")
