@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from ..agent.user_space.owner_resolver import _owner_id, owner_identity_from_owner_id
 
 if TYPE_CHECKING:
+    from ..agent.gateway_parts.paths import GatewayPaths
     from ..agent.user_space.storage_export import ExportFence
 
 _STEPS = ("fast_stop", "discover", "export", "restore", "handoff")
@@ -83,15 +84,18 @@ def _failure_code(error):
     return type(error).__name__
 
 
-def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None, gateway="unchanged", pending=None):
+def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None, gateway="unchanged",
+          pending=None, note=""):
     text = _MESSAGES.get(reason, "已完成。")
     payload = {"step": step, "reason": reason, "message": text}
     if code is not None:
-        status = {"stopped": "网关已停服。", "unconfirmed": "未能确认网关是否已停服。",
+        status = {"running": "网关正在运行。", "stopped": "网关已停服。", "unconfirmed": "网关状态未确认。",
                   "unchanged": "本次未操作网关，原状态未核实。"}[gateway]
         batch = {True: "有已冻结的导回批次。", False: "没有已冻结的导回批次。",
                  None: "未能确认是否有已冻结的导回批次。"}[pending]
-        text += f"{_CAUSES.get(code, '')}（{code}）{status}{batch}可选择重试同一命令，或保留当前版本。"
+        text += f"{_CAUSES.get(code, '')}（{code}）{status}{batch}{note}可选择重试同一命令，或保留当前版本。"
+        if getattr(args, "package", None):
+            text += "本次未安装更新。"
         payload.update(message=text, code=code, gateway=gateway, pending=pending)
     if receipt is not None:
         payload.update(receipt)
@@ -103,7 +107,7 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
           else f"{step} {reason}：{text}", flush=True)
 
 
-def _stop(args, prefix):
+def _service(args, prefix, *action, timeout=30):
     import subprocess
     import sys
 
@@ -114,16 +118,238 @@ def _stop(args, prefix):
         command = [str(prefix / "bin/my-agent")]
     elif config := getattr(args, "config", None):
         command += ["--config", str(config)]
-    stopped = process_spawn.spawn_run(command + ["gateway", "stop", "--timeout", "10"],
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                      stderr=subprocess.DEVNULL, timeout=30)
-    return stopped.returncode == 0
+    result = process_spawn.spawn_run([*command, *action], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL, timeout=timeout)
+    return result.returncode == 0
+
+
+def _stop(args, prefix):
+    return _service(args, prefix, "gateway", "stop", "--timeout", "10")
+
+
+def _service_paths(scope):
+    """复用安装器的 owner 和服务路径解析；根由本次已核的配置选定，不用操作者的默认目录。"""
+    from ..agent.gateway_parts.paths import gateway_paths_from_root
+    from ..agent.user_space.home_layout import home_paths
+    from ..agent.user_space.owner_resolver import (
+        home_paths_with_owner,
+        owner_identity_from_config,
+        resolve_owner_home,
+    )
+    from ..agent.user_space.runtime_paths import runtime_paths_for_agent
+
+    if scope.service is None or any(os.environ.get(k, "").strip() for k in (
+            "MY_AGENT_RUNTIME_CONFIG", "MY_AGENT_RUNTIME_CONFIG_LAYERS")):
+        raise ValueError
+    config = SimpleNamespace(**dict(scope.service))
+    base = home_paths(scope.roots[-1])
+    owner = resolve_owner_home(base.root, owner_identity_from_config(config))
+    scoped = home_paths_with_owner(base, owner)
+    paths = runtime_paths_for_agent(config, owner.home_dir, scoped)
+    root = paths["gateway_workspace"]
+    if not root.is_absolute() or ".." in root.parts:
+        raise ValueError
+    return gateway_paths_from_root(root)
+
+
+def _service_anchor(paths):
+    try:
+        info = paths.root.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+        raise ValueError
+    return info.st_dev, info.st_ino
+
+
+def _live(path):
+    from ..agent.gateway_parts.daemon_control import get_running_pid_report
+
+    report = get_running_pid_report(path, cleanup_stale=False)
+    if report.load_error is not None:
+        raise RuntimeError
+    return report.pid is not None
+
+
+def _service_record(path):
+    from ..agent.common.nofollow_fs import read_bytes_snapshot_beneath
+
+    snap = read_bytes_snapshot_beneath(path.parent, (path.name,), max_bytes=4 << 20, require_dir_fd=True)
+    if snap is None:
+        return None
+    _config_stamp(snap.stat)
+    record = json.loads(snap.content)
+    if not isinstance(record, dict):
+        raise ValueError
+    return record
+
+
+def _channel(paths):
+    # 同安装器 restore_channel：旧记录只接受明确注册的飞书，不把不明通道扩大成 all。
+    state = _service_record(paths.root / "adapter_state.json") or {}
+    rows = state.get("channels")
+    if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+            or rows[0].get("name") != "feishu"):
+        raise ValueError
+    requested = state.get("requested_channel")
+    if requested not in (None, "feishu", "all"):
+        raise ValueError
+    return requested or "feishu"
+
+
+def _registered_unit(paths):
+    from .supervisor import _supervisor_unit_path
+
+    record = _service_record(paths.supervisor_service)
+    if record is None:
+        return None
+    unit = record.get("unit_name")
+    if not isinstance(unit, str):
+        raise ValueError
+    return _supervisor_unit_path(unit).name
+
+
+def _unit_active(unit):
+    from .supervisor import _user_systemctl_output
+
+    state = _user_systemctl_output(["is-active", unit])
+    if state in ("active", "activating", "reloading"):
+        return True
+    if state not in ("inactive", "failed"):
+        raise RuntimeError
+    return False
+
+
+def _unit_action(unit, action):
+    from .supervisor import _run_user_systemctl
+
+    attempted, errors = _run_user_systemctl([[action, unit]])
+    return attempted and not errors
+
+
+@dataclass(frozen=True)
+class _Services:
+    paths: GatewayPaths
+    anchor: tuple[int, int] | None
+    gateway: bool
+    channel: str | None = None
+    supervisor: bool = False
+    unit: str | None = None
+    active: bool = False
+
+    def stop(self, args, prefix, confirm):
+        if self.active:
+            if not _unit_action(self.unit, "stop"):
+                raise RuntimeError
+            confirm()
+        if self.supervisor:
+            if not _service(args, prefix, "gateway", "supervisor-stop"):
+                raise RuntimeError
+            confirm()
+        if self.channel:
+            if not _service(args, prefix, "adapter", "stop"):
+                raise RuntimeError
+            confirm()
+        if _stop(args, prefix) is not True:
+            raise RuntimeError
+
+    def restore(self, args, prefix, gateway, verify, before_start):
+        """仅补回原来活着、现在缺席的组件；部分停服/单次启动失败都不应妨碍其余项。"""
+        operations = []
+        if self.gateway:
+            operations.append(("网关", self.paths.pid, ("gateway", "start", "--ready-timeout", "60")))
+        if self.channel:
+            action = ("adapter", "start", "--daemon", "--channel", self.channel)
+            operations.append(("适配器", self.paths.adapter_pid, action))
+        if self.active:
+            operations.append(("监护服务", None, ()))
+        elif self.supervisor:
+            operations.append(("监护", self.paths.supervisor_pid, ("gateway", "supervisor-start")))
+        started, failed = [], []
+        for index, (name, pid, action) in enumerate(operations):
+            try:
+                verify()
+                running = _unit_active(self.unit) if pid is None else _live(pid)
+                if running:
+                    if pid == self.paths.pid:
+                        gateway = "running"
+                    continue
+                # PID 和 unit 探测可能很慢，最后再确认启动许可；一次不确定就终止本轮。
+                before_start()
+            except Exception:
+                failed.extend(item[0] for item in operations[index:])
+                break
+            try:
+                ok = _unit_action(self.unit, "start") if pid is None else _service(args, prefix, *action, timeout=90)
+                if pid == self.paths.pid:
+                    gateway = "running" if _live(pid) else "stopped"
+                    ok = ok and gateway == "running"
+                (started if ok else failed).append(name)
+            except Exception:
+                if pid == self.paths.pid:
+                    gateway = "unconfirmed"
+                failed.append(name)
+        if failed:
+            note = "未导回。"
+            if started:
+                note += "已启动：" + "、".join(started) + "。"
+            note += "未恢复或启动未确认：" + "、".join(failed) + "。"
+        else:
+            note = "未导回，当前版本已恢复服务：" + "、".join(started) + "。" if started else ""
+        return gateway, note
+
+
+def _record_services(prefix, scope):
+    paths = _service_paths(scope)
+    anchor = _service_anchor(paths)
+    gateway = _live(paths.pid)
+    if prefix is None:
+        return _Services(paths, anchor, gateway)
+    channel = _channel(paths) if _live(paths.adapter_pid) else None
+    unit = _registered_unit(paths)
+    supervisor = _live(paths.supervisor_pid)
+    return _Services(paths, anchor, gateway, channel, supervisor, unit, bool(unit and _unit_active(unit)))
+
+
+def _pending(roots, confirm_scope):
+    from ..agent.user_space import storage_control as control
+
+    try:
+        confirm_scope()
+        states = [control.pending(home) for home in roots]
+        confirm_scope()
+    except Exception:
+        return None
+    if any(state is True for state in states):
+        return True
+    return False if all(state is False for state in states) else None
+
+
+def _confirm_exporter(layout, exporter):
+    """首次补启前复核同版唯一进程；瞬时盘点不等于安装级互斥。"""
+    import time
+
+    from ..agent.common import runtime_process_discovery as inventory
+    from ..agent.user_space import storage_export as export
+
+    def observe():
+        result = inventory.discover_runtime_processes(layout, inventory_factory=inventory.HostInventory)
+        if (result.status != "ready" or result.old or result.unattributed or result.retry_at is not None
+                or len(result.targets) != 1 or result.targets[0].runtime_path != Path(layout.target.name)):
+            raise RuntimeError
+        return export.ExportObservation(result, True, time.monotonic_ns())
+
+    # 原发现步骤若在取得快照前中断，必须先重新取得身份，再用原围栏比对另一份新观测。
+    if exporter is None:
+        exporter = observe().result.targets[0]
+    export.ExportFence(exporter, observe).check()
 
 
 @dataclass(frozen=True)
 class OperatorScope:
     roots: tuple[Path, ...]
     evidence: tuple
+    service: tuple[tuple[str, str], ...] | None = ()
 
 
 def _config_stamp(info):
@@ -172,7 +398,7 @@ def _operator_home(base, parts, *, optional):
             if info is None:
                 if not optional:
                     raise ValueError("storage_inventory_unknown")
-                return "", (tuple(parents), None)
+                return "", (tuple(parents), None), ()
             if part != parts[-1] and (not stat.S_ISDIR(info.st_mode)
                                       or info.st_uid != os.geteuid() or info.st_mode & 0o022):
                 raise ValueError("storage_inventory_unknown")
@@ -185,7 +411,10 @@ def _operator_home(base, parts, *, optional):
         value = raw.get("my_agent_home", "")
         if diagnostics or not isinstance(value, str):
             raise ValueError("storage_inventory_unknown")
-        return value, (tuple(parents), stamp)
+        # 与根同一次读取得到安装器选服务所用的字段，不按路径重开配置，也不保留整份配置。
+        keys = ("gateway_workspace", "my_agent_owner_provider", "my_agent_owner_kind", "my_agent_owner_id")
+        service = tuple((key, raw[key]) for key in keys if key in raw)
+        return value, (tuple(parents), stamp), service if all(isinstance(v, str) for _, v in service) else None
 
 
 def package_scope(prefix: Path | None, config_path=None):
@@ -196,7 +425,7 @@ def package_scope(prefix: Path | None, config_path=None):
 
     if prefix is not None:
         default = prefix / "data"
-        value, evidence = _operator_home(prefix, ("data", "config", "agent_config.yaml"), optional=True)
+        value, evidence, service = _operator_home(prefix, ("data", "config", "agent_config.yaml"), optional=True)
         env = {"MY_AGENT_HOME": str(default)}
     else:
         # 独立运行的启动器可能另合并运行层；不能把未经本次授权的覆盖当作已核实的停服目标。
@@ -204,19 +433,19 @@ def package_scope(prefix: Path | None, config_path=None):
                                   for key in ("MY_AGENT_RUNTIME_CONFIG", "MY_AGENT_RUNTIME_CONFIG_LAYERS")):
             raise ValueError("storage_inventory_unknown")
         path = Path(config_path).expanduser().absolute()
-        value, evidence = _operator_home(path.parent, (path.name,), optional=False)
+        value, evidence, service = _operator_home(path.parent, (path.name,), optional=False)
         default, env = None, None
     selected = configured_home_root(SimpleNamespace(my_agent_home=value), env=env)
     root = Path(selected or "~/.my-agent").expanduser()
     if not root.is_absolute() or ".." in root.parts or resolve_my_agent_home(selected, env=env) != root:
         raise ValueError("storage_inventory_unknown")
     if root == default:
-        return OperatorScope((root,), evidence)
+        return OperatorScope((root,), evidence, service)
     with _projection_directory(root / "runtime.db", read_only=True, require_private_directory=False) as (fd, verify):
         info = os.fstat(fd)
         verify()
     roots = (root,) if default is None else (default, root)
-    return OperatorScope(roots, (*evidence, (info.st_dev, info.st_ino)))
+    return OperatorScope(roots, (*evidence, (info.st_dev, info.st_ino)), service)
 
 
 def rollback(args, *, prefix=None, expected=None):
@@ -257,23 +486,42 @@ def rollback(args, *, prefix=None, expected=None):
         confirm_scope()
 
         reason = "fast_stop_failed"
+        services = _record_services(prefix, scope)
+
+        def confirm_services():
+            confirm_scope()
+            if activation.current_layout(prefix) != layout or layout.stamp() != stamp:
+                raise RuntimeError
+            if _service_anchor(services.paths) != services.anchor:
+                raise RuntimeError
+            if prefix is not None and _registered_unit(services.paths) != services.unit:
+                raise RuntimeError
+
+        # 缺单边 WAL 时仍先走原停服修复；停前读不清进度绝不视为可重启。
+        exporter = None
+        can_restore = _pending(roots, confirm_scope) is False
+        confirm_services()
         gateway = "unconfirmed"
-        if _stop(args, prefix) is not True:
-            raise RuntimeError
+        services.stop(args, prefix, confirm_services)
         gateway = "stopped"
         _emit(args, step)
         step, reason = "discover", "discover_failed"
 
         def publish():
+            nonlocal can_restore
             if activation.current_layout(prefix) != layout or layout.stamp() != stamp:
+                can_restore = False
                 raise RuntimeError
             scan = activation.discover(layout)
+            if scan.status != "ready" or len(scan.targets) != 1:
+                can_restore = False
             return export.ExportObservation(scan, True, time.monotonic_ns())
 
         observation = publish()
         if len(observation.result.targets) != 1 or observation.result.status != "ready":
             raise RuntimeError
-        fence = export.ExportFence(observation.result.targets[0], publish)
+        exporter = observation.result.targets[0]
+        fence = export.ExportFence(exporter, publish)
         fence.check()
         _emit(args, step)
         step, reason = "export", "export_failed"
@@ -286,6 +534,8 @@ def rollback(args, *, prefix=None, expected=None):
             confirm_scope()
             fence.check()
             frozen = batch.freeze(roots, fence=fence)
+        # 从此只允许原交接流程。即使 handoff 已清 pending 后才抛错，也不重启。
+        can_restore = False
         if isinstance(frozen, batch.NoExport):
             confirm_scope()
             fence.check()
@@ -313,16 +563,25 @@ def rollback(args, *, prefix=None, expected=None):
         _emit(args, step)
         return 0
     except Exception as exc:
-        pending = None
+        code = _failure_code(exc)
+        pending, note = None, ""
         if gateway != "unchanged":
-            # 停服成功不证明停前在运行。既无原服务意愿也无安全的恢复凭据，不擅自启动。
-            try:
-                confirm_scope()
-                pending = any(control.pending(home) for home in roots)
-                confirm_scope()
-            except Exception:
-                pending = None  # 读不到进度与没有批次不是一回事。
-        _emit(args, step, reason, code=_failure_code(exc), gateway=gateway, pending=pending)
+            pending = _pending(roots, confirm_scope)
+            if can_restore and pending is False and not code.startswith("OWNER_STATE_EXPORT_FENCE_"):
+                first = True
+
+                def before_start():
+                    nonlocal first, pending
+                    if first:
+                        _confirm_exporter(layout, exporter)
+                        first = False
+                    pending = _pending(roots, confirm_scope)
+                    if pending is not False:
+                        raise RuntimeError
+                    confirm_services()
+
+                gateway, note = services.restore(args, prefix, gateway, confirm_services, before_start)
+        _emit(args, step, reason, code=code, gateway=gateway, pending=pending, note=note)
         return 1
 
 
