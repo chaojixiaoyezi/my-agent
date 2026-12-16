@@ -675,6 +675,7 @@ def _record_pin_pacing(retention, payload, previous, config):
         'retries': retries, 'parked': retries >= limit,
         'pin_only': not other_pending,
         'candidate_pending': candidate_status in ('partial', 'cleanup'),
+        'next_action': '保留引用和正文；按续点自动复核变更来源，若持续停滞请核对来源可读性和写入状态。',
     }
 
 
@@ -1041,7 +1042,9 @@ def _prune_derived_store(db_path: Path, *, now: datetime, protected_refs=None) -
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception as exc:
-        return {"executed": False, "reason": "error", "error_type": type(exc).__name__, "side_effects_unknown": True}
+        return {"executed": False, "reason": "error", "error_type": type(exc).__name__, "side_effects_unknown": True,
+                "reason_code": "LOCAL_STORE_PROJECTION_UNAVAILABLE",
+                "next_action": "保留现有记录，核对本库及投影可读性后从上次已提交的续点继续维护。"}
 
 
 # LLM: 三个固定库名与workspace一层只发现一次；事件维护显式包含JSONL-only的local.db候选，坏来源只报告一次。

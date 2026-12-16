@@ -153,7 +153,7 @@ def _proof(store, conn, plan):
     if conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone():
         if not records._projection_ready(conn, plan):
             raise BlockingIOError("LOCAL_STORE_PROJECTION_PENDING")
-        return None
+        return records._projection_exclusions(store, conn, plan)
     paths = Counter(os.path.abspath(store._resolve_content_path(r[0])).casefold()
                     for r in conn.execute("SELECT content_path FROM records"))
     return paths, *records._derived_protected_groups(conn, plan)
