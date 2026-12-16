@@ -95,6 +95,26 @@ def _raised(root):
         return storage_headers(db)[1]
 
 
+def _core_ready(details):
+    if not isinstance(details, dict):
+        return False
+    checked = [details.get(d.name) for e in control.ENABLED if not e.prepare for d in e.domains]
+    confirmed = ("ready", "RETIRE_SOURCE_KEPT")
+    return any(c in confirmed for c in checked) and all(c == "idle" or c in confirmed for c in checked)
+
+
+def _deferred_main_ready(db):
+    # 仅在主户本次原本会跳过时复用核心域结论；到期或主动通知仍须走完整访问。
+    if not db.execute("""SELECT 1 FROM owner_rechecks c WHERE c.owner=? AND c.due>?
+                         AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.owner=c.owner)""",
+                      (_MAIN, time.time())).fetchone():
+        return False
+    try:
+        return _core_ready(control.read(db, "domains:" + _MAIN, {}))
+    except ValueError:
+        return False
+
+
 def _canonical(owner):
     identity = owner_identity_from_owner_id(owner)
     if _owner_id(identity) != owner or (owner != _MAIN and identity.provider != "feishu"):
@@ -386,11 +406,16 @@ class Activation:
 
         owners = self.home / "owners"
         main = owners / _MAIN
-        first = not progress.get("main_checked")
+        # 换过注册表时没有本轮游标，不能沿用上个布局的域结果。
+        first = not (progress.get("main_checked") or "main_checked" in progress and _deferred_main_ready(db))
         if not first:
             try:
                 first = not _raised(main)
             except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                if os.path.lexists(main) and _deferred_main_ready(db):
+                    # 读头失败不是未升代：保留队列与发现位置，下一拍再核实，不睡到正文到期。
+                    progress.update(main_checked=False, done=False, retry_next=bool(queued), reason="updating")
+                    return
                 first = True
         retry = bool(queued) and (progress.get("done") or progress.get("retry_next"))
         if first:
@@ -405,8 +430,10 @@ class Activation:
                     db.execute("UPDATE owner_rechecks SET due=?,delay=? WHERE owner=?",
                                (time.time() + delay, delay, _MAIN))
                 return
-        elif not retry:
-            queued = []
+        else:
+            progress["main_checked"] = True
+            if not retry:
+                queued = []
 
         def visit(root, *, ready):
             owner = root.relative_to(owners).as_posix()
@@ -480,9 +507,7 @@ class Activation:
         # 留源不是成功。K1 已完成导入并明确不退源时，只放行独立域；主户仍须当场复核升代。
         main_ready = first and results and results[0] and results[0][1] == "ready"
         if first and results and results[0] and not main_ready:
-            checked = [results[0][4].get(d.name) for e in control.ENABLED if not e.prepare for d in e.domains]
-            confirmed = {"ready", "RETIRE_SOURCE_KEPT"}
-            main_ready = bool(confirmed.intersection(checked)) and all(c == "idle" or c in confirmed for c in checked)
+            main_ready = _core_ready(results[0][4])
         if first and (not main_ready or not _raised(main)):
             # 不越过本地主用户；延期复查只由主户到期、主动通知或下轮发现唤醒。
             progress.update(main_checked=False, done=True)
