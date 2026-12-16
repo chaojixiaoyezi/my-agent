@@ -677,6 +677,23 @@ class _WorkspacePlan:
     recheck_at: int = 0
     inventory_delay: int = 1
     fresh_pins: bool = False
+    # 仅负面提示：(原定复查访次, 本次最早的库)。路径为空只表示盘点失败；无提示不作推断。
+    timed_recheck: tuple[int, Path | None] | None = None
+
+    def resume_timed_recheck(self):
+        # 整户已经实等到期，仍由 check 再核。只消去同一库的叠加等待，不快进访次。
+        if self.timed_recheck is None or self.recheck_at <= self.visit + 1:
+            return
+        due, path = self.timed_recheck
+        if self.recheck_at != due:
+            return
+        if path is not None:
+            held = self.held.get(path)
+            if held is None or held[1] != due:
+                return
+            self.held[path] = held[0], self.visit + 1, held[2]
+        self.recheck_at = self.visit + 1
+        self.timed_recheck = None
 
     def postpone(self, path, readable):
         delay = min(64, self.held.get(path, (1, 0, False))[0] * 2)
@@ -722,7 +739,9 @@ class WorkspacePass:
             return "LOCAL_STORE_PROJECTION_PENDING"
         if self.plan.held:
             # 已经没有可前进的库时，空片不再反复枚举目录、打开健康库或索取引用片。
-            self.plan.recheck_at = min(due for _, due, _ in self.plan.held.values())
+            target = min(self.plan.held, key=lambda path: self.plan.held[path][1])
+            self.plan.recheck_at = self.plan.held[target][1]
+            self.plan.timed_recheck = self.plan.recheck_at, target
             return _HELD
         return "imported"
 
@@ -733,6 +752,7 @@ class WorkspacePass:
         self.plan.visit += 1
         if self.plan.visit < self.plan.recheck_at:
             return _HELD
+        self.plan.timed_recheck = None
         paths = _workspaces(root)
         if not paths:
             return "idle"
@@ -828,6 +848,7 @@ def eligible(root, *, work=None):
             # 未定位到库时不借用半份清单；退避后从完整盘点重新开始。
             work.plan.inventory_delay = min(64, work.plan.inventory_delay * 2)
             work.plan.recheck_at = work.plan.visit + work.plan.inventory_delay
+            work.plan.timed_recheck = work.plan.recheck_at, None
     return work.reason == "ready"
 
 

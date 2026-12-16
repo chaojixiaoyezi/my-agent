@@ -222,7 +222,7 @@ def _enqueue_due(db, progress, now):
 def _record(db, owner, code, details, proofs):
     # record 用 REPLACE；旧结果及其外键行在同一事务内被替换。
     failed = control.bucket(code) == "failed"
-    waiting = failed or code in control.RETRY and code not in _PROGRESS
+    waiting = failed or ((code in control.RETRY or code in control.RECHECK) and code not in _PROGRESS)
     due = None
     if waiting:
         row = db.execute("""SELECT c.delay FROM owner_rechecks c JOIN results r ON r.owner=c.owner
@@ -400,8 +400,10 @@ class Activation:
                 progress.update(main_checked=False, done=True, reason="main_required")
                 if queued:
                     db.execute("DELETE FROM queue WHERE rowid=?", (queued[0][0],))
-                    db.execute("UPDATE owner_rechecks SET due=? WHERE owner=?",
-                               (time.time() + _STORAGE_ACTIVATION_RETRY_SECONDS, _MAIN))
+                    # due-delay 是排期时刻，不能把此前的短重试次数当成本次秒数。
+                    delay = _STORAGE_ACTIVATION_RETRY_SECONDS
+                    db.execute("UPDATE owner_rechecks SET due=?,delay=? WHERE owner=?",
+                               (time.time() + delay, delay, _MAIN))
                 return
         elif not retry:
             queued = []
@@ -424,6 +426,14 @@ class Activation:
                 return owner, None, proofs, row[0] if row else None, {}
             if root != main and not _raised(main):
                 raise state.OwnerStateError("main_required")
+            plan = self._plans.get(root)
+            if row and plan is not None and plan.timed_recheck is not None:
+                # 通知可先入队，不能借此缩短逐库等待。只有到期入队才同时满足这两个条件。
+                timed = db.execute("""SELECT r.reason FROM owner_rechecks c JOIN results r ON r.owner=c.owner
+                                      WHERE c.owner=? AND c.due IS NULL AND c.delay>?""",
+                                   (owner, _IMMEDIATE_RETRY_COUNT)).fetchone()
+                if timed and timed[0] in control.RECHECK:
+                    plan.resume_timed_recheck()
             details = {}
             code = _activate(root, proofs, deadline, layout, details, self._plans)
             short = details.get(state.LOCAL_STORE_SHORT_BODY.name)
@@ -451,7 +461,6 @@ class Activation:
         progress["reason"] = "ready"
         if not retry:
             progress.update(main_checked=following.main_checked, after=following.after, done=following.done)
-        main_waiting = False
         for item in results:
             if not item:
                 continue
@@ -459,8 +468,6 @@ class Activation:
             if rowid is not None:
                 db.execute("DELETE FROM queue WHERE owner=? AND rowid=?", (owner, rowid))
             waiting = code is not None and _record(db, owner, code, details, proofs)
-            if owner == _MAIN and waiting and code in control.RETRY:
-                main_waiting = True
             if code is None or not waiting and (code in control.RETRY or code in control.RECHECK):
                 db.execute("""INSERT INTO queue VALUES(?,?) ON CONFLICT(owner)
                               DO UPDATE SET proofs=excluded.proofs""", (owner, json.dumps(proofs)))
@@ -476,7 +483,7 @@ class Activation:
             checked = [results[0][4].get(d.name) for e in control.ENABLED if not e.prepare for d in e.domains]
             confirmed = {"ready", "RETIRE_SOURCE_KEPT"}
             main_ready = bool(confirmed.intersection(checked)) and all(c == "idle" or c in confirmed for c in checked)
-        if main_waiting or first and (not main_ready or not _raised(main)):
+        if first and (not main_ready or not _raised(main)):
             # 不越过本地主用户；延期复查只由主户到期、主动通知或下轮发现唤醒。
             progress.update(main_checked=False, done=True)
             if not results or progress["reason"] == "ready":
