@@ -22,6 +22,7 @@ from . import storage_control as control
 from .owner_resolver import _owner_id, owner_identity_from_owner_id
 
 _MAIN = "local/main"
+_OLD_DROPS = {"LOCAL_STORE_ACTIVATION_UNAVAILABLE", "RETIRE_MERGED_IMAGE_UNVERIFIED"}
 # 业务行前进不改变旧件身份：续办时仍要逐字核对原绑定，只重新取得本次修订。
 _OLD_PROOF = {"RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED",
               "RETIRE_MERGED_IMAGE_CHANGED"}
@@ -112,6 +113,10 @@ def _entry(root, entry, stored, deadline, options):
         code = imported.state
         if code == "imported":
             code = "ready" if retired is None or retired.state == "retired" else retired.state
+            # 仅核实到原名仍在、尚未改名的 K1 断链。旧写者、暂名、来源或户身份有疑均照旧拒绝。
+            if (code == "RETIRE_MERGED_IMAGE_UNVERIFIED" and imported.retained and not retired.removed
+                    and domain.name in fresh and domain in control.CoreStateMigration.domains):
+                code = "RETIRE_SOURCE_KEPT"
         if code not in control.REASONS:
             code = "activation_failed"
         if code in _OLD_PROOF and domain.name in fresh:
@@ -122,17 +127,17 @@ def _entry(root, entry, stored, deadline, options):
     return codes
 
 
-def _activate(root, proofs, deadline, layout, details, batches):
+def _activate(root, proofs, deadline, layout, details, plans):
     try:
         checked = []
         for entry in control.ENABLED:
             work = entry.prepare(layout) if entry.prepare else None
             if work:
-                # 批身份仅供引用服务重验，不能带回原引用集或删除权。最多保留一页活跃续点。
-                work.batch = batches.setdefault(root, work.batch)
-                batches.move_to_end(root)
-                if len(batches) > state._OWNER_STATE_MAX_ENTRIES:
-                    batches.popitem(last=False)
+                # 续点只记负面调度提示，不缓存引用、资格、证明或写句柄。
+                work.plan = plans.setdefault(root, work.plan)
+                plans.move_to_end(root)
+                if len(plans) > state._OWNER_STATE_MAX_ENTRIES:
+                    plans.popitem(last=False)
             options = {"work": work} if work else {}
             eligible = entry.eligible(root, **options)
             if eligible is True:
@@ -155,12 +160,20 @@ def _activate(root, proofs, deadline, layout, details, batches):
                 owner.check()
                 if not _raised(root):
                     return "activation_failed"
+                confirmed = {}
                 for entry, options in checked:
-                    details.update(_entry(root, entry, proofs, deadline, options))
+                    confirmed.update(_entry(root, entry, proofs, deadline, options))
                 owner.check()
+                details.update(confirmed)
         codes = details.values()
-        return next((c for c in codes if control.bucket(c) == "failed"),
-                    next((c for c in codes if c in control.RETRY), "ready" if "ready" in codes else "idle"))
+        for code in codes:
+            if control.bucket(code) == "failed":
+                return code
+        for priority in (control.RETRY, control.RECHECK, {"RETIRE_SOURCE_KEPT"}):
+            for code in codes:
+                if code in priority:
+                    return code
+        return "ready" if "ready" in codes else "idle"
     except state.OwnerStateError as exc:
         return exc.code if exc.code in control.REASONS else "activation_failed"
     except BlockingIOError:
@@ -179,7 +192,9 @@ class Activation:
         self._wake = object()
         self._settled = None
         self._not_before = 0.0
-        self._batches = OrderedDict()
+        self._plans = OrderedDict()
+        self._old_after = 0
+        self._old_end = None
 
     @property
     def idle(self):
@@ -194,6 +209,36 @@ class Activation:
                           (SELECT proofs FROM queue WHERE owner=?),'{}'))""", (_canonical(owner), owner))
         self._wake = object()
 
+    def _old_drops(self, db, progress):
+        # 旧版已丢队的结果只触发重新发现，不能从旧行取路径、身份或凭据。每个控制器至多一轮。
+        if self._old_end == 0:
+            return
+        if self._old_end is None:
+            self._old_end = 0
+            if not progress.get("done") and not progress.get("main_checked"):
+                return
+            previous = db.execute("SELECT reason FROM results WHERE owner=? AND outcome='failed' LIMIT 1",
+                                  (_MAIN,)).fetchone()
+            if previous and previous[0] in _OLD_DROPS:
+                progress.update(main_checked=False, after=None, done=False)
+                return
+            if not progress.get("main_checked") or not db.execute(
+                    "SELECT 1 FROM totals WHERE kind='feishu' AND outcome='failed' AND n>0 LIMIT 1").fetchone():
+                return
+            # 固定初始上界，正常重排和新写都不会把尾部推远；只走 rowid 范围，不在条件里过滤原因。
+            last = db.execute("SELECT rowid FROM results ORDER BY rowid DESC LIMIT 1").fetchone()
+            self._old_end = last[0] if last else 0
+        rows = db.execute("""SELECT rowid,kind,outcome,reason FROM results
+                             WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT 16""",
+                          (self._old_after, self._old_end)).fetchall()
+        if any(k == "feishu" and outcome == "failed" and code in _OLD_DROPS for _, k, outcome, code in rows):
+            progress.update(after=None, done=False)
+            self._old_end = 0
+        elif len(rows) < 16 or rows[-1][0] >= self._old_end:
+            self._old_end = 0
+        else:
+            self._old_after = rows[-1][0]
+
     def tick(self):
         if not control.ENABLED or self.idle or time.monotonic() < self._not_before:
             return
@@ -206,10 +251,12 @@ class Activation:
             progress = control.read(db, "progress", {})
             if progress.get("domains") != signature:
                 progress = {"domains": signature}
+            self._old_drops(db, progress)
             queued = db.execute("SELECT rowid,owner,proofs FROM queue ORDER BY rowid LIMIT 16").fetchall()
             if progress.get("done") and (not queued or (not progress.get("main_checked")
                     and not db.execute("SELECT 1 FROM queue WHERE owner=?", (_MAIN,)).fetchone())):
-                self._settled = token
+                if not self._old_end:
+                    self._settled = token
                 return
             try:
                 layout = current_layout()
@@ -224,7 +271,7 @@ class Activation:
                 self._advance(db, progress, queued, layout)
             with db:
                 control.write(db, "progress", progress)
-            if progress.get("done") and not db.execute("SELECT 1 FROM queue LIMIT 1").fetchone():
+            if progress.get("done") and not self._old_end and not db.execute("SELECT 1 FROM queue LIMIT 1").fetchone():
                 self._settled = token
 
     def _advance(self, db, progress, queued, layout):
@@ -265,9 +312,10 @@ class Activation:
             if root != main and not _raised(main):
                 raise state.OwnerStateError("main_required")
             details = {}
-            code = _activate(root, proofs, deadline, layout, details, self._batches)
-            if details.get(state.LOCAL_STORE_SHORT_BODY.name) not in {"more", "yielded", "foreground"}:
-                self._batches.pop(root, None)
+            code = _activate(root, proofs, deadline, layout, details, self._plans)
+            short = details.get(state.LOCAL_STORE_SHORT_BODY.name)
+            if short not in control.RETRY and short not in control.RECHECK:
+                self._plans.pop(root, None)
             for domain in control.domains():
                 details.setdefault(domain.name, code)
             return owner, code, proofs, row[0] if row else None, details
@@ -296,7 +344,7 @@ class Activation:
             owner, code, proofs, rowid, details = item
             if rowid is not None:
                 db.execute("DELETE FROM queue WHERE owner=? AND rowid=?", (owner, rowid))
-            if code is None or any(c in control.RETRY for c in (code, *details.values())):
+            if code is None or any(c in control.RETRY or c in control.RECHECK for c in (code, *details.values())):
                 db.execute("""INSERT INTO queue VALUES(?,?) ON CONFLICT(owner)
                               DO UPDATE SET proofs=excluded.proofs""", (owner, json.dumps(proofs)))
             if code is None:
@@ -306,11 +354,12 @@ class Activation:
                 progress["reason"] = code
             control.record(db, owner, code, details)
             progress["visited"] = progress.get("visited", 0) + 1
-        # 主户已核升代，短件仍在逐片处理不应阻塞其他户；K1 的失败和未核实升代仍会阻断。
+        # 留源不是成功。K1 已完成导入并明确不退源时，只放行独立域；主户仍须当场复核升代。
         main_ready = first and results and results[0] and results[0][1] == "ready"
         if first and results and results[0] and not main_ready:
             checked = [results[0][4].get(d.name) for e in control.ENABLED if not e.prepare for d in e.domains]
-            main_ready = "ready" in checked and all(code in {"ready", "idle"} for code in checked)
+            confirmed = {"ready", "RETIRE_SOURCE_KEPT"}
+            main_ready = bool(confirmed.intersection(checked)) and all(c == "idle" or c in confirmed for c in checked)
         if first and (not main_ready or not _raised(main)):
             # 不越过本地主用户。非瞬时失败只由新的脏事件唤醒。
             progress.update(main_checked=False, done=True)
