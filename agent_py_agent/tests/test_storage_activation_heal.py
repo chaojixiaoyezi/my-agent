@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,7 +42,44 @@ def _broken(store, enabled):
         db.commit()
 
 
-def test_one_unreadable_cursor_is_held_rechecked_and_resumes(home, caplog):
+def _advance_to_recheck(home, runner, monkeypatch):
+    with control.snapshot(home) as db:
+        row = db.execute("SELECT due,delay FROM owner_rechecks WHERE owner=?", (MAIN,)).fetchone()
+    assert row is not None
+    due, delay = row
+    assert delay == 60 and runner.idle and not _queue(home)
+    clock = SimpleNamespace(now=due - 1, monotonic=time.monotonic)
+    clock.time = lambda: clock.now
+    monkeypatch.setattr(activation, "time", clock)
+    assert runner.idle
+    clock.now = due
+    assert not runner.idle
+    return clock
+
+
+def _finish_after_rechecks(home, runner, clock):
+    # 工作区本身也按访问次数退避；外层空闲不等于该工作区已经修复。
+    deadline = clock.now + 3600
+    for _ in range(66):
+        runner.tick()
+        if not runner.idle:
+            continue
+        if _status(home)["reason"] == "ready":
+            return
+        with control.snapshot(home) as db:
+            row = db.execute("SELECT due,delay FROM owner_rechecks WHERE owner=?", (MAIN,)).fetchone()
+        assert row is not None and _status(home)["reason"] in control.RECHECK | control.RETRY
+        due, delay = row
+        assert 60 <= delay <= 3600 and due == clock.now + delay
+        assert due <= deadline, (due - deadline + 3600, _status(home)["reason"])
+        clock.now = due - 1
+        assert runner.idle
+        clock.now = due
+        assert not runner.idle
+    pytest.fail("工作区到期复查后仍未恢复")
+
+
+def test_one_unreadable_cursor_is_held_rechecked_and_resumes(home, caplog, monkeypatch):
     root = home / "owners" / MAIN
     failing, original, _ = _store(root, "damaged")
     _broken(failing, True)
@@ -53,7 +92,7 @@ def test_one_unreadable_cursor_is_held_rechecked_and_resumes(home, caplog):
         for _ in range(16):
             runner.tick()
     result = _status(home)
-    assert _queue(home) and not runner.idle, result
+    clock = _advance_to_recheck(home, runner, monkeypatch)
     assert result["reason"] == HELD and result["state"] == "dormant" and HELD not in control.RETRY
     assert original.is_file() and not any(path.exists() for path in [*good, other])
     assert control.status(home)["counts"]["feishu"]["activated"] == 1
@@ -61,10 +100,7 @@ def test_one_unreadable_cursor_is_held_rechecked_and_resumes(home, caplog):
     assert 2 <= diagnostics.count("JSONDecodeError@") < 8
     assert "synthetic-private-value" not in diagnostics and str(root) not in diagnostics
     _broken(failing, False)
-    for _ in range(66):
-        runner.tick()
-        if runner.idle:
-            break
+    _finish_after_rechecks(home, runner, clock)
     assert runner.idle and not _queue(home) and not original.exists()
     assert _status(home)["reason"] == "ready"
 
@@ -87,11 +123,12 @@ def test_bind_problem_cannot_starve_sibling_after_restart(home, monkeypatch, cap
         patch.setattr(bodies, "_bind", unavailable)
         for _ in range(18):
             runner.tick()
-    assert not good.exists() and original.exists() and _queue(home), _status(home)
+    assert not good.exists() and original.exists(), _status(home)
+    clock = _advance_to_recheck(home, runner, monkeypatch)
     assert _status(home)["reason"] == HELD and 2 <= len(attempts) < 8
     assert "ValueError@test_storage_activation_heal.py:" in caplog.text
     assert "synthetic-private-value" not in caplog.text
-    _finish(activation.Activation(home))
+    _finish_after_rechecks(home, activation.Activation(home), clock)
     assert not original.exists() and _status(home)["reason"] == "ready"
 
 

@@ -813,7 +813,7 @@ def _verify_and_merge(db, domain, snap) -> bool:
     if previous is None or previous[-1] == "exported":
         desired = actual
     elif previous[-1] == "retained" and canonical_digest(current) == previous[:2]:
-        if {r.key for r in current} - {r.key for r in actual}:
+        if not domain.whole_file_after_export and {r.key for r in current} - {r.key for r in actual}:
             raise OwnerStateError("OWNER_STATE_DELETE_UNCONFIRMED")
         desired = actual
     else:

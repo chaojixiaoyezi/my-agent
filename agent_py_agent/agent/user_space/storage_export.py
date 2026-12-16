@@ -22,7 +22,13 @@ from ..common.json_io import locked_json_path
 from ..common.runtime_process_discovery import FenceResult, RuntimeProcess
 from ..io.readonly_sqlite import _projection_directory, _regular_file_stat
 from ..io.sqlite_scope import current_connection_scope, sqlite_owner_lane
-from ..runtime_db.schema import runtime_db_path
+from ..runtime_db.schema import (
+    RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS,
+    TOOL_RESULT_BLOB_GENERATION_OWNER,
+    TOOL_RESULT_BLOB_GENERATION_OWNER_KEY,
+    TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY,
+    runtime_db_path,
+)
 from ..runtime_db.storage_generation import (
     EXPORT_TOKEN_KEY,
     restore_storage_generation,
@@ -79,7 +85,7 @@ class Grant:
     domain: Domain | state._LocalStoreDomain
     rev: int
     targets: tuple[str, ...]
-    # 续做半退源时必须由原调用方再次提交；不从磁盘上的退源意图推断授权。
+    # 默认只收调用方的原凭据；封口后核心域可续本户已提交的意图，不改写冻结授权。
     retire_proofs: tuple[state.RetireProof, ...] = ()
     # 已由上一批交回文件，尚未重导。保留域水位，但没有本轮写目标。
     file_owned: bool = False
@@ -234,7 +240,7 @@ def _sources(db, grant, phase):
         elif status in ("absent", "retired"):
             missing.add(name)
         elif phase == "imported" and status in ("retiring", "verified"):
-            pending.append((grant, name))
+            pending.append((grant, name, tuple(stamp)))
         else:
             _require(False, "SOURCE_UNCERTAIN")
     if grant.domain.name == state.LOCAL_STORE_SHORT_BODY.name:
@@ -245,17 +251,46 @@ def _sources(db, grant, phase):
     return retained, missing, pending
 
 
-def _finish_retire(spec, pending):
+def _retire_proof(db, ticket, spec, grant, name, stamp):
+    from . import core_state
+
+    proofs = [p for p in grant.retire_proofs if p.source == name]
+    if len(proofs) == 1:
+        return proofs[0]
+    if proofs or not any(grant.domain is domain for domain in core_state.CoreStateMigration.domains):
+        raise OwnerStateError("RETIRE_PROOF_MISSING")
+    # 与维护方 proof_for(..., None) 的续办分支共用同一还原器；清单、水位与意图取自
+    # 同一个读事务。这里不进入 retained 新签路径，也不把还原结果写回冻结授权。
+    saved = db.execute("SELECT proof FROM retire_intents WHERE domain=? AND source=?",
+                       (grant.domain.name, name)).fetchone()
+    if not saved or ticket.epoch != spec.epoch:
+        raise OwnerStateError("RETIRE_PROOF_CHANGED")
+    return core_state._restore_intent(spec.root, grant.domain, ticket.epoch, name, stamp, saved[0])
+
+
+def _retire_error(reason, name, ticket):
+    error = OwnerStateError("OWNER_STATE_EXPORT_RETIRE_IN_PROGRESS")
+    if reason in {"RETIRE_ASIDE_UNVERIFIED", "RETIRE_ASIDE_FOREIGN"}:
+        kept = f"{name}.retiring-{ticket.epoch}"
+        error.args = (f"{error.code}：已保留暂存文件 {kept}（{reason}），其中可能有尚未导入的写入。"
+                      "请由该用户核对后决定保留还是丢弃，单独重跑命令无法解决。",)
+    else:
+        error.args = (f"{error.code}：旧件退源尚未完成（{reason}），进度已保留。"
+                      "再次运行 storage export-back --all 将从这里继续。",)
+    return error
+
+
+def _finish_retire(owner, ticket, spec, pending):
     deadline = time.monotonic() + state._OWNER_STATE_BUSY_TIMEOUT_MS / 1000
-    for grant, name in pending:
-        proofs = [p for p in grant.retire_proofs if p.source == name]
-        if len(proofs) == 1:
-            result = state.retire_source(spec.root, grant.domain, proof=proofs[0], ready=True, deadline_s=deadline)
-            if result.state == "retired":
-                continue
-        error = OwnerStateError("OWNER_STATE_EXPORT_RETIRE_IN_PROGRESS")
-        error.args = (error.code + "：旧件退源尚未完成；请保持封口，待旧写者退出后用原授权重试。",)
-        raise error
+    for grant, name, proof in pending:
+        result = state.retire_source(spec.root, grant.domain, proof=proof, ready=True, deadline_s=deadline)
+        if result.state == "retired":
+            continue
+        # 旧名变化时退源机可能已撤回到 retained。其余状态仍须由 _plans 完整重核。
+        with state._state(owner, ticket) as (db, _):
+            _, _, remaining = _sources(db, grant, "imported")
+        if any(source == name for _, source, _ in remaining):
+            raise _retire_error(result.state, name, ticket)
 
 
 def _header(owner, spec, *, claim=None):
@@ -309,11 +344,16 @@ def _plans(owner, ticket, spec, prior, raised, marker, *, resume=True):
             if grant.file_owned:
                 continue
             retained, missing, unfinished = _sources(db, grant, phase)
-            pending.extend(unfinished)
+            for _, name, stamp in unfinished:
+                _require(resume, "RETIRE_IN_PROGRESS")
+                try:
+                    proof = _retire_proof(db, ticket, spec, grant, name, stamp)
+                except OwnerStateError as exc:
+                    raise _retire_error(exc.code, name, ticket) from exc
+                pending.append((grant, name, proof))
             inputs.append((grant, _rows(db, grant.domain), retained, missing))
     if pending:
-        _require(resume, "RETIRE_IN_PROGRESS")
-        _finish_retire(spec, pending)
+        _finish_retire(owner, ticket, spec, pending)
         return _plans(owner, ticket, spec, prior, raised, marker, resume=False)
     plans, used, paths = [], set(), set()
     for grant, rows, retained, missing in inputs:
@@ -574,10 +614,32 @@ def _publish(owner, ticket, spec, plans, snapshots):
             state._bump(db, grant.domain, grant.rev + 1, "exported")
 
 
+def _matches_prior(current, frozen, *, raised):
+    """只接纳还给旧布局后第一次外置工具结果产生的完整代际头。"""
+    if current == frozen:
+        return True
+    if raised or not isinstance(frozen, dict) or not isinstance(current, dict) or current.keys() != frozen.keys():
+        return False
+    generation = frozen.get("schema_generation")
+    if generation not in (None, "0", "1"):
+        return False
+    origin = "absent" if generation is None else generation
+    # 发布者用 INSERT OR IGNORE，不会改写已经存在的来源和归属。
+    published = {
+        "schema_generation": str(RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS),
+        TOOL_RESULT_BLOB_GENERATION_OWNER_KEY: TOOL_RESULT_BLOB_GENERATION_OWNER,
+        TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY: origin,
+    }
+    return (current == published
+            and frozen[TOOL_RESULT_BLOB_GENERATION_OWNER_KEY] in (None, TOOL_RESULT_BLOB_GENERATION_OWNER)
+            and frozen[TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY] in (None, origin))
+
+
 def _lowered(owner, ticket, spec, prior, marker):
     # 原头复原与消费令牌同一事务。此后旧件可被两版合法改写，旧旁锁也可重建；
     # 从换件回执取本批令牌，不再从已经归还的文件或正文反推。
-    _require(marker is None and prior == spec.prior and ticket.epoch != spec.epoch, "HEADER_CHANGED")
+    _require(marker is None and _matches_prior(prior, spec.prior, raised=False)
+             and ticket.epoch != spec.epoch, "HEADER_CHANGED")
     workspaces = ()
     with state._state(owner, ticket) as (db, _):
         phase = _waterline(db, ticket, spec.grants)
@@ -601,9 +663,9 @@ def _prepare(owner, spec, *, restore, results):
         ticket, prior, raised, marker = _header(owner, spec)
         _require(spec.prior is not None or not any(g.file_owned for g in spec.grants), "HEADER_CHANGED")
         if spec.prior is not None:
-            _require(prior == spec.prior, "HEADER_CHANGED")
             if not raised:
                 return _lowered(owner, ticket, spec, prior, marker)
+            _require(_matches_prior(prior, spec.prior, raised=raised), "HEADER_CHANGED")
         phase, plans, token = _plans(owner, ticket, spec, prior, raised, marker)
         _require((raised or phase == "exported") and (not restore or phase == "exported"), "PHASE")
         if not plans:

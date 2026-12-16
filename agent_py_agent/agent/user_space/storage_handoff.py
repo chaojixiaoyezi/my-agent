@@ -14,7 +14,7 @@ from ..runtime_db import offline_generation_adoption as inventory
 from ..runtime_db.storage_generation import EXPORT_TOKEN_KEY, storage_headers
 from . import owner_state as state
 from . import storage_control as control
-from .storage_export import ExportFence, Grant, OwnerExport, _rows
+from .storage_export import ExportFence, Grant, OwnerExport, _matches_prior, _rows
 
 
 def _require(condition):
@@ -181,8 +181,9 @@ def _specs(rows, targets):
     _require(all(not raised or key in keys for key, (_, _, raised) in targets.items()))
     specs = []
     for row in rows:
-        target, prior, _ = targets[row["key"]]
-        _require(prior == row["prior"] and target.scope in {"primary", "owner"})
+        target, prior, raised = targets[row["key"]]
+        frozen = row["prior"]
+        _require(_matches_prior(prior, frozen, raised=raised) and target.scope in {"primary", "owner"})
         grants = []
         file_owned = row.get("file_owned", [])
         _require(type(file_owned) is list and file_owned == sorted(set(file_owned))
@@ -197,7 +198,8 @@ def _specs(rows, targets):
             else:
                 grants.append(Grant(domain, rev, _grant_targets(target.owner_home, domain, row)))
         _require(grants)
-        specs.append(OwnerExport(target.owner_home, row["epoch"], tuple(grants), prior=prior))
+        # 头可在降代后合法前进，但不能用新头重签已冻结的批次。
+        specs.append(OwnerExport(target.owner_home, row["epoch"], tuple(grants), prior=frozen))
     return tuple(specs)
 
 

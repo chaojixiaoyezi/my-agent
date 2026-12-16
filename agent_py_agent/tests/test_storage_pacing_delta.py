@@ -1,0 +1,457 @@
+"""发行注册表、一个本机户和两个飞书户；控制器的盘点、停服和安装均为记录替身。"""
+from __future__ import annotations
+
+import json
+import time
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from agent_py_agent.agent import owner_wake_discovery as discovery
+from agent_py_agent.agent.local_storage import records
+from agent_py_agent.agent.local_storage.schema import _read_local_state, _write_local_state
+from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
+from agent_py_agent.agent.user_space import storage_activation as activation
+from agent_py_agent.agent.user_space import storage_control as control
+from agent_py_agent.tests import test_storage_activation_heal as heal
+from agent_py_agent.tests import test_storage_second_rollback as cycle
+
+_MAIN = cycle.OWNERS[0]
+_HELD = "LOCAL_STORE_ACTIVATION_HELD"
+_PENDING = "LOCAL_STORE_PROJECTION_PENDING"
+
+
+@pytest.fixture
+def ctx(tmp_path, monkeypatch):
+    ctx = cycle._home(tmp_path, monkeypatch)
+    ctx.now = 1_800_000_000
+    monkeypatch.setattr(activation, "time", SimpleNamespace(time=lambda: ctx.now, monotonic=time.monotonic))
+    return ctx
+
+
+def _beats(ctx, monkeypatch):
+    opened, write = Mock(wraps=control.ledger), Mock(wraps=control.write)
+    discover = Mock(wraps=activation.discover)
+    monkeypatch.setattr(control, "ledger", opened)
+    monkeypatch.setattr(control, "write", write)
+    monkeypatch.setattr(activation, "discover", discover)
+    found, opened_at, written, idle = [], [], [], []
+    for minute in range(60):
+        ctx.runner.tick()
+        if discover.call_count:
+            found.append(minute)
+        if opened.call_count:
+            opened_at.append(minute)
+        if any(args[1] == "progress" for args, _ in write.call_args_list):
+            written.append(minute)
+        if ctx.runner.idle:
+            idle.append(minute)
+        for probe in (opened, write, discover):
+            probe.reset_mock()
+        ctx.now += 60
+    return found, opened_at, written, idle
+
+
+def test_main_body_backoff_does_not_revoke_core_readiness_or_restart_a_page(ctx, monkeypatch):
+    # 本例在注册的 K2a 入口给定返回码，只测外层调度；真实工作区链路另测。
+    migration, write = cycle.bodies.LocalStoreMigration, control.write
+    eligible = migration.eligible
+    attempts, checkpoints, pages = [], [], []
+    cursors = [("feishu", "user", key.split("/")[-1]) for key in cycle.OWNERS[1:]]
+
+    def page(owners, *, after_cursor, limit):
+        assert owners == ctx.home / "owners"
+        pages.append(after_cursor)
+        if after_cursor == cursors[-1]:
+            return discovery.OwnerHomeDiscoveryPage((), None, 0)
+        index = 0 if after_cursor is None else 1
+        target = discovery.OwnerHomeDiscoveryTarget(None, ctx.roots[1 + index])
+        return discovery.OwnerHomeDiscoveryPage((target,), cursors[index], 1)
+
+    def gate(root, *, work):
+        # 把指定的两种阻塞注入同一个入口。若在 _entry 注入，会漏计引用仍在核验的访问。
+        if root == ctx.roots[0]:
+            attempts.append(ctx.now)
+            work.reason = "foreground" if len(attempts) == 1 else _PENDING
+            return False
+        # 两户都需在主户进入退避后再来一片；只发现过并不能证明放行。
+        if len(attempts) < 5:
+            work.reason = "more"
+            return False
+        return eligible(root, work=work)
+
+    def track(db, key, record):
+        if key == "progress":
+            checkpoints.append((record["main_checked"], record.get("after")))
+        return write(db, key, record)
+
+    monkeypatch.setattr(discovery, "discover_owner_home_page", page)
+    monkeypatch.setattr(migration, "eligible", staticmethod(gate))
+    monkeypatch.setattr(control, "write", track)
+    start = ctx.now
+    for _ in range(60):
+        ctx.runner.tick()
+        ctx.now += 60
+    assert all(checked for checked, _ in checkpoints), checkpoints
+    assert pages == [None, *cursors]
+    assert tuple(checkpoints[5][1]) == cursors[-1]
+    # 第 6 分钟给发现页；到期的主户随下一重试页继续，而不是重置到首页。
+    assert [(t - start) // 60 for t in attempts] == [0, 1, 3, 5, 7, 9, 13, 21, 37]
+    assert ctx.runner.idle and activation._raised(ctx.roots[0])
+    assert all(cycle.state.domain_moved_exact(root, cycle.SHORT) for root in ctx.roots[1:])
+    assert control.status(ctx.home)["counts"]["feishu"]["activated"] == 2
+
+
+def _first_core_busy(ctx, monkeypatch):
+    original = activation._entry
+    attempts = []
+
+    def busy(root, entry, *args):
+        if root == ctx.roots[0] and not entry.prepare:
+            attempts.append(ctx.now)
+            if len(attempts) <= 4:
+                return {d.name: "busy" for d in entry.domains}
+        elif root == ctx.roots[0] and entry.prepare and len(attempts) <= 4:
+            # 核心域尚未建库，本片没有可绑定的工作区，不能把见证缺席当作另一个失败。
+            return {cycle.SHORT.name: "idle"}
+        return original(root, entry, *args)
+
+    monkeypatch.setattr(activation, "_entry", busy)
+    return attempts
+
+
+def test_main_core_backoff_still_gates_both_feishu_owners(ctx, monkeypatch):
+    attempts = _first_core_busy(ctx, monkeypatch)
+    for _ in range(4):
+        ctx.runner.tick()
+    assert len(attempts) == 4 and ctx.runner.idle
+    assert not control.status(ctx.home)["cursor"]["main_checked"]
+    ctx.now += 59
+    ctx.runner.tick()
+    assert len(attempts) == 4 and all(not activation._raised(root) for root in ctx.roots[1:])
+    ctx.now += 1
+    cycle._finish(ctx.runner)
+    assert attempts[4] == ctx.now and all(activation._raised(root) for root in ctx.roots)
+
+
+def test_missing_main_after_a_short_retry_gets_one_real_hour(ctx, monkeypatch):
+    _first_core_busy(ctx, monkeypatch)
+    ctx.runner.tick()
+    assert not ctx.runner.idle
+    ctx.roots[0].rename(ctx.home / "away")
+    start = ctx.now
+    found, opened, written, idle = _beats(ctx, monkeypatch)
+    assert found == opened == written == [0], (found, opened, written)
+    assert idle == list(range(60))
+    with control.snapshot(ctx.home) as db:
+        row = db.execute("SELECT due,delay FROM owner_rechecks WHERE owner=?", (_MAIN,)).fetchone()
+        assert tuple(row) == (start + 3600, 3600)
+    assert not ctx.runner.idle
+    (ctx.home / "away").rename(ctx.roots[0])
+    ctx.runner.tick()
+    assert control.status(ctx.home)["cursor"]["visited"] == 2
+
+
+def test_held_workspace_sleeps_between_due_beats_and_recovers(ctx, monkeypatch):
+    # 先让健康的两个同伴完成，避免把它们的正常续片统计成挂起户空转。
+    cycle._first(ctx)
+    migration = cycle.bodies.LocalStoreMigration
+    eligible = migration.eligible
+    held, attempts, siblings = True, [], []
+
+    def gate(root, *, work):
+        if root == ctx.roots[1]:
+            attempts.append(ctx.now)
+            if held:
+                work.reason = _HELD
+                return False
+        else:
+            siblings.append(ctx.now)
+        return eligible(root, work=work)
+
+    monkeypatch.setattr(migration, "eligible", staticmethod(gate))
+    ctx.runner.notify(cycle.OWNERS[1])
+    start = ctx.now
+    found, opened, written, idle = _beats(ctx, monkeypatch)
+    expected = [0, 1, 2, 3, 4, 6, 10, 18, 34]
+    assert found == opened == written == expected, (found, opened, written)
+    assert [(t - start) // 60 for t in attempts] == expected and not siblings
+    assert idle == list(range(3, 60))
+    status = control.status(ctx.home, owner=cycle.OWNERS[1])["domains"][cycle.SHORT.name]
+    assert status["state"] == "dormant" and status["reason"] == _HELD
+    held = False
+    ctx.now = start + 66 * 60 - 1
+    assert ctx.runner.idle
+    ctx.now += 1
+    cycle._finish(ctx.runner)
+    assert attempts[len(expected)] == attempts[-1] == ctx.now and cycle.state.domain_moved_exact(ctx.roots[1], cycle.SHORT)
+    status = control.status(ctx.home, owner=cycle.OWNERS[1])["domains"][cycle.SHORT.name]
+    assert status["reason"] == "ready"
+
+
+def test_due_workspace_visits_the_actual_store_instead_of_multiplying_backoffs(ctx, monkeypatch):
+    # 真链路：不替换 eligible、_entry、_record、盘点结果或计划。只记录每户每拍的实访。
+    root = ctx.roots[0]
+    store = cycle.LocalStore(ctx.stores[root])
+    sibling, healthy_file, key = heal._store(root, "sibling")
+    cycle._first(ctx)
+    assert not healthy_file.exists()
+    with store._connection() as db:
+        original = _read_local_state(db, records.SHORT_BODY_CURSOR)
+        assert json.loads(original)["complete"] is True
+    heal._broken(store, True)
+    start = ctx.now
+    visits, inventory = [], []
+    activate, workspaces = activation._activate, cycle.bodies._workspaces
+
+    def observe(owner, *args):
+        code = activate(owner, *args)
+        visits.append(((ctx.now - start) // 60, ctx.roots.index(owner), code))
+        return code
+
+    def count(owner):
+        inventory.append(((ctx.now - start) // 60, ctx.roots.index(owner)))
+        return workspaces(owner)
+
+    monkeypatch.setattr(activation, "_activate", observe)
+    monkeypatch.setattr(cycle.bodies, "_workspaces", count)
+    ctx.runner.notify(_MAIN)
+    found, opened, written, idle = _beats(ctx, monkeypatch)
+    expected = [0, 1, 2, 3, 4, 6, 10, 18, 34]
+    assert found == opened == written == expected, (found, opened, written, visits)
+    assert idle == list(range(3, 60))
+    assert visits == [(t, 0, _HELD) for t in expected]
+    assert control.status(ctx.home)["counts"]["feishu"]["activated"] == 2
+    with control.snapshot(ctx.home) as db:
+        assert tuple(db.execute("SELECT due,delay FROM owner_rechecks WHERE owner=?", (_MAIN,)).fetchone()) == (
+            start + 66 * 60, 32 * 60)
+    # 此库已经完成首轮并有配套清单。修复须还原同一游标；只删游标的拒绝另测。
+    with store._connection() as db:
+        _write_local_state(db, records.SHORT_BODY_CURSOR, original)
+        db.commit()
+    ctx.now = start + 66 * 60 - 1
+    assert ctx.runner.idle
+    ctx.now += 1
+    ctx.runner.tick()
+    # 立即重试期间允许逐库避让；定时复查到期后，不能再把整户等待乘上空的工作区访次。
+    assert inventory == [(t, 0) for t in [0, 2, *expected[4:], 66]], (inventory, visits)
+    assert visits[len(expected)][:2] == (66, 0)
+    heal._finish_after_rechecks(ctx.home, ctx.runner, ctx)
+    assert heal._status(ctx.home)["reason"] == "ready"
+    assert sibling.get_record(key).content == "合成短文" and not healthy_file.exists()
+    with store._connection() as db:
+        assert _read_local_state(db, records.SHORT_BODY_CURSOR) == original
+
+
+def test_deleting_a_completed_cursor_does_not_allow_reuse_of_its_inventory(ctx):
+    root = ctx.roots[0]
+    cycle._first(ctx)
+    store = cycle.LocalStore(ctx.stores[root])
+    layout = activation.current_layout()
+    assert cycle.bodies.activate_workspace(root, store, layout=layout)["state"] == "active"
+    with store._connection() as db:
+        before = db.execute("SELECT COUNT(*) FROM maintenance_short_bodies").fetchone()[0]
+        assert json.loads(_read_local_state(db, records.SHORT_BODY_CURSOR))["complete"] is True
+    heal._broken(store, False)
+    assert cycle.bodies.activate_workspace(root, store, layout=layout) == {"state": "dormant", "reason": _HELD}
+    with store._connection() as db:
+        assert _read_local_state(db, records.SHORT_BODY_CURSOR) is None
+        assert db.execute("SELECT COUNT(*) FROM maintenance_short_bodies").fetchone()[0] == before
+
+
+def test_due_workspace_does_not_consume_a_siblings_visits_or_rotation(ctx, monkeypatch):
+    root = ctx.roots[0]
+    left = cycle.LocalStore(ctx.stores[root])
+    right, _, _ = heal._store(root, "sibling")
+    cycle._first(ctx)
+    heal._broken(left, True)
+    heal._broken(right, True)
+    ctx.runner.notify(_MAIN)
+    for _ in range(4):
+        ctx.runner.tick()
+    assert ctx.runner.idle and heal._status(ctx.home)["reason"] == _HELD
+    plan = ctx.runner._plans[root]
+    before = dict(plan.held)
+    assert len(before) == 2 and all(due > plan.visit + 1 for _, due, _ in before.values())
+    now = plan.visit, plan.after, plan.fresh_pins
+    observed = []
+    check = cycle.bodies.WorkspacePass.check
+
+    def observe(work, owner):
+        assert owner == root and work.plan is plan
+        observed.append(((plan.visit, plan.after, plan.fresh_pins), dict(plan.held)))
+        return check(work, owner)
+
+    monkeypatch.setattr(cycle.bodies.WorkspacePass, "check", observe)
+    ctx.now += 59
+    ctx.runner.tick()
+    assert not observed and plan.held == before
+    ctx.now += 1
+    ctx.runner.tick()
+    (snapshot, on_visit), = observed
+    assert snapshot == now and plan.visit == now[0] + 1
+    changed, = (p for p in before if before[p] != on_visit[p])
+    delay, _, readable = before[changed]
+    assert on_visit[changed] == (delay, plan.visit, readable)
+    assert plan.held[changed][0] == delay * 2
+    other, = set(before) - {changed}
+    assert plan.held[other] == before[other]
+    ctx.now += 120
+    ctx.runner.tick()
+    assert plan.held[other][0] == before[other][0] * 2
+    assert plan.visit == now[0] + 2
+
+
+@pytest.mark.parametrize("elapsed", [59, 60])
+def test_notification_is_not_a_timer_but_can_share_an_elapsed_one(ctx, monkeypatch, elapsed):
+    root = ctx.roots[0]
+    cycle._first(ctx)
+    heal._broken(cycle.LocalStore(ctx.stores[root]), True)
+    ctx.runner.notify(_MAIN)
+    for _ in range(4):
+        ctx.runner.tick()
+    plan = ctx.runner._plans[root]
+    before = dict(plan.held)
+    visit = plan.visit
+    assert ctx.runner.idle and len(before) == 1 and plan.recheck_at > visit + 1
+    inventory = Mock(wraps=cycle.bodies._workspaces)
+    monkeypatch.setattr(cycle.bodies, "_workspaces", inventory)
+    start = ctx.now
+    ctx.now += elapsed
+    ctx.runner.notify(_MAIN)
+    assert heal._queue(ctx.home) and not ctx.runner.idle
+    with control.snapshot(ctx.home) as db:
+        assert tuple(db.execute("SELECT due,delay FROM owner_rechecks WHERE owner=?", (_MAIN,)).fetchone()) == (
+            start + 60, 60)
+    ctx.runner.tick()
+    assert plan.visit == visit + 1 and not heal._queue(ctx.home)
+    if elapsed < 60:
+        assert plan.held == before and not inventory.called
+    else:
+        inventory.assert_called_once_with(root)
+        assert plan.held[ctx.stores[root]][0] == before[ctx.stores[root]][0] * 2
+
+
+def test_inventory_recheck_is_not_authority_to_move_a_store_with_the_same_deadline(ctx, monkeypatch):
+    root = ctx.roots[0]
+    path = ctx.stores[root]
+    cycle._first(ctx)
+    heal._broken(cycle.LocalStore(path), True)
+    # 已有一个不可读库等第 9 访，接着第 3、5 访的全户盘点失败，也排到第 9 访。
+    plan = cycle.bodies.WorkspacePass().plan
+    plan.visit, plan.after, plan.fresh_pins = 2, path, True
+    plan.held[path] = 8, 9, False
+    ctx.runner._plans[root] = plan
+    inventory = []
+    workspaces = cycle.bodies._workspaces
+
+    def count(owner):
+        assert owner == root
+        inventory.append(plan.visit)
+        if len(inventory) <= 2:
+            raise ValueError("inventory_unavailable")
+        return workspaces(owner)
+
+    monkeypatch.setattr(cycle.bodies, "_workspaces", count)
+    ctx.runner.notify(_MAIN)
+    for _ in range(4):
+        ctx.runner.tick()
+    assert ctx.runner.idle and inventory == [3, 5] and plan.recheck_at == 9
+    assert plan.visit == 6 and plan.held == {path: (8, 9, False)}
+    ctx.now += 60
+    ctx.runner.tick()
+    # 第一次实等只重新盘点，不能把恰好同访次的库也提前；重新盘点才得出该库是唯一积压。
+    assert inventory == [3, 5, 7] and plan.held == {path: (8, 9, False)}
+    assert (plan.visit, plan.after, plan.fresh_pins, plan.recheck_at) == (7, path, True, 9)
+    ctx.now += 120
+    ctx.runner.tick()
+    assert inventory == [3, 5, 7, 8] and plan.held[path][0] == 16
+    assert (plan.visit, plan.after, plan.fresh_pins) == (8, path, True)
+
+
+@pytest.mark.parametrize("cause", ["unknown", "changed"])
+def test_ambiguous_deadline_cannot_advance_another_waiting_store(ctx, cause):
+    root = ctx.roots[0]
+    left = ctx.stores[root]
+    right = heal._store(root, "sibling")[0].db_path
+    cycle._first(ctx)
+    work = cycle.bodies.WorkspacePass()
+    plan = work.plan
+    plan.visit, plan.recheck_at = 2, 9
+    plan.held = {left: (8, 9, False), right: (8, 9, False)}
+    if cause == "changed":
+        assert work._remaining() == _HELD
+        # 先前排第一的库已经改期，不能用旧排期给另一个恰好同期限的库放行。
+        plan.held[left] = 8, 10, False
+    before = dict(plan.held)
+    ctx.runner._plans[root] = plan
+    ctx.runner.notify(_MAIN)
+    for _ in range(4):
+        ctx.runner.tick()
+    assert ctx.runner.idle and plan.visit == 6
+    ctx.now += 60
+    ctx.runner.tick()
+    assert (plan.visit, plan.recheck_at, plan.held) == (7, 9, before)
+
+
+@pytest.mark.parametrize("generation", [None, "0", "1"])
+def test_lowered_owner_can_publish_first_large_result_before_resume(ctx, monkeypatch, generation):
+    for root in ctx.roots:
+        if generation is not None:
+            with cycle.RuntimeRepository(root / "runtime.db").transaction() as db:
+                db.execute("INSERT INTO metadata VALUES('schema_generation',?)", (generation,))
+        ctx.before[root] = cycle.wiring.markers(root)
+    cycle._first(ctx)
+    lowered = []
+    restore = cycle.export.restore_storage_generation
+
+    def interrupt(path, **kwargs):
+        assert restore(path, **kwargs)
+        lowered.append(path.parent)
+        raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cycle.export, "restore_storage_generation", interrupt)
+        assert cycle.wiring.main(["storage", "export-back", "--all"]) == 1
+    assert len(lowered) == 1 and control.pending(ctx.home)
+    (root,) = lowered
+    before = ctx.before[root]
+    assert cycle.wiring.markers(root) == before
+    result = {"output": "synthetic" * 8000}
+    preview, blob = blobs.externalize_tool_result(result)
+    assert blob is not None
+    with blobs.locked_tool_result_blob_commit(root, blob):
+        with cycle.RuntimeRepository(root / "runtime.db").transaction() as db:
+            blobs.commit_tool_result_blob(db, root, "sample", blob, shard_locked=True)
+    ctx.before[root] = ("2", "tool_result_blob.v1", generation or "absent")
+    assert cycle.wiring.markers(root) == ctx.before[root]
+    with control.snapshot(ctx.home) as db:
+        rows = control.read(db, "pending")["owners"]
+    targets = cycle.batch._inventory((ctx.home,))
+    specs = cycle.batch._specs(rows, targets)
+    spec = next(s for s in specs if s.root == root)
+    assert spec.prior == dict(zip(cycle.wiring.HEADERS, before))
+    cycle._export(ctx)
+    assert blobs.rehydrate_tool_result(preview, root) == result
+    with control.snapshot(ctx.home) as db:
+        assert control.read(db, "handoff")["owners"] == 3
+
+
+@pytest.mark.parametrize("case", ["raised", "other_owner", "other_prior", "missing_key"])
+def test_only_the_exact_lowered_blob_header_advance_is_allowed(ctx, case):
+    root = ctx.roots[0]
+    domain = cycle.core.MAINTENANCE
+    original = dict.fromkeys(cycle.wiring.HEADERS)
+    current = dict(zip(cycle.wiring.HEADERS, ("2", "tool_result_blob.v1", "absent")))
+    if case == "other_owner":
+        current[cycle.wiring.HEADERS[1]] = "other"
+    elif case == "other_prior":
+        current[cycle.wiring.HEADERS[2]] = "1"
+    elif case == "missing_key":
+        del original[cycle.wiring.HEADERS[1]]
+    row = {"key": "example", "epoch": "before", "prior": original,
+           "domains": [[domain.name, domain.layout_version, 1]]}
+    target = SimpleNamespace(scope="owner", owner_home=root)
+    with pytest.raises(cycle.state.OwnerStateError, match="OWNER_STATE_EXPORT_INVENTORY_UNCONFIRMED"):
+        cycle.batch._specs([row], {"example": (target, current, case == "raised")})
