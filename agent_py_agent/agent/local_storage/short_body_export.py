@@ -330,6 +330,9 @@ def _run(conn, store, token, epoch, verify_only, lowered, cleanup):
     conn.execute("BEGIN IMMEDIATE")
     receipt = json.loads(_read_local_state(conn, _EXPORT_KEY) or "{}")
     _require(lowered and receipt.get("token") == token and "complete" in receipt, "INTENT_CHANGED")
+    _require(_read_local_state(conn, SHORT_BODY_CURSOR) == saved, "INVENTORY_CHANGED")
+    if inventory.due_layout(conn, cursor):
+        conn.execute("DROP TABLE maintenance_short_body_due")
     conn.execute("DROP TABLE maintenance_short_bodies")
     conn.execute("DELETE FROM metadata WHERE key IN (?,?)", (SHORT_BODY_CURSOR, _EXPORT_KEY))
     _write_local_state(conn, inventory.CLOSED_KEY, token)

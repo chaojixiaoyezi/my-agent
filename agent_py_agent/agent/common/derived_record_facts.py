@@ -74,13 +74,18 @@ def derived_timestamp(value):
 def derived_terminal_expired(metadata, cutoff, fallback_timestamp=None, *, source_type: str | None = None):
     if not derived_record_terminal(metadata, source_type=source_type):
         return False
+    latest = derived_terminal_timestamp(metadata, fallback_timestamp)
+    return latest is not None and latest < cutoff
+
+
+def derived_terminal_timestamp(metadata, fallback_timestamp=None):
+    """The same trusted close clock for expiry and scheduling; neither supplies terminal state."""
     values = [metadata.get(key) for key in ("completed_at", "finished_at", "ended_at", "terminated_at", "settled_at",
                                           "closed_at", "updated_at", "recorded_at", "timestamp")]
     if any(isinstance(value, bool) or (value not in (None, 0, "") and derived_timestamp(value) is None) for value in values):
-        return False
+        return None
     stamps = [stamp for value in values if (stamp := derived_timestamp(value)) is not None]
-    latest = max(stamps) if stamps else derived_timestamp(fallback_timestamp)
-    return latest is not None and latest < cutoff
+    return max(stamps) if stamps else derived_timestamp(fallback_timestamp)
 
 
 # LLM: 根/父运行及root_task_id/parent_task_id共用有界容器读取点；同根活跃项保护旧兄弟，不增加删除权。
