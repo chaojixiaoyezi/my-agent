@@ -511,10 +511,15 @@ def _launch(base, phase, request):
 
 
 def _assert_restored(data, taken, before, interrupted, after):
+    # a62dcba69（12-16）起，导回给每个导回的正文补回私有空旁锁，文件名集合与收回前一致；
+    # 补回的旁锁可以是新的 inode/时间，但必须是普通文件、0600、单链接、内容与原锁相同（空）。
     locks = {path.with_suffix(".txt.lock") for path in taken}
-    assert after.keys() == before.keys() - locks
+    assert after.keys() == before.keys()
     for path, value in after.items():
-        if path in taken:
+        if path in locks:
+            assert stat.S_ISREG(value[2]) and stat.S_IMODE(value[2]) == 0o600
+            assert value[-2] == 1 and value[-1] == before[path][-1]
+        elif path in taken:
             assert value[-2] == 1 and value[-1] == before[path][-1]
             if path in interrupted and interrupted[path][:2] != before[path][:2]:
                 # P5 的链接待清暂名，只允许链接数/ctime 随之改变。
