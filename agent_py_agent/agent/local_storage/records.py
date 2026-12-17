@@ -208,7 +208,19 @@ class _LocalStoreRecordHelpers:
             fresh = conn.execute("SELECT * FROM records WHERE id=?", (row["id"],)).fetchone()
             return fresh is not None and all(row[k] == fresh[k] for k in fresh.keys() if k in row.keys())
 
+    def _legacy_only_body_folder(self):
+        # Only an observed, owner-controlled plain directory opts into legacy reads.
+        # Unknown identities and filesystem errors retain the full passive validation.
+        try:
+            info = self.db_path.parent.lstat()
+        except OSError:
+            return False
+        return (stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
+                and bool(info.st_mode & 0o077))
+
     def _db_body(self, row, compare_to=None):
+        if self._legacy_only_body_folder():
+            return None
         with self._passive_connection() as conn:
             return read_stored_body(conn, row, text=compare_to is None, compare_to=compare_to)
 
@@ -222,6 +234,8 @@ class _LocalStoreRecordHelpers:
         if not exc.unlinked_during_open or managed_body(self, row) is None:
             return False
         if complete_preview(row) is None:
+            if self._legacy_only_body_folder():
+                return False
             with self._passive_connection() as conn:
                 if not has_body_evidence(conn, row["id"]):
                     return False
