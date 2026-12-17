@@ -948,13 +948,14 @@ def _stamp_staged_release(staging: Path, manifest: dict, started_ns: int) -> Non
         raise ValueError(failure)
 
     # 沿安装器拥有的目录逐级打开，不把校验过的路径再交给 utime 解析。
+    # 不按组/其他写权限拒绝：umask 002 的主机上已装目录本就是 0775，拒绝会让每次更新都失败。
     with ExitStack() as stack:
         parent = None
         for directory in (staging.parent.parent, "releases", staging.name, "runtime"):
             parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             stack.callback(os.close, parent)
             info = os.fstat(parent)
-            if info.st_uid != os.getuid() or info.st_mode & 0o022:
+            if info.st_uid != os.getuid():
                 raise ValueError(failure)
 
         name = "my-agent-release.json"
@@ -964,8 +965,7 @@ def _stamp_staged_release(staging: Path, manifest: dict, started_ns: int) -> Non
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         stack.callback(os.close, fd)
         info = os.fstat(fd)
-        if (not os.path.samestat(info, entry) or info.st_uid != os.getuid()
-                or info.st_mode & 0o022 or info.st_nlink != 1):
+        if not os.path.samestat(info, entry) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise ValueError(failure)
         with os.fdopen(fd, "rb", closefd=False) as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != member["sha256"]:

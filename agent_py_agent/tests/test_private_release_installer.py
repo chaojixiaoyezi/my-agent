@@ -426,3 +426,22 @@ def test_reinstall_preserves_positive_release_stamp(release_with_stamp):
     after = stamp.stat()
     assert os.path.samestat(initial, after)
     assert after.st_mtime_ns == initial.st_mtime_ns
+
+
+def test_group_writable_install_dirs_still_get_the_stamp(release_with_stamp):
+    # umask 002 主机：前缀和 releases 为 0775，归档里的戳文件为 0664。仍须写入安装时间，不能拒绝更新。
+    bundle, prefix, target, relative = release_with_stamp
+    prefix.mkdir(parents=True)
+    os.chmod(prefix, 0o775)
+    os.chmod(bundle / relative, 0o664)
+    previous = os.umask(0o002)
+    try:
+        before = time.time_ns()
+        installer.install(bundle, prefix)
+        after = time.time_ns()
+    finally:
+        os.umask(previous)
+    assert (prefix / "releases").stat().st_mode & 0o020
+    info = (target / relative).stat()
+    assert info.st_mode & 0o020
+    assert before <= info.st_mtime_ns <= after
