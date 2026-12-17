@@ -13,6 +13,7 @@ from pathlib import Path
 
 from ..common import runtime_process_discovery as fence
 from ..common.runtime_launch_paths import RuntimeLayout
+from ..contracts.storage_lane_budget import lane_cycle_generation
 from ..runtime_db.schema import runtime_db_path
 from ..runtime_db.storage_generation import (
     EXPORT_TOKEN_KEY,
@@ -157,12 +158,13 @@ def _entry(root, entry, stored, deadline, options):
     return codes
 
 
-def _activate(root, proofs, deadline, layout, details, plans, main_raised=True):
+def _activate(root, proofs, deadline, layout, details, plans, main_raised=True, cycle_generation=0):
     try:
         checked = []
         for entry in control.ENABLED:
             work = entry.prepare(layout) if entry.prepare else None
             if work:
+                work.cycle_generation = cycle_generation
                 # 续点只记负面调度提示，不缓存引用、资格、证明或写句柄。
                 work.plan = plans.setdefault(root, work.plan)
                 plans.move_to_end(root)
@@ -368,7 +370,7 @@ class Activation:
             signature = [[d.name, d.layout_version] for d in control.domains()]
             progress = control.read(db, "progress", {})
             if progress.get("domains") != signature:
-                progress = {"domains": signature}
+                progress = {"domains": signature, "cycle_generation": lane_cycle_generation(progress)}
             now = time.time()
             if progress.get("done"):
                 due = progress.get("repass_at")
@@ -381,7 +383,8 @@ class Activation:
                 if now >= progress["repass_at"]:
                     # 即使本片主户再次失败并直接进入 done，也必须消费旧轮期限。
                     progress.pop("repass_at")
-                    progress.update(main_checked=False, after=None, done=False, retry_next=False)
+                    progress.update(main_checked=False, after=None, done=False, retry_next=False,
+                                    cycle_generation=lane_cycle_generation(progress, wrapped=True))
             self._old_drops(db, progress)
             _enqueue_due(db, progress, now)
             queued = db.execute("SELECT rowid,owner,proofs FROM queue ORDER BY rowid LIMIT 16").fetchall()
@@ -468,6 +471,8 @@ class Activation:
             if not retry:
                 queued = []
 
+        cycle_generation = lane_cycle_generation(progress)
+
         def visit(root, *, ready):
             owner = root.relative_to(owners).as_posix()
             if first and root != main:
@@ -494,7 +499,8 @@ class Activation:
                     plan.resume_timed_recheck()
             details = {}
             # 页截止只决定是否开始访问下一户，不能让已准入的户每次都拿到过期的片。
-            code = _activate(root, proofs, None, layout, details, self._plans, root == main or main_raised)
+            code = _activate(root, proofs, None, layout, details, self._plans,
+                             root == main or main_raised, cycle_generation)
             short = details.get(state.LOCAL_STORE_SHORT_BODY.name)
             if short not in control.RETRY and short not in control.RECHECK:
                 self._plans.pop(root, None)

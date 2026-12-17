@@ -109,7 +109,20 @@ class _Ticket:
         return cursor
 
 
-def _bind(root, store, epoch):
+def _cursor_complete(cursor):
+    generation = cursor.get("cycle_generation", 0)
+    if type(cursor["complete"]) is not bool or type(generation) is not int or generation < 0:
+        raise ValueError("invalid_short_body_cursor")
+    return cursor["complete"] and cursor["pending"] is None and "pending_version" not in cursor
+
+
+def _owes_round(cursor, cycle_generation):
+    return cycle_generation > 0 and cursor.get("cycle_generation", 0) != cycle_generation
+
+
+def _bind(root, store, epoch, cycle_generation=0):
+    if type(cycle_generation) is not int or cycle_generation < 0:
+        raise ValueError("invalid_short_body_cursor")
     db = store.db_path
     key = workspace_key(root, db)
     if (not local_store_database_candidate_exists(root, db) or store.root != db.parent
@@ -126,19 +139,30 @@ def _bind(root, store, epoch):
         ticket = _Ticket(root, db, read_events_db_identity(conn), epoch)
         saved = _read_local_state(conn, records.SHORT_BODY_CURSOR)
         if saved is None:
-            through = conn.execute("SELECT max(rowid) FROM records").fetchone()[0]
-            cursor = dict(epoch=epoch, after=None, through=through, complete=through is None, pending=None)
+            if _read_local_state(conn, short_body_inventory.EXPORT_KEY) is not None:
+                return _refused("LOCAL_STORE_WORKSPACE_CHANGED")
+            cursor = dict(epoch=epoch, pending=None)
             short_body_inventory.start(conn, cursor)
-            _save(conn, cursor)
         else:
             cursor = ticket.check_local(store, conn)
+        # 只在原事务内按重读的完成断点开轮。清单跨轮累积，既不重建也不重计。
+        if saved is None or (_cursor_complete(cursor) and _owes_round(cursor, cycle_generation)):
+            if saved is not None and not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_short_bodies'"
+            ).fetchone():
+                return _refused("LOCAL_STORE_WORKSPACE_CHANGED")
+            through = conn.execute("SELECT max(rowid) FROM records").fetchone()[0]
+            cursor.update(after=None, through=through, complete=through is None, skipped={}, samples={})
+            if cycle_generation:
+                cursor["cycle_generation"] = cycle_generation
+            _save(conn, cursor)
         conn.commit()
-    ticket.done = cursor["complete"]
+    ticket.done = _cursor_complete(cursor)
     store._short_body_ticket = ticket
     return {"state": "active", "rev": result.rev, "workspace": key, "epoch": epoch}
 
 
-def activate_workspace(root: Path, store, *, layout: RuntimeLayout):
+def activate_workspace(root: Path, store, *, layout: RuntimeLayout, cycle_generation=0):
     """每个工作区的写入句柄须在发布门内取得自己的票；重启后显式重验，不从路径推测激活。"""
     discovery = discover_runtime_processes(layout, inventory_factory=HostInventory)
     if (type(discovery) is not FenceResult or discovery.status != "ready" or discovery.old
@@ -155,6 +179,8 @@ def activate_workspace(root: Path, store, *, layout: RuntimeLayout):
         if main != root and not _generation(main, require_ticket=False):
             return _refused("LOCAL_STORE_MAIN_GENERATION_REQUIRED")
         with sqlite_owner_lane(root):
+            if cycle_generation:
+                return _bind(root, store, epoch, cycle_generation)
             return _bind(root, store, epoch)
     except state.OwnerStateError as exc:
         return _refused(exc.code)
@@ -375,9 +401,15 @@ def _retire_one(page, row):
 
 def _scan(store, ticket, conn, pins, plan, budget, idle):
     cursor = ticket.check_local(store, conn)
-    if cursor["complete"]:
+    if _cursor_complete(cursor):
         ticket.done = True
         return {"state": "complete", "checked": 0}
+    # 完成位不能吞掉未决行。证据不成对时交给原退避，不能用下一行覆盖。
+    pending = cursor["pending"]
+    if ((pending is None and "pending_version" in cursor)
+            or (pending is not None and (not isinstance(pending, list) or len(pending) != 5))):
+        raise ValueError("invalid_short_body_cursor")
+    cursor["complete"] = False
     proof = _proof(store, conn, plan)
     # 旧片可能已摘掉正文甚至旁锁，先接住未被后继断点覆盖的最后一件。
     short_body_inventory.track_pending(conn, cursor)
@@ -386,6 +418,8 @@ def _scan(store, ticket, conn, pins, plan, budget, idle):
     where, args = ("", ()) if cursor["after"] is None else ("AND rowid>?", (cursor["after"],))
     rows = conn.execute(f"SELECT rowid AS scan_id,* FROM records WHERE rowid<=? {where} ORDER BY rowid LIMIT ?",
                         (cursor["through"], *args, max(0, budget.max_entries - budget.entries))).fetchall()
+    if pending is not None and (not rows or rows[0]["scan_id"] != pending[0]):
+        raise ValueError("invalid_short_body_cursor")
     checked = 0
     paused = False
     reserve = 0.0
@@ -422,7 +456,7 @@ def _scan(store, ticket, conn, pins, plan, budget, idle):
     if not paused or (conn.in_transaction and conn.execute("PRAGMA data_version").fetchone()[0] == page.version):
         _save(conn, cursor)
         conn.commit()
-    ticket.done = cursor["complete"]
+    ticket.done = _cursor_complete(cursor)
     status = "complete" if ticket.done else "yielded" if paused else "more"
     return {"state": status, "after": cursor["after"],
             "checked": checked, "bytes": budget.size, "counts": dict(page.counts)}
@@ -516,7 +550,7 @@ def _activation_error(exc, stage):
 
 
 def retire_owner_short_bodies(root: Path, store, *, now: datetime):
-    """维护方每库调用一片，已完成只读内存。上界固定，回导删除断点，下一代重新取上界。"""
+    """每库每访一片；轮内上界固定，下一轮只由维护入口重新绑定。"""
     ticket = getattr(store, "_short_body_ticket", None)
     if not ticket or ticket.root != root or ticket.db != store.db_path:
         return _refused("LOCAL_STORE_NOT_ACTIVATED")
@@ -721,6 +755,7 @@ class WorkspacePass:
     plan: _WorkspacePlan = field(default_factory=_WorkspacePlan)
     retry: bool = False
     projection_waits: dict[Path, str] = field(default_factory=dict)
+    cycle_generation: int = 0
 
     def _reject(self, path, reason, *, readable=True):
         if reason == _RETRY:
@@ -756,6 +791,9 @@ class WorkspacePass:
         paths = _workspaces(root)
         if not paths:
             return "idle"
+        if len(paths) != 1:
+            # 多库维持原调度，不把整户的日复查都重复交给第一库。
+            self.cycle_generation = 0
         candidates = []
         for path in self.plan.order(paths):
             _, due, had_metadata = self.plan.held.get(path, (0, 0, False))
@@ -775,9 +813,14 @@ class WorkspacePass:
                     # 只可提前拒绝。下方仍用本次实取的保护集重核，删除事务内也要再核。
                     waiting = large and not records._projection_ready(conn, None)
                     raw = _read_local_state(conn, records.SHORT_BODY_CURSOR)
-                    complete = False if raw is None else json.loads(raw)["complete"]
-                    if type(complete) is not bool:
-                        raise ValueError("invalid_short_body_cursor")
+                    complete = False
+                    if raw is not None:
+                        cursor = json.loads(raw)
+                        complete = _cursor_complete(cursor)
+                        if _owes_round(cursor, self.cycle_generation):
+                            # 旧轮尚未结束时先续旧片，完成后仍欠一次绑定，不能在本拍多取一片。
+                            self.more = not complete
+                            complete = False
                 # 包含离开只读上下文时的代际复核；失败的库不能被选中。
                 if waiting:
                     self.projection_waits[path] = "LOCAL_STORE_PROJECTION_PENDING"
@@ -883,7 +926,7 @@ def activate_stores(root, *, ready, proof_for, deadline_s, work):
             return result(exc.code)
         except _STORE_ERRORS as exc:
             return deferred(_activation_error(exc, "open"))
-        bound = activate_workspace(root, store, layout=work.layout)
+        bound = activate_workspace(root, store, layout=work.layout, cycle_generation=work.cycle_generation)
         if bound["state"] != "active":
             return deferred(bound["reason"])
         # 热来源要求重核时，None 表示本片进通道后领独立新令牌；跨片仍交还共享批续进。
