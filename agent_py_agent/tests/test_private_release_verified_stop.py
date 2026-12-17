@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import select
 import signal
 import subprocess
 import time
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -55,11 +57,10 @@ class _Poll:
 
     def poll(self, milliseconds):
         assert 0 <= milliseconds <= 10_000
-        if self.case.handles[self.fd] in self.case.exited:
-            return [(self.fd, select.POLLIN)]
-        if milliseconds:
+        handle = self.case.handles[self.fd]
+        if handle not in self.case.ended and milliseconds:
             self.case.clock.sleep(milliseconds / 1000)
-        return []
+        return [(self.fd, select.POLLIN)] if handle in self.case.ended else []
 
 
 class _Services:
@@ -78,16 +79,21 @@ class _Services:
         self.uid = self.root.stat().st_uid
         self.clock = _Clock()
         self.kernel, self.handles = {}, {}
-        self.exited, self.zombies, self.unknown = set(), set(), set()
+        self.ended, self.zombies, self.unknown = set(), set(), set()
         self.commands, self.sent, self.opened = [], [], []
         self.systemd = False
         self.stop_code, self.start_code = None, 0
+        self.stop_codes = {}
+        self.summary = ''
         self.on_stop = lambda: None
         self.on_start = lambda: None
-        self.on_term = self.exited.add
+        self.on_term = self.exit
+
+    def spawn_fake(self, pid, birth, *, executable=None):
+        self.kernel[pid] = (self.uid, str(executable or self.exe), str(birth), 0)
 
     def register(self, role, pid, birth=50000):
-        self.kernel[pid] = (self.uid, str(self.exe), str(birth), 0)
+        self.spawn_fake(pid, birth)
         record = {'kind': 'my-agent-supervisor' if role == 'supervisor' else 'my-agent-gateway',
                   'pid': pid, 'host_id': 'test-host', 'start_time': birth}
         if role == 'gateway':
@@ -100,54 +106,64 @@ class _Services:
         path.write_text(json.dumps(record))
         return path
 
-    def running_pid(self, path, **_):
-        if path.is_file():
-            pid = json.loads(path.read_text())['pid']
-            if pid not in self.exited:
-                return pid
-        return None
+    def alive(self, pid):
+        return pid in self.kernel and (pid, self.kernel[pid]) not in self.ended
 
-    def running_report(self, record):
-        pid = record['pid']
-        if record.get('host_id') != 'test-host':
-            return daemon_control.RunningPidReport(None, {'reason': 'foreign_host'})
-        return daemon_control.RunningPidReport(None if pid in self.exited else pid)
+    def birth(self, pid, _registered):
+        return int(self.kernel[pid][2]) if self.alive(pid) else None
+
+    def probe(self, pid, sig):
+        assert sig == 0
+        if not self.alive(pid):
+            raise ProcessLookupError(errno.ESRCH, 'synthetic process absent')
+
+    def kernel_identity(self, pid):
+        return self.kernel[pid] if self.alive(pid) and pid not in self.zombies else None
 
     def live(self, identity):
         pid = identity['pid']
         if pid in self.unknown or identity['host_id'] != 'test-host':
             return None
-        return (pid not in self.exited | self.zombies and pid in self.kernel
-                and self.kernel[pid][2] == str(identity['start_time']))
+        return self.kernel_identity(pid) is not None and self.birth(pid, None) == identity['start_time']
+
+    def exit(self, pid):
+        self.ended.add((pid, self.kernel[pid]))
 
     def open_pidfd(self, pid):
+        assert self.kernel_identity(pid) is not None
         fd = len(self.opened) + 200
         self.opened.append(pid)
-        self.handles[fd] = pid
+        self.handles[fd] = pid, self.kernel[pid]
         return fd
 
     def send(self, fd, sig):
-        pid = self.handles[fd]
+        pid, bound = self.handles[fd]
+        assert self.kernel_identity(pid) == bound
         self.sent.append((pid, sig, self.clock.monotonic(), fd))
         if sig == signal.SIGTERM:
             self.on_term(pid)
         else:
             assert sig == signal.SIGKILL
-            self.exited.add(pid)
+            self.exit(pid)
 
     def run(self, command, **kwargs):
         assert command[0] == str(self.prefix / 'bin/my-agent-preview')
         operation = ' '.join(command[1:3])
         self.commands.append(operation)
         if command[2] in ('stop', 'supervisor-stop'):
+            assert kwargs['timeout'] == 15
             self.on_stop()
-            if self.stop_code is None:
+            code = self.stop_codes.get(operation, self.stop_code)
+            if code is None:
                 raise subprocess.TimeoutExpired(command, kwargs['timeout'])
-            return subprocess.CompletedProcess(command, self.stop_code)
+            return subprocess.CompletedProcess(command, code)
         if command[2] == 'supervisor-start':
             self.on_start()
             return subprocess.CompletedProcess(command, self.start_code)
         return subprocess.CompletedProcess(command, 0)
+
+
+_CLEANUP = installer.cleanup_orphan_background_processes
 
 
 @pytest.fixture
@@ -156,9 +172,14 @@ def svc(tmp_path, monkeypatch):
     monkeypatch.setattr(installer, '_update_service_paths', lambda _: case.paths)
     monkeypatch.setattr(installer, '_supervisor_unit_state', lambda _: (case.systemd, 'test.service'))
     monkeypatch.setattr(installer, '_control_supervisor_unit', lambda action, _: case.commands.append('unit ' + action))
-    monkeypatch.setattr(installer, '_update_blocking_sessions', lambda _: '')
-    monkeypatch.setattr(installer, 'cleanup_orphan_background_processes', lambda *a, **kw: case.commands.append('cleanup'))
-    monkeypatch.setattr(installer, '_process_identity', case.kernel.get)
+    monkeypatch.setattr(installer, '_update_blocking_sessions', lambda _: case.summary)
+
+    def cleanup(prefix, **_):
+        assert prefix == case.prefix
+        case.commands.append('cleanup')
+
+    monkeypatch.setattr(installer, 'cleanup_orphan_background_processes', cleanup)
+    monkeypatch.setattr(installer, '_process_identity', case.kernel_identity)
     monkeypatch.setattr(installer, '_open_pidfd', case.open_pidfd)
     monkeypatch.setattr(installer, '_send_pidfd_signal', case.send)
     monkeypatch.setattr(installer, 'time', case.clock)
@@ -170,13 +191,36 @@ def svc(tmp_path, monkeypatch):
                         sysconf=lambda _: 100, path=os.path))
     monkeypatch.setattr(installer, 'subprocess', SimpleNamespace(run=case.run, TimeoutExpired=subprocess.TimeoutExpired,
                         SubprocessError=subprocess.SubprocessError))
-    monkeypatch.setattr(gateway_parts, 'is_pid_alive', lambda pid: pid in case.kernel and pid not in case.exited)
-    monkeypatch.setattr(daemon_control, 'get_running_pid', case.running_pid)
-    monkeypatch.setattr(daemon_control, 'check_running_pid_record', case.running_report)
+    monkeypatch.setattr(gateway_parts, 'is_pid_alive', case.alive)
+    monkeypatch.setattr(daemon_control, '_is_pid_alive', case.alive)
+    monkeypatch.setattr(daemon_control, 'process_host_id', lambda: 'test-host')
+    monkeypatch.setattr(daemon_control, '_process_start_observation', case.birth)
+    monkeypatch.setattr(daemon_control, 'os', SimpleNamespace(name='posix', kill=case.probe))
+    monkeypatch.setattr(daemon_control, '_flocked_sidecar', lambda _: nullcontext())
+    monkeypatch.setattr(daemon_control, 'linux_process_exited', case.zombies.__contains__)
     monkeypatch.setattr(daemon_metadata, 'process_identity_is_live', case.live)
     monkeypatch.setattr(process_identity, 'linux_process_exited', case.zombies.__contains__)
     yield case
     assert not case.handles
+
+
+def _use_fake_orphan_discovery(svc, monkeypatch):
+    """Run the real legacy selector with no process-table access or actual signal."""
+    def details(pid):
+        identity = svc.kernel_identity(pid)
+        return None if identity is None else {'pid': pid, 'ppid': 1, 'tty_nr': identity[3],
+                                              'interactive': identity[3] != 0, 'cmdline': 'synthetic'}
+
+    def inspect(prefix):
+        assert prefix == svc.prefix
+        return [row for pid in svc.kernel if (row := details(pid)) is not None]
+
+    monkeypatch.setattr(installer, 'cleanup_orphan_background_processes', _CLEANUP)
+    monkeypatch.setattr(installer, 'inspect_active_processes', inspect)
+    monkeypatch.setattr(installer, '_process_details', details)
+    monkeypatch.setattr(installer, '_installer_ancestors', lambda: {810, 811})
+    monkeypatch.setattr(installer, '_wrapper_identity', lambda *_: None)
+    monkeypatch.setattr(installer, '_sleeping_wrapper_targets', lambda *_: {})
 
 
 def test_adapter_timeout_stops_original_and_restores_channel(svc):
@@ -207,33 +251,150 @@ def test_failed_commands_stop_watchdog_before_adapter_and_gateway(svc):
     assert [(pid, sig) for pid, sig, *_ in svc.sent] == [(pid, signal.SIGTERM) for pid in (701, 702, 703)]
 
 
-@pytest.mark.parametrize('reason', ['state_birth', 'state_kind', 'state_pid', 'other_host', 'other_kind',
-                                    'unknown', 'not_owned', 'no_handle', 'new_generation'])
-def test_unverified_adapter_still_refuses_without_signalling(svc, reason, monkeypatch):
+@pytest.mark.parametrize('reason', ['state_birth', 'state_kind', 'state_pid', 'other_kind',
+                                    'unknown', 'outside_release', 'no_handle'])
+def test_unverified_adapter_runs_old_stop_and_keeps_its_legacy_result(svc, reason, monkeypatch):
     path = svc.register('adapter', 701)
     state = svc.root / 'adapter_state.json'
     if reason.startswith('state_'):
         field, bad = {'state_birth': ('start_time', 50001), 'state_kind': ('kind', 'other'),
                       'state_pid': ('pid', 702)}[reason]
         state.write_text(json.dumps({**json.loads(state.read_text()), field: bad}))
-    elif reason in ('other_host', 'other_kind'):
-        key = 'host_id' if reason == 'other_host' else 'kind'
-        path.write_text(json.dumps({**json.loads(path.read_text()), key: 'other'}))
+    elif reason == 'other_kind':
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'kind': 'other'}))
     elif reason == 'unknown':
         svc.unknown.add(701)
-    elif reason == 'not_owned':
-        svc.kernel[701] = (svc.uid + 1, *svc.kernel[701][1:])
-    elif reason == 'no_handle':
+    elif reason == 'outside_release':
+        svc.spawn_fake(701, 50000, executable=svc.prefix / 'other' / 'python')
+    else:
         def unsupported(_):
             raise ValueError('pidfd unavailable')
 
         monkeypatch.setattr(installer, '_open_pidfd', unsupported)
-    else:
-        svc.on_stop = lambda: svc.register('adapter', 702, 50010)
-    with pytest.raises(ValueError, match='原实例服务控制未完成：adapter stop'):
+    with pytest.raises(ValueError, match='原实例服务控制未完成：adapter stop.*遗留进程清理后仍在运行'):
         installer.update_services(svc.prefix)
-    assert not svc.sent and 'cleanup' not in svc.commands
+    assert not svc.sent and svc.commands == ['adapter stop', 'gateway stop', 'cleanup', 'adapter start']
     assert path.exists() and not (svc.root / 'maintenance_lock.json').exists()
+
+
+def test_old_success_is_not_refused_if_the_advisory_handle_close_fails(svc, monkeypatch):
+    svc.stop_code = 0
+    svc.register('gateway', 701)
+    svc.on_stop = lambda: svc.exit(701)
+
+    def close(descriptor):
+        svc.handles.pop(descriptor)
+        raise OSError('synthetic close error')
+
+    monkeypatch.setattr(installer.os, 'close', close)
+    assert installer.update_services(svc.prefix) == (True, False, 'all')
+    assert svc.commands == ['gateway stop', 'cleanup'] and not svc.sent
+
+
+def test_non_linux_stop_neither_reads_for_fallback_nor_uses_linux_zombie_probe(svc, monkeypatch):
+    svc.register('gateway', 701)
+    svc.stop_code = 0
+
+    def invalid(*args, **kwargs):
+        pytest.fail('non-Linux must not perform a Linux-only observation')
+
+    monkeypatch.setattr(installer, 'sys', SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(nofollow_fs, 'read_bytes_snapshot_beneath', invalid)
+    monkeypatch.setattr(process_identity, 'linux_process_exited', invalid)
+    assert installer.update_services(svc.prefix) == (True, False, 'all')
+    assert svc.commands == ['gateway stop', 'cleanup'] and not svc.opened and not svc.sent
+
+
+def test_unverified_live_reaches_its_successful_old_stop(svc):
+    svc.stop_code = 0
+    svc.register('gateway', 701)
+    svc.spawn_fake(701, 50000, executable=svc.prefix / 'outside-release')
+    svc.on_stop = lambda: svc.exit(701)
+    assert installer.update_services(svc.prefix) == (True, False, 'all')
+    assert svc.commands == ['gateway stop', 'cleanup'] and not svc.opened and not svc.sent
+
+
+def test_stale_record_for_unrelated_live_process_does_not_block_update(svc, monkeypatch):
+    path = svc.register('gateway', 701)
+    svc.spawn_fake(701, 50001, executable=svc.prefix / 'unrelated-program')
+    _use_fake_orphan_discovery(svc, monkeypatch)
+    assert installer.update_services(svc.prefix) == (False, False, 'all')
+    assert svc.alive(701) and not path.exists() and not svc.opened and not svc.sent
+    assert svc.commands == ['gateway stop']
+
+
+@pytest.mark.parametrize('platform', ['linux', 'darwin'])
+@pytest.mark.parametrize('stop_code', [2, None], ids=['nonzero', 'timeout'])
+@pytest.mark.parametrize('exits_after_cleanup', [False, True])
+def test_legacy_gateway_failure_decides_after_cleanup(svc, monkeypatch, capsys, platform,
+                                                      stop_code, exits_after_cleanup):
+    svc.register('gateway', 701)
+    svc.spawn_fake(701, 50000, executable=svc.prefix / 'outside-release')
+    svc.stop_code = stop_code
+    svc.paths.stop_request.write_text('{}')
+    monkeypatch.setattr(installer, 'sys', SimpleNamespace(platform=platform))
+
+    def cleanup(prefix):
+        assert prefix == svc.prefix and svc.commands == ['gateway stop']
+        svc.commands.append('cleanup')
+        if exits_after_cleanup:
+            svc.exit(701)
+
+    monkeypatch.setattr(installer, 'cleanup_orphan_background_processes', cleanup)
+    if exits_after_cleanup:
+        assert installer.update_services(svc.prefix) == (True, False, 'all')
+        assert '已确认原进程已退出，继续离线更新' in capsys.readouterr().out
+        assert svc.commands == ['gateway stop', 'cleanup']
+        assert not svc.paths.pid.exists() and not svc.paths.stop_request.exists()
+        assert (svc.root / 'maintenance_lock.json').is_file()
+    else:
+        with pytest.raises(ValueError, match='原实例服务控制未完成：gateway stop.*遗留进程清理后仍在运行') as error:
+            installer.update_services(svc.prefix)
+        assert ('15 秒未返回' if stop_code is None else '退出码 2') in str(error.value)
+        assert svc.commands == ['gateway stop', 'cleanup', 'gateway start']
+        assert svc.paths.pid.exists() and svc.paths.stop_request.exists()
+        assert not (svc.root / 'maintenance_lock.json').exists()
+    assert not svc.sent and not svc.opened
+
+
+@pytest.mark.parametrize('exits_after_cleanup', [False, True])
+def test_legacy_gateway_failure_retains_background_summary(svc, monkeypatch, capsys, exits_after_cleanup):
+    svc.register('gateway', 701)
+    svc.unknown.add(701)
+    svc.stop_code = 2
+    svc.summary = '；仍未结束的后台会话 2 个：synthetic-local、synthetic-feishu'
+
+    def cleanup(prefix):
+        assert prefix == svc.prefix
+        if exits_after_cleanup:
+            svc.exit(701)
+
+    monkeypatch.setattr(installer, 'cleanup_orphan_background_processes', cleanup)
+    if exits_after_cleanup:
+        installer.update_services(svc.prefix)
+        result = capsys.readouterr().out
+        assert '已确认原进程已退出，继续离线更新' in result
+    else:
+        with pytest.raises(ValueError, match='遗留进程清理后仍在运行') as error:
+            installer.update_services(svc.prefix)
+        result = str(error.value)
+    assert svc.summary in result and not svc.sent
+
+
+@pytest.mark.parametrize('verified', [False, True])
+def test_adapter_grace_exit_keeps_old_quiet_success(svc, capsys, verified):
+    path = svc.register('adapter', 701)
+    request = svc.root / 'adapter_stop.request'
+    request.write_text('{}')
+    if not verified:
+        svc.unknown.add(701)
+    svc.stop_codes = {'gateway stop': 0}
+    svc.clock.on_sleep = lambda: svc.exit(701) if svc.clock.elapsed >= 0.4 else None
+    assert installer.update_services(svc.prefix) == (False, True, 'feishu')
+    assert svc.commands == ['adapter stop', 'gateway stop', 'cleanup'] and not svc.sent
+    assert 0.4 <= svc.clock.elapsed <= 2
+    assert not path.exists() and not request.exists()
+    assert '旧版停止命令未正常完成' not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('change', ['unknown', 'reused', 'missing', 'rewritten', 'changed_state'])
@@ -254,7 +415,7 @@ def test_no_kill_without_an_unchanged_live_registration_and_no_exit_from_a_missi
             (svc.root / 'adapter_state.json').write_text('{}')
 
     svc.on_term = mutate
-    with pytest.raises(ValueError, match='原实例服务控制未完成：adapter stop'):
+    with pytest.raises(ValueError, match='原实例服务控制未完成：adapter stop.*遗留进程清理后仍在运行'):
         installer.update_services(svc.prefix)
     assert [sig for _, sig, *_ in svc.sent] == [signal.SIGTERM]
     assert 'cleanup' not in svc.commands
@@ -268,19 +429,20 @@ def test_zombie_cannot_block_or_be_restored(svc, role):
     assert not path.exists() and not svc.sent
 
 
-def test_failed_supervisor_stop_is_not_a_gateway_exit(svc):
+def test_unverified_supervisor_stop_keeps_old_optional_stop_semantics(svc, capsys):
     svc.register('supervisor', 701)
     svc.unknown.add(701)
-    with pytest.raises(ValueError, match='原实例服务控制未完成：gateway supervisor-stop'):
-        installer.update_services(svc.prefix)
-    assert not svc.sent and 'cleanup' not in svc.commands
+    svc.stop_codes = {'gateway stop': 0}
+    assert installer.update_services(svc.prefix) == (False, False, 'all', True, False, 'test.service')
+    assert not svc.sent and svc.commands == ['gateway supervisor-stop', 'gateway stop', 'cleanup']
+    assert 'Supervisor停止命令未成功，继续原服务停止与遗留进程核验' in capsys.readouterr().out
 
 
 def test_descriptor_exit_survives_unlink_but_not_a_live_replacement(svc):
     path = svc.register('adapter', 701)
 
     def replace(pid):
-        svc.exited.add(pid)
+        svc.exit(pid)
         path.unlink()
         svc.register('adapter', 702)
 
@@ -288,7 +450,7 @@ def test_descriptor_exit_survives_unlink_but_not_a_live_replacement(svc):
     with pytest.raises(ValueError, match='原实例服务控制未完成：adapter stop'):
         installer.update_services(svc.prefix)
     assert [item[0] for item in svc.sent] == [701]
-    assert 'cleanup' not in svc.commands and svc.running_pid(path) == 702
+    assert json.loads(path.read_text())['pid'] == 702 and svc.alive(702)
 
 
 def test_removed_record_requires_a_readable_descriptor(svc):
@@ -296,7 +458,7 @@ def test_removed_record_requires_a_readable_descriptor(svc):
 
     def shutdown(pid):
         path.unlink()
-        svc.exited.add(pid)
+        svc.exit(pid)
 
     svc.on_term = shutdown
     assert installer.update_services(svc.prefix) == (False, True, 'feishu')
@@ -309,40 +471,34 @@ def test_unit_may_already_have_stopped_the_bound_watchdog(svc, monkeypatch):
 
     def control(action, _):
         svc.commands.append('unit ' + action)
-        svc.exited.add(701)
+        svc.exit(701)
         path.unlink()
 
     monkeypatch.setattr(installer, '_control_supervisor_unit', control)
     state = installer.update_services(svc.prefix)
     assert state[3:5] == (True, True)
-    assert svc.commands == ['unit stop', 'gateway stop', 'cleanup']
+    assert svc.commands == ['unit stop', 'gateway supervisor-stop', 'gateway stop', 'cleanup']
     assert not svc.sent
 
 
-@pytest.mark.parametrize('replacement', [False, True])
-def test_exited_original_may_leave_its_record_but_may_not_authorize_a_new_watchdog(svc, monkeypatch, replacement):
+def test_new_watchdog_is_not_a_fallback_target_after_unit_stop(svc, monkeypatch):
     svc.systemd = True
-    path = svc.register('supervisor', 701)
+    svc.register('supervisor', 701)
 
     def control(action, _):
+        svc.commands.append('unit ' + action)
         if action == 'stop':
-            svc.exited.add(701)
-            if replacement:
-                svc.register('supervisor', 702)
+            svc.exit(701)
+            svc.register('supervisor', 702)
 
     monkeypatch.setattr(installer, '_control_supervisor_unit', control)
-    if replacement:
-        with pytest.raises(ValueError, match='原实例服务控制未完成：gateway supervisor-stop'):
-            installer.update_services(svc.prefix)
-        assert svc.running_pid(path) == 702 and 'cleanup' not in svc.commands
-    else:
-        assert installer.update_services(svc.prefix)[3:5] == (True, True)
-        assert not path.exists()
-    assert 'gateway supervisor-stop' not in svc.commands and not svc.sent
+    with pytest.raises(ValueError, match='原实例服务控制未完成：gateway supervisor-stop'):
+        installer.update_services(svc.prefix)
+    assert 'gateway supervisor-stop' in svc.commands and svc.alive(702) and not svc.sent
 
 
 @pytest.mark.parametrize('phase', ['unit', 'cli', 'initially_absent'])
-def test_changed_or_new_registration_before_command_cannot_be_targeted(svc, monkeypatch, phase):
+def test_new_observation_does_not_gate_a_successful_legacy_command(svc, monkeypatch, phase):
     svc.stop_code, svc.systemd = 0, phase == 'unit'
     if phase != 'initially_absent':
         svc.register('gateway', 701)
@@ -354,10 +510,10 @@ def test_changed_or_new_registration_before_command_cannot_be_targeted(svc, monk
             svc.register('gateway', 702)
 
     monkeypatch.setattr(installer, '_maintenance_lock', changed)
-    with pytest.raises(ValueError, match='原实例服务控制未完成：gateway stop'):
-        installer.update_services(svc.prefix)
-    assert not set(svc.commands).intersection(('unit stop', 'gateway stop', 'cleanup'))
-    assert not svc.sent and svc.running_pid(svc.paths.pid) == 702
+    installer.update_services(svc.prefix)
+    assert ('unit stop' in svc.commands) == svc.systemd
+    assert svc.commands[-2:] == ['gateway stop', 'cleanup']
+    assert not svc.sent
 
 
 @pytest.mark.parametrize('event', [select.POLLERR, select.POLLNVAL, select.POLLHUP, select.POLLIN | select.POLLERR])
@@ -388,8 +544,8 @@ def test_deadline_after_kill_is_not_exit_evidence(svc, monkeypatch):
     assert svc.clock.elapsed == pytest.approx(22) and 'cleanup' not in svc.commands
 
 
-@pytest.mark.parametrize('failure', ['denied', 'foreign_owner', 'undated'])
-def test_untrusted_record_is_not_an_empty_service_slot(svc, monkeypatch, failure):
+@pytest.mark.parametrize('failure', ['denied', 'foreign_owner', 'undated', 'malformed'])
+def test_untrusted_fallback_snapshot_cannot_refuse_old_cli_success(svc, monkeypatch, failure):
     path = svc.register('gateway', 701)
     original = nofollow_fs.read_bytes_snapshot_beneath
 
@@ -403,37 +559,74 @@ def test_untrusted_record_is_not_an_empty_service_slot(svc, monkeypatch, failure
                                st_mtime_ns=0 if failure == 'undated' else actual.stat.st_mtime_ns)
         return SimpleNamespace(content=actual.content, parents=actual.parents, stat=info)
 
-    monkeypatch.setattr(nofollow_fs, 'read_bytes_snapshot_beneath', snapshot)
-    with pytest.raises(ValueError, match='gateway.pid'):
-        installer.update_services(svc.prefix)
-    assert not svc.commands and not svc.sent and path.exists()
-
-
-def test_reused_number_in_orphan_selection_fails_before_cleanup(svc, monkeypatch):
-    svc.register('gateway', 701)
-
-    def cleanup(_, *, stopped):
-        installer._recheck_stopped_services(stopped, {701: ('new',)})
-        pytest.fail('新占用者不能进入清理')
-
-    monkeypatch.setattr(installer, 'cleanup_orphan_background_processes', cleanup)
-    with pytest.raises(ValueError, match='原实例服务控制未完成：gateway stop'):
-        installer.update_services(svc.prefix)
-    assert [(pid, sig) for pid, sig, *_ in svc.sent] == [(701, signal.SIGTERM)]
-
-
-@pytest.mark.parametrize('role', ['supervisor', 'gateway', 'adapter'])
-def test_new_metadata_after_success_never_enters_cleanup(svc, role):
     svc.stop_code = 0
-    svc.on_stop = lambda: svc.register(role, 701)
-    with pytest.raises(ValueError, match='原实例服务控制未完成'):
+    if failure == 'malformed':
+        path.write_text('{')
+    else:
+        monkeypatch.setattr(nofollow_fs, 'read_bytes_snapshot_beneath', snapshot)
+    installer.update_services(svc.prefix)
+    assert svc.commands == ['gateway stop', 'cleanup'] and not svc.opened and not svc.sent
+
+
+@pytest.mark.parametrize('bound', [False, True])
+def test_reused_pid_excluded_from_old_cleanup_but_owned_orphan_still_cleaned(svc, monkeypatch, bound):
+    svc.register('gateway', 701)
+    svc.spawn_fake(799, 50002)
+
+    def exited_then_reused(pid):
+        svc.exit(pid)
+        if pid == 701:
+            svc.spawn_fake(pid, 50001)
+
+    if bound:
+        svc.on_term = exited_then_reused
+    else:
+        svc.spawn_fake(701, 50001)
+    _use_fake_orphan_discovery(svc, monkeypatch)
+    with pytest.raises(ValueError, match='遗留后台进程清理未完成，活动 PID: .701.'):
         installer.update_services(svc.prefix)
-    assert not svc.sent and 'cleanup' not in svc.commands
+    expected = [(701, signal.SIGTERM)] if bound else []
+    assert [(pid, sig) for pid, sig, *_ in svc.sent] == [*expected, (799, signal.SIGTERM)]
+    assert svc.alive(701) and not svc.alive(799)
+
+    # The exception cannot leak a prior generation's exclusion into unrelated legacy work.
+    assert installer.cleanup_orphan_background_processes(svc.prefix, timeout=0)[0]['pid'] == 701
+    assert not svc.alive(701)
 
 
-def test_changed_unit_registration_does_not_stop_a_different_unit(svc, monkeypatch):
-    svc.systemd = True
+def test_new_slot_pid_is_not_a_cleanup_target_without_original_binding(svc, monkeypatch):
+    svc.register('gateway', 701)
+    svc.unknown.add(701)
+    svc.spawn_fake(799, 50002)
+
+    def new_service():
+        svc.exit(701)
+        svc.register('gateway', 702, 50001)
+
+    svc.on_stop = new_service
+    _use_fake_orphan_discovery(svc, monkeypatch)
+    with pytest.raises(ValueError, match='遗留后台进程清理未完成，活动 PID: .702.'):
+        installer.update_services(svc.prefix)
+    assert [(pid, sig) for pid, sig, *_ in svc.sent] == [(799, signal.SIGTERM)]
+    assert svc.alive(702) and not svc.alive(799)
+
+
+def test_successful_legacy_cleanup_context_does_not_leak(svc, monkeypatch):
+    svc.stop_code = 0
+    svc.register('gateway', 701)
+    svc.on_stop = lambda: svc.exit(701)
+    _use_fake_orphan_discovery(svc, monkeypatch)
+    assert installer.update_services(svc.prefix) == (True, False, 'all')
+    assert not svc.sent
+    svc.spawn_fake(701, 50001)
+    assert installer.cleanup_orphan_background_processes(svc.prefix, timeout=0)[0]['pid'] == 701
+    assert not svc.alive(701)
+
+
+def test_unit_stop_keeps_original_registered_unit_selection(svc, monkeypatch):
+    svc.systemd, svc.stop_code = True, 0
     lock = installer._maintenance_lock
+    observed = []
 
     def replace(root, *, remove=False):
         lock(root, remove=remove)
@@ -441,17 +634,9 @@ def test_changed_unit_registration_does_not_stop_a_different_unit(svc, monkeypat
             (root / 'supervisor_service.json').write_text('{"unit_name":"other.service"}')
 
     monkeypatch.setattr(installer, '_maintenance_lock', replace)
-    with pytest.raises(ValueError, match='Supervisor 用户服务登记已变'):
-        installer.update_services(svc.prefix)
-    assert not svc.sent and 'unit stop' not in svc.commands and 'cleanup' not in svc.commands
-
-
-def test_wrong_kernel_birth_does_not_route_through_the_old_cli(svc):
-    svc.register('gateway', 701)
-    svc.kernel[701] = (svc.uid, str(svc.exe), '50001', 0)
-    with pytest.raises(ValueError, match='原实例服务控制未完成：gateway stop'):
-        installer.update_services(svc.prefix)
-    assert not svc.commands and not svc.sent and svc.paths.pid.exists()
+    monkeypatch.setattr(installer, '_control_supervisor_unit', lambda action, unit: observed.append((action, unit)))
+    assert installer.update_services(svc.prefix) == (False, False, 'all', False, True, 'test.service')
+    assert observed == [('stop', 'test.service')] and not svc.sent
 
 
 def test_old_cli_success_does_not_request_a_fallback(svc):
