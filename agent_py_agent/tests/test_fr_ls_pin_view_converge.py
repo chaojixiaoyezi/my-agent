@@ -5,6 +5,7 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -38,10 +39,10 @@ def _run(home, name, ref, *, text=""):
     return path
 
 
-def _call(home, batch, *, size=8 << 20, entries=128):
+def _call(home, batch, *, size=8 << 20, entries=128, config=None):
     errors = []
     budget = RetentionScanBudget(entries, size, float("inf"))
-    result = scan.current_retention_pins(home, (), errors, now=NOW, scan_budget=budget, batch=batch)
+    result = scan.current_retention_pins(home, (), errors, now=NOW, scan_budget=budget, batch=batch, config=config)
     assert not errors
     assert budget.size <= size
     return result
@@ -70,10 +71,11 @@ def test_cold_corpus_needs_one_byte_pass_within_360_slices(owner):
     assert expected <= _finish(owner, object(), size=1024, calls=360).ids
 
 
-def test_new_caller_uses_one_commit_sweep_not_full_verification(owner, monkeypatch):
+@pytest.mark.parametrize("planner_config", [False, True], ids=["same-config", "equivalent-planner-config"])
+def test_new_caller_uses_one_commit_sweep_not_full_verification(owner, monkeypatch, planner_config):
     path = _run(owner, "old", "retained")
     _cool()
-    assert "retained" in _finish(owner, object()).ids
+    assert "retained" in _finish(owner, object(), config=SimpleNamespace() if planner_config else None).ids
     calls = Counter()
     verify, sweep = scan._PinProjection._verify, scan._PinProjection._sweep
     opened = scan._fingerprint_source
@@ -143,3 +145,22 @@ def test_first_read_while_hot_still_gets_independent_byte_proof(owner, monkeypat
     monkeypatch.setattr(scan._PinProjection, "_chunks", read)
     assert "protected" in _finish(owner, object()).ids
     assert observed[False] >= 1 and observed[True] >= 1
+
+
+def test_different_bound_switch_cannot_take_new_batch_shortcut(owner, monkeypatch):
+    _run(owner, "switch", "preserved")
+    _cool()
+    pins = _finish(owner, object())
+    other = SimpleNamespace(memory_curator_enabled=False)
+    assert scan.read_live_extraction_switch(owner, other) != pins.curator_switch
+    visits = []
+    previous = scan._PinProjection._verify
+
+    def verify(self):
+        visits.append(True)
+        yield from previous(self)
+
+    monkeypatch.setattr(scan._PinProjection, "_verify", verify)
+    result, complete = _call(owner, object(), config=other)
+    assert visits or not complete
+    assert not complete or "preserved" in result.ids

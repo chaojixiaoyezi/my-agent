@@ -2063,6 +2063,15 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 clean = False
         return clean
 
+    def _can_commit_new_batch(self, config):
+        """Only share a debt-free, complete publication under its actual extraction-switch generation."""
+        if (not self.settled or not self.value[1] or self.hot_count or self.retry_units or self.removed_roots
+                or self.directory_removals or self.directory_additions or self.journal_appends or self.trash_additions):
+            return False
+        switch = self.value[0].curator_switch
+        return (switch is not None and switch.state != "unknown"
+                and read_live_extraction_switch(self.home, config) == switch)
+
     # LLM: 同一执行调用已全量核验并发布后，下一动作删除前只同步stat全部来源，不跨暂停：本批登记的删除须仍消失，
     #   自产会话回收容器先同步读墓碑判Curator依赖、退休账只认本动作那一行追加，所在目录按精确增删差分重列；
     #   已接受但未沉降的自产墓碑在本扫同步复读；任一代次变化、单元失效，或正文未在冷态或本扫核过的来源都使本批停下。
@@ -6213,11 +6222,7 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
         # complete publication only after the same fresh commit proof; unresolved/hot
         # units and outstanding retirements still need the full settlement machinery.
         batched = batch is not None and snapshot.value is not None and (
-            snapshot.verified_batch is batch or
-            (snapshot.settled and snapshot.value[1] and snapshot.config is config
-             and not snapshot.hot_count and not snapshot.retry_units and not snapshot.removed_roots
-             and not snapshot.directory_removals and not snapshot.directory_additions
-             and not snapshot.journal_appends and not snapshot.trash_additions))
+            snapshot.verified_batch is batch or snapshot._can_commit_new_batch(config))
         if batched:
             if budget.exhausted():
                 return _RetentionPins(owner, complete=False), False
