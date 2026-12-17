@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2107,
+  "count": 2114,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4970,6 +4970,62 @@
       "unit": "%",
       "category": "比例阈值",
       "description": "compact 地标：窗口占最近记录的 10%：控制裁剪比例。"
+    },
+    {
+      "name": "_COMPACT_POINTER_MAX_FILE_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact_legacy_pointers.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "旧派生指针的单件有效字节上限。"
+    },
+    {
+      "name": "_COMPACT_POINTER_MAX_INTENT_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact_legacy_pointers.py",
+      "value": 2650,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "单个目录可持久化的正向意图大小，三目录共用原有游标额度。"
+    },
+    {
+      "name": "_COMPACT_POINTER_MAX_VETOES",
+      "file": "agent_py_agent/agent/conversation/compact_legacy_pointers.py",
+      "value": 8,
+      "unit": "",
+      "category": "上限预算",
+      "description": "每目录可记住的变化名称数，超额后保留该目录的剩余库存。"
+    },
+    {
+      "name": "_COMPACT_POINTER_PAGE_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact_legacy_pointers.py",
+      "value": 8388608,
+      "unit": "字节",
+      "category": "其它",
+      "description": "每户每页读取的总字节上限。"
+    },
+    {
+      "name": "_COMPACT_POINTER_PAGE_MS",
+      "file": "agent_py_agent/agent/conversation/compact_legacy_pointers.py",
+      "value": 25,
+      "unit": "毫秒",
+      "category": "其它",
+      "description": "单页不再发起新项的墙钟门槛，不是系统调用硬截止。"
+    },
+    {
+      "name": "_COMPACT_POINTER_PAGE_NAMES",
+      "file": "agent_py_agent/agent/conversation/compact_legacy_pointers.py",
+      "value": 128,
+      "unit": "",
+      "category": "其它",
+      "description": "每户单次最多检查的直接目录项。"
+    },
+    {
+      "name": "_COMPACT_POINTER_PUBLISH_RESERVE_SECONDS",
+      "file": "agent_py_agent/agent/conversation/compact_legacy_pointers.py",
+      "value": 0.002,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "给最终摘除与游标发布预留的秒数。"
     },
     {
       "name": "COMPACT_VISION_DIGEST_MAX_REQUESTS",
