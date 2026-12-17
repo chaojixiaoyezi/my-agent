@@ -153,6 +153,10 @@ def _classify_image(
     if resolved.kind == "unrelated":
         return RuntimeProcess(pid, start_ns, None, "unrelated", "")
     match = (arguments or Evidence()).combine(resolved)
+    if (resolved.kind == "target" and resolved.reason == "exec_path"
+            and match.kind == "target" and match.reason == "argv_path"
+            and match.folder == resolved.folder):
+        match = resolved
     for paths, reason in ((mapped, "mapped_file"), (opened, "open_fd"), (launch_paths or (), "inventory")):
         for path in paths:
             match = match.combine(layout.evidence(path, reason))
