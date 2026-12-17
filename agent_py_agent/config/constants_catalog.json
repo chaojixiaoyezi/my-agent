@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2117,
+  "count": 2124,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -252,6 +252,14 @@
       "description": "引用成员最多向下遍历的层数，根层为0。"
     },
     {
+      "name": "FEISHU_NATIVE_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/adapter/feishu_receipt_policy.py",
+      "value": 3600.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "飞书原生消息去重窗；运输和只读取证用同一声明。"
+    },
+    {
       "name": "MAX_MESSAGE_CHARS",
       "file": "agent_py_agent/agent/adapter/feishu_render.py",
       "value": 8000,
@@ -338,6 +346,54 @@
       "unit": "秒",
       "category": "其它",
       "description": "稳定连接超过 60 秒后再断，退避归零重新从 1 秒起步。"
+    },
+    {
+      "name": "_BUSY_RECHECK_SECONDS",
+      "file": "agent_py_agent/agent/adapter/host_delivery_settlement.py",
+      "value": 60,
+      "unit": "秒",
+      "category": "其它",
+      "description": "暂时的本地资源占用不推进到下一次日审；沿现有分钟级维护节拍复查。"
+    },
+    {
+      "name": "_COMMIT_RESERVE_SECONDS",
+      "file": "agent_py_agent/agent/adapter/host_delivery_settlement.py",
+      "value": 0.004,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_GRACE_SECONDS",
+      "file": "agent_py_agent/agent/adapter/host_delivery_settlement.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": "首发原生幂等窗结束后再保留完整一天；每天沿既有维护时钟重新检查存量。"
+    },
+    {
+      "name": "_PAGE_ITEMS",
+      "file": "agent_py_agent/agent/adapter/host_delivery_settlement.py",
+      "value": 64,
+      "unit": "",
+      "category": "其它",
+      "description": "每个物理域每页最多检查 64 个名字、25 毫秒；最后 4 毫秒留给已开始的原子提交和游标。"
+    },
+    {
+      "name": "_PAGE_SECONDS",
+      "file": "agent_py_agent/agent/adapter/host_delivery_settlement.py",
+      "value": 0.025,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_RECORD_BYTES",
+      "file": "agent_py_agent/agent/adapter/host_delivery_settlement.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "其它",
+      "description": "有界单条读取；更大/未知格式的证据始终保留。字节额度包含锁内复核、回执验证和旧件回读。"
     },
     {
       "name": "_DRIFT_AUDIT_INTERVAL_SECONDS",

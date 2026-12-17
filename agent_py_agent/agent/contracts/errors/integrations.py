@@ -231,6 +231,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "平台拒绝向原接收人投递，本次未发送。请核对接收人及可达状态，不自动重发或改投其他人。",
     ),
     error_entry(
+        "DELIVERY_TARGET_MISSING", "orchestration", RecoveryAction.REPAIR_CHANNEL,
+        "当前渠道没有有效的已绑定接收人，本次调用未发送。请确认原接收人的渠道绑定，不要改投其他人。",
+    ),
+    error_entry(
         "CHANNEL_TARGET_INVALID", "orchestration",
         RecoveryAction.REPAIR_CHANNEL,
         "外部通道目标与声明的 ID 类型不匹配；修正结构化路由绑定，不要盲目重发。",

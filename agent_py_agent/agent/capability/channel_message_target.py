@@ -35,14 +35,17 @@ def resolve_message_target(agent: object, channel: str = "") -> tuple[str, str, 
             return '', '', owner_root, 'CHANNEL_TARGET_OUT_OF_SCOPE'
         if requested and requested != actor.channel:
             return '', '', owner_root, 'CHANNEL_TARGET_OUT_OF_SCOPE'
-        target = binding_delivery_target(actor.channel, actor.actor_id, actor.conversation_id,
-            group=getattr(home, 'owner_kind', '') == 'group')
-        return actor.channel, target, owner_root, '' if target else 'CHANNEL_TARGET_INVALID'
+        try:
+            target = binding_delivery_target(actor.channel, actor.actor_id, actor.conversation_id,
+                group=getattr(home, 'owner_kind', '') == 'group')
+        except ValueError:  # 已匹配宿主/owner，冻结群会话不是该渠道的可用地址；不回落私聊。
+            return actor.channel, '', owner_root, 'DELIVERY_TARGET_MISSING'
+        return actor.channel, target, owner_root, '' if target else 'DELIVERY_TARGET_MISSING'
     if provider != "local":
         if requested and requested != provider:
             return "", "", owner_root, "CHANNEL_TARGET_OUT_OF_SCOPE"
         target = str(getattr(config, "my_agent_owner_id", "") or "").strip()
-        return provider, target, owner_root, "" if target else "CHANNEL_ADAPTER_UNAVAILABLE"
+        return provider, target, owner_root, "" if target else ("DELIVERY_TARGET_MISSING" if provider else "CHANNEL_ADAPTER_UNAVAILABLE")
     # MyAgentHomePaths.owner_id 是目录层规范键 local/main，不是 OwnerIdentity.owner_id 的 main。
     if (getattr(home, "owner_kind", "") != "main" or getattr(home, "owner_id", "") != "local/main"
             or not bool(getattr(config, "admin_channel_identity_enabled", False))):
@@ -63,6 +66,8 @@ def resolve_message_target(agent: object, channel: str = "") -> tuple[str, str, 
                       if item.channel in allowed and (not requested or item.channel == requested)]
     except AdminIdentityStoreError:
         return "", "", owner_root, "CHANNEL_BINDING_INVALID"
+    if allowed and not candidates:
+        return "", "", owner_root, "DELIVERY_TARGET_MISSING"
     if len(candidates) != 1:
         return "", "", owner_root, "CHANNEL_TARGET_AMBIGUOUS" if candidates else "CHANNEL_ADAPTER_UNAVAILABLE"
     identity = candidates[0]

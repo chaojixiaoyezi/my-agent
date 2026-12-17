@@ -66,7 +66,10 @@ class StatusPayloadContext:
 # LLM: Build the CLI status snapshot; read this interpreter's live GIL state on every call.
 # 函数用途: 汇总状态，并区分解释器是否支持自由线程与此刻是否实际开启 GIL。
 def build_status_payload(ctx: StatusPayloadContext) -> dict:
+    from .local_delivery_status import host_discard_status
+
     return {
+        "host_delivery_discards": host_discard_status(ctx.agent, ctx.paths.root),
         "agent_name": ctx.agent.config.agent_name,
         "workspace_root": str(ctx.agent.root),
         "interpreter": {
