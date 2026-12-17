@@ -1384,10 +1384,43 @@ def _retire_record(db, domain, ticket, proof, *, resume=False):
         WHERE domain=? AND source=?""", (domain.name, proof.source)).fetchone()
     if not record or record[-1] not in ("retained", "retiring", "verified", "retired"):
         raise OwnerStateError("RETIRE_MANIFEST_MISSING")
-    if db.execute("""SELECT 1 FROM domain_sources WHERE domain<>? AND
-            (source=? COLLATE NOCASE OR (dev=? AND ino=?) OR (dev=? AND ino=?)) LIMIT 1""",
-                  (domain.name, proof.source, *proof.stamp[:2], *record[:2])).fetchone():
-        raise OwnerStateError("RETIRE_SHARED_SOURCE")
+    # 同名的归属不随阶段消失；inode 却能在退源后立即复用。先判同名，再核所有同号候选。
+    matches = db.execute("""SELECT source=? COLLATE NOCASE AS same_name,source,dev,ino
+        FROM domain_sources WHERE domain<>? AND (source=? COLLATE NOCASE OR
+            (phase<>'retired' AND ((dev=? AND ino=?) OR (dev=? AND ino=?))))
+        ORDER BY same_name DESC""", (proof.source, domain.name, proof.source, *proof.stamp[:2], *record[:2]))
+    for same_name, source, dev, ino in matches:
+        if same_name:
+            raise OwnerStateError("RETIRE_SHARED_SOURCE")
+        if not isinstance(source, str) or "\\" in source or "\x00" in source:
+            raise OwnerStateError("OWNER_STATE_SOURCE_UNVERIFIED")
+        parts = tuple(source.split("/"))
+        if any(part in ("", ".", "..") for part in parts):
+            raise OwnerStateError("OWNER_STATE_SOURCE_UNVERIFIED")
+        # 只有已核父目录下本次查的名字确实缺失才可忽略。重开已见目录失败不能当成缺失。
+        parents = [proof.parents[0]]
+        for depth, part in enumerate(parts):
+            fd = open_directory_beneath(proof.root, parts[:depth], require_dir_fd=True,
+                                        expected_identities=tuple(parents))
+            try:
+                _legacy_mode(os.fstat(fd))
+                try:
+                    info = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError as exc:
+                    if exc.errno != errno.ENOENT or exc.filename != part:
+                        raise
+                    break
+            finally:
+                os.close(fd)
+            if depth + 1 < len(parts):
+                if not stat.S_ISDIR(info.st_mode):
+                    raise OwnerStateError("OWNER_STATE_SOURCE_UNVERIFIED")
+                parents.append(_identity(info))
+            elif _identity(info) == (dev, ino):
+                raise OwnerStateError("RETIRE_SHARED_SOURCE")
+            else:
+                _private_source(info)
+        _legacy_source(proof.root, "/".join(parts[:len(parents)]), parents=tuple(parents), parents_only=True)
     if record[-1] != "retained":
         binding = db.execute("SELECT proof FROM retire_intents WHERE domain=? AND source=?",
                              (domain.name, proof.source)).fetchone()
