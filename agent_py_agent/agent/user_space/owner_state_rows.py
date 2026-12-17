@@ -11,6 +11,7 @@ from pathlib import Path
 
 from ..io.sqlite_scope import sqlite_owner_lane
 from . import owner_state as k0
+from .owner_state_row_schema import EXPORT_WATERMARK_KEY
 
 _MAX_REV = (1 << 63) - 1
 _WHERE_NAMESPACE = "physical_owner=? AND workspace=? AND incarnation=? AND domain=? AND epoch=?"
@@ -198,6 +199,11 @@ class FileRows:
                 if not k0._file_row_schema_current(db):
                     raise k0.OwnerStateError("OWNER_STATE_FR_SCHEMA_REQUIRED")
                 if db.execute("SELECT 1 FROM meta WHERE state IN ('exporting','exported') LIMIT 1").fetchone():
+                    raise k0.OwnerStateError("OWNER_STATE_EXPORT_PENDING")
+                if db.execute(f"""SELECT 1 FROM fr_watermark WHERE ns=(
+                        SELECT id FROM fr_namespace WHERE {_WHERE_NAMESPACE})
+                        AND kind='export' AND canonical_key=?""",
+                              (*self.namespace.params(), EXPORT_WATERMARK_KEY)).fetchone():
                     raise k0.OwnerStateError("OWNER_STATE_EXPORT_PENDING")
                 yield db
 

@@ -1,0 +1,381 @@
+"""Stopped-only file-reduction export extension; catalog membership alone installs no exporter.
+
+Only trusted code can contribute an adapter. Its pure page method reconstructs exact old destinations
+from the frozen physical owner/workspace/incarnation and estimates every old file, without writing.
+It must positively resolve domain ownership and reconstruct all still-visible data and obligations;
+a storage key alone is never a physical path. An unsupported output shape must refuse. No adapter
+is installed here. Old readers and physical output bytes are checked separately before lowering.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import unicodedata
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
+from fnmatch import fnmatchcase
+from pathlib import Path
+from types import MappingProxyType
+
+from . import fr_domain_registry as catalog
+from . import fr_export_state as journal
+from . import owner_state as state
+from .fr_export_files import directory, install_output, matches
+from .fr_export_old import FrozenReaders, OldReader, Probe
+from .fr_export_state import Refusal, Watermark, need
+
+
+@dataclass(frozen=True)
+class Source:
+    root: Path
+    watermark: Watermark
+    plan: str = ''
+
+
+@dataclass(frozen=True)
+class Output:
+    """Owner-relative regular file. Nonexistent or unverifiable parent is not a grant to create it."""
+    relative: str
+    size: int
+    sha256: str
+    mtime_ns: int | None = None
+
+
+@dataclass(frozen=True)
+class Page:
+    files: tuple[Output, ...]
+    next_cursor: int | None
+
+
+@dataclass(frozen=True)
+class Exporter:
+    version: str
+    page: Callable[[Source, str, int], Page]
+    body: Callable[[Source, Output], bytes]
+    # Run the original reader in a child of this exact release; return evidence only on semantic match.
+    # No script, executable, release path or opt-out is accepted from the DB or CLI.
+    old_reader: OldReader
+
+
+def registry(entries):
+    result = {}
+    for name, adapter in entries:
+        need(name in catalog.DOMAINS and name not in result and type(adapter) is Exporter
+             and type(adapter.version) is str and bool(adapter.version)
+             and all(callable(f) for f in (adapter.page, adapter.body))
+             and type(adapter.old_reader) is OldReader and callable(adapter.old_reader.arguments)
+             and all(type(p) is Probe and type(p.check) is str and p.check and type(p.module) is str
+                     for p in (adapter.old_reader.intranet, adapter.old_reader.previous)), 'REGISTRY', name)
+        result[name] = adapter
+    return MappingProxyType(result)
+
+
+EXPORTERS = registry(())
+
+
+def order():
+    # Topologically traverse the whole catalog before filtering: inactive intermediate dependencies count.
+    emitted = set()
+    while len(emitted) != len(catalog.DOMAINS):
+        candidates = [d for d in catalog.DOMAINS.values() if d.name not in emitted
+                      and emitted.issuperset(d.export_after)]
+        need(candidates, 'REGISTRY', 'unknown')
+        for d in candidates:
+            yield d
+            emitted.add(d.name)
+
+
+def collect(db, owner_key, current_epoch):
+    """Read exact authoritative scopes. A rotated namespace is historic only with its own verified H."""
+    found = []
+    for row in journal.namespaces(db):
+        name = row[4]
+        entry, adapter = catalog.DOMAINS.get(name), EXPORTERS.get(name)
+        if entry is None or adapter is None:
+            raise Refusal('UNREGISTERED', name)
+        # A generic owner leaf is not a shared gateway destination, a DB projection, or a
+        # workspace chosen from free text. Those require their own provable address contract.
+        need(any(p.startswith('owner/') for p in entry.sources), 'TARGET_UNSUPPORTED', name)
+        need(row[1] == owner_key and re.fullmatch(re.escape(owner_key) + r':[0-9a-f]{32}:[0-9]+:[0-9]+', row[5]),
+             'WATERMARK_CHANGED', name)
+        contract = journal.digest([adapter.version, entry.export_target, entry.sources,
+                                   entry.export_order, entry.export_after, journal._RELEASES,
+                                   [asdict(adapter.old_reader.probe(r)) for r in journal._RELEASES]])
+        mark = journal.capture(db, row, contract)
+        active = mark.epoch == current_epoch
+        if not active:
+            need(journal.verified(db, mark), 'WATERMARK_CHANGED', name)
+        found.append((mark, active))
+    return found
+
+
+def grant(mark):
+    return mark.ns, mark.domain, mark.token
+
+
+def grants_for(db, owner_key, current_epoch):
+    return tuple(grant(mark) for mark, active in collect(db, owner_key, current_epoch) if active)
+
+
+def _legacy_target(relative):
+    # Generic FR publication cannot claim K1a's exact old records or K2a's registered body subtree.
+    # Candidate locations from an adapter are positive domain evidence, not an override of these owners.
+    from . import storage_control as control
+
+    folded = unicodedata.normalize('NFD', relative).casefold()
+    for domain in control.domains():
+        if domain is state.LOCAL_STORE_SHORT_BODY:
+            if (folded.startswith(('data/files/', 'data/local_store/files/', 'local_store/files/'))
+                    or re.match(r'^workspace/runtime/workspaces/[^/]+/local_store/files/', folded)):
+                return True
+        elif any(fnmatchcase(folded, unicodedata.normalize('NFD', s.pattern).casefold()) for s in domain.sources):
+            return True
+    return False
+
+
+def _declared_owner_leaf(name, relative):
+    for pattern in catalog.DOMAINS[name].sources:
+        if not pattern.startswith('owner/'):
+            continue
+        # Only single-component substitutions from the code catalog. Unimplemented template
+        # shapes do not confer broader scope and a namespace key is not a physical directory.
+        parts = re.split(r'(<[a-z0-9_]+>)', pattern.removeprefix('owner/'))
+        allowed = ''.join(r'[^/]+' if i % 2 else re.escape(s) for i, s in enumerate(parts))
+        if re.fullmatch(allowed, relative):
+            return True
+    return False
+
+
+def _checked_relative(item, name):
+    need(type(item) is Output and type(item.relative) is str and type(item.size) is int
+         and 0 <= item.size <= state._OWNER_STATE_MAX_BYTES and type(item.sha256) is str
+         and re.fullmatch('[0-9a-f]{64}', item.sha256)
+         and (item.mtime_ns is None or type(item.mtime_ns) is int and 0 <= item.mtime_ns < 2**63),
+         'PLAN_INVALID', name)
+    relative = item.relative
+    parts = relative.split('/')
+    need(all(part and part not in ('.', '..') and '\0' not in part and '\\' not in part
+             and not part.casefold().startswith('.export-') for part in parts)
+         and not parts[0].casefold().startswith(('owner_state.sqlite3', 'runtime.db'))
+         and not parts[-1].casefold().endswith(('.db', '.sqlite3', '.sqlite', '.lock', '-wal', '-shm', '-journal')),
+         'TARGET_UNSUPPORTED', name)
+    need(not _legacy_target(relative), 'OVERLAP', name)
+    need(_declared_owner_leaf(name, relative), 'TARGET_UNSUPPORTED', name)
+    return relative
+
+
+def _page(source, stage, cursor):
+    name = source.watermark.domain
+    try:
+        page = EXPORTERS[name].page(source, stage, cursor)
+    except Refusal:
+        raise
+    except Exception as exc:
+        raise Refusal('SOURCE_UNKNOWN', name) from exc
+    need(type(page) is Page and type(page.files) is tuple and len(page.files) <= state._OWNER_STATE_MAX_ENTRIES
+         and (page.next_cursor is None or type(page.next_cursor) is int
+              and cursor < page.next_cursor < 2**63 and page.files), 'PLAN_INVALID', name)
+    sized, items, h = 0, [], hashlib.sha256()
+    for item in page.files:
+        relative = _checked_relative(item, name)
+        sized += item.size
+        need(sized <= state._OWNER_STATE_MAX_BYTES, 'PLAN_INVALID', name)
+        try:
+            with directory(source, relative) as (_, chain, _check):
+                items.append((item, chain))
+                journal.feed(h, (asdict(item), chain))
+        except (OSError, ValueError) as exc:
+            raise Refusal('TARGET_UNSUPPORTED', name) from exc
+    journal.feed(h, (stage, cursor, page.next_cursor))
+    return items, page.next_cursor, h.hexdigest()
+
+
+def inventory(source, seen, *, disk_for=None):
+    """Keep only one digest/cursor per page, never retain source or output bodies across pages."""
+    name = source.watermark.domain
+    schedule = []
+    for stage in catalog.DOMAINS[name].export_order:
+        cursor, pages = 0, []
+        while cursor is not None:
+            items, following, digest = _page(source, stage, cursor)
+            for item, chain in items:
+                # Physical parent + normalized leaf, not arbitrary path text, identifies the destination.
+                key = (*chain[-1], unicodedata.normalize('NFD', Path(item.relative).name).casefold())
+                need(key not in seen, 'OVERLAP', name)
+                seen.add(key)
+                if disk_for is not None:
+                    disk_for((source.root / item.relative).parent).add_file(item.size)
+            pages.append((cursor, following, digest))
+            cursor = following
+        schedule.append((stage, pages))
+    return replace(source, plan=journal.digest(schedule)), schedule
+
+
+def count_capacity(db, owner, ticket, plan, *, raised):
+    seen = set()
+    for mark, active in collect(db, owner.key, ticket.epoch):
+        if active:
+            need(raised, 'GENERATION', mark.domain)
+            source, _ = inventory(Source(owner.path.parent, mark), seen, disk_for=plan.disk_for)
+            plan.fr_plans[source.root, grant(mark)] = source.plan
+
+
+def _context(specs):
+    from . import storage_control as control
+    from .storage_export import _header
+
+    contexts = []
+    for spec in specs:
+        with state._owner(spec.root) as owner:
+            with control.runtime_snapshot(owner.path, readonly_shm=True) as db:
+                scopes = ()
+                if journal.has_rows(db):
+                    (epoch,), = db.execute('SELECT epoch FROM owner_header WHERE id=1')
+                    owner.state_file(state._Ticket(epoch, True))
+                    scopes = collect(db, owner.key, epoch)
+            requested = spec.file_domains
+            current = tuple(grant(mark) for mark, live in scopes if live or grant(mark) in requested)
+            need(current == requested, 'WATERMARK_CHANGED',
+                 next((m.domain for m, _ in scopes if grant(m) not in requested), 'unknown'))
+            if not requested:
+                continue
+            # Includes K0's exact installed-candidate path after an interrupted rebind.
+            ticket, _, raised, _ = _header(owner, spec)
+            need(ticket.epoch == epoch, 'WATERMARK_CHANGED', requested[0][1])
+            for mark, live in scopes:
+                if live:
+                    need(raised and mark.epoch == spec.epoch, 'GENERATION', mark.domain)
+                if live or grant(mark) in requested:
+                    contexts.append((Source(spec.root, mark), live))
+    return contexts
+
+
+def _page_receipt(source, index, cursor, following, page_hash):
+    return f'page/{index}/{cursor}', ('done', {'next': following, 'hash': page_hash})
+
+
+def _read_page(source, stage, cursor, following, page_hash):
+    items, actual, h = _page(source, stage, cursor)
+    need(actual == following and h == page_hash, 'WATERMARK_CHANGED', source.watermark.domain)
+    return items
+
+
+def _export_stage(source, index, stage, pages, fence):
+    for cursor, following, page_hash in pages:
+        fence.check()
+        key, receipt = _page_receipt(source, index, cursor, following, page_hash)
+        saved = journal.get_intent(source, key)
+        if saved is not None:
+            need(saved == receipt, 'WATERMARK_CHANGED', source.watermark.domain)
+            continue
+        for item, identity in _read_page(source, stage, cursor, following, page_hash):
+            install_output(source, item, identity, content=EXPORTERS[source.watermark.domain].body,
+                           check=fence.check)
+        journal.put_intent(source, key, None, receipt)
+
+
+def _verify(source, schedule, fence, readers):
+    name = source.watermark.domain
+    kept = nfiles = 0
+    for i, (stage, pages) in enumerate(schedule):
+        for cursor, following, h in pages:
+            fence.check()
+            key, receipt = _page_receipt(source, i, cursor, following, h)
+            need(journal.get_intent(source, key) == receipt, 'INCOMPLETE', name)
+            for item, chain in _read_page(source, stage, cursor, following, h):
+                with directory(source, item.relative, expected=chain) as (fd, _, _check):
+                    output_key = 'file/' + journal.digest(item.relative)
+                    before = journal.get_intent(source, output_key)
+                    need(before is not None and type(before[1].get('attempt')) is int, 'INCOMPLETE', name)
+                    if before[0] != 'done' and before[1].get('conflict'):
+                        install_output(source, item, chain, content=EXPORTERS[name].body, check=fence.check)
+                        before = journal.get_intent(source, output_key)
+                    need(before[0] == 'done', 'INCOMPLETE', name)
+                    kept += before[1]['attempt']
+                    nfiles += 1
+                    if not matches(fd, item):
+                        debt = {**before[1], 'conflict': True, 'reconciled': False}
+                        journal.put_intent(source, output_key, before, ('prepared', debt))
+                        raise Refusal('CONFLICT', name)
+    fence.check()
+    readers.check(source, catalog.DOMAINS[name], EXPORTERS[name].old_reader)
+    fence.check()
+    with journal.session(source) as db:
+        leaves = journal.leaf_seal(db, source.watermark, source.plan)
+        need(leaves['count'] == nfiles, 'INCOMPLETE', name)
+    proof = 'done', {'plan': source.plan, 'releases': list(journal._RELEASES), 'leaves': leaves}
+    saved = journal.get_intent(source, 'verified')
+    if saved is None:
+        journal.put_intent(source, 'verified', None, proof)
+    else:
+        need(saved == proof, 'WATERMARK_CHANGED', name)
+    return kept
+
+
+def export_domains(specs, fence, summary=None, *, capacity=None, before_readback):
+    contexts = _context(specs)
+    # A previous invocation may have rotated an owner before the whole batch was handed off.
+    # Reuse its authenticated readback only if the old reader would still see the same outputs.
+    for source, active in contexts:
+        if not active:
+            _witness_on_disk(source, fence)
+    sources = [source for source, active in contexts if active]
+    if not sources:
+        return
+    # Complete global discovery, target collision checks and every independent H before any output.
+    seen = set()
+    work = [inventory(source, seen) for source in sources]
+    need(capacity is not None and capacity == {(s.root, grant(s.watermark)): s.plan for s, _ in work},
+         'CAPACITY_CHANGED', sources[0].watermark.domain)
+    for source, schedule in work:
+        fence.check()
+        journal.freeze(source, fence.check)
+    for domain in order():
+        group = [(source, schedule) for source, schedule in work if source.watermark.domain == domain.name]
+        for i, stage in enumerate(domain.export_order):
+            for source, schedule in group:
+                _export_stage(source, i, stage, schedule[i][1], fence)
+    before_readback()  # All old K1a/K2a outputs must also exist before any old reader is invoked.
+    with FrozenReaders() as readers:
+        for source, schedule in work:
+            kept = _verify(source, schedule, fence, readers)
+            if summary is not None:
+                summary.kept_temps += kept
+    require_verified(specs, fence)
+
+
+def _witness_on_disk(source, fence):
+    from . import storage_control as control
+
+    mark = source.watermark
+
+    def matches_old(item, chain):
+        fence.check()
+        try:
+            output = Output(**item)
+        except (TypeError, ValueError) as exc:
+            raise Refusal('WATERMARK_CHANGED', mark.domain) from exc
+        relative = _checked_relative(output, mark.domain)
+        try:
+            with directory(source, relative, expected=tuple(map(tuple, chain))) as (fd, _, _):
+                need(matches(fd, output), 'CONFLICT', mark.domain)
+        except Refusal:
+            raise
+        except (OSError, ValueError, state.OwnerStateError) as exc:
+            raise Refusal('CONFLICT', mark.domain) from exc
+
+    with state._owner(source.root) as owner, control.runtime_snapshot(owner.path, readonly_shm=True) as db:
+        need(owner.key == mark.owner, 'WATERMARK_CHANGED', mark.domain)
+        (epoch,), = db.execute('SELECT epoch FROM owner_header WHERE id=1')
+        owner.state_file(state._Ticket(epoch, True))
+        need(journal.verified(db, mark), 'INCOMPLETE', mark.domain)
+        # Validate the complete seal before using persisted names. Read-only even on a lowered owner.
+        plan = journal.read_mark(db, mark)
+        journal.leaf_seal(db, mark, plan, visit=matches_old)
+        owner.check()
+    fence.check()
+
+
+def require_verified(specs, fence):
+    for source, _ in _context(specs):
+        _witness_on_disk(source, fence)

@@ -40,6 +40,20 @@ _MESSAGES = {
 _CAUSES = {
     "capacity_insufficient": ("数据所在磁盘空间或可建文件数不够导回：{numbers}。"
                               "请先清理磁盘再回退；本次{actions}。"),
+    "EXPORT_DOMAIN_UNREGISTERED": "该归并域已有数据但未安装导回器；保留当前版本，补齐对应导回器后重试。",
+    "EXPORT_DOMAIN_CAPACITY_CHANGED": "原先核过容量的清单与冻结旧件不同；未放行，需重试同一批次并核实导回器。",
+    "EXPORT_DOMAIN_READBACK": "该域未通过原版读取验证；保留当前版本并核对旧版读取器。",
+    "EXPORT_DOMAIN_CONFLICT": "原文件与冻结内容不同，未覆盖；请保留两份资料。原件经核对恢复为冻结版本后可续作。",
+    "EXPORT_DOMAIN_WATERMARK_CHANGED": "归并域身份、冻结水位或清单已变化；保留当前版本并核对原批次。",
+    "EXPORT_DOMAIN_INCOMPLETE": "分页导回或读回凭据不全，当前版本保留；重试同一批次。",
+    "EXPORT_DOMAIN_SOURCE_PENDING": "有尚未发表的来源，需由当前版本确认或撤回，再安排导回。",
+    "EXPORT_DOMAIN_SOURCE_UNKNOWN": "不能证明该域的提交范围；保留当前版本并核对原记录。",
+    "EXPORT_DOMAIN_GENERATION": "归并数据与当前存储代际不符；保留当前版本并核对迁移状态。",
+    "EXPORT_DOMAIN_PLAN_INVALID": "导回器未提供完整有界的旧布局清单；保留当前版本并修订导回器。",
+    "EXPORT_DOMAIN_TARGET_UNSUPPORTED": "该旧目标不在已实现的普通文件导回合同内；须先补齐专用导回器。",
+    "EXPORT_DOMAIN_OVERLAP": "不同导回项指定了同一旧位置，须核对归属；未允许交接。",
+    "EXPORT_DOMAIN_OUTPUT_UNVERIFIED": "不能确认导回件的字节或必要时间；须保留当前版本。",
+    "EXPORT_DOMAIN_REGISTRY": "导回器与域的登记不一致；保留当前版本，先修复登记。",
     "service_config_unusable": "服务配置不可用，请管理员核对 gateway_workspace 和服务所属用户。",
     "gateway_record_unusable": "无法核实网关状态，请管理员检查 gateway.pid。",
     "adapter_record_unusable": "无法核实适配器或其飞书通道，请管理员检查 adapter.pid 和 adapter_state.json。",
@@ -108,7 +122,7 @@ def _failure_code(error):
 
 
 def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None, gateway="unchanged",
-          pending=None, note="", retire=None, next_step="", capacity="", decision="", kept_temps=0):
+          pending=None, note="", retire=None, next_step="", capacity="", decision="", kept_temps=0, domain=None):
     text = _MESSAGES.get(reason, "已完成。")
     payload = {"step": step, "reason": reason, "message": text}
     if code is not None:
@@ -135,6 +149,9 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
             text += f"{_CAUSES.get(code, '')}（{code}）{status}{batch}{note}{closing}"
             if getattr(args, "package", None):
                 text += "本次未安装更新。"
+        if domain is not None:
+            payload["domain"] = domain
+            text = f"{code} {domain}：{text}"
         payload.update(message=text, code=code, gateway=gateway, pending=pending)
     if receipt is not None:
         payload.update(receipt)
@@ -737,11 +754,17 @@ def _capacity_message(plan, *, stopped=False):
     return why, "\n".join(lines) if lines else "导回容量：没有待写回文件。"
 
 
-def _capacity_check(scope, *, pending=None):
+def _capacity_check(scope, *, pending=None, domain_errors=False):
+    from ..agent.user_space.fr_export_state import Refusal
     from ..agent.user_space.storage_handoff import export_capacity_plan
 
     try:
         plan = export_capacity_plan(scope.roots, pending=pending)
+    except Refusal as exc:
+        if domain_errors:
+            raise
+        detail = f"{exc.code} {exc.domain}：{_CAUSES[exc.code]}"
+        return detail, detail, None
     except Exception:
         plan = None
     return (*_capacity_message(plan), plan)
@@ -756,6 +779,7 @@ def rollback(args, *, prefix=None, expected=None):
     from ..agent.user_space import storage_control as control
     from ..agent.user_space import storage_export as export
     from ..agent.user_space import storage_handoff as batch
+    from ..agent.user_space.fr_export_state import Refusal
 
     if not control.ENABLED:
         _emit(args, "fast_stop", "disabled", code="disabled")
@@ -787,7 +811,11 @@ def rollback(args, *, prefix=None, expected=None):
 
         # 盘点可能耗时；先核容量，再取最终进程/服务身份。容量拒绝连服务状态命令也不调用。
         prior, progress_note = _progress(roots, confirm_scope)
-        capacity_refusal, _, capacity_plan = _capacity_check(scope, pending=prior)
+        try:
+            capacity_refusal, _, capacity_plan = _capacity_check(scope, pending=prior, domain_errors=True)
+        except Refusal as exc:
+            _emit(args, "discover", "discover_failed", code=exc.code, domain=exc.domain, pending=prior)
+            return 1
         confirm_scope()
         if capacity_refusal:
             _emit(args, "discover", "discover_failed", code="capacity_insufficient",
@@ -856,6 +884,13 @@ def rollback(args, *, prefix=None, expected=None):
         step, reason = "export", "export_failed"
         batch.recover_stopped_wal(roots, fence, confirm_scope)
         confirm_scope()
+        if batch.any_file_domains(roots):
+            # Count the stopped source, not an estimate taken while its namespace could still change.
+            # This also rediscovers domains first published after the pre-stop count.
+            capacity_plan = batch.export_capacity_plan(roots, pending=prior)
+            capacity_refusal, _ = _capacity_message(capacity_plan, stopped=True)
+            if capacity_refusal:
+                raise _ServiceRefusal("capacity_insufficient")
         if capacity_plan.deferred:
             try:
                 complete = capacity_plan.finish_stopped(fence, confirm_scope)
@@ -897,6 +932,8 @@ def rollback(args, *, prefix=None, expected=None):
             _emit(args, step, short_bodies=short_bodies)
             step, reason = "restore", "restore_failed"
 
+        if any(s.file_domains for s in specs):
+            batch.export_file_domains(specs, fence, capacity_plan.fr_plans, summary)
         count = export.export_back(specs, sealed=True, fence=fence, before_restore=restoring,
                                    short_bodies=short_bodies, summary=summary)
         if count != len(specs) or step != "restore":
@@ -931,6 +968,7 @@ def rollback(args, *, prefix=None, expected=None):
                 gateway, note = services.restore(args, prefix, gateway, confirm_services, before_start)
         _emit(args, step, reason, code=code, gateway=gateway, pending=pending, note=note, capacity=capacity_refusal,
               retire=exc if isinstance(exc, export.RetireBlocked) else None,
+              domain=exc.domain if isinstance(exc, Refusal) else None,
               decision=exc.decision if isinstance(exc, export.TempAttemptsExhausted) else "")
         return 1
 

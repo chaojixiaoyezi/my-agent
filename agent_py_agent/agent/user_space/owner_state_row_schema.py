@@ -43,3 +43,6 @@ DDL = (
         canonical_key TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>=0), witness BLOB NOT NULL,
         PRIMARY KEY(ns,kind)) WITHOUT ROWID""",
 )
+
+# Reserved canonical key outside the K0 business-key alphabet, shared only with offline export.
+EXPORT_WATERMARK_KEY = '\0fr-export-all.v1'

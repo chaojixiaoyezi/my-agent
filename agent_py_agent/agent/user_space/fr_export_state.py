@@ -1,0 +1,281 @@
+"""Offline FR export journal in the existing K0 DB. No DDL or business authority."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass
+from functools import cached_property
+
+from ..common.strict_json import load_strict_json
+from ..io.sqlite_scope import sqlite_owner_lane
+from . import owner_state as state
+from .owner_state_row_schema import EXPORT_WATERMARK_KEY
+
+# Public FileRows forbids NUL in canonical keys. Never treat a business outbox row as our journal.
+_KEY = EXPORT_WATERMARK_KEY
+_RELEASES = ('155d6e71a514093a82a6c9c988487b53176a606f', '1c0e8c325dd6332915bf5089c6e300bef8e35d44')
+
+
+class Refusal(state.OwnerStateError):
+    def __init__(self, code, domain):
+        self.domain = domain if isinstance(domain, str) and re.fullmatch('[a-z][a-z0-9_]{0,63}', domain) else 'unknown'
+        super().__init__('EXPORT_DOMAIN_' + code, detail=self.domain)
+
+
+def need(ok, code, domain):
+    if not ok:
+        raise Refusal(code, domain)
+
+
+def encode(obj):
+    return json.dumps(obj, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+
+
+def digest(obj):
+    return hashlib.sha256(encode(obj)).hexdigest()
+
+
+def feed(h, row):
+    for val in row:
+        raw = val if isinstance(val, bytes) else encode(val)
+        h.update((b'b' if isinstance(val, bytes) else b'j') + len(raw).to_bytes(8, 'big'))
+        h.update(raw)
+
+
+@dataclass(frozen=True)
+class Watermark:
+    ns: int
+    owner: str
+    workspace: str
+    incarnation: str
+    domain: str
+    epoch: str
+    last_birth: int
+    revision: int
+    entities: str
+    delete_revision: int
+    deletes: str
+    visible_prefix: tuple
+    segments: str
+    outbox_count: int
+    outbox: str
+    contract: str
+
+    @cached_property
+    def token(self):
+        return digest(asdict(self))
+
+
+def has_rows(db):
+    try:
+        current = state._file_row_schema_current(db)
+    except state.OwnerStateError as exc:
+        raise Refusal('SOURCE_UNKNOWN', 'unknown') from exc
+    if not current:
+        # An unstamped partial or later schema is not an empty legacy home.
+        need(not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name GLOB 'fr_*' LIMIT 1").fetchone(),
+             'SOURCE_UNKNOWN', 'unknown')
+        return False
+    return db.execute('SELECT 1 FROM fr_namespace LIMIT 1').fetchone() is not None
+
+
+def namespaces(db):
+    if not has_rows(db):
+        return
+    yield from db.execute("""SELECT id,physical_owner,workspace,incarnation,domain,epoch,last_birth FROM fr_namespace n
+        WHERE EXISTS(SELECT 1 FROM fr_entity WHERE ns=n.id) OR EXISTS(SELECT 1 FROM fr_staging WHERE ns=n.id)
+        OR EXISTS(SELECT 1 FROM fr_segment WHERE ns=n.id) OR EXISTS(SELECT 1 FROM fr_intent WHERE ns=n.id)
+        OR EXISTS(SELECT 1 FROM fr_watermark WHERE ns=n.id) ORDER BY domain,workspace,incarnation,id""")
+
+
+def capture(db, row, contract):
+    ns, _, _, _, name, _, _ = row
+    # Staging is neither visible data nor evidence of absence. Do not cancel it to permit a handoff.
+    need(not db.execute('SELECT 1 FROM fr_staging WHERE ns=? LIMIT 1', (ns,)).fetchone(), 'SOURCE_PENDING', name)
+    # Refuse oversize/incompatible records before sqlite materializes a BLOB into Python.
+    limit = state._OWNER_STATE_MAX_BYTES
+    need(not db.execute('SELECT 1 FROM fr_entity WHERE ns=? AND ('
+                        'length(CAST(canonical_key AS BLOB))+coalesce(length(value),0)+'
+                        'coalesce(length(source_signature),0)>?) LIMIT 1', (ns, limit)).fetchone(),
+         'SOURCE_UNKNOWN', name)
+    need(not db.execute('SELECT 1 FROM fr_intent WHERE ns=? AND canonical_key!=? '
+                        'AND length(payload)+length(source_signature)>? LIMIT 1', (ns, _KEY, limit)).fetchone(),
+         'SOURCE_UNKNOWN', name)
+    entities, deletes, segments, pending = (hashlib.sha256() for _ in range(4))
+    revision = tombstone = outbox_count = 0
+    for key, rev, birth, deleted, signature, value, token in db.execute(
+            'SELECT canonical_key,revision,birth,deleted,source_signature,value,committed_token '
+            'FROM fr_entity WHERE ns=? ORDER BY canonical_key', (ns,)):
+        revision += rev  # Per-key revisions increase even on an in-place update; last_birth alone does not.
+        feed(entities, (key, rev, birth, deleted, signature, value, token))
+        if deleted:
+            tombstone += rev
+            feed(deletes, (key, rev, birth, signature))
+    need(revision < 2**63, 'SOURCE_UNKNOWN', name)
+    for r in db.execute("SELECT canonical_key,revision,witness FROM fr_watermark WHERE ns=? AND kind='reclaim'", (ns,)):
+        feed(deletes, r)
+    # Only K0's published locators define visible extents. Never infer a committed head from physical EOF.
+    prefixes = {}
+    for volume, offset, length, sha, key, rev, ordinal, visible in db.execute("""
+            SELECT s.volume_key,s.byte_offset,s.byte_length,s.sha256,s.canonical_key,s.revision,s.ordinal,
+                   e.revision=s.revision AND e.deleted=0
+            FROM fr_segment s LEFT JOIN fr_entity e ON e.ns=s.ns AND e.canonical_key=s.canonical_key
+            WHERE s.ns=? ORDER BY s.volume_key,s.byte_offset""", (ns,)):
+        need(visible == 1 and bool(re.fullmatch('[0-9a-f]{64}', sha)), 'SOURCE_UNKNOWN', name)
+        prefixes[volume] = max(prefixes.get(volume, 0), offset + length)
+        feed(segments, (volume, offset, length, sha, key, rev, ordinal))
+    for intent in db.execute("""SELECT canonical_key,revision,kind,intent_key,phase,source_signature,payload
+            FROM fr_intent WHERE ns=? AND canonical_key!=?
+            ORDER BY canonical_key,revision,kind,intent_key""", (ns, _KEY)):
+        outbox_count += int(intent[4] != 'done')
+        feed(pending, intent)  # Include the exact acknowledged/disposition set as well as outstanding debt.
+    return Watermark(*row, revision, entities.hexdigest(), tombstone, deletes.hexdigest(),
+                     tuple(sorted(prefixes.items())), segments.hexdigest(), outbox_count, pending.hexdigest(), contract)
+
+
+def read_mark(db, mark):
+    row = db.execute("SELECT canonical_key,revision,witness FROM fr_watermark WHERE ns=? AND kind='export'",
+                     (mark.ns,)).fetchone()
+    if not row:
+        return None
+    need(row[0] == _KEY and row[1] == mark.revision, 'WATERMARK_CHANGED', mark.domain)
+    blob = load_strict_json(row[2])
+    need(type(blob) is dict and set(blob) == {'source', 'plan'} and encode(blob['source']) == encode(asdict(mark))
+         and type(blob['plan']) is str and re.fullmatch('[0-9a-f]{64}', blob['plan']),
+         'WATERMARK_CHANGED', mark.domain)
+    return blob['plan']
+
+
+def read_intent(db, mark, key):
+    row = db.execute("""SELECT source_signature,phase,payload FROM fr_intent
+        WHERE ns=? AND canonical_key=? AND revision=1 AND kind='reproject' AND intent_key=?""",
+                     (mark.ns, _KEY, key)).fetchone()
+    if row is None:
+        return None
+    need(row[0] == mark.token.encode(), 'WATERMARK_CHANGED', mark.domain)
+    return row[1], load_strict_json(row[2])
+
+
+def leaf_seal(db, mark, plan, visit=None):
+    """Bind the set of verified destinations, not just the existence of a past readback."""
+    count, h = 0, hashlib.sha256()
+    for key, phase, signature, payload in db.execute("""
+            SELECT intent_key,phase,source_signature,payload FROM fr_intent
+            WHERE ns=? AND canonical_key=? AND revision=1 AND kind='reproject'
+                  AND intent_key GLOB 'file/*' ORDER BY intent_key""", (mark.ns, _KEY)):
+        data = load_strict_json(payload)
+        need(type(data) is dict and signature == mark.token.encode(), 'WATERMARK_CHANGED', mark.domain)
+        need(phase == 'done', 'CONFLICT' if data.get('conflict') else 'INCOMPLETE', mark.domain)
+        destination = data.get('destination')
+        need(type(destination) is list and len(destination) == 2, 'INCOMPLETE', mark.domain)
+        item, chain = destination
+        need(type(item) is dict and type(item.get('relative')) is str
+             and key == 'file/' + digest(item['relative']) and type(chain) is list and chain
+             and all(type(pair) is list and len(pair) == 2 and all(type(x) is int and x >= 0 for x in pair)
+                     for pair in chain)
+             and data.get('binding') == digest([item, chain, plan]), 'WATERMARK_CHANGED', mark.domain)
+        feed(h, (key, data['binding']))
+        if visit is not None:
+            visit(item, chain)
+        count += 1
+    return {'count': count, 'sha256': h.hexdigest()}
+
+
+def verified(db, mark):
+    plan = read_mark(db, mark)
+    if plan is None:
+        return False
+    row = read_intent(db, mark, 'verified')
+    return row is not None and row == (
+        'done', {'plan': plan, 'releases': list(_RELEASES), 'leaves': leaf_seal(db, mark, plan)})
+
+
+@contextmanager
+def session(source, *, write=False):
+    mark = source.watermark
+    ticket = state._Ticket(mark.epoch, True)
+    with state._owner(source.root) as owner:
+        need(owner.key == mark.owner, 'WATERMARK_CHANGED', mark.domain)
+        if write:
+            with sqlite_owner_lane(source.root), state._state(owner, ticket, write=True) as (db, _):
+                yield db
+        else:
+            with state._file_row_snapshot(owner, ticket) as db:
+                yield db
+
+
+def put_intent(source, key, before, after):
+    mark = source.watermark
+    with session(source, write=True) as db:
+        need(read_mark(db, mark) == source.plan and read_intent(db, mark, key) == before,
+             'WATERMARK_CHANGED', mark.domain)
+        phase, payload = after
+        if before is None:
+            db.execute("INSERT INTO fr_intent VALUES(?,?,1,'reproject',?,?,?,?)",
+                       (mark.ns, _KEY, key, phase, mark.token.encode(), encode(payload)))
+        else:
+            db.execute("""UPDATE fr_intent SET phase=?,payload=? WHERE ns=? AND canonical_key=?
+                       AND revision=1 AND kind='reproject' AND intent_key=?""",
+                       (phase, encode(payload), mark.ns, _KEY, key))
+
+
+def get_intent(source, key):
+    with session(source) as db:
+        need(read_mark(db, source.watermark) == source.plan, 'WATERMARK_CHANGED', source.watermark.domain)
+        return read_intent(db, source.watermark, key)
+
+
+def freeze(source, check):
+    mark = source.watermark
+    with session(source, write=True) as db:
+        row = db.execute('SELECT id,physical_owner,workspace,incarnation,domain,epoch,last_birth FROM fr_namespace '
+                         'WHERE id=?', (mark.ns,)).fetchone()
+        need(row and capture(db, row, mark.contract) == mark, 'WATERMARK_CHANGED', mark.domain)
+        old = read_mark(db, mark)
+        if old is None:
+            check()
+            db.execute("INSERT INTO fr_watermark VALUES(?,'export',?,?,?)", (
+                mark.ns, _KEY, mark.revision, encode({'source': asdict(mark), 'plan': source.plan})))
+        else:
+            need(old == source.plan, 'WATERMARK_CHANGED', mark.domain)
+
+
+def require_exported(specs, read_header):
+    """Low-level lowering never accepts just a nonempty grant or an adapter's return value."""
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+
+    for spec in specs:
+        witnessed = []
+        with state._owner(spec.root) as owner:
+            if owner.state_file() is None:
+                need(not spec.file_domains, 'INCOMPLETE', 'unknown')
+                continue
+            with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True, readonly_shm=True,
+                                            require_private_directory=False) as db:
+                db.execute("BEGIN")
+                epoch = None
+                for row in namespaces(db):
+                    if epoch is None:
+                        (epoch,), = db.execute("SELECT epoch FROM owner_header WHERE id=1")
+                        owner.state_file(state._Ticket(epoch, True))
+                    ns, physical, _, _, name, original, _ = row
+                    need(physical == owner.key, 'WATERMARK_CHANGED', name)
+                    saved = db.execute("SELECT witness FROM fr_watermark WHERE ns=? AND kind='export' "
+                                       "AND canonical_key=?", (ns, _KEY)).fetchone()
+                    need(saved, 'INCOMPLETE', name)
+                    payload = load_strict_json(saved[0])
+                    contract = payload.get('source', {}).get('contract') if type(payload) is dict else None
+                    need(type(contract) is str and re.fullmatch('[0-9a-f]{64}', contract), 'WATERMARK_CHANGED', name)
+                    mark = capture(db, row, contract)
+                    need(verified(db, mark), 'INCOMPLETE', name)
+                    g = (ns, name, mark.token)
+                    if original == epoch or g in spec.file_domains:
+                        witnessed.append(g)
+                need(tuple(witnessed) == spec.file_domains, 'INCOMPLETE', 'unknown')
+                owner.check()
+            if witnessed:
+                ticket, _, raised, _ = read_header(owner, spec)
+                need(ticket.epoch == epoch and (raised or ticket.epoch != spec.epoch),
+                     'WATERMARK_CHANGED', witnessed[0][1])
