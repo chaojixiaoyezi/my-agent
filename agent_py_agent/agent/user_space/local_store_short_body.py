@@ -159,7 +159,7 @@ def _bind(root, store, epoch, cycle_generation=0):
             _save(conn, cursor)
         conn.commit()
     ticket.done = _cursor_complete(cursor)
-    store._short_body_ticket = ticket
+    store._short_body_write_ticket = ticket
     return {"state": "active", "rev": result.rev, "workspace": key, "epoch": epoch}
 
 
@@ -731,7 +731,7 @@ def _activation_error(exc, stage):
 
 def retire_owner_short_bodies(root: Path, store, *, now: datetime):
     """每库每访一片；轮内上界固定，下一轮只由维护入口重新绑定。"""
-    ticket = getattr(store, "_short_body_ticket", None)
+    ticket = getattr(store, "_short_body_write_ticket", None)
     if not ticket or ticket.root != root or ticket.db != store.db_path:
         return _refused("LOCAL_STORE_NOT_ACTIVATED")
     if ticket.done:
@@ -1152,8 +1152,8 @@ def activate_stores(root, *, ready, proof_for, deadline_s, work):
         if bound["state"] != "active":
             return deferred(bound["reason"])
         # 热来源要求重核时，None 表示本片进通道后领独立新令牌；跨片仍交还共享批续进。
-        store._short_body_ticket.pin_batch = None if work.plan.fresh_pins else work.batch
-        store._short_body_ticket.deadline_s = deadline_s
+        store._short_body_write_ticket.pin_batch = None if work.plan.fresh_pins else work.batch
+        store._short_body_write_ticket.deadline_s = deadline_s
         outcome = retire_owner_short_bodies(root, store, now=datetime.now(timezone.utc))
         work.plan.fresh_pins = outcome["state"] == "references_pending" and not work.plan.fresh_pins
         if outcome["state"] == "complete":

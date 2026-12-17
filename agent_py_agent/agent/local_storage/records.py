@@ -27,6 +27,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
+from functools import partial
 from itertools import batched
 from pathlib import Path
 from typing import Any
@@ -54,12 +55,14 @@ from ..common.nofollow_fs import (
 from ..common.sharded_dir_routing import confirm_and_mark_legacy_flat_empty, ensure_routing_manifest
 from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_ENTRIES
 from .diagnostics import local_store_stage
+from .events import EVENTS_DB_IDENTITY_KEY
 from .models import PREVIEW_CHARS, LocalSearchResult
-from .schema import _wait_for_local_shadow_fence
+from .schema import LOCAL_DB_EPOCH_KEY, _wait_for_local_shadow_fence
 from .search import fts_rowid_aligned
+from .short_body_ticket import CLOSED_KEY, EXPORT_KEY, SHORT_BODY_CURSOR, ForegroundReadTicket
 
 _OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
-SHORT_BODY_CURSOR = "local_store_short_body.v1"
+_UNOBSERVED_BODY_TICKET = object()
 
 DERIVED_PRUNABLE_SOURCE_TYPES: frozenset[str] = frozenset({
     "subagent_dispatch", "subagent_work_log", "subagent_channel_probe",
@@ -147,11 +150,44 @@ def _content_stream_matches(handle, content):
 # LLM: 比较与水合共用原路径及UTF8/preview语义，读取模式不同不能让坏正文被误认一致。
 # 类用途: 提供记录的路径解析、精确比较及完整读取辅助。
 class _LocalStoreRecordHelpers:
+    def _short_body_ticket_in(self, conn):
+        writer = getattr(self, "_short_body_write_ticket", None)
+        if writer is not None or not getattr(self, "_foreground_short_body_reads", False):
+            return writer
+        # 只观察同一工作区已经发表的标记，绝不在前台启动激活、枚举进程或等待维护。
+        if (self.root != self.db_path.parent or self.files_dir != self.root / "files"
+                or self.events_path != self.root / "events.jsonl"):
+            return None
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        # 不活跃的库只按主键找游标；不在此视图中读取 runtime.db 或创建维护状态。
+        row = conn.execute("""SELECT value, (SELECT value FROM metadata WHERE key=?),
+            (SELECT value FROM metadata WHERE key=?) FROM metadata WHERE key=?
+            AND NOT EXISTS (SELECT 1 FROM metadata WHERE key IN (?,?))""",
+            (EVENTS_DB_IDENTITY_KEY, LOCAL_DB_EPOCH_KEY, SHORT_BODY_CURSOR, EXPORT_KEY, CLOSED_KEY)).fetchone()
+        return ForegroundReadTicket.from_metadata(self, row)
+
+    @property
+    def _short_body_ticket(self):
+        writer = getattr(self, "_short_body_write_ticket", None)
+        if writer is not None or not getattr(self, "_foreground_short_body_reads", False):
+            return writer
+        with self._passive_connection() as conn:
+            return self._short_body_ticket_in(conn)
+
+    def _record_reader(self, conn):
+        # 一次查询的所有行共享同一个起始票；离开选行事务后才读文件并重核。
+        ticket = self._short_body_ticket_in(conn)
+        if ticket is None and not getattr(self, "_foreground_short_body_reads", False):
+            return self._row_to_result
+        return partial(self._row_to_result, ticket=ticket)
+
     # LLM: 只取比较需要的列；hash仅作快速否定，正文仍按原UTF8替换解码逐块精确比较，缺文件仍用原preview。
     # 函数用途: 判断派生索引的正文和元数据是否已一致，不水合整条记录或保留第二份正文。
     def record_matches(self, record: LocalRecordInput) -> bool:
         with self._connection() as conn:
-            columns = ("*" if getattr(self, "_short_body_ticket", None) else
+            ticket = self._short_body_ticket_in(conn)
+            columns = ("*" if ticket else
                        "id, content_hash, metadata_json, content_path, content_preview")
             row = conn.execute(f"SELECT {columns} FROM records WHERE id = ?", (record.record_id,)).fetchone()
         if row is None:
@@ -159,15 +195,15 @@ class _LocalStoreRecordHelpers:
         if row['content_hash'] != hashlib.sha256(record.content.encode('utf-8')).hexdigest():
             return False
         return (json.loads(row['metadata_json'] or '{}') == (record.metadata or {})
-                and self._content_matches(row, record.content) and self._current_body_row(row))
+                and self._content_matches(row, record.content) and self._current_body_row(row, ticket))
 
-    def _current_body_row(self, row):
-        # 不在旧快照上判断是否已擦除或撤回可见性。未激活的库不增加 SQL。
-        ticket = getattr(self, "_short_body_ticket", None)
+    def _current_body_row(self, row, ticket):
+        # 工作区换代、回导或原行改变时，不把旧行当作当前可见的结果。
         if not ticket:
             return True
         with self._passive_connection() as conn:
-            ticket.check_local(self, conn)
+            if not ticket.check_local(self, conn):
+                return False
             fresh = conn.execute("SELECT * FROM records WHERE id=?", (row["id"],)).fetchone()
             return fresh is not None and all(row[k] == fresh[k] for k in fresh.keys() if k in row.keys())
 
@@ -175,7 +211,7 @@ class _LocalStoreRecordHelpers:
         if (not exc.unlinked_during_open
                 or managed_body(self, row) is None or complete_preview(row) is None):
             return False
-        # 维护票不在前台句柄上。只把已确认消失的托管完整件按缺件读，其他结构错误仍拒绝。
+        # 只把确认消失的托管完整正文按缺件读；持票前台还须在返回前复核票和原行。
         try:
             with self._open_content(row["content_path"]):
                 return False
@@ -209,10 +245,14 @@ class _LocalStoreRecordHelpers:
             os.close(descriptor)
             raise
 
-    def _row_to_result(self, row: sqlite3.Row, *, score: float = 0.0) -> LocalSearchResult | None:
+    def _row_to_result(self, row: sqlite3.Row, *, score: float = 0.0,
+                       ticket=_UNOBSERVED_BODY_TICKET) -> LocalSearchResult | None:
+        # 直接水合旧行的调用没有选行票，仍沿原合同核当前行；明确观察到的 None 则保持原选行视图。
+        if ticket is _UNOBSERVED_BODY_TICKET:
+            ticket = self._short_body_ticket
         metadata = json.loads(row["metadata_json"] or "{}")
         content, path = self._read_content_and_path(row)
-        if not self._current_body_row(row):
+        if not self._current_body_row(row, ticket):
             return None
         return LocalSearchResult(
             id=row["id"],
@@ -229,8 +269,9 @@ class _LocalStoreRecordHelpers:
         )
 
     def _read_content(self, row: sqlite3.Row) -> str:
+        ticket = self._short_body_ticket
         content = self._read_content_and_path(row)[0]
-        if not self._current_body_row(row):
+        if not self._current_body_row(row, ticket):
             raise BlockingIOError("local_store_rebuild_content_changed")
         return content
 
@@ -464,7 +505,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         clean_id = str(record_id or "").strip()
         if not clean_id:
             return False
-        active = getattr(self, "_short_body_ticket", None)
+        active = getattr(self, "_short_body_write_ticket", None)
         with _derived_mutation_lock(self):
             with self._connection() as conn:
                 # 先拒绝回导前的旧句柄，不能擦了已导回的明文才发现票已撤销。
@@ -630,8 +671,9 @@ class _LocalStoreRecordLogger:
         """按 ID 读取一条记录。"""
 
         with self._connection() as conn:
+            read = self._record_reader(conn)
             row = conn.execute("SELECT * FROM records WHERE id = ?", (record_id,)).fetchone()
-        return self._row_to_result(row) if row else None
+        return read(row) if row else None
 
     @staticmethod
     def make_record_id(source_type: str, source_id: str) -> str:
@@ -898,7 +940,7 @@ def _upsert_record_serialized(store, params):
     )
 
     with ExitStack() as locks:
-        ticket = getattr(store, "_short_body_ticket", None)
+        ticket = getattr(store, "_short_body_write_ticket", None)
         short = ticket is not None and len(params.content) <= PREVIEW_CHARS
         # 不建正文锁的写者必须与原来的共享写者互斥，复用已有派生排他门。
         token = _derived_mutation_shared.set(not short)

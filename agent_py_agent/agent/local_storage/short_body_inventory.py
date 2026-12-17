@@ -9,9 +9,8 @@ import stat
 from ..common.nofollow_fs import open_directory_beneath
 from .records import SHORT_BODY_CURSOR, complete_preview, managed_body
 from .schema import _read_local_state, _write_local_state
-
-EXPORT_KEY = "local_store_short_body_export.v1"
-CLOSED_KEY = "local_store_short_body_closed.v1"
+from .short_body_ticket import CLOSED_KEY
+from .short_body_ticket import EXPORT_KEY as EXPORT_KEY
 
 
 def start(conn, cursor):

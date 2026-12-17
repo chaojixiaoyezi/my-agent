@@ -63,7 +63,7 @@ def build_owner_local_store(config: object, paths: dict[str, object] | RuntimePa
         if "local_store_path" not in paths.explicit_overrides:
             managed_owner_root = owner_home_dir
         paths = paths.paths
-    return LocalStore(
+    store = LocalStore(
         paths["local_store_path"],
         files_dir=paths["local_store_files_dir"],
         events_path=paths["local_store_events_path"],
@@ -72,6 +72,12 @@ def build_owner_local_store(config: object, paths: dict[str, object] | RuntimePa
         event_segment_max_bytes=getattr(config, "cold_segment_max_bytes", None),
         _managed_owner_root=managed_owner_root,
     )
+    # 只让规范 owner 工作区观察已在其 local.db 发布的 K2a 读票，不继承维护写票。
+    store._foreground_short_body_reads = (
+        owner_home_dir is not None and store.db_path.is_absolute() and store.db_path.is_relative_to(owner_home_dir)
+        and ".." not in store.db_path.parts and store.db_path.name == "local.db"
+    )
+    return store
 
 
 # LLM: 原Candidate构造会准备其父目录；复用传入quota引用，不改唯一候选路径或扫描状态。
