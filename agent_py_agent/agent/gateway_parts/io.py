@@ -1371,6 +1371,12 @@ def gateway_terminal_references_drained(paths: GatewayPaths, request_id: str, ro
                                            "delivery_pending", "unconsumed"))
             or any(os.path.lexists(folder / f"{request_id}.json") for folder in (paths.inbox, paths.processing))):
         return False
+    return gateway_turn_input_refs_absent(paths, request_id)
+
+
+# LLM: 只读同一请求的既有输入索引，读取失败不代表无欠账；既不授权停机扫锁，也不建目录。
+# 函数用途: 判断这个回合是否已没有输入引用，供原维护门和已结回合共同使用。
+def gateway_turn_input_refs_absent(paths: GatewayPaths, request_id: str) -> bool:
     digest = hashlib.sha256(request_id.encode("utf-8")).hexdigest()
     try:
         descriptor = open_directory_beneath(paths.root, ("input_receipts", "by_turn", digest), require_dir_fd=True)
@@ -1737,7 +1743,10 @@ def sweep_orphan_lock_name(directory: Path, name: str, *, current: float) -> tup
 # 函数用途: 安全回收一个owner孤儿伴生锁，祖先路径被换成外部链接也不会改扫外部目录。
 def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
                             min_age_seconds: float = _ORPHAN_LOCK_MIN_AGE_SECONDS,
-                            confirm: Callable[[os.stat_result], bool] | None = None) -> bool:
+                            confirm: Callable[[os.stat_result], bool] | None = None,
+                            on_skip: Callable[[str], None] | None = None) -> bool:
+    # 只在原非阻塞尝试里提供确证的保留原因；锁已不存在不算跳过。
+    skip = "proof_missing"
     try:
         info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
@@ -1755,6 +1764,7 @@ def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
             raise
         with handle:
             if not _try_flock_exclusive(handle):
+                skip = "busy"
                 return False
             opened = os.fstat(handle.fileno())
             # 有规划前像时还要在原锁内重核目录链与锁代次；随后仍由同一个目录 fd 查名和删除。
@@ -1769,9 +1779,16 @@ def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
                     or _lock_data_exists_at(directory_fd, name)):
                 return False
             os.unlink(name, dir_fd=directory_fd)
+            skip = None
             return True
+    except FileNotFoundError:
+        skip = None
+        return False
     except OSError:
         return False
+    finally:
+        if on_skip is not None and skip is not None:
+            on_skip(skip)
 
 
 # LLM: 仅在同一固定目录下查伴生数据名，软链接也视为有数据而保留锁，不能跟随到外部路径。
