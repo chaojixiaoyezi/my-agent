@@ -22,13 +22,7 @@ from ..common.json_io import locked_json_path
 from ..common.runtime_process_discovery import FenceResult, RuntimeProcess
 from ..io.readonly_sqlite import _projection_directory, _regular_file_stat
 from ..io.sqlite_scope import current_connection_scope, sqlite_owner_lane
-from ..runtime_db.schema import (
-    RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS,
-    TOOL_RESULT_BLOB_GENERATION_OWNER,
-    TOOL_RESULT_BLOB_GENERATION_OWNER_KEY,
-    TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY,
-    runtime_db_path,
-)
+from ..runtime_db.schema import published_blob_headers, runtime_db_path
 from ..runtime_db.storage_generation import (
     EXPORT_TOKEN_KEY,
     restore_storage_generation,
@@ -642,24 +636,15 @@ def _publish(owner, ticket, spec, plans, snapshots):
 
 
 def _matches_prior(current, frozen, *, raised):
-    """只接纳还给旧布局后第一次外置工具结果产生的完整代际头。"""
+    """只在已降代后接纳严格等于旧版首笔外置的后像（含导出中补记的历史首笔）。"""
     if current == frozen:
         return True
     if raised or not isinstance(frozen, dict) or not isinstance(current, dict) or current.keys() != frozen.keys():
         return False
-    generation = frozen.get("schema_generation")
-    if generation not in (None, "0", "1"):
+    try:
+        return current == published_blob_headers(frozen)
+    except ValueError:
         return False
-    origin = "absent" if generation is None else generation
-    # 发布者用 INSERT OR IGNORE，不会改写已经存在的来源和归属。
-    published = {
-        "schema_generation": str(RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS),
-        TOOL_RESULT_BLOB_GENERATION_OWNER_KEY: TOOL_RESULT_BLOB_GENERATION_OWNER,
-        TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY: origin,
-    }
-    return (current == published
-            and frozen[TOOL_RESULT_BLOB_GENERATION_OWNER_KEY] in (None, TOOL_RESULT_BLOB_GENERATION_OWNER)
-            and frozen[TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY] in (None, origin))
 
 
 def _lowered(owner, ticket, spec, prior, marker):
