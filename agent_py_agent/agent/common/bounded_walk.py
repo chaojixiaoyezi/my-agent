@@ -261,7 +261,7 @@ class _MutatingDirectoryVisit:
 def directory_page(root: Path, parts: tuple, cursor: dict, limit: int, *,
                    require_dir_fd: bool = True, native_directory_supported=_native_directory_supported,
                    scandir=checkpoint_scandir, open_directory=open_directory_beneath,
-                   portable_page=None, visit=None, deadline=None) -> tuple[list[str], dict, bool]:
+                   portable_page=None, visit=None, deadline=None, checkpoint_bytes=4096) -> tuple[list[str], dict, bool]:
     """使用原目录续点；可选逐项操作只能使用本页固定的目录FD，预算停在最后已处理项。"""
     if visit is not None and not require_dir_fd:
         raise ValueError("directory visits require a pinned directory descriptor")
@@ -325,7 +325,7 @@ def directory_page(root: Path, parts: tuple, cursor: dict, limit: int, *,
                 return visiting.finish(names, resume, complete)
             return names, resume, complete
         # 续点要放入16KiB维护回执；每次原生块限制4KiB，跨进程不重放前缀。
-        entries.buffer = ctypes.create_string_buffer(4096)
+        entries.buffer = ctypes.create_string_buffer(min(4096, max(1024, checkpoint_bytes)))
         with entries:
             if state.get("pending"):
                 entries.restore(state["pending"])

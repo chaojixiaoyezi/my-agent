@@ -40,7 +40,7 @@ OWNER_RETENTION_OVERRIDE_MAX_DAYS = 3650
 
 # 通道名称与领域入口的冻结映射；解析时才导入领域模块。
 LANE_BINDINGS: dict[str, str] = {
-    "compact_checkpoints": "conversation.compact_reachability:maintain_compact_reachability_lane",
+    "compact_checkpoints": "conversation.compact_legacy_pointers:maintain_compact_lane",
     "conversation_messages": "conversation.transcript_index_gc:maintain_transcript_index_lane",
     "display_archives": "conversation.display_archive_maintenance:maintain_display_archives_lane",
     "conversation_ledgers": "conversation.store_ledger_retention:maintain_conversation_ledgers_lane",
