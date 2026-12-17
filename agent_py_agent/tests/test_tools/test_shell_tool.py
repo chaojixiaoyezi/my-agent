@@ -1489,8 +1489,9 @@ def test_shell_legacy_store_overlap_fails_before_copy_or_delete(tmp_path: Path) 
 def test_shell_ready_file_group_does_not_block_foreground_commands(tmp_path: Path) -> None:
     """The legacy single-file protector preserves prior skip semantics for typed file groups."""
     from agent_py_agent.agent.artifacts.registry import (
-        ArtifactGroupRegistration,
-        register_artifact_group,
+        ArtifactRegistration,
+        latest_artifact_records,
+        register_observed_artifact,
     )
 
     workspace = tmp_path / "workspace"
@@ -1498,14 +1499,32 @@ def test_shell_ready_file_group_does_not_block_foreground_commands(tmp_path: Pat
     output.mkdir(parents=True)
     member = output / "one.txt"
     member.write_text("one", encoding="utf-8")
-    register_artifact_group(
-        ArtifactGroupRegistration(
+    # Model the persisted group: the path is a directory, the digest covers its member.
+    row = {
+        "path": str(member.resolve()),
+        "relative_path": member.relative_to(workspace).as_posix(),
+        "kind": "txt",
+        "sha256": hashlib.sha256(member.read_bytes()).hexdigest(),
+        "size_bytes": member.stat().st_size,
+        "exists": member.is_file(),
+    }
+    group_bytes = f"{row['relative_path']}{row['sha256']}{row['size_bytes']}".encode()
+    register_observed_artifact(
+        ArtifactRegistration(
             workspace_root=workspace,
-            paths=[member],
+            path=output.resolve(),
             artifact_id="group-one",
+            kind="group",
             status="ready",
-        )
+            metadata={"artifact_type": "file_group", "members": [row]},
+        ),
+        observed_sha256=hashlib.sha256(group_bytes).hexdigest(),
+        observed_size_bytes=row["size_bytes"],
     )
+    saved = latest_artifact_records(workspace)["group-one"]
+    assert saved.status == "ready" and saved.kind == "group"
+    assert saved.path == str(output.resolve())
+    assert saved.metadata == {"artifact_type": "file_group", "members": [row]}
 
     result = ShellTool(workspace).execute({"command": "true"})
 
