@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 _STEPS = ("fast_stop", "discover", "export", "restore", "handoff")
 _NEXT_STEP = ("已停止的服务保持停止。下一步二选一：回退到旧版本，运行 my-agent update --package <旧版 .run 文件>；"
-              "不回退，运行 my-agent gateway start 恢复服务。")
+              "不回退，运行 {commands} 恢复服务。")
 
 _MESSAGES = {
     "nothing_to_export": "没有待导回的用户。",
@@ -105,7 +105,7 @@ def _failure_code(error):
 
 
 def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None, gateway="unchanged",
-          pending=None, note="", retire=None, next_step=False):
+          pending=None, note="", retire=None, next_step=""):
     text = _MESSAGES.get(reason, "已完成。")
     payload = {"step": step, "reason": reason, "message": text}
     if code is not None:
@@ -137,8 +137,8 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
         payload["short_bodies"] = short_bodies
         text += " 短件：" + json.dumps(short_bodies, ensure_ascii=False)
     if next_step and not getattr(args, "package", None):
-        text += (" " if receipt is not None else "") + _NEXT_STEP
-        payload["message"] += _NEXT_STEP
+        text += (" " if receipt is not None else "") + next_step
+        payload["message"] += next_step
     print(json.dumps(payload, ensure_ascii=False) if getattr(args, "json", False)
           else f"{step} {reason}：{text}", flush=True)
 
@@ -404,6 +404,19 @@ class _Services:
         else:
             note = "未导回，当前版本已恢复服务：" + "、".join(started) + "。" if started else ""
         return gateway, note
+
+
+def _next_step(services):
+    """按本次停掉的服务给出补启命令，顺序和动作与 restore_plan 相同；没有记录时只给网关。"""
+    commands = []
+    for _name, _pid, action in services.restore_plan():
+        if action[:2] == ("gateway", "start"):
+            commands.append("my-agent gateway start")
+        elif action:
+            commands.append("my-agent " + " ".join(action))
+        elif services.unit:
+            commands.append(f"systemctl --user start {services.unit}")
+    return _NEXT_STEP.format(commands="，再运行 ".join(commands or ["my-agent gateway start"]))
 
 
 def _record_services(prefix, scope):
@@ -781,7 +794,7 @@ def rollback(args, *, prefix=None, expected=None):
             _emit(args, "export", "nothing_to_export")
             _emit(args, "restore", "nothing_to_export")
             outcome = "handed_off" if frozen.receipt is not None else "nothing_to_export"
-            _emit(args, "handoff", outcome, receipt=frozen.receipt, next_step=True)
+            _emit(args, "handoff", outcome, receipt=frozen.receipt, next_step=_next_step(services))
             return 0
         saved, specs = frozen
         short_bodies = {}
@@ -799,7 +812,7 @@ def rollback(args, *, prefix=None, expected=None):
         step, reason = "handoff", "handoff_failed"
         confirm_scope()
         batch.handoff(roots, saved, fence)
-        _emit(args, step, next_step=True)
+        _emit(args, step, next_step=_next_step(services))
         return 0
     except Exception as exc:
         code = _failure_code(exc)

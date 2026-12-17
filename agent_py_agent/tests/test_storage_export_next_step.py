@@ -64,3 +64,18 @@ def test_refused_run_has_no_next_step(tmp_path, monkeypatch, capsys, as_json):
     out = capsys.readouterr().out
     assert "discover_failed" in out and _NEXT not in out
     assert "fast_stop" not in ctx.events
+
+
+def test_next_step_names_every_stopped_service():
+    # 飞书适配器和监护单元也被停时，只给网关的启动命令会让飞书一直断着。
+    plan = [("网关", 1, ("gateway", "start", "--ready-timeout", "60")),
+            ("适配器", 2, ("adapter", "start", "--daemon", "--channel", "feishu")),
+            ("监护服务", None, ())]
+    services = SimpleNamespace(unit="my-agent-supervisor.service", restore_plan=lambda: plan)
+    assert storage_export._next_step(services).endswith(
+        "不回退，运行 my-agent gateway start，再运行 my-agent adapter start --daemon --channel feishu，"
+        "再运行 systemctl --user start my-agent-supervisor.service 恢复服务。")
+    supervised = SimpleNamespace(unit=None, restore_plan=lambda: [("监护", 3, ("gateway", "supervisor-start"))])
+    assert storage_export._next_step(supervised).endswith("不回退，运行 my-agent gateway supervisor-start 恢复服务。")
+    nothing = SimpleNamespace(unit=None, restore_plan=lambda: [])
+    assert storage_export._next_step(nothing) == _NEXT
