@@ -13,13 +13,13 @@ from ..common.nofollow_fs import open_directory_beneath
 
 
 def directory_page(root: Path, parts: tuple, cursor: dict, limit: int, *,
-                   require_dir_fd: bool = True, visit=None, deadline=None) -> tuple[list[str], dict, bool]:
+                   require_dir_fd: bool = True, visit=None, deadline=None, should_yield=None) -> tuple[list[str], dict, bool]:
     from .owner_quota import _quota_scandir
 
     return bounded_walk.directory_page(
         root, parts, cursor, limit, require_dir_fd=require_dir_fd,
         native_directory_supported=_native_directory_supported, scandir=_quota_scandir,
-        open_directory=open_directory_beneath, portable_page=_portable_page, visit=visit, deadline=deadline,
+        open_directory=open_directory_beneath, portable_page=_portable_page, visit=visit, deadline=deadline, should_yield=should_yield,
     )
 
 
