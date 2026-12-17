@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2104,
+  "count": 2105,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15378,6 +15378,14 @@
       "unit": "秒",
       "category": "重试",
       "description": "首次复查失败用户的等待时间；连续失败加倍，最多等一轮重新发现。"
+    },
+    {
+      "name": "_EXPORT_TEMP_RETRY_LIMIT",
+      "file": "agent_py_agent/agent/user_space/storage_export.py",
+      "value": 8,
+      "unit": "",
+      "category": "重试",
+      "description": "原名之外，最多登记八个独立新暂名；这是每项的持久重试上限。"
     },
     {
       "name": "_STORAGE_LANE_AUDIT_SECONDS",

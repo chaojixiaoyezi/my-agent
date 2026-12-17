@@ -91,8 +91,9 @@ def _failure_code(error):
     from ..agent.io.readonly_sqlite import wal_coverage_unavailable
     from ..agent.user_space.owner_state import OwnerStateError
     from ..agent.user_space.storage_control import REASONS
+    from ..agent.user_space.storage_export import TempAttemptsExhausted
 
-    if isinstance(error, _ServiceRefusal):
+    if isinstance(error, (_ServiceRefusal, TempAttemptsExhausted)):
         return error.code
     if isinstance(error, OwnerStateError):
         if error.code in _CAUSES or error.code in REASONS:
@@ -107,7 +108,7 @@ def _failure_code(error):
 
 
 def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None, gateway="unchanged",
-          pending=None, note="", retire=None, next_step="", capacity=""):
+          pending=None, note="", retire=None, next_step="", capacity="", decision="", kept_temps=0):
     text = _MESSAGES.get(reason, "已完成。")
     payload = {"step": step, "reason": reason, "message": text}
     if code is not None:
@@ -115,7 +116,7 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
                   "unchanged": "本次未操作网关，原状态未核实。"}[gateway]
         batch = {True: "有已冻结的导回批次。", False: "没有已冻结的导回批次。",
                  None: "未能确认是否有已冻结的导回批次。"}[pending]
-        closing = "可选择重试同一命令，或保留当前版本。"
+        closing = decision or "可选择重试同一命令，或保留当前版本。"
         if reason == "service_record_unusable":
             status = closing = ""
         elif reason == "discover_failed" and gateway == "unchanged":
@@ -144,6 +145,10 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
     if next_step and not getattr(args, "package", None):
         text += (" " if receipt is not None else "") + next_step
         payload["message"] += next_step
+    if kept_temps:
+        line = f"上次导回时磁盘写满，留下 {kept_temps} 个未登记的暂存件（已保留，未删除）；本次已用新暂存件完成"
+        text += "\n" + line
+        payload["message"] += "\n" + line
     print(json.dumps(payload, ensure_ascii=False) if getattr(args, "json", False)
           else f"{step} {reason}：{text}", flush=True)
 
@@ -856,7 +861,7 @@ def rollback(args, *, prefix=None, expected=None):
             _emit(args, "handoff", outcome, receipt=frozen.receipt, next_step=_next_step(services))
             return 0
         saved, specs = frozen
-        short_bodies = {}
+        short_bodies, summary = {}, export.ExportSummary()
 
         def restoring():
             nonlocal step, reason
@@ -864,14 +869,15 @@ def rollback(args, *, prefix=None, expected=None):
             _emit(args, step, short_bodies=short_bodies)
             step, reason = "restore", "restore_failed"
 
-        count = export.export_back(specs, sealed=True, fence=fence, before_restore=restoring, short_bodies=short_bodies)
+        count = export.export_back(specs, sealed=True, fence=fence, before_restore=restoring,
+                                   short_bodies=short_bodies, summary=summary)
         if count != len(specs) or step != "restore":
             raise RuntimeError
         _emit(args, step)
         step, reason = "handoff", "handoff_failed"
         confirm_scope()
         batch.handoff(roots, saved, fence)
-        _emit(args, step, next_step=_next_step(services))
+        _emit(args, step, next_step=_next_step(services), kept_temps=summary.kept_temps)
         return 0
     except Exception as exc:
         code = _failure_code(exc)
@@ -896,7 +902,8 @@ def rollback(args, *, prefix=None, expected=None):
 
                 gateway, note = services.restore(args, prefix, gateway, confirm_services, before_start)
         _emit(args, step, reason, code=code, gateway=gateway, pending=pending, note=note, capacity=capacity_refusal,
-              retire=exc if isinstance(exc, export.RetireBlocked) else None)
+              retire=exc if isinstance(exc, export.RetireBlocked) else None,
+              decision=exc.decision if isinstance(exc, export.TempAttemptsExhausted) else "")
         return 1
 
 
