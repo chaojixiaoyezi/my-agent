@@ -5,6 +5,7 @@ import json
 import math
 import os
 import stat
+from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -428,7 +429,25 @@ def _record_services(prefix, scope):
 _UNCONFIRMED = "尚未核实全部进程和受管服务的身份，请管理员核对当前版本的运行状态。"
 
 
-def _precheck(scan, target, own_pid, members):
+def _old_versions(old, layout):
+    """只回显已登记的目录名；更新前启动的进程不能用当前目录推定版本。"""
+    from ..agent.common.runtime_process_discovery import RuntimeProcess
+
+    known = {} if layout is None else {
+        Path(folder.name): folder.name for folder in layout.known
+        if folder != layout.target and layout.prefix(folder) == folder
+    }
+    counts = Counter()
+    for item in old:
+        version = "未知版本"
+        if (type(item) is RuntimeProcess and item.kind == "old_runtime"
+                and item.reason != "started_before_release" and isinstance(item.runtime_path, Path)):
+            version = known.get(item.runtime_path, version)
+        counts[version] += 1
+    return "、".join(f"{version} {count} 个" for version, count in sorted(counts.items()))
+
+
+def _precheck(scan, target, own_pid, members, *, layout=None):
     """只判定是否值得停服。不改写盘点结果，不向导回围栏提供过滤后的快照。"""
     from ..agent.common.runtime_process_discovery import FenceResult, RuntimeProcess
 
@@ -436,7 +455,7 @@ def _precheck(scan, target, own_pid, members):
         return None, _UNCONFIRMED
     if scan.status == "old_runtime_alive" and scan.old:
         return None, (f"仍有 {len(scan.old)} 个旧版或更新前启动的进程，实际版本未核实。"
-                      "请管理员核对聊天窗口或后台会话。")
+                      f"按目录统计：{_old_versions(scan.old, layout)}。请管理员核对聊天窗口或后台会话。")
     if (scan.status != "ready" or scan.old != () or scan.unattributed != () or scan.retry_at is not None
             or type(scan.targets) is not tuple or type(scan.foreign_python) is not tuple
             or target.parts != (target.name,) or target.name in ("", "..")):
@@ -469,18 +488,35 @@ def _precheck(scan, target, own_pid, members):
     return own, ""
 
 
-def _pending(roots, confirm_scope):
+def _progress_notice(error=None):
+    from ..agent.io.readonly_sqlite import wal_coverage_unavailable
+
+    detail = "进度库读取时缺少日志或索引。" if wal_coverage_unavailable(error) else ""
+    return detail + "请管理员核实当前版本的导回进度。"
+
+
+def _progress(roots, confirm_scope):
+    """只细化进度读失败的提示；日志不全仍是未知，不是停服或补启许可。"""
     from ..agent.user_space import storage_control as control
 
     try:
         confirm_scope()
-        states = [control.pending(home) for home in roots]
+        try:
+            states = [control.pending(home) for home in roots]
+        except OSError as exc:
+            return None, _progress_notice(exc)
         confirm_scope()
     except Exception:
-        return None
+        return None, _progress_notice()
     if any(state is True for state in states):
-        return True
-    return False if all(state is False for state in states) else None
+        return True, ""
+    if all(state is False for state in states):
+        return False, ""
+    return None, _progress_notice()
+
+
+def _pending(roots, confirm_scope):
+    return _progress(roots, confirm_scope)[0]
 
 
 def _confirm_exporter(layout, exporter, planned):
@@ -675,17 +711,17 @@ def rollback(args, *, prefix=None, expected=None):
 
         # 单边 WAL 的已停服修复仍走原路径；状态未核清时不主动打断正在运行的服务。
         exporter = None
-        prior = _pending(roots, confirm_scope)
+        prior, progress_note = _progress(roots, confirm_scope)
         can_restore = prior is False
         target, pid = Path(layout.target.name), os.getpid()
         try:
-            planned, note = _precheck(activation.discover(layout), target, pid, services.members)
+            planned, note = _precheck(activation.discover(layout), target, pid, services.members, layout=layout)
         except Exception:
             planned, note = None, _UNCONFIRMED
         if planned is not None and _record_services(prefix, scope) != services:
             planned, note = None, _UNCONFIRMED
         if prior is None and (services.members or services.active):
-            planned, note = None, "请管理员核实当前版本的导回进度。"
+            planned, note = None, note + progress_note
         if planned is None:
             _emit(args, "discover", "discover_failed", code="OWNER_STATE_EXPORT_FENCE_UNCERTAIN",
                   gateway="unchanged", pending=prior, note=note)

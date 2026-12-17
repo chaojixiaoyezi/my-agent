@@ -60,7 +60,7 @@ def cmd_update(args, *, rehearsal=None) -> int:
             "storage_export_required": "storage_export_required：已有第三代运行库或待完成交接，须由已安装的新版先执行 export-back，暂不能回退。",
             "storage_wal_incomplete": (
                 "storage_wal_incomplete：数据库日志与索引缺少一项。本次只检查，未停服或安装。"
-                "正式更新时，系统会先停服修复，再核实数据。" if check_only else
+                "正式更新须先通过停服前检查，才能停服修复并重新核实数据。" if check_only else
                 "storage_wal_incomplete：停服后仍有数据库缺少日志或索引，未启动安装器。"
             ),
             "storage_inventory_unknown": "无法核实所有运行库的代际，未启动安装器。请保留当前版本，待配置或数据可用后重试。",
