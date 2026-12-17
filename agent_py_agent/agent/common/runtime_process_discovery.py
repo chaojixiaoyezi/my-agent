@@ -18,9 +18,10 @@ import sys
 import time
 import weakref
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from subprocess import Popen
+from typing import NamedTuple
 
 from .process_identity import _darwin_info, _darwin_members, linux_stat_birth
 from .runtime_file_paths import darwin_paths, linux_paths, runtime_prefixes
@@ -42,6 +43,37 @@ _ACTIONS = {
 }
 
 
+class _LinuxClock(NamedTuple):
+    epoch_ns: int
+    sampled_boot_ns: int
+
+
+def _linux_clock() -> _LinuxClock:
+    wall = time.time_ns()
+    boot = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    return _LinuxClock(wall - boot, boot)
+
+
+try:
+    _LINUX_ANCHOR = _linux_clock() if sys.platform == "linux" else None
+except (AttributeError, OSError, OverflowError, ValueError):
+    # 导入不依赖时钟可用；真正盘点时仍须读到新样本，否则按原路径拒绝。
+    _LINUX_ANCHOR = None
+
+
+def _linux_projection() -> tuple[_LinuxClock, int]:
+    global _LINUX_ANCHOR
+    kept = _LINUX_ANCHOR
+    fresh = _linux_clock()
+    if kept is not _LINUX_ANCHOR:
+        raise ValueError("inventory_gap")
+    # 两次读钟不原子，微小差异不改变出生身份。整秒起切换基准，不给身份比较加容差。
+    if kept is None or abs(fresh.epoch_ns - kept.epoch_ns) >= 1_000_000_000:
+        _LINUX_ANCHOR = kept = fresh
+    # 判版用两种投影中较早的出生时间；等价于只把判版门槛往后移，不动身份。
+    return kept, max(0, kept.epoch_ns - fresh.epoch_ns)
+
+
 @dataclass(frozen=True)
 class RuntimeProcess:
     pid: int
@@ -49,6 +81,8 @@ class RuntimeProcess:
     runtime_path: Path | None
     kind: str
     reason: str
+    # 校准值只随内存快照比较，跳钟后即使墙钟数值重合也不把两次观测视为同代。
+    _clock: _LinuxClock = field(default=_LinuxClock(0, 0), repr=False, kw_only=True)
 
 
 @dataclass(frozen=True, repr=False)
@@ -147,6 +181,7 @@ class _BirthInventory:
     """盘点对象来自系统，不来自发布表。此层没有读取映像、参数和映射文件的接口。"""
 
     _proc = Path("/proc")
+    _clock: _LinuxClock | None = None
 
     def __init__(self, managed: Mapping[int, str | int]):
         if sys.platform not in {"darwin", "linux"}:
@@ -156,7 +191,8 @@ class _BirthInventory:
         self.uid = os.geteuid()
         if sys.platform == "linux":
             self._ticks = os.sysconf("SC_CLK_TCK")
-            self._epoch = time.time_ns() - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+            self._clock, self._stamp_delay_ns = _linux_projection()
+            self._epoch = self._clock.epoch_ns
 
     def pids(self) -> Iterable[int]:
         if sys.platform == "darwin":
@@ -451,6 +487,12 @@ def discover_runtime_processes(
             source = _BirthInventory({pid: item.birth for pid, item in images.items()})
         else:
             raise ValueError("inventory_gap")
+        release_ns = stamp[2]
+        calibration = source._clock if isinstance(source, _BirthInventory) else None
+        if calibration is not None:
+            if release_ns <= 0:
+                raise ValueError("inventory_gap")
+            release_ns += source._stamp_delay_ns
         if pids is None:
             scope = source.pids()
         else:
@@ -467,14 +509,16 @@ def discover_runtime_processes(
             try:
                 first = source.start_ns(pid)
                 if images is None:
-                    process = _inspect(layout, stamp[2], source, pid, first, launch_paths, buffer)
+                    process = _inspect(layout, release_ns, source, pid, first, launch_paths, buffer)
                 else:
                     image = images[pid].checked(layout)
                     paths = launch_paths(pid, first) if image.kind == "unattributed" and launch_paths else None
-                    process = _classify_image(layout, stamp[2], pid, first, image, paths)
+                    process = _classify_image(layout, release_ns, pid, first, image, paths)
                 if first != source.start_ns(pid):
                     status = "identity_changed"
                     continue
+                if calibration is not None and process.kind in {"old_runtime", "target"}:
+                    process = replace(process, _clock=calibration)
                 if process.kind == "old_runtime":
                     old.append(process)
                 elif process.kind == "target":
@@ -495,6 +539,8 @@ def discover_runtime_processes(
         whole_host = pids is None and (images is not None or isinstance(source, HostInventory))
         if not seen or (whole_host and os.getpid() not in seen) or stamp != layout.stamp():
             status = "inventory_gap"
+        elif calibration is not None and calibration is not _LINUX_ANCHOR:
+            status = "identity_changed"
     except (OSError, AttributeError, ctypes.ArgumentError):
         status = "visibility_unknown"
     except (ValueError, OverflowError, TypeError, LookupError):
