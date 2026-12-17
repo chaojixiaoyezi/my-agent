@@ -2,15 +2,24 @@
 from __future__ import annotations
 
 import logging
+import os
 import stat
 import time
 from copy import deepcopy
 
-from ..gateway_parts.io import cleanup_orphan_lock_files, locked_file_transition
+from ..common.nofollow_fs import _supports_dir_fd
+from ..gateway_parts.io import (
+    _ORPHAN_LOCK_MIN_AGE_SECONDS,
+    _cleanup_orphan_lock_at,
+    _lock_data_exists_at,
+    cleanup_orphan_lock_files,
+    locked_file_transition,
+)
 from ..user_space.directory_paging import directory_page
 from . import task_history
 from .run_claim import detached_task_claim_scope_id
 from .store_claims import _read_claim_report, _stale_finished_claim
+from .store_io import safe_file_stem
 from .store_progress import _read_progress_policy_report
 from .store_wake_quarantine_archive import (
     WAKE_QUARANTINE_ARCHIVE_AFTER_SECONDS,
@@ -123,7 +132,64 @@ def _heal_read_budget(store, thread, cursor, limit, available=None):
     return cost
 
 
-def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=128, deadline=None, run_write=None, max_bytes=None):
+# LLM: 任务收尾锁沿原writer的文件名归一；guidance使用原64位小写SHA-256。其他逻辑锁不是转场或JSON伴生。
+# 函数用途: 选择此两种目录可以由原孤儿检测器处理的格式，未登记名称保持原位。
+def _turn_sidecar(name, guidance):
+    if not name.startswith('.') and name.endswith('.json.lock') and len(name) > len('.json.lock'):
+        return True
+    if not name.startswith('.') or not name.endswith('.transition.lock'):
+        return False
+    stem = name[1:-len('.transition.lock')]
+    if guidance:
+        return len(stem) == 64 and all(ch in '0123456789abcdef' for ch in stem)
+    return bool(stem) and stem not in {'.', '..'} and safe_file_stem(stem) == stem
+
+
+# LLM: 扫描和提交共享从owner逐段打开的父FD；只给合格候选进写门，真正的试锁/年龄/inode/同名数据复核仍由原函数执行。
+# 函数用途: 在原条目和时间额度中批扫一个任务或引导目录，返回最后实际处理项的原生续点。
+def _turn_lock_page(directory, root, scan, limit, deadline, *, current, guidance, write, result):
+    committing = False
+
+    def visit(fd, name):
+        nonlocal committing
+        if not _turn_sidecar(name, guidance):
+            return
+        try:
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or current - info.st_mtime < _ORPHAN_LOCK_MIN_AGE_SECONDS or _lock_data_exists_at(fd, name)):
+                return
+        except OSError:
+            return
+        committing = True
+        removed = write(lambda: _cleanup_orphan_lock_at(fd, name, current=current))
+        committing = False
+        result['cleaned_orphan_locks'] += bool(removed)
+        return bool(removed)
+
+    try:
+        parts = directory.relative_to(root).parts
+        if not _supports_dir_fd():
+            # 无严格dirfd只发现、不清理；空目录仍可正常收口，不签待核候选为已删除。
+            names, position, complete = directory_page(root, parts, scan, 1, require_dir_fd=False)
+            if any(_turn_sidecar(name, guidance) for name in names):
+                result['cursor']['unknown_seen'] = True
+                if not any(error['code'] == 'LEDGER_LOCK_DESCRIPTOR_UNAVAILABLE' for error in result['errors']):
+                    result['errors'].append({'code': 'LEDGER_LOCK_DESCRIPTOR_UNAVAILABLE', 'phase': 'locks'})
+            return names, position, complete
+        return directory_page(root, parts, scan, limit,
+                              require_dir_fd=True, visit=visit, deadline=deadline)
+    except (OSError, ValueError) as error:
+        if committing:
+            raise  # 写门拒绝不能作为枚举结束签掉本页。
+        result['cursor']['unknown_seen'] = True
+        result['errors'].append({'code': 'LEDGER_GC_UNAVAILABLE', 'phase': 'locks',
+                                 'error_type': type(error).__name__})
+        return [], {}, True
+
+
+def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=128, deadline=None, run_write=None,
+                   max_bytes=None, owner_root=None):
     """最多128个物理候选；完整性与续点随回执返回，不把坏账当空。"""
     if type(max_items) is not int or not 0 < max_items <= 128:
         raise ValueError('invalid_ledger_gc_budget')
@@ -161,6 +227,17 @@ def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=
             continue
         directory = locks[lock_index] if phase == 'locks' else directories[phase]
         names, position, complete = [], state.get('scan', {}), False
+        if phase == 'locks' and directory in (storage.tasks_dir, storage.guidance_turn_index_dir):
+            # 没有可固定的目录时宁可保留；不以路径删除回退，也不让一处不支持阻塞其余阶段。
+            names, position, complete = _turn_lock_page(
+                directory, storage.root if owner_root is None else owner_root, position,
+                max_items - result['items'], deadline, current=current,
+                guidance=directory == storage.guidance_turn_index_dir, write=write, result=result)
+            result['items'] += max(1, position.pop('last_scanned', len(names)))
+            state['scan'] = position
+            if complete:
+                state.update(scan={}, lock_index=lock_index + 1)
+            continue
         try:
             if phase == 'threads' and state.get('thread'):
                 names, position, complete = [state['thread']], state.get('scan', {}), state.get('directory_complete', False)
