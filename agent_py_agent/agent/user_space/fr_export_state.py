@@ -7,6 +7,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from functools import cached_property
+from pathlib import Path
 
 from ..common.strict_json import load_strict_json
 from ..io.sqlite_scope import sqlite_owner_lane
@@ -66,6 +67,13 @@ class Watermark:
     @cached_property
     def token(self):
         return digest(asdict(self))
+
+
+@dataclass(frozen=True)
+class Source:
+    root: Path
+    watermark: Watermark
+    plan: str = ''
 
 
 def has_rows(db):
@@ -242,7 +250,7 @@ def freeze(source, check):
             need(old == source.plan, 'WATERMARK_CHANGED', mark.domain)
 
 
-def require_exported(specs, read_header):
+def require_exported(specs, read_header, *, check_authoritative_files):
     """Low-level lowering never accepts just a nonempty grant or an adapter's return value."""
     from ..io.readonly_sqlite import readonly_sqlite_connection
 
@@ -272,6 +280,7 @@ def require_exported(specs, read_header):
                     need(verified(db, mark), 'INCOMPLETE', name)
                     g = (ns, name, mark.token)
                     if original == epoch or g in spec.file_domains:
+                        check_authoritative_files(db, Source(spec.root, mark))
                         witnessed.append(g)
                 need(tuple(witnessed) == spec.file_domains, 'INCOMPLETE', 'unknown')
                 owner.check()
