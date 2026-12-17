@@ -788,7 +788,8 @@ def _publish_switched_blob(conn):
         if storage_header_state(conn) != (headers, record):
             raise RuntimeError("STORAGE_FENCE_HEADER_CHANGED: 代际已变化，撤销本次操作，待稳定后重试。")
     if conn.execute("SELECT 1 FROM metadata WHERE key=?", (STORAGE_LAYOUT_EXPORT_TOKEN_KEY,)).fetchone() is not None:
-        raise RuntimeError("STORAGE_FENCE_EXPORT_CONFLICT: 已冻结交还头，待导出结束后重试首笔外置。")
+        # 已冻结的原头由持票交还修补；遗留票不应阻塞日常结算。
+        return
     save_storage_blob_prior(conn, record, prior)
 
 

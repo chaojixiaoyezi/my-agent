@@ -36,10 +36,10 @@ def _switched(base, patch, prior):
     return ctx.home, roots, before
 
 
-def _put(root):
-    _, blob = blobs.externalize_tool_result({"output": "x" * 8192}, min_chars=1024)
+def _put(root, *, operation="synthetic", marker="x"):
+    _, blob = blobs.externalize_tool_result({"output": marker * 8192}, min_chars=1024)
     with RuntimeRepository(root / "runtime.db").transaction() as conn:
-        blobs.commit_tool_result_blob(conn, root, "synthetic", blob)
+        blobs.commit_tool_result_blob(conn, root, operation, blob)
     return blob
 
 
@@ -139,19 +139,53 @@ def test_first_reference_after_freeze_cannot_reuse_old_authority(tmp_path, monke
     assert wiring.markers(root)[0] == "3" and storage_control.pending(home)
 
 
-def test_first_reference_after_claim_cannot_change_frozen_header(tmp_path, monkeypatch):
+def test_first_reference_after_claim_settles_without_changing_frozen_header(tmp_path, monkeypatch):
     home, roots, before = _switched(tmp_path, monkeypatch, "1")
-    root = roots[0]
+    expected = [_native(tmp_path / f"native-{i}", headers) for i, headers in enumerate(before)]
 
     def overlap():
-        old = _metadata(root)
-        assert old[generation.EXPORT_TOKEN_KEY]
-        with pytest.raises(RuntimeError, match="STORAGE_FENCE_EXPORT_CONFLICT"):
-            _put(root)
-        assert _metadata(root) == old and not _references(root)
+        for root in roots:
+            old = _metadata(root)
+            assert len(old[generation.EXPORT_TOKEN_KEY]) == 64
+            blob = _put(root)
+            assert _metadata(root) == old and _references(root) == [(blob.ref,)]
+            with pytest.raises(RuntimeError, match="STORAGE_FENCE_EXPORT_CONFLICT"):
+                generation.restore_storage_generation(root / "runtime.db")
+            assert _metadata(root) == old and _references(root) == [(blob.ref,)]
 
     _handoff(home, before_restore=overlap)
-    assert wiring.markers(root) == before[0]
+    assert [wiring.markers(root) for root in roots] == expected
+    assert all(len(_references(root)) == 1 for root in roots)
+
+
+def test_abandoned_export_allows_more_results_then_resumes(tmp_path, monkeypatch):
+    home, roots, before = _switched(tmp_path, monkeypatch, None)
+    expected = [_native(tmp_path / f"native-{i}", headers) for i, headers in enumerate(before)]
+    frozen = storage_handoff.freeze((home,))
+
+    def pause():
+        raise InterruptedError("synthetic export interruption before restore")
+
+    with pytest.raises(InterruptedError, match="synthetic export interruption"):
+        storage_export.export_back(frozen[1], sealed=True, fence=_toy_fence(), before_restore=pause)
+
+    saved_refs = []
+    for root in roots:
+        old = _metadata(root)
+        assert len(old[generation.EXPORT_TOKEN_KEY]) == 64
+        assert not _references(root)
+        first = _put(root)
+        assert _metadata(root) == old and _references(root) == [(first.ref,)]
+        second = _put(root, operation="synthetic-followup", marker="y")
+        refs = {(first.ref,), (second.ref,)}
+        assert len(refs) == 2 and set(_references(root)) == refs
+        assert _metadata(root) == old
+        saved_refs.append(refs)
+
+    assert storage_handoff.freeze((home,)) == frozen
+    _handoff(home)
+    assert [wiring.markers(root) for root in roots] == expected
+    assert [set(_references(root)) for root in roots] == saved_refs
 
 
 def test_failed_restore_preserves_record_and_ticket_then_resumes(tmp_path, monkeypatch):
