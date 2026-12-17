@@ -74,6 +74,30 @@ def store_birth(birth):
     return ''
 
 
+def linux_process_exited(pid: int) -> bool:
+    """只认同一 PID 的内核退出证据；进程表不可读不等于进程消失。"""
+    if type(pid) is not int or pid <= 0 or not sys.platform.startswith("linux"):
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as handle:
+            record = handle.read()
+    except (OSError, ValueError):
+        return False
+
+    # comm 可含右括号；线程组长单独退出也会显示 Z，必须再核对第 20 列的线程数。
+    comm, _, tail = record.rpartition(")")
+    if not comm.startswith(f"{pid} (") or not tail.startswith((" Z ", " X ")):
+        return False
+    fields = tail[1:].removesuffix("\n").split(" ")  # 第 3 列 state 的下标为 0
+    return (
+        len(fields) >= 18
+        and fields[17] in ("0", "1")
+        and tail.isascii()
+        and fields[1].isdecimal()
+        and all(field.removeprefix("-").isdecimal() for field in fields[2:])
+    )
+
+
 def kernel_terminated(pid):
     if sys.platform == 'darwin':
         info, error = _darwin_info(pid)

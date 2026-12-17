@@ -53,6 +53,7 @@ from ..common.nofollow_fs import (
     open_readonly_file_beneath,
     regular_file_exists_beneath,
 )
+from ..common.process_identity import linux_process_exited
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..local_storage.owner_read_index import OwnerReadIndex
 from ..runtime_errors import RecoverableRuntimeError, runtime_error_report
@@ -5346,7 +5347,7 @@ def _process_state(pid: int) -> str:
     """进程状态三态(os.kill 信号 0, P0-4 崩溃恢复的死亡证明, seq1562 收口)。
 
     alive: 进程存在(含 PermissionError=有进程但无权)。
-    dead: ProcessLookupError=明确查无此进程/已被回收(唯一死亡证明)。
+    dead: ProcessLookupError=明确查无此进程，或 Linux 内核确证进程已退出。
     unverifiable: 其它 OSError 或 pid<=0——调用方必须 fail-closed 保持
     原态, 不得据此归 unknown。
     """
@@ -5360,16 +5361,16 @@ def _process_state(pid: int) -> str:
     else:
         try:
             os.kill(pid, 0)
-            return "alive"
         except ProcessLookupError:
             return "dead"
         except PermissionError:
             return "alive"
         except OSError:
             return "unverifiable"
+        return "dead" if linux_process_exited(pid) else "alive"
 
 
-# LLM: Lease expiry is not proof of death; only a missing PID or a verified PID/starttime mismatch is reclaimable.
+# LLM: Lease expiry is not proof of death; require a missing PID, confirmed exit or verified PID/starttime mismatch.
 #   启动指纹统一用 common.heartbeat.process_start_time 的跨平台字符串；比较走 heartbeat.start_time_relation
 #   （唯一三态实现）：只有 different 判死，格式不可比（数字 vs 旧 macOS lstart 文本）、空串、坏值一律 unverifiable。
 # 函数用途: 普通 claim 和恢复器共用 runner 三态判断，身份读不出时返回 unverifiable 并阻止接管。

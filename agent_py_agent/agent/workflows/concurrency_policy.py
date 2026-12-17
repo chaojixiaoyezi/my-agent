@@ -22,7 +22,7 @@ from typing import Any
 
 from ..common.log_redaction import redact_sensitive_text
 from ..common.nofollow_fs import NoFollowPathError, _supports_dir_fd, open_directory_beneath
-from ..common.process_identity import process_birth
+from ..common.process_identity import linux_process_exited, process_birth
 from ..gateway_parts.daemon_metadata import process_host_id
 
 try:
@@ -109,7 +109,7 @@ def _self_identity() -> dict[str, Any] | None:
     }
 
 
-# LLM: 只有同域ESRCH或同源birth已变化才能判死；EPERM、异域、不可观察全部保持未知。
+# LLM: 只有同域ESRCH、确证退出或同源birth已变化才能判死；EPERM、异域、不可观察全部保持未知。
 # 函数用途: 返回进程身份存活、已死或未知，不发实际控制信号。
 def _identity_live(identity) -> bool | None:
     if not isinstance(identity, dict):
@@ -134,6 +134,8 @@ def _identity_live(identity) -> bool | None:
         os.kill(pid, 0)
     except OSError as exc:
         return False if exc.errno == errno.ESRCH else None
+    if linux_process_exited(pid):
+        return False
     current = process_birth(pid)
     if current is None or type(current) is not type(birth):
         return None
