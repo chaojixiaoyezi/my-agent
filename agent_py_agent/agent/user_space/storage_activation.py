@@ -340,11 +340,17 @@ class Activation:
         if queued == 1:
             self._wake = object()
 
-    def _old_drops(self, db, progress):
+    def _old_drops(self, db, progress, now):
         # 旧版已丢队的结果只触发重新发现，不能从旧行取路径、身份或凭据。每个控制器至多一轮。
         if self._old_end == 0:
             return
         if self._old_end is None:
+            # 管理员停服修权后立即复查。每个控制器只做一次；仅限已排期的权限拒绝，原延时留给再次失败翻倍。
+            with db:
+                db.execute("""UPDATE owner_rechecks SET due=? WHERE due>?
+                              AND EXISTS (SELECT 1 FROM results r WHERE r.owner=owner_rechecks.owner
+                                          AND r.outcome='failed' AND r.reason=?)""",
+                           (now, now, control.PERMISSION_DENIED))
             self._old_end = 0
             if not progress.get("main_checked"):
                 # 旧版可能把未过主户的整轮记成完成；启动时只重开一次，仍按原户的 due 避让。
@@ -411,7 +417,7 @@ class Activation:
                     progress.pop("repass_at")
                     progress.update(main_checked=False, after=None, done=False, retry_next=False,
                                     cycle_generation=lane_cycle_generation(progress, wrapped=True))
-            self._old_drops(db, progress)
+            self._old_drops(db, progress, now)
             _enqueue_due(db, progress, now)
             queued = db.execute("SELECT rowid,owner,proofs FROM queue ORDER BY rowid LIMIT 16").fetchall()
             if progress.get("done"):
