@@ -34,16 +34,16 @@ def _workspace_pass(layout):
     return LocalStoreMigration.prepare(layout)
 
 
-def _workspace_eligible(root, **options):
+def _workspace_eligible(root, *, work=None):
     from . import LocalStoreMigration
 
-    return LocalStoreMigration.eligible(root, **options)
+    return LocalStoreMigration.eligible(root, work=work)
 
 
-def _activate_workspaces(root, **options):
+def _activate_workspaces(root, *, ready, proof_for, deadline_s, work):
     from . import LocalStoreMigration
 
-    return LocalStoreMigration.activate(root, **options)
+    return LocalStoreMigration.activate(root, ready=ready, proof_for=proof_for, deadline_s=deadline_s, work=work)
 
 
 # 只有代码评审能开放域；不读取配置、环境变量或磁盘上的域名来决定。
@@ -154,19 +154,22 @@ for _codes, _message in (
 ):
     REASONS.update(dict.fromkeys(_codes, _message))
 REASONS = {code: text.removesuffix("。") + "，无需操作。" for code, text in REASONS.items()}
-DISCOVERY = {"ready", "old_runtime_alive", "unattributed", "identity_changed",
-             "visibility_unknown", "inventory_gap"}
+DISCOVERY = frozenset({
+    "ready", "old_runtime_alive", "unattributed", "identity_changed", "visibility_unknown", "inventory_gap",
+})
 # 仅给延期复查留队，不把未核实的原件当成瞬态错误重放。
-RECHECK = {"LOCAL_STORE_ACTIVATION_HELD"}
-RETRY = {"RETIRE_RECHECK_REQUIRED", "activation_interrupted", "generation_pending",
-         "OWNER_STATE_EXPORT_PENDING", "OWNER_STATE_REUPGRADE_REQUIRED", "OWNER_STATE_REV_CONFLICT",
-         "OWNER_STATE_SOURCE_CHANGED", "OWNER_STATE_NOT_CONFIRMED", "RETIRE_NOT_CONFIRMED", "RETIRE_NOT_IMPORTED",
-         "LOCAL_STORE_OWNER_GENERATION_REQUIRED", "LOCAL_STORE_MAIN_GENERATION_REQUIRED",
-         "LOCAL_STORE_ACTIVATION_RETRY", "OWNER_STATE_READ_BUSY", "more", "yielded", "foreground",
-         "references_pending", "LOCAL_STORE_FENCE_NOT_READY",
-         "LOCAL_STORE_PROJECTION_PENDING", "LOCAL_STORE_FTS_DOWNGRADE_PENDING", "LOCAL_STORE_REGISTRATION_PENDING",
-         "MEMORY_RETENTION_PIN_SOURCE_CHANGED", "busy", "delta_pending", "RETIRE_SOURCE_REAPPEARED", "RETIRE_SOURCE_CHANGED",
-         "RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED", "RETIRE_MERGED_IMAGE_CHANGED"}
+RECHECK = frozenset({"LOCAL_STORE_ACTIVATION_HELD"})
+RETRY = frozenset({
+    "RETIRE_RECHECK_REQUIRED", "activation_interrupted", "generation_pending",
+    "OWNER_STATE_EXPORT_PENDING", "OWNER_STATE_REUPGRADE_REQUIRED", "OWNER_STATE_REV_CONFLICT",
+    "OWNER_STATE_SOURCE_CHANGED", "OWNER_STATE_NOT_CONFIRMED", "RETIRE_NOT_CONFIRMED", "RETIRE_NOT_IMPORTED",
+    "LOCAL_STORE_OWNER_GENERATION_REQUIRED", "LOCAL_STORE_MAIN_GENERATION_REQUIRED",
+    "LOCAL_STORE_ACTIVATION_RETRY", "OWNER_STATE_READ_BUSY", "more", "yielded", "foreground",
+    "references_pending", "LOCAL_STORE_FENCE_NOT_READY",
+    "LOCAL_STORE_PROJECTION_PENDING", "LOCAL_STORE_FTS_DOWNGRADE_PENDING", "LOCAL_STORE_REGISTRATION_PENDING",
+    "MEMORY_RETENTION_PIN_SOURCE_CHANGED", "busy", "delta_pending", "RETIRE_SOURCE_REAPPEARED", "RETIRE_SOURCE_CHANGED",
+    "RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED", "RETIRE_MERGED_IMAGE_CHANGED",
+})
 
 
 def domains():

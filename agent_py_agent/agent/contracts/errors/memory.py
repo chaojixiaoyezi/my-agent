@@ -1182,6 +1182,21 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "本轮策展引用的来源已被保留策略删除；核对原策展游标及可用证据，记录实际覆盖范围。",
     ),
     error_entry(
+        "MEMORY_RETENTION_PIN_SCAN_PENDING", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "保护引用尚未扫完，本轮不能据此清理。保留原记录，等维护任务从已有续点核完引用。",
+    ),
+    error_entry(
+        "MEMORY_RETENTION_PIN_SOURCE_CHANGED", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "核对期间保护引用的来源已变化。保留原记录，等维护任务按最新来源重新核对，不沿用旧清单。",
+    ),
+    error_entry(
+        "MEMORY_RETENTION_PIN_SOURCE_UNREADABLE", "storage",
+        RecoveryAction.REPORT_BLOCKER,
+        "无法读取保护引用的来源。保留原记录，核对来源的完整性和可读性，不把读取失败当成没有引用。",
+    ),
+    error_entry(
         "MEMORY_RETENTION_POLICY_INVALID", "configuration",
         RecoveryAction.REPORT_BLOCKER,
         "记忆保留策略值无法验证；请管理员按原配置 schema 修正策略后重新预览。",

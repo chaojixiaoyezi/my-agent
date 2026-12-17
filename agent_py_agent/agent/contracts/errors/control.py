@@ -1933,6 +1933,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "原排队停止已进入结算，旧领取或占位仍待核实清理；查询原停止回执，等待原收尾责任完成。",
     ),
     error_entry(
+        "GATEWAY_OLD_TERMINAL_PROJECTION_UNPROVEN", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "旧终态缺少一致的完成凭据，不等于原件损坏。保留原件，等同键更新或按小时复核完成标记，不重发原请求。",
+    ),
+    error_entry(
         "GATEWAY_TERMINAL_AUTHORITY_CORRUPT", "storage",
         RecoveryAction.MANUAL_REVIEW,
         "原终态事实源损坏，无法签发最终状态；保留原文件并按原请求号恢复权威终态，避免重跑业务。",
