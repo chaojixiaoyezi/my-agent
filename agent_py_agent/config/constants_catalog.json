@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2105,
+  "count": 2107,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -10226,6 +10226,22 @@
       "unit": "字符",
       "category": "上限预算",
       "description": "单个迁移候选内容最多 2000 字符：超长截断，防坏快照撑爆。"
+    },
+    {
+      "name": "MIGRATION_BACKUP_CHUNK_BYTES",
+      "file": "agent_py_agent/agent/memory_store/migration_backup_archive.py",
+      "value": 131072,
+      "unit": "字节",
+      "category": "比例阈值",
+      "description": "归档读写的一次数据块大小；仍受本轮实际剩余字节与墙钟预算限制。"
+    },
+    {
+      "name": "_MIGRATION_BACKUP_MIN_AGE_SECONDS",
+      "file": "agent_py_agent/agent/memory_store/migration_backup_pack.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "比例阈值",
+      "description": "目录超过此冷却期才允许归档，缺证保留；静默期使用同一周期复查。"
     },
     {
       "name": "_EN_KEYWORD_MAX_COUNT",

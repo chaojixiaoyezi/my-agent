@@ -128,7 +128,11 @@ def owner_navigation_seeds(paths: Any) -> tuple[str, str]:
 
 
 def owner_memory_navigation(md: Path, hot: Path) -> tuple[tuple[Path, str], ...]:
-    return ((md, "# Memory\n\n"), (hot, "# Memory HOT\n\n"))
+    # Scoped owners must start with the same public v2 navigation that migration
+    # would otherwise install. Do not seed another owner from a private template.
+    from .home_memory_seeds import default_memory_hot_md, default_memory_md
+
+    return ((md, default_memory_md()), (hot, default_memory_hot_md()))
 
 
 def restore_owner_memory_seed(root: Path, owner: Path, path: Path) -> bool:

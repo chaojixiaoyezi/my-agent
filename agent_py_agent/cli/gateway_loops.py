@@ -7837,7 +7837,7 @@ class _GatewayOwnerMaintenanceController:
         try:
             receipt = self._commit_base_maintenance(
                 lambda: run_global_index_compaction_slice(
-                    home, now=current, config=getattr(self._base_agent, "config", None)),
+                    home, now=current, config=getattr(self._base_agent, "config", None), memory_backups=True),
                 watermark="global_index_compaction",
             )
         except BackgroundCommitRefused:

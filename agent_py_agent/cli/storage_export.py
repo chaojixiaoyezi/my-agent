@@ -865,6 +865,12 @@ def rollback(args, *, prefix=None, expected=None):
                 capacity_refusal, _ = _capacity_message(complete, stopped=True)
             if capacity_refusal:
                 raise _ServiceRefusal("capacity_insufficient")
+
+        def check_backup_handoff():
+            confirm_scope()
+            fence.check()
+
+        batch.restore_memory_migration_backups(roots, check_backup_handoff)
         try:
             frozen = batch.freeze(roots)
         except batch.DeltaPending:
