@@ -26,6 +26,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
+from enum import Enum
 from itertools import batched
 from pathlib import Path
 from typing import Any
@@ -1334,13 +1335,18 @@ def _derived_step_schema(conn):
 
 # LLM: union按weight合并保证路径有界，坏环不得当作安全组；只在原维护写事务内使用。
 # 函数用途: 查询一项关联键的保护组。
-def _derived_step_root(conn, key, *, create=True):
-    for _ in range(64):
+def _derived_step_root(conn, key, *, create=True, strict=False):
+    for depth in range(64):
         row = conn.execute("SELECT * FROM maintenance_derived_groups WHERE key=?", (key,)).fetchone()
         if row is None:
+            if strict and depth:
+                raise ValueError("derived protection parent missing")
             if create:
                 conn.execute("INSERT INTO maintenance_derived_groups VALUES(?,?,0,1)", (key, key))
             return key, not create, 1
+        if strict and (not isinstance(row["parent"], str) or not row["parent"]
+                       or row["unsafe"] not in (0, 1) or type(row["weight"]) is not int or row["weight"] < 1):
+            raise ValueError("invalid derived protection group")
         if row["parent"] == key:
             return key, bool(row["unsafe"]), int(row["weight"])
         key = row["parent"]
@@ -1349,7 +1355,7 @@ def _derived_step_root(conn, key, *, create=True):
 
 # LLM: scan及dirty消费共用本叶；所有来源刷新路径，派生组只增合并/不安全标志，解除保护最迟等下一有限轮重建。
 # 函数用途: 用当前记录替换路径，并保守合并新增或变化的运行关联。
-def _derived_step_index_row(store, conn, row, plan):
+def _derived_step_index_row(store, conn, row, plan, *, catchup=False, force_unsafe=False):
     path = _body_key(store._resolve_content_path(row["content_path"]))
     conn.execute("INSERT OR REPLACE INTO maintenance_derived_paths VALUES(?,?)", (row["id"], path))
     if row["source_type"] not in DERIVED_PRUNABLE_SOURCE_TYPES:
@@ -1358,11 +1364,11 @@ def _derived_step_index_row(store, conn, row, plan):
     keys = sorted(derived_run_keys(metadata, source_id=row["source_id"]))
     if not keys:
         return
-    root, unsafe, weight = _derived_step_root(conn, keys[0])
-    unsafe = (unsafe or not _derived_state_safe(row, metadata) or plan.protects_body(path)
-              or _derived_referenced(row, metadata, plan))
+    root, unsafe, weight = _derived_step_root(conn, keys[0], strict=catchup)
+    unsafe = (unsafe or force_unsafe or not _derived_state_safe(row, metadata)
+              or plan.protects_body(path) or _derived_referenced(row, metadata, plan))
     for key in keys[1:]:
-        other, other_unsafe, other_weight = _derived_step_root(conn, key)
+        other, other_unsafe, other_weight = _derived_step_root(conn, key, strict=catchup)
         if root == other:
             continue
         if weight < other_weight:
@@ -1400,17 +1406,23 @@ def _derived_step_files(store, conn, plan, limit):
     return len(batch), remaining
 
 
+def _reconcile_dirty_row(store, conn, plan, ident, row, *, catchup=False, force_unsafe=False):
+    if row is None:
+        conn.execute("DELETE FROM maintenance_derived_paths WHERE record_id=?", (ident,))
+    else:
+        _derived_step_index_row(store, conn, row, plan, catchup=catchup, force_unsafe=force_unsafe)
+    removed = conn.execute("DELETE FROM maintenance_derived_dirty WHERE record_id=?", (ident,))
+    if catchup and removed.rowcount != 1:
+        raise ValueError("derived dirty queue changed")
+
+
 # LLM: 原短事务中按FIFO消费去重ID，每项只取当前canonical行；删除或改ID移除旧路径，不能把历史载荷当现态。
 # 函数用途: 把记录变化计入本拍扫描预算，预算耗尽时原地保留余项。
 def _derived_step_reconcile(store, conn, plan, limit):
     changed = conn.execute("SELECT record_id FROM maintenance_derived_dirty ORDER BY rowid LIMIT ?", (limit,)).fetchall()
     for entry in changed:
         row = conn.execute("SELECT * FROM records WHERE id=?", (entry[0],)).fetchone()
-        if row is None:
-            conn.execute("DELETE FROM maintenance_derived_paths WHERE record_id=?", (entry[0],))
-        else:
-            _derived_step_index_row(store, conn, row, plan)
-        conn.execute("DELETE FROM maintenance_derived_dirty WHERE record_id=?", (entry[0],))
+        _reconcile_dirty_row(store, conn, plan, entry[0], row)
     return len(changed)
 
 
@@ -1820,7 +1832,13 @@ class _ProjectionExclusions:
     blocked: set
 
 
-def _projection_ready(conn, plan):
+class _ProjectionState(Enum):
+    UNBUILT = "unbuilt"
+    OVER_LIMIT = "over_limit"
+    VERIFIABLE = "verifiable"
+
+
+def _projection_state(conn):
     """The entire base graph is closed before delete/files, not just after purge."""
     from .schema import _read_local_state
 
@@ -1829,12 +1847,99 @@ def _projection_ready(conn, plan):
             or job.get("phase") not in {"delete", "files", "complete"}
             or _read_local_state(conn, "derived_projection_revision") != _DERIVED_STEP_REVISION
             or not job.get("signature") or type(job.get("epoch")) is not int):
-        return False
+        return _ProjectionState.UNBUILT
     epoch = _read_local_state(conn, "derived_scan_epoch")
     if epoch is None or int(epoch) < job["epoch"]:
-        return False
+        return _ProjectionState.UNBUILT
     dirty = conn.execute("SELECT 1 FROM maintenance_derived_dirty LIMIT ?", (_PROJECTION_DELTA_LIMIT + 1,)).fetchall()
-    return len(dirty) <= _PROJECTION_DELTA_LIMIT and (bool(dirty) or str(job["epoch"]) == epoch)
+    if not dirty and str(job["epoch"]) != epoch:
+        return _ProjectionState.UNBUILT
+    if len(dirty) > _PROJECTION_DELTA_LIMIT:
+        return _ProjectionState.OVER_LIMIT
+    return _ProjectionState.VERIFIABLE
+
+
+def _projection_ready(conn, plan):
+    # 旧调用方只接收布尔值；超限始终不构成退件许可。
+    return _projection_state(conn) is _ProjectionState.VERIFIABLE
+
+
+def _indexable_path(store, stored):
+    """只推进可逐级核实的本库正文路径。持有人可以不是该路径所对应的 ID。"""
+    path = store._resolve_content_path(stored)
+    if not path.is_relative_to(store.files_dir):
+        return False
+    tail = path.relative_to(store.files_dir)
+    if (len(tail.parts) not in (1, 2) or tail.suffix != ".txt" or ".." in tail.parts
+            or not str(tail).isascii() or str(tail).lower() != str(tail) or "\\" in str(tail)):
+        return False
+    current = store.root
+    for part in path.relative_to(store.root).parts:
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            break
+        if current == path:
+            return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+        if not stat.S_ISDIR(info.st_mode):
+            return False
+    return True
+
+
+def _catch_up_projection(store, conn, plan, budget, idle):
+    """调用方持原排他门和 BEGIN IMMEDIATE；只更新闭图，不改扫描游标、正文或文件账。"""
+    from .schema import _read_local_state
+
+    if (not conn.in_transaction or not conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone()
+            or _projection_state(conn) is not _ProjectionState.OVER_LIMIT):
+        return 0
+    job = json.loads(_read_local_state(conn, "derived_scan_cursor"))
+    # 不发布新签名。让旧保护集再次出现时也不能放行这一批接入的组。
+    force_unsafe = job["signature"] != _derived_plan_signature(plan)
+    taken = 0
+    while taken < _PROJECTION_DELTA_LIMIT and not budget.exhausted() and idle():
+        # 一次只看队首，按实际字节预检。删除/改名的旧 ID 也计费；不水合预览、正文等字段。
+        head = conn.execute("""
+            SELECT d.rowid, r.rowid, length(CAST(d.record_id AS BLOB)),
+                   length(CAST(r.source_id AS BLOB)), length(CAST(r.source_type AS BLOB)),
+                   length(CAST(r.metadata_json AS BLOB)), length(CAST(r.content_path AS BLOB))
+            FROM maintenance_derived_dirty d LEFT JOIN records r ON r.id=d.record_id
+            ORDER BY d.rowid LIMIT 1""").fetchone()
+        # 已见损坏或本身超过整片的项，不能靠提交它之前的前缀把队列送回正文门。
+        if head is None or not head[2]:
+            raise BlockingIOError("LOCAL_STORE_PROJECTION_PENDING")
+        size = head[2] if head[1] is None else sum(head[2:])
+        if size > budget.max_bytes:
+            raise BlockingIOError("LOCAL_STORE_PROJECTION_PENDING")
+        if size > budget.max_bytes - budget.size or budget.exhausted() or not idle():
+            break
+        row = None
+        if head[1] is None:
+            ident = conn.execute("SELECT record_id FROM maintenance_derived_dirty WHERE rowid=?",
+                                 (head[0],)).fetchone()[0]
+        else:
+            row = conn.execute("SELECT id,source_id,source_type,metadata_json,content_path FROM records "
+                               "WHERE rowid=?", (head[1],)).fetchone()
+            if (row is None or not all(isinstance(value, str) for value in row)
+                    or not _indexable_path(store, row["content_path"])):
+                raise BlockingIOError("LOCAL_STORE_PROJECTION_PENDING")
+            ident = row["id"]
+            if row["source_type"] in DERIVED_PRUNABLE_SOURCE_TYPES:
+                metadata = _derived_metadata(row)
+                if metadata is None or not derived_run_keys(metadata, source_id=row["source_id"]):
+                    raise BlockingIOError("LOCAL_STORE_PROJECTION_PENDING")
+        if not isinstance(ident, str) or not ident:
+            raise BlockingIOError("LOCAL_STORE_PROJECTION_PENDING")
+        if budget.exhausted() or not idle():
+            break
+        budget.charge(entries=1, size=size)
+        _reconcile_dirty_row(store, conn, plan, ident, row, catchup=True, force_unsafe=force_unsafe)
+        taken += 1
+    # 初始至少 129 项，最多处理 128 项；留一条，不能把旧 epoch 伪装成新鲜的空队。
+    if taken and not conn.execute("SELECT 1 FROM maintenance_derived_dirty LIMIT 1").fetchone():
+        raise ValueError("derived projection witness missing")
+    return taken
 
 
 def _projection_exclusions(store, conn, plan):

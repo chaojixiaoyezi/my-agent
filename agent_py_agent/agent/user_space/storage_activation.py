@@ -188,6 +188,16 @@ def _activate(root, proofs, deadline, layout, details, plans, main_raised=True, 
                 if all(entry.prepare for entry, _ in checked) and not owner.state_file():
                     return "LOCAL_STORE_OWNER_WITNESS_REQUIRED"
                 if not _raised(root):
+                    # 补账只用原来已切换的户。即使本拍另一个域可升代，也须等下次从头复核。
+                    ordinary = []
+                    for entry, options in checked:
+                        if getattr(options.get("work"), "catchup", None) is not None:
+                            details[state.LOCAL_STORE_SHORT_BODY.name] = "LOCAL_STORE_OWNER_GENERATION_REQUIRED"
+                        else:
+                            ordinary.append((entry, options))
+                    if not ordinary:
+                        return "LOCAL_STORE_OWNER_GENERATION_REQUIRED"
+                    checked = ordinary
                     raise_storage_generation(runtime_db_path(root))
                 owner.check()
                 if not _raised(root):

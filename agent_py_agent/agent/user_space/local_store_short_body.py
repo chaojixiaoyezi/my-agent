@@ -6,6 +6,7 @@ import logging
 import os
 import sqlite3
 from collections import Counter, OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -162,11 +163,15 @@ def _bind(root, store, epoch, cycle_generation=0):
     return {"state": "active", "rev": result.rev, "workspace": key, "epoch": epoch}
 
 
+def _fenced(layout):
+    discovery = discover_runtime_processes(layout, inventory_factory=HostInventory)
+    return (type(discovery) is FenceResult and discovery.status == "ready" and not discovery.old
+            and not discovery.unattributed and discovery.retry_at is None)
+
+
 def activate_workspace(root: Path, store, *, layout: RuntimeLayout, cycle_generation=0):
     """每个工作区的写入句柄须在发布门内取得自己的票；重启后显式重验，不从路径推测激活。"""
-    discovery = discover_runtime_processes(layout, inventory_factory=HostInventory)
-    if (type(discovery) is not FenceResult or discovery.status != "ready" or discovery.old
-            or discovery.unattributed or discovery.retry_at is not None):
+    if not _fenced(layout):
         return _refused("LOCAL_STORE_FENCE_NOT_READY")
     try:
         root = Path(root)
@@ -468,7 +473,175 @@ def _slice_budget(ticket):
     return budget
 
 
-def _advance(store, ticket, now, idle):
+_PENDING = "LOCAL_STORE_PROJECTION_PENDING"
+
+
+class _ProjectionStore(records._LocalStoreRecordHelpers):
+    """仅供本次补账的现存库。不能调用 LocalStore 构造器：它可建库、补表或迁移。"""
+
+    def __init__(self, path):
+        self.db_path = path
+        self.root = path.parent
+        self.files_dir = self.root / "files"
+
+    @contextmanager
+    def _passive_connection(self):
+        from ..io.readonly_sqlite import readonly_sqlite_connection
+
+        with readonly_sqlite_connection(self.db_path, blocking=False, stable_wal_snapshot=True) as conn:
+            conn.execute("BEGIN")
+            yield conn
+
+    @contextmanager
+    def _connection(self):
+        from ..io.readonly_sqlite import _projection_directory, _verify_sidefiles
+        from ..io.sqlite_probe import require_plain_sqlite_files
+        from ..io.sqlite_scope import connect_projection_sqlite, scoped_guarded_connection
+        from ..local_storage.schema import _retire_local_connection
+        from ..runtime_db.recovery_guard import guarded_runtime_connect, suppress_close_checkpoint
+
+        # 保留原写代次门、准入和作用域；遇恢复意图或切换日志直接让位，绝不在补账时修复。
+        path = self.db_path
+        with _projection_directory(path, read_only=True) as (_, verify):
+            def connect():
+                verify()
+                require_plain_sqlite_files(path, beneath=self.root)
+                _verify_sidefiles(path)
+                if not _ordinary_store(path):
+                    raise BlockingIOError("LOCAL_STORE_WORKSPACE_CHANGED")
+                db = connect_projection_sqlite(path, read_only=False, timeout=0)
+                try:
+                    suppress_close_checkpoint(db)
+                    db.row_factory = sqlite3.Row
+                    db.execute("PRAGMA foreign_keys=ON")
+                    db.execute("PRAGMA trusted_schema=OFF")
+                except BaseException as exc:
+                    _retire_local_connection(db, exc)
+                    raise
+                return db
+
+            def guarded():
+                return guarded_runtime_connect(path, connect, admission_wait_seconds=0)
+
+            if not _ordinary_store(path):
+                raise BlockingIOError("LOCAL_STORE_WORKSPACE_CHANGED")
+            with scoped_guarded_connection(path, False, guarded, admission_wait_seconds=0) as conn:
+                verify()
+                if not _ordinary_store(path):
+                    raise BlockingIOError("LOCAL_STORE_WORKSPACE_CHANGED")
+                if not conn.execute("PRAGMA foreign_keys").fetchone()[0]:
+                    raise ValueError("LOCAL_STORE_WORKSPACE_CHANGED")
+                yield conn
+
+
+def _ordinary_store(path):
+    from ..io.readonly_sqlite import _generation_identity, _regular_file_stat
+    from ..local_storage.schema import _shadow_fences
+    from ..local_storage.shadow_rebuild import _journal
+    from ..runtime_db.recovery_guard import runtime_db_recovery_pending
+
+    info = _regular_file_stat(path, require_owner=True)
+    return (info is not None and info.st_size > 0 and not info.st_mode & 0o077
+            and _generation_identity(path.with_name(path.name + ".generation.lock")) is not None
+            and path not in _shadow_fences and not os.path.lexists(_journal(path))
+            and not os.path.lexists(path.with_name(path.name + "-journal"))
+            and not runtime_db_recovery_pending(path))
+
+
+@dataclass(frozen=True)
+class _Catchup:
+    epoch: str
+    events_id: str
+    workspace: bytes
+    identity: tuple
+    schema: int
+
+
+def _catchup_stamp(path, conn, cursor):
+    if (not cursor or type(cursor.get("inventory")) is not int or cursor["inventory"] != 1 or not cursor.get("epoch")
+            or _read_local_state(conn, short_body_inventory.EXPORT_KEY) is not None
+            or not _ordinary_store(path)):
+        return None
+    job = json.loads(_read_local_state(conn, "derived_scan_cursor") or "{}")
+    signature = job.get("signature")
+    if (not isinstance(signature, str) or len(signature) != 64 or not set(signature) <= set("0123456789abcdef")
+            or type(job.get("epoch")) is not int or job["epoch"] < 0):
+        return None
+    window = records._derived_window(_ProjectionStore(path), conn, job)
+    if (not window.inventory or not window.identity or not window.published(conn)
+            or conn.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN "
+                            "('maintenance_derived_groups','maintenance_derived_dirty','maintenance_derived_paths') "
+                            "LIMIT 1").fetchone()):
+        return None
+    # 同一读事务内 workspace_value 校验 32 位事件身份；单独保存该字段，不解释投影内部元组。
+    return _Catchup(cursor["epoch"], read_events_db_identity(conn), workspace_value(path, conn),
+                    window.identity, window.schema)
+
+
+def _catchup_grant(root, owner, *, require_ticket):
+    """原代际和导出门。仅用现有只读快照，热库缺配对侧件就让位，不重开读设施。"""
+    from ..runtime_db.recovery_guard import runtime_db_recovery_pending
+    from ..runtime_db.schema import require_runtime_schema_generation
+    from .storage_control import runtime_snapshot
+
+    path = runtime_db_path(root)
+    if not owner.runtime_id or os.path.lexists(path.with_name(path.name + "-journal")):
+        return None
+    with runtime_snapshot(path, blocking=False, readonly_shm=True) as db:
+        require_runtime_schema_generation(db)
+        owner.check()
+        if (runtime_db_recovery_pending(path) or not storage_headers(db)[1]
+                or db.execute("SELECT 1 FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,)).fetchone()):
+            return None
+        return state._ticket(db, owner) if require_ticket else True
+
+
+def _bound_workspace(ticket, stamp):
+    """同一快照严核原域版本、已发布户票及该工作区，不借另一库的同户切换。"""
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+
+    root = ticket.root
+    main = _main(root)
+    if main != root:
+        with state._owner(main) as primary:
+            if not _catchup_grant(main, primary, require_ticket=False):
+                return False
+    with state._owner(root) as owner:
+        grant = _catchup_grant(root, owner, require_ticket=True)
+        if (not grant or not grant.published or grant.epoch.count(":") != 3 or grant.epoch != stamp.epoch
+                or os.path.lexists(owner.path.with_name(owner.path.name + "-journal"))):
+            return False
+        with readonly_sqlite_connection(owner.path, blocking=False, stable_wal_snapshot=True,
+                                        require_private_directory=False, readonly_shm=True) as db:
+            db.execute("BEGIN")
+            domain = state.LOCAL_STORE_SHORT_BODY
+            row = db.execute("SELECT epoch FROM owner_header WHERE id=1").fetchone()
+            status = state._status(db, domain, grant)
+            if (not row or row[0] != stamp.epoch or status.state != "imported"
+                    or type(status.rev) is not int or status.rev < 1):
+                return False
+            binding = db.execute("SELECT revision,value FROM local_store_short_body_rows WHERE key=?",
+                                 (workspace_key(root, ticket.db),)).fetchone()
+            owner.check()
+            owner.state_file(grant)
+            return binding is not None and tuple(binding) == (1, stamp.workspace)
+
+
+def _reconcile(store, ticket, stamp, conn, plan, budget, idle, verify):
+    cursor = ticket.check_local(store, conn)
+    if _catchup_stamp(ticket.db, conn, cursor) != stamp or not _bound_workspace(ticket, stamp):
+        return _refused("LOCAL_STORE_WORKSPACE_CHANGED")
+    count = records._catch_up_projection(store, conn, plan, budget, idle)
+    if not count:
+        return _refused(_PENDING)
+    verify()
+    if _catchup_stamp(ticket.db, conn, ticket.check_local(store, conn)) != stamp or not _bound_workspace(ticket, stamp):
+        raise state.OwnerStateError("LOCAL_STORE_WORKSPACE_CHANGED")
+    conn.commit()
+    return {"state": "more", "checked": count, "bytes": budget.size}
+
+
+def _advance(store, ticket, now, idle, *, catchup=None):
     root = ticket.root
     if not idle():
         return {"state": "yielded"}
@@ -477,9 +650,13 @@ def _advance(store, ticket, now, idle):
         if downgrade_pending(conn):
             return _refused(FTS_PENDING)
     main = _main(root)
-    if (_generation(root, require_ticket=True) != ticket.epoch
-            or (main != root and not _generation(main, require_ticket=False))
-            or state._moved_epoch(root, state.LOCAL_STORE_SHORT_BODY) != ticket.epoch):
+    if catchup is not None:
+        authorized = _bound_workspace(ticket, catchup)
+    else:
+        authorized = (_generation(root, require_ticket=True) == ticket.epoch
+                      and (main == root or _generation(main, require_ticket=False))
+                      and state._moved_epoch(root, state.LOCAL_STORE_SHORT_BODY) == ticket.epoch)
+    if not authorized:
         _rotate_batch(ticket)
         return _refused("LOCAL_STORE_GENERATION_CHANGED")
     if isinstance(ticket.pin_batch, _UnpublishedBatch):
@@ -512,11 +689,14 @@ def _advance(store, ticket, now, idle):
         sidecar = state._private_leaf(fd, lock.name + ".lock")
         if not sidecar or sidecar[2]:
             return _refused("LOCAL_STORE_MUTATION_GATE_UNAVAILABLE")
-        with state._existing_sidecar(lock, fd, _Existing(sidecar), _lock_deadline(budget)), store._connection() as conn:
+        with (state._existing_sidecar(lock, fd, _Existing(sidecar), _lock_deadline(budget)) as verify,
+              store._connection() as conn):
             conn.execute("PRAGMA busy_timeout=0")
             conn.execute("BEGIN IMMEDIATE")
             if downgrade_pending(conn):
                 return _refused(FTS_PENDING)
+            if catchup is not None:
+                return _reconcile(store, ticket, catchup, conn, plan, budget, idle, verify)
             return _scan(store, ticket, conn, pins, plan, budget, idle)
     finally:
         os.close(fd)
@@ -556,12 +736,17 @@ def retire_owner_short_bodies(root: Path, store, *, now: datetime):
         return _refused("LOCAL_STORE_NOT_ACTIVATED")
     if ticket.done:
         return {"state": "complete", "checked": 0}
+    return _visit(root, store, ticket, now)
+
+
+def _visit(root, store, ticket, now, *, catchup=None):
     idle = idle_foreground_window()
     if idle is None:
         return {"state": "foreground"}
     try:
         with sqlite_owner_lane(root):
-            return _advance(store, ticket, now, lambda: monotonic() < ticket.deadline_s and idle())
+            return _advance(store, ticket, now, lambda: monotonic() < ticket.deadline_s and idle(),
+                            catchup=catchup)
     except (BlockingIOError, TimeoutError):
         return {"state": "yielded"}
     except state.OwnerStateError as exc:
@@ -750,6 +935,7 @@ class WorkspacePass:
     layout: RuntimeLayout | None = None
     reason: str = "idle"
     selected: Path | None = None
+    catchup: _Catchup | None = None
     more: bool = False
     batch: object = field(default_factory=object)
     plan: _WorkspacePlan = field(default_factory=_WorkspacePlan)
@@ -784,6 +970,7 @@ class WorkspacePass:
         from ..io.readonly_sqlite import readonly_sqlite_connection
 
         self.projection_waits.clear()
+        self.selected = self.catchup = None
         self.plan.visit += 1
         if self.plan.visit < self.plan.recheck_at:
             return _HELD
@@ -811,28 +998,32 @@ class WorkspacePass:
                     readable = True
                     large = bool(conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone())
                     # 只可提前拒绝。下方仍用本次实取的保护集重核，删除事务内也要再核。
-                    waiting = large and not records._projection_ready(conn, None)
+                    projection = records._projection_state(conn) if large else records._ProjectionState.VERIFIABLE
                     raw = _read_local_state(conn, records.SHORT_BODY_CURSOR)
                     complete = False
+                    stamp = None
                     if raw is not None:
                         cursor = json.loads(raw)
                         complete = _cursor_complete(cursor)
+                        if projection is records._ProjectionState.OVER_LIMIT:
+                            stamp = _catchup_stamp(path, conn, cursor)
                         if _owes_round(cursor, self.cycle_generation):
                             # 旧轮尚未结束时先续旧片，完成后仍欠一次绑定，不能在本拍多取一片。
                             self.more = not complete
                             complete = False
                 # 包含离开只读上下文时的代际复核；失败的库不能被选中。
-                if waiting:
-                    self.projection_waits[path] = "LOCAL_STORE_PROJECTION_PENDING"
-                else:
-                    candidates.append((path, large, complete))
+                if projection is not records._ProjectionState.VERIFIABLE:
+                    self.projection_waits[path] = _PENDING
+                    if stamp is None:
+                        continue
+                candidates.append((path, large, complete and stamp is None, stamp))
             except state.OwnerStateError:
                 raise
             except _STORE_ERRORS as exc:
                 self._reject(path, _activation_error(exc, "inspect"), readable=readable)
         # 不让已完成的兄弟库反复借用引用片；真正有工作时仍须先取得完整的整户保护。
         if not candidates or (self.projection_waits and all(
-                done and path not in self.plan.held for path, _, done in candidates)):
+                done and path not in self.plan.held for path, _, done, _ in candidates)):
             return self._remaining()
         self.batch = _pin_batch(root)
         now = datetime.now(timezone.utc)
@@ -847,7 +1038,8 @@ class WorkspacePass:
                 return errors[0].error_code
             return "legal_hold" if getattr(pins, "deferred_reason", "") == "legal_hold" else "references_pending"
         plan = None
-        for path, large, done in candidates:
+        rotate = False
+        for path, large, done, stamp in candidates:
             if large:
                 if plan is None:
                     protected = frozenset(_derived_owner_pin_ids(view, pins))
@@ -856,8 +1048,14 @@ class WorkspacePass:
                 try:
                     with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as conn:
                         conn.execute("BEGIN")
-                        if not records._projection_ready(conn, plan):
-                            self.projection_waits[path] = "LOCAL_STORE_PROJECTION_PENDING"
+                        if stamp is not None:
+                            cursor = json.loads(_read_local_state(conn, records.SHORT_BODY_CURSOR) or "null")
+                            if (records._projection_state(conn) is not records._ProjectionState.OVER_LIMIT
+                                    or _catchup_stamp(path, conn, cursor) != stamp):
+                                continue
+                        elif not records._projection_ready(conn, plan):
+                            # 首检后才超限的库只延期，不能把正文资格换成补账机会。
+                            self.projection_waits[path] = _PENDING
                             continue
                 except state.OwnerStateError:
                     raise
@@ -865,8 +1063,10 @@ class WorkspacePass:
                     self._reject(path, _activation_error(exc, "projection"))
                     continue
             if not done or path in self.plan.held:
+                rotate |= stamp is not None
                 if self.selected is None:
                     self.selected = path
+                    self.catchup = stamp
                 else:
                     self.more = True
         if self.selected is None:
@@ -874,7 +1074,9 @@ class WorkspacePass:
                 return self._remaining()
             # 全部已有完成断点时仍须经原绑定核代；完成标记不能自行授予激活权。
             self.selected = candidates[0][0]
-        return "ready"
+        if rotate:
+            self.plan.after = self.selected
+        return "catchup" if self.catchup is not None else "ready"
 
 
 def eligible(root, *, work=None):
@@ -892,7 +1094,7 @@ def eligible(root, *, work=None):
             work.plan.inventory_delay = min(64, work.plan.inventory_delay * 2)
             work.plan.recheck_at = work.plan.visit + work.plan.inventory_delay
             work.plan.timed_recheck = work.plan.recheck_at, None
-    return work.reason == "ready"
+    return work.reason in {"ready", "catchup"}
 
 
 def activate_stores(root, *, ready, proof_for, deadline_s, work):
@@ -911,12 +1113,32 @@ def activate_stores(root, *, ready, proof_for, deadline_s, work):
             code = work._reject(work.selected, _RETRY if code == _RETRY else _HELD)
         return result(code)
 
-    if ready is not True or work.layout is None or work.reason != "ready" or work.selected is None:
+    expected = "catchup" if work.catchup is not None else "ready"
+    if ready is not True or work.layout is None or work.reason != expected or work.selected is None:
         return result("LOCAL_STORE_FENCE_NOT_READY")
     if monotonic() >= deadline_s:
         return result("RETIRE_BUDGET_EXHAUSTED")
     if not local_store_database_candidate_exists(root, work.selected):
         return result("LOCAL_STORE_WORKSPACE_CHANGED")
+    if work.catchup is not None:
+        try:
+            if not _fenced(work.layout):
+                return result("LOCAL_STORE_FENCE_NOT_READY")
+            stamp = work.catchup
+            store = _ProjectionStore(work.selected)
+            # 仅携带本拍已观察的原绑定。不给 Store 安装写票，不登记、不重开正文轮。
+            ticket = _Ticket(root, work.selected, stamp.events_id, stamp.epoch,
+                             pin_batch=None if work.plan.fresh_pins else work.batch, deadline_s=deadline_s)
+            outcome = _visit(root, store, ticket, datetime.now(timezone.utc), catchup=stamp)
+        except state.OwnerStateError as exc:
+            return result(exc.code)
+        except _STORE_ERRORS as exc:
+            return deferred(_activation_error(exc, "catchup"))
+        work.plan.fresh_pins = outcome["state"] == "references_pending" and not work.plan.fresh_pins
+        code = outcome.get("reason", outcome["state"])
+        if code == "more":
+            work.plan.held.pop(work.selected, None)
+        return deferred(_PENDING if code == "yielded" else code)
     timeout = _LOCAL_CONNECTION_TIMEOUT.set(0.0)
     try:
         try:
