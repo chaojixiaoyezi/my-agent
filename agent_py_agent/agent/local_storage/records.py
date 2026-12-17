@@ -653,6 +653,7 @@ class LocalStoreRecordMixin(_LocalStoreRecordWriter, _LocalStoreRecordLogger):
         now: datetime | float | None = None, protected_refs: Collection[str] | None = None,
         options: dict[str, Any] | None = None,
         max_scan: int | None = None,
+        _watch_projection: bool = False,
     ) -> dict[str, Any]:
         """支持显式now(datetime/float)与protected_refs；后者缺省时只读收集当前owner的pins。"""
         if options:
@@ -677,7 +678,7 @@ class LocalStoreRecordMixin(_LocalStoreRecordWriter, _LocalStoreRecordLogger):
         if max_scan is not None:
             if type(max_scan) is not int or max_scan <= 0:
                 raise ValueError("max_scan must be a positive integer")
-            return _prune_derived_step(self, plan, dry_run, max_scan)
+            return _prune_derived_step(self, plan, dry_run, max_scan, watch_projection=_watch_projection)
         return _prune_derived_records(self, plan, dry_run)
 
 
@@ -1573,7 +1574,7 @@ def _derived_window(store, conn, job):
 
 # LLM: 冻结上界保证有限pass；原mutation锁→短事务内先消费dirty再用余量推进，组图不完整/dirty未清不得删。
 # 函数用途: 在正常写入及重开期间有界扫描、核验删除和结算正文，不等待空闲窗口。
-def _prune_derived_step(store, plan, dry_run, limit):
+def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False):
     result = {"cutoff": plan.cutoff, "dry_run": dry_run, "candidate_ids": [], "deleted_ids": [],
               "pending_files": 0, "skipped_protected_or_active": 0, "scanned": 0, "cursor": {}, "partial": True}
     if dry_run:
@@ -1590,6 +1591,8 @@ def _prune_derived_step(store, plan, dry_run, limit):
     # 函数用途: 对账当前保护后，推进有限扫描或删除批次。
     def operation(conn):
         nonlocal witness
+        # 与正文准入共用有界三态；只看本片原事务的前后像，不把建表或首批扫描当作开门。
+        before = _projection_state(conn) if watch_projection else None
         upgraded = _derived_step_schema(conn)
         saved = conn.execute("SELECT value FROM metadata WHERE key='derived_scan_cursor'").fetchone()
         job = json.loads(saved[0]) if saved else {}
@@ -1678,7 +1681,12 @@ def _prune_derived_step(store, plan, dry_run, limit):
             result.update(reason_code="LOCAL_STORE_PROJECTION_PENDING",
                           next_action="保留记录和正文；下拍继续按顺序核对新增及变更记录。")
         _derived_step_save(conn, job, result)
-        return result
+        if before is None:
+            return False
+        after = _projection_state(conn)
+        return ((before is _ProjectionState.UNBUILT and after is _ProjectionState.OVER_LIMIT)
+                or (before in (_ProjectionState.UNBUILT, _ProjectionState.OVER_LIMIT)
+                    and after is _ProjectionState.VERIFIABLE))
 
     def remember_commit():
         if witness is not None:
@@ -1688,7 +1696,9 @@ def _prune_derived_step(store, plan, dry_run, limit):
         return result
 
     with _derived_mutation_lock(store):
-        _derived_transaction(store, operation)
+        if _derived_transaction(store, operation):
+            # 提交成功才交出信号；只由日留存接收，不进游标、不执行回调。
+            result["_projection_opened"] = True
         _last_derived_plan.set((signature, plan))
         if not files:
             return remember_commit()

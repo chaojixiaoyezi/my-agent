@@ -324,6 +324,20 @@ class Activation:
                           (SELECT proofs FROM queue WHERE owner=?),'{}'))""", (_canonical(owner), owner))
         self._wake = object()
 
+    def notify_projection(self, owner):
+        """只提前复查已预约且仍等投影的本户。原证明、计时及各库等待不变。"""
+        if state.LOCAL_STORE_SHORT_BODY not in control.domains():
+            return
+        owner = _canonical(owner)
+        with control.ledger(self.home) as db, db:
+            # 一条语句同时核对当前原因、预约和去重；已有排位不换 rowid，也不覆盖在途证明。
+            queued = db.execute("""INSERT INTO queue(owner,proofs)
+                SELECT c.owner,c.proofs FROM owner_rechecks c JOIN results r ON r.owner=c.owner
+                WHERE c.owner=? AND r.reason='LOCAL_STORE_PROJECTION_PENDING'
+                ON CONFLICT(owner) DO NOTHING""", (owner,)).rowcount
+        if queued == 1:
+            self._wake = object()
+
     def _old_drops(self, db, progress):
         # 旧版已丢队的结果只触发重新发现，不能从旧行取路径、身份或凭据。每个控制器至多一轮。
         if self._old_end == 0:

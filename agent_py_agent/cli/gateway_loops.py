@@ -7702,12 +7702,26 @@ class _GatewayOwnerMaintenanceController:
         if runner is None:
             runner = self._storage_pass = Activation(self._base_home.root)
         if not runner.idle:
-            try:
-                self._commit_base_maintenance(runner.tick, watermark="storage_activation")
-            except BackgroundCommitRefused:
-                raise
-            except Exception:
-                logging.getLogger(__name__).warning("STORAGE_ACTIVATION_CURSOR_UNAVAILABLE")
+            self._commit_storage(runner.tick)
+
+    def _commit_storage(self, operation):
+        try:
+            self._commit_base_maintenance(operation, watermark="storage_activation")
+        except BackgroundCommitRefused:
+            raise
+        except Exception:
+            # 提示若未能入账，原预约仍在；不重放已经提交的留存。
+            logging.getLogger(__name__).warning("STORAGE_ACTIVATION_CURSOR_UNAVAILABLE")
+
+    def _notify_projection(self, report, owner_home):
+        # 原留存通道已退出。身份来自本次作用域，绝不拿回执中的路径或飞书短名寻户。
+        if getattr(report, "projection_opened", False) is not True or report.target != str(owner_home):
+            return
+        runner = getattr(self, "_storage_pass", None)
+        if runner is None or not owner_home.is_relative_to(runner.home / "owners"):
+            return
+        owner = owner_home.relative_to(runner.home / "owners").as_posix()
+        self._commit_storage(lambda: runner.notify_projection(owner))
 
     def _tick_maintenance(self, *, now: float | None = None) -> dict[str, int]:
         self._tick_storage()
@@ -7872,6 +7886,7 @@ class _GatewayOwnerMaintenanceController:
                     self._maintenance_rechecks.discard(key)
                     report = self._commit_base_maintenance(maintain, watermark="retention")
                     reports.append(report)
+                    self._notify_projection(report, self._base_home.owner_home_dir)
                     if getattr(report, "status", None) == "not_due" and self._recheck_due(
                             self._base_home.owner_home_dir, current, retention_only=True):
                         self._maintenance_rechecks.add(key)
@@ -8037,6 +8052,7 @@ class _GatewayOwnerMaintenanceController:
                     getattr(self, "_shutdown_control", None), maintain, owner=identity.owner_id, watermark="retention",
                 )
                 reports.append(report)
+                self._notify_projection(report, owner_home)
             self._advance_scoped_scheduler_history(identity, key)
         except BackgroundCommitRefused:
             raise

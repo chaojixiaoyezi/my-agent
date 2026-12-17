@@ -218,6 +218,8 @@ class OwnerMaintenanceResult:
     carried: bool = False
     reasons: tuple[str, ...] = ()
     target: str = ""
+    # 仅本次返回给网关的一位提示，不写 maintenance、游标或对外回执。
+    projection_opened: bool = field(default=False, repr=False, compare=False)
 
     # LLM: 旧键原样输出；新键只在真正跑过时附加，not_due 的输出与旧版逐字相同。
     # 函数用途: 转成可打印或测试比对的字典。
@@ -920,6 +922,7 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
                             cursor=_partial_store_cursor(previous, "derived_records_pruned"))
                          if _retention_deletion_safe(retention)
                          else {"executed": False, "reason": "retention_not_safe"})
+        projection_opened = derived_prune.pop("_projection_opened", False) is True
         effects = {'last_daily_cleanup_at': _last_daily_cleanup_at(previous)}
         if daily_due:
             policy_missing = _retention_policy_missing(retention)
@@ -952,7 +955,8 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
             effects['local_store_fts_upgrade'] = projection
         from ..assets.usage_store import run_owner_usage_maintenance_isolated
         effects['asset_usage'] = run_owner_usage_maintenance_isolated(home, now=current)
-        return _write_maintenance_result(state_path, retention, previous, current, effects, config=config)
+        report = _write_maintenance_result(state_path, retention, previous, current, effects, config=config)
+        return replace(report, projection_opened=True) if projection_opened else report
 
 
 # LLM: 全量拍与续作拍共用同一分页续点：上拍partial留下的cursor原样续扫，不从第一页重来；无欠账返回None从头开始。
@@ -1052,11 +1056,17 @@ def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None
                 "next_action": "保留当前库续点，先续完引用证明或修复对应来源，再继续本轮维护。",
                 "partial": True}
     results = [_prune_derived_store(path, now=now, protected_refs=protected_refs) for path in selected]
+    # 不能用短路 any：嵌套每个库的回执前必须取走全部临时提示。
+    opened = False
+    for item in results:
+        opened |= item.pop("_projection_opened", False) is True
     result = results[0] if len(results) == 1 else {
         "executed": any(item["executed"] for item in results),
         "stores": [{"database": str(path.relative_to(home)), **item} for path, item in zip(selected, results, strict=True)],
         "deleted_ids": [value for item in results for value in item.get("deleted_ids", [])]}
     result.update(_maintenance_store_position(selected, home, results, position))
+    if opened:
+        result["_projection_opened"] = True
     if errors:
         result = {**result, "discovery_errors": errors, "counts_complete": False}
     return result
@@ -1072,7 +1082,9 @@ def _prune_derived_store(db_path: Path, *, now: datetime, protected_refs=None) -
         with store._connection() as conn:
             large = conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone() is not None
             resumable = conn.execute("SELECT 1 FROM metadata WHERE key='derived_scan_cursor'").fetchone() is not None
+        # 小库不靠投影准入，旧 local_store.sqlite3 也不在短正文域。
         result = store.prune_derived_records(now=now, protected_refs=protected_refs,
+            _watch_projection=large and db_path.name == "local.db",
             **({"max_scan": 256, "max_delete": 256} if large or resumable else {}))
         return {"executed": True, **result}
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
@@ -2031,10 +2043,12 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
                            partial=bool(pending) or bool(storage.get('errors')) or bool(storage.get('unbound_kinds')),
                            continuation_pending=continuation)
 
+    projection_opened = False
     derived = previous.get('derived_records_pruned', {})
     if derived.get('partial') is True and applied:
         auxiliary['derived_records_pruned'] = _prune_local_store_derived_records(
             home.owner_home_dir, now=datetime.fromtimestamp(current, timezone.utc), cursor=derived.get('cursor'))
+        projection_opened = auxiliary['derived_records_pruned'].pop("_projection_opened", False) is True
     continuation = continuation or any(report.get('partial') is True for report in auxiliary.values())
 
     pin_state = previous.get('retention_pin_pacing', {})
@@ -2082,7 +2096,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
             failed_action_count=int(previous.get('failed_action_count') or 0),
             epoch=decision_epoch, carried=True,
             reasons=_refusal_reasons(outcome, previous.get('load_errors')),
-            target=str(state_path.parent.parent))
+            target=str(state_path.parent.parent), projection_opened=projection_opened)
 
     return finish()
 
