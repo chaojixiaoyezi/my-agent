@@ -38,6 +38,8 @@ def isolated_sqlite_admission(monkeypatch):
     monkeypatch.setattr(sqlite_pool, "_CAPACITY", capacity)
     monkeypatch.setattr(sqlite_pool, "_APPLIED_LIMITS", sqlite_pool._AppliedSqliteLimits())
     monkeypatch.setattr(recovery_guard, "_PARKED", OrderedDict())
+    # The secondary LRU holds records from the same parked-connection map.
+    monkeypatch.setattr(recovery_guard, "_PARKED_LRU", OrderedDict())
     with adopt_connection_scope(None):
         try:
             yield
