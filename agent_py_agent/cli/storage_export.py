@@ -5,6 +5,7 @@ import json
 import math
 import os
 import stat
+from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -114,6 +115,8 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
         closing = "可选择重试同一命令，或保留当前版本。"
         if reason == "service_record_unusable":
             status = closing = ""
+        elif reason == "discover_failed" and gateway == "unchanged":
+            status, closing = "本次未停止任何服务，当前版本保持原状态。", ""
         if retire is not None:
             payload.update(retire_reason=retire.reason, owner=retire.owner)
             if retire.kept_aside is not None:
@@ -230,9 +233,47 @@ def _check_maintenance(paths):
         raise _ServiceRefusal("maintenance_lock_active")
 
 
-def _channel(paths):
+@dataclass(frozen=True)
+class _ServiceIdentity:
+    pid: int
+    host_id: str
+    start_time: str | int
+    relative_ns: int
+
+
+def _registered_process(path, kind):
+    from ..agent.common.runtime_process_discovery import HostInventory
+    from ..agent.gateway_parts.daemon_control import check_running_pid_record
+    from ..agent.gateway_parts.daemon_metadata import complete_process_identity
+
+    record = _service_record(path)
+    if record is None:
+        return None
+    # 与 get_running_pid_report 同一核验，直接用本次可信读取，既不重开也不清理 PID 文件。
+    saved = complete_process_identity(record)
+    if not saved or record.get("kind") != kind:
+        raise ValueError
+    report = check_running_pid_record(record)
+    if report.load_error is not None:
+        raise ValueError
+    if report.pid is None:
+        return None
+    if report.pid != saved["pid"] or complete_process_identity(report.process_identity) != saved:
+        raise ValueError
+    # 同一时钟、同一导出者作原点，抵消 Linux 每次盘点的纪元差，不自行换算或加容差。
+    clock = HostInventory()
+    relative = clock.start_ns(report.pid) - clock.start_ns(os.getpid())
+    return _ServiceIdentity(report.pid, saved["host_id"], saved["start_time"], relative)
+
+
+def _channel(paths, adapter):
     # 同安装器 restore_channel：旧记录只接受明确注册的飞书，不把不明通道扩大成 all。
     state = _service_record(paths.root / "adapter_state.json") or {}
+    # adapter.pid 共用网关 PID 格式，必须再由适配器自己的状态核实角色和同代通道。
+    if (state.get("kind") != "my-agent-adapter" or type(state.get("pid")) is not int
+            or state["pid"] != adapter.pid or type(state.get("start_time")) is not type(adapter.start_time)
+            or state["start_time"] != adapter.start_time):
+        raise ValueError
     requested = state.get("requested_channel")
     if state.get("state") == "starting" and "channels" not in state:
         if requested in ("feishu", "all"):
@@ -280,11 +321,16 @@ def _unit_action(unit, action):
 class _Services:
     paths: GatewayPaths
     anchor: tuple[int, int] | None
-    gateway: bool
+    gateway: _ServiceIdentity | None
     channel: str | None = None
-    supervisor: bool = False
+    supervisor: _ServiceIdentity | None = None
     unit: str | None = None
     active: bool = False
+    adapter: _ServiceIdentity | None = None
+
+    @property
+    def members(self):
+        return tuple(item for item in (self.gateway, self.adapter, self.supervisor) if item is not None)
 
     def stop(self, args, prefix, confirm):
         if self.active:
@@ -302,8 +348,7 @@ class _Services:
         if _stop(args, prefix) is not True:
             raise RuntimeError
 
-    def restore(self, args, prefix, gateway, verify, before_start):
-        """仅补回原来活着、现在缺席的组件；部分停服/单次启动失败都不应妨碍其余项。"""
+    def restore_plan(self):
         operations = []
         if self.gateway:
             operations.append(("网关", self.paths.pid, ("gateway", "start", "--ready-timeout", "60")))
@@ -314,6 +359,11 @@ class _Services:
             operations.append(("监护服务", None, ()))
         elif self.supervisor:
             operations.append(("监护", self.paths.supervisor_pid, ("gateway", "supervisor-start")))
+        return operations
+
+    def restore(self, args, prefix, gateway, verify, before_start):
+        """仅补回原来活着、现在缺席的组件；部分停服/单次启动失败都不应妨碍其余项。"""
+        operations = self.restore_plan()
         started, failed = [], []
         refusal = ""
         for index, (name, pid, action) in enumerate(operations):
@@ -359,37 +409,117 @@ def _record_services(prefix, scope):
         anchor = _service_anchor(paths)
         _check_maintenance(paths)
         code = "gateway_record_unusable"
-        gateway = _live(paths.pid)
+        gateway = _registered_process(paths.pid, "my-agent-gateway")
         if prefix is None:
             return _Services(paths, anchor, gateway)
         code = "adapter_record_unusable"
-        channel = _channel(paths) if _live(paths.adapter_pid) else None
+        adapter = _registered_process(paths.adapter_pid, "my-agent-gateway")
+        channel = _channel(paths, adapter) if adapter else None
         code = "supervisor_record_unusable"
-        supervisor = _live(paths.supervisor_pid)
+        supervisor = _registered_process(paths.supervisor_pid, "my-agent-supervisor")
         code = "supervisor_unit_record_unusable"
         unit = _registered_unit(paths)
-        return _Services(paths, anchor, gateway, channel, supervisor, unit, bool(unit and _unit_active(unit)))
+        return _Services(paths, anchor, gateway, channel, supervisor, unit, bool(unit and _unit_active(unit)), adapter)
     except _ServiceRefusal:
         raise
     except Exception as exc:
         raise _ServiceRefusal(code) from exc
 
 
-def _pending(roots, confirm_scope):
+_UNCONFIRMED = "尚未核实全部进程和受管服务的身份，请管理员核对当前版本的运行状态。"
+
+
+def _old_versions(old, layout):
+    """只回显已登记的目录名；更新前启动的进程不能用当前目录推定版本。"""
+    from ..agent.common.runtime_process_discovery import RuntimeProcess
+
+    known = {} if layout is None else {
+        Path(folder.name): folder.name for folder in layout.known
+        if folder != layout.target and layout.prefix(folder) == folder
+    }
+    counts = Counter()
+    for item in old:
+        version = "未知版本"
+        if (type(item) is RuntimeProcess and item.kind == "old_runtime"
+                and item.reason != "started_before_release" and isinstance(item.runtime_path, Path)):
+            version = known.get(item.runtime_path, version)
+        counts[version] += 1
+    return "、".join(f"{version} {count} 个" for version, count in sorted(counts.items()))
+
+
+def _precheck(scan, target, own_pid, members, *, layout=None):
+    """只判定是否值得停服。不改写盘点结果，不向导回围栏提供过滤后的快照。"""
+    from ..agent.common.runtime_process_discovery import FenceResult, RuntimeProcess
+
+    if type(scan) is not FenceResult:
+        return None, _UNCONFIRMED
+    if scan.status == "old_runtime_alive" and scan.old:
+        return None, (f"仍有 {len(scan.old)} 个旧版或更新前启动的进程，实际版本未核实。"
+                      f"按目录统计：{_old_versions(scan.old, layout)}。请管理员核对聊天窗口或后台会话。")
+    if (scan.status != "ready" or scan.old != () or scan.unattributed != () or scan.retry_at is not None
+            or type(scan.targets) is not tuple or type(scan.foreign_python) is not tuple
+            or target.parts != (target.name,) or target.name in ("", "..")):
+        return None, _UNCONFIRMED
+    targets = {}
+    for item in scan.targets:
+        if (type(item) is not RuntimeProcess or type(item.pid) is not int or item.pid <= 0
+                or type(item.start_ns) is not int or item.start_ns <= 0 or item.pid in targets
+                or item.runtime_path != target or item.kind != "target" or item.reason != "exec_path"):
+            return None, _UNCONFIRMED
+        targets[item.pid] = item
+    seen = set(targets)
+    for pair in scan.foreign_python:
+        if (type(pair) is not tuple or len(pair) != 2 or any(type(n) is not int or n <= 0 for n in pair)
+                or pair[0] in seen):
+            return None, _UNCONFIRMED
+        seen.add(pair[0])
+    own = targets.get(own_pid)
+    if own is None:
+        return None, _UNCONFIRMED
+    expected = {own_pid}
+    for member in members:
+        item = targets.get(member.pid)
+        if member.pid in expected or item is None or item.start_ns - own.start_ns != member.relative_ns:
+            return None, _UNCONFIRMED
+        expected.add(member.pid)
+    if len(targets) != len(expected):
+        return None, (f"另有 {len(targets) - len(expected)} 个当前版本的进程仍在运行。"
+                      "请管理员核对聊天窗口或后台会话。")
+    return own, ""
+
+
+def _progress_notice(error=None):
+    from ..agent.io.readonly_sqlite import wal_coverage_unavailable
+
+    detail = "进度库读取时缺少日志或索引。" if wal_coverage_unavailable(error) else ""
+    return detail + "请管理员核实当前版本的导回进度。"
+
+
+def _progress(roots, confirm_scope):
+    """只细化进度读失败的提示；日志不全仍是未知，不是停服或补启许可。"""
     from ..agent.user_space import storage_control as control
 
     try:
         confirm_scope()
-        states = [control.pending(home) for home in roots]
+        try:
+            states = [control.pending(home) for home in roots]
+        except OSError as exc:
+            return None, _progress_notice(exc)
         confirm_scope()
     except Exception:
-        return None
+        return None, _progress_notice()
     if any(state is True for state in states):
-        return True
-    return False if all(state is False for state in states) else None
+        return True, ""
+    if all(state is False for state in states):
+        return False, ""
+    return None, _progress_notice()
 
 
-def _confirm_exporter(layout, exporter):
+def _pending(roots, confirm_scope):
+    return _progress(roots, confirm_scope)[0]
+
+
+def _confirm_exporter(layout, exporter, planned):
     """首次补启前复核同版唯一进程；瞬时盘点不等于安装级互斥。"""
     import time
 
@@ -406,6 +536,8 @@ def _confirm_exporter(layout, exporter):
     # 原发现步骤若在取得快照前中断，必须先重新取得身份，再用原围栏比对另一份新观测。
     if exporter is None:
         exporter = observe().result.targets[0]
+    if exporter != planned:
+        raise RuntimeError
     export.ExportFence(exporter, observe).check()
 
 
@@ -577,9 +709,23 @@ def rollback(args, *, prefix=None, expected=None):
             if prefix is not None and _registered_unit(services.paths) != services.unit:
                 raise RuntimeError
 
-        # 缺单边 WAL 时仍先走原停服修复；停前读不清进度绝不视为可重启。
+        # 单边 WAL 的已停服修复仍走原路径；状态未核清时不主动打断正在运行的服务。
         exporter = None
-        can_restore = _pending(roots, confirm_scope) is False
+        prior, progress_note = _progress(roots, confirm_scope)
+        can_restore = prior is False
+        target, pid = Path(layout.target.name), os.getpid()
+        try:
+            planned, note = _precheck(activation.discover(layout), target, pid, services.members, layout=layout)
+        except Exception:
+            planned, note = None, _UNCONFIRMED
+        if planned is not None and _record_services(prefix, scope) != services:
+            planned, note = None, _UNCONFIRMED
+        if prior is None and (services.members or services.active):
+            planned, note = None, note + progress_note
+        if planned is None:
+            _emit(args, "discover", "discover_failed", code="OWNER_STATE_EXPORT_FENCE_UNCERTAIN",
+                  gateway="unchanged", pending=prior, note=note)
+            return 1
         confirm_services()
         _check_maintenance(services.paths)
         reason = "fast_stop_failed"
@@ -591,18 +737,25 @@ def rollback(args, *, prefix=None, expected=None):
 
         def publish():
             nonlocal can_restore
+            previously_allowed, can_restore = can_restore, False
             if activation.current_layout(prefix) != layout or layout.stamp() != stamp:
-                can_restore = False
                 raise RuntimeError
-            scan = activation.discover(layout)
-            if scan.status != "ready" or len(scan.targets) != 1:
-                can_restore = False
+            try:
+                scan = activation.discover(layout)
+            except InterruptedError:
+                # 尚未取得结论的中断仍走原补启复核。已见的未知、额外目标或换代不可重扫洗掉。
+                can_restore = previously_allowed
+                raise
+            if (scan.status == "ready" and scan.targets == (planned,) and scan.old == ()
+                    and scan.unattributed == () and scan.retry_at is None):
+                can_restore = previously_allowed
             return export.ExportObservation(scan, True, time.monotonic_ns())
 
         observation = publish()
-        if len(observation.result.targets) != 1 or observation.result.status != "ready":
+        exporter, _ = _precheck(observation.result, target, pid, ())
+        if exporter != planned:
+            can_restore = False
             raise RuntimeError
-        exporter = observation.result.targets[0]
         fence = export.ExportFence(exporter, publish)
         fence.check()
         _emit(args, step)
@@ -658,7 +811,7 @@ def rollback(args, *, prefix=None, expected=None):
                 def before_start():
                     nonlocal first, pending
                     if first:
-                        _confirm_exporter(layout, exporter)
+                        _confirm_exporter(layout, exporter, planned)
                         first = False
                     pending = _pending(roots, confirm_scope)
                     if pending is not False:
