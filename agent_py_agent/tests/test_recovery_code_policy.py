@@ -372,6 +372,23 @@ def test_rollback_and_storage_error_codes_do_not_auto_retry():
         assert contract.recovery_hint
 
 
+def test_storage_maintenance_diagnostics_never_authorize_replay():
+    """迁移、旧终态核验和保护引用的后台复查都不授予调用方重试权。"""
+    from agent_py_agent.agent.contracts.error_taxonomy import ERROR_CONTRACTS
+
+    prefixes = ("CORE_STATE_", "LOCAL_STORE_", "MEMORY_RETENTION_PIN_", "OWNER_STATE_", "RETIRE_")
+    codes = {code for code in ERROR_CONTRACTS if code.startswith(prefixes)}
+    assert {"CORE_STATE_INVALID_ROW", "LOCAL_STORE_ACTIVATION_UNAVAILABLE", "MEMORY_RETENTION_PIN_SCAN_PENDING",
+            "OWNER_STATE_EXPORT_PENDING", "RETIRE_SOURCE_KEPT"} <= codes
+    for code in codes | {"GATEWAY_OLD_TERMINAL_PROJECTION_UNPROVEN"}:
+        contract = ERROR_CONTRACTS[code]
+        assert contract.code == code and contract.category != "unknown" and contract.recovery_hint
+        assert contract.recommended_action == RecoveryAction.REPORT_BLOCKER.value
+        assert contract.retryable is False
+        assert contract.for_effect_outcome("not_started", read_only=True).retryable is False
+        assert code_policy(code).disposition not in {"repairable", "recovering"}
+
+
 def test_tool_execution_gate_finding_codes_are_registered():
     """强制工具执行管线及其子门产出的 finding code 都必须注册。
 

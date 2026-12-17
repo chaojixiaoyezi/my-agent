@@ -30,14 +30,16 @@ _STORAGE_ACTIVATION_RETRY_SECONDS = 3600
 # 已结束的用户发现轮次之间的间隔，重启不从头计时。
 _STORAGE_ACTIVATION_REPASS_SECONDS = 24 * 3600
 # 续片有独立进度合同；其余瞬态码共享一户的短重试预算，不能靠轮换原因重新取满。
-_PROGRESS = {"more", "yielded", "RETIRE_BUDGET_EXHAUSTED"}
+_PROGRESS = frozenset({"more", "yielded", "RETIRE_BUDGET_EXHAUSTED"})
 # 同户无进展时，最多连续安排几次立即重试。
 _IMMEDIATE_RETRY_COUNT = 3
 # 用尽立即重试后首次等待的秒数；此后翻倍，以上述失败用户的首次等待时间封顶。
 _FIRST_RETRY_SECONDS = 60
 # 业务行前进不改变旧件身份：续办时仍要逐字核对原绑定，只重新取得本次修订。
-_OLD_PROOF = {"RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED",
-              "RETIRE_MERGED_IMAGE_CHANGED", "RETIRE_RECHECK_REQUIRED"}
+_OLD_PROOF = frozenset({
+    "RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED",
+    "RETIRE_MERGED_IMAGE_CHANGED", "RETIRE_RECHECK_REQUIRED",
+})
 
 
 class _ReleaseLayout(RuntimeLayout):

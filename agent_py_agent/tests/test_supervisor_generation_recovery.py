@@ -93,7 +93,10 @@ def test_original_child_wait_reaps_exit_instead_of_kill0_liveness(tmp_path, code
             assert time.monotonic() < deadline
             time.sleep(0.01)
         os.kill(process.pid, 0)
-        assert sv.wait_for_pid_exit(process.pid, 0) is False, 'original kill0 sees the unreaped child'
+        # b9f27025d 起 Linux 还会核对 /proc 的退出证据；其他 POSIX 仍只看 kill(0)。
+        # 观察退出不代替父进程回收，后面仍须由原 Popen 取回真实退出码。
+        expected_exit = sys.platform.startswith("linux")
+        assert sv.wait_for_pid_exit(process.pid, 0) is expected_exit
         assert child.process is process and process.returncode is None
         assert sv.wait_spawned_gateway_exit(supervisor, process.pid, child.identity, 1) is True
         assert process.returncode == code

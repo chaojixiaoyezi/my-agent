@@ -219,19 +219,28 @@ def test_c2_startup_suppresses_cold_not_urgent(monkeypatch):
 
 # LLM: 安全清理先于保护期返回，retention 替身被调用即失败。
 # 函数用途: 验证启动保护不推迟安全恢复。
-def test_c2_retention_grace_preserves_safety_recovery(monkeypatch):
+def test_c2_retention_grace_preserves_safety_recovery(tmp_path, monkeypatch):
+    from agent_py_agent.agent.user_space import storage_activation
     from agent_py_agent.cli import gateway_loops as loops
 
-    controller = object.__new__(loops._GatewayOwnerMaintenanceController)
-    controller._startup_started_at = 0.0
-    controller._base_agent = object()
-    controller._last_maintenance_audit = None
+    # a89b02cdc 起首拍先推进存储。走真实初始化，只替换会盘点本机进程的存储任务。
     calls = []
-    monkeypatch.setattr(loops.time, "monotonic", lambda: 10.0)
+
+    def storage_pass(root):
+        assert root == tmp_path
+        return SimpleNamespace(idle=False, tick=lambda: calls.append("storage"))
+
+    monkeypatch.setattr(storage_activation, "Activation", storage_pass)
+    now = 0.0
+    monkeypatch.setattr(loops.time, "monotonic", lambda: now)
+    agent = SimpleNamespace(home_paths=SimpleNamespace(root=tmp_path, owner_id="local/main"),
+                            config=SimpleNamespace(owner_maintenance_scan_interval_seconds=60))
+    controller = loops._GatewayOwnerMaintenanceController(SimpleNamespace(agent=agent))
+    now = 10.0
     monkeypatch.setattr(loops, "_cleanup_loaded_runtime_safety", lambda agent: calls.append("safety"))
     monkeypatch.setattr(loops, "run_owner_retention_if_due", lambda *a, **k: pytest.fail("retention during grace"))
     assert controller.tick()["scanned"] == 0
-    assert calls == ["safety"]
+    assert calls == ["storage", "safety"]
 
 
 # LLM: 仅构造临时 processing 请求，保留真实T/JSON存储链及不可变metadata。
