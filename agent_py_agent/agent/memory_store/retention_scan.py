@@ -22,9 +22,9 @@ from collections.abc import MutableSet
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from fnmatch import fnmatchcase
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -35,7 +35,7 @@ from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signatu
 from ..common.derived_record_facts import derived_run_keys, derived_terminal_expired
 from ..common.json_io import locked_json_path, read_json_object_report, read_jsonl_objects_report
 from ..common.log_redaction import redact_sensitive_text
-from ..common.nofollow_fs import read_bytes_beneath
+from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath
 from ..conversation.hamt_reachability import _Directory, _regular
 from ..conversation.models import ConversationThread
 from ..conversation.store_io import (
@@ -47,6 +47,7 @@ from ..conversation.store_io import (
 from ..conversation.thread_ledger_segments import archive_dir_for
 from ..conversation.workspace_paths import canonical_task_root, durable_work_root
 from ..user_space.directory_paging import directory_page
+from ..user_space.home_layout import safe_task_slug
 from ..user_space.home_layout_v2 import owner_retention_view
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
 from . import candidate_node_maintenance, reference_pins, retention_scan_budget
@@ -3087,6 +3088,7 @@ def _admit_pin_projection(context, owner, token):
         if available:
             candidate = _PinProjection(context)
             _seed_pin_projection(candidate, owner)
+            resume = _snapshot_lock_resume(context) if token is not None else None
             with _PIN_BUILDS_LOCK:
                 if owner not in _PIN_BUILDS and len(_PIN_BUILDS) < _pin_capacity():
                     _PIN_BUILDS[owner] = candidate
@@ -3095,6 +3097,9 @@ def _admit_pin_projection(context, owner, token):
                         for key in tuple(context.scan_cursor):
                             if key == _PIN_CURSOR_KEY or key.startswith(("conversation:", "snapshot:")):
                                 context.scan_cursor.pop(key)
+                        if resume is not None:
+                            key, after = resume
+                            context.scan_cursor[key] = {"after": after}
                     return candidate
             candidate.close()
             return None
@@ -3455,9 +3460,9 @@ def _scan_cursor_key(home: object, kind: str, root: Path) -> str:
     return f"{kind}:{identity}"
 
 
-# LLM: 单次stream枚举且不跟随链接；walk局部失败按真实路径记录，继续健康分支，上层标不完整而非空树。
-# 函数用途: 产生线程文件名或快照相对路径，供有界最小堆取窗口。
-def _scan_entry_names(root: Path, *, recursive: bool, errors: list[MemoryRetentionError] | None = None):
+# 快照按相对路径字典序逐目录展开。目录名带分隔符参与排序，保证散放文件与目录前缀交错时仍与旧游标同序。
+def _scan_entry_names(root: Path, *, recursive: bool, errors: list[MemoryRetentionError] | None = None,
+                      after: str = ""):
     if not recursive:
         with os.scandir(root) as entries:
             for entry in entries:
@@ -3472,17 +3477,27 @@ def _scan_entry_names(root: Path, *, recursive: bool, errors: list[MemoryRetenti
             raise error
         errors.append(_state_error("MEMORY_RETENTION_SCAN_UNREADABLE", Path(error.filename) if error.filename else root))
 
-    for directory, dirs, files in os.walk(root, followlinks=False, onerror=unreadable):
-        dirs.sort()
-        for name in sorted(files):
-            yield str((Path(directory) / name).relative_to(root))
-        for name in dirs:
-            path = Path(directory) / name
-            if path.is_symlink():
-                yield str(path.relative_to(root))
+    pending = [""]
+    while pending:
+        prefix = pending.pop()
+        if prefix and not prefix.endswith(os.sep):
+            yield prefix
+            continue
+        directory = root / prefix
+        try:
+            if not stat.S_ISDIR(directory.lstat().st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, "snapshot directory changed", str(directory))
+            with os.scandir(directory) as entries:
+                names = [prefix + entry.name + (os.sep if entry.is_dir(follow_symlinks=False) else "")
+                         for entry in entries]
+        except OSError as error:
+            unreadable(error)
+            continue
+        pending.extend(sorted((name for name in names if name > after or
+                               name.endswith(os.sep) and after.startswith(name)), reverse=True))
 
 
-# LLM: 单次全序发现用O(limit)堆；超时保留有界窗口到下一片，不延长deadline或推进未读项；字节准入在解析之前。
+# 会话仍用 O(limit) 堆；快照按目录有序展开，读到窗口外第一个名字就停。超时保留未读窗口。
 # 函数用途: 逐片返回候选路径并更新内存中的部分标记及续点，永不保存游标。
 def _budgeted_scan_paths(context: _RetentionScanContext, root: Path, key: str, *, recursive: bool = False):
     budget = context.scan_budget
@@ -3514,8 +3529,14 @@ def _budgeted_scan_paths(context: _RetentionScanContext, root: Path, key: str, *
                            for name in cached))
     error_count = len(context.errors)
     try:
-        selected = sorted(set(cached)) if valid_cache else heapq.nsmallest(limit + 1,
-            (name for name in _scan_entry_names(root, recursive=recursive, errors=context.errors) if name > after))
+        if valid_cache:
+            selected = sorted(set(cached))
+        elif recursive:
+            selected = list(islice(_scan_entry_names(root, recursive=True, errors=context.errors, after=after),
+                                   limit + 1))
+        else:
+            selected = heapq.nsmallest(limit + 1,
+                (name for name in _scan_entry_names(root, recursive=False, errors=context.errors) if name > after))
     except OSError:
         context.errors.append(_state_error("MEMORY_RETENTION_SCAN_UNREADABLE", root))
         context.scan_partial = True
@@ -3584,6 +3605,80 @@ def _budgeted_scan_paths(context: _RetentionScanContext, root: Path, key: str, *
         context.scan_cursor.pop(key, None)
 
 
+def _snapshot_lock_parent(home, lock):
+    """只认写者生成的日期和请求名；从本 owner 逐段固定目录，调用方关闭返回的 fd。"""
+    owner = Path(home.owner_home_dir)
+    parts = lock.relative_to(owner).parts
+    body = lock.with_suffix("")
+    if (len(parts) != 5 or parts[:3] != ("memory_archive", "snapshots", "context_bundles")
+            or lock.suffix != ".lock" or body.suffix not in {".json", ".md"}
+            or body.name.startswith(_CONTEXT_BUNDLE_LATEST_PREFIX) or body.name == "tombstone.json"
+            or body.stem != safe_task_slug(body.stem, max_chars=120)
+            or date.fromisoformat(parts[3]).isoformat() != parts[3]):
+        raise ValueError("not a request snapshot lock")
+    identities = []
+    descriptor = open_directory_beneath(owner, parts[:-1], require_dir_fd=True, observations=identities)
+    return descriptor, tuple(identities)
+
+
+def _snapshot_lock_resume(context):
+    """丢失内存投影后只借已落盘的孤锁位置，不借窗口、旧动作或引用证明；重建新投影。"""
+    cursor = context.scan_cursor
+    root = Path(context.home.owner_home_dir) / "memory_archive/snapshots/context_bundles"
+    key = _scan_cursor_key(context.home, "snapshot", root)
+    page = cursor.get(key)
+    pins = cursor.get(_PIN_CURSOR_KEY)
+    token = pins.get("token") if isinstance(pins, dict) else None
+    if (not isinstance(page, dict) or set(page) != {"after"} or not isinstance(page["after"], str)
+            or not isinstance(token, str) or len(token) != 32 or any(c not in "0123456789abcdef" for c in token)
+            or pins.get("phase") != "discovery" or _EXECUTION_CURSOR_KEY in cursor
+            or any(isinstance(name, str) and name.startswith("conversation:") for name in cursor)):
+        return None
+    after = page["after"]
+    try:
+        lock = root / after
+        if after != str(lock.relative_to(root)):
+            return None
+        descriptor, identities = _snapshot_lock_parent(context.home, lock)
+        os.close(descriptor)
+        if (retention_scan_budget.load_scan_cursor(context.home) != cursor
+                or file_fingerprint(Path(context.home.owner_retention_json)) != context.policy_fingerprint):
+            return None
+        descriptor, current = _snapshot_lock_parent(context.home, lock)
+        os.close(descriptor)
+        return (key, after) if current == identities else None
+    except (OSError, ValueError):
+        return None
+
+
+def _snapshot_lock_digest(identities, name, info):
+    # 锁通常都是空文件；仅正文摘要不能区别刚刚换代的同名锁。
+    return hashlib.sha256(repr((identities, name, _file_identity(info))).encode()).hexdigest()
+
+
+def _snapshot_lock_proof(home, lock, current, *, moving=False):
+    """预演只看元数据。搬移前须有原件，历史补扫只接不存在原件的旧锁。"""
+    try:
+        descriptor, identities = _snapshot_lock_parent(home, lock)
+        try:
+            info = os.stat(lock.name, dir_fd=descriptor, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or current - info.st_mtime < _DAY_SECONDS:
+                return ""
+            try:
+                body = os.stat(lock.stem, dir_fd=descriptor, follow_symlinks=False)
+            except FileNotFoundError:
+                if moving:
+                    return ""
+            else:
+                if not moving or not stat.S_ISREG(body.st_mode):
+                    return ""
+            return _snapshot_lock_digest(identities, lock.name, info)
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError):
+        return ""
+
+
 # LLM: 快照范围 = memory_archive/snapshots/context_bundles/<日期>/ 下的 <请求>.json 与 .md；latest 副本
 #   永不参与删除（但它的引用照算）。30 天内改过的都保留，进行中回合的快照天然安全；命中 30 天的交给
 #   trash_file 移进回收站，不做永久删除。清单引用只从"不会被移走的剩余 .json"里读，被移走的那批不算。
@@ -3604,6 +3699,16 @@ def _snapshot_retention_actions(
     for path in paths:
         if path.is_symlink():
             context.errors.append(_symlink_error(path))
+            continue
+        if path.suffix == ".lock":
+            current = context.now.timestamp()
+            proof = _snapshot_lock_proof(context.home, path, current)
+            if proof:
+                actions.append(_action(
+                    category="context_bundle_snapshot", operation="delete_file", path=path,
+                    reason="orphan_snapshot_lock",
+                    proof=_ActionProof(source_fingerprint=proof, cutoff_timestamp=current - _DAY_SECONDS),
+                ))
             continue
         if path.is_dir() or path.suffix not in {".json", ".md"} or not path.is_file():
             continue

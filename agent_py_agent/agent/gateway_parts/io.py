@@ -1736,7 +1736,8 @@ def sweep_orphan_lock_name(directory: Path, name: str, *, current: float) -> tup
 # LLM: owner固定目录FD内只开现存单链接普通锁；fdopen接管失败关闭raw FD，try-flock后重核inode/年龄/数据缺失，unlink仍dirfd。
 # 函数用途: 安全回收一个owner孤儿伴生锁，祖先路径被换成外部链接也不会改扫外部目录。
 def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
-                            min_age_seconds: float = _ORPHAN_LOCK_MIN_AGE_SECONDS) -> bool:
+                            min_age_seconds: float = _ORPHAN_LOCK_MIN_AGE_SECONDS,
+                            confirm: Callable[[os.stat_result], bool] | None = None) -> bool:
     try:
         info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
@@ -1756,10 +1757,14 @@ def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
             if not _try_flock_exclusive(handle):
                 return False
             opened = os.fstat(handle.fileno())
+            # 有规划前像时还要在原锁内重核目录链与锁代次；随后仍由同一个目录 fd 查名和删除。
+            if confirm is not None and not confirm(opened):
+                return False
             latest = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
             identity = (info.st_dev, info.st_ino)
             if ((opened.st_dev, opened.st_ino) != identity or (latest.st_dev, latest.st_ino) != identity
                     or opened.st_nlink != 1 or not stat.S_ISREG(latest.st_mode)
+                    or (confirm is not None and (latest.st_nlink != 1 or current - latest.st_mtime < min_age_seconds))
                     or current - opened.st_mtime < min_age_seconds
                     or _lock_data_exists_at(directory_fd, name)):
                 return False
