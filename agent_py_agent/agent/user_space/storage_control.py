@@ -34,16 +34,16 @@ def _workspace_pass(layout):
     return LocalStoreMigration.prepare(layout)
 
 
-def _workspace_eligible(root, **options):
+def _workspace_eligible(root, *, work=None):
     from . import LocalStoreMigration
 
-    return LocalStoreMigration.eligible(root, **options)
+    return LocalStoreMigration.eligible(root, work=work)
 
 
-def _activate_workspaces(root, **options):
+def _activate_workspaces(root, *, ready, proof_for, deadline_s, work):
     from . import LocalStoreMigration
 
-    return LocalStoreMigration.activate(root, **options)
+    return LocalStoreMigration.activate(root, ready=ready, proof_for=proof_for, deadline_s=deadline_s, work=work)
 
 
 # 只有代码评审能开放域；不读取配置、环境变量或磁盘上的域名来决定。
