@@ -1,4 +1,4 @@
-# LLM: 子代理结构和代次变化共用原创建文件锁；只允许当前线程/进程重入同一 canonical 路径，不保存生命周期状态。
+# LLM: 子代理结构和代次变化共用原创建文件锁；只允许当前线程/进程重入同一 canonical 路径，旧侧车仍是权威，K0 仅保存可修复镜像。
 # 模块用途: 为创建、换轮和控制的嵌套短事务提供同一把锁，模型调用和进程等待必须在锁外。
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from ..common.json_io import (
 from ..common.nofollow_fs import unlink_file_beneath
 from ..common.owner_write_errors import SubagentCreationGuardBusy
 from ..concurrency.lock_order import LockLevel
+from ..user_space import mirror_creation_root
 
 _HELD_GUARDS = threading.local()
 # 本进程创建锁代次表最多保留的锁路径条数；超出时只淘汰没有活动引用、最久未用的条目。
@@ -136,13 +137,15 @@ def _unpin_generation(key: str) -> None:
 #   逻辑锚点（绝不替换活跃 .lock），跨进程在 POSIX 与 Windows 上均可观测。只 stat，不创建文件；缺失记 None（尚无提交）。
 # 函数用途: 读取工作区子代理创建事务的当前代次。
 def creation_generation(workspace: str | Path, *, root_id: str = "") -> tuple:
-    path = _root_guard_path(workspace, root_id) if root_id else _guard_path(workspace)
+    project = _guard_path(workspace)
+    path = _root_guard_path(workspace, root_id) if root_id else project
+    mirror_creation_root(workspace, project, path if root_id else None, root_id)
     with _CREATION_GENERATIONS_LOCK:
         local = _generation_entry_locked(str(path))[0]
     stamp = _guard_stamp(path)
     if not root_id:
         return (local, stamp)
-    return (local, stamp, _guard_stamp(_guard_path(workspace).with_name(".creation-exclusive-generation.lock")))
+    return (local, stamp, _guard_stamp(project.with_name(".creation-exclusive-generation.lock")))
 
 
 def _guard_stamp(path: Path) -> tuple | None:
@@ -235,10 +238,12 @@ def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True):
             stack.enter_context(locked_json_path(path, category=LockLevel.CG))
         _enter_guard(key, held)
         try:
+            mirror_creation_root(workspace, path, None, "", acquired=True)
             yield
         finally:
             if _exit_guard(key, held, path):
                 write_private_json_file_atomic_unlocked(path.with_name(".creation-exclusive-generation.lock"), {})
+                mirror_creation_root(workspace, path, None, "", mutation=True)
 
 
 @contextmanager
@@ -271,6 +276,7 @@ def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blockin
         _enter_guard(root_key, held)
         roots[workspace_key] = root_id
         try:
+            mirror_creation_root(workspace, workspace_path, root_path, root_id, acquired=True)
             yield
         finally:
             del roots[workspace_key]
@@ -278,10 +284,20 @@ def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blockin
                 # _exit_guard 已原子发布 root_path 逻辑代次锚点；这里再发布聚合工作区代次锚点，
                 # 不触碰 .creation-exclusive-generation.lock，避免无关根被连带失效。
                 _bump_creation_generation(workspace_path)
+                mirror_creation_root(workspace, workspace_path, root_path, root_id, mutation=True)
+
+
+def bind_creation_root_creator(workspace: str | Path, root_id: str, run_id: str, parent_id: str, *,
+                               confirmed: bool = False) -> None:
+    """Attach the actual prepared identity while the original root guard pins its reservation."""
+    if root_id and active_creation_root(workspace) == root_id:
+        mirror_creation_root(workspace, _guard_path(workspace), _root_guard_path(workspace, root_id),
+                                  root_id, creator=(run_id, parent_id, confirmed), mutation=True)
 
 
 def creation_root_sidecars_exist(workspace: str | Path, root_id: str) -> bool:
     path = _root_guard_path(workspace, root_id)
+    mirror_creation_root(workspace, _guard_path(workspace), path, root_id)
     return _guard_stamp(path) is not None or _guard_stamp(path.with_suffix(".lock")) is not None
 
 
@@ -308,6 +324,7 @@ def retire_subagent_creation_root(workspace: str | Path, root_id: str, *, verifi
                 write_private_json_file_atomic_unlocked(project.with_name(".creation-exclusive-generation.lock"), {})
                 unlink_file_beneath(project.parent, stamp.relative_to(project.parent).parts)
                 unlink_file_beneath(project.parent, lock.relative_to(project.parent).parts)
+                mirror_creation_root(workspace, project, stamp, root_id, mutation=True)
                 return True
     except SubagentCreationGuardBusy:
         return False
@@ -334,7 +351,9 @@ def try_subagent_creation_guard(workspace: str | Path):
             acquired = True
             _enter_guard(key, held)
         try:
+            if acquired:
+                mirror_creation_root(workspace, path, None, "", acquired=True)
             yield acquired
         finally:
-            if acquired:
-                _exit_guard(key, held, path)
+            if acquired and _exit_guard(key, held, path):
+                mirror_creation_root(workspace, path, None, "", mutation=True)
