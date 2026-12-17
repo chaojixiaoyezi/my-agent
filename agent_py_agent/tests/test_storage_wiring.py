@@ -215,15 +215,15 @@ def test_per_owner_disposition(toy, monkeypatch, code):
         assert not row and toy.runner.idle and report["counts"]["feishu"]["failed"] == 1
 
 
-def test_local_failure_does_not_advance_provider(toy, monkeypatch):
+def test_raised_local_failure_does_not_hide_provider_result(toy, monkeypatch):
     from agent_py_agent.agent.user_space import storage_control as control
 
     entry = control.Entry((TOY,), lambda *a, **kw: {"toy": (state.Result("source_invalid"), None)},
                           lambda *a: None, lambda root: True)
     monkeypatch.setattr(control, "ENABLED", (entry,))
     finish(toy)
-    assert markers(toy.home / "owners" / USER) == toy.before[USER]
-    assert control.status(toy.home)["counts"]["local"]["failed"] == 1
+    assert markers(toy.home / "owners" / USER)[0] == "3"
+    assert all(row["failed"] == 1 for row in control.status(toy.home)["counts"].values())
 
 
 @pytest.mark.parametrize("via_package", [False, True])
@@ -581,14 +581,14 @@ def test_gateway_single_slice_and_existing_permissions(toy):
     assert (folder / "storage-control.sqlite3").stat().st_mode & 0o777 == 0o600
 
 
-def test_missing_main_does_not_consume_feishu(tmp_path, monkeypatch):
+def test_missing_main_allows_feishu_and_its_own_later_notification(tmp_path, monkeypatch):
     from agent_py_agent.agent.user_space import storage_control as control
 
     ctx = setup_toy(tmp_path.resolve(), monkeypatch)
-    old = seed(ctx.home, USER, "1")
+    seed(ctx.home, USER, "1")
     finish(ctx)
-    assert ctx.events == ["discover"] and control.status(ctx.home)["reason"] == "main_required"
-    assert markers(ctx.home / "owners" / USER) == old
+    assert ctx.events == ["discover", USER] and control.status(ctx.home)["reason"] == "ready"
+    assert markers(ctx.home / "owners" / USER)[0] == "3"
     seed(ctx.home, LOCAL, None)
     ctx.runner.notify(LOCAL)
     finish(ctx)

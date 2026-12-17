@@ -1,4 +1,4 @@
-"""发行注册表、一个本机户和两个飞书户；控制器的盘点、停服和安装均为记录替身。"""
+"""发行注册表、一个本机户和多个飞书户；控制器的盘点、停服和安装均为记录替身。"""
 from __future__ import annotations
 
 import json
@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from agent_py_agent.agent import local_storage
 from agent_py_agent.agent import owner_wake_discovery as discovery
 from agent_py_agent.agent.local_storage import records
 from agent_py_agent.agent.local_storage.schema import _read_local_state, _write_local_state
@@ -17,6 +18,7 @@ from agent_py_agent.agent.user_space import storage_activation as activation
 from agent_py_agent.agent.user_space import storage_control as control
 from agent_py_agent.tests import test_storage_activation_heal as heal
 from agent_py_agent.tests import test_storage_second_rollback as cycle
+from agent_py_agent.tests.test_storage_core_retire_budget import clock as clock
 
 _MAIN = cycle.OWNERS[0]
 _HELD = "LOCAL_STORE_ACTIVATION_HELD"
@@ -309,7 +311,7 @@ def test_header_retry_preserves_completed_round_and_paces_discovery(ctx, monkeyp
 
 
 @pytest.mark.parametrize("case", ["lowered", "incomplete", "idle"])
-def test_deferred_main_still_needs_generation_and_confirmed_core(ctx, monkeypatch, case):
+def test_deferred_main_with_work_needs_generation_not_core_success(ctx, monkeypatch, case):
     visits = _deferred_main(ctx, monkeypatch, case)
     if case == "lowered":
         raised = activation._raised
@@ -318,8 +320,24 @@ def test_deferred_main_still_needs_generation_and_confirmed_core(ctx, monkeypatc
     ctx.now += 3599
     ctx.runner.tick()
     data = control.status(ctx.home)
-    assert ctx.runner.idle and not any(visits.values())
-    assert not data["cursor"]["main_checked"] and data["reason"] == "main_required"
+    assert ctx.runner.idle and not visits[ctx.roots[0]]
+    if case == "lowered":
+        assert not any(visits.values())
+        assert not data["cursor"]["main_checked"] and data["reason"] == "main_required"
+    else:
+        assert all(visits[root] for root in ctx.roots[1:])
+        assert data["cursor"]["main_checked"] and data["reason"] != "main_required"
+
+
+def test_restart_resumes_the_unvisited_page_of_a_previously_held_round(ctx, monkeypatch):
+    visits = _deferred_main(ctx, monkeypatch, "idle")
+    with control.ledger(ctx.home) as db, db:
+        progress = control.read(db, "progress")
+        progress.update(done=True, main_checked=False, repass_at=ctx.now + 86400, reason="main_required")
+        control.write(db, "progress", progress)
+    ctx.runner.tick()
+    assert not visits[ctx.roots[0]] and all(visits[root] == [ctx.now] for root in ctx.roots[1:])
+    assert control.status(ctx.home)["cursor"]["main_checked"]
 
 
 def _first_core_busy(ctx, monkeypatch):
@@ -340,15 +358,14 @@ def _first_core_busy(ctx, monkeypatch):
     return attempts
 
 
-def test_main_core_backoff_still_gates_both_feishu_owners(ctx, monkeypatch):
+def test_raised_main_core_backoff_only_paces_main(ctx, monkeypatch):
     attempts = _first_core_busy(ctx, monkeypatch)
-    for _ in range(4):
-        ctx.runner.tick()
+    cycle._finish(ctx.runner)
     assert len(attempts) == 4 and ctx.runner.idle
-    assert not control.status(ctx.home)["cursor"]["main_checked"]
+    assert control.status(ctx.home)["cursor"]["main_checked"]
     ctx.now += 59
     ctx.runner.tick()
-    assert len(attempts) == 4 and all(not activation._raised(root) for root in ctx.roots[1:])
+    assert len(attempts) == 4 and all(activation._raised(root) for root in ctx.roots[1:])
     ctx.now += 1
     cycle._finish(ctx.runner)
     assert attempts[4] == ctx.now and all(activation._raised(root) for root in ctx.roots)
@@ -361,15 +378,119 @@ def test_missing_main_after_a_short_retry_gets_one_real_hour(ctx, monkeypatch):
     ctx.roots[0].rename(ctx.home / "away")
     start = ctx.now
     found, opened, written, idle = _beats(ctx, monkeypatch)
-    assert found == opened == written == [0], (found, opened, written)
-    assert idle == list(range(60))
+    # 只有新放行的两户短正文等主户升代；它们各自退避，主户仍只等一小时。
+    assert found == opened == written == [0, 1, 2, 3, 4, 6, 10, 18, 34], (found, opened, written)
+    assert all(activation._raised(root) for root in ctx.roots[1:])
+    assert all(not cycle.state.domain_moved_exact(root, cycle.SHORT) for root in ctx.roots[1:])
+    assert not ctx.runner.idle and idle == list(range(3, 60))
     with control.snapshot(ctx.home) as db:
         row = db.execute("SELECT due,delay FROM owner_rechecks WHERE owner=?", (_MAIN,)).fetchone()
         assert tuple(row) == (start + 3600, 3600)
-    assert not ctx.runner.idle
+    visited = control.status(ctx.home)["cursor"]["visited"]
     (ctx.home / "away").rename(ctx.roots[0])
     ctx.runner.tick()
-    assert control.status(ctx.home)["cursor"]["visited"] == 2
+    assert control.status(ctx.home)["cursor"]["visited"] == visited + 1
+
+
+@pytest.fixture
+def trio(tmp_path, monkeypatch):
+    monkeypatch.setattr(cycle, "OWNERS", (*cycle.OWNERS, "providers/feishu/users/ou_synth_0003"))
+    return cycle._home(tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("notify", [False, True])
+def test_disappearing_unraised_main_reopens_discovery_once(trio, clock, monkeypatch, notify):
+    main, *users = trio.roots
+    start, first = clock.now, {}
+    activate = activation._activate
+
+    def observe(root, *args):
+        first.setdefault(root, clock.now - start)
+        return activate(root, *args)
+
+    pages = Mock(wraps=discovery.discover_owner_home_page)
+    monkeypatch.setattr(discovery, "discover_owner_home_page", pages)
+    monkeypatch.setattr(activation, "_activate", observe)
+    # 在升代前耗尽三次立即重试，与上例升代后退源遇忙不同。
+    with monkeypatch.context() as step:
+        step.setattr(activation, "raise_storage_generation", Mock(side_effect=BlockingIOError))
+        cycle._finish(trio.runner)
+    cursor = control.status(trio.home)["cursor"]
+    assert cursor["done"] and not cursor["main_checked"] and first == {main: 0}
+    assert not activation._raised(main)
+    main.rename(trio.home / "away")
+    for second in (10, 59, 60, 61, 62, 63, 3659, 3660, 86399):
+        clock.now = start + second
+        if notify and second == 10:
+            trio.runner.notify(cycle.OWNERS[1])
+        trio.runner.tick()
+        if second == 60:
+            with control.snapshot(trio.home) as db:
+                row = db.execute("SELECT due,delay FROM owner_rechecks WHERE owner=?", (_MAIN,)).fetchone()
+                assert tuple(row) == (start + 3660, 3600)
+    assert tuple(first.get(root) for root in users) == (10 if notify else 60,) * 3
+    assert pages.call_count == 1 and all(activation._raised(root) for root in users)
+
+
+def _idle_main(trio):
+    main = trio.roots[0]
+    for domain in cycle.core.DOMAINS:
+        cycle._file(main, domain).unlink()
+    (main / "workspace").rename(trio.home / "away")
+    return main
+
+
+def test_unraised_idle_main_defers_only_short_body_without_reopening_stores(trio, clock, monkeypatch):
+    main = _idle_main(trio)
+    cycle._finish(trio.runner)
+    for wait in (60, 120, 240, 480, 960, 1920):
+        clock.now += wait
+        trio.runner.tick()
+    assert not activation._raised(main) and all(activation._raised(root) for root in trio.roots[1:])
+
+    # 只统计每户 K2a 的额外盘点，不把每页必做的进程核验算进去。
+    scans = Mock(wraps=cycle.bodies.discover_runtime_processes)
+    opens = Mock(wraps=local_storage.LocalStore)
+    activate = activation._activate
+    visits = {root: [] for root in trio.roots[1:]}
+
+    def observe(root, *args):
+        before = scans.call_count, opens.call_count
+        code = activate(root, *args)
+        visits[root].append((code, scans.call_count - before[0], opens.call_count - before[1]))
+        return code
+
+    monkeypatch.setattr(cycle.bodies, "discover_runtime_processes", scans)
+    monkeypatch.setattr(local_storage, "LocalStore", opens)
+    monkeypatch.setattr(activation, "_activate", observe)
+    for _ in range(3):
+        clock.now += 3600
+        trio.runner.tick()
+    assert all([code for code, _, _ in rows] == ["LOCAL_STORE_MAIN_GENERATION_REQUIRED"] * 3
+               for rows in visits.values())
+    costs = tuple((sum(s for _, s, _ in rows), sum(o for _, _, o in rows)) for rows in visits.values())
+    assert costs == ((0, 0),) * 3
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_short_body_needs_its_own_witness_before_main_generation(trio, clock, missing):
+    if missing:
+        trio.roots[0].rename(trio.home / "away")
+    else:
+        _idle_main(trio)
+    user = trio.roots[1]
+    for domain in cycle.core.DOMAINS:
+        cycle._file(user, domain).unlink()
+    # 比较首访时的归因；误入立即重试后，下一次引用续验可能暂时覆盖首个原因。
+    if not missing:
+        trio.runner.tick()
+    trio.runner.tick()
+    status = control.status(trio.home, owner=cycle.OWNERS[1])["domains"][cycle.SHORT.name]
+    assert status["reason"] == "LOCAL_STORE_OWNER_WITNESS_REQUIRED"
+    assert status["state"] == "failed" and not activation._raised(user)
+    with control.snapshot(trio.home) as db:
+        row = db.execute("SELECT due,delay FROM owner_rechecks WHERE owner=?", (cycle.OWNERS[1],)).fetchone()
+        assert tuple(row) == (clock.now + 3600, 3600)
 
 
 def test_held_workspace_sleeps_between_due_beats_and_recovers(ctx, monkeypatch):
