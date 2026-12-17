@@ -1439,8 +1439,8 @@ def _derived_step_root(conn, key, *, create=True, strict=False):
 
 # LLM: scan及dirty消费共用本叶；所有来源刷新路径，派生组只增合并/不安全标志，解除保护最迟等下一有限轮重建。
 # 函数用途: 用当前记录替换路径，并保守合并新增或变化的运行关联。
-def _derived_step_index_row(store, conn, row, plan, *, catchup=False, force_unsafe=False, unproved=False):
-    path = _body_key(store._resolve_content_path(row["content_path"]))
+def _derived_step_index_row(store, conn, row, plan, *, catchup=False, force_unsafe=False, prepared_path=None):
+    path = prepared_path if prepared_path is not None else _body_key(store._resolve_content_path(row["content_path"]))
     conn.execute("INSERT OR REPLACE INTO maintenance_derived_paths VALUES(?,?)", (row["id"], path))
     if row["source_type"] not in DERIVED_PRUNABLE_SOURCE_TYPES:
         return
@@ -1452,7 +1452,7 @@ def _derived_step_index_row(store, conn, row, plan, *, catchup=False, force_unsa
     # A subsequent full pin replay covers record IDs, run keys and point-lookups
     # of canonical files paths (including their stored/absolute spellings).
     # Opaque old path spellings cannot be proved this way: hold their whole group.
-    if unproved:
+    if prepared_path is not None:
         first, *others = plan.body_prefixes
         tail = path.removeprefix(first)
         force_unsafe |= (not path.startswith(first) or row["content_path"] not in
@@ -1783,7 +1783,8 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False, 
                     "phase": "scan", "position": job["position"]})
                 return False
             if not _plain_derived_schema(conn, prepare):
-                result["reason_code"] = "LOCAL_STORE_PROJECTION_UNAVAILABLE"
+                result["reason_code"] = ("LOCAL_STORE_PROJECTION_REQUIRES_PINS" if prepare.can_work()
+                                         else "LOCAL_STORE_PROJECTION_WAIT")
                 return False
         upgraded = _derived_step_schema(conn)
         previous = windows.pop(store.db_path, None)
@@ -1848,7 +1849,15 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False, 
                 if prepare is not None:
                     if not prepare.can_work():
                         break
-                    _derived_step_index_row(store, conn, row, plan, unproved=True)
+                    # Do not resolve an arbitrary old row path to learn whether
+                    # it was eligible. The existing component-wise check only
+                    # observes this store. Stop BEFORE consuming an opaque row.
+                    stored = row["content_path"]
+                    if not _indexable_path(store, stored):
+                        result["reason_code"] = "LOCAL_STORE_PROJECTION_REQUIRES_PINS"
+                        break
+                    tail = store._resolve_content_path(stored).relative_to(store.files_dir)
+                    _derived_step_index_row(store, conn, row, plan, prepared_path=plan.body_prefixes[0] + str(tail))
                 else:
                     _derived_step_index_row(store, conn, row, plan)
                 job["position"] = row["scan_id"]
@@ -2017,8 +2026,14 @@ class _DerivedPrepPage:
 def prepare_derived_index(store, now, *, deadline, idle):
     """Non-publishing owner maintenance. Each transaction yields the original mutation lock."""
     page = _DerivedPrepPage(deadline, idle)
+    # Resolve only the managed database parent. The row walk checks files/ and
+    # each existing child without following links; its key is then plain text.
+    if store.files_dir != store.root / "files" or not store.root.is_absolute():
+        return {"scanned": 0, "deleted_ids": [], "partial": True, "reason_code": "LOCAL_STORE_PROJECTION_REQUIRES_PINS"}
+    prefixes = (str(Path(_body_key(store.root)) / "files") + os.sep,
+                str(store.files_dir) + os.sep, store._stored_path(store.files_dir) + "/")
     plan = _DerivedPrunePlan(now.timestamp() - DERIVED_RECORD_TTL_SECONDS, DERIVED_PRUNABLE_SOURCE_TYPES,
-                             frozenset(), frozenset(), 0, _body_prefixes(store))
+                             frozenset(), frozenset(), 0, prefixes)
     total = 0
     result = {"scanned": 0, "deleted_ids": [], "partial": True, "reason_code": "LOCAL_STORE_PROJECTION_WAIT"}
     # Keep a reserve for commit/lock-release. Deadlines apply to the ENTIRE
@@ -2034,7 +2049,7 @@ def prepare_derived_index(store, now, *, deadline, idle):
                 raise
             break
         total += result["scanned"]
-        if not result["scanned"] or result.get("reset_step"):
+        if not result["scanned"] or result.get("reset_step") or result.get("reason_code"):
             break
     return {**result, "scanned": total, "partial": True}
 

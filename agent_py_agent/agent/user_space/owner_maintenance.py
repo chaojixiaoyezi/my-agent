@@ -1161,7 +1161,7 @@ def _prepare_derived_store(path, now, deadline, idle, *, probed=False):
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except (OSError, KeyError, ValueError, TypeError, sqlite3.Error, RuntimeError, OverflowError):
-        return {"executed": False, "partial": True, "reason_code": "LOCAL_STORE_PROJECTION_UNAVAILABLE",
+        return {"executed": False, "partial": True, "scanned": 0, "reason_code": "LOCAL_STORE_PROJECTION_UNAVAILABLE",
                 "next_action": "本库未取得稳定的投影切片，保留原件并从已提交续点重试。"}
 
 
@@ -1176,14 +1176,21 @@ def _prune_derived_store(db_path: Path, *, now: datetime, protected_refs=None, r
             large = conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone() is not None
             saved = conn.execute("SELECT value FROM metadata WHERE key='derived_scan_cursor'").fetchone()
             resumable = saved is not None
+        spent = False
         if reservation is not None and db_path.name == "local.db" and _scan_phase(saved, large):
+            spent = True
             result = _prepare_derived_store(db_path, now, *reservation, probed=True)
-            return {**result, "_index_spent": True}
+            if (result.get("reason_code") != "LOCAL_STORE_PROJECTION_REQUIRES_PINS" or result["scanned"]
+                    or protected_refs is None or not reservation[1]() or time.monotonic() >= reservation[0]):
+                return {**result, "_index_spent": True}
+            # Only this already-authorized caller can take the original pinned
+            # bounded path for an opaque row or a nonstandard projection schema.
+            # The pending-only entry point above never falls through to deletion.
         # 小库不靠投影准入，旧 local_store.sqlite3 也不在短正文域。
         result = store.prune_derived_records(now=now, protected_refs=protected_refs,
             _watch_projection=large and db_path.name == "local.db",
             **({"max_scan": 256, "max_delete": 256} if large or resumable else {}))
-        return {"executed": True, **result}
+        return {"executed": True, **result, **({"_index_spent": True} if spent else {})}
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception as exc:
