@@ -501,6 +501,11 @@ class SubAgentBaseService:
 
                         raise RuntimeConflictError("定时轮次已到时限，不能再创建子代理")
                     task.attributes["scheduled_run_deadline_at"] = deadline
+            from ..coordination import bind_creation_root_creator
+
+            host_parent = prepared.params.host_parent_execution
+            creating_parent = host_parent.run_id if host_parent is not None else task.parent_id
+            bind_creation_root_creator(self.manager.workspace, task.root_id, task.id, creating_parent)
             had_existing_thread, had_existing_goal = self._existing_thread_and_goal_flags(task)
             materialized = False
             try:
@@ -521,6 +526,7 @@ class SubAgentBaseService:
                     )
                 raise
             _finalize_created_task(self.manager, task, prepared.params.parent_id)
+            bind_creation_root_creator(self.manager.workspace, task.root_id, task.id, creating_parent, confirmed=True)
             return task
 
     # LLM: 只读原角色、父任务和 owner 事实并分配正式待提交身份，不写 task/thread/DB；调用方在原创建锁内取得一致快照，锁外等待后仍由 create_run 复核。

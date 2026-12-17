@@ -669,8 +669,8 @@ def _publish(owner, ticket):
             db.execute("UPDATE metadata SET key=? WHERE key=? AND value=?", (_WITNESS, _PREPARE, ticket.epoch))
 
 
-def _configure(db, first):
-    db.execute(f"PRAGMA busy_timeout={_OWNER_STATE_BUSY_TIMEOUT_MS}")
+def _configure(db, first, *, busy_timeout_ms=None):
+    db.execute(f"PRAGMA busy_timeout={_OWNER_STATE_BUSY_TIMEOUT_MS if busy_timeout_ms is None else busy_timeout_ms}")
     if first and db.execute("PRAGMA page_count").fetchone()[0] == 0:
         # 小域一次通常只补几行。只在空库、进入 WAL 前选页；既有库不改页、不 VACUUM。
         db.execute("PRAGMA page_size=1024")
@@ -684,7 +684,7 @@ def _configure(db, first):
 
 
 @contextmanager
-def _state(owner, ticket, *, write=False):
+def _state(owner, ticket, *, write=False, nonblocking=False):
     from ..runtime_db.recovery_guard import retry_transient_sqlite_busy
 
     def verify():
@@ -696,14 +696,17 @@ def _state(owner, ticket, *, write=False):
     def connect():
         return open_budgeted_sqlite(
             owner.path, owner.path.as_uri() + "?mode=rw", uri=True, factory=TrackedSQLiteConnection,
-            before_connect=verify, timeout=_OWNER_STATE_BUSY_TIMEOUT_MS / 1000,
+            before_connect=verify, timeout=0 if nonblocking else _OWNER_STATE_BUSY_TIMEOUT_MS / 1000,
         )
 
     verify()
     try:
         with scoped_budgeted_connection(owner.path, "owner_state", connect, prepare=lambda db: verify()) as db:
             verify()
-            retry_transient_sqlite_busy(lambda: _configure(db, not ticket.published), budget_seconds=1)
+            if nonblocking:
+                _configure(db, not ticket.published, busy_timeout_ms=0)
+            else:
+                retry_transient_sqlite_busy(lambda: _configure(db, not ticket.published), budget_seconds=1)
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
                 verify()
@@ -776,8 +779,9 @@ def _confirmed_file_row_ticket(owner):
 
 
 @contextmanager
-def _file_row_snapshot(owner, ticket):
-    with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True, require_private_directory=False) as db:
+def _file_row_snapshot(owner, ticket, *, blocking=True):
+    with readonly_sqlite_connection(owner.path, blocking=blocking, stable_wal_snapshot=True,
+                                    require_private_directory=False) as db:
         db.execute("BEGIN")
         if db.execute("SELECT epoch FROM owner_header WHERE id=1").fetchone() != (ticket.epoch,):
             raise OwnerStateError(_MISSING)

@@ -1,9 +1,10 @@
-"""K0 内尚未接入业务的有界热行仓库。准备不等于发表，读取只认已提交头。
+"""K0 内的有界热行仓库。准备不等于发表，读取只认已提交头。
 墓碑区别于从未迁入的键，不能因为看不见正文而降级到旧件。
 """
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,15 @@ class Entity:
     deleted: bool
     source_signature: bytes | None
     value: bytes | None
+
+
+@dataclass(frozen=True)
+class Observed:
+    """已经由旧件发表的镜像，不是业务写票。"""
+    key: str
+    expected_rev: int
+    value: bytes
+    source_signature: bytes
 
 
 @dataclass(frozen=True)
@@ -111,23 +121,64 @@ def _entity(row):
     return Entity(row[0], row[1], bool(row[2]), row[3], row[4])
 
 
+def _stage(db, ns, key, expected_rev, value, source_signature):
+    head = _head(db, ns, key)
+    _cas(head, expected_rev)
+    if head and head[1]:
+        raise k0.OwnerStateError("OWNER_STATE_FR_TOMBSTONED", detail="已记录删除，保留墓碑，不重新导入旧来源。")
+    stage = db.execute("SELECT token,expected_rev=? AND value=? AND source_signature=? FROM fr_staging "
+                       "WHERE ns=? AND canonical_key=?", (expected_rev, value, source_signature, ns, key)).fetchone()
+    if stage:
+        if not stage[1]:
+            raise k0.OwnerStateError("OWNER_STATE_FR_PREPARE_CONFLICT", detail="已有不同候选；先用 pending 核对，再确认或撤回。")
+        token = stage[0]
+    else:
+        token = uuid.uuid4().hex
+        db.execute("""INSERT INTO fr_staging(ns,canonical_key,expected_rev,token,value,source_signature)
+                      VALUES(?,?,?,?,?,?)""", (ns, key, expected_rev, token, value, source_signature))
+    return token
+
+
+def _publish(db, ns, key, expected, token):
+    head = _head(db, ns, key)
+    if head and not head[1] and head[0] == expected + 1 and head[3] == token:
+        return head[0]
+    _cas(head, expected)
+    if head and head[1]:
+        raise k0.OwnerStateError("OWNER_STATE_FR_TOMBSTONED")
+    birth = head[2] if head else _next_birth(db, ns)
+    args = (ns, key, expected, token)
+    changed = db.execute("""INSERT INTO fr_entity
+        (ns,canonical_key,revision,birth,deleted,source_signature,value,committed_token)
+        SELECT ns,canonical_key,expected_rev+1,?,0,source_signature,value,token FROM fr_staging
+        WHERE ns=? AND canonical_key=? AND expected_rev=? AND token=?
+        ON CONFLICT(ns,canonical_key) DO UPDATE SET revision=excluded.revision,value=excluded.value,
+        source_signature=excluded.source_signature,committed_token=excluded.committed_token
+        WHERE fr_entity.revision=excluded.revision-1 AND fr_entity.deleted=0""", (birth, *args))
+    if changed.rowcount != 1:
+        raise k0.OwnerStateError("OWNER_STATE_FR_PREPARE_MISSING", detail="未发表；重读当前头并核对对应准备票。")
+    db.execute("DELETE FROM fr_staging WHERE ns=? AND canonical_key=? AND expected_rev=? AND token=?", args)
+    return expected + 1
+
+
 @dataclass(frozen=True)
 class FileRows:
     root: Path
     namespace: Namespace
+    nonblocking: bool = False
 
     @classmethod
-    def open(cls, root: Path, *, workspace: str, incarnation: str, domain: str) -> FileRows:
+    def open(cls, root: Path, *, workspace: str, incarnation: str, domain: str, nonblocking: bool = False) -> FileRows:
         """按既有见证绑定，不因打开仓库创建数据库、命名空间或启动迁移。"""
         root = Path(root)
         if sum(_text_bytes(part) for part in (workspace, incarnation, domain)) > k0._OWNER_STATE_MAX_BYTES:
             raise ValueError("OWNER_STATE_FR_NAMESPACE_LIMIT")
         with k0._owner(root) as owner:
             ticket = k0._confirmed_file_row_ticket(owner)
-            with k0._file_row_snapshot(owner, ticket) as db:
+            with k0._file_row_snapshot(owner, ticket, blocking=not nonblocking) as db:
                 if not k0._file_row_schema_current(db):
                     raise k0.OwnerStateError("OWNER_STATE_FR_SCHEMA_REQUIRED")
-            return cls(root, Namespace(owner.key, workspace, incarnation, domain, ticket.epoch))
+            return cls(root, Namespace(owner.key, workspace, incarnation, domain, ticket.epoch), nonblocking)
 
     @contextmanager
     def _session(self, *, write=False, ready=False):
@@ -138,17 +189,65 @@ class FileRows:
             if self.namespace.owner != owner.key or self.namespace.epoch != ticket.epoch:
                 raise k0.OwnerStateError("OWNER_STATE_IDENTITY_CHANGED")
             if not write:
-                with k0._file_row_snapshot(owner, ticket) as db:
+                with k0._file_row_snapshot(owner, ticket, blocking=not self.nonblocking) as db:
                     if not k0._file_row_schema_current(db):
                         raise k0.OwnerStateError("OWNER_STATE_FR_SCHEMA_REQUIRED")
                     yield db
                 return
-            with sqlite_owner_lane(self.root), k0._state(owner, ticket, write=True) as (db, _):
+            with sqlite_owner_lane(self.root), k0._state(owner, ticket, write=True, nonblocking=self.nonblocking) as (db, _):
                 if not k0._file_row_schema_current(db):
                     raise k0.OwnerStateError("OWNER_STATE_FR_SCHEMA_REQUIRED")
                 if db.execute("SELECT 1 FROM meta WHERE state IN ('exporting','exported') LIMIT 1").fetchone():
                     raise k0.OwnerStateError("OWNER_STATE_EXPORT_PENDING")
                 yield db
+
+    def mirror_heads(self, keys: tuple[str, ...]) -> dict[str, Entity | None]:
+        """同一快照只看指定的头。缺键或负读都不产生行。"""
+        if not 0 < len(keys) <= k0._OWNER_STATE_MAX_ENTRIES or len(set(keys)) != len(keys):
+            raise ValueError("OWNER_STATE_FR_INVALID_KEY_OR_LIMIT")
+        key_bytes = sum(_text_bytes(key) for key in keys)
+        if key_bytes > k0._OWNER_STATE_MAX_BYTES:
+            raise k0.OwnerStateError("OWNER_STATE_FR_BYTE_LIMIT")
+        with self._session() as db:
+            ns = _ns(db, self.namespace)
+            result = dict.fromkeys(keys)
+            if not ns:
+                return result
+            where = " WHERE ns=? AND canonical_key IN (" + ",".join("?" for _ in keys) + ")"
+            args = (ns[0], *keys)
+            size = db.execute("SELECT SUM(COALESCE(length(value),0)+COALESCE(length(source_signature),0)) "
+                              "FROM fr_entity" + where, args).fetchone()[0]
+            if key_bytes + (size or 0) > k0._OWNER_STATE_MAX_BYTES:
+                raise k0.OwnerStateError("OWNER_STATE_FR_BYTE_LIMIT")
+            for row in db.execute(f"SELECT {_ROW} FROM fr_entity" + where, args):
+                result[row[0]] = _entity(row)
+            return result
+
+    def commit_observations(self, rows: tuple[Observed, ...], *, still_current: Callable[[], bool],
+                            ready: bool = False) -> None:
+        """旧写者已发表：在一个 CAS 中确认一组关联文件的镜像。不能接管其他准备或覆盖墓碑。"""
+        if not 0 < len(rows) <= k0._OWNER_STATE_MAX_ENTRIES:
+            raise ValueError("OWNER_STATE_FR_INVALID_KEY_OR_LIMIT")
+        total = 0
+        keys = set()
+        for row in rows:
+            _revision(row.expected_rev)
+            if (type(row.value) is not bytes or type(row.source_signature) is not bytes
+                    or not row.source_signature or row.key in keys):
+                raise ValueError("OWNER_STATE_FR_INVALID_SOURCE_OR_VALUE")
+            total += _text_bytes(row.key) + len(row.value) + len(row.source_signature)
+            keys.add(row.key)
+        if total > k0._OWNER_STATE_MAX_BYTES:
+            raise k0.OwnerStateError("OWNER_STATE_FR_BYTE_LIMIT")
+        with self._session(write=True, ready=ready) as db:
+            if not still_current():
+                raise k0.OwnerStateError("OWNER_STATE_FR_SOURCE_CHANGED")
+            ns, _ = _ns(db, self.namespace, create=True)
+            for row in rows:
+                token = _stage(db, ns, row.key, row.expected_rev, row.value, row.source_signature)
+                _publish(db, ns, row.key, row.expected_rev, token)
+            if not still_current():
+                raise k0.OwnerStateError("OWNER_STATE_FR_SOURCE_CHANGED")
 
     def prepare(self, key: str, *, expected_rev: int, value: bytes, source_signature: bytes,
                 ready: bool = False) -> Prepared:
@@ -161,20 +260,7 @@ class FileRows:
             raise k0.OwnerStateError("OWNER_STATE_FR_BYTE_LIMIT")
         with self._session(write=True, ready=ready) as db:
             ns, _ = _ns(db, self.namespace, create=True)
-            head = _head(db, ns, key)
-            _cas(head, expected_rev)
-            if head and head[1]:
-                raise k0.OwnerStateError("OWNER_STATE_FR_TOMBSTONED", detail="已记录删除，保留墓碑，不重新导入旧来源。")
-            stage = db.execute("SELECT token,expected_rev=? AND value=? AND source_signature=? FROM fr_staging "
-                               "WHERE ns=? AND canonical_key=?", (expected_rev, value, source_signature, ns, key)).fetchone()
-            if stage:
-                if not stage[1]:
-                    raise k0.OwnerStateError("OWNER_STATE_FR_PREPARE_CONFLICT", detail="已有不同候选；先用 pending 核对，再确认或撤回。")
-                token = stage[0]
-            else:
-                token = uuid.uuid4().hex
-                db.execute("""INSERT INTO fr_staging(ns,canonical_key,expected_rev,token,value,source_signature)
-                              VALUES(?,?,?,?,?,?)""", (ns, key, expected_rev, token, value, source_signature))
+            token = _stage(db, ns, key, expected_rev, value, source_signature)
             return Prepared(self.namespace, key, expected_rev, token)
 
     def pending(self, key: str, *, expected_rev: int, ready: bool = False) -> tuple[Prepared, bytes, bytes] | None:
@@ -225,25 +311,7 @@ class FileRows:
             if scope is None:
                 raise k0.OwnerStateError("OWNER_STATE_FR_PREPARE_MISSING")
             ns = scope[0]
-            head = _head(db, ns, key)
-            if head and not head[1] and head[0] == expected + 1 and head[3] == token:
-                return head[0]
-            _cas(head, expected)
-            if head and head[1]:
-                raise k0.OwnerStateError("OWNER_STATE_FR_TOMBSTONED")
-            birth = head[2] if head else _next_birth(db, ns)
-            args = (ns, key, expected, token)
-            changed = db.execute("""INSERT INTO fr_entity
-                (ns,canonical_key,revision,birth,deleted,source_signature,value,committed_token)
-                SELECT ns,canonical_key,expected_rev+1,?,0,source_signature,value,token FROM fr_staging
-                WHERE ns=? AND canonical_key=? AND expected_rev=? AND token=?
-                ON CONFLICT(ns,canonical_key) DO UPDATE SET revision=excluded.revision,value=excluded.value,
-                source_signature=excluded.source_signature,committed_token=excluded.committed_token
-                WHERE fr_entity.revision=excluded.revision-1 AND fr_entity.deleted=0""", (birth, *args))
-            if changed.rowcount != 1:
-                raise k0.OwnerStateError("OWNER_STATE_FR_PREPARE_MISSING", detail="未发表；重读当前头并核对对应准备票。")
-            db.execute("DELETE FROM fr_staging WHERE ns=? AND canonical_key=? AND expected_rev=? AND token=?", args)
-            return expected + 1
+            return _publish(db, ns, key, expected, token)
 
     def tombstone(self, key: str, *, expected_rev: int, ready: bool = False) -> int:
         """删除同时撤销未提交导入；未导入的旧键也可先留墓碑。"""
