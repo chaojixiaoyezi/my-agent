@@ -1742,7 +1742,10 @@ def sweep_orphan_lock_name(directory: Path, name: str, *, current: float) -> tup
 # LLM: owner固定目录FD内只开现存单链接普通锁；fdopen接管失败关闭raw FD，try-flock后重核inode/年龄/数据缺失，unlink仍dirfd。
 # 函数用途: 安全回收一个owner孤儿伴生锁，祖先路径被换成外部链接也不会改扫外部目录。
 def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
-                            min_age_seconds: float = _ORPHAN_LOCK_MIN_AGE_SECONDS) -> bool:
+                            min_age_seconds: float = _ORPHAN_LOCK_MIN_AGE_SECONDS,
+                            on_skip: Callable[[str], None] | None = None) -> bool:
+    # 只在原非阻塞尝试里提供确证的保留原因；锁已不存在不算跳过。
+    skip = "proof_missing"
     try:
         info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
@@ -1760,6 +1763,7 @@ def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
             raise
         with handle:
             if not _try_flock_exclusive(handle):
+                skip = "busy"
                 return False
             opened = os.fstat(handle.fileno())
             latest = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
@@ -1770,9 +1774,16 @@ def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
                     or _lock_data_exists_at(directory_fd, name)):
                 return False
             os.unlink(name, dir_fd=directory_fd)
+            skip = None
             return True
+    except FileNotFoundError:
+        skip = None
+        return False
     except OSError:
         return False
+    finally:
+        if on_skip is not None and skip is not None:
+            on_skip(skip)
 
 
 # LLM: 仅在同一固定目录下查伴生数据名，软链接也视为有数据而保留锁，不能跟随到外部路径。

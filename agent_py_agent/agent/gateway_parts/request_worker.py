@@ -31,7 +31,7 @@ import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import Future
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext, suppress
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import chain, repeat
@@ -3456,23 +3456,32 @@ def _publish_claimed_gateway_terminal(
 # LLM: 这里仅消费原 worker 的提交、actor 完成和清除意图结果；缺项或尚未就绪时只留给 L24，不等待。
 # 函数用途: 用户答复已发表后，只尝试回收已结回合在原 owner 的两个空闲账本锁。
 def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, release):
+    skip = None
     try:
+        # 已提交的重放不是新结清回合，不重复记数。
+        if archive.disposition is not queue_service.GatewayArchiveDisposition.COMMITTED:
+            return
+        skip = "proof_missing"  # 核不全只记缺证，不猜锁竞争。
         from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath
         from ..conversation.store_io import safe_file_stem
         from ..conversation.task_state import conversation_task_link_is_terminal
+        from ..io.projection_read_error import ProjectionReadUnavailableError
         from ..runtime_db.repository import RuntimeRepository
         from ..runtime_db.schema import runtime_db_path
         from .durable_commit import TERMINAL_COMMIT_TOKEN
 
         canonical = paths.terminal / f"{rid}.json"
-        if (io.fcntl is None or archive.disposition is not queue_service.GatewayArchiveDisposition.COMMITTED
-                or archive.terminal_path != canonical or not attempt or store is None or agent is None
+        if (io.fcntl is None or archive.terminal_path != canonical or not attempt or store is None or agent is None
                 or store is not agent.conversation_store):
             return
         # 不重新抛出原 actor 回调已经记录的 BaseException；真正的进程退出信号仍不拦截。
-        if release is not None and (not release.done() or release.cancelled() or release.exception(timeout=0) is not None
-                                    or release.result(timeout=0).action != "finished"):
-            return  # 已排队但未释放，原调度器继续负责；此处不注册回调。
+        if release is not None:
+            if not release.done():
+                skip = "release_pending"
+                return  # 已排队但未释放，原调度器继续负责；此处不注册回调。
+            if (release.cancelled() or release.exception(timeout=0) is not None
+                    or release.result(timeout=0).action != "finished"):
+                return
 
         def read(root, path, limit=1024 * 1024):
             return read_bytes_beneath(root, path.relative_to(root).parts, require_dir_fd=True, max_bytes=limit)
@@ -3515,23 +3524,40 @@ def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, r
             if link.get("task_id") != task or not conversation_task_link_is_terminal(link.get("status")):
                 return
         repo = RuntimeRepository(runtime_db_path(root), read_only=True, existing_only=True)
-        if not repo.closed_gateway_task_binding(owner_id=home.owner_id, task_id=task, run_id=binding["run_id"],
-                agent_run_id=binding["agent_run_id"], attempt_id=binding["attempt_id"], deadline=io.gateway_cleanup_deadline()):
+        deadline = io.gateway_cleanup_deadline()
+        try:
+            closed = repo.closed_gateway_task_binding(owner_id=home.owner_id, task_id=task, run_id=binding["run_id"],
+                    agent_run_id=binding["agent_run_id"], attempt_id=binding["attempt_id"], deadline=deadline)
+        except ProjectionReadUnavailableError as error:
+            if deadline is not None and error.reason == "projection_read_deadline":
+                skip = "binding_deadline"
+            return
+        if not closed:
             return
         # 与两个既有 writer 的键完全相同；从不把请求名用作任务名，不开门造锁。
         digest = hashlib.sha256(rid.encode("utf-8")).hexdigest()
         now = time.time()
+        retained = set()  # 精确两键；每个结清回合最多记一次。
         for folder, key in ((store.storage.guidance_turn_index_dir, digest), (store.storage.tasks_dir, task)):
             try:
                 directory = open_directory_beneath(root, folder.relative_to(root).parts, require_dir_fd=True)
                 try:
-                    io._cleanup_orphan_lock_at(directory, f".{key}.transition.lock", current=now, min_age_seconds=0)
+                    io._cleanup_orphan_lock_at(directory, f".{key}.transition.lock", current=now,
+                                               min_age_seconds=0, on_skip=retained.add)
                 finally:
                     os.close(directory)
-            except OSError:
+            except FileNotFoundError:
                 continue
+            except OSError:
+                retained.add("proof_missing")
+        skip = "busy" if "busy" in retained else ("proof_missing" if retained else None)
     except Exception:  # noqa: BLE001 退休只属维护，任何未知保留原锁，不改变已经发表的业务结果。
         return
+    finally:
+        if skip is not None:
+            # 沿既有 /status health.closeout.counts；观测异常也不得改变已发表的答复。
+            with suppress(Exception):
+                health_metrics.TERMINAL_CLOSEOUT.add(skip)
 
 
 def _publish_claimed_terminal_projections(paths, request_id, response):

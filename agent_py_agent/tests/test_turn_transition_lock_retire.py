@@ -8,6 +8,7 @@ import os
 import time
 from concurrent.futures import Future
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +19,7 @@ from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.task_run_closeout import settle_terminal_task_run
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.gateway_parts import io, request_worker
+from agent_py_agent.agent.gateway_parts import io, request_worker, terminal_closeout_due
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths, gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
 from agent_py_agent.agent.gateway_parts.request_client import (
@@ -30,9 +31,47 @@ from agent_py_agent.agent.gateway_parts.request_client import (
 )
 from agent_py_agent.agent.gateway_parts.request_context import GatewayAskRunContext
 from agent_py_agent.agent.gateway_parts.request_execution import _run_gateway_ask
+from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space.storage_lanes import (
+    StorageLaneBudget,
+    StorageLaneRequest,
+    resolve_storage_lane,
+    validate_lane_receipt,
+)
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX directory fd and flock lifecycle")
+
+_FIXTURE_READY_SECONDS = 120
+_SKIP_REASONS = ("release_pending", "binding_deadline", "proof_missing", "busy")
+
+
+def _skip_counts():
+    counts = terminal_closeout_due.closeout_watermark()["counts"]
+    return {reason: counts.get(reason, 0) for reason in _SKIP_REASONS}
+
+
+def _assert_skip(before, expected):
+    after = _skip_counts()
+    assert {reason: after[reason] - count for reason, count in before.items()} == {
+        reason: int(reason == expected) for reason in _SKIP_REASONS
+    }
+
+
+@pytest.fixture
+def settled_retire(monkeypatch):
+    """Positive cases test retirement, not mailbox speed; never change the product wait policy."""
+    native = request_worker._try_retire_settled_turn_locks
+
+    def after_release(paths, rid, attempt, store, agent, archive, release):
+        if release is not None:
+            assert release.result(timeout=_FIXTURE_READY_SECONDS).action == "finished"
+        # Still read the real SQLite proof, after publication, with a fixture-owned budget.
+        with io.gateway_terminal_cleanup_scope(deadline=time.monotonic() + _FIXTURE_READY_SECONDS):
+            return native(paths, rid, attempt, store, agent, archive, release)
+
+    monkeypatch.setattr(request_worker, "_try_retire_settled_turn_locks", after_release)
 
 
 def _agent(root, channel, *, actor_workers=0):
@@ -105,6 +144,7 @@ def _files(root):
 
 
 @pytest.mark.parametrize("channel", ["tui", "feishu"])
+@pytest.mark.usefixtures("settled_retire")
 def test_two_continuing_turns_remove_exactly_their_two_locks(tmp_path, monkeypatch, channel):
     agent = _agent(tmp_path, channel)
     root = agent.home_paths.root
@@ -136,7 +176,9 @@ def test_two_continuing_turns_remove_exactly_their_two_locks(tmp_path, monkeypat
         task = row["runtime_authority"]["task_id"]
         locks = _locks(agent.conversation_store, rid, task)
         threads.add(row["conversation_claim"]["thread_id"])
+        counts_before = _skip_counts()
         _finish(agent, paths, path, row)
+        _assert_skip(counts_before, None)
         wanted = {p.relative_to(root) for p in locks}
         assert wanted <= before[rid]
         final = _files(root)
@@ -211,12 +253,14 @@ def test_unproved_or_in_use_is_left_for_l24(tmp_path, monkeypatch, condition):
         return ticket
 
     monkeypatch.setattr(request_worker, "_release_claimed_gateway_actor", alter)
+    before = _skip_counts()
     if condition == "busy":
         with _peer(_hold_task, agent.conversation_store.storage.root, task) as pipe:
             assert _recv(pipe) == "held"
             _finish(agent, paths, path, row)
             assert lock.exists()
             pipe.send("release")
+        _assert_skip(before, "busy")
         old = time.time() - 90000
         os.utime(lock, (old, old))
         dirs = agent.conversation_store.storage.lock_sidecar_dirs()
@@ -228,6 +272,7 @@ def test_unproved_or_in_use_is_left_for_l24(tmp_path, monkeypatch, condition):
     else:
         _finish(agent, paths, path, row)
         assert lock.exists() and not waits
+        _assert_skip(before, "release_pending" if condition == "unconfirmed_actor" else "proof_missing")
         if pending:
             assert turn_lock.exists()
         if condition == "symlink":
@@ -235,6 +280,7 @@ def test_unproved_or_in_use_is_left_for_l24(tmp_path, monkeypatch, condition):
 
 
 @pytest.mark.parametrize("clear", [True, False])
+@pytest.mark.usefixtures("settled_retire")
 def test_retained_attempt_only_retires_after_original_intent_clears(tmp_path, monkeypatch, clear):
     agent = _agent(tmp_path, "tui")
     paths, path, row = _prepare(agent, "tui", 1)
@@ -256,6 +302,7 @@ def test_retained_attempt_only_retires_after_original_intent_clears(tmp_path, mo
     assert all(lock.exists() is not clear for lock in locks)
 
 
+@pytest.mark.usefixtures("settled_retire")
 def test_actual_actor_is_finished_before_retirement(tmp_path):
     from agent_py_agent.agent.conversation.conversation_actor import Admit
 
@@ -265,7 +312,7 @@ def test_actual_actor_is_finished_before_retirement(tmp_path):
     key = request_worker.request_conversation_key(row) or row["id"]
     try:
         admit = Admit(request_worker.request_user_key(row), key, row["id"], row["execution_attempt_id"])
-        assert scheduler.post(admit).result(timeout=10).action == "admit"
+        assert scheduler.post(admit).result(timeout=_FIXTURE_READY_SECONDS).action == "admit"
         _finish(agent, paths, path, row)
         assert scheduler.sequencer.snapshot(key)["active"] is None
         assert not any(p.exists() for p in _locks(agent.conversation_store, row["id"], row["runtime_authority"]["task_id"]))
@@ -296,6 +343,7 @@ def test_uncommitted_archive_does_not_release_or_retire(tmp_path, monkeypatch):
     assert path.exists() and all(p.exists() for p in locks)
 
 
+@pytest.mark.usefixtures("settled_retire")
 def test_distinct_task_binding_not_request_name(tmp_path):
     agent = _agent(tmp_path, "tui")
     store, repo, paths = agent.conversation_store, agent.subagents.runtime_db, gateway_paths(agent)
@@ -320,12 +368,93 @@ def test_distinct_task_binding_not_request_name(tmp_path):
     guidance, bound = _locks(store, rid, task)
     decoy = _locks(store, rid, rid)[1]
     assert decoy.exists() and bound.exists()
+    counts_before = _skip_counts()
     _finish(agent, paths, path, json.loads(path.read_text()))
     assert decoy.exists() and not guidance.exists() and not bound.exists()
+    _assert_skip(counts_before, None)
 
 
-def _recv(pipe):
-    assert pipe.poll(25), "owned fixture peer timed out"
+def _sweep_owner_ledgers(home, now):
+    # Use the registered owner-maintenance lane with its normal root discovery and page receipts.
+    lane = resolve_storage_lane("conversation_ledgers")
+    request = StorageLaneRequest("conversation_ledgers", home, now, {}, StorageLaneBudget(128, 8 << 20, None),
+                                 False, False, None, None)
+    for _ in range(256):
+        receipt = validate_lane_receipt(lane(request))
+        if receipt["complete"]:
+            return
+        request = replace(request, cursor=receipt["cursor"])
+    pytest.fail("owner ledger lane did not finish its bounded pass")
+
+
+@pytest.mark.parametrize("reason", ["release_pending", "binding_deadline"])
+def test_deferred_retire_preserves_reply_until_owner_l24(tmp_path, monkeypatch, reason):
+    from agent_py_agent.agent.conversation.conversation_actor import Admit, Steer
+
+    agent = _agent(tmp_path, "tui", actor_workers=1)
+    paths, path, row = _prepare(agent, "tui", 3)
+    scheduler = request_worker.gateway_conversation_scheduler(paths, agent)
+    owner, key = request_worker.request_user_key(row), request_worker.request_conversation_key(row) or row["id"]
+    identity = owner, key, row["id"], row["execution_attempt_id"]
+    locks = _locks(agent.conversation_store, row["id"], row["runtime_authority"]["task_id"])
+    release_seen, binding_seen, held_drains = [], [], []
+    native_retire = request_worker._try_retire_settled_turn_locks
+    native_proof = RuntimeRepository.closed_gateway_task_binding
+
+    def spy_retire(paths, rid, attempt, store, agent, archive, release):
+        release_seen.append((release, release.done()))
+        with monkeypatch.context() as clock:
+            if reason == "binding_deadline":
+                # Only the canonical binding read sees an expired resource deadline.
+                clock.setattr(io, "gateway_cleanup_deadline", lambda: 0.0)
+            return native_retire(paths, rid, attempt, store, agent, archive, release)
+
+    def spy_proof(repo, **options):
+        try:
+            result = native_proof(repo, **options)
+        except ProjectionReadUnavailableError as error:
+            binding_seen.append((options["deadline"], error.reason))
+            raise
+        binding_seen.append((options["deadline"], result))
+        return result
+
+    monkeypatch.setattr(request_worker, "_try_retire_settled_turn_locks", spy_retire)
+    monkeypatch.setattr(RuntimeRepository, "closed_gateway_task_binding", spy_proof)
+    try:
+        assert scheduler.sequencer.decide(Admit(*identity)).action == "admit"
+        if reason == "release_pending":
+            # Queue a genuine control ahead of TurnFinished. Hold only the fixture executor's
+            # first drain; the real scheduler creates and later resolves the original Future.
+            with monkeypatch.context() as pause:
+                pause.setattr(scheduler._executor, "submit", lambda fn, *args: held_drains.append((fn, args)))
+                steer = scheduler.post(Steer(*identity))
+                assert len(held_drains) == 1 and not steer.done()
+        before = _skip_counts()
+        _finish(agent, paths, path, row)
+        assert len(release_seen) == 1 and release_seen[0][1] is (reason == "binding_deadline")
+        assert binding_seen == ([] if reason == "release_pending" else [(0.0, "projection_read_deadline")])
+        assert all(p.is_file() for p in locks)
+    finally:
+        for drain, args in held_drains:
+            drain(*args)
+        scheduler.close(wait=True)
+    assert release_seen[0][0].result(timeout=0).action == "finished"
+    assert scheduler.sequencer.snapshot(key)["active"] is None
+    published = (paths.terminal / path.name, paths.responses / path.name)
+    before_sweep = tuple(path.read_bytes() for path in published)
+    stamp = int(time.time()) - 24 * 3600
+    for lock in locks:
+        os.utime(lock, (stamp, stamp))
+    _sweep_owner_ledgers(agent.home_paths, stamp + 24 * 3600 - 1)
+    assert all(p.is_file() for p in locks)
+    _sweep_owner_ledgers(agent.home_paths, stamp + 24 * 3600)
+    assert not any(p.exists() for p in locks)
+    assert tuple(path.read_bytes() for path in published) == before_sweep
+    _assert_skip(before, reason)
+
+
+def _recv(pipe, *, timeout=25):
+    assert pipe.poll(timeout), f"owned fixture peer timed out after {timeout}s"
     return pipe.recv()
 
 
@@ -337,6 +466,7 @@ def _peer(target, *args):
     proc.start()
     theirs.close()
     try:
+        assert _recv(ours, timeout=_FIXTURE_READY_SECONDS) == "ready"
         yield ours
     finally:
         ours.close()
@@ -349,9 +479,10 @@ def _peer(target, *args):
 
 def _hold_task(root, task, pipe):
     store = ConversationStore(root, initialize=False)
+    pipe.send("ready")
     with store.tasks.transition_guard(task):
         pipe.send("held")
-        assert _recv(pipe) == "release"
+        assert pipe.recv() == "release"
 
 
 def _increment(counter):
@@ -359,8 +490,6 @@ def _increment(counter):
 
 
 def _waiter(root, task, counter, variant, pipe):
-    if _recv(pipe) == "exit":
-        return
     import fcntl
 
     store = ConversationStore(root, initialize=False)
@@ -398,10 +527,13 @@ def _waiter(root, task, counter, variant, pipe):
         def guard():
             return store.tasks.transition_guard(task)
 
+    pipe.send("ready")
+    if pipe.recv() == "exit":
+        return
     with guard():
         assert seen[:2] == [old[0], lock.stat().st_ino] and seen[0] != seen[1]
         pipe.send(("fresh", seen[:2]))
-        assert _recv(pipe) == "count"
+        assert pipe.recv() == "count"
         _increment(counter)
     for _ in range(199):
         with guard():
@@ -410,6 +542,7 @@ def _waiter(root, task, counter, variant, pipe):
 
 
 @pytest.mark.parametrize("variant", ["gateway", "common"])
+@pytest.mark.usefixtures("settled_retire")
 def test_old_fd_waiter_reopens_fresh_inode_and_excludes_other_writer(tmp_path, monkeypatch, variant):
     agent = _agent(tmp_path, "tui")
     paths, path, row = _prepare(agent, "tui", 2)
@@ -425,6 +558,7 @@ def test_old_fd_waiter_reopens_fresh_inode_and_excludes_other_writer(tmp_path, m
         def during_cleanup(handle):
             acquired = native(handle)
             if acquired and os.fstat(handle.fileno()).st_ino == old and not observations:
+                observations.append("started")
                 pipe.send("start")
                 observations.append(_recv(pipe))
             return acquired
@@ -433,7 +567,7 @@ def test_old_fd_waiter_reopens_fresh_inode_and_excludes_other_writer(tmp_path, m
         _finish(agent, paths, path, row)
         if not observations:
             pipe.send("exit")
-        assert observations == [("blocked", old)]
+        assert observations == ["started", ("blocked", old)]
         phase, inodes = _recv(pipe)
         assert phase == "fresh" and inodes == [old, lock.stat().st_ino]
         with pytest.raises(BlockingIOError), store.tasks.transition_guard(task, blocking=False):
