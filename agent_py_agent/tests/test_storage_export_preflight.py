@@ -74,7 +74,8 @@ def test_unavailable_ledger_is_not_an_empty_batch(tmp_path, monkeypatch, capsys)
     before = rerun._tree(ctx.home)
     rc, result = rerun._json(capsys)
     last = result[-1]
-    assert rc == 1 and last["gateway"] == "stopped" and last["pending"] is None
+    assert rc == 1 and last["gateway"] == "unchanged" and last["pending"] is None
+    assert last["reason"] == "discover_failed" and ctx.events == ["discover"]
     assert "未能确认" in last["message"] and rerun._tree(ctx.home) == before
 
 
