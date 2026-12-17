@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -376,3 +377,71 @@ def test_http_reuse_survives_intermediate_template_update(http_install):
     (prefix / "current").symlink_to(intermediate)
     installer.install(upgrade, prefix)
     assert _value(config.read_text(), _HTTP_KEY) == "64"
+
+
+@pytest.fixture
+def release_with_stamp(tmp_path, monkeypatch):
+    # 只给最小合成发行包添加清单内的身份文件，没有任何可执行服务。
+    monkeypatch.setattr(installer, "active_processes", lambda _: [])
+    bundle = _http_bundle(tmp_path, "v1", _OLD_PAIR)
+    relative = "runtime/my-agent-release.json"
+    source = bundle / relative
+    source.write_bytes(json.dumps({"commit": "a" * 40, "git_sha": "a" * 40}).encode())
+    os.utime(source, ns=(0, 0))
+    path = bundle / "release.json"
+    manifest = json.loads(path.read_bytes())
+    manifest["files"][relative] = {"sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    prefix = tmp_path.resolve() / "prefix"
+    return bundle, prefix, prefix / "releases/v1", relative
+
+
+def test_archive_release_stamp_gets_install_time(release_with_stamp):
+    from agent_py_agent.agent.user_space.storage_activation import _ReleaseLayout
+
+    bundle, prefix, target, relative = release_with_stamp
+    before = time.time_ns()
+    installer.install(bundle, prefix)
+    after = time.time_ns()
+    installed = target / relative
+    info = installed.stat()
+    assert before <= info.st_mtime_ns <= after
+    assert _ReleaseLayout(target, prefix, prefix / "releases").stamp() == (
+        info.st_dev, info.st_ino, info.st_mtime_ns,
+    )
+    assert (bundle / relative).stat().st_mtime_ns == 0
+    assert installed.read_bytes() == (bundle / relative).read_bytes()
+    assert installer.verify(target) == installer.verify(bundle)
+
+
+def test_reinstall_preserves_positive_release_stamp(release_with_stamp):
+    bundle, prefix, target, relative = release_with_stamp
+    positive_ns = 1_600_000_000_000_000_000
+    os.utime(bundle / relative, ns=(positive_ns, positive_ns))
+    installer.install(bundle, prefix)
+    stamp = target / relative
+    initial = stamp.stat()
+    assert initial.st_mtime_ns == positive_ns
+    installer.install(bundle, prefix)
+    after = stamp.stat()
+    assert os.path.samestat(initial, after)
+    assert after.st_mtime_ns == initial.st_mtime_ns
+
+
+def test_group_writable_install_dirs_still_get_the_stamp(release_with_stamp):
+    # umask 002 主机：前缀和 releases 为 0775，归档里的戳文件为 0664。仍须写入安装时间，不能拒绝更新。
+    bundle, prefix, target, relative = release_with_stamp
+    prefix.mkdir(parents=True)
+    os.chmod(prefix, 0o775)
+    os.chmod(bundle / relative, 0o664)
+    previous = os.umask(0o002)
+    try:
+        before = time.time_ns()
+        installer.install(bundle, prefix)
+        after = time.time_ns()
+    finally:
+        os.umask(previous)
+    assert (prefix / "releases").stat().st_mode & 0o020
+    info = (target / relative).stat()
+    assert info.st_mode & 0o020
+    assert before <= info.st_mtime_ns <= after

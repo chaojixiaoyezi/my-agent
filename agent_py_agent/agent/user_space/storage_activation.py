@@ -95,24 +95,19 @@ def _raised(root):
         return storage_headers(db)[1]
 
 
-def _core_ready(details):
+def _core_idle(details):
+    # 空主户可放行独立核心域，但不是短正文的升代见证。
     if not isinstance(details, dict):
         return False
-    checked = [details.get(d.name) for e in control.ENABLED if not e.prepare for d in e.domains]
-    confirmed = ("ready", "RETIRE_SOURCE_KEPT")
-    return any(c in confirmed for c in checked) and all(c == "idle" or c in confirmed for c in checked)
+    core = [details.get(d.name) for e in control.ENABLED if not e.prepare for d in e.domains]
+    return bool(core) and all(code == "idle" for code in core)
 
 
-def _deferred_main_ready(db):
-    # 仅在主户本次原本会跳过时复用核心域结论；到期或主动通知仍须走完整访问。
-    if not db.execute("""SELECT 1 FROM owner_rechecks c WHERE c.owner=? AND c.due>?
+def _deferred_main(db):
+    # 到期或主动通知仍须走完整访问。
+    return db.execute("""SELECT 1 FROM owner_rechecks c WHERE c.owner=? AND c.due>?
                          AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.owner=c.owner)""",
-                      (_MAIN, time.time())).fetchone():
-        return False
-    try:
-        return _core_ready(control.read(db, "domains:" + _MAIN, {}))
-    except ValueError:
-        return False
+                      (_MAIN, time.time())).fetchone() is not None
 
 
 def _canonical(owner):
@@ -162,7 +157,7 @@ def _entry(root, entry, stored, deadline, options):
     return codes
 
 
-def _activate(root, proofs, deadline, layout, details, plans):
+def _activate(root, proofs, deadline, layout, details, plans, main_raised=True):
     try:
         checked = []
         for entry in control.ENABLED:
@@ -197,6 +192,10 @@ def _activate(root, proofs, deadline, layout, details, plans):
                     return "generation_pending"
                 confirmed = {}
                 for entry, options in checked:
+                    # 先核本户。页首的主户代标只能提前延期，不能替代绑定与退源时的实时核验。
+                    if not main_raised and entry.domains == (state.LOCAL_STORE_SHORT_BODY,):
+                        confirmed[state.LOCAL_STORE_SHORT_BODY.name] = "LOCAL_STORE_MAIN_GENERATION_REQUIRED"
+                        continue
                     confirmed.update(_entry(root, entry, proofs, deadline, options))
                 owner.check()
                 details.update(confirmed)
@@ -319,7 +318,10 @@ class Activation:
             return
         if self._old_end is None:
             self._old_end = 0
-            if not progress.get("done") and not progress.get("main_checked"):
+            if not progress.get("main_checked"):
+                # 旧版可能把未过主户的整轮记成完成；启动时只重开一次，仍按原户的 due 避让。
+                if progress.get("done"):
+                    progress.update(after=None, done=False)
                 return
             previous = db.execute("""SELECT 1 FROM results r WHERE owner=? AND outcome='failed'
                                      AND NOT EXISTS(SELECT 1 FROM owner_rechecks c WHERE c.owner=r.owner)""",
@@ -327,7 +329,7 @@ class Activation:
             if previous:
                 progress.update(main_checked=False, after=None, done=False)
                 return
-            if not progress.get("main_checked") or not db.execute(
+            if not db.execute(
                     "SELECT 1 FROM totals WHERE kind='feishu' AND outcome='failed' AND n>0 LIMIT 1").fetchone():
                 return
             # 固定初始上界，正常重排和新写都不会把尾部推远；只走 rowid 范围，不在条件里过滤原因。
@@ -383,10 +385,15 @@ class Activation:
             self._old_drops(db, progress)
             _enqueue_due(db, progress, now)
             queued = db.execute("SELECT rowid,owner,proofs FROM queue ORDER BY rowid LIMIT 16").fetchall()
-            if progress.get("done") and (not queued or (not progress.get("main_checked")
-                    and not db.execute("SELECT 1 FROM queue WHERE owner=?", (_MAIN,)).fetchone())):
-                self._settle(db, progress, token)
-                return
+            if progress.get("done"):
+                if progress.get("main_checked"):
+                    waiting = not queued
+                else:
+                    waiting = (not db.execute("SELECT 1 FROM queue WHERE owner=?", (_MAIN,)).fetchone()
+                               and os.path.lexists(self.home / "owners" / _MAIN))
+                if waiting:
+                    self._settle(db, progress, token)
+                    return
             try:
                 layout = current_layout()
                 status = discover(layout).status
@@ -416,12 +423,33 @@ class Activation:
         owners = self.home / "owners"
         main = owners / _MAIN
         # 换过注册表时没有本轮游标，不能沿用上个布局的域结果。
-        first = not (progress.get("main_checked") or "main_checked" in progress and _deferred_main_ready(db))
-        if not first:
+        present = os.path.lexists(main)
+        main_raised = False
+        first = present and not (progress.get("main_checked") or "main_checked" in progress and _deferred_main(db))
+        if not present:
+            row = db.execute("SELECT rowid FROM queue WHERE owner=?", (_MAIN,)).fetchone()
+            if row:
+                # 不把账本写事务带进其他户的核验。due-delay 仍是本次排期时刻。
+                with db:
+                    db.execute("DELETE FROM queue WHERE rowid=? AND owner=?", (row[0], _MAIN))
+                    delay = _STORAGE_ACTIVATION_RETRY_SECONDS
+                    db.execute("UPDATE owner_rechecks SET due=?,delay=? WHERE owner=?",
+                               (time.time() + delay, delay, _MAIN))
+            queued = [item for item in queued if item[1] != _MAIN]
+            if progress.get("done"):
+                if not progress.get("main_checked"):
+                    # 主户在升代前离场，本轮还没发现其他户。即使有单户通知，也先恢复正常分页。
+                    progress.update(after=None, done=False, retry_next=False)
+                elif not queued:
+                    return
+        elif not first:
+            idle = False
             try:
-                first = not _raised(main)
+                idle = _core_idle(control.read(db, "domains:" + _MAIN, {}))
+                if not idle or os.path.lexists(runtime_db_path(main)):
+                    main_raised = _raised(main)
             except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-                if state._activation_interrupted(exc) and os.path.lexists(main) and _deferred_main_ready(db):
+                if not idle and state._activation_interrupted(exc) and _deferred_main(db):
                     self._main_header_delay = _retry_delay(self._main_header_delay)
                     if self._main_header_delay > _IMMEDIATE_RETRY_COUNT:
                         self._not_before = time.monotonic() + self._main_header_delay
@@ -430,21 +458,11 @@ class Activation:
                     if not progress.get("done"):
                         progress.update(main_checked=False, retry_next=bool(queued))
                     return
-                first = True
+            first = not (idle or main_raised)
         self._main_header_delay = 0
         retry = bool(queued) and (progress.get("done") or progress.get("retry_next"))
         if first:
-            queued = db.execute("SELECT rowid,owner,proofs FROM queue WHERE owner=?", (_MAIN,)).fetchall()
             retry = False
-            if not os.path.lexists(main):
-                progress.update(main_checked=False, done=True, reason="main_required")
-                if queued:
-                    db.execute("DELETE FROM queue WHERE rowid=?", (queued[0][0],))
-                    # due-delay 是排期时刻，不能把此前的短重试次数当成本次秒数。
-                    delay = _STORAGE_ACTIVATION_RETRY_SECONDS
-                    db.execute("UPDATE owner_rechecks SET due=?,delay=? WHERE owner=?",
-                               (time.time() + delay, delay, _MAIN))
-                return
         else:
             progress["main_checked"] = True
             if not retry:
@@ -466,8 +484,6 @@ class Activation:
             if time.monotonic() >= deadline:
                 # 发现页已越过本户；以原队列承接未执行项，保留原证明和已发布的状态。
                 return owner, None, proofs, row[0] if row else None, {}
-            if root != main and not _raised(main):
-                raise state.OwnerStateError("main_required")
             plan = self._plans.get(root)
             if row and plan is not None and plan.timed_recheck is not None:
                 # 通知可先入队，不能借此缩短逐库等待。只有到期入队才同时满足这两个条件。
@@ -478,7 +494,7 @@ class Activation:
                     plan.resume_timed_recheck()
             details = {}
             # 页截止只决定是否开始访问下一户，不能让已准入的户每次都拿到过期的片。
-            code = _activate(root, proofs, None, layout, details, self._plans)
+            code = _activate(root, proofs, None, layout, details, self._plans, root == main or main_raised)
             short = details.get(state.LOCAL_STORE_SHORT_BODY.name)
             if short not in control.RETRY and short not in control.RECHECK:
                 self._plans.pop(root, None)
@@ -520,12 +536,17 @@ class Activation:
             if code != "ready":
                 progress["reason"] = code
             progress["visited"] = progress.get("visited", 0) + 1
-        # 留源不是成功。K1 已完成导入并明确不退源时，只放行独立域；主户仍须当场复核升代。
-        main_ready = first and results and results[0] and results[0][1] == "ready"
-        if first and results and results[0] and not main_ready:
-            main_ready = _core_ready(results[0][4])
-        if first and (not main_ready or not _raised(main)):
-            # 不越过本地主用户；延期复查只由主户到期、主动通知或下轮发现唤醒。
+        if first:
+            item = results[0] if results else None
+            if item and item[1] is not None:
+                try:
+                    if _core_idle(item[4]) or _raised(main):
+                        return
+                except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                    if state._activation_interrupted(exc):
+                        progress.update(main_checked=False, done=False, reason="updating")
+                        return
+            # 主户有工作且尚未确认升代，保留原到期及通知路径。
             progress.update(main_checked=False, done=True)
             if not results or progress["reason"] == "ready":
                 progress["reason"] = "main_required"

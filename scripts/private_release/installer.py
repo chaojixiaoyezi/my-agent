@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 SCHEMA = "my-agent.private-release.v1"
@@ -934,6 +935,48 @@ def _install_from_main(bundle: Path, prefix: Path, manifest: dict, *, settle_bac
         _MAIN_INSTALL_OPTIONS.reset(token)
 
 
+def _stamp_staged_release(staging: Path, manifest: dict, started_ns: int) -> None:
+    """归档时间已归零；只为本次校验通过且还未发布的副本写入安装时间。"""
+    relative = "runtime/my-agent-release.json"
+    if relative not in manifest["files"]:
+        return  # 不给没有发行戳的旧包补造身份。
+    member = manifest["files"][relative]
+    failure = f"发行文件校验失败: {relative}"
+    if ("link" in member or started_ns <= 0 or staging.parent.name != "releases"
+            or staging.resolve(strict=True) != staging or staging.name != f".staging-{os.getpid()}"
+            or staging.name == manifest["version"]):
+        raise ValueError(failure)
+
+    # 沿安装器拥有的目录逐级打开，不把校验过的路径再交给 utime 解析。
+    # 不按组/其他写权限拒绝：umask 002 的主机上已装目录本就是 0775，拒绝会让每次更新都失败。
+    with ExitStack() as stack:
+        parent = None
+        for directory in (staging.parent.parent, "releases", staging.name, "runtime"):
+            parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, parent)
+            info = os.fstat(parent)
+            if info.st_uid != os.getuid():
+                raise ValueError(failure)
+
+        name = "my-agent-release.json"
+        entry = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+            raise ValueError(failure)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        stack.callback(os.close, fd)
+        info = os.fstat(fd)
+        if not os.path.samestat(info, entry) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            raise ValueError(failure)
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != member["sha256"]:
+                raise ValueError(failure)
+        if info.st_mtime_ns <= 0:
+            os.utime(fd, ns=(started_ns, started_ns))
+        stamped = (staging / relative).lstat()
+        if not os.path.samestat(stamped, info) or stamped.st_mtime_ns <= 0:
+            raise ValueError(failure)
+
+
 # LLM: 修改范围限于标记安装目录；校验、版本冲突及活动PID均在切换前拒绝，新增详情不改变旧错误前缀。
 #   verified_manifest仅供调用方已对同一bundle全量verify时跳过重复哈希；复制后的staging/已装目录仍全量校验且须与之相同。
 #   settle_background_on_update仅--update停服务成功后开启：锁内对非交互本安装进程有界等待与再清理，默认立即阻断。
@@ -989,9 +1032,12 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
         else:
             staging = releases / f".staging-{os.getpid()}"
             try:
+                # 在复制前取时，避免精度较低的进程出生时间落在新版本戳之前。
+                started_ns = time.time_ns()
                 shutil.copytree(bundle, staging, symlinks=True)
                 if verify(staging) != manifest:
                     raise ValueError("发行包在校验后已改变，请重新取得完整安装包")
+                _stamp_staged_release(staging, manifest, started_ns)
                 staging.rename(target)
             finally:
                 if staging.exists():

@@ -37,12 +37,21 @@ def test_main_backoff_caps_and_heals_without_restarting_service(ctx):
     wiring.finish(ctx)
     for hours in (1, 2, 4, 8, 16, 24, 24):
         assert _reason(ctx, core.CURSOR) == "source_invalid"
+        with control.snapshot(ctx.home) as db:
+            due, = db.execute("SELECT due FROM owner_rechecks WHERE owner=?", (wiring.LOCAL,)).fetchone()
+            repass = control.read(db, "progress")["repass_at"]
+        assert due == ctx.now + hours * 3600
         ctx.now += hours * 3600 - 1
+        # 其他户的每日重扫可以先到，不能因此让主户提前复查。
+        if ctx.now >= repass:
+            wiring.finish(ctx)
+            with control.snapshot(ctx.home) as db:
+                assert db.execute("SELECT due FROM owner_rechecks WHERE owner=?", (wiring.LOCAL,)).fetchone() == (due,)
         assert ctx.runner.idle
         ctx.now += 1
         assert not ctx.runner.idle
         wiring.finish(ctx)
-    assert wiring.markers(ctx.user)[0] == "2"
+    assert wiring.markers(ctx.user)[0] == "3"
     json_io.write_private_json_file_atomic(path, {"resume": 1})
     ctx.now += 86400
     wiring.finish(ctx)

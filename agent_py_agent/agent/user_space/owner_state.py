@@ -250,9 +250,13 @@ def _legacy_source(root, name, *, sqlite=False, parents=None, parents_only=False
         try:
             fd = open_directory_beneath(root, parts[:depth], require_dir_fd=True,
                                         expected_identities=parents[:depth + 1] if parents else None)
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
             if parents:
                 raise _ReadBusy() from None
+            # 只认本层新查的相对目录缺失；根、已验前缀或重名而无法定位的异常仍交快照判断。
+            if (depth and exc.errno == errno.ENOENT and exc.filename == parts[depth - 1]
+                    and exc.filename not in parts[:depth - 1]):
+                return False
             return
         try:
             _legacy_mode(os.fstat(fd))
@@ -291,7 +295,8 @@ def _stamp(info, data):
 def _source_leaf(root, name, budget, *, recheck=False):
     parts = tuple(name.split("/"))
     try:
-        _legacy_source(root, name)
+        if _legacy_source(root, name) is False:
+            return None
         snap = read_bytes_snapshot_beneath(root, parts, max_bytes=budget, require_dir_fd=True)
         if snap is not None:
             _legacy_source(root, name, parents=snap.parents)

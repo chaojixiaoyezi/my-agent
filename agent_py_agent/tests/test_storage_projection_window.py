@@ -11,6 +11,7 @@ from agent_py_agent.agent.common.json_io import write_private_json_file_atomic
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.local_storage import LocalStore, records, short_body_export
 from agent_py_agent.agent.local_storage.schema import _read_local_state
+from agent_py_agent.agent.memory_store import retention_scan_budget
 from agent_py_agent.agent.user_space import local_store_short_body as bodies
 from agent_py_agent.agent.user_space import storage_activation as activation
 from agent_py_agent.agent.user_space import storage_control as control
@@ -76,7 +77,7 @@ def test_ready_store_progresses_while_sibling_waits_and_does_not_complete_owner(
     assert not slow_path.exists()
 
 
-def test_projection_wait_does_not_hide_or_extend_a_sibling_hold(home):
+def test_projection_wait_does_not_hide_or_extend_a_sibling_hold(home, monkeypatch):
     root = home / "owners" / MAIN
     slow, _, _ = _store(root, "a")
     broken, original, _ = _store(root, "b")
@@ -88,6 +89,9 @@ def test_projection_wait_does_not_hide_or_extend_a_sibling_hold(home):
     assert initial.plan.held[broken.db_path] == (2, 3, True)
     list(_steps(slow))
     following = bodies.WorkspacePass(plan=initial.plan)
+    # 首次取引用发生在投影就绪后。只固定引用片时钟，不让主机耗时改变兄弟库的调度断言。
+    now = retention_scan_budget.time.monotonic()
+    monkeypatch.setattr(retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: now))
     assert following.check(root) == "ready"
     assert following.selected == slow.db_path and original.is_file()
     assert following.plan.held[broken.db_path] == (2, 3, True)

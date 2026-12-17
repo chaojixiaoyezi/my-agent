@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -35,6 +36,10 @@ def _write(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
 
 
+def _adapter_state(ctx, value):
+    _write(ctx.adapter, {**ctx.records["adapter"], "kind": "my-agent-adapter", **value})
+
+
 @pytest.fixture
 def app(tmp_path, monkeypatch):
     # 不让版本横幅的 Git 查询混进本例被记录的服务命令。
@@ -51,8 +56,15 @@ def app(tmp_path, monkeypatch):
     ctx.package = ctx.prefix / "inert.run"
     ctx.package.write_bytes(b"inert")
     ctx.adapter = ctx.service / "adapter_state.json"
-    _write(ctx.adapter, {"channels": [{"name": "feishu"}], "requested_channel": "feishu"})
-    ctx.live = {"gateway", "adapter", "supervisor"}
+    own, = ctx.result.targets
+    ctx.records = {}
+    for index, name in enumerate(("gateway", "adapter", "supervisor"), 1):
+        kind = "my-agent-supervisor" if name == "supervisor" else "my-agent-gateway"
+        ctx.records[name] = {"pid": own.pid + index, "host_id": "synthetic",
+                             "start_time": own.start_ns + index, "kind": kind}
+        _write(ctx.service / f"{name}.pid", ctx.records[name])
+    _adapter_state(ctx, {"channels": [{"name": "feishu"}], "requested_channel": "feishu"})
+    ctx.live = set(ctx.records)
     ctx.launcher = [str(ctx.prefix / "bin/my-agent")]
     ctx.calls = []
     ctx.failure = None
@@ -61,12 +73,35 @@ def app(tmp_path, monkeypatch):
     ctx.unit = "inactive"
     ctx.query = supervisor._user_systemctl_output
 
+    # 进程、时钟和盘点共用一份合成状态；部分停服时，幸存服务不得从后续盘点消失。
+    by_pid = {record["pid"]: name for name, record in ctx.records.items()}
+
+    class Clock:
+        def start_ns(self, pid):
+            return own.start_ns if pid == own.pid else ctx.records[by_pid[pid]]["start_time"]
+
+    def check(record):
+        name = by_pid[record["pid"]]
+        assert record == ctx.records[name]
+        if name == ctx.unknown:
+            return daemon_control.RunningPidReport(None, {"reason": "synthetic"})
+        if name not in ctx.live:
+            return daemon_control.RunningPidReport(None)
+        return daemon_control.RunningPidReport(record["pid"], process_identity=record)
+
     def observe(path, *, cleanup_stale):
         assert not cleanup_stale and path.parent == ctx.service
         assert path.name in {"gateway.pid", "adapter.pid", "supervisor.pid"}
-        if path.stem == ctx.unknown:
-            return daemon_control.RunningPidReport(None, {"reason": "synthetic"})
-        return daemon_control.RunningPidReport(777 if path.stem in ctx.live else None)
+        return check(ctx.records[path.stem])
+
+    discover = wiring.fence.discover_runtime_processes
+
+    def inventory(layout, *, inventory_factory):
+        assert inventory_factory is Clock
+        result = discover(layout, inventory_factory=inventory_factory)
+        running = tuple(replace(own, pid=rec["pid"], start_ns=rec["start_time"])
+                        for name, rec in ctx.records.items() if name in ctx.live)
+        return replace(result, targets=result.targets + running)
 
     def run(command, **kwargs):
         if command[:len(ctx.launcher)] != ctx.launcher:
@@ -97,6 +132,9 @@ def app(tmp_path, monkeypatch):
             ctx.unit = "inactive" if action[0] == "stop" else "active"
         return True, []
 
+    monkeypatch.setattr(wiring.fence, "HostInventory", Clock)
+    monkeypatch.setattr(wiring.fence, "discover_runtime_processes", inventory)
+    monkeypatch.setattr(daemon_control, "check_running_pid_record", check)
     monkeypatch.setattr(daemon_control, "get_running_pid_report", observe)
     monkeypatch.setattr(process_spawn, "spawn_run", run)
     monkeypatch.setattr(supervisor, "_user_systemctl_output", query)
@@ -120,7 +158,17 @@ def _interrupt(patch, point, before=None):
             before()
         raise InterruptedError("synthetic private detail")
 
-    patch.setattr(module, method, interrupt)
+    if point == "discover":
+        # 原故障点在停服后第一次盘点，不能打在新增的只读预检上。
+        stop = cli._Services.stop
+
+        def after_stop(*args, **kwargs):
+            stop(*args, **kwargs)
+            patch.setattr(module, method, interrupt)
+
+        patch.setattr(cli._Services, "stop", after_stop)
+    else:
+        patch.setattr(module, method, interrupt)
 
 
 def _error(capsys, *prefix, reason=None):
@@ -173,18 +221,26 @@ def test_no_unrequested_starts(app, monkeypatch, capsys, running):
 @pytest.mark.parametrize("channel", [None, "all"])
 def test_adapter_alone_uses_the_observed_channel(app, monkeypatch, capsys, channel):
     app.live = {"adapter"}
-    _write(app.adapter, {"channels": [{"name": "feishu"}], "requested_channel": channel})
+    _adapter_state(app, {"channels": [{"name": "feishu"}], "requested_channel": channel})
     _interrupt(monkeypatch, "freeze")
     assert _error(capsys)["gateway"] == "stopped"
     assert app.calls == [_PAUSE[1], _STOP, (*_RESUME[1][:-1], channel or "feishu")]
 
 
-def test_source_checkout_controls_only_its_bound_gateway(app, monkeypatch, capsys):
+@pytest.mark.parametrize("other_services", [False, True])
+def test_source_checkout_controls_only_its_bound_gateway(app, monkeypatch, capsys, other_services):
     monkeypatch.setattr(install, "_private_release_marker", lambda: None)
     args = ["--config", str(app.config)]
     app.launcher = [sys.executable, "-m", "agent_py_agent", *args]
+    if not other_services:
+        app.live = {"gateway"}
     _interrupt(monkeypatch, "discover")
-    assert _error(capsys, *args)["gateway"] == "running"
+    row = _error(capsys, *args)
+    if other_services:
+        assert row["reason"] == "discover_failed" and row["gateway"] == "unchanged"
+        assert row["pending"] is False and not app.calls
+        return
+    assert row["gateway"] == "running"
     assert app.calls == [_STOP, _START]
 
 
@@ -244,6 +300,10 @@ def test_uncertainty_or_prior_pending_never_grants_restart(app, monkeypatch, cap
     monkeypatch.setattr(control, "pending", pending)
     _interrupt(monkeypatch, "discover", change)
     row = _error(capsys)
+    if reason == "prior_unknown":
+        assert row["code"] == "OWNER_STATE_EXPORT_FENCE_UNCERTAIN" and row["gateway"] == "unchanged"
+        assert row["pending"] is None and not app.calls and not after_stop
+        return
     assert row["code"] == "InterruptedError" and row["gateway"] == "stopped"
     if reason in ("unknown", "scope", "marker"):
         assert row["pending"] is None
@@ -268,10 +328,10 @@ def test_unconfirmed_intent_refuses_before_stop(app, capsys, which, code, check)
     elif which == "config":
         app.config.write_text(f'my_agent_home: "{app.home}"\ngateway_workspace: "{app.package}"\n')
     elif which == "starting":
-        _write(app.adapter, {"state": "starting"})
+        _adapter_state(app, {"state": "starting"})
     else:
         names = ["unknown"] if which == "adapter" else ["feishu", "other"]
-        _write(app.adapter, {"channels": [{"name": name} for name in names]})
+        _adapter_state(app, {"channels": [{"name": name} for name in names]})
     row = _error(capsys, reason="service_record_unusable")
     assert row["step"] == "fast_stop" and not app.calls
     assert row["code"] == code and row["pending"] is False and row["gateway"] == "unchanged"
@@ -288,11 +348,14 @@ def test_timed_out_start_is_not_confirmation(app, monkeypatch, capsys):
     assert app.calls == [_STOP, _START]
 
 
-def test_partial_stop_restores_only_the_missing_component(app, capsys):
+def test_partial_stop_reports_only_the_missing_component_without_restarting(app, capsys):
+    services = cli._record_services(app.prefix, cli.package_scope(app.prefix))
+    assert [action for _, _, action in services.restore_plan()] == _RESUME
     app.failure = _PAUSE[1]
     row = _error(capsys)
     assert row["step"] == "fast_stop" and row["gateway"] == "running"
-    assert app.calls == [_PAUSE[0], _PAUSE[1], _RESUME[2]]
+    assert app.calls == _PAUSE[:2] and app.live == {"gateway", "adapter"}
+    assert row["pending"] is False and "未恢复或启动未确认：监护。" in row["message"]
 
 
 def test_success_does_not_race_the_installer(app):
@@ -314,7 +377,7 @@ def test_unsafe_observation_stays_refused(app, monkeypatch, capsys, phase, probl
 
     def observe(layout, *, inventory_factory):
         result = original(layout, inventory_factory=inventory_factory)
-        if not refuse_now:
+        if not app.calls or not refuse_now:
             return result
         calls.append(1)
         if len(calls) != 1:
@@ -408,7 +471,7 @@ def test_registered_unit_uses_installer_query(app, capsys, monkeypatch, result, 
 
 @pytest.mark.parametrize("channel", ["feishu", "all"])
 def test_starting_adapter_can_resume(app, monkeypatch, capsys, channel):
-    _write(app.adapter, {"state": "starting", "requested_channel": channel})
+    _adapter_state(app, {"state": "starting", "requested_channel": channel})
     _interrupt(monkeypatch, "wal")
     assert _error(capsys)["gateway"] == "running"
     assert app.calls == [*_PAUSE, _START, (*_RESUME[1][:-1], channel), _RESUME[2]]
@@ -463,7 +526,7 @@ def _maintenance(app, delta):
 
 
 def test_unusable_service_still_reports_prior_freeze(app, capsys):
-    _write(app.adapter, {"channels": [{"name": "unknown"}]})
+    _adapter_state(app, {"channels": [{"name": "unknown"}]})
     with control.ledger(app.home) as db, db:
         control.write(db, "pending", {"roots": [str(app.home)], "owners": []})
     row = _error(capsys, reason="service_record_unusable")
@@ -534,11 +597,11 @@ def test_observed_stopped_gateway_survives_restart_refusal(app, monkeypatch, cap
         result = run(command, **kwargs)
         if app.calls == [_PAUSE[0]]:
             app.live.discard("gateway")
+            app.result = wiring.fence.FenceResult("visibility_unknown")
         return result
 
     monkeypatch.setattr(process_spawn, "spawn_run", stop)
     app.failure = _PAUSE[1]
-    app.result = wiring.fence.FenceResult("visibility_unknown")
     row = _error(capsys)
     assert row["gateway"] == "stopped" and app.calls == _PAUSE[:2]
     assert "网关已停服" in row["message"]

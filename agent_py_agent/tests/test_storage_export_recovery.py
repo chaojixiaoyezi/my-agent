@@ -320,7 +320,7 @@ def test_refusal_reports_state_without_restarting(tmp_path, monkeypatch, capsys,
     if failure == "stop":
         ctx.stop = 1
     elif failure == "discover":
-        ctx.result = wiring.fence.FenceResult("inventory_gap")
+        ctx.stopped_result = wiring.fence.FenceResult("inventory_gap")
     else:
         module, method = {
             "before": (batch, "freeze"), "after": (export, "_prepare"),

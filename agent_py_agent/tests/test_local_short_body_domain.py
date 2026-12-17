@@ -18,7 +18,7 @@ from agent_py_agent.agent.common.runtime_process_discovery import FenceResult, R
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
 from agent_py_agent.agent.local_storage import LocalRecordInput, LocalStore, short_body_export
-from agent_py_agent.agent.memory_store import retention_scan
+from agent_py_agent.agent.memory_store import retention_scan, retention_scan_budget
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.storage_generation import raise_storage_generation
 from agent_py_agent.agent.user_space import local_store_short_body as domain
@@ -260,7 +260,9 @@ def test_export_retires_erase_ticket_before_body_access(tmp_path, monkeypatch):
     monkeypatch.setattr(env.store, "_wipe_record_bodies", no_wipe)
     with pytest.raises(state.OwnerStateError, match="LOCAL_STORE_WORKSPACE_CHANGED"):
         env.store.delete_record(row.id)
-    assert not path.with_suffix(".txt.lock").exists()
+    # 362：回导补回私有空旁锁；被拒的旧句柄删除不动它。
+    lock = path.with_suffix(".txt.lock").stat()
+    assert lock.st_size == 0 and lock.st_mode & 0o777 == 0o600
     assert LocalStore(env.store.db_path).get_record(row.id).content == row.content
 
 
@@ -268,11 +270,18 @@ def test_cooperative_yield_keeps_committed_prefix_and_resumes_next_row(tmp_path,
     env = _fixture(tmp_path, monkeypatch)
     items = [_write(env.store, f"item{i}") for i in range(2)]
     assert _activate(env)["state"] == "active"
+    # 旁锁仍按真实单调钟取锁，给它留足余量。片内只在第二行的断点提交后拨钟。
+    clock = time.monotonic() + 60
+    timer = SimpleNamespace(monotonic=lambda: clock)
+    monkeypatch.setattr(retention_scan_budget, "time", timer)
+    monkeypatch.setattr(domain, "monotonic", timer.monotonic)
     publish = domain._publish_pending
 
     def pause_after_checkpoint(page, pending):
+        nonlocal clock
         publish(page, pending)
-        if page.counts["retired"]:
+        if page.counts["retired"] == 1:
+            clock = page.budget.deadline
             raise BlockingIOError("synthetic cooperative yield")
 
     with monkeypatch.context() as step:
@@ -480,16 +489,18 @@ def test_two_workspaces_export_resumes_before_generations(tmp_path, monkeypatch,
     assert _export(spec) == 1
     for owner_store, row in ((store, old), (store, new), (second, extra)):
         path = _path(owner_store, row)
-        assert path.read_bytes() == row.content.encode() and not path.with_suffix(".txt.lock").exists()
+        lock = path.with_suffix(".txt.lock").stat()
+        assert path.read_bytes() == row.content.encode() and lock.st_size == 0 and lock.st_mode & 0o777 == 0o600
         assert not list(path.parent.glob(".export-local-*"))
         assert LocalStore(owner_store.db_path).get_record(row.id).content == row.content
     _missing(_path(store, erased))
     assert raise_storage_generation(env.root / "runtime.db")
     store = env.store = LocalStore(store.db_path)
     assert _activate(env)["state"] == "active"
-    # 回导不造旁锁，普通更新才重建；重新升代从头经过完整的存量范围。
+    # 362：回导补回私有空旁锁；重新升代从头经过完整的存量范围，回导的正文再次退役。
     counts = _complete(env)
-    assert counts.get("no_empty_lock") == 2
+    assert counts.get("no_empty_lock") is None
+    assert counts.get("retired") == 2
 
 
 @pytest.mark.parametrize("feishu", [False, True])
@@ -536,7 +547,9 @@ def test_verified_projection_body_retires_and_follows_existing_writer(tmp_path, 
     assert _activate(env) == {"state": "dormant", "reason": "LOCAL_STORE_OWNER_GENERATION_REQUIRED"}
     assert raise_storage_generation(env.root / "runtime.db")
     assert _activate(env)["state"] == "active"
-    assert _complete(env) == dict(no_empty_lock=1, long_or_hash_mismatch=1)
+    # 362：回导补回旁锁，重新升代再次退役回导的短正文；长文仍跳过。
+    assert _complete(env) == dict(bodies=1, locks=1, retired=1, long_or_hash_mismatch=1)
+    _missing(_path(again, keep))
     assert not _path(again, keep).with_suffix(".txt.lock").exists()
 
 
@@ -592,6 +605,8 @@ def test_projection_keeps_shared_recent_and_unverified_rows(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("reproject", [False, True])
 def test_large_projection_needs_a_current_path_index(tmp_path, monkeypatch, reproject):
+    # 只检验路径投影是否有效，不让计时抢先截断。
+    monkeypatch.setattr(retention_scan_budget, "RETENTION_SCAN_SLICE_MS", 60_000)
     env = _fixture(tmp_path, monkeypatch)
     store = env.store
     with store.connection_batch():

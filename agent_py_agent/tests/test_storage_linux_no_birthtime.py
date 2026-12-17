@@ -16,7 +16,7 @@ from agent_py_agent.agent.common.runtime_launch_paths import RuntimeLayout
 from agent_py_agent.agent.common.runtime_process_discovery import FenceResult
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.local_storage import LocalStore, records
-from agent_py_agent.agent.memory_store import retention_scan
+from agent_py_agent.agent.memory_store import retention_scan, retention_scan_budget
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.storage_generation import raise_storage_generation
 from agent_py_agent.agent.user_space import core_state, owner_state
@@ -104,6 +104,8 @@ def _project(store, cutoff, refs=(), remove=0):
 
 @pytest.mark.parametrize("feishu", [False, True])
 def test_reference_pages_keep_the_published_batch(tmp_path, monkeypatch, feishu):
+    # 验证引用批次复用，分页由条目数触发，不让计时抢先截断。
+    monkeypatch.setattr(retention_scan_budget, "RETENTION_SCAN_SLICE_MS", 60_000)
     # 真实核验仍执行，只在重验开始时先收一片条目预算，确保重新发布至少需要两片。
     verify = retention_scan._PinProjection._verify
 

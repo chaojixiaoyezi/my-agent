@@ -32,6 +32,7 @@ from ..common.heartbeat import process_start_time, start_time_matches
 from ..common.id_generator import new_id
 from ..common.opaque_id import OpaqueIdError as OpaqueIdError
 from ..common.opaque_id import validate_opaque_id
+from ..common.process_identity import linux_process_exited
 from ..concurrency.interrupt import is_interrupted, register_interruptible, remember_stopped_name
 from .identity import runtime_db_identity
 from .operation_index_contract import (
@@ -124,12 +125,12 @@ def attempt_status_is_terminal(status: object) -> bool:
     return str(status or "") in _ATTEMPT_TERMINAL_STATUSES
 
 
-# LLM: 持主判死的唯一口径：pid 不存在 → 死；启动指纹"确证不同" → 死（PID 复用）；其余
+# LLM: 持主判死的唯一口径：pid 不存在或确证退出 → 死；启动指纹"确证不同" → 死（PID 复用）；其余
 #   （读不到指纹、记录为空、跨表示不可比）一律保守判活。指纹读取统一走 common.heartbeat
 #   （与写端 _start_token 同源），比较走 start_time_matches（兼容旧数字记录）。
 # 函数用途: 判断执行权锁记录的持主是否仍活着，供锁接管与孤儿回收使用。
 def holder_is_alive(pid: int, start_token: str = "") -> bool:
-    """R1-03 持主判死：pid 不存在 → 死；start_token 失配（PID 复用）→ 死。
+    """R1-03 持主判死：pid 不存在或确证退出 → 死；start_token 失配（PID 复用）→ 死。
 
     读不到指纹或记录为空 → 保守视为存活（fail-closed：
     无法证明死亡就不接管）。指纹统一取 common.heartbeat 的字符串
@@ -150,6 +151,8 @@ def holder_is_alive(pid: int, start_token: str = "") -> bool:
         except PermissionError:
             return True
         except OSError:
+            return False
+        if linux_process_exited(pid):
             return False
     if not start_token:
         return True

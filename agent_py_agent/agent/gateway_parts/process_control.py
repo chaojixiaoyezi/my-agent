@@ -11,6 +11,12 @@ import os
 import signal
 import time
 
+from ..common.process_identity import linux_process_exited
+
+
+def _linux_zombie(pid: int) -> bool:
+    return linux_process_exited(pid)
+
 
 def is_pid_alive(pid: int) -> bool:
 
@@ -26,7 +32,7 @@ def is_pid_alive(pid: int) -> bool:
         return True
     except OSError:
         return False
-    return True
+    return not _linux_zombie(pid)
 
 
 def terminate_pid(pid: int) -> None:

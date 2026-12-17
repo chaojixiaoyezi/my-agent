@@ -94,6 +94,8 @@ def setup_toy(prefix, patch):
     def stop(command, **options):
         assert command == [str(prefix / "bin/my-agent"), "gateway", "stop", "--timeout", "10"]
         events.append("fast_stop")
+        if hasattr(context, "stopped_result"):
+            context.result = context.stopped_result
         return SimpleNamespace(returncode=context.stop)
 
     patch.setattr(fence, "discover_runtime_processes", observe)
@@ -215,15 +217,15 @@ def test_per_owner_disposition(toy, monkeypatch, code):
         assert not row and toy.runner.idle and report["counts"]["feishu"]["failed"] == 1
 
 
-def test_local_failure_does_not_advance_provider(toy, monkeypatch):
+def test_raised_local_failure_does_not_hide_provider_result(toy, monkeypatch):
     from agent_py_agent.agent.user_space import storage_control as control
 
     entry = control.Entry((TOY,), lambda *a, **kw: {"toy": (state.Result("source_invalid"), None)},
                           lambda *a: None, lambda root: True)
     monkeypatch.setattr(control, "ENABLED", (entry,))
     finish(toy)
-    assert markers(toy.home / "owners" / USER) == toy.before[USER]
-    assert control.status(toy.home)["counts"]["local"]["failed"] == 1
+    assert markers(toy.home / "owners" / USER)[0] == "3"
+    assert all(row["failed"] == 1 for row in control.status(toy.home)["counts"].values())
 
 
 @pytest.mark.parametrize("via_package", [False, True])
@@ -264,7 +266,7 @@ def test_rollback_steps_and_installer(toy, via_package, fail, monkeypatch, capsy
     if fail == "fast_stop":
         toy.stop = 1
     if fail == "discover":
-        toy.result = fence.FenceResult("ready", targets=toy.result.targets * 2)
+        toy.stopped_result = fence.FenceResult("ready", targets=toy.result.targets * 2)
 
     def run():
         if via_package:
@@ -281,7 +283,8 @@ def test_rollback_steps_and_installer(toy, via_package, fail, monkeypatch, capsy
     lines = output.splitlines()
     expected = STEPS[:STEPS.index(fail) + 1] if fail else STEPS
     assert [line.split()[0] for line in lines] == expected
-    assert list(dict.fromkeys(events)) == expected + (["exec"] if via_package and not fail else [])
+    assert events[:2] == ["discover", "fast_stop"]
+    assert list(dict.fromkeys(events[1:])) == expected + (["exec"] if via_package and not fail else [])
     if fail:
         assert fail + "_failed" in lines[-1] and "exec" not in events
         if fail in ("export", "restore", "handoff"):
@@ -327,6 +330,7 @@ def test_no_implicit_stop_or_unsafe_handoff(toy, capsys):
         me.pid, me.start_ns, me.runtime_path, me.kind, "argv_path"),))
     assert update.cmd_update(SimpleNamespace(package=package)) == 1
     assert "discover_failed" in capsys.readouterr().out
+    assert toy.events == ["discover"]
     assert all(markers(toy.home / "owners" / owner)[0] == "3" for owner in toy.before)
 
 
@@ -581,14 +585,14 @@ def test_gateway_single_slice_and_existing_permissions(toy):
     assert (folder / "storage-control.sqlite3").stat().st_mode & 0o777 == 0o600
 
 
-def test_missing_main_does_not_consume_feishu(tmp_path, monkeypatch):
+def test_missing_main_allows_feishu_and_its_own_later_notification(tmp_path, monkeypatch):
     from agent_py_agent.agent.user_space import storage_control as control
 
     ctx = setup_toy(tmp_path.resolve(), monkeypatch)
-    old = seed(ctx.home, USER, "1")
+    seed(ctx.home, USER, "1")
     finish(ctx)
-    assert ctx.events == ["discover"] and control.status(ctx.home)["reason"] == "main_required"
-    assert markers(ctx.home / "owners" / USER) == old
+    assert ctx.events == ["discover", USER] and control.status(ctx.home)["reason"] == "ready"
+    assert markers(ctx.home / "owners" / USER)[0] == "3"
     seed(ctx.home, LOCAL, None)
     ctx.runner.notify(LOCAL)
     finish(ctx)
@@ -713,7 +717,7 @@ def test_package_operator_scope_includes_explicit_home(toy, monkeypatch):
     with pytest.raises(Installed):
         update.cmd_update(SimpleNamespace(package=package))
     freeze.assert_called_once_with((toy.home, custom))
-    assert toy.events[0] == "fast_stop" and toy.events[-1] == "exec"
+    assert toy.events[:3] == ["discover", "fast_stop", "discover"] and toy.events[-1] == "exec"
     assert all(markers(toy.home / "owners" / name) == old for name, old in toy.before.items())
 
 
@@ -775,7 +779,7 @@ def test_standalone_export_requires_bound_config_and_uses_its_home(toy, monkeypa
         path.write_text(f'my_agent_home: "{toy.home}"\n')
     assert package_scope(None, path).roots == (toy.home,)
     assert main(command) == 0
-    assert toy.events[0] == "fast_stop"
+    assert toy.events[:3] == ["discover", "fast_stop", "discover"]
     assert all(markers(toy.home / "owners" / name) == old for name, old in toy.before.items())
 
 
