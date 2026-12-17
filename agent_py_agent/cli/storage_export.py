@@ -143,7 +143,7 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
           else f"{step} {reason}：{text}", flush=True)
 
 
-def _service(args, prefix, *action, timeout=30):
+def _service(args, prefix, action: tuple[str, ...], timeout=30):
     import subprocess
     import sys
 
@@ -160,7 +160,7 @@ def _service(args, prefix, *action, timeout=30):
 
 
 def _stop(args, prefix):
-    return _service(args, prefix, "gateway", "stop", "--timeout", "10")
+    return _service(args, prefix, ("gateway", "stop", "--timeout", "10"))
 
 
 def _service_paths(scope):
@@ -362,12 +362,12 @@ class _Services:
                 raise RuntimeError
             confirm()
         if self.supervisor:
-            if (not _service(args, prefix, "gateway", "supervisor-stop")
+            if (not _service(args, prefix, ("gateway", "supervisor-stop"))
                     and not _member_exited(self.paths.supervisor_pid, "my-agent-supervisor", self.supervisor)):
                 raise RuntimeError
             confirm()
         if self.channel:
-            if (not _service(args, prefix, "adapter", "stop")
+            if (not _service(args, prefix, ("adapter", "stop"))
                     and not _member_exited(self.paths.adapter_pid, "my-agent-gateway", self.adapter)):
                 raise RuntimeError
             confirm()
@@ -409,7 +409,7 @@ class _Services:
                 failed.extend(item[0] for item in operations[index:])
                 break
             try:
-                ok = _unit_action(self.unit, "start") if pid is None else _service(args, prefix, *action, timeout=90)
+                ok = _unit_action(self.unit, "start") if pid is None else _service(args, prefix, action, timeout=90)
                 if pid == self.paths.pid:
                     gateway = "running" if _live(pid) else "stopped"
                     ok = ok and gateway == "running"

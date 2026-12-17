@@ -540,7 +540,7 @@ class Activation:
                 details.setdefault(domain.name, code)
             return owner, code, proofs, row[0] if row else None, details
 
-        def page(*args, **kwargs):
+        def page(owners_dir, *, after_cursor=None, limit=None):
             items = tuple(OwnerHomeDiscoveryTarget(None, owners / _canonical(k)) for _, k, _ in queued)
             return OwnerHomeDiscoveryPage(items, None, len(items))
 
