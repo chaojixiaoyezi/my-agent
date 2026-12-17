@@ -343,6 +343,7 @@ def export_workspace(root, workspace, token, *, epoch, verify_only, lowered=Fals
     store = _LocalStoreRecordHelpers()
     store.root = db.parent
     store.files_dir = db.parent / "files"
+    # Keep the strict private-folder gate, even for preview-only or already-completed pages.
     with _projection_directory(db, read_only=True) as (_, verify):
         before = _regular_file_stat(db, require_owner=True)
         _require(before, "DATABASE")
@@ -371,6 +372,7 @@ def workspace_capacity(root, workspace, epoch, disk_for):
     store.root, store.files_dir = db.parent, db.parent / "files"
     missing_dirs = set()
     disk_for(db.parent)  # 短件可能写在另一挂载点；清单与回执仍写本库。
+    # Capacity uses the same strict directory policy; a refusal is never evidence of an empty body store.
     with readonly_sqlite_connection(db, blocking=False, stable_wal_snapshot=True, readonly_shm=True) as conn:
         conn.execute("BEGIN")
         conn.row_factory = sqlite3.Row

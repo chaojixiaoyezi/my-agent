@@ -54,7 +54,13 @@ from ..common.nofollow_fs import (
 )
 from ..common.sharded_dir_routing import confirm_and_mark_legacy_flat_empty, ensure_routing_manifest
 from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_ENTRIES
-from .body_chunks import has_body_evidence, read_stored_body
+from .body_chunks import (
+    SelectedBodyRow,
+    body_folder_private,
+    empty_body_tables_in,
+    has_body_evidence,
+    read_stored_body,
+)
 from .diagnostics import local_store_stage
 from .events import EVENTS_DB_IDENTITY_KEY
 from .models import PREVIEW_CHARS, LocalSearchResult
@@ -177,26 +183,30 @@ class _LocalStoreRecordHelpers:
             return self._short_body_ticket_in(conn)
 
     def _record_reader(self, conn):
-        # 一次查询的所有行共享同一个起始票；离开选行事务后才读文件并重核。
+        # Keep the row, the no-body proof and file hydration inside one read transaction.
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
         ticket = self._short_body_ticket_in(conn)
-        if ticket is None and not getattr(self, "_foreground_short_body_reads", False):
-            return self._row_to_result
-        return partial(self._row_to_result, ticket=ticket)
+        read = (self._row_to_result if ticket is None and not getattr(self, "_foreground_short_body_reads", False)
+                else partial(self._row_to_result, ticket=ticket))
+        return lambda row, **kwargs: read(SelectedBodyRow(row, conn), **kwargs)
 
     # LLM: 只取比较需要的列；hash仅作快速否定，正文仍按原UTF8替换解码逐块精确比较，缺文件仍用原preview。
     # 函数用途: 判断派生索引的正文和元数据是否已一致，不水合整条记录或保留第二份正文。
     def record_matches(self, record: LocalRecordInput) -> bool:
         with self._connection() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
             ticket = self._short_body_ticket_in(conn)
             columns = ("*" if ticket else
                        "id, content_hash, metadata_json, content_path, content_preview, created_at, updated_at")
             row = conn.execute(f"SELECT {columns} FROM records WHERE id = ?", (record.record_id,)).fetchone()
-        if row is None:
-            return False
-        if row['content_hash'] != hashlib.sha256(record.content.encode('utf-8')).hexdigest():
-            return False
-        return (json.loads(row['metadata_json'] or '{}') == (record.metadata or {})
-                and self._content_matches(row, record.content) and self._current_body_row(row, ticket))
+            if row is None:
+                return False
+            if row['content_hash'] != hashlib.sha256(record.content.encode('utf-8')).hexdigest():
+                return False
+            return (json.loads(row['metadata_json'] or '{}') == (record.metadata or {})
+                    and self._content_matches(SelectedBodyRow(row, conn), record.content) and self._current_body_row(row, ticket))
 
     def _current_body_row(self, row, ticket):
         # 工作区换代、回导或原行改变时，不把旧行当作当前可见的结果。
@@ -208,19 +218,16 @@ class _LocalStoreRecordHelpers:
             fresh = conn.execute("SELECT * FROM records WHERE id=?", (row["id"],)).fetchone()
             return fresh is not None and all(row[k] == fresh[k] for k in fresh.keys() if k in row.keys())
 
-    def _legacy_only_body_folder(self):
-        # Only an observed, owner-controlled plain directory opts into legacy reads.
-        # Unknown identities and filesystem errors retain the full passive validation.
-        try:
-            info = self.db_path.parent.lstat()
-        except OSError:
-            return False
-        return (stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid()
-                and bool(info.st_mode & 0o077))
+    def _no_table_body(self, row):
+        private = body_folder_private(self.db_path.parent)
+        return private is False or (private is True and isinstance(row, SelectedBodyRow) and empty_body_tables_in(
+            row.connection, getattr(self, "_body_table_locations", None)))
 
     def _db_body(self, row, compare_to=None):
-        if self._legacy_only_body_folder():
+        if self._no_table_body(row):
             return None
+        # Presence, a stale layout hint or an unknown folder is not permission to read body bytes
+        # through a normal connection. Keep the existing validated passive path and revision checks.
         with self._passive_connection() as conn:
             return read_stored_body(conn, row, text=compare_to is None, compare_to=compare_to)
 
@@ -234,7 +241,7 @@ class _LocalStoreRecordHelpers:
         if not exc.unlinked_during_open or managed_body(self, row) is None:
             return False
         if complete_preview(row) is None:
-            if self._legacy_only_body_folder():
+            if self._no_table_body(row):
                 return False
             with self._passive_connection() as conn:
                 if not has_body_evidence(conn, row["id"]):
@@ -705,7 +712,7 @@ class _LocalStoreRecordLogger:
         with self._connection() as conn:
             read = self._record_reader(conn)
             row = conn.execute("SELECT * FROM records WHERE id = ?", (record_id,)).fetchone()
-        return read(row) if row else None
+            return read(row) if row else None
 
     @staticmethod
     def make_record_id(source_type: str, source_id: str) -> str:

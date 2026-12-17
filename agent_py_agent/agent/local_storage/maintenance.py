@@ -33,7 +33,15 @@ from ..common.json_io import _sync_parent_directory, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir, unlink_file_beneath
 from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_db.maintenance import execute_runtime_statement
-from .body_chunks import BodyReadError, has_body_evidence, read_stored_body, stored_byte_length
+from .body_chunks import (
+    BodyReadError,
+    SelectedBodyRow,
+    empty_body_tables_in,
+    has_body_evidence,
+    offline_body_tables_allowed,
+    read_stored_body,
+    stored_byte_length,
+)
 from .candidate_paths import local_store_candidate_path_allowed
 from .event_segment_proofs import (
     EVENT_SEGMENT_VERIFY_KEY,
@@ -546,6 +554,8 @@ class LocalStoreMaintenanceMixin:
         missing: list[dict[str, Any]] = []
         position = ()
         with self._connection() as conn:
+            if not conn.in_transaction:
+                conn.execute("BEGIN")
             while True:
                 where = "WHERE (updated_at, rowid) < (?, ?)" if position else ""
                 rows = conn.execute(
@@ -556,15 +566,24 @@ class LocalStoreMaintenanceMixin:
                 ).fetchall()
                 for row in rows:
                     path = self._resolve_content_path(row["content_path"])
-                    if path.exists() and (row["content_path"] or not has_body_evidence(conn, row["id"])):
+                    exists = path.exists()
+                    if exists and row["content_path"]:
                         continue
                     reason = None
                     if "created_at" in row.keys() and "content_hash" in row.keys():
                         try:
-                            if read_stored_body(conn, row, text=False) is not None:
+                            if (offline_body_tables_allowed(self.db_path.parent)
+                                    and not empty_body_tables_in(conn, getattr(self, "_body_table_locations", None))):
+                                if exists and not has_body_evidence(conn, row["id"]):
+                                    continue
+                                if read_stored_body(conn, row, text=False) is not None:
+                                    continue
+                            elif exists:
                                 continue
                         except BodyReadError as exc:
                             reason = exc.reason
+                    elif exists:
+                        continue
                     if (reason is None and "content_preview" in row.keys() and "content_hash" in row.keys()
                             and managed_body(self, row) is not None and complete_preview(row) is not None):
                         continue
@@ -2355,61 +2374,67 @@ def _fts_prepare(store):
     limits = _FTS_BATCH_LIMITS.get()
     if limits is None:
         limits = _fts_limits(256, 8 * 1024 * 1024, 1000, None)
-    max_rows, max_bytes, deadline = limits
     identity = _rebuild_db_identity(store.db_path)
     directory_parts = _fts_directory_parts(store)
     directory = _fts_directory(store, directory_parts)
-    tokens, publish_after_delta = (), False
     with store._connection() as conn:
-        job = _fts_job(conn)
-        state = _read_rebuild_state(conn)
-        from .schema import _FTS_ACTIVE_COMPLETE_KEY, _read_local_state
-        coverage = (_read_local_state(conn, _FTS_ACTIVE_COMPLETE_KEY),)
-        if job is not None and job['phase'] != 'complete':
-            if _fts_pack(state) != job['state'] or json.loads(job['identity']) != list(identity):
-                raise _FtsRebuildDeferred('fts rebuild deferred: stored structure fence changed')
-            mode = job['phase']
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        return _fts_prepare_in(store, conn, limits, identity, directory_parts, directory)
+
+
+def _fts_prepare_in(store, conn, limits, identity, directory_parts, directory):
+    max_rows, max_bytes, deadline = limits
+    tokens, publish_after_delta = (), False
+    job = _fts_job(conn)
+    state = _read_rebuild_state(conn)
+    from .schema import _FTS_ACTIVE_COMPLETE_KEY, _read_local_state
+    coverage = (_read_local_state(conn, _FTS_ACTIVE_COMPLETE_KEY),)
+    if job is not None and job['phase'] != 'complete':
+        if _fts_pack(state) != job['state'] or json.loads(job['identity']) != list(identity):
+            raise _FtsRebuildDeferred('fts rebuild deferred: stored structure fence changed')
+        mode = job['phase']
+    else:
+        # 直接调用旧准备接口仍读取真实正文，但不创建维护任务。
+        job, mode = None, 'copy'
+    if mode == 'copy':
+        bounds = job if job is not None else {'cursor': None,
+            'upper': conn.execute('SELECT MAX(rowid) FROM records').fetchone()[0]}
+        columns, candidates, finished = _fts_window(
+            conn, _FTS_RECORD_ROWS, 'SELECT 1 FROM records', 'rowid',
+            bounds['cursor'], bounds['upper'], max_rows)
+    elif mode != 'delta':
+        unchanged = (job['verified_epoch'] == job['epoch']
+                     and tuple(json.loads(job['directory'])) == directory)
+        tracked = _fts_witness_current(conn, job, directory_parts)
+        if not unchanged and not tracked:
+            mode = 'rewind' if job['verified_epoch'] != job['epoch'] else 'restart'
+            columns, candidates, finished = (), (), True
         else:
-            # 直接调用旧准备接口仍读取真实正文，但不创建维护任务。
-            job, mode = None, 'copy'
-        if mode == 'copy':
-            bounds = job if job is not None else {'cursor': None,
-                'upper': conn.execute('SELECT MAX(rowid) FROM records').fetchone()[0]}
-            columns, candidates, finished = _fts_window(
-                conn, _FTS_RECORD_ROWS, 'SELECT 1 FROM records', 'rowid',
-                bounds['cursor'], bounds['upper'], max_rows)
-        elif mode != 'delta':
-            unchanged = (job['verified_epoch'] == job['epoch']
-                         and tuple(json.loads(job['directory'])) == directory)
-            tracked = _fts_witness_current(conn, job, directory_parts)
-            if not unchanged and not tracked:
-                mode = 'rewind' if job['verified_epoch'] != job['epoch'] else 'restart'
-                columns, candidates, finished = (), (), True
+            if mode in {'map_gc', 'map'}:
+                columns, candidates, finished = _fts_map_rows(conn,
+                    after=job['verify_cursor'] if mode == 'map' else None,
+                    limit=max_rows, cleanup=mode == 'map_gc',
+                    upper=_fts_witness_upper(conn, _FTS_WITNESS_MAP_UPPER) if mode == 'map' else ...)
             else:
-                if mode in {'map_gc', 'map'}:
-                    columns, candidates, finished = _fts_map_rows(conn,
-                        after=job['verify_cursor'] if mode == 'map' else None,
-                        limit=max_rows, cleanup=mode == 'map_gc',
-                        upper=_fts_witness_upper(conn, _FTS_WITNESS_MAP_UPPER) if mode == 'map' else ...)
-                else:
-                    columns, candidates, finished = _fts_window(
-                        conn, _FTS_MANIFEST_ROWS, 'SELECT 1 FROM maintenance_fts_docs', 'rid',
-                        job['verify_cursor'], _fts_witness_upper(conn, _FTS_WITNESS_VERIFY_UPPER), max_rows)
-                # 代次只随已提交维护片前进；交替核验/映射和增量，发表前优先消尽尾部。
-                if tracked and (job['generation'] % 2 == 0 or mode == 'map' and finished):
-                    tokens = _fts_delta_window(conn, job, max_rows)
-                    if tokens:
-                        if mode == 'map' and finished and candidates:
-                            # 先提交最后一批映射，再在同一写事务内收尾增量并发表。
-                            finished = False
-                        else:
-                            publish_after_delta = mode == 'map' and not candidates
-                            mode = 'delta_live'
-        if mode in {'delta', 'delta_live'}:
-            if mode == 'delta':
+                columns, candidates, finished = _fts_window(
+                    conn, _FTS_MANIFEST_ROWS, 'SELECT 1 FROM maintenance_fts_docs', 'rid',
+                    job['verify_cursor'], _fts_witness_upper(conn, _FTS_WITNESS_VERIFY_UPPER), max_rows)
+            # 代次只随已提交维护片前进；交替核验/映射和增量，发表前优先消尽尾部。
+            if tracked and (job['generation'] % 2 == 0 or mode == 'map' and finished):
                 tokens = _fts_delta_window(conn, job, max_rows)
-            columns, candidates = _fts_document_rows(conn, tuple(dict.fromkeys(row[1] for row in tokens)))
-            finished = not tokens
+                if tokens:
+                    if mode == 'map' and finished and candidates:
+                        # 先提交最后一批映射，再在同一写事务内收尾增量并发表。
+                        finished = False
+                    else:
+                        publish_after_delta = mode == 'map' and not candidates
+                        mode = 'delta_live'
+    if mode in {'delta', 'delta_live'}:
+        if mode == 'delta':
+            tokens = _fts_delta_window(conn, job, max_rows)
+        columns, candidates = _fts_document_rows(conn, tuple(dict.fromkeys(row[1] for row in tokens)))
+        finished = not tokens
     if _rebuild_db_identity(store.db_path) != identity:
         raise BlockingIOError('local_store_rebuild_database_changed')
     if mode in {'rewind', 'restart'}:
@@ -2481,7 +2506,7 @@ def _fts_prepare(store):
             selected.append(identifier)
             admitted_tokens.append((token_value, identifier))
             continue
-        row = dict(zip(columns, values))
+        row = SelectedBodyRow(dict(zip(columns, values)), conn)
         path = _fts_managed_path(store, row)
         before = _rebuild_body_version(path)
         row_cost = sum(len(_rebuild_content_bytes(value)) for value in values)
@@ -2490,8 +2515,11 @@ def _fts_prepare(store):
             body_bound = 3 * path.stat().st_size
         else:
             # Never spend the whole missing-file read on a preview-sized budget.
-            with store._passive_connection() as reader:
-                byte_length = stored_byte_length(reader, row)
+            byte_length = None
+            if (offline_body_tables_allowed(store.db_path.parent)
+                    and not empty_body_tables_in(conn, getattr(store, "_body_table_locations", None))):
+                with store._passive_connection() as reader:
+                    byte_length = stored_byte_length(reader, row)
             body_bound = (len(_rebuild_content_bytes(row['content_preview'])) if byte_length is None
                           else 3 * byte_length)
         if consumed + row_cost + body_bound > max_bytes:

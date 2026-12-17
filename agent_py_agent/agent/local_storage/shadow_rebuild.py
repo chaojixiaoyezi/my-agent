@@ -40,7 +40,7 @@ from ..settings.defaults import (
     DEFAULT_LOCAL_STORE_SHADOW_REBUILD_OWNER_QUIET_SECONDS,
 )
 from . import schema
-from .body_chunks import has_body_evidence, read_stored_body
+from .body_chunks import has_body_evidence, offline_body_tables_allowed, read_stored_body
 from .cold_segment_engine import file_stamp
 from .maintenance import (
     _FTS_TABLES,
@@ -575,14 +575,14 @@ def _body_still_missing(db, conn, files_dir):
         return False
     row = dict(zip(fields, values, strict=True))
     if not stored:
-        return read_stored_body(conn, row, text=False) is None
+        return not offline_body_tables_allowed(db.parent) or read_stored_body(conn, row, text=False) is None
     records = _OfflineRecords(db.parent, files_dir)
     path = _fts_managed_path(records, row)
     try:
         with records._open_content(stored) as handle:
             return _same_file_stamp(path, _shadow_body_stamp(handle), previous.get("body_stamp"))
     except FileNotFoundError:
-        return read_stored_body(conn, row, text=False) is None
+        return not offline_body_tables_allowed(db.parent) or read_stored_body(conn, row, text=False) is None
 
 
 _ABSENT_BODY = object()
@@ -639,6 +639,8 @@ def _shadow_source_body(conn, records, row, window):
     content, stamp = _shadow_fts_body(records, row, window)
     if stamp is not _ABSENT_BODY:
         return content, stamp
+    if not offline_body_tables_allowed(records.root):
+        return None, None
     body = read_stored_body(conn, row, raw=True, text=False, check=window.check if window is not None else None)
     if body is None:
         return None, None
@@ -739,7 +741,7 @@ def _index_fts_page(conn, records, after, window):
     with conn, closing(_record_page(conn, projection, "records", after)) as rows:
         for row in rows:
             if (inline and managed_body(records, row) is not None and complete_preview(row) is not None
-                    and not has_body_evidence(conn, row["id"])):
+                    and (not offline_body_tables_allowed(records.root) or not has_body_evidence(conn, row["id"]))):
                 content, body_stamp = row["content_preview"], None
             else:
                 content, body_stamp = _shadow_source_body(conn, records, row, window)

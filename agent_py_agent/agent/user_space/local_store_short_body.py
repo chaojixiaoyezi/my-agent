@@ -967,7 +967,12 @@ class WorkspacePass:
         return "imported"
 
     def check(self, root):
-        from ..io.readonly_sqlite import readonly_sqlite_connection
+        from ..io.readonly_sqlite import (
+            ProjectionPermissionRepairRequired,
+            readonly_sqlite_connection,
+        )
+        from ..local_storage.body_chunks import body_folder_private
+        from ..observability import health_metrics
 
         self.projection_waits.clear()
         self.selected = self.catchup = None
@@ -1020,6 +1025,12 @@ class WorkspacePass:
             except state.OwnerStateError:
                 raise
             except _STORE_ERRORS as exc:
+                # Count only a real workspace visit refused by the private-directory gate.
+                # Keep the short-body lane's original decision and backoff, including all other failures.
+                cause = exc.__cause__ if isinstance(exc, ProjectionReadUnavailableError) else exc
+                if isinstance(cause, ProjectionPermissionRepairRequired) and body_folder_private(path.parent) is False:
+                    health_metrics.MAINTENANCE.record_receipt("local_store_long_body",
+                                                             deferred_reason="LS_BODY_STORE_NOT_PRIVATE")
                 self._reject(path, _activation_error(exc, "inspect"), readable=readable)
         # 不让已完成的兄弟库反复借用引用片；真正有工作时仍须先取得完整的整户保护。
         if not candidates or (self.projection_waits and all(

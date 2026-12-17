@@ -5,11 +5,33 @@ import codecs
 import hashlib
 import io
 import json
+import os
+import sqlite3
+import stat
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 
 # 每块上限 64 KiB：限制 SQLite 单行读取峰值，又能避免中等正文需要大量小行。
 LS_BODY_CHUNK_BYTES = 64 * 1024
+
+BODY_SCHEMA_SQL = (
+    # 64 KiB keeps individual ordered reads small and avoids a separate file/lock per chunk.
+    """CREATE TABLE IF NOT EXISTS ls_body_revision (
+           record_id TEXT NOT NULL, revision BLOB NOT NULL,
+           total_length_bytes INTEGER NOT NULL CHECK(total_length_bytes >= 0),
+           total_chars INTEGER NOT NULL CHECK(total_chars >= 0),
+           sha256 TEXT NOT NULL, chunk_count INTEGER NOT NULL CHECK(chunk_count >= 0),
+           state TEXT NOT NULL, PRIMARY KEY(record_id, revision)
+       ) WITHOUT ROWID""",
+    f"""CREATE TABLE IF NOT EXISTS ls_body (
+           record_id TEXT NOT NULL, revision BLOB NOT NULL,
+           chunk_no INTEGER NOT NULL CHECK(chunk_no >= 0),
+           bytes BLOB NOT NULL CHECK(typeof(bytes) = 'blob' AND length(bytes) <= {LS_BODY_CHUNK_BYTES}),
+           PRIMARY KEY(record_id, revision, chunk_no)
+       ) WITHOUT ROWID""",
+)
+# sqlite_schema retains the CREATE statement without its optional IF NOT EXISTS clause.
+_BODY_DDL = tuple(sql.strip().replace("IF NOT EXISTS ", "", 1) for sql in BODY_SCHEMA_SQL)
 
 _VERSION_FIELDS = ("id", "content_path", "content_hash", "created_at", "updated_at")
 
@@ -23,6 +45,19 @@ class BodyReadError(ValueError):
     def __init__(self, reason):
         self.reason = reason
         super().__init__(f"{reason}: 数据库正文未通过一致性核验，不能用预览替代；请从原始文件或备份恢复该记录。")
+
+
+@dataclass(frozen=True, slots=True)
+class SelectedBodyRow:
+    """A row and the still-open transaction from which it came. Never stored or returned."""
+    values: object
+    connection: sqlite3.Connection
+
+    def __getitem__(self, key):
+        return self.values[key]
+
+    def keys(self):
+        return self.values.keys()
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,9 +82,75 @@ def _view(conn):
             conn.rollback()
 
 
+def body_folder_private(folder):
+    """For custom POSIX paths, opt out only on positive evidence about the actual directory."""
+    euid = getattr(os, "geteuid", None)
+    if euid is None:
+        return None  # Preserve the original Windows/ACL validation path.
+    try:
+        info = folder.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != euid():
+        return None
+    return not bool(info.st_mode & 0o077)
+
+
+def offline_body_tables_allowed(folder):
+    private = body_folder_private(folder)
+    if private is None and hasattr(os, "geteuid"):
+        raise PermissionError("LS_BODY_FOLDER_UNVERIFIED")
+    return private is not False
+
+
+def body_table_locations(conn):
+    # At initialization only. These rowids locate entries, they do not prove schema or contents.
+    rows = dict(conn.execute("SELECT name,rowid FROM main.sqlite_schema "
+                             "WHERE type='table' AND name IN ('ls_body_revision','ls_body')"))
+    return rows.get("ls_body_revision"), rows.get("ls_body")
+
+
+def empty_body_tables_in(conn, locations):
+    """A bounded proof from the live selection snapshot; never a cached absence or a body read."""
+    if conn is None or not conn.in_transaction:
+        return False
+    if locations is None:
+        locations = body_table_locations(conn)
+    try:
+        # Two indexed catalog rowids bind the physical tables and both exact schemas; each
+        # WITHOUT ROWID primary tree needs at most its first entry. No blob column is read.
+        row = conn.execute("""
+            SELECT NOT EXISTS (SELECT 1 FROM main.ls_body_revision LIMIT 1)
+               AND NOT EXISTS (SELECT 1 FROM main.ls_body LIMIT 1)
+            FROM main.sqlite_schema m, main.sqlite_schema b
+            WHERE m.rowid=? AND b.rowid=? AND m.type='table' AND b.type='table'
+              AND m.name='ls_body_revision' AND b.name='ls_body' AND m.sql=? AND b.sql=?
+            """, (*locations, *_BODY_DDL)).fetchone()
+    except sqlite3.OperationalError as exc:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+            raise  # Do not turn cancellation, contention or an I/O failure into legacy absence.
+        return False  # The validated path distinguishes an old database from an incomplete layout.
+    if row is None:
+        # A vacuum/rebuild may renumber catalog entries. Refresh the locator in this same
+        # snapshot, not by opening a second connection; never use a persistent row-count hint.
+        current = body_table_locations(conn)
+        if current != locations:
+            return empty_body_tables_in(conn, current)
+    return row is not None and row[0] == 1
+
+
 def _tables(conn):
-    return {r[0] for r in conn.execute("SELECT name FROM sqlite_schema WHERE type='table' "
-                                       "AND name IN ('ls_body_revision','ls_body')")}
+    rows = {r[0]: (r[1], r[2]) for r in conn.execute(
+        "SELECT name,type,sql FROM main.sqlite_schema WHERE name IN ('ls_body_revision','ls_body')")}
+    if not rows:
+        return rows  # A positively identified pre-extension database.
+    if "ls_body_revision" not in rows:
+        raise BodyReadError("LS_BODY_REVISION_MISMATCH")
+    if "ls_body" not in rows:
+        raise BodyReadError("LS_BODY_CHUNK_MISSING")
+    if (rows["ls_body_revision"], rows["ls_body"]) != (("table", _BODY_DDL[0]), ("table", _BODY_DDL[1])):
+        raise BodyReadError("LS_BODY_SCHEMA_UNSUPPORTED")
+    return rows
 
 
 def _has_record(conn, table, ident):
@@ -78,8 +179,6 @@ def _manifest(conn, row):
     if (meta is None or tuple(meta[:5]) != tuple(row[k] for k in _VERSION_FIELDS)
             or meta[9] != "committed"):
         raise BodyReadError("LS_BODY_REVISION_MISMATCH")
-    if "ls_body" not in tables:
-        raise BodyReadError("LS_BODY_CHUNK_MISSING")
     length, chars, digest, count = meta[5:9]
     if type(count) is not int or count < 0:
         raise BodyReadError("LS_BODY_CHUNK_MISSING")

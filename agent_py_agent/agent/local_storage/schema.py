@@ -31,7 +31,7 @@ from ..io.sqlite_scope import (
 )
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, suppress_close_checkpoint
 from ..settings.defaults import MAX_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
-from .body_chunks import LS_BODY_CHUNK_BYTES
+from .body_chunks import BODY_SCHEMA_SQL, body_folder_private, body_table_locations
 from .diagnostics import LocalStoreConnectionTimingStack, local_store_stage
 from .events import (
     _LOCAL_CONNECTION_TIMEOUT,
@@ -114,20 +114,7 @@ _BASE_SCHEMA_SQL = (
         created_at REAL NOT NULL
     )
     """,
-    # 64 KiB keeps individual ordered reads small and avoids a separate file/lock per chunk.
-    """CREATE TABLE IF NOT EXISTS ls_body_revision (
-           record_id TEXT NOT NULL, revision BLOB NOT NULL,
-           total_length_bytes INTEGER NOT NULL CHECK(total_length_bytes >= 0),
-           total_chars INTEGER NOT NULL CHECK(total_chars >= 0),
-           sha256 TEXT NOT NULL, chunk_count INTEGER NOT NULL CHECK(chunk_count >= 0),
-           state TEXT NOT NULL, PRIMARY KEY(record_id, revision)
-       ) WITHOUT ROWID""",
-    f"""CREATE TABLE IF NOT EXISTS ls_body (
-           record_id TEXT NOT NULL, revision BLOB NOT NULL,
-           chunk_no INTEGER NOT NULL CHECK(chunk_no >= 0),
-           bytes BLOB NOT NULL CHECK(typeof(bytes) = 'blob' AND length(bytes) <= {LS_BODY_CHUNK_BYTES}),
-           PRIMARY KEY(record_id, revision, chunk_no)
-       ) WITHOUT ROWID""",
+    *BODY_SCHEMA_SQL,
 )
 
 # LLM: S2-1：本库事件身份只在缺行时生成一次随机值，之后不变；随结构摘要变化，存量库下次打开时补一次，不需要迁移。
@@ -481,6 +468,9 @@ class LocalStoreSchemaMixin:
                 conn.commit()
             # S2-1：库内身份不变，构造时读一次；轮转写 manifest 时不再为它查库。
             self._events_db_identity = read_events_db_identity(conn)
+            # Hints only: the selecting transaction verifies both catalog entries before using them.
+            self._body_table_locations = (body_table_locations(conn) if body_folder_private(self.db_path.parent) is True
+                                          else None)
         # 正文重建仅由正式维护按持久job续作；构造不能同步遍历旧库。
 
     # LLM: 写锁内复查命中需结束本初始化事务；仅实际安装者返回True，避免重复迁移或报警。

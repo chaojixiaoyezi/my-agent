@@ -4,9 +4,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tarfile
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -294,6 +296,128 @@ def test_offline_shadow_uses_db_snapshot_not_historical_fts_or_preview(owner):
         c.execute("DELETE FROM shadow_source_records_fts WHERE id=?", (p.id,))
         shadow._index_fts_page(c, records, None, None)
         assert c.execute("SELECT content FROM records_fts WHERE id=?", (p.id,)).fetchone()[0] == LONG
+
+
+def _observe_reads(store, monkeypatch):
+    """Observe the real connections without manufacturing a failed open or a body read."""
+    observed = SimpleNamespace(opens=0, passive=0, active=None, trace=[])
+    open_query, open_passive = store._connection, store._passive_connection
+
+    @contextmanager
+    def selecting():
+        with open_query() as conn:
+            observed.opens += 1
+            observed.active = conn
+            conn.set_trace_callback(observed.trace.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+                observed.active = None
+
+    def passive():
+        observed.passive += 1
+        return open_passive()
+
+    monkeypatch.setattr(store, "_connection", selecting)
+    monkeypatch.setattr(store, "_passive_connection", passive)
+    return observed
+
+
+@pytest.mark.parametrize("when", ("already_missing", "after_selection"))
+def test_private_missing_uses_record_selection_snapshot(owner, monkeypatch, when):
+    s = _store(owner)
+    p = _write(s)
+    path = s._content_file(p.id)
+    original_open, live = s._open_content, []
+    if when == "already_missing":
+        path.unlink()
+    obs = _observe_reads(s, monkeypatch)
+
+    def open_body(stored):
+        live.append(obs.active is not None and obs.active.in_transaction)
+        if when == "after_selection":
+            path.unlink()
+        return original_open(stored)
+
+    monkeypatch.setattr(s, "_open_content", open_body)
+    got = s.get_record(p.id)
+    assert (got.content, got.content_path) == (LONG[:12000], "")
+    assert (live, obs.opens, obs.passive) == ([True], 1, 0)
+    selected = next(i for i, q in enumerate(obs.trace) if "select * from records where id" in q.lower())
+    assert any(q.strip().upper() == "BEGIN" for q in obs.trace[:selected])
+    body_probes = [q for q in obs.trace[selected + 1:] if "ls_body" in q.lower()]
+    assert len(body_probes) == 1 and "ls_body_revision" in body_probes[0].lower()
+
+
+def test_nonprivate_keeps_legacy_results_without_any_table_lookup(owner, monkeypatch):
+    from agent_py_agent.agent.local_storage import shadow_rebuild as shadow
+
+    s = _store(owner)
+    p = _write(s)
+    s._content_file(p.id).unlink()
+    s.root.chmod(0o755)
+    obs = _observe_reads(s, monkeypatch)
+    assert (s.get_record(p.id).content, s.list_recent()[0].content) == (LONG[:12000], LONG[:12000])
+    assert not s.record_matches(LocalRecordInput("note", "keep", "FindableFixture", LONG, record_id=p.id))
+    assert [r["id"] for r in s.missing_content_files()] == [p.id]
+    with s._connection() as conn:
+        row = conn.execute("SELECT * FROM records WHERE id=?", (p.id,)).fetchone()
+        records = shadow._OfflineRecords(s.root, s.files_dir)
+        assert shadow._shadow_source_body(conn, records, row, None) == (None, None)
+    assert obs.passive == 0 and not any("ls_body" in q.lower() for q in obs.trace)
+    assert s.root.stat().st_mode & 0o777 == 0o755
+
+
+def test_nonprivate_export_retains_existing_directory_refusal(owner):
+    s = _store(owner)
+    p = _write(s)
+    with s._connection() as conn:
+        witness = short_body_export.workspace_value(s.db_path, conn)
+    ws = SimpleNamespace(key=short_body_export.workspace_key(owner, s.db_path), revision=1, value=witness)
+    s.root.chmod(0o755)
+    for run in (lambda: short_body_export.workspace_capacity(owner, ws, "test", lambda _: None),
+                lambda: short_body_export.export_workspace(owner, ws, "test", epoch="test", verify_only=True)):
+        with pytest.raises(OSError):
+            run()
+    assert s._content_file(p.id).exists() and s.root.stat().st_mode & 0o777 == 0o755
+
+
+@pytest.mark.parametrize("damage", ("orphan_chunk", "incomplete_schema"))
+def test_uncertain_chunk_store_is_not_an_empty_store(owner, damage):
+    s = _store(owner)
+    p = _write(s)
+    s._content_file(p.id).unlink()
+    with s._connection() as conn, conn:
+        if damage == "orphan_chunk":
+            conn.execute("INSERT INTO ls_body VALUES (?,?,?,?)", (p.id, b"fixture", 0, b"chunk"))
+        else:
+            conn.execute("DROP TABLE ls_body")
+    with pytest.raises((ValueError, sqlite3.DatabaseError)):
+        s.get_record(p.id)
+
+
+def test_only_background_workspace_observation_counts_nonprivate_store(owner):
+    from agent_py_agent.agent.observability import health_metrics
+    from agent_py_agent.agent.user_space.local_store_short_body import WorkspacePass
+
+    s = _store(owner)
+    p = _write(s)
+    s._content_file(p.id).unlink()
+    s.root.chmod(0o755)
+
+    def count():
+        return health_metrics.MAINTENANCE.snapshot().get("local_store_long_body", {}).get(
+            "deferred_reasons", {}).get("LS_BODY_STORE_NOT_PRIVATE", 0)
+
+    before = count()
+    assert s.get_record(p.id).content == LONG[:12000]
+    assert count() == before
+    work = WorkspacePass()
+    work.check(owner)
+    assert count() == before + 1
+    work.check(owner)  # Existing backoff: an unvisited store is not another observation.
+    assert count() == before + 1
 
 
 @pytest.fixture(scope="module")
