@@ -147,7 +147,13 @@ class SendMessageTool(BaseTool):
     # registry capability facts; an unbound local transcript must not advertise proactive send.
     # 函数用途: 在每轮工具快照前判断当前 owner 是否真有可用外部消息目标，避免模型空烧发送调用。
     def availability(self) -> ToolAvailability:
-        provider, target, owner_root = _owner_delivery_identity(self.agent)
+        from .channel_message_target import resolve_message_target
+
+        provider, target, owner_root, target_error = resolve_message_target(self.agent)
+        if target_error == 'DELIVERY_TARGET_MISSING':
+            from ..contracts.error_taxonomy import error_contract
+
+            return ToolAvailability.unavailable(error_contract(target_error).recovery_hint, error_code=target_error)
         capabilities = self._delivery.registry.capabilities_for(provider)
         if not capabilities.proactive or not target or owner_root is None:
             return ToolAvailability.unavailable(
@@ -273,6 +279,8 @@ class SendMessageTool(BaseTool):
         provider, target, owner_root, target_error = resolve_message_target(
             self.agent, str(params.get("notify_channel") or "")
         )
+        if target_error == 'DELIVERY_TARGET_MISSING':
+            return _missing_delivery_target()
         if target_error:
             return _error("没有唯一且已授权的消息接收身份；请检查管理员绑定和渠道配置", target_error)
         if _delegated_origin_send_blocked(self.agent, provider, target):
@@ -360,6 +368,9 @@ class SendMessageTool(BaseTool):
         receipt = _deliver_with_scheduler_scope(self.agent, self._delivery, delivery_context, envelope)
         if isinstance(receipt, ToolHandlerOutcome):
             return receipt
+        if (receipt.delivery_status == 'rejected' and not getattr(receipt, 'component_receipts', ())
+                and receipt.error_code in {'DELIVERY_TARGET_MISSING', 'CHANNEL_TARGET_MISSING', 'CHANNEL_TARGET_INVALID'}):
+            return _missing_delivery_target()
         if receipt.delivery_status != "sent":
             failure = _error(
                 "消息或附件没有成功送达当前聊天通道",
@@ -1074,6 +1085,13 @@ def _success_result(
 
 # LLM: 工具失败统一返回结构化错误码，避免 UNKNOWN_ERROR 让模型误判为不可恢复。
 # 函数用途: 构造 send_message 的失败结果。
+def _missing_delivery_target() -> ToolHandlerOutcome:
+    from ..contracts.error_taxonomy import error_contract
+
+    contract = error_contract('DELIVERY_TARGET_MISSING')
+    return _error(contract.recovery_hint, contract.code)
+
+
 def _error(
     message: str,
     code: str,

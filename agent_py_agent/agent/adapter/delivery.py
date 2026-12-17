@@ -879,6 +879,23 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             return False
         return self._sent_path(stable_id).exists()
 
+    def _has_host_delivery_evidence(self, stable_id: str) -> bool:
+        """存量记录可能已开始外发；拒绝本次地址不等于证明原操作未开始。只查当前物理域，不建锁。"""
+        with self._lock:
+            if stable_id in self._volatile_sent or stable_id in self._volatile_pending:
+                return True
+        if self.root is not None:
+            # 原协议先写 sent 再删 pending，按相反的顺序检查；不可读/非普通项一律保留未知。
+            for path in (self._pending_path(stable_id), self._sent_path(stable_id)):
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    return True
+                return True
+        return False
+
     # LLM: Failed receipt writes retain their volatile proof without an expiry timestamp.
     # 函数用途: 记录已发送回执，只有成功落盘的内存标记允许日后退役。
     def mark_sent(self, record: PendingGatewayReply) -> None:
@@ -2542,6 +2559,19 @@ def _atomic_write_json(path: Path, payload: dict[str, object]) -> None:
         temp_path.unlink(missing_ok=True)
 
 
+def _host_target_refusal(registry, store, context, receipt):
+    """只按冻结的实际收件人和已声明渠道的地址合同拒绝新投递，不看 chat 元数据、健康或凭据。"""
+    if str(context.target or '').strip():
+        decision = registry.validate_target(context.channel, context.target)
+        if (decision.allowed or decision.error_code not in {'CHANNEL_TARGET_MISSING', 'CHANNEL_TARGET_INVALID'}
+                or not registry.declares_channel(context.channel)):
+            return None
+    if store._has_host_delivery_evidence(receipt.receipt_id):
+        return receipt  # 已发/进行中/无法核实的旧证据既不覆盖，也不报告未发送。
+    return replace(receipt, delivery_status='rejected', error_code='DELIVERY_TARGET_MISSING',
+                   effect_outcome='not_started', receipt_id='')
+
+
 def deliver_host_envelope(service, store, context, envelope, *, reply_policy: str = '', send_prepared=None):
     """显式宿主/工具投递复用原 pending/sent、claim 与分组件 CAS，不另起消费队列。"""
     from ..delivery.service import ComponentDeliveryReceipt
@@ -2567,6 +2597,9 @@ def deliver_host_envelope(service, store, context, envelope, *, reply_policy: st
                 component_receipts=tuple(terminal.get('component_receipts') or ()))
         return replace(base, delivery_status='sent' if same and terminal.get('disposition') == 'sent' else 'unknown',
             component_receipts=tuple(terminal.get('component_receipts') or ()))
+    refusal = _host_target_refusal(service.registry, store, context, base)
+    if refusal is not None:
+        return refusal
     pending = PendingGatewayReply(stable_id, context.channel, context.target, context.reply_to,
         conversation_id=context.conversation_id, watch_kind='host_delivery', created_at=time.time(),
         reply_policy=reply_policy, target_turn_id=context.target_turn_id, progress_draft={'host_payload_sha256': digest})
