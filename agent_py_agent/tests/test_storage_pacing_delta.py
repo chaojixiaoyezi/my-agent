@@ -441,6 +441,12 @@ def _idle_main(trio):
 
 
 def test_unraised_idle_main_defers_only_short_body_without_reopening_stores(trio, clock, monkeypatch):
+    from agent_py_agent.agent.memory_store import reference_pins
+
+    # 此例只量三次按小时复查；首次验源也要模拟已沉降的历史，
+    # 否则上次热窗内的核验只对当拍有效，下拍可能需先续验引用。
+    age_ns = int((reference_pins.CACHE_TRUST_AGE_SECONDS + 1) * 1_000_000_000)
+    monkeypatch.setattr(reference_pins, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + age_ns))
     main = _idle_main(trio)
     cycle._finish(trio.runner)
     for wait in (60, 120, 240, 480, 960, 1920):
