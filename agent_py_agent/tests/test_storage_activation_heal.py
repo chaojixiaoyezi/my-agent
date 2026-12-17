@@ -12,6 +12,7 @@ from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavaila
 from agent_py_agent.agent.local_storage import records
 from agent_py_agent.agent.local_storage.schema import _write_local_state
 from agent_py_agent.agent.memory_store import retention_scan as scan
+from agent_py_agent.agent.memory_store import retention_scan_budget
 from agent_py_agent.agent.user_space import core_state as core
 from agent_py_agent.agent.user_space import local_store_short_body as bodies
 from agent_py_agent.agent.user_space import storage_activation as activation
@@ -154,7 +155,11 @@ def test_transient_bind_takes_a_fresh_pass(home, monkeypatch, case):
 
     monkeypatch.setattr(bodies, "_bind", once)
     runner = activation.Activation(home)
-    runner.tick()
+    # 首拍要抵达绑定故障点。只固定这拍的引用片时钟，后续重试仍用真实时钟。
+    with monkeypatch.context() as first:
+        now = time.monotonic()
+        first.setattr(retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: now))
+        runner.tick()
     assert len(attempts) == 1 and original.exists() and _queue(home), _status(home)
     assert _status(home)["reason"] == RETRY and RETRY in control.RETRY
     _finish(runner)
@@ -240,5 +245,9 @@ def test_unknown_or_structural_error_is_not_a_transient_retry(home, monkeypatch,
     root = home / "owners" / MAIN
     _, original, _ = _store(root, "temporary")
     monkeypatch.setattr(bodies, "_bind", unavailable)
-    activation.Activation(home).tick()
+    # 这三种异常都在绑定时触发。只固定首拍的引用片时钟，避免核验提前到期而未走到绑定。
+    with monkeypatch.context() as first:
+        now = time.monotonic()
+        first.setattr(retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: now))
+        activation.Activation(home).tick()
     assert _status(home)["reason"] == HELD and _queue(home) and original.exists()

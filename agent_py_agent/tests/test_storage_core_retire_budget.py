@@ -3,18 +3,21 @@ from __future__ import annotations
 
 import time
 from collections import Counter, OrderedDict
+from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.io.sqlite_scope import sqlite_owner_lane
-from agent_py_agent.agent.memory_store import retention_scan_budget
+from agent_py_agent.agent.memory_store import reference_pins, retention_scan_budget
 from agent_py_agent.agent.user_space import core_state as core
 from agent_py_agent.agent.user_space import local_store_short_body as bodies
 from agent_py_agent.agent.user_space import owner_state as state
 from agent_py_agent.agent.user_space import storage_activation as activation
 from agent_py_agent.agent.user_space import storage_control as control
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
+from agent_py_agent.tests import test_storage_export_rerun as rerun
+from agent_py_agent.tests import test_storage_second_rollback as cycle
 from agent_py_agent.tests.test_storage_enabled import MAIN, SHORT, _finish, _seed, _store
 from agent_py_agent.tests.test_storage_enabled import home as home
 
@@ -174,3 +177,75 @@ def test_explicit_absolute_deadline_is_still_honoured(home, clock):
     with sqlite_owner_lane(main):
         activation._activate(main, {}, clock.now, activation.current_layout(), details, OrderedDict())
     assert [details[d.name] for d in core.DOMAINS] == ["RETIRE_BUDGET_EXHAUSTED"] * 3
+
+
+@pytest.mark.parametrize("case", [
+    "RETIRE_SOURCE_MISSING", "RETIRE_ASIDE_UNVERIFIED", "RETIRE_LOCK_BUSY",
+    "RETIRE_RECHECK_REQUIRED", "RETIRE_SOURCE_KEPT", "idle", "missing", "witness",
+])
+def test_main_goes_first_but_its_result_does_not_stop_other_owners(tmp_path, monkeypatch, clock, capsys, case):
+    monkeypatch.setattr(cycle, "OWNERS", (*cycle.OWNERS, "providers/feishu/users/ou_synth_0003"))
+    ctx = cycle._home(tmp_path, monkeypatch)
+    main, *users = ctx.roots
+    raised = case.startswith("RETIRE_")
+    if case == "missing":
+        main.rename(tmp_path / "away")
+    elif not raised:
+        for domain in core.DOMAINS:
+            cycle._file(main, domain).unlink()
+        if case == "idle":
+            (main / "workspace").rename(tmp_path / "away")
+
+    retire, activate = state.retire_source, activation._activate
+    visits = {root: [] for root in ctx.roots}
+
+    def outcome(root, domain, **options):
+        # 只注入调度层所见的退源结果；原件真实留在原位，不伪造或丢弃待核实的暂存件。
+        if root == main and domain == core.MAINTENANCE:
+            return state.RetireResult(case)
+        return retire(root, domain, **options)
+
+    def observe(root, *args):
+        visits[root].append(beat)
+        return activate(root, *args)
+
+    with monkeypatch.context() as step:
+        # 模拟每拍相隔一分钟；让合成来源从首轮就越过热窗，避免同批快扫额外续验。
+        age_ns = int((reference_pins.CACHE_TRUST_AGE_SECONDS + 1) * 1_000_000_000)
+        step.setattr(reference_pins, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + age_ns))
+        step.setattr(state, "retire_source", outcome)
+        step.setattr(activation, "_activate", observe)
+        for beat in range(60):
+            ctx.runner.tick()
+            clock.now += 60
+
+    first = tuple(visits[root][0] if visits[root] else None for root in users)
+    with control.snapshot(ctx.home) as db:
+        saved = [control.read(db, "domains:" + owner, {}) for owner in cycle.OWNERS[1:]]
+    codes = [tuple(row.get(d.name) for d in control.domains()) for row in saved]
+    status = control.status(ctx.home, owner=MAIN)["domains"]
+    if case != "missing":
+        assert visits[main][0] == 0 and activation._raised(main) == raised
+        reason = case if raised else "idle"
+        assert status[core.MAINTENANCE.name]["reason"] == reason
+        assert status[core.MAINTENANCE.name]["message"] == control.REASONS[reason]
+        if case == "witness":
+            assert status[SHORT.name]["reason"] == "LOCAL_STORE_OWNER_WITNESS_REQUIRED"
+    else:
+        assert not visits[main] and not main.exists()
+
+    # 在检查首访断言前先走完整 CLI 和重入；未迁过任何户时没有历史交接回执。
+    calls = []
+    for _ in range(2):
+        rc, steps = rerun._json(capsys)
+        calls.append((rc, steps[-1]["step"], steps[-1]["reason"], steps[-1].get("owners")))
+    evidence = f"{case=} {first=} {codes=} {calls=} main={visits[main]}"
+    expected = 0 if case == "missing" else 2 if case in control.RETRY or case == "RETIRE_SOURCE_KEPT" else 1
+    assert first == (expected,) * 3, evidence
+    body = "ready" if raised else "LOCAL_STORE_MAIN_GENERATION_REQUIRED"
+    assert codes == [("ready", "ready", "ready", body)] * 3, evidence
+    assert calls == [(0, "handoff", "ok", None), (0, "handoff", "handed_off", 3 + int(raised))], evidence
+    assert control.status(ctx.home)["reason"] == "handed_off" and not control.pending(ctx.home)
+    for root in users + ([main] if raised else []):
+        assert cycle.wiring.markers(root) == ctx.before[root]
+        assert all(cycle._file(root, domain).is_file() for domain in core.DOMAINS)
