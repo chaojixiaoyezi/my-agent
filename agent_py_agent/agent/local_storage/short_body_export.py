@@ -115,9 +115,24 @@ def _link(fd, temp, name):
     os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
 
 
+def _restore_sidecar(fd, name):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        sidecar = os.open(name + ".lock", flags, 0o600, dir_fd=fd)
+    except FileExistsError:
+        return
+    try:
+        if stat.S_IMODE(os.fstat(sidecar).st_mode) != 0o600:
+            os.fchmod(sidecar, 0o600)
+    finally:
+        os.close(sidecar)
+
+
 def _finish(fd, temp, name, raw):
     target = _stat(fd, name)
     _require(target and target == _stat(fd, temp) and _read(fd, temp, target, 2, raw) == raw)
+    # 暂名仍能证明本批归属时才补旁件；先同步这一对，再摘暂名。
+    _restore_sidecar(fd, name)
     os.fsync(fd)
     os.unlink(temp, dir_fd=fd)
     os.fsync(fd)
@@ -282,7 +297,7 @@ def _run(conn, store, token, epoch, verify_only, lowered, cleanup):
 
 
 def export_workspace(root, workspace, token, *, epoch, verify_only, lowered=False, cleanup=False):
-    """完整一遍补件，恢复头之前只复验。没有启动 Store、写事件、创建正文锁或替换目标。"""
+    """完整一遍补正文与缺席的旁件，恢复头之前只复验。不启动 Store、写事件或替换目标。"""
     db = root / workspace.key
     _require(workspace_key(root, db) == workspace.key and workspace.revision == 1, "WORKSPACE")
     store = _LocalStoreRecordHelpers()

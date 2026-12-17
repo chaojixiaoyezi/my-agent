@@ -260,7 +260,9 @@ def test_export_retires_erase_ticket_before_body_access(tmp_path, monkeypatch):
     monkeypatch.setattr(env.store, "_wipe_record_bodies", no_wipe)
     with pytest.raises(state.OwnerStateError, match="LOCAL_STORE_WORKSPACE_CHANGED"):
         env.store.delete_record(row.id)
-    assert not path.with_suffix(".txt.lock").exists()
+    # 362：回导补回私有空旁锁；被拒的旧句柄删除不动它。
+    lock = path.with_suffix(".txt.lock").stat()
+    assert lock.st_size == 0 and lock.st_mode & 0o777 == 0o600
     assert LocalStore(env.store.db_path).get_record(row.id).content == row.content
 
 
@@ -480,16 +482,18 @@ def test_two_workspaces_export_resumes_before_generations(tmp_path, monkeypatch,
     assert _export(spec) == 1
     for owner_store, row in ((store, old), (store, new), (second, extra)):
         path = _path(owner_store, row)
-        assert path.read_bytes() == row.content.encode() and not path.with_suffix(".txt.lock").exists()
+        lock = path.with_suffix(".txt.lock").stat()
+        assert path.read_bytes() == row.content.encode() and lock.st_size == 0 and lock.st_mode & 0o777 == 0o600
         assert not list(path.parent.glob(".export-local-*"))
         assert LocalStore(owner_store.db_path).get_record(row.id).content == row.content
     _missing(_path(store, erased))
     assert raise_storage_generation(env.root / "runtime.db")
     store = env.store = LocalStore(store.db_path)
     assert _activate(env)["state"] == "active"
-    # 回导不造旁锁，普通更新才重建；重新升代从头经过完整的存量范围。
+    # 362：回导补回私有空旁锁；重新升代从头经过完整的存量范围，回导的正文再次退役。
     counts = _complete(env)
-    assert counts.get("no_empty_lock") == 2
+    assert counts.get("no_empty_lock") is None
+    assert counts.get("retired") == 2
 
 
 @pytest.mark.parametrize("feishu", [False, True])
@@ -536,7 +540,9 @@ def test_verified_projection_body_retires_and_follows_existing_writer(tmp_path, 
     assert _activate(env) == {"state": "dormant", "reason": "LOCAL_STORE_OWNER_GENERATION_REQUIRED"}
     assert raise_storage_generation(env.root / "runtime.db")
     assert _activate(env)["state"] == "active"
-    assert _complete(env) == dict(no_empty_lock=1, long_or_hash_mismatch=1)
+    # 362：回导补回旁锁，重新升代再次退役回导的短正文；长文仍跳过。
+    assert _complete(env) == dict(bodies=1, locks=1, retired=1, long_or_hash_mismatch=1)
+    _missing(_path(again, keep))
     assert not _path(again, keep).with_suffix(".txt.lock").exists()
 
 
