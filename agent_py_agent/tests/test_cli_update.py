@@ -10,10 +10,16 @@
 
 from __future__ import annotations
 
-from argparse import Namespace
+import shlex
+import sys
+from argparse import ArgumentParser, Namespace
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 from agent_py_agent.agent.common import installation_maintenance as M
+from agent_py_agent.cli import storage_export
 from agent_py_agent.cli import update as U
 
 
@@ -93,3 +99,70 @@ def test_apply_update_pip_fail_returns_1(monkeypatch, capsys) -> None:
     monkeypatch.setattr(M, "_pip_install_editable", lambda repo: (1, "依赖装失败"))
     rc = U.cmd_update(Namespace(check=False))
     assert rc == 1 and "依赖刷新失败" in capsys.readouterr().out  # 代码更新了但依赖失败 → 报警
+
+
+def _offline_refusal(monkeypatch, capsys, prefix, package, *, check=True, reason="storage_export_required"):
+    # 模拟安装身份核实后才进入的回调，不运行安装器、导回或停服，也不依赖主机上的安装。
+    def offline(path, *, storage_check, check_only):
+        assert (path, check_only) == (package, check)
+        return storage_check(prefix)
+
+    rollback, stop = Mock(return_value=0), Mock()
+    monkeypatch.setattr(M, "apply_offline_update", offline)
+    monkeypatch.setattr(U, "_check_package_storage", lambda *a, **kw: reason)
+    monkeypatch.setattr(storage_export, "package_scope", lambda _: object())
+    monkeypatch.setattr(storage_export, "rollback", rollback)
+    monkeypatch.setattr(storage_export, "_stop", stop)
+    monkeypatch.setattr(sys, "argv", ["/other/__main__.py"])
+    parser = ArgumentParser(prog="my-agent")
+    U.add_update_subcommand(parser.add_subparsers())
+    args = parser.parse_args(["update", "--package", str(package)] + (["--check"] if check else []))
+    assert args.func(args) == 1
+    stop.assert_not_called()
+    if check:
+        rollback.assert_not_called()
+    else:
+        rollback.assert_called_once()
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_check_explains_export_without_starting_rollback(monkeypatch, capsys, tmp_path, relative):
+    monkeypatch.chdir(tmp_path)
+    prefix = tmp_path / "app's folder"
+    package = tmp_path / "旧版 $file; (1).run"
+    text = _offline_refusal(monkeypatch, capsys, prefix, Path(package.name) if relative else package)
+    first, second, last = text.splitlines()
+    assert first.startswith("storage_export_required：")
+    assert all(word in first for word in ("只检查", "未导回", "未停服", "未安装"))
+    assert all(word in second for word in ("存储切换", "总会", "未验证", "不代表回退会失败"))
+    assert "自动导回" in last and "export-back" in last and "再安装" in last
+    assert shlex.split(last.split("命令：", 1)[1]) == [
+        str(prefix / "bin/my-agent-preview"), "update", "--package", str(package),
+    ]
+
+
+@pytest.mark.parametrize(("prefix", "package"), [
+    ("relative", "/bad/old.run"),
+    ("/bad/\x1b", "/bad/old.run"),
+    ("/bad", "/bad/a\nb.run"),
+    ("/bad", "~/old.run"),
+])
+def test_check_omits_command_if_paths_are_uncertain(monkeypatch, capsys, prefix, package):
+    lines = _offline_refusal(monkeypatch, capsys, Path(prefix), Path(package)).splitlines()
+    assert len(lines) == 3
+    assert "去掉 --check" in lines[-1] and "export-back" in lines[-1]
+    assert all("/" not in line and line.isprintable() for line in lines)
+
+
+def test_export_still_required_after_real_mode_retry(monkeypatch, capsys):
+    text = _offline_refusal(monkeypatch, capsys, Path("/app"), Path("/old.run"), check=False)
+    assert text == "storage_export_required：已有第三代运行库或待完成交接，须由已安装的新版先执行 export-back，暂不能回退。\n"
+
+
+def test_wal_check_keeps_its_own_repair_step(monkeypatch, capsys):
+    text = _offline_refusal(monkeypatch, capsys, Path("/app"), Path("/old.run"), reason="storage_wal_incomplete")
+    assert text == (
+        "storage_wal_incomplete：数据库日志与索引缺少一项。本次只检查，未停服或安装。"
+        "正式更新须先通过停服前检查，才能停服修复并重新核实数据。\n"
+    )
