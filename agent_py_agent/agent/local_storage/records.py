@@ -54,6 +54,7 @@ from ..common.nofollow_fs import (
 )
 from ..common.sharded_dir_routing import confirm_and_mark_legacy_flat_empty, ensure_routing_manifest
 from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_ENTRIES
+from .body_chunks import has_body_evidence, read_stored_body
 from .diagnostics import local_store_stage
 from .events import EVENTS_DB_IDENTITY_KEY
 from .models import PREVIEW_CHARS, LocalSearchResult
@@ -188,7 +189,7 @@ class _LocalStoreRecordHelpers:
         with self._connection() as conn:
             ticket = self._short_body_ticket_in(conn)
             columns = ("*" if ticket else
-                       "id, content_hash, metadata_json, content_path, content_preview")
+                       "id, content_hash, metadata_json, content_path, content_preview, created_at, updated_at")
             row = conn.execute(f"SELECT {columns} FROM records WHERE id = ?", (record.record_id,)).fetchone()
         if row is None:
             return False
@@ -207,10 +208,23 @@ class _LocalStoreRecordHelpers:
             fresh = conn.execute("SELECT * FROM records WHERE id=?", (row["id"],)).fetchone()
             return fresh is not None and all(row[k] == fresh[k] for k in fresh.keys() if k in row.keys())
 
+    def _db_body(self, row, compare_to=None):
+        with self._passive_connection() as conn:
+            return read_stored_body(conn, row, text=compare_to is None, compare_to=compare_to)
+
+    def _fallback_content(self, row, compare_to=None):
+        body = self._db_body(row, compare_to)
+        if compare_to is None:
+            return row["content_preview"] if body is None else body.text
+        return row["content_preview"] == compare_to if body is None else body.matches
+
     def _vanished_short_body(self, row, exc):
-        if (not exc.unlinked_during_open
-                or managed_body(self, row) is None or complete_preview(row) is None):
+        if not exc.unlinked_during_open or managed_body(self, row) is None:
             return False
+        if complete_preview(row) is None:
+            with self._passive_connection() as conn:
+                if not has_body_evidence(conn, row["id"]):
+                    return False
         # 只把确认消失的托管完整正文按缺件读；持票前台还须在返回前复核票和原行。
         try:
             with self._open_content(row["content_path"]):
@@ -221,15 +235,17 @@ class _LocalStoreRecordHelpers:
     # LLM: 原_read_content的文件存在/preview及errors=replace语义不变；逐块比实际字符，不能仅相信hash而漏掉坏正文文件。
     # 函数用途: 验证派生正文与canonical投影完全一致，内存只多一块，不生成完整返回正文。
     def _content_matches(self, row, content: str) -> bool:
+        if row["content_path"] == "" and (body := self._db_body(row, content)) is not None:
+            return body.matches
         try:
             with self._open_content(row['content_path']) as handle:
                 return _content_stream_matches(handle, content)
         except FileNotFoundError:
-            return row['content_preview'] == content
+            return self._fallback_content(row, content)
         except NoFollowPathError as exc:
             if not self._vanished_short_body(row, exc):
                 raise
-            return row["content_preview"] == content
+            return self._fallback_content(row, content)
 
     def _open_content(self, stored_path: str):
         path = self._resolve_content_path(stored_path)
@@ -277,15 +293,17 @@ class _LocalStoreRecordHelpers:
 
     def _read_content_and_path(self, row):
         """在同一次读取中确定路径是否能交给读者；不改库中原路径或旧版缺件回退。"""
+        if row["content_path"] == "" and (body := self._db_body(row)) is not None:
+            return body.text, ""
         try:
             with self._open_content(row["content_path"]) as handle:
                 return handle.read(), row["content_path"]
         except FileNotFoundError:
-            return row["content_preview"], ""
+            return self._fallback_content(row), ""
         except NoFollowPathError as exc:
             if not self._vanished_short_body(row, exc):
                 raise
-            return row["content_preview"], ""
+            return self._fallback_content(row), ""
 
     def _content_file(self, record_id: str) -> Path:
         ident = str(record_id)

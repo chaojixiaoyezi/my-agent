@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2107,
+  "count": 2108,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8762,6 +8762,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "防长跑进程随历史租户数无界增长(审计 #16)。真·活跃且在限流中的租户是工作集不是泄漏,保留。"
+    },
+    {
+      "name": "LS_BODY_CHUNK_BYTES",
+      "file": "agent_py_agent/agent/local_storage/body_chunks.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "其它",
+      "description": "每块上限 64 KiB：限制 SQLite 单行读取峰值，又能避免中等正文需要大量小行。"
     },
     {
       "name": "FTS_UPGRADE_CATCHUP_MAX_MS",

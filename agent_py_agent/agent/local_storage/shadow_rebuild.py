@@ -40,6 +40,7 @@ from ..settings.defaults import (
     DEFAULT_LOCAL_STORE_SHADOW_REBUILD_OWNER_QUIET_SECONDS,
 )
 from . import schema
+from .body_chunks import has_body_evidence, read_stored_body
 from .cold_segment_engine import file_stamp
 from .maintenance import (
     _FTS_TABLES,
@@ -567,18 +568,24 @@ def _body_still_missing(db, conn, files_dir):
             or type(previous.get("content_path")) is not str):
         return False
     stored = previous["content_path"]
-    row = conn.execute("SELECT id,content_path FROM records WHERE id=?", (previous["id"],)).fetchone()
-    if row is None or row[1] != stored:
+    fields = ("id", "content_path", "content_hash", "created_at", "updated_at")
+    values = conn.execute("SELECT id,content_path,content_hash,created_at,updated_at FROM records WHERE id=?",
+                          (previous["id"],)).fetchone()
+    if values is None or values[1] != stored:
         return False
+    row = dict(zip(fields, values, strict=True))
     if not stored:
-        return True
+        return read_stored_body(conn, row, text=False) is None
     records = _OfflineRecords(db.parent, files_dir)
-    path = _fts_managed_path(records, {"id": row[0], "content_path": stored})
+    path = _fts_managed_path(records, row)
     try:
         with records._open_content(stored) as handle:
             return _same_file_stamp(path, _shadow_body_stamp(handle), previous.get("body_stamp"))
     except FileNotFoundError:
-        return True
+        return read_stored_body(conn, row, text=False) is None
+
+
+_ABSENT_BODY = object()
 
 
 def _shadow_body_stamp(handle):
@@ -590,7 +597,7 @@ def _shadow_fts_body(records, row, window):
     if window is not None:
         window.check()
     if row["content_path"] == "":
-        return None, None
+        return None, _ABSENT_BODY
     try:
         _fts_managed_path(records, row)
         with records._open_content(row["content_path"]) as handle:
@@ -605,13 +612,16 @@ def _shadow_fts_body(records, row, window):
             if _shadow_body_stamp(handle) != stamp:
                 return None, None
     except FileNotFoundError:
-        return None, None
+        return None, _ABSENT_BODY
     except OSError as error:
         raise RuntimeDatabaseDeferred("shadow_background_fts_body_unreadable",
                                       effect_outcome="not_started") from error
 
+    return _decode_shadow_source(encoded, row["content_hash"], stamp)
+
+
+def _decode_shadow_source(encoded, expected, stamp):
     # 受管写入按 UTF-8 原文本记摘要，文件可能把 LF 写成宿主换行。仅以权威摘要接管正文。
-    expected = row["content_hash"]
     if hashlib.sha256(encoded).hexdigest() != expected:
         canonical = encoded.replace(b"\r\n", b"\n")
         if hashlib.sha256(canonical).hexdigest() != expected:
@@ -621,6 +631,25 @@ def _shadow_fts_body(records, row, window):
         return encoded.decode("utf-8"), stamp
     except UnicodeDecodeError:
         return None, stamp
+
+
+def _shadow_source_body(conn, records, row, window):
+    # Keep the old file checks and legacy FTS policy for existing/changing physical files.
+    # Read the exact shadow candidate connection, never a reopened live DB from another epoch.
+    content, stamp = _shadow_fts_body(records, row, window)
+    if stamp is not _ABSENT_BODY:
+        return content, stamp
+    body = read_stored_body(conn, row, raw=True, text=False, check=window.check if window is not None else None)
+    if body is None:
+        return None, None
+    # Shadow FTS historically retains raw CR/LF when that matches the authoritative row hash,
+    # unlike foreground TextIOWrapper. Use the same old decoding on either physical source.
+    original, _ = _decode_shadow_source(body.raw, row["content_hash"], None)
+    if original is None:
+        # Even a legacy replacement-decoded body has positive complete bytes; do not pass a
+        # truncated or unrelated historical FTS string through as the whole value.
+        original = body.raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    return original, None
 
 
 def _record_page(conn, projection, table, after):
@@ -706,13 +735,14 @@ def _index_fts_page(conn, records, after, window):
     # 影子只由仍在 records 的行驱动。已启用域的完整预览优先于旧 FTS 文本；
     # 事务外的擦除由原库 watcher 阻断该快照发布。
     inline = schema._read_local_state(conn, SHORT_BODY_CURSOR) is not None
-    projection = "rowid,id,title,content_path,content_preview,content_hash"
+    projection = "rowid,id,title,content_path,content_preview,content_hash,created_at,updated_at"
     with conn, closing(_record_page(conn, projection, "records", after)) as rows:
         for row in rows:
-            if inline and managed_body(records, row) is not None and complete_preview(row) is not None:
+            if (inline and managed_body(records, row) is not None and complete_preview(row) is not None
+                    and not has_body_evidence(conn, row["id"])):
                 content, body_stamp = row["content_preview"], None
             else:
-                content, body_stamp = _shadow_fts_body(records, row, window)
+                content, body_stamp = _shadow_source_body(conn, records, row, window)
             title = _fts_index_text(row["title"])
             text = _legacy_fts_text(conn, row, body_stamp, aligned) if content is None else _fts_index_text(content)
             # FTS5 接受整篇正文；按条数和字节切片，允许单篇完整文本独占一批。
@@ -834,14 +864,14 @@ def _verify_fts(conn, records, *, window=None):
         raise ValueError("shadow_fts_coverage_mismatch")
     conn.row_factory = sqlite3.Row
     with closing(conn.execute(
-            "SELECT r.rowid,r.id,r.title,r.content_path,r.content_preview,r.content_hash,"
+            "SELECT r.rowid,r.id,r.title,r.content_path,r.content_preview,r.content_hash,r.created_at,r.updated_at,"
             "f.title AS fts_title,f.content,f.id AS fts_id "
             "FROM records r LEFT JOIN records_fts f ON r.rowid=f.rowid "
             "WHERE r.content_preview<>'' OR r.title<>'' ORDER BY r.rowid LIMIT ?",
             (SHADOW_REBUILD_FTS_SAMPLE_COUNT,),
     )) as samples:
         for row in samples:
-            content, _ = _shadow_fts_body(records, row, window)
+            content, _ = _shadow_source_body(conn, records, row, window)
             # 缺失外部正文已在转换事务内逐行回读比较；这里再核行身份及原文本仍可检索。
             indexed = row["content"] if content is None else _fts_index_text(content)
             if (row["fts_id"] != row["id"] or row["fts_title"] != _fts_index_text(row["title"])

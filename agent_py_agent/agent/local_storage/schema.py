@@ -31,6 +31,7 @@ from ..io.sqlite_scope import (
 )
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, suppress_close_checkpoint
 from ..settings.defaults import MAX_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
+from .body_chunks import LS_BODY_CHUNK_BYTES
 from .diagnostics import LocalStoreConnectionTimingStack, local_store_stage
 from .events import (
     _LOCAL_CONNECTION_TIMEOUT,
@@ -113,6 +114,20 @@ _BASE_SCHEMA_SQL = (
         created_at REAL NOT NULL
     )
     """,
+    # 64 KiB keeps individual ordered reads small and avoids a separate file/lock per chunk.
+    """CREATE TABLE IF NOT EXISTS ls_body_revision (
+           record_id TEXT NOT NULL, revision BLOB NOT NULL,
+           total_length_bytes INTEGER NOT NULL CHECK(total_length_bytes >= 0),
+           total_chars INTEGER NOT NULL CHECK(total_chars >= 0),
+           sha256 TEXT NOT NULL, chunk_count INTEGER NOT NULL CHECK(chunk_count >= 0),
+           state TEXT NOT NULL, PRIMARY KEY(record_id, revision)
+       ) WITHOUT ROWID""",
+    f"""CREATE TABLE IF NOT EXISTS ls_body (
+           record_id TEXT NOT NULL, revision BLOB NOT NULL,
+           chunk_no INTEGER NOT NULL CHECK(chunk_no >= 0),
+           bytes BLOB NOT NULL CHECK(typeof(bytes) = 'blob' AND length(bytes) <= {LS_BODY_CHUNK_BYTES}),
+           PRIMARY KEY(record_id, revision, chunk_no)
+       ) WITHOUT ROWID""",
 )
 
 # LLM: S2-1：本库事件身份只在缺行时生成一次随机值，之后不变；随结构摘要变化，存量库下次打开时补一次，不需要迁移。

@@ -33,6 +33,7 @@ from ..common.json_io import _sync_parent_directory, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir, unlink_file_beneath
 from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_db.maintenance import execute_runtime_statement
+from .body_chunks import BodyReadError, has_body_evidence, read_stored_body, stored_byte_length
 from .candidate_paths import local_store_candidate_path_allowed
 from .event_segment_proofs import (
     EVENT_SEGMENT_VERIFY_KEY,
@@ -548,22 +549,30 @@ class LocalStoreMaintenanceMixin:
             while True:
                 where = "WHERE (updated_at, rowid) < (?, ?)" if position else ""
                 rows = conn.execute(
-                    f"""SELECT rowid, updated_at, id, source_type, source_id, title, content_path,
+                    f"""SELECT rowid, updated_at, created_at, id, source_type, source_id, title, content_path,
                                content_hash, content_preview
                         FROM records {where} ORDER BY updated_at DESC, rowid DESC LIMIT 128""",
                     position,
                 ).fetchall()
                 for row in rows:
                     path = self._resolve_content_path(row["content_path"])
-                    if path.exists():
+                    if path.exists() and (row["content_path"] or not has_body_evidence(conn, row["id"])):
                         continue
-                    if ("content_preview" in row.keys() and "content_hash" in row.keys()
+                    reason = None
+                    if "created_at" in row.keys() and "content_hash" in row.keys():
+                        try:
+                            if read_stored_body(conn, row, text=False) is not None:
+                                continue
+                        except BodyReadError as exc:
+                            reason = exc.reason
+                    if (reason is None and "content_preview" in row.keys() and "content_hash" in row.keys()
                             and managed_body(self, row) is not None and complete_preview(row) is not None):
                         continue
-                    missing.append({
-                        "id": row["id"], "source_type": row["source_type"], "source_id": row["source_id"],
-                        "title": row["title"], "content_path": str(path),
-                    })
+                    item = {"id": row["id"], "source_type": row["source_type"], "source_id": row["source_id"],
+                            "title": row["title"], "content_path": str(path) if row["content_path"] else ""}
+                    if reason is not None:
+                        item["reason"] = reason
+                    missing.append(item)
                     if limit > 0 and len(missing) >= limit:
                         return missing
                 if len(rows) < 128:
@@ -2477,8 +2486,14 @@ def _fts_prepare(store):
         before = _rebuild_body_version(path)
         row_cost = sum(len(_rebuild_content_bytes(value)) for value in values)
         # replacement解码的每个源字节最多成为三个UTF8字节，先限制原完整读取叶。
-        body_bound = (3 * path.stat().st_size if before[0] == 'present'
-                      else len(_rebuild_content_bytes(row['content_preview'])))
+        if before[0] == 'present':
+            body_bound = 3 * path.stat().st_size
+        else:
+            # Never spend the whole missing-file read on a preview-sized budget.
+            with store._passive_connection() as reader:
+                byte_length = stored_byte_length(reader, row)
+            body_bound = (len(_rebuild_content_bytes(row['content_preview'])) if byte_length is None
+                          else 3 * byte_length)
         if consumed + row_cost + body_bound > max_bytes:
             if not selected:
                 raise _FtsByteBudget(row_cost + body_bound, max_bytes, 'body')

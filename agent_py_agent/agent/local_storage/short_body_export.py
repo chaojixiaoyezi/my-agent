@@ -20,6 +20,7 @@ from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES
 from ..io.readonly_sqlite import _projection_directory, _regular_file_stat, _verify_sidefiles
 from ..io.sqlite_pool import open_budgeted_sqlite
 from . import short_body_inventory as inventory
+from .body_chunks import read_stored_body, stored_byte_length
 from .events import read_events_db_identity
 from .fts_downgrade_flat import _STATE_KEY
 from .records import SHORT_BODY_CURSOR, _LocalStoreRecordHelpers, complete_preview, managed_body
@@ -201,6 +202,16 @@ def _observe(fd, name):
                              info.st_size, info.st_mtime_ns, info.st_ctime_ns])
 
 
+def _export_source(conn, row, *, size_only=False):
+    # A source for an already-admitted, matching inventory entry. Never enroll a new one here.
+    body = read_stored_body(conn, row, raw=not size_only, text=False)
+    if body is not None:
+        return body.length if size_only else body.raw
+    raw = complete_preview(row)
+    _require(raw is not None, "INVENTORY_CHANGED")
+    return len(raw) if size_only else raw
+
+
 def _restore_page(conn, store, rows, token, pending, writing, digest, result):
     # 页内复用桶 fd；登记时见到的旧件只做不跟随的 stat，绝不开正文、改权限或动链接。
     # 旧件身份随页意图先于任何暂存提交，续做不能把自己先前暂存的件重归为旧件。
@@ -217,7 +228,8 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
             changed = current != row["version"]
             path = managed_body(store, row)
             raw = None if changed else complete_preview(row)
-            _require(path is not None and (changed or raw is not None), "INVENTORY_CHANGED")
+            _require(path is not None and (changed or raw is not None or stored_byte_length(conn, row) is not None),
+                     "INVENTORY_CHANGED")
             if path.parent not in directories:
                 try:
                     fd = open_directory_beneath(store.root, path.parent.relative_to(store.root).parts,
@@ -243,9 +255,13 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
                     present = stamp
             if present is not None:
                 _require(present == stamp, "PRESENT_CHANGED")
-                inventory.note(result, "reexternalized" if changed else inventory.reason_for(target, raw), rid)
+                # A pre-existing leaf is never opened or overwritten. Do not claim byte equality
+                # from its size when the legacy short-preview proof does not apply.
+                reason = ("reexternalized" if changed else "preexisting_unverified" if raw is None
+                          else inventory.reason_for(target, raw))
+                inventory.note(result, reason, rid)
             else:
-                missing.append((rid, fd, path.name, raw, target, row["updated_at"]))
+                missing.append((rid, fd, path.name, row, target))
             # 未改写行保持旧批次的摘要格式；跳过的改写行另绑定当前记录版本。
             evidence = [rid, row["version"].hex(), present]
             if changed:
@@ -254,12 +270,13 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
         page_digest = digest.hexdigest()
         if writing:
             nonce = _intent(conn, token, page_digest, rows, pending)
-        for rid, fd, name, raw, target, updated_at in missing:
+        for rid, fd, name, row, target in missing:
+            raw = _export_source(conn, row)
             temp = None
             if writing:
                 key = f"{token}:{nonce}:{page_digest}:{rid}".encode()
                 temp = ".export-local-" + hashlib.sha256(key).hexdigest()
-            _publish(fd, name, raw, temp, target, updated_at)
+            _publish(fd, name, raw, temp, target, row["updated_at"])
             result["restored"] += 1
 
 
@@ -377,7 +394,7 @@ def workspace_capacity(root, workspace, epoch, disk_for):
                         if row["id"] == pending[1]:
                             stamp = inventory.pending_stamp(cursor, row)
                     if row["id"] is not None and inventory.version(row) == stamp:
-                        _capacity_body(store, row, folders, missing_dirs, stack, disk_for)
+                        _capacity_body(conn, store, row, folders, missing_dirs, stack, disk_for)
             after, seen = rows[-1]["rowid"], seen + len(rows)
         _require(seen == cursor["entries"], "INVENTORY_CHANGED")
         if pending_rid is not None:
@@ -385,12 +402,12 @@ def workspace_capacity(root, workspace, epoch, disk_for):
                                "FROM records WHERE rowid=? AND id=?", (pending_rid, pending[1])).fetchone()
             if row is not None and inventory.version(row) == inventory.pending_stamp(cursor, row):
                 with ExitStack() as stack:
-                    _capacity_body(store, row, {}, missing_dirs, stack, disk_for)
+                    _capacity_body(conn, store, row, {}, missing_dirs, stack, disk_for)
 
 
-def _capacity_body(store, row, folders, missing_dirs, stack, disk_for):
+def _capacity_body(conn, store, row, folders, missing_dirs, stack, disk_for):
     path, raw = managed_body(store, row), complete_preview(row)
-    _require(path is not None and raw is not None, "INVENTORY_CHANGED")
+    _require(path is not None and (raw is not None or stored_byte_length(conn, row) is not None), "INVENTORY_CHANGED")
     parts = path.parent.relative_to(store.root).parts
     if parts not in folders:
         directory, new_dirs = path.parent, []
@@ -420,7 +437,7 @@ def _capacity_body(store, row, folders, missing_dirs, stack, disk_for):
     fd, add_file = folders[parts]
     target = _observe(fd, path.name)[0] if fd is not None else None
     if target is None:
-        add_file(len(raw))
+        add_file(_export_source(conn, row, size_only=True))
     # 新补正文、或中断在 link 与补旁锁之间的双链接，才可能再建一个空旁锁。
     if (target is None or target.st_nlink == 2) and (fd is None or _observe(fd, path.name + ".lock")[0] is None):
         add_file(0)

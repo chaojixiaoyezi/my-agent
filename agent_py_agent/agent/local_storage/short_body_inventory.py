@@ -7,6 +7,7 @@ import os
 import stat
 
 from ..common.nofollow_fs import open_directory_beneath
+from .body_chunks import row_revision as version
 from .records import SHORT_BODY_CURSOR, complete_preview, managed_body
 from .schema import _read_local_state, _write_local_state
 from .short_body_ticket import CLOSED_KEY
@@ -19,12 +20,6 @@ def start(conn, cursor):
         rid INTEGER PRIMARY KEY, version BLOB NOT NULL, present TEXT)""")
     conn.execute("DELETE FROM metadata WHERE key=?", (CLOSED_KEY,))
     cursor.update(inventory=1, entries=0, skipped={}, samples={})
-
-
-def version(row):
-    # 不写入正文或可供开文件的路径。SQLite 可重用最高 rowid，仍要复核记录身份和版本。
-    data = [row[k] for k in ("id", "content_path", "content_hash", "created_at", "updated_at")]
-    return hashlib.sha256(json.dumps(data).encode()).digest()
 
 
 def _track(conn, cursor, row, inline):
