@@ -46,6 +46,7 @@ from ..io.sqlite_connection import (
     sqlite_error_details,
 )
 from ..io.sqlite_pool import open_budgeted_sqlite
+from ..io.sqlite_schema import schema_fingerprint
 from ..io.sqlite_scope import (
     SQLiteCommitDurability,
     ensure_private_sqlite_birth,
@@ -57,9 +58,11 @@ from ..io.sqlite_scope import (
 from ..runtime_db.repository import RuntimeRepository
 from ..runtime_db.schema import runtime_db_path
 from ..runtime_db.storage_generation import EXPORT_TOKEN_KEY, storage_headers
+from .owner_state_row_schema import DDL as _FR_DDL
 
 _LOG = logging.getLogger(__name__)
 _FILE = "owner_state.sqlite3"
+_FR_FINGERPRINT = schema_fingerprint(("owner_state.file_rows.v1", _FR_DDL))
 _PREPARE = "owner_state_preparing"
 _WITNESS = "owner_state_epoch"
 _MISSING = "OWNER_STATE_MISSING_WITH_WITNESS"
@@ -79,9 +82,9 @@ _ROUTE_SLOTS: dict[Path, dict] = {}
 
 
 class OwnerStateError(RuntimeError):
-    def __init__(self, code: str):
+    def __init__(self, code: str, *, detail: str | None = None):
         self.code = code
-        super().__init__(code)
+        super().__init__(code if detail is None else f"{code}: {detail}")
         if code == _MISSING:
             _LOG.error("%s: 见证存在，暂停导入；需核对并恢复同户、同代的状态库与日志", code)
 
@@ -733,6 +736,66 @@ def _init(db, epoch):
         domain TEXT REFERENCES meta(domain), source TEXT, dev INTEGER, ino INTEGER, size INTEGER,
         mtime_ns INTEGER, sha256 TEXT, row_count INTEGER, digest TEXT, phase TEXT NOT NULL,
         PRIMARY KEY(domain,source)) WITHOUT ROWID""")
+    _install_file_row_step(db)
+
+
+def _file_row_schema_current(db):
+    try:
+        row = db.execute("SELECT fingerprint FROM fr_schema WHERE step=1").fetchone()
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such table: fr_schema":
+            raise
+        return False
+    if row != (_FR_FINGERPRINT,):
+        # 指纹不符和缺少步骤不能混同，不能给未知结构重新盖章。
+        raise OwnerStateError("OWNER_STATE_FR_SCHEMA_MISMATCH", detail="未改动；须核实本户已记录的结构版本后再安装。")
+    return True
+
+
+def _create_file_row_tables(db):
+    for statement in _FR_DDL:
+        db.execute(statement)
+
+
+def _install_file_row_step(db):
+    # 加表与盖章同事务；两个安装者同时发现缺席时，靠取得写票后的二次检查收敛。
+    if not db.in_transaction:
+        raise OwnerStateError("OWNER_STATE_FR_TRANSACTION_REQUIRED")
+    if _file_row_schema_current(db):
+        return False
+    _create_file_row_tables(db)
+    db.execute("INSERT INTO fr_schema(step,fingerprint) VALUES(1,?)", (_FR_FINGERPRINT,))
+    return True
+
+
+def _confirmed_file_row_ticket(owner):
+    ticket = _read_ticket(owner) if owner.runtime_id else None
+    if not ticket or not ticket.published:
+        raise OwnerStateError("OWNER_STATE_NOT_CONFIRMED")
+    return ticket
+
+
+@contextmanager
+def _file_row_snapshot(owner, ticket):
+    with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True, require_private_directory=False) as db:
+        db.execute("BEGIN")
+        if db.execute("SELECT epoch FROM owner_header WHERE id=1").fetchone() != (ticket.epoch,):
+            raise OwnerStateError(_MISSING)
+        yield db
+        owner.check()
+        owner.state_file(ticket)
+
+
+def install_file_row_schema(root: Path) -> bool:
+    """只升级当前已取得见证的户。重复安装仅查固定头和指纹，不进入写车道。"""
+    root = Path(root)
+    with _owner(root) as owner:
+        ticket = _confirmed_file_row_ticket(owner)
+        with _file_row_snapshot(owner, ticket) as db:
+            if _file_row_schema_current(db):
+                return False
+        with sqlite_owner_lane(root), _state(owner, ticket, write=True) as (db, _):
+            return _install_file_row_step(db)
 
 
 def _status(db, domain, ticket):
@@ -1023,6 +1086,9 @@ def _activate(root, domain, *, workspace=None):
         with _state(owner, ticket, write=True) as (db, empty):
             if empty:
                 _init(db, ticket.epoch)
+            else:
+                # 只在既有维护事务补结构，不让 K1a 的前台 CAS 等待建表。
+                _install_file_row_step(db)
             current = _status(db, domain, ticket)
             if db.execute("SELECT 1 FROM meta WHERE state='exporting' LIMIT 1").fetchone():
                 raise OwnerStateError("OWNER_STATE_EXPORT_PENDING")
