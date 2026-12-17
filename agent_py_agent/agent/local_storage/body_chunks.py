@@ -163,7 +163,7 @@ def has_body_evidence(conn, ident):
     return any(_has_record(conn, t, ident) for t in _tables(conn))
 
 
-def _manifest(conn, row):
+def _manifest_in(conn, row):
     tables = _tables(conn)
     ident = row["id"]
     if "ls_body_revision" not in tables or not _has_record(conn, "ls_body_revision", ident):
@@ -186,6 +186,17 @@ def _manifest(conn, row):
             or not isinstance(digest, str) or len(digest) != 64):
         raise BodyReadError("LS_BODY_HASH_MISMATCH")
     return revision, length, chars, digest, count
+
+
+def _manifest(conn, row):
+    header = _manifest_in(conn, row)
+    if isinstance(row, SelectedBodyRow) and row.connection is not conn:
+        # The verified passive view may be newer. Neither its absence nor its header
+        # can replace a different source in the snapshot that actually selected the row.
+        # Only metadata is compared here. Body bytes still require the verified reader.
+        if not row.connection.in_transaction or _manifest_in(row.connection, row) != header:
+            raise BlockingIOError("LS_BODY_READ_SNAPSHOT_CHANGED: 正文来源在读取期间发生变化，请重新读取记录。")
+    return header
 
 
 def stored_byte_length(conn, row):
