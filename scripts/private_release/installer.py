@@ -12,6 +12,7 @@ import json
 import math
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -22,6 +23,7 @@ import tempfile
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from typing import NamedTuple
 
 SCHEMA = "my-agent.private-release.v1"
 MARKER = ".my-agent-private-install.json"
@@ -288,7 +290,7 @@ def _wait_for_processes(targets, timeout):
 # LLM: 在原服务停止命令之后调用（旧CLI失败/超时亦然）；先同uid无tty包装器再子进程，超时才KILL，未退出不谎报成功。
 #   休眠包装脚本另经/proc直接发现；本轮父子关系已变的旧PPID与安装器祖先链不经直接扫描升级为目标，留给最终安装阻断。
 # 函数用途: 清理本安装残留旧解释器并打印PID/PPID/命令行，返回原诊断供更新回执使用。
-def cleanup_orphan_background_processes(prefix: Path, *, timeout: float = 1.5) -> list[dict]:
+def cleanup_orphan_background_processes(prefix: Path, *, timeout: float = 1.5, stopped=()) -> list[dict]:
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout < 0:
         raise ValueError('进程清理超时必须是非负有限数')
     prefix = prefix.resolve()
@@ -299,6 +301,7 @@ def cleanup_orphan_background_processes(prefix: Path, *, timeout: float = 1.5) -
     sleeping = _sleeping_wrapper_targets(prefix, _installer_ancestors() | moved | set(targets))
     wrappers = [row for row in map(_process_details, sleeping) if row is not None]
     targets = {**sleeping, **targets}
+    _recheck_stopped_services(stopped, targets)
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for pid, identity in targets.items():
             _signal_process(pid, identity, sig)
@@ -1183,14 +1186,195 @@ def _update_service_paths(prefix):
     return gateway_paths_from_root(runtime_paths_for_agent(config, owner.home_dir, scoped)['gateway_workspace'])
 
 
-# LLM: 只读原PID记录及内核生存事实，复用原身份检查，不从状态文案猜活进程。
-# 函数用途: 确认更新前某个准确服务是否在运行。
-def _service_alive(path):
-    from agent_py_agent.agent.gateway_parts import is_pid_alive
-    from agent_py_agent.agent.gateway_parts.daemon_control import get_running_pid
+def _update_service_record(path):
+    """复用私有文件快照。只读本人单链接记录；缺失、不可读、不是本人是三种不同情形。"""
+    from agent_py_agent.agent.common.nofollow_fs import read_bytes_snapshot_beneath
 
-    pid = get_running_pid(path)
-    return bool(pid and is_pid_alive(pid))
+    snap = read_bytes_snapshot_beneath(path.parent, (path.name,), max_bytes=4 << 20, require_dir_fd=True)
+    if snap is None:
+        return {}, None
+    info = snap.stat
+    parent = path.parent.lstat()
+    if (snap.parents != ((parent.st_dev, parent.st_ino),) or parent.st_uid != os.getuid()
+            or info.st_uid != os.getuid() or info.st_mode & 0o022
+            or not 0 < info.st_mtime_ns <= time.time_ns()):
+        raise ValueError('服务记录属主、权限或写入时间无法核实')
+    record = json.loads(snap.content)
+    if not isinstance(record, dict):
+        raise ValueError('服务记录不是 JSON 对象')
+    return record, (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, snap.parents, snap.changed_ns)
+
+
+def _service_alive(path, snapshot=None):
+    from agent_py_agent.agent.common.process_identity import linux_process_exited
+    from agent_py_agent.agent.gateway_parts import is_pid_alive
+    from agent_py_agent.agent.gateway_parts.daemon_control import check_running_pid_record
+
+    # 保存同一份出生记录，不让发现逻辑先删掉换代记录。不把读取失败或活着的另一代当空槽。
+    try:
+        record, stamp = snapshot if snapshot is not None else _update_service_record(path)
+        if stamp is None:
+            return False
+        pid = record.get('pid')
+        if type(pid) is not int or not 1 < pid <= 2**31 - 1:
+            raise ValueError('服务 PID 无效')
+        observed = check_running_pid_record(record)
+        if observed.load_error is not None:
+            raise ValueError('无法核实进程身份')
+        if linux_process_exited(pid) or not is_pid_alive(pid):
+            return False
+        if observed.pid == pid:
+            return True
+    except (OSError, ValueError, OverflowError, RuntimeError) as error:
+        raise ValueError(f'无法核实原服务记录 {path.name}，已保留记录，请核对原服务状态') from error
+    raise ValueError(f'原服务记录 {path.name} 与当前进程不符，已保留记录，请核对原服务状态')
+
+
+class _ServiceRegistration(NamedTuple):
+    identity: dict
+    stamp: tuple
+    kernel: tuple
+
+
+def _verified_update_service(prefix, path):
+    from agent_py_agent.agent.gateway_parts.daemon_metadata import (
+        complete_process_identity,
+        process_identity_is_live,
+    )
+
+    try:
+        record, stamp = _update_service_record(path)
+        identity = complete_process_identity(record)
+        if (identity is None or type(identity['start_time']) is not int
+                or identity['host_id'] != identity['host_id'].strip()):
+            return None
+        pid = identity['pid']
+        if not 1 < pid <= 2**31 - 1 or pid in (os.getpid(), os.getppid()):
+            return None
+        # 1208 的适配器和网关共用 PID 写入器，故适配器还必须有相同出生代次的角色记录。
+        if path.name == 'supervisor.pid':
+            if record.get('kind') != 'my-agent-supervisor':
+                return None
+        elif record.get('kind') != 'my-agent-gateway':
+            return None
+        elif path.name == 'adapter.pid':
+            state, _ = _update_service_record(path.with_name('adapter_state.json'))
+            if (state.get('kind') != 'my-agent-adapter' or type(state.get('pid')) is not int or state['pid'] != pid
+                    or type(state.get('start_time')) is not int or state['start_time'] != identity['start_time']
+                    or state.get('host_id', identity['host_id']) != identity['host_id']):
+                return None
+        elif path.name == 'gateway.pid':
+            argv = record.get('argv')
+            if not isinstance(argv, list) or ('gateway', 'run') not in zip(argv, argv[1:], strict=False):
+                return None
+        else:
+            return None
+        executable = (prefix / 'current/runtime/bin/python3').resolve(strict=True)
+        if not executable.is_relative_to(prefix.resolve() / 'releases'):
+            return None
+        kernel = _process_identity(pid)
+        if (kernel != (os.getuid(), str(executable), str(identity['start_time']), 0)
+                or process_identity_is_live(identity) is not True):
+            return None
+        return _ServiceRegistration(identity, stamp, kernel)
+    except (OSError, ValueError, OverflowError, RuntimeError):
+        return None
+
+
+def _bind_update_service(stack, prefix, path, registration=None):
+    """在 systemd 或旧 CLI 可能移除登记之前，固定原服务的一代，句柄始终不换。"""
+    registration = registration or _verified_update_service(prefix, path)
+    if registration is None:
+        return None
+    try:
+        descriptor = _open_pidfd(registration.identity['pid'])
+        stack.callback(os.close, descriptor)
+        poll = select.poll()
+        poll.register(descriptor, select.POLLIN)
+        if _verified_update_service(prefix, path) == registration:
+            return registration, descriptor, poll
+    except (AttributeError, OSError, ValueError, OverflowError):
+        return None
+    return None
+
+
+def _bound_service_exited(binding, wait_ms):
+    # Linux 线程组退出（含待收尸）才可读。PID 文件消失、进程不可查、无效句柄都不是退出证明。
+    _, descriptor, poll = binding
+    events = poll.poll(wait_ms)
+    if not events:
+        return False
+    if (len(events) != 1 or events[0][0] != descriptor
+            or events[0][1] not in (select.POLLIN, select.POLLIN | select.POLLHUP)):
+        raise ValueError('原进程退出状态不可读')
+    return True
+
+
+def _stop_bound_service(prefix, path, binding):
+    registration, descriptor, _ = binding
+    try:
+        if _bound_service_exited(binding, 2000 if path.name == 'adapter.pid' else 0):
+            return True
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            if _verified_update_service(prefix, path) != registration:
+                return _bound_service_exited(binding, 0)
+            try:
+                _send_pidfd_signal(descriptor, sig)
+            except ProcessLookupError:
+                return _bound_service_exited(binding, 0)
+            if _bound_service_exited(binding, 10_000):
+                return True
+    except (OSError, ValueError, OverflowError):
+        return False
+    return False
+
+
+def _boot_ticks():
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK') // 10**9
+
+
+def _watchdog_start_window(root):
+    # CLI 的另一种退出码 2 是已登记 unit 启动失败，不能被迟到的进程掩盖。
+    if root is None or sys.platform != 'linux':
+        return None
+    try:
+        for name in ('supervisor_service.json', 'supervisor.pid'):
+            try:
+                (root / name).lstat()
+                return None
+            except FileNotFoundError:
+                pass
+        parent = root.lstat()
+        return time.time_ns(), _boot_ticks(), ((parent.st_dev, parent.st_ino),)
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _confirm_new_watchdog(prefix, root, window):
+    try:
+        end_tick = _boot_ticks()
+        deadline = time.monotonic() + 20
+        while time.monotonic() <= deadline:
+            try:
+                (root / 'supervisor_service.json').lstat()
+                return False
+            except FileNotFoundError:
+                pass
+            with ExitStack() as stack:
+                binding = _bind_update_service(stack, prefix, root / 'supervisor.pid')
+                if binding is not None:
+                    registration, _, poll = binding
+                    return (time.monotonic() <= deadline and registration.stamp[2] >= window[0]
+                            and registration.stamp[4] == window[2]
+                            and not poll.poll(0)
+                            and window[1] < registration.identity['start_time'] <= end_tick)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.2, remaining))
+        return False
+    except (AttributeError, OSError, ValueError):
+        return False
 
 
 # LLM: 维护锁原子发表，固定schema/TTL；恢复先撤锁，不把服务启动失败伪装成成功或永久维护。
@@ -1408,42 +1592,121 @@ def skill_link_preflight(prefix: Path) -> list[dict]:
 
 # LLM: 恢复/启动动作失败仍硬拒绝，失败文案沿原前缀追加等待说明与退出码；停服务改走下方有界停止。
 # 函数用途: 串行执行准确安装启动器的服务动作，不使用shell或按名字杀进程。
-def _run_update_commands(prefix, commands):
+def _run_update_commands(prefix, commands, *, root=None):
     launcher = str(prefix / 'bin' / 'my-agent-preview')
     for arguments in commands:
         waiting = _update_step_waiting(arguments)
         print(f"离线更新步骤：{' '.join(arguments[:2])}（{waiting}）", flush=True)
+        window = _watchdog_start_window(root) if arguments[:2] == ['gateway', 'supervisor-start'] else None
         result = subprocess.run([launcher, *arguments], timeout=6000, check=False)
+        if result.returncode == 2 and window is not None and _confirm_new_watchdog(prefix, root, window):
+            continue
         if result.returncode:
             hint = f"；可用 {launcher} gateway status 确认是否仍在冷启动" if arguments[:2] == ['gateway', 'start'] else ''
             raise ValueError('原实例服务控制未完成：' + ' '.join(arguments[:2])
                              + f"（{waiting}；退出码 {result.returncode}{hint}）")
 
 
-# LLM: 旧CLI可能卡在死host的后台进程记录上，停止命令子进程按固定上限收口；非零或超时只记录不中断，
-#   由调用方在遗留进程清理后按目标PID存活定夺。旧发行adapter stop补等确认退出；supervisor-stop允许旧CLI无此命令。
-# 函数用途: 串行执行离线更新的快速停止命令，返回未成功命令及其失败说明。
-def _run_update_stop_commands(prefix, commands):
+class _UpdateServiceTarget(NamedTuple):
+    path: Path
+    pid: int | None
+    stamp: tuple | None
+    active: bool
+    registration: _ServiceRegistration | None
+    binding: tuple | None
+
+
+def _stop_refusal(path, detail):
+    command = 'gateway supervisor-stop' if path.name == 'supervisor.pid' else f'{path.stem} stop'
+    return ValueError(f'原实例服务控制未完成：{command}（{detail}；原进程身份或退出未确认，未继续清理；请核对 {path.name}）')
+
+
+def _update_service_target(stack, prefix, path):
+    try:
+        record, stamp = _update_service_record(path)
+        active = _service_alive(path, (record, stamp))
+    except (OSError, ValueError, RuntimeError) as error:
+        raise _stop_refusal(path, '登记不可用') from error
+    registration = binding = None
+    if active and sys.platform == 'linux':
+        registration = _verified_update_service(prefix, path)
+        if registration is None or registration.stamp != stamp:
+            raise _stop_refusal(path, '原服务身份不符')
+        binding = _bind_update_service(stack, prefix, path, registration)
+    return _UpdateServiceTarget(path, record.get('pid'), stamp, active, registration, binding)
+
+
+def _original_slot(target):
+    snapshot = _update_service_record(target.path)
+    if snapshot[1] is not None and snapshot[1] != target.stamp:
+        raise _stop_refusal(target.path, '原服务登记已变')
+    return snapshot
+
+
+def _old_stop_needed(prefix, target):
+    # systemd 或前一个服务可能已正常停掉这一代。已退出不再交给旧 CLI，改指新进程则拒绝。
+    try:
+        snapshot = _original_slot(target)
+        stamp = snapshot[1]
+        if target.binding and _bound_service_exited(target.binding, 0):
+            return False
+        if stamp != target.stamp:
+            raise ValueError
+        if target.registration is not None:
+            if _verified_update_service(prefix, target.path) != target.registration:
+                if target.binding and _bound_service_exited(target.binding, 0):
+                    return False
+                raise ValueError
+        elif _service_alive(target.path, snapshot) != target.active:
+            raise ValueError
+        return target.active or stamp is None
+    except (OSError, ValueError, RuntimeError) as error:
+        raise _stop_refusal(target.path, '停止前原服务登记已变或无法读取') from error
+
+
+def _recheck_stopped_services(stopped, orphan_targets=()):
+    # 不把旧 PID 的新占用者交给遗留清理；原程序自行撤掉登记可以，但仅凭撤掉登记不能证明退出。
+    for _, detail, target in stopped:
+        try:
+            snapshot = _original_slot(target)
+            if target.pid in orphan_targets or _service_alive(target.path, snapshot):
+                raise ValueError
+        except (OSError, ValueError, RuntimeError) as error:
+            raise _stop_refusal(target.path, detail or '退出后登记变更') from error
+
+
+def _run_update_stop_commands(prefix, commands, targets):
     launcher = str(prefix / 'bin' / 'my-agent-preview')
-    failures = []
+    stopped = []
     for arguments in commands:
         waiting = _update_step_waiting(arguments)
         print(f"离线更新步骤：{' '.join(arguments[:2])}（{waiting}）", flush=True)
+        supervisor = arguments[:2] == ['gateway', 'supervisor-stop']
+        target = targets['supervisor' if supervisor else arguments[0]]
+        if not _old_stop_needed(prefix, target):
+            stopped.append((arguments[:2], '', target))
+            continue
         try:
             code = subprocess.run([launcher, *arguments], timeout=_UPDATE_STOP_COMMAND_TIMEOUT_SECONDS,
                                   check=False).returncode
         except subprocess.TimeoutExpired:
             code = None
-        if code == 0 or (arguments[:2] == ['adapter', 'stop'] and _wait_legacy_adapter_exited(prefix)):
+        if code == 0:
             continue
-        if arguments[:2] == ['gateway', 'supervisor-stop']:
+        if supervisor:
             print('Supervisor停止命令未成功，继续原服务停止与遗留进程核验（旧发行可能不支持该命令）')
-            continue
         outcome = f"{_UPDATE_STOP_COMMAND_TIMEOUT_SECONDS} 秒未返回" if code is None else f"退出码 {code}"
         if arguments[:2] == ['gateway', 'stop']:
             outcome += _update_blocking_sessions(prefix)
-        failures.append((arguments[:2], f"{waiting}；{outcome}"))
-    return failures
+        detail = f"{waiting}；{outcome}"
+        if target.active and (not target.binding or not _stop_bound_service(prefix, target.path, target.binding)):
+            raise _stop_refusal(target.path, detail)
+        stopped.append((arguments[:2], detail, target))
+        _recheck_stopped_services(stopped)
+    # 成功的旧命令也不能把稍后出现的新一代交给遗留清理。
+    for target in targets.values():
+        _original_slot(target)
+    return stopped
 
 
 # LLM: 仅在 gateway stop 失败后只读列出本安装各 owner（本地 TUI 主用户与飞书等渠道用户/群）登记表里仍非终态的托管后台会话；
@@ -1482,10 +1745,8 @@ def _update_blocking_sessions(prefix):
     return summary + (f"；另有 {unreadable} 条后台会话记录读取失败" if unreadable else "")
 
 
-# LLM: 只在遗留进程清理之后按原PID记录与内核存活判定；仅已确认退出的服务删陈旧PID/停止请求（共用的Gateway停止请求
-#   须Gateway与Supervisor都已退出），失败/超时的停止命令只有目标服务仍存活才沿原前缀拒绝，从而触发原回滚。
-# 函数用途: 收尾快速停服务：清掉已退出服务的陈旧记录，旧CLI假失败但进程已退时提示并放行。
 def _finish_update_stop(paths, failures):
+    _recheck_stopped_services(failures)
     supervisor_pid = paths.root / 'supervisor.pid'
     alive = {'gateway': _service_alive(paths.pid), 'adapter': _service_alive(paths.adapter_pid),
              'supervisor': _service_alive(supervisor_pid)}
@@ -1497,10 +1758,11 @@ def _finish_update_stop(paths, failures):
         if not alive[service]:
             for path in files:
                 path.unlink(missing_ok=True)
-    for command, detail in failures:
-        if alive[command[0]]:
+    for command, detail, target in failures:
+        if alive[target.path.stem]:
             raise ValueError('原实例服务控制未完成：' + ' '.join(command) + f"（{detail}；遗留进程清理后仍在运行）")
-        print(f"旧版停止命令未正常完成（{' '.join(command)}：{detail}），已确认原进程已退出，继续离线更新", flush=True)
+        if detail and command != ['gateway', 'supervisor-stop']:
+            print(f"旧版停止命令未正常完成（{' '.join(command)}：{detail}），已确认原进程已退出，继续离线更新", flush=True)
 
 
 # LLM: 只按本次命令自带的等待参数说明在等什么、等多久，不另设超时；失败文案沿原前缀追加同一说明与退出码。
@@ -1513,20 +1775,6 @@ def _update_step_waiting(arguments):
     if '--timeout' in arguments[:-1] and '--kill' in arguments:
         return f"等待 Gateway 正常退出，超时 {arguments[arguments.index('--timeout') + 1]} 秒后强制结束"
     return "等待命令完成"
-
-
-# LLM: 旧发行adapter stop发SIGTERM后仅等5秒，此处补等最多2秒，仅在原adapter_pid确实退出后清理遗留文件并放行。
-# 函数用途: 兼容旧版CLI停止超时过短导致的飞书通道收尾假失败。
-def _wait_legacy_adapter_exited(prefix: Path, timeout: float = 2.0) -> bool:
-    paths = _update_service_paths(prefix)
-    deadline = time.monotonic() + max(0.1, float(timeout))
-    while time.monotonic() < deadline:
-        if not _service_alive(paths.adapter_pid):
-            paths.adapter_pid.unlink(missing_ok=True)
-            (paths.root / 'adapter_stop.request').unlink(missing_ok=True)
-            return True
-        time.sleep(0.2)
-    return not _service_alive(paths.adapter_pid)
 
 
 # --update 已成功切换后由 main 传给 update_services(restore=...) 的恢复请求：元组内容仍是更新前服务状态（三/六元组不变），
@@ -1596,7 +1844,7 @@ def _restore_update_services(prefix, root, original):
             if kind == 'systemd':
                 _control_supervisor_unit('start', value)
             else:
-                _run_update_commands(prefix, [value])
+                _run_update_commands(prefix, [value], root=root)
             started.append(label)
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             errors.append(str(error))
@@ -1608,16 +1856,25 @@ def _restore_update_services(prefix, root, original):
 
 
 # LLM: 原三元组兼容；Supervisor活跃才扩展六元组，配置先验、锁先于stop；任意中断沿原已捕获root恢复，不重解析权限。
-#   停服务走快速有界命令（gateway stop --timeout 3 --kill，兼容旧发行），旧CLI失败/超时也先做遗留进程清理再按PID存活定夺。
+#   旧 CLI 失败只允许安装器按锁前已固定的同一代服务兜底，未确认退出则拒绝后续清理。
 # 函数用途: 暂停本安装守望与服务，清理遗留进程；失败仍撤维护锁并尝试所有原恢复义务。
 def update_services(prefix: Path, *, restore: tuple | None = None) -> tuple:
     paths = _update_service_paths(prefix)
     if restore is not None:
         return _restore_update_services(prefix, paths.root, restore)
-    adapter_alive = _service_alive(paths.adapter_pid)
-    channel = restore_channel(json.loads((paths.root / 'adapter_state.json').read_text(encoding='utf-8'))) if adapter_alive else 'all'
-    original = (_service_alive(paths.pid), adapter_alive, channel)
-    supervisor_alive = _service_alive(paths.root / 'supervisor.pid')
+    with ExitStack() as handles:
+        targets = {path.stem: _update_service_target(handles, prefix, path)
+                   for path in (paths.pid, paths.adapter_pid, paths.root / 'supervisor.pid')}
+        return _stop_update_services(prefix, paths, targets)
+
+
+def _stop_update_services(prefix, paths, targets):
+    adapter_alive = targets['adapter'].active
+    channel = restore_channel(_update_service_record(paths.root / 'adapter_state.json')[0]) if adapter_alive else 'all'
+    original = (targets['gateway'].active, adapter_alive, channel)
+    supervisor_alive = targets['supervisor'].active
+    unit_record = paths.root / 'supervisor_service.json'
+    unit_stamp = _update_service_record(unit_record)[1]
     unit_active, unit = _supervisor_unit_state(paths.root)
     release = _update_json_object(prefix / 'current' / 'release.json')
     protocols = release.get('protocols')
@@ -1630,11 +1887,19 @@ def update_services(prefix: Path, *, restore: tuple | None = None) -> tuple:
     _maintenance_lock(paths.root)
     try:
         if unit_active:
+            for target in targets.values():
+                _old_stop_needed(prefix, target)
+            if _update_service_record(unit_record)[1] != unit_stamp:
+                raise ValueError('Supervisor 用户服务登记已变，未停止新单元，请核对原服务状态')
             _control_supervisor_unit('stop', unit)
         commands = ([['gateway', 'supervisor-stop']] if supervisor_alive else []) + (
             [['adapter', 'stop']] if adapter_alive else []) + [['gateway', 'stop', '--timeout', '3', '--kill']]
-        failures = _run_update_stop_commands(prefix, commands)
-        cleanup_orphan_background_processes(prefix)
+        failures = _run_update_stop_commands(prefix, commands, targets)
+        if failures:
+            _recheck_stopped_services(failures)
+            cleanup_orphan_background_processes(prefix, stopped=failures)
+        else:
+            cleanup_orphan_background_processes(prefix)
         _finish_update_stop(paths, failures)
     except BaseException as error:
         try:
