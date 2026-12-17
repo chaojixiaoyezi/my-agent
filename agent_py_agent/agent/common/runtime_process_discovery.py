@@ -211,7 +211,12 @@ class _BirthInventory:
                 name = entry.name
                 if not name.isascii() or not name.isdigit():
                     continue
-                info = entry.stat(follow_symlinks=False)
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except (FileNotFoundError, ProcessLookupError):
+                    if name.startswith("0"):
+                        raise
+                    continue
                 if name.startswith("0") or not stat.S_ISDIR(info.st_mode):
                     raise ValueError("inventory_gap")
                 if info.st_uid == self.uid:
