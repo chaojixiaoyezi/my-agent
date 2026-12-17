@@ -33,6 +33,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from types import EllipsisType
 
+from ..common.strict_json import load_strict_json
 from ..contracts.optimization_contracts import require_schema_generation
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, TrackedSQLiteConnection
 from ..io.sqlite_schema import schema_fingerprint, schema_is_current, stamp_schema
@@ -710,6 +711,87 @@ def read_runtime_schema_generation(
 _read_runtime_schema_generation = read_runtime_schema_generation
 
 
+STORAGE_LAYOUT_PRIOR_KEY = "storage_layout_prior_headers.v1"
+STORAGE_LAYOUT_EXPORT_TOKEN_KEY = "storage_layout_export.v1"
+_STORAGE_HEADER_KEYS = ("schema_generation", TOOL_RESULT_BLOB_GENERATION_OWNER_KEY, TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY)
+_STORAGE_GENERATION = str(RUNTIME_DB_SCHEMA_GENERATION_STORAGE)
+_BLOB_GENERATION = str(RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS)
+
+
+def storage_header_state(conn):
+    """只读四个确定的键；不存在与文本值（包括 blob 的 absent 标记）分开保存。"""
+    rows = dict(conn.execute(
+        "SELECT key, value FROM metadata WHERE key IN (?, ?, ?, ?)",
+        (*_STORAGE_HEADER_KEYS, STORAGE_LAYOUT_PRIOR_KEY),
+    ))
+    return {key: rows.get(key) for key in _STORAGE_HEADER_KEYS}, rows.get(STORAGE_LAYOUT_PRIOR_KEY)
+
+
+def checked_storage_prior(headers):
+    if (not isinstance(headers, dict) or headers.keys() != set(_STORAGE_HEADER_KEYS)
+            or any(value is not None and not isinstance(value, str) for value in headers.values())
+            or headers["schema_generation"] not in (None, "0", "1", "2")):
+        raise ValueError("STORAGE_FENCE_INVALID_PRIOR: 原代际记录不完整，保留当前布局，等待恢复。")
+    return headers
+
+
+def recorded_storage_prior(record):
+    if not isinstance(record, str):
+        raise ValueError("STORAGE_FENCE_MISSING_PRIOR: 缺少原代际记录，不能回退。")
+    return checked_storage_prior(load_strict_json(record))
+
+
+def storage_headers(conn):
+    """当前旧代头，或第三代保存的交还头；不接受推测值。"""
+    headers, record = storage_header_state(conn)
+    if headers["schema_generation"] == _STORAGE_GENERATION:
+        return recorded_storage_prior(record), True
+    if record is not None:
+        raise ValueError("STORAGE_FENCE_STALE_PRIOR")
+    return checked_storage_prior(headers), False
+
+
+def published_blob_headers(prior):
+    """按旧版 INSERT OR IGNORE 推导首写后像；空字符串也算已有值，不改冻结清单。"""
+    published = checked_storage_prior(prior).copy()
+    origin = published["schema_generation"]
+    if origin != _BLOB_GENERATION:
+        published["schema_generation"] = _BLOB_GENERATION
+        if published[TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY] is None:
+            published[TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY] = "absent" if origin is None else origin
+        if published[TOOL_RESULT_BLOB_GENERATION_OWNER_KEY] is None:
+            published[TOOL_RESULT_BLOB_GENERATION_OWNER_KEY] = TOOL_RESULT_BLOB_GENERATION_OWNER
+    return published
+
+
+def save_storage_blob_prior(conn, record, prior):
+    published = published_blob_headers(prior)
+    result = conn.execute("UPDATE metadata SET value=? WHERE key=? AND value=?",
+                          (json.dumps(published, sort_keys=True), STORAGE_LAYOUT_PRIOR_KEY, record))
+    if result.rowcount != 1 or storage_headers(conn) != (published, True):
+        raise RuntimeError("STORAGE_FENCE_HEADER_CHANGED: 交还头已变化，撤销本次操作，待稳定后重试。")
+    return published
+
+
+def _publish_switched_blob(conn):
+    headers, record = storage_header_state(conn)
+    if headers["schema_generation"] != _STORAGE_GENERATION:
+        raise RuntimeError("STORAGE_FENCE_HEADER_CHANGED: 代际已变化，撤销本次操作，待稳定后重试。")
+    if record is None:  # 裸三代没有切换记录，不创建、不猜测；恢复时仍会拒绝。
+        return
+    prior = recorded_storage_prior(record)
+    if prior["schema_generation"] == _BLOB_GENERATION:
+        return
+    # 正常结算已持有写事务。独立首写才启动既有写栅栏，重新核实读到的前像。
+    if not conn.in_transaction:
+        conn.execute("BEGIN IMMEDIATE")
+        if storage_header_state(conn) != (headers, record):
+            raise RuntimeError("STORAGE_FENCE_HEADER_CHANGED: 代际已变化，撤销本次操作，待稳定后重试。")
+    if conn.execute("SELECT 1 FROM metadata WHERE key=?", (STORAGE_LAYOUT_EXPORT_TOKEN_KEY,)).fetchone() is not None:
+        raise RuntimeError("STORAGE_FENCE_EXPORT_CONFLICT: 已冻结交还头，待导出结束后重试首笔外置。")
+    save_storage_blob_prior(conn, record, prior)
+
+
 def ensure_tool_result_blob_schema_generation(conn: sqlite3.Connection) -> bool:
     """在当前写事务内原子发布 tool_result_blob.v1 代际围栏，返回本次是否首次升代。"""
     return _publish_blob_generation(conn, _read_runtime_schema_generation(conn))
@@ -719,6 +801,10 @@ def _publish_blob_generation(conn, header):
     metadata_present, generation, raw_value = header
     if not metadata_present:
         raise ValueError('STORE_SCHEMA_INVALID')
+    if generation == RUNTIME_DB_SCHEMA_GENERATION_STORAGE:
+        # 只推进将来要交还的头；线上仍是第三代，没有对当前代际作升代。
+        _publish_switched_blob(conn)
+        return False
     if generation >= RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS:
         return False
     prior = "absent" if raw_value is None else str(generation)
