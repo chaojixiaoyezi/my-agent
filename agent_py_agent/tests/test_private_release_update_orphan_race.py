@@ -38,6 +38,10 @@ class FakeClock:
     def time(self):
         return time.time()
 
+    def time_ns(self):
+        # 安装器发布前用墙钟给零时间版本戳定时（360）；与 time() 一样走真实墙钟。
+        return time.time_ns()
+
     def sleep(self, seconds):
         self.now += seconds
         self.slept += seconds
