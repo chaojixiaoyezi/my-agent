@@ -573,11 +573,11 @@ def test_send_message_is_registered_but_hidden_without_proactive_owner_route(
     assert "send_message" in agent.tools.tools
     assert "send_message" not in names
     assert "send_message" not in relevant
-    assert (
-        "send_message",
-        "CHANNEL_ADAPTER_UNAVAILABLE",
-        "current owner has no proactive channel binding",
-    ) in snapshot.unavailable_tools
+    # 450 起：没有已绑定接收人时给模型明确的 DELIVERY_TARGET_MISSING 原因，不再是笼统的通道不可用。
+    from agent_py_agent.agent.contracts.error_taxonomy import error_contract
+
+    contract = error_contract("DELIVERY_TARGET_MISSING")
+    assert ("send_message", contract.code, contract.recovery_hint) in snapshot.unavailable_tools
     assert agent.tools.tools["send_message"]._delivery is agent.delivery_service
 
 
