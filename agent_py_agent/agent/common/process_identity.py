@@ -84,6 +84,11 @@ def linux_process_exited(pid: int) -> bool:
     except (OSError, ValueError):
         return False
 
+    return linux_stat_exited(pid, record)
+
+
+def linux_stat_exited(pid: int, record: str) -> bool:
+    """核实一份已读的 Linux stat，不跨两次观察拼接身份和状态。"""
     # comm 可含右括号；线程组长单独退出也会显示 Z，必须再核对第 20 列的线程数。
     comm, _, tail = record.rpartition(")")
     if not comm.startswith(f"{pid} (") or not tail.startswith((" Z ", " X ")):

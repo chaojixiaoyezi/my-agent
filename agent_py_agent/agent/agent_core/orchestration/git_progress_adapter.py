@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import Any
 
 from ...common.nofollow_fs import read_bytes_snapshot_beneath
+from ...common.process_identity import linux_stat_exited
 from ...common.process_spawn import spawn_popen
 from ...workspace_read_context import WorkspaceReadContext
 
@@ -561,13 +562,21 @@ def _linux_group_has_live_members(group: int, root_pid: int, deadline: float, pr
         return None
     scanned = 0
     live = False
+    # 仅凭这次未回收组长的有界观察排除 X。无法核实的旧 Z 不能为 X 作证，
+    # 也不单独改变旧结论，否则反而会在 _settle 中新增一次强杀。
+    can_verify_x = _HAS_WAITID and sys.platform.startswith("linux") and group == root_pid > 1
+    saw_root = saw_x = incomplete = False
     try:
         with os.scandir(proc_root) as entries:
             for entry in entries:
                 scanned += 1
                 if scanned > _MAX_PROC_SCAN_ENTRIES or time.monotonic() >= deadline:
                     return None
-                if not entry.name.isdigit() or int(entry.name) == root_pid:
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                if pid == root_pid:
+                    saw_root = entry.name == str(root_pid)
                     continue
                 try:
                     fd = os.open(os.path.join(proc_root, entry.name, "stat"), os.O_RDONLY)
@@ -577,18 +586,33 @@ def _linux_group_has_live_members(group: int, root_pid: int, deadline: float, pr
                         raw = os.read(fd, _MAX_PROC_STAT_BYTES)
                     finally:
                         os.close(fd)
-                except (FileNotFoundError, ProcessLookupError):
+                except (FileNotFoundError, ProcessLookupError) as exc:
+                    if exc.errno != errno.ESRCH:
+                        incomplete = True
                     continue
                 except OSError:
                     return None
-                fields = raw.decode("ascii", errors="replace").rsplit(")", 1)
+                record = raw.decode("ascii", errors="replace")
+                fields = record.rsplit(")", 1)
                 parts = fields[1].split() if len(fields) == 2 and len(raw) < _MAX_PROC_STAT_BYTES else []
                 if len(parts) < 3 or not parts[2].lstrip("-").isdigit():
                     return None
-                if int(parts[2]) == group and parts[0] != "Z":
+                if pid <= 0 or entry.name != str(pid) or not record.startswith(f"{entry.name} ("):
+                    incomplete = True
+                if int(parts[2]) != group:
+                    continue
+                if can_verify_x and parts[0] in ("Z", "X"):
+                    # start_new_session 使原组、会话和根 PID 相同；在同一份 stat 内核实，不按 PID 重读。
+                    if parts[2:4] == [str(group), str(group)] and linux_stat_exited(pid, record):
+                        saw_x |= parts[0] == "X"
+                        continue
+                    incomplete = True
+                if parts[0] != "Z":
                     live = True
                     break
     except OSError:
+        return None
+    if saw_x and not live and (not saw_root or incomplete):
         return None
     return None if time.monotonic() >= deadline else live
 
