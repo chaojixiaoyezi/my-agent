@@ -2,7 +2,6 @@
 # 模块用途: 回收空闲IM实例，并按预算安全封存同一Gateway的已结算旧回执。
 from __future__ import annotations
 
-import base64
 import errno
 import gc
 import hashlib
@@ -44,6 +43,7 @@ from ..io.sqlite_pool import sqlite_fd_sampling_slice
 from ..owner_scoped_pool import DetachedSettlement, OwnerScopedAgentPool
 from ..runtime_errors import DataCorruptionError
 from ..settings.config import AgentConfig
+from ..user_space import owner_day_volume as receipt_frames
 from ..user_space.runtime_paths import RuntimePathResolution
 from ..user_space.storage_lanes import (
     STORAGE_LANE_SLICE_BYTES,
@@ -61,10 +61,8 @@ OWNER_MEMORY_PRESSURE_SCAN_COUNT = 8
 OWNER_MEMORY_PRESSURE_RECHECK_SECONDS = 60.0
 # S5-7 内存软闸（B5B）：本拍有提前逐出时，距上次堆归还至少这么久就再归还一次（秒）；平时仍按 owner_agent_idle_seconds 限频。
 OWNER_MEMORY_PRESSURE_TRIM_SECONDS = 15.0
-# 终态回执归档单个源文件允许读取的最大字节数。
-_RECEIPT_MAX_FILE_BYTES = 1_048_576
-# 终态回执单个不可变归档段允许累积的最大字节数。
-_RECEIPT_MAX_SEGMENT_BYTES = 8 * 1_048_576
+_RECEIPT_MAX_FILE_BYTES = receipt_frames._RECEIPT_MAX_FILE_BYTES
+_RECEIPT_MAX_SEGMENT_BYTES = receipt_frames._RECEIPT_MAX_SEGMENT_BYTES
 _RECEIPT_RETIREMENT_DB = 'receipts-retirement.sqlite3'
 _RECEIPT_SCANS: OrderedDict = OrderedDict()
 _RECEIPT_SCANS_LOCK = threading.Lock()
@@ -653,7 +651,7 @@ def shutdown_owner_retirement(supervisor) -> None:
 
 
 _RECEIPT_MONTH_DIRECTORY = 'receipts-by-month'
-_RECEIPT_SEGMENT_NAME = re.compile(r'receipts-seg-([0-9]{12})[.]jsonl')
+_RECEIPT_SEGMENT_NAME = receipt_frames.RECEIPT_SEGMENT_NAME
 _RECEIPT_PARTITION_MONTH = re.compile(r'[0-9]{4}(?:0[1-9]|1[0-2])')
 
 
@@ -832,7 +830,7 @@ def _receipt_segment_parts(segment):
 
 
 def _receipt_segment_name(sequence, month=''):
-    filename = f'receipts-seg-{sequence:012d}.jsonl'
+    filename = receipt_frames.receipt_segment_filename(sequence)
     return f'{_RECEIPT_MONTH_DIRECTORY}/{month}/{filename}' if month else filename
 
 
@@ -881,6 +879,14 @@ def _receipt_segment_stamp(info):
     return f'{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}'
 
 
+def _decode_receipt_frame(encoded, *, expected=None):
+    """Keep the legacy corruption category at the gateway boundary, outside the physical codec."""
+    try:
+        return receipt_frames.decode_receipt_frame(encoded, expected=expected)
+    except receipt_frames.InvalidReceiptFrame as exc:
+        raise DataCorruptionError(str(exc)) from exc
+
+
 def _append_rebuilt_segment(connection, paths, segment, *, byte_limit, offset, generation, deadline):
     """读取一个段内位置页；跨预算的单行以小片保存在原 locator 草稿。"""
     parts = _receipt_segment_parts(segment)
@@ -919,15 +925,8 @@ def _append_rebuilt_segment(connection, paths, segment, *, byte_limit, offset, g
                     chunks = connection.execute('SELECT raw FROM rebuild_fragment ORDER BY offset')
                     line = b''.join([*(row[0] for row in chunks), line])
                     prefix, clear_prefix = None, True
-                record = json.loads(line)
-                require_schema_generation(record)
-                body = base64.b64decode(record['body'], validate=True)
-                relative, digest = record['path'], record['digest']
-                if (type(relative) is not str or not Path(relative).parts or Path(relative).is_absolute()
-                        or str(Path(relative)) != relative or '..' in Path(relative).parts
-                        or len(body) > _RECEIPT_MAX_FILE_BYTES or hashlib.sha256(body).hexdigest() != digest):
-                    raise DataCorruptionError('gateway_archive_record_hash_mismatch')
-                rows.append((relative, segment, line_start, len(line), digest))
+                frame = _decode_receipt_frame(line)
+                rows.append((frame.path, segment, line_start, len(line), frame.digest))
             if (_receipt_segment_stamp(os.fstat(source.fileno())) != current
                     or _receipt_segment_stamp(os.stat(parts[-1], dir_fd=directory, follow_symlinks=False)) != current):
                 raise DataCorruptionError('gateway_archive_segment_changed_during_read')
@@ -1364,14 +1363,7 @@ def _read_sealed_receipt_row(paths, relative, row, *, deadline, isolate_permissi
             raise _ReceiptArchiveRecordChanged('gateway_archive_segment_changed_during_read')
         if len(encoded) != length:
             raise DataCorruptionError('gateway_archive_segment_record_truncated')
-        record = json.loads(encoded)
-        if not isinstance(record, dict) or not isinstance(record.get('body'), str):
-            raise DataCorruptionError('gateway_archive_record_shape_invalid')
-        require_schema_generation(record)
-        body = base64.b64decode(record['body'], validate=True)
-        if (len(body) > _RECEIPT_MAX_FILE_BYTES or record.get('path') != relative
-                or record.get('digest') != digest or hashlib.sha256(body).hexdigest() != digest):
-            raise DataCorruptionError('gateway_archive_record_hash_mismatch')
+        body = _decode_receipt_frame(encoded, expected=(relative, digest)).body
         check_io_deadline(deadline)
         if stamp_only:
             # 旧段不含原件 mtime。只在路径仍指向刚核过摘要的已提交段时，用段时间提示投影新鲜度。
@@ -2129,8 +2121,7 @@ def _recover_planned_receipt_rows(paths, existing, intent, source_proof):
     for line in existing.splitlines(keepends=True):
         if not line.endswith(b'\n') or len(line) > 2 * _RECEIPT_MAX_FILE_BYTES:
             raise DataCorruptionError('gateway_archive_unindexed_segment_record_invalid')
-        record = json.loads(line)
-        require_schema_generation(record)
+        record = receipt_frames.receipt_fields(line)
         key, relative, digest = record['request_id'], record['path'], record['digest']
         if not isinstance(key, str) or not key or Path(key).name != key or key in ('.', '..'):
             raise DataCorruptionError('gateway_archive_unindexed_segment_request_invalid')
@@ -2140,7 +2131,7 @@ def _recover_planned_receipt_rows(paths, existing, intent, source_proof):
         members.add(relative)
         terminal = paths.terminal / f'{key}.json'
         if relative == terminal.relative_to(paths.root).as_posix():
-            terminal_rows[key] = json.loads(base64.b64decode(record['body'], validate=True))
+            terminal_rows[key] = json.loads(receipt_frames.receipt_body(record))
         rows.append((relative, intent['segment'], offset, len(line), digest))
         offset += len(line)
     if not rows or not (set(members_seen) == set(terminal_rows) == set(intent['sources'])):
@@ -2188,10 +2179,7 @@ def _publish_receipt_segment(paths, bundles, source_proof=None, *, partition_tim
     for key, bundle in bundles:
         start, first_row = len(encoded), len(index_rows)
         for relative, body in bundle:
-            digest = hashlib.sha256(body).hexdigest()
-            record = {'schema_generation': 1, 'path': relative, 'request_id': key, 'digest': digest,
-                      'body': base64.b64encode(body).decode('ascii')}
-            line = (json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
+            line, digest = receipt_frames.encode_receipt_frame(relative, key, body)
             index_rows.append((relative, segment, len(encoded), len(line), digest))
             encoded.extend(line)
         groups[key] = (start, len(encoded), index_rows[first_row:])

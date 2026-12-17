@@ -715,6 +715,15 @@ def _owner_quota_tuning(config: object | None) -> tuple[int, int, int, int]:
     return high, critical, headroom, pending
 
 
+def owner_day_volume_writer(owner_root: Path):
+    """把唯一既有物理 owner 锁绑定给未启用的日卷写者；不创建文件、不授予业务可见性。"""
+    from functools import partial
+
+    from .owner_day_volume import OwnerDayVolumeWriter
+
+    return OwnerDayVolumeWriter(owner_root, partial(_locked_owner_quota, owner_root / _QUOTA_LOCK_BASENAME))
+
+
 # LLM: 唯一 owner 配额锁始终先于领域文件锁；非阻塞模式不授予绕锁权限，等待选择不改变持久策略。
 # 类用途: 为用户目录内的结构化写入提供跨线程、跨进程的统一空间准入。
 class OwnerQuotaEnforcer:
