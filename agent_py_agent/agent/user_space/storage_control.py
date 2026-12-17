@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import shlex
 import sqlite3
 import stat
+import sys
+import time
 from collections.abc import Callable
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -53,7 +57,8 @@ ENABLED: tuple[Entry, ...] = (
     Entry((LOCAL_STORE_SHORT_BODY,), _activate_workspaces, None, _workspace_eligible, _workspace_pass),
 )
 
-# 进度库只存代码。旧版的代码仍可显示，不把底层例外、路径或修复步骤送到前台。
+# 进度库只存代码；修复提示只使用受信的数据根和已记录的时间，不展示异常原文或其他用户身份。
+PERMISSION_DENIED = "OWNER_STATE_PERMISSION_DENIED"
 REASONS = {
     "disabled": "系统未启用存储切换，继续使用原布局。",
     "not_started": "系统将自动开始首次检查。",
@@ -114,7 +119,7 @@ REASONS = {
     "RETIRE_MERGED_IMAGE_CHANGED": "状态有更新，系统会重新核对来源和最新记录。",
     "RETIRE_MERGED_IMAGE_UNVERIFIED": "状态与写入记录不一致，系统会保留原件并复查。",
     "RETIRE_SOURCE_KEPT": "写入记录不连续，系统已保留原件，不再清理。",
-    "OWNER_STATE_PERMISSION_DENIED": "来源归属或权限未确认，系统会保留原件并复查。",
+    PERMISSION_DENIED: "旧文件有同组或他人可写的权限，或来源归属未核实；为安全不合并，该用户的维护也暂停。",
     "OWNER_STATE_EXPORT_SOURCE_INCOMPLETE": "导回的文件还不完整，系统会保留已有记录并复查。",
     "OWNER_STATE_EXPORT_DELETE_UNCONFIRMED": "文件缺少已有记录，系统会保留原记录并复查。",
     "OWNER_STATE_EXPORT_PENDING": "存储正在导回，系统会在交接后继续检查。",
@@ -153,7 +158,8 @@ for _codes, _message in (
      "旧文件的清理条件尚未确认，系统会保留原件并复查。"),
 ):
     REASONS.update(dict.fromkeys(_codes, _message))
-REASONS = {code: text.removesuffix("。") + "，无需操作。" for code, text in REASONS.items()}
+REASONS = {code: text if code == PERMISSION_DENIED else text.removesuffix("。") + "，无需操作。"
+           for code, text in REASONS.items()}
 DISCOVERY = {"ready", "old_runtime_alive", "unattributed", "identity_changed",
              "visibility_unknown", "inventory_gap"}
 # 仅给延期复查留队，不把未核实的原件当成瞬态错误重放。
@@ -297,11 +303,48 @@ def _domain_rows(db, owner, names):
     return {name: code for name, code in raw.items() if name in names and code in REASONS}
 
 
-def _details(names, saved, reason):
+def _permission_recheck(db, owner):
+    # 按当前户主键读取；due=NULL 表示已排队，不造一个时间。
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='owner_rechecks'").fetchone():
+        # 只读旧进度库：保留已记录的拒因，但缺少排期不能造一个时间。
+        return db.execute("SELECT NULL FROM results WHERE owner=? AND outcome='failed' AND reason=?",
+                          (owner, PERMISSION_DENIED)).fetchone()
+    return db.execute("""SELECT c.due FROM results r LEFT JOIN owner_rechecks c ON c.owner=r.owner
+                         WHERE r.owner=? AND r.outcome='failed' AND r.reason=?""",
+                      (owner, PERMISSION_DENIED)).fetchone()
+
+
+def _recheck_time(row):
+    if row is not None and type(row[0]) in (int, float) and math.isfinite(row[0]):
+        try:
+            return time.strftime("下次自动复查约 %H:%M。", time.localtime(row[0]))
+        except (OSError, ValueError, OverflowError):
+            pass
+    return ""
+
+
+def _permission_message(home, row):
+    advice = "请管理员停服务，先核实旧文件来源，排除其他写入者和数据目录内的挂载点；非本人或来源不明的文件不要改。"
+    root = Path(home) if home is not None else None
+    login = Path.home()
+    if (os.name == "posix" and root is not None and root.is_absolute() and ".." not in root.parts
+            and str(root).isprintable()
+            and root != login and root not in login.parents and (len(root.parts) > 2 or root.name == "data")):
+        # 安装账户执行；不用 -L，跨文件系统、非本人目录和多链接普通文件均不纳入改权范围。
+        writable = "-perm /022" if sys.platform.startswith("linux") else r"\( -perm -020 -o -perm -002 \)"
+        command = (f"find {shlex.quote(os.fspath(root))} -xdev ! -uid \"$(id -u)\" -prune -o "
+                   r"\( -type d -o \( -type f -links 1 \) \) " + writable + " -exec chmod go-w {} +")
+        advice += f"确认后以安装账户执行 {command}，再启动服务。"
+    else:
+        advice += "确认数据目录和归属、收回同组及他人的写权限后，再启动服务。"
+    return REASONS[PERMISSION_DENIED] + advice + _recheck_time(row)
+
+
+def _details(names, saved, reason, messages):
     result = {}
     for name in names:
         code = saved.get(name, reason)
-        message = "已完成本轮迁移。" if code == "ready" else REASONS[code]
+        message = "已完成本轮迁移。" if code == "ready" else messages.get(code, REASONS[code])
         result[name] = {"state": bucket(code), "reason": code, "message": message}
     return result
 
@@ -328,6 +371,7 @@ def status(home, *, owner="local/main", include_totals=True):
     """状态只读固定数目的计数器；绝不输出目录游标中的用户编号、进程标识或异常原文。"""
     names = [d.name for d in domains()]
     saved = {}
+    messages = {}
     counts = {k: dict(activated=0, dormant=0, failed=0) for k in ("local", "feishu")}
     reason, discovery = ("not_started" if names else "disabled"), "not_started"
     cursor = dict(main_checked=False, done=False, visited=0)
@@ -345,6 +389,12 @@ def status(home, *, owner="local/main", include_totals=True):
                         reason = row["reason"] if row["reason"] in REASONS else "cursor_unavailable"
                     if names and not handoff and row.get("domains") == [[d.name, d.layout_version] for d in domains()]:
                         saved = _domain_rows(db, owner, names)
+                    codes = {reason, *saved.values()}
+                    if PERMISSION_DENIED in codes:
+                        messages[PERMISSION_DENIED] = _permission_message(home, _permission_recheck(db, owner))
+                    if "main_required" in codes and (main := _permission_recheck(db, "local/main")) is not None:
+                        messages["main_required"] = ("本机主用户因旧文件权限未通过，须先核实主用户，再处理其他用户。"
+                                                     + _recheck_time(main))
                     for key in ("main_checked", "done"):
                         cursor[key] = row.get(key) is True
                     n = row.get("visited")
@@ -356,12 +406,12 @@ def status(home, *, owner="local/main", include_totals=True):
     except (OSError, ValueError, RuntimeError, sqlite3.Error, AttributeError, TypeError, KeyError) as exc:
         from .owner_state import _activation_interrupted
 
-        reason, saved = "updating" if _activation_interrupted(exc) else "cursor_unavailable", {}
+        reason, saved, messages = "updating" if _activation_interrupted(exc) else "cursor_unavailable", {}, {}
     fallback = reason if reason in DISCOVERY - {"ready"} or reason in {
         "disabled", "updating", "cursor_unavailable", "handoff_pending", "handed_off", "main_required"} else "not_started"
-    return {"enabled_domains": names, "domains": _details(names, saved, fallback),
+    return {"enabled_domains": names, "domains": _details(names, saved, fallback, messages),
             "cursor": cursor, "discovery": discovery, "reason": reason,
-            "message": REASONS[reason], "counts": counts}
+            "message": messages.get(reason, REASONS[reason]), "counts": counts}
 
 
 def status_line(data):

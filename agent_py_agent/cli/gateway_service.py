@@ -181,6 +181,7 @@ def _format_systemd_unit_section(exec_start: str, working_dir: str, sane_path: s
     lines = "\n".join("Environment=" + _systemd_value(key+"="+value) for key,value in variables.items())
     return f"""[Service]
 Type=simple
+UMask=0077
 ExecStart={exec_start}
 WorkingDirectory={_systemd_directory_value(working_dir)}
 {lines}

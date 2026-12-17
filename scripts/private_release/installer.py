@@ -368,6 +368,7 @@ def launcher_text(prefix: Path) -> str:
     quoted = shlex.quote(str(prefix))
     return f'''#!/usr/bin/env bash
 set -euo pipefail
+umask 077
 prefix={quoted}
 release="$(readlink -f "$prefix/current")"
 export MY_AGENT_HOME="$prefix/data"
@@ -928,7 +929,8 @@ _MAIN_INSTALL_OPTIONS = contextvars.ContextVar('private_release_main_install_opt
 # 函数用途: 以main已校验的清单与--update沉降开关调用install。
 def _install_from_main(bundle: Path, prefix: Path, manifest: dict, *, settle_background_on_update: bool) -> dict:
     token = _MAIN_INSTALL_OPTIONS.set({'bundle': bundle, 'verified_manifest': manifest,
-                                       'settle_background_on_update': settle_background_on_update})
+                                       'settle_background_on_update': settle_background_on_update,
+                                       'stopped_prefix': prefix if settle_background_on_update else None})
     try:
         return install(bundle, prefix)
     finally:
@@ -1004,7 +1006,7 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
     marker = prefix / MARKER
     if not marker.exists() and any(path.name != ".install.lock" for path in prefix.iterdir()):
         raise ValueError("目标目录非空且不属于本安装器，请使用空目录")
-    with (prefix / ".install.lock").open("a") as lock:
+    with (prefix / ".install.lock").open("a") as lock, ExitStack() as held:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if pids := active_processes(prefix):
             cleanup_error = None
@@ -1044,6 +1046,20 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
                     shutil.rmtree(staging)
         previous_release = inspect_release_identity(prefix / "current")
         candidate_release = inspect_release_identity(target, manifest=manifest)
+        # 单纯等进程退出不等于停服。先固定本次已停安装的真实 data，持有到发表结束。
+        mode_update = scoped is not None and scoped['bundle'] == bundle and scoped['stopped_prefix'] == prefix
+        pinned = None
+        if mode_update:
+            from agent_py_agent.agent.common.nofollow_fs import open_directory_beneath
+
+            try:
+                pinned = open_directory_beneath(prefix, ("data",), require_dir_fd=True)
+            except FileNotFoundError:
+                pass  # 初装在建好标记但未建 data 时中断，原初始化流程仍可重试。
+            else:
+                held.callback(os.close, pinned)
+                if os.fstat(pinned).st_uid != os.geteuid():
+                    raise ValueError("更新未收紧旧权限：data 不属于当前账户。")
         initialize_data(prefix, target, manifest.get("python_layout"))
         adoption_receipt = reconcile_runtime_db_generations_for_install(
             prefix,
@@ -1054,6 +1070,16 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
         record = json.loads(marker.read_text(encoding="utf-8"))
         state_path = prefix / ADOPTION_RECEIPT_FILENAME
         try:
+            if mode_update:
+                # 原接管盘点先按自身协议记录缺口；改模式是新版本发表前的准备，失败沿原激活/恢复义务处理。
+                from agent_py_agent.agent.common.offline_data_modes import (
+                    tighten_offline_data_modes,
+                )
+
+                changed, skipped = tighten_offline_data_modes(prefix, pinned_root=pinned)
+                coverage = "；类型或身份未核实的条目也计入跳过，未展开目录只计目录本身" if skipped else ""
+                print(f"已收紧 {changed} 个同组/他人可写的数据文件和文件夹（未改内容）；"
+                      f"跳过 {skipped} 个（链接/多链接/非本人）{coverage}", flush=True)
             (prefix / "bin").mkdir(exist_ok=True)
             launcher = prefix / "bin" / "my-agent-preview"
             temporary = launcher.with_name(f".launcher-{os.getpid()}")

@@ -152,4 +152,5 @@ def test_status_keeps_transient_read_distinct(ctx, monkeypatch):
     data = control.status(ctx.home)
     assert data["reason"] == "updating" and "更新" in data["message"]
     assert all(item["state"] == "dormant" for item in data["domains"].values())
-    assert all("无需操作" in message for message in control.REASONS.values())
+    assert all(("无需操作" in message) == (code != control.PERMISSION_DENIED)
+               for code, message in control.REASONS.items())
