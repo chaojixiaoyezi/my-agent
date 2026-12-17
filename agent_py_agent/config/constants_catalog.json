@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2124,
+  "count": 2126,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15074,6 +15074,22 @@
       "unit": "个",
       "category": "其它",
       "description": "索引文件代次缓存的分片数量（2 的幂）。"
+    },
+    {
+      "name": "_BODY_AGE_SECONDS",
+      "file": "agent_py_agent/agent/user_space/local_store_short_body.py",
+      "value": 604800,
+      "unit": "秒",
+      "category": "其它",
+      "description": "外置短正文的最短保留期始终是七天，独立于任务复查频率。"
+    },
+    {
+      "name": "_RECHECK_SECONDS",
+      "file": "agent_py_agent/agent/user_space/local_store_short_body.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": "无明确时间的临时阻塞项在一天后重新核验；不缩短原有的七天保留期。"
     },
     {
       "name": "_MAX_BINDING_BYTES",

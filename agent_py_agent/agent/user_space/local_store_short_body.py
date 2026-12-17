@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sqlite3
 from collections import Counter, OrderedDict
@@ -14,6 +15,7 @@ from threading import local
 from time import monotonic
 from weakref import ref
 
+from ..common.derived_record_facts import derived_terminal_timestamp, derived_timestamp
 from ..common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
 from ..common.runtime_process_discovery import (
     FenceResult,
@@ -53,6 +55,16 @@ _HELD = "LOCAL_STORE_ACTIVATION_HELD"
 _STORE_ERRORS = (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RuntimeError, IndexError, OverflowError, AttributeError)
 # 只退经核验能由完整预览接管的检索副本。不是派生 TTL 白名单，也不删除权威记录。
 _PREVIEW_SOURCES = frozenset({"conversation_message", "daily_event", "memory"})
+
+
+# 无明确时间的临时阻塞项在一天后重新核验；不缩短原有的七天保留期。
+_RECHECK_SECONDS = 86400
+# 外置短正文的最短保留期始终是七天，独立于任务复查频率。
+_BODY_AGE_SECONDS = 7 * 86400
+# Hints only for time/event-dependent outcomes. Permanent, ambiguous, duplicate and
+# lockless shapes are not stock to retry. Never derive a restore entry from this set.
+_DEFERRED_REASONS = frozenset({"recent", "recent_run", "pinned", "open_run", "protected_group",
+                               "projection_dirty", "group_unverified", "changed"})
 
 
 def _refused(reason):
@@ -95,6 +107,7 @@ class _Ticket:
     done: bool = False
     pin_batch: object | None = field(default_factory=object, repr=False, compare=False)
     deadline_s: float = field(default=float("inf"), repr=False, compare=False)
+    due_pages: bool = field(default=False, repr=False, compare=False)
 
     # 原位域主动接入写票，通用 records 不回引维护、回导模块。
     track_write = staticmethod(short_body_inventory.track_write)
@@ -118,7 +131,7 @@ def _cursor_complete(cursor):
 
 
 def _owes_round(cursor, cycle_generation):
-    return cycle_generation > 0 and cursor.get("cycle_generation", 0) != cycle_generation
+    return "due_table" not in cursor or (cycle_generation > 0 and cursor.get("cycle_generation", 0) != cycle_generation)
 
 
 def _bind(root, store, epoch, cycle_generation=0):
@@ -143,22 +156,30 @@ def _bind(root, store, epoch, cycle_generation=0):
             if _read_local_state(conn, short_body_inventory.EXPORT_KEY) is not None:
                 return _refused("LOCAL_STORE_WORKSPACE_CHANGED")
             cursor = dict(epoch=epoch, pending=None)
+            if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='maintenance_short_bodies'").fetchone():
+                return _refused("LOCAL_STORE_WORKSPACE_CHANGED")
             short_body_inventory.start(conn, cursor)
         else:
             cursor = ticket.check_local(store, conn)
+            short_body_inventory.due_layout(conn, cursor)
         # 只在原事务内按重读的完成断点开轮。清单跨轮累积，既不重建也不重计。
         if saved is None or (_cursor_complete(cursor) and _owes_round(cursor, cycle_generation)):
             if saved is not None and not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_short_bodies'"
             ).fetchone():
                 return _refused("LOCAL_STORE_WORKSPACE_CHANGED")
+            if "due_table" not in cursor:
+                # Do not discard an unfinished pre-upgrade page/pending intent. Its normal
+                # completion owes exactly one new full round to seed the previously passed prefix.
+                short_body_inventory.require_restore_inventory(conn, cursor)
+                short_body_inventory.start_due(conn, cursor)
             through = conn.execute("SELECT max(rowid) FROM records").fetchone()[0]
             cursor.update(after=None, through=through, complete=through is None, skipped={}, samples={})
             if cycle_generation:
                 cursor["cycle_generation"] = cycle_generation
             _save(conn, cursor)
+        ticket.done = _cursor_complete(cursor)
         conn.commit()
-    ticket.done = _cursor_complete(cursor)
     store._short_body_write_ticket = ticket
     return {"state": "active", "rev": result.rev, "workspace": key, "epoch": epoch}
 
@@ -189,6 +210,8 @@ def activate_workspace(root: Path, store, *, layout: RuntimeLayout, cycle_genera
             return _bind(root, store, epoch)
     except state.OwnerStateError as exc:
         return _refused(exc.code)
+    except short_body_inventory.DueLayoutChanged:
+        return _refused("LOCAL_STORE_WORKSPACE_CHANGED")
     except _STORE_ERRORS as exc:
         return _refused(_activation_error(exc, "bind"))
 
@@ -222,6 +245,7 @@ class _Page:
     idle: object
     counts: Counter
     version: int
+    next_due: float | None = None
 
 
 def _can_work(budget, idle):
@@ -329,8 +353,18 @@ def _publish_pending(page, pending):
         raise BlockingIOError("LOCAL_STORE_CHANGED")
 
 
+def _recent(page, row, stamp):
+    updated = derived_timestamp(row["updated_at"])
+    mtime = derived_timestamp(stamp[3] / 1e9) if stamp else None
+    if updated is not None and mtime is not None:
+        page.next_due = max(updated, mtime) + _BODY_AGE_SECONDS
+    return "recent"
+
+
 def _under_lock(page, fd, verify, path, row, sidecar, raw):
     reason = _check_row(page, path, row)
+    if reason == "recent":
+        return _recent(page, row, state._private_leaf(fd, path.name))
     if reason:
         return reason
     name = path.name
@@ -344,7 +378,7 @@ def _under_lock(page, fd, verify, path, row, sidecar, raw):
         if stamp[2] != len(raw):
             return "mismatch"
         if not 0 < stamp[3] / 1e9 < page.plan.cutoff:
-            return "recent"
+            return _recent(page, row, stamp)
         if page.budget.size + len(raw) + 1 > page.budget.max_bytes:
             raise BlockingIOError("LOCAL_STORE_BYTES_EXHAUSTED")
         parts = path.relative_to(page.pins.home).parts
@@ -404,41 +438,97 @@ def _retire_one(page, row):
         os.close(fd)
 
 
+def _due_page(conn, now, limit, pending):
+    hints = conn.execute("SELECT rid,version FROM maintenance_short_body_due "
+                         "WHERE due<=? ORDER BY due LIMIT ?", (now, limit)).fetchall()
+    if pending is not None:
+        # An intent already published before a stop gets the same first-row treatment
+        # as a regular round, even if wall time moved back. Missing evidence is not success.
+        head = conn.execute("SELECT rid,version FROM maintenance_short_body_due WHERE rid=?", (pending[0],)).fetchone()
+        if head is None:
+            raise state.OwnerStateError("LOCAL_STORE_WORKSPACE_CHANGED")
+        hints = ([head] + [h for h in hints if h[0] != head[0]])[:limit]
+    # A hint contains no path or content. Read the actual row in this write transaction;
+    # a reused rowid is reconsidered from scratch, never as the old revision.
+    for rid, hint_version in hints:
+        row = conn.execute("SELECT rowid AS scan_id,* FROM records WHERE rowid=?", (rid,)).fetchone()
+        yield rid, hint_version, row
+
+
+def _schedule_hint(page, rid, hint_version, row, reason, now):
+    due = None
+    if reason in _DEFERRED_REASONS:
+        due = now + _RECHECK_SECONDS
+        if reason == "recent":
+            due = page.next_due
+        elif reason == "recent_run":
+            closed = derived_terminal_timestamp(records._derived_metadata(row) or {})
+            if closed is not None and closed + _BODY_AGE_SECONDS >= now:
+                due = closed + _BODY_AGE_SECONDS
+        if due is not None and due <= now:
+            # Equality still fails the existing strictly-older gate. Do not spin at that instant.
+            due = math.nextafter(now, math.inf)
+    if due is not None:
+        stamp = short_body_inventory.version(row)
+        page.conn.execute("INSERT INTO maintenance_short_body_due(rid,version,due,reason) VALUES(?,?,?,?) "
+                          "ON CONFLICT(rid) DO UPDATE SET version=excluded.version,due=excluded.due,reason=excluded.reason",
+                          (rid, stamp, due, reason))
+    elif hint_version is None:
+        # A daily full round may settle an older hint at the same time.
+        page.conn.execute("DELETE FROM maintenance_short_body_due WHERE rid=?", (rid,))
+    else:
+        page.conn.execute("DELETE FROM maintenance_short_body_due WHERE rid=? AND version=?", (rid, hint_version))
+
+
 def _scan(store, ticket, conn, pins, plan, budget, idle):
     cursor = ticket.check_local(store, conn)
-    if _cursor_complete(cursor):
+    now = plan.cutoff + _BODY_AGE_SECONDS
+    # In a due page the normal high-water marks stay fixed. The complete bit continues
+    # to describe the regular round; a pending intent always takes precedence over it.
+    complete = _cursor_complete(cursor)
+    has_due = short_body_inventory.due_layout(conn, cursor)
+    due_page = cursor["complete"] and has_due
+    if complete and not (due_page and ticket.due_pages and short_body_inventory.owed(conn, now)):
         ticket.done = True
         return {"state": "complete", "checked": 0}
-    # 完成位不能吞掉未决行。证据不成对时交给原退避，不能用下一行覆盖。
     pending = cursor["pending"]
     if ((pending is None and "pending_version" in cursor)
             or (pending is not None and (not isinstance(pending, list) or len(pending) != 5))):
         raise ValueError("invalid_short_body_cursor")
-    cursor["complete"] = False
+    if due_page:
+        short_body_inventory.require_restore_inventory(conn, cursor)
     proof = _proof(store, conn, plan)
-    # 旧片可能已摘掉正文甚至旁锁，先接住未被后继断点覆盖的最后一件。
+    # Only the original positive pending/version evidence can enroll a restore entry,
+    # including when an interrupted unlink has already removed the body.
     short_body_inventory.track_pending(conn, cursor)
     page = _Page(store, conn, cursor, plan, proof, pins, budget, idle, Counter(),
                  conn.execute("PRAGMA data_version").fetchone()[0])
-    where, args = ("", ()) if cursor["after"] is None else ("AND rowid>?", (cursor["after"],))
-    rows = conn.execute(f"SELECT rowid AS scan_id,* FROM records WHERE rowid<=? {where} ORDER BY rowid LIMIT ?",
-                        (cursor["through"], *args, max(0, budget.max_entries - budget.entries))).fetchall()
-    if pending is not None and (not rows or rows[0]["scan_id"] != pending[0]):
-        raise ValueError("invalid_short_body_cursor")
+    limit = max(0, budget.max_entries - budget.entries)
+    if due_page:
+        # If a formerly multi-store owner now has one store, finish its outstanding
+        # positive intent, but let the regular daily cadence handle other hints.
+        items = _due_page(conn, now, limit if ticket.due_pages else min(1, limit), pending)
+    else:
+        cursor["complete"] = False
+        where, args = ("", ()) if cursor["after"] is None else ("AND rowid>?", (cursor["after"],))
+        rows = conn.execute(f"SELECT rowid AS scan_id,* FROM records WHERE rowid<=? {where} ORDER BY rowid LIMIT ?",
+                            (cursor["through"], *args, limit)).fetchall()
+        if pending is not None and (not rows or rows[0]["scan_id"] != pending[0]):
+            raise ValueError("invalid_short_body_cursor")
+        items = ((row["scan_id"], None, row) for row in rows)
     checked = 0
     paused = False
     reserve = 0.0
-    for row in rows:
-        # 引用证明完整后至少尝试一条。逐条看同一个绝对截止点，按本片最慢一条预留收尾；
-        # 这是协作预算，不截断一对已验正文/旁锁，也不保证底层 IO 的完成时间。
+    for rid, hint_version, row in items:
+        # Admit one item once qualified, then leave room for the slowest observed item
+        # including its fence, unlink, queue and inventory work.
         started = monotonic()
         if not _can_work(budget, idle) or (checked and started + reserve >= budget.deadline):
             break
+        page.next_due = None
         try:
-            reason = _retire_one(page, row)
+            reason = _retire_one(page, row) if row is not None else "gone"
         except (BlockingIOError, TimeoutError):
-            # 尚未完成的行不越过。若已发布断点，必须保留当前旁锁证据；
-            # 前面已完成的计数不能因片尾的让步而丢失。
             paused = True
             break
         except state.OwnerStateError as exc:
@@ -447,21 +537,26 @@ def _scan(store, ticket, conn, pins, plan, budget, idle):
             reason = "unsafe"
         if reason == "retired":
             short_body_inventory.track_pending(conn, cursor)
-        elif not cursor["pending"] or cursor["pending"][0] != row["scan_id"]:
+        elif row is not None and (not cursor["pending"] or cursor["pending"][0] != rid):
             short_body_inventory.observe_skip(store, cursor, row, reason)
+        if has_due:
+            _schedule_hint(page, rid, hint_version, row, reason, now)
         page.counts[reason] += 1
         budget.charge(entries=1)
         checked += 1
-        cursor["after"] = row["scan_id"]
+        if not due_page:
+            cursor["after"] = rid
         short_body_inventory.clear_pending(cursor)
         reserve = max(reserve, monotonic() - started)
-    if (not rows and _can_work(budget, idle)) or cursor["after"] == cursor["through"]:
+    if not due_page and ((not rows and _can_work(budget, idle)) or cursor["after"] == cursor["through"]):
         cursor["complete"] = True
-    # 重新取事务时已有其他提交，不能把旧断点盖回去；上次 _publish_pending 已提交前缀。
+    # Never overwrite someone else's post-checkpoint commit. The pending intent remains
+    # the only resume witness; a hint is never installed in the positive inventory.
     if not paused or (conn.in_transaction and conn.execute("PRAGMA data_version").fetchone()[0] == page.version):
         _save(conn, cursor)
         conn.commit()
-    ticket.done = _cursor_complete(cursor)
+    ticket.done = _cursor_complete(cursor) and not (
+        ticket.due_pages and has_due and short_body_inventory.owed(conn, now))
     status = "complete" if ticket.done else "yielded" if paused else "more"
     return {"state": status, "after": cursor["after"],
             "checked": checked, "bytes": budget.size, "counts": dict(page.counts)}
@@ -677,7 +772,7 @@ def _advance(store, ticket, now, idle, *, catchup=None):
             _rotate_batch(ticket)
         return {"state": "references_pending"}
     protected = frozenset(_derived_owner_pin_ids(view, pins))
-    plan = records._DerivedPrunePlan(now.timestamp() - 7 * 86400, records.DERIVED_PRUNABLE_SOURCE_TYPES,
+    plan = records._DerivedPrunePlan(now.timestamp() - _BODY_AGE_SECONDS, records.DERIVED_PRUNABLE_SOURCE_TYPES,
                                     protected, protected, 0).for_store(store)
     # 引用核验与正文扫描各一片，时间、字节、条目独立；前台窗口仍贯穿两片。
     budget = _slice_budget(ticket)
@@ -751,6 +846,8 @@ def _visit(root, store, ticket, now, *, catchup=None):
         return {"state": "yielded"}
     except state.OwnerStateError as exc:
         return _refused(exc.code)
+    except short_body_inventory.DueLayoutChanged:
+        return _refused("LOCAL_STORE_WORKSPACE_CHANGED")
     except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError) as exc:
         # 只记录类型和代码位置，不记异常正文、库路径和用户数据。不在当前调用内重放事务。
         retry = (isinstance(exc, ProjectionReadUnavailableError) and exc.retryable
@@ -942,6 +1039,8 @@ class WorkspacePass:
     retry: bool = False
     projection_waits: dict[Path, str] = field(default_factory=dict)
     cycle_generation: int = 0
+    multi_store: bool = False
+    due_work: bool = False
 
     def _reject(self, path, reason, *, readable=True):
         if reason == _RETRY:
@@ -983,10 +1082,14 @@ class WorkspacePass:
         paths = _workspaces(root)
         if not paths:
             return "idle"
-        if len(paths) != 1:
+        self.multi_store = len(paths) > 1
+        self.due_work = False
+        if self.multi_store:
             # 多库维持原调度，不把整户的日复查都重复交给第一库。
             self.cycle_generation = 0
+        now = datetime.now(timezone.utc)
         candidates = []
+        due_paths = set()
         for path in self.plan.order(paths):
             _, due, had_metadata = self.plan.held.get(path, (0, 0, False))
             if due > self.plan.visit and not had_metadata:
@@ -1014,14 +1117,23 @@ class WorkspacePass:
                             stamp = _catchup_stamp(path, conn, cursor)
                         if _owes_round(cursor, self.cycle_generation):
                             # 旧轮尚未结束时先续旧片，完成后仍欠一次绑定，不能在本拍多取一片。
-                            self.more = not complete
+                            self.more |= not complete
                             complete = False
+                        elif cursor["complete"] and (self.multi_store or not complete):
+                            short_body_inventory.due_layout(conn, cursor)
+                            if not complete or short_body_inventory.owed(conn, now.timestamp()):
+                                # Presence selects work, not permission. The bound write transaction
+                                # rechecks the clock, current row, references, content and sidecar.
+                                complete = False
+                                due_paths.add(path)
                 # 包含离开只读上下文时的代际复核；失败的库不能被选中。
                 if projection is not records._ProjectionState.VERIFIABLE:
                     self.projection_waits[path] = _PENDING
                     if stamp is None:
                         continue
                 candidates.append((path, large, complete and stamp is None, stamp))
+            except short_body_inventory.DueLayoutChanged:
+                raise state.OwnerStateError("LOCAL_STORE_WORKSPACE_CHANGED") from None
             except state.OwnerStateError:
                 raise
             except _STORE_ERRORS as exc:
@@ -1037,7 +1149,6 @@ class WorkspacePass:
                 done and path not in self.plan.held for path, _, done, _ in candidates)):
             return self._remaining()
         self.batch = _pin_batch(root)
-        now = datetime.now(timezone.utc)
         view, errors = owner_retention_view(root), []
         # 退避到期时只在该拍独立复核一次，避免热批快扫反复推迟绑定；未完下拍共享续验。
         due = self.plan.held and self.plan.visit == self.plan.recheck_at
@@ -1054,7 +1165,7 @@ class WorkspacePass:
             if large:
                 if plan is None:
                     protected = frozenset(_derived_owner_pin_ids(view, pins))
-                    plan = records._DerivedPrunePlan(now.timestamp() - 7 * 86400, records.DERIVED_PRUNABLE_SOURCE_TYPES,
+                    plan = records._DerivedPrunePlan(now.timestamp() - _BODY_AGE_SECONDS, records.DERIVED_PRUNABLE_SOURCE_TYPES,
                                                     protected, protected, 0)
                 try:
                     with readonly_sqlite_connection(path, blocking=False, stable_wal_snapshot=True) as conn:
@@ -1085,7 +1196,8 @@ class WorkspacePass:
                 return self._remaining()
             # 全部已有完成断点时仍须经原绑定核代；完成标记不能自行授予激活权。
             self.selected = candidates[0][0]
-        if rotate:
+        self.due_work = self.selected in due_paths
+        if rotate or due_paths:
             self.plan.after = self.selected
         return "catchup" if self.catchup is not None else "ready"
 
@@ -1165,6 +1277,11 @@ def activate_stores(root, *, ready, proof_for, deadline_s, work):
         # 热来源要求重核时，None 表示本片进通道后领独立新令牌；跨片仍交还共享批续进。
         store._short_body_write_ticket.pin_batch = None if work.plan.fresh_pins else work.batch
         store._short_body_write_ticket.deadline_s = deadline_s
+        store._short_body_write_ticket.due_pages = work.multi_store
+        if work.due_work:
+            # Only re-enter after this visit's normal release, generation and workspace bind.
+            # _scan re-reads the clock, cursor and due index in the mutation transaction.
+            store._short_body_write_ticket.done = False
         outcome = retire_owner_short_bodies(root, store, now=datetime.now(timezone.utc))
         work.plan.fresh_pins = outcome["state"] == "references_pending" and not work.plan.fresh_pins
         if outcome["state"] == "complete":

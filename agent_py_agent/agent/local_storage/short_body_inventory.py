@@ -13,11 +13,58 @@ from .schema import _read_local_state, _write_local_state
 from .short_body_ticket import CLOSED_KEY
 from .short_body_ticket import EXPORT_KEY as EXPORT_KEY
 
+# This namespace belongs to the epoch that created its inventory. A hint or its absence
+# never supplies a record, write ticket, pending intent or positive restore witness.
+_DUE_SCHEMA = {
+    "maintenance_short_body_due": "CREATE TABLE maintenance_short_body_due("
+        "rid INTEGER PRIMARY KEY, version BLOB NOT NULL, due REAL NOT NULL, reason TEXT NOT NULL)",
+    "maintenance_short_body_due_at": "CREATE INDEX maintenance_short_body_due_at ON maintenance_short_body_due(due)",
+}
+
+
+class DueLayoutChanged(ValueError):
+    pass
+
+
+def due_layout(conn, cursor):
+    objects = dict(conn.execute(
+        "SELECT name,sql FROM sqlite_schema WHERE tbl_name COLLATE NOCASE='maintenance_short_body_due' "
+        "OR name COLLATE NOCASE IN ('maintenance_short_body_due','maintenance_short_body_due_at')"))
+    if "due_table" not in cursor and not objects:
+        return False
+    if type(cursor.get("due_table")) is int and cursor["due_table"] == 1 and objects == _DUE_SCHEMA:
+        return True
+    raise DueLayoutChanged("LOCAL_STORE_WORKSPACE_CHANGED")
+
+
+def require_restore_inventory(conn, cursor):
+    # A due page can revisit a completed cursor for the first time on this release.
+    # Check the positive restore table before attempting an unlink, never recreate it.
+    shape = [(r[1], r[2], r[3], r[5]) for r in conn.execute("PRAGMA main.table_info(maintenance_short_bodies)")]
+    if type(cursor.get("inventory")) is not int or cursor["inventory"] != 1 or shape != [
+        ("rid", "INTEGER", 0, 1), ("version", "BLOB", 1, 0), ("present", "TEXT", 0, 0)
+    ] or conn.execute("SELECT 1 FROM sqlite_schema WHERE tbl_name='maintenance_short_bodies' "
+                      "AND type NOT IN ('table','index') LIMIT 1").fetchone():
+        raise DueLayoutChanged("LOCAL_STORE_WORKSPACE_CHANGED")
+
+
+def start_due(conn, cursor):
+    if due_layout(conn, cursor):
+        raise DueLayoutChanged("LOCAL_STORE_WORKSPACE_CHANGED")
+    for ddl in _DUE_SCHEMA.values():
+        conn.execute(ddl)
+    cursor["due_table"] = 1
+
+
+def owed(conn, now):
+    return conn.execute("SELECT 1 FROM maintenance_short_body_due WHERE due<=? LIMIT 1", (now,)).fetchone() is not None
+
 
 def start(conn, cursor):
     # 绝不领用上代遗留的表。和首个游标一起提交；影子重建随 local.db 复制。
     conn.execute("""CREATE TABLE maintenance_short_bodies(
         rid INTEGER PRIMARY KEY, version BLOB NOT NULL, present TEXT)""")
+    start_due(conn, cursor)
     conn.execute("DELETE FROM metadata WHERE key=?", (CLOSED_KEY,))
     cursor.update(inventory=1, entries=0, skipped={}, samples={})
 
