@@ -15,7 +15,7 @@ import os
 import re
 import stat
 from collections.abc import Callable, Iterable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import date
 from os import write as _write_frame
@@ -37,6 +37,10 @@ _RECEIPT_MAX_SEGMENT_BYTES = 8 * 1_048_576
 RECEIPT_SEGMENT_NAME = re.compile(r'receipts-seg-([0-9]{12})[.]jsonl')
 # 旧段文件名的十二位十进制序号上界（不含）。
 _RECEIPT_PROTOCOL_SEQUENCE_END = 10 ** 12
+
+
+# 仅 R1b 私有试验流；诊断遍历或裸追加不能授权它的未发表字节。
+PUBLISH_TEST_STREAM = "fr-publish-test"
 
 
 class InvalidReceiptFrame(ValueError):
@@ -100,6 +104,11 @@ def decode_receipt_frame(encoded: bytes | bytearray, *, expected: tuple[str, str
     if day_volume and (record.get('schema_generation') != 1 or not _request_name(key)):
         raise InvalidReceiptFrame('owner_day_volume_record_invalid')
     return ReceiptFrame(relative, key, digest, body)
+
+
+def _require_physical_stream(stream):
+    if stream == PUBLISH_TEST_STREAM:
+        raise InvalidReceiptFrame("owner_day_volume_publication_required")
 
 
 def _directory(stream: str, day: date) -> tuple[str, ...]:
@@ -178,6 +187,7 @@ class DayFrameSpan:
 
     def read(self, owner: Path, relative: str, key: str) -> bytes:
         """Read precisely the supplied physical span, never scan or grant visibility from disk contents."""
+        _require_physical_stream(self.stream)
         if (type(self.offset) is not int or type(self.length) is not int or self.offset < 0
                 or not 0 < self.length <= _RECEIPT_MAX_FILE_BYTES
                 or self.offset + self.length > _RECEIPT_MAX_SEGMENT_BYTES):
@@ -206,11 +216,26 @@ class OwnerDayVolumeWriter:
         """Return only a fully verified physical span, not a committed logical record."""
         return _append(self, stream, day, relative, key, body, blocking=blocking)
 
+    @contextmanager
+    def owner_lane(self, *, blocking: bool = True):
+        """Same physical-owner gate for raw append and two-phase K0 publication."""
+        owner = self.owner
+        if not owner.is_absolute() or '..' in owner.parts:
+            raise ValueError('owner day volume needs an existing physical owner root')
+        # The quota gate may create its own anchor. Never let it create a missing owner root.
+        root_fd = open_directory_beneath(owner, (), require_dir_fd=True)
+        try:
+            root_info = os.fstat(root_fd)
+        finally:
+            os.close(root_fd)
+        # Same cross-process owner write lane even for an unlimited owner. No lock per frame, day or stream.
+        with self._lane(blocking=blocking):
+            if not os.path.samestat(root_info, os.stat(owner, follow_symlinks=False)):
+                raise InvalidReceiptFrame('owner_day_volume_owner_changed')
+            yield
 
-def _append(writer: OwnerDayVolumeWriter, stream: str, day: date, relative: str, key: str, body: bytes,
-            *, blocking: bool) -> DayFrameSpan:
-    owner = writer.owner
-    parts = _directory(stream, day)
+
+def _day_line(relative, key, body):
     if not isinstance(body, bytes) or not _relative_name(relative) or not _request_name(key):
         raise ValueError('owner day volume needs receipt path, request id and bytes')
     if max(len(body), len(relative), len(key)) > _RECEIPT_MAX_FILE_BYTES:
@@ -218,19 +243,29 @@ def _append(writer: OwnerDayVolumeWriter, stream: str, day: date, relative: str,
     line, digest = encode_receipt_frame(relative, key, body)
     if len(line) > min(_RECEIPT_MAX_FILE_BYTES, _RECEIPT_MAX_SEGMENT_BYTES):
         raise ValueError('owner day volume encoded item exceeds limit')
+    return line, digest
 
-    if not owner.is_absolute() or '..' in owner.parts:
-        raise ValueError('owner day volume needs an existing physical owner root')
-    # The quota gate may create its own anchor. Never let it create a missing owner root.
-    root_fd = open_directory_beneath(owner, (), require_dir_fd=True)
-    try:
-        root_info = os.fstat(root_fd)
-    finally:
-        os.close(root_fd)
-    # Same cross-process owner write lane even for an unlimited owner. No lock per frame, day or stream.
-    with writer._lane(blocking=blocking):
-        if not os.path.samestat(root_info, os.stat(owner, follow_symlinks=False)):
-            raise InvalidReceiptFrame('owner_day_volume_owner_changed')
+
+def _flush_verified_frame(fd, directory, name, offset, line, *, prefix=0):
+    """Append only the missing suffix; verify the named inode and entire line after fsync."""
+    if prefix < len(line) and _write_frame(fd, line[prefix:]) != len(line) - prefix:
+        raise OSError(errno.EIO, 'owner day volume short write; retry the same staged frame')
+    os.fsync(fd)
+    info = os.fstat(fd)
+    if (info.st_size != offset + len(line) or info.st_nlink != 1
+            or not os.path.samestat(info, os.stat(name, dir_fd=directory, follow_symlinks=False))
+            or os.pread(fd, len(line), offset) != line):
+        raise InvalidReceiptFrame('owner_day_volume_append_readback_mismatch')
+    return info.st_dev, info.st_ino
+
+
+def _append(writer: OwnerDayVolumeWriter, stream: str, day: date, relative: str, key: str, body: bytes,
+            *, blocking: bool) -> DayFrameSpan:
+    owner = writer.owner
+    parts = _directory(stream, day)
+    _require_physical_stream(stream)
+    line, digest = _day_line(relative, key, body)
+    with writer.owner_lane(blocking=blocking):
         directory = open_directory_beneath(owner, parts, create=True, require_dir_fd=True)
         fd = -1
         try:
@@ -246,14 +281,7 @@ def _append(writer: OwnerDayVolumeWriter, stream: str, day: date, relative: str,
                 opened = 'capacity' if sequence else 'day'
                 sequence, offset = sequence + 1, 0
                 fd = _openat_file(directory, _name(sequence), os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL, 0o600)
-            if _write_frame(fd, line) != len(line):
-                raise OSError(errno.EIO, 'owner day volume short write; retry the same staged frame')
-            os.fsync(fd)
-            info = os.fstat(fd)
-            if (info.st_size != offset + len(line) or info.st_nlink != 1
-                    or not os.path.samestat(info, os.stat(_name(sequence), dir_fd=directory, follow_symlinks=False))
-                    or os.pread(fd, len(line), offset) != line):
-                raise InvalidReceiptFrame('owner_day_volume_append_readback_mismatch')
+            _flush_verified_frame(fd, directory, _name(sequence), offset, line)
             if opened:
                 os.fsync(directory)
             return DayFrameSpan(stream, day, sequence, offset, len(line), digest, opened)
@@ -270,6 +298,7 @@ def read_day_item(owner: Path, stream: str, day: date, relative: str, key: str,
     Diagnostic full-day traversal if no sequences are supplied. A positioned
     consumer with an authorized locator uses DayFrameSpan.read instead (O(item)).
     """
+    _require_physical_stream(stream)
     parts = _directory(stream, day)
     if not _relative_name(relative) or not _request_name(key):
         raise ValueError('owner day volume needs receipt path and request id')
