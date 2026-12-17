@@ -270,6 +270,26 @@ def _registered_process(path, kind):
     return _ServiceIdentity(report.pid, saved["host_id"], saved["start_time"], relative)
 
 
+def _member_exited(path, kind, member):
+    """非零停服回执后只认原代已退；登记消失不等于退出，换代或读不清仍拒绝。"""
+    from ..agent.gateway_parts.daemon_control import check_running_pid_record
+    from ..agent.gateway_parts.daemon_metadata import complete_process_identity
+
+    if member is None:
+        return False
+    saved = {"pid": member.pid, "host_id": member.host_id, "start_time": member.start_time}
+    try:
+        record = _service_record(path)
+        if record is None:
+            record = {**saved, "kind": kind}
+        if record.get("kind") != kind or complete_process_identity(record) != saved:
+            return False
+        report = check_running_pid_record(record)
+        return report.load_error is None and report.pid is None
+    except Exception:
+        return False
+
+
 def _channel(paths, adapter):
     # 同安装器 restore_channel：旧记录只接受明确注册的飞书，不把不明通道扩大成 all。
     state = _service_record(paths.root / "adapter_state.json") or {}
@@ -342,11 +362,13 @@ class _Services:
                 raise RuntimeError
             confirm()
         if self.supervisor:
-            if not _service(args, prefix, "gateway", "supervisor-stop"):
+            if (not _service(args, prefix, "gateway", "supervisor-stop")
+                    and not _member_exited(self.paths.supervisor_pid, "my-agent-supervisor", self.supervisor)):
                 raise RuntimeError
             confirm()
         if self.channel:
-            if not _service(args, prefix, "adapter", "stop"):
+            if (not _service(args, prefix, "adapter", "stop")
+                    and not _member_exited(self.paths.adapter_pid, "my-agent-gateway", self.adapter)):
                 raise RuntimeError
             confirm()
         if _stop(args, prefix) is not True:
