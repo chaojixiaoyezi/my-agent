@@ -41,7 +41,11 @@ from ..conversation.models import ConversationThread
 from ..conversation.thread_ledger_segments import archive_dir_for
 from ..conversation.transcript_position_index import quiesce_transcript_derived
 from ..conversation.usage_index import UsageIndex
-from ..gateway_parts.io import locked_file_transition, update_json_file_atomic
+from ..gateway_parts.io import (
+    _cleanup_orphan_lock_at,
+    locked_file_transition,
+    update_json_file_atomic,
+)
 from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
 from ..runtime_db.recovery_guard import runtime_db_generation_guard
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
@@ -70,6 +74,9 @@ from .retention_scan import (
     _load_policy,
     _retired_conversation_matches,
     _runtime_unlocked,
+    _snapshot_lock_digest,
+    _snapshot_lock_parent,
+    _snapshot_lock_proof,
     _subagent_run_settled,
     _subagent_state_path,
     _timestamp,
@@ -443,6 +450,10 @@ def _apply_action(
                          and not _authority_still_eligible(action, completed_task_pinned_ids=pins.ids)):
             return replace(action, status="state_changed")
     if action.operation == "delete_file":
+        if action.category == "context_bundle_snapshot":
+            # 不走普通文件 unlink。竞争、代次变化或正文重现都留给下一轮，不阻塞本轮游标。
+            retired = _retire_snapshot_lock(home, action.path, action.source_fingerprint, now)
+            return replace(action, status="deleted" if retired else "skipped")
         if action.category == "security_audit" and not any(
             audit_segment_matches(path, action.path) for path in security_audit_paths(home)
         ):
@@ -821,6 +832,25 @@ def _trash_tree(
         return replace(action, status="trashed")
 
 
+def _retire_snapshot_lock(home, lock, proof, now):
+    """提交后只试原路径、原代次的一把现存孤锁；不创建父目录或新锁。"""
+    try:
+        descriptor, identities = _snapshot_lock_parent(home, lock)
+        try:
+            def confirm(info):
+                if _snapshot_lock_digest(identities, lock.name, info) != proof:
+                    return False
+                checked, current = _snapshot_lock_parent(home, lock)
+                os.close(checked)
+                return current == identities
+
+            return _cleanup_orphan_lock_at(descriptor, lock.name, current=now.timestamp(), confirm=confirm)
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
 # LLM: 单文件摘要必须合法且相等；首次墓碑失败只删自有空目录，移动不复制，补偿失败保留payload。
 #   没有authority状态文件可核对，按"计划时字节指纹 + cutoff"重验证；
 #   文件在 plan 之后被改过或变新都跳过（state_changed）。移走最后一个文件后顺手删空的父目录
@@ -843,6 +873,9 @@ def _trash_file(
         return replace(action, status="state_changed")
     destination = _validated_destination(home, action)
     payload = destination / "payload"
+    lock = action.path.with_name(action.path.name + ".lock")
+    proof = (_snapshot_lock_proof(home, lock, now.timestamp(), moving=True)
+             if action.category == "context_bundle_snapshot" else "")
     _begin_trash(destination, action=action, payload=payload, now=now)
     moved = []
     try:
@@ -854,6 +887,9 @@ def _trash_file(
         _finish_failed_trash(destination, action=action, payload=payload, now=now,
                              restored=_rollback_retention_moves(moved))
         raise
+    # 必须在提交及其补偿区间之外：退锁失败绝不能撤销已经落稳的墓碑。
+    if proof:
+        _retire_snapshot_lock(home, lock, proof, now)
     return replace(action, status="trashed")
 
 
