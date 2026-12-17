@@ -373,6 +373,14 @@ def _run_agent(root, enabled: bool):
                            home_paths=SimpleNamespace(root=root))
 
 
+# 冷启动读配置，热端夹具固定在同一个临时队列；凭据仍由原预检在独立数据根中校验。
+def _preflight_config(tmp_path) -> str:
+    path = tmp_path / "credential-client.yaml"
+    queue = json.dumps(str(tmp_path / "queue"), ensure_ascii=False)
+    path.write_text(f"gateway_workspace: {queue}\n", encoding="utf-8")
+    return str(path)
+
+
 def test_gateway_run_preflight_refuses_before_any_startup_side_effect(tmp_path, monkeypatch):
     # 开关打开、凭据坏（数据根被文件占住）：必须在 setup 之前零副作用退出。
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -386,7 +394,7 @@ def test_gateway_run_preflight_refuses_before_any_startup_side_effect(tmp_path, 
     monkeypatch.setattr(gateway_process, "_cmd_gateway_run_setup", lambda *a: calls.__setitem__("setup", calls["setup"] + 1))
     monkeypatch.setattr(gateway_process, "_cmd_gateway_run_threads",
                         lambda *a: calls.__setitem__("threads", calls["threads"] + 1))
-    exit_code = gateway_process.cmd_gateway_run(SimpleNamespace(config=_write_require_config(tmp_path), workspace_root="", after_pid=0))
+    exit_code = gateway_process.cmd_gateway_run(SimpleNamespace(config=_preflight_config(tmp_path), workspace_root="", after_pid=0))
     assert exit_code == 2
     assert calls == {"setup": 0, "threads": 0}
 
@@ -426,7 +434,7 @@ def test_gateway_run_preflight_generates_missing_credential_and_reaches_setup(tm
     monkeypatch.setattr(gateway_process, "gateway_paths", lambda a: gateway_paths_from_root(tmp_path / "queue"))
     monkeypatch.setattr(gateway_process, "_cmd_gateway_run_setup", stop_at_setup)
     with pytest.raises(_ReachedSetup):
-        gateway_process.cmd_gateway_run(SimpleNamespace(config=_write_require_config(tmp_path), workspace_root="", after_pid=0))
+        gateway_process.cmd_gateway_run(SimpleNamespace(config=_preflight_config(tmp_path), workspace_root="", after_pid=0))
     assert calls["setup"] == 1
     path = local_client_credential_path(root)
     assert path.is_file() and (path.stat().st_mode & 0o777) == 0o600
@@ -448,7 +456,7 @@ def test_gateway_run_preflight_refuses_even_with_configured_token(tmp_path, monk
     monkeypatch.setattr(gateway_process, "make_agent", lambda args: agent)
     monkeypatch.setattr(gateway_process, "gateway_paths", lambda a: gateway_paths_from_root(tmp_path / "queue"))
     monkeypatch.setattr(gateway_process, "_cmd_gateway_run_setup", lambda *a: calls.__setitem__("setup", calls["setup"] + 1))
-    exit_code = gateway_process.cmd_gateway_run(SimpleNamespace(config=_write_require_config(tmp_path), workspace_root="", after_pid=0))
+    exit_code = gateway_process.cmd_gateway_run(SimpleNamespace(config=_preflight_config(tmp_path), workspace_root="", after_pid=0))
     assert exit_code == 2
     assert calls["setup"] == 0
 
@@ -462,5 +470,5 @@ def test_gateway_run_preflight_old_false_cannot_bypass_invalid_data_root(tmp_pat
     monkeypatch.setattr(gateway_process, "make_agent", lambda args: _run_agent(root, False))
     monkeypatch.setattr(gateway_process, "gateway_paths", lambda agent: gateway_paths_from_root(tmp_path / "queue"))
     monkeypatch.setattr(gateway_process, "_cmd_gateway_run_setup", lambda *_a: calls.__setitem__("setup", calls["setup"] + 1))
-    assert gateway_process.cmd_gateway_run(SimpleNamespace(config=_write_require_config(tmp_path), workspace_root="", after_pid=0)) == 2
+    assert gateway_process.cmd_gateway_run(SimpleNamespace(config=_preflight_config(tmp_path), workspace_root="", after_pid=0)) == 2
     assert calls == {"setup": 0}

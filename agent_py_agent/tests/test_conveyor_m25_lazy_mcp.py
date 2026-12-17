@@ -11,7 +11,7 @@ from copy import copy
 from dataclasses import FrozenInstanceError, asdict, fields, make_dataclass, replace
 from importlib.util import find_spec
 from inspect import signature
-from threading import Barrier, Event, Lock
+from threading import Barrier, Event, Lock, current_thread
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -312,20 +312,35 @@ def test_declared_worker_keeps_dynamic_discovery_and_main_lazy_start(tmp_path, p
 
 def test_declared_worker_idle_stop_uses_configured_window(tmp_path, processes, monkeypatch):
     interval = 37
-    agent = _worker(tmp_path, capability_pack_mcp_idle_stop_seconds=interval)
+    # Isolate the synthetic lease: the shared key includes cwd but not the idle window.
+    servers = {name: _server(name) for name in ("computer_use", "workspace_peek")}
+    for server in servers.values():
+        server["cwd"] = str(tmp_path)
+    agent = _worker(tmp_path, servers=servers, capability_pack_mcp_idle_stop_seconds=interval)
     tools = agent.tools
     try:
         tools.prepare_for_run()
         snapshot = tools.runtime_snapshot(allowed_tools=[_ECHO])
         assert _invoke(tools, snapshot).ok
         client = tools._mcp_clients[0]
-        initial = client.last_used
+        assert client._server.idle == interval
+        # Use exact seconds beyond host uptime so the background reaper stays on real time.
+        initial = 1_000_000_000.0
         clock = SimpleNamespace(now=initial + interval - 1)
-        monkeypatch.setattr(registry_module, "time", SimpleNamespace(monotonic=lambda: clock.now))
-        tools.prepare_for_run()
-        assert client.is_running()
-        clock.now = initial + interval
-        tools.prepare_for_run()
+        runner = current_thread()
+        real_monotonic = registry_module.time.monotonic
+
+        def monotonic():
+            return clock.now if current_thread() is runner else real_monotonic()
+
+        with monkeypatch.context() as ticks:
+            ticks.setattr(client._server, "last_used", initial)
+            ticks.setattr(registry_module, "time", SimpleNamespace(monotonic=monotonic))
+            assert client.last_used == initial
+            tools.prepare_for_run()
+            assert client.is_running()
+            clock.now = initial + interval
+            tools.prepare_for_run()
         assert not client.is_running() and not client.is_closed()
         assert processes[0][1].poll() is not None
         assert _invoke(tools, snapshot).ok
