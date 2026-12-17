@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
 import sqlite3
 import stat
+import time
 import uuid
 from contextlib import ExitStack, closing
+from decimal import Decimal, DecimalException
 from pathlib import Path
 
 from ..common.nofollow_fs import open_directory_beneath
@@ -91,7 +94,26 @@ def _read(fd, name, seen, links, raw):
         return data
 
 
-def _stage(fd, temp, raw, saved):
+def _set_body_time(fd, updated_at):
+    # 按秒值的十进制表示转纳秒，避免浮点乘法丢失低位。无可信正时间就保留写入时刻。
+    try:
+        value = Decimal(str(updated_at)).scaleb(9)
+    except DecimalException:
+        return
+    if not value.is_finite() or not 1 <= value < time.time_ns():
+        return
+    stamp = int(value)
+    try:
+        os.utime(fd, ns=(stamp, stamp))
+    except NotImplementedError:
+        return
+    except OSError as exc:
+        # 仅明确不支持的文件系统退回原写入时间；权限或 I/O 故障仍须在发布前中止。
+        if exc.errno not in (errno.ENOSYS, errno.ENOTSUP):
+            raise
+
+
+def _stage(fd, temp, raw, saved, updated_at):
     # 只有当前已登记的名字可以续写，且只能补齐已核验的前缀。
     flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     if saved is None:
@@ -107,6 +129,7 @@ def _stage(fd, temp, raw, saved):
         _require(current.st_nlink == 1 and (saved is None or _same_file(current, saved)))
         f.write(raw[size:])
         f.flush()
+        _set_body_time(f.fileno(), updated_at)
         os.fsync(f.fileno())
     _require(_read(fd, temp, _stat(fd, temp), 1, raw) == raw)
 
@@ -138,12 +161,12 @@ def _finish(fd, temp, name, raw):
     os.fsync(fd)
 
 
-def _publish(fd, name, raw, temp, target):
+def _publish(fd, name, raw, temp, target, updated_at):
     # 只有登记时缺席的目标走这里。即使中断后暂名已经清掉，仍须按本批产物重读验字节。
     saved = _stat(fd, temp) if temp else None
     if target is None:
         _require(temp, "MISSING")
-        _stage(fd, temp, raw, saved)
+        _stage(fd, temp, raw, saved, updated_at)
         _link(fd, temp, name)
     if target is None or saved:
         _finish(fd, temp, name, raw)
@@ -222,7 +245,7 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
                 _require(present == stamp, "PRESENT_CHANGED")
                 inventory.note(result, "reexternalized" if changed else inventory.reason_for(target, raw), rid)
             else:
-                missing.append((rid, fd, path.name, raw, target))
+                missing.append((rid, fd, path.name, raw, target, row["updated_at"]))
             # 未改写行保持旧批次的摘要格式；跳过的改写行另绑定当前记录版本。
             evidence = [rid, row["version"].hex(), present]
             if changed:
@@ -231,12 +254,12 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
         page_digest = digest.hexdigest()
         if writing:
             nonce = _intent(conn, token, page_digest, rows, pending)
-        for rid, fd, name, raw, target in missing:
+        for rid, fd, name, raw, target, updated_at in missing:
             temp = None
             if writing:
                 key = f"{token}:{nonce}:{page_digest}:{rid}".encode()
                 temp = ".export-local-" + hashlib.sha256(key).hexdigest()
-            _publish(fd, name, raw, temp, target)
+            _publish(fd, name, raw, temp, target, updated_at)
             result["restored"] += 1
 
 
