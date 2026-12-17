@@ -7268,22 +7268,6 @@
       "description": "全池轮转之间至少五秒。单户写回提示不改变轮转时刻。"
     },
     {
-      "name": "_RECEIPT_MAX_FILE_BYTES",
-      "file": "agent_py_agent/agent/gateway_parts/owner_retention.py",
-      "value": 1048576,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "终态回执归档单个源文件允许读取的最大字节数。"
-    },
-    {
-      "name": "_RECEIPT_MAX_SEGMENT_BYTES",
-      "file": "agent_py_agent/agent/gateway_parts/owner_retention.py",
-      "value": 8388608,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "终态回执单个不可变归档段允许累积的最大字节数。"
-    },
-    {
       "name": "_APPROVAL_LEGACY_CHUNK_TAIL_BYTES",
       "file": "agent_py_agent/agent/gateway_parts/permission_bridge.py",
       "value": 65536,
@@ -14930,6 +14914,22 @@
       "unit": "",
       "category": "上限预算",
       "description": ""
+    },
+    {
+      "name": "_RECEIPT_MAX_FILE_BYTES",
+      "file": "agent_py_agent/agent/user_space/owner_day_volume.py",
+      "value": 1048576,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "旧回执限制原件字节；新日卷在同一上限以内还须放得下完整编码行。"
+    },
+    {
+      "name": "_RECEIPT_MAX_SEGMENT_BYTES",
+      "file": "agent_py_agent/agent/user_space/owner_day_volume.py",
+      "value": 8388608,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "每个收帧物理段最多容纳的实际编码字节（含换行）。"
     },
     {
       "name": "_DEFAULT_INTERVAL_SECONDS",
