@@ -538,7 +538,9 @@ def test_status_and_inspect_share_activation_without_identity(toy, monkeypatch, 
                         ("read_gateway_status_counts", ({}, {})), ("_local_store_status", ({}, [])),
                         ("_subagent_board", None), ("_capacity_residual", None), ("_gateway_build_identity", {})):
         monkeypatch.setattr(local_status_snapshot, name, Mock(return_value=value))
-    monkeypatch.setattr(local_status_payload, "build_status_payload", lambda ctx: {"gateway": {}})
+    # 466 起状态文本还会打印主机投递作废汇总；替身载荷补上空汇总（真实载荷总带这一项）。
+    monkeypatch.setattr(local_status_payload, "build_status_payload",
+                        lambda ctx: {"gateway": {}, "host_delivery_discards": {}})
     monkeypatch.setattr(local_status_payload, "build_status_suggestions", lambda payload: [])
     monkeypatch.setattr(local_status_view, "print_status_human", lambda ctx: None)
     assert main(["status", "--json"]) == 0
