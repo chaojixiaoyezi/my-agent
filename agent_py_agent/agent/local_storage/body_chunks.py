@@ -33,6 +33,13 @@ BODY_SCHEMA_SQL = (
 # sqlite_schema retains the CREATE statement without its optional IF NOT EXISTS clause.
 _BODY_DDL = tuple(sql.strip().replace("IF NOT EXISTS ", "", 1) for sql in BODY_SCHEMA_SQL)
 
+# Recorded from the actual 20261208.1 and 20261217.1 declarations (SQLite 3.53.1,
+# FTS disabled/enabled). A different build or an unstamped catalog is not proof of absence.
+_PRE_BODY_RELEASE_STAMPS = frozenset((
+    "33554b99372e8d8d5079b15501949b765f69430bc8c0f848921a060427a590eb",
+    "9d20fc6bb4bfb4ac60e418cdba8bbbcd9d4496aac3293bea0ea8f6c1e973a61b",
+))
+
 _VERSION_FIELDS = ("id", "content_path", "content_hash", "created_at", "updated_at")
 
 
@@ -141,9 +148,21 @@ def empty_body_tables_in(conn, locations):
 
 def _tables(conn):
     rows = {r[0]: (r[1], r[2]) for r in conn.execute(
-        "SELECT name,type,sql FROM main.sqlite_schema WHERE name IN ('ls_body_revision','ls_body')")}
+        "SELECT name,type,sql FROM main.sqlite_schema WHERE name COLLATE NOCASE IN ('ls_body_revision','ls_body')")}
     if not rows:
-        return rows  # A positively identified pre-extension database.
+        # Two missing tables have different meanings in old and current databases. Read the
+        # format stamp from this transaction; a broken current or unknown format cannot use a preview.
+        try:
+            stamp = conn.execute("SELECT value FROM main.metadata WHERE key='sqlite_schema_fingerprint'").fetchone()
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
+                raise
+            raise BodyReadError("LS_BODY_SCHEMA_UNSUPPORTED") from exc
+        if stamp is not None and stamp[0] in _PRE_BODY_RELEASE_STAMPS:
+            return rows
+        raise BodyReadError("LS_BODY_SCHEMA_UNSUPPORTED")
+    if any(name not in ("ls_body_revision", "ls_body") for name in rows):
+        raise BodyReadError("LS_BODY_SCHEMA_UNSUPPORTED")
     if "ls_body_revision" not in rows:
         raise BodyReadError("LS_BODY_REVISION_MISMATCH")
     if "ls_body" not in rows:
