@@ -32,6 +32,14 @@ from . import owner_state as state
 from . import storage_rebind
 from .owner_state import Domain, OwnerStateError, Row, canonical_digest
 
+# 原名之外，最多登记八个独立新暂名；这是每项的持久重试上限。
+_EXPORT_TEMP_RETRY_LIMIT = 8
+
+
+@dataclass
+class ExportSummary:
+    kept_temps: int = 0
+
 
 @dataclass(frozen=True)
 class ExportObservation:
@@ -119,6 +127,7 @@ class _Candidate:
     temp: str
     stamp: tuple | None
     reappeared: bool
+    attempt: int
 
 
 def _require(ok, why):
@@ -409,6 +418,14 @@ def _temp_name(token, domain, item):
     return ".export-" + hashlib.sha256(identity).hexdigest()
 
 
+def _attempt_name(base, attempt):
+    return f"{base}-{attempt}" if attempt else base
+
+
+def _attempt(temp, base):
+    return next((n for n in range(_EXPORT_TEMP_RETRY_LIMIT + 1) if temp == _attempt_name(base, n)), None)
+
+
 def _intent(owner, ticket, spec, plans, token, phase):
     targets = {(p.grant.domain.name, f.name): f for p in plans for f in p.files}
     with state._state(owner, ticket, write=phase != "exported") as (db, _):
@@ -449,12 +466,13 @@ def _intent(owner, ticket, spec, plans, token, phase):
                 continue  # 上一批的目标不参与本次发布，留给该域重导时一并撤销。
             item = targets.get((domain, name))
             _require(item and batch == token and sha == item.sha, "MANIFEST_CHANGED")
-            _require(legacy or temp == _temp_name(token, domain, item), "TEMP_UNVERIFIED")
+            attempt = 0 if legacy else _attempt(temp, _temp_name(token, domain, item))
+            _require(attempt is not None, "TEMP_UNVERIFIED")
             stamp = tuple(json.loads(raw)) if raw is not None else None
             _require(appeared in (0, 1) and (stamp is not None or not appeared), "MANIFEST_CHANGED")
             _require(stamp is None or (len(stamp) == 5 and all(type(x) is int for x in stamp[:4])
                                       and stamp[2] == len(item.payload) and stamp[-1] == sha), "CANDIDATE_CHANGED")
-            actual[domain, name] = _Candidate(temp, stamp, bool(appeared))
+            actual[domain, name] = _Candidate(temp, stamp, bool(appeared), attempt)
         _require(actual.keys() == targets.keys(), "MANIFEST_CHANGED")
         return actual
 
@@ -516,8 +534,36 @@ def _check_temp(fd, item, candidate, *, links):
     _require(state._stamp(now, item.payload) == candidate.stamp, "TEMP_UNVERIFIED")
 
 
+class TempAttemptsExhausted(OwnerStateError):
+    def __init__(self, paths):
+        super().__init__("OWNER_STATE_EXPORT_TEMP_ATTEMPTS_EXHAUSTED")
+        self.decision = (f"本项暂存名已用尽，当前留下 {len(paths)} 个未登记的暂存件（用户目录内：{'、'.join(paths)}）。"
+                         "为避免误删，已保留，未删除。请管理员先释放磁盘空间，再运行同一条回退命令；"
+                         "如果仍出现此提示，请将状态输出发给维护人员。")
+        self.args = (f"{self.code}：{self.decision}",)
+
+
+def _next_candidate(owner, ticket, fd, plan, item, token, candidate):
+    # 旧件没有可验身份，绝不以该名字打开、改动或清理它。新名先登记再独占创建。
+    base = _temp_name(token, plan.grant.domain.name, item)
+    where = (" WHERE domain=? AND source=? AND token=? AND temp_name=? AND candidate IS NULL AND reappeared=0")
+    expected = (plan.grant.domain.name, item.name, token, candidate.temp)
+    if candidate.attempt == _EXPORT_TEMP_RETRY_LIMIT:
+        with state._state(owner, ticket) as (db, _):
+            _require(db.execute("SELECT 1 FROM export_targets" + where, expected).fetchone(), "MANIFEST_CHANGED")
+        leaves = (_attempt_name(base, n) for n in range(candidate.attempt + 1))
+        paths = [str(Path(item.name).with_name(leaf)) for leaf in leaves if _stat(fd, leaf) is not None]
+        raise TempAttemptsExhausted(paths)
+    attempt = candidate.attempt + 1
+    new = _attempt_name(base, attempt)
+    with state._state(owner, ticket, write=True) as (db, _):
+        _require(db.execute("UPDATE export_targets SET temp_name=?" + where, (new, *expected)).rowcount == 1,
+                 "MANIFEST_CHANGED")
+    return replace(candidate, temp=new, attempt=attempt)
+
+
 def _stage(owner, ticket, fd, plan, item, token, candidate):
-    # 名字已随意图提交。出生后若来不及记录物理身份，留件拒绝，不按名字猜。
+    # 出生前已经登记此名；只有指纹也已提交，才允许用本件发布。
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     with os.fdopen(os.open(candidate.temp, flags, 0o600, dir_fd=fd), "wb") as writer:
         os.fchmod(writer.fileno(), 0o600)
@@ -583,8 +629,27 @@ def _install(owner, ticket, plan, item, token, candidate):
             else:
                 _require(not candidate.reappeared, "TARGET_REAPPEARED")
                 _require(before == plan.retained.get(item.name), "TARGET_REAPPEARED" if create else "SOURCE_CHANGED")
+                if temp and candidate.stamp is None:
+                    recheck()
+                    _private(_stat(fd, candidate.temp), 1)
+                    candidate = _next_candidate(owner, ticket, fd, plan, item, token, candidate)
+                    temp = None
                 if not temp:
-                    candidate = _stage(owner, ticket, fd, plan, item, token, candidate)
+                    try:
+                        candidate = _stage(owner, ticket, fd, plan, item, token, candidate)
+                    except (OSError, sqlite3.Error, OwnerStateError) as exc:
+                        # 最后一个名字出生后写满，当次就说明上限。建件前失败、已登记件或身份拒绝仍报原错。
+                        if (candidate.attempt != _EXPORT_TEMP_RETRY_LIMIT or candidate.stamp is not None
+                                or (isinstance(exc, OwnerStateError) and not isinstance(exc.__cause__, sqlite3.Error))):
+                            raise
+                        remaining = _stat(fd, candidate.temp)
+                        if remaining is None:
+                            raise
+                        _private(remaining, 1)
+                        _require(_observe(root, item) == before, "TARGET_REAPPEARED" if create else "SOURCE_CHANGED")
+                        recheck()
+                        _next_candidate(owner, ticket, fd, plan, item, token, candidate)
+                        raise
                 recheck()
                 _check_temp(fd, item, candidate, links=1)
                 if create:
@@ -647,7 +712,7 @@ def _matches_prior(current, frozen, *, raised):
         return False
 
 
-def _lowered(owner, ticket, spec, prior, marker):
+def _lowered(owner, ticket, spec, prior, marker, *, summary):
     # 原头复原与消费令牌同一事务。此后旧件可被两版合法改写，旧旁锁也可重建；
     # 从换件回执取本批令牌，不再从已经归还的文件或正文反推。
     _require(marker is None and _matches_prior(prior, spec.prior, raised=False)
@@ -661,8 +726,16 @@ def _lowered(owner, ticket, spec, prior, marker):
         # 只读本批数据库回执。不读取已交出的文件、旧候选 stamp 或保留清单。
         expected = {(g.domain.name, name) for g in spec.grants
                     if not g.file_owned and g.domain is not state.LOCAL_STORE_SHORT_BODY for name in g.targets}
-        actual = set(db.execute("SELECT domain,source FROM export_targets WHERE token=?", (token,)))
-        _require(actual == expected, "BINDING_CHANGED")
+        # 旧票可没有 temp_name。已交还的文件允许继续变化，统计仅使用本批回执，不据旧暂名操作文件。
+        column = "temp_name" if summary is not None and any(
+            r[1] == "temp_name" for r in db.execute("PRAGMA table_info(export_targets)")
+        ) else "NULL"
+        rows = db.execute(f"SELECT domain,source,{column} FROM export_targets WHERE token=?", (token,)).fetchall()
+        _require({(domain, name) for domain, name, _ in rows} == expected, "BINDING_CHANGED")
+        if summary is not None:
+            for _, _, temp in rows:
+                if isinstance(temp, str) and re.fullmatch(r"\.export-[0-9a-f]{64}", base := temp.rpartition("-")[0]):
+                    summary.kept_temps += _attempt(temp, base) or 0
         for grant in spec.grants:
             if grant.domain is state.LOCAL_STORE_SHORT_BODY and not grant.file_owned:
                 workspaces = _rows(db, grant.domain)
@@ -670,13 +743,13 @@ def _lowered(owner, ticket, spec, prior, marker):
     return ticket, prior, False, token, workspaces
 
 
-def _prepare(owner, spec, *, restore, results):
+def _prepare(owner, spec, *, restore, results, summary=None):
     with sqlite_owner_lane(spec.root):
         ticket, prior, raised, marker = _header(owner, spec)
         _require(spec.prior is not None or not any(g.file_owned for g in spec.grants), "HEADER_CHANGED")
         if spec.prior is not None:
             if not raised:
-                return _lowered(owner, ticket, spec, prior, marker)
+                return _lowered(owner, ticket, spec, prior, marker, summary=summary)
             _require(_matches_prior(prior, spec.prior, raised=raised), "HEADER_CHANGED")
         phase, plans, token = _plans(owner, ticket, spec, prior, raised, marker)
         _require((raised or phase == "exported") and (not restore or phase == "exported"), "PHASE")
@@ -707,12 +780,14 @@ def _prepare(owner, spec, *, restore, results):
                          for plan, snaps in zip(plans, snapshots)), "MANIFEST_CHANGED")
         else:
             _publish(owner, ticket, spec, plans, snapshots)
+        if summary is not None:
+            summary.kept_temps += sum(c.attempt for c in candidates.values())
         return ticket, prior, raised, token, tuple(w for plan in plans for w in plan.workspaces)
 
 
-def _process(spec, fence, *, restore, results):
+def _process(spec, fence, *, restore, results, summary):
     with state._owner(spec.root) as owner:
-        ticket, prior, raised, token, workspaces = _prepare(owner, spec, restore=restore, results=results)
+        ticket, prior, raised, token, workspaces = _prepare(owner, spec, restore=restore, results=results, summary=summary)
         if not restore and raised:
             storage_rebind.rotate(owner, ticket, spec, prior, token, fence)
         if restore and raised:
@@ -733,7 +808,8 @@ def _process(spec, fence, *, restore, results):
 
 
 def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence: ExportFence | None = None,
-                before_restore: Callable[[], None] | None = None, short_bodies: dict | None = None) -> int:
+                before_restore: Callable[[], None] | None = None, short_bodies: dict | None = None,
+                summary: ExportSummary | None = None) -> int:
     """仅适用已封口的小域；旧件须持原锁，已退 JSON 只在缺席时重建；分两遍串行，重试须使用同一冻结清单。"""
     _require(sealed is True and isinstance(owners, tuple) and owners, "NOT_SEALED")
     _require(len({spec.epoch for spec in owners}) == len(owners), "DUPLICATE_OWNER")
@@ -749,7 +825,8 @@ def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence:
             for spec in owners:
                 fence.check()
                 try:
-                    _process(spec, fence, restore=restore, results=None if restore else short_bodies)
+                    _process(spec, fence, restore=restore, results=None if restore else short_bodies,
+                             summary=None if restore else summary)
                 finally:
                     state._ROUTE_SLOTS.pop(spec.root, None)
     finally:
