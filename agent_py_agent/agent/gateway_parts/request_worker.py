@@ -18,6 +18,7 @@ the worker creates a model turn.
 """
 
 import copy
+import hashlib
 import json
 import logging
 import math
@@ -3240,7 +3241,7 @@ def _release_claimed_gateway_actor(paths, processing_path, payload, attempt_id, 
             target = (request_id, attempt_id, epoch_binding[1] if epoch_binding else 0)
             if scheduler.sequencer.snapshot(conversation_key)["active"] == (request_id, "", 0):
                 target = (request_id, "", 0)
-        scheduler.post(conversation_actor.TurnFinished(request_user_key(payload), conversation_key, *target),
+        return scheduler.post(conversation_actor.TurnFinished(request_user_key(payload), conversation_key, *target),
             handler=(lambda *_: scheduler.sequencer.retire_terminal(conversation_key, request_id)) if terminal else None)
 
 
@@ -3341,12 +3342,15 @@ def _finish_claimed_gateway_request_impl(
             paths, processing_path, request_id, expected_execution_attempt_id, epoch_binding, lock_turn=False,
         ):
             return
-        _retain_and_publish_claimed_terminal(
+        committed = _retain_and_publish_claimed_terminal(
             paths, processing_path, request_id, response, expected_execution_attempt_id, expected_lease_epoch, publish,
             owner_epoch=epoch_binding[1] if epoch_binding is not None else None,
         )
     else:
-        publish()
+        committed = publish()
+    if committed is not None:
+        _try_retire_settled_turn_locks(paths, request_id, expected_execution_attempt_id,
+                                      conversation_store, execution_agent, *committed)
 
 
 def _retain_and_publish_claimed_terminal(
@@ -3384,14 +3388,13 @@ def _retain_and_publish_claimed_terminal(
                 "原业务结果已产生。请核实 processing 与终态责任记录后补交原结果，勿重新执行请求。"
             ) from error
         if intent is None:
-            publish()
-            return
+            return publish()
         try:
             with io.gateway_terminal_cleanup_scope():
-                publish(payload)
+                committed = publish(payload)
                 if terminal_closeout_intent.clear_committed_terminal_closeout(paths, payload, intent):
                     health_metrics.TERMINAL_CLOSEOUT.add("settled_in_scope")
-                    return
+                    return committed
         except Exception as error:  # noqa: BLE001 已落盘的原结果由周期恢复补交，不能改成新的业务终答。
             side_effect_logging._report_gateway_side_effect_error("defer_gateway_terminal_closeout", request_id, error)
         # S1-3：意图已留存但期限内没结清（抛错，或发布返回时终态尚未提交）。登记 due 账并即时唤醒恢复车道；
@@ -3445,9 +3448,90 @@ def _publish_claimed_gateway_terminal(
         return
     if not archive_result.terminal_committed:
         return
-    _release_claimed_gateway_actor(paths, processing_path, payload, expected_execution_attempt_id, terminal=True)
-
+    release = _release_claimed_gateway_actor(paths, processing_path, payload, expected_execution_attempt_id, terminal=True)
     _publish_claimed_terminal_projections(paths, request_id, response)
+    return archive_result, release
+
+
+# LLM: 这里仅消费原 worker 的提交、actor 完成和清除意图结果；缺项或尚未就绪时只留给 L24，不等待。
+# 函数用途: 用户答复已发表后，只尝试回收已结回合在原 owner 的两个空闲账本锁。
+def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, release):
+    try:
+        from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath
+        from ..conversation.store_io import safe_file_stem
+        from ..conversation.task_state import conversation_task_link_is_terminal
+        from ..runtime_db.repository import RuntimeRepository
+        from ..runtime_db.schema import runtime_db_path
+        from .durable_commit import TERMINAL_COMMIT_TOKEN
+
+        canonical = paths.terminal / f"{rid}.json"
+        if (io.fcntl is None or archive.disposition is not queue_service.GatewayArchiveDisposition.COMMITTED
+                or archive.terminal_path != canonical or not attempt or store is None or agent is None
+                or store is not agent.conversation_store):
+            return
+        # 不重新抛出原 actor 回调已经记录的 BaseException；真正的进程退出信号仍不拦截。
+        if release is not None and (not release.done() or release.cancelled() or release.exception(timeout=0) is not None
+                                    or release.result(timeout=0).action != "finished"):
+            return  # 已排队但未释放，原调度器继续负责；此处不注册回调。
+
+        def read(root, path, limit=1024 * 1024):
+            return read_bytes_beneath(root, path.relative_to(root).parts, require_dir_fd=True, max_bytes=limit)
+
+        home = agent.home_paths
+        row = json.loads(read(paths.root, canonical))
+        marker = json.loads(read(paths.root, recovery._terminal_projection_marker_path(paths, rid)))
+        if (row.get("schema_version") != "gateway_terminal_request.v1" or row.get("id") != rid
+                or row.get("turn_phase") != "closed" or row.get("status") not in {"done", "completed", "failed"}
+                or row.get("execution_attempt_id") != attempt or row.get("owner_id", home.owner_id) != home.owner_id
+                or not row.get(TERMINAL_COMMIT_TOKEN) or marker.get(TERMINAL_COMMIT_TOKEN) != row[TERMINAL_COMMIT_TOKEN]
+                or marker.get("request_id") != rid or marker.get("settlement_pending") is not False
+                or marker.get("capability_closeout_pending") is not False):
+            return
+        response = row["terminal_response"]
+        if (response.get("id") != rid or response.get("status") != row["status"]
+                or any(record.get(key) for record in (row, response) for key in (
+                    "execution_unknown", "replay_pending", "outbox_pending", "delivery_pending", "unconsumed",
+                    "cancel_requested", "tool_stop_fence", "active_turn_recovery", "provider_transient_resume",
+                    "restart_resume", "input_settlement_errors", "work_pending"))
+                or any((record.get("execution_outcome") or {}).get("status") == "unknown"
+                       or (record.get("foreground_work") or {}).get("work_pending") for record in (row, response))):
+            return
+        binding = request_binding.gateway_runtime_authority(row, rid)
+        proof = recovery._validated_capability_closeout(row, owner_id=home.owner_id)
+        task = binding.get("task_id")
+        if (not task or task != safe_file_stem(task) or task in {".", ".."} or not proof
+                or proof["acknowledged"] is not True or proof["parent_task_id"] != task
+                or binding.get("gateway_execution_attempt_id") != attempt
+                or (row.get("conversation_runtime") or {}).get("task_id", task) != task):
+            return
+        pending = (paths.processing / canonical.name, paths.inbox / canonical.name,
+                   terminal_closeout_intent._path(paths, rid, attempt))
+        if any(read(paths.root, path, 0) is not None for path in pending) or not io.gateway_turn_input_refs_absent(paths, rid):
+            return
+        root = home.owner_home_dir
+        link_bytes = read(root, store.storage.task_path(task))
+        if link_bytes is not None:
+            link = json.loads(link_bytes)
+            if link.get("task_id") != task or not conversation_task_link_is_terminal(link.get("status")):
+                return
+        repo = RuntimeRepository(runtime_db_path(root), read_only=True, existing_only=True)
+        if not repo.closed_gateway_task_binding(owner_id=home.owner_id, task_id=task, run_id=binding["run_id"],
+                agent_run_id=binding["agent_run_id"], attempt_id=binding["attempt_id"], deadline=io.gateway_cleanup_deadline()):
+            return
+        # 与两个既有 writer 的键完全相同；从不把请求名用作任务名，不开门造锁。
+        digest = hashlib.sha256(rid.encode("utf-8")).hexdigest()
+        now = time.time()
+        for folder, key in ((store.storage.guidance_turn_index_dir, digest), (store.storage.tasks_dir, task)):
+            try:
+                directory = open_directory_beneath(root, folder.relative_to(root).parts, require_dir_fd=True)
+                try:
+                    io._cleanup_orphan_lock_at(directory, f".{key}.transition.lock", current=now, min_age_seconds=0)
+                finally:
+                    os.close(directory)
+            except OSError:
+                continue
+    except Exception:  # noqa: BLE001 退休只属维护，任何未知保留原锁，不改变已经发表的业务结果。
+        return
 
 
 def _publish_claimed_terminal_projections(paths, request_id, response):

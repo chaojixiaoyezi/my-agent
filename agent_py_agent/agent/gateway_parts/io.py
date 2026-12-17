@@ -1371,6 +1371,12 @@ def gateway_terminal_references_drained(paths: GatewayPaths, request_id: str, ro
                                            "delivery_pending", "unconsumed"))
             or any(os.path.lexists(folder / f"{request_id}.json") for folder in (paths.inbox, paths.processing))):
         return False
+    return gateway_turn_input_refs_absent(paths, request_id)
+
+
+# LLM: 只读同一请求的既有输入索引，读取失败不代表无欠账；既不授权停机扫锁，也不建目录。
+# 函数用途: 判断这个回合是否已没有输入引用，供原维护门和已结回合共同使用。
+def gateway_turn_input_refs_absent(paths: GatewayPaths, request_id: str) -> bool:
     digest = hashlib.sha256(request_id.encode("utf-8")).hexdigest()
     try:
         descriptor = open_directory_beneath(paths.root, ("input_receipts", "by_turn", digest), require_dir_fd=True)

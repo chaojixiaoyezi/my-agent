@@ -1328,6 +1328,25 @@ class RuntimeRepository(
                 "SELECT * FROM task_runs WHERE task_run_id = ?", (task_run_id,)
             ).fetchone()
 
+    # LLM: 只读原 owner、主执行和精确 attempt 的既有关闭证明，同任务有任何未关执行或停机栅栏均保留。
+    # 函数用途: 在同一只读快照核证锁所属任务已无执行责任，不写状态、不开新任务或重试。
+    def closed_gateway_task_binding(self, *, owner_id: str, task_id: str, run_id: str,
+                                    agent_run_id: str, attempt_id: str, deadline=None) -> bool:
+        if not self.read_only or not self.existing_only:
+            raise ValueError("closed task proof requires an existing-only readonly repository")
+        with self._runtime_connection(deadline=deadline) as conn:
+            return conn.execute(
+                """SELECT 1 FROM agent_runs a JOIN task_runs r ON r.task_run_id=a.task_run_id
+                   JOIN tasks t ON t.task_id=r.task_id
+                   JOIN agent_attempts b ON b.attempt_id=a.current_attempt_id AND b.agent_run_id=a.agent_run_id
+                   WHERE a.agent_run_id=? AND a.run_id=? AND a.current_attempt_id=? AND a.role='main'
+                     AND a.parent_agent_run_id='' AND r.task_id=? AND t.owner_id=? AND r.closed_at>0
+                     AND a.status IN ('done','failed','cancelled') AND b.status=a.status AND b.ended_at>0
+                     AND NOT EXISTS (SELECT 1 FROM task_runs p WHERE p.task_id=r.task_id AND p.closed_at=0)
+                     AND NOT EXISTS (SELECT 1 FROM thread_stop_fences f WHERE f.attempt_id=a.current_attempt_id)""",
+                (agent_run_id, run_id, attempt_id, task_id, owner_id),
+            ).fetchone() is not None
+
     # LLM: RuntimeDB 返回指定任务全部 TaskRun 并按创建时间排序；这是历史查询而非可恢复性判断，调用方须再核终态/current。
     # 函数用途: 列出一个任务历次执行总账，不写入数据库。
     def task_runs_for_task(self, task_id: str) -> list[sqlite3.Row]:
