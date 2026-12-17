@@ -7,6 +7,7 @@ import json
 import math
 import os
 import stat
+import time
 from collections import Counter
 from contextlib import ExitStack
 from copy import deepcopy
@@ -44,6 +45,10 @@ HANDLED_WAKE_RETENTION_DAYS = 14
 LEDGER_ARCHIVE_RETENTION_DAYS = 30
 # 每批退休线程台账最多读取的物理行数。
 LEDGER_GUIDANCE_JOURNAL_BATCH_ROWS = 64
+# 只有上片实际解除了锁的非结束目录才能使用既有通道的扩展时间；单位毫秒。
+_TURN_STOCK_CPU_MS = 35
+# 给在途 proof/unlink 和游标提交预留的收尾墙钟，单位毫秒。
+_TURN_STOCK_FINISH_RESERVE_MS = 5
 # 主记录按根逐阶段扫描，不能扫pending、attempts或replayed。
 _PHASES = ("handled", "ledger_policies", "ledger_claims", "quarantine_archive", "quarantine_unreadable")
 
@@ -791,10 +796,25 @@ def maintain_conversation_ledgers_lane(request: StorageLaneRequest) -> dict:
     if request.budget.exhausted():
         result['deferred_reason'] = 'budget'
         return result
-    budget = request.budget.capped(items=128, size=8 * 1024 * 1024, ms=25)
+    inner = state.get('inner')
+    stock = (state.get('stage') == 'gc' and isinstance(inner, dict) and inner.get('phase') == 'locks'
+             and inner.get('turn_stock') is True)
+    budget = request.budget.capped(items=128, size=8 * 1024 * 1024, ms=STORAGE_LANE_SLICE_MS if stock else 25)
+    should_yield = None
+    if stock:
+        # 只借本户现有墙钟额度；给在途单件及原游标提交留 5ms，额外工作在 35ms
+        # 本线程 CPU 处停收下一件，不把宿主其他线程的负载计入。单次系统调用不可抢占。
+        budget = replace(budget, deadline=budget.deadline - _TURN_STOCK_FINISH_RESERVE_MS / 1000)
+        cpu_end = time.thread_time() + _TURN_STOCK_CPU_MS / 1000
+
+        def stock_cpu_exhausted():
+            return time.thread_time() >= cpu_end
+
+        should_yield = stock_cpu_exhausted
     owner = Path(request.home.owner_home_dir)
     workspace_parts = Path(request.home.owner_workspace_dir).relative_to(owner).parts + ('runtime', 'workspaces')
-    while not budget.exhausted(result['items'], result['bytes']):
+    while (not budget.exhausted(result['items'], result['bytes'])
+           and (should_yield is None or not should_yield())):
         discovery = state.get('discovery', 'direct')
         if discovery not in {'direct', 'workspaces', 'guidance'}:
             raise ValueError('invalid_ledger_root_cursor')
@@ -827,8 +847,9 @@ def maintain_conversation_ledgers_lane(request: StorageLaneRequest) -> dict:
             # 创建只读布局，只有实际精确候选动作进入既有协调写门。
             store = ConversationStore(root, initialize=False)
             report = store.gc_stale_ledger_records(now=request.now, cursor=child.cursor,
-                       max_items=remaining, deadline=budget.deadline, run_write=request.run_write,
-                       max_bytes=budget.max_bytes - result['bytes'], owner_root=owner)
+                       max_items=remaining, deadline=budget.deadline,
+                       run_write=None if type(request) is StorageLaneRequest and request.commit is None else request.run_write,
+                       max_bytes=budget.max_bytes - result['bytes'], owner_root=owner, should_yield=should_yield)
         result['items'] += report['items']
         result['bytes'] += report.get('bytes', 0)
         for key in ('deleted_items', 'freed_bytes'):

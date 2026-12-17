@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2114,
+  "count": 2116,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -6146,6 +6146,22 @@
       "unit": "行",
       "category": "其它",
       "description": "每批退休线程台账最多读取的物理行数。"
+    },
+    {
+      "name": "_TURN_STOCK_CPU_MS",
+      "file": "agent_py_agent/agent/conversation/store_ledger_retention.py",
+      "value": 35,
+      "unit": "毫秒",
+      "category": "其它",
+      "description": "只有上片实际解除了锁的非结束目录才能使用既有通道的扩展时间；单位毫秒。"
+    },
+    {
+      "name": "_TURN_STOCK_FINISH_RESERVE_MS",
+      "file": "agent_py_agent/agent/conversation/store_ledger_retention.py",
+      "value": 5,
+      "unit": "毫秒",
+      "category": "上限预算",
+      "description": "给在途 proof/unlink 和游标提交预留的收尾墙钟，单位毫秒。"
     },
     {
       "name": "_NO_PROGRESS_MAX_BACKOFF_MULTIPLIER",

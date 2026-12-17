@@ -261,7 +261,7 @@ class _MutatingDirectoryVisit:
 def directory_page(root: Path, parts: tuple, cursor: dict, limit: int, *,
                    require_dir_fd: bool = True, native_directory_supported=_native_directory_supported,
                    scandir=checkpoint_scandir, open_directory=open_directory_beneath,
-                   portable_page=None, visit=None, deadline=None, checkpoint_bytes=4096) -> tuple[list[str], dict, bool]:
+                   portable_page=None, visit=None, deadline=None, checkpoint_bytes=4096, should_yield=None) -> tuple[list[str], dict, bool]:
     """使用原目录续点；可选逐项操作只能使用本页固定的目录FD，预算停在最后已处理项。"""
     if visit is not None and not require_dir_fd:
         raise ValueError("directory visits require a pinned directory descriptor")
@@ -313,7 +313,8 @@ def directory_page(root: Path, parts: tuple, cursor: dict, limit: int, *,
         names, scanned, complete = [], 0, False
         entries = scandir(descriptor)
         if not callable(getattr(entries, "checkpoint", None)):
-            if deadline is not None and time.monotonic() >= deadline:
+            if ((deadline is not None and time.monotonic() >= deadline)
+                    or (should_yield is not None and should_yield())):
                 entries.close()
                 return [], {**state, "last_scanned": 0}, False
             # 无逐项cookie时，一次只取一个待执行项；不能先跨过整页再发现时间耗尽。
@@ -330,7 +331,8 @@ def directory_page(root: Path, parts: tuple, cursor: dict, limit: int, *,
             if state.get("pending"):
                 entries.restore(state["pending"])
             for _ in range(limit):
-                if deadline is not None and time.monotonic() >= deadline:
+                if ((deadline is not None and time.monotonic() >= deadline)
+                        or (should_yield is not None and should_yield())):
                     break
                 try:
                     entry = next(entries)

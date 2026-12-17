@@ -147,22 +147,26 @@ def _turn_sidecar(name, guidance):
 
 # LLM: 扫描和提交共享从owner逐段打开的父FD；只给合格候选进写门，真正的试锁/年龄/inode/同名数据复核仍由原函数执行。
 # 函数用途: 在原条目和时间额度中批扫一个任务或引导目录，返回最后实际处理项的原生续点。
-def _turn_lock_page(directory, root, scan, limit, deadline, *, current, guidance, write, result):
+def _turn_lock_page(directory, root, scan, limit, deadline, *, current, guidance, write, result, should_yield=None):
     committing = False
 
     def visit(fd, name):
         nonlocal committing
         if not _turn_sidecar(name, guidance):
             return
-        try:
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or current - info.st_mtime < _ORPHAN_LOCK_MIN_AGE_SECONDS or _lock_data_exists_at(fd, name)):
+        # 有独立写门时，仍只给合格候选进门，门内从头复核；门不存在时，原回收器
+        # 自己的锁前、锁内两次检查已足够，不在同一调用栈先把相同名字再 stat 一遍。
+        if write is not None:
+            try:
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or current - info.st_mtime < _ORPHAN_LOCK_MIN_AGE_SECONDS or _lock_data_exists_at(fd, name)):
+                    return
+            except OSError:
                 return
-        except OSError:
-            return
         committing = True
-        removed = write(lambda: _cleanup_orphan_lock_at(fd, name, current=current))
+        removed = (_cleanup_orphan_lock_at(fd, name, current=current) if write is None
+                   else write(lambda: _cleanup_orphan_lock_at(fd, name, current=current)))
         committing = False
         result['cleaned_orphan_locks'] += bool(removed)
         return bool(removed)
@@ -177,8 +181,9 @@ def _turn_lock_page(directory, root, scan, limit, deadline, *, current, guidance
                 if not any(error['code'] == 'LEDGER_LOCK_DESCRIPTOR_UNAVAILABLE' for error in result['errors']):
                     result['errors'].append({'code': 'LEDGER_LOCK_DESCRIPTOR_UNAVAILABLE', 'phase': 'locks'})
             return names, position, complete
+        options = {'should_yield': should_yield} if should_yield is not None else {}
         return directory_page(root, parts, scan, limit,
-                              require_dir_fd=True, visit=visit, deadline=deadline)
+                              require_dir_fd=True, visit=visit, deadline=deadline, **options)
     except (OSError, ValueError) as error:
         if committing:
             raise  # 写门拒绝不能作为枚举结束签掉本页。
@@ -189,7 +194,7 @@ def _turn_lock_page(directory, root, scan, limit, deadline, *, current, guidance
 
 
 def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=128, deadline=None, run_write=None,
-                   max_bytes=None, owner_root=None):
+                   max_bytes=None, owner_root=None, should_yield=None):
     """最多128个物理候选；完整性与续点随回执返回，不把坏账当空。"""
     if type(max_items) is not int or not 0 < max_items <= 128:
         raise ValueError('invalid_ledger_gc_budget')
@@ -216,7 +221,8 @@ def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=
                    'unreadable': storage.wake_quarantine_unreadable_dir,
                    'loose_ledger': storage.wake_quarantine_ledger_dir,
                    'threads': storage.threads_dir}
-    while result['items'] < max_items and (deadline is None or time.monotonic() < deadline):
+    while (result['items'] < max_items and (deadline is None or time.monotonic() < deadline)
+           and (should_yield is None or not should_yield())):
         phase = state['phase']
         locks = storage.lock_sidecar_dirs()
         lock_index = state.get('lock_index', 0)
@@ -227,16 +233,29 @@ def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=
             continue
         directory = locks[lock_index] if phase == 'locks' else directories[phase]
         names, position, complete = [], state.get('scan', {}), False
-        if phase == 'locks' and directory in (storage.tasks_dir, storage.guidance_turn_index_dir):
+        turn_directory = phase == 'locks' and directory in (storage.tasks_dir, storage.guidance_turn_index_dir)
+        if should_yield is not None and not turn_directory:
+            # 加长的一片只给确认有老锁的目录；其他阶段仍按下一拍的普通预算运行。
+            state.pop('turn_stock', None)
+            break
+        if turn_directory:
+            removed_before = result['cleaned_orphan_locks']
+            state.pop('turn_stock', None)
             # 没有可固定的目录时宁可保留；不以路径删除回退，也不让一处不支持阻塞其余阶段。
             names, position, complete = _turn_lock_page(
                 directory, storage.root if owner_root is None else owner_root, position,
                 max_items - result['items'], deadline, current=current,
-                guidance=directory == storage.guidance_turn_index_dir, write=write, result=result)
+                guidance=directory == storage.guidance_turn_index_dir, write=run_write, result=result,
+                should_yield=should_yield)
             result['items'] += max(1, position.pop('last_scanned', len(names)))
             state['scan'] = position
             if complete:
                 state.update(scan={}, lock_index=lock_index + 1)
+                if should_yield is not None:
+                    break
+            elif result['cleaned_orphan_locks'] > removed_before:
+                # 只作下一拍的预算提示，不是目录覆盖/文件可删的证明。
+                state['turn_stock'] = True
             continue
         try:
             if phase == 'threads' and state.get('thread'):
