@@ -1094,6 +1094,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                          config=context.config)
         self.thread_directories = {root / "threads" for root in self.roots}
         self.requested_roots = context.conversation_roots if context.requested_roots is None else context.requested_roots
+        # Published by replacement, never patched in place. This immutable set
+        # is a routing hint only; sharing requires a fresh, complete commit below.
+        self.covered_roots = frozenset()
         self.token = secrets.token_hex(16)
         self.lock = threading.Lock()
         self.settled = False
@@ -2063,6 +2066,26 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 clean = False
         return clean
 
+    def _own_conversation_root(self, root):
+        owner = Path(self.home.owner_home_dir)
+        return (root == owner / "conversations" or
+                root.name == "conversations" and root.parent.name not in {"", ".", ".."}
+                and root.parent.parent == self.workspace_inventory)
+
+    def _roots_route(self, roots):
+        if self.requested_roots == roots:
+            return True
+        # A narrower caller may advance a declared superset while it is cold;
+        # an explicitly named workspace absent from BOTH the declaration and
+        # the last complete inventory must take its own ordinary full build.
+        return (all(self._own_conversation_root(root) for root in self.requested_roots)
+                and all(self._own_conversation_root(root) and (root in self.covered_roots
+                        or root in self.requested_roots) for root in roots))
+
+    def _roots_published(self, roots, config):
+        return (self.value is not None and self.value[0].complete and self._can_commit_new_batch(config)
+                and self.covered_roots.issuperset(self.requested_roots) and self.covered_roots.issuperset(roots))
+
     def _can_commit_new_batch(self, config):
         """Only share a debt-free, complete publication under its actual extraction-switch generation."""
         if (not self.settled or not self.value[1] or self.hot_count or self.retry_units or self.removed_roots
@@ -2725,7 +2748,15 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             if unit.state == "read":
                 unit.state, unit.failures, unit.observed = "valid", 0, ()
         self.hot_count = self._unresolved()[1]
-        self.pending = (self._assemble(), self.sources)
+        assembled = self._assemble()
+        # Missing threads/ is itself a tracked, swept negative source. An
+        # unobserved directory is not. The set has no deletion authority.
+        self.covered_roots = frozenset(root for root in self.roots
+            if assembled[1] and assembled[0].complete and self._own_conversation_root(root)
+            and (root == Path(self.home.owner_home_dir) / "conversations" or root.parent in self.inventory)
+            and (unit := self.units.get(("dir", root / "threads"))) is not None
+            and unit.state == "valid" and root / "threads" in self.sources)
+        self.pending = (assembled, self.sources)
         self.settled = True
 
     def _retry_stale(self, policy):
@@ -6189,7 +6220,7 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
     with _PIN_BUILDS_LOCK:
         snapshot = _CURRENT_PIN_BUILDS.get(owner)
         # 已关闭的投影（异常退休路径漏摘）同失配处理：丢掉重建，不在关闭的投影上永久返回不完整。
-        if snapshot is not None and (snapshot.closed or snapshot.requested_roots != roots
+        if snapshot is not None and (snapshot.closed or not snapshot._roots_route(roots)
                 or snapshot.context.policy != policy
                 or snapshot.contents["chunk_bytes"] != getattr(config, "memory_reference_pin_chunk_bytes",
                                                                reference_pins._PIN_SOURCE_CHUNK_BYTES)):
@@ -6221,7 +6252,9 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
         # A caller token is not source evidence. A different caller can use the same
         # complete publication only after the same fresh commit proof; unresolved/hot
         # units and outstanding retirements still need the full settlement machinery.
+        mixed_roots = snapshot.requested_roots != roots
         batched = batch is not None and snapshot.value is not None and (
+            snapshot._roots_published(roots, config) if mixed_roots else
             snapshot.verified_batch is batch or snapshot._can_commit_new_batch(config))
         if batched:
             if budget.exhausted():
@@ -6241,7 +6274,7 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
             if batched:
                 return _RetentionPins(owner, complete=False), False
         result = snapshot.current(errors)
-        if result is None:
+        if result is None or (mixed_roots and not snapshot._roots_published(roots, config)):
             return _RetentionPins(owner, complete=False), False
         snapshot.verified_batch = batch if result[1] else None
         return result
