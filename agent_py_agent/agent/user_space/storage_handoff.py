@@ -5,11 +5,13 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import stat
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from itertools import chain
+from pathlib import Path
 
 from ..common.strict_json import load_strict_json
 from ..contracts.storage_lane_budget import (
@@ -41,46 +43,51 @@ def _stopped_db(path, verify):
     return main
 
 
-def recover_stopped_wal(roots, fence, confirm_scope):
-    """先在停服围栏内补齐单边日志；是否交接仍只由后续只读清单、代际和回执决定。"""
+def _recover_stopped_db(path, check, *, workspace_parent=None):
     from ..io.readonly_sqlite import (
         _projection_directory,
         _regular_file_stat,
         readonly_sqlite_connection,
     )
 
+    private = workspace_parent is not None
+    with _projection_directory(path, read_only=True, require_private_directory=private) as (fd, verify):
+        if private:
+            parent = os.fstat(fd)
+            _require((parent.st_dev, parent.st_ino) == workspace_parent)
+        before = _stopped_db(path, verify)
+        wal, shm = (_regular_file_stat(path.with_name(path.name + suffix), require_owner=True)
+                    for suffix in ("-wal", "-shm"))
+        if (wal is None) == (shm is None):
+            return  # 冷库、成对旁件（包括空索引）均交给只读快照，不刷新索引。
+        check()
+        _require(os.path.samestat(before, _stopped_db(path, verify)))
+        with readonly_sqlite_connection(path, blocking=False, require_private_directory=private,
+                                        stable_wal_snapshot=False) as db:
+            db.execute("BEGIN")
+            db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        _require(os.path.samestat(before, _stopped_db(path, verify)))
+        check()
+
+
+def recover_stopped_wal(roots, fence, confirm_scope):
+    """先在停服围栏内补齐单边日志；是否交接仍只由后续只读清单、代际和回执决定。"""
     def check():
         confirm_scope()
         fence.check()
-
-    def recover(path):
-        with _projection_directory(path, read_only=True, require_private_directory=False) as (_, verify):
-            before = _stopped_db(path, verify)
-            wal, shm = (_regular_file_stat(path.with_name(path.name + suffix), require_owner=True)
-                        for suffix in ("-wal", "-shm"))
-            if (wal is None) == (shm is None):
-                return  # 冷库、成对旁件（包括空索引）均交给只读快照，不刷新索引。
-            check()
-            _require(os.path.samestat(before, _stopped_db(path, verify)))
-            with readonly_sqlite_connection(path, blocking=False, require_private_directory=False,
-                                            stable_wal_snapshot=False) as db:
-                db.execute("BEGIN")
-                db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
-            _require(os.path.samestat(before, _stopped_db(path, verify)))
-            check()
 
     _require(type(fence) is ExportFence)
     check()
     for home in roots:
         with _checked_ledger(home) as path:
             if path is not None:
-                recover(path)
+                _recover_stopped_db(path, check)
     # 旧版交接后也可以写运行库。回执不证明当前旁件完整，不可据此短路。
     for target in inventory._discover_targets_for_roots(roots):
         path = target.db_path
         _require(path == target.owner_home / "runtime.db" and any(path.is_relative_to(root) for root in roots))
         if inventory._verify_db_target_files(target):
-            recover(path)
+            _recover_stopped_db(path, check)
     check()
 
 
@@ -329,6 +336,7 @@ def handoff(roots, saved, fence):
 @dataclass
 class _Capacity:
     device: int
+    root: Path
     block: int
     available_bytes: int
     available_files: int
@@ -366,6 +374,89 @@ def _capacity_statvfs(root):
     return os.statvfs(root)
 
 
+class CapacityProbeError(RuntimeError):
+    """容量或挂载点不可核实，不能作为可延期的工作区读取错误。"""
+
+
+@dataclass
+class ExportCapacity:
+    """本次命令的内存估算；已读的按盘计入，待读的仅留原工作区见证。"""
+    disks: dict[int, _Capacity] = field(default_factory=dict)
+    deferred: list[tuple[Path, state.Row, str]] = field(default_factory=list)
+
+    def disk_for(self, root, *, refresh=None):
+        from ..io.readonly_sqlite import _projection_directory
+
+        try:
+            with _projection_directory(root / "runtime.db", read_only=True, require_private_directory=False) as (_, verify):
+                dev = _capacity_device(root)
+                disk = self.disks.get(dev)
+                if refresh is not None:
+                    _require(disk is refresh)  # 旧计数不可转记到另一个挂载点。
+                if disk is None or refresh is not None:
+                    vfs = _capacity_statvfs(root)
+                    _require(vfs.f_bsize > 0 and vfs.f_frsize > 0
+                             and 0 <= vfs.f_bavail < (1 << 64) - 1 and 0 <= vfs.f_favail < (1 << 64) - 1)
+                    available = vfs.f_bavail * vfs.f_frsize
+                    if disk is None:
+                        self.disks[dev] = disk = _Capacity(dev, root, vfs.f_bsize, available, vfs.f_favail)
+                    else:
+                        _require(disk.block == vfs.f_bsize)
+                        disk.available_bytes, disk.available_files = available, vfs.f_favail
+                verify()
+            return disk
+        except Exception as exc:
+            raise CapacityProbeError from exc
+
+    def count_workspace(self, root, workspace, epoch, *, defer):
+        from ..io.projection_read_error import ProjectionReadUnavailableError
+        from ..local_storage.short_body_export import workspace_capacity
+
+        if not defer:
+            return workspace_capacity(root, workspace, epoch, self.disk_for)
+        # 校验末页或退出只读事务也可能失败：只在整份快照成功后合入该工作区的各挂载点。
+        partial = {}
+
+        def disk_for(directory):
+            disk = self.disk_for(directory)
+            if disk.device not in partial:
+                partial[disk.device] = replace(disk, output_bytes=0, output_files=0)
+            return partial[disk.device]
+
+        try:
+            workspace_capacity(root, workspace, epoch, disk_for)
+        except (ProjectionReadUnavailableError, sqlite3.Error):
+            # 输出目录的 I/O 错误并非数据库快照错误，仍须停前拒绝。
+            self.deferred.append((root, workspace, epoch))
+            return
+        for dev, delta in partial.items():
+            self.disks[dev].output_bytes += delta.output_bytes
+            self.disks[dev].output_files += delta.output_files
+
+    def finish_stopped(self, fence, confirm_scope):
+        from ..local_storage.short_body_export import workspace_capacity, workspace_key
+
+        def check():
+            confirm_scope()
+            fence.check()
+
+        _require(type(fence) is ExportFence)
+        check()
+        # 不在停前账本上续加，复核中断也不会留下半个工作区的计数。
+        complete = ExportCapacity(disks={dev: replace(d) for dev, d in self.disks.items()})
+        known = tuple(complete.disks.values())
+        for root, workspace, epoch in self.deferred:
+            path = root / workspace.key
+            _require(workspace_key(root, path) == workspace.key and workspace.revision == 1)
+            dev, ino, _ = json.loads(workspace.value)
+            _recover_stopped_db(path, check, workspace_parent=(dev, ino))
+            workspace_capacity(root, workspace, epoch, complete.disk_for)
+        for disk in known:
+            complete.disk_for(disk.root, refresh=disk)
+        check()
+        return complete
+
+
 def _capacity_core(root, db, domain, phase, rows, disk_for):
     from ..io.readonly_sqlite import _projection_directory, _regular_file_stat
 
@@ -395,9 +486,10 @@ def _capacity_core(root, db, domain, phase, rows, disk_for):
     _require(not names)
 
 
-def _owner_capacity(root, disk_for, domains, *, raised):
-    from ..local_storage.short_body_export import workspace_capacity, workspace_key
+def _owner_capacity(root, plan, domains, *, raised, defer):
+    from ..local_storage.short_body_export import workspace_key
 
+    disk_for = plan.disk_for
     disk = disk_for(root)
 
     with state._owner(root) as owner:
@@ -423,7 +515,7 @@ def _owner_capacity(root, disk_for, domains, *, raised):
                     _require(rows)
                     for workspace in rows:
                         if raised and phase != "exported":
-                            workspace_capacity(root, workspace, epoch, disk_for)
+                            plan.count_workspace(root, workspace, epoch, defer=defer)
                         else:
                             # 已交回的正文不重开。若上次停在降代之后，原工作区仍可能要签收清理。
                             path = root / workspace.key
@@ -449,7 +541,7 @@ def _capacity_target(target):
             return storage_headers(db)[1]
     except Exception as exc:
         # 停服后的既有 WAL 修复仍可用：若只是不知运行库是否已降代，按仍升代的整户正向清单计足。
-        # 不凭冷主件跳过该户；状态库或工作区预算本身读不到，调用方一律拒绝。
+        # 不凭冷主件跳过该户；状态库仍须可核实，工作区只读快照可在停服后另核。
         shm = _regular_file_stat(target.db_path.with_name(target.db_path.name + "-shm"), require_owner=True)
         if not wal_coverage_unavailable(exc) and not (shm and shm.st_size == 0):
             raise
@@ -457,22 +549,9 @@ def _capacity_target(target):
         return True
 
 
-def export_capacity(roots, *, pending=None):
+def export_capacity_plan(roots, *, pending=None, defer=True):
     """显式停服前的瞬时容量估算；只从核实的安装根枚举，绝不把估算当作冻结授权。"""
-    from ..io.readonly_sqlite import _projection_directory
-
-    disks = {}
-
-    def disk_for(root):
-        with _projection_directory(root / "runtime.db", read_only=True, require_private_directory=False) as (_, verify):
-            dev = _capacity_device(root)
-            if dev not in disks:
-                vfs = _capacity_statvfs(root)
-                _require(vfs.f_bsize > 0 and vfs.f_frsize > 0
-                         and 0 <= vfs.f_bavail < (1 << 64) - 1 and 0 <= vfs.f_favail < (1 << 64) - 1)
-                disks[dev] = _Capacity(dev, vfs.f_bsize, vfs.f_bavail * vfs.f_frsize, vfs.f_favail)
-            verify()
-        return disks[dev]
+    plan = ExportCapacity()
 
     registered = control.domains()
     domains = {d.name: d for d in registered}
@@ -482,16 +561,21 @@ def export_capacity(roots, *, pending=None):
         if raised or (pending is not False and target.scope in ("primary", "owner")
                       and not control._state_absent(target.owner_home / state._FILE)):
             _require(target.scope in ("primary", "owner"))
-            _owner_capacity(target.owner_home, disk_for, domains, raised=raised)
-    if disks or pending is not False:
+            _owner_capacity(target.owner_home, plan, domains, raised=raised, defer=defer)
+    if plan.disks or pending is not False:
         for root in roots:
             directory = control._path(root).parent
             try:
                 info = directory.lstat()
             except FileNotFoundError:
-                disk_for(root)  # 尚未建 system 时，进度目录及其库将出生在数据根所在盘。
+                plan.disk_for(root)  # 尚未建 system 时，进度目录及其库将出生在数据根所在盘。
             else:
                 _require(stat.S_ISDIR(info.st_mode))
-                disk_for(directory)  # system 可独立挂载，不能借任何用户目录的余量。
+                plan.disk_for(directory)  # system 可独立挂载，不能借任何用户目录的余量。
                 _require(os.path.samestat(info, directory.lstat()))
-    return tuple(disks.values())
+    return plan
+
+
+def export_capacity(roots, *, pending=None):
+    """完整只读估算：保持原来的元组和遇不可读即报错，不让调用方把部分清单当成总量。"""
+    return tuple(export_capacity_plan(roots, pending=pending, defer=False).disks.values())
