@@ -181,22 +181,20 @@ def checkpoint_row_lookup(path: Path, *, validator=None, publish_projection=Fals
     with handle, ExitStack() as stack:
         from .checkpoint_offset_store import CheckpointOffsetStore
 
-        persistent = None
+        persistent = saved = None
         failed_projection = False
-        projection_read_only = False
-        projection = CheckpointOffsetStore(path)
+        projection_read_only = not publish_projection
+        projection = CheckpointOffsetStore(path, existing_only=True)
         try:
-            projection_read_only = not publish_projection
-            if projection_read_only and not all(
-                projection.path.with_name(projection.path.name + suffix).exists()
-                for suffix in ('', '.generation.lock')
-            ):
-                raise FileNotFoundError(projection.path)
+            # 空投影是正常形态：发布也只借存量库和原代锁，不能为新线程开库或触发修复。
+            projection.path.lstat()
+            projection.path.with_name(projection.path.name + '.generation.lock').lstat()
             persistent = stack.enter_context(projection.connection(write=publish_projection))
             saved = projection.load(persistent, validator)
+        except FileNotFoundError:
+            persistent = None
         except (OSError, sqlite3.Error):
             failed_projection = True
-            saved = None
             persistent = None
         stamp = cache_stat_signature(os.fstat(handle.fileno()))
         through = stamp[2]
@@ -247,16 +245,23 @@ def checkpoint_row_lookup(path: Path, *, validator=None, publish_projection=Fals
                 address = projection.lookup(persistent, checkpoint_id, stamp)
             elif address is None and not index.complete:
                 address = _historical_address(handle, through, checkpoint_id)
-            if address is None:
-                return None
-            offset, length, digest = address
-            handle.seek(offset)
-            raw = handle.read(length)
-            if len(raw) != length or hashlib.sha256(raw).digest() != digest:
+            row = None
+            if address is not None:
+                offset, length, digest = address
+                handle.seek(offset)
+                raw = handle.read(length)
+                if len(raw) != length or hashlib.sha256(raw).digest() != digest:
+                    raise OSError('conversation compact checkpoint source changed during reading')
+                row = _parse_row(raw)
+                if row is None or str(row.get('checkpoint_id') or '').strip() != checkpoint_id:
+                    raise OSError('checkpoint offset projection identity mismatches')
+            # 原 FD 的字节仍可能全对，但 canonical 路径已在整理时换代；此时不能返回旧行或旧的未命中。
+            try:
+                current = path.stat()
+            except FileNotFoundError as error:
+                raise OSError('conversation compact checkpoint source changed during reading') from error
+            if (current.st_dev, current.st_ino) != stamp[:2]:
                 raise OSError('conversation compact checkpoint source changed during reading')
-            row = _parse_row(raw)
-            if row is None or str(row.get('checkpoint_id') or '').strip() != checkpoint_id:
-                raise OSError('checkpoint offset projection identity mismatches')
             return row
 
         yield lookup

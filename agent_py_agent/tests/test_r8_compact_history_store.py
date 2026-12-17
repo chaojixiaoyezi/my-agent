@@ -36,6 +36,14 @@ def _drive_compact_lane(case, *, predicate=lambda: True, cursor=None, **kwargs):
             return result
     raise AssertionError(f'bounded maintenance slices did not converge: {result}')
 
+
+def _legacy_offsets_db(path):
+    """451 起压缩和发布不再新建每线程 offsets 库；本文件验证的是既有旧库，先按旧写法建出库与代锁再发布。"""
+    from agent_py_agent.agent.conversation.checkpoint_offset_store import CheckpointOffsetStore
+
+    with CheckpointOffsetStore(path).connection(write=True):
+        pass
+
 def test_ten_thousand_checkpoint_roots_use_constant_inodes_and_keep_branches(tmp_path):
     index = ImmutableJsonIndex(tmp_path, ('nodes',), durable_nodes=True)
     store = ImmutableNodeStore(tmp_path, ('nodes',))
@@ -90,6 +98,7 @@ def test_cold_offset_projection_survives_process_restart_and_window_eviction(tmp
     path.write_bytes(b''.join(json.dumps({'checkpoint_id': str(i), 'payload': 'x' * 64}).encode() + b'\n'
                               for i in range(5000)))
     monkeypatch.setattr(scan, '_MAX_CACHED_OFFSETS', 2)
+    _legacy_offsets_db(path)
     with scan.checkpoint_row_lookup(path, publish_projection=True) as lookup:
         assert lookup('0')['checkpoint_id'] == '0'
     scan._CHECKPOINT_OFFSETS.clear()
@@ -141,6 +150,7 @@ def test_index_address_tamper_is_not_returned_as_a_different_checkpoint(tmp_path
     path = tmp_path / 'checkpoints.jsonl'
     rows = [b'{"checkpoint_id":"one"}\n', b'{"checkpoint_id":"two"}\n']
     path.write_bytes(b''.join(rows))
+    _legacy_offsets_db(path)
     with scan.checkpoint_row_lookup(path, publish_projection=True):
         pass
     projection = CheckpointOffsetStore(path)
@@ -249,6 +259,7 @@ def test_structurally_bad_projection_is_retired_only_after_strict_source_scan(tm
 
     path = tmp_path / 'ledger.jsonl'
     path.write_bytes(b'{"checkpoint_id":"one"}\n')
+    _legacy_offsets_db(path)
     with scan.checkpoint_row_lookup(path, publish_projection=True):
         pass
     projection = CheckpointOffsetStore(path)
@@ -258,16 +269,14 @@ def test_structurally_bad_projection_is_retired_only_after_strict_source_scan(tm
         assert lookup('one')['checkpoint_id'] == 'one'
     assert not projection.path.exists()
     assert list(tmp_path.glob('*.damaged-*'))
+    # 451：退役后发布不再重建旧库，查找照常读账本。
     with scan.checkpoint_row_lookup(path, publish_projection=True):
         pass
+    assert not projection.path.exists()
     scan._CHECKPOINT_OFFSETS.clear()
-
-    def forbidden(*args):
-        raise AssertionError('repaired persistent projection rescanned source')
-
-    monkeypatch.setattr(scan, '_checkpoint_byte_rows', forbidden)
     with scan.checkpoint_row_lookup(path) as lookup:
         assert lookup('one')['checkpoint_id'] == 'one'
+    assert not projection.path.exists()
 
 
 def test_collected_unpublished_node_cannot_be_pinned_or_linked_later(tmp_path):
@@ -337,6 +346,7 @@ def test_unchanged_cold_projection_uses_only_read_only_connection(tmp_path, monk
 
     path = tmp_path / 'ledger.jsonl'
     path.write_bytes(b'{"checkpoint_id":"one"}\n')
+    _legacy_offsets_db(path)
     with scan.checkpoint_row_lookup(path, publish_projection=True):
         pass
     projection = CheckpointOffsetStore(path)
@@ -544,6 +554,7 @@ def test_projection_header_without_o_nofollow_still_checks_real_identity(tmp_pat
 
     path = tmp_path / 'ledger.jsonl'
     path.write_bytes(b'{"checkpoint_id":"one"}\n')
+    _legacy_offsets_db(path)
     with scan.checkpoint_row_lookup(path, publish_projection=True):
         pass
     store = module.CheckpointOffsetStore(path)
@@ -597,6 +608,7 @@ def test_projection_header_keeps_each_stat_clock_stable_without_cross_comparing_
 
     path = tmp_path / 'ledger.jsonl'
     path.write_bytes(b'{"checkpoint_id":"one"}\n')
+    _legacy_offsets_db(path)
     with scan.checkpoint_row_lookup(path, publish_projection=True):
         pass
     store = module.CheckpointOffsetStore(path)
