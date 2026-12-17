@@ -342,3 +342,85 @@ def export_workspace(root, workspace, token, *, epoch, verify_only, lowered=Fals
             verify()
             _require(os.path.samestat(before, _regular_file_stat(db, require_owner=True)), "DATABASE")
             return result
+
+
+def workspace_capacity(root, workspace, epoch, disk_for):
+    """按正式导回的正向清单逐页记缺件，不开户、不续写游标、不创建 bucket 或旁锁。"""
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+
+    db = root / workspace.key
+    _require(workspace_key(root, db) == workspace.key and workspace.revision == 1, "WORKSPACE")
+    store = _LocalStoreRecordHelpers()
+    store.root, store.files_dir = db.parent, db.parent / "files"
+    missing_dirs = set()
+    disk_for(db.parent)  # 短件可能写在另一挂载点；清单与回执仍写本库。
+    with readonly_sqlite_connection(db, blocking=False, stable_wal_snapshot=True, readonly_shm=True) as conn:
+        conn.execute("BEGIN")
+        conn.row_factory = sqlite3.Row
+        _require(workspace_value(db, conn) == workspace.value, "WORKSPACE")
+        cursor = json.loads(_read_local_state(conn, SHORT_BODY_CURSOR) or "null")
+        _require(isinstance(cursor, dict) and cursor.get("inventory") == 1
+                 and cursor.get("epoch") == epoch, "INVENTORY_REQUIRED")
+        after, seen = None, 0
+        pending = cursor["pending"]
+        pending_rid = None
+        if pending:
+            pending_rid, _, _, _, _ = pending
+        while rows := _page(conn, after):
+            with ExitStack() as stack:
+                folders = {}
+                for row in rows:
+                    # 正式导回会先将断点纳入清单，可能覆盖已有行的旧版；估算不提交该操作。
+                    stamp = row["version"]
+                    if pending_rid == row["rowid"]:
+                        pending_rid = None
+                        if row["id"] == pending[1]:
+                            stamp = inventory.pending_stamp(cursor, row)
+                    if row["id"] is not None and inventory.version(row) == stamp:
+                        _capacity_body(store, row, folders, missing_dirs, stack, disk_for)
+            after, seen = rows[-1]["rowid"], seen + len(rows)
+        _require(seen == cursor["entries"], "INVENTORY_CHANGED")
+        if pending_rid is not None:
+            row = conn.execute("SELECT id,content_path,content_hash,content_preview,created_at,updated_at "
+                               "FROM records WHERE rowid=? AND id=?", (pending_rid, pending[1])).fetchone()
+            if row is not None and inventory.version(row) == inventory.pending_stamp(cursor, row):
+                with ExitStack() as stack:
+                    _capacity_body(store, row, {}, missing_dirs, stack, disk_for)
+
+
+def _capacity_body(store, row, folders, missing_dirs, stack, disk_for):
+    path, raw = managed_body(store, row), complete_preview(row)
+    _require(path is not None and raw is not None, "INVENTORY_CHANGED")
+    parts = path.parent.relative_to(store.root).parts
+    if parts not in folders:
+        directory, new_dirs = path.parent, []
+        try:
+            fd = open_directory_beneath(store.root, parts, require_dir_fd=True)
+        except FileNotFoundError:
+            directory = store.root
+            # 只在物理目录缺失时逐级核实/计入。单库最多 files 及固定 256 个哈希桶。
+            for depth in range(1, len(parts) + 1):
+                prefix = parts[:depth]
+                if prefix not in missing_dirs:
+                    try:
+                        existing = open_directory_beneath(store.root, prefix, require_dir_fd=True)
+                    except FileNotFoundError:
+                        missing_dirs.add(prefix)
+                        new_dirs.append(prefix)
+                    else:
+                        os.close(existing)
+                        directory = store.root.joinpath(*prefix)
+            fd = None
+        else:
+            stack.callback(os.close, fd)
+        add_file = disk_for(directory).add_file
+        for _ in new_dirs:
+            add_file(1)
+        folders[parts] = fd, add_file
+    fd, add_file = folders[parts]
+    target = _observe(fd, path.name)[0] if fd is not None else None
+    if target is None:
+        add_file(len(raw))
+    # 新补正文、或中断在 link 与补旁锁之间的双链接，才可能再建一个空旁锁。
+    if (target is None or target.st_nlink == 2) and (fd is None or _observe(fd, path.name + ".lock")[0] is None):
+        add_file(0)

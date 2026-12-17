@@ -24,3 +24,14 @@ def lane_cycle_generation(cursor: dict, *, wrapped: bool = False) -> int:
     """从原游标读取非负整数轮次，跨轮边界时递增。"""
     generation = cursor.get("cycle_generation", 0)
     return (generation if type(generation) is int and generation >= 0 else 0) + int(wrapped)
+
+# 每块数据盘的导回预算，按估算需求的百分之几取整后再加保留量。
+STORAGE_EXPORT_CAPACITY_PERCENT = 120
+# 导回期间每块数据盘至少额外保留的可用字节。
+STORAGE_EXPORT_RESERVE_BYTES = 64 * 1024 * 1024
+# 导回期间每块数据盘至少额外保留的可建文件数。
+STORAGE_EXPORT_RESERVE_FILES = 1_000
+# 每块盘的日志、清单、回执及临时元数据固定估算，不含逐户换库所需的整库副本。
+STORAGE_EXPORT_AUXILIARY_BYTES = 1024 * 1024
+# 每块盘为日志、回执和暂件估算的额外文件数。
+STORAGE_EXPORT_AUXILIARY_FILES = 16

@@ -46,10 +46,10 @@ def cmd_update(args, *, rehearsal=None) -> int:
     if package := getattr(args, "package", None):
         check_only = bool(getattr(args, "check", False))
         reported = False
-        command = ""
+        command = capacity = ""
 
         def prepare(prefix):
-            nonlocal reported, command
+            nonlocal reported, command, capacity
             from .storage_export import package_scope
 
             try:
@@ -57,8 +57,15 @@ def cmd_update(args, *, rehearsal=None) -> int:
             except Exception:
                 return "storage_inventory_unknown"
             reason = _check_package_storage(prefix, expected=scope)
-            if check_only and reason == "storage_export_required":
-                command = _rollback_command(prefix, package)
+            if check_only and reason in ("storage_export_required", "storage_wal_incomplete"):
+                from .storage_export import _capacity_check
+
+                _, summary, plan = _capacity_check(scope)
+                if reason == "storage_export_required":
+                    capacity = summary
+                    command = _rollback_command(prefix, package)
+                elif plan is not None and plan.deferred:
+                    capacity = "\n" + summary
             if not check_only and reason in ("storage_export_required", "storage_wal_incomplete"):
                 from .storage_export import rollback
 
@@ -78,7 +85,7 @@ def cmd_update(args, *, rehearsal=None) -> int:
         print({
             "storage_export_required": (
                 "storage_export_required：已有第三代运行库或待完成交接。本次只检查，未导回数据，未停服，未安装。\n"
-                "存储切换完成后，预检总会停在这里。本次未验证能否回退，不代表回退会失败。\n"
+                f"{capacity} 存储切换完成后，预检总会停在这里。本次未验证能否回退，不代表回退会失败。\n"
                 "确认旧包可信并安排好停服后，正式回退会先自动导回数据（export-back），成功后再安装旧包。"
                 + (f"本安装的回退命令：{command}" if command else "核对启动器和旧包路径后，原命令去掉 --check。")
                 if check_only else
@@ -86,7 +93,7 @@ def cmd_update(args, *, rehearsal=None) -> int:
             ),
             "storage_wal_incomplete": (
                 "storage_wal_incomplete：数据库日志与索引缺少一项。本次只检查，未停服或安装。"
-                "正式更新须先通过停服前检查，才能停服修复并重新核实数据。" if check_only else
+                f"正式更新须先通过停服前检查，才能停服修复并重新核实数据。{capacity}" if check_only else
                 "storage_wal_incomplete：停服后仍有数据库缺少日志或索引，未启动安装器。"
             ),
             "storage_inventory_unknown": "无法核实所有运行库的代际，未启动安装器。请保留当前版本，待配置或数据可用后重试。",
