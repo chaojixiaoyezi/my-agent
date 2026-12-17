@@ -95,19 +95,23 @@ class FrozenReaders:
         return tree, env
 
     def check(self, source, domain, old_reader):
-        name = source.watermark.domain
         for release in journal._RELEASES:
-            try:
-                probe = old_reader.probe(release)
-                journal.need(probe.module in domain.readers_for(_NAMES[release]), 'READBACK', name)
-                args = old_reader.arguments(source, release)
-                journal.need(args is not None, 'READBACK', name)
-                tree, env = self._tree(release)
-                challenge = secrets.token_hex(32)
-                request = json.dumps([probe.module, args, challenge], allow_nan=False).encode()
-                child = subprocess.run([sys.executable, '-B', '-X', 'gil=0', '-c', _DRIVER + probe.check + _ATTEST],
-                                       cwd=tree, env=env, input=request, stdout=subprocess.PIPE,
-                                       stderr=subprocess.DEVNULL, timeout=90, check=False)
-                journal.need(child.returncode == 0 and child.stdout == challenge.encode(), 'READBACK', name)
-            except Exception as exc:
-                raise journal.Refusal('READBACK', name) from exc
+            self.check_release(source, domain, old_reader, release)
+
+    def check_release(self, source, domain, old_reader, release):
+        name = source.watermark.domain
+        journal.need(release in _NAMES, 'READBACK', name)
+        try:
+            probe = old_reader.probe(release)
+            journal.need(probe.module in domain.readers_for(_NAMES[release]), 'READBACK', name)
+            args = old_reader.arguments(source, release)
+            journal.need(args is not None, 'READBACK', name)
+            tree, env = self._tree(release)
+            challenge = secrets.token_hex(32)
+            request = json.dumps([probe.module, args, challenge], allow_nan=False).encode()
+            child = subprocess.run([sys.executable, '-B', '-X', 'gil=0', '-c', _DRIVER + probe.check + _ATTEST],
+                                   cwd=tree, env=env, input=request, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, timeout=90, check=False)
+            journal.need(child.returncode == 0 and child.stdout == challenge.encode(), 'READBACK', name)
+        except Exception as exc:
+            raise journal.Refusal('READBACK', name) from exc

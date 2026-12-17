@@ -835,9 +835,11 @@ def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence:
     # 导出器本身也可能预读过，不能在失败重入时命中尚未换件的旧正例。
     state._MOVED.clear()
     try:
+        from .fr_export_k7 import check_authoritative_files
         from .fr_export_state import require_exported
 
-        require_exported(owners, _header)  # Also fail closed for low-level callers without a frozen FR grant.
+        # A direct lowering caller needs both the frozen FR grant and any matching file authority.
+        require_exported(owners, _header, check_authoritative_files=check_authoritative_files)
         for restore in (False, True):
             if restore and before_restore is not None:
                 before_restore()

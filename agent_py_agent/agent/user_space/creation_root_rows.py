@@ -28,6 +28,10 @@ def _source(path, *, lock=False):
         info = path.stat(follow_symlinks=False)
     except FileNotFoundError:
         return None
+    return _source_stat(info, lock=lock)
+
+
+def _source_stat(info, *, lock=False):
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError("ROOT_SOURCE_UNVERIFIED")
     if lock:

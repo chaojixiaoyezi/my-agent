@@ -42,6 +42,7 @@ _CAUSES = {
                               "请先清理磁盘再回退；本次{actions}。"),
     "EXPORT_DOMAIN_UNREGISTERED": "该归并域已有数据但未安装导回器；保留当前版本，补齐对应导回器后重试。",
     "EXPORT_DOMAIN_CAPACITY_CHANGED": "原先核过容量的清单与冻结旧件不同；未放行，需重试同一批次并核实导回器。",
+    "EXPORT_DOMAIN_K7_MIRROR_MISMATCH": "K7 创建根镜像与权威侧车不符；未重写原件。保留当前版本，按原件核对并修复镜像后重试。",
     "EXPORT_DOMAIN_READBACK": "该域未通过原版读取验证；保留当前版本并核对旧版读取器。",
     "EXPORT_DOMAIN_CONFLICT": "原文件与冻结内容不同，未覆盖；请保留两份资料。原件经核对恢复为冻结版本后可续作。",
     "EXPORT_DOMAIN_WATERMARK_CHANGED": "归并域身份、冻结水位或清单已变化；保留当前版本并核对原批次。",
