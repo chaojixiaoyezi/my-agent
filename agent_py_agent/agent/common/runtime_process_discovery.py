@@ -399,6 +399,9 @@ class HostInventory(NativeInventory):
         ticks = linux_stat_birth(record)
         if not ticks or not record.startswith(f"{pid} ("):
             raise ValueError("inventory_gap")
+        # comm 可含右括号；只认同一条已核验的 stat 中的终态，退出后即使尚未回收也没有可执行映像。
+        if record.rsplit(")", 1)[1].startswith((" Z ", " X ")):
+            raise _Gone
         return self._epoch + ticks * 1_000_000_000 // self._ticks
 
     def _gone_or_raise(self, pid: int) -> None:
