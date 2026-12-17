@@ -100,6 +100,8 @@ class OwnerExport:
     grants: tuple[Grant, ...]
     # 仅全户冻结清单携带。独立调用不能据当前头推断已经消费过本批令牌。
     prior: dict | None = None
+    # Bound by the global stopped batch; no FR grants leaves legacy tokens byte-identical.
+    file_domains: tuple[tuple[int, str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -407,6 +409,8 @@ def _plans(owner, ticket, spec, prior, raised, marker, *, resume=True):
                [(f.name, f.sqlite, f.lock_id, f.sha) for f in p.files]) for p in plans]
     vector.extend((g.domain.name, g.domain.layout_version, g.rev, "file_owned", [])
                   for g in spec.grants if g.file_owned)
+    if spec.file_domains:
+        vector.append(("fr_export_all.v1", spec.file_domains))
     token = hashlib.sha256(json.dumps((spec.epoch, prior, vector), sort_keys=True).encode()).hexdigest()
     _require(ticket.epoch == spec.epoch or receipt == token, "BINDING_CHANGED")
     return phase, plans, token
@@ -807,6 +811,18 @@ def _process(spec, fence, *, restore, results, summary):
                                      lowered=True, cleanup=True)
 
 
+def prepare_legacy_before_fr_readback(owners, fence):
+    """Finish legacy leaves in their original lanes without rotating a DB or lowering any generation."""
+    _require(type(fence) is ExportFence and current_connection_scope() is None, "FENCE_REQUIRED")
+    for spec in owners:
+        fence.check()
+        with state._owner(spec.root) as owner:
+            try:
+                _prepare(owner, spec, restore=False, results=None)
+            finally:
+                state._ROUTE_SLOTS.pop(spec.root, None)
+
+
 def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence: ExportFence | None = None,
                 before_restore: Callable[[], None] | None = None, short_bodies: dict | None = None,
                 summary: ExportSummary | None = None) -> int:
@@ -819,6 +835,9 @@ def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence:
     # 导出器本身也可能预读过，不能在失败重入时命中尚未换件的旧正例。
     state._MOVED.clear()
     try:
+        from .fr_export_state import require_exported
+
+        require_exported(owners, _header)  # Also fail closed for low-level callers without a frozen FR grant.
         for restore in (False, True):
             if restore and before_restore is not None:
                 before_restore()

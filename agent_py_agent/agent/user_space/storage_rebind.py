@@ -28,6 +28,8 @@ def _grant_id(spec):
     grants = [(g.domain.name, g.domain.layout_version, g.rev, g.targets,
                [(s.pattern, s.sqlite, s.writer_lock) for s in g.domain.sources],
                [p.binding() for p in g.retire_proofs]) for g in spec.grants]
+    if spec.file_domains:
+        grants.append(("fr_export_all.v1", spec.file_domains))
     return hashlib.sha256(json.dumps([spec.epoch, grants]).encode()).hexdigest()
 
 

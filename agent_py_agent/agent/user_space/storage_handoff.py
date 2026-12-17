@@ -147,6 +147,11 @@ def _watermarks(owner, ticket):
             bindings = _rows(db, local)
             _require(bindings and all(r.revision == 1 for r in bindings))
             extra["workspaces"] = [r.key for r in bindings]
+        from .fr_export import grants_for
+
+        grants = grants_for(db, owner.key, ticket.epoch)
+        if grants:  # Preserve old batch encoding when there are no new-domain rows.
+            extra["fr"] = [list(g) for g in grants]
     return rows, extra
 
 
@@ -234,7 +239,11 @@ def _specs(rows, targets):
                 grants.append(Grant(domain, rev, _grant_targets(target.owner_home, domain, row)))
         _require(grants)
         # 头可在降代后合法前进，但不能用新头重签已冻结的批次。
-        specs.append(OwnerExport(target.owner_home, row["epoch"], tuple(grants), prior=frozen))
+        fr = row.get("fr", [])
+        _require(type(fr) is list and all(type(g) is list and len(g) == 3 and type(g[0]) is int
+                 and type(g[1]) is str and type(g[2]) is str and re.fullmatch("[0-9a-f]{64}", g[2]) for g in fr))
+        specs.append(OwnerExport(target.owner_home, row["epoch"], tuple(grants), prior=frozen,
+                                 file_domains=tuple(tuple(g) for g in fr)))
     return tuple(specs)
 
 
@@ -325,10 +334,23 @@ def freeze(roots, *, fence=None):
     return saved, specs
 
 
+def export_file_domains(specs, fence, capacity, summary):
+    from .fr_export import export_domains
+    from .storage_export import prepare_legacy_before_fr_readback
+
+    _require(type(fence) is ExportFence)
+    fence.check()
+    export_domains(specs, fence, summary, capacity=capacity,
+                   before_readback=lambda: prepare_legacy_before_fr_readback(specs, fence))
+
+
 def handoff(roots, saved, fence):
     targets = _inventory(roots)
     _require(not any(raised for _, _, raised in targets.values()))
-    _specs(saved["owners"], targets)
+    specs = _specs(saved["owners"], targets)
+    from .fr_export import require_verified
+
+    require_verified(specs, fence)
     _require(inventory.check_update_storage(roots) == "ready")
     fence.check()
     # 第三代已全部撤销，新的网关必须从 local/main 重扫；最后才消费恢复清单。
@@ -399,6 +421,7 @@ class ExportCapacity:
     """本次命令的内存估算；已读的按盘计入，待读的仅留原工作区见证。"""
     disks: dict[int, _Capacity] = field(default_factory=dict)
     deferred: list[tuple[Path, state.Row, str]] = field(default_factory=list)
+    fr_plans: dict = field(default_factory=dict)
 
     def disk_for(self, root, *, refresh=None):
         from ..io.readonly_sqlite import _projection_directory
@@ -515,6 +538,9 @@ def _owner_capacity(root, plan, domains, *, raised, defer):
             _require(isinstance(epoch, str) and re.fullmatch(owner.key + r":[0-9a-f]{32}:[0-9]+:[0-9]+", epoch))
             ticket = state._Ticket(epoch, True)
             owner.state_file(ticket)
+            from .fr_export import count_capacity
+
+            count_capacity(db, owner, ticket, plan, raised=raised)
             entries = db.execute("SELECT domain,layout_version,state,epoch FROM meta").fetchall()
             _require(entries)
             # 换库是串行的；同盘只付单户最大整库副本，不按旧主文件长度漏算 WAL 已提交的页。
@@ -565,6 +591,24 @@ def _capacity_target(target):
         return True
 
 
+def _has_fr(target):
+    from .fr_export_state import has_rows
+
+    path = target.owner_home / state._FILE
+    if target.scope not in ("primary", "owner") or control._state_absent(path):
+        return False
+    with state._owner(target.owner_home) as owner:
+        owner.state_file()
+        with control.runtime_snapshot(path, readonly_shm=True) as db:
+            return has_rows(db)
+
+
+def any_file_domains(roots):
+    # Discovery is explicit rollback work, not a startup/tick scan. A domain may first
+    # publish between the running estimate and stopped discovery; do not reuse a negative hint.
+    return any(_has_fr(target) for target in inventory._discover_targets_for_roots(roots))
+
+
 def export_capacity_plan(roots, *, pending=None, defer=True):
     """显式停服前的瞬时容量估算；只从核实的安装根枚举，绝不把估算当作冻结授权。"""
     plan = ExportCapacity()
@@ -575,7 +619,7 @@ def export_capacity_plan(roots, *, pending=None, defer=True):
     for target in inventory._discover_targets_for_roots(roots):
         raised = _capacity_target(target)
         if raised or (pending is not False and target.scope in ("primary", "owner")
-                      and not control._state_absent(target.owner_home / state._FILE)):
+                      and not control._state_absent(target.owner_home / state._FILE)) or _has_fr(target):
             _require(target.scope in ("primary", "owner"))
             _owner_capacity(target.owner_home, plan, domains, raised=raised, defer=defer)
     if plan.disks or pending is not False:
