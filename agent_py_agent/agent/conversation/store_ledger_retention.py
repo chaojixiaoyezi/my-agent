@@ -828,11 +828,13 @@ def maintain_conversation_ledgers_lane(request: StorageLaneRequest) -> dict:
             store = ConversationStore(root, initialize=False)
             report = store.gc_stale_ledger_records(now=request.now, cursor=child.cursor,
                        max_items=remaining, deadline=budget.deadline, run_write=request.run_write,
-                       max_bytes=budget.max_bytes - result['bytes'])
+                       max_bytes=budget.max_bytes - result['bytes'], owner_root=owner)
         result['items'] += report['items']
         result['bytes'] += report.get('bytes', 0)
         for key in ('deleted_items', 'freed_bytes'):
             result[key] += report.get(key, 0)
+        # 原GC报告的是实际unlink数；不能让owner回执把清掉的锁记成零。
+        result['deleted_items'] += report.get('cleaned_orphan_locks', 0)
         for key in ('protected', 'skipped'):
             result[key].update(report.get(key, {}))
         result['errors'].extend(report.get('errors', [])[:max(0, 16 - len(result['errors']))])

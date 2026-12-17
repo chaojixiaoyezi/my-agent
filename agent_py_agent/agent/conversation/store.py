@@ -101,14 +101,15 @@ class ConversationStore:
         self, *, now: float | None = None,
         retention_seconds: float = _LEDGER_GC_RETENTION_SECONDS,
         cursor: dict | None = None, max_items: int = 128, deadline: float | None = None,
-        run_write=None, max_bytes: int | None = None,
+        run_write=None, max_bytes: int | None = None, owner_root: Path | None = None,
     ) -> dict:
         """显式维护也只推进一片；普通入口由owner lane持久化同一续点。"""
         from .ledger_gc import ledger_gc_page
 
         return ledger_gc_page(self, current=time.time() if now is None else now,
                               retention_seconds=retention_seconds, cursor=cursor,
-                              max_items=max_items, deadline=deadline, run_write=run_write, max_bytes=max_bytes)
+                              max_items=max_items, deadline=deadline, run_write=run_write, max_bytes=max_bytes,
+                              owner_root=owner_root)
 
     # LLM: 只组装既有领域读取结果；严格处理坏账的调用方使用 context_bundle_report，不建立第二份状态。
     # 函数用途: 为旧有正文上下文调用返回跨领域快照，不写盘或标记已消费。

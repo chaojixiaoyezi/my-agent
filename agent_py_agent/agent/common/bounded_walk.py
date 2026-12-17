@@ -232,11 +232,39 @@ def _usable_entry_name(name):
             and all(value not in name for value in ('/', '\\', '\x00')))
 
 
+# LLM: 正在删除的目录其偏移只是续扫提示；只在一圈无删改、页间版本不变后确认覆盖。
+# 类用途: 在原游标记录本轮删改和目录版本，末页有改动时再做一次同预算稳定扫描。
+class _MutatingDirectoryVisit:
+    def __init__(self, fd, state, info, visit):
+        self.fd, self.visit = fd, visit
+        self.opened = [info.st_mtime_ns, info.st_ctime_ns]
+        # 旧游标没有版本；也可能上次在 unlink 后、游标发布前退出，不能以旧偏移签完。
+        self.changed = state.get("visit_changed") is True or bool(state and state.get("visit_revision") != self.opened)
+
+    def apply(self, name):
+        if self.visit(self.fd, name):
+            self.changed = True
+
+    def finish(self, names, cursor, complete):
+        info = os.fstat(self.fd)
+        revision = [info.st_mtime_ns, info.st_ctime_ns]
+        changed = self.changed or revision != self.opened
+        if complete and changed:
+            return names, {"last_scanned": cursor.get("last_scanned", len(names))}, False
+        if not complete:
+            cursor["visit_revision"] = revision
+            if changed:
+                cursor["visit_changed"] = True
+        return names, cursor, complete
+
+
 def directory_page(root: Path, parts: tuple, cursor: dict, limit: int, *,
                    require_dir_fd: bool = True, native_directory_supported=_native_directory_supported,
                    scandir=checkpoint_scandir, open_directory=open_directory_beneath,
-                   portable_page=None) -> tuple[list[str], dict, bool]:
-    """使用原生目录续点，或在有界的可移植枚举流上恢复进度。"""
+                   portable_page=None, visit=None, deadline=None) -> tuple[list[str], dict, bool]:
+    """使用原目录续点；可选逐项操作只能使用本页固定的目录FD，预算停在最后已处理项。"""
+    if visit is not None and not require_dir_fd:
+        raise ValueError("directory visits require a pinned directory descriptor")
     if portable_page is None:
         portable_page = _portable_page
 
@@ -277,6 +305,7 @@ def directory_page(root: Path, parts: tuple, cursor: dict, limit: int, *,
         info = os.fstat(descriptor)
         identity = [info.st_dev, info.st_ino]
         state = deepcopy(cursor) if cursor.get("directory_identity") == identity else {}
+        visiting = _MutatingDirectoryVisit(descriptor, state, info, visit) if visit is not None else None
         offset = state.get("offset", 0)
         if type(offset) is not int or offset < 0:
             raise ValueError("invalid_directory_offset")
@@ -284,13 +313,25 @@ def directory_page(root: Path, parts: tuple, cursor: dict, limit: int, *,
         names, scanned, complete = [], 0, False
         entries = scandir(descriptor)
         if not callable(getattr(entries, "checkpoint", None)):
-            return portable_page((os.getpid(), str(root), parts, *identity), entries, state, identity, limit)
+            if deadline is not None and time.monotonic() >= deadline:
+                entries.close()
+                return [], {**state, "last_scanned": 0}, False
+            # 无逐项cookie时，一次只取一个待执行项；不能先跨过整页再发现时间耗尽。
+            names, resume, complete = portable_page((os.getpid(), str(root), parts, *identity), entries,
+                                                     state, identity, limit if visit is None else 1)
+            if visiting is not None:
+                for name in names:
+                    visiting.apply(name)
+                return visiting.finish(names, resume, complete)
+            return names, resume, complete
         # 续点要放入16KiB维护回执；每次原生块限制4KiB，跨进程不重放前缀。
         entries.buffer = ctypes.create_string_buffer(4096)
         with entries:
             if state.get("pending"):
                 entries.restore(state["pending"])
             for _ in range(limit):
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
                 try:
                     entry = next(entries)
                 except StopIteration:
@@ -298,9 +339,12 @@ def directory_page(root: Path, parts: tuple, cursor: dict, limit: int, *,
                     break
                 scanned += 1
                 if _usable_entry_name(entry.name):
+                    if visiting is not None:
+                        visiting.apply(entry.name)
                     names.append(entry.name)
             saved = entries.checkpoint()
-        return names, {"directory_identity": identity, "last_scanned": scanned, **saved}, complete
+        resume = {"directory_identity": identity, "last_scanned": scanned, **saved}
+        return visiting.finish(names, resume, complete) if visiting is not None else (names, resume, complete)
     finally:
         os.close(descriptor)
 
