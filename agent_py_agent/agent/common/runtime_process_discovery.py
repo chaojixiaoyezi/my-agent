@@ -397,16 +397,20 @@ class HostInventory(NativeInventory):
         try:
             info = path.stat(follow_symlinks=False)
             record = (path / "stat").read_text(errors="replace")
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             raise _Gone from None
         if info.st_uid != self.uid or not stat.S_ISDIR(info.st_mode):
             raise PermissionError
         ticks = linux_stat_birth(record)
         if not ticks or not record.startswith(f"{pid} ("):
             raise ValueError("inventory_gap")
-        # comm 可含右括号；只认同一条已核验的 stat 中的终态，退出后即使尚未回收也没有可执行映像。
-        if record.rsplit(")", 1)[1].startswith((" Z ", " X ")):
-            raise _Gone
+        # comm 可含右括号；组长退出时其他线程可能仍在运行。
+        tail = record.rsplit(")", 1)[1]
+        if tail.startswith((" Z ", " X ")):
+            # 出生值已核到第 22 字段。只认位置明确且第 20 字段 num_threads 为 0/1 的记录。
+            fields = tail.split()
+            if fields[17] in ("0", "1") and tail.startswith(" " + " ".join(fields[:20])):
+                raise _Gone
         return self._epoch + ticks * 1_000_000_000 // self._ticks
 
     def _gone_or_raise(self, pid: int) -> None:

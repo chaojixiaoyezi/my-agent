@@ -9,25 +9,13 @@ from __future__ import annotations
 
 import os
 import signal
-import sys
 import time
+
+from ..common.process_identity import linux_process_exited
 
 
 def _linux_zombie(pid: int) -> bool:
-    if not sys.platform.startswith("linux"):
-        return False
-    try:
-        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as handle:
-            stat = handle.read()
-    except OSError:
-        return False
-
-    # comm 可含右括号；只认同一 PID 且状态字段完整的记录，不回收退出状态。
-    comm, _, rest = stat.rpartition(")")
-    if not comm.startswith(f"{pid} (") or not rest.startswith(" "):
-        return False
-    state, _, tail = rest[1:].partition(" ")
-    return state in {"Z", "X"} and tail.partition(" ")[0].isdigit()
+    return linux_process_exited(pid)
 
 
 def is_pid_alive(pid: int) -> bool:

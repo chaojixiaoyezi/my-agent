@@ -21,6 +21,7 @@ from ..common.json_io import (
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir
+from ..common.process_identity import linux_process_exited
 from ..runtime_errors import runtime_error_report
 from .daemon_metadata import (
     _build_pid_record,
@@ -253,7 +254,7 @@ def get_running_pid(pid_path: Path, *, cleanup_stale: bool = True) -> int | None
     return report.pid
 
 
-# LLM: reader复用producer原出生来源；POSIX仅ESRCH或同来源同格式different可清理，foreign-host与OS未知保记录并报告固定码；legacy缺birth/Win兼容不授同代控制。
+# LLM: reader复用producer原出生来源；POSIX仅ESRCH、确证退出或同来源同格式different可清理，foreign-host与OS未知保记录并报告固定码；legacy缺birth/Win兼容不授同代控制。
 # 函数用途: 安全读取活Gateway发现事实；确认活但出生不可读仍保原PID投影，未知liveness阻止启动且不让TUI误ready。
 def get_running_pid_report(pid_path: Path, *, cleanup_stale: bool = True) -> RunningPidReport:
     record_report = read_pid_record_report(pid_path)
@@ -285,6 +286,9 @@ def check_running_pid_record(record: dict | None) -> RunningPidReport:
             if error.errno == errno.ESRCH:
                 return RunningPidReport(None)
             unknown = "liveness_unverifiable"
+        else:
+            if linux_process_exited(pid):
+                return RunningPidReport(None)
     if unknown:
         return RunningPidReport(None, {
             "context": "gateway.pid_identity.read", "error_code": _PID_IDENTITY_UNVERIFIABLE, "reason": unknown,

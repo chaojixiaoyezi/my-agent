@@ -27,6 +27,7 @@ from ..common.nofollow_fs import (
     open_private_lock_beneath_tightened,
     split_existing_anchor,
 )
+from ..common.process_identity import linux_process_exited
 from ..common.process_spawn import spawn_run
 
 try:
@@ -285,6 +286,9 @@ def process_identity_is_live(identity: object) -> bool | None:
             pass
         except OSError as error:
             return False if error.errno == errno.ESRCH else None
+        else:
+            if linux_process_exited(pid):
+                return False
     token = _FRESH_PROCESS_OBSERVATION.set(True)
     try:
         current_start = _process_start_observation(pid, recorded_start)

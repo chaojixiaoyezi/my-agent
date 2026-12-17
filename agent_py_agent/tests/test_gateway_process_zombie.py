@@ -7,12 +7,13 @@ from unittest.mock import Mock
 
 import pytest
 
+from agent_py_agent.agent.common import process_identity
 from agent_py_agent.agent.gateway_parts import process_control
 from agent_py_agent.cli import adapter_daemon
 
 
 def _stat(state, comm="worker"):
-    return f"123 ({comm}) {state} 1 2 3\n"
+    return f"123 ({comm}) {state} 1 2 3 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 456\n"
 
 
 @pytest.fixture
@@ -30,8 +31,8 @@ def probe(monkeypatch):
     clock = SimpleNamespace(monotonic=lambda: process.elapsed, sleep=advance)
     monkeypatch.setattr(process_control, "time", clock)
     monkeypatch.setattr(process_control, "os", SimpleNamespace(name="posix", kill=process.kill))
-    monkeypatch.setattr(process_control, "sys", SimpleNamespace(platform="linux"), raising=False)
-    monkeypatch.setattr(process_control, "open", process.open, raising=False)
+    monkeypatch.setattr(process_identity, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(process_identity, "open", process.open, raising=False)
     return process
 
 
@@ -77,7 +78,7 @@ def test_unsuccessful_kill_zero_never_checks_stat(probe, error, alive):
 
 
 def test_darwin_never_opens_stat(probe):
-    process_control.sys.platform = "darwin"
+    process_identity.sys.platform = "darwin"
     probe.record = _stat("Z")
     assert process_control.is_pid_alive(123) is True
     probe.kill.assert_called_once_with(123, 0)
