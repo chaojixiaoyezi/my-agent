@@ -37,6 +37,7 @@ from ....common.json_io import (
 )
 from ....common.nofollow_fs import _supports_dir_fd, read_bytes_beneath
 from ....common.opaque_id import validate_opaque_id
+from ....common.process_identity import linux_process_exited
 from ....concurrency.lock_order import LockLevel, held_locks
 from ....contracts.owner_capacity_residual import (
     OWNER_CAPACITY_DATABASE_NAME,
@@ -3180,6 +3181,9 @@ def _reservation_creator_gone(row):
         pass
     except (OSError, OverflowError):
         return False
+    else:
+        if linux_process_exited(pid):
+            return True
     recorded_start = row.get("creator_start_time")
     return isinstance(recorded_start, str) and start_time_relation(recorded_start, process_start_time(pid)) == "different"
 

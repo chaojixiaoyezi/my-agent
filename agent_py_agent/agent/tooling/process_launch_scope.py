@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
+from ..common.process_identity import linux_process_exited
 from . import process_registry
 
 # 原组长存活期间，两次后代关系采样之间的最短间隔。
@@ -149,9 +150,9 @@ class ProcessLaunchScope:
 
 
 def _observed_pid_gone(pid: int) -> bool:
-    """缺出生身份时，只接受原已观测数字 PID 的 ESRCH。"""
+    """缺出生身份时，只认已观察 PID 的 ESRCH 或 Linux 确证退出。"""
     try:
         os.kill(pid, 0)
     except OSError as exc:
         return exc.errno == errno.ESRCH
-    return False
+    return linux_process_exited(pid)

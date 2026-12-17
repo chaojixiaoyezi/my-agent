@@ -20,6 +20,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..common.heartbeat import process_start_time, start_time_matches
+from ..common.process_identity import linux_process_exited
 from ..contracts.tool_execution_result import matches_tool_execution_result
 from .runtime_gate_ledger import _json_loads
 
@@ -892,13 +893,13 @@ def _pid_exists(pid: int) -> bool:
     else:
         try:
             os.kill(pid, 0)
-            return True
         except ProcessLookupError:
             return False
         except PermissionError:
             return True
         except OSError:
             return False
+        return not linux_process_exited(pid)
 
 
 # LLM: 进程启动标记统一走 common.heartbeat.process_start_time（Linux /proc ticks、macOS sysctl“秒.微秒”，
