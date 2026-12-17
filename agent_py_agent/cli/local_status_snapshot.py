@@ -513,4 +513,8 @@ def cmd_status(args) -> int:
             gateway_build_identity=identity, coverage=coverage,
         ))
         print(status_line(payload["storage_activation"]))
+        from .local_delivery_status import format_host_discard_status
+
+        for line in format_host_discard_status(payload["host_delivery_discards"]):
+            print(line)
     return 0

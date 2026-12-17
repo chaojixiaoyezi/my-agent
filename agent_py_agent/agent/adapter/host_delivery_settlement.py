@@ -1,0 +1,398 @@
+"""Settle only definitive, released host sends; never acquire a sending lease or call a provider."""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import sqlite3
+import stat
+import time
+from pathlib import Path
+
+from ..common.bounded_walk import directory_page
+from ..common.nofollow_fs import (
+    open_verified_nofollow_directory,
+    read_bytes_beneath,
+    write_bytes_atomic_beneath,
+)
+from ..common.strict_json import decode_strict_json
+from .feishu_receipt_policy import FEISHU_NATIVE_WINDOW_SECONDS, recipient_rejection
+
+# 首发原生幂等窗结束后再保留完整一天；每天沿既有维护时钟重新检查存量。
+_GRACE_SECONDS = 24 * 60 * 60
+# 暂时的本地资源占用不推进到下一次日审；沿现有分钟级维护节拍复查。
+_BUSY_RECHECK_SECONDS = 60
+# 每个物理域每页最多检查 64 个名字、25 毫秒；最后 4 毫秒留给已开始的原子提交和游标。
+_PAGE_ITEMS = 64
+_PAGE_SECONDS = 0.025
+_COMMIT_RESERVE_SECONDS = 0.004
+# 有界单条读取；更大/未知格式的证据始终保留。字节额度包含锁内复核、回执验证和旧件回读。
+_RECORD_BYTES = 64 * 1024
+_REASON_MESSAGES = {
+    'DELIVERY_RECIPIENT_REJECTED': '渠道已明确拒绝该接收人，消息未开始投递；不再发送。',
+    'DELIVERY_OUTCOME_UNKNOWN_EXPIRED': '投递结果未知；原供应商去重窗口已结束超过一天，为避免重复投递不再发送。',
+}
+_MARKER_FIELDS = frozenset(('state', 'owner', 'claim_epoch', 'owner_process', 'message_sequence', 'next_cursor',
+    'payload_sha256', 'message_key', 'started_at', 'first_dispatch_at', 'completed_at', 'component_receipts', 'retry_reason'))
+_COMPONENT_FIELDS = frozenset(('component_id', 'message_key', 'first_dispatch_at', 'phase', 'effect_outcome',
+                              'upload_ref', 'provider_message_id', 'provider_code', 'payload_sha256'))
+
+
+def _stamp(value):
+    return (type(value) is int and value > 0) or (type(value) is float and math.isfinite(value) and value > 0)
+
+
+def discard_reason(io, record, now):
+    """Unknown shapes, mixed externally visible effects and unfinished work are not discard evidence."""
+    marker = record.dispatch
+    if (record.watch_kind != 'host_delivery' or record.channel != 'feishu' or not record.user_id
+            or not record.stable_id.removeprefix('host-delivery:') or not record.stable_id.startswith('host-delivery:')
+            or record.message_id or record.channel_chat_type in ('group', 'group_chat') or record.claim_owner
+            or record.progress_handle or record.progress_cursor or record.operation_id or record.control_kind
+            or record.receipt_id or set(record.progress_draft) != {'host_payload_sha256'}
+            or set(marker) - _MARKER_FIELDS or marker.get('state') != 'retryable'
+            or marker.get('retry_reason') not in ('not_started', 'provider_idempotent')
+            or marker.get('message_sequence') != 'final' or marker.get('next_cursor') != 0
+            or type(marker.get('claim_epoch')) is not int or marker['claim_epoch'] != record.claim_epoch
+            or type(record.delivery_attempts) is not int or record.delivery_attempts < 1
+            or not isinstance(marker.get('payload_sha256'), str) or not re.fullmatch('[a-f0-9]{64}', marker['payload_sha256'])
+            or marker['payload_sha256'] != record.progress_draft['host_payload_sha256']
+            or not _stamp(marker.get('first_dispatch_at')) or not _stamp(now)):
+        return None
+    first_marker = marker['first_dispatch_at']
+    completed = marker.get('completed_at')
+    if (not _stamp(record.created_at) or record.created_at > first_marker or first_marker > now
+            or (completed is not None and (not _stamp(completed) or not first_marker <= completed <= now))
+            or not io.valid_route(record)):
+        return None
+    items = marker.get('component_receipts')
+    if not isinstance(items, (list, tuple)) or not items:
+        return None
+    ids, keys, stamps, reasons = set(), set(), [], set()
+    for item in items:
+        if not isinstance(item, dict) or item.keys() != _COMPONENT_FIELDS:
+            return None
+        component, key, first = (item.get(k) for k in ('component_id', 'message_key', 'first_dispatch_at'))
+        if (not isinstance(component, str) or not component.strip() or component in ids or
+                not isinstance(key, str) or not key.strip() or key in keys or
+                not isinstance(item['payload_sha256'], str) or not re.fullmatch('[a-f0-9]{64}', item['payload_sha256']) or
+                not _stamp(first) or first > now or (completed is not None and first > completed) or
+                item.get('provider_message_id') not in (None, '')
+                or item.get('upload_ref') not in (None, '')):
+            return None
+        code, fact = item.get('provider_code'), (item.get('phase'), item.get('effect_outcome'))
+        if fact == ('recipient_rejected', 'not_started') and recipient_rejection(record.user_id, code):
+            reasons.add('DELIVERY_RECIPIENT_REJECTED')
+        elif (fact == ('unknown', 'unknown') and code is None and marker['retry_reason'] == 'provider_idempotent'
+              and record.next_delivery_at <= now
+              and now - first > FEISHU_NATIVE_WINDOW_SECONDS + _GRACE_SECONDS):
+            reasons.add('DELIVERY_OUTCOME_UNKNOWN_EXPIRED')
+        else:
+            return None
+        ids.add(component)
+        keys.add(key)
+        stamps.append(first)
+    return reasons.pop() if len(reasons) == 1 and min(stamps) == marker['first_dispatch_at'] else None
+
+
+def _version(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink)
+
+
+def _read_at(directory, name, meter=None):
+    """Return bytes from one ordinary, unchanged file in the already pinned directory."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _RECORD_BYTES:
+            return None, None
+        raw = os.read(fd, info.st_size)
+        if meter is not None:
+            meter[0] += len(raw)
+        if len(raw) != info.st_size or _version(os.fstat(fd)) != _version(info):
+            return None, None
+        return raw, _version(info)
+    finally:
+        os.close(fd)
+
+
+def _pending(io, raw, name, now):
+    if raw is None:
+        return None
+    payload = decode_strict_json(raw)
+    if (not isinstance(payload, dict) or payload.get('schema_version') != io.schema_version
+            or set(payload) - io.pending_fields or payload.get('watch_kind') != 'host_delivery'
+            or payload.get('claim_owner') != '' or payload.get('claim_expires_at') != 0
+            or type(payload.get('claim_epoch')) is not int or type(payload.get('delivery_attempts')) is not int
+            or not _stamp(payload.get('created_at')) or not _stamp(payload.get('next_delivery_at'))):
+        return None
+    row = io.pending_record(payload)
+    if any(payload.get(key) != getattr(row, key) for key in ('user_id', 'request_id', 'channel', 'channel_chat_type')):
+        return None
+    reason = discard_reason(io, row, now)
+    return (row, reason) if reason and name == io.record_key(row.stable_id) + '.json' else None
+
+
+def _receipt(io, row, reason, now):
+    return {**io.terminal_record(row, 'discarded', reason), 'sent_at': now,
+            'reason_message': _REASON_MESSAGES[reason], 'first_dispatch_at': row.dispatch['first_dispatch_at'],
+            'delivery_attempts': row.delivery_attempts, 'next_delivery_at': row.next_delivery_at}
+
+
+def _matching_receipt(root, name, receipt, meter):
+    raw = read_bytes_beneath(root, ('sent', name), max_bytes=_RECORD_BYTES, require_dir_fd=True)
+    if raw is None:
+        return 'absent'
+    if meter is not None:
+        meter[0] += len(raw)
+    existing = decode_strict_json(raw)
+    if isinstance(existing, dict) and _stamp(existing.get('sent_at')):
+        if existing == {**receipt, 'sent_at': existing['sent_at']}:
+            return 'same'
+    return 'different'
+
+
+def _commit_one(io, root, directory, name, raw, version, row, reason, now, deadline, meter):
+    """Lock order is unchanged: pending file, then projection. A durable intent precedes all file effects."""
+    path = root / 'pending' / name
+    if not os.path.samestat(os.fstat(directory), path.parent.lstat()):
+        return False
+    # No records or locks are born for a speculative directory entry. Lost races cannot leave an orphan sidecar.
+    lock = os.stat(name + '.lock', dir_fd=directory, follow_symlinks=False)
+    if not stat.S_ISREG(lock.st_mode) or lock.st_nlink != 1:
+        return False
+    with io.terminal_path(path, blocking=False) as cleanup:
+        cleanup()  # terminal_json_path only unlinks the held sidecar when the pending name is absent.
+        try:
+            fresh, check = _read_at(directory, name, meter)
+        except FileNotFoundError:
+            return False
+        if fresh != raw or check != version or not os.path.samestat(os.fstat(directory), path.parent.lstat()):
+            return False
+        receipt = _receipt(io, row, reason, now)
+        state = _matching_receipt(root, name, receipt, meter)
+        if state == 'different':
+            return False
+        data = json.dumps(receipt, ensure_ascii=False, sort_keys=True, allow_nan=False).encode()
+        if len(data) > _RECORD_BYTES:
+            return False
+        if time.monotonic() >= deadline:
+            raise TimeoutError('host delivery settlement page budget expired')
+        index = root / 'pending.sqlite3'
+        if not stat.S_ISREG(index.lstat().st_mode):
+            return False
+        with io.projection(index, blocking=False, existing_parent=True, deadline=deadline) as db:
+            entry = db.execute('SELECT stable_id,watch_kind FROM pending WHERE key=?',(path.stem,)).fetchone()
+            if entry is not None and tuple(entry) != (row.stable_id, row.watch_kind):
+                return False
+            unresolved = db.execute('SELECT 1 FROM intents WHERE key=?', (path.stem,)).fetchone()
+            if state == 'absent' and (entry is None or unresolved):
+                return False  # Only a byte-matching durable receipt identifies our own resumable transaction.
+            db.execute('INSERT OR IGNORE INTO intents VALUES (?)', (path.stem,))
+            db.commit()
+            if state == 'absent':
+                write_bytes_atomic_beneath(root, ('sent', name), data)
+                if meter is not None:
+                    meter[0] += len(data)
+            if (_matching_receipt(root, name, receipt, meter) != 'same'
+                    or not os.path.samestat(os.fstat(directory), path.parent.lstat())
+                    or _version(os.stat(name, dir_fd=directory, follow_symlinks=False)) != version):
+                return False
+            os.unlink(name, dir_fd=directory)
+            os.fsync(directory)
+            db.execute('DELETE FROM pending WHERE key=?', (path.stem,))
+            db.execute('DELETE FROM intents WHERE key=?', (path.stem,))
+        return True
+
+
+def _settle_one(io, root, directory, name, now, deadline, expected=None, meter=None):
+    raw, version = _read_at(directory, name, meter)
+    decision = _pending(io, raw, name, now)
+    if decision is None or (expected is not None and decision[0] != expected):
+        return False
+    row, reason = decision
+    return _commit_one(io, root, directory, name, raw, version, row, reason, now, deadline, meter)
+
+
+def settle_before_explicit_retry(io, store, expected, now):
+    """Never deliver while rechecking this observation, even if the local commit loses its race."""
+    reason = discard_reason(io, expected, now)
+    if not reason:
+        return False
+    if store.root is None:
+        with store._lock:
+            if (not store.was_sent(expected.stable_id) and store._volatile_pending.get(expected.stable_id) == expected):
+                store._volatile_receipts[expected.stable_id] = _receipt(io, expected, reason, now)
+                store._volatile_sent.add(expected.stable_id)
+                store._volatile_pending.pop(expected.stable_id)
+    else:
+        try:
+            fd = open_verified_nofollow_directory(store.root / 'pending')
+            try:
+                _settle_one(io, store.root, fd, io.record_key(expected.stable_id) + '.json', now,
+                            time.monotonic() + _PAGE_SECONDS, expected)
+            finally:
+                os.close(fd)
+        except InterruptedError:
+            raise
+        except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
+            pass  # An observation of uncertain delivery is not permission to send on local IO failure.
+    return True
+
+
+def _reclaim_or_count(io, root, directory, name, now, counters, meter):
+    raw, _ = _read_at(directory, name, meter)
+    payload = decode_strict_json(raw) if raw is not None else None
+    if not isinstance(payload, dict):
+        raise ValueError('unverified terminal receipt; count is partial')
+    if payload.get('disposition') != 'discarded':
+        return False
+    reason = payload.get('reason')
+    if not isinstance(reason, str) or reason not in _REASON_MESSAGES:
+        return False
+    if (not isinstance(payload.get('request_id'), str) or not payload['request_id'].startswith('host-delivery:')
+            or io.record_key(payload['request_id']) + '.json' != name):
+        return False
+    deleted = False
+    if _stamp(payload.get('sent_at')) and payload['sent_at'] <= now - io.retention_seconds:
+        # Reuse the existing TTL, lock/identity checks and cleanup. Never generalize owner cleanup to ordinary sent.
+        outcome, _, _ = io.reclaim(root, _RECORD_BYTES, name, now - io.retention_seconds,
+                                    only_host_reasons=_REASON_MESSAGES)
+        meter[0] += len(raw)  # existing reclaim independently revalidates its snapshot
+        if outcome == 'lock_busy':
+            raise BlockingIOError('discarded receipt busy')
+        deleted = outcome.startswith('deleted')
+    if not deleted:
+        counters[reason] += 1
+    return deleted
+
+
+def _counts(value=None):
+    return {key: (value[key] if isinstance(value, dict) and type(value.get(key)) is int and value[key] > 0 else 0)
+            for key in _REASON_MESSAGES}
+
+
+def _result(cursor, complete, items=0, size=0, removed=0):
+    return dict(cursor=cursor, complete=complete, items=items, bytes=size, deleted_items=removed)
+
+
+def advance_page(io, root, cursor, now, *, items=_PAGE_ITEMS, size=8 * 1024 * 1024, deadline=None):
+    """One physical domain, one phase/page. Native cursor rechecks a mutated directory before declaring it complete."""
+    if (not hasattr(os, 'O_NOFOLLOW') or os.open not in os.supports_dir_fd
+            or os.unlink not in os.supports_dir_fd):
+        return {**_result(cursor, True), 'deferred_reason': 'host_delivery_verified_directory_unavailable'}
+    due = cursor.get('next_audit_at')
+    if _stamp(due) and due - _GRACE_SECONDS <= now < due:
+        return _result(cursor, True)
+    deadline = min(time.monotonic() + _PAGE_SECONDS, deadline if deadline is not None else math.inf)
+    count = min(_PAGE_ITEMS, items, size // (4 * _RECORD_BYTES))
+    if not count or time.monotonic() >= deadline - _COMMIT_RESERVE_SECONDS:
+        return _result(cursor, False)
+    phase = 'sent' if cursor.get('phase') == 'sent' else 'pending'
+    state = dict(cursor.get('scan') or {})
+    counts = _counts(cursor.get('observed'))
+    unreadable = bool(cursor.get('unreadable'))
+    retry_soon = cursor.get('retry_soon') is True
+    removed, meter = 0, [0]
+
+    def visit(fd, name):
+        nonlocal removed, unreadable, retry_soon
+        if not re.fullmatch(r'[a-f0-9]{64}\.json', name):
+            return False
+        try:
+            changed = (_settle_one(io, root, fd, name, now, deadline, meter=meter) if phase == 'pending'
+                       else _reclaim_or_count(io, root, fd, name, now, counts, meter))
+        except InterruptedError:
+            raise
+        except FileNotFoundError:
+            return False
+        except (OSError, sqlite3.Error) as exc:
+            retry_soon |= (isinstance(exc, (BlockingIOError, TimeoutError)) or
+                           (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+            unreadable |= phase == 'sent'
+            return False
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            unreadable |= phase == 'sent'
+            return False
+        removed += int(changed)
+        return changed
+
+    names, position, complete = directory_page(root, (phase,), state, count, visit=visit,
+                                                deadline=deadline - _COMMIT_RESERVE_SECONDS)
+    census = {k: cursor[k] for k in ('as_of', 'by_reason', 'count_complete') if k in cursor}
+    if complete and phase == 'sent':
+        updated = {'next_audit_at': now + (_BUSY_RECHECK_SECONDS if retry_soon else _GRACE_SECONDS), 'by_reason': counts,
+                   'as_of': now, 'count_complete': not unreadable}
+    elif complete:
+        updated = {**census, 'phase': 'sent'}
+    else:
+        updated = {**census, 'phase': phase, 'scan': position}
+        if phase == 'sent' and 'directory_identity' in position:
+            # On a changed end the walker returns a fresh cursor; restart the tally as well, never double-count.
+            updated.update(observed=counts, unreadable=unreadable)
+    if retry_soon and 'next_audit_at' not in updated:
+        updated['retry_soon'] = True
+    return _result(updated, complete and phase == 'sent', len(names), meter[0], removed)
+
+
+def advance_owner(io, request):
+    owner = Path(request.home.owner_home_dir)
+    if request.legal_hold or Path(request.home.owner_data_dir) != owner / 'data':
+        return _result(request.cursor, True)
+    root = owner / 'data' / 'channel-delivery'
+    if not root.is_dir():
+        return _result(request.cursor, True)
+    return advance_page(io, root, request.cursor, request.now, items=request.budget.max_items or 0,
+                        size=request.budget.max_bytes or 0, deadline=request.budget.deadline)
+
+
+def _shared_cursor(db):
+    rows = db.execute('SELECT legacy,cookie FROM migration LIMIT 2').fetchall()
+    if len(rows) != 1:
+        return None, {}
+    row = rows[0]
+    if type(row[0]) is not int or row[0] != 0 or not isinstance(row[1], str):
+        return None, {}
+    if not row[1]:
+        return '', {}
+    payload = decode_strict_json(row[1])
+    # Native legacy discovery leaves its final EOF offset, even after legacy has become zero.
+    if (isinstance(payload, dict) and set(payload) == {'offset', 'tail'}
+            and type(payload['offset']) is int and payload['offset'] >= 0 and payload['tail'] == ''):
+        return row[1], {}
+    if not isinstance(payload, dict) or set(payload) != {'host_settle_v1'} or not isinstance(payload['host_settle_v1'], dict):
+        return None, {}
+    return row[1], payload['host_settle_v1']
+
+
+def advance_shared(io, store, now):
+    """The adapter owns this store. Only use the already-completed legacy migration's idle cookie, via CAS."""
+    if store.root is None:
+        return
+    due = getattr(store, '_host_settle_due', 0)
+    if _stamp(due) and due - _GRACE_SECONDS <= now < due:
+        return
+    path = store.root / 'pending.sqlite3'
+    if not path.is_file():
+        return
+    deadline = time.monotonic() + _PAGE_SECONDS
+    with io.projection(path, read_only=True, blocking=False, deadline=deadline) as db:
+        old, cursor = _shared_cursor(db)
+    if old is None:  # A live migration or an unrecognized cursor has priority forever.
+        return
+    result = advance_page(io, store.root, cursor, now, deadline=deadline)
+    new = result['cursor']
+    if new != cursor:
+        with io.projection(path, blocking=False, existing_parent=True, deadline=deadline) as db:
+            if db.execute('UPDATE migration SET cookie=? WHERE legacy=0 AND cookie=?',
+                          (json.dumps({'host_settle_v1': new}, separators=(',', ':')), old)).rowcount != 1:
+                return
+    store._host_settle_due = new.get('next_audit_at', 0)
+
+
+def _summary(cursor):
+    if not isinstance(cursor, dict) or not _stamp(cursor.get('as_of')):
+        return {'state': 'not_measured'}
+    return {'state': 'last_complete_sweep' if cursor.get('count_complete') is True else 'partial',
+            'as_of': cursor['as_of'], 'by_reason': _counts(cursor.get('by_reason'))}

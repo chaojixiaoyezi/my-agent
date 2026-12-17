@@ -51,6 +51,8 @@ from .feishu_media import (
     stream_multipart,
 )
 from .feishu_observations import FeishuObservationMixin
+from .feishu_receipt_policy import FEISHU_NATIVE_WINDOW_SECONDS
+from .feishu_receipt_policy import recipient_rejection as _recipient_rejection
 from .feishu_render import build_outbound_payload, split_message, strip_markdown_to_plain_text
 from .feishu_typing import FeishuTypingMixin
 from .feishu_unlock_queue import FeishuPendingAuth, FeishuUnlockQueue, FeishuUnlockResumeMixin
@@ -71,20 +73,6 @@ _FEIHSU_API_BASE = "https://open.feishu.cn/open-apis"
 # 幂等发送最多尝试 3 次：飞书接口偶发网络错误时重发，靠 message_id 去重防止重复投递。
 _FEISHU_IDEMPOTENT_SEND_ATTEMPT_COUNT = 3
 _FEISHU_RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
-# 仅用于消息创建，不能把回复、卡片内容、鉴权或其它接口中的同号错误当作收件人拒绝。
-# https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US
-# 原四码、跨租户单聊、用户屏蔽机器人及下表的跨企业禁发 10010。单聊也可用 chat_id。230035 可能是租户策略。
-_RECIPIENT_REJECTIONS = frozenset({230002, 230013, 230029, 230034, 230038, 230053, 10010})
-# https://open.feishu.cn/document/server-docs/api-call-guide/generic-error-code
-# 通用码只认对应路由：用户不存在、标识非法、不可见、离职或跨应用/租户。99992364 两义均指错误用户。
-_USER_REJECTIONS = frozenset({
-    10004, 11101, 11105, 11225, 11236, 20008, 20010, 20021, 20023, 40007, 40051, 41012, 42006,
-    99991675, 99992351, 99992352, 99992353, 99992359, 99992360, 99992361, 99992363, 99992364, 99992381,
-})
-# 会话不存在、已解散、禁止发言、机器人不在群或会话租户不匹配。230018 与 232009 来自创建接口。
-_CHAT_REJECTIONS = frozenset({
-    10002, 10029, 10030, 10034, 11213, 11231, 11237, 11242, 12011, 40010, 230018, 232009, 99992355, 99992356,
-})
 # 飞书发送失败时最多解析 16 KiB 错误体；超限不作为收件人拒绝的依据。
 _SEND_ERROR_BYTES = 16_384
 _FEISHU_IDENTITY_NAME_WRITE_BUSY = "FEISHU_IDENTITY_NAME_WRITE_BUSY"
@@ -404,14 +392,6 @@ def _send_feishu_rendered(
 
 class _RecipientRejected(Exception):
     pass
-
-
-def _recipient_rejection(target: str, code: int | None) -> bool:
-    return type(code) is int and (
-        code in _RECIPIENT_REJECTIONS
-        or target.startswith('ou_') and code in _USER_REJECTIONS
-        or target.startswith('oc_') and code in _CHAT_REJECTIONS
-    )
 
 
 def _reply_feishu_rendered(
@@ -1374,7 +1354,7 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
     # 字段用途: 向统一通道注册表声明 provider 原生幂等能力。
     provider_idempotent_delivery = True
     provider_delivery_queryable = False
-    provider_idempotency_window_seconds = 3600.0
+    provider_idempotency_window_seconds = FEISHU_NATIVE_WINDOW_SECONDS
 
     adapter_name = "feishu"
     supports_edit_progress = True

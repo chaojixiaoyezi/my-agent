@@ -20,7 +20,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterable
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -1795,7 +1795,10 @@ class GatewayReplyDeliveryWorker(
         if self._cleanup_thread is None:
             self._cleanup_once(now)
         try:
+            from .host_delivery_settlement import advance_shared
+
             self.store.maintain_sent_receipts(now=now)
+            advance_shared(_HostSettlementIO, self.store, now)
         except InterruptedError:
             raise
         except Exception as exc:
@@ -2469,7 +2472,11 @@ def _receipt_file_version(info: os.stat_result) -> tuple[int, ...]:
 # 函数用途: 核验文件、活跃 pending 和终态后才删除，未知或隔离回执永久保留。
 def _maintain_sent_receipt(store: GatewayReplyDeliveryStore, name: str, cutoff: float, *, diagnostics: dict | None = None) -> tuple[str, int, float]:
     assert store.root is not None
-    path, pending = store.root / "sent" / name, store.root / "pending" / name
+    return _maintain_spool_receipt(store.root, store._receipt_read_limit_bytes, name, cutoff, diagnostics=diagnostics)
+
+
+def _maintain_spool_receipt(root, read_limit, name, cutoff, *, diagnostics=None, only_host_reasons=None):
+    path, pending = root / "sent" / name, root / "pending" / name
     deleted_size = None
     try:
         before = path.lstat()
@@ -2487,7 +2494,7 @@ def _maintain_sent_receipt(store: GatewayReplyDeliveryStore, name: str, cutoff: 
             if pending.exists() or pending.is_symlink():
                 return "pending_active", 0, 0.0
             oversized = current.st_size > 64 * 1024
-            if current.st_size > store._receipt_read_limit_bytes:
+            if current.st_size > read_limit:
                 return "oversized", 0, 0.0
             if oversized and current.st_nlink != 1:
                 return "not_regular", 0, 0.0
@@ -2510,10 +2517,17 @@ def _maintain_sent_receipt(store: GatewayReplyDeliveryStore, name: str, cutoff: 
                 return "unreadable", 0, 0.0
             if payload.get("disposition", "sent") not in ("sent", "discarded"):
                 return "disposition_protected", 0, 0.0
+            if only_host_reasons is not None and (
+                payload.get('disposition') != 'discarded' or not isinstance(payload.get('reason'), str)
+                or payload['reason'] not in only_host_reasons or payload.get('cleanup_status') == 'pending'
+                or not isinstance(payload.get('request_id'), str) or not payload['request_id'].startswith('host-delivery:')
+                or _record_key(payload['request_id']) + '.json' != name
+            ):
+                return "disposition_protected", 0, 0.0
             if oversized:
                 # 旧控制回执以 operation_id 命名，普通回执以 request_id 命名。
                 stable_id = payload.get("operation_id") or payload.get("request_id")
-                if not isinstance(stable_id, str) or not stable_id or store._sent_path(stable_id).name != name:
+                if not isinstance(stable_id, str) or not stable_id or _record_key(stable_id) + '.json' != name:
                     return "identity_mismatch", 0, 0.0
                 if payload.get("cleanup_status") == "pending":
                     return "pending_active", 0, 0.0
@@ -2606,6 +2620,11 @@ def deliver_host_envelope(service, store, context, envelope, *, reply_policy: st
     current, _created = store.put_if_absent(pending)
     if current is None or current.progress_draft.get('host_payload_sha256') != digest:
         return base
+    if not _created:
+        from .host_delivery_settlement import settle_before_explicit_retry
+
+        if settle_before_explicit_retry(_HostSettlementIO, store, current, time.time()):
+            return replace(base, component_receipts=tuple(current.dispatch.get('component_receipts') or ()))
     receipts = []
 
     def send(record, _text):
@@ -2635,6 +2654,42 @@ def deliver_host_envelope(service, store, context, envelope, *, reply_policy: st
             worker._dispatch_failed(started)
         base = replace(base, component_receipts=tuple(started.dispatch.get('component_receipts') or ()))
     return receipts[-1] if receipts else base
+
+
+class _HostSettlementIO:
+    """Existing store operations used by both maintenance lanes. No provider, worker or new lock."""
+    schema_version = _SCHEMA_VERSION
+    retention_seconds = _SENT_RECEIPT_RETENTION_SECONDS
+    pending_fields = frozenset(f.name for f in fields(PendingGatewayReply)) | {'schema_version'}
+    pending_record = staticmethod(PendingGatewayReply.from_dict)
+    record_key = staticmethod(_record_key)
+    terminal_record = staticmethod(_terminal_claim_receipt)
+    terminal_path = staticmethod(terminal_json_path)
+    projection = staticmethod(private_projection_connection)
+    reclaim = staticmethod(_maintain_spool_receipt)
+
+    @staticmethod
+    def valid_route(record):
+        from ..delivery.registry import _validate_feishu_target
+        from .manager import _gateway_delivery_key
+
+        target = _validate_feishu_target(record.channel, record.user_id)
+        return (target.allowed and target.target_kind == 'open_id'
+                and record.dispatch.get('message_key') == _gateway_delivery_key(
+                    message_id=record.message_id, request_id=record.stable_id, phase='final'))
+
+
+def maintain_owner_host_delivery(request):
+    from .host_delivery_settlement import advance_owner
+
+    return advance_owner(_HostSettlementIO, request)
+
+
+def read_shared_host_discard_summary(index):
+    from .host_delivery_settlement import _shared_cursor, _summary
+
+    with private_projection_connection(index, read_only=True, blocking=False) as db:
+        return _summary(_shared_cursor(db)[1])
 
 
 __all__ = [

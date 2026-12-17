@@ -194,6 +194,8 @@ def build_local_doctor_report(
     workspace_root_mode: str | None = None,
 ) -> dict:
 
+    from .local_delivery_status import format_host_discard_status, host_discard_status
+
     paths = gateway_paths(agent)
     checks: list[dict] = []
     suggestions: list[str] = []
@@ -212,6 +214,9 @@ def build_local_doctor_report(
     _check_work_orders(checks, suggestions, agent, limit)
     if stats["record_count"] == 0 and (agent.subagents.list_runs() or any(counts.values())):
         suggestions.append("LocalStore 为空但磁盘上已有事实源，建议运行 `my-agent local-rebuild`。")
+    discards = host_discard_status(agent, paths.root)
+    for line in format_host_discard_status(discards):
+        _add_doctor_check(checks, DoctorCheckRequest("host_delivery_discards", True, "ok", line))
     ok = all(item["ok"] for item in checks)
     return {
         "ok": ok,
@@ -220,6 +225,7 @@ def build_local_doctor_report(
         "source_counts": source_counts,
         "memory_count": memory_count,
         "gateway_counts": counts,
+        "host_delivery_discards": discards,
         "checks": checks,
         "suggestions": suggestions,
     }
