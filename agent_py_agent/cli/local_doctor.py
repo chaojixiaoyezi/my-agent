@@ -90,17 +90,21 @@ def _check_memory_index(checks: list[dict], suggestions: list[str], memory_count
 
 
 def _check_content_files(checks: list[dict], suggestions: list[str], missing_files: list, limit: int) -> None:
+    broken = any(isinstance(item, dict) and "reason" in item for item in missing_files)
     _add_doctor_check(
         checks,
         DoctorCheckRequest(
             name="local_store_content_files",
             ok=not missing_files,
             severity="P1",
-            message=f"LocalStore 正文文件缺失 {len(missing_files)} 条。",
+            message=(f"LocalStore 正文缺失或完整性校验失败 {len(missing_files)} 条。" if broken
+                     else f"LocalStore 正文文件缺失 {len(missing_files)} 条。"),
             details={"missing": missing_files},
         ),
     )
-    if missing_files:
+    if broken:
+        suggestions.append("保留当前数据库及备份，按 missing 中的原因码核对原始正文；不要用预览覆盖全文。")
+    elif missing_files:
         suggestions.append("运行 `my-agent local-rebuild --reset` 从原始文件事实源重建索引。")
 
 
