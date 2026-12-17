@@ -27,8 +27,9 @@ def validator_identity(validator):
 
 
 class CheckpointOffsetStore:
-    def __init__(self, ledger):
+    def __init__(self, ledger, *, existing_only=False):
         self.path = ledger.with_name('.' + ledger.name + '.offsets.sqlite3')
+        self.existing_only = existing_only
 
     @contextmanager
     def connection(self, *, write=True):
@@ -36,7 +37,7 @@ class CheckpointOffsetStore:
             try:
                 info = self.path.lstat()
             except FileNotFoundError:
-                if not write:
+                if self.existing_only or not write:
                     raise
                 try:
                     descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
