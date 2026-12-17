@@ -176,24 +176,13 @@ def test_lowered_owner_still_needs_space_for_pending_cleanup(switched, monkeypat
 
 
 @pytest.mark.parametrize("case", ["wal_only", "shm_only"])
-def test_workspace_inventory_unreadable_then_repaired_can_handoff(switched, monkeypatch, capsys, case):
-    import sqlite3
-    from contextlib import closing
-
+def test_workspace_inventory_unreadable_is_counted_after_stop(switched, monkeypatch, capsys, case):
     ctx = switched
     runtime, local = ctx.subject / "runtime.db", ctx.subject / recovery._DB
     for path in (runtime, local):
         recovery._stop_files(path, case)
-    before = rerun._tree(ctx.home)
     monkeypatch.setattr(batch, "_capacity_statvfs", lambda root: _space())
-    rc, rows = rerun._json(capsys)
-    assert rc == 1 and len(rows) == 1 and rows[0]["code"] == "capacity_insufficient"
-    assert "无法核实" in rows[0]["message"] and rows[0]["pending"] is False
-    assert not ctx.events and before == rerun._tree(ctx.home)
-    # 仅夹具使工作区清单恢复可读，运行库仍旧单边；不由预检创建任何索引或丢弃已提交的 WAL。
-    with closing(sqlite3.connect(local.as_uri() + "?mode=rw", uri=True)) as db:
-        assert db.execute("SELECT value FROM metadata WHERE key='tail'").fetchone() == ("123",)
-        assert db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    # 停服前读不到的工作区清单，停服修复单边日志后再核算；空间够就照常交接，已提交的 WAL 不丢。
     rc, rows = rerun._json(capsys)
     assert rc == 0 and rows[-1]["step"] == "handoff" and ctx.events.count("fast_stop") == 1
     assert all(recovery._tail(path) == "123" for path in (runtime, local))
