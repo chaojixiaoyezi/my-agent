@@ -18,7 +18,7 @@ from agent_py_agent.agent.common.runtime_process_discovery import FenceResult, R
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.io.projection_read_error import ProjectionReadUnavailableError
 from agent_py_agent.agent.local_storage import LocalRecordInput, LocalStore, short_body_export
-from agent_py_agent.agent.memory_store import retention_scan
+from agent_py_agent.agent.memory_store import retention_scan, retention_scan_budget
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.storage_generation import raise_storage_generation
 from agent_py_agent.agent.user_space import local_store_short_body as domain
@@ -270,11 +270,18 @@ def test_cooperative_yield_keeps_committed_prefix_and_resumes_next_row(tmp_path,
     env = _fixture(tmp_path, monkeypatch)
     items = [_write(env.store, f"item{i}") for i in range(2)]
     assert _activate(env)["state"] == "active"
+    # 旁锁仍按真实单调钟取锁，给它留足余量。片内只在第二行的断点提交后拨钟。
+    clock = time.monotonic() + 60
+    timer = SimpleNamespace(monotonic=lambda: clock)
+    monkeypatch.setattr(retention_scan_budget, "time", timer)
+    monkeypatch.setattr(domain, "monotonic", timer.monotonic)
     publish = domain._publish_pending
 
     def pause_after_checkpoint(page, pending):
+        nonlocal clock
         publish(page, pending)
-        if page.counts["retired"]:
+        if page.counts["retired"] == 1:
+            clock = page.budget.deadline
             raise BlockingIOError("synthetic cooperative yield")
 
     with monkeypatch.context() as step:
@@ -598,6 +605,8 @@ def test_projection_keeps_shared_recent_and_unverified_rows(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("reproject", [False, True])
 def test_large_projection_needs_a_current_path_index(tmp_path, monkeypatch, reproject):
+    # 只检验路径投影是否有效，不让计时抢先截断。
+    monkeypatch.setattr(retention_scan_budget, "RETENTION_SCAN_SLICE_MS", 60_000)
     env = _fixture(tmp_path, monkeypatch)
     store = env.store
     with store.connection_batch():
