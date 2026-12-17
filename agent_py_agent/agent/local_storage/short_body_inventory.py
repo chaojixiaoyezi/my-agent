@@ -70,17 +70,21 @@ def track_pending(conn, cursor):
     # 旧断点没有时间版本，仅凭路径和内容相同不能证明缺件仍属于原行。
     # 改写或证据不足：33 字节哨兵绝不等于 32 字节行版本，导回仍须核实当前私有单链现件。
     if pending := cursor["pending"]:
-        rid, ident, digest, stored, _ = pending
+        rid, ident, _, _, _ = pending
         row = conn.execute("SELECT rowid,id,content_path,content_hash,created_at,updated_at FROM records "
                            "WHERE rowid=? AND id=?", (rid, ident)).fetchone()
         if row is None:
             return
-        if ((row["content_hash"], row["content_path"]) == (digest, stored)
-                and cursor.get("pending_version") == pending_version(cursor, pending, row)):
-            _track(conn, cursor, row, True)
-        else:
-            marker = b"\x00" + hashlib.sha256(json.dumps(pending).encode()).digest()
-            _track_version(conn, cursor, rid, marker)
+        _track_version(conn, cursor, rid, pending_stamp(cursor, row))
+
+
+def pending_stamp(cursor, row):
+    """只读估算与正式登记共用同一断点版本判断。"""
+    pending = cursor["pending"]
+    if ((row["content_hash"], row["content_path"]) == (pending[2], pending[3])
+            and cursor.get("pending_version") == pending_version(cursor, pending, row)):
+        return version(row)
+    return b"\x00" + hashlib.sha256(json.dumps(pending).encode()).digest()
 
 
 def note(result, reason, rid):

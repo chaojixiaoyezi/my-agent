@@ -38,6 +38,8 @@ _MESSAGES = {
 
 # 只公开已定义的原因和固定记录名，不打印异常原文、主机路径或凭据。
 _CAUSES = {
+    "capacity_insufficient": ("数据所在磁盘空间或可建文件数不够导回：{numbers}。"
+                              "请先清理磁盘再回退；本次未停服、未导回、未安装。"),
     "service_config_unusable": "服务配置不可用，请管理员核对 gateway_workspace 和服务所属用户。",
     "gateway_record_unusable": "无法核实网关状态，请管理员检查 gateway.pid。",
     "adapter_record_unusable": "无法核实适配器或其飞书通道，请管理员检查 adapter.pid 和 adapter_state.json。",
@@ -126,9 +128,12 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
                     status = "当前版本的网关保持停服。"
                     batch = "已冻结的导回批次仍保留。"
             closing = retire.decision
-        text += f"{_CAUSES.get(code, '')}（{code}）{status}{batch}{note}{closing}"
-        if getattr(args, "package", None):
-            text += "本次未安装更新。"
+        if code == "capacity_insufficient":
+            text = f"{note}（{code}）{batch}"
+        else:
+            text += f"{_CAUSES.get(code, '')}（{code}）{status}{batch}{note}{closing}"
+            if getattr(args, "package", None):
+                text += "本次未安装更新。"
         payload.update(message=text, code=code, gateway=gateway, pending=pending)
     if receipt is not None:
         payload.update(receipt)
@@ -678,6 +683,31 @@ def package_scope(prefix: Path | None, config_path=None):
     return OperatorScope(roots, (*evidence, (info.st_dev, info.st_ino)), service)
 
 
+def _capacity_check(scope, *, pending=None):
+    """返回实际执行的停前拒绝（空即容量充足）和只读预览文案；不展示路径或底层错误。"""
+    from ..agent.user_space.storage_handoff import export_capacity
+
+    def gb(size):
+        # 十进制 GB；保留到实际字节，两个相差一块的容量不能显示成同一个数。
+        whole, remainder = divmod(size, 1_000_000_000)
+        return f"{whole}.{remainder:09d}".rstrip("0").rstrip(".")
+
+    try:
+        disks = export_capacity(scope.roots, pending=pending)
+    except Exception:
+        why = "无法核实数据所在磁盘的可用空间、可建文件数或待导回清单。请核实数据盘可读后重试；本次未停服、未导回、未安装。"
+        return why, "导回容量：" + why
+    lines, insufficient = [], []
+    for number, disk in enumerate(disks, 1):
+        numbers = (f"需要约 {gb(disk.required_bytes)} GB / {disk.required_files} 个文件，"
+                   f"现有 {gb(disk.available_bytes)} GB / {disk.available_files} 个")
+        lines.append(f"导回容量（数据盘 {number}，设备号 {disk.device}）：{numbers}（{'充足' if disk.enough else '不足'}）。")
+        if not disk.enough:
+            insufficient.append(f"{numbers}（数据盘 {number}，设备号 {disk.device}）" if len(disks) > 1 else numbers)
+    why = _CAUSES["capacity_insufficient"].format(numbers="；".join(insufficient)) if insufficient else ""
+    return why, "\n".join(lines) if lines else "导回容量：没有待写回文件。"
+
+
 def rollback(args, *, prefix=None, expected=None):
     """仅由显式 --all 或已核验的主动离线更新调用，不切换 current，不自动启动旧程序。"""
     import time
@@ -715,6 +745,14 @@ def rollback(args, *, prefix=None, expected=None):
         stamp = layout.stamp()
         confirm_scope()
 
+        # 盘点可能耗时；先核容量，再取最终进程/服务身份。容量拒绝连服务状态命令也不调用。
+        prior, progress_note = _progress(roots, confirm_scope)
+        capacity_refusal, _ = _capacity_check(scope, pending=prior)
+        confirm_scope()
+        if capacity_refusal:
+            _emit(args, "discover", "discover_failed", code="capacity_insufficient",
+                  gateway="unchanged", pending=prior, note=capacity_refusal)
+            return 1
         services = _record_services(prefix, scope)
 
         def confirm_services():
@@ -728,7 +766,6 @@ def rollback(args, *, prefix=None, expected=None):
 
         # 单边 WAL 的已停服修复仍走原路径；状态未核清时不主动打断正在运行的服务。
         exporter = None
-        prior, progress_note = _progress(roots, confirm_scope)
         can_restore = prior is False
         target, pid = Path(layout.target.name), os.getpid()
         try:

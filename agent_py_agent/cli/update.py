@@ -46,10 +46,10 @@ def cmd_update(args, *, rehearsal=None) -> int:
     if package := getattr(args, "package", None):
         check_only = bool(getattr(args, "check", False))
         reported = False
-        command = ""
+        command = capacity = ""
 
         def prepare(prefix):
-            nonlocal reported, command
+            nonlocal reported, command, capacity
             from .storage_export import package_scope
 
             try:
@@ -58,6 +58,9 @@ def cmd_update(args, *, rehearsal=None) -> int:
                 return "storage_inventory_unknown"
             reason = _check_package_storage(prefix, expected=scope)
             if check_only and reason == "storage_export_required":
+                from .storage_export import _capacity_check
+
+                _, capacity = _capacity_check(scope)
                 command = _rollback_command(prefix, package)
             if not check_only and reason in ("storage_export_required", "storage_wal_incomplete"):
                 from .storage_export import rollback
@@ -78,7 +81,7 @@ def cmd_update(args, *, rehearsal=None) -> int:
         print({
             "storage_export_required": (
                 "storage_export_required：已有第三代运行库或待完成交接。本次只检查，未导回数据，未停服，未安装。\n"
-                "存储切换完成后，预检总会停在这里。本次未验证能否回退，不代表回退会失败。\n"
+                f"{capacity} 存储切换完成后，预检总会停在这里。本次未验证能否回退，不代表回退会失败。\n"
                 "确认旧包可信并安排好停服后，正式回退会先自动导回数据（export-back），成功后再安装旧包。"
                 + (f"本安装的回退命令：{command}" if command else "核对启动器和旧包路径后，原命令去掉 --check。")
                 if check_only else

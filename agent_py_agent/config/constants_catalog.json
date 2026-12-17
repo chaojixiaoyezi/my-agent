@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2099,
+  "count": 2104,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4266,6 +4266,46 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "静态站点校验时直接单次读取的小型文本文件字节上限（256 KiB）。"
+    },
+    {
+      "name": "STORAGE_EXPORT_AUXILIARY_BYTES",
+      "file": "agent_py_agent/agent/contracts/storage_lane_budget.py",
+      "value": 1048576,
+      "unit": "字节",
+      "category": "其它",
+      "description": "每块盘的日志、清单、回执及临时元数据固定估算，不含逐户换库所需的整库副本。"
+    },
+    {
+      "name": "STORAGE_EXPORT_AUXILIARY_FILES",
+      "file": "agent_py_agent/agent/contracts/storage_lane_budget.py",
+      "value": 16,
+      "unit": "个文件",
+      "category": "其它",
+      "description": "每块盘为日志、回执和暂件估算的额外文件数。"
+    },
+    {
+      "name": "STORAGE_EXPORT_CAPACITY_PERCENT",
+      "file": "agent_py_agent/agent/contracts/storage_lane_budget.py",
+      "value": 120,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "每块数据盘的导回预算，按估算需求的百分之几取整后再加保留量。"
+    },
+    {
+      "name": "STORAGE_EXPORT_RESERVE_BYTES",
+      "file": "agent_py_agent/agent/contracts/storage_lane_budget.py",
+      "value": 67108864,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "导回期间每块数据盘至少额外保留的可用字节。"
+    },
+    {
+      "name": "STORAGE_EXPORT_RESERVE_FILES",
+      "file": "agent_py_agent/agent/contracts/storage_lane_budget.py",
+      "value": 1000,
+      "unit": "个文件",
+      "category": "上限预算",
+      "description": "导回期间每块数据盘至少额外保留的可建文件数。"
     },
     {
       "name": "STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT",

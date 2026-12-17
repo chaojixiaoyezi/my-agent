@@ -9,8 +9,16 @@ import stat
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import chain
 
 from ..common.strict_json import load_strict_json
+from ..contracts.storage_lane_budget import (
+    STORAGE_EXPORT_AUXILIARY_BYTES,
+    STORAGE_EXPORT_AUXILIARY_FILES,
+    STORAGE_EXPORT_CAPACITY_PERCENT,
+    STORAGE_EXPORT_RESERVE_BYTES,
+    STORAGE_EXPORT_RESERVE_FILES,
+)
 from ..runtime_db import offline_generation_adoption as inventory
 from ..runtime_db.storage_generation import EXPORT_TOKEN_KEY, storage_headers
 from . import owner_state as state
@@ -316,3 +324,174 @@ def handoff(roots, saved, fence):
             db.execute("DELETE FROM totals")
             db.execute("DELETE FROM queue")
             control.write(db, "progress", {"reason": "handed_off", "discovery": "ready"})
+
+
+@dataclass
+class _Capacity:
+    device: int
+    block: int
+    available_bytes: int
+    available_files: int
+    output_bytes: int = 0
+    output_files: int = 0
+    rebind_peak: int = 0
+
+    def allocated(self, size):
+        return ((size + self.block - 1) // self.block) * self.block
+
+    def add_file(self, size):
+        self.output_bytes += self.allocated(size)
+        self.output_files += 1
+
+    @property
+    def required_bytes(self):
+        total = self.output_bytes + self.rebind_peak + self.allocated(STORAGE_EXPORT_AUXILIARY_BYTES)
+        return (total * STORAGE_EXPORT_CAPACITY_PERCENT + 99) // 100 + STORAGE_EXPORT_RESERVE_BYTES
+
+    @property
+    def required_files(self):
+        total = self.output_files + STORAGE_EXPORT_AUXILIARY_FILES
+        return (total * STORAGE_EXPORT_CAPACITY_PERCENT + 99) // 100 + STORAGE_EXPORT_RESERVE_FILES
+
+    @property
+    def enough(self):
+        return self.required_bytes <= self.available_bytes and self.required_files <= self.available_files
+
+
+def _capacity_device(root):
+    return root.stat(follow_symlinks=False).st_dev
+
+
+def _capacity_statvfs(root):
+    return os.statvfs(root)
+
+
+def _capacity_core(root, db, domain, phase, rows, disk_for):
+    from ..io.readonly_sqlite import _projection_directory, _regular_file_stat
+
+    names = set(_grant_targets(root, domain, {}))
+    delta = phase == "delta_pending"
+    for name, in db.execute("SELECT source FROM domain_sources WHERE domain=? AND phase IN ('absent','retired')",
+                            (domain.name,)):
+        _require(name in names)
+        try:
+            with _projection_directory(root / name, read_only=True, require_private_directory=False) as (_, verify):
+                delta |= _regular_file_stat(root / name, require_owner=True) is not None
+                verify()
+        except FileNotFoundError:
+            continue
+    if delta:
+        # 真合并必须在停写围栏内。正式编码对整个域有硬字节上限；逐文件分块另留最多一块。
+        reserved = set()
+        for name in sorted(names):
+            disk = disk_for((root / name).parent)
+            disk.add_file(1 if disk.device in reserved else state._OWNER_STATE_MAX_BYTES)
+            reserved.add(disk.device)
+        return
+    for name, payload in chain(domain.exporter(rows), domain.export_live(rows)):
+        _require(name in names and isinstance(payload, bytes))
+        names.remove(name)
+        disk_for((root / name).parent).add_file(len(payload))
+    _require(not names)
+
+
+def _owner_capacity(root, disk_for, domains, *, raised):
+    from ..local_storage.short_body_export import workspace_capacity, workspace_key
+
+    disk = disk_for(root)
+
+    with state._owner(root) as owner:
+        owner.check()
+        with control.runtime_snapshot(owner.path, blocking=False, readonly_shm=True) as db:
+            (epoch,), = db.execute("SELECT epoch FROM owner_header WHERE id=1")
+            _require(isinstance(epoch, str) and re.fullmatch(owner.key + r":[0-9a-f]{32}:[0-9]+:[0-9]+", epoch))
+            ticket = state._Ticket(epoch, True)
+            owner.state_file(ticket)
+            entries = db.execute("SELECT domain,layout_version,state,epoch FROM meta").fetchall()
+            _require(entries)
+            # 换库是串行的；同盘只付单户最大整库副本，不按旧主文件长度漏算 WAL 已提交的页。
+            size = db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
+            _require(size > 0)
+            if raised:
+                disk.rebind_peak = max(disk.rebind_peak, disk.allocated(size))
+            for name, version, phase, token in entries:
+                domain = domains.get(name)
+                _require(domain and version == domain.layout_version and token == epoch
+                         and phase in ("imported", "delta_pending", "exporting", "exported"))
+                if domain is state.LOCAL_STORE_SHORT_BODY:
+                    rows = _rows(db, domain)
+                    _require(rows)
+                    for workspace in rows:
+                        if raised and phase != "exported":
+                            workspace_capacity(root, workspace, epoch, disk_for)
+                        else:
+                            # 已交回的正文不重开。若上次停在降代之后，原工作区仍可能要签收清理。
+                            path = root / workspace.key
+                            _require(workspace_key(root, path) == workspace.key and workspace.revision == 1)
+                            disk_for(path.parent)
+                elif raised and phase != "exported":
+                    _capacity_core(root, db, domain, phase, _rows(db, domain), disk_for)
+            owner.state_file(ticket)
+        owner.check()
+
+
+def _capacity_target(target):
+    from ..io.readonly_sqlite import _regular_file_stat, wal_coverage_unavailable
+
+    if not inventory._verify_db_target_files(target):
+        _require(control._state_absent(target.owner_home / state._FILE))
+        return False
+    try:
+        with control.runtime_snapshot(target.db_path, blocking=False, readonly_shm=True) as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone():
+                _require(control._state_absent(target.owner_home / state._FILE))
+                return False
+            return storage_headers(db)[1]
+    except Exception as exc:
+        # 停服后的既有 WAL 修复仍可用：若只是不知运行库是否已降代，按仍升代的整户正向清单计足。
+        # 不凭冷主件跳过该户；状态库或工作区预算本身读不到，调用方一律拒绝。
+        shm = _regular_file_stat(target.db_path.with_name(target.db_path.name + "-shm"), require_owner=True)
+        if not wal_coverage_unavailable(exc) and not (shm and shm.st_size == 0):
+            raise
+        _require(_regular_file_stat(target.owner_home / state._FILE, require_owner=True) is not None)
+        return True
+
+
+def export_capacity(roots, *, pending=None):
+    """显式停服前的瞬时容量估算；只从核实的安装根枚举，绝不把估算当作冻结授权。"""
+    from ..io.readonly_sqlite import _projection_directory
+
+    disks = {}
+
+    def disk_for(root):
+        with _projection_directory(root / "runtime.db", read_only=True, require_private_directory=False) as (_, verify):
+            dev = _capacity_device(root)
+            if dev not in disks:
+                vfs = _capacity_statvfs(root)
+                _require(vfs.f_bsize > 0 and vfs.f_frsize > 0
+                         and 0 <= vfs.f_bavail < (1 << 64) - 1 and 0 <= vfs.f_favail < (1 << 64) - 1)
+                disks[dev] = _Capacity(dev, vfs.f_bsize, vfs.f_bavail * vfs.f_frsize, vfs.f_favail)
+            verify()
+        return disks[dev]
+
+    registered = control.domains()
+    domains = {d.name: d for d in registered}
+    _require(len(domains) == len(registered))
+    for target in inventory._discover_targets_for_roots(roots):
+        raised = _capacity_target(target)
+        if raised or (pending is not False and target.scope in ("primary", "owner")
+                      and not control._state_absent(target.owner_home / state._FILE)):
+            _require(target.scope in ("primary", "owner"))
+            _owner_capacity(target.owner_home, disk_for, domains, raised=raised)
+    if disks or pending is not False:
+        for root in roots:
+            directory = control._path(root).parent
+            try:
+                info = directory.lstat()
+            except FileNotFoundError:
+                disk_for(root)  # 尚未建 system 时，进度目录及其库将出生在数据根所在盘。
+            else:
+                _require(stat.S_ISDIR(info.st_mode))
+                disk_for(directory)  # system 可独立挂载，不能借任何用户目录的余量。
+                _require(os.path.samestat(info, directory.lstat()))
+    return tuple(disks.values())
