@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, TypeVar
 
 from ..common.heartbeat import process_start_time, windows_process_alive
 from ..common.json_io import check_io_deadline
+from ..common.process_identity import linux_process_exited
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..observability import health_metrics
 from ..runtime_errors import DataCorruptionError
@@ -564,6 +565,8 @@ def _original_process_is_gone(pid: int, started: str | None) -> bool:
             return True
         except OSError:
             return False  # 权限、平台或探测未知不能回收。
+        if linux_process_exited(pid):
+            return True
     current = process_start_time(pid) if started is not None else None
     return current is not None and current != started
 

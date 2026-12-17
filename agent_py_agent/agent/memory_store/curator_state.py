@@ -4,7 +4,7 @@ from __future__ import annotations
 """Memory Curator 每 owner 的 durable request、cursor 和 lease 仓库。"""
 
 # LLM: Gateway 内存 tick 不是运行权威；所有触发、租约和成功游标必须先后写同一个 state.json。
-#   租约未过期但持有者进程已确定死亡（同主机、非本进程、pid 不存在）时可提前接管，其余不确定情况等 expires_at。
+#   同主机租约未过期时，只有持有者已确定死亡才可提前接管，其余不确定情况等 expires_at。
 # 模块用途: 在多线程/多进程下保证同一 owner 同时最多一个 Curator 提交。
 # 恢复接管与普通 acquire 共用锁内领取；不得以发现阶段的快照替代最终 state 重读。
 
@@ -25,6 +25,7 @@ from ..common.json_io import (
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )
+from ..common.process_identity import linux_process_exited
 from ..gateway_parts.daemon_metadata import build_process_identity, process_identity_is_live
 from .candidate_models import normalize_iso_time, utc_now_iso
 from .curator_models import (
@@ -857,10 +858,9 @@ def _local_hostname() -> str:
     return socket.gethostname()
 
 
-# LLM: 只把 ProcessLookupError 当"确定死亡"；PermissionError 说明进程存在（只是不归我们），
-#   其它 OSError 一律按"无法证明死亡"处理；Windows 的 os.kill(pid, 0) 会终止目标进程，直接放弃探测。
-# 函数用途: 返回目标 pid 是否已被内核确认为不存在。
-def _pid_definitely_dead(pid: int) -> bool:
+# 带身份的租约已在身份路径核验退出；身份不明时保留原先仅认 PID 不存在的兜底。
+# Windows 的 os.kill(pid, 0) 可能终止目标进程，直接放弃探测。
+def _pid_definitely_dead(pid: int, *, legacy_lease: bool = True) -> bool:
     if os.name == "nt":
         return False
     try:
@@ -869,10 +869,10 @@ def _pid_definitely_dead(pid: int) -> bool:
         return True
     except OSError:
         return False
-    return False
+    return legacy_lease and linux_process_exited(pid)
 
 
-# LLM: 三条同时成立才提前接管：同主机（同一 host 函数）、不是本进程、pid 确定不存在；
+# LLM: 本地 PID 兜底只用于同主机、非本进程且确定死亡的情形；
 #   信息不全（缺 host/pid 或类型不对）不接管，损坏租约在 _lease_live 已按原 corrupt 路径拒绝。
 #   本函数是"持有者已确定死亡"的唯一判据：acquire 的提前接管与 curator_commit 的事务恢复
 #   都调用它，两侧判据不允许分叉（mc4-1802）。
@@ -894,7 +894,7 @@ def stale_lease_reclaimable(lease: dict[str, object]) -> bool:
             return False
     if pid == os.getpid():
         return False
-    return _pid_definitely_dead(pid)
+    return _pid_definitely_dead(pid, legacy_lease=identity is None)
 
 
 # LLM: 接管事实只存结构化标识和时间，与 expired_lease 恢复同格式对齐；不能悄悄覆盖原租约，
