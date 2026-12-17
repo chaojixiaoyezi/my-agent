@@ -25,6 +25,26 @@ from agent_py_agent.agent.user_space.storage_lanes import (
 )
 
 _FOLDERS = ("by_task", "by_run", "by_agent")
+# Lead 12-17: the 25 ms page cap is measured in the timed pairs, not here. Under host load a 25 ms page
+# can end before its first name, so these tests give each page a generous time cap and let the name cap
+# bound it. Child processes get the same cap through _PAGE_PATCH.
+_PAGE_SECONDS = 5.0
+_PAGE_PATCH = (
+    "from importlib.util import find_spec\n"
+    "if find_spec('agent_py_agent.agent.conversation.compact_legacy_pointers'):\n"
+    "    from agent_py_agent.agent.conversation import compact_legacy_pointers as _clp\n"
+    "    _clp._COMPACT_POINTER_PAGE_MS = 5_000\n"
+)
+
+
+@pytest.fixture(autouse=True)
+def _generous_page_time(monkeypatch):
+    from importlib.util import find_spec
+
+    if find_spec("agent_py_agent.agent.conversation.compact_legacy_pointers"):
+        from agent_py_agent.agent.conversation import compact_legacy_pointers
+
+        monkeypatch.setattr(compact_legacy_pointers, "_COMPACT_POINTER_PAGE_MS", 5_000)
 
 
 def _owner(root, channel, *, new):
@@ -60,7 +80,7 @@ def _files(home):
 
 def _tick(home, cursor):
     req = StorageLaneRequest(kind="compact_checkpoints", home=home, now=1_730_000_000, cursor=cursor,
-                             budget=StorageLaneBudget(128, 8 << 20, time.monotonic() + .025),
+                             budget=StorageLaneBudget(128, 8 << 20, time.monotonic() + _PAGE_SECONDS),
                              legal_hold=False, include_global_indexes=False, pressure=None, commit=None)
     receipt = validate_lane_receipt(resolve_storage_lane("compact_checkpoints")(req))
     assert 0 <= receipt["items"] <= 128 and 0 <= receipt["bytes"] <= 8 << 20
@@ -123,7 +143,7 @@ def test_fresh_process_resumes_k0_cursor_and_finishes(tmp_path, channel):
             break
     mid = _files(home)
     # Always execute a fresh child, even when the baseline's first cycle makes zero progress.
-    code = (
+    code = _PAGE_PATCH + (
         "from pathlib import Path; import sys; "
         "from agent_py_agent.tests.test_fr_compact_legacy_pointers import _owner, _one_persisted, _files; "
         "h=_owner(Path(sys.argv[1]),sys.argv[2],new=False); "
@@ -227,7 +247,7 @@ def test_crash_after_unlink_recovers_one_exact_retirement(tmp_path, channel):
     h = _owner(root, channel, new=True)
     _seed(h, 14)
     _activate_marker(h)
-    code = """
+    code = _PAGE_PATCH + """
 from importlib.util import find_spec
 import os, sys
 from pathlib import Path
