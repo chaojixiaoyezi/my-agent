@@ -76,6 +76,22 @@ def recover_stopped_wal(roots, fence, confirm_scope):
     check()
 
 
+def restore_memory_migration_backups(roots, check):
+    """The stopped, fenced handoff materializes only archives named by current journals."""
+    from ..memory_store.migration_backup_pack import restore_handoff_packs
+    from .owner_resolver import canonical_owner_home_ref
+
+    def owners(root):
+        for target in inventory.discover_runtime_db_targets(root):
+            try:
+                canonical_owner_home_ref(root, target.owner_home)
+            except ValueError:
+                continue  # direct/legacy runtime DB locations are not separate owner homes
+            yield target.owner_home
+
+    restore_handoff_packs(roots, check, owners)
+
+
 def _inventory(roots, *, readonly_shm=False):
     result = {}
     for target in inventory._discover_targets_for_roots(roots):

@@ -171,6 +171,14 @@ def owner_identity_from_owner_id(owner_id: str) -> OwnerIdentity:
     raise ValueError('owner_id 必须是 local/<id> 或 providers/<provider>/users|groups/<id>')
 
 
+def canonical_owner_home_ref(root: Path, owner: Path) -> str:
+    """Authenticate the canonical *shape* without creating or opening the owner."""
+    identity = owner_identity_from_owner_id(owner.relative_to(root / "owners").as_posix())
+    if _owner_home_dir(root, identity) != owner:
+        raise ValueError("owner home is not canonical")
+    return owner.relative_to(root).as_posix()
+
+
 def owner_identity_from_config(config: Any) -> OwnerIdentity:
     provider = safe_path_segment(getattr(config, "my_agent_owner_provider", "local"))
     kind = safe_path_segment(getattr(config, "my_agent_owner_kind", "main"))

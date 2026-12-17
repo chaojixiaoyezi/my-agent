@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import shutil
+import sqlite3
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -260,11 +261,20 @@ class _MigrationServiceCore:
                     backup_dir=str(marker.get("backup_dir") or ""),
                 )
             run_id = _migration_run_id(snapshot.fingerprint)
-            backup_dir = self.backups_root / run_id
-            backup_map = self._backup(snapshot, backup_dir)
+            # Only a genuinely absent marker and an empty, error-free snapshot have no
+            # canonical writes to roll back. An empty legacy directory is itself a finding.
+            noop = not snapshot.findings and not marker and not os.path.lexists(self.marker_path)
+            backup_dir = None if noop else self.backups_root / run_id
+            backup_ref = str(backup_dir) if backup_dir is not None else ""
+            backup_map = self._backup(snapshot, backup_dir) if backup_dir is not None else {}
             try:
-                self._prepare_journal(snapshot, run_id, backup_dir)
-                counters = self._apply_snapshot(snapshot, backup_dir)
+                if backup_dir is None:
+                    _assert_snapshot_unchanged(snapshot)
+                    counters = dict(migrated_candidates=0, migrated_daily_events=0,
+                                    removed_legacy_long_term=0, archived_sources=0)
+                else:
+                    self._prepare_journal(snapshot, run_id, backup_dir)
+                    counters = self._apply_snapshot(snapshot, backup_dir)
                 write_json_file_atomic(
                     self.marker_path,
                     {
@@ -272,7 +282,7 @@ class _MigrationServiceCore:
                         "status": "complete",
                         "run_id": run_id,
                         "source_fingerprint": snapshot.fingerprint,
-                        "backup_dir": str(backup_dir),
+                        "backup_dir": backup_ref,
                         "completed_at": _utc_now(),
                         # 记录本次确认过的遗留目录位置：下次稳态判断按点名复查这些位置，
                         # 不再为了重新发现它们而递归遍历整棵 owner home。
@@ -282,8 +292,8 @@ class _MigrationServiceCore:
                     },
                 )
             except Exception as exc:  # noqa: BLE001 - rollback must cover every migration failure.
-                rollback_errors = self._restore_backup(backup_map)
-                if not rollback_errors:
+                rollback_errors = self._restore_backup(backup_map) if backup_dir is not None else []
+                if backup_dir is not None and not rollback_errors:
                     self._discard_journal()
                 errors = [
                     MemoryMigrationError(
@@ -299,11 +309,12 @@ class _MigrationServiceCore:
                     already_current=False,
                     findings=snapshot.findings,
                     errors=tuple(errors),
-                    backup_dir=str(backup_dir),
+                    backup_dir=backup_ref,
                     marker_path=str(self.marker_path),
                     run_id=run_id,
                 )
-            self._discard_journal()
+            if backup_dir is not None:
+                self._discard_journal()
             return MemoryMigrationReport(
                 schema_version=MEMORY_MIGRATION_SCHEMA_VERSION,
                 applied=True,
@@ -313,7 +324,7 @@ class _MigrationServiceCore:
                 migrated_daily_events=counters["migrated_daily_events"],
                 removed_legacy_long_term=counters["removed_legacy_long_term"],
                 archived_sources=counters["archived_sources"],
-                backup_dir=str(backup_dir),
+                backup_dir=backup_ref,
                 marker_path=str(self.marker_path),
                 run_id=run_id,
             )
@@ -786,6 +797,15 @@ class _MigrationRecoveryMixin:
             return None, [error]
         if journal is None:
             return None, []
+        from .migration_backup_pack import restore_pending_pack
+
+        try:
+            restore_pending_pack(Path(self.home.root), self.owner_home, journal)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+            return None, [MemoryMigrationError(
+                "MEMORY_MIGRATION_RECOVERY_PENDING", str(self.journal_path),
+                f"unfinished migration backup cannot be verified: {type(exc).__name__}",
+            )]
         states, error = self._journal_formal_states(journal)
         if error is not None:
             return None, [error]

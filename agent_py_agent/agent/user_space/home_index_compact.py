@@ -993,10 +993,14 @@ def _compaction_sweep_due(lane: dict, current: float) -> bool:
 #   - 陈旧暂存（含旧版各 owner 通道漂下的组）按原锁+年龄双门一次 scandir 清扫，最多每个冷却期一次；新一轮开扫时
 #     compact_index_page 另会清扫本文件，本通道在压的 token 不清。
 # 函数用途: 推进一页宿主级共享索引压缩并返回存储通道回执；状态落 global_index/compaction_lane.json。
-def run_global_index_compaction_slice(home, *, now: float | None = None, config=None) -> dict:
+def run_global_index_compaction_slice(home, *, now: float | None = None, config=None, memory_backups=False) -> dict:
     from contextlib import ExitStack
 
-    from ..common.json_io import locked_json_path, write_json_file_atomic_unlocked
+    from ..common.json_io import (
+        locked_json_path,
+        write_json_file_atomic_unlocked,
+        write_private_json_file_atomic_unlocked,
+    )
     from ..memory_store.retention_scan_budget import RetentionScanBudget
     from .storage_lanes import StorageLaneBudget
 
@@ -1007,8 +1011,12 @@ def run_global_index_compaction_slice(home, *, now: float | None = None, config=
     targets = {Path(getattr(home, attr)).name: Path(getattr(home, attr)) for attr in _GLOBAL_INDEX_ATTRS}
     state_path = index_dir / _COMPACTION_LANE_STATE_NAME
     current = float(now if now is not None else time.time())
-    _, lane = _read_compaction_lane(state_path, targets)
-    if not (lane['cursor'] or _compaction_sweep_due(lane, current)
+    from .owner_maintenance import memory_backup_due, run_memory_backup_page
+
+    stored, lane = _read_compaction_lane(state_path, targets)
+    backup = stored.get('memory_backup', {})
+    if not (memory_backups and memory_backup_due(home, backup, current)
+            or lane['cursor'] or _compaction_sweep_due(lane, current)
             or _next_due_index(targets, lane['failed'], current) is not None):
         return receipt
     with ExitStack() as stack:
@@ -1054,7 +1062,15 @@ def run_global_index_compaction_slice(home, *, now: float | None = None, config=
         active = {'file': name, 'cursor': receipt['cursor']} if receipt['cursor'] else {}
         payload = {'schema_version': _COMPACTION_LANE_SCHEMA, 'file': active.get('file', ''),
                    'cursor': active.get('cursor', {}), 'swept_at': lane['swept_at'], 'failed': failed}
+        backup = stored.get('memory_backup', {})
+        if memory_backups and name is None and memory_backup_due(home, backup, current):
+            backup = run_memory_backup_page(home, backup, current, RetentionScanBudget.default(config))
+        if backup:
+            payload['memory_backup'] = backup
         if payload != stored:
-            write_json_file_atomic_unlocked(state_path, payload)
+            # Migration cursors can carry owner paths. Do not expose those in a
+            # formerly ordinary 0644 index-sweep cursor, even under a private home.
+            writer = write_private_json_file_atomic_unlocked if backup else write_json_file_atomic_unlocked
+            writer(state_path, payload)
         receipt['cursor'] = active
         return receipt

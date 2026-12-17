@@ -779,6 +779,11 @@ def rollback(args, *, prefix=None, expected=None):
         step, reason = "export", "export_failed"
         batch.recover_stopped_wal(roots, fence, confirm_scope)
         confirm_scope()
+        def check_backup_handoff():
+            confirm_scope()
+            fence.check()
+
+        batch.restore_memory_migration_backups(roots, check_backup_handoff)
         try:
             frozen = batch.freeze(roots)
         except batch.DeltaPending:

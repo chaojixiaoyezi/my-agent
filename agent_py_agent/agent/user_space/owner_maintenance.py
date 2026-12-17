@@ -161,6 +161,20 @@ def refresh_owner_asset_usage(agent: object, home: MyAgentHomePaths, *, now: flo
     return refresh_owner_usage_if_due(home, interval_seconds=interval, now=now)
 
 
+def memory_backup_due(home, cursor, now):
+    from ..memory_store.migration_backup_pack import due
+
+    return due(home, cursor, now)
+
+
+def run_memory_backup_page(home, cursor, now, budget):
+    """Shared backup root: one bounded gateway election for all source-owner lanes."""
+    from ..memory_store.migration_backup_pack import advance
+    from .owner_resolver import canonical_owner_home_ref
+
+    return advance(home, cursor, now, budget, canonical_owner_home_ref)
+
+
 # LLM: 共享 global_index 的物理压缩是宿主级唯一通道：没有 Gateway 的 CLI 也要能把它推完，所以每次到点都在任何 owner 的
 #   maintenance.json 锁之外推进一页，与 Gateway 共用同一份游标和同一把非阻塞选举锁（拿不到即跳过，不重复做），不受本 owner
 #   retention.json 到期约束。普通失败只隔离，不改变 owner 维护的到期判断与返回值；两类执行合同错误照原规矩上抛。
