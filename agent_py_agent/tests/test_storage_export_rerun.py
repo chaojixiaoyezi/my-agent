@@ -69,14 +69,15 @@ def test_empty_export_is_read_only(store, capsys, completed):
     assert (rc, last["reason"]) == (0, expected)
     assert _tree(store.home) == before
     assert [row["step"] for row in steps] == wiring.STEPS
-    assert "无需" in last["message"] and "short_bodies" not in steps[2]
+    notice = "无需重复导回" if completed else "没有待导回的用户。"
+    assert notice in last["message"] and "short_bodies" not in steps[2]
     if completed:
         assert {k: last[k] for k in receipt} == receipt
     else:
         assert not {"owners", "at", "batch"}.intersection(last)
     assert wiring.main(_CMD) == 0
     text = capsys.readouterr().out.splitlines()[-1]
-    assert expected in text and "无需" in text
+    assert expected in text and notice in text
     if completed:
         assert all(str(value) in text for value in receipt.values())
     assert _tree(store.home) == before
