@@ -194,6 +194,35 @@ def test_raw_only_multi_page_stock_finishes_with_one_clean_circuit(home):
     assert all(not _sidecar(p).exists() for p in raws) and _snapshot(raws) == original
 
 
+def test_public_continuation_honors_new_task_hold_on_the_same_owner(home):
+    import json
+
+    from agent_py_agent.agent.common.json_io import write_json_file_atomic
+
+    raws = [append_raw_event(home.owner_home_dir, RawMemoryEvent(
+        event_id=f"sample-{i}", session_id="ordinary", created_at=f"{TODAY - timedelta(days=10 + i)}T12:00:00Z"))
+        for i in range(8)]
+    before = _snapshot(raws)
+    now = NOW.timestamp()
+    marker = home.owner_data_dir / "maintenance.json"
+    assert owner_maintenance.run_owner_retention_if_due(home, now=now).ran
+    assert json.loads(marker.read_text())["daily_archive_locks"]["partial"]
+    current = sum(_sidecar(p).exists() for p in raws)
+    # Ordinary public tick reuses its light continuation rather than starting a new retention plan.
+    follow = owner_maintenance.run_owner_retention_if_due(home, now=now + 1)
+    assert follow.ran and follow.carried and sum(_sidecar(p).exists() for p in raws) < current
+    still_present = {p for p in raws if _sidecar(p).exists()}
+    assert still_present
+    # An ordinary policy edit invalidates the prior cursor's authority, even though the new
+    # hold is task-specific (not the global top-level legal_hold marker).
+    policy_file = home.owner_retention_json
+    policy = json.loads(policy_file.read_text())
+    write_json_file_atomic(policy_file, {**policy, "legal_hold_task_ids": ["ordinary-hold"]})
+    assert owner_maintenance.run_owner_retention_if_due(home, now=now + 2).ran
+    assert {p for p in raws if _sidecar(p).exists()} == still_present and _snapshot(raws) == before
+    assert json.loads(marker.read_text())["daily_archive_locks"]["kept"].get("policy_unverified") == 1
+
+
 def _telemetry(home, day, monkeypatch):
     import time
 
@@ -234,9 +263,9 @@ def test_last_hour_activity_keeps_all_three_locks(home, monkeypatch, source):
 
 
 def test_large_history_uses_native_catalog_and_does_not_change_telemetry(home, monkeypatch):
-    day = TODAY - timedelta(days=32)
+    day = TODAY - timedelta(days=80)
     trio, _ = _write(home, day, monkeypatch)
-    segments = [_telemetry(home, day + timedelta(days=i), monkeypatch) for i in range(27)]
+    segments = [_telemetry(home, day + timedelta(days=i), monkeypatch) for i in range(70)]
     telemetry = segments[0].parent.parent
     names_before = {p.relative_to(telemetry) for p in telemetry.rglob("*")}
     bodies = _snapshot(segments + [telemetry / ".telemetry.lock", telemetry / "task_calls.sqlite3"])

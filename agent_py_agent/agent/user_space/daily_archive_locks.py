@@ -21,8 +21,11 @@ _TELEMETRY = ("data", "telemetry")
 _SEGMENTS = (*_TELEMETRY, "task_calls_segments")
 _LATEST = ("latest_context_bundle.json", "latest_context_bundle.md")
 # Bounded total discovery, per-day proof and time for this owner, not per workspace.
-_PAGE_NAMES, _DAY_GROUPS, _SEGMENT_NAMES = 24, 2, 24
-_PAGE_SECONDS, _FINISH_RESERVE = .025, .005
+_PAGE_NAMES, _DAY_GROUPS, _DAY_SEGMENTS = 24, 2, 24
+# A small directory name page is cheaper than opening a read-only catalog. Keep its byte/count
+# ceiling separate from the maximum number of actual segment identities we will certify.
+_SEGMENT_PAGE_NAMES, _SEGMENT_PAGE_BYTES = 64, 4096
+_PAGE_SECONDS, _MARKER_RESERVE, _FINISH_RESERVE = .025, .007, .005
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,12 +135,19 @@ class _Day:
         # telemetry publishers use this same physical flock (directory_lock.locked_private_directory).
         self.borrow(_TELEMETRY, parent, ".telemetry")
         prefix = f"day-{self.day}-"
+        name_bytes = matches = 0
         with os.scandir(fd) as entries:
-            for k, entry in enumerate(islice(entries, _SEGMENT_NAMES + 1)):
-                if k >= _SEGMENT_NAMES:
+            for k, entry in enumerate(islice(entries, _SEGMENT_PAGE_NAMES + 1)):
+                name_bytes += len(os.fsencode(entry.name)) + 1
+                if k >= _SEGMENT_PAGE_NAMES or name_bytes > _SEGMENT_PAGE_BYTES:
                     self.observe_indexed_segments(fd, prefix)
                     return
+                if not k % 8 and time.monotonic() + _FINISH_RESERVE >= self.deadline:
+                    raise _YieldDay
                 if entry.name.startswith(prefix):
+                    matches += 1
+                    if matches > _DAY_SEGMENTS:
+                        raise _KeepDay("unproved_segment_inventory")
                     info = _info(fd, entry.name)
                     if info is None or not _regular(info) or info.st_mtime_ns > self.cutoff:
                         raise _KeepDay
@@ -158,11 +168,11 @@ class _Day:
             n = 0
             for bucket in (prefix[:-1], prefix[:-1] + ":heads"):
                 rows = db.execute("SELECT name, size, mtime_ns FROM segments INDEXED BY segment_bucket "
-                                  "WHERE bucket=? ORDER BY serial LIMIT ?", (bucket, _SEGMENT_NAMES + 1 - n))
+                                  "WHERE bucket=? ORDER BY serial LIMIT ?", (bucket, _DAY_SEGMENTS + 1 - n))
                 for name, size, mtime in rows:
                     n += 1
                     token = name.removeprefix(prefix).removesuffix(".jsonl") if isinstance(name, str) else ""
-                    if (n > _SEGMENT_NAMES or not (len(token) == 16 and token.isascii() and token.isdigit())
+                    if (n > _DAY_SEGMENTS or not (len(token) == 16 and token.isascii() and token.isdigit())
                             or name != prefix + token + ".jsonl"):
                         raise _KeepDay("unproved_segment_inventory")
                     info = _info(fd, name)
@@ -236,7 +246,7 @@ def settle_daily_archive_locks(home, cursor, *, now, ports):
     position = state.get("page") if isinstance(state.get("page"), dict) else {}
     today = datetime.fromtimestamp(now, UTC).date()
     cutoff = int((now - ports.grace_seconds) * 1_000_000_000)
-    until = time.monotonic() + _PAGE_SECONDS
+    until = time.monotonic() + _PAGE_SECONDS - _MARKER_RESERVE
     next_page = until - _FINISH_RESERVE
     retired = scanned = 0
     seen, kept = set(), {}
@@ -258,7 +268,8 @@ def settle_daily_archive_locks(home, cursor, *, now, ports):
         return raw and count > 0
 
     try:
-        while scanned < _PAGE_NAMES and len(seen) < _DAY_GROUPS and time.monotonic() < next_page:
+        while (not retired and scanned < _PAGE_NAMES and len(seen) < _DAY_GROUPS
+               and time.monotonic() < next_page):
             directory = _AUDIT if kind == "audit" else _BUNDLES
             names, new_position, end = ports.directory_page(root, parts + directory, position, 1,
                                                           deadline=next_page, visit=visit)

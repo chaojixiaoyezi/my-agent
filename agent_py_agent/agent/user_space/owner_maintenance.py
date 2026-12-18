@@ -925,11 +925,13 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
             previous = {**previous, 'local_store_fts_upgrade': projection}
         daily_due = _daily_cleanup_due(home.owner_home_dir, previous, current)
         archive_cursor = _partial_store_cursor(previous, 'daily_archive_locks')
-        if not daily_due and archive_cursor is None and _quota_only_continuation_due(home.owner_home_dir, previous, current):
+        if (not daily_due and _quota_only_continuation_due(home.owner_home_dir, previous, current)
+                and (archive_cursor is None or (_retention_policy_matches(home.owner_home_dir, previous)
+                                                and previous.get('legal_hold') is False))):
             return _run_quota_continuation_slice(
                 state_path, home, previous, current,
                 quota_max_ms=quota_max_ms, quota_max_entries=quota_max_entries,
-                config=config, include_global_indexes=include_global_indexes)
+                config=config, include_global_indexes=include_global_indexes, archive_cursor=archive_cursor)
         retention = _call_retention_callback(
             apply_owner_retention,
             home,
@@ -2133,7 +2135,8 @@ def _advance_candidate_read_index(home, commit_transition, *, config=None, raise
 # LLM: 在日周期内仅推进配额对账或剩余storage_maintenance适配器并刷新宿主目录行，不重跑apply_owner_retention与七项日维护步骤。
 # 函数用途: 执行日周期内的轻量续扫片并原子更新maintenance.json。
 def _run_quota_continuation_slice(state_path, home, previous, current, *,
-                                  quota_max_ms=None, quota_max_entries=None, config=None, include_global_indexes=False):
+                                  quota_max_ms=None, quota_max_entries=None, config=None, include_global_indexes=False,
+                                  archive_cursor=None):
     from types import SimpleNamespace
 
     from .home_retention import maintenance_fence, require_maintenance_fence
@@ -2175,6 +2178,11 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
     applied = not pin_pending and previous.get('apply_outcome') == 'applied' and not previous.get('legal_hold')
     own_store = SimpleNamespace(load_errors=tuple(previous.get('load_errors') or ()),
                                 legal_hold=bool(previous.get('legal_hold', False)))
+    # Only the ordinary owner writer passes this cursor, with the same decision fence and an
+    # unchanged policy fingerprint. The page still reloads THIS owner's policy/holds before
+    # borrowing any file; no old cursor or carried 'applied' bit confers deletion authority.
+    if archive_cursor is not None:
+        auxiliary['daily_archive_locks'] = _daily_archive_lock_page(home, own_store, current, archive_cursor)
     local_cursor = _partial_store_cursor(previous, 'local_store_events_maintenance')
     if local_cursor is not None and (applied or _own_store_deletion_safe(own_store, home)):
         auxiliary['local_store_events_maintenance'] = _run_owner_event_slice(
