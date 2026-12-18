@@ -43,6 +43,7 @@ from .store_wake_publication import (
     _stable_signal,
     ordinary_wake_responsibility_guard,
     session_task_identity,
+    settled_monitor_roots_unreferenced,
     signal_responsibility_guard,
 )
 
@@ -804,9 +805,17 @@ def _monitor_pair(scope, path, since, *, recovering=False):
     if (not _timestamp(signal.created_at) or signal.created_at < since or signal.handled_at < since
             or signal.reason != 'scheduled_job_due' or not signal.dedupe_key):
         raise _Keep('monitor_outside_generation')
-    if recovering and any(scope.info(location / path.name) for location in (scope.storage.wake_queue_dir / 'urgent',
-            scope.storage.wake_queue_dir / 'normal', scope.storage.wake_quarantine_dir)):
-        raise _Keep('monitor_pending')
+    if recovering:  # All checks below run under the same publication and leaf guards as the unlink.
+        if any(scope.info(location / path.name) for location in (scope.storage.wake_queue_dir / 'urgent',
+                scope.storage.wake_queue_dir / 'normal', scope.storage.wake_quarantine_dir,
+                scope.storage.wake_quarantine_archive_dir)):
+            raise _Keep('monitor_other_canonical')
+        if (scope.info(scope.storage.wake_task_index_path) is None
+                or not settled_monitor_roots_unreferenced(scope.storage, signal,
+                                                          should_yield=lambda: scope.budget.remaining_ms() <= 0)):
+            if scope.budget.remaining_ms() <= 0:
+                raise _SliceEnd
+            raise _Keep('monitor_referenced_or_index_unknown')
     dedupe = scope.storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key)
     try:
         match, di = scope.dedupe_candidate(signal, published_only=True)  # Original frozen identity and retain_handled.

@@ -181,3 +181,53 @@ def test_clean_sweep_skips_handled_directories_on_100_positive_budget_ticks(tmp_
         req, receipt = visit(req, busy, f'idle-{i}')
         assert 0 < receipt['items'] <= LIMIT  # the independent, busy primary GC still works
     assert not opened
+
+
+@pytest.mark.parametrize('provider', ['local', 'feishu'])
+@pytest.mark.parametrize('crossing', ['both_retired', 'new_publication', 'only_handled_missing'])
+def test_receipt_reader_crosses_a_settled_monitor_retirement(tmp_path, provider, crossing, monkeypatch):
+    from agent_py_agent.agent.conversation import store_wake_publication as publication
+    from agent_py_agent.agent.runtime_errors import DataCorruptionError
+
+    _, store, request = layout(tmp_path / 'home', provider)
+    pair = publish(store, 'read', START + 1)
+    key = 'fixture-run-read'
+    actual = publication._installed_signal
+    crossed = []
+    replacement = []
+
+    def read_after_maintenance(storage, frozen):
+        if not crossed:
+            crossed.append(frozen.wake_signal_id)
+            if crossing == 'only_handled_missing':
+                pair[0].unlink()  # Synthetic one-sided storage fault, not a successful retirement.
+            else:
+                # The reader already loaded the first receipt. Let the real original 14-day
+                # retirement finish before its next canonical read, without a thread or a sleep.
+                req = replace(request, now=START + 16 * DAY, cursor={})
+                for _ in range(96):
+                    rep = validate_lane_receipt(maintain_conversation_ledgers_lane(req))
+                    req = replace(req, cursor=rep['cursor'])
+                    if not pair[0].exists() and not pair[2].exists():
+                        break
+                assert not pair[0].exists() and not pair[2].exists()
+                if crossing == 'new_publication':
+                    replacement.append(store.wakes.raise_signal({
+                        'thread_id': 'fixture-thread', 'reason': 'scheduled_job_due',
+                        'dedupe_key': key, 'now': START + 16 * DAY + 1,
+                    }))
+        return actual(storage, frozen)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(publication, '_installed_signal', read_after_maintenance)
+        if crossing == 'only_handled_missing':
+            with pytest.raises(DataCorruptionError, match='published wake signal is missing'):
+                publication.published_signal(store.storage, 'fixture-thread', key)
+            assert pair[2].is_file()
+        else:
+            result = publication.published_signal(store.storage, 'fixture-thread', key)
+            if crossing == 'both_retired':
+                assert result is None and not store.wakes.pending()
+            else:
+                assert result == replacement[0] and result.wake_signal_id != crossed[0]
+    assert len(crossed) == 1

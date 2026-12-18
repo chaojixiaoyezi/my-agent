@@ -345,6 +345,33 @@ def _root_index_state(storage):
     return 'rebuild'
 
 
+def settled_monitor_roots_unreferenced(storage, signal, *, should_yield):
+    """Read the publisher's exact root keys in one complete, nonblocking read snapshot."""
+    # Positive source: _index_signal binds these (root, wake_id) keys for an ordinary monitor.
+    # No database, an incomplete upgrade, busy/corrupt index or exhausted page cannot prove absence.
+    roots = {key for key in (signal.root_task_id, signal.source_agent_id) if key}
+    try:
+        with closing(_task_index_connection(storage, blocking=False)) as conn:
+            conn.set_progress_handler(lambda: int(should_yield()), 128)
+            conn.execute("BEGIN")
+            if dict(conn.execute("SELECT key,value FROM metadata LIMIT 3")) != {
+                    "schema": "wake-task-locators.v2", "coverage": "complete"}:
+                return False
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND "
+                                                     "name IN ('root_locators','locators','root_upgrade') LIMIT 3")}
+            if tables != {"root_locators", "locators"}:
+                return False
+            keys = list(conn.execute("SELECT name,pk FROM pragma_table_info('root_locators') "
+                                     "WHERE pk>0 ORDER BY pk LIMIT 3"))
+            if [tuple(row) for row in keys] != [("root", 1), ("wake_id", 2)]:
+                return False
+            return not should_yield() and all(conn.execute(
+                "SELECT 1 FROM root_locators WHERE root=? AND wake_id=? LIMIT 1",
+                (root, signal.wake_signal_id)).fetchone() is None for root in roots)
+    except (OSError, sqlite3.Error, RecoverableRuntimeError):
+        return False
+
+
 def _start_root_cursor(conn):
     conn.execute('CREATE TABLE root_upgrade (part INTEGER, cookie TEXT, generation TEXT)')
     conn.execute("INSERT INTO root_upgrade VALUES(0,'','')")
@@ -818,6 +845,17 @@ def published_signal(storage: ConversationStorage, thread_id: str, key: str) -> 
     if record["phase"] == "prepared":
         return None
     signal = _installed_signal(storage, frozen)
+    if signal is None and frozen.reason == "scheduled_job_due" and not record["retain_handled"]:
+        # A permitted retirement unlinks dedupe before handled. Re-read the exact pair once:
+        # both absent is now an ordinary missing receipt, not evidence that anything must be sent.
+        # A still-published record needs its own verified body, including a newly published generation.
+        latest = _read_record(path)
+        if latest is None:
+            if _installed_signal(storage, frozen) is None:
+                return None
+        elif latest.get("phase") == "published":
+            _, current = _frozen_pair(latest, thread_id, key)
+            signal = _installed_signal(storage, current)
     if signal is None:
         raise DataCorruptionError("published wake signal is missing", record_family="conversation.wakes",
                                   invariant="published_wake_missing", record_key=frozen.wake_signal_id)
