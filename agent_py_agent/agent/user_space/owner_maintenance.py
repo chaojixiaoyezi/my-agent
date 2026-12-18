@@ -1176,7 +1176,7 @@ def _pending_derived_index(home, retention, previous, current):
     # decisions still use the original planner; this path only fills its index.
     from ..local_storage.fts_upgrade import current_tick_budget
 
-    if (current_tick_budget() is None or not getattr(retention, "scan_partial", False)
+    if (current_tick_budget() is None or not retention.scan_partial
             or not retention.applied or retention.load_errors or not _own_store_deletion_safe(retention, home)):
         return {"executed": False, "reason": "retention_not_safe"}
     return _prune_local_store_derived_records(home.owner_home_dir, now=datetime.fromtimestamp(current, timezone.utc),
