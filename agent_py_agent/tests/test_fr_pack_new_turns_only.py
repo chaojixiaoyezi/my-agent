@@ -427,6 +427,7 @@ def test_rollback_hides_packed_new_turns_and_reupdate_reads_everything(tmp_path,
                and r["memory_error"] == "missing_context_bundle" for r in seen[2:]), seen
     # 旧版继续聊天写新回合、跑自己的 owner 维护：不报错，分片与旧存量原样。
     between = _old(release, env, "write", rid="between")["keys"]
+    between_bodies = {key: (env.root / key).read_bytes() for key in between}
     assert _old(release, env, "maintain", now=time.time() + GRACE)["ran"]
     assert _segments(env.root) == parts
     assert _stat(old_leaves) == old_before
@@ -441,4 +442,7 @@ def test_rollback_hides_packed_new_turns_and_reupdate_reads_everything(tmp_path,
     # 再维护：回退期间写的回合晚于启用时刻，照样打包；旧存量仍不动。
     _maintain(env, time.time() + 2 * GRACE + 120)
     assert _stat(old_leaves) == old_before
-    assert all(read_turn_file(env.root / key) is not None for key in between)
+    # 新版逐字节读回：已打包的新回合，和回退期间旧版写的回合（无论此时已打包还是仍是原件）。
+    for path, data in [*new_bodies.items(), *((env.root / key, data) for key, data in between_bodies.items())]:
+        found = read_turn_file(path)
+        assert found is not None and found.data == data, path
