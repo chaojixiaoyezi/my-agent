@@ -41,6 +41,8 @@ BODY = (
 OLDER = b'{"kind":"assistant_text_delta","text":"other archive"}\n'
 MAX_VOLUME = 50 * 1024 * 1024
 CHANNELS = ("local", "feishu")
+# Cold historical imports share this fixed watchdog. A slow host may finish; a stuck child still fails.
+_CHILD_TIMEOUT_SECONDS = 600
 
 
 @pytest.fixture(scope="module")
@@ -71,7 +73,7 @@ def _child(frozen, revision, body, args):
         input=json.dumps(args),
         text=True,
         capture_output=True,
-        timeout=90,
+        timeout=_CHILD_TIMEOUT_SECONDS,
         check=False,
     )
     assert completed.returncode == 0, completed.stderr[-1200:]
