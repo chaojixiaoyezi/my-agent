@@ -14,6 +14,7 @@ from ..common.json_io import (
 )
 from ..memory_archive.compact_tool_output_refs import tool_output_source_refs
 from .run_workspace import _identity_values
+from .turn_file_source import LooseFirstTurnFile
 
 
 @dataclass(frozen=True)
@@ -86,10 +87,8 @@ def _tool_index_window(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     window = {"index_paths": tuple(Path(item) for item in marks)} if exact else {}
     if not isinstance(marks, dict):
         return window
-    from . import turn_file_mtime_ns
-
     try:
-        since = since if type(since) is int else turn_file_mtime_ns(path)
+        since = since if type(since) is int else _bundle_source(path).mtime_ns()
     except OSError:
         return window
     payload["tool_index_since_ns"] = since
@@ -100,11 +99,19 @@ def _has_scope(scope: dict[str, str]) -> bool:
     return any(scope.values())
 
 
-def _read_bundle_report(path: Path) -> JsonObjectReadReport:
-    from . import TurnFileSource
+def _packed_bundle(path: Path):
+    # SA-5 的同一读口：散件不在才需要装入月段存储；坏件与其它 IO 错误照常报告。
+    from . import read_packed_turn_file
 
-    # 长回合收尾时本包可能已结算打包：原件缺失读月段原字节，回写仍落回原路径。
-    return read_json_object_report(TurnFileSource(path), context="context_bundle_artifacts.context_bundle")
+    return read_packed_turn_file(path)
+
+
+def _bundle_source(path: Path) -> LooseFirstTurnFile:
+    return LooseFirstTurnFile(path, _packed_bundle)
+
+
+def _read_bundle_report(path: Path) -> JsonObjectReadReport:
+    return read_json_object_report(_bundle_source(path), context="context_bundle_artifacts.context_bundle")
 
 
 # LLM: 回写快照必须与首写同口径（私有 0600、temp+replace 原子），崩溃不留下半截 JSON；返回文本供 latest 复用。

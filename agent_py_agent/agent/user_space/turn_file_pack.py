@@ -33,6 +33,7 @@ from ..local_storage.segment_store import SegmentStore
 from ..local_storage.stream_frames import SegmentError, SegmentRecord
 from . import owner_state as k0
 from .home_layout import safe_task_slug
+from .turn_file_source import LooseFirstTurnFile
 
 # 每轮上下文包与运行事实结算后，再等多久才由 owner 维护打包进本户月段并删除原件及其锁。
 TURN_FILE_PACK_GRACE_SECONDS = 3600
@@ -74,34 +75,17 @@ class TurnFile:
         return str(self.path)
 
 
-class TurnFileSource:
-    """原件在就按原读者同一 read_bytes 读原件；原件缺失才读打包件，都没有仍抛 FileNotFoundError。"""
+def _current_packed_turn_file(path):
+    return read_packed_turn_file(path)
 
-    __slots__ = ("path",)
+
+class TurnFileSource(LooseFirstTurnFile):
+    """保留原构造口和读者；即使先构造，也只在散件缺失时查找打包原件。"""
+
+    __slots__ = ()
 
     def __init__(self, path: str | Path):
-        self.path = Path(path)
-
-    def read_bytes(self) -> bytes:
-        try:
-            return self.path.read_bytes()
-        except FileNotFoundError:
-            found = read_packed_turn_file(self.path)
-            if found is None:
-                raise
-            return found.data
-
-    def exists(self) -> bool:
-        if self.path.exists():
-            return True
-        try:
-            return read_packed_turn_file(self.path) is not None
-        except OSError:
-            # 打包件在但读不了：交给读取方报告结构化错误，不当成缺失。
-            return True
-
-    def __str__(self) -> str:
-        return str(self.path)
+        super().__init__(path, _current_packed_turn_file)
 
 
 def read_turn_file(path: str | Path) -> TurnFile | None:
@@ -220,14 +204,7 @@ def read_packed_bytes(path: str | Path) -> bytes:
 
 def turn_file_mtime_ns(path: str | Path) -> int:
     """原件取 stat；原件缺失取打包件记录的原 mtime_ns；都没有抛 FileNotFoundError。"""
-    path = Path(path)
-    try:
-        return path.stat().st_mtime_ns
-    except FileNotFoundError:
-        found = read_packed_turn_file(path)
-        if found is None:
-            raise
-        return found.mtime_ns
+    return TurnFileSource(path).mtime_ns()
 
 
 # ---- 打包 ----
