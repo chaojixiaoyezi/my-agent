@@ -314,7 +314,7 @@ def advance_page(io, root, cursor, now, *, items=_PAGE_NAME_COUNT, size=8 * 1024
                        else _reclaim_or_count(io, root, fd, name, now, counts, meter))
         except InterruptedError:
             raise
-        except FileNotFoundError:  # absent: the record left between listing and settling; nothing to settle or count
+        except FileNotFoundError:  # absent: the record (or the lock removed with it) left between listing and settling; nothing to settle or count
             return False
         except (OSError, sqlite3.Error) as exc:
             retry_soon |= (isinstance(exc, (BlockingIOError, TimeoutError)) or
