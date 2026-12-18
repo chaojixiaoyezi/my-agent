@@ -309,6 +309,11 @@ def test_a_late_stop_after_packing_writes_a_new_loose_revision_that_wins(tmp_pat
     assert [p for p in _files(env, ids) if p.exists()] == []
     assert _readers(env, ids) == after
     assert env.store.tasks.load(ids[0]).status == "cancelled"
+    # 原件和打包件都没有的任务：迟到写入口直接返回 None，不取锁、不留空锁文件。
+    ghost = env.store.storage.task_path("never-existed")
+    assert env.store.tasks.update_goal({"task_id": "never-existed", "goal": "Count red tiles"}) is None
+    assert env.store.tasks.append_continuation_ref({"task_id": "never-existed", "row": {"message_id": "m-2"}}) is None
+    assert not os.path.lexists(ghost) and not os.path.lexists(f"{ghost}.lock")
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
@@ -595,3 +600,71 @@ def test_rollback_hides_packed_runs_without_ghosts_or_reruns_and_reupdate_reads_
     assert _readers(env, ids) == before
     assert _heal(env) == 0
     assert _readers(env, ids) == before
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_ten_thousand_old_task_files_page_in_bounded_steps_and_a_new_run_still_packs(tmp_path, monkeypatch, channel):
+    """1 万个更新前写的旧任务文件（没有本版归属）：每拍只列有界个名字，续点每拍都前进（一开页就超时也前进），
+    新结算的运行在有界拍数内打包；旧件一个不动、一个不进月段。"""
+    pack = importlib.import_module(PACK)
+    env = _home(tmp_path, channel)
+    tasks = env.store.storage.task_path("probe").parent
+    tasks.mkdir(parents=True, exist_ok=True)
+    old = [tasks / f"old-{n:05}.json" for n in range(10_000)]
+    for path in old:
+        path.write_text(json.dumps({"task_id": path.stem, "thread_id": "thread-old", "goal": "old",
+                                    "status": "completed"}))
+    before = {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in old}
+    time.sleep(0.01)
+    _activate(env)
+    time.sleep(0.01)
+    new = [_run(env, n) for n in range(2)]
+    # 每拍实际列出的名字数：整目录列出排序（_sorted_names）与按物理续点领取（directory_page）都计入。
+    listed = [0]
+    real_sorted, real_page = pack._sorted_names, getattr(pack, "directory_page", None)
+
+    def sorted_spy(directory):
+        names = real_sorted(directory)
+        listed[-1] += len(names)
+        return names
+
+    monkeypatch.setattr(pack, "_sorted_names", sorted_spy)
+    if real_page is not None:
+        def page_spy(*args, **kwargs):
+            names, following, complete = real_page(*args, **kwargs)
+            listed[-1] += len(names)
+            return names, following, complete
+
+        monkeypatch.setattr(pack, "directory_page", page_spy)
+    page_limit = pack._TASK_RECORD_PACK_PAGE_ENTRIES
+    # 只按条数切页，忙机墙钟不改变拍数；超时仍前进另在下面单独核。
+    monkeypatch.setattr(pack, "_TASK_RECORD_PACK_PAGE_MS", 60_000)
+    now = time.time() + GRACE + 60
+    prior, seen = {}, []
+    for _ in range(len(old) // (page_limit - 1) + 4):
+        listed.append(0)
+        prior = pack.pack_task_records_slice(env.home, prior, now=now)
+        assert listed[-1] <= page_limit + 32, listed[-1]
+        if not prior.get("pending"):
+            break
+        assert prior.get("cursor") and prior["cursor"] not in seen
+        seen.append(prior["cursor"])
+    else:
+        pytest.fail("one pass over 10,000 old task files did not finish in a bounded number of ticks")
+    assert prior.get("packed", 0) + sum(1 for p in _files(env, new) if not p.exists()) > 0
+    assert [p for p in _files(env, new) if p.exists()] == []
+    assert len(seen) >= len(old) // page_limit
+    assert {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in old} == before
+    assert not [row for row in _rows(env) if "/old-" in row[1]] and len(_rows(env)) == 4
+    # 一开页就超时：每拍仍至少看一个名字，续点照样前进。
+    monkeypatch.setattr(pack, "_TASK_RECORD_PACK_PAGE_MS", 0)
+    prior = {"activated_ns": prior["activated_ns"]}
+    seen = []
+    for _ in range(3):
+        listed.append(0)
+        prior = pack.pack_task_records_slice(env.home, prior, now=now)
+        # 续点（物理位置或领到未看的名字）每拍都变：至少看了一个名字；一次最多再领 32 个。
+        assert prior.get("pending") and prior.get("cursor") and prior["cursor"] not in seen, prior
+        assert listed[-1] <= 32
+        seen.append(prior["cursor"])
+    assert listed[-3] >= 1 and len(seen[-1]["queue"]) < len(seen[0]["queue"])
