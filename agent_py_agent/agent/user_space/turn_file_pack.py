@@ -334,7 +334,7 @@ def _behind_latest_copy(mtime_ns, latest_ns):
 class _Page:
     def __init__(self, now, deadline, activated_ns):
         self.now, self.deadline, self.activated_ns = now, deadline, activated_ns
-        self.entries = self.bytes = 0
+        self.entries = self.bytes = self.kept = 0
         self.items: list[_Item] = []
         self.orphans: list[_Item] = []
 
@@ -399,7 +399,12 @@ def _bundle_discover(root, after, page, held):
                         bundle = _json(sibling.data)
                 elif read is not None and _behind_latest_copy(read[0].st_mtime_ns, latest_ns):
                     bundle = _json(read[1])
+            # absent: 列目录之后已被删掉：没有这一件
+            except FileNotFoundError:
+                read = None
+            # keep: kept 计数（回执 kept）；读不了的包件不打包，原件留在原处
             except OSError:
+                page.kept += 1
                 read = None
             if read is None or bundle is None or not _bundle_settled(root, bundle, page, held):
                 after = key
@@ -435,7 +440,9 @@ def _fact_discover(root, after, page, held):
             if os.path.lexists(facts / name / "task.json.lock") and not os.path.lexists(facts / name / "task.json"):
                 page.orphans.append(_Item(FACT_STREAM, parts, "task.json"))
             read = None
+        # keep: kept 计数（回执 kept）；读不了的事实不打包，原件留在原处
         except OSError:
+            page.kept += 1
             read = None
         payload = _json(read[1]) if read is not None else None
         if payload is None or not _fact_terminal(payload) or _held(payload, held) or not _new_turn(payload):
@@ -624,6 +631,7 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
         if reason:
             # 门未开或导回待办：续点不动，宽限后再看。
             return rest_for(TURN_FILE_PACK_GRACE_SECONDS, reason)
+    counts["kept"] += page.kept
     if bundle_done and fact_done:
         # 一轮走完：续点清零，到下一次宽限后的维护才再列目录。
         return {"activated_ns": cursor["activated_ns"], "resume_at": now + TURN_FILE_PACK_GRACE_SECONDS,
