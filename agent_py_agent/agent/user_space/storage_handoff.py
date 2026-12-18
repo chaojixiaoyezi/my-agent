@@ -8,7 +8,7 @@ import re
 import sqlite3
 import stat
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from itertools import chain
 from pathlib import Path
@@ -70,6 +70,44 @@ def _recover_stopped_db(path, check, *, workspace_parent=None):
         check()
 
 
+def _published_wal_epoch(owner, runtime_path):
+    """Read the independent runtime's published witness. A state DB cannot authenticate itself."""
+    _require(runtime_path == owner.path.parent / "runtime.db")
+    owner.check()
+    with control.runtime_snapshot(runtime_path, blocking=False, readonly_shm=True) as runtime:
+        ticket = state._ticket(runtime, owner)
+        _require(ticket and ticket.published and ticket.epoch.count(":") == 3)
+        # _ticket binds the physical owner, runtime inode, and private state DB dev/inode.
+        owner.state_file(ticket)
+    owner.check()
+    return ticket.epoch
+
+
+def _recover_stopped_owner_wal(target, fence, confirm_scope):
+    _require(type(fence) is ExportFence)
+    if target.scope not in ("primary", "owner") or control._state_absent(target.owner_home / state._FILE):
+        return
+    with state._owner(target.owner_home) as owner:
+        owner.check()
+        epoch = None
+
+        def check():
+            nonlocal epoch
+            confirm_scope()
+            fence.check()
+            observed = _published_wal_epoch(owner, target.db_path)
+            if epoch is None:
+                epoch = observed
+            _require(observed == epoch)
+            confirm_scope()
+            fence.check()
+
+        # The existing helper opens SQLite only for a single-sided pair, between two
+        # checks of the same main inode. Never bind from owner_header or infer an
+        # installed-but-unconfirmed replacement from its filename.
+        _recover_stopped_db(owner.path, check)
+
+
 def recover_stopped_wal(roots, fence, confirm_scope):
     """先在停服围栏内补齐单边日志；是否交接仍只由后续只读清单、代际和回执决定。"""
     def check():
@@ -88,6 +126,7 @@ def recover_stopped_wal(roots, fence, confirm_scope):
         _require(path == target.owner_home / "runtime.db" and any(path.is_relative_to(root) for root in roots))
         if inventory._verify_db_target_files(target):
             _recover_stopped_db(path, check)
+            _recover_stopped_owner_wal(target, fence, confirm_scope)
     check()
 
 
@@ -416,12 +455,45 @@ class CapacityProbeError(RuntimeError):
     """容量或挂载点不可核实，不能作为可延期的工作区读取错误。"""
 
 
+def _transient_capacity_read(exc):
+    """Only native contention and the read layer's precise WAL-coverage signal; never error text."""
+    from ..io.readonly_sqlite import ProjectionReadUnavailableError, wal_coverage_unavailable
+
+    if wal_coverage_unavailable(exc):
+        return True
+    if type(exc) is ProjectionReadUnavailableError:
+        cause = exc.__cause__
+        return (exc.reason == "sqlite_read_busy" and exc.retryable is True and exc.operation in ("open", "query")
+                and getattr(exc, "sqlite_cleanup_error", None) is None and isinstance(cause, sqlite3.Error)
+                and type(exc.sqlite_errorcode) is int and exc.sqlite_errorcode == getattr(cause, "sqlite_errorcode", None)
+                and state._sqlite_busy(cause))
+    return isinstance(exc, sqlite3.Error) and state._sqlite_busy(exc)
+
+
 @dataclass
 class ExportCapacity:
     """本次命令的内存估算；已读的按盘计入，待读的仅留原工作区见证。"""
     disks: dict[int, _Capacity] = field(default_factory=dict)
     deferred: list[tuple[Path, state.Row, str]] = field(default_factory=list)
     fr_plans: dict = field(default_factory=dict)
+    deferred_owners: int = 0
+    _samples: dict[int, _Capacity] = field(default_factory=dict, repr=False, compare=False)
+
+    @contextmanager
+    def owner_estimate(self):
+        """Merge only a complete owner's observation. Reuse per-device probes, not another owner's charges."""
+        part = ExportCapacity(_samples=self.disks)
+        yield part
+        for dev, delta in part.disks.items():
+            disk = self.disks.get(dev)
+            if disk is None:
+                self.disks[dev] = delta
+            else:
+                disk.output_bytes += delta.output_bytes
+                disk.output_files += delta.output_files
+                disk.rebind_peak = max(disk.rebind_peak, delta.rebind_peak)
+        self.deferred.extend(part.deferred)
+        self.fr_plans.update(part.fr_plans)
 
     def disk_for(self, root, *, refresh=None):
         from ..io.readonly_sqlite import _projection_directory
@@ -432,6 +504,8 @@ class ExportCapacity:
                 disk = self.disks.get(dev)
                 if refresh is not None:
                     _require(disk is refresh)  # 旧计数不可转记到另一个挂载点。
+                if disk is None and (sample := self._samples.get(dev)) is not None:
+                    self.disks[dev] = disk = replace(sample, output_bytes=0, output_files=0, rebind_peak=0)
                 if disk is None or refresh is not None:
                     vfs = _capacity_statvfs(root)
                     _require(vfs.f_bsize > 0 and vfs.f_frsize > 0
@@ -479,7 +553,7 @@ class ExportCapacity:
             confirm_scope()
             fence.check()
 
-        _require(type(fence) is ExportFence)
+        _require(type(fence) is ExportFence and not self.deferred_owners)
         check()
         # 不在停前账本上续加，复核中断也不会留下半个工作区的计数。
         complete = ExportCapacity(disks={dev: replace(d) for dev, d in self.disks.items()})
@@ -525,7 +599,7 @@ def _capacity_core(root, db, domain, phase, rows, disk_for):
     _require(not names)
 
 
-def _owner_capacity(root, plan, domains, *, raised, defer):
+def _owner_capacity(root, plan, domains, *, raised, defer, pre_stop):
     from ..local_storage.short_body_export import workspace_key
 
     disk_for = plan.disk_for
@@ -540,7 +614,7 @@ def _owner_capacity(root, plan, domains, *, raised, defer):
             owner.state_file(ticket)
             from .fr_export import count_capacity
 
-            count_capacity(db, owner, ticket, plan, raised=raised)
+            count_capacity(db, owner, ticket, plan, raised=raised, pre_stop=pre_stop)
             entries = db.execute("SELECT domain,layout_version,state,epoch FROM meta").fetchall()
             _require(entries)
             # 换库是串行的；同盘只付单户最大整库副本，不按旧主文件长度漏算 WAL 已提交的页。
@@ -570,25 +644,14 @@ def _owner_capacity(root, plan, domains, *, raised, defer):
 
 
 def _capacity_target(target):
-    from ..io.readonly_sqlite import _regular_file_stat, wal_coverage_unavailable
-
     if not inventory._verify_db_target_files(target):
         _require(control._state_absent(target.owner_home / state._FILE))
         return False
-    try:
-        with control.runtime_snapshot(target.db_path, blocking=False, readonly_shm=True) as db:
-            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone():
-                _require(control._state_absent(target.owner_home / state._FILE))
-                return False
-            return storage_headers(db)[1]
-    except Exception as exc:
-        # 停服后的既有 WAL 修复仍可用：若只是不知运行库是否已降代，按仍升代的整户正向清单计足。
-        # 不凭冷主件跳过该户；状态库仍须可核实，工作区只读快照可在停服后另核。
-        shm = _regular_file_stat(target.db_path.with_name(target.db_path.name + "-shm"), require_owner=True)
-        if not wal_coverage_unavailable(exc) and not (shm and shm.st_size == 0):
-            raise
-        _require(_regular_file_stat(target.owner_home / state._FILE, require_owner=True) is not None)
-        return True
+    with control.runtime_snapshot(target.db_path, blocking=False, readonly_shm=True) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone():
+            _require(control._state_absent(target.owner_home / state._FILE))
+            return False
+        return storage_headers(db)[1]
 
 
 def _has_fr(target):
@@ -609,7 +672,7 @@ def any_file_domains(roots):
     return any(_has_fr(target) for target in inventory._discover_targets_for_roots(roots))
 
 
-def export_capacity_plan(roots, *, pending=None, defer=True):
+def export_capacity_plan(roots, *, pending=None, defer=True, pre_stop=True):
     """显式停服前的瞬时容量估算；只从核实的安装根枚举，绝不把估算当作冻结授权。"""
     plan = ExportCapacity()
 
@@ -617,11 +680,25 @@ def export_capacity_plan(roots, *, pending=None, defer=True):
     domains = {d.name: d for d in registered}
     _require(len(domains) == len(registered))
     for target in inventory._discover_targets_for_roots(roots):
-        raised = _capacity_target(target)
-        if raised or (pending is not False and target.scope in ("primary", "owner")
-                      and not control._state_absent(target.owner_home / state._FILE)) or _has_fr(target):
-            _require(target.scope in ("primary", "owner"))
-            _owner_capacity(target.owner_home, plan, domains, raised=raised, defer=defer)
+        try:
+            raised = _capacity_target(target)
+            if raised or (pending is not False and target.scope in ("primary", "owner")
+                          and not control._state_absent(target.owner_home / state._FILE)) or _has_fr(target):
+                _require(target.scope in ("primary", "owner"))
+                with plan.owner_estimate() if pre_stop else nullcontext(plan) as part:
+                    _owner_capacity(target.owner_home, part, domains, raised=raised, defer=defer, pre_stop=pre_stop)
+        except (OSError, sqlite3.Error) as exc:
+            if not pre_stop or not _transient_capacity_read(exc):
+                raise
+            # A transient runtime read cannot hide an already detectable orphan or wrong owner file.
+            if not control._state_absent(target.owner_home / state._FILE):
+                _require(target.scope in ("primary", "owner"))
+                with state._owner(target.owner_home) as owner:
+                    owner.check()
+                    _require(owner.state_file() is not None)
+            # Never infer "not activated", generation, or domain absence from an unreadable runtime.
+            # No half-counts survive. Other owners may still prove a real space/inode shortage.
+            plan.deferred_owners += 1
     if plan.disks or pending is not False:
         for root in roots:
             directory = control._path(root).parent
@@ -636,6 +713,14 @@ def export_capacity_plan(roots, *, pending=None, defer=True):
     return plan
 
 
+def stopped_capacity_plan(roots, estimate, *, pending):
+    """Read only. An incomplete running count cannot authorize freezing, export or handoff."""
+    if estimate.deferred_owners or any_file_domains(roots):
+        # Detect FR born since the running check too. Stopped source reads never defer an owner.
+        return export_capacity_plan(roots, pending=pending, pre_stop=False)
+    return estimate
+
+
 def export_capacity(roots, *, pending=None):
     """完整只读估算：保持原来的元组和遇不可读即报错，不让调用方把部分清单当成总量。"""
-    return tuple(export_capacity_plan(roots, pending=pending, defer=False).disks.values())
+    return tuple(export_capacity_plan(roots, pending=pending, defer=False, pre_stop=False).disks.values())

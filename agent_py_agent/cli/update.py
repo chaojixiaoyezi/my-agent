@@ -47,7 +47,7 @@ def cmd_update(args, *, rehearsal=None) -> int:
                 _, summary, plan = _capacity_check(scope)
                 if reason == "storage_export_required":
                     capacity = summary
-                elif plan is not None and plan.deferred:
+                elif plan is not None and (plan.deferred or plan.deferred_owners):
                     capacity = "\n" + summary
             if not check_only and reason in ("storage_export_required", "storage_wal_incomplete"):
                 from .storage_export import rollback

@@ -214,13 +214,21 @@ def inventory(source, seen, *, disk_for=None, db=None):
     return replace(source, plan=journal.digest(schedule)), schedule
 
 
-def count_capacity(db, owner, ticket, plan, *, raised):
+def _count_source_capacity(db, source, seen, plan, *, pre_stop):
+    # Only this registered observer has no possible old-layout output. A running estimate
+    # makes no K7 plan, watermark or receipt. The stopped pass always uses inventory().
+    if pre_stop and EXPORTERS[source.watermark.domain] is k7.EXPORTER:
+        return
+    checked, _ = inventory(source, seen, disk_for=plan.disk_for, db=db)
+    plan.fr_plans[checked.root, grant(checked.watermark)] = checked.plan
+
+
+def count_capacity(db, owner, ticket, plan, *, raised, pre_stop=False):
     seen = set()
     for mark, active in collect(db, owner.key, ticket.epoch):
         if active:
             need(raised, 'GENERATION', mark.domain)
-            source, _ = inventory(Source(owner.path.parent, mark), seen, disk_for=plan.disk_for, db=db)
-            plan.fr_plans[source.root, grant(mark)] = source.plan
+            _count_source_capacity(db, Source(owner.path.parent, mark), seen, plan, pre_stop=pre_stop)
 
 
 def _context(specs):

@@ -63,6 +63,7 @@ _CAUSES = {
     "maintenance_lock_active": "安装或更新正在进行，请等待维护结束后重试。",
     "maintenance_lock_unreadable": "无法确认安装或更新已结束，请管理员检查 maintenance_lock.json。",
     "storage_wal_incomplete": "数据库日志与索引缺少一项。",
+    "capacity_source_busy": "数据清单仍被占用，系统无法完整核算，本次不放行回退。",
     "LOCAL_STORE_EXPORT_INVENTORY_CHANGED": "短正文清单与现件不符，无法确认最新正文完整。",
     "LOCAL_STORE_EXPORT_INVENTORY_REQUIRED": "缺少本批短正文清单。",
     "LOCAL_STORE_EXPORT_BODY_CHANGED": "短正文与导回记录不符。",
@@ -101,6 +102,15 @@ class _ServiceRefusal(RuntimeError):
         super().__init__(code)
 
 
+def _capacity_read_code(error):
+    from ..agent.io.readonly_sqlite import wal_coverage_unavailable
+    from ..agent.user_space.storage_handoff import _transient_capacity_read
+
+    if wal_coverage_unavailable(error):
+        return "storage_wal_incomplete"
+    return "capacity_source_busy" if _transient_capacity_read(error) else None
+
+
 def _failure_code(error):
     from ..agent.io.readonly_sqlite import wal_coverage_unavailable
     from ..agent.user_space.owner_state import OwnerStateError
@@ -110,6 +120,8 @@ def _failure_code(error):
     if isinstance(error, (_ServiceRefusal, TempAttemptsExhausted)):
         return error.code
     if isinstance(error, OwnerStateError):
+        if error.code == "EXPORT_DOMAIN_K7_MIRROR_MISMATCH" and (detail := _capacity_read_code(error.__cause__)):
+            return detail  # An unreadable source is not evidence that the mirror disagrees.
         if error.code in _CAUSES or error.code in REASONS:
             return error.code
     if isinstance(error, ValueError) and error.args and isinstance(error.args[0], str):
@@ -745,7 +757,7 @@ def _capacity_message(plan, *, stopped=False):
         return f"{whole}.{remainder:09d}".rstrip("0").rstrip(".")
 
     lines, insufficient = [], []
-    partial = bool(plan.deferred) and not stopped
+    partial = bool(plan.deferred or plan.deferred_owners) and not stopped
     for number, disk in enumerate(plan.disks.values(), 1):
         numbers = (f"需要约 {gb(disk.required_bytes)} GB / {disk.required_files} 个文件，"
                    f"现有 {gb(disk.available_bytes)} GB / {disk.available_files} 个")
@@ -753,8 +765,10 @@ def _capacity_message(plan, *, stopped=False):
         lines.append(f"导回容量（数据盘 {number}，设备号 {disk.device}）：{numbers}（{label}）。")
         if not disk.enough:
             insufficient.append(f"{numbers}（数据盘 {number}，设备号 {disk.device}）" if len(plan.disks) > 1 else numbers)
-    if partial:
+    if partial and plan.deferred:
         lines.append(f"有 {len(plan.deferred)} 个工作区要停服后才能核实导回容量。")
+    if partial and plan.deferred_owners:
+        lines.append(f"有 {plan.deferred_owners} 个用户的数据暂时读不到，停服后会重新核算，不把未知当成空间不足。")
     why = _CAUSES["capacity_insufficient"].format(numbers="；".join(insufficient), actions=actions) if insufficient else ""
     return why, "\n".join(lines) if lines else "导回容量：没有待写回文件。"
 
@@ -777,6 +791,7 @@ def _capacity_check(scope, *, pending=None, domain_errors=False):
 
 def rollback(args, *, prefix=None, expected=None):
     """仅由显式 --all 或已核验的主动离线更新调用，不切换 current，不自动启动旧程序。"""
+    import sqlite3
     import time
 
     from ..agent.common import installation_maintenance
@@ -889,22 +904,22 @@ def rollback(args, *, prefix=None, expected=None):
         step, reason = "export", "export_failed"
         batch.recover_stopped_wal(roots, fence, confirm_scope)
         confirm_scope()
-        if batch.any_file_domains(roots):
-            # Count the stopped source, not an estimate taken while its namespace could still change.
-            # This also rediscovers domains first published after the pre-stop count.
-            capacity_plan = batch.export_capacity_plan(roots, pending=prior)
+        try:
+            capacity_plan = batch.stopped_capacity_plan(roots, capacity_plan, pending=prior)
             capacity_refusal, _ = _capacity_message(capacity_plan, stopped=True)
+            if not capacity_refusal and capacity_plan.deferred:
+                try:
+                    complete = capacity_plan.finish_stopped(fence, confirm_scope)
+                except batch.CapacityProbeError:
+                    capacity_refusal, _ = _capacity_message(None, stopped=True)
+                else:
+                    capacity_refusal, _ = _capacity_message(complete, stopped=True)
             if capacity_refusal:
                 raise _ServiceRefusal("capacity_insufficient")
-        if capacity_plan.deferred:
-            try:
-                complete = capacity_plan.finish_stopped(fence, confirm_scope)
-            except batch.CapacityProbeError:
-                capacity_refusal, _ = _capacity_message(None, stopped=True)
-            else:
-                capacity_refusal, _ = _capacity_message(complete, stopped=True)
-            if capacity_refusal:
-                raise _ServiceRefusal("capacity_insufficient")
+        except (OSError, sqlite3.Error) as exc:
+            if code := _capacity_read_code(exc):
+                raise _ServiceRefusal(code) from exc
+            raise
 
         def check_backup_handoff():
             confirm_scope()
