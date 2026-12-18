@@ -1,8 +1,12 @@
 """Ordinary owner writes and daily upkeep, on newly-created local and Feishu homes only."""
 from __future__ import annotations
 
+import time
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, date, datetime, timedelta
+from itertools import count
 from pathlib import Path
+from threading import get_ident
 
 import pytest
 
@@ -20,6 +24,47 @@ from agent_py_agent.agent.user_space.owner_resolver import (
 # without changing the bytes, OS lock files or writer implementation.
 NOW = datetime.now(UTC) + timedelta(hours=2)
 TODAY = NOW.date()
+
+
+@pytest.fixture(autouse=True)
+def daily_page_clock(monkeypatch):
+    from agent_py_agent.agent.common import bounded_walk, json_io
+    from agent_py_agent.agent.io import readonly_sqlite
+    from agent_py_agent.agent.user_space import daily_archive_locks as archive
+
+    # 仅在本次页调用内统一绝对截止时间：目录行走、目录库及其 I/O 复核也要和日锁证明使用同一时钟。
+    original = archive.settle_daily_archive_locks
+
+    class PageTime:
+        def __init__(self, step_ns):
+            self.caller = get_ident()
+            self.ticks = count(time.monotonic_ns(), step_ns)
+
+        def monotonic(self):
+            return next(self.ticks) / 1_000_000_000 if get_ident() == self.caller else time.monotonic()
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    class ProofClock:
+        step_ns = 10_000
+
+        @contextmanager
+        def scope(self):
+            clock = PageTime(self.step_ns)
+            with monkeypatch.context() as page:
+                for module in (archive, bounded_walk, readonly_sqlite, json_io):
+                    page.setattr(module, "time", clock)
+                yield clock
+
+    proof = ProofClock()
+
+    def run(*args, **kwargs):
+        with proof.scope():
+            return original(*args, **kwargs)
+
+    monkeypatch.setattr(archive, "settle_daily_archive_locks", run)
+    return proof
 
 
 @pytest.fixture(params=["local", "feishu"])
@@ -141,19 +186,16 @@ def test_busy_writer_preserves_whole_date_until_next_pass(home, monkeypatch):
     assert _pages(home) == 3
 
 
-def test_prepare_then_leave_without_unlink_is_idempotent(home, monkeypatch):
-    import time
-    from contextlib import ExitStack
-
+def test_prepare_then_leave_without_unlink_is_idempotent(home, monkeypatch, daily_page_clock):
     from agent_py_agent.agent.user_space.daily_archive_locks import _Day
 
     day = TODAY - timedelta(days=5)
     trio, _ = _write(home, day, monkeypatch)
     before = _snapshot([*trio, *map(_sidecar, trio)])
     ports = _ports()
-    with ExitStack() as held:
+    with daily_page_clock.scope() as page_time, ExitStack() as held:
         group = _Day(home.root, home.owner_home_dir.relative_to(home.root).parts, day.isoformat(),
-                     int((NOW.timestamp() - ports.grace_seconds) * 1e9), held, time.monotonic() + 10, ports)
+                     int((NOW.timestamp() - ports.grace_seconds) * 1e9), held, page_time.monotonic() + 10, ports)
         group.prepare()  # Ordinary scope exit before the commit, not forced termination or fault injection.
         assert len(group.locks) == 3
     assert _snapshot(before) == before
@@ -272,3 +314,18 @@ def test_large_history_uses_native_catalog_and_does_not_change_telemetry(home, m
     assert _pages(home) == 3 and not any(_sidecar(p).exists() for p in trio)
     assert {p.relative_to(telemetry) for p in telemetry.rglob("*")} == names_before
     assert _snapshot(bodies) == bodies
+
+
+def test_simulated_page_can_still_exhaust_its_original_budget(home, daily_page_clock):
+    from agent_py_agent.agent.user_space import daily_archive_locks as archive
+
+    raw = append_raw_event(home.owner_home_dir, RawMemoryEvent(
+        event_id="budget", session_id="sample", created_at="1999-01-01T09:00:00Z"))
+    lock = _sidecar(raw)
+    before = _snapshot([raw, lock])
+    daily_page_clock.step_ns = round(archive._PAGE_SECONDS * 1_000_000_000)
+    receipt = archive.settle_daily_archive_locks(home, {}, now=NOW.timestamp(), ports=_ports())
+    assert receipt["partial"] and receipt["scanned"] == receipt["retired"] == 0
+    assert _snapshot(before) == before
+    daily_page_clock.step_ns = 10_000
+    assert _pages(home) == 1 and not lock.exists() and _snapshot([raw])[raw] == before[raw]
