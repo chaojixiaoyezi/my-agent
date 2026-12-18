@@ -439,7 +439,8 @@ def test_rollback_hides_packed_new_turns_and_reupdate_reads_everything(tmp_path,
     assert _readers(env, new) == new_readers
     for key in (*[k for keys in old_keys for k in keys], *between):
         assert (env.root / key).is_file()
-    # 再维护：回退期间写的回合晚于启用时刻，照样打包；旧存量仍不动。
+    # 再维护：K0 仍记着导回时打包暂停（storage_fence），回退期间写的回合留原件；K0 重新导入后它们晚于
+    # 首次启用，按新回合打包。两种情况新版都逐字节读回；旧存量始终不动。
     _maintain(env, time.time() + 2 * GRACE + 120)
     assert _stat(old_leaves) == old_before
     # 新版逐字节读回：已打包的新回合，和回退期间旧版写的回合（无论此时已打包还是仍是原件）。
