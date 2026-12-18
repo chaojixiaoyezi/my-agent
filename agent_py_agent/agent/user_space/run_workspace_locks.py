@@ -33,10 +33,12 @@ _FINISHED = frozenset({"DONE", "FAILED", "CANCELLED", "ABANDONED", "TIMEOUT", "C
 # but without a task_path nothing projects it (conversation/store_tasks.sync_task_workspace_status). A RUNNING
 # run is therefore settled only by the same task-link proof as a finished one; any other status keeps the run.
 _SETTLEABLE = _FINISHED | {"RUNNING"}
-# Days of run folders a pass looks at. A run that is still unsettled after this keeps its sidecars
-# until the run folder itself is retained away.
-# 每轮只看最近这些天的运行目录（天）；超过这段仍未结算的运行保留锁文件，随运行目录整体留存处理。
-_LOOKBACK_DAYS = 7
+# Only the scheduler's runs reach a RUNNING proof: their task link is written by scheduler/service._prepare_task_link.
+# A gateway run keeps its files as before (task_id is not its run key and no store holds a link for it); it is kept
+# as not_scheduled_run before any link lookup, so it costs one small identity read per page and nothing else.
+_SCHEDULED_SOURCES = frozenset({"scheduler_tool", "background_main_agent"})
+# run_workspace.RUN_TASK_LINK_STORE_KEY: where the run's agent keeps its task links, relative to the owner home.
+_LINK_STORE_KEY = "task_link_store"
 _PAGE_RUNS, _PAGE_SECONDS, _FINISH_RESERVE = 16, .025, .005
 # A page that packs run directories may run longer, but packs at most this many runs within this budget.
 # 打包运行目录的页可以更长，但每页最多打包这么多个运行、在这个预算内（秒）。
@@ -49,9 +51,12 @@ class RunLockMaintenance:
     """Borrow the original writer locks; settle facts come from the owner's own task and scheduler records."""
     directory_page: Callable
     borrow_existing: Callable
-    task_unsettled: Callable  # (task_id, cutoff seconds) -> "" when settled, else a reason
+    task_unsettled: Callable  # (task_id, cutoff seconds, the identity's link store value) -> "" when settled, else a reason
     busy_run_ids: Callable  # () -> frozenset of scheduler run ids that are active or have a pending stop
     grace_seconds: int
+    # Days of run folders a pass looks at (owner_maintenance derives it from the owner's tool-output retention). A run
+    # still unsettled after this keeps its sidecars; its folder stays as it is.
+    lookback_days: int
     # Pack settled runs that this release created, each as one unit, into the owner's month segment (run_dir_pack).
     # The page only runs when the owner has no legal hold at all (owner_maintenance._own_store_deletion_safe).
     pack: bool = False
@@ -76,19 +81,31 @@ def _regular(info):
     return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
-def _read_state(fd):
-    descriptor = os.open("state.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+# state.json and run_workspace.json are the run writer's own small JSON objects; one bound for both.
+def _read_json(fd, name, kind):
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
     with os.fdopen(descriptor, "rb") as handle:
         raw = handle.read(_STATE_MAX_BYTES + 1)
     if len(raw) > _STATE_MAX_BYTES:
-        raise _Keep("state_too_large")
+        raise _Keep(kind + "_too_large")
     try:
         value = json.loads(raw)
     except ValueError:
-        raise _Keep("state_unreadable") from None
+        raise _Keep(kind + "_unreadable") from None
     if not isinstance(value, dict):
-        raise _Keep("state_unreadable")
+        raise _Keep(kind + "_unreadable")
     return value
+
+
+def _read_state(fd):
+    return _read_json(fd, "state.json", "state")
+
+
+def _task_proof(ports, identity, task, cutoff):
+    """The task-link proof, read only from the store the run's identity names, for a run past every cheaper check."""
+    reason = ports.task_unsettled(task, cutoff / 1_000_000_000, identity.get(_LINK_STORE_KEY))
+    if reason:
+        raise _Keep(reason)
 
 
 def _task_id(state):
@@ -154,15 +171,17 @@ class _Run:
         if state_info is None or not _regular(state_info) or state_info.st_mtime_ns > self.cutoff:
             raise _Keep("recent_or_changed")
         state = _read_state(work)
-        if str(state.get("status") or "").strip().upper() not in _SETTLEABLE:
+        status = str(state.get("status") or "").strip().upper()
+        if status not in _SETTLEABLE:
             raise _Keep("run_open")
         task = _task_id(state)
         runs = {task, *(state.get(key) for key in ("primary_run_id", "terminal_run_id"))}
         if not runs.isdisjoint(self.busy):
             raise _Keep("scheduler_pending")
-        reason = self.ports.task_unsettled(task, self.cutoff / 1_000_000_000)
-        if reason:
-            raise _Keep(reason)
+        identity = _read_json(work, "run_workspace.json", "identity")
+        if status == "RUNNING" and identity.get("source") not in _SCHEDULED_SOURCES:
+            raise _Keep("not_scheduled_run")
+        _task_proof(self.ports, identity, task, self.cutoff)
         for sub, name in _BODIES:
             fd = self.directory(sub)
             if fd is None:
@@ -285,7 +304,7 @@ def settle_run_workspace_locks(home, cursor, *, now, since, ports):
     state = cursor if isinstance(cursor, dict) else {}
     # Folder names follow the writer's date (run_workspace._date_key: the date of created_at, UTC for
     # the scheduler's runs, else the local date); one day of slack each way covers the time zones.
-    days = [today - timedelta(days=offset) for offset in range(_LOOKBACK_DAYS, -2, -1)]
+    days = [today - timedelta(days=offset) for offset in range(ports.lookback_days, -2, -1)]
     # Days without a folder cost one lstat and no page budget, so an owner without new runs finishes in one pass.
     days = [day.isoformat() for day in days
             if day >= first and _day_folder_present(owner.joinpath("runs", day.isoformat()))]
@@ -315,18 +334,16 @@ def _packer(owner, now, ports, pages, result, start):
         return result["packed_runs"] < _PACK_RUNS and time.monotonic() < start + _PACK_SECONDS
 
     def pack(run, busy):
-        def settle(state):
+        def settle(state, identity):
             task = _task_id(state)
             runs = {task, *(state.get(key) for key in ("primary_run_id", "terminal_run_id"))}
             if not runs.isdisjoint(busy):
                 raise _Keep("scheduler_pending")
-            reason = ports.task_unsettled(task, run.cutoff / 1_000_000_000)
-            if reason:
-                raise _Keep(reason)
+            _task_proof(ports, identity, task, run.cutoff)
 
         return pack_run_directory(run.root, run.parts, run.base, run.chain, run.directory(("work",)),
-                                  cutoff=run.cutoff, finished=_SETTLEABLE, settle=settle, borrow=ports.borrow_existing,
-                                  session=session, budget_left=budget_left)
+                                  cutoff=run.cutoff, finished=_SETTLEABLE, scheduled=_SCHEDULED_SOURCES, settle=settle,
+                                  borrow=ports.borrow_existing, session=session, budget_left=budget_left)
 
     def sweep():
         # Leftovers of an interrupted retirement (their unit is already published), at most _STAGING_SWEEP_MAX_DIRS.

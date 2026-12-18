@@ -135,7 +135,7 @@ def _run(env, n, *, settle=True, link="completed", scheduler_done=True, workspac
         paths = ensure_run_workspace(EnsureRunWorkspaceRequest(
             home=env.root, template=f"runs/{{date}}/{key}", task_name="count-blue-tiles",
             user_prompt="Count blue tiles", request_id=task, run_id=task, task_id=task, owner_id=env.home.owner_id,
-            owner_home=str(env.root), source="background_main_agent"))
+            owner_home=str(env.root), source="background_main_agent", task_link_store=env.store_rel))
         assert finish_run_workspace(FinishRunWorkspaceRequest(root=paths.root, request_id=task, run_id=task,
                                                               task_id=task, status="DONE")) is not None
         env.works[task] = paths.root / "work"

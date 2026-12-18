@@ -112,7 +112,8 @@ def _run(o, n, *, status="DONE", link="completed", finish=True, created_at=None)
     paths = ensure_run_workspace(EnsureRunWorkspaceRequest(
         home=Path(o.home.owner_home_dir), template=f"runs/{{date}}/{key}", task_name="count-blue-tiles",
         user_prompt="Count blue tiles", request_id=task, run_id=task, task_id=task, owner_id=o.home.owner_id,
-        owner_home=str(o.home.owner_home_dir), source="background_main_agent", created_at=created_at))
+        owner_home=str(o.home.owner_home_dir), source="background_main_agent", created_at=created_at,
+        task_link_store="conversations"))
     if finish:
         assert finish_run_workspace(FinishRunWorkspaceRequest(root=paths.root, request_id=task, run_id=task,
                                                               task_id=task, status=status)) is not None

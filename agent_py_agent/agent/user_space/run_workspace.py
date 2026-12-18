@@ -61,6 +61,10 @@ class RunWorkspacePaths:
     delivery_contract: dict | None = None
 
 
+# run_workspace.json 里记这一轮任务链接所在会话库的键（运行目录页 run_workspace_locks 读同一个键）。
+RUN_TASK_LINK_STORE_KEY = "task_link_store"
+
+
 @dataclass(frozen=True)
 class EnsureRunWorkspaceRequest:
     home: str | Path
@@ -75,6 +79,9 @@ class EnsureRunWorkspaceRequest:
     source: str = "run"
     created_at: str | None = None
     delivery_contract: dict | None = None
+    # 这一轮的代理把任务链接写在哪个会话库（相对 owner_home 的路径，如 workspace/runtime/workspaces/<scope>/
+    # conversations）。本版新建的运行记进 run_workspace.json，运行目录页按它精确找链接，不必逐个工作区探。
+    task_link_store: str = ""
 
 
 # LLM: 该请求只携带 host 已裁决的结构化终态与精确 workspace 身份，不能放入模型正文或推断字段。
@@ -307,6 +314,14 @@ def activate_run_workspace(
         # 本版新建的规范运行根带归属标记（只有带标记的才整目录打包）；已有的只沿用原有的，旧版建的永远不带。
         if run_pack_origin_due(paths.root, request.home, existing=existing, current=current):
             payload[RUN_PACK_ORIGIN_KEY] = RUN_PACK_ORIGIN
+            # 这一轮任务链接所在的会话库，建运行时记一次（同一任务再激活沿用首写，链接仍在当初绑定它的库）；
+            # 旧版建的运行没有它，运行目录页把它留着并计数。
+            kept = current.get(RUN_TASK_LINK_STORE_KEY) if current.get("task_id") == request.task_id else None
+            if kept is not None and not isinstance(kept, str):
+                raise ValueError("invalid frozen task link store")
+            link_store = request.task_link_store if kept is None else kept
+            if link_store:
+                payload[RUN_TASK_LINK_STORE_KEY] = link_store
         frozen = current.get("delivery_contract") if (
             current.get("task_id") == request.task_id and current.get("owner_id") == request.owner_id
         ) else None

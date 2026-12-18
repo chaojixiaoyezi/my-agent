@@ -433,7 +433,7 @@ class PackBudgetSpent(Exception):
 
 
 def pack_run_directory(root: Path, parts: tuple[str, ...], base: int, chain: list, work: int | None, *, cutoff: int,
-                       finished, settle, borrow, session: RunPackSession, budget_left) -> int | None:
+                       finished, scheduled, settle, borrow, session: RunPackSession, budget_left) -> int | None:
     """把一个本版新建、已结算的纯骨架运行整目录打包并退役；返回删掉的散件数。
 
     base/chain/work：调用方（run_workspace_locks._Run）已钉住的运行目录、其路径链身份与 work/，由调用方关闭。
@@ -463,8 +463,12 @@ def pack_run_directory(root: Path, parts: tuple[str, ...], base: int, chain: lis
         state = _json_object(raw)
         if state is None:
             raise RunPackKeep("state_unreadable")
-        if str(state.get("status") or "").strip().upper() not in finished:
+        status = str(state.get("status") or "").strip().upper()
+        if status not in finished:
             raise RunPackKeep("run_open")
+        # 还写着 RUNNING 的只有调度建的运行可能已结算（凭任务链接）；网关建的运行这里就留着，不走目录、不找链接。
+        if status == "RUNNING" and identity.get("source") not in scheduled:
+            raise RunPackKeep("not_scheduled_run")
         if state.get("child_run_ids"):
             return None  # 子代理与父轮共写这棵树（审查 537 P1）；本版不打包，照旧只退役六把锁。
         tree = _walk(base, stack)
@@ -480,7 +484,8 @@ def pack_run_directory(root: Path, parts: tuple[str, ...], base: int, chain: lis
         if not budget_left():
             raise PackBudgetSpent
         # 结算证明（查库，最贵，只给马上要打包的运行）：任务链接已关且静止、调度不再持有、没有待处理的指导与唤醒。
-        settle(state)
+        # 链接只在身份里记的那个会话库里找（上面读过的同一份 run_workspace.json）。
+        settle(state, identity)
         if not session.ready():
             return None
         data = {rel: _read_member(dirs[_split(rel)[0]][0], _split(rel)[1], info) for rel, info in files.items()}

@@ -83,6 +83,7 @@ def test_runtime_archive_uses_identity_not_user_directory_template(tmp_path):
     agent = SimpleNamespace(
         home_paths=SimpleNamespace(owner_home_dir=owner, owner_runs_dir=owner / "runs"),
         config=SimpleNamespace(workspace_task_path_template="tasks/{date}/{task_slug}"),
+        conversation_store=SimpleNamespace(storage=SimpleNamespace(root=owner / "conversations")),
     )
     params = SimpleNamespace(task_id="request-one", run_id="request-one", task_attributes={})
     first = _run_workspace_request(agent, params, "整理季度销售复盘")
@@ -848,7 +849,8 @@ def _foreground_output_case(tmp_path):
     link = SimpleNamespace(task_id="request-a", thread_id="thread-a", status="active", created_at=1704067200.0)
     thread = SimpleNamespace(owner_id="local/main", metadata={}, last_user_request_id="request-a", last_user_message_id="msg-a")
     store = SimpleNamespace(tasks=SimpleNamespace(link_report=lambda thread_id, task_id: (link, None)),
-                            threads=SimpleNamespace(load=lambda thread_id: thread))
+                            threads=SimpleNamespace(load=lambda thread_id: thread),
+                            storage=SimpleNamespace(root=owner / "conversations"))
     agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=owner, owner_id="local/main", root=tmp_path),
         conversation_store=store, config=SimpleNamespace(workspace_task_path_template="tasks/{date}/{task_slug}"))
     params = SimpleNamespace(task_attributes={"conversation_task_id":"request-a", "conversation_thread_id":"thread-a"},

@@ -5,8 +5,9 @@ _monitors/_tick_monitors）跑完一轮后：state.json 一直是 RUNNING（链�
 任务链接只在代理的工作区会话库（<owner>/workspace/runtime/workspaces/<scope>/conversations）。
 红（717adb2e5）：运行页只认终态 state.json、只读户级会话库，这些运行一个都不结算（kept: run_open）。
 绿：链接关闭且静止、调度不持有、写者不忙，宽限后有索引的运行退 6 把锁，纯骨架的整目录打包；链接未关、
-缺链接、调度持有、两处都有链接的运行原样留着。回退真实 1208/1117 照常，重新升级读回已打包的运行。
-本文件不手写 DONE，也不手工在户级会话库关链接。
+缺链接、调度持有的运行原样留着。回退真实 1208/1117 照常，重新升级读回已打包的运行。
+主控 12-18 06:3x（不做防御）：运行只认身份里记的那一个会话库（task_link_store），不探别处、不退回户级库；
+没记的、记错的留着并各自计数。本文件不手写 DONE，也不手工在户级会话库关链接。
 """
 from __future__ import annotations
 
@@ -44,8 +45,9 @@ from agent_py_agent.tests.test_fr_monitor_run_pack import (
 _ECHO = "00000000-0000-4000-8000-000000000001"
 
 
-def _real_runs(env, base, count):
-    """产品真实路径一次跑 count 轮一次性监控；返回 [(job, run, root)] 与代理工作区会话库目录。"""
+def _real_runs(env, base, count, *, access_mode=None):
+    """产品真实路径一次跑 count 轮一次性监控；返回 [(job, run, root)] 与代理工作区会话库目录。
+    access_mode="full-access"（只对 local/main 生效）同 TUI 从项目目录启动：代理工作区就是 base，不是户根。"""
     from agent_py_agent.agent.conversation import (
         BackgroundMainAgentRuntime,
         BackgroundMainAgentScheduler,
@@ -60,7 +62,8 @@ def _real_runs(env, base, count):
     config = AgentConfig(model_backend="echo", enable_plugins=False, my_agent_home=str(env.home.root),
                          my_agent_owner_provider=ident.provider, my_agent_owner_kind=ident.owner_kind,
                          my_agent_owner_id=ident.owner_id, enable_self_learning=False, mcp_servers={},
-                         memory_curator_enabled=False, memory_compact_remote_enabled=False)
+                         memory_curator_enabled=False, memory_compact_remote_enabled=False,
+                         **({"access_mode": access_mode} if access_mode else {}))
     main = home_paths_with_owner(ensure_my_agent_home(env.home.root),
                                  resolve_owner_home(env.home.root, OwnerIdentity.local_main()))
     host = SimpleNamespace(home_paths=main, config=config)
@@ -110,6 +113,10 @@ def _real_runs(env, base, count):
         assert ConversationStore(conversations, initialize=False).tasks.load(run).status == "completed"
         assert env.store.tasks.load(run) is None
     assert conversations.parent.parent == env.root / "workspace" / "runtime" / "workspaces"
+    for _, _, root in made:
+        # 本版建的运行记下链接所在的会话库（相对户根），运行目录页按它一次找到。
+        identity = json.loads((root / "work" / "run_workspace.json").read_text())
+        assert identity["task_link_store"] == conversations.relative_to(env.root).as_posix()
     return made, conversations
 
 
@@ -178,60 +185,127 @@ def test_settled_real_runs_retire_or_pack_by_their_workspace_link_and_survive_ro
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
-def test_open_missing_busy_or_doubled_links_keep_real_runs_whole(tmp_path, monkeypatch, channel):
+def test_open_missing_or_busy_links_keep_real_runs_whole(tmp_path, monkeypatch, channel):
     ctx, env, wiring = _toy_env(tmp_path, monkeypatch, channel)
     wiring.finish(ctx)
-    runs, conversations = _real_runs(env, tmp_path, 4)
-    (_, reopened, _), (_, missing, _), (busy_job, busy, _), (_, doubled, _) = runs
+    runs, conversations = _real_runs(env, tmp_path, 3)
+    (_, reopened, _), (_, missing, _), (busy_job, busy, _) = runs
     store = ConversationStore(conversations, initialize=False)
     # 未关：用户可续的 interrupted（链接自己的写者改）。
     with store.tasks.transition_guard(reopened):
         assert store.tasks.update_status({"task_id": reopened, "status": "interrupted",
                                           "now": time.time()}).status == "interrupted"
-    # 缺链接：哪个会话库都没有（普查 12/57）。
+    # 缺链接：指针指的会话库里没有，也没打包。
     os.unlink(store.storage.task_path(missing))
     # 调度仍持有：这个监控的一次停止还挂着这一轮。
     store_json = env.root / "data" / "scheduler" / "store.json"
     scheduler = json.loads(store_json.read_text())
     scheduler["jobs"][busy_job]["cancel_pending_run_ids"] = [busy]
     store_json.write_text(json.dumps(scheduler))
-    # 两处都有：另一个工作区会话库里也有同一条链接。
-    other = conversations.parent.parent / "other-000000000000" / "conversations" / "tasks"
-    other.mkdir(parents=True)
-    shutil.copy2(store.storage.task_path(doubled), other / f"{doubled}.json")
     before = {root: (_files(root), _bodies(root)) for _, _, root in runs}
     receipt = _maintain(env, now=NOW + timedelta(days=1))
     assert receipt["packed_runs"] == 0 and receipt["retired"] == 0, receipt
-    assert {key: receipt["kept"].get(key) for key in ("task_open", "task_unverified", "scheduler_pending",
-                                                      "task_ambiguous")} == dict.fromkeys(
-        ("task_open", "task_unverified", "scheduler_pending", "task_ambiguous"), 1), receipt
+    assert {key: receipt["kept"].get(key) for key in ("task_open", "task_unverified", "scheduler_pending")} == dict.fromkeys(
+        ("task_open", "task_unverified", "scheduler_pending"), 1), receipt
     assert {root: (_files(root), _bodies(root)) for _, _, root in runs} == before
 
 
-def test_a_page_probes_the_owners_workspace_stores_within_its_bounds(tmp_path):
-    """找链接：户级库优先；否则恰好一个工作区库；探测计入本页额度，工作区过多或额度用完就留着。"""
-    owner = tmp_path / "owner"
-    scopes = owner / "workspace" / "runtime" / "workspaces"
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_a_monitor_run_finds_its_link_in_one_probe_among_many_scopes(tmp_path, monkeypatch, channel):
+    """主控 12-18 06:1x：local/main 有 137 个工作区，监控运行的链接也要第一次就找到。本地走 TUI 从项目目录启动
+    （full-access，代理工作区是项目目录）；飞书户在户墙下（代理工作区是户根）。红（6e015c98b）：没有指针，
+    逐个探 137 个工作区超过上界，两轮都留着。"""
+    ctx, env, wiring = _toy_env(tmp_path, monkeypatch, channel)
+    wiring.finish(ctx)
+    project = tmp_path / "project"
+    project.mkdir()
+    runs, conversations = _real_runs(env, project, 2, access_mode="full-access" if channel == "local" else None)
+    from agent_py_agent.agent.user_space.runtime_paths import _workspace_scope_id
 
-    def link(scope, task):
-        path = scopes / scope / "conversations" / "tasks" / f"{task}.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("{}")
+    scope = conversations.parent.name
+    assert scope == _workspace_scope_id(project if channel == "local" else env.root), scope
+    for i in range(136):
+        (conversations.parent.parent / f"elsewhere{i:03d}-000000000000" / "conversations" / "tasks").mkdir(parents=True)
+    assert len(list(conversations.parent.parent.iterdir())) == 137
+    # 指针直达链接所在的会话库，别的工作区一个都不看：放在别处的同名未关链接不影响结算。
+    for _, run, _ in runs:
+        decoy = conversations.parent.parent / "elsewhere000-000000000000" / "conversations" / "tasks" / f"{run}.json"
+        link = json.loads((conversations / "tasks" / f"{run}.json").read_text())
+        decoy.write_text(json.dumps({**link, "status": "active"}))
+    receipt = _maintain(env, now=NOW + timedelta(days=1))
+    assert receipt["packed_runs"] == 2 and not any(root.exists() for _, _, root in runs), receipt
 
-    for i in range(4):
-        (scopes / f"scope-{i}").mkdir(parents=True)
-    link("scope-2", "run_one")
-    link("scope-1", "run_two")
-    link("scope-3", "run_two")
-    links = owner_maintenance._RunTaskLinks(owner, owner / "workspace")
-    store, reason = links.store_for("run_one")
-    assert reason == "" and Path(store.storage.root) == scopes / "scope-2" / "conversations"
-    assert links.store_for("run_two") == (None, "task_ambiguous")
-    assert links.store_for("run_none") == (None, "task_unverified")
-    assert links.probes == 12  # 每个任务探 4 个工作区
-    links.probes = owner_maintenance._RUN_LINK_PROBES_PER_PAGE_COUNT - 2
-    assert links.store_for("run_one") == (None, "link_probe_budget")
-    for i in range(4, owner_maintenance._RUN_LINK_SCOPES_MAX_DIRS + 1):
-        (scopes / f"scope-{i}").mkdir()
-    assert owner_maintenance._RunTaskLinks(owner, owner / "workspace").store_for("run_one") == (
-        None, "link_scopes_over_bound")
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_a_gateway_run_is_kept_before_any_link_lookup(tmp_path, monkeypatch, channel):
+    """主控 12-18 06:1x：网关建的运行（source gateway，task_id 不是运行键，没有链接）本版照旧留散件，原因清楚，
+    每页不找链接、不探工作区。红（6e015c98b）：RUNNING 的网关运行也去找链接。"""
+    ctx, env, wiring = _toy_env(tmp_path, monkeypatch, channel)
+    wiring.finish(ctx)
+    ((_, _, root),), _ = _real_runs(env, tmp_path, 1)
+    identity_path = root / "work" / "run_workspace.json"
+    identity = json.loads(identity_path.read_text())
+    identity["source"] = "gateway"  # 网关轮次的身份文件只差这一项（task_id 另取，链接不在任何会话库）
+    identity_path.write_text(json.dumps(identity, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+
+    def looked_up(*args, **kwargs):
+        raise AssertionError("a gateway run asked for its task link")
+
+    # 只换运行目录页找链接库的那一步（任务记录打包也用 _run_task_unsettled，不在这里拦）。
+    monkeypatch.setattr(owner_maintenance, "_run_link_store", looked_up)
+    before = (_files(root), _bodies(root))
+    receipt = _maintain(env, now=NOW + timedelta(days=1))
+    assert receipt["packed_runs"] == 0 and receipt["retired"] == 0, receipt
+    assert receipt["kept"].get("not_scheduled_run") == 1, receipt
+    assert (_files(root), _bodies(root)) == before
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_a_run_is_settled_only_by_the_store_its_identity_names(tmp_path, monkeypatch, channel):
+    """主控 12-18 06:3x：运行只认身份里记的那一个会话库。没记的（本版之前建的运行）、记成绝对路径的、带 .. 出户再
+    回来的、不是字符串的，各自计数留着，不去探；记的库里没有这条链接（原件和打包件都没有）的也留着。
+    红（6e015c98b）：逐个工作区探到链接，五轮全打包。"""
+    ctx, env, wiring = _toy_env(tmp_path, monkeypatch, channel)
+    wiring.finish(ctx)
+    runs, conversations = _real_runs(env, tmp_path, 5)
+    relative = conversations.relative_to(env.root).as_posix()
+    records = [None, str(conversations), f"../{env.root.name}/{relative}", 7,
+               "workspace/runtime/workspaces/elsewhere-000000000000/conversations"]
+    for (_, _, root), record in zip(runs, records, strict=True):
+        path = root / "work" / "run_workspace.json"
+        identity = json.loads(path.read_text())
+        if record is None:
+            del identity["task_link_store"]
+        else:
+            identity["task_link_store"] = record
+        path.write_text(json.dumps(identity, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+    before = {root: (_files(root), _bodies(root)) for _, _, root in runs}
+    receipt = _maintain(env, now=NOW + timedelta(days=1))
+    assert receipt["packed_runs"] == 0 and receipt["retired"] == 0, receipt
+    assert receipt["kept"] == {"task_link_store_unnamed": 1, "task_link_store_invalid": 3, "task_unverified": 1}, receipt
+    assert {root: (_files(root), _bodies(root)) for _, _, root in runs} == before
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_a_tool_run_packs_after_the_tool_output_lane_leaves_its_skeleton(tmp_path, monkeypatch, channel):
+    """SA-11（主控 12-18 06:5x）：调过工具的运行，要等本户工具输出留存期（tool_output_days，默认 30 天）满、工具输出
+    被收走，才成纯骨架。运行页回看的天数取同一个留存期加宽限，那时这轮还在页里，照样整目录打包。
+    红（3e5964612）：只回看 7 天，工具输出收走以后这轮再没被看到，8 份正文和 2 把锁一直留着。"""
+    from agent_py_agent.agent.memory_archive.tool_output_retention import (
+        OWNER_TOOL_OUTPUT_RETENTION_DAYS,
+    )
+
+    ctx, env, wiring = _toy_env(tmp_path, monkeypatch, channel)
+    wiring.finish(ctx)
+    ((_, _, root),), _ = _real_runs(env, tmp_path, 1)
+    outputs = root / "work" / "blobs" / "tool_outputs"
+    outputs.mkdir(mode=0o700, parents=True)
+    os.chmod(root / "work" / "blobs", 0o700)
+    (outputs / "index.jsonl").write_text('{"tool_call_id": "synthetic"}\n')
+    first = _maintain(env, now=NOW + timedelta(days=1))
+    # 工具输出还在：不是骨架，只退 6 把锁。
+    assert first["packed_runs"] == 0 and first["retired"] == 6 and root.exists(), first
+    # 留存期满，工具输出 lane 收走正文，留下两层空目录（同 a 的骨架）。
+    (outputs / "index.jsonl").unlink()
+    later = _maintain(env, now=NOW + timedelta(days=OWNER_TOOL_OUTPUT_RETENTION_DAYS + 2))
+    assert later["packed_runs"] == 1 and not root.exists(), later

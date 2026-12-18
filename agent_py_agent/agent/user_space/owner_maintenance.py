@@ -10,13 +10,12 @@ import json
 import logging
 import os
 import sqlite3
-import stat
 import time
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
@@ -51,7 +50,12 @@ from . import CoreStateIO
 from .directory_paging import directory_page
 from .home_layout import MyAgentHomePaths
 from .home_retention import OwnerRetentionPlan, apply_owner_retention, maintenance_fence
-from .storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS, owner_conversation_roots
+from .storage_lanes import (
+    STORAGE_LANE_SLICE_BYTES,
+    STORAGE_LANE_SLICE_MS,
+    owner_conversation_roots,
+    owner_retention_override,
+)
 
 if TYPE_CHECKING:
     from ..scheduler.history_index import SchedulerHistoryCheckpoint
@@ -1068,82 +1072,29 @@ def _run_task_unsettled(store, task_id, cutoff):
     return ""
 
 
-# 一户最多看这么多个工作区会话库（个）；超过就本页不认工作区里的任务链接，运行原样留着。
-_RUN_LINK_SCOPES_MAX_DIRS = 16
-# 一页里找任务链接最多探这么多次（次，每个工作区一次 lstat）；用完的运行原样留着，下次维护再来。
-_RUN_LINK_PROBES_PER_PAGE_COUNT = 64
+def _run_link_store(owner, record):
+    """The one conversation store a run's identity names for its task link, or (None, reason) to keep the run.
 
-
-class _RunTaskLinks:
-    """Where one page finds a run's task link: the owner-level store first, else the one workspace session store
-    that holds it. The real background path keeps its links only in the agent's workspace store
-    (runtime_paths: <owner>/workspace/runtime/workspaces/<scope>/conversations; store_layout: tasks/<task_id>.json),
-    and the run's own files name no workspace root (run_workspace.json and task.yaml carry owner_home only), so the
-    owner's scopes are probed, each probe charged to this page. No link, an unreadable one, or a link in two or
-    more scopes keeps the run."""
-
-    def __init__(self, owner, workspace):
-        self.owner, self.scopes_dir = owner, workspace / 'runtime' / 'workspaces'
-        self.stores, self.scopes, self.probes = {}, None, 0
-
-    def _store(self, root):
-        store = self.stores.get(root)
-        if store is None:
-            from ..conversation.store import ConversationStore
-
-            store = self.stores[root] = ConversationStore(root, initialize=False)
-        return store
-
-    def store_for(self, task_id):
-        own = self._store(self.owner / 'conversations')
-        link, error = own.tasks.load_report(task_id)
-        if error is not None:
-            return None, 'task_unverified'
-        if link is not None:
-            return own, ''
-        if self.scopes is None:
-            self.scopes = self._list_scopes()
-        if isinstance(self.scopes, str):
-            return None, self.scopes
-        found = []
-        for scope in self.scopes:
-            if self.probes >= _RUN_LINK_PROBES_PER_PAGE_COUNT:
-                return None, 'link_probe_budget'
-            self.probes += 1
-            try:
-                info = os.lstat(scope / 'conversations' / 'tasks' / f'{task_id}.json')
-            except FileNotFoundError:
-                continue
-            except OSError:
-                return None, 'task_unverified'
-            if not stat.S_ISREG(info.st_mode):
-                return None, 'task_unverified'
-            found.append(scope)
-        if len(found) != 1:
-            return None, 'task_ambiguous' if found else 'task_unverified'
-        return self._store(found[0] / 'conversations'), ''
-
-    def _list_scopes(self):
-        scopes = []
-        try:
-            with os.scandir(self.scopes_dir) as entries:
-                for entry in entries:
-                    if entry.name.startswith('.') or not entry.is_dir(follow_symlinks=False):
-                        continue
-                    if len(scopes) >= _RUN_LINK_SCOPES_MAX_DIRS:
-                        return 'link_scopes_over_bound'
-                    scopes.append(Path(entry.path))
-        except FileNotFoundError:
-            return []
-        except OSError:
-            return 'task_unverified'
-        return sorted(scopes)
+    The record (run_workspace.RUN_TASK_LINK_STORE_KEY, relative to the owner home) is the store of the agent that ran
+    it; the scheduler's _prepare_task_link bound the link in that store, so it is read and no other. A run made before
+    this release has no record: its link is in one of the owner's workspace stores (census Q88A: 1 of 2 on Feishu;
+    local/main has 137) and the run is kept rather than searched for. run_workspace.json is writable by the run, so a
+    record that is not a relative path inside the owner home cannot prove this owner's link."""
+    if record is None:
+        return None, 'task_link_store_unnamed'
+    parts = PurePosixPath(record).parts if isinstance(record, str) else ()
+    if not parts or PurePosixPath(record).is_absolute() or '..' in parts:
+        return None, 'task_link_store_invalid'
+    return owner.joinpath(*parts), ''
 
 
 # 函数用途: 退役已结算后台运行工作区的8把空写锁；结算依据取本户任务链接、调度库与执行状态，任何不明即保留。
 def _run_workspace_lock_page(home, retention, current, cursor, previous):
+    import math
+
     from ..conversation.ledger_gc import THREAD_SETTLE_GRACE_SECONDS
     from ..gateway_parts.io import try_existing_file_transition_at
+    from ..memory_archive.tool_output_retention import OWNER_TOOL_OUTPUT_RETENTION_DAYS
     from .run_workspace_locks import (
         RunLockMaintenance,
         scheduler_busy_run_ids,
@@ -1157,17 +1108,30 @@ def _run_workspace_lock_page(home, retention, current, cursor, previous):
         return {"partial": False, "cursor": {}, "retired": 0, "scanned": 0, "kept": {"policy_unverified": 1},
                 **({"since": since} if isinstance(since, str) else {})}
     owner = Path(scoped.owner_home_dir)
-    links = _RunTaskLinks(owner, Path(getattr(scoped, 'owner_workspace_dir', None) or owner / 'workspace'))
+    stores = {}
 
-    def task_unsettled(task_id, cutoff):
+    def task_unsettled(task_id, cutoff, record):
         # Only a run that passed every cheaper check asks for its task proof: a pass with nothing to settle stays cheap.
-        store, reason = links.store_for(task_id)
-        return reason if store is None else _run_task_unsettled(store, task_id, cutoff)
+        # store_tasks reads the month segment when the loose link in the named store is already packed.
+        root, reason = _run_link_store(owner, record)
+        if root is None:
+            return reason
+        if root not in stores:
+            from ..conversation.store import ConversationStore
 
+            stores[root] = ConversationStore(root, initialize=False)
+        return _run_task_unsettled(stores[root], task_id, cutoff)
+
+    # A run that called tools becomes a skeleton only when the tool-output lane retires its outputs, the owner's
+    # tool_output_days after the run (the same value that lane reads), and it settles one grace later. The page looks
+    # back that far, plus one day for its own daily cadence and one for the writer's UTC folder date.
+    tool_output_days = owner_retention_override(scoped, 'tool_output_days', OWNER_TOOL_OUTPUT_RETENTION_DAYS)
+    lookback_days = tool_output_days + math.ceil(THREAD_SETTLE_GRACE_SECONDS / 86400) + 2
     # 本版新建、已结算的纯骨架运行整目录打包进本户月段（run_dir_pack）；其余只退役六把空锁。
     # 有任何保全（全户或单任务）时上面已整页不做（_own_store_deletion_safe）。
     ports = RunLockMaintenance(directory_page, try_existing_file_transition_at, task_unsettled,
-                               lambda: scheduler_busy_run_ids(owner), THREAD_SETTLE_GRACE_SECONDS, pack=True)
+                               lambda: scheduler_busy_run_ids(owner), THREAD_SETTLE_GRACE_SECONDS, lookback_days,
+                               pack=True)
     return settle_run_workspace_locks(scoped, cursor, now=current, since=since, ports=ports)
 
 

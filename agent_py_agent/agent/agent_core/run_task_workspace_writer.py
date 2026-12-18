@@ -930,7 +930,16 @@ def _run_workspace_request(agent, params, user_prompt: str) -> EnsureRunWorkspac
         owner_home=str(owner_home or ""),
         source=str(getattr(params, "source", "") or "run"),
         delivery_contract=_host_delivery_contract(agent, params),
+        task_link_store=_task_link_store(agent, target_home),
     )
+
+
+# 函数用途: 返回这个代理写任务链接的会话库相对户根的位置（调度的 _prepare_task_link 写进同一个库）。
+#   配置的 conversation_workspace 在户外时返回空：运行目录页对这样的运行不找链接，留着并计数（task_link_store_unnamed）。
+def _task_link_store(agent, owner_home: Path) -> str:
+    root = Path(agent.conversation_store.storage.root).resolve(strict=False)
+    home = owner_home.resolve(strict=False)
+    return root.relative_to(home).as_posix() if root.is_relative_to(home) else ""
 
 
 @dataclass(frozen=True)
