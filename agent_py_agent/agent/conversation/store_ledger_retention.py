@@ -15,8 +15,14 @@ from dataclasses import replace
 from pathlib import Path
 
 from ..common.json_io import read_json_object_report
-from ..common.nofollow_fs import open_readonly_file_beneath
-from ..gateway_parts.io import cleanup_orphan_lock_files, locked_file_transition
+from ..common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
+from ..gateway_parts.io import (
+    _ORPHAN_LOCK_MIN_AGE_SECONDS,
+    _cleanup_orphan_lock_at,
+    cleanup_orphan_lock_files,
+    locked_file_transition,
+    try_existing_file_transition_at,
+)
 from ..memory_store.retired_thread_journal import iter_retired_threads, retired_thread_state
 from ..runtime_errors import DataCorruptionError
 from ..user_space.directory_paging import directory_page
@@ -35,6 +41,7 @@ from .store_layout import ConversationStorage
 from .store_wake_publication import (
     _frozen_pair,
     _stable_signal,
+    ordinary_wake_responsibility_guard,
     session_task_identity,
     signal_responsibility_guard,
 )
@@ -207,7 +214,7 @@ class _LedgerPass:
 
     # LLM: 旧格式同代/坏账/永久保护均不能删；不同代只释放旧handled，原v2纯校验器不执行迁移。
     # 函数用途: 返回可成对删除的dedupe及其指纹，否则只允许删旧handled。
-    def dedupe_candidate(self, signal):
+    def dedupe_candidate(self, signal, *, published_only=False):
         if not signal.dedupe_key:
             return None, None
         path = self.storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key)
@@ -219,6 +226,8 @@ class _LedgerPass:
         schema = raw.get("schema_version")
         if schema != "wake_dedupe.v2":
             raise _Keep("dedupe_schema")
+        if published_only and raw.get("phase") != "published":
+            raise _Keep("dedupe_unsettled")
         try:
             _, frozen = _frozen_pair(raw, signal.thread_id, signal.dedupe_key)
         except (DataCorruptionError, ValueError, TypeError, KeyError):
@@ -467,7 +476,9 @@ class _LedgerPass:
 def _window(scope, directory, cursor, limit):
     if scope.info(directory, directory=True) is None:
         return [], {}, True
-    return directory_page(scope.owner, directory.relative_to(scope.owner).parts, cursor, limit, require_dir_fd=False)
+    # The journal may already use half the receipt; keep room for the independent monitor page.
+    options = {'checkpoint_bytes': 1024} if directory == scope.storage.guidance_dedupe_dir else {}
+    return directory_page(scope.owner, directory.relative_to(scope.owner).parts, cursor, limit, require_dir_fd=False, **options)
 
 
 # LLM: 原页API不附行offset且不限字节；先用no-follow FD限长探一行，再以原API按单行纯解析，批最多64行。
@@ -780,6 +791,234 @@ def _maintain_ledger_retirement_page(request: StorageLaneRequest, *, roots: tupl
     return result
 
 
+def _monitor_leaf(name):
+    return (isinstance(name, str) and name not in ('', '.', '..') and len(os.fsencode(name)) <= 255
+            and not any(ch in name for ch in ('/', '\\', '\x00')))
+
+
+def _monitor_pair(scope, path, since, *, recovering=False):
+    """Derive authority from the original records, never from the resume token."""
+    signal, info, due = scope.handled_record(path)
+    if not due:
+        raise _Keep('monitor_not_due')
+    if (not _timestamp(signal.created_at) or signal.created_at < since or signal.handled_at < since
+            or signal.reason != 'scheduled_job_due' or not signal.dedupe_key):
+        raise _Keep('monitor_outside_generation')
+    if recovering and any(scope.info(location / path.name) for location in (scope.storage.wake_queue_dir / 'urgent',
+            scope.storage.wake_queue_dir / 'normal', scope.storage.wake_quarantine_dir)):
+        raise _Keep('monitor_pending')
+    dedupe = scope.storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key)
+    try:
+        match, di = scope.dedupe_candidate(signal, published_only=True)  # Original frozen identity and retain_handled.
+    except _SliceEnd:
+        if scope.budget.remaining_ms() > 0:
+            other = scope.info(dedupe)
+            if other is not None and info.st_size + other.st_size > scope.budget.max_bytes:
+                raise _Keep('monitor_item_exceeds_budget') from None
+        raise
+    if match != dedupe and not (recovering and scope.info(dedupe) is None):
+        raise _Keep('monitor_not_paired')
+    return signal, info, dedupe, di
+
+
+def _monitor_mark(info):
+    return list(_fingerprint(info)) if info is not None else None
+
+
+def _monitor_select(scope, path, since):
+    current = scope.info(path)
+    if current is None or current.st_mtime > scope.now - HANDLED_WAKE_RETENTION_DAYS * 86400:
+        raise _Keep('monitor_not_due')  # New writes cannot become eligible through this extra pass early.
+    if current.st_size > scope.budget.max_bytes:
+        raise _Keep('monitor_item_exceeds_budget')
+    _, hi, dedupe, di = _monitor_pair(scope, path, since)
+    if hi.st_size + di.st_size > scope.budget.max_bytes:
+        raise _Keep('monitor_item_exceeds_budget')
+    locks = []
+    for body in (path, dedupe):
+        li = scope.info(body.with_name(body.name + '.lock'))
+        if li is None or li.st_size or scope.now - li.st_mtime < _ORPHAN_LOCK_MIN_AGE_SECONDS:
+            raise _Keep('monitor_lock_not_ready')
+        locks.append(_monitor_mark(li))
+    # Record existing identities BEFORE attempting a mutation (published by the caller).
+    return [path.name, dedupe.name, _monitor_mark(hi), _monitor_mark(di), *locks]
+
+
+def _monitor_apply(scope, job, since):
+    """Recheck every live byte's proof under the original gates; a crash replays this same pair."""
+    if (not isinstance(job, list) or len(job) != 6 or not all(_monitor_leaf(n) and n.endswith('.json') for n in job[:2])
+            or not all(isinstance(stamp, list) and len(stamp) == 5 and all(type(i) is int for i in stamp)
+                       for stamp in job[2:])):
+        raise _Keep('monitor_invalid_position')
+    paths = (scope.storage.wake_handled_dir / job[0], scope.storage.wake_dedupe_dir / job[1])
+    if job[2][2] + job[3][2] > scope.budget.max_bytes:
+        raise _Keep('monitor_item_exceeds_budget')
+
+    def write():
+        with ExitStack() as dirs:
+            fds = []
+            for path in paths:
+                fd = open_directory_beneath(scope.owner, path.parent.relative_to(scope.owner).parts, require_dir_fd=True)
+                dirs.callback(os.close, fd)
+                fds.append(fd)
+            def seen(i, *, lock=False):
+                try:
+                    return os.stat(paths[i].name + ('.lock' if lock else ''), dir_fd=fds[i], follow_symlinks=False)
+                except FileNotFoundError:
+                    return None
+
+            before = [seen(0), seen(1)]
+            if any(info is not None and _monitor_mark(info) != job[2+i] for i, info in enumerate(before)):
+                raise _Keep('changed')
+            if before[0] is None and before[1] is not None:
+                raise _Keep('monitor_not_paired')  # Never remove a dedupe record without live handled proof.
+            if before[0] is not None:
+                if scope.info(scope.storage.wake_task_index_lock_path) is None:
+                    raise _Keep('monitor_publication_guard_missing')
+                # This branch admits only scheduled_job_due; re-read it under the ordinary publisher's
+                # own guard. No data may change unless that positive type and frozen generation still match.
+                dirs.enter_context(ordinary_wake_responsibility_guard(scope.storage, blocking=False))
+                with ExitStack() as locks:
+                    for i in (1, 0):  # publication/resp -> dedupe -> handled, no lock creation
+                        li = seen(i, lock=True)
+                        if i == 1 and li is None and before[1] is None:
+                            continue  # last cursor survived after dedupe/lock already went away
+                        if li is None or _monitor_mark(li) != job[4+i] or scope.now - li.st_mtime < _ORPHAN_LOCK_MIN_AGE_SECONDS:
+                            raise _Keep('changed')
+                        if not locks.enter_context(try_existing_file_transition_at(fds[i], paths[i])):
+                            raise BlockingIOError
+                    _, hi, derived, di = _monitor_pair(scope, paths[0], since, recovering=True)
+                    if (derived != paths[1] or _monitor_mark(hi) != job[2]
+                            or (di is not None and _monitor_mark(di) != job[3])):
+                        raise _Keep('changed')  # Verify BOTH generations before the first unlink.
+                    for i, info in ((1, di), (0, hi)):
+                        if info is None:
+                            continue
+                        latest = os.stat(paths[i].name, dir_fd=fds[i], follow_symlinks=False)
+                        if (latest.st_nlink != 1 or _monitor_mark(latest) != job[2+i]
+                                or _fingerprint(latest) != _fingerprint(info)):
+                            raise _Keep('changed')
+                        os.unlink(paths[i].name, dir_fd=fds[i])
+                        scope.result['deleted_items'] += 1
+                        scope.result['freed_bytes'] += latest.st_size
+            # Neither the cursor nor a vanished body authorizes unlocking. Original FD-based
+            # proof requires an absent companion, >=24h, same single-link inode and successful try-flock.
+            for i, path in enumerate(paths):
+                if _cleanup_orphan_lock_at(fds[i], path.name + '.lock', current=scope.now,
+                                           confirm=lambda st, i=i: _monitor_mark(st) == job[4+i] and st.st_size == 0):
+                    scope.result['deleted_items'] += 1
+            return 'retired'
+    return scope.run_write(write)
+
+
+def _monitor_page(request, state, result, budget):
+    """One bounded owner-wide stream. A completed sweep sleeps a day; main GC keeps its own position."""
+    walk = state.get('monitor_retire')
+    if not isinstance(walk, dict) or not _timestamp(walk.get('since')) or not _timestamp(walk.get('due')):
+        if _timestamp(request.now):
+            # First observation is not an assertion about the installed version or the age of old data.
+            state['monitor_retire'] = {'since': request.now, 'due': request.now + HANDLED_WAKE_RETENTION_DAYS * 86400}
+        return
+    if request.now < walk['due']:
+        return
+    if budget.max_items == 1:
+        walk['yield_one'] = not walk.get('yield_one', False)
+        if not walk['yield_one']:
+            return
+    cap = min(32, max(1, budget.max_items // 2))
+    # Keep at least half the time for the pre-existing ledger work and publication of both cursors.
+    window = budget.remaining_ms()
+    page = replace(budget, max_items=cap, deadline=time.monotonic() + min(7.0, window * 0.35) / 1000)
+    owner = Path(request.home.owner_home_dir)
+    stores = Path(request.home.owner_workspace_dir).relative_to(owner).parts + ('runtime', 'workspaces')
+    phase = walk.get('phase', 'direct')
+    if phase not in ('direct', 'roots', 'workspace'):
+        raise ValueError('invalid_monitor_root_position')
+    if phase == 'roots':
+        try:
+            names, scan, eof = directory_page(owner, stores, walk.get('roots', {}), 1,
+                                              require_dir_fd=False, checkpoint_bytes=1024, deadline=page.deadline)
+        except (OSError, ValueError):
+            result['items'] += 1
+            result['protected']['monitor_unknown_roots'] += 1
+            walk.pop('roots', None)  # Restart discovery only; do not block the ordinary GC.
+            return
+        result['items'] += max(1, scan.pop('last_scanned', len(names)))
+        walk['roots'] = scan
+        if not names:
+            if eof:
+                elapsed_days = int((request.now - walk['due']) // 86400)
+                state['monitor_retire'] = {'since': walk['since'], 'due': walk['due'] + (elapsed_days + 1) * 86400}
+            return
+        walk.update(phase='workspace', workspace=names[0])
+        phase = 'workspace'
+    if phase == 'workspace' and not _monitor_leaf(walk.get('workspace')):
+        raise ValueError('invalid_monitor_workspace')
+    parts = ('conversations',) if phase == 'direct' else (*stores, walk['workspace'], 'conversations')
+    if page.exhausted(result['items'], result['bytes']):
+        return
+    try:
+        scope = _LedgerPass(ConversationStorage(owner.joinpath(*parts), initialize=False), request.now,
+                            request.run_write, owner=owner, receipt=result, budget=budget)
+        scope.info(scope.root, directory=True)
+    except (OSError, ValueError, _Keep):
+        walk.update(phase='roots')
+        for key in ('workspace', 'scan', 'pending'):
+            walk.pop(key, None)
+        return
+    pending = walk.setdefault('pending', [])
+    # Only process marks from a previous receipt. Never issue an unlink on the selecting visit.
+    while pending and not page.exhausted(result['items'], result['bytes']):
+        result['items'] += 1
+        try:
+            # The soft per-stage window admits work; an in-flight proof uses the unchanged
+            # parent hard deadline. Restarting that proof at every soft cutoff can starve deep roots.
+            scope.attempt(lambda job: _monitor_apply(scope, job, walk['since']), pending[0])
+        except _SliceEnd:
+            return
+        except (OSError, ValueError, DataCorruptionError):
+            scope.error('monitor_pair_retry', scope.storage.wake_handled_dir)
+            return  # replay same persisted pair (possibly partially unlinked)
+        pending.pop(0)
+    if pending:
+        return
+    # All marks share this single root, so their arrays require no per-record path or extra file.
+    while not page.exhausted(result['items'], result['bytes']):
+        try:
+            names, scan, eof = directory_page(owner, (*parts, 'wake_queue', 'handled'), walk.get('scan', {}),
+                                              1, require_dir_fd=False, checkpoint_bytes=1024, deadline=page.deadline)
+        except (OSError, ValueError):
+            result['items'] += 1
+            result['protected']['monitor_unknown_directory'] += 1
+            if not pending:
+                walk.update(phase='roots')
+                for key in ('workspace', 'scan', 'pending'):
+                    walk.pop(key, None)
+            break
+        result['items'] += max(1, scan.pop('last_scanned', len(names)))
+        if names and names[0].endswith('.json'):
+            path = scope.storage.wake_handled_dir / names[0]
+            try:
+                mark = _monitor_select(scope, path, walk['since'])
+                if len(json.dumps([*pending, mark], separators=(',', ':'))) > 1536:
+                    break  # Do not skip the first mark of the next bounded batch.
+                pending.append(mark)
+            except _SliceEnd:
+                break
+            except _Keep as exc:
+                if str(exc) != 'monitor_not_due':
+                    result['protected'][str(exc)] += 1
+            except (OSError, ValueError, DataCorruptionError):
+                scope.error('monitor_pair_unreadable', path)
+        walk['scan'] = scan
+        if eof:
+            if not pending:
+                walk.update(phase='roots')
+                for key in ('workspace', 'scan', 'pending'):
+                    walk.pop(key, None)
+            break
+
+
 def maintain_conversation_ledgers_lane(request: StorageLaneRequest) -> dict:
     """规范根、原退休阶段和初始GC共用持久lane续点与一份预算。"""
     if request.legal_hold:
@@ -813,13 +1052,24 @@ def maintain_conversation_ledgers_lane(request: StorageLaneRequest) -> dict:
         should_yield = stock_cpu_exhausted
     owner = Path(request.home.owner_home_dir)
     workspace_parts = Path(request.home.owner_workspace_dir).relative_to(owner).parts + ('runtime', 'workspaces')
+    _monitor_page(request, state, result, budget)
+    if result['items'] and not stock:
+        # Part of this tick was used by a due revisit; leave the usual finish reserve before
+        # admitting more primary work. Do not reduce the normal idle or long GC stock tick.
+        budget = replace(budget, deadline=budget.deadline - _TURN_STOCK_FINISH_RESERVE_MS / 1000)
+    if state.get('ledger_waiting_monitor') is True:
+        if state['monitor_retire']['due'] > request.now:
+            state.pop('ledger_waiting_monitor')
+            result['complete'] = True
+        return result
     while (not budget.exhausted(result['items'], result['bytes'])
            and (should_yield is None or not should_yield())):
         discovery = state.get('discovery', 'direct')
         if discovery not in {'direct', 'workspaces', 'guidance'}:
             raise ValueError('invalid_ledger_root_cursor')
         if discovery == 'workspaces' and not state.get('workspace'):
-            names, scan, complete = directory_page(owner, workspace_parts, state.get('roots', {}), 1, require_dir_fd=False)
+            names, scan, complete = directory_page(owner, workspace_parts, state.get('roots', {}), 1,
+                                                   require_dir_fd=False, checkpoint_bytes=1024)
             state['roots'] = scan
             result['items'] += max(1, scan.pop('last_scanned', len(names)))
             if not names:
@@ -871,6 +1121,11 @@ def maintain_conversation_ledgers_lane(request: StorageLaneRequest) -> dict:
             result['complete'] = not state.get('unknown_seen', False)
             result['cursor'] = {'version': 2, 'discovery': 'direct', 'stage': 'retire',
                                 'journal_offset': state.get('journal_offset', 0)}
+            if 'monitor_retire' in state:
+                result['cursor']['monitor_retire'] = state['monitor_retire']
+                if result['complete'] and state['monitor_retire']['due'] <= request.now:
+                    result['cursor']['ledger_waiting_monitor'] = True
+                    result['complete'] = False
             return result
         if state.get('stage', 'retire') == 'retire':
             state.update(stage='gc', inner={})

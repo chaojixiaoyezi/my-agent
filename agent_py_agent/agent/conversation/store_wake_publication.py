@@ -129,14 +129,21 @@ def task_responsibility_guard(storage: ConversationStorage, thread_id: str, task
             _TASK_GUARDS.reset(token)
 
 
+@contextmanager
+def ordinary_wake_responsibility_guard(storage: ConversationStorage, *, blocking: bool):
+    """Use the existing non-session-task publication order; no per-monitor lock."""
+    with (_publication_guard(storage.root, blocking=blocking),
+          _task_index_guard(storage, exclusive=False, blocking=blocking)):
+        yield
+
+
 # LLM: 普通事件保持原owner维护门；session_task额外共用检查者的task门，不把不同事件强行合成一个wake。
 # 函数用途: 为原发布及结案路径选择正确的锁边界。
 @contextmanager
 def signal_responsibility_guard(storage: ConversationStorage, signal: WakeSignal, *, blocking: bool = True):
     identity = session_task_identity(signal)
     if identity is None:
-        with (_publication_guard(storage.root, blocking=blocking),
-              _task_index_guard(storage, exclusive=False, blocking=blocking)):
+        with ordinary_wake_responsibility_guard(storage, blocking=blocking):
             yield
     else:
         with task_responsibility_guard(storage, *identity, blocking=blocking):
