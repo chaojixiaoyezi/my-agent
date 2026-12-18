@@ -336,11 +336,16 @@ def test_mixed_hold_does_not_cancel_retry_or_replay_sent_route():
     assert record_notice_results(done, {'one': 'unknown'}, now=103) == done
 
 
-def test_unrelated_proactive_delivery_keeps_original_retry_eligibility(http):
+# 3dafdb353：普通私聊若已确证拒收且未开始，同键重入保留原事实，不因通道恢复而再发。
+def test_unrelated_proactive_delivery_does_not_resend_a_confirmed_rejection(http):
     context = DeliveryContext('feishu', 'ou_receiver', mode='proactive', idempotency_key='unrelated')
     envelope = ReplyEnvelope('合成普通消息')
     assert http.service.deliver(context, envelope).delivery_status == 'failed'
     assert http.service._host_delivery_store.terminal_receipt('host-delivery:unrelated') is None
+    assert len(http.posts) == 1
     http.status, http.code = 200, 0
-    assert http.service.deliver(context, envelope).delivery_status == 'sent'
-    assert len(http.posts) == 2 and http.posts[0] == http.posts[1]
+    replay = http.service.deliver(context, envelope)
+    assert replay.delivery_status == 'unknown'
+    assert any(item.get('phase') == 'recipient_rejected' and item.get('effect_outcome') == 'not_started'
+               for item in replay.component_receipts)
+    assert len(http.posts) == 1

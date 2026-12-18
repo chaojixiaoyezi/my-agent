@@ -160,8 +160,8 @@ def _admin_binding(agent):
     if not error and not is_feishu_user_open_id(target):
         _LOGGER.warning('feishu admin binding recipient invalid: owner=%s', getattr(home, 'owner_id', ''))
         return 'invalid_recipient'
-    state = {'': 'bound', 'CHANNEL_ADAPTER_UNAVAILABLE': 'missing', 'CHANNEL_TARGET_AMBIGUOUS': 'multiple',
-             'CHANNEL_TARGET_OUT_OF_SCOPE': 'disabled'}.get(error, 'unreadable')
+    state = {'': 'bound', 'CHANNEL_ADAPTER_UNAVAILABLE': 'missing', 'DELIVERY_TARGET_MISSING': 'missing',
+             'CHANNEL_TARGET_AMBIGUOUS': 'multiple', 'CHANNEL_TARGET_OUT_OF_SCOPE': 'disabled'}.get(error, 'unreadable')
     if state == 'unreadable':
         _LOGGER.warning('feishu admin binding unreadable: owner=%s error_code=%s',
                         getattr(home, 'owner_id', ''), error)

@@ -61,7 +61,8 @@ def test_wall_clock_backwards_preserves_input_but_delays_old_render(application_
 def test_admin_target_uses_current_binding_and_never_accepts_arbitrary_recipient(tmp_path):
     home = SimpleNamespace(root=tmp_path, owner_home_dir=tmp_path, owner_provider='local', owner_kind='main', owner_id='local/main')
     agent = SimpleNamespace(home_paths=home, config=SimpleNamespace(admin_channel_identity_enabled=True))
-    assert resolve_message_target(agent, 'feishu')[3] == 'CHANNEL_ADAPTER_UNAVAILABLE'
+    # 5150cd8c3：已启用的渠道没有绑定接收人是缺少目标，不是适配器不可用。
+    assert resolve_message_target(agent, 'feishu')[3] == 'DELIVERY_TARGET_MISSING'
     bind_admin_channel_identity(tmp_path, 'feishu', 'ou_admin')
     assert resolve_message_target(agent, 'feishu')[:2] == ('feishu', 'ou_admin')
     bind_admin_channel_identity(tmp_path, 'feishu', 'ou_another')
@@ -72,7 +73,7 @@ def test_admin_target_uses_current_binding_and_never_accepts_arbitrary_recipient
     home.owner_kind = 'main'
     assert resolve_message_target(agent, 'arbitrary-channel')[3] == 'CHANNEL_TARGET_OUT_OF_SCOPE'
     remove_admin_channel_identity(tmp_path, 'feishu', 'ou_admin')
-    assert resolve_message_target(agent, 'feishu')[3] == 'CHANNEL_ADAPTER_UNAVAILABLE'
+    assert resolve_message_target(agent, 'feishu')[3] == 'DELIVERY_TARGET_MISSING'
 
 
 @pytest.mark.parametrize('mentions,allowed', [([], False), ([{'key':'@_all','id':{'open_id':'all'}}],False),

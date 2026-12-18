@@ -19,6 +19,9 @@ from ..common.nofollow_fs import (
 from ..common.strict_json import decode_strict_json
 from .feishu_receipt_policy import FEISHU_NATIVE_WINDOW_SECONDS, recipient_rejection
 
+# 目录描述符支持由解释器决定，分页时不再重复查询同一个可变集合。
+_OPEN_UNLINK_BY_DIR_FD = os.open in os.supports_dir_fd and os.unlink in os.supports_dir_fd
+
 # 首发原生幂等窗结束后再保留完整一天；每天沿既有维护时钟重新检查存量。
 _GRACE_SECONDS = 24 * 60 * 60
 # 暂时的本地资源占用不推进到下一次日审；沿现有分钟级维护节拍复查。
@@ -281,8 +284,7 @@ def _result(cursor, complete, items=0, size=0, removed=0):
 
 def advance_page(io, root, cursor, now, *, items=_PAGE_NAME_COUNT, size=8 * 1024 * 1024, deadline=None):
     """One physical domain, one phase/page. Native cursor rechecks a mutated directory before declaring it complete."""
-    if (not hasattr(os, 'O_NOFOLLOW') or os.open not in os.supports_dir_fd
-            or os.unlink not in os.supports_dir_fd):
+    if not hasattr(os, 'O_NOFOLLOW') or not _OPEN_UNLINK_BY_DIR_FD:
         return {**_result(cursor, True), 'deferred_reason': 'host_delivery_verified_directory_unavailable'}
     due = cursor.get('next_audit_at')
     if _stamp(due) and due - _GRACE_SECONDS <= now < due:
