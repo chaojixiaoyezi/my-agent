@@ -418,14 +418,16 @@ class SchedulerService:
             if link is None:
                 if float(claim.run.get("started_at") or 0.0) != 0.0:
                     raise ValueError("previously started scheduled task link is missing")
+                from ..conversation.models import TASK_LINK_PACK_ORIGIN
                 from .execution_policy import scheduled_run_actor
 
                 # 过期领取可能在等任务门时已被撤回；禁止迟到的首次绑定重建孤立链接。
                 self.repository.check_run_claim(claim.run_id, claim.claim_id)
+                # 本版首次建立的监控运行链接带打包归属；结算满宽限后它和历史成员成对进本户月段。
                 link = tasks.bind({
                     "thread_id": str(claim.run["thread_id"]), "task_id": claim.run_id,
                     "goal": str(claim.run["prompt"]), "status": "active", "now": now,
-                }, host_channel_actor=scheduled_run_actor(self, claim.run))
+                }, host_channel_actor=scheduled_run_actor(self, claim.run), pack_origin=TASK_LINK_PACK_ORIGIN)
             if link.task_id != claim.run_id or link.thread_id != str(claim.run["thread_id"]):
                 raise ValueError("scheduled task link identity differs from the claimed run")
             return str(link.status)

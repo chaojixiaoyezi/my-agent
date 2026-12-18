@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import logging
+import os
 import threading
 import uuid
 from collections.abc import Callable, Iterable
@@ -211,6 +213,87 @@ def _clone_cached_task_link(link: ThreadTaskLink) -> ThreadTaskLink:
     )
 
 
+# LLM: 已结算的监控运行记录可能已打包进本户月段（user_space.task_record_pack）；原件缺失才读打包件，打包件读不了抛
+#   OSError（不当缺失）。没有打包件时原样抛 FileNotFoundError，缺失合同不变。packed 为调用方一次批量读的结果。
+# 函数用途: 原件缺失时取同一路径最近发表的打包记录正文。
+def _packed_link_text(path: Path, packed: dict | None = None) -> str:
+    found = packed.get(path) if packed else None
+    if found is None:
+        from ..user_space.task_record_pack import read_packed_task_files
+
+        found = read_packed_task_files((path,)).get(path)
+    if found is None:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(path))
+    return found.data.decode("utf-8")
+
+
+# 函数用途: 一批任务记录里原件缺失的，一次读出本户打包件；打包件读不了时返回空，由逐条读取各自报错。
+def _packed_links(paths) -> dict:
+    missing = [path for path in paths if not os.path.lexists(path)]
+    if not missing:
+        return {}
+    from ..user_space.task_record_pack import read_packed_task_files
+
+    try:
+        return read_packed_task_files(missing)
+    except OSError:
+        return {}
+
+
+# LLM: 幽灵判定只认“原件和打包件都没有”；打包件读不了时一个都不算缺失，宁可留到下次也不剔除合法成员。
+# 函数用途: 返回给定任务中记录确实不存在的那些。
+def _absent_task_links(storage: ConversationStorage, task_ids) -> set[str]:
+    paths = {storage.task_path(task_id): task_id for task_id in task_ids
+             if not storage.task_path(task_id).exists()}
+    if not paths:
+        return set()
+    from ..user_space.task_record_pack import read_packed_task_files
+
+    try:
+        packed = read_packed_task_files(tuple(paths))
+    except OSError:
+        return set()
+    return {task_id for path, task_id in paths.items() if path not in packed and not path.exists()}
+
+
+# LLM: 迟到写入口的前置：原件已打包删除时，先在原 JSON 锁内把打包原字节放回原名，后续原写口照常读改写，新散件为准。
+# 函数用途: 写任务记录前恢复已打包的原件；返回是否放回，没有打包件时不做任何事。
+def _restore_packed_link(path: Path) -> bool:
+    if os.path.lexists(path):
+        return False
+    from ..user_space.task_record_pack import restore_packed_task_record
+
+    return restore_packed_task_record(path)
+
+
+# LLM: 任务记录 require_existing 读改写的统一入口：先放回已打包的原件；放回检查与取锁之间若被打包页删掉原件，
+#   打包件已是同一字节，再放回一次重试。放回的散件是新 mtime，宽限内不会再被打包，所以最多重试一次。
+# 函数用途: 对一条任务记录做原子读改写，原件已打包时照常成功，真的不存在时沿原 FileNotFoundError。
+def update_task_link_file(path: Path, updater: Callable[[dict[str, Any]], dict[str, Any]], **options) -> dict[str, Any]:
+    _restore_packed_link(path)
+    try:
+        return update_json_file_atomic(path, updater, require_existing=True, **options)
+    except FileNotFoundError:
+        if not _restore_packed_link(path):
+            raise
+    return update_json_file_atomic(path, updater, require_existing=True, **options)
+
+
+# LLM: bind 的更新器在原 JSON 锁内：原件缺失而本户有打包修订时以它为当前值合并，绝不按“新任务”重建或复活终态。
+# 函数用途: 返回原 JSON 锁内的当前记录字典（原件优先，缺失读打包件，都没有为空）。
+def _current_link_payload(path: Path, data: dict[str, Any]) -> dict[str, Any]:
+    if data or os.path.lexists(path):
+        return data
+    try:
+        text = _packed_link_text(path)
+    except FileNotFoundError:
+        return data
+    payload = json.loads(text)
+    if not isinstance(payload, dict):
+        raise DataCorruptionError(f"conversation task link is unreadable: {path.stem}")
+    return payload
+
+
 # LLM: 请求 task_id 必须与原文件 payload.task_id 精确相同，即便 thread 相同也不能串账；失败沿原 load_report 坏账错误返回。
 #   仅在读取前后物理文件指纹相同且身份校验通过时缓存 ThreadTaskLink，错误绝不缓存以保持原 context 诊断。
 # 函数用途: 读取精确任务关联并核验身份，未变化文件复用内存快照，保留坏账错误而不推断其它任务。
@@ -219,6 +302,7 @@ def _read_task_link(
     task_id: str,
     *,
     context: str = "conversation.task_link.read",
+    packed: dict | None = None,
 ) -> tuple[ThreadTaskLink | None, dict[str, Any] | None]:
     resolved_path = path if isinstance(path, Path) else Path(path)
     key = str(resolved_path)
@@ -239,7 +323,11 @@ def _read_task_link(
             if cached_link is not None:
                 return _clone_cached_task_link(cached_link), None
     try:
-        payload = json.loads(resolved_path.read_text(encoding="utf-8"))
+        try:
+            text = resolved_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            text = _packed_link_text(resolved_path, packed)
+        payload = json.loads(text)
         if not isinstance(payload, dict):
             raise ValueError(f"conversation task link is {type(payload).__name__}, expected object")
         link = ThreadTaskLink.from_dict(payload)
@@ -449,6 +537,7 @@ def _merged_task_link(
     current: float,
     path_exists: bool,
     capability_selection: TaskCapabilitySelection | None = None,
+    pack_origin: str = "",
 ) -> ThreadTaskLink:
     requested_duration = (
         max(1, int(request["duration_seconds"]))
@@ -465,7 +554,7 @@ def _merged_task_link(
     if not data:
         if path_exists:
             raise DataCorruptionError(f"conversation task link is unreadable: {task_id}")
-        return _new_task_link(
+        created = _new_task_link(
             request,
             thread_id=thread_id,
             task_id=task_id,
@@ -474,6 +563,8 @@ def _merged_task_link(
             requested_expires_at=requested_expires_at,
             capability_selection=capability_selection,
         )
+        # 打包归属只在真正新建时写入；已有链接（含旧版写的）沿用原值，不补。
+        return replace(created, pack_origin=pack_origin) if pack_origin else created
     existing = ThreadTaskLink.from_dict(data)
     if not existing.thread_id or existing.task_id != task_id:
         raise DataCorruptionError(f"conversation task link identity is invalid: {task_id}")
@@ -652,7 +743,7 @@ def _transition_capability_selection(
 
     with store.transition_guard(task_id):
         try:
-            payload = update_json_file_atomic(store.storage.task_path(task_id), updater, require_existing=True)
+            payload = update_task_link_file(store.storage.task_path(task_id), updater)
         except _CapabilitySelectionSkipped:
             return None
     return ThreadTaskLink.from_dict(payload).capability_selection
@@ -905,8 +996,8 @@ class TaskStore:
             self.storage.thread_path(thread.thread_id), thread, cursor=history, limit=remaining,
         )
         result["items"] += remaining
-        ghosts = {task_id for task_id in ids if task_id not in thread.active_task_ids
-                  and not self.storage.task_path(task_id).exists()}
+        ghosts = _absent_task_links(self.storage, [task_id for task_id in ids
+                                                   if task_id not in thread.active_task_ids])
         if ghosts:
             result["pruned_task_ids"] = write(lambda: self._prune_ghost_task_ids(thread.thread_id, ghosts))
         position["history"] = next_cursor if next_cursor is not None else history + len(ids)
@@ -973,8 +1064,10 @@ class TaskStore:
             from .run_claim import detached_task_claim_scope_id
             from .store_claims import _read_claim_report
             removable = set()
+            absent = _absent_task_links(self.storage, [identifier for identifier in ghosts
+                                                       if identifier not in latest.active_task_ids])
             for identifier in ghosts:
-                if identifier in latest.active_task_ids or self.storage.task_path(identifier).exists():
+                if identifier not in absent:
                     continue
                 scope = detached_task_claim_scope_id(thread_id, identifier)
                 claim, error = _read_claim_report(self.storage.background_claim_path(scope))
@@ -1005,7 +1098,8 @@ class TaskStore:
     # 函数用途: 幂等保存任务/主根身份及不可变引用输入，再同步原索引；冲突在原锁内落盘前拒绝。
     def bind(self, request: dict, *, capability_selection: TaskCapabilitySelection | None = None,
              host_channel_actor: HostChannelActor | None = None,
-             host_message_context: HostMessageContextBinding | None = None) -> ThreadTaskLink:
+             host_message_context: HostMessageContextBinding | None = None,
+             pack_origin: str = "") -> ThreadTaskLink:
         if capability_selection is not None and (
             not isinstance(capability_selection, TaskCapabilitySelection) or capability_selection.status != "pending"
         ):
@@ -1037,9 +1131,11 @@ class TaskStore:
             if work_kind and work_name:
                 _assert_no_named_task_conflict(self, thread.thread_id, task_id, work_kind, work_name)
             path = self.storage.task_path(task_id)
-            payload = update_json_file_atomic(
-                path,
-                lambda data: _bind_message_context(data, _bind_actor_link(data, _merged_task_link(
+
+            # 原件已打包删除时以打包修订为当前值合并（锁内读），新散件为准；绝不当作新任务重建。
+            def write(data):
+                data = _current_link_payload(path, data)
+                return _bind_message_context(data, _bind_actor_link(data, _merged_task_link(
                     data,
                     request=request,
                     thread_id=thread.thread_id,
@@ -1047,8 +1143,10 @@ class TaskStore:
                     current=current,
                     path_exists=path.exists(),
                     capability_selection=capability_selection,
-                ), host_channel_actor, thread), host_message_context).to_dict(),
-            )
+                    pack_origin=pack_origin,
+                ), host_channel_actor, thread), host_message_context).to_dict()
+
+            payload = update_json_file_atomic(path, write)
             link = ThreadTaskLink.from_dict(payload)
             indexed_thread = self.update_thread_index(
                 thread.thread_id,
@@ -1197,7 +1295,7 @@ class TaskStore:
             return replace(latest, skill_snapshot_refs=(*latest.skill_snapshot_refs, fixed)).to_dict()
 
         with self.transition_guard(task_id):
-            result = update_json_file_atomic(self.storage.task_path(selected), updater, require_existing=True)
+            result = update_task_link_file(self.storage.task_path(selected), updater)
         return ThreadTaskLink.from_dict(result)
 
     # LLM: store_tasks 的持久化合同：读取精确任务关联，沿原合同把损坏记录抛为 DataCorruptionError；修改须同步本领域调用方与存储回归。
@@ -1261,8 +1359,9 @@ class TaskStore:
                                            *((thread.workspace_task_id,) if thread.workspace_task_id else ()),
                                            *thread.active_task_ids, *recent)))
             links, errors = [], []
+            packed = _packed_links([self.storage.task_path(identifier) for identifier in selected])
             for identifier in selected:
-                link, error = _read_task_link(self.storage.task_path(identifier), identifier)
+                link, error = _read_task_link(self.storage.task_path(identifier), identifier, packed=packed)
                 if link is not None and link.thread_id != thread_id:
                     error = runtime_error_report(DataCorruptionError('task link belongs to another thread'),
                                                  context='conversation.task_context.scope')
@@ -1326,8 +1425,9 @@ class TaskStore:
     ) -> tuple[list[ThreadTaskLink], list[dict[str, Any]]]:
         links: list[ThreadTaskLink] = []
         load_errors: list[dict[str, Any]] = []
+        packed = _packed_links([self.storage.task_path(task_id) for task_id in task_ids])
         for task_id in task_ids:
-            link, error = _read_task_link(self.storage.task_path(task_id), str(task_id))
+            link, error = _read_task_link(self.storage.task_path(task_id), str(task_id), packed=packed)
             if link is not None:
                 links.append(link)
             if error is not None:
@@ -1371,6 +1471,8 @@ class TaskStore:
         task_id = str(request.get("task_id") or "").strip()
         goal = str(request.get("goal") or "").strip()
         path = self.storage.task_path(task_id)
+        if task_id and goal:
+            _restore_packed_link(path)
         if not task_id or not goal or not path.exists():
             return None
         updated = False
@@ -1387,7 +1489,7 @@ class TaskStore:
             updated = True
             return replace(current, goal=goal).to_dict()
 
-        payload = update_json_file_atomic(path, updater, require_existing=True)
+        payload = update_task_link_file(path, updater)
         return ThreadTaskLink.from_dict(payload) if updated else None
 
     # LLM: 续跑关联的唯一写入口：在文件锁内按稳定键幂等追加，重复 wake/冻结重投不会重复记账；
@@ -1468,7 +1570,7 @@ def _update_task_status(store: TaskStore, request: dict) -> ThreadTaskLink | Non
     released = (requested_status.strip().lower() not in THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES
                 and str(cached_link.status or "") == "interrupted"
                 and store.release_interrupted_index(cached_link.thread_id, task_id))
-    payload = update_json_file_atomic(path, updater, require_existing=True)
+    payload = update_task_link_file(path, updater)
     if not updated and not already_satisfied:
         if released:
             # CAS 未命中：按链接现状重新推导，补回刚摘掉的标记。
@@ -1493,6 +1595,7 @@ def _append_task_link_row(
     if not task_id or not isinstance(row, dict):
         return None
     path = storage.task_path(task_id)
+    _restore_packed_link(path)
     if not path.exists():
         return None
     appended = False
@@ -1513,7 +1616,7 @@ def _append_task_link_row(
         appended = True
         return replace(link, **{field: tuple(rows)}).to_dict()
 
-    payload = update_json_file_atomic(path, updater, require_existing=True)
+    payload = update_task_link_file(path, updater)
     return ThreadTaskLink.from_dict(payload)
 
 

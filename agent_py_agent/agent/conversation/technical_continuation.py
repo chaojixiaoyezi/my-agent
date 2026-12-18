@@ -4,7 +4,6 @@ from __future__ import annotations
 import logging
 from dataclasses import asdict, dataclass, replace
 
-from ..gateway_parts.io import update_json_file_atomic
 from ..turn_end import result_turn_end_reason
 
 WAKE_REASON = "technical_cutoff_continue"
@@ -106,8 +105,10 @@ def _write(store, task_id, update, *, origin=None, publish=None):
             updated = {**updated, "host_user_origin": origin}
         return updated
 
+    from .store_tasks import update_task_link_file
+
     with store.tasks.transition_guard(task_id):
-        update_json_file_atomic(store.storage.task_path(task_id), apply, require_existing=True)
+        update_task_link_file(store.storage.task_path(task_id), apply)
     return result
 
 

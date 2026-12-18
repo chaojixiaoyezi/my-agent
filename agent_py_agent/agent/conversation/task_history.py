@@ -2,6 +2,8 @@
 
 写操作必须处于线程 JSON 锁内。每页至多128项，成员定位用散列分片；
 迁移先耐久保存完整旧历史，再发表线程窗口，因此中断不会丢失旧身份。
+已结算监控运行的成员可能已打包进本户月段（user_space.task_record_pack）：成员原件缺失才读打包件，
+打包件读不了抛 OSError（不当缺失）；改写成员（remove）照常写新散件，新散件为准。
 """
 from __future__ import annotations
 
@@ -45,6 +47,21 @@ def _member_parts(task_id: str) -> tuple[str, ...]:
     return ('members', digest[:2], digest[2:] + '.json')
 
 
+def _packed_members(root: Path, task_ids) -> dict:
+    """成员原件缺失的那些，一次读本户打包件；返回 {task_id: 成员记录}。没有打包过成员的户只多一次 stat。"""
+    paths = {root.joinpath(*_member_parts(task_id)): task_id for task_id in dict.fromkeys(task_ids)}
+    if not paths:
+        return {}
+    from ..user_space.task_record_pack import read_packed_task_files
+
+    return {paths[path]: json.loads(found.data) for path, found in read_packed_task_files(tuple(paths)).items()}
+
+
+def _read_member(root: Path, task_id: str):
+    record = _read(root, _member_parts(task_id))
+    return record if record is not None else _packed_members(root, (task_id,)).get(task_id)
+
+
 def contains(thread_path: Path, thread, task_id: str) -> bool:
     root = history_root(thread_path)
     manifest = _read(root, ('index.json',))
@@ -54,7 +71,10 @@ def contains(thread_path: Path, thread, task_id: str) -> bool:
 
 
 def _contains_member(root, manifest, task_id, *, position=None):
-    record = _read(root, _member_parts(task_id))
+    return _member_visible(_read_member(root, task_id), manifest, task_id, position=position)
+
+
+def _member_visible(record, manifest, task_id, *, position=None):
     return bool(record and record['task_id'] == task_id and record['position'] < manifest['count']
                 and record.get('copy_epoch') == manifest.get('copy_epoch')
                 and not record.get('removed') and (position is None or record['position'] == position))
@@ -96,7 +116,7 @@ def remove(thread_path: Path, thread, task_id: str) -> None:
     initialize(thread_path, thread)
     root = history_root(thread_path)
     parts = _member_parts(task_id)
-    record = _read(root, parts)
+    record = _read_member(root, task_id)
     if record and record['task_id'] == task_id:
         if record.get('removed'):
             return
@@ -130,8 +150,13 @@ def page(thread_path: Path, thread, *, cursor: int = 0, limit: int = PAGE_SIZE, 
         if rows is None:
             raise ValueError('任务历史分页缺失')
         end = min(stop, (number + 1) * PAGE_SIZE)
-        for slot, identifier in enumerate(rows[position % PAGE_SIZE:position % PAGE_SIZE + end - position], position):
-            if _contains_member(root, manifest, identifier, position=slot):
+        chunk = tuple(enumerate(rows[position % PAGE_SIZE:position % PAGE_SIZE + end - position], position))
+        records = {identifier: _read(root, _member_parts(identifier)) for _, identifier in chunk}
+        missing = [identifier for identifier, record in records.items() if record is None]
+        if missing:
+            records.update(_packed_members(root, missing))
+        for slot, identifier in chunk:
+            if _member_visible(records.get(identifier), manifest, identifier, position=slot):
                 result.append((slot, identifier) if with_positions else identifier)
         position = end
     return tuple(result), stop if stop < count else None

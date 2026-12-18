@@ -79,6 +79,9 @@ THREAD_TASK_LINK_INACTIVE_STATUSES = frozenset(
 THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES = frozenset(
     {*THREAD_TASK_LINK_INACTIVE_STATUSES, "interrupted"}
 )
+# 本版调度首次建立监控运行任务链接时写入的归属标记（ThreadTaskLink.pack_origin），之后不改；只有带它的
+# 已结算记录才打包进本户月段。旧版写的链接没有它，旧版重写时也会丢掉它，这些记录永远留散件。
+TASK_LINK_PACK_ORIGIN = "monitor_run.v1"
 
 # Runtime lifecycle events that belong in the active root turn's structured
 # input queue. The scheduler and tool-loop safe-point gate share this authority.
@@ -314,6 +317,8 @@ class ThreadTaskLink:
     cutoff_continuation: dict[str, Any] | None = None
     # 原用户请求的宿主出处；正常收口只冻结出处，不生成续跑回执。
     host_user_origin: dict[str, str] | None = None
+    # 打包归属：只由调度首次建链写 TASK_LINK_PACK_ORIGIN；空值不写键，旧记录字节不变。
+    pack_origin: str = ""
 
     # LLM: None 完全省略选择键，保持旧序列化字节；损坏 marker 原值保留，不能因更新状态/pins 丢弃证据或重建 pending。
     #   续跑字段同理：空集合完全省略键，旧档案经普通状态更新重写后字节不变。
@@ -325,6 +330,8 @@ class ThreadTaskLink:
             payload.pop("cutoff_continuation")
         if self.host_user_origin is None:
             payload.pop("host_user_origin")
+        if not self.pack_origin:
+            payload.pop("pack_origin")
         corruption = payload.pop("capability_selection_corruption")
         refs = payload.pop("continuation_refs")
         diagnostics = payload.pop("continuation_diagnostics")
@@ -416,6 +423,7 @@ class ThreadTaskLink:
             ),
             cutoff_continuation=data.get("cutoff_continuation"),
             host_user_origin=data.get("host_user_origin"),
+            pack_origin=str(data.get("pack_origin") or ""),
             continuation_diagnostics=tuple(
                 dict(item)
                 for item in (data.get("continuation_diagnostics") or [])

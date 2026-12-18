@@ -1028,11 +1028,24 @@ def _run_task_unsettled(store, task_id, cutoff):
     # interrupted and blocked stay resumable (conversation/models.py), so only the closed set settles.
     if link.status not in THREAD_TASK_LINK_INACTIVE_STATUSES:
         return "task_open"
+    path = store.storage.task_path(task_id)
     try:
-        if os.lstat(store.storage.task_path(task_id)).st_mtime > cutoff:
-            return "recent_or_changed"
+        changed = os.lstat(path).st_mtime
+    except FileNotFoundError:
+        # 已结算并打包进本户月段的记录：用打包修订记下的原 mtime（只有静置满宽限的记录才会被打包）。
+        from .task_record_pack import read_packed_task_files
+
+        try:
+            packed = read_packed_task_files((path,)).get(path)
+        except OSError:
+            return "task_unverified"
+        if packed is None:
+            return "task_unverified"
+        changed = packed.mtime_ns / 1_000_000_000
     except OSError:
         return "task_unverified"
+    if changed > cutoff:
+        return "recent_or_changed"
     thread, error = store.threads.load_report(link.thread_id)
     if error is not None or thread is None:
         return "task_unverified"
@@ -2517,6 +2530,19 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         state['wake_ledger_pack'] = report
         state['continuation_pending'] |= report['pending']
 
+    # 本版调度建立的监控运行任务记录（带打包归属）和它的历史成员，结算满宽限后成对打包进本户月段；旧版写的不打包。
+    # 一拍一页，自带升代门、保全和休息期。
+    def advance_task_record_pack(state):
+        if not state_locked:
+            return
+        from ..gateway_parts.io import try_existing_file_transition_at
+        from .task_record_pack import pack_task_records_slice
+
+        prior = previous.get('storage_maintenance', {}).get('task_record_pack', {})
+        report = pack_task_records_slice(home, prior, now=float(now), borrow=try_existing_file_transition_at)
+        state['task_record_pack'] = report
+        state['continuation_pending'] |= report['pending']
+
     pressure = _owner_pressure(home)
     order = (LANE_EVICTION_ORDER + tuple(kind.kind for kind in registry if kind.kind not in LANE_EVICTION_ORDER)
              if pressure and pressure.get('level') in ('high', 'critical') else None)
@@ -2771,6 +2797,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         advance_candidate_read_index(state)
         advance_turn_file_pack(state)
         advance_wake_ledger_pack(state)
+        advance_task_record_pack(state)
         return state
     if not state_locked:
         with CoreStateIO.maintenance.writer(_maintenance_state_path(home.owner_home_dir), lock=locked_json_path):
@@ -3026,6 +3053,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     advance_candidate_read_index(state)
     advance_turn_file_pack(state)
     advance_wake_ledger_pack(state)
+    advance_task_record_pack(state)
     return state
 
 

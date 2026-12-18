@@ -3997,6 +3997,12 @@ def _task_run_link_snapshot(stores, task_id: str):
             if link is None or _task_run_link_generation(path) != generation:
                 return None
             statuses.add(str(link.status))
+        else:
+            # 已结算并打包进本户月段的记录：原件缺失时 load 读打包件（读不了抛错，本次放弃）；代次仍按原件缺失比较，
+            # 迟到写放回散件会改变代次，提交门随即拒绝。
+            link = store.tasks.load(task_id)
+            if link is not None:
+                statuses.add(str(link.status))
         generations.append((path, generation))
     return statuses, generations
 

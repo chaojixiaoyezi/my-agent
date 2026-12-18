@@ -686,7 +686,6 @@ def _rollback_unpublished_successor(store, successor, *, prior_workspace_id):
 # LLM: 使用同一canonical任务文件与原transition/JSON锁，复核线程、路径、终态及既有指针，禁止迟到覆写新继任。
 # 函数用途: 原子保存前代的superseded状态和继任ID，再由TaskStore修复索引及终态副作用。
 def _persist_superseded_successor(store, previous, successor) -> bool:
-    from ..gateway_parts.io import update_json_file_atomic
     from .models import ThreadTaskLink
 
     # LLM: JSON锁内校验最新记录而非用旧快照覆盖；幂等重试保留原JSON和全部未知字段。
@@ -703,8 +702,10 @@ def _persist_superseded_successor(store, previous, successor) -> bool:
         return {**data, 'status': 'superseded', 'superseded_by_task_id': successor.task_id}
 
     try:
+        from .store_tasks import update_task_link_file
+
         with store.tasks.transition_guard(previous.task_id):
-            update_json_file_atomic(store.storage.task_path(previous.task_id), update, require_existing=True)
+            update_task_link_file(store.storage.task_path(previous.task_id), update)
             retired = store.tasks.update_status({'task_id': previous.task_id, 'status': 'superseded',
                                                  'expected_status': 'superseded'})
         return retired is not None

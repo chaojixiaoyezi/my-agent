@@ -6,7 +6,6 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from ..gateway_parts.io import update_json_file_atomic
 from .agent_tool_approval import AGENT_TOOL_APPROVAL_MAX_PENDING_COUNT
 from .models import ThreadTaskLink
 
@@ -49,4 +48,6 @@ def update_task_input_refs_from_store(store, task_id: str, input_id: str, *, rem
         if retain:
             refs.append(input_id)
         return replace(link, input_dependency_refs=tuple(refs)).to_dict()
-    return ThreadTaskLink.from_dict(update_json_file_atomic(path, update, require_existing=True, blocking=blocking))
+    from .store_tasks import update_task_link_file
+
+    return ThreadTaskLink.from_dict(update_task_link_file(path, update, blocking=blocking))
