@@ -32,9 +32,16 @@ def pin_checkpoint_indexes(root, row, *, committed=False):
                 raise OSError('compact payload disappeared before checkpoint publication')
             return
         directory = Path(root) / ('archive' if namespace == 'copy' else 'evidence') / row['thread_id']
-        with _Directory(directory) as opened:
-            if not _regular(opened.stamp(name)):
-                raise OSError('compact object disappeared before checkpoint publication')
+        try:
+            with _Directory(directory) as opened:
+                if not _regular(opened.stamp(name)):
+                    raise OSError('compact object disappeared before checkpoint publication')
+        except FileNotFoundError:
+            # 已结算副本可只在 owner 月段；读取合同核对摘要后才算仍在。
+            from .store_io import read_packed_compact
+
+            if namespace != 'copy' or read_packed_compact(Path(root), ('archive', row['thread_id'], name)) is None:
+                raise OSError('compact object disappeared before checkpoint publication') from None
 
     stores[0].pin(row['checkpoint_id'], row['generation'], [meta.get(name) for name in _INDEX_FIELDS],
                   committed=committed, objects=payloads, object_validator=validate_object)

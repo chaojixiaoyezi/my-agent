@@ -193,6 +193,18 @@ class SegmentStore:
             """, (self.scope, self.stream, bucket, part, day, self.policy.format))
             return self._part(cursor.lastrowid), hashlib.sha256()
 
+    def latest_revision(self, key: str) -> str | None:
+        """读者按键取最近发表的修订；退役中的片不算。没有返回 None，调用方据此认定无打包副本。"""
+        if not isinstance(key, str) or not key:
+            raise ValueError("segment_key_invalid: specify exact key")
+        row = _one(self.db, """
+            SELECT l.revision FROM segment_lookup l JOIN segment_catalog c
+              ON c.segment=l.segment AND c.stream=l.kind AND c.scope=l.scope
+            WHERE l.scope=? AND l.kind=? AND l.id=? AND c.state IN ('open','writing','closed')
+            ORDER BY l.packed_at DESC, l.revision DESC LIMIT 1
+        """, (self.scope, self.stream, key))
+        return None if row is None else row["revision"]
+
     def append(self, record: SegmentRecord, *, source_stamp: str = "") -> int:
         """返回片 ID。相同键、修订、原来源戳和内容幂等，绝不覆盖冲突版本。"""
         if not isinstance(source_stamp, str):

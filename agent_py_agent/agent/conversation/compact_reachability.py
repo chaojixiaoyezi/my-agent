@@ -153,7 +153,18 @@ def _collect_roots(work, root, thread):
         row = hot_by_id.get(current)
         if row is None:
             name = hashlib.sha256(current.encode("utf-8")).hexdigest() + ".checkpoint.json"
-            cold = _bounded_read(work, root, ("archive", tid, name))
+            try:
+                cold = _bounded_read(work, root, ("archive", tid, name))
+            except FileNotFoundError:
+                # 已结算副本在 owner 月段：同一读取合同，读量照样计入本片。
+                from .store_io import read_packed_compact
+
+                cold = read_packed_compact(root, ("archive", tid, name))
+                if cold is None:
+                    raise
+                if len(cold) > work.available_bytes():
+                    raise _BudgetExceeded("object exceeds read budget") from None
+                work.size += len(cold)
             work.read(len(cold))
             row = json.loads(cold)
         if not isinstance(row, dict) or not isinstance(row.get("previous_checkpoint_id", ""), str):
@@ -458,6 +469,19 @@ def _delete_retired_entry(work, row, path, initial, directory, proof):
     return True
 
 
+# LLM: 只按线程 scope 查/删本户 owner 月段里的 compact 打包副本；owner 状态不可核实时按 I/O 错误留到下片。
+# 函数用途: 让退休线程清除同时覆盖已打包的冷副本与轮转段。
+def _packed_compact(work, tid, action):
+    from ..user_space.owner_state import OwnerStateError
+    from .compact_pack import purge_thread_packs, thread_packs_present
+
+    owner = Path(work.request.home.owner_home_dir)
+    try:
+        return thread_packs_present(owner, tid) if action == "present" else purge_thread_packs(owner, tid)
+    except OwnerStateError as exc:
+        raise OSError("compact packed copies of a retired thread are unverifiable") from exc
+
+
 # LLM: 预算中断保留当前台账字节位置，下片重扫已变小的同一棵树；原锁叶永不删除。
 # 函数用途: 在原 compact ledger 锁下分批清除一个已清空回收站的退休线程旁树。
 def _purge_retired(work, root, row, proof):
@@ -485,13 +509,15 @@ def _purge_retired(work, root, row, proof):
                 objects = True
     except FileNotFoundError:
         pass  # best-effort: 无账本目录仍继续检查已确认存在的退休旁树。
-    if not objects:
+    # 打包副本只在散叶全部清完后才查 owner 状态，清除途中的每片不付这次读取。
+    packs = not objects and _packed_compact(work, tid, "present")
+    if not objects and not packs:
         return True
     # 不因一条过期台账就新建 conversations 目录或空锁。
     try:
         _owner_path(work.request.home, ledger.parent)
     except FileNotFoundError:
-        has_tree = packed is not None
+        has_tree = packed is not None or packs
         for name in ("evidence", "archive"):
             try:
                 _owner_path(work.request.home, root / name / tid)
@@ -562,6 +588,20 @@ def _purge_retired(work, root, row, proof):
             ):
                 return False
             work.items += 1
+
+        def erase_compact_packs():
+            # 散叶清完后，在同一台账证明下撤本线程的打包定位并删除它的月分片；中断后下片因分片仍在而重入。
+            # 这一步有界（一个线程的定位与分片），不再看片预算，免得高负载下每片都在此前耗尽而永不收尾。
+            if (_journal_stamp(work.request.home) != proof or retired_thread_state(work.request.home, row) != 'purged'
+                    or _thread_record(work, tid) is not None):
+                return False
+            work.deleted += _packed_compact(work, tid, "purge")
+            return True
+
+        if not packs:
+            packs = _packed_compact(work, tid, "present")
+        if packs and not work.request.run_write(erase_compact_packs):
+            return False
     return True
 
 

@@ -831,6 +831,68 @@ def install_file_row_schema(root: Path) -> bool:
             return _install_file_row_step(db)
 
 
+def _export_pending(db, ticket):
+    if db.execute("SELECT 1 FROM meta WHERE state IN ('exporting','exported') LIMIT 1").fetchone():
+        return True
+    return _file_row_schema_current(db) and db.execute(
+        "SELECT 1 FROM fr_watermark w JOIN fr_namespace n ON n.id=w.ns WHERE w.kind='export' AND n.epoch=? LIMIT 1",
+        (ticket.epoch,)).fetchone() is not None
+
+
+@contextmanager
+def segment_catalog(root: Path):
+    """后台打包的一页：一次核验见证、头纪元和导回未挂起并装好分片步骤，交出不在事务中的私有连接。
+
+    连接只交给 SegmentStore 自管短事务（忙即失败，不等待）；调用方删原件前用 check 再核同一见证与主件。
+    """
+    root = Path(root)
+    with _owner(root) as owner:
+        ticket = _confirmed_file_row_ticket(owner)
+        with sqlite_owner_lane(root):
+            with _state(owner, ticket, write=True, nonblocking=True) as (db, _):
+                if _export_pending(db, ticket):
+                    raise OwnerStateError("OWNER_STATE_EXPORT_PENDING")
+                _install_file_row_step(db)
+                _install_segment_step(db)
+
+            def check():
+                owner.check()
+                info = owner.state_file(ticket)
+                if info is None or not info.st_size:
+                    raise OwnerStateError(_MISSING)
+
+            conn = open_budgeted_sqlite(owner.path, owner.path.as_uri() + "?mode=rw", uri=True,
+                                        factory=TrackedSQLiteConnection, before_connect=check, timeout=0)
+            try:
+                conn.execute("PRAGMA busy_timeout=0")
+                conn.execute("PRAGMA synchronous=FULL")
+                conn.execute("PRAGMA foreign_keys=ON")
+                if conn.execute("SELECT epoch FROM owner_header WHERE id=1").fetchone() != (ticket.epoch,):
+                    raise OwnerStateError(_MISSING)
+                yield conn, check
+                check()
+            finally:
+                conn.close()
+
+
+@contextmanager
+def segment_reader(root: Path):
+    """读者零创建：没有状态库或尚未安装分片步骤时交出 None；否则交出只读快照连接。"""
+    path = Path(root) / _FILE
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        yield None
+        return
+    with readonly_sqlite_connection(path, stable_wal_snapshot=True, require_private_directory=False) as db:
+        db.execute("BEGIN")
+        try:
+            current = _segment_schema_current(db)
+        except sqlite3.OperationalError:
+            current = False
+        yield db if current else None
+
+
 def _status(db, domain, ticket):
     row = db.execute("SELECT state,rev,layout_version,epoch FROM meta WHERE domain=?", (domain.name,)).fetchone()
     if not row:

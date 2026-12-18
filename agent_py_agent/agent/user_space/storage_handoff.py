@@ -146,6 +146,21 @@ def restore_memory_migration_backups(roots, check):
     restore_handoff_packs(roots, check, owners)
 
 
+def restore_compact_packs(roots, check):
+    """停服围栏内把已打包的 compact 散叶按原路径、权限、mtime、字节放回，再撤销定位；从未打包的户不开库。"""
+    from ..conversation.compact_pack import export_compact_packs
+    from .owner_resolver import canonical_owner_home_ref
+
+    for root in roots:
+        for target in inventory.discover_runtime_db_targets(root):
+            try:
+                canonical_owner_home_ref(root, target.owner_home)
+            except ValueError:
+                continue  # 运行库的旧直放位置不是独立 owner 目录
+            check()
+            export_compact_packs(target.owner_home, check)
+
+
 def _inventory(roots, *, readonly_shm=False):
     result = {}
     for target in inventory._discover_targets_for_roots(roots):

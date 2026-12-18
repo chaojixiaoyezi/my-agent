@@ -391,4 +391,4 @@ def test_scaled_heavy_and_light_volume(tmp_path, catalog):
             assert len(_files(light_root, name)) == 1
     light_count = len(list((light_root / "segments").glob("*/*")))
     print(f"heavy={len(sizes)} bytes={sum(sizes)} cap={cap} light={light_count}")
-    assert light_count == 10
+    assert light_count == sum(1 for policy in STREAM_POLICIES.values() if policy.period == "month")

@@ -1,6 +1,7 @@
 """会话账本、不可变索引与 Compact 证据段的持久化读写。"""
 from __future__ import annotations
 
+import base64
 import ctypes
 import errno
 import hashlib
@@ -330,6 +331,113 @@ def _touch_node(root, parts, raw):
             os.utime(path)
     except FileNotFoundError:
         fs.write_bytes_atomic_beneath(root, parts, raw)
+
+
+# owner 月段流名：已结算的 compact 冷副本与轮转代段（compact_pack 写入；读者经 read_packed_compact 读回原字节）。
+COMPACT_PACK_STREAM = 'compact'
+_COMPACT_PACK_LEAF = re.compile(r'[0-9a-f]{64}\.checkpoint\.json|gen-[0-9]+-[0-9]+-[0-9a-f]{16}\.jsonl')
+_COMPACT_PACK_REVISION = re.compile(r'v1:([0-9a-f]{64}):([0-7]{1,6}):([0-9]{1,20})')
+_COMPACT_PACK_LOOKUP = """
+    SELECT l.revision,l.offset,l.length,l.hash,c.bucket,c.part,c.first_day,c.format,c.committed_end
+    FROM segment_lookup l JOIN segment_catalog c ON c.segment=l.segment AND c.stream=l.kind AND c.scope=l.scope
+    WHERE l.scope=? AND l.kind=? AND l.id=? AND c.state IN ('open','writing','closed')
+    ORDER BY l.packed_at DESC, l.revision DESC LIMIT 1
+"""
+
+
+def compact_pack_key(parts) -> str:
+    """已结算散叶的键：compact 根下相对路径 archive/<线程>/<副本或代段名>；其它路径一律不是打包键。"""
+    if (len(parts) != 3 or parts[0] != 'archive' or not parts[1] or parts[1] in ('.', '..')
+            or '/' in parts[1] or not _COMPACT_PACK_LEAF.fullmatch(parts[2])):
+        raise OSError('compact pack key is not a settled archive leaf')
+    return '/'.join(parts)
+
+
+def compact_pack_revision(revision: str):
+    """修订 v1:<原字节 sha256>:<八进制权限>:<mtime_ns>，导回据此还原散叶。"""
+    match = _COMPACT_PACK_REVISION.fullmatch(revision)
+    if match is None:
+        raise OSError('compact pack revision is invalid')
+    return match.group(1), int(match.group(2), 8), int(match.group(3))
+
+
+def compact_owner_scope(owner_home) -> str:
+    """规范 owner 编号，不随运行库或目录 inode 变化。"""
+    parts = Path(owner_home).parts
+    if parts[-3:-1] == ('owners', 'local'):
+        return 'local/' + parts[-1]
+    if parts[-5:-3] == ('owners', 'providers') and parts[-2] in ('users', 'groups'):
+        return '/'.join(parts[-4:])
+    raise OSError('compact pack owner home is not canonical')
+
+
+def compact_pack_scope(owner_home, thread_id: str) -> str:
+    """分片定位的 scope：owner 编号加线程；线程被清除时按 scope 整片删除，不留在别的线程的分片里。"""
+    if not thread_id or thread_id in ('.', '..') or '/' in thread_id or '#' in thread_id:
+        raise OSError('compact pack thread is invalid')
+    return compact_owner_scope(owner_home) + '#' + thread_id
+
+
+# LLM: 只读快照内按键取最近发表的修订；帧按原编码（stream_frames.decode_frame）逐项核对后才交出原字节。
+# 函数用途: CP-J0 打包侧读取；从未打包或非规范 owner 根返回 None，坏库、坏片或坏帧报 OSError，不降级为缺失。
+def read_packed_compact(compact_root, parts, *, max_bytes=None):
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+
+    root = Path(compact_root)
+    try:
+        key = compact_pack_key(tuple(parts))
+        scope = compact_pack_scope(root.parent, parts[1])
+    except OSError:
+        return None
+    database = root.parent / 'owner_state.sqlite3'
+    if root.name != 'compact' or not os.path.lexists(database):
+        return None
+    for attempt in range(2):
+        try:
+            with readonly_sqlite_connection(database, stable_wal_snapshot=True, require_private_directory=False) as db:
+                db.execute('BEGIN')
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='segment_lookup'").fetchone() is None:
+                    return None
+                row = db.execute(_COMPACT_PACK_LOOKUP, (scope, COMPACT_PACK_STREAM, key)).fetchone()
+            break
+        except BlockingIOError:
+            # 只读快照观察期间库被并发写换代：同一读取只重取一次快照。
+            if attempt:
+                raise
+        except (sqlite3.Error, ValueError) as exc:
+            raise OSError('conversation compact packed copy index is unreadable') from exc
+    if row is None:
+        return None
+    revision, offset, length, frame_hash, bucket, part, first_day, fmt, end = row
+    if (fmt != 'jsonl' or not all(type(n) is int for n in (offset, length, end, part))
+            or not 0 <= offset < offset + length <= end):
+        raise OSError('conversation compact packed copy location is invalid')
+    name = segment_name(bucket, '.jsonl', token=f'part-{part:06d}-from-{first_day}')
+    fd = fs.open_readonly_file_beneath(root.parent, ('segments', COMPACT_PACK_STREAM, name))
+    try:
+        frame = os.pread(fd, length, offset)
+    finally:
+        os.close(fd)
+    try:
+        if len(frame) != length or sha256_hex(frame) != frame_hash:
+            raise ValueError('frame digest')
+        body = json.loads(frame)
+        if (body['version'], body['scope'], body['stream'], body['key'], body['revision']) != (
+                1, scope, COMPACT_PACK_STREAM, key, revision):
+            raise ValueError('frame identity')
+        payload = base64.b64decode(body['payload'], validate=True)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise OSError('conversation compact packed frame mismatches its index') from exc
+    if (sha256_hex(payload) != body.get('digest') or compact_pack_revision(revision)[0] != body.get('digest')
+            or (max_bytes is not None and len(payload) > max_bytes)):
+        raise OSError('conversation compact packed copy digest or size mismatches')
+    return payload
+
+
+def read_compact_artifact(compact_root, parts, *, max_bytes=None):
+    """CP-J0 读取合同：散叶在则读散叶，否则读打包副本；两者都无返回 None。字节与原散叶相同。"""
+    raw = fs.read_bytes_beneath(compact_root, tuple(parts), max_bytes=max_bytes)
+    return raw if raw is not None else read_packed_compact(compact_root, parts, max_bytes=max_bytes)
 
 
 # LLM: 只区分已确认缺失的节点；不将digest、长度、形状或危险路径错误重新归类为空索引。

@@ -556,17 +556,21 @@ def committed_live_tool_compact_source_refs(agent: SimpleAgent, thread: Conversa
 # LLM: 记录副本是不可变冷存储，不是提交权威；只有原线程head或其封印目录可赋予可见性。
 # 函数用途: 将候选元数据按原内容身份耐久保存，允许热账本轮转后准确读取。
 def _save_checkpoint_copy(root, row):
+    from .store_io import read_packed_compact
+
     checkpoint_id, thread_id = row['checkpoint_id'], row['thread_id']
     name = hashlib.sha256(checkpoint_id.encode('utf-8')).hexdigest() + '.checkpoint.json'
     raw = (json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8')
     parts = ('archive', thread_id, name)
     previous = read_bytes_beneath(root, parts, max_bytes=len(raw))
-    if previous is not None and previous != raw:
+    # 已结算副本可能只在 owner 月段：同字节即视为已保存，不重新出生散叶；不同字节同样拒绝。
+    packed = read_packed_compact(root, parts, max_bytes=len(raw)) if previous is None else None
+    if (previous if previous is not None else packed) not in (None, raw):
         raise OSError('conversation compact immutable checkpoint copy mismatches')
-    if previous is None:
+    if previous is None and packed is None:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_bytes_atomic_beneath(root, parts, raw)
-    else:
+    elif previous is not None:
         _touch_node(root, parts, raw)
     evidence_node_store(root, ('evidence', thread_id, 'indexes')).track_file('copy', name)
 
@@ -579,17 +583,21 @@ def _cold_checkpoint(root, thread_id, checkpoint_id, *, fallback_hot=True):
         _parse_row,
         checkpoint_row_lookup,
     )
+    from .store_io import read_packed_compact
 
     name = hashlib.sha256(checkpoint_id.encode('utf-8')).hexdigest() + '.checkpoint.json'
-    raw = read_bytes_beneath(root, ('archive', thread_id, name), max_bytes=_CHECKPOINT_ROW_MAX_BYTES)
-    if raw is None:
-        if not fallback_hot:
-            return None
+    parts = ('archive', thread_id, name)
+    raw = read_bytes_beneath(root, parts, max_bytes=_CHECKPOINT_ROW_MAX_BYTES)
+    row = None
+    if raw is None and fallback_hot:
         with checkpoint_row_lookup(root / 'conversations' / f'{thread_id}.jsonl', validator=_validate_hot_checkpoint_row) as lookup:
             row = lookup(checkpoint_id)
-        if row is None:
+    if raw is None and row is None:
+        # 散叶与热行都缺时才查 owner 月段中的已结算副本；字节与原散叶相同，后续身份校验不变。
+        raw = read_packed_compact(root, parts, max_bytes=_CHECKPOINT_ROW_MAX_BYTES)
+        if raw is None:
             return None
-    else:
+    if raw is not None:
         row = _parse_row(raw)
     if row is None or row.get('checkpoint_id') != checkpoint_id or row.get('thread_id') != thread_id:
         raise OSError('conversation compact archived checkpoint identity mismatches')

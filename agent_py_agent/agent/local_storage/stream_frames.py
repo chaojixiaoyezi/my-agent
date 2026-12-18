@@ -25,7 +25,7 @@ from .cold_segment_engine import (
 
 # 新流策略表 STREAM_POLICIES：上下文快照、运行事实、子代理结果和检索事件的月段编码上限。
 STREAM_OWNER_LARGE_MAX_BYTES = 32 * 1024 * 1024
-# 新流策略表 STREAM_POLICIES：用量、审计、原始记忆事件和记忆钩子的月段编码上限。
+# 新流策略表 STREAM_POLICIES：用量、审计、原始记忆事件、记忆钩子和 compact 归档的月段编码上限。
 STREAM_OWNER_SMALL_MAX_BYTES = 16 * 1024 * 1024
 # 新流策略表 STREAM_POLICIES：网关共享终态、响应、流、输入等日段编码上限。
 STREAM_GATEWAY_MAX_BYTES = 64 * 1024 * 1024
@@ -51,6 +51,8 @@ STREAM_POLICIES = MappingProxyType({
     "audit": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),
     "raw_memory_events": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),
     "memory_hooks": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),
+    # 已结算的 compact 冷副本与轮转代段原字节；键为 compact 根下相对路径，修订含摘要、权限与 mtime。
+    "compact": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),
     "gateway_terminal": StreamPolicy("day", STREAM_GATEWAY_MAX_BYTES, "sqlite3"),
     "gateway_response": StreamPolicy("day", STREAM_GATEWAY_MAX_BYTES),
     "gateway_stream": StreamPolicy("day", STREAM_GATEWAY_MAX_BYTES),

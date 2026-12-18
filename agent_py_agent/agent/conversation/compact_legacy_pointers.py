@@ -22,7 +22,7 @@ from ..common.nofollow_fs import open_directory_beneath
 from ..common.path_segments import safe_path_segment
 from ..user_space.owner_resolver import canonical_owner_home_ref
 from ..user_space.storage_lanes import StorageLaneRequest, lane_cycle_generation
-from .compact_reachability import maintain_compact_reachability_lane
+from .compact_reachability import _thread_record, maintain_compact_reachability_lane
 
 _FOLDERS = ("by_task", "by_run", "by_agent")
 _CURSOR = "legacy_pointers"
@@ -391,7 +391,32 @@ def _page(req, state):
 
 
 def maintain_compact_lane(request: StorageLaneRequest) -> dict:
-    """Existing owner lane owns pacing and the single K0 cursor write, never the foreground."""
+    """Existing owner lane owns pacing and the single K0 cursor write, never the foreground.
+
+    After the checkpoint and legacy-pointer work of a round is complete, the same lane spends one page per
+    tick packing settled archive leaves (compact_pack) until that pass ends; then the round is complete.
+    """
+    from . import compact_pack
+
+    pack = request.cursor.get(compact_pack.PACK_CURSOR)
+    known = compact_pack.valid_pack_state(pack)
+    if known and pack["complete"] is False and not request.legal_hold:
+        state = deepcopy(pack)
+        result = compact_pack.pack_page(request, state, _thread_record)
+        return {**result, "complete": state["complete"], "cursor": {**request.cursor, compact_pack.PACK_CURSOR: state},
+                "cycle_generation": lane_cycle_generation(request.cursor)}
+    receipt = _checkpoint_and_pointer_lane(request)
+    if pack is not None:
+        receipt["cursor"][compact_pack.PACK_CURSOR] = pack
+    if (receipt["complete"] and not receipt.get("errors") and not request.legal_hold
+            and compact_pack.pass_wanted(request.home)):
+        # The normal checkpoint work always runs first. Don't give this tick a second page.
+        receipt["complete"] = False
+        receipt["cursor"][compact_pack.PACK_CURSOR] = compact_pack.new_pack_state()
+    return receipt
+
+
+def _checkpoint_and_pointer_lane(request: StorageLaneRequest) -> dict:
     previous = request.cursor.get(_CURSOR)
     if request.legal_hold:
         return maintain_compact_reachability_lane(request)

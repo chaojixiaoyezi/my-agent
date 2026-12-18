@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2138,
+  "count": 2145,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -5116,6 +5116,62 @@
       "description": "瘦身时永远原样保留的最近工具结果条数：摘要至少要看到最新的工具结果原文。"
     },
     {
+      "name": "COMPACT_PACK_GRACE_SECONDS",
+      "file": "agent_py_agent/agent/conversation/compact_pack.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "已结算 compact 冷副本、轮转代段在最后一次写入或刷新 mtime 之后、可以打包之前的宽限秒数。"
+    },
+    {
+      "name": "_COMPACT_PACK_LEAF_MAX_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact_pack.py",
+      "value": 8388608,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "单个散叶的读取上限，与热账本单行上限一致；轮转代段不超过热账本 2 MiB 预算。"
+    },
+    {
+      "name": "_COMPACT_PACK_PAGE_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact_pack.py",
+      "value": 4194304,
+      "unit": "字节",
+      "category": "其它",
+      "description": "每页最多读入的散叶字节数。"
+    },
+    {
+      "name": "_COMPACT_PACK_PAGE_ITEMS",
+      "file": "agent_py_agent/agent/conversation/compact_pack.py",
+      "value": 32,
+      "unit": "",
+      "category": "其它",
+      "description": "每页最多打包的散叶数；一页只核一次身份、只处理一个线程。"
+    },
+    {
+      "name": "_COMPACT_PACK_PAGE_MS",
+      "file": "agent_py_agent/agent/conversation/compact_pack.py",
+      "value": 50,
+      "unit": "毫秒",
+      "category": "其它",
+      "description": "每页取下一项前检查的墙钟上限（毫秒）；已开始的追加、回读与删除做完，不留半项。"
+    },
+    {
+      "name": "_COMPACT_PACK_PAGE_THREADS",
+      "file": "agent_py_agent/agent/conversation/compact_pack.py",
+      "value": 64,
+      "unit": "",
+      "category": "其它",
+      "description": "每页最多查看的线程目录数（无候选的线程只列目录，不开数据库）。"
+    },
+    {
+      "name": "_COMPACT_PACK_READ_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact_pack.py",
+      "value": 33554432,
+      "unit": "字节",
+      "category": "其它",
+      "description": "每页读取额度（线程记录与散叶合计字节）。"
+    },
+    {
       "name": "_SEGMENT_DIGEST_CHARS",
       "file": "agent_py_agent/agent/conversation/compact_request_budget.py",
       "value": 2000,
@@ -9345,7 +9401,7 @@
       "value": 16777216,
       "unit": "字节",
       "category": "上限预算",
-      "description": "新流策略表 STREAM_POLICIES：用量、审计、原始记忆事件和记忆钩子的月段编码上限。"
+      "description": "新流策略表 STREAM_POLICIES：用量、审计、原始记忆事件、记忆钩子和 compact 归档的月段编码上限。"
     },
     {
       "name": "ARTIFACT_OFFSET_APPEND_WITNESS_BYTES",
