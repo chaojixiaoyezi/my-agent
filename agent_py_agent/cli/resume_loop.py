@@ -637,6 +637,8 @@ def _load_task_facts(agent: object, task_ref: str) -> dict | None:
     import json as _json
     from pathlib import Path as _Path
 
+    from ..agent.user_space import RunFileSource
+
     home = getattr(agent, "home_paths", None)
     tasks_root = None
     if home is not None:
@@ -645,8 +647,9 @@ def _load_task_facts(agent: object, task_ref: str) -> dict | None:
             tasks_root = _Path(owner_home) / "tasks"
 
     def _read_workspace_dir(candidate: _Path):
-        task_yaml = candidate / "task.yaml"
-        ws_json = candidate / "run_workspace.json"
+        # 本版整目录打包的运行原目录已退役：两份事实从月段读（run_dir_pack）。
+        task_yaml = RunFileSource(candidate / "task.yaml")
+        ws_json = RunFileSource(candidate / "run_workspace.json")
         if not task_yaml.exists() or not ws_json.exists():
             return None
         try:
@@ -654,7 +657,7 @@ def _load_task_facts(agent: object, task_ref: str) -> dict | None:
             # (项目不依赖第三方 yaml 库, 这里做最小解析)。
             meta: dict = {}
             # JSONL 记录边界只能是物理 LF：splitlines() 会在 U+0085/U+2028/U+2029 等合法正文字符处切开记录。
-            for line in jsonl_lines(task_yaml.read_text(encoding="utf-8")):
+            for line in jsonl_lines(task_yaml.read_bytes().decode("utf-8")):
                 line = line.strip()
                 if not line or line.startswith("#") or ":" not in line:
                     continue
@@ -668,7 +671,7 @@ def _load_task_facts(agent: object, task_ref: str) -> dict | None:
         except Exception:
             return None
         try:
-            ws = _json.loads(ws_json.read_text(encoding="utf-8")) or {}
+            ws = _json.loads(ws_json.read_bytes().decode("utf-8")) or {}
         except Exception:
             return None
         return meta, ws, candidate
@@ -676,7 +679,7 @@ def _load_task_facts(agent: object, task_ref: str) -> dict | None:
     ref = str(task_ref or "").strip()
     candidates: list[_Path] = []
     p = _Path(ref).expanduser()
-    if p.is_dir():
+    if p.is_dir() or RunFileSource(p / "work" / "run_workspace.json").exists():
         candidates.append(p / "work")
         candidates.append(p)
     if tasks_root is not None and tasks_root.exists():

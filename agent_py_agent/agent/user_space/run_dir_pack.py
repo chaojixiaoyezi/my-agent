@@ -1,0 +1,627 @@
+"""本版新建的后台运行目录（runs/<日>/<键>/）结算一小时后整目录打包进本户月段，读回核对后整目录退役。
+
+主人 12-18 01:1x：监控要在这一版做好；旧件只保证能读，从更新开始精简（12-17）。
+- 只认本版新建运行时写进 work/run_workspace.json 的归属标记（RUN_PACK_ORIGIN_KEY，建立后不变）；旧版建的、
+  或标记读不清的运行永远留散件，只按 run_workspace_locks 退役六把空锁。
+- 只打包纯骨架运行：八份正文、它们的锁和骨架空目录。有子代理（child_run_ids 或子代理写出的文件）、产物、
+  工具输出或任何其它文件的运行留散件：这些文件有别的读者，本版不改。
+- 次序固定：只读收集 → 逐份追加正文并读回逐字节核对 → 追加整目录清单（覆盖水位）并读回 → 借全部原写锁、
+  复核目录与每份正文身份 → 整目录一次 rename 进本户回收站暂存 → 删暂存。任一步中断只留完整原目录，或已发表
+  的包加回收站里的残件（下一页清掉）；原处从不出现缺 state.json 的 work/。
+- 读者：原件在读原件；原件不在才读本运行最新发表的整目录清单所列修订（逐份摘要核对）。
+- 回退：不导回。1208/1117 看不到已打包的新运行（主人 12-17 允许），它们的留存、恢复和调度只读散件。
+"""
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import os
+import sqlite3
+import stat
+import time
+from contextlib import ExitStack
+from datetime import date
+from pathlib import Path
+
+from ..common.nofollow_fs import open_directory_beneath
+
+# 运行工作区在热路径上导入本模块（run_workspace）：owner_state、月段与 SQLite 模块只在真要读写包时才导入。
+
+RUN_DIR_STREAM = "run_workspace"
+# 本版新建运行时写进 run_workspace.json 的归属标记；之后本版重写沿用，旧版不写也不认。
+RUN_PACK_ORIGIN_KEY = "run_pack_origin"
+RUN_PACK_ORIGIN = "new_run.v1"
+_SEGMENT_ROOT = "archive"
+_UNIT_PREFIX = "units/"
+_UNIT_SCHEMA = "run_dir_unit.v1"
+# 整目录退役先 rename 进这里，再删；崩溃残件只在回收站里，不在 runs/ 下。
+_STAGING = ("trash", "run_pack")
+# 纯骨架运行的八份正文（run_workspace._run_workspace_paths_for_root）及其锁、骨架目录；其它任何东西都不打包。
+_FILES = ("work/state.json", "work/task.yaml", "work/run_workspace.json", "work/timeline.jsonl",
+          "work/refs/artifacts/manifest.json", "work/collab/messages.jsonl", "work/collab/findings.jsonl",
+          "work/collab/blackboard.md")
+_LOCKS = frozenset(name + ".lock" for name in _FILES)
+_DIRS = frozenset(("output", "work", "work/runtime", "work/agents", "work/logs", "work/collab",
+                   "work/collab/evidence_packets", "work/refs", "work/refs/artifacts", "work/summaries"))
+# 一个运行目录最多检查的目录项；骨架只有 30 项左右，超过即不是纯骨架。
+_UNIT_ENTRIES_MAX = 64
+# 一页最多清理的回收站暂存目录数。
+_STAGING_SWEEP_MAX = 8
+_LATEST = ("SELECT revision FROM segment_lookup WHERE scope=? AND kind=? AND id=? "
+           "ORDER BY packed_at DESC, revision DESC LIMIT 1")
+_HAS = "SELECT 1 FROM segment_lookup WHERE scope=? AND kind=? AND id=? AND revision=?"
+_UNITS = ("SELECT id FROM segment_lookup WHERE scope=? AND kind=? AND id GLOB ? GROUP BY id ORDER BY id")
+
+
+def _k0():
+    from . import owner_state
+
+    return owner_state
+
+
+def file_stamp(info):
+    from ..local_storage.cold_segment_engine import file_stamp as stamp
+
+    return stamp(info)
+
+
+def _read_errors():
+    from ..local_storage.stream_frames import SegmentError
+
+    return OSError, ValueError, KeyError, sqlite3.Error, _k0().OwnerStateError, SegmentError
+
+
+class RunPackKeep(Exception):
+    """运行未结算、写者在忙或打包期间有变化：整目录原样留着，下一页再看。"""
+
+
+def _day(name):
+    try:
+        return date.fromisoformat(name).isoformat() == name
+    except ValueError:
+        return False
+
+
+def _key(name):
+    return bool(name) and name not in (".", "..") and not name.startswith(".") and "/" not in name and "\x00" not in name
+
+
+def _locate(path):
+    """<owner>/runs/<日>/<键>[/<成员>] → (owner, "runs/<日>/<键>", 成员相对路径)；不是规范运行路径返回 None。"""
+    parts = Path(path).absolute().parts
+    for index in range(len(parts) - 3, max(len(parts) - 8, 0), -1):
+        if parts[index] == "runs" and _day(parts[index + 1]) and _key(parts[index + 2]):
+            return Path(*parts[:index]), "/".join(parts[index:index + 3]), "/".join(parts[index + 3:])
+    return None
+
+
+def _stream_present(owner):
+    return os.path.isdir(Path(owner) / _SEGMENT_ROOT / "segments" / RUN_DIR_STREAM)
+
+
+def run_pack_origin_due(root: Path, owner_home: str | Path, *, existing: bool, current: dict) -> bool:
+    """activate_run_workspace 写 run_workspace.json 时是否带归属标记：新建的规范运行根带；已有的只沿用原有的。"""
+    if existing:
+        return current.get(RUN_PACK_ORIGIN_KEY) == RUN_PACK_ORIGIN
+    located = _locate(Path(root))
+    return (located is not None and not located[2]
+            and Path(owner_home).expanduser().resolve(strict=False) == located[0])
+
+
+def _revision(info, data):
+    return f"v1-{info.st_mtime_ns}-{stat.S_IMODE(info.st_mode):04o}-{hashlib.sha256(data).hexdigest()}"
+
+
+def _parse_revision(revision):
+    head, _, digest = revision.rpartition("-")
+    _, _, rest = head.partition("v1-")
+    mtime, _, mode = rest.rpartition("-")
+    try:
+        return int(mtime), int(mode, 8), digest
+    except ValueError:
+        return None
+
+
+def _manifest(payload, relative):
+    try:
+        unit = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        unit = None
+    if (not isinstance(unit, dict) or unit.get("schema") != _UNIT_SCHEMA or unit.get("root") != relative
+            or not isinstance(unit.get("files"), dict) or not isinstance(unit.get("dirs"), dict)):
+        raise ValueError("run_unit_manifest_invalid")
+    return unit
+
+
+class _Snapshot:
+    """一户一个只读快照：同一次调用里的清单与正文都从这里读。"""
+
+    def __init__(self, owner, stack):
+        from ..local_storage.segment_store import SegmentStore
+
+        k0 = _k0()
+        self.owner_root = owner
+        state = stack.enter_context(k0._owner(owner))
+        ticket = k0._confirmed_file_row_ticket(state)
+        self.db = stack.enter_context(k0._file_row_snapshot(state, ticket, blocking=False))
+        if not k0._segment_schema_current(self.db):
+            raise k0.OwnerStateError("OWNER_STATE_FR_SCHEMA_REQUIRED")
+        self.scope = state.key
+        self.store = SegmentStore(owner / _SEGMENT_ROOT, self.db, scope=state.key, stream=RUN_DIR_STREAM)
+        self.units = {}
+
+    def unit(self, relative):
+        if relative not in self.units:
+            row = self.db.execute(_LATEST, (self.scope, RUN_DIR_STREAM, _UNIT_PREFIX + relative)).fetchone()
+            self.units[relative] = (None if row is None else
+                                    _manifest(self.store.read(_UNIT_PREFIX + relative, row[0]).payload, relative))
+        return self.units[relative]
+
+    def member(self, relative, member):
+        unit = self.unit(relative)
+        revision = unit["files"].get(member) if unit is not None else None
+        if revision is None:
+            return None
+        meta = _parse_revision(revision)
+        payload = self.store.read(f"{relative}/{member}", revision).payload
+        if meta is None or hashlib.sha256(payload).hexdigest() != meta[2]:
+            raise ValueError("segment_payload_mismatch: digest")
+        return payload, meta[0], meta[1]
+
+
+def _unreadable(exc, path):
+    return OSError(errno.EIO, f"RUN_DIR_PACKED_UNREADABLE: {type(exc).__name__}", str(path))
+
+
+def read_packed_run_files(paths) -> dict[Path, bytes]:
+    """原件缺失的运行文件从本户最新发表的整目录清单读回；只返回找到的。打包件坏抛 OSError。
+
+    本户从没打包过运行目录时只多一次 stat，不开 owner_state。"""
+    groups: dict[Path, list[tuple[Path, str, str]]] = {}
+    for path in map(Path, paths):
+        located = _locate(path)
+        if located is not None and located[2] and _stream_present(located[0]):
+            groups.setdefault(located[0], []).append((path, located[1], located[2]))
+    found: dict[Path, bytes] = {}
+    for owner, items in groups.items():
+        try:
+            with ExitStack() as stack:
+                snapshot = _Snapshot(owner, stack)
+                for path, relative, member in items:
+                    read = snapshot.member(relative, member)
+                    if read is not None:
+                        found[path] = read[0]
+        except _read_errors() as exc:
+            raise _unreadable(exc, items[0][0]) from exc
+    return found
+
+
+def read_packed_run_file(path: str | Path) -> bytes | None:
+    return read_packed_run_files((path,)).get(Path(path))
+
+
+class RunFileSource:
+    """原件在按原读者同一 read_bytes 读原件；原件缺失才读整目录包（可先批量预取），都没有仍抛 FileNotFoundError。"""
+
+    __slots__ = ("path", "_packed")
+
+    def __init__(self, path: str | Path, packed: dict | None = None):
+        self.path = Path(path)
+        self._packed = packed
+
+    def read_bytes(self) -> bytes:
+        try:
+            return self.path.read_bytes()
+        except FileNotFoundError:
+            data = self._packed.get(self.path) if self._packed is not None else read_packed_run_file(self.path)
+            if data is None:
+                raise
+            return data
+
+    def exists(self) -> bool:
+        if self.path.exists():
+            return True
+        if self._packed is not None:
+            return self.path in self._packed
+        try:
+            return read_packed_run_file(self.path) is not None
+        except OSError:
+            return True  # 打包件在但读不了：交给读取方报告结构化错误，不当成缺失。
+
+    def __str__(self) -> str:
+        return str(self.path)
+
+
+def packed_run_roots(owner_home: str | Path, day: str | None = None) -> list[Path]:
+    """本户已整目录打包的运行根（一天或全部）；原目录是否还在由调用方合并。读不了抛 OSError。"""
+    owner = Path(owner_home).absolute()
+    if (day is not None and not _day(day)) or not _stream_present(owner):
+        return []
+    pattern = f"{_UNIT_PREFIX}runs/{day}/*" if day is not None else f"{_UNIT_PREFIX}runs/*"
+    try:
+        with ExitStack() as stack:
+            snapshot = _Snapshot(owner, stack)
+            rows = snapshot.db.execute(_UNITS, (snapshot.scope, RUN_DIR_STREAM, pattern)).fetchall()
+    except _read_errors() as exc:
+        raise _unreadable(exc, owner / "runs") from exc
+    roots = []
+    for (unit,) in rows:
+        parts = unit[len(_UNIT_PREFIX):].split("/")
+        if len(parts) == 3 and parts[0] == "runs" and _day(parts[1]) and _key(parts[2]):
+            roots.append(owner.joinpath(*parts))
+    return roots
+
+
+def packed_run_state_paths(owner_home: str | Path, day: str | None, loose: set[Path]) -> list[Path]:
+    """原目录已退役的打包运行的 work/state.json 路径（不在 loose 里的）；读者照原样把它当一份状态文件。"""
+    paths = []
+    for root in packed_run_roots(owner_home, day):
+        path = root / "work" / "state.json"
+        if path not in loose and not path.exists():
+            paths.append(path)
+    return paths
+
+
+# ---- 打包 ----
+
+
+class RunPackSession:
+    """一页一个 owner_state 写会话：首个可打包的运行才开；门没开（升代、导回、K0 见证）就整页不打包。"""
+
+    def __init__(self, owner_root: Path, now: float):
+        self.root, self.now = Path(owner_root).absolute(), float(now)
+        self._stack = ExitStack()
+        self.store = self.db = self.scope = None
+        self.reason = ""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._stack.close()
+        return False
+
+    def ready(self) -> bool:
+        if self.store is not None or self.reason:
+            return self.store is not None
+        from ..io.sqlite_scope import sqlite_owner_lane
+        from ..local_storage.segment_store import SegmentStore
+        from ..local_storage.stream_frames import SegmentError
+        from .local_store_short_body import _catchup_grant
+        from .turn_file_pack import _export_pending, _main_granted
+
+        k0 = _k0()
+        try:
+            owner = self._stack.enter_context(k0._owner(self.root))
+            ticket = _main_granted(self.root) and _catchup_grant(self.root, owner, require_ticket=True)
+            if not ticket or not ticket.published:
+                self.reason = "storage_fence"
+                return False
+            self._stack.enter_context(sqlite_owner_lane(self.root))
+            db, _ = self._stack.enter_context(k0._state(owner, ticket, write=True, nonblocking=True))
+            if _export_pending(db):
+                self.reason = "export_pending"
+                return False
+            k0._install_file_row_step(db)
+            k0._install_segment_step(db)
+            # 结构章在同一短写事务；月段追加各用自己的短事务。不写 FileRows 标记：回退不导回这个流。
+            db.commit()
+            os.close(open_directory_beneath(self.root, (_SEGMENT_ROOT,), create=True, require_dir_fd=True))
+            self.store = SegmentStore(self.root / _SEGMENT_ROOT, db, scope=owner.key, stream=RUN_DIR_STREAM)
+            self.db, self.scope = db, owner.key
+        except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError, SegmentError) as exc:
+            self.reason = getattr(exc, "code", None) or type(exc).__name__
+            return False
+        return True
+
+    def put(self, key, revision, data):
+        """追加一条（已有同修订即幂等），再从月段读回逐字节核对。"""
+        from ..local_storage.stream_frames import SegmentError, SegmentRecord
+
+        if self.db.execute(_HAS, (self.scope, RUN_DIR_STREAM, key, revision)).fetchone() is None:
+            self.store.append(SegmentRecord(key, revision, self.now, data), source_stamp=revision)
+        if self.store.read(key, revision).payload != data:
+            raise SegmentError("segment_readback_failed: keep the original")
+
+    def published(self, relative) -> bool:
+        return self.db.execute(_LATEST, (self.scope, RUN_DIR_STREAM, _UNIT_PREFIX + relative)).fetchone() is not None
+
+
+def _walk(base, stack):
+    """纯骨架才返回 (目录, 正文, 锁)；任何别的文件、符号链接、多链接或超出项数都返回 None。"""
+    dirs = {"": (base, os.fstat(base))}
+    files, locks, pending, entries = {}, {}, [""], 0
+    while pending:
+        rel = pending.pop()
+        fd = dirs[rel][0]
+        for name in sorted(os.listdir(fd)):
+            entries += 1
+            child = f"{rel}/{name}" if rel else name
+            if entries > _UNIT_ENTRIES_MAX:
+                return None
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode) and child in _DIRS:
+                sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                stack.callback(os.close, sub)
+                opened = os.fstat(sub)
+                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                    return None
+                dirs[child] = (sub, opened)
+                pending.append(child)
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and child in _FILES:
+                files[child] = info
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and child in _LOCKS and info.st_size == 0:
+                locks[child] = info
+            else:
+                return None
+    return dirs, files, locks
+
+
+def _split(rel):
+    parent, _, name = rel.rpartition("/")
+    return parent, name
+
+
+def _read_member(fd, name, info):
+    limit = _k0()._OWNER_STATE_MAX_BYTES
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=fd)
+    with os.fdopen(descriptor, "rb") as handle:
+        before = os.fstat(handle.fileno())
+        data = handle.read(limit + 1)
+        after = os.fstat(handle.fileno())
+    if file_stamp(before) != file_stamp(info) or file_stamp(after) != file_stamp(info) or len(data) != info.st_size:
+        raise RunPackKeep("recent_or_changed")
+    return data
+
+
+def _json_object(data):
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _small_member(fd, name, limit):
+    """骨架里一份小正文（标记、状态）：单链接普通文件且不超过上限，否则 None。"""
+    try:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None, None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+        return None, None
+    return info, _json_object(_read_member(fd, name, info))
+
+
+class PackBudgetSpent(Exception):
+    """本页打包额度已用完：这一运行留到下一页再打包（不改做退锁）。"""
+
+
+def pack_run_directory(root: Path, parts: tuple[str, ...], *, cutoff: int, finished, settle, borrow,
+                       session: RunPackSession, budget_left) -> int | None:
+    """把一个本版新建、已结算的纯骨架运行整目录打包并退役；返回删掉的散件数。
+
+    返回 None：不归本函数（没标记、有子代理、不是纯骨架、过大或门没开），调用方照旧只退役锁。
+    抛 RunPackKeep（或 settle 抛出的保留原因）：未结算、写者在忙或期间有变化，整目录原样留着。
+    抛 PackBudgetSpent：本页额度已尽，位置不动，下一页再来。"""
+    owner_parts, (day, name) = parts[:-3], parts[-2:]
+    owner = Path(root).joinpath(*owner_parts)
+    relative = f"runs/{day}/{name}"
+    limit = _k0()._OWNER_STATE_MAX_BYTES
+    with ExitStack() as stack:
+        chain: list = []
+        base = open_directory_beneath(root, parts, observations=chain, require_dir_fd=True)
+        stack.callback(os.close, base)
+        try:
+            work = os.open("work", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        stack.callback(os.close, work)
+        # 先看归属标记：旧版建的运行只花一次小读，交回锁退役。
+        _, identity = _small_member(work, "run_workspace.json", 1 << 20)
+        if identity is None or identity.get(RUN_PACK_ORIGIN_KEY) != RUN_PACK_ORIGIN:
+            return None
+        state_info, state = _small_member(work, "state.json", 1 << 20)
+        if state_info is None or state_info.st_mtime_ns > cutoff:
+            raise RunPackKeep("recent_or_changed")
+        if state is None:
+            raise RunPackKeep("state_unreadable")
+        if str(state.get("status") or "").strip().upper() not in finished:
+            raise RunPackKeep("run_open")
+        if state.get("child_run_ids"):
+            return None  # 子代理与父轮共写这棵树（审查 537 P1）；本版不打包，照旧只退役六把锁。
+        # 结算证明：任务链接已关且静止、调度不再持有、没有待处理的指导与唤醒。
+        settle(state)
+        tree = _walk(base, stack)
+        if tree is None:
+            return None
+        dirs, files, locks = tree
+        if ("work/state.json" not in files or "work/run_workspace.json" not in files
+                or sum(info.st_size for info in files.values()) > limit):
+            return None
+        if any(info.st_mtime_ns > cutoff for info in (*files.values(), *locks.values())) or any(
+                info.st_mtime_ns > cutoff for _, info in dirs.values()):
+            raise RunPackKeep("recent_or_changed")
+        if not session.ready():
+            return None
+        if not budget_left():
+            raise PackBudgetSpent
+        data = {rel: _read_member(dirs[_split(rel)[0]][0], _split(rel)[1], info) for rel, info in files.items()}
+        revisions = {rel: _revision(files[rel], data[rel]) for rel in sorted(files)}
+        unit = json.dumps({"schema": _UNIT_SCHEMA, "root": relative, "files": revisions,
+                           "dirs": {rel: f"{stat.S_IMODE(info.st_mode):04o}" for rel, (_, info) in dirs.items()},
+                           "locks": sorted(locks)}, sort_keys=True, separators=(",", ":")).encode()
+        newest = max(info.st_mtime_ns for info in files.values())
+        try:
+            for rel, revision in revisions.items():
+                session.put(f"{relative}/{rel}", revision, data[rel])
+            session.put(_UNIT_PREFIX + relative, f"v1-{newest}-0700-{hashlib.sha256(unit).hexdigest()}", unit)
+        except _read_errors() as exc:
+            # 追加或读回没核上：原目录一个文件都没动，下一页按同一修订幂等重来。
+            raise OSError(errno.EIO, f"RUN_DIR_PACK_UNVERIFIED: {type(exc).__name__}", relative) from exc
+        # 包已发表并读回。借全部原写锁，复核目录链、每层目录和每份正文/锁的身份都没动，再整目录一次 rename。
+        for rel in sorted(locks):
+            parent, _ = _split(rel[:-5])
+            if not stack.enter_context(borrow(dirs[parent][0], owner.joinpath(*relative.split("/"), rel[:-5]))):
+                raise RunPackKeep("writer_busy")
+        os.close(open_directory_beneath(root, parts, require_dir_fd=True, expected_identities=tuple(chain)))
+        for rel, (fd, info) in dirs.items():
+            if file_stamp(os.fstat(fd)) != file_stamp(info):
+                raise RunPackKeep("recent_or_changed")
+        for rel, info in (*files.items(), *locks.items()):
+            parent, leaf = _split(rel)
+            try:
+                current = os.stat(leaf, dir_fd=dirs[parent][0], follow_symlinks=False)
+            except FileNotFoundError:
+                raise RunPackKeep("recent_or_changed") from None
+            if file_stamp(current) != file_stamp(info):
+                raise RunPackKeep("recent_or_changed")
+        day_fd = open_directory_beneath(root, parts[:-1], require_dir_fd=True)
+        stack.callback(os.close, day_fd)
+        staging = open_directory_beneath(owner, _STAGING, create=True, require_dir_fd=True)
+        stack.callback(os.close, staging)
+        staged = f"{day}.{name}.{time.time_ns()}"
+        os.rename(name, staged, src_dir_fd=day_fd, dst_dir_fd=staging)
+        for fd in (day_fd, staging):
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass  # 丢失的 rename 只会让完整原目录回到原处；包已发表，下一页再退役。
+        return _remove_tree(staging, staged, dirs, {**files, **locks})
+
+
+def _remove_tree(staging, staged, dirs, leaves):
+    """删除刚 rename 进回收站的这棵树；用原目录 FD，只删核过身份的叶子与空目录。中断留残件，下一页清。"""
+    removed = 0
+    try:
+        for rel, info in leaves.items():
+            parent, leaf = _split(rel)
+            current = os.stat(leaf, dir_fd=dirs[parent][0], follow_symlinks=False)
+            if file_stamp(current) != file_stamp(info):
+                return removed
+            os.unlink(leaf, dir_fd=dirs[parent][0])
+            removed += 1
+        for rel in sorted((rel for rel in dirs if rel), key=lambda value: value.count("/"), reverse=True):
+            parent, leaf = _split(rel)
+            os.rmdir(leaf, dir_fd=dirs[parent][0])
+        os.rmdir(staged, dir_fd=staging)
+    except OSError:
+        pass
+    return removed
+
+
+def sweep_run_pack_staging(owner_root: Path, session: RunPackSession) -> int:
+    """清掉回收站里上次中断留下的暂存树（其整目录清单已发表）；返回删掉的文件数。门没开就不动。"""
+    base = Path(owner_root).joinpath(*_STAGING)
+    try:
+        names = sorted(os.listdir(base))[:_STAGING_SWEEP_MAX]
+    except (FileNotFoundError, NotADirectoryError):
+        return 0
+    if not names or not session.ready():
+        return 0
+    removed = 0
+    for name in names:
+        day, _, rest = name.partition(".")
+        key, _, stamp = rest.rpartition(".")
+        try:
+            published = _day(day) and _key(key) and stamp.isdigit() and session.published(f"runs/{day}/{key}")
+        except _read_errors() as exc:
+            raise OSError(errno.EIO, f"RUN_DIR_PACK_UNVERIFIED: {type(exc).__name__}", name) from exc
+        if not published:
+            continue
+        try:
+            with ExitStack() as stack:
+                staging = open_directory_beneath(Path(owner_root), _STAGING, require_dir_fd=True)
+                stack.callback(os.close, staging)
+                removed += _remove_leftover(staging, name, stack)
+        except OSError:
+            continue
+    return removed
+
+
+def _remove_leftover(parent, name, stack, depth=0):
+    """残件只含骨架里的目录、正文与锁：逐层 no-follow 删除；遇到别的东西就整棵留着。"""
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    stack.callback(os.close, fd)
+    removed = 0
+    for entry in sorted(os.listdir(fd)):
+        info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode) and depth < 4:
+            removed += _remove_leftover(fd, entry, stack, depth + 1)
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+            os.unlink(entry, dir_fd=fd)
+            removed += 1
+        else:
+            raise OSError(errno.ENOTEMPTY, "unexpected leftover entry", entry)
+    os.rmdir(name, dir_fd=parent)
+    return removed
+
+
+# ---- 续作恢复 ----
+
+
+def restore_packed_run(root: str | Path) -> bool:
+    """续作要重新激活一个已打包的运行：先把整目录清单所列正文按原字节、权限、mtime 放回原处（state.json 最先），
+    已在原处的文件不动。没有包返回 False；包坏抛 OSError，调用方不得在空目录上重开一轮。"""
+    located = _locate(Path(root))
+    if located is None or located[2] or not _stream_present(located[0]):
+        return False
+    owner, relative, _ = located
+    try:
+        with ExitStack() as stack:
+            snapshot = _Snapshot(owner, stack)
+            unit = snapshot.unit(relative)
+            if unit is None:
+                return False
+            members = {rel: snapshot.member(relative, rel) for rel in unit["files"]}
+    except _read_errors() as exc:
+        raise _unreadable(exc, root) from exc
+    base = owner.joinpath(*relative.split("/"))
+    for rel in sorted(unit["dirs"], key=lambda value: value.count("/")):
+        target = base.joinpath(*rel.split("/")) if rel else base
+        target.mkdir(mode=int(unit["dirs"][rel], 8), parents=True, exist_ok=True)
+    order = ["work/state.json", *sorted(rel for rel in members if rel != "work/state.json")]
+    for rel in order:
+        if rel not in members or members[rel] is None:
+            continue
+        payload, mtime_ns, mode = members[rel]
+        target = base.joinpath(*rel.split("/"))
+        if os.path.lexists(target):
+            continue
+        temporary = target.with_name(f".{target.name}.restore-{os.getpid()}-{time.time_ns()}")
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+        try:
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.utime(temporary, ns=(mtime_ns, mtime_ns), follow_symlinks=False)
+            os.link(temporary, target)  # 不覆盖并发出现的同名文件
+        except FileExistsError:
+            pass
+        finally:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+    return True
+
+
+__all__ = [
+    "RUN_DIR_STREAM",
+    "RUN_PACK_ORIGIN",
+    "RUN_PACK_ORIGIN_KEY",
+    "RunFileSource",
+    "RunPackKeep",
+    "PackBudgetSpent",
+    "RunPackSession",
+    "pack_run_directory",
+    "packed_run_roots",
+    "packed_run_state_paths",
+    "read_packed_run_file",
+    "read_packed_run_files",
+    "restore_packed_run",
+    "run_pack_origin_due",
+    "sweep_run_pack_staging",
+]

@@ -28,8 +28,10 @@ class TaskWorkspaceQuery:
 def list_task_workspaces(paths: MyAgentHomePaths | str | Path, request: TaskWorkspaceQuery) -> list[dict[str, Any]]:
     home = _coerce_home_paths(paths)
     items: list[dict[str, Any]] = []
-    for state_path in _task_state_files(home, request.date_key):
-        item = _task_workspace_payload(state_path)
+    state_paths = _task_state_files(home, request.date_key)
+    packed = _packed_run_sources(state_paths)
+    for state_path in state_paths:
+        item = _task_workspace_payload(state_path, packed)
         if not _matches_query(item, request.query):
             continue
         items.append(item)
@@ -113,15 +115,37 @@ def _task_state_files_under(root: Path, date_key: str | None) -> list[Path]:
         if not date_dir.exists():
             continue
         state_files.extend(sorted(date_dir.glob("*/work/state.json"), reverse=True))
+    if root.name == "runs":
+        # 本版整目录打包的运行原目录已退役：同一路径的状态从月段读（run_dir_pack），列表与计数不变。
+        from . import packed_run_state_paths
+
+        try:
+            state_files.extend(packed_run_state_paths(root.parent, date_key, set(state_files)))
+        except OSError:
+            pass  # 包读不了时只列散件，与打包前对散件的列法相同。
     return state_files
 
 
-def _task_workspace_payload(state_path: Path) -> dict[str, Any]:
+def _packed_run_sources(state_paths: list[Path]) -> dict[Path, bytes] | None:
+    """原件缺失的状态与身份一次读回；读不了返回 None，由各条按需读取并报告结构化错误。"""
+    from . import read_packed_run_files
+
+    missing = [path for path in state_paths if not path.exists()]
+    try:
+        return read_packed_run_files([*missing, *(path.with_name("run_workspace.json") for path in missing)])
+    except OSError:
+        return None
+
+
+def _task_workspace_payload(state_path: Path, packed: dict[Path, bytes] | None = None) -> dict[str, Any]:
+    from . import RunFileSource
+
     root = state_path.parent.parent
     work = root / "work"
-    state_report = read_json_object_report(state_path, context="home_runtime_query.task_state")
+    state_report = read_json_object_report(RunFileSource(state_path, packed), context="home_runtime_query.task_state")
     workspace_path = work / "run_workspace.json"
-    workspace_report = read_json_object_report(workspace_path, context="home_runtime_query.run_workspace")
+    workspace_report = read_json_object_report(RunFileSource(workspace_path, packed),
+                                               context="home_runtime_query.run_workspace")
     timeline = work / "timeline.jsonl"
     state_payload = (
         state_report.payload
@@ -132,7 +156,7 @@ def _task_workspace_payload(state_path: Path) -> dict[str, Any]:
         "root": str(root),
         "date": root.parent.name,
         "slug": root.name,
-        "exists": root.exists(),
+        "exists": root.exists() or (packed is not None and state_path in packed),
         "state_path": str(state_path),
         "workspace_path": str(workspace_path),
         "timeline_path": str(timeline),

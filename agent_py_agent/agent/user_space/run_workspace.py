@@ -275,7 +275,13 @@ def activate_run_workspace(
     activations.
     """
 
+    # 经包门面延迟取打包入口（run_dir_pack 用到 owner_state 与月段，不能成为本模块的静态依赖）。
+    from . import RUN_PACK_ORIGIN, RUN_PACK_ORIGIN_KEY, restore_packed_run, run_pack_origin_due
+
     paths = _run_workspace_paths_for_root(Path(root).expanduser().resolve(strict=False))
+    if not paths.state_json.exists():
+        # 续作一个已整目录打包的运行：先按原字节放回（state.json 最先），再照常激活；没有包只多一次 stat。
+        restore_packed_run(paths.root)
     previous_identity = _workspace_identity(paths.root)
     same_activation = _same_run_activation(previous_identity, request)
     for directory in (
@@ -295,8 +301,12 @@ def activate_run_workspace(
     # work/ 下的运行投影走私有写（0600/0700），存量宽权限文件下次写入即收紧；内容逐字节不变。
     # 同一任务的交付合同首写冻结；重试不得因配置或日期变化改交付落点。
     with locked_json_path(paths.workspace_json):
+        existing = paths.workspace_json.exists()
         current = _read_json_object(paths.workspace_json)
         payload = _workspace_identity_payload(request, paths)
+        # 本版新建的规范运行根带归属标记（只有带标记的才整目录打包）；已有的只沿用原有的，旧版建的永远不带。
+        if run_pack_origin_due(paths.root, request.home, existing=existing, current=current):
+            payload[RUN_PACK_ORIGIN_KEY] = RUN_PACK_ORIGIN
         frozen = current.get("delivery_contract") if (
             current.get("task_id") == request.task_id and current.get("owner_id") == request.owner_id
         ) else None

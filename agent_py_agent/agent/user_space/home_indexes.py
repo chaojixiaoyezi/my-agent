@@ -827,6 +827,9 @@ def publish_workspace_refs(home, *, task_id: str, run_id: str, root: Path, title
     state_path = Path(root) / "work" / "state.json"
     if Path(root).is_symlink() or state_path.parent.is_symlink() or state_path.is_symlink():
         return {"status": "unknown", "code": "UNSAFE_CANONICAL_WORKSPACE_PATH"}
+    if not state_path.parent.is_dir():
+        # 迟到归档碰上已整目录打包退役的运行（run_dir_pack）：答案同原来读不到状态，不为取锁重建空的 work/。
+        return {"status": "unknown", "code": "FileNotFoundError"}
     with locked_json_path(state_path):
         try:
             with state_path.open("rb") as source:

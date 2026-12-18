@@ -1094,8 +1094,10 @@ def _run_workspace_lock_page(home, retention, current, cursor, previous):
             stores.append(ConversationStore(owner / 'conversations', initialize=False))
         return _run_task_unsettled(stores[0], task_id, cutoff)
 
+    # 本版新建、已结算的纯骨架运行整目录打包进本户月段（run_dir_pack）；其余只退役六把空锁。
+    # 有任何保全（全户或单任务）时上面已整页不做（_own_store_deletion_safe）。
     ports = RunLockMaintenance(directory_page, try_existing_file_transition_at, task_unsettled,
-                               lambda: scheduler_busy_run_ids(owner), THREAD_SETTLE_GRACE_SECONDS)
+                               lambda: scheduler_busy_run_ids(owner), THREAD_SETTLE_GRACE_SECONDS, pack=True)
     return settle_run_workspace_locks(scoped, cursor, now=current, since=since, ports=ports)
 
 

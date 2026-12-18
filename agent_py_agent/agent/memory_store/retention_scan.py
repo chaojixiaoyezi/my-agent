@@ -6376,13 +6376,29 @@ def _derived_owner_pin_ids(home, pins):
         try:
             payload = _pin_object(state)
         except (FileNotFoundError, NotADirectoryError):
-            # 规范任务根可以是从未建过work/的无状态任务目录（tasks/<日>/<名>），它没有运行身份可补；
-            # 只有work/已存在而state缺失（写入中或被破坏）才按引用不完整拒绝清理。
-            if canonical_task_root(home.owner_home_dir, root) is not None and (root / "work").exists():
-                raise
-            continue
+            # 本版整目录打包的运行原目录已退役：同一份状态从月段读（run_dir_pack），运行身份照样受保护。
+            payload = _packed_pin_state(state)
+            if payload is None:
+                # 规范任务根可以是从未建过work/的无状态任务目录（tasks/<日>/<名>），它没有运行身份可补；
+                # 只有work/已存在而state缺失（写入中或被破坏）才按引用不完整拒绝清理。
+                if canonical_task_root(home.owner_home_dir, root) is not None and (root / "work").exists():
+                    raise
+                continue
         ids.update(derived_run_keys(payload))
     return ids
+
+
+# 函数用途: 已整目录打包的运行状态（原件缺失才读）；没有包返回 None，包坏抛 OSError（调用方按来源不可读延期）。
+def _packed_pin_state(state: Path) -> dict[str, Any] | None:
+    from ..user_space import read_packed_run_file
+
+    raw = read_packed_run_file(state)
+    if raw is None:
+        return None
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("pin source requires exactly one object")
+    return payload
 
 
 # LLM: 时间只用于保留期 cutoff，不参与长期事实冲突或真伪判定。

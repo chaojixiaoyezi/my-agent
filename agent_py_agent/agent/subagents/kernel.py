@@ -171,7 +171,11 @@ class SubagentKernel:
                     roots = {task.root_id or task.id for task in seeds}
                     return request_scope_runs(self.manager, roots, "", None) if roots else [], []
                 if query.scope == "task_workspace":
-                    identity = read_json_object_report(Path(query.task_workspace_dir) / "work" / "run_workspace.json")
+                    from ..user_space import RunFileSource
+
+                    # 本版整目录打包的运行原目录已退役：身份从月段读（run_dir_pack）。
+                    identity = read_json_object_report(
+                        RunFileSource(Path(query.task_workspace_dir) / "work" / "run_workspace.json"))
                     if identity.load_error:
                         return [], [identity.load_error]
                     if identity.payload.get("schema_version") != "run_workspace.v1" or not identity.payload.get("task_id"):

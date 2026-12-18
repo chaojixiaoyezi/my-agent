@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import stat
 import time
 from collections.abc import Callable
@@ -33,6 +34,9 @@ _FINISHED = frozenset({"DONE", "FAILED", "CANCELLED", "ABANDONED", "TIMEOUT", "C
 # 每轮只看最近这些天的运行目录（天）；超过这段仍未结算的运行保留锁文件，随运行目录整体留存处理。
 _LOOKBACK_DAYS = 7
 _PAGE_RUNS, _PAGE_SECONDS, _FINISH_RESERVE = 16, .025, .005
+# A page that packs run directories may run longer, but packs at most this many runs within this budget.
+# 打包运行目录的页可以更长，但每页最多打包这么多个运行、在这个预算内（秒）。
+_PACK_RUNS, _PACK_SECONDS = 8, .2
 _STATE_MAX_BYTES = 1 << 20
 
 
@@ -44,6 +48,9 @@ class RunLockMaintenance:
     task_unsettled: Callable  # (task_id, cutoff seconds) -> "" when settled, else a reason
     busy_run_ids: Callable  # () -> frozenset of scheduler run ids that are active or have a pending stop
     grace_seconds: int
+    # Pack settled runs that this release created, each as one unit, into the owner's month segment (run_dir_pack).
+    # The page only runs when the owner has no legal hold at all (owner_maintenance._own_store_deletion_safe).
+    pack: bool = False
 
 
 class _Keep(Exception):
@@ -207,18 +214,28 @@ class _Run:
         return count
 
 
-def _settle(root, parts, cutoff, deadline, ports, busy):
+def _settle(root, parts, cutoff, deadline, ports, busy, packer=None):
+    """Returns (retired locks, kept reason, packed files): a run this release created is packed whole when it can be."""
+    from . import PackBudgetSpent, RunPackKeep
+
     try:
+        if packer is not None:
+            packed = packer(root, parts, cutoff, busy)
+            if packed is not None:
+                return 0, "", packed
         with ExitStack() as stack:
             run = _Run(root, parts, cutoff, stack, ports, busy)
             run.prepare()
-            return run.release(), ""
-    except _Keep as exc:
-        return 0, str(exc) or "recent_or_changed"
-    except (OSError, NoFollowPathError, ValueError):
+            return run.release(), "", None
+    except (_Keep, RunPackKeep) as exc:
+        return 0, str(exc) or "recent_or_changed", None
+    except PackBudgetSpent:
+        raise _Yield from None
+    except (OSError, NoFollowPathError, ValueError, sqlite3.Error):
+        # Nothing of the run was retired: a pack that failed before its rename leaves the whole folder in place.
         if time.monotonic() + _FINISH_RESERVE >= deadline:
             raise _Yield from None
-        return 0, "source_unverified"
+        return 0, "source_unverified", None
 
 
 def _day_folder_present(path):
@@ -245,7 +262,8 @@ def settle_run_workspace_locks(home, cursor, *, now, since, ports):
     today = datetime.fromtimestamp(now).date()
     # The first pass after the update also covers the day before it: run folders carry the writer's date.
     first = _valid_since(since) or today - timedelta(days=1)
-    result = {"partial": False, "cursor": {}, "retired": 0, "scanned": 0, "kept": {}, "since": first.isoformat()}
+    result = {"partial": False, "cursor": {}, "retired": 0, "scanned": 0, "kept": {}, "since": first.isoformat(),
+              "packed_runs": 0, "packed_files": 0}
     try:
         parts = owner.relative_to(root).parts
     except ValueError:
@@ -265,9 +283,53 @@ def settle_run_workspace_locks(home, cursor, *, now, since, ports):
     current_day = state.get("day") if state.get("day") in days else (days[0] if days else None)
     position = state.get("page") if isinstance(state.get("page"), dict) and state.get("day") == current_day else {}
     cutoff = int((now - ports.grace_seconds) * 1_000_000_000)
-    until = time.monotonic() + _PAGE_SECONDS
+    start = time.monotonic()
+    until = start + _PAGE_SECONDS
     kept = result["kept"]
     busy = None
+    with ExitStack() as pages:
+        packer = _packer(root.joinpath(*parts), now, ports, pages, result, start) if ports.pack else None
+        done = _page(root, parts, ports, cutoff, until, days, current_day, position, result, kept, busy, packer)
+        if packer is not None and not result["partial"]:
+            # The last page of a pass clears what an interrupted retirement left in the trash; a page that dies
+            # on the way sweeps nothing.
+            packer.sweep()
+        return done
+
+
+def _packer(owner, now, ports, pages, result, start):
+    from . import RunPackSession, pack_run_directory, sweep_run_pack_staging
+
+    session = pages.enter_context(RunPackSession(owner, now))
+
+    def budget_left():
+        return result["packed_runs"] < _PACK_RUNS and time.monotonic() < start + _PACK_SECONDS
+
+    def pack(root, parts, cutoff, busy):
+        def settle(state):
+            task = _task_id(state)
+            runs = {task, *(state.get(key) for key in ("primary_run_id", "terminal_run_id"))}
+            if not runs.isdisjoint(busy):
+                raise _Keep("scheduler_pending")
+            reason = ports.task_unsettled(task, cutoff / 1_000_000_000)
+            if reason:
+                raise _Keep(reason)
+
+        return pack_run_directory(root, parts, cutoff=cutoff, finished=_FINISHED, settle=settle,
+                                  borrow=ports.borrow_existing, session=session, budget_left=budget_left)
+
+    def sweep():
+        # Leftovers of an interrupted retirement (their unit is already published), at most _STAGING_SWEEP_MAX.
+        try:
+            result["packed_files"] += sweep_run_pack_staging(owner, session)
+        except OSError:
+            pass
+
+    pack.sweep = sweep
+    return pack
+
+
+def _page(root, parts, ports, cutoff, until, days, current_day, position, result, kept, busy, packer):
     try:
         while (current_day is not None and result["scanned"] < _PAGE_RUNS
                and time.monotonic() + _FINISH_RESERVE < until):
@@ -283,8 +345,14 @@ def settle_run_workspace_locks(home, cursor, *, now, since, ports):
                     busy = ports.busy_run_ids()
                 result["scanned"] += 1
                 # A yield inside this run keeps the old position, so the run is visited again.
-                count, reason = _settle(root, parts + ("runs", current_day, name), cutoff, until, ports, busy)
+                count, reason, packed = _settle(root, parts + ("runs", current_day, name), cutoff, until, ports,
+                                                busy, packer)
                 result["retired"] += count
+                if packed is not None:
+                    result["packed_runs"] += 1
+                    result["packed_files"] += packed
+                    # Packing has its own page budget (_PACK_RUNS, _PACK_SECONDS); the scan goes on within it.
+                    until = max(until, time.monotonic() + _PAGE_SECONDS)
                 if reason:
                     kept[reason] = kept.get(reason, 0) + 1
             if not end:

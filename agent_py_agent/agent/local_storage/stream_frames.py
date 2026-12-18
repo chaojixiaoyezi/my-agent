@@ -50,6 +50,8 @@ STREAM_POLICIES = MappingProxyType({
     # 结算后成对打包的监控运行任务记录（conversations/tasks/<id>.json）与它的历史成员；键为 owner 下原相对路径。
     "task_record": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),
     "task_member": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),
+    # 本版新建、已结算的纯骨架运行目录整目录：键为 owner 下相对路径，整目录清单键加 units/ 前缀。
+    "run_workspace": StreamPolicy("month", STREAM_OWNER_LARGE_MAX_BYTES),
     "usage": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),
     "audit": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),
     "raw_memory_events": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),

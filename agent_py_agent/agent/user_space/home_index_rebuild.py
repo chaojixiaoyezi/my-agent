@@ -141,13 +141,20 @@ class _AgentRefsReport:
 
 
 def _task_state_reports_for_owner(owner: OwnerHomeResult) -> list[tuple[Path, dict[str, Any], dict[str, object] | None]]:
-    return [_task_state_report(path) for path in _task_state_paths(owner.home_dir)]
+    from .home_runtime_query import _packed_run_sources
+
+    paths = _task_state_paths(owner.home_dir)
+    packed = _packed_run_sources(paths)
+    return [_task_state_report(path, packed) for path in paths]
 
 
-def _task_state_report(path: Path) -> tuple[Path, dict[str, Any], dict[str, object] | None]:
-    state_path, state, state_error = _read_json_report(path, context="home_index_rebuild.task_state")
+def _task_state_report(path: Path, packed=None) -> tuple[Path, dict[str, Any], dict[str, object] | None]:
+    from . import RunFileSource
+
+    _, state, state_error = _read_json_report(RunFileSource(path, packed), context="home_index_rebuild.task_state")
+    state_path = path
     _workspace_path, workspace, workspace_error = _read_json_report(
-        path.parent / "run_workspace.json",
+        RunFileSource(path.parent / "run_workspace.json", packed),
         context="home_index_rebuild.run_workspace",
     )
     payload = _state_with_workspace_identity(state, workspace)
@@ -220,10 +227,15 @@ def _agent_refs_for_owner(owner: OwnerHomeResult) -> _AgentRefsReport:
 # LLM: 索引是可重建投影；新 runs 与存量 tasks 的宿主 state.json 都保留，用户项目内容不用于判断状态。
 # 函数用途: 重建运行索引时同时读取当前归档和升级前的记录，不搬动用户文件。
 def _task_state_paths(owner_home: Path) -> list[Path]:
-    return sorted(
-        path for root in ("runs", "tasks")
-        for path in (owner_home / root).glob("*/*/work/state.json")
-    )
+    from . import packed_run_state_paths
+
+    loose = {path for root in ("runs", "tasks") for path in (owner_home / root).glob("*/*/work/state.json")}
+    try:
+        # 本版整目录打包的运行原目录已退役：同一路径照样重建索引，状态从月段读（run_dir_pack）。
+        loose.update(packed_run_state_paths(owner_home, None, loose))
+    except OSError:
+        pass
+    return sorted(loose)
 
 
 def _read_json_report(path: Path, *, context: str) -> tuple[Path, dict[str, Any], dict[str, object] | None]:

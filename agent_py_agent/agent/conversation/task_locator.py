@@ -46,7 +46,12 @@ def _read_candidate(scope: TaskRefLookupScope, candidate: str | Path, task_id: s
             return None, {}, "outside_owner"
         raw = read_bytes_beneath(scope.owner_root, (*relative.parts, "work", "state.json"), max_bytes=1048576)
         if raw is None:
-            return None, {}, "missing_state"
+            # 本版整目录打包的运行原目录已退役：同一份状态从月段读（run_dir_pack），位置不变。
+            from ..user_space import read_packed_run_file
+
+            raw = read_packed_run_file(scope.owner_root.joinpath(*relative.parts, "work", "state.json"))
+            if raw is None or len(raw) > 1048576:
+                return None, {}, "missing_state"
         payload = json.loads(raw)
         if not isinstance(payload, dict) or not isinstance(payload.get("task_id"), str) or not payload["task_id"]:
             return None, {}, "invalid_state"
