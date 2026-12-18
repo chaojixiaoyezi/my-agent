@@ -338,7 +338,12 @@ def test_run_workspace_locks_still_retire_after_the_task_record_is_packed(tmp_pa
         if marker.get("run_workspace_locks", {}).get("partial") is not True:
             break
     assert [p for p in locks if p.exists()] == []
-    assert all((env.works[task] / body).exists() for task in ids for body in retired)
+    # 合入 SA-9 后，已结算的纯骨架运行目录会整目录打包进本户月段：正文要么还在原处，要么能从整目录包读回。
+    from agent_py_agent.agent.user_space import read_packed_run_files
+
+    bodies = [env.works[task] / body for task in ids for body in retired]
+    gone = [p for p in bodies if not p.exists()]
+    assert set(read_packed_run_files(gone)) == set(gone)
 
 
 class _Killed(BaseException):
