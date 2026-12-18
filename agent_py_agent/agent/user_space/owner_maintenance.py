@@ -2542,10 +2542,11 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             state['candidate_read_index'] = report
             state['continuation_pending'] |= report['pending']
 
+    # 下面三个打包步骤只做规范身份的本户：非规范范围不猜归属，和候选索引同一规则（通道记 CANONICAL_OWNER_SCOPE_REQUIRED）。
     # 本版建立的每轮上下文包和运行事实（事实带本版归属标记），结算满宽限后打包进本户月段；旧版写的不打包。
     # 一拍一页，自带升代门、保全和休息期。
     def advance_turn_file_pack(state):
-        if not state_locked:
+        if not state_locked or not _canonical_owner_home(home):
             return
         from . import pack_turn_files_slice
 
@@ -2557,7 +2558,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     # 本版发布的调度轮次唤醒（信号带本版归属标记），轮次离开调度库、唤醒处理满宽限后，其已处理信封与去重记录
     # 打包进本户月段、删原件和两把锁；旧版写的不打包。一拍一页，自带升代门、保全和休息期。
     def advance_wake_ledger_pack(state):
-        if not state_locked:
+        if not state_locked or not _canonical_owner_home(home):
             return
         from . import pack_wake_ledgers_slice
 
@@ -2569,7 +2570,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     # 本版调度建立的监控运行任务记录（带打包归属）和它的历史成员，结算满宽限后成对打包进本户月段；旧版写的不打包。
     # 一拍一页，自带升代门、保全和休息期。
     def advance_task_record_pack(state):
-        if not state_locked:
+        if not state_locked or not _canonical_owner_home(home):
             return
         from ..gateway_parts.io import try_existing_file_transition_at
         from . import pack_task_records_slice
