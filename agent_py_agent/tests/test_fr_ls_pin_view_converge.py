@@ -62,13 +62,14 @@ def _cool():
     time.sleep(CACHE_TRUST_AGE_SECONDS + 0.05)
 
 
-def test_cold_corpus_needs_one_byte_pass_within_360_slices(owner):
+def test_cold_corpus_needs_parse_and_confirm_passes_within_720_slices(owner):
     expected = {f"ref-{i}" for i in range(16)}
     for ref in sorted(expected):
         _run(owner, ref, ref, text="x" * 16384)
     _cool()
-    # 256+ KiB of actual JSON with a 1 KiB budget: a second file pass alone needs >512 slices.
-    assert expected <= _finish(owner, object(), size=1024, calls=360).ids
+    # 256+ KiB of actual JSON with a 1 KiB budget. ac62ff227 (511) confirms each parsed source with an
+    # independent read before it counts, as before dc43d78ab: 421-520 slices here, bound 720.
+    assert expected <= _finish(owner, object(), size=1024, calls=720).ids
 
 
 @pytest.mark.parametrize("planner_config", [False, True], ids=["same-config", "equivalent-planner-config"])
