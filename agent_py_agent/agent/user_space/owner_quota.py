@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import math
@@ -2224,6 +2225,7 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
             state = {'prep': deepcopy(prep), **(_quota_metadata_payload(cursor) if cursor
                                                 else _quota_pass_baseline(ledger))}
             state['dir_batches'] = deepcopy(cursor.get('dir_batch', {}))
+            state['unlistable'] = list(cursor.get('unlistable', []))
             scan = {'revision': ledger['revision'], 'last_relpath': cursor.get('last_relpath', ''),
                     'orphans': cursor.get('orphans', sorted(ledger['reservations'])),
                     'used': cursor.get('partial_used_bytes', 0), 'inodes': cursor.get('partial_inode_count', 0),
@@ -2285,6 +2287,8 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
             if scan['settling'] and not complete:
                 cursor_payload.update(settling=True, settling_rel=scan.get('settling_rel'))
             cursor_payload.update(_quota_metadata_payload(scan['state']))
+            if scan['state'].get('unlistable'):
+                cursor_payload['unlistable'] = list(scan['state']['unlistable'])
             # 准入核验的轮转位置跨片保留，免得每片都从表头重核同一批目录。
             if isinstance(previous, dict) and type(previous.get('verify_pos')) is int:
                 cursor_payload['verify_pos'] = previous['verify_pos']
@@ -2804,6 +2808,16 @@ def _quota_sorted_stat(root, parts, name):
 #   同一窗口只打开目录一次再逐名lstat；进入子目录前关闭本层FD，子目录打开一次即供其排序准备与首个窗口共用，暂停时至多持一个目录FD。
 #   目录走完才把扫描行并入完整表。宿主状态中途消失只少计，不作废目录表。
 # 函数用途: 为后台配额生成确定性续扫项，同时保持前台原有小目录扫描算法不变。
+# 12-18 owner 配额自愈：配额区里列不了的目录（权限 000、EIO 等）以前一路抛出，这一户每拍维护都失败。现在整棵跳过：
+#   原因 quota_unlistable:<errno> 连同相对目录记入本轮 unlistable（随对账游标进维护回执），目录表作废、本轮总量标脏，
+#   下一轮整表重扫，目录能读了就照常量到。没有 state 就无处记原因，照原样抛出。
+def _quota_unlistable(state, parts, exc):
+    if not isinstance(state, dict):
+        raise exc
+    code = errno.errorcode.get(exc.errno, type(exc).__name__)
+    state.setdefault('unlistable', []).append({'path': '/'.join(parts), 'reason': f'quota_unlistable:{code}'})
+
+
 def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=None):
     try:
         if len(parts) > 64:
@@ -2823,6 +2837,9 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
                     descended = True
                 except FileNotFoundError:
                     pass
+                # keep: quota_unlistable:<errno> 连同相对目录记入本轮 unlistable（回执可见）；整棵跳过，不删任何东西，下一轮照常重量
+                except OSError as exc:
+                    _quota_unlistable(state, (*parts, sub_name), exc)
             # 续点所在目录已消失或被替换时其扫描行不再完整，整表作废；宿主子树不建行，随宿主增删不影响目录表。
             if not descended and isinstance(state, dict) and not _quota_host_managed(parts, sub_name):
                 _drop_quota_metadata(state, invalidated=True)
@@ -2865,6 +2882,12 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
                             descriptor=open_directory_beneath(root, child_parts, require_dir_fd=True))
                     except FileNotFoundError:
                         if isinstance(state, dict) and not _quota_host_managed(parts, child_parts[-1]):
+                            _drop_quota_metadata(state, invalidated=True)
+                        continue
+                    # keep: quota_unlistable:<errno> 连同相对目录记入本轮 unlistable（回执可见）；整棵跳过，不删任何东西，下一轮照常重量
+                    except OSError as exc:
+                        _quota_unlistable(state, child_parts, exc)
+                        if not _quota_host_managed(parts, child_parts[-1]):
                             _drop_quota_metadata(state, invalidated=True)
                         continue
             # 字节上限或持久化裁剪可产生不足128项的窗口；短窗口不等于整个目录已读完。
