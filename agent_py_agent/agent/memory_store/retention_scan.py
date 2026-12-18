@@ -1362,7 +1362,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.trash_tombstones.discard(path)
         if self.trash_additions:
             self.trash_additions = {container for container in self.trash_additions if container.parent != path}
-        self.removed_roots.discard(path)
+        if self.removed_roots:
+            self.removed_roots = {root for root in self.removed_roots if root != path and root.parent != path}
         for key in self.source_units.pop(path, ()):
             unit = self.units.get(key)
             if unit is not None:
