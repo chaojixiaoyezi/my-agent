@@ -56,8 +56,9 @@ LEDGER_ARCHIVE_RETENTION_DAYS = 30
 # 每批退休线程台账最多读取的物理行数。
 LEDGER_GUIDANCE_JOURNAL_BATCH_ROWS = 64
 # 只有上片实际解除了锁的非结束目录才能使用既有通道的扩展时间；单位毫秒。
+# measured: 12-18 本机（6 路测试并发）2400 把旧转移锁实测每把 CPU 0.243 毫秒，35 毫秒约 144 把，落在每拍 128 项内
 _TURN_STOCK_CPU_MS = 35
-# 给在途 proof/unlink 和游标提交预留的收尾墙钟，单位毫秒。
+# measured: 在途 proof/unlink 与游标提交的收尾。12-18 本机同一实测每把墙钟 1.107 毫秒，5 毫秒容下在途一把与提交
 _TURN_STOCK_FINISH_RESERVE_MS = 5
 # 主记录按根逐阶段扫描，不能扫pending、attempts或replayed。
 _PHASES = ("handled", "ledger_policies", "ledger_claims", "quarantine_archive", "quarantine_unreadable")
@@ -886,6 +887,7 @@ def _monitor_apply(scope, job, since):
             def seen(i, *, lock=False):
                 try:
                     return os.stat(paths[i].name + ('.lock' if lock else ''), dir_fd=fds[i], follow_symlinks=False)
+                # absent: 这一份（或它的锁）已不在；调用处按“已删”核对 job 里记下的身份，不当成读错
                 except FileNotFoundError:
                     return None
 
@@ -996,11 +998,14 @@ def _monitor_page(request, state, result, budget):
             # The soft per-stage window admits work; an in-flight proof uses the unchanged
             # parent hard deadline. Restarting that proof at every soft cutoff can starve deep roots.
             scope.attempt(lambda job: _monitor_apply(scope, job, walk['since']), pending[0])
+        # keep: monitor_slice_end 计入 skipped；本片预算在证明中途用完，pending[0] 原样留到下一片重放
         except _SliceEnd:
+            result['skipped']['monitor_slice_end'] += 1
             return
+        # keep: monitor_pair_retry 记入本通道 errors；已持久的这一对原样留着，下一片重放（可能已删一半）
         except (OSError, ValueError, DataCorruptionError):
             scope.error('monitor_pair_retry', scope.storage.wake_handled_dir)
-            return  # replay same persisted pair (possibly partially unlinked)
+            return
         pending.pop(0)
     if pending:
         return
@@ -1025,11 +1030,14 @@ def _monitor_page(request, state, result, budget):
                 if len(json.dumps([*pending, mark], separators=(',', ':'))) > 1536:
                     break  # Do not skip the first mark of the next bounded batch.
                 pending.append(mark)
+            # keep: monitor_slice_end 计入 skipped；本批停在这个名字前，下一片从它开始
             except _SliceEnd:
+                result['skipped']['monitor_slice_end'] += 1
                 break
             except _Keep as exc:
                 if str(exc) != 'monitor_not_due':
                     result['protected'][str(exc)] += 1
+            # keep: monitor_pair_unreadable 记入本通道 errors；这一对原件不动，下一轮再看
             except (OSError, ValueError, DataCorruptionError):
                 scope.error('monitor_pair_unreadable', path)
         walk['scan'] = scan

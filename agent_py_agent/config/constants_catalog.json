@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2154,
+  "count": 2151,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -6265,7 +6265,7 @@
       "value": 35,
       "unit": "毫秒",
       "category": "其它",
-      "description": "只有上片实际解除了锁的非结束目录才能使用既有通道的扩展时间；单位毫秒。"
+      "description": "measured: 12-18 本机（6 路测试并发）2400 把旧转移锁实测每把 CPU 0.243 毫秒，35 毫秒约 144 把，落在每拍 128 项内"
     },
     {
       "name": "_TURN_STOCK_FINISH_RESERVE_MS",
@@ -6273,7 +6273,7 @@
       "value": 5,
       "unit": "毫秒",
       "category": "上限预算",
-      "description": "给在途 proof/unlink 和游标提交预留的收尾墙钟，单位毫秒。"
+      "description": "measured: 在途 proof/unlink 与游标提交的收尾。12-18 本机同一实测每把墙钟 1.107 毫秒，5 毫秒容下在途一把与提交"
     },
     {
       "name": "_NO_PROGRESS_MAX_BACKOFF_MULTIPLIER",
@@ -15852,20 +15852,12 @@
       "description": "每轮文件打包一页失败（忙、身份变化等）后，本户等多久再试同一续点。"
     },
     {
-      "name": "WAKE_LEDGER_PACK_GRACE_SECONDS",
-      "file": "agent_py_agent/agent/user_space/wake_ledger_pack.py",
-      "value": 3600,
-      "unit": "秒",
-      "category": "其它",
-      "description": "唤醒已处理后，再等多久才由 owner 维护打包进本户月段并删除两份账及其锁（秒）。"
-    },
-    {
       "name": "_WAKE_LEDGER_DISCOVERY_BATCH_COUNT",
       "file": "agent_py_agent/agent/user_space/wake_ledger_pack.py",
       "value": 32,
       "unit": "个",
       "category": "其它",
-      "description": "发现阶段每次按目录物理续点读取的目录项数；每页至少看完一批才看时限，一页写满时本批没看的名字随续点留给下一页。"
+      "description": "measured: 每次按目录续点读几项、每页至少看完一批。12-18 本机实测 32 项约 1 毫秒 CPU，超时限至多再多约 1 毫秒"
     },
     {
       "name": "_WAKE_LEDGER_PAGE_ENTRIES",
@@ -15873,7 +15865,7 @@
       "value": 1024,
       "unit": "条",
       "category": "其它",
-      "description": "单页最多检查的目录项数（含锁、旧存量和跳过项），到数即带续点交还。"
+      "description": "measured: 单页最多看几项。12-18 本机实测旧存量 1024 项一页 CPU 29–39 毫秒（墙钟 34–239），与 40 毫秒页时限相当"
     },
     {
       "name": "_WAKE_LEDGER_PAGE_MS",
@@ -15881,7 +15873,7 @@
       "value": 40,
       "unit": "毫秒",
       "category": "其它",
-      "description": "单页发现阶段的墙钟预算（毫秒）；用尽即不再取新文件。"
+      "description": "measured: 单页发现的墙钟时限（毫秒）。12-18 本机实测 1024 项发现 CPU 29–39 毫秒；并发时墙钟先到，续点照常前进"
     },
     {
       "name": "_WAKE_LEDGER_PAGE_PAIR_COUNT",
@@ -15889,23 +15881,7 @@
       "value": 6,
       "unit": "个",
       "category": "其它",
-      "description": "单页最多打包的轮次数（每轮一对，每对两次追加与两次删除，各自落盘）；一次维护一户只走一页，页小以压住单拍耗时。"
-    },
-    {
-      "name": "_WAKE_LEDGER_RETENTION_SECONDS",
-      "file": "agent_py_agent/agent/user_space/wake_ledger_pack.py",
-      "value": 1209600,
-      "unit": "秒",
-      "category": "其它",
-      "description": "打包件的段留存（秒）：段内最新一条打包满这么久，整段退役。"
-    },
-    {
-      "name": "_WAKE_LEDGER_RETRY_SECONDS",
-      "file": "agent_py_agent/agent/user_space/wake_ledger_pack.py",
-      "value": 300,
-      "unit": "秒",
-      "category": "重试",
-      "description": "一页失败（忙、身份变化、门未开等）后，本户等多久再试同一续点（秒）。"
+      "description": "measured: 单页最多打包几对。12-18 本机（6 路测试并发）实测一页 6 对 CPU 79–87 毫秒、墙钟 237–411 毫秒"
     },
     {
       "name": "_MAX_FACT_FILE_BYTES",

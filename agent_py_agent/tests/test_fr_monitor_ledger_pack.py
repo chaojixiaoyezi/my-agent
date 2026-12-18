@@ -436,10 +436,9 @@ def test_old_stock_lap_is_bounded_and_idle_ticks_cost_under_a_millisecond(tmp_pa
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_packed_records_retire_with_their_segment_after_fourteen_days(tmp_path, monkeypatch, channel):
     from agent_py_agent.agent.conversation.store_ledger_retention import HANDLED_WAKE_RETENTION_DAYS
-    from agent_py_agent.agent.user_space import wake_ledger_pack as pack
 
-    # 打包件的段留存与原件的 14 天规则同值。
-    assert pack._WAKE_LEDGER_RETENTION_SECONDS == HANDLED_WAKE_RETENTION_DAYS * 86400
+    # 打包件的段留存直接用原件的 14 天规则，本模块不另设时长。
+    assert HANDLED_WAKE_RETENTION_DAYS == 14
     env = _home(tmp_path, channel)
     sched = _Sched(env, monkeypatch)
     _activate(env)
@@ -579,6 +578,47 @@ def test_workspace_session_stores_are_packed_and_read_back_too(tmp_path, monkeyp
     rows = _lookup_rows(env)
     assert len(rows) == 8 and all(
         row[1].startswith("workspace/runtime/workspaces/main-0123456789ab/conversations/wake_queue/") for row in rows)
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_linked_or_unopenable_workspace_stores_are_counted_and_skipped(tmp_path, monkeypatch, channel):
+    """主控 12-18 07:5x（SA-10 报告）：工作区会话库被换成符号链接时，91a8ba623 的工作区续扫在本模块抛
+    NoFollowPathError，这一户每一拍 owner 维护都失败。红（3e5964612）：维护抛错。绿：符号链接库与打不开的库各记
+    kept 的 store_unopenable:<类型>，不跟随、不读、不删，接着扫下一个库；其余库照常打包，每一拍维护都不抛错。"""
+    env = _home(tmp_path, channel)
+    spaces = env.root / "workspace/runtime/workspaces"
+    outside = tmp_path / "elsewhere/conversations"
+    (outside / "wake_queue/handled").mkdir(parents=True)
+    (outside / "wake_queue/handled/outside.json").write_text("{}")
+    (spaces / "linked-222222222222").mkdir(parents=True)
+    (spaces / "linked-222222222222/conversations").symlink_to(outside, target_is_directory=True)
+    locked = spaces / "locked-333333333333/conversations/wake_queue/handled"
+    locked.mkdir(parents=True)
+    (locked / "inside.json").write_text("{}")
+    sched = _Sched(env, monkeypatch, store=spaces / "main-0123456789ab/conversations")
+    _activate(env)
+    new = [sched.round() for _ in range(4)]
+    leaves = sched.ledgers(new)
+    before = sched.receipts(new)
+    kept, now = {}, sched.clock[0] + GRACE + 60
+    locked.chmod(0)
+    try:
+        for _ in range(40):
+            owner_maintenance.run_owner_retention_if_due(env.home, now=now)
+            marker = json.loads((Path(env.home.owner_data_dir) / "maintenance.json").read_text())
+            step = marker["storage_maintenance"]["wake_ledger_pack"]
+            for code, count in step["kept"].items():
+                kept[code] = kept.get(code, 0) + count
+            if step["pending"] is not True:
+                break
+    finally:
+        locked.chmod(0o700)
+    assert [p for p in leaves if p.exists()] == [] and sched.receipts(new) == before
+    assert kept.get("store_unopenable:NoFollowPathError", 0) >= 1, kept
+    assert kept.get("store_unopenable:PermissionError", 0) >= 1, kept
+    assert (spaces / "linked-222222222222/conversations").is_symlink()
+    assert (outside / "wake_queue/handled/outside.json").read_text() == "{}"
+    assert (locked / "inside.json").read_text() == "{}"
 
 
 # ---- 回退到 1208 / 1117 再重新升级 ----

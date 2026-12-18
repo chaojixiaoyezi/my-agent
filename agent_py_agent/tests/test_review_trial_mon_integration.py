@@ -31,6 +31,7 @@ from agent_py_agent.agent.conversation.models import (
     WakeSignal,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.conversation.store_ledger_retention import HANDLED_WAKE_RETENTION_DAYS
 from agent_py_agent.agent.local_storage.segment_store import SegmentStore, initialize_segments
 from agent_py_agent.agent.local_storage.stream_frames import SegmentRecord
 from agent_py_agent.agent.user_space import run_dir_pack as work
@@ -148,7 +149,7 @@ class Image:
     def publish(self, family):
         with closing(sqlite3.connect(self.catalog)) as db:
             for stream, key, rev, raw in self.archive_plan[family]:
-                retention = wake._WAKE_LEDGER_RETENTION_SECONDS if stream == wake.WAKE_LEDGER_STREAM else 0
+                retention = HANDLED_WAKE_RETENTION_DAYS * 86400 if stream == wake.WAKE_LEDGER_STREAM else 0
                 writer = SegmentStore(self.root / "archive", db, scope=self.scope, stream=stream, retention_seconds=retention)
                 writer.append(SegmentRecord(key, rev, WHEN, raw), source_stamp=rev)
                 assert writer.read(key, rev).payload == raw
@@ -296,11 +297,12 @@ from pathlib import Path
 from agent_py_agent.agent.local_storage.segment_store import SegmentStore
 from agent_py_agent.agent.local_storage.stream_frames import SegmentRecord
 from agent_py_agent.agent.user_space import wake_ledger_pack as wake
+from agent_py_agent.agent.conversation.store_ledger_retention import HANDLED_WAKE_RETENTION_DAYS
 root, catalog, scope, when, frames, cut = json.load(sys.stdin)
 db = sqlite3.connect(catalog)
 for stream, key, rev, payload in frames:
     raw = bytes.fromhex(payload)
-    ttl = wake._WAKE_LEDGER_RETENTION_SECONDS if stream == wake.WAKE_LEDGER_STREAM else 0
+    ttl = HANDLED_WAKE_RETENTION_DAYS * 86400 if stream == wake.WAKE_LEDGER_STREAM else 0
     write = SegmentStore(Path(root)/'archive', db, scope=scope, stream=stream, retention_seconds=ttl)
     write.append(SegmentRecord(key, rev, when, raw), source_stamp=rev)
     assert write.read(key, rev).payload == raw
@@ -457,7 +459,7 @@ def test_late_workspace_and_receipt_views_keep_other_packed_facts(tmp_path, monk
         assert work.RunFileSource(timeline, x.run_files((timeline,))).read_bytes() == previous + b'{"event":"observed"}\n'
         assert reader.member(relative, "work/timeline.jsonl")[0] == previous
         # Real SA-11 expiry selection on the shared catalog. Do not actually retire anything.
-        ttl = wake._WAKE_LEDGER_RETENTION_SECONDS
+        ttl = HANDLED_WAKE_RETENTION_DAYS * 86400
         args = (x.scope, wake.WAKE_LEDGER_STREAM, ttl)
         assert db.execute(wake._EXPIRED, (*args, WHEN + ttl - 1)).fetchone() is None
         eligible = db.execute(wake._EXPIRED, (*args, WHEN + ttl)).fetchall()
