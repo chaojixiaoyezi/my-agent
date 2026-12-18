@@ -384,6 +384,36 @@ def test_unlistable_host_subtree_keeps_total_dirty_until_measured(tmp_path, monk
     assert final['reservations'] == {}
 
 
+# LLM: 发布前漂移清点补扫走过之后才出现的子树；其中宿主子树列不了时少计，补扫结果不能当作完整子树并入总量。
+# 函数用途: 验证补扫遇到不可列的宿主子树返回None（本轮置脏），故障消失后补扫量到真实大小。
+def test_drift_subtree_with_unlistable_host_dir_is_not_complete(tmp_path, monkeypatch):
+    host = tmp_path / 'data' / 'governance_reviews'
+    host.mkdir(parents=True)
+    host.joinpath('kept.bin').write_bytes(b'h' * 8)
+    (tmp_path / 'data' / 'plain.bin').write_bytes(b'ab')
+
+    def drain(iterator):
+        while True:
+            try:
+                next(iterator)
+            except StopIteration as stop:
+                return stop.value
+
+    original = quota.open_directory_beneath
+
+    # 函数用途: 只对宿主子树目录注入EACCES。
+    def denied(root, parts, **kwargs):
+        if parts == ('data', 'governance_reviews'):
+            raise PermissionError(errno.EACCES, 'directory denied')
+        return original(root, parts, **kwargs)
+
+    monkeypatch.setattr(quota, 'open_directory_beneath', denied)
+    assert drain(quota._scan_new_quota_subtree(tmp_path, 'data')) is None
+    monkeypatch.undo()
+    used, inodes, _rows = drain(quota._scan_new_quota_subtree(tmp_path, 'data'))
+    assert (used, inodes) == (10, 2)
+
+
 # LLM: 两个真实owner交替不能重置epoch；清空缓存模拟新进程仍须恢复原持久路径与部分合计。
 # 函数用途: 固定复现A/B各300字节在第二轮完成的收敛合同。
 @pytest.mark.parametrize('clear_cache', [False, True])
