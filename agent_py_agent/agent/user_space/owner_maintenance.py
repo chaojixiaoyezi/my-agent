@@ -1057,7 +1057,6 @@ def _run_task_unsettled(store, task_id, cutoff):
 # 函数用途: 退役已结算后台运行工作区的8把空写锁；结算依据取本户任务链接、调度库与执行状态，任何不明即保留。
 def _run_workspace_lock_page(home, retention, current, cursor, previous):
     from ..conversation.ledger_gc import THREAD_SETTLE_GRACE_SECONDS
-    from ..conversation.store import ConversationStore
     from ..gateway_parts.io import try_existing_file_transition_at
     from .run_workspace_locks import (
         RunLockMaintenance,
@@ -1075,7 +1074,10 @@ def _run_workspace_lock_page(home, retention, current, cursor, previous):
     stores = []
 
     def task_unsettled(task_id, cutoff):
+        # Imported only when a finished run needs its task proof: a pass with nothing to settle stays cheap.
         if not stores:
+            from ..conversation.store import ConversationStore
+
             stores.append(ConversationStore(owner / 'conversations', initialize=False))
         return _run_task_unsettled(stores[0], task_id, cutoff)
 
