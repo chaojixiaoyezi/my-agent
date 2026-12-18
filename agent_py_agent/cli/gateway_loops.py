@@ -3491,9 +3491,10 @@ def _backlog_lanes(marker: dict) -> tuple[dict, frozenset]:
 
 class _HintedStopWait:
     """只替换原循环的等待；扫描体、异常退避与启动安全检查保持原样。"""
-    def __init__(self, stop, event, backstop, closed_event):
+    def __init__(self, stop, event, backstop, closed_event, between=None):
         self.stop, self.event, self.backstop = stop, event, backstop
         self.closed_event = closed_event
+        self.between = between
 
     def is_set(self):
         return self.stop.is_set() or self.closed_event.is_set()
@@ -3501,12 +3502,18 @@ class _HintedStopWait:
     def wait(self, seconds):
         if self.is_set():
             return True
-        return self.event.wait(max(self.backstop, seconds))
+        delay = max(self.backstop, seconds)
+        if self.between is not None:
+            return self.between(self.event, delay, self.is_set)
+        return self.event.wait(delay)
 
 
 def _run_hinted_controller(controller, stop_event, site):
     hints = getattr(controller, "_wake_hints", None)
+    between = getattr(controller, "_wait_with_k2a", None)
     if hints is None:
+        if between is not None:
+            stop_event = _HintedStopWait(stop_event, stop_event, 0, stop_event, between)
         wait = getattr(controller, "_scheduler_history_wait", None)
         if wait is None:
             _run_loop_with_backoff(stop_event, controller.tick, site)
@@ -3549,7 +3556,7 @@ def _run_hinted_controller(controller, stop_event, site):
                 hints._hint_failures += 1
         return result
 
-    _run_loop_with_backoff(_HintedStopWait(stop_event, event, hints.backstop, hints._closed_event), tick, fast_replace(site, interval=hints.backstop))
+    _run_loop_with_backoff(_HintedStopWait(stop_event, event, hints.backstop, hints._closed_event, between), tick, fast_replace(site, interval=hints.backstop))
 
 
 def _ready_for_background_work(ready_event, stop_event) -> bool:
@@ -7703,6 +7710,32 @@ class _GatewayOwnerMaintenanceController:
             runner = self._storage_pass = Activation(self._base_home.root)
         if not runner.idle:
             self._commit_storage(runner.tick)
+
+    def _wait_with_k2a(self, event, seconds, stopping):
+        # 快片仅复用本来在等待的这一条车道；已有提示或普通截止先到就立即交回原调度。
+        runner = getattr(self, "_storage_pass", None)
+        due = getattr(runner, "catchup_at", None)
+        if due is None:
+            return event.wait(seconds)
+        end = time.monotonic() + seconds
+
+        def available():
+            return not event.is_set() and not stopping() and time.monotonic() < end
+
+        while due is not None and due < end:
+            if event.wait(max(0.0, due - time.monotonic())) or stopping():
+                return True
+            if not available():
+                break
+            try:
+                self._commit_storage(lambda: runner.catchup_tick(available))
+            except BackgroundCommitRefused:
+                break
+            following = runner.catchup_at
+            if following is not None and following <= due:  # 未获提交门或临时中断，不在原地空转。
+                break
+            due = following
+        return event.wait(max(0.0, end - time.monotonic()))
 
     def _commit_storage(self, operation):
         try:

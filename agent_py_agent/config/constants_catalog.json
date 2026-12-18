@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2126,
+  "count": 2128,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15530,6 +15530,22 @@
       "unit": "个",
       "category": "重试",
       "description": "同户无进展时，最多连续安排几次立即重试。"
+    },
+    {
+      "name": "_K2A_CATCHUP_OWNERS_COUNT",
+      "file": "agent_py_agent/agent/user_space/storage_activation.py",
+      "value": 2,
+      "unit": "个",
+      "category": "其它",
+      "description": "单网关每个续片间隔最多服务的户数，正常分钟拍不占快片名额。"
+    },
+    {
+      "name": "_K2A_CATCHUP_SECONDS",
+      "file": "agent_py_agent/agent/user_space/storage_activation.py",
+      "value": 10,
+      "unit": "秒",
+      "category": "其它",
+      "description": "确认有短正文余量的同户续片最短间隔（秒）。"
     },
     {
       "name": "_STORAGE_ACTIVATION_REPASS_SECONDS",
