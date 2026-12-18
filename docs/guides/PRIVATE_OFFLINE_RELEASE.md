@@ -155,6 +155,18 @@ export PATH="$HOME/.local/bin:$PATH"
    - `ready`（退出码 `0` 且 `remaining == 0`）：全部外置引用已在同事务内还原为原 `output`、`result_envelope`、`redacted_input`，全表流式扫描确认零残留 `externalized` 信封，且仅在持有独占离线锁并确认 `tool_result_blob_generation_owner == 'tool_result_blob.v1'` 时恢复原记录的 `schema_generation`（对本就无外置引用的低代际 owner 则直接确认就绪）。仅此状态允许交由旧程序读取。
 5. **放行条件与多 owner 逐一核验**：若存在多个受影响 owner（如 `data/owners/<provider>/<user_id>` 下的多个目录），须为每个 owner 制作离线副本并**逐一**执行上述预览与 `--apply` 流程。只要任意一个 owner 处于 `partial` 或 `refused`，整套安装**严禁**放行切换，必须将全部 `partial` owner 续传至 `ready` 并妥善处置每个 `refused` owner（或对个别不可恢复 owner 保留原升级盘并改按路径 (b) 切回升级前快照）。当且仅当**全部**待迁移 owner 均返回 `"state": "ready"` 且 `"remaining": 0` 后，方可切回旧程序读取对应副本。切换后必须使用真实旧程序按受影响 owner 逐个执行只读操作重放与历史读抽验（核验 `output`、`result_envelope`、`redacted_input`、`effect_source_ref` 四字段完整一致且 `handler_executed` / handler 执行次数为 `0`），不能只凭 Gateway `/status` 返回 HTTP 200 判断回退成功。原路径下如有随文件身份绑定的派生投影，需保持原安装路径/owner 绑定，或在切换后按路径 (b)/(c) 重建已确认的可丢弃派生索引。
 
+### 目标是 1117：保留新写入的附加门槛（未全面验收，不是启动许可）
+
+1. 先比对两个版本的审批开关、逐户逐工作区的归属、调度定义、在途任务与投递义务。保留相应权限、原始清单和只读参照。**不要**删掉策略字段来使旧版读过：例如非零 `policy.run_timeout_seconds` 在 1117 会让整个监控报 `SCHEDULER_JOB_INVALID`；前置脚本、通知策略等即使未报错也不代表旧版会遵守。若有无法证明等价的定义、凭据绑定、任务/回执或独占归档，停在新版；不能承诺无损回退。
+2. 在真实更新窗口排空所有写端，停 Gateway、各 adapter、定时/后台进程和 TUI。封存同一时点的**全部** owner、共享 Gateway、配置、程序与 SQLite 伴随文件。在已核验的新版安装执行 `<prefix>/bin/my-agent-preview storage export-back --all --json`，保留全部回执；只在退出 0 且最后一步为 `handoff`（`ok`、`handed_off` 或有证据的 `nothing_to_export`）时继续。拒绝、未确认停写、未知域、容量不足或旧版读回缺失均不切换。这个命令本身不是 1117 全域验收；导回后仍保持停写。
+3. 使用**导回后**的冻结映像制作转换副本；按上方 (a)，用新版随包解释器对每个 owner 执行 `-I -B -m agent_py_agent.cli.prepare_runtime_db_rollback --owner-home <副本owner> --gateway-root <对应冻结共享队列的转换副本>`，先预览，再加 `--apply`，必要时续页。所有 owner 均须 `state=ready, remaining=0`，共享队列也要核对；`--skip-gateway` 仅证明单户。不要手改代际、复活删除项或清理规范原件。
+4. 1117 读取平铺正文。逐库用隔离且无写者的**副本**核对全文、搜索和存在位；凡需 1117 专用 FTS 转换，保留完整正文目录，先在离线工作副本完成 WAL checkpoint（`PRAGMA wal_checkpoint(TRUNCATE)` 的 busy=0、无未归并 WAL），再制作互不包含的源与目标副本。两份必须来自同一未完成 FTS 任务。配置应指向目标副本所在的正确物理 owner、工作区；执行：
+   ```bash
+   <prefix>/bin/my-agent-preview --config <该owner的副本配置> local-rebuild --workspace-root <目标工作区> --prepare-fts-downgrade 1117 --source-fts-db <另一份冻结工作区的local.db> --target-fts-source <干净的1117-Git工作树> --target-fts-python <1117实际解释器>
+   ```
+   核对提交为 `3db9d1300851c18e5ef0d3d45e9e5d9f801b3d1c`。仅 `retry`（退出 75）时，带同一 `--expected-fts-job <job_id>` 在同一对副本续跑，直到 `ready=true`。缺任务、不同任务、无准确源码/解释器、仍有写者或只知道索引有行均不能证明正文可读；不要造任务、强制改库或用 `--reset`。
+5. 不启服务，先在转换副本用**独立的该提交 1117 原生读者**逐户比对聊天、任务、全部监控及历史、脚本、记忆、全文、授权与原终态凭据；所有 ID、顺序、状态、应有内容和数量要对上。额外核对旧版不会把已结算项重新入队/漏掉待办，再验证 1117 在隔离副本中新写的样本仍能被新版读回。任一未覆、读错或少项就不要启动 1117；保留原新版盘。只接受丢弃升级后新写入时，才另选 (b) 的完整一致快照。
+
 ### (b) 恢复升级前停写快照备份
 
 1. 若不需要在旧程序中保留升级后新写入，可先完整保存当前故障升级盘用于后续对账，再恢复停写时留存的匹配旧程序、旧配置与升级前全盘快照。
