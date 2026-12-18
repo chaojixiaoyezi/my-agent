@@ -237,6 +237,31 @@ def test_a_crash_between_unlinks_leaves_a_state_the_next_pass_finishes(owner, mo
     assert _snapshot(bodies) == bodies
 
 
+def test_a_crash_before_the_marker_is_saved_is_finished_by_the_next_pass(owner, monkeypatch):
+    """The pass dies after its unlinks but before maintenance.json moves; the next pass starts over and ends clean."""
+    runs = [_run(owner, n) for n in range(40, 42)]
+    bodies = _snapshot([work / body for _, work in runs for body in BODIES])
+    original = owner_maintenance._write_maintenance_result
+
+    def crash(*args, **kwargs):
+        raise OSError("synthetic crash before the marker is saved")
+
+    monkeypatch.setattr(owner_maintenance, "_write_maintenance_result", crash)
+    try:
+        owner_maintenance.run_owner_retention_if_due(owner.home, now=NOW.timestamp())
+    except OSError:
+        pass
+    # The crashed pass already unlinked locks, but its receipt was never written.
+    assert any(not lock.exists() for _, work in runs for lock in _locks(work))
+    marker = Path(owner.home.owner_home_dir) / "data" / "maintenance.json"
+    assert not marker.exists() or "run_workspace_locks" not in json.loads(marker.read_text())
+    monkeypatch.setattr(owner_maintenance, "_write_maintenance_result", original)
+    receipt = _maintain(owner.home)
+    assert receipt["partial"] is False
+    assert not any(lock.exists() for _, work in runs for lock in _locks(work))
+    assert _snapshot(bodies) == bodies
+
+
 def test_runs_before_the_recorded_start_are_never_visited(owner):
     _, work = _run(owner, 9)
     later = (NOW + timedelta(days=3)).date().isoformat()
