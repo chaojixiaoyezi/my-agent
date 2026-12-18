@@ -279,9 +279,9 @@ def activate_run_workspace(
     from . import RUN_PACK_ORIGIN, RUN_PACK_ORIGIN_KEY, restore_packed_run, run_pack_origin_due
 
     paths = _run_workspace_paths_for_root(Path(root).expanduser().resolve(strict=False))
-    if not paths.state_json.exists():
-        # 续作一个已整目录打包的运行：先按原字节放回（state.json 最先），再照常激活；没有包只多一次 stat。
-        restore_packed_run(paths.root)
+    # 续作一个已整目录打包的运行：先按原字节放回缺的正文（state.json 最先；放回到一半死掉的下次补齐），
+    # 再照常激活。八份正文都在只多八次 lstat；本户从没打包过运行目录再多一次 stat。
+    restore_packed_run(paths.root)
     previous_identity = _workspace_identity(paths.root)
     same_activation = _same_run_activation(previous_identity, request)
     for directory in (

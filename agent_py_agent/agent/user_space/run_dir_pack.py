@@ -49,6 +49,8 @@ _DIRS = frozenset(("output", "work", "work/runtime", "work/agents", "work/logs",
 _UNIT_ENTRIES_MAX = 64
 # 一页最多清理的回收站暂存目录数。
 _STAGING_SWEEP_MAX = 8
+# 放回时先在回收站里搭整棵树（名字带这个前缀），再一次 rename 回原处；死在半路的暂存过这么久（秒）才清。
+_RESTORE_PREFIX, _RESTORE_SWEEP_AFTER = "restore.", 3600
 _LATEST = ("SELECT revision FROM segment_lookup WHERE scope=? AND kind=? AND id=? "
            "ORDER BY packed_at DESC, revision DESC LIMIT 1")
 _HAS = "SELECT 1 FROM segment_lookup WHERE scope=? AND kind=? AND id=? AND revision=?"
@@ -552,8 +554,11 @@ def sweep_run_pack_staging(owner_root: Path, session: RunPackSession) -> int:
         return 0
     removed = 0
     for name in names:
-        day, _, rest = name.partition(".")
+        restoring = name.startswith(_RESTORE_PREFIX)
+        day, _, rest = name.removeprefix(_RESTORE_PREFIX).partition(".")
         key, _, stamp = rest.rpartition(".")
+        if restoring and (not stamp.isdigit() or int(stamp) > (session.now - _RESTORE_SWEEP_AFTER) * 1e9):
+            continue  # 放回用的暂存可能还在搭：过一小时才当残件
         try:
             published = _day(day) and _key(key) and stamp.isdigit() and session.published(f"runs/{day}/{key}")
         except _read_errors() as exc:
@@ -591,9 +596,29 @@ def _remove_leftover(parent, name, stack, depth=0):
 # ---- 续作恢复 ----
 
 
+def _write_tree(temporary, unit, members):
+    """按整目录清单搭一棵与原目录相同的树：目录权限，正文的原字节、权限、mtime。"""
+    for rel in sorted(unit["dirs"], key=lambda value: (value.count("/") + 1 if value else 0, value)):
+        os.mkdir(temporary.joinpath(*rel.split("/")) if rel else temporary, int(unit["dirs"][rel], 8))
+    for rel, read in sorted(members.items()):
+        if read is None:
+            continue
+        payload, mtime_ns, mode = read
+        target = temporary.joinpath(*rel.split("/"))
+        descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.utime(target, ns=(mtime_ns, mtime_ns), follow_symlinks=False)
+
+
 def restore_packed_run(root: str | Path) -> bool:
-    """续作要重新激活一个已打包的运行：先把整目录清单所列正文按原字节、权限、mtime 放回原处（state.json 最先），
-    已在原处的文件不动。没有包返回 False；包坏抛 OSError，调用方不得在空目录上重开一轮。"""
+    """续作要重新激活一个已打包的运行：把整目录清单所列正文按原字节、权限、mtime 放回原处。原处没有目录时整棵
+    一次 rename 回来；原处已有目录（别人同时建的）只补缺的正文（state.json 最先），已在的文件不动。
+    八份正文都在就只多八次 lstat。没有包返回 False；包坏抛 OSError，调用方不得在空目录上重开一轮。"""
+    if all(os.path.lexists(Path(root).joinpath(*rel.split("/"))) for rel in _FILES):
+        return False
     located = _locate(Path(root))
     if located is None or located[2] or not _stream_present(located[0]):
         return False
@@ -608,6 +633,22 @@ def restore_packed_run(root: str | Path) -> bool:
     except _read_errors() as exc:
         raise _unreadable(exc, root) from exc
     base = owner.joinpath(*relative.split("/"))
+    if not os.path.lexists(base):
+        # 原处什么都没有：整棵树先在回收站里按原样搭好，再一次 rename 回原处。死在半路时原处仍是空的，
+        # 下次激活重新放回，暂存由运行页清扫；原处从不出现缺正文的 work/。
+        _, day, key = relative.split("/")
+        os.close(open_directory_beneath(owner, _STAGING, create=True, require_dir_fd=True))
+        temporary = owner.joinpath(*_STAGING, f"{_RESTORE_PREFIX}{day}.{key}.{time.time_ns()}")
+        _write_tree(temporary, unit, members)
+        base.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.rename(temporary, base)
+        except OSError:
+            if not os.path.lexists(base):
+                raise
+            # 同时有别人在原处建了目录：暂存留给清扫，下面只补缺的正文。
+        else:
+            return True
     for rel in sorted(unit["dirs"], key=lambda value: value.count("/")):
         target = base.joinpath(*rel.split("/")) if rel else base
         target.mkdir(mode=int(unit["dirs"][rel], 8), parents=True, exist_ok=True)

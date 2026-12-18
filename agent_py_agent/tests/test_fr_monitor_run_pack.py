@@ -360,6 +360,44 @@ def test_reactivating_a_packed_run_puts_it_back_first(env):
     assert json.loads((root / "work" / "run_workspace.json").read_text())[MARK] == "new_run.v1"
 
 
+def test_a_crash_while_putting_a_run_back_leaves_nothing_in_place(env, monkeypatch):
+    """放回时整棵树先在回收站搭好再一次 rename：死在 rename 前，原处仍是空的；下次激活整目录放回，暂存过后清掉。"""
+    from agent_py_agent.agent.user_space import run_dir_pack
+
+    task, root = _run(env, 32)
+    before = _bodies(root)
+    day = root.parent.name
+    _maintain(env)
+    assert not root.exists()
+    request = EnsureRunWorkspaceRequest(
+        home=Path(env.home.owner_home_dir), template=f"runs/{{date}}/{root.name}", task_name="count-blue-tiles",
+        user_prompt="Count blue tiles", request_id=task, run_id=task, task_id=task, owner_id=env.home.owner_id,
+        owner_home=str(env.home.owner_home_dir), source="background_main_agent", created_at=f"{day}T12:00:00+00:00")
+    original = run_dir_pack._write_tree
+
+    def crash(*args):
+        original(*args)
+        raise _Crash  # 整棵树已在回收站搭好，rename 回原处之前进程死掉
+
+    monkeypatch.setattr(run_dir_pack, "_write_tree", crash)
+    with pytest.raises(_Crash):
+        ensure_run_workspace(request)
+    monkeypatch.undo()
+    trash = env.root / "trash" / "run_pack"
+    assert not root.exists() and _files(trash)
+    assert ensure_run_workspace(request).root == root
+    after = _bodies(root)
+    assert set(after) == set(before)
+    for rel in ("work/timeline.jsonl", "work/collab/messages.jsonl", "work/collab/findings.jsonl",
+                "work/collab/blackboard.md", "work/refs/artifacts/manifest.json"):
+        assert after[rel][0].startswith(before[rel][0]), rel
+    # 放回用的暂存一小时内不当残件（可能还在搭）；过后运行页清掉。
+    _page(env, now=datetime.now(UTC))
+    assert _files(trash)
+    _page(env, now=datetime.now(UTC) + timedelta(hours=2))
+    assert _files(trash) == []
+
+
 def test_an_idle_pass_adds_well_under_a_millisecond(env, monkeypatch):
     """100 拍空闲页（10 个已打包运行）：打包让一页多花的线程 CPU 中位数不到 1 毫秒。"""
     from agent_py_agent.agent.user_space import run_workspace_locks
