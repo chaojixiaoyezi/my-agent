@@ -81,8 +81,18 @@ def visit(request, busy, serial, *, legal_hold=False, commit=None):
     return replace(request, cursor=json.loads(json.dumps(report['cursor']))), report
 
 
+def _ledger_page_clock(monkeypatch):
+    from agent_py_agent.agent.common import bounded_walk
+    from agent_py_agent.agent.conversation import ledger_gc, store_ledger_retention
+    from agent_py_agent.agent.user_space import storage_lanes
+
+    return StoragePageClock(monkeypatch, storage_lanes, store_ledger_retention, ledger_gc, bounded_walk)
+
+
 @pytest.mark.parametrize('provider', ['local', 'feishu'])
-def test_twenty_days_while_gc_cannot_certify_a_lap(tmp_path, provider):
+def test_twenty_days_while_gc_cannot_certify_a_lap(tmp_path, provider, monkeypatch):
+    # 每天仍只给 24 个有界工作页；墙钟抢占造成的合法空拍由 100 拍用例单独验证。
+    _ledger_page_clock(monkeypatch)
     busy, store, req = layout(tmp_path / 'home', provider, workspace=provider == 'feishu')
     older = publish(store, 'before-update', START - 2 * DAY)
     req, _ = visit(req, busy, 'pre')
@@ -164,11 +174,7 @@ def test_restart_with_last_published_cursor_after_dedupe_unlink(tmp_path, provid
 
 
 def test_clean_sweep_skips_handled_directories_on_100_positive_budget_ticks(tmp_path, monkeypatch):
-    from agent_py_agent.agent.common import bounded_walk
-    from agent_py_agent.agent.conversation import ledger_gc, store_ledger_retention
-    from agent_py_agent.agent.user_space import storage_lanes
-
-    clock = StoragePageClock(monkeypatch, storage_lanes, store_ledger_retention, ledger_gc, bounded_walk)
+    clock = _ledger_page_clock(monkeypatch)
     busy, store, req = layout(tmp_path / 'home', 'local')
     prior = publish(store, 'preexisting', START - DAY)
     req, _ = visit(req, busy, 'start')
