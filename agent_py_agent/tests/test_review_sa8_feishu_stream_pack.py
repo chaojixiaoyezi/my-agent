@@ -27,6 +27,7 @@ from agent_py_agent.agent.gateway_parts.progress_reader import (
 from agent_py_agent.agent.gateway_parts.request_event_routes import RequestReplayReader
 from agent_py_agent.agent.user_space.fr_export_old import FrozenReaders
 from agent_py_agent.cli.gateway_loops import owner_storage_activated_at
+from agent_py_agent.tests.helper_reviewed_git_source import has_local_review_commit
 
 PRE = "ffdbb38402178abfbf07f523db04e5ed55a1b181"
 REVIEWED = "b75f446744fcae4f5012098cddb20fa04ce0d8e6"
@@ -620,6 +621,9 @@ print(json.dumps(out))
 def test_delivery_eligibility_depends_on_unchanged_receipt_not_stream(
     frozen, tmp_path, revision, state
 ):
+    # 跟随 SA-8 审定版本 b75f44674：仅本地确实没有这个提交才跳过，归档、读取和回执错误照常失败。
+    if revision == REVIEWED and not has_local_review_commit(Path(__file__).resolve().parents[2], revision):
+        pytest.skip(f"Reviewed commit {revision} is absent locally; delivery readback was not verified.")
     rid = "delivery-case"
     p = _root(tmp_path, "feishu", state)
 

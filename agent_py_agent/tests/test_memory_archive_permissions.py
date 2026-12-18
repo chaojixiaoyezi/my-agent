@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.home_paths import home_paths
 from agent_py_agent.agent.memory_archive.models import CompressionSnapshot
 from agent_py_agent.agent.memory_archive.storage import (
     tighten_memory_archive_permissions,
@@ -110,8 +111,14 @@ def test_archive_permission_failures_have_stable_counts_and_codes(tmp_path, monk
     assert _mode(protected) == 0o644
 
 
-def test_owner_maintenance_persists_archive_permission_receipt(tmp_path, monkeypatch):
-    archive = tmp_path / "owner" / "memory_archive"
+@pytest.fixture
+def maintenance_home(tmp_path):
+    # 跟随 SA-5 bbc241285：用完整的临时 owner 路径，维护能正常定位本户 retention.json。
+    return home_paths(tmp_path / "home")
+
+
+def test_owner_maintenance_persists_archive_permission_receipt(maintenance_home, monkeypatch):
+    archive = maintenance_home.owner_home_dir / "memory_archive"
     archive.mkdir(parents=True)
     payload = archive / "old.txt"
     payload.write_text("body", encoding="utf-8")
@@ -125,7 +132,6 @@ def test_owner_maintenance_persists_archive_permission_receipt(tmp_path, monkeyp
         isolated_errors=[],
         to_dict=lambda: {},
     )
-    home = SimpleNamespace(owner_home_dir=archive.parent, memory_archive_dir=archive)
     monkeypatch.setattr(owner_maintenance, "owner_maintenance_due", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(owner_maintenance, "apply_owner_retention", lambda *_args, **_kwargs: retention)
     monkeypatch.setattr(owner_maintenance, "_outcome_fields", lambda *_args: {
@@ -139,7 +145,7 @@ def test_owner_maintenance_persists_archive_permission_receipt(tmp_path, monkeyp
     })
     monkeypatch.setattr(owner_maintenance, "_reclaim_text_vector_cache_orphans", lambda *_args: (0, ""))
 
-    owner_maintenance.run_owner_retention_if_due(home, now=1.0)
+    owner_maintenance.run_owner_retention_if_due(maintenance_home, now=1.0)
 
     state = json.loads((archive.parent / "data" / "maintenance.json").read_text(encoding="utf-8"))
     assert state["memory_archive_permissions"] == {
@@ -177,10 +183,10 @@ def test_stricter_permissions_are_left_untouched(tmp_path):
     }
 
 
-def test_owner_maintenance_reports_archive_tighten_error(tmp_path, monkeypatch):
+def test_owner_maintenance_reports_archive_tighten_error(maintenance_home, monkeypatch):
     import agent_py_agent.agent.memory_archive.storage as storage
 
-    archive = tmp_path / "owner" / "memory_archive"
+    archive = maintenance_home.owner_home_dir / "memory_archive"
     archive.mkdir(parents=True)
     retention = SimpleNamespace(
         applied=True,
@@ -190,7 +196,6 @@ def test_owner_maintenance_reports_archive_tighten_error(tmp_path, monkeypatch):
         isolated_errors=[],
         to_dict=lambda: {},
     )
-    home = SimpleNamespace(owner_home_dir=archive.parent, memory_archive_dir=archive)
     monkeypatch.setattr(owner_maintenance, "owner_maintenance_due", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(owner_maintenance, "apply_owner_retention", lambda *_args, **_kwargs: retention)
     monkeypatch.setattr(owner_maintenance, "_outcome_fields", lambda *_args: {
@@ -209,7 +214,7 @@ def test_owner_maintenance_reports_archive_tighten_error(tmp_path, monkeypatch):
 
     monkeypatch.setattr(storage, "tighten_memory_archive_permissions", raising_tighten)
 
-    result = owner_maintenance.run_owner_retention_if_due(home, now=1.0)
+    result = owner_maintenance.run_owner_retention_if_due(maintenance_home, now=1.0)
 
     # 收紧失败不能拖垮维护：状态照写，回执里带结构化 error 说明。
     assert result.ran is True

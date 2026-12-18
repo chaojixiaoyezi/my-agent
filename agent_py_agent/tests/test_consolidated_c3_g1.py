@@ -1240,9 +1240,10 @@ def test_model_context_task_link_reads_do_not_grow_with_completed_history(tmp_pa
     store, thread, ids = _history(tmp_path, count)
     original, reads = store_tasks._read_task_link, []
 
-    def read(path, identifier):
+    # 跟随 SA-10 3f8f71131：计数只观察读取，批量打包索引仍原样交给真实读者。
+    def read(path, identifier, **options):
         reads.append(identifier)
-        return original(path, identifier)
+        return original(path, identifier, **options)
 
     monkeypatch.setattr(store_tasks, '_read_task_link', read)
     for current in (store, ConversationStore(store.storage.root, initialize=False)):
@@ -1395,9 +1396,10 @@ def test_active_report_reads_only_active_members_and_keeps_terminal_history_out(
     store.threads.write(replace(thread, active_task_ids=active))
     original, reads = store_tasks._read_task_link, []
 
-    def read(path, identifier):
+    # 跟随 SA-10 3f8f71131：计数只观察读取，批量打包索引仍原样交给真实读者。
+    def read(path, identifier, **options):
         reads.append(identifier)
-        return original(path, identifier)
+        return original(path, identifier, **options)
 
     monkeypatch.setattr(store_tasks, '_read_task_link', read)
     monkeypatch.setattr(store.tasks, 'iter_task_ids', lambda *_args: pytest.fail('history traversal'))
