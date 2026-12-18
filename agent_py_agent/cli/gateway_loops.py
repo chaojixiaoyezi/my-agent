@@ -7748,13 +7748,23 @@ class _GatewayOwnerMaintenanceController:
 
     def _notify_projection(self, report, owner_home):
         # 原留存通道已退出。身份来自本次作用域，绝不拿回执中的路径或飞书短名寻户。
-        if getattr(report, "projection_opened", False) is not True or report.target != str(owner_home):
+        opened = getattr(report, "projection_opened", False) is True
+        store = getattr(report, "projection_store", None)
+        if (not opened and store is None) or report.target != str(owner_home):
             return
         runner = getattr(self, "_storage_pass", None)
         if runner is None or not owner_home.is_relative_to(runner.home / "owners"):
             return
         owner = owner_home.relative_to(runner.home / "owners").as_posix()
-        self._commit_storage(lambda: runner.notify_projection(owner))
+        # An index can advance without pins. Only a separate genuine publication goes to K2a's booked recheck.
+        update = store is not None and (bool(store) or runner.has_projection(owner))
+        if opened or update:
+            def deliver():
+                if update:
+                    runner.note_projection(owner, store)
+                if opened:
+                    runner.notify_projection(owner)
+            self._commit_storage(deliver)
 
     def _tick_maintenance(self, *, now: float | None = None) -> dict[str, int]:
         self._tick_storage()

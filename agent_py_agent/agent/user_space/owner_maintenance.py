@@ -234,6 +234,8 @@ class OwnerMaintenanceResult:
     target: str = ""
     # 仅本次返回给网关的一位提示，不写 maintenance、游标或对外回执。
     projection_opened: bool = field(default=False, repr=False, compare=False)
+    # None: not visited; empty: visited but no positive continuation; otherwise one owner-relative store.
+    projection_store: str | None = field(default=None, repr=False, compare=False)
 
     # LLM: 旧键原样输出；新键只在真正跑过时附加，not_due 的输出与旧版逐字相同。
     # 函数用途: 转成可打印或测试比对的字典。
@@ -936,7 +938,7 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
                             cursor=_partial_store_cursor(previous, "derived_records_pruned"))
                          if _retention_deletion_safe(retention)
                          else _pending_derived_index(home, retention, previous, current))
-        projection_opened = derived_prune.pop("_projection_opened", False) is True
+        signals = _projection_signals(derived_prune)
         effects = {'last_daily_cleanup_at': _last_daily_cleanup_at(previous)}
         if daily_due:
             policy_missing = _retention_policy_missing(retention)
@@ -970,7 +972,7 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
         from ..assets.usage_store import run_owner_usage_maintenance_isolated
         effects['asset_usage'] = run_owner_usage_maintenance_isolated(home, now=current)
         report = _write_maintenance_result(state_path, retention, previous, current, effects, config=config)
-        return replace(report, projection_opened=True) if projection_opened else report
+        return replace(report, **signals)
 
 
 # LLM: 全量拍与续作拍共用同一分页续点：上拍partial留下的cursor原样续扫，不从第一页重来；无欠账返回None从头开始。
@@ -1099,7 +1101,7 @@ def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None
     from .storage_migration import idle_foreground_window
 
     selected, position = _maintenance_store_page(paths, home, cursor, limit=1 if pending is not None else 8)
-    deadline = min(tick.deadline, time.monotonic() + 0.035) if tick is not None else None
+    deadline = min(tick.deadline, _derived_index_deadline()) if tick is not None else None
     idle = idle_foreground_window() if deadline is not None and not tick.exhausted() else None
     results = []
     for path in selected:
@@ -1120,19 +1122,59 @@ def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None
                         "error_message": str(pending), "next_action": "保留原件，等待完整引用证明。"}
         results.append(item)
     # 不能用短路 any：嵌套每个库的回执前必须取走全部临时提示。
-    opened = False
-    for item in results:
+    opened, next_store = False, ""
+    for path, item in zip(selected, results, strict=True):
         opened |= item.pop("_projection_opened", False) is True
+        if item.pop("_index_more", False) is True:
+            next_store = path.relative_to(home).as_posix()
     result = results[0] if len(results) == 1 else {
         "executed": any(item["executed"] for item in results),
         "stores": [{"database": str(path.relative_to(home)), **item} for path, item in zip(selected, results, strict=True)],
         "deleted_ids": [value for item in results for value in item.get("deleted_ids", [])]}
     result.update(_maintenance_store_position(selected, home, results, position))
+    if next_store:
+        result["_projection_store"] = next_store
     if opened:
         result["_projection_opened"] = True
     if errors:
         result = {**result, "discovery_errors": errors, "counts_complete": False}
     return result
+
+
+def _projection_signals(result):
+    # Strip both hints before writing maintenance.json/enclosing receipts. Neither is a proof.
+    return {"projection_opened": result.pop("_projection_opened", False) is True,
+            "projection_store": result.pop("_projection_store", "")}
+
+
+def _derived_index_deadline():
+    return time.monotonic() + 0.035
+
+
+def continue_derived_index(home, root, relative, idle, *, now):
+    """Resume only a normal page's existing index, never the retention planner, K2a or a workspace sweep."""
+    from ..local_storage.candidate_paths import local_store_database_candidate_exists
+    from ..memory_store.retention_scan import _load_policy
+    from .home_layout_v2 import owner_retention_view
+    from .managed_owner_generation import require_managed_owner_generation
+
+    deadline = _derived_index_deadline()  # include revalidation, open and commit in the same owner reservation
+    parts = Path(relative).parts
+    if not (parts in (("local_store", "local.db"), ("data", "local_store", "local.db"))
+            or len(parts) == 6 and parts[:3] == ("workspace", "runtime", "workspaces")
+            and parts[3] != ".." and parts[-2:] == ("local_store", "local.db")):
+        return False
+    path = root.joinpath(*parts)
+    if not idle() or not is_real_directory_within(home, root) or not local_store_database_candidate_exists(root, path):
+        return False
+    require_managed_owner_generation("request_admission")
+    policy, error = _load_policy(owner_retention_view(root).owner_retention_json)
+    if error or not policy or not policy.maintenance_enabled or policy.legal_hold or policy.legal_hold_task_ids:
+        return False
+    if not idle() or time.monotonic() >= deadline:
+        return False
+    result = _prepare_derived_store(path, datetime.fromtimestamp(now, timezone.utc), deadline, idle, resume_only=True)
+    return bool(result and result.get("_index_more"))
 
 
 def _scan_phase(saved, large):
@@ -1151,7 +1193,7 @@ def _projection_preparation_report(result):
     return report
 
 
-def _prepare_derived_store(path, now, deadline, idle, *, probed=False):
+def _prepare_derived_store(path, now, deadline, idle, *, probed=False, resume_only=False):
     from ..local_storage.records import _ProjectionStore, prepare_derived_index
 
     if path.name != "local.db":
@@ -1161,12 +1203,14 @@ def _prepare_derived_store(path, now, deadline, idle, *, probed=False):
         # An already authorized caller can lend its scheduling hint, never a
         # permit: prepare_derived_index still rechecks the cursor in BEGIN IMMEDIATE.
         store = _ProjectionStore(path)
-        if not probed:
+        # A fast retry already knows the store name, not its authority. Its first
+        # write transaction itself requires a current committed cursor; no duplicate passive open.
+        if not probed and not resume_only:
             with store._passive_connection() as conn:
                 saved = conn.execute("SELECT value FROM metadata WHERE key='derived_scan_cursor'").fetchone()
                 if not _scan_phase(saved, saved or conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone()):
                     return None
-        result = prepare_derived_index(store, now, deadline=deadline, idle=idle)
+        result = prepare_derived_index(store, now, deadline=deadline, idle=idle, resume_only=resume_only)
         return _projection_preparation_report(result)
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
@@ -2157,16 +2201,17 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
                            partial=bool(pending) or bool(storage.get('errors')) or bool(storage.get('unbound_kinds')),
                            continuation_pending=continuation)
 
-    projection_opened = False
+    signals = {}
     derived = previous.get('derived_records_pruned', {})
     if derived.get('partial') is True and applied:
         auxiliary['derived_records_pruned'] = _prune_local_store_derived_records(
             home.owner_home_dir, now=datetime.fromtimestamp(current, timezone.utc), cursor=derived.get('cursor'))
-        projection_opened = auxiliary['derived_records_pruned'].pop("_projection_opened", False) is True
     elif derived.get('partial') is True and pin_pending:
         previous_policy = SimpleNamespace(scan_partial=True, applied=previous.get('apply_outcome') == 'applied',
                                           legal_hold=own_store.legal_hold, load_errors=own_store.load_errors)
         auxiliary['derived_records_pruned'] = _pending_derived_index(home, previous_policy, previous, current)
+    if 'derived_records_pruned' in auxiliary:
+        signals = _projection_signals(auxiliary['derived_records_pruned'])
     continuation = continuation or any(report.get('partial') is True for report in auxiliary.values())
 
     pin_state = previous.get('retention_pin_pacing', {})
@@ -2214,7 +2259,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
             failed_action_count=int(previous.get('failed_action_count') or 0),
             epoch=decision_epoch, carried=True,
             reasons=_refusal_reasons(outcome, previous.get('load_errors')),
-            target=str(state_path.parent.parent), projection_opened=projection_opened)
+            target=str(state_path.parent.parent), **signals)
 
     return finish()
 

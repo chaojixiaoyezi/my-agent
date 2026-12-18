@@ -318,6 +318,7 @@ class Activation:
         self._plans = OrderedDict()
         # 进程内排期不是退源权限。正常队列与发现游标不因快片被消费或重排。
         self._k2a_due = OrderedDict()
+        self._projection_due = OrderedDict()  # owner → (monotonic due, one normal page's relative store)
         self._k2a_slots = deque(maxlen=_K2A_CATCHUP_OWNERS_COUNT)
         self._k2a_paused_until = 0.0
         self._old_after = 0
@@ -329,18 +330,34 @@ class Activation:
 
     def _note_k2a(self, owner, code, short, plan):
         if code == short == "more" and getattr(plan, "retirement_stock", False):
-            if owner in self._k2a_due or len(self._k2a_due) < state._OWNER_STATE_MAX_ENTRIES:
+            if owner in self._k2a_due or self._catchup_room():
                 self._k2a_due[owner] = time.monotonic() + _K2A_CATCHUP_SECONDS
                 self._k2a_due.move_to_end(owner)
         elif code != "foreground" or short not in (None, "foreground"):
             self._k2a_due.pop(owner, None)
 
+    def _catchup_room(self):
+        return len(self._k2a_due) + len(self._projection_due) < state._OWNER_STATE_MAX_ENTRIES
+
+    def has_projection(self, owner):
+        return owner in self._projection_due
+
+    def note_projection(self, owner, store):
+        if not store:
+            self._projection_due.pop(owner, None)
+        elif owner in self._projection_due or self._catchup_room():
+            self._projection_due[_canonical(owner)] = time.monotonic() + _K2A_CATCHUP_SECONDS, store
+            self._projection_due.move_to_end(owner)
+
     @property
     def catchup_at(self):
-        if not self._k2a_due:
+        if not self._k2a_due and not self._projection_due:
             return None
+        # Release discovery backoff applies to body activation, never grants or gates ordinary index maintenance.
+        body = max(next(iter(self._k2a_due.values())), self._not_before) if self._k2a_due else math.inf
+        index = next(iter(self._projection_due.values()))[0] if self._projection_due else math.inf
         slot = self._k2a_slots[0] if len(self._k2a_slots) == _K2A_CATCHUP_OWNERS_COUNT else 0.0
-        return max(next(iter(self._k2a_due.values())), slot, self._k2a_paused_until, self._not_before)
+        return max(min(body, index), slot, self._k2a_paused_until)
 
     def catchup_tick(self, keep_waiting):
         from .storage_migration import idle_foreground_window
@@ -353,22 +370,53 @@ class Activation:
         if idle is None:
             self._k2a_paused_until = now + _K2A_CATCHUP_SECONDS
             return
-        # 同一滚动窗口最多两户；按正向回执到期顺序，续作移至尾部。
         while self._k2a_slots and self._k2a_slots[0] <= now:
             self._k2a_slots.popleft()
         capacity = _K2A_CATCHUP_OWNERS_COUNT - len(self._k2a_slots)
-        owners = [key for key, at in islice(self._k2a_due.items(), capacity) if at <= now]
-        for key in owners:
-            # 服务中若有一次极短的前台活动，未访户也要等下一片，不能在同一窗原地重放。
-            self._k2a_due[key] = now + _K2A_CATCHUP_SECONDS
-            self._k2a_due.move_to_end(key)
-            self._k2a_slots.append(now + _K2A_CATCHUP_SECONDS)
-        try:
-            self._catchup_pages(owners, lambda: idle() and keep_waiting())
-        except (OSError, ValueError, RuntimeError, sqlite3.Error):
-            # 不据未知状态快重试。未消费的一分钟队列仍会从持久证据自愈。
-            for key in owners:
-                self._k2a_due.pop(key, None)
+        # Merge only bounded due heads. Charge one common rolling slot per owner; each family needs its own due hint.
+        heads = [(at, key) for key, at in islice(self._k2a_due.items(), capacity)
+                 if self._not_before <= now and at <= now]
+        heads.extend((at, key) for key, (at, _) in islice(self._projection_due.items(), capacity) if at <= now)
+        owners = list(dict.fromkeys(key for _, key in sorted(heads, key=lambda row: row[0])))[:capacity]
+        following = now + _K2A_CATCHUP_SECONDS
+        bodies, indexes = [], []
+        for owner in owners:
+            if (body := self._k2a_due.get(owner)) is not None:
+                if self._not_before <= now and body <= now:
+                    bodies.append(owner)
+                if body < following:
+                    self._k2a_due[owner] = following
+                    self._k2a_due.move_to_end(owner)
+            if (entry := self._projection_due.get(owner)) is not None:
+                at, store = entry
+                if at <= now:
+                    indexes.append((owner, store))
+                if at < following:
+                    self._projection_due[owner] = following, store
+                    self._projection_due.move_to_end(owner)
+            self._k2a_slots.append(following)
+
+        def available():
+            return idle() and keep_waiting()
+
+        for owner, store in indexes:
+            if not available():
+                return
+            try:
+                from .owner_maintenance import continue_derived_index
+
+                root = self.home / "owners" / _canonical(owner)
+                more = continue_derived_index(self.home, root, store, available, now=time.time())
+                if available():
+                    self.note_projection(owner, store if more else "")
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                self._projection_due.pop(owner, None)
+        if bodies and available():
+            try:
+                self._catchup_pages(bodies, available)
+            except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                for owner in bodies:
+                    self._k2a_due.pop(owner, None)
 
     def _queued_k2a(self, owners):
         short = state.LOCAL_STORE_SHORT_BODY.name
