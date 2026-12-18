@@ -846,6 +846,13 @@ def _format_postcheck_message(eval_result: dict[str, object]) -> str:
     return f"postcheck 未通过: status={status}, failure_kind={failure_kind or 'unknown'}{detail}"
 
 
+# 本版发布的调度轮次唤醒在元数据里带这条归属标记（发布时随信号冻结进去重记录，已处理信封原样保留）。只有带它的
+# 唤醒，轮次结算后其已处理/去重两份账才由 owner 维护打包进本户月段（user_space/wake_ledger_pack）。旧版不写它，
+# 回退期间旧版发布的唤醒没有标记，永远留散件、归原 14 天规则（主人 12-18：旧件只保证能读，从更新开始精简）。
+WAKE_LEDGER_PACK_ORIGIN_KEY = "wake_ledger_pack_origin"
+WAKE_LEDGER_PACK_ORIGIN = "scheduler_run.v1"
+
+
 def _wake_metadata(run: dict[str, object]) -> dict[str, object]:
     prompt = str(run["prompt"])
     if pending := run.get('pending_rounds'):
@@ -865,6 +872,7 @@ def _wake_metadata(run: dict[str, object]) -> dict[str, object]:
         "scheduler_skill_refs": list(run.get("skill_refs") or []),
         "scheduler_source_task_id": str(run.get("source_task_id") or ""),
         LEARNING_SOURCE_KEY: schedule_projection(),
+        WAKE_LEDGER_PACK_ORIGIN_KEY: WAKE_LEDGER_PACK_ORIGIN,
     }
 
 

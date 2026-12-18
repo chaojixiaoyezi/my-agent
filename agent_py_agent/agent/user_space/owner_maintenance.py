@@ -2505,6 +2505,18 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         state['turn_file_pack'] = report
         state['continuation_pending'] |= report['pending']
 
+    # 本版发布的调度轮次唤醒（信号带本版归属标记），轮次离开调度库、唤醒处理满宽限后，其已处理信封与去重记录
+    # 打包进本户月段、删原件和两把锁；旧版写的不打包。一拍一页，自带升代门、保全和休息期。
+    def advance_wake_ledger_pack(state):
+        if not state_locked:
+            return
+        from .wake_ledger_pack import pack_wake_ledgers_slice
+
+        prior = previous.get('storage_maintenance', {}).get('wake_ledger_pack', {})
+        report = pack_wake_ledgers_slice(home, prior, now=float(now))
+        state['wake_ledger_pack'] = report
+        state['continuation_pending'] |= report['pending']
+
     pressure = _owner_pressure(home)
     order = (LANE_EVICTION_ORDER + tuple(kind.kind for kind in registry if kind.kind not in LANE_EVICTION_ORDER)
              if pressure and pressure.get('level') in ('high', 'critical') else None)
@@ -2758,6 +2770,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         advance_creation_root_retirement(state)
         advance_candidate_read_index(state)
         advance_turn_file_pack(state)
+        advance_wake_ledger_pack(state)
         return state
     if not state_locked:
         with CoreStateIO.maintenance.writer(_maintenance_state_path(home.owner_home_dir), lock=locked_json_path):
@@ -3012,6 +3025,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     advance_creation_root_retirement(state)
     advance_candidate_read_index(state)
     advance_turn_file_pack(state)
+    advance_wake_ledger_pack(state)
     return state
 
 

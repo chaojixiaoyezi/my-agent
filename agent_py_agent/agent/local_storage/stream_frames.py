@@ -53,6 +53,8 @@ STREAM_POLICIES = MappingProxyType({
     "memory_hooks": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),
     # 已结算的 compact 冷副本与轮转代段原字节；键为 compact 根下相对路径，修订含摘要、权限与 mtime。
     "compact": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),
+    # 已结算的新版调度轮次唤醒两份账（已处理信封与去重发布记录）原字节；键为 owner 根下相对路径，修订含摘要、权限与 mtime。
+    "wake_ledger": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),
     "gateway_terminal": StreamPolicy("day", STREAM_GATEWAY_MAX_BYTES, "sqlite3"),
     "gateway_response": StreamPolicy("day", STREAM_GATEWAY_MAX_BYTES),
     "gateway_stream": StreamPolicy("day", STREAM_GATEWAY_MAX_BYTES),

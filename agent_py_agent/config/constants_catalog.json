@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2145,
+  "count": 2150,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15834,6 +15834,46 @@
       "unit": "秒",
       "category": "重试",
       "description": "每轮文件打包一页失败（忙、身份变化等）后，本户等多久再试同一续点。"
+    },
+    {
+      "name": "WAKE_LEDGER_PACK_GRACE_SECONDS",
+      "file": "agent_py_agent/agent/user_space/wake_ledger_pack.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "唤醒已处理后，再等多久才由 owner 维护打包进本户月段并删除两份账及其锁（秒）。"
+    },
+    {
+      "name": "_WAKE_LEDGER_PAGE_ENTRIES",
+      "file": "agent_py_agent/agent/user_space/wake_ledger_pack.py",
+      "value": 1024,
+      "unit": "条",
+      "category": "其它",
+      "description": "单页最多检查的目录项数（含锁、旧存量和跳过项），到数即带续点交还。"
+    },
+    {
+      "name": "_WAKE_LEDGER_PAGE_MS",
+      "file": "agent_py_agent/agent/user_space/wake_ledger_pack.py",
+      "value": 40,
+      "unit": "毫秒",
+      "category": "其它",
+      "description": "单页发现阶段的墙钟预算（毫秒）；用尽即不再取新文件。"
+    },
+    {
+      "name": "_WAKE_LEDGER_PAGE_PAIRS",
+      "file": "agent_py_agent/agent/user_space/wake_ledger_pack.py",
+      "value": 6,
+      "unit": "",
+      "category": "其它",
+      "description": "单页最多打包的轮次数（每轮一对，每对两次追加与两次删除，各自落盘）；一次维护一户只走一页，页小以压住单拍耗时。"
+    },
+    {
+      "name": "_WAKE_LEDGER_RETRY_SECONDS",
+      "file": "agent_py_agent/agent/user_space/wake_ledger_pack.py",
+      "value": 300,
+      "unit": "秒",
+      "category": "重试",
+      "description": "一页失败（忙、身份变化、门未开等）后，本户等多久再试同一续点（秒）。"
     },
     {
       "name": "_MAX_FACT_FILE_BYTES",

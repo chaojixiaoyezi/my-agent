@@ -461,7 +461,7 @@ def root_wake_pending(storage, roots, ignore_id, limit):
                     raise WakeIndexRepairRequired('wake root locator page incomplete')
                 signal = _read_existing_identity(storage, wake_id)
                 if signal is None and key:
-                    record = _read_record(storage.wake_dedupe_path(thread_id, key))
+                    record = _read_ledger_record(storage.wake_dedupe_path(thread_id, key))
                     if record and _is_retired_wake_receipt(record):
                         continue
                     if record and record.get('phase') == 'prepared':
@@ -526,6 +526,29 @@ def _read_record(path: Path) -> dict[str, Any] | None:
     return payload
 
 
+# LLM: 只给已处理信封与调度轮次去重记录两类账用：原件在就只读原件；原件缺失才读本户月段里同一相对路径最新
+#   打包的版本（user_space/wake_ledger_pack，结算后的新版调度轮次才会打包）。打包件读不了与原件坏账同样报错，
+#   不当成空账。发布去重 publish_deduped 只读原件：打包的永远是 retain_handled=False 的已处理代，原件在时它
+#   同样另发新一代，结果不变。
+# 函数用途: 让身份与回执读口把打包的两份账看成原件，读不了时显式报错。
+def _read_ledger_record(path: Path) -> dict[str, Any] | None:
+    record = _read_record(path)
+    if record is not None:
+        return record
+    from ..user_space.wake_ledger_pack import read_packed_wake_record
+
+    try:
+        data = read_packed_wake_record(path)
+        payload = None if data is None else json.loads(data.decode("utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DataCorruptionError("wake publication record is unreadable") from exc
+    if payload is None:
+        return None
+    if not isinstance(payload, dict) or not payload:
+        raise DataCorruptionError("wake publication record is invalid")
+    return payload
+
+
 def _is_retired_wake_receipt(record: dict[str, Any]) -> bool:
     return record.get("schema_version") == "wake_dedupe.v1"
 
@@ -562,7 +585,7 @@ def _installed_signal(storage: ConversationStorage, frozen: WakeSignal) -> WakeS
              storage.wake_quarantine_path(frozen.wake_signal_id),
              storage.wake_quarantine_archive_path(frozen.wake_signal_id))
     for path in paths:
-        payload = _read_record(path)
+        payload = _read_ledger_record(path) if path.parent == storage.wake_handled_dir else _read_record(path)
         if payload is None:
             continue
         existing = _signal(payload)
@@ -729,7 +752,7 @@ def _read_existing_identity(storage: ConversationStorage, identity: str) -> Wake
     paths = [storage.wake_queue_dir / kind / f"{identity}.json" for kind in ("urgent", "normal", "handled")]
     paths.extend((storage.wake_quarantine_path(identity), storage.wake_quarantine_archive_path(identity)))
     for path in paths:
-        payload = _read_record(path)
+        payload = _read_ledger_record(path) if path.parent == storage.wake_handled_dir else _read_record(path)
         if payload is not None:
             signal = _signal(payload)
             if signal.wake_signal_id != identity:
@@ -838,7 +861,7 @@ def published_signal(storage: ConversationStorage, thread_id: str, key: str) -> 
     if not thread_id or not key:
         return None
     path = storage.wake_dedupe_path(thread_id, key)
-    record = _read_record(path)
+    record = _read_ledger_record(path)
     if record is None or _is_retired_wake_receipt(record):
         return None
     _, frozen = _frozen_pair(record, thread_id, key)
