@@ -2,8 +2,9 @@
 
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, nullcontext
 
 import pytest
 
@@ -118,6 +119,15 @@ def test_due_checkout_queries_while_unrelated_physical_close_waits(owner_pair, r
 
 
 def test_failed_unrelated_close_preserves_ticket_and_reports_through_maintenance(owner_pair, registry, caplog):
+    _assert_failed_close_recovery(owner_pair, registry, caplog, occupied_phase=None)
+
+
+@pytest.mark.parametrize("occupied_phase", ["first", "retry"])
+def test_failed_close_retries_after_an_occupied_slice(owner_pair, registry, caplog, occupied_phase):
+    _assert_failed_close_recovery(owner_pair, registry, caplog, occupied_phase=occupied_phase)
+
+
+def _assert_failed_close_recovery(owner_pair, registry, caplog, *, occupied_phase):
     target_owner, retiring_owner = owner_pair
     target = _pool(_database(target_owner, "request"))
     retiring = _database(retiring_owner, "writer")
@@ -130,13 +140,44 @@ def test_failed_unrelated_close_preserves_ticket_and_reports_through_maintenance
             raise failure
 
     entry = _cached_writer(registry, retiring, fail_once, expired=True)
-    registry.next_retirement = float("-inf")
-    assert _borrow(target) == (1024, 1024)
-    assert registry.retirement_future.exception(timeout=5) is failure
-    assert entry in registry.entries[retiring]
-    assert entry.generation == -1
-    assert not sqlite_pool.physical_sqlite_close_confirmed(entry.conn)
-    assert sqlite_pool.sqlite_health_snapshot()["by_db"][str(retiring)]["reserved"] == 1
+
+    def due_checkout(previous):
+        registry.next_retirement = float("-inf")
+        assert _borrow(target) == (1024, 1024)
+        current = registry.retirement_future
+        assert current is not None and current is not previous
+        return current
+
+    initial_generation = entry.generation
+
+    def assert_entry_retained(failed_once):
+        assert attempts == ([entry.conn] if failed_once else [])
+        assert entry in registry.entries[retiring]
+        assert entry.generation == (-1 if failed_once else initial_generation)
+        assert not sqlite_pool.physical_sqlite_close_confirmed(entry.conn)
+        assert sqlite_pool.sqlite_health_snapshot()["by_db"][str(retiring)]["reserved"] == 1
+
+    # 9e2fba8f4 把首个借用片当作必有结果；竞争或到期可让出空片，但票据必须保留，后续必须真正关闭。
+    def finish_due_slices(future, deadline, *, failed_once):
+        for visit in range(16):
+            closed = future.result(timeout=max(0, deadline - time.monotonic()))
+            if closed != 0:
+                return closed
+            assert_entry_retained(failed_once)
+            if visit == 15 or time.monotonic() >= deadline:
+                pytest.fail("SQLite close never progressed across due checkouts")
+            future = due_checkout(future)
+
+    with registry.retirement_slice_lock if occupied_phase == "first" else nullcontext():
+        first = due_checkout(None)
+        deadline = time.monotonic() + 5
+        if occupied_phase == "first":
+            assert first.result(timeout=5) == 0
+    with pytest.raises(OSError) as initial:
+        finish_due_slices(first, deadline, failed_once=False)
+    assert initial.value is failure
+    failed = registry.retirement_future
+    assert_entry_retained(True)
     assert any(
         record.threadName == "storage-idle-retirement"
         and str(retiring) in record.getMessage()
@@ -145,12 +186,16 @@ def test_failed_unrelated_close_preserves_ticket_and_reports_through_maintenance
         for record in caplog.records
     )
 
-    registry.next_retirement = float("-inf")
-    assert _borrow(target) == (1024, 1024)
-    with pytest.raises(OSError, match="controlled WAL review write failure") as reported:
-        sqlite_pool.schedule_idle_retirement(max_entries=16, max_ms=500)
-    assert reported.value is failure
-    assert registry.retirement_future.result(timeout=5) == 1
+    with registry.retirement_slice_lock if occupied_phase == "retry" else nullcontext():
+        retry = due_checkout(failed)
+        with pytest.raises(OSError, match="controlled WAL review write failure") as reported:
+            sqlite_pool.schedule_idle_retirement(max_entries=16, max_ms=500)
+        assert reported.value is failure and registry.retirement_future is retry
+        deadline = time.monotonic() + 5
+        if occupied_phase == "retry":
+            assert retry.result(timeout=5) == 0
+
+    assert finish_due_slices(retry, deadline, failed_once=True) == 1
     assert attempts == [entry.conn, entry.conn]
     assert sqlite_pool.physical_sqlite_close_confirmed(entry.conn)
     assert str(retiring) not in sqlite_pool.sqlite_health_snapshot()["by_db"]
