@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2144,
+  "count": 2145,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -9284,6 +9284,14 @@
       "description": "跨进程代次锁繁忙时的有界轮询间隔。"
     },
     {
+      "name": "_PUBLISH_ORDER_STEP_SECONDS",
+      "file": "agent_py_agent/agent/local_storage/segment_store.py",
+      "value": 0.001,
+      "unit": "秒",
+      "category": "其它",
+      "description": "同一键后发表的修订至少比前一次的 packed_at 大这么多秒：读者按 packed_at 取“最近发表”，时钟回拨也不倒序。"
+    },
+    {
       "name": "SHADOW_REBUILD_AUTOMATIC_STATE_MAX_BYTES",
       "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
       "value": 4096,
@@ -15788,12 +15796,12 @@
       "description": "每轮上下文包与运行事实结算后，再等多久才由 owner 维护打包进本户月段并删除原件及其锁。"
     },
     {
-      "name": "TURN_FILE_PACK_UNTRACKED_SECONDS",
+      "name": "_MANIFEST_REF_ROWS",
       "file": "agent_py_agent/agent/user_space/turn_file_pack.py",
-      "value": 86400,
-      "unit": "秒",
+      "value": 2048,
+      "unit": "行",
       "category": "其它",
-      "description": "上下文包找不到同请求的运行事实证明终态时，至少多久无写入才视为已结算。"
+      "description": "回收工具清单前最多读多少条已打包的上下文包 JSON 找引用；超过即算引用集不完整，本轮不回收清单。"
     },
     {
       "name": "_TURN_FILE_PACK_PAGE_ENTRIES",
