@@ -269,7 +269,9 @@ _OLD_SCRIPT = r"""
 import json, sys, time
 from pathlib import Path
 from agent_py_agent.agent.conversation.store import ConversationStore
-from agent_py_agent.agent.user_space import run_workspace as rw
+from agent_py_agent.agent.user_space import owner_maintenance, run_workspace as rw
+from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home, home_paths_with_owner
 owner, task, work = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
 assert rw.__file__.startswith(sys.argv[4]), rw.__file__
 store = ConversationStore(owner / "conversations")
@@ -279,8 +281,15 @@ done = rw.finish_run_workspace(rw.FinishRunWorkspaceRequest(root=work.parent, re
                                                             task_id=task, status="DONE"))
 with store.tasks.transition_guard(task):
     late = store.tasks.update_status({"task_id": task, "status": "cancelled", "now": time.time()})
+# The old owner maintenance pass over a marker that carries run_workspace_locks.
+base = ensure_my_agent_home(Path(sys.argv[7]))
+identity = (OwnerIdentity.local_main() if sys.argv[8] == "local"
+            else OwnerIdentity.provider_user("feishu", "ou_run_lock_fixture"))
+maintained = owner_maintenance.run_owner_retention_if_due(home_paths_with_owner(base, ensure_owner_home(base.root, identity)),
+                                                          now=time.time() + 3 * 86400)
 print(json.dumps({"link": link.status, "state": state["status"], "closeout": done is not None,
-                  "late": late.status, "state_lock": (work / "state.json.lock").is_file()}))
+                  "late": late.status, "state_lock": (work / "state.json.lock").is_file(),
+                  "maintenance": [maintained.ran, maintained.status]}))
 """
 
 
@@ -289,17 +298,19 @@ def test_old_releases_read_and_write_runs_whose_locks_were_retired(owner, releas
     if tree is None:
         pytest.skip(f"{release} source export not available")
     task, work = _run(owner, 11)
-    assert _page(owner.home)[0] == 8
+    # The public pass, so the marker the old release reads carries this release's run_workspace_locks receipt.
+    assert _maintain(owner.home)["retired"] == 8
     state = (work / "state.json").read_bytes()
     env = {"PATH": "/usr/bin:/bin", "HOME": str(Path(owner.home.root).parent),
            "MY_AGENT_HOME": str(owner.home.root), "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1"}
     done = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[5]); exec(sys.argv[6])",
-                           str(owner.home.owner_home_dir), task, str(work), str(tree), str(tree), _OLD_SCRIPT],
-                          env=env, capture_output=True, text=True, timeout=120)
+                           str(owner.home.owner_home_dir), task, str(work), str(tree), str(tree), _OLD_SCRIPT,
+                           str(owner.home.root), owner.channel],
+                          env=env, capture_output=True, text=True, timeout=600)
     assert done.returncode == 0, done.stderr[-2000:]
     result = json.loads(done.stdout.strip().splitlines()[-1])
     assert result == {"link": "completed", "state": "DONE", "closeout": True, "late": "cancelled",
-                      "state_lock": True}
+                      "state_lock": True, "maintenance": [True, "success"]}
     assert (work / "state.json").read_bytes() == state
     # Re-update: the new version retires what the old one recreated, once it is past the grace again.
     assert _page(owner.home)[0] >= 1
