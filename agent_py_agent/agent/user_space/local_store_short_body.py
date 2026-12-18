@@ -503,6 +503,12 @@ def _scan(store, ticket, conn, pins, plan, budget, idle):
     # Only the original positive pending/version evidence can enroll a restore entry,
     # including when an interrupted unlink has already removed the body.
     short_body_inventory.track_pending(conn, cursor)
+    if pending is not None and not due_page and conn.execute(
+            "SELECT 1 FROM records WHERE rowid=? AND id=?", (pending[0], pending[1])).fetchone() is None:
+        # 断点行在让出或停机之后被前台删除或到期清理：已无可退的正文，也无须登记导回；
+        # 放下断点，常规轮从 after 之后的现存行继续，而不是每次都以 invalid_short_body_cursor 挂起。
+        short_body_inventory.clear_pending(cursor)
+        pending = None
     page = _Page(store, conn, cursor, plan, proof, pins, budget, idle, Counter(),
                  conn.execute("PRAGMA data_version").fetchone()[0])
     limit = max(0, budget.max_entries - budget.entries)
