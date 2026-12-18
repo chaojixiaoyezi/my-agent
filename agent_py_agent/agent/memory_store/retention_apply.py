@@ -847,7 +847,7 @@ def _retire_snapshot_lock(home, lock, proof, now):
             return _cleanup_orphan_lock_at(descriptor, lock.name, current=now.timestamp(), confirm=confirm)
         finally:
             os.close(descriptor)
-    except (OSError, ValueError, RuntimeError):
+    except (OSError, ValueError, RuntimeError):  # keep: the snapshot-lock action is counted as status skipped; after a committed move the lock stays for the next scan
         return False
 
 

@@ -25,9 +25,18 @@ ROOT = ("system", "backups", "memory-migration")
 # 归档读写的一次数据块大小；仍受本轮实际剩余字节与墙钟预算限制。
 MIGRATION_BACKUP_CHUNK_BYTES = 128 * 1024
 FORMAT = "memory-migration-pack.v1"
+
+
 # Only the SHA states for an unfinished big member are volatile. Restart re-verifies
 # that member from byte zero; previously verified members are durable in the archive.
-_hash_local = threading.local()
+class _HashLocal(threading.local):
+    """Each thread starts with its own empty map of running page hashes."""
+
+    def __init__(self):
+        self.state = {}
+
+
+_hash_local = _HashLocal()
 
 
 def require(condition):
@@ -84,7 +93,7 @@ def renamed(fd, origin, dest):
     # POSIX rename can silently overwrite another entry. Refuse on platforms that
     # don't implement an exclusive directory rename, including offline recovery.
     api, flag = {"darwin": ("renameatx_np", 4), "linux": ("renameat2", 1)}.get(sys.platform, ("", 0))
-    move = getattr(ctypes.CDLL(None, use_errno=True), api, None) if api else None
+    move = getattr(ctypes.CDLL(None, use_errno=True), api, None) if api else None  # absent: a libc without renameatx_np/renameat2 has no exclusive rename; refused below
     if move is None:
         raise OSError(errno.ENOTSUP, "exclusive rename unavailable")
     move.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
@@ -120,7 +129,7 @@ def database(root, name, *, writable=False, create=False):
         for suffix in ("-journal", "-wal", "-shm"):
             try:
                 extra = os.stat(name + suffix, dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:
+            except FileNotFoundError:  # absent: no -journal/-wal/-shm beside this database
                 continue
             require(writable and suffix == "-journal")
             checked(extra, private=True)
@@ -192,8 +201,7 @@ def _file_page(db, root, run, state, row, budget, verify, token):
     length = sig[2]
     key = str(root), run, token, fid
     if verify:
-        _hash_page = getattr(_hash_local, "state", {})
-        _hash_local.state = _hash_page
+        _hash_page = _hash_local.state
         if key not in _hash_page or _hash_page[key][0] != off:
             off = 0
             _hash_page.clear()
@@ -269,7 +277,7 @@ def retire(db, root, aside, start, budget):
             with directory(root, rel[:-1]) as fd:
                 try:
                     info = checked(os.stat(rel[-1], dir_fd=fd, follow_symlinks=False))
-                except FileNotFoundError:
+                except FileNotFoundError:  # absent: a previous page unlinked this member before its cursor was saved
                     pass  # a previous page can have completed the unlink before its cursor was saved
                 else:
                     saved = json.loads(row["stamp"])
@@ -279,7 +287,7 @@ def retire(db, root, aside, start, budget):
                     else:
                         require(row["sha"] and stamp(info) == saved)
                         os.unlink(rel[-1], dir_fd=fd)
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: a previous page already retired this whole parent
             pass  # the preceding page may already have retired this whole parent
         position = row["id"]-1
         budget.charge(entries=1)

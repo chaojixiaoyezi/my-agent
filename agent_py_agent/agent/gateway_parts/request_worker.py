@@ -31,7 +31,7 @@ import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from concurrent.futures import Future
-from contextlib import ExitStack, nullcontext, suppress
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from itertools import chain, repeat
@@ -3119,7 +3119,7 @@ def _close_claimed_parent_capabilities(
         observed_parent = bound_root or str((runtime.get("task_id") if isinstance(runtime, dict) else "") or request_id)
         root_guard = getattr(manager, "root_creation_guard", None)
         if (callable(root_guard) and payload.get("capability_closeout") is None
-                and callable(getattr(type(manager), "parent_closeout_root_guard", None))):
+                and callable(getattr(type(manager), "parent_closeout_root_guard", None))):  # absent: only native subagent managers carry this guard; others keep root_creation_guard
             # Native managers can reuse their original workspace barrier when this first
             # observation has no root. All binding, turn, capability and publication checks stay below.
             root_guard = manager.parent_closeout_root_guard
@@ -3551,7 +3551,7 @@ def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, r
                                                min_age_seconds=0, on_skip=retained.add)
                 finally:
                     os.close(directory)
-            except FileNotFoundError:
+            except FileNotFoundError:  # absent: this folder does not exist, so it holds no transition lock to retire
                 continue
             except OSError:
                 retained.add("proof_missing")
@@ -3560,9 +3560,8 @@ def _try_retire_settled_turn_locks(paths, rid, attempt, store, agent, archive, r
         return
     finally:
         if skip is not None:
-            # 沿既有 /status health.closeout.counts；观测异常也不得改变已发表的答复。
-            with suppress(Exception):
-                health_metrics.TERMINAL_CLOSEOUT.add(skip)
+            # 沿既有 /status health.closeout.counts（只写本线程计数格，不做 IO）。
+            health_metrics.TERMINAL_CLOSEOUT.add(skip)
 
 
 def _publish_claimed_terminal_projections(paths, request_id, response):

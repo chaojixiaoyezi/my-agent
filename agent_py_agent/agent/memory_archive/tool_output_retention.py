@@ -387,18 +387,16 @@ def _retire_fact_dir(parent, name, cutoff, task_path: Path, pin_snapshot, pin_er
         return None
 
 
-# 函数用途: 读已打包事实的原字节；未打包、太新、过大或读不了都返回 None（不退目录）。
+# 函数用途: 读已打包事实的原字节；未打包、太新或过大返回 None（不退目录）；读不了或坏件上抛，
+#   由逐事实循环记 runtime_fact_unreadable（忙仍由 _retire_fact_dir 留到下一片）。
 def _packed_fact_payload(task_path: Path, cutoff: float):
     from ..user_space import read_packed_turn_file
 
-    try:
-        packed = read_packed_turn_file(task_path)
-        if (packed is None or packed.mtime_ns > cutoff * 1_000_000_000
-                or len(packed.data) > _TOOL_OUTPUT_WRAPPER_MAX_BYTES):
-            return None
-        return json.loads(packed.data)
-    except (OSError, ValueError):
+    packed = read_packed_turn_file(task_path)
+    if (packed is None or packed.mtime_ns > cutoff * 1_000_000_000
+            or len(packed.data) > _TOOL_OUTPUT_WRAPPER_MAX_BYTES):
         return None
+    return json.loads(packed.data)
 
 
 # LLM: 复用原有界locator保护近期事实；按名字锚点facts_after续扫（跳过段只比名字不计时），每片检查数与时间守
@@ -464,7 +462,7 @@ def _retire_runtime_facts(request, days, cursor=None):
                     examined.append(entry.name)
                     try:
                         info = os.stat(f'{entry.name}/task.json', dir_fd=parent, follow_symlinks=False)
-                    except FileNotFoundError:
+                    except FileNotFoundError:  # absent: the fact is already packed; the retire step judges it by the packed copy's mtime
                         info = None  # 已打包的事实由退休步骤按打包件的原 mtime 判定。
                     if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_mtime > cutoff):
                         continue

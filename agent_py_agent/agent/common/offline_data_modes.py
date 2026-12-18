@@ -47,7 +47,7 @@ def tighten_offline_data_modes(prefix: Path, *, pinned_root: int | None = None) 
                     return os.path.samestat(info, current)
                 finally:
                     os.close(parent)
-            except (FileNotFoundError, NotADirectoryError, NoFollowPathError):
+            except (FileNotFoundError, NotADirectoryError, NoFollowPathError):  # absent: the name no longer resolves (no-follow) to an entry, so this inode is not bound there
                 return False
 
         def open_entry(parent, name, listed, path):
@@ -72,7 +72,7 @@ def tighten_offline_data_modes(prefix: Path, *, pinned_root: int | None = None) 
                 if exc.errno not in (errno.ELOOP, errno.ENOENT, errno.ENOTDIR):
                     try:
                         latest = os.stat(name, dir_fd=parent, follow_symlinks=False)
-                    except FileNotFoundError:
+                    except FileNotFoundError:  # absent: the entry left after the failed open; it is counted as skipped below
                         pass
                     else:
                         if (os.path.samestat(listed, latest) and latest.st_uid == owner
@@ -134,7 +134,7 @@ def tighten_offline_data_modes(prefix: Path, *, pinned_root: int | None = None) 
                     continue
                 try:
                     listed = entry.stat(follow_symlinks=False)
-                except FileNotFoundError:
+                except FileNotFoundError:  # absent: the entry left between listing and stat; it is counted as skipped
                     skipped += 1
                     continue
                 if entry.inode() != listed.st_ino:

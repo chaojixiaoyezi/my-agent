@@ -67,7 +67,7 @@ def _manifest_row(row, seen, run, root, owner_id):
             if len(tail) == n and tail[0] == "owners":
                 try:
                     owner_id(root, root.joinpath(*tail))
-                except ValueError:
+                except ValueError:  # absent: not a canonical owner root, so this marker is no ownership evidence
                     continue
                 arc.require(seen.setdefault("marker", str(original)) == str(original))
     if not row["existed"]:
@@ -197,7 +197,7 @@ def _manifest_page(root, active, budget, owner_id):
 def _journal_ref(root, rel, limit, budget=None):
     try:
         journal, _ = _json(root, (*rel, *_JOURNAL), limit, budget)
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: this run folder has no migration journal
         return None
     value = journal.get("backup_dir")
     arc.require(isinstance(value, str) and _run(Path(value).name))
@@ -227,7 +227,7 @@ def _complete(root, authority, run, active, budget):
 def _is_owner(root, rel, owner_id):
     try:
         return owner_id(root, root.joinpath(*rel))
-    except ValueError:
+    except ValueError:  # absent: not a canonical owner root; None means no owner
         return None
 
 
@@ -259,7 +259,7 @@ def _census(root, state, budget, owner_id):
         try:
             with arc.directory(root, rel) as parent:
                 info = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: the entry left between listing and stat
             continue
         if not stat.S_ISDIR(info.st_mode):
             continue
@@ -283,14 +283,14 @@ def _census(root, state, budget, owner_id):
 def _stock_state(root):
     try:
         info = arc.leaf(root, arc.ROOT)
-    except (FileNotFoundError, NotADirectoryError):
+    except (FileNotFoundError, NotADirectoryError):  # absent: no legacy backup root, so there is no stock to pack
         return []
     arc.require(stat.S_ISDIR(info.st_mode))
     return arc.stamp(info)[:4]
 
 
 def due(home, cursor, now):
-    if not isinstance(getattr(home, "root", None), Path) or not hasattr(os, "geteuid"):
+    if not hasattr(os, "geteuid"):  # absent: a host without POSIX IDs has no private backup pack
         return False
     if not isinstance(cursor, dict):
         return False
@@ -320,7 +320,7 @@ def _names(active):
 def _stat(fd, name):
     try:
         return os.stat(name, dir_fd=fd, follow_symlinks=False)
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: _stat answers None for a missing name; every caller checks it
         return None
 
 
@@ -489,7 +489,7 @@ def _restore_member(db, root, dest, row):
         if row["kind"] == "d":
             try:
                 os.mkdir(rel[-1], 0o700, dir_fd=parent)
-            except FileExistsError:
+            except FileExistsError:  # absent: an interrupted restore made this folder; its type and mode are checked next
                 pass
             info = arc.checked(os.stat(rel[-1], dir_fd=parent, follow_symlinks=False))
             arc.require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700)
@@ -557,7 +557,7 @@ def restore_pending_pack(root, owner, journal, *, before_publish=lambda: None):
     archive = run+".mbak"
     try:
         os.lstat(root.joinpath(*arc.ROOT, archive))
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: no packed archive for this run, so there is nothing to restore
         return False
     arc.require(journal.get("owner_home") == str(owner)
                 and journal.get("backup_dir") == str(root.joinpath(*arc.ROOT, run)))
@@ -586,7 +586,7 @@ def restore_pending_pack(root, owner, journal, *, before_publish=lambda: None):
             dest = "."+run+"."+token+".unpack"
             try:
                 os.mkdir(dest, 0o700, dir_fd=parent)
-            except FileExistsError:
+            except FileExistsError:  # absent: an interrupted unpack left this folder; it is checked as private next
                 pass
             tmp = arc.checked(_stat(parent, dest))
             arc.require(stat.S_ISDIR(tmp.st_mode) and stat.S_IMODE(tmp.st_mode) == 0o700)
@@ -621,7 +621,7 @@ def restore_handoff_packs(roots, check, owners_for_root):
                 continue
             with arc.directory(root, arc.ROOT) as parent, os.scandir(parent) as entries:
                 packed = any(e.name.endswith(".mbak") and _run(e.name[:-5]) for e in entries)
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: this root has no backup folder, so it holds no pack
             continue
         if not packed:
             continue
@@ -629,6 +629,6 @@ def restore_handoff_packs(roots, check, owners_for_root):
             check()
             try:
                 journal, _ = _json(root, (*owner.relative_to(root).parts, *_JOURNAL), 256 << 20)
-            except FileNotFoundError:
+            except FileNotFoundError:  # absent: this owner has no migration journal, so it has no pending pack
                 continue
             restore_pending_pack(root, owner, journal, before_publish=check)

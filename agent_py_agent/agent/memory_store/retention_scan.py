@@ -3750,7 +3750,7 @@ def _snapshot_lock_resume(context):
         descriptor, current = _snapshot_lock_parent(context.home, lock)
         os.close(descriptor)
         return (key, after) if current == identities else None
-    except (OSError, ValueError):
+    except (OSError, ValueError):  # absent: a lock hint that no longer opens is no resume point; the scan rebuilds from the start
         return None
 
 

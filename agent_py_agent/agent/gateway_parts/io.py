@@ -1781,7 +1781,7 @@ def _cleanup_orphan_lock_at(directory_fd: int, name: str, *, current: float,
             os.unlink(name, dir_fd=directory_fd)
             skip = None
             return True
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: the lock is already gone; nothing to retire and no skip to report
         skip = None
         return False
     except OSError:

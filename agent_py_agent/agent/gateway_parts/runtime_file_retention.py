@@ -1543,7 +1543,7 @@ def _unique_native_stream(paths, db, request_id, loose, *, snapshot=None):
             if snapshot is None or row[3] != hashlib.sha256(snapshot.content).hexdigest():
                 return False
             stamped = _read_row(paths, row, relative, stamp_only=True, expected_raw=snapshot.content)
-        except (ManagedFileReadLimitExceeded, DataCorruptionError):
+        except (ManagedFileReadLimitExceeded, DataCorruptionError):  # keep: cohort_streams_ambiguous is counted by both callers; a row that cannot be read back keeps the loose stream
             return False
         if stamped["mtime_ns"] != snapshot.stat.st_mtime_ns:
             return False

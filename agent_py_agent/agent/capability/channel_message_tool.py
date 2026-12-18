@@ -368,7 +368,7 @@ class SendMessageTool(BaseTool):
         receipt = _deliver_with_scheduler_scope(self.agent, self._delivery, delivery_context, envelope)
         if isinstance(receipt, ToolHandlerOutcome):
             return receipt
-        if (receipt.delivery_status == 'rejected' and not getattr(receipt, 'component_receipts', ())
+        if (receipt.delivery_status == 'rejected' and not getattr(receipt, 'component_receipts', ())  # absent: a plain DeliveryReceipt (not ComponentDeliveryReceipt) carries no component receipts
                 and receipt.error_code in {'DELIVERY_TARGET_MISSING', 'CHANNEL_TARGET_MISSING', 'CHANNEL_TARGET_INVALID'}):
             return _missing_delivery_target()
         if receipt.delivery_status != "sent":

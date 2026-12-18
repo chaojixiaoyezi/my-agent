@@ -324,3 +324,38 @@ def test_store_without_private_maintenance_clock_can_complete_census(tmp_path):
         assert summary["state"] == "last_complete_sweep" and sum(summary["by_reason"].values()) == 0
     finally:
         store.close()
+
+
+def test_unreadable_host_record_name_is_named_evidence_not_a_bare_true(tmp_path):
+    store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
+    try:
+        assert store._has_host_delivery_evidence("host-delivery:fixture-none") is False
+        pending = store.root / "pending"
+        pending.chmod(0o000)
+        try:
+            assert store._has_host_delivery_evidence("host-delivery:fixture-locked") == "evidence_unreadable"
+        finally:
+            pending.chmod(0o700)
+    finally:
+        store.close()
+
+
+def test_explicit_retry_names_an_unverified_local_settle_and_keeps_the_row(tmp_path, monkeypatch):
+    from agent_py_agent.agent.adapter import delivery
+    from agent_py_agent.agent.adapter import host_delivery_settlement as settlement
+
+    store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
+    now = delivery.time.time()
+    row = _rejected_host_reply("refused", now)
+    try:
+        assert store.put_if_absent(row)[1]
+
+        def refused(path):
+            raise PermissionError("fixture pending folder refused")
+
+        monkeypatch.setattr(settlement, "open_verified_nofollow_directory", refused)
+        assert settlement.settle_before_explicit_retry(
+            delivery._HostSettlementIO, store, row, now) == "settle_unverified"
+        assert not store.was_sent(row.stable_id) and store._pending_path(row.stable_id).exists()
+    finally:
+        store.close()

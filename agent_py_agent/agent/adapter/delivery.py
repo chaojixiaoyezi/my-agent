@@ -897,8 +897,11 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             return False
         return self._sent_path(stable_id).exists()
 
-    def _has_host_delivery_evidence(self, stable_id: str) -> bool:
-        """存量记录可能已开始外发；拒绝本次地址不等于证明原操作未开始。只查当前物理域，不建锁。"""
+    def _has_host_delivery_evidence(self, stable_id: str) -> bool | str:
+        """存量记录可能已开始外发；拒绝本次地址不等于证明原操作未开始。只查当前物理域，不建锁。
+
+        读不了的记录名答 'evidence_unreadable'（真值）：未知照旧当证据，既不覆盖也不报未发送。
+        """
         with self._lock:
             if stable_id in self._volatile_sent or stable_id in self._volatile_pending:
                 return True
@@ -907,10 +910,10 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             for path in (self._pending_path(stable_id), self._sent_path(stable_id)):
                 try:
                     path.lstat()
-                except FileNotFoundError:
+                except FileNotFoundError:  # absent: no record under this name; with neither name present there is no evidence
                     continue
                 except OSError:
-                    return True
+                    return 'evidence_unreadable'
                 return True
         return False
 

@@ -37,7 +37,7 @@ def resolve_message_target(agent: object, channel: str = "") -> tuple[str, str, 
             return '', '', owner_root, 'CHANNEL_TARGET_OUT_OF_SCOPE'
         try:
             target = binding_delivery_target(actor.channel, actor.actor_id, actor.conversation_id,
-                group=getattr(home, 'owner_kind', '') == 'group')
+                group=getattr(home, 'owner_kind', '') == 'group')  # absent: a home without an owner kind is not a group owner; group homes always set it
         except ValueError:  # 已匹配宿主/owner，冻结群会话不是该渠道的可用地址；不回落私聊。
             return actor.channel, '', owner_root, 'DELIVERY_TARGET_MISSING'
         return actor.channel, target, owner_root, '' if target else 'DELIVERY_TARGET_MISSING'

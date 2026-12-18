@@ -403,7 +403,7 @@ def _turn_pack_origin(path: Path, previous: dict[str, Any] | None) -> bool:
     if not previous:
         try:
             previous = json.loads(TurnFileSource(path).read_bytes().decode("utf-8"))
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: neither the turn file nor its packed copy exists, so this is the first write
             return True
         except (OSError, UnicodeError, json.JSONDecodeError):
             return False

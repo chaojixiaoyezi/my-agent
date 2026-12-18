@@ -879,7 +879,7 @@ def _open_lock_leaf(parent_fd: int, name: str, *, exclusive: bool) -> int:
 def _open_or_create_lock_leaf(parent_fd: int, name: str) -> int:
     try:
         return _openat_file(parent_fd, name, os.O_RDWR, 0o600)
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: no lock leaf yet, so it is created exclusively below
         pass
     try:
         return _openat_file(parent_fd, name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
@@ -895,10 +895,10 @@ def _lock_leaf_vanished(error: OSError, parent_fd: int, name: str) -> bool:
         return True
     try:
         current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: the lock name is gone, so the leaf vanished in the open window
         return True
     except OSError:
-        return False
+        raise error from None  # 当前锁名核不了：原拒绝照旧上抛（与改前同一异常），不当作“未换代”的答案
     return stat.S_ISREG(current.st_mode) and int(current.st_nlink) == 1
 
 

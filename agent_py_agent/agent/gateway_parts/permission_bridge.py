@@ -319,7 +319,7 @@ def progress_tail_has_dependent_receipt(paths, request_id, loose):
         bucket = _approval_bucket(parent, request_id).relative_to(paths.root).parts
         try:
             fd = open_directory_beneath(paths.root, bucket, require_dir_fd=True)
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: no approval bucket for this request here, so no receipt in it depends on the tail
             continue
         try:
             with os.scandir(fd) as contents:
@@ -333,7 +333,7 @@ def progress_tail_has_dependent_receipt(paths, request_id, loose):
                         # 旧写者留下的单独锁不是消除依赖的证据；正常清扫仍负责原锁。
                         try:
                             os.stat(item.name[:-5], dir_fd=fd, follow_symlinks=False)
-                        except FileNotFoundError:
+                        except FileNotFoundError:  # absent: this lock has no receipt beside it; a lone old lock is not proof the tail is free
                             return True
                         continue
                     try:
@@ -345,7 +345,7 @@ def progress_tail_has_dependent_receipt(paths, request_id, loose):
                         row = decode_json_document(raw)
                     except FileNotFoundError as exc:
                         raise BlockingIOError("approval_receipt_changed_during_progress_check") from exc
-                    except (NoFollowPathError, ValueError, RecursionError):
+                    except (NoFollowPathError, ValueError, RecursionError):  # keep: cohort_streams_retained_for_receipt is counted by both callers; an unreadable receipt keeps the loose stream
                         return True
                     if not isinstance(row, dict) or row.get("request_id") != request_id:
                         return True

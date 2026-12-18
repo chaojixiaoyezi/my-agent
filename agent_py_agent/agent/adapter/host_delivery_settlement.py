@@ -171,7 +171,7 @@ def _commit_one(io, root, directory, name, raw, version, row, reason, now, deadl
         cleanup()  # terminal_json_path only unlinks the held sidecar when the pending name is absent.
         try:
             fresh, check = _read_at(directory, name, meter)
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: another settler removed this pending record after the lock; nothing is left to settle
             return False
         if fresh != raw or check != version or not os.path.samestat(os.fstat(directory), path.parent.lstat()):
             return False
@@ -242,7 +242,8 @@ def settle_before_explicit_retry(io, store, expected, now):
         except InterruptedError:
             raise
         except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
-            pass  # An observation of uncertain delivery is not permission to send on local IO failure.
+            # Uncertain delivery is still no permission to send: the row stays, and the answer says why.
+            return 'settle_unverified'
     return True
 
 
@@ -283,7 +284,7 @@ def _result(cursor, complete, items=0, size=0, removed=0):
 
 
 def _verified_directory_available():
-    return hasattr(os, 'O_NOFOLLOW') and _OPEN_UNLINK_BY_DIR_FD
+    return hasattr(os, 'O_NOFOLLOW') and _OPEN_UNLINK_BY_DIR_FD  # absent: hosts without O_NOFOLLOW (Windows) have no verified directory opens
 
 
 def advance_page(io, root, cursor, now, *, items=_PAGE_NAME_COUNT, size=8 * 1024 * 1024, deadline=None):
@@ -313,11 +314,11 @@ def advance_page(io, root, cursor, now, *, items=_PAGE_NAME_COUNT, size=8 * 1024
                        else _reclaim_or_count(io, root, fd, name, now, counts, meter))
         except InterruptedError:
             raise
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: the record left between listing and settling; nothing to settle or count
             return False
         except (OSError, sqlite3.Error) as exc:
             retry_soon |= (isinstance(exc, (BlockingIOError, TimeoutError)) or
-                           (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))
+                           (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))  # absent: sqlite3 errors the module raises itself (closed connection, misuse) carry no SQLite code
             unreadable |= phase == 'sent'
             return False
         except (ValueError, TypeError, OverflowError, RecursionError):
@@ -385,7 +386,7 @@ def advance_shared(io, store, now):
     """The adapter owns this store. Only use the already-completed legacy migration's idle cookie, via CAS."""
     if store.root is None or not _verified_directory_available():
         return
-    due = getattr(store, '_host_settle_due', 0)
+    due = getattr(store, '_host_settle_due', 0)  # absent: no settle pass has run on this store yet (or it keeps no clock), so it is due now
     if _stamp(due) and due - _GRACE_SECONDS <= now < due:
         return
     path = store.root / 'pending.sqlite3'
@@ -396,7 +397,7 @@ def advance_shared(io, store, now):
         old, cursor = _shared_cursor(db)
         # 普通回复不为尚未开始的宿主盘点写游标。有宿主索引线索立即开始；只有历史回执也由原维护拍兜底。
         # 固定前缀命中现有 pending_request 索引；线索只唤醒原扫描，不作结算、发送或权限证据。
-        if old is not None and not cursor and not getattr(store, '_pending_storage_tick_seen', True) and not db.execute(
+        if old is not None and not cursor and not getattr(store, '_pending_storage_tick_seen', True) and not db.execute(  # absent: a store without a private maintenance clock counts as ticked (test_store_without_private_maintenance_clock_can_complete_census)
             "SELECT 1 FROM pending WHERE request_id GLOB 'host-delivery:*' LIMIT 1"
         ).fetchone():
             return

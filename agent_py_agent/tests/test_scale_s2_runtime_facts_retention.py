@@ -631,3 +631,27 @@ def test_approved_writer_and_retirement_share_cross_process_exclusion(owner, mon
             primary_error.add_note(f'跨进程资源收尾同时发现 FD 净增 {fd_delta}；原始失败保留。')
         else:
             assert fd_delta == 0
+
+
+@pytest.mark.parametrize('damage', ['unreadable', 'malformed'])
+def test_packed_fact_that_cannot_be_read_is_a_counted_error(owner, monkeypatch, damage):
+    from agent_py_agent.agent import user_space
+
+    directory = fact(owner, 'packed-unreadable')
+    fresh_locator(owner)
+    (directory / 'task.json').unlink()  # 只剩打包件：读打包件出错必须记错，不能静默当“不到期”。
+    original = user_space.read_packed_turn_file
+
+    def packed(path):
+        if Path(path).parent.name != directory.name:
+            return original(path)
+        if damage == 'unreadable':
+            raise PermissionError('private packed segment detail')
+        return SimpleNamespace(mtime_ns=0, data=b'{')
+
+    monkeypatch.setattr(user_space, 'read_packed_turn_file', packed)
+    receipts = lane_pass(owner, cursor={})
+    errors = [error for row in receipts for error in row.get('errors', [])]
+    assert directory.exists()
+    assert any(error['code'] == 'runtime_fact_unreadable' for error in errors)
+    assert 'private packed segment detail' not in json.dumps(receipts)
