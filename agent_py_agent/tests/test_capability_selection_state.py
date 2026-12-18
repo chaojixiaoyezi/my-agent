@@ -4,7 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
+from dataclasses import replace
+from pathlib import Path
 from threading import Barrier
 
 import pytest
@@ -57,29 +58,13 @@ def _finish(store, link, claim, **overrides):
     return store.tasks.finish_capability_selection(**values)
 
 
-# LLM: 从新版数据类投影旧格式时排除全部后来新增的可选字段，仍逐字节冻结旧序列化合同。
-# 函数用途: 证明缺少能力包选择标记的老任务读回重写不会被补上新状态。
+# 3f8f71131 新增 pack_origin；旧样本冻结自 f88e709fe，不能再从新版字段反推旧字节。
 def test_absent_marker_preserves_original_task_json_bytes():
     link = ThreadTaskLink("thread", "task", "goal", skill_snapshot_refs=_refs())
-    old_payload = asdict(link)
-    old_payload.pop("capability_selection")
-    old_payload.pop("capability_selection_corruption")
-    # 续跑字段与选择键同一序列化口径：空集合完全省略，旧档案重写后字节不变（contref 2026-10-05）。
-    old_payload.pop("continuation_refs")
-    old_payload.pop("continuation_diagnostics")
-    # 新专有身份为 None 时同样不序列化；这里模拟新增字段之前的原档案，字节相等断言保持。
-    old_payload.pop("host_channel_actor")
-    old_payload.pop("host_message_context")
-    old_payload.pop("input_dependency_refs")
-    # 继任指针同样是后来新增的字段；模拟旧档案不能把新版asdict的默认值当作旧JSON。
-    old_payload.pop("superseded_by_task_id")
-    # 截止续跑与可信用户来源同为后来新增的可选字段；旧档案没有这两个默认None键。
-    old_payload.pop("cutoff_continuation")
-    old_payload.pop("host_user_origin")
+    expected = (Path(__file__).parent / "fixtures/thread_task_link_before_selection.json").read_bytes()
     assert CAPABILITY_SELECTION_KEY not in link.to_dict()
-    assert (json.dumps(link.to_dict(), ensure_ascii=False, sort_keys=True, indent=2).encode()
-            == json.dumps(old_payload, ensure_ascii=False, sort_keys=True, indent=2).encode())
-    assert ThreadTaskLink.from_dict(old_payload).to_dict() == old_payload
+    assert json.dumps(link.to_dict(), ensure_ascii=False, sort_keys=True, indent=2).encode() == expected
+    assert ThreadTaskLink.from_dict(json.loads(expected)).to_dict() == link.to_dict()
 
 
 def test_pending_only_initializes_new_link_through_typed_keyword(tmp_path):

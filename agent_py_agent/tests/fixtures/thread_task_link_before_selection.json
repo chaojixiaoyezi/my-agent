@@ -1,0 +1,36 @@
+{
+  "cancellation_scope": "foreground",
+  "context_anchor_message_id": "",
+  "created_at": 0.0,
+  "duration_seconds": null,
+  "effective_evidence_refs": [],
+  "effective_prepare_request_id": "",
+  "effective_revision": 0,
+  "effective_source_bindings": [],
+  "effective_updated_at": 0.0,
+  "effective_user_prompt": "",
+  "expires_at": null,
+  "goal": "goal",
+  "pending_prepare_request_id": "",
+  "pending_prompt": "",
+  "pending_updated_at": 0.0,
+  "run_epoch": 0,
+  "run_prompt": "",
+  "skill_snapshot_refs": [
+    {
+      "activation_id": "b82ee2597723621f9c81f57ae652480eba1ef33502c64a7f1f1ded35cff41c12",
+      "content_sha256": "913bea5c2f5b94d7eede7a4ddec9110d312682917cbc114eb4f729a26428d02c",
+      "kind": "capability_package",
+      "name": "package-0",
+      "package_id": "package-0",
+      "source": "capability_package",
+      "stable_id": "capability:package-0"
+    }
+  ],
+  "status": "active",
+  "task_id": "task",
+  "task_path": "",
+  "thread_id": "thread",
+  "work_kind": "",
+  "work_name": ""
+}
