@@ -989,26 +989,45 @@ def record_retention_removals(home, action, result, *, member=None):
             return
         paths = action.related_paths if action.category == "conversation" else (action.path,)
         for path in paths:
-            old = snapshot.sources.get(path)
-            if old is None and member is not None and path == action.path:
-                parent = snapshot.sources.get(path.parent)
-                # 混合inventory目录只计相关成员、线程目录只计.json成员：不计入摘要的成员不登记，保持原代次门。
-                if (parent is None or parent[0] is None or not stat.S_ISDIR(parent[0][2])
-                        or path.parent in snapshot.inventory
-                        or path.parent in snapshot.thread_directories and not path.name.endswith(".json")
-                        or snapshot._stamp(path) is not None):
-                    continue
-                snapshot.removed_roots.add(path)
-                snapshot.directory_removals.setdefault(path.parent, set()).add(member)
-                continue
-            if old is None or old[0] is None or snapshot._stamp(path) is not None:
-                continue
-            snapshot.removed_roots.add(path)
-            parent = path.parent
-            if parent in snapshot.sources:
-                snapshot.directory_removals.setdefault(parent, set()).add((path.name, old[0][1]))
+            _register_removed(snapshot, path, member if path == action.path else None)
         if action.category == "conversation" and result.status == "trashed":
             snapshot._record_trash_container(action)
+    finally:
+        snapshot.lock.release()
+
+
+def _register_removed(snapshot, path, member):
+    old = snapshot.sources.get(path)
+    if old is None and member is not None:
+        parent = snapshot.sources.get(path.parent)
+        # 混合inventory目录只计相关成员、线程目录只计.json成员：不计入摘要的成员不登记，保持原代次门。
+        if (parent is None or parent[0] is None or not stat.S_ISDIR(parent[0][2])
+                or path.parent in snapshot.inventory
+                or path.parent in snapshot.thread_directories and not path.name.endswith(".json")
+                or snapshot._stamp(path) is not None):
+            return
+        snapshot.removed_roots.add(path)
+        snapshot.directory_removals.setdefault(path.parent, set()).add(member)
+        return
+    if old is None or old[0] is None or snapshot._stamp(path) is not None:
+        return
+    snapshot.removed_roots.add(path)
+    parent = path.parent
+    if parent in snapshot.sources:
+        snapshot.directory_removals.setdefault(parent, set()).add((path.name, old[0][1]))
+
+
+# 12-18 忙户打包：运行页把已结算运行整目录移出 runs/<日>，与留存自己的删除同样登记给本户当前引用视图。视图复核
+#   runs/<日> 时只接受“原集合减已登记的移走”，所以这一步不再让该单元失效转热（原停摆），也不必等扫描完（忙户上
+#   扫描可能一直完不成）。member 是移走前的 (名字, inode)。视图不在建或正被另一线程持有时不登记，按原样复核。
+def record_moved_run_directory(owner_home, path, member):
+    with _PIN_BUILDS_LOCK:
+        snapshot = _CURRENT_PIN_BUILDS.get(Path(owner_home))
+    if snapshot is None or not snapshot.lock.acquire(blocking=False):
+        return
+    try:
+        if not snapshot.closed:
+            _register_removed(snapshot, Path(path), member)
     finally:
         snapshot.lock.release()
 

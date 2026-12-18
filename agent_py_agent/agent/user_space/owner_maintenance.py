@@ -726,8 +726,7 @@ def _independent_maintenance_pending(marker: dict) -> bool:
     return (storage.get('continuation_pending', storage.get('partial')) is True
             or marker.get('local_store_events_maintenance', {}).get('partial') is True
             or _partial_store_cursor(marker, 'daily_archive_locks') is not None
-            or (_partial_store_cursor(marker, 'run_workspace_locks') is not None
-                and marker.get('retention_scan_partial') is not True)
+            or _partial_store_cursor(marker, 'run_workspace_locks') is not None
             or marker.get('retention_pin_pacing', {}).get('candidate_pending') is True)
 
 
@@ -971,9 +970,7 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
         if daily_due or archive_cursor is not None:
             effects['daily_archive_locks'] = _daily_archive_lock_page(home, retention, current, archive_cursor)
         if daily_due or runs_cursor is not None:
-            effects['run_workspace_locks'] = (
-                _run_page_waits_for_scan(previous, runs_cursor) if retention.scan_partial
-                else _run_workspace_lock_page(home, retention, current, runs_cursor, previous))
+            effects['run_workspace_locks'] = _run_workspace_lock_page(home, retention, current, runs_cursor, previous)
         # 共享索引的物理压缩由宿主级唯一通道（home_index_compact.run_global_index_compaction_slice）在任何 owner 的
         #   维护锁之外分页推进，这里不再压缩；两个键保留旧口径（恒为空）。
         effects.update(derived_records_pruned=derived_prune, indexes_compacted=[], indexes_compact_failed=[])
@@ -1089,18 +1086,6 @@ def _run_link_store(owner, record):
     if not parts or PurePosixPath(record).is_absolute() or '..' in parts:
         return None, 'task_link_store_invalid'
     return owner.joinpath(*parts), ''
-
-
-# 12-18 local/main 整户留存停摆：每拍先推进本轮留存扫描（引用视图把 runs/<日> 列为目录单元，跨拍才建完），随后运行页
-#   把已结算运行整目录移出 runs/<日>；视图每拍都核到成员变化，同一轮 3 次即转热，要墙钟静默 300 秒才重读，视图发布
-#   不了，留存一直延期（retention_scan._fail_unit、_probe_hot）。本轮扫描未完时运行页不动，续点原样、回执写明在等扫描（waits），
-#   扫完的那一拍接着做；它等的是扫描，不算独立待续（_independent_maintenance_pending）。
-# 函数用途: 运行页等本轮留存扫描时的回执。
-def _run_page_waits_for_scan(previous, cursor):
-    before = previous.get('run_workspace_locks')
-    since = before.get('since') if isinstance(before, dict) else None
-    return {"partial": True, "cursor": cursor or {}, "retired": 0, "scanned": 0,
-            "waits": "retention_scan", **({"since": since} if isinstance(since, str) else {})}
 
 
 # 函数用途: 退役已结算后台运行工作区的8把空写锁；结算依据取本户任务链接、调度库与执行状态，任何不明即保留。
@@ -2326,8 +2311,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
     # borrowing any file; no old cursor or carried 'applied' bit confers deletion authority.
     if archive_cursor is not None:
         auxiliary['daily_archive_locks'] = _daily_archive_lock_page(home, own_store, current, archive_cursor)
-    # 本轮留存扫描未完（引用视图停放期间的续片）时运行页不动、回执原样，理由见 _run_page_waits_for_scan。
-    if runs_cursor is not None and not pin_pending:
+    if runs_cursor is not None:
         auxiliary['run_workspace_locks'] = _run_workspace_lock_page(home, own_store, current, runs_cursor, previous)
     local_cursor = _partial_store_cursor(previous, 'local_store_events_maintenance')
     if local_cursor is not None and (applied or _own_store_deletion_safe(own_store, home)):

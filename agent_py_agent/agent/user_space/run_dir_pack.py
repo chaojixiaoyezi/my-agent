@@ -576,6 +576,9 @@ def pack_run_directory(root: Path, parts: tuple[str, ...], base: int, chain: lis
         os.rename(name, staged, src_dir_fd=day_fd, dst_dir_fd=staging)
         for fd in (day_fd, staging):
             os.fsync(fd)
+        from ..memory_store.retention_scan import record_moved_run_directory
+
+        record_moved_run_directory(owner, owner / "runs" / day / name, (name, dirs[""][1].st_ino))
         return _remove_tree(staging, staged, dirs, {**files, **locks})
 
 
