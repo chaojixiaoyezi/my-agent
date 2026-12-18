@@ -302,8 +302,9 @@ def _next_batch(page, at):
                                              require_dir_fd=False)
     # 读一次目录记 1，读到但不可用的目录项也记；可用的名字在逐个查看时各记 1。
     scanned = at.get("last_scanned") if isinstance(at, dict) else None
-    page.entries += 1 + max(0, (scanned if type(scanned) is int else 0) - len(names))
-    return list(names), at, complete
+    scanned = scanned if type(scanned) is int and scanned >= len(names) else len(names)
+    page.entries += 1 + scanned - len(names)
+    return list(names), at, complete, scanned
 
 
 def _discover(page, walk):
@@ -322,7 +323,10 @@ def _discover(page, walk):
                 return {}, True
             if seen >= _WAKE_LEDGER_DISCOVERY_BATCH_COUNT and page.full():
                 return {"at": at}, False
-            names, at, complete = _next_batch(page, at)
+            names, at, complete, scanned = _next_batch(page, at)
+            if not (scanned or complete):
+                return {"at": at}, False  # 这次一项也没读到（如可移植枚举让路）：带续点交还，不原地空转
+            seen += scanned - len(names)
             continue
         if page.capped() or (seen >= _WAKE_LEDGER_DISCOVERY_BATCH_COUNT and page.full()):
             return {"at": at, "left": names}, False
