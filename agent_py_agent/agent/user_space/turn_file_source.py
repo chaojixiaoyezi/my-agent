@@ -23,13 +23,8 @@ class LooseFirstTurnFile:
             return found.data
 
     def exists(self) -> bool:
-        if self.path.exists():
-            return True
-        try:
-            return self._packed(self.path) is not None
-        except OSError:
-            # 打包件在但读不了：交给读取方报告结构化错误，不当成缺失。
-            return True
+        # 打包件读不了就直接报错：不当成缺失，也不猜成存在。
+        return self.path.exists() or self._packed(self.path) is not None
 
     def __str__(self) -> str:
         return str(self.path)

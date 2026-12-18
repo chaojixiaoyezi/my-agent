@@ -106,7 +106,9 @@ def test_non_missing_io_failures_are_not_changed_into_absence(tmp_path, monkeypa
     assert forwarded.value.errno == native.value.errno and not paths
     path = tmp_path / "missing.json"
     source = TurnFileSource(path)
-    assert source.exists()  # unchanged: existence unknown, so let the genuine read report its error
+    with pytest.raises(OSError) as unknown:
+        source.exists()  # 打包件读不了：直接报错，不当成缺失也不猜成存在。
+    assert unknown.value is failure
     for read in (source.read_bytes, lambda: turn_file_mtime_ns(path)):
         with pytest.raises(OSError) as error:
             read()
