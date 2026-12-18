@@ -251,6 +251,50 @@ def test_settled_new_runs_leave_no_loose_wake_ledgers(tmp_path, monkeypatch, cha
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
+def test_publication_and_dispatch_never_open_the_packed_ledgers(tmp_path, monkeypatch, channel):
+    """热路径不开 owner_state：本户已有打包件后，新一轮的派发、发布安装、领取、结账和确认，以及普通键的回执，
+    一次也不去读打包账；只有已结算轮次的回执读口和残留的根定位才读，读回与原件一样。"""
+    import importlib
+
+    from agent_py_agent.agent import user_space
+    from agent_py_agent.agent.conversation.store_wake_publication import (
+        register_task_locator,
+        root_wake_pending,
+    )
+
+    env = _home(tmp_path, channel)
+    sched = _Sched(env, monkeypatch)
+    _activate(env)
+    packed = [sched.round() for _ in range(2)]
+    before = sched.receipts(packed)
+    _maintain(env, sched.clock[0] + GRACE + 60)
+    assert [p for p in sched.ledgers(packed) if p.exists()] == []
+    pack, real, opens = importlib.import_module(PACK), user_space.read_packed_wake_record, []
+
+    def counting(path):
+        located = pack._locate(path)
+        if located is not None and (located[0] / "archive/segments/wake_ledger").is_dir():
+            opens.append(Path(path).name)  # 这一次会开 owner_state
+        return real(path)
+
+    monkeypatch.setattr(user_space, "read_packed_wake_record", counting)
+    fresh = sched.round()
+    assert sched.store.wakes.delivery_receipt(sched.thread, "task-input:absent") == ""
+    assert opens == []
+    receipt, current = sched.receipts([fresh])[fresh[0]]
+    assert receipt == "handled" and current["status"] == "handled" and opens == []
+    # 已结算轮次的回执读口读打包件，结果与打包前逐字段相同。
+    assert sched.receipts(packed) == before
+    assert opens and set(opens) <= {p.name for p in sched.ledgers(packed)[::2]}
+    # 残留的根定位（结案时没删掉）指向已打包的轮次：仍读成已处理，不要求修索引。
+    storage = ConversationStore(env.root / "conversations").storage
+    run, wake = packed[0]
+    signal = published_signal(storage, sched.thread, f"scheduler-run:{run}")
+    register_task_locator(storage, signal)
+    assert root_wake_pending(storage, (run,), "", 64) is False
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
 def test_young_unsettled_held_and_rollback_era_runs_stay_loose(tmp_path, monkeypatch, channel):
     env = _home(tmp_path, channel)
     _activate(env)

@@ -460,8 +460,11 @@ def root_wake_pending(storage, roots, ignore_id, limit):
                 if index == limit:
                     raise WakeIndexRepairRequired('wake root locator page incomplete')
                 signal = _read_existing_identity(storage, wake_id)
+                if signal is None and str(key or "").startswith("scheduler-run:"):
+                    # 残留的根定位可能指向已结算、已打包的调度轮次：读打包件，仍按原件核身份。
+                    signal = _packed_handled(storage, wake_id)
                 if signal is None and key:
-                    record = _read_ledger_record(storage.wake_dedupe_path(thread_id, key))
+                    record = _read_record(storage.wake_dedupe_path(thread_id, key))
                     if record and _is_retired_wake_receipt(record):
                         continue
                     if record and record.get('phase') == 'prepared':
@@ -526,15 +529,12 @@ def _read_record(path: Path) -> dict[str, Any] | None:
     return payload
 
 
-# LLM: 只给已处理信封与调度轮次去重记录两类账用：原件在就只读原件；原件缺失才读本户月段里同一相对路径最新
-#   打包的版本（user_space/wake_ledger_pack，结算后的新版调度轮次才会打包）。打包件读不了与原件坏账同样报错，
-#   不当成空账。发布去重 publish_deduped 只读原件：打包的永远是 retain_handled=False 的已处理代，原件在时它
-#   同样另发新一代，结果不变。
-# 函数用途: 让身份与回执读口把打包的两份账看成原件，读不了时显式报错。
-def _read_ledger_record(path: Path) -> dict[str, Any] | None:
-    record = _read_record(path)
-    if record is not None:
-        return record
+# LLM: 只有结算后的新版调度轮次（scheduled_job_due）的已处理信封与去重记录会打包（user_space/wake_ledger_pack）。
+#   调用方先查完全部原位置，都没有才读本户月段里同一相对路径最新打包的版本；读不了与原件坏账同样报错，不当成空账。
+#   热路径不进来：发布安装 _install、调度派发 dispatch_wake（排队中的轮次从不打包）和 publish_deduped 只读原件。
+#   打包的永远是 retain_handled=False 的已处理代，原件在时 publish_deduped 同样另发新一代，结果不变。
+# 函数用途: 原件缺失时读回一份打包账，读不了时显式报错。
+def _read_packed_record(path: Path) -> dict[str, Any] | None:
     from ..user_space import read_packed_wake_record
 
     try:
@@ -585,7 +585,7 @@ def _installed_signal(storage: ConversationStorage, frozen: WakeSignal) -> WakeS
              storage.wake_quarantine_path(frozen.wake_signal_id),
              storage.wake_quarantine_archive_path(frozen.wake_signal_id))
     for path in paths:
-        payload = _read_ledger_record(path) if path.parent == storage.wake_handled_dir else _read_record(path)
+        payload = _read_record(path)
         if payload is None:
             continue
         existing = _signal(payload)
@@ -593,6 +593,12 @@ def _installed_signal(storage: ConversationStorage, frozen: WakeSignal) -> WakeS
             raise DataCorruptionError("wake publication signal conflicts with frozen content")
         return existing
     return None
+
+
+# 原位置都没有时才用，只给回执读口：调度轮次已处理代的打包件（见 _read_packed_record）；没有返回 None。
+def _packed_handled(storage: ConversationStorage, wake_id: str) -> WakeSignal | None:
+    payload = _read_packed_record(storage.wake_handled_dir / f"{wake_id}.json")
+    return None if payload is None else _signal(payload)
 
 
 # LLM: 调用方必须已持该观察账原写锁（locked_json_path）；锁内不会有在途追加。发布安装先按写者同一协议封住崩溃残尾，
@@ -752,7 +758,7 @@ def _read_existing_identity(storage: ConversationStorage, identity: str) -> Wake
     paths = [storage.wake_queue_dir / kind / f"{identity}.json" for kind in ("urgent", "normal", "handled")]
     paths.extend((storage.wake_quarantine_path(identity), storage.wake_quarantine_archive_path(identity)))
     for path in paths:
-        payload = _read_ledger_record(path) if path.parent == storage.wake_handled_dir else _read_record(path)
+        payload = _read_record(path)
         if payload is not None:
             signal = _signal(payload)
             if signal.wake_signal_id != identity:
@@ -856,18 +862,24 @@ def publication_receipt(storage: ConversationStorage, thread_id: str, key: str) 
     return signal.status if signal is not None else ""
 
 
-def published_signal(storage: ConversationStorage, thread_id: str, key: str) -> WakeSignal | None:
-    """按原去重收据回读已发布的规范信号。"""
+def published_signal(storage: ConversationStorage, thread_id: str, key: str, *, packed: bool = True) -> WakeSignal | None:
+    """按原去重收据回读已发布的规范信号。packed=False 只读原件，给不会遇到打包账的热路径（调度派发）。"""
     if not thread_id or not key:
         return None
     path = storage.wake_dedupe_path(thread_id, key)
-    record = _read_ledger_record(path)
+    record = _read_record(path)
+    if record is None and packed:
+        record = _read_packed_record(path)
     if record is None or _is_retired_wake_receipt(record):
         return None
     _, frozen = _frozen_pair(record, thread_id, key)
     if record["phase"] == "prepared":
         return None
     signal = _installed_signal(storage, frozen)
+    if signal is None and packed and frozen.reason == "scheduled_job_due":
+        signal = _packed_handled(storage, frozen.wake_signal_id)
+        if signal is not None and _stable_signal(signal) != _stable_signal(frozen):
+            raise DataCorruptionError("wake publication signal conflicts with frozen content")
     if signal is None and frozen.reason == "scheduled_job_due" and not record["retain_handled"]:
         # A permitted retirement unlinks dedupe before handled. Re-read the exact pair once:
         # both absent is now an ordinary missing receipt, not evidence that anything must be sent.

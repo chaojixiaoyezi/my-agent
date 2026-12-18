@@ -400,7 +400,8 @@ def dispatch_wake(storage, run, key):
     from .store_wake_publication import published_signal
 
     try:
-        return published_signal(storage, run["thread_id"], key), False
+        # 排队中的轮次从不打包（打包只取已离开调度库的轮次），派发热路径只读原件，不开 owner_state。
+        return published_signal(storage, run["thread_id"], key, packed=False), False
     except DataCorruptionError as exc:
         if (exc.record_family != "conversation.wakes" or exc.invariant != "published_wake_missing"
                 or not exc.record_key or exc.record_key != run.get("wake_signal_id")
