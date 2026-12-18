@@ -4221,7 +4221,8 @@ class _GatewayStorageMigrationController:
                 owner_root = self._host_pack_owner_root(source)
                 options["allow_unlink"] = owner_root is not None and legacy_segment_owner_allows_unlink(owner_root)
                 options["loose_grace_seconds"] = config.gateway_terminal_loose_grace_seconds
-                if owner_root is not None:
+                if options["allow_unlink"]:
+                    # 只在本户允许删原件时启用新流收拢；不能删时不白发表。
                     options["new_stream_since"] = lambda: self._new_stream_since(owner_root)
 
             def unlink_guard(packed_at):
