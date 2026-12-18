@@ -5,6 +5,7 @@ import hashlib
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -129,6 +130,8 @@ def test_namespace_without_exporter_still_refuses(sample):
 
 @pytest.mark.parametrize('release', journal._RELEASES)
 def test_exact_release_reads_its_own_generated_guard_files_in_bounded_pages(sample, release, monkeypatch):
+    if not (Path(__file__).resolve().parents[2] / '.git').exists():
+        pytest.skip('this independent historical-reader test needs a checkout with the pinned sources')
     source = sample.source()
     from agent_py_agent.agent.user_space import fr_export_k7 as k7
 

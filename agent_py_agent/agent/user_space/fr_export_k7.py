@@ -6,18 +6,19 @@ import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from typing import ClassVar
 
 from ..common.nofollow_fs import inspect_file_snapshot_beneath, read_bytes_snapshot_beneath
 from ..common.strict_json import load_strict_json
 from . import creation_root_rows as mirror
 from . import fr_export_state as journal
 from . import owner_state as state
-from .fr_domain_registry import DOMAINS
+from .fr_domain_registry import DOMAINS, ROOT_LOCK_DOMAIN
 from .fr_export_old import OldReader, Probe
 from .fr_source_identity import _namespace, identity_for_source
 from .owner_state_rows import Entity
 
-DOMAIN = mirror._DOMAIN
+DOMAIN = ROOT_LOCK_DOMAIN
 _EMPTY = hashlib.sha256(b'').hexdigest()
 _CHECK = """
 def verify(old, args):
@@ -54,10 +55,17 @@ def _arguments(batch, _release):
 
 
 @dataclass(frozen=True)
+class _UnchangedFiles(OldReader):
+    # No legacy outputs to read back. Keep both original probes in the existing watermark
+    # fingerprint (and for offline compatibility tests), never as a claim that a child ran.
+    required_releases: ClassVar[tuple[str, ...]] = ()
+
+
+@dataclass(frozen=True)
 class _FileAuthority:
     """No output, destination resolver, or body callback exists on this adapter."""
     version: str = 'k7-file-authority-v1'
-    old_reader: OldReader = OldReader(_PROBE, _PROBE, _arguments)
+    old_reader: OldReader = _UnchangedFiles(_PROBE, _PROBE, _arguments)
 
 
 EXPORTER = _FileAuthority()
@@ -169,7 +177,7 @@ def pages(db, source):
 
 
 def inspect(db, source, *, check=None, readers=None):
-    """Only a matched full scan plus both actual release readers can reach the caller's verified receipt."""
+    """Verify every unchanged original against the frozen row census before journal signoff."""
     result = hashlib.sha256()
     journal.feed(result, (EXPORTER.version, source.watermark.token))
     for batch in pages(db, source):
@@ -178,7 +186,7 @@ def inspect(db, source, *, check=None, readers=None):
         for observation in batch.rows:
             journal.feed(result, observation)
         if readers is not None:
-            readers.check(batch, DOMAINS[DOMAIN], EXPORTER.old_reader)
+            EXPORTER.old_reader.check_outputs(readers, batch, DOMAINS[DOMAIN])
     return result.hexdigest()
 
 

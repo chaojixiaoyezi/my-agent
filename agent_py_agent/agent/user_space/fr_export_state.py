@@ -12,17 +12,26 @@ from pathlib import Path
 from ..common.strict_json import load_strict_json
 from ..io.sqlite_scope import sqlite_owner_lane
 from . import owner_state as state
+from .fr_domain_registry import ROOT_LOCK_DOMAIN
 from .owner_state_row_schema import EXPORT_WATERMARK_KEY
 
 # Public FileRows forbids NUL in canonical keys. Never treat a business outbox row as our journal.
 _KEY = EXPORT_WATERMARK_KEY
 _RELEASES = ('155d6e71a514093a82a6c9c988487b53176a606f', '1c0e8c325dd6332915bf5089c6e300bef8e35d44')
 
+_RELEASE_NAMES = dict(zip(_RELEASES, ('20261208.1', '20261217.1'), strict=True))
+
 
 class Refusal(state.OwnerStateError):
-    def __init__(self, code, domain):
+    def __init__(self, code, domain, *, missing_release=None):
         self.domain = domain if isinstance(domain, str) and re.fullmatch('[a-z][a-z0-9_]{0,63}', domain) else 'unknown'
-        super().__init__('EXPORT_DOMAIN_' + code, detail=self.domain)
+        self.release = None
+        if code == 'READBACK_SOURCE_MISSING':
+            # Never render repository paths, error output, or release text supplied by a row.
+            self.release = _RELEASE_NAMES[missing_release]
+            super().__init__('EXPORT_READBACK_SOURCE_MISSING', detail=f'{self.domain}: {self.release}')
+        else:
+            super().__init__('EXPORT_DOMAIN_' + code, detail=self.domain)
 
 
 def need(ok, code, domain):
@@ -191,13 +200,31 @@ def leaf_seal(db, mark, plan, visit=None):
     return {'count': count, 'sha256': h.hexdigest()}
 
 
+def _release_proof(plan, leaves):
+    return 'done', {'plan': plan, 'releases': list(_RELEASES), 'leaves': leaves}
+
+
+def verification_record(mark, plan, leaves):
+    if mark.domain == ROOT_LOCK_DOMAIN:
+        # The only registered observer cannot plan/publish even one old-layout leaf.
+        need(leaves['count'] == 0, 'INCOMPLETE', mark.domain)
+        return 'done', {'plan': plan, 'unchanged_files': ROOT_LOCK_DOMAIN, 'leaves': leaves}
+    return _release_proof(plan, leaves)
+
+
+def matches_verification(saved, mark, plan, leaves):
+    current = verification_record(mark, plan, leaves)
+    # A frozen 485 batch may already have the stronger, actual dual-release K7 receipt.
+    # Preserve it unchanged. In both cases original files are checked again by the coordinator/lowerer.
+    return saved == current or (mark.domain == ROOT_LOCK_DOMAIN and saved == _release_proof(plan, leaves))
+
+
 def verified(db, mark):
     plan = read_mark(db, mark)
     if plan is None:
         return False
     row = read_intent(db, mark, 'verified')
-    return row is not None and row == (
-        'done', {'plan': plan, 'releases': list(_RELEASES), 'leaves': leaf_seal(db, mark, plan)})
+    return row is not None and matches_verification(row, mark, plan, leaf_seal(db, mark, plan))
 
 
 @contextmanager
