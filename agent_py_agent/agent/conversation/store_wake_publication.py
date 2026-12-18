@@ -493,8 +493,9 @@ def register_task_locator(storage: ConversationStorage, signal: WakeSignal, *, b
 
 
 # LLM: 原task锁内确认两个pending位置均不存在后才清定位；尽力删除失败或stat错误保留引用，索引坏时保留unknown。
+#   blocking=False给回执退休用：定位库忙时抛BlockingIOError，调用方保留原件下一片重试，不留孤立定位。
 # 函数用途: 删除终态的派生引用，避免积累历史代次导致热查询放大。
-def remove_task_locator(storage: ConversationStorage, signal: WakeSignal) -> None:
+def remove_task_locator(storage: ConversationStorage, signal: WakeSignal, *, blocking: bool = True) -> None:
     identity = session_task_identity(signal)
     if not (identity or signal.root_task_id or signal.source_agent_id):
         return
@@ -508,13 +509,15 @@ def remove_task_locator(storage: ConversationStorage, signal: WakeSignal) -> Non
         else:
             return
     try:
-        with closing(_task_index_connection(storage, writable=True)) as connection, connection:
+        with closing(_task_index_connection(storage, writable=True, blocking=blocking)) as connection, connection:
             if identity:
                 connection.execute("DELETE FROM locators WHERE thread_id=? AND task_id=? AND wake_id=?",
                                    (*identity, signal.wake_signal_id))
             for root in {signal.root_task_id, signal.source_agent_id, identity[1] if identity else ''} - {''}:
                 connection.execute("DELETE FROM root_locators WHERE root=? AND wake_id=?", (root, signal.wake_signal_id))
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as exc:
+        if not blocking and is_sqlite_busy(exc):
+            raise BlockingIOError(errno.EAGAIN, "唤醒定位库忙，保留回执下一片重试") from exc
         # 底层canonical已经结案；后续report会暴露索引缺失/损坏，不把它解释成空责任。
         return
 

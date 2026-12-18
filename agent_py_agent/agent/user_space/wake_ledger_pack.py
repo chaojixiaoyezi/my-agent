@@ -336,7 +336,7 @@ def _pack_leaf(db, store, scope, leaf, now):
 
 def _pack_pair(db, store, scope, storage, root, pair, now):
     """先两份都进段并读回；再在原发布门内按原 14 天规则的次序删：去重记录、已处理信封，各自随后收锁。"""
-    from ..conversation.store_wake_publication import signal_responsibility_guard
+    from ..conversation.store_wake_publication import remove_task_locator, signal_responsibility_guard
 
     if pair.dedupe.info is not None:
         _pack_leaf(db, store, scope, pair.dedupe, now)
@@ -347,6 +347,8 @@ def _pack_pair(db, store, scope, storage, root, pair, now):
             raise _Changed(errno.ENOENT, "packed dedupe record is missing", pair.dedupe.name)
     _pack_leaf(db, store, scope, pair.handled, now)
     with signal_responsibility_guard(storage, pair.signal, blocking=False):
+        # 同原 14 天规则：删原件前补做被打断的去定位，段退役后也不会留下指向空处的根定位；库忙保留原件。
+        remove_task_locator(storage, pair.signal, blocking=False)
         stamp = None if pair.dedupe.info is None else file_stamp(pair.dedupe.info)
         _retire_leaf(root, pair.dedupe, packed_stamp=stamp)
         _retire_leaf(root, pair.handled, packed_stamp=file_stamp(pair.handled.info))

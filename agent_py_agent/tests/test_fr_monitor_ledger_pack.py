@@ -457,6 +457,67 @@ def test_packed_records_retire_with_their_segment_after_fourteen_days(tmp_path, 
     assert not list((env.root / "archive/segments/wake_ledger").rglob("*.jsonl"))
 
 
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_an_interrupted_unindex_is_finished_before_either_rule_deletes(tmp_path, monkeypatch, channel):
+    """确认处理时去定位没做完（mark_handled 在去定位前中断），根定位还指着这一轮：打包和原 14 天规则删原件前，
+    都在同一发布门内补做去定位；原件删了、段退役了，根查询仍答“无待办”，不要求修索引。定位库忙时两条规则都
+    保留原件和定位，下一片再删。"""
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import replace
+
+    from agent_py_agent.agent.conversation import store_ledger_retention as retention
+    from agent_py_agent.agent.conversation import store_wakes
+    from agent_py_agent.agent.conversation.store_wake_publication import root_wake_pending
+    from agent_py_agent.agent.user_space.storage_lanes import (
+        StorageLaneBudget,
+        StorageLaneRequest,
+        validate_lane_receipt,
+    )
+
+    env = _home(tmp_path, channel)
+    sched = _Sched(env, monkeypatch)
+    _activate(env)
+    with monkeypatch.context() as patch:
+        patch.setattr(store_wakes, "remove_task_locator", lambda storage, signal: None)
+        marked, plain = sched.round(), sched.round()
+    _strip_mark(sched, [plain])  # 没有本版标记：打包不收，归原 14 天规则
+    storage = sched.store.storage
+    index = storage.wake_task_index_path
+    runs = (marked[0], plain[0])
+
+    def located(run):
+        with closing(sqlite3.connect(index.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            return db.execute("SELECT count(*) FROM root_locators WHERE root=?", (run,)).fetchone()[0]
+
+    assert [located(run) for run in runs] == [1, 1]
+    assert root_wake_pending(storage, runs, "", 64) is False
+    now = sched.clock[0] + GRACE + 60
+    holder = sqlite3.connect(index, isolation_level=None, timeout=0)
+    try:
+        holder.execute("BEGIN IMMEDIATE")  # 定位库正被别处写着
+        _maintain(env, now)
+    finally:
+        holder.close()
+    assert all(p.exists() for p in sched.ledgers([marked])) and located(marked[0]) == 1
+    _maintain(env, now + 86400)
+    assert [p for p in sched.ledgers([marked]) if p.exists()] == [] and located(marked[0]) == 0
+    assert root_wake_pending(storage, runs, "", 64) is False
+    # 原 14 天规则（不打包的那一轮）：删去重记录和信封前同样补做去定位。
+    request = StorageLaneRequest("conversation_ledgers", env.home, now + 15 * 86400, {},
+                                 StorageLaneBudget(16, None, None), False, False, None, None)
+    for _ in range(256):
+        receipt = validate_lane_receipt(retention.maintain_conversation_ledgers_lane(request))
+        request = replace(request, cursor=json.loads(json.dumps(receipt["cursor"])))
+        if not any(p.exists() for p in sched.ledgers([plain])[::2]):
+            break
+    assert not any(p.exists() for p in sched.ledgers([plain])[::2]) and located(plain[0]) == 0
+    # 段退役后同样：没有指向空处的定位。
+    _maintain(env, now + 16 * 86400)
+    assert _lookup_rows(env) == [] and root_wake_pending(storage, runs, "", 64) is False
+
+
 # ---- 回退到 1208 / 1117 再重新升级 ----
 
 _OLD = r"""

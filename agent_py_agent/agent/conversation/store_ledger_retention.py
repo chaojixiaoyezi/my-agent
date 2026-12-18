@@ -42,6 +42,7 @@ from .store_wake_publication import (
     _frozen_pair,
     _stable_signal,
     ordinary_wake_responsibility_guard,
+    remove_task_locator,
     session_task_identity,
     settled_monitor_roots_unreferenced,
     signal_responsibility_guard,
@@ -242,7 +243,8 @@ class _LedgerPass:
         return path, info
 
     # LLM: 预读排除无变更候选，写门内按原guard→dedupe锁顺序复读；dedupe必须先于handled删除。
-    # 函数用途: 退休一个到期的handled回执，不触碰队列和定位投影。
+    #   删前在同一门内补做mark_handled被打断的去定位（只删指向本唤醒的行），否则定位会指向已删回执。
+    # 函数用途: 退休一个到期的handled回执，不触碰队列。
     def handled(self, name):
         path = self.storage.wake_handled_dir / name
         signal, _, due = self.handled_record(path)
@@ -266,6 +268,7 @@ class _LedgerPass:
                 if not due:
                     return "not_due"
                 dedupe_path, dedupe_info = self.dedupe_candidate(current)
+                remove_task_locator(self.storage, current, blocking=False)
                 if dedupe_path is not None:
                     self.unlink(dedupe_path, dedupe_info)
                 self.unlink(path, info)
