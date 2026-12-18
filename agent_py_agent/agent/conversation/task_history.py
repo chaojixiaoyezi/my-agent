@@ -52,7 +52,7 @@ def _packed_members(root: Path, task_ids) -> dict:
     paths = {root.joinpath(*_member_parts(task_id)): task_id for task_id in dict.fromkeys(task_ids)}
     if not paths:
         return {}
-    from ..user_space.task_record_pack import read_packed_task_files
+    from ..user_space import read_packed_task_files
 
     return {paths[path]: json.loads(found.data) for path, found in read_packed_task_files(tuple(paths)).items()}
 

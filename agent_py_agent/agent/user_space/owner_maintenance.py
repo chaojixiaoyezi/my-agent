@@ -1033,7 +1033,7 @@ def _run_task_unsettled(store, task_id, cutoff):
         changed = os.lstat(path).st_mtime
     except FileNotFoundError:
         # 已结算并打包进本户月段的记录：用打包修订记下的原 mtime（只有静置满宽限的记录才会被打包）。
-        from .task_record_pack import read_packed_task_files
+        from . import read_packed_task_files
 
         try:
             packed = read_packed_task_files((path,)).get(path)
@@ -2536,7 +2536,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         if not state_locked:
             return
         from ..gateway_parts.io import try_existing_file_transition_at
-        from .task_record_pack import pack_task_records_slice
+        from . import pack_task_records_slice
 
         prior = previous.get('storage_maintenance', {}).get('task_record_pack', {})
         report = pack_task_records_slice(home, prior, now=float(now), borrow=try_existing_file_transition_at)

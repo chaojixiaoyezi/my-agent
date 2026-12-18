@@ -219,7 +219,7 @@ def _clone_cached_task_link(link: ThreadTaskLink) -> ThreadTaskLink:
 def _packed_link_text(path: Path, packed: dict | None = None) -> str:
     found = packed.get(path) if packed else None
     if found is None:
-        from ..user_space.task_record_pack import read_packed_task_files
+        from ..user_space import read_packed_task_files
 
         found = read_packed_task_files((path,)).get(path)
     if found is None:
@@ -232,7 +232,7 @@ def _packed_links(paths) -> dict:
     missing = [path for path in paths if not os.path.lexists(path)]
     if not missing:
         return {}
-    from ..user_space.task_record_pack import read_packed_task_files
+    from ..user_space import read_packed_task_files
 
     try:
         return read_packed_task_files(missing)
@@ -247,7 +247,7 @@ def _absent_task_links(storage: ConversationStorage, task_ids) -> set[str]:
              if not storage.task_path(task_id).exists()}
     if not paths:
         return set()
-    from ..user_space.task_record_pack import read_packed_task_files
+    from ..user_space import read_packed_task_files
 
     try:
         packed = read_packed_task_files(tuple(paths))
@@ -261,7 +261,7 @@ def _absent_task_links(storage: ConversationStorage, task_ids) -> set[str]:
 def _restore_packed_link(path: Path) -> bool:
     if os.path.lexists(path):
         return False
-    from ..user_space.task_record_pack import restore_packed_task_record
+    from ..user_space import restore_packed_task_record
 
     return restore_packed_task_record(path)
 
