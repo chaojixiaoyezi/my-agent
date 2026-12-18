@@ -171,12 +171,16 @@ def test_reference_readers_keep_loose_pairs_and_report_missing_without_writes(tm
         rows = _loose_fixture(owner)
         blank = _base(owner, "never-created") / "conversations"
         stdin = [[str(store.root) for store, _, _ in rows], str(blank), THREAD, KEY, WAKE]
-        child = subprocess.run([sys.executable, "-B", "-X", "gil=0", "-c", _READ_ONLY], cwd=tree,
+        # An export can have pre-existing pyc files: -B prevents writes, an empty prefix prevents reads.
+        empty_cache = tmp_path / "reference-no-bytecode"
+        assert not empty_cache.exists()
+        child = subprocess.run([sys.executable, "-B", "-X", f"pycache_prefix={empty_cache}", "-X", "gil=0",
+                                "-c", _READ_ONLY], cwd=tree,
                                env={k: os.environ[k] for k in ("PATH", "HOME", "MY_AGENT_HOME", "TMPDIR")} |
                                    {"PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1"},
                                input=json.dumps(stdin), text=True, capture_output=True, timeout=45)
         assert child.returncode == 0, child.stderr
         assert json.loads(child.stdout) == [[["handled", marker] for _, marker, _ in rows], ""]
-        assert not blank.exists()
+        assert not blank.exists() and not empty_cache.exists()
         for _, _, original in rows:
             assert all(path.read_bytes() == data for path, data in original.items())
