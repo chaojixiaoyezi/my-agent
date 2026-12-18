@@ -15596,18 +15596,18 @@
       "description": "主体投影映射的哈希分片数。"
     },
     {
-      "name": "_STAGING_SWEEP_MAX",
+      "name": "_STAGING_SWEEP_MAX_DIRS",
       "file": "agent_py_agent/agent/user_space/run_dir_pack.py",
       "value": 8,
-      "unit": "",
+      "unit": "个目录",
       "category": "上限预算",
       "description": "一页最多清理的回收站暂存目录数。"
     },
     {
-      "name": "_UNIT_ENTRIES_MAX",
+      "name": "_UNIT_MAX_ENTRIES",
       "file": "agent_py_agent/agent/user_space/run_dir_pack.py",
       "value": 64,
-      "unit": "",
+      "unit": "条",
       "category": "上限预算",
       "description": "一个运行目录最多检查的目录项；骨架只有 30 项左右，超过即不是纯骨架。"
     },

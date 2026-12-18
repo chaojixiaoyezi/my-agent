@@ -46,11 +46,11 @@ _LOCKS = frozenset(name + ".lock" for name in _FILES)
 _DIRS = frozenset(("output", "work", "work/runtime", "work/agents", "work/logs", "work/collab",
                    "work/collab/evidence_packets", "work/refs", "work/refs/artifacts", "work/summaries"))
 # 一个运行目录最多检查的目录项；骨架只有 30 项左右，超过即不是纯骨架。
-_UNIT_ENTRIES_MAX = 64
+_UNIT_MAX_ENTRIES = 64
 # 一页最多清理的回收站暂存目录数。
-_STAGING_SWEEP_MAX = 8
+_STAGING_SWEEP_MAX_DIRS = 8
 # 放回时先在回收站里搭整棵树（名字带这个前缀），再一次 rename 回原处；死在半路的暂存过这么久（秒）才清。
-_RESTORE_PREFIX, _RESTORE_SWEEP_AFTER = "restore.", 3600
+_RESTORE_PREFIX, _RESTORE_SWEEP_AFTER_SECONDS = "restore.", 3600
 _LATEST = ("SELECT revision FROM segment_lookup WHERE scope=? AND kind=? AND id=? "
            "ORDER BY packed_at DESC, revision DESC LIMIT 1")
 _HAS = "SELECT 1 FROM segment_lookup WHERE scope=? AND kind=? AND id=? AND revision=?"
@@ -363,7 +363,7 @@ def _walk(base, stack):
         for name in sorted(os.listdir(fd)):
             entries += 1
             child = f"{rel}/{name}" if rel else name
-            if entries > _UNIT_ENTRIES_MAX:
+            if entries > _UNIT_MAX_ENTRIES:
                 return None
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode) and child in _DIRS:
@@ -547,7 +547,7 @@ def sweep_run_pack_staging(owner_root: Path, session: RunPackSession) -> int:
     """清掉回收站里上次中断留下的暂存树（其整目录清单已发表）；返回删掉的文件数。门没开就不动。"""
     base = Path(owner_root).joinpath(*_STAGING)
     try:
-        names = sorted(os.listdir(base))[:_STAGING_SWEEP_MAX]
+        names = sorted(os.listdir(base))[:_STAGING_SWEEP_MAX_DIRS]
     except (FileNotFoundError, NotADirectoryError):
         return 0
     if not names or not session.ready():
@@ -557,7 +557,7 @@ def sweep_run_pack_staging(owner_root: Path, session: RunPackSession) -> int:
         restoring = name.startswith(_RESTORE_PREFIX)
         day, _, rest = name.removeprefix(_RESTORE_PREFIX).partition(".")
         key, _, stamp = rest.rpartition(".")
-        if restoring and (not stamp.isdigit() or int(stamp) > (session.now - _RESTORE_SWEEP_AFTER) * 1e9):
+        if restoring and (not stamp.isdigit() or int(stamp) > (session.now - _RESTORE_SWEEP_AFTER_SECONDS) * 1e9):
             continue  # 放回用的暂存可能还在搭：过一小时才当残件
         try:
             published = _day(day) and _key(key) and stamp.isdigit() and session.published(f"runs/{day}/{key}")

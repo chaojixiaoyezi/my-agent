@@ -321,7 +321,7 @@ def _packer(owner, now, ports, pages, result, start):
                                   session=session, budget_left=budget_left)
 
     def sweep():
-        # Leftovers of an interrupted retirement (their unit is already published), at most _STAGING_SWEEP_MAX.
+        # Leftovers of an interrupted retirement (their unit is already published), at most _STAGING_SWEEP_MAX_DIRS.
         try:
             result["packed_files"] += sweep_run_pack_staging(owner, session)
         except OSError:
