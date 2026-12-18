@@ -133,11 +133,11 @@ def _read_packed(stream, root, items):
                     if meta is None or hashlib.sha256(payload).hexdigest() != meta[2]:
                         raise SegmentError("segment_payload_mismatch: digest")
                     found[path] = TurnFile(path, payload, meta[0], meta[1], True)
-    except (OSError, ValueError, KeyError, sqlite3.Error, k0.OwnerStateError, SegmentError) as exc:
-        busy = getattr(exc, "code", None) == "OWNER_STATE_READ_BUSY"
-        raise OSError(errno.EAGAIN if busy else errno.EIO,
-                      f"TASK_RECORD_PACKED_UNREADABLE: {getattr(exc, 'code', None) or type(exc).__name__}",
-                      str(path)) from exc
+    except k0.OwnerStateError as exc:
+        raise OSError(errno.EAGAIN if exc.code == "OWNER_STATE_READ_BUSY" else errno.EIO,
+                      f"TASK_RECORD_PACKED_UNREADABLE: {exc.code}", str(path)) from exc
+    except (OSError, ValueError, sqlite3.Error, SegmentError) as exc:
+        raise OSError(errno.EIO, f"TASK_RECORD_PACKED_UNREADABLE: {type(exc).__name__}", str(path)) from exc
     return found
 
 
@@ -222,16 +222,12 @@ def _pair_for(root, store, task_id, link, page):
     from ..conversation import task_history
 
     history = task_history.history_root(store.storage.thread_path(link["thread_id"]))
-    try:
-        relative = history.relative_to(root).parts
-    except ValueError:
-        return None
+    relative = history.relative_to(root).parts
     manifest = task_history._read(history, ("index.json",))
     parts = (*relative, *task_history._member_parts(task_id))
-    page.entries += 3
     try:
         member = _read_leaf(root, parts[:-1], parts[-1], page.now, page.activated_ns)
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: the member original is gone (packed earlier); its packed copy is read next
         member = None
     if member is not None:
         record = _json(member[1])
@@ -272,9 +268,7 @@ def _discover(root, store, after, page, held, busy):
     page.entries += 1
     cutoff = page.now - THREAD_SETTLE_GRACE_SECONDS
     moved = 0  # 本页目录流读过的项数加看过的名字数：大于零才算前进，额度用尽才能交还
-    while True:
-        if moved and page.full():
-            break
+    while not (moved and page.full()):
         # 一次只读本页还剩的额度，按目录流实际读过的项数记账。没前进时只记过开页和至多两次没读到项的列目录，额度一定还有。
         want = _TASK_RECORD_PACK_PAGE_ENTRIES - page.entries
         if not queue and eof:
@@ -328,8 +322,8 @@ def _discover(root, store, after, page, held, busy):
             continue
         try:
             read = _read_leaf(root, parts, name, page.now, page.activated_ns)
-        except FileNotFoundError:
-            continue  # 列出后被删或改名：已经没有可留的
+        except FileNotFoundError:  # absent: listed, then deleted or renamed before the read; no file is left to keep
+            continue
         except OSError as exc:
             page.keep(f"record_unreadable:{type(exc).__name__}")  # 产品规则：读不了就证不了可打包，留着并计数
             continue
@@ -399,13 +393,10 @@ def _retire_record(root, pair, borrow):
 def _write_page(root, page, borrow):
     from .local_store_short_body import _catchup_grant
 
-    counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0}
+    counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0, "locks_kept": 0}
     with k0._owner(root) as owner:
-        # 门同每轮文件打包：已装版本已升代、无导回令牌、本户 K0 见证已确认；门读不了与门关同样处理。
-        try:
-            ticket = _main_granted(root) and _catchup_grant(root, owner, require_ticket=True)
-        except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError):
-            ticket = None
+        # 门同每轮文件打包：已装版本已升代、无导回令牌、本户 K0 见证已确认；门读不了照原错交还，下一拍再核。
+        ticket = _main_granted(root) and _catchup_grant(root, owner, require_ticket=True)
         if not ticket or not ticket.published:
             return {**counts, "reason": "storage_fence"}
         with sqlite_owner_lane(root), k0._state(owner, ticket, write=True, nonblocking=True) as (db, _):
@@ -433,7 +424,7 @@ def _write_page(root, page, borrow):
                     if pair.member is not None:
                         _retire_member(root, pair.store, pair)
                     _retire_record(root, pair, borrow)
-                except (BlockingIOError, _Changed, FileNotFoundError):
+                except (BlockingIOError, _Changed, FileNotFoundError):  # keep: kept, counted in counts["kept"]
                     counts["kept"] += 1
                     continue
                 counts["packed"] += 1
@@ -447,7 +438,8 @@ def _write_page(root, page, borrow):
                 try:
                     with terminal_json_path(root.joinpath(*tasks, name), blocking=False) as retire:
                         retire()
-                except BlockingIOError:
+                except BlockingIOError:  # keep: locks_kept, the lock is in use; counted, retried next pass
+                    counts["locks_kept"] += 1
                     continue
                 counts["locks"] += 1
     return counts
@@ -466,9 +458,9 @@ def pack_task_records_slice(home, prior: dict, *, now: float, borrow=None) -> di
     def rest_for(seconds, reason):
         return {**cursor, "resume_at": now + seconds, "pending": False, "reason": reason}
 
-    def failed(exc):
+    def failed(reason):
         # 这一页失败（忙、门读不了、坏账等）：类型化原因交还，续点不动，下一拍原样再试，不另设休息。
-        return {**cursor, "pending": False, "reason": getattr(exc, "code", None) or type(exc).__name__}
+        return {**cursor, "pending": False, "reason": reason}
 
     held = _held_task_ids(home)
     if held is None:
@@ -483,16 +475,23 @@ def pack_task_records_slice(home, prior: dict, *, now: float, borrow=None) -> di
     page = _Page(now, time.monotonic() + _TASK_RECORD_PACK_PAGE_MS / 1000, cursor["activated_ns"])
     try:
         position, done = _discover(root, None, cursor.get("cursor", {}), page, held, None)
-    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-        return failed(exc)
+    except k0.OwnerStateError as exc:
+        return failed(exc.code)
+    except OSError as exc:
+        return failed(errno.errorcode.get(exc.errno, type(exc).__name__))
+    except (ValueError, RuntimeError, sqlite3.Error) as exc:
+        return failed(type(exc).__name__)
     counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0}
     unproven = {"unproven": page.unproven} if page.unproven else {}
     if page.pairs or page.orphans:
         try:
             counts = _write_page(root, page, borrow)
-        except (OSError, ValueError, sqlite3.Error, SegmentError, k0.OwnerStateError) as exc:
-            # 未核件一个都没删；下一拍从同一续点重来。
-            return failed(exc)
+        except k0.OwnerStateError as exc:  # 未核件一个都没删；下一拍从同一续点重来。
+            return failed(exc.code)
+        except OSError as exc:
+            return failed(errno.errorcode.get(exc.errno, type(exc).__name__))
+        except (ValueError, sqlite3.Error, SegmentError) as exc:
+            return failed(type(exc).__name__)
         reason = counts.pop("reason", None)
         if reason:
             return rest_for(TURN_FILE_PACK_GRACE_SECONDS, reason)

@@ -218,6 +218,8 @@ def _clone_cached_task_link(link: ThreadTaskLink) -> ThreadTaskLink:
 # 函数用途: 原件缺失时取同一路径最近发表的打包记录正文。
 def _packed_link_text(path: Path, packed: dict | None = None) -> str:
     found = packed.get(path) if packed else None
+    if isinstance(found, OSError):
+        raise OSError(found.errno, found.strerror, str(path)) from found
     if found is None:
         from ..user_space import read_packed_task_files
 
@@ -227,7 +229,8 @@ def _packed_link_text(path: Path, packed: dict | None = None) -> str:
     return found.data.decode("utf-8")
 
 
-# 函数用途: 一批任务记录里原件缺失的，一次读出本户打包件；打包件读不了时返回空，由逐条读取各自报错。
+# 函数用途: 一批任务记录里原件缺失的，一次读出本户打包件；打包件读不了时每个缺原件的路径都带上这个读错，
+#   逐条读取原样报错，不再逐条重读。
 def _packed_links(paths) -> dict:
     missing = [path for path in paths if not os.path.lexists(path)]
     if not missing:
@@ -236,11 +239,11 @@ def _packed_links(paths) -> dict:
 
     try:
         return read_packed_task_files(missing)
-    except OSError:
-        return {}
+    except OSError as exc:
+        return dict.fromkeys(missing, exc)
 
 
-# LLM: 幽灵判定只认“原件和打包件都没有”；打包件读不了时一个都不算缺失，宁可留到下次也不剔除合法成员。
+# LLM: 幽灵判定只认“原件和打包件都没有”；打包件读不了时照原错抛出（忙为 EAGAIN），这一轮不剔除任何成员。
 # 函数用途: 返回给定任务中记录确实不存在的那些。
 def _absent_task_links(storage: ConversationStorage, task_ids) -> set[str]:
     paths = {storage.task_path(task_id): task_id for task_id in task_ids
@@ -249,10 +252,7 @@ def _absent_task_links(storage: ConversationStorage, task_ids) -> set[str]:
         return set()
     from ..user_space import read_packed_task_files
 
-    try:
-        packed = read_packed_task_files(tuple(paths))
-    except OSError:
-        return set()
+    packed = read_packed_task_files(tuple(paths))
     return {task_id for path, task_id in paths.items() if path not in packed and not path.exists()}
 
 
@@ -1513,7 +1513,7 @@ class TaskStore:
         # 原件在也可能此刻刚被打包页移走：锁内读当前修订，缺失先放回打包件再改；真的没有才返回 None。
         try:
             payload = update_task_link_file(path, updater)
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: neither the record nor a packed copy exists; this updater reads no file
             return None
         return ThreadTaskLink.from_dict(payload) if updated else None
 
@@ -1643,7 +1643,7 @@ def _append_task_link_row(
     # 同 update_goal：锁内缺失先放回打包件再追加；真的没有才返回 None。
     try:
         payload = update_task_link_file(path, updater)
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: neither the record nor a packed copy exists; this updater reads no file
         return None
     return ThreadTaskLink.from_dict(payload)
 
