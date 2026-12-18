@@ -720,6 +720,7 @@ def _independent_maintenance_pending(marker: dict) -> bool:
     storage = marker.get('storage_maintenance', {})
     return (storage.get('continuation_pending', storage.get('partial')) is True
             or marker.get('local_store_events_maintenance', {}).get('partial') is True
+            or _partial_store_cursor(marker, 'daily_archive_locks') is not None
             or marker.get('retention_pin_pacing', {}).get('candidate_pending') is True)
 
 
@@ -758,7 +759,7 @@ def _only_source_recheck(marker: dict[str, Any]) -> bool:
             and not storage.get('capacity_maintenance_deferred') and not storage.get('capacity_source_cursor')
             and not (storage.get('candidate_read_index') or {}).get('pending')
             and not any((marker.get(key) or {}).get('partial') for key in
-                        ('derived_records_pruned', 'local_store_events_maintenance')))
+                        ('derived_records_pruned', 'local_store_events_maintenance', 'daily_archive_locks')))
 
 
 def _partial_retry_at(marker: dict[str, Any], last_attempt: float) -> float | None:
@@ -793,6 +794,8 @@ def _partial_progress_token(retention: OwnerRetentionPlan, payload: dict[str, An
     facts = {'scan_cursor': scan_cursor, 'actions': len(getattr(retention, 'actions', ())),
              **{key: payload.get(key) for key in ('storage_maintenance', 'derived_records_pruned',
                                                   'local_store_events_maintenance')}}
+    if isinstance(payload.get('daily_archive_locks'), dict):
+        facts['daily_archive_locks'] = payload['daily_archive_locks']
     storage = facts.get('storage_maintenance')
     index = storage.get('candidate_read_index') if isinstance(storage, dict) else None
     if isinstance(index, dict):
@@ -921,7 +924,8 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
         if projection is not None:
             previous = {**previous, 'local_store_fts_upgrade': projection}
         daily_due = _daily_cleanup_due(home.owner_home_dir, previous, current)
-        if not daily_due and _quota_only_continuation_due(home.owner_home_dir, previous, current):
+        archive_cursor = _partial_store_cursor(previous, 'daily_archive_locks')
+        if not daily_due and archive_cursor is None and _quota_only_continuation_due(home.owner_home_dir, previous, current):
             return _run_quota_continuation_slice(
                 state_path, home, previous, current,
                 quota_max_ms=quota_max_ms, quota_max_entries=quota_max_entries,
@@ -950,6 +954,8 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
                            text_vector_cache_reclaim_error=reclaim_error,
                            memory_archive_permissions=_tighten_archive_permissions(home),
                            run_closeout_backfill=_backfill_hung_runs(home, now=current))
+        if daily_due or archive_cursor is not None:
+            effects['daily_archive_locks'] = _daily_archive_lock_page(home, retention, current, archive_cursor)
         # 共享索引的物理压缩由宿主级唯一通道（home_index_compact.run_global_index_compaction_slice）在任何 owner 的
         #   维护锁之外分页推进，这里不再压缩；两个键保留旧口径（恒为空）。
         effects.update(derived_records_pruned=derived_prune, indexes_compacted=[], indexes_compact_failed=[])
@@ -982,6 +988,22 @@ def _partial_store_cursor(previous: dict[str, Any], key: str) -> dict | None:
     if isinstance(before, dict) and before.get("partial") is True and isinstance(before.get("cursor"), dict):
         return before["cursor"]
     return None
+
+
+def _daily_archive_lock_page(home, retention, current, cursor):
+    from ..conversation.ledger_gc import THREAD_SETTLE_GRACE_SECONDS
+    from ..gateway_parts.io import try_existing_file_transition_at
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+    from .daily_archive_locks import ArchiveLockMaintenance, settle_daily_archive_locks
+
+    scoped = _default_identity_home(home)
+    # These are writer serialization files, not content. Never infer an owner's retention permission
+    # from the file name, a previously returned cursor, or an unrelated owner/partial decision.
+    if not _own_store_deletion_safe(retention, scoped):
+        return {"partial": False, "cursor": {}, "retired": 0, "scanned": 0, "kept": {"policy_unverified": 1}}
+    ports = ArchiveLockMaintenance(directory_page, try_existing_file_transition_at,
+                                   readonly_sqlite_connection, THREAD_SETTLE_GRACE_SECONDS)
+    return settle_daily_archive_locks(scoped, cursor, now=current, ports=ports)
 
 
 def _local_events_store_absent(report: dict[str, Any] | None) -> bool:
@@ -1301,7 +1323,7 @@ def _write_maintenance_result(state_path, retention, previous, current, effects,
         payload['maintenance_partial'] = storage.get('continuation_pending', storage['partial'])
         payload['storage_maintenance'] = {**storage, 'maintenance_epoch': expected[1] + 1}
     if any(effects.get(key, {}).get('partial') is True for key in
-           ('derived_records_pruned', 'local_store_events_maintenance')):
+           ('derived_records_pruned', 'local_store_events_maintenance', 'daily_archive_locks')):
         payload['maintenance_partial'] = True
     if getattr(retention, 'scan_partial', False) is True:
         payload['maintenance_partial'] = True
