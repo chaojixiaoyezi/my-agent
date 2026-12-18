@@ -30,7 +30,7 @@ def compact_run_intent_payload(roots: list[Path], *, reader: Callable | None = N
 
 
 def _run_intent_from_task_json_report(path: Path, *, reader: Callable | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    from ...user_space.turn_file_pack import TurnFileSource
+    from ...user_space import TurnFileSource
 
     if not TurnFileSource(path).exists():
         return {}, None
@@ -48,7 +48,7 @@ def _run_intent_from_task_json_report(path: Path, *, reader: Callable | None = N
 
 
 def _read_task_json_payload_report(path: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    from ...user_space.turn_file_pack import read_packed_turn_file
+    from ...user_space import read_packed_turn_file
 
     try:
         try:

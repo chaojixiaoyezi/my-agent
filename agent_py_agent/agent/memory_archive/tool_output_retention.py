@@ -389,7 +389,7 @@ def _retire_fact_dir(parent, name, cutoff, task_path: Path, pin_snapshot, pin_er
 
 # 函数用途: 读已打包事实的原字节；未打包、太新、过大或读不了都返回 None（不退目录）。
 def _packed_fact_payload(task_path: Path, cutoff: float):
-    from ..user_space.turn_file_pack import read_packed_turn_file
+    from ..user_space import read_packed_turn_file
 
     try:
         packed = read_packed_turn_file(task_path)

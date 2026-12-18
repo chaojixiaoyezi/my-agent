@@ -206,7 +206,7 @@ def _runtime_fact_payload(path: Path) -> tuple[dict[str, Any], dict[str, Any] | 
             descriptor = open_readonly_file_beneath(path.parent.parent, (path.parent.name, path.name))
         except FileNotFoundError:
             # 已结算打包的事实：原件缺失时读本户月段里同一相对路径的原字节；都没有仍报原缺失。
-            from .user_space.turn_file_pack import read_packed_turn_file
+            from .user_space import read_packed_turn_file
 
             packed = read_packed_turn_file(path)
             if packed is None:

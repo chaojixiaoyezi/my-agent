@@ -107,7 +107,7 @@ def _carried_tool_index_window(bundle: dict[str, object], json_path: Path) -> di
         earlier = json_path.parent.with_name((date.fromisoformat(json_path.parent.name) - timedelta(days=1)).isoformat())
     except ValueError:
         earlier = json_path.parent
-    from .turn_file_pack import read_packed_turn_files
+    from . import read_packed_turn_files
 
     priors = tuple(dict.fromkeys((json_path, earlier / json_path.name)))
     # 旧片可能已结算打包：原件缺失的几片一次查本户月段，读回原字节与原 mtime；原件在时照旧读原件。

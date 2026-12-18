@@ -55,7 +55,7 @@ __all__ = ["compact_context_bundle_match", "context_bundle_match_allows_attach"]
 def load_main_context_bundle_ref(workspace: str | Path, ref: str | Path | None) -> dict[str, Any]:
     if not ref:
         return _empty_payload("")
-    from ..user_space.turn_file_pack import TurnFileSource
+    from ..user_space import TurnFileSource
 
     path = _resolve_ref(workspace, ref)
     # 结算后打包的包：原件缺失时读本户月段里同一相对路径的原字节。
@@ -156,7 +156,7 @@ def _resolve_ref(workspace: str | Path, ref: str | Path) -> Path:
 
 
 def _safe_size(path: Path) -> int:
-    from ..user_space.turn_file_pack import read_packed_turn_file
+    from ..user_space import read_packed_turn_file
 
     try:
         return path.stat().st_size

@@ -2497,7 +2497,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     def advance_turn_file_pack(state):
         if not state_locked:
             return
-        from .turn_file_pack import pack_turn_files_slice
+        from . import pack_turn_files_slice
 
         prior = previous.get('storage_maintenance', {}).get('turn_file_pack', {})
         report = pack_turn_files_slice(home, prior, now=float(now))

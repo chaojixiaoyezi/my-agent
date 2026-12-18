@@ -306,7 +306,7 @@ def _test_payload(source: dict[str, Any], *, partial_source: bool) -> dict[str, 
 
 
 def _candidate_files(root: Path, file_names: tuple[str, ...]) -> list[Path]:
-    from ...user_space.turn_file_pack import TurnFileSource
+    from ...user_space import TurnFileSource
 
     # 运行事实 task.json 结算后可能只在本户月段里；同一路径照旧作为来源。
     return [candidate for name in file_names if (candidate := root / name).is_file()
@@ -398,7 +398,7 @@ def _read_json_dict(path: Path, *, reader: Callable | None = None) -> dict[str, 
 
 
 def _task_json_payload(path: Path) -> object:
-    from ...user_space.turn_file_pack import read_packed_bytes
+    from ...user_space import read_packed_bytes
 
     try:
         return read_agent_state_payload(path)

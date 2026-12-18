@@ -37,7 +37,7 @@ def _cmd_context_bundle_latest(args) -> int:
 def _latest_payload(path: str) -> dict:
     if not path:
         return {"ok": False, "status": "missing_context_bundle", "path": "", "scope": {}, "self_check": {}}
-    from ..agent.user_space.turn_file_pack import TurnFileSource
+    from ..agent.user_space import TurnFileSource
 
     report = read_json_object_report(TurnFileSource(path), context="cli.context_bundle.latest.read")
     data = report.payload

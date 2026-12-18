@@ -368,7 +368,7 @@ def _value_strings(value: Any) -> list[str]:
 
 
 def _read_json_dict(path: Path) -> dict[str, Any]:
-    from ..user_space.turn_file_pack import TurnFileSource
+    from ..user_space import TurnFileSource
 
     try:
         # 已结算打包的事实再续写时，以打包件原字节为上一版，回写仍落回原路径。
