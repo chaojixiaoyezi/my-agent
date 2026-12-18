@@ -4,10 +4,8 @@ from __future__ import annotations
 import json
 import math
 import os
-import shlex
 import sqlite3
 import stat
-import sys
 import time
 from collections.abc import Callable
 from contextlib import closing, contextmanager
@@ -57,7 +55,7 @@ ENABLED: tuple[Entry, ...] = (
     Entry((LOCAL_STORE_SHORT_BODY,), _activate_workspaces, None, _workspace_eligible, _workspace_pass),
 )
 
-# 进度库只存代码；修复提示只使用受信的数据根和已记录的时间，不展示异常原文或其他用户身份。
+# 进度库只存代码；状态文案不显示安装路径、异常原文或其他用户身份。
 PERMISSION_DENIED = "OWNER_STATE_PERMISSION_DENIED"
 REASONS = {
     "disabled": "系统未启用存储切换，继续使用原布局。",
@@ -89,7 +87,7 @@ REASONS = {
     "LOCAL_STORE_FTS_DOWNGRADE_PENDING": "系统正在调整全文索引，完成后会自动复查。",
     "LOCAL_STORE_PROJECTION_PENDING": "系统正在生成索引，完成后会自动复查。",
     "LOCAL_STORE_INVENTORY_INCOMPLETE": "工作区较多，系统会保留原件并继续检查。",
-    "LOCAL_STORE_WORKSPACE_CHANGED": "工作区有变化，系统会重新检查。",
+    "LOCAL_STORE_WORKSPACE_CHANGED": "工作区与上次检查时不一致，系统会保留原件并重新核对。",
     "LOCAL_STORE_FENCE_NOT_READY": "工作区运行版本待确认，系统会自动复查。",
     "LOCAL_STORE_OWNER_GENERATION_REQUIRED": "当前用户的存储版本正在确认，系统会自动重试。",
     "LOCAL_STORE_MAIN_GENERATION_REQUIRED": "主用户的存储版本正在确认，系统会自动重试。",
@@ -119,7 +117,7 @@ REASONS = {
     "RETIRE_MERGED_IMAGE_CHANGED": "状态有更新，系统会重新核对来源和最新记录。",
     "RETIRE_MERGED_IMAGE_UNVERIFIED": "状态与写入记录不一致，系统会保留原件并复查。",
     "RETIRE_SOURCE_KEPT": "写入记录不连续，系统已保留原件，不再清理。",
-    PERMISSION_DENIED: "旧文件有同组或他人可写的权限，或来源归属未核实；为安全不合并，该用户的维护也暂停。",
+    PERMISSION_DENIED: "旧文件可由同组或他人写入，或其归属未核实，本户维护已暂停；系统保留原件，管理员可决定是否安排核查。",
     "OWNER_STATE_EXPORT_SOURCE_INCOMPLETE": "导回的文件还不完整，系统会保留已有记录并复查。",
     "OWNER_STATE_EXPORT_DELETE_UNCONFIRMED": "文件缺少已有记录，系统会保留原记录并复查。",
     "OWNER_STATE_EXPORT_PENDING": "存储正在导回，系统会在交接后继续检查。",
@@ -327,20 +325,8 @@ def _recheck_time(row):
 
 
 def _permission_message(home, row):
-    advice = "请管理员停服务，先核实旧文件来源，排除其他写入者和数据目录内的挂载点；非本人或来源不明的文件不要改。"
-    root = Path(home) if home is not None else None
-    login = Path.home()
-    if (os.name == "posix" and root is not None and root.is_absolute() and ".." not in root.parts
-            and str(root).isprintable()
-            and root != login and root not in login.parents and (len(root.parts) > 2 or root.name == "data")):
-        # 安装账户执行；不用 -L，跨文件系统、非本人目录和多链接普通文件均不纳入改权范围。
-        writable = "-perm /022" if sys.platform.startswith("linux") else r"\( -perm -020 -o -perm -002 \)"
-        command = (f"find {shlex.quote(os.fspath(root))} -xdev ! -uid \"$(id -u)\" -prune -o "
-                   r"\( -type d -o \( -type f -links 1 \) \) " + writable + " -exec chmod go-w {} +")
-        advice += f"确认后以安装账户执行 {command}，再启动服务。"
-    else:
-        advice += "确认数据目录和归属、收回同组及他人的写权限后，再启动服务。"
-    return REASONS[PERMISSION_DENIED] + advice + _recheck_time(row)
+    # 这里仅展示既有结果；正常复查不会改文件权限，也不把数据目录发给对话里的用户。
+    return REASONS[PERMISSION_DENIED] + _recheck_time(row)
 
 
 def _details(names, saved, reason, messages):
@@ -364,7 +350,11 @@ def render_domains(data):
     labels = {"activated": "已激活", "dormant": "待处理", "failed": "暂停"}
 
     def label(item):
-        return "保留" if item["reason"] == "RETIRE_SOURCE_KEPT" else labels[item["state"]]
+        if item["reason"] == "RETIRE_SOURCE_KEPT":
+            return "保留"
+        state = labels[item["state"]]
+        # 特定工作区的暂停原因未必等于总览原因；文本和 JSON 均保留该子域已经核实的码。
+        return f"{state}（{item['reason']}）" if item["reason"] in {PERMISSION_DENIED, "LOCAL_STORE_WORKSPACE_CHANGED"} else state
 
     return "\n".join(f"存储 · {_LABELS.get(name, name)}：{label(item)}，{item['message']}"
                      for name, item in data["domains"].items())

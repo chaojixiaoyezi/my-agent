@@ -1141,6 +1141,16 @@ def _scan_phase(saved, large):
             and not (job.get("phase") == "scan" and job["position"] >= job["upper_rowid"]))
 
 
+def _projection_preparation_report(result):
+    report = {"executed": bool(result.get("reset_step") or result["scanned"]), **result}
+    # 只补既有的可选说明，资格仍由调用者的保护引用、预算与当前事务决定。
+    if result.get("reason_code") == "LOCAL_STORE_PROJECTION_WAIT":
+        report["next_action"] = "本次索引准备已暂停，系统保留原件，下次维护按当前进度继续核对。"
+    elif result.get("reason_code") == "LOCAL_STORE_PROJECTION_REQUIRES_PINS":
+        report["next_action"] = "这部分不能单靠索引确认，系统会保留原件，等常规维护核全保护引用再处理。"
+    return report
+
+
 def _prepare_derived_store(path, now, deadline, idle, *, probed=False):
     from ..local_storage.records import _ProjectionStore, prepare_derived_index
 
@@ -1157,7 +1167,7 @@ def _prepare_derived_store(path, now, deadline, idle, *, probed=False):
                 if not _scan_phase(saved, saved or conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone()):
                     return None
         result = prepare_derived_index(store, now, deadline=deadline, idle=idle)
-        return {"executed": bool(result.get("reset_step") or result["scanned"]), **result}
+        return _projection_preparation_report(result)
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except (OSError, KeyError, ValueError, TypeError, sqlite3.Error, RuntimeError, OverflowError):

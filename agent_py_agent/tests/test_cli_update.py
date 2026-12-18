@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import shlex
 import sys
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
@@ -137,9 +136,7 @@ def test_check_explains_export_without_starting_rollback(monkeypatch, capsys, tm
     assert all(word in first for word in ("只检查", "未导回", "未停服", "未安装"))
     assert all(word in second for word in ("存储切换", "总会", "未验证", "不代表回退会失败"))
     assert "自动导回" in last and "export-back" in last and "再安装" in last
-    assert shlex.split(last.split("命令：", 1)[1]) == [
-        str(prefix / "bin/my-agent-preview"), "update", "--package", str(package),
-    ]
+    assert "管理员决定" in last and "--package" not in last and str(prefix) not in last and package.name not in last
 
 
 @pytest.mark.parametrize(("prefix", "package"), [
@@ -151,7 +148,7 @@ def test_check_explains_export_without_starting_rollback(monkeypatch, capsys, tm
 def test_check_omits_command_if_paths_are_uncertain(monkeypatch, capsys, prefix, package):
     lines = _offline_refusal(monkeypatch, capsys, Path(prefix), Path(package)).splitlines()
     assert len(lines) == 3
-    assert "去掉 --check" in lines[-1] and "export-back" in lines[-1]
+    assert "--check" not in lines[-1] and "export-back" in lines[-1] and "管理员决定" in lines[-1]
     assert all("/" not in line and line.isprintable() for line in lines)
 
 

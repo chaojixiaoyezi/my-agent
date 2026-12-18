@@ -90,22 +90,31 @@ def _check_memory_index(checks: list[dict], suggestions: list[str], memory_count
 
 
 def _check_content_files(checks: list[dict], suggestions: list[str], missing_files: list, limit: int) -> None:
+    from ..agent.local_storage.body_chunks import body_read_issue
+
     broken = any(isinstance(item, dict) and "reason" in item for item in missing_files)
+    # 终端只打印 check.message，不打印 details；只列已知原因，不复制明细里的记录或文件路径。
+    issues = {}
+    for item in missing_files:
+        reason = item.get("reason") if isinstance(item, dict) else None
+        if why := body_read_issue(reason):
+            issues[reason] = why
+    summary = "；".join(f"{why}（{reason}）" for reason, why in issues.items())
     _add_doctor_check(
         checks,
         DoctorCheckRequest(
             name="local_store_content_files",
             ok=not missing_files,
             severity="P1",
-            message=(f"LocalStore 正文缺失或完整性校验失败 {len(missing_files)} 条。" if broken
+            message=(f"LocalStore 正文缺失或完整性校验失败 {len(missing_files)} 条。{summary}" if broken
                      else f"LocalStore 正文文件缺失 {len(missing_files)} 条。"),
             details={"missing": missing_files},
         ),
     )
     if broken:
-        suggestions.append("保留当前数据库及备份，按 missing 中的原因码核对原始正文；不要用预览覆盖全文。")
+        suggestions.append("系统不会用预览覆盖全文；管理员可决定是否核对原件或备份。")
     elif missing_files:
-        suggestions.append("运行 `my-agent local-rebuild --reset` 从原始文件事实源重建索引。")
+        suggestions.append("系统没有在本次检查中重建索引；若原始文件仍在，管理员可决定是否安排重建。")
 
 
 def _check_gateway_queue(checks: list[dict], suggestions: list[str], ctx: GatewayQueueCheckContext) -> None:

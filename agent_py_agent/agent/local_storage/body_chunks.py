@@ -48,10 +48,24 @@ def row_revision(row):
     return hashlib.sha256(json.dumps([row[k] for k in _VERSION_FIELDS]).encode()).digest()
 
 
+# 只展示代码中声明的正文核验原因，不能把异常原文或未知记录字段带到诊断输出。
+_BODY_READ_ISSUES = {
+    "LS_BODY_SCHEMA_UNSUPPORTED": "系统不支持这份正文的存储格式",
+    "LS_BODY_REVISION_MISMATCH": "正文和记录的版本不一致",
+    "LS_BODY_CHUNK_MISSING": "正文缺少一部分",
+    "LS_BODY_HASH_MISMATCH": "正文与保存的长度或校验值不符",
+}
+
+
+def body_read_issue(reason):
+    return _BODY_READ_ISSUES.get(reason) if isinstance(reason, str) else None
+
+
 class BodyReadError(ValueError):
     def __init__(self, reason):
         self.reason = reason
-        super().__init__(f"{reason}: 数据库正文未通过一致性核验，不能用预览替代；请从原始文件或备份恢复该记录。")
+        why = body_read_issue(reason) or "正文未通过完整性核验"
+        super().__init__(f"{reason}: {why}，系统不会用预览代替全文；管理员可决定是否核对原件或备份。")
 
 
 @dataclass(frozen=True, slots=True)

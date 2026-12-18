@@ -542,8 +542,8 @@ class TempAttemptsExhausted(OwnerStateError):
     def __init__(self, paths):
         super().__init__("OWNER_STATE_EXPORT_TEMP_ATTEMPTS_EXHAUSTED")
         self.decision = (f"本项暂存名已用尽，当前留下 {len(paths)} 个未登记的暂存件（用户目录内：{'、'.join(paths)}）。"
-                         "为避免误删，已保留，未删除。请管理员先释放磁盘空间，再运行同一条回退命令；"
-                         "如果仍出现此提示，请将状态输出发给维护人员。")
+                         "这些文件已保留，未删除；仅释放磁盘空间也不能让同一批次取得新名字，"
+                         "管理员可暂缓回退，将这条状态输出交给维护人员核查。")
         self.args = (f"{self.code}：{self.decision}",)
 
 
