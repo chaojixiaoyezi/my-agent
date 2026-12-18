@@ -1518,8 +1518,28 @@ def _seed_terminal_cohort(paths, db, name):
             db.execute("INSERT OR IGNORE INTO terminal_cohort VALUES(?,?,0)", (name, terminal["completed_at"]))
 
 
+def _new_native_stream(db, terminal, stream, streams, new_stream_since, result):
+    """非 sealed_v1 请求（飞书等）的终态流：只收本版启用后受理、且全根只有这一份的流。"""
+    if new_stream_since is None:
+        return False
+    accepted = terminal.get("created_at") or terminal.get("submitted_at")
+    if type(accepted) not in (int, float) or not math.isfinite(accepted):
+        return False
+    activated = new_stream_since()
+    if activated is None or accepted < activated:
+        return False
+    # 读者先试全部松散候选再按 done、failed、responses 查冷段；另一位置还有松散件或已发表件时，
+    # 移走这一份会换掉读到的内容，全部保持原样。
+    others = [directory for directory in _COHORT_STREAMS
+              if (directory, stream) not in streams and db.execute(_ROW, (directory, stream)).fetchone() is not None]
+    if len(streams) != 1 or others:
+        result["cohort_streams_ambiguous"] += 1
+        return False
+    return True
+
+
 def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now, period, max_bytes, grace,
-                                   allow_unlink, unlink_guard, unlink_scope, result, replay):
+                                   allow_unlink, unlink_guard, unlink_scope, result, replay, new_stream_since=None):
     from .durable_commit import TERMINAL_COMMIT_TOKEN
     from .io import gateway_terminal_references_drained
     from .owner_retention import (
@@ -1561,7 +1581,11 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
 
     stream = f"{request_id}.chunks.jsonl"
     streams = [(directory, stream) for directory in _COHORT_STREAMS if _present(paths.root / directory / stream)]
-    replayable = bool(streams) and supports_sealed_chunk_replay(terminal)
+    sealed = supports_sealed_chunk_replay(terminal)
+    # 非 sealed_v1 的新流经同一发表、验读、删除路径；当前版和 1208 从冷段读回，1117 看不到（主人已接受）。
+    native = bool(streams) and not sealed and _new_native_stream(db, terminal, stream, streams, new_stream_since,
+                                                                   result)
+    replayable = bool(streams) and (sealed or native)
     # 引用复核以原生命周期证明为前置条件，旧写者尚未退出时保持松散流。
     drained = replayable and gateway_terminal_references_drained(paths, request_id, terminal)
     targets = [] if stream_only else [(directory, name) for directory in _COHORT_PROJECTIONS]
@@ -1614,13 +1638,14 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
             # 1203 的 sealed_v1 客户端只读旧 locator。已在新段的流须由原写口补封并回读后才能移走。
             uncovered_streams = {}
             for parts, snapshot in snapshots:
-                if parts[-1] != stream:
+                # 只有 sealed_v1 客户端按旧定位器回放；新流不另写逐请求回执。
+                if parts[-1] != stream or not sealed:
                     continue
                 relative = "/".join(parts)
-                sealed = _lookup_legacy_sealed_receipt(paths, relative, deadline=None)
-                if sealed == snapshot.content:
+                legacy_copy = _lookup_legacy_sealed_receipt(paths, relative, deadline=None)
+                if legacy_copy == snapshot.content:
                     continue
-                if sealed is not None:
+                if legacy_copy is not None:
                     raise DataCorruptionError("gateway_legacy_chunk_replay_conflict")
                 uncovered_streams[parts] = 2 * len(snapshot.content) + 512  # 含 base64 与回执头的保守上界。
             # 即使旧文件已经不存在，冻结时也保留 cohort 与回合锁的清退责任。
@@ -1753,8 +1778,12 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                                           loose_grace_seconds: float = 0.0,
                                           now: float | None = None,
                                           allow_unlink: bool = True,
-                                          unlink_guard: Callable[[float | None], AbstractContextManager[bool]] | None = None) -> dict:
-    """每片保存目录续点。首次发表时间决定宽限期，源文件 mtime 不参与计算。"""
+                                          unlink_guard: Callable[[float | None], AbstractContextManager[bool]] | None = None,
+                                          new_stream_since: Callable[[], float | None] | None = None) -> dict:
+    """每片保存目录续点。首次发表时间决定宽限期，源文件 mtime 不参与计算。
+
+    new_stream_since 返回本户启用这一版的时刻：此后受理的非 sealed_v1 请求，其终态流随同一 cohort 发表后移走。
+    """
     timestamp = time.time() if now is None else now
     cold_segment_bucket(period, timestamp)
     if (min(max_entries, max_ms, max_bytes, unlink_grace_seconds) < 0
@@ -1763,7 +1792,8 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
         raise ValueError("invalid_gateway_terminal_slice_budget")
     deadline = time.monotonic() + max_ms / 1000
     result = dict(scanned_entries=0, packed=0, unlinked=0, cohort_packed=0, cohort_unlinked=0, cohort_replay_published=0,
-                  cohort_streams_retained_for_legacy_limit=0, skipped=0, errors=[], complete=False)
+                  cohort_streams_retained_for_legacy_limit=0, cohort_streams_ambiguous=0, skipped=0, errors=[],
+                  complete=False)
     if not max_entries or not max_ms:
         return result
     # 只有成对终态才合并；孤立 response 始终留给原请求恢复链。
@@ -1826,6 +1856,16 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                 sum(costs.values()) for costs in replay_pending.values()
             )}
 
+            stream_since = None
+            if new_stream_since is not None:
+                # 启用时刻只在遇到到期的非 sealed_v1 流时读，同一片只读一次；空闲片不读。
+                since_cache = []
+
+                def stream_since():
+                    if not since_cache:
+                        since_cache.append(new_stream_since())
+                    return since_cache[0]
+
             def retire_cohort(name, stream_only):
                 # 截止时间只控制准入。单请求的段帧、展示件和流都有数量和大小上限，
                 # 已准入的请求可以完成验读和发表，避免大件每片都从头读。
@@ -1842,7 +1882,8 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                                                            now=timestamp, period=period, max_bytes=max_bytes,
                                                            grace=unlink_grace_seconds, unlink_guard=unlink_guard,
                                                            allow_unlink=allow_unlink, unlink_scope=unlink_scope,
-                                                           result=result, replay=replay)
+                                                           result=result, replay=replay,
+                                                           new_stream_since=stream_since)
                 except (ValueError, TypeError, OSError, sqlite3.Error, DataCorruptionError) as exc:
                     if not _cohort_replay_transient(exc):
                         result["errors"].append({"path": f"requests/terminal/{name}", "reason": str(exc),

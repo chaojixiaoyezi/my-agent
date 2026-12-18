@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import heapq
 import json
@@ -3754,6 +3755,33 @@ def _compact_legacy_slice(kind, source, options, *, still_idle):
     return pack(source, **options) if still_idle() else None
 
 
+# 读不到见证就是这一版尚未在本户启用；读忙和出生竞态按暂时故障交还终态片，cohort 行留到下一轮重验。
+_OWNER_STATE_TRANSIENT_CODES = frozenset({"OWNER_STATE_READ_BUSY", "OWNER_STATE_WITNESS_MISSING"})
+
+
+def owner_storage_activated_at(owner_root: Path) -> float | None:
+    """本户启用这一版存储的时刻：已确认 K0 见证下 owner_state meta 最早的 imported_at（秒）。
+
+    见证由首个域导入发布（agent/user_space/owner_state.py:_activate，meta.imported_at 见同文件建表处），
+    回退再升级沿用同一 owner_state，最早时刻不变。没有见证时返回 None：网关终态流按旧存量保持原样。
+    """
+    from ..agent.user_space import owner_state
+
+    try:
+        with owner_state._owner(owner_root) as owner:
+            ticket = owner_state._confirmed_file_row_ticket(owner)
+            with owner_state._file_row_snapshot(owner, ticket, blocking=False) as db:
+                row = db.execute("SELECT MIN(imported_at) FROM meta").fetchone()
+    except owner_state.OwnerStateError as exc:
+        if exc.code in _OWNER_STATE_TRANSIENT_CODES:
+            raise BlockingIOError(errno.EAGAIN, "owner_storage_activation_busy") from exc
+        return None
+    except ValueError:
+        return None
+    value = row[0] if row else None
+    return float(value) if type(value) in (int, float) and math.isfinite(value) and value > 0 else None
+
+
 class _GatewayStorageMigrationController:
     """READY 后在同一车道推进 owner 归档、老文件合包及 Gateway 自身终态。"""
 
@@ -3807,6 +3835,7 @@ class _GatewayStorageMigrationController:
         self._domains = set()
         self._legacy_sweeps = OrderedDict()
         self._archive_prefixes = OrderedDict()
+        self._stream_since: dict[Path, float] = {}
 
     def _policy(self, pack_ready):
         from ..agent.runtime_db.schema import RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION
@@ -4140,6 +4169,15 @@ class _GatewayStorageMigrationController:
             return None
         return candidate
 
+    def _new_stream_since(self, owner_root: Path) -> float | None:
+        """本户启用这一版的时刻；启用后不再变，读到即缓存。只在终态片遇到到期的非 sealed_v1 流时调用。"""
+        cached = self._stream_since.get(owner_root)
+        if cached is None:
+            cached = owner_storage_activated_at(owner_root)
+            if cached is not None:
+                self._stream_since[owner_root] = cached
+        return cached
+
     def _pack_slice(self, kind, source) -> bool | None:
         from ..agent.settings.live_switches import refresh_live_switches
         from ..agent.user_space.storage_migration import (
@@ -4183,6 +4221,8 @@ class _GatewayStorageMigrationController:
                 owner_root = self._host_pack_owner_root(source)
                 options["allow_unlink"] = owner_root is not None and legacy_segment_owner_allows_unlink(owner_root)
                 options["loose_grace_seconds"] = config.gateway_terminal_loose_grace_seconds
+                if owner_root is not None:
+                    options["new_stream_since"] = lambda: self._new_stream_since(owner_root)
 
             def unlink_guard(packed_at):
                 # 新格式没有旧件冷静期，仍须持同一最新 owner 授权直到删除提交。
