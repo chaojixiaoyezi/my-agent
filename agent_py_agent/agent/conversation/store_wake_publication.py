@@ -461,8 +461,12 @@ def root_wake_pending(storage, roots, ignore_id, limit):
                     raise WakeIndexRepairRequired('wake root locator page incomplete')
                 signal = _read_existing_identity(storage, wake_id)
                 if signal is None and str(key or "").startswith("scheduler-run:"):
-                    # 残留的根定位可能指向已结算、已打包的调度轮次：读打包件，仍按原件核身份。
-                    signal = _packed_handled(storage, wake_id)
+                    # 残留的根定位可能指向已结算、已打包的调度轮次：读打包件，仍按原件核身份；
+                    # 读不了与原件缺失同样要求修索引（重建只按原件取源，会去掉这条残留）。
+                    try:
+                        signal = _packed_handled(storage, wake_id)
+                    except DataCorruptionError as exc:
+                        raise WakeIndexRepairRequired('wake root locator packed record unreadable') from exc
                 if signal is None and key:
                     record = _read_record(storage.wake_dedupe_path(thread_id, key))
                     if record and _is_retired_wake_receipt(record):

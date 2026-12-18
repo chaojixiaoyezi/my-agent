@@ -253,14 +253,17 @@ def test_settled_new_runs_leave_no_loose_wake_ledgers(tmp_path, monkeypatch, cha
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_publication_and_dispatch_never_open_the_packed_ledgers(tmp_path, monkeypatch, channel):
     """热路径不开 owner_state：本户已有打包件后，新一轮的派发、发布安装、领取、结账和确认，以及普通键的回执，
-    一次也不去读打包账；只有已结算轮次的回执读口和残留的根定位才读，读回与原件一样。"""
+    一次也不去读打包账；只有已结算轮次的回执读口和残留的根定位才读，读回与原件一样；读不了时显式报错。"""
+    import errno
     import importlib
 
     from agent_py_agent.agent import user_space
     from agent_py_agent.agent.conversation.store_wake_publication import (
+        WakeIndexRepairRequired,
         register_task_locator,
         root_wake_pending,
     )
+    from agent_py_agent.agent.runtime_errors import DataCorruptionError
 
     env = _home(tmp_path, channel)
     sched = _Sched(env, monkeypatch)
@@ -292,6 +295,16 @@ def test_publication_and_dispatch_never_open_the_packed_ledgers(tmp_path, monkey
     signal = published_signal(storage, sched.thread, f"scheduler-run:{run}")
     register_task_locator(storage, signal)
     assert root_wake_pending(storage, (run,), "", 64) is False
+
+    # owner_state 一时读不了：回执读口与原件坏账一样报错（不当成空账、不当成未发布）；根定位要求修索引。
+    def unreadable(path):
+        raise OSError(errno.EIO, "owner_state busy")
+
+    monkeypatch.setattr(user_space, "read_packed_wake_record", unreadable)
+    with pytest.raises(DataCorruptionError, match="unreadable"):
+        published_signal(storage, sched.thread, f"scheduler-run:{run}")
+    with pytest.raises(WakeIndexRepairRequired):
+        root_wake_pending(storage, (run,), "", 64)
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
