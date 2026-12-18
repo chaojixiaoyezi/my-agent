@@ -52,7 +52,7 @@ assert 'agent_py_agent.agent.gateway_parts.gateway_history_index' not in sys.mod
 def test_history_lanes_append_without_reordering_existing_eviction_lanes():
     actual_order = storage_lanes.LANE_EVICTION_ORDER
     assert actual_order == (*_ORIGINAL_EVICTION_ORDER, *_HISTORY_LANES, "usage_sources",
-                            "global_indexes", "task_call_telemetry", "thread_index")
+                            "global_indexes", "task_call_telemetry", "thread_index", "outbox_delivery")
 
 
 def test_history_registration_reduces_unbound_kinds_through_real_dispatch(tmp_path):

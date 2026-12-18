@@ -75,7 +75,7 @@ LANE_EVICTION_ORDER = (
     "display_archives", "conversation_messages", "compact_checkpoints", "local_events",
     "conversation_ledgers", "tool_outputs", "subagents", "asset_auxiliary",
     "session_task_payloads", "process_sessions", "runtime_history", "gateway_history", "gateway_input_refs", "usage_sources",
-    "outbox_delivery", "global_indexes", "task_call_telemetry", "thread_index",
+    "global_indexes", "task_call_telemetry", "thread_index", "outbox_delivery",
 )
 # 回执必须提供的计量和续点字段。
 _RECEIPT_REQUIRED = ("cursor", "complete", "items", "bytes")
