@@ -761,7 +761,10 @@ def build_retention_plan(
     scan_budget: RetentionScanBudget | None = None,
     scan_cursor: dict | None = None,
     config: object | None = None,
+    checkpoint_pin_changes: bool = True,
 ) -> MemoryRetentionReport:
+    # 只有显式带预算和续点的扫描才可在来源变化处额外交回控制；普通计划只受原预算限制。
+    checkpoint = checkpoint_pin_changes and scan_budget is not None and scan_cursor is not None
     if scan_budget is None:
         scan_budget = RetentionScanBudget.default(config)
         # 普通dry-run也沿同一有界主链路；未提供游标时仅借用同owner活跃投影的私有续点。
@@ -806,6 +809,7 @@ def build_retention_plan(
         scan_budget=scan_budget,
         scan_cursor=deepcopy(scan_cursor) if scan_budget is not None and isinstance(scan_cursor, dict) else {},
         config=config,
+        checkpoint_pin_changes=checkpoint,
     )
     context.policy_fingerprint = fingerprint
     context.requested_roots = tuple(dict.fromkeys((*(Path(root).absolute() for root in conversation_roots),
@@ -847,6 +851,7 @@ class _RetentionScanContext:
     pin_projection: object = None
     requested_roots: tuple[Path, ...] | None = None
     policy_fingerprint: str = ""
+    checkpoint_pin_changes: bool = False
     # 过期会话是否已被后台整理读完的判定材料（提取是否开启、逐会话游标、排除名单），首次用到时读一次，本轮共用。
     curator_facts: tuple | None = None
     curator_pins: _RetentionPins | None = None
@@ -2735,9 +2740,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             self.inventory_discovered = True
         while True:
             if self._stale_readable():
-                # A short reread can finish (or raise) in the same slice and erase its cause.
-                # Only a planning cursor needs this boundary. Execution keeps its original budget.
-                if self._change_unreported and self.retry_units and self.context.discovery_context is not None:
+                # The active caller, not the cached projection's creator, chooses whether to observe this boundary.
+                if (self._change_unreported and self.retry_units and self.context.discovery_context is not None
+                        and self.context.checkpoint_pin_changes):
                     yield _PIN_RETRY_CHECKPOINT
                 yield from self._retry_stale(policy)
                 continue

@@ -133,6 +133,8 @@ class MemoryRetentionService:
             scan_budget=scan_budget,
             scan_cursor=scan_cursor,
             config=self.config,
+            # 交付可执行的计划；即使 apply 带续点，也须在原有余量内先完成重读。
+            checkpoint_pin_changes=False,
         )
 
     # LLM: None保原锁内plan/apply；callback长扫描门外、逐写短提交；始终预算扫描并透传同config，续点仅在同锁或原提交门保存。
