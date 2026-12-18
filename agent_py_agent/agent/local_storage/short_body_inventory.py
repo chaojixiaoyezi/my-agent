@@ -10,16 +10,10 @@ from ..common.nofollow_fs import open_directory_beneath
 from .body_chunks import row_revision as version
 from .records import SHORT_BODY_CURSOR, complete_preview, managed_body
 from .schema import _read_local_state, _write_local_state
+from .short_body_schema import DUE_SCHEMA as _DUE_SCHEMA
+from .short_body_schema import INVENTORY_SQL
 from .short_body_ticket import CLOSED_KEY
 from .short_body_ticket import EXPORT_KEY as EXPORT_KEY
-
-# This namespace belongs to the epoch that created its inventory. A hint or its absence
-# never supplies a record, write ticket, pending intent or positive restore witness.
-_DUE_SCHEMA = {
-    "maintenance_short_body_due": "CREATE TABLE maintenance_short_body_due("
-        "rid INTEGER PRIMARY KEY, version BLOB NOT NULL, due REAL NOT NULL, reason TEXT NOT NULL)",
-    "maintenance_short_body_due_at": "CREATE INDEX maintenance_short_body_due_at ON maintenance_short_body_due(due)",
-}
 
 
 class DueLayoutChanged(ValueError):
@@ -62,8 +56,7 @@ def owed(conn, now):
 
 def start(conn, cursor):
     # 绝不领用上代遗留的表。和首个游标一起提交；影子重建随 local.db 复制。
-    conn.execute("""CREATE TABLE maintenance_short_bodies(
-        rid INTEGER PRIMARY KEY, version BLOB NOT NULL, present TEXT)""")
+    conn.execute(INVENTORY_SQL)
     start_due(conn, cursor)
     conn.execute("DELETE FROM metadata WHERE key=?", (CLOSED_KEY,))
     cursor.update(inventory=1, entries=0, skipped={}, samples={})
