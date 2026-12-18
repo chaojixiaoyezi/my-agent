@@ -111,6 +111,8 @@ _CONTEXT_BUNDLE_LATEST_PREFIX = "latest_context_bundle"
 _TRASH_COMMIT_PENDING = ".retention-pending"
 _TRASH_PURGE_PAYLOAD = ".retention-purge-payload"
 _PIN_CURSOR_KEY = "pins:projection"
+# 规划器须先交出真实失效原因，再重读该单元；不是工作量，也不是发布许可。
+_PIN_RETRY_CHECKPOINT = object()
 _PIN_BUILDS = OrderedDict()
 _PIN_BUILDS_LOCK = threading.Lock()
 _CURRENT_PIN_BUILDS = OrderedDict()
@@ -1141,6 +1143,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.full_pages = False
         self.retired = []
         self.last_change = None
+        self._change_unreported = False
         self.validated = 0
         self.pacing_invalidations = OrderedDict()
         self.pacing_settled = set()
@@ -1238,6 +1241,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 self.value, self.pending = self.pending[0], None
                 self.phase = "discovery"
                 self.published = True
+                break
+            if entries is _PIN_RETRY_CHECKPOINT:
                 break
             self.progress_steps += 1
             self.budget.charge(entries=1 if entries is None else entries)
@@ -1904,6 +1909,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         unit.state = "hot" if not incremental and unit.failures >= _PIN_UNIT_HOT_ATTEMPT_COUNT else "stale"
         self.retry_units.add(unit.key)
         self.last_change = unit.kind
+        self._change_unreported = True
         path = invalidation or next(iter(paths or unit.primary), None)
         source = self._pacing_source(path)
         if source:
@@ -2729,6 +2735,10 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             self.inventory_discovered = True
         while True:
             if self._stale_readable():
+                # A short reread can finish (or raise) in the same slice and erase its cause.
+                # Only a planning cursor needs this boundary. Execution keeps its original budget.
+                if self._change_unreported and self.retry_units and self.context.discovery_context is not None:
+                    yield _PIN_RETRY_CHECKPOINT
                 yield from self._retry_stale(policy)
                 continue
             self.phase = "verify"
@@ -3070,6 +3080,7 @@ def _budgeted_pin_projection(context):
                 "pacing": snapshot.pacing(stale or hot),
                 **({"changed": snapshot.last_change} if snapshot.last_change else {}),
             }
+            snapshot._change_unreported = False  # The natural budget boundary may already have reported it.
     except (CandidateStoreCorruptError, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         with _PIN_BUILDS_LOCK:
             _unregister_pin_build(owner, snapshot)
