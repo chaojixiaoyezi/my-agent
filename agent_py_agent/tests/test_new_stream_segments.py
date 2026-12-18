@@ -321,6 +321,33 @@ def test_writer_that_loses_its_tail_opens_a_new_part_without_error(tmp_path, cat
     assert [reader.read(k, "1").key for k in ("a", "b", "c")] == ["a", "b", "c"]
 
 
+@pytest.mark.parametrize("point", ["before_verify", "after_verify"])
+def test_writer_whose_tail_is_adopted_while_it_closes_moves_on(tmp_path, catalog, monkeypatch, point):
+    # 审查 C（1244a8391）：本入口收尾旧片时另一入口按 _resume 接手了这片；本入口不报错，另开下月新片。
+    first = _store(tmp_path, catalog)
+    first.append(_event("a"))
+    second = _store(tmp_path, catalog)
+    fired = []
+    real_verify = segment_store._verify_part
+
+    def verify(root, row):
+        if fired:
+            return real_verify(root, row)
+        fired.append(point)
+        if point == "before_verify":
+            second.append(_event("b", START + 1))
+            return real_verify(root, row)
+        result = real_verify(root, row)
+        second.append(_event("b", START + 1))
+        return result
+
+    monkeypatch.setattr(segment_store, "_verify_part", verify)
+    first.append(_event("next-month", START + 32 * DAY))
+    assert fired == [point]
+    reader = _store(tmp_path, catalog)
+    assert [reader.read(k, "1").key for k in ("a", "b", "next-month")] == ["a", "b", "next-month"]
+
+
 def test_two_process_writers_overlap_on_distinct_parts(tmp_path, catalog):
     with subprocess.Popen(_command(tmp_path, "left")) as left, subprocess.Popen(_command(tmp_path, "right")) as right:
         assert left.wait(timeout=25) == right.wait(timeout=25) == 0

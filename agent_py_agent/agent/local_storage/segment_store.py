@@ -159,9 +159,15 @@ class SegmentStore:
                         and old["committed_end"] + length <= self.policy.cap_bytes):
                     prior = old
                 else:
-                    _verify_part(self.root, old)
-                    with _transaction(self.db):
-                        _cas(self.db, old, "state='closed'")
+                    try:
+                        _verify_part(self.root, old)
+                        with _transaction(self.db):
+                            _cas(self.db, old, "state='closed'")
+                    except SegmentError:
+                        # 另一入口已按 _resume 接手这片（状态或代次已变）：不再归本入口收尾，照常另开或续写。
+                        now = self._part(segment)
+                        if now is None or (now["state"], now["epoch"]) == (old["state"], old["epoch"]):
+                            raise
         if prior is None:
             resumed = self._resume(bucket, source_time, length)
             if resumed is not None:
