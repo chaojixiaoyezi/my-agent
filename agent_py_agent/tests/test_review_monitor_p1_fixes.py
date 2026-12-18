@@ -1,0 +1,130 @@
+"""Storage-only reviews of late task edits. All originals live in this test's own fixture."""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from agent_py_agent.agent.common.json_io import locked_json_path
+from agent_py_agent.agent.conversation import store_tasks
+from agent_py_agent.agent.conversation.models import ThreadTaskLink
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.local_storage.segment_store import SegmentStore, initialize_segments
+from agent_py_agent.agent.local_storage.stream_frames import SegmentRecord
+from agent_py_agent.agent.user_space import task_record_pack as pack
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+
+_TASK = "tiles-a"
+_REF = {"message_id": "side-observer"}
+_CHANNELS = ("local/main", "feishu")
+
+
+def _task(tmp_path, channel):
+    identity = (OwnerIdentity.local_main() if channel == "local/main"
+                else OwnerIdentity.provider_user("feishu", "ou_monthly_review"))
+    root = Path(resolve_owner_home(tmp_path.resolve() / "synthetic", identity).home_dir)
+    store = ConversationStore(root / "conversations", initialize=False)
+    path = store.storage.task_path(_TASK)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    link = ThreadTaskLink("thread-monthly", _TASK, "count tiles", status="completed")
+    path.write_bytes(json.dumps(link.to_dict(), sort_keys=True).encode())
+    path.chmod(0o600)
+    return store, path
+
+
+# A second concrete writer re-materializes the *verified* bytes in a synthetic storage view,
+# then takes the ordinary continuation write path. It neither runs nor fakes production retirement.
+_OTHER_WRITER = """
+import json, sqlite3, sys
+from contextlib import closing
+from pathlib import Path
+from agent_py_agent.agent.common.json_io import locked_json_path, write_private_text_file_atomic_unlocked
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.local_storage.segment_store import SegmentStore
+root, record, catalog, archive, stream, key, revision, task, row = json.load(sys.stdin)
+path = Path(record)
+with closing(sqlite3.connect(Path(catalog).as_uri() + '?mode=ro', uri=True)) as db:
+    segment = SegmentStore(Path(archive), db, scope='review', stream=stream)
+    raw = segment.read(key, revision).payload
+with locked_json_path(path):
+    assert not path.exists()
+    write_private_text_file_atomic_unlocked(path, raw.decode(), ensure_parent_private=False, preserve_bytes=True)
+t = ConversationStore(Path(root), initialize=False).tasks
+changed = t.append_continuation_ref({"task_id": task, "row": row})
+assert changed and changed.continuation_refs == (row,)
+"""
+
+
+@pytest.mark.parametrize("channel", _CHANNELS)
+def test_earlier_absence_cannot_cancel_a_late_write_after_another_writer_put_the_record_back(
+        tmp_path, monkeypatch, channel):
+    store, path = _task(tmp_path, channel)
+    original = path.read_bytes()
+    archive, catalog = tmp_path / "independent-segment", tmp_path / "component.sqlite"
+    archive.mkdir(mode=0o700)
+    revision = pack._revision(path.stat(), original)
+    key = f"conversations/tasks/{path.name}"
+    with closing(sqlite3.connect(catalog)) as db:
+        initialize_segments(db)
+        seg = SegmentStore(archive, db, scope="review", stream=pack.TASK_RECORD_STREAM)
+        seg.append(SegmentRecord(key, revision, 1_700_000_000, original), source_stamp=revision)
+        assert seg.read(key, revision).payload == original
+
+    actual_update = store_tasks.update_json_file_atomic
+    attempts = 0
+    # Deterministic interleave at the ordinary atomic-update boundary. The first failure is emitted
+    # by the real require-existing read; no OSError, release witness, or returned payload is invented.
+    def interleave(target, updater, **opts):
+        nonlocal attempts
+        assert target == path
+        attempts += 1
+        if attempts != 1:
+            return actual_update(target, updater, **opts)
+        with locked_json_path(path):
+            path.rename(tmp_path / "unchanged-original")
+        try:
+            return actual_update(target, updater, **opts)
+        except FileNotFoundError:
+            repo = Path(__file__).resolve().parents[2]
+            proc = subprocess.run([sys.executable, "-B", "-X", "gil=0", "-c", _OTHER_WRITER],
+                                  cwd=repo, env={**{k: os.environ[k] for k in ("HOME", "MY_AGENT_HOME", "TMPDIR")},
+                                                 "PATH": os.defpath, "PYTHONPATH": str(repo), "PYTHONDONTWRITEBYTECODE": "1"},
+                                  input=json.dumps([str(path.parent.parent), str(path), str(catalog), str(archive),
+                                                    pack.TASK_RECORD_STREAM, key, revision, _TASK, _REF]),
+                                  capture_output=True, text=True, timeout=60)
+            assert proc.returncode == 0, proc.stderr[-1000:]
+            raise
+
+    monkeypatch.setattr(store_tasks, "update_json_file_atomic", interleave)
+    try:
+        changed = store.tasks.update_goal({"task_id": _TASK, "goal": "count blue tiles"})
+    except FileNotFoundError:
+        changed = None
+    result = store.tasks.load(_TASK)
+    assert (tmp_path / "unchanged-original").read_bytes() == original
+    assert result and result.status == "completed" and result.continuation_refs == (_REF,)
+    assert changed and result.goal == "count blue tiles" and attempts <= 2
+
+
+@pytest.mark.parametrize("channel", _CHANNELS)
+def test_missing_input_inside_an_already_started_updater_is_not_replayed(tmp_path, channel):
+    _, path = _task(tmp_path, channel)
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    callbacks = []
+    missing = tmp_path / "input-that-is-not-the-task"
+
+    def updater(record):
+        callbacks.append(record["task_id"])
+        missing.read_bytes()
+        return record
+
+    with pytest.raises(FileNotFoundError) as error:
+        store_tasks.update_task_link_file(path, updater)
+    assert Path(error.value.filename) == missing
+    assert callbacks == [_TASK] and (path.read_bytes(), path.stat().st_mtime_ns) == before
