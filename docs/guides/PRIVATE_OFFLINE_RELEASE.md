@@ -128,6 +128,7 @@ export PATH="$HOME/.local/bin:$PATH"
 - 严禁通过随意调大 owner 磁盘配额来掩盖可重建投影占用。
 - 严禁在旧版看到空结果或不确定终态后重新执行原业务副作用。
 - 严禁手工直接修改 `runtime.db` 的 `metadata.schema_generation` 等 schema 头字段。
+- 严禁删除 owner 下的 `archive/segments/` 与 `owner_state.sqlite3`：更新后的新回合在结算一小时后打包进去，回退到 1208 或 1117 时旧版看不到这些新回合（只显示找不到，不报错、不重跑、不重发），更新前的旧回合照常可见；重新升级后新版全部读回。
 
 根据是否需要保留升级后产生的新写入，运维人员应严格按以下三条路径之一操作：
 

@@ -2493,7 +2493,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             state['candidate_read_index'] = report
             state['continuation_pending'] |= report['pending']
 
-    # 两阶段发布先保留散叶；导回合同未就绪时仅记录原因，不扫描、不打包、不延续空转。
+    # 本户启用后写的每轮上下文包和运行事实，结算满宽限后打包进本户月段；旧存量不打包。
+    # 一拍一页，自带启用时刻、升代门、保全和休息期。
     def advance_turn_file_pack(state):
         if not state_locked:
             return

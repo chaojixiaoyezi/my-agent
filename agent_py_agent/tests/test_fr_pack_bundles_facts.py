@@ -2,8 +2,8 @@
 
 只在测试临时根上用真实写者、真实 K0 见证、升代门和 owner 维护入口；不读宿主 home，不启动服务。
 红（基线）：结算回合过宽限并经 owner 维护后不留原件与锁，各读者答案逐字节不变；打包后
-export-back --all 按既有一句中文拒绝；30 拍维护每流每月只一片、新写者继续同一已发表尾片；导回交接门
-关着时全留原件，门开后才打包。
+export-back 不再因这两个流拒绝（主人 12-17：回退不导回，旧版看不到新回合）；30 拍维护每流每月只一片、
+新写者继续同一已发表尾片；导回交接门关着时全留原件，门开后才打包。
 绿（两边）：未结算/保全不打包；打包中途被杀后重跑不丢不重。
 """
 from __future__ import annotations
@@ -179,21 +179,20 @@ def test_settled_turns_leave_no_loose_bundle_or_fact_files(tmp_path, channel):
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
-def test_export_back_refuses_in_one_chinese_sentence_once_packed(tmp_path, channel):
-    from agent_py_agent.agent.user_space import fr_export
-    from agent_py_agent.agent.user_space.fr_export_state import Refusal
-    from agent_py_agent.cli.storage_export import _CAUSES
+def test_export_back_does_not_refuse_once_packed(tmp_path, channel):
+    from agent_py_agent.agent.user_space import fr_export, fr_export_state
 
     env = _env(tmp_path, channel)
     _turn(env, 0)
     _maintain(env, time.time() + GRACE + 60)
+    assert _per_turn_files(env) == [] and _lookup_rows(env)
     with state._owner(env.root) as owner:
         ticket = state._confirmed_file_row_ticket(owner)
-        with state._file_row_snapshot(owner, ticket) as db, pytest.raises(Refusal) as refused:
-            fr_export.collect(db, owner.key, ticket.epoch)
-    assert (refused.value.code, refused.value.domain) == ("EXPORT_DOMAIN_UNREGISTERED", "d_bundle")
-    message = _CAUSES[refused.value.code]
-    assert message.count("。") == 1 and message.endswith("。")
+        with state._file_row_snapshot(owner, ticket) as db:
+            # 不写 FileRows 标记：导回清点里没有这两个流，也不因已有分片拒绝。
+            assert all(row[4] not in ("d_bundle", "f_fact") for row in fr_export.journal.namespaces(db))
+            assert fr_export.collect(db, owner.key, ticket.epoch) == []
+            assert fr_export_state.has_rows(db) is False
 
 
 @pytest.mark.parametrize("channel", CHANNELS)

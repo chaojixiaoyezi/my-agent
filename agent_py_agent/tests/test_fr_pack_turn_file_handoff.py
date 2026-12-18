@@ -25,6 +25,9 @@ from agent_py_agent.agent.user_space.owner_resolver import (
 
 CHANNELS = ('local', 'feishu')
 FAMILIES = (('context_bundle', 'd_bundle'), ('runtime_fact', 'f_fact'), ('compact', 'compact_archive'))
+# 主人 12-17 22:2x：每轮上下文包与运行事实只打包新回合、回退不导回，不再阻止交接；compact 仍待导回器。
+REFUSED = (('compact', 'compact_archive'),)
+ACCEPTED = (('context_bundle', 'd_bundle'), ('runtime_fact', 'f_fact'))
 R1208 = '155d6e71a514093a82a6c9c988487b53176a606f'
 R1217 = '1c0e8c325dd6332915bf5089c6e300bef8e35d44'
 
@@ -60,7 +63,7 @@ def _put(root, db, stream, index=0):
 
 
 @pytest.mark.parametrize('channel', CHANNELS)
-@pytest.mark.parametrize(('stream', 'domain'), FAMILIES)
+@pytest.mark.parametrize(('stream', 'domain'), REFUSED)
 def test_preflight_refuses_physical_pack_before_counting_it_as_no_output(tmp_path, channel, stream, domain):
     paths = _home(tmp_path / 'data', channel)
     root = paths.owner_home_dir
@@ -80,7 +83,7 @@ def test_preflight_refuses_physical_pack_before_counting_it_as_no_output(tmp_pat
     assert not (root / 'owner_state.sqlite3').exists()
 
 
-@pytest.mark.parametrize(('stream', 'domain'), FAMILIES)
+@pytest.mark.parametrize(('stream', 'domain'), REFUSED)
 def test_catalog_refuses_authoritative_rows_without_an_fr_namespace(tmp_path, stream, domain):
     with closing(sqlite3.connect(':memory:')) as db:
         _schema(db)
@@ -90,6 +93,24 @@ def test_catalog_refuses_authoritative_rows_without_an_fr_namespace(tmp_path, st
             fr_export_state.has_rows(db)
         assert (refusal.value.code, refusal.value.domain) == ('EXPORT_DOMAIN_UNREGISTERED', domain)
         assert db.execute("SELECT count(*) FROM segment_catalog WHERE state='open'").fetchone() == (1,)
+
+
+@pytest.mark.parametrize('channel', CHANNELS)
+@pytest.mark.parametrize(('stream', 'domain'), ACCEPTED)
+def test_turn_file_packs_do_not_block_the_handoff(tmp_path, channel, stream, domain):
+    # 新回合的 D/F 分片留在原处、不导回；交接与容量盘点照常，分片字节不动。
+    paths = _home(tmp_path / 'data', channel)
+    root = paths.owner_home_dir
+    with closing(sqlite3.connect(':memory:')) as db:
+        _schema(db)
+        _put(root, db, stream)
+        part, = (root / 'archive').glob(f'segments/{stream}/*.jsonl')
+        before = (part.stat().st_ino, part.stat().st_mtime_ns, part.read_bytes())
+        assert not fr_export_state.has_rows(db)
+        empty = storage_handoff.export_capacity_plan((paths.root,), pending=False)
+        storage_handoff.stopped_capacity_plan((paths.root,), empty, pending=False)
+        assert before == (part.stat().st_ino, part.stat().st_mtime_ns, part.read_bytes())
+        assert db.execute('SELECT COUNT(*) FROM segment_lookup').fetchone() == (1,)
 
 
 @pytest.mark.parametrize('channel', CHANNELS)
@@ -270,9 +291,9 @@ def test_pending_release_keeps_every_new_canonical_leaf_and_no_pack(tmp_path, ch
     leaves = [paths.owner_home_dir / key for key in production_files['keys']]
     leaves.extend(path.with_name(path.name + '.lock') for path in leaves[:3])
     before = {p: (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns) for p in leaves}
-    # 不合成安装标记/主管授权；即便文件已过宽限，读者先行版也不退休原件。
+    # 不合成安装标记/主管授权：没有已确认的启用时刻就不打包，1208 写的旧件原样保留。
     step = pack_turn_files_slice(paths, {}, now=max(p.stat().st_mtime for p in leaves) + 2 * 86400)
-    assert step['reason'] == 'export_handoff_unavailable' and not step['pending']
+    assert step['reason'] in ('not_activated', 'legal_hold_or_policy') and not step['pending']
     assert not pass_wanted(paths)
     assert {p: (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns) for p in leaves} == before
     assert not (paths.owner_home_dir / 'archive/segments').exists()

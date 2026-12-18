@@ -3,7 +3,10 @@
 热路径照旧写原文件。打包只在已装版本通过存储升代门（同 K2a）且本户 K0 见证已确认时运行，
 次序固定：追加帧 → 发表定位 → 读回逐字节核对 → 持原锁、核 inode 后删原件，再删锁。任一步中断
 只留原件或已核的打包件；重跑按 (相对路径, 修订) 幂等，不重复追加。读者一律先读原件，缺失才读
-同一相对路径最新打包的版本；修订号带原元数据。精确导回未放行，本发行不退休原件。
+同一相对路径最新打包的版本；修订号带原元数据。
+
+只打包本户启用这一版存储之后才写的原件（owner_state meta 最早 imported_at，见 _activated_ns）；
+旧存量从不打包，原样留给新旧两版读。回退不导回：旧版看不到已打包的新回合，只报缺失（主人 12-17）。
 """
 from __future__ import annotations
 
@@ -23,14 +26,12 @@ from pathlib import Path
 from ..common.json_io import locked_json_path, terminal_json_path
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.safe_id import safe_id
-from ..contracts.pack_handoff import PENDING_PACK_HANDOFF
 from ..io.sqlite_scope import sqlite_owner_lane
 from ..local_storage.cold_segment_engine import file_stamp, unlink_verified_leaf
 from ..local_storage.segment_store import SegmentStore
 from ..local_storage.stream_frames import SegmentError, SegmentRecord
 from . import owner_state as k0
 from .home_layout import safe_task_slug
-from .owner_state_rows import Namespace, _head, _ns, _publish, _stage
 
 # 每轮上下文包与运行事实结算后，再等多久才由 owner 维护打包进本户月段并删除原件及其锁。
 TURN_FILE_PACK_GRACE_SECONDS = 3600
@@ -50,9 +51,6 @@ _BUNDLE_PARTS = ("memory_archive", "snapshots", "context_bundles")
 _FACT_PARTS = ("memory_archive", "runtime_facts")
 _SEGMENT_ROOT = "archive"
 _LATEST_PREFIX = "latest_context_bundle"
-# 打包域的 FileRows 标记：在导回器装好前让 export-back --all 按既有 UNREGISTERED 拒绝。
-DOMAINS = {BUNDLE_STREAM: "d_bundle", FACT_STREAM: "f_fact"}
-MARKER_WORKSPACE, MARKER_INCARNATION, MARKER_KEY = "owner", "segments.v1", "packed"
 _REVISION = re.compile(r"v1-(-?[0-9]+)-([0-7]{4})-([0-9a-f]{64})")
 _LATEST = ("SELECT revision FROM segment_lookup WHERE scope=? AND kind=? AND id=? "
            "ORDER BY packed_at DESC, revision DESC LIMIT 1")
@@ -217,13 +215,14 @@ def _revision(info, data):
     return f"v1-{info.st_mtime_ns}-{stat.S_IMODE(info.st_mode):04o}-{hashlib.sha256(data).hexdigest()}"
 
 
-def _read_leaf(root, parts, name, now):
-    """no-follow 读一个已过宽限的单链接普通文件；形状、时间或读取前后身份不符返回 None。"""
+def _read_leaf(root, parts, name, now, activated_ns):
+    """no-follow 读一个已过宽限、且写于本户启用之后的单链接普通文件；形状、时间或读取前后身份不符返回 None。"""
     limit = k0._OWNER_STATE_MAX_BYTES  # 导回单件上限；更大的原件留在原处。
     parent = open_directory_beneath(root, parts, require_dir_fd=True)
     try:
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit
+                or info.st_mtime_ns <= activated_ns
                 or info.st_mtime_ns > (now - TURN_FILE_PACK_GRACE_SECONDS) * 1_000_000_000):
             return None
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=parent)
@@ -297,8 +296,8 @@ def _newest_bundle(base):
 
 
 class _Page:
-    def __init__(self, now, deadline):
-        self.now, self.deadline = now, deadline
+    def __init__(self, now, deadline, activated_ns):
+        self.now, self.deadline, self.activated_ns = now, deadline, activated_ns
         self.entries = self.bytes = 0
         self.items: list[_Item] = []
         self.orphans: list[_Item] = []
@@ -325,8 +324,10 @@ def _bundle_discover(root, after, page, held):
     newest = _newest_bundle(base) if base.is_dir() else None
     keep = {f"{newest.parent.name}/{newest.name}", f"{newest.parent.name}/{newest.stem}.md"} if newest else set()
     after_day = after.partition("/")[0]
+    # 启用前一天及更早的日目录只有旧存量，不列目录；日名按本地或 UTC 都不早于这一天。
+    first_day = date.fromordinal(date.fromtimestamp(page.activated_ns / 1e9).toordinal() - 1).isoformat()
     for day, is_dir in _sorted_names(base):
-        if not is_dir or not _day(day) or day < after_day:
+        if not is_dir or not _day(day) or day < after_day or day < first_day:
             continue
         for name, _ in _sorted_names(base / day):
             key = f"{day}/{name}"
@@ -348,7 +349,7 @@ def _bundle_discover(root, after, page, held):
                 after = key
                 continue
             try:
-                read = _read_leaf(root, (*_BUNDLE_PARTS, day), name, page.now)
+                read = _read_leaf(root, (*_BUNDLE_PARTS, day), name, page.now, page.activated_ns)
                 if read is not None and name.endswith(".md"):
                     sibling = read_turn_file(base / day / (name[:-3] + ".json"))
                     bundle = _json(sibling.data) if sibling is not None else None
@@ -382,7 +383,7 @@ def _fact_discover(root, after, page, held):
         page.entries += 1
         parts = (*_FACT_PARTS, name)
         try:
-            read = _read_leaf(root, parts, "task.json", page.now)
+            read = _read_leaf(root, parts, "task.json", page.now, page.activated_ns)
         except FileNotFoundError:
             if os.path.lexists(facts / name / "task.json.lock") and not os.path.lexists(facts / name / "task.json"):
                 page.orphans.append(_Item(FACT_STREAM, parts, "task.json"))
@@ -423,11 +424,17 @@ def _main_granted(root):
         return bool(_catchup_grant(main, primary, require_ticket=False))
 
 
-def _ensure_marker(db, owner_key, epoch, stream):
-    namespace = Namespace(owner_key, MARKER_WORKSPACE, MARKER_INCARNATION, DOMAINS[stream], epoch)
-    ns, _ = _ns(db, namespace, create=True)
-    if _head(db, ns, MARKER_KEY) is None:
-        _publish(db, ns, MARKER_KEY, 0, _stage(db, ns, MARKER_KEY, 0, b"1", MARKER_INCARNATION.encode()))
+def _activated_ns(root):
+    """本户启用这一版存储的时刻：已确认见证下 owner_state meta 最早的 imported_at（纳秒）。
+
+    见证在首个域导入时才发布（owner_state._activate），之前没有可打包的新回合；回退再升级沿用同一
+    owner_state，最早时刻不变。没有见证、没有行或读不了都返回 None，不打包。"""
+    with k0._owner(root) as owner:
+        ticket = k0._confirmed_file_row_ticket(owner)
+        with k0._file_row_snapshot(owner, ticket, blocking=False) as db:
+            row = db.execute("SELECT MIN(imported_at) FROM meta").fetchone()
+    value = row[0] if row else None
+    return int(value * 1_000_000_000) if type(value) in (int, float) and value > 0 else None
 
 
 def _export_pending(db):
@@ -468,8 +475,6 @@ def _write_page(root, page):
 
     counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0}
     streams = {item.stream for item in page.items}
-    if any(item.stream in PENDING_PACK_HANDOFF for item in (*page.items, *page.orphans)):
-        return {**counts, "reason": "export_handoff_unavailable"}
     with k0._owner(root) as owner:
         # 门同 K2a：已装版本已升代、无导回令牌、无恢复待办、本户 K0 见证已确认；就用这张票开写。
         # 门读不了与门关同样处理：续点不动，宽限后再看。
@@ -484,9 +489,8 @@ def _write_page(root, page):
                 return {**counts, "reason": "export_pending"}
             k0._install_file_row_step(db)
             k0._install_segment_step(db)
-            for stream in sorted(streams):
-                _ensure_marker(db, owner.key, ticket.epoch, stream)
-            # 结构章与标记在同一短写事务；月段追加各用自己的短事务，不持写票做文件 I/O。
+            # 结构章在同一短写事务；月段追加各用自己的短事务，不持写票做文件 I/O。不写 FileRows
+            # 标记：回退不导回这两个流，export-back 不因它们拒绝。
             db.commit()
             stores = {stream: SegmentStore(root / _SEGMENT_ROOT, db, scope=owner.key, stream=stream)
                       for stream in streams}
@@ -522,6 +526,9 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
     """一次 owner 维护至多一页（先 D 后 F）。返回发布到 storage_maintenance.turn_file_pack 的有界状态。"""
     prior = prior if isinstance(prior, dict) else {}
     cursor = {key: prior[key] for key in ("bundle_after", "fact_after") if isinstance(prior.get(key), str)}
+    activated = prior.get("activated_ns")
+    if type(activated) is int and activated > 0:
+        cursor["activated_ns"] = activated
     rest = prior.get("resume_at")
     if type(rest) in (int, float) and rest > now:
         return {**cursor, "resume_at": rest, "pending": False}
@@ -530,14 +537,20 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
     def rest_for(seconds, reason, **extra):
         return {**cursor, "resume_at": now + seconds, "pending": False, "reason": reason, **extra}
 
-    if BUNDLE_STREAM in PENDING_PACK_HANDOFF or FACT_STREAM in PENDING_PACK_HANDOFF:
-        # 未有受支持的导回器时保持旧读者能读到的原件，不逐页造重复副本或退休原锁。
-        return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "export_handoff_unavailable")
     held = _held_task_ids(home)
     if held is None:
         return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "legal_hold_or_policy")
+    if "activated_ns" not in cursor:
+        # 启用时刻只取一次并随续点保存；还没启用的户一小时后再看，不扫目录。
+        try:
+            activated = _activated_ns(root)
+        except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError):
+            activated = None
+        if activated is None:
+            return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "not_activated")
+        cursor["activated_ns"] = activated
     # 先只读发现；有可打包件才在写页里核门（升代、导回、K0 见证），无件的整轮不碰运行库。
-    page = _Page(now, time.monotonic() + _TURN_FILE_PACK_PAGE_MS / 1000)
+    page = _Page(now, time.monotonic() + _TURN_FILE_PACK_PAGE_MS / 1000, cursor["activated_ns"])
     bundle_after, bundle_done = _bundle_discover(root, cursor.get("bundle_after", ""), page, held)
     fact_after, fact_done = cursor.get("fact_after", ""), False
     if bundle_done:
@@ -555,8 +568,10 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
             return rest_for(TURN_FILE_PACK_GRACE_SECONDS, reason)
     if bundle_done and fact_done:
         # 一轮走完：续点清零，到下一次宽限后的维护才再列目录。
-        return {"resume_at": now + TURN_FILE_PACK_GRACE_SECONDS, "pending": False, **counts}
-    return {"bundle_after": bundle_after, "fact_after": fact_after, "pending": True, **counts}
+        return {"activated_ns": cursor["activated_ns"], "resume_at": now + TURN_FILE_PACK_GRACE_SECONDS,
+                "pending": False, **counts}
+    return {"activated_ns": cursor["activated_ns"], "bundle_after": bundle_after, "fact_after": fact_after,
+            "pending": True, **counts}
 
 
 __all__ = [
