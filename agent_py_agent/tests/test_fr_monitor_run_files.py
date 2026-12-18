@@ -256,17 +256,19 @@ def test_a_crash_before_the_marker_is_saved_is_finished_by_the_next_pass(owner, 
     original = owner_maintenance._write_maintenance_result
 
     def crash(*args, **kwargs):
-        raise OSError("synthetic crash before the marker is saved")
+        # While this round's retention scan is still partial the run page waits and unlinks nothing
+        # (owner_maintenance._run_page_waits_for_scan); only the pass whose run page did unlink dies here.
+        if any(not lock.exists() for _, work in runs for lock in _locks(work)):
+            raise OSError("synthetic crash before the marker is saved")
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(owner_maintenance, "_write_maintenance_result", crash)
-    try:
-        owner_maintenance.run_owner_retention_if_due(owner.home, now=NOW.timestamp())
-    except OSError:
-        pass
+    with pytest.raises(OSError, match="synthetic crash"):
+        for _ in range(64):
+            owner_maintenance.run_owner_retention_if_due(owner.home, now=NOW.timestamp())
     # The crashed pass already unlinked locks, but its receipt was never written.
-    assert any(not lock.exists() for _, work in runs for lock in _locks(work))
     marker = Path(owner.home.owner_home_dir) / "data" / "maintenance.json"
-    assert not marker.exists() or "run_workspace_locks" not in json.loads(marker.read_text())
+    assert not marker.exists() or json.loads(marker.read_text()).get("run_workspace_locks", {}).get("retired", 0) == 0
     monkeypatch.setattr(owner_maintenance, "_write_maintenance_result", original)
     receipt = _maintain(owner.home)
     assert receipt["partial"] is False
