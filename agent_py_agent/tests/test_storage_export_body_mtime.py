@@ -42,17 +42,22 @@ def _row(store, rid, updated_at, *, flat=False):
     return row, path
 
 
+def _intent_connection():
+    # 7bb31275c 的正文读取复用调用方事务；意图登记替身也应显式声明已在事务内。
+    return Mock(spec_set=["execute", "commit", "in_transaction"], in_transaction=True)
+
+
 def _restore(store, rows, *, conn=None, pending=None):
     # 只替代意图登记的连接；正文路径、摘要、临时文件、发布与旁锁全部走真实回导。
     if conn is None:
-        conn = Mock(spec_set=["execute", "commit"])
+        conn = _intent_connection()
     short_body_export._restore_page(conn, store, rows, "batch", pending, True, hashlib.sha256(), {"restored": 0})
 
 
 def test_stamped_before_publish_and_resumed_per_row(store, monkeypatch):
     first, path = _row(store, 1, 1_700_000_000.1234567)
     second, flat = _row(store, 2, "1700000001.987654321", flat=True)
-    conn = Mock(spec_set=["execute", "commit"])
+    conn = _intent_connection()
     link = short_body_export._link
 
     def pause(fd, temp, name):
@@ -113,7 +118,7 @@ def test_unsupported_utime_keeps_write_time(store, monkeypatch, error):
 @pytest.mark.parametrize("code", [errno.EIO, errno.EPERM])
 def test_timestamp_error_stops_before_publication_then_resumes(store, monkeypatch, code):
     row, path = _row(store, 1, 1_700_000_000)
-    conn = Mock(spec_set=["execute", "commit"])
+    conn = _intent_connection()
     fs = SimpleNamespace(**vars(os))
     fs.utime = Mock(side_effect=OSError(code, "stub"))
     with monkeypatch.context() as step, pytest.raises(OSError) as failure:
