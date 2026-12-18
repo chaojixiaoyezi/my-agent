@@ -20,8 +20,6 @@ if TYPE_CHECKING:
     from ..agent.user_space.storage_export import ExportFence
 
 _STEPS = ("fast_stop", "discover", "export", "restore", "handoff")
-_NEXT_STEP = ("已停止的服务保持停止。下一步二选一：回退到旧版本，运行 my-agent update --package <旧版 .run 文件>；"
-              "不回退，运行 {commands} 恢复服务。")
 
 _MESSAGES = {
     "nothing_to_export": "没有待导回的用户。",
@@ -38,24 +36,24 @@ _MESSAGES = {
 
 # 只公开已定义的原因和固定记录名，不打印异常原文、主机路径或凭据。
 _CAUSES = {
-    "capacity_insufficient": ("数据所在磁盘空间或可建文件数不够导回：{numbers}。"
-                              "请先清理磁盘再回退；本次{actions}。"),
-    "EXPORT_DOMAIN_UNREGISTERED": "该归并域已有数据但未安装导回器；保留当前版本，补齐对应导回器后重试。",
-    "EXPORT_DOMAIN_CAPACITY_CHANGED": "原先核过容量的清单与冻结旧件不同；未放行，需重试同一批次并核实导回器。",
-    "EXPORT_DOMAIN_K7_MIRROR_MISMATCH": "K7 创建根镜像与权威侧车不符；未重写原件。保留当前版本，按原件核对并修复镜像后重试。",
-    "EXPORT_READBACK_SOURCE_MISSING": "本机缺少可核实的 {release} 版代码，无法验证为它写回的文件；请保留当前版本。",
-    "EXPORT_DOMAIN_READBACK": "该域未通过原版读取验证；保留当前版本并核对旧版读取器。",
-    "EXPORT_DOMAIN_CONFLICT": "原文件与冻结内容不同，未覆盖；请保留两份资料。原件经核对恢复为冻结版本后可续作。",
-    "EXPORT_DOMAIN_WATERMARK_CHANGED": "归并域身份、冻结水位或清单已变化；保留当前版本并核对原批次。",
-    "EXPORT_DOMAIN_INCOMPLETE": "分页导回或读回凭据不全，当前版本保留；重试同一批次。",
-    "EXPORT_DOMAIN_SOURCE_PENDING": "有尚未发表的来源，需由当前版本确认或撤回，再安排导回。",
-    "EXPORT_DOMAIN_SOURCE_UNKNOWN": "不能证明该域的提交范围；保留当前版本并核对原记录。",
-    "EXPORT_DOMAIN_GENERATION": "归并数据与当前存储代际不符；保留当前版本并核对迁移状态。",
-    "EXPORT_DOMAIN_PLAN_INVALID": "导回器未提供完整有界的旧布局清单；保留当前版本并修订导回器。",
-    "EXPORT_DOMAIN_TARGET_UNSUPPORTED": "该旧目标不在已实现的普通文件导回合同内；须先补齐专用导回器。",
-    "EXPORT_DOMAIN_OVERLAP": "不同导回项指定了同一旧位置，须核对归属；未允许交接。",
-    "EXPORT_DOMAIN_OUTPUT_UNVERIFIED": "不能确认导回件的字节或必要时间；须保留当前版本。",
-    "EXPORT_DOMAIN_REGISTRY": "导回器与域的登记不一致；保留当前版本，先修复登记。",
+    "capacity_insufficient": ("数据盘的空间或可建文件数不足：{numbers}；本次{actions}。"
+                              "管理员可暂缓回退，等容量充足后再决定是否继续。"),
+    "EXPORT_DOMAIN_UNREGISTERED": "当前版本还不支持把这类数据写回旧版，系统不会跳过它；管理员可暂缓回退。",
+    "EXPORT_DOMAIN_CAPACITY_CHANGED": "两次核对的文件清单不同，系统没有按旧清单继续；可保留当前版本，待清单稳定后再决定是否回退。",
+    "EXPORT_DOMAIN_K7_MIRROR_MISMATCH": "创建记录的副本与原文件不一致，系统没有改写原件；请保留当前版本，待两者核实一致后再回退。",
+    "EXPORT_READBACK_SOURCE_MISSING": "缺少可核实的 {release} 版读取程序，无法证明旧版能读这些文件；请保留当前版本。",
+    "EXPORT_DOMAIN_READBACK": "旧版本没能读回预期的数据，系统不会放行回退；请保留当前版本。",
+    "EXPORT_DOMAIN_CONFLICT": "已有文件与本批内容不同，系统不覆盖原件；请保留当前版本，待两份内容核实后再决定是否回退。",
+    "EXPORT_DOMAIN_WATERMARK_CHANGED": "数据或导回记录与本批开始时不同，系统不会沿用旧的检查结果；请保留当前版本。",
+    "EXPORT_DOMAIN_INCOMPLETE": "还有文件或核对记录未完成，系统没有交接；可保留当前版本，或选择继续核对同一批资料。",
+    "EXPORT_DOMAIN_SOURCE_PENDING": "还有未确认的写入，系统不会替原业务确认或撤回；请保留当前版本，等写入有明确结果后再回退。",
+    "EXPORT_DOMAIN_SOURCE_UNKNOWN": "系统无法确认哪些记录已正式保存，不会把有疑问的数据当作空数据；请保留当前版本。",
+    "EXPORT_DOMAIN_GENERATION": "数据的存储版本与本批不一致，系统不会交接给旧版；请保留当前版本。",
+    "EXPORT_DOMAIN_PLAN_INVALID": "旧版所需的文件清单不完整或不符合要求，系统不能据此交接；请保留当前版本。",
+    "EXPORT_DOMAIN_TARGET_UNSUPPORTED": "系统还不支持这种旧版文件的保存方式，不会强行写入；请保留当前版本。",
+    "EXPORT_DOMAIN_OVERLAP": "两个导回项目指向同一个旧文件位置，系统不会替你选一个覆盖；请保留当前版本。",
+    "EXPORT_DOMAIN_OUTPUT_UNVERIFIED": "写回的文件内容或时间没能核实，系统不会交给旧版；请保留当前版本。",
+    "EXPORT_DOMAIN_REGISTRY": "这类数据的处理程序与登记不一致，系统没有放行回退；请保留当前版本。",
     "service_config_unusable": "服务配置不可用，请管理员核对 gateway_workspace 和服务所属用户。",
     "gateway_record_unusable": "无法核实网关状态，请管理员检查 gateway.pid。",
     "adapter_record_unusable": "无法核实适配器或其飞书通道，请管理员检查 adapter.pid 和 adapter_state.json。",
@@ -131,13 +129,16 @@ def _cause(code, release=None):
 def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None, gateway="unchanged",
           pending=None, note="", retire=None, next_step="", capacity="", decision="", kept_temps=0, domain=None, release=None):
     text = _MESSAGES.get(reason, "已完成。")
+    if domain is not None and reason == "discover_failed":
+        # 域预检也在停服前；没有得到进程检查失败的证据。
+        text = "导回前的数据核对未通过。"
     payload = {"step": step, "reason": reason, "message": text}
     if code is not None:
         status = {"running": "网关正在运行。", "stopped": "网关已停服。", "unconfirmed": "网关状态未确认。",
                   "unchanged": "本次未操作网关，原状态未核实。"}[gateway]
         batch = {True: "有已冻结的导回批次。", False: "没有已冻结的导回批次。",
                  None: "未能确认是否有已冻结的导回批次。"}[pending]
-        closing = decision or "可选择重试同一命令，或保留当前版本。"
+        closing = decision or ("" if domain is not None else "管理员可选择暂缓，或在条件满足后继续本次导回。")
         if reason == "service_record_unusable":
             status = closing = ""
         elif reason == "discover_failed" and gateway == "unchanged":
@@ -465,16 +466,11 @@ class _Services:
 
 
 def _next_step(services):
-    """按本次停掉的服务给出补启命令，顺序和动作与 restore_plan 相同；没有记录时只给网关。"""
-    commands = []
-    for _name, _pid, action in services.restore_plan():
-        if action[:2] == ("gateway", "start"):
-            commands.append("my-agent gateway start")
-        elif action:
-            commands.append("my-agent " + " ".join(action))
-        elif services.unit:
-            commands.append(f"systemctl --user start {services.unit}")
-    return _NEXT_STEP.format(commands="，再运行 ".join(commands or ["my-agent gateway start"]))
+    """明示手动交接没有替管理员安装旧版，也没有自动恢复服务。"""
+    names = [name for name, _, _ in services.restore_plan()]
+    services_to_restore = "、".join(names) if names else "服务"
+    return ("已停止的服务保持停止。请管理员决定：回退到旧版本，"
+            f"或保留当前版本并安排恢复{services_to_restore}。")
 
 
 def _record_services(prefix, scope):
@@ -740,7 +736,7 @@ def _capacity_message(plan, *, stopped=False):
     """容量估算仅供本轮核对；不展示路径或底层异常。"""
     actions = "未导回、未安装" if stopped else "未停服、未导回、未安装"
     if plan is None:
-        why = f"无法核实数据所在磁盘的可用空间、可建文件数或待导回清单。请核实数据盘可读后重试；本次{actions}。"
+        why = f"无法核实数据所在磁盘的可用空间、可建文件数或待导回清单。本次{actions}。管理员可暂缓回退，等这次核对有结果后再决定是否继续。"
         return why, "导回容量：" + why
 
     def gb(size):

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import shlex
 from pathlib import Path
 
 from ..agent.common import installation_maintenance
@@ -22,21 +21,6 @@ def add_update_subcommand(sub: argparse._SubParsersAction) -> None:
     parser.set_defaults(func=cmd_update)
 
 
-def _rollback_command(prefix: Path, package: Path) -> str:
-    # 私有版启动器用 -m 启动，argv[0] 是模块而非启动器。只用安装标记已核实的前缀。
-    # 不再次展开 ~（可能读取环境），也不把它误拼成当前目录下的路径。
-    if not prefix.is_absolute() or (package.parts and package.parts[0].startswith("~")):
-        return ""
-    try:
-        path = package.absolute()
-    except OSError:
-        return ""
-    launcher = prefix / "bin/my-agent-preview"
-    if not path.is_absolute() or not str(launcher).isprintable() or not str(path).isprintable():
-        return ""
-    return shlex.join([str(launcher), "update", "--package", str(path)])
-
-
 def cmd_update(args, *, rehearsal=None) -> int:
     if rehearsal is not None:
         # 仅显式注入、无真实安装器的演练。参数解析器及真实安装路径均不提供此对象。
@@ -46,10 +30,10 @@ def cmd_update(args, *, rehearsal=None) -> int:
     if package := getattr(args, "package", None):
         check_only = bool(getattr(args, "check", False))
         reported = False
-        command = capacity = ""
+        capacity = ""
 
         def prepare(prefix):
-            nonlocal reported, command, capacity
+            nonlocal reported, capacity
             from .storage_export import package_scope
 
             try:
@@ -63,7 +47,6 @@ def cmd_update(args, *, rehearsal=None) -> int:
                 _, summary, plan = _capacity_check(scope)
                 if reason == "storage_export_required":
                     capacity = summary
-                    command = _rollback_command(prefix, package)
                 elif plan is not None and plan.deferred:
                     capacity = "\n" + summary
             if not check_only and reason in ("storage_export_required", "storage_wal_incomplete"):
@@ -86,8 +69,7 @@ def cmd_update(args, *, rehearsal=None) -> int:
             "storage_export_required": (
                 "storage_export_required：已有第三代运行库或待完成交接。本次只检查，未导回数据，未停服，未安装。\n"
                 f"{capacity} 存储切换完成后，预检总会停在这里。本次未验证能否回退，不代表回退会失败。\n"
-                "确认旧包可信并安排好停服后，正式回退会先自动导回数据（export-back），成功后再安装旧包。"
-                + (f"本安装的回退命令：{command}" if command else "核对启动器和旧包路径后，原命令去掉 --check。")
+                "请管理员决定是否安排停服回退；正式回退会先自动导回数据（export-back），成功后再安装已确认的旧包。"
                 if check_only else
                 "storage_export_required：已有第三代运行库或待完成交接，须由已安装的新版先执行 export-back，暂不能回退。"
             ),

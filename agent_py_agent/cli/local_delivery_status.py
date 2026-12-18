@@ -32,11 +32,24 @@ def host_discard_status(agent, gateway_root):
     return result
 
 
-def format_host_discard_status(summary):
+def format_host_discard_status(summary, *, include_unmeasured=False):
+    from ..agent.adapter.host_delivery_settlement import _REASON_MESSAGES
+
     lines = []
+    states = {"last_complete_sweep": "上次完整清点", "partial": "只统计了部分"}
+    missing = {"not_measured": "还没有清点结果", "unavailable": "暂时读不到清点结果"}
     for domain, report in summary.items():
-        if not isinstance(report, dict) or not isinstance(report.get('by_reason'), dict):
+        if not isinstance(report, dict):
             continue
-        counts = ', '.join(f'{reason}={count}' for reason, count in report['by_reason'].items())
-        lines.append(f"host_delivery/{domain} [{report['state']} @ {report['as_of']}]: {counts}")
+        state = report.get("state")
+        if not isinstance(report.get("by_reason"), dict):
+            # doctor 不为缺失的汇总添加一个通过的检查；status 文本不会把未知当作零。
+            if include_unmeasured and state in missing:
+                lines.append(f"host_delivery/{domain} [{state}]：{missing[state]}，不能当作零；请以之后的清点结果为准。")
+            continue
+        counts = ", ".join(f"{reason}={count}" + (f"（{_REASON_MESSAGES[reason]}）" if reason in _REASON_MESSAGES else "")
+                           for reason, count in report["by_reason"].items())
+        state = report["state"]
+        label = states.get(state, "清点记录")
+        lines.append(f"host_delivery/{domain} [{state} @ {report['as_of']}]：{label}，不是实时送达数。{counts}")
     return lines

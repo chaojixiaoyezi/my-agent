@@ -95,6 +95,15 @@ def _records(image, root_key, heads, creator):
     return result
 
 
+def _warn_root_diverged(reason=None):
+    if reason is None:
+        _LOG.warning("ROOT_ROW_DIVERGED reason=legacy_observation action=repair_from_files "
+                     "创建记录的副本与原文件不同，系统将按原文件重新核对副本。")
+    else:
+        _LOG.warning("ROOT_ROW_DIVERGED reason=%s action=retain_files_retry_next_operation "
+                     "本次未能核实副本，仍以原文件为准；下一次相关操作会重新核对。", reason)
+
+
 def _repair(repo, project, root, root_key, *, mutation, acquired, creator):
     from .owner_state import OwnerStateError
     from .owner_state_rows import Observed
@@ -125,7 +134,7 @@ def _repair(repo, project, root, root_key, *, mutation, acquired, creator):
             return (old is None or _old(old).get("state") == "closed") and image[3] is None and image[4] is not None
 
         if not mutation and not notified and not all(map(expected_birth, changes)):
-            _LOG.warning("ROOT_ROW_DIVERGED reason=legacy_observation action=repair_from_files")
+            _warn_root_diverged()
             notified = True
         try:
             repo.commit_observations(tuple(changes), still_current=lambda: image == _image(project, root), ready=True)
@@ -180,5 +189,4 @@ def mirror_creation_root(workspace, project: Path, root: Path | None, anchor: st
             key = _json(identity_for_source(scope, ("root", anchor)).key).decode() if anchor else None
             _repair(repo, project, root, key, mutation=mutation, acquired=acquired, creator=creator)
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
-        _LOG.warning("ROOT_ROW_DIVERGED reason=%s action=retain_files_retry_next_operation",
-                     getattr(exc, "code", None) or getattr(exc, "sqlite_errorname", None) or type(exc).__name__)
+        _warn_root_diverged(getattr(exc, "code", None) or getattr(exc, "sqlite_errorname", None) or type(exc).__name__)

@@ -9,8 +9,7 @@ import pytest
 from agent_py_agent.cli import storage_export
 from agent_py_agent.tests import test_storage_wiring as wiring
 
-_NEXT = ("已停止的服务保持停止。下一步二选一：回退到旧版本，运行 my-agent update --package <旧版 .run 文件>；"
-         "不回退，运行 my-agent gateway start 恢复服务。")
+_NEXT = "已停止的服务保持停止。请管理员决定：回退到旧版本，或保留当前版本并安排恢复服务。"
 _CMD = ["storage", "export-back", "--all"]
 
 
@@ -67,15 +66,14 @@ def test_refused_run_has_no_next_step(tmp_path, monkeypatch, capsys, as_json):
 
 
 def test_next_step_names_every_stopped_service():
-    # 飞书适配器和监护单元也被停时，只给网关的启动命令会让飞书一直断着。
+    # 展示真正的恢复计划，但不教用户在服务器上逐项启动。
     plan = [("网关", 1, ("gateway", "start", "--ready-timeout", "60")),
             ("适配器", 2, ("adapter", "start", "--daemon", "--channel", "feishu")),
             ("监护服务", None, ())]
     services = SimpleNamespace(unit="my-agent-supervisor.service", restore_plan=lambda: plan)
     assert storage_export._next_step(services).endswith(
-        "不回退，运行 my-agent gateway start，再运行 my-agent adapter start --daemon --channel feishu，"
-        "再运行 systemctl --user start my-agent-supervisor.service 恢复服务。")
+        "保留当前版本并安排恢复网关、适配器、监护服务。")
     supervised = SimpleNamespace(unit=None, restore_plan=lambda: [("监护", 3, ("gateway", "supervisor-start"))])
-    assert storage_export._next_step(supervised).endswith("不回退，运行 my-agent gateway supervisor-start 恢复服务。")
+    assert storage_export._next_step(supervised).endswith("保留当前版本并安排恢复监护。")
     nothing = SimpleNamespace(unit=None, restore_plan=lambda: [])
     assert storage_export._next_step(nothing) == _NEXT

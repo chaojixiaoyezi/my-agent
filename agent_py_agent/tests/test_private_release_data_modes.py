@@ -1,6 +1,5 @@
 """临时安装、合成权限与模拟时钟。不会启动服务或调用宿主机的服务管理器。"""
 import os
-import shlex
 import stat
 import subprocess
 import sys
@@ -182,7 +181,7 @@ def test_permission_retry_on_first_tick_only(ctx, owner, fixed):
 
 
 @pytest.mark.parametrize("owner", [wiring.LOCAL, wiring.USER])
-def test_permission_status_uses_real_data_dir_and_current_schedule(ctx, owner):
+def test_permission_status_omits_data_dir_and_keeps_current_schedule(ctx, owner):
     root = ctx.home / "owners" / owner
     _path(root, core.MAINTENANCE).chmod(0o664)
     wiring.finish(ctx)
@@ -190,9 +189,8 @@ def test_permission_status_uses_real_data_dir_and_current_schedule(ctx, owner):
     eta = time.strftime("下次自动复查约 %H:%M", time.localtime(due))
     data = control.status(ctx.home, owner=owner)
     message = data["domains"][core.MAINTENANCE.name]["message"]
-    assert all(s in message for s in ("同组", "他人可写", "维护", "暂停", "管理员", "停服务",
-                                       shlex.quote(str(ctx.home)), "chmod go-w", "启动服务", eta))
-    assert "无需操作" not in message and "update --package" not in message
+    assert all(s in message for s in ("同组", "他人", "归属", "维护", "暂停", "管理员", "核查", eta))
+    assert all(s not in message for s in (str(ctx.home), "chmod", "无需操作", "update --package"))
     if owner == wiring.LOCAL:
         with control.ledger(ctx.home) as db, db:
             progress = control.read(db, "progress")
@@ -288,17 +286,16 @@ def test_first_tick_uses_one_cutoff_when_wall_clock_advances(ctx, monkeypatch):
     assert control.status(ctx.home, owner=wiring.USER)["domains"][core.MAINTENANCE.name]["reason"] == "ready"
 
 
-def test_advice_quotes_routine_root_and_never_recommends_whole_host_or_login_home(tmp_path):
+def test_status_never_exposes_installation_paths_or_shells(tmp_path):
     from pathlib import Path
 
-    path = tmp_path / "installer's data"
-    message = control._permission_message(path, None)
-    assert shlex.split(message.split("执行 ", 1)[1].split("，再启动服务", 1)[0])[1] == str(path)
-    for broad in (Path("/"), Path.home()):
-        assert "find " not in control._permission_message(broad, None)
+    for path in (tmp_path / "installer's data", Path("/"), Path.home()):
+        message = control._permission_message(path, None)
+        assert str(path) not in message and "find " not in message and "chmod" not in message
+        assert "归属" in message and "核查" in message
 
 
-def test_displayed_admin_find_actually_works_on_the_host(tmp_path):
+def test_displaying_refusal_changes_neither_single_nor_linked_file(tmp_path):
     data = tmp_path / "private data"
     data.mkdir()
     one, held = data / "one", data / "held"
@@ -306,14 +303,9 @@ def test_displayed_admin_find_actually_works_on_the_host(tmp_path):
         path.write_bytes(b"sample")
         path.chmod(0o664)
     os.link(held, data / "held-again")
-    msg = control._permission_message(data, None)
-    args = shlex.split(msg.split("执行 ", 1)[1].split("，再启动服务", 1)[0])
-    assert args[:2] == ["find", str(data)] and args[-5:] == ["-exec", "chmod", "go-w", "{}", "+"]
-    # 不开 shell；只展开产品文案中固定的“当前账户”。
-    assert "$(id -u)" in args
-    args[args.index("$(id -u)")] = str(os.geteuid())
-    subprocess.run(args, check=True, capture_output=True, timeout=10)
-    assert mode(one) == 0o644 and mode(held) == 0o664 and one.read_bytes() == b"sample"
+    message = control._permission_message(data, None)
+    assert str(data) not in message and "chmod" not in message
+    assert mode(one) == mode(held) == 0o664 and one.read_bytes() == b"sample"
 
 
 def test_unapplied_mode_change_is_not_reported_as_success(tmp_path, monkeypatch):

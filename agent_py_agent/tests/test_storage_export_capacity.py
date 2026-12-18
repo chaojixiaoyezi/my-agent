@@ -55,7 +55,7 @@ def test_capacity_refuses_before_service_or_freeze(switched, monkeypatch, capsys
     assert "本次未停服、未导回、未安装" in message and "synthetic" not in message
     if failure in ("bytes", "inodes"):
         assert re.search(r"需要约 [0-9.]+ GB / [0-9]+ 个文件，现有 [0-9.]+ GB / " + str(space.f_favail), message)
-        assert "请先清理磁盘再回退" in message
+        assert "暂缓回退" in message and "容量充足" in message and "请先清理" not in message
     else:
         assert "无法核实" in message
     assert before == rerun._tree(ctx.home)
