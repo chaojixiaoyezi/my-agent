@@ -41,6 +41,7 @@ from agent_py_agent.agent.user_space import owner_state as state
 from agent_py_agent.agent.user_space.context_bundle import (
     MainContextBundleRequest,
     build_main_context_bundle,
+    latest_main_context_bundle_path,
 )
 from agent_py_agent.agent.user_space.context_bundle_artifacts import _read_bundle_report
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
@@ -206,6 +207,25 @@ def test_young_and_unsettled_new_turns_stay_loose(tmp_path, channel):
     # 未收尾的回合（事实未到终态、包 24 小时内有写）留原件；已结算的第 2 轮过宽限才打包。
     assert _stat(_leaves([running])) == {p: before[p] for p in _leaves([running])}
     assert [p for p in _leaves([young]) if p.exists()] == []
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_snapshot_newer_than_its_latest_copy_stays_the_latest_answer(tmp_path, channel):
+    env = _home(tmp_path, channel)
+    _activate(env)
+    time.sleep(0.01)
+    turns = [_turn(env, index) for index in range(3)]
+    # 写完 JSON、还没刷新本日 latest 副本时进程停了：这一份比 latest 副本新，就是读者眼里的最新快照。
+    newest_json, newest_md, _ = turns[-1]
+    stamp = newest_json.with_name("latest_context_bundle.json").stat().st_mtime_ns + 1_000_000
+    os.utime(newest_json, ns=(stamp, stamp))
+    answer = latest_main_context_bundle_path(env.home)
+    assert answer == str(newest_json)
+    _maintain(env, time.time() + GRACE + 60)
+    # 它和它的 MD 留原件，最新答案不变；不晚于 latest 副本的其余回合照常打包。
+    assert latest_main_context_bundle_path(env.home) == answer
+    assert newest_json.exists() and newest_md.exists()
+    assert [p for p in _leaves(turns[:-1]) if p.exists()] == []
 
 
 @pytest.mark.parametrize("channel", CHANNELS)

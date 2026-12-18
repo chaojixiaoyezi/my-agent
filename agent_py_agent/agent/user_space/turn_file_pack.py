@@ -335,11 +335,21 @@ def _day(name):
         return False
 
 
-def _newest_bundle(base):
-    from .context_bundle import _latest_bundle_candidates
+def _latest_copy_ns(directory):
+    """本日 latest 副本（普通文件）的 mtime；没有或读不了返回 None。
 
-    candidates = _latest_bundle_candidates(base)
-    return candidates[0] if candidates else None
+    读者的“最新快照”是全部散件里 (mtime, 目录, 是否 latest 副本, 名) 最大的一个
+    （context_bundle._latest_bundle_candidates）。latest 副本从不打包；同目录原件 mtime 不晚于它，
+    就不可能是最新答案，打包它不改答案。这样每页只读每个日目录一次，不再统计全部历史快照的新旧。"""
+    try:
+        info = os.stat(directory / f"{_LATEST_PREFIX}.json", follow_symlinks=False)
+    except OSError:
+        return None
+    return info.st_mtime_ns if stat.S_ISREG(info.st_mode) else None
+
+
+def _behind_latest_copy(mtime_ns, latest_ns):
+    return latest_ns is not None and mtime_ns <= latest_ns
 
 
 class _Page:
@@ -366,16 +376,22 @@ def _sorted_names(directory):
 
 
 def _bundle_discover(root, after, page, held):
-    """按 (日期/名) 全序续扫；返回 (续点, 是否扫完)。latest 副本与当前最新答案不动。"""
+    """按 (日期/名) 全序续扫；返回 (续点, 是否扫完)。latest 副本不动；原件要本日 latest 副本不早于它才打包。
+
+    每次列目录（含读本日 latest 副本时间）、每个目录项、关联读同名 JSON 和同请求事实都记入本页目录项
+    额度；用尽即带续点交还，下一拍从续点接着走。"""
     base = root.joinpath(*_BUNDLE_PARTS)
-    newest = _newest_bundle(base) if base.is_dir() else None
-    keep = {f"{newest.parent.name}/{newest.name}", f"{newest.parent.name}/{newest.stem}.md"} if newest else set()
     after_day = after.partition("/")[0]
     # 启用前一天及更早的日目录只有旧存量，不列目录；日名按本地或 UTC 都不早于这一天。
     first_day = date.fromordinal(date.fromtimestamp(page.activated_ns / 1e9).toordinal() - 1).isoformat()
+    page.entries += 1
     for day, is_dir in _sorted_names(base):
         if not is_dir or not _day(day) or day < after_day or day < first_day:
             continue
+        if page.full():
+            return after, False
+        page.entries += 1
+        latest_ns = _latest_copy_ns(base / day)
         for name, _ in _sorted_names(base / day):
             key = f"{day}/{name}"
             if key <= after:
@@ -383,9 +399,6 @@ def _bundle_discover(root, after, page, held):
             if page.full():
                 return after, False
             page.entries += 1
-            if key in keep:
-                after = key
-                continue
             if name.endswith(".lock"):
                 body = name[:-5]
                 if _request_snapshot(body) and not os.path.lexists(base / day / body):
@@ -395,16 +408,20 @@ def _bundle_discover(root, after, page, held):
             if not _request_snapshot(name):
                 after = key
                 continue
+            bundle = None
             try:
                 read = _read_leaf(root, (*_BUNDLE_PARTS, day), name, page.now, page.activated_ns)
                 if read is not None and name.endswith(".md"):
+                    # MD 跟同名 JSON 走：JSON 已打包，或仍是散件但不晚于本日 latest 副本。
+                    page.entries += 1
                     sibling = read_turn_file(base / day / (name[:-3] + ".json"))
-                    bundle = _json(sibling.data) if sibling is not None else None
-                elif read is not None:
+                    if sibling is not None and (sibling.packed or _behind_latest_copy(sibling.mtime_ns, latest_ns)):
+                        bundle = _json(sibling.data)
+                elif read is not None and _behind_latest_copy(read[0].st_mtime_ns, latest_ns):
                     bundle = _json(read[1])
             except OSError:
                 read = None
-            if read is None or not _bundle_settled(root, bundle or {}, page, held):
+            if read is None or bundle is None or not _bundle_settled(root, bundle, page, held):
                 after = key
                 continue
             if not page.fits(read[1]):
@@ -419,6 +436,9 @@ def _fact_discover(root, after, page, held):
     """按事实目录名续扫；未终态、保全任务留原件。目录和有界 locator 原样保留，locator 指向的
     task.json 经 read_turn_file 读打包件，答案不变。"""
     facts = root.joinpath(*_FACT_PARTS)
+    if page.full():
+        return after, False
+    page.entries += 1
     names = _sorted_names(facts)
     if not names:
         return "", True
