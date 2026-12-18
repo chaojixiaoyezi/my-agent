@@ -847,3 +847,38 @@ def test_an_unopenable_workspace_store_is_skipped_and_the_pass_still_ends(tmp_pa
     assert step.get("pending") is False and "reason" not in step and step.get("packed") == 2, step
     assert [p for p in _files(env, ids) if p.exists()] == []
     assert (outside / "conversations" / "tasks" / "x.json").read_text() == "{}"
+
+
+@pytest.mark.parametrize("channel", ["local", "feishu"])
+def test_a_run_whose_workspace_link_is_already_packed_still_settles_through_the_run_dir_page(
+        tmp_path, monkeypatch, channel):
+    """主控 12-18 06:0x：任务记录打包先收走工作区会话库里的链接以后，运行目录页（SA-9 的 _RunTaskLinks）仍要认出
+    这条链接、结算这一轮。认打包件的接口是 read_packed_task_files(path)：工作区链接路径与户级一样解析，逐字节读回。
+    这一步要 SA-9 把 _RunTaskLinks 的 lstat 探查改成也认打包件；改之前本用例红（运行留着：task_unverified）。"""
+    from datetime import timedelta
+
+    from agent_py_agent.tests import test_fr_monitor_run_link_settle as settle
+    from agent_py_agent.tests import test_fr_monitor_run_pack as runs
+
+    ctx, env, wiring = runs._toy_env(tmp_path, monkeypatch, channel)
+    wiring.finish(ctx)
+    ((_job, run, root),), conversations = settle._real_runs(env, tmp_path / "base", 1)
+    # 留存回收工具输出后真实运行留下的两层空目录：纯骨架，结算后整目录打包。
+    (root / "work" / "blobs" / "tool_outputs").mkdir(mode=0o700, parents=True)
+    os.chmod(root / "work" / "blobs", 0o700)
+    link = conversations / "tasks" / f"{run}.json"
+    raw = link.read_bytes()
+    # 先只走任务记录打包：链接、它的 JSON 锁和历史成员进本户月段；运行目录还没人动。
+    pack = importlib.import_module(PACK)
+    later = (runs.NOW + timedelta(days=1)).timestamp()
+    prior = {}
+    for _ in range(8):
+        prior = pack.pack_task_records_slice(env.home, prior, now=later)
+        if not prior.get("pending"):
+            break
+    assert prior.get("packed") == 1 and not link.exists() and root.exists(), prior
+    found = pack.read_packed_task_files((link,))
+    assert set(found) == {link} and found[link].data == raw
+    # 运行目录页凭打包件结算这一轮：整目录打包，不留 task_unverified。
+    receipt = runs._maintain(env, now=runs.NOW + timedelta(days=1))
+    assert receipt["packed_runs"] == 1 and not root.exists(), receipt
