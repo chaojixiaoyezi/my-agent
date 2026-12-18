@@ -335,7 +335,15 @@ def test_restart_resumes_the_unvisited_page_of_a_previously_held_round(ctx, monk
         progress = control.read(db, "progress")
         progress.update(done=True, main_checked=False, repass_at=ctx.now + 86400, reason="main_required")
         control.write(db, "progress", progress)
-    ctx.runner.tick()
+    # 两秒页只保证保存未访户；允许续拍，但只跟进本轮真实排队的欠项，不能重访主户或已完成户。
+    for _ in range(1 + len(ctx.roots[1:])):
+        ctx.runner.tick()
+        missing = {owner for owner, root in zip(cycle.OWNERS[1:], ctx.roots[1:], strict=True) if not visits[root]}
+        if not missing:
+            break
+        with control.snapshot(ctx.home) as db:
+            assert control.read(db, "progress")["reason"] == "RETIRE_BUDGET_EXHAUSTED"
+            assert {owner for (owner,) in db.execute("SELECT owner FROM queue")} == missing
     assert not visits[ctx.roots[0]] and all(visits[root] == [ctx.now] for root in ctx.roots[1:])
     assert control.status(ctx.home)["cursor"]["main_checked"]
 

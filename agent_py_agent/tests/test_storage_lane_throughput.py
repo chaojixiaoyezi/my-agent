@@ -9,14 +9,16 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common import cache_freshness
-from agent_py_agent.agent.local_storage import LocalStore, records
+from agent_py_agent.agent.local_storage import LocalStore, records, short_body_inventory
 from agent_py_agent.agent.local_storage.schema import _read_local_state
 from agent_py_agent.agent.memory_store import retention_scan as scan
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space import local_store_short_body as bodies
 from agent_py_agent.agent.user_space import owner_maintenance as maintenance
+from agent_py_agent.agent.user_space import storage_activation as activation
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.cli import gateway_loops as loops
+from agent_py_agent.tests.test_fr_storage_lane_watchdog import StorageVisit, drive_retirement
 from agent_py_agent.tests.test_storage_enabled import home as home
 
 
@@ -96,7 +98,7 @@ def test_multislice_verification_cannot_starve_projection(home, monkeypatch):
             if result.get("executed"):
                 with store._connection() as conn:
                     if records._projection_ready(conn, None):
-                        ready.append(tick)
+                        ready.append(current)
             # 正常维护会转发真实已提交的提示；替换维护回调时也须把它转给同一调度入口。
             ctrl._notify_projection(SimpleNamespace(target=str(root), **maintenance._projection_signals(result)), root)
 
@@ -119,14 +121,36 @@ def test_multislice_verification_cannot_starve_projection(home, monkeypatch):
     assert complete and not errors
     assert not scan.current_retention_pins(view, (), errors, now=now)[1] and pauses
     ready = []
-    for tick in range(100):
-        ctrl.tick(now=now.timestamp() + tick * 60)
-        # b5c94056b 把未发布索引改为独立有界切片；正文队列暂时空闲不代表索引工作完成。
-        if ready and ctrl._storage_pass.idle and not body.exists():
-            break
-    assert ready, (tick + 1, _phase(store), len(pauses))
-    assert sweeps and all(batch is not None for batch in sweeps)
-    assert ctrl._storage_pass.idle and not body.exists()
+    with store._passive_connection() as db:
+        rows, last = db.execute("SELECT count(*), max(rowid) FROM records").fetchone()
+    assert rows == last == 258  # fixed cohort, contiguous rowids, no subsequent inserts
+    start = wall = time.time()
+    # ctrl.tick(now=...) does not advance the activation ledger's due clock. Keep real per-slice deadlines.
+    monkeypatch.setattr(activation, "time", SimpleNamespace(time=lambda: wall, monotonic=time.monotonic))
+
+    def visit(tick):
+        nonlocal wall
+        wall = start + tick * 60
+        ctrl.tick(now=wall)
+        with store._passive_connection() as db:
+            job = json.loads(_read_local_state(db, "derived_scan_cursor") or "{}")
+            cursor = json.loads(_read_local_state(db, records.SHORT_BODY_CURSOR) or "{}")
+            published = bool(ready) and records._projection_ready(db, None)
+        index_position = rows if published else job["position"] if job.get("phase") == "scan" else 0
+        complete = cursor.get("complete") is True and cursor.get("pending") is None and "pending_version" not in cursor
+        return StorageVisit(index_position, published, cursor.get("after") or 0, cursor.get("entries", 0),
+                            complete, ctrl._storage_pass.idle, body.exists(), body.with_name(body.name + ".lock").exists())
+
+    # b5c94056b 把索引预建拆为有界切片；索引发布后还须等真实正文游标走完，不能拿固定总拍数代替退件。
+    drive_retirement(rows, visit)
+    assert ready and sweeps and all(batch is not None for batch in sweeps)
+    with store._passive_connection() as db:
+        row = db.execute("SELECT rowid,* FROM records WHERE id=?", (body.stem,)).fetchone()
+        inventory = db.execute("SELECT version FROM maintenance_short_bodies WHERE rid=?", (last,)).fetchone()
+        assert row is not None and row["rowid"] == last
+        assert inventory is not None and inventory[0] == short_body_inventory.version(row)
+        assert db.execute("SELECT count(*) FROM maintenance_short_bodies").fetchone()[0] == rows
+    assert store.get_record(body.stem).content == "合成短件"
 
 
 def test_sample_batch_tracks_each_owner_and_rechecks_new_reference(home, monkeypatch):
