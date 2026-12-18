@@ -336,7 +336,10 @@ def _pack_leaf(db, store, scope, leaf, now):
 
 def _pack_pair(db, store, scope, storage, root, pair, now):
     """先两份都进段并读回；再在原发布门内按原 14 天规则的次序删：去重记录、已处理信封，各自随后收锁。"""
-    from ..conversation.store_wake_publication import remove_task_locator, signal_responsibility_guard
+    from ..conversation.store_wake_publication import (
+        remove_task_locator,
+        signal_responsibility_guard,
+    )
 
     if pair.dedupe.info is not None:
         _pack_leaf(db, store, scope, pair.dedupe, now)
