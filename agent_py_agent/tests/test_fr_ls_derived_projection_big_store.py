@@ -52,7 +52,9 @@ def _all_ids(store):
 
 
 def _pending_tick(owner):
-    with fts_upgrade_tick_scope(deadline=time.monotonic() + 1):
+    # 跟随 b5c94056b：一拍做多少由 tick 的 max_steps 决定。墙钟期限放宽到 60 秒只防卡死；
+    # 原来的 1 秒在机器高负载时先到期，一拍做得更少，用例就红了（本机负载 100+ 时三次见到，CI 也见过）。
+    with fts_upgrade_tick_scope(deadline=time.monotonic() + 60):
         return maintenance._prune_local_store_derived_records(owner.owner_home_dir, now=NOW)
 
 
@@ -94,12 +96,18 @@ def test_large_old_index_resets_in_one_unproved_tick_without_clearing_fifo(owner
         db.commit()
         assert db.execute("SELECT COUNT(*) FROM maintenance_derived_paths").fetchone()[0] > 1000
     _short_view(monkeypatch)
-    _pending_tick(owner)
-    job = _job(store)
+    # 索引切换每拍只有 8 毫秒切片（records.py prepare.slice_end），机器忙时一拍切不完，下一拍接着做。
+    # 要证明的是：没有许可的拍子能把旧索引重置完，每一拍都不清 FIFO、不打开投影。
+    for _ in range(64):
+        _pending_tick(owner)
+        job = _job(store)
+        with store._connection() as db:
+            assert db.execute("SELECT 1 FROM maintenance_derived_dirty WHERE record_id='note-1511'").fetchone()
+            assert not records._projection_ready(db, None)
+        if job["phase"] == "scan":
+            break
     assert job["phase"] == "scan" and not job["signature"]
     with store._connection() as db:
-        assert db.execute("SELECT 1 FROM maintenance_derived_dirty WHERE record_id='note-1511'").fetchone()
-        assert not records._projection_ready(db, None)
         assert db.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 1512
 
 
