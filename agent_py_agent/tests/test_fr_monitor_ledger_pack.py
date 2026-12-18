@@ -607,6 +607,7 @@ def test_linked_or_unopenable_workspace_stores_are_counted_and_skipped(tmp_path,
             owner_maintenance.run_owner_retention_if_due(env.home, now=now)
             marker = json.loads((Path(env.home.owner_data_dir) / "maintenance.json").read_text())
             step = marker["storage_maintenance"]["wake_ledger_pack"]
+            assert isinstance(step.get("kept"), dict), step
             for code, count in step["kept"].items():
                 kept[code] = kept.get(code, 0) + count
             if step["pending"] is not True:
