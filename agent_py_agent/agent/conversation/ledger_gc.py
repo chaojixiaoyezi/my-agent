@@ -122,6 +122,11 @@ def settled_claim(store, path, current):
             or store.storage.background_claim_path(thread_id) != path
             or not 0 < float_value(claim.get("finished_at")) <= current - THREAD_SETTLE_GRACE_SECONDS):
         return None
+    # A finished scheduled claim is not proof that its run has settled: task/request guidance
+    # and prepared Gateway stops are not covered by this thread's quiet check. Preserve the
+    # existing normal claim-retention path; do not authorize early unlink from partial evidence.
+    if claim.get("reason") == "scheduled_job_due":
+        return None
     try:
         thread, error = store.threads.load_report(thread_id)
     except (OSError, ValueError):
