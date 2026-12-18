@@ -97,6 +97,8 @@ def test_multislice_verification_cannot_starve_projection(home, monkeypatch):
                 with store._connection() as conn:
                     if records._projection_ready(conn, None):
                         ready.append(tick)
+            # 正常维护会转发真实已提交的提示；替换维护回调时也须把它转给同一调度入口。
+            ctrl._notify_projection(SimpleNamespace(target=str(root), **maintenance._projection_signals(result)), root)
 
     monkeypatch.setattr(scan._PinProjection, "_verify", two_slices)
     monkeypatch.setattr(scan._PinProjection, "_batch_sweep", observed)
@@ -119,7 +121,8 @@ def test_multislice_verification_cannot_starve_projection(home, monkeypatch):
     ready = []
     for tick in range(100):
         ctrl.tick(now=now.timestamp() + tick * 60)
-        if ctrl._storage_pass.idle:
+        # b5c94056b 把未发布索引改为独立有界切片；正文队列暂时空闲不代表索引工作完成。
+        if ready and ctrl._storage_pass.idle and not body.exists():
             break
     assert ready, (tick + 1, _phase(store), len(pauses))
     assert sweeps and all(batch is not None for batch in sweeps)
@@ -162,7 +165,10 @@ def test_sample_batch_tracks_each_owner_and_rechecks_new_reference(home, monkeyp
 
 
 def test_derived_prune_reuses_batch_not_burst_or_new_deadline(home, monkeypatch):
-    from agent_py_agent.agent.local_storage.fts_upgrade import fts_upgrade_tick_scope
+    from agent_py_agent.agent.local_storage.fts_upgrade import (
+        current_tick_budget,
+        fts_upgrade_tick_scope,
+    )
 
     root = home / "owners/local/main"
     store, _ = _large(root)
@@ -171,21 +177,32 @@ def test_derived_prune_reuses_batch_not_burst_or_new_deadline(home, monkeypatch)
 
     def observe(*args, **kwargs):
         result = original(*args, **kwargs)
-        checked.append((kwargs.get("batch"), result[1]))
+        checked.append((kwargs.get("batch"), result[1], current_tick_budget()))
         return result
 
     monkeypatch.setattr(scan, "current_retention_pins", observe)
     time.sleep(cache_freshness.CACHE_TRUST_AGE_SECONDS + 0.1)
     now = datetime.now(UTC)
-    for expected in (256, 2):
-        with fts_upgrade_tick_scope(deadline=time.monotonic()+10):
+    # b5c94056b 让每拍扫描行数服从共同截止时间；原合同是一拍只索取一片引用，并非固定 256+2 行。
+    for visit in range(1, 101):
+        deadline = time.monotonic() + 10
+        with fts_upgrade_tick_scope(deadline=deadline) as outer:
             result = maintenance._prune_local_store_derived_records(root, now=now)
-        assert result["partial"] and result["scanned"] == expected
+        assert len(checked) == visit and checked[-1][2] is outer and outer.deadline == deadline
+        assert not result.get("deleted_ids")
+        with store._connection() as conn:
+            published = records._projection_ready(conn, None)
+        if published:
+            assert checked[-1][1]
+            break
+        assert result["partial"]
+    else:
+        pytest.fail("derived projection did not publish within 100 regular maintenance visits")
     maintenance.sample_owner_short_bodies(root, store, now=now)
     work = bodies.WorkspacePass()
     assert work.check(root) == "ready"
-    assert len(checked) == 3 and work.batch is not None
-    assert all(batch is work.batch and complete for batch, complete in checked)
+    assert len(checked) == visit + 1 and work.batch is not None and checked[-1][1]
+    assert all(batch is work.batch for batch, _, _ in checked)
 
 
 def test_batch_identity_without_birthtime_only_tracks_directory_changes():
