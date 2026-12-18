@@ -316,7 +316,7 @@ def advance_page(io, root, cursor, now, *, items=_PAGE_NAME_COUNT, size=8 * 1024
             raise
         except FileNotFoundError:  # absent: the record (or the lock removed with it) left between listing and settling; nothing to settle or count
             return False
-        except (OSError, sqlite3.Error) as exc:
+        except (OSError, sqlite3.Error) as exc:  # keep: the record stays for the next page; busy/locked sets retry_soon, a failed read in the sent phase counts as unreadable
             retry_soon |= (isinstance(exc, (BlockingIOError, TimeoutError)) or
                            (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))  # absent: sqlite3 errors the module raises itself (closed connection, misuse) carry no SQLite code
             unreadable |= phase == 'sent'
