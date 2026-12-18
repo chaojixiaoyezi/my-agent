@@ -15532,6 +15532,14 @@
       "description": "主体投影映射的哈希分片数。"
     },
     {
+      "name": "_LOOKBACK_DAYS",
+      "file": "agent_py_agent/agent/user_space/run_workspace_locks.py",
+      "value": 7,
+      "unit": "天",
+      "category": "其它",
+      "description": "每轮只看最近这些天的运行目录（天）；超过这段仍未结算的运行保留锁文件，随运行目录整体留存处理。"
+    },
+    {
       "name": "_FIRST_RETRY_SECONDS",
       "file": "agent_py_agent/agent/user_space/storage_activation.py",
       "value": 60,

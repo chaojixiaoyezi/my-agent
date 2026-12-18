@@ -1,0 +1,317 @@
+"""Retire the empty writer sidecars of settled background run workspaces (runs/<date>/<key>/work)."""
+from __future__ import annotations
+
+import json
+import os
+import stat
+import time
+from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
+from ..local_storage.cold_segment_engine import file_stamp
+
+# The eight canonical bodies of one run workspace (run_workspace._run_workspace_paths_for_root). Every
+# writer of them, in this release, 1208 and 1117, takes `<body>.lock` through locked_json_path and creates
+# it on demand (common/json_io._open_private_lock_descriptor), so a retired sidecar comes back on the next write.
+_BODIES = (
+    (("work",), "state.json"), (("work",), "task.yaml"), (("work",), "run_workspace.json"),
+    (("work",), "timeline.jsonl"), (("work", "refs", "artifacts"), "manifest.json"),
+    (("work", "collab"), "messages.jsonl"), (("work", "collab"), "findings.jsonl"),
+    (("work", "collab"), "blackboard.md"),
+)
+# finish_run_workspace writes these; BLOCKED can still resume, so it is not settled.
+_FINISHED = frozenset({"DONE", "FAILED", "CANCELLED", "ABANDONED", "TIMEOUT", "CHANNEL_ERROR"})
+# Days of run folders a pass looks at. A run that is still unsettled after this keeps its sidecars
+# until the run folder itself is retained away.
+# 每轮只看最近这些天的运行目录（天）；超过这段仍未结算的运行保留锁文件，随运行目录整体留存处理。
+_LOOKBACK_DAYS = 7
+_PAGE_RUNS, _PAGE_SECONDS, _FINISH_RESERVE = 16, .025, .005
+_STATE_MAX_BYTES = 1 << 20
+
+
+@dataclass(frozen=True, slots=True)
+class RunLockMaintenance:
+    """Borrow the original writer locks; settle facts come from the owner's own task and scheduler records."""
+    directory_page: Callable
+    borrow_existing: Callable
+    task_unsettled: Callable  # (task_id, cutoff seconds) -> "" when settled, else a reason
+    busy_run_ids: Callable  # () -> frozenset of scheduler run ids that are active or have a pending stop
+    grace_seconds: int
+
+
+class _Keep(Exception):
+    """A writer is active, the run is not settled, or the proof is incomplete."""
+
+
+class _Yield(Exception):
+    """Keep the position for a new budget."""
+
+
+def _info(fd, name):
+    try:
+        return os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _regular(info):
+    return stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+
+
+def _read_state(fd):
+    descriptor = os.open("state.json", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    with os.fdopen(descriptor, "rb") as handle:
+        raw = handle.read(_STATE_MAX_BYTES + 1)
+    if len(raw) > _STATE_MAX_BYTES:
+        raise _Keep("state_too_large")
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        raise _Keep("state_unreadable") from None
+    if not isinstance(value, dict):
+        raise _Keep("state_unreadable")
+    return value
+
+
+def _task_id(state):
+    task = state.get("task_id")
+    if not isinstance(task, str) or not task or task in {".", ".."} or any(ch in task for ch in "/\\\x00"):
+        raise _Keep("state_unreadable")
+    return task
+
+
+class _Run:
+    """All sidecars of one run are borrowed first; nothing is unlinked unless every borrow and re-check held."""
+
+    def __init__(self, root, parts, cutoff, stack, ports, busy):
+        self.root, self.parts, self.cutoff = root, parts, cutoff
+        self.stack, self.ports, self.busy = stack, ports, busy
+        self.chain = []
+        self.base = open_directory_beneath(root, parts, observations=self.chain, require_dir_fd=True)
+        stack.callback(os.close, self.base)
+        self.dirs = {(): (self.base, None)}
+        self.locks = []
+        self.observed = []
+
+    def directory(self, sub):
+        """Open below the pinned run folder one no-follow step at a time; remember each step's identity."""
+        if sub not in self.dirs:
+            parent = self.directory(sub[:-1])
+            fd = None
+            if parent is not None:
+                try:
+                    fd = os.open(sub[-1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                except FileNotFoundError:
+                    fd = None
+                else:
+                    self.stack.callback(os.close, fd)
+            info = os.fstat(fd) if fd is not None else None
+            self.dirs[sub] = (fd, (info.st_dev, info.st_ino) if info is not None else None)
+        return self.dirs[sub][0]
+
+    def verify_directories(self):
+        check = open_directory_beneath(self.root, self.parts, require_dir_fd=True,
+                                       expected_identities=tuple(self.chain))
+        os.close(check)
+        for sub, (fd, identity) in self.dirs.items():
+            if not sub:
+                continue
+            parent = self.dirs[sub[:-1]][0]
+            current = _info(parent, sub[-1]) if parent is not None else None
+            if (current is None) != (identity is None) or (
+                    current is not None and (current.st_dev, current.st_ino) != identity):
+                raise _Keep("directory_changed")
+            if fd is not None and os.fstat(fd).st_mtime_ns > self.cutoff:
+                raise _Keep("directory_changed")
+
+    def prepare(self):
+        work = self.directory(("work",))
+        if work is None:
+            raise _Keep("no_workspace")
+        # Cheap first: a run whose sidecars are already gone needs no settle proof at all.
+        if not any(fd is not None and _info(fd, name + ".lock") is not None
+                   for fd, name in ((self.directory(sub), name) for sub, name in _BODIES)):
+            return
+        state_info = _info(work, "state.json")
+        if state_info is None or not _regular(state_info) or state_info.st_mtime_ns > self.cutoff:
+            raise _Keep("recent_or_changed")
+        state = _read_state(work)
+        if str(state.get("status") or "").strip().upper() not in _FINISHED:
+            raise _Keep("run_open")
+        task = _task_id(state)
+        runs = {task, *(state.get(key) for key in ("primary_run_id", "terminal_run_id"))}
+        if not runs.isdisjoint(self.busy):
+            raise _Keep("scheduler_pending")
+        reason = self.ports.task_unsettled(task, self.cutoff / 1_000_000_000)
+        if reason:
+            raise _Keep(reason)
+        for sub, name in _BODIES:
+            fd = self.directory(sub)
+            if fd is None:
+                continue
+            if os.fstat(fd).st_mtime_ns > self.cutoff:
+                raise _Keep("recent_or_changed")
+            body, lock = _info(fd, name), _info(fd, name + ".lock")
+            for prior in (body, lock):
+                if prior is not None and (not _regular(prior) or prior.st_mtime_ns > self.cutoff):
+                    raise _Keep("recent_or_changed")
+            if lock is not None:
+                if body is None or lock.st_size != 0:
+                    raise _Keep("lock_without_body")
+                path = self.root.joinpath(*self.parts, *sub, name)
+                if not self.stack.enter_context(self.ports.borrow_existing(fd, path)):
+                    raise _Keep("writer_busy")
+                locked = _info(fd, name + ".lock")
+                if locked is None or file_stamp(locked) != file_stamp(lock):
+                    raise _Keep("recent_or_changed")
+                self.locks.append((fd, name + ".lock", file_stamp(locked)))
+            if body is not None:
+                self.observed.append((fd, name, file_stamp(body)))
+        if not self.locks:
+            return
+        # Everything below is checked while all of this run's writer locks are held.
+        self.verify_directories()
+        for fd, leaf, expected in self.observed:
+            current = _info(fd, leaf)
+            if current is None or file_stamp(current) != expected:
+                raise _Keep("recent_or_changed")
+        if str(_read_state(work).get("status") or "").strip().upper() not in _FINISHED:
+            raise _Keep("run_open")
+
+    def release(self):
+        # Once every borrow and re-check held, finish this run: a yield here would only redo the proof.
+        count, touched = 0, {}
+        for fd, leaf, expected in self.locks:
+            # Same check as cold_segment_engine.unlink_verified_leaf; one directory fsync per folder below.
+            current = _info(fd, leaf)
+            if current is None or file_stamp(current) != expected:
+                break
+            try:
+                os.unlink(leaf, dir_fd=fd)
+            except OSError:
+                break
+            touched[fd] = True
+            count += 1
+        for fd in touched:
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass  # A lost unlink only brings back an empty sidecar; the next pass retires it again.
+        return count
+
+
+def _settle(root, parts, cutoff, deadline, ports, busy):
+    try:
+        with ExitStack() as stack:
+            run = _Run(root, parts, cutoff, stack, ports, busy)
+            run.prepare()
+            return run.release(), ""
+    except _Keep as exc:
+        return 0, str(exc) or "recent_or_changed"
+    except (OSError, NoFollowPathError, ValueError):
+        if time.monotonic() + _FINISH_RESERVE >= deadline:
+            raise _Yield from None
+        return 0, "source_unverified"
+
+
+def _valid_since(value):
+    try:
+        parsed = date.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+    return parsed if parsed is not None and parsed.isoformat() == value else None
+
+
+def settle_run_workspace_locks(home, cursor, *, now, since, ports):
+    """One bounded page on a canonical owner. Only folders of days from `since` on are visited."""
+    root, owner = Path(home.root), Path(home.owner_home_dir)
+    today = datetime.fromtimestamp(now).date()
+    # The first pass after the update also covers the day before it: run folders carry the writer's date.
+    first = _valid_since(since) or today - timedelta(days=1)
+    result = {"partial": False, "cursor": {}, "retired": 0, "scanned": 0, "kept": {}, "since": first.isoformat()}
+    try:
+        parts = owner.relative_to(root).parts
+    except ValueError:
+        parts = ()
+    canonical = ((len(parts) == 3 and parts[:2] == ("owners", "local")) or
+                 (len(parts) == 5 and parts[:2] == ("owners", "providers") and parts[3] in ("users", "groups")))
+    if not canonical or ".." in parts or "/".join(parts[1:]) != home.owner_id or os.name != "posix":
+        result["kept"] = {"owner_unverified": 1}
+        return result
+    state = cursor if isinstance(cursor, dict) else {}
+    # Folder names follow the writer's date (run_workspace._date_key: the date of created_at, UTC for
+    # the scheduler's runs, else the local date); one day of slack each way covers the time zones.
+    days = [today - timedelta(days=offset) for offset in range(_LOOKBACK_DAYS, -2, -1)]
+    days = [day.isoformat() for day in days if day >= first]
+    current_day = state.get("day") if state.get("day") in days else (days[0] if days else None)
+    position = state.get("page") if isinstance(state.get("page"), dict) and state.get("day") == current_day else {}
+    cutoff = int((now - ports.grace_seconds) * 1_000_000_000)
+    until = time.monotonic() + _PAGE_SECONDS
+    kept = result["kept"]
+    busy = None
+    try:
+        while (current_day is not None and result["scanned"] < _PAGE_RUNS
+               and time.monotonic() + _FINISH_RESERVE < until):
+            names, following, end = ports.directory_page(root, parts + ("runs", current_day), position, 1,
+                                                         deadline=until - _FINISH_RESERVE)
+            following = {key: value for key, value in following.items() if key != "last_scanned"}
+            if not names and not end:
+                break
+            for name in names:
+                if name.startswith("."):
+                    continue
+                if busy is None:
+                    busy = ports.busy_run_ids()
+                result["scanned"] += 1
+                # A yield inside this run keeps the old position, so the run is visited again.
+                count, reason = _settle(root, parts + ("runs", current_day, name), cutoff, until, ports, busy)
+                result["retired"] += count
+                if reason:
+                    kept[reason] = kept.get(reason, 0) + 1
+            if not end:
+                position = following
+                continue
+            index = days.index(current_day) + 1
+            current_day = days[index] if index < len(days) else None
+            position = {}
+    except _Yield:
+        pass
+    except (OSError, NoFollowPathError, ValueError):
+        # An unknown source never relaxes a check; start from the first day on the next due pass.
+        kept["page_unverified"] = kept.get("page_unverified", 0) + 1
+        return result
+    if current_day is not None:
+        result.update(partial=True, cursor={"day": current_day, "page": position})
+    return result
+
+
+def scheduler_busy_run_ids(owner_home):
+    """Run ids the owner's scheduler still holds: active runs and every job's pending stop."""
+    path = Path(owner_home) / "data" / "scheduler" / "store.json"
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return frozenset()
+    with os.fdopen(descriptor, "rb") as handle:
+        raw = handle.read((32 << 20) + 1)
+    if len(raw) > 32 << 20:
+        raise ValueError("scheduler_store_too_large")
+    store = json.loads(raw)
+    runs, jobs = (store.get("runs"), store.get("jobs")) if isinstance(store, dict) else (None, None)
+    if not isinstance(runs, dict) or not isinstance(jobs, dict):
+        raise ValueError("scheduler_store_unreadable")
+    busy = set(runs)
+    for run in runs.values():
+        if isinstance(run, dict):
+            busy.update(value for value in (run.get("run_id"), run.get("task_id")) if isinstance(value, str))
+    for job in jobs.values():
+        pending = job.get("cancel_pending_run_ids") if isinstance(job, dict) else None
+        if pending is not None and not isinstance(pending, list):
+            raise ValueError("scheduler_store_unreadable")
+        busy.update(value for value in pending or () if isinstance(value, str))
+    return frozenset(busy)
+

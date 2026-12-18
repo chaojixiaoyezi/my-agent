@@ -721,6 +721,7 @@ def _independent_maintenance_pending(marker: dict) -> bool:
     return (storage.get('continuation_pending', storage.get('partial')) is True
             or marker.get('local_store_events_maintenance', {}).get('partial') is True
             or _partial_store_cursor(marker, 'daily_archive_locks') is not None
+            or _partial_store_cursor(marker, 'run_workspace_locks') is not None
             or marker.get('retention_pin_pacing', {}).get('candidate_pending') is True)
 
 
@@ -759,7 +760,8 @@ def _only_source_recheck(marker: dict[str, Any]) -> bool:
             and not storage.get('capacity_maintenance_deferred') and not storage.get('capacity_source_cursor')
             and not (storage.get('candidate_read_index') or {}).get('pending')
             and not any((marker.get(key) or {}).get('partial') for key in
-                        ('derived_records_pruned', 'local_store_events_maintenance', 'daily_archive_locks')))
+                        ('derived_records_pruned', 'local_store_events_maintenance', 'daily_archive_locks',
+                         'run_workspace_locks')))
 
 
 def _partial_retry_at(marker: dict[str, Any], last_attempt: float) -> float | None:
@@ -794,8 +796,9 @@ def _partial_progress_token(retention: OwnerRetentionPlan, payload: dict[str, An
     facts = {'scan_cursor': scan_cursor, 'actions': len(getattr(retention, 'actions', ())),
              **{key: payload.get(key) for key in ('storage_maintenance', 'derived_records_pruned',
                                                   'local_store_events_maintenance')}}
-    if isinstance(payload.get('daily_archive_locks'), dict):
-        facts['daily_archive_locks'] = payload['daily_archive_locks']
+    for key in ('daily_archive_locks', 'run_workspace_locks'):
+        if isinstance(payload.get(key), dict):
+            facts[key] = payload[key]
     storage = facts.get('storage_maintenance')
     index = storage.get('candidate_read_index') if isinstance(storage, dict) else None
     if isinstance(index, dict):
@@ -925,13 +928,16 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
             previous = {**previous, 'local_store_fts_upgrade': projection}
         daily_due = _daily_cleanup_due(home.owner_home_dir, previous, current)
         archive_cursor = _partial_store_cursor(previous, 'daily_archive_locks')
+        runs_cursor = _partial_store_cursor(previous, 'run_workspace_locks')
         if (not daily_due and _quota_only_continuation_due(home.owner_home_dir, previous, current)
-                and (archive_cursor is None or (_retention_policy_matches(home.owner_home_dir, previous)
-                                                and previous.get('legal_hold') is False))):
+                and ((archive_cursor is None and runs_cursor is None)
+                     or (_retention_policy_matches(home.owner_home_dir, previous)
+                         and previous.get('legal_hold') is False))):
             return _run_quota_continuation_slice(
                 state_path, home, previous, current,
                 quota_max_ms=quota_max_ms, quota_max_entries=quota_max_entries,
-                config=config, include_global_indexes=include_global_indexes, archive_cursor=archive_cursor)
+                config=config, include_global_indexes=include_global_indexes, archive_cursor=archive_cursor,
+                runs_cursor=runs_cursor)
         retention = _call_retention_callback(
             apply_owner_retention,
             home,
@@ -958,6 +964,8 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
                            run_closeout_backfill=_backfill_hung_runs(home, now=current))
         if daily_due or archive_cursor is not None:
             effects['daily_archive_locks'] = _daily_archive_lock_page(home, retention, current, archive_cursor)
+        if daily_due or runs_cursor is not None:
+            effects['run_workspace_locks'] = _run_workspace_lock_page(home, retention, current, runs_cursor, previous)
         # 共享索引的物理压缩由宿主级唯一通道（home_index_compact.run_global_index_compaction_slice）在任何 owner 的
         #   维护锁之外分页推进，这里不再压缩；两个键保留旧口径（恒为空）。
         effects.update(derived_records_pruned=derived_prune, indexes_compacted=[], indexes_compact_failed=[])
@@ -1006,6 +1014,74 @@ def _daily_archive_lock_page(home, retention, current, cursor):
     ports = ArchiveLockMaintenance(directory_page, try_existing_file_transition_at,
                                    readonly_sqlite_connection, THREAD_SETTLE_GRACE_SECONDS)
     return settle_daily_archive_locks(scoped, cursor, now=current, ports=ports)
+
+
+def _run_task_unsettled(store, task_id, cutoff):
+    """Return "" only when the run's task link is closed, quiet, and nothing can still stop or resume it."""
+
+    from ..conversation.models import THREAD_TASK_LINK_INACTIVE_STATUSES
+    from ..conversation.task_promotion import conversation_thread_execution_state
+
+    link, error = store.tasks.load_report(task_id)
+    if error is not None or link is None:
+        return "task_unverified"
+    # interrupted and blocked stay resumable (conversation/models.py), so only the closed set settles.
+    if link.status not in THREAD_TASK_LINK_INACTIVE_STATUSES:
+        return "task_open"
+    try:
+        if os.lstat(store.storage.task_path(task_id)).st_mtime > cutoff:
+            return "recent_or_changed"
+    except OSError:
+        return "task_unverified"
+    thread, error = store.threads.load_report(link.thread_id)
+    if error is not None or thread is None:
+        return "task_unverified"
+    if task_id in thread.active_task_ids:
+        return "task_open"
+    # The control service treats a completed task as still executing while a policy or claim names it
+    # (gateway_parts/control_service.py:2527-2571 via task_promotion.conversation_thread_execution_state).
+    execution = conversation_thread_execution_state(store, link.thread_id)
+    if execution.get("state_available") is not True or task_id in execution.get("running_task_ids", ()):
+        return "execution_pending"
+    for target in ("task", "request"):
+        if store.storage.guidance_path(target, task_id).exists():
+            pending, errors = store.guidance.pending_report(target, task_id, limit=1)
+            if pending or errors:
+                return "guidance_pending"
+    wakes, errors = store.wakes.pending_report(limit=0, thread_id=link.thread_id)
+    if errors or any(signal.root_task_id == task_id for signal in wakes):
+        return "wake_pending"
+    return ""
+
+
+# 函数用途: 退役已结算后台运行工作区的8把空写锁；结算依据取本户任务链接、调度库与执行状态，任何不明即保留。
+def _run_workspace_lock_page(home, retention, current, cursor, previous):
+    from ..conversation.ledger_gc import THREAD_SETTLE_GRACE_SECONDS
+    from ..conversation.store import ConversationStore
+    from ..gateway_parts.io import try_existing_file_transition_at
+    from .run_workspace_locks import (
+        RunLockMaintenance,
+        scheduler_busy_run_ids,
+        settle_run_workspace_locks,
+    )
+
+    scoped = _default_identity_home(home)
+    before = previous.get('run_workspace_locks') if isinstance(previous.get('run_workspace_locks'), dict) else {}
+    since = before.get('since')
+    if not _own_store_deletion_safe(retention, scoped):
+        return {"partial": False, "cursor": {}, "retired": 0, "scanned": 0, "kept": {"policy_unverified": 1},
+                **({"since": since} if isinstance(since, str) else {})}
+    owner = Path(scoped.owner_home_dir)
+    stores = []
+
+    def task_unsettled(task_id, cutoff):
+        if not stores:
+            stores.append(ConversationStore(owner / 'conversations', initialize=False))
+        return _run_task_unsettled(stores[0], task_id, cutoff)
+
+    ports = RunLockMaintenance(directory_page, try_existing_file_transition_at, task_unsettled,
+                               lambda: scheduler_busy_run_ids(owner), THREAD_SETTLE_GRACE_SECONDS)
+    return settle_run_workspace_locks(scoped, cursor, now=current, since=since, ports=ports)
 
 
 def _local_events_store_absent(report: dict[str, Any] | None) -> bool:
@@ -1325,7 +1401,8 @@ def _write_maintenance_result(state_path, retention, previous, current, effects,
         payload['maintenance_partial'] = storage.get('continuation_pending', storage['partial'])
         payload['storage_maintenance'] = {**storage, 'maintenance_epoch': expected[1] + 1}
     if any(effects.get(key, {}).get('partial') is True for key in
-           ('derived_records_pruned', 'local_store_events_maintenance', 'daily_archive_locks')):
+           ('derived_records_pruned', 'local_store_events_maintenance', 'daily_archive_locks',
+            'run_workspace_locks')):
         payload['maintenance_partial'] = True
     if getattr(retention, 'scan_partial', False) is True:
         payload['maintenance_partial'] = True
@@ -2136,7 +2213,7 @@ def _advance_candidate_read_index(home, commit_transition, *, config=None, raise
 # 函数用途: 执行日周期内的轻量续扫片并原子更新maintenance.json。
 def _run_quota_continuation_slice(state_path, home, previous, current, *,
                                   quota_max_ms=None, quota_max_entries=None, config=None, include_global_indexes=False,
-                                  archive_cursor=None):
+                                  archive_cursor=None, runs_cursor=None):
     from types import SimpleNamespace
 
     from .home_retention import maintenance_fence, require_maintenance_fence
@@ -2183,6 +2260,8 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
     # borrowing any file; no old cursor or carried 'applied' bit confers deletion authority.
     if archive_cursor is not None:
         auxiliary['daily_archive_locks'] = _daily_archive_lock_page(home, own_store, current, archive_cursor)
+    if runs_cursor is not None:
+        auxiliary['run_workspace_locks'] = _run_workspace_lock_page(home, own_store, current, runs_cursor, previous)
     local_cursor = _partial_store_cursor(previous, 'local_store_events_maintenance')
     if local_cursor is not None and (applied or _own_store_deletion_safe(own_store, home)):
         auxiliary['local_store_events_maintenance'] = _run_owner_event_slice(

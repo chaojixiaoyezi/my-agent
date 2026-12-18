@@ -1,0 +1,307 @@
+"""Settled background run workspaces lose their eight empty writer locks; every body stays byte-identical.
+
+Synthetic local/main and Feishu owners. Runs are written by the real task, claim and run-workspace writers.
+A later maintenance clock ages the fresh files without touching bytes, OS locks or writers.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.common.json_io import locked_json_path
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.user_space import owner_maintenance
+from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    ensure_owner_home,
+    home_paths_with_owner,
+)
+from agent_py_agent.agent.user_space.run_workspace import (
+    EnsureRunWorkspaceRequest,
+    FinishRunWorkspaceRequest,
+    ensure_run_workspace,
+    finish_run_workspace,
+)
+
+NOW = datetime.now(UTC) + timedelta(hours=2)
+BODIES = ("state.json", "task.yaml", "run_workspace.json", "timeline.jsonl", "refs/artifacts/manifest.json",
+          "collab/messages.jsonl", "collab/findings.jsonl", "collab/blackboard.md")
+
+
+@pytest.fixture(params=["local", "feishu"])
+def owner(tmp_path, request):
+    base = ensure_my_agent_home(tmp_path / "store")
+    identity = (OwnerIdentity.local_main() if request.param == "local"
+                else OwnerIdentity.provider_user("feishu", "ou_run_lock_fixture"))
+    home = home_paths_with_owner(base, ensure_owner_home(base.root, identity))
+    store = ConversationStore(Path(home.owner_home_dir) / "conversations")
+    thread = store.threads.get_or_create({
+        "owner_id": home.owner_id, "owner_home": str(home.owner_home_dir), "now": time.time(),
+        "canonical_user_id": identity.owner_id, "channel": "tui" if request.param == "local" else "feishu",
+        "channel_conversation_id": "monitor", "channel_user_id": identity.owner_id,
+    })
+    return SimpleNamespace(home=home, store=store, thread=thread.thread_id, channel=request.param)
+
+
+def _run(o, n, *, status="DONE", link="completed", finish=True):
+    """One scheduled run through the original writers: task link, claim, run workspace, closeout."""
+    task = f"srun_{n:032x}"
+    with o.store.tasks.transition_guard(task):
+        assert o.store.tasks.bind({"thread_id": o.thread, "task_id": task, "goal": "Count blue tiles",
+                                   "now": time.time()}).status == "active"
+    claim = o.store.claims.acquire({"thread_id": o.thread, "task_id": task, "reason": "scheduled_job_due",
+                                    "now": time.time()})
+    assert claim and claim["status"] == "running"
+    key = hashlib.sha256(task.encode()).hexdigest()[:24]
+    paths = ensure_run_workspace(EnsureRunWorkspaceRequest(
+        home=Path(o.home.owner_home_dir), template=f"runs/{{date}}/{key}", task_name="count-blue-tiles",
+        user_prompt="Count blue tiles", request_id=task, run_id=task, task_id=task, owner_id=o.home.owner_id,
+        owner_home=str(o.home.owner_home_dir), source="background_main_agent"))
+    if finish:
+        assert finish_run_workspace(FinishRunWorkspaceRequest(root=paths.root, request_id=task, run_id=task,
+                                                              task_id=task, status=status)) is not None
+        with o.store.tasks.transition_guard(task):
+            assert o.store.tasks.update_status({"task_id": task, "status": link, "now": time.time()}).status == link
+        assert o.store.claims.finish({"thread_id": o.thread, "claim_id": claim["claim_id"], "status": "finished",
+                                      "now": time.time()})["status"] == "finished"
+    return task, paths.root / "work"
+
+
+def _locks(work):
+    return [work / (body + ".lock") for body in BODIES]
+
+
+def _snapshot(paths):
+    return {p: (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode, p.stat().st_ino) for p in paths}
+
+
+def _tree(root):
+    """Every regular file of the synthetic store, with its bytes, mtime, mode and inode."""
+    files = {}
+    for folder, _dirs, names in os.walk(root):
+        for name in names:
+            path = Path(folder) / name
+            info = path.lstat()
+            files[path] = (hashlib.sha256(path.read_bytes()).hexdigest(), info.st_mtime_ns, info.st_mode, info.st_ino)
+    return files
+
+
+def _maintain(home, *, now=NOW, ticks=64):
+    """The public owner pass, then its own continuation ticks until the run page is complete."""
+    retired = 0
+    for _ in range(ticks):
+        assert owner_maintenance.run_owner_retention_if_due(home, now=now.timestamp()).ran
+        marker = json.loads((Path(home.owner_home_dir) / "data" / "maintenance.json").read_text())
+        receipt = marker.get("run_workspace_locks", {})
+        retired += receipt.get("retired", 0)
+        if receipt.get("partial") is not True:
+            return {**receipt, "retired": retired}
+    pytest.fail("bounded run page did not finish")
+
+
+def _page(home, *, now=NOW, since=None):
+    """The same page with the real ports, called directly, until complete."""
+    cursor, total, kept = None, 0, {}
+    for _ in range(64):
+        receipt = owner_maintenance._run_workspace_lock_page(
+            home, SimpleNamespace(legal_hold=False, load_errors=()), now.timestamp(), cursor,
+            {"run_workspace_locks": {"since": since}} if since else {})
+        total += receipt["retired"]
+        for key, value in receipt["kept"].items():
+            kept[key] = kept.get(key, 0) + value
+        if not receipt["partial"]:
+            return total, kept
+        cursor = receipt["cursor"]
+    pytest.fail("bounded run page did not finish")
+
+
+def test_settled_runs_lose_only_their_eight_locks(owner):
+    runs = [_run(owner, n) for n in range(10)]
+    bodies = [work / body for _, work in runs for body in BODIES]
+    task_files = [p for task, _ in runs for p in (owner.store.storage.task_path(task),)]
+    before = _snapshot(bodies + task_files)
+    assert all(lock.is_file() for _, work in runs for lock in _locks(work))
+    receipt = _maintain(owner.home)
+    assert receipt["retired"] == 80
+    assert [lock for _, work in runs for lock in _locks(work) if lock.exists()] == []
+    assert _snapshot(before) == before
+    # The task link's own writer lock is not ours: it stays with its body.
+    assert all(p.with_name(p.name + ".lock").is_file() for p in task_files)
+    # A second pass finds nothing left and changes nothing.
+    assert _page(owner.home)[0] == 0 and _snapshot(before) == before
+
+
+def test_a_page_changes_nothing_but_the_retired_locks(owner):
+    """Task links, claims, wakes, scheduler and notification files: no byte, mtime or inode moves."""
+    settled = [_run(owner, n) for n in range(30, 33)]
+    open_run = _run(owner, 33, finish=False)
+    before = _tree(owner.home.root)
+    assert _page(owner.home)[0] == 24
+    after = _tree(owner.home.root)
+    assert set(before) - set(after) == {lock for _, work in settled for lock in _locks(work)}
+    assert set(after) <= set(before)
+    assert {path: after[path] for path in after} == {path: before[path] for path in after}
+    assert all(lock.exists() for lock in _locks(open_run[1]))
+
+
+def test_young_open_resumable_and_busy_runs_keep_their_locks(owner, monkeypatch):
+    young = _run(owner, 1)
+    resumable = _run(owner, 3, link="interrupted")
+    guided = _run(owner, 4)
+    owner.store.guidance.append({"target_type": "task", "target_id": guided[0], "message": "Synthetic follow-up"})
+    scheduled = _run(owner, 5)
+    store_json = Path(owner.home.owner_home_dir) / "data" / "scheduler" / "store.json"
+    store_json.parent.mkdir(parents=True, exist_ok=True)
+    store_json.write_text(json.dumps({"schema_version": "scheduler_store.v1", "owner": {}, "updated_at": 0,
+                                      "runs": {}, "jobs": {"job_x": {"cancel_pending_run_ids": [scheduled[0]]}}}))
+    held = _run(owner, 6)
+    open_run = _run(owner, 2, finish=False)  # last: its claim is still running
+    kept_runs = (open_run, resumable, guided, scheduled, held)
+    snapshot = _snapshot([lock for _, work in kept_runs for lock in _locks(work)])
+    # Young: the real clock, inside the settle grace.
+    assert _page(owner.home, now=datetime.now(UTC))[0] == 0
+    assert all(lock.exists() for _, work in (young, *kept_runs) for lock in _locks(work))
+    entered, release = threading.Event(), threading.Event()
+
+    def writer():
+        with locked_json_path(held[1] / "timeline.jsonl"):
+            entered.set()
+            release.wait(30)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        assert entered.wait(30)
+        retired, kept = _page(owner.home)
+    finally:
+        release.set()
+        thread.join(30)
+    assert retired == 8  # only the young run, now settled under the later clock
+    assert not any(lock.exists() for lock in _locks(young[1]))
+    assert kept.get("run_open", 0) >= 1 and kept.get("task_open", 0) >= 1
+    assert kept.get("guidance_pending") == 1 and kept.get("scheduler_pending") == 1 and kept.get("writer_busy") == 1
+    assert _snapshot(snapshot) == snapshot
+
+
+def test_late_writes_recreate_their_lock_and_a_late_stop_still_works(owner):
+    task, work = _run(owner, 7)
+    state_before = (work / "state.json").read_bytes()
+    assert _page(owner.home)[0] == 8
+    # A duplicate closeout (gateway recovery after a restart) takes the state lock again and changes nothing.
+    assert finish_run_workspace(FinishRunWorkspaceRequest(root=work.parent, request_id=task, run_id=task,
+                                                          task_id=task, status="DONE")) is not None
+    assert (work / "state.json").read_bytes() == state_before and (work / "state.json.lock").is_file()
+    # A late status change of the finished task (control service stop of a completed run) still works.
+    with owner.store.tasks.transition_guard(task):
+        assert owner.store.tasks.update_status({"task_id": task, "status": "cancelled",
+                                                "now": time.time()}).status == "cancelled"
+    # The recreated lock is young: a pass inside the grace keeps it; a pass after the grace retires it again.
+    assert _page(owner.home, now=datetime.now(UTC) + timedelta(minutes=30))[0] == 0
+    assert _page(owner.home)[0] == 1
+    assert (work / "state.json").read_bytes() == state_before
+
+
+def test_a_crash_between_unlinks_leaves_a_state_the_next_pass_finishes(owner, monkeypatch):
+    from agent_py_agent.agent.user_space import run_workspace_locks
+
+    task, work = _run(owner, 8)
+    bodies = _snapshot([work / body for body in BODIES])
+    calls = []
+    original = os.unlink
+
+    def crash_after_three(name, *args, **kwargs):
+        if kwargs.get("dir_fd") is not None and str(name).endswith(".lock"):
+            if len(calls) == 3:
+                raise OSError("synthetic crash")
+            calls.append(name)
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(run_workspace_locks.os, "unlink", crash_after_three)
+    assert _page(owner.home)[0] == 3
+    monkeypatch.setattr(run_workspace_locks.os, "unlink", original)
+    # The directory changed with our own unlinks: inside the grace the rest waits, after it the rest goes.
+    assert _page(owner.home, now=datetime.now(UTC) + timedelta(minutes=30))[0] == 0
+    assert _page(owner.home)[0] == 5
+    assert not any(lock.exists() for lock in _locks(work))
+    assert _snapshot(bodies) == bodies
+
+
+def test_runs_before_the_recorded_start_are_never_visited(owner):
+    _, work = _run(owner, 9)
+    later = (NOW + timedelta(days=3)).date().isoformat()
+    assert _page(owner.home, now=NOW + timedelta(days=3), since=later) == (0, {})
+    assert all(lock.exists() for lock in _locks(work))
+
+
+def test_idle_page_cost_stays_small(owner):
+    for n in range(20, 30):
+        _run(owner, n)
+    _page(owner.home)
+    samples = []
+    for _ in range(100):
+        start = time.thread_time()
+        _page(owner.home)
+        samples.append((time.thread_time() - start) * 1000)
+    samples.sort()
+    # Ten already-retired runs: every tick re-checks them; p50 must stay within a few milliseconds of CPU.
+    assert samples[50] < 25
+
+
+def _old_tree(env_name, default):
+    tree = os.environ.get(env_name, default)
+    return Path(tree) if tree and (Path(tree) / "agent_py_agent" / "agent").is_dir() else None
+
+
+_OLD = [("1208", _old_tree("MY_AGENT_RELEASE_1208_EXPORT", "/private/tmp/xh/exp/rel1208-155d6e71a")),
+        ("1117", _old_tree("MY_AGENT_B2_LEGACY_EXPORT", ""))]
+_OLD_SCRIPT = r"""
+import json, sys, time
+from pathlib import Path
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.user_space import run_workspace as rw
+owner, task, work = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+assert rw.__file__.startswith(sys.argv[4]), rw.__file__
+store = ConversationStore(owner / "conversations")
+link = store.tasks.load(task)
+state = json.loads((work / "state.json").read_text())
+done = rw.finish_run_workspace(rw.FinishRunWorkspaceRequest(root=work.parent, request_id=task, run_id=task,
+                                                            task_id=task, status="DONE"))
+with store.tasks.transition_guard(task):
+    late = store.tasks.update_status({"task_id": task, "status": "cancelled", "now": time.time()})
+print(json.dumps({"link": link.status, "state": state["status"], "closeout": done is not None,
+                  "late": late.status, "state_lock": (work / "state.json.lock").is_file()}))
+"""
+
+
+@pytest.mark.parametrize("release,tree", _OLD, ids=[name for name, _ in _OLD])
+def test_old_releases_read_and_write_runs_whose_locks_were_retired(owner, release, tree):
+    if tree is None:
+        pytest.skip(f"{release} source export not available")
+    task, work = _run(owner, 11)
+    assert _page(owner.home)[0] == 8
+    state = (work / "state.json").read_bytes()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(Path(owner.home.root).parent),
+           "MY_AGENT_HOME": str(owner.home.root), "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1"}
+    done = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[5]); exec(sys.argv[6])",
+                           str(owner.home.owner_home_dir), task, str(work), str(tree), str(tree), _OLD_SCRIPT],
+                          env=env, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr[-2000:]
+    result = json.loads(done.stdout.strip().splitlines()[-1])
+    assert result == {"link": "completed", "state": "DONE", "closeout": True, "late": "cancelled",
+                      "state_lock": True}
+    assert (work / "state.json").read_bytes() == state
+    # Re-update: the new version retires what the old one recreated, once it is past the grace again.
+    assert _page(owner.home)[0] >= 1
+    assert not any(lock.exists() for lock in _locks(work))
+    assert (work / "state.json").read_bytes() == state
