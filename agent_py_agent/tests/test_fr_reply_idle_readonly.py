@@ -329,6 +329,7 @@ def test_store_without_private_maintenance_clock_can_complete_census(tmp_path):
 def test_unreadable_host_record_name_is_named_evidence_not_a_bare_true(tmp_path):
     store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
     try:
+        assert store.put_if_absent(PendingGatewayReply("fixture-ordinary", "local", "main", "fixture-message"))[1]
         assert store._has_host_delivery_evidence("host-delivery:fixture-none") is False
         pending = store.root / "pending"
         pending.chmod(0o000)
