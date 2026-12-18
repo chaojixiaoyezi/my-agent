@@ -593,7 +593,7 @@ def _catchup_stamp(path, conn, cursor):
             or type(job.get("epoch")) is not int or job["epoch"] < 0):
         return None
     window = records._derived_window(_ProjectionStore(path), conn, job)
-    if (not window.inventory or not window.identity or not window.published(conn)
+    if (not window.k2a or not window.identity or not window.published(conn)
             or conn.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN "
                             "('maintenance_derived_groups','maintenance_derived_dirty','maintenance_derived_paths') "
                             "LIMIT 1").fetchone()):
