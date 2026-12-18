@@ -263,3 +263,76 @@ def test_nonblocking_late_edit_reports_ordinary_sqlite_contention_without_sleepi
         assert preserved.read_bytes() == seg.read(key, revision).payload == raw
         assert not path.exists()
         assert (error.value.errno, sleeps) == (errno.EAGAIN, [])
+
+
+def test_task_page_entry_limit_counts_names_replayed_after_a_cold_resume(tmp_path, monkeypatch):
+    """Count real physical results for both the original name-list reader and its portable replacement."""
+    import time
+
+    from agent_py_agent.agent.user_space import directory_paging
+
+    root = tmp_path / "home"
+    parts = ("conversations", "tasks")
+    tasks = root.joinpath(*parts)
+    tasks.mkdir(parents=True)
+    cap = pack._TASK_RECORD_PACK_PAGE_ENTRIES
+    for i in range(2 * cap + 64):
+        (tasks / f"tile-{i:05}.txt").touch()
+    counts = []
+    listing = getattr(pack, "directory_page", None)
+    if listing is None:
+        original = pack._sorted_names
+
+        def counted(directory):
+            result = original(directory)
+            if isinstance(result, list):
+                counts[-1] += len(result)
+                return result
+
+            def iterate():
+                for item in result:
+                    counts[-1] += 1
+                    yield item
+
+            return iterate()
+
+        monkeypatch.setattr(pack, "_sorted_names", counted)
+        position = ""
+    else:
+        # The cursor comes from the unmodified portable backend in a separate process. No stream
+        # cache is shared. Its visited=cap-1 is an ordinary final batch boundary of the task pager.
+        script = """
+import json, sys
+from pathlib import Path
+from agent_py_agent.agent.common.bounded_walk import directory_page
+root, parts, limit = json.load(sys.stdin)
+names, cursor, done = directory_page(Path(root), tuple(parts), {}, limit, require_dir_fd=False,
+                                    native_directory_supported=lambda: False)
+assert len(names) == limit and not done and cursor["visited"] == limit
+print(json.dumps(cursor))
+"""
+        repo = Path(__file__).resolve().parents[2]
+        child = subprocess.run([sys.executable, "-B", "-X", "gil=0", "-c", script], cwd=repo,
+                               env={**{k: os.environ[k] for k in ("HOME", "MY_AGENT_HOME", "TMPDIR")},
+                                    "PYTHONPATH": str(repo), "PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"},
+                               input=json.dumps([str(root), list(parts), cap - 1]), capture_output=True,
+                               text=True, timeout=60, check=True)
+        position = {"dir": json.loads(child.stdout), "queue": [], "eof": False}
+        monkeypatch.setattr(directory_paging, "_native_directory_supported", lambda: False)
+
+        def watch(*args, **kwargs):
+            names, state, eof = listing(*args, **kwargs)
+            counts[-1] += state.get("last_scanned", len(names))
+            return names, state, eof
+
+        monkeypatch.setattr(pack, "directory_page", watch)
+
+    for _ in range(24):
+        counts.append(0)
+        page = pack._Page(time.time(), time.monotonic() + 30, time.time_ns())
+        position, done = pack._discover(root, None, position, page, frozenset(), frozenset())
+        assert not page.pairs and not page.orphans
+        if done or counts[-1] > cap:
+            break
+    assert max(counts) <= cap, f"one page consumed {max(counts)} physical names; budget {cap}"
+    assert done
