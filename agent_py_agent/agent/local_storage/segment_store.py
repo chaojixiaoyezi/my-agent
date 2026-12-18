@@ -179,6 +179,7 @@ class SegmentStore:
             if prior is not None:
                 try:
                     _cas(self.db, prior, "state='writing'")
+                # absent: CAS 落空说明这片已被另一入口取走：没有可续写的片，另开新片，已提交前缀不动
                 except SegmentError:
                     pass  # 另一入口先取得了这片：本次另开新片，已提交前缀不动。
                 else:

@@ -26,6 +26,7 @@ def _json(value) -> bytes:
 def _source(path, *, lock=False):
     try:
         info = path.stat(follow_symlinks=False)
+    # absent: 来源文件不在：没有来源
     except FileNotFoundError:
         return None
     return _source_stat(info, lock=lock)
@@ -37,6 +38,7 @@ def _source_stat(info, *, lock=False):
     if lock:
         # macOS/Windows expose birthtime. On other systems a change to the
         # weaker ctime evidence may drop attribution, never grant it to a new lock.
+        # absent: 只有 Windows 的 stat 带 st_birthtime_ns（12-18 本机 macOS 3.14t 实测没有），其余平台用 ctime
         return [info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", info.st_ctime_ns)]
     return [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns]
 
@@ -189,4 +191,5 @@ def mirror_creation_root(workspace, project: Path, root: Path | None, anchor: st
             key = _json(identity_for_source(scope, ("root", anchor)).key).decode() if anchor else None
             _repair(repo, project, root, key, mutation=mutation, acquired=acquired, creator=creator)
     except (OSError, sqlite3.Error, ValueError, RuntimeError) as exc:
+        # absent: 捕获的几类异常里只有部分带 code 或 sqlite_errorname，其余用类型名作原因
         _warn_root_diverged(getattr(exc, "code", None) or getattr(exc, "sqlite_errorname", None) or type(exc).__name__)

@@ -132,6 +132,7 @@ def _latest(directory: int) -> int:
     def exists(sequence):
         try:
             info = os.stat(_name(sequence), dir_fd=directory, follow_symlinks=False)
+        # absent: 这一卷不存在：连续前缀到此为止
         except FileNotFoundError:
             return False
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -305,6 +306,7 @@ def read_day_item(owner: Path, stream: str, day: date, relative: str, key: str,
     if sequences is None:
         try:
             directory = open_directory_beneath(owner, parts, require_dir_fd=True)
+        # absent: 这一天的卷目录不存在：没有这一项
         except FileNotFoundError:
             return None
         try:

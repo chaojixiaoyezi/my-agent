@@ -139,6 +139,7 @@ def restore_memory_migration_backups(roots, check):
         for target in inventory.discover_runtime_db_targets(root):
             try:
                 canonical_owner_home_ref(root, target.owner_home)
+            # absent: 直接或旧位置的运行库不是独立的 owner 主目录，不算一户
             except ValueError:
                 continue  # direct/legacy runtime DB locations are not separate owner homes
             yield target.owner_home
@@ -494,7 +495,9 @@ def _transient_capacity_read(exc):
     if type(exc) is ProjectionReadUnavailableError:
         cause = exc.__cause__
         return (exc.reason == "sqlite_read_busy" and exc.retryable is True and exc.operation in ("open", "query")
+                # absent: sqlite_cleanup_error 只在清理也失败时挂上（sqlite_recovery.py:72 等）；没有就是清理没失败
                 and getattr(exc, "sqlite_cleanup_error", None) is None and isinstance(cause, sqlite3.Error)
+                # absent: Python 里构造的 sqlite3 异常没有 sqlite_errorcode（12-18 本机 3.14t 实测），只有 C 层抛出的才有
                 and type(exc.sqlite_errorcode) is int and exc.sqlite_errorcode == getattr(cause, "sqlite_errorcode", None)
                 and state._sqlite_busy(cause))
     return isinstance(exc, sqlite3.Error) and state._sqlite_busy(exc)
@@ -612,6 +615,7 @@ def _capacity_core(root, db, domain, phase, rows, disk_for):
             with _projection_directory(root / name, read_only=True, require_private_directory=False) as (_, verify):
                 delta |= _regular_file_stat(root / name, require_owner=True) is not None
                 verify()
+        # absent: 这一域的投影目录不存在：没有增量
         except FileNotFoundError:
             continue
     if delta:

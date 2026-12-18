@@ -30,6 +30,7 @@ class ForegroundReadTicket:
             return None
         try:
             cursor = json.loads(raw)
+        # absent: 元数据游标不是 JSON 就不是本版写的票，与上面其它形状不符同样答没有票
         except (TypeError, ValueError):
             return None
         if not isinstance(cursor, dict) or type(cursor.get("inventory")) is not int or cursor["inventory"] != 1:

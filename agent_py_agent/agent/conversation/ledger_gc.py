@@ -91,6 +91,7 @@ class _Busy(Exception):
 def _stamp_at(directory, name):
     try:
         return file_stamp(os.stat(name, dir_fd=directory, follow_symlinks=False))
+    # absent: 名字已不在：没有文件戳
     except FileNotFoundError:
         return None
 

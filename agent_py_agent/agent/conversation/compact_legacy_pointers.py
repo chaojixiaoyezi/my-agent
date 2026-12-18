@@ -137,6 +137,7 @@ def _present(home):
         for folder in _FOLDERS:
             try:
                 os.stat(folder, dir_fd=parent, follow_symlinks=False)
+            # absent: 这个旧指针目录不存在，看下一个
             except FileNotFoundError:
                 continue
             return True
@@ -174,6 +175,7 @@ def _still_bound(opened, folder):
             return stat.S_ISDIR(entry.st_mode) and _ident(entry) == identity
         finally:
             os.close(parent)
+    # keep: changed 计入 kept 并记入 unverified_folders（_finish_folder）；核不到仍是原目录就不删
     except OSError:
         return False
 
@@ -199,6 +201,7 @@ def _drop_empty(req, opened, folder):
             return False
         try:
             os.rmdir(folder, dir_fd=opened[3])
+        # keep: changed 计入 kept 并记入 unverified_folders（_finish_folder）；目录非空或删不掉就留着，不按名字重试
         except OSError:
             return False  # Includes ENOTEMPTY; an uncertain directory is never retried by name.
         return True

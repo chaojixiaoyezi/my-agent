@@ -159,7 +159,9 @@ def _content_stream_matches(handle, content):
 # 类用途: 提供记录的路径解析、精确比较及完整读取辅助。
 class _LocalStoreRecordHelpers:
     def _short_body_ticket_in(self, conn):
+        # absent: _short_body_write_ticket 只在本库启用短正文后设置（local_store_short_body.py:185）；没有就是未启用
         writer = getattr(self, "_short_body_write_ticket", None)
+        # absent: _foreground_short_body_reads 只在前台库设置（owner_resources.py:76）；没有就是非前台库
         if writer is not None or not getattr(self, "_foreground_short_body_reads", False):
             return writer
         # 只观察同一工作区已经发表的标记，绝不在前台启动激活、枚举进程或等待维护。
@@ -177,7 +179,9 @@ class _LocalStoreRecordHelpers:
 
     @property
     def _short_body_ticket(self):
+        # absent: _short_body_write_ticket 只在本库启用短正文后设置（local_store_short_body.py:185）；没有就是未启用
         writer = getattr(self, "_short_body_write_ticket", None)
+        # absent: _foreground_short_body_reads 只在前台库设置（owner_resources.py:76）；没有就是非前台库
         if writer is not None or not getattr(self, "_foreground_short_body_reads", False):
             return writer
         with self._passive_connection() as conn:
@@ -188,6 +192,7 @@ class _LocalStoreRecordHelpers:
         if not conn.in_transaction:
             conn.execute("BEGIN")
         ticket = self._short_body_ticket_in(conn)
+        # absent: _foreground_short_body_reads 只在前台库设置（owner_resources.py:76）；没有就是非前台库
         read = (self._row_to_result if ticket is None and not getattr(self, "_foreground_short_body_reads", False)
                 else partial(self._row_to_result, ticket=ticket))
         return lambda row, **kwargs: read(SelectedBodyRow(row, conn), **kwargs)
@@ -222,6 +227,7 @@ class _LocalStoreRecordHelpers:
     def _no_table_body(self, row):
         private = body_folder_private(self.db_path.parent)
         return private is False or (private is True and isinstance(row, SelectedBodyRow) and empty_body_tables_in(
+            # absent: _body_table_locations 只在私有正文目录建库时设置（schema.py:290）；没有就是没有正文表位置提示
             row.connection, getattr(self, "_body_table_locations", None)))
 
     def _db_body(self, row, compare_to=None):
@@ -545,6 +551,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
         clean_id = str(record_id or "").strip()
         if not clean_id:
             return False
+        # absent: _short_body_write_ticket 只在本库启用短正文后设置（local_store_short_body.py:185）；没有就是未启用
         active = getattr(self, "_short_body_write_ticket", None)
         with _derived_mutation_lock(self):
             with self._connection() as conn:
@@ -982,6 +989,7 @@ def _upsert_record_serialized(store, params):
     )
 
     with ExitStack() as locks:
+        # absent: _short_body_write_ticket 只在本库启用短正文后设置（local_store_short_body.py:185）；没有就是未启用
         ticket = getattr(store, "_short_body_write_ticket", None)
         short = ticket is not None and len(params.content) <= PREVIEW_CHARS
         # 不建正文锁的写者必须与原来的共享写者互斥，复用已有派生排他门。
@@ -2229,6 +2237,7 @@ def _indexable_path(store, stored):
         current /= part
         try:
             info = current.lstat()
+        # absent: 路径中这一段已不在：后面的段不用再看
         except FileNotFoundError:
             break
         if current == path:

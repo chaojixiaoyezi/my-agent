@@ -191,6 +191,7 @@ def checkpoint_row_lookup(path: Path, *, validator=None, publish_projection=Fals
             projection.path.with_name(projection.path.name + '.generation.lock').lstat()
             persistent = stack.enter_context(projection.connection(write=publish_projection))
             saved = projection.load(persistent, validator)
+        # absent: 空投影是正常形态：投影库或它的代锁文件不存在就按无存量读，不建库也不修复
         except FileNotFoundError:
             persistent = None
         except (OSError, sqlite3.Error):

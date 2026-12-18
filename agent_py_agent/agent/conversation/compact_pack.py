@@ -92,6 +92,7 @@ def _fence_open(owner_home: Path) -> bool:
 
     try:
         return bool(_raised(owner_home))
+    # keep: fence_closed 计入 kept（调用方 _keep）；闸读不了按未开处理，本轮不打包、原件不动
     except (owner_state.OwnerStateError, OSError, ValueError, sqlite3.Error):
         return False  # 运行库缺席、权限不可信、正在导出或快照变化：都按未开闸处理，本轮不打包
 
@@ -99,6 +100,7 @@ def _fence_open(owner_home: Path) -> bool:
 def _thread_names(root: Path, after: str, limit: int):
     try:
         directory = open_directory_beneath(root, ("archive",), require_dir_fd=True)
+    # absent: 还没有 archive 目录就没有线程可扫
     except FileNotFoundError:
         return []
     try:
@@ -113,6 +115,7 @@ def _candidates(root: Path, tid: str, now: float):
     """未到宽限、非私有单链接普通文件或名字不符的散叶一律不选。"""
     try:
         directory = open_directory_beneath(root, ("archive", tid), require_dir_fd=True)
+    # absent: 线程目录已不在或这个名字不是目录：没有可选的散叶
     except (FileNotFoundError, NotADirectoryError):
         return []
     found = []
@@ -157,6 +160,7 @@ def _copy_row(tid: str, name: str, raw: bytes):
 
     try:
         row = json.loads(raw)
+    # keep: changed 计入 kept（调用方 _load_copy）；这行不是 JSON 就不打包，原件不动
     except (ValueError, UnicodeError):
         return None
     identity = row.get("checkpoint_id") if type(row) is dict else None
@@ -275,6 +279,7 @@ def _walk_chain(request, work, tid, thread, directory, copies, state, loaded):
 def _is_loose(directory, name):
     try:
         os.stat(name, dir_fd=directory, follow_symlinks=False)
+    # absent: 散叶名字已不在：不是散件
     except FileNotFoundError:
         return False
     return True
@@ -288,6 +293,7 @@ def _lowest_generation(directory, tid, names):
     for name in names:
         try:
             raw, _ = _read_leaf(directory, name)
+        # absent: 候选已不在或读时在变就没有可比的代号，按 docstring 不参与停止点；装载时 _load_copy 另记 changed
         except (FileNotFoundError, _LeafChanged):
             continue
         row = _copy_row(tid, name, raw)
@@ -361,6 +367,7 @@ def pack_page(request, state: dict, thread_record) -> dict:
     owner = Path(request.home.owner_home_dir)
     try:
         threads = _thread_names(root, state.get("after", ""), _COMPACT_PACK_PAGE_DIRS)
+    # keep: error 计入 kept（_keep(state, "error")）；archive 目录不可读时本轮不打包、原件不动
     except OSError:
         threads = None
     if threads is None:

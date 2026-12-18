@@ -14,6 +14,7 @@ def borrowed_sqlite_header(descriptor: int, identity: tuple[int, int], *, size: 
             return None
         header = os.pread(descriptor, size, 0)
         after = os.fstat(descriptor)
+    # absent: 借读的 FD 可能已被 SQLite 关闭或复用（EBADF）：这个 FD 上没有库头，只作构建提示
     except (OSError, ValueError):
         return None
     return header if (after.st_dev, after.st_ino) == identity else None
@@ -26,12 +27,14 @@ def scan_open_sqlite_header(identity: tuple[int, int], *, size: int = 20) -> tup
             for entry in entries:
                 try:
                     descriptor = int(entry.name)
+                # absent: /dev/fd 里不是数字的名字不是描述符
                 except ValueError:
                     continue
                 header = borrowed_sqlite_header(descriptor, identity, size=size)
                 if header is None:
                     continue
                 return descriptor, header
+    # absent: 没有 /dev/fd 的平台或本进程列不了它：没有可借读的库头，结果只作构建提示
     except OSError:
         pass
     return None, b""
@@ -41,9 +44,11 @@ def opened_sqlite_writer_version(db: Path) -> str | None:
     """已打开的普通主库：版本有效时仅给出上次写库的构建提示，不能证明业务布局或 WAL 状态。"""
     try:
         details = os.lstat(db)
+        # absent: Windows 没有 os.pread：读不了库头，就没有构建提示
         if not hasattr(os, "pread") or not stat.S_ISREG(details.st_mode):
             return None
         _, header = scan_open_sqlite_header((details.st_dev, details.st_ino), size=100)
+    # absent: 主库不在或读不了时没有构建提示；docstring 说明它只是上次写库的提示，不证明任何状态
     except OSError:
         return None
     if (len(header) != 100 or header[:16] != b"SQLite format 3\x00"

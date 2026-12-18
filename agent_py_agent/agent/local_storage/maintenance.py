@@ -573,6 +573,7 @@ class LocalStoreMaintenanceMixin:
                     if "created_at" in row.keys() and "content_hash" in row.keys():
                         try:
                             if (offline_body_tables_allowed(self.db_path.parent)
+                                    # absent: _body_table_locations 只在私有正文目录建库时设置（schema.py:290）；没有就是没有正文表位置提示
                                     and not empty_body_tables_in(conn, getattr(self, "_body_table_locations", None))):
                                 if exists and not has_body_evidence(conn, row["id"]):
                                     continue
@@ -2517,6 +2518,7 @@ def _fts_prepare_in(store, conn, limits, identity, directory_parts, directory):
             # Never spend the whole missing-file read on a preview-sized budget.
             byte_length = None
             if (offline_body_tables_allowed(store.db_path.parent)
+                    # absent: _body_table_locations 只在私有正文目录建库时设置（schema.py:290）；没有就是没有正文表位置提示
                     and not empty_body_tables_in(conn, getattr(store, "_body_table_locations", None))):
                 with store._passive_connection() as reader:
                     byte_length = stored_byte_length(reader, row)

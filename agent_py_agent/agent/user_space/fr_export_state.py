@@ -93,6 +93,7 @@ def require_supported_pack_files(root):
     for domain, parts in PENDING_PACK_HANDOFF.values():
         try:
             directory = open_directory_beneath(root, parts, require_dir_fd=True)
+        # absent: 这个域的固定目录不存在：没有待导回的片
         except FileNotFoundError:
             continue
         try:

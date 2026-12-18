@@ -52,6 +52,7 @@ class _YieldDay(Exception):
 def _name_date(name):
     try:
         parsed = date.fromisoformat(name)
+    # absent: 名字不是 ISO 日期就不是日目录
     except ValueError:
         return None
     return parsed if parsed.isoformat() == name else None
@@ -60,6 +61,7 @@ def _name_date(name):
 def _info(fd, name):
     try:
         return os.stat(name, dir_fd=fd, follow_symlinks=False)
+    # absent: 名字已不在
     except FileNotFoundError:
         return None
 
@@ -84,6 +86,7 @@ class _Day:
             chain = []
             try:
                 fd = open_directory_beneath(self.root, self.parts + parts, observations=chain, require_dir_fd=True)
+            # absent: 这一层目录不存在：没有可看的锁
             except FileNotFoundError:
                 fd = None
             else:
@@ -337,6 +340,7 @@ def settle_daily_archive_locks(home, cursor, *, now, ports):
                 position = new_position
     except _YieldDay:
         pass
+    # keep: page_unverified 计入 kept；来源过时或读不了时不放宽核对，下一轮从根重来
     except (OSError, NoFollowPathError, ValueError):
         # A stale/unknown source never relaxes the check; retry from the roots on the next due round.
         complete = True

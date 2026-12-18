@@ -99,6 +99,7 @@ def _set_body_time(fd, updated_at):
     # 按秒值的十进制表示转纳秒，避免浮点乘法丢失低位。无可信正时间就保留写入时刻。
     try:
         value = Decimal(str(updated_at)).scaleb(9)
+    # absent: updated_at 不是数：没有可信的正时间，保留写入时刻
     except DecimalException:
         return
     if not value.is_finite() or not 1 <= value < time.time_ns():
@@ -106,6 +107,7 @@ def _set_body_time(fd, updated_at):
     stamp = int(value)
     try:
         os.utime(fd, ns=(stamp, stamp))
+    # absent: 平台不支持按 FD 改时间（os.utime 抛 NotImplementedError）：保留写入时刻
     except NotImplementedError:
         return
     except OSError as exc:

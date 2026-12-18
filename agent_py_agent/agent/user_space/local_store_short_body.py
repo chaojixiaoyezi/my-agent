@@ -762,6 +762,7 @@ def _activation_error(exc, stage):
 
 def retire_owner_short_bodies(root: Path, store, *, now: datetime):
     """每库每访一片；轮内上界固定，下一轮只由维护入口重新绑定。"""
+    # absent: _short_body_write_ticket 只在本库启用短正文后设置（本模块 :185）；没有就是未启用，回 LOCAL_STORE_NOT_ACTIVATED
     ticket = getattr(store, "_short_body_write_ticket", None)
     if not ticket or ticket.root != root or ticket.db != store.db_path:
         return _refused("LOCAL_STORE_NOT_ACTIVATED")

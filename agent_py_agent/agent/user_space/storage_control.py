@@ -319,6 +319,7 @@ def _recheck_time(row):
     if row is not None and type(row[0]) in (int, float) and math.isfinite(row[0]):
         try:
             return time.strftime("下次自动复查约 %H:%M。", time.localtime(row[0]))
+        # absent: 时间戳超出本机 localtime 能表示的范围：没有可显示的复查时刻，只影响提示文字
         except (OSError, ValueError, OverflowError):
             pass
     return ""

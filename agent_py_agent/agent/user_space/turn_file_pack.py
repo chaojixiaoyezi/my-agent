@@ -237,7 +237,7 @@ def _read_leaf(root, parts, name, now, activated_ns):
                 or info.st_mtime_ns <= activated_ns
                 or info.st_mtime_ns > (now - TURN_FILE_PACK_GRACE_SECONDS) * 1_000_000_000):
             return None
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=parent)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
         with os.fdopen(fd, "rb") as handle:
             before = os.fstat(handle.fileno())
             data = handle.read(limit + 1)
@@ -292,6 +292,7 @@ def _bundle_settled(root, bundle, page, held):
     try:
         if fact.stat().st_size > k0._OWNER_STATE_MAX_BYTES:
             return False
+    # absent: 原件不在时事实可能已打包，交给下面的 read_turn_file 读打包件
     except FileNotFoundError:
         pass
     found = read_turn_file(fact)
@@ -308,6 +309,7 @@ def _request_snapshot(name):
 def _day(name):
     try:
         return date.fromisoformat(name).isoformat() == name
+    # absent: 名字不是 ISO 日期就不是日目录
     except ValueError:
         return False
 
@@ -348,6 +350,7 @@ def _sorted_names(directory):
     try:
         with os.scandir(directory) as entries:
             return sorted((entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries)
+    # absent: 目录不在或这个名字不是目录：没有名字可扫
     except (FileNotFoundError, NotADirectoryError):
         return []
 
@@ -452,6 +455,7 @@ def _held_task_ids(home):
 
     try:
         policy = MemoryRetentionPolicy.from_payload(json.loads(Path(home.owner_retention_json).read_bytes()))
+    # keep: legal_hold_or_policy（回执原因，调用方 :594）；策略读不了与全户保全同样处理，本轮不打包、原件不动
     except (OSError, ValueError, TypeError):
         return None
     return None if policy.legal_hold else frozenset(policy.legal_hold_task_ids)
@@ -484,6 +488,7 @@ def _activated_ns(root):
                 return None
             with k0._file_row_snapshot(owner, ticket, blocking=False) as db:
                 row = db.execute("SELECT MIN(imported_at) FROM meta").fetchone()
+    # keep: not_activated（回执原因，调用方 rest_for）；启用时刻读不了就不打包，原件不动，宽限后再看
     except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError):
         return None
     value = row[0] if row else None
@@ -533,6 +538,7 @@ def _write_page(root, page):
         # 门读不了与门关同样处理：续点不动，宽限后再看。
         try:
             ticket = _main_granted(root) and _catchup_grant(root, owner, require_ticket=True)
+        # keep: storage_fence（回执原因）；门读不了与门关同样处理，本页不写、原件不动，宽限后再看
         except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError):
             ticket = None
         if not ticket or not ticket.published:
@@ -558,6 +564,7 @@ def _write_page(root, page):
                     raise SegmentError("segment_readback_failed: keep the original")
                 try:
                     _retire_leaf(root, item, packed_stamp=file_stamp(item.info))
+                # keep: kept 计数；原件锁忙、读后变了或已不在都不删，段里的打包件留作下一拍核对
                 except (BlockingIOError, _Changed, FileNotFoundError):
                     counts["kept"] += 1
                     continue
@@ -595,10 +602,7 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
         return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "legal_hold_or_policy")
     if "activated_ns" not in cursor:
         # 启用时刻只取一次并随续点保存；还没启用的户一小时后再看，不扫目录。
-        try:
-            activated = _activated_ns(root)
-        except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError):
-            activated = None
+        activated = _activated_ns(root)
         if activated is None:
             return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "not_activated")
         cursor["activated_ns"] = activated
@@ -614,6 +618,7 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
             counts = _write_page(root, page)
         except (OSError, ValueError, sqlite3.Error, SegmentError, k0.OwnerStateError) as exc:
             # 未核件一个都没删；短暂休息后从同一续点重来，不在坏状态上逐拍空转。
+            # absent: 只有 OwnerStateError 带 code，其余异常用类型名作原因
             return rest_for(_TURN_FILE_PACK_RETRY_SECONDS, getattr(exc, "code", None) or type(exc).__name__)
         reason = counts.pop("reason", None)
         if reason:

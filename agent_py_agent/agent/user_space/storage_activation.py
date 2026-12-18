@@ -212,6 +212,7 @@ def _activate(root, proofs, deadline, layout, details, plans, main_raised=True, 
                     # 补账只用原来已切换的户。即使本拍另一个域可升代，也须等下次从头复核。
                     ordinary = []
                     for entry, options in checked:
+                        # absent: 这个域没有补账工作时 options 里没有 work（None），就没有 catchup
                         if getattr(options.get("work"), "catchup", None) is not None:
                             details[state.LOCAL_STORE_SHORT_BODY.name] = "LOCAL_STORE_OWNER_GENERATION_REQUIRED"
                         else:
@@ -329,6 +330,7 @@ class Activation:
         return self._settled is self._wake and self._settled_at <= time.time() < self._wake_at
 
     def _note_k2a(self, owner, code, short, plan):
+        # absent: 这个根还没有计划时 self._plans.get(root) 为 None，没有 retirement_stock
         if code == short == "more" and getattr(plan, "retirement_stock", False):
             if owner in self._k2a_due or self._catchup_room():
                 self._k2a_due[owner] = time.monotonic() + _K2A_CATCHUP_SECONDS

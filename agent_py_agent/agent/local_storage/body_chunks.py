@@ -98,11 +98,13 @@ def body_read_view(conn):
 
 def body_folder_private(folder):
     """For custom POSIX paths, opt out only on positive evidence about the actual directory."""
+    # absent: Windows 没有 os.geteuid：返回 None，保留原 Windows/ACL 校验路径
     euid = getattr(os, "geteuid", None)
     if euid is None:
         return None  # Preserve the original Windows/ACL validation path.
     try:
         info = folder.lstat()
+    # absent: 目录读不了就没有“私有”的正面证据，返回 None（未核实）；offline_body_tables_allowed 据此报 LS_BODY_FOLDER_UNVERIFIED
     except OSError:
         return None
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != euid():
@@ -112,6 +114,7 @@ def body_folder_private(folder):
 
 def offline_body_tables_allowed(folder):
     private = body_folder_private(folder)
+    # absent: Windows 没有 os.geteuid：那里 None 走原 ACL 校验，不报未核实
     if private is None and hasattr(os, "geteuid"):
         raise PermissionError("LS_BODY_FOLDER_UNVERIFIED")
     return private is not False
@@ -141,6 +144,7 @@ def empty_body_tables_in(conn, locations):
               AND m.name='ls_body_revision' AND b.name='ls_body' AND m.sql=? AND b.sql=?
             """, (*locations, *_BODY_DDL)).fetchone()
     except sqlite3.OperationalError as exc:
+        # absent: Python 里构造的 sqlite3 异常没有 sqlite_errorcode（12-18 本机 3.14t 实测），只有 C 层抛出的才有
         if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
             raise  # Do not turn cancellation, contention or an I/O failure into legacy absence.
         return False  # The validated path distinguishes an old database from an incomplete layout.
