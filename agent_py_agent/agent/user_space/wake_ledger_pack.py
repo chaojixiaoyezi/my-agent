@@ -2,6 +2,8 @@
 
 两份账：已处理信封 conversations/wake_queue/handled/<wake>.json 与去重发布记录
 conversations/wake_queue/dedupe/<thread>.scheduler-run_<run>.json，各带一把同名 .lock，每轮 4 个散件。
+会话库有两处：户级 conversations/，以及工作区会话库 workspace/runtime/workspaces/<工作区>/conversations/
+（SimpleAgent 真实路径的监控轮次都记在这里）。两处同样处理，打包件的相对路径带各自的前缀。
 轮次已离开调度库（终态已入历史、无待停）、唤醒已处理满宽限后，按固定次序处理一对：追加帧 → 发表定位 →
 读回逐字节核对 → 持原发布门与原锁、核 inode 后先删去重记录、再删已处理信封（与原 14 天规则同序），
 最后删两把锁。任一步中断只留原件或已核的打包件；重跑按 (相对路径, 修订) 幂等，不重复追加。
@@ -57,6 +59,8 @@ _WAKE_LEDGER_RETENTION_SECONDS = 14 * 86400
 
 _SEGMENT_ROOT = "archive"
 _QUEUE = ("conversations", "wake_queue")
+# 工作区会话库所在目录（user_space.runtime_paths 的默认布局）：每个工作区一个 <名>/conversations。
+_WORKSPACES = ("workspace", "runtime", "workspaces")
 _HANDLED = (*_QUEUE, "handled")
 _DEDUPE = (*_QUEUE, "dedupe")
 _KEY_STEM = ".scheduler-run_"
@@ -67,11 +71,13 @@ _EXPIRED = ("SELECT segment FROM segment_catalog WHERE scope=? AND stream=? AND 
 
 
 def _locate(path):
-    """只认 owner 根下 conversations/wake_queue 的已处理信封与调度轮次去重记录；返回 (owner 根, 相对路径)。"""
+    """只认会话库 wake_queue 的已处理信封与调度轮次去重记录（户级 conversations/，或工作区会话库
+    workspace/runtime/workspaces/<工作区>/conversations/）；返回 (owner 根, 相对路径)。"""
     parts = Path(path).absolute().parts
     if (len(parts) > 5 and parts[-4:-2] == _QUEUE and parts[-2] in ("handled", "dedupe")
             and parts[-1].endswith(".json") and (parts[-2] == "handled" or _KEY_STEM in parts[-1])):
-        return Path(*parts[:-4]), "/".join(parts[-4:])
+        cut = -8 if len(parts) > 9 and parts[-8:-5] == _WORKSPACES else -4
+        return Path(*parts[:cut]), "/".join(parts[cut:])
     return None
 
 
@@ -214,7 +220,8 @@ class _Page:
         self.root, self.now, self.deadline, self.activated_ns, self.held = root, now, deadline, activated_ns, held
         self.entries = self.bytes = 0
         self.items: list[_Pair] = []
-        self.orphans: list[str] = []
+        self.orphans: list[tuple[tuple[str, ...], str]] = []
+        self.pre: tuple[str, ...] = ()  # 正在扫的会话库前缀：户级为空，工作区库为 workspace/runtime/workspaces/<名>
         self._busy = None
 
     def capped(self):
@@ -237,8 +244,9 @@ class _Page:
 
 def _candidate(page, name):
     root, now = page.root, page.now
+    handled, queue = (*page.pre, *_HANDLED), (*page.pre, *_QUEUE)
     try:
-        info = os.stat(root.joinpath(*_HANDLED, name), follow_symlinks=False)
+        info = os.stat(root.joinpath(*handled, name), follow_symlinks=False)
     except OSError:
         return None
     # 启用前写的信封只有旧存量（旧版写的或本版启用前发布的），只 stat 不读；放行只看信号里的归属标记。
@@ -246,7 +254,7 @@ def _candidate(page, name):
             or info.st_mtime_ns > (now - WAKE_LEDGER_PACK_GRACE_SECONDS) * 1e9):
         return None
     try:
-        read = _read_leaf(root, _HANDLED, name)
+        read = _read_leaf(root, handled, name)
     except OSError:
         return None
     if read is None:
@@ -260,13 +268,13 @@ def _candidate(page, name):
     if busy is None or signal.root_task_id in busy or signal.wake_signal_id in busy:
         return None
     for kind in ("urgent", "normal"):
-        if os.path.lexists(root.joinpath(*_QUEUE, kind, name)):
+        if os.path.lexists(root.joinpath(*queue, kind, name)):
             return None
     from ..conversation.store_io import safe_file_stem
 
-    dedupe = _Leaf(_DEDUPE, f"{safe_file_stem(signal.thread_id)}.{safe_file_stem(signal.dedupe_key)}.json")
+    dedupe = _Leaf((*page.pre, *_DEDUPE), f"{safe_file_stem(signal.thread_id)}.{safe_file_stem(signal.dedupe_key)}.json")
     try:
-        found = _read_leaf(root, _DEDUPE, dedupe.name)
+        found = _read_leaf(root, dedupe.parts, dedupe.name)
     except OSError:
         return None
     page.entries += 1
@@ -274,7 +282,7 @@ def _candidate(page, name):
         if not _dedupe_matches(found[1], signal):
             return None
         dedupe.info, dedupe.data = found
-    return _Pair(signal, _Leaf(_HANDLED, name, *read), dedupe)
+    return _Pair(signal, _Leaf(handled, name, *read), dedupe)
 
 
 def _after_activation(path, activated_ns):
@@ -289,17 +297,15 @@ def _ledger_name(name):
             and len(os.fsencode(name)) <= 255)
 
 
-def _next_batch(page, at):
+def _next_batch(page, at, parts=_HANDLED, count=_WAKE_LEDGER_DISCOVERY_BATCH_COUNT):
     """按目录物理续点取下一批名字（不排序、不先列全目录）。"""
     from .directory_paging import directory_page
 
     try:
-        names, at, complete = directory_page(page.root, _HANDLED, at, _WAKE_LEDGER_DISCOVERY_BATCH_COUNT,
-                                             require_dir_fd=False)
+        names, at, complete = directory_page(page.root, parts, at, count, require_dir_fd=False)
     except ValueError:
         # 续点读不懂（坏了或是别的格式）：从头开一轮，不在坏续点上原地打转。
-        names, at, complete = directory_page(page.root, _HANDLED, {}, _WAKE_LEDGER_DISCOVERY_BATCH_COUNT,
-                                             require_dir_fd=False)
+        names, at, complete = directory_page(page.root, parts, {}, count, require_dir_fd=False)
     # 读一次目录记 1，读到但不可用的目录项也记；可用的名字在逐个查看时各记 1。
     scanned = at.get("last_scanned") if isinstance(at, dict) else None
     scanned = scanned if type(scanned) is int and scanned >= len(names) else len(names)
@@ -308,10 +314,38 @@ def _next_batch(page, at):
 
 
 def _discover(page, walk):
-    """按目录物理续点分批续扫；返回 (续点, 是否扫完)，续点为 {"at": 目录续点, "left": 本批没看的名字}。
-    每页至少看完一批才看时限和目录项额度，所以过了预算续点也往前走；一页写满时，本批还没看的名字随续点交给
-    下一页，不丢也不重看。"""
-    directory = page.root.joinpath(*_HANDLED)
+    """先扫户级会话库，再按目录物理续点一个一个扫工作区会话库；返回 (续点, 是否扫完)。续点在单库续点之外记
+    space（当前库，户级为空串）与 spaces（工作区目录续点）。一个库扫完就先取下一个库：没有了即一轮扫完；本页已满
+    时续点停在新库开头，所以每页都往前走。取库时目录一项也没读到（可移植枚举让路）记 next，下一页不重扫本库。"""
+    walk = walk if isinstance(walk, dict) else {}
+    space, spaces = walk.get("space", ""), walk.get("spaces", {})
+    skip = walk.get("next") is True
+    inner = {} if skip else walk
+    while True:
+        if not skip:
+            page.pre = (*_WORKSPACES, space) if space else ()
+            inner, done = _discover_store(page, inner)
+            if not done:
+                return {**inner, "space": space, "spaces": spaces}, False
+        names, spaces, complete, scanned = _next_batch(page, spaces, _WORKSPACES, 1)
+        if names:
+            space, inner, skip = names[0], {}, False
+            if page.full():
+                return {"space": space, "spaces": spaces}, False
+        elif complete:
+            return {}, True
+        elif not scanned or page.full():
+            return {"space": space, "spaces": spaces, "next": True}, False
+        else:
+            skip = True
+
+
+def _discover_store(page, walk):
+    """一个会话库（page.pre）的已处理目录按目录物理续点分批续扫；返回 (续点, 是否扫完)，续点为
+    {"at": 目录续点, "left": 本批没看的名字}。每页至少看完一批才看时限和目录项额度，所以过了预算续点也往前走；
+    一页写满时，本批还没看的名字随续点交给下一页，不丢也不重看。"""
+    handled = (*page.pre, *_HANDLED)
+    directory = page.root.joinpath(*handled)
     walk = walk if isinstance(walk, dict) else {}
     at = walk.get("at") if isinstance(walk.get("at"), dict) else {}
     left = walk.get("left") if isinstance(walk.get("left"), list) else []
@@ -323,7 +357,7 @@ def _discover(page, walk):
                 return {}, True
             if seen >= _WAKE_LEDGER_DISCOVERY_BATCH_COUNT and page.full():
                 return {"at": at}, False
-            names, at, complete, scanned = _next_batch(page, at)
+            names, at, complete, scanned = _next_batch(page, at, handled)
             if not (scanned or complete):
                 return {"at": at}, False  # 这次一项也没读到（如可移植枚举让路）：带续点交还，不原地空转
             seen += scanned - len(names)
@@ -337,7 +371,7 @@ def _discover(page, walk):
             body = name[:-5]
             # 只收启用后留下的锁：旧存量的孤锁归原 24 小时孤锁回收，不为它们逐轮开写门。
             if not os.path.lexists(directory / body) and _after_activation(directory / name, page.activated_ns):
-                page.orphans.append(body)
+                page.orphans.append((page.pre, body))
         elif name.endswith(".json"):
             item = _candidate(page, name)
             if item is not None:
@@ -396,16 +430,16 @@ def _pack_pair(db, store, scope, storage, root, pair, now):
         _retire_leaf(root, pair.handled, packed_stamp=file_stamp(pair.handled.info))
 
 
-def _retire_orphan(db, store, scope, root, name):
+def _retire_orphan(db, store, scope, root, pre, name):
     """已处理信封已删、锁还在（上次在收锁前中断）：确有打包件才收它和同一代去重记录留下的锁。"""
-    handled = _Leaf(_HANDLED, name)
+    handled = _Leaf((*pre, *_HANDLED), name)
     data = _packed(db, root, scope, handled.relative)
     signal = _new_scheduler_wake(_json(data), name) if data is not None else None
     if signal is None:
         return 0
     from ..conversation.store_io import safe_file_stem
 
-    dedupe = _Leaf(_DEDUPE, f"{safe_file_stem(signal.thread_id)}.{safe_file_stem(signal.dedupe_key)}.json")
+    dedupe = _Leaf((*pre, *_DEDUPE), f"{safe_file_stem(signal.thread_id)}.{safe_file_stem(signal.dedupe_key)}.json")
     retired = 0
     for leaf in (dedupe, handled):
         path = root.joinpath(*leaf.parts, leaf.name)
@@ -442,18 +476,21 @@ def _write_page(root, page, *, retire_expired):
             store = SegmentStore(root / _SEGMENT_ROOT, db, scope=owner.key, stream=WAKE_LEDGER_STREAM,
                                  retention_seconds=_WAKE_LEDGER_RETENTION_SECONDS)
             os.close(open_directory_beneath(root, (_SEGMENT_ROOT,), create=True, require_dir_fd=True))
-            storage = ConversationStorage(root / "conversations", initialize=False)
+            storages = {}
             for pair in page.items:
+                pre = pair.handled.parts[:-len(_HANDLED)]
+                if pre not in storages:
+                    storages[pre] = ConversationStorage(root.joinpath(*pre, "conversations"), initialize=False)
                 try:
-                    _pack_pair(db, store, owner.key, storage, root, pair, page.now)
+                    _pack_pair(db, store, owner.key, storages[pre], root, pair, page.now)
                 except (BlockingIOError, _Changed, FileNotFoundError):
                     counts["kept"] += 1
                     continue
                 counts["packed"] += 1
                 counts["bytes"] += len(pair.handled.data) + len(pair.dedupe.data)
-            for name in page.orphans:
+            for pre, name in page.orphans:
                 try:
-                    counts["locks"] += _retire_orphan(db, store, owner.key, root, name)
+                    counts["locks"] += _retire_orphan(db, store, owner.key, root, pre, name)
                 except BlockingIOError:
                     continue
             if retire_expired:

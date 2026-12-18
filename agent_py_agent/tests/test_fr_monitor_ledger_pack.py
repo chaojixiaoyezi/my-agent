@@ -112,7 +112,7 @@ def _activate_now(env):
 class _Sched:
     """一户一个监控：真实调度库、服务和会话库；时钟只推进调度时间，不动文件时间。"""
 
-    def __init__(self, env, monkeypatch):
+    def __init__(self, env, monkeypatch, store=None):
         self.env = env
         self.clock = [time.time() + 60]
         monkeypatch.setattr(time, "time", lambda: self.clock[0])
@@ -120,7 +120,8 @@ class _Sched:
         owner = resolve_owner_home(env.base, identity)
         assert Path(owner.home_dir) == env.root
         self.owner = owner
-        self.store = ConversationStore(env.root / "conversations")
+        self.root = Path(store) if store else env.root / "conversations"
+        self.store = ConversationStore(self.root)
         self.thread = self.store.threads.get_or_create(dict(
             canonical_user_id=identity.owner_id, channel="tui" if env.channel == "local_main" else "feishu",
             channel_user_id=identity.owner_id, channel_conversation_id="monitor", owner_id=owner.owner_id,
@@ -177,7 +178,7 @@ class _Sched:
 
     def receipts(self, rounds):
         """重启后的读口：新开会话库，按原键读回执和发布信号。"""
-        store = ConversationStore(self.env.root / "conversations")
+        store = ConversationStore(self.root)
         answers = {}
         for run, *_ in rounds:
             key = f"scheduler-run:{run}"
@@ -550,6 +551,34 @@ def test_discovery_pages_are_bounded_and_every_page_moves_on(tmp_path, monkeypat
         pages += 1
         assert pages <= total
     assert walk == {} and sorted(seen) == sorted(p.name for p in directory.iterdir())
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_workspace_session_stores_are_packed_and_read_back_too(tmp_path, monkeypatch, channel):
+    """主控 12-18 05:5x：SimpleAgent 真实路径的监控轮次记在工作区会话库（workspace/runtime/workspaces/<名>/
+    conversations），发现只扫户级库时这些两份账永远留散件。红：16 个散件一个不动。绿：户级库扫完再按目录续点逐个扫
+    工作区库，新轮次同样打包、删净，回执与信号读回不变；打包件的相对路径带工作区前缀。一页只打一对时，续点跨库
+    也一页页往前走。"""
+    from agent_py_agent.agent.user_space import wake_ledger_pack as pack
+
+    monkeypatch.setattr(pack, "_WAKE_LEDGER_PAGE_PAIR_COUNT", 1)
+    env = _home(tmp_path, channel)
+    spaces = env.root / "workspace/runtime/workspaces"
+    for name in ("empty-000000000000", "other-111111111111"):
+        (spaces / name / "conversations/wake_queue/handled").mkdir(parents=True)
+    sched = _Sched(env, monkeypatch, store=spaces / "main-0123456789ab/conversations")
+    _activate(env)
+    new = [sched.round() for _ in range(4)]
+    leaves = sched.ledgers(new)
+    assert len(leaves) == 16 and all(p.exists() for p in leaves)
+    before = sched.receipts(new)
+    assert all(receipt == "handled" and signal["status"] == "handled" for receipt, signal in before.values())
+    _maintain(env, sched.clock[0] + GRACE + 60)
+    assert [p for p in leaves if p.exists()] == []
+    assert sched.receipts(new) == before
+    rows = _lookup_rows(env)
+    assert len(rows) == 8 and all(
+        row[1].startswith("workspace/runtime/workspaces/main-0123456789ab/conversations/wake_queue/") for row in rows)
 
 
 # ---- 回退到 1208 / 1117 再重新升级 ----
