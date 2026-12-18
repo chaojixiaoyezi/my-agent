@@ -25,7 +25,9 @@ from functools import partial
 from itertools import islice
 from pathlib import Path
 from time import monotonic
-from time import monotonic as _io_clock  # 读预算与 json_io.check_io_deadline 同一时钟；测试改 monotonic 不影响它。
+from time import (
+    monotonic as _io_clock,  # 读预算与 json_io.check_io_deadline 同一时钟；测试改 monotonic 不影响它。
+)
 
 from ..common.json_io import _sync_parent_directory, locked_json_path, terminal_json_path
 from ..gateway_parts.recovery_pending_index import directory_page, private_projection_connection
