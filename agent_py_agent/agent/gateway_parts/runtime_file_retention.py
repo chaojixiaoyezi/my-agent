@@ -1518,21 +1518,51 @@ def _seed_terminal_cohort(paths, db, name):
             db.execute("INSERT OR IGNORE INTO terminal_cohort VALUES(?,?,0)", (name, terminal["completed_at"]))
 
 
-def _new_native_stream(db, terminal, stream, streams, new_stream_since, result):
-    """非 sealed_v1 请求（飞书等）的终态流：只收本版启用后受理、且全根只有这一份的流。"""
+def _unique_native_stream(paths, db, request_id, loose, *, snapshot=None):
+    """唯一允许的重叠是上次中断留下的同路径、同来源时间、逐字节相同的原生段。"""
+    from .owner_retention import _RECEIPT_MAX_FILE_BYTES, _sealed_receipt_row
+    from .progress_reader import request_progress_candidates
+
+    candidates = request_progress_candidates(paths, request_id)
+    if loose not in candidates[1:] or any(_present(path) for path in candidates if path != loose):
+        return False
+    for path in candidates[1:]:
+        relative = path.relative_to(paths.root).as_posix()
+        directory, _, leaf = relative.rpartition("/")
+        # 正常 lookup 在同一键上优先原生段；这里不能让它掩盖另一份旧回执。
+        if _sealed_receipt_row(paths, relative) is not None:
+            return False
+        row = _segment_lookup(paths, db, _ROW, (directory, leaf))
+        if row is None:
+            continue
+        if path != loose:
+            return False
+        try:
+            if snapshot is None:
+                snapshot = _snapshot(paths, _key(directory, leaf), max_bytes=_RECEIPT_MAX_FILE_BYTES)
+            if snapshot is None or row[3] != hashlib.sha256(snapshot.content).hexdigest():
+                return False
+            stamped = _read_row(paths, row, relative, stamp_only=True, expected_raw=snapshot.content)
+        except (ManagedFileReadLimitExceeded, DataCorruptionError):
+            return False
+        if stamped["mtime_ns"] != snapshot.stat.st_mtime_ns:
+            return False
+    return True
+
+
+def _new_native_stream(paths, db, terminal, streams, new_stream_since, result):
+    """首个 K0 导入只确定候选；当前读者的所有来源都不能有另一份。"""
     if new_stream_since is None:
         return False
     accepted = terminal.get("created_at") or terminal.get("submitted_at")
-    if type(accepted) not in (int, float) or not math.isfinite(accepted):
+    if (type(accepted) not in (int, float) or not 0 < accepted < math.inf
+            or accepted > terminal["completed_at"]):
         return False
     activated = new_stream_since()
-    if activated is None or accepted < activated:
+    if type(activated) not in (int, float) or not 0 < activated <= accepted:
         return False
-    # 读者先试全部松散候选再按 done、failed、responses 查冷段；另一位置还有松散件或已发表件时，
-    # 移走这一份会换掉读到的内容，全部保持原样。
-    others = [directory for directory in _COHORT_STREAMS
-              if (directory, stream) not in streams and db.execute(_ROW, (directory, stream)).fetchone() is not None]
-    if len(streams) != 1 or others:
+    if (len(streams) != 1
+            or not _unique_native_stream(paths, db, terminal["id"], paths.root.joinpath(*streams[0]))):
         result["cohort_streams_ambiguous"] += 1
         return False
     return True
@@ -1548,6 +1578,8 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
         _aged_archived_terminal,
         _lookup_legacy_sealed_receipt,
     )
+    from .permission_bridge import progress_tail_has_dependent_receipt
+    from .progress_reader import ProgressArchiveUnavailable, progress_matches_without_loose
     from .recovery import (
         _same_gateway_terminal_outcome,
         _terminal_projection_current_marker,
@@ -1583,9 +1615,13 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
     streams = [(directory, stream) for directory in _COHORT_STREAMS if _present(paths.root / directory / stream)]
     sealed = supports_sealed_chunk_replay(terminal)
     # 非 sealed_v1 的新流经同一发表、验读、删除路径；当前版和 1208 从冷段读回，1117 看不到（主人已接受）。
-    native = bool(streams) and not sealed and _new_native_stream(db, terminal, stream, streams, new_stream_since,
-                                                                   result)
+    native = bool(streams) and not sealed and _new_native_stream(paths, db, terminal, streams,
+                                                                   new_stream_since, result)
     replayable = bool(streams) and (sealed or native)
+    if replayable and any(progress_tail_has_dependent_receipt(paths, request_id, paths.root / directory / stream)
+                          for directory, _ in streams):
+        result["cohort_streams_retained_for_receipt"] += len(streams)
+        replayable = False
     # 引用复核以原生命周期证明为前置条件，旧写者尚未退出时保持松散流。
     drained = replayable and gateway_terminal_references_drained(paths, request_id, terminal)
     targets = [] if stream_only else [(directory, name) for directory in _COHORT_PROJECTIONS]
@@ -1662,6 +1698,26 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
                 if parts[-1] == stream and (not remove_streams or parts in uncovered_streams):
                     stream_pending = True
                     continue
+                if parts[-1] == stream:
+                    loose = paths.root.joinpath(*parts)
+                    if progress_tail_has_dependent_receipt(paths, request_id, loose):
+                        result["cohort_streams_retained_for_receipt"] += 1
+                        continue
+                    if native:
+                        with _segment_index(paths) as fresh:
+                            unique = _unique_native_stream(paths, fresh, request_id, loose, snapshot=snapshot)
+                        if not unique:
+                            result["cohort_streams_ambiguous"] += 1
+                            continue
+                    try:
+                        matches = progress_matches_without_loose(paths, request_id, loose, snapshot.content)
+                    except ProgressArchiveUnavailable as exc:
+                        if exc.__cause__ and _cohort_replay_transient(exc.__cause__):
+                            raise BlockingIOError("progress_retirement_read_busy") from exc
+                        matches = False
+                    if not matches:
+                        result["cohort_streams_ambiguous"] += 1
+                        continue
                 _remove_verified(paths, parts, snapshot)
                 removed.append(parts)
                 result["cohort_unlinked"] += 1
@@ -1782,7 +1838,7 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                                           new_stream_since: Callable[[], float | None] | None = None) -> dict:
     """每片保存目录续点。首次发表时间决定宽限期，源文件 mtime 不参与计算。
 
-    new_stream_since 返回本户启用这一版的时刻：此后受理的非 sealed_v1 请求，其终态流随同一 cohort 发表后移走。
+    new_stream_since 返回本户首个 K0 导入的时刻。之后受理的非 sealed_v1 请求只是候选，仍须另外通过清退复核。
     """
     timestamp = time.time() if now is None else now
     cold_segment_bucket(period, timestamp)
@@ -1792,7 +1848,8 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
         raise ValueError("invalid_gateway_terminal_slice_budget")
     deadline = time.monotonic() + max_ms / 1000
     result = dict(scanned_entries=0, packed=0, unlinked=0, cohort_packed=0, cohort_unlinked=0, cohort_replay_published=0,
-                  cohort_streams_retained_for_legacy_limit=0, cohort_streams_ambiguous=0, skipped=0, errors=[],
+                  cohort_streams_retained_for_legacy_limit=0, cohort_streams_ambiguous=0,
+                  cohort_streams_retained_for_receipt=0, skipped=0, errors=[],
                   complete=False)
     if not max_entries or not max_ms:
         return result

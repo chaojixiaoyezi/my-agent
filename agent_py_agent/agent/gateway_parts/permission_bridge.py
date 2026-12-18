@@ -24,6 +24,7 @@ from ..common.json_io import (
     write_private_json_file_atomic_no_newline_unlocked,
 )
 from ..common.nofollow_fs import (
+    NoFollowPathError,
     _read_snapshot_leaf,
     _supports_dir_fd,
     open_directory_beneath,
@@ -304,15 +305,77 @@ def approval_interruption(
     return None
 
 
+def _approval_bucket(parent: Path, request_id: str) -> Path:
+    return parent / ".approvals" / hashlib.sha256(request_id.encode("utf-8")).hexdigest()[:24]
+
+
+def progress_tail_has_dependent_receipt(paths, request_id, loose):
+    """按消费方的确切请求桶查依赖，不遍历别户/别的请求，不改决定或截止时间。"""
+    if not _supports_dir_fd():
+        return True
+    remaining = _APPROVAL_LEGACY_CHUNK_TAIL_BYTES
+    entries = 0
+    for parent in dict.fromkeys((paths.processing, loose.parent)):
+        bucket = _approval_bucket(parent, request_id).relative_to(paths.root).parts
+        try:
+            fd = open_directory_beneath(paths.root, bucket, require_dir_fd=True)
+        except FileNotFoundError:
+            continue
+        try:
+            with os.scandir(fd) as contents:
+                for item in contents:
+                    entries += 1
+                    if entries > _APPROVAL_SWEEP_MAX_ENTRIES:
+                        return True
+                    if not _APPROVAL_LEAF.fullmatch(item.name):
+                        return True
+                    if item.name.endswith(".lock"):
+                        # 旧写者留下的单独锁不是消除依赖的证据；正常清扫仍负责原锁。
+                        try:
+                            os.stat(item.name[:-5], dir_fd=fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            return True
+                        continue
+                    try:
+                        raw = read_bytes_beneath(paths.root, (*bucket, item.name), max_bytes=remaining,
+                                                 require_dir_fd=True, snapshot_retries=1)
+                        if raw is None:
+                            raise BlockingIOError("approval_receipt_changed_during_progress_check")
+                        remaining -= len(raw)
+                        row = decode_json_document(raw)
+                    except FileNotFoundError as exc:
+                        raise BlockingIOError("approval_receipt_changed_during_progress_check") from exc
+                    except (NoFollowPathError, ValueError, RecursionError):
+                        return True
+                    if not isinstance(row, dict) or row.get("request_id") != request_id:
+                        return True
+                    expires = row.get("expires_at")
+                    if (row.get("state") != "consumed" or type(expires) not in (int, float)
+                            or not 0 < expires < float("inf")):
+                        return True
+            # 读取内容和目录枚举来自同一个请求桶；换代/消失只延至下次，不认作空桶。
+            try:
+                again = open_directory_beneath(paths.root, bucket, require_dir_fd=True)
+            except FileNotFoundError as exc:
+                raise BlockingIOError("approval_bucket_changed_during_progress_check") from exc
+            try:
+                if not os.path.samestat(os.fstat(fd), os.fstat(again)):
+                    raise BlockingIOError("approval_bucket_changed_during_progress_check")
+            finally:
+                os.close(again)
+        finally:
+            os.close(fd)
+    return False
+
+
 # LLM: 决定文件必须放在 processing 的隐藏子目录，不能混入顶层 *.json 请求扫描或接受 permission_id 路径穿越。
 # 函数用途: 从 live chunk 路径和审批身份推导唯一决定文件路径。
 def gateway_permission_decision_path(
     chunk_path: Path,
     request: ToolApprovalRequest,
 ) -> Path:
-    request_hash = hashlib.sha256(request.request_id.encode("utf-8")).hexdigest()[:24]
     permission_hash = hashlib.sha256(request.permission_id.encode("utf-8")).hexdigest()[:24]
-    return Path(chunk_path).parent / ".approvals" / request_hash / f"{permission_hash}.json"
+    return _approval_bucket(Path(chunk_path).parent, request.request_id) / f"{permission_hash}.json"
 
 
 def read_consumed_gateway_permission_decision(

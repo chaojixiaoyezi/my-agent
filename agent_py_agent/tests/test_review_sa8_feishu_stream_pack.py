@@ -169,6 +169,7 @@ def _pages(paths, after, stamp, owner):
         assert packed_at is None, "unexpected legacy primary in native fixture"
         return legacy_segment_unlink_guard(None, owner, 0)
 
+    ambiguous = 0
     for _ in range(32):
         r = seg.compact_legacy_gateway_terminal_slice(
             paths,
@@ -180,8 +181,9 @@ def _pages(paths, after, stamp, owner):
             unlink_guard=guard,
         )
         assert not r["errors"], r["errors"]
+        ambiguous += r["cohort_streams_ambiguous"]
         if r["complete"]:
-            return
+            return ambiguous
     pytest.fail("terminal component did not settle within 32 pages")
 
 
@@ -213,17 +215,26 @@ def _read(paths, rid):
         return handle.read() if handle is not None else None
 
 
-def test_incumbent_requests_do_not_become_pending_native_retirements(incumbent):
+def test_post_import_incumbent_can_be_pending_without_changing_original(incumbent, tmp_path):
     paths, prior = incumbent
     rid, owner = prior["rid"], Path(prior["owner"])
     stamp = owner_storage_activated_at(owner)
     assert stamp is not None and stamp <= prior["created"]
-    # No previous stopped gateway is claimed. If misselected, the live code records stream_only=1
-    # and keeps the original instead of physically deleting it. This proves selection, not loss.
+    # 538 P1-1：首个 K0 导入界定候选，不是删除升级前实物的证明。
+    loose = paths.done / (rid + ".chunks.jsonl")
+    before = loose.stat()
     assert _phase(paths, rid) == (0,)
     _pages(paths, prior["ended"] + 8 * DAY, lambda: owner_storage_activated_at(owner), owner)
-    assert (paths.done / (rid + ".chunks.jsonl")).read_bytes() == BODY
-    assert _phase(paths, rid) != (1,), "an incumbent turn was queued for native retirement"
+    assert _phase(paths, rid) == (1,)
+    assert _read(paths, rid) == loose.read_bytes() == BODY
+    after = loose.stat()
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino, before.st_size, before.st_mtime_ns
+    )
+    # Independently published synthetic after-layout. Never repack/rename the incumbent's bytes.
+    cold = _root(tmp_path, "local" if "local" in paths.root.parts else "feishu", "cold-reader")
+    assert _publish(cold, _members("requests/done", rid, BODY)) == 1
+    assert _read(cold, rid) == BODY
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
@@ -287,7 +298,8 @@ def test_retirement_must_preserve_normal_reader_with_older_done_locator(tmp_path
 
 
 @pytest.mark.parametrize(
-    "kind", ["processing-loose", "other-native", "other-legacy", "second-terminal-loose"]
+    "kind", ["processing-loose", "other-native", "other-legacy", "second-terminal-loose",
+             "same-legacy-equal", "same-native-conflict"]
 )
 def test_ambiguous_candidates_must_not_enter_native_retirement(new_turn, kind):
     paths, prior = new_turn
@@ -302,11 +314,34 @@ def test_ambiguous_candidates_must_not_enter_native_retirement(new_turn, kind):
         (other / leaf).write_bytes(OLDER)
     elif kind == "other-native":
         _publish(paths, _members("requests/failed", rid, OLDER))
+    elif kind == "same-legacy-equal":
+        _legacy_stream(paths, "requests/done", rid, BODY)
+    elif kind == "same-native-conflict":
+        _publish(paths, _members("requests/done", rid, OLDER))
     else:
         _legacy_stream(paths, "requests/failed", rid, OLDER)
-    _pages(paths, prior["ended"] + 8 * DAY, lambda: owner_storage_activated_at(owner), owner)
+    ambiguous = _pages(paths, prior["ended"] + 8 * DAY, lambda: owner_storage_activated_at(owner), owner)
     assert (paths.done / leaf).read_bytes() == BODY
     assert _phase(paths, rid) != (1,), "ambiguous native stream was selected for eventual unlink"
+    assert ambiguous == 1
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_after_unlink_readback_uses_normal_order_without_moving_source(tmp_path, channel):
+    from agent_py_agent.agent.gateway_parts import progress_reader
+
+    p = _root(tmp_path, channel, "prospective")
+    p.failed.mkdir(parents=True)
+    rid = "check-normal-order"
+    loose = p.failed / (rid + ".chunks.jsonl")
+    loose.write_bytes(BODY)
+    first = loose.stat()
+    assert _publish(p, _members("requests/failed", rid, BODY)) == 1
+    assert progress_reader.progress_matches_without_loose(p, rid, loose, BODY)
+    _legacy_stream(p, "requests/done", rid, OLDER)
+    assert _read(p, rid) == BODY
+    assert not progress_reader.progress_matches_without_loose(p, rid, loose, BODY)
+    assert first.st_ino == loose.stat().st_ino and loose.read_bytes() == BODY
 
 
 @pytest.mark.parametrize("mode", ["missing", "busy"])

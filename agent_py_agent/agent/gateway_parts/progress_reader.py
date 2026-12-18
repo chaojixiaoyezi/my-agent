@@ -504,14 +504,23 @@ def _open_loose_progress(root: Path, path: Path, *, strict: bool) -> tuple[Binar
         raise
 
 
-@contextmanager
-def _request_progress_source(paths, request_id, *, snapshot=None, strict=False):
+def request_progress_candidates(paths, request_id):
+    """普通进度读取和清退共用相同的有序路径。首项只读散件，不查冷档。"""
     if (not isinstance(request_id, str) or not request_id
             or request_id in {".", ".."} or any(c in request_id for c in ("/", "\\", ":", "\x00"))):
         raise ProgressArchiveUnavailable("invalid_progress_request_id")
     origin = gateway_chunk_path(paths, request_id)
-    candidates = (*gateway_chunk_path_candidates(origin), paths.responses / origin.name)
+    return (*gateway_chunk_path_candidates(origin), paths.responses / origin.name)
+
+
+@contextmanager
+def _request_progress_source(paths, request_id, *, snapshot=None, strict=False, omit_loose=None):
+    candidates = request_progress_candidates(paths, request_id)
+    if omit_loose is not None and omit_loose not in candidates[1:]:
+        raise ProgressArchiveUnavailable("invalid_retiring_progress_source")
     for path in candidates:
+        if path == omit_loose:
+            continue
         try:
             handle, info = _open_loose_progress(paths.root, path, strict=strict)
         except FileNotFoundError:
@@ -536,6 +545,12 @@ def _request_progress_source(paths, request_id, *, snapshot=None, strict=False):
         body, info = sealed
         with io.BytesIO(body) as handle:
             yield handle, info
+
+
+def progress_matches_without_loose(paths, request_id, loose, original):
+    """只对比移走一份原件后的正常读取；不移动、不改写源，不复用先前的游标快照。"""
+    with _request_progress_source(paths, request_id, strict=True, omit_loose=loose) as (handle, _):
+        return handle is not None and handle.read(len(original) + 1) == original
 
 
 @contextmanager
