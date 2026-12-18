@@ -121,7 +121,9 @@ def test_cold_pin_scan_advances_index_but_cannot_publish_delete_or_settle_files(
         db.commit()
     ids = _all_ids(store)
     _short_view(monkeypatch)
-    for _ in range(24):
+    # 冷扫描每拍也只有 8 毫秒切片（records.py prepare.slice_end）；机器忙时一拍扫得少，所以拍数上限按行数给，
+    # 不按空闲机器的速度给。要证明的是：每一拍都不删、不开投影，最后扫到上界。
+    for _ in range(400):
         result = _pending_tick(owner)
         assert not result.get("deleted_ids") and not result.get("_projection_opened")
         job = _job(store)
