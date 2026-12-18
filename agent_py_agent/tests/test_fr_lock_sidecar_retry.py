@@ -155,6 +155,19 @@ def test_hard_linked_lock_is_still_refused(data, tmp_path):
         nofollow_fs.open_private_lock_at_path_tightened(lock)
 
 
+def test_data_file_opened_with_the_lock_primitive_keeps_its_refusal(monkeypatch, tmp_path):
+    # 有调用点借锁原语私有创建/打开数据文件（如 memory_archive/tokens.py 的 SQLite 库）：名字不是 *.lock，不重试。
+    database = tmp_path / "owner" / "tokens.sqlite3"
+    database.parent.mkdir()
+    database.write_bytes(b"")
+    racing = _RacingOs(after=_once(database.name, create=False, action=_unlink))
+    monkeypatch.setattr(nofollow_fs, "os", racing)
+    with pytest.raises(nofollow_fs.NoFollowPathError):
+        nofollow_fs.open_private_lock_beneath_tightened(database.parent, (database.name,))
+    monkeypatch.undo()
+    assert [path for path, _ in racing.opens].count(database.name) == 1 and not database.exists()
+
+
 def test_data_file_retired_during_open_is_still_refused(monkeypatch, data):
     # 数据文件不走锁旁件重试：打开期间被脱链照旧拒绝，调用方按原合同处理。
     racing = _RacingOs(after=_once(data.name, create=False, action=_unlink))

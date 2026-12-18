@@ -869,7 +869,9 @@ def _open_lock_leaf(parent_fd: int, name: str, *, exclusive: bool) -> int:
         try:
             return _open_or_create_lock_leaf(parent_fd, name)
         except (NoFollowPathError, FileNotFoundError) as error:
-            if attempts >= _LOCK_LEAF_RACE_RETRY_COUNT or not _lock_leaf_vanished(error, parent_fd, name):
+            # 只有 *.lock 旁件重试；借同一原语私有创建/打开的数据文件（SQLite 库、账本）保持原拒绝。
+            if (not name.endswith(".lock") or attempts >= _LOCK_LEAF_RACE_RETRY_COUNT
+                    or not _lock_leaf_vanished(error, parent_fd, name)):
                 raise
 
 
