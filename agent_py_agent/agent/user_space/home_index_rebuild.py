@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..common.json_io import read_json_object_report
+from ..common.json_io import read_json_object_report, runtime_error_report
 from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_MS
 from .home_indexes import (
     AgentIndexRef,
@@ -66,7 +66,7 @@ def rebuild_home_indexes(home: MyAgentHomePaths, *, apply: bool = False) -> Home
     agent_refs: list[AgentIndexRef] = []
     load_errors: list[dict[str, object]] = []
     for owner in owners:
-        task_states = _task_state_reports_for_owner(owner)
+        task_states = _task_state_reports_for_owner(owner, load_errors=load_errors)
         task_refs.extend(_task_refs_for_owner(owner, task_states))
         run_refs.extend(_run_refs_for_owner(owner, task_states))
         agent_report = _agent_refs_for_owner(owner)
@@ -140,10 +140,12 @@ class _AgentRefsReport:
     load_errors: list[dict[str, object]]
 
 
-def _task_state_reports_for_owner(owner: OwnerHomeResult) -> list[tuple[Path, dict[str, Any], dict[str, object] | None]]:
+def _task_state_reports_for_owner(
+    owner: OwnerHomeResult, *, load_errors: list[dict[str, object]] | None = None,
+) -> list[tuple[Path, dict[str, Any], dict[str, object] | None]]:
     from .home_runtime_query import _packed_run_sources
 
-    paths = _task_state_paths(owner.home_dir)
+    paths = _task_state_paths(owner, load_errors)
     packed = _packed_run_sources(paths)
     return [_task_state_report(path, packed) for path in paths]
 
@@ -226,15 +228,18 @@ def _agent_refs_for_owner(owner: OwnerHomeResult) -> _AgentRefsReport:
 
 # LLM: 索引是可重建投影；新 runs 与存量 tasks 的宿主 state.json 都保留，用户项目内容不用于判断状态。
 # 函数用途: 重建运行索引时同时读取当前归档和升级前的记录，不搬动用户文件。
-def _task_state_paths(owner_home: Path) -> list[Path]:
+def _task_state_paths(owner: OwnerHomeResult, load_errors: list[dict[str, object]] | None) -> list[Path]:
     from . import packed_run_state_paths
 
-    loose = {path for root in ("runs", "tasks") for path in (owner_home / root).glob("*/*/work/state.json")}
+    loose = {path for root in ("runs", "tasks") for path in (owner.home_dir / root).glob("*/*/work/state.json")}
     try:
         # 本版整目录打包的运行原目录已退役：同一路径照样重建索引，状态从月段读（run_dir_pack）。
-        loose.update(packed_run_state_paths(owner_home, None, loose))
-    except OSError:
-        pass
+        loose.update(packed_run_state_paths(owner.home_dir, None, loose))
+    except OSError as exc:
+        if load_errors is None:
+            raise
+        error = runtime_error_report(exc, context="home_index_rebuild.packed_runs")
+        load_errors.append({**error, "owner_id": owner.owner_id, "path": str(owner.home_dir / "runs")})
     return sorted(loose)
 
 

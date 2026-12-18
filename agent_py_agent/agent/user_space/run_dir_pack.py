@@ -58,7 +58,7 @@ _RESTORE_PREFIX = "restore."
 _LATEST = ("SELECT revision FROM segment_lookup WHERE scope=? AND kind=? AND id=? "
            "ORDER BY packed_at DESC, revision DESC LIMIT 1")
 _HAS = "SELECT 1 FROM segment_lookup WHERE scope=? AND kind=? AND id=? AND revision=?"
-_UNITS = ("SELECT id FROM segment_lookup WHERE scope=? AND kind=? AND id GLOB ? GROUP BY id ORDER BY id")
+_UNITS = "SELECT DISTINCT id FROM segment_lookup WHERE scope=? AND kind=? AND id GLOB ?"
 
 
 def _k0():
@@ -104,7 +104,14 @@ def _locate(path):
 
 
 def _stream_present(owner):
-    return os.path.isdir(Path(owner) / _SEGMENT_ROOT / "segments" / RUN_DIR_STREAM)
+    path = Path(owner) / _SEGMENT_ROOT / "segments" / RUN_DIR_STREAM
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(path))
+    return True
 
 
 def run_pack_origin_due(root: Path, owner_home: str | Path, *, existing: bool, current: dict) -> bool:
@@ -212,26 +219,30 @@ def read_packed_run_file(path: str | Path) -> bytes | None:
 class RunFileSource:
     """原件在按原读者同一 read_bytes 读原件；原件缺失才读整目录包（可先批量预取），都没有仍抛 FileNotFoundError。"""
 
-    __slots__ = ("path", "_packed")
+    __slots__ = ("path", "_packed", "read_found")
 
     def __init__(self, path: str | Path, packed: dict | None = None):
         self.path = Path(path)
         self._packed = packed
+        self.read_found = False
 
     def read_bytes(self) -> bytes:
+        self.read_found = False
         try:
-            return self.path.read_bytes()
+            data = self.path.read_bytes()
         except FileNotFoundError:
-            data = self._packed.get(self.path) if self._packed is not None else read_packed_run_file(self.path)
+            data = self._packed.get(self.path) if self._packed is not None else None
+            if data is None:
+                # 预取时还是散件、读时恰好已归档：只补查这个成员一次；失败仍是原来的缺失或读取错误。
+                data = read_packed_run_file(self.path)
             if data is None:
                 raise
-            return data
+        self.read_found = True
+        return data
 
     def exists(self) -> bool:
-        if self.path.exists():
+        if self.path.exists() or (self._packed is not None and self.path in self._packed):
             return True
-        if self._packed is not None:
-            return self.path in self._packed
         try:
             return read_packed_run_file(self.path) is not None
         except OSError:  # keep: not treated as missing; the reader reads it next and reports the counted error
@@ -241,33 +252,65 @@ class RunFileSource:
         return str(self.path)
 
 
-def packed_run_roots(owner_home: str | Path, day: str | None = None) -> list[Path]:
-    """本户已整目录打包的运行根（一天或全部）；原目录是否还在由调用方合并。读不了抛 OSError。"""
-    owner = Path(owner_home).absolute()
-    if (day is not None and not _day(day)) or not _stream_present(owner):
-        return []
+def _unit_rows(owner, day, *, before=None, limit=None):
     pattern = f"{_UNIT_PREFIX}runs/{day}/*" if day is not None else f"{_UNIT_PREFIX}runs/*"
     try:
         with ExitStack() as stack:
             snapshot = _Snapshot(owner, stack)
-            rows = snapshot.db.execute(_UNITS, (snapshot.scope, RUN_DIR_STREAM, pattern)).fetchall()
+            query, args = _UNITS, [snapshot.scope, RUN_DIR_STREAM, pattern]
+            if before is not None:
+                query += " AND id < ?"
+                args.append(before)
+            if limit is None:
+                query += " ORDER BY id"
+            else:
+                query += " ORDER BY id DESC LIMIT ?"
+                args.append(limit)
+            return snapshot.db.execute(query, args).fetchall()  # 离开快照后才准把这页交给读者。
     except _read_errors() as exc:
         raise _unreadable(exc, owner / "runs") from exc
-    roots = []
+
+
+def _roots_from_rows(owner, rows):
     for (unit,) in rows:
         parts = unit[len(_UNIT_PREFIX):].split("/")
         if len(parts) == 3 and parts[0] == "runs" and _day(parts[1]) and _key(parts[2]):
-            roots.append(owner.joinpath(*parts))
-    return roots
+            yield owner.joinpath(*parts)
 
 
-def packed_run_state_paths(owner_home: str | Path, day: str | None, loose: set[Path]) -> list[Path]:
-    """原目录已退役的打包运行的 work/state.json 路径（不在 loose 里的）；读者照原样把它当一份状态文件。"""
+def packed_run_roots(owner_home: str | Path, day: str | None = None) -> list[Path]:
+    """索引重建始终用同一个完整只读快照；没有读全不能当作已枚举。"""
+    owner = Path(owner_home).absolute()
+    if (day is not None and not _day(day)) or not _stream_present(owner):
+        return []
+    return list(_roots_from_rows(owner, _unit_rows(owner, day)))
+
+
+def packed_run_state_paths(owner_home: str | Path, day: str | None, loose: set[Path] | None, *,
+                           limit: int | None = None, before: Path | None = None) -> list[Path]:
+    """默认在完整快照中按升序取缺失散件；列表用逆序键页和上页末项续读。
+    loose=None 时保留所有已发表的键，交给有序合并去重，正文仍以真实散件为先。"""
+    def selected(roots):
+        for root in roots:
+            path = root / "work" / "state.json"
+            if loose is None or (path not in loose and not path.exists()):
+                yield path
+
+    owner = Path(owner_home).absolute()
+    if limit is None:
+        return list(selected(packed_run_roots(owner, day)))
+    if limit <= 0 or (day is not None and not _day(day)) or not _stream_present(owner):
+        return []
+    cursor = _UNIT_PREFIX + before.parents[1].relative_to(owner).as_posix() if before is not None else None
     paths = []
-    for root in packed_run_roots(owner_home, day):
-        path = root / "work" / "state.json"
-        if path not in loose and not path.exists():
-            paths.append(path)
+    while len(paths) < limit:
+        remaining = limit - len(paths)
+        keys = _unit_rows(owner, day, before=cursor, limit=remaining)
+        paths.extend(selected(_roots_from_rows(owner, keys)))
+        if len(keys) < remaining:
+            break
+        # 即使本页末尾有无效键，或同名散件仍在，也按原始清单键前进。
+        cursor = keys[-1][0]
     return paths
 
 
@@ -366,26 +409,31 @@ def _walk(base, stack):
     while pending:
         rel = pending.pop()
         fd = dirs[rel][0]
-        for name in sorted(os.listdir(fd)):
-            entries += 1
-            child = f"{rel}/{name}" if rel else name
-            if entries > _UNIT_MAX_ENTRIES:
-                return None
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if stat.S_ISDIR(info.st_mode) and child in _DIRS:
-                sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                stack.callback(os.close, sub)
-                opened = os.fstat(sub)
-                if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+        # 独立目录偏移从开头读，绝不借用调用者 FD 上可能已推进的枚举游标。
+        with ExitStack() as scan:
+            scan_fd = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            scan.callback(os.close, scan_fd)
+            for entry in scan.enter_context(os.scandir(scan_fd)):
+                name = entry.name
+                entries += 1
+                child = f"{rel}/{name}" if rel else name
+                if entries > _UNIT_MAX_ENTRIES or (child not in _DIRS and child not in _FILES and child not in _LOCKS):
                     return None
-                dirs[child] = (sub, opened)
-                pending.append(child)
-            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and child in _FILES:
-                files[child] = info
-            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and child in _LOCKS and info.st_size == 0:
-                locks[child] = info
-            else:
-                return None
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if stat.S_ISDIR(info.st_mode) and child in _DIRS:
+                    sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    stack.callback(os.close, sub)
+                    opened = os.fstat(sub)
+                    if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+                        return None
+                    dirs[child] = (sub, opened)
+                    pending.append(child)
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and child in _FILES:
+                    files[child] = info
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and child in _LOCKS and info.st_size == 0:
+                    locks[child] = info
+                else:
+                    return None
     return dirs, files, locks
 
 

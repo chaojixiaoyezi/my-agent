@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from heapq import merge
+from itertools import groupby, islice
 from pathlib import Path
 from typing import Any
 
@@ -28,16 +30,20 @@ class TaskWorkspaceQuery:
 def list_task_workspaces(paths: MyAgentHomePaths | str | Path, request: TaskWorkspaceQuery) -> list[dict[str, Any]]:
     home = _coerce_home_paths(paths)
     items: list[dict[str, Any]] = []
-    state_paths = _task_state_files(home, request.date_key)
-    packed = _packed_run_sources(state_paths)
-    for state_path in state_paths:
-        item = _task_workspace_payload(state_path, packed)
-        if not _matches_query(item, request.query):
-            continue
-        items.append(item)
-        if _limit_reached(items, request.limit):
+    limit = int(request.limit or 0)
+    # 一页采用界面默认条数；正文预取不超过剩余结果数，过滤掉的候选由下一批接着查。
+    page = TaskWorkspaceQuery.limit
+    keys = _ordered_task_state_files(home, request.date_key, page if request.query or limit <= 0 else min(limit, page))
+    while limit <= 0 or len(items) < limit:
+        paths_page = list(islice(keys, page if limit <= 0 else min(page, limit - len(items))))
+        if not paths_page:
             break
-    return _apply_limit(items, request.limit)
+        packed = _packed_run_sources(paths_page)
+        for state_path in paths_page:
+            item = _task_workspace_payload(state_path, packed)
+            if _matches_query(item, request.query):
+                items.append(item)
+    return items
 
 
 def find_task_workspace(paths: MyAgentHomePaths | str | Path, task_ref: str) -> dict[str, Any] | None:
@@ -90,10 +96,19 @@ def _coerce_home_paths(paths: MyAgentHomePaths | str | Path) -> MyAgentHomePaths
 
 
 def _task_state_files(paths: MyAgentHomePaths, date_key: str | None) -> list[Path]:
-    files: list[Path] = []
+    # 状态页要完整计数，只打开一次清单快照；有限条目的列表才按键继续翻页。
+    return list(_ordered_task_state_files(paths, date_key, None))
+
+
+def _ordered_task_state_files(paths, date_key, page_size):
+    # 散件和清单都按原先的 Path 逆序；相邻同路径只算一次。读正文时仍以实际散件为先。
+    sources = []
     for root in _task_workspace_roots(paths):
-        files.extend(_task_state_files_under(root, date_key))
-    return sorted(dict.fromkeys(files), reverse=True)
+        sources.append(_loose_state_files(root, date_key))
+        if root.name == "runs":
+            sources.append(_packed_state_files(root, date_key, page_size))
+    for path, _ in groupby(merge(*sources, reverse=True)):
+        yield path
 
 
 # LLM: 状态查询只投影宿主运行记录；兼读旧 tasks 归档，不按目录名判业务任务状态。
@@ -106,24 +121,29 @@ def _task_workspace_roots(paths: MyAgentHomePaths) -> tuple[Path, ...]:
     ))
 
 
-def _task_state_files_under(root: Path, date_key: str | None) -> list[Path]:
+def _loose_state_files(root: Path, date_key: str | None):
     if not root.exists():
-        return []
+        return
     date_dirs = [root / date_key] if date_key else sorted((path for path in root.iterdir() if path.is_dir()), reverse=True)
-    state_files: list[Path] = []
     for date_dir in date_dirs:
-        if not date_dir.exists():
-            continue
-        state_files.extend(sorted(date_dir.glob("*/work/state.json"), reverse=True))
-    if root.name == "runs":
-        # 本版整目录打包的运行原目录已退役：同一路径的状态从月段读（run_dir_pack），列表与计数不变。
-        from . import packed_run_state_paths
+        yield from sorted(date_dir.glob("*/work/state.json"), reverse=True)
 
-        try:
-            state_files.extend(packed_run_state_paths(root.parent, date_key, set(state_files)))
-        except OSError:
-            pass  # 包读不了时只列散件，与打包前对散件的列法相同。
-    return state_files
+
+def _packed_state_files(root: Path, date_key: str | None, page_size: int | None):
+    from . import packed_run_state_paths
+
+    try:
+        if page_size is None:
+            yield from reversed(packed_run_state_paths(root.parent, date_key, None))
+            return
+        before = None
+        while page := packed_run_state_paths(root.parent, date_key, None, limit=page_size, before=before):
+            yield from page
+            if len(page) < page_size:
+                return
+            before = page[-1]
+    except OSError:
+        return  # 展示列表仍可读散件；权威索引重建走完整快照，不用此降级。
 
 
 def _packed_run_sources(state_paths: list[Path]) -> dict[Path, bytes] | None:
@@ -142,7 +162,8 @@ def _task_workspace_payload(state_path: Path, packed: dict[Path, bytes] | None =
 
     root = state_path.parent.parent
     work = root / "work"
-    state_report = read_json_object_report(RunFileSource(state_path, packed), context="home_runtime_query.task_state")
+    state_source = RunFileSource(state_path, packed)
+    state_report = read_json_object_report(state_source, context="home_runtime_query.task_state")
     workspace_path = work / "run_workspace.json"
     workspace_report = read_json_object_report(RunFileSource(workspace_path, packed),
                                                context="home_runtime_query.run_workspace")
@@ -156,7 +177,7 @@ def _task_workspace_payload(state_path: Path, packed: dict[Path, bytes] | None =
         "root": str(root),
         "date": root.parent.name,
         "slug": root.name,
-        "exists": root.exists() or (packed is not None and state_path in packed),
+        "exists": root.exists() or state_source.read_found,
         "state_path": str(state_path),
         "workspace_path": str(workspace_path),
         "timeline_path": str(timeline),
@@ -225,15 +246,6 @@ def _text_contains(value: dict[str, Any], query: str) -> bool:
     if not text:
         return True
     return text in json.dumps(value, ensure_ascii=False, sort_keys=True).lower()
-
-
-def _limit_reached(items: list[dict[str, Any]], limit: int) -> bool:
-    return int(limit or 0) > 0 and len(items) >= int(limit)
-
-
-def _apply_limit(items: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    value = int(limit or 0)
-    return items[:value] if value > 0 else items
 
 
 __all__ = [
