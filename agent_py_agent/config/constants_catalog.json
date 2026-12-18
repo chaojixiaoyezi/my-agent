@@ -5140,10 +5140,18 @@
       "description": "每页最多读入的散叶字节数。"
     },
     {
-      "name": "_COMPACT_PACK_PAGE_ITEMS",
+      "name": "_COMPACT_PACK_PAGE_DIRS",
+      "file": "agent_py_agent/agent/conversation/compact_pack.py",
+      "value": 64,
+      "unit": "个目录",
+      "category": "其它",
+      "description": "每页最多查看的线程目录数（无候选的线程只列目录，不开数据库）。"
+    },
+    {
+      "name": "_COMPACT_PACK_PAGE_FILES",
       "file": "agent_py_agent/agent/conversation/compact_pack.py",
       "value": 32,
-      "unit": "",
+      "unit": "个文件",
       "category": "其它",
       "description": "每页最多打包的散叶数；一页只核一次身份、只处理一个线程。"
     },
@@ -5154,14 +5162,6 @@
       "unit": "毫秒",
       "category": "其它",
       "description": "每页取下一项前检查的墙钟上限（毫秒）；已开始的追加、回读与删除做完，不留半项。"
-    },
-    {
-      "name": "_COMPACT_PACK_PAGE_THREADS",
-      "file": "agent_py_agent/agent/conversation/compact_pack.py",
-      "value": 64,
-      "unit": "",
-      "category": "其它",
-      "description": "每页最多查看的线程目录数（无候选的线程只列目录，不开数据库）。"
     },
     {
       "name": "_COMPACT_PACK_READ_BYTES",

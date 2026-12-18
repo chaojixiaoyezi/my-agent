@@ -323,7 +323,7 @@ def test_one_leaf_pages_resume_the_chain_walk_and_a_lost_position_still_finishes
     if PACK:
         from agent_py_agent.agent.conversation import compact_pack
 
-        monkeypatch.setattr(compact_pack, "_COMPACT_PACK_PAGE_ITEMS", 1)
+        monkeypatch.setattr(compact_pack, "_COMPACT_PACK_PAGE_FILES", 1)
     for _ in range(40):
         cursor = _tick(owner, cursor, now)["cursor"]
         if len(_archive(owner)) < len(original):

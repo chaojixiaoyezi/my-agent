@@ -38,11 +38,11 @@ from .store_io import (
 # 已结算 compact 冷副本、轮转代段在最后一次写入或刷新 mtime 之后、可以打包之前的宽限秒数。
 COMPACT_PACK_GRACE_SECONDS = 3600
 # 每页最多打包的散叶数；一页只核一次身份、只处理一个线程。
-_COMPACT_PACK_PAGE_ITEMS = 32
+_COMPACT_PACK_PAGE_FILES = 32
 # 每页最多读入的散叶字节数。
 _COMPACT_PACK_PAGE_BYTES = 4 * 1024 * 1024
 # 每页最多查看的线程目录数（无候选的线程只列目录，不开数据库）。
-_COMPACT_PACK_PAGE_THREADS = 64
+_COMPACT_PACK_PAGE_DIRS = 64
 # 单个散叶的读取上限，与热账本单行上限一致；轮转代段不超过热账本 2 MiB 预算。
 _COMPACT_PACK_LEAF_MAX_BYTES = 8 * 1024 * 1024
 # 每页取下一项前检查的墙钟上限（毫秒）；已开始的追加、回读与删除做完，不留半项。
@@ -192,7 +192,7 @@ def _pack_thread(request, work, root: Path, owner: Path, tid: str, names, state,
         held.callback(os.close, directory)
         loaded, done = _generation_leaves(work, directory, [n for n in names if _GEN.fullmatch(n)], state)
         copies = {n for n in names if _COPY.fullmatch(n)}
-        if copies and done and len(loaded) < _COMPACT_PACK_PAGE_ITEMS:
+        if copies and done and len(loaded) < _COMPACT_PACK_PAGE_FILES:
             done = _walk_chain(request, work, tid, thread, directory, copies, state, loaded)
         elif copies:
             done = False
@@ -207,7 +207,7 @@ def _generation_leaves(work, directory, names, state):
     """轮转代段写后不变，名内含内容摘要前缀；核对后进本页。"""
     loaded = []
     for index, name in enumerate(names):
-        if index >= _COMPACT_PACK_PAGE_ITEMS or (loaded and sum(len(item[1]) for item in loaded) >= _COMPACT_PACK_PAGE_BYTES):
+        if index >= _COMPACT_PACK_PAGE_FILES or (loaded and sum(len(item[1]) for item in loaded) >= _COMPACT_PACK_PAGE_BYTES):
             return loaded, False
         try:
             raw, info = _read_leaf(directory, name)
@@ -262,7 +262,7 @@ def _walk_chain(request, work, tid, thread, directory, copies, state, loaded):
             generation, after = row["generation"] - 1, row.get("previous_checkpoint_id") or ""
             if generation <= 0 or not after or (lowest is not None and generation < lowest):
                 break
-            if (len(loaded) >= _COMPACT_PACK_PAGE_ITEMS or sum(len(item[1]) for item in loaded) >= _COMPACT_PACK_PAGE_BYTES
+            if (len(loaded) >= _COMPACT_PACK_PAGE_FILES or sum(len(item[1]) for item in loaded) >= _COMPACT_PACK_PAGE_BYTES
                     or work.due()):
                 state["walk"] = {"tid": tid, "next": after, "generation": generation}
                 return False
@@ -282,7 +282,7 @@ def _is_loose(directory, name):
 
 def _lowest_generation(directory, tid, names):
     """候选过多时返回 0（走到链尾）；读不出的候选不影响停止点。"""
-    if len(names) > _COMPACT_PACK_PAGE_ITEMS:
+    if len(names) > _COMPACT_PACK_PAGE_FILES:
         return 0
     found = []
     for name in names:
@@ -360,7 +360,7 @@ def pack_page(request, state: dict, thread_record) -> dict:
     root = Path(request.home.owner_compact_dir)
     owner = Path(request.home.owner_home_dir)
     try:
-        threads = _thread_names(root, state.get("after", ""), _COMPACT_PACK_PAGE_THREADS)
+        threads = _thread_names(root, state.get("after", ""), _COMPACT_PACK_PAGE_DIRS)
     except OSError:
         threads = None
     if threads is None:
@@ -397,7 +397,7 @@ def pack_page(request, state: dict, thread_record) -> dict:
             state.pop("walk", None)
             state["after"] = tid
         return result
-    if len(threads) < _COMPACT_PACK_PAGE_THREADS:
+    if len(threads) < _COMPACT_PACK_PAGE_DIRS:
         state.update(complete=True, after="")
     return result
 
