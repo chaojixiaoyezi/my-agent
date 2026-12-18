@@ -62,7 +62,7 @@ def test_no_period_side_effect_and_legacy_still_rejects_month(tmp_path, catalog)
     for name, policy in STREAM_POLICIES.items():
         expected = 64 if name.startswith("gateway_") else (
             32 if name in {"snapshots", "run_facts", "subagent_results", "search_events",
-                          "context_bundle", "runtime_fact"} else 16
+                          "context_bundle", "runtime_fact", "run_workspace"} else 16
         )
         assert policy.period == ("day" if expected == 64 else "month")
         assert policy.cap_bytes == expected * MIB

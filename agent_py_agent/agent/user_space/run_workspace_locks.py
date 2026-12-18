@@ -219,12 +219,13 @@ def _settle(root, parts, cutoff, deadline, ports, busy, packer=None):
     from . import PackBudgetSpent, RunPackKeep
 
     try:
-        if packer is not None:
-            packed = packer(root, parts, cutoff, busy)
-            if packed is not None:
-                return 0, "", packed
         with ExitStack() as stack:
             run = _Run(root, parts, cutoff, stack, ports, busy)
+            if packer is not None:
+                # The same pinned run folder: the pack reads the mark and the state through it.
+                packed = packer(run, busy)
+                if packed is not None:
+                    return 0, "", packed
             run.prepare()
             return run.release(), "", None
     except (_Keep, RunPackKeep) as exc:
@@ -305,18 +306,19 @@ def _packer(owner, now, ports, pages, result, start):
     def budget_left():
         return result["packed_runs"] < _PACK_RUNS and time.monotonic() < start + _PACK_SECONDS
 
-    def pack(root, parts, cutoff, busy):
+    def pack(run, busy):
         def settle(state):
             task = _task_id(state)
             runs = {task, *(state.get(key) for key in ("primary_run_id", "terminal_run_id"))}
             if not runs.isdisjoint(busy):
                 raise _Keep("scheduler_pending")
-            reason = ports.task_unsettled(task, cutoff / 1_000_000_000)
+            reason = ports.task_unsettled(task, run.cutoff / 1_000_000_000)
             if reason:
                 raise _Keep(reason)
 
-        return pack_run_directory(root, parts, cutoff=cutoff, finished=_FINISHED, settle=settle,
-                                  borrow=ports.borrow_existing, session=session, budget_left=budget_left)
+        return pack_run_directory(run.root, run.parts, run.base, run.chain, run.directory(("work",)),
+                                  cutoff=run.cutoff, finished=_FINISHED, settle=settle, borrow=ports.borrow_existing,
+                                  session=session, budget_left=budget_left)
 
     def sweep():
         # Leftovers of an interrupted retirement (their unit is already published), at most _STAGING_SWEEP_MAX.

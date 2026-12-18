@@ -32,6 +32,7 @@ RUN_DIR_STREAM = "run_workspace"
 # 本版新建运行时写进 run_workspace.json 的归属标记；之后本版重写沿用，旧版不写也不认。
 RUN_PACK_ORIGIN_KEY = "run_pack_origin"
 RUN_PACK_ORIGIN = "new_run.v1"
+_MARK_TOKEN = f'"{RUN_PACK_ORIGIN_KEY}"'.encode()
 _SEGMENT_ROOT = "archive"
 _UNIT_PREFIX = "units/"
 _UNIT_SCHEMA = "run_dir_unit.v1"
@@ -273,7 +274,7 @@ class RunPackSession:
         self.root, self.now = Path(owner_root).absolute(), float(now)
         self._stack = ExitStack()
         self.store = self.db = self.scope = None
-        self.reason = ""
+        self.reason, self._gate = "", None
 
     def __enter__(self):
         return self
@@ -282,9 +283,31 @@ class RunPackSession:
         self._stack.close()
         return False
 
+    def gate(self) -> bool:
+        """只读预筛（同 turn_file_pack._activated_ns 的门）：本页第一个候选才查一次，之后同页只看结果。"""
+        if self._gate is None:
+            from .local_store_short_body import _catchup_grant
+            from .turn_file_pack import _main_granted
+
+            k0 = _k0()
+            try:
+                if _main_granted(self.root):
+                    with k0._owner(self.root) as owner:
+                        ticket = _catchup_grant(self.root, owner, require_ticket=True)
+                    self._gate = bool(ticket and ticket.published)
+                else:
+                    self._gate = False
+            except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError):
+                self._gate = False
+            if not self._gate:
+                self.reason = self.reason or "storage_fence"
+        return self._gate and not self.reason
+
     def ready(self) -> bool:
         if self.store is not None or self.reason:
             return self.store is not None
+        if not self.gate():
+            return False
         from ..io.sqlite_scope import sqlite_owner_lane
         from ..local_storage.segment_store import SegmentStore
         from ..local_storage.stream_frames import SegmentError
@@ -383,25 +406,31 @@ def _json_object(data):
     return value if isinstance(value, dict) else None
 
 
-def _small_member(fd, name, limit):
-    """骨架里一份小正文（标记、状态）：单链接普通文件且不超过上限，否则 None。"""
+def _peek(fd, name, limit):
+    """预筛用的小读（标记、状态）：单链接普通文件且不超过上限才读，否则 (None, b"")。不核修订：打包时整份重读并核身份。"""
     try:
-        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return None, None
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
-        return None, None
-    return info, _json_object(_read_member(fd, name, info))
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                             dir_fd=fd)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return None, b""
+        raise
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+            return None, b""
+        return info, handle.read(limit + 1)
 
 
 class PackBudgetSpent(Exception):
     """本页打包额度已用完：这一运行留到下一页再打包（不改做退锁）。"""
 
 
-def pack_run_directory(root: Path, parts: tuple[str, ...], *, cutoff: int, finished, settle, borrow,
-                       session: RunPackSession, budget_left) -> int | None:
+def pack_run_directory(root: Path, parts: tuple[str, ...], base: int, chain: list, work: int | None, *, cutoff: int,
+                       finished, settle, borrow, session: RunPackSession, budget_left) -> int | None:
     """把一个本版新建、已结算的纯骨架运行整目录打包并退役；返回删掉的散件数。
 
+    base/chain/work：调用方（run_workspace_locks._Run）已钉住的运行目录、其路径链身份与 work/，由调用方关闭。
     返回 None：不归本函数（没标记、有子代理、不是纯骨架、过大或门没开），调用方照旧只退役锁。
     抛 RunPackKeep（或 settle 抛出的保留原因）：未结算、写者在忙或期间有变化，整目录原样留着。
     抛 PackBudgetSpent：本页额度已尽，位置不动，下一页再来。"""
@@ -409,30 +438,29 @@ def pack_run_directory(root: Path, parts: tuple[str, ...], *, cutoff: int, finis
     owner = Path(root).joinpath(*owner_parts)
     relative = f"runs/{day}/{name}"
     limit = _k0()._OWNER_STATE_MAX_BYTES
+    if work is None:
+        return None
     with ExitStack() as stack:
-        chain: list = []
-        base = open_directory_beneath(root, parts, observations=chain, require_dir_fd=True)
-        stack.callback(os.close, base)
-        try:
-            work = os.open("work", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=base)
-        except (FileNotFoundError, NotADirectoryError):
+        # 先看归属标记：旧版建的运行只花一次小读（没有标记键就不解析），交回锁退役。
+        _, raw = _peek(work, "run_workspace.json", 1 << 20)
+        if _MARK_TOKEN not in raw:
             return None
-        stack.callback(os.close, work)
-        # 先看归属标记：旧版建的运行只花一次小读，交回锁退役。
-        _, identity = _small_member(work, "run_workspace.json", 1 << 20)
+        identity = _json_object(raw)
         if identity is None or identity.get(RUN_PACK_ORIGIN_KEY) != RUN_PACK_ORIGIN:
             return None
-        state_info, state = _small_member(work, "state.json", 1 << 20)
+        # 门没开（升代、K0 见证、导回）就同页每个运行只花上面一次小读，不读状态、不走目录、不查库。
+        if not session.gate():
+            return None
+        state_info, raw = _peek(work, "state.json", 1 << 20)
         if state_info is None or state_info.st_mtime_ns > cutoff:
             raise RunPackKeep("recent_or_changed")
+        state = _json_object(raw)
         if state is None:
             raise RunPackKeep("state_unreadable")
         if str(state.get("status") or "").strip().upper() not in finished:
             raise RunPackKeep("run_open")
         if state.get("child_run_ids"):
             return None  # 子代理与父轮共写这棵树（审查 537 P1）；本版不打包，照旧只退役六把锁。
-        # 结算证明：任务链接已关且静止、调度不再持有、没有待处理的指导与唤醒。
-        settle(state)
         tree = _walk(base, stack)
         if tree is None:
             return None
@@ -443,10 +471,12 @@ def pack_run_directory(root: Path, parts: tuple[str, ...], *, cutoff: int, finis
         if any(info.st_mtime_ns > cutoff for info in (*files.values(), *locks.values())) or any(
                 info.st_mtime_ns > cutoff for _, info in dirs.values()):
             raise RunPackKeep("recent_or_changed")
-        if not session.ready():
-            return None
         if not budget_left():
             raise PackBudgetSpent
+        # 结算证明（查库，最贵，只给马上要打包的运行）：任务链接已关且静止、调度不再持有、没有待处理的指导与唤醒。
+        settle(state)
+        if not session.ready():
+            return None
         data = {rel: _read_member(dirs[_split(rel)[0]][0], _split(rel)[1], info) for rel, info in files.items()}
         revisions = {rel: _revision(files[rel], data[rel]) for rel in sorted(files)}
         unit = json.dumps({"schema": _UNIT_SCHEMA, "root": relative, "files": revisions,
