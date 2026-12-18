@@ -6271,7 +6271,10 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
             snapshot.settled = False
             snapshot.steps = snapshot._settle(policy)
             snapshot.phase = "verify"
-            if batched:
+            # A failed follow-up sweep stops an established execution batch. A new
+            # caller only tried a shortcut: verify its sources in the remaining
+            # budget rather than report an unstarted action before doing that work.
+            if batched and snapshot.verified_batch is batch:
                 return _RetentionPins(owner, complete=False), False
         result = snapshot.current(errors)
         if result is None or (mixed_roots and not snapshot._roots_published(roots, config)):
