@@ -217,3 +217,49 @@ def test_nonempty_tool_output_inventory_does_not_read_an_entire_rejected_directo
         stack.callback(os.close, fd)
         assert run_dir_pack._walk(fd, stack) is None
     assert observed <= cap, f"rejected a nonempty directory only after reading {observed} names (unit cap {cap})"
+
+
+def test_nonblocking_late_edit_reports_ordinary_sqlite_contention_without_sleeping(tmp_path, monkeypatch):
+    """The caller asked not to wait. Use one real update, an ordinary transaction and preserved bytes."""
+    import errno
+    import time
+
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    _store, path = _task(tmp_path, "local/main")
+    root = path.parents[2]
+    raw = path.read_bytes()
+    revision = pack._revision(path.stat(), raw)
+    key = f"conversations/tasks/{path.name}"
+    archive = root / "archive"
+    archive.mkdir(mode=0o700)
+    preserved = tmp_path / "original-task-link"
+    with locked_json_path(path):
+        path.rename(preserved)
+    with RuntimeRepository(root / "runtime.db").transaction() as db:
+        db.execute("SELECT 1")
+    with closing(sqlite3.connect(":memory:")) as catalog, closing(sqlite3.connect(root / "runtime.db")) as writer:
+        initialize_segments(catalog)
+        seg = SegmentStore(archive, catalog, scope="review", stream=pack.TASK_RECORD_STREAM)
+        seg.append(SegmentRecord(key, revision, 1_700_000_000, raw), source_stamp=revision)
+        sleeps = []
+
+        class ClockObservation:
+            def __getattr__(self, name):
+                return getattr(time, name)
+
+            def sleep(self, seconds):
+                sleeps.append(seconds)
+                return time.sleep(seconds)
+
+        monkeypatch.setattr(pack, "time", ClockObservation())
+        assert writer.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        writer.execute("BEGIN EXCLUSIVE")
+        try:
+            with pytest.raises(OSError) as error:
+                store_tasks.update_task_link_file(path, lambda link: link, blocking=False)
+        finally:
+            writer.rollback()
+        assert preserved.read_bytes() == seg.read(key, revision).payload == raw
+        assert not path.exists()
+        assert (error.value.errno, sleeps) == (errno.EAGAIN, [])
