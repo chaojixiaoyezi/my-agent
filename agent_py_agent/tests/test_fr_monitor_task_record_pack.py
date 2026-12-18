@@ -1,0 +1,590 @@
+"""主人 12-18 01:1x：新监控运行结算后，任务记录（TaskLink 与它的 JSON 锁）和历史成员成对打包进本户月段，每轮不留散件。
+
+两种渠道（local/main 与合成飞书户）走同一真实调度入队/领取/建链、后台领取、状态收口和 owner 维护入口；不读宿主 home。
+旧存量（没有本版归属标记的记录）不打包，只保证能读。读者原件缺失才读打包件；迟到写放回散件再改，新散件为准。
+回退用真实 1208（本地 Git 归档 155d6e71a）与真实 1117（MY_AGENT_B2_LEGACY_EXPORT 的 3db9d1300 导出），各在独立
+子进程里跑自己的读者、heal、owner 维护、调度入队和迟到停止：旧记录全可见；已打包的新记录旧版看不到，不抛错、不剔除
+成员、不重跑；之后重新升级，新版逐字节读回。
+红（基线 628096103）：启用后 10 个已结算的新监控运行经维护后，30 个记录/锁/成员原件仍在原处。
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+import statistics
+import subprocess
+import sys
+import time
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.conversation import task_history
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.runtime_db.storage_generation import raise_storage_generation
+from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
+from agent_py_agent.agent.scheduler.service import SchedulerService
+from agent_py_agent.agent.user_space import owner_maintenance
+from agent_py_agent.agent.user_space import owner_state as state
+from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    ensure_owner_home,
+    home_paths_with_owner,
+    resolve_owner_home,
+)
+from agent_py_agent.agent.user_space.run_workspace import (
+    EnsureRunWorkspaceRequest,
+    FinishRunWorkspaceRequest,
+    ensure_run_workspace,
+    finish_run_workspace,
+)
+
+GRACE = 3600
+CHANNELS = ("local_main", "feishu")
+FEISHU = "ou_synthetic_monitor_pack"
+PACK = "agent_py_agent.agent.user_space.task_record_pack"
+R1208 = "155d6e71a514093a82a6c9c988487b53176a606f"
+
+
+def _seed(root):
+    with RuntimeRepository(root / "runtime.db").transaction() as conn:
+        conn.execute("INSERT INTO metadata VALUES('schema_generation','1')")
+
+
+def _attach(env, paths, owner, ident):
+    env.home, env.root = paths, Path(paths.owner_home_dir)
+    policy = json.loads(Path(paths.owner_retention_json).read_text())
+    policy["maintenance_interval_seconds"] = 60
+    Path(paths.owner_retention_json).write_text(json.dumps(policy))
+    env.store = ConversationStore(env.root / "conversations")
+    env.works = {}
+    env.thread = env.store.threads.get_or_create({
+        "canonical_user_id": ident.owner_id, "channel": "tui" if env.channel == "local_main" else "feishu",
+        "channel_conversation_id": "monitor", "channel_user_id": ident.owner_id, "now": time.time() - 30,
+        "owner_id": owner.owner_id, "owner_home": str(env.root)}).thread_id
+    env.repo = SchedulerRepository(owner.scheduler_dir, owner_id=owner.owner_id, owner_kind=ident.owner_kind,
+                                   owner_provider=ident.provider, due_owner_id=ident.owner_id)
+    # 不提供任何执行器：只走调度入队、领取和收口，不起监控线程池。
+    env.service = SchedulerService(env.repo, conversation_store=env.store, monitor_jitter_window_seconds=0,
+                                   monitor_pool=object())
+    return env
+
+
+def _home(tmp_path, channel):
+    """更新前的家：运行库还在旧代，没有 K0 见证。"""
+    base = ensure_my_agent_home(tmp_path.resolve() / "demo")
+    main = Path(base.owner_home_dir)
+    ident = OwnerIdentity.local_main() if channel == "local_main" else OwnerIdentity.provider_user("feishu", FEISHU)
+    owner = resolve_owner_home(base.root, ident) if channel == "local_main" else ensure_owner_home(base.root, ident)
+    paths = home_paths_with_owner(base, owner)
+    if channel == "feishu":
+        _seed(main)
+    _seed(Path(paths.owner_home_dir))
+    return _attach(SimpleNamespace(channel=channel, main=main), paths, owner, ident)
+
+
+def _activate(env):
+    """这一版在本户启用：升代，并由首个域导入发布 K0 见证（同 SA-1/SA-5 的夹具）。"""
+    for root in {env.main, env.root}:
+        assert raise_storage_generation(root / "runtime.db")
+
+    def decode(key, raw):
+        return (state.Row(key, 1, raw),)
+
+    anchor = env.root / "toy.json"
+    anchor.write_bytes(b"{}")
+    anchor.chmod(0o600)
+    toy = state.Domain("toy", 1, (state.Source("toy.json"),), decode,
+                       lambda key, raw: state.canonical_digest(decode(key, raw)),
+                       lambda rows: ((r.key, r.value) for r in rows), lambda rows: ())
+    assert state.activate(env.root, toy, ready=True).state == "imported"
+
+
+def _run(env, n, *, settle=True, link="completed", scheduler_done=True, workspace=False):
+    """一个监控一轮：真实调度入队、领取（建链并写打包归属）、后台领取、链接收口、调度收尾、wake 已处理。"""
+    now = time.time()
+    job = env.repo.create_job(SchedulerJobCreateRequest(
+        name=f"Count blue tiles {n}", prompt="Count blue tiles", thread_id=env.thread,
+        schedule={"kind": "every", "every_seconds": 86400, "anchor_at": now - 1, "timezone": "UTC"},
+        delivery={"mode": "none"}, now=now - 5))[0]
+    wakes = [wake for wake in env.service.enqueue_ready_runs(now=now)
+             if env.store.wakes.pending_one(wake).metadata.get("scheduler_job_id") == job["job_id"]]
+    assert len(wakes) == 1, wakes
+    signal = env.store.wakes.pending_one(wakes[0])
+    result = env.service.claim_wake(signal, now=now + 0.1)
+    assert result.status == "claimed", result.status
+    claim = result.claim
+    env.repo.mark_run_running(claim.run_id, claim.claim_id, now=now + 0.2)
+    background = env.store.claims.acquire({"thread_id": env.thread, "task_id": claim.run_id,
+                                           "reason": signal.reason, "now": now + 0.2})
+    assert background and background["status"] == "running"
+    if workspace:
+        task = claim.run_id
+        key = hashlib.sha256(task.encode()).hexdigest()[:24]
+        paths = ensure_run_workspace(EnsureRunWorkspaceRequest(
+            home=env.root, template=f"runs/{{date}}/{key}", task_name="count-blue-tiles",
+            user_prompt="Count blue tiles", request_id=task, run_id=task, task_id=task, owner_id=env.home.owner_id,
+            owner_home=str(env.root), source="background_main_agent"))
+        assert finish_run_workspace(FinishRunWorkspaceRequest(root=paths.root, request_id=task, run_id=task,
+                                                              task_id=task, status="DONE")) is not None
+        env.works[task] = paths.root / "work"
+    if settle:
+        assert env.store.tasks.update_status({"task_id": claim.run_id, "status": link,
+                                              "now": now + 0.3}).status == link
+        assert env.store.claims.finish({"thread_id": env.thread, "claim_id": background["claim_id"],
+                                        "status": "finished", "now": now + 0.4})
+        if not scheduler_done:
+            return claim.run_id
+        done = env.service.finish(claim, status="done", response="Seven blue tiles.",
+                                  delivery_status="not_applicable", now=now + 0.5, model_call_count=0)
+        assert done and done["status"] == "done"
+        assert env.store.wakes.mark_handled(wakes[0], now=now + 0.6)
+    return claim.run_id
+
+
+def _files(env, ids):
+    """每轮 3 个：任务记录、它的 JSON 锁、历史成员。"""
+    history = task_history.history_root(env.store.storage.thread_path(env.thread))
+    found = []
+    for task in ids:
+        record = env.store.storage.task_path(task)
+        found += [record, record.with_name(record.name + ".lock"), history.joinpath(*task_history._member_parts(task))]
+    return found
+
+
+def _stat(paths):
+    return {p: (p.read_bytes(), p.stat().st_mtime_ns, p.stat().st_mode & 0o777) if p.exists() else None
+            for p in paths}
+
+
+def _heal(env):
+    pruned, cursor = 0, None
+    for _ in range(64):
+        thread = env.store.threads.load_report(env.thread)[0]
+        result = env.store.tasks.heal_broken_links(thread, cursor=cursor)
+        pruned += result["pruned_task_ids"]
+        if result["complete"]:
+            return pruned
+        cursor = result["cursor"]
+    pytest.fail("heal did not finish")
+
+
+def _readers(env, ids):
+    """控制面、调度、/status 与恢复扫描经过的同一组任务读口。"""
+    from agent_py_agent.agent.owner_wake_discovery import _task_run_link_snapshot
+
+    tasks, thread = env.store.tasks, env.thread
+    links, errors = tasks.list_report(thread)
+    context, context_errors, warnings, coverage = tasks.context_report(thread)
+    rows = {
+        "list": [link.to_dict() for link in links], "list_errors": errors,
+        "context": [link.to_dict() for link in context], "context_errors": context_errors,
+        "warnings": warnings, "coverage": coverage,
+        "page": tasks.task_ids_page(thread), "all": list(tasks.iter_task_ids(thread)),
+        "active": [link.task_id for link in tasks.active_report(thread)[0]],
+        "recent": list(task_history.recent(env.store.storage.thread_path(thread),
+                                           env.store.threads.load_report(thread)[0])),
+    }
+    for task in ids:
+        link, error = tasks.load_report(task)
+        rows[task] = (link.to_dict(), error, tasks.link_report(thread, task)[0].to_dict(),
+                      tasks.contains_task(thread, task), tasks.thread_for(task).thread_id,
+                      sorted(_task_run_link_snapshot([env.store], task)[0]))
+    return rows
+
+
+def _maintain(env, now, *, ticks=40):
+    for _ in range(ticks):
+        owner_maintenance.run_owner_retention_if_due(env.home, now=now)
+        marker = json.loads((Path(env.home.owner_data_dir) / "maintenance.json").read_text())
+        step = marker.get("storage_maintenance", {}).get("task_record_pack")
+        if not isinstance(step, dict) or step.get("pending") is not True:
+            return step
+    pytest.fail("task record packing did not settle")
+
+
+def _rows(env):
+    with state._owner(env.root) as owner:
+        ticket = state._confirmed_file_row_ticket(owner)
+        with state._file_row_snapshot(owner, ticket) as db:
+            return db.execute("SELECT kind,id,revision FROM segment_lookup WHERE kind IN "
+                              "('task_record','task_member') ORDER BY kind,id,revision").fetchall()
+
+
+def _strip_mark(env, task):
+    """旧版写或重写过的记录：同样的字段，只是没有本版归属标记。"""
+    path = env.store.storage.task_path(task)
+    payload = json.loads(path.read_text())
+    assert payload.pop("pack_origin") == "monitor_run.v1"
+    path.write_text(json.dumps(payload))
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_settled_new_monitor_runs_leave_no_loose_task_files(tmp_path, channel):
+    env = _home(tmp_path, channel)
+    _activate(env)
+    time.sleep(0.01)
+    ids = [_run(env, n) for n in range(10)]
+    files = _files(env, ids)
+    assert len(files) == 30 and all(p.exists() for p in files)
+    before = _readers(env, ids)
+    originals = {p: p.read_bytes() for p in files if not p.name.endswith(".lock")}
+    step = _maintain(env, time.time() + GRACE + 60)
+    # 30 个原件（10 条记录、10 把 JSON 锁、10 个历史成员）都不在原处；每个读口答案不变。
+    assert [p for p in files if p.exists()] == [], step
+    assert _readers(env, ids) == before
+    assert _heal(env) == 0
+    assert _readers(env, ids) == before
+    # 月段里每条记录和成员各一份，逐字节等于原件；每户每流一个本月分片。
+    pack = importlib.import_module(PACK)
+    found = pack.read_packed_task_files(tuple(originals))
+    assert {p: f.data for p, f in found.items()} == originals
+    assert len(_rows(env)) == 20 and step.get("activated_ns", 0) > 0
+    parts = sorted((env.root / "archive" / "segments").rglob("*.jsonl"))
+    assert {p.parent.name for p in parts} == {"task_record", "task_member"} and len(parts) == 2
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_old_young_open_and_busy_runs_stay_loose(tmp_path, channel):
+    env = _home(tmp_path, channel)
+    old = [_run(env, n) for n in range(3)]  # 启用前的旧存量
+    for task in old:
+        _strip_mark(env, task)
+    time.sleep(0.01)
+    _activate(env)
+    time.sleep(0.01)
+    unmarked = _run(env, 10)  # 回退期间旧版写的记录：同样结算，没有归属标记
+    _strip_mark(env, unmarked)
+    interrupted = _run(env, 12, link="interrupted")  # 可续跑，不算结算
+    busy = _run(env, 14, scheduler_done=False)  # 链接已完成，调度库还没收尾这次运行
+    young = _run(env, 13)
+    running = _run(env, 11, settle=False)  # 调度在跑、链接 active（占着线程的后台领取，放最后）
+    keep = [*old, unmarked, running, interrupted, busy]
+    files = _files(env, keep)
+    before = _stat(files)
+    young_files = _files(env, [young])
+    young_before = _stat(young_files)
+    _maintain(env, time.time() + 60)  # 宽限内：已结算的也不动
+    assert _stat(young_files) == young_before and _stat(files) == before
+    _maintain(env, time.time() + GRACE + 180)
+    assert _stat(files) == before
+    assert [p for p in young_files if p.exists()] == []
+    # 再过一天也不碰旧存量和未结算的运行。
+    _maintain(env, time.time() + 2 * 86400)
+    assert _stat(files) == before
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_a_late_stop_after_packing_writes_a_new_loose_revision_that_wins(tmp_path, channel):
+    env = _home(tmp_path, channel)
+    _activate(env)
+    time.sleep(0.01)
+    ids = [_run(env, n) for n in range(3)]
+    _maintain(env, time.time() + GRACE + 60)
+    record = env.store.storage.task_path(ids[0])
+    assert not record.exists()
+    packed = env.store.tasks.load(ids[0]).to_dict()
+    # 控制面迟到停止（已完成的运行）：照常改成 cancelled，新散件为准；其余字段一个不丢。
+    stopped = env.store.tasks.update_status({"task_id": ids[0], "status": "cancelled", "now": time.time()})
+    assert stopped.status == "cancelled" and record.exists()
+    assert {**packed, "status": "cancelled"} == stopped.to_dict()
+    assert env.store.tasks.load(ids[0]).status == "cancelled"
+    # 续跑关联和目标修改也落到放回的散件上。
+    assert env.store.tasks.append_continuation_ref({"task_id": ids[1], "row": {"message_id": "m-1"}}) is not None
+    assert env.store.tasks.update_goal({"task_id": ids[2], "goal": "Count red tiles"}).goal == "Count red tiles"
+    assert env.store.tasks.load(ids[1]).continuation_refs == ({"message_id": "m-1"},)
+    assert _heal(env) == 0
+    after = _readers(env, ids)
+    # 宽限后再打包新修订；读者答案不变，最近发表的修订为准。
+    _maintain(env, time.time() + 2 * GRACE + 120)
+    assert [p for p in _files(env, ids) if p.exists()] == []
+    assert _readers(env, ids) == after
+    assert env.store.tasks.load(ids[0]).status == "cancelled"
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_run_workspace_locks_still_retire_after_the_task_record_is_packed(tmp_path, channel):
+    from agent_py_agent.agent.gateway_parts.io import try_existing_file_transition_at
+    from agent_py_agent.agent.user_space.task_record_pack import pack_task_records_slice
+
+    env = _home(tmp_path, channel)
+    _activate(env)
+    time.sleep(0.01)
+    ids = [_run(env, n, workspace=True) for n in range(3)]
+    retired = ("task.yaml", "run_workspace.json", "refs/artifacts/manifest.json", "collab/messages.jsonl",
+               "collab/findings.jsonl", "collab/blackboard.md")
+    locks = [env.works[task] / (body + ".lock") for task in ids for body in retired]
+    assert all(p.exists() for p in locks)
+    now = time.time() + GRACE + 60
+    # 记录先被打包（打包每拍一页，运行工作区锁的日页每天一次）；之后日页的结算证明读打包件，锁照常退役。
+    prior = {}
+    for _ in range(10):
+        prior = pack_task_records_slice(env.home, prior, now=now, borrow=try_existing_file_transition_at)
+        if not prior.get("pending"):
+            break
+    assert [p for p in _files(env, ids) if p.exists()] == []
+    for _ in range(20):
+        owner_maintenance.run_owner_retention_if_due(env.home, now=now + 60)
+        marker = json.loads((Path(env.home.owner_data_dir) / "maintenance.json").read_text())
+        if marker.get("run_workspace_locks", {}).get("partial") is not True:
+            break
+    assert [p for p in locks if p.exists()] == []
+    assert all((env.works[task] / body).exists() for task in ids for body in retired)
+
+
+class _Killed(BaseException):
+    """模拟进程在打包中途被杀：不被任何 except Exception 吞掉。"""
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+@pytest.mark.parametrize("stage", ["after_append", "member_retired", "record_retired"])
+def test_a_crash_at_each_step_then_a_rerun_packs_each_pair_once(tmp_path, monkeypatch, channel, stage):
+    env = _home(tmp_path, channel)
+    _activate(env)
+    time.sleep(0.01)
+    ids = [_run(env, n) for n in range(3)]
+    files = _files(env, ids)
+    originals = {p: p.read_bytes() for p in files if not p.name.endswith(".lock")}
+    before = _readers(env, ids)
+    pack = importlib.import_module(PACK)
+    target = (pack.SegmentStore, "_publish") if stage == "after_append" else (pack, "unlink_verified_leaf")
+    real = getattr(*target)
+    calls = []
+
+    def killed(*args, **kwargs):
+        calls.append(True)
+        if stage == "record_retired" and len(calls) < 2:
+            return real(*args, **kwargs)  # 成员已删，第二次（记录）删完后、删锁前被杀
+        if stage != "after_append":
+            real(*args, **kwargs)
+        raise _Killed(stage)
+
+    monkeypatch.setattr(*target, killed)
+    with pytest.raises(_Killed):
+        _maintain(env, time.time() + GRACE + 60)
+    monkeypatch.setattr(*target, real)
+    # 中断态下新版读者答案不变，heal 不剔除任何成员。
+    assert _readers(env, ids) == before
+    assert _heal(env) == 0
+    _maintain(env, time.time() + GRACE + 180)
+    assert [p for p in files if p.exists()] == []
+    assert _readers(env, ids) == before
+    found = pack.read_packed_task_files(tuple(originals))
+    assert {p: f.data for p, f in found.items()} == originals
+    rows = _rows(env)
+    assert len(rows) == len({(kind, key) for kind, key, _ in rows}) == 6
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_old_stock_pass_is_bounded_and_idle_ticks_cost_under_a_millisecond(tmp_path, channel):
+    from agent_py_agent.agent.user_space.task_record_pack import pack_task_records_slice
+
+    env = _home(tmp_path, channel)
+    old = [_run(env, n) for n in range(24)]
+    for task in old:
+        _strip_mark(env, task)
+    before = _stat(_files(env, old))
+    time.sleep(0.01)
+    _activate(env)
+    now = time.time() + GRACE + 60
+    prior, costs = {}, []
+    while True:
+        start = time.perf_counter()
+        prior = pack_task_records_slice(env.home, prior, now=now)
+        costs.append(time.perf_counter() - start)
+        if not prior.get("pending"):
+            break
+        assert len(costs) < 20
+    assert prior.get("packed", 0) == 0 and prior.get("activated_ns", 0) > 0
+    assert _stat(_files(env, old)) == before
+    idle = []
+    for index in range(100):
+        start = time.perf_counter()
+        pack_task_records_slice(env.home, prior, now=now + index)
+        idle.append(time.perf_counter() - start)
+    assert statistics.median(idle) < 0.001, statistics.median(idle)
+    print(f"old-stock slices={len(costs)} max_ms={max(costs) * 1000:.1f} idle_p50_us={statistics.median(idle) * 1e6:.0f}")
+
+
+# ---- 回退到 1208 / 1117 再重新升级 ----
+
+_OLD = r"""
+import json, sys
+from pathlib import Path
+import agent_py_agent
+assert Path(agent_py_agent.__file__).resolve().is_relative_to(Path.cwd().resolve())
+from agent_py_agent.agent.conversation import task_history
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
+buf = json.load(sys.stdin)
+home = Path(buf['home'])
+ident = OwnerIdentity.local_main() if buf['channel'] == 'local_main' else OwnerIdentity.provider_user('feishu', buf['owner'])
+owner = resolve_owner_home(home, ident)
+paths = home_paths_with_owner(home_paths(home), owner)
+root = Path(paths.owner_home_dir)
+assert root == Path(buf['root']), (root, buf['root'])
+store = ConversationStore(root / 'conversations')
+tasks, thread_id = store.tasks, buf['thread']
+out = {}
+if buf['action'] == 'read':
+    rows = {}
+    for task in buf['ids']:
+        link, error = tasks.load_report(task)
+        rows[task] = {'status': getattr(link, 'status', None), 'error': bool(error),
+                      'contains': tasks.contains_task(thread_id, task)}
+    links, errors = tasks.list_report(thread_id)
+    context, context_errors, warnings, _coverage = tasks.context_report(thread_id)
+    thread = store.threads.load_report(thread_id)[0]
+    out = {'rows': rows, 'list': sorted(link.task_id for link in links), 'list_errors': len(errors),
+           'context': sorted(link.task_id for link in context), 'context_errors': len(context_errors),
+           'warnings': sorted(row['id'] for row in warnings),
+           'page': sorted(tasks.task_ids_page(thread_id)[0]), 'window': sorted(thread.task_ids)}
+elif buf['action'] == 'heal':
+    pruned, cursor = 0, None
+    for _ in range(64):
+        thread = store.threads.load_report(thread_id)[0]
+        result = tasks.heal_broken_links(thread, cursor=cursor)
+        pruned += result['pruned_task_ids']
+        if result['complete']:
+            break
+        cursor = result['cursor']
+    root_h = task_history.history_root(store.storage.thread_path(thread_id))
+    out = {'pruned': pruned, 'members': sorted(t for t in buf['ids'] if root_h.joinpath(*task_history._member_parts(t)).exists())}
+elif buf['action'] == 'maintain':
+    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
+    result = run_owner_retention_if_due(paths, now=buf['now'])
+    out['ran'] = bool(result.ran)
+elif buf['action'] == 'schedule':
+    from agent_py_agent.agent.scheduler.repository import SchedulerRepository
+    from agent_py_agent.agent.scheduler.service import SchedulerService
+    repo = SchedulerRepository(Path(paths.owner_scheduler_dir), owner_id=paths.owner_id, owner_kind=ident.owner_kind,
+                               owner_provider=ident.provider, due_owner_id=ident.owner_id)
+    service = SchedulerService(repo, conversation_store=store, monitor_jitter_window_seconds=0, monitor_pool=object())
+    wakes = service.enqueue_ready_runs(now=buf['now'])
+    runs = [store.wakes.pending_one(wake).root_task_id for wake in wakes]
+    out = {'wakes': len(wakes), 'reruns': sorted(set(runs) & set(buf['ids']))}
+elif buf['action'] == 'stop':
+    late = tasks.update_status({'task_id': buf['ids'][0], 'status': 'cancelled', 'now': buf['now']})
+    out = {'late': getattr(late, 'status', None)}
+print(json.dumps(out))
+"""
+
+
+@pytest.fixture(scope="module")
+def releases():
+    from agent_py_agent.agent.user_space.fr_export_old import FrozenReaders
+
+    if not (Path(__file__).resolve().parents[2] / ".git").exists():
+        pytest.skip("1208 源码要从本地 Git 对象库归档；没有源码不算已验证。")
+    legacy = os.getenv("MY_AGENT_B2_LEGACY_EXPORT")
+    if not legacy:
+        pytest.skip("set MY_AGENT_B2_LEGACY_EXPORT to an exact 1117 Git export")
+    with FrozenReaders() as readers:
+        tree, env = readers._tree(R1208)
+        old = Path(legacy).resolve(strict=True)
+        assert (old / "agent_py_agent/agent/conversation/task_history.py").is_file()
+        yield {"1208": (tree, env), "1117": (old, {**env, "PYTHONPATH": str(old)})}
+
+
+def _old(release, env, action, **data):
+    tree, base_env = release
+    payload = dict(home=str(env.home.root), channel=env.channel, owner=env.owner_id, root=str(env.root),
+                   thread=env.thread, action=action, **data)
+    proc = subprocess.run([sys.executable, "-B", "-X", "gil=0", "-c", _OLD], cwd=tree, env=base_env,
+                          input=json.dumps(payload), capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, proc.stderr[-3000:]
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def _toy_env(tmp_path, monkeypatch, channel):
+    """与 test_storage_wiring 同一替身安装：真实启用流程升代并发布 K0 见证，真实 export-back --all 交接回旧代。"""
+    from agent_py_agent.tests import test_storage_wiring as wiring
+
+    ctx = wiring.setup_toy(tmp_path.resolve(), monkeypatch)
+    key = wiring.LOCAL if channel == "local_main" else wiring.USER
+    ctx.before = {wiring.LOCAL: wiring.seed(ctx.home, wiring.LOCAL, None)}
+    if channel == "feishu":
+        ctx.before[key] = wiring.seed(ctx.home, key, "2")
+    home = ensure_my_agent_home(ctx.home)
+    ident = (OwnerIdentity.local_main() if channel == "local_main"
+             else OwnerIdentity.provider_user("feishu", key.rsplit("/", 1)[-1]))
+    owner = ensure_owner_home(ctx.home, ident) if channel == "feishu" else resolve_owner_home(ctx.home, ident)
+    paths = home_paths_with_owner(home, owner)
+    env = SimpleNamespace(channel=channel, main=ctx.home / "owners" / wiring.LOCAL, owner_id=key.rsplit("/", 1)[-1])
+    _attach(env, paths, owner, ident)
+    assert env.root == ctx.home / "owners" / key
+    return ctx, env, wiring
+
+
+def _convert_for_1117(env):
+    """1117 另需新版离线转换（发行指南 (a)/1117 第 3 步）；旧代户只做预览。"""
+    from agent_py_agent.cli.prepare_runtime_db_rollback import main
+
+    for root in sorted({env.main, env.root}):
+        for apply in (False, True):
+            out = StringIO()
+            with redirect_stdout(out):
+                code = main(["--owner-home", str(root), "--skip-gateway", *(["--apply"] if apply else [])])
+            receipt = json.loads(out.getvalue())
+            assert code == 0 and receipt["state"] in ("preview", "ready"), receipt
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+@pytest.mark.parametrize("name", ["1208", "1117"])
+def test_rollback_hides_packed_runs_without_ghosts_or_reruns_and_reupdate_reads_all(
+        tmp_path, monkeypatch, channel, name, releases):
+    release = releases[name]
+    ctx, env, wiring = _toy_env(tmp_path, monkeypatch, channel)
+    # 更新前的旧存量（没有归属标记）。
+    old = [_run(env, n) for n in range(2)]
+    for task in old:
+        _strip_mark(env, task)
+    old_files = _files(env, old)
+    old_before = _stat(old_files)
+    time.sleep(0.01)
+    wiring.finish(ctx)  # 更新：真实启用流程升代、发布见证
+    time.sleep(0.01)
+    new = [_run(env, 10 + n) for n in range(3)]
+    new_files = _files(env, new)
+    originals = {p: p.read_bytes() for p in new_files if not p.name.endswith(".lock")}
+    before = _readers(env, [*old, *new])
+    _maintain(env, time.time() + GRACE + 60)
+    assert [p for p in new_files if p.exists()] == [] and _stat(old_files) == old_before
+    # 回退：真实 export-back --all 交接回旧代（替身只代安装与停服），1117 另做离线转换。
+    assert wiring.main(["storage", "export-back", "--all"]) == 0
+    if name == "1117":
+        _convert_for_1117(env)
+    ids = [*old, *new]
+    seen = _old(release, env, "read", ids=ids)
+    # 旧记录：旧版照常全读；已打包的新记录：看不到（None），不报坏账、不抛错。
+    assert all(seen["rows"][t] == {"status": "completed", "error": False, "contains": True} for t in old), seen
+    assert all(seen["rows"][t]["status"] is None and not seen["rows"][t]["error"] for t in new), seen
+    assert set(old) <= set(seen["list"]) and not set(new) & set(seen["list"]) and not seen["list_errors"], seen
+    assert not seen["context_errors"] and set(old) <= set(seen["context"]), seen
+    # 旧版 heal：不剔除任何成员，也不为已打包的成员写 removed 散件。
+    healed = _old(release, env, "heal", ids=ids)
+    assert healed == {"pruned": 0, "members": sorted(old)}, healed
+    # 旧版 owner 维护与调度入队：不崩、不重跑已打包的运行（下一期的新运行不算重跑）。
+    assert _old(release, env, "maintain", now=time.time() + GRACE)["ran"]
+    scheduled = _old(release, env, "schedule", ids=ids, now=time.time() + 120)
+    assert scheduled["reruns"] == [], scheduled
+    # 旧版迟到停止一条已打包的运行：找不到记录，返回空，不建新记录、不抛错。
+    assert _old(release, env, "stop", ids=new, now=time.time())["late"] is None
+    assert not env.store.storage.task_path(new[0]).exists()
+    assert _stat(old_files) == old_before
+    # 重新升级：新版逐字节读回已打包的记录和成员，读者答案不变。
+    wiring.finish(ctx)
+    pack = importlib.import_module(PACK)
+    found = pack.read_packed_task_files(tuple(originals))
+    assert {p: f.data for p, f in found.items()} == originals
+    assert _readers(env, ids) == before
+    assert _heal(env) == 0
+    assert _readers(env, ids) == before
