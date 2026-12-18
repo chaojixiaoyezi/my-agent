@@ -151,6 +151,7 @@ def _packed_run_sources(state_paths: list[Path]) -> dict[Path, bytes] | None:
     missing = [path for path in state_paths if not path.exists()]
     try:
         return read_packed_run_files([*missing, *(path.with_name("run_workspace.json") for path in missing)])
+    # absent: 批量读回不了就没有批量结果；docstring：各条随后按需读取并各自报告结构化错误
     except OSError:
         return None
 

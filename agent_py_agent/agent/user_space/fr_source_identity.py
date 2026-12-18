@@ -188,6 +188,7 @@ _UNAVAILABLE = (OSError, sqlite3.Error, ValueError, RuntimeError)
 def _read_head(identity, read):
     try:
         head = read(identity)
+    # keep: FR_AUTHORITY_UNVERIFIED（_current 把 None 变成带此原因的 unknown）；来源核不了就不当作缺席，原件不动
     except _UNAVAILABLE:
         return None
     if (type(head) is Head and head.identity == identity and type(head.authority) is Authority
@@ -213,6 +214,7 @@ def _resolve(identity, read_head, read_legacy):
         return current
     try:
         old = read_legacy(identity)
+    # keep: FR_LEGACY_SOURCE_UNVERIFIED（下面把 None 变成带此原因的 unknown）；旧来源核不了就不当作缺席，原件不动
     except _UNAVAILABLE:
         old = None
     latest = _read_head(identity, read_head)

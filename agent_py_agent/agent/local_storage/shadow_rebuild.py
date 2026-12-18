@@ -571,6 +571,7 @@ def _body_block_reason(db, conn, files_dir):
     try:
         raw = read_bytes_beneath(db.parent, (marker.name,), max_bytes=16384)
         previous = None if raw is None else json.loads(raw)
+    # absent: 已存阻塞标记读不了或不是 JSON 就没有可复用的旧原因，与下面各种不符同样答 None，后台照常重新尝试并自己核正文
     except (OSError, ValueError):
         return None
     if (not isinstance(previous, dict) or not _same_saved_identity(db, previous.get("identity"))
