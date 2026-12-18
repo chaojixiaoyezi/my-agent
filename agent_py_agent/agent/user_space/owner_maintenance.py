@@ -1093,14 +1093,14 @@ def _run_link_store(owner, record):
 
 # 12-18 local/main 整户留存停摆：每拍先推进本轮留存扫描（引用视图把 runs/<日> 列为目录单元，跨拍才建完），随后运行页
 #   把已结算运行整目录移出 runs/<日>；视图每拍都核到成员变化，同一轮 3 次即转热，要墙钟静默 300 秒才重读，视图发布
-#   不了，留存一直延期（retention_scan._fail_unit、_probe_hot）。本轮扫描未完时运行页不动，续点原样、记一项保留原因，
+#   不了，留存一直延期（retention_scan._fail_unit、_probe_hot）。本轮扫描未完时运行页不动，续点原样、回执写明在等扫描（waits），
 #   扫完的那一拍接着做；它等的是扫描，不算独立待续（_independent_maintenance_pending）。
 # 函数用途: 运行页等本轮留存扫描时的回执。
 def _run_page_waits_for_scan(previous, cursor):
     before = previous.get('run_workspace_locks')
     since = before.get('since') if isinstance(before, dict) else None
     return {"partial": True, "cursor": cursor or {}, "retired": 0, "scanned": 0,
-            "kept": {"retention_scan_partial": 1}, **({"since": since} if isinstance(since, str) else {})}
+            "waits": "retention_scan", **({"since": since} if isinstance(since, str) else {})}
 
 
 # 函数用途: 退役已结算后台运行工作区的8把空写锁；结算依据取本户任务链接、调度库与执行状态，任何不明即保留。
