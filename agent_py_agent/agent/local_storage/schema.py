@@ -285,6 +285,19 @@ def _wait_for_local_shadow_fence(db_path):
     return deadline
 
 
+def _ordinary_store(path):
+    from ..io.readonly_sqlite import _generation_identity, _regular_file_stat
+    from ..runtime_db.recovery_guard import runtime_db_recovery_pending
+    from .shadow_rebuild import _journal
+
+    info = _regular_file_stat(path, require_owner=True)
+    return (info is not None and info.st_size > 0 and not info.st_mode & 0o077
+            and _generation_identity(path.with_name(path.name + ".generation.lock")) is not None
+            and path not in _shadow_fences and not os.path.lexists(_journal(path))
+            and not os.path.lexists(path.with_name(path.name + "-journal"))
+            and not runtime_db_recovery_pending(path))
+
+
 def _recover_missing_shadow_source(path):
     """正式库缺位时只续已有的切换日志，且在取得 SQLite 共享连接之前执行。"""
     if os.path.lexists(path):

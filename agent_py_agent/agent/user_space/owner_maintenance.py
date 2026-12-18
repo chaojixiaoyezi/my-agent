@@ -935,7 +935,7 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
                             now=datetime.fromtimestamp(current, timezone.utc),
                             cursor=_partial_store_cursor(previous, "derived_records_pruned"))
                          if _retention_deletion_safe(retention)
-                         else {"executed": False, "reason": "retention_not_safe"})
+                         else _pending_derived_index(home, retention, previous, current))
         projection_opened = derived_prune.pop("_projection_opened", False) is True
         effects = {'last_daily_cleanup_at': _last_daily_cleanup_at(previous)}
         if daily_due:
@@ -1018,6 +1018,22 @@ def sample_owner_short_bodies(home: Path, store, *, now: datetime, cursor=None) 
         return {"state": "unavailable", "cursor": cursor}
 
 
+def _pending_derived_index(home, retention, previous, current):
+    # A partial planner is not a failed or disabled policy. All write/delete
+    # decisions still use the original planner; this path only fills its index.
+    from ..local_storage.fts_upgrade import current_tick_budget
+
+    if (current_tick_budget() is None or not getattr(retention, "scan_partial", False)
+            or not retention.applied or retention.load_errors or not _own_store_deletion_safe(retention, home)):
+        return {"executed": False, "reason": "retention_not_safe"}
+    return _prune_local_store_derived_records(home.owner_home_dir, now=datetime.fromtimestamp(current, timezone.utc),
+        cursor=_partial_store_cursor(previous, "derived_records_pruned"), index_only=True)
+
+
+class _DerivedPinScanPending(OSError):
+    """Policy read succeeded; the genuine reference proof still needs more work."""
+
+
 def _derived_refs(home, now, tick):
     from ..common.log_redaction import redact_sensitive_text
     from ..memory_store.retention_scan import (
@@ -1048,19 +1064,28 @@ def _derived_refs(home, now, tick):
         reason = f"{error.error_code}: {source}"
     else:
         reason = pins.deferred_reason or "MEMORY_RETENTION_PIN_SCAN_PENDING"
-    raise OSError(f"MEMORY_RETENTION_PIN_SOURCE_UNREADABLE ({reason}): 本次未清理，请续扫引用或修复不可读来源。")
+    message = f"MEMORY_RETENTION_PIN_SOURCE_UNREADABLE ({reason}): 本次未清理，请续扫引用或修复不可读来源。"
+    if not errors and reason in {"MEMORY_RETENTION_PIN_SCAN_PENDING", "pin_lock_busy"}:
+        raise _DerivedPinScanPending(message)
+    raise OSError(message)
 
 
-def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None) -> dict[str, Any]:
+def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None, index_only=False) -> dict[str, Any]:
     from ..local_storage.fts_upgrade import current_tick_budget
 
     paths, errors = _local_store_database_paths(Path(home))
     if not paths:
         return {"executed": False, "reason": "error" if errors else "no_local_store", **({"discovery_errors": errors} if errors else {})}
-    selected, position = _maintenance_store_page(paths, home, cursor)
     tick = current_tick_budget()
+    pending = None
+    protected_refs = None
     try:
-        protected_refs = _derived_refs(home, now, tick)
+        if index_only:
+            pending = _DerivedPinScanPending("MEMORY_RETENTION_PIN_SCAN_PENDING")
+        else:
+            protected_refs = _derived_refs(home, now, tick)
+    except _DerivedPinScanPending as exc:
+        pending = exc
     except OSError as exc:
         from ..contracts.diagnostics import redact_diagnostic_text
 
@@ -1069,7 +1094,31 @@ def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None
                 "error_type": type(exc).__name__, "error_message": redact_diagnostic_text(str(exc))[:1024],
                 "next_action": "保留当前库续点，先续完引用证明或修复对应来源，再继续本轮维护。",
                 "partial": True}
-    results = [_prune_derived_store(path, now=now, protected_refs=protected_refs) for path in selected]
+    # Preparatory work uses a single owner-wide wall/foreground reservation and
+    # the existing round-robin cursor. With no proof it may not enter TTL at all.
+    from .storage_migration import idle_foreground_window
+
+    selected, position = _maintenance_store_page(paths, home, cursor, limit=1 if pending is not None else 8)
+    deadline = min(tick.deadline, time.monotonic() + 0.035) if tick is not None else None
+    idle = idle_foreground_window() if deadline is not None and not tick.exhausted() else None
+    results = []
+    for path in selected:
+        reservation = ((deadline, idle) if deadline is not None and idle is not None
+                       and idle() and time.monotonic() < deadline else None)
+        if pending is None:
+            # A small/closed store uses the original single scheduling probe;
+            # never add a passive database open just to discover it was idle.
+            item = _prune_derived_store(path, now=now, protected_refs=protected_refs,
+                                        **({"reservation": reservation} if reservation is not None else {}))
+            if item.pop("_index_spent", False):
+                deadline = None
+        else:
+            item = (_prepare_derived_store(path, now, *reservation)
+                    if reservation is not None and path.name == "local.db" else None)
+            if item is None:
+                item = {"executed": False, "reason": "error", "partial": True, "error_type": "OSError",
+                        "error_message": str(pending), "next_action": "保留原件，等待完整引用证明。"}
+        results.append(item)
     # 不能用短路 any：嵌套每个库的回执前必须取走全部临时提示。
     opened = False
     for item in results:
@@ -1086,8 +1135,38 @@ def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None
     return result
 
 
+def _scan_phase(saved, large):
+    job = json.loads(saved[0]) if saved else {}
+    return ((large or bool(saved)) and job.get("phase", "reset") in {"reset", "scan"}
+            and not (job.get("phase") == "scan" and job["position"] >= job["upper_rowid"]))
+
+
+def _prepare_derived_store(path, now, deadline, idle, *, probed=False):
+    from ..local_storage.records import _ProjectionStore, prepare_derived_index
+
+    if path.name != "local.db":
+        return None
+    try:
+        # Incomplete pins cannot create, migrate or recover a missing database.
+        # An already authorized caller can lend its scheduling hint, never a
+        # permit: prepare_derived_index still rechecks the cursor in BEGIN IMMEDIATE.
+        store = _ProjectionStore(path)
+        if not probed:
+            with store._passive_connection() as conn:
+                saved = conn.execute("SELECT value FROM metadata WHERE key='derived_scan_cursor'").fetchone()
+                if not _scan_phase(saved, saved or conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone()):
+                    return None
+        result = prepare_derived_index(store, now, deadline=deadline, idle=idle)
+        return {"executed": bool(result.get("reset_step") or result["scanned"]), **result}
+    except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
+        raise
+    except (OSError, KeyError, ValueError, TypeError, sqlite3.Error, RuntimeError, OverflowError):
+        return {"executed": False, "partial": True, "scanned": 0, "reason_code": "LOCAL_STORE_PROJECTION_UNAVAILABLE",
+                "next_action": "本库未取得稳定的投影切片，保留原件并从已提交续点重试。"}
+
+
 # 函数用途: 对一个已存在库执行带owner引用保护的派生TTL，普通故障保留可能部分写入事实。
-def _prune_derived_store(db_path: Path, *, now: datetime, protected_refs=None) -> dict[str, Any]:
+def _prune_derived_store(db_path: Path, *, now: datetime, protected_refs=None, reservation=None) -> dict[str, Any]:
     try:
 
         from ..local_storage import LocalStore
@@ -1095,12 +1174,23 @@ def _prune_derived_store(db_path: Path, *, now: datetime, protected_refs=None) -
         store = LocalStore(db_path)
         with store._connection() as conn:
             large = conn.execute("SELECT 1 FROM records LIMIT 1 OFFSET 256").fetchone() is not None
-            resumable = conn.execute("SELECT 1 FROM metadata WHERE key='derived_scan_cursor'").fetchone() is not None
+            saved = conn.execute("SELECT value FROM metadata WHERE key='derived_scan_cursor'").fetchone()
+            resumable = saved is not None
+        spent = False
+        if reservation is not None and db_path.name == "local.db" and _scan_phase(saved, large):
+            spent = True
+            result = _prepare_derived_store(db_path, now, *reservation, probed=True)
+            if (result.get("reason_code") != "LOCAL_STORE_PROJECTION_REQUIRES_PINS" or result["scanned"]
+                    or protected_refs is None or not reservation[1]() or time.monotonic() >= reservation[0]):
+                return {**result, "_index_spent": True}
+            # Only this already-authorized caller can take the original pinned
+            # bounded path for an opaque row or a nonstandard projection schema.
+            # The pending-only entry point above never falls through to deletion.
         # 小库不靠投影准入，旧 local_store.sqlite3 也不在短正文域。
         result = store.prune_derived_records(now=now, protected_refs=protected_refs,
             _watch_projection=large and db_path.name == "local.db",
             **({"max_scan": 256, "max_delete": 256} if large or resumable else {}))
-        return {"executed": True, **result}
+        return {"executed": True, **result, **({"_index_spent": True} if spent else {})}
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception as exc:
@@ -2063,6 +2153,10 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
         auxiliary['derived_records_pruned'] = _prune_local_store_derived_records(
             home.owner_home_dir, now=datetime.fromtimestamp(current, timezone.utc), cursor=derived.get('cursor'))
         projection_opened = auxiliary['derived_records_pruned'].pop("_projection_opened", False) is True
+    elif derived.get('partial') is True and pin_pending:
+        previous_policy = SimpleNamespace(scan_partial=True, applied=previous.get('apply_outcome') == 'applied',
+                                          legal_hold=own_store.legal_hold, load_errors=own_store.load_errors)
+        auxiliary['derived_records_pruned'] = _pending_derived_index(home, previous_policy, previous, current)
     continuation = continuation or any(report.get('partial') is True for report in auxiliary.values())
 
     pin_state = previous.get('retention_pin_pacing', {})
@@ -2743,7 +2837,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
 
 # LLM: 游标仅为本日来源位置，最多选择八个已有库；未完成库单列续作，不把后页漏掉当完成。
 # 函数用途: 在同一maintenance.json轮转库，避免一拍维护全部历史工作区。
-def _maintenance_store_page(paths, home, cursor):
+def _maintenance_store_page(paths, home, cursor, *, limit=8):
     position = dict(cursor or {})
     position['_resuming'] = cursor is not None
     pending = set(position.get('pending', ()))
@@ -2752,7 +2846,7 @@ def _maintenance_store_page(paths, home, cursor):
     remaining = [path for path in candidates if str(path.relative_to(home)) > after]
     if not remaining:
         remaining = candidates
-    selected = remaining[:8]
+    selected = remaining[:limit]
     position['more'] = len(remaining) > len(selected)
     position['after'] = str(selected[-1].relative_to(home)) if selected else ''
     return selected, position

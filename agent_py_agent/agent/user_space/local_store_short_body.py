@@ -7,7 +7,6 @@ import math
 import os
 import sqlite3
 from collections import Counter, OrderedDict
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,6 +27,7 @@ from ..io.sqlite_scope import sqlite_owner_lane
 from ..local_storage import records, short_body_inventory
 from ..local_storage.candidate_paths import local_store_database_candidate_exists
 from ..local_storage.events import read_events_db_identity
+from ..local_storage.records import _ordinary_store, _ProjectionStore
 from ..local_storage.schema import _read_local_state, _write_local_state
 from ..local_storage.short_body_export import (
     FTS_PENDING,
@@ -569,78 +569,6 @@ def _slice_budget(ticket):
 
 
 _PENDING = "LOCAL_STORE_PROJECTION_PENDING"
-
-
-class _ProjectionStore(records._LocalStoreRecordHelpers):
-    """仅供本次补账的现存库。不能调用 LocalStore 构造器：它可建库、补表或迁移。"""
-
-    def __init__(self, path):
-        self.db_path = path
-        self.root = path.parent
-        self.files_dir = self.root / "files"
-
-    @contextmanager
-    def _passive_connection(self):
-        from ..io.readonly_sqlite import readonly_sqlite_connection
-
-        with readonly_sqlite_connection(self.db_path, blocking=False, stable_wal_snapshot=True) as conn:
-            conn.execute("BEGIN")
-            yield conn
-
-    @contextmanager
-    def _connection(self):
-        from ..io.readonly_sqlite import _projection_directory, _verify_sidefiles
-        from ..io.sqlite_probe import require_plain_sqlite_files
-        from ..io.sqlite_scope import connect_projection_sqlite, scoped_guarded_connection
-        from ..local_storage.schema import _retire_local_connection
-        from ..runtime_db.recovery_guard import guarded_runtime_connect, suppress_close_checkpoint
-
-        # 保留原写代次门、准入和作用域；遇恢复意图或切换日志直接让位，绝不在补账时修复。
-        path = self.db_path
-        with _projection_directory(path, read_only=True) as (_, verify):
-            def connect():
-                verify()
-                require_plain_sqlite_files(path, beneath=self.root)
-                _verify_sidefiles(path)
-                if not _ordinary_store(path):
-                    raise BlockingIOError("LOCAL_STORE_WORKSPACE_CHANGED")
-                db = connect_projection_sqlite(path, read_only=False, timeout=0)
-                try:
-                    suppress_close_checkpoint(db)
-                    db.row_factory = sqlite3.Row
-                    db.execute("PRAGMA foreign_keys=ON")
-                    db.execute("PRAGMA trusted_schema=OFF")
-                except BaseException as exc:
-                    _retire_local_connection(db, exc)
-                    raise
-                return db
-
-            def guarded():
-                return guarded_runtime_connect(path, connect, admission_wait_seconds=0)
-
-            if not _ordinary_store(path):
-                raise BlockingIOError("LOCAL_STORE_WORKSPACE_CHANGED")
-            with scoped_guarded_connection(path, False, guarded, admission_wait_seconds=0) as conn:
-                verify()
-                if not _ordinary_store(path):
-                    raise BlockingIOError("LOCAL_STORE_WORKSPACE_CHANGED")
-                if not conn.execute("PRAGMA foreign_keys").fetchone()[0]:
-                    raise ValueError("LOCAL_STORE_WORKSPACE_CHANGED")
-                yield conn
-
-
-def _ordinary_store(path):
-    from ..io.readonly_sqlite import _generation_identity, _regular_file_stat
-    from ..local_storage.schema import _shadow_fences
-    from ..local_storage.shadow_rebuild import _journal
-    from ..runtime_db.recovery_guard import runtime_db_recovery_pending
-
-    info = _regular_file_stat(path, require_owner=True)
-    return (info is not None and info.st_size > 0 and not info.st_mode & 0o077
-            and _generation_identity(path.with_name(path.name + ".generation.lock")) is not None
-            and path not in _shadow_fences and not os.path.lexists(_journal(path))
-            and not os.path.lexists(path.with_name(path.name + "-journal"))
-            and not runtime_db_recovery_pending(path))
 
 
 @dataclass(frozen=True)

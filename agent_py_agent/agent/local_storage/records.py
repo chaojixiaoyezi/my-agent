@@ -64,7 +64,7 @@ from .body_chunks import (
 from .diagnostics import local_store_stage
 from .events import EVENTS_DB_IDENTITY_KEY
 from .models import PREVIEW_CHARS, LocalSearchResult
-from .schema import LOCAL_DB_EPOCH_KEY, _wait_for_local_shadow_fence
+from .schema import LOCAL_DB_EPOCH_KEY, _ordinary_store, _wait_for_local_shadow_fence
 from .search import fts_rowid_aligned
 from .short_body_ticket import CLOSED_KEY, EXPORT_KEY, SHORT_BODY_CURSOR, ForegroundReadTicket
 
@@ -902,9 +902,11 @@ class _DerivedMutationRWLock:
                     self._cond.notify_all()
 
     @contextmanager
-    def exclusive(self):
+    def exclusive(self, *, blocking=True):
         acquired = False
         with self._cond:
+            if not blocking and (self._writer_active or self._readers or self._writers_waiting):
+                raise BlockingIOError("derived mutation lane busy")
             self._writers_waiting += 1
             try:
                 while self._writer_active or self._readers > 0:
@@ -954,7 +956,7 @@ def _derived_lock_path(store):
 
 # 函数用途: 串行化同库派生记录正文写入、删除与TTL清理；upsert 走共享锁，删除与清理走排他锁。
 @contextmanager
-def _derived_mutation_lock(store):
+def _derived_mutation_lock(store, *, blocking=True):
     lock_path = _derived_lock_path(store)
     rw_lock = _weak_lock_for(_DERIVED_RW_LOCKS_GUARD, _DERIVED_RW_LOCKS, lock_path.resolve(), _DerivedMutationRWLock)
     if _derived_mutation_shared.get():
@@ -962,8 +964,8 @@ def _derived_mutation_lock(store):
             with shared_json_file_lock(lock_path):
                 yield
     else:
-        with rw_lock.exclusive():
-            with locked_json_path(lock_path):
+        with rw_lock.exclusive(blocking=blocking):
+            with (locked_json_path(lock_path) if blocking else locked_json_path(lock_path, blocking=False)):
                 yield
 
 
@@ -1437,8 +1439,8 @@ def _derived_step_root(conn, key, *, create=True, strict=False):
 
 # LLM: scan及dirty消费共用本叶；所有来源刷新路径，派生组只增合并/不安全标志，解除保护最迟等下一有限轮重建。
 # 函数用途: 用当前记录替换路径，并保守合并新增或变化的运行关联。
-def _derived_step_index_row(store, conn, row, plan, *, catchup=False, force_unsafe=False):
-    path = _body_key(store._resolve_content_path(row["content_path"]))
+def _derived_step_index_row(store, conn, row, plan, *, catchup=False, force_unsafe=False, prepared_path=None):
+    path = prepared_path if prepared_path is not None else _body_key(store._resolve_content_path(row["content_path"]))
     conn.execute("INSERT OR REPLACE INTO maintenance_derived_paths VALUES(?,?)", (row["id"], path))
     if row["source_type"] not in DERIVED_PRUNABLE_SOURCE_TYPES:
         return
@@ -1447,6 +1449,14 @@ def _derived_step_index_row(store, conn, row, plan, *, catchup=False, force_unsa
     if not keys:
         return
     root, unsafe, weight = _derived_step_root(conn, keys[0], strict=catchup)
+    # A subsequent full pin replay covers record IDs, run keys and point-lookups
+    # of canonical files paths (including their stored/absolute spellings).
+    # Opaque old path spellings cannot be proved this way: hold their whole group.
+    if prepared_path is not None:
+        first, *others = plan.body_prefixes
+        tail = path.removeprefix(first)
+        force_unsafe |= (not path.startswith(first) or row["content_path"] not in
+                         (path, *(prefix + tail for prefix in others)))
     unsafe = (unsafe or force_unsafe or not _derived_state_safe(row, metadata)
               or plan.protects_body(path) or _derived_referenced(row, metadata, plan))
     for key in keys[1:]:
@@ -1520,6 +1530,90 @@ def _derived_step_reset(conn, limit):
             break
     remaining = any(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in tables)
     return scanned, remaining
+
+
+# Fixed pair, in the same SQLite database. Swapping *empty* b-trees does not free
+# a census-sized b-tree while owning the foreground writer lock. Old readers
+# still use the original names and a real path index regardless of which slot
+# it belongs to. No canonical table, trigger, dirty row or body enters the swap.
+_DERIVED_SPARES = (("maintenance_derived_groups", "maintenance_derived_spare_groups"),
+                   ("maintenance_derived_paths", "maintenance_derived_spare_paths"))
+
+
+def _plain_derived_schema(conn, page):
+    # A cold proof is never a reason to run a custom trigger or rewrite a view.
+    # Only the ordinary product table/index declarations are eligible for our
+    # b-tree swap. Other schemas may still use the old, authorized prune path.
+    tables = {name for pair in _DERIVED_SPARES for name in pair}
+    columns = {
+        "groups": "(keytextprimarykey,parenttextnotnull,unsafeintegernotnull,weightintegernotnull)",
+        "paths": "(record_idtextprimarykey,pathtextnotnull)",
+    }
+    # Product schemas are small. A large or unfamiliar custom schema must not
+    # monopolize a foreground writer to establish eligibility for an optimization.
+    for i, (kind, name, table, sql) in enumerate(conn.execute("SELECT type,name,tbl_name,substr(sql,1,32769) FROM sqlite_schema LIMIT 257")):
+        if i >= 256 or not page.can_work() or sql is not None and len(sql) > 32768:
+            return False
+        if table in tables:
+            if kind == "table":
+                expected = columns["groups" if name.endswith("_groups") else "paths"]
+                ddl = "".join(str(sql).lower().replace('"', '').split())
+                if ddl != "createtable" + name + expected:
+                    return False
+            elif kind == "index":
+                if sql is None and name.startswith("sqlite_autoindex_"):
+                    continue
+                expected = "createindex" + name + "on" + table + "(path)"
+                if (not table.endswith("_paths")
+                        or name not in {"maintenance_derived_paths_path", "maintenance_derived_spare_path"}
+                        or "".join(str(sql).lower().replace('"', '').split()) != expected):
+                    return False
+            else:
+                return False
+        elif (kind == "trigger" and table in {"metadata", "maintenance_derived_dirty"}
+                or any(key in str(sql).lower() for key in tables)):
+            return False
+    return True
+
+
+def _has_derived_spares(conn):
+    return conn.execute("SELECT value FROM metadata WHERE key='derived_reset_spares'").fetchone()
+
+
+def _drain_derived_spares(conn, limit):
+    # At most one old generation can exist. Never touch these names without our
+    # atomically-installed marker. A rollback can ignore the spare generation.
+    if not (marker := _has_derived_spares(conn)) or marker[0] != "1":
+        return False
+    for _, table in _DERIVED_SPARES:
+        if conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+            conn.execute(f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} LIMIT ?)", (limit,))
+            return True
+    return False
+
+
+def _switch_derived_index(conn):
+    # Use ordinary explicit CREATE rather than adopting an unrecognised object
+    # on collision. SQLite rolls the entire switch and cursor back together.
+    if not any(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table, _ in _DERIVED_SPARES):
+        return True
+    marker = _has_derived_spares(conn)
+    if marker is None:
+        conn.execute("CREATE TABLE maintenance_derived_spare_groups "
+                     "(key TEXT PRIMARY KEY,parent TEXT NOT NULL,unsafe INTEGER NOT NULL,weight INTEGER NOT NULL)")
+        conn.execute("CREATE TABLE maintenance_derived_spare_paths (record_id TEXT PRIMARY KEY,path TEXT NOT NULL)")
+        conn.execute("CREATE INDEX maintenance_derived_spare_path ON maintenance_derived_spare_paths(path)")
+        conn.execute("INSERT INTO metadata(key,value) VALUES('derived_reset_spares','1')")
+    elif marker[0] != "1" or any(conn.execute(f"SELECT 1 FROM {old} LIMIT 1").fetchone()
+                                 for _, old in _DERIVED_SPARES):
+        return False
+    # RENAME preserves indexes and their contents. The three existing record
+    # triggers publish only to maintenance_derived_dirty, whose name never changes.
+    for live, spare in _DERIVED_SPARES:
+        conn.execute(f"ALTER TABLE {live} RENAME TO maintenance_derived_in_transit")
+        conn.execute(f"ALTER TABLE {spare} RENAME TO {live}")
+        conn.execute(f"ALTER TABLE maintenance_derived_in_transit RENAME TO {spare}")
+    return True
 
 
 # LLM: 原事务在每次阶段后保存边界/位置/当前代次；epoch作同拍文件准入栅栏，不让普通写入废弃有限扫描。
@@ -1655,13 +1749,13 @@ def _derived_window(store, conn, job):
 
 # LLM: 冻结上界保证有限pass；原mutation锁→短事务内先消费dirty再用余量推进，组图不完整/dirty未清不得删。
 # 函数用途: 在正常写入及重开期间有界扫描、核验删除和结算正文，不等待空闲窗口。
-def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False):
+def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False, prepare=None):
     result = {"cutoff": plan.cutoff, "dry_run": dry_run, "candidate_ids": [], "deleted_ids": [],
               "pending_files": 0, "skipped_protected_or_active": 0, "scanned": 0, "cursor": {}, "partial": True}
     if dry_run:
         result["reason_code"] = "bounded_preview_requires_complete_projection"
         return result
-    signature = _derived_plan_signature(plan)
+    signature = "" if prepare is not None else _derived_plan_signature(plan)
     files = {}
     windows = getattr(_derived_windows, "by_db", None)
     if windows is None:
@@ -1674,9 +1768,25 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False):
         nonlocal witness
         # 与正文准入共用有界三态；只看本片原事务的前后像，不把建表或首批扫描当作开门。
         before = _projection_state(conn) if watch_projection else None
-        upgraded = _derived_step_schema(conn)
         saved = conn.execute("SELECT value FROM metadata WHERE key='derived_scan_cursor'").fetchone()
         job = json.loads(saved[0]) if saved else {}
+        if prepare is not None:
+            # This call has NO authority to delete or publish. Re-read inside
+            # BEGIN IMMEDIATE: the scheduling probe can be out of date.
+            prepare.slice_end = min(prepare.deadline - 0.002, time.monotonic() + 0.008)
+            if not prepare.can_work() or job.get("phase", "reset") not in {"reset", "scan"}:
+                result.update(reason_code="LOCAL_STORE_PROJECTION_WAIT", cursor={
+                    "phase": job.get("phase", "reset"), "position": job.get("position", 0)})
+                return False
+            if job.get("phase") == "scan" and job["position"] >= job["upper_rowid"]:
+                result.update(reason_code="LOCAL_STORE_PROJECTION_WAIT", cursor={
+                    "phase": "scan", "position": job["position"]})
+                return False
+            if not _plain_derived_schema(conn, prepare):
+                result["reason_code"] = ("LOCAL_STORE_PROJECTION_REQUIRES_PINS" if prepare.can_work()
+                                         else "LOCAL_STORE_PROJECTION_WAIT")
+                return False
+        upgraded = _derived_step_schema(conn)
         previous = windows.pop(store.db_path, None)
         current = _derived_window(store, conn, job)
         if current.continues(previous, job, conn):
@@ -1695,7 +1805,15 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False):
                 job = {"revision": _DERIVED_STEP_REVISION, "signature": signature, "phase": "reset",
                     "position": 0, "upper_rowid": upper, "cutoff": plan.cutoff}
         if job["phase"] == "reset":
-            result["scanned"], remaining = _derived_step_reset(conn, limit)
+            if prepare is None:
+                result["scanned"], remaining = _derived_step_reset(conn, limit)
+            else:
+                remaining = not _switch_derived_index(conn)
+                if remaining:
+                    _drain_derived_spares(conn, prepare.fetch)
+                # Make the switch a short self-contained transaction. Published
+                # windows must observe the schema AFTER its two b-tree swaps.
+                current = _derived_window(store, conn, job)
             if not remaining:
                 # reset 可跨进程、跨多拍。空图和本轮上界须在同一个原写事务内见证。
                 upper = conn.execute("SELECT COALESCE(MAX(rowid),0) FROM records").fetchone()[0]
@@ -1703,6 +1821,11 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False):
                 if current.identity and current.published(conn):
                     witness = current
                     witness.start(job, plan.cutoff)
+            if prepare is not None:
+                job["signature"] = ""
+                _derived_step_save(conn, job, result)
+                result["reset_step"] = True
+                return False
         # The frozen scan itself consumes its dirty IDs under BEGIN IMMEDIATE.
         # A later publication behind the cursor still enters the FIFO. Do not
         # charge/index an entire old backlog twice before reaching the boundary.
@@ -1711,19 +1834,45 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False):
         remaining = limit - result["scanned"]
         dirty = conn.execute("SELECT 1 FROM maintenance_derived_dirty LIMIT 1").fetchone()
         phase = job["phase"]
-        _refresh_derived_pins(store, conn, plan, job, signature)
+        if prepare is None:
+            _refresh_derived_pins(store, conn, plan, job, signature)
+        else:
+            # Empty sentinel was already a supported in-progress value; even
+            # the previous runtime must replay ALL pins before closing this scan.
+            job["signature"] = ""
         if remaining and phase == "scan":
+            if prepare is not None and prepare.can_work():
+                _drain_derived_spares(conn, min(32, prepare.fetch))
             rows = _derived_scan_page(conn, job, remaining)
+            taken = []
             for row in rows:
-                _derived_step_index_row(store, conn, row, plan)
+                if prepare is not None:
+                    if not prepare.can_work():
+                        break
+                    # Do not resolve an arbitrary old row path to learn whether
+                    # it was eligible. The existing component-wise check only
+                    # observes this store. Stop BEFORE consuming an opaque row.
+                    stored = row["content_path"]
+                    if not _indexable_path(store, stored):
+                        result["reason_code"] = "LOCAL_STORE_PROJECTION_REQUIRES_PINS"
+                        break
+                    tail = store._resolve_content_path(stored).relative_to(store.files_dir)
+                    _derived_step_index_row(store, conn, row, plan, prepared_path=plan.body_prefixes[0] + str(tail))
+                else:
+                    _derived_step_index_row(store, conn, row, plan)
                 job["position"] = row["scan_id"]
+                taken.append(row["id"])
             if dirty:
-                conn.executemany("DELETE FROM maintenance_derived_dirty WHERE record_id=?",
-                                 ((row["id"],) for row in rows))
-            result["scanned"] += len(rows)
-            if len(rows) < remaining or job["position"] >= job["upper_rowid"]:
-                job.update(phase="delete", position=0)
-                _refresh_derived_pins(store, conn, plan, job, signature)
+                conn.executemany("DELETE FROM maintenance_derived_dirty WHERE record_id=?", ((key,) for key in taken))
+            result["scanned"] += len(taken)
+            if len(taken) == len(rows) and (len(rows) < remaining or job["position"] >= job["upper_rowid"]):
+                if prepare is None:
+                    job.update(phase="delete", position=0)
+                    _refresh_derived_pins(store, conn, plan, job, signature)
+                else:
+                    # Deleted rowid tail is covered by the frozen query too. Stay
+                    # in scan with NO signature until a genuine pin view arrives.
+                    job["position"] = job["upper_rowid"]
         elif remaining and phase == "delete" and not dirty:
             count = min(remaining, plan.limit or remaining)
             rows = _derived_scan_page(conn, job, count)
@@ -1776,11 +1925,13 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False):
                 windows.popitem(last=False)
         return result
 
-    with _derived_mutation_lock(store):
+    lock = _derived_mutation_lock(store) if prepare is None else _derived_mutation_lock(store, blocking=False)
+    with lock:
         if _derived_transaction(store, operation):
             # 提交成功才交出信号；只由日留存接收，不进游标、不执行回调。
             result["_projection_opened"] = True
-        _last_derived_plan.set((signature, plan))
+        if prepare is None:
+            _last_derived_plan.set((signature, plan))
         if not files:
             return remember_commit()
         job = files["job"]
@@ -1801,6 +1952,106 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False):
             _derived_step_save(conn, job, result)
         _derived_transaction(store, finish_files)
         return remember_commit()
+
+
+class _ProjectionStore(_LocalStoreRecordHelpers):
+    """仅供维护当前派生投影的现存库。不能调用 LocalStore 构造器：它可建库、补表或迁移。"""
+
+    def __init__(self, path):
+        self.db_path = path
+        self.root = path.parent
+        self.files_dir = self.root / "files"
+
+    @contextmanager
+    def _passive_connection(self):
+        from ..io.readonly_sqlite import readonly_sqlite_connection
+
+        with readonly_sqlite_connection(self.db_path, blocking=False, stable_wal_snapshot=True) as conn:
+            conn.execute("BEGIN")
+            yield conn
+
+    @contextmanager
+    def _connection(self):
+        from ..io.readonly_sqlite import _projection_directory, _verify_sidefiles
+        from ..io.sqlite_probe import require_plain_sqlite_files
+        from ..io.sqlite_scope import connect_projection_sqlite, scoped_guarded_connection
+        from ..runtime_db.recovery_guard import guarded_runtime_connect, suppress_close_checkpoint
+        from .schema import _retire_local_connection
+
+        # 保留原写代次门、准入和作用域；遇恢复意图或切换日志直接让位，绝不在补账时修复。
+        path = self.db_path
+        with _projection_directory(path, read_only=True) as (_, verify):
+            def connect():
+                verify()
+                require_plain_sqlite_files(path, beneath=self.root)
+                _verify_sidefiles(path)
+                if not _ordinary_store(path):
+                    raise BlockingIOError("LOCAL_STORE_WORKSPACE_CHANGED")
+                db = connect_projection_sqlite(path, read_only=False, timeout=0)
+                try:
+                    suppress_close_checkpoint(db)
+                    db.row_factory = sqlite3.Row
+                    db.execute("PRAGMA foreign_keys=ON")
+                    db.execute("PRAGMA trusted_schema=OFF")
+                except BaseException as exc:
+                    _retire_local_connection(db, exc)
+                    raise
+                return db
+
+            def guarded():
+                return guarded_runtime_connect(path, connect, admission_wait_seconds=0)
+
+            if not _ordinary_store(path):
+                raise BlockingIOError("LOCAL_STORE_WORKSPACE_CHANGED")
+            with scoped_guarded_connection(path, False, guarded, admission_wait_seconds=0) as conn:
+                verify()
+                if not _ordinary_store(path):
+                    raise BlockingIOError("LOCAL_STORE_WORKSPACE_CHANGED")
+                if not conn.execute("PRAGMA foreign_keys").fetchone()[0]:
+                    raise ValueError("LOCAL_STORE_WORKSPACE_CHANGED")
+                yield conn
+
+
+@dataclass
+class _DerivedPrepPage:
+    deadline: float
+    idle: object
+    slice_end: float = 0.0
+    fetch: int = 96
+
+    def can_work(self):
+        return time.monotonic() < min(self.deadline, self.slice_end) and self.idle()
+
+
+def prepare_derived_index(store, now, *, deadline, idle):
+    """Non-publishing owner maintenance. Each transaction yields the original mutation lock."""
+    page = _DerivedPrepPage(deadline, idle)
+    # Resolve only the managed database parent. The row walk checks files/ and
+    # each existing child without following links; its key is then plain text.
+    if store.files_dir != store.root / "files" or not store.root.is_absolute():
+        return {"scanned": 0, "deleted_ids": [], "partial": True, "reason_code": "LOCAL_STORE_PROJECTION_REQUIRES_PINS"}
+    prefixes = (str(Path(_body_key(store.root)) / "files") + os.sep,
+                str(store.files_dir) + os.sep, store._stored_path(store.files_dir) + "/")
+    plan = _DerivedPrunePlan(now.timestamp() - DERIVED_RECORD_TTL_SECONDS, DERIVED_PRUNABLE_SOURCE_TYPES,
+                             frozenset(), frozenset(), 0, prefixes)
+    total = 0
+    result = {"scanned": 0, "deleted_ids": [], "partial": True, "reason_code": "LOCAL_STORE_PROJECTION_WAIT"}
+    # Keep a reserve for commit/lock-release. Deadlines apply to the ENTIRE
+    # owner slice, not afresh per store. No budget ever authorizes one delete.
+    while time.monotonic() + 0.002 < deadline and idle():
+        try:
+            result = _prune_derived_step(store, plan, False, page.fetch, prepare=page)
+        except BlockingIOError:
+            break
+        except sqlite3.OperationalError as exc:
+            from ..runtime_db.recovery_guard import is_transient_sqlite_busy_error
+            if not is_transient_sqlite_busy_error(exc):
+                raise
+            break
+        total += result["scanned"]
+        if not result["scanned"] or result.get("reset_step") or result.get("reason_code"):
+            break
+    return {**result, "scanned": total, "partial": True}
 
 
 # 只读核对旧短正文。样本不是删除许可；旧读者打开文件时没有参与写端的互斥。
