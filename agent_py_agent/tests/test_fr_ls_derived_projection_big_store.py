@@ -121,9 +121,9 @@ def test_cold_pin_scan_advances_index_but_cannot_publish_delete_or_settle_files(
         db.commit()
     ids = _all_ids(store)
     _short_view(monkeypatch)
-    # 冷扫描每拍也只有 8 毫秒切片（records.py prepare.slice_end）；机器忙时一拍扫得少，所以拍数上限按行数给，
-    # 不按空闲机器的速度给。要证明的是：每一拍都不删、不开投影，最后扫到上界。
-    for _ in range(400):
+    # 24 拍是这个用例的前提：冷扫描要在保护视图（每拍 1 项）建完之前扫到上界。拍数放大后保护视图先建完，
+    # 发布就合法了，用例就不再证明"冷时不能发布"。机器很忙时冷扫描（8 毫秒切片）可能 24 拍扫不完，会红，属负载。
+    for _ in range(24):
         result = _pending_tick(owner)
         assert not result.get("deleted_ids") and not result.get("_projection_opened")
         job = _job(store)
