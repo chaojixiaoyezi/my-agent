@@ -316,13 +316,14 @@ def advance_page(io, root, cursor, now, *, items=_PAGE_NAME_COUNT, size=8 * 1024
             raise
         except FileNotFoundError:  # absent: the record (or the lock removed with it) left between listing and settling; nothing to settle or count
             return False
-        except (OSError, sqlite3.Error) as exc:  # keep: the record stays for the next page; busy/locked sets retry_soon, a failed read in the sent phase counts as unreadable
-            retry_soon |= (isinstance(exc, (BlockingIOError, TimeoutError)) or
-                           (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))  # absent: sqlite3 errors the module raises itself (closed connection, misuse) carry no SQLite code
-            unreadable |= phase == 'sent'
+        except (OSError, sqlite3.Error) as exc:  # keep: the record stays for the next page; busy/locked sets retry_soon, any other failure (and every failure in the sent phase) counts as unreadable, so the sweep never certifies a complete count
+            busy = (isinstance(exc, (BlockingIOError, TimeoutError)) or
+                    (getattr(exc, 'sqlite_errorcode', 0) & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED))  # absent: sqlite3 errors the module raises itself (closed connection, misuse) carry no SQLite code
+            retry_soon |= busy
+            unreadable |= phase == 'sent' or not busy
             return False
         except (ValueError, TypeError, OverflowError, RecursionError):
-            unreadable |= phase == 'sent'
+            unreadable = True
             return False
         removed += int(changed)
         return changed
@@ -334,9 +335,10 @@ def advance_page(io, root, cursor, now, *, items=_PAGE_NAME_COUNT, size=8 * 1024
         updated = {'next_audit_at': now + (_BUSY_RECHECK_SECONDS if retry_soon else _GRACE_SECONDS), 'by_reason': counts,
                    'as_of': now, 'count_complete': not unreadable}
     elif complete:
-        updated = {**census, 'phase': 'sent'}
+        # A pending record that could not be settled stays on disk; the sent phase starts already incomplete.
+        updated = {**census, 'phase': 'sent', **({'unreadable': True} if unreadable else {})}
     else:
-        updated = {**census, 'phase': phase, 'scan': position}
+        updated = {**census, 'phase': phase, 'scan': position, **({'unreadable': True} if phase == 'pending' and unreadable else {})}
         if phase == 'sent' and 'directory_identity' in position:
             # On a changed end the walker returns a fresh cursor; restart the tally as well, never double-count.
             updated.update(observed=counts, unreadable=unreadable)
