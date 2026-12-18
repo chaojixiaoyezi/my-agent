@@ -274,7 +274,8 @@ def _task_link_absent(path: Path) -> bool:
 
 
 # LLM: 任务记录 require_existing 读改写的统一入口：先放回已打包的原件；放回检查与取锁之间若被打包页删掉原件，
-#   打包件已是同一字节，再放回一次重试。放回的散件是新 mtime，宽限内不会再被打包，所以最多重试一次。
+#   本次放回或别的写口已先放回（同一字节）后再写一次，迟到的写绝不丢。放回的散件是新 mtime，宽限内不会再被打包，
+#   所以最多再写一次。更新器开始以后抛的 FileNotFoundError 是它自己缺输入，原样交还、不重放。
 # 函数用途: 对一条任务记录做原子读改写，原件已打包时照常成功，真的不存在时沿原 FileNotFoundError。
 def update_task_link_file(path: Path, updater: Callable[[dict[str, Any]], dict[str, Any]], **options) -> dict[str, Any]:
     # 非阻塞写口（blocking=False）的放回也不等锁；锁忙沿原 BlockingIOError 交还调用方。
@@ -284,10 +285,17 @@ def update_task_link_file(path: Path, updater: Callable[[dict[str, Any]], dict[s
     else:
         restore = _restore_packed_link
     restore(path)
+    started = False
+
+    def update(data: dict[str, Any]) -> dict[str, Any]:
+        nonlocal started
+        started = True
+        return updater(data)
+
     try:
-        return update_json_file_atomic(path, updater, require_existing=True, **options)
+        return update_json_file_atomic(path, update, require_existing=True, **options)
     except FileNotFoundError:
-        if not restore(path):
+        if started or not (restore(path) or os.path.lexists(path)):
             raise
     return update_json_file_atomic(path, updater, require_existing=True, **options)
 

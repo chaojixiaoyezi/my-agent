@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import json
 import os
 import sqlite3
 import time
@@ -61,16 +62,9 @@ _TASK_RECORD_PACK_PAGE_RECORDS = 16
 _TASK_RECORD_PACK_PAGE_ENTRIES = 256
 # 监控任务记录打包单页发现阶段的墙钟预算（毫秒）；用尽即不再取新候选。
 _TASK_RECORD_PACK_PAGE_MS = 40
-# 监控任务记录打包一页失败（忙、门读不了等）后，本户等多久再试同一续点（秒）。
-_TASK_RECORD_PACK_RETRY_SECONDS = 300
-# 已打包修订原字节的进程内缓存条数上限；键含修订（带摘要），内容不变，到上限整表清空，不需失效。
-_PACKED_CACHE_ENTRIES = 4096
-# 一次批量查最近修订时每条 SQL 最多带的路径数。
-_PACKED_LOOKUP_PATHS = 256
 _TASKS = ("conversations", "tasks")
 _HISTORY = ("conversations", "threads", "task_history")
 _WORKSPACE_STORES = ("workspace", "runtime", "workspaces")
-_packed_cache: dict = {}
 
 
 def _store_parts(scope: str) -> tuple[str, ...]:
@@ -135,15 +129,9 @@ def _read_packed(stream, root, items):
                     meta = parse_revision(revision) if revision is not None else None
                     if revision is None:
                         continue
-                    key = (owner.key, stream, relative, revision)
-                    payload = _packed_cache.get(key)
-                    if payload is None:
-                        payload = store.read(relative, revision).payload
-                        if meta is None or hashlib.sha256(payload).hexdigest() != meta[2]:
-                            raise SegmentError("segment_payload_mismatch: digest")
-                        if len(_packed_cache) >= _PACKED_CACHE_ENTRIES:
-                            _packed_cache.clear()
-                        _packed_cache[key] = payload
+                    payload = store.read(relative, revision).payload
+                    if meta is None or hashlib.sha256(payload).hexdigest() != meta[2]:
+                        raise SegmentError("segment_payload_mismatch: digest")
                     found[path] = TurnFile(path, payload, meta[0], meta[1], True)
     except (OSError, ValueError, KeyError, sqlite3.Error, k0.OwnerStateError, SegmentError) as exc:
         busy = getattr(exc, "code", None) == "OWNER_STATE_READ_BUSY"
@@ -154,17 +142,14 @@ def _read_packed(stream, root, items):
 
 
 def _latest_revisions(db, scope, stream, relatives):
-    """每个相对路径最近发表的修订（同 turn_file_pack._LATEST：packed_at 最大，再比修订号），按块批量查。"""
+    """每个相对路径最近发表的修订（同 turn_file_pack._LATEST：packed_at 最大，再比修订号）；路径整批作一个 JSON
+    参数，一条 SQL 查完，不分块。"""
     latest: dict[str, tuple[float, str]] = {}
-    unique = list(dict.fromkeys(relatives))
-    for start in range(0, len(unique), _PACKED_LOOKUP_PATHS):
-        chunk = unique[start:start + _PACKED_LOOKUP_PATHS]
-        marks = ",".join("?" * len(chunk))
-        for relative, revision, packed_at in db.execute(
-                f"SELECT id, revision, packed_at FROM segment_lookup WHERE scope=? AND kind=? AND id IN ({marks})",
-                (scope, stream, *chunk)):
-            if relative not in latest or (packed_at, revision) > latest[relative]:
-                latest[relative] = (packed_at, revision)
+    for relative, revision, packed_at in db.execute(
+            "SELECT id, revision, packed_at FROM segment_lookup WHERE scope=? AND kind=? "
+            "AND id IN (SELECT value FROM json_each(?))", (scope, stream, json.dumps(list(dict.fromkeys(relatives))))):
+        if relative not in latest or (packed_at, revision) > latest[relative]:
+            latest[relative] = (packed_at, revision)
     return {relative: value[1] for relative, value in latest.items()}
 
 
@@ -267,9 +252,10 @@ def _discover(root, store, after, page, held, busy):
     """一个物理续点走完本户全部会话库：先户级会话库，再 workspace/runtime/workspaces 下逐个工作区会话库；库按目录
     物理次序，库内名字也按物理次序，不全列、不排序。只取带本版归属、已关闭、静置满宽限且结算事实齐全的一对。
 
-    每次列目录（含没有 tasks/ 的工作区那一次探查）记一个目录项额度，列出的每个库名和每个名字也各记一个（看它的
-    代价随列出预付）；额度、对数、字节或时间用尽即交还，领到还没看的库名和名字随续点保存，下页先看、不再记账。
-    每页至少看一项，一开页就超时也前进。旧件
+    每次列目录（含没有 tasks/ 的工作区那一次探查）记一个目录项额度，目录流实际读过的每一项（含冷续点重放跳过的、
+    点名和锁）也各记一个，看名字的代价随读出预付；额度、对数、字节或时间用尽即交还，领到还没看的库名和名字随续点
+    保存，下页先看、不再记账。目录流一项也没读又没到底（流缓存满被推迟）就让出本页。每页至少读一项或看一个名字
+    才交还，一开页就超时也前进。旧件
     （没有本版归属）只看一眼，不打包。after 是上页续点（空即从头）；store 是户级会话库（可空，用到才开）。
     返回 (续点, 是否走完一遍)。"""
     from ..conversation.ledger_gc import THREAD_SETTLE_GRACE_SECONDS
@@ -285,12 +271,12 @@ def _discover(root, store, after, page, held, busy):
     opened = {} if store is None else {"": store}
     page.entries += 1
     cutoff = page.now - THREAD_SETTLE_GRACE_SECONDS
-    visited = 0
+    moved = 0  # 本页目录流读过的项数加看过的名字数：大于零才算前进，额度用尽才能交还
     while True:
-        if visited and page.full():
+        if moved and page.full():
             break
-        # 一次只领本页还剩的额度，列出即记账；额度已用完也领一个，保证每页前进。
-        want = max(1, _TASK_RECORD_PACK_PAGE_ENTRIES - page.entries)
+        # 一次只读本页还剩的额度，按目录流实际读过的项数记账。没前进时只记过开页和至多两次没读到项的列目录，额度一定还有。
+        want = _TASK_RECORD_PACK_PAGE_ENTRIES - page.entries
         if not queue and eof:
             # 这个库走完：换下一个工作区会话库；库名也按物理续点领取，没看的随续点保存。
             if not pending:
@@ -304,13 +290,15 @@ def _discover(root, store, after, page, held, busy):
                     # 户级会话库已走过，下遍照常。
                     page.keep(f"workspaces_unopenable:{type(exc).__name__}")
                     return {}, True
-                page.entries += 1 + len(names)
-                if not names and not scopes_eof and following == scopes:
-                    break  # 目录流暂时领不到：本页停在原续点，下页再来
+                scanned = following.get("last_scanned", 0)  # 目录不存在时没有这个键：一项也没读
+                page.entries += 1 + scanned
+                moved += scanned
+                if not scanned and not scopes_eof:
+                    break  # 目录流一项也没读（被推迟）：本页让出，下页从原续点再来
                 scopes, pending = following, list(names)
                 continue
             name = pending.pop(0)
-            visited += 1
+            moved += 1
             if not name.startswith("."):
                 scope, position, queue, eof = name, {}, [], False
             continue
@@ -322,14 +310,16 @@ def _discover(root, store, after, page, held, busy):
             except OSError as exc:
                 # 产品规则：这个会话库打不开（换成链接、无权限）就证不了可打包，库里全留着并计数，接着走下一个库。
                 page.keep(f"store_unopenable:{type(exc).__name__}")
-                names, following, eof = [], position, True
-            page.entries += 1 + len(names)
-            if not names and not eof and following == position:
-                break
+                names, following, eof = [], {}, True
+            scanned = following.get("last_scanned", 0)  # 目录不存在或打不开时没有这个键：一项也没读
+            page.entries += 1 + scanned
+            moved += scanned
+            if not scanned and not eof:
+                break  # 目录流一项也没读（被推迟）：本页让出，下页从原续点再来
             position, queue = following, list(names)
             continue
         name = queue.pop(0)
-        visited += 1
+        moved += 1
         if not name.startswith(".") and name.endswith(".json.lock"):
             if not os.path.lexists(root.joinpath(*parts, name[:-5])):
                 page.orphans.append((_store_parts(scope), name[:-5]))
@@ -356,7 +346,6 @@ def _discover(root, store, after, page, held, busy):
             from .run_workspace_locks import scheduler_busy_run_ids
 
             busy = scheduler_busy_run_ids(root)
-        page.entries += 4
         if task_id in busy:
             page.keep("scheduler_busy")
             continue
@@ -468,45 +457,42 @@ def pack_task_records_slice(home, prior: dict, *, now: float, borrow=None) -> di
     """一次 owner 维护至多一页。返回发布到 storage_maintenance.task_record_pack 的有界状态。
 
     borrow 是 owner 维护传入的借原锁口（gateway_parts.io.try_existing_file_transition_at）。"""
-    prior = prior if isinstance(prior, dict) else {}
-    cursor = {"cursor": prior["cursor"]} if isinstance(prior.get("cursor"), dict) else {}
-    activated = prior.get("activated_ns")
-    if type(activated) is int and activated > 0:
-        cursor["activated_ns"] = activated
+    cursor = {key: prior[key] for key in ("cursor", "activated_ns") if key in prior}
     rest = prior.get("resume_at")
-    if type(rest) in (int, float) and rest > now:
+    if rest is not None and rest > now:
         return {**cursor, "resume_at": rest, "pending": False}
     root = Path(home.owner_home_dir).absolute()
 
     def rest_for(seconds, reason):
         return {**cursor, "resume_at": now + seconds, "pending": False, "reason": reason}
 
+    def failed(exc):
+        # 这一页失败（忙、门读不了、坏账等）：类型化原因交还，续点不动，下一拍原样再试，不另设休息。
+        return {**cursor, "pending": False, "reason": getattr(exc, "code", None) or type(exc).__name__}
+
     held = _held_task_ids(home)
     if held is None:
         return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "legal_hold_or_policy")
     if "activated_ns" not in cursor:
         # 启用时刻只取一次并随续点保存；还没启用的户一小时后再看，不列目录。
-        try:
-            activated = _activated_ns(root)
-        except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError):
-            activated = None
+        activated = _activated_ns(root)
         if activated is None:
             return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "not_activated")
         cursor["activated_ns"] = activated
     # 先只读发现（会话库用到才开）；有可打包的一对才在写页里核门，无件的整轮不碰运行库。
     page = _Page(now, time.monotonic() + _TASK_RECORD_PACK_PAGE_MS / 1000, cursor["activated_ns"])
     try:
-        position, done = _discover(root, None, cursor.get("cursor") or {}, page, held, None)
+        position, done = _discover(root, None, cursor.get("cursor", {}), page, held, None)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
-        return rest_for(_TASK_RECORD_PACK_RETRY_SECONDS, getattr(exc, "code", None) or type(exc).__name__)
+        return failed(exc)
     counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0}
     unproven = {"unproven": page.unproven} if page.unproven else {}
     if page.pairs or page.orphans:
         try:
             counts = _write_page(root, page, borrow)
         except (OSError, ValueError, sqlite3.Error, SegmentError, k0.OwnerStateError) as exc:
-            # 未核件一个都没删；短暂休息后从同一续点重来。
-            return rest_for(_TASK_RECORD_PACK_RETRY_SECONDS, getattr(exc, "code", None) or type(exc).__name__)
+            # 未核件一个都没删；下一拍从同一续点重来。
+            return failed(exc)
         reason = counts.pop("reason", None)
         if reason:
             return rest_for(TURN_FILE_PACK_GRACE_SECONDS, reason)

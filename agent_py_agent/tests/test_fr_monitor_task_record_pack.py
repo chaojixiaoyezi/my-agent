@@ -682,6 +682,82 @@ def test_ten_thousand_old_task_files_page_in_bounded_steps_and_a_new_run_still_p
     assert listed[-3] >= 1 and len(seen[-1]["queue"]) < len(seen[0]["queue"])
 
 
+
+def test_a_cold_resume_charges_replayed_directory_entries_to_the_page_budget(tmp_path, monkeypatch):
+    """Dot 555 P1-3：可移植目录流冷续点（别的进程留下、本进程没有流缓存）要先重放已读过的项；重放读过的项也记进本页
+    额度，一页实际读的目录项不超过一页额度。续点里 last_scanned 与 visited 不同（上次领取不是整段），不能靠续点相等
+    提前收手。"""
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.user_space import directory_paging
+
+    pack = importlib.import_module(PACK)
+    root = tmp_path / "home"
+    tasks = root / "conversations" / "tasks"
+    tasks.mkdir(parents=True)
+    cap = pack._TASK_RECORD_PACK_PAGE_ENTRIES
+    for i in range(2 * cap):
+        (tasks / f"tile-{i:05}.txt").touch()
+    script = """
+import json, sys
+from pathlib import Path
+from agent_py_agent.agent.common.bounded_walk import directory_page
+root, parts, limit = json.load(sys.stdin)
+cursor = {}
+for _ in range(2):
+    names, cursor, done = directory_page(Path(root), tuple(parts), cursor, limit, require_dir_fd=False,
+                                         native_directory_supported=lambda: False)
+print(json.dumps(cursor))
+"""
+    repo = Path(__file__).resolve().parents[2]
+    child = subprocess.run([sys.executable, "-B", "-X", "gil=0", "-c", script], cwd=repo,
+                           env={**{k: os.environ[k] for k in ("HOME", "MY_AGENT_HOME", "TMPDIR")},
+                                "PYTHONPATH": str(repo), "PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1"},
+                           input=json.dumps([str(root), ["conversations", "tasks"], cap // 2]),
+                           capture_output=True, text=True, timeout=60, check=True)
+    cursor = json.loads(child.stdout)
+    assert cursor["visited"] == cap and cursor["last_scanned"] == cap // 2
+    monkeypatch.setattr(directory_paging, "_native_directory_supported", lambda: False)
+    scanned, real_page = [0], pack.directory_page
+
+    def watch(*args, **kwargs):
+        names, state, eof = real_page(*args, **kwargs)
+        scanned[-1] += state.get("last_scanned", 0)
+        return names, state, eof
+
+    monkeypatch.setattr(pack, "directory_page", watch)
+    position, done = {"dir": cursor, "queue": [], "eof": False}, False
+    for _ in range(8):
+        page = pack._Page(time.time(), time.monotonic() + 30, time.time_ns())
+        position, done = pack._discover(root, None, position, page, frozenset(), frozenset())
+        assert scanned[-1] <= cap, f"one page read {scanned[-1]} directory entries; budget {cap}"
+        assert not page.pairs
+        if done:
+            break
+        scanned.append(0)
+    assert done
+
+
+def test_a_deferred_directory_read_yields_the_page_without_polling_again(tmp_path, monkeypatch):
+    """目录流一项也没读又没到底（流缓存满被推迟）不是走完：本页让出，同一页不再去读，续点原样留到下页。"""
+    pack = importlib.import_module(PACK)
+    root = tmp_path / "home"
+    (root / "conversations" / "tasks").mkdir(parents=True)
+    calls = []
+
+    def deferred(*args, **kwargs):
+        calls.append(1)
+        assert len(calls) == 1, "the same deferred directory page was read again inside one page"
+        return [], {"last_scanned": 0}, False
+
+    monkeypatch.setattr(pack, "directory_page", deferred)
+    before = {"dir": {"offset": 0, "visited": 7}, "queue": [], "eof": False}
+    page = pack._Page(time.time(), time.monotonic() + 30, time.time_ns())
+    position, done = pack._discover(root, None, dict(before), page, frozenset(), frozenset())
+    assert not done and position["dir"] == before["dir"] and not page.pairs and not page.orphans
+
+
 # ---- 真实路径：任务链接在工作区会话库 ----
 
 def _real_runs(env, base, count):
@@ -849,7 +925,8 @@ def test_an_unopenable_workspace_store_is_kept_counted_and_the_pass_still_ends(t
     else:
         workspaces.parent.mkdir(parents=True, exist_ok=True)
         workspaces.symlink_to(outside, target_is_directory=True)
-    step = _maintain(env, time.time() + GRACE + 60)
+    # 只走本模块：整户维护里别的打包步各有自己对链接的处理。
+    step = importlib.import_module(PACK).pack_task_records_slice(env.home, {}, now=time.time() + GRACE + 60)
     assert step.get("pending") is False and "reason" not in step and step.get("packed") == 2, step
     reason = "store_unopenable" if linked == "scope" else "workspaces_unopenable"
     assert step.get("unproven") == {f"{reason}:NoFollowPathError": 1}, step
