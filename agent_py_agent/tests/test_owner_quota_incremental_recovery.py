@@ -414,6 +414,39 @@ def test_drift_subtree_with_unlistable_host_dir_is_not_complete(tmp_path, monkey
     assert (used, inodes) == (10, 2)
 
 
+# LLM: 冷续扫从持久续点逐层下钻；续点所在的子目录在两片之间变得打不开时，同样按 quota_unlistable 跳过整棵，
+#   不能因续扫的逐层定位而让这一户每片都抛错直到游标过期。
+# 函数用途: 验证冷续扫进入已不可列的子目录时本片照常完成、记原因并置脏，故障消失后量到真实大小。
+def test_cold_resume_into_directory_that_became_unlistable(tmp_path, monkeypatch):
+    for idx in range(6):
+        sub = tmp_path / 'a' / f'b{idx}'
+        sub.mkdir(parents=True)
+        (sub / 'f.bin').write_bytes(b'x' * 3)
+    (tmp_path / 'z.bin').write_bytes(b'zz')
+    first = _reconcile(tmp_path, max_entries=4, max_ms=1000)
+    assert not first['complete'] and first['cursor']['last_relpath'].startswith('a/b')
+    _r7_clear_scans()
+    original = quota.open_directory_beneath
+
+    # 函数用途: 只对续点所在的子目录 a 注入EACCES。
+    def denied(root, parts, **kwargs):
+        if parts == ('a',):
+            raise PermissionError(errno.EACCES, 'directory denied')
+        return original(root, parts, **kwargs)
+
+    monkeypatch.setattr(quota, 'open_directory_beneath', denied)
+    result = _reconcile(tmp_path, max_entries=1000, max_ms=1000)
+    ledger = _r7_ledger(tmp_path)
+    assert result['complete'] is True
+    assert result['cursor']['unlistable'] == [{'path': 'a', 'reason': 'quota_unlistable:EACCES'}]
+    assert ledger['dirty_since'] is not None and ledger['usage_authoritative'] is False
+    assert (os.getpid(), str(tmp_path.resolve())) not in quota._QUOTA_SCANS
+    monkeypatch.undo()
+    healed = _reconcile(tmp_path, max_entries=1000, max_ms=1000)
+    assert healed['complete'] is True and 'unlistable' not in healed['cursor']
+    assert healed['used_bytes'] == 20 and _r7_ledger(tmp_path)['dirty_since'] is None
+
+
 # LLM: 两个真实owner交替不能重置epoch；清空缓存模拟新进程仍须恢复原持久路径与部分合计。
 # 函数用途: 固定复现A/B各300字节在第二轮完成的收敛合同。
 @pytest.mark.parametrize('clear_cache', [False, True])
