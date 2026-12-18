@@ -925,11 +925,19 @@ def test_an_unopenable_workspace_store_is_kept_counted_and_the_pass_still_ends(t
     else:
         workspaces.parent.mkdir(parents=True, exist_ok=True)
         workspaces.symlink_to(outside, target_is_directory=True)
-    # 只走本模块：整户维护里别的打包步各有自己对链接的处理。
-    step = importlib.import_module(PACK).pack_task_records_slice(env.home, {}, now=time.time() + GRACE + 60)
-    assert step.get("pending") is False and "reason" not in step and step.get("packed") == 2, step
+    # 只走本模块：整户维护里别的打包步各有自己对链接的处理。每页各报本页的数，忙机上一页会在墙钟处收手，按整遍累计。
+    pack, now = importlib.import_module(PACK), time.time() + GRACE + 60
+    step, packed, unproven = {}, 0, {}
+    for _ in range(8):
+        step = pack.pack_task_records_slice(env.home, step, now=now)
+        packed += step.get("packed", 0)
+        for key, count in step.get("unproven", {}).items():
+            unproven[key] = unproven.get(key, 0) + count
+        if not step.get("pending"):
+            break
+    assert step.get("pending") is False and "reason" not in step and packed == 2, step
     reason = "store_unopenable" if linked == "scope" else "workspaces_unopenable"
-    assert step.get("unproven") == {f"{reason}:NoFollowPathError": 1}, step
+    assert unproven == {f"{reason}:NoFollowPathError": 1}, step
     assert [p for p in _files(env, ids) if p.exists()] == []
     assert (outside / "conversations" / "tasks" / "x.json").read_text() == "{}"
 
