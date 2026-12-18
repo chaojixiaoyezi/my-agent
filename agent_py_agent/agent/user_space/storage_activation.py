@@ -8,7 +8,8 @@ import os
 import sqlite3
 import sys
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from itertools import islice
 from pathlib import Path
 
 from ..common import runtime_process_discovery as fence
@@ -36,6 +37,10 @@ _PROGRESS = frozenset({"more", "yielded", "RETIRE_BUDGET_EXHAUSTED"})
 _IMMEDIATE_RETRY_COUNT = 3
 # 用尽立即重试后首次等待的秒数；此后翻倍，以上述失败用户的首次等待时间封顶。
 _FIRST_RETRY_SECONDS = 60
+# 确认有短正文余量的同户续片最短间隔（秒）。
+_K2A_CATCHUP_SECONDS = 10
+# 单网关每个续片间隔最多服务的户数，正常分钟拍不占快片名额。
+_K2A_CATCHUP_OWNERS_COUNT = 2
 # 业务行前进不改变旧件身份：续办时仍要逐字核对原绑定，只重新取得本次修订。
 _OLD_PROOF = frozenset({
     "RETIRE_PROOF_CHANGED", "RETIRE_LOCK_BUSY", "RETIRE_BUDGET_EXHAUSTED",
@@ -160,11 +165,20 @@ def _entry(root, entry, stored, deadline, options):
     return codes
 
 
-def _activate(root, proofs, deadline, layout, details, plans, main_raised=True, cycle_generation=0):
+def _activate(root, proofs, deadline, layout, details, plans, main_raised=True, cycle_generation=0, *, k2a_idle=None):
     try:
         checked = []
         for entry in control.ENABLED:
+            if k2a_idle is not None:
+                if entry.domains != (state.LOCAL_STORE_SHORT_BODY,):
+                    continue
+                if not k2a_idle():
+                    return "foreground"
             work = entry.prepare(layout) if entry.prepare else None
+            if k2a_idle is not None:
+                if work is None:
+                    return "activation_unverified"
+                work.catchup_idle = k2a_idle
             if work:
                 work.cycle_generation = cycle_generation
                 # 续点只记负面调度提示，不缓存引用、资格、证明或写句柄。
@@ -175,6 +189,9 @@ def _activate(root, proofs, deadline, layout, details, plans, main_raised=True, 
             options = {"work": work} if work else {}
             eligible = entry.eligible(root, **options)
             if eligible is True:
+                if k2a_idle is not None and work.catchup is not None:
+                    # 投影补账没有短正文页回执；沿普通拍调度，不借前一页的正向提示。
+                    return "LOCAL_STORE_PROJECTION_PENDING"
                 checked.append((entry, options))
             elif eligible is False:
                 reason = work.reason if work else "idle"
@@ -190,6 +207,8 @@ def _activate(root, proofs, deadline, layout, details, plans, main_raised=True, 
                 if all(entry.prepare for entry, _ in checked) and not owner.state_file():
                     return "LOCAL_STORE_OWNER_WITNESS_REQUIRED"
                 if not _raised(root):
+                    if k2a_idle is not None:
+                        return "LOCAL_STORE_OWNER_GENERATION_REQUIRED"
                     # 补账只用原来已切换的户。即使本拍另一个域可升代，也须等下次从头复核。
                     ordinary = []
                     for entry, options in checked:
@@ -206,6 +225,8 @@ def _activate(root, proofs, deadline, layout, details, plans, main_raised=True, 
                     return "generation_pending"
                 confirmed = {}
                 for entry, options in checked:
+                    if k2a_idle is not None and not k2a_idle():
+                        return "foreground"
                     # 先核本户。页首的主户代标只能提前延期，不能替代绑定与退源时的实时核验。
                     if not main_raised and entry.domains == (state.LOCAL_STORE_SHORT_BODY,):
                         confirmed[state.LOCAL_STORE_SHORT_BODY.name] = "LOCAL_STORE_MAIN_GENERATION_REQUIRED"
@@ -295,12 +316,107 @@ class Activation:
         self._not_before = 0.0
         self._main_header_delay = 0
         self._plans = OrderedDict()
+        # 进程内排期不是退源权限。正常队列与发现游标不因快片被消费或重排。
+        self._k2a_due = OrderedDict()
+        self._k2a_slots = deque(maxlen=_K2A_CATCHUP_OWNERS_COUNT)
+        self._k2a_paused_until = 0.0
         self._old_after = 0
         self._old_end = None
 
     @property
     def idle(self):
         return self._settled is self._wake and self._settled_at <= time.time() < self._wake_at
+
+    def _note_k2a(self, owner, code, short, plan):
+        if code == short == "more" and getattr(plan, "retirement_stock", False):
+            if owner in self._k2a_due or len(self._k2a_due) < state._OWNER_STATE_MAX_ENTRIES:
+                self._k2a_due[owner] = time.monotonic() + _K2A_CATCHUP_SECONDS
+                self._k2a_due.move_to_end(owner)
+        elif code != "foreground" or short not in (None, "foreground"):
+            self._k2a_due.pop(owner, None)
+
+    @property
+    def catchup_at(self):
+        if not self._k2a_due:
+            return None
+        slot = self._k2a_slots[0] if len(self._k2a_slots) == _K2A_CATCHUP_OWNERS_COUNT else 0.0
+        return max(next(iter(self._k2a_due.values())), slot, self._k2a_paused_until, self._not_before)
+
+    def catchup_tick(self, keep_waiting):
+        from .storage_migration import idle_foreground_window
+
+        due = self.catchup_at
+        now = time.monotonic()
+        if due is None or now < due or not keep_waiting():
+            return
+        idle = idle_foreground_window()
+        if idle is None:
+            self._k2a_paused_until = now + _K2A_CATCHUP_SECONDS
+            return
+        # 同一滚动窗口最多两户；按正向回执到期顺序，续作移至尾部。
+        while self._k2a_slots and self._k2a_slots[0] <= now:
+            self._k2a_slots.popleft()
+        capacity = _K2A_CATCHUP_OWNERS_COUNT - len(self._k2a_slots)
+        owners = [key for key, at in islice(self._k2a_due.items(), capacity) if at <= now]
+        for key in owners:
+            # 服务中若有一次极短的前台活动，未访户也要等下一片，不能在同一窗原地重放。
+            self._k2a_due[key] = now + _K2A_CATCHUP_SECONDS
+            self._k2a_due.move_to_end(key)
+            self._k2a_slots.append(now + _K2A_CATCHUP_SECONDS)
+        try:
+            self._catchup_pages(owners, lambda: idle() and keep_waiting())
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            # 不据未知状态快重试。未消费的一分钟队列仍会从持久证据自愈。
+            for key in owners:
+                self._k2a_due.pop(key, None)
+
+    def _queued_k2a(self, owners):
+        short = state.LOCAL_STORE_SHORT_BODY.name
+        if state.LOCAL_STORE_SHORT_BODY not in control.domains():
+            self._k2a_due.clear()
+            return (), 0
+        with control.snapshot(self.home, readonly_shm=True) as db:
+            progress = control.read(db, "progress", {}) if db is not None and not control.has_pending(db) else {}
+            if (not progress.get("main_checked") or progress.get("domains") != [
+                    [d.name, d.layout_version] for d in control.domains()] or self.idle):
+                self._k2a_due.clear()
+                return (), 0
+            queued = []
+            for owner in owners:
+                if (db.execute("""SELECT 1 FROM queue q JOIN results r ON r.owner=q.owner
+                                  WHERE q.owner=? AND r.reason='more'""", (owner,)).fetchone()
+                        and control.read(db, "domains:" + owner, {}).get(short) == "more"):
+                    queued.append(owner)
+                else:
+                    self._k2a_due.pop(owner, None)
+        return queued, lane_cycle_generation(progress)
+
+    def _catchup_pages(self, owners, still_idle):
+        from ..io.sqlite_scope import sqlite_owner_lane
+
+        queued, generation = self._queued_k2a(owners)
+        if not queued or not still_idle():
+            return
+        # 只借分钟拍已排队的顺序，不借其发行栅栏、主户升代、pin 或工作区凭据。
+        layout = current_layout()
+        main = self.home / "owners" / _MAIN
+        if not still_idle():
+            return
+        main_raised = discover(layout).status == "ready" and _raised(main)
+        if not main_raised:
+            self._k2a_due.clear()
+            return
+        for owner in queued:
+            if not still_idle():
+                return
+            root = self.home / "owners" / _canonical(owner)
+            details = {}
+            with sqlite_owner_lane(root):
+                code = _activate(root, {}, None, layout, details, self._plans,
+                                 main_raised, generation, k2a_idle=still_idle)
+            if still_idle():
+                self._note_k2a(owner, code, details.get(state.LOCAL_STORE_SHORT_BODY.name), self._plans.get(root))
+            # 正常队列、核心域凭据及发现结果均留给正常拍；快片只推进原域的原有断点。
 
     def _settle(self, db, progress, token):
         now = time.time()
@@ -534,6 +650,7 @@ class Activation:
             code = _activate(root, proofs, None, layout, details, self._plans,
                              root == main or main_raised, cycle_generation)
             short = details.get(state.LOCAL_STORE_SHORT_BODY.name)
+            self._note_k2a(owner, code, short, self._plans.get(root))
             if short not in control.RETRY and short not in control.RECHECK:
                 self._plans.pop(root, None)
             for domain in control.domains():

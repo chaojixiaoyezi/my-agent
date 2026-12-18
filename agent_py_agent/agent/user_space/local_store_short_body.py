@@ -7,6 +7,7 @@ import math
 import os
 import sqlite3
 from collections import Counter, OrderedDict
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -108,6 +109,7 @@ class _Ticket:
     pin_batch: object | None = field(default_factory=object, repr=False, compare=False)
     deadline_s: float = field(default=float("inf"), repr=False, compare=False)
     due_pages: bool = field(default=False, repr=False, compare=False)
+    catchup_idle: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
 
     # 原位域主动接入写票，通用 records 不回引维护、回导模块。
     track_write = staticmethod(short_body_inventory.track_write)
@@ -836,11 +838,13 @@ def retire_owner_short_bodies(root: Path, store, *, now: datetime):
 
 def _visit(root, store, ticket, now, *, catchup=None):
     idle = idle_foreground_window()
-    if idle is None:
+    extra = ticket.catchup_idle
+    if idle is None or (extra is not None and not extra()):
         return {"state": "foreground"}
     try:
         with sqlite_owner_lane(root):
-            return _advance(store, ticket, now, lambda: monotonic() < ticket.deadline_s and idle(),
+            return _advance(store, ticket, now,
+                            lambda: monotonic() < ticket.deadline_s and idle() and (extra is None or extra()),
                             catchup=catchup)
     except (BlockingIOError, TimeoutError):
         return {"state": "yielded"}
@@ -986,7 +990,7 @@ def _cache_pin_batch(root, generation, revision):
 
 @dataclass
 class _WorkspacePlan:
-    """只记本户负面提示。丢弃或重启只会提早复查，绝不跳过新一轮的核验。"""
+    """本户调度提示，不记授权；重启或续办均重走本轮核验。"""
     visit: int = 0
     held: dict[Path, tuple[int, int, bool]] = field(default_factory=dict)
     after: Path | None = None
@@ -995,6 +999,14 @@ class _WorkspacePlan:
     fresh_pins: bool = False
     # 仅负面提示：(原定复查访次, 本次最早的库)。路径为空只表示盘点失败；无提示不作推断。
     timed_recheck: tuple[int, Path | None] | None = None
+
+    retirement_stock: bool = False
+
+    def note_retirement_page(self, outcome, siblings):
+        # 只从真实正文页的正进展领快片。扫描了行、等 pin、前台让位或投影的 more 都不是退源证据。
+        status = outcome["state"]
+        self.retirement_stock = ((status == "more" or status == "complete" and siblings)
+                                 and outcome.get("counts", {}).get("retired", 0) > 0)
 
     def resume_timed_recheck(self):
         # 整户已经实等到期，仍由 check 再核。只消去同一库的叠加等待，不快进访次。
@@ -1041,6 +1053,7 @@ class WorkspacePass:
     cycle_generation: int = 0
     multi_store: bool = False
     due_work: bool = False
+    catchup_idle: Callable[[], bool] | None = None
 
     def _reject(self, path, reason, *, readable=True):
         if reason == _RETRY:
@@ -1073,9 +1086,12 @@ class WorkspacePass:
         from ..local_storage.body_chunks import body_folder_private
         from ..observability import health_metrics
 
+        self.plan.retirement_stock = False
         self.projection_waits.clear()
         self.selected = self.catchup = None
-        self.plan.visit += 1
+        # 快片不兑现兄弟库已预约的分钟访次；原暂缓日程只随普通维护前进。
+        if self.catchup_idle is None:
+            self.plan.visit += 1
         if self.plan.visit < self.plan.recheck_at:
             return _HELD
         self.plan.timed_recheck = None
@@ -1091,6 +1107,8 @@ class WorkspacePass:
         candidates = []
         due_paths = set()
         for path in self.plan.order(paths):
+            if self.catchup_idle is not None and not self.catchup_idle():
+                return "foreground"
             _, due, had_metadata = self.plan.held.get(path, (0, 0, False))
             if due > self.plan.visit and not had_metadata:
                 continue
@@ -1148,6 +1166,8 @@ class WorkspacePass:
         if not candidates or (self.projection_waits and all(
                 done and path not in self.plan.held for path, _, done, _ in candidates)):
             return self._remaining()
+        if self.catchup_idle is not None and not self.catchup_idle():
+            return "foreground"
         self.batch = _pin_batch(root)
         view, errors = owner_retention_view(root), []
         # 退避到期时只在该拍独立复核一次，避免热批快扫反复推迟绑定；未完下拍共享续验。
@@ -1162,6 +1182,8 @@ class WorkspacePass:
         plan = None
         rotate = False
         for path, large, done, stamp in candidates:
+            if self.catchup_idle is not None and not self.catchup_idle():
+                return "foreground"
             if large:
                 if plan is None:
                     protected = frozenset(_derived_owner_pin_ids(view, pins))
@@ -1241,6 +1263,8 @@ def activate_stores(root, *, ready, proof_for, deadline_s, work):
         return result("LOCAL_STORE_FENCE_NOT_READY")
     if monotonic() >= deadline_s:
         return result("RETIRE_BUDGET_EXHAUSTED")
+    if work.catchup_idle is not None and not work.catchup_idle():
+        return result("foreground")
     if not local_store_database_candidate_exists(root, work.selected):
         return result("LOCAL_STORE_WORKSPACE_CHANGED")
     if work.catchup is not None:
@@ -1271,18 +1295,22 @@ def activate_stores(root, *, ready, proof_for, deadline_s, work):
             return result(exc.code)
         except _STORE_ERRORS as exc:
             return deferred(_activation_error(exc, "open"))
+        if work.catchup_idle is not None and not work.catchup_idle():
+            return result("foreground")
         bound = activate_workspace(root, store, layout=work.layout, cycle_generation=work.cycle_generation)
         if bound["state"] != "active":
             return deferred(bound["reason"])
         # 热来源要求重核时，None 表示本片进通道后领独立新令牌；跨片仍交还共享批续进。
         store._short_body_write_ticket.pin_batch = None if work.plan.fresh_pins else work.batch
         store._short_body_write_ticket.deadline_s = deadline_s
+        store._short_body_write_ticket.catchup_idle = work.catchup_idle
         store._short_body_write_ticket.due_pages = work.multi_store
         if work.due_work:
             # Only re-enter after this visit's normal release, generation and workspace bind.
             # _scan re-reads the clock, cursor and due index in the mutation transaction.
             store._short_body_write_ticket.done = False
         outcome = retire_owner_short_bodies(root, store, now=datetime.now(timezone.utc))
+        work.plan.note_retirement_page(outcome, work.more)
         work.plan.fresh_pins = outcome["state"] == "references_pending" and not work.plan.fresh_pins
         if outcome["state"] == "complete":
             work.plan.held.pop(work.selected, None)
