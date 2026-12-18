@@ -98,10 +98,13 @@ def _manifest_row(row, seen, run, root, owner_id):
     arc.require(stat.S_ISREG(arc.leaf(root, (*arc.ROOT, run, *rel)).st_mode))
 
 
-# At most one incomplete *JSON token* per active gateway thread; the source remains
-# authoritative. The durable offset always points to a complete token boundary.
-# A restart may reread that one token, never the 15k-row manifest prefix.
-_manifest_local = threading.local()
+class _ManifestLocal(threading.local):
+    """One incomplete JSON token per thread; the durable offset stays at a complete token."""
+    tail: tuple[tuple, bytes] | None = None
+
+
+# Restart may reread that one token, never the completed prefix of the manifest.
+_manifest_local = _ManifestLocal()
 
 
 def _manifest_page(root, active, budget, owner_id):
@@ -111,7 +114,7 @@ def _manifest_page(root, active, budget, owner_id):
     s = active.setdefault("reader", {"token": "open", "offset": 0, "keys": []})
     offset = s["offset"]
     key = str(root), run, tuple(sig), offset
-    carry = getattr(_manifest_local, "tail", None)
+    carry = _manifest_local.tail
     prefix = carry[1] if carry and carry[0] == key else b""
     room = budget.max_bytes-budget.size
     if room <= 0:
@@ -558,7 +561,7 @@ def restore_pending_pack(root, owner, journal, *, before_publish=lambda: None):
         return False
     arc.require(journal.get("owner_home") == str(owner)
                 and journal.get("backup_dir") == str(root.joinpath(*arc.ROOT, run)))
-    arc.require(hasattr(os, "geteuid") and hasattr(os, "O_NOFOLLOW"))
+    arc.require(hasattr(os, "geteuid") and hasattr(os, "O_NOFOLLOW"))  # absent: not all hosts have POSIX IDs and no-follow opens.
     owner_name = owner.relative_to(root).as_posix()
     arc.require(arc.parts(owner_name)[:1] == ("owners",))
     arc.require(journal.get("status") == "prepared" and
@@ -612,7 +615,7 @@ def restore_handoff_packs(roots, check, owners_for_root):
             # support. In particular its legacy rollback remains unchanged on Windows.
             stock = root.joinpath(*arc.ROOT)
             arc.require(stat.S_ISDIR(os.lstat(stock).st_mode))
-            if not hasattr(os, "geteuid"):
+            if not hasattr(os, "geteuid"):  # absent: a host without POSIX IDs can roll back only if no pack exists.
                 with os.scandir(stock) as entries:
                     arc.require(not any(e.name.endswith(".mbak") and _run(e.name[:-5]) for e in entries))
                 continue
