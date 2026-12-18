@@ -823,3 +823,27 @@ def test_ten_thousand_old_task_files_across_workspace_stores_page_in_bounded_ste
     assert {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in old} == before
     assert not [row for row in _rows(env) if "/old-" in row[1]] and len(_rows(env)) == 4
     assert len({cursor.get("scope") for cursor in seen}) > 40  # 走过各个工作区会话库，不是一拍一库
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+@pytest.mark.parametrize("linked", ["scope", "workspaces"])
+def test_an_unopenable_workspace_store_is_skipped_and_the_pass_still_ends(tmp_path, channel, linked):
+    """换成符号链接的工作区会话库（或整个 workspaces 目录）打不开：本遍跳过，一遍照常走完、不报错休息、不卡全户；
+    能打开的库照常打包；链接目标一个不动。"""
+    env = _home(tmp_path, channel, "workspace" if linked == "scope" else "owner")
+    _activate(env)
+    time.sleep(0.01)
+    ids = [_run(env, n) for n in range(2)]
+    outside = tmp_path / "outside"
+    (outside / "conversations" / "tasks").mkdir(parents=True)
+    (outside / "conversations" / "tasks" / "x.json").write_text("{}")
+    workspaces = env.root / "workspace" / "runtime" / "workspaces"
+    if linked == "scope":
+        (workspaces / "linked").symlink_to(outside, target_is_directory=True)
+    else:
+        workspaces.parent.mkdir(parents=True, exist_ok=True)
+        workspaces.symlink_to(outside, target_is_directory=True)
+    step = _maintain(env, time.time() + GRACE + 60)
+    assert step.get("pending") is False and "reason" not in step and step.get("packed") == 2, step
+    assert [p for p in _files(env, ids) if p.exists()] == []
+    assert (outside / "conversations" / "tasks" / "x.json").read_text() == "{}"

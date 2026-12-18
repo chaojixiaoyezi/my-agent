@@ -316,8 +316,11 @@ def _discover(root, store, after, page, held, busy):
             if not pending:
                 if scopes_eof:
                     return {}, True
-                names, following, scopes_eof = directory_page(root, _WORKSPACE_STORES, scopes, want,
-                                                              require_dir_fd=False)
+                try:
+                    names, following, scopes_eof = directory_page(root, _WORKSPACE_STORES, scopes, want,
+                                                                  require_dir_fd=False)
+                except OSError:
+                    names, following, scopes_eof = [], {}, True  # 工作区目录打不开（换成链接等）：本遍到此为止，不卡全户
                 page.entries += 1
                 if not names and not scopes_eof and following == scopes:
                     break  # 目录流暂时领不到：本页停在原续点，下页再来
