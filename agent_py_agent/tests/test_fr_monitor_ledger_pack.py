@@ -518,6 +518,40 @@ def test_an_interrupted_unindex_is_finished_before_either_rule_deletes(tmp_path,
     assert _lookup_rows(env) == [] and root_wake_pending(storage, runs, "", 64) is False
 
 
+
+def test_discovery_pages_are_bounded_and_every_page_moves_on(tmp_path, monkeypatch):
+    """549：大目录时，一页只按目录物理续点一批批读，逐个查看的名字不超过本页额度；即使一开页就过了时限，
+    每页也至少看完一批、续点往前走，一轮在有限页内走完，每个名字恰好看一次（不排序、不先列全目录）。"""
+    from agent_py_agent.agent.user_space import wake_ledger_pack as pack
+
+    directory = tmp_path / "conversations/wake_queue/handled"
+    directory.mkdir(parents=True)
+    total = 2 * pack._WAKE_LEDGER_PAGE_ENTRIES + 5
+    for n in range(total):
+        (directory / f"old-{n:05}.json").write_bytes(b"{}")
+    activated = time.time_ns() + 10**12  # 全是启用前的旧存量：只 stat，不读
+    seen, real = [], pack._candidate
+
+    def counting(page, name):
+        seen.append(name)
+        return real(page, name)
+
+    monkeypatch.setattr(pack, "_candidate", counting)
+    page = pack._Page(tmp_path, time.time(), time.monotonic() + 60, activated, set())
+    walk, done = pack._discover(page, {})
+    assert not done and 0 < len(seen) <= pack._WAKE_LEDGER_PAGE_ENTRIES
+    assert page.entries <= pack._WAKE_LEDGER_PAGE_ENTRIES + pack._WAKE_LEDGER_DISCOVERY_BATCH_COUNT + 1
+    pages = 1
+    while not done:
+        before = len(seen)
+        page = pack._Page(tmp_path, time.time(), time.monotonic() - 1, activated, set())
+        walk, done = pack._discover(page, json.loads(json.dumps(walk)))
+        assert done or len(seen) - before >= pack._WAKE_LEDGER_DISCOVERY_BATCH_COUNT
+        pages += 1
+        assert pages <= total
+    assert walk == {} and sorted(seen) == sorted(p.name for p in directory.iterdir())
+
+
 # ---- 回退到 1208 / 1117 再重新升级 ----
 
 _OLD = r"""

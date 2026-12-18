@@ -45,6 +45,8 @@ _WAKE_LEDGER_PAGE_PAIR_COUNT = 6
 _WAKE_LEDGER_PAGE_ENTRIES = 1024
 # 单页发现阶段的墙钟预算（毫秒）；用尽即不再取新文件。
 _WAKE_LEDGER_PAGE_MS = 40
+# 发现阶段每次按目录物理续点读取的目录项数；每页至少看完一批才看时限，一页写满时本批没看的名字随续点留给下一页。
+_WAKE_LEDGER_DISCOVERY_BATCH_COUNT = 32
 # 一页失败（忙、身份变化、门未开等）后，本户等多久再试同一续点（秒）。
 _WAKE_LEDGER_RETRY_SECONDS = 300
 # 单份账原件的读取上限（字节）；更大的留在原处。
@@ -215,9 +217,11 @@ class _Page:
         self.orphans: list[str] = []
         self._busy = None
 
+    def capped(self):
+        return len(self.items) >= _WAKE_LEDGER_PAGE_PAIR_COUNT or self.bytes >= k0._OWNER_STATE_MAX_BYTES
+
     def full(self):
-        return (len(self.items) >= _WAKE_LEDGER_PAGE_PAIR_COUNT or self.entries >= _WAKE_LEDGER_PAGE_ENTRIES
-                or self.bytes >= k0._OWNER_STATE_MAX_BYTES or time.monotonic() >= self.deadline)
+        return self.capped() or self.entries >= _WAKE_LEDGER_PAGE_ENTRIES or time.monotonic() >= self.deadline
 
     def busy(self):
         """调度库仍持有的轮次（活动或待停）；读不了返回 None，本页不打包。每页最多读一次。"""
@@ -238,7 +242,8 @@ def _candidate(page, name):
     except OSError:
         return None
     # 启用前写的信封只有旧存量（旧版写的或本版启用前发布的），只 stat 不读；放行只看信号里的归属标记。
-    if info.st_mtime_ns <= page.activated_ns or info.st_mtime_ns > (now - WAKE_LEDGER_PACK_GRACE_SECONDS) * 1e9:
+    if (type(page.activated_ns) is not int or info.st_mtime_ns <= page.activated_ns
+            or info.st_mtime_ns > (now - WAKE_LEDGER_PACK_GRACE_SECONDS) * 1e9):
         return None
     try:
         read = _read_leaf(root, _HANDLED, name)
@@ -274,23 +279,55 @@ def _candidate(page, name):
 
 def _after_activation(path, activated_ns):
     try:
-        return os.stat(path, follow_symlinks=False).st_mtime_ns > activated_ns
+        return type(activated_ns) is int and os.stat(path, follow_symlinks=False).st_mtime_ns > activated_ns
     except OSError:
         return False
 
 
-def _discover(page, after):
-    """按信封文件名全序续扫；返回 (续点, 是否扫完)。每次列目录与每个目录项都记入本页目录项额度。"""
-    directory = page.root.joinpath(*_HANDLED)
-    page.entries += 1
+def _ledger_name(name):
+    return (type(name) is str and name.endswith((".json", ".json.lock")) and "/" not in name and "\0" not in name
+            and len(os.fsencode(name)) <= 255)
+
+
+def _next_batch(page, at):
+    """按目录物理续点取下一批名字（不排序、不先列全目录）。"""
+    from .directory_paging import directory_page
+
     try:
-        with os.scandir(directory) as entries:
-            names = sorted(entry.name for entry in entries if entry.name > after)
-    except (FileNotFoundError, NotADirectoryError):
-        return "", True
-    for name in names:
-        if page.full():
-            return after, False
+        names, at, complete = directory_page(page.root, _HANDLED, at, _WAKE_LEDGER_DISCOVERY_BATCH_COUNT,
+                                             require_dir_fd=False)
+    except ValueError:
+        # 续点读不懂（坏了或是别的格式）：从头开一轮，不在坏续点上原地打转。
+        names, at, complete = directory_page(page.root, _HANDLED, {}, _WAKE_LEDGER_DISCOVERY_BATCH_COUNT,
+                                             require_dir_fd=False)
+    # 读一次目录记 1，读到但不可用的目录项也记；可用的名字在逐个查看时各记 1。
+    scanned = at.get("last_scanned") if isinstance(at, dict) else None
+    page.entries += 1 + max(0, (scanned if type(scanned) is int else 0) - len(names))
+    return list(names), at, complete
+
+
+def _discover(page, walk):
+    """按目录物理续点分批续扫；返回 (续点, 是否扫完)，续点为 {"at": 目录续点, "left": 本批没看的名字}。
+    每页至少看完一批才看时限和目录项额度，所以过了预算续点也往前走；一页写满时，本批还没看的名字随续点交给
+    下一页，不丢也不重看。"""
+    directory = page.root.joinpath(*_HANDLED)
+    walk = walk if isinstance(walk, dict) else {}
+    at = walk.get("at") if isinstance(walk.get("at"), dict) else {}
+    left = walk.get("left") if isinstance(walk.get("left"), list) else []
+    names = [name for name in left[:_WAKE_LEDGER_DISCOVERY_BATCH_COUNT] if _ledger_name(name)]
+    complete, seen = False, 0
+    while True:
+        if not names:
+            if complete:
+                return {}, True
+            if seen >= _WAKE_LEDGER_DISCOVERY_BATCH_COUNT and page.full():
+                return {"at": at}, False
+            names, at, complete = _next_batch(page, at)
+            continue
+        if page.capped() or (seen >= _WAKE_LEDGER_DISCOVERY_BATCH_COUNT and page.full()):
+            return {"at": at, "left": names}, False
+        name = names.pop(0)
+        seen += 1
         page.entries += 1
         if name.endswith(".json.lock"):
             body = name[:-5]
@@ -302,11 +339,9 @@ def _discover(page, after):
             if item is not None:
                 size = len(item.handled.data) + len(item.dedupe.data)
                 if page.items and page.bytes + size > k0._OWNER_STATE_MAX_BYTES:
-                    return after, False
+                    return {"at": at, "left": [name, *names]}, False
                 page.items.append(item)
                 page.bytes += size
-        after = name
-    return after, True
 
 
 def _retire_leaf(root, leaf, *, packed_stamp):
@@ -444,7 +479,7 @@ def pack_wake_ledgers_slice(home, prior: dict, *, now: float) -> dict:
     from .turn_file_pack import _activated_ns, _held_task_ids
 
     prior = prior if isinstance(prior, dict) else {}
-    cursor = {"after": prior["after"]} if isinstance(prior.get("after"), str) else {}
+    cursor = {"walk": prior["walk"]} if isinstance(prior.get("walk"), dict) else {}
     activated = prior.get("activated_ns")
     if type(activated) is int and activated > 0:
         cursor["activated_ns"] = activated
@@ -470,7 +505,7 @@ def pack_wake_ledgers_slice(home, prior: dict, *, now: float) -> dict:
         cursor["activated_ns"] = activated
     # 先只读发现；有可打包件、遗留锁或满期段才在写页里核门，无件的整轮不碰运行库。
     page = _Page(root, now, time.monotonic() + _WAKE_LEDGER_PAGE_MS / 1000, cursor["activated_ns"], held)
-    after, done = _discover(page, cursor.get("after", ""))
+    walk, done = _discover(page, cursor.get("walk"))
     retire_expired = done and _expired_segment(root, now)
     counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0, "retired_segments": 0}
     if page.items or page.orphans or retire_expired:
@@ -486,7 +521,7 @@ def pack_wake_ledgers_slice(home, prior: dict, *, now: float) -> dict:
         # 一轮走完：续点清零，到下一次宽限后的维护才再列目录。
         return {"activated_ns": cursor["activated_ns"], "resume_at": now + WAKE_LEDGER_PACK_GRACE_SECONDS,
                 "pending": False, **counts}
-    return {"activated_ns": cursor["activated_ns"], "after": after, "pending": True, **counts}
+    return {"activated_ns": cursor["activated_ns"], "walk": walk, "pending": True, **counts}
 
 
 __all__ = [
