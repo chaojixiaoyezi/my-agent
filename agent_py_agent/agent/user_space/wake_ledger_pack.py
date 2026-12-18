@@ -351,20 +351,13 @@ def _discover(page, walk):
     while True:
         if not skip:
             page.pre = (*_WORKSPACES, space) if space else ()
-            try:
-                inner, done = _discover_store(page, inner)
-            # keep: store_unopenable:<类型> 计入 kept；这个库不跟随、不读、不删，接着扫下一个库，整轮维护照常
-            except _StoreUnopenable as exc:
-                page.keep(f"store_unopenable:{exc.kind}")
-                inner, done = {}, True
+            inner, done = _discover_counted(page, inner)
             if not done:
                 return {**inner, "space": space, "spaces": spaces}, False
-        try:
-            names, spaces, complete, scanned = _next_batch(page, spaces, _WORKSPACES, 1)
-        # keep: workspaces_unopenable:<类型> 计入 kept；工作区目录列不了就没有下一个库，本轮到此走完
-        except OSError as exc:
-            page.keep(f"workspaces_unopenable:{type(exc).__name__}")
+        batch = _next_space(page, spaces)
+        if batch is None:
             return {}, True
+        names, spaces, complete, scanned = batch
         if names:
             space, inner, skip = names[0], {}, False
             if page.full():
@@ -375,6 +368,26 @@ def _discover(page, walk):
             return {"space": space, "spaces": spaces, "next": True}, False
         else:
             skip = True
+
+
+def _discover_counted(page, walk):
+    """扫一个库（page.pre）；库是链接或列不了时当作这个库已扫完，原因计入 kept，walk 接着取下一个库。"""
+    try:
+        return _discover_store(page, walk)
+    # keep: store_unopenable:<类型> 计入 kept；这个库不跟随、不读、不删，接着扫下一个库，整轮维护照常
+    except _StoreUnopenable as exc:
+        page.keep(f"store_unopenable:{exc.kind}")
+        return {}, True
+
+
+def _next_space(page, spaces):
+    """按工作区目录物理续点取下一个库名；工作区目录列不了时原因计入 kept，返回 None（本轮没有下一个库）。"""
+    try:
+        return _next_batch(page, spaces, _WORKSPACES, 1)
+    # keep: workspaces_unopenable:<类型> 计入 kept；工作区目录列不了就没有下一个库，本轮到此走完
+    except OSError as exc:
+        page.keep(f"workspaces_unopenable:{type(exc).__name__}")
+        return None
 
 
 def _part(walk, key, kind, default):
@@ -413,23 +426,29 @@ def _discover_store(page, walk):
         name = names.pop(0)
         seen += 1
         page.entries += 1
-        try:
-            if name.endswith(".json.lock"):
-                body = name[:-5]
-                # 只收启用后留下的锁：旧存量的孤锁归原 24 小时孤锁回收，不为它们逐轮开写门。
-                if not os.path.lexists(directory / body) and _after_activation(directory / name, page.activated_ns):
-                    page.orphans.append((page.pre, body))
-            elif name.endswith(".json"):
-                item = _candidate(page, name)
-                if item is not None:
-                    size = len(item.handled.data) + len(item.dedupe.data)
-                    if page.items and page.bytes + size > k0._OWNER_STATE_MAX_BYTES:
-                        return {"at": at, "left": [name, *names]}, False
-                    page.items.append(item)
-                    page.bytes += size
-        # keep: 原因码计入本页 kept（unreadable、changed_while_read、envelope_invalid 等），原件留在原处
-        except _Keep as keep:
-            page.keep(keep.code)
+        item = _examine(page, directory, name)
+        if item is not None:
+            size = len(item.handled.data) + len(item.dedupe.data)
+            if page.items and page.bytes + size > k0._OWNER_STATE_MAX_BYTES:
+                return {"at": at, "left": [name, *names]}, False
+            page.items.append(item)
+            page.bytes += size
+
+
+def _examine(page, directory, name):
+    """看一个名字：启用后留下的孤锁记入 page.orphans；可打包的账返回待打包项，其余返回 None。"""
+    try:
+        if name.endswith(".json.lock"):
+            body = name[:-5]
+            # 只收启用后留下的锁：旧存量的孤锁归原 24 小时孤锁回收，不为它们逐轮开写门。
+            if not os.path.lexists(directory / body) and _after_activation(directory / name, page.activated_ns):
+                page.orphans.append((page.pre, body))
+        elif name.endswith(".json"):
+            return _candidate(page, name)
+    # keep: 原因码计入本页 kept（unreadable、changed_while_read、envelope_invalid 等），原件留在原处
+    except _Keep as keep:
+        page.keep(keep.code)
+    return None
 
 
 def _retire_leaf(root, leaf, *, packed_stamp):
