@@ -322,7 +322,7 @@ def advance_page(io, root, cursor, now, *, items=_PAGE_NAME_COUNT, size=8 * 1024
             retry_soon |= busy
             unreadable |= phase == 'sent' or not busy
             return False
-        except (ValueError, TypeError, OverflowError, RecursionError):
+        except (ValueError, TypeError, OverflowError, RecursionError):  # keep: a record that does not decode stays on disk and marks the sweep unreadable (count_complete False)
             unreadable = True
             return False
         removed += int(changed)
