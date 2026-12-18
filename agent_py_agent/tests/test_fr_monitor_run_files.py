@@ -1,4 +1,4 @@
-"""Settled background run workspaces lose their eight empty writer locks; every body stays byte-identical.
+"""Settled background run workspaces lose six empty writer locks (the two shared ones stay); every body stays byte-identical.
 
 Synthetic local/main and Feishu owners. Runs are written by the real task, claim and run-workspace writers.
 A later maintenance clock ages the fresh files without touching bytes, OS locks or writers.
@@ -37,6 +37,9 @@ from agent_py_agent.agent.user_space.run_workspace import (
 NOW = datetime.now(UTC) + timedelta(hours=2)
 BODIES = ("state.json", "task.yaml", "run_workspace.json", "timeline.jsonl", "refs/artifacts/manifest.json",
           "collab/messages.jsonl", "collab/findings.jsonl", "collab/blackboard.md")
+# 父轮与仍在运行的子代理共写这两份（审查 537 P1），它们的锁保留；其余六把退役。
+SHARED = ("state.json", "timeline.jsonl")
+RETIRED = tuple(body for body in BODIES if body not in SHARED)
 
 
 @pytest.fixture(params=["local", "feishu"])
@@ -79,7 +82,7 @@ def _run(o, n, *, status="DONE", link="completed", finish=True):
 
 
 def _locks(work):
-    return [work / (body + ".lock") for body in BODIES]
+    return [work / (body + ".lock") for body in RETIRED]
 
 
 def _snapshot(paths):
@@ -126,15 +129,16 @@ def _page(home, *, now=NOW, since=None):
     pytest.fail("bounded run page did not finish")
 
 
-def test_settled_runs_lose_only_their_eight_locks(owner):
+def test_settled_runs_lose_only_their_six_unshared_locks(owner):
     runs = [_run(owner, n) for n in range(10)]
     bodies = [work / body for _, work in runs for body in BODIES]
     task_files = [p for task, _ in runs for p in (owner.store.storage.task_path(task),)]
     before = _snapshot(bodies + task_files)
     assert all(lock.is_file() for _, work in runs for lock in _locks(work))
     receipt = _maintain(owner.home)
-    assert receipt["retired"] == 80
+    assert receipt["retired"] == 60
     assert [lock for _, work in runs for lock in _locks(work) if lock.exists()] == []
+    assert all((work / (body + ".lock")).is_file() for _, work in runs for body in SHARED)
     assert _snapshot(before) == before
     # The task link's own writer lock is not ours: it stays with its body.
     assert all(p.with_name(p.name + ".lock").is_file() for p in task_files)
@@ -187,7 +191,7 @@ def test_young_open_resumable_and_busy_runs_keep_their_locks(owner, monkeypatch)
     finally:
         release.set()
         thread.join(30)
-    assert retired == 8  # only the young run, now settled under the later clock
+    assert retired == 6  # only the young run, now settled under the later clock
     assert not any(lock.exists() for lock in _locks(young[1]))
     assert kept.get("run_open", 0) >= 1 and kept.get("task_open", 0) >= 1
     assert kept.get("guidance_pending") == 1 and kept.get("scheduler_pending") == 1 and kept.get("writer_busy") == 1
@@ -197,7 +201,7 @@ def test_young_open_resumable_and_busy_runs_keep_their_locks(owner, monkeypatch)
 def test_late_writes_recreate_their_lock_and_a_late_stop_still_works(owner):
     task, work = _run(owner, 7)
     state_before = (work / "state.json").read_bytes()
-    assert _page(owner.home)[0] == 8
+    assert _page(owner.home)[0] == 6
     # A duplicate closeout (gateway recovery after a restart) takes the state lock again and changes nothing.
     assert finish_run_workspace(FinishRunWorkspaceRequest(root=work.parent, request_id=task, run_id=task,
                                                           task_id=task, status="DONE")) is not None
@@ -324,7 +328,7 @@ def test_old_releases_read_and_write_runs_whose_locks_were_retired(owner, releas
         pytest.skip(f"{release} source export not available")
     task, work = _run(owner, 11)
     # The public pass, so the marker the old release reads carries this release's run_workspace_locks receipt.
-    assert _maintain(owner.home)["retired"] == 8
+    assert _maintain(owner.home)["retired"] == 6
     state = (work / "state.json").read_bytes()
     env = {"PATH": "/usr/bin:/bin", "HOME": str(Path(owner.home.root).parent),
            "MY_AGENT_HOME": str(owner.home.root), "PYTHONPATH": str(tree), "PYTHONDONTWRITEBYTECODE": "1"}

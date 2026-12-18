@@ -14,12 +14,15 @@ from pathlib import Path
 from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
 from ..local_storage.cold_segment_engine import file_stamp
 
-# The eight canonical bodies of one run workspace (run_workspace._run_workspace_paths_for_root). Every
+# Six of the eight canonical bodies of one run workspace (run_workspace._run_workspace_paths_for_root). Every
 # writer of them, in this release, 1208 and 1117, takes `<body>.lock` through locked_json_path and creates
 # it on demand (common/json_io._open_private_lock_descriptor), so a retired sidecar comes back on the next write.
+# state.json and timeline.jsonl stay out: a cancelled or timed-out run's child agents share and may
+# still write them after the parent settles (review 537 P1), so their locks are kept.
+# state.json 与 timeline.jsonl 由父轮和仍在运行的子代理共写（审查 537 P1），这两把锁保留不退役。
 _BODIES = (
-    (("work",), "state.json"), (("work",), "task.yaml"), (("work",), "run_workspace.json"),
-    (("work",), "timeline.jsonl"), (("work", "refs", "artifacts"), "manifest.json"),
+    (("work",), "task.yaml"), (("work",), "run_workspace.json"),
+    (("work", "refs", "artifacts"), "manifest.json"),
     (("work", "collab"), "messages.jsonl"), (("work", "collab"), "findings.jsonl"),
     (("work", "collab"), "blackboard.md"),
 )
