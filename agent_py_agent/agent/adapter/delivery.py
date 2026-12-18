@@ -25,6 +25,7 @@ from functools import partial
 from itertools import islice
 from pathlib import Path
 from time import monotonic
+from time import monotonic as _io_clock  # 读预算与 json_io.check_io_deadline 同一时钟；测试改 monotonic 不影响它。
 
 from ..common.json_io import _sync_parent_directory, locked_json_path, terminal_json_path
 from ..gateway_parts.recovery_pending_index import directory_page, private_projection_connection
@@ -826,7 +827,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         index = self.root / 'pending.sqlite3'
         directory = self.root / 'pending'
         # 非必要快照不排队，也不在超时后转借写连接。未读到的 intent/游标保留，下一拍照常重读。
-        deadline = monotonic() + _SENT_RECEIPT_MAINTENANCE_SLICE_MS / 1000.0
+        deadline = _io_clock() + _SENT_RECEIPT_MAINTENANCE_SLICE_MS / 1000.0
         try:
             with private_projection_connection(index, read_only=True, blocking=False, deadline=deadline) as db:
                 db.execute('BEGIN')
@@ -838,7 +839,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             return
         except BlockingIOError as exc:
             # 连接包装器入口也检查同一绝对截止，此处尚未进入结构化的只读错误分类。
-            if exc.errno is not None or monotonic() < deadline:
+            if exc.errno is not None or _io_clock() < deadline:
                 raise
             return
         names, next_cookie, complete = self._pending_migration_page(directory, cookie) if legacy else ((), '', False)

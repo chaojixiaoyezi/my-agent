@@ -173,14 +173,14 @@ def test_optional_read_retry_retains_existing_write_intent_until_next_tick(tmp_p
             else:
                 # Simulate preemption immediately after choosing a read budget. The wrapper itself
                 # checks it before entering the typed reader; the next tick sees the original clock.
-                clock = delivery.monotonic
+                clock = delivery._io_clock
                 visits = []
 
                 def resumed():
                     visits.append(None)
                     return clock() - 1 if len(visits) == 1 else clock()
 
-                monkeypatch.setattr(delivery, "monotonic", resumed)
+                monkeypatch.setattr(delivery, "_io_clock", resumed)
             assert worker.run_once() == 0 and visits
             assert db.execute("SELECT key FROM intents").fetchall() == [(key,)]
             assert db.execute("PRAGMA data_version").fetchone() == before
