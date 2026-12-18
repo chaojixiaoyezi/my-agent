@@ -45,6 +45,8 @@ _TURN_FILE_PACK_PAGE_ENTRIES = 256
 _TURN_FILE_PACK_PAGE_MS = 40
 # 每轮文件打包一页失败（忙、身份变化等）后，本户等多久再试同一续点。
 _TURN_FILE_PACK_RETRY_SECONDS = 300
+# 回收工具清单前最多读多少条已打包的上下文包 JSON 找引用；超过即算引用集不完整，本轮不回收清单。
+_MANIFEST_REF_ROWS = 2048
 
 BUNDLE_STREAM, FACT_STREAM = "context_bundle", "runtime_fact"
 _BUNDLE_PARTS = ("memory_archive", "snapshots", "context_bundles")
@@ -173,6 +175,40 @@ def _read_packed(stream, root, items):
     except (OSError, ValueError, KeyError, sqlite3.Error, k0.OwnerStateError, SegmentError) as exc:
         raise OSError(errno.EIO, f"TURN_FILE_PACKED_UNREADABLE: {type(exc).__name__}", str(path)) from exc
     return found
+
+
+def packed_bundle_manifest_refs(root: str | Path) -> tuple[frozenset[str], bool]:
+    """本户已打包上下文包（每条修订）里仍引用的工具清单 sha；第二项为集合是否完整。
+
+    打包件不进回收站，它们引用的清单与留在原处的快照一样受保护。读不了、坏件或超过上限都返回
+    不完整，调用方本轮不回收清单。本户从没打包过上下文包时不开 owner_state。"""
+    root = Path(root).absolute()
+    if not os.path.isdir(root / _SEGMENT_ROOT / "segments" / BUNDLE_STREAM):
+        return frozenset(), True
+    shas = set()
+    try:
+        with k0._owner(root) as owner:
+            ticket = k0._confirmed_file_row_ticket(owner)
+            with k0._file_row_snapshot(owner, ticket, blocking=False) as db:
+                if not k0._segment_schema_current(db):
+                    return frozenset(), False
+                rows = db.execute("SELECT id, revision FROM segment_lookup WHERE scope=? AND kind=? AND id LIKE ? "
+                                  "LIMIT ?", (owner.key, BUNDLE_STREAM, "%.json", _MANIFEST_REF_ROWS + 1)).fetchall()
+                if len(rows) > _MANIFEST_REF_ROWS:
+                    return frozenset(), False
+                store = SegmentStore(root / _SEGMENT_ROOT, db, scope=owner.key, stream=BUNDLE_STREAM)
+                for relative, revision in rows:
+                    bundle = _json(store.read(relative, revision).payload)
+                    if bundle is None:
+                        return frozenset(), False
+                    manifest = bundle.get("tool_manifest")
+                    if isinstance(manifest, dict):
+                        sha = str(manifest.get("manifest_sha256") or "").strip()
+                        if sha and str(manifest.get("manifest_ref") or "").strip():
+                            shas.add(sha)
+    except (OSError, ValueError, KeyError, sqlite3.Error, k0.OwnerStateError, SegmentError):
+        return frozenset(), False
+    return frozenset(shas), True
 
 
 def read_packed_bytes(path: str | Path) -> bytes:
@@ -581,6 +617,7 @@ __all__ = [
     "TurnFile",
     "TurnFileSource",
     "pack_turn_files_slice",
+    "packed_bundle_manifest_refs",
     "read_packed_turn_file",
     "read_turn_file",
     "turn_file_mtime_ns",

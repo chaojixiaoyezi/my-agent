@@ -62,6 +62,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "segment_reader": ("owner_state", "segment_reader"),
     "TurnFileSource": ("turn_file_pack", "TurnFileSource"),
     "pack_turn_files_slice": ("turn_file_pack", "pack_turn_files_slice"),
+    "packed_bundle_manifest_refs": ("turn_file_pack", "packed_bundle_manifest_refs"),
     "read_packed_bytes": ("turn_file_pack", "read_packed_bytes"),
     "read_packed_turn_file": ("turn_file_pack", "read_packed_turn_file"),
     "read_packed_turn_files": ("turn_file_pack", "read_packed_turn_files"),

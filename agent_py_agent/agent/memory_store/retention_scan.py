@@ -3865,6 +3865,7 @@ def _manifest_retention_actions(
         return []
     cutoff = context.now.timestamp() - _CONTEXT_BUNDLE_SNAPSHOT_DAYS * _DAY_SECONDS
     actions: list[MemoryRetentionAction] = []
+    packed = None
     for path in sorted(root.glob("*.json")):
         if path.is_symlink():
             context.errors.append(_symlink_error(path))
@@ -3872,6 +3873,13 @@ def _manifest_retention_actions(
         if not path.is_file() or path.stem in referenced:
             continue
         if _mtime(path) >= cutoff:
+            continue
+        if packed is None:
+            # 已打包的上下文包不进回收站，它们的引用与剩余快照同算；读不全就本轮不回收任何清单。
+            packed = _packed_manifest_shas(context.home)
+            if packed is False:
+                return []
+        if path.stem in packed:
             continue
         actions.append(
             _action(
@@ -3929,13 +3937,26 @@ def _referenced_manifest_shas(
 # 函数用途: 汇总磁盘上仍存在的快照引用，保护移动失败、规划后变化或新增的快照所用清单。
 def current_tool_manifest_references(home: object) -> tuple[frozenset[str], bool]:
     root = Path(home.owner_home_dir) / "memory_archive" / "snapshots" / "context_bundles"
-    if not root.exists():
-        return frozenset(), True
-    paths = tuple(root.rglob("*.json"))
-    if root.is_symlink() or any(path.is_symlink() for path in paths):
-        return frozenset(), False
-    errors: list[MemoryRetentionError] = []
-    return _referenced_manifest_shas(paths, errors)
+    referenced, complete = frozenset(), True
+    if root.exists():
+        paths = tuple(root.rglob("*.json"))
+        if root.is_symlink() or any(path.is_symlink() for path in paths):
+            return frozenset(), False
+        errors: list[MemoryRetentionError] = []
+        referenced, complete = _referenced_manifest_shas(paths, errors)
+    packed = _packed_manifest_shas(home)
+    if packed is False:
+        return referenced, False
+    return referenced | packed, complete
+
+
+# LLM: 已打包上下文包里的清单引用；集合读不全（忙、坏件、超出上限）返回 False，调用方不回收清单。
+# 函数用途: 合并打包件引用，供计划与执行复核同一口径。
+def _packed_manifest_shas(home: object) -> frozenset[str] | bool:
+    from ..user_space import packed_bundle_manifest_refs
+
+    shas, complete = packed_bundle_manifest_refs(Path(home.owner_home_dir))
+    return shas if complete else False
 
 
 # LLM: 符号链接错误采用统一机器码；不读取链接目标，也不靠错误文案决定后续动作。
