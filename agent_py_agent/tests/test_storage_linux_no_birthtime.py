@@ -211,6 +211,13 @@ def test_lifetime_change_forgets_both_views(tmp_path, monkeypatch, linux, change
     assert result["cursor"]["phase"] == "reset"
 
 
+class _Rows(list):
+    """只读查询结果替身：可逐行迭代，也可 fetchone。"""
+
+    def fetchone(self):
+        return self[0] if self else None
+
+
 class _Snapshot:
     """纯内存只读标量；不改写已发表的元数据、游标、触发器或脏队列。"""
 
@@ -221,8 +228,9 @@ class _Snapshot:
     def execute(self, sql, args=()):
         if sql == "PRAGMA schema_version":
             row = (self.schema,)
-        elif "FROM sqlite_schema" in sql:
-            row = None
+        elif "sqlite_schema" in sql:
+            # 488 起 K2a 布局按 main.sqlite_schema 逐行核对；替身库没有任何 K2a 对象（空布局）。
+            return _Rows()
         elif "FROM maintenance_derived_dirty" in sql:
             row = (1,) if self.dirty else None
         else:
