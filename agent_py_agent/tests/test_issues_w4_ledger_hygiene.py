@@ -111,7 +111,9 @@ def test_nonretained_pair_retires_dedupe_first_and_republishes(tmp_path, monkeyp
     receipts = _drain(home, time.time() + 15 * DAY)
     assert order == [dedupe, handled]
     assert not handled.exists() and not dedupe.exists()
-    assert _count(receipts, "deleted_items") == 2 and _count(receipts, "freed_bytes") == sizes
+    # 4fde6fba7 起两份正文的 .lock 随正文一并退休：2 份正文 + 2 把空锁，字节只计正文。
+    assert not Path(str(handled) + ".lock").exists() and not Path(str(dedupe) + ".lock").exists()
+    assert _count(receipts, "deleted_items") == 4 and _count(receipts, "freed_bytes") == sizes
     assert store.wakes.delivery_receipt(signal.thread_id, signal.dedupe_key) == ""
     fresh = _signal(store, handled=False)
     assert fresh.wake_signal_id != signal.wake_signal_id
@@ -337,7 +339,9 @@ def test_two_roots_resume_with_single_item_slices(tmp_path):
     rows = _drain(home, time.time() + 15 * DAY, budget=StorageLaneBudget(1, None, None))
     for store, signal in zip((first, second), old, strict=True):
         assert not (store.storage.wake_handled_dir / (signal.wake_signal_id + ".json")).exists()
-    assert _count(rows, "deleted_items") == 2
+        assert not (store.storage.wake_handled_dir / (signal.wake_signal_id + ".json.lock")).exists()
+    # 4fde6fba7 起每份 handled 的 .lock 随正文退休：2 份正文 + 2 把空锁。
+    assert _count(rows, "deleted_items") == 4
     assert all(row["items"] <= 1 for row in rows)
 
 
