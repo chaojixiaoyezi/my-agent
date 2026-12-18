@@ -8,6 +8,7 @@ import pytest
 from agent_py_agent.agent.local_storage.body_chunks import BodyReadError
 from agent_py_agent.agent.user_space import storage_control as control
 from agent_py_agent.agent.user_space import storage_export as batch
+from agent_py_agent.agent.user_space.storage_handoff import ExportCapacity
 from agent_py_agent.cli import local_delivery_status as delivery
 from agent_py_agent.cli import storage_export as cli
 
@@ -60,7 +61,8 @@ def test_rollback_renders_the_registered_reason_only(code, specific, as_json, ca
 def test_capacity_keeps_measured_shortfall_distinct_from_unavailable(known, stopped, capsys):
     disk = SimpleNamespace(device=17, enough=False, required_bytes=3000000000, required_files=12,
                            available_bytes=2000000000, available_files=11)
-    plan = SimpleNamespace(disks={17: disk}, deferred=()) if known else None
+    # 9d25ada8e 新增待核用户数，沿用实际估算对象，纯文案夹具不另抄字段。
+    plan = ExportCapacity(disks={17: disk}) if known else None
     why, _ = cli._capacity_message(plan, stopped=stopped)
     cli._emit(SimpleNamespace(json=True), 'export' if stopped else 'discover', 'export_failed' if stopped
               else 'discover_failed', code='capacity_insufficient', capacity=why, pending=False,
@@ -71,6 +73,19 @@ def test_capacity_keeps_measured_shortfall_distinct_from_unavailable(known, stop
           '需要约 3 GB / 12 个文件，现有 2 GB / 11 个' if known else '无法核实')
     assert ('未停服' in row['message']) is (not stopped)
     assert ('需要约' in row['message']) is known
+
+
+@pytest.mark.parametrize('enough', [False, True])
+def test_partial_capacity_names_measured_and_unavailable_separately(enough):
+    disk = SimpleNamespace(device=17, enough=enough, required_bytes=3000000000, required_files=12,
+                           available_bytes=4000000000 if enough else 2000000000, available_files=13 if enough else 11)
+    refusal, summary = cli._capacity_message(ExportCapacity(disks={17: disk}, deferred_owners=1))
+    plain(summary, '需要约 3 GB / 12 个文件', '已核实部分' + ('充足' if enough else '不足'),
+          '有 1 个用户的数据暂时读不到', '不把未知当成空间不足')
+    if enough:
+        assert refusal == ''
+    else:
+        plain(refusal, '现有 2 GB / 11 个', '管理员', '未停服')
 
 
 @pytest.mark.parametrize('as_json', [False, True])
