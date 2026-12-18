@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2156,
+  "count": 2154,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -5058,22 +5058,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "每目录可记住的变化名称数，超额后保留该目录的剩余库存。"
-    },
-    {
-      "name": "_COMPACT_POINTER_PAGE_BYTES",
-      "file": "agent_py_agent/agent/conversation/compact_legacy_pointers.py",
-      "value": 8388608,
-      "unit": "字节",
-      "category": "其它",
-      "description": "每户每页读取的总字节上限。"
-    },
-    {
-      "name": "_COMPACT_POINTER_PAGE_ENTRIES",
-      "file": "agent_py_agent/agent/conversation/compact_legacy_pointers.py",
-      "value": 128,
-      "unit": "条",
-      "category": "其它",
-      "description": "每户单次最多检查的直接目录项。"
     },
     {
       "name": "_COMPACT_POINTER_PAGE_MS",

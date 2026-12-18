@@ -20,6 +20,7 @@ from pathlib import Path
 from ..common.bounded_walk import directory_page
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.path_segments import safe_path_segment
+from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_ENTRIES
 from ..user_space.owner_resolver import canonical_owner_home_ref
 from ..user_space.storage_lanes import StorageLaneRequest, lane_cycle_generation
 from .compact_reachability import _thread_record, maintain_compact_reachability_lane
@@ -30,10 +31,6 @@ _KEYS = frozenset(("schema_version", "task_id", "task_workspace", "rollup_json",
                    "compact_package", "status", "child_count", "updated_at"))
 # 旧派生指针的单件有效字节上限。
 _COMPACT_POINTER_MAX_FILE_BYTES = 64 * 1024
-# 每户单次最多检查的直接目录项。
-_COMPACT_POINTER_PAGE_ENTRIES = 128
-# 每户每页读取的总字节上限。
-_COMPACT_POINTER_PAGE_BYTES = 8 * 1024 * 1024
 # A measured call may finish after the deadline. Leave time for the write and the publisher.
 # 单页不再发起新项的墙钟门槛，不是系统调用硬截止。
 _COMPACT_POINTER_PAGE_MS = 25
@@ -351,7 +348,9 @@ def _apply(req, state, pos, opened, folder, limit, deadline, result):
 
 
 def _page(req, state):
-    budget = req.budget.capped(items=_COMPACT_POINTER_PAGE_ENTRIES, size=_COMPACT_POINTER_PAGE_BYTES, ms=_COMPACT_POINTER_PAGE_MS)
+    budget = req.budget.capped(
+        items=STORAGE_LANE_SLICE_ENTRIES, size=STORAGE_LANE_SLICE_BYTES, ms=_COMPACT_POINTER_PAGE_MS,
+    )
     limit = min(budget.max_items, budget.max_bytes // _COMPACT_POINTER_MAX_FILE_BYTES)
     deadline = budget.deadline - _COMPACT_POINTER_PUBLISH_RESERVE_SECONDS
     result = {"items": 0, "bytes": 0, "deleted_items": 0, "freed_bytes": 0}
