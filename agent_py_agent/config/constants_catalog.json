@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2160,
+  "count": 2163,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15804,6 +15804,22 @@
       "description": "每条凭据保留的最近使用记录条数上限，超出丢弃最旧，365 天运行也不会无界增长。"
     },
     {
+      "name": "_PACKED_BUSY_RETRY_COUNT",
+      "file": "agent_py_agent/agent/user_space/task_record_pack.py",
+      "value": 4,
+      "unit": "个",
+      "category": "重试",
+      "description": "见证读忙（OWNER_STATE_READ_BUSY）时，读打包件前最多再试几次；仍忙就报读不了（EAGAIN），不当缺失。"
+    },
+    {
+      "name": "_PACKED_BUSY_RETRY_MS",
+      "file": "agent_py_agent/agent/user_space/task_record_pack.py",
+      "value": 25,
+      "unit": "毫秒",
+      "category": "重试",
+      "description": "见证读忙时两次重试之间等多少毫秒。"
+    },
+    {
       "name": "_PACKED_CACHE_ENTRIES",
       "file": "agent_py_agent/agent/user_space/task_record_pack.py",
       "value": 4096,
@@ -15818,6 +15834,14 @@
       "unit": "个路径",
       "category": "其它",
       "description": "一次批量查最近修订时每条 SQL 最多带的路径数。"
+    },
+    {
+      "name": "_TASK_RECORD_PACK_LIST_ENTRIES",
+      "file": "agent_py_agent/agent/user_space/task_record_pack.py",
+      "value": 32,
+      "unit": "条",
+      "category": "其它",
+      "description": "监控任务记录打包每次向 tasks 目录物理续点领取的名字条数；领到没看完的随续点保存，下页先看。"
     },
     {
       "name": "_TASK_RECORD_PACK_PAGE_ENTRIES",

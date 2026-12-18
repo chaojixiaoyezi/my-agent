@@ -257,24 +257,37 @@ def _absent_task_links(storage: ConversationStorage, task_ids) -> set[str]:
 
 
 # LLM: 迟到写入口的前置：原件已打包删除时，先在原 JSON 锁内把打包原字节放回原名，后续原写口照常读改写，新散件为准。
-# 函数用途: 写任务记录前恢复已打包的原件；返回是否放回，没有打包件时不做任何事。
-def _restore_packed_link(path: Path) -> bool:
+# 函数用途: 写任务记录前恢复已打包的原件；返回是否放回，没有打包件时不做任何事。blocking 沿原写口的取锁方式。
+def _restore_packed_link(path: Path, *, blocking: bool = True) -> bool:
     if os.path.lexists(path):
         return False
     from ..user_space import restore_packed_task_record
 
-    return restore_packed_task_record(path)
+    return restore_packed_task_record(path, blocking=blocking)
+
+
+# LLM: 迟到写入口取锁前只认“确实没有”，次序固定：先见原件不在，再见打包件也没有（有就放回），最后原件仍不在。
+#   打包先发表、后删原件，这样判出的缺失就是记录不存在，直接返回，不取锁、不留空锁文件；其余都进锁内读改写。
+# 函数用途: 判断一条任务记录在原件和打包件里都不存在。
+def _task_link_absent(path: Path) -> bool:
+    return not os.path.lexists(path) and not _restore_packed_link(path) and not os.path.lexists(path)
 
 
 # LLM: 任务记录 require_existing 读改写的统一入口：先放回已打包的原件；放回检查与取锁之间若被打包页删掉原件，
 #   打包件已是同一字节，再放回一次重试。放回的散件是新 mtime，宽限内不会再被打包，所以最多重试一次。
 # 函数用途: 对一条任务记录做原子读改写，原件已打包时照常成功，真的不存在时沿原 FileNotFoundError。
 def update_task_link_file(path: Path, updater: Callable[[dict[str, Any]], dict[str, Any]], **options) -> dict[str, Any]:
-    _restore_packed_link(path)
+    # 非阻塞写口（blocking=False）的放回也不等锁；锁忙沿原 BlockingIOError 交还调用方。
+    if options.get("blocking", True) is False:
+        def restore(target):
+            return _restore_packed_link(target, blocking=False)
+    else:
+        restore = _restore_packed_link
+    restore(path)
     try:
         return update_json_file_atomic(path, updater, require_existing=True, **options)
     except FileNotFoundError:
-        if not _restore_packed_link(path):
+        if not restore(path):
             raise
     return update_json_file_atomic(path, updater, require_existing=True, **options)
 
@@ -1470,10 +1483,10 @@ class TaskStore:
         """Update only the user-visible goal of one exact durable task link."""
         task_id = str(request.get("task_id") or "").strip()
         goal = str(request.get("goal") or "").strip()
+        if not task_id or not goal:
+            return None
         path = self.storage.task_path(task_id)
-        if task_id and goal:
-            _restore_packed_link(path)
-        if not task_id or not goal or not path.exists():
+        if _task_link_absent(path):
             return None
         updated = False
 
@@ -1489,7 +1502,11 @@ class TaskStore:
             updated = True
             return replace(current, goal=goal).to_dict()
 
-        payload = update_task_link_file(path, updater)
+        # 原件在也可能此刻刚被打包页移走：锁内读当前修订，缺失先放回打包件再改；真的没有才返回 None。
+        try:
+            payload = update_task_link_file(path, updater)
+        except FileNotFoundError:
+            return None
         return ThreadTaskLink.from_dict(payload) if updated else None
 
     # LLM: 续跑关联的唯一写入口：在文件锁内按稳定键幂等追加，重复 wake/冻结重投不会重复记账；
@@ -1595,8 +1612,7 @@ def _append_task_link_row(
     if not task_id or not isinstance(row, dict):
         return None
     path = storage.task_path(task_id)
-    _restore_packed_link(path)
-    if not path.exists():
+    if _task_link_absent(path):
         return None
     appended = False
 
@@ -1616,7 +1632,11 @@ def _append_task_link_row(
         appended = True
         return replace(link, **{field: tuple(rows)}).to_dict()
 
-    payload = update_task_link_file(path, updater)
+    # 同 update_goal：锁内缺失先放回打包件再追加；真的没有才返回 None。
+    try:
+        payload = update_task_link_file(path, updater)
+    except FileNotFoundError:
+        return None
     return ThreadTaskLink.from_dict(payload)
 
 

@@ -35,6 +35,7 @@ from ..local_storage.cold_segment_engine import file_stamp, unlink_verified_leaf
 from ..local_storage.segment_store import SegmentStore
 from ..local_storage.stream_frames import SegmentError, SegmentRecord
 from . import owner_state as k0
+from .directory_paging import directory_page
 from .turn_file_pack import (
     _HAS,
     _SEGMENT_ROOT,
@@ -48,7 +49,7 @@ from .turn_file_pack import (
     _main_granted,
     _read_leaf,
     _revision,
-    _sorted_names,
+    _sorted_names,  # noqa: F401 发现不再全列目录；保留此名，供观察“每页列了多少名字”的审查测试替换
     parse_revision,
 )
 
@@ -59,6 +60,12 @@ _TASK_RECORD_PACK_PAGE_RECORDS = 16
 _TASK_RECORD_PACK_PAGE_ENTRIES = 256
 # 监控任务记录打包单页发现阶段的墙钟预算（毫秒）；用尽即不再取新候选。
 _TASK_RECORD_PACK_PAGE_MS = 40
+# 监控任务记录打包每次向 tasks 目录物理续点领取的名字条数；领到没看完的随续点保存，下页先看。
+_TASK_RECORD_PACK_LIST_ENTRIES = 32
+# 见证读忙（OWNER_STATE_READ_BUSY）时，读打包件前最多再试几次；仍忙就报读不了（EAGAIN），不当缺失。
+_PACKED_BUSY_RETRY_COUNT = 4
+# 见证读忙时两次重试之间等多少毫秒。
+_PACKED_BUSY_RETRY_MS = 25
 # 监控任务记录打包一页失败（忙、门读不了等）后，本户等多久再试同一续点（秒）。
 _TASK_RECORD_PACK_RETRY_SECONDS = 300
 # 已打包修订原字节的进程内缓存条数上限；键含修订（带摘要），内容不变，到上限整表清空，不需失效。
@@ -98,16 +105,15 @@ def read_packed_task_files(paths) -> dict[Path, TurnFile]:
 def _read_packed(stream, root, items):
     """在已核实的物理户见证及同一纪元的只读快照内读最近发表的修订。
 
-    本户见证未确认（回退导回之后、重新升级启用之前）或还没有分片表时，月段不是当前权威：按旧版语义当作没有
+    本户见证确认未发布（回退导回之后、重新升级启用之前）或还没有分片表时，月段不是当前权威：按旧版语义当作没有
     打包件，新建任务、调度领取照常进行，已打包的记录暂时看不到（与 1208/1117 相同，不剔除、不重跑）。
-    库忙、坏件、摘要不符一律抛 OSError，不当缺失。"""
+    见证读忙先短等重试，仍忙与库忙、坏件、摘要不符一样抛 OSError（忙为 EAGAIN），不当缺失，下次再核。"""
     found = {}
     path = items[0][0]
     try:
         with k0._owner(root) as owner:
-            try:
-                ticket = k0._confirmed_file_row_ticket(owner)
-            except k0.OwnerStateError:
+            ticket = _witness_ticket(owner)
+            if ticket is None:
                 return found
             with k0._file_row_snapshot(owner, ticket) as db:
                 if not k0._segment_schema_current(db):
@@ -130,8 +136,25 @@ def _read_packed(stream, root, items):
                         _packed_cache[key] = payload
                     found[path] = TurnFile(path, payload, meta[0], meta[1], True)
     except (OSError, ValueError, KeyError, sqlite3.Error, k0.OwnerStateError, SegmentError) as exc:
-        raise OSError(errno.EIO, f"TASK_RECORD_PACKED_UNREADABLE: {type(exc).__name__}", str(path)) from exc
+        busy = getattr(exc, "code", None) == "OWNER_STATE_READ_BUSY"
+        raise OSError(errno.EAGAIN if busy else errno.EIO,
+                      f"TASK_RECORD_PACKED_UNREADABLE: {getattr(exc, 'code', None) or type(exc).__name__}",
+                      str(path)) from exc
     return found
+
+
+def _witness_ticket(owner):
+    """已确认发布的见证票；确认未发布返回 None。读忙短等重试，仍忙抛原 OWNER_STATE_READ_BUSY。"""
+    for attempt in range(_PACKED_BUSY_RETRY_COUNT + 1):
+        try:
+            return k0._confirmed_file_row_ticket(owner)
+        except k0.OwnerStateError as exc:
+            if exc.code == "OWNER_STATE_NOT_CONFIRMED":
+                return None
+            if exc.code != "OWNER_STATE_READ_BUSY" or attempt == _PACKED_BUSY_RETRY_COUNT:
+                raise
+        time.sleep(_PACKED_BUSY_RETRY_MS / 1000)
+    return None
 
 
 def _latest_revisions(db, scope, stream, relatives):
@@ -149,11 +172,11 @@ def _latest_revisions(db, scope, stream, relatives):
     return {relative: value[1] for relative, value in latest.items()}
 
 
-def restore_packed_task_record(path) -> bool:
+def restore_packed_task_record(path, *, blocking: bool = True) -> bool:
     """迟到写的前置：记录原件缺失而有打包修订时，在原 JSON 锁内把打包原字节写回原名；返回是否写回。
 
     写回的散件是新 mtime，宽限内不会再被打包；随后的原写口照常读改写它，新散件为准。成员不经这里：
-    它们只在线程锁内由 task_history 改写，缺失时读打包件、改后写新散件即可。"""
+    它们只在线程锁内由 task_history 改写，缺失时读打包件、改后写新散件即可。blocking 沿调用方的取锁方式。"""
     path = Path(path)
     located = _locate(path)
     if located is None or located[0] != TASK_RECORD_STREAM or os.path.lexists(path):
@@ -161,7 +184,7 @@ def restore_packed_task_record(path) -> bool:
     found = read_packed_task_files((path,)).get(path)
     if found is None:
         return False
-    with locked_json_path(path):
+    with locked_json_path(path, blocking=blocking):
         if os.path.lexists(path):
             return False
         write_private_text_file_atomic_unlocked(path, found.data.decode("utf-8", "surrogateescape"),
@@ -239,25 +262,42 @@ def _pair_for(root, store, task_id, link, page):
 
 
 def _discover(root, store, after, page, held, busy):
-    """按任务记录文件名续扫；只取带本版归属、已关闭、静置满宽限且结算事实齐全的一对。返回 (续点, 是否扫完)。"""
+    """按 tasks 目录的物理续点逐名推进，不全列、不排序；只取带本版归属、已关闭、静置满宽限且结算事实齐全的一对。
+
+    每个实际看过的名字记入本页目录项额度；额度、对数、字节或时间用尽即交还，领到还没看的名字随续点保存，下页
+    先看它们。每页至少看一个名字，一开页就超时也前进。旧件（没有本版归属）只看一眼，不打包。after 是上页续点
+    （空即从头）。返回 (续点, 是否走完一遍)。"""
     from ..conversation.ledger_gc import THREAD_SETTLE_GRACE_SECONDS
     from ..conversation.models import TASK_LINK_PACK_ORIGIN, THREAD_TASK_LINK_INACTIVE_STATUSES
     from .owner_maintenance import _run_task_unsettled
 
+    state = after if isinstance(after, dict) else {}
+    position = state.get("dir") if isinstance(state.get("dir"), dict) else {}
+    queue = [name for name in state.get("queue") or () if isinstance(name, str)][:_TASK_RECORD_PACK_LIST_ENTRIES]
+    eof = state.get("eof") is True
     page.entries += 1
     cutoff = page.now - THREAD_SETTLE_GRACE_SECONDS
-    for name, is_dir in _sorted_names(root.joinpath(*_TASKS)):
-        if name <= after:
+    visited = 0
+    while True:
+        if visited and page.full():
+            break
+        if not queue:
+            if eof:
+                return {}, True
+            want = max(1, min(_TASK_RECORD_PACK_LIST_ENTRIES, _TASK_RECORD_PACK_PAGE_ENTRIES - page.entries))
+            names, following, eof = directory_page(root, _TASKS, position, want, require_dir_fd=False)
+            if not names and not eof and following == position:
+                break  # 目录流暂时领不到（可移植流被占满等）：本页停在原续点，下页再来
+            position, queue = following, list(names)
             continue
-        if page.full():
-            return after, False
+        name = queue.pop(0)
+        visited += 1
         page.entries += 1
-        after = name
-        if not is_dir and not name.startswith(".") and name.endswith(".json.lock"):
+        if not name.startswith(".") and name.endswith(".json.lock"):
             if not os.path.lexists(root.joinpath(*_TASKS, name[:-5])):
                 page.orphans.append(name[:-5])
             continue
-        if is_dir or name.startswith(".") or not name.endswith(".json"):
+        if name.startswith(".") or not name.endswith(".json"):
             continue
         try:
             read = _read_leaf(root, _TASKS, name, page.now, page.activated_ns)
@@ -286,7 +326,7 @@ def _discover(root, store, after, page, held, busy):
         pair.record = read
         page.pairs.append(pair)
         page.bytes += len(read[1]) + (len(pair.member[1]) if pair.member is not None else 0)
-    return after, True
+    return {"dir": position, "queue": queue, "eof": eof}, False
 
 
 def _retire_member(root, store, pair):
@@ -376,7 +416,7 @@ def pack_task_records_slice(home, prior: dict, *, now: float, borrow=None) -> di
 
     borrow 是 owner 维护传入的借原锁口（gateway_parts.io.try_existing_file_transition_at）。"""
     prior = prior if isinstance(prior, dict) else {}
-    cursor = {"after": prior["after"]} if isinstance(prior.get("after"), str) else {}
+    cursor = {"cursor": prior["cursor"]} if isinstance(prior.get("cursor"), dict) else {}
     activated = prior.get("activated_ns")
     if type(activated) is int and activated > 0:
         cursor["activated_ns"] = activated
@@ -409,7 +449,7 @@ def pack_task_records_slice(home, prior: dict, *, now: float, borrow=None) -> di
     store = ConversationStore(root / "conversations", initialize=False)
     page = _Page(now, time.monotonic() + _TASK_RECORD_PACK_PAGE_MS / 1000, cursor["activated_ns"])
     try:
-        after, done = _discover(root, store, cursor.get("after", ""), page, held, None)
+        position, done = _discover(root, store, cursor.get("cursor") or {}, page, held, None)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         return rest_for(_TASK_RECORD_PACK_RETRY_SECONDS, getattr(exc, "code", None) or type(exc).__name__)
     counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0}
@@ -426,7 +466,7 @@ def pack_task_records_slice(home, prior: dict, *, now: float, borrow=None) -> di
         # 一轮走完：续点清零，到下一次宽限后的维护才再列目录。
         return {"activated_ns": cursor["activated_ns"], "resume_at": now + TURN_FILE_PACK_GRACE_SECONDS,
                 "pending": False, **counts}
-    return {"activated_ns": cursor["activated_ns"], "after": after, "pending": True, **counts}
+    return {"activated_ns": cursor["activated_ns"], "cursor": position, "pending": True, **counts}
 
 
 __all__ = [
