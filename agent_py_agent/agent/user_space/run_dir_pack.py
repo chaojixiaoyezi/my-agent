@@ -138,16 +138,17 @@ def _manifest(payload, relative):
 
 
 class _Snapshot:
-    """一户一个只读快照：同一次调用里的清单与正文都从这里读。"""
+    """一户一个只读快照：同一次调用里的清单与正文都从这里读。读者不等（读不了就按来源不可读报）；
+    激活时的放回要等（blocking），不让一次瞬时忙把新运行的启动变成失败。"""
 
-    def __init__(self, owner, stack):
+    def __init__(self, owner, stack, *, blocking=False):
         from ..local_storage.segment_store import SegmentStore
 
         k0 = _k0()
         self.owner_root = owner
         state = stack.enter_context(k0._owner(owner))
         ticket = k0._confirmed_file_row_ticket(state)
-        self.db = stack.enter_context(k0._file_row_snapshot(state, ticket, blocking=False))
+        self.db = stack.enter_context(k0._file_row_snapshot(state, ticket, blocking=blocking))
         if not k0._segment_schema_current(self.db):
             raise k0.OwnerStateError("OWNER_STATE_FR_SCHEMA_REQUIRED")
         self.scope = state.key
@@ -625,7 +626,7 @@ def restore_packed_run(root: str | Path) -> bool:
     owner, relative, _ = located
     try:
         with ExitStack() as stack:
-            snapshot = _Snapshot(owner, stack)
+            snapshot = _Snapshot(owner, stack, blocking=True)
             unit = snapshot.unit(relative)
             if unit is None:
                 return False

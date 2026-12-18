@@ -398,6 +398,25 @@ def test_a_crash_while_putting_a_run_back_leaves_nothing_in_place(env, monkeypat
     assert _files(trash) == []
 
 
+def test_a_busy_owner_state_does_not_stop_a_new_run(env, monkeypatch):
+    """本户已有打包运行后，每个新运行激活都要先查有没有它的包；只读快照一时忙（不等的读会失败）也不能让新运行
+    起不来：放回这一步等快照，不像读者那样立即报不可读。"""
+    from agent_py_agent.agent.user_space import owner_state
+
+    _run(env, 33)
+    assert _maintain(env)["packed_runs"] == 1
+    original = owner_state._file_row_snapshot
+
+    def busy(owner, ticket, *, blocking=True):
+        if not blocking:
+            raise BlockingIOError("owner_state snapshot busy")
+        return original(owner, ticket, blocking=blocking)
+
+    monkeypatch.setattr(owner_state, "_file_row_snapshot", busy)
+    task, root = _run(env, 34)
+    assert json.loads((root / "work" / "state.json").read_text())["task_id"] == task
+
+
 def test_an_idle_pass_adds_well_under_a_millisecond(env, monkeypatch):
     """100 拍空闲页（10 个已打包运行）：打包让一页多花的线程 CPU 中位数不到 1 毫秒。"""
     from agent_py_agent.agent.user_space import run_workspace_locks
