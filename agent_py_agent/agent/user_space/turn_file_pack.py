@@ -252,6 +252,7 @@ def _read_leaf(root, parts, name, now, activated_ns):
 def _json(data):
     try:
         payload = json.loads(data.decode("utf-8"))
+    # absent: 不是 UTF-8 的 JSON 就没有对象载荷；调用方见 None 不打包，原件留着
     except (UnicodeDecodeError, ValueError):
         return None
     return payload if isinstance(payload, dict) else None
@@ -583,6 +584,7 @@ def _write_page(root, page):
                     continue
                 try:
                     _retire_leaf(root, item, packed_stamp=None)
+                # absent: 有人正持着这把锁，它此刻不是孤儿锁；本页不退，下一轮再看
                 except BlockingIOError:
                     continue
                 counts["locks"] += 1

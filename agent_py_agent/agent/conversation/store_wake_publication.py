@@ -368,6 +368,7 @@ def settled_monitor_roots_unreferenced(storage, signal, *, should_yield):
             return not should_yield() and all(conn.execute(
                 "SELECT 1 FROM root_locators WHERE root=? AND wake_id=? LIMIT 1",
                 (root, signal.wake_signal_id)).fetchone() is None for root in roots)
+    # keep: monitor_referenced_or_index_unknown（调用方 store_ledger_retention 抛 _Keep，计入 protected）；索引读不了、忙或没升完就证明不了无人引用，原件留着
     except (OSError, sqlite3.Error, RecoverableRuntimeError):
         return False
 
@@ -508,6 +509,7 @@ def _try_remove_task_locator(storage: ConversationStorage, signal: WakeSignal, *
                 position.lstat()  # 清退需要该名字本身缺失，不能只看链接目标。
         except FileNotFoundError:
             continue
+        # keep: wake_locator_unconfirmed（非阻塞清退由 require_removed_task_locator 抛出，store_ledger_retention 计入 protected）；待处理位置读不了就不算已不在，定位和原件都留着
         except OSError:
             return False
         else:

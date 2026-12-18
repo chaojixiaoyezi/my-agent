@@ -257,6 +257,7 @@ def settle_daily_archive_locks(home, cursor, *, now, ports):
     root, owner = Path(home.root), Path(home.owner_home_dir)
     try:
         parts = owner.relative_to(root).parts
+    # keep: owner_unverified（下面计入 kept 后返回）；户主目录不在本根下就不认作规范户，不扫不删
     except ValueError:
         parts = ()
     canonical = ((len(parts) == 3 and parts[:2] == ("owners", "local")) or

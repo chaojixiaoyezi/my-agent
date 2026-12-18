@@ -147,6 +147,7 @@ class SegmentStore:
             return None
         try:
             return old, _verify_part(self.root, old)
+        # absent: 最新已发表片核不了（变了、摘要不符或读不了）就没有已证实可续写的尾部；新数据另开新片，旧片原样留待核对
         except (OSError, sqlite3.Error, ValueError, SegmentError):
             return None
 
