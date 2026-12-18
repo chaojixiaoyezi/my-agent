@@ -135,25 +135,31 @@ def parse_revision(revision: str) -> tuple[int, int, str] | None:
 
 
 def read_packed_turn_file(path: str | Path) -> TurnFile | None:
-    """只读本户 K0 快照里同一相对路径最新的打包版本；从未打包的户只多一次 lstat。"""
+    """只读本户 owner_state 快照里同一相对路径最新的打包版本。
+
+    原目录已不在（事实目录已按期退休、或从未有过该日目录）或本户从未打包过该流时只多一两次
+    stat。前台读不开 runtime.db：定位行按户键（目录身份+运行库身份）限定，换库读不到别户的行。
+    """
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+
     path = Path(path)
     located = _locate(path)
     if located is None:
         return None
     stream, root, relative = located
-    if not os.path.isdir(root / _SEGMENT_ROOT / "segments" / stream):
+    if not os.path.isdir(root / _SEGMENT_ROOT / "segments" / stream) or not path.parent.is_dir():
         return None
     try:
-        with k0._owner(root) as owner:
-            ticket = k0._confirmed_file_row_ticket(owner)
-            with k0._file_row_snapshot(owner, ticket, blocking=False) as db:
-                if not k0._segment_schema_current(db):
-                    return None
-                row = db.execute(_LATEST, (owner.key, stream, relative)).fetchone()
-                if row is None:
-                    return None
-                store = SegmentStore(root / _SEGMENT_ROOT, db, scope=owner.key, stream=stream)
-                record = store.read(relative, row[0])
+        with k0._owner(root) as owner, readonly_sqlite_connection(
+                owner.path, blocking=False, stable_wal_snapshot=True, require_private_directory=False) as db:
+            db.execute("BEGIN")
+            if not k0._segment_schema_current(db):
+                return None
+            row = db.execute(_LATEST, (owner.key, stream, relative)).fetchone()
+            if row is None:
+                return None
+            store = SegmentStore(root / _SEGMENT_ROOT, db, scope=owner.key, stream=stream)
+            record = store.read(relative, row[0])
     except (OSError, ValueError, KeyError, sqlite3.Error, k0.OwnerStateError, SegmentError) as exc:
         raise OSError(errno.EIO, f"TURN_FILE_PACKED_UNREADABLE: {type(exc).__name__}", str(path)) from exc
     meta = parse_revision(row[0])
