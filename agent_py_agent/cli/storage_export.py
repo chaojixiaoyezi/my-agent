@@ -43,6 +43,7 @@ _CAUSES = {
     "EXPORT_DOMAIN_UNREGISTERED": "该归并域已有数据但未安装导回器；保留当前版本，补齐对应导回器后重试。",
     "EXPORT_DOMAIN_CAPACITY_CHANGED": "原先核过容量的清单与冻结旧件不同；未放行，需重试同一批次并核实导回器。",
     "EXPORT_DOMAIN_K7_MIRROR_MISMATCH": "K7 创建根镜像与权威侧车不符；未重写原件。保留当前版本，按原件核对并修复镜像后重试。",
+    "EXPORT_READBACK_SOURCE_MISSING": "本机缺少可核实的 {release} 版代码，无法验证为它写回的文件；请保留当前版本。",
     "EXPORT_DOMAIN_READBACK": "该域未通过原版读取验证；保留当前版本并核对旧版读取器。",
     "EXPORT_DOMAIN_CONFLICT": "原文件与冻结内容不同，未覆盖；请保留两份资料。原件经核对恢复为冻结版本后可续作。",
     "EXPORT_DOMAIN_WATERMARK_CHANGED": "归并域身份、冻结水位或清单已变化；保留当前版本并核对原批次。",
@@ -122,8 +123,13 @@ def _failure_code(error):
     return type(error).__name__
 
 
+def _cause(code, release=None):
+    message = _CAUSES.get(code, "")
+    return message.format(release=release or "目标") if code == "EXPORT_READBACK_SOURCE_MISSING" else message
+
+
 def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None, gateway="unchanged",
-          pending=None, note="", retire=None, next_step="", capacity="", decision="", kept_temps=0, domain=None):
+          pending=None, note="", retire=None, next_step="", capacity="", decision="", kept_temps=0, domain=None, release=None):
     text = _MESSAGES.get(reason, "已完成。")
     payload = {"step": step, "reason": reason, "message": text}
     if code is not None:
@@ -147,12 +153,14 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
         if code == "capacity_insufficient":
             text = f"{capacity}（{code}）{status if gateway != 'unchanged' else ''}{batch}{note}"
         else:
-            text += f"{_CAUSES.get(code, '')}（{code}）{status}{batch}{note}{closing}"
+            text += f"{_cause(code, release)}（{code}）{status}{batch}{note}{closing}"
             if getattr(args, "package", None):
                 text += "本次未安装更新。"
         if domain is not None:
             payload["domain"] = domain
             text = f"{code} {domain}：{text}"
+        if code == "EXPORT_READBACK_SOURCE_MISSING" and release is not None:
+            payload["release"] = release
         payload.update(message=text, code=code, gateway=gateway, pending=pending)
     if receipt is not None:
         payload.update(receipt)
@@ -764,7 +772,7 @@ def _capacity_check(scope, *, pending=None, domain_errors=False):
     except Refusal as exc:
         if domain_errors:
             raise
-        detail = f"{exc.code} {exc.domain}：{_CAUSES[exc.code]}"
+        detail = f"{exc.code} {exc.domain}：{_cause(exc.code, exc.release)}"
         return detail, detail, None
     except Exception:
         plan = None
@@ -815,7 +823,7 @@ def rollback(args, *, prefix=None, expected=None):
         try:
             capacity_refusal, _, capacity_plan = _capacity_check(scope, pending=prior, domain_errors=True)
         except Refusal as exc:
-            _emit(args, "discover", "discover_failed", code=exc.code, domain=exc.domain, pending=prior)
+            _emit(args, "discover", "discover_failed", code=exc.code, domain=exc.domain, release=exc.release, pending=prior)
             return 1
         confirm_scope()
         if capacity_refusal:
@@ -970,6 +978,7 @@ def rollback(args, *, prefix=None, expected=None):
         _emit(args, step, reason, code=code, gateway=gateway, pending=pending, note=note, capacity=capacity_refusal,
               retire=exc if isinstance(exc, export.RetireBlocked) else None,
               domain=exc.domain if isinstance(exc, Refusal) else None,
+              release=exc.release if isinstance(exc, Refusal) else None,
               decision=exc.decision if isinstance(exc, export.TempAttemptsExhausted) else "")
         return 1
 

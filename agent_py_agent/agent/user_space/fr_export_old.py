@@ -11,10 +11,13 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import ClassVar
 
 from . import fr_export_state as journal
 
-_NAMES = dict(zip(journal._RELEASES, ('20261208.1', '20261217.1'), strict=True))
+
+class _FrozenSourceUnavailable(Exception):
+    """No local authenticated archive could be obtained; distinct from a reader/data mismatch."""
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,13 @@ class OldReader:
     intranet: Probe
     previous: Probe
     arguments: Callable  # (Source, exact release) -> JSON values; None is an explicit refusal.
+
+    # This is a property of the registered code, not a constructor/CLI/data option.
+    required_releases: ClassVar[tuple[str, ...]] = journal._RELEASES
+
+    def check_outputs(self, readers, source, domain):
+        for release in self.required_releases:
+            readers.check_release(source, domain, self, release)
 
     def probe(self, release):
         return self.intranet if release == journal._RELEASES[0] else self.previous
@@ -65,11 +75,13 @@ class FrozenReaders:
     def _tree(self, release):
         if release in self.trees:
             return self.trees[release]
+        repo = Path(__file__).resolve().parents[3]
+        if not (repo / '.git').exists():
+            raise _FrozenSourceUnavailable
         if self.scratch is None:
             self.scratch = tempfile.TemporaryDirectory(prefix='fr-export-readback-')
         parent = Path(self.scratch.name)
         tree = parent / release
-        tree.mkdir(mode=0o700)
         home = parent / 'home'
         home.mkdir(mode=0o700, exist_ok=True)
         tmp = parent / 'tmp'
@@ -77,33 +89,34 @@ class FrozenReaders:
         env = {'PATH': os.defpath, 'HOME': str(home), 'TMPDIR': str(tmp), 'MY_AGENT_HOME': str(home / 'data'),
                'PYTHONPATH': str(tree), 'PYTHONNOUSERSITE': '1', 'GIT_CONFIG_NOSYSTEM': '1',
                'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_NO_LAZY_FETCH': '1', 'GIT_TERMINAL_PROMPT': '0'}
-        repo = Path(__file__).resolve().parents[3]
-        if not (repo / '.git').exists():
-            raise ValueError('no local frozen release source')
-        bundle = parent / (release + '.tar')
-        with bundle.open('xb') as stream:
-            subprocess.run(['git', '-c', 'protocol.allow=never', 'archive', '--format=tar', release,
-                            'agent_py_agent/__init__.py', 'agent_py_agent/agent', 'agent_py_agent/cli',
-                            'agent_py_agent/config', 'agent_py_agent/vendor'], cwd=repo, env=env, check=True,
-                           stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.DEVNULL, timeout=90)
-        with tarfile.open(bundle, mode='r:') as archived:
-            if archived.pax_headers.get('comment') != release:
-                raise ValueError('unverified release')
-            archived.extractall(tree, filter='data')
-        bundle.unlink()
+        with tempfile.TemporaryFile(dir=parent) as stream:
+            try:
+                subprocess.run(['git', '-c', 'protocol.allow=never', 'archive', '--format=tar', release,
+                                'agent_py_agent/__init__.py', 'agent_py_agent/agent', 'agent_py_agent/cli',
+                                'agent_py_agent/config', 'agent_py_agent/vendor'], cwd=repo, env=env, check=True,
+                               stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.DEVNULL, timeout=90)
+            except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+                raise _FrozenSourceUnavailable from exc
+            stream.seek(0)
+            with tarfile.open(fileobj=stream, mode='r:') as archived:
+                if archived.pax_headers.get('comment') != release:
+                    raise ValueError('unverified release')
+                tree.mkdir(mode=0o700)
+                archived.extractall(tree, filter='data')
         self.trees[release] = tree, env
         return tree, env
 
     def check(self, source, domain, old_reader):
-        for release in journal._RELEASES:
-            self.check_release(source, domain, old_reader, release)
+        # The publishing path only accepts the mandatory two-release policy, never an optional reader.
+        journal.need(type(old_reader) is OldReader, 'REGISTRY', source.watermark.domain)
+        old_reader.check_outputs(self, source, domain)
 
     def check_release(self, source, domain, old_reader, release):
         name = source.watermark.domain
-        journal.need(release in _NAMES, 'READBACK', name)
+        journal.need(release in journal._RELEASE_NAMES, 'READBACK', name)
         try:
             probe = old_reader.probe(release)
-            journal.need(probe.module in domain.readers_for(_NAMES[release]), 'READBACK', name)
+            journal.need(probe.module in domain.readers_for(journal._RELEASE_NAMES[release]), 'READBACK', name)
             args = old_reader.arguments(source, release)
             journal.need(args is not None, 'READBACK', name)
             tree, env = self._tree(release)
@@ -113,5 +126,7 @@ class FrozenReaders:
                                    cwd=tree, env=env, input=request, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, timeout=90, check=False)
             journal.need(child.returncode == 0 and child.stdout == challenge.encode(), 'READBACK', name)
+        except _FrozenSourceUnavailable as exc:
+            raise journal.Refusal('READBACK_SOURCE_MISSING', name, missing_release=release) from exc
         except Exception as exc:
             raise journal.Refusal('READBACK', name) from exc

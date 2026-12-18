@@ -57,11 +57,11 @@ class Exporter:
 def registry(entries):
     result = {}
     for name, adapter in entries:
-        writer = type(adapter) is Exporter and all(callable(f) for f in (adapter.page, adapter.body))
+        writer = name != k7.DOMAIN and type(adapter) is Exporter and all(callable(f) for f in (adapter.page, adapter.body))
         observer = name == k7.DOMAIN and adapter is k7.EXPORTER
         need(name in catalog.DOMAINS and name not in result and (observer or writer)
              and type(adapter.version) is str and bool(adapter.version)
-             and type(adapter.old_reader) is OldReader and callable(adapter.old_reader.arguments)
+             and (observer or type(adapter.old_reader) is OldReader) and callable(adapter.old_reader.arguments)
              and all(type(p) is Probe and type(p.check) is str and p.check and type(p.module) is str
                      for p in (adapter.old_reader.intranet, adapter.old_reader.previous)), 'REGISTRY', name)
         result[name] = adapter
@@ -311,12 +311,11 @@ def _verify(source, schedule, fence, readers):
     with journal.session(source) as db:
         leaves = journal.leaf_seal(db, source.watermark, source.plan)
         need(leaves['count'] == nfiles, 'INCOMPLETE', name)
-    proof = 'done', {'plan': source.plan, 'releases': list(journal._RELEASES), 'leaves': leaves}
     saved = journal.get_intent(source, 'verified')
     if saved is None:
-        journal.put_intent(source, 'verified', None, proof)
+        journal.put_intent(source, 'verified', None, journal.verification_record(source.watermark, source.plan, leaves))
     else:
-        need(saved == proof, 'WATERMARK_CHANGED', name)
+        need(journal.matches_verification(saved, source.watermark, source.plan, leaves), 'WATERMARK_CHANGED', name)
     return kept
 
 

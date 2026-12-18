@@ -82,12 +82,13 @@ _RUN_LEAVES = ('state.json', 'run_workspace.json', 'task.yaml', 'timeline.jsonl'
                'collab/messages.jsonl', 'collab/findings.jsonl', 'refs/artifacts/manifest.json')
 _BLOB_LEAVES = ('blobs/tool_outputs/index.jsonl', 'blobs/tool_outputs/<physical_leaf>')
 # 这些域的键来自各族首次可信路由/业务索引。目录名或相同的 request_id 都不能替代这份归属。
+ROOT_LOCK_DOMAIN = 'w_root_lock'
 _DOMAINS = (
     Domain('w_short_body', 'store', ('record_id',), _BODIES, refs.SHORT_BODY, 'original_content_path',
            ('verified record + complete preview/hash', 'exact old content_path and bytes', 'old FTS/read coverage')),
     Domain('w_long_body', 'store', ('record_id',), _BODIES, refs.LONG_BODY, 'original_content_path',
            ('verified record + ordered body chunks', 'full bytes at original content_path', 'old FTS/read coverage')),
-    Domain('w_root_lock', 'workspace', ('guard_kind', 'root_anchor'),
+    Domain(ROOT_LOCK_DOMAIN, 'workspace', ('guard_kind', 'root_anchor'),
            _paths('workspace/subagents', '.creation-roots/<bucket>/<digest>', '.creation-roots/<bucket>/<digest>.lock',
                   '.create-subagents.guard', '.create-subagents.guard.lock', '.creation-exclusive-generation.lock'),
            refs.ROOT_LOCK, 'original_subagent_workspace',
