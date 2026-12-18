@@ -15,6 +15,12 @@ from agent_py_agent.agent.local_storage import records, short_body_export, short
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 
 
+@pytest.fixture(autouse=True)
+def _no_body_chunks(monkeypatch):
+    # 这些行只有完整预览正文，没有正文分块；意图登记连接是替身，不读分块表。
+    monkeypatch.setattr(short_body_export, "read_stored_body", lambda conn, row, **kwargs: None)
+
+
 @pytest.fixture
 def store(tmp_path):
     helpers = records.LocalStoreRecordMixin()
