@@ -33,7 +33,7 @@ from . import storage_rebind
 from .owner_state import Domain, OwnerStateError, Row, canonical_digest
 
 # 原名之外，最多登记八个独立新暂名；这是每项的持久重试上限。
-_EXPORT_TEMP_RETRY_LIMIT = 8
+_EXPORT_TEMP_RETRY_COUNT = 8
 
 
 @dataclass
@@ -427,7 +427,7 @@ def _attempt_name(base, attempt):
 
 
 def _attempt(temp, base):
-    return next((n for n in range(_EXPORT_TEMP_RETRY_LIMIT + 1) if temp == _attempt_name(base, n)), None)
+    return next((n for n in range(_EXPORT_TEMP_RETRY_COUNT + 1) if temp == _attempt_name(base, n)), None)
 
 
 def _intent(owner, ticket, spec, plans, token, phase):
@@ -552,7 +552,7 @@ def _next_candidate(owner, ticket, fd, plan, item, token, candidate):
     base = _temp_name(token, plan.grant.domain.name, item)
     where = (" WHERE domain=? AND source=? AND token=? AND temp_name=? AND candidate IS NULL AND reappeared=0")
     expected = (plan.grant.domain.name, item.name, token, candidate.temp)
-    if candidate.attempt == _EXPORT_TEMP_RETRY_LIMIT:
+    if candidate.attempt == _EXPORT_TEMP_RETRY_COUNT:
         with state._state(owner, ticket) as (db, _):
             _require(db.execute("SELECT 1 FROM export_targets" + where, expected).fetchone(), "MANIFEST_CHANGED")
         leaves = (_attempt_name(base, n) for n in range(candidate.attempt + 1))
@@ -643,7 +643,7 @@ def _install(owner, ticket, plan, item, token, candidate):
                         candidate = _stage(owner, ticket, fd, plan, item, token, candidate)
                     except (OSError, sqlite3.Error, OwnerStateError) as exc:
                         # 最后一个名字出生后写满，当次就说明上限。建件前失败、已登记件或身份拒绝仍报原错。
-                        if (candidate.attempt != _EXPORT_TEMP_RETRY_LIMIT or candidate.stamp is not None
+                        if (candidate.attempt != _EXPORT_TEMP_RETRY_COUNT or candidate.stamp is not None
                                 or (isinstance(exc, OwnerStateError) and not isinstance(exc.__cause__, sqlite3.Error))):
                             raise
                         remaining = _stat(fd, candidate.temp)

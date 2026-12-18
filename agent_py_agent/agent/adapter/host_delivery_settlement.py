@@ -23,9 +23,11 @@ from .feishu_receipt_policy import FEISHU_NATIVE_WINDOW_SECONDS, recipient_rejec
 _GRACE_SECONDS = 24 * 60 * 60
 # 暂时的本地资源占用不推进到下一次日审；沿现有分钟级维护节拍复查。
 _BUSY_RECHECK_SECONDS = 60
-# 每个物理域每页最多检查 64 个名字、25 毫秒；最后 4 毫秒留给已开始的原子提交和游标。
-_PAGE_ITEMS = 64
+# 每个物理域每页最多检查的名字数。
+_PAGE_NAME_COUNT = 64
+# 每个物理域每页的墙钟预算（秒）。
 _PAGE_SECONDS = 0.025
+# 页末留给已开始的原子提交和游标发布的秒数。
 _COMMIT_RESERVE_SECONDS = 0.004
 # 有界单条读取；更大/未知格式的证据始终保留。字节额度包含锁内复核、回执验证和旧件回读。
 _RECORD_BYTES = 64 * 1024
@@ -277,7 +279,7 @@ def _result(cursor, complete, items=0, size=0, removed=0):
     return dict(cursor=cursor, complete=complete, items=items, bytes=size, deleted_items=removed)
 
 
-def advance_page(io, root, cursor, now, *, items=_PAGE_ITEMS, size=8 * 1024 * 1024, deadline=None):
+def advance_page(io, root, cursor, now, *, items=_PAGE_NAME_COUNT, size=8 * 1024 * 1024, deadline=None):
     """One physical domain, one phase/page. Native cursor rechecks a mutated directory before declaring it complete."""
     if (not hasattr(os, 'O_NOFOLLOW') or os.open not in os.supports_dir_fd
             or os.unlink not in os.supports_dir_fd):
@@ -286,7 +288,7 @@ def advance_page(io, root, cursor, now, *, items=_PAGE_ITEMS, size=8 * 1024 * 10
     if _stamp(due) and due - _GRACE_SECONDS <= now < due:
         return _result(cursor, True)
     deadline = min(time.monotonic() + _PAGE_SECONDS, deadline if deadline is not None else math.inf)
-    count = min(_PAGE_ITEMS, items, size // (4 * _RECORD_BYTES))
+    count = min(_PAGE_NAME_COUNT, items, size // (4 * _RECORD_BYTES))
     if not count or time.monotonic() >= deadline - _COMMIT_RESERVE_SECONDS:
         return _result(cursor, False)
     phase = 'sent' if cursor.get('phase') == 'sent' else 'pending'

@@ -81,7 +81,7 @@ def install_output(source, output, identity, *, content, check):
             journal.put_intent(source, key, None, old)
         phase, saved = old
         journal.need(type(saved) is dict and saved.get('binding') == binding
-                     and type(saved.get('attempt')) is int and 0 <= saved['attempt'] <= legacy._EXPORT_TEMP_RETRY_LIMIT
+                     and type(saved.get('attempt')) is int and 0 <= saved['attempt'] <= legacy._EXPORT_TEMP_RETRY_COUNT
                      and phase in ('prepared', 'applied', 'done'), 'WATERMARK_CHANGED', mark.domain)
 
         def save(phase, **fields):
@@ -130,7 +130,7 @@ def install_output(source, output, identity, *, content, check):
                 # An interrupted write can have made this name, but did not record its identity.
                 # Never adopt or remove it. Recompute every deterministic alternative via 419.
                 legacy._private(scratch, 1)
-                if attempt >= legacy._EXPORT_TEMP_RETRY_LIMIT:
+                if attempt >= legacy._EXPORT_TEMP_RETRY_COUNT:
                     paths = [str(Path(output.relative).with_name(legacy._attempt_name(base, n)))
                              for n in range(attempt + 1) if legacy._stat(fd, legacy._attempt_name(base, n))]
                     raise legacy.TempAttemptsExhausted(paths)

@@ -31,7 +31,7 @@ _KEYS = frozenset(("schema_version", "task_id", "task_workspace", "rollup_json",
 # 旧派生指针的单件有效字节上限。
 _COMPACT_POINTER_MAX_FILE_BYTES = 64 * 1024
 # 每户单次最多检查的直接目录项。
-_COMPACT_POINTER_PAGE_NAMES = 128
+_COMPACT_POINTER_PAGE_ENTRIES = 128
 # 每户每页读取的总字节上限。
 _COMPACT_POINTER_PAGE_BYTES = 8 * 1024 * 1024
 # A measured call may finish after the deadline. Leave time for the write and the publisher.
@@ -43,7 +43,7 @@ _COMPACT_POINTER_PUBLISH_RESERVE_SECONDS = .002
 # 单个目录可持久化的正向意图大小，三目录共用原有游标额度。
 _COMPACT_POINTER_MAX_INTENT_BYTES = 2650
 # 每目录可记住的变化名称数，超额后保留该目录的剩余库存。
-_COMPACT_POINTER_MAX_VETOES = 8
+_COMPACT_POINTER_MAX_VETO_COUNT = 8
 
 
 def _unique(pairs):
@@ -224,7 +224,7 @@ def _veto(pos, name):
     veto = pos.setdefault("veto", [])
     if key not in veto:
         veto.append(key)
-    return len(veto) <= _COMPACT_POINTER_MAX_VETOES
+    return len(veto) <= _COMPACT_POINTER_MAX_VETO_COUNT
 
 
 def _plan(state, pos, opened, folder, names, deadline, result):
@@ -351,7 +351,7 @@ def _apply(req, state, pos, opened, folder, limit, deadline, result):
 
 
 def _page(req, state):
-    budget = req.budget.capped(items=_COMPACT_POINTER_PAGE_NAMES, size=_COMPACT_POINTER_PAGE_BYTES, ms=_COMPACT_POINTER_PAGE_MS)
+    budget = req.budget.capped(items=_COMPACT_POINTER_PAGE_ENTRIES, size=_COMPACT_POINTER_PAGE_BYTES, ms=_COMPACT_POINTER_PAGE_MS)
     limit = min(budget.max_items, budget.max_bytes // _COMPACT_POINTER_MAX_FILE_BYTES)
     deadline = budget.deadline - _COMPACT_POINTER_PUBLISH_RESERVE_SECONDS
     result = {"items": 0, "bytes": 0, "deleted_items": 0, "freed_bytes": 0}
