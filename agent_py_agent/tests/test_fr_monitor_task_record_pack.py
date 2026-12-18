@@ -956,12 +956,13 @@ def test_a_run_whose_workspace_link_is_already_packed_still_settles_through_the_
     # 先只走任务记录打包：链接、它的 JSON 锁和历史成员进本户月段；运行目录还没人动。
     pack = importlib.import_module(PACK)
     later = (runs.NOW + timedelta(days=1)).timestamp()
-    prior = {}
+    prior, packed = {}, 0
     for _ in range(8):
         prior = pack.pack_task_records_slice(env.home, prior, now=later)
+        packed += prior.get("packed", 0)  # 每页各报本页的数；忙机上一页可能在 40 ms 墙钟处收手，按整遍累计
         if not prior.get("pending"):
             break
-    assert prior.get("packed") == 1 and not link.exists() and root.exists(), prior
+    assert packed == 1 and not link.exists() and root.exists(), prior
     found = pack.read_packed_task_files((link,))
     assert set(found) == {link} and found[link].data == raw
     # 运行目录页凭打包件结算这一轮：整目录打包，不留 task_unverified。
