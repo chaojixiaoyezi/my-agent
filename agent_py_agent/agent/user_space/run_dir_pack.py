@@ -50,8 +50,8 @@ _DIRS = frozenset(("output", "work", "work/runtime", "work/agents", "work/logs",
                    "work/blobs", "work/blobs/tool_outputs"))
 # 一个运行目录最多检查的目录项；骨架只有 30 项左右，超过即不是纯骨架。
 _UNIT_MAX_ENTRIES = 64
-# 一页最多清理的回收站暂存目录数（页预算，待并入共享的维护页预算）。
 # measured: 12-18 07:2x, sweeping 8 skeleton leftovers took 61-206 ms (median 116) at load 50 on 18 cores
+# 一页最多清理的回收站暂存目录数（页预算，待并入共享的维护页预算）。
 _STAGING_SWEEP_MAX_DIRS = 8
 # 放回时先在回收站里搭整棵树（名字带这个前缀），再一次 rename 回原处。
 _RESTORE_PREFIX = "restore."
