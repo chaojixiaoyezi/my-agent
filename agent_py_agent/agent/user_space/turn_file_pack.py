@@ -5,8 +5,9 @@
 只留原件或已核的打包件；重跑按 (相对路径, 修订) 幂等，不重复追加。读者一律先读原件，缺失才读
 同一相对路径最新打包的版本；修订号带原元数据。
 
-只打包本户启用这一版存储之后才写的原件（owner_state meta 最早 imported_at，见 _activated_ns）；
-旧存量从不打包，原样留给新旧两版读。回退不导回：旧版看不到已打包的新回合，只报缺失（主人 12-17）。
+只打包本版首次建立的回合：运行事实里带本版写入的归属标记（runtime_fact_source.TURN_PACK_ORIGIN_KEY，
+建立后不变），上下文包跟随同请求的事实。旧版写的、或归属读不清的旧存量从不打包，原样留给新旧两版读；
+启用时刻（_activated_ns）只作预筛。回退不导回：旧版看不到已打包的新回合，只报缺失（主人 12-17）。
 """
 from __future__ import annotations
 
@@ -35,8 +36,6 @@ from .home_layout import safe_task_slug
 
 # 每轮上下文包与运行事实结算后，再等多久才由 owner 维护打包进本户月段并删除原件及其锁。
 TURN_FILE_PACK_GRACE_SECONDS = 3600
-# 上下文包找不到同请求的运行事实证明终态时，至少多久无写入才视为已结算。
-TURN_FILE_PACK_UNTRACKED_SECONDS = 24 * 3600
 # 每轮文件打包单页最多处理的文件数；一次维护一户只走一页，页小以压住单拍 CPU。
 _TURN_FILE_PACK_PAGE_FILES = 8
 # 每轮文件打包单页最多检查的目录项数（含锁和跳过项），到数即带续点交还。
@@ -291,24 +290,36 @@ def _fact_terminal(payload):
             and phase in _TERMINAL_FACT_PHASES)
 
 
+def _new_turn(payload):
+    """本版首次建立的回合：运行事实里带本版归属标记。旧版写的、或归属读不清的一律不打包。"""
+    from ..memory_archive.runtime_fact_source import TURN_PACK_ORIGIN, TURN_PACK_ORIGIN_KEY
+
+    return isinstance(payload, dict) and payload.get(TURN_PACK_ORIGIN_KEY) == TURN_PACK_ORIGIN
+
+
 def _held(payload, held):
     task_id = payload.get("task_id") if isinstance(payload, dict) else None
     return isinstance(task_id, str) and task_id in held
 
 
-def _bundle_settled(root, bundle, mtime_ns, now, held):
-    """终态证明：同请求运行事实（原件或打包件）为终态；否则（无事实或中断未收尾）须 24 小时无写入。保全任务不动。"""
+def _bundle_settled(root, bundle, page, held):
+    """同请求运行事实（原件或打包件）由本版建立且已终态才算结算；没有事实、归属不明、事实超过单件上限都留
+    原件。保全任务不动。这次关联读取记入本页目录项额度。"""
     scope = bundle.get("scope") if isinstance(bundle, dict) else None
     scope = scope if isinstance(scope, dict) else {}
     request_id = scope.get("request_id")
-    if _held(scope, held):
+    if _held(scope, held) or not isinstance(request_id, str) or not request_id:
         return False
-    if isinstance(request_id, str) and request_id:
-        fact = root.joinpath(*_FACT_PARTS, safe_id(request_id, default="run"), "task.json")
-        found = read_turn_file(fact)
-        if found is not None and _fact_terminal(_json(found.data) or {}):
-            return True
-    return mtime_ns <= (now - TURN_FILE_PACK_UNTRACKED_SECONDS) * 1_000_000_000
+    page.entries += 1
+    fact = root.joinpath(*_FACT_PARTS, safe_id(request_id, default="run"), "task.json")
+    try:
+        if fact.stat().st_size > k0._OWNER_STATE_MAX_BYTES:
+            return False
+    except FileNotFoundError:
+        pass
+    found = read_turn_file(fact)
+    payload = _json(found.data) if found is not None and len(found.data) <= k0._OWNER_STATE_MAX_BYTES else None
+    return payload is not None and _fact_terminal(payload) and _new_turn(payload)
 
 
 def _request_snapshot(name):
@@ -393,7 +404,7 @@ def _bundle_discover(root, after, page, held):
                     bundle = _json(read[1])
             except OSError:
                 read = None
-            if read is None or not _bundle_settled(root, bundle or {}, read[0].st_mtime_ns, page.now, held):
+            if read is None or not _bundle_settled(root, bundle or {}, page, held):
                 after = key
                 continue
             if not page.fits(read[1]):
@@ -427,7 +438,7 @@ def _fact_discover(root, after, page, held):
         except OSError:
             read = None
         payload = _json(read[1]) if read is not None else None
-        if payload is None or not _fact_terminal(payload) or _held(payload, held):
+        if payload is None or not _fact_terminal(payload) or _held(payload, held) or not _new_turn(payload):
             after = name
             continue
         if not page.fits(read[1]):
@@ -461,14 +472,23 @@ def _main_granted(root):
 
 
 def _activated_ns(root):
-    """本户启用这一版存储的时刻：已确认见证下 owner_state meta 最早的 imported_at（纳秒）。
+    """本户打包门已开（同 _write_page：已装版本已升代、无导回、本户 K0 见证已确认）时返回 owner_state meta
+    最早的 imported_at（纳秒），只作预筛：更早改过的原件不读。放行只看事实里的本版归属标记（_new_turn）。
 
-    见证在首个域导入时才发布（owner_state._activate），之前没有可打包的新回合；回退再升级沿用同一
-    owner_state，最早时刻不变。没有见证、没有行或读不了都返回 None，不打包。"""
-    with k0._owner(root) as owner:
-        ticket = k0._confirmed_file_row_ticket(owner)
-        with k0._file_row_snapshot(owner, ticket, blocking=False) as db:
-            row = db.execute("SELECT MIN(imported_at) FROM meta").fetchone()
+    门没开（例如只导入过别的 K0 域、还没装这一版）、没有行或读不了都返回 None，不打包。"""
+    from .local_store_short_body import _catchup_grant
+
+    try:
+        if not _main_granted(root):
+            return None
+        with k0._owner(root) as owner:
+            ticket = _catchup_grant(root, owner, require_ticket=True)
+            if not ticket or not ticket.published:
+                return None
+            with k0._file_row_snapshot(owner, ticket, blocking=False) as db:
+                row = db.execute("SELECT MIN(imported_at) FROM meta").fetchone()
+    except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError):
+        return None
     value = row[0] if row else None
     return int(value * 1_000_000_000) if type(value) in (int, float) and value > 0 else None
 

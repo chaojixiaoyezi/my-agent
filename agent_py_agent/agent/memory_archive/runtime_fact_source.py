@@ -27,6 +27,11 @@ from ..run_intent import _MAX_FACT_FILES, build_run_intent, run_intent_payload
 from ..run_intent_index import read_locator, update_locator
 from .runtime_workspace_outputs import run_intent_has_desired_outputs, runtime_desired_outputs
 
+# 本版首次建立的每轮运行事实带这条归属标记，写入后不再改；打包只认带标记的事实。旧版写的、或建立时
+# 读不清有无前件的事实都没有标记，永远留散件（主人 12-17：旧件只保证能读，不改成新格式）。
+TURN_PACK_ORIGIN_KEY = "turn_pack_origin"
+TURN_PACK_ORIGIN = "new_turn.v1"
+
 
 @dataclass(frozen=True)
 class RuntimeFactSourceRequest:
@@ -95,6 +100,8 @@ def write_runtime_fact_source(request: RuntimeFactSourceRequest) -> str:
         ensure_private_dir(root)
         previous = _read_json_dict(root / "task.json") if request.incremental else None
         fact_doc = _runtime_fact_payload(request, previous=previous)
+        if _turn_pack_origin(root / "task.json", previous):
+            fact_doc[TURN_PACK_ORIGIN_KEY] = TURN_PACK_ORIGIN
         if request.durable:
             _write_json_atomic(root / "task.json", fact_doc)
         elif _progress_unchanged(root, _fact_text(fact_doc)):
@@ -166,7 +173,10 @@ def write_approved_runtime_fact_source(request: ApprovedRuntimeFactSourceRequest
     root = request.root / "memory_archive" / "runtime_facts" / _safe_id(request.fact_id)
     with locked_json_path(_runtime_fact_fence_path(root.parent)):
         ensure_private_dir(root)
-        payload = _approved_fact_payload(request, _read_json_dict(root / "task.json"))
+        previous = _read_json_dict(root / "task.json")
+        payload = _approved_fact_payload(request, previous)
+        if _turn_pack_origin(root / "task.json", previous):
+            payload[TURN_PACK_ORIGIN_KEY] = TURN_PACK_ORIGIN
         _write_json_atomic(root / "task.json", payload)
         update_locator(root.parent, root.name, payload, limit=_MAX_FACT_FILES)
     return str(root)
@@ -382,6 +392,22 @@ def _read_json_dict(path: Path) -> dict[str, Any]:
     except (UnicodeError, json.JSONDecodeError):
         return {}
     return payload if isinstance(payload, dict) else {}
+
+
+# LLM: 归属只在本版首次建这份事实时记下；之后续写、终态、批准、恢复都沿用原事实的有无（旧版写的永远没有）。
+#   原件与打包件都没有才算首次；前件读不清（忙、坏件、读错）不记，宁可留散件。
+# 函数用途: 判断这次写出的事实是否带本版归属标记。
+def _turn_pack_origin(path: Path, previous: dict[str, Any] | None) -> bool:
+    from ..user_space import TurnFileSource
+
+    if not previous:
+        try:
+            previous = json.loads(TurnFileSource(path).read_bytes().decode("utf-8"))
+        except FileNotFoundError:
+            return True
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return False
+    return isinstance(previous, dict) and previous.get(TURN_PACK_ORIGIN_KEY) == TURN_PACK_ORIGIN
 
 
 # LLM: 原件缺失时只有“确实没有打包件”才算空前像；打包件忙或读不了在同一次写里只重试一次，仍读不清就

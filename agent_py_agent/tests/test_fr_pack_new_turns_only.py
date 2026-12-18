@@ -27,6 +27,8 @@ from agent_py_agent.agent.memory_archive.compact_work_state.run_intent_sources i
     _run_intent_from_task_json_report,
 )
 from agent_py_agent.agent.memory_archive.runtime_fact_source import (
+    TURN_PACK_ORIGIN,
+    TURN_PACK_ORIGIN_KEY,
     RuntimeFactSourceRequest,
     write_runtime_fact_source,
 )
@@ -110,6 +112,16 @@ def _turn(env, index, *, phase="final"):
     return Path(result.json_path), Path(result.markdown_path), env.root / "memory_archive/runtime_facts" / request
 
 
+def _old_turn(env, index):
+    """更新前旧版写的回合：同样的三份正文和锁，只是事实里没有本版归属标记（旧版不写它）。"""
+    turn = _turn(env, index)
+    task = turn[2] / "task.json"
+    payload = json.loads(task.read_text())
+    assert payload.pop(TURN_PACK_ORIGIN_KEY) == TURN_PACK_ORIGIN
+    task.write_text(json.dumps(payload))
+    return turn
+
+
 def _leaves(turns):
     """每轮 6 个：JSON、Markdown、task.json 及各自的锁。"""
     found = []
@@ -157,7 +169,7 @@ def _segments(root):
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_only_turns_written_after_activation_are_packed(tmp_path, channel):
     env = _home(tmp_path, channel)
-    old = [_turn(env, index) for index in range(10)]
+    old = [_old_turn(env, index) for index in range(10)]
     old_leaves = _leaves(old)
     old_before = _stat(old_leaves)
     assert all(old_before.values())
@@ -203,7 +215,7 @@ def test_old_stock_pass_is_bounded_and_idle_ticks_cost_under_a_millisecond(tmp_p
     from agent_py_agent.agent.user_space.turn_file_pack import pack_turn_files_slice
 
     env = _home(tmp_path, channel)
-    old = [_turn(env, index) for index in range(60)]
+    old = [_old_turn(env, index) for index in range(60)]
     old_before = _stat(_leaves(old))
     time.sleep(0.01)
     _activate(env)
@@ -238,7 +250,7 @@ class _Killed(BaseException):
 @pytest.mark.parametrize("stage", ["after_append", "before_unlink", "after_unlink"])
 def test_crash_at_each_step_then_rerun_keeps_old_stock_and_packs_once(tmp_path, monkeypatch, channel, stage):
     env = _home(tmp_path, channel)
-    old = [_turn(env, index) for index in range(2)]
+    old = [_old_turn(env, index) for index in range(2)]
     old_before = _stat(_leaves(old))
     time.sleep(0.01)
     _activate(env)
@@ -439,8 +451,7 @@ def test_rollback_hides_packed_new_turns_and_reupdate_reads_everything(tmp_path,
     assert _readers(env, new) == new_readers
     for key in (*[k for keys in old_keys for k in keys], *between):
         assert (env.root / key).is_file()
-    # 再维护：K0 仍记着导回时打包暂停（storage_fence），回退期间写的回合留原件；K0 重新导入后它们晚于
-    # 首次启用，按新回合打包。两种情况新版都逐字节读回；旧存量始终不动。
+    # 再维护：回退期间旧版写的回合没有本版归属标记，永远留原件；新版逐字节读回；旧存量始终不动。
     _maintain(env, time.time() + 2 * GRACE + 120)
     assert _stat(old_leaves) == old_before
     # 新版逐字节读回：已打包的新回合，和回退期间旧版写的回合（无论此时已打包还是仍是原件）。
