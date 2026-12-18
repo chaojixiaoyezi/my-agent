@@ -1362,12 +1362,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         scope = None
         offset = 0
         checked = False
-        # A full, no-follow digest already taken on a cold generation is itself a byte
-        # proof. Never promote a read that began hot just because its last chunk is cold.
-        cold_read = True
         while True:
             current_scope = "settled" if reference_pins._is_settled(stamp) else self.contents["pass_token"]
-            cold_read &= current_scope == "settled"
             if verifying and scope is not None and scope != current_scope:
                 offset = 0
                 digest = hashlib.sha256()
@@ -1424,8 +1420,6 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self._remember_file_position(path, verifying, stamp, offset, complete=True)
         if verifying:
             self._remember_scope(path, scope)
-        elif cold_read:
-            self.post_scopes[path] = "settled"
 
     def _read(self, path):
         chunks = []
@@ -1804,7 +1798,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 elif path in self.verified_leaves:
                     pass  # 已在本轮目录页真实stat后立即完成。
                 elif stamp is not None and self.post_scopes.get(path) != "settled":
-                    # 没有完整冷态字节证明（如热转冷），仍须真实复读，不能只信相同stat。
+                    # Parsing pins supplies their baseline, not independent confirmation. Verify this
+                    # generation once; later callers reuse the confirmed cold digest and commit sweep.
                     yield from self._verify_source(path)
                 elif (path in self.metadata_checks
                       and self.metadata_checks[path][1] is self.contents["pass_token"]):
@@ -6253,7 +6248,12 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
         # complete publication only after the same fresh commit proof; unresolved/hot
         # units and outstanding retirements still need the full settlement machinery.
         mixed_roots = snapshot.requested_roots != roots
-        batched = batch is not None and snapshot.value is not None and (
+        # No execution batch has checked a planner publication yet. Do not attempt its
+        # synchronous whole-owner shortcut when even the known source count is larger
+        # than the remaining entry budget; advance the resumable verifier instead.
+        inherited_fits = (snapshot.verified_batch is not None
+                          or len(snapshot.sources) <= budget.max_entries - budget.entries)
+        batched = batch is not None and snapshot.value is not None and inherited_fits and (
             snapshot._roots_published(roots, config) if mixed_roots else
             snapshot.verified_batch is batch or snapshot._can_commit_new_batch(config))
         if batched:
