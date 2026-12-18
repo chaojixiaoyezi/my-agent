@@ -320,7 +320,13 @@ def read_scoped_fact_text(path: Path, workspace: Path) -> str:
     snapshot = read_bytes_snapshot_beneath(workspace, path.absolute().relative_to(workspace).parts,
                                            max_bytes=_AGENT_STATE_MAX_BYTES)
     if snapshot is None:
-        raise FileNotFoundError(path)
+        from ..user_space.turn_file_pack import read_packed_turn_file
+
+        # 原件已结算打包的运行事实读月段原字节；其它文件缺失照旧。
+        packed = read_packed_turn_file(path)
+        if packed is None:
+            raise FileNotFoundError(path)
+        return packed.data.decode("utf-8")
     return snapshot.content.decode("utf-8")
 
 

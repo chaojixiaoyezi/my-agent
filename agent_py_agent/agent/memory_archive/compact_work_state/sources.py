@@ -306,7 +306,11 @@ def _test_payload(source: dict[str, Any], *, partial_source: bool) -> dict[str, 
 
 
 def _candidate_files(root: Path, file_names: tuple[str, ...]) -> list[Path]:
-    return [candidate for name in file_names if (candidate := root / name).is_file()]
+    from ...user_space.turn_file_pack import TurnFileSource
+
+    # 运行事实 task.json 结算后可能只在本户月段里；同一路径照旧作为来源。
+    return [candidate for name in file_names if (candidate := root / name).is_file()
+            or (name == "task.json" and not candidate.exists() and TurnFileSource(candidate).exists())]
 
 
 def _items_from_file(path: Path, json_keys: tuple[str, ...], *, reader: Callable | None = None,
@@ -387,10 +391,20 @@ def _read_json_dict(path: Path, *, reader: Callable | None = None) -> dict[str, 
     try:
         if reader is not None:
             return reader(path)
-        payload = read_agent_state_payload(path) if path.name == "task.json" else json.loads(path.read_text(encoding="utf-8"))
+        payload = _task_json_payload(path) if path.name == "task.json" else json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return {}
     return payload if isinstance(payload, dict) else {}
+
+
+def _task_json_payload(path: Path) -> object:
+    from ...user_space.turn_file_pack import read_packed_bytes
+
+    try:
+        return read_agent_state_payload(path)
+    except FileNotFoundError:
+        # 原件已结算打包的运行事实：读月段原字节；其它 task.json 仍按缺失处理。
+        return json.loads(read_packed_bytes(path).decode("utf-8"))
 
 
 def read_scoped_task_state(path: Path, workspace: Path) -> dict[str, Any]:

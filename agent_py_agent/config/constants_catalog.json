@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2130,
+  "count": 2138,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15722,6 +15722,62 @@
       "unit": "条",
       "category": "其它",
       "description": "每条凭据保留的最近使用记录条数上限，超出丢弃最旧，365 天运行也不会无界增长。"
+    },
+    {
+      "name": "TURN_FILE_PACK_GRACE_SECONDS",
+      "file": "agent_py_agent/agent/user_space/turn_file_pack.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "每轮上下文包与运行事实结算后，再等多久才由 owner 维护打包进本户月段并删除原件及其锁。"
+    },
+    {
+      "name": "TURN_FILE_PACK_UNTRACKED_SECONDS",
+      "file": "agent_py_agent/agent/user_space/turn_file_pack.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": "上下文包找不到同请求的运行事实证明终态时，至少多久无写入才视为已结算。"
+    },
+    {
+      "name": "_TURN_FILE_PACK_PAGE_ENTRIES",
+      "file": "agent_py_agent/agent/user_space/turn_file_pack.py",
+      "value": 256,
+      "unit": "条",
+      "category": "其它",
+      "description": "每轮文件打包单页最多检查的目录项数（含锁和跳过项），到数即带续点交还。"
+    },
+    {
+      "name": "_TURN_FILE_PACK_PAGE_FILES",
+      "file": "agent_py_agent/agent/user_space/turn_file_pack.py",
+      "value": 16,
+      "unit": "个文件",
+      "category": "其它",
+      "description": "每轮文件打包单页最多处理的文件数；一次维护一户只走一页。"
+    },
+    {
+      "name": "_TURN_FILE_PACK_PAGE_MS",
+      "file": "agent_py_agent/agent/user_space/turn_file_pack.py",
+      "value": 40,
+      "unit": "毫秒",
+      "category": "其它",
+      "description": "每轮文件打包单页发现阶段的墙钟预算；用尽即不再取新文件。"
+    },
+    {
+      "name": "_TURN_FILE_PACK_RETRY_SECONDS",
+      "file": "agent_py_agent/agent/user_space/turn_file_pack.py",
+      "value": 300,
+      "unit": "秒",
+      "category": "重试",
+      "description": "每轮文件打包一页失败（忙、身份变化等）后，本户等多久再试同一续点。"
+    },
+    {
+      "name": "_TURN_FILE_PACK_TAILS_COUNT",
+      "file": "agent_py_agent/agent/user_space/turn_file_pack.py",
+      "value": 4096,
+      "unit": "个",
+      "category": "其它",
+      "description": "进程内可续写尾片的最多户流数；超出整体丢弃，代价只是下次新开一片。"
     },
     {
       "name": "_MAX_FACT_FILE_BYTES",

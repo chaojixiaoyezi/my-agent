@@ -86,8 +86,10 @@ def _tool_index_window(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     window = {"index_paths": tuple(Path(item) for item in marks)} if exact else {}
     if not isinstance(marks, dict):
         return window
+    from .turn_file_pack import turn_file_mtime_ns
+
     try:
-        since = since if type(since) is int else path.stat().st_mtime_ns
+        since = since if type(since) is int else turn_file_mtime_ns(path)
     except OSError:
         return window
     payload["tool_index_since_ns"] = since
@@ -99,7 +101,10 @@ def _has_scope(scope: dict[str, str]) -> bool:
 
 
 def _read_bundle_report(path: Path) -> JsonObjectReadReport:
-    return read_json_object_report(path, context="context_bundle_artifacts.context_bundle")
+    from .turn_file_pack import TurnFileSource
+
+    # 长回合收尾时本包可能已结算打包：原件缺失读月段原字节，回写仍落回原路径。
+    return read_json_object_report(TurnFileSource(path), context="context_bundle_artifacts.context_bundle")
 
 
 # LLM: 回写快照必须与首写同口径（私有 0600、temp+replace 原子），崩溃不留下半截 JSON；返回文本供 latest 复用。

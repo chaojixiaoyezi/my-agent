@@ -44,6 +44,9 @@ STREAM_POLICIES = MappingProxyType({
     "run_facts": StreamPolicy("month", STREAM_OWNER_LARGE_MAX_BYTES, "sqlite3"),
     "subagent_results": StreamPolicy("month", STREAM_OWNER_LARGE_MAX_BYTES, "sqlite3"),
     "search_events": StreamPolicy("month", STREAM_OWNER_LARGE_MAX_BYTES),
+    # 结算后打包的每轮上下文包（JSON/MD）与运行事实 task.json：原相对路径、权限、mtime 都在修订号里。
+    "context_bundle": StreamPolicy("month", STREAM_OWNER_LARGE_MAX_BYTES),
+    "runtime_fact": StreamPolicy("month", STREAM_OWNER_LARGE_MAX_BYTES),
     "usage": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),
     "audit": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),
     "raw_memory_events": StreamPolicy("month", STREAM_OWNER_SMALL_MAX_BYTES),

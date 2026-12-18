@@ -55,14 +55,18 @@ __all__ = ["compact_context_bundle_match", "context_bundle_match_allows_attach"]
 def load_main_context_bundle_ref(workspace: str | Path, ref: str | Path | None) -> dict[str, Any]:
     if not ref:
         return _empty_payload("")
+    from ..user_space.turn_file_pack import TurnFileSource
+
     path = _resolve_ref(workspace, ref)
-    if not path.exists():
+    # 结算后打包的包：原件缺失时读本户月段里同一相对路径的原字节。
+    source = TurnFileSource(path)
+    if not source.exists():
         return {
             **_empty_payload(str(path)),
             "error": "missing_context_bundle",
             "load_error": _load_error(path, FileNotFoundError(str(path))),
         }
-    report = read_json_object_report(path, context="compact_context_bundle.main_context_bundle")
+    report = read_json_object_report(source, context="compact_context_bundle.main_context_bundle")
     if report.load_error:
         return {**_empty_payload(str(path)), "error": _bundle_error_code(report.load_error), "load_error": report.load_error}
     return _summary_payload(path, report.payload)
@@ -152,8 +156,16 @@ def _resolve_ref(workspace: str | Path, ref: str | Path) -> Path:
 
 
 def _safe_size(path: Path) -> int:
+    from ..user_space.turn_file_pack import read_packed_turn_file
+
     try:
         return path.stat().st_size
+    except FileNotFoundError:
+        try:
+            packed = read_packed_turn_file(path)
+        except OSError:
+            return 0
+        return len(packed.data) if packed is not None else 0
     except OSError:
         return 0
 

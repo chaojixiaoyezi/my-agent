@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from ..agent.common.json_io import read_json_object_report
 from ..agent.user_space.context_bundle import latest_main_context_bundle_path
@@ -38,7 +37,9 @@ def _cmd_context_bundle_latest(args) -> int:
 def _latest_payload(path: str) -> dict:
     if not path:
         return {"ok": False, "status": "missing_context_bundle", "path": "", "scope": {}, "self_check": {}}
-    report = read_json_object_report(Path(path), context="cli.context_bundle.latest.read")
+    from ..agent.user_space.turn_file_pack import TurnFileSource
+
+    report = read_json_object_report(TurnFileSource(path), context="cli.context_bundle.latest.read")
     data = report.payload
     if not data:
         payload = {"ok": False, "status": "invalid_context_bundle", "path": path, "scope": {}, "self_check": {}}

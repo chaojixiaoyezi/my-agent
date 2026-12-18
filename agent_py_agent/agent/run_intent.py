@@ -202,9 +202,19 @@ def _runtime_fact_dirs(workspace_root: Path, fact_roots: list[Path] | None) -> l
 # 函数用途: 读取一个准确事实文件，缺失/坏内容仍给原结构化诊断。
 def _runtime_fact_payload(path: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
     try:
-        descriptor = open_readonly_file_beneath(path.parent.parent, (path.parent.name, path.name))
-        with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
-            payload = json.load(handle)
+        try:
+            descriptor = open_readonly_file_beneath(path.parent.parent, (path.parent.name, path.name))
+        except FileNotFoundError:
+            # 已结算打包的事实：原件缺失时读本户月段里同一相对路径的原字节；都没有仍报原缺失。
+            from .user_space.turn_file_pack import read_packed_turn_file
+
+            packed = read_packed_turn_file(path)
+            if packed is None:
+                raise
+            payload = json.loads(packed.data.decode("utf-8"))
+        else:
+            with os.fdopen(descriptor, "r", encoding="utf-8") as handle:
+                payload = json.load(handle)
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         return {}, _load_error(exc, path)
     if not isinstance(payload, dict):

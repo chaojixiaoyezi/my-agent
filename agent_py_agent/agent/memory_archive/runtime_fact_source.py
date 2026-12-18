@@ -368,9 +368,12 @@ def _value_strings(value: Any) -> list[str]:
 
 
 def _read_json_dict(path: Path) -> dict[str, Any]:
+    from ..user_space.turn_file_pack import TurnFileSource
+
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        # 已结算打包的事实再续写时，以打包件原字节为上一版，回写仍落回原路径。
+        payload = json.loads(TurnFileSource(path).read_bytes().decode("utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return {}
     return payload if isinstance(payload, dict) else {}
 

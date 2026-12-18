@@ -2493,6 +2493,17 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             state['candidate_read_index'] = report
             state['continuation_pending'] |= report['pending']
 
+    # 结算满宽限的每轮上下文包和运行事实打包进本户月段；一拍一页，自带升代门、保全和休息期。
+    def advance_turn_file_pack(state):
+        if not state_locked:
+            return
+        from .turn_file_pack import pack_turn_files_slice
+
+        prior = previous.get('storage_maintenance', {}).get('turn_file_pack', {})
+        report = pack_turn_files_slice(home, prior, now=float(now))
+        state['turn_file_pack'] = report
+        state['continuation_pending'] |= report['pending']
+
     pressure = _owner_pressure(home)
     order = (LANE_EVICTION_ORDER + tuple(kind.kind for kind in registry if kind.kind not in LANE_EVICTION_ORDER)
              if pressure and pressure.get('level') in ('high', 'critical') else None)
@@ -2745,6 +2756,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         state['projection_check_pending'] = sorted(projection_check_only & set(state['pending_kinds']))
         advance_creation_root_retirement(state)
         advance_candidate_read_index(state)
+        advance_turn_file_pack(state)
         return state
     if not state_locked:
         with CoreStateIO.maintenance.writer(_maintenance_state_path(home.owner_home_dir), lock=locked_json_path):
@@ -2998,6 +3010,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     state['deletion_enabled'] = False
     advance_creation_root_retirement(state)
     advance_candidate_read_index(state)
+    advance_turn_file_pack(state)
     return state
 
 

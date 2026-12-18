@@ -30,7 +30,9 @@ def compact_run_intent_payload(roots: list[Path], *, reader: Callable | None = N
 
 
 def _run_intent_from_task_json_report(path: Path, *, reader: Callable | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    if not path.exists():
+    from ...user_space.turn_file_pack import TurnFileSource
+
+    if not TurnFileSource(path).exists():
         return {}, None
     if reader is None:
         payload, load_error = _read_task_json_payload_report(path)
@@ -46,8 +48,17 @@ def _run_intent_from_task_json_report(path: Path, *, reader: Callable | None = N
 
 
 def _read_task_json_payload_report(path: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    from ...user_space.turn_file_pack import read_packed_turn_file
+
     try:
-        payload = read_agent_state_payload(path)
+        try:
+            payload = read_agent_state_payload(path)
+        except FileNotFoundError:
+            # 已结算打包的运行事实：原件缺失时读本户月段原字节；都没有仍报原缺失。
+            packed = read_packed_turn_file(path)
+            if packed is None:
+                raise
+            payload = json.loads(packed.data.decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
         return {}, _task_json_load_error(exc, path)
     if not isinstance(payload, dict):

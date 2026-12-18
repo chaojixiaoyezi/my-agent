@@ -55,6 +55,7 @@ from ..io.sqlite_scope import (
     sqlite_connection_scope,
     sqlite_owner_lane,
 )
+from ..local_storage.segment_store import _SCHEMA as _SEGMENT_DDL
 from ..runtime_db.repository import RuntimeRepository
 from ..runtime_db.schema import runtime_db_path
 from ..runtime_db.storage_generation import EXPORT_TOKEN_KEY, storage_headers
@@ -63,6 +64,8 @@ from .owner_state_row_schema import DDL as _FR_DDL
 _LOG = logging.getLogger(__name__)
 _FILE = "owner_state.sqlite3"
 _FR_FINGERPRINT = schema_fingerprint(("owner_state.file_rows.v1", _FR_DDL))
+# 第 2 步：本户月段目录与定位表（segment_store 原 DDL），与文件行共用 fr_schema 盖章。
+_SEGMENT_FINGERPRINT = schema_fingerprint(("owner_state.segments.v1", _SEGMENT_DDL))
 _PREPARE = "owner_state_preparing"
 _WITNESS = "owner_state_epoch"
 _MISSING = "OWNER_STATE_MISSING_WITH_WITNESS"
@@ -768,6 +771,32 @@ def _install_file_row_step(db):
         return False
     _create_file_row_tables(db)
     db.execute("INSERT INTO fr_schema(step,fingerprint) VALUES(1,?)", (_FR_FINGERPRINT,))
+    return True
+
+
+def _segment_schema_current(db):
+    """月段目录是文件行之后的独立第 2 步；缺席返回 False，指纹不符拒绝，不给未知结构盖章。"""
+    if not _file_row_schema_current(db):
+        return False
+    row = db.execute("SELECT fingerprint FROM fr_schema WHERE step=2").fetchone()
+    if row is None:
+        return False
+    if row != (_SEGMENT_FINGERPRINT,):
+        raise OwnerStateError("OWNER_STATE_FR_SCHEMA_MISMATCH", detail="未改动；须核实本户已记录的月段结构版本后再安装。")
+    return True
+
+
+def _install_segment_step(db):
+    # 只由后台打包在已持写票的同一事务内安装；读路径和前台从不建表。
+    if not db.in_transaction:
+        raise OwnerStateError("OWNER_STATE_FR_TRANSACTION_REQUIRED")
+    if not _file_row_schema_current(db):
+        raise OwnerStateError("OWNER_STATE_FR_SCHEMA_REQUIRED")
+    if _segment_schema_current(db):
+        return False
+    for statement in _SEGMENT_DDL:
+        db.execute(statement)
+    db.execute("INSERT INTO fr_schema(step,fingerprint) VALUES(2,?)", (_SEGMENT_FINGERPRINT,))
     return True
 
 
