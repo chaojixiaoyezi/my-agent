@@ -1773,8 +1773,12 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False, 
         if prepare is not None:
             # This call has NO authority to delete or publish. Re-read inside
             # BEGIN IMMEDIATE: the scheduling probe can be out of date.
+            phase = job.get("phase", "reset")
+            result["_index_more"] = phase == "reset" or phase == "scan" and job["position"] < job["upper_rowid"]
             prepare.slice_end = min(prepare.deadline - 0.002, time.monotonic() + 0.008)
-            if not prepare.can_work() or job.get("phase", "reset") not in {"reset", "scan"}:
+            if (not prepare.can_work() or phase not in {"reset", "scan"}
+                    or prepare.resume_only and (job.get("revision") != _DERIVED_STEP_REVISION
+                                                or plan.cutoff < job["cutoff"])):
                 result.update(reason_code="LOCAL_STORE_PROJECTION_WAIT", cursor={
                     "phase": job.get("phase", "reset"), "position": job.get("position", 0)})
                 return False
@@ -1809,8 +1813,7 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False, 
                 result["scanned"], remaining = _derived_step_reset(conn, limit)
             else:
                 remaining = not _switch_derived_index(conn)
-                if remaining:
-                    _drain_derived_spares(conn, prepare.fetch)
+                advanced = not remaining or _drain_derived_spares(conn, prepare.fetch)
                 # Make the switch a short self-contained transaction. Published
                 # windows must observe the schema AFTER its two b-tree swaps.
                 current = _derived_window(store, conn, job)
@@ -1824,7 +1827,7 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False, 
             if prepare is not None:
                 job["signature"] = ""
                 _derived_step_save(conn, job, result)
-                result["reset_step"] = True
+                result.update(reset_step=advanced, _index_more=remaining or job["position"] < job["upper_rowid"])
                 return False
         # The frozen scan itself consumes its dirty IDs under BEGIN IMMEDIATE.
         # A later publication behind the cursor still enters the FIFO. Do not
@@ -1911,6 +1914,8 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False, 
             result.update(reason_code="LOCAL_STORE_PROJECTION_PENDING",
                           next_action="保留记录和正文；下拍继续按顺序核对新增及变更记录。")
         _derived_step_save(conn, job, result)
+        if prepare is not None:
+            result["_index_more"] = job["phase"] == "scan" and job["position"] < job["upper_rowid"]
         if before is None:
             return False
         after = _projection_state(conn)
@@ -2018,14 +2023,15 @@ class _DerivedPrepPage:
     idle: object
     slice_end: float = 0.0
     fetch: int = 96
+    resume_only: bool = False
 
     def can_work(self):
         return time.monotonic() < min(self.deadline, self.slice_end) and self.idle()
 
 
-def prepare_derived_index(store, now, *, deadline, idle):
+def prepare_derived_index(store, now, *, deadline, idle, resume_only=False):
     """Non-publishing owner maintenance. Each transaction yields the original mutation lock."""
-    page = _DerivedPrepPage(deadline, idle)
+    page = _DerivedPrepPage(deadline, idle, resume_only=resume_only)
     # Resolve only the managed database parent. The row walk checks files/ and
     # each existing child without following links; its key is then plain text.
     if store.files_dir != store.root / "files" or not store.root.is_absolute():
@@ -2049,9 +2055,11 @@ def prepare_derived_index(store, now, *, deadline, idle):
                 raise
             break
         total += result["scanned"]
-        if not result["scanned"] or result.get("reset_step") or result.get("reason_code"):
+        if not result["scanned"] or not result.get("_index_more") or result.get("reason_code"):
             break
-    return {**result, "scanned": total, "partial": True}
+    more = (bool(total or result.get("reset_step")) and result.get("_index_more") is True
+            and result.get("reason_code") != "LOCAL_STORE_PROJECTION_REQUIRES_PINS")
+    return {**result, "scanned": total, "partial": True, "_index_more": more}
 
 
 # 只读核对旧短正文。样本不是删除许可；旧读者打开文件时没有参与写端的互斥。
