@@ -387,7 +387,7 @@ def read_packed_compact(compact_root, parts, *, max_bytes=None):
     try:
         key = compact_pack_key(tuple(parts))
         scope = compact_pack_scope(root.parent, parts[1])
-    except OSError:
+    except OSError:  # absent: 上面只校验键和路径布局；此输入没有规范归档键，尚未访问磁盘。
         return None
     if root.name != 'compact' or not os.path.lexists(root.parent / 'segments' / COMPACT_PACK_STREAM):
         return None

@@ -161,13 +161,9 @@ def _safe_size(path: Path) -> int:
     try:
         return path.stat().st_size
     except FileNotFoundError:
-        try:
-            packed = read_packed_turn_file(path)
-        except OSError:
-            return 0
+        # 备用读口以 None 表示确实没有副本；其余读取故障必须保留，不能算成零字节。
+        packed = read_packed_turn_file(path)
         return len(packed.data) if packed is not None else 0
-    except OSError:
-        return 0
 
 
 def _bundle_error_code(load_error: dict[str, object]) -> str:
