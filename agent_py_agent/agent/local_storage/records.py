@@ -227,7 +227,7 @@ class _LocalStoreRecordHelpers:
     def _no_table_body(self, row):
         private = body_folder_private(self.db_path.parent)
         return private is False or (private is True and isinstance(row, SelectedBodyRow) and empty_body_tables_in(
-            # absent: _body_table_locations 只在私有正文目录建库时设置（schema.py:290）；没有就是没有正文表位置提示
+            # absent: _body_table_locations 只在建库那一步设置（schema.py:290）；没走那一步的库就没有正文表位置提示
             row.connection, getattr(self, "_body_table_locations", None)))
 
     def _db_body(self, row, compare_to=None):
