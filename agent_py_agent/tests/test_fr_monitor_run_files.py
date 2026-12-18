@@ -151,7 +151,7 @@ def test_a_page_changes_nothing_but_the_retired_locks(owner):
     settled = [_run(owner, n) for n in range(30, 33)]
     open_run = _run(owner, 33, finish=False)
     before = _tree(owner.home.root)
-    assert _page(owner.home)[0] == 24
+    assert _page(owner.home)[0] == 18
     after = _tree(owner.home.root)
     assert set(before) - set(after) == {lock for _, work in settled for lock in _locks(work)}
     assert set(after) <= set(before)
@@ -179,7 +179,8 @@ def test_young_open_resumable_and_busy_runs_keep_their_locks(owner, monkeypatch)
     entered, release = threading.Event(), threading.Event()
 
     def writer():
-        with locked_json_path(held[1] / "timeline.jsonl"):
+        # timeline.jsonl 的锁现在保留不退役（审查 537 P1），改用会退役的 run_workspace.json 锁模拟忙碌写者。
+        with locked_json_path(held[1] / "run_workspace.json"):
             entered.set()
             release.wait(30)
 
@@ -210,6 +211,12 @@ def test_late_writes_recreate_their_lock_and_a_late_stop_still_works(owner):
     with owner.store.tasks.transition_guard(task):
         assert owner.store.tasks.update_status({"task_id": task, "status": "cancelled",
                                                 "now": time.time()}).status == "cancelled"
+    # The closeout only takes the two kept locks: nothing retired came back.
+    assert _page(owner.home)[0] == 0
+    # A late writer of a retired body recreates its lock on demand through the same lock primitive.
+    with locked_json_path(work / "task.yaml"):
+        pass
+    assert (work / "task.yaml.lock").is_file()
     # The recreated lock is young: a pass inside the grace keeps it; a pass after the grace retires it again.
     assert _page(owner.home, now=datetime.now(UTC) + timedelta(minutes=30))[0] == 0
     assert _page(owner.home)[0] == 1
@@ -236,7 +243,7 @@ def test_a_crash_between_unlinks_leaves_a_state_the_next_pass_finishes(owner, mo
     monkeypatch.setattr(run_workspace_locks.os, "unlink", original)
     # The directory changed with our own unlinks: inside the grace the rest waits, after it the rest goes.
     assert _page(owner.home, now=datetime.now(UTC) + timedelta(minutes=30))[0] == 0
-    assert _page(owner.home)[0] == 5
+    assert _page(owner.home)[0] == 3
     assert not any(lock.exists() for lock in _locks(work))
     assert _snapshot(bodies) == bodies
 
@@ -341,7 +348,8 @@ def test_old_releases_read_and_write_runs_whose_locks_were_retired(owner, releas
     assert result == {"link": "completed", "state": "DONE", "closeout": True, "late": "cancelled",
                       "state_lock": True, "maintenance": [True, "success"]}
     assert (work / "state.json").read_bytes() == state
-    # Re-update: the new version retires what the old one recreated, once it is past the grace again.
-    assert _page(owner.home)[0] >= 1
+    # Re-update: the old closeout and late stop only took the two kept locks, so nothing is left to retire.
+    assert _page(owner.home)[0] == 0
+    assert all((work / (body + ".lock")).is_file() for body in SHARED)
     assert not any(lock.exists() for lock in _locks(work))
     assert (work / "state.json").read_bytes() == state
