@@ -54,7 +54,7 @@ from .turn_file_pack import (
 
 TASK_RECORD_STREAM, TASK_MEMBER_STREAM = "task_record", "task_member"
 # 监控任务记录打包单页最多处理的记录/成员对数；一次维护一户只走一页。
-_TASK_RECORD_PACK_PAGE_PAIRS = 16
+_TASK_RECORD_PACK_PAGE_RECORDS = 16
 # 监控任务记录打包单页最多检查的目录项数（含锁、旧件和跳过项），到数即带续点交还。
 _TASK_RECORD_PACK_PAGE_ENTRIES = 256
 # 监控任务记录打包单页发现阶段的墙钟预算（毫秒）；用尽即不再取新候选。
@@ -64,7 +64,7 @@ _TASK_RECORD_PACK_RETRY_SECONDS = 300
 # 已打包修订原字节的进程内缓存条数上限；键含修订（带摘要），内容不变，到上限整表清空，不需失效。
 _PACKED_CACHE_ENTRIES = 4096
 # 一次批量查最近修订时每条 SQL 最多带的路径数。
-_PACKED_LOOKUP_CHUNK = 256
+_PACKED_LOOKUP_PATHS = 256
 _TASKS = ("conversations", "tasks")
 _HISTORY = ("conversations", "threads", "task_history")
 _packed_cache: dict = {}
@@ -138,8 +138,8 @@ def _latest_revisions(db, scope, stream, relatives):
     """每个相对路径最近发表的修订（同 turn_file_pack._LATEST：packed_at 最大，再比修订号），按块批量查。"""
     latest: dict[str, tuple[float, str]] = {}
     unique = list(dict.fromkeys(relatives))
-    for start in range(0, len(unique), _PACKED_LOOKUP_CHUNK):
-        chunk = unique[start:start + _PACKED_LOOKUP_CHUNK]
+    for start in range(0, len(unique), _PACKED_LOOKUP_PATHS):
+        chunk = unique[start:start + _PACKED_LOOKUP_PATHS]
         marks = ",".join("?" * len(chunk))
         for relative, revision, packed_at in db.execute(
                 f"SELECT id, revision, packed_at FROM segment_lookup WHERE scope=? AND kind=? AND id IN ({marks})",
@@ -189,7 +189,7 @@ class _Page:
         self.orphans: list[str] = []  # 记录已删、JSON 锁还在（删锁前中断）的记录文件名
 
     def full(self):
-        return (len(self.pairs) >= _TASK_RECORD_PACK_PAGE_PAIRS or self.entries >= _TASK_RECORD_PACK_PAGE_ENTRIES
+        return (len(self.pairs) >= _TASK_RECORD_PACK_PAGE_RECORDS or self.entries >= _TASK_RECORD_PACK_PAGE_ENTRIES
                 or self.bytes >= k0._OWNER_STATE_MAX_BYTES or time.monotonic() >= self.deadline)
 
 

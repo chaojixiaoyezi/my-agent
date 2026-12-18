@@ -15796,10 +15796,10 @@
       "description": "已打包修订原字节的进程内缓存条数上限；键含修订（带摘要），内容不变，到上限整表清空，不需失效。"
     },
     {
-      "name": "_PACKED_LOOKUP_CHUNK",
+      "name": "_PACKED_LOOKUP_PATHS",
       "file": "agent_py_agent/agent/user_space/task_record_pack.py",
       "value": 256,
-      "unit": "",
+      "unit": "个路径",
       "category": "其它",
       "description": "一次批量查最近修订时每条 SQL 最多带的路径数。"
     },
@@ -15820,10 +15820,10 @@
       "description": "监控任务记录打包单页发现阶段的墙钟预算（毫秒）；用尽即不再取新候选。"
     },
     {
-      "name": "_TASK_RECORD_PACK_PAGE_PAIRS",
+      "name": "_TASK_RECORD_PACK_PAGE_RECORDS",
       "file": "agent_py_agent/agent/user_space/task_record_pack.py",
       "value": 16,
-      "unit": "",
+      "unit": "条",
       "category": "其它",
       "description": "监控任务记录打包单页最多处理的记录/成员对数；一次维护一户只走一页。"
     },
