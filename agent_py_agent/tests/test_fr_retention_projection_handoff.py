@@ -122,7 +122,17 @@ def test_real_multislice_pins_and_index_eventually_publish_one_ready_handoff(own
             opened = True
             break
     assert waiting and opened
-    assert len({id(batch) for batch, _ in observed}) == 1 and observed[0][0] is not None
+    stat = root.lstat()
+    born = getattr(stat, "st_birthtime_ns", None) or getattr(stat, "st_birthtime", None)
+    batches = [batch for batch, _ in observed]
+    assert all(batch is not None for batch in batches)
+    # efe388195 把单令牌当作跨平台前提；本夹具无已发布的户凭据，缺出生戳时每片都须重新核验。
+    if born and 0 < born < float("inf"):
+        assert all(batch is batches[0] for batch in batches)
+    else:
+        assert bodies._pin_owner_stamp(root) is None
+        assert all(isinstance(batch, bodies._UnpublishedBatch) for batch in batches)
+        assert len({id(batch) for batch in batches}) == len(batches)
     # Publication wakes the body lane; it does not give that lane a complete
     # reference check for free. Advance its own four-entry slices to readiness.
     work = bodies.WorkspacePass()
