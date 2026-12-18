@@ -77,7 +77,9 @@ def test_child_committed_after_an_earlier_observation_is_still_published_and_rea
     # Two ordinary transactions, in order: the earlier observation is not an authorization to retire.
     with observe(root):
         assert not coordination._root_guard_path(manager.workspace, root).exists()
-    child = manager.create_run(goal="Synthetic later subtask", parent_id=root, root_id=root, depth=1)
+    # The gateway creator already holds the original per-root guard when it publishes the child.
+    with manager.root_creation_guard(root):
+        child = manager.create_run(goal="Synthetic later subtask", parent_id=root, root_id=root, depth=1)
     stamp = coordination._root_guard_path(manager.workspace, root)
     before = [(p.stat().st_ino, p.read_bytes()) for p in (stamp, stamp.with_suffix(".lock"))]
     _finish(agent, paths, processing, row)
