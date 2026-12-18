@@ -275,9 +275,9 @@ def settle_daily_archive_locks(home, cursor, *, now, ports):
     next_page = until - _FINISH_RESERVE
     retired = scanned = 0
     seen, kept = set(), {}
-    complete = False
+    complete = changed_group = False
     def visit(_pinned_fd, name):
-        nonlocal retired, retry_day, audit_deferred
+        nonlocal retired, retry_day, audit_deferred, changed_group
         raw = kind == "audit"
         key = name.removesuffix(".jsonl.lock") if raw else name
         day = _name_date(key) if not raw or key != name else None
@@ -305,10 +305,13 @@ def settle_daily_archive_locks(home, cursor, *, now, ports):
             kept[reason] = kept.get(reason, 0) + 1
         # Only audit entries themselves may be unlinked. An altered directory cookie cannot
         # certify full coverage: the original pager demands one complete unchanged circuit.
-        return raw and (count > 0 or reason == "unlinked_sync_unconfirmed")
+        # The one-mutated-group budget counts an actual namespace change even
+        # when parent fsync failed and the durable retirement count remains zero.
+        changed_group = count > 0 or reason == "unlinked_sync_unconfirmed"
+        return raw and changed_group
 
     try:
-        while (not retired and scanned < _PAGE_NAMES and len(seen) < _DAY_GROUPS
+        while (not changed_group and scanned < _PAGE_NAMES and len(seen) < _DAY_GROUPS
                and time.monotonic() < next_page):
             directory = _AUDIT if kind == "audit" else _BUNDLES
             names, new_position, end = ports.directory_page(root, parts + directory, position, 1,

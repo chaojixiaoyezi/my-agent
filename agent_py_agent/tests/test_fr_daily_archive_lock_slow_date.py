@@ -225,3 +225,57 @@ def test_dirty_audit_rewind_revisits_deferred_date_only_in_a_new_full_round(tmp_
     # certification sweep is needed, but it must not grant this day a third try in round 1.
     assert attempts[:2] == [1, 1] and len(attempts) == 3 and attempts[-1] > 1
     assert retired == 2 and [slow.read_bytes(), fast.read_bytes()] == original
+
+
+@pytest.mark.skipif(os.name != "posix", reason="pinned archive paging is POSIX-only")
+@pytest.mark.parametrize("source", ["bundle", "audit"])
+def test_unsynced_namespace_change_uses_this_slices_one_group(tmp_path, monkeypatch, source):
+    from agent_py_agent.agent.local_storage import cold_segment_engine
+
+    owner = tmp_path / "owners" / "local" / "main"
+    home = SimpleNamespace(root=tmp_path, owner_home_dir=owner, owner_id="local/main")
+    bodies = []
+    for i in (1, 2):
+        day = f"2001-01-0{i}"
+        if source == "audit":
+            body = append_raw_event(owner, RawMemoryEvent(str(i), "sample", created_at=f"{day}T12:00:00Z"))
+        else:
+            body = owner / "memory_archive" / "snapshots" / "context_bundles" / day / "latest_context_bundle.json"
+            body.parent.mkdir(parents=True)
+            write_private_text_file_atomic(body, "{}")
+        bodies.append(body)
+    original = [p.read_bytes() for p in bodies]
+    locks = [p.with_name(p.name + ".lock") for p in bodies]
+    now = max(p.stat().st_mtime for p in bodies) + 7200
+    syncs = []
+
+    class FirstSyncFails:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def fsync(self, fd):
+            syncs.append(fd)
+            if len(syncs) == 1:
+                raise OSError("test: first directory sync did not complete")
+            os.fsync(fd)
+
+    monkeypatch.setattr(cold_segment_engine, "os", FirstSyncFails())
+    monkeypatch.setattr(archive, "time", SimpleNamespace(monotonic=lambda: 100.0))
+    def page(root, parts, cursor, limit, *, deadline, visit):
+        return directory_page(root, parts, cursor, limit, visit=visit)
+
+    ports = archive.ArchiveLockMaintenance(page, try_existing_file_transition_at, None, 3600)
+    first = archive.settle_daily_archive_locks(home, {}, now=now, ports=ports)
+    assert first["partial"] and first["retired"] == 0 and first["kept"]["unlinked_sync_unconfirmed"] == 1
+    assert len(syncs) == 1 and sum(p.exists() for p in locks) == 1
+    cursor, retired = first["cursor"], 0
+    for _ in range(12):
+        result = archive.settle_daily_archive_locks(home, cursor, now=now, ports=ports)
+        cursor = result["cursor"]
+        retired += result["retired"]
+        if not result["partial"]:
+            break
+    else:
+        pytest.fail("the other date did not finish on a later slice")
+    assert retired == 1 and len(syncs) == 2 and not any(p.exists() for p in locks)
+    assert [p.read_bytes() for p in bodies] == original
