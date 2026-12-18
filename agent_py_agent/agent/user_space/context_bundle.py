@@ -107,19 +107,25 @@ def _carried_tool_index_window(bundle: dict[str, object], json_path: Path) -> di
         earlier = json_path.parent.with_name((date.fromisoformat(json_path.parent.name) - timedelta(days=1)).isoformat())
     except ValueError:
         earlier = json_path.parent
-    from .turn_file_pack import TurnFileSource, turn_file_mtime_ns
+    from .turn_file_pack import read_packed_turn_files
 
-    for prior in dict.fromkeys((json_path, earlier / json_path.name)):
-        # 旧片可能已结算打包：原件缺失时读月段里同一相对路径的原字节与原 mtime。
-        source = TurnFileSource(prior)
-        if not source.exists():
+    priors = tuple(dict.fromkeys((json_path, earlier / json_path.name)))
+    # 旧片可能已结算打包：原件缺失的几片一次查本户月段，读回原字节与原 mtime；原件在时照旧读原件。
+    try:
+        packed = read_packed_turn_files(prior for prior in priors if not prior.exists())
+    except OSError:
+        packed = {}
+    for prior in priors:
+        loose = prior.exists()
+        if not loose and prior not in packed:
             continue
+        source = prior if loose else packed[prior]
         old = read_json_object_report(source, context="context_bundle.prior_window").payload or {}
         if old and old.get("scope") != bundle.get("scope"):
             continue
         marks, since = old.get("tool_index_marks"), old.get("tool_index_since_ns")
         try:
-            since = since if type(since) is int else turn_file_mtime_ns(prior)
+            since = since if type(since) is int else (prior.stat().st_mtime_ns if loose else packed[prior].mtime_ns)
         except OSError:
             marks = None
         rest = {key: value for key, value in bundle.items() if key not in ("tool_index_marks", "tool_index_since_ns")}

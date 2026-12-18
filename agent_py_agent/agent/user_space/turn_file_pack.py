@@ -58,7 +58,6 @@ _REVISION = re.compile(r"v1-(-?[0-9]+)-([0-7]{4})-([0-9a-f]{64})")
 _LATEST = ("SELECT revision FROM segment_lookup WHERE scope=? AND kind=? AND id=? "
            "ORDER BY packed_at DESC, revision DESC LIMIT 1")
 _HAS = "SELECT 1 FROM segment_lookup WHERE scope=? AND kind=? AND id=? AND revision=?"
-_TERMINAL = frozenset({"final", "failed", "cancelled", "timeout", "channel_error", "abandoned", "interrupted"})
 _TAILS: dict[tuple[str, str], object] = {}
 
 
@@ -135,37 +134,51 @@ def parse_revision(revision: str) -> tuple[int, int, str] | None:
 
 
 def read_packed_turn_file(path: str | Path) -> TurnFile | None:
-    """只读本户 owner_state 快照里同一相对路径最新的打包版本。
+    """只读本户 owner_state 快照里同一相对路径最新的打包版本；没有返回 None，打包件坏抛 OSError。"""
+    return read_packed_turn_files((path,)).get(Path(path))
+
+
+def read_packed_turn_files(paths) -> dict[Path, TurnFile]:
+    """同户同流的几个路径只开一次 owner_state；只返回找到的。
 
     原目录已不在（事实目录已按期退休、或从未有过该日目录）或本户从未打包过该流时只多一两次
     stat。前台读不开 runtime.db：定位行按户键（目录身份+运行库身份）限定，换库读不到别户的行。
     """
+    groups: dict[tuple[str, Path], list[tuple[Path, str]]] = {}
+    for path in map(Path, paths):
+        located = _locate(path)
+        if (located is not None and os.path.isdir(located[1] / _SEGMENT_ROOT / "segments" / located[0])
+                and path.parent.is_dir()):
+            groups.setdefault(located[:2], []).append((path, located[2]))
+    found: dict[Path, TurnFile] = {}
+    for (stream, root), items in groups.items():
+        found.update(_read_packed(stream, root, items))
+    return found
+
+
+def _read_packed(stream, root, items):
     from ..io.readonly_sqlite import readonly_sqlite_connection
 
-    path = Path(path)
-    located = _locate(path)
-    if located is None:
-        return None
-    stream, root, relative = located
-    if not os.path.isdir(root / _SEGMENT_ROOT / "segments" / stream) or not path.parent.is_dir():
-        return None
+    found = {}
+    path = items[0][0]
     try:
         with k0._owner(root) as owner, readonly_sqlite_connection(
                 owner.path, blocking=False, stable_wal_snapshot=True, require_private_directory=False) as db:
             db.execute("BEGIN")
             if not k0._segment_schema_current(db):
-                return None
-            row = db.execute(_LATEST, (owner.key, stream, relative)).fetchone()
-            if row is None:
-                return None
+                return found
             store = SegmentStore(root / _SEGMENT_ROOT, db, scope=owner.key, stream=stream)
-            record = store.read(relative, row[0])
+            for path, relative in items:
+                row = db.execute(_LATEST, (owner.key, stream, relative)).fetchone()
+                if row is None:
+                    continue
+                meta, record = parse_revision(row[0]), store.read(relative, row[0])
+                if meta is None or hashlib.sha256(record.payload).hexdigest() != meta[2]:
+                    raise SegmentError("segment_payload_mismatch: digest")
+                found[path] = TurnFile(path, record.payload, meta[0], meta[1], True)
     except (OSError, ValueError, KeyError, sqlite3.Error, k0.OwnerStateError, SegmentError) as exc:
         raise OSError(errno.EIO, f"TURN_FILE_PACKED_UNREADABLE: {type(exc).__name__}", str(path)) from exc
-    meta = parse_revision(row[0])
-    if meta is None or hashlib.sha256(record.payload).hexdigest() != meta[2]:
-        raise OSError(errno.EIO, "TURN_FILE_PACKED_UNREADABLE: digest", str(path))
-    return TurnFile(path, record.payload, meta[0], meta[1], True)
+    return found
 
 
 def read_packed_bytes(path: str | Path) -> bytes:
@@ -238,17 +251,26 @@ def _json(data):
 
 
 def _fact_terminal(payload):
+    # 与事实目录退休同一终态集合（tool_output_retention._retire_fact_dir）。
+    from ..memory_archive.tool_output_retention import _TERMINAL_FACT_PHASES
+
     progress = payload.get("runtime_progress") if isinstance(payload, dict) else None
     phase = progress.get("phase") if isinstance(progress, dict) else None
-    return payload.get("source") == "runtime_fact_source" and isinstance(phase, str) and phase in _TERMINAL
+    return (payload.get("source") == "runtime_fact_source" and isinstance(phase, str)
+            and phase in _TERMINAL_FACT_PHASES)
+
+
+def _held(payload, held):
+    task_id = payload.get("task_id") if isinstance(payload, dict) else None
+    return isinstance(task_id, str) and task_id in held
 
 
 def _bundle_settled(root, bundle, mtime_ns, now, held):
     """终态证明：同请求运行事实（原件或打包件）为终态；查不到事实时须 24 小时无写入。保全任务不动。"""
     scope = bundle.get("scope") if isinstance(bundle, dict) else None
     scope = scope if isinstance(scope, dict) else {}
-    task_id, request_id = scope.get("task_id"), scope.get("request_id")
-    if isinstance(task_id, str) and task_id in held:
+    request_id = scope.get("request_id")
+    if _held(scope, held):
         return False
     if isinstance(request_id, str) and request_id:
         fact = root.joinpath(*_FACT_PARTS, safe_id(request_id, default="run"), "task.json")
@@ -372,7 +394,7 @@ def _fact_discover(root, after, page, held):
         except OSError:
             read = None
         payload = _json(read[1]) if read is not None else None
-        if payload is None or not _fact_terminal(payload) or payload.get("task_id") in held:
+        if payload is None or not _fact_terminal(payload) or _held(payload, held):
             after = name
             continue
         if not page.fits(read[1]):
