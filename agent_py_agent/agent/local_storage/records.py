@@ -66,6 +66,7 @@ from .events import EVENTS_DB_IDENTITY_KEY
 from .models import PREVIEW_CHARS, LocalSearchResult
 from .schema import LOCAL_DB_EPOCH_KEY, _ordinary_store, _wait_for_local_shadow_fence
 from .search import fts_rowid_aligned
+from .short_body_schema import projection_layout
 from .short_body_ticket import CLOSED_KEY, EXPORT_KEY, SHORT_BODY_CURSOR, ForegroundReadTicket
 
 _OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
@@ -1697,7 +1698,7 @@ _derived_windows = threading.local()
 class _DerivedWindow:
     identity: tuple
     schema: int
-    inventory: bool
+    k2a: frozenset[str] | None
     cursor: dict
     expires: float = 0.0
 
@@ -1717,8 +1718,9 @@ class _DerivedWindow:
     def continues(self, previous, job, conn):
         if not previous or not self.identity or previous.identity != self.identity or previous.cursor != job:
             return False
-        # 原位域首次激活只增加一张独立的回导清单；其余 DDL 不能据此沿用旧窗口。
-        if self.schema != previous.schema + int(self.inventory and not previous.inventory):
+        # 仅抵扣由 K2a 的已知布局实际新增的对象；缺件、回导删除及任何额外 DDL 均不续用。
+        if (self.k2a is None or previous.k2a is None or not previous.k2a <= self.k2a
+                or self.schema - previous.schema != len(self.k2a) - len(previous.k2a)):
             return False
         epoch = int(conn.execute("SELECT value FROM metadata WHERE key='derived_scan_epoch'").fetchone()[0])
         return epoch == job["epoch"] or (epoch > job["epoch"] and
@@ -1743,8 +1745,7 @@ def _derived_window(store, conn, job):
         if isinstance(epoch, str) and epoch.isascii() and epoch.isdecimal() and not epoch.startswith("0"):
             identity = (os.getpid(), info.st_dev, info.st_ino, (LOCAL_DB_EPOCH_KEY, epoch), db)
     schema = conn.execute("PRAGMA schema_version").fetchone()[0]
-    inventory = conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='maintenance_short_bodies'").fetchone()
-    return _DerivedWindow(identity, schema, bool(inventory), job)
+    return _DerivedWindow(identity, schema, projection_layout(conn), job)
 
 
 # LLM: 冻结上界保证有限pass；原mutation锁→短事务内先消费dirty再用余量推进，组图不完整/dirty未清不得删。
