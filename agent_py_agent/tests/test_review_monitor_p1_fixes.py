@@ -128,3 +128,26 @@ def test_missing_input_inside_an_already_started_updater_is_not_replayed(tmp_pat
         store_tasks.update_task_link_file(path, updater)
     assert Path(error.value.filename) == missing
     assert callbacks == [_TASK] and (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+
+def test_deferred_directory_batch_yields_without_polling_it_again_in_the_same_page(tmp_path, monkeypatch):
+    """Zero names need not be end-of-directory. A deferred reader must get its next scheduling turn."""
+    import time
+
+    from agent_py_agent.agent.user_space import directory_paging, wake_ledger_pack
+
+    directory = tmp_path / "conversations/wake_queue/handled"
+    directory.mkdir(parents=True)
+    (directory / "old-not-a-ledger.txt").touch()
+    calls = []
+
+    def deferred(*args, **kwargs):
+        calls.append(1)
+        assert len(calls) == 1, "the same already-deferred storage page was polled again without yielding"
+        # A supported empty/incomplete response from the directory reader, not a pack or release permit.
+        return [], {"last_scanned": 0}, False
+
+    monkeypatch.setattr(directory_paging, "directory_page", deferred)
+    page = wake_ledger_pack._Page(tmp_path, time.time(), time.monotonic() - 1, None, set())
+    _cursor, complete = wake_ledger_pack._discover(page, "")
+    assert not complete and not page.items and not page.orphans
