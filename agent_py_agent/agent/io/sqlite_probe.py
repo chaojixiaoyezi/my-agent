@@ -13,6 +13,8 @@ from typing import Any
 
 from ..common.json_io import check_io_deadline
 from ..path_access_policy import SQLITE_SIDECAR_SUFFIXES
+from .sqlite_header import borrowed_sqlite_header as _borrowed_sqlite_header
+from .sqlite_header import scan_open_sqlite_header
 from .sqlite_pool import open_budgeted_sqlite
 
 # SQLite unix VFS 的固定文件格式边界，不是等待或容量参数。
@@ -117,19 +119,6 @@ def _remember_header_fd(identity: tuple[int, int], descriptor: int) -> None:
         _HEADER_FD_HINTS[identity] = descriptor
 
 
-# 函数用途: 借读一个现有 FD 的库头；读前读后 fstat 都必须仍是同一 inode，FD 被关闭或复用则放弃。
-def _borrowed_sqlite_header(descriptor: int, identity: tuple[int, int]) -> bytes | None:
-    try:
-        before = os.fstat(descriptor)
-        if (before.st_dev, before.st_ino) != identity:
-            return None
-        header = os.pread(descriptor, 20, 0)
-        after = os.fstat(descriptor)
-    except (OSError, ValueError):
-        return None
-    return header if (after.st_dev, after.st_ino) == identity else None
-
-
 def _opened_sqlite_header(db: Path, *, near: int | None = None) -> bytes:
     """仅在调用方持有 SQLite 连接时借读其 FD；不接管、不复制或关闭库描述符。
 
@@ -156,22 +145,10 @@ def _opened_sqlite_header(db: Path, *, near: int | None = None) -> bytes:
             if header is not None:
                 _remember_header_fd(identity, descriptor)
                 return header
-    try:
-        # 只查本进程当前活 FD，不扫描历史目录；数据库的打开/关闭仍全由 SQLite 管理。
-        with os.scandir("/dev/fd") as entries:
-            for entry in entries:
-                try:
-                    descriptor = int(entry.name)
-                except ValueError:
-                    continue
-                header = _borrowed_sqlite_header(descriptor, identity)
-                if header is None:
-                    continue
-                _remember_header_fd(identity, descriptor)
-                return header
-    except OSError:
-        pass
-    return b""
+    descriptor, header = scan_open_sqlite_header(identity)
+    if descriptor is not None:
+        _remember_header_fd(identity, descriptor)
+    return header
 
 
 def require_plain_sqlite_files(db: Path, *, beneath: Path | None = None) -> None:

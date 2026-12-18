@@ -33,13 +33,6 @@ BODY_SCHEMA_SQL = (
 # sqlite_schema retains the CREATE statement without its optional IF NOT EXISTS clause.
 _BODY_DDL = tuple(sql.strip().replace("IF NOT EXISTS ", "", 1) for sql in BODY_SCHEMA_SQL)
 
-# Recorded from the actual 20261208.1 and 20261217.1 declarations (SQLite 3.53.1,
-# FTS disabled/enabled). A different build or an unstamped catalog is not proof of absence.
-_PRE_BODY_RELEASE_STAMPS = frozenset((
-    "33554b99372e8d8d5079b15501949b765f69430bc8c0f848921a060427a590eb",
-    "9d20fc6bb4bfb4ac60e418cdba8bbbcd9d4496aac3293bea0ea8f6c1e973a61b",
-))
-
 _VERSION_FIELDS = ("id", "content_path", "content_hash", "created_at", "updated_at")
 
 
@@ -90,7 +83,7 @@ class StoredBody:
 
 
 @contextmanager
-def _view(conn):
+def body_read_view(conn):
     # Ordinary online readers, cold pre-schema databases and offline shadow/export snapshots use
     # the caller's own connection. Never commit, replace, or roll back a transaction we did not start.
     started = not conn.in_transaction
@@ -160,19 +153,13 @@ def empty_body_tables_in(conn, locations):
     return row is not None and row[0] == 1
 
 
-def _tables(conn):
+def _tables(conn, writer_hint=None):
     rows = {r[0]: (r[1], r[2]) for r in conn.execute(
         "SELECT name,type,sql FROM main.sqlite_schema WHERE name COLLATE NOCASE IN ('ls_body_revision','ls_body')")}
     if not rows:
-        # Two missing tables have different meanings in old and current databases. Read the
-        # format stamp from this transaction; a broken current or unknown format cannot use a preview.
-        try:
-            stamp = conn.execute("SELECT value FROM main.metadata WHERE key='sqlite_schema_fingerprint'").fetchone()
-        except sqlite3.OperationalError as exc:
-            if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_ERROR:
-                raise
-            raise BodyReadError("LS_BODY_SCHEMA_UNSUPPORTED") from exc
-        if stamp is not None and stamp[0] in _PRE_BODY_RELEASE_STAMPS:
+        from .body_legacy import known_pre_body
+
+        if known_pre_body(conn, writer_hint=writer_hint):
             return rows
         raise BodyReadError("LS_BODY_SCHEMA_UNSUPPORTED")
     if any(name not in ("ls_body_revision", "ls_body") for name in rows):
@@ -191,13 +178,14 @@ def _has_record(conn, table, ident):
     return conn.execute(f"SELECT 1 FROM {table} WHERE record_id=? LIMIT 1", (ident,)).fetchone() is not None
 
 
-def has_body_evidence(conn, ident):
+def has_body_evidence(conn, ident, *, writer_hint=None):
     """A presence hint, never authority to return bytes, skip a write, or retire a file."""
-    return any(_has_record(conn, t, ident) for t in _tables(conn))
+    with body_read_view(conn):
+        return any(_has_record(conn, t, ident) for t in _tables(conn, writer_hint))
 
 
-def _manifest_in(conn, row):
-    tables = _tables(conn)
+def _manifest_in(conn, row, writer_hint=None):
+    tables = _tables(conn, writer_hint)
     ident = row["id"]
     if "ls_body_revision" not in tables or not _has_record(conn, "ls_body_revision", ident):
         if "ls_body" in tables and _has_record(conn, "ls_body", ident):
@@ -221,8 +209,8 @@ def _manifest_in(conn, row):
     return revision, length, chars, digest, count
 
 
-def _manifest(conn, row):
-    header = _manifest_in(conn, row)
+def _manifest(conn, row, writer_hint=None):
+    header = _manifest_in(conn, row, writer_hint)
     if isinstance(row, SelectedBodyRow) and row.connection is not conn:
         # The verified passive view may be newer. Neither its absence nor its header
         # can replace a different source in the snapshot that actually selected the row.
@@ -234,7 +222,7 @@ def _manifest(conn, row):
 
 def stored_byte_length(conn, row):
     """Preflight estimate, not content validation. The eventual read verifies every byte."""
-    with _view(conn):
+    with body_read_view(conn):
         header = _manifest(conn, row)
         return None if header is None else header[1]
 
@@ -248,15 +236,15 @@ def _canonical_chunk(digest, pending, data):
     return pending
 
 
-def read_stored_body(conn, row, *, raw=False, text=True, compare_to=None, check=None):
+def read_stored_body(conn, row, *, raw=False, text=True, compare_to=None, check=None, writer_hint=None):
     """None means no attached source. Return nothing until the current record and all chunks verify.
 
     total_chars counts characters after the old text reader's UTF-8 replacement/universal-newline
     decoding. sha256 covers physical bytes. Doctor, sizing and exact comparison need at most one
     chunk plus decoder state; materialize raw/text only for a consumer that actually needs it.
     """
-    with _view(conn):
-        header = _manifest(conn, row)
+    with body_read_view(conn):
+        header = _manifest(conn, row, writer_hint)
         if header is None:
             return None
         revision, length, chars, digest, count = header

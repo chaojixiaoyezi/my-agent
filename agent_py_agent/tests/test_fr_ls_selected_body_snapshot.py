@@ -141,8 +141,4 @@ store.upsert_record(record_id='known', source_type='note', source_id='known', ti
         if sqlite3.sqlite_version == "3.53.1":
             assert stamp == ("9d20fc6bb4bfb4ac60e418cdba8bbbcd9d4496aac3293bea0ea8f6c1e973a61b" if fts
                              else "33554b99372e8d8d5079b15501949b765f69430bc8c0f848921a060427a590eb")
-            assert body_chunks.read_stored_body(conn, row) is None
-        else:
-            # A different SQLite version yields a different on-disk stamp. Unknown is not empty.
-            with pytest.raises(body_chunks.BodyReadError, match="LS_BODY_SCHEMA_UNSUPPORTED"):
-                body_chunks.read_stored_body(conn, row)
+        assert body_chunks.read_stored_body(conn, row) is None

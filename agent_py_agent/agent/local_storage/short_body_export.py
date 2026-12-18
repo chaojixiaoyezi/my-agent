@@ -20,7 +20,7 @@ from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES
 from ..io.readonly_sqlite import _projection_directory, _regular_file_stat, _verify_sidefiles
 from ..io.sqlite_pool import open_budgeted_sqlite
 from . import short_body_inventory as inventory
-from .body_chunks import read_stored_body, stored_byte_length
+from .body_chunks import BodyReadError, body_read_view, read_stored_body, stored_byte_length
 from .events import read_events_db_identity
 from .fts_downgrade_flat import _STATE_KEY
 from .records import SHORT_BODY_CURSOR, _LocalStoreRecordHelpers, complete_preview, managed_body
@@ -202,14 +202,24 @@ def _observe(fd, name):
                              info.st_size, info.st_mtime_ns, info.st_ctime_ns])
 
 
-def _export_source(conn, row, *, size_only=False):
-    # A source for an already-admitted, matching inventory entry. Never enroll a new one here.
-    body = read_stored_body(conn, row, raw=not size_only, text=False)
-    if body is not None:
-        return body.length if size_only else body.raw
-    raw = complete_preview(row)
-    _require(raw is not None, "INVENTORY_CHANGED")
-    return len(raw) if size_only else raw
+def _export_source(conn, row, *, size_only=False, admitted=False):
+    # 调用者已从本轮正向清单（容量预检也可来自已验版本的 pending）选中当前行；
+    # 这不是开户或给无票行补正文的入口。
+    with body_read_view(conn):
+        try:
+            body = read_stored_body(conn, row, raw=not size_only, text=False)
+        except BodyReadError as exc:
+            from .body_legacy import known_pre_body
+
+            if (not admitted or exc.reason != "LS_BODY_SCHEMA_UNSUPPORTED"
+                    or not known_pre_body(conn, enrolled_short=True)):
+                raise
+            body = None  # 1217.1 旧短件登记仅证明这一行；完整预览仍须逐字节验哈希。
+        if body is not None:
+            return body.length if size_only else body.raw
+        raw = complete_preview(row)
+        _require(raw is not None, "INVENTORY_CHANGED")
+        return len(raw) if size_only else raw
 
 
 def _restore_page(conn, store, rows, token, pending, writing, digest, result):
@@ -271,7 +281,7 @@ def _restore_page(conn, store, rows, token, pending, writing, digest, result):
         if writing:
             nonce = _intent(conn, token, page_digest, rows, pending)
         for rid, fd, name, row, target in missing:
-            raw = _export_source(conn, row)
+            raw = _export_source(conn, row, admitted=True)
             temp = None
             if writing:
                 key = f"{token}:{nonce}:{page_digest}:{rid}".encode()
@@ -442,7 +452,7 @@ def _capacity_body(conn, store, row, folders, missing_dirs, stack, disk_for):
     fd, add_file = folders[parts]
     target = _observe(fd, path.name)[0] if fd is not None else None
     if target is None:
-        add_file(_export_source(conn, row, size_only=True))
+        add_file(_export_source(conn, row, size_only=True, admitted=True))
     # 新补正文、或中断在 link 与补旁锁之间的双链接，才可能再建一个空旁锁。
     if (target is None or target.st_nlink == 2) and (fd is None or _observe(fd, path.name + ".lock")[0] is None):
         add_file(0)

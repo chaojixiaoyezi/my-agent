@@ -26,6 +26,7 @@ from ..common.json_io import (
 )
 from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_ENTRIES
+from ..io.sqlite_header import opened_sqlite_writer_version
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
 from ..runtime_db.recovery_guard import (
@@ -40,7 +41,15 @@ from ..settings.defaults import (
     DEFAULT_LOCAL_STORE_SHADOW_REBUILD_OWNER_QUIET_SECONDS,
 )
 from . import schema
-from .body_chunks import has_body_evidence, offline_body_tables_allowed, read_stored_body
+from .body_chunks import (
+    BodyReadError,
+    body_read_issue,
+    body_read_view,
+    has_body_evidence,
+    offline_body_tables_allowed,
+    read_stored_body,
+)
+from .body_legacy import keep_verified_shadow_writer_hint, verified_pre_body_writer
 from .cold_segment_engine import file_stamp
 from .maintenance import (
     _FTS_TABLES,
@@ -166,6 +175,7 @@ class _OfflineRecords(_LocalStoreRecordHelpers, LocalStoreSearchMixin):
     def __init__(self, root, files):
         self.root = root
         self.files_dir = files
+        self.writer_hint = None
 
 
 # 函数用途: 派生同目录的重建状态路径。
@@ -530,8 +540,10 @@ def _directory_facts(records):
 
 
 class _ShadowBodyMissing(RuntimeDatabaseDeferred):
-    def __init__(self, record_id, content_path, body_stamp):
-        super().__init__("shadow_background_fts_body_missing", effect_outcome="not_started")
+    def __init__(self, record_id, content_path, body_stamp, *, issue=None, catalog_only=False):
+        super().__init__(issue or "shadow_background_fts_body_missing", effect_outcome="not_started")
+        self.issue = issue
+        self.catalog_only = catalog_only
         self.record_id = record_id
         self.content_path = content_path
         self.body_stamp = body_stamp
@@ -551,38 +563,57 @@ def _save_body_block(db, epoch, missing):
             "content_path": missing.content_path,
             "body_stamp": missing.body_stamp,
             "source_stamp": missing.source_stamp,
+            **({"body_issue": missing.issue, "catalog_only": missing.catalog_only} if missing.issue else {}),
         })
 
 
-def _body_still_missing(db, conn, files_dir):
+def _body_block_reason(db, conn, files_dir):
     marker = _body_block_stamp(db)
     try:
         raw = read_bytes_beneath(db.parent, (marker.name,), max_bytes=16384)
         previous = None if raw is None else json.loads(raw)
     except (OSError, ValueError):
-        return False
+        return None
     if (not isinstance(previous, dict) or not _same_saved_identity(db, previous.get("identity"))
             or previous.get("epoch") != _epoch(conn)
             or not _same_resume_stamp(db, _resume_file_stamp(db), previous.get("source_stamp"))
             or type(previous.get("id")) is not str
             or type(previous.get("content_path")) is not str):
-        return False
+        return None
     stored = previous["content_path"]
     fields = ("id", "content_path", "content_hash", "created_at", "updated_at")
     values = conn.execute("SELECT id,content_path,content_hash,created_at,updated_at FROM records WHERE id=?",
                           (previous["id"],)).fetchone()
     if values is None or values[1] != stored:
-        return False
+        return None
     row = dict(zip(fields, values, strict=True))
+    issue = previous.get("body_issue")
+    if issue is not None:
+        if not body_read_issue(issue) or type(previous.get("catalog_only")) is not bool:
+            return None
+        if not offline_body_tables_allowed(db.parent):
+            return None
+        # 这个失败只读库，原库/WAL 没变就不必复制后再核一遍。可用文件能改变选择时，继续核原路径。
+        if previous["catalog_only"] or not stored:
+            return issue
+    reason = "shadow_background_fts_body_missing"
+
+    def absent_leaf():
+        if issue:
+            return issue
+        missing = not offline_body_tables_allowed(db.parent) or read_stored_body(conn, row, text=False) is None
+        return reason if missing else None
+
     if not stored:
-        return not offline_body_tables_allowed(db.parent) or read_stored_body(conn, row, text=False) is None
+        return absent_leaf()
     records = _OfflineRecords(db.parent, files_dir)
     path = _fts_managed_path(records, row)
     try:
         with records._open_content(stored) as handle:
-            return _same_file_stamp(path, _shadow_body_stamp(handle), previous.get("body_stamp"))
+            same = _same_file_stamp(path, _shadow_body_stamp(handle), previous.get("body_stamp"))
+            return reason if same and not issue else None
     except FileNotFoundError:
-        return not offline_body_tables_allowed(db.parent) or read_stored_body(conn, row, text=False) is None
+        return absent_leaf()
 
 
 _ABSENT_BODY = object()
@@ -641,7 +672,11 @@ def _shadow_source_body(conn, records, row, window):
         return content, stamp
     if not offline_body_tables_allowed(records.root):
         return None, None
-    body = read_stored_body(conn, row, raw=True, text=False, check=window.check if window is not None else None)
+    try:
+        body = read_stored_body(conn, row, raw=True, text=False, writer_hint=records.writer_hint,
+                                check=window.check if window is not None else None)
+    except BodyReadError as exc:
+        raise _ShadowBodyMissing(row["id"], row["content_path"], None, issue=exc.reason) from exc
     if body is None:
         return None, None
     # Shadow FTS historically retains raw CR/LF when that matches the authoritative row hash,
@@ -731,6 +766,13 @@ def _map_legacy_fts_page(conn, after, check):
         _save_conversion_cursor(conn, "map", after)
 
 
+def _shadow_body_evidence(conn, row, writer_hint):
+    try:
+        return has_body_evidence(conn, row["id"], writer_hint=writer_hint)
+    except BodyReadError as exc:
+        raise _ShadowBodyMissing(row["id"], row["content_path"], None, issue=exc.reason, catalog_only=True) from exc
+
+
 def _index_fts_page(conn, records, after, window):
     previous, indexed_bytes = after, 0
     aligned = schema._read_local_state(conn, schema.FTS_ROWID_ALIGNED_KEY) == "true"
@@ -741,7 +783,7 @@ def _index_fts_page(conn, records, after, window):
     with conn, closing(_record_page(conn, projection, "records", after)) as rows:
         for row in rows:
             if (inline and managed_body(records, row) is not None and complete_preview(row) is not None
-                    and (not offline_body_tables_allowed(records.root) or not has_body_evidence(conn, row["id"]))):
+                    and (not offline_body_tables_allowed(records.root) or not _shadow_body_evidence(conn, row, records.writer_hint))):
                 content, body_stamp = row["content_preview"], None
             else:
                 content, body_stamp = _shadow_source_body(conn, records, row, window)
@@ -812,6 +854,7 @@ def _realign(conn, records, *, has_fts, epoch, window):
                 schema._write_local_state(conn, schema.FTS_ROWID_ALIGNED_KEY, "true" if has_fts else "false")
                 schema._write_local_state(conn, schema._FTS_REBUILD_PENDING_KEY, "false")
                 schema._write_local_state(conn, schema._FTS_ACTIVE_COMPLETE_KEY, "true" if has_fts else "false")
+                keep_verified_shadow_writer_hint(conn, records.writer_hint)
                 schema._write_local_state(conn, schema.LOCAL_DB_EPOCH_KEY, str(epoch))
                 conn.execute("DELETE FROM metadata WHERE key=?", (_CONVERT_STATE_KEY,))
             return
@@ -1309,15 +1352,15 @@ def _sync_candidate(shadow):
 
 def _finish_build(db, shadow, watcher, records, state, facts, expected, hook, window):
     version, signature, source_stamp, body_facts = facts
-    if state["phase"] == "converting":
-        try:
+    try:
+        if state["phase"] == "converting":
             _convert(shadow, records, has_fts=expected["fts"], epoch=state["new_epoch"], window=window)
-        except _ShadowBodyMissing as error:
-            error.source_stamp = source_stamp
-            raise
-        _notify(hook, "after_convert")
-        _save(db, state, "verifying")
-    _verify(shadow, records, expected, state["new_epoch"], window=window)
+            _notify(hook, "after_convert")
+            _save(db, state, "verifying")
+        _verify(shadow, records, expected, state["new_epoch"], window=window)
+    except _ShadowBodyMissing as error:
+        error.source_stamp = source_stamp
+        raise
     verified_shadow = _source_signature(shadow)
     if (window is not None and _scalar(watcher, "PRAGMA data_version") == version
             and _source_signature(db) == signature and _resume_file_stamp(db) == source_stamp
@@ -1448,6 +1491,9 @@ def _build_failure(db, shadow, state, error):
     facts = {"phase": phase, "error_type": type(error).__name__, "detail": str(error)}
     if reason in {"shadow_background_fts_body_missing", "shadow_background_fts_body_unreadable"}:
         facts["next_action"] = "核对原记录的正文目录和文件是否可读，修复后再由后台尝试切换。"
+    if body_read_issue(reason):
+        facts["detail"] = str(BodyReadError(reason))
+        facts["next_action"] = "核对原记录的正文或备份；来源有变化后后台会重新检查。"
     return _not_started(reason, facts)
 
 
@@ -1534,6 +1580,10 @@ def shadow_rebuild_local_store(
                         watcher = watcher_lifetime.enter_context(closing(_open(db)))
                         if _window is not None:
                             suppress_close_checkpoint(watcher)
+                        # VACUUM INTO 会把候选库头改为本构建。原库 FD 只给出指纹计算的版本参数，
+                        # 从不替代候选自身的完整结构、源戳、正文核验或切换时的源代次复查。
+                        with body_read_view(watcher):
+                            records.writer_hint = verified_pre_body_writer(watcher, opened_sqlite_writer_version(db))
                         if _has_verified_candidate(pending):
                             facts = _resumed_candidate_facts(db, shadow, watcher, records, state, _window)
                         elif _has_conversion_candidate(pending):
@@ -1585,10 +1635,11 @@ def _automatic_space_check(db, disk_free_fn, window, min_free_page_ratio):
         if not pages or not freed or freed / pages < min_free_page_ratio:
             return _not_started("shadow_background_below_free_page_ratio")
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='records_fts'").fetchone():
-            if _body_still_missing(db, conn, window.files_dir):
-                return _not_started("shadow_background_fts_body_missing", {
+            if reason := _body_block_reason(db, conn, window.files_dir):
+                return _not_started(reason, {
                     "body_block_reused": True,
-                    "next_action": "恢复该代次缺失的原记录正文后再由后台尝试切换。",
+                    "next_action": (str(BodyReadError(reason)) if body_read_issue(reason)
+                                    else "恢复该代次缺失的原记录正文后再由后台尝试切换。"),
                 })
     if max(size + wal_size, pages * page_size) <= SHADOW_REBUILD_AUTO_MIN_FILE_BYTES:
         return _not_started("shadow_background_below_size", {"before_bytes": size})

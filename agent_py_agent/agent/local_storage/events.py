@@ -38,6 +38,7 @@ from ..contracts.storage_lane_budget import (
 from ..memory_archive._storage_dates import _coerce_datetime, _date_key
 from .diagnostics import local_store_stage
 from .models import LocalStoreEvent, LocalTimelineItem
+from .schema_declarations import EVENTS_DB_IDENTITY_KEY as EVENTS_DB_IDENTITY_KEY
 
 # 同日事件流触发轮转的字节上限（64 MiB，沿用分段上限并避免跨层导入会话模块）。
 EVENT_JSONL_SAME_DAY_ROTATE_BYTES = STORAGE_LANE_SLICE_BYTES * 8
@@ -45,8 +46,6 @@ EVENT_JSONL_SAME_DAY_ROTATE_BYTES = STORAGE_LANE_SLICE_BYTES * 8
 _EVENT_FIRST_DAY_CACHE_LOCK = threading.Lock()
 # 只保留最近一个文件身份；多 Store 交错时整份替换，避免热路径缓存随历史增长。
 _event_first_day_cache: dict[tuple[int, int], str] = {}
-# S2-1：本库事件身份在 metadata 表中的键；封存段 manifest 记下它，按量删除只认同一身份。
-EVENTS_DB_IDENTITY_KEY = "events_db_identity"
 # S2-1：封存段 manifest 的结构版本。
 EVENT_SEGMENT_MANIFEST_SCHEMA = "local_events_segment_manifest.v1"
 
