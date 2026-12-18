@@ -22,14 +22,10 @@ def test_corrupt_turn_fact_json_is_counted_with_typed_reason_not_treated_as_abse
     os.utime(fact, ns=(info.st_atime_ns, info.st_mtime_ns))
     step = turn_file_pack.pack_turn_files_slice(env.home, {}, now=time.time() + GRACE + 60)
     assert fact.exists()
-    kept_val = step.get("kept", 0)
-    kept_count = sum(kept_val.values()) if isinstance(kept_val, dict) else kept_val
-    has_typed_reason = (
-        isinstance(kept_val, dict) and bool(kept_val)
-        or bool(step.get("reason"))
-        or bool(step.get("errors"))
+    kept_reasons = step.get("kept_reasons")
+    assert step.get("kept") == 1 and isinstance(kept_reasons, dict) and bool(kept_reasons), (
+        f"损坏的 task.json 原件留盘却未计数也无带类型原因: {step}"
     )
-    assert kept_count >= 1 and has_typed_reason, f"损坏的 task.json 原件留盘却未计数也无带类型原因: {step}"
 
 
 def test_busy_orphan_lock_is_counted_when_kept_not_treated_as_absent(tmp_path, monkeypatch):
