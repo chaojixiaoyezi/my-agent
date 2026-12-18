@@ -252,9 +252,31 @@ def test_inline_catalog_block_survives_present_file_until_database_changes(tmp_p
     assert _step(db)["status"] == "switched"
 
 
+def test_offline_shadow_observer_needs_only_sql_and_close(tmp_path, monkeypatch):
+    _, db, _ = _seed(tmp_path, OWNERS[0], "1203")
+    opened, targets = shadow._open, []
+
+    def monitored(path, *, writable=False):
+        conn = opened(path, writable=writable)
+        if path != db or writable:
+            return conn
+
+        def execute(sql, params=()):
+            if sql == "VACUUM INTO ?":
+                target, = params
+                assert not Path(target).exists()
+                targets.append(target)
+            return conn.execute(sql, params)
+
+        return SimpleNamespace(execute=execute, close=conn.close)
+
+    monkeypatch.setattr(shadow, "_open", monitored)
+    result = shadow.shadow_rebuild_local_store(db)
+    assert result["status"] == "switched", result
+    assert len(targets) == 1
+
+
 def test_cross_build_shadow_is_readable_after_reopen_without_restamping_source(tmp_path, monkeypatch):
-    # Only use this independently identified OS SQLite when available. Feed normal SQL through
-    # its public CLI: the DB header and checksum are produced by the historical writer, not edited.
     binary = Path("/usr/bin/sqlite3")
     if not binary.is_file():
         pytest.skip("OS SQLite 3.51.0 not present")
@@ -263,11 +285,40 @@ def test_cross_build_shadow_is_readable_after_reopen_without_restamping_source(t
         pytest.skip("different OS writer 3.51.0 not present")
     stamp = "4f6da5c7d5194eeab4b4f712673949a7025727d9e63be61995ea79888b97a4fe"
     hint = "sqlite_schema_fingerprint_writer_hint"
-    _, db, _ = _seed(tmp_path, OWNERS[0], "1203")
-    subprocess.run([str(binary), "-batch", "-bail", str(db),
-                    f"UPDATE metadata SET value='{stamp}' WHERE key='sqlite_schema_fingerprint'"], check=True)
+    # One native writer creates page one, the frozen release catalog, and the record. Updating a
+    # metadata row in another engine's WAL file need not touch page one or its writer version.
+    db = tmp_path.resolve() / "owners" / OWNERS[0] / "local_store/local.db"
+    relative = f"files/{hashlib.sha256(b'cold').hexdigest()[:2]}/cold.txt"
+    db.parent.mkdir(mode=0o700, parents=True)
+    (db.parent / relative).parent.mkdir(mode=0o700, parents=True)
+    db.touch(mode=0o600)
+    seed = f"""PRAGMA journal_mode=WAL;
+        BEGIN;
+        {DDL}
+        INSERT INTO metadata VALUES ('local_db_epoch','1'),('events_db_identity',lower(hex(randomblob(16)))),
+            ('records_fts_schema_version','2'),('sqlite_schema_fingerprint','{stamp}');
+        CREATE VIRTUAL TABLE records_fts USING fts5(id UNINDEXED, title, content, tokenize='trigram');
+        INSERT INTO records VALUES ('cold','note','cold','Cold row','{relative}','{DIGEST}',
+            CAST(X'{RAW.hex()}' AS TEXT),'{{}}','private',1,2);
+        INSERT INTO records_fts(id,title,content) SELECT id,title,content_preview FROM records;
+        CREATE TABLE expired_fixture(pages BLOB);
+        INSERT INTO expired_fixture VALUES (zeroblob(131072));
+        DROP TABLE expired_fixture;
+        COMMIT;
+        PRAGMA wal_checkpoint(TRUNCATE);
+        """
+    subprocess.run([str(binary), "-batch", "-bail", str(db)], input=seed, text=True, capture_output=True, check=True)
+    # Prove the fixture's physical provenance independently of the reader we are about to exercise.
+    with db.open("rb") as f:
+        header = f.read(100)
+    assert header[:16] == b"SQLite format 3\0" and header[24:28] == header[92:96]
+    assert int.from_bytes(header[96:100], "big") == 3_051_000
     monkeypatch.setattr(shadow, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
     with _readonly(db) as c:
+        from agent_py_agent.agent.local_storage.body_legacy import verified_pre_body_writer
+
+        assert verified_pre_body_writer(SimpleNamespace(execute=c.execute), version) == version
+        assert c.in_transaction  # probing the source must not release the caller's snapshot
         assert export._export_source(c, c.execute("SELECT * FROM records").fetchone()) == RAW
         assert c.execute("SELECT value FROM metadata WHERE key=?", (hint,)).fetchone() is None
     result = _step(db)

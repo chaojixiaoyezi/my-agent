@@ -44,7 +44,6 @@ from . import schema
 from .body_chunks import (
     BodyReadError,
     body_read_issue,
-    body_read_view,
     has_body_evidence,
     offline_body_tables_allowed,
     read_stored_body,
@@ -1582,8 +1581,7 @@ def shadow_rebuild_local_store(
                             suppress_close_checkpoint(watcher)
                         # VACUUM INTO 会把候选库头改为本构建。原库 FD 只给出指纹计算的版本参数，
                         # 从不替代候选自身的完整结构、源戳、正文核验或切换时的源代次复查。
-                        with body_read_view(watcher):
-                            records.writer_hint = verified_pre_body_writer(watcher, opened_sqlite_writer_version(db))
+                        records.writer_hint = verified_pre_body_writer(watcher, opened_sqlite_writer_version(db))
                         if _has_verified_candidate(pending):
                             facts = _resumed_candidate_facts(db, shadow, watcher, records, state, _window)
                         elif _has_conversion_candidate(pending):

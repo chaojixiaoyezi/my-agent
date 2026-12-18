@@ -97,8 +97,11 @@ def _core_matches(conn):
 
 def known_pre_body(conn, *, enrolled_short=False, writer_hint=None):
     """不开户、不重盖章、不读正文。短件清单只可供已验票的导回调用者使用。"""
-    if not conn.in_transaction:
-        return False
+    return conn.in_transaction and _known_pre_body_in(conn, enrolled_short=enrolled_short, writer_hint=writer_hint)
+
+
+def _known_pre_body_in(conn, *, enrolled_short=False, writer_hint=None):
+    # 调用方已持同一快照（普通读事务，或仅供影子核对的 SQLite 保存点）。
     # 部分表、额外的同名对象以及预留命名空间中的新格式都不是“两个表都不存在”。
     if conn.execute("SELECT 1 FROM main.sqlite_schema WHERE lower(name) GLOB 'ls_body*' "
                     "OR lower(tbl_name) GLOB 'ls_body*' LIMIT 1").fetchone() is not None:
@@ -150,18 +153,24 @@ def known_pre_body(conn, *, enrolled_short=False, writer_hint=None):
 
 def verified_pre_body_writer(conn, writer_hint):
     """单一事务：版本只能用来重算历史指纹，匹配的完整物理结构和原库身份仍不可缺。"""
-    if (not writer_hint or writer_hint in _KNOWN_ENGINES or not conn.in_transaction
-            or not known_pre_body(conn, writer_hint=writer_hint)):
+    if not writer_hint or writer_hint in _KNOWN_ENGINES:
         return None
-    row = conn.execute("SELECT value FROM main.metadata WHERE key='sqlite_schema_fingerprint' "
-                       "AND typeof(value)='text' AND length(CAST(value AS BLOB))=64").fetchone()
-    if (row and row[0] not in _STAMPS
-            and any(_engine_matches(row[0], identity, writer_hint) for identity in (False, True))):
-        return writer_hint
-    return None
+    # 观察连接可能只转发 SQL。保存点既能独立固定只读快照，也不会提交调用方已有的事务。
+    conn.execute("SAVEPOINT ls_body_writer_check")
+    try:
+        if not _known_pre_body_in(conn, writer_hint=writer_hint):
+            return None
+        row = conn.execute("SELECT value FROM main.metadata WHERE key='sqlite_schema_fingerprint' "
+                           "AND typeof(value)='text' AND length(CAST(value AS BLOB))=64").fetchone()
+        if (row and row[0] not in _STAMPS
+                and any(_engine_matches(row[0], identity, writer_hint) for identity in (False, True))):
+            return writer_hint
+        return None
+    finally:
+        conn.execute("RELEASE ls_body_writer_check")
 
 
 def keep_verified_shadow_writer_hint(conn, original_hint):
     """只有原库先验过、本候选再次验过且尚未更改代次，才记录可忽略的旧格式提示。"""
-    if verified_pre_body_writer(conn, original_hint):
+    if original_hint and conn.in_transaction and verified_pre_body_writer(conn, original_hint):
         conn.execute(ddl._LOCAL_STATE_SQL, (_WRITER_KEY, original_hint))
