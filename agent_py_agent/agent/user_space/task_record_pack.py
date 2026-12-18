@@ -61,12 +61,6 @@ _TASK_RECORD_PACK_PAGE_RECORDS = 16
 _TASK_RECORD_PACK_PAGE_ENTRIES = 256
 # 监控任务记录打包单页发现阶段的墙钟预算（毫秒）；用尽即不再取新候选。
 _TASK_RECORD_PACK_PAGE_MS = 40
-# 监控任务记录打包每次向 tasks 目录物理续点领取的名字条数；领到没看完的随续点保存，下页先看。
-_TASK_RECORD_PACK_LIST_ENTRIES = 32
-# 见证读忙（OWNER_STATE_READ_BUSY）时，读打包件前最多再试几次；仍忙就报读不了（EAGAIN），不当缺失。
-_PACKED_BUSY_RETRY_COUNT = 4
-# 见证读忙时两次重试之间等多少毫秒。
-_PACKED_BUSY_RETRY_MS = 25
 # 监控任务记录打包一页失败（忙、门读不了等）后，本户等多久再试同一续点（秒）。
 _TASK_RECORD_PACK_RETRY_SECONDS = 300
 # 已打包修订原字节的进程内缓存条数上限；键含修订（带摘要），内容不变，到上限整表清空，不需失效。
@@ -120,13 +114,16 @@ def _read_packed(stream, root, items):
 
     本户见证确认未发布（回退导回之后、重新升级启用之前）或还没有分片表时，月段不是当前权威：按旧版语义当作没有
     打包件，新建任务、调度领取照常进行，已打包的记录暂时看不到（与 1208/1117 相同，不剔除、不重跑）。
-    见证读忙先短等重试，仍忙与库忙、坏件、摘要不符一样抛 OSError（忙为 EAGAIN），不当缺失，下次再核。"""
+    见证读忙与库忙、坏件、摘要不符一样抛 OSError（忙为 EAGAIN，不重试）：调用方当“暂时读不清”留着，下次再核。"""
     found = {}
     path = items[0][0]
     try:
         with k0._owner(root) as owner:
-            ticket = _witness_ticket(owner)
-            if ticket is None:
+            try:
+                ticket = k0._confirmed_file_row_ticket(owner)
+            except k0.OwnerStateError as exc:
+                if exc.code != "OWNER_STATE_NOT_CONFIRMED":
+                    raise
                 return found
             with k0._file_row_snapshot(owner, ticket) as db:
                 if not k0._segment_schema_current(db):
@@ -154,20 +151,6 @@ def _read_packed(stream, root, items):
                       f"TASK_RECORD_PACKED_UNREADABLE: {getattr(exc, 'code', None) or type(exc).__name__}",
                       str(path)) from exc
     return found
-
-
-def _witness_ticket(owner):
-    """已确认发布的见证票；确认未发布返回 None。读忙短等重试，仍忙抛原 OWNER_STATE_READ_BUSY。"""
-    for attempt in range(_PACKED_BUSY_RETRY_COUNT + 1):
-        try:
-            return k0._confirmed_file_row_ticket(owner)
-        except k0.OwnerStateError as exc:
-            if exc.code == "OWNER_STATE_NOT_CONFIRMED":
-                return None
-            if exc.code != "OWNER_STATE_READ_BUSY" or attempt == _PACKED_BUSY_RETRY_COUNT:
-                raise
-        time.sleep(_PACKED_BUSY_RETRY_MS / 1000)
-    return None
 
 
 def _latest_revisions(db, scope, stream, relatives):
@@ -225,6 +208,10 @@ class _Page:
         self.entries = self.bytes = 0
         self.pairs: list[_Pair] = []
         self.orphans: list[tuple[tuple[str, ...], str]] = []  # 记录已删、JSON 锁还在（删锁前中断）的（库位置, 记录文件名）
+        self.unproven: dict[str, int] = {}  # 证不了可打包而留着的件或库（打不开、读不了、保全、忙、证明不齐），按原因计数
+
+    def keep(self, reason):
+        self.unproven[reason] = self.unproven.get(reason, 0) + 1
 
     def full(self):
         return (len(self.pairs) >= _TASK_RECORD_PACK_PAGE_RECORDS or self.entries >= _TASK_RECORD_PACK_PAGE_ENTRIES
@@ -276,18 +263,13 @@ def _pair_for(root, store, task_id, link, page):
     return _Pair(task_id, link["thread_id"], (), parts, member)
 
 
-def _names(value):
-    """续点里保存的待看名字（至多一次领取的条数）。"""
-    return [name for name in value if isinstance(name, str)][:_TASK_RECORD_PACK_LIST_ENTRIES] if isinstance(
-        value, list) else []
-
-
 def _discover(root, store, after, page, held, busy):
     """一个物理续点走完本户全部会话库：先户级会话库，再 workspace/runtime/workspaces 下逐个工作区会话库；库按目录
     物理次序，库内名字也按物理次序，不全列、不排序。只取带本版归属、已关闭、静置满宽限且结算事实齐全的一对。
 
-    每次列目录（含没有 tasks/ 的工作区那一次探查）、实际看过的每个库名和每个名字各记一个目录项额度；额度、对数、
-    字节或时间用尽即交还，领到还没看的库名和名字随续点保存，下页先看。每页至少看一项，一开页就超时也前进。旧件
+    每次列目录（含没有 tasks/ 的工作区那一次探查）记一个目录项额度，列出的每个库名和每个名字也各记一个（看它的
+    代价随列出预付）；额度、对数、字节或时间用尽即交还，领到还没看的库名和名字随续点保存，下页先看、不再记账。
+    每页至少看一项，一开页就超时也前进。旧件
     （没有本版归属）只看一眼，不打包。after 是上页续点（空即从头）；store 是户级会话库（可空，用到才开）。
     返回 (续点, 是否走完一遍)。"""
     from ..conversation.ledger_gc import THREAD_SETTLE_GRACE_SECONDS
@@ -295,14 +277,11 @@ def _discover(root, store, after, page, held, busy):
     from ..conversation.store import ConversationStore
     from .owner_maintenance import _run_task_unsettled
 
-    state = after if isinstance(after, dict) else {}
-    scope = state.get("scope") if isinstance(state.get("scope"), str) else ""
-    if scope.startswith(".") or "/" in scope or "\0" in scope:
-        state, scope = {}, ""  # 续点坏了：从头走一遍，不卡在这里
-    position = state.get("dir") if isinstance(state.get("dir"), dict) else {}
-    queue, eof = _names(state.get("queue")), state.get("eof") is True
-    scopes = state.get("scopes") if isinstance(state.get("scopes"), dict) else {}
-    pending, scopes_eof = _names(state.get("scope_queue")), state.get("scopes_eof") is True
+    state = after or {}
+    scope, position, queue, eof = state.get("scope", ""), state.get("dir", {}), list(state.get("queue", [])), state.get(
+        "eof", False)
+    scopes, pending, scopes_eof = state.get("scopes", {}), list(state.get("scope_queue", [])), state.get(
+        "scopes_eof", False)
     opened = {} if store is None else {"": store}
     page.entries += 1
     cutoff = page.now - THREAD_SETTLE_GRACE_SECONDS
@@ -310,7 +289,8 @@ def _discover(root, store, after, page, held, busy):
     while True:
         if visited and page.full():
             break
-        want = max(1, min(_TASK_RECORD_PACK_LIST_ENTRIES, _TASK_RECORD_PACK_PAGE_ENTRIES - page.entries))
+        # 一次只领本页还剩的额度，列出即记账；额度已用完也领一个，保证每页前进。
+        want = max(1, _TASK_RECORD_PACK_PAGE_ENTRIES - page.entries)
         if not queue and eof:
             # 这个库走完：换下一个工作区会话库；库名也按物理续点领取，没看的随续点保存。
             if not pending:
@@ -319,16 +299,18 @@ def _discover(root, store, after, page, held, busy):
                 try:
                     names, following, scopes_eof = directory_page(root, _WORKSPACE_STORES, scopes, want,
                                                                   require_dir_fd=False)
-                except OSError:
-                    names, following, scopes_eof = [], {}, True  # 工作区目录打不开（换成链接等）：本遍到此为止，不卡全户
-                page.entries += 1
+                except OSError as exc:
+                    # 产品规则：workspaces 目录打不开（换成链接、无权限）就证不了可打包，里面全留着并计数；本遍到此为止，
+                    # 户级会话库已走过，下遍照常。
+                    page.keep(f"workspaces_unopenable:{type(exc).__name__}")
+                    return {}, True
+                page.entries += 1 + len(names)
                 if not names and not scopes_eof and following == scopes:
                     break  # 目录流暂时领不到：本页停在原续点，下页再来
                 scopes, pending = following, list(names)
                 continue
             name = pending.pop(0)
             visited += 1
-            page.entries += 1
             if not name.startswith("."):
                 scope, position, queue, eof = name, {}, [], False
             continue
@@ -337,18 +319,17 @@ def _discover(root, store, after, page, held, busy):
             try:
                 # 没有 tasks/ 的工作区：这一次打开就返回空且走完，代价同列一次空目录。
                 names, following, eof = directory_page(root, parts, position, want, require_dir_fd=False)
-            except OSError:
-                if not scope:
-                    raise
-                names, following, eof = [], {}, True  # 这个工作区会话库打不开（换成链接等）：本遍跳过，不卡全户
-            page.entries += 1
+            except OSError as exc:
+                # 产品规则：这个会话库打不开（换成链接、无权限）就证不了可打包，库里全留着并计数，接着走下一个库。
+                page.keep(f"store_unopenable:{type(exc).__name__}")
+                names, following, eof = [], position, True
+            page.entries += 1 + len(names)
             if not names and not eof and following == position:
                 break
             position, queue = following, list(names)
             continue
         name = queue.pop(0)
         visited += 1
-        page.entries += 1
         if not name.startswith(".") and name.endswith(".json.lock"):
             if not os.path.lexists(root.joinpath(*parts, name[:-5])):
                 page.orphans.append((_store_parts(scope), name[:-5]))
@@ -357,13 +338,19 @@ def _discover(root, store, after, page, held, busy):
             continue
         try:
             read = _read_leaf(root, parts, name, page.now, page.activated_ns)
-        except OSError:
-            read = None
+        except FileNotFoundError:
+            continue  # 列出后被删或改名：已经没有可留的
+        except OSError as exc:
+            page.keep(f"record_unreadable:{type(exc).__name__}")  # 产品规则：读不了就证不了可打包，留着并计数
+            continue
         link = _json(read[1]) if read is not None else None
         task_id = name[:-5]
         if (link is None or link.get("pack_origin") != TASK_LINK_PACK_ORIGIN or link.get("task_id") != task_id
                 or str(link.get("status") or "") not in THREAD_TASK_LINK_INACTIVE_STATUSES
-                or not isinstance(link.get("thread_id"), str) or not link["thread_id"] or task_id in held):
+                or not isinstance(link.get("thread_id"), str) or not link["thread_id"]):
+            continue
+        if task_id in held:
+            page.keep("legal_hold")
             continue
         if busy is None:
             from .run_workspace_locks import scheduler_busy_run_ids
@@ -371,16 +358,19 @@ def _discover(root, store, after, page, held, busy):
             busy = scheduler_busy_run_ids(root)
         page.entries += 4
         if task_id in busy:
+            page.keep("scheduler_busy")
             continue
         if scope not in opened:
             opened[scope] = ConversationStore(root.joinpath(*_store_parts(scope), "conversations"), initialize=False)
         here = opened[scope]
         try:
-            # 结算证明按这个记录所在的会话库取；读不清（坏账、忙、身份不符）一律留散件，不影响本户其余维护。
-            pair = None if _run_task_unsettled(here, task_id, cutoff) else _pair_for(root, here, task_id, link, page)
-        except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error):
-            pair = None
+            # 结算证明按这个记录所在的会话库取；证明读不清（忙为 EAGAIN、库忙、坏账）的这一条留散件并计数，不影响其余。
+            reason = _run_task_unsettled(here, task_id, cutoff)
+            pair = None if reason else _pair_for(root, here, task_id, link, page)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            reason, pair = f"proof_unreadable:{type(exc).__name__}", None
         if pair is None:
+            page.keep(reason or "member_unproven")
             continue
         pair.record, pair.store, pair.store_parts = read, here, _store_parts(scope)
         page.pairs.append(pair)
@@ -503,9 +493,6 @@ def pack_task_records_slice(home, prior: dict, *, now: float, borrow=None) -> di
         if activated is None:
             return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "not_activated")
         cursor["activated_ns"] = activated
-    if not root.joinpath(*_TASKS).is_dir() and not root.joinpath(*_WORKSPACE_STORES).is_dir():
-        return {"activated_ns": cursor["activated_ns"], "resume_at": now + TURN_FILE_PACK_GRACE_SECONDS,
-                "pending": False, "packed": 0, "bytes": 0, "kept": 0, "locks": 0}
     # 先只读发现（会话库用到才开）；有可打包的一对才在写页里核门，无件的整轮不碰运行库。
     page = _Page(now, time.monotonic() + _TASK_RECORD_PACK_PAGE_MS / 1000, cursor["activated_ns"])
     try:
@@ -513,6 +500,7 @@ def pack_task_records_slice(home, prior: dict, *, now: float, borrow=None) -> di
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         return rest_for(_TASK_RECORD_PACK_RETRY_SECONDS, getattr(exc, "code", None) or type(exc).__name__)
     counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0}
+    unproven = {"unproven": page.unproven} if page.unproven else {}
     if page.pairs or page.orphans:
         try:
             counts = _write_page(root, page, borrow)
@@ -525,8 +513,8 @@ def pack_task_records_slice(home, prior: dict, *, now: float, borrow=None) -> di
     if done:
         # 一轮走完：续点清零，到下一次宽限后的维护才再列目录。
         return {"activated_ns": cursor["activated_ns"], "resume_at": now + TURN_FILE_PACK_GRACE_SECONDS,
-                "pending": False, **counts}
-    return {"activated_ns": cursor["activated_ns"], "cursor": position, "pending": True, **counts}
+                "pending": False, **counts, **unproven}
+    return {"activated_ns": cursor["activated_ns"], "cursor": position, "pending": True, **counts, **unproven}
 
 
 __all__ = [

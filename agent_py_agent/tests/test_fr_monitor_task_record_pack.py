@@ -287,6 +287,10 @@ def test_old_young_open_and_busy_runs_stay_loose(tmp_path, channel, where):
     # 再过一天也不碰旧存量和未结算的运行。
     _maintain(env, time.time() + 2 * 86400)
     assert _stat(files) == before
+    # 带归属、已关闭、静置满宽限却证不了的那一条按原因计数留着（调度还持有这次运行）。
+    pack = importlib.import_module(PACK)
+    step = pack.pack_task_records_slice(env.home, {}, now=time.time() + 2 * 86400)
+    assert step.get("unproven") == {"scheduler_busy": 1}, step
 
 
 @pytest.mark.parametrize("where", WHERE)
@@ -652,7 +656,7 @@ def test_ten_thousand_old_task_files_page_in_bounded_steps_and_a_new_run_still_p
     for _ in range(len(old) // (page_limit - 1) + 4):
         listed.append(0)
         prior = pack.pack_task_records_slice(env.home, prior, now=now)
-        assert listed[-1] <= page_limit + 32, listed[-1]
+        assert listed[-1] <= page_limit, listed[-1]
         if not prior.get("pending"):
             break
         assert prior.get("cursor") and prior["cursor"] not in seen
@@ -671,9 +675,9 @@ def test_ten_thousand_old_task_files_page_in_bounded_steps_and_a_new_run_still_p
     for _ in range(3):
         listed.append(0)
         prior = pack.pack_task_records_slice(env.home, prior, now=now)
-        # 续点（物理位置或领到未看的名字）每拍都变：至少看了一个名字；一次最多再领 32 个。
+        # 续点（物理位置或领到未看的名字）每拍都变：至少看了一个名字；一次最多领一页额度。
         assert prior.get("pending") and prior.get("cursor") and prior["cursor"] not in seen, prior
-        assert listed[-1] <= 32
+        assert listed[-1] <= page_limit
         seen.append(prior["cursor"])
     assert listed[-3] >= 1 and len(seen[-1]["queue"]) < len(seen[0]["queue"])
 
@@ -774,7 +778,7 @@ def test_real_monitor_runs_pack_their_workspace_store_files_three_to_zero(tmp_pa
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_ten_thousand_old_task_files_across_workspace_stores_page_in_bounded_steps(tmp_path, monkeypatch, channel):
     """真实 local/main 有 137 个工作区会话库：1 万个旧件分在 40 个库（每库 250 个），另有 100 个库没有 tasks/。
-    一个续点先库名后记录名：每拍列出的名字（库名与记录名合计）不超过一页额度加一次领取，续点每拍前进，一遍在有界
+    一个续点先库名后记录名：每拍列出的名字（库名与记录名合计）不超过一页额度，续点每拍前进，一遍在有界
     拍数内走完；工作区会话库里新结算的运行照样打包，旧件一个不动、一个不进月段。"""
     pack = importlib.import_module(PACK)
     env = _home(tmp_path, channel, "workspace")
@@ -796,12 +800,13 @@ def test_ten_thousand_old_task_files_across_workspace_stores_page_in_bounded_ste
     _activate(env)
     time.sleep(0.01)
     new = [_run(env, n) for n in range(2)]
-    listed = [0]
+    listed, probed = [0], set()
     real_page = pack.directory_page
 
-    def page_spy(*args, **kwargs):
-        names, following, complete = real_page(*args, **kwargs)
+    def page_spy(root, parts, *args, **kwargs):
+        names, following, complete = real_page(root, parts, *args, **kwargs)
         listed[-1] += len(names)
+        probed.update(parts[3:4])
         return names, following, complete
 
     monkeypatch.setattr(pack, "directory_page", page_spy)
@@ -812,7 +817,7 @@ def test_ten_thousand_old_task_files_across_workspace_stores_page_in_bounded_ste
     for _ in range((len(old) + 4 * scopes) // (page_limit - 32) + 4):
         listed.append(0)
         prior = pack.pack_task_records_slice(env.home, prior, now=now)
-        assert listed[-1] <= page_limit + 32, listed[-1]
+        assert listed[-1] <= page_limit, listed[-1]
         if not prior.get("pending"):
             break
         assert prior.get("cursor") and prior["cursor"] not in seen
@@ -822,14 +827,15 @@ def test_ten_thousand_old_task_files_across_workspace_stores_page_in_bounded_ste
     assert [p for p in _files(env, new) if p.exists()] == []
     assert {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in old} == before
     assert not [row for row in _rows(env) if "/old-" in row[1]] and len(_rows(env)) == 4
-    assert len({cursor.get("scope") for cursor in seen}) > 40  # 走过各个工作区会话库，不是一拍一库
+    # 每个工作区会话库（含没有 tasks/ 的）都探查过，且一拍走过多个库，不是一拍一库。
+    assert probed == {path.name for path in workspaces.iterdir()} and len(seen) < scopes
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
 @pytest.mark.parametrize("linked", ["scope", "workspaces"])
-def test_an_unopenable_workspace_store_is_skipped_and_the_pass_still_ends(tmp_path, channel, linked):
-    """换成符号链接的工作区会话库（或整个 workspaces 目录）打不开：本遍跳过，一遍照常走完、不报错休息、不卡全户；
-    能打开的库照常打包；链接目标一个不动。"""
+def test_an_unopenable_workspace_store_is_kept_counted_and_the_pass_still_ends(tmp_path, channel, linked):
+    """换成符号链接的工作区会话库（或整个 workspaces 目录）打不开：证不了可打包，按产品规则留着并按原因计数；一遍照常
+    走完、不报错休息、不卡全户；能打开的库照常打包；链接目标一个不动。"""
     env = _home(tmp_path, channel, "workspace" if linked == "scope" else "owner")
     _activate(env)
     time.sleep(0.01)
@@ -845,6 +851,8 @@ def test_an_unopenable_workspace_store_is_skipped_and_the_pass_still_ends(tmp_pa
         workspaces.symlink_to(outside, target_is_directory=True)
     step = _maintain(env, time.time() + GRACE + 60)
     assert step.get("pending") is False and "reason" not in step and step.get("packed") == 2, step
+    reason = "store_unopenable" if linked == "scope" else "workspaces_unopenable"
+    assert step.get("unproven") == {f"{reason}:NoFollowPathError": 1}, step
     assert [p for p in _files(env, ids) if p.exists()] == []
     assert (outside / "conversations" / "tasks" / "x.json").read_text() == "{}"
 
