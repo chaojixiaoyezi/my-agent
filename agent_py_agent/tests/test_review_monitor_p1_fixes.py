@@ -151,3 +151,69 @@ def test_deferred_directory_batch_yields_without_polling_it_again_in_the_same_pa
     page = wake_ledger_pack._Page(tmp_path, time.time(), time.monotonic() - 1, None, set())
     _cursor, complete = wake_ledger_pack._discover(page, "")
     assert not complete and not page.items and not page.orphans
+
+
+def test_nonempty_tool_output_inventory_does_not_read_an_entire_rejected_directory(tmp_path, monkeypatch):
+    """The optional empty blob directories must not defeat the run inventory entry bound."""
+    from contextlib import ExitStack
+
+    from agent_py_agent.agent.user_space import run_dir_pack
+
+    run = tmp_path / "one-run"
+    artifacts = run / "work" / "blobs" / "tool_outputs"
+    artifacts.mkdir(parents=True)
+    cap = run_dir_pack._UNIT_MAX_ENTRIES
+    for seq in range(cap + 7):
+        (artifacts / f"image-{seq:03d}.txt").write_text("a tile")
+    identity = artifacts.stat()
+    observed = 0
+
+    def watched(fd):
+        info = os.fstat(fd) if isinstance(fd, int) else os.stat(fd)
+        return (info.st_dev, info.st_ino) == (identity.st_dev, identity.st_ino)
+
+    class CountedIterator:
+        def __init__(self, it):
+            self.it = it
+
+        def __iter__(self):
+            return self
+
+        def __next__(self):
+            nonlocal observed
+            item = next(self.it)
+            observed += 1
+            return item
+
+        def close(self):
+            return self.it.close()
+
+        def __enter__(self):
+            self.it.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self.it.__exit__(*exc)
+
+    class DirectoryObserver:
+        # Only this module's two listing calls are counted, after the real filesystem returns.
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def listdir(self, fd):
+            nonlocal observed
+            result = os.listdir(fd)
+            if watched(fd):
+                observed += len(result)
+            return result
+
+        def scandir(self, fd):
+            result = os.scandir(fd)
+            return CountedIterator(result) if watched(fd) else result
+
+    monkeypatch.setattr(run_dir_pack, "os", DirectoryObserver())
+    with ExitStack() as stack:
+        fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, fd)
+        assert run_dir_pack._walk(fd, stack) is None
+    assert observed <= cap, f"rejected a nonempty directory only after reading {observed} names (unit cap {cap})"
