@@ -272,10 +272,9 @@ def test_quota_scan_cache_evicts_and_closes_previous_stack(tmp_path, monkeypatch
     assert old.gi_frame is None
 
 
-# LLM: 深度截断仍关闭式失败；子目录打开/列目录故障按 12-18 自愈合同跳过该子树、记 quota_unlistable，
-#   但本轮不是完整测量：总量保持脏、旧预留不回收；扫描栈都须释放，故障消失后下一轮量到真实大小。
-# 函数用途: 验证不完整对账不发布干净总量、不清除旧预留。
-@pytest.mark.parametrize('failure', ['depth', 'open', 'list'])
+# LLM: 深度截断和真实目录打开故障都不能发布complete或清除旧预留；异常须释放扫描栈。
+# 函数用途: 验证不完整对账严格关闭式失败，保留最后持久回执。
+@pytest.mark.parametrize('failure', ['depth', 'open'])
 def test_quota_scan_error_keeps_reservation_and_closes_stack(tmp_path, monkeypatch, failure):
     _reconcile(tmp_path, max_entries=1, max_ms=1000)
     path = tmp_path / '.owner-quota-ledger.json'
@@ -289,162 +288,22 @@ def test_quota_scan_error_keeps_reservation_and_closes_stack(tmp_path, monkeypat
             directory = directory / 'd'
             directory.mkdir()
         (directory / 'data').write_bytes(b'abc')
-        with pytest.raises((quota.OwnerQuotaUnavailable, PermissionError)):
-            _reconcile(tmp_path, max_entries=1000, max_ms=1000)
-        assert json.loads(path.read_text()) == ledger
-        assert all(key[1] != str(tmp_path) for key in quota._QUOTA_SCANS)
-        return
-    (tmp_path / 'top.bin').write_bytes(b'abc')
-    (tmp_path / 'bad').mkdir()
-    (tmp_path / 'bad' / 'inside.bin').write_bytes(b'x' * 7)
-    if failure == 'open':
+    else:
+        (tmp_path / 'bad').mkdir()
         original = quota.open_directory_beneath
 
         # LLM: 只在真实遍历将进入子目录时注入EACCES，不替换扫描结果或账本。
         # 函数用途: 模拟中途权限故障。
         def denied(root, parts, **kwargs):
             if parts == ('bad',):
-                raise PermissionError(errno.EACCES, 'directory denied')
+                raise PermissionError('directory denied')
             return original(root, parts, **kwargs)
 
         monkeypatch.setattr(quota, 'open_directory_beneath', denied)
-        code = 'EACCES'
-    else:
-        original = quota._quota_scandir
-        bad = (tmp_path / 'bad').stat()
-
-        # 函数用途: 目录能打开、但读目录项时报EIO（坏盘块），只对 bad 注入。
-        def unreadable(descriptor):
-            info = os.fstat(descriptor)
-            if (info.st_dev, info.st_ino) == (bad.st_dev, bad.st_ino):
-                raise OSError(errno.EIO, 'directory read failed')
-            return original(descriptor)
-
-        monkeypatch.setattr(quota, '_quota_scandir', unreadable)
-        code = 'EIO'
-    result = _reconcile(tmp_path, max_entries=1000, max_ms=1000)
-    after = json.loads(path.read_text())
-    assert result['complete'] is True
-    assert result['cursor']['unlistable'] == [{'path': 'bad', 'reason': f'quota_unlistable:{code}'}]
-    assert after['reconcile_cursor']['unlistable'] == result['cursor']['unlistable']
-    assert after['reservations'] == ledger['reservations'] and after['reserved_bytes'] == ledger['reserved_bytes']
+    with pytest.raises((quota.OwnerQuotaUnavailable, PermissionError)):
+        _reconcile(tmp_path, max_entries=1000, max_ms=1000)
+    assert json.loads(path.read_text()) == ledger
     assert all(key[1] != str(tmp_path) for key in quota._QUOTA_SCANS)
-    assert after['reconcile_cursor']['metadata_invalidated'] is True
-    assert after['reconcile_cursor']['metadata_complete'] is False
-    assert after['dirty_since'] is not None and after['usage_authoritative'] is False
-    assert after['used_bytes'] == 3
-    monkeypatch.undo()
-    healed = _reconcile(tmp_path, max_entries=1000, max_ms=1000)
-    final = json.loads(path.read_text())
-    assert healed['complete'] is True and 'unlistable' not in healed['cursor']
-    assert healed['used_bytes'] == final['used_bytes'] == 10
-    assert final['dirty_since'] is None and final['usage_authoritative'] is True
-    assert final['reservations'] == {} and final['reserved_bytes'] == 0
-
-
-# LLM: 宿主子树（compact/、data/governance_reviews/）照常计费、只是不建目录行；它列不了时本轮同样少计，
-#   不能因“宿主子树不作废目录表”而把少计的总量发布成干净权威值，也不能回收旧预留。
-# 函数用途: 复现宿主子树不可列时整轮完成即发布干净总量的少计。
-@pytest.mark.parametrize('host_parts', [('compact',), ('data', 'governance_reviews')])
-def test_unlistable_host_subtree_keeps_total_dirty_until_measured(tmp_path, monkeypatch, host_parts):
-    host = tmp_path.joinpath(*host_parts)
-    host.mkdir(parents=True)
-    host.joinpath('kept.bin').write_bytes(b'h' * 8)
-    (tmp_path / 'top.bin').write_bytes(b'ab')
-    first = _reconcile(tmp_path, max_entries=1000, max_ms=1000)
-    assert first['complete'] is True and first['used_bytes'] == 10
-    path = tmp_path / '.owner-quota-ledger.json'
-    ledger = json.loads(path.read_text())
-    ledger.update(reservations={'dead': {'bytes': 5, 'expires_at': 1}}, reserved_bytes=5,
-                  revision=ledger['revision'] + 1)
-    path.write_text(json.dumps(ledger))
-    original = quota.open_directory_beneath
-
-    # 函数用途: 只对宿主子树目录注入EACCES。
-    def denied(root, parts, **kwargs):
-        if parts == host_parts:
-            raise PermissionError(errno.EACCES, 'directory denied')
-        return original(root, parts, **kwargs)
-
-    monkeypatch.setattr(quota, 'open_directory_beneath', denied)
-    result = _reconcile(tmp_path, max_entries=1000, max_ms=1000)
-    after = json.loads(path.read_text())
-    assert result['complete'] is True
-    assert result['cursor']['unlistable'] == [{'path': '/'.join(host_parts), 'reason': 'quota_unlistable:EACCES'}]
-    assert after['used_bytes'] == 2
-    assert after['dirty_since'] is not None and after['usage_authoritative'] is False
-    assert after['reservations'] == ledger['reservations'] and after['reserved_bytes'] == ledger['reserved_bytes']
-    assert all(key[1] != str(tmp_path) for key in quota._QUOTA_SCANS)
-    monkeypatch.undo()
-    healed = _reconcile(tmp_path, max_entries=1000, max_ms=1000)
-    final = json.loads(path.read_text())
-    assert healed['complete'] is True and 'unlistable' not in healed['cursor']
-    assert final['used_bytes'] == 10
-    assert final['dirty_since'] is None and final['usage_authoritative'] is True
-    assert final['reservations'] == {}
-
-
-# LLM: 发布前漂移清点补扫走过之后才出现的子树；其中宿主子树列不了时少计，补扫结果不能当作完整子树并入总量。
-# 函数用途: 验证补扫遇到不可列的宿主子树返回None（本轮置脏），故障消失后补扫量到真实大小。
-def test_drift_subtree_with_unlistable_host_dir_is_not_complete(tmp_path, monkeypatch):
-    host = tmp_path / 'data' / 'governance_reviews'
-    host.mkdir(parents=True)
-    host.joinpath('kept.bin').write_bytes(b'h' * 8)
-    (tmp_path / 'data' / 'plain.bin').write_bytes(b'ab')
-
-    def drain(iterator):
-        while True:
-            try:
-                next(iterator)
-            except StopIteration as stop:
-                return stop.value
-
-    original = quota.open_directory_beneath
-
-    # 函数用途: 只对宿主子树目录注入EACCES。
-    def denied(root, parts, **kwargs):
-        if parts == ('data', 'governance_reviews'):
-            raise PermissionError(errno.EACCES, 'directory denied')
-        return original(root, parts, **kwargs)
-
-    monkeypatch.setattr(quota, 'open_directory_beneath', denied)
-    assert drain(quota._scan_new_quota_subtree(tmp_path, 'data')) is None
-    monkeypatch.undo()
-    used, inodes, _rows = drain(quota._scan_new_quota_subtree(tmp_path, 'data'))
-    assert (used, inodes) == (10, 2)
-
-
-# LLM: 冷续扫从持久续点逐层下钻；续点所在的子目录在两片之间变得打不开时，同样按 quota_unlistable 跳过整棵，
-#   不能因续扫的逐层定位而让这一户每片都抛错直到游标过期。
-# 函数用途: 验证冷续扫进入已不可列的子目录时本片照常完成、记原因并置脏，故障消失后量到真实大小。
-def test_cold_resume_into_directory_that_became_unlistable(tmp_path, monkeypatch):
-    for idx in range(6):
-        sub = tmp_path / 'a' / f'b{idx}'
-        sub.mkdir(parents=True)
-        (sub / 'f.bin').write_bytes(b'x' * 3)
-    (tmp_path / 'z.bin').write_bytes(b'zz')
-    first = _reconcile(tmp_path, max_entries=4, max_ms=1000)
-    assert not first['complete'] and first['cursor']['last_relpath'].startswith('a/b')
-    _r7_clear_scans()
-    original = quota.open_directory_beneath
-
-    # 函数用途: 只对续点所在的子目录 a 注入EACCES。
-    def denied(root, parts, **kwargs):
-        if parts == ('a',):
-            raise PermissionError(errno.EACCES, 'directory denied')
-        return original(root, parts, **kwargs)
-
-    monkeypatch.setattr(quota, 'open_directory_beneath', denied)
-    result = _reconcile(tmp_path, max_entries=1000, max_ms=1000)
-    ledger = _r7_ledger(tmp_path)
-    assert result['complete'] is True
-    assert result['cursor']['unlistable'] == [{'path': 'a', 'reason': 'quota_unlistable:EACCES'}]
-    assert ledger['dirty_since'] is not None and ledger['usage_authoritative'] is False
-    assert (os.getpid(), str(tmp_path.resolve())) not in quota._QUOTA_SCANS
-    monkeypatch.undo()
-    healed = _reconcile(tmp_path, max_entries=1000, max_ms=1000)
-    assert healed['complete'] is True and 'unlistable' not in healed['cursor']
-    assert healed['used_bytes'] == 20 and _r7_ledger(tmp_path)['dirty_since'] is None
 
 
 # LLM: 两个真实owner交替不能重置epoch；清空缓存模拟新进程仍须恢复原持久路径与部分合计。
