@@ -50,6 +50,9 @@ GRACE = 3600
 CHANNELS = ("local_main", "feishu")
 FEISHU = "ou_synthetic_monitor_pack"
 PACK = "agent_py_agent.agent.user_space.task_record_pack"
+# 真实运行的任务链接写在工作区会话库（workspace/runtime/workspaces/<scope>/conversations），不在户级会话库。
+SCOPE = "main-0123456789ab"
+WHERE = ("owner", "workspace")
 R1208 = "155d6e71a514093a82a6c9c988487b53176a606f"
 
 
@@ -58,12 +61,13 @@ def _seed(root):
         conn.execute("INSERT INTO metadata VALUES('schema_generation','1')")
 
 
-def _attach(env, paths, owner, ident):
-    env.home, env.root = paths, Path(paths.owner_home_dir)
+def _attach(env, paths, owner, ident, where="owner"):
+    env.home, env.root, env.ident = paths, Path(paths.owner_home_dir), ident
     policy = json.loads(Path(paths.owner_retention_json).read_text())
     policy["maintenance_interval_seconds"] = 60
     Path(paths.owner_retention_json).write_text(json.dumps(policy))
-    env.store = ConversationStore(env.root / "conversations")
+    env.store_rel = "conversations" if where == "owner" else f"workspace/runtime/workspaces/{SCOPE}/conversations"
+    env.store = ConversationStore(env.root / env.store_rel)
     env.works = {}
     env.thread = env.store.threads.get_or_create({
         "canonical_user_id": ident.owner_id, "channel": "tui" if env.channel == "local_main" else "feishu",
@@ -77,8 +81,8 @@ def _attach(env, paths, owner, ident):
     return env
 
 
-def _home(tmp_path, channel):
-    """更新前的家：运行库还在旧代，没有 K0 见证。"""
+def _home(tmp_path, channel, where="owner"):
+    """更新前的家：运行库还在旧代，没有 K0 见证。where 选调度写任务链接的会话库（户级或工作区）。"""
     base = ensure_my_agent_home(tmp_path.resolve() / "demo")
     main = Path(base.owner_home_dir)
     ident = OwnerIdentity.local_main() if channel == "local_main" else OwnerIdentity.provider_user("feishu", FEISHU)
@@ -87,7 +91,7 @@ def _home(tmp_path, channel):
     if channel == "feishu":
         _seed(main)
     _seed(Path(paths.owner_home_dir))
-    return _attach(SimpleNamespace(channel=channel, main=main), paths, owner, ident)
+    return _attach(SimpleNamespace(channel=channel, main=main), paths, owner, ident, where)
 
 
 def _activate(env):
@@ -226,9 +230,10 @@ def _strip_mark(env, task):
     path.write_text(json.dumps(payload))
 
 
+@pytest.mark.parametrize("where", WHERE)
 @pytest.mark.parametrize("channel", CHANNELS)
-def test_settled_new_monitor_runs_leave_no_loose_task_files(tmp_path, channel):
-    env = _home(tmp_path, channel)
+def test_settled_new_monitor_runs_leave_no_loose_task_files(tmp_path, channel, where):
+    env = _home(tmp_path, channel, where)
     _activate(env)
     time.sleep(0.01)
     ids = [_run(env, n) for n in range(10)]
@@ -253,9 +258,10 @@ def test_settled_new_monitor_runs_leave_no_loose_task_files(tmp_path, channel):
     assert {p.parent.name for p in parts} == {"task_record", "task_member"} and len(parts) == 2
 
 
+@pytest.mark.parametrize("where", WHERE)
 @pytest.mark.parametrize("channel", CHANNELS)
-def test_old_young_open_and_busy_runs_stay_loose(tmp_path, channel):
-    env = _home(tmp_path, channel)
+def test_old_young_open_and_busy_runs_stay_loose(tmp_path, channel, where):
+    env = _home(tmp_path, channel, where)
     old = [_run(env, n) for n in range(3)]  # 启用前的旧存量
     for task in old:
         _strip_mark(env, task)
@@ -283,9 +289,10 @@ def test_old_young_open_and_busy_runs_stay_loose(tmp_path, channel):
     assert _stat(files) == before
 
 
+@pytest.mark.parametrize("where", WHERE)
 @pytest.mark.parametrize("channel", CHANNELS)
-def test_a_late_stop_after_packing_writes_a_new_loose_revision_that_wins(tmp_path, channel):
-    env = _home(tmp_path, channel)
+def test_a_late_stop_after_packing_writes_a_new_loose_revision_that_wins(tmp_path, channel, where):
+    env = _home(tmp_path, channel, where)
     _activate(env)
     time.sleep(0.01)
     ids = [_run(env, n) for n in range(3)]
@@ -443,7 +450,7 @@ owner = resolve_owner_home(home, ident)
 paths = home_paths_with_owner(home_paths(home), owner)
 root = Path(paths.owner_home_dir)
 assert root == Path(buf['root']), (root, buf['root'])
-store = ConversationStore(root / 'conversations')
+store = ConversationStore(root / buf['store'])
 tasks, thread_id = store.tasks, buf['thread']
 out = {}
 if buf['action'] == 'read':
@@ -509,14 +516,14 @@ def releases():
 def _old(release, env, action, **data):
     tree, base_env = release
     payload = dict(home=str(env.home.root), channel=env.channel, owner=env.owner_id, root=str(env.root),
-                   thread=env.thread, action=action, **data)
+                   thread=env.thread, store=env.store_rel, action=action, **data)
     proc = subprocess.run([sys.executable, "-B", "-X", "gil=0", "-c", _OLD], cwd=tree, env=base_env,
                           input=json.dumps(payload), capture_output=True, text=True, timeout=180)
     assert proc.returncode == 0, proc.stderr[-3000:]
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
 
-def _toy_env(tmp_path, monkeypatch, channel):
+def _toy_env(tmp_path, monkeypatch, channel, where="owner"):
     """与 test_storage_wiring 同一替身安装：真实启用流程升代并发布 K0 见证，真实 export-back --all 交接回旧代。"""
     from agent_py_agent.tests import test_storage_wiring as wiring
 
@@ -531,7 +538,7 @@ def _toy_env(tmp_path, monkeypatch, channel):
     owner = ensure_owner_home(ctx.home, ident) if channel == "feishu" else resolve_owner_home(ctx.home, ident)
     paths = home_paths_with_owner(home, owner)
     env = SimpleNamespace(channel=channel, main=ctx.home / "owners" / wiring.LOCAL, owner_id=key.rsplit("/", 1)[-1])
-    _attach(env, paths, owner, ident)
+    _attach(env, paths, owner, ident, where)
     assert env.root == ctx.home / "owners" / key
     return ctx, env, wiring
 
@@ -549,12 +556,13 @@ def _convert_for_1117(env):
             assert code == 0 and receipt["state"] in ("preview", "ready"), receipt
 
 
+@pytest.mark.parametrize("where", WHERE)
 @pytest.mark.parametrize("channel", CHANNELS)
 @pytest.mark.parametrize("name", ["1208", "1117"])
 def test_rollback_hides_packed_runs_without_ghosts_or_reruns_and_reupdate_reads_all(
-        tmp_path, monkeypatch, channel, name, releases):
+        tmp_path, monkeypatch, channel, name, releases, where):
     release = releases[name]
-    ctx, env, wiring = _toy_env(tmp_path, monkeypatch, channel)
+    ctx, env, wiring = _toy_env(tmp_path, monkeypatch, channel, where)
     # 更新前的旧存量（没有归属标记）。
     old = [_run(env, n) for n in range(2)]
     for task in old:
@@ -668,3 +676,150 @@ def test_ten_thousand_old_task_files_page_in_bounded_steps_and_a_new_run_still_p
         assert listed[-1] <= 32
         seen.append(prior["cursor"])
     assert listed[-3] >= 1 and len(seen[-1]["queue"]) < len(seen[0]["queue"])
+
+
+# ---- 真实路径：任务链接在工作区会话库 ----
+
+def _real_runs(env, base, count):
+    """产品真实路径（同 fr_growth_harness 的 _monitors/_tick_monitors）：SimpleAgent + 离线 Echo 档 + 调度入队 +
+    后台主代理执行，投递 none；count 个一次性 at 计划各跑一轮。返回 (代理自己的工作区会话库, 线程, 运行号)。"""
+    from agent_py_agent.agent.conversation import (
+        BackgroundMainAgentRuntime,
+        BackgroundMainAgentScheduler,
+    )
+    from agent_py_agent.agent.conversation.channels import FakeDeliveryService
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
+
+    ident = env.ident
+    config = AgentConfig(model_backend="echo", enable_plugins=False, my_agent_home=str(env.home.root),
+                         my_agent_owner_provider=ident.provider, my_agent_owner_kind=ident.owner_kind,
+                         my_agent_owner_id=ident.owner_id, enable_self_learning=False, mcp_servers={},
+                         memory_curator_enabled=False, memory_compact_remote_enabled=False)
+    main = home_paths_with_owner(ensure_my_agent_home(env.home.root),
+                                 resolve_owner_home(env.home.root, OwnerIdentity.local_main()))
+    profile = "00000000-0000-4000-8000-000000000001"
+    host = SimpleNamespace(home_paths=main, config=config)
+    execute_model_profile_operation(host, "add", {"profile_id": profile, "profile": {
+        "transport": "offline", "model_backend": "echo", "capability": "agentic", "model_name": "fixture-echo"}})
+    for operation in ("set_default", "set_initial"):
+        execute_model_profile_operation(host, operation, {"profile_id": profile})
+    base.mkdir(parents=True, exist_ok=True)
+    agent = SimpleAgent(config, base)
+    agent.scheduler_service.monitor_jitter_window_seconds = 0
+    agent.delivery_service = FakeDeliveryService()
+    try:
+        assert Path(agent.home_paths.owner_home_dir) == env.root
+        now = time.time()
+        thread = agent.conversation_store.threads.get_or_create({
+            "channel": "tui" if env.channel == "local_main" else "feishu", "channel_conversation_id": "monitor",
+            "canonical_user_id": ident.owner_id, "channel_user_id": ident.owner_id,
+            "owner_id": agent.home_paths.owner_id, "owner_home": str(env.root), "workspace_root": str(base),
+            "now": now - 120}).thread_id
+        for n in range(count):
+            agent.scheduler_repository.create_job(SchedulerJobCreateRequest(
+                name=f"synthetic monitor {n}", prompt="Report synthetic status.", thread_id=thread,
+                source_thread_id=thread, now=now - 60, delivery={"mode": "none"},
+                schedule={"kind": "at", "at": now - 1, "timezone": "UTC"}))
+        runtime = BackgroundMainAgentRuntime(agent=agent, store=agent.conversation_store,
+                                             channels=agent.delivery_service)
+        scheduler = BackgroundMainAgentScheduler({"runtime": runtime, "store": runtime.store,
+                                                 "scheduler_service": agent.scheduler_service})
+        agent.scheduler_service.enqueue_ready_runs(now=now)
+        for step in range(6 * count):
+            scheduler.tick(now=now + step)
+            rows, errors = agent.scheduler_repository.history()
+            if len(rows) == count and all(row["status"] == "done" for row in rows):
+                break
+        assert not errors and [row["status"] for row in rows] == ["done"] * count, [
+            (row["status"], row.get("error_code"), str(row.get("error"))[:300]) for row in rows]
+    finally:
+        agent.scheduler_service.monitor_pool.shutdown()
+    return agent.conversation_store, thread, [row["run_id"] for row in rows]
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_real_monitor_runs_pack_their_workspace_store_files_three_to_zero(tmp_path, channel):
+    """主控 12-18 05:5x：两份真实数据 45/57 个运行的任务链接在工作区会话库，户级会话库 0 个；只走户级库的打包一个都
+    没收。红（717adb2e5）：真实路径跑 3 轮、过宽限维护后，工作区会话库每轮 3 个散件（记录、JSON 锁、历史成员）原样
+    留着。绿：3 → 0，各读口答案不变，heal 不剔除；月段键是相对户根的工作区原路径。"""
+    env = _home(tmp_path, channel)
+    _activate(env)
+    time.sleep(0.01)
+    store, thread, runs = _real_runs(env, tmp_path / "base", 3)
+    ws = SimpleNamespace(store=store, thread=thread)
+    prefix = store.storage.task_path("probe").parent.relative_to(env.root).parts[:4]
+    assert prefix[:3] == ("workspace", "runtime", "workspaces") and len(runs) == 3
+    for run in runs:
+        # 真实路径建的链接带本版打包归属（scheduler/service.py _prepare_task_link），已完成；户级会话库没有它。
+        link = json.loads(store.storage.task_path(run).read_text())
+        assert link["pack_origin"] == "monitor_run.v1" and link["status"] == "completed", link
+        assert env.store.tasks.load(run) is None
+    files = _files(ws, runs)
+    assert len(files) == 9 and all(p.exists() for p in files)
+    originals = {p: p.read_bytes() for p in files if not p.name.endswith(".lock")}
+    before = _readers(ws, runs)
+    step = _maintain(env, time.time() + GRACE + 60)
+    assert [p for p in files if p.exists()] == [], step
+    assert _readers(ws, runs) == before
+    assert _heal(ws) == 0 and _readers(ws, runs) == before
+    pack = importlib.import_module(PACK)
+    found = pack.read_packed_task_files(tuple(originals))
+    assert {p: f.data for p, f in found.items()} == originals
+    rows = _rows(env)
+    assert len(rows) == 6 and all(row[1].startswith("/".join(prefix) + "/conversations/") for row in rows), rows
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_ten_thousand_old_task_files_across_workspace_stores_page_in_bounded_steps(tmp_path, monkeypatch, channel):
+    """真实 local/main 有 137 个工作区会话库：1 万个旧件分在 40 个库（每库 250 个），另有 100 个库没有 tasks/。
+    一个续点先库名后记录名：每拍列出的名字（库名与记录名合计）不超过一页额度加一次领取，续点每拍前进，一遍在有界
+    拍数内走完；工作区会话库里新结算的运行照样打包，旧件一个不动、一个不进月段。"""
+    pack = importlib.import_module(PACK)
+    env = _home(tmp_path, channel, "workspace")
+    workspaces = env.root / "workspace" / "runtime" / "workspaces"
+    old = []
+    for n in range(40):
+        tasks = workspaces / f"old-{n:03}" / "conversations" / "tasks"
+        tasks.mkdir(parents=True)
+        for m in range(250):
+            path = tasks / f"old-{m:03}.json"
+            path.write_text(json.dumps({"task_id": path.stem, "thread_id": "thread-old", "goal": "old",
+                                        "status": "completed"}))
+            old.append(path)
+    for n in range(100):
+        (workspaces / f"empty-{n:03}").mkdir()
+    scopes = len(list(workspaces.iterdir()))
+    before = {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in old}
+    time.sleep(0.01)
+    _activate(env)
+    time.sleep(0.01)
+    new = [_run(env, n) for n in range(2)]
+    listed = [0]
+    real_page = pack.directory_page
+
+    def page_spy(*args, **kwargs):
+        names, following, complete = real_page(*args, **kwargs)
+        listed[-1] += len(names)
+        return names, following, complete
+
+    monkeypatch.setattr(pack, "directory_page", page_spy)
+    page_limit = pack._TASK_RECORD_PACK_PAGE_ENTRIES
+    monkeypatch.setattr(pack, "_TASK_RECORD_PACK_PAGE_MS", 60_000)
+    now = time.time() + GRACE + 60
+    prior, seen = {}, []
+    for _ in range((len(old) + 4 * scopes) // (page_limit - 32) + 4):
+        listed.append(0)
+        prior = pack.pack_task_records_slice(env.home, prior, now=now)
+        assert listed[-1] <= page_limit + 32, listed[-1]
+        if not prior.get("pending"):
+            break
+        assert prior.get("cursor") and prior["cursor"] not in seen
+        seen.append(prior["cursor"])
+    else:
+        pytest.fail("one pass over 10,000 old task files in 140 workspace stores did not finish in bounded ticks")
+    assert [p for p in _files(env, new) if p.exists()] == []
+    assert {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in old} == before
+    assert not [row for row in _rows(env) if "/old-" in row[1]] and len(_rows(env)) == 4
+    assert len({cursor.get("scope") for cursor in seen}) > 40  # 走过各个工作区会话库，不是一拍一库
