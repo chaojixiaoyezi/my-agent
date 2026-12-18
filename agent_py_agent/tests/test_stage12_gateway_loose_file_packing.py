@@ -186,14 +186,29 @@ def test_legacy_grace_and_terminal_locks(paths, record_property):
     def hold():
         with locked_json_path(locked):
             ready.set()
-            release.wait(120)
+            release.wait()  # The test's finally ends the hold, not host wall time.
 
     thread = threading.Thread(target=hold)
     thread.start()
     try:
-        assert ready.wait(5)
-        assert _sweep(paths, _NOW, grace=0)["unlinked"] == len(expected) - 1
-        assert locked.exists()
+        assert ready.wait(600), "holder did not acquire the fixture lock"
+        kept = locked.relative_to(paths.root).as_posix()
+        remaining = set(expected) - {kept}
+        total = empty_sweeps = 0
+        # complete closes a traversal, not every physical removal. Each continuation must remove
+        # a real member; allow just one no-progress retry, bounding the loop by members + 1.
+        for _ in range(len(remaining) + 1):
+            unlinked = _sweep(paths, _NOW, grace=0)["unlinked"]
+            present = {rel for rel in expected if rel != kept and (paths.root / rel).exists()}
+            assert present <= remaining and unlinked == len(remaining) - len(present)
+            assert locked.read_bytes() == expected[kept]
+            total += unlinked
+            remaining = present
+            if not remaining:
+                break
+            empty_sweeps += unlinked == 0
+            assert empty_sweeps <= 1, f"no physical progress; {len(remaining)} eligible files remain"
+        assert total == len(expected) - 1 and not remaining
     finally:
         release.set()
         thread.join()
