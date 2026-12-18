@@ -1,8 +1,9 @@
 """新流：先用短事务预约，片外刷盘回查，再原子发表定位和已提交前缀。
 
-一个实例归一个写入口/连接；不是进程单例。每个入口只保留自己刚发表的
-一片的续写能力，绝不接管另一入口留下的尾部。调用者负责根目录及库的归属、
-同连接不重入、保留策略和 pin 权威。此处没有业务迁移或后台任务。
+一个实例归一个写入口/连接；不是进程单例。新入口（新实例或重启）只续写本期
+最新一片已发表的尾部：先按已提交前缀重算摘要、核对物理身份，再以目录 CAS 取得；
+任何不符或争用都另开新片，原片不动。未发表尾（writing）永不接管。调用者负责
+根目录及库的归属、同连接不重入、保留策略和 pin 权威。此处没有业务迁移或后台任务。
 """
 from __future__ import annotations
 
@@ -86,6 +87,7 @@ def _cas(db, row, assignments, args=()):
 
 
 def _verify_part(root, row):
+    """返回已提交前缀的摘要对象；物理身份或摘要不符即拒绝。"""
     stamp = tuple(json.loads(row["stamp"]))
     digest, size, count = hashlib.sha256(), 0, 0
     if part_stamp(root, row) != stamp:
@@ -97,6 +99,7 @@ def _verify_part(root, row):
     if ((size, count, digest.hexdigest()) != (row["committed_end"], row["count"], row["digest"])
             or part_stamp(root, row) != stamp):
         raise SegmentError("segment_digest_mismatch: keep this part for verification")
+    return digest
 
 
 class SegmentStore:
@@ -131,8 +134,21 @@ class SegmentStore:
             raise SegmentError("segment_catalog_invalid: verify the entry for this key")
         return row
 
+    def _resume(self, bucket, source_time, length):
+        # 新入口续写本期最新一片已发表的尾部，免得每个维护拍或重启各开一片。
+        # 只认 open（已发表）片，重读已提交前缀得到摘要；任何不符都返回 None，另开新片。
+        old = _one(self.db, "SELECT * FROM segment_catalog WHERE scope=? AND stream=? AND bucket=?"
+                   " AND state='open' ORDER BY part DESC LIMIT 1", (self.scope, self.stream, bucket))
+        if (old is None or old["max_time"] is None or old["max_time"] > source_time
+                or old["committed_end"] + length > self.policy.cap_bytes):
+            return None
+        try:
+            return old, _verify_part(self.root, old)
+        except (OSError, sqlite3.Error, ValueError, SegmentError):
+            return None
+
     def _reserve(self, bucket, day, source_time, length):
-        # 句柄只在成功发表后产生。异常、进程重启或 fork 都不把未知尾当可续写前缀。
+        # 句柄只在成功发表后产生。异常、进程重启或 fork 都不把未发表的尾当可续写前缀。
         tail, self._tail = self._tail, None
         prior = None
         if tail is not None and tail[0] == os.getpid():
@@ -146,10 +162,18 @@ class SegmentStore:
                     _verify_part(self.root, old)
                     with _transaction(self.db):
                         _cas(self.db, old, "state='closed'")
+        if prior is None:
+            resumed = self._resume(bucket, source_time, length)
+            if resumed is not None:
+                prior, digest = resumed
         with _transaction(self.db):
             if prior is not None:
-                _cas(self.db, prior, "state='writing'")
-                return self._part(prior["segment"]), digest
+                try:
+                    _cas(self.db, prior, "state='writing'")
+                except SegmentError:
+                    pass  # 另一入口先取得了这片：本次另开新片，已提交前缀不动。
+                else:
+                    return self._part(prior["segment"]), digest
             # 同库多写者在短事务内分配互斥的片号；永远不靠文件长度决定追加点。
             part = self.db.execute(
                 "SELECT COALESCE(MAX(part),0)+1 FROM segment_catalog WHERE stream=? AND bucket=?",

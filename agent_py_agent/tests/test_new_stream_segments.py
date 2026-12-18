@@ -272,7 +272,53 @@ def test_crash_boundaries_and_restart(tmp_path, catalog, mode):
             resumed.read("tail", "1")
         assert len(before) > catalog.execute("SELECT committed_end FROM segment_catalog").fetchone()[0]
     resumed.append(_event("later"))
-    assert len(_files(tmp_path)) == 2 and path.read_bytes() == before
+    if mode == "after_publish":
+        # 新入口续写已发表的尾片：仍是这一片，已提交字节原样在前。
+        assert _files(tmp_path) == [path] and path.read_bytes().startswith(before)
+        assert resumed.read("later", "1") == _event("later")
+    else:
+        # 未发表尾（writing）永不接管：另开新片，原片字节不动。
+        assert len(_files(tmp_path)) == 2 and path.read_bytes() == before
+
+
+def test_new_writers_continue_the_published_tail_of_their_month(tmp_path, catalog):
+    # 每个维护拍各建一个写入口：同月 30 条进同一片，不按拍数开片。
+    for n in range(30):
+        _store(tmp_path, catalog).append(_event(f"tick-{n}", START + n * 3600))
+    path, = _files(tmp_path)
+    assert all(_store(tmp_path, catalog).read(f"tick-{n}", "1") == _event(f"tick-{n}", START + n * 3600)
+               for n in range(30))
+    # 早于尾片最新时间的记录、下个月的记录各开新片；已提交前缀不变。
+    before = path.read_bytes()
+    _store(tmp_path, catalog).append(_event("late", START))
+    _store(tmp_path, catalog).append(_event("next-month", START + 32 * DAY))
+    assert len(_files(tmp_path)) == 3 and path.read_bytes() == before
+
+
+def test_new_writer_never_resumes_a_changed_or_unpublished_tail(tmp_path, catalog):
+    store = _store(tmp_path, catalog)
+    store.append(_event("a"))
+    path, = _files(tmp_path)
+    data = path.read_bytes()
+    path.write_bytes(b"!" + data[1:])
+    _store(tmp_path, catalog).append(_event("b", START + 1))
+    assert len(_files(tmp_path)) == 2 and path.read_bytes() == b"!" + data[1:]
+    catalog.execute("UPDATE segment_catalog SET state='writing' WHERE part=2")
+    catalog.commit()
+    _store(tmp_path, catalog).append(_event("c", START + 2))
+    assert len(_files(tmp_path)) == 3
+    assert _store(tmp_path, catalog).read("c", "1") == _event("c", START + 2)
+
+
+def test_writer_that_loses_its_tail_opens_a_new_part_without_error(tmp_path, catalog):
+    first = _store(tmp_path, catalog)
+    segment = first.append(_event("a"))
+    second = _store(tmp_path, catalog)
+    assert second.append(_event("b", START + 1)) == segment
+    # first 的内存尾已过期：它不报错，改续同片或另开新片，已发表的记录都可读。
+    first.append(_event("c", START + 2))
+    reader = _store(tmp_path, catalog)
+    assert [reader.read(k, "1").key for k in ("a", "b", "c")] == ["a", "b", "c"]
 
 
 def test_two_process_writers_overlap_on_distinct_parts(tmp_path, catalog):
