@@ -12,6 +12,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
 
 from ..common.json_io import (
+    fcntl,
     locked_json_path,
     shared_json_file_lock,
     write_private_json_file_atomic_unlocked,
@@ -218,7 +219,7 @@ def _exit_guard(key: tuple, held: set, path: Path) -> bool:
 
 # 同一进程和线程可重入；非阻塞调用只转换取锁竞争，事务内的业务异常原样传播。
 @contextmanager
-def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True):
+def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True, _empty_observation=None):
     path = _guard_path(workspace)
     key = (os.getpid(), str(path))
     held = _held_paths()
@@ -236,10 +237,21 @@ def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True):
                 raise SubagentCreationGuardBusy(str(path)) from error
         else:
             stack.enter_context(locked_json_path(path, category=LockLevel.CG))
+        anchor, observed = "", None
+        if _empty_observation is not None:
+            anchor, unused = _empty_observation
+            observed = _root_guard_path(workspace, anchor)
+            if _root_sidecars_present(observed) or not unused():
+                # Optional observation only. Release this try-lock before the caller takes
+                # the ordinary root guard; a rejected probe must not write another K7 head.
+                yield False
+                return
         _enter_guard(key, held)
         try:
-            mirror_creation_root(workspace, path, None, "", acquired=True)
-            yield
+            # For an empty-root closeout observe the actual absence under this same exclusive
+            # barrier. K7 still derives both heads from files in one operation; it grants nothing.
+            mirror_creation_root(workspace, path, observed, anchor, acquired=True)
+            yield True if _empty_observation is not None else None
         finally:
             if _exit_guard(key, held, path):
                 write_private_json_file_atomic_unlocked(path.with_name(".creation-exclusive-generation.lock"), {})
@@ -295,10 +307,40 @@ def bind_creation_root_creator(workspace: str | Path, root_id: str, run_id: str,
                                   root_id, creator=(run_id, parent_id, confirmed), mutation=True)
 
 
+def _root_sidecars_present(path: Path) -> bool:
+    return _guard_stamp(path) is not None or _guard_stamp(path.with_suffix(".lock")) is not None
+
+
+@contextmanager
+def empty_closeout_barrier(workspace: str | Path, root_id: str, *, unused: Callable[[], bool]):
+    """Opportunistically provide the real workspace writer guard for a no-child observation.
+
+    Every root writer and waiter holds this file shared, or already holds it exclusive.
+    Never wait for it, delete a lock, advance a generation, or treat a missing TaskLink as
+    authority. The caller enters its ordinary root guard inside this scope on *all* paths.
+    """
+    if fcntl is not None and root_id and not creation_guard_held(workspace) and not active_creation_root(workspace):
+        root = _root_guard_path(workspace, root_id)
+        # A hint only. Recheck under the stronger, nonblocking guard; never replace an
+        # existing root transaction with a workspace transaction, including a bare reservation.
+        with ExitStack() as locks:
+            suitable = False
+            try:
+                if not _root_sidecars_present(root):
+                    suitable = locks.enter_context(subagent_creation_guard(
+                        workspace, blocking=False, _empty_observation=(root_id, unused)))
+            except OSError:
+                pass  # Busy/unreadable means try the original guard. Errors from the body are not caught.
+            if suitable:
+                yield
+                return
+    yield
+
+
 def creation_root_sidecars_exist(workspace: str | Path, root_id: str) -> bool:
     path = _root_guard_path(workspace, root_id)
     mirror_creation_root(workspace, _guard_path(workspace), path, root_id)
-    return _guard_stamp(path) is not None or _guard_stamp(path.with_suffix(".lock")) is not None
+    return _root_sidecars_present(path)
 
 
 def retire_subagent_creation_root(workspace: str | Path, root_id: str, *, verified_inactive: Callable[[], AbstractContextManager[bool]]) -> bool:

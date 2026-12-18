@@ -3118,6 +3118,11 @@ def _close_claimed_parent_capabilities(
         runtime = payload.get("conversation_runtime")
         observed_parent = bound_root or str((runtime.get("task_id") if isinstance(runtime, dict) else "") or request_id)
         root_guard = getattr(manager, "root_creation_guard", None)
+        if (callable(root_guard) and payload.get("capability_closeout") is None
+                and callable(getattr(type(manager), "parent_closeout_root_guard", None))):
+            # Native managers can reuse their original workspace barrier when this first
+            # observation has no root. All binding, turn, capability and publication checks stay below.
+            root_guard = manager.parent_closeout_root_guard
         observed_children = None
         observe_inventory = freeze_only and payload.get("capability_closeout") is None
         observed_owner = payload.get("lease_owner") if observe_inventory else None

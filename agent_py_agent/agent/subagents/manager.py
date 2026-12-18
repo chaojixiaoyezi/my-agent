@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 
 from .coordination import (
     active_creation_root,
+    empty_closeout_barrier,
     subagent_creation_guard,
     subagent_root_creation_guard,
 )
@@ -118,6 +119,22 @@ class SubAgentManager(SubagentKernelMixin):
 
     def root_creation_guard(self, root_id: str, *, blocking: bool = True):
         return subagent_root_creation_guard(self.workspace, root_id, blocking=blocking)
+
+    @contextmanager
+    def parent_closeout_root_guard(self, root_id: str, *, blocking: bool = False):
+        """For the initial capability snapshot only; actual creation always uses root_creation_guard."""
+        def unused():
+            try:
+                identity = self.persistence._run_index_identity()
+                result = self.persistence.run_index.unused_for_parent_closeout(root_id)
+                self.persistence._require_run_index_identity(identity)
+                return result
+            except SubagentRunIndexUnavailable:
+                return False
+
+        with (empty_closeout_barrier(self.workspace, root_id, unused=unused),
+              self.root_creation_guard(root_id, blocking=blocking)):
+            yield
 
     def log_local_record(
         self,

@@ -1934,6 +1934,20 @@ class SubagentRunIndex:
             else:
                 db.execute("UPDATE creation_root_retirement SET due=?" + match, (next_attempt, *candidate))
 
+    def unused_for_parent_closeout(self, root_id: str) -> bool:
+        """Bounded committed point probes, not retirement authority. Never repair or schedule here."""
+        with nonblocking_sqlite_checkout(), self.committed() as db:
+            db.execute("BEGIN")
+            self._require_complete(db)
+            # Preserve root-level concurrency when any real subagent is active; a terminal
+            # child or request association on this very root also needs the original per-root path.
+            if (not self._is_stop_index_ready(db)
+                    or db.execute("SELECT 1 FROM runs WHERE active=1 LIMIT 1").fetchone()
+                    or db.execute("SELECT 1 FROM runs WHERE run_id=?", (root_id,)).fetchone()):
+                return False
+            return not db.execute("SELECT 1 FROM membership WHERE scope_id=? "
+                                  "AND kind IN ('lineage','request') LIMIT 1", (root_id,)).fetchone()
+
     def creation_root_has_live_references(self, root_id: str) -> bool:
         """点查根活跃身份；待提交或不完整的覆盖保持 unknown，由调用方保留。"""
         with self.committed() as db:
