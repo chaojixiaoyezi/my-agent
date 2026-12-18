@@ -247,7 +247,9 @@ def test_settled_new_monitor_runs_leave_no_loose_task_files(tmp_path, channel):
     found = pack.read_packed_task_files(tuple(originals))
     assert {p: f.data for p, f in found.items()} == originals
     assert len(_rows(env)) == 20 and step.get("activated_ns", 0) > 0
-    parts = sorted((env.root / "archive" / "segments").rglob("*.jsonl"))
+    # 同一拍里 SA-11 的唤醒账（SA-9 的运行目录同理）也进本户月段，各占自己的流；这里只数本单的两条流。
+    parts = sorted(p for p in (env.root / "archive" / "segments").rglob("*.jsonl")
+                   if p.parent.name in {"task_record", "task_member"})
     assert {p.parent.name for p in parts} == {"task_record", "task_member"} and len(parts) == 2
 
 
