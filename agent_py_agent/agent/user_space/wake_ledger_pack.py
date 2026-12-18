@@ -346,6 +346,9 @@ def _discover(page, walk):
     """先扫户级会话库，再按目录物理续点一个一个扫工作区会话库；返回 (续点, 是否扫完)。续点在单库续点之外记
     space（当前库，户级为空串）与 spaces（工作区目录续点）。一个库扫完就先取下一个库：没有了即一轮扫完；本页已满
     时续点停在新库开头，所以每页都往前走。取库时目录一项也没读到（可移植枚举让路）记 next，下一页不重扫本库。"""
+    if type(walk) is not dict:
+        # 续点来自上一拍发布的状态；不是本流写的形状就按读不懂处理，调用方清零重扫，不让整拍报错。
+        raise _CursorUnreadable("walk")
     space, spaces, skip = _part(walk, "space", str, ""), _part(walk, "spaces", dict, {}), _part(walk, "next", bool, False)
     inner = {} if skip else walk
     while True:

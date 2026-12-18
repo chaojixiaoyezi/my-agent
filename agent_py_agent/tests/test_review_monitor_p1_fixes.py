@@ -149,7 +149,8 @@ def test_deferred_directory_batch_yields_without_polling_it_again_in_the_same_pa
 
     monkeypatch.setattr(directory_paging, "directory_page", deferred)
     page = wake_ledger_pack._Page(tmp_path, time.time(), time.monotonic() - 1, None, set())
-    _cursor, complete = wake_ledger_pack._discover(page, "")
+    # 跟随 SA-11 886a49c01：发现续点是字典，起始续点为空字典。
+    _cursor, complete = wake_ledger_pack._discover(page, {})
     assert not complete and not page.items and not page.orphans
 
 
