@@ -266,7 +266,7 @@ def _held(payload, held):
 
 
 def _bundle_settled(root, bundle, mtime_ns, now, held):
-    """终态证明：同请求运行事实（原件或打包件）为终态；查不到事实时须 24 小时无写入。保全任务不动。"""
+    """终态证明：同请求运行事实（原件或打包件）为终态；否则（无事实或中断未收尾）须 24 小时无写入。保全任务不动。"""
     scope = bundle.get("scope") if isinstance(bundle, dict) else None
     scope = scope if isinstance(scope, dict) else {}
     request_id = scope.get("request_id")
