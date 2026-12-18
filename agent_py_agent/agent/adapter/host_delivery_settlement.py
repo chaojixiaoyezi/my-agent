@@ -282,9 +282,13 @@ def _result(cursor, complete, items=0, size=0, removed=0):
     return dict(cursor=cursor, complete=complete, items=items, bytes=size, deleted_items=removed)
 
 
+def _verified_directory_available():
+    return hasattr(os, 'O_NOFOLLOW') and _OPEN_UNLINK_BY_DIR_FD
+
+
 def advance_page(io, root, cursor, now, *, items=_PAGE_NAME_COUNT, size=8 * 1024 * 1024, deadline=None):
     """One physical domain, one phase/page. Native cursor rechecks a mutated directory before declaring it complete."""
-    if not hasattr(os, 'O_NOFOLLOW') or not _OPEN_UNLINK_BY_DIR_FD:
+    if not _verified_directory_available():
         return {**_result(cursor, True), 'deferred_reason': 'host_delivery_verified_directory_unavailable'}
     due = cursor.get('next_audit_at')
     if _stamp(due) and due - _GRACE_SECONDS <= now < due:
@@ -370,9 +374,16 @@ def _shared_cursor(db):
     return row[1], payload['host_settle_v1']
 
 
+def _publish_shared_cursor(io, path, previous, cursor, deadline):
+    encoded = json.dumps({'host_settle_v1': cursor}, separators=(',', ':'))
+    with io.projection(path, blocking=False, existing_parent=True, deadline=deadline) as db:
+        won = db.execute('UPDATE migration SET cookie=? WHERE legacy=0 AND cookie=?', (encoded, previous)).rowcount
+    return encoded if won == 1 else None
+
+
 def advance_shared(io, store, now):
     """The adapter owns this store. Only use the already-completed legacy migration's idle cookie, via CAS."""
-    if store.root is None:
+    if store.root is None or not _verified_directory_available():
         return
     due = getattr(store, '_host_settle_due', 0)
     if _stamp(due) and due - _GRACE_SECONDS <= now < due:
@@ -385,19 +396,21 @@ def advance_shared(io, store, now):
         old, cursor = _shared_cursor(db)
         # 普通回复不为尚未开始的宿主盘点写游标。有宿主索引线索立即开始；只有历史回执也由原维护拍兜底。
         # 固定前缀命中现有 pending_request 索引；线索只唤醒原扫描，不作结算、发送或权限证据。
-        if old is not None and not cursor and not store._pending_storage_tick_seen and not db.execute(
+        if old is not None and not cursor and not getattr(store, '_pending_storage_tick_seen', True) and not db.execute(
             "SELECT 1 FROM pending WHERE request_id GLOB 'host-delivery:*' LIMIT 1"
         ).fetchone():
             return
     if old is None:  # A live migration or an unrecognized cursor has priority forever.
         return
-    result = advance_page(io, store.root, cursor, now, deadline=deadline)
-    new = result['cursor']
-    if new != cursor:
-        with io.projection(path, blocking=False, existing_parent=True, deadline=deadline) as db:
-            if db.execute('UPDATE migration SET cookie=? WHERE legacy=0 AND cookie=?',
-                          (json.dumps({'host_settle_v1': new}, separators=(',', ':')), old)).rowcount != 1:
-                return
+    if not cursor:
+        # 先记下已经开盘，再处理可能是最后一条的宿主项；页尾因抢占未发布也能从原 cookie 续查。
+        cursor = {'phase': 'pending'}
+        old = _publish_shared_cursor(io, path, old, cursor, deadline)
+        if old is None:
+            return
+    new = advance_page(io, store.root, cursor, now, deadline=deadline)['cursor']
+    if new != cursor and _publish_shared_cursor(io, path, old, new, deadline) is None:
+        return
     store._host_settle_due = new.get('next_audit_at', 0)
 
 

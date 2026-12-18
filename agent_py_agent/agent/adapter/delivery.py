@@ -28,6 +28,7 @@ from time import monotonic
 
 from ..common.json_io import _sync_parent_directory, locked_json_path, terminal_json_path
 from ..gateway_parts.recovery_pending_index import directory_page, private_projection_connection
+from ..io.projection_read_error import ProjectionReadUnavailableError
 
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = 8
@@ -824,10 +825,22 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         self._ensure_dirs()
         index = self.root / 'pending.sqlite3'
         directory = self.root / 'pending'
-        with private_projection_connection(index, read_only=True) as db:
-            db.execute('BEGIN')  # 两次查询沿同一只读快照；实际修复仍在原写门内复核。
-            intents = [row[0] for row in db.execute("SELECT key FROM intents ORDER BY key LIMIT 128")]
-            legacy, cookie = db.execute("SELECT legacy, cookie FROM migration").fetchone()
+        # 非必要快照不排队，也不在超时后转借写连接。未读到的 intent/游标保留，下一拍照常重读。
+        deadline = monotonic() + _SENT_RECEIPT_MAINTENANCE_SLICE_MS / 1000.0
+        try:
+            with private_projection_connection(index, read_only=True, blocking=False, deadline=deadline) as db:
+                db.execute('BEGIN')
+                intents = [row[0] for row in db.execute("SELECT key FROM intents ORDER BY key LIMIT 128")]
+                legacy, cookie = db.execute("SELECT legacy, cookie FROM migration").fetchone()
+        except ProjectionReadUnavailableError as exc:
+            if exc.reason != "projection_read_deadline" or not exc.retryable:
+                raise
+            return
+        except BlockingIOError as exc:
+            # 连接包装器入口也检查同一绝对截止，此处尚未进入结构化的只读错误分类。
+            if exc.errno is not None or monotonic() < deadline:
+                raise
+            return
         names, next_cookie, complete = self._pending_migration_page(directory, cookie) if legacy else ((), '', False)
         for key in dict.fromkeys((*intents, *(Path(name).stem for name in names if name.endswith('.json')))):
             if not re.fullmatch(r'[a-f0-9]{64}', key):
@@ -2229,7 +2242,7 @@ class GatewayReplyDeliveryWorker(
     #   窗口内相同异常只累计计数，下一次真正记录时先输出被抑制的次数。只在投递线程内调用，不加锁。
     # 函数用途: 记录投递循环的意外异常，并对持续重复的同一异常限频。
     def _log_loop_error(self, exc: BaseException, *, key: str = "") -> None:
-        now = time.monotonic()
+        now = monotonic()
         message = f"{type(exc).__name__}: {exc}"
         error_key = key or message
         if error_key == self._loop_error_key and now - self._loop_error_log_at < _LOOP_ERROR_LOG_INTERVAL_SECONDS:
