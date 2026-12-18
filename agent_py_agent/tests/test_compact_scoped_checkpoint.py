@@ -24,6 +24,10 @@ from agent_py_agent.agent.conversation.models import ConversationCompactCommit
 
 @pytest.fixture
 def compact_case(tmp_path, monkeypatch):
+    return build_compact_case(tmp_path, monkeypatch)
+
+
+def build_compact_case(tmp_path, monkeypatch):
     store = ConversationStore(tmp_path / "conversations")
     thread = store.threads.get_or_create({"canonical_user_id": "owner", "now": 1.0})
     agent = SimpleNamespace(

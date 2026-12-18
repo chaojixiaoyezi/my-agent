@@ -25,6 +25,7 @@ from agent_py_agent.agent.conversation.store_io import (
     retired_segment_path,
 )
 from agent_py_agent.agent.memory_store.retired_thread_journal import append_retired_thread
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneBudget,
     StorageLaneRequest,
@@ -32,12 +33,18 @@ from agent_py_agent.agent.user_space.storage_lanes import (
 )
 from agent_py_agent.tests.test_compact_scoped_checkpoint import (
     _commit_transcript,
-)
-from agent_py_agent.tests.test_compact_scoped_checkpoint import (
-    compact_case as _compact_case,
+    build_compact_case,
 )
 
-compact_case = _compact_case
+
+def _reachability_case_root(data_root):
+    # 只解析普通本地用户位置；不初始化用户、不授予操作权限，也不改产品预算。
+    return resolve_owner_home(data_root, OwnerIdentity.local_user("fixture")).home_dir
+
+
+@pytest.fixture
+def compact_case(tmp_path, monkeypatch):
+    return build_compact_case(_reachability_case_root(tmp_path), monkeypatch)
 
 
 def home_for(case):
