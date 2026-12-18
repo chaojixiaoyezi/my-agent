@@ -71,14 +71,27 @@ def test_preflight_refuses_physical_pack_before_counting_it_as_no_output(tmp_pat
     with closing(sqlite3.connect(':memory:')) as db:
         _schema(db)
         _put(root, db, stream)
-        part, = (root if stream == 'compact' else root / 'archive').glob(f'segments/{stream}/*.jsonl')
-        before = (part.stat().st_ino, part.stat().st_mtime_ns, part.read_bytes())
+        dest = root if stream == 'compact' else root / 'archive'
+        part, = dest.glob(f'segments/{stream}/*.jsonl')
+        reader = SegmentStore(dest, db, scope='synthetic-component', stream=stream)
+        record = reader.read('stock-0', 'v1')
+
+        def stock():
+            stamp = part.stat()
+            locators = db.execute('SELECT * FROM segment_lookup ORDER BY scope,kind,id,revision').fetchall()
+            catalog = db.execute('SELECT * FROM segment_catalog ORDER BY segment').fetchall()
+            return (stamp.st_dev, stamp.st_ino, stamp.st_mode, stamp.st_mtime_ns,
+                    part.read_bytes(), locators, catalog)
+
+        before = stock()
         for check in (lambda: storage_handoff.export_capacity_plan((paths.root,), pending=False),
-                      lambda: storage_handoff.stopped_capacity_plan((paths.root,), empty, pending=False)):
+                      lambda: storage_handoff.stopped_capacity_plan((paths.root,), empty, pending=False),
+                      lambda: storage_handoff.restore_compact_packs((paths.root,), lambda: None)):
             with pytest.raises(fr_export_state.Refusal) as refusal:
                 check()
             assert (refusal.value.code, refusal.value.domain) == ('EXPORT_DOMAIN_UNREGISTERED', domain)
-        assert before == (part.stat().st_ino, part.stat().st_mtime_ns, part.read_bytes())
+            assert stock() == before
+            assert reader.read(record.key, record.revision) == record
         assert db.execute('SELECT COUNT(*) FROM segment_lookup').fetchone() == (1,)
     assert not (root / 'owner_state.sqlite3').exists()
 
@@ -295,6 +308,12 @@ def test_pending_release_keeps_every_new_canonical_leaf_and_no_pack(tmp_path, ch
     step = pack_turn_files_slice(paths, {}, now=max(p.stat().st_mtime for p in leaves) + 2 * 86400)
     assert step['reason'] in ('not_activated', 'legal_hold_or_policy') and not step['pending']
     assert not pass_wanted(paths)
+    # 兼容入口只做预检：没库存时原件应留在原路，两个固定旧版仍按原路读；不是交易式导回。
+    storage_handoff.restore_compact_packs((paths.root,), lambda: None)
+    for archive in archived.values():
+        assert _archive_call(archive, paths, channel, 'read', **production_files) == {
+            'raw_bundle': True, 'bundle_error': False, 'fact': True, 'fact_error': False, 'markdown': True,
+            'memory_error': '', 'cold_missing': False}
     assert {p: (p.read_bytes(), p.stat().st_mode, p.stat().st_mtime_ns) for p in leaves} == before
     assert not (paths.owner_home_dir / 'archive/segments').exists()
     assert not (paths.owner_home_dir / 'segments/compact').exists()
