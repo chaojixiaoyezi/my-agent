@@ -1017,19 +1017,23 @@ def _register_removed(snapshot, path, member):
         snapshot.directory_removals.setdefault(parent, set()).add((path.name, old[0][1]))
 
 
-# 12-18 忙户打包：运行页把已结算运行整目录移出 runs/<日>，与留存自己的删除同样登记给本户当前引用视图。视图复核
-#   runs/<日> 时只接受“原集合减已登记的移走”，所以这一步不再让该单元失效转热（原停摆），也不必等扫描完（忙户上
-#   扫描可能一直完不成）。member 是移走前的 (名字, inode)。视图不在建或正被另一线程持有时不登记，按原样复核。
+# 12-18 忙户打包：运行页把已结算运行整目录移出 runs/<日>，与留存自己的删除同样登记给本户的引用视图——正在跨拍
+#   建的（_PIN_BUILDS）、停放的（_PARKED_PIN_BUILDS）和执行端已发布的（_CURRENT_PIN_BUILDS）各登记一次。视图复核
+#   runs/<日> 时只接受“原集合减已登记的移走”，所以这一步不再让该单元失效转热（原停摆），运行页也不必等扫描完（忙户上
+#   扫描可能一直完不成）。member 是移走前的 (名字, inode)。某个视图正被另一线程持有时不登记它，它按原样复核。
 def record_moved_run_directory(owner_home, path, member):
+    owner = Path(owner_home)
     with _PIN_BUILDS_LOCK:
-        snapshot = _CURRENT_PIN_BUILDS.get(Path(owner_home))
-    if snapshot is None or not snapshot.lock.acquire(blocking=False):
-        return
-    try:
-        if not snapshot.closed:
-            _register_removed(snapshot, Path(path), member)
-    finally:
-        snapshot.lock.release()
+        snapshots = {id(snapshot): snapshot for snapshot in (
+            _PIN_BUILDS.get(owner), _PARKED_PIN_BUILDS.get(owner), _CURRENT_PIN_BUILDS.get(owner)) if snapshot is not None}
+    for snapshot in snapshots.values():
+        if not snapshot.lock.acquire(blocking=False):
+            continue
+        try:
+            if not snapshot.closed:
+                _register_removed(snapshot, Path(path), member)
+        finally:
+            snapshot.lock.release()
 
 
 def retain_execution_actions(home, plan, results, *, roots=(), config=None):
