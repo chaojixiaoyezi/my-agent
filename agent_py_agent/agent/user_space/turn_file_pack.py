@@ -3,7 +3,7 @@
 热路径照旧写原文件。打包只在已装版本通过存储升代门（同 K2a）且本户 K0 见证已确认时运行，
 次序固定：追加帧 → 发表定位 → 读回逐字节核对 → 持原锁、核 inode 后删原件，再删锁。任一步中断
 只留原件或已核的打包件；重跑按 (相对路径, 修订) 幂等，不重复追加。读者一律先读原件，缺失才读
-同一相对路径最新打包的版本；修订号带原 mtime_ns、权限和内容摘要，导回能还原同一文件。
+同一相对路径最新打包的版本；修订号带原元数据。精确导回未放行，本发行不退休原件。
 """
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from pathlib import Path
 from ..common.json_io import locked_json_path, terminal_json_path
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.safe_id import safe_id
+from ..contracts.pack_handoff import PENDING_PACK_HANDOFF
 from ..io.sqlite_scope import sqlite_owner_lane
 from ..local_storage.cold_segment_engine import file_stamp, unlink_verified_leaf
 from ..local_storage.segment_store import SegmentStore
@@ -43,8 +44,6 @@ _TURN_FILE_PACK_PAGE_ENTRIES = 256
 _TURN_FILE_PACK_PAGE_MS = 40
 # 每轮文件打包一页失败（忙、身份变化等）后，本户等多久再试同一续点。
 _TURN_FILE_PACK_RETRY_SECONDS = 300
-# 进程内可续写尾片的最多户流数；超出整体丢弃，代价只是下次新开一片。
-_TURN_FILE_PACK_TAILS_COUNT = 4096
 
 BUNDLE_STREAM, FACT_STREAM = "context_bundle", "runtime_fact"
 _BUNDLE_PARTS = ("memory_archive", "snapshots", "context_bundles")
@@ -58,7 +57,6 @@ _REVISION = re.compile(r"v1-(-?[0-9]+)-([0-7]{4})-([0-9a-f]{64})")
 _LATEST = ("SELECT revision FROM segment_lookup WHERE scope=? AND kind=? AND id=? "
            "ORDER BY packed_at DESC, revision DESC LIMIT 1")
 _HAS = "SELECT 1 FROM segment_lookup WHERE scope=? AND kind=? AND id=? AND revision=?"
-_TAILS: dict[tuple[str, str], object] = {}
 
 
 @dataclass(frozen=True)
@@ -142,7 +140,7 @@ def read_packed_turn_files(paths) -> dict[Path, TurnFile]:
     """同户同流的几个路径只开一次 owner_state；只返回找到的。
 
     原目录已不在（事实目录已按期退休、或从未有过该日目录）或本户从未打包过该流时只多一两次
-    stat。前台读不开 runtime.db：定位行按户键（目录身份+运行库身份）限定，换库读不到别户的行。
+    stat。找到分片目录时只在已核实的物理户见证及同一纪元的只读快照内读取。
     """
     groups: dict[tuple[str, Path], list[tuple[Path, str]]] = {}
     for path in map(Path, paths):
@@ -157,25 +155,23 @@ def read_packed_turn_files(paths) -> dict[Path, TurnFile]:
 
 
 def _read_packed(stream, root, items):
-    from ..io.readonly_sqlite import readonly_sqlite_connection
-
     found = {}
     path = items[0][0]
     try:
-        with k0._owner(root) as owner, readonly_sqlite_connection(
-                owner.path, blocking=False, stable_wal_snapshot=True, require_private_directory=False) as db:
-            db.execute("BEGIN")
-            if not k0._segment_schema_current(db):
-                return found
-            store = SegmentStore(root / _SEGMENT_ROOT, db, scope=owner.key, stream=stream)
-            for path, relative in items:
-                row = db.execute(_LATEST, (owner.key, stream, relative)).fetchone()
-                if row is None:
-                    continue
-                meta, record = parse_revision(row[0]), store.read(relative, row[0])
-                if meta is None or hashlib.sha256(record.payload).hexdigest() != meta[2]:
-                    raise SegmentError("segment_payload_mismatch: digest")
-                found[path] = TurnFile(path, record.payload, meta[0], meta[1], True)
+        with k0._owner(root) as owner:
+            ticket = k0._confirmed_file_row_ticket(owner)
+            with k0._file_row_snapshot(owner, ticket, blocking=False) as db:
+                if not k0._segment_schema_current(db):
+                    raise k0.OwnerStateError("OWNER_STATE_FR_SCHEMA_REQUIRED")
+                store = SegmentStore(root / _SEGMENT_ROOT, db, scope=owner.key, stream=stream)
+                for path, relative in items:
+                    row = db.execute(_LATEST, (owner.key, stream, relative)).fetchone()
+                    if row is None:
+                        continue
+                    meta, record = parse_revision(row[0]), store.read(relative, row[0])
+                    if meta is None or hashlib.sha256(record.payload).hexdigest() != meta[2]:
+                        raise SegmentError("segment_payload_mismatch: digest")
+                    found[path] = TurnFile(path, record.payload, meta[0], meta[1], True)
     except (OSError, ValueError, KeyError, sqlite3.Error, k0.OwnerStateError, SegmentError) as exc:
         raise OSError(errno.EIO, f"TURN_FILE_PACKED_UNREADABLE: {type(exc).__name__}", str(path)) from exc
     return found
@@ -467,31 +463,13 @@ def _retire_leaf(root, item, *, packed_stamp):
         return removed
 
 
-def _store(root, db, scope, stream):
-    """同进程逐拍续写本户上次发表的那一片：尾句柄还须与目录里已提交前缀的摘要一致，否则新开一片。
-
-    重启后句柄为空，按 SegmentStore 规则不接管上个进程的尾，只多开一片。"""
-    store = SegmentStore(root / _SEGMENT_ROOT, db, scope=scope, stream=stream)
-    tail = _TAILS.pop((scope, stream), None)
-    if tail is not None:
-        row = store._part(tail[1])
-        if row is not None and row["digest"] == tail[3].hexdigest():
-            store._tail = tail
-    return store
-
-
-def _keep_tail(store):
-    if store._tail is not None:
-        if len(_TAILS) >= _TURN_FILE_PACK_TAILS_COUNT:
-            _TAILS.clear()
-        _TAILS[(store.scope, store.stream)] = store._tail
-
-
 def _write_page(root, page):
     from .local_store_short_body import _catchup_grant
 
     counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0}
     streams = {item.stream for item in page.items}
+    if any(item.stream in PENDING_PACK_HANDOFF for item in (*page.items, *page.orphans)):
+        return {**counts, "reason": "export_handoff_unavailable"}
     with k0._owner(root) as owner:
         # 门同 K2a：已装版本已升代、无导回令牌、无恢复待办、本户 K0 见证已确认；就用这张票开写。
         # 门读不了与门关同样处理：续点不动，宽限后再看。
@@ -510,36 +488,33 @@ def _write_page(root, page):
                 _ensure_marker(db, owner.key, ticket.epoch, stream)
             # 结构章与标记在同一短写事务；月段追加各用自己的短事务，不持写票做文件 I/O。
             db.commit()
-            stores = {stream: _store(root, db, owner.key, stream) for stream in streams}
+            stores = {stream: SegmentStore(root / _SEGMENT_ROOT, db, scope=owner.key, stream=stream)
+                      for stream in streams}
             os.close(open_directory_beneath(root, (_SEGMENT_ROOT,), create=True, require_dir_fd=True))
-            try:
-                for item in page.items:
-                    store = stores[item.stream]
-                    revision = _revision(item.info, item.data)
-                    if db.execute(_HAS, (owner.key, item.stream, item.relative, revision)).fetchone() is None:
-                        store.append(SegmentRecord(item.relative, revision, float(page.now), item.data),
-                                     source_stamp=revision)
-                    if store.read(item.relative, revision).payload != item.data:
-                        raise SegmentError("segment_readback_failed: keep the original")
-                    try:
-                        _retire_leaf(root, item, packed_stamp=file_stamp(item.info))
-                    except (BlockingIOError, _Changed, FileNotFoundError):
-                        counts["kept"] += 1
-                        continue
-                    counts["packed"] += 1
-                    counts["bytes"] += len(item.data)
-                for item in page.orphans:
-                    if db.execute("SELECT 1 FROM segment_lookup WHERE scope=? AND kind=? AND id=? LIMIT 1",
-                                  (owner.key, item.stream, item.relative)).fetchone() is None:
-                        continue
-                    try:
-                        _retire_leaf(root, item, packed_stamp=None)
-                    except BlockingIOError:
-                        continue
-                    counts["locks"] += 1
-            finally:
-                for store in stores.values():
-                    _keep_tail(store)
+            for item in page.items:
+                store = stores[item.stream]
+                revision = _revision(item.info, item.data)
+                if db.execute(_HAS, (owner.key, item.stream, item.relative, revision)).fetchone() is None:
+                    store.append(SegmentRecord(item.relative, revision, float(page.now), item.data),
+                                 source_stamp=revision)
+                if store.read(item.relative, revision).payload != item.data:
+                    raise SegmentError("segment_readback_failed: keep the original")
+                try:
+                    _retire_leaf(root, item, packed_stamp=file_stamp(item.info))
+                except (BlockingIOError, _Changed, FileNotFoundError):
+                    counts["kept"] += 1
+                    continue
+                counts["packed"] += 1
+                counts["bytes"] += len(item.data)
+            for item in page.orphans:
+                if db.execute("SELECT 1 FROM segment_lookup WHERE scope=? AND kind=? AND id=? LIMIT 1",
+                              (owner.key, item.stream, item.relative)).fetchone() is None:
+                    continue
+                try:
+                    _retire_leaf(root, item, packed_stamp=None)
+                except BlockingIOError:
+                    continue
+                counts["locks"] += 1
     return counts
 
 
@@ -555,6 +530,9 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
     def rest_for(seconds, reason, **extra):
         return {**cursor, "resume_at": now + seconds, "pending": False, "reason": reason, **extra}
 
+    if BUNDLE_STREAM in PENDING_PACK_HANDOFF or FACT_STREAM in PENDING_PACK_HANDOFF:
+        # 未有受支持的导回器时保持旧读者能读到的原件，不逐页造重复副本或退休原锁。
+        return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "export_handoff_unavailable")
     held = _held_task_ids(home)
     if held is None:
         return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "legal_hold_or_policy")

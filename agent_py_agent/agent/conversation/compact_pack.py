@@ -3,7 +3,7 @@
 只在后台 compact 通道、本户存储代际已升（安装发行版已过激活围栏，与 K2a 同一证据）时打包。每页只处理一个线程：
 持原账本锁（非阻塞，活动压缩即跳过）→ 一次身份核验 → 追加帧、发表定位、回读比对 → 页末再核身份 →
 按 inode 复核逐个删除散叶。热账本、账本锁与 meta 不在此打包；未提交候选副本留给原生命周期回收。
-导回时按原相对路径、权限、mtime 与字节放回散叶，再撤销本户 compact 定位并删除分片文件。
+精确导回尚未验收，本发行不启动打包、退休散叶或分片；旧分片保留供验证。
 """
 from __future__ import annotations
 
@@ -14,25 +14,23 @@ import re
 import sqlite3
 import stat
 import time
-import uuid
 from contextlib import ExitStack, closing
 from pathlib import Path
 from types import SimpleNamespace
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import open_directory_beneath
+from ..contracts.pack_handoff import PENDING_PACK_HANDOFF
 from ..local_storage.cold_segment_engine import file_stamp, unlink_verified_leaf
-from ..local_storage.segment_store import SegmentStore, _transaction
+from ..local_storage.segment_store import SegmentStore
 from ..local_storage.stream_frames import (
     SegmentError,
     SegmentRecord,
     part_parts,
-    remove_verified_part,
 )
 from .store_io import (
     COMPACT_PACK_STREAM,
     compact_pack_key,
-    compact_pack_revision,
     compact_pack_scope,
     read_packed_compact,
 )
@@ -56,7 +54,7 @@ PACK_CURSOR = "pack"
 _COPY = re.compile(r"[0-9a-f]{64}\.checkpoint\.json")
 _GEN = re.compile(r"gen-[0-9]+-[0-9]+-[0-9a-f]{16}\.jsonl")
 _CURSOR_REASONS = ("lock_busy", "legacy_thread", "thread_unknown", "uncommitted", "changed", "fence_closed",
-                   "owner_state_unavailable", "error")
+                   "owner_state_unavailable", "handoff_unavailable", "error")
 
 
 class _LeafChanged(OSError):
@@ -315,6 +313,8 @@ def _publish_and_retire(request, owner, tid, directory, ready, state, result):
     """本页全部散叶：追加、发表、回读；页末一次身份证明后才逐个按 inode 复核删除。"""
     from ..user_space import owner_state
 
+    if COMPACT_PACK_STREAM in PENDING_PACK_HANDOFF:
+        raise OSError("compact pack retirement pending verified handoff")
     with owner_state.segment_catalog(owner) as (db, check):
         store = SegmentStore(owner, db, scope=compact_pack_scope(owner, tid), stream=COMPACT_PACK_STREAM)
         published = []
@@ -352,6 +352,11 @@ def pack_page(request, state: dict, thread_record) -> dict:
     from ..user_space import owner_state
 
     result = {"items": 0, "bytes": 0, "deleted_items": 0, "freed_bytes": 0}
+    if COMPACT_PACK_STREAM in PENDING_PACK_HANDOFF:
+        _keep(state, "handoff_unavailable")
+        state.update(complete=True, after="")
+        state.pop("walk", None)
+        return result
     root = Path(request.home.owner_compact_dir)
     owner = Path(request.home.owner_home_dir)
     try:
@@ -398,7 +403,9 @@ def pack_page(request, state: dict, thread_record) -> dict:
 
 
 def pass_wanted(home) -> bool:
-    """只看 compact/archive 是否存在；没有可打包目录的户不开打包轮。"""
+    """先看导回合同是否就绪；就绪后也只有有归档目录的户才开打包轮。"""
+    if COMPACT_PACK_STREAM in PENDING_PACK_HANDOFF:
+        return False
     try:
         os.close(open_directory_beneath(Path(home.owner_compact_dir), ("archive",), require_dir_fd=True))
     except OSError:
@@ -422,151 +429,31 @@ def valid_pack_state(state) -> bool:
                                   and type(walk["generation"]) is int and walk["generation"] > 0)))
 
 
-def _write_exact(directory: int, name: str, payload: bytes, mode: int, mtime_ns: int) -> bool:
-    """不覆盖：已有同名散叶时只比字节；新写先落临时名再硬链接到原名，原名出现即保留它。"""
-    try:
-        existing = os.stat(name, dir_fd=directory, follow_symlinks=False)
-    except FileNotFoundError:
-        existing = None
-    if existing is not None:
-        return False
-    temp = f".export-compact-{uuid.uuid4().hex}"
-    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
-    try:
-        try:
-            view = memoryview(payload)
-            while view:
-                view = view[os.write(fd, view):]
-            os.fchmod(fd, mode)
-            os.fsync(fd)
-            os.utime(fd, ns=(mtime_ns, mtime_ns))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        try:
-            os.link(temp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
-        except FileExistsError:
-            return False
-    finally:
-        os.unlink(temp, dir_fd=directory)
-        os.fsync(directory)
-    return True
-
-
-def _restored_matches(directory: int, name: str, payload: bytes, mode: int, mtime_ns: int) -> bool:
-    try:
-        raw, info = _read_leaf(directory, name)
-    except _LeafChanged:
-        return False  # 同名散叶非私有单链接或超限：它仍是原名权威，不覆盖
-    return raw == payload and stat.S_IMODE(info.st_mode) == mode and info.st_mtime_ns == mtime_ns
-
-
-def export_compact_packs(owner_home: Path, check) -> dict:
-    """停服导回：按原相对路径、权限、mtime、字节放回打包散叶，核对后撤销本户 compact 定位并删除分片文件。
-
-    中断可重入：先放回（已在原名的同字节散叶不动），后撤定位，最后删分片；撤定位前任何失败都保留打包副本。
-    """
-    from ..user_space import owner_state
-
-    owner_home = Path(owner_home)
-    root = owner_home / "compact"
-    counts = {"restored": 0, "kept_loose": 0, "parts_removed": 0}
-    with owner_state.segment_reader(owner_home) as db:
-        if db is None:
-            return counts
-        rows = db.execute("""SELECT l.scope,l.id,l.revision FROM segment_lookup l WHERE l.kind=?
-                             ORDER BY l.id,l.packed_at DESC,l.revision DESC""", (COMPACT_PACK_STREAM,)).fetchall()
-    latest = {}
-    for scope, key, revision in rows:
-        latest.setdefault(key, (scope, revision))
-    for key, (scope, revision) in sorted(latest.items()):
-        check()
-        parts = tuple(key.split("/"))
-        compact_pack_key(parts)
-        if scope != compact_pack_scope(owner_home, parts[1]):
-            raise OSError("compact export lookup scope is not this owner's thread")
-        _, mode, mtime_ns = compact_pack_revision(revision)
-        payload = read_packed_compact(root, parts)
-        if payload is None or _revision(payload, mode, mtime_ns) != revision:
-            raise OSError("compact export packed copy changed")
-        directory = open_directory_beneath(root, parts[:-1], create=True, require_dir_fd=True)
-        try:
-            if (_write_exact(directory, parts[-1], payload, mode, mtime_ns)
-                    or _restored_matches(directory, parts[-1], payload, mode, mtime_ns)):
-                counts["restored"] += 1
-            else:
-                # 回滚前留下的同名散叶是原名权威；不覆盖，只撤这条定位。
-                counts["kept_loose"] += 1
-        finally:
-            os.close(directory)
-    check()
-    if latest or _leftover_parts(owner_home):
-        counts["parts_removed"] = _retire_packs(owner_home)
-    return counts
-
-
 def purge_thread_packs(owner_home: Path, thread_id: str) -> int:
-    """线程被清除（退休台账 purged）时删掉它的打包副本：撤定位、分片退役，再删物理分片。返回删除的分片数。"""
-    if not thread_packs_present(owner_home, thread_id):
-        return 0
-    return _retire_packs(Path(owner_home), compact_pack_scope(owner_home, thread_id))
+    """未实现可恢复退役时保留分片；清除请求不能把仍在的分片记成已删。"""
+    if thread_packs_present(owner_home, thread_id):
+        raise OSError("compact packed history retained pending transactional retirement")
+    return 0
 
 
 def thread_packs_present(owner_home: Path, thread_id: str) -> bool:
     from ..user_space import owner_state
 
     owner_home = Path(owner_home)
-    try:
-        scope = compact_pack_scope(owner_home, thread_id)
-    except OSError:
-        return False  # 非规范 owner 目录或非法线程名从不打包
-    if not os.path.lexists(owner_home / "segments" / COMPACT_PACK_STREAM):
-        return False  # 从未打包过的 owner 没有分片目录，也就没有定位；免去每次 owner 状态读取
+    scope = compact_pack_scope(owner_home, thread_id)
+    physical = owner_home / "segments" / COMPACT_PACK_STREAM
+    if not os.path.lexists(physical) and not os.path.lexists(owner_home / "owner_state.sqlite3"):
+        return False
     with owner_state.segment_reader(owner_home) as db:
         if db is None:
+            if os.path.lexists(physical):
+                raise OSError("compact stock cannot be attributed to a retired thread")
             return False
         if db.execute("SELECT 1 FROM segment_lookup WHERE kind=? AND scope=? LIMIT 1",
                       (COMPACT_PACK_STREAM, scope)).fetchone():
             return True
-    return _leftover_parts(owner_home, scope)
-
-
-def _retire_packs(owner_home: Path, scope: str | None = None) -> int:
-    """撤 compact 定位、把分片记为退役（片号墓碑保留，防止再次升级后重用同名分片），再逐片核对身份后删除。"""
-    from ..user_space import owner_state
-
-    clause, args = ("", ()) if scope is None else (" AND scope=?", (scope,))
-    removed = 0
-    with owner_state.segment_catalog(owner_home) as (db, verify):
-        with _transaction(db):
-            db.execute("DELETE FROM segment_lookup WHERE kind=?" + clause, (COMPACT_PACK_STREAM, *args))
-            db.execute("UPDATE segment_catalog SET state='retired',epoch=epoch+1 WHERE stream=? AND state!='retired'"
-                       + clause, (COMPACT_PACK_STREAM, *args))
-        cursor = db.cursor()
-        cursor.row_factory = sqlite3.Row
-        for row in cursor.execute("SELECT * FROM segment_catalog WHERE stream=? AND state='retired'" + clause,
-                                  (COMPACT_PACK_STREAM, *args)).fetchall():
-            verify()
-            try:
-                remove_verified_part(owner_home, row)
-            except FileNotFoundError:
-                continue
-            except (SegmentError, ValueError, TypeError):
-                # 未发表的预约或身份已变的分片不删除；没有定位指向它，旧版也不读它。
-                continue
-            removed += 1
-    return removed
-
-
-def _leftover_parts(owner_home: Path, scope: str | None = None) -> bool:
-    from ..user_space import owner_state
-
-    clause, args = ("", ()) if scope is None else (" AND scope=?", (scope,))
-    with owner_state.segment_reader(owner_home) as db:
-        if db is None:
-            return False
-        for row in db.execute("SELECT bucket,part,first_day,format,stream,state FROM segment_catalog WHERE stream=?"
-                              + clause, (COMPACT_PACK_STREAM, *args)):
+        for row in db.execute("SELECT bucket,part,first_day,format,stream,state FROM segment_catalog"
+                              " WHERE stream=? AND scope=?", (COMPACT_PACK_STREAM, scope)):
             names = dict(zip(("bucket", "part", "first_day", "format", "stream", "state"), row, strict=True))
             if names["state"] != "retired" or os.path.lexists(owner_home.joinpath(*part_parts(names))):
                 return True

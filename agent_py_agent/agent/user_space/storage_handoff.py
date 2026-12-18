@@ -146,24 +146,39 @@ def restore_memory_migration_backups(roots, check):
     restore_handoff_packs(roots, check, owners)
 
 
-def restore_compact_packs(roots, check):
-    """停服围栏内把已打包的 compact 散叶按原路径、权限、mtime、字节放回，再撤销定位；从未打包的户不开库。"""
-    from ..conversation.compact_pack import export_compact_packs
-    from .owner_resolver import canonical_owner_home_ref
+def _require_pack_files_supported(target):
+    if target.scope in ("primary", "owner"):
+        from .fr_export_state import require_supported_pack_files
 
-    for root in roots:
-        for target in inventory.discover_runtime_db_targets(root):
-            try:
-                canonical_owner_home_ref(root, target.owner_home)
-            except ValueError:
-                continue  # 运行库的旧直放位置不是独立 owner 目录
-            check()
-            export_compact_packs(target.owner_home, check)
+        require_supported_pack_files(target.owner_home)
+
+
+def _require_pack_handoff_supported(target):
+    _require_pack_files_supported(target)
+    if target.scope in ("primary", "owner") and not control._state_absent(target.owner_home / state._FILE):
+        from .fr_export_state import require_supported_pack_catalog
+
+        # 此处只查有没有未支持的目录，不从库内的自报身份推导任何写权限。
+        with state._owner(target.owner_home) as owner:
+            owner.check()
+            owner.state_file()
+            with control.runtime_snapshot(owner.path, blocking=False, readonly_shm=True) as db:
+                require_supported_pack_catalog(db)
+            owner.check()
+
+
+def restore_compact_packs(roots, check):
+    """兼容旧入口，只有核实没有待导回的片时才返回；不凭回调、裸路径或计数撤销任何定位。"""
+    for target in inventory._discover_targets_for_roots(roots):
+        check()
+        _require_pack_handoff_supported(target)
+        check()
 
 
 def _inventory(roots, *, readonly_shm=False):
     result = {}
     for target in inventory._discover_targets_for_roots(roots):
+        _require_pack_handoff_supported(target)
         if not inventory._verify_db_target_files(target):
             _require(not os.path.lexists(target.owner_home / "owner_state.sqlite3"))
             continue
@@ -659,6 +674,7 @@ def _owner_capacity(root, plan, domains, *, raised, defer, pre_stop):
 
 
 def _capacity_target(target):
+    _require_pack_files_supported(target)
     if not inventory._verify_db_target_files(target):
         _require(control._state_absent(target.owner_home / state._FILE))
         return False
@@ -672,6 +688,7 @@ def _capacity_target(target):
 def _has_fr(target):
     from .fr_export_state import has_rows
 
+    _require_pack_files_supported(target)
     path = target.owner_home / state._FILE
     if target.scope not in ("primary", "owner") or control._state_absent(path):
         return False

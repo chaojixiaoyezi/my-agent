@@ -926,7 +926,6 @@ def rollback(args, *, prefix=None, expected=None):
             fence.check()
 
         batch.restore_memory_migration_backups(roots, check_backup_handoff)
-        batch.restore_compact_packs(roots, check_backup_handoff)
         try:
             frozen = batch.freeze(roots)
         except batch.DeltaPending:

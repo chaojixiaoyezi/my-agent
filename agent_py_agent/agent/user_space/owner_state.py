@@ -779,9 +779,13 @@ def _segment_schema_current(db):
     if not _file_row_schema_current(db):
         return False
     row = db.execute("SELECT fingerprint FROM fr_schema WHERE step=2").fetchone()
-    if row is None:
+    objects = dict(db.execute("SELECT name,type FROM sqlite_master WHERE name IN "
+                              "('segment_catalog','segment_lookup','segment_by_part')"))
+    if row is None and not objects:
         return False
-    if row != (_SEGMENT_FINGERPRINT,):
+    # 无戳的既有对象不能由 IF NOT EXISTS 追认；有戳但缺表/索引也不是空户。
+    if (row != (_SEGMENT_FINGERPRINT,) or
+            objects != {"segment_catalog": "table", "segment_lookup": "table", "segment_by_part": "index"}):
         raise OwnerStateError("OWNER_STATE_FR_SCHEMA_MISMATCH", detail="未改动；须核实本户已记录的月段结构版本后再安装。")
     return True
 
@@ -877,20 +881,15 @@ def segment_catalog(root: Path):
 
 @contextmanager
 def segment_reader(root: Path):
-    """读者零创建：没有状态库或尚未安装分片步骤时交出 None；否则交出只读快照连接。"""
-    path = Path(root) / _FILE
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
-        yield None
-        return
-    with readonly_sqlite_connection(path, stable_wal_snapshot=True, require_private_directory=False) as db:
-        db.execute("BEGIN")
-        try:
-            current = _segment_schema_current(db)
-        except sqlite3.OperationalError:
-            current = False
-        yield db if current else None
+    """读当前物理 owner 的已发布、同 epoch 的分片快照；不让状态库给自己签发见证，不创建表。"""
+    root = Path(root)
+    with _owner(root) as owner:
+        if owner.state_file() is None:
+            yield None
+            return
+        ticket = _confirmed_file_row_ticket(owner)
+        with _file_row_snapshot(owner, ticket, blocking=False) as db:
+            yield db if _segment_schema_current(db) else None
 
 
 def _status(db, domain, ticket):

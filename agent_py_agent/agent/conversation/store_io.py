@@ -381,7 +381,7 @@ def compact_pack_scope(owner_home, thread_id: str) -> str:
 # LLM: 只读快照内按键取最近发表的修订；帧按原编码（stream_frames.decode_frame）逐项核对后才交出原字节。
 # 函数用途: CP-J0 打包侧读取；从未打包或非规范 owner 根返回 None，坏库、坏片或坏帧报 OSError，不降级为缺失。
 def read_packed_compact(compact_root, parts, *, max_bytes=None):
-    from ..io.readonly_sqlite import readonly_sqlite_connection
+    from ..user_space import segment_reader
 
     root = Path(compact_root)
     try:
@@ -389,23 +389,23 @@ def read_packed_compact(compact_root, parts, *, max_bytes=None):
         scope = compact_pack_scope(root.parent, parts[1])
     except OSError:
         return None
-    database = root.parent / 'owner_state.sqlite3'
-    if root.name != 'compact' or not os.path.lexists(database):
+    if root.name != 'compact' or not os.path.lexists(root.parent / 'segments' / COMPACT_PACK_STREAM):
         return None
     for attempt in range(2):
         try:
-            with readonly_sqlite_connection(database, stable_wal_snapshot=True, require_private_directory=False) as db:
-                db.execute('BEGIN')
-                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='segment_lookup'").fetchone() is None:
-                    return None
+            with segment_reader(root.parent) as db:
+                if db is None:
+                    raise OSError('conversation compact packed stock lacks a verified catalog')
                 row = db.execute(_COMPACT_PACK_LOOKUP, (scope, COMPACT_PACK_STREAM, key)).fetchone()
-            break
+                return _read_compact_frame(root, scope, key, row, max_bytes)
         except BlockingIOError:
-            # 只读快照观察期间库被并发写换代：同一读取只重取一次快照。
             if attempt:
                 raise
-        except (sqlite3.Error, ValueError) as exc:
+        except (sqlite3.Error, ValueError, RuntimeError) as exc:
             raise OSError('conversation compact packed copy index is unreadable') from exc
+
+
+def _read_compact_frame(root, scope, key, row, max_bytes):
     if row is None:
         return None
     revision, offset, length, frame_hash, bucket, part, first_day, fmt, end = row

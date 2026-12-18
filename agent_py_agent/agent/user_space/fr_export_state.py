@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from functools import cached_property
 from pathlib import Path
 
+from ..common.nofollow_fs import open_directory_beneath
 from ..common.strict_json import load_strict_json
+from ..contracts.pack_handoff import PENDING_PACK_HANDOFF
 from ..io.sqlite_scope import sqlite_owner_lane
 from . import owner_state as state
 from .fr_domain_registry import ROOT_LOCK_DOMAIN
@@ -85,7 +88,42 @@ class Source:
     plan: str = ''
 
 
+def require_supported_pack_files(root):
+    """导回预检只探固定物理目录。孤立片不能因状态库或 locator 不存在就被算作零输出。"""
+    for domain, parts in PENDING_PACK_HANDOFF.values():
+        try:
+            directory = open_directory_beneath(root, parts, require_dir_fd=True)
+        except FileNotFoundError:
+            continue
+        try:
+            with os.scandir(directory) as entries:
+                if next(entries, None) is not None:
+                    raise Refusal('UNREGISTERED', domain)
+        finally:
+            os.close(directory)
+
+
+def require_supported_pack_catalog(db):
+    """FileRows 标记并非分片的唯一存在证据；尤其旧 compact 打包器从来没有建过标记。"""
+    try:
+        current = state._segment_schema_current(db)
+    except state.OwnerStateError as exc:
+        raise Refusal('SOURCE_UNKNOWN', 'packed_segments') from exc
+    if not current:
+        # 无 step 1 的旧户不可有孤立的月段结构；可确认的空旧户不建表。
+        need(not db.execute("SELECT 1 FROM sqlite_master WHERE name IN "
+                            "('segment_catalog','segment_lookup','segment_by_part') LIMIT 1").fetchone(),
+             'SOURCE_UNKNOWN', 'packed_segments')
+        return
+    for stream, (domain, _) in PENDING_PACK_HANDOFF.items():
+        row = db.execute("SELECT 1 FROM segment_catalog WHERE stream=? AND state!='retired' LIMIT 1",
+                         (stream,)).fetchone()
+        if row or db.execute("SELECT 1 FROM segment_lookup WHERE kind=? LIMIT 1", (stream,)).fetchone():
+            raise Refusal('UNREGISTERED', domain)
+
+
 def has_rows(db):
+    require_supported_pack_catalog(db)
     try:
         current = state._file_row_schema_current(db)
     except state.OwnerStateError as exc:

@@ -2,7 +2,7 @@
 
 只在测试临时根上用真实写者、真实 K0 见证、升代门和 owner 维护入口；不读宿主 home，不启动服务。
 红（基线）：结算回合过宽限并经 owner 维护后不留原件与锁，各读者答案逐字节不变；打包后
-export-back --all 按既有一句中文拒绝；30 拍维护每流每月只一片、重启只多一片；导回交接门
+export-back --all 按既有一句中文拒绝；30 拍维护每流每月只一片、新写者继续同一已发表尾片；导回交接门
 关着时全留原件，门开后才打包。
 绿（两边）：未结算/保全不打包；打包中途被杀后重跑不丢不重。
 """
@@ -234,7 +234,7 @@ def _parts(env):
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
-def test_thirty_ticks_keep_one_part_per_month_and_a_restart_adds_one(tmp_path, channel):
+def test_thirty_ticks_and_new_writers_keep_one_part_per_month(tmp_path, channel):
     from agent_py_agent.agent.contracts.storage_lane_budget import stream_segment_bucket
 
     env = _env(tmp_path, channel)
@@ -255,11 +255,12 @@ def test_thirty_ticks_keep_one_part_per_month_and_a_restart_adds_one(tmp_path, c
     rows = _lookup_rows(env)
     assert sum(kind == "runtime_fact" for kind, _, _ in rows) == 30
     assert sum(kind == "context_bundle" for kind, _, _ in rows) == 2 * 30
-    # 进程重启：内存里的尾句柄全丢。SegmentStore 不接管上个进程的尾，每流在重启后的月份多开一片，之后接着续写。
-    importlib.import_module(PACK)._TAILS.clear()
-    later = {tick(index) for index in range(30, 35)}
+    # 公用 SegmentStore 核已发表尾片，无家族级缓存。后续五轮写者也不得另开同月片。
+    # 真正换进程的同一续写合同另见 compact 的 30 轮测试。
+    for index in range(30, 35):
+        tick(index)
     after = _parts(env)
-    assert after == {key: parts.get(key, 0) + (key[1] in later) for key in after}
+    assert set(after.values()) == {1}
     assert set(after) >= set(parts)
 
 

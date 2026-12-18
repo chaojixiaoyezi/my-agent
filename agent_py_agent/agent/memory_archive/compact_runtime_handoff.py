@@ -326,6 +326,8 @@ def read_scoped_fact_text(path: Path, workspace: Path) -> str:
         packed = read_packed_turn_file(path)
         if packed is None:
             raise FileNotFoundError(path)
+        if len(packed.data) > _AGENT_STATE_MAX_BYTES:
+            raise OSError("packed fact exceeds scoped read budget")
         return packed.data.decode("utf-8")
     return snapshot.content.decode("utf-8")
 

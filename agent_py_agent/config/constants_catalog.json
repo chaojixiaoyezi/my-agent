@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2145,
+  "count": 2144,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15826,14 +15826,6 @@
       "unit": "秒",
       "category": "重试",
       "description": "每轮文件打包一页失败（忙、身份变化等）后，本户等多久再试同一续点。"
-    },
-    {
-      "name": "_TURN_FILE_PACK_TAILS_COUNT",
-      "file": "agent_py_agent/agent/user_space/turn_file_pack.py",
-      "value": 4096,
-      "unit": "个",
-      "category": "其它",
-      "description": "进程内可续写尾片的最多户流数；超出整体丢弃，代价只是下次新开一片。"
     },
     {
       "name": "_MAX_FACT_FILE_BYTES",

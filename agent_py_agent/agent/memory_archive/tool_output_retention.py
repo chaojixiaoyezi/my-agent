@@ -343,25 +343,18 @@ def _retire_fact_dir(parent, name, cutoff, task_path: Path, pin_snapshot, pin_er
               locked_json_path(task_path, blocking=False)):
             descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             try:
-                try:
-                    info = os.stat('task.json', dir_fd=descriptor, follow_symlinks=False)
-                except FileNotFoundError:
-                    # 结算后已打包进本户月段：按打包件的原 mtime 与终态同样到期退目录，段内副本不再导回。
-                    payload = _packed_fact_payload(task_path, cutoff)
-                    if payload is None:
+                info = os.stat('task.json', dir_fd=descriptor, follow_symlinks=False)
+                if (not stat.S_ISREG(info.st_mode) or info.st_mtime > cutoff
+                        or info.st_size > _TOOL_OUTPUT_WRAPPER_MAX_BYTES):
+                    return None
+                task_fd = os.open('task.json', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor)
+                with os.fdopen(task_fd, 'rb') as handle:
+                    opened = os.fstat(handle.fileno())
+                    if (not stat.S_ISREG(opened.st_mode)
+                            or (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
+                            != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)):
                         return None
-                else:
-                    if (not stat.S_ISREG(info.st_mode) or info.st_mtime > cutoff
-                            or info.st_size > _TOOL_OUTPUT_WRAPPER_MAX_BYTES):
-                        return None
-                    task_fd = os.open('task.json', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=descriptor)
-                    with os.fdopen(task_fd, 'rb') as handle:
-                        opened = os.fstat(handle.fileno())
-                        if (not stat.S_ISREG(opened.st_mode)
-                                or (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
-                                != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)):
-                            return None
-                        payload = json.loads(handle.read(_TOOL_OUTPUT_WRAPPER_MAX_BYTES))
+                    payload = json.loads(handle.read(_TOOL_OUTPUT_WRAPPER_MAX_BYTES))
                 progress = payload.get('runtime_progress') if isinstance(payload, dict) else None
                 phase = progress.get('phase') if isinstance(progress, dict) else None
                 if (not isinstance(payload, dict) or payload.get('source') != 'runtime_fact_source'
@@ -384,20 +377,6 @@ def _retire_fact_dir(parent, name, cutoff, task_path: Path, pin_snapshot, pin_er
             os.rmdir(name, dir_fd=parent)
             return sum(size for _, size in files)
     except BlockingIOError:
-        return None
-
-
-# 函数用途: 读已打包事实的原字节；未打包、太新、过大或读不了都返回 None（不退目录）。
-def _packed_fact_payload(task_path: Path, cutoff: float):
-    from ..user_space import read_packed_turn_file
-
-    try:
-        packed = read_packed_turn_file(task_path)
-        if (packed is None or packed.mtime_ns > cutoff * 1_000_000_000
-                or len(packed.data) > _TOOL_OUTPUT_WRAPPER_MAX_BYTES):
-            return None
-        return json.loads(packed.data)
-    except (OSError, ValueError):
         return None
 
 
@@ -462,11 +441,8 @@ def _retire_runtime_facts(request, days, cursor=None):
                         continue
                     report['items'] += 1
                     examined.append(entry.name)
-                    try:
-                        info = os.stat(f'{entry.name}/task.json', dir_fd=parent, follow_symlinks=False)
-                    except FileNotFoundError:
-                        info = None  # 已打包的事实由退休步骤按打包件的原 mtime 判定。
-                    if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_mtime > cutoff):
+                    info = os.stat(f'{entry.name}/task.json', dir_fd=parent, follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode) or info.st_mtime > cutoff:
                         continue
                     if pin_snapshot is None:
                         pin_snapshot = ReferencePinSnapshot(request.home, owner_conversation_roots(request.home),
