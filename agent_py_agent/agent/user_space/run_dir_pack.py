@@ -107,7 +107,7 @@ def _stream_present(owner):
     path = Path(owner) / _SEGMENT_ROOT / "segments" / RUN_DIR_STREAM
     try:
         info = path.stat()
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: this owner has never written a run-dir stream, so nothing is packed yet
         return False
     if not stat.S_ISDIR(info.st_mode):
         raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(path))

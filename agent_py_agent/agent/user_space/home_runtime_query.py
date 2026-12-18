@@ -132,18 +132,16 @@ def _loose_state_files(root: Path, date_key: str | None):
 def _packed_state_files(root: Path, date_key: str | None, page_size: int | None):
     from . import packed_run_state_paths
 
-    try:
-        if page_size is None:
-            yield from reversed(packed_run_state_paths(root.parent, date_key, None))
+    # 打包清单读不了就报错，不把查询悄悄缩成只剩散件。
+    if page_size is None:
+        yield from reversed(packed_run_state_paths(root.parent, date_key, None))
+        return
+    before = None
+    while page := packed_run_state_paths(root.parent, date_key, None, limit=page_size, before=before):
+        yield from page
+        if len(page) < page_size:
             return
-        before = None
-        while page := packed_run_state_paths(root.parent, date_key, None, limit=page_size, before=before):
-            yield from page
-            if len(page) < page_size:
-                return
-            before = page[-1]
-    except OSError:
-        return  # 展示列表仍可读散件；权威索引重建走完整快照，不用此降级。
+        before = page[-1]
 
 
 def _packed_run_sources(state_paths: list[Path]) -> dict[Path, bytes] | None:
