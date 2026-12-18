@@ -6,7 +6,8 @@
 先删成员：中途崩溃只会留下“记录在、成员已打包”，1208/1117 的 heal 只把“成员在、记录缺”的当幽灵，不会误删。
 
 只打包带本版归属标记的记录（ThreadTaskLink.pack_origin，调度首次建链时写入，之后不改）；旧版写的、或被旧版
-重写丢了标记的都留散件（主人 12-18：旧件只保证能读）。结算证明复用运行工作区锁退役的同一组既有事实：链接已
+重写丢了标记的都留散件（主人 12-18：旧件只保证能读）。会话库有两处：户级 conversations/，和真实运行实际写的
+workspace/runtime/workspaces/<scope>/conversations/ 工作区会话库；两处同一套规则，月段键是相对户根的原路径。结算证明复用运行工作区锁退役的同一组既有事实：链接已
 关闭且静置满宽限、不在活动集、控制面执行态不含它、无待投 guidance/wake、调度库没有它的活动运行或待停。
 
 读者：原件在读原件，缺失才读同一相对路径最近发表的打包修订；打包件读不了抛 OSError，不当缺失。迟到写先在
@@ -74,17 +75,29 @@ _PACKED_CACHE_ENTRIES = 4096
 _PACKED_LOOKUP_PATHS = 256
 _TASKS = ("conversations", "tasks")
 _HISTORY = ("conversations", "threads", "task_history")
+_WORKSPACE_STORES = ("workspace", "runtime", "workspaces")
 _packed_cache: dict = {}
 
 
+def _store_parts(scope: str) -> tuple[str, ...]:
+    """会话库相对户根的位置：空名是户级会话库，其余是 workspace/runtime/workspaces/<scope> 工作区会话库。"""
+    return (*_WORKSPACE_STORES, scope) if scope else ()
+
+
 def _locate(path: Path):
-    """只认两种原相对路径：conversations/tasks/<id>.json 与 task_history/<thread>/members/<2>/<62>.json。"""
+    """只认两种原相对路径：<库>/conversations/tasks/<id>.json 与 <库>/conversations/threads/task_history/<thread>/
+    members/<2>/<62>.json。库是户根，或户根下 workspace/runtime/workspaces/<scope> 工作区会话库；后者的相对路径
+    带这段前缀，户根取前缀之上（月段和 K0 见证都在户根）。"""
     parts = path.absolute().parts
     if len(parts) > 3 and parts[-3:-1] == _TASKS and parts[-1].endswith(".json") and not parts[-1].startswith("."):
-        return TASK_RECORD_STREAM, Path(*parts[:-3]), "/".join(parts[-3:])
-    if len(parts) > 7 and parts[-7:-4] == _HISTORY and parts[-3] == "members" and parts[-1].endswith(".json"):
-        return TASK_MEMBER_STREAM, Path(*parts[:-7]), "/".join(parts[-7:])
-    return None
+        stream, depth = TASK_RECORD_STREAM, 3
+    elif len(parts) > 7 and parts[-7:-4] == _HISTORY and parts[-3] == "members" and parts[-1].endswith(".json"):
+        stream, depth = TASK_MEMBER_STREAM, 7
+    else:
+        return None
+    if len(parts) > depth + 4 and parts[-depth - 4:-depth - 1] == _WORKSPACE_STORES:
+        depth += 4
+    return stream, Path(*parts[:-depth]), "/".join(parts[-depth:])
 
 
 def read_packed_task_files(paths) -> dict[Path, TurnFile]:
@@ -202,6 +215,8 @@ class _Pair:
     record: tuple  # (os.stat_result, bytes) 记录原件
     member_parts: tuple[str, ...]
     member: tuple | None  # 成员原件；None 表示成员已在上次中断前打包并删除，只剩记录要处理
+    store: object = None  # 这一对所在的会话库（ConversationStore）
+    store_parts: tuple[str, ...] = ()  # 会话库相对户根的位置（户级为空）
 
 
 class _Page:
@@ -209,7 +224,7 @@ class _Page:
         self.now, self.deadline, self.activated_ns = now, deadline, activated_ns
         self.entries = self.bytes = 0
         self.pairs: list[_Pair] = []
-        self.orphans: list[str] = []  # 记录已删、JSON 锁还在（删锁前中断）的记录文件名
+        self.orphans: list[tuple[tuple[str, ...], str]] = []  # 记录已删、JSON 锁还在（删锁前中断）的（库位置, 记录文件名）
 
     def full(self):
         return (len(self.pairs) >= _TASK_RECORD_PACK_PAGE_RECORDS or self.entries >= _TASK_RECORD_PACK_PAGE_ENTRIES
@@ -261,46 +276,84 @@ def _pair_for(root, store, task_id, link, page):
     return _Pair(task_id, link["thread_id"], (), parts, member)
 
 
-def _discover(root, store, after, page, held, busy):
-    """按 tasks 目录的物理续点逐名推进，不全列、不排序；只取带本版归属、已关闭、静置满宽限且结算事实齐全的一对。
+def _names(value):
+    """续点里保存的待看名字（至多一次领取的条数）。"""
+    return [name for name in value if isinstance(name, str)][:_TASK_RECORD_PACK_LIST_ENTRIES] if isinstance(
+        value, list) else []
 
-    每个实际看过的名字记入本页目录项额度；额度、对数、字节或时间用尽即交还，领到还没看的名字随续点保存，下页
-    先看它们。每页至少看一个名字，一开页就超时也前进。旧件（没有本版归属）只看一眼，不打包。after 是上页续点
-    （空即从头）。返回 (续点, 是否走完一遍)。"""
+
+def _discover(root, store, after, page, held, busy):
+    """一个物理续点走完本户全部会话库：先户级会话库，再 workspace/runtime/workspaces 下逐个工作区会话库；库按目录
+    物理次序，库内名字也按物理次序，不全列、不排序。只取带本版归属、已关闭、静置满宽限且结算事实齐全的一对。
+
+    每次列目录（含没有 tasks/ 的工作区那一次探查）、实际看过的每个库名和每个名字各记一个目录项额度；额度、对数、
+    字节或时间用尽即交还，领到还没看的库名和名字随续点保存，下页先看。每页至少看一项，一开页就超时也前进。旧件
+    （没有本版归属）只看一眼，不打包。after 是上页续点（空即从头）；store 是户级会话库（可空，用到才开）。
+    返回 (续点, 是否走完一遍)。"""
     from ..conversation.ledger_gc import THREAD_SETTLE_GRACE_SECONDS
     from ..conversation.models import TASK_LINK_PACK_ORIGIN, THREAD_TASK_LINK_INACTIVE_STATUSES
+    from ..conversation.store import ConversationStore
     from .owner_maintenance import _run_task_unsettled
 
     state = after if isinstance(after, dict) else {}
+    scope = state.get("scope") if isinstance(state.get("scope"), str) else ""
+    if scope.startswith(".") or "/" in scope or "\0" in scope:
+        state, scope = {}, ""  # 续点坏了：从头走一遍，不卡在这里
     position = state.get("dir") if isinstance(state.get("dir"), dict) else {}
-    queue = [name for name in state.get("queue") or () if isinstance(name, str)][:_TASK_RECORD_PACK_LIST_ENTRIES]
-    eof = state.get("eof") is True
+    queue, eof = _names(state.get("queue")), state.get("eof") is True
+    scopes = state.get("scopes") if isinstance(state.get("scopes"), dict) else {}
+    pending, scopes_eof = _names(state.get("scope_queue")), state.get("scopes_eof") is True
+    opened = {} if store is None else {"": store}
     page.entries += 1
     cutoff = page.now - THREAD_SETTLE_GRACE_SECONDS
     visited = 0
     while True:
         if visited and page.full():
             break
+        want = max(1, min(_TASK_RECORD_PACK_LIST_ENTRIES, _TASK_RECORD_PACK_PAGE_ENTRIES - page.entries))
+        if not queue and eof:
+            # 这个库走完：换下一个工作区会话库；库名也按物理续点领取，没看的随续点保存。
+            if not pending:
+                if scopes_eof:
+                    return {}, True
+                names, following, scopes_eof = directory_page(root, _WORKSPACE_STORES, scopes, want,
+                                                              require_dir_fd=False)
+                page.entries += 1
+                if not names and not scopes_eof and following == scopes:
+                    break  # 目录流暂时领不到：本页停在原续点，下页再来
+                scopes, pending = following, list(names)
+                continue
+            name = pending.pop(0)
+            visited += 1
+            page.entries += 1
+            if not name.startswith("."):
+                scope, position, queue, eof = name, {}, [], False
+            continue
+        parts = (*_store_parts(scope), *_TASKS)
         if not queue:
-            if eof:
-                return {}, True
-            want = max(1, min(_TASK_RECORD_PACK_LIST_ENTRIES, _TASK_RECORD_PACK_PAGE_ENTRIES - page.entries))
-            names, following, eof = directory_page(root, _TASKS, position, want, require_dir_fd=False)
+            try:
+                # 没有 tasks/ 的工作区：这一次打开就返回空且走完，代价同列一次空目录。
+                names, following, eof = directory_page(root, parts, position, want, require_dir_fd=False)
+            except OSError:
+                if not scope:
+                    raise
+                names, following, eof = [], {}, True  # 这个工作区会话库打不开（换成链接等）：本遍跳过，不卡全户
+            page.entries += 1
             if not names and not eof and following == position:
-                break  # 目录流暂时领不到（可移植流被占满等）：本页停在原续点，下页再来
+                break
             position, queue = following, list(names)
             continue
         name = queue.pop(0)
         visited += 1
         page.entries += 1
         if not name.startswith(".") and name.endswith(".json.lock"):
-            if not os.path.lexists(root.joinpath(*_TASKS, name[:-5])):
-                page.orphans.append(name[:-5])
+            if not os.path.lexists(root.joinpath(*parts, name[:-5])):
+                page.orphans.append((_store_parts(scope), name[:-5]))
             continue
         if name.startswith(".") or not name.endswith(".json"):
             continue
         try:
-            read = _read_leaf(root, _TASKS, name, page.now, page.activated_ns)
+            read = _read_leaf(root, parts, name, page.now, page.activated_ns)
         except OSError:
             read = None
         link = _json(read[1]) if read is not None else None
@@ -316,17 +369,21 @@ def _discover(root, store, after, page, held, busy):
         page.entries += 4
         if task_id in busy:
             continue
+        if scope not in opened:
+            opened[scope] = ConversationStore(root.joinpath(*_store_parts(scope), "conversations"), initialize=False)
+        here = opened[scope]
         try:
-            # 结算证明或历史读不清（坏账、忙、身份不符）一律留散件，不影响本户其余维护。
-            pair = None if _run_task_unsettled(store, task_id, cutoff) else _pair_for(root, store, task_id, link, page)
+            # 结算证明按这个记录所在的会话库取；读不清（坏账、忙、身份不符）一律留散件，不影响本户其余维护。
+            pair = None if _run_task_unsettled(here, task_id, cutoff) else _pair_for(root, here, task_id, link, page)
         except (OSError, ValueError, KeyError, RuntimeError, sqlite3.Error):
             pair = None
         if pair is None:
             continue
-        pair.record = read
+        pair.record, pair.store, pair.store_parts = read, here, _store_parts(scope)
         page.pairs.append(pair)
         page.bytes += len(read[1]) + (len(pair.member[1]) if pair.member is not None else 0)
-    return {"dir": position, "queue": queue, "eof": eof}, False
+    return {"scope": scope, "dir": position, "queue": queue, "eof": eof,
+            "scopes": scopes, "scope_queue": pending, "scopes_eof": scopes_eof}, False
 
 
 def _retire_member(root, store, pair):
@@ -343,9 +400,10 @@ def _retire_record(root, pair, borrow):
     """借原转场锁（在才借，不新建）、持记录 JSON 锁，核 inode 后删记录，再删它的 JSON 锁。
 
     转场锁只减少与进行中的停止/引导撞车；正确性靠记录 JSON 锁和写口的放回重试（store_tasks.update_task_link_file）。"""
-    tasks = root.joinpath(*_TASKS)
+    parts = (*pair.store_parts, *_TASKS)
+    tasks = root.joinpath(*parts)
     with ExitStack() as stack:
-        parent = open_directory_beneath(root, _TASKS, require_dir_fd=True)
+        parent = open_directory_beneath(root, parts, require_dir_fd=True)
         stack.callback(os.close, parent)
         transition = tasks / f".{pair.task_id}.transition"
         if borrow is not None and os.path.lexists(transition.with_name(transition.name + ".lock")):
@@ -356,7 +414,7 @@ def _retire_record(root, pair, borrow):
         retire()
 
 
-def _write_page(root, store, page, borrow):
+def _write_page(root, page, borrow):
     from .local_store_short_body import _catchup_grant
 
     counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0}
@@ -378,7 +436,8 @@ def _write_page(root, store, page, borrow):
                       for stream in (TASK_RECORD_STREAM, TASK_MEMBER_STREAM)}
             os.close(open_directory_beneath(root, (_SEGMENT_ROOT,), create=True, require_dir_fd=True))
             for pair in page.pairs:
-                leaves = [(TASK_RECORD_STREAM, "/".join((*_TASKS, f"{pair.task_id}.json")), pair.record)]
+                leaves = [(TASK_RECORD_STREAM, "/".join((*pair.store_parts, *_TASKS, f"{pair.task_id}.json")),
+                           pair.record)]
                 if pair.member is not None:
                     leaves.insert(0, (TASK_MEMBER_STREAM, "/".join(pair.member_parts), pair.member))
                 for stream, relative, (info, data) in leaves:
@@ -390,20 +449,21 @@ def _write_page(root, store, page, borrow):
                         raise SegmentError("segment_readback_failed: keep the original")
                 try:
                     if pair.member is not None:
-                        _retire_member(root, store, pair)
+                        _retire_member(root, pair.store, pair)
                     _retire_record(root, pair, borrow)
                 except (BlockingIOError, _Changed, FileNotFoundError):
                     counts["kept"] += 1
                     continue
                 counts["packed"] += 1
                 counts["bytes"] += sum(len(leaf[2][1]) for leaf in leaves)
-            for name in page.orphans:
+            for store_parts, name in page.orphans:
                 # 只收已打包记录的锁：记录在月段里、原件不在；锁正被用就留到下一轮。
+                tasks = (*store_parts, *_TASKS)
                 if db.execute("SELECT 1 FROM segment_lookup WHERE scope=? AND kind=? AND id=? LIMIT 1",
-                              (owner.key, TASK_RECORD_STREAM, "/".join((*_TASKS, name)))).fetchone() is None:
+                              (owner.key, TASK_RECORD_STREAM, "/".join((*tasks, name)))).fetchone() is None:
                     continue
                 try:
-                    with terminal_json_path(root.joinpath(*_TASKS, name), blocking=False) as retire:
+                    with terminal_json_path(root.joinpath(*tasks, name), blocking=False) as retire:
                         retire()
                 except BlockingIOError:
                     continue
@@ -440,22 +500,19 @@ def pack_task_records_slice(home, prior: dict, *, now: float, borrow=None) -> di
         if activated is None:
             return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "not_activated")
         cursor["activated_ns"] = activated
-    if not root.joinpath(*_TASKS).is_dir():
+    if not root.joinpath(*_TASKS).is_dir() and not root.joinpath(*_WORKSPACE_STORES).is_dir():
         return {"activated_ns": cursor["activated_ns"], "resume_at": now + TURN_FILE_PACK_GRACE_SECONDS,
                 "pending": False, "packed": 0, "bytes": 0, "kept": 0, "locks": 0}
-    from ..conversation.store import ConversationStore
-
-    # 先只读发现；有可打包的一对才在写页里核门，无件的整轮不碰运行库。
-    store = ConversationStore(root / "conversations", initialize=False)
+    # 先只读发现（会话库用到才开）；有可打包的一对才在写页里核门，无件的整轮不碰运行库。
     page = _Page(now, time.monotonic() + _TASK_RECORD_PACK_PAGE_MS / 1000, cursor["activated_ns"])
     try:
-        position, done = _discover(root, store, cursor.get("cursor") or {}, page, held, None)
+        position, done = _discover(root, None, cursor.get("cursor") or {}, page, held, None)
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         return rest_for(_TASK_RECORD_PACK_RETRY_SECONDS, getattr(exc, "code", None) or type(exc).__name__)
     counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0}
     if page.pairs or page.orphans:
         try:
-            counts = _write_page(root, store, page, borrow)
+            counts = _write_page(root, page, borrow)
         except (OSError, ValueError, sqlite3.Error, SegmentError, k0.OwnerStateError) as exc:
             # 未核件一个都没删；短暂休息后从同一续点重来。
             return rest_for(_TASK_RECORD_PACK_RETRY_SECONDS, getattr(exc, "code", None) or type(exc).__name__)
