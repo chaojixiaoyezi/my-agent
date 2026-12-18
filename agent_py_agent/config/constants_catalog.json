@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2129,
+  "count": 2130,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3962,6 +3962,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "读 /proc 与 cgroup 小文件的字节上限（memory.stat 约 1.5 KiB）。"
+    },
+    {
+      "name": "_LOCK_LEAF_RACE_RETRY_COUNT",
+      "file": "agent_py_agent/agent/common/nofollow_fs.py",
+      "value": 5,
+      "unit": "个",
+      "category": "重试",
+      "description": "非排他锁叶子在打开窗口内被维护脱链或被并发写者换代时的有界重开次数；数据文件不走这条重试。"
     },
     {
       "name": "OPAQUE_ID_MAX_LENGTH_CHARS",

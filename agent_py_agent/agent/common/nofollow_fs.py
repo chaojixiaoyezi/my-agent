@@ -850,22 +850,54 @@ def open_private_lock_beneath(root: str | Path, relative_parts: tuple[str, ...],
         os.close(parent_fd)
 
 
+# 非排他锁叶子在打开窗口内被维护脱链或被并发写者换代时的有界重开次数；数据文件不走这条重试。
+_LOCK_LEAF_RACE_RETRY_COUNT = 5
+
+
 # LLM: 排他模式排他创建永远是第一步（原子先到先得），不触碰已存在的文件（不打开、不改权限），把"已存在"如实抛给
 #   调用方当互斥信号。非排他模式锁多为复用：先按同一 no-follow/单链接/前后身份校验打开已存在的锁，仅 ENOENT 时排他
 #   创建，创建撞上并发新建（EEXIST）再打开一次复用同一 inode；不再为每次复用先失败一次排他创建。
+# LLM: 空锁旁件可被维护在写者持锁前脱链（借锁核戳后 unlink）。非排他打开撞上"锁叶子已消失/已被新锁换代"时
+#   按同一流程有界重开；符号链接、硬链接、非普通文件等篡改证据仍原样拒绝。取得的描述符照旧由调用方加锁后核身份。
 # 函数用途: 在父目录 fd 下创建（或按模式打开）私有锁叶子，返回描述符。
 def _open_lock_leaf(parent_fd: int, name: str, *, exclusive: bool) -> int:
-    if not exclusive:
+    if exclusive:
+        return _openat_file(parent_fd, name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    attempts = 0
+    while True:
+        attempts += 1
         try:
-            return _openat_file(parent_fd, name, os.O_RDWR, 0o600)
-        except FileNotFoundError:
-            pass
+            return _open_or_create_lock_leaf(parent_fd, name)
+        except (NoFollowPathError, FileNotFoundError) as error:
+            if attempts >= _LOCK_LEAF_RACE_RETRY_COUNT or not _lock_leaf_vanished(error, parent_fd, name):
+                raise
+
+
+# 函数用途: 复用已存在的锁叶子，缺失时排他创建，撞上并发新建再打开同一 inode。
+def _open_or_create_lock_leaf(parent_fd: int, name: str) -> int:
+    try:
+        return _openat_file(parent_fd, name, os.O_RDWR, 0o600)
+    except FileNotFoundError:
+        pass
     try:
         return _openat_file(parent_fd, name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
-        if exclusive:
-            raise
         return _openat_file(parent_fd, name, os.O_RDWR, 0o600)
+
+
+# LLM: 只认良性竞态：_openat_file 给出的换代/打开期脱链标记；或失败后锁名当前不存在，或当前已是另一写者新建的
+#   单链接普通锁（刚建或刚开的锁被脱链/换代）。当前仍是链接、非普通文件或多链接，按篡改证据原样拒绝。
+# 函数用途: 判断锁叶子打开失败是否只是锁在打开窗口内被脱链或换代。
+def _lock_leaf_vanished(error: OSError, parent_fd: int, name: str) -> bool:
+    if isinstance(error, NoFollowPathError) and (error.transient_open_race or error.unlinked_during_open):
+        return True
+    try:
+        current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return stat.S_ISREG(current.st_mode) and int(current.st_nlink) == 1
 
 
 # LLM: 存量锁可能是在本修复之前按 umask 建的 0644；打开分支不重建 inode，故必须显式收紧，
