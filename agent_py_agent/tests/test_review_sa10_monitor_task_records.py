@@ -60,8 +60,11 @@ def test_witness_read_busy_is_not_a_confirmed_missing_task(tmp_path, channel):
                 owner_state._confirmed_file_row_ticket(owner)
             assert busy.value.code == "OWNER_STATE_READ_BUSY"
             link, error = store.tasks.load_report(task)
-            absent = store_tasks._absent_task_links(store.storage, (task,))
-            assert (link is None, bool(error), task in absent) == (True, True, False)
+            # 主人 12-18 规则：忙读不吞成“一个都不缺”，幽灵判定照 EAGAIN 抛出；台账回收在边界计为
+            # LEDGER_GC_UNAVAILABLE，这一轮一个成员都不剔除。
+            with pytest.raises(BlockingIOError):
+                store_tasks._absent_task_links(store.storage, (task,))
+            assert (link is None, bool(error)) == (True, True)
         finally:
             writer.rollback()
 
