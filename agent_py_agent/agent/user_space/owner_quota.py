@@ -2182,7 +2182,7 @@ def _scan_new_quota_subtree(root, rel):
         return None
     finally:
         iterator.close()
-    if state.get('metadata_complete') is not True or state.get('scan_rows'):
+    if state.get('metadata_complete') is not True or state.get('scan_rows') or state.get('unlistable'):
         return None
     return used, inodes, state.get('dir_stamps') or {}
 
@@ -2287,8 +2287,9 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
             if scan['settling'] and not complete:
                 cursor_payload.update(settling=True, settling_rel=scan.get('settling_rel'))
             cursor_payload.update(_quota_metadata_payload(scan['state']))
-            if scan['state'].get('unlistable'):
-                cursor_payload['unlistable'] = list(scan['state']['unlistable'])
+            unlistable = scan['state'].get('unlistable')
+            if unlistable:
+                cursor_payload['unlistable'] = list(unlistable)
             # 准入核验的轮转位置跨片保留，免得每片都从表头重核同一批目录。
             if isinstance(previous, dict) and type(previous.get('verify_pos')) is int:
                 cursor_payload['verify_pos'] = previous['verify_pos']
@@ -2326,12 +2327,16 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
                         persisted[rel] = {**batch, 'names': names,
                                           'overflow': bool(batch.get('overflow')) or len(names) < len(batch['names'])}
                 cursor_payload['dir_batch'] = persisted
-            if scan['state'].get('metadata_invalidated'):
+            # 有目录列不了的一轮少计了那棵子树（宿主子树也照常计费），同样保持脏。
+            if scan['state'].get('metadata_invalidated') or unlistable:
                 scan['dirty'] = True
             if complete:
                 # 清点放弃过的目录未补正或枚举观察失效，总量照常发布但保持脏，由下一轮补正后才恢复增长。
                 ledger.update(used_bytes=scan['used'], inode_count=scan['inodes'], usage_authoritative=not scan.get('dirty'),
-                              dirty_since=time.time() if scan.get('dirty') else None, reservations={}, reserved_bytes=0)
+                              dirty_since=time.time() if scan.get('dirty') else None)
+                # 孤儿预留代表的落盘可能正在没量到的子树里：有目录列不了时不回收，下一轮量全后再回收。
+                if not unlistable:
+                    ledger.update(reservations={}, reserved_bytes=0)
                 if not scan.get('dirty'):
                     ledger['permanent_pending_growth_bytes'] = 0
                 scan_cleanup.close()
@@ -2809,28 +2814,55 @@ def _quota_sorted_stat(root, parts, name):
 #   目录走完才把扫描行并入完整表。宿主状态中途消失只少计，不作废目录表。
 # 函数用途: 为后台配额生成确定性续扫项，同时保持前台原有小目录扫描算法不变。
 # 12-18 owner 配额自愈：配额区里列不了的目录（权限 000、EIO 等）以前一路抛出，这一户每拍维护都失败。现在整棵跳过：
-#   原因 quota_unlistable:<errno> 连同相对目录记入本轮 unlistable（随对账游标进维护回执），目录表作废、本轮总量标脏，
-#   下一轮整表重扫，目录能读了就照常量到。没有 state 就无处记原因，照原样抛出。
+#   原因 quota_unlistable:<errno> 连同相对目录记入本轮 unlistable（随对账游标进维护回执），目录表作废（宿主子树不建行，
+#   由发布处按 unlistable 置脏），下一轮整表重扫，目录能读了就照常量到。没有 state 就无处记原因，照原样抛出。
+#   只接子目录的打开与列目录这两个调用：子树里的文件 lstat、checkpoint、rename 与 owner 根目录本身的错误照原样上抛。
 def _quota_unlistable(state, parts, exc):
     if not isinstance(state, dict):
         raise exc
     code = errno.errorcode.get(exc.errno, type(exc).__name__)
     state.setdefault('unlistable', []).append({'path': '/'.join(parts), 'reason': f'quota_unlistable:{code}'})
+    if not _quota_host_managed(parts[:-1], parts[-1]):
+        _drop_quota_metadata(state, invalidated=True)
 
 
-# 函数用途: 子目录整棵续扫；目录已消失照原样作废目录表，列不了按 _quota_unlistable 记原因、整棵跳过（不在分页循环里重试）。
-def _quota_child_entries(root, parts, child_parts, after, state):
+# 函数用途: 打开配额区里的一个子目录；已消失照原样上抛，其它打开失败按 _quota_unlistable 记原因并返回 None，调用方跳过整棵。
+def _quota_open_child(root, parts, state):
     try:
-        yield from _sorted_quota_entries(
-            root, child_parts, after=after, state=state,
-            descriptor=open_directory_beneath(root, child_parts, require_dir_fd=True))
+        return open_directory_beneath(root, parts, require_dir_fd=True)
     except FileNotFoundError:
-        if isinstance(state, dict) and not _quota_host_managed(parts, child_parts[-1]):
-            _drop_quota_metadata(state, invalidated=True)
+        raise
     # keep: quota_unlistable:<errno> 连同相对目录记入本轮 unlistable（回执可见）；整棵跳过，不删任何东西，下一轮照常重量
     except OSError as exc:
-        _quota_unlistable(state, child_parts, exc)
-        if not _quota_host_managed(parts, child_parts[-1]):
+        _quota_unlistable(state, parts, exc)
+        return None
+
+
+# 函数用途: 打开遍历的当前一层：owner 根目录打不开照原样上抛，子目录走 _quota_open_child。
+def _quota_open_level(root, parts, state):
+    return _quota_open_child(root, parts, state) if parts else open_directory_beneath(root, parts, require_dir_fd=True)
+
+
+# 函数用途: 列出配额区里一个子目录的下一排序窗口；只包这一次列目录调用，失败处理同 _quota_open_child。
+def _quota_child_names(root, parts, after, state, descriptor):
+    try:
+        return (yield from _quota_sorted_names(root, parts, after, state=state, descriptor=descriptor))
+    except FileNotFoundError:
+        raise
+    # keep: quota_unlistable:<errno> 连同相对目录记入本轮 unlistable（回执可见）；整棵跳过，不删任何东西，下一轮照常重量
+    except OSError as exc:
+        _quota_unlistable(state, parts, exc)
+        return None
+
+
+# 函数用途: 子目录整棵续扫；子树中途消失照原样作废目录表，打不开按 _quota_unlistable 记原因、整棵跳过（不在分页循环里重试）。
+def _quota_child_entries(root, parts, child_parts, after, state):
+    try:
+        descriptor = _quota_open_child(root, child_parts, state)
+        if descriptor is not None:
+            yield from _sorted_quota_entries(root, child_parts, after=after, state=state, descriptor=descriptor)
+    except FileNotFoundError:
+        if isinstance(state, dict) and not _quota_host_managed(parts, child_parts[-1]):
             _drop_quota_metadata(state, invalidated=True)
 
 
@@ -2842,10 +2874,17 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
         remaining = after[len(prefix):] if after.startswith(prefix) else ''
         sub_name, sep, _ = remaining.partition('/')
         if sep == '/' and sub_name:
+            # 冷续扫逐层定位续点：本层目录打不开同样记 quota_unlistable 并跳过整棵；续点项 lstat 的其它错误照原样上抛。
+            if descriptor is None:
+                descriptor = _quota_open_level(root, parts, state)
+                if descriptor is None:
+                    return
             try:
-                info = _quota_sorted_stat(root, parts, sub_name)
+                info = os.stat(sub_name, dir_fd=descriptor, follow_symlinks=False)
             except FileNotFoundError:
                 info = None
+            os.close(descriptor)
+            descriptor = None
             descended = False
             if info is not None and stat.S_ISDIR(info.st_mode) and not _quota_excluded(parts, sub_name, info):
                 try:
@@ -2853,9 +2892,6 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
                     descended = True
                 except FileNotFoundError:
                     pass
-                # keep: quota_unlistable:<errno> 连同相对目录记入本轮 unlistable（回执可见）；整棵跳过，不删任何东西，下一轮照常重量
-                except OSError as exc:
-                    _quota_unlistable(state, (*parts, sub_name), exc)
             # 续点所在目录已消失或被替换时其扫描行不再完整，整表作废；宿主子树不建行，随宿主增删不影响目录表。
             if not descended and isinstance(state, dict) and not _quota_host_managed(parts, sub_name):
                 _drop_quota_metadata(state, invalidated=True)
@@ -2863,7 +2899,10 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
         else:
             last_name = remaining
         while True:
-            names = yield from _quota_sorted_names(root, parts, last_name, state=state, descriptor=descriptor)
+            names = yield from (_quota_child_names(root, parts, last_name, state, descriptor) if parts else
+                                _quota_sorted_names(root, parts, last_name, state=state, descriptor=descriptor))
+            if names is None:
+                return
             if not names:
                 break
             batch = state.get('dir_batches', {}).get('/'.join(parts), {}) if isinstance(state, dict) else {}
@@ -2873,7 +2912,9 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
                 if relpath <= after and not (name.endswith('/') and after.startswith(relpath)):
                     continue
                 if descriptor is None:
-                    descriptor = open_directory_beneath(root, parts, require_dir_fd=True)
+                    descriptor = _quota_open_level(root, parts, state)
+                    if descriptor is None:
+                        return
                     _capture_quota_metadata(state, parts, os.fstat(descriptor))
                 try:
                     info = os.stat(name.rstrip('/'), dir_fd=descriptor, follow_symlinks=False)
