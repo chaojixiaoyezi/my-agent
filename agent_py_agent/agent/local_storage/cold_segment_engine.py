@@ -136,14 +136,20 @@ def unlink_verified_leaf(
     expected: tuple[int, int, int, int, int, int],
     *,
     changed: Exception,
+    unsynced: Exception | None = None,
 ) -> None:
-    """持有领域锁及删除许可时，核对原件身份后在已核实的父目录内删除。"""
+    """持有领域锁及删除许可时核对并删除；可选区分已摘除但目录未确认刷盘。"""
     _validate_relative_parts((name,))
     current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     if file_stamp(current) != expected:
         raise changed
     os.unlink(name, dir_fd=parent_fd)
-    os.fsync(parent_fd)
+    try:
+        os.fsync(parent_fd)
+    except OSError as exc:
+        if unsynced is None:
+            raise
+        raise unsynced from exc
 
 
 def unlink_permission(

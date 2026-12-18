@@ -41,8 +41,12 @@ class _KeepDay(Exception):
     """A writer is active, a source is recent, or this bounded proof is incomplete."""
 
 
+class _UnlinkedUnsynced(Exception):
+    """The verified namespace unlink returned successfully; its directory sync did not."""
+
+
 class _YieldDay(Exception):
-    """Keep this date's discovery position for a new budget."""
+    """The current date has not been modified; its bounded proof needs another slice."""
 
 
 def _name_date(name):
@@ -180,9 +184,13 @@ class _Day:
                             or info.st_mtime_ns != mtime or info.st_mtime_ns > self.cutoff):
                         raise _KeepDay("segment_recent_or_unverified")
 
-    def prepare(self):
+    def prepare(self, *, audit_only=False):
         parts = (*_BUNDLES, self.day)
         fd = self.directory(parts)
+        if audit_only and fd is not None:
+            # The bundles pass owns the whole group, including its raw-event sidecar.
+            # Do not give the same deferred date two more attempts through its audit alias.
+            raise _KeepDay("covered_by_bundles")
         if fd is not None:
             # All documented per-request bundle writers replace adjacent native files atomically.
             # A recent publication changes the date directory even when its two latest copies match.
@@ -209,24 +217,35 @@ class _Day:
         count = 0
         for fd, leaf, stamp in self.locks:
             try:
-                unlink_verified_leaf(fd, leaf, stamp, changed=_KeepDay())
+                unlink_verified_leaf(fd, leaf, stamp, changed=_KeepDay(), unsynced=_UnlinkedUnsynced())
+            except _UnlinkedUnsynced:
+                return count, "unlinked_sync_unconfirmed"
             except (OSError, NoFollowPathError, _KeepDay):
-                break
+                return count, "unlink_not_confirmed"
             count += 1
-        return count
+        return count, ""
 
 
-def _settle(root, parts, day, cutoff, deadline, ports):
+def _settle(root, parts, day, cutoff, deadline, ports, *, audit_only=False):
+    result = None
     try:
         with ExitStack() as stack:
             group = _Day(root, parts, day, cutoff, stack, deadline, ports)
-            group.prepare()
-            return group.release_sidecars(), ""
+            try:
+                group.prepare(audit_only=audit_only)
+            except (OSError, NoFollowPathError, ValueError, sqlite3.Error):
+                if time.monotonic() + _FINISH_RESERVE >= deadline:
+                    raise _YieldDay from None
+                raise
+            result = group.release_sidecars()
+        return result
     except _KeepDay as exc:
         return 0, str(exc) or "recent_or_changed"
     except (OSError, NoFollowPathError, ValueError, sqlite3.Error):
-        if time.monotonic() + _FINISH_RESERVE >= deadline:
-            raise _YieldDay from None
+        # Unwinding a writer lock can also fail. Never relabel an observed unlink
+        # as an unattempted proof, or infer a durable result from the name's absence.
+        if result is not None:
+            return result[0], result[1] or "lock_release_unverified"
         return 0, "source_unverified"
 
 
@@ -244,6 +263,12 @@ def settle_daily_archive_locks(home, cursor, *, now, ports):
     state = cursor if isinstance(cursor, dict) else {}
     kind = "audit" if state.get("kind") == "audit" else "bundles"
     position = state.get("page") if isinstance(state.get("page"), dict) else {}
+    # A retry hint is only the observed date at this saved position, never a lock,
+    # inode, proof or permission. Old cursors (and old readers) need no conversion.
+    retry_day = state.get("retry_day")
+    if not isinstance(retry_day, str) or len(retry_day) != 10 or _name_date(retry_day) is None:
+        retry_day = None
+    audit_deferred = kind == "audit" and state.get("audit_deferred") is True
     today = datetime.fromtimestamp(now, UTC).date()
     cutoff = int((now - ports.grace_seconds) * 1_000_000_000)
     until = time.monotonic() + _PAGE_SECONDS - _MARKER_RESERVE
@@ -252,20 +277,35 @@ def settle_daily_archive_locks(home, cursor, *, now, ports):
     seen, kept = set(), {}
     complete = False
     def visit(_pinned_fd, name):
-        nonlocal retired
+        nonlocal retired, retry_day, audit_deferred
         raw = kind == "audit"
         key = name.removesuffix(".jsonl.lock") if raw else name
         day = _name_date(key) if not raw or key != name else None
         if day is None or (today - day).days < 2 or key in seen:
             return False
         seen.add(key)
-        count, reason = _settle(root, parts, key, cutoff, until, ports)
+        retrying, retry_day = retry_day == key, None
+        try:
+            count, reason = _settle(root, parts, key, cutoff, until, ports, audit_only=raw)
+        except _YieldDay:
+            if not retrying:
+                retry_day = key
+                raise
+            # No unlink was started. Returning to the pager, instead of unwinding
+            # it again, checkpoints the actual next entry even if the clock is out.
+            count, reason = 0, "proof_budget_deferred"
+        if reason == "writer_busy" and not retrying:
+            kept["writer_busy"] = kept.get("writer_busy", 0) + 1
+            retry_day = key
+            raise _YieldDay
+        if raw and retrying and reason in ("proof_budget_deferred", "writer_busy"):
+            audit_deferred = True
         retired += count
         if reason:
             kept[reason] = kept.get(reason, 0) + 1
         # Only audit entries themselves may be unlinked. An altered directory cookie cannot
         # certify full coverage: the original pager demands one complete unchanged circuit.
-        return raw and count > 0
+        return raw and (count > 0 or reason == "unlinked_sync_unconfirmed")
 
     try:
         while (not retired and scanned < _PAGE_NAMES and len(seen) < _DAY_GROUPS
@@ -274,14 +314,22 @@ def settle_daily_archive_locks(home, cursor, *, now, ports):
             names, new_position, end = ports.directory_page(root, parts + directory, position, 1,
                                                           deadline=next_page, visit=visit)
             if not names and not end:
-                position = new_position
+                # The native mutating pager returns only last_scanned when EOF was
+                # reached on a dirty circuit; a simple time/pressure yield keeps
+                # the actual directory cursor. If a raw date was deferred, start
+                # the required clean circuit as a new full round, not a third
+                # attempt in the old one. No per-date backlog accumulates.
+                if audit_deferred and new_position.keys() == {"last_scanned"}:
+                    kind, position, retry_day, audit_deferred = "bundles", {}, None, False
+                else:
+                    position = new_position
                 break
             scanned += max(1, new_position.get("last_scanned", 0))
             if end and kind == "audit":
                 complete = True
                 break
             if end:
-                kind, position = "audit", {}
+                kind, position, retry_day = "audit", {}, None
             else:
                 position = new_position
     except _YieldDay:
@@ -290,5 +338,10 @@ def settle_daily_archive_locks(home, cursor, *, now, ports):
         # A stale/unknown source never relaxes the check; retry from the roots on the next due round.
         complete = True
         kept["page_unverified"] = 1
-    return {"partial": not complete, "cursor": {} if complete else {"kind": kind, "page": position},
+    cursor = {} if complete else {"kind": kind, "page": position}
+    if not complete and retry_day is not None:
+        cursor["retry_day"] = retry_day
+    if not complete and audit_deferred:
+        cursor["audit_deferred"] = True
+    return {"partial": not complete, "cursor": cursor,
             "retired": retired, "scanned": scanned, "kept": kept}
