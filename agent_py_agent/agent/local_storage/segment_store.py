@@ -31,6 +31,9 @@ from .stream_frames import (
     remove_verified_part,
 )
 
+# 同一键后发表的修订至少比前一次的 packed_at 大这么多秒：读者按 packed_at 取“最近发表”，时钟回拨也不倒序。
+_PUBLISH_ORDER_STEP_SECONDS = 0.001
+
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS segment_catalog(
         segment INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -237,10 +240,16 @@ class SegmentStore:
                 min_time=COALESCE(min_time,?), max_time=?, digest=?, stamp=?, retire_after=?
             """, (len(frame), record.source_time, record.source_time, digest, json.dumps(stamp),
                   record.source_time + self.retention if self.retention else None))
+            # packed_at 在同一发表事务里按键单调推进：它就是本键的提交次序，不随组件时钟回拨倒退。
+            prior = self.db.execute("SELECT MAX(packed_at) FROM segment_lookup WHERE scope=? AND kind=? AND id=?",
+                                    (self.scope, self.stream, record.key)).fetchone()[0]
+            packed_at = time.time()
+            if prior is not None and packed_at < prior + _PUBLISH_ORDER_STEP_SECONDS:
+                packed_at = prior + _PUBLISH_ORDER_STEP_SECONDS
             try:
                 self.db.execute("INSERT INTO segment_lookup VALUES(?,?,?,?,?,?,?,?,?,?)",
                                 (self.scope, self.stream, record.key, record.revision, row["segment"],
-                                 row["committed_end"], len(frame), frame_hash, source_stamp, time.time()))
+                                 row["committed_end"], len(frame), frame_hash, source_stamp, packed_at))
             except sqlite3.IntegrityError as exc:
                 raise SegmentError("segment_revision_conflict: reread original key before retry") from exc
 
