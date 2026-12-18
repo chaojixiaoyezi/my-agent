@@ -282,8 +282,12 @@ def test_base_owner_failure_does_not_stop_scoped_owner_maintenance(tmp_path, mon
 # 函数用途: 端到端验证退役迁移不再卡住任一通道的 owner 维护。
 def test_torn_legacy_records_do_not_stall_tui_or_feishu_maintenance(tmp_path, monkeypatch, maintenance_clock):
     from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.memory_store import retention_scan_budget
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.tests._storage_page_clock import StoragePageClock
 
+    # 启动保护与留存扫描是两只钟；只给扫描的每次检查计固定耗时，不改真实 25ms 分片或首拍清理断言。
+    StoragePageClock(monkeypatch, retention_scan_budget)
     base_home = ensure_my_agent_home(tmp_path)
     owner, old_cache = _feishu_owner_with_old_cache(base_home, "ou-torn-record")
     for root in (base_home.owner_home_dir, owner.home_dir):

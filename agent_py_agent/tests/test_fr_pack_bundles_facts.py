@@ -43,6 +43,7 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     ensure_owner_home,
     home_paths_with_owner,
 )
+from agent_py_agent.tests._storage_page_clock import StoragePageClock
 
 GRACE = 3600
 CHANNELS = ("local_main", "feishu")
@@ -233,9 +234,12 @@ def _parts(env):
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
-def test_thirty_ticks_and_new_writers_keep_one_part_per_month(tmp_path, channel):
+def test_thirty_ticks_and_new_writers_keep_one_part_per_month(tmp_path, channel, monkeypatch):
     from agent_py_agent.agent.contracts.storage_lane_budget import stream_segment_bucket
+    from agent_py_agent.agent.user_space import turn_file_pack
 
+    # 探测每步收费，仍走原 40ms/条数/字节上限；不改维护墙钟、宽限期或 12 次续页上限。
+    StoragePageClock(monkeypatch, turn_file_pack)
     env = _env(tmp_path, channel)
     start = time.time() + GRACE + 60
 
@@ -261,6 +265,35 @@ def test_thirty_ticks_and_new_writers_keep_one_part_per_month(tmp_path, channel)
     after = _parts(env)
     assert set(after.values()) == {1}
     assert set(after) >= set(parts)
+    rows = _lookup_rows(env)
+    assert sum(kind == "runtime_fact" for kind, _, _ in rows) == 35
+    assert sum(kind == "context_bundle" for kind, _, _ in rows) == 2 * 35
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_expired_pack_page_keeps_sources_then_resumes(tmp_path, channel, monkeypatch):
+    from agent_py_agent.agent.user_space import turn_file_pack as pack
+
+    env = _env(tmp_path, channel)
+    turn = _turn(env, 0)
+    before = _snapshot([turn])
+    answers = _readers(env, [turn])
+    now = time.time() + GRACE + 60
+    clock = StoragePageClock(monkeypatch, pack, step_ns=(pack._TURN_FILE_PACK_PAGE_MS + 1) * 1_000_000)
+    page = pack.pack_turn_files_slice(env.home, {}, now=now)
+    assert page["pending"] and page["packed"] == page["bytes"] == page["locks"] == 0
+    assert page["bundle_after"] == page["fact_after"] == ""
+    assert _snapshot([turn]) == before and _lookup_rows(env) == []
+
+    clock.step_ns = 10_000
+    for _ in range(12):
+        page = pack.pack_turn_files_slice(env.home, page, now=now)
+        if not page["pending"]:
+            break
+    assert not page["pending"] and _per_turn_files(env) == []
+    assert _readers(env, [turn]) == answers and len(_lookup_rows(env)) == len(before)
+    for path, original in before.items():
+        assert _packed(path) == original
 
 
 @pytest.mark.parametrize("channel", CHANNELS)

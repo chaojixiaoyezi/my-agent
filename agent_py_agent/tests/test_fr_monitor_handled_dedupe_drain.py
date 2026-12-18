@@ -25,6 +25,7 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneRequest,
     validate_lane_receipt,
 )
+from agent_py_agent.tests._storage_page_clock import StoragePageClock
 
 DAY = 86_400
 # The synthetic clock and actual file mtimes advance together; no process-wide clock patch.
@@ -163,11 +164,23 @@ def test_restart_with_last_published_cursor_after_dedupe_unlink(tmp_path, provid
 
 
 def test_clean_sweep_skips_handled_directories_on_100_positive_budget_ticks(tmp_path, monkeypatch):
-    busy, _, req = layout(tmp_path / 'home', 'local')
+    from agent_py_agent.agent.common import bounded_walk
+    from agent_py_agent.agent.conversation import ledger_gc, store_ledger_retention
+    from agent_py_agent.agent.user_space import storage_lanes
+
+    clock = StoragePageClock(monkeypatch, storage_lanes, store_ledger_retention, ledger_gc, bounded_walk)
+    busy, store, req = layout(tmp_path / 'home', 'local')
+    prior = publish(store, 'preexisting', START - DAY)
     req, _ = visit(req, busy, 'start')
+    aged = publish(store, 'eligible', START + 1)
+    fresh = publish(store, 'not-yet-due', START + 15 * DAY)
+    protected = {p: (p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in (*prior, *fresh)}
     req = replace(req, now=START + 16 * DAY)
     for i in range(32):
         req, _ = visit(req, busy, f'finish-{i}')
+    assert sample([aged]) == (0,) * 4
+    sleeping = req.cursor['monitor_retire']
+    assert sleeping['due'] > req.now and sleeping['since'] == START
     opened = []
     actual = os.open
 
@@ -177,10 +190,21 @@ def test_clean_sweep_skips_handled_directories_on_100_positive_budget_ticks(tmp_
         return actual(path, *args, **kwargs)
 
     monkeypatch.setattr(os, 'open', observed)
+    work = []
     for i in range(100):
+        # 9791a523f：条数预算为正不保证拿到首项；挂起一拍，不得动游标或文件，随后主 GC 继续。
+        clock.step_ns = 50_000_000 if i == 50 else 10_000
+        previous = req.cursor
         req, receipt = visit(req, busy, f'idle-{i}')
-        assert 0 < receipt['items'] <= LIMIT  # the independent, busy primary GC still works
+        assert req.cursor['monitor_retire'] == sleeping and not receipt.get('errors')
+        assert receipt['deleted_items'] == receipt['freed_bytes'] == 0
+        if i == 50:
+            assert receipt['items'] == 0 and receipt['deferred_reason'] == 'budget'
+            assert req.cursor == previous
+        work.append(receipt['items'])
+    assert sum(work[:50]) >= LIMIT and sum(work[51:]) >= LIMIT
     assert not opened
+    assert {p: (p.read_bytes(), p.stat().st_ino, p.stat().st_mtime_ns) for p in protected} == protected
 
 
 @pytest.mark.parametrize('provider', ['local', 'feishu'])
