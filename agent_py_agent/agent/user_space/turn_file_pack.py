@@ -182,8 +182,6 @@ def packed_bundle_manifest_refs(root: str | Path) -> tuple[frozenset[str], bool]
                 store = SegmentStore(root / _SEGMENT_ROOT, db, scope=owner.key, stream=BUNDLE_STREAM)
                 for relative, revision in rows:
                     bundle = _json(store.read(relative, revision).payload)
-                    if bundle is None:
-                        return frozenset(), False
                     manifest = bundle.get("tool_manifest")
                     if isinstance(manifest, dict):
                         sha = str(manifest.get("manifest_sha256") or "").strip()
@@ -250,12 +248,14 @@ def _read_leaf(root, parts, name, now, activated_ns):
 
 
 def _json(data):
-    try:
-        payload = json.loads(data.decode("utf-8"))
-    # absent: 不是 UTF-8 的 JSON 就没有对象载荷；调用方见 None 不打包，原件留着
-    except (UnicodeDecodeError, ValueError):
-        return None
-    return payload if isinstance(payload, dict) else None
+    payload = json.loads(data.decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("turn_json_not_object")
+    return payload
+
+
+def _errno_name(exc: OSError) -> str:
+    return errno.errorcode.get(exc.errno) or type(exc).__name__
 
 
 def _fact_terminal(payload):
@@ -288,17 +288,28 @@ def _bundle_settled(root, bundle, page, held):
     request_id = scope.get("request_id")
     if _held(scope, held) or not isinstance(request_id, str) or not request_id:
         return False
-    page.entries += 1
     fact = root.joinpath(*_FACT_PARTS, safe_id(request_id, default="run"), "task.json")
+    if fact in page.kept_paths:
+        return False
+    page.entries += 1
     try:
-        if fact.stat().st_size > k0._OWNER_STATE_MAX_BYTES:
+        try:
+            if fact.stat().st_size > k0._OWNER_STATE_MAX_BYTES:
+                return False
+        # absent: 原件不在时事实可能已打包，交给下面的 read_turn_file 读打包件
+        except FileNotFoundError:
+            pass
+        found = read_turn_file(fact)
+        if found is None or len(found.data) > k0._OWNER_STATE_MAX_BYTES:
             return False
-    # absent: 原件不在时事实可能已打包，交给下面的 read_turn_file 读打包件
-    except FileNotFoundError:
-        pass
-    found = read_turn_file(fact)
-    payload = _json(found.data) if found is not None and len(found.data) <= k0._OWNER_STATE_MAX_BYTES else None
-    return payload is not None and _fact_terminal(payload) and _new_turn(payload)
+        payload = _json(found.data)
+    except OSError as exc:
+        page.keep(f"turn_unreadable:{_errno_name(exc)}", fact)
+        return False
+    except ValueError:
+        page.keep("turn_corrupt_json", fact)
+        return False
+    return _fact_terminal(payload) and _new_turn(payload)
 
 
 def _request_snapshot(name):
@@ -336,8 +347,22 @@ class _Page:
     def __init__(self, now, deadline, activated_ns):
         self.now, self.deadline, self.activated_ns = now, deadline, activated_ns
         self.entries = self.bytes = self.kept = 0
+        self.reasons: dict[str, int] = {}
+        self.kept_paths: set[Path] = set()
         self.items: list[_Item] = []
         self.orphans: list[_Item] = []
+
+    def keep(self, reason: str, path: Path | None = None, *, count: bool = True) -> None:
+        if path is not None:
+            if path in self.kept_paths:
+                return
+            self.kept_paths.add(path)
+        if count:
+            self.kept += 1
+        self.reasons[reason] = self.reasons.get(reason, 0) + 1
+
+    def receipt(self) -> dict:
+        return {"kept": self.kept, **({"kept_reasons": dict(self.reasons)} if self.reasons else {})}
 
     def full(self):
         return (len(self.items) >= _TURN_FILE_PACK_PAGE_FILES or self.entries >= _TURN_FILE_PACK_PAGE_ENTRIES
@@ -347,13 +372,16 @@ class _Page:
         return not self.items or self.bytes + len(data) <= k0._OWNER_STATE_MAX_BYTES
 
 
-def _sorted_names(directory):
+def _sorted_names(directory, page):
     try:
         with os.scandir(directory) as entries:
-            return sorted((entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries)
+            return sorted((entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries), True
     # absent: 目录不在或这个名字不是目录：没有名字可扫
     except (FileNotFoundError, NotADirectoryError):
-        return []
+        return [], True
+    except OSError as exc:
+        page.keep(f"turn_unreadable:{_errno_name(exc)}", directory)
+        return [], False
 
 
 def _bundle_discover(root, after, page, held):
@@ -366,14 +394,19 @@ def _bundle_discover(root, after, page, held):
     # 启用前一天及更早的日目录只有旧存量，不列目录；日名按本地或 UTC 都不早于这一天。
     first_day = date.fromordinal(date.fromtimestamp(page.activated_ns / 1e9).toordinal() - 1).isoformat()
     page.entries += 1
-    for day, is_dir in _sorted_names(base):
+    days, _ = _sorted_names(base, page)
+    for day, is_dir in days:
         if not is_dir or not _day(day) or day < after_day or day < first_day:
             continue
         if page.full():
             return after, False
         page.entries += 1
         latest_ns = _latest_copy_ns(base / day)
-        for name, _ in _sorted_names(base / day):
+        names, listed = _sorted_names(base / day, page)
+        if not listed:
+            after = f"{day}~"
+            continue
+        for name, _ in names:
             key = f"{day}/{name}"
             if key <= after:
                 continue
@@ -389,23 +422,27 @@ def _bundle_discover(root, after, page, held):
             if not _request_snapshot(name):
                 after = key
                 continue
-            bundle = None
+            bundle, target = None, base / day / name
             try:
                 read = _read_leaf(root, (*_BUNDLE_PARTS, day), name, page.now, page.activated_ns)
                 if read is not None and name.endswith(".md"):
                     # MD 跟同名 JSON 走：JSON 已打包，或仍是散件但不晚于本日 latest 副本。
-                    page.entries += 1
-                    sibling = read_turn_file(base / day / (name[:-3] + ".json"))
-                    if sibling is not None and (sibling.packed or _behind_latest_copy(sibling.mtime_ns, latest_ns)):
-                        bundle = _json(sibling.data)
+                    target = base / day / (name[:-3] + ".json")
+                    if target not in page.kept_paths:
+                        page.entries += 1
+                        sibling = read_turn_file(target)
+                        if sibling is not None and (sibling.packed or _behind_latest_copy(sibling.mtime_ns, latest_ns)):
+                            bundle = _json(sibling.data)
                 elif read is not None and _behind_latest_copy(read[0].st_mtime_ns, latest_ns):
                     bundle = _json(read[1])
             # absent: 列目录之后已被删掉：没有这一件
             except FileNotFoundError:
                 read = None
-            # keep: kept 计数（回执 kept）；读不了的包件不打包，原件留在原处
-            except OSError:
-                page.kept += 1
+            except OSError as exc:
+                page.keep(f"turn_unreadable:{_errno_name(exc)}", target)
+                read = None
+            except ValueError:
+                page.keep("turn_corrupt_json", target)
                 read = None
             if read is None or bundle is None or not _bundle_settled(root, bundle, page, held):
                 after = key
@@ -425,7 +462,7 @@ def _fact_discover(root, after, page, held):
     if page.full():
         return after, False
     page.entries += 1
-    names = _sorted_names(facts)
+    names, _ = _sorted_names(facts, page)
     if not names:
         return "", True
     for name, is_dir in names:
@@ -435,17 +472,22 @@ def _fact_discover(root, after, page, held):
             return after, False
         page.entries += 1
         parts = (*_FACT_PARTS, name)
+        fact_path = facts / name / "task.json"
+        payload = None
         try:
             read = _read_leaf(root, parts, "task.json", page.now, page.activated_ns)
+            if read is not None:
+                payload = _json(read[1])
         except FileNotFoundError:
-            if os.path.lexists(facts / name / "task.json.lock") and not os.path.lexists(facts / name / "task.json"):
+            if os.path.lexists(facts / name / "task.json.lock") and not os.path.lexists(fact_path):
                 page.orphans.append(_Item(FACT_STREAM, parts, "task.json"))
             read = None
-        # keep: kept 计数（回执 kept）；读不了的事实不打包，原件留在原处
-        except OSError:
-            page.kept += 1
+        except OSError as exc:
+            page.keep(f"turn_unreadable:{_errno_name(exc)}", fact_path)
             read = None
-        payload = _json(read[1]) if read is not None else None
+        except ValueError:
+            page.keep("turn_corrupt_json", fact_path)
+            read = None
         if payload is None or not _fact_terminal(payload) or _held(payload, held) or not _new_turn(payload):
             after = name
             continue
@@ -539,7 +581,7 @@ def _retire_leaf(root, item, *, packed_stamp):
 def _write_page(root, page):
     from .local_store_short_body import _catchup_grant
 
-    counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0}
+    counts = {"packed": 0, "bytes": 0, "locks": 0, "locks_kept": 0}
     streams = {item.stream for item in page.items}
     with k0._owner(root) as owner:
         # 门同 K2a：已装版本已升代、无导回令牌、无恢复待办、本户 K0 见证已确认；就用这张票开写。
@@ -570,11 +612,17 @@ def _write_page(root, page):
                                  source_stamp=revision)
                 if store.read(item.relative, revision).payload != item.data:
                     raise SegmentError("segment_readback_failed: keep the original")
+                item_path = root.joinpath(*item.parts, item.name)
                 try:
                     _retire_leaf(root, item, packed_stamp=file_stamp(item.info))
-                # keep: kept 计数；原件锁忙、读后变了或已不在都不删，段里的打包件留作下一拍核对
-                except (BlockingIOError, _Changed, FileNotFoundError):
-                    counts["kept"] += 1
+                except BlockingIOError:
+                    page.keep("turn_busy", item_path)
+                    continue
+                except _Changed:
+                    page.keep("turn_changed", item_path)
+                    continue
+                except FileNotFoundError:
+                    page.keep("turn_gone", item_path)
                     continue
                 counts["packed"] += 1
                 counts["bytes"] += len(item.data)
@@ -584,8 +632,9 @@ def _write_page(root, page):
                     continue
                 try:
                     _retire_leaf(root, item, packed_stamp=None)
-                # absent: 有人正持着这把锁，它此刻不是孤儿锁；本页不退，下一轮再看
                 except BlockingIOError:
+                    counts["locks_kept"] += 1
+                    page.keep("lock_busy", count=False)
                     continue
                 counts["locks"] += 1
     return counts
@@ -602,6 +651,11 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
     if type(rest) in (int, float) and rest > now:
         return {**cursor, "resume_at": rest, "pending": False}
     root = Path(home.owner_home_dir).absolute()
+    root_fd = open_directory_beneath(root, (), require_dir_fd=True)
+    try:
+        os.stat(".", dir_fd=root_fd)
+    finally:
+        os.close(root_fd)
 
     def rest_for(seconds, reason, **extra):
         return {**cursor, "resume_at": now + seconds, "pending": False, "reason": reason, **extra}
@@ -621,25 +675,24 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
     fact_after, fact_done = cursor.get("fact_after", ""), False
     if bundle_done:
         fact_after, fact_done = _fact_discover(root, fact_after, page, held)
-    counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0}
+    counts = {"packed": 0, "bytes": 0, "locks": 0, "locks_kept": 0}
     if page.items or page.orphans:
         try:
             counts = _write_page(root, page)
         except (OSError, ValueError, sqlite3.Error, SegmentError, k0.OwnerStateError) as exc:
             # 未核件一个都没删；短暂休息后从同一续点重来，不在坏状态上逐拍空转。
-            # absent: 只有 OwnerStateError 带 code，其余异常用类型名作原因
-            return rest_for(_TURN_FILE_PACK_RETRY_SECONDS, getattr(exc, "code", None) or type(exc).__name__)
+            reason = exc.code if isinstance(exc, k0.OwnerStateError) else type(exc).__name__
+            return rest_for(_TURN_FILE_PACK_RETRY_SECONDS, reason, **page.receipt())
         reason = counts.pop("reason", None)
         if reason:
             # 门未开或导回待办：续点不动，宽限后再看。
-            return rest_for(TURN_FILE_PACK_GRACE_SECONDS, reason)
-    counts["kept"] += page.kept
+            return rest_for(TURN_FILE_PACK_GRACE_SECONDS, reason, **page.receipt())
     if bundle_done and fact_done:
         # 一轮走完：续点清零，到下一次宽限后的维护才再列目录。
         return {"activated_ns": cursor["activated_ns"], "resume_at": now + TURN_FILE_PACK_GRACE_SECONDS,
-                "pending": False, **counts}
+                "pending": False, **counts, **page.receipt()}
     return {"activated_ns": cursor["activated_ns"], "bundle_after": bundle_after, "fact_after": fact_after,
-            "pending": True, **counts}
+            "pending": True, **counts, **page.receipt()}
 
 
 __all__ = [
