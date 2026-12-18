@@ -138,7 +138,7 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
                   "unchanged": "本次未操作网关，原状态未核实。"}[gateway]
         batch = {True: "有已冻结的导回批次。", False: "没有已冻结的导回批次。",
                  None: "未能确认是否有已冻结的导回批次。"}[pending]
-        closing = decision or ("" if domain is not None else "管理员可选择暂缓，或在条件满足后继续本次导回。")
+        closing = decision or ("" if domain is not None else "管理员可选择暂缓回退、保留当前版本，或在条件满足后继续本次导回。")
         if reason == "service_record_unusable":
             status = closing = ""
         elif reason == "discover_failed" and gateway == "unchanged":
