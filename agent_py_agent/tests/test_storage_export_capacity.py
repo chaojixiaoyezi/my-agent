@@ -324,7 +324,12 @@ def test_check_lists_deferred_workspaces_without_stop_or_repair(switched, monkey
     before = rerun._tree(ctx.home)
     assert update.cmd_update(SimpleNamespace(package=package, check=True)) == 1
     message = capsys.readouterr().out
-    assert "有 2 个工作区要停服后才能核实导回容量" in message
+    if incomplete_runtime:
+        # 运行库也读不到的那一户单列为“暂时读不到”，停服后重算，不计入可确认的工作区。
+        assert "有 1 个工作区要停服后才能核实导回容量" in message
+        assert "有 1 个用户的数据暂时读不到，停服后会重新核算" in message
+    else:
+        assert "有 2 个工作区要停服后才能核实导回容量" in message
     assert ("storage_wal_incomplete" if incomplete_runtime else "storage_export_required") in message
     assert not ctx.events and before == rerun._tree(ctx.home)
 
