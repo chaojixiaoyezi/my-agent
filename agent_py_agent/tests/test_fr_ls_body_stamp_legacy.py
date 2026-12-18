@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
 import sqlite3
 import subprocess
 import time
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -21,6 +24,9 @@ from agent_py_agent.agent.local_storage.short_body_ticket import (
     CLOSED_KEY,
     EXPORT_KEY,
     SHORT_BODY_CURSOR,
+)
+from agent_py_agent.tests.test_fr_compat_1117 import (
+    old_source as old_source,  # shared Git-verified 1117 fixture
 )
 
 # Golden values from the frozen releases' own _local_schema_fingerprint(True), not the new reader.
@@ -284,3 +290,139 @@ def test_writer_hint_alone_does_not_classify_unknown_catalog_stamp(tmp_path):
         row = c.execute("SELECT * FROM records").fetchone()
         with pytest.raises(body_chunks.BodyReadError, match="LS_BODY_SCHEMA_UNSUPPORTED"):
             body_chunks.read_stored_body(c, row)
+
+
+@pytest.fixture(scope="module", params=OWNERS)
+def native_1117(request, tmp_path_factory):
+    # Normal Linux/CI installs need neither this historical interpreter nor an external release export.
+    configured = os.getenv("MY_AGENT_B2_LEGACY_EXPORT")
+    if not configured or not Path(configured).is_dir():
+        pytest.skip("requires MY_AGENT_B2_LEGACY_EXPORT pointing to the exact 1117 source")
+    custom = os.getenv("MY_AGENT_B2_LEGACY_PYTHON")
+    binary = Path(custom) if custom else Path.home() / (".local/share/uv/python/"
+        "cpython-3.14.3+freethreaded-macos-aarch64-none/bin/python3.14t")
+    if not binary.is_file():
+        pytest.skip("requires native 3.14.3t/SQLite 3.50.4 (set MY_AGENT_B2_LEGACY_PYTHON)")
+    source = request.getfixturevalue("old_source")  # validates all tracked package bytes, not just schema.py
+    owner = request.param
+    sandbox = tmp_path_factory.mktemp("native1117").resolve()
+    scratch = sandbox / "system"
+    scratch.mkdir(mode=0o700)
+    env = dict(PATH=os.defpath, HOME=str(scratch), TMPDIR=str(scratch), PYTHONPATH=str(source))
+    facts = {}
+    for mode in ("fresh", "existing-empty"):
+        base = sandbox / mode
+        result = subprocess.run(
+            [str(binary), "-B", "-X", "gil=0", str(Path(__file__).parent / "fixtures/ls_1117_native_writer.py"),
+             str(source), str(base), owner, mode], cwd=scratch, env={**env, "MY_AGENT_HOME": str(base)},
+            capture_output=True, text=True, timeout=120, check=True)
+        facts[mode] = base, json.loads(result.stdout)
+        assert facts[mode][1]["stamp"] == CASES["1117"]
+    return owner, facts
+
+
+def _native_copy(case, mode, tmp_path):
+    owner, seeds = case
+    seed, facts = seeds[mode]
+    base = tmp_path.resolve() / "copy"
+    shutil.copytree(seed, base)
+    root = base / "owners" / owner
+    db = root / "workspace/runtime/workspaces/fixture/local_store/local.db"
+    return base, root, db, facts
+
+
+_NATIVE_TEXTS = ("cedar needle one", "cedar needle two 中文", "cedar needle three")
+
+
+def _native_rows(conn, facts):
+    return [conn.execute("SELECT * FROM records WHERE id=?", (rid,)).fetchone() for rid in facts["records"]]
+
+
+def test_native_1117_cold_export_and_shadow_from_old_fts(tmp_path, native_1117):
+    _, _, db, facts = _native_copy(native_1117, "existing-empty", tmp_path)
+    with _readonly(db) as conn:
+        rows = _native_rows(conn, facts)
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+        assert conn.execute("SELECT value FROM metadata WHERE key=?", (KEY,)).fetchone()[0] == CASES["1117"]
+        for row, text in zip(rows, _NATIVE_TEXTS, strict=True):
+            assert export._export_source(conn, row) == text.encode()
+            assert export._export_source(conn, row, size_only=True) == len(text.encode())
+        with pytest.raises(ValueError, match="LOCAL_STORE_EXPORT_DATABASE"):
+            export.workspace_value(db, conn)  # a valid cold source still is not an enrolled workspace
+    # Force the read that matters in this independent copy; the original writer created all three leaves.
+    (db.parent / rows[0]["content_path"]).unlink()
+    phases = []
+    result = shadow.shadow_rebuild_local_store(db, phase_hook=phases.append)
+    assert result["status"] == "switched" and phases.count("after_vacuum_into") == 1, result
+    for path, vacuum in ((db, 2), (Path(result["backup_path"]), 0)):
+        with _readonly(path) as conn:
+            assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == vacuum
+            assert conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+            assert conn.execute("SELECT value FROM metadata WHERE key=?", (KEY,)).fetchone()[0] == CASES["1117"]
+            expected = dict(zip(facts["records"], _NATIVE_TEXTS, strict=True))
+            assert dict(conn.execute("SELECT id,content FROM records_fts WHERE records_fts MATCH 'cedar'")) == expected
+            assert [export._export_source(conn, row) for row in _native_rows(conn, facts)] == [
+                t.encode() for t in _NATIVE_TEXTS]
+
+
+def test_native_1117_unknown_source_is_refused_and_not_recopied(tmp_path, native_1117, monkeypatch):
+    _, _, db, facts = _native_copy(native_1117, "existing-empty", tmp_path)
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE metadata SET value=? WHERE key=?", ("8" * 64, KEY))
+        # Size-scaled fixture only. Disk space, WAL state, generation, catalog and hash checks stay real.
+        conn.execute("CREATE TABLE discarded_native_fixture(x BLOB)")
+        conn.execute("INSERT INTO discarded_native_fixture VALUES(zeroblob(131072))")
+        conn.execute("DROP TABLE discarded_native_fixture")
+    with _readonly(db) as conn:
+        row = _native_rows(conn, facts)[0]
+        with pytest.raises(body_chunks.BodyReadError, match="LS_BODY_SCHEMA_UNSUPPORTED"):
+            export._export_source(conn, row)
+    (db.parent / row["content_path"]).unlink()
+    phases = []
+    original = shadow.shadow_rebuild_local_store
+    monkeypatch.setattr(shadow, "shadow_rebuild_local_store",
+                        lambda *a, **kw: original(*a, phase_hook=phases.append, **kw))
+    monkeypatch.setattr(shadow, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    reused = []
+    for _ in range(4):
+        time.sleep(max(0, shadow._load_automatic_state(db)["next_attempt_at"] - time.time()) + 0.002)
+        result = shadow.automatic_shadow_rebuild_step(
+            db, min_free_page_ratio=0.1, deadline=time.monotonic() + 60, is_idle=lambda: True,
+            shadow_owner_quiet_seconds=0, shadow_backoff_initial_seconds=0.01, shadow_backoff_max_seconds=0.01)
+        assert result["reason"] == "LS_BODY_SCHEMA_UNSUPPORTED" and not result["performed"], result
+        reused.append(bool(result.get("body_block_reused")))
+    assert phases.count("after_vacuum_into") == 1 and reused == [False, True, True, True]
+
+
+def test_native_1117_default_database_opens_without_a_retirement_grant(tmp_path, native_1117):
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.local_storage import LocalStore
+    from agent_py_agent.agent.runtime_db.offline_generation_adoption import (
+        adopt_offline_runtime_db_generations,
+    )
+    from agent_py_agent.agent.user_space.local_store_short_body import retire_owner_short_bodies
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        owner_identity_from_owner_id,
+        resolve_owner_home,
+    )
+
+    base, root, db, facts = _native_copy(native_1117, "fresh", tmp_path)
+    owner = native_1117[0]
+    # A fresh 1117 store is already incremental; do not report that as a completed shadow rebuild.
+    assert shadow.shadow_rebuild_local_store(db)["status"] == "already_incremental"
+    change = adopt_offline_runtime_db_generations(base)
+    assert change["state"] == "completed" and change["activation"]["state"] == "not_required", change
+    assert any(row.get("owner") == owner for row in change["owners"])
+    store = LocalStore(db)
+    home = resolve_owner_home(base, owner_identity_from_owner_id(owner))
+    chat = ConversationStore(db.parent.parent / "conversations", compact_root=home.compact_dir)
+    assert [(row.message_id, row.content) for row in chat.messages.recent(facts["thread"], limit=8)] == list(
+        zip(facts["messages"], _NATIVE_TEXTS, strict=True))
+    assert [store.get_record(rid).content for rid in facts["records"]] == list(_NATIVE_TEXTS)
+    assert {row.id for row in store.search("cedar", limit=8)} == set(facts["records"])
+    # The public component must retain files even after seven days without installation/generation authority.
+    now = datetime.fromtimestamp(time.time() + 8 * 86400, timezone.utc)
+    assert retire_owner_short_bodies(root, store, now=now) == {"state": "dormant", "reason": "LOCAL_STORE_NOT_ACTIVATED"}
+    with _readonly(db) as conn:
+        assert [(db.parent / row["content_path"]).read_bytes() for row in _native_rows(conn, facts)] == [
+            t.encode() for t in _NATIVE_TEXTS]
