@@ -67,6 +67,8 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "read_packed_turn_file": ("turn_file_pack", "read_packed_turn_file"),
     "read_packed_turn_files": ("turn_file_pack", "read_packed_turn_files"),
     "turn_file_mtime_ns": ("turn_file_pack", "turn_file_mtime_ns"),
+    "pack_wake_ledgers_slice": ("wake_ledger_pack", "pack_wake_ledgers_slice"),
+    "read_packed_wake_record": ("wake_ledger_pack", "read_packed_wake_record"),
     "OwnerMaintenanceResult": ("owner_maintenance", "OwnerMaintenanceResult"),
     "owner_maintenance_due": ("owner_maintenance", "owner_maintenance_due"),
     "run_owner_retention_if_due": ("owner_maintenance", "run_owner_retention_if_due"),

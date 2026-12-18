@@ -377,6 +377,11 @@ def test_old_stock_lap_is_bounded_and_idle_ticks_cost_under_a_millisecond(tmp_pa
 
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_packed_records_retire_with_their_segment_after_fourteen_days(tmp_path, monkeypatch, channel):
+    from agent_py_agent.agent.conversation.store_ledger_retention import HANDLED_WAKE_RETENTION_DAYS
+    from agent_py_agent.agent.user_space import wake_ledger_pack as pack
+
+    # 打包件的段留存与原件的 14 天规则同值。
+    assert pack._WAKE_LEDGER_RETENTION_SECONDS == HANDLED_WAKE_RETENTION_DAYS * 86400
     env = _home(tmp_path, channel)
     sched = _Sched(env, monkeypatch)
     _activate(env)

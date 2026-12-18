@@ -2510,7 +2510,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     def advance_wake_ledger_pack(state):
         if not state_locked:
             return
-        from .wake_ledger_pack import pack_wake_ledgers_slice
+        from . import pack_wake_ledgers_slice
 
         prior = previous.get('storage_maintenance', {}).get('wake_ledger_pack', {})
         report = pack_wake_ledgers_slice(home, prior, now=float(now))

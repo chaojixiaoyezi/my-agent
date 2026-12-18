@@ -535,7 +535,7 @@ def _read_ledger_record(path: Path) -> dict[str, Any] | None:
     record = _read_record(path)
     if record is not None:
         return record
-    from ..user_space.wake_ledger_pack import read_packed_wake_record
+    from ..user_space import read_packed_wake_record
 
     try:
         data = read_packed_wake_record(path)

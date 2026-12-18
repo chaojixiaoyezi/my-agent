@@ -49,6 +49,9 @@ _WAKE_LEDGER_PAGE_MS = 40
 _WAKE_LEDGER_RETRY_SECONDS = 300
 # 单份账原件的读取上限（字节）；更大的留在原处。
 _WAKE_LEDGER_RECORD_MAX_BYTES = 1 << 20
+# 与原件的 14 天规则同值（conversation.store_ledger_retention.HANDLED_WAKE_RETENTION_DAYS），测试核对两者相等。
+# 打包件的段留存（秒）：段内最新一条打包满这么久，整段退役。
+_WAKE_LEDGER_RETENTION_SECONDS = 14 * 86400
 
 _SEGMENT_ROOT = "archive"
 _QUEUE = ("conversations", "wake_queue")
@@ -59,12 +62,6 @@ _HAS = "SELECT 1 FROM segment_lookup WHERE scope=? AND kind=? AND id=? AND revis
 _EXPIRED = ("SELECT segment FROM segment_catalog WHERE scope=? AND stream=? AND state IN ('open','closed','retiring')"
             " AND retire_after IS NOT NULL AND max_time IS NOT NULL AND MAX(retire_after, max_time + ?) <= ?"
             " ORDER BY segment LIMIT 1")
-
-
-def _retention_seconds():
-    from ..conversation.store_ledger_retention import HANDLED_WAKE_RETENTION_DAYS
-
-    return HANDLED_WAKE_RETENTION_DAYS * 86400
 
 
 def _locate(path):
@@ -399,7 +396,7 @@ def _write_page(root, page, *, retire_expired):
             # 不写 FileRows 标记：回退不导回本流，export-back 不因它拒绝。
             db.commit()
             store = SegmentStore(root / _SEGMENT_ROOT, db, scope=owner.key, stream=WAKE_LEDGER_STREAM,
-                                 retention_seconds=_retention_seconds())
+                                 retention_seconds=_WAKE_LEDGER_RETENTION_SECONDS)
             os.close(open_directory_beneath(root, (_SEGMENT_ROOT,), create=True, require_dir_fd=True))
             storage = ConversationStorage(root / "conversations", initialize=False)
             for pair in page.items:
@@ -417,7 +414,7 @@ def _write_page(root, page, *, retire_expired):
                     continue
             if retire_expired:
                 # 本流的段留存：段内最新一条打包满 14 天后整段退役；保全期间一段也不退。一页最多退一段。
-                row = db.execute(_EXPIRED, (owner.key, WAKE_LEDGER_STREAM, _retention_seconds(), page.now)).fetchone()
+                row = db.execute(_EXPIRED, (owner.key, WAKE_LEDGER_STREAM, _WAKE_LEDGER_RETENTION_SECONDS, page.now)).fetchone()
                 if row is not None and store.retire(row[0], now=page.now, pinned=lambda _segment: bool(page.held)):
                     counts["retired_segments"] += 1
     return counts
@@ -432,7 +429,7 @@ def _expired_segment(root, now):
             ticket = k0._confirmed_file_row_ticket(owner)
             with k0._file_row_snapshot(owner, ticket, blocking=False) as db:
                 return bool(k0._segment_schema_current(db) and db.execute(
-                    _EXPIRED, (owner.key, WAKE_LEDGER_STREAM, _retention_seconds(), now)).fetchone())
+                    _EXPIRED, (owner.key, WAKE_LEDGER_STREAM, _WAKE_LEDGER_RETENTION_SECONDS, now)).fetchone())
     except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError):
         return False
 

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2150,
+  "count": 2151,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15866,6 +15866,14 @@
       "unit": "",
       "category": "其它",
       "description": "单页最多打包的轮次数（每轮一对，每对两次追加与两次删除，各自落盘）；一次维护一户只走一页，页小以压住单拍耗时。"
+    },
+    {
+      "name": "_WAKE_LEDGER_RETENTION_SECONDS",
+      "file": "agent_py_agent/agent/user_space/wake_ledger_pack.py",
+      "value": 1209600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "打包件的段留存（秒）：段内最新一条打包满这么久，整段退役。"
     },
     {
       "name": "_WAKE_LEDGER_RETRY_SECONDS",
