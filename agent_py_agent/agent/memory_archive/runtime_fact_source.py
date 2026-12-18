@@ -368,14 +368,33 @@ def _value_strings(value: Any) -> list[str]:
 
 
 def _read_json_dict(path: Path) -> dict[str, Any]:
-    from ..user_space import TurnFileSource
-
     try:
+        data = path.read_bytes()
+    except FileNotFoundError:
         # 已结算打包的事实再续写时，以打包件原字节为上一版，回写仍落回原路径。
-        payload = json.loads(TurnFileSource(path).read_bytes().decode("utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
+        data = _packed_prior(path)
+        if data is None:
+            return {}
+    except OSError:
+        return {}
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError):
         return {}
     return payload if isinstance(payload, dict) else {}
+
+
+# LLM: 原件缺失时只有“确实没有打包件”才算空前像；打包件忙或读不了在同一次写里只重试一次，仍读不清就
+#   抛出，本次不写原件、不发布猜测的空前像，打包头保持不变（调用方按既有错误处理）。
+# 函数用途: 读原件缺失时的打包前像；没有返回 None，仍不明则抛 OSError。
+def _packed_prior(path: Path) -> bytes | None:
+    from ..user_space import read_packed_turn_file
+
+    try:
+        found = read_packed_turn_file(path)
+    except OSError:
+        found = read_packed_turn_file(path)
+    return None if found is None else found.data
 
 
 def _tool_test_items(tool_calls: list[Any]) -> list[str]:
