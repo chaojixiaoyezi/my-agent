@@ -3998,9 +3998,11 @@ def _task_run_link_snapshot(stores, task_id: str):
                 return None
             statuses.add(str(link.status))
         else:
-            # 已结算并打包进本户月段的记录：原件缺失时 load 读打包件（读不了抛错，本次放弃）；代次仍按原件缺失比较，
-            # 迟到写放回散件会改变代次，提交门随即拒绝。
-            link = store.tasks.load(task_id)
+            # 已结算并打包进本户月段的记录：原件缺失且确有打包件时才经 load 读出（读不了抛错，本次放弃）；没有打包件
+            # 不多读原件。代次仍按原件缺失比较，迟到写放回散件会改变代次，提交门随即拒绝。
+            from .user_space import read_packed_task_files
+
+            link = store.tasks.load(task_id) if read_packed_task_files((path,)) else None
             if link is not None:
                 statuses.add(str(link.status))
         generations.append((path, generation))
