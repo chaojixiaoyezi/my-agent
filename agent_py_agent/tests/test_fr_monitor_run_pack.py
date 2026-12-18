@@ -386,16 +386,17 @@ def test_a_crash_while_putting_a_run_back_leaves_nothing_in_place(env, monkeypat
     monkeypatch.undo()
     trash = env.root / "trash" / "run_pack"
     assert not root.exists() and _files(trash)
+    # 运行回到原处之前，放回用的暂存可能还在搭：再晚的页也不碰（不按时间猜）。
+    _page(env, now=datetime.now(UTC) + timedelta(hours=2))
+    assert _files(trash) and not root.exists()
     assert ensure_run_workspace(request).root == root
     after = _bodies(root)
     assert set(after) == set(before)
     for rel in ("work/timeline.jsonl", "work/collab/messages.jsonl", "work/collab/findings.jsonl",
                 "work/collab/blackboard.md", "work/refs/artifacts/manifest.json"):
         assert after[rel][0].startswith(before[rel][0]), rel
-    # 放回用的暂存一小时内不当残件（可能还在搭）；过后运行页清掉。
+    # 回到原处以后，剩下的暂存只能是死掉那次放回的残件：下一页就清掉。
     _page(env, now=datetime.now(UTC))
-    assert _files(trash)
-    _page(env, now=datetime.now(UTC) + timedelta(hours=2))
     assert _files(trash) == []
 
 

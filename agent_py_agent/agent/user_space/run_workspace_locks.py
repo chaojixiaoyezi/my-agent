@@ -43,6 +43,7 @@ _PAGE_RUNS, _PAGE_SECONDS, _FINISH_RESERVE = 16, .025, .005
 # A page that packs run directories may run longer, but packs at most this many runs within this budget.
 # 打包运行目录的页可以更长，但每页最多打包这么多个运行、在这个预算内（秒）。
 _PACK_RUNS, _PACK_SECONDS = 8, .2
+# measured: 12-18 07:2x, 84 synthetic real-path monitor runs: state.json max 489 B, run_workspace.json max 1731 B
 _STATE_MAX_BYTES = 1 << 20
 
 
@@ -73,7 +74,7 @@ class _Yield(Exception):
 def _info(fd, name):
     try:
         return os.stat(name, dir_fd=fd, follow_symlinks=False)
-    except FileNotFoundError:
+    except FileNotFoundError:  # absent: a file that is not there is reported as None
         return None
 
 
@@ -136,7 +137,7 @@ class _Run:
             if parent is not None:
                 try:
                     fd = os.open(sub[-1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
-                except FileNotFoundError:
+                except FileNotFoundError:  # absent: a run without this subfolder has nothing to retire there
                     fd = None
                 else:
                     self.stack.callback(os.close, fd)
@@ -221,7 +222,7 @@ class _Run:
 
     def release(self):
         # Once every borrow and re-check held, finish this run: a yield here would only redo the proof.
-        count, touched = 0, {}
+        count, touched, reason = 0, {}, ""
         for fd, leaf, expected in self.locks:
             # Same check as cold_segment_engine.unlink_verified_leaf; one directory fsync per folder below.
             current = _info(fd, leaf)
@@ -229,16 +230,17 @@ class _Run:
                 break
             try:
                 os.unlink(leaf, dir_fd=fd)
-            except OSError:
+            except OSError:  # keep: lock_unlink_failed, counted; this run's other locks stay for the next pass
+                reason = "lock_unlink_failed"
                 break
             touched[fd] = True
             count += 1
         for fd in touched:
             try:
                 os.fsync(fd)
-            except OSError:
-                pass  # A lost unlink only brings back an empty sidecar; the next pass retires it again.
-        return count
+            except OSError:  # keep: lock_fsync_unverified, counted; a lost unlink only brings back an empty lock
+                reason = reason or "lock_fsync_unverified"
+        return count, reason
 
 
 def _settle(root, parts, cutoff, deadline, ports, busy, packer=None):
@@ -254,7 +256,8 @@ def _settle(root, parts, cutoff, deadline, ports, busy, packer=None):
                 if packed is not None:
                     return 0, "", packed
             run.prepare()
-            return run.release(), "", None
+            retired, reason = run.release()
+            return retired, reason, None
     except (_Keep, RunPackKeep) as exc:
         return 0, str(exc) or "recent_or_changed", None
     except PackBudgetSpent:
@@ -270,16 +273,14 @@ def _day_folder_present(path):
     """A missing day folder is skipped without a page; anything else unclear is left to the pager to report."""
     try:
         return stat.S_ISDIR(os.lstat(path).st_mode)
-    except (FileNotFoundError, NotADirectoryError):
+    except (FileNotFoundError, NotADirectoryError):  # absent: no folder for this day means no runs to visit
         return False
-    except OSError:
-        return True
 
 
 def _valid_since(value):
     try:
         parsed = date.fromisoformat(value) if isinstance(value, str) else None
-    except ValueError:
+    except ValueError:  # absent: a since that is not an ISO date is no since; the pass starts the day before today
         return None
     return parsed if parsed is not None and parsed.isoformat() == value else None
 
@@ -292,10 +293,7 @@ def settle_run_workspace_locks(home, cursor, *, now, since, ports):
     first = _valid_since(since) or today - timedelta(days=1)
     result = {"partial": False, "cursor": {}, "retired": 0, "scanned": 0, "kept": {}, "since": first.isoformat(),
               "packed_runs": 0, "packed_files": 0}
-    try:
-        parts = owner.relative_to(root).parts
-    except ValueError:
-        parts = ()
+    parts = owner.relative_to(root).parts if owner.is_relative_to(root) else ()
     canonical = ((len(parts) == 3 and parts[:2] == ("owners", "local")) or
                  (len(parts) == 5 and parts[:2] == ("owners", "providers") and parts[3] in ("users", "groups")))
     if not canonical or ".." in parts or "/".join(parts[1:]) != home.owner_id or os.name != "posix":
@@ -318,6 +316,9 @@ def settle_run_workspace_locks(home, cursor, *, now, since, ports):
     with ExitStack() as pages:
         packer = _packer(root.joinpath(*parts), now, ports, pages, result, start) if ports.pack else None
         done = _page(root, parts, ports, cutoff, until, days, current_day, position, result, kept, busy, packer)
+        if packer is not None and packer.session.reason:
+            # 打包门没开或会话起不来：这一页的运行都整目录留着（只退锁），原因记在结果里。
+            result["pack_fence"] = packer.session.reason
         if packer is not None and not result["partial"]:
             # The last page of a pass clears what an interrupted retirement left in the trash; a page that dies
             # on the way sweeps nothing.
@@ -348,11 +349,14 @@ def _packer(owner, now, ports, pages, result, start):
     def sweep():
         # Leftovers of an interrupted retirement (their unit is already published), at most _STAGING_SWEEP_MAX_DIRS.
         try:
-            result["packed_files"] += sweep_run_pack_staging(owner, session)
-        except OSError:
-            pass
+            removed, unremovable = sweep_run_pack_staging(owner, session)
+        except OSError:  # keep: staging_unverified, counted below; the leftovers stay for the next pass
+            removed, unremovable = 0, 1
+        result["packed_files"] += removed
+        if unremovable:
+            result["kept"]["staging_unverified"] = result["kept"].get("staging_unverified", 0) + unremovable
 
-    pack.sweep = sweep
+    pack.sweep, pack.session = sweep, session
     return pack
 
 
@@ -388,7 +392,7 @@ def _page(root, parts, ports, cutoff, until, days, current_day, position, result
             index = days.index(current_day) + 1
             current_day = days[index] if index < len(days) else None
             position = {}
-    except _Yield:
+    except _Yield:  # keep: partial, the page budget is spent and the cursor resumes at this run next tick
         pass
     except (OSError, NoFollowPathError, ValueError):
         # An unknown source never relaxes a check; start from the first day on the next due pass.

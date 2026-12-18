@@ -50,10 +50,11 @@ _DIRS = frozenset(("output", "work", "work/runtime", "work/agents", "work/logs",
                    "work/blobs", "work/blobs/tool_outputs"))
 # 一个运行目录最多检查的目录项；骨架只有 30 项左右，超过即不是纯骨架。
 _UNIT_MAX_ENTRIES = 64
-# 一页最多清理的回收站暂存目录数。
+# 一页最多清理的回收站暂存目录数（页预算，待并入共享的维护页预算）。
+# measured: 12-18 07:2x, sweeping 8 skeleton leftovers took 61-206 ms (median 116) at load 50 on 18 cores
 _STAGING_SWEEP_MAX_DIRS = 8
-# 放回时先在回收站里搭整棵树（名字带这个前缀），再一次 rename 回原处；死在半路的暂存过这么久（秒）才清。
-_RESTORE_PREFIX, _RESTORE_SWEEP_AFTER_SECONDS = "restore.", 3600
+# 放回时先在回收站里搭整棵树（名字带这个前缀），再一次 rename 回原处。
+_RESTORE_PREFIX = "restore."
 _LATEST = ("SELECT revision FROM segment_lookup WHERE scope=? AND kind=? AND id=? "
            "ORDER BY packed_at DESC, revision DESC LIMIT 1")
 _HAS = "SELECT 1 FROM segment_lookup WHERE scope=? AND kind=? AND id=? AND revision=?"
@@ -85,7 +86,7 @@ class RunPackKeep(Exception):
 def _day(name):
     try:
         return date.fromisoformat(name).isoformat() == name
-    except ValueError:
+    except ValueError:  # absent: a name that is not an ISO date is not a run day folder
         return False
 
 
@@ -125,15 +126,15 @@ def _parse_revision(revision):
     mtime, _, mode = rest.rpartition("-")
     try:
         return int(mtime), int(mode, 8), digest
-    except ValueError:
-        return None
+    except ValueError as exc:
+        raise ValueError("segment_payload_mismatch: revision") from exc
 
 
 def _manifest(payload, relative):
     try:
         unit = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        unit = None
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError("run_unit_manifest_invalid") from exc
     if (not isinstance(unit, dict) or unit.get("schema") != _UNIT_SCHEMA or unit.get("root") != relative
             or not isinstance(unit.get("files"), dict) or not isinstance(unit.get("dirs"), dict)):
         raise ValueError("run_unit_manifest_invalid")
@@ -172,7 +173,7 @@ class _Snapshot:
             return None
         meta = _parse_revision(revision)
         payload = self.store.read(f"{relative}/{member}", revision).payload
-        if meta is None or hashlib.sha256(payload).hexdigest() != meta[2]:
+        if hashlib.sha256(payload).hexdigest() != meta[2]:
             raise ValueError("segment_payload_mismatch: digest")
         return payload, meta[0], meta[1]
 
@@ -233,8 +234,8 @@ class RunFileSource:
             return self.path in self._packed
         try:
             return read_packed_run_file(self.path) is not None
-        except OSError:
-            return True  # 打包件在但读不了：交给读取方报告结构化错误，不当成缺失。
+        except OSError:  # keep: not treated as missing; the reader reads it next and reports the counted error
+            return True
 
     def __str__(self) -> str:
         return str(self.path)
@@ -303,8 +304,9 @@ class RunPackSession:
                     self._gate = bool(ticket and ticket.published)
                 else:
                     self._gate = False
-            except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError):
-                self._gate = False
+            # keep: pack_fence is reported in the page result; every run of the page stays whole
+            except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError) as exc:
+                self._gate, self.reason = False, f"storage_fence:{type(exc).__name__}"
             if not self._gate:
                 self.reason = self.reason or "storage_fence"
         return self._gate and not self.reason
@@ -340,7 +342,7 @@ class RunPackSession:
             self.store = SegmentStore(self.root / _SEGMENT_ROOT, db, scope=owner.key, stream=RUN_DIR_STREAM)
             self.db, self.scope = db, owner.key
         except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError, SegmentError) as exc:
-            self.reason = getattr(exc, "code", None) or type(exc).__name__
+            self.reason = exc.code if isinstance(exc, k0.OwnerStateError) else type(exc).__name__
             return False
         return True
 
@@ -394,7 +396,7 @@ def _split(rel):
 
 def _read_member(fd, name, info):
     limit = _k0()._OWNER_STATE_MAX_BYTES
-    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), dir_fd=fd)
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
     with os.fdopen(descriptor, "rb") as handle:
         before = os.fstat(handle.fileno())
         data = handle.read(limit + 1)
@@ -404,18 +406,20 @@ def _read_member(fd, name, info):
     return data
 
 
-def _json_object(data):
+def _json_object(data, unreadable):
     try:
         value = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return None
-    return value if isinstance(value, dict) else None
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise RunPackKeep(unreadable) from exc
+    if not isinstance(value, dict):
+        raise RunPackKeep(unreadable)
+    return value
 
 
 def _peek(fd, name, limit):
     """预筛用的小读（标记、状态）：单链接普通文件且不超过上限才读，否则 (None, b"")。不核修订：打包时整份重读并核身份。"""
     try:
-        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                              dir_fd=fd)
     except OSError as exc:
         if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
@@ -448,21 +452,19 @@ def pack_run_directory(root: Path, parts: tuple[str, ...], base: int, chain: lis
         return None
     with ExitStack() as stack:
         # 先看归属标记：旧版建的运行只花一次小读（没有标记键就不解析），交回锁退役。
-        _, raw = _peek(work, "run_workspace.json", 1 << 20)
+        _, raw = _peek(work, "run_workspace.json", limit)
         if _MARK_TOKEN not in raw:
             return None
-        identity = _json_object(raw)
-        if identity is None or identity.get(RUN_PACK_ORIGIN_KEY) != RUN_PACK_ORIGIN:
+        identity = _json_object(raw, "identity_unreadable")
+        if identity.get(RUN_PACK_ORIGIN_KEY) != RUN_PACK_ORIGIN:
             return None
         # 门没开（升代、K0 见证、导回）就同页每个运行只花上面一次小读，不读状态、不走目录、不查库。
         if not session.gate():
             return None
-        state_info, raw = _peek(work, "state.json", 1 << 20)
+        state_info, raw = _peek(work, "state.json", limit)
         if state_info is None or state_info.st_mtime_ns > cutoff:
             raise RunPackKeep("recent_or_changed")
-        state = _json_object(raw)
-        if state is None:
-            raise RunPackKeep("state_unreadable")
+        state = _json_object(raw, "state_unreadable")
         status = str(state.get("status") or "").strip().upper()
         if status not in finished:
             raise RunPackKeep("run_open")
@@ -525,51 +527,55 @@ def pack_run_directory(root: Path, parts: tuple[str, ...], base: int, chain: lis
         staged = f"{day}.{name}.{time.time_ns()}"
         os.rename(name, staged, src_dir_fd=day_fd, dst_dir_fd=staging)
         for fd in (day_fd, staging):
-            try:
-                os.fsync(fd)
-            except OSError:
-                pass  # 丢失的 rename 只会让完整原目录回到原处；包已发表，下一页再退役。
+            os.fsync(fd)
         return _remove_tree(staging, staged, dirs, {**files, **locks})
 
 
 def _remove_tree(staging, staged, dirs, leaves):
     """删除刚 rename 进回收站的这棵树；用原目录 FD，只删核过身份的叶子与空目录。中断留残件，下一页清。"""
     removed = 0
-    try:
-        for rel, info in leaves.items():
-            parent, leaf = _split(rel)
-            current = os.stat(leaf, dir_fd=dirs[parent][0], follow_symlinks=False)
-            if file_stamp(current) != file_stamp(info):
-                return removed
-            os.unlink(leaf, dir_fd=dirs[parent][0])
-            removed += 1
-        for rel in sorted((rel for rel in dirs if rel), key=lambda value: value.count("/"), reverse=True):
-            parent, leaf = _split(rel)
-            os.rmdir(leaf, dir_fd=dirs[parent][0])
-        os.rmdir(staged, dir_fd=staging)
-    except OSError:
-        pass
+    for rel, info in leaves.items():
+        parent, leaf = _split(rel)
+        current = os.stat(leaf, dir_fd=dirs[parent][0], follow_symlinks=False)
+        if file_stamp(current) != file_stamp(info):
+            return removed
+        os.unlink(leaf, dir_fd=dirs[parent][0])
+        removed += 1
+    for rel in sorted((rel for rel in dirs if rel), key=lambda value: value.count("/"), reverse=True):
+        parent, leaf = _split(rel)
+        os.rmdir(leaf, dir_fd=dirs[parent][0])
+    os.rmdir(staged, dir_fd=staging)
     return removed
 
 
-def sweep_run_pack_staging(owner_root: Path, session: RunPackSession) -> int:
-    """清掉回收站里上次中断留下的暂存树（其整目录清单已发表）；返回删掉的文件数。门没开就不动。"""
+def _run_in_place(owner_root, day, key):
+    try:
+        return stat.S_ISDIR(os.lstat(Path(owner_root, "runs", day, key)).st_mode)
+    except FileNotFoundError:  # absent: the run is not back in place, so its restore may still be building
+        return False
+
+
+def sweep_run_pack_staging(owner_root: Path, session: RunPackSession) -> tuple[int, int]:
+    """清掉回收站里上次中断留下的暂存树（其整目录清单已发表）；返回 (删掉的文件数, 删不了而留着的暂存树数)。门没开就不动。"""
     base = Path(owner_root).joinpath(*_STAGING)
     try:
         names = sorted(os.listdir(base))[:_STAGING_SWEEP_MAX_DIRS]
-    except (FileNotFoundError, NotADirectoryError):
-        return 0
+    except (FileNotFoundError, NotADirectoryError):  # absent: no trash/run_pack folder, so nothing was left over
+        return 0, 0
     if not names or not session.ready():
-        return 0
-    removed = 0
+        return 0, 0
+    removed = unremovable = 0
     for name in names:
         restoring = name.startswith(_RESTORE_PREFIX)
         day, _, rest = name.removeprefix(_RESTORE_PREFIX).partition(".")
         key, _, stamp = rest.rpartition(".")
-        if restoring and (not stamp.isdigit() or int(stamp) > (session.now - _RESTORE_SWEEP_AFTER_SECONDS) * 1e9):
-            continue  # 放回用的暂存可能还在搭：过一小时才当残件
+        if not (_day(day) and _key(key) and stamp.isdigit()):
+            continue
+        # 放回用的暂存在它的运行回到原处之前可能还在搭，不碰；回到原处以后剩下的只能是死掉的那次放回。
+        if restoring and not _run_in_place(owner_root, day, key):
+            continue
         try:
-            published = _day(day) and _key(key) and stamp.isdigit() and session.published(f"runs/{day}/{key}")
+            published = session.published(f"runs/{day}/{key}")
         except _read_errors() as exc:
             raise OSError(errno.EIO, f"RUN_DIR_PACK_UNVERIFIED: {type(exc).__name__}", name) from exc
         if not published:
@@ -579,21 +585,22 @@ def sweep_run_pack_staging(owner_root: Path, session: RunPackSession) -> int:
                 staging = open_directory_beneath(Path(owner_root), _STAGING, require_dir_fd=True)
                 stack.callback(os.close, staging)
                 removed += _remove_leftover(staging, name, stack)
-        except OSError:
-            continue
-    return removed
+        except OSError:  # keep: staging_unverified, counted by the page; this leftover stays for the next pass
+            unremovable += 1
+    return removed, unremovable
 
 
-def _remove_leftover(parent, name, stack, depth=0):
-    """残件只含骨架里的目录、正文与锁：逐层 no-follow 删除；遇到别的东西就整棵留着。"""
+def _remove_leftover(parent, name, stack, rel=""):
+    """残件只含骨架里的目录、正文与锁（同 _walk 的清单）：逐层 no-follow 删除；遇到别的东西就抛出，整棵留着。"""
     fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
     stack.callback(os.close, fd)
     removed = 0
     for entry in sorted(os.listdir(fd)):
+        child = f"{rel}/{entry}" if rel else entry
         info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
-        if stat.S_ISDIR(info.st_mode) and depth < 4:
-            removed += _remove_leftover(fd, entry, stack, depth + 1)
-        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        if stat.S_ISDIR(info.st_mode) and child in _DIRS:
+            removed += _remove_leftover(fd, entry, stack, child)
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and (child in _FILES or child in _LOCKS):
             os.unlink(entry, dir_fd=fd)
             removed += 1
         else:
@@ -678,13 +685,10 @@ def restore_packed_run(root: str | Path) -> bool:
                 os.fsync(handle.fileno())
             os.utime(temporary, ns=(mtime_ns, mtime_ns), follow_symlinks=False)
             os.link(temporary, target)  # 不覆盖并发出现的同名文件
-        except FileExistsError:
+        except FileExistsError:  # keep: the file another activation wrote first stays; this packed copy is dropped
             pass
         finally:
-            try:
-                os.unlink(temporary)
-            except FileNotFoundError:
-                pass
+            os.unlink(temporary)
     return True
 
 

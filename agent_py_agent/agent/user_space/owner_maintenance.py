@@ -1042,12 +1042,12 @@ def _run_task_unsettled(store, task_id, cutoff):
 
         try:
             packed = read_packed_task_files((path,)).get(path)
-        except OSError:
+        except OSError:  # keep: task_unverified, counted by the page; the run stays loose for the next pass
             return "task_unverified"
         if packed is None:
             return "task_unverified"
         changed = packed.mtime_ns / 1_000_000_000
-    except OSError:
+    except OSError:  # keep: task_unverified, counted by the page; the run stays loose for the next pass
         return "task_unverified"
     if changed > cutoff:
         return "recent_or_changed"
