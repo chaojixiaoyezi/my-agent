@@ -15860,10 +15860,10 @@
       "description": "单页发现阶段的墙钟预算（毫秒）；用尽即不再取新文件。"
     },
     {
-      "name": "_WAKE_LEDGER_PAGE_PAIRS",
+      "name": "_WAKE_LEDGER_PAGE_PAIR_COUNT",
       "file": "agent_py_agent/agent/user_space/wake_ledger_pack.py",
       "value": 6,
-      "unit": "",
+      "unit": "个",
       "category": "其它",
       "description": "单页最多打包的轮次数（每轮一对，每对两次追加与两次删除，各自落盘）；一次维护一户只走一页，页小以压住单拍耗时。"
     },

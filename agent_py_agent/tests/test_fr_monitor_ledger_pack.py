@@ -414,11 +414,11 @@ def test_old_stock_lap_is_bounded_and_idle_ticks_cost_under_a_millisecond(tmp_pa
     prior, slices = lap({}, now)
     assert sum(n for _, n in slices) == 0 and max(cost for cost, _ in slices) < 0.5, slices
     assert _stat(sched.ledgers(old)) == old_before and not (env.root / "archive/segments/wake_ledger").exists()
-    # 新轮次：每页最多打包 _WAKE_LEDGER_PAGE_PAIRS 对，多拍走完。
+    # 新轮次：每页最多打包 _WAKE_LEDGER_PAGE_PAIR_COUNT 对，多拍走完。
     new = [sched.round() for _ in range(10)]
     now = sched.clock[0] + GRACE + 60
     prior, slices = lap({k: v for k, v in prior.items() if k == "activated_ns"}, now)
-    assert sum(n for _, n in slices) == 10 and max(n for _, n in slices) <= pack._WAKE_LEDGER_PAGE_PAIRS, slices
+    assert sum(n for _, n in slices) == 10 and max(n for _, n in slices) <= pack._WAKE_LEDGER_PAGE_PAIR_COUNT, slices
     assert [p for p in sched.ledgers(new) if p.exists()] == []
     assert _stat(sched.ledgers(old)) == old_before
     # 一轮走完后的空闲拍：100 拍中位数不到 1 毫秒。

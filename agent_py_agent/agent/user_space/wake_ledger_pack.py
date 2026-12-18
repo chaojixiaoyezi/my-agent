@@ -40,7 +40,7 @@ WAKE_LEDGER_STREAM = "wake_ledger"
 # 唤醒已处理后，再等多久才由 owner 维护打包进本户月段并删除两份账及其锁（秒）。
 WAKE_LEDGER_PACK_GRACE_SECONDS = 3600
 # 单页最多打包的轮次数（每轮一对，每对两次追加与两次删除，各自落盘）；一次维护一户只走一页，页小以压住单拍耗时。
-_WAKE_LEDGER_PAGE_PAIRS = 6
+_WAKE_LEDGER_PAGE_PAIR_COUNT = 6
 # 单页最多检查的目录项数（含锁、旧存量和跳过项），到数即带续点交还。
 _WAKE_LEDGER_PAGE_ENTRIES = 1024
 # 单页发现阶段的墙钟预算（毫秒）；用尽即不再取新文件。
@@ -216,7 +216,7 @@ class _Page:
         self._busy = None
 
     def full(self):
-        return (len(self.items) >= _WAKE_LEDGER_PAGE_PAIRS or self.entries >= _WAKE_LEDGER_PAGE_ENTRIES
+        return (len(self.items) >= _WAKE_LEDGER_PAGE_PAIR_COUNT or self.entries >= _WAKE_LEDGER_PAGE_ENTRIES
                 or self.bytes >= k0._OWNER_STATE_MAX_BYTES or time.monotonic() >= self.deadline)
 
     def busy(self):
