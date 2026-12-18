@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2128,
+  "count": 2129,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -5602,6 +5602,14 @@
       "unit": "秒",
       "category": "重试",
       "description": "事务退出后的资源忙检查间隔，等待仍可被原停止信号立即打断。"
+    },
+    {
+      "name": "THREAD_SETTLE_GRACE_SECONDS",
+      "file": "agent_py_agent/agent/conversation/ledger_gc.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "对话结束（claim 终态）且线程静止后再等这么久才退役活动件：盖过 bot 会话 30 分钟前台窗口与普通续聊间隔。"
     },
     {
       "name": "_WAKE_FACT_DEPTH_LIMIT",

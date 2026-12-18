@@ -855,7 +855,7 @@ def maintain_conversation_ledgers_lane(request: StorageLaneRequest) -> dict:
         for key in ('deleted_items', 'freed_bytes'):
             result[key] += report.get(key, 0)
         # 原GC报告的是实际unlink数；不能让owner回执把清掉的锁记成零。
-        result['deleted_items'] += report.get('cleaned_orphan_locks', 0)
+        result['deleted_items'] += report.get('cleaned_orphan_locks', 0) + report.get('settled_thread_files', 0)
         for key in ('protected', 'skipped'):
             result[key].update(report.get(key, {}))
         result['errors'].extend(report.get('errors', [])[:max(0, 16 - len(result['errors']))])

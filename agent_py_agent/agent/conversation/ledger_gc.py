@@ -1,35 +1,44 @@
 """沿原锁处理一片旧账；持久续点由owner维护lane保存，本模块不保存第二份状态。"""
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import stat
 import time
+from contextlib import ExitStack
 from copy import deepcopy
+from pathlib import Path
 
-from ..common.nofollow_fs import _supports_dir_fd
+from ..common.nofollow_fs import _supports_dir_fd, open_directory_beneath
 from ..gateway_parts.io import (
     _ORPHAN_LOCK_MIN_AGE_SECONDS,
     _cleanup_orphan_lock_at,
     _lock_data_exists_at,
     cleanup_orphan_lock_files,
     locked_file_transition,
+    try_existing_file_transition_at,
 )
+from ..local_storage.cold_segment_engine import file_stamp, unlink_verified_leaf
 from ..user_space.directory_paging import directory_page
 from . import task_history
 from .run_claim import detached_task_claim_scope_id
-from .store_claims import _read_claim_report, _stale_finished_claim
+from .store_claims import _FINISH_STATUSES, _read_claim_report, _stale_finished_claim, float_value
 from .store_io import safe_file_stem
 from .store_progress import _read_progress_policy_report
+from .store_threads import _binding_key
 from .store_wake_quarantine_archive import (
     WAKE_QUARANTINE_ARCHIVE_AFTER_SECONDS,
     _archive_loose,
     _archive_record,
 )
+from .transcript_position_index import quiesce_transcript_derived, transcript_derived_paths
 
 COUNTERS = ('archived_policies', 'archived_claims', 'archived_wake_quarantine',
-            'cleaned_orphan_locks', 'quarantined_task_links', 'pruned_task_ids')
+            'cleaned_orphan_locks', 'quarantined_task_links', 'pruned_task_ids', 'settled_thread_files')
 _PHASES = ('policies', 'claims', 'quarantine', 'unreadable', 'loose_ledger', 'locks', 'threads')
+# 对话结束（claim 终态）且线程静止后再等这么久才退役活动件：盖过 bot 会话 30 分钟前台窗口与普通续聊间隔。
+THREAD_SETTLE_GRACE_SECONDS = 3600
 
 
 class _LockWindow:
@@ -69,6 +78,165 @@ def _move_policy(store, path, current, retention, write):
             path.rename(target / path.name)
         return 1
     return write(apply)
+
+
+# 已结算对话的活动件退役：结束的 claim、只在写入时才用的锁和可重建的转录派生库；线程、消息、用量和
+# 人格快照正文原位保留。只借用现存的同名锁（从不为缺失的名字建锁），全部借到后才按持锁时的身份逐个
+# 核对脱链；claim 最后、在原 claim 锁内复核后删除，任一步忙或变化都保留 claim 供下一片重来。
+# 旧版本（1208）读到的缺失 claim、缺失锁与缺失派生库，正是它们自己归档/建锁/重建后的状态。
+class _Busy(Exception):
+    """有人持锁或文件在核对后变化；保留 claim，下一片重来。"""
+
+
+def _stamp_at(directory, name):
+    try:
+        return file_stamp(os.stat(name, dir_fd=directory, follow_symlinks=False))
+    except FileNotFoundError:
+        return None
+
+
+def _quiet(store, thread, current):
+    """线程自身、观察、引导和唤醒都没有待处理工作。读错一律当作未结算。"""
+    if (thread.updated_at > current - THREAD_SETTLE_GRACE_SECONDS or thread.active_task_ids
+            or thread.pending_host_notices):
+        return False
+    thread_id = thread.thread_id
+    if store.storage.observation_path(thread_id).exists():
+        events, errors = store.observations.unhandled_requiring_main_report(thread_id, limit=1)
+        if events or errors:
+            return False
+    if store.storage.guidance_path("thread", thread_id).exists():
+        pending, errors = store.guidance.pending_report("thread", thread_id, limit=1)
+        if pending or errors:
+            return False
+    wakes, errors = store.wakes.pending_report(limit=1, thread_id=thread_id)
+    return not wakes and not errors
+
+
+def settled_claim(store, path, current):
+    """返回可结算的 (claim, thread)；不是本线程主 claim、未终态、宽限内或仍有工作时返回 None。"""
+    claim, error = _read_claim_report(path)
+    thread_id = claim.get("thread_id") if error is None else None
+    if (not isinstance(thread_id, str) or not thread_id or claim.get("status") not in _FINISH_STATUSES
+            or claim.get("claim_scope_id", thread_id) != thread_id
+            or store.storage.background_claim_path(thread_id) != path
+            or not 0 < float_value(claim.get("finished_at")) <= current - THREAD_SETTLE_GRACE_SECONDS):
+        return None
+    try:
+        thread, error = store.threads.load_report(thread_id)
+    except (OSError, ValueError):
+        return None
+    if error is not None or thread is None or not _quiet(store, thread, current):
+        return None
+    return claim, thread
+
+
+class _Retire:
+    def __init__(self, owner_root):
+        self.owner = Path(owner_root)
+        self.stack = ExitStack()
+        self.removed = 0
+        self.held = {}
+        self.doomed = []
+
+    def directory(self, path):
+        fd = open_directory_beneath(self.owner, path.relative_to(self.owner).parts, require_dir_fd=True)
+        self.stack.callback(os.close, fd)
+        return fd
+
+    def hold(self, directory, data):
+        """借用 data 现存的锁并持有到本步结束，返回持有中的锁身份；锁不存在返回 None，忙抛 _Busy。"""
+        if data in self.held:
+            return self.held[data]
+        name = data.name + ".lock"
+        stamp = _stamp_at(directory, name)
+        if stamp is not None:
+            # 借用成功即证明该名字仍指向持有的 inode；身份在持锁后取，脱链时再核一次。
+            if not self.stack.enter_context(try_existing_file_transition_at(directory, data)):
+                raise _Busy(name)
+            stamp = _stamp_at(directory, name)
+            if stamp is None:
+                raise _Busy(name)
+        self.held[data] = stamp
+        return stamp
+
+    def lock(self, directory, data):
+        """登记一把持有中的现存锁待脱链；等在旧 inode 上的写者取锁后核对身份不符，按原协议重开新锁。"""
+        stamp = self.hold(directory, data)
+        if stamp is not None:
+            self.doomed.append((directory, data.name + ".lock", stamp))
+
+    def derived(self, directory, hot):
+        """转录派生去重库/位置索引可由规范转录重建；持消息锁并确认无托管连接后才登记脱链。"""
+        names = [member.name for member in transcript_derived_paths(hot)]
+        if all(_stamp_at(directory, name) is None for name in names):
+            return
+        if self.hold(directory, hot) is None:
+            raise _Busy(hot.name)
+        try:
+            self.stack.enter_context(quiesce_transcript_derived(hot))
+        except (BlockingIOError, ValueError) as exc:
+            raise _Busy(hot.name) from exc
+        members = [(name, _stamp_at(directory, name)) for name in names]
+        self.doomed.extend((directory, name, stamp) for name, stamp in members if stamp is not None)
+
+    def unlink_all(self):
+        # 全部借锁成功后才动第一件；每件按登记时的身份核对，变化即停在原处。
+        for directory, name, stamp in self.doomed:
+            unlink_verified_leaf(directory, name, stamp, changed=_Busy(name))
+            self.removed += 1
+
+
+def retire_settled_thread(store, path, found, *, current, owner_root):
+    """按 settled_claim 的结论退役一个已结束对话的活动件；返回脱链件数。"""
+    claim, thread = found
+    storage, thread_id = store.storage, thread.thread_id
+    work = _Retire(owner_root)
+    try:
+        with work.stack:
+            claims = work.directory(storage.background_claims_dir)
+            # claim 锁最先借、最后放：领取者在本步内等候，随后按原协议在新锁上重读到空位。
+            claim_lock = work.hold(claims, path)
+            again, error = _read_claim_report(path)
+            if claim_lock is None or error is not None or again != claim:
+                return 0
+            hot = storage.message_path(thread_id)
+            messages = work.directory(hot.parent)
+            work.derived(messages, hot)
+            usage = store.model_usage._path(thread_id)
+            usage_dir = work.directory(usage.parent)
+            threads = work.directory(storage.threads_dir)
+            plans = [(threads, storage.thread_path(thread_id)), (messages, hot), (usage_dir, usage),
+                     (messages, hot.with_name(f".{hot.name}.append-once")),
+                     (usage_dir, usage.with_name(f".{usage.name}.append-once"))]
+            for binding in thread.channel_bindings:
+                key = _binding_key(binding.channel, binding.channel_conversation_id, binding.channel_user_id)
+                plans.append((threads, storage.threads_dir / f".channel-{hashlib.sha256(key.encode()).hexdigest()}"))
+            persona = Path(owner_root) / "persona" / "thread_prefix" / f"{thread_id}.json"
+            if persona.parent.is_dir():
+                plans.append((work.directory(persona.parent), persona))
+            for directory, data in plans:
+                work.lock(directory, data)
+            stamp = _stamp_at(claims, path.name)
+            if stamp is None or store.claims._retained_for_cancellation(
+                    path, current=current, retention_seconds=THREAD_SETTLE_GRACE_SECONDS):
+                return 0
+            # claim 正文在其锁之前：中断只会留下无正文的 claim 锁，由原 L24 孤儿锁清扫收走。
+            work.doomed += [(claims, path.name, stamp), (claims, path.name + ".lock", claim_lock)]
+            work.unlink_all()
+    except (_Busy, BlockingIOError, FileNotFoundError):
+        pass
+    return work.removed
+
+
+def _settle_or_move_claim(store, path, current, retention, write, owner_root, result):
+    # 已结束且静止满宽限的本线程主claim连同该线程的活动锁/派生库一次退役；未退役任何一件时沿原七天归档。
+    found = settled_claim(store, path, current) if owner_root is not None else None
+    settled = 0 if found is None else int(write(lambda: retire_settled_thread(
+        store, path, found, current=current, owner_root=owner_root)) or 0)
+    result['settled_thread_files'] += settled
+    if not settled:
+        result['archived_claims'] += _move_claim(store, path, current, retention, write)
 
 
 def _move_claim(store, path, current, retention, write):
@@ -312,7 +480,7 @@ def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=
                     if phase == 'policies':
                         result['archived_policies'] += _move_policy(store, path, current, retention_seconds, write)
                     elif phase == 'claims':
-                        result['archived_claims'] += _move_claim(store, path, current, retention_seconds, write)
+                        _settle_or_move_claim(store, path, current, retention_seconds, write, owner_root, result)
                     elif phase == 'quarantine':
                         result['archived_wake_quarantine'] += write(lambda: _archive_record(storage, path, current,
                             WAKE_QUARANTINE_ARCHIVE_AFTER_SECONDS, blocking=False))
