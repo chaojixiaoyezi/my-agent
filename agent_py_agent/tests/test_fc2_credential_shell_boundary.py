@@ -1036,6 +1036,8 @@ def test_registered_scripts_action_run_with_credential_ref_and_artifact_gate(tmp
             "action": "save",
             "description": "测试描述",
             "script_id": "cred_reader",
+            # f6488849a 起保存脚本须声明副作用；按旧默认（未声明即按 external 对待）补齐。
+            "effects": "external",
             "code": (
                 "import hashlib, json, os, sys\n"
                 "from pathlib import Path\n"
