@@ -29,6 +29,10 @@ _BODIES = (
 )
 # finish_run_workspace writes these; BLOCKED can still resume, so it is not settled.
 _FINISHED = frozenset({"DONE", "FAILED", "CANCELLED", "ABANDONED", "TIMEOUT", "CHANNEL_ERROR"})
+# The real background path never writes a terminal state.json: its task link (the lifecycle authority) closes,
+# but without a task_path nothing projects it (conversation/store_tasks.sync_task_workspace_status). A RUNNING
+# run is therefore settled only by the same task-link proof as a finished one; any other status keeps the run.
+_SETTLEABLE = _FINISHED | {"RUNNING"}
 # Days of run folders a pass looks at. A run that is still unsettled after this keeps its sidecars
 # until the run folder itself is retained away.
 # 每轮只看最近这些天的运行目录（天）；超过这段仍未结算的运行保留锁文件，随运行目录整体留存处理。
@@ -150,7 +154,7 @@ class _Run:
         if state_info is None or not _regular(state_info) or state_info.st_mtime_ns > self.cutoff:
             raise _Keep("recent_or_changed")
         state = _read_state(work)
-        if str(state.get("status") or "").strip().upper() not in _FINISHED:
+        if str(state.get("status") or "").strip().upper() not in _SETTLEABLE:
             raise _Keep("run_open")
         task = _task_id(state)
         runs = {task, *(state.get(key) for key in ("primary_run_id", "terminal_run_id"))}
@@ -189,7 +193,11 @@ class _Run:
             current = _info(fd, leaf)
             if current is None or file_stamp(current) != expected:
                 raise _Keep("recent_or_changed")
-        if str(_read_state(work).get("status") or "").strip().upper() not in _FINISHED:
+        # A RUNNING state proves nothing by itself: the state file must be the one the task proof was made for.
+        again = _info(work, "state.json")
+        if again is None or file_stamp(again) != file_stamp(state_info):
+            raise _Keep("recent_or_changed")
+        if str(_read_state(work).get("status") or "").strip().upper() not in _SETTLEABLE:
             raise _Keep("run_open")
 
     def release(self):
@@ -317,7 +325,7 @@ def _packer(owner, now, ports, pages, result, start):
                 raise _Keep(reason)
 
         return pack_run_directory(run.root, run.parts, run.base, run.chain, run.directory(("work",)),
-                                  cutoff=run.cutoff, finished=_FINISHED, settle=settle, borrow=ports.borrow_existing,
+                                  cutoff=run.cutoff, finished=_SETTLEABLE, settle=settle, borrow=ports.borrow_existing,
                                   session=session, budget_left=budget_left)
 
     def sweep():

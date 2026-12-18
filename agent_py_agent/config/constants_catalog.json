@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2163,
+  "count": 2165,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -15314,6 +15314,22 @@
       "unit": "个",
       "category": "其它",
       "description": "每页退役归档最多处理的记录数。"
+    },
+    {
+      "name": "_RUN_LINK_PROBES_PER_PAGE_COUNT",
+      "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
+      "value": 64,
+      "unit": "个",
+      "category": "其它",
+      "description": "一页里找任务链接最多探这么多次（次，每个工作区一次 lstat）；用完的运行原样留着，下次维护再来。"
+    },
+    {
+      "name": "_RUN_LINK_SCOPES_MAX_DIRS",
+      "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
+      "value": 16,
+      "unit": "个目录",
+      "category": "上限预算",
+      "description": "一户最多看这么多个工作区会话库（个）；超过就本页不认工作区里的任务链接，运行原样留着。"
     },
     {
       "name": "OWNER_QUOTA_PERMANENT_HEADROOM_PERCENT",

@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import time
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
@@ -1067,6 +1068,78 @@ def _run_task_unsettled(store, task_id, cutoff):
     return ""
 
 
+# 一户最多看这么多个工作区会话库（个）；超过就本页不认工作区里的任务链接，运行原样留着。
+_RUN_LINK_SCOPES_MAX_DIRS = 16
+# 一页里找任务链接最多探这么多次（次，每个工作区一次 lstat）；用完的运行原样留着，下次维护再来。
+_RUN_LINK_PROBES_PER_PAGE_COUNT = 64
+
+
+class _RunTaskLinks:
+    """Where one page finds a run's task link: the owner-level store first, else the one workspace session store
+    that holds it. The real background path keeps its links only in the agent's workspace store
+    (runtime_paths: <owner>/workspace/runtime/workspaces/<scope>/conversations; store_layout: tasks/<task_id>.json),
+    and the run's own files name no workspace root (run_workspace.json and task.yaml carry owner_home only), so the
+    owner's scopes are probed, each probe charged to this page. No link, an unreadable one, or a link in two or
+    more scopes keeps the run."""
+
+    def __init__(self, owner, workspace):
+        self.owner, self.scopes_dir = owner, workspace / 'runtime' / 'workspaces'
+        self.stores, self.scopes, self.probes = {}, None, 0
+
+    def _store(self, root):
+        store = self.stores.get(root)
+        if store is None:
+            from ..conversation.store import ConversationStore
+
+            store = self.stores[root] = ConversationStore(root, initialize=False)
+        return store
+
+    def store_for(self, task_id):
+        own = self._store(self.owner / 'conversations')
+        link, error = own.tasks.load_report(task_id)
+        if error is not None:
+            return None, 'task_unverified'
+        if link is not None:
+            return own, ''
+        if self.scopes is None:
+            self.scopes = self._list_scopes()
+        if isinstance(self.scopes, str):
+            return None, self.scopes
+        found = []
+        for scope in self.scopes:
+            if self.probes >= _RUN_LINK_PROBES_PER_PAGE_COUNT:
+                return None, 'link_probe_budget'
+            self.probes += 1
+            try:
+                info = os.lstat(scope / 'conversations' / 'tasks' / f'{task_id}.json')
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None, 'task_unverified'
+            if not stat.S_ISREG(info.st_mode):
+                return None, 'task_unverified'
+            found.append(scope)
+        if len(found) != 1:
+            return None, 'task_ambiguous' if found else 'task_unverified'
+        return self._store(found[0] / 'conversations'), ''
+
+    def _list_scopes(self):
+        scopes = []
+        try:
+            with os.scandir(self.scopes_dir) as entries:
+                for entry in entries:
+                    if entry.name.startswith('.') or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    if len(scopes) >= _RUN_LINK_SCOPES_MAX_DIRS:
+                        return 'link_scopes_over_bound'
+                    scopes.append(Path(entry.path))
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return 'task_unverified'
+        return sorted(scopes)
+
+
 # 函数用途: 退役已结算后台运行工作区的8把空写锁；结算依据取本户任务链接、调度库与执行状态，任何不明即保留。
 def _run_workspace_lock_page(home, retention, current, cursor, previous):
     from ..conversation.ledger_gc import THREAD_SETTLE_GRACE_SECONDS
@@ -1084,15 +1157,12 @@ def _run_workspace_lock_page(home, retention, current, cursor, previous):
         return {"partial": False, "cursor": {}, "retired": 0, "scanned": 0, "kept": {"policy_unverified": 1},
                 **({"since": since} if isinstance(since, str) else {})}
     owner = Path(scoped.owner_home_dir)
-    stores = []
+    links = _RunTaskLinks(owner, Path(getattr(scoped, 'owner_workspace_dir', None) or owner / 'workspace'))
 
     def task_unsettled(task_id, cutoff):
-        # Imported only when a finished run needs its task proof: a pass with nothing to settle stays cheap.
-        if not stores:
-            from ..conversation.store import ConversationStore
-
-            stores.append(ConversationStore(owner / 'conversations', initialize=False))
-        return _run_task_unsettled(stores[0], task_id, cutoff)
+        # Only a run that passed every cheaper check asks for its task proof: a pass with nothing to settle stays cheap.
+        store, reason = links.store_for(task_id)
+        return reason if store is None else _run_task_unsettled(store, task_id, cutoff)
 
     # 本版新建、已结算的纯骨架运行整目录打包进本户月段（run_dir_pack）；其余只退役六把空锁。
     # 有任何保全（全户或单任务）时上面已整页不做（_own_store_deletion_safe）。

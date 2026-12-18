@@ -194,7 +194,8 @@ def test_young_open_resumable_and_busy_runs_keep_their_locks(owner, monkeypatch)
         thread.join(30)
     assert retired == 6  # only the young run, now settled under the later clock
     assert not any(lock.exists() for lock in _locks(young[1]))
-    assert kept.get("run_open", 0) >= 1 and kept.get("task_open", 0) >= 1
+    # The open run (state RUNNING) now reaches its task proof like a finished one; its link is still active.
+    assert kept.get("task_open", 0) >= 2
     assert kept.get("guidance_pending") == 1 and kept.get("scheduler_pending") == 1 and kept.get("writer_busy") == 1
     assert _snapshot(snapshot) == snapshot
 
