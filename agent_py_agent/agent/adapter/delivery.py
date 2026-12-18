@@ -612,6 +612,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         self._volatile_durable_at: dict[str, float] = {}
         self._pending_index_initialized = False
         self._pending_storage_due_at = monotonic() + random.uniform(60.0, 75.0)
+        self._pending_storage_tick_seen = False
         self._pending_migration_scan = None
         self._sent_cursor = ""
         self._sent_maintenance_due_at = 0.0
@@ -823,7 +824,8 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         self._ensure_dirs()
         index = self.root / 'pending.sqlite3'
         directory = self.root / 'pending'
-        with private_projection_connection(index) as db:
+        with private_projection_connection(index, read_only=True) as db:
+            db.execute('BEGIN')  # 两次查询沿同一只读快照；实际修复仍在原写门内复核。
             intents = [row[0] for row in db.execute("SELECT key FROM intents ORDER BY key LIMIT 128")]
             legacy, cookie = db.execute("SELECT legacy, cookie FROM migration").fetchone()
         names, next_cookie, complete = self._pending_migration_page(directory, cookie) if legacy else ((), '', False)
@@ -847,6 +849,8 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             if now < self._pending_storage_due_at:
                 return
             self._pending_storage_due_at = now + random.uniform(60.0, 75.0)
+            # 首次维护拍已到；即使本拍未能推进宿主首盘，后续拍也继续，不再重等一个周期。
+            self._pending_storage_tick_seen = True
         _maintain_delivery_projection(index)
 
     def _pending_migration_page(self, directory: Path, cookie: str):

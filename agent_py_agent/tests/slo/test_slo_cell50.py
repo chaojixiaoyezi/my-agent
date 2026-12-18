@@ -14,7 +14,7 @@ import pytest
 from agent_py_agent.agent.session_lock.store import SessionLockStore
 
 from .load import Sample, durable_receipt, json_request, open_loop, wait_until
-from .report import apply_report_gate, correlate_forwarding, percentile
+from .report import apply_report_gate, correlate_forwarding, percentile, received_complete_turn
 
 
 # LLM: 每个噪声响应保留一行，完成要求预期数量、唯一ID、成功接收回执与全部终态同时成立。
@@ -96,8 +96,7 @@ def test_cell50(isolated_gateway, request, fake_provider, slo_data, slo_report):
                         text += event["text"]
                 for match in re.finditer(r"<fixture-stream:" + re.escape(stream_tags[owner]) + r":(\d+):(\d+)>", text):
                     frame_receipts.setdefault((owner, int(match.group(1)), int(match.group(2))), received_at)
-                calls = {turn for candidate, turn, _offset in frame_receipts if candidate == owner}
-                if any(all((owner, turn, index) in frame_receipts for index in range(token_count)) for turn in calls):
+                if received_complete_turn(frame_receipts, owner, token_count):
                     return
                 stop_observers.wait(bounds["poll_seconds"])
         except (OSError, http.client.IncompleteRead) as error:

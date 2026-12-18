@@ -383,6 +383,12 @@ def advance_shared(io, store, now):
     deadline = time.monotonic() + _PAGE_SECONDS
     with io.projection(path, read_only=True, blocking=False, deadline=deadline) as db:
         old, cursor = _shared_cursor(db)
+        # 普通回复不为尚未开始的宿主盘点写游标。有宿主索引线索立即开始；只有历史回执也由原维护拍兜底。
+        # 固定前缀命中现有 pending_request 索引；线索只唤醒原扫描，不作结算、发送或权限证据。
+        if old is not None and not cursor and not store._pending_storage_tick_seen and not db.execute(
+            "SELECT 1 FROM pending WHERE request_id GLOB 'host-delivery:*' LIMIT 1"
+        ).fetchone():
+            return
     if old is None:  # A live migration or an unrecognized cursor has priority forever.
         return
     result = advance_page(io, store.root, cursor, now, deadline=deadline)

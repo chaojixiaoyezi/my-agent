@@ -39,6 +39,13 @@ def percentile(values, fraction):
     return float(ordered[max(0, math.ceil(len(ordered) * fraction) - 1)]) if ordered else 0.0
 
 
+def received_complete_turn(receipts, owner, token_count):
+    # 5dc6bde21 的监听线程共用回执字典；在同一份快照里按 owner、turn 核对全部 offset。
+    observed = receipts.copy()
+    turns = {turn for candidate, turn, _offset in observed if candidate == owner}
+    return any(all((owner, turn, i) in observed for i in range(token_count)) for turn in turns)
+
+
 # LLM: Every planned token retains all physical emissions; duplicate calls cannot replace an earlier source timestamp.
 # 函数用途: Join provider emissions with exact owner/call/offset client receipts and retain missing or duplicate failures.
 def correlate_forwarding(tokens, receipts, owners, token_count, timeout_ms):

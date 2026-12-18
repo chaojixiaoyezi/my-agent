@@ -607,7 +607,9 @@ def test_deleting_a_completed_cursor_does_not_allow_reuse_of_its_inventory(ctx):
         before = db.execute("SELECT COUNT(*) FROM maintenance_short_bodies").fetchone()[0]
         assert json.loads(_read_local_state(db, records.SHORT_BODY_CURSOR))["complete"] is True
     heal._broken(store, False)
-    assert cycle.bodies.activate_workspace(root, store, layout=layout) == {"state": "dormant", "reason": _HELD}
+    # c01f64d38 在旧清单仍在却缺少游标时准确报告工作区状态改变；不得沿用清单或重建游标。
+    assert cycle.bodies.activate_workspace(root, store, layout=layout) == {
+        "state": "dormant", "reason": "LOCAL_STORE_WORKSPACE_CHANGED"}
     with store._connection() as db:
         assert _read_local_state(db, records.SHORT_BODY_CURSOR) is None
         assert db.execute("SELECT COUNT(*) FROM maintenance_short_bodies").fetchone()[0] == before
