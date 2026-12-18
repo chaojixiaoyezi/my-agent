@@ -492,34 +492,67 @@ def register_task_locator(storage: ConversationStorage, signal: WakeSignal, *, b
         storage.wake_task_index_path.unlink(missing_ok=True)
 
 
-# LLM: 原task锁内确认两个pending位置均不存在后才清定位；尽力删除失败或stat错误保留引用，索引坏时保留unknown。
-#   blocking=False给回执退休用：定位库忙时抛BlockingIOError，调用方保留原件下一片重试，不留孤立定位。
-# 函数用途: 删除终态的派生引用，避免积累历史代次导致热查询放大。
-def remove_task_locator(storage: ConversationStorage, signal: WakeSignal, *, blocking: bool = True) -> None:
+# LLM: 仅无可登记键、或两处 pending 都不存在且精确 DELETE 事务已提交时回 True；零行也是确证不存在。
+#   普通结案忽略回值，非阻塞 SQLite 忙仍抛 BlockingIOError；其它不确定情形不删整库、不代表无定位。
+# 函数用途: 尽力去除这一代唤醒的定位，并给将要删原件的调用方明确回执。
+def _try_remove_task_locator(storage: ConversationStorage, signal: WakeSignal, *, blocking: bool) -> bool:
     identity = session_task_identity(signal)
     if not (identity or signal.root_task_id or signal.source_agent_id):
-        return
+        return True
     for kind in ("urgent", "normal"):
         try:
-            (storage.wake_queue_dir / kind / f"{signal.wake_signal_id}.json").stat()
+            position = storage.wake_queue_dir / kind / f"{signal.wake_signal_id}.json"
+            if blocking:
+                position.stat()
+            else:
+                position.lstat()  # 清退需要该名字本身缺失，不能只看链接目标。
         except FileNotFoundError:
             continue
         except OSError:
-            return
+            return False
         else:
-            return
+            return False
     try:
         with closing(_task_index_connection(storage, writable=True, blocking=blocking)) as connection, connection:
             if identity:
                 connection.execute("DELETE FROM locators WHERE thread_id=? AND task_id=? AND wake_id=?",
                                    (*identity, signal.wake_signal_id))
-            for root in {signal.root_task_id, signal.source_agent_id, identity[1] if identity else ''} - {''}:
+            roots = {signal.root_task_id, signal.source_agent_id, identity[1] if identity else ''} - {''}
+            for root in roots:
                 connection.execute("DELETE FROM root_locators WHERE root=? AND wake_id=?", (root, signal.wake_signal_id))
+            # 只在不阻塞的清退路径读回目标主键，同一事务看不到部分完成；普通结案不增加查询。
+            if not blocking and (
+                (identity and connection.execute(
+                    "SELECT 1 FROM locators WHERE thread_id=? AND task_id=? AND wake_id=?",
+                    (*identity, signal.wake_signal_id)).fetchone())
+                or any(connection.execute("SELECT 1 FROM root_locators WHERE root=? AND wake_id=?",
+                                          (root, signal.wake_signal_id)).fetchone() for root in roots)
+            ):
+                raise WakeLocatorUnconfirmed("本唤醒的定位仍在")
     except (OSError, sqlite3.Error) as exc:
         if not blocking and is_sqlite_busy(exc):
             raise BlockingIOError(errno.EAGAIN, "唤醒定位库忙，保留回执下一片重试") from exc
         # 底层canonical已经结案；后续report会暴露索引缺失/损坏，不把它解释成空责任。
-        return
+        return False
+    return True
+
+
+def remove_task_locator(storage: ConversationStorage, signal: WakeSignal, *, blocking: bool = True) -> bool | None:
+    """原阻塞结案保留 None 和尽力语义；非阻塞调用取得本次事务的明确回执。"""
+    confirmed = _try_remove_task_locator(storage, signal, blocking=blocking)
+    return None if blocking else confirmed
+
+
+class WakeLocatorUnconfirmed(OSError):
+    """定位没有清除证明；打包沿原可重试错误退回同一页，不推进游标或退休段。"""
+
+    code = "wake_locator_unconfirmed"
+
+
+def require_removed_task_locator(storage: ConversationStorage, signal: WakeSignal) -> None:
+    """在原发布门内，只接受已提交的正面去定位回执；一切未知都必须留下原件。"""
+    if remove_task_locator(storage, signal, blocking=False) is not True:
+        raise WakeLocatorUnconfirmed("唤醒定位未证实已清除，保留原件重试")
 
 
 # LLM: 原文件通过原子替换发布，查询可直接读完整快照；不创建锁文件，只有不存在才是空账。

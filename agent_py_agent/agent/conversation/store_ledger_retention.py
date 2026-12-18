@@ -39,10 +39,11 @@ from .models import WakeSignal
 from .store_guidance_records import GuidanceOnceReceipt
 from .store_layout import ConversationStorage
 from .store_wake_publication import (
+    WakeLocatorUnconfirmed,
     _frozen_pair,
     _stable_signal,
     ordinary_wake_responsibility_guard,
-    remove_task_locator,
+    require_removed_task_locator,
     session_task_identity,
     settled_monitor_roots_unreferenced,
     signal_responsibility_guard,
@@ -268,7 +269,7 @@ class _LedgerPass:
                 if not due:
                     return "not_due"
                 dedupe_path, dedupe_info = self.dedupe_candidate(current)
-                remove_task_locator(self.storage, current, blocking=False)
+                require_removed_task_locator(self.storage, current)
                 if dedupe_path is not None:
                     self.unlink(dedupe_path, dedupe_info)
                 self.unlink(path, info)
@@ -765,6 +766,15 @@ def _maintain_ledger_retirement_page(request: StorageLaneRequest, *, roots: tupl
             except _SliceEnd:
                 result["backlog"] += 1
                 return result
+            except WakeLocatorUnconfirmed:
+                result["protected"]["wake_locator_unconfirmed"] += 1
+                # scan 是实际目录续点，after 只记录上次看到的名字。先让下一片重试原件；
+                # 同一件连续不确定则只推进枚举，保留原件到下轮，不饿死别的回执。
+                if cursor["after"] != name:
+                    cursor["after"] = name
+                    result["backlog"] += 1
+                    result["deferred_reason"] = "wake_locator_unconfirmed"
+                    return result
             except (OSError, ValueError, DataCorruptionError):
                 scope.error("ledger_retirement_failed", directory / name)
                 if phase == "guidance":
