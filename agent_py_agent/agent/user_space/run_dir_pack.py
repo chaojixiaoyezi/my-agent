@@ -43,8 +43,11 @@ _FILES = ("work/state.json", "work/task.yaml", "work/run_workspace.json", "work/
           "work/refs/artifacts/manifest.json", "work/collab/messages.jsonl", "work/collab/findings.jsonl",
           "work/collab/blackboard.md")
 _LOCKS = frozenset(name + ".lock" for name in _FILES)
+# 真实运行一调过工具就有 work/blobs/tool_outputs（索引在里面）；留存回收工具输出后只剩这两层空目录，
+# 空的算骨架。里面有任何文件（索引、锁、输出）就不是纯骨架：读工具输出的读者不经月段（见 SA-9 报告）。
 _DIRS = frozenset(("output", "work", "work/runtime", "work/agents", "work/logs", "work/collab",
-                   "work/collab/evidence_packets", "work/refs", "work/refs/artifacts", "work/summaries"))
+                   "work/collab/evidence_packets", "work/refs", "work/refs/artifacts", "work/summaries",
+                   "work/blobs", "work/blobs/tool_outputs"))
 # 一个运行目录最多检查的目录项；骨架只有 30 项左右，超过即不是纯骨架。
 _UNIT_MAX_ENTRIES = 64
 # 一页最多清理的回收站暂存目录数。
