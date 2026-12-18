@@ -60,6 +60,29 @@ HOUR = 3600
 PACK = find_spec("agent_py_agent.agent.conversation.compact_pack") is not None
 
 
+@pytest.fixture(autouse=True)
+def _compact_pack_handoff_open():
+    # 本版压缩打包仍关着（contracts/pack_handoff.PENDING_PACK_HANDOFF 含 compact），正式运行不打包。
+    # 本文件测的是打开后的行为，所以只在这里打开；用独立的 MonkeyPatch，用例里的 monkeypatch.undo() 不会关掉它。
+    from types import MappingProxyType
+
+    from agent_py_agent.agent.conversation import compact_pack
+    from agent_py_agent.agent.user_space import fr_export_state
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(compact_pack, "PENDING_PACK_HANDOFF", MappingProxyType({}))
+        patch.setattr(fr_export_state, "PENDING_PACK_HANDOFF", MappingProxyType({}))
+        yield
+
+
+def test_compact_pack_stays_off_in_this_release():
+    # 发行默认：压缩归档仍在待交接名单里，正式运行不打包、不退役压缩归档。
+    from agent_py_agent.agent.contracts import pack_handoff
+    from agent_py_agent.agent.conversation.store_io import COMPACT_PACK_STREAM
+
+    assert COMPACT_PACK_STREAM in pack_handoff.PENDING_PACK_HANDOFF
+
+
 def _regular_files(root):
     return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file() and not p.is_symlink())
 
