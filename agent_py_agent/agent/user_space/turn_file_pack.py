@@ -35,8 +35,8 @@ from .owner_state_rows import Namespace, _head, _ns, _publish, _stage
 TURN_FILE_PACK_GRACE_SECONDS = 3600
 # 上下文包找不到同请求的运行事实证明终态时，至少多久无写入才视为已结算。
 TURN_FILE_PACK_UNTRACKED_SECONDS = 24 * 3600
-# 每轮文件打包单页最多处理的文件数；一次维护一户只走一页。
-_TURN_FILE_PACK_PAGE_FILES = 16
+# 每轮文件打包单页最多处理的文件数；一次维护一户只走一页，页小以压住单拍 CPU。
+_TURN_FILE_PACK_PAGE_FILES = 8
 # 每轮文件打包单页最多检查的目录项数（含锁和跳过项），到数即带续点交还。
 _TURN_FILE_PACK_PAGE_ENTRIES = 256
 # 每轮文件打包单页发现阶段的墙钟预算；用尽即不再取新文件。
@@ -416,18 +416,15 @@ def _held_task_ids(home):
     return None if policy.legal_hold else frozenset(policy.legal_hold_task_ids)
 
 
-def _granted(root):
-    """同 K2a：已装版本已升代、无导回交接、K0 见证已确认；飞书户另核主户的升代。"""
+def _main_granted(root):
+    """飞书等非主户：主户也须已升代、无导回交接（同 K2a）。本户的门在 _write_page 里与写票同取。"""
     from .local_store_short_body import _catchup_grant, _main
 
     main = _main(root)
-    if main != root:
-        with k0._owner(main) as primary:
-            if not _catchup_grant(main, primary, require_ticket=False):
-                return False
-    with k0._owner(root) as owner:
-        ticket = _catchup_grant(root, owner, require_ticket=True)
-        return bool(ticket and ticket.published)
+    if main == root:
+        return True
+    with k0._owner(main) as primary:
+        return bool(_catchup_grant(main, primary, require_ticket=False))
 
 
 def _ensure_marker(db, owner_key, epoch, stream):
@@ -471,8 +468,15 @@ def _retire_leaf(root, item, *, packed_stamp):
 
 
 def _store(root, db, scope, stream):
+    """同进程逐拍续写本户上次发表的那一片：尾句柄还须与目录里已提交前缀的摘要一致，否则新开一片。
+
+    重启后句柄为空，按 SegmentStore 规则不接管上个进程的尾，只多开一片。"""
     store = SegmentStore(root / _SEGMENT_ROOT, db, scope=scope, stream=stream)
-    store._tail = _TAILS.pop((scope, stream), None)
+    tail = _TAILS.pop((scope, stream), None)
+    if tail is not None:
+        row = store._part(tail[1])
+        if row is not None and row["digest"] == tail[3].hexdigest():
+            store._tail = tail
     return store
 
 
@@ -484,10 +488,19 @@ def _keep_tail(store):
 
 
 def _write_page(root, page):
+    from .local_store_short_body import _catchup_grant
+
     counts = {"packed": 0, "bytes": 0, "kept": 0, "locks": 0}
     streams = {item.stream for item in page.items}
     with k0._owner(root) as owner:
-        ticket = k0._confirmed_file_row_ticket(owner)
+        # 门同 K2a：已装版本已升代、无导回令牌、无恢复待办、本户 K0 见证已确认；就用这张票开写。
+        # 门读不了与门关同样处理：续点不动，宽限后再看。
+        try:
+            ticket = _main_granted(root) and _catchup_grant(root, owner, require_ticket=True)
+        except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError):
+            ticket = None
+        if not ticket or not ticket.published:
+            return {**counts, "reason": "storage_fence"}
         with sqlite_owner_lane(root), k0._state(owner, ticket, write=True, nonblocking=True) as (db, _):
             if _export_pending(db):
                 return {**counts, "reason": "export_pending"}
@@ -545,11 +558,7 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
     held = _held_task_ids(home)
     if held is None:
         return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "legal_hold_or_policy")
-    try:
-        if not _granted(root):
-            return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "storage_fence")
-    except (OSError, ValueError, sqlite3.Error, k0.OwnerStateError):
-        return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "storage_fence")
+    # 先只读发现；有可打包件才在写页里核门（升代、导回、K0 见证），无件的整轮不碰运行库。
     page = _Page(now, time.monotonic() + _TURN_FILE_PACK_PAGE_MS / 1000)
     bundle_after, bundle_done = _bundle_discover(root, cursor.get("bundle_after", ""), page, held)
     fact_after, fact_done = cursor.get("fact_after", ""), False
@@ -559,11 +568,13 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
     if page.items or page.orphans:
         try:
             counts = _write_page(root, page)
-        except (OSError, sqlite3.Error, SegmentError, k0.OwnerStateError) as exc:
+        except (OSError, ValueError, sqlite3.Error, SegmentError, k0.OwnerStateError) as exc:
             # 未核件一个都没删；短暂休息后从同一续点重来，不在坏状态上逐拍空转。
             return rest_for(_TURN_FILE_PACK_RETRY_SECONDS, getattr(exc, "code", None) or type(exc).__name__)
-        if counts.pop("reason", None):
-            return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "export_pending")
+        reason = counts.pop("reason", None)
+        if reason:
+            # 门未开或导回待办：续点不动，宽限后再看。
+            return rest_for(TURN_FILE_PACK_GRACE_SECONDS, reason)
     if bundle_done and fact_done:
         # 一轮走完：续点清零，到下一次宽限后的维护才再列目录。
         return {"resume_at": now + TURN_FILE_PACK_GRACE_SECONDS, "pending": False, **counts}

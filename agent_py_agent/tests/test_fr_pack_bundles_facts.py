@@ -2,7 +2,8 @@
 
 只在测试临时根上用真实写者、真实 K0 见证、升代门和 owner 维护入口；不读宿主 home，不启动服务。
 红（基线）：结算回合过宽限并经 owner 维护后不留原件与锁，各读者答案逐字节不变；打包后
-export-back --all 按既有一句中文拒绝。
+export-back --all 按既有一句中文拒绝；30 拍维护每流每月只一片、重启只多一片；导回交接门
+关着时全留原件，门开后才打包。
 绿（两边）：未结算/保全不打包；打包中途被杀后重跑不丢不重。
 """
 from __future__ import annotations
@@ -82,7 +83,7 @@ def _env(tmp_path, channel):
     policy = json.loads(Path(paths.owner_retention_json).read_text())
     policy["maintenance_interval_seconds"] = 60
     Path(paths.owner_retention_json).write_text(json.dumps(policy))
-    return SimpleNamespace(home=paths, root=root, workspace=Path(paths.owner_workspace_dir))
+    return SimpleNamespace(home=paths, root=root, main=main, workspace=Path(paths.owner_workspace_dir))
 
 
 def _turn(env, index, *, phase="final", task=None):
@@ -221,6 +222,66 @@ def test_unsettled_and_held_turns_stay_loose(tmp_path, channel):
     kept = _per_turn_files(env)
     _maintain(env, time.time() + 2 * 86400)
     assert _per_turn_files(env) == kept
+
+
+def _parts(env):
+    """各流各月的片数；片名形如 month-YYYY-MM-01-part-000001-from-YYYY-MM-DD.jsonl。"""
+    counts = {}
+    for part in (env.root / "archive").rglob("*.jsonl"):
+        key = (part.parent.name, part.name.partition("-part-")[0])
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_thirty_ticks_keep_one_part_per_month_and_a_restart_adds_one(tmp_path, channel):
+    from agent_py_agent.agent.contracts.storage_lane_budget import stream_segment_bucket
+
+    env = _env(tmp_path, channel)
+    start = time.time() + GRACE + 60
+
+    def tick(index):
+        _turn(env, index)
+        now = start + index * (GRACE + 10)
+        _maintain(env, now)
+        return stream_segment_bucket("month", now)
+
+    for index in range(30):
+        tick(index)
+    parts = _parts(env)
+    # 30 次到期维护各建一个写者实例：同进程续写同一尾片，每流每月仍只一片；30 拍都真追加了。
+    assert {stream for stream, _ in parts} == {"context_bundle", "runtime_fact"}
+    assert set(parts.values()) == {1}
+    rows = _lookup_rows(env)
+    assert sum(kind == "runtime_fact" for kind, _, _ in rows) == 30
+    assert sum(kind == "context_bundle" for kind, _, _ in rows) == 2 * 30
+    # 进程重启：内存里的尾句柄全丢。SegmentStore 不接管上个进程的尾，每流在重启后的月份多开一片，之后接着续写。
+    importlib.import_module(PACK)._TAILS.clear()
+    later = {tick(index) for index in range(30, 35)}
+    after = _parts(env)
+    assert after == {key: parts.get(key, 0) + (key[1] in later) for key in after}
+    assert set(after) >= set(parts)
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_export_handoff_fence_keeps_turn_files_loose_until_lifted(tmp_path, channel):
+    from agent_py_agent.agent.runtime_db.storage_generation import EXPORT_TOKEN_KEY
+
+    env = _env(tmp_path, channel)
+    # local/main 核本户的门；飞书户另核主户的门：交接令牌在哪一边都不打包。
+    fenced = env.main if channel == "feishu" else env.root
+    with RuntimeRepository(fenced / "runtime.db").transaction() as conn:
+        conn.execute("INSERT INTO metadata VALUES(?,?)", (EXPORT_TOKEN_KEY, "synthetic-handoff"))
+    turns = [_turn(env, index) for index in range(3)]
+    expected, before = _per_turn_files(env), _readers(env, turns)
+    now = time.time() + GRACE + 60
+    _maintain(env, now)
+    assert _per_turn_files(env) == expected and _lookup_rows(env) == []
+    with RuntimeRepository(fenced / "runtime.db").transaction() as conn:
+        conn.execute("DELETE FROM metadata WHERE key=?", (EXPORT_TOKEN_KEY,))
+    _maintain(env, now + GRACE + 60)
+    assert _per_turn_files(env) == []
+    assert _readers(env, turns) == before
 
 
 class _Killed(BaseException):

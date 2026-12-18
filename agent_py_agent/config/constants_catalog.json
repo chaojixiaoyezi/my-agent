@@ -15750,10 +15750,10 @@
     {
       "name": "_TURN_FILE_PACK_PAGE_FILES",
       "file": "agent_py_agent/agent/user_space/turn_file_pack.py",
-      "value": 16,
+      "value": 8,
       "unit": "个文件",
       "category": "其它",
-      "description": "每轮文件打包单页最多处理的文件数；一次维护一户只走一页。"
+      "description": "每轮文件打包单页最多处理的文件数；一次维护一户只走一页，页小以压住单拍 CPU。"
     },
     {
       "name": "_TURN_FILE_PACK_PAGE_MS",
