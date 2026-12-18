@@ -352,7 +352,9 @@ def test_q21_verify_fts_trigram_samples_and_negative_oracle(tmp_path):
         conn.execute(
             "CREATE TABLE records ("
             "id TEXT PRIMARY KEY, title TEXT NOT NULL, content_path TEXT NOT NULL, "
-            "content_preview TEXT NOT NULL, content_hash TEXT NOT NULL)"
+            "content_preview TEXT NOT NULL, content_hash TEXT NOT NULL, "
+            # 校验 FTS 时同时读取记录时间（与真实表结构一致）。
+            "created_at REAL NOT NULL DEFAULT 0, updated_at REAL NOT NULL DEFAULT 0)"
         )
         conn.execute(schema._FTS_TABLE_SQL.format(tokenizer=schema._FTS_TOKENIZE))
         schema._write_local_state(conn, schema.FTS_ROWID_ALIGNED_KEY, "true")
