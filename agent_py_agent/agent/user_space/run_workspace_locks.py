@@ -218,6 +218,16 @@ def _settle(root, parts, cutoff, deadline, ports, busy):
         return 0, "source_unverified"
 
 
+def _day_folder_present(path):
+    """A missing day folder is skipped without a page; anything else unclear is left to the pager to report."""
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+
+
 def _valid_since(value):
     try:
         parsed = date.fromisoformat(value) if isinstance(value, str) else None
@@ -246,7 +256,9 @@ def settle_run_workspace_locks(home, cursor, *, now, since, ports):
     # Folder names follow the writer's date (run_workspace._date_key: the date of created_at, UTC for
     # the scheduler's runs, else the local date); one day of slack each way covers the time zones.
     days = [today - timedelta(days=offset) for offset in range(_LOOKBACK_DAYS, -2, -1)]
-    days = [day.isoformat() for day in days if day >= first]
+    # Days without a folder cost one lstat and no page budget, so an owner without new runs finishes in one pass.
+    days = [day.isoformat() for day in days
+            if day >= first and _day_folder_present(owner.joinpath("runs", day.isoformat()))]
     current_day = state.get("day") if state.get("day") in days else (days[0] if days else None)
     position = state.get("page") if isinstance(state.get("page"), dict) and state.get("day") == current_day else {}
     cutoff = int((now - ports.grace_seconds) * 1_000_000_000)
