@@ -2818,6 +2818,22 @@ def _quota_unlistable(state, parts, exc):
     state.setdefault('unlistable', []).append({'path': '/'.join(parts), 'reason': f'quota_unlistable:{code}'})
 
 
+# 函数用途: 子目录整棵续扫；目录已消失照原样作废目录表，列不了按 _quota_unlistable 记原因、整棵跳过（不在分页循环里重试）。
+def _quota_child_entries(root, parts, child_parts, after, state):
+    try:
+        yield from _sorted_quota_entries(
+            root, child_parts, after=after, state=state,
+            descriptor=open_directory_beneath(root, child_parts, require_dir_fd=True))
+    except FileNotFoundError:
+        if isinstance(state, dict) and not _quota_host_managed(parts, child_parts[-1]):
+            _drop_quota_metadata(state, invalidated=True)
+    # keep: quota_unlistable:<errno> 连同相对目录记入本轮 unlistable（回执可见）；整棵跳过，不删任何东西，下一轮照常重量
+    except OSError as exc:
+        _quota_unlistable(state, child_parts, exc)
+        if not _quota_host_managed(parts, child_parts[-1]):
+            _drop_quota_metadata(state, invalidated=True)
+
+
 def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=None):
     try:
         if len(parts) > 64:
@@ -2875,21 +2891,7 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
                 if stat.S_ISDIR(info.st_mode) and not excluded:
                     os.close(descriptor)
                     descriptor = None
-                    child_parts = (*parts, name.rstrip('/'))
-                    try:
-                        yield from _sorted_quota_entries(
-                            root, child_parts, after=after, state=state,
-                            descriptor=open_directory_beneath(root, child_parts, require_dir_fd=True))
-                    except FileNotFoundError:
-                        if isinstance(state, dict) and not _quota_host_managed(parts, child_parts[-1]):
-                            _drop_quota_metadata(state, invalidated=True)
-                        continue
-                    # keep: quota_unlistable:<errno> 连同相对目录记入本轮 unlistable（回执可见）；整棵跳过，不删任何东西，下一轮照常重量
-                    except OSError as exc:
-                        _quota_unlistable(state, child_parts, exc)
-                        if not _quota_host_managed(parts, child_parts[-1]):
-                            _drop_quota_metadata(state, invalidated=True)
-                        continue
+                    yield from _quota_child_entries(root, parts, (*parts, name.rstrip('/')), after, state)
             # 字节上限或持久化裁剪可产生不足128项的窗口；短窗口不等于整个目录已读完。
             if len(names) < _QUOTA_SORT_BATCH_ENTRIES and not window_overflow:
                 break
