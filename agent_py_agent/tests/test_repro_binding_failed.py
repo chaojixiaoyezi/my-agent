@@ -899,8 +899,8 @@ def test_wp15_task_link_successor_round_trip():
 def test_wp19_successor_pointer_failure_rolls_back_new_task_and_retries(tmp_path, monkeypatch, fault):
     import hashlib
 
+    from agent_py_agent.agent.conversation import store_tasks
     from agent_py_agent.agent.conversation import task_promotion as promotion
-    from agent_py_agent.agent.gateway_parts import io
 
     agent, thread_id, root_id = _agent_with_self_watch(tmp_path, policy_enabled=False)
     store = agent.conversation_store
@@ -909,7 +909,9 @@ def test_wp19_successor_pointer_failure_rolls_back_new_task_and_retries(tmp_path
     agent._current_run_params = params
     before = store.threads.require(thread_id)
     derived = root_id + '-continue-' + hashlib.sha256(root_id.encode()).hexdigest()[:8]
-    publish, update_json = promotion._persist_superseded_successor, io.update_json_file_atomic
+    # 跟随 SA-10 3f8f71131：指针写经 store_tasks.update_task_link_file，查的是 store_tasks 自己绑定的原子写名。
+    publish, update_json = promotion._persist_superseded_successor, store_tasks.update_json_file_atomic
+    fired = []
 
     # LLM: 单次可确定故障，异常不能绕过清理，返回False也不能报告成功。
     # 函数用途: 模拟前代指针发布未发生。
@@ -922,21 +924,23 @@ def test_wp19_successor_pointer_failure_rolls_back_new_task_and_retries(tmp_path
     # 函数用途: 注入真实发布器内部的IO错误。
     def fail_pointer_io(path, *args, **kwargs):
         if path == store.storage.task_path(root_id):
+            fired.append(path)
             raise OSError('pointer IO fault')
         return update_json(path, *args, **kwargs)
 
     if fault == 'io':
-        monkeypatch.setattr(io, 'update_json_file_atomic', fail_pointer_io)
+        monkeypatch.setattr(store_tasks, 'update_json_file_atomic', fail_pointer_io)
     else:
         monkeypatch.setattr(promotion, '_persist_superseded_successor', fail_publish)
     assert promotion.bind_current_conversation_workspace(agent, root_id) is None
+    assert fired or fault != 'io'  # 注入的指针 IO 故障确实触发过
     assert store.tasks.load(derived) is None
     after = store.threads.require(thread_id)
     assert (after.task_ids, after.active_task_ids, after.workspace_task_id) == (
         before.task_ids, before.active_task_ids, before.workspace_task_id)
     assert store.tasks.load(root_id) == root
     monkeypatch.setattr(promotion, '_persist_superseded_successor', publish)
-    monkeypatch.setattr(io, 'update_json_file_atomic', update_json)
+    monkeypatch.setattr(store_tasks, 'update_json_file_atomic', update_json)
     selected = promotion.bind_current_conversation_workspace(agent, root_id)
     assert selected is not None and selected.task_id == derived
     assert store.tasks.load(root_id).superseded_by_task_id == derived
