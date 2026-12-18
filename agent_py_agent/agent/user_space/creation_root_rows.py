@@ -26,7 +26,7 @@ def _json(value) -> bytes:
 def _source(path, *, lock=False):
     try:
         info = path.stat(follow_symlinks=False)
-    # absent: 来源文件不在：没有来源
+    # absent: 来源文件不存在：没有来源信息可读
     except FileNotFoundError:
         return None
     return _source_stat(info, lock=lock)

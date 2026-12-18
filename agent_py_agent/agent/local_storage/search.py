@@ -79,6 +79,7 @@ def fts_rowid_aligned(conn: sqlite3.Connection) -> bool:
 
 def _record_reader(store, conn):
     # 极简的外部查询适配器仅需原 _row_to_result；真实库在原选行事务里读取票。
+    # absent: 极简外部查询适配器（上面注释；如 test_nw2_w5 的包装库）只给 _row_to_result，没有 _record_reader
     bind = getattr(store, "_record_reader", None)
     return store._row_to_result if bind is None else bind(conn)
 

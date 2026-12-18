@@ -61,7 +61,7 @@ def _name_date(name):
 def _info(fd, name):
     try:
         return os.stat(name, dir_fd=fd, follow_symlinks=False)
-    # absent: 名字已不在
+    # absent: 名字在列目录之后已被删掉：没有 stat 信息
     except FileNotFoundError:
         return None
 
