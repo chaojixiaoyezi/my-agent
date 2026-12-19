@@ -3608,8 +3608,7 @@ def _is_scheduler_attention_wake(signal: WakeSignal) -> bool:
 
 
 def _scheduled_wake_waits_for_user_turn(scheduler, signal, current):
-    # 会话车道由执行范围决定，手动触发等排队轮次与到期轮次都不能越过同一前台。
-    # 这里只做让行提示，真正执行仍须经过两层持久领取。
+    # 首次领取前还没有 TaskLink。只让将共用同一车道的工作让行，执行仍须经过两层持久领取。
     if getattr(signal, "reason", None) == USER_INPUT_YIELD_WAKE_REASON:
         return _yielded_wake_waits_for_user_turn(scheduler, signal, current)
     if (not _is_scheduler_wake_signal(signal) or _is_scheduler_attention_wake(signal)
@@ -3632,7 +3631,7 @@ def _scheduled_wake_waits_for_user_turn(scheduler, signal, current):
             and run["thread_id"] == signal.thread_id and run["wake_signal_id"] == signal.wake_signal_id
             and not run.get("started_at") and not run.get("cancel_requested_at")
             and not queue_expired(run, current)
-            and not _background_claim_scope_id(scheduler.store, signal.thread_id, signal.root_task_id)):
+            and not _background_claim_scope_id(scheduler.store, signal.thread_id, signal.root_task_id, run)):
         return False
     return _due_waits_for_turn_boundary(scheduler, run, current)
 
@@ -6605,14 +6604,13 @@ def _background_owner_identity(scheduler: BackgroundMainAgentScheduler) -> tuple
     )
 
 
-# LLM: 只读取精确 task link 的 detached 声明；读取失败沿原空范围，不能按任务名或类型猜车道。
-# 函数用途: 为 claim 组件查询当前执行范围，不领取租约；原目录和前台共享车道规则不变。
 def _background_claim_scope_id(
     store: object,
     thread_id: str,
     task_id: str,
+    pending_run: dict | None = None,
 ) -> str:
-    """Use a task lane only when the exact durable link declares detachment."""
+    """仅排队预判可用待绑定的运行；真正领取和恢复只读精确 TaskLink。"""
     selected_thread = str(thread_id or "").strip()
     selected_task = str(task_id or "").strip()
     if not selected_thread or not selected_task:
@@ -6623,7 +6621,12 @@ def _background_claim_scope_id(
             return ""
     except Exception:
         return ""
-    if (
+    if link is None and pending_run is not None:
+        from ..scheduler.service import initial_task_scope
+
+        if initial_task_scope(pending_run) != "detached":
+            return ""
+    elif (
         link is None
         or str(getattr(link, "cancellation_scope", "") or "").strip().lower() != "detached"
     ):

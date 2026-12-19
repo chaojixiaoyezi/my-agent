@@ -425,7 +425,7 @@ def _pending_reason(agent, run, current):
         if (user_input_turn_on_lane(store, thread, agent=agent)
                 or store.claims.turn_blocks_background(thread, current=current, foreground_only=False,
                                                        exclude_task_id=run["run_id"])):
-            if not _background_claim_scope_id(store, thread, run["run_id"]):
+            if not _background_claim_scope_id(store, thread, run["run_id"], run):
                 return "conversation_busy", "等待当前会话回合结束"
     except (OSError, ValueError, KeyError, DataCorruptionError):
         return "wake_unverified", "暂未核实本轮唤醒，等待调度复核"

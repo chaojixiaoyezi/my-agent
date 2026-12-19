@@ -266,6 +266,9 @@ def yields_to_user_input(agent, params) -> bool:
         return False
     attrs = getattr(params, "task_attributes", None)
     attrs = attrs if isinstance(attrs, dict) else {}
+    # 独立车道没有占用前台，让出反而会把本轮工具结果挂到前台结束之后。
+    if attrs.get("conversation_cancellation_scope") == "detached":
+        return False
     thread_id = str(attrs.get("conversation_thread_id") or "").strip()
     task_id = str(attrs.get("conversation_task_id") or "").strip()
     store = getattr(agent, "conversation_store", None)
