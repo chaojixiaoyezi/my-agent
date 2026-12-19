@@ -2890,10 +2890,7 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
             last_name = sub_name + '/'
         else:
             last_name = remaining
-        while True:
-            names = yield from _quota_sorted_names(root, parts, last_name, state=state, descriptor=descriptor)
-            if not names:
-                break
+        while names := (yield from _quota_sorted_names(root, parts, last_name, state=state, descriptor=descriptor)):
             batch = state.get('dir_batches', {}).get('/'.join(parts), {}) if isinstance(state, dict) else {}
             window_overflow = batch.get('overflow', False)
             for name in names:
