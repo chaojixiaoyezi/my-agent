@@ -600,13 +600,13 @@ class SchedulerTickProgress:
                     return
         if self.phase == len(operations):
             self.phase = 0
+            if self.pending():
+                return
             # 只用本轮已经读到的原账作证。中途让出、预算用尽、已准备但未挂接都不算空拍。
-            if (not self.pending() and not self.cancel_retries and not self.settle_retries
-                    and not ready_wake_ids and isinstance(repo, SchedulerRepository)
-                    and (supervisor is None or supervisor.future is None)):
+            if not ready_wake_ids and future is None and isinstance(repo, SchedulerRepository):
                 source = repo._bounded_store_source
                 self.completed_empty = idle or (source is not None and not source.store["runs"])
-            if not idle and not self.pending():
+            if not idle:
                 self._record_idle_proof(service, repo)
                 repo._release_tick_store_source()
 
