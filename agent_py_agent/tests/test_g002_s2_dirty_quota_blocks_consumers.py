@@ -41,7 +41,7 @@ def test_consumers_get_the_actual_reason_then_continue_when_usage_can_be_measure
         # 目录不再可核验时，新的暂存空间不是零增长。
         payload = b'{"seq":1}\n'
         segment = {
-            "relative_path": "data/cold_segments/seg-0001.jsonl",
+            "relative_path": "data/cold_segments/2026-12/seg-0001.jsonl",
             "sha256": hashlib.sha256(payload).hexdigest(),
             "bytes": len(payload),
             "rows": 1,
