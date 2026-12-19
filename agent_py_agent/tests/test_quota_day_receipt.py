@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.user_space import owner_maintenance, owner_quota
+from agent_py_agent.agent.user_space.context_bundle_artifacts import _read_bundle_report
 from agent_py_agent.tests.test_fr_pack_bundles_facts import CHANNELS, GRACE, _env, _turn
 
 
@@ -14,6 +15,8 @@ from agent_py_agent.tests.test_fr_pack_bundles_facts import CHANNELS, GRACE, _en
 def test_unreadable_bundle_day_is_reported_when_quota_reaches_it(tmp_path, channel, monkeypatch):
     env = _env(tmp_path, channel)
     bundle, _, _ = _turn(env, 0)
+    expected = _read_bundle_report(bundle).payload
+    assert expected
     rel = bundle.parent.relative_to(env.root).parts
     original = owner_quota.open_directory_beneath
     attempted = []
@@ -33,7 +36,9 @@ def test_unreadable_bundle_day_is_reported_when_quota_reaches_it(tmp_path, chann
         if report["complete"] and attempted:
             break
     assert report["cursor"]["unlistable"] == [{"path": "/".join(rel), "reason": "quota_unlistable:EACCES"}]
-    assert bundle.is_file() and marker["maintenance_epoch"] > 0
+    # The separate packer may archive the file; verify the actual reader still returns all of it.
+    assert _read_bundle_report(bundle).payload == expected
+    assert marker["maintenance_epoch"] > 0
 
 
 @pytest.mark.parametrize("channel", CHANNELS)
