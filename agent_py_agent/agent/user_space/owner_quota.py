@@ -2170,8 +2170,7 @@ def _rescan_quota_dir(root, rel, rows, children, scan):
                 scan['dirty'] = True
                 return
             if resumed:
-                os.lseek(descriptor, point['offset'], os.SEEK_SET)
-                entries.restore(point['pending'])
+                entries.restore_checkpoint(point)
             if checkpointable:
                 # measured: 590 的 1455 文件轨迹在根清点第 1024 项被淘汰；保留未读内核块和已算目录行，不重放前缀。
                 scan['root_settlement'] = {'row': fresh, 'members': membership, 'platform': sys.platform}
@@ -2187,7 +2186,7 @@ def _rescan_quota_dir(root, rel, rows, children, scan):
                     if not parts:
                         _quota_membership_add(membership, name)
                     scan['settling_entry'] = f'{rel}/{name}' if rel else name
-                    child = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                    child = entry.stat(follow_symlinks=False)
                     del scan['settling_entry']
                     count, reg_bytes, digest, files, needs_stat = _quota_child_row(parts, name, child)
                     if count:
