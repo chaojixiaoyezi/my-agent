@@ -1052,8 +1052,12 @@ class OwnerScopedAgentPool:
 # 纯取消冷启动的并发驻留席位，含已登记但尚未构造的身份。
 _COLD_SETTLEMENT_OWNER_COUNT = 8
 
-# S4-5g：后台磁盘发现补登记的作用域标记。作用域内的 record 仍刷新登记时刻（退休重检以它为准），但不推进 owner 活动时刻。
-_DISCOVERY_RECORD_SCOPE = contextvars.ContextVar("owner_registry_discovery_record", default=False)
+@dataclasses.dataclass
+class _DiscoveryRecords:
+    seeded: int = 0
+
+
+_DISCOVERY_RECORD_SCOPE = contextvars.ContextVar("owner_registry_discovery_record", default=None)
 
 
 # LLM: S4-5g：Gateway 自己的周期发现（后台主循环发现页、孤儿收敛播种）只是重复确认表内身份，不是新入站；
@@ -1061,9 +1065,10 @@ _DISCOVERY_RECORD_SCOPE = contextvars.ContextVar("owner_registry_discovery_recor
 # 函数用途: 在作用域内把登记表 record 标为后台发现补登记，不推进规划器看到的 owner 活动时刻。
 @contextmanager
 def discovery_record_scope():
-    token = _DISCOVERY_RECORD_SCOPE.set(True)
+    records = _DiscoveryRecords()
+    token = _DISCOVERY_RECORD_SCOPE.set(records)
     try:
-        yield
+        yield records
     finally:
         _DISCOVERY_RECORD_SCOPE.reset(token)
 
@@ -1187,7 +1192,8 @@ class ActiveOwnerRegistry:
             if token and (not token[0] or token[0] > now):
                 return False
         self._recorded_at[key] = now
-        active = not settlement and soft_revision is None and not _DISCOVERY_RECORD_SCOPE.get()
+        discovery = _DISCOVERY_RECORD_SCOPE.get()
+        active = not settlement and soft_revision is None and discovery is None
         if active:
             self._activity_at[key] = self._recorded_at[key]
             self._planner_activity[key] = None
@@ -1207,6 +1213,9 @@ class ActiveOwnerRegistry:
             if existing is not None:
                 self._hard.move_to_end(key)  # LRU touch:最近活跃留到最后
                 return True
+            # 在原登记锁内统计新入表和软转硬；重访仍刷新 LRU 及退休重检时刻。
+            if discovery is not None:
+                discovery.seeded += 1
             self._soft.pop(key, None)  # 软 owner 升级为硬
             self._hard[key] = owner
             self._arrivals[key] = owner
@@ -1237,6 +1246,8 @@ class ActiveOwnerRegistry:
             self._soft_revisions.pop(key, None)
             self._unlisted.append(key)  # 未入表，时刻项留到下一次 record 开头删
             return False  # 登记表满 → 软活等下一轮(绝不挤硬)
+        if discovery is not None:
+            discovery.seeded += 1
         self._soft[key] = owner
         self._soft.move_to_end(key)
         return True

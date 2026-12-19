@@ -4544,9 +4544,11 @@ class SchedulerRepository(
 # LLM: queued带原wake或派发准入标记代表dispatched；claimed/running/waiting均未终结，不能靠时间猜完成。
 # 函数用途: 判断一条原运行是否已经占用job执行额度。
 def _run_holds_job(run):
-    return run["status"] != "queued" or bool(
-        run.get("wake_signal_id") or run.get("dispatch_reserved") or run.get("dispatch_admitted")
-    )
+    return run["status"] != "queued" or _has_dispatch(run)
+
+
+def _has_dispatch(run):
+    return bool(run.get("wake_signal_id") or run.get("dispatch_reserved") or run.get("dispatch_admitted"))
 
 
 # LLM: 复合规则按(job_id, rule_id)分车道，单规则job按(job_id, "")互斥；与_job_has_active_run粒度完全一致。
@@ -5395,25 +5397,6 @@ def _runner_liveness(run: dict[str, object]) -> str:
         return "unverifiable"
     relation = start_time_relation(recorded_start, current_start)
     return {"same": "alive", "different": "dead"}.get(relation, "unverifiable")
-
-
-# LLM: Build recovery updates from one owner-store snapshot; callers apply the returned patch under the existing store lock.
-# 函数用途: 挑出已过期且死亡证明成立的 run，给 recovery 与普通 claim 共用同一裁决。
-def _collect_expired_dead_runs(
-    runs: dict[str, object],
-    parse_run: Callable[[object], tuple[dict[str, object] | None, str]],
-    current: float,
-) -> dict[str, dict[str, object]]:
-    recovered: dict[str, dict[str, object]] = {}
-    for run_id, raw in runs.items():
-        run, _error = parse_run(raw)
-        if run is None:
-            continue
-        resolved = _resolve_expired_claim(run, current)
-        if resolved is None or resolved is run:
-            continue
-        recovered[run_id] = resolved
-    return recovered
 
 
 # LLM: Both ordinary claims and crash recovery must use this single expiry/death-proof decision; None means hold the old claim.

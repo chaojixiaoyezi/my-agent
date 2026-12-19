@@ -82,6 +82,7 @@ class DueOwner:
     owner_kind: str
     owner_id: str
     next_due_at: float
+    repeated: bool = False
 
 
 @dataclass(frozen=True)
@@ -334,7 +335,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
     def repair_due_projection_page(
         self, home_root: Path, *, now: float, limit: int, retry_delay: float, slice_seconds: float,
     ) -> float | None:
-        """仅分片复核仍由旧版写出的索引行，续点和失败退避留在同一索引。"""
+        """分片复核旧版写入或重复领取的索引行，续点和失败退避留在同一索引。"""
         from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
         from .repository import SchedulerRepository, SchedulerStateError
 
@@ -451,7 +452,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 conn.execute("BEGIN IMMEDIATE")
                 rows = conn.execute(
                     """
-                    SELECT provider, owner_kind, owner_id, next_due_at
+                    SELECT provider, owner_kind, owner_id, next_due_at, lease_until
                     FROM scheduler_due_owners
                     WHERE next_due_at <= ? AND lease_until <= ?
                     ORDER BY next_due_at, provider, owner_kind, owner_id
@@ -462,7 +463,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 if conservative_legacy and len(rows) < selected_limit:
                     # 投影修复在独立工位推进，旧错峰值仍能及时登记到原 owner 预约器。
                     rows.extend(conn.execute(
-                        "SELECT provider, owner_kind, owner_id, next_due_at FROM scheduler_due_owners "
+                        "SELECT provider, owner_kind, owner_id, next_due_at, lease_until FROM scheduler_due_owners "
                         "WHERE next_due_at > ? AND next_due_at <= ? AND lease_until <= ? "
                         "AND projection_at IS NOT updated_at "
                         "ORDER BY next_due_at, provider, owner_kind, owner_id LIMIT ?",
@@ -470,10 +471,13 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                          selected_limit - len(rows)),
                     ).fetchall())
                 if rows:
+                    # 到期提示先于原账发布，写者中断会留下看似同代的旧提示。只有上次
+                    # 租约已覆盖本次到期才交给原有的分片复核，领取线程不读 owner 账本。
                     conn.executemany(
                         """
                         UPDATE scheduler_due_owners
-                        SET lease_until = ?
+                        SET lease_until = ?,
+                            projection_at = CASE WHEN lease_until >= next_due_at THEN NULL ELSE projection_at END
                         WHERE provider = ? AND owner_kind = ? AND owner_id = ?
                         """,
                         [
@@ -502,6 +506,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 owner_kind=str(row["owner_kind"]),
                 owner_id=str(row["owner_id"]),
                 next_due_at=float(row["next_due_at"]),
+                repeated=row["lease_until"] >= row["next_due_at"],
             )
             for row in rows
         ]
