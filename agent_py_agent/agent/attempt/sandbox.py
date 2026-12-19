@@ -62,9 +62,10 @@ from ..path_access_policy import (
     macos_hidden_pattern,
     macos_host_alias_paths,
     macos_owner_prefix,
+    macos_persona_ancestor_patterns,
     macos_readonly_patterns,
     owner_home_containing,
-    persona_process_protected_paths,
+    persona_process_projection,
     persona_sandbox_root,
     resolve_protection_paths,
 )
@@ -678,24 +679,31 @@ def _custom_or_aliased(paths, declared):
 # 函数用途: 生成生产完整Seatbelt配置，不让规则数量随普通owner数量线性增长。
 def build_macos_sandbox_profile(spec: AttemptSandboxSpec) -> str:
     root = persona_sandbox_root(spec.owner_home, spec.protected_persona_root)
-    paths = _sandbox_persona_paths(root, all_owners=spec.full_access) if root is not None else ()
-    source_paths = frozenset(paths)
     agent = agent_home_root_for_owner(root) if root is not None else None
-    compact = spec.full_access and agent is not None and bool(spec.protected_write_patterns) and spec.foreground_admin_full_access is not True
+    full = spec.full_access and agent is not None
+    compact = full and bool(spec.protected_write_patterns) and spec.foreground_admin_full_access is not True
+    # 具体宿主投影可带额外 owner 声明；布局投影不展开为每个 owner 的路径。
+    declared = tuple(dict.fromkeys(
+        home for path in (*spec.protected_write_paths, *spec.hidden_paths)
+        if (home := owner_home_containing(path, agent)) is not None
+    )) if compact else ()
+    memo, items = _sandbox_persona_projection(root, all_owners=spec.full_access, declared_homes=declared)
+    paths = tuple(item.path for item in items)
     persona_rules: list[str] = []
     readonly_aliases: tuple[Path, ...] = ()
     hidden_aliases: tuple[Path, ...] = ()
-    if spec.foreground_admin_full_access is True and agent is not None:
-        homes = tuple(sorted({home for path in paths if (home := owner_home_containing(path, agent)) is not None
-            and home != agent / "owners" / "local" / "main"}))
-        readonly_aliases, hidden_aliases = macos_host_alias_paths(homes)
-    if compact:
-        homes = tuple(sorted({home for path in paths if (home := owner_home_containing(path, agent)) is not None}))
-        spec = _compact_macos_host_spec(spec, agent, homes)
-        readonly_aliases, hidden_aliases = macos_host_alias_paths(homes)
-        paths = tuple(path for path in paths if not _default_owner_persona_path(path, agent))
-        pattern = f"^{macos_owner_prefix(agent)}/(SOUL\\.md|USER\\.md|AGENTS\\.md|persona)(/|$)"
-        persona_rules = _pattern_write_denies((pattern,))
+    if memo is not None:
+        persona_rules = _macos_persona_rules(agent, compact=compact)
+        if compact:
+            spec = _compact_macos_host_spec(spec, agent, declared)
+            explicit = {root, *memo.process_homes}
+            paths = tuple(item.path for item in items if item.path.parent in explicit or item.identity
+                          or item.configuration or item.path.is_symlink())
+        if compact or spec.foreground_admin_full_access is True:
+            homes = dict.fromkeys((*memo.macos_alias_homes, *memo.process_homes, *declared))
+            if spec.foreground_admin_full_access is True:
+                homes.pop(agent / "owners/local/main", None)
+            readonly_aliases, hidden_aliases = macos_host_alias_paths(tuple(homes))
     base = AttemptExecutionSandbox._macos_profile(
         attempt_view=spec.attempt_view, staging=spec.staging_root, shared=spec.shared_workspace,
         write_roots=spec.extra_write_roots, full_access=spec.full_access,
@@ -710,7 +718,7 @@ def build_macos_sandbox_profile(spec: AttemptSandboxSpec) -> str:
         spec = replace(spec, hidden_paths=hidden)
         persona_rules.extend(_pattern_write_denies(macos_readonly_patterns(agent, root)))
     write_denies = [*_readonly_path_denies((*readonly, *readonly_aliases)), *_readonly_path_denies(paths), *persona_rules]
-    if (root is not None and any(path.is_file() for path in paths)) or compact:
+    if full or any(path.is_file() for path in paths):
         write_denies.append("(deny file-link)")
     rules = (base, *_spec_rules(spec, persona_paths=(*paths, *readonly_aliases, *hidden_aliases),
                                write_denies=tuple(write_denies)), *_hidden_path_rules(hidden_aliases))
@@ -719,12 +727,21 @@ def build_macos_sandbox_profile(spec: AttemptSandboxSpec) -> str:
         if spec.credential_file is not None
         else None
     )
+    source_key = _persona_projection_key(memo, items)
     key = (spec.attempt_view.resolve(strict=False), root.resolve(strict=False) if root is not None else None,
-           tuple(path.resolve(strict=False) for path in spec.extra_write_roots), spec.network_access, cred_key)
+           tuple(path.resolve(strict=False) for path in spec.extra_write_roots), spec.network_access, cred_key, source_key)
     profile = _cached_macos_profile(key, rules)
-    if root is not None and source_paths != frozenset(_sandbox_persona_paths(root, all_owners=spec.full_access)):
+    current = _sandbox_persona_projection(root, all_owners=spec.full_access, declared_homes=declared)
+    if source_key != _persona_projection_key(*current):
         raise SandboxUnavailableError("SANDBOX_UNAVAILABLE: PATH_AGENTS_SOURCE_PROTECTION_INVALID: changed protection")
     return profile
+
+
+def _persona_projection_key(memo, items):
+    # 单 owner 沿用路径集合比较。全权档还要防止普通 owner 变更以及路径相同但来源换代。
+    if memo is None:
+        return frozenset(item.path for item in items)
+    return memo.stamp, items
 
 
 # LLM: 只替换本次已核验owner的标准声明；自定义保护和canonical别名保留，固定正则覆盖未来owner，不再枚举。
@@ -749,11 +766,12 @@ def _compact_macos_host_spec(spec: AttemptSandboxSpec, agent: Path, homes: tuple
     return replace(spec, **changes)
 
 
-# LLM: 只识别可由固定regex覆盖的规范owner默认名称；任意名来源不得据前缀丢弃。
-# 函数用途: 判断一个已经安全核验的路径能否由统一人格规则替代。
-def _default_owner_persona_path(path: Path, agent: Path) -> bool:
-    home = owner_home_containing(path, agent)
-    return home is not None and path in tuple(home / name for name in ("SOUL.md", "USER.md", "AGENTS.md", "persona"))
+def _macos_persona_rules(agent: Path, *, compact: bool) -> list[str]:
+    pattern = rf"^{macos_owner_prefix(agent)}/(SOUL\.md|USER\.md|AGENTS\.md|persona)(/|$)"
+    rules = _pattern_write_denies((pattern,))
+    if not compact:  # 紧凑的宿主投影自身已经包含这组目录规则。
+        rules.extend(_pattern_write_denies(macos_persona_ancestor_patterns(agent), directories=True))
+    return rules
 
 
 def _macos_owner_read_scope(spec: AttemptSandboxSpec) -> tuple[Path, Path] | None:
@@ -961,9 +979,14 @@ def _hidden_path_rules(paths: tuple[Path, ...]) -> list[str]:
 def _persona_file_literal_denies(protected_persona_root: Path | None, *, all_owners: bool = False) -> list[str]:
     if protected_persona_root is None:
         return []
-    paths = _sandbox_persona_paths(protected_persona_root, all_owners=all_owners)
-    links = ["(deny file-link)"] if any(path.is_file() for path in paths) else []
-    return [*_readonly_path_denies(paths), *links]
+    memo, items = _sandbox_persona_projection(protected_persona_root, all_owners=all_owners)
+    paths = tuple(item.path for item in items)
+    rules = _readonly_path_denies(paths)
+    if memo is not None:
+        rules.extend(_macos_persona_rules(memo.owners.parent, compact=False))
+    if memo is not None or any(path.is_file() for path in paths):
+        rules.append("(deny file-link)")
+    return rules
 
 
 # LLM: 要求断网时，平台沙箱本身可用还不够，必须真能隔离网络：Linux 实跑一次 bwrap --unshare-net（容器里缺 NET_ADMIN
@@ -1360,7 +1383,10 @@ def _ancestor_write_denies(spec: AttemptSandboxSpec, *, persona_paths: tuple[Pat
     root = persona_sandbox_root(spec.owner_home, spec.protected_persona_root)
     persona = [root] if root is not None else []
     if root is not None:
-        protected.extend(persona_paths if persona_paths is not None else _sandbox_persona_paths(root, all_owners=spec.full_access))
+        if persona_paths is None:
+            _, items = _sandbox_persona_projection(root, all_owners=spec.full_access)
+            persona_paths = tuple(item.path for item in items)
+        protected.extend(persona_paths)
     resolved = resolve_protection_paths(tuple(Path(path) for path in (*protected, *persona)))
     ancestors = {parent for path in resolved for parent in path.parents}
     ancestors.update(Path(path).resolve(strict=False) for path in persona)
@@ -1594,12 +1620,14 @@ __all__ = [
 
 # LLM: sandbox异常沿既有SANDBOX_UNAVAILABLE链返回；不得捕获投影失败后改用空列表或宿主执行。
 # 函数用途: 安全读取人格保护路径并拒绝无法按路径约束的文件别名。
-def _sandbox_persona_paths(root: Path, *, all_owners: bool = False) -> tuple[Path, ...]:
+def _sandbox_persona_projection(root: Path | None, *, all_owners: bool, declared_homes: tuple[Path, ...] = ()):
+    if root is None:
+        return None, ()
     try:
-        paths = persona_process_protected_paths(root, all_owners=all_owners)
-        if any(path.is_file() and path.stat().st_nlink != 1 for path in paths):
+        memo, items = persona_process_projection(root, all_owners=all_owners, declared_homes=declared_homes)
+        if any(item.path.is_file() and item.path.stat().st_nlink != 1 for item in items):
             raise AgentsSourceProtectionError("persona hardlink")
-        return paths
+        return memo, items
     except (AgentsSourceProtectionError, OSError, RuntimeError) as error:
         raise SandboxUnavailableError("SANDBOX_UNAVAILABLE: PATH_AGENTS_SOURCE_PROTECTION_INVALID") from error
 

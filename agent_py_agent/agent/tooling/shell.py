@@ -901,17 +901,12 @@ def _sandbox_exec(
         if anchor.is_dir():
             # 先恢复原声明的私有挂载点，再取按存在性过滤的隐藏投影；内部链接仍须拒绝。
             ensure_private_dir(anchor.joinpath(*PRIVATE_INTERACTIONS_OWNER_PARTS), canonical_root=anchor)
-    grant = (
-        host_policy.foreground_admin_full_access is True
-        and not owner_text
-        and not host_policy.exact_read_scope
-        and credential_file is None
-    )
-    host_paths = _host_sandbox_paths_for(owner_text, persona_text, foreground_admin_full_access=grant)
-    # Full Access is the absence of an owner wall. Persona and control metadata remain more
-    # specific read-only overlays; they must not silently downgrade the rest of the filesystem.
-    # Credentialed subprocesses always enforce strict read-only workspace + private scratch write root.
-    full_access = (not owner_text) and credential_file is None
+    # 携卡及精确读合同仍需要完整的只读底图，只有真正的 Full Access 才能使用布局规则。
+    full_access = not owner_text and credential_file is None
+    layout_access = full_access and not host_policy.exact_read_scope
+    grant = host_policy.foreground_admin_full_access is True and layout_access
+    host_paths = _host_sandbox_paths_for(owner_text, persona_text, full_access=layout_access,
+                                         foreground_admin_full_access=grant)
     if full_access:
         from ..user_space.owner_access import apply_other_owner_home_policy
 
@@ -947,7 +942,7 @@ def _sandbox_exec(
                   for path in host_paths.readonly),
         write_scope_denied_roots=protection.denied_roots,
         implicit_attempt_write_roots=write_roots is None and not host_policy.exact_read_scope,
-        full_access=full_access and not host_policy.exact_read_scope,
+        full_access=layout_access,
         foreground_admin_full_access=grant,
         # 精确读合同必须进入平台沙箱；不能因本地管理员或宽 cwd 退回 owner 全读。
         read_only_root=host_policy.exact_read_scope,
@@ -989,7 +984,7 @@ def _sandbox_exec(
 
 # LLM: 只从规范owner锚点推导数据根；非规范布局沿旧语义返回空集合，不增加_sandbox_exec参数。
 # 函数用途: 一次准备获取全部宿主路径保护。
-def _host_sandbox_paths_for(owner_text: str, persona_text: str, *, foreground_admin_full_access: bool = False):
+def _host_sandbox_paths_for(owner_text: str, persona_text: str, *, full_access: bool, foreground_admin_full_access: bool):
     from ..path_access_policy import HostSandboxPaths, agent_home_root_for_owner, host_sandbox_paths
 
     if (
@@ -1014,7 +1009,8 @@ def _host_sandbox_paths_for(owner_text: str, persona_text: str, *, foreground_ad
     if agent_home is None:
         return HostSandboxPaths()
     owner = Path(owner_text).expanduser().resolve(strict=False) if owner_text else None
-    return host_sandbox_paths(agent_home, owner, system=sys.platform, foreground_admin_full_access=foreground_admin_full_access)
+    return host_sandbox_paths(agent_home, owner, system=sys.platform, compact=full_access,
+                              foreground_admin_full_access=foreground_admin_full_access)
 
 
 # LLM: H2：模型命令看不到宿主托管存储（唯一声明 path_access_policy.HOST_MANAGED_OWNER_STORE_PARTS）。owner 隔离时只盖本 owner 的

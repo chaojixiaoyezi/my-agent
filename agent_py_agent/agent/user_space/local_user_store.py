@@ -14,6 +14,7 @@ from ..common.nofollow_fs import (
     read_bytes_beneath,
     write_bytes_atomic_beneath,
 )
+from ..path_access_policy import persona_sources_changed
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.owner_context import reject_constant, unique_object, validate_local_user_id
 from .owner_resolver import OwnerIdentity, resolve_owner_home
@@ -244,6 +245,9 @@ class LocalUserStore:
             suspended = "disabled" if record["provision"].get("phase") == "committed" else "provision_failed"
             record = {**record, "user": {**record["user"], "status": suspended}}
         self.write_json(("local_users", f"{uid}.json"), record)
+        # 首个账号在建立 owners 之前就会登记，此时没有可复用的人格来源。
+        if (self.root / "owners").is_dir():
+            persona_sources_changed(self.root / "owners/local" / uid)
 
     # LLM: 操作锁在用户锁外，二者均在quota/JSON锁外；不在锁内等待模型、批准或进程。
     # 函数用途: 用现有跨线程跨进程锁保护短用户事务。

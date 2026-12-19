@@ -21,6 +21,7 @@ from ..common.nofollow_fs import (
     write_bytes_atomic_beneath,
 )
 from ..common.path_segments import safe_path_segment
+from ..path_access_policy import persona_sources_changed
 from ..plugin_host.errors import HostAPIError
 from .local_user_lifecycle import now_utc
 from .local_user_store import LocalUserStore
@@ -200,6 +201,9 @@ class _GovernanceControl:
     # 函数用途: 保存控制数据并为目标用户投影可见副本。
     def write(self, name: tuple[str, ...], value: dict, mirror: tuple[str, ...] | None = None) -> None:
         self.store.write_json((*self.prefix, *name), value)
+        # admin_locked 由权威策略决定。镜像即使写失败，旧进程也必须看到已提交的变化。
+        if name == ("governance_policy.json",):
+            persona_sources_changed(self.store.root.joinpath(*self.owner_prefix))
         _invalidate_compact_policy_cache(self.store.root)
         if mirror is not None:
             try:
