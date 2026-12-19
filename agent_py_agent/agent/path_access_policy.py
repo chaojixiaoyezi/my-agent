@@ -2052,18 +2052,296 @@ def _persona_owner_directories(directory: Path) -> tuple[Path, ...]:
     return tuple(path for path in children if path.is_dir())
 
 
-# LLM: 配置或全owner枚举不可读时不能猜任意文件名并放行；只拒写且无配置持久副作用。
+# LLM: 配置或全owner枚举不可读时不能猜任意文件名并放行；只拒写且无配置持久副作用。单owner仍按原判定逐次重核；
+#   Full Access（owner_home为None）只挑与本次目标相关的owner逐次重核，代价不随owner总数增长，见_full_access_persona_decision。
 # 函数用途: 为通用路径门返回人格或来源拒写结果，普通业务路径返回None。
 def persona_write_decision(path: Path, agent_home_root: Path, owner_home: Path | None = None) -> PathAccessDecision | None:
+    if owner_home is None:
+        return _full_access_persona_decision(Path(path), Path(agent_home_root))
+    return _persona_home_write_decision(path, owner_home)
+
+
+# LLM: 备忘不保存任何放行或拒写结论，只记下哪些owner的保护可能落在自己home之外：有来源配置、默认人格节点是符号链接、
+#   投影出错（每次仍走单owner原判定，修好即自愈）；默认人格节点有多个硬链接时记inode到owner；枚举出错的布局项单列。
+#   值不可变，按数据根整份替换，不加锁：并发重建得到同样结果，旧印记的备忘会在下一次写时再重建。
+# 类用途: 一个数据根下Full Access人格保护的owner备忘。
+@dataclass(frozen=True, eq=False)
+class _PersonaOwnerMemo:
+    stamp: tuple[int, ...] | None
+    owners: Path
+    special: tuple[Path, ...]
+    linked: dict[tuple[int, int], Path]
+    offenders: tuple[tuple[str, Path], ...]
+
+
+_persona_owner_memos: dict[Path, _PersonaOwnerMemo] = {}
+
+
+# LLM: owner 12-18「不要有O(N)那些」：每次写只看local/main、目标所在owner、备忘里的特殊owner、目标是布局上层时其下第一个owner、
+#   目标与某owner默认人格节点同inode时的那个owner，各走一次原单owner判定；备忘在<root>/owners的设备/inode/mtime/ctime变化时重建，
+#   来源仓库提交配置后由persona_sources_changed改这个时间。经owners目录别名（如macOS /System/Volumes/Data）写入时先映射回数据根。
+#   已知差异：不经产品代码手工改别的owner的agents_source.json、人格符号链接或新建硬链接，要到下一次来源提交或进程重启才被看到。
+# 函数用途: Full Access写入的人格保护判定，普通业务路径返回None。
+def _full_access_persona_decision(path: Path, root: Path) -> PathAccessDecision | None:
     try:
-        homes = (owner_home,) if owner_home is not None else _persona_owner_homes(agent_home_root)
+        memo = _current_persona_owner_memo(root)
+        if memo.offenders:
+            return PathAccessDecision(False, "PATH_AGENTS_SOURCE_PROTECTION_INVALID", "无法安全枚举人格保护范围", str(root))
+        candidate = _persona_alias_candidate(path, memo)
+        homes = _persona_relevant_homes(candidate, memo)
     except (AgentsSourceProtectionError, OSError, RuntimeError):
-        return PathAccessDecision(False, "PATH_AGENTS_SOURCE_PROTECTION_INVALID", "无法安全枚举人格保护范围", str(agent_home_root))
+        return PathAccessDecision(False, "PATH_AGENTS_SOURCE_PROTECTION_INVALID", "无法安全枚举人格保护范围", str(root))
     for home in homes:
-        decision = _persona_home_write_decision(path, home)
+        decision = _persona_home_write_decision(candidate, home)
         if decision is not None:
             return decision
     return None
+
+
+# LLM: 印记在枚举前取，枚举途中有来源提交时下一次写会因印记不同再重建；枚举错误项全部修好时也重建，仍在则保留备忘由调用方拒写。
+# 函数用途: 取得数据根当前可用的owner备忘，必要时重建。
+def _current_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
+    stamp = _persona_owners_stamp(root / "owners")
+    memo = _persona_owner_memos.get(root)
+    if memo is None or memo.stamp != stamp or (
+            memo.offenders and not any(_persona_offender_stands(kind, path) for kind, path in memo.offenders)):
+        memo = _build_persona_owner_memo(root, stamp)
+        _persona_owner_memos[root] = memo
+    return memo
+
+
+# LLM: 只取owners目录自身的设备、inode与时间；新owner建在更深层不改它，那些owner的保护都在自己home内，由逐次重核覆盖。
+# 函数用途: 返回<root>/owners的变化印记，目录不存在返回None。
+def _persona_owners_stamp(owners: Path) -> tuple[int, ...] | None:
+    try:
+        info = os.stat(owners)
+    # absent: 没有owners目录就还没有任何owner；目录建出时印记变化，备忘随之重建。
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+
+
+# LLM: 与_persona_owner_homes同一严格规则；符号链接owner或非目录布局层记为错误项而不中断，调用方据此拒写。每个owner只lstat
+#   默认节点与配置（约5次），仅有配置、符号链接节点或投影出错的owner进入special。
+# 函数用途: 一次枚举全部owner并建立备忘。
+def _build_persona_owner_memo(root: Path, stamp: tuple[int, ...] | None) -> _PersonaOwnerMemo:
+    owners = Path(os.path.realpath(root / "owners"))
+    offenders: list[tuple[str, Path]] = []
+    special: list[Path] = []
+    linked: dict[tuple[int, int], Path] = {}
+    main = owners / "local/main"
+    homes = [main] if main.is_dir() else []
+    homes.extend(path for path in _persona_memo_directories(owners / "local", offenders) if path.name not in {"main", "users"})
+    homes.extend(_persona_memo_directories(owners / "local/users", offenders))
+    for provider in _persona_memo_directories(owners / "providers", offenders):
+        for scope in ("users", "groups"):
+            homes.extend(_persona_memo_directories(provider / scope, offenders))
+    for home in homes:
+        _classify_persona_owner(home, special, linked)
+    return _PersonaOwnerMemo(stamp, owners, tuple(special), linked, tuple(offenders))
+
+
+# LLM: 规则同_persona_owner_directories：缺目录为空，非目录或读不了的布局层、符号链接的owner目录记为错误项；scandir用d_type，
+#   不对每个子项另做stat。
+# 函数用途: 列出一层布局下的owner目录并收集错误项。
+def _persona_memo_directories(directory: Path, offenders: list[tuple[str, Path]]) -> list[Path]:
+    try:
+        info = directory.lstat()
+    # absent: 布局层不存在就没有这一层的owner。
+    except FileNotFoundError:
+        return []
+    if not stat.S_ISDIR(info.st_mode):
+        offenders.append(("layout", directory))
+        return []
+    found: list[Path] = []
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not _canonical_owner_segment(entry.name):
+                    continue
+                if entry.is_symlink():
+                    offenders.append(("owner", Path(entry.path)))
+                elif entry.is_dir():
+                    found.append(Path(entry.path))
+    except OSError:
+        offenders.append(("layout", directory))
+    return found
+
+
+# LLM: 错误项仍在才拒写：owner项仍是符号链接；布局项仍非目录或仍读不了。项已删除按修好处理，交给重建按现状枚举。
+# 函数用途: 复核一个枚举错误项是否仍然存在。
+def _persona_offender_stands(kind: str, path: Path) -> bool:
+    try:
+        info = os.lstat(path)
+    # absent: 出错的布局项已不存在，重建时按现状枚举。
+    except FileNotFoundError:
+        return False
+    if kind == "owner":
+        return stat.S_ISLNK(info.st_mode)
+    if not stat.S_ISDIR(info.st_mode):
+        return True
+    os.scandir(path).close()
+    return False
+
+
+# LLM: special的owner每次写都走原单owner判定，坏配置照旧拒写、修好即恢复；默认节点多硬链接只记inode，按需再走原判定确认。
+# 函数用途: 判定一个owner是否需要逐次重核，并收集其默认人格节点的硬链接inode。
+def _classify_persona_owner(home: Path, special: list[Path], linked: dict[tuple[int, int], Path]) -> None:
+    try:
+        snapshot = _persona_protection_snapshot(home)
+    except AgentsSourceProtectionError:
+        special.append(home)
+        return
+    if any(item.configuration for item in snapshot):
+        special.append(home)
+        return
+    for name in _PERSONA_PROTECTION_NAMES:
+        try:
+            info = os.lstat(home / name)
+        # absent: 缺的默认节点按路径保护，在owner自己的home内，由逐次重核覆盖。
+        except FileNotFoundError:
+            continue
+        except OSError:
+            special.append(home)
+            return
+        if stat.S_ISLNK(info.st_mode):
+            special.append(home)
+            return
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            linked[(info.st_dev, info.st_ino)] = home
+
+
+# LLM: 目标不在数据根内也不是其上层时，逐级看现存祖先是否就是owners目录（同设备同inode），是则把目标映射到数据根下的写法；
+#   代价是路径深度，与owner数无关。不存在或无权查看的祖先不可能被本进程用来写入，跳过。
+# 函数用途: 把经目录别名写数据根的路径映射回规范路径。
+def _persona_alias_candidate(path: Path, memo: _PersonaOwnerMemo) -> Path:
+    if memo.stamp is None or _relative_folded(path, memo.owners) is not None or _relative_folded(memo.owners, path) is not None:
+        return path
+    for ancestor in (path, *path.parents):
+        try:
+            info = os.stat(ancestor)
+        # absent: 不存在或无权查看的路径段不可能是本进程可用的owners别名，继续看上一级。
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            continue
+        if (info.st_dev, info.st_ino) == memo.stamp[:2]:
+            return memo.owners.joinpath(*path.parts[len(ancestor.parts):])
+    return path
+
+
+# LLM: 顺序与原全量枚举一致地先看local/main；其余只按布局取目标所在owner、布局上层下的第一个owner和同inode的owner，去重后返回。
+# 函数用途: 返回本次写入需要逐个走原单owner判定的owner home。
+def _persona_relevant_homes(candidate: Path, memo: _PersonaOwnerMemo) -> tuple[Path, ...]:
+    parts = _relative_folded(candidate, memo.owners)
+    main = memo.owners / "local/main"
+    homes = [main] if main.is_dir() else []
+    owner = _persona_candidate_home(candidate, parts)
+    if owner is not None:
+        homes.append(owner)
+    homes.extend(memo.special)
+    if parts is None and _relative_folded(memo.owners, candidate) is not None:
+        homes.append(_persona_first_home(memo.owners, ()))
+    elif parts is not None and owner is None:
+        homes.append(_persona_first_home(candidate, parts))
+    if memo.linked:
+        homes.append(_persona_linked_home(candidate, memo.linked))
+    unique: dict[tuple[str, ...], Path] = {}
+    for home in homes:
+        if home is not None:
+            unique.setdefault(tuple(part.casefold() for part in home.parts), home)
+    return tuple(unique.values())
+
+
+# LLM: 与owner_home_containing同一布局，但local/users本身是容器不是owner；只认规范段名且确为真实目录的owner，同原枚举。
+# 函数用途: 返回目标路径所在的owner home，不在任何owner里返回None。
+def _persona_candidate_home(candidate: Path, parts: tuple[str, ...] | None) -> Path | None:
+    if parts is None or len(parts) < 2:
+        return None
+    if parts[0] == "local":
+        depth = 3 if parts[1] == "users" else 2
+    elif parts[0] == "providers" and len(parts) >= 4 and parts[2] in {"users", "groups"} and _canonical_owner_segment(parts[1]):
+        depth = 4
+    else:
+        return None
+    if len(parts) < depth or not _canonical_owner_segment(parts[depth - 1]):
+        return None
+    home = _prefix_of(candidate, parts, depth)
+    if depth == 2 and parts[1] == "main":
+        return home if home.is_dir() else None
+    try:
+        info = os.lstat(home)
+    # absent: owner目录不存在时原全量枚举里也没有它，目标不属于任何owner。
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    return home if stat.S_ISDIR(info.st_mode) else None
+
+
+# LLM: 目标是数据根、owners或布局容器本身时，原判定因其下任一owner的人格节点而拒写；这里只找第一个owner，scandir读到即停。
+# 函数用途: 返回布局容器下的第一个owner home，没有返回None。
+def _persona_first_home(directory: Path, parts: tuple[str, ...]) -> Path | None:
+    if parts == ():
+        return _persona_first_home(directory / "local", ("local",)) or _persona_first_home(directory / "providers", ("providers",))
+    if parts == ("local",):
+        main = directory / "main"
+        if main.is_dir():
+            return main
+        return _persona_first_child(directory, {"main", "users"}) or _persona_first_child(directory / "users", set())
+    if parts == ("local", "users"):
+        return _persona_first_child(directory, set())
+    if parts == ("providers",):
+        try:
+            entries = os.scandir(directory)
+        # absent: providers层不存在就没有平台owner。
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        with entries:
+            for entry in entries:
+                if _canonical_owner_segment(entry.name) and entry.is_dir(follow_symlinks=False):
+                    home = _persona_first_home(Path(entry.path), ("providers", entry.name.casefold()))
+                    if home is not None:
+                        return home
+        return None
+    if parts[0] == "providers" and _canonical_owner_segment(parts[1]) and len(parts) == 2:
+        return _persona_first_child(directory / "users", set()) or _persona_first_child(directory / "groups", set())
+    if parts[0] == "providers" and _canonical_owner_segment(parts[1]) and len(parts) == 3 and parts[2] in {"users", "groups"}:
+        return _persona_first_child(directory, set())
+    return None
+
+
+# LLM: 规范段名、非符号链接的真实目录才算owner，与原枚举一致；读到第一个就停。
+# 函数用途: 返回一层布局下的第一个owner目录。
+def _persona_first_child(directory: Path, skip: set[str]) -> Path | None:
+    try:
+        entries = os.scandir(directory)
+    # absent: 这一层不存在就没有owner。
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    with entries:
+        for entry in entries:
+            if entry.name not in skip and _canonical_owner_segment(entry.name) and entry.is_dir(follow_symlinks=False):
+                return Path(entry.path)
+    return None
+
+
+# LLM: 只在备忘里有多硬链接的默认节点时调用：目标是同inode的普通文件才返回那个owner，再由原单owner判定确认。
+# 函数用途: 返回与目标同inode的默认人格节点所属owner。
+def _persona_linked_home(candidate: Path, linked: dict[tuple[int, int], Path]) -> Path | None:
+    try:
+        info = os.stat(candidate)
+    # absent: 不存在的目标不会是任何已有人格节点的硬链接。
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+        return linked.get((info.st_dev, info.st_ino))
+    return None
+
+
+# LLM: 来源仓库每次提交agents_source.json之后调用（只此一处写配置）；只改<root>/owners的时间，不写新文件、不改内容，
+#   各进程的Full Access人格备忘在下一次写时据此重建。不在规范owner布局下的home没有备忘可刷新。
+# 函数用途: 通知人格保护备忘某个owner的来源配置已经变化。
+def persona_sources_changed(owner_home: Path) -> None:
+    root = agent_home_root_for_owner(owner_home)
+    if root is not None:
+        os.utime(root / "owners")
 
 
 # LLM: 已有严格FD；最多512KiB+1判断超限，不无界读，不静默裁剪，返回只读保护投影的原字节。

@@ -4,6 +4,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+from ..path_access_policy import persona_sources_changed
 from ._agents_contract_fields import AgentsContractError
 from .agents_source_contract import validate_source_snapshot
 from .agents_source_files import read_source_bytes, write_control_json
@@ -39,6 +40,8 @@ def set_source_locked(repo, kind, locator, context):
         if _proposed_identity(repo, proposed) != identity:
             raise AgentsContractError("AGENTS_SOURCE_IDENTITY_CHANGED", "locator")
         write_control_json(repo.owner_home, repo.config_path.name, record)
+        # 配置已落盘后才通知，Full Access人格保护备忘在下一次写时按新配置重建；先通知会让并发重建读到旧配置。
+        persona_sources_changed(repo.owner_home)
     repo.commit_file(commit)
     return proposed
 
