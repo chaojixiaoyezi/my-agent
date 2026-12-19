@@ -74,7 +74,10 @@ def test_foreground_returns_actionable_error_then_heals(owner, monkeypatch):
         with pytest.raises(quota.OwnerQuotaUnavailable) as result, enforcer.admission() as admission:
             admission.check([quota.OwnerQuotaChange(target, 2)])
         assert result.value.reason_code == "quota_unlistable:EACCES"
-        assert "workspace/day" in str(result.value)
+        assert str(result.value) == (
+            "无法核实 workspace/day 的用量（quota_unlistable:EACCES）。"
+            "本次新增空间未获准；后续维护会自动重新核对。"
+        )
     _finish(owner)
     with enforcer.reserve([quota.OwnerQuotaChange(target, 2)]):
         target.write_text("ok")

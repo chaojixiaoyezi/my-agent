@@ -468,7 +468,7 @@ class OwnerQuotaAdmission:
                     problem = cursor['unlistable'][0] if cursor.get('unlistable') else cursor['drift']
                     raise OwnerQuotaUnavailable(
                         f"无法核实 {problem['path']} 的用量（{problem['reason']}）。"
-                        "请确认该位置可读；目录可读且写入稳定后，维护会自动重新核对。",
+                        "本次新增空间未获准；后续维护会自动重新核对。",
                         reason_code=problem['reason'])
                 raise OwnerQuotaUnavailable('owner usage reconciliation pending; growth refused', reason_code='reconciliation_pending')
         used = total if complete else ledger['used_bytes'] if authoritative or bounded or permanent_pending else max(ledger['used_bytes'], self._enforcer.max_bytes)
@@ -2228,6 +2228,8 @@ def _scan_new_quota_subtree(root, rel, pass_state):
         iterator.close()
     if state.get('unlistable'):
         pass_state.setdefault('unlistable', {}).update(state['unlistable'])
+    if 'drift' in state:
+        pass_state['drift'] = state['drift']
     if state.get('metadata_complete') is not True or state.get('scan_rows'):
         return None
     return used, inodes, state.get('dir_stamps') or {}
@@ -2867,7 +2869,11 @@ def _quota_sorted_stat(root, parts, name):
 def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=None):
     try:
         if len(parts) > 64:
-            raise OwnerQuotaUnavailable('quota traversal depth exceeded')
+            if state is None:
+                raise OwnerQuotaUnavailable('quota traversal depth exceeded')
+            state['drift'] = {'path': '/'.join(parts), 'reason': 'quota_drift:traversal_depth_exceeded'}
+            _drop_quota_metadata(state, invalidated=True)
+            return
         prefix = '/'.join(parts) + '/' if parts else ''
         if state is not None and '/'.join(parts) in state.get('unlistable', {}):
             return  # 此轮已记录且置脏；跨片只走后继，下一轮再量。
