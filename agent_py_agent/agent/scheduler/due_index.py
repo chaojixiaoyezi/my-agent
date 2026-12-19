@@ -82,7 +82,7 @@ class DueOwner:
     owner_kind: str
     owner_id: str
     next_due_at: float
-    repeated: bool = False
+    recheck_projection: bool = False
 
 
 @dataclass(frozen=True)
@@ -428,6 +428,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         lease_seconds: float = 30.0,
         slow_seconds: float | None = None,
         conservative_legacy: bool = False,
+        observe_claim=None,
     ) -> list[DueOwner]:
         current = float(time.time() if now is None else now)
         selected_limit = max(1, min(int(limit or 1), 1024))
@@ -452,7 +453,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 conn.execute("BEGIN IMMEDIATE")
                 rows = conn.execute(
                     """
-                    SELECT provider, owner_kind, owner_id, next_due_at, lease_until
+                    SELECT provider, owner_kind, owner_id, next_due_at, updated_at, lease_until
                     FROM scheduler_due_owners
                     WHERE next_due_at <= ? AND lease_until <= ?
                     ORDER BY next_due_at, provider, owner_kind, owner_id
@@ -463,28 +464,34 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 if conservative_legacy and len(rows) < selected_limit:
                     # 投影修复在独立工位推进，旧错峰值仍能及时登记到原 owner 预约器。
                     rows.extend(conn.execute(
-                        "SELECT provider, owner_kind, owner_id, next_due_at, lease_until FROM scheduler_due_owners "
+                        "SELECT provider, owner_kind, owner_id, next_due_at, updated_at, lease_until FROM scheduler_due_owners "
                         "WHERE next_due_at > ? AND next_due_at <= ? AND lease_until <= ? "
                         "AND projection_at IS NOT updated_at "
                         "ORDER BY next_due_at, provider, owner_kind, owner_id LIMIT ?",
                         (current, current + _LEGACY_MONITOR_JITTER_WINDOW_SECONDS, current,
                          selected_limit - len(rows)),
                     ).fetchall())
-                if rows:
-                    # 到期提示先于原账发布，写者中断会留下看似同代的旧提示。只有上次
-                    # 租约已覆盖本次到期才交给原有的分片复核，领取线程不读 owner 账本。
+                claimed = []
+                updates = []
+                for row in rows:
+                    key = row["provider"], row["owner_kind"], row["owner_id"]
+                    due = row["next_due_at"]
+                    until = min(lease_until, current + 1.0) if due > current else lease_until
+                    # 只比对上一租约的内存回执，不在领取路径打开任何 owner 文件。
+                    recheck = (observe_claim is not None and due <= current and observe_claim(
+                        key, (due, row["updated_at"], row["lease_until"]), until,
+                    ))
+                    claimed.append(DueOwner(*key, due, recheck))
+                    updates.append((until, recheck, *key))
+                if updates:
                     conn.executemany(
                         """
                         UPDATE scheduler_due_owners
                         SET lease_until = ?,
-                            projection_at = CASE WHEN lease_until >= next_due_at THEN NULL ELSE projection_at END
+                            projection_at = CASE WHEN ? THEN NULL ELSE projection_at END
                         WHERE provider = ? AND owner_kind = ? AND owner_id = ?
                         """,
-                        [
-                            (min(lease_until, current + 1.0) if row["next_due_at"] > current else lease_until,
-                             row["provider"], row["owner_kind"], row["owner_id"])
-                            for row in rows
-                        ],
+                        updates,
                     )
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
@@ -500,16 +507,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                     owner=(str(row["provider"]), str(row["owner_kind"]), str(row["owner_id"])),
                     age=current - float(row["next_due_at"]), threshold=slow_seconds, due_index=True,
                 )
-        return [
-            DueOwner(
-                provider=str(row["provider"]),
-                owner_kind=str(row["owner_kind"]),
-                owner_id=str(row["owner_id"]),
-                next_due_at=float(row["next_due_at"]),
-                repeated=row["lease_until"] >= row["next_due_at"],
-            )
-            for row in rows
-        ]
+        return claimed
 
     # 函数用途: 受控修复旧账到期投影，保留迁移语义并及时释放SQLite连接。
     def repair_legacy_owner_ledgers(self, owners_dir: str | Path) -> dict[str, int | bool]:

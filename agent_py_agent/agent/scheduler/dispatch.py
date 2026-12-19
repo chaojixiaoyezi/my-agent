@@ -452,6 +452,7 @@ class SchedulerTickProgress:
 
     def run(self, service, *, now, deadline, limit, notify, ready_wake_ids, direct_history=False):
         repo = service.repository
+        self.completed_empty = False
         idle = self._try_idle_fast_path(service, repo, now=now)
         # 规划线程只做异步投递，不能被本 owner 的准入核验拖到片末。车道自己回填时先派发。
         planner_repair = None if direct_history else getattr(service, "_gateway_history_repair", None)
@@ -599,6 +600,12 @@ class SchedulerTickProgress:
                     return
         if self.phase == len(operations):
             self.phase = 0
+            # 只用本轮已经读到的原账作证。中途让出、预算用尽、已准备但未挂接都不算空拍。
+            if (not self.pending() and not self.cancel_retries and not self.settle_retries
+                    and not ready_wake_ids and isinstance(repo, SchedulerRepository)
+                    and (supervisor is None or supervisor.future is None)):
+                source = repo._bounded_store_source
+                self.completed_empty = idle or (source is not None and not source.store["runs"])
             if not idle and not self.pending():
                 self._record_idle_proof(service, repo)
                 repo._release_tick_store_source()

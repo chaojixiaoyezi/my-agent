@@ -1057,6 +1057,12 @@ class _DiscoveryRecords:
     seeded: int = 0
 
 
+@dataclasses.dataclass
+class _SchedulerDueCheck:
+    projection: tuple
+    empty: bool = False
+
+
 _DISCOVERY_RECORD_SCOPE = contextvars.ContextVar("owner_registry_discovery_record", default=None)
 
 
@@ -1124,6 +1130,26 @@ class ActiveOwnerRegistry:
         self._audit: OrderedDict[tuple, None] = OrderedDict()
         self._activity_revision = 0
         self._main_pending = False
+        self._scheduler_due_checks = OrderedDict()
+
+    def claim_scheduler_due(self, key, projection, lease_until):
+        """只接受同一到期、发表代次和上次租约下完成的空拍，离表后不持有 Agent。"""
+        with self._lock:
+            previous = self._scheduler_due_checks.pop(key, None)
+            self._scheduler_due_checks[key] = _SchedulerDueCheck((*projection[:2], lease_until))
+            if len(self._scheduler_due_checks) > self._max_owners + 1:
+                self._scheduler_due_checks.popitem(last=False)
+            return previous is not None and previous.empty and previous.projection == projection
+
+    def begin_scheduler_check(self, key):
+        with self._lock:
+            previous = self._scheduler_due_checks.get(key)
+            if previous is None:
+                return None
+            # 后到的旧拍只能完成自己的观察，不能替新租约或正在准备的下一拍证明空闲。
+            check = _SchedulerDueCheck(previous.projection)
+            self._scheduler_due_checks[key] = check
+            return check
 
     # LLM: 每次真实入站/发现更新单调时刻，退休扫描必须重检，不能抹掉并发新登记。S4-5g：发现补登记作用域内只刷新
     #   登记时刻，不刷新活动时刻；两张时刻表随在表身份一起有界修剪。B5B：修剪只删上一次 record 记下的离表键

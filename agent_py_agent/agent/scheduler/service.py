@@ -207,6 +207,7 @@ class SchedulerService:
             )
         self.read_bytes_provider = read_bytes_provider
         self.task_run_closeout = task_run_closeout
+        self._gateway_due_registry = None
         self._dispatch_checks = OrderedDict()
         from .monitor_pool import MonitorPool
         self.monitor_pool = monitor_pool if monitor_pool is not None else MonitorPool()
@@ -238,6 +239,12 @@ class SchedulerService:
             due_index=self.repository.due_index is not None,
         )
 
+    def _begin_due_check(self):
+        from .schedule import scheduler_due_owner_key
+
+        if self._gateway_due_registry is not None:
+            return self._gateway_due_registry.begin_scheduler_check(scheduler_due_owner_key(self.repository.due_owner))
+
     def prepare_tick_slice(self, *, now, deadline, limit, notify=None, direct_history=False) -> list[str]:
         from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
         from .dispatch import SchedulerTickProgress
@@ -247,9 +254,12 @@ class SchedulerService:
         if progress is None:
             progress = self._tick_progress = SchedulerTickProgress()
         ready_wake_ids: list[str] = []
+        check = self._begin_due_check()
         with sqlite_owner_lane(getattr(self.repository, "root", None)):
             progress.run(self, now=now, deadline=deadline, limit=limit, notify=notify, ready_wake_ids=ready_wake_ids,
                          direct_history=direct_history)
+        if check is not None:
+            check.empty = progress.completed_empty
         return ready_wake_ids
 
     def tick_slice_pending(self) -> bool:
@@ -259,7 +269,11 @@ class SchedulerService:
     # 函数用途: 规划线程只读同一空闲证明；已证明空闲的 owner 不必提交调度车道。
     def tick_slice_idle(self, *, now) -> bool:
         progress = getattr(self, "_tick_progress", None)
-        return progress is not None and progress._try_idle_fast_path(self, self.repository, now=now)
+        check = self._begin_due_check()
+        idle = progress is not None and progress._try_idle_fast_path(self, self.repository, now=now)
+        if check is not None:
+            check.empty = idle
+        return idle
 
     # 函数用途: 本轮是否还有可立即续做的分片；监督写入未完成或阶段在退避时让出，由下一次规划访问续做。
     def tick_slice_continuable(self) -> bool:

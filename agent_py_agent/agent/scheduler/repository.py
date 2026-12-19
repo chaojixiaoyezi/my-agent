@@ -401,9 +401,8 @@ def _due_projection_contended(error: SchedulerDueIndexError) -> bool:
     return isinstance(cause, BlockingIOError) or _sqlite_lock_contended(cause)
 
 
-def _projection_read_transient(error: SchedulerDueIndexError) -> bool:
+def projection_read_transient(cause: BaseException | None) -> bool:
     """只读投影一时读不到：写者换代、读忙或本片读超时；其余读错误照旧上抛。"""
-    cause = error.__cause__
     return (isinstance(cause, ProjectionReadUnavailableError) and cause.retryable is True
             and cause.effect_scope == "projection_read" and cause.operation in ("open", "query")
             and cause.effect_outcome in ("not_started", "started")
@@ -1975,7 +1974,7 @@ class _SchedulerRunOperations:
                 try:
                     projection = self.due_index.owner_due_projection(self.due_owner, deadline=deadline)
                 except SchedulerDueIndexError as exc:
-                    if not _projection_read_transient(exc):
+                    if not projection_read_transient(exc.__cause__):
                         raise
                     # 覆盖核对只是只读优化：一时读不到即覆盖未知，按未覆盖随本次账本写发布，领取照常继续；
                     # 不退回排队、不让整条线程退避。读超时已用掉本片，发布另给一片。
