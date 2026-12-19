@@ -40,6 +40,7 @@ def _create_monitor(space, script_id, targets=()):
 def _round(space, job_id, *, expect=None, reserved=None):
     from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
     from agent_py_agent.agent.conversation.host_actor import background_host_actor
+    from agent_py_agent.agent.conversation.runtime import _background_claim_scope_id
     from agent_py_agent.agent.scheduler.service import SchedulerService
 
     agent = space.agent
@@ -51,8 +52,11 @@ def _round(space, job_id, *, expect=None, reserved=None):
     signal = next(row for row in agent.conversation_store.wakes.pending() if row.root_task_id == run['run_id'])
     claimed = service.claim_wake(signal, now=at + 1)
     assert claimed.status == 'claimed'
+    # 与后台领取和执行身份发布使用同一条已绑定车道，不能把独立任务的租约写在前台。
+    scope = _background_claim_scope_id(agent.conversation_store, signal.thread_id, run['run_id'])
     lease = agent.conversation_store.claims.acquire({'thread_id': signal.thread_id, 'task_id': run['run_id'],
-                                                     'reason': 'scheduled_job_due'})
+                                                     'reason': 'scheduled_job_due', 'claim_scope_id': scope})
+    assert lease and lease['task_id'] == run['run_id']
     agent._current_run_params = RunParams(run_id=run['run_id'], task_id=run['run_id'],
         task_attributes={'conversation_thread_id': signal.thread_id},
         host_channel_actor=background_host_actor(agent, signal.thread_id, run['run_id']))
@@ -74,7 +78,7 @@ def _round(space, job_id, *, expect=None, reserved=None):
     wake = {'wake_signal_id': signal.wake_signal_id, 'metadata': {'scheduler_prompt': '按脚本输出判断是否需要提醒我。'}}
     kwargs = {'thread_id': signal.thread_id, 'task_id': run['run_id'], 'reason': 'scheduled_job_due', 'wake_signal': wake}
     # 生产的后台片在 run_with_heartbeat 里绑定原 claim；先跑脚本在监控池线程里靠它发布执行身份。
-    binding = ClaimExecutionBinding(agent.conversation_store.claims, signal.thread_id, str(lease['claim_id']), '')
+    binding = ClaimExecutionBinding(agent.conversation_store.claims, signal.thread_id, str(lease['claim_id']), scope)
     with bind_claim_execution(binding):
         if expect is None:
             scheduled.run_once(kwargs)

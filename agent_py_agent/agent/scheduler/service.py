@@ -58,6 +58,13 @@ def scheduler_terminal_status_for_task(task_status: str) -> str | None:
     return _TASK_STATUS_TO_RUN_STATUS.get(task_status)
 
 
+def initial_task_scope(run: dict) -> str:
+    """前置脚本和同轮的模型处理共用运行自己的车道，投递仍绑定原会话。"""
+    if run.get("pre_script") and run.get("trigger") != "failure_investigation":
+        return "detached"
+    return "foreground"
+
+
 def pending_dispatch_delivery(run, signal):
     """领取和过期移交共用同一投递判据，调用方先校验原 pending 信封的完整身份。"""
     from ..conversation.background_delivery import cached_owner_delivery
@@ -438,6 +445,7 @@ class SchedulerService:
                 link = tasks.bind({
                     "thread_id": str(claim.run["thread_id"]), "task_id": claim.run_id,
                     "goal": str(claim.run["prompt"]), "status": "active", "now": now,
+                    "cancellation_scope": initial_task_scope(claim.run),
                 }, host_channel_actor=scheduled_run_actor(self, claim.run), pack_origin=TASK_LINK_PACK_ORIGIN)
             if link.task_id != claim.run_id or link.thread_id != str(claim.run["thread_id"]):
                 raise ValueError("scheduled task link identity differs from the claimed run")
