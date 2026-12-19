@@ -35,7 +35,7 @@ import sqlite3
 import stat
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -2268,10 +2268,18 @@ def _publication_identity(row, payload):
     }
 
 
+@contextmanager
+def _publication_transaction(repo):
+    """借用本次领取的连接，发布证明仍单独提交；失败由原借用出口回滚。"""
+    with repo._runtime_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.commit()
+
+
 def record_publication(store, record, target, installed):
     """发布后只记文件身份，不存正文。该私有记录不进入工具输出，也不能代替正常终态。"""
-    with store._repo.transaction() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with _publication_transaction(store._repo) as conn:
         row = conn.execute(
             "SELECT o.*,t.owner_id,r.run_id,t.task_id FROM tool_operations o "
             "JOIN agent_runs r ON r.agent_run_id=o.agent_run_id JOIN task_runs s ON s.task_run_id=r.task_run_id "

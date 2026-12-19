@@ -24,6 +24,7 @@ from typing import Any, Protocol
 from ..attempt.sandbox import SandboxHostPolicy
 from ..capability._agents_contract_fields import AgentsContractError
 from ..capability.agents_source_processes import (
+    FullAccessSourceConfigurations,
     process_source_change_affects,
     process_source_configurations,
     process_source_configurations_current,
@@ -149,7 +150,7 @@ class PtySession:
     close_lock: threading.Lock = field(default_factory=threading.Lock)
     closed: bool = False
     termination: ProcessTerminationReceipt | None = None
-    source_configurations: tuple = ()
+    source_configurations: tuple | FullAccessSourceConfigurations = ()
     retirement_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     retirement_future: Future | None = field(default=None, repr=False)
     # macOS 上父进程保留的一份 slave FD（-1 表示未保留），与 master 一起在尾部排空后关闭。

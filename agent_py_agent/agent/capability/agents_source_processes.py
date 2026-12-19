@@ -11,8 +11,8 @@ from weakref import WeakSet
 
 from ..path_access_policy import (
     PathAccessPolicy,
-    _persona_owner_directories,
-    _persona_owner_homes,
+    _PersonaOwnerMemo,
+    _process_owner_memo,
     agent_home_root_for_owner,
     owner_home_containing,
 )
@@ -31,13 +31,29 @@ _registries = WeakSet()
 
 
 @dataclass(frozen=True)
+class FullAccessSourceConfigurations:
+    """整根代次参与准入比较，退役通知只遍历实际冻结的五字段 CAS。"""
+
+    stamp: tuple[tuple[int, ...] | None, ...]
+    entries: tuple[tuple[str, tuple[object, ...]], ...]
+
+    def __iter__(self):
+        return iter(self.entries)
+
+    def __len__(self):
+        return len(self.entries)
+
+
+@dataclass(frozen=True)
 class _FullAccessSourceMemo:
-    root: Path
-    inputs: tuple[tuple[Path, tuple[int, ...]], ...] = ()
-    configurations: tuple[tuple[str, tuple[object, ...]], ...] = ()
+    layout: _PersonaOwnerMemo
+    inputs: tuple[tuple[Path, tuple[int, ...]], ...]
+    configurations: FullAccessSourceConfigurations
 
 
 _full_access_memo = None
+# CAS 只缓存一根。默认治理的核验随布局对象一起失效，交替启动不同数据根也不重扫。
+_validated_default_layouts = WeakSet()
 _full_access_memo_lock = Lock()
 
 
@@ -169,41 +185,48 @@ def process_source_configurations(owner_home, *, full_access=False):
     return ((str(home), _current_configuration(home, root)),)
 
 
-# LLM: FullAccess逐次核验缓存的源文件和枚举范围，结构/权限失败拒绝复用。
-# 函数用途: 比较启动依赖集合和唯一仓库完整CAS，不使用正文或时间戳作版本。
+# PTY 在 Popen 前也直接比较同一冻结对象，不能在此只比较可迭代的显式来源而丢掉整根代次。
 def process_source_configurations_current(configurations, *, owner_home=None, full_access=False):
     try:
-        current = (process_source_configurations(owner_home, full_access=True) if full_access else
-                   tuple((home, _fresh_owner_configuration(home)) for home, _ in configurations))
-        return (tuple(home for home, _ in current) == tuple(home for home, _ in configurations)
-                and all(_same_source_configuration(now, expected)
-                        for (_, now), (_, expected) in zip(current, configurations)))
+        if full_access:
+            return process_source_configurations(owner_home, full_access=True) == configurations
+        return all(_fresh_owner_configuration(home) == expected for home, expected in configurations)
     except (AgentsContractError, OSError, ValueError):
         return False
 
 
 def _full_access_configurations(root):
     global _full_access_memo
+    layout = _process_owner_memo(root)
     with _full_access_memo_lock:
         previous = _full_access_memo
-    if previous is not None and previous.root == root and _source_inputs_current(previous.inputs):
+        check_defaults = layout not in _validated_default_layouts
+    if previous is not None and previous.layout is layout and _source_inputs_current(previous.inputs):
         return previous.configurations
 
-    replacement = _FullAccessSourceMemo(root)
-    try:
-        # 枚举前记录目录身份，读取前记录文件身份，发表前逐项复核。
-        directories = _source_enumeration_stamps(root)
-        homes = _persona_owner_homes(root)
-        inputs = _source_configuration_stamps(homes, directories)
-        configurations = tuple((str(home), _current_configuration(home, root)) for home in homes)
-        if _source_inputs_current(inputs):
-            replacement = _FullAccessSourceMemo(root, inputs, configurations)
-        return configurations
-    finally:
-        # 只持一份根快照，磁盘操作不占锁；较早开始的刷新不能覆盖已发表的更新。
-        with _full_access_memo_lock:
-            if _full_access_memo is previous:
-                _full_access_memo = replacement
+    # 未选源的普通 owner 在两种治理模式下都是默认 revision 0。每代仍验证已有治理权威，
+    # 否则损坏的账号、策略或被调包的本地目录会被当成有效默认来源。
+    if check_defaults:
+        _validate_default_governance(layout)
+    inputs = _source_configuration_stamps(layout.process_homes)
+    entries = tuple((str(home), _current_configuration(home, root)) for home in layout.process_homes)
+    configurations = FullAccessSourceConfigurations(layout.stamp, entries)
+    current = _source_inputs_current(inputs)
+    with _full_access_memo_lock:
+        if check_defaults:
+            _validated_default_layouts.add(layout)
+        if current and _full_access_memo is previous:
+            _full_access_memo = _FullAccessSourceMemo(layout, inputs, configurations)
+    return configurations
+
+
+def _validate_default_governance(layout):
+    from .agents_source_repository import source_admin_locked
+
+    explicit = set(layout.process_homes)
+    for home in layout.homes:
+        if home not in explicit:
+            source_admin_locked(home)
 
 
 def _source_stamp(info):
@@ -230,21 +253,6 @@ def _record_source_directory(path, stamps):
     stamps[path] = _source_stamp(info)
 
 
-def _source_enumeration_stamps(root):
-    stamps = {}
-    local = root / "owners/local"
-    providers = root / "owners/providers"
-    try:
-        for path in (local, local / "users", providers):
-            _record_source_directory(path, stamps)
-        for provider in _persona_owner_directories(providers):
-            for scope in ("users", "groups"):
-                _record_source_directory(provider / scope, stamps)
-    except (OSError, ValueError, NotImplementedError):
-        return None
-    return stamps
-
-
 # LLM: 存在即按普通文件印记；缺失时印记最深既有祖先目录，首次创建任一中间段或文件都会改变该目录身份。
 # 函数用途: 让可缺失的治理依赖参与来源备忘复核，而不因缺文件关闭整根备忘。
 def _record_optional_source_input(path, stamps):
@@ -266,19 +274,15 @@ def _record_optional_source_input(path, stamps):
     stamps[path] = _source_stamp(info)
 
 
-def _source_configuration_stamps(homes, directories):
-    if directories is None:
-        return ()
+def _source_configuration_stamps(homes):
     from .agents_source_repository import AgentsSourceRepository
 
+    directories = {}
     try:
         for home in homes:
+            # 首次选源前配置文件本来就不存在。用最近既有目录核实缺失，与可选治理输入同一规则。
             for path in AgentsSourceRepository.configuration_input_paths(home):
-                _record_source_directory(path.parent, directories)
-                info = os.stat(path, follow_symlinks=False)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    return ()
-                directories[path] = _source_stamp(info)
+                _record_optional_source_input(path, directories)
             for path in AgentsSourceRepository.configuration_optional_input_paths(home):
                 _record_optional_source_input(path, directories)
     except (OSError, ValueError, RuntimeError):
@@ -296,8 +300,11 @@ def process_source_change_affects(configurations, owner_home, proposed_cas, *, b
     if not full_access or not bound_owner_home or any(home == owner_home for home, _ in configurations):
         return False
     bound_root = agent_home_root_for_owner(Path(bound_owner_home))
-    changed_root = agent_home_root_for_owner(Path(owner_home))
-    return bound_root is not None and bound_root == changed_root
+    if bound_root is None:
+        return False
+    # 默认 owner 不在显式 CAS 里。先按已绑定的根核对布局，平台名和用户编号本身也可以是 owners。
+    changed = Path(owner_home)
+    return owner_home_containing(changed, bound_root) == changed or agent_home_root_for_owner(changed) == bound_root
 
 
 # LLM: 冻结依赖必须仍能对应规范owner；根失效抛来源错误，由外层鲜活比较失败关闭。
@@ -308,12 +315,6 @@ def _fresh_owner_configuration(home):
     if root is None:
         raise AgentsContractError("AGENTS_SOURCE_RESOURCE_UNCONFIRMED", "owner_root")
     return _current_configuration(path, root)
-
-
-# LLM: 完整冻结CAS包括revision；不能只比较定位或正文摘要，否则同来源版本变更被误接受。
-# 函数用途: 判定一个来源版本是否仍与启动快照完全一致。
-def _same_source_configuration(current, expected):
-    return current == expected
 
 
 # LLM: 延迟导入避免repository→通知模块→repository环；只读配置，不加载内容或改变权限。

@@ -21,6 +21,7 @@ except ImportError:  # pragma: no cover - Windows
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, fields, is_dataclass, replace
+from functools import cached_property
 from hashlib import sha256
 from itertools import count
 from pathlib import Path
@@ -1255,7 +1256,7 @@ class HostSandboxPaths:
 
 
 # LLM: 默认每次只枚举一次owner并复用全部字段；仅显式compact的Darwin全owner投影免枚举，不能缓存权限或目录。
-#   生产shell保留具体路径合同，最终Seatbelt编译器再压缩；已知owner不枚举他人，Linux挂载保持具体覆盖。
+#   生产shell全权档直接请求Darwin布局投影；已知owner不枚举他人，Linux挂载保持具体覆盖。
 # 函数用途: 返回本次新鲜路径快照，或调用方明确选择的Darwin固定拒绝投影。
 def host_sandbox_paths(agent_home_root: Path, owner_home: Path | None = None, system: str | None = None,
                        *, compact: bool = False, config: object | None = None, foreground_admin_full_access: bool = False) -> HostSandboxPaths:
@@ -1350,13 +1351,18 @@ def macos_readonly_patterns(root: Path | None = None, owner_home: Path | None = 
     return tuple(patterns)
 
 
+def macos_persona_ancestor_patterns(root: Path) -> tuple[str, ...]:
+    """仅禁止改动布局目录和 owner 目录自身，正常业务文件仍可写。"""
+    owners = re.escape(str(root.resolve(strict=False) / "owners"))
+    return (f"^{owners}(/local(/users)?|/providers(/[^/]+(/(users|groups))?)?)?$",
+            f"^{macos_owner_prefix(root)}$")
+
+
 # LLM: 仅压缩Darwin投影；声明仍留在H2/H3原常量，任务目录保持vnode类型及unlink/write分界。
 # 函数用途: 用固定数量规则保护全owner宿主状态、人格默认名称和祖先，Linux具体路径不受影响。
 def _macos_all_owner_paths(root: Path) -> HostSandboxPaths:
     prefix = macos_owner_prefix(root)
-    owners = re.escape(str(root.resolve(strict=False) / "owners"))
-    ancestors = (f"^{owners}(/local(/users)?|/providers(/[^/]+(/(users|groups))?)?)?$",
-                 f"^{prefix}(/(memory|workspace|\\.agents))?$")
+    ancestors = (*macos_persona_ancestor_patterns(root), f"^{prefix}/(memory|workspace|\\.agents)$")
     return HostSandboxPaths(
         readonly=_readonly_from_homes(root, (), include_home=True),
         patterns=(*macos_readonly_patterns(root), *_task_record_patterns(prefix)),
@@ -2031,49 +2037,52 @@ def persona_path_is_protected(candidate: Path, protected: tuple[Path, ...]) -> b
     return False
 
 
-# LLM: 原平台调用方的路径tuple保持不变；同一快照投影只增加拒写，不授予读权或改变配置。
-# 函数用途: 返回当前owner或Full Access全部owner的原保护路径列表。
 def persona_process_protected_paths(owner_home: Path, *, all_owners: bool = False) -> tuple[Path, ...]:
+    """进程的精确保护项。全权模式还须叠加布局规则，逐个挂载的平台使用完整投影。"""
     return tuple(item.path for item in persona_process_protection_snapshot(owner_home, all_owners=all_owners))
 
 
-# LLM: 与原文件门/平台使用同一严格owner枚举和配置投影，只额外携带已核验identity，不加载正文/网络或持久副作用。
-# 函数用途: 为一次进程沙箱返回保护路径与必需身份，供使用前和返回前复核。
 def persona_process_protection_snapshot(owner_home: Path, *, all_owners: bool = False) -> tuple[PersonaProtectedPath, ...]:
+    return persona_process_projection(owner_home, all_owners=all_owners)[1]
+
+
+def persona_process_projection(owner_home: Path, *, all_owners: bool, declared_homes: tuple[Path, ...] = (),
+                               expected_layout: _PersonaOwnerMemo | None = None):
+    """同一次观察得到布局代次和保护项。调用方另传的具体 owner 声明也要在使用前后核对。"""
     home = Path(owner_home)
-    root = agent_home_root_for_owner(home)
-    homes = (home,)
-    if all_owners and root is not None:
-        homes = tuple(dict.fromkeys((home, *_persona_owner_homes(root))))
+    root = agent_home_root_for_owner(home) if all_owners else None
+    if expected_layout is not None and expected_layout.owners.parent != root:
+        raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: changed authority root")
+    if root is None:
+        return None, _persona_protection_snapshot(home)
+    memo = expected_layout if expected_layout is not None else _process_owner_memo(root)
+    return memo, _process_protection_items(home, (*memo.process_homes, *declared_homes))
+
+
+def persona_mount_protection_snapshot(owner_home: Path, *, all_owners: bool) -> tuple[PersonaProtectedPath, ...]:
+    """bwrap 无法按布局匹配挂载点，每次仍逐个核对目录、控制记录和配置来源身份。"""
+    home = Path(owner_home)
+    root = agent_home_root_for_owner(home) if all_owners else None
+    homes = _persona_owner_homes(root) if root is not None else ()
+    return _process_protection_items(home, homes)
+
+
+def _process_protection_items(home: Path, others: tuple[Path, ...]) -> tuple[PersonaProtectedPath, ...]:
+    homes = dict.fromkeys((home, *others))
     return tuple(dict.fromkeys(item for owner in homes for item in _persona_protection_snapshot(owner)))
 
 
-# LLM: 与四种规范布局一致，local/users容器不能误当owner；沿原严格目录枚举拒绝symlink/IO错误，不能猜空集合。
-# 函数用途: 为动态来源与实际别名严格枚举全部本地、用户和群owner，不缓存配置或身份。
 def _persona_owner_homes(root: Path) -> tuple[Path, ...]:
-    main = root / "owners/local/main"
-    homes = [main] if main.is_dir() else []
-    homes.extend(path for path in _persona_owner_directories(root / "owners/local") if path.name not in {"main", "users"})
-    homes.extend(_persona_owner_directories(root / "owners/local/users"))
-    for provider in _persona_owner_directories(root / "owners/providers"):
-        for scope in ("users", "groups"):
-            homes.extend(_persona_owner_directories(provider / scope))
-    return tuple(homes)
+    return _process_owner_memo(root).homes
 
 
-# LLM: 缺目录表示尚未建立；symlink/非目录/读取错误不能按缺失处理，否则可漏掉另一个owner来源。
-# 函数用途: 安全枚举一级owner布局目录，异常交给调用方失败关闭。
-def _persona_owner_directories(directory: Path) -> tuple[Path, ...]:
-    try:
-        metadata = directory.lstat()
-    except FileNotFoundError:
-        return ()
-    if not stat.S_ISDIR(metadata.st_mode):
-        raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: owner directory")
-    children = tuple(path for path in directory.iterdir() if _canonical_owner_segment(path.name))
-    if any(path.is_symlink() for path in children):
-        raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: owner symlink")
-    return tuple(path for path in children if path.is_dir())
+def _process_owner_memo(root: Path) -> _PersonaOwnerMemo:
+    memo = _current_persona_owner_memo(root)
+    if memo.offenders:
+        kind, _ = memo.offenders[0]
+        reason = "owner symlink" if kind == "owner" else "owner directory"
+        raise AgentsSourceProtectionError(f"PATH_AGENTS_SOURCE_PROTECTION_INVALID: {reason}")
+    return memo
 
 
 # LLM: 配置或全owner枚举不可读时不能猜任意文件名并放行；只拒写且无配置持久副作用。单owner仍按原判定逐次重核；
@@ -2102,10 +2111,27 @@ class _PersonaOwnerMemo:
     owners: Path
     owners_location: Path
     aliases: dict[tuple[int, int], Path]
+    homes: tuple[Path, ...]
+    process_homes: tuple[Path, ...]
     special: tuple[Path, ...]
     canonical: dict[tuple[str, ...], Path]
     linked: dict[tuple[int, int], Path]
     offenders: tuple[tuple[str, Path], ...]
+
+    def is_current(self) -> bool:
+        return tuple(_persona_dir_stamp(path) for path in self.containers) == self.stamp
+
+    @cached_property
+    def macos_alias_homes(self) -> tuple[Path, ...]:
+        # 只在第一次编译宿主规则时检查声明的每一级节点，避免为所有普通路径分别构造和解析 Path。
+        # 真有链接的 home 仍在每次启动时解析目标；共同祖先本身有别名时必须保留全部实际目标。
+        if self.owners.resolve(strict=False) != self.owners:
+            return self.homes
+        declared = (*HOST_CONFIG_OWNER_PARTS, *_owner_state_parts(), *HOST_MANAGED_OWNER_STORE_PARTS)
+        prefixes = tuple(dict.fromkeys(
+            os.sep + os.path.join(*parts[:end]) for parts in declared for end in range(1, len(parts) + 1)
+        ))
+        return tuple(home for home in self.homes if any(os.path.islink(str(home) + part) for part in prefixes))
 
 
 _persona_owner_memos: dict[Path, _PersonaOwnerMemo] = {}
@@ -2144,7 +2170,7 @@ def _persona_write_decision(candidate: Path, root: Path, owner_home: Path | None
 # 函数用途: 取得数据根当前可用的owner备忘，必要时重建。
 def _current_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
     memo = _persona_owner_memos.get(root)
-    if memo is None or tuple(_persona_dir_stamp(path) for path in memo.containers) != memo.stamp:
+    if memo is None or not memo.is_current():
         memo = _build_persona_owner_memo(root)
         _persona_owner_memos[root] = memo
     return memo
@@ -2197,8 +2223,13 @@ def _build_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
         canonical.setdefault(tuple(part.casefold() for part in home.parts), home)
     # owners 自身为链接时，策略与 owner 墙使用 resolve 后的位置，来源归属仍以布局中的字面 home 核验。
     location = owners.resolve(strict=False) if sys.platform == "darwin" else owners
-    return _PersonaOwnerMemo(tuple(containers), tuple(stamp), owners, location, aliases, tuple(special),
-                             canonical, linked, tuple(offenders))
+    # 家内来源也需要精确 CAS 和路径。复用分类时的磁盘写法，保留布局顺序和已有硬链接的身份复核。
+    explicit = {main, *special, *configured, *linked.values()}
+    return _PersonaOwnerMemo(
+        containers=tuple(containers), stamp=tuple(stamp), owners=owners, owners_location=location,
+        aliases=aliases, homes=tuple(homes), process_homes=tuple(home for home in homes if home in explicit),
+        special=tuple(special), canonical=canonical, linked=linked, offenders=tuple(offenders),
+    )
 
 
 # LLM: owners及其各级上层目录各记一次设备/inode（跟随符号链接），同一身份只留最深的写法；写入路径的某一级与其中之一相同
@@ -2213,7 +2244,7 @@ def _host_directory_aliases(owners: Path) -> dict[tuple[int, int], Path]:
     return aliases
 
 
-# LLM: 规则同_persona_owner_directories：缺目录为空，非目录或读不了的布局层、符号链接的owner目录记为错误项；scandir用d_type，
+# LLM: 缺目录为空，非目录或读不了的布局层、符号链接的owner目录记为错误项；scandir用d_type，
 #   不对每个子项另做stat。
 # 函数用途: 列出一层布局下的owner目录并收集错误项。
 def _persona_memo_directories(directory: Path, offenders: list[tuple[str, Path]]) -> list[Path]:
@@ -2447,10 +2478,8 @@ def _persona_linked_home(candidate: Path, linked: dict[tuple[int, int], Path]) -
     return None
 
 
-# LLM: 来源仓库每次提交agents_source.json之后调用（只此一处写配置）；只改owners目录的时间，不写新文件、不改内容，各进程的
-#   Full Access人格备忘在下一次写时据此重建。owners按规范布局从home往上认（owner或平台名本身可能就叫owners），不在规范owner
-#   布局下的home没有备忘可刷新。访问时间保持原值，只推进修改时间（同时改变ctime）。
-# 函数用途: 通知人格保护备忘某个owner的来源配置已经变化。
+# 来源配置、治理策略和本地账号提交后保持 owners 访问时间，只推进修改时间。
+# 按布局识别根，owner 或平台名本身也可能叫 owners。
 def persona_sources_changed(owner_home: Path) -> None:
     home = Path(owner_home)
     for owners in home.parents:

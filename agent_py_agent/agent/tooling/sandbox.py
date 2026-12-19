@@ -42,7 +42,7 @@ if not _IS_RESOURCE_LAUNCHER:
         HOST_STATE_LOCK_SUFFIX,
         SQLITE_SIDECAR_SUFFIXES,
         AgentsSourceProtectionError,
-        persona_process_protection_snapshot,
+        persona_mount_protection_snapshot,
         persona_sandbox_root,
         validate_persona_configuration,
         validate_persona_source_identity,
@@ -1559,7 +1559,7 @@ def _append_persona_readonly_mounts(
             raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: changed authority root")
         checked_alias_nodes: set[Path] = set()
         _reject_persona_mutable_alias(namespace_root, mounts_snapshot, checked_nodes=checked_alias_nodes)
-        snapshot = persona_process_protection_snapshot(authority_root, all_owners=spec.full_access)
+        snapshot = persona_mount_protection_snapshot(authority_root, all_owners=spec.full_access)
         for item in snapshot:
             _reject_persona_mutable_alias(item.path, mounts_snapshot, checked_nodes=checked_alias_nodes)
         projection = [(name, item.path.resolve(strict=False)) for item in snapshot

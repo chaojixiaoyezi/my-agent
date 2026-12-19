@@ -165,9 +165,21 @@ def test_shell_prepares_host_paths_once(tmp_path, monkeypatch):
         return original(root)
 
     monkeypatch.setattr(policy, "_existing_owner_homes", homes)
-    monkeypatch.setattr(sandbox.AttemptExecutionSandbox, "build_argv", lambda self, argv: list(argv))
+    specs = []
+
+    def capture(instance, argv):
+        specs.append(instance.spec)
+        return list(argv)
+
+    monkeypatch.setattr(sandbox.AttemptExecutionSandbox, "build_argv", capture)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    shell._sandbox_exec("true", main, None, main)
+    assert calls == []
+    assert specs[-1].protected_write_patterns and main / "config" not in specs[-1].protected_write_paths
+    monkeypatch.setattr(sys, "platform", "linux")
     shell._sandbox_exec("true", main, None, main)
     assert calls == [tmp_path]
+    assert main / "config" in specs[-1].protected_write_paths
 
 
 # LLM: 不运行shell；只创建本测试拥有的两条真实管道，调用方负责关闭写端。

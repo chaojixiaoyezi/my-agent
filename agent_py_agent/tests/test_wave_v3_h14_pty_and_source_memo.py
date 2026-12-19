@@ -12,7 +12,11 @@ import pytest
 
 from agent_py_agent.agent.capability import agents_source_processes as sources
 from agent_py_agent.agent.capability.agents_source_contract import AgentsContractError
-from agent_py_agent.agent.path_access_policy import _persona_owner_homes
+from agent_py_agent.agent.path_access_policy import (
+    _current_persona_owner_memo,
+    _persona_dir_stamp,
+    _persona_owner_homes,
+)
 from agent_py_agent.agent.tooling import pty_sessions as pty
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
@@ -270,7 +274,9 @@ def owner_sources(tmp_path, monkeypatch):
         return current_configuration(home, root)
 
     def uncached():
-        return tuple((str(home), current_configuration(home, root)) for home in _persona_owner_homes(root))
+        stamp = tuple(_persona_dir_stamp(path) for path in _current_persona_owner_memo(root).containers)
+        entries = tuple((str(home), current_configuration(home, root)) for home in _persona_owner_homes(root))
+        return sources.FullAccessSourceConfigurations(stamp, entries)
 
     monkeypatch.setattr(sources, "_current_configuration", observe)
     return root, main, feishu, reads, uncached
@@ -363,3 +369,18 @@ def test_full_access_rechecks_the_managed_owner_governance_authority(owner_sourc
     current = sources.process_source_configurations(main, full_access=True)
     assert alice in reads and current == uncached()
     assert dict(current)[str(alice)][-1] == 0
+
+
+@pytest.mark.parametrize("relative", ["providers/feishu/users/owners", "providers/owners/groups/synthetic"])
+def test_implicit_owner_change_still_retires_full_access_in_its_own_root(tmp_path, relative):
+    root = tmp_path.resolve() / "store"
+    main = root / "owners/local/main"
+    peer = root / "owners" / relative
+    main.mkdir(parents=True)
+    peer.mkdir(parents=True)
+    full = sources.process_source_configurations(main, full_access=True)
+    proposed = (*sources._current_configuration(peer, root)[:-1], 1)
+    assert str(peer) not in dict(full)
+    assert sources.process_source_change_affects(full, str(peer), proposed, bound_scope=(main, True))
+    other = root.parent / "another/owners/local/main"
+    assert not sources.process_source_change_affects(full, str(peer), proposed, bound_scope=(other, True))
