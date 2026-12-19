@@ -603,6 +603,12 @@ def owner_retention_maintenance_at(
     quota_waiting = ((isinstance(pending, list) and 'cache_tmp_trash' in pending)
                      or (isinstance(quota, dict) and quota.get('complete') is False))
     quota_at = retry_at if quota_waiting and retry_at is not None and current < retry_at else None
+    # 扫描已到尾但读不到目录：仍是脏账，不是同一时刻能继续推进的工作。
+    observation = storage.get('cursors', {}).get('cache_tmp_trash')
+    for receipt in (observation, quota):
+        if isinstance(receipt, dict) and _timestamp(receipt.get('quota_retry_at')) > current:
+            quota_at = _timestamp(receipt['quota_retry_at'])
+            break
     if quota_at is None and owner_quota_reconcile_pending(home, require_ledger=True):
         return current
     if _maintenance_pressure_due(home, marker, current, last_attempt):
@@ -2092,7 +2098,15 @@ def _compact_quota_maintenance_cursor(cursor):
     return result
 
 
-def _reuse_completed_quota_observation(home, previous):
+def _quota_observation_cursor(report, now):
+    cursor = _compact_quota_maintenance_cursor(report['cursor'])
+    if report['complete'] and (cursor.get('unlistable') or cursor.get('drift')):
+        cursor['quota_retry_at'] = (report['quota_retry_at'] if 'quota_retry_at' in report
+                                   else now + _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS)
+    return cursor
+
+
+def _reuse_completed_quota_observation(home, previous, now):
     """同一维护周期仅复用已完成且经原有界元数据核验的配额观察；未知仍回到原续扫。"""
     if not isinstance(previous, dict) or previous.get('complete') is not True:
         return None
@@ -2109,8 +2123,14 @@ def _reuse_completed_quota_observation(home, previous):
     with _locked_owner_quota(root / _QUOTA_LOCK_BASENAME, blocking=False):
         ledger = _read_quota_ledger(root)
         cursor = ledger.get('reconcile_cursor')
-        if (not isinstance(cursor, dict) or cursor.get('complete') is not True
-                or _quota_cursor_table(cursor) is None
+        if not isinstance(cursor, dict) or cursor.get('complete') is not True:
+            return None
+        if (_timestamp(previous.get('quota_retry_at')) > now
+                and (cursor.get('unlistable') or cursor.get('drift'))):
+            # 其它通道仍可续作；保留实际错误和原期限，不重新枚举或把账本称为可信。
+            return {'complete': True, 'scanned_entries': 0, 'used_bytes': ledger['used_bytes'],
+                    'inode_count': ledger['inode_count'], 'cursor': cursor, 'quota_retry_at': previous['quota_retry_at']}
+        if (_quota_cursor_table(cursor) is None
                 or not _verified_quota_baseline(root, ledger, touched=('', 'data'))):
             return None
         # 原核验推进有界轮转位置；仍沿原配额锁/写者持久化，不能跨片只反复核表前缀。
@@ -2122,7 +2142,7 @@ def _reuse_completed_quota_observation(home, previous):
 # LLM: 配额对账只读元数据并在原配额锁内写配额账，不删除任何owner内容，因此不随保留策略不安全而停摆；
 #   沿原quota锁非阻塞获取，避免maintenance→quota与既有quota→JSON锁序死锁。C/W必须经原transition提交，非C/W需已持原state锁。
 # 函数用途: 在保留或回执适配被延期时仍推进一片配额对账，返回不含目录表的简短回执。
-def _deferred_quota_reconciliation(home, *, state_locked, max_entries, max_ms,
+def _deferred_quota_reconciliation(home, *, state_locked, max_entries, max_ms, now=None,
                                    include_cursor=False, previous=None):
     from .owner_quota import (
         OwnerQuotaLockContention,
@@ -2132,10 +2152,12 @@ def _deferred_quota_reconciliation(home, *, state_locked, max_entries, max_ms,
 
     if not state_locked:
         return {'complete': False, 'deferred_reason': 'retention_not_safe'}
+    if now is None:
+        now = time.time()
 
     # 函数用途: 执行一片非阻塞配额对账。
     def operation():
-        completed = _reuse_completed_quota_observation(home, previous)
+        completed = _reuse_completed_quota_observation(home, previous, now)
         return completed if completed is not None else reconcile_owner_quota_slice(
             home.owner_home_dir, max_entries=max_entries, max_ms=max_ms, blocking=False)
     try:
@@ -2148,10 +2170,13 @@ def _deferred_quota_reconciliation(home, *, state_locked, max_entries, max_ms,
                'used_bytes': report['used_bytes'], 'inode_count': report['inode_count']}
     if report.get('reused_completed') is True:
         summary['reused_completed'] = True
+    cursor = _quota_observation_cursor(report, now)
+    if 'quota_retry_at' in cursor:
+        summary['usage_authoritative'] = False
+        summary.update({key: cursor[key] for key in ('quota_retry_at', 'unlistable', 'drift') if key in cursor})
     if include_cursor:
-        summary['cursor'] = _compact_quota_maintenance_cursor(report['cursor'])
+        summary['cursor'] = cursor
     elif not report['complete']:
-        cursor = _compact_quota_maintenance_cursor(report['cursor'])
         summary['progress'] = {key: cursor[key] for key in (
             'scanned', 'last_relpath', 'settling', 'settling_rel', 'prep_position',
         ) if key in cursor}
@@ -2336,7 +2361,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
     else:
         quota_max_entries, quota_max_ms = _quota_maintenance_budget(home, raw_entries, raw_ms)
         report = _deferred_quota_reconciliation(
-            home,
+            home, now=current,
             state_locked=True, max_entries=quota_max_entries, max_ms=quota_max_ms,
             include_cursor=not storage.get('deferred_reason'),
             previous=storage.get('quota_reconciliation') or storage.get('cursors', {}).get('cache_tmp_trash'))
@@ -2788,7 +2813,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     if not retention_safe:
         state = run_storage_maintenance_slice(original, {})
         reconciliation = _deferred_quota_reconciliation(
-            home,
+            home, now=now,
             state_locked=state_locked, max_entries=quota_max_entries, max_ms=quota_max_ms,
             previous=original.get('quota_reconciliation') if original.get('continuation_pending') else None)
         state.update(continuation_pending=reconciliation['complete'] is False and reconciliation.get(
@@ -2869,7 +2894,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     def quota_step(cursor, budget):
         remaining_ms = max(0.001, (budget['deadline'] - time.monotonic()) * 1000)
         try:
-            report = (_reuse_completed_quota_observation(home, cursor)
+            report = (_reuse_completed_quota_observation(home, cursor, now)
                       if original.get('continuation_pending') else None)
             if report is None:
                 report = reconcile_owner_quota_slice(home.owner_home_dir,
@@ -2878,7 +2903,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         except OwnerQuotaLockContention:
             return {'cursor': {**cursor, 'complete': False, 'deferred_reason': 'quota_busy'},
                     'complete': False, 'items': 0, 'bytes': 0}
-        return {'cursor': _compact_quota_maintenance_cursor(report['cursor']), 'complete': report['complete'],
+        return {'cursor': _quota_observation_cursor(report, now), 'complete': report['complete'],
                 'items': report['scanned_entries'], 'bytes': 0}
 
     def receipt_isolations(cursor, report):

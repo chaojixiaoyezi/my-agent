@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import math
@@ -402,6 +403,9 @@ class OwnerQuotaAdmission:
                         _drop_quota_metadata(ledger['reconcile_cursor'], invalidated=True)
                     else:
                         ledger['reconcile_cursor'] = {'complete': False, 'metadata_complete': False, 'metadata_invalidated': True}
+                    if snapshot.get('unlistable'):
+                        ledger['usage_authoritative'] = False
+                        ledger['reconcile_cursor']['unlistable'] = _quota_issues(snapshot)
                     try:
                         _write_quota_ledger(root, ledger)
                     except BaseException:
@@ -459,6 +463,13 @@ class OwnerQuotaAdmission:
             else:
                 ledger['dirty_since'] = ledger.get('dirty_since') or time.time()
                 _write_quota_ledger(root, ledger)
+                cursor = ledger.get('reconcile_cursor')
+                if isinstance(cursor, dict) and (cursor.get('unlistable') or cursor.get('drift')):
+                    problem = cursor['unlistable'][0] if cursor.get('unlistable') else cursor['drift']
+                    raise OwnerQuotaUnavailable(
+                        f"无法核实 {problem['path']} 的用量（{problem['reason']}）。"
+                        "请确认该位置可读；目录可读且写入稳定后，维护会自动重新核对。",
+                        reason_code=problem['reason'])
                 raise OwnerQuotaUnavailable('owner usage reconciliation pending; growth refused', reason_code='reconciliation_pending')
         used = total if complete else ledger['used_bytes'] if authoritative or bounded or permanent_pending else max(ledger['used_bytes'], self._enforcer.max_bytes)
         projection = OwnerQuotaProjection(
@@ -1977,6 +1988,18 @@ def _apply_quota_pass_changes(root, cursor, paths, before_children):
     return not failed and not cursor.get('metadata_invalidated')
 
 
+def _quota_unlistable(state, parts, exc):
+    """Keep a failed directory, report its relative name and invalidate incomplete counts."""
+    if state is None or exc.errno not in (errno.EACCES, errno.EPERM, errno.EIO):
+        raise exc
+    state.setdefault('unlistable', {})['/'.join(parts)] = f'quota_unlistable:{errno.errorcode[exc.errno]}'
+    _drop_quota_metadata(state, invalidated=True)
+
+
+def _quota_issues(state):
+    return [{'path': path, 'reason': reason} for path, reason in state['unlistable'].items()]
+
+
 # LLM: FD逐层nofollow，不以路径别名扫描外部；每条目录项都消耗预算，深度超过64关闭式拒绝；排除项不计也不进入。
 #   宿主状态随宿主生命周期增删，扫描中途消失只少计，不作废目录表。
 # 函数用途: 惰性枚举owner的普通文件字节和inode，不生成全目录列表。
@@ -2002,6 +2025,10 @@ def _quota_entries(root, parts=()):
                         _drop_quota_metadata(state, invalidated=True)
                     yield (0, 0)
                     continue
+                except OSError as exc:
+                    _quota_unlistable(state, (*parts, entry.name), exc)
+                    yield (0, 0)
+                    continue
                 _capture_quota_metadata(state, parts, info, entry.name)
                 if _quota_excluded(parts, entry.name, info):
                     yield (0, 0)
@@ -2014,6 +2041,8 @@ def _quota_entries(root, parts=()):
                         if state is not None and not _quota_host_managed(parts, entry.name):
                             _drop_quota_metadata(state, invalidated=True)
                         continue
+                    except OSError as exc:
+                        _quota_unlistable(state, (*parts, entry.name), exc)
         _finish_quota_dir(state, parts)
     finally:
         os.close(descriptor)
@@ -2068,11 +2097,14 @@ def _settle_quota_pass_drift(root, scan):
     rows = state.setdefault('dir_stamps', {})
     state.pop('base_rows', None)
     state.pop('metadata_bytes', None)
+    rel = ''
     try:
         root_fd = open_directory_beneath(root, (), require_dir_fd=True)
         try:
-            changed = [(rel, row) for rel, row in sorted(rows.items())
-                       if not rel or not _quota_stamp_unchanged(root_fd, rel, row)]
+            changed = []
+            for rel, row in sorted(rows.items()):
+                if not rel or not _quota_stamp_unchanged(root_fd, rel, row):
+                    changed.append((rel, row))
         finally:
             os.close(root_fd)
         children = {}
@@ -2084,12 +2116,15 @@ def _settle_quota_pass_drift(root, scan):
                 continue
             if rel == scan.get('retry_rel'):
                 # 已置脏发布，下一轮从头补正，其余目录不必再重扫。
+                state['drift'] = {'path': rel or '.', 'reason': 'quota_drift:interrupted_settlement'}
                 scan['dirty'] = True
                 break
             scan['settling_rel'] = rel
             yield from _rescan_quota_dir(root, rel, rows, children, scan)
             scan['settling_rel'] = None
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        code = errno.errorcode[exc.errno] if isinstance(exc, OSError) and exc.errno in errno.errorcode else type(exc).__name__
+        state['drift'] = {'path': scan.pop('settling_entry', rel) or '.', 'reason': f'quota_drift:{code}'}
         scan['dirty'] = True
         _drop_quota_metadata(state, invalidated=True)
         return
@@ -2108,12 +2143,14 @@ def _rescan_quota_dir(root, rel, rows, children, scan):
     parts = tuple(rel.split('/')) if rel else ()
     try:
         descriptor = open_directory_beneath(root, parts, require_dir_fd=True)
-    except (FileNotFoundError, NotADirectoryError):
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        scan['state']['drift'] = {'path': rel or '.', 'reason': f'quota_drift:{type(exc).__name__}'}
         scan['dirty'] = True
         return
     try:
         info = os.fstat(descriptor)
         if [info.st_dev, info.st_ino] != row[:2]:
+            scan['state']['drift'] = {'path': rel or '.', 'reason': 'quota_drift:directory_identity_changed'}
             scan['dirty'] = True
             return
         fresh = [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, 0, 0, 0, 0, 0, 0]
@@ -2127,7 +2164,9 @@ def _rescan_quota_dir(root, rel, rows, children, scan):
                     continue
                 if not parts:
                     _quota_membership_add(membership, entry.name)
+                scan['settling_entry'] = f'{rel}/{entry.name}' if rel else entry.name
                 child = entry.stat(follow_symlinks=False)
+                del scan['settling_entry']
                 count, reg_bytes, digest, files, needs_stat = _quota_child_row(parts, entry.name, child)
                 if not count:
                     continue
@@ -2143,8 +2182,11 @@ def _rescan_quota_dir(root, rel, rows, children, scan):
     added = []
     for child, identity in present.items():
         if child not in rows or rows[child][:2] != identity:
-            subtree = yield from _scan_new_quota_subtree(root, child)
+            scan['settling_entry'] = child
+            subtree = yield from _scan_new_quota_subtree(root, child, scan['state'])
+            del scan['settling_entry']
             if subtree is None:
+                scan['state']['drift'] = {'path': child, 'reason': 'quota_drift:subtree_scan_incomplete'}
                 scan['dirty'] = True
                 return
             added.append(subtree)
@@ -2168,7 +2210,7 @@ def _rescan_quota_dir(root, rel, rows, children, scan):
 # LLM: 走过之后新出现的子目录沿后台同一排序枚举补扫并收集其目录行，逐项交还对账片（显式传观察容器，可跨片暂停）；
 #   子树中途消失或变化返回None。
 # 函数用途: 分片计算一棵对账走过后才出现的子树的字节、inode与目录行。
-def _scan_new_quota_subtree(root, rel):
+def _scan_new_quota_subtree(root, rel, pass_state):
     state, used, inodes = {}, 0, 0
     iterator = _sorted_quota_entries(root, tuple(rel.split('/')), state=state)
     try:
@@ -2181,6 +2223,8 @@ def _scan_new_quota_subtree(root, rel):
         return None
     finally:
         iterator.close()
+    if state.get('unlistable'):
+        pass_state.setdefault('unlistable', {}).update(state['unlistable'])
     if state.get('metadata_complete') is not True or state.get('scan_rows'):
         return None
     return used, inodes, state.get('dir_stamps') or {}
@@ -2224,6 +2268,10 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
             state = {'prep': deepcopy(prep), **(_quota_metadata_payload(cursor) if cursor
                                                 else _quota_pass_baseline(ledger))}
             state['dir_batches'] = deepcopy(cursor.get('dir_batch', {}))
+            if 'drift' in cursor:
+                state['drift'] = cursor['drift']
+            if cursor.get('unlistable'):
+                state['unlistable'] = {item['path']: item['reason'] for item in cursor['unlistable']}
             scan = {'revision': ledger['revision'], 'last_relpath': cursor.get('last_relpath', ''),
                     'orphans': cursor.get('orphans', sorted(ledger['reservations'])),
                     'used': cursor.get('partial_used_bytes', 0), 'inodes': cursor.get('partial_inode_count', 0),
@@ -2285,6 +2333,10 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
             if scan['settling'] and not complete:
                 cursor_payload.update(settling=True, settling_rel=scan.get('settling_rel'))
             cursor_payload.update(_quota_metadata_payload(scan['state']))
+            if scan['state'].get('unlistable'):
+                cursor_payload['unlistable'] = _quota_issues(scan['state'])
+            if scan['state'].get('drift'):
+                cursor_payload['drift'] = scan['state']['drift']
             # 准入核验的轮转位置跨片保留，免得每片都从表头重核同一批目录。
             if isinstance(previous, dict) and type(previous.get('verify_pos')) is int:
                 cursor_payload['verify_pos'] = previous['verify_pos']
@@ -2324,7 +2376,12 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
                 cursor_payload['dir_batch'] = persisted
             if scan['state'].get('metadata_invalidated'):
                 scan['dirty'] = True
-            if complete:
+            if cursor_payload.get('unlistable') or cursor_payload.get('drift'):
+                # 未观察到的字节不是零。保留上次计量、其后的受控差额及未决预留；旧读者也可识别脏账。
+                ledger.update(usage_authoritative=False, dirty_since=ledger.get('dirty_since') or time.time())
+                if complete:
+                    scan_cleanup.close()
+            elif complete:
                 # 清点放弃过的目录未补正或枚举观察失效，总量照常发布但保持脏，由下一轮补正后才恢复增长。
                 ledger.update(used_bytes=scan['used'], inode_count=scan['inodes'], usage_authoritative=not scan.get('dirty'),
                               dirty_since=time.time() if scan.get('dirty') else None, reservations={}, reserved_bytes=0)
@@ -2382,7 +2439,7 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
                 scan_cleanup.pop_all()
         return {'complete': complete, 'scanned_entries': scanned, 'enumerated_entries': enumerated,
                 'settled_entries': settled, 'replay_allowance': replay_allowance,
-                'used_bytes': ledger['used_bytes'],
+                'usage_authoritative': ledger.get('usage_authoritative') is True, 'used_bytes': ledger['used_bytes'],
                 'inode_count': ledger['inode_count'], 'cursor': ledger['reconcile_cursor']}
 
 
@@ -2809,6 +2866,8 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
         if len(parts) > 64:
             raise OwnerQuotaUnavailable('quota traversal depth exceeded')
         prefix = '/'.join(parts) + '/' if parts else ''
+        if state is not None and '/'.join(parts) in state.get('unlistable', {}):
+            return  # 此轮已记录且置脏；跨片只走后继，下一轮再量。
         remaining = after[len(prefix):] if after.startswith(prefix) else ''
         sub_name, sep, _ = remaining.partition('/')
         if sep == '/' and sub_name:
@@ -2823,6 +2882,8 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
                     descended = True
                 except FileNotFoundError:
                     pass
+                except OSError as exc:
+                    _quota_unlistable(state, (*parts, sub_name), exc)
             # 续点所在目录已消失或被替换时其扫描行不再完整，整表作废；宿主子树不建行，随宿主增删不影响目录表。
             if not descended and isinstance(state, dict) and not _quota_host_managed(parts, sub_name):
                 _drop_quota_metadata(state, invalidated=True)
@@ -2850,6 +2911,11 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
                     if relpath > after:
                         yield relpath, 0, 0
                     continue
+                except OSError as exc:
+                    _quota_unlistable(state, (*parts, name.rstrip('/')), exc)
+                    if relpath > after:
+                        yield relpath, 0, 0
+                    continue
                 excluded = _quota_excluded(parts, name.rstrip('/'), info)
                 if relpath > after:
                     _capture_quota_metadata(state, parts, info, name.rstrip('/'))
@@ -2867,6 +2933,8 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
                         if isinstance(state, dict) and not _quota_host_managed(parts, child_parts[-1]):
                             _drop_quota_metadata(state, invalidated=True)
                         continue
+                    except OSError as exc:
+                        _quota_unlistable(state, child_parts, exc)
             # 字节上限或持久化裁剪可产生不足128项的窗口；短窗口不等于整个目录已读完。
             if len(names) < _QUOTA_SORT_BATCH_ENTRIES and not window_overflow:
                 break
