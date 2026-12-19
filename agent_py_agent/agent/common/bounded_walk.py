@@ -11,6 +11,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
+from os import lseek as _kernel_directory_seek
 from pathlib import Path
 from threading import RLock
 
@@ -143,8 +144,13 @@ class _DirectoryStream:
         return self
 
     def checkpoint(self):
+        # 595：原生目录块已读至内核偏移 2147483647，但另一缓冲枚举器报告 0。两端都用同一内核坐标。
         return {'pending': base64.b64encode(self.pending).decode('ascii'),
-                'offset': _safe_dir_lseek(self.descriptor, 0, os.SEEK_CUR)}
+                'offset': _kernel_directory_seek(self.descriptor, 0, os.SEEK_CUR)}
+
+    def restore_checkpoint(self, point):
+        _kernel_directory_seek(self.descriptor, point['offset'], os.SEEK_SET)
+        self.restore(point['pending'])
 
     def restore(self, pending):
         self.pending = base64.b64decode(pending, validate=True)

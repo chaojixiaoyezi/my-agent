@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import math
 import os
 import stat
+import sys
 import time
 import uuid
 import zlib
@@ -20,12 +22,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from threading import RLock
 
-from ..common import cache_capacity
+from ..common import bounded_walk, cache_capacity
 from ..common.bounded_walk import (
     DIRECTORY_BUFFER_BYTES as _QUOTA_DIR_BUFFER_BYTES,
 )
 from ..common.bounded_walk import (
-    _DirectoryStream as _QuotaDirectoryStream,  # noqa: F401
+    _DirectoryStream as _QuotaDirectoryStream,
 )
 from ..common.bounded_walk import (
     _safe_dir_lseek,
@@ -398,10 +400,14 @@ class OwnerQuotaAdmission:
                     self._invalidated = True
                     self._ledger = None
                     ledger['dirty_since'] = ledger.get('dirty_since') or time.time()
-                    if isinstance(ledger.get('reconcile_cursor'), dict):
-                        _drop_quota_metadata(ledger['reconcile_cursor'], invalidated=True)
-                    else:
-                        ledger['reconcile_cursor'] = {'complete': False, 'metadata_complete': False, 'metadata_invalidated': True}
+                    if not isinstance(ledger.get('reconcile_cursor'), dict):
+                        ledger['reconcile_cursor'] = {'complete': False}
+                    cursor = ledger['reconcile_cursor']
+                    if snapshot.get('unlistable'):
+                        cursor['unlistable'] = _quota_issues(snapshot)
+                        _carry_quota_control_baseline(ledger, cursor)
+                        ledger['usage_authoritative'] = False
+                    _drop_quota_metadata(cursor, invalidated=True)
                     try:
                         _write_quota_ledger(root, ledger)
                     except BaseException:
@@ -426,8 +432,12 @@ class OwnerQuotaAdmission:
             snapshot_invalidated = True
             self._ledger = None
             cursor = ledger.get('reconcile_cursor') or {}
-            if cursor.get('complete') is False and ledger.get('usage_authoritative') is True:
-                # 活跃对账保留原逐目录表和epoch来补正漂移；撤销旧计数权威，后续bounded也必须拒绝。
+            if cursor.get('unlistable') or (cursor.get('complete') is False and ledger.get('usage_authoritative') is True):
+                # 大目录前台核验也可能先遇到不可列项。仅此时保留控制写依据。
+                # 其它活跃对账的核验失败保留原目录表和 epoch 补正漂移，仍拒绝控制增长。
+                if cursor.get('unlistable'):
+                    _carry_quota_control_baseline(ledger, cursor)
+                    _drop_quota_metadata(cursor, invalidated=True)
                 ledger.update(usage_authoritative=False, dirty_since=time.time())
                 try:
                     _write_quota_ledger(root, ledger)
@@ -438,12 +448,13 @@ class OwnerQuotaAdmission:
                 self._invalidated = True
                 self.commit_delta(final=False)
             ledger = _read_quota_ledger(root)
-        # 有界控制写只消费上次完整权威计数，未知初始账、孤儿预留、根身份变化与扫描失效绝不放行。
+        # 控制写受调用方的单次增长额约束，冷段副本另受下方含暂存的临界水位约束。
+        # 目录不可列时两者都只能消费同一根上一次完整计量及其后已结算的差额。
         bounded = bounded_host_control or (
-            not complete and not authoritative and not snapshot_invalidated
-            and type(bounded_control_growth_bytes) is int
-            and 0 < peak_growth <= bounded_control_growth_bytes
-            and _quota_control_baseline(root, ledger, reservation=self._reservation)
+            not complete and not authoritative and peak_growth > 0
+            and (retained_copy or type(bounded_control_growth_bytes) is int
+                 and peak_growth <= bounded_control_growth_bytes)
+            and _quota_control_baseline(root, ledger, reservation=self._reservation, system=True)
         )
         permanent_pending = False
         if not complete and not authoritative and not bounded and peak_growth > 0:
@@ -459,6 +470,13 @@ class OwnerQuotaAdmission:
             else:
                 ledger['dirty_since'] = ledger.get('dirty_since') or time.time()
                 _write_quota_ledger(root, ledger)
+                cursor = ledger.get('reconcile_cursor')
+                problem = _quota_problem(cursor)
+                if problem:
+                    raise OwnerQuotaUnavailable(
+                        f"无法核实 {problem['path']} 的用量（{problem['reason']}）。"
+                        "本次新增空间未获准；后续维护会自动重新核对。",
+                        reason_code=problem['reason'])
                 raise OwnerQuotaUnavailable('owner usage reconciliation pending; growth refused', reason_code='reconciliation_pending')
         used = total if complete else ledger['used_bytes'] if authoritative or bounded or permanent_pending else max(ledger['used_bytes'], self._enforcer.max_bytes)
         projection = OwnerQuotaProjection(
@@ -1268,7 +1286,7 @@ def _drop_quota_metadata(state, *, invalidated=False):
     if invalidated:
         state['metadata_invalidated'] = True
     for key in ('dir_stamps', 'base_rows', 'scan_rows', 'metadata_bytes',
-                'root_membership', 'root_membership_scan'):
+                'root_membership', 'root_membership_scan', 'root_settlement'):
         state.pop(key, None)
 
 
@@ -1653,6 +1671,10 @@ def _verify_quota_metadata(root, cursor, *, touched=(), budget=None, verify_root
                 cursor['root_membership'] = membership
             cursor['verify_pos'] = (position + visited) % len(names)
             return True
+        except OSError as exc:
+            if rel and (reason := _quota_unlistable_reason(exc)):
+                cursor['unlistable'] = [{'path': rel, 'reason': reason}]
+            raise
         finally:
             os.close(root_fd)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
@@ -1953,12 +1975,17 @@ def _apply_quota_pass_changes(root, cursor, paths, before_children):
             cursor['root_membership'] = membership
         if _quota_membership_valid(scanning_members):
             cursor['root_membership_scan'] = scanning_members
-        for rel, (row, _vouched, _dentries) in rows.items():
+        for rel, (row, _vouched, dentries) in rows.items():
             if row is None:
                 fresh.pop(rel, None)
                 base.pop(rel, None)
                 scanning.pop(rel, None)
                 continue
+            # 原生目录流没有按名称排序，不能判断变更项是否已计入前缀。只重做根清点，
+            # 保留本轮枚举和已结算的差额；子目录内写入和账本换名不影响根的计费摘要。
+            if not rel and 'root_settlement' in cursor and (dentries or row[4:] != table[rel][4:]):
+                del cursor['root_settlement']
+                cursor['settling_rel'] = None
             if rel in failed:
                 row[2] = row[3] = 0
             if rel in fresh or rel not in base and rel and (settling or rel + '/' <= last):
@@ -1975,6 +2002,45 @@ def _apply_quota_pass_changes(root, cursor, paths, before_children):
             _drop_quota_metadata(cursor)
         cursor.pop('metadata_bytes', None)
     return not failed and not cursor.get('metadata_invalidated')
+
+
+def _quota_unlistable_reason(exc):
+    if exc.errno in (errno.EACCES, errno.EPERM, errno.EIO):
+        return f'quota_unlistable:{errno.errorcode[exc.errno]}'
+
+
+def _quota_unlistable(state, parts, exc):
+    """Keep a failed directory, report its relative name and invalidate incomplete counts."""
+    if state is None or not (reason := _quota_unlistable_reason(exc)):
+        raise exc
+    state.setdefault('unlistable', {})['/'.join(parts)] = reason
+    _drop_quota_metadata(state, invalidated=True)
+
+
+def _quota_issues(state):
+    return [{'path': path, 'reason': reason} for path, reason in state['unlistable'].items()]
+
+
+def _quota_problem(cursor):
+    if isinstance(cursor, dict):
+        if cursor.get('unlistable'):
+            return cursor['unlistable'][0]
+        return cursor.get('drift') or cursor.get('unlistable_baseline')
+
+
+def _carry_quota_control_baseline(ledger, cursor):
+    """保留同根历史计量的依据和拒写原因，不把上轮不可列目录放进本轮跳过清单。"""
+    previous = ledger.get('reconcile_cursor')
+    if (not isinstance(previous, dict) or previous.get('drift') or cursor.get('drift')
+            or previous.get('root_dev') != cursor.get('root_dev')
+            or previous.get('root_ino') != cursor.get('root_ino')):
+        return
+    prior = previous.get('unlistable_baseline')
+    if cursor.get('unlistable') and (
+            prior or ledger.get('usage_authoritative') is True and not previous.get('metadata_invalidated')):
+        cursor['unlistable_baseline'] = cursor['unlistable'][0]
+    elif prior and not cursor.get('complete') and not cursor.get('metadata_invalidated'):
+        cursor['unlistable_baseline'] = prior
 
 
 # LLM: FD逐层nofollow，不以路径别名扫描外部；每条目录项都消耗预算，深度超过64关闭式拒绝；排除项不计也不进入。
@@ -2002,6 +2068,10 @@ def _quota_entries(root, parts=()):
                         _drop_quota_metadata(state, invalidated=True)
                     yield (0, 0)
                     continue
+                except OSError as exc:
+                    _quota_unlistable(state, (*parts, entry.name), exc)
+                    yield (0, 0)
+                    continue
                 _capture_quota_metadata(state, parts, info, entry.name)
                 if _quota_excluded(parts, entry.name, info):
                     yield (0, 0)
@@ -2014,6 +2084,8 @@ def _quota_entries(root, parts=()):
                         if state is not None and not _quota_host_managed(parts, entry.name):
                             _drop_quota_metadata(state, invalidated=True)
                         continue
+                    except OSError as exc:
+                        _quota_unlistable(state, (*parts, entry.name), exc)
         _finish_quota_dir(state, parts)
     finally:
         os.close(descriptor)
@@ -2052,8 +2124,8 @@ def _bounded_quota_snapshot(root, *, max_entries, max_ms):
 #   目录戳不能排除同tick外写或核对至rename之间的外写；重扫仍逐项使用原结算额度。上一轮留下而本轮未走到的旧行直接丢弃。
 #   每轮只建一次清点生成器：首步逐行比目录戳（行数受目录表字节上限约束）；之后重扫的每个目录项、补扫的每个排序项都交还
 #   一次对账片，受本片条目与时间额度约束，额度用尽即暂停到下一片续作，单片工作不随漂移规模增长。已重扫完的目录换上新戳，
-#   冷恢复后不再重扫；重扫到一半遇冷恢复的目录不再从头重扫，本轮照常发布但置脏，由下一轮正常扫描补正，避免反复冷恢复时
-#   永远走不完。任何意外错误放弃整张目录表，回到受控写代次，不发布半张表。
+#   冷恢复后不再重扫；根目录从已读的原生目录块断点接着核对。非根目录因已观察到变更而重扫，中途失去清点时保留脏账。
+#   不以不完整的总量授权增长。
 # 函数用途: 在发布完整对账前分片补正走过之后发生的准入外增删。
 def _settle_quota_pass_drift(root, scan):
     state = scan['state']
@@ -2062,17 +2134,21 @@ def _settle_quota_pass_drift(root, scan):
             scan['dirty'] = True
         return
     if state.get('scan_rows'):
+        state['drift'] = {'path': next(iter(state['scan_rows'])) or '.', 'reason': 'quota_drift:unfinished_directory_row'}
         scan['dirty'] = True
         _drop_quota_metadata(state, invalidated=True)
         return
     rows = state.setdefault('dir_stamps', {})
     state.pop('base_rows', None)
     state.pop('metadata_bytes', None)
+    rel = ''
     try:
         root_fd = open_directory_beneath(root, (), require_dir_fd=True)
         try:
-            changed = [(rel, row) for rel, row in sorted(rows.items())
-                       if not rel or not _quota_stamp_unchanged(root_fd, rel, row)]
+            changed = []
+            for rel, row in sorted(rows.items()):
+                if not rel or not _quota_stamp_unchanged(root_fd, rel, row):
+                    changed.append((rel, row))
         finally:
             os.close(root_fd)
         children = {}
@@ -2082,14 +2158,17 @@ def _settle_quota_pass_drift(root, scan):
         for rel, expected_row in changed:
             if rows.get(rel) is not expected_row:
                 continue
-            if rel == scan.get('retry_rel'):
+            if rel and rel == scan.get('retry_rel'):
                 # 已置脏发布，下一轮从头补正，其余目录不必再重扫。
+                state['drift'] = {'path': rel or '.', 'reason': 'quota_drift:interrupted_settlement'}
                 scan['dirty'] = True
                 break
             scan['settling_rel'] = rel
             yield from _rescan_quota_dir(root, rel, rows, children, scan)
             scan['settling_rel'] = None
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+    except OSError as exc:
+        code = errno.errorcode[exc.errno] if exc.errno in errno.errorcode else type(exc).__name__
+        state['drift'] = {'path': scan.pop('settling_entry', rel) or '.', 'reason': f'quota_drift:{code}'}
         scan['dirty'] = True
         _drop_quota_metadata(state, invalidated=True)
         return
@@ -2108,43 +2187,83 @@ def _rescan_quota_dir(root, rel, rows, children, scan):
     parts = tuple(rel.split('/')) if rel else ()
     try:
         descriptor = open_directory_beneath(root, parts, require_dir_fd=True)
-    except (FileNotFoundError, NotADirectoryError):
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        scan['state']['drift'] = {'path': rel or '.', 'reason': f'quota_drift:{type(exc).__name__}'}
         scan['dirty'] = True
         return
     try:
         info = os.fstat(descriptor)
         if [info.st_dev, info.st_ino] != row[:2]:
+            scan['state']['drift'] = {'path': rel or '.', 'reason': 'quota_drift:directory_identity_changed'}
             scan['dirty'] = True
             return
-        fresh = [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, 0, 0, 0, 0, 0, 0]
+        point = scan.get('root_settlement') if not parts else None
+        resumed = point is not None and point['platform'] == sys.platform
+        if resumed:
+            fresh, membership = point['row'], point['members']
+        else:
+            fresh = [info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, 0, 0, 0, 0, 0, 0]
+            membership = [0, 0, 0, 0]
         present = {}
-        membership = [0, 0, 0, 0]
-        with os.scandir(descriptor) as entries:
+        with (os.scandir(descriptor) if parts else bounded_walk.checkpoint_scandir(descriptor)) as entries:
+            checkpointable = isinstance(entries, _QuotaDirectoryStream)
+            if not parts and scan.get('retry_rel') == '' and not checkpointable:
+                scan['state']['drift'] = {'path': '.', 'reason': 'quota_drift:settlement_backend_unavailable'}
+                scan['dirty'] = True
+                return
+            if resumed:
+                entries.restore_checkpoint(point)
+            if checkpointable:
+                # measured: 590 的 1455 文件轨迹在根清点第 1024 项被淘汰；保留未读内核块和已算目录行，不重放前缀。
+                scan['root_settlement'] = {'row': fresh, 'members': membership, 'platform': sys.platform}
+                scan['root_checkpoint'] = entries.checkpoint
             for entry in entries:
-                yield None
+                name = entry.name
+                if resumed and not _valid_quota_parts((name,)):
+                    scan['state']['drift'] = {'path': '.', 'reason': 'quota_drift:invalid_settlement_entry'}
+                    scan['dirty'] = True
+                    return
                 fresh[7] += 1
-                if not parts and entry.name in _QUOTA_CONTROL_NAMES or _quota_host_managed(parts, entry.name):
-                    continue
-                if not parts:
-                    _quota_membership_add(membership, entry.name)
-                child = entry.stat(follow_symlinks=False)
-                count, reg_bytes, digest, files, needs_stat = _quota_child_row(parts, entry.name, child)
-                if not count:
-                    continue
-                fresh[4] += 1
-                fresh[5] += reg_bytes
-                fresh[6] = (fresh[6] + digest) & _QUOTA_HASH_MASK
-                fresh[8] += files
-                fresh[9] += needs_stat
-                if stat.S_ISDIR(child.st_mode):
-                    present[f'{rel}/{entry.name}' if rel else entry.name] = [child.st_dev, child.st_ino]
+                if (parts or name not in _QUOTA_CONTROL_NAMES) and not _quota_host_managed(parts, name):
+                    if not parts:
+                        _quota_membership_add(membership, name)
+                    scan['settling_entry'] = f'{rel}/{name}' if rel else name
+                    child = (entry.stat(follow_symlinks=False) if parts else
+                             os.stat(name, dir_fd=descriptor, follow_symlinks=False))
+                    del scan['settling_entry']
+                    count, reg_bytes, digest, files, needs_stat = _quota_child_row(parts, name, child)
+                    if count:
+                        fresh[4] += 1
+                        fresh[5] += reg_bytes
+                        fresh[6] = (fresh[6] + digest) & _QUOTA_HASH_MASK
+                        fresh[8] += files
+                        fresh[9] += needs_stat
+                        if stat.S_ISDIR(child.st_mode):
+                            present[f'{rel}/{name}' if rel else name] = [child.st_dev, child.st_ino]
+                yield None
     finally:
+        if not parts:
+            scan.pop('root_checkpoint', None)
+            scan.pop('root_settlement', None)
         os.close(descriptor)
+    if resumed:
+        # 冷续后没有前半段的子目录清单；只签认与本轮完整枚举严格吻合的成员、身份/大小摘要及直接用量。
+        if (fresh[:2] != row[:2] or fresh[4:7] != row[4:7] or fresh[8:] != row[8:]
+                or membership != scan['state'].get('root_membership')):
+            scan['state']['drift'] = {'path': '.', 'reason': 'quota_drift:root_observations_differ'}
+            scan['dirty'] = True
+            return
+        rows[rel] = fresh
+        return
     added = []
     for child, identity in present.items():
         if child not in rows or rows[child][:2] != identity:
-            subtree = yield from _scan_new_quota_subtree(root, child)
+            scan['settling_entry'] = child
+            subtree = yield from _scan_new_quota_subtree(root, child, scan['state'])
+            del scan['settling_entry']
             if subtree is None:
+                if not scan['state'].get('drift') and not scan['state'].get('unlistable'):
+                    scan['state']['drift'] = {'path': child, 'reason': 'quota_drift:subtree_scan_incomplete'}
                 scan['dirty'] = True
                 return
             added.append(subtree)
@@ -2168,7 +2287,7 @@ def _rescan_quota_dir(root, rel, rows, children, scan):
 # LLM: 走过之后新出现的子目录沿后台同一排序枚举补扫并收集其目录行，逐项交还对账片（显式传观察容器，可跨片暂停）；
 #   子树中途消失或变化返回None。
 # 函数用途: 分片计算一棵对账走过后才出现的子树的字节、inode与目录行。
-def _scan_new_quota_subtree(root, rel):
+def _scan_new_quota_subtree(root, rel, pass_state):
     state, used, inodes = {}, 0, 0
     iterator = _sorted_quota_entries(root, tuple(rel.split('/')), state=state)
     try:
@@ -2177,10 +2296,15 @@ def _scan_new_quota_subtree(root, rel):
             if entry is not None:
                 used += entry[1]
                 inodes += entry[2]
-    except (FileNotFoundError, NotADirectoryError):
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        pass_state['drift'] = {'path': rel, 'reason': f'quota_drift:{type(exc).__name__}'}
         return None
     finally:
         iterator.close()
+    if state.get('unlistable'):
+        pass_state.setdefault('unlistable', {}).update(state['unlistable'])
+    if 'drift' in state:
+        pass_state['drift'] = state['drift']
     if state.get('metadata_complete') is not True or state.get('scan_rows'):
         return None
     return used, inodes, state.get('dir_stamps') or {}
@@ -2224,6 +2348,11 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
             state = {'prep': deepcopy(prep), **(_quota_metadata_payload(cursor) if cursor
                                                 else _quota_pass_baseline(ledger))}
             state['dir_batches'] = deepcopy(cursor.get('dir_batch', {}))
+            if 'drift' in cursor:
+                state['drift'] = cursor['drift']
+            if cursor.get('unlistable'):
+                state['unlistable'] = {item['path']: item['reason'] for item in cursor['unlistable']}
+            state['pending_reservations'] = bool(ledger['reservations'])
             scan = {'revision': ledger['revision'], 'last_relpath': cursor.get('last_relpath', ''),
                     'orphans': cursor.get('orphans', sorted(ledger['reservations'])),
                     'used': cursor.get('partial_used_bytes', 0), 'inodes': cursor.get('partial_inode_count', 0),
@@ -2231,6 +2360,8 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
                     'started_at': cursor.get('started_at', time.time()), 'state': state,
                     'settling': cursor.get('settling') is True,
                     'retry_rel': cursor.get('settling_rel'), 'dirty': cursor.get('metadata_invalidated') is True}
+            if 'root_settlement' in cursor:
+                scan['root_settlement'] = deepcopy(cursor['root_settlement'])
             # 枚举已走完、正在清点漂移的一轮直接续清点，不再重放已走完的枚举。
             scan['iterator'] = (_settle_quota_pass_drift(root, scan) if scan['settling'] else
                                 _sorted_quota_entries(root, after=scan['last_relpath'], state=state))
@@ -2239,6 +2370,9 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
                 _drop_quota_metadata(scan['state'], invalidated=bool(previous.get('metadata_invalidated')))
                 if previous.get('metadata_invalidated'):
                     scan['dirty'] = True
+                    # 前台拒写不推进 revision。热扫描也要继承两片之间首次观察到的不可列项。
+                    if previous.get('unlistable') and not scan['state'].get('unlistable'):
+                        scan['state']['unlistable'] = {item['path']: item['reason'] for item in previous['unlistable']}
         complete, scanned, enumerated, settled = False, 0, 0, 0
         enumeration_budget = max(1024, max_entries * 4)
         # 重放也计入枚举；旧前缀吃满普通预算时，额外只给该持久前缀一次重放额度。
@@ -2284,7 +2418,15 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
                 'ledger_revision': ledger['revision'], 'root_dev': identity.st_dev, 'root_ino': identity.st_ino}
             if scan['settling'] and not complete:
                 cursor_payload.update(settling=True, settling_rel=scan.get('settling_rel'))
+                if 'root_checkpoint' in scan:
+                    cursor_payload['root_settlement'] = {**deepcopy(scan['root_settlement']), **scan['root_checkpoint']()}
             cursor_payload.update(_quota_metadata_payload(scan['state']))
+            if scan['state'].get('unlistable'):
+                cursor_payload['unlistable'] = _quota_issues(scan['state'])
+            if scan['state'].get('drift'):
+                cursor_payload['drift'] = scan['state']['drift']
+            if cursor_payload.get('unlistable') or not complete:
+                _carry_quota_control_baseline(ledger, cursor_payload)
             # 准入核验的轮转位置跨片保留，免得每片都从表头重核同一批目录。
             if isinstance(previous, dict) and type(previous.get('verify_pos')) is int:
                 cursor_payload['verify_pos'] = previous['verify_pos']
@@ -2324,7 +2466,12 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
                 cursor_payload['dir_batch'] = persisted
             if scan['state'].get('metadata_invalidated'):
                 scan['dirty'] = True
-            if complete:
+            if cursor_payload.get('unlistable') or cursor_payload.get('drift'):
+                # 未观察到的字节不是零。保留上次计量、其后的受控差额及未决预留；旧读者也可识别脏账。
+                ledger.update(usage_authoritative=False, dirty_since=ledger.get('dirty_since') or time.time())
+                if complete:
+                    scan_cleanup.close()
+            elif complete:
                 # 清点放弃过的目录未补正或枚举观察失效，总量照常发布但保持脏，由下一轮补正后才恢复增长。
                 ledger.update(used_bytes=scan['used'], inode_count=scan['inodes'], usage_authoritative=not scan.get('dirty'),
                               dirty_since=time.time() if scan.get('dirty') else None, reservations={}, reserved_bytes=0)
@@ -2382,7 +2529,7 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
                 scan_cleanup.pop_all()
         return {'complete': complete, 'scanned_entries': scanned, 'enumerated_entries': enumerated,
                 'settled_entries': settled, 'replay_allowance': replay_allowance,
-                'used_bytes': ledger['used_bytes'],
+                'usage_authoritative': ledger.get('usage_authoritative') is True, 'used_bytes': ledger['used_bytes'],
                 'inode_count': ledger['inode_count'], 'cursor': ledger['reconcile_cursor']}
 
 
@@ -2565,15 +2712,19 @@ def _valid_quota_prep_cursor(prep):
     if (not isinstance(controls, list) or controls != sorted(set(controls))
             or any(parts or name not in (_QUOTA_LEDGER, _QUOTA_LOCK_BASENAME + '.lock') for name in controls)):
         return False
-    if pending is not None:
-        if not isinstance(pending, str) or len(pending) > (_QUOTA_DIR_BUFFER_BYTES + 2) // 3 * 4:
-            return False
-        try:
-            if len(base64.b64decode(pending, validate=True)) > _QUOTA_DIR_BUFFER_BYTES or block_skip:
-                return False
-        except ValueError:
-            return False
+    if pending is not None and (block_skip or not _valid_quota_dir_buffer(pending)):
+        return False
     return True
+
+
+def _valid_quota_dir_buffer(pending):
+    if not isinstance(pending, str) or len(pending) > (_QUOTA_DIR_BUFFER_BYTES + 2) // 3 * 4:
+        return False
+    try:
+        return len(base64.b64decode(pending, validate=True)) <= _QUOTA_DIR_BUFFER_BYTES
+    # absent: malformed base64 has no resumable directory block; the caller starts a fresh scan.
+    except ValueError:
+        return False
 
 
 # LLM: 只恢复闲置未超期、同root身份及同写revision的完整游标；旧格式缺部分统计须重扫，不猜累计值。
@@ -2619,6 +2770,14 @@ def _resumable_quota_cursor(root, ledger):
                 return None
         elif not open_dirs <= set(tables[2]) or any(rel and last != rel and not last.startswith(rel + '/')
                                                     for rel in tables[2]):
+            return None
+    if 'root_settlement' in cursor:
+        work = cursor['root_settlement']
+        if (cursor.get('metadata_complete') is not True or cursor.get('settling') is not True or cursor.get('settling_rel') != ''
+                or not isinstance(work, dict) or not _valid_quota_row(work.get('row'))
+                or not _quota_membership_valid(work.get('members')) or not isinstance(work.get('platform'), str)
+                or type(work.get('offset')) is not int or not 0 <= work['offset'] <= sys.maxsize
+                or not _valid_quota_dir_buffer(work.get('pending'))):
             return None
     if 'prep' in cursor and cursor['prep'] is not None and not _valid_quota_prep_cursor(cursor['prep']):
         return None
@@ -2807,8 +2966,14 @@ def _quota_sorted_stat(root, parts, name):
 def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=None):
     try:
         if len(parts) > 64:
-            raise OwnerQuotaUnavailable('quota traversal depth exceeded')
+            if state is None or state.get('pending_reservations'):
+                raise OwnerQuotaUnavailable('quota traversal depth exceeded', reason_code='quota_drift:traversal_depth_exceeded')
+            state['drift'] = {'path': '/'.join(parts), 'reason': 'quota_drift:traversal_depth_exceeded'}
+            _drop_quota_metadata(state, invalidated=True)
+            return
         prefix = '/'.join(parts) + '/' if parts else ''
+        if state is not None and '/'.join(parts) in state.get('unlistable', {}):
+            return  # 此轮已记录且置脏；跨片只走后继，下一轮再量。
         remaining = after[len(prefix):] if after.startswith(prefix) else ''
         sub_name, sep, _ = remaining.partition('/')
         if sep == '/' and sub_name:
@@ -2823,16 +2988,15 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
                     descended = True
                 except FileNotFoundError:
                     pass
+                except OSError as exc:
+                    _quota_unlistable(state, (*parts, sub_name), exc)
             # 续点所在目录已消失或被替换时其扫描行不再完整，整表作废；宿主子树不建行，随宿主增删不影响目录表。
             if not descended and isinstance(state, dict) and not _quota_host_managed(parts, sub_name):
                 _drop_quota_metadata(state, invalidated=True)
             last_name = sub_name + '/'
         else:
             last_name = remaining
-        while True:
-            names = yield from _quota_sorted_names(root, parts, last_name, state=state, descriptor=descriptor)
-            if not names:
-                break
+        while names := (yield from _quota_sorted_names(root, parts, last_name, state=state, descriptor=descriptor)):
             batch = state.get('dir_batches', {}).get('/'.join(parts), {}) if isinstance(state, dict) else {}
             window_overflow = batch.get('overflow', False)
             for name in names:
@@ -2847,6 +3011,11 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
                 except FileNotFoundError:
                     if isinstance(state, dict) and not _quota_host_managed(parts, name.rstrip('/')):
                         _drop_quota_metadata(state, invalidated=True)
+                    if relpath > after:
+                        yield relpath, 0, 0
+                    continue
+                except OSError as exc:
+                    _quota_unlistable(state, (*parts, name.rstrip('/')), exc)
                     if relpath > after:
                         yield relpath, 0, 0
                     continue
@@ -2867,6 +3036,8 @@ def _sorted_quota_entries(root, parts=(), *, after='', state=None, descriptor=No
                         if isinstance(state, dict) and not _quota_host_managed(parts, child_parts[-1]):
                             _drop_quota_metadata(state, invalidated=True)
                         continue
+                    except OSError as exc:
+                        _quota_unlistable(state, child_parts, exc)
             # 字节上限或持久化裁剪可产生不足128项的窗口；短窗口不等于整个目录已读完。
             if len(names) < _QUOTA_SORT_BATCH_ENTRIES and not window_overflow:
                 break
@@ -2903,13 +3074,13 @@ def _check_quota_cancelled(should_cancel=None):
 
 # LLM: 只用完整扫描发布的计数；脏账允许有限控制写但不变成干净账，根替换和孤儿预留仍关闭。
 # 函数用途: 判断挂起对账是否有可累加的历史权威用量。
-def _quota_control_baseline(root, ledger, *, reservation):
+def _quota_control_baseline(root, ledger, *, reservation, system=False):
     cursor = ledger.get('reconcile_cursor')
-    if (not isinstance(cursor, dict)
-            or not (ledger.get('usage_authoritative') is True
-                or 'usage_authoritative' not in ledger and cursor.get('complete') is True and ledger.get('dirty_since') is None)
-            or cursor.get('metadata_invalidated') is True
-            or (ledger.get('reservations') or {}).keys() - {reservation}):
+    if not isinstance(cursor, dict) or (ledger.get('reservations') or {}).keys() - {reservation}:
         return False
-    info = root.stat(follow_symlinks=False)
-    return (info.st_dev, info.st_ino) == (cursor.get('root_dev'), cursor.get('root_ino'))
+    if system and cursor.get('unlistable_baseline') and not cursor.get('drift'):
+        return _quota_root_matches(root, cursor)
+    return (cursor.get('metadata_invalidated') is not True
+            and (ledger.get('usage_authoritative') is True
+                 or 'usage_authoritative' not in ledger and cursor.get('complete') is True and ledger.get('dirty_since') is None)
+            and _quota_root_matches(root, cursor))

@@ -5,6 +5,7 @@ import os
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
@@ -305,10 +306,38 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
         finally:
             active_owner = None
 
+    # 只做投影的维护拍也能封段。单项可在返回后执行，按入队时的 owner 核验，不能沿用下一拍的授权。
+    projected_owner = ContextVar("projected_owner", default=None)
+    advance_projection = telemetry.advance_legacy_pack_without_unlink
+    acquire = telemetry._slice_workers.acquire
+
+    def observe_projection(request, result):
+        owner = request.home.owner_home_dir
+        if request.kind != "task_call_telemetry" or request.legal_hold:
+            receipt_errors.append((request.kind, owner, "owner 投影授权不匹配", request.legal_hold))
+        with projected_owner.set(owner):
+            return advance_projection(request, result)
+
+    def observe_acquire(owner, options, operation):
+        admitted = projected_owner.get()
+        _period, _size, _grace, allow_unlink, _held = options
+        if owner != admitted or allow_unlink is not False:
+            receipt_errors.append(("后台封段须获对应 owner 的不可删除授权", owner, admitted, options))
+
+        def observed():
+            with projected_owner.set(admitted):
+                return operation()
+
+        return acquire(owner, options, observed)
+
     def observe_task_pack(owner, **kwargs):
-        if owner != active_owner:
-            receipt_errors.append(("W3 只能从对应 owner 的留存通道进入", owner, active_owner))
+        projected = projected_owner.get()
+        expected_owner = active_owner if projected is None else projected
+        if owner != expected_owner:
+            receipt_errors.append(("W3 只能从对应 owner 的留存通道进入", owner, expected_owner))
         receipt = compact_tasks(owner, **kwargs)
+        if projected is not None and receipt["unlinked"]:
+            receipt_errors.append(("投影封段不得删除原件", projected, receipt))
         if receipt["errors"]:
             receipt_errors.append(("task_call_telemetry", owner, receipt))
         owner_graces[owner, kwargs["unlink_grace_seconds"], now] += 1
@@ -318,6 +347,8 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
 
     monkeypatch.setattr(gateway_loops, "_compact_legacy_slice", observe_dispatch)
     monkeypatch.setattr(telemetry, "maintain_task_call_telemetry_lane", observe_owner_lane)
+    monkeypatch.setattr(telemetry, "advance_legacy_pack_without_unlink", observe_projection)
+    monkeypatch.setattr(telemetry._slice_workers, "acquire", observe_acquire)
     monkeypatch.setattr(telemetry, "_compact_legacy_slice", observe_task_pack)
     for _ in range(24):
         migration.tick()

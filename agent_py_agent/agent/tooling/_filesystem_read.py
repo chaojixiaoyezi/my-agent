@@ -155,6 +155,14 @@ def owner_quota_error_result(tool_name: str, exc: BaseException) -> ToolHandlerO
                 }
             },
         )
+    if isinstance(exc, OwnerQuotaUnavailable) and exc.reason_code.startswith("quota_unlistable:"):
+        return ToolHandlerOutcome(
+            tool_name,
+            False,
+            f"{exc}目录恢复可读且配额核对通过后，写入会自动恢复。",
+            error_code="OWNER_QUOTA_UNAVAILABLE",
+            result_envelope={"owner_quota": {"reason_code": exc.reason_code}},
+        )
     return ToolHandlerOutcome(
         tool_name,
         False,

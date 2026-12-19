@@ -280,6 +280,7 @@ def test_chart_and_total_csv_succeed_while_debug_and_secret_paths_blocked_across
     reg = scripts_tool.execute(
         {
             "action": "save",
+            "effects": "external",
             "description": "测试描述",
             "script_id": "artifact_pub_probe",
             "code": (
