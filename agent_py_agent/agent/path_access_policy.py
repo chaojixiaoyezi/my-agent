@@ -11,6 +11,7 @@ import platform
 import re
 import stat
 import sys
+import time
 import unicodedata
 
 try:
@@ -1137,8 +1138,8 @@ def _owner_state_file_parts() -> tuple[tuple[str, ...], ...]:
 
 
 # LLM: H3 硬链接加固：文件工具自己建不了硬链接，但会顺着已有的硬链接写进去。只在目标是有多个链接的普通文件时才比对：
-#   数据根各配置目录里的文件每次直接比；各 owner 的配置与运行状态里声明的文件按 _owner_host_links 的 inode 表比（st_dev + st_ino），
-#   表在第一次遇到多链接目标时建立、owner 布局变化时重建，代价不随 owner 数增长。运行状态目录（日志、缓存、归档等可能很大）和
+#   数据根各配置目录里的文件每次直接比；各 owner 的配置与运行状态里声明的文件按 _owner_host_links 的 inode 表找候选（st_dev +
+#   st_ino），再排除目标自己、按当前身份复核；表在第一次遇到多链接目标时建立、owner 布局变化时重建，代价不随 owner 数增长。运行状态目录（日志、缓存、归档等可能很大）和
 #   任务里的托管位置不枚举。已知差异：表建立后才给某个 owner 宿主文件新建的硬链接，要到布局变化或进程重启才被看到；模型命令在
 #   macOS 沙箱里 deny file-link，不能自己建。只读元数据，目标读不了按没命中处理。
 # 函数用途: 目标和某个宿主托管文件是同一个文件时返回那个文件，否则 None。
@@ -1151,7 +1152,10 @@ def _hardlinked_host_file(path: Path, agent_home_root: Path) -> Path | None:
         return None
     roots = (agent_home_root.joinpath(*parts) for parts in HOST_CONFIG_HOME_PARTS)
     found = next((item for root in roots for item in _files_at(root) if item != path and _same_file(info, item)), None)
-    return found or _owner_host_links(agent_home_root).get((info.st_dev, info.st_ino))
+    if found is not None:
+        return found
+    linked = _owner_host_links(agent_home_root).get((info.st_dev, info.st_ino), ())
+    return next((item for item in linked if item != path and _same_file(info, item)), None)
 
 
 # LLM: 递归枚举给定路径下的普通文件（若自身是文件则返回单元素元组），OSError安全降级为空元组。
@@ -2064,7 +2068,8 @@ def persona_write_decision(path: Path, agent_home_root: Path, owner_home: Path |
 # LLM: 备忘不保存任何放行或拒写结论，只记下按布局找不到其保护的owner：来源配置投影出错或有保护路径在自家home之外、persona
 #   不是目录、默认人格节点是符号链接或lstat出错、owner名折叠大小写后与local/users容器同名（这些每次仍走单owner原判定，修好即
 #   自愈）；默认人格节点有多个硬链接时记inode到owner；枚举出错的布局项单列；owners及其各级上层目录的设备/inode用来把别名写法
-#   映射回来。印记是owners与各层布局容器的设备/inode/mtime/ctime。值不可变，按数据根整份替换，不加锁：并发重建得到同样结果，
+#   映射回来；特殊owner与有来源配置的owner按折叠大小写的路径记下磁盘写法（canonical），核对记录归属时用。印记是owners与各层
+#   布局容器的设备/inode/mtime/ctime。值不可变，按数据根整份替换，不加锁：并发重建得到同样结果，
 #   旧印记的备忘会在下一次写时再重建。
 # 类用途: 一个数据根下Full Access人格保护的owner备忘。
 @dataclass(frozen=True, eq=False)
@@ -2074,6 +2079,7 @@ class _PersonaOwnerMemo:
     owners: Path
     aliases: dict[tuple[int, int], Path]
     special: tuple[Path, ...]
+    canonical: dict[tuple[str, ...], Path]
     linked: dict[tuple[int, int], Path]
     offenders: tuple[tuple[str, Path], ...]
 
@@ -2086,7 +2092,10 @@ _persona_owner_memos: dict[Path, _PersonaOwnerMemo] = {}
 #   某owner默认人格节点同inode时的那个owner，各走一次原单owner判定。owners或任一布局容器的印记变化时重建备忘：新建、删除、换成
 #   符号链接的owner都会改所在容器的时间，来源仓库提交配置后由persona_sources_changed改owners的时间。
 #   已知差异：不经产品代码手工改别的owner的agents_source.json或来源文件、把已有默认人格节点换成符号链接或给它新建硬链接，要到
-#   下一次布局变化、来源提交或进程重启才被看到；来源配置落盘与改时间之间的瞬间，与原判定"先查后写"之间的竞争同级。
+#   下一次布局变化、来源提交或进程重启才被看到；来源配置落盘与改时间之间的瞬间，与原判定"先查后写"之间的竞争同级；大小写敏感
+#   卷上名为Users等写法的本地owner，其workspace下与默认节点同名的文件会被多拒（更严）。
+#   每次写的代价是O(1)加特殊owner数K与平台数P：产品里每个owner的来源身份策略都拒绝自家home以外的本地来源
+#   （PATH_OWNER_SCOPE_BLOCKED），K只来自坏配置、符号链接节点等异常状态；P是平台适配器个数（每个平台的users、groups容器）。
 # 函数用途: Full Access写入的人格保护判定，普通业务路径返回None。
 def _full_access_persona_decision(path: Path, root: Path) -> PathAccessDecision | None:
     try:
@@ -2138,6 +2147,7 @@ def _build_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
     aliases = _persona_owner_aliases(owners)
     offenders: list[tuple[str, Path]] = []
     special: list[Path] = []
+    configured: list[Path] = []
     linked: dict[tuple[int, int], Path] = {}
     main = owners / "local/main"
     homes = [main] if main.is_dir() else []
@@ -2155,8 +2165,12 @@ def _build_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
             stamp.append(_persona_dir_stamp(provider / scope))
             homes.extend(_persona_memo_directories(provider / scope, offenders))
     for home in homes:
-        _classify_persona_owner(home, special, linked)
-    return _PersonaOwnerMemo(tuple(containers), tuple(stamp), owners, aliases, tuple(special), linked, tuple(offenders))
+        _classify_persona_owner(home, special, linked, configured)
+    canonical: dict[tuple[str, ...], Path] = {}
+    for home in (*special, *configured):
+        canonical.setdefault(tuple(part.casefold() for part in home.parts), home)
+    return _PersonaOwnerMemo(tuple(containers), tuple(stamp), owners, aliases, tuple(special), canonical, linked,
+                             tuple(offenders))
 
 
 # LLM: owners及其各级上层目录各记一次设备/inode（跟随符号链接），同一身份只留最深的写法；写入路径的某一级与其中之一相同
@@ -2203,9 +2217,11 @@ def _persona_memo_directories(directory: Path, offenders: list[tuple[str, Path]]
 
 # LLM: special的owner每次写都走原单owner判定，坏配置照旧拒写、修好即自愈。persona存在但不是目录、默认节点是符号链接或lstat
 #   出错的进special；有agents_source.json的按原只读投影核对一次：投影出错、或有保护路径在自家home之外（外部来源）的进special，
-#   来源在自家home内的按布局就能找到，不进special。默认节点多硬链接只记inode，按需再走原判定确认。
-# 函数用途: 判定一个owner是否需要逐次重核，并收集其默认人格节点的硬链接inode。
-def _classify_persona_owner(home: Path, special: list[Path], linked: dict[tuple[int, int], Path]) -> None:
+#   来源在自家home内的按布局就能找到，不进special。有配置的都记入configured（磁盘写法）。默认节点多硬链接只记inode，按需再走
+#   原判定确认。
+# 函数用途: 判定一个owner是否需要逐次重核，并收集其默认人格节点的硬链接inode与有配置的owner。
+def _classify_persona_owner(home: Path, special: list[Path], linked: dict[tuple[int, int], Path],
+                            configured: list[Path]) -> None:
     base = str(home)
     names: tuple[str, ...] = _PERSONA_PROTECTION_NAMES
     try:
@@ -2221,7 +2237,7 @@ def _classify_persona_owner(home: Path, special: list[Path], linked: dict[tuple[
             special.append(home)
             return
         names = ("persona/agents_source.json", *names)
-    configured = False
+    has_config = False
     for name in names:
         try:
             info = os.lstat(os.path.join(base, name))
@@ -2232,14 +2248,15 @@ def _classify_persona_owner(home: Path, special: list[Path], linked: dict[tuple[
             special.append(home)
             return
         if name == "persona/agents_source.json":
-            configured = True
+            has_config = True
         elif stat.S_ISLNK(info.st_mode):
             special.append(home)
             return
         elif stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
             linked[(info.st_dev, info.st_ino)] = home
-    if not configured:
+    if not has_config:
         return
+    configured.append(home)
     try:
         protected = _persona_protection_snapshot(home)
     # 投影出错的owner进special：每次写由原单owner判定重新投影并给出与原全量判定相同的拒写，这里不放行任何写入。
@@ -2268,17 +2285,16 @@ def _persona_alias_candidate(path: Path, memo: _PersonaOwnerMemo) -> Path:
     return path
 
 
-# LLM: 先看local/main与备忘里的特殊owner（写法取自磁盘，大小写折叠去重时优先保留，有来源配置的owner因此按磁盘写法核对owner
-#   身份），再按布局取目标所在owner、布局上层下的第一个owner和同inode的owner。
+# LLM: 与原全量枚举一样先看local/main，再看目标所在owner（目标是某owner的人格节点时先给出专用工具提示，同原判定），然后是备忘里的
+#   特殊owner、布局上层下的第一个owner和同inode的owner。大小写折叠去重，备忘记有磁盘写法的owner一律换成磁盘写法，记录归属按它核对。
 # 函数用途: 返回本次写入需要逐个走原单owner判定的owner home。
 def _persona_relevant_homes(candidate: Path, memo: _PersonaOwnerMemo) -> tuple[Path, ...]:
     parts = _relative_folded(candidate, memo.owners)
     main = memo.owners / "local/main"
     homes = [main] if main.is_dir() else []
-    homes.extend(memo.special)
     owner = _persona_candidate_home(candidate, parts)
-    if owner is not None:
-        homes.append(owner)
+    homes.append(owner)
+    homes.extend(memo.special)
     if parts is None and _relative_folded(memo.owners, candidate) is not None:
         homes.append(_persona_first_home(memo.owners, ()))
     elif parts is not None and owner is None:
@@ -2288,7 +2304,8 @@ def _persona_relevant_homes(candidate: Path, memo: _PersonaOwnerMemo) -> tuple[P
     unique: dict[tuple[str, ...], Path] = {}
     for home in homes:
         if home is not None:
-            unique.setdefault(tuple(part.casefold() for part in home.parts), home)
+            key = tuple(part.casefold() for part in home.parts)
+            unique.setdefault(key, memo.canonical.get(key, home))
     return tuple(unique.values())
 
 
@@ -2378,28 +2395,29 @@ def _persona_linked_home(candidate: Path, linked: dict[tuple[int, int], Path]) -
 
 # LLM: 来源仓库每次提交agents_source.json之后调用（只此一处写配置）；只改owners目录的时间，不写新文件、不改内容，各进程的
 #   Full Access人格备忘在下一次写时据此重建。owners按规范布局从home往上认（owner或平台名本身可能就叫owners），不在规范owner
-#   布局下的home没有备忘可刷新。
+#   布局下的home没有备忘可刷新。访问时间保持原值，只推进修改时间（同时改变ctime）。
 # 函数用途: 通知人格保护备忘某个owner的来源配置已经变化。
 def persona_sources_changed(owner_home: Path) -> None:
     home = Path(owner_home)
     for owners in home.parents:
         if owners.name == "owners" and owner_home_containing(home, owners.parent) == home:
-            os.utime(owners)
+            os.utime(owners, ns=(os.stat(owners).st_atime_ns, time.time_ns()))
             return
 
 
-_owner_host_link_memos: dict[Path, tuple[_PersonaOwnerMemo, dict[tuple[int, int], Path]]] = {}
+_owner_host_link_memos: dict[Path, tuple[_PersonaOwnerMemo, dict[tuple[int, int], tuple[Path, ...]]]] = {}
 
 
-# LLM: 宿主文件与目标同inode时两者链接数相同，所以只需记下各owner配置与运行状态声明文件里链接数>=2的那些；与人格备忘同一失效
-#   信号（owners与各层布局容器的印记），owner集合不变时不重扫，只在遇到多链接目标时才建立（owner 12-18「不要有O(N)那些」）。
+# LLM: 宿主文件与目标同inode时两者链接数相同，所以只需记下各owner配置与运行状态声明文件里链接数>=2的那些，同一inode按原枚举
+#   顺序保留全部声明路径；用时排除目标自己并按当前身份复核（宿主原子替换后旧inode不再算宿主文件）。与人格备忘同一失效信号
+#   （owners与各层布局容器的印记），owner集合不变时不重扫，只在遇到多链接目标时才建立（owner 12-18「不要有O(N)那些」）。
 # 函数用途: 返回各owner宿主配置与运行状态文件中有多个链接者的inode表。
-def _owner_host_links(agent_home_root: Path) -> dict[tuple[int, int], Path]:
+def _owner_host_links(agent_home_root: Path) -> dict[tuple[int, int], tuple[Path, ...]]:
     memo = _current_persona_owner_memo(agent_home_root)
     cached = _owner_host_link_memos.get(agent_home_root)
     if cached is not None and cached[0] is memo:
         return cached[1]
-    links: dict[tuple[int, int], Path] = {}
+    links: dict[tuple[int, int], list[Path]] = {}
     declared = (*HOST_CONFIG_OWNER_PARTS, *_owner_state_file_parts())
     for home in _existing_owner_homes(agent_home_root):
         for item in (path for parts in declared for path in _files_at(home.joinpath(*parts))):
@@ -2409,9 +2427,10 @@ def _owner_host_links(agent_home_root: Path) -> dict[tuple[int, int], Path]:
             except FileNotFoundError:
                 continue
             if info.st_nlink > 1:
-                links.setdefault((info.st_dev, info.st_ino), item)
-    _owner_host_link_memos[agent_home_root] = (memo, links)
-    return links
+                links.setdefault((info.st_dev, info.st_ino), []).append(item)
+    table = {key: tuple(paths) for key, paths in links.items()}
+    _owner_host_link_memos[agent_home_root] = (memo, table)
+    return table
 
 
 # LLM: 已有严格FD；最多512KiB+1判断超限，不无界读，不静默裁剪，返回只读保护投影的原字节。
