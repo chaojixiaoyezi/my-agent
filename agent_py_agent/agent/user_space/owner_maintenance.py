@@ -2087,7 +2087,7 @@ def _compact_quota_maintenance_cursor(cursor):
     if not isinstance(cursor, dict):
         return cursor
     result = {k: v for k, v in cursor.items()
-              if k not in ('dir_stamps', 'base_rows', 'scan_rows', 'dir_batch', 'prep', 'orphans')}
+              if k not in ('dir_stamps', 'base_rows', 'scan_rows', 'dir_batch', 'prep', 'root_settlement', 'orphans')}
     prep = cursor.get('prep')
     if isinstance(prep, dict):
         # 宽目录尚未产生计费项时，原生枚举位置已耐久推进。
