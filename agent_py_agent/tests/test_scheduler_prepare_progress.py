@@ -9,6 +9,7 @@ import pytest
 
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.scheduler import execution, repository
+from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
 from agent_py_agent.agent.scheduler.service import SchedulerService
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import (
@@ -21,7 +22,7 @@ from agent_py_agent.agent.user_space.storage_lanes import STORAGE_LANE_SLICE_MS
 
 @pytest.fixture(params=[OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "synthetic")],
                 ids=["local", "feishu"])
-def scheduled(tmp_path, request):
+def due_job(tmp_path, request):
     base = ensure_my_agent_home(tmp_path)
     home = home_paths_with_owner(base, ensure_owner_home(base.root, request.param))
     store = ConversationStore(home.owner_home_dir / "conversations")
@@ -57,15 +58,86 @@ def scheduled(tmp_path, request):
     assert repo.store_path.stat().st_size > 1_000_000
     service = SchedulerService(repo, conversation_store=store)
     try:
-        run, = repo.reserve_due_runs(now=1000)
-        assert run["job_id"] == target["job_id"]
-        yield service, run
+        yield service, target
     finally:
         service.monitor_pool.shutdown()
 
 
+@pytest.fixture
+def scheduled(due_job):
+    service, target = due_job
+    run, = service.repository.reserve_due_runs(now=1000)
+    assert run["job_id"] == target["job_id"]
+    return service, run
+
+
 def _tick(service):
     return service.prepare_tick_slice(now=1000, deadline=time.monotonic() + 10, limit=16)
+
+
+def test_due_to_attach_yields_after_each_expensive_step(due_job, tmp_path, monkeypatch):
+    service, target = due_job
+    repo = service.repository
+    repo.due_index = SchedulerDueIndex(tmp_path / "global_index" / "scheduler_due.sqlite3")
+    clock = [time.monotonic()]
+    steps = []
+
+    def charge(name):
+        steps.append(name)
+        clock[0] += STORAGE_LANE_SLICE_MS / 1000 + 0.001
+
+    def charged(obj, key, name):
+        original = getattr(obj, key)
+
+        def call(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if obj is not repository or args[0] == repo.store_path:
+                charge(name)
+            return result
+
+        monkeypatch.setattr(obj, key, call)
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(repository, "cache_entry_trustworthy", lambda stamp: False)
+    charged(repository, "_read_store_bytes", "read")
+    charged(repository, "write_text_file_atomic_unlocked", "write")
+    charged(repo, "_dispatch_history_proof", "history")
+    charged(execution, "_origin_bindings", "origin")
+    for _ in range(12):
+        previous = len(steps)
+        ids = _tick(service)
+        assert len(steps) - previous <= 1, steps
+        if ids:
+            break
+    assert ids, steps
+    assert steps.count("history") == steps.count("origin") == 1
+    assert steps.count("write") == 4
+    signal, = service.conversation_store.wakes.pending()
+    assert ids == [signal.wake_signal_id]
+    run = repo.get_active_run(signal.root_task_id)
+    assert run["job_id"] == target["job_id"] and run["execution_context"]
+    assert run["wake_signal_id"] == signal.wake_signal_id
+
+
+def test_history_lookup_can_yield_before_admission(scheduled, monkeypatch):
+    service, run = scheduled
+    repo = service.repository
+    clock = [time.monotonic()]
+    lookup = repo._dispatch_history_proof
+    checks = []
+
+    def slow_history(*args):
+        proof = lookup(*args)
+        checks.append(args[0])
+        clock[0] += STORAGE_LANE_SLICE_MS / 1000 + 0.001
+        return proof
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(repo, "_dispatch_history_proof", slow_history)
+    assert not _tick(service)
+    assert not repo.get_active_run(run["run_id"]).get("dispatch_reserved")
+    assert _tick(service)
+    assert checks == [run["run_id"]]
 
 
 def test_slow_prepare_makes_progress_once_per_stage(scheduled, monkeypatch):

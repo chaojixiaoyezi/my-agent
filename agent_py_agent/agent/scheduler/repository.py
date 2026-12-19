@@ -1540,6 +1540,10 @@ class _SchedulerReservationOperations:
                     sweep.draft = replace(plan, rebase_pending=True)
                     page.resume_phase = True
                     return []
+                if current_source is plan.source and page.expired():
+                    # 首次逐字复核可能占满一片。留住草稿和核过的代次，原截止时间内不再启动索引写。
+                    page.resume_phase = True
+                    return []
                 store, encoding, reserved = plan.store, plan.encoding, plan.reserved
                 if current_source is not plan.source:
                     store = plan.patch.rebase(plan.source, current_source)
@@ -2874,21 +2878,19 @@ class _SchedulerStoreSupport:
             if (run := self._parse_run(raw)[0]) is not None
         ]
 
-    def _same_dispatch_publication(self, source):
-        """只认本实例在原叶锁内发表的这一代；冷读和粗时间戳仍逐字核验。"""
-        if source is not self._bounded_store_source or source.dispatch_fields is None:
+    def _same_verified_store(self, source):
+        """只续用原叶锁内逐字核过或原子发表的同代快照，普通发现缓存不授予写权。"""
+        if source is not self._bounded_store_source or source.write_witness is None:
             return False
-        tail = _store_text_bytes(',"updated_at":' + _compact_json(source.store["updated_at"]) + '}\n')
-        if not source.content.endswith(tail):
-            return False
+        offset, revision = source.write_witness
         fd = open_readonly_file_beneath(self.root, (self.store_path.name,))
         try:
             stamp = cache_stat_signature(os.fstat(fd))
             if json.dumps(stamp) != source.generation or not stamp[4] % 1_000_000_000:
                 return False
             # 完整代次之外核对本次提交的原文时间字段，不能只凭同尺寸、同 mtime 复用。
-            os.lseek(fd, -len(tail), os.SEEK_END)
-            return os.read(fd, len(tail)) == tail and self._claim_store_generation() == source.generation
+            os.lseek(fd, offset, os.SEEK_SET)
+            return os.read(fd, len(revision)) == revision and self._claim_store_generation() == source.generation
         finally:
             os.close(fd)
 
@@ -2899,10 +2901,11 @@ class _SchedulerStoreSupport:
             if (stable is not None and json.dumps(stable) == generation
                     and cache_entry_trustworthy(stable[4])):
                 return
-            if self._same_dispatch_publication(source):
+            if self._same_verified_store(source):
                 return
-            # 未持有派发提交凭据时，新鲜期内仍在写锁下比较原字节。
+            # 只在锁内读前、读后代次相同且正文精确相等时留下续点。旧快照不得提升为判空依据。
             if _read_store_bytes(self.store_path) == source.content and self._claim_store_generation() == generation:
+                source.note_verified_write_source()
                 return
         self._release_tick_store_source()
         raise _scheduler_store_changed()
@@ -3586,9 +3589,11 @@ class _SchedulerStoreSupport:
             else:
                 jobs = store["jobs"] if dispatch_fields is not None else dict(store["jobs"])
                 published = {**store, "jobs": jobs, "runs": dict(store["runs"])}
-                self._bounded_store_source = _SchedulerStoreSource(
+                committed_source = _SchedulerStoreSource(
                     generation, published, store_bytes, dispatch_fields=dispatch_fields,
                 )
+                committed_source.note_verified_write_source()
+                self._bounded_store_source = committed_source
         if refresh_clock:
             try:
                 self._refresh_claim_clock(
@@ -4544,8 +4549,14 @@ class SchedulerRepository(
     def admit_run_dispatch(
         self, run_id: str, *, now: float | None = None,
         expected_queued: Mapping[str, object] | None = None,
+        progress: _DispatchRunSweep | None = None,
     ) -> dict | _DispatchAdmission | None:
-        history = self._dispatch_history_proof(run_id, expected_queued)
+        history = progress.history if progress is not None else None
+        if history is None or history[0] != _history_file_stamp(self.history_path):
+            history = self._dispatch_history_proof(run_id, expected_queued)
+            if progress is not None:
+                # 仅绑定本键，来源变化重取。锁内仍以排队 CAS 及历史锚点复核终态。
+                progress.history = history
         # 正常排队准入只看车道与原排队记录；若有历史终态需结算，仍读取续租时钟。
         with self._mutation_scope(asset_lock=False, include_clock=history is None or history[1] is not None) as (store, admission):
             if expected_queued is None:
@@ -4633,6 +4644,7 @@ class _DispatchRunSweep:
     failure: tuple[str, str] | None = None
     skill_refs: list[dict[str, str]] = field(default_factory=list)
     job: dict | None = None
+    history: tuple | None = None
     preparation: object = None
     wake_id: str = ""
 
@@ -4643,6 +4655,7 @@ class _DispatchRunSweep:
         self.failure = None
         self.skill_refs = []
         self.job = None
+        self.history = None
         self.preparation = None
         self.wake_id = ""
 
@@ -4741,7 +4754,20 @@ class _SchedulerStoreSource:
     content: bytes | None
     _runs_by_job: dict | None = None
     trusted_at_read: bool = False
+    write_witness: tuple[int, bytes] | None = None
     dispatch_fields: dict[str, str] | None = None
+
+    def note_verified_write_source(self):
+        # 从本代原文定位版本字段，保留实际空白；不能假定旧账本以固定的换行符结尾。
+        if self.content is None or "updated_at" not in self.store:
+            return
+        key = b'"updated_at"'
+        start = self.content.rfind(key)
+        if start >= 0:
+            revision = _store_text_bytes(_compact_json(self.store["updated_at"]))
+            pos = self.content.find(revision, start + len(key))
+            if pos >= 0 and self.content[start + len(key):pos].strip() == b":":
+                self.write_witness = start, self.content[start:pos + len(revision)]
 
     def editable_rows(self):
         # 预约者只替换选中的行，原缓存中的嵌套记录仍归来源快照持有。

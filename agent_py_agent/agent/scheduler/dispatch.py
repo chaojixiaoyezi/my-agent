@@ -1294,6 +1294,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
             if progress is None or progress.phase == "admit":
                 if page is not None:
                     page.trace_stage, page.trace_outcome = "admit", "attempted"
+                    guard["progress"] = progress
                 admitted = service.repository.admit_run_dispatch(str(run["run_id"]), now=current, **guard)
                 if admitted is None:
                     if page is not None:
