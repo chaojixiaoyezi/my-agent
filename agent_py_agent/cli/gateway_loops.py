@@ -5525,6 +5525,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         self._shutdown_control = getattr(context, "background_shutdown", None) or BackgroundShutdown()
         self._shutdown_control.bind(self)
         self._channels = self._base_agent.delivery_service
+        self._registry = shared_active_owner_registry(getattr(context, "agent", None))
         self._base_scheduler = self._new_owner_scheduler(self._base_agent)
         self._learning_repair_future = None
         self._learning_repair_scheduler = None
@@ -5534,7 +5535,6 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         self._scheduler_history_pending = OrderedDict()
         self._scheduler_history_results = {}
         self.poll_interval = _background_main_poll_interval()
-        self._registry = shared_active_owner_registry(getattr(context, "agent", None))
         self._owner_pool: object | None = None
         # 已登记普通账号的受管派单由独立准入受管池承载；原普通池对其拒绝保持不变，容量共享。
         self._managed_owner_pool: object | None = None
@@ -5867,13 +5867,13 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             self._wake_discovery_retry_at = time.monotonic() + min(interval, _OWNER_DISCOVERY_FAILURE_RETRY_SECONDS)
             return
         self._wake_discovery_retry_at = 0.0
-        with discovery_record_scope():
-            seeded = record_discovery_page(self._registry, page)
+        with discovery_record_scope() as records:
+            record_discovery_page(self._registry, page)
         next_cursor = page.next_cursor
         self._wake_discovery_cursor = next_cursor
         self._next_wake_rescan_at = _next_owner_discovery_at(time.monotonic(), interval, next_cursor)
-        if seeded:
-            print(f"[gateway-background-main] wake-pending owners seeded from disk: {seeded}", flush=True)
+        if records.seeded:
+            print(f"[gateway-background-main] wake-pending owners seeded from disk: {records.seeded}", flush=True)
 
     # LLM: 只为登记表硬事实保留会话调度器，仅需记忆整理的所有者延后到有界记忆车道内实例化。
     # 函数用途: 同步真正有前台、任务或盯守工作的 owner 会话调度器。
@@ -6137,6 +6137,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             self._drop_owner_planner_scope(identity)
 
     def _new_owner_scheduler(self, agent):
+        from ..agent.scheduler.service import SchedulerService
+
         scheduler = _build_background_scheduler(agent, self._channels)
         scheduler._gateway_submit_learning_repair = self._submit_learning_repair
         scheduler._gateway_submit_scheduler_lane = self._submit_scheduler_lane
@@ -6151,6 +6153,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 return self._advance_scheduler_history_repair(current, deadline)
 
             service._gateway_history_repair = advance_history
+            if isinstance(service, SchedulerService) and service.repository.due_index is not None:
+                service._gateway_due_registry = self._registry
             supervisor_ref = weakref.ref(self)
 
             def private_settlement():
@@ -8428,10 +8432,12 @@ class _GatewaySchedulerDueController:
             if not self._legacy_repair_done:
                 self._legacy_repair_retry_at = time.monotonic() + BACKGROUND_MAIN_ERROR_BACKOFF_SECONDS
 
-    def _repair_projection_page(self, now: float) -> None:
+    def _repair_projection_page(self, now: float, claimed) -> None:
         worker = getattr(self, "_projection_worker", None)
         if worker is None:
             return
+        if any(row.recheck_projection for row in claimed):
+            self._projection_repair_at = now
         future = getattr(self, "_projection_future", None)
         if future is None:
             pending = self._projection_repair_at
@@ -8442,6 +8448,7 @@ class _GatewaySchedulerDueController:
                 now=now, limit=self._claim_limit, retry_delay=self._lease_seconds,
                 slice_seconds=STORAGE_LANE_SLICE_MS / 1000.0,
             )
+            self._projection_repair_at = None
             event = getattr(self, "_wake_event", None)
             if event is not None:
                 def wake_for_remaining(completed):
@@ -8456,9 +8463,27 @@ class _GatewaySchedulerDueController:
         try:
             pending = future.result()
         except Exception as exc:
-            _print_gateway_loop_error("gateway_scheduler_due.projection_repair", "scheduler-due", exc)
+            from ..agent.io.projection_read_error import ProjectionReadUnavailableError
+            from ..agent.scheduler.due_index import SchedulerDueIndexError
+            from ..agent.scheduler.repository import (
+                _sqlite_lock_contended,
+                projection_read_transient,
+            )
+
+            cause = exc.__cause__ if isinstance(exc, SchedulerDueIndexError) else exc
+            if (projection_read_transient(cause) or isinstance(cause, BlockingIOError)
+                    or isinstance(cause, sqlite3.Error) and _sqlite_lock_contended(cause)):
+                reason = cause.reason if isinstance(cause, ProjectionReadUnavailableError) else "index_busy"
+                logging.getLogger(__name__).warning(
+                    "GATEWAY_SCHEDULER_DUE_REPAIR_DEFERRED error_type=%s reason=%s cursor_preserved=true "
+                    "next_action=recheck_due_projection", type(cause).__name__, reason,
+                )
+            else:
+                _print_gateway_loop_error("gateway_scheduler_due.projection_repair", "scheduler-due", exc)
             pending = now + self._lease_seconds
-        self._projection_repair_at = max(now + self.interval, pending) if pending is not None else None
+        # 工位读完最后一页后可能又有重复领取，不能用旧页的空结果抹掉新请求。
+        if self._projection_repair_at is None and pending is not None:
+            self._projection_repair_at = max(now + self.interval, pending)
         hints = getattr(self, "_wake_hints", None)
         if hints is not None:
             hints.timer.schedule(("scheduler-projection-repair", "scheduler_due"), self._projection_repair_at)
@@ -8467,13 +8492,13 @@ class _GatewaySchedulerDueController:
     # 函数用途: 先唤醒已索引 owner，再于保护期后补旧索引，不重复刷屏宣告。
     def tick(self, *, now: float | None = None) -> int:
         current = time.time() if now is None else now
-        self._repair_projection_page(current)
         rows = self._due_index.claim_due_owners(
             now=now,
             limit=self._claim_limit,
             lease_seconds=self._lease_seconds,
             slow_seconds=self._slow_seconds,
             conservative_legacy=True,
+            observe_claim=self._registry.claim_scheduler_due,
         )
         announced = 0
         for row in rows:
@@ -8493,6 +8518,7 @@ class _GatewaySchedulerDueController:
                 f"[gateway-scheduler-due] due owners announced: {announced}",
                 flush=True,
             )
+        self._repair_projection_page(current, rows)
         self._repair_legacy_once()
         return announced
 

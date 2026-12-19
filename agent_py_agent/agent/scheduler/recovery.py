@@ -1,5 +1,4 @@
-# LLM: 恢复只认原 owner 的 run/claim/PID 指纹事实；已开跑死亡落 unknown，不重放动作，不触碰 RuntimeDB 的另一张账。
-# 模块用途: 在原调度事务内回收明确死亡执行，并迁移旧版误留活动账本的终态记录。
+"""在原调度事务内完成中断的派发结算、死亡恢复和旧终态迁移。"""
 from __future__ import annotations
 
 import logging
@@ -46,6 +45,9 @@ def prepare_repository(repository, conversation_store, *, now: float):
     return progress
 
 
+_UNSTARTED_MESSAGE = "scheduled run failed before model execution"
+
+
 # LLM: 开始前失败仍先领取原 claim 再关闭精确 TaskLink，终态只走原 repository CAS；不能代替已开跑死亡的 unknown。
 # 函数用途: 结算排队过期或执行准备失败，释放原任务车道，不新建或重放工作。
 def fail_unstarted(service, run: dict, error_code: str, *, now: float, status: str, expected_queued=None) -> dict | None:
@@ -60,7 +62,7 @@ def fail_unstarted(service, run: dict, error_code: str, *, now: float, status: s
     if claimed is None:
         return None
     close_unstarted_task(service, claimed, now=now)
-    message = "scheduled run failed before model execution"
+    message = _UNSTARTED_MESSAGE
     if error_code in (WAKE_QUARANTINED_CODE, WAKE_MISSING_CODE):
         message = "本轮唤醒已隔离，执行尚未开始。" if status == "failed" else "本轮唤醒已隔离，原执行结果无法确认。"
         if error_code == WAKE_MISSING_CODE:
@@ -300,7 +302,6 @@ def _recover_key(repository, key, current, page):
     from .repository import (
         SchedulerHistoryIndexPending,
         SchedulerStoreBusyError,
-        _resolve_expired_claim,
     )
 
     sweep = page.after
@@ -314,7 +315,7 @@ def _recover_key(repository, key, current, page):
             return True, False
         observation = sweep.draft = _RecoveryObservation(batch.source, run, legacy_unknown, batch.history)
     if not observation.ready and not page.expired():
-        _observe_recovery(repository, observation, key, current, _resolve_expired_claim)
+        _observe_recovery(repository, observation, key, current)
     if not observation.ready:
         return False, False
     if observation.store is None:
@@ -389,11 +390,51 @@ def _publish_recovered_pickups(repository, late_ids, committed):
             repository._publish_pickup_lag(row["ended_at"])
 
 
-def _observe_recovery(repository, observation, key, current, resolve_expired_claim):
+def _recovery_transition(repository, store, run, current):
+    from ..conversation.task_resources import _unstarted
+    from .due_index import _positive_timestamp
+    from .policy import queue_expired
+    from .repository import (
+        SchedulerRunFinish,
+        _claim_matches,
+        _has_dispatch,
+        _resolve_expired_claim,
+        _terminal_run_payload,
+    )
+
+    # fail_unstarted 两次提交间中断时没有 wake 会接手。只补结未准入、
+    # 未续租且已能判定结果的原领取，保持派发时订阅退代优先于排队超时的顺序。
+    claimed = _positive_timestamp(run.get("claimed_at"))
+    if (
+        _unstarted(run) and not _has_dispatch(run)
+        and _claim_matches(run, run.get("claim_id"))
+        and 0 < claimed == run.get("updated_at")
+        and claimed < _positive_timestamp(run.get("claim_expires_at")) <= current
+    ):
+        if run.get("event_source") is not None and not repository._event_source_current_in_store(store, run):
+            status, code = "cancelled", "EVENT_SOURCE_RETIRED"
+        elif queue_expired(run, claimed):
+            status, code = "skipped", "SCHEDULER_QUEUE_EXPIRED"
+        else:
+            return _resolve_expired_claim(run, current)
+        result = SchedulerRunFinish(status=status, error_code=code, error_message=_UNSTARTED_MESSAGE, now=current)
+        return _terminal_run_payload(run, result, now=current)
+    return _resolve_expired_claim(run, current)
+
+
+def _record_unstarted(repository, store, run, terminal, late_ids):
+    if repository._record_terminal_unlocked(store, run, terminal, now=terminal["ended_at"]):
+        late_ids.add(terminal["run_id"])
+    return terminal
+
+
+def _observe_recovery(repository, observation, key, current):
     run = observation.run
     terminals = observation.history[1]
     terminal = terminals.get(key)
-    resolved = None if terminal is not None or observation.legacy_unknown else resolve_expired_claim(run, current)
+    resolved = None
+    if terminal is None and not observation.legacy_unknown:
+        resolved = _recovery_transition(repository, observation.source.store, run, current)
     observation.ready = True
     if terminal is None and not observation.legacy_unknown and (resolved is None or resolved is run):
         return
@@ -408,14 +449,15 @@ def _observe_recovery(repository, observation, key, current, resolve_expired_cla
         observation.late_ids = set()
         observation.records = [settle_dead_run(repository, store, run, current=current, terminal_by_run={},
                                                late_ids=observation.late_ids)]
+    elif resolved["status"] in ("skipped", "cancelled"):
+        observation.late_ids = set()
+        observation.records = [_record_unstarted(repository, store, run, resolved, observation.late_ids)]
     else:
         store["runs"][key] = resolved
 
 
-# LLM: expired/dead 由原 _resolve_expired_claim 决定；queued 可新领，running 只结算 unknown；无候选不写锁或配额。
-# 函数用途: 启动和周期复核同一份 scheduler 账，显式 job_id 只复核本人指定监控；旧 unknown 迁移只做记录收口，不产生任务执行。
 def recover_runs(repository, *, current: float, job_id: str = '', expected_version: int | None = None) -> list[str]:
-    from .repository import _collect_expired_dead_runs
+    from .repository import _TERMINAL_RUN_STATUSES
 
     if not job_id and not recovery_candidates(repository._store_snapshot(), current):
         return []
@@ -425,20 +467,27 @@ def recover_runs(repository, *, current: float, job_id: str = '', expected_versi
             repository._require_mutable_job(store, job_id, expected_version)
         selected = {key: row for key, row in store['runs'].items()
             if not job_id or isinstance(row, dict) and row.get('job_id') == job_id}
-        changes = _collect_expired_dead_runs(selected, repository._parse_run, current)
+        changes = {}
         for identifier, raw in selected.items():
             if isinstance(raw, dict) and raw.get("status") == "unknown":
                 terminal, _error = repository._parse_run(raw, terminal=True)
-                if terminal is not None:
+                if terminal is not None and terminal["run_id"] == identifier:
                     changes[identifier] = terminal
-        dead_originals = {
+                continue
+            run, _error = repository._parse_run(raw)
+            if run is None or run["run_id"] != identifier:
+                continue
+            resolved = _recovery_transition(repository, store, run, current)
+            if resolved is not None and resolved is not run:
+                changes[identifier] = resolved
+        terminal_inputs = {
             identifier: dict(store["runs"][identifier])
             for identifier, resolved in changes.items()
-            if resolved["status"] == "unknown"
+            if resolved["status"] in _TERMINAL_RUN_STATUSES
         }
         terminal_by_run = (
-            existing_terminals(repository, dead_originals.values())
-            if dead_originals
+            existing_terminals(repository, terminal_inputs.values())
+            if terminal_inputs
             else {}
         )
         history = []
@@ -449,11 +498,16 @@ def recover_runs(repository, *, current: float, job_id: str = '', expected_versi
                     settle_dead_run(
                         repository,
                         store,
-                        dead_originals[identifier],
+                        terminal_inputs[identifier],
                         current=current,
                         terminal_by_run=terminal_by_run, late_ids=late_ids,
                     )
                 )
+            elif identifier in terminal_inputs:
+                if identifier in terminal_by_run:
+                    repository._apply_history_terminal_unlocked(store, identifier, terminal_by_run[identifier])
+                else:
+                    history.append(_record_unstarted(repository, store, terminal_inputs[identifier], resolved, late_ids))
             else:
                 store["runs"][identifier] = resolved
             recovered.append(identifier)

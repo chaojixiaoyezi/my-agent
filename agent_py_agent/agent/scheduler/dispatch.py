@@ -456,6 +456,7 @@ class SchedulerTickProgress:
         repo = service.repository
         if self._due_scan_started_at is None:
             self._due_scan_started_at = now
+        check = service._begin_due_check()
         idle = self._try_idle_fast_path(service, repo, now=now)
         # 规划线程只做异步投递，不能被本 owner 的准入核验拖到片末。车道自己回填时先派发。
         planner_repair = None if direct_history else getattr(service, "_gateway_history_repair", None)
@@ -607,9 +608,15 @@ class SchedulerTickProgress:
             self.phase = 0
             if self.after.get("due") is None:
                 self._due_scan_started_at = None
-            if not idle and not self.pending():
+            if self.pending():
+                return
+            # 只用本轮已经读到的原账作证。中途让出、预算用尽、已准备但未挂接都不算空拍。
+            source = repo._bounded_store_source if check is not None else None
+            if not idle:
                 self._record_idle_proof(service, repo)
                 repo._release_tick_store_source()
+            if check is not None and not ready_wake_ids and future is None:
+                check.empty = idle or (source is not None and not source.store["runs"])
 
     def _publish_pending_attention(self, service, page, *, now=None):
         from ..conversation.background_delivery import held_notice_releases

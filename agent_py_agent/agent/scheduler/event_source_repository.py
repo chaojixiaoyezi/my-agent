@@ -210,6 +210,9 @@ class SchedulerEventSourceOperations:
         if run.get('event_source') is None:
             return True
         store = self._store_snapshot(readonly=True, include_clock=False)
+        return self._event_source_current_in_store(store, run)
+
+    def _event_source_current_in_store(self, store, run):
         job, error = self._parse_job(store['jobs'].get(run['job_id']))
         return error == '' and job is not None and event_run_current(job, run)
 
