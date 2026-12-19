@@ -2184,27 +2184,36 @@ def _persona_offender_stands(kind: str, path: Path) -> bool:
     return False
 
 
-# LLM: special的owner每次写都走原单owner判定，坏配置照旧拒写、修好即恢复；默认节点多硬链接只记inode，按需再走原判定确认。
+# LLM: special的owner每次写都走原单owner判定，坏配置照旧拒写、修好即恢复。与_persona_protection_snapshot同一分界而不读配置：
+#   persona存在但不是目录、persona/agents_source.json存在（不论好坏）、默认节点是符号链接或lstat出错，都进special；
+#   默认节点多硬链接只记inode，按需再走原判定确认。每个owner 5次lstat。
 # 函数用途: 判定一个owner是否需要逐次重核，并收集其默认人格节点的硬链接inode。
 def _classify_persona_owner(home: Path, special: list[Path], linked: dict[tuple[int, int], Path]) -> None:
+    base = str(home)
+    names: tuple[str, ...] = _PERSONA_PROTECTION_NAMES
     try:
-        snapshot = _persona_protection_snapshot(home)
-    except AgentsSourceProtectionError:
+        persona = os.lstat(os.path.join(base, "persona"))
+    # absent: 缺persona目录就没有来源配置，与_protection_configuration的缺失分支相同。
+    except FileNotFoundError:
+        persona = None
+    except OSError:
         special.append(home)
         return
-    if any(item.configuration for item in snapshot):
-        special.append(home)
-        return
-    for name in _PERSONA_PROTECTION_NAMES:
+    if persona is not None:
+        if not stat.S_ISDIR(persona.st_mode):
+            special.append(home)
+            return
+        names = ("persona/agents_source.json", *names)
+    for name in names:
         try:
-            info = os.lstat(home / name)
-        # absent: 缺的默认节点按路径保护，在owner自己的home内，由逐次重核覆盖。
+            info = os.lstat(os.path.join(base, name))
+        # absent: 缺配置即未配置来源；缺默认节点按路径保护，在owner自己的home内，由逐次重核覆盖。
         except FileNotFoundError:
             continue
         except OSError:
             special.append(home)
             return
-        if stat.S_ISLNK(info.st_mode):
+        if name == "persona/agents_source.json" or stat.S_ISLNK(info.st_mode):
             special.append(home)
             return
         if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
