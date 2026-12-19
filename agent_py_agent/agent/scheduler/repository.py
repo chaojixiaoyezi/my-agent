@@ -2253,7 +2253,16 @@ class _SchedulerRunOperations:
             if (terminal.get('trigger') == 'due' and job.get('rules') is None
                     and job['schedule']['kind'] == 'every' and run_matches_definition(updated, terminal)):
                 if terminal.get('error_code') == 'SCHEDULER_QUEUE_EXPIRED' and not terminal.get('started_at'):
-                    updated = record_pickup(updated, terminal['scheduled_for'], now, skipped=True)
+                    # 旧排队轮已经为停机留痕。沿用预约器的宽限判断，只折叠启动前不可补领的时点。
+                    start = self.due_index.gateway_started_at() if self.due_index is not None else None
+                    pending = updated.get("next_run_at") or 0
+                    replacement = None
+                    if (start is not None and terminal["scheduled_for"] < pending < start <= now
+                            and updated["status"] == "active" and terminal.get("misfire_policy") == "skip"
+                            and not updated.get("coalesced_occurrences")):
+                        replacement = _due_pickup_slot(updated, start, pending, pending, overlap=False)
+                        updated["next_run_at"] = replacement or compute_next_run(updated["schedule"], after=start)
+                    updated = record_pickup(updated, terminal['scheduled_for'], now, skipped=True, replacement=replacement)
                     late = True
                 prior = updated
                 updated = record_interval_overrun(updated, terminal, next_due=job.get('next_run_at') or 0,
@@ -3634,6 +3643,10 @@ class _SchedulerStoreSupport:
             except (OSError, sqlite3.Error):
                 # 规范提交已成功；旧路由最多导致额外核验，不能倒称订阅写入失败。
                 logging.getLogger(__name__).warning('SCHEDULER_SOURCE_PROJECTION_RETIRE_DEFERRED')
+        for row in history_rows:
+            if row.get("error_code") in ("SCHEDULER_MISFIRE_GRACE_EXPIRED", "SCHEDULER_QUEUE_EXPIRED"):
+                _LOGGER.info("SCHEDULER_SLOT_SKIPPED reason_code=%s scheduled_for=%s ended_at=%s",
+                             row["error_code"], row["scheduled_for"], row["ended_at"])
         return history_rows
 
     def _sync_due_index_unlocked(

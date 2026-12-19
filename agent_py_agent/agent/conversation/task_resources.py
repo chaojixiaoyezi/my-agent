@@ -479,7 +479,7 @@ def retire_dispatch(service, claim, *, now):
     return False
 
 
-def _cancelled_lane_exited(store, run, scope, now):
+def _expired_lane_exited(store, run, scope, now):
     """沿 ClaimStore 原接管判据确认过期车道已退出。未知宿主、钉住的前台和新任务均不推断。"""
     from .store_claims import _safe_process_identity_is_live, running_claim_expiry
 
@@ -628,10 +628,11 @@ def dispatch_lane_exited(service, run, *, now, task_missing=False):
 
     if not _task_execution_claim_live_or_unknown(service, run, task_missing=task_missing):
         return True
-    if task_missing or not run.get("cancel_requested_at"):
+    # 未开工领取也可能只留下宿主存活的旧后台租约。仍须按 ClaimStore 确认原车道已经退出。
+    if task_missing or not (run.get("cancel_requested_at") or _unstarted(run) and dispatch_due(run, now)):
         return False
     scope = _task_claim_scope(service, run["thread_id"], run["run_id"])
-    return scope is not None and _cancelled_lane_exited(service.conversation_store, run, scope, now)
+    return scope is not None and _expired_lane_exited(service.conversation_store, run, scope, now)
 
 
 def _finish_for_link(run, link, *, now, heartbeat_failed, retired):

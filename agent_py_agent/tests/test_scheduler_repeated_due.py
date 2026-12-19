@@ -110,7 +110,9 @@ def test_preparing_backlog_across_leases_never_requests_projection_repair(tmp_pa
     controller._projection_repair_at = None
     attempts = []
 
-    def exhaust(service, prepared, *, now, admitted_job):
+    def exhaust(service, prepared, *, now, admitted_job, page):
+        assert page.after.prepared is prepared
+        assert page.after.phase == "prepare"
         assert admitted_job["job_id"] == job["job_id"] and prepared["run_id"] == run["run_id"]
         attempts.append(now)
         _check_scheduler_write_budget(0)

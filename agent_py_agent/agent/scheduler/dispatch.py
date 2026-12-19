@@ -57,6 +57,7 @@ class SchedulerTickPage:
     store_witness: tuple | None = field(default=None, init=False, repr=False)
     discovery: object = field(default=None, init=False, repr=False)
     due_scan_started_at: float | None = field(default=None, init=False)
+    recovery_pending: bool = field(default=False, init=False)
     trace_run: dict | None = field(default=None, init=False)
     trace_stage: str = field(default="", init=False)
     trace_outcome: str = field(default="", init=False)
@@ -146,6 +147,7 @@ class _PhaseIndex:
     due: float
     event: bool
     dispatch: float
+    queue_deadline: float
 
     @classmethod
     def select(cls, source, jitter, previous):
@@ -162,7 +164,7 @@ class _PhaseIndex:
         if previous is not None and previous.identity == identity and previous.trusted == trusted:
             return previous
         waiting = cancel = event = False
-        due = dispatch = math.inf
+        due = dispatch = queue_deadline = math.inf
         try:
             for job in jobs.values():
                 if not isinstance(job, Mapping):
@@ -180,6 +182,8 @@ class _PhaseIndex:
                 status = run.get("status")
                 cancel |= bool(run.get("cancel_requested_at"))
                 if status == "queued":
+                    if run.get("queue_deadline_at"):
+                        queue_deadline = min(queue_deadline, float(run["queue_deadline_at"]))
                     dispatch = min(dispatch, monitor_dispatch_after(
                         run, owner_id=store["owner"]["id"], window_seconds=jitter,
                     ))
@@ -191,7 +195,7 @@ class _PhaseIndex:
                     return None
         except (TypeError, ValueError, OverflowError):
             return None
-        return cls(identity, trusted, waiting, cancel, bool(runs), due, event, dispatch)
+        return cls(identity, trusted, waiting, cancel, bool(runs), due, event, dispatch, queue_deadline)
 
     def still_empty(self, repo, witness, jitter, now):
         # 监督未提供本拍证据时自己复核同一代；不接受有冲突的证据，也不越过到期或活动运行。
@@ -510,6 +514,8 @@ class SchedulerTickProgress:
                 page = SchedulerTickPage(deadline, max(1, min(16, limit)), self.after.get(name))
                 if name == "due":
                     page.due_scan_started_at = self._due_scan_started_at
+                elif name == "dispatch":
+                    page.recovery_pending = self.after.get("recover") is not None
                 started = time.monotonic()
                 result = None
                 outcome = ""
@@ -538,8 +544,9 @@ class SchedulerTickProgress:
                         if name == "cancel" and index is not None and now >= index.due:
                             page.discovery = None
                             skip = False
-                        # 只有 queued、且规范历史从未创建时，无死亡领取或旧终态需要恢复。
-                        if not skip and name == "recover" and index is not None and not index.waiting:
+                        # 排队期限到了也要恢复，不能因为从未写过历史而漏掉第一条超时。
+                        if (not skip and name == "recover" and index is not None and not index.waiting
+                                and now < index.queue_deadline):
                             skip = repo._tick_history_is_new()
                     elif name == "attention":
                         page.discovery = discovery
@@ -1239,6 +1246,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
     from ..conversation.wake_poison import WAKE_STATUS_FAILED_PERMANENTLY
     from .monitor_attention import WAKE_QUARANTINED_CODE
     from .policy import queue_expired
+    from .recovery import unadmitted_expiry
     from .service import _SCHEDULER_WAKE_REASON, _wake_metadata, is_scheduler_run_wake
 
     current = now
@@ -1250,6 +1258,9 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
     else:
         candidates = service.repository.dispatchable_run_page(page, now=current)
     for run in candidates:
+        # 恢复页仍在核验历史或准备提交时，让出这一条，后面的独立车道照常派发。
+        if page is not None and page.recovery_pending and unadmitted_expiry(run, current):
+            continue
         wake_key = f"scheduler-run:{run['run_id']}"
         progress = page.after if page is not None else None
         if page is not None:

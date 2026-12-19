@@ -81,7 +81,7 @@ def recovery_candidates(store: dict, current: float) -> bool:
     for raw in store["runs"].values():
         if not isinstance(raw, dict):
             continue
-        if raw.get("status") == "unknown":
+        if raw.get("status") == "unknown" or unadmitted_expiry(raw, current):
             return True
         if raw.get("status") not in {"claimed", "running"}:
             continue
@@ -390,6 +390,17 @@ def _publish_recovered_pickups(repository, late_ids, committed):
             repository._publish_pickup_lag(row["ended_at"])
 
 
+def unadmitted_expiry(run, current):
+    """未准入也未开工的排队行可在原恢复事务直接结清，无须先领取再等待下一次恢复。"""
+    from ..conversation.task_resources import _no_execution
+    from .repository import _has_dispatch
+
+    deadline = run.get("queue_deadline_at")
+    return (run.get("status") == "queued" and type(deadline) in (int, float) and 0 < deadline <= current
+            and not run.get("claim_id") and not run.get("dispatch_retired")
+            and not _has_dispatch(run) and _no_execution(run))
+
+
 def _recovery_transition(repository, store, run, current):
     from ..conversation.task_resources import _unstarted
     from .due_index import _positive_timestamp
@@ -405,7 +416,8 @@ def _recovery_transition(repository, store, run, current):
     # fail_unstarted 两次提交间中断时没有 wake 会接手。只补结未准入、
     # 未续租且已能判定结果的原领取，保持派发时订阅退代优先于排队超时的顺序。
     claimed = _positive_timestamp(run.get("claimed_at"))
-    if (
+    queued = unadmitted_expiry(run, current)
+    if queued or (
         _unstarted(run) and not _has_dispatch(run)
         and _claim_matches(run, run.get("claim_id"))
         and 0 < claimed == run.get("updated_at")
@@ -413,7 +425,7 @@ def _recovery_transition(repository, store, run, current):
     ):
         if run.get("event_source") is not None and not repository._event_source_current_in_store(store, run):
             status, code = "cancelled", "EVENT_SOURCE_RETIRED"
-        elif queue_expired(run, claimed):
+        elif queued or queue_expired(run, claimed):
             status, code = "skipped", "SCHEDULER_QUEUE_EXPIRED"
         else:
             return _resolve_expired_claim(run, current)
