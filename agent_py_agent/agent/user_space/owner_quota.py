@@ -2186,7 +2186,8 @@ def _rescan_quota_dir(root, rel, rows, children, scan):
                     if not parts:
                         _quota_membership_add(membership, name)
                     scan['settling_entry'] = f'{rel}/{name}' if rel else name
-                    child = entry.stat(follow_symlinks=False)
+                    child = (entry.stat(follow_symlinks=False) if parts else
+                             os.stat(name, dir_fd=descriptor, follow_symlinks=False))
                     del scan['settling_entry']
                     count, reg_bytes, digest, files, needs_stat = _quota_child_row(parts, name, child)
                     if count:

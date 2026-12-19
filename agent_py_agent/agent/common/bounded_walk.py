@@ -208,12 +208,9 @@ class _DirectoryEntry:
     kind: int
     descriptor: int
 
-    def stat(self, *, follow_symlinks):
-        return os.stat(self.name, dir_fd=self.descriptor, follow_symlinks=follow_symlinks)
-
     def is_dir(self, *, follow_symlinks=False):
         if follow_symlinks or self.kind == 0:
-            return stat.S_ISDIR(self.stat(follow_symlinks=follow_symlinks).st_mode)
+            return stat.S_ISDIR(os.stat(self.name, dir_fd=self.descriptor, follow_symlinks=follow_symlinks).st_mode)
         return self.kind == 4
 
 
