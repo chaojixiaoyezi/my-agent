@@ -432,8 +432,12 @@ class OwnerQuotaAdmission:
             snapshot_invalidated = True
             self._ledger = None
             cursor = ledger.get('reconcile_cursor') or {}
-            if cursor.get('complete') is False and ledger.get('usage_authoritative') is True:
-                # 活跃对账保留原逐目录表和epoch来补正漂移；撤销旧计数权威，后续bounded也必须拒绝。
+            if cursor.get('unlistable') or (cursor.get('complete') is False and ledger.get('usage_authoritative') is True):
+                # 大目录前台核验也可能先遇到不可列项。仅此时保留控制写依据。
+                # 其它活跃对账的核验失败保留原目录表和 epoch 补正漂移，仍拒绝控制增长。
+                if cursor.get('unlistable'):
+                    _carry_quota_control_baseline(ledger, cursor)
+                    _drop_quota_metadata(cursor, invalidated=True)
                 ledger.update(usage_authoritative=False, dirty_since=time.time())
                 try:
                     _write_quota_ledger(root, ledger)
@@ -1667,6 +1671,10 @@ def _verify_quota_metadata(root, cursor, *, touched=(), budget=None, verify_root
                 cursor['root_membership'] = membership
             cursor['verify_pos'] = (position + visited) % len(names)
             return True
+        except OSError as exc:
+            if rel and (reason := _quota_unlistable_reason(exc)):
+                cursor['unlistable'] = [{'path': rel, 'reason': reason}]
+            raise
         finally:
             os.close(root_fd)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
@@ -1996,11 +2004,16 @@ def _apply_quota_pass_changes(root, cursor, paths, before_children):
     return not failed and not cursor.get('metadata_invalidated')
 
 
+def _quota_unlistable_reason(exc):
+    if exc.errno in (errno.EACCES, errno.EPERM, errno.EIO):
+        return f'quota_unlistable:{errno.errorcode[exc.errno]}'
+
+
 def _quota_unlistable(state, parts, exc):
     """Keep a failed directory, report its relative name and invalidate incomplete counts."""
-    if state is None or exc.errno not in (errno.EACCES, errno.EPERM, errno.EIO):
+    if state is None or not (reason := _quota_unlistable_reason(exc)):
         raise exc
-    state.setdefault('unlistable', {})['/'.join(parts)] = f'quota_unlistable:{errno.errorcode[exc.errno]}'
+    state.setdefault('unlistable', {})['/'.join(parts)] = reason
     _drop_quota_metadata(state, invalidated=True)
 
 
@@ -2357,6 +2370,9 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
                 _drop_quota_metadata(scan['state'], invalidated=bool(previous.get('metadata_invalidated')))
                 if previous.get('metadata_invalidated'):
                     scan['dirty'] = True
+                    # 前台拒写不推进 revision。热扫描也要继承两片之间首次观察到的不可列项。
+                    if previous.get('unlistable') and not scan['state'].get('unlistable'):
+                        scan['state']['unlistable'] = {item['path']: item['reason'] for item in previous['unlistable']}
         complete, scanned, enumerated, settled = False, 0, 0, 0
         enumeration_budget = max(1024, max_entries * 4)
         # 重放也计入枚举；旧前缀吃满普通预算时，额外只给该持久前缀一次重放额度。
