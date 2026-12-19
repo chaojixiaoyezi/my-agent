@@ -27,6 +27,14 @@ _SECRET_PARTS = frozenset((".ssh", ".aws", ".gnupg", ".kube", "credentials", "se
 _SECRET_NAMES = frozenset((".env", "id_rsa", "id_ed25519", "credentials.json", "credentials.yaml", "permissions.json", "config.yaml"))
 
 
+def source_admin_locked(owner_home: Path) -> bool:
+    """只读宿主治理权威，坏账号和坏策略按原错误拒绝，不能按无锁处理。"""
+    from ..user_space.managed_user_governance import _persona_governance
+
+    context = _persona_governance(owner_home)
+    return context is not None and context[0].policy()["persona_mode"] == "admin_locked"
+
+
 # LLM: 仅宿主创建，owner必须对应实际home；一个仓库一个配置文件，缺失默认来源不生成副本或锁件。
 # 类用途: 把来源配置、权限检查、原文加载和最终写回集中在同一个服务里。
 class AgentsSourceRepository:
@@ -148,7 +156,7 @@ class AgentsSourceRepository:
     # 函数用途: 复核同owner/来源CAS和当前路径或网络策略，避免网络等待进入管理短门。
     def require_permission(self, snapshot: AgentsSourceSnapshot, *, validate_network=True) -> None:
         validate_source_snapshot(snapshot, self.owner)
-        if self._admin_locked() and (snapshot.kind != "owner_default" or snapshot.locator != str(self.default_path)):
+        if source_admin_locked(self.owner_home) and (snapshot.kind != "owner_default" or snapshot.locator != str(self.default_path)):
             raise AgentsContractError("AGENTS_SOURCE_PERMISSION_REVOKED", "locator")
         if snapshot.kind != "owner_default" and not self._enabled():
             raise AgentsContractError("AGENTS_SOURCE_DISABLED", "kind")
@@ -199,19 +207,11 @@ class AgentsSourceRepository:
         if context.owner != self.owner or context.action != action or context.intent_sha256 != intent:
             raise AgentsContractError("AGENTS_WRITE_BINDING_MISMATCH", "intent_sha256")
 
-    # LLM: 只从原宿主治理权威读锁定模式；不读取用户镜像，不缓存策略或改写旧来源配置。
-    # 函数用途: 判断本owner是否必须使用管理员canonical AGENTS。
-    def _admin_locked(self) -> bool:
-        from ..user_space.managed_user_governance import _persona_governance
-
-        context = _persona_governance(self.owner_home)
-        return context is not None and context[0].policy()["persona_mode"] == "admin_locked"
-
     # LLM: admin_locked忽略整个旧override，包括坏JSON/外部URL；默认正文仍走原nofollow/权限/大小门。
     # 函数用途: 返回当前有效来源身份，自治时保持原严格配置合同。
     def _configuration_record(self):
         from .agents_source_configuration import configuration_record
-        if self._admin_locked():
+        if source_admin_locked(self.owner_home):
             return self._default_configuration(), None
         return configuration_record(self)
 

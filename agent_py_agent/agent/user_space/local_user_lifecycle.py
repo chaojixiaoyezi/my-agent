@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
 from ..common.nofollow_fs import ensure_private_dir, open_directory_beneath, unlink_file_beneath
+from ..path_access_policy import persona_sources_changed
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.owner_context import validate_local_user_id
 from ..session_lock.passwords import hash_password, validate_password_policy, verify_password
@@ -485,6 +486,7 @@ class LocalUserLifecycle:
                            "feishu_login_mapping_cleared": record["deletion"].get("had_feishu_login", False)}
                 self.store.write_json(("local_users", "deleted", f"{uid}.json"), receipt)
                 unlink_file_beneath(self.store.root, ("local_users", f"{uid}.json"))
+                persona_sources_changed(self.store.root / "owners/local" / uid)
             except (OSError, ValueError, sqlite3.Error, CredentialUpdateError) as error:
                 failure = LocalUserDeletionIncomplete(revision, type(error).__name__)
                 logging.getLogger(__name__).warning("账号删除未确认完成",
