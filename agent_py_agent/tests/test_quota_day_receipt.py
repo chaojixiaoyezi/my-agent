@@ -69,3 +69,24 @@ def test_next_due_tick_can_heal_a_previously_unreadable_workspace(tmp_path, chan
         due = owner_maintenance.owner_retention_maintenance_at(env.root, now=due)
     assert ledger["usage_authoritative"] is True and ledger["dirty_since"] is None
     assert witness.read_text() == "example"
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_only_the_active_quota_lane_can_park_new_debt(tmp_path, deferred):
+    root = tmp_path / "owner"
+    root.mkdir()
+    (root / "retention.json").write_text('{"maintenance_interval_seconds":600}')
+    (root / "quota.json").write_text('{"max_disk_mb":1}')
+    # An ordinary, incomplete first slice represents work that can advance immediately.
+    owner_quota.reconcile_owner_quota_slice(root, max_entries=1, max_ms=5000)
+    now = time.time()
+    old_lane = {"complete": True, "quota_retry_at": now + 300}
+    current_lane = {"complete": False}
+    storage = {
+        "cursors": {"cache_tmp_trash": old_lane if deferred else current_lane},
+        "quota_reconciliation": current_lane if deferred else old_lane,
+    }
+    if deferred:
+        storage["deferred_reason"] = "retention_not_safe"
+    marker = {"last_attempt_at": now, "last_daily_cleanup_at": now, "storage_maintenance": storage}
+    assert owner_maintenance.owner_retention_maintenance_at(root, now=now, marker=marker) == now

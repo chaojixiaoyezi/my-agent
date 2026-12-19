@@ -604,11 +604,9 @@ def owner_retention_maintenance_at(
                      or (isinstance(quota, dict) and quota.get('complete') is False))
     quota_at = retry_at if quota_waiting and retry_at is not None and current < retry_at else None
     # 扫描已到尾但读不到目录：仍是脏账，不是同一时刻能继续推进的工作。
-    observation = storage.get('cursors', {}).get('cache_tmp_trash')
-    for receipt in (observation, quota):
-        if isinstance(receipt, dict) and _timestamp(receipt.get('quota_retry_at')) > current:
-            quota_at = _timestamp(receipt['quota_retry_at'])
-            break
+    observation = _active_quota_observation(storage)
+    if isinstance(observation, dict) and _timestamp(observation.get('quota_retry_at')) > current:
+        quota_at = _timestamp(observation['quota_retry_at'])
     if quota_at is None and owner_quota_reconcile_pending(home, require_ledger=True):
         return current
     if _maintenance_pressure_due(home, marker, current, last_attempt):
@@ -2098,6 +2096,13 @@ def _compact_quota_maintenance_cursor(cursor):
     return result
 
 
+def _active_quota_observation(storage):
+    # 整轮暂停清理时配额独自写摘要；正常通道则只更新它自己的游标，另一份可仍是上轮旧值。
+    if storage.get('deferred_reason'):
+        return storage.get('quota_reconciliation')
+    return storage.get('cursors', {}).get('cache_tmp_trash')
+
+
 def _quota_observation_cursor(report, now):
     cursor = _compact_quota_maintenance_cursor(report['cursor'])
     if report['complete'] and (cursor.get('unlistable') or cursor.get('drift')):
@@ -2364,7 +2369,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
             home, now=current,
             state_locked=True, max_entries=quota_max_entries, max_ms=quota_max_ms,
             include_cursor=not storage.get('deferred_reason'),
-            previous=storage.get('quota_reconciliation') or storage.get('cursors', {}).get('cache_tmp_trash'))
+            previous=_active_quota_observation(storage))
         continuation = report['complete'] is False and report.get('deferred_reason') != 'retention_not_safe'
         if storage.get('deferred_reason'):
             storage.update(maintenance_epoch=expected[1] + 1, continuation_pending=continuation,
@@ -2815,7 +2820,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         reconciliation = _deferred_quota_reconciliation(
             home, now=now,
             state_locked=state_locked, max_entries=quota_max_entries, max_ms=quota_max_ms,
-            previous=original.get('quota_reconciliation') if original.get('continuation_pending') else None)
+            previous=_active_quota_observation(original) if original.get('continuation_pending') else None)
         state.update(continuation_pending=reconciliation['complete'] is False and reconciliation.get(
                          'deferred_reason') != 'retention_not_safe',
                      deletion_enabled=False, quota_reconciliation=reconciliation,

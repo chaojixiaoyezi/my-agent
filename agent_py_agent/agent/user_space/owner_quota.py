@@ -2091,6 +2091,7 @@ def _settle_quota_pass_drift(root, scan):
             scan['dirty'] = True
         return
     if state.get('scan_rows'):
+        state['drift'] = {'path': next(iter(state['scan_rows'])) or '.', 'reason': 'quota_drift:unfinished_directory_row'}
         scan['dirty'] = True
         _drop_quota_metadata(state, invalidated=True)
         return
@@ -2122,8 +2123,8 @@ def _settle_quota_pass_drift(root, scan):
             scan['settling_rel'] = rel
             yield from _rescan_quota_dir(root, rel, rows, children, scan)
             scan['settling_rel'] = None
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-        code = errno.errorcode[exc.errno] if isinstance(exc, OSError) and exc.errno in errno.errorcode else type(exc).__name__
+    except OSError as exc:
+        code = errno.errorcode[exc.errno] if exc.errno in errno.errorcode else type(exc).__name__
         state['drift'] = {'path': scan.pop('settling_entry', rel) or '.', 'reason': f'quota_drift:{code}'}
         scan['dirty'] = True
         _drop_quota_metadata(state, invalidated=True)
@@ -2186,7 +2187,8 @@ def _rescan_quota_dir(root, rel, rows, children, scan):
             subtree = yield from _scan_new_quota_subtree(root, child, scan['state'])
             del scan['settling_entry']
             if subtree is None:
-                scan['state']['drift'] = {'path': child, 'reason': 'quota_drift:subtree_scan_incomplete'}
+                if not scan['state'].get('drift') and not scan['state'].get('unlistable'):
+                    scan['state']['drift'] = {'path': child, 'reason': 'quota_drift:subtree_scan_incomplete'}
                 scan['dirty'] = True
                 return
             added.append(subtree)
@@ -2219,7 +2221,8 @@ def _scan_new_quota_subtree(root, rel, pass_state):
             if entry is not None:
                 used += entry[1]
                 inodes += entry[2]
-    except (FileNotFoundError, NotADirectoryError):
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        pass_state['drift'] = {'path': rel, 'reason': f'quota_drift:{type(exc).__name__}'}
         return None
     finally:
         iterator.close()

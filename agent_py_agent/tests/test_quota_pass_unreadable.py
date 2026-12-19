@@ -121,3 +121,34 @@ def test_drift_receipt_preserves_specific_path_and_io_error(owner, monkeypatch):
         assert report["used_bytes"] == baseline
         assert not quota._read_quota_ledger(owner)["usage_authoritative"]
     assert not _finish(owner)[-1]["cursor"].get("drift")
+
+
+def test_known_non_growing_change_is_applied_to_the_last_proven_usage(owner, monkeypatch):
+    removable = owner / "workspace" / "cut"
+    removable.write_bytes(b"known")
+    measured = _finish(owner)[-1]["used_bytes"]
+    with monkeypatch.context() as patch:
+        _deny_day(patch)
+        _finish(owner)
+        enforcer = quota.owner_quota_enforcer_from_policy(owner)
+        with enforcer.reserve([quota.OwnerQuotaChange(removable, None)]):
+            removable.unlink()
+        ledger = quota._read_quota_ledger(owner)
+        assert ledger["used_bytes"] == measured - len(b"known")
+        assert ledger["usage_authoritative"] is False and ledger["dirty_since"] is not None
+    healed = _finish(owner)[-1]
+    assert healed["usage_authoritative"] and healed["used_bytes"] == measured - len(b"known")
+
+
+def test_cancellation_during_settlement_is_not_reported_as_completed_usage(owner, monkeypatch):
+    _finish(owner)
+    original = quota._quota_stamp_unchanged
+
+    def cancelled(fd, rel, row):
+        if rel == "workspace/day":
+            raise quota.ToolCancelled("synthetic cancellation")
+        return original(fd, rel, row)
+
+    monkeypatch.setattr(quota, "_quota_stamp_unchanged", cancelled)
+    with pytest.raises(quota.ToolCancelled, match="synthetic cancellation"):
+        _finish(owner)
