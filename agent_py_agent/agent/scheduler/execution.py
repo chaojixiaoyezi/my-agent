@@ -8,8 +8,9 @@ import sqlite3
 import time
 from contextlib import ExitStack, contextmanager
 from copy import copy, deepcopy
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
+from typing import TYPE_CHECKING
 
 from . import watchdog
 from .delivery_policy import TARGET_DELIVERY_MODES
@@ -22,6 +23,9 @@ from .execution_policy import (
     owner_managed_monitor,
     scheduled_execution_metadata,
 )
+
+if TYPE_CHECKING:
+    from ..conversation.models import ConversationThread
 
 
 class ScheduledModelDeferred(InterruptedError):
@@ -1131,9 +1135,16 @@ def _commit_target_result(agent, service, claim, kwargs, output):
     return commit
 
 
+@dataclass(frozen=True)
+class _ExecutionDraft:
+    origin: ConversationThread | None
+    context: dict
+    marker: dict | None = None
+
+
 # LLM: 来源按原creator冻结；缺源只沿认证目标固定同一actor，旧work仍须双引用且queued未claim，owner/topic门不放宽。
 # 函数用途: 入队前规范合法旧来源并冻结交付/宿主身份，原store记录迁移证明，只为isolated创建运行线程。
-def prepare_execution(service, run: dict, *, now: float, admitted_job=None) -> dict | None:
+def prepare_execution(service, run: dict, *, now: float, admitted_job=None, page=None) -> dict | None:
     # 分片恢复在原变更锁内一次校验排队版本和事件代次，避免加锁前读两遍完整账本。
     if admitted_job is None and not service.repository.event_run_is_current(run):
         raise ValueError('事件订阅已停止或更新')
@@ -1151,7 +1162,11 @@ def prepare_execution(service, run: dict, *, now: float, admitted_job=None) -> d
                 return None
         service.conversation_store.threads.require(run['thread_id'])
         return run
-    if service.conversation_store.threads.load(run['origin_thread_id']) is None:
+
+    # 昂贵的来源解析可以独占一片。续点只保留输入，原事务仍须核对排队记录、定义和事件代次。
+    draft = page.after.preparation if page is not None else None
+    original = service.conversation_store.threads.load(run['origin_thread_id']) if draft is None else draft.origin
+    if draft is None and original is None:
         identifier, marker = resolve_scheduler_execution_thread(service.conversation_store, run,
             owner_fields={'owner_id': service.repository.owner['id'],
                 'owner_home': str(service.repository.quota_enforcer.owner_root)})
@@ -1161,22 +1176,18 @@ def prepare_execution(service, run: dict, *, now: float, admitted_job=None) -> d
         from .delivery_policy import repository_delivery_targets
         context['delivery_target_threads'] = {row['binding_id']: row['thread_id']
             for row in repository_delivery_targets(service.repository)}
+        draft = _ExecutionDraft(None, context, marker)
+    elif draft is None:
+        draft = _origin_draft(service, run, original, execution, admitted_job)
+    if page is not None:
+        page.after.preparation = draft
+        if page.expired():
+            page.resume_phase = True
+            return None
+    origin, context, marker = draft.origin, draft.context, draft.marker
+    if origin is None:
         return service.repository.prepare_thread_fallback(run['run_id'], context, marker, **queued_guard)
-    origin, migration = _execution_origin(service, run, job=admitted_job)
-    context = {
-        "origin_thread_id": origin.thread_id,
-        "origin_bindings": _origin_bindings(service, {**run, 'origin_thread_id': origin.thread_id}, origin,
-                                            job=admitted_job),
-        "defined_model_policy": execution["model_policy"],
-        "source_selection_revision": origin.model_selection_revision,
-    }
-    if (run.get("delivery") or {}).get("follow_latest_channel_session") is False and run["delivery"].get("targets"):
-        from .delivery_policy import repository_delivery_targets
-        selected = {spec.get("binding_id") for spec in run["delivery"]["targets"]}
-        context["delivery_target_threads"] = {row["binding_id"]: row["thread_id"]
-            for row in repository_delivery_targets(service.repository) if row["binding_id"] in selected}
-    if migration is not None:
-        context['origin_migration'] = migration
+    migration = context.get('origin_migration')
     run = service.repository.prepare_run_context(
         str(run["run_id"]), context, origin_migration=migration, **queued_guard,
     )
@@ -1198,15 +1209,33 @@ def prepare_execution(service, run: dict, *, now: float, admitted_job=None) -> d
     return run
 
 
+def _origin_draft(service, run, original, execution, admitted_job):
+    origin, migration = _execution_origin(service, run, original, job=admitted_job)
+    context = {
+        "origin_thread_id": origin.thread_id,
+        "origin_bindings": _origin_bindings(service, {**run, 'origin_thread_id': origin.thread_id}, origin,
+                                            job=admitted_job),
+        "defined_model_policy": execution["model_policy"],
+        "source_selection_revision": origin.model_selection_revision,
+    }
+    if (run.get("delivery") or {}).get("follow_latest_channel_session") is False and run["delivery"].get("targets"):
+        from .delivery_policy import repository_delivery_targets
+        selected = {spec.get("binding_id") for spec in run["delivery"]["targets"]}
+        context["delivery_target_threads"] = {row["binding_id"]: row["thread_id"]
+            for row in repository_delivery_targets(service.repository) if row["binding_id"] in selected}
+    if migration is not None:
+        context['origin_migration'] = migration
+    return _ExecutionDraft(origin, context)
+
+
 # LLM: 旧run/source/job须同一work，两份原引用指向同topic/creator且三线程owner/home均属原quota owner_root；不写或猜来源。
 # 函数用途: 为旧合法委派计划生成显式old/new及引用证明，真正修改由原queued/context CAS一次完成。
-def _execution_origin(service, run, *, job=None):
+def _execution_origin(service, run, original, *, job=None):
     from ..conversation.execution_threads import EXECUTION_ORIGIN_KEY, execution_origin_thread
     from ..runtime_errors import DataCorruptionError
 
     threads = service.conversation_store.threads
-    original = threads.load(run['origin_thread_id'])
-    if original is None or (original.owner_id and original.owner_id != run['owner']['id']):
+    if original.owner_id and original.owner_id != run['owner']['id']:
         raise KeyError('定时来源会话不可用')
     origin = execution_origin_thread(threads.require, original)
     if origin.thread_id == original.thread_id:
@@ -1236,7 +1265,7 @@ def _origin_bindings(service, run, origin, *, job=None):
 
     if job is None:
         job = service.repository.get_job(run["job_id"], include_deleted=True)
-    plan_thread = service.conversation_store.threads.require(job["thread_id"])
+    plan_thread = origin if origin.thread_id == job["thread_id"] else service.conversation_store.threads.require(job["thread_id"])
     reference = plan_thread.metadata.get(EXECUTION_ORIGIN_KEY)
     if reference is None:
         creator = run.get("creator")

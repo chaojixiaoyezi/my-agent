@@ -1275,6 +1275,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                 progress.phase, progress.failure = "admit", failure
                 progress.skill_refs = skill_refs
         if page is not None and page.expired():
+            page.resume_phase = True
             break
         guard = {"expected_queued": run} if progress is not None else {}
         if failure is not None:
@@ -1312,8 +1313,10 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
             if progress is None or progress.phase == "prepare":
                 from .execution import prepare_execution
 
-                guard = {"admitted_job": progress.job} if progress is not None else {}
+                guard = {"admitted_job": progress.job, "page": page} if progress is not None else {}
                 prepared = prepare_execution(service, run, now=current, **guard)
+                if page is not None and page.resume_phase:
+                    break
                 if prepared is None:
                     continue
                 run = prepared

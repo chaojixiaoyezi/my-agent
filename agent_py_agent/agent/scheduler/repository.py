@@ -2874,6 +2874,24 @@ class _SchedulerStoreSupport:
             if (run := self._parse_run(raw)[0]) is not None
         ]
 
+    def _same_dispatch_publication(self, source):
+        """只认本实例在原叶锁内发表的这一代；冷读和粗时间戳仍逐字核验。"""
+        if source is not self._bounded_store_source or source.dispatch_fields is None:
+            return False
+        tail = _store_text_bytes(',"updated_at":' + _compact_json(source.store["updated_at"]) + '}\n')
+        if not source.content.endswith(tail):
+            return False
+        fd = open_readonly_file_beneath(self.root, (self.store_path.name,))
+        try:
+            stamp = cache_stat_signature(os.fstat(fd))
+            if json.dumps(stamp) != source.generation or not stamp[4] % 1_000_000_000:
+                return False
+            # 完整代次之外核对本次提交的原文时间字段，不能只凭同尺寸、同 mtime 复用。
+            os.lseek(fd, -len(tail), os.SEEK_END)
+            return os.read(fd, len(tail)) == tail and self._claim_store_generation() == source.generation
+        finally:
+            os.close(fd)
+
     def _check_tick_write_source(self, source):
         generation = self._claim_store_generation()
         if generation == source.generation and source.store["owner"] == self.owner:
@@ -2881,7 +2899,9 @@ class _SchedulerStoreSupport:
             if (stable is not None and json.dumps(stable) == generation
                     and cache_entry_trustworthy(stable[4])):
                 return
-            # 新鲜期内 stat 不能证明正文未变。比较原字节，避免在写锁内重新解码。
+            if self._same_dispatch_publication(source):
+                return
+            # 未持有派发提交凭据时，新鲜期内仍在写锁下比较原字节。
             if _read_store_bytes(self.store_path) == source.content and self._claim_store_generation() == generation:
                 return
         self._release_tick_store_source()
@@ -3112,7 +3132,10 @@ class _SchedulerStoreSupport:
                 store = self._load_store_unlocked(recover=False, include_clock=include_clock)
             else:
                 self._check_tick_write_source(current)
-                if source is not None or not include_clock:
+                if not include_clock:
+                    # 仅派发的三次变更借用只读定义，写入只替换 runs 中的一行。
+                    store = {**current.store, "runs": dict(current.store["runs"])}
+                elif source is not None:
                     store = current.editable_rows()
                 else:
                     store = self._with_claim_clock(deepcopy(current.store))
@@ -3491,8 +3514,15 @@ class _SchedulerStoreSupport:
             history_source, history_rows = history_proof
             if _history_file_stamp(self.history_path) != history_source:
                 raise SchedulerHistoryIndexPending()
+        dispatch_fields = None
         if prepared is None:
-            store_blob = _store_text(store)
+            if not publish_due and not refresh_clock:
+                source = self._bounded_store_source
+                if source is not None and store["jobs"] is source.store["jobs"]:
+                    dispatch_fields = source.dispatch_fields
+                store_blob, dispatch_fields = _dispatch_store_text(store, dispatch_fields)
+            else:
+                store_blob = _store_text(store)
             store_bytes = _store_text_bytes(store_blob)
         else:
             store_blob, store_bytes = prepared.text, prepared.data
@@ -3554,8 +3584,11 @@ class _SchedulerStoreSupport:
             except OSError:
                 _LOGGER.warning("SCHEDULER_COMMITTED_GENERATION_UNAVAILABLE", exc_info=True)
             else:
-                published = {**store, "jobs": dict(store["jobs"]), "runs": dict(store["runs"])}
-                self._bounded_store_source = _SchedulerStoreSource(generation, published, store_bytes)
+                jobs = store["jobs"] if dispatch_fields is not None else dict(store["jobs"])
+                published = {**store, "jobs": jobs, "runs": dict(store["runs"])}
+                self._bounded_store_source = _SchedulerStoreSource(
+                    generation, published, store_bytes, dispatch_fields=dispatch_fields,
+                )
         if refresh_clock:
             try:
                 self._refresh_claim_clock(
@@ -4600,6 +4633,7 @@ class _DispatchRunSweep:
     failure: tuple[str, str] | None = None
     skill_refs: list[dict[str, str]] = field(default_factory=list)
     job: dict | None = None
+    preparation: object = None
     wake_id: str = ""
 
     def advance(self):
@@ -4609,6 +4643,7 @@ class _DispatchRunSweep:
         self.failure = None
         self.skill_refs = []
         self.job = None
+        self.preparation = None
         self.wake_id = ""
 
     def record(self, repository, run_id, raw):
@@ -4706,6 +4741,7 @@ class _SchedulerStoreSource:
     content: bytes | None
     _runs_by_job: dict | None = None
     trusted_at_read: bool = False
+    dispatch_fields: dict[str, str] | None = None
 
     def editable_rows(self):
         # 预约者只替换选中的行，原缓存中的嵌套记录仍归来源快照持有。
@@ -4890,7 +4926,21 @@ def _scheduler_store_changed():
 # LLM: 旧投递可能以原 ID 重装，接收回执也核对安装前的定义，删除行不能因请求号为空就整行移走。
 # 函数用途: 原 v1 落盘映射只去缩进和分隔空格；配额、发表和调度拍缓存共用同一次 JSON 编码。
 def _store_text(store):
-    return json.dumps(persisted_store(store), ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
+    return _compact_json(persisted_store(store)) + "\n"
+
+
+def _compact_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _dispatch_store_text(store, fixed):
+    """准入、冻结、挂接各自原子提交 v1，只编码一次不变的定义和投影。"""
+    if fixed is None:
+        fixed = {key: _compact_json(value) for key, value in persisted_store(store).items()
+                 if key not in {"runs", "updated_at"}}
+    fields = {**fixed, "runs": _compact_json(store["runs"]), "updated_at": _compact_json(store["updated_at"])}
+    body = ",".join(_compact_json(key) + ":" + fields[key] for key in sorted(fields))
+    return "{" + body + "}\n", fixed
 
 
 def _store_text_bytes(text):
