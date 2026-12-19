@@ -348,10 +348,20 @@ class PathAccessPolicy:
     #   这是读写共用的裁决；写还要再过 check_write / host_write_decision。
     # 函数用途: 解析目标并判断是否位于当前 owner 或管理员允许访问的路径范围，不读取内容。
     def check(self, path: str | Path) -> PathAccessDecision:
+        return self._check_target(path)[1]
+
+    def _resolve_target(self, path: str | Path) -> Path:
+        return _canonical_host_path(Path(path).expanduser().resolve(strict=False), self.agent_home_root)
+
+    def _check_target(self, path: str | Path) -> tuple[Path | None, PathAccessDecision]:
+        """保留读门核验的同一目标，写门和墙外授权不再用原拼写重新解析。"""
         try:
-            resolved = Path(path).expanduser().resolve(strict=False)
+            resolved = self._resolve_target(path)
         except (OSError, RuntimeError, ValueError):
-            return PathAccessDecision(False, "PATH_RESOLUTION_FAILED", "路径解析失败，请检查路径是否有效。")
+            return None, PathAccessDecision(False, "PATH_RESOLUTION_FAILED", "路径解析失败，请检查路径是否有效。")
+        return resolved, self._read_decision(resolved)
+
+    def _read_decision(self, resolved: Path) -> PathAccessDecision:
         aggregate = self._business_aggregate_store_of(resolved)
         if aggregate is not None:
             return PathAccessDecision(False, "PATH_HOST_MANAGED_STORE_BLOCKED",
@@ -376,41 +386,43 @@ class PathAccessPolicy:
     #   host_write_decision。
     # 函数用途: 判断模型工具能否写这个路径。
     def check_write(self, path: str | Path) -> PathAccessDecision:
-        decision = self.check(path)
-        if not decision.allowed:
+        resolved, decision = self._check_target(path)
+        if resolved is None or not decision.allowed:
             return decision
-        return self.host_write_decision(path)
+        return self._host_write_decision(resolved)
 
     # LLM: H3：只判宿主托管文件（配置：HOST_CONFIG_*；运行状态：HOST_STATE_*），按解析后的真实路径、大小写无关地比较，目标不存在
     #   也判；与宿主配置或 owner 运行状态文件是同一个硬链接时同样拒绝。不读文件内容，硬链接比对只读元数据。数据根未知时放行。
     # 函数用途: 目标是宿主配置时返回 PATH_HOST_CONFIG_WRITE_BLOCKED，是宿主运行状态时返回 PATH_HOST_STATE_WRITE_BLOCKED。
     def host_write_decision(self, path: str | Path) -> PathAccessDecision:
         try:
-            resolved = Path(path).expanduser().resolve(strict=False)
+            resolved = self._resolve_target(path)
         except (OSError, RuntimeError, ValueError):
             return PathAccessDecision(False, "PATH_RESOLUTION_FAILED", "路径解析失败，请检查路径是否有效。")
+        return self._host_write_decision(resolved)
+
+    def _host_write_decision(self, resolved: Path) -> PathAccessDecision:
         asset = _asset_store_write_decision(resolved, self.agent_home_root, self.owner_scope_root)
         if asset is not None:
             return asset
         if self.agent_home_root is None:
             return PathAccessDecision(True)
         return ((None if self._foreground_target(resolved) and not _foreground_task_record(resolved, self.agent_home_root) else _host_write_block(resolved, self.agent_home_root))
-                or persona_write_decision(resolved, self.agent_home_root, self.owner_scope_root)
+                or _persona_write_decision(resolved, self.agent_home_root, self.owner_scope_root)
                 or PathAccessDecision(True))
 
-    # LLM: H3 凭据只在模式已放行之后才拒（owner 墙、危险根等原拒绝码优先）；判定见 host_credential_for_path，只做路径运算。
-    # 函数用途: 目标是宿主凭据时返回 PATH_HOST_CREDENTIAL_BLOCKED，提示改用脱敏的 user_config / manage_models。
     def _foreground_target(self, resolved: Path) -> bool:
         if self.foreground_admin_full_access is not True or self.agent_home_root is None:
             return False
         home = owner_home_containing(resolved, self.agent_home_root)
         return home is None or home == self.agent_home_root / "owners" / "local" / "main"
 
+    # 凭据只在模式已放行之后才拒，保留 owner 墙和危险根的拒绝码优先级。
     def _host_credential_decision(self, resolved: Path) -> PathAccessDecision:
         for source in self.host_exclusive_roots:
             if _host_source_contains(resolved, source):
                 return PathAccessDecision(False, "PATH_HOST_CREDENTIAL_BLOCKED", "宿主专有配置来源不对工作视图开放。", str(source))
-        secret = host_credential_for_path(resolved, self.agent_home_root) if self.agent_home_root else None
+        secret = _host_credential(resolved, self.agent_home_root) if self.agent_home_root else None
         if secret is None or self._foreground_target(resolved):
             return PathAccessDecision(True)
         return PathAccessDecision(
@@ -480,12 +492,11 @@ class PathAccessPolicy:
             return _credential_file_decision(resolved)
         return decision
 
-    # LLM: H2（2026-10-01）：宿主托管存储的唯一声明是本模块的 HOST_MANAGED_OWNER_STORE_PARTS；这里只用构造时冻结的
-    #   agent_home_root 做路径运算（不读文件、不读环境），数据根未知时返回 None。check 与目录遍历类工具（list/find）共用它。
+    # H2 以 HOST_MANAGED_OWNER_STORE_PARTS 和构造时冻结的数据根为准。目录遍历与 check 共用别名映射及日志例外。
     # 函数用途: 返回路径所在的宿主托管存储根；不在其中返回 None。
     def host_managed_store(self, path: str | Path) -> Path | None:
         try:
-            resolved = Path(path).expanduser().resolve(strict=False)
+            resolved = self._resolve_target(path)
         except (OSError, RuntimeError, ValueError):
             return None
         return self._business_aggregate_store_of(resolved) or self._host_managed_store_of(resolved)
@@ -495,17 +506,12 @@ class PathAccessPolicy:
 
     def is_host_managed_store_resolved(self, resolved: Path) -> bool:
         """目录遍历已知真实路径时，沿用托管区与例外判据。"""
-        if self._business_aggregate_store_of(resolved) is not None:
-            return True
-        root = self.agent_home_root
-        return (
-            root is not None
-            and host_managed_store_resolved(resolved, root)
-            and not self._is_admin_readable_service_log(resolved)
-        )
+        resolved = _canonical_host_path(resolved, self.agent_home_root)
+        return self._business_aggregate_store_of(resolved) is not None or self._host_managed_store_of(resolved) is not None
 
     def is_admin_readable_service_log_ancestor(self, resolved: Path) -> bool:
         """只沿获准服务日志的声明路径进入隐藏目录。"""
+        resolved = _canonical_host_path(resolved, self.agent_home_root)
         parts = self._admin_service_log_parts(resolved)
         return (
             parts is not None
@@ -520,7 +526,7 @@ class PathAccessPolicy:
             return None
         if self._is_admin_readable_service_log(resolved):
             return None
-        return host_managed_store_for_path(resolved, self.agent_home_root)
+        return _host_managed_store(resolved, self.agent_home_root)
 
     # LLM: 冻结owner墙必须为空或casefold精确等于local/main；再核home白名单及单链接regular元数据，不授跨租户或写权。
     # 函数用途: 在唯一读例外中识别Full/Auto/Ask管理员，排除其他本地/Provider用户及所有队列、目录、链接别名。
@@ -547,17 +553,17 @@ class PathAccessPolicy:
         self, resolved: Path, granted_external_roots: tuple[Path, ...],
         *, external_policy: PathAccessPolicy | None = None,
     ) -> PathAccessDecision:
-        decision = self.check(resolved)
-        if decision.allowed or decision.code != "PATH_OWNER_SCOPE_BLOCKED":
+        target, decision = self._check_target(resolved)
+        if target is None or decision.code != "PATH_OWNER_SCOPE_BLOCKED":
             return decision
-        if not any(_is_relative_to(resolved, root) for root in granted_external_roots):
+        if not any(_is_relative_to(target, root) for root in granted_external_roots):
             return decision
         policy = external_policy or PathAccessPolicy.from_values(
             mode=self.mode, dangerous_roots=self.dangerous_roots, agent_home_root=self.agent_home_root,
             host_exclusive_roots=self.host_exclusive_roots, workspace_roots=self.workspace_roots,
             business_aggregate_roots=self.business_aggregate_roots,
         )
-        return policy.check(resolved)
+        return policy._read_decision(target) if policy.agent_home_root == self.agent_home_root else policy.check(target)
 
     # LLM: 在my-agent数据根内执行多租户owner级隔离裁决，仅放行当前owner私有子树与只读共享资源目录。
     # 函数用途: 判断目标路径在多用户owner隔离围栏内是否允许访问。
@@ -870,9 +876,12 @@ def owner_home_containing(path: Path, agent_home_root: Path) -> Path | None:
     return _prefix_of(path, parts, depth) if depth else None
 
 
-# LLM: 只做路径运算：路径落在任一 owner home 的托管存储（含存储根本身）里就返回该存储根，否则 None。路径策略据此统一拒绝。
-# 函数用途: 判断一个已解析路径是否属于宿主托管存储。
+# 对外入口也接受 resolve 后仍保留目录别名的路径。策略内部已统一映射，直接使用同一份规范路径判据。
 def host_managed_store_for_path(path: Path, agent_home_root: Path) -> Path | None:
+    return _host_managed_store(_canonical_host_path(path, agent_home_root), agent_home_root)
+
+
+def _host_managed_store(path: Path, agent_home_root: Path) -> Path | None:
     home = owner_home_containing(path, agent_home_root)
     if home is None:
         return None
@@ -884,20 +893,19 @@ def host_managed_store_resolved(resolved_path: Path, agent_home_root: Path) -> b
     return host_managed_store_for_path(resolved_path, agent_home_root) is not None
 
 
-# LLM: 读口不调用此门；两端realpath消除firmlink/链接别名，大小写按已有宿主路径合同折叠。
+# 写门已解析目标并统一目录别名，大小写按已有宿主路径合同折叠。
 # 函数用途: 阻止文件工具绕过Owner资产Store并提示正确恢复入口。
 def _asset_store_write_decision(path: Path, agent_home_root: Path | None,
                                 owner_scope_root: Path | None) -> PathAccessDecision | None:
-    canonical = Path(os.path.realpath(path))
     root = Path(os.path.realpath(agent_home_root)) if agent_home_root is not None else None
-    home = owner_home_containing(canonical, root) if root is not None else None
+    home = owner_home_containing(path, root) if root is not None else None
     if home is None and owner_scope_root is not None:
         explicit = Path(os.path.realpath(owner_scope_root))
-        if _relative_folded(canonical, explicit) is not None:
+        if _relative_folded(path, explicit) is not None:
             home = explicit
     if home is None:
         return None
-    parts = _relative_folded(canonical, home)
+    parts = _relative_folded(path, home)
     if not parts or parts[0] not in ('scripts', 'workflows'):
         return None
     hint = 'scripts(action=update)' if parts[0] == 'scripts' else 'workflows(action=save)'
@@ -905,10 +913,14 @@ def _asset_store_write_decision(path: Path, agent_home_root: Path | None,
         f'Owner资产只能通过正式存储工具修改，请使用 {hint}。', str(home / parts[0]))
 
 
-# LLM: H3 只做路径运算：数据根 config/、system/config/ 或任一 owner home 的 config/（含目录本身）里就返回该目录，否则 None。
+# LLM: H3 规范路径在数据根 config/、system/config/ 或任一 owner home 的 config/（含目录本身）里就返回该目录，否则 None。
 #   与 owner 墙无关：隔离 owner 声明自家根为工作目录时，自家 config/ 也靠它拒写。
 # 函数用途: 判断一个已解析路径是否落在宿主配置目录里。
 def host_config_root_for_path(path: Path, agent_home_root: Path) -> Path | None:
+    return _host_config_root(_canonical_host_path(path, agent_home_root), agent_home_root)
+
+
+def _host_config_root(path: Path, agent_home_root: Path) -> Path | None:
     found = _declared_root_containing(path, agent_home_root, HOST_CONFIG_HOME_PARTS)
     if found is not None:
         return found
@@ -969,10 +981,14 @@ def _host_source_contains(path: Path, source: Path) -> bool:
         return True
 
 
-# LLM: H3 凭据只做路径运算（声明见 HOST_CREDENTIAL_HOME_PARTS）：命中声明位置、数据根 config/ 下的 YAML 配置文件（含备份），
+# LLM: H3 凭据按规范路径判断（声明见 HOST_CREDENTIAL_HOME_PARTS）：命中声明位置、数据根 config/ 下的 YAML 配置文件（含备份），
 #   或 owner home 之外名为 secrets 的目录时返回命中的那一层，否则 None。owner home 里是用户自己的工作，不按目录名拦。
 # 函数用途: 判断一个已解析路径是否是宿主凭据。
 def host_credential_for_path(path: Path, agent_home_root: Path) -> Path | None:
+    return _host_credential(_canonical_host_path(path, agent_home_root), agent_home_root)
+
+
+def _host_credential(path: Path, agent_home_root: Path) -> Path | None:
     found = _declared_root_containing(path, agent_home_root, HOST_CREDENTIAL_HOME_PARTS)
     if found is not None:
         return found
@@ -986,10 +1002,14 @@ def host_credential_for_path(path: Path, agent_home_root: Path) -> Path | None:
     return None
 
 
-# LLM: H3 运行状态只做路径运算：owner home 里声明的宿主权威文件（含 SQLite 伴随文件，不管存不存在），或规范任务根里声明的
+# LLM: H3 运行状态按规范路径判断：owner home 里声明的宿主权威文件（含 SQLite 伴随文件，不管存不存在），或规范任务根里声明的
 #   宿主托管位置（HOST_STATE_TASK_PARTS）时返回命中的那一层，否则 None。
 # 函数用途: 判断一个已解析路径是否是宿主运行状态。
 def host_state_for_path(path: Path, agent_home_root: Path) -> Path | None:
+    return _host_state(_canonical_host_path(path, agent_home_root), agent_home_root)
+
+
+def _host_state(path: Path, agent_home_root: Path) -> Path | None:
     home = owner_home_containing(path, agent_home_root)
     if home is None:
         return None
@@ -1090,13 +1110,13 @@ def _ere_literal(text: str) -> str:
 def _host_write_block(resolved: Path, agent_home_root: Path) -> PathAccessDecision | None:
     linked = _hardlinked_host_file(resolved, agent_home_root)
     target = linked or resolved
-    config = host_config_root_for_path(target, agent_home_root)
+    config = _host_config_root(target, agent_home_root)
     if config is not None:
         return PathAccessDecision(
             False, "PATH_HOST_CONFIG_WRITE_BLOCKED",
             "宿主配置目录不对模型工具开放写入：改设置请用 user_config（参数中心，带边界检查、修改记录和撤销），"
             f"改模型和服务商请用 manage_models；读取不受影响: target={resolved}", str(config))
-    state = host_state_for_path(target, agent_home_root)
+    state = _host_state(target, agent_home_root)
     if state is not None:
         return PathAccessDecision(
             False, "PATH_HOST_STATE_WRITE_BLOCKED",
@@ -2053,12 +2073,15 @@ def _persona_owner_directories(directory: Path) -> tuple[Path, ...]:
 
 
 # LLM: 配置或全owner枚举不可读时不能猜任意文件名并放行；只拒写且无配置持久副作用。单owner仍按原判定逐次重核；
-#   Full Access（owner_home为None）只挑与本次目标相关的owner逐次重核，代价不随owner总数增长，见_full_access_persona_decision。
+#   Full Access（owner_home为None）只挑与本次目标相关的owner逐次重核，见 _persona_write_decision。
 # 函数用途: 为通用路径门返回人格或来源拒写结果，普通业务路径返回None。
 def persona_write_decision(path: Path, agent_home_root: Path, owner_home: Path | None = None) -> PathAccessDecision | None:
-    if owner_home is None:
-        return _full_access_persona_decision(Path(path), Path(agent_home_root))
-    return _persona_home_write_decision(path, owner_home)
+    root = Path(agent_home_root)
+    try:
+        candidate = _canonical_host_path(Path(path).expanduser().resolve(strict=False), root)
+    except (OSError, RuntimeError):
+        return PathAccessDecision(False, "PATH_AGENTS_SOURCE_PROTECTION_INVALID", "无法安全枚举人格保护范围", str(root))
+    return _persona_write_decision(candidate, root, owner_home)
 
 
 # LLM: 备忘不保存任何放行或拒写结论，只记下按布局找不到其保护的owner：来源配置投影出错或有保护路径在自家home之外、persona
@@ -2081,20 +2104,21 @@ class _PersonaOwnerMemo:
 _persona_owner_memos: dict[Path, _PersonaOwnerMemo] = {}
 
 
-# LLM: owner 12-18「不要有O(N)那些」：先按原判定同样的方式解析目标（..与符号链接），经别名（如macOS /System/Volumes/Data）
-#   写入时映射回数据根写法；每次写只看local/main、备忘里的特殊owner、目标所在owner、目标是布局上层时其下第一个owner、目标与
+# LLM: 入口已解析目标。每次写只看local/main、备忘里的特殊owner、目标所在owner、目标是布局上层时其下第一个owner、目标与
 #   某owner默认人格节点同inode时的那个owner，各走一次原单owner判定。owners或任一布局容器的印记变化时重建备忘：新建、删除、换成
 #   符号链接的owner都会改所在容器的时间，来源仓库提交配置后由persona_sources_changed改owners的时间。
 #   已知差异：不经产品代码手工改别的owner的agents_source.json或来源文件、把已有默认人格节点换成符号链接或给它新建硬链接，要到
 #   下一次布局变化、来源提交或进程重启才被看到；来源配置落盘与改时间之间的瞬间，与原判定"先查后写"之间的竞争同级。
-# 函数用途: Full Access写入的人格保护判定，普通业务路径返回None。
-def _full_access_persona_decision(path: Path, root: Path) -> PathAccessDecision | None:
+def _persona_write_decision(candidate: Path, root: Path, owner_home: Path | None) -> PathAccessDecision | None:
+    if owner_home is not None:
+        return _persona_home_write_decision(candidate, owner_home)
     try:
-        resolved = Path(path).expanduser().resolve(strict=False)
         memo = _current_persona_owner_memo(root)
         if memo.offenders:
             return PathAccessDecision(False, "PATH_AGENTS_SOURCE_PROTECTION_INVALID", "无法安全枚举人格保护范围", str(root))
-        candidate = _persona_alias_candidate(resolved, memo)
+        # 其他平台只沿用原 Full Access 人格门的目录身份比对。
+        if sys.platform != "darwin":
+            candidate = _canonical_host_path(candidate, root, memo)
         homes = _persona_relevant_homes(candidate, memo)
     except (AgentsSourceProtectionError, OSError, RuntimeError):
         return PathAccessDecision(False, "PATH_AGENTS_SOURCE_PROTECTION_INVALID", "无法安全枚举人格保护范围", str(root))
@@ -2135,7 +2159,8 @@ def _build_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
     owners = root / "owners"
     containers = [owners, owners / "local", owners / "local/users", owners / "providers"]
     stamp = [_persona_dir_stamp(path) for path in containers]
-    aliases = _persona_owner_aliases(owners)
+    # macOS 在读写公共入口按当前祖先链取身份。其他平台仍只在 Full Access 人格门使用原备忘。
+    aliases = {} if sys.platform == "darwin" else _host_directory_aliases(owners)
     offenders: list[tuple[str, Path]] = []
     special: list[Path] = []
     linked: dict[tuple[int, int], Path] = {}
@@ -2162,15 +2187,12 @@ def _build_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
 # LLM: owners及其各级上层目录各记一次设备/inode（跟随符号链接），同一身份只留最深的写法；写入路径的某一级与其中之一相同
 #   （目录别名、firmlink）时映射回这里的写法。
 # 函数用途: 返回owners及其上层目录的别名表。
-def _persona_owner_aliases(owners: Path) -> dict[tuple[int, int], Path]:
+def _host_directory_aliases(owners: Path) -> dict[tuple[int, int], Path]:
     aliases: dict[tuple[int, int], Path] = {}
     for path in (owners, *owners.parents):
-        try:
-            info = os.stat(path)
-        # absent: 尚未建立的owners没有别名可映射；建出时owners印记变化，备忘随之重建。
-        except FileNotFoundError:
-            continue
-        aliases.setdefault((info.st_dev, info.st_ino), path)
+        stamp = _persona_dir_stamp(path)
+        if stamp is not None:
+            aliases.setdefault((stamp[0], stamp[1]), path)
     return aliases
 
 
@@ -2250,21 +2272,32 @@ def _classify_persona_owner(home: Path, special: list[Path], linked: dict[tuple[
         special.append(home)
 
 
-# LLM: 目标不在owners内也不是其上层时，逐级看现存祖先是否就是owners或其某级上层（同设备同inode），是则换成备忘里的写法；
-#   代价是路径深度，与owner数无关。不存在或无权查看的路径段不可能被本进程用来写入，跳过。
-# 函数用途: 把经目录别名写数据根的路径映射回规范路径。
-def _persona_alias_candidate(path: Path, memo: _PersonaOwnerMemo) -> Path:
-    if _relative_folded(path, memo.owners) is not None or _relative_folded(memo.owners, path) is not None:
+def _canonical_host_path(path: Path, root: Path | None, memo: _PersonaOwnerMemo | None = None) -> Path:
+    """resolve 后仍可能保留 firmlink、volfs 等目录别名。按最深的同一目录替换前缀，保留尚未创建的后缀。"""
+    if memo is not None:
+        if _relative_folded(path, memo.owners) is not None or _relative_folded(memo.owners, path) is not None:
+            return path
+        aliases = memo.aliases
+    elif root is None or sys.platform != "darwin":
         return path
+    else:
+        owners = root / "owners"
+        if path.is_relative_to(owners) or owners.is_relative_to(path):
+            return path
+        # 替换上级目录再移回数据根不会改 owners 印记。只核这条祖先链，冷读也不枚举 owner。
+        aliases = _host_directory_aliases(owners)
     for ancestor in (path, *path.parents):
         try:
             info = os.stat(ancestor)
         # absent: 不存在或无权查看的路径段不可能是本进程可用的数据根别名，继续看上一级。
         except (FileNotFoundError, NotADirectoryError, PermissionError):
             continue
-        alias = memo.aliases.get((info.st_dev, info.st_ino))
-        if alias is not None:
-            return alias.joinpath(*path.parts[len(ancestor.parts):])
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        identity = info.st_dev, info.st_ino
+        canonical = aliases.get(identity)
+        if canonical is not None:
+            return canonical.joinpath(*path.parts[len(ancestor.parts):])
     return path
 
 
