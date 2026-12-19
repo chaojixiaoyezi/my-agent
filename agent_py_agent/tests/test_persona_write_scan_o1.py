@@ -1,4 +1,5 @@
 """用合成 owner 统计文件门实际调用；不依赖墙钟，也不改权限、缓存或文件返回值。"""
+import json
 import os
 import subprocess
 import sys
@@ -71,6 +72,21 @@ def test_scoped_cost_and_decisions_do_not_depend_on_other_homes(layouts):
         samples[n] = (_check_sample(p, peer / 'workspace/existing.txt', ''),
                       _check_sample(p, peer / 'SOUL.md', 'PERSONA_WRITE_REQUIRES_TOOL'))
     assert samples[1] == samples[100] == samples[2000]
+
+
+def test_full_access_cost_does_not_grow_with_owner_count(layouts):
+    """发布条件：每一种目标、每一种文件调用在三种规模的热态计数相等。"""
+    full = {}
+    for n, (root, main, peer) in layouts.items():
+        p = PathAccessPolicy.from_values(mode='full', agent_home_root=root)
+        full[n] = {kind: _check_sample(p, target, reason) for kind, target, reason in (
+            ('main_new', main / 'workspace/new.txt', ''),
+            ('main_present', main / 'workspace/existing.txt', ''),
+            ('outside', root.parent / 'ordinary-output.txt', ''),
+            ('peer_soul', peer / 'SOUL.md', 'PERSONA_WRITE_REQUIRES_TOOL'),
+            ('peer_work', peer / 'workspace/existing.txt', ''),
+        )}
+    assert full[1] == full[100] == full[2000], json.dumps(full)
 
 
 @pytest.mark.parametrize('scoped', [True, False])
