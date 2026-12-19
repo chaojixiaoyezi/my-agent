@@ -139,3 +139,32 @@ def test_renewal_between_observation_and_commit_revokes_the_expiry_draft(tmp_pat
     assert _recover(repo, 1061, True) == []
     assert repo.get_active_run(key)["claim_expires_at"] == 1361
     assert repo.history() == ([], [])
+
+
+@pytest.mark.parametrize("paged", [True, False])
+@pytest.mark.parametrize("timeout", [0, 10])
+def test_retired_subscription_keeps_dispatch_precedence_after_interruption(tmp_path, monkeypatch, paged, timeout):
+    from agent_py_agent.tests.test_scheduler_event_sources import create, event, repository
+
+    repo = repository(tmp_path)
+    service = SchedulerService(repo, conversation_store=ConversationStore(tmp_path / "conversations"))
+    job = create(repo)
+    job_id = job["job_id"]
+    repo.update_job(job_id, patch={"policy": {"queue_timeout_seconds": timeout}},
+                    expected_version=job["version"], now=910)
+    repo.accept_source_event(event(), now=1000)
+    run, = repo.reserve_event_runs(now=1000)
+    repo.update_job(job_id, patch={"prompt": "切换订阅代次"}, expected_version=repo.get_job(job_id)["version"], now=1002)
+    assert not repo.event_run_is_current(run)
+
+    def interrupt(run_id, claim_id, result):
+        assert (result.status, result.error_code) == ("cancelled", "EVENT_SOURCE_RETIRED")
+        _check_scheduler_write_budget(0)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repo, "finish_run", interrupt)
+        with pytest.raises(SchedulerTickBudgetExhausted):
+            _dispatch_queued_runs(service, now=1030, limit=1, page=SchedulerTickPage(time.monotonic() + 10, 16))
+    assert _recover(repo, 1061, paged) == [run["run_id"]]
+    records, errors = repo.history(job_id=job_id)
+    assert not errors and [(r["status"], r["error_code"]) for r in records] == [("cancelled", "EVENT_SOURCE_RETIRED")]

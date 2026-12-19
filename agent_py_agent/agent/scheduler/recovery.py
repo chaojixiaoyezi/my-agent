@@ -1,4 +1,4 @@
-"""在原调度事务内完成中断的排队超时结算、死亡恢复和旧终态迁移。"""
+"""在原调度事务内完成中断的派发结算、死亡恢复和旧终态迁移。"""
 from __future__ import annotations
 
 import logging
@@ -390,7 +390,7 @@ def _publish_recovered_pickups(repository, late_ids, committed):
             repository._publish_pickup_lag(row["ended_at"])
 
 
-def _recovery_transition(run, current):
+def _recovery_transition(repository, store, run, current):
     from ..conversation.task_resources import _unstarted
     from .due_index import _positive_timestamp
     from .policy import queue_expired
@@ -402,23 +402,27 @@ def _recovery_transition(run, current):
         _terminal_run_payload,
     )
 
-    # 未准入、领取前已过排队期限，且原领取从未续租或开工：这是派发阶段
-    # fail_unstarted 在两次提交间中断，只有结算义务。进程仍在也不会有 wake 接手。
+    # fail_unstarted 两次提交间中断时没有 wake 会接手。只补结未准入、
+    # 未续租且已能判定结果的原领取，保持派发时订阅退代优先于排队超时的顺序。
     claimed = _positive_timestamp(run.get("claimed_at"))
     if (
         _unstarted(run) and not _has_dispatch(run)
         and _claim_matches(run, run.get("claim_id"))
         and 0 < claimed == run.get("updated_at")
         and claimed < _positive_timestamp(run.get("claim_expires_at")) <= current
-        and queue_expired(run, claimed)
     ):
-        result = SchedulerRunFinish(status="skipped", error_code="SCHEDULER_QUEUE_EXPIRED",
-                                    error_message=_UNSTARTED_MESSAGE, now=current)
+        if run.get("event_source") is not None and not repository._event_source_current_in_store(store, run):
+            status, code = "cancelled", "EVENT_SOURCE_RETIRED"
+        elif queue_expired(run, claimed):
+            status, code = "skipped", "SCHEDULER_QUEUE_EXPIRED"
+        else:
+            return _resolve_expired_claim(run, current)
+        result = SchedulerRunFinish(status=status, error_code=code, error_message=_UNSTARTED_MESSAGE, now=current)
         return _terminal_run_payload(run, result, now=current)
     return _resolve_expired_claim(run, current)
 
 
-def _record_expiry(repository, store, run, terminal, late_ids):
+def _record_unstarted(repository, store, run, terminal, late_ids):
     if repository._record_terminal_unlocked(store, run, terminal, now=terminal["ended_at"]):
         late_ids.add(terminal["run_id"])
     return terminal
@@ -428,7 +432,9 @@ def _observe_recovery(repository, observation, key, current):
     run = observation.run
     terminals = observation.history[1]
     terminal = terminals.get(key)
-    resolved = None if terminal is not None or observation.legacy_unknown else _recovery_transition(run, current)
+    resolved = None
+    if terminal is None and not observation.legacy_unknown:
+        resolved = _recovery_transition(repository, observation.source.store, run, current)
     observation.ready = True
     if terminal is None and not observation.legacy_unknown and (resolved is None or resolved is run):
         return
@@ -443,9 +449,9 @@ def _observe_recovery(repository, observation, key, current):
         observation.late_ids = set()
         observation.records = [settle_dead_run(repository, store, run, current=current, terminal_by_run={},
                                                late_ids=observation.late_ids)]
-    elif resolved["status"] == "skipped":
+    elif resolved["status"] in ("skipped", "cancelled"):
         observation.late_ids = set()
-        observation.records = [_record_expiry(repository, store, run, resolved, observation.late_ids)]
+        observation.records = [_record_unstarted(repository, store, run, resolved, observation.late_ids)]
     else:
         store["runs"][key] = resolved
 
@@ -471,7 +477,7 @@ def recover_runs(repository, *, current: float, job_id: str = '', expected_versi
             run, _error = repository._parse_run(raw)
             if run is None or run["run_id"] != identifier:
                 continue
-            resolved = _recovery_transition(run, current)
+            resolved = _recovery_transition(repository, store, run, current)
             if resolved is not None and resolved is not run:
                 changes[identifier] = resolved
         terminal_inputs = {
@@ -497,11 +503,11 @@ def recover_runs(repository, *, current: float, job_id: str = '', expected_versi
                         terminal_by_run=terminal_by_run, late_ids=late_ids,
                     )
                 )
-            elif resolved["status"] == "skipped":
+            elif identifier in terminal_inputs:
                 if identifier in terminal_by_run:
                     repository._apply_history_terminal_unlocked(store, identifier, terminal_by_run[identifier])
                 else:
-                    history.append(_record_expiry(repository, store, terminal_inputs[identifier], resolved, late_ids))
+                    history.append(_record_unstarted(repository, store, terminal_inputs[identifier], resolved, late_ids))
             else:
                 store["runs"][identifier] = resolved
             recovered.append(identifier)
