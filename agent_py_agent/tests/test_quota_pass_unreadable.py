@@ -83,10 +83,13 @@ def test_foreground_returns_actionable_error_then_heals(owner, monkeypatch):
 
 @pytest.mark.parametrize("release", ["MY_AGENT_RELEASE_1208_EXPORT", "MY_AGENT_B2_LEGACY_EXPORT"])
 def test_previous_releases_read_accounting_state_without_writes(owner, monkeypatch, release):
+    configured = os.getenv(release)
+    if configured is None:
+        pytest.skip(f"set {release} to run the offline release interoperability test")
+    export = Path(configured).resolve(strict=True)
     observed = _finish(owner)[-1]
     _deny_day(monkeypatch)
     _finish(owner)
-    export = Path(os.environ[release]).resolve(strict=True)
     probe = """import json, sys
 from pathlib import Path
 from agent_py_agent.agent.user_space import owner_quota as quota
