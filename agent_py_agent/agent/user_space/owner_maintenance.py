@@ -2375,6 +2375,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
             storage.update(maintenance_epoch=expected[1] + 1, continuation_pending=continuation,
                            quota_reconciliation=report)
         else:
+            storage.pop('quota_reconciliation', None)
             cursor = report.pop('cursor', None)
             cursors = storage.setdefault('cursors', {})
             if isinstance(cursor, dict):
@@ -3106,6 +3107,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     state['projection_source_revisions'] = source_revisions
     state['projection_check_pending'] = sorted(projection_check_only & set(state['pending_kinds']))
     state.pop('deferred_reason', None)
+    # 正常通道由 cache_tmp_trash 发布进度，延期时的旧摘要不能继续报告待扫。
+    state.pop('quota_reconciliation', None)
     state['lane_fallback_kinds'] = sorted(set(lane_fallbacks))
     state['lane_reports'] = lane_reports
     publish_legacy_rebuild(state)
