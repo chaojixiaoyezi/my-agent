@@ -578,7 +578,10 @@ def record_run_start(repository, store, run, now):
             pending = job.get('next_run_at', 0)
             if 0 < pending <= now and (covers_queued_intervals(job, run, now)
                     or (now - pending > job['misfire_grace_seconds'] and uses_interval_window(job))):
-                job['next_run_at'] = compute_next_run(job['schedule'], after=now)
+                # 先前排队跨过的在线周期仍有自己的身份。显式合并及停机积压沿原时点合并。
+                through = repository._pickup_cutoff(now) if run.get('misfire_policy') == 'skip' else now
+                if pending <= through:
+                    job['next_run_at'] = compute_next_run(job['schedule'], after=through)
             update_attention_due(store, job, now)
         store['jobs'][identifier] = job
     return late

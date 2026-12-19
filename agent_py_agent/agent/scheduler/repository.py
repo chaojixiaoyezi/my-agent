@@ -1480,7 +1480,8 @@ class _SchedulerReservationOperations:
     def _reserve_due_page(self, page, *, current, limit):
         def plan_reservations(store, candidates, active_runs):
             views = self._due_job_views_page(store, candidates, current)
-            return self._reserve_due_views(store, views, active_runs, current, page.after.reservation_limit or limit)
+            return self._reserve_due_views(store, views, active_runs, current, page.after.reservation_limit or limit,
+                                           scan_started_at=page.due_scan_started_at)
 
         return self._reserve_tick_page(
             page,
@@ -1603,10 +1604,18 @@ class _SchedulerReservationOperations:
                 self._publish_pickup_lag(ended)
                 return
 
-    def _reserve_due_views(self, store, views, active_runs, current, limit):
+    def _pickup_cutoff(self, current, scan_started_at=None):
+        # 注册覆盖同库所有 owner。独立调度器只能证明正在续扫的这一轮，不能倒推此前在线。
+        since = self.due_index.gateway_started_at() if self.due_index is not None else None
+        if since is None:
+            since = scan_started_at
+        return min(since, current) if since is not None else current
+
+    def _reserve_due_views(self, store, views, active_runs, current, limit, *, scan_started_at=None):
         from .monitor_state import condition_matches, merge_rule_view
 
         reserved, skipped = [], []
+        cutoff = self._pickup_cutoff(current, scan_started_at)
         active_jobs = {str(run["job_id"]) for run in active_runs}
         active_rules = {(str(run["job_id"]), str(run.get("rule_id") or "")) for run in active_runs}
         max_selected = max(1, int(limit or 1))
@@ -1624,14 +1633,19 @@ class _SchedulerReservationOperations:
                 released = occurrence.get("released_at")
                 if type(released) in (int, float) and scheduled_for <= released <= current:
                     grace_start = released
-            slot = _due_pickup_slot(job, current, scheduled_for, grace_start, overlap=occurrence is not None)
+            # 宽限只计未在线或明确退避的时间。运行身份、实际迟到和排队期限仍按原时点与真实当前时间记录。
+            pickup = max(cutoff, grace_start, job.get("backoff_until") or 0)
+            if normalize_policy(job.get("policy"))["misfire"] == "coalesce":
+                slot, pickup = scheduled_for, current
+            else:
+                slot = _due_pickup_slot(job, pickup, scheduled_for, grace_start, overlap=occurrence is not None)
             if slot != scheduled_for:
                 skipped.append(_terminal_misfire_run(job, scheduled_for=scheduled_for, now=current))
             if slot is None:
-                view = _advance_after_misfire(job, current)
+                view = _advance_after_misfire(job, current, after=pickup)
             else:
                 scheduled_for = slot
-                view = _advance_after_reservation(job, current)
+                view = _advance_after_reservation(job, current, after=pickup)
                 if not condition_matches(store["jobs"][job_id], job, current):
                     skipped_run = _terminal_misfire_run(job, scheduled_for=scheduled_for, now=current)
                     skipped_run.update(error_code="SCHEDULER_CONDITION_UNMET", error_message="结构化依赖未完成、过期或条件未满足")
@@ -5940,8 +5954,6 @@ def _terminal_misfire_run(
 
 def _due_pickup_slot(job, current, scheduled_for, grace_start, *, overlap):
     """返回唯一可预留时点。过期旧时点单独留痕，不替下一正常时点作跳过决定。"""
-    if normalize_policy(job.get("policy"))["misfire"] == "coalesce":
-        return scheduled_for
     grace = int(job["misfire_grace_seconds"])
     schedule = job["schedule"]
     if not overlap and uses_interval_window(job):
@@ -5952,10 +5964,10 @@ def _due_pickup_slot(job, current, scheduled_for, grace_start, *, overlap):
     return scheduled_for if current - grace_start <= grace else None
 
 
-def _advance_after_reservation(job: dict[str, object], now: float) -> dict[str, object]:
+def _advance_after_reservation(job: dict[str, object], now: float, *, after: float) -> dict[str, object]:
     schedule = validate_schedule(job["schedule"])
     next_run = (
-        0.0 if schedule["kind"] == "at" else float(compute_next_run(schedule, after=now) or 0.0)
+        0.0 if schedule["kind"] == "at" else float(compute_next_run(schedule, after=after) or 0.0)
     )
     return {
         **job,
@@ -5965,7 +5977,7 @@ def _advance_after_reservation(job: dict[str, object], now: float) -> dict[str, 
     }
 
 
-def _advance_after_misfire(job: dict[str, object], now: float) -> dict[str, object]:
+def _advance_after_misfire(job: dict[str, object], now: float, *, after: float) -> dict[str, object]:
     schedule = validate_schedule(job["schedule"])
     if schedule["kind"] == "at":
         return {
@@ -5982,7 +5994,7 @@ def _advance_after_misfire(job: dict[str, object], now: float) -> dict[str, obje
         }
     return {
         **job,
-        "next_run_at": float(compute_next_run(schedule, after=now) or 0.0),
+        "next_run_at": float(compute_next_run(schedule, after=after) or 0.0),
         "updated_at": now,
         "version": int(job["version"]) + 1,
         "last_run_at": now,
@@ -6064,8 +6076,11 @@ def _job_after_run(
             and 0 < next_run <= now and 0 < started <= now):
         next_slot = float(compute_next_run(schedule, after=now))
         slot = next_slot - int(schedule["every_seconds"])
-        # 合并排队积压的这一轮如果又跨过边界，覆盖到结清为止，不能重新补跑。
-        if covers_queued_intervals(job, run, started) or (overlap_policy == "skip" and started <= next_run):
+        # 开工前已到期且未被开工事务合并的时点仍待派发。只折叠开工后跨过的执行重叠。
+        if covers_queued_intervals(job, run, started):
+            if started < next_run:
+                updated["next_run_at"] = next_slot
+        elif overlap_policy == "skip" and started <= next_run:
             updated["next_run_at"] = next_slot
         elif overlap_policy == "coalesce" and slot >= max(started, next_run):
             updated["next_run_at"] = slot

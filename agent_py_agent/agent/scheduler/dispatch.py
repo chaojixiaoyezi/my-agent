@@ -56,6 +56,7 @@ class SchedulerTickPage:
     yield_after: bool = field(default=False, init=False)
     store_witness: tuple | None = field(default=None, init=False, repr=False)
     discovery: object = field(default=None, init=False, repr=False)
+    due_scan_started_at: float | None = field(default=None, init=False)
     trace_run: dict | None = field(default=None, init=False)
     trace_stage: str = field(default="", init=False)
     trace_outcome: str = field(default="", init=False)
@@ -223,6 +224,7 @@ class SchedulerTickProgress:
         self.phase = 0
         self.after = {}
         self._exhausted_phase = None
+        self._due_scan_started_at = None
         self.history_pending = False
         self._history_offered = False
         self._phase_waits = {}
@@ -452,6 +454,8 @@ class SchedulerTickProgress:
 
     def run(self, service, *, now, deadline, limit, notify, ready_wake_ids, direct_history=False):
         repo = service.repository
+        if self._due_scan_started_at is None:
+            self._due_scan_started_at = now
         idle = self._try_idle_fast_path(service, repo, now=now)
         # 规划线程只做异步投递，不能被本 owner 的准入核验拖到片末。车道自己回填时先派发。
         planner_repair = None if direct_history else getattr(service, "_gateway_history_repair", None)
@@ -503,6 +507,8 @@ class SchedulerTickProgress:
                     self.phase += 1
                     continue
                 page = SchedulerTickPage(deadline, max(1, min(16, limit)), self.after.get(name))
+                if name == "due":
+                    page.due_scan_started_at = self._due_scan_started_at
                 started = time.monotonic()
                 result = None
                 outcome = ""
@@ -599,6 +605,8 @@ class SchedulerTickProgress:
                     return
         if self.phase == len(operations):
             self.phase = 0
+            if self.after.get("due") is None:
+                self._due_scan_started_at = None
             if not idle and not self.pending():
                 self._record_idle_proof(service, repo)
                 repo._release_tick_store_source()
