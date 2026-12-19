@@ -1380,7 +1380,10 @@ def test_real_sandbox_cli_cannot_start_and_says_so(tmp_path, monkeypatch, scoped
         status = shell.execute({"command": f"{python} -m agent_py_agent --config {config} status --json",
                                 "working_dir": str(work), "timeout": 120})
         assert status.ok, status.output[-2000:]
-        payload, _ = json.JSONDecoder().raw_decode(status.output.partition("stdout=")[2])
+        # Shell 的文本预览会省略长输出的中段，JSON 必须取同次命令采集的完整 stdout。
+        display = status.result_envelope["display"]
+        assert display["capture_complete"] and not display["stdout_truncated"]
+        payload = json.loads(display["stdout"])
         assert payload["coverage"]["active_work"]["effect_outcome"] == "not_started"
         if IS_MACOS:
             assert payload["coverage"]["capacity_residual_unsupervised"]["status"] == "unavailable"
