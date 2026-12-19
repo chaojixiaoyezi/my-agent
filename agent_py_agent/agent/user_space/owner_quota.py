@@ -400,13 +400,14 @@ class OwnerQuotaAdmission:
                     self._invalidated = True
                     self._ledger = None
                     ledger['dirty_since'] = ledger.get('dirty_since') or time.time()
-                    if isinstance(ledger.get('reconcile_cursor'), dict):
-                        _drop_quota_metadata(ledger['reconcile_cursor'], invalidated=True)
-                    else:
-                        ledger['reconcile_cursor'] = {'complete': False, 'metadata_complete': False, 'metadata_invalidated': True}
+                    if not isinstance(ledger.get('reconcile_cursor'), dict):
+                        ledger['reconcile_cursor'] = {'complete': False}
+                    cursor = ledger['reconcile_cursor']
                     if snapshot.get('unlistable'):
+                        cursor['unlistable'] = _quota_issues(snapshot)
+                        _carry_quota_control_baseline(ledger, cursor)
                         ledger['usage_authoritative'] = False
-                        ledger['reconcile_cursor']['unlistable'] = _quota_issues(snapshot)
+                    _drop_quota_metadata(cursor, invalidated=True)
                     try:
                         _write_quota_ledger(root, ledger)
                     except BaseException:
@@ -443,12 +444,13 @@ class OwnerQuotaAdmission:
                 self._invalidated = True
                 self.commit_delta(final=False)
             ledger = _read_quota_ledger(root)
-        # 有界控制写只消费上次完整权威计数，未知初始账、孤儿预留、根身份变化与扫描失效绝不放行。
+        # 控制写受调用方的单次增长额约束，冷段副本另受下方含暂存的临界水位约束。
+        # 目录不可列时两者都只能消费同一根上一次完整计量及其后已结算的差额。
         bounded = bounded_host_control or (
-            not complete and not authoritative and not snapshot_invalidated
-            and type(bounded_control_growth_bytes) is int
-            and 0 < peak_growth <= bounded_control_growth_bytes
-            and _quota_control_baseline(root, ledger, reservation=self._reservation)
+            not complete and not authoritative and peak_growth > 0
+            and (retained_copy or type(bounded_control_growth_bytes) is int
+                 and peak_growth <= bounded_control_growth_bytes)
+            and _quota_control_baseline(root, ledger, reservation=self._reservation, system=True)
         )
         permanent_pending = False
         if not complete and not authoritative and not bounded and peak_growth > 0:
@@ -465,8 +467,8 @@ class OwnerQuotaAdmission:
                 ledger['dirty_since'] = ledger.get('dirty_since') or time.time()
                 _write_quota_ledger(root, ledger)
                 cursor = ledger.get('reconcile_cursor')
-                if isinstance(cursor, dict) and (cursor.get('unlistable') or cursor.get('drift')):
-                    problem = cursor['unlistable'][0] if cursor.get('unlistable') else cursor['drift']
+                problem = _quota_problem(cursor)
+                if problem:
                     raise OwnerQuotaUnavailable(
                         f"无法核实 {problem['path']} 的用量（{problem['reason']}）。"
                         "本次新增空间未获准；后续维护会自动重新核对。",
@@ -1965,12 +1967,17 @@ def _apply_quota_pass_changes(root, cursor, paths, before_children):
             cursor['root_membership'] = membership
         if _quota_membership_valid(scanning_members):
             cursor['root_membership_scan'] = scanning_members
-        for rel, (row, _vouched, _dentries) in rows.items():
+        for rel, (row, _vouched, dentries) in rows.items():
             if row is None:
                 fresh.pop(rel, None)
                 base.pop(rel, None)
                 scanning.pop(rel, None)
                 continue
+            # 原生目录流没有按名称排序，不能判断变更项是否已计入前缀。只重做根清点，
+            # 保留本轮枚举和已结算的差额；子目录内写入和账本换名不影响根的计费摘要。
+            if not rel and 'root_settlement' in cursor and (dentries or row[4:] != table[rel][4:]):
+                del cursor['root_settlement']
+                cursor['settling_rel'] = None
             if rel in failed:
                 row[2] = row[3] = 0
             if rel in fresh or rel not in base and rel and (settling or rel + '/' <= last):
@@ -1999,6 +2006,28 @@ def _quota_unlistable(state, parts, exc):
 
 def _quota_issues(state):
     return [{'path': path, 'reason': reason} for path, reason in state['unlistable'].items()]
+
+
+def _quota_problem(cursor):
+    if isinstance(cursor, dict):
+        if cursor.get('unlistable'):
+            return cursor['unlistable'][0]
+        return cursor.get('drift') or cursor.get('unlistable_baseline')
+
+
+def _carry_quota_control_baseline(ledger, cursor):
+    """保留同根历史计量的依据和拒写原因，不把上轮不可列目录放进本轮跳过清单。"""
+    previous = ledger.get('reconcile_cursor')
+    if (not isinstance(previous, dict) or previous.get('drift') or cursor.get('drift')
+            or previous.get('root_dev') != cursor.get('root_dev')
+            or previous.get('root_ino') != cursor.get('root_ino')):
+        return
+    prior = previous.get('unlistable_baseline')
+    if cursor.get('unlistable') and (
+            prior or ledger.get('usage_authoritative') is True and not previous.get('metadata_invalidated')):
+        cursor['unlistable_baseline'] = cursor['unlistable'][0]
+    elif prior and not cursor.get('complete') and not cursor.get('metadata_invalidated'):
+        cursor['unlistable_baseline'] = prior
 
 
 # LLM: FD逐层nofollow，不以路径别名扫描外部；每条目录项都消耗预算，深度超过64关闭式拒绝；排除项不计也不进入。
@@ -2380,6 +2409,8 @@ def reconcile_owner_quota_slice(owner_root, *, max_entries=128, max_ms=20, block
                 cursor_payload['unlistable'] = _quota_issues(scan['state'])
             if scan['state'].get('drift'):
                 cursor_payload['drift'] = scan['state']['drift']
+            if cursor_payload.get('unlistable') or not complete:
+                _carry_quota_control_baseline(ledger, cursor_payload)
             # 准入核验的轮转位置跨片保留，免得每片都从表头重核同一批目录。
             if isinstance(previous, dict) and type(previous.get('verify_pos')) is int:
                 cursor_payload['verify_pos'] = previous['verify_pos']
@@ -3027,13 +3058,13 @@ def _check_quota_cancelled(should_cancel=None):
 
 # LLM: 只用完整扫描发布的计数；脏账允许有限控制写但不变成干净账，根替换和孤儿预留仍关闭。
 # 函数用途: 判断挂起对账是否有可累加的历史权威用量。
-def _quota_control_baseline(root, ledger, *, reservation):
+def _quota_control_baseline(root, ledger, *, reservation, system=False):
     cursor = ledger.get('reconcile_cursor')
-    if (not isinstance(cursor, dict)
-            or not (ledger.get('usage_authoritative') is True
-                or 'usage_authoritative' not in ledger and cursor.get('complete') is True and ledger.get('dirty_since') is None)
-            or cursor.get('metadata_invalidated') is True
-            or (ledger.get('reservations') or {}).keys() - {reservation}):
+    if not isinstance(cursor, dict) or (ledger.get('reservations') or {}).keys() - {reservation}:
         return False
-    info = root.stat(follow_symlinks=False)
-    return (info.st_dev, info.st_ino) == (cursor.get('root_dev'), cursor.get('root_ino'))
+    if system and cursor.get('unlistable_baseline') and not cursor.get('drift'):
+        return _quota_root_matches(root, cursor)
+    return (cursor.get('metadata_invalidated') is not True
+            and (ledger.get('usage_authoritative') is True
+                 or 'usage_authoritative' not in ledger and cursor.get('complete') is True and ledger.get('dirty_since') is None)
+            and _quota_root_matches(root, cursor))
