@@ -144,6 +144,20 @@ if sys.platform == "darwin":
         assert admin.check_write(_volfs(parent)).code == "PERSONA_WRITE_REQUIRES_TOOL"
         assert admin.check_write(_volfs(previous)).allowed
 
+    def test_linked_owners_keep_scope_and_persona_identity(tmp_path):
+        root = (tmp_path / "store").resolve()
+        _, peer = _home_fixture(root, 1)
+        owners = root / "owners"
+        relocated = owners.rename(root / "residents")
+        owners.symlink_to(relocated, target_is_directory=True)
+        for scope in (None, peer):
+            policy = PathAccessPolicy.from_values(mode="full", agent_home_root=root, owner_scope_root=scope)
+            for relative, code in (("workspace/new", ""), ("SOUL.md", "PERSONA_WRITE_REQUIRES_TOOL")):
+                expected = policy.check_write(peer / relative)
+                assert (expected.allowed, expected.code) == (not code, code)
+                assert policy.check_write(_volfs(peer) / relative) == expected
+                assert policy.check_write(_volfs(owners) / peer.relative_to(owners) / relative) == expected
+
     def test_volfs_owners_and_ancestor_with_missing_leaf(tmp_path):
         root = (tmp_path / "parent/store").resolve()
         main, peer = _home_fixture(root, 1)

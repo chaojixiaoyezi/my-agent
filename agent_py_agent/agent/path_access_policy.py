@@ -2100,6 +2100,7 @@ class _PersonaOwnerMemo:
     containers: tuple[Path, ...]
     stamp: tuple[tuple[int, ...] | None, ...]
     owners: Path
+    owners_location: Path
     aliases: dict[tuple[int, int], Path]
     special: tuple[Path, ...]
     canonical: dict[tuple[str, ...], Path]
@@ -2194,8 +2195,10 @@ def _build_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
     canonical: dict[tuple[str, ...], Path] = {}
     for home in (*special, *configured):
         canonical.setdefault(tuple(part.casefold() for part in home.parts), home)
-    return _PersonaOwnerMemo(tuple(containers), tuple(stamp), owners, aliases, tuple(special), canonical, linked,
-                             tuple(offenders))
+    # owners 自身为链接时，策略与 owner 墙使用 resolve 后的位置，来源归属仍以布局中的字面 home 核验。
+    location = owners.resolve(strict=False) if sys.platform == "darwin" else owners
+    return _PersonaOwnerMemo(tuple(containers), tuple(stamp), owners, location, aliases, tuple(special),
+                             canonical, linked, tuple(offenders))
 
 
 # LLM: owners及其各级上层目录各记一次设备/inode（跟随符号链接），同一身份只留最深的写法；写入路径的某一级与其中之一相同
@@ -2291,19 +2294,19 @@ def _classify_persona_owner(home: Path, special: list[Path], linked: dict[tuple[
 
 def _canonical_host_path(path: Path, root: Path | None, memo: _PersonaOwnerMemo | None = None) -> Path:
     """resolve 后仍可能保留 firmlink、volfs 等目录别名。按最深的同一目录替换前缀，保留尚未创建的后缀。"""
+    if root is None or (sys.platform != "darwin" and memo is None):
+        return path
+    owners = root / "owners"
     if memo is not None:
         if _relative_folded(path, memo.owners) is not None or _relative_folded(memo.owners, path) is not None:
             return path
-        aliases = memo.aliases
-    elif root is None or sys.platform != "darwin":
+    elif owners.is_relative_to(path):
         return path
-    else:
-        owners = root / "owners"
-        if path.is_relative_to(owners) or owners.is_relative_to(path):
-            return path
-        # 替换上级目录再移回数据根不会改 owners 印记。只核这条祖先链，冷读也不枚举 owner。
-        aliases = _host_directory_aliases(owners)
-    for ancestor in (path, *path.parents):
+    aliases = memo.aliases if memo is not None else None
+    cursor = path
+    while cursor is not None:
+        ancestor = cursor
+        cursor = ancestor.parent if ancestor.name else None
         try:
             info = os.stat(ancestor)
         # absent: 不存在或无权查看的路径段不可能是本进程可用的数据根别名，继续看上一级。
@@ -2312,8 +2315,24 @@ def _canonical_host_path(path: Path, root: Path | None, memo: _PersonaOwnerMemo 
         if not stat.S_ISDIR(info.st_mode):
             continue
         identity = info.st_dev, info.st_ino
+        if aliases is None:
+            # volfs 可以从任意 owner 家目录甚至更深处进入。只对最近的现存目录核验一次 FD，
+            # 用同一目录的磁盘写法接着向上找，保留文件名及尚未创建的部分。
+            location = _verified_dir_location(ancestor)
+            if location is not None and location[0] == identity:
+                disk = Path(os.fsdecode(location[1]))
+                if disk != ancestor and _admitted_directory_identity(disk) == identity:
+                    path = disk.joinpath(*path.parts[len(ancestor.parts):])
+                    ancestor = disk
+                    cursor = disk.parent if disk.name else None
+                if ancestor.is_relative_to(owners):
+                    return path
+            # 替换上级目录再移回数据根不会改 owners 印记。只核这条祖先链，冷读也不枚举 owner。
+            aliases = _host_directory_aliases(owners)
         canonical = aliases.get(identity)
         if canonical is not None:
+            if memo is None and canonical == owners:
+                canonical = owners.resolve(strict=False)
             return canonical.joinpath(*path.parts[len(ancestor.parts):])
     return path
 
@@ -2322,7 +2341,9 @@ def _canonical_host_path(path: Path, root: Path | None, memo: _PersonaOwnerMemo 
 #   特殊owner、布局上层下的第一个owner和同inode的owner。大小写折叠去重，备忘记有磁盘写法的owner一律换成磁盘写法，记录归属按它核对。
 # 函数用途: 返回本次写入需要逐个走原单owner判定的owner home。
 def _persona_relevant_homes(candidate: Path, memo: _PersonaOwnerMemo) -> tuple[Path, ...]:
-    parts = _relative_folded(candidate, memo.owners)
+    parts = _relative_folded(candidate, memo.owners_location)
+    if parts is not None and memo.owners_location != memo.owners:
+        candidate = memo.owners.joinpath(*candidate.parts[len(memo.owners_location.parts):])
     main = memo.owners / "local/main"
     homes = [main] if main.is_dir() else []
     owner = _persona_candidate_home(candidate, parts)
