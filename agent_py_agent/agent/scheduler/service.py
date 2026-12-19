@@ -254,12 +254,9 @@ class SchedulerService:
         if progress is None:
             progress = self._tick_progress = SchedulerTickProgress()
         ready_wake_ids: list[str] = []
-        check = self._begin_due_check()
         with sqlite_owner_lane(getattr(self.repository, "root", None)):
             progress.run(self, now=now, deadline=deadline, limit=limit, notify=notify, ready_wake_ids=ready_wake_ids,
                          direct_history=direct_history)
-        if check is not None:
-            check.empty = progress.completed_empty
         return ready_wake_ids
 
     def tick_slice_pending(self) -> bool:
