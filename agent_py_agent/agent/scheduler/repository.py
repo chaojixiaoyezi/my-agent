@@ -3908,9 +3908,9 @@ class _SchedulerStoreSupport:
                     break
                 try:
                     row = json.loads(line)
-                except ValueError:
+                except ValueError as exc:
                     batch.prefix = ()
-                    return True
+                    raise SchedulerHistoryIndexPending() from exc
                 if not isinstance(row, dict) or str(row.get("run_id")) in batch.runs:
                     batch.prefix = ()
                     return True
@@ -3927,6 +3927,7 @@ class _SchedulerStoreSupport:
     def _remember_history_prefix(self, keys, anchor):
         # 只交换本批的无命中前缀，淘汰后仍按原索引证明；不留任务正文，不持锁做文件读取。
         with self._store_payload_cache_lock:
+            self._history_source_seen = True
             for key in keys:
                 self._history_prefixes[key] = anchor
                 if len(self._history_prefixes) > _STORE_PROJECTION_MAX_ROWS_COUNT:
@@ -3939,30 +3940,29 @@ class _SchedulerStoreSupport:
             return None
         anchor = min(prefixes, key=lambda entry: entry["stamp"][2])
         device, inode, start, modified, changed = anchor["stamp"]
-        before = _history_file_stamp(self.history_path)
-        if before == (modified, start, inode, device, changed):
-            check_io_deadline(deadline)
-            return frozenset()
-        if (before is None or before[2:4] != (inode, device)
-                or not 0 < before[1] - start <= _TICK_HISTORY_TAIL_MAX_BYTES
-                or not history_source_extends(self.history_path, anchor, deadline=deadline)):
+        if any(entry["stamp"][:2] != [device, inode] for entry in prefixes):
             return None
-        # 预约写入与领取之间可能已有别的写者提交终态。只核验此后的行，含非规范转义。
-        found = _history_membership_fallback(
-            self.history_path, requested, allow_missing=False, accept=accept, start=start,
-            max_bytes=_TICK_HISTORY_TAIL_MAX_BYTES, deadline=deadline, verify_terminal=self._parse_run,
-        )
-        if _history_file_stamp(self.history_path) != before:
-            raise SchedulerHistoryIndexPending()
-        return found
+        before = _history_file_stamp(self.history_path)
+        if before is None or before[2:4] != (inode, device) or any(entry["stamp"][2] > before[1] for entry in prefixes):
+            return None
+        if before == (modified, start, inode, device, changed):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise SchedulerHistoryIndexPending()
+            return frozenset()
+        if before[1] <= start or not history_source_extends(self.history_path, anchor, deadline=deadline):
+            return None
+        # 预约写入与领取之间可能已有别的写者提交终态，复用领取时的有界核验。
+        if before[1] - start > _TICK_HISTORY_TAIL_MAX_BYTES:
+            return None
+        return self._claim_history_tail(before, start, requested, accept=accept, deadline=deadline, verify_terminal=self._parse_run)
 
-    def _claim_history_tail(self, before, start, requested, *, accept=None):
+    def _claim_history_tail(self, before, start, requested, *, accept=None, deadline=None, verify_terminal=None):
         # 拍外原始 JSON 可能有非规范转义：保留逐行解析，不用拍内写者的原文预筛。
         if not 0 <= start <= before[1] or before[1] - start > _TICK_HISTORY_TAIL_MAX_BYTES:
             raise SchedulerHistoryIndexPending()
         found = _history_membership_fallback(
             self.history_path, requested, allow_missing=False, accept=accept,
-            start=start, max_bytes=_TICK_HISTORY_TAIL_MAX_BYTES,
+            start=start, max_bytes=_TICK_HISTORY_TAIL_MAX_BYTES, deadline=deadline, verify_terminal=verify_terminal,
         )
         if _history_file_stamp(self.history_path) != before:
             raise SchedulerHistoryIndexPending()

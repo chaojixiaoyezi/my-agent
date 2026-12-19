@@ -260,7 +260,7 @@ def _prepare_recovery_batch(repository, page, candidates):
     previous = repository._recovery_history_absent
     known = previous[1] if identity is not None and previous and previous[0] == identity else frozenset()
     unchecked = [key for key in candidates if key not in known]
-    if batch.prefix and not repository._advance_recovery_prefix(batch, deadline=page.deadline):
+    if batch.prefix and not reusable and not repository._advance_recovery_prefix(batch, deadline=page.deadline):
         return False
     try:
         terminals = (repository._history_terminal_runs({"runs": batch.runs}, run_ids=unchecked) if unchecked else {})

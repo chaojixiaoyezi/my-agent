@@ -1304,24 +1304,25 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
             page.resume_phase = True
             break
         guard = {"expected_queued": run} if progress is not None else {}
-        if failure is not None:
-            if progress.phase == "settle":
-                if not settle_unpublished(service, page, run, now=current):
-                    page.resume_phase = True
-                    break
-                continue
-            code, status = failure
-            lost_wake = code in (WAKE_QUARANTINED_CODE, WAKE_MISSING_CODE)
-            if lost_wake:
-                guard["expected_queued"] = run
-            settled = service._fail_without_execution(run, code, now=current, status=status, **guard)
-            if lost_wake and settled is not None:
-                if page is None:
-                    _AttentionWake(run["job_id"]).publish(service)
-                else:
-                    page.attention_recheck_due = True
-            continue
+        preparing = False
         try:
+            if failure is not None:
+                if progress is not None and progress.phase == "settle":
+                    if not settle_unpublished(service, page, run, now=current):
+                        page.resume_phase = True
+                        break
+                    continue
+                code, status = failure
+                lost_wake = code in (WAKE_QUARANTINED_CODE, WAKE_MISSING_CODE)
+                if lost_wake:
+                    guard["expected_queued"] = run
+                settled = service._fail_without_execution(run, code, now=current, status=status, **guard)
+                if lost_wake and settled is not None:
+                    if page is None:
+                        _AttentionWake(run["job_id"]).publish(service)
+                    else:
+                        page.attention_recheck_due = True
+                continue
             if progress is None or progress.phase == "admit":
                 if page is not None:
                     page.trace_stage, page.trace_outcome = "admit", "attempted"
@@ -1346,7 +1347,9 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                 from .execution import prepare_execution
 
                 guard = {"admitted_job": progress.job, "page": page} if progress is not None else {}
+                preparing = True
                 prepared = prepare_execution(service, run, now=current, **guard)
+                preparing = False
                 if page is not None and page.resume_phase:
                     break
                 if prepared is None:
@@ -1396,7 +1399,10 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
             # 显式通知兜底已在prepare_execution经认证目标解析；其余缺失仍失败，不猜源线程。
             from ..conversation.task_resources import _no_execution
 
-            if (progress is not None and progress.phase == "prepare" and not run.get("wake_signal_id")
+            if failure is not None:
+                raise
+            if (preparing and progress is not None and not run.get("wake_signal_id")
+                    and dispatch_wake(service.conversation_store.storage, run, wake_key) == (None, False)
                     and not run.get("dispatch_admitted") and _no_execution(run)
                     and service.conversation_store.tasks.load_report(run["run_id"]) == (None, None)):
                 progress.phase = "settle"
@@ -1407,7 +1413,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
             guard = {"expected_queued": run} if progress is not None else {}
             service._fail_without_execution(run, "SCHEDULER_THREAD_UNAVAILABLE", now=current, **guard)
         except ValueError:
-            if run.get('event_source') is None:
+            if failure is not None or run.get('event_source') is None:
                 raise
             guard = {"expected_queued": run} if progress is not None else {}
             service._fail_without_execution(run, 'EVENT_SOURCE_RETIRED', now=current, status='cancelled', **guard)
