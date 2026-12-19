@@ -120,7 +120,8 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
     def add_gateway_due_consumer(self, notice, later):
         """注册同一 Gateway 的轻量入口，注册本身不修改到期权威。"""
         key = str(self.path)
-        registration = (notice, later)
+        # owner 冷建、退役重建和重复领取不代表网关重启。登记只活到同代消费者退出。
+        registration = (notice, later, time.time())
         with _DUE_LISTENER_LOCK:
             _GATEWAY_DUE_CONSUMERS[key] = registration
 
@@ -130,6 +131,12 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                     del _GATEWAY_DUE_CONSUMERS[key]
 
         return remove
+
+    def gateway_started_at(self):
+        """同一物理到期库当前连续服务的起点，不从租约或旧心跳推断。"""
+        with _DUE_LISTENER_LOCK:
+            consumer = _GATEWAY_DUE_CONSUMERS.get(str(self.path))
+            return consumer[2] if consumer is not None else None
 
     def bind_gateway_pickups(self, window):
         """仅在网关存活期间共享同一物理到期库的负载观测，旧代退出不得摘掉新代。"""

@@ -1480,7 +1480,8 @@ class _SchedulerReservationOperations:
     def _reserve_due_page(self, page, *, current, limit):
         def plan_reservations(store, candidates, active_runs):
             views = self._due_job_views_page(store, candidates, current)
-            return self._reserve_due_views(store, views, active_runs, current, page.after.reservation_limit or limit)
+            return self._reserve_due_views(store, views, active_runs, current, page.after.reservation_limit or limit,
+                                           scan_started_at=page.due_scan_started_at)
 
         return self._reserve_tick_page(
             page,
@@ -1538,6 +1539,10 @@ class _SchedulerReservationOperations:
                 current_source = self._current_tick_write_source(plan.source, allow_reload=plan.rebased)
                 if current_source is None:
                     sweep.draft = replace(plan, rebase_pending=True)
+                    page.resume_phase = True
+                    return []
+                if current_source is plan.source and page.expired():
+                    # 首次逐字复核可能占满一片。留住草稿和核过的代次，原截止时间内不再启动索引写。
                     page.resume_phase = True
                     return []
                 store, encoding, reserved = plan.store, plan.encoding, plan.reserved
@@ -1599,10 +1604,18 @@ class _SchedulerReservationOperations:
                 self._publish_pickup_lag(ended)
                 return
 
-    def _reserve_due_views(self, store, views, active_runs, current, limit):
+    def _pickup_cutoff(self, current, scan_started_at=None):
+        # 注册覆盖同库所有 owner。独立调度器只能证明正在续扫的这一轮，不能倒推此前在线。
+        since = self.due_index.gateway_started_at() if self.due_index is not None else None
+        if since is None:
+            since = scan_started_at
+        return min(since, current) if since is not None else current
+
+    def _reserve_due_views(self, store, views, active_runs, current, limit, *, scan_started_at=None):
         from .monitor_state import condition_matches, merge_rule_view
 
         reserved, skipped = [], []
+        cutoff = self._pickup_cutoff(current, scan_started_at)
         active_jobs = {str(run["job_id"]) for run in active_runs}
         active_rules = {(str(run["job_id"]), str(run.get("rule_id") or "")) for run in active_runs}
         max_selected = max(1, int(limit or 1))
@@ -1620,14 +1633,19 @@ class _SchedulerReservationOperations:
                 released = occurrence.get("released_at")
                 if type(released) in (int, float) and scheduled_for <= released <= current:
                     grace_start = released
-            slot = _due_pickup_slot(job, current, scheduled_for, grace_start, overlap=occurrence is not None)
+            # 宽限只计未在线或明确退避的时间。运行身份、实际迟到和排队期限仍按原时点与真实当前时间记录。
+            pickup = max(cutoff, grace_start, job.get("backoff_until") or 0)
+            if normalize_policy(job.get("policy"))["misfire"] == "coalesce":
+                slot, pickup = scheduled_for, current
+            else:
+                slot = _due_pickup_slot(job, pickup, scheduled_for, grace_start, overlap=occurrence is not None)
             if slot != scheduled_for:
                 skipped.append(_terminal_misfire_run(job, scheduled_for=scheduled_for, now=current))
             if slot is None:
-                view = _advance_after_misfire(job, current)
+                view = _advance_after_misfire(job, current, after=pickup)
             else:
                 scheduled_for = slot
-                view = _advance_after_reservation(job, current)
+                view = _advance_after_reservation(job, current, after=pickup)
                 if not condition_matches(store["jobs"][job_id], job, current):
                     skipped_run = _terminal_misfire_run(job, scheduled_for=scheduled_for, now=current)
                     skipped_run.update(error_code="SCHEDULER_CONDITION_UNMET", error_message="结构化依赖未完成、过期或条件未满足")
@@ -2874,6 +2892,22 @@ class _SchedulerStoreSupport:
             if (run := self._parse_run(raw)[0]) is not None
         ]
 
+    def _same_verified_store(self, source):
+        """只续用原叶锁内逐字核过或原子发表的同代快照，普通发现缓存不授予写权。"""
+        if source is not self._bounded_store_source or source.write_witness is None:
+            return False
+        offset, revision = source.write_witness
+        fd = open_readonly_file_beneath(self.root, (self.store_path.name,))
+        try:
+            stamp = cache_stat_signature(os.fstat(fd))
+            if json.dumps(stamp) != source.generation or not stamp[4] % 1_000_000_000:
+                return False
+            # 完整代次之外核对本次提交的原文时间字段，不能只凭同尺寸、同 mtime 复用。
+            os.lseek(fd, offset, os.SEEK_SET)
+            return os.read(fd, len(revision)) == revision and self._claim_store_generation() == source.generation
+        finally:
+            os.close(fd)
+
     def _check_tick_write_source(self, source):
         generation = self._claim_store_generation()
         if generation == source.generation and source.store["owner"] == self.owner:
@@ -2881,8 +2915,11 @@ class _SchedulerStoreSupport:
             if (stable is not None and json.dumps(stable) == generation
                     and cache_entry_trustworthy(stable[4])):
                 return
-            # 新鲜期内 stat 不能证明正文未变。比较原字节，避免在写锁内重新解码。
+            if self._same_verified_store(source):
+                return
+            # 只在锁内读前、读后代次相同且正文精确相等时留下续点。旧快照不得提升为判空依据。
             if _read_store_bytes(self.store_path) == source.content and self._claim_store_generation() == generation:
+                source.note_verified_write_source()
                 return
         self._release_tick_store_source()
         raise _scheduler_store_changed()
@@ -3112,7 +3149,10 @@ class _SchedulerStoreSupport:
                 store = self._load_store_unlocked(recover=False, include_clock=include_clock)
             else:
                 self._check_tick_write_source(current)
-                if source is not None or not include_clock:
+                if not include_clock:
+                    # 仅派发的三次变更借用只读定义，写入只替换 runs 中的一行。
+                    store = {**current.store, "runs": dict(current.store["runs"])}
+                elif source is not None:
                     store = current.editable_rows()
                 else:
                     store = self._with_claim_clock(deepcopy(current.store))
@@ -3491,8 +3531,15 @@ class _SchedulerStoreSupport:
             history_source, history_rows = history_proof
             if _history_file_stamp(self.history_path) != history_source:
                 raise SchedulerHistoryIndexPending()
+        dispatch_fields = None
         if prepared is None:
-            store_blob = _store_text(store)
+            if not publish_due and not refresh_clock:
+                source = self._bounded_store_source
+                if source is not None and store["jobs"] is source.store["jobs"]:
+                    dispatch_fields = source.dispatch_fields
+                store_blob, dispatch_fields = _dispatch_store_text(store, dispatch_fields)
+            else:
+                store_blob = _store_text(store)
             store_bytes = _store_text_bytes(store_blob)
         else:
             store_blob, store_bytes = prepared.text, prepared.data
@@ -3554,8 +3601,13 @@ class _SchedulerStoreSupport:
             except OSError:
                 _LOGGER.warning("SCHEDULER_COMMITTED_GENERATION_UNAVAILABLE", exc_info=True)
             else:
-                published = {**store, "jobs": dict(store["jobs"]), "runs": dict(store["runs"])}
-                self._bounded_store_source = _SchedulerStoreSource(generation, published, store_bytes)
+                jobs = store["jobs"] if dispatch_fields is not None else dict(store["jobs"])
+                published = {**store, "jobs": jobs, "runs": dict(store["runs"])}
+                committed_source = _SchedulerStoreSource(
+                    generation, published, store_bytes, dispatch_fields=dispatch_fields,
+                )
+                committed_source.note_verified_write_source()
+                self._bounded_store_source = committed_source
         if refresh_clock:
             try:
                 self._refresh_claim_clock(
@@ -4511,8 +4563,14 @@ class SchedulerRepository(
     def admit_run_dispatch(
         self, run_id: str, *, now: float | None = None,
         expected_queued: Mapping[str, object] | None = None,
+        progress: _DispatchRunSweep | None = None,
     ) -> dict | _DispatchAdmission | None:
-        history = self._dispatch_history_proof(run_id, expected_queued)
+        history = progress.history if progress is not None else None
+        if history is None or history[0] != _history_file_stamp(self.history_path):
+            history = self._dispatch_history_proof(run_id, expected_queued)
+            if progress is not None:
+                # 仅绑定本键，来源变化重取。锁内仍以排队 CAS 及历史锚点复核终态。
+                progress.history = history
         # 正常排队准入只看车道与原排队记录；若有历史终态需结算，仍读取续租时钟。
         with self._mutation_scope(asset_lock=False, include_clock=history is None or history[1] is not None) as (store, admission):
             if expected_queued is None:
@@ -4600,6 +4658,8 @@ class _DispatchRunSweep:
     failure: tuple[str, str] | None = None
     skill_refs: list[dict[str, str]] = field(default_factory=list)
     job: dict | None = None
+    history: tuple | None = None
+    preparation: object = None
     wake_id: str = ""
 
     def advance(self):
@@ -4609,6 +4669,8 @@ class _DispatchRunSweep:
         self.failure = None
         self.skill_refs = []
         self.job = None
+        self.history = None
+        self.preparation = None
         self.wake_id = ""
 
     def record(self, repository, run_id, raw):
@@ -4706,6 +4768,20 @@ class _SchedulerStoreSource:
     content: bytes | None
     _runs_by_job: dict | None = None
     trusted_at_read: bool = False
+    write_witness: tuple[int, bytes] | None = None
+    dispatch_fields: dict[str, str] | None = None
+
+    def note_verified_write_source(self):
+        # 从本代原文定位版本字段，保留实际空白；不能假定旧账本以固定的换行符结尾。
+        if self.content is None or "updated_at" not in self.store:
+            return
+        key = b'"updated_at"'
+        start = self.content.rfind(key)
+        if start >= 0:
+            revision = _store_text_bytes(_compact_json(self.store["updated_at"]))
+            pos = self.content.find(revision, start + len(key))
+            if pos >= 0 and self.content[start + len(key):pos].strip() == b":":
+                self.write_witness = start, self.content[start:pos + len(revision)]
 
     def editable_rows(self):
         # 预约者只替换选中的行，原缓存中的嵌套记录仍归来源快照持有。
@@ -4890,7 +4966,21 @@ def _scheduler_store_changed():
 # LLM: 旧投递可能以原 ID 重装，接收回执也核对安装前的定义，删除行不能因请求号为空就整行移走。
 # 函数用途: 原 v1 落盘映射只去缩进和分隔空格；配额、发表和调度拍缓存共用同一次 JSON 编码。
 def _store_text(store):
-    return json.dumps(persisted_store(store), ensure_ascii=False, separators=(",", ":"), sort_keys=True) + "\n"
+    return _compact_json(persisted_store(store)) + "\n"
+
+
+def _compact_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _dispatch_store_text(store, fixed):
+    """准入、冻结、挂接各自原子提交 v1，只编码一次不变的定义和投影。"""
+    if fixed is None:
+        fixed = {key: _compact_json(value) for key, value in persisted_store(store).items()
+                 if key not in {"runs", "updated_at"}}
+    fields = {**fixed, "runs": _compact_json(store["runs"]), "updated_at": _compact_json(store["updated_at"])}
+    body = ",".join(_compact_json(key) + ":" + fields[key] for key in sorted(fields))
+    return "{" + body + "}\n", fixed
 
 
 def _store_text_bytes(text):
@@ -5864,8 +5954,6 @@ def _terminal_misfire_run(
 
 def _due_pickup_slot(job, current, scheduled_for, grace_start, *, overlap):
     """返回唯一可预留时点。过期旧时点单独留痕，不替下一正常时点作跳过决定。"""
-    if normalize_policy(job.get("policy"))["misfire"] == "coalesce":
-        return scheduled_for
     grace = int(job["misfire_grace_seconds"])
     schedule = job["schedule"]
     if not overlap and uses_interval_window(job):
@@ -5876,10 +5964,10 @@ def _due_pickup_slot(job, current, scheduled_for, grace_start, *, overlap):
     return scheduled_for if current - grace_start <= grace else None
 
 
-def _advance_after_reservation(job: dict[str, object], now: float) -> dict[str, object]:
+def _advance_after_reservation(job: dict[str, object], now: float, *, after: float) -> dict[str, object]:
     schedule = validate_schedule(job["schedule"])
     next_run = (
-        0.0 if schedule["kind"] == "at" else float(compute_next_run(schedule, after=now) or 0.0)
+        0.0 if schedule["kind"] == "at" else float(compute_next_run(schedule, after=after) or 0.0)
     )
     return {
         **job,
@@ -5889,7 +5977,7 @@ def _advance_after_reservation(job: dict[str, object], now: float) -> dict[str, 
     }
 
 
-def _advance_after_misfire(job: dict[str, object], now: float) -> dict[str, object]:
+def _advance_after_misfire(job: dict[str, object], now: float, *, after: float) -> dict[str, object]:
     schedule = validate_schedule(job["schedule"])
     if schedule["kind"] == "at":
         return {
@@ -5906,7 +5994,7 @@ def _advance_after_misfire(job: dict[str, object], now: float) -> dict[str, obje
         }
     return {
         **job,
-        "next_run_at": float(compute_next_run(schedule, after=now) or 0.0),
+        "next_run_at": float(compute_next_run(schedule, after=after) or 0.0),
         "updated_at": now,
         "version": int(job["version"]) + 1,
         "last_run_at": now,
@@ -5988,8 +6076,11 @@ def _job_after_run(
             and 0 < next_run <= now and 0 < started <= now):
         next_slot = float(compute_next_run(schedule, after=now))
         slot = next_slot - int(schedule["every_seconds"])
-        # 合并排队积压的这一轮如果又跨过边界，覆盖到结清为止，不能重新补跑。
-        if covers_queued_intervals(job, run, started) or (overlap_policy == "skip" and started <= next_run):
+        # 开工前已到期且未被开工事务合并的时点仍待派发。只折叠开工后跨过的执行重叠。
+        if covers_queued_intervals(job, run, started):
+            if started < next_run:
+                updated["next_run_at"] = next_slot
+        elif overlap_policy == "skip" and started <= next_run:
             updated["next_run_at"] = next_slot
         elif overlap_policy == "coalesce" and slot >= max(started, next_run):
             updated["next_run_at"] = slot
