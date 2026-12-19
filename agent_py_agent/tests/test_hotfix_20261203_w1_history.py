@@ -42,6 +42,11 @@ def test_owner_lane_replays_ten_thousand_rows_and_unblocks_first_dispatch(tmp_pa
     ))
     repo.delete_job(old_job["job_id"], expected_version=None, now=920)
     due = _create(repo, thread.thread_id, name="first due run")
+    # 另一仓库模拟重启读回，没有本仓库新预约时持有的历史边界。
+    reader = SchedulerRepository(
+        home.owner_scheduler_dir, owner_provider=home.owner_provider, owner_kind=home.owner_kind, owner_id=home.owner_id,
+    )
+    cold_service = SchedulerService(reader, conversation_store=store)
     repo._history_index.path.unlink()
     terminal = json.loads(repo.history_path.read_bytes())
     with repo.history_path.open("wb") as stream:
@@ -52,19 +57,23 @@ def test_owner_lane_replays_ten_thousand_rows_and_unblocks_first_dispatch(tmp_pa
     assert size > 10_000_000
     assert not repo._history_index.path.exists()
 
-    def dispatch():
+    def dispatch(current=service):
         deadline = time.monotonic() + 2
         page = SchedulerTickPage(deadline, limit=8)
         with scheduler_tick_deadline(deadline):
-            return _dispatch_queued_runs(service, now=1000, limit=8, page=page)
+            return _dispatch_queued_runs(current, now=1000, limit=8, page=page)
 
     deadline = time.monotonic() + 2
     with scheduler_tick_deadline(deadline):
         [queued] = repo.reserve_due_runs(now=1000, limit=8, page=SchedulerTickPage(deadline, limit=8))
     assert queued["job_id"] == due["job_id"]
     with pytest.raises(SchedulerHistoryIndexPending):
-        dispatch()
+        dispatch(cold_service)
     assert not store.wakes.pending()
+
+    # 同一条预约在原仓库无需等一万行回填。追平后仍只可重用这份唤醒。
+    [before_rebuild] = dispatch()
+    assert repo.get_active_run(queued["run_id"])["wake_signal_id"] == before_rebuild
 
     assert repo._history_index.checkpoint().status == {"complete": False, "cursor": 0, "size": size, "generation": 0}
     assert not repo._history_index.path.exists(), "只读状态不能创建 v2 索引"
@@ -90,7 +99,9 @@ def test_owner_lane_replays_ten_thousand_rows_and_unblocks_first_dispatch(tmp_pa
     for status in ("PENDING", "COMPLETE"):
         assert sum(f"SCHEDULER_HISTORY_INDEX_{status}" in r.message for r in caplog.records) == 1
     assert len(dispatch()) == 1
+    assert dispatch(cold_service) == [before_rebuild]
     [signal] = store.wakes.pending()
+    assert signal.wake_signal_id == before_rebuild
     assert signal.metadata["scheduler_run_id"] == queued["run_id"]
 
 

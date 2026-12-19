@@ -83,6 +83,8 @@ def recovery_candidates(store: dict, current: float) -> bool:
             continue
         if raw.get("status") == "unknown":
             return True
+        if unadmitted_expiry(raw, current):
+            return True
         if raw.get("status") not in {"claimed", "running"}:
             continue
         try:
@@ -172,6 +174,7 @@ class _RecoveryBatch:
     source: object
     runs: Mapping
     history: tuple | None = None
+    prefix: tuple | None = None
 
 
 @dataclass
@@ -230,6 +233,7 @@ def recover_run_page(repository, *, current, page):
 
 def _prepare_recovery_batch(repository, page, candidates):
     from .event_effects import _history_file_stamp
+    from .repository import SchedulerHistoryIndexPending
 
     sweep = page.after
     batch = sweep.inputs
@@ -256,7 +260,14 @@ def _prepare_recovery_batch(repository, page, candidates):
     previous = repository._recovery_history_absent
     known = previous[1] if identity is not None and previous and previous[0] == identity else frozenset()
     unchecked = [key for key in candidates if key not in known]
-    terminals = (repository._history_terminal_runs({"runs": batch.runs}, run_ids=unchecked) if unchecked else {})
+    if batch.prefix and not reusable and not repository._advance_recovery_prefix(batch, deadline=page.deadline):
+        return False
+    try:
+        terminals = (repository._history_terminal_runs({"runs": batch.runs}, run_ids=unchecked) if unchecked else {})
+    except SchedulerHistoryIndexPending:
+        if batch.prefix is None:
+            repository._advance_recovery_prefix(batch, deadline=page.deadline)
+        raise
     if _history_file_stamp(repository.history_path) != stamp:
         return False
     if reusable and unchecked and repository._history_index.maintenance_stamp() == proof[0]:
@@ -295,6 +306,25 @@ def _read_recovery_claims(repository, runs, claim_ids, *, deadline):
                      "effect_outcome": "not_started",
                      "next_action": "核对 owner 的调度续租时钟文件和 SQLite 可用性后再查"},
         ) from exc
+
+
+def settle_unpublished(service, page, run, *, now):
+    """准备阶段已证明失败，但还没有交付唤醒。直接沿恢复页提交，避免写出没有接手者的中间领取。"""
+    from .dispatch import SchedulerTickPage
+
+    repo = service.repository
+    key = run["run_id"]
+    part = SchedulerTickPage(page.deadline, 1, page.after.preparation)
+    if part.after.draft is None:
+        if not _prepare_recovery_batch(repo, part, [key]):
+            return False
+        batch = part.after.inputs
+        if repo._parse_run(batch.runs.get(key))[0] != run:
+            return True
+        observation = part.after.draft = _RecoveryObservation(batch.source, run, False, batch.history)
+        _observe_recovery(repo, observation, key, now, failure=page.after.failure)
+    completed, _changed = _recover_key(repo, key, now, part)
+    return completed
 
 
 def _recover_key(repository, key, current, page):
@@ -390,6 +420,17 @@ def _publish_recovered_pickups(repository, late_ids, committed):
             repository._publish_pickup_lag(row["ended_at"])
 
 
+def unadmitted_expiry(run, current):
+    """未准入也未开工的排队行可在原恢复事务直接结清，无须先领取再等待下一次恢复。"""
+    from ..conversation.task_resources import _no_execution
+    from .repository import _has_dispatch
+
+    deadline = run.get("queue_deadline_at")
+    return (run.get("status") == "queued" and type(deadline) in (int, float) and 0 < deadline <= current
+            and not run.get("claim_id") and not run.get("dispatch_retired")
+            and not _has_dispatch(run) and _no_execution(run))
+
+
 def _recovery_transition(repository, store, run, current):
     from ..conversation.task_resources import _unstarted
     from .due_index import _positive_timestamp
@@ -405,7 +446,8 @@ def _recovery_transition(repository, store, run, current):
     # fail_unstarted 两次提交间中断时没有 wake 会接手。只补结未准入、
     # 未续租且已能判定结果的原领取，保持派发时订阅退代优先于排队超时的顺序。
     claimed = _positive_timestamp(run.get("claimed_at"))
-    if (
+    queued = unadmitted_expiry(run, current)
+    if queued or (
         _unstarted(run) and not _has_dispatch(run)
         and _claim_matches(run, run.get("claim_id"))
         and 0 < claimed == run.get("updated_at")
@@ -413,7 +455,7 @@ def _recovery_transition(repository, store, run, current):
     ):
         if run.get("event_source") is not None and not repository._event_source_current_in_store(store, run):
             status, code = "cancelled", "EVENT_SOURCE_RETIRED"
-        elif queue_expired(run, claimed):
+        elif queued or queue_expired(run, claimed):
             status, code = "skipped", "SCHEDULER_QUEUE_EXPIRED"
         else:
             return _resolve_expired_claim(run, current)
@@ -428,12 +470,18 @@ def _record_unstarted(repository, store, run, terminal, late_ids):
     return terminal
 
 
-def _observe_recovery(repository, observation, key, current):
+def _observe_recovery(repository, observation, key, current, *, failure=None):
+    from .repository import SchedulerRunFinish, _terminal_run_payload
+
     run = observation.run
     terminals = observation.history[1]
     terminal = terminals.get(key)
     resolved = None
-    if terminal is None and not observation.legacy_unknown:
+    if terminal is None and failure is not None:
+        code, status = failure
+        result = SchedulerRunFinish(status=status, error_code=code, error_message=_UNSTARTED_MESSAGE, now=current)
+        resolved = _terminal_run_payload(run, result, now=current)
+    elif terminal is None and not observation.legacy_unknown:
         resolved = _recovery_transition(repository, observation.source.store, run, current)
     observation.ready = True
     if terminal is None and not observation.legacy_unknown and (resolved is None or resolved is run):
@@ -449,7 +497,7 @@ def _observe_recovery(repository, observation, key, current):
         observation.late_ids = set()
         observation.records = [settle_dead_run(repository, store, run, current=current, terminal_by_run={},
                                                late_ids=observation.late_ids)]
-    elif resolved["status"] in ("skipped", "cancelled"):
+    elif resolved["status"] in ("skipped", "cancelled", "failed"):
         observation.late_ids = set()
         observation.records = [_record_unstarted(repository, store, run, resolved, observation.late_ids)]
     else:

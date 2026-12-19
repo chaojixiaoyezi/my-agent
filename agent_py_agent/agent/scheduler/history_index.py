@@ -434,6 +434,21 @@ class SchedulerHistoryIndex:
             # 外部写者(含回滚后的旧版)出现过，完成后重新核对一次旧派生遗留。
             return {**state, **snapshot, "legacy_retired": False}
         # 外部改写、截断、替换或旧格式需要从头有界重放，以免保留中部改写后的旧定位。
+        old, new = state.get("stamp"), snapshot["stamp"]
+        if not state.get("line_index"):
+            reason = "line_index_missing"
+        elif state.get("owner") != self.owner:
+            reason = "owner_changed"
+        elif not old or len(old) != 5 or not new or old[:2] != new[:2]:
+            reason = "source_identity_changed"
+        elif new[2] < old[2]:
+            reason = "source_truncated"
+        elif new[2] == old[2] and new[3] == old[3] and new[4] != old[4]:
+            reason = "source_ctime_changed"
+        else:
+            reason = "source_prefix_changed"
+        logger.info("SCHEDULER_HISTORY_REBUILD_REQUIRED reason=%s generation=%d cursor=%d",
+                    reason, state["generation"] + 1, state["cursor"])
         return {**snapshot, "generation": state["generation"] + 1, "cursor": 0,
                 "owner": self.owner, "errors": [], "line_index": True, "rebuilt_at": time.time(),
                 "stale": True, "rebuilding": True}
