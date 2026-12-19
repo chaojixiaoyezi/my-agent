@@ -1,5 +1,5 @@
 """g002 s2 红测试 4（4be6c6cc0）：超过 128 项的有限配额 owner 存在一个持续不可列目录时，账本一直处于 dirty / non-authoritative，
-导致等待账本变干净的旧存储冷段封存迁移、调度器有界控制写与永久资产保底余量永久卡死在 reconciliation_pending。
+新增内容须有可核验的用量依据；读取恢复后，冷段和有界控制写自动重新获准。
 
 出处：
 - agent_py_agent/agent/user_space/owner_quota.py:443-463, 2333-2336, 2931-2940
@@ -10,15 +10,19 @@ from __future__ import annotations
 import hashlib
 import json
 from contextlib import ExitStack
+from copy import deepcopy
 from pathlib import Path
+
+import pytest
 
 from agent_py_agent.agent.user_space import owner_quota, storage_migration
 
 
-def test_persistently_dirty_quota_from_unlistable_dir_blocks_migration_and_bounded_control_forever(
-    tmp_path: Path,
+@pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/synthetic"])
+def test_consumers_get_the_actual_reason_then_continue_when_usage_can_be_measured(
+    tmp_path: Path, owner: str,
 ) -> None:
-    owner_root = tmp_path / "owner"
+    owner_root = tmp_path / owner
     workspace = owner_root / "workspace"
     workspace.mkdir(parents=True)
     (owner_root / "quota.json").write_text(json.dumps({"max_disk_mb": 1024}), encoding="utf-8")
@@ -37,7 +41,7 @@ def test_persistently_dirty_quota_from_unlistable_dir_blocks_migration_and_bound
             report = owner_quota.reconcile_owner_quota_slice(owner_root, max_entries=1000, max_ms=5000)
             assert report["complete"] is True
 
-        # 1. 旧存储冷段迁移（retained_copy=True）每拍都在等账本变干净，永久返回 reconciliation_pending。
+        # 目录不再可核验时，新的暂存空间不是零增长。
         payload = b'{"seq":1}\n'
         segment = {
             "relative_path": "data/cold_segments/seg-0001.jsonl",
@@ -57,9 +61,9 @@ def test_persistently_dirty_quota_from_unlistable_dir_blocks_migration_and_bound
             "new_segments": [],
         }
         with ExitStack() as held:
-            migrated = storage_migration.materialize_retained_segments(owner_root, step_result, held)
+            migrated = storage_migration.materialize_retained_segments(owner_root, deepcopy(step_result), held)
 
-        # 2. 调度器等有界控制写（bounded_control_growth_bytes=65536）同样因 usage_authoritative=False 永久被拒。
+        # 有界增长仍是增长；不能把历史读数当作当前可证明的上限。
         enforcer = owner_quota.owner_quota_enforcer_from_policy(owner_root)
         scheduler_file = owner_root / "data" / "scheduler" / "jobs.json"
         scheduler_file.parent.mkdir(parents=True, exist_ok=True)
@@ -75,7 +79,18 @@ def test_persistently_dirty_quota_from_unlistable_dir_blocks_migration_and_bound
     finally:
         locked.chmod(0o700)
 
-    assert migrated.get("complete") is True and scheduler_blocked_reason is None, (
-        f"consumers permanently stuck waiting for dirty quota to become clean: "
-        f"migration_deferred={migrated.get('deferred')}, scheduler_blocked_reason={scheduler_blocked_reason}"
-    )
+    assert migrated["complete"] is False
+    assert migrated["deferred"]["reason"] == scheduler_blocked_reason == "quota_unlistable:EACCES"
+    assert "workspace/z_locked" in migrated["deferred"]["detail"]
+    assert not (owner_root / segment["relative_path"]).exists() and not scheduler_file.exists()
+
+    healed = owner_quota.reconcile_owner_quota_slice(owner_root, max_entries=1000, max_ms=5000)
+    assert healed["complete"] and owner_quota._read_quota_ledger(owner_root)["usage_authoritative"]
+    with ExitStack() as held:
+        migrated = storage_migration.materialize_retained_segments(owner_root, deepcopy(step_result), held)
+    assert migrated["complete"] is True
+    assert (owner_root / segment["relative_path"]).read_bytes() == payload
+    with enforcer.admission() as admission:
+        admission.check([owner_quota.OwnerQuotaChange(scheduler_file, 64)], bounded_control_growth_bytes=65536)
+        scheduler_file.write_bytes(b"a" * 64)
+    assert scheduler_file.stat().st_size == 64
