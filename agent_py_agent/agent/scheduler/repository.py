@@ -3881,6 +3881,11 @@ class _SchedulerStoreSupport:
         if time.monotonic() >= deadline:
             return False
         if batch.prefix is None:
+            # 已经持有预约边界的行若核验失败，不能拿换代后的文件给它重发证明。
+            with self._store_payload_cache_lock:
+                if all(key in self._history_prefixes for key in batch.runs):
+                    batch.prefix = ()
+                    return True
             anchor = history_source_anchor(self.history_path)
             if anchor is None or anchor["stamp"][2] <= _TICK_HISTORY_TAIL_MAX_BYTES:
                 return True
@@ -3929,7 +3934,8 @@ class _SchedulerStoreSupport:
         with self._store_payload_cache_lock:
             self._history_source_seen = True
             for key in keys:
-                self._history_prefixes[key] = anchor
+                # 同页可能还带着已预留的新行，只给原先缺少证明的旧行补齐。
+                self._history_prefixes.setdefault(key, anchor)
                 if len(self._history_prefixes) > _STORE_PROJECTION_MAX_ROWS_COUNT:
                     self._history_prefixes.popitem(last=False)
 
