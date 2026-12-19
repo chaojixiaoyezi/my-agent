@@ -1246,7 +1246,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
     from ..conversation.wake_poison import WAKE_STATUS_FAILED_PERMANENTLY
     from .monitor_attention import WAKE_QUARANTINED_CODE
     from .policy import queue_expired
-    from .recovery import unadmitted_expiry
+    from .recovery import settle_unpublished, unadmitted_expiry
     from .service import _SCHEDULER_WAKE_REASON, _wake_metadata, is_scheduler_run_wake
 
     current = now
@@ -1305,6 +1305,11 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
             break
         guard = {"expected_queued": run} if progress is not None else {}
         if failure is not None:
+            if progress.phase == "settle":
+                if not settle_unpublished(service, page, run, now=current):
+                    page.resume_phase = True
+                    break
+                continue
             code, status = failure
             lost_wake = code in (WAKE_QUARANTINED_CODE, WAKE_MISSING_CODE)
             if lost_wake:
@@ -1379,8 +1384,26 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                 page.trace_outcome = "wake_attach_returned" if wake_id else "wake_identity_empty"
             if wake_id:
                 wake_ids.append(wake_id)
+        except SchedulerHistoryIndexPending:
+            # 原件未证实的旧预约仍在账本。只让出其车道，不能让堆首挡住已能独立核验的新预约。
+            if progress is None:
+                raise
+            if len(progress.queued) == 1 and not wake_ids:
+                page.after = None  # 下轮从当前原账取候选，包括旧快照形成后才预留的行。
+                raise
+            page.trace_outcome = "SCHEDULER_HISTORY_INDEX_PENDING"
         except (KeyError, SchedulerNotFoundError):
             # 显式通知兜底已在prepare_execution经认证目标解析；其余缺失仍失败，不猜源线程。
+            from ..conversation.task_resources import _no_execution
+
+            if (progress is not None and progress.phase == "prepare" and not run.get("wake_signal_id")
+                    and not run.get("dispatch_admitted") and _no_execution(run)
+                    and service.conversation_store.tasks.load_report(run["run_id"]) == (None, None)):
+                progress.phase = "settle"
+                progress.failure = "SCHEDULER_THREAD_UNAVAILABLE", "failed"
+                progress.preparation = _OrderedKeySweep()
+                page.resume_phase = True
+                break
             guard = {"expected_queued": run} if progress is not None else {}
             service._fail_without_execution(run, "SCHEDULER_THREAD_UNAVAILABLE", now=current, **guard)
         except ValueError:

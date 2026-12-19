@@ -1479,8 +1479,15 @@ class _SchedulerReservationOperations:
     def _reserve_due_page(self, page, *, current, limit):
         def plan_reservations(store, candidates, active_runs):
             views = self._due_job_views_page(store, candidates, current)
-            return self._reserve_due_views(store, views, active_runs, current, page.after.reservation_limit or limit,
-                                           scan_started_at=page.due_scan_started_at)
+            # 在生成本批新 UUID 之前固定原件边界。旧排队行、重启读回的编号不能取得这份证明。
+            anchor = history_source_anchor(self.history_path)
+            reserved, skipped = self._reserve_due_views(
+                store, views, active_runs, current, page.after.reservation_limit or limit,
+                scan_started_at=page.due_scan_started_at,
+            )
+            if anchor is not None and anchor["stamp"][2] > _TICK_HISTORY_TAIL_MAX_BYTES:
+                self._remember_history_prefix((row["run_id"] for row in chain(reserved, skipped)), anchor)
+            return reserved, skipped
 
         return self._reserve_tick_page(
             page,
@@ -3869,6 +3876,86 @@ class _SchedulerStoreSupport:
         self._history_source_seen = True
         return False
 
+    def _advance_recovery_prefix(self, batch, *, deadline):
+        """按现有尾段预算只核对恢复页的旧编号，完整读过且无命中才发表。命中仍由原索引核实终态。"""
+        if time.monotonic() >= deadline:
+            return False
+        if batch.prefix is None:
+            anchor = history_source_anchor(self.history_path)
+            if anchor is None or anchor["stamp"][2] <= _TICK_HISTORY_TAIL_MAX_BYTES:
+                return True
+            batch.prefix = anchor, 0
+        anchor, offset = batch.prefix
+        device, inode, size, modified, changed = anchor["stamp"]
+        before = _history_file_stamp(self.history_path)
+        if before != (modified, size, inode, device, changed) and (
+            before is None or before[1] <= size
+            or not history_source_extends(self.history_path, anchor, deadline=deadline)
+        ):
+            batch.prefix = None
+            return True
+        # 读取在写锁之外。游标只跨完整、可解码的行，原件换代后不拼接两份证据。
+        stop = min(size, offset + _TICK_HISTORY_TAIL_MAX_BYTES)
+        descriptor = open_readonly_file_beneath(self.history_path.parent, (self.history_path.name,))
+        with os.fdopen(descriptor, "rb") as source:
+            source.seek(offset)
+            while offset < stop and time.monotonic() < deadline:
+                line = source.readline(stop - offset)
+                if not line.endswith(b"\n"):
+                    if offset == batch.prefix[1]:
+                        batch.prefix = ()
+                        return True
+                    break
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    batch.prefix = ()
+                    return True
+                if not isinstance(row, dict) or str(row.get("run_id")) in batch.runs:
+                    batch.prefix = ()
+                    return True
+                offset += len(line)
+            if _history_fd_stamp(os.fstat(source.fileno())) != before:
+                return False
+        if offset < size:
+            batch.prefix = anchor, offset
+            return False
+        self._remember_history_prefix(batch.runs, anchor)
+        batch.prefix = ()
+        return True
+
+    def _remember_history_prefix(self, keys, anchor):
+        # 只交换本批的无命中前缀，淘汰后仍按原索引证明；不留任务正文，不持锁做文件读取。
+        with self._store_payload_cache_lock:
+            for key in keys:
+                self._history_prefixes[key] = anchor
+                if len(self._history_prefixes) > _STORE_PROJECTION_MAX_ROWS_COUNT:
+                    self._history_prefixes.popitem(last=False)
+
+    def _history_after_prefix(self, requested, *, deadline, accept=None):
+        with self._store_payload_cache_lock:
+            prefixes = [self._history_prefixes.get(key) for key in requested]
+        if not prefixes or any(anchor is None for anchor in prefixes):
+            return None
+        anchor = min(prefixes, key=lambda entry: entry["stamp"][2])
+        device, inode, start, modified, changed = anchor["stamp"]
+        before = _history_file_stamp(self.history_path)
+        if before == (modified, start, inode, device, changed):
+            check_io_deadline(deadline)
+            return frozenset()
+        if (before is None or before[2:4] != (inode, device)
+                or not 0 < before[1] - start <= _TICK_HISTORY_TAIL_MAX_BYTES
+                or not history_source_extends(self.history_path, anchor, deadline=deadline)):
+            return None
+        # 预约写入与领取之间可能已有别的写者提交终态。只核验此后的行，含非规范转义。
+        found = _history_membership_fallback(
+            self.history_path, requested, allow_missing=False, accept=accept, start=start,
+            max_bytes=_TICK_HISTORY_TAIL_MAX_BYTES, deadline=deadline, verify_terminal=self._parse_run,
+        )
+        if _history_file_stamp(self.history_path) != before:
+            raise SchedulerHistoryIndexPending()
+        return found
+
     def _claim_history_tail(self, before, start, requested, *, accept=None):
         # 拍外原始 JSON 可能有非规范转义：保留逐行解析，不用拍内写者的原文预筛。
         if not 0 <= start <= before[1] or before[1] - start > _TICK_HISTORY_TAIL_MAX_BYTES:
@@ -3886,6 +3973,9 @@ class _SchedulerStoreSupport:
         if not requested:
             return frozenset()
         deadline = _SCHEDULER_TICK_DEADLINE.get()
+        recent = self._history_after_prefix(requested, deadline=deadline)
+        if recent is not None:
+            return recent
         before = _history_file_stamp(self.history_path)
         source_missing = before is None and self._history_source_seen
         if source_missing:
@@ -3978,15 +4068,26 @@ class _SchedulerStoreSupport:
         deadline = _SCHEDULER_TICK_DEADLINE.get()
         if deadline is not None and self._tick_history_is_new():
             return {}
+        terminals = {}
+
+        def accept(raw):
+            terminal, _error = self._parse_run(raw, terminal=True)
+            if terminal is None or not matches(terminal):
+                return False
+            terminals[str(terminal["run_id"])] = terminal
+            return True
+
+        if since is None and self._history_after_prefix(run_ids, deadline=deadline, accept=accept) is not None:
+            return terminals
         # since=(证明时来源代次, 来源锚点) 只由拍内派发复核传入：跳过索引，证明其后纯追加并只顺扫增量区间。
         if since is None:
             options = {} if deadline is None else {"deadline": deadline}
             try:
-                terminals = self._history_index.locate_terminals(run_ids, matches, parser=self._parse_run, **options)
+                located = self._history_index.locate_terminals(run_ids, matches, parser=self._parse_run, **options)
             except BlockingIOError as exc:
                 raise _history_read_error(exc) from exc
-            if terminals is not None:
-                return terminals
+            if located is not None:
+                return located
         elif deadline is None:
             raise SchedulerHistoryIndexPending()
         requested = frozenset(run_ids)
@@ -4001,15 +4102,6 @@ class _SchedulerStoreSupport:
             requested = self._history_membership_unlocked(requested)
         if not requested:
             return {}
-        terminals = {}
-
-        def accept(raw):
-            terminal, _error = self._parse_run(raw, terminal=True)
-            if terminal is None or not matches(terminal):
-                return False
-            terminals[str(terminal["run_id"])] = terminal
-            return True
-
         if claiming:
             # 索引滞后时一次验证前缀终态和尾段；不得先整查身份再从头找终态。
             located = self._history_index.prefix_terminals(requested, matches, parser=self._parse_run)
@@ -4415,6 +4507,7 @@ class SchedulerRepository(
         self._round_check_hint = None
         self._history_maintenance_complete = None
         self._recovery_history_absent = None
+        self._history_prefixes = OrderedDict()
         self._bounded_store_source: _SchedulerStoreSource | None = None
         self._monitor_aliases_deferred = False
         self._history_read_index: OwnerReadIndex | None = None
