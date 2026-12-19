@@ -731,8 +731,9 @@ def build_macos_sandbox_profile(spec: AttemptSandboxSpec) -> str:
     key = (spec.attempt_view.resolve(strict=False), root.resolve(strict=False) if root is not None else None,
            tuple(path.resolve(strict=False) for path in spec.extra_write_roots), spec.network_access, cred_key, source_key)
     profile = _cached_macos_profile(key, rules)
-    current = _sandbox_persona_projection(root, all_owners=spec.full_access, declared_homes=declared)
-    if source_key != _persona_projection_key(*current):
+    # 复核本次实际编译的来源，最后核实布局。已失效的启动不应替下一次启动预先发布新布局。
+    current = _sandbox_persona_projection(root, all_owners=spec.full_access, declared_homes=declared, expected_layout=memo)
+    if source_key != _persona_projection_key(*current) or (memo is not None and not memo.is_current()):
         raise SandboxUnavailableError("SANDBOX_UNAVAILABLE: PATH_AGENTS_SOURCE_PROTECTION_INVALID: changed protection")
     return profile
 
@@ -1620,11 +1621,13 @@ __all__ = [
 
 # LLM: sandbox异常沿既有SANDBOX_UNAVAILABLE链返回；不得捕获投影失败后改用空列表或宿主执行。
 # 函数用途: 安全读取人格保护路径并拒绝无法按路径约束的文件别名。
-def _sandbox_persona_projection(root: Path | None, *, all_owners: bool, declared_homes: tuple[Path, ...] = ()):
+def _sandbox_persona_projection(root: Path | None, *, all_owners: bool, declared_homes: tuple[Path, ...] = (),
+                                expected_layout=None):
     if root is None:
         return None, ()
     try:
-        memo, items = persona_process_projection(root, all_owners=all_owners, declared_homes=declared_homes)
+        memo, items = persona_process_projection(root, all_owners=all_owners, declared_homes=declared_homes,
+                                                expected_layout=expected_layout)
         if any(item.path.is_file() and item.path.stat().st_nlink != 1 for item in items):
             raise AgentsSourceProtectionError("persona hardlink")
         return memo, items

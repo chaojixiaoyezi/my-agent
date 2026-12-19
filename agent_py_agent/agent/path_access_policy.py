@@ -2022,13 +2022,16 @@ def persona_process_protection_snapshot(owner_home: Path, *, all_owners: bool = 
     return persona_process_projection(owner_home, all_owners=all_owners)[1]
 
 
-def persona_process_projection(owner_home: Path, *, all_owners: bool, declared_homes: tuple[Path, ...] = ()):
+def persona_process_projection(owner_home: Path, *, all_owners: bool, declared_homes: tuple[Path, ...] = (),
+                               expected_layout: _PersonaOwnerMemo | None = None):
     """同一次观察得到布局代次和保护项。调用方另传的具体 owner 声明也要在使用前后核对。"""
     home = Path(owner_home)
     root = agent_home_root_for_owner(home) if all_owners else None
+    if expected_layout is not None and expected_layout.owners.parent != root:
+        raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: changed authority root")
     if root is None:
         return None, _persona_protection_snapshot(home)
-    memo = _process_owner_memo(root)
+    memo = expected_layout if expected_layout is not None else _process_owner_memo(root)
     return memo, _process_protection_items(home, (*memo.process_homes, *declared_homes))
 
 
@@ -2085,6 +2088,9 @@ class _PersonaOwnerMemo:
     linked: dict[tuple[int, int], Path]
     offenders: tuple[tuple[str, Path], ...]
 
+    def is_current(self) -> bool:
+        return tuple(_persona_dir_stamp(path) for path in self.containers) == self.stamp
+
     @cached_property
     def macos_alias_homes(self) -> tuple[Path, ...]:
         # 只在第一次编译宿主规则时检查声明的每一级节点，避免为所有普通路径分别构造和解析 Path。
@@ -2130,7 +2136,7 @@ def _full_access_persona_decision(path: Path, root: Path) -> PathAccessDecision 
 # 函数用途: 取得数据根当前可用的owner备忘，必要时重建。
 def _current_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
     memo = _persona_owner_memos.get(root)
-    if memo is None or tuple(_persona_dir_stamp(path) for path in memo.containers) != memo.stamp:
+    if memo is None or not memo.is_current():
         memo = _build_persona_owner_memo(root)
         _persona_owner_memos[root] = memo
     return memo
