@@ -385,3 +385,20 @@ def test_legacy_script_keeps_site_when_successor_is_not_granted(tmp_path, kind):
     assert payload["credential_space"]["binding_source"] == "script"
     assert not payload["started"] and "cred_" not in result.output and url in payload["error_message"]
     _no_secret(space, result.output, result.metadata)
+
+
+@pytest.mark.parametrize("delegated", ["main", "user"], indirect=True)
+def test_legacy_script_keeps_authorized_exact_binding(delegated):
+    space, refs = delegated
+    store = ScriptStore(space.agent.home_paths.owner_home_dir, workspace_root=space.agent.root)
+    store.save_script(AssetDescriptor.from_dict({
+        "id": "exact", "kind": "script", "name": "已授权的旧记录", "metadata": {"effects": "read_only"},
+        "credential_refs": [{"credential_ref": refs["orders"]}],
+    }), "print('started')\n")
+    result = _tool(space, "scripts", {"action": "run", "script_id": "exact"})
+    assert result.ok, result.output
+    payload = json.loads(result.output)
+    receipt = payload["credential_execution"]
+    assert payload["started"] and receipt["origin"] == credential_origin(_url("orders"))
+    assert receipt["credential_ref"] == receipt["effective_credential_ref"] == refs["orders"]
+    _no_secret(space, result.output, result.metadata)

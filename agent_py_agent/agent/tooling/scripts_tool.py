@@ -1055,7 +1055,7 @@ def _subagent_script_binding(raw_refs, sites, targets, credential_use):
             kind, target = parse_credential_target(item["target"])
             raise target_not_granted(target, binding_source="script", target_kind=kind, targets=bindings)
     if len(raw_refs) == 1:
-        # 原卡已获授权，轮换后的实际卡仍可能被拒。站点只用于回执，租约保留精确引用。
+        # 原卡已获授权，轮换后的实际卡仍可能被拒。租约保留精确引用和同源站点。
         return [bindings[0]["target"]], raw_refs[0]["credential_ref"]
     raise invalid_task_binding("脚本声明了多份凭据，本次无法确定所需的绑定组合", binding_source="script", targets=bindings)
 
@@ -1216,7 +1216,7 @@ def execute_fixed_script(
             declared_origins = tuple(dict.fromkeys(_declared_origins(old)))
             lease_entries.append(
                 (
-                    "",
+                    targets[0] if bound_child else "",
                     ScriptCredentialLease(
                         credential_ref=str(explicit_credential_ref),
                         credential_use=credential_use,
@@ -1472,8 +1472,6 @@ def execute_fixed_script(
             if type(index) is int and 0 <= index < len(lease_entries):
                 failed_target, lease = lease_entries[index]
                 ref = lease.credential_ref
-            if bound_child and explicit_credential_ref:
-                failed_target = targets[0]
             return _format_credential_prestart_error(
                 exc,
                 monitor=getattr(credential_use, "pre_script_authority", None) is not None,
