@@ -2,8 +2,10 @@
 # 模块用途: 共用观察、唤醒、进度策略的有界扫描缓存，目录不可读保留错误并回读原文件。
 from __future__ import annotations
 
+import bisect
 import json
 import logging
+import math
 import os
 import threading
 from collections import OrderedDict
@@ -138,6 +140,13 @@ class ScanIndex:
         self._entries: OrderedDict[str, _ScanIndexEntry] = OrderedDict()
         self._records = 0
         self.thread_files = None
+        self._order_projector: Callable[[Any], tuple[str, str, tuple[int, Any]]] | None = None
+        self._ordered_active: list[tuple[tuple[int, Any], str]] = []
+        self._ordered_by_scope: dict[str, list[tuple[tuple[int, Any], str]]] = {}
+        self._active_keys: dict[str, tuple[str, tuple[tuple[int, Any], str]]] = {}
+        self._error_names: set[str] = set()
+        self._classified_entries: dict[str, _ScanIndexEntry] = {}
+        self._fully_indexed_names: frozenset[str] | None = None
         self._order_names: frozenset[str] | None = None
         self._order_paths: list[Path] | None = None
         self._last_scan: tuple[
@@ -290,7 +299,7 @@ class ScanIndex:
             return
         with self._lock:
             self._drop_entry(name)
-            self._entries[name] = _ScanIndexEntry(
+            entry = _ScanIndexEntry(
                 fingerprint=fingerprint,
                 ok=ok,
                 payload=payload,
@@ -298,7 +307,10 @@ class ScanIndex:
                 records=records,
                 path=str(path),
             )
+            self._entries[name] = entry
             self._records += records
+            if self._order_projector is not None:
+                self._classify_entry_locked(name, entry)
             while self._entries and (
                 len(self._entries) > self.max_entries
                 or (self._records > _SCAN_INDEX_MAX_RECORDS_COUNT and len(self._entries) > 1)
@@ -313,6 +325,150 @@ class ScanIndex:
                     details={"path": str(path), "records": records, "limit": _SCAN_INDEX_MAX_RECORDS_COUNT},
                 )
 
+    def has_entry(self, name: str) -> bool:
+        with self._lock:
+            return name in self._entries
+
+    def drop(self, name: str) -> None:
+        with self._lock:
+            self._drop_entry(name)
+
+    def mark_ordered_error(self, name: str) -> None:
+        with self._lock:
+            if name in self._entries:
+                self._unclassify_entry_locked(name)
+                self._classified_entries[name] = self._entries[name]
+                self._error_names.add(name)
+
+    def _unclassify_entry_locked(self, name: str) -> None:
+        self._classified_entries.pop(name, None)
+        self._error_names.discard(name)
+        previous = self._active_keys.pop(name, None)
+        if previous is None:
+            return
+        scope, active_item = previous
+        pos = bisect.bisect_left(self._ordered_active, active_item)
+        if pos < len(self._ordered_active) and self._ordered_active[pos] == active_item:
+            self._ordered_active.pop(pos)
+        if scope:
+            scoped = self._ordered_by_scope.get(scope)
+            if scoped is not None:
+                spos = bisect.bisect_left(scoped, active_item)
+                if spos < len(scoped) and scoped[spos] == active_item:
+                    scoped.pop(spos)
+                if not scoped:
+                    self._ordered_by_scope.pop(scope, None)
+
+    def _classify_entry_locked(self, name: str, entry: _ScanIndexEntry) -> None:
+        projector = self._order_projector
+        if projector is None:
+            return
+        self._unclassify_entry_locked(name)
+        self._classified_entries[name] = entry
+        if not entry.ok:
+            self._error_names.add(name)
+            return
+        state, scope, sort_key = projector(entry.payload)
+        if state == "active":
+            active_item = (sort_key, name)
+            self._active_keys[name] = (scope, active_item)
+            bisect.insort(self._ordered_active, active_item)
+            if scope:
+                bisect.insort(self._ordered_by_scope.setdefault(scope, []), active_item)
+        elif state == "error":
+            self._error_names.add(name)
+
+    def prepare_ordered_scan(
+        self,
+        paths: list[Path],
+        projector: Callable[[Any], tuple[str, str, tuple[int, Any]]],
+        *,
+        full_directory: bool = True,
+    ) -> list[Path]:
+        """同步有序视图并返回尚未入索引的路径。"""
+        with self._lock:
+            if self._order_projector is not projector:
+                self._order_projector = projector
+                self._ordered_active.clear()
+                self._ordered_by_scope.clear()
+                self._active_keys.clear()
+                self._error_names.clear()
+                self._classified_entries.clear()
+                self._fully_indexed_names = None
+            if len(self._classified_entries) != len(self._entries):
+                for name, entry in self._entries.items():
+                    if self._classified_entries.get(name) is not entry:
+                        self._classify_entry_locked(name, entry)
+            order_names = self._order_names
+            if (
+                full_directory
+                and order_names is not None
+                and self._fully_indexed_names is order_names
+                and len(self._entries) == len(paths)
+            ):
+                return []
+            unindexed = [path for path in paths if path.name not in self._entries]
+            if (
+                full_directory
+                and not unindexed
+                and order_names is not None
+                and len(self._entries) == len(paths)
+            ):
+                self._fully_indexed_names = order_names
+            return unindexed
+
+    def ordered_error_names(self) -> list[str]:
+        with self._lock:
+            return sorted(self._error_names)
+
+    def note_ordered_scan_complete(self, live_count: int) -> None:
+        with self._lock:
+            if self._order_names is not None and len(self._entries) == live_count:
+                self._fully_indexed_names = self._order_names
+
+    def select_ordered_candidates(
+        self,
+        *,
+        scope: str,
+        tier_limits: tuple[int, int],
+        allowed: set[str] | None = None,
+    ) -> list[tuple[tuple[int, Any], str]]:
+        """从现有有序视图按分层上限直接取前排候选文件名。"""
+        with self._lock:
+            items = self._ordered_by_scope.get(scope, ()) if scope else self._ordered_active
+            if not items:
+                return []
+            live = allowed if allowed is not None else self._order_names
+            selected: list[tuple[tuple[int, Any], str]] = []
+            limit_0, limit_1 = tier_limits
+            count_0 = 0
+            if limit_0 > 0:
+                idx = 0
+                total = len(items)
+                while idx < total and items[idx][0][0] == 0 and count_0 < limit_0:
+                    item = items[idx]
+                    if live is None or item[1] in live:
+                        selected.append(item)
+                        count_0 += 1
+                    idx += 1
+            remaining_1 = min(limit_1, max(0, limit_0 - count_0)) if limit_0 > 0 else limit_1
+            if remaining_1 > 0:
+                start = (
+                    0
+                    if items[0][0][0] == 1
+                    else bisect.bisect_left(items, ((1, -math.inf), ""))
+                )
+                idx = start
+                total = len(items)
+                count_1 = 0
+                while idx < total and items[idx][0][0] == 1 and count_1 < remaining_1:
+                    item = items[idx]
+                    if live is None or item[1] in live:
+                        selected.append(item)
+                        count_1 += 1
+                    idx += 1
+            return selected
+
     # LLM: 淘汰与显式丢弃共用同一条记账路径,否则 _records 会因漏减而失真,让记录维度
     # 预算跟着失效。任何移除条目的地方都必须走这里。
     # 函数用途: 移除一条投影并同步记录数记账。
@@ -321,6 +477,8 @@ class ScanIndex:
         if entry is None:
             return
         self._records -= entry.records
+        self._unclassify_entry_locked(name)
+        self._fully_indexed_names = None
 
     # LLM: 与所有删除入口共用记录计数，调用方已持有索引锁，不改变磁盘文件。
     # 函数用途: 按 LRU 淘汰最旧的一条投影并计入 evictions。
@@ -335,6 +493,12 @@ class ScanIndex:
         with self._lock:
             self._entries.clear()
             self._records = 0
+            self._ordered_active.clear()
+            self._ordered_by_scope.clear()
+            self._active_keys.clear()
+            self._error_names.clear()
+            self._classified_entries.clear()
+            self._fully_indexed_names = None
             self._last_scan = None
             self.thread_files = None
 
@@ -440,16 +604,19 @@ class ScanIndexes:
         use_index: bool = True,
     ) -> tuple[bool, Any, dict[str, Any] | None]:
         current = _file_fingerprint(path)
-        if use_index and current is not None:
-            entry = index.lookup(path, current, identity_key=identity_key)
-            if entry is not None:
-                # 结构化错误按"每次一份副本"交还:旧实现每次读取都新建错误字典,副本能保证
-                # 消费方改自己拿到的 error 对象时不会污染索引里保存的那一份。
-                return (
-                    entry.ok,
-                    entry.payload,
-                    dict(entry.error) if entry.error is not None else None,
-                )
+        if use_index:
+            if current is None:
+                index.drop(path.name)
+            else:
+                entry = index.lookup(path, current, identity_key=identity_key)
+                if entry is not None:
+                    # 结构化错误按"每次一份副本"交还:旧实现每次读取都新建错误字典,副本能保证
+                    # 消费方改自己拿到的 error 对象时不会污染索引里保存的那一份。
+                    return (
+                        entry.ok,
+                        entry.payload,
+                        dict(entry.error) if entry.error is not None else None,
+                    )
         ok, payload, error = reader(path)
         if use_index:
             after = _file_fingerprint(path)
