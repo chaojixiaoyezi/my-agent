@@ -190,6 +190,7 @@ def _process_records_capacity() -> int:
 class _ProcessRecordsProjection:
     stat_key: tuple[int, int, int]
     records: tuple[dict[str, object], ...]
+    records_complete: bool  # 没有省略已结清正文时，才可直接回答完整历史查询。
     errors: tuple[dict[str, object], ...]
     verified_at: float
     active_records: tuple[dict[str, object], ...]
@@ -201,7 +202,11 @@ class _ProcessRecordsProjection:
 _PROCESS_RECORDS_PROJECTION_FULL_READ_INTERVAL_SECONDS = 60.0
 _PROCESS_RECORDS_PROJECTION_CACHE: OrderedDict[str, _ProcessRecordsProjection] = OrderedDict()
 _PROCESS_RECORDS_PROJECTION_LOCK = threading.Lock()
-# LLM: 逐文件解析缓存，只供只读投影未命中时的持锁扫描使用：按根保存"文件名 → (文件代次指纹, 已校验记录)"。
+_CachedProcessRecord = dict[str, object] | Literal["settled"]
+_ProcessFileEntries = dict[str, tuple[tuple[int, ...], _CachedProcessRecord]]
+
+
+# LLM: 逐文件投影通常只存指纹和未结清正文；完整历史扫描暂停期间，原表暂存已核验的历史正文供续扫。
 #   多会话持续写入时目录 mtime 常驻 2 秒窗口，目录级投影永不可信，但绝大多数历史终态文件早已不变；
 #   指纹一致且该文件 mtime 已离开 2 秒窗口才复用(cache_freshness 唯一实现)，读前冻结可信、读后复核指纹
 #   未变才登记；每次完整扫描整体替换该根映射，删除的文件随之消失。记录对象与目录投影共享、只读使用，
@@ -210,7 +215,7 @@ _PROCESS_RECORDS_PROJECTION_LOCK = threading.Lock()
 # 类用途: 保存一个根上一次完整扫描的逐文件结果及其最早核对时刻，发布后不再修改。
 @dataclass(frozen=True)
 class _ProcessRecordFiles:
-    entries: dict[str, tuple[tuple[int, ...], dict[str, object]]]
+    entries: _ProcessFileEntries
     validated_at: float
     # 完整扫描已见的待通知义务是索引必须覆盖的下界；不能在兜底读后再次漏掉同一条。
     pending: tuple[tuple[str, str], ...] | None = None
@@ -303,21 +308,22 @@ def _lookup_process_records_projection(root: Path) -> _ProcessRecordsProjection 
 #   变成可信缓存)。
 #   MC4-903 返工: 入缓存前 deepcopy,缓存与调用方拿到的返回值不共享可变对象(防调用方原地修改
 #   污染缓存)。
-#   私有loader可显式移交刚从事务新读出的对象；所有公开返回仍逐条深拷贝，不能把过滤子集交给缓存。
+#   私有 loader 可移交读出的对象；缺历史正文的投影只供活跃/通知查询，不能冒充完整列表。
 # 函数用途: 把一次完整目录读取的结果绑定到目录身份写入有界缓存(信任判断由调用方读取前冻结)。
 def _store_process_records_projection(
     root: Path,
     before: tuple[int, int, int] | None,
     records: list[dict[str, object]],
     errors: list[dict[str, object]],
-    *, take_ownership: bool = False, verified_at: float | None = None,
+    *, take_ownership: bool = False, verified_at: float | None = None, omitted_settled: bool = False,
 ) -> None:
     after = _process_dir_stat_key(root)
     if before is None or after is None or after != before:
         return
-    stored = tuple(records) if take_ownership else tuple(deepcopy(record) for record in records)
+    kept = (record for record in records if _cache_record(record) != "settled")
+    stored = tuple(kept) if take_ownership else tuple(deepcopy(record) for record in kept)
     entry = _ProcessRecordsProjection(
-        stat_key=after, records=stored,
+        stat_key=after, records=stored, records_complete=not omitted_settled and len(stored) == len(records),
         active_records=tuple(r for r in stored if r["status"] not in PROCESS_TERMINAL_STATUSES),
         pending_records=tuple(r for r in stored if _completion_pending(r)),
         errors=tuple(errors) if take_ownership else tuple(deepcopy(error) for error in errors),
@@ -345,11 +351,19 @@ def _process_record_files(root: Path) -> _ProcessRecordFiles:
 
 # LLM: 超时只保留已验证的逐文件进度，绝不推进整轮核对时刻或发表目录投影。
 # 函数用途: 用本次扫描的逐文件结果整体替换该根映射，按常驻 owner 容量做 LRU 淘汰。
-def _store_process_record_files(root: Path, files: _ProcessRecordFiles, *, dir_fd: int | None = None) -> None:
+def _store_process_record_files(
+    root: Path, files: _ProcessRecordFiles, *, dir_fd: int | None = None,
+    hot_snapshot: _ProcessRecordFiles | None = None,
+) -> None:
     if dir_fd is not None and not os.path.samestat(os.fstat(dir_fd), root.lstat()):
         raise ProcessSessionScanIncomplete("directory_changed")
     key = str(root)
     with _PROCESS_RECORDS_PROJECTION_LOCK:
+        if hot_snapshot is not None:
+            published = _PROCESS_RECORD_FILES_CACHE.get(key)
+            # 热读晚于完整历史发表时，不得从旧快照复活已降格的正文；也不覆盖期间新发表的续扫进度。
+            if published is not hot_snapshot and (published is not None or hot_snapshot.entries):
+                return
         _PROCESS_RECORD_FILES_CACHE[key] = files
         _PROCESS_RECORD_FILES_CACHE.move_to_end(key)
         while len(_PROCESS_RECORD_FILES_CACHE) > _process_records_capacity():
@@ -362,6 +376,16 @@ def _store_process_record_files(root: Path, files: _ProcessRecordFiles, *, dir_f
 def _completion_pending(record: dict[str, object]) -> bool:
     target = record.get("completion_target")
     return isinstance(target, dict) and bool(target) and not str(record.get("completion_notice_id") or "").strip()
+
+
+def _terminal_outbox_clear(record: dict[str, object]) -> bool:
+    return record["status"] in PROCESS_TERMINAL_STATUSES and record.get("completion_notification_status") != "pending"
+
+
+def _cache_record(record: dict[str, object]) -> _CachedProcessRecord:
+    if _terminal_outbox_clear(record) and not _completion_pending(record):
+        return "settled"
+    return record
 
 
 # LLM: POSIX 的 inode 来自 readdir，不发系统调用；取不到时返回 None，该文件照常逐个 stat。
@@ -386,14 +410,15 @@ def _listed_metadata(root: Path, name: str, dir_fd: int | None):
 #   缺失文件与原逐条读取一样返回 None；其余 OSError/校验错误原样上抛，由扫描循环记为该文件的读取错误。
 #   inode 只由待通知读取在 60 秒核对期内传入：已结清、可信登记且目录项 inode 未变的文件免 stat 直接复用，
 #   待通知、新出现、被替换和读错的文件仍逐个核对；返回值第二项标记本条是否免核复用。
-# 函数用途: 持锁扫描时按文件代次复用已校验记录，未变文件不再读取、解析与校验。
+# 函数用途: 按代次复用已校验正文或结清标记；明确请求完整列表时从原文件取回标记对应的正文。
 def _read_listed_record(
     root: Path,
     name: str,
-    previous: dict[str, tuple[tuple[int, ...], dict[str, object]]],
-    current: dict[str, tuple[tuple[int, ...], dict[str, object]]],
+    previous: _ProcessFileEntries,
+    current: _ProcessFileEntries,
     *, inode: int | None = None, expected_digest: str | None = None, dir_fd: int | None = None,
-) -> tuple[dict[str, object] | None, bool]:
+    omit_settled: bool = False,
+) -> tuple[_CachedProcessRecord | None, bool]:
     if expected_digest is not None:
         # SQLite 只提供位置；按原单条通知入口重读并核验身份，不复用上次目录正文。
         record = _read_completion_candidate(root, name[:-len(".json")])
@@ -401,9 +426,14 @@ def _read_listed_record(
             raise ProcessListProjectionUnavailable("completion_record_changed")
         return record, False
     cached = previous.get(name)
-    if inode is not None and cached is not None and cached[0][1] == inode and not _completion_pending(cached[1]):
-        current[name] = cached
-        return cached[1], True
+    if inode is not None and cached is not None and cached[0][1] == inode:
+        record = cached[1]
+        if record == "settled":
+            current[name] = cached
+            return record, True
+        if not _completion_pending(record):
+            current[name] = cached
+            return ("settled" if _terminal_outbox_clear(record) else record), True
     try:
         before = _listed_metadata(root, name, dir_fd)
     except FileNotFoundError:
@@ -411,17 +441,27 @@ def _read_listed_record(
     signature = cache_stat_signature(before)
     trusted = cache_entry_trustworthy(before.st_mtime_ns)
     if trusted and cached is not None and cached[0] == signature:
-        current[name] = cached
-        return cached[1], False
+        record = cached[1]
+        if record == "settled":
+            if omit_settled:
+                current[name] = cached
+                return record, False
+        else:
+            compact = _cache_record(record)
+            current[name] = cached if omit_settled or compact is record else (signature, compact)
+            return (compact if omit_settled else record), False
     record = read_process_record(root, name[:-len(".json")])
-    if trusted and record is not None:
+    if record is None:
+        return None, False
+    value = _cache_record(record)
+    if trusted:
         try:
             unchanged = cache_stat_signature(_listed_metadata(root, name, dir_fd)) == signature
         except OSError:
             unchanged = False
         if unchanged:
-            current[name] = (signature, record)
-    return record, False
+            current[name] = (signature, value)
+    return value if omit_settled else record, False
 
 
 # LLM: 读取损坏与记录不存在必须区分；异常不能暴露原始命令、环境或记录内容。
@@ -544,8 +584,10 @@ class ProcessSessionTransaction:
         self.reuse_listed_records = False
         # 待通知读取专用：再置 True 时，核对期内已结清且未被替换的文件免 stat 复用。
         self.skip_settled_records = False
+        self._list_active_only = False
         # 本次 list_records 是否有记录免核复用；有则结果不能发布为目录投影(全量读口只认逐个核对过的视图)。
         self.listed_unverified = False
+        self.listed_omitted_settled = False
 
     # LLM: 离开目录锁后必须失败，防止把一次临界区对象保存在长寿命缓存里继续写。
     # 函数用途: 检查当前事务是否仍处于持锁上下文。
@@ -575,6 +617,7 @@ class ProcessSessionTransaction:
         names: list[tuple[str, int | None]] = []
         scanned_at = time.time()
         skip_settled = self.reuse_listed_records and self.skip_settled_records
+        omit_settled = skip_settled or self._list_active_only
         # 默认额度随已见目录项线性增长；显式额度仍固定，超限拒绝整份选择，不返回半份停止/裁剪清单。
         with os.scandir(self.root) as entries:
             for count, entry in enumerate(entries, 1):
@@ -589,7 +632,7 @@ class ProcessSessionTransaction:
         previous = _process_record_files(self.root) if self.reuse_listed_records else None
         # 免核复用只在上一轮逐文件核对后的全量兜底期内成立；到期这一轮逐个核对并刷新核对时刻。
         skip_settled = skip_settled and previous is not None and previous.fresh(scanned_at)
-        current: dict[str, tuple[tuple[int, ...], dict[str, object]]] = {}
+        current: _ProcessFileEntries = {}
         reused_unverified = False
         names.sort()
         visited = 0
@@ -605,10 +648,12 @@ class ProcessSessionTransaction:
                     else:
                         record, unverified = _read_listed_record(
                             self.root, name, previous.entries, current,
-                            inode=inode if skip_settled else None, dir_fd=dir_fd,
+                            inode=inode if skip_settled else None, dir_fd=dir_fd, omit_settled=omit_settled,
                         )
                         reused_unverified = reused_unverified or unverified
-                    if record is not None:
+                    if record == "settled":
+                        self.listed_omitted_settled = True
+                    elif record is not None:
                         records.append(record)
                 except RetiredProcessRecord:
                     continue
@@ -622,6 +667,13 @@ class ProcessSessionTransaction:
                 raise ProcessSessionScanIncomplete("deadline")
         except ProcessSessionScanIncomplete as exc:
             if exc.reason == "deadline" and previous is not None and visited:
+                if not omit_settled:
+                    # 只为未完成的完整历史保留本轮已核指纹的正文；正常完成路径直接发表已降格的条目。
+                    for record in records:
+                        name = f"{record['session_id']}.json"
+                        cached = current.get(name)
+                        if cached is not None and cached[1] == "settled":
+                            current[name] = (cached[0], record)
                 # 名称以本次完整枚举为界，绝不累积已删除文件；保留旧表中未及检查的尾部。
                 for name, _ in islice(names, visited, None):
                     if name in previous.entries:
@@ -629,6 +681,7 @@ class ProcessSessionTransaction:
                 try:
                     _store_process_record_files(
                         self.root, _ProcessRecordFiles(current, previous.validated_at), dir_fd=dir_fd,
+                        hot_snapshot=previous if omit_settled else None,
                     )
                 except (OSError, ProcessSessionScanIncomplete):
                     pass  # 进度只作优化，仍向调用者报告原截止原因。
@@ -642,6 +695,7 @@ class ProcessSessionTransaction:
                 )
                 _store_process_record_files(
                     self.root, _ProcessRecordFiles(current, validated_at, pending), dir_fd=dir_fd,
+                    hot_snapshot=previous if omit_settled else None,
                 )
         finally:
             if dir_fd is not None:
@@ -1601,7 +1655,7 @@ class ProcessSessionStore:
         started = time.monotonic()
         timeout = (scan_budget or {}).get("max_ms", _PROCESS_SESSION_SCAN_BASE_MS)
         hit = _lookup_process_records_projection(self.root)
-        if hit is not None:
+        if hit is not None and (pending_only or active_only or hit.records_complete):
             try:
                 _raise_if_process_redo_pending(self.root)
             except (OSError, ProcessSessionRedoPending) as exc:
@@ -1618,14 +1672,17 @@ class ProcessSessionStore:
         key = (str(self.root), pending_only, *sorted((scan_budget or {}).items()))
         if task_id:
             key += (task_id,)
+        if active_only:
+            key += ("active",)
         records, errors = self._bounded_list_read(
             key,
-            lambda: self._scan_records_projection(scan_budget=scan_budget, pending_only=pending_only, task_id=task_id),
+            lambda: self._scan_records_projection(scan_budget=scan_budget, pending_only=pending_only,
+                                                  task_id=task_id, active_only=active_only),
             started + timeout / 1000,
             self._incomplete_list,
         )
 
-        # 冷读与普通查询合并后再选子集，原目录投影和共享批次不得被过滤。
+        # 活跃读口只从本模式的结果取非终态；不原地修改共享结果。
         if active_only:
             records = [r for r in records if r["status"] not in PROCESS_TERMINAL_STATUSES]
         return records, errors
@@ -1685,7 +1742,7 @@ class ProcessSessionStore:
     # 列表只观察原子发表的文件，未恢复 redo 时明确返回未知。
     # 函数用途: 按查询模式读取活跃集，只有完整核对的结果才可能发布目录投影。
     def _scan_records_projection(self, *, scan_budget: dict | None = None, pending_only: bool = False,
-                                 task_id: str = ""):
+                                 task_id: str = "", active_only: bool = False):
         started = time.monotonic()
         verified_at = time.time()
         before = _process_dir_stat_key(self.root)
@@ -1700,6 +1757,7 @@ class ProcessSessionStore:
             transaction = ProcessSessionTransaction(self.root)
             transaction.reuse_listed_records = True
             transaction.skip_settled_records = pending_only
+            transaction._list_active_only = active_only
             budget = dict(scan_budget or {})
             max_ms = budget.pop("max_ms", _PROCESS_SESSION_SCAN_BASE_MS)
             if not math.isfinite(max_ms) or max_ms <= 0:
@@ -1726,6 +1784,7 @@ class ProcessSessionStore:
         if read_trusted and complete:
             _store_process_records_projection(
                 self.root, before, records, errors, take_ownership=True, verified_at=verified_at,
+                omitted_settled=transaction.listed_omitted_settled,
             )
         return records, errors
 
