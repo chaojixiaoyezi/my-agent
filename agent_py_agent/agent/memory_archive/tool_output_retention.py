@@ -466,6 +466,8 @@ def _retire_runtime_facts(request, days, cursor=None):
                         info = None  # 已打包的事实由退休步骤按打包件的原 mtime 判定。
                     if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_mtime > cutoff):
                         continue
+                    if info is None and _packed_fact_payload(facts_dir / entry.name / 'task.json', cutoff) is None:
+                        continue
                     if pin_snapshot is None:
                         pin_snapshot = ReferencePinSnapshot(request.home, owner_conversation_roots(request.home),
                             datetime.fromtimestamp(request.now, timezone.utc), current_retention_pins)

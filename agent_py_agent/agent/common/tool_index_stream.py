@@ -29,8 +29,6 @@ def iter_prescreened_tool_index_lines(
     path: Path, prescreen: re.Pattern[bytes] | None, *, universal_newlines: bool = False,
     mark: list[int] | None = None,
 ) -> Iterator[tuple[int, str]]:
-    if not path.exists():
-        return
     pending: Exception | None = None
     for number, raw in _iter_index_lines(path, universal_newlines=universal_newlines, mark=mark):
         text = _decode_record_bytes(raw)
@@ -50,8 +48,6 @@ def iter_prescreened_tool_index_lines(
 def iter_decoded_tool_index_objects(
     path: Path, prescreen: re.Pattern[bytes] | None = None, *, validate_objects: bool = False,
 ) -> Iterator[tuple[int, dict[str, Any]]]:
-    if not path.exists():
-        return
     invalid = False
     pending: Exception | None = None
     for number, raw in _iter_index_lines(path, universal_newlines=True):
@@ -90,13 +86,34 @@ def _check_index_resource_errors(text: str, enabled: bool) -> None:
     _decoded_index_value(text)
 
 
+def _open_index_stream(path: Any):
+    if isinstance(path, bytes):
+        return io.BytesIO(path), False
+    if not isinstance(path, Path):
+        if not path.exists():
+            return None, False
+        return path.open("rb"), False
+    try:
+        return path.open("rb"), True
+    except FileNotFoundError:
+        from ..user_space import read_packed_run_file
+
+        packed = read_packed_run_file(path)
+        if packed is None:
+            return None, False
+        return io.BytesIO(packed), False
+
+
 # LLM: with保证正常/异常关闭；没有整文件读取，通用换行也不把NEL/U+2028/U+2029当边界。
 # 函数用途: 按消费方原换行合同流式提供索引字节。
 def _iter_index_lines(
     path: Path, *, universal_newlines: bool = False, mark: list[int] | None = None,
 ) -> Iterator[tuple[int, bytes | str]]:
-    with path.open("rb") as handle:
-        handle.seek(_verified_mark_offset(handle, mark))
+    opened, has_fd = _open_index_stream(path)
+    if opened is None:
+        return
+    with opened as handle:
+        handle.seek(_verified_mark_offset(handle, mark) if has_fd else 0)
         lines = _universal_index_lines(handle) if universal_newlines else handle
         yield from enumerate(lines, start=1)
 

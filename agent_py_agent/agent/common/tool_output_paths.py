@@ -357,15 +357,29 @@ def _finish_historical_discovery(root, state, *, validate=True):
     if validate:
         state.read()
     if state.result is None:
+        from ..user_space import packed_run_tool_output_index_paths
+
         # 每组内的目录深度相同。按原路径组件排序，只在发布时构造 Path，避免续读游标保留组件缓存。
         groups = sorted(state.paths, key=lambda group: (group.parent.name == "tasks", group))
-        paths = (
+        loose_paths = [
             Path(os.path.join(resolved, "index.jsonl"))
             for group in groups
             for _, resolved in sorted(state.paths[group], key=lambda pair: Path(pair[0]))
+        ]
+        packed_paths = packed_run_tool_output_index_paths(root)
+        run_paths = sorted(
+            (
+                p for p in (*loose_paths, *packed_paths)
+                if len(p.parents) > 5 and p.parents[5].name == "runs"
+            ),
+            key=lambda p: (p.parents[4].name, p.parents[3].name),
         )
+        task_paths = [
+            p for p in loose_paths
+            if len(p.parents) <= 5 or p.parents[5].name != "runs"
+        ]
         state.result = _HistoricalIndexPaths(
-            dict.fromkeys(paths), root, state,
+            dict.fromkeys((*run_paths, *task_paths)), root, state,
         )
     check_tool_output_index_deadline()
     return state.result
@@ -391,11 +405,16 @@ def tool_output_index_paths_for_lookup(
     if include_history:
         owner = owner.expanduser().resolve(strict=False)
     sealed = sealed_tool_output_index_paths_in(owner)
-    history = (
-        (path for path in historical_tool_output_index_paths(Path(root))
-         if os.path.lexists(os.path.dirname(os.fspath(path))))
-        if include_history else ()
-    )
+    if include_history:
+        from ..user_space import packed_run_tool_output_index_paths
+
+        packed = frozenset(packed_run_tool_output_index_paths(Path(root)))
+        history = (
+            path for path in historical_tool_output_index_paths(Path(root))
+            if os.path.lexists(os.path.dirname(os.fspath(path))) or path in packed
+        )
+    else:
+        history = ()
     return tuple(dict.fromkeys((*sealed, owner / "index.jsonl", *history)))
 
 

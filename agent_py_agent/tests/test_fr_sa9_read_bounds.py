@@ -145,7 +145,14 @@ def test_inventory_exactly_at_budget_then_one_more_and_nonempty_tool_output(tmp_
     monkeypatch.setattr(run_dir_pack, "_UNIT_MAX_ENTRIES", 64)
     marker = root / "work/blobs/tool_outputs/index.jsonl"
     marker.write_text('{"event":"kept"}\n')
-    assert _walk(root) is None and marker.read_text() == '{"event":"kept"}\n'
+    assert _walk(root) == (
+        {"", "work", "work/blobs", "work/blobs/tool_outputs"},
+        {"work/state.json", "work/run_workspace.json", "work/blobs/tool_outputs/index.jsonl"},
+        set(),
+    )
+    extra = root / "work/blobs/tool_outputs/notes.txt"
+    extra.write_text("unrecognized\n")
+    assert _walk(root) is None and extra.read_text() == "unrecognized\n"
 
 
 def test_non_directory_catalog_path_is_not_a_complete_empty_archive(fixture):

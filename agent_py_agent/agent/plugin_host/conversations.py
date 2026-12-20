@@ -502,6 +502,14 @@ class ConversationDomain:
 _MARKER_SCHEMA = "plugin_thread_delete.v1"
 _INDEX_NAME = re.compile(r"[0-9a-f]{64}\.json")
 _SHARDS = tuple(f"{value:02x}" for value in range(256))
+_NODE_STORE_NAMES = frozenset((
+    ".nodes.sqlite3",
+    ".nodes.sqlite3-wal",
+    ".nodes.sqlite3-shm",
+    ".nodes.sqlite3-journal",
+    ".nodes.sqlite3.generation.lock",
+    ".nodes.sqlite3.lock",
+))
 
 
 def _parts(root, path):
@@ -703,6 +711,18 @@ def _delete_index_bucket(root, parts, required_prefix, budget, read_budget):
                         budget, emptied = _delete_index_bucket(root, (*parts, name), "", budget, read_budget)
                         if not emptied:
                             return budget, False
+                        continue
+                    if name in _NODE_STORE_NAMES:
+                        if not budget:
+                            return budget, False
+                        if not name.endswith(".lock"):
+                            from ..runtime_db.recovery_guard import runtime_db_generation_guard
+
+                            with runtime_db_generation_guard(root.joinpath(*parts, ".nodes.sqlite3"), exclusive=True):
+                                _unlink(root, (*parts, name))
+                        else:
+                            _unlink(root, (*parts, name))
+                        budget -= 1
                         continue
                 if _INDEX_NAME.fullmatch(name) is None or (
                     required_prefix is not None and not name.startswith(required_prefix)

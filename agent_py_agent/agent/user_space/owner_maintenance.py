@@ -768,6 +768,8 @@ def _only_source_recheck(marker: dict[str, Any]) -> bool:
     return (not marker.get('retention_scan_partial')
             and not storage.get('capacity_maintenance_deferred') and not storage.get('capacity_source_cursor')
             and not (storage.get('candidate_read_index') or {}).get('pending')
+            and not any(isinstance(storage.get(step), dict) and storage[step].get('pending') is True
+                        for step in ('turn_file_pack', 'wake_ledger_pack', 'task_record_pack'))
             and not any((marker.get(key) or {}).get('partial') for key in
                         ('derived_records_pruned', 'local_store_events_maintenance', 'daily_archive_locks',
                          'run_workspace_locks')))
@@ -2377,7 +2379,9 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
         quota_only = False
     candidate_index = storage.get('candidate_read_index')
     if (storage.get('capacity_maintenance_deferred') or storage.get('capacity_source_cursor')
-            or isinstance(candidate_index, dict) and candidate_index.get('pending') is True):
+            or isinstance(candidate_index, dict) and candidate_index.get('pending') is True
+            or any(isinstance(storage.get(step), dict) and storage[step].get('pending') is True
+                   for step in ('turn_file_pack', 'wake_ledger_pack', 'task_record_pack'))):
         quota_only = False
     if (storage.get('retention_deletion_safe') is False
             and previous.get('apply_outcome') == 'applied' and not previous.get('legal_hold')

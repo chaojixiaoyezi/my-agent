@@ -140,22 +140,22 @@ def test_settled_real_runs_retire_or_pack_by_their_workspace_link_and_survive_ro
     old_before = {root: _bodies(root) for root in old_roots}
     wiring.finish(ctx)
     ((job_a, run_a, a), (job_b, run_b, b)), _ = _real_runs(env, tmp_path, 2)
-    # a：留存回收工具输出后只剩两层空目录（纯骨架）；b：一次工具调用的索引还在（不是骨架，只退锁）。
+    # a：调过工具（含工具索引）整目录打包；b：带交付物 output/report.md（不是骨架，只退锁）。
     (a / "work" / "blobs" / "tool_outputs").mkdir(mode=0o700, parents=True)
     os.chmod(a / "work" / "blobs", 0o700)
-    index = b / "work" / "blobs" / "tool_outputs"
-    index.mkdir(mode=0o700, parents=True)
-    (index / "index.jsonl").write_text('{"tool_call_id": "synthetic"}\n')
-    (index / "index.jsonl.lock").touch(mode=0o600)
+    (a / "work" / "blobs" / "tool_outputs" / "index.jsonl").write_text('{"tool_call_id": "synthetic"}\n')
+    (a / "work" / "blobs" / "tool_outputs" / "index.jsonl.lock").touch(mode=0o600)
+    deliverable = b / "output"
+    deliverable.mkdir(mode=0o700, parents=True, exist_ok=True)
+    (deliverable / "report.md").write_text("synthetic report\n")
     layout_a, bodies_b, locks_b = _layout(a), _bodies(b), _locks(b)
-    assert len(locks_b) == 9
+    assert len(locks_b) == 8
     answers = _readers(env, [(run_a, a)])
-    # 宽限之后的下一次日常维护：a 整目录打包，b 退 6 把锁（state.json、timeline.jsonl 两把与索引锁留下）。
+    # 宽限之后的下一次日常维护：a 整目录打包，b 退 6 把锁（state.json、timeline.jsonl 两把留下）。
     receipt = _maintain(env, now=NOW + timedelta(days=1))
     assert receipt["packed_runs"] == 1 and receipt["retired"] == 6 and not a.exists(), receipt
     assert _bodies(b) == bodies_b
-    assert _locks(b) == ["work/blobs/tool_outputs/index.jsonl.lock", "work/state.json.lock",
-                         "work/timeline.jsonl.lock"]
+    assert _locks(b) == ["work/state.json.lock", "work/timeline.jsonl.lock"]
     assert {root: _bodies(root) for root in old_roots} == old_before
     # 回退：真实 export-back --all 交接回旧代；1117 另做离线转换。
     assert wiring.main(["storage", "export-back", "--all"]) == 0
@@ -288,12 +288,8 @@ def test_a_run_is_settled_only_by_the_store_its_identity_names(tmp_path, monkeyp
 
 @pytest.mark.parametrize("channel", CHANNELS)
 def test_a_tool_run_packs_after_the_tool_output_lane_leaves_its_skeleton(tmp_path, monkeypatch, channel):
-    """SA-11（主控 12-18 06:5x）：调过工具的运行，要等本户工具输出留存期（tool_output_days，默认 30 天）满、工具输出
-    被收走，才成纯骨架。运行页回看的天数取同一个留存期加宽限，那时这轮还在页里，照样整目录打包。
-    红（3e5964612）：只回看 7 天，工具输出收走以后这轮再没被看到，8 份正文和 2 把锁一直留着。"""
-    from agent_py_agent.agent.memory_archive.tool_output_retention import (
-        OWNER_TOOL_OUTPUT_RETENTION_DAYS,
-    )
+    """ag21：调过工具的运行结案过宽限后的下一次 owner 维护即整目录打包，不再等 7-8 天或留存期满；原索引字节可从月段读回。"""
+    from agent_py_agent.agent.user_space.run_dir_pack import read_packed_run_file
 
     ctx, env, wiring = _toy_env(tmp_path, monkeypatch, channel)
     wiring.finish(ctx)
@@ -301,11 +297,8 @@ def test_a_tool_run_packs_after_the_tool_output_lane_leaves_its_skeleton(tmp_pat
     outputs = root / "work" / "blobs" / "tool_outputs"
     outputs.mkdir(mode=0o700, parents=True)
     os.chmod(root / "work" / "blobs", 0o700)
-    (outputs / "index.jsonl").write_text('{"tool_call_id": "synthetic"}\n')
+    index_path = outputs / "index.jsonl"
+    index_path.write_text('{"tool_call_id": "synthetic"}\n')
     first = _maintain(env, now=NOW + timedelta(days=1))
-    # 工具输出还在：不是骨架，只退 6 把锁。
-    assert first["packed_runs"] == 0 and first["retired"] == 6 and root.exists(), first
-    # 留存期满，工具输出 lane 收走正文，留下两层空目录（同 a 的骨架）。
-    (outputs / "index.jsonl").unlink()
-    later = _maintain(env, now=NOW + timedelta(days=OWNER_TOOL_OUTPUT_RETENTION_DAYS + 2))
-    assert later["packed_runs"] == 1 and not root.exists(), later
+    assert first["packed_runs"] == 1 and not root.exists(), first
+    assert read_packed_run_file(index_path) == b'{"tool_call_id": "synthetic"}\n'

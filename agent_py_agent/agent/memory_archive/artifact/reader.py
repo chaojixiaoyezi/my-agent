@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import codecs
 import hashlib
+import io
 import json
 import os
 import stat
@@ -275,16 +276,27 @@ class _ArtifactSourceScan:
         self.owner_digests = digests
         self.owner_witness = witness
 
-    def refresh(self, root, trusted_root, path):
+    def refresh(self, root, trusted_root, path, *, packed_map=None, packed_error=""):
         check_tool_output_index_deadline()
         before = _index_path_generation(path)
         digest = self.owner_digests.get(path)
         observation = (before, digest)
         if self.observations.get(path) == observation:
             return
+        if before is None and packed_error and _is_under_allowed_root(path, root):
+            self.records.pop(path, None)
+            self.errors[path] = packed_error
+            self.observations[path] = observation
+            return
         query = replace(self.query, open_errors=[])
-        rows = (_index_records(path, query, root=root, trusted_root=trusted_root)
-                if _is_under_allowed_root(path, root) else [])
+        rows = (
+            _index_records(
+                path, query, root=root, trusted_root=trusted_root,
+                packed_map=packed_map if before is None else None,
+            )
+            if _is_under_allowed_root(path, root)
+            else []
+        )
         if _index_path_generation(path) != before:
             raise ToolOutputIndexLookupTimeout
         # 段内按当前清单验摘要，发表前再确认它仍属于本轮清单。
@@ -304,8 +316,27 @@ class _ArtifactSourceScan:
 
     def scan(self, root, trusted_root, paths, position_name):
         position = getattr(self, position_name)
+        packed_map = None
+        packed_error = ""
+        missing = [
+            paths[idx]
+            for idx in range(position, len(paths))
+            if self.observations.get(paths[idx]) != (None, self.owner_digests.get(paths[idx]))
+            and _is_under_allowed_root(paths[idx], root)
+            and not os.path.lexists(paths[idx])
+        ]
+        if missing:
+            from ...user_space import read_packed_run_files
+
+            try:
+                packed_map = read_packed_run_files(missing)
+            except OSError as exc:
+                packed_error = f"{type(exc).__name__}: {exc}"
         while position < len(paths):
-            self.refresh(root, trusted_root, paths[position])
+            self.refresh(
+                root, trusted_root, paths[position],
+                packed_map=packed_map, packed_error=packed_error,
+            )
             position += 1
             setattr(self, position_name, position)
 
@@ -671,9 +702,17 @@ def _read_registered_artifact(
 ) -> dict[str, Any]:
     path, artifact_ref = read.path, read.request.artifact_ref
     try:
-        descriptor = _open_registered_leaf(read, path, observed=observed)
-        with os.fdopen(descriptor, "rb") as handle:
-            raw_bytes = handle.read()
+        try:
+            descriptor = _open_registered_leaf(read, path, observed=observed)
+            with os.fdopen(descriptor, "rb") as handle:
+                raw_bytes = handle.read()
+        except FileNotFoundError:
+            from ...user_space import read_packed_run_file
+
+            packed_raw = read_packed_run_file(path)
+            if packed_raw is None:
+                raise
+            raw_bytes = packed_raw
         raw_digest = hashlib.sha256(raw_bytes).hexdigest()
         key = str(read.root), str(path), raw_digest, str(read.record.get("sha256") or "")
         cached = _INLINE_ARTIFACT_CACHE.get(key)
@@ -774,7 +813,24 @@ def _read_blob_artifact(read, payload):
     artifact_ref = read.request.artifact_ref
     try:
         path, expected, hashes = _blob_metadata(read, payload)
-        descriptor = _open_registered_leaf(read, path)
+        try:
+            descriptor = _open_registered_leaf(read, path)
+        except FileNotFoundError:
+            from ...user_space import read_packed_run_file
+
+            packed_blob = read_packed_run_file(path)
+            if packed_blob is None:
+                raise
+            blob_stream = io.BytesIO(packed_blob)
+            index = _build_blob_index(blob_stream, expected, hashes)
+            if (
+                index.total_bytes != len(packed_blob)
+                or payload.get("size_bytes") != index.total_bytes
+                or payload.get("total_chars") != index.total_chars
+            ):
+                raise _ArtifactHashMismatch("artifact blob dimensions or opened file changed") from None
+            result = _blob_content_result(blob_stream, index, read.request, expected)
+            return _verified_read_result(read, payload, expected, index.total_bytes, result)
         with os.fdopen(descriptor, "rb") as handle:
             before = _blob_stat_signature(os.fstat(handle.fileno()))
             key = (str(read.root), str(path), *before, expected, hashes)
@@ -1349,12 +1405,26 @@ class _ArtifactIndexSource:
 
 # LLM: 每次先安全打开再复用解析；逻辑负命中不入LRU，同名记录仍全留给scope裁决，物理别名沿原扫描。
 # 函数用途: 定位索引候选而不缓存无关历史，保留完整读盘和严格解码错误合同。
-def _index_records(index_path: Path, query: _ArtifactIndexQuery | None = None, *, root: Path | None = None, trusted_root: Path | None = None) -> list[_ArtifactIndexCandidate]:
+def _index_records(
+    index_path: Path, query: _ArtifactIndexQuery | None = None, *,
+    root: Path | None = None, trusted_root: Path | None = None,
+    packed_map: dict[Path, bytes] | None = None,
+) -> list[_ArtifactIndexCandidate]:
     source = _ArtifactIndexSource(trusted_root or root, index_path, index_path.relative_to(root).parts) if root is not None else index_path
     if query is None:
         _validate_artifact_index_file(source)
         return []
     records: list[_ArtifactIndexCandidate] = []
+    if packed_map is not None:
+        packed = packed_map.get(index_path)
+        if packed is None:
+            return []
+        for _, record in iter_decoded_tool_index_objects(_OpenArtifactIndex(io.BytesIO(packed))):
+            check_tool_output_index_deadline()
+            candidate = _artifact_index_candidate(record, query)
+            if candidate is not None:
+                records.append(candidate)
+        return records
     try:
         literal_ref = query.artifact_ref if query.resolved_ref is None and not query.physical_only else None
         rows, by_literal = _parsed_artifact_index(
@@ -1368,7 +1438,21 @@ def _index_records(index_path: Path, query: _ArtifactIndexQuery | None = None, *
             if candidate is not None:
                 records.append(candidate)
     except FileNotFoundError:
-        return []
+        from ...user_space import read_packed_run_file
+
+        try:
+            packed = read_packed_run_file(index_path)
+        except OSError as exc:
+            query.open_errors.append(f"{type(exc).__name__}: {exc}")
+            return []
+        if packed is None:
+            return []
+        for _, record in iter_decoded_tool_index_objects(_OpenArtifactIndex(io.BytesIO(packed))):
+            check_tool_output_index_deadline()
+            candidate = _artifact_index_candidate(record, query)
+            if candidate is not None:
+                records.append(candidate)
+        return records
     except OSError as exc:
         query.open_errors.append(f"{type(exc).__name__}: {exc}")
         return []

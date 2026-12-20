@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import re
@@ -124,7 +125,12 @@ def _stream_index_rows(root: Path, wanted: tuple[str, ...]) -> Iterator[dict[str
     try:
         handle = path.open("rb")
     except FileNotFoundError:
-        return
+        from ..user_space import read_packed_run_file
+
+        packed = read_packed_run_file(path)
+        if packed is None:
+            return
+        handle = io.BytesIO(packed)
     with handle:
         yield from filter(None, (_index_line_row(raw, needles) for raw in handle))
 
@@ -210,13 +216,29 @@ def _scoped_tool_index_rows(
     prescreen = _scope_prescreen_pattern(scope)
     paths = (tool_output_index_paths_for_lookup(workspace) if index_paths is None else
              tool_output_index_paths_for_lookup(workspace, index_paths=index_paths))
+    packed_map: dict[Path, bytes] = {}
+    if index_paths is None:
+        missing = [p for p in paths if not os.path.lexists(p)]
+        if missing:
+            from ..user_space import read_packed_run_files
+
+            packed_map = read_packed_run_files(missing)
+    literal = _single_scope_literal(scope)
     for path in paths:
         mark = (marks or {}).get(str(path))
         if index_paths is not None and mark != [0, 0, 0] and not path.exists():
             raise FileNotFoundError(path)
+        packed_bytes = packed_map.get(path)
+        if packed_bytes is not None:
+            yield from (
+                row for _, text in iter_prescreened_tool_index_lines(
+                    packed_bytes, prescreen, universal_newlines=True,
+                )
+                if (row := _json_line(text)) and _matches_scope(row, scope)
+            )
+            continue
         if mark is None and _unchanged_since(path, modified_since_ns):
             continue
-        literal = _single_scope_literal(scope)
         verified = _verified_scope_index_rows(workspace, path, literal, mark) if literal else None
         if verified is not None:
             yield from (row for row in verified if _matches_scope(row, scope))

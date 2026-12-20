@@ -114,6 +114,8 @@ def promote_current_conversation_task(
         or getattr(current, "prompt", "")
         or task_id
     ).strip()
+    from .models import TASK_LINK_PACK_ORIGIN
+
     bind_options = _promotion_bind_options(agent, current, thread_id)
     try:
         link = store.tasks.bind(
@@ -129,6 +131,7 @@ def promote_current_conversation_task(
                     attrs.get(CONVERSATION_CANCELLATION_SCOPE_ATTR) or "foreground"
                 ),
             },
+            pack_origin=TASK_LINK_PACK_ORIGIN,
             **bind_options,
         )
     except Exception:

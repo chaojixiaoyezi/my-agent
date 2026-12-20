@@ -1891,8 +1891,8 @@ def rotate_committed_transcript(
         'hot_base': 0, 'segment_count': 0, 'cold_message_count': 0,
         'index': None, 'chain_sha256': hashlib.sha256(b'').hexdigest(),
     }
-    index = ImmutableJsonIndex(path.parent, ('archive', thread.thread_id, 'index'))
-    with path.open('rb') as handle:
+    index = ImmutableJsonIndex(path.parent, ('archive', thread.thread_id, 'index'), durable_nodes=True)
+    with index.write_batch(), path.open('rb') as handle:
         old_source = _descriptor_generation(handle)
         old_frontier = _transcript_frontier(handle, through)
         _stage_transcript_segments(
