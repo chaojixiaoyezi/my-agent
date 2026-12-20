@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..common.hot_json import json_value_type
 from ..common.json_io import locked_json_path, write_private_text_file_if_changed_unlocked
 
 
@@ -352,14 +353,14 @@ def _payload_lengths(payload: Any) -> tuple[int, int]:
                 encoding_error = exc.with_traceback(None)
 
 
-# LLM: 只读精确内置类型，不调用自定义转换或比较；返回JSON UTF8保守上界，未知/环/深树/超限仅退回原流式口径，不拒绝输入。
+# LLM: 只读精确内置类型及等价 JSON 容器，不调用自定义转换或比较；返回JSON UTF8保守上界，未知/环/深树/超限仅退回原流式口径，不拒绝输入。
 # 函数用途: 证明一次直接编码的副本有界；按最坏转义、分隔符和数字长度计量，不序列化正文或修改容器。
 def _bounded_json_size(
     payload: Any, remaining: int, active: set[int] | None = None, depth: int = 0,
 ) -> int | None:
     if remaining < 0 or depth >= _SMALL_JSON_MAX_DEPTH:
         return None
-    kind = type(payload)
+    kind = json_value_type(payload)
     if kind is str:
         size = 6 * len(payload) + 2
         return size if size <= remaining else None
@@ -382,7 +383,7 @@ def _bounded_json_container_size(
 ) -> int | None:
     active = set() if active is None else active
     identity = id(payload)
-    is_dict = type(payload) is dict
+    is_dict = json_value_type(payload) is dict
     size = 2 + (6 if is_dict else 2) * len(payload)
     if identity in active or size > remaining:
         return None
@@ -417,7 +418,7 @@ def _structured_overhead(payload: Any) -> int:
 #   不影响任何状态机）。字典按插入顺序折入：内容同序必同摘要，键序不同只是多算一次，方向安全。
 # 函数用途: 计算一个 JSON 值的内容摘要（64 位整数）；不能证明与编码一一对应时返回 None（宁慢勿错）。
 def _item_length_fingerprint(value: Any) -> int | None:
-    kind = type(value)
+    kind = json_value_type(value)
     if kind is str:
         return hash(value)
     if kind is bool or value is None:
@@ -500,7 +501,7 @@ def _encode_element_lengths(item: Any) -> tuple[int, int] | None:
         return None
     if isinstance(item, str):
         return _json_string_lengths(item)
-    kind = type(item)
+    kind = json_value_type(item)
     if kind is list or kind is tuple:
         return _composed_sequence_lengths(item, False)
     if kind is dict:
@@ -521,7 +522,7 @@ def _json_string_lengths(value: str) -> tuple[int, int]:
 #   use_cache=True 表示"本层直接子项记账"；容器值直接下钻一层，由下一层子项记账。
 # 函数用途: 顶层合成分派；返回 (字符数, UTF8字节数)，不能安全合成时返回 None。
 def _composed_lengths(payload: Any) -> tuple[int, int] | None:
-    kind = type(payload)
+    kind = json_value_type(payload)
     if kind is list or kind is tuple:
         return _composed_sequence_lengths(payload, True)
     if kind is dict:
@@ -586,7 +587,7 @@ def _required_mapping_entry_lengths(mapping: dict, key: object, use_cache: bool)
 
 # 函数用途: 一个字典值的编码长度：序列/字典继续合成，str 与标量独立编码，超大/未知对象放弃合成。
 def _composed_value_lengths(value: Any, use_cache: bool) -> tuple[int, int] | None:
-    kind = type(value)
+    kind = json_value_type(value)
     if kind is list or kind is tuple:
         return _composed_sequence_lengths(value, use_cache)
     if kind is dict:

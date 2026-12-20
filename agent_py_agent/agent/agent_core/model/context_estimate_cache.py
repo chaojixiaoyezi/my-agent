@@ -19,6 +19,7 @@ class ContextEstimateMemo:
         self._prompt_revision = 0
         self._inflight = {}
         self._prompt_projection = None
+        self._ir_projection = None
         self._native_surface = None
         self._inline_batch = None
         self._inline_pending = {}
@@ -34,6 +35,7 @@ class ContextEstimateMemo:
             self._prompt_revision += 1
             self._last = None
             self._prompt_projection = None
+            self._ir_projection = None
             self._native_surface = None
             self._inline_batch = None
             self._inline_pending.clear()
@@ -42,7 +44,7 @@ class ContextEstimateMemo:
     def forget_context(self):
         """不可缓存的新输入释放旧投影；在途等待照常完成，但不重新发表过时代次。"""
         with self._lock:
-            self._last = self._prompt_projection = None
+            self._last = self._prompt_projection = self._ir_projection = None
             self._revision += 1
             self._prompt_revision += 1
 
@@ -84,6 +86,15 @@ class ContextEstimateMemo:
         with self._lock:
             if not self._closed and revision == self._prompt_revision:
                 self._prompt_projection = projection
+
+    def ir_projection(self):
+        with self._lock:
+            return self._ir_projection
+
+    def remember_ir_projection(self, projection):
+        with self._lock:
+            if not self._closed:
+                self._ir_projection = projection
 
     def native_surface_fingerprint(self, key):
         with self._lock:

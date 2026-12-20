@@ -843,10 +843,12 @@ def project_live_native_request(agent: object, params: object, prompt: str) -> T
 
 def _complete_live_wire_projection(agent, params, projection, history, forwarded, *, request_options=_UNRESOLVED_WIRE_OPTIONS):
     from ..tool_ir_history import project_native_provider_messages
+    from .context_estimate_cache import estimate_memo_for
 
     messages = project_native_provider_messages(
         history, prior_messages=getattr(params, "provider_history_messages", None),
         tool_context=getattr(params, "tool_context", None), forwarded_guidance=forwarded, copy_prior=False,
+        memo=estimate_memo_for(params),
     )
     return bind_native_request_wire(
         agent, params, fast_replace(projection, messages=messages, wire_view=None), request_options=request_options,
