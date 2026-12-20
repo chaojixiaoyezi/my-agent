@@ -2766,6 +2766,14 @@ def _stop_queue_report(paths, scope, limit, *, deadline=None):
     from .recovery_pending_index import projection_key
     from .request_active_index import read_active_shards, wake_active_index_after_failure
 
+    # 精确停止只可选中这一个请求。直接核原件与归属，不能因同 owner 其他会话繁忙而遍历整个分片。
+    turn = _steer_expected_turn_id(scope)
+    if turn and not scope.metadata.get("target_thread_id") and scope.metadata.get("stop_scope") != "session":
+        name = projection_key(turn) + ".json"
+        pending, processing = paths.inbox / name, paths.processing / name
+        if _spool_folder_absent(pending) is True and _spool_folder_absent(processing) is False:
+            record, certain = _stop_queue_original(paths, processing, scope)
+            return [record] if record is not None else [], certain, None
     folders = (paths.inbox, paths.processing)
     shards = _stop_queue_shards(scope)
     index = (read_active_shards(paths.inbox, shards, limit=limit, include_pending=True, include_cold=True,
@@ -4420,9 +4428,14 @@ def _interrupt_task_registry_record(owner_agent: object, task_id: str) -> None:
 
 # 同时进行的停止整树清理上限（个）：清理可在重做窗口里跑到 90 s，池按需长到此数，满了才排队。
 _STOP_CLEANUP_WORKERS_COUNT = 128
-# S4-1：停止清理改由常驻守护池执行，不再每次停止新建线程（负载下约占全部线程创建的 8%）；空闲工位按池的
-#   空闲超时退役。清理是否结束仍由 run_tracked_cleanup 在作业里登记，与线程何时退出无关。
-_STOP_CLEANUPS = DurableDaemonThreadPoolExecutor(max_workers=_STOP_CLEANUP_WORKERS_COUNT, thread_name_prefix="stop-cleanup")
+# 同批清理复用有界池，排空即退。清理结果由 run_tracked_cleanup 在作业里登记。
+_STOP_CLEANUPS = DurableDaemonThreadPoolExecutor(
+    max_workers=_STOP_CLEANUP_WORKERS_COUNT, thread_name_prefix="stop-cleanup", idle_timeout_seconds=0)
+
+
+def submit_stop_publication(operation):
+    """首送复用原有界清理池，不能占用下一次停止的 HTTP 席位。"""
+    return _STOP_CLEANUPS.submit(Context().run, operation)
 
 
 # 函数用途: 在池工位上跑一次整树清理；期间把工位线程名改成 cancel-<请求>，栈转储里仍认得出是哪个停止。

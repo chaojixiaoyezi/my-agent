@@ -39,6 +39,24 @@ def gateway_worker_idle_timeout(config) -> float:
     return threading.TIMEOUT_MAX if seconds == 0 else seconds
 
 
+def _take_until_drained(executor_ref, queue, credit):
+    """非驻留工位不登记等待者。与 submit 共用原退役临界区，避免并发入队时遗漏最后一个任务。"""
+    try:
+        return queue.get_nowait() if credit is None else queue.get_after_worker_start(credit)
+    except Empty:
+        executor = executor_ref()
+        if executor is None:
+            return None
+        with executor._shutdown_lock:
+            try:
+                return queue.get_nowait()
+            except Empty:
+                # 关停前入队的工作仍须取完。关停后线程集合留给 shutdown 的 join。
+                if not executor._shutdown:
+                    executor._threads.discard(threading.current_thread())
+                return None
+
+
 # LLM: 持久池工位循环：取项执行，空闲到期时在 _shutdown_lock 内判定退役（不超过核心数不退；S4-1i 常驻核心池的弹性工位按节拍逐个退役），关停时走标准哨兵退场。
 # 函数用途: 运行持久守护池的一个工位线程直到退役或关停。
 def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, idle_timeout, startup_credit=None):
@@ -61,7 +79,12 @@ def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, i
     try:
         while True:
             try:
-                if startup_credit is None:
+                if idle_timeout == 0:
+                    item = _take_until_drained(executor_ref, queue, startup_credit)
+                    startup_credit = None
+                    if item is None:
+                        return
+                elif startup_credit is None:
                     item = queue.get_nowait()
                 else:
                     credit, startup_credit = startup_credit, None

@@ -1967,9 +1967,9 @@ def _runner_session_write_is_stale(
         return False
     session_status = str(session.get("status") or "").strip().lower()
     if task_status == TaskStatus.CANCELLED.value and session_status in {'completed', 'failed'}:
-        from ...runner_session_liveness import runner_session_matches_stop
+        from ...runner_session_liveness import cancelled_runner_accepts_exit
 
-        if runner_session_matches_stop(payload, session):
+        if cancelled_runner_accepts_exit(payload, session):
             return False
     return not (
         task_status == TaskStatus.DONE.value

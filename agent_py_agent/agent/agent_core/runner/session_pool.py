@@ -438,9 +438,9 @@ def _runner_session_update_is_stale_for_terminal_task(
     if status not in SUBAGENT_RECOVERY_CLOSED_STATUSES:
         return False
     if status == TaskStatus.CANCELLED.value and requested_status in {'completed', 'failed'} and session is not None:
-        from ...subagents.runner_session_liveness import runner_session_matches_stop
+        from ...subagents.runner_session_liveness import cancelled_runner_accepts_exit
 
-        if runner_session_matches_stop(task, session):
+        if cancelled_runner_accepts_exit(task, session):
             return False
     return not (
         status == TaskStatus.DONE.value

@@ -2008,30 +2008,56 @@ class _RequestDispatcher:
     #   恢复扫描；两本账里还有记录时按各自下一条到期时刻醒来，取与全量扫描剩余时间的最小者。全量扫描节流与退避不变。
     # 函数用途: 恢复扫描车道的一步，按 due 账、停止义务与恢复节流中最早的到期时刻等待。
     def _schedule_stop_proofs(self, wake):
-        """每代只投一页，待证身份始终归原磁盘账。队满只退到下个原节拍。"""
-        from ..agent.gateway_parts.stop_convergence import due_stop_obligations
+        """收尾段串行消费，首送按既有停止车道宽度推进，互不等对方退出。"""
+        from ..agent.gateway_parts.control_operation_service import drain_stop_obligations
+        from ..agent.gateway_parts.control_service import submit_stop_publication
+        from ..agent.gateway_parts.http_lanes import http_stop_lane_workers
+        from ..agent.gateway_parts.stop_convergence import due_stop_batches
 
+        publishing = self.__dict__.setdefault('_stop_publications', {})
+        for key, job in tuple(publishing.items()):
+            if job.done():
+                del publishing[key]
+                job.result()
         previous = self.__dict__.get('_stop_proof_flight')
-        if previous is not None:
-            if not previous.done():
-                return None
+        if previous is not None and previous.done():
             self._stop_proof_flight = None
             if not previous.cancelled():
                 previous.result()
+            previous = None
         binding = getattr(getattr(self, 'context', None), 'stop_lane_binding', None)
         if binding is not None and not binding.done():
             return GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
         router = binding.result() if binding is not None else None
         if router is None or not router.stop_submission_open:
+            if publishing or previous is not None:
+                return None
             return self._drain_stop_obligations()
         remaining = self.__dict__.get('_stop_retry_at', 0.0) - time.monotonic()
         if remaining > 0:
             return remaining
-        page, wait = self._commit_background_segment(
-            lambda: due_stop_obligations(self.paths), watermark=_STOP_CONVERGENCE_SITE.context)
-        if not page:
+        fresh, page, wait = self._commit_background_segment(
+            lambda: due_stop_batches(self.paths), watermark=_STOP_CONVERGENCE_SITE.context)
+        if not fresh and not page:
             return wait
-        future = router.submit_stop_maintenance(self._drain_stop_obligations)
+        width = http_stop_lane_workers()
+        for key in fresh:
+            if len(publishing) >= width:
+                break
+            if key in publishing:
+                continue
+
+            def publish(operation_id=key):
+                return self._commit_background_segment(
+                    lambda: drain_stop_obligations(self.bootstrap_agent, self.paths, page=[operation_id]),
+                    watermark=_STOP_CONVERGENCE_SITE.context)
+
+            job = submit_stop_publication(publish)
+            publishing[key] = job
+            job.add_done_callback(lambda finished: wake.set())
+        if previous is not None or not page:
+            return None
+        future = router.submit_stop_maintenance(lambda: self._drain_stop_obligations(page))
         if future is None:
             return GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
         self._stop_proof_flight = future
@@ -2060,14 +2086,14 @@ class _RequestDispatcher:
 
     # LLM: S1-4：推进一页到期的停止义务（首次 POST 没在期限内收敛的 stop），返回距下一条到期义务的秒数。
     # 函数用途: 跑一页停止收敛，账空时返回 None；段失败时返回本段退避秒数。
-    def _drain_stop_obligations(self) -> float | None:
+    def _drain_stop_obligations(self, page=None) -> float | None:
         from ..agent.gateway_parts.control_operation_service import drain_stop_obligations
 
         backoff = self.__dict__.setdefault("_stop_convergence_backoff", LoopErrorBackoff())
         result: list[float | None] = [None]
 
         def drain() -> None:
-            result[0] = drain_stop_obligations(self.bootstrap_agent, self.paths)
+            result[0] = drain_stop_obligations(self.bootstrap_agent, self.paths, page=page)
 
         delay = self._run_segment(_STOP_CONVERGENCE_SITE, backoff, drain, lane=True)
         self._stop_retry_at = time.monotonic() + delay if delay else 0.0

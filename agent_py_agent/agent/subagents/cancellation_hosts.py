@@ -186,6 +186,11 @@ def escalate_exclusive_runner_stop(
     stop: FrozenRunnerStop, *, grace_seconds: float = 1.5, kill_grace_seconds: float = 1.5,
     sleep=time.sleep, now=time.monotonic,
 ) -> dict[str, object]:
+    steps = runner_stop_steps(stop, grace_seconds=grace_seconds, kill_grace_seconds=kill_grace_seconds, now=now)
+    return finish_runner_stops([steps], sleep=sleep, now=now)[0]
+
+
+def runner_stop_steps(stop: FrozenRunnerStop, *, grace_seconds=1.5, kill_grace_seconds=1.5, now=time.monotonic):
     signals = []
     if stop.report.get("status") != "cooperative_requested" or stop.pid <= 0 or not stop.birth_token.strip():
         return {"escalated": False, "signals": signals, "host_exited": False, "identity_confirmed": False}
@@ -200,20 +205,41 @@ def escalate_exclusive_runner_stop(
             return {**stop.report, "host_exited": False, "identity_confirmed": False}
 
     # 使用单调时钟有界等待；退出、PID 换代或身份未知时立即停止，不追踪新的执行。
-    def wait(seconds: float) -> dict[str, object]:
+    def wait(seconds: float):
         deadline = now() + max(0.0, seconds)
         while True:
             observed = observe()
             if observed.get("host_exited") is True or observed.get("identity_confirmed") is not True:
                 return observed
-            remaining = deadline - now()
-            if remaining <= 0:
+            if deadline <= now():
                 return observed
-            sleep(min(0.05, remaining))
+            yield deadline
 
+    return (yield from _escalate_runner(stop, observe, wait, signals, grace_seconds, kill_grace_seconds))
+
+
+def finish_runner_stops(steps, *, sleep=time.sleep, now=time.monotonic):
+    """一批宿主共用原观察节拍，按各自信号时刻保留完整宽限期。"""
+    pending = dict(enumerate(steps))
+    results = [None] * len(pending)
+    while pending:
+        nearest = math.inf
+        for index, step in tuple(pending.items()):
+            try:
+                nearest = min(nearest, next(step))
+            except StopIteration as done:
+                results[index] = done.value
+                del pending[index]
+        remaining = nearest - now()
+        if pending and remaining > 0:
+            sleep(min(0.05, remaining))
+    return results
+
+
+def _escalate_runner(stop, observe, wait, signals, grace_seconds, kill_grace_seconds):
     # 覆盖原持久取消的一次relay；超长/坏节拍也只等待有限预算，不能卡住控制入口。
     relay_wait = min(10.0, max(0.0, stop.relay_interval_seconds) + 0.5) if stop.relay_interval_seconds else 0.0
-    observed = wait(max(grace_seconds, relay_wait))
+    observed = yield from wait(max(grace_seconds, relay_wait))
     # 等待轮询只看原PID；预算到期才读一次规范退出回执，避免反复整文件读取。
     if stop.cleanup_unconfirmed and observed.get('host_exited') is not True:
         observed['tools_exit_confirmed'] = _original_tools_exit_confirmed(stop, observed)
@@ -239,5 +265,5 @@ def escalate_exclusive_runner_stop(
             observed["signal_error_type"] = type(exc).__name__
             break
         signals.append(signum)
-        observed = wait(timeout)
+        observed = yield from wait(timeout)
     return {**observed, "escalated": bool(signals), "signals": signals}

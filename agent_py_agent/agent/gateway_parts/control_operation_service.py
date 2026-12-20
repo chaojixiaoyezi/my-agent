@@ -821,7 +821,7 @@ def _admit_control_operation(agent, paths, command, scope, operation_id, operati
     if command.kind == "stop" and observed is None:
         # 只以原回执文件锁做首次创建 CAS，不在操作锁外执行取消或推进任何已有回执。
         # 先冻结本次目标；即使原锁持有者一直不退出，watcher 也只会补送这一代。
-        _record_waiting_stop(agent, paths, operation_id, operation_input, command, scope)
+        return _record_waiting_stop(agent, paths, operation_id, operation_input, command, scope)
     # 首次回执或准入预检尚未完成时等待原锁，避免把需要重投的提交交给只读对账。
     with gateway_control_operation_transition(paths, operation_id):
         return _execute_gateway_control_operation_locked(
@@ -856,6 +856,7 @@ def _record_waiting_stop(agent, paths, operation_id, operation_input, command, s
           gateway_post_action_commit_scope(action_committed=True)):
         _write_control_receipt(paths, operation_id, pending)
     note_stop_obligation(paths, operation_id, noted_at=_stop_deadline_origin(manifest) or receipt.updated_at)
+    return pending
 
 
 # 操作锁覆盖状态推进；重复请求沿已持久化的原回执恢复。
@@ -881,9 +882,8 @@ def _execute_gateway_control_operation_locked(
         try:
             if not existing:
                 return _execute_first_stop_locked(agent, paths, receipt, command, scope)
-            # 同 ID 重试只推进首次受理时冻结的目标。
+            # 同 ID 重放不与后台争抢首送。已过晚证期限的显式复核仍沿原合同。
             if (receipt.state != "physical_exit_unconfirmed" and receipt.stop_manifest is not None
-                    and "stop_requests" in receipt.stop_manifest and receipt.stop_manifest["acted"] is not None
                     and stop_handoff_available(paths, receipt)):
                 return receipt
             return _continue_stop_operation_locked(agent, paths, receipt)
@@ -1213,10 +1213,7 @@ def _begin_frozen_stop(agent, paths, receipt, scope, manifest, *, fence, deadlin
     return executing
 
 
-# 首次受理先保存可恢复的原代清单，再发布栅栏和 executing，最后才投递取消。
-#   子步骤锁期限到交原操作锁持有者核对已落盘清单，其他异常同样保留 executing 交给车道，
-#   不再永久写成 terminal_unknown；排队取消已提交但车道清理待确认，沿原 unknown 合同。
-# 函数用途: 执行一次 stop 的首次受理，并在 HTTP 期限内等待收敛。
+# 先保存可恢复的原代清单。后台从 prepared 开始发布栅栏并首送，不随当前会话切换目标。
 def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     from .stop_convergence import (
         STOP_FIRST_CONVERGENCE_WAIT_SECONDS,
@@ -1227,12 +1224,10 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
         note_stop_obligation,
         observe_stop_ptys,
         settle_stop_obligation,
+        stop_handoff_available,
         stop_targets_scope,
     )
 
-    backlogged = bool(http_lanes.http_lane_queued_requests())
-    # 首次准备草案只附加目标；展示线程随 executing 发布，保留原 prepared 的逐字段见证。
-    execution_receipt = _with_control_conversation_thread(agent, receipt, scope)
     effect_scope = _receipt_scope(receipt, scope.event_hub)
     now = time.monotonic()
     wait_until = now + _first_stop_wait_seconds(STOP_FIRST_CONVERGENCE_WAIT_SECONDS)
@@ -1243,16 +1238,16 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     ) if fence else None
     manifest = freeze_stop_manifest(
         agent, paths, effect_scope, prepare_fence=fence, queue_deadline=queue_deadline)
-    has_fence_targets = fence and _has_frozen_stop_targets(manifest)
-    keep_prepared = has_fence_targets or (fence and _has_incomplete_stop_inventory(manifest))
+    keep_prepared = fence and (_has_frozen_stop_targets(manifest) or _has_incomplete_stop_inventory(manifest))
     if keep_prepared:
-        # 负载下冻结可能耗尽首个 POST 的锁期限；原清单另给有界提交期限落盘，锁期限已尽时发表与首送交停止车道。
+        prepared = replace(receipt, stop_manifest=manifest)
         with (gateway_initial_write_path.set(gateway_control_operation_path(paths, receipt.operation_id)),
               gateway_post_action_commit_scope(action_committed=True)):
-            _stop_receipt_write(paths, replace(receipt, stop_manifest=manifest))
+            _stop_receipt_write(paths, prepared)
         note_stop_obligation(paths, receipt.operation_id, noted_at=manifest.get("stop_started_at", receipt.updated_at))
-        if gateway_request_remaining_seconds() == 0.0:
-            return replace(receipt, stop_manifest=manifest)
+        if stop_handoff_available(paths, prepared) or gateway_request_remaining_seconds() == 0.0:
+            return prepared
+    execution_receipt = _with_control_conversation_thread(agent, receipt, scope)
     with (nullcontext() if keep_prepared else
           gateway_initial_write_path.set(gateway_control_operation_path(paths, receipt.operation_id))):
         executing = _begin_frozen_stop(agent, paths, execution_receipt, effect_scope, manifest, fence=fence,
@@ -1297,18 +1292,6 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
     elif targets.partial:
         manifest["acted_partial"] = True
     acted = replace(executing, stop_manifest=manifest)
-    if has_fence_targets:
-        from .stop_convergence import (
-            settle_marked_queued_stops,
-            stop_handoff_available,
-            unproven_stop_convergence,
-        )
-
-        if stop_handoff_available(paths, acted, backlogged=backlogged):
-            # 同步发表已经取得原代取消标记的排队项，真实 runner 与四项证据由 stop 车道核证。
-            settle_marked_queued_stops(agent, paths, effect_scope, manifest)
-            return _converge_stop_locked(agent, paths, acted, result.to_dict(), wait_seconds=0.0, first=True,
-                                         observed=unproven_stop_convergence(manifest))
     return _converge_stop_locked(agent, paths, acted, result.to_dict(),
                                  wait_seconds=max(0.0, wait_until - time.monotonic()),
                                  first=True)
@@ -1363,11 +1346,15 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False, r
         # GET/保留扫描仅补登记；车道拿到原操作锁后才按磁盘清单恢复，绝不重新选择活跃目标。
         from .stop_convergence import restore_stop_obligation
 
-        restore_stop_obligation(paths, receipt.operation_id, noted_at=_stop_deadline_origin(manifest) or receipt.updated_at)
+        if not automatic:
+            restore_stop_obligation(paths, receipt.operation_id, noted_at=_stop_deadline_origin(manifest) or receipt.updated_at)
         if len(manifest["thread_ids"]) == 1 and not receipt.conversation_thread_id:
             receipt = replace(receipt, conversation_thread_id=manifest["thread_ids"][0])
         receipt = _begin_frozen_stop(agent, paths, receipt, scope, manifest, fence=True)
         if receipt.state != "executing":
+            return receipt
+        if automatic and receipt.stop_manifest.get("stop_attempts"):
+            # 栅栏已经按原执行轮通知整树。先让同批其他回合也中断传输，再做可能等待创建锁的资源清理。
             return receipt
         manifest = advanced = receipt.stop_manifest
     else:
@@ -1646,7 +1633,7 @@ def _converge_stop_locked(agent, paths, receipt, result, *, wait_seconds, first,
     _stop_receipt_write(paths, updated)
     if promoted:
         count_stop_outcome("late_promotions")
-    if not _stop_needs_drive(updated):
+    if not automatic and not _stop_needs_drive(updated):
         settle_stop_obligation(paths, receipt.operation_id)
     count_stop_outcome(f"{'first' if first else 'continued'}_{state}")
     if first:
@@ -1924,7 +1911,7 @@ def _legacy_stop_unconfirmed(paths, receipt):
 #   义务除外（不会"放弃→补登记"无界循环）。
 #   只等证明、本次复查没有改动回执的义务按兜底节拍退避（不晚于下一个期限），空载时每拍核证的条数随变化而不随未结义务数增长。
 # 函数用途: 推进一页到期的停止义务，返回距下一条到期义务的秒数（账空时 None）。
-def drain_stop_obligations(agent, paths) -> float | None:
+def drain_stop_obligations(agent, paths, *, page=None) -> float | None:
     from ..owner_scoped_pool import discovery_record_scope
     from .io import gateway_request_deadline_scope, gateway_request_remaining_seconds
     from .logging import _report_gateway_side_effect_error
@@ -1939,10 +1926,12 @@ def drain_stop_obligations(agent, paths) -> float | None:
 
     # 整拍共用收尾期限。已提交副作用仍有耐久回执，未处理的项保留原到期顺序。
     # 车道复核原 owner 只是维护，不是新入站：解析 owner 时不推进后台规划器看的 owner 活动时刻，不打断其空闲退避。
+    select_page = page is None
     with gateway_request_deadline_scope(_STOP_LANE_STEP_SECONDS, cleanup=True), discovery_record_scope():
-        page, wait = due_stop_obligations(paths)
-        if not page:
-            return wait
+        if select_page:
+            page, wait = due_stop_obligations(paths)
+            if not page:
+                return wait
         for operation_id in page:
             if not gateway_request_remaining_seconds():
                 break
@@ -1967,7 +1956,8 @@ def drain_stop_obligations(agent, paths) -> float | None:
                 abandon_stop_obligation(paths, operation_id)
                 count_stop_outcome("obligation_abandoned")
                 _report_gateway_side_effect_error("abandon_stop_obligation", operation_id, error)
-    return next_stop_obligation_seconds(paths)
+    # 外层已取页的调度器由完成事件唤醒，不必为每条首送重扫全部到期时刻。
+    return next_stop_obligation_seconds(paths) if select_page else None
 
 
 # 函数用途: 推进一条停止义务：True 表示已结清；False 表示按原节拍重试；浮点数表示只等证明且回执未变，值为下一个期限时刻。
@@ -2020,6 +2010,9 @@ def _advance_stop_obligation(agent, paths, operation_id) -> bool | float:
             updated = _continue_stop_operation_locked(agent, paths, receipt, automatic=True, recorded_exit=True)
         else:
             updated = _continue_stop_operation_locked(agent, paths, receipt, automatic=True)
+        if receipt.state == "prepared" and updated.state == "executing" and updated.stop_manifest["acted"] is None:
+            # 首送的第二段立即就绪，排在已登记的同批停止之后。
+            return time.time()
         if updated.state == "physical_exit_unconfirmed":
             mark_stop_obligation_state(paths, operation_id, _late_stop_proof_deadline(updated.stop_manifest),
                                        manifest=updated.stop_manifest)
@@ -2186,6 +2179,16 @@ def read_gateway_control_operation(
     return receipt
 
 
+def _stop_progress_message(receipt):
+    from .stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS
+
+    origin = _stop_deadline_origin(receipt.stop_manifest) if receipt.stop_manifest else receipt.updated_at
+    remaining = math.ceil(origin + STOP_CONVERGENCE_DEADLINE_SECONDS - time.time())
+    if remaining <= 0:
+        return "正在停止，已超过预计时间，仍在核实原目标是否退出。"
+    return f"正在停止，预计在 {remaining} 秒内确认退出。届时若仍未确认，系统会说明原因。"
+
+
 # LLM: HTTP/TUI/adapter共用此投影；operation_id仍是独立轮询身份，request_id只标目标回合。
 #   仅completed非steer完整结果未声明投递状态时补accepted（可回送，不等于业务ok或provider已sent）；显式值/未知不改。
 # 函数用途: 投影原控制回执并闭合同步领域结果的运输语义，不改原账本、领域成功或发送门。
@@ -2217,7 +2220,7 @@ def gateway_control_operation_status_payload(
         payload.update(
             {
                 "ok": True,
-                "message": ("正在停止，系统会自动核实原目标的退出情况。" if receipt.command_kind == "stop"
+                "message": (_stop_progress_message(receipt) if receipt.command_kind == "stop"
                             else "控制操作正在处理；客户端可使用同一 operation_id 查询进度。"),
                 "request_id": receipt.expected_turn_id,
                 "delivery_status": "unknown",
