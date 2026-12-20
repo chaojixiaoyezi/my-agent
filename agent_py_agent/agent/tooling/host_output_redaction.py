@@ -466,22 +466,46 @@ class HostOutputStreamRedactor:
         return self._finish_pattern_redactor()
 
 
+def redact_window_with_context(
+    body: str,
+    *,
+    prefix: str = '',
+    suffix: str = '',
+    secret_values: tuple[str, ...] = (),
+) -> str:
+    if not body or not secret_values:
+        return body
+    text = prefix + body + suffix
+    safe: list[str] | None = None
+    for secret in dict.fromkeys(secret_values):
+        if not secret:
+            continue
+        position = text.find(secret)
+        while position >= 0:
+            if safe is None:
+                safe = list(text)
+            for index in range(position, position + len(secret)):
+                if safe[index] not in '\r\n':
+                    safe[index] = '*'
+            position = text.find(secret, position + 1)
+    if safe is None:
+        return body
+    start = len(prefix)
+    return ''.join(safe[start:start + len(body)])
+
+
 def redact_source_window(read_window: Callable[[int, int], str], *, offset: int,
         limit: int, total_chars: int, secret_values: tuple[str, ...] = ()) -> str:
     context = max((len(v) for v in secret_values if v), default=1) - 1
     start = max(0, offset - context)
     text = read_window(start, min(total_chars, offset + limit + context) - start)
-    safe = list(text)
-    for secret in secret_values:
-        if not secret:
-            continue
-        position = text.find(secret)
-        while position >= 0:
-            for index in range(position, position + len(secret)):
-                if safe[index] not in '\r\n':
-                    safe[index] = '*'
-            position = text.find(secret, position + 1)
-    return ''.join(safe[offset - start:offset - start + limit])
+    lead = offset - start
+    return redact_window_with_context(
+        text[lead:lead + limit],
+        prefix=text[:lead],
+        suffix=text[lead + limit:],
+        secret_values=secret_values,
+    )
 
 
 def credential_projection_receipt(snapshot: HostCredentialSnapshot, *, withheld: bool = False) -> dict:
@@ -1418,5 +1442,6 @@ __all__ = [
     'redact_host_text',
     'redact_host_tool_outcome',
     'redact_source_window',
+    'redact_window_with_context',
     'turn_credential_redaction',
 ]

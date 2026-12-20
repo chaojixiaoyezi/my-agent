@@ -97,7 +97,7 @@ class TextFileIndex:
     # 函数用途: 读取一页文字，不重新扫描文件前面的所有字符。
     def read(self, offset: int, limit: int) -> str:
         with self.open() as handle:
-            self._seek_character(handle, offset)
+            self.seek_character(handle, offset)
             result = handle.read(limit)
             cookie = handle.tell()
         self.check_current()
@@ -107,8 +107,7 @@ class TextFileIndex:
             self.cursors[offset + len(result)] = cookie
         return result
 
-
-    def _seek_character(self, handle, offset: int) -> None:
+    def seek_character(self, handle, offset: int) -> None:
         with self.cursor_lock:
             points = (*self.checkpoints, *self.cursors.items())
         position, cookie = max((point for point in points if point[0] <= offset), default=(0, 0))
@@ -152,15 +151,14 @@ class TextFileIndex:
         return _raw_line_boundary(self.path, self.encoding, number, raw, line)
 
     def checkpoint(
-        self, *, line: int, chars: int, cookie: int, lookbehind: int,
+        self, handle, *, line: int, chars: int, cookie: int, lookbehind: int,
     ) -> dict[str, object]:
         byte_offset = self.line_byte_offset(line, cookie)
         preceding = max(0, chars - lookbehind)
         preceding_cookie = cookie
         if preceding < chars:
-            with self.open() as handle:
-                self._seek_character(handle, preceding)
-                preceding_cookie = handle.tell()
+            self.seek_character(handle, preceding)
+            preceding_cookie = handle.tell()
         state = [chars, cookie, self.total_chars, self.total_lines, preceding, preceding_cookie]
         checkpoint = {
             "v": 1, "file_id": list(self.fingerprint[:4]), "byte_offset": byte_offset,
