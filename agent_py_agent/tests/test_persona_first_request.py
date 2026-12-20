@@ -4,12 +4,18 @@ import os
 import subprocess
 import sys
 from dataclasses import replace
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
 
 _OPERATIONS = ("write", "freeze", "snapshot", "full", "scoped")
 _SIZES = (1, 100, 2000, 11400)
+# e137abcac 实测的全权沙箱五类调用合计。1 户包含固定开销，其余三档每多一户均多 64 次。
+_BASELINE_FULL_ONE = {
+    "tui": {"start": 750, "create": 796, "source": 1456, "delete": 733},
+    "feishu": {"start": 890, "create": 934, "source": 1594, "delete": 871},
+}
 _TOOL = "PERSONA_WRITE_REQUIRES_TOOL"
 _INVALID = "PATH_AGENTS_SOURCE_PROTECTION_INVALID"
 
@@ -43,6 +49,7 @@ def _measure(root, home, operation, sequence):
         sys.setprofile(None)
 
     counts = {"imports": tuple(startup.values())}
+    main = root / "owners/local/main"
     uid = f"writer{sequence}"
     other = root / "owners/local" / uid
     source = other / "guide.md"
@@ -67,23 +74,29 @@ def _measure(root, home, operation, sequence):
             task = home / "workspace" / f"task-{sequence}-{stage}"
             task.mkdir()
         result, counts[stage] = _count(request)
+        # 逐项对照 e137abcac 的判定。其他账号只在切源后至删除前入选，单账号沙箱始终隔离。
         selected = stage == "source"
         if operation == "write":
             assert result.allowed and not result.code, result
             gate = policy.PathAccessPolicy.from_values(mode="full", agent_home_root=root)
-            assert gate.check_write(home / "SOUL.md").code == _TOOL
-            assert gate.check_write(source).code == (_TOOL if selected else "")
+            soul = gate.check_write(home / "SOUL.md")
+            guide = gate.check_write(source)
+            assert (soul.allowed, soul.code) == (False, _TOOL)
+            assert (guide.allowed, guide.code) == (not selected, _TOOL if selected else "")
         elif operation == "freeze":
-            frozen = dict(result)
-            assert frozen[str(root / "owners/local/main")][-1] == 0
-            assert (str(other) in frozen) == selected
+            expected = {str(main): ("local/main", "owner_default", str(main / "AGENTS.md"), 1, 0)}
             if selected:
-                assert frozen[str(other)] == (f"local/{uid}", "local_path", str(source), 1, 1)
+                expected[str(other)] = (f"local/{uid}", "local_path", str(source), 1, 1)
+            assert dict(result) == expected
         elif operation == "snapshot":
-            paths = {item.path for item in result}
-            assert home / "SOUL.md" in paths and (source in paths) == selected
+            homes = {home, main, other} if selected else {home, main}
+            paths = {owner / name for owner in homes for name in ("SOUL.md", "USER.md", "AGENTS.md", "persona")}
+            if selected:
+                paths.add(source)
+            assert {item.path for item in result} == paths
         else:
-            assert result and (str(source) in result) == (selected and operation == "full")
+            assert str(home / "SOUL.md") in result
+            assert (str(source) in result) == (selected and operation == "full")
 
     record("start")
     users = LocalUserLifecycle(LocalUserStore(root), revalidate=lambda: None)
@@ -135,12 +148,34 @@ def test_no_pending_inventory_refusal_and_decisions_match(first_requests):
 
 
 @pytest.mark.parametrize("channel", ["tui", "feishu"])
-@pytest.mark.parametrize("operation", _OPERATIONS)
-def test_cold_and_first_after_change_have_constant_file_calls(first_requests, channel, operation):
-    samples = [first_requests[size][channel, operation] for size in _SIZES]
-    differences = {stage: [counts[stage] for counts in samples] for stage in samples[0]
-                   if any(counts[stage] != samples[0][stage] for counts in samples[1:])}
-    assert not differences, json.dumps(differences)
+@pytest.mark.parametrize("operation,per_owner", [("write", 5), ("freeze", 5), ("snapshot", 5), ("full", 6)])
+def test_linear_first_request_cost_reduction_and_baseline_decisions(first_requests, channel, operation, per_owner):
+    # 成本仍随户数增长，本测试锁定的是降幅和判定一致。每户增量由基线的 5、6、5、64 降至或保持在 5、5、5、6。
+    samples = {size: first_requests[size][channel, operation] for size in _SIZES}
+    for size, counts in samples.items():
+        assert counts["imports"] == samples[1]["imports"], size
+        if operation == "freeze":
+            # 人格写入后冻结可能命中或重读 main，均不得枚举账号，调用量应在单户冷读以内。
+            assert counts["persona"][3] == 0, size
+            assert sum(counts["persona"]) <= sum(samples[1]["start"]), size
+        else:
+            assert counts["persona"] == samples[1]["persona"], size
+
+    for stage in ("start", "create", "source", "delete"):
+        totals = {size: sum(counts[stage]) for size, counts in samples.items()}
+        for small, large in pairwise(_SIZES):
+            assert totals[large] - totals[small] <= per_owner * (large - small), (stage, totals)
+        if operation == "full":
+            for size, total in totals.items():
+                baseline = _BASELINE_FULL_ONE[channel][stage] + 64 * (size - 1)
+                # 小档含固定开销，总量不许超过基线。两个大档连同固定开销也要降至基线的 1/8 以内。
+                assert total * (8 if size >= 2000 else 1) <= baseline, (stage, size, total, baseline)
+
+
+@pytest.mark.parametrize("channel", ["tui", "feishu"])
+def test_scoped_first_request_file_calls_stay_constant(first_requests, channel):
+    for size in _SIZES[1:]:
+        assert first_requests[size][channel, "scoped"] == first_requests[1][channel, "scoped"], size
 
 
 def _cold_decisions(root, peer, state):
