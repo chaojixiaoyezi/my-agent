@@ -2,8 +2,10 @@
 # 模块用途: 共用观察、唤醒、进度策略的有界扫描缓存，目录不可读保留错误并回读原文件。
 from __future__ import annotations
 
+import bisect
 import json
 import logging
+import math
 import os
 import threading
 from collections import OrderedDict
@@ -75,6 +77,17 @@ class _ScanIndexEntry:
     path: str = ""
 
 
+@dataclass(frozen=True)
+class _OrderedScanSnapshot:
+    """单次有序目录扫描开始时采集的只读目录快照，仅在调用栈内流转，不跨线程共享。"""
+
+    directory: Path
+    dir_stamp: tuple[int, int, int, int] | None
+    live_names: frozenset[str] | None
+    live_inodes: dict[str, int] | None
+    dir_replaced: bool = False
+
+
 # LLM: 只约束单星后缀模式的文件名主干；其余模式保持原口径，不读文件、不检查类型或新增共享状态。
 # 函数用途: 排除操作员副本和临时文件，规范名的坏记录仍交给原读取方报错。
 def _canonical_scan_name(name: str, pattern: str) -> bool:
@@ -89,6 +102,28 @@ def _canonical_scan_name(name: str, pattern: str) -> bool:
     return True
 
 
+class _ScanInodeSnapshot(threading.local):
+    def __init__(self) -> None:
+        self.record: tuple[Path, str, dict[str, int]] | None = None
+
+
+_LAST_SCAN_INODES = _ScanInodeSnapshot()
+
+
+def _take_scan_inodes(
+    directory: Path, pattern: str, names: frozenset[str] | None
+) -> dict[str, int] | None:
+    record = _LAST_SCAN_INODES.record
+    _LAST_SCAN_INODES.record = None
+    if names is None:
+        return None
+    if not names:
+        return {}
+    if record is not None and record[0] == directory and record[1] == pattern:
+        return record[2]
+    return None
+
+
 # LLM: 这里用 os.scandir 而不是 Path.glob,唯一目的是把"目录自身读不到"与"目录为空"分开:
 # glob 在权限不足时静默返回空列表,调用方会把一次瞬时故障当成"文件都被删了",进而清掉
 # 全部有效投影。scandir 会抛 OSError,于是这里能明确返回 None(不可列出)而不是空集合。
@@ -98,14 +133,18 @@ def _canonical_scan_name(name: str, pattern: str) -> bool:
 def _scan_dir_match_names(
     directory: Path, pattern: str, on_entry: Callable[[Path], None] | None = None,
 ) -> frozenset[str] | None:
+    _LAST_SCAN_INODES.record = None
     try:
         with os.scandir(directory) as items:
             names = set()
+            inodes: dict[str, int] = {}
             for item in items:
                 if on_entry is not None:
                     on_entry(directory / item.name)
                 if fnmatchcase(item.name, pattern) and _canonical_scan_name(item.name, pattern):
                     names.add(item.name)
+                    inodes[item.name] = item.inode()
+            _LAST_SCAN_INODES.record = (directory, pattern, inodes)
             return frozenset(names)
     except FileNotFoundError:
         # 目录还没建 = 权威空集合,与旧 glob 的行为一致(不算不可读,不误清)。
@@ -138,10 +177,27 @@ class ScanIndex:
         self._entries: OrderedDict[str, _ScanIndexEntry] = OrderedDict()
         self._records = 0
         self.thread_files = None
+        self._order_projector: Callable[[Any], tuple[str, str, tuple[int, Any]]] | None = None
+        self._ordered_active: list[tuple[tuple[int, Any], str]] = []
+        self._ordered_by_scope: dict[str, list[tuple[tuple[int, Any], str]]] = {}
+        self._active_keys: dict[str, tuple[str, tuple[tuple[int, Any], str]]] = {}
+        self._error_names: set[str] = set()
+        self._uncached_names: set[str] = set()
+        self._classified_entries: dict[str, _ScanIndexEntry] = {}
+        self._fully_indexed_names: frozenset[str] | None = None
+        self._verified_dir_stamp: tuple[int, int, int, int] | None = None
+        self._verified_inodes: dict[str, int] | None = None
+        self._last_dir_identity: tuple[str, tuple[int, int]] | None = None
+        self._clear_generation = 0
         self._order_names: frozenset[str] | None = None
         self._order_paths: list[Path] | None = None
         self._last_scan: tuple[
-            Path, tuple[int, int, int, int], str, frozenset[str], threading.Thread
+            Path,
+            tuple[int, int, int, int],
+            str,
+            frozenset[str],
+            dict[str, int] | None,
+            threading.Thread,
         ] | None = None
         self._lock = threading.RLock()
 
@@ -157,11 +213,13 @@ class ScanIndex:
     ) -> list[Path]:
         stamp = _directory_fingerprint(directory)
         # 枚举观察者复用同一轮目录读取；观察者若清理侧车导致目录变代，usable 仍须重新核对。
+        _LAST_SCAN_INODES.record = None
         names = (_scan_dir_match_names(directory, pattern) if on_entry is None
                  else _scan_dir_match_names(directory, pattern, on_entry))
+        inodes = _take_scan_inodes(directory, pattern, names)
         with self._lock:
             self._last_scan = (
-                (directory, stamp, pattern, names, threading.current_thread())
+                (directory, stamp, pattern, names, inodes, threading.current_thread())
                 if stamp is not None and names is not None else None
             )
         if names is None:
@@ -193,6 +251,8 @@ class ScanIndex:
             return -1
         prefix = f"{directory}{os.sep}"
         with self._lock:
+            if self._uncached_names:
+                self._uncached_names.intersection_update(live_names)
             candidates = [
                 name
                 for name, entry in self._entries.items()
@@ -290,7 +350,10 @@ class ScanIndex:
             return
         with self._lock:
             self._drop_entry(name)
-            self._entries[name] = _ScanIndexEntry(
+            self._fully_indexed_names = None
+            self._verified_dir_stamp = None
+            self._verified_inodes = None
+            entry = _ScanIndexEntry(
                 fingerprint=fingerprint,
                 ok=ok,
                 payload=payload,
@@ -298,7 +361,11 @@ class ScanIndex:
                 records=records,
                 path=str(path),
             )
+            self._entries[name] = entry
             self._records += records
+            self._uncached_names.discard(name)
+            if self._order_projector is not None:
+                self._classify_entry_locked(name, entry)
             while self._entries and (
                 len(self._entries) > self.max_entries
                 or (self._records > _SCAN_INDEX_MAX_RECORDS_COUNT and len(self._entries) > 1)
@@ -313,6 +380,256 @@ class ScanIndex:
                     details={"path": str(path), "records": records, "limit": _SCAN_INDEX_MAX_RECORDS_COUNT},
                 )
 
+    def has_entry(self, name: str) -> bool:
+        with self._lock:
+            return name in self._entries
+
+    def drop(self, name: str) -> None:
+        with self._lock:
+            self._drop_entry(name)
+
+    def mark_ordered_error(self, name: str) -> None:
+        with self._lock:
+            if name in self._entries:
+                self._unclassify_entry_locked(name)
+                self._classified_entries[name] = self._entries[name]
+                self._error_names.add(name)
+
+    def _unclassify_entry_locked(self, name: str) -> None:
+        self._classified_entries.pop(name, None)
+        self._error_names.discard(name)
+        previous = self._active_keys.pop(name, None)
+        if previous is None:
+            return
+        scope, active_item = previous
+        pos = bisect.bisect_left(self._ordered_active, active_item)
+        if pos < len(self._ordered_active) and self._ordered_active[pos] == active_item:
+            self._ordered_active.pop(pos)
+        if scope:
+            scoped = self._ordered_by_scope.get(scope)
+            if scoped is not None:
+                spos = bisect.bisect_left(scoped, active_item)
+                if spos < len(scoped) and scoped[spos] == active_item:
+                    scoped.pop(spos)
+                if not scoped:
+                    self._ordered_by_scope.pop(scope, None)
+
+    def _classify_entry_locked(self, name: str, entry: _ScanIndexEntry) -> None:
+        projector = self._order_projector
+        if projector is None:
+            return
+        self._unclassify_entry_locked(name)
+        self._classified_entries[name] = entry
+        if not entry.ok:
+            self._error_names.add(name)
+            return
+        state, scope, sort_key = projector(entry.payload)
+        if state == "active":
+            active_item = (sort_key, name)
+            self._active_keys[name] = (scope, active_item)
+            bisect.insort(self._ordered_active, active_item)
+            if scope:
+                bisect.insort(self._ordered_by_scope.setdefault(scope, []), active_item)
+        elif state == "error":
+            self._error_names.add(name)
+
+    def _handle_directory_identity_locked(
+        self, directory: Path, stamp: tuple[int, int, int, int] | None
+    ) -> bool:
+        if stamp is None:
+            return False
+        dir_key = str(directory)
+        dir_id = stamp[:2]
+        replaced = (
+            (self._last_dir_identity is not None and self._last_dir_identity[0] == dir_key and self._last_dir_identity[1] != dir_id)
+            or (self._verified_dir_stamp is not None and self._verified_dir_stamp[:2] != dir_id)
+        )
+        self._last_dir_identity = (dir_key, dir_id)
+        if not replaced:
+            return False
+        prefix = f"{directory}{os.sep}"
+        for name in [n for n, e in self._entries.items() if e.path.startswith(prefix)]:
+            self._drop_entry(name)
+        self._uncached_names.clear()
+        self._fully_indexed_names = None
+        self._verified_dir_stamp = None
+        self._verified_inodes = None
+        self.thread_files = None
+        self._clear_generation += 1
+        return True
+
+    def prepare_ordered_scan(
+        self,
+        paths: list[Path],
+        projector: Callable[[Any], tuple[str, str, tuple[int, Any]]],
+        *,
+        directory: Path,
+        full_directory: bool = True,
+        snapshot: _OrderedScanSnapshot | None = None,
+    ) -> tuple[list[Path] | None, tuple[int, int], bool]:
+        """同步有序视图并返回 (待核验路径或 None 表示超容量/目录换代须回退全扫, 完整性令牌, 是否稳态命中)。"""
+        inode_matched: list[tuple[Path, tuple[int, int, int, int]]] = []
+        with self._lock:
+            token = (self.evictions, self._clear_generation)
+            if len(paths) > self.max_entries:
+                return None, token, False
+            if snapshot is not None and snapshot.dir_replaced:
+                return None, token, False
+            dir_stamp = snapshot.dir_stamp if snapshot is not None else None
+            if (
+                dir_stamp is not None
+                and self._verified_dir_stamp is not None
+                and dir_stamp[:2] != self._verified_dir_stamp[:2]
+            ):
+                return None, token, False
+            if self._order_projector is not projector:
+                self._order_projector = projector
+                self._ordered_active.clear()
+                self._ordered_by_scope.clear()
+                self._active_keys.clear()
+                self._error_names.clear()
+                self._uncached_names.clear()
+                self._classified_entries.clear()
+                self._fully_indexed_names = None
+                self._verified_dir_stamp = None
+                self._verified_inodes = None
+            if len(self._classified_entries) != len(self._entries):
+                for name, entry in self._entries.items():
+                    if self._classified_entries.get(name) is not entry:
+                        self._classify_entry_locked(name, entry)
+            if not full_directory:
+                return [path for path in paths if path.name not in self._entries], token, False
+
+            live_names = snapshot.live_names if snapshot is not None else None
+            live_inodes = snapshot.live_inodes if snapshot is not None else None
+            if (
+                live_names is not None
+                and self._fully_indexed_names == live_names
+                and len(paths) == len(live_names)
+                and dir_stamp is not None
+                and dir_stamp == self._verified_dir_stamp
+                and (
+                    (live_inodes is not None and live_inodes == self._verified_inodes)
+                    or live_inodes is None
+                )
+            ):
+                return (
+                    [directory / name for name in sorted(self._uncached_names) if name in live_names],
+                    token,
+                    True,
+                )
+
+            if live_inodes is not None:
+                to_verify: list[Path] = []
+                for path in paths:
+                    entry = self._entries.get(path.name)
+                    if entry is None or entry.fingerprint[0] != live_inodes.get(path.name):
+                        to_verify.append(path)
+                    else:
+                        inode_matched.append((path, entry.fingerprint))
+            elif dir_stamp is not None and dir_stamp == self._verified_dir_stamp:
+                to_verify = [path for path in paths if path.name not in self._entries]
+            else:
+                to_verify = list(paths)
+        # 非稳态下在锁外复核四元组指纹，拦截同一文件名连续两次原子替换恰好复用旧 inode。
+        for path, cached_fp in inode_matched:
+            if _file_fingerprint(path) != cached_fp:
+                to_verify.append(path)
+        return to_verify, token, False
+
+    def is_ordered_scan_intact(self, token: tuple[int, int]) -> bool:
+        with self._lock:
+            return (self.evictions, self._clear_generation) == token
+
+    def ordered_error_names(self) -> list[str]:
+        with self._lock:
+            return sorted(self._error_names)
+
+    def note_ordered_scan_complete(
+        self,
+        directory: Path,
+        uncached_names: set[str],
+        token: tuple[int, int],
+        *,
+        snapshot: _OrderedScanSnapshot | None = None,
+    ) -> bool:
+        current_stamp = _directory_fingerprint(directory)
+        with self._lock:
+            if (self.evictions, self._clear_generation) != token:
+                return False
+            for name in uncached_names:
+                if name not in self._entries:
+                    self._uncached_names.add(name)
+            if (
+                snapshot is not None
+                and not snapshot.dir_replaced
+                and snapshot.dir_stamp is not None
+                and current_stamp == snapshot.dir_stamp
+                and snapshot.live_names is not None
+                and self._order_names == snapshot.live_names
+                and all(
+                    name in self._entries or name in self._uncached_names
+                    for name in snapshot.live_names
+                )
+                and (
+                    snapshot.live_inodes is None
+                    or all(
+                        self._entries[name].fingerprint[0] == snapshot.live_inodes.get(name)
+                        for name in snapshot.live_names
+                        if name in self._entries
+                    )
+                )
+            ):
+                self._fully_indexed_names = snapshot.live_names
+                self._verified_dir_stamp = snapshot.dir_stamp
+                self._verified_inodes = (
+                    dict(snapshot.live_inodes) if snapshot.live_inodes is not None else None
+                )
+            return True
+
+    def select_ordered_candidates(
+        self,
+        *,
+        scope: str,
+        tier_limits: tuple[int, int],
+        allowed: set[str] | None = None,
+    ) -> list[tuple[tuple[int, Any], str]]:
+        """从现有有序视图按分层上限直接取前排候选文件名。"""
+        with self._lock:
+            items = self._ordered_by_scope.get(scope, ()) if scope else self._ordered_active
+            if not items:
+                return []
+            live = allowed if allowed is not None else self._order_names
+            selected: list[tuple[tuple[int, Any], str]] = []
+            limit_0, limit_1 = tier_limits
+            count_0 = 0
+            if limit_0 > 0:
+                idx = 0
+                total = len(items)
+                while idx < total and items[idx][0][0] == 0 and count_0 < limit_0:
+                    item = items[idx]
+                    if live is None or item[1] in live:
+                        selected.append(item)
+                        count_0 += 1
+                    idx += 1
+            remaining_1 = min(limit_1, max(0, limit_0 - count_0)) if limit_0 > 0 else limit_1
+            if remaining_1 > 0:
+                start = (
+                    0
+                    if items[0][0][0] == 1
+                    else bisect.bisect_left(items, ((1, -math.inf), ""))
+                )
+                idx = start
+                total = len(items)
+                count_1 = 0
+                while idx < total and items[idx][0][0] == 1 and count_1 < remaining_1:
+                    item = items[idx]
+                    if live is None or item[1] in live:
+                        selected.append(item)
+                        count_1 += 1
+                    idx += 1
+            return selected
+
     # LLM: 淘汰与显式丢弃共用同一条记账路径,否则 _records 会因漏减而失真,让记录维度
     # 预算跟着失效。任何移除条目的地方都必须走这里。
     # 函数用途: 移除一条投影并同步记录数记账。
@@ -321,6 +638,10 @@ class ScanIndex:
         if entry is None:
             return
         self._records -= entry.records
+        self._unclassify_entry_locked(name)
+        self._fully_indexed_names = None
+        self._verified_dir_stamp = None
+        self._verified_inodes = None
 
     # LLM: 与所有删除入口共用记录计数，调用方已持有索引锁，不改变磁盘文件。
     # 函数用途: 按 LRU 淘汰最旧的一条投影并计入 evictions。
@@ -335,6 +656,17 @@ class ScanIndex:
         with self._lock:
             self._entries.clear()
             self._records = 0
+            self._ordered_active.clear()
+            self._ordered_by_scope.clear()
+            self._active_keys.clear()
+            self._error_names.clear()
+            self._uncached_names.clear()
+            self._classified_entries.clear()
+            self._fully_indexed_names = None
+            self._verified_dir_stamp = None
+            self._verified_inodes = None
+            self._last_dir_identity = None
+            self._clear_generation += 1
             self._last_scan = None
             self.thread_files = None
 
@@ -390,9 +722,9 @@ class ScanIndexes:
     # pattern 必须与调用方 ordered_paths 用的那个逐字相同:上界口径与"本次实际要扫的文件
     # 集合"必须同源,否则给目录换一个更宽的模式就会凭空改变 dir_too_large 的触发点。
     # 函数用途: 判断能否使用增量索引，显式传递诊断明细；清理已确认删除的投影，不修改权威文件。
-    def usable(
+    def usable_snapshot(
         self, index: ScanIndex, *, key: str, directory: Path, pattern: str
-    ) -> bool:
+    ) -> tuple[bool, _OrderedScanSnapshot | None]:
         with index._lock:
             last_scan = index._last_scan
             index._last_scan = None
@@ -402,20 +734,30 @@ class ScanIndexes:
                 key=key,
                 details={"expected": _SCAN_INDEX_SCHEMA, "found": str(index.schema)},
             )
-            return False
+            return False, None
         stamp = _directory_fingerprint(directory)
-        live_names = (
-            last_scan[3]
-            if stamp is not None and last_scan is not None
+        if (
+            stamp is not None
+            and last_scan is not None
             and last_scan[:3] == (directory, stamp, pattern)
-            and last_scan[4] is threading.current_thread()
-            else _scan_dir_match_names(directory, pattern)
-        )
+            and last_scan[5] is threading.current_thread()
+        ):
+            live_names = last_scan[3]
+            live_inodes = last_scan[4]
+        else:
+            before_stamp = stamp
+            _LAST_SCAN_INODES.record = None
+            live_names = _scan_dir_match_names(directory, pattern)
+            live_inodes = _take_scan_inodes(directory, pattern, live_names)
+            after_stamp = _directory_fingerprint(directory)
+            stamp = after_stamp if before_stamp == after_stamp else None
         if index.prune_missing(directory, live_names) < 0:
             # 目录暂时读不到(权限/IO 抖动):保持全部投影不动,本次退回全量扫描,
             # 结果依旧正确,绝不用"读不到"冒充"已删除"。
             index.warn("dir_unreadable", key=key, details={"path": str(directory)})
-            return False
+            return False, None
+        with index._lock:
+            dir_replaced = index._handle_directory_identity_locked(directory, stamp)
         entries = len(live_names or ())
         if entries > index.max_entries:
             index.warn(
@@ -423,8 +765,22 @@ class ScanIndexes:
                 key=key,
                 details={"entries": int(entries), "limit": int(index.max_entries)},
             )
-            return False
-        return True
+            return False, None
+        return True, _OrderedScanSnapshot(
+            directory=directory,
+            dir_stamp=stamp,
+            live_names=live_names,
+            live_inodes=live_inodes,
+            dir_replaced=dir_replaced,
+        )
+
+    def usable(
+        self, index: ScanIndex, *, key: str, directory: Path, pattern: str
+    ) -> bool:
+        ok, _snapshot = self.usable_snapshot(
+            index, key=key, directory=directory, pattern=pattern
+        )
+        return ok
 
     # LLM: 复用投影的前提是"文件指纹与写入投影时逐字段相同";读权威文件前后再各取一次
     # 指纹,期间发生并发写就不入索引,避免把半新内容固化。索引只省 I/O,过滤/排序/limit
@@ -440,16 +796,19 @@ class ScanIndexes:
         use_index: bool = True,
     ) -> tuple[bool, Any, dict[str, Any] | None]:
         current = _file_fingerprint(path)
-        if use_index and current is not None:
-            entry = index.lookup(path, current, identity_key=identity_key)
-            if entry is not None:
-                # 结构化错误按"每次一份副本"交还:旧实现每次读取都新建错误字典,副本能保证
-                # 消费方改自己拿到的 error 对象时不会污染索引里保存的那一份。
-                return (
-                    entry.ok,
-                    entry.payload,
-                    dict(entry.error) if entry.error is not None else None,
-                )
+        if use_index:
+            if current is None:
+                index.drop(path.name)
+            else:
+                entry = index.lookup(path, current, identity_key=identity_key)
+                if entry is not None:
+                    # 结构化错误按"每次一份副本"交还:旧实现每次读取都新建错误字典,副本能保证
+                    # 消费方改自己拿到的 error 对象时不会污染索引里保存的那一份。
+                    return (
+                        entry.ok,
+                        entry.payload,
+                        dict(entry.error) if entry.error is not None else None,
+                    )
         ok, payload, error = reader(path)
         if use_index:
             after = _file_fingerprint(path)

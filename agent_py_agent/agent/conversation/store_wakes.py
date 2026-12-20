@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 import stat
 import threading
@@ -30,6 +31,7 @@ from .models import (
     WakeSignal,
     new_id,
 )
+from .store_index import ScanIndex, _OrderedScanSnapshot
 from .store_io import (
     now,
     unlink_quietly,
@@ -231,6 +233,24 @@ def _read_wake_signal_entry(
 ) -> tuple[bool, dict[str, Any] | None, dict[str, Any] | None]:
     payload, error = _read_wake_signal_payload(path)
     return payload is not None, payload, error
+
+
+def _wake_order_projection(payload: Any) -> tuple[str, str, tuple[int, float]]:
+    """按 WakeSignal.from_dict 同一口径提取待处理状态、所属会话与 (优先级, 创建时间) 排序键。"""
+    if not isinstance(payload, dict):
+        return "error", "", (0, 0.0)
+    try:
+        created_at = float(payload.get("created_at") or 0.0)
+        float(payload.get("handled_at") or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return "error", "", (0, 0.0)
+    if math.isnan(created_at):
+        return "error", "", (0, 0.0)
+    if str(payload.get("status") or "pending") != "pending":
+        return "inactive", "", (0, 0.0)
+    urgency = str(payload.get("urgency") or "urgent")
+    thread_id = str(payload.get("thread_id") or "")
+    return "active", thread_id, (0 if urgency == "urgent" else 1, created_at)
 
 
 # LLM: 显式复用 storage 与线程/观察回调；发布、去重、冻结及确认顺序必须联测。
@@ -528,8 +548,18 @@ class WakeStore:
     ) -> tuple[list[WakeSignal], list[dict[str, Any]]]:
         signals: list[WakeSignal] = []
         load_errors: list[dict[str, Any]] = []
+        urgent_selected = 0
         for kind in _wake_kinds(include_normal):
-            kind_signals, kind_errors = self._pending_kind_report(kind, thread_id=thread_id)
+            tier_limits = (
+                (limit, max(0, limit - urgent_selected))
+                if limit > 0
+                else None
+            )
+            kind_signals, kind_errors = self._pending_kind_report(
+                kind, thread_id=thread_id, tier_limits=tier_limits,
+            )
+            if limit > 0 and kind == "urgent":
+                urgent_selected = sum(1 for item in kind_signals if item.urgency == "urgent")
             signals.extend(kind_signals)
             load_errors.extend(kind_errors)
         signals.sort(key=lambda item: (0 if item.urgency == "urgent" else 1, item.created_at))
@@ -581,9 +611,13 @@ class WakeStore:
 
     # LLM: 原索引调用/metrics和load_error硬门不变；对象memo仅省成功负载转换，异常仍沿原转换器。
     # 函数用途: 读取原队列pending信号和错误，热拍复用独立模型快照。
-    def _pending_kind_report(self, kind: str, *, thread_id: str = "") -> tuple[list[WakeSignal], list[dict[str, Any]]]:
-        signals: list[WakeSignal] = []
-        load_errors: list[dict[str, Any]] = []
+    def _pending_kind_report(
+        self,
+        kind: str,
+        *,
+        thread_id: str = "",
+        tier_limits: tuple[int, int] | None = None,
+    ) -> tuple[list[WakeSignal], list[dict[str, Any]]]:
         directory = self.storage.wake_queue_dir / kind
         index = self.storage.indexes.get(f"wake:{kind}")
         # 旧锁只在本实例首次查询该目录时清扫；后续结案即时回收，热拍不重复扫描历史。
@@ -591,6 +625,7 @@ class WakeStore:
             sweep = directory not in self._orphan_lock_swept_dirs
             self._orphan_lock_swept_dirs.add(directory)
         observer = _discard_orphan_lock_entry if sweep else None
+        scan_snapshot: _OrderedScanSnapshot | None = None
         if thread_id:
             paths, use_index = selected_paths(
                 self.storage.indexes, index, directory, thread_id, _read_wake_signal_entry,
@@ -598,26 +633,216 @@ class WakeStore:
             )
         else:
             paths = index.ordered_paths(directory, "*.json", on_entry=observer)
-            use_index = self.storage.indexes.usable(
+            use_index, scan_snapshot = self.storage.indexes.usable_snapshot(
                 index, key=f"wake:{kind}", directory=directory, pattern="*.json",
             )
-        for path in paths:
-            _ok, payload, error = self.storage.indexes.read(
+        if use_index and tier_limits is not None:
+            return self._pending_kind_ordered(
                 index,
-                path,
-                _read_wake_signal_entry,
-                identity_key="wake_signal_id",
-                use_index=use_index,
+                directory,
+                paths,
+                thread_id=thread_id,
+                tier_limits=tier_limits,
+                scan_snapshot=scan_snapshot,
             )
+        return self._pending_kind_full_scan(
+            index,
+            paths,
+            thread_id=thread_id,
+            use_index=use_index,
+        )
+
+    def _pending_kind_full_scan(
+        self,
+        index: ScanIndex,
+        paths: list[Path],
+        *,
+        thread_id: str,
+        use_index: bool,
+        raw_reads: dict[str, tuple[bool, dict[str, Any] | None, dict[str, Any] | None]] | None = None,
+    ) -> tuple[list[WakeSignal], list[dict[str, Any]]]:
+        signals: list[WakeSignal] = []
+        load_errors: list[dict[str, Any]] = []
+        for path in paths:
+            cached_raw = raw_reads.get(path.name) if raw_reads is not None else None
+            if cached_raw is not None:
+                ok, payload, error = cached_raw
+            else:
+                ok, payload, error = self.storage.indexes.read(
+                    index,
+                    path,
+                    _read_wake_signal_entry,
+                    identity_key="wake_signal_id",
+                    use_index=use_index,
+                )
             if error is not None:
                 load_errors.append(error)
             if payload is None:
                 continue
-            signal, signal_error = _memo_wake_signal(self, path, payload, cacheable=_ok and use_index)
+            signal, signal_error = _memo_wake_signal(
+                self, path, payload, cacheable=ok and use_index,
+            )
             if signal_error is not None:
+                if ok and use_index:
+                    index.mark_ordered_error(path.name)
                 load_errors.append(signal_error)
                 continue
-            if signal is not None and signal.status == "pending" and (not thread_id or signal.thread_id == thread_id):
+            if (
+                signal is not None
+                and signal.status == "pending"
+                and (not thread_id or signal.thread_id == thread_id)
+            ):
+                signals.append(signal)
+        return signals, load_errors
+
+    def _read_wake_candidate(
+        self,
+        index: ScanIndex,
+        path: Path,
+        *,
+        raw_reads: dict[str, tuple[bool, dict[str, Any] | None, dict[str, Any] | None]],
+    ) -> tuple[WakeSignal | None, dict[str, Any] | None]:
+        cached_raw = raw_reads.get(path.name)
+        if cached_raw is not None:
+            ok, payload, error = cached_raw
+        else:
+            ok, payload, error = self.storage.indexes.read(
+                index,
+                path,
+                _read_wake_signal_entry,
+                identity_key="wake_signal_id",
+                use_index=True,
+            )
+        if error is not None or payload is None:
+            return None, error
+        signal, signal_error = _memo_wake_signal(self, path, payload, cacheable=ok)
+        if signal_error is not None:
+            index.mark_ordered_error(path.name)
+            return None, signal_error
+        return signal, None
+
+    def _pending_kind_ordered(
+        self,
+        index: ScanIndex,
+        directory: Path,
+        paths: list[Path],
+        *,
+        thread_id: str,
+        tier_limits: tuple[int, int],
+        scan_snapshot: _OrderedScanSnapshot | None = None,
+    ) -> tuple[list[WakeSignal], list[dict[str, Any]]]:
+        allowed = {path.name for path in paths} if thread_id else None
+        to_verify, scan_token, steady = index.prepare_ordered_scan(
+            paths,
+            _wake_order_projection,
+            directory=directory,
+            full_directory=not thread_id,
+            snapshot=scan_snapshot,
+        )
+        if to_verify is None:
+            return self._pending_kind_full_scan(
+                index,
+                paths,
+                thread_id=thread_id,
+                use_index=False,
+            )
+        raw_reads: dict[str, tuple[bool, dict[str, Any] | None, dict[str, Any] | None]] = {}
+        verified: dict[str, tuple[WakeSignal | None, dict[str, Any] | None]] = {}
+        uncached_names: set[str] = set()
+        for path in to_verify:
+            ok, payload, error = self.storage.indexes.read(
+                index,
+                path,
+                _read_wake_signal_entry,
+                identity_key="wake_signal_id",
+                use_index=True,
+            )
+            raw_reads[path.name] = (ok, payload, error)
+            if not index.is_ordered_scan_intact(scan_token):
+                return self._pending_kind_full_scan(
+                    index,
+                    paths,
+                    thread_id=thread_id,
+                    use_index=False,
+                    raw_reads=raw_reads,
+                )
+            if not ok or payload is None or not index.has_entry(path.name):
+                uncached_names.add(path.name)
+                verified[path.name] = self._read_wake_candidate(
+                    index, path, raw_reads=raw_reads,
+                )
+        if not thread_id and not steady:
+            if not index.note_ordered_scan_complete(
+                directory, uncached_names, scan_token, snapshot=scan_snapshot
+            ):
+                return self._pending_kind_full_scan(
+                    index,
+                    paths,
+                    thread_id=thread_id,
+                    use_index=False,
+                    raw_reads=raw_reads,
+                )
+
+        for name in index.ordered_error_names():
+            if allowed is not None and name not in allowed:
+                continue
+            if name not in verified:
+                verified[name] = self._read_wake_candidate(
+                    index, directory / name, raw_reads=raw_reads,
+                )
+
+        checked_pairs: set[tuple[tuple[int, Any], str]] = set()
+        while True:
+            candidates = index.select_ordered_candidates(
+                scope=thread_id,
+                tier_limits=tier_limits,
+                allowed=allowed,
+            )
+            if not candidates:
+                break
+            stale = False
+            for expected_key, name in candidates:
+                if name in verified:
+                    signal, error = verified[name]
+                else:
+                    signal, error = self._read_wake_candidate(
+                        index, directory / name, raw_reads=raw_reads,
+                    )
+                    verified[name] = (signal, error)
+                pair = (expected_key, name)
+                if pair in checked_pairs:
+                    continue
+                checked_pairs.add(pair)
+                if (
+                    error is not None
+                    or signal is None
+                    or signal.status != "pending"
+                    or (thread_id and signal.thread_id != thread_id)
+                    or (0 if signal.urgency == "urgent" else 1, signal.created_at) != expected_key
+                ):
+                    stale = True
+            if not stale:
+                break
+
+        if not index.is_ordered_scan_intact(scan_token):
+            return self._pending_kind_full_scan(
+                index,
+                paths,
+                thread_id=thread_id,
+                use_index=False,
+                raw_reads=raw_reads,
+            )
+
+        signals: list[WakeSignal] = []
+        load_errors: list[dict[str, Any]] = []
+        for _name, (signal, error) in sorted(verified.items()):
+            if error is not None:
+                load_errors.append(error)
+            elif (
+                signal is not None
+                and signal.status == "pending"
+                and (not thread_id or signal.thread_id == thread_id)
+            ):
                 signals.append(signal)
         return signals, load_errors
 
