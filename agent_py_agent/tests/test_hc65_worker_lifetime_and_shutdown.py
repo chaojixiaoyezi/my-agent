@@ -116,8 +116,15 @@ def test_http_worker_waves_and_stop_reservation():
             assert [item.split("_")[0] for item in first[1:]] == [
                 "gateway-http-control", "gateway-http-status", "gateway-http-stop",
             ]
-            time.sleep(0.3)
-            assert wave() == first
+            def drained(pool):
+                with pool._shutdown_lock:
+                    return not pool._threads
+
+            # stop 席排空即退，另外三席仍须在空闲期内复用原来的工位。
+            eventually(lambda: drained(server._lanes._lane_executors["stop"]))
+            second = wave()
+            assert second[:3] == first[:3]
+            assert second[3].startswith("gateway-http-stop_") and second[3] != first[3]
 
             server.hold.set()
             with ExitStack() as stack:
@@ -126,7 +133,8 @@ def test_http_worker_waves_and_stop_reservation():
                 server.busy.wait(3)
                 stop = stack.enter_context(request(server, "POST", "/stop"))
                 status = stack.enter_context(request(server, "GET", "/status"))
-                assert _worker_name(stop) == first[3]
+                stop_name = _worker_name(stop)
+                assert stop_name.startswith("gateway-http-stop_") and stop_name != first[3]
                 assert _worker_name(status) == first[2]
                 server.release.set()
                 assert all(_worker_name(client) for client in busy_clients)
@@ -134,11 +142,7 @@ def test_http_worker_waves_and_stop_reservation():
 
             pools = (server._request_executor, *server._lanes._lane_executors.values())
             for pool in pools:
-                def retired():
-                    with pool._shutdown_lock:
-                        return not pool._threads
-
-                eventually(retired, timeout=4)
+                eventually(lambda: drained(pool), timeout=4)
             assert all(a != b for a, b in zip(first, wave()))
         finally:
             server.release.set()

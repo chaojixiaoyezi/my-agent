@@ -225,9 +225,10 @@ def _assert_compaction_work_bounded(tmp_path, monkeypatch, count: int, min_sourc
         'canonical_json_calls': counts['canonical_json_calls'] > count * 50,
         # local.db 原批次预算不变。准备与 CAS 短作用域各自打开线程列表投影一次。
         'sqlite_connects': connect_paths.get(str(tmp_path / 'local.db'), 0) > 1,
+        # 转写归档索引自 d156a884d（agy 21）起合进每线程一个 .nodes.sqlite3（索引散件 240→4），轮转只开它一次。
         'compact_sqlite_connects': any(
-            (not path.endswith(('.jsonl.offsets.sqlite3', '/.threads-thread-list.sqlite3'))
-             or calls > (1 if path.endswith('.jsonl.offsets.sqlite3') else 2))
+            (not path.endswith(('.jsonl.offsets.sqlite3', '/.threads-thread-list.sqlite3', '.nodes.sqlite3'))
+             or calls > (2 if path.endswith('/.threads-thread-list.sqlite3') else 1))
             for path, calls in connect_paths.items() if path != str(tmp_path / 'local.db')
         ),
         'compact_database_count': database_count > 5,

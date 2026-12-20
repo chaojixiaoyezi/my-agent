@@ -1,9 +1,9 @@
-"""S4-1c：停止整树清理改由常驻守护池执行，不再每次停止新建线程。
+"""S4-1c：停止清理由有界池执行，清理队列排空后不保留空闲工位。
 
 S3 macOS 门（60 会话、3.14t）里每次停止新建一个 cancel-<请求> 线程，约占全部线程创建的 8%。
 
 锁定：
-- 依次完成的停止清理复用池里的工位，不再每次新建线程；清理结束照常登记为已确认。
+- 分批提交时每批只启一个工位；清理确认可读后，实际线程退出，下一批不借用已结束的工位。
 - 清理在新的空 Context 里运行：调用方（控制面）的上下文变量看不到，前一次清理设置的也不会留给下一次。
 - 清理期间工位线程名是 cancel-<请求>，栈转储里仍认得出；清理结束后恢复池名。
 """
@@ -39,7 +39,7 @@ def _count_cleanup_starts(monkeypatch):
 
     def counting(self):
         if self.name.startswith(("stop-cleanup", "cancel-")):
-            started.append(self.name)
+            started.append(self)
         return original(self)
 
     monkeypatch.setattr(threading.Thread, "start", counting)
@@ -55,8 +55,8 @@ def _wait(predicate, seconds=5.0):
     return predicate()
 
 
-# (c1) 20 次依次完成的停止清理，新建的清理线程不超过 1 个；每次都登记为已确认。
-def test_sequential_stop_cleanups_reuse_pool_workers(monkeypatch):
+# (c1) 20 个独立批次：每批一个真实工位，确认后等它退出再发下一批。
+def test_separate_stop_cleanup_batches_retire_their_workers(monkeypatch):
     seen = []
     _install_cleanup(monkeypatch, seen)
     started = _count_cleanup_starts(monkeypatch)
@@ -64,10 +64,37 @@ def test_sequential_stop_cleanups_reuse_pool_workers(monkeypatch):
         request_id = f"s41c-seq-{index}"
         control_service._cancel_request_execution(request_id, resources=f"batch-{index}")
         assert _wait(lambda request_id=request_id: cleanup_confirmed(request_id)), request_id
-        # 等工位回到池里空等（池自己的空闲计数）再发下一次，确认是复用而不是新建。
-        assert _wait(lambda: control_service._STOP_CLEANUPS._waiting_workers >= 1)
+        assert len(started) == index + 1
+        worker = started[index]
+        worker.join(timeout=5.0)
+        assert not worker.is_alive(), request_id
     assert [resources for resources, _probe, _name in seen] == [f"batch-{index}" for index in range(20)]
-    assert len(started) <= 1, started
+
+
+# 一个工位执行首项时同步提交其余项，保证它们已经排队，不靠 sleep 凑同批。
+def test_sequential_stop_cleanups_reuse_pool_workers(monkeypatch):
+    seen = []
+    started = _count_cleanup_starts(monkeypatch)
+    request_ids = [f"s41c-batch-{index}" for index in range(20)]
+
+    def cleanup(index, *, redo_window_seconds=0.0):
+        seen.append(index)
+        if index == 0:
+            for next_index in range(1, len(request_ids)):
+                control_service._cancel_request_execution(request_ids[next_index], resources=next_index)
+        return _confirmed_report()
+
+    with control_service.DurableDaemonThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="stop-cleanup", idle_timeout_seconds=0,
+    ) as pool:
+        monkeypatch.setattr(control_service, "_STOP_CLEANUPS", pool)
+        monkeypatch.setattr(task_resources, "cleanup_task_resources", cleanup)
+        control_service._cancel_request_execution(request_ids[0], resources=0)
+        assert _wait(lambda: cleanup_confirmed(request_ids[-1]))
+
+    assert seen == list(range(20))
+    assert all(cleanup_confirmed(request_id) for request_id in request_ids)
+    assert len(started) == 1 and not started[0].is_alive()
 
 
 # (c2) 清理看不到调用方的上下文变量，前一次清理设置的也不留给下一次；清理期间线程名是 cancel-<请求>。

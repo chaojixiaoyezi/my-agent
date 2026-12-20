@@ -109,8 +109,9 @@ def test_openai_http_codec_hides_split_orphan_without_dropping_native_thinking(s
 @pytest.fixture
 def child(tmp_path):
     store = ConversationStore(tmp_path / "conversations")
-    agent = SimpleNamespace(conversation_store=store, subagents=SimpleNamespace(conversation_store=store))
-    task = SimpleNamespace(id="test-child", agent_thread_id="thread-test-child", attributes={})
+    agent = SimpleNamespace(conversation_store=store, subagents=SimpleNamespace(
+        conversation_store=store, owner_home_dir=str(tmp_path)))
+    task = SimpleNamespace(id="test-child", agent_thread_id="thread-test-child", depth=1, attributes={})
     thread = ensure_subagent_thread(agent.subagents, task)
     return agent, task, thread
 
@@ -265,7 +266,7 @@ def test_tool_wait_native_parts_keep_one_complete_commentary_in_tui_history(tmp_
     store = agent.conversation_store
     parent = store.threads.get_or_create({"channel": "chat", "channel_conversation_id": "wait-reply",
                                           "channel_user_id": "local"})
-    task = SimpleNamespace(id="test-child", agent_thread_id="thread-test-child",
+    task = SimpleNamespace(id="test-child", agent_thread_id="thread-test-child", depth=1,
                            attributes={"conversation_thread_id": parent.thread_id})
     child = ensure_subagent_thread(agent.subagents, task)
     turn = AgentThreadTurnInput("核对", "attempt-one", "attempt-one-goal-1")
