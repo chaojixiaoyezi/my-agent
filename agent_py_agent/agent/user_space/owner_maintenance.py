@@ -931,6 +931,9 @@ def _run_due_retention(home, current, include_global_indexes, quota_max_ms, quot
                 return OwnerMaintenanceResult(True, "business_retirement_" + retirement["state"])
             return _write_local_fts_projection(state_path, previous, projection)
         if _storage_fence_lagging(previous):
+            from ..memory_store.retention_scan import release_owner_pin_builds
+
+            release_owner_pin_builds(home.owner_home_dir)
             # 不续旧storage快照的游标与旧裁决：去掉后配额续片不再适用，本拍由保留服务重新判定，各通道从头开新一轮。
             previous = {key: value for key, value in previous.items() if key != 'storage_maintenance'}
         if projection is not None:
@@ -1147,7 +1150,11 @@ def sample_owner_short_bodies(home: Path, store, *, now: datetime, cursor=None) 
     """按需诊断一份已打开的 owner 库。只返回计数和内存续点，不触发 TTL 或任何定期工作。"""
     from ..local_storage.candidate_paths import local_store_database_candidate_exists
     from ..local_storage.records import _resolve_local_store_owner, sample_short_bodies
-    from ..memory_store.retention_scan import _derived_owner_pin_ids, current_retention_pins
+    from ..memory_store.retention_scan import (
+        _derived_owner_pin_ids,
+        current_retention_pins,
+        release_owner_pin_builds,
+    )
     from ..memory_store.retention_scan_budget import RetentionScanBudget
     from . import LocalStoreMigration
     from .home_layout_v2 import owner_retention_view
@@ -1168,9 +1175,14 @@ def sample_owner_short_bodies(home: Path, store, *, now: datetime, cursor=None) 
         pins, complete = current_retention_pins(view, (), errors, now=now, scan_budget=budget,
                                                 batch=LocalStoreMigration.pin_batch(owner))
         if not complete or errors or not pins.complete:
+            if errors or pins.deferred_reason == "legal_hold":
+                release_owner_pin_builds(owner)
             return {"state": "references_pending", "cursor": cursor}
         protected = _derived_owner_pin_ids(view, pins)
-        return sample_short_bodies(store, now.timestamp(), pins, protected, idle, budget, cursor)
+        outcome = sample_short_bodies(store, now.timestamp(), pins, protected, idle, budget, cursor)
+        if outcome.get("state") != "more":
+            release_owner_pin_builds(owner)
+        return outcome
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, OverflowError):
         return {"state": "unavailable", "cursor": cursor}
 
@@ -1467,12 +1479,52 @@ def _write_maintenance_result(state_path, retention, previous, current, effects,
     _record_pin_pacing(retention, payload, previous, config)
     _record_partial_progress(retention, payload, previous, current)
     _publish_marker(state_path, payload, expected)
+    _maybe_release_owner_pins(state_path.parent.parent, payload)
     # 维护状态在配额准入外写入；写完按当前内容核过data与root目录行并采纳新目录戳（锁忙或核验不过即留给准入核验）。
     refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
     return OwnerMaintenanceResult(True, fields["status"], retention, apply_outcome=fields["apply_outcome"],
         isolated_error_count=fields["isolated_error_count"], failed_action_count=fields["failed_action_count"],
         epoch=decision_epoch, reasons=_refusal_reasons(fields["apply_outcome"], retention.load_errors),
         target=str(state_path.parent.parent))
+
+
+_PIN_READING_LANES = frozenset({
+    "display_archives",
+    "tool_outputs",
+    "subagents",
+    "asset_auxiliary",
+    "session_task_payloads",
+})
+
+
+def _maybe_release_owner_pins(owner_root: Path, marker: dict[str, Any]) -> None:
+    from ..memory_store.retention_scan import release_owner_pin_builds
+
+    pacing = marker.get("retention_pin_pacing")
+    pin_held = (
+        isinstance(pacing, dict)
+        and pacing.get("pin_only") is True
+        and type(pacing.get("retries")) is int
+        and pacing["retries"] > 0
+    )
+    if (
+        marker.get("maintenance_partial") is not True
+        or marker.get("apply_outcome") in ("refused", "legal_hold")
+        or marker.get("maintenance_partial_stalled") is True
+        or pin_held
+    ):
+        release_owner_pin_builds(owner_root)
+        return
+    derived = marker.get("derived_records_pruned")
+    storage = marker.get("storage_maintenance")
+    pending_kinds = storage.get("pending_kinds") if isinstance(storage, dict) else None
+    pin_needed = (
+        marker.get("retention_scan_partial") is True
+        or (isinstance(derived, dict) and derived.get("partial") is True)
+        or bool(set(pending_kinds or ()) & _PIN_READING_LANES)
+    )
+    if not pin_needed:
+        release_owner_pin_builds(owner_root)
 
 
 # LLM: 只取结构化 error_code 与 path（兼容对象与 maintenance.json 回读的 dict），不含正文；非 refused 返回空。
@@ -2437,6 +2489,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
         )
         _record_partial_progress(None, payload, previous, current, opaque_progress=opaque_progress)
         _publish_marker(state_path, payload, expected)
+        _maybe_release_owner_pins(state_path.parent.parent, payload)
         refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
         # 续扫会写新的物理维护版本，原保留裁决仍属于其唯一 epoch。
         outcome = str(previous.get('apply_outcome') or '')

@@ -166,6 +166,9 @@ def _entry(root, entry, stored, deadline, options):
 
 
 def _activate(root, proofs, deadline, layout, details, plans, main_raised=True, cycle_generation=0, *, k2a_idle=None):
+    from ..memory_store.retention_scan import release_owner_pin_builds
+
+    keep_pins = False
     try:
         checked = []
         for entry in control.ENABLED:
@@ -236,14 +239,27 @@ def _activate(root, proofs, deadline, layout, details, plans, main_raised=True, 
                 owner.check()
                 details.update(confirmed)
         codes = details.values()
+        outcome = None
         for code in codes:
             if control.bucket(code) == "failed":
-                return code
-        for priority in (control.RETRY, control.RECHECK, {"RETIRE_SOURCE_KEPT"}):
-            for code in codes:
-                if code in priority:
-                    return code
-        return "ready" if "ready" in codes else "idle"
+                outcome = code
+                break
+        if outcome is None:
+            for priority in (control.RETRY, control.RECHECK, {"RETIRE_SOURCE_KEPT"}):
+                for code in codes:
+                    if code in priority:
+                        outcome = code
+                        break
+                if outcome is not None:
+                    break
+        if outcome is None:
+            outcome = "ready" if "ready" in codes else "idle"
+        short = details.get(state.LOCAL_STORE_SHORT_BODY.name)
+        keep_pins = (
+            control.bucket(outcome) != "failed"
+            and short in {"references_pending", "more", "yielded", "RETIRE_BUDGET_EXHAUSTED"}
+        )
+        return outcome
     except state.OwnerStateError as exc:
         return exc.code if exc.code in control.REASONS else "activation_unverified"
     except (OSError, sqlite3.Error) as exc:
@@ -256,6 +272,9 @@ def _activate(root, proofs, deadline, layout, details, plans, main_raised=True, 
         # 不输出异常正文或路径；未知错误只延期复查，不作立即重放的证明。
         _LOG.warning("activation_unverified error=%s", type(exc).__name__)
         return "activation_unverified"
+    finally:
+        if not keep_pins:
+            release_owner_pin_builds(root)
 
 
 def _enqueue_due(db, progress, now):

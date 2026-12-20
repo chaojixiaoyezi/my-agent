@@ -743,6 +743,8 @@ def advance_candidate_node_maintenance(home, *, now, config, scan_cursor):
         else:
             progress["status"] = "incomplete"
     if not partial:
+        with _PIN_BUILDS_LOCK:
+            _CANDIDATE_NODE_MARKS.pop(path, None)
         progress.pop("migration", None)
         if progress["status"] == "partial":
             progress["status"] = "complete"
@@ -1252,6 +1254,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     self.units.clear()
                     self.source_units.clear()
                     self.retired.clear()
+                    self.pin_roots.clear()
+                    self.pin_ancestors.clear()
+                    self.inventory.clear()
                     self.reading_unit = self.assembled = None
 
     def _current(self, errors, *, target=None):
@@ -3355,6 +3360,32 @@ def _unregister_pin_build(owner, build):
     for registry in (_PIN_BUILDS, _CURRENT_PIN_BUILDS, _PARKED_PIN_BUILDS):
         if registry.get(owner) is build:
             registry.pop(owner)
+
+
+def release_owner_pin_builds(owner_home) -> None:
+    """本户引用构建或维护轮结束、退避、换代后，立刻从三张表摘除并关闭释放整张引用图。"""
+    root = Path(owner_home)
+    resolved = root.resolve()
+    keys = (root,) if resolved == root else (root, resolved)
+    retired = []
+    with _PIN_BUILDS_LOCK:
+        candidates = {}
+        for key in keys:
+            for registry in (_PIN_BUILDS, _CURRENT_PIN_BUILDS, _PARKED_PIN_BUILDS):
+                build = registry.get(key)
+                if build is not None:
+                    candidates[id(build)] = build
+        for build in candidates.values():
+            if not build.lock.acquire(blocking=False):
+                continue
+            try:
+                for key in keys:
+                    _unregister_pin_build(key, build)
+                _retire_pin_build(build, retired)
+            finally:
+                build.lock.release()
+    for old in retired:
+        old.close()
 
 
 # LLM: 共用法律保留和终态输入；仅会话扫描消费共享预算，不以mtime预筛线程权威。
@@ -6502,5 +6533,6 @@ __all__ = [
     "build_retention_plan",
     "file_fingerprint",
     "paths_fingerprint",
+    "release_owner_pin_builds",
     "tree_fingerprint",
 ]

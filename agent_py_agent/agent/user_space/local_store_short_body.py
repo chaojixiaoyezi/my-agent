@@ -40,6 +40,7 @@ from ..memory_store.retention_scan import (
     _derived_owner_pin_ids,
     _row_has_pinned_id,
     current_retention_pins,
+    release_owner_pin_builds,
 )
 from ..memory_store.retention_scan_budget import RetentionScanBudget
 from ..runtime_db.recovery_guard import classify_sqlite_operational_error
@@ -689,6 +690,7 @@ def _advance(store, ticket, now, idle, *, catchup=None):
                       and state._moved_epoch(root, state.LOCAL_STORE_SHORT_BODY) == ticket.epoch)
     if not authorized:
         _rotate_batch(ticket)
+        release_owner_pin_builds(root)
         return _refused("LOCAL_STORE_GENERATION_CHANGED")
     if isinstance(ticket.pin_batch, _UnpublishedBatch):
         # 资格片之后才建成状态库，不能把发布前的批交给新代，也不跳过新代的资格核对。
@@ -765,10 +767,18 @@ def retire_owner_short_bodies(root: Path, store, *, now: datetime):
     # absent: _short_body_write_ticket 只在本库启用短正文后设置（本模块 :185）；没有就是未启用，回 LOCAL_STORE_NOT_ACTIVATED
     ticket = getattr(store, "_short_body_write_ticket", None)
     if not ticket or ticket.root != root or ticket.db != store.db_path:
+        release_owner_pin_builds(root)
         return _refused("LOCAL_STORE_NOT_ACTIVATED")
     if ticket.done:
+        if not ticket.due_pages:
+            release_owner_pin_builds(root)
         return {"state": "complete", "checked": 0}
-    return _visit(root, store, ticket, now)
+    outcome = _visit(root, store, ticket, now)
+    if (outcome["state"] == "complete" and not ticket.due_pages) or (
+        outcome["state"] not in {"complete", "more", "yielded", "references_pending"}
+    ):
+        release_owner_pin_builds(root)
+    return outcome
 
 
 def _visit(root, store, ticket, now, *, catchup=None):
@@ -1174,7 +1184,10 @@ def eligible(root, *, work=None):
             work.plan.inventory_delay = min(64, work.plan.inventory_delay * 2)
             work.plan.recheck_at = work.plan.visit + work.plan.inventory_delay
             work.plan.timed_recheck = work.plan.recheck_at, None
-    return work.reason in {"ready", "catchup"}
+    ready = work.reason in {"ready", "catchup"}
+    if not ready and work.reason != "references_pending":
+        release_owner_pin_builds(root)
+    return ready
 
 
 def activate_stores(root, *, ready, proof_for, deadline_s, work):
@@ -1185,6 +1198,8 @@ def activate_stores(root, *, ready, proof_for, deadline_s, work):
     from ..local_storage.schema import _LOCAL_CONNECTION_TIMEOUT
 
     def result(code):
+        if code not in {"more", "yielded", "RETIRE_BUDGET_EXHAUSTED", "references_pending"}:
+            release_owner_pin_builds(root)
         return {state.LOCAL_STORE_SHORT_BODY.name: (state.Result(code), None)}
 
     def deferred(code):
