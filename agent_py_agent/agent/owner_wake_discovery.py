@@ -3557,13 +3557,15 @@ def _remembered_legacy_paths(home: Path, task_ids: dict[str, str | None]) -> dic
 
 
 def _located_wake_ids(home: Path, paths: Iterable[tuple[str, str]]) -> set[str]:
-    """显式定位只选择旧扫描原会读取的本户 runs/tasks 状态叶子。"""
+    """已核实定位直接定状态；只有真正缺失的状态才重找本户账本。"""
     from .conversation.task_locator import _read_candidate
     from .user_space.home_indexes import task_ref_lookup_scope
 
     scope = task_ref_lookup_scope(home)
     supplied_home = home.absolute()
-    found = set()
+    found: set[str] = set()
+    missing: set[str] = set()
+    decided: set[str] = set()
     for task_id, raw in paths:
         if task_id in found:
             continue
@@ -3572,10 +3574,32 @@ def _located_wake_ids(home: Path, paths: Iterable[tuple[str, str]]) -> set[str]:
             address = address.relative_to(supplied_home)
         parts = _discovery_state_path(scope.owner_root, str(address))
         if parts is None or len(parts) != 5 or parts[0] not in {"runs", "tasks"}:
+            decided.add(task_id)
             continue
-        candidate, state, _reason = _read_candidate(scope, Path(*parts[:-2]), task_id)
-        if candidate is not None and str(state.get("status") or "").strip().upper() in _UNFINISHED_RUN_STATUSES:
-            found.add(task_id)
+        candidate, state, reason = _read_candidate(scope, Path(*parts[:-2]), task_id)
+        if reason == "missing_state":
+            missing.add(task_id)
+        else:
+            decided.add(task_id)
+            if candidate is not None and str(state.get("status") or "").strip().upper() in _UNFINISHED_RUN_STATUSES:
+                found.add(task_id)
+
+    # 已核实终态或被拒绝的定位都不扩大查找，即使同一任务的另一份指针缺失。
+    missing.difference_update(decided)
+    if missing:
+        # 复用已有同户日期枚举和单叶 no-follow / 归属验证；历史快照不是权限证明。
+        for parts in _task_discovery_paths(scope.owner_root, links=False):
+            if parts is None:
+                continue
+            candidate, state, _reason = _read_candidate(scope, Path(*parts[:-2]))
+            if candidate is None:
+                continue
+            task_id = state["task_id"]
+            if task_id in missing and str(state.get("status") or "").strip().upper() in _UNFINISHED_RUN_STATUSES:
+                found.add(task_id)
+                missing.remove(task_id)
+                if not missing:
+                    break
     return found
 
 
