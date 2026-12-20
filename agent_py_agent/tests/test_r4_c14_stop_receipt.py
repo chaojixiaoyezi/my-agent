@@ -16,6 +16,7 @@ from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_fil
 from agent_py_agent.tests.test_r4_stop_prepared_recovery import _bound_request
 from agent_py_agent.tests.test_stop_convergence_state_machine import (
     _ALL_PROVEN,
+    _queued,
     _receipt_path,
     _request,
     _thread,
@@ -40,6 +41,8 @@ def test_stop_handoff_receipt_follows_original_cancel_and_exit_evidence(gateway)
 
     def prove_on_stop_lane():
         assert current_thread().name.startswith("gateway-http-stop")
+        # 有调度器时第一段发布原代围栏，返回 0 表示投递和核证已就绪。
+        assert operations.drain_stop_obligations(agent, paths) == 0
         return operations.drain_stop_obligations(agent, paths)
 
     generation = {target: [claim.execution_attempt_id, claim.lease_epoch, run["agent_run_id"], run["attempt_id"]]}
@@ -55,15 +58,14 @@ def test_stop_handoff_receipt_follows_original_cancel_and_exit_evidence(gateway)
         path = _receipt_path(gateway, op)
         stored = read_json_file(path)
         assert stored["stop_manifest"]["stop_request_generations"] == generation
-
-        # 模拟升级前真实 pending 文件。只读 GET 不能改正文、借另一代进度或声称已送达。
-        stored["result"].pop("delivery_status", None)
-        stored["result"]["message"] = "停止已送达，正在确认目标全部退出；可用同一 operation_id 查询进度。"
-        write_json_file_atomic(path, stored)
+        assert stored["state"] == "prepared" and stored["stop_manifest"]["acted"] is None
         old = path.read_bytes()
         code, reread = _request(gateway, "GET", f"/control-status/{op}")
         assert code == 200 and reread["operation_id"] == op and path.read_bytes() == old
         assert_unknown(reread)
+        code, replay = post()
+        assert code == 202 and replay["operation_id"] == op and path.read_bytes() == old
+        assert_unknown(replay)
 
         future = server.server._lanes.submit_stop_maintenance(prove_on_stop_lane)
         assert future is not None
@@ -76,8 +78,21 @@ def test_stop_handoff_receipt_follows_original_cancel_and_exit_evidence(gateway)
         assert claim.path.is_file() and read_json_file(claim.path)["cancel_requested"] is True
         assert repo.get_attempt(run["attempt_id"])["status"] == "cancelled"
 
-        # 旧回执也可能保留真实资源失败；已核实的取消与该失败分开，显式拒绝仍须保留。
         positive = read_json_file(path)
+        # 等磁盘真的进入 pending 才模拟旧版回执，使用首个 HTTP 回执中尚未确认的四证。
+        stored = read_json_file(path)
+        assert stored["state"] == "stop_convergence_pending"
+        stored["result"]["details"]["convergence"] = pending["details"]["convergence"]
+        stored["result"].pop("delivery_status", None)
+        stored["result"]["message"] = "停止已送达，正在确认目标全部退出；可用同一 operation_id 查询进度。"
+        write_json_file_atomic(path, stored)
+        old = path.read_bytes()
+        code, reread = _request(gateway, "GET", f"/control-status/{op}")
+        assert code == 200 and reread["operation_id"] == op and path.read_bytes() == old
+        assert_unknown(reread)
+        write_json_file_atomic(path, positive)
+
+        # 旧回执也可能保留真实资源失败；已核实的取消与该失败分开，显式拒绝仍须保留。
         legacy = read_json_file(path)
         original_error = "原资源仍未退出，请核实原任务。"
         legacy["result"].update(ok=False, delivery_status="unknown", error_code="TASK_RESOURCE_STOP_UNCONFIRMED")
@@ -104,6 +119,39 @@ def test_stop_handoff_receipt_follows_original_cancel_and_exit_evidence(gateway)
     assert code == 200 and finished["control_state"] == "completed" and finished["operation_id"] == op, finished
     assert finished["details"]["convergence"]["proofs"] == _ALL_PROVEN and finished["delivery_status"] == "accepted"
     assert read_json_file(path)["stop_manifest"]["stop_request_generations"] == generation
+
+
+@pytest.mark.parametrize("window", ["concurrent_post", "busy_after_write"])
+def test_first_stop_write_preserves_handoff_on_readback(gateway, monkeypatch, window):
+    agent, paths, _ = gateway
+    original = _queued(gateway, _thread(gateway), "queued")
+    write = operations._stop_receipt_write
+    replies = []
+
+    def post():
+        return _request(gateway, "POST", "/client/turn-stop", {"message_id": "first-write"})
+
+    def publish(paths, receipt):
+        if window == "concurrent_post":
+            # 原请求持有操作锁，另一条同号请求先写入原代清单。
+            replies.append(post())
+        write(paths, receipt)
+        if window == "busy_after_write":
+            raise BlockingIOError("首写已完成，后续步骤暂忙")
+
+    with ExitStack() as life, monkeypatch.context() as fault:
+        life.callback(stop_convergence.register_stop_obligation_waker(paths, Event().set))
+        fault.setattr(operations, "_stop_receipt_write", publish)
+        replies.append(post())
+        assert len(replies) == (2 if window == "concurrent_post" else 1)
+        op = replies[0][1]["operation_id"]
+        for code, reply in replies:
+            assert code == 202 and reply["operation_id"] == op, reply
+            assert reply["control_state"] == "stop_convergence_pending" and reply["delivery_status"] == "unknown", reply
+            assert reply["details"]["convergence"]["proofs"] == dict.fromkeys(_ALL_PROVEN, False)
+        assert read_json_file(_receipt_path(gateway, op))["state"] == "prepared"
+    assert operations.drain_stop_obligations(agent, paths) is None
+    assert read_json_file(paths.terminal / original.name)["terminal_response"]["status"] == "cancelled"
 
 
 def _assert_incomplete(reply, op, delivery):

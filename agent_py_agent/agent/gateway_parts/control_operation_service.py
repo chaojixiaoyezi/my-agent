@@ -757,10 +757,8 @@ def _submit_control_operation(agent, paths, command, scope, command_text):
             raise GatewayLockDeadlineExpired() from error
         if not control_input_matches_receipt(saved, scope, digest_text, input_digest):
             raise GatewayControlOperationConflict("gateway control message id was reused with different input") from error
-        if saved.command_kind == "stop" and saved.stop_manifest is not None and _stop_needs_drive(saved):
-            from .stop_convergence import restore_stop_obligation
-
-            restore_stop_obligation(paths, operation_id, noted_at=_stop_deadline_origin(saved.stop_manifest) or saved.updated_at)
+        if saved.command_kind == "stop" and saved.stop_manifest is not None:
+            return _restore_stop_submission(paths, saved)
         return saved
 
 
@@ -823,7 +821,7 @@ def _admit_control_operation(agent, paths, command, scope, operation_id, operati
                 )
             if (observed.state != "prepared"
                     or observed.command_kind not in _CONTROL_PREFLIGHT_KINDS and not _is_thread_setting(command)):
-                return observed
+                return _stop_handoff_receipt(paths, observed) or observed
     if command.kind == "stop" and observed is None:
         # 只以原回执文件锁做首次创建 CAS，不在操作锁外执行取消或推进任何已有回执。
         # 先冻结本次目标；即使原锁持有者一直不退出，watcher 也只会补送这一代。
@@ -862,7 +860,37 @@ def _record_waiting_stop(agent, paths, operation_id, operation_input, command, s
           gateway_post_action_commit_scope(action_committed=True)):
         _write_control_receipt(paths, operation_id, pending)
     note_stop_obligation(paths, operation_id, noted_at=_stop_deadline_origin(manifest) or receipt.updated_at)
-    return pending
+    return _stop_handoff_receipt(paths, pending) or pending
+
+
+def _restore_stop_submission(paths, receipt):
+    """并发首写或写后锁忙时，以已持久化的原回执恢复调度和对外状态。"""
+    from .stop_convergence import restore_stop_obligation
+
+    if not _stop_needs_drive(receipt):
+        return receipt
+    restore_stop_obligation(paths, receipt.operation_id,
+                            noted_at=_stop_deadline_origin(receipt.stop_manifest) or receipt.updated_at)
+    return _stop_handoff_receipt(paths, receipt) or receipt
+
+
+def _stop_handoff_receipt(paths, receipt):
+    """后台已接管的停止对外沿用待核证回执，磁盘仍保留恢复所需的准确写入阶段。"""
+    from .stop_convergence import acted_live_stop_request, stop_handoff_available, unproven_stop_convergence
+
+    manifest = receipt.stop_manifest
+    if (manifest is None or receipt.state not in {"prepared", "executing", "stop_convergence_pending"}
+            or not stop_handoff_available(paths, receipt)):
+        return None
+    # 已有核证结果或仅投递中断信号时保留原回执，重放仍由原调度器负责。
+    if receipt.state == "stop_convergence_pending" or "stop_requests" not in manifest:
+        return receipt
+    # 首送尚无任何证明。只读冻结的请求代次，不从当前会话重新选择目标。
+    target = receipt.expected_turn_id or acted_live_stop_request(manifest, {"requests": manifest["stop_requests"]})
+    state = "stop_convergence_pending"
+    result = {"kind": "stop", "ok": True, "request_id": target}
+    return replace(receipt, state=state, result=_stop_convergence_result(
+        manifest, result, unproven_stop_convergence(manifest), state))
 
 
 # 操作锁覆盖状态推进；重复请求沿已持久化的原回执恢复。
@@ -883,15 +911,12 @@ def _execute_gateway_control_operation_locked(
         scope=scope,
     )
     if receipt.command_kind == "stop" and (receipt.state in _STOP_CONTINUABLE_STATES or receipt.state == "prepared"):
-        from .stop_convergence import restore_stop_obligation, stop_handoff_available
-
         try:
             if not existing:
                 return _execute_first_stop_locked(agent, paths, receipt, command, scope)
             # 同 ID 重放不与后台争抢首送。已过晚证期限的显式复核仍沿原合同。
-            if (receipt.state != "physical_exit_unconfirmed" and receipt.stop_manifest is not None
-                    and stop_handoff_available(paths, receipt)):
-                return receipt
+            if handoff := _stop_handoff_receipt(paths, receipt):
+                return handoff
             return _continue_stop_operation_locked(agent, paths, receipt)
         except BlockingIOError:
             # 子步骤仍可能有自己的期限。只有同一操作锁下已持久化的原清单才能交给 watcher，
@@ -899,10 +924,7 @@ def _execute_gateway_control_operation_locked(
             saved = read_gateway_control_operation(paths, operation_id, read_only=True)
             if saved is None or saved.input_digest != receipt.input_digest or saved.stop_manifest is None:
                 raise
-            if _stop_needs_drive(saved):
-                restore_stop_obligation(paths, operation_id,
-                                        noted_at=_stop_deadline_origin(saved.stop_manifest) or saved.updated_at)
-            return saved
+            return _restore_stop_submission(paths, saved)
     if _new_session_needs_readback(receipt):
         return _reconcile_new_session_locked(agent, paths, receipt)
     if receipt.state in {"completed", "terminal_unknown"}:
@@ -1228,7 +1250,6 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
         note_stop_obligation,
         observe_stop_ptys,
         settle_stop_obligation,
-        stop_handoff_available,
         stop_targets_scope,
     )
 
@@ -1249,7 +1270,9 @@ def _execute_first_stop_locked(agent, paths, receipt, command, scope):
               gateway_post_action_commit_scope(action_committed=True)):
             _stop_receipt_write(paths, prepared)
         note_stop_obligation(paths, receipt.operation_id, noted_at=manifest.get("stop_started_at", receipt.updated_at))
-        if stop_handoff_available(paths, prepared) or gateway_request_remaining_seconds() == 0.0:
+        if handoff := _stop_handoff_receipt(paths, prepared):
+            return handoff
+        if gateway_request_remaining_seconds() == 0.0:
             return prepared
     execution_receipt = _with_control_conversation_thread(agent, receipt, scope)
     with (nullcontext() if keep_prepared else
@@ -1348,7 +1371,7 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False, r
     scope = _receipt_scope(receipt)
     if receipt.state == "prepared":
         # GET/保留扫描仅补登记；车道拿到原操作锁后才按磁盘清单恢复，绝不重新选择活跃目标。
-        from .stop_convergence import restore_stop_obligation
+        from .stop_convergence import restore_stop_obligation, stop_handoff_available
 
         if not automatic:
             restore_stop_obligation(paths, receipt.operation_id, noted_at=_stop_deadline_origin(manifest) or receipt.updated_at)
@@ -1357,8 +1380,8 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False, r
         receipt = _begin_frozen_stop(agent, paths, receipt, scope, manifest, fence=True)
         if receipt.state != "executing":
             return receipt
-        if automatic and receipt.stop_manifest.get("stop_attempts"):
-            # 栅栏已经按原执行轮通知整树。先让同批其他回合也中断传输，再做可能等待创建锁的资源清理。
+        if automatic and receipt.stop_manifest.get("stop_attempts") and stop_handoff_available(paths, receipt):
+            # 只有在线调度器能接续第二段。独立恢复必须在本拍投递，不能把 executing 留给不存在的消费者。
             return receipt
         manifest = advanced = receipt.stop_manifest
     else:
@@ -2111,9 +2134,8 @@ def reconcile_gateway_control_operation(
     if observed is None:
         return None
     with try_gateway_control_operation_transition(paths, operation_id) as acquired:
-        if not acquired:
-            return observed
-        return _reconcile_local_control_operation_locked(agent, paths, operation_id)
+        receipt = _reconcile_local_control_operation_locked(agent, paths, operation_id) if acquired else observed
+        return receipt and (_stop_handoff_receipt(paths, receipt) or receipt)
 
 
 # 函数用途: 结算本机旧executing及插话回执；每次原状态更新保持完整来源和原件检查。
@@ -2215,6 +2237,9 @@ def gateway_control_operation_status_payload(
                 and manifest and (not manifest["complete"] or manifest.get("pending_queue_coverage")
                                   or manifest.get("acted_partial"))):
             _project_stop_delivery(payload, receipt.stop_manifest, receipt.state)
+            if (receipt.state == "stop_convergence_pending" and manifest["acted"] is None
+                    and payload.get("ok") and payload["delivery_status"] == "unknown"):
+                payload["message"] = f'{_stop_progress_message(receipt)}{payload["message"]}'
         if (receipt.state == "completed" and receipt.command_kind != "steer"
                 and "delivery_status" not in receipt.result):
             payload["delivery_status"] = "accepted"

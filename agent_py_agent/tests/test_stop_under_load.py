@@ -85,7 +85,7 @@ def test_stop_returns_before_child_exit_and_retires_workers(tmp_path, monkeypatc
             client.request("POST", route, json.dumps({"conversation_id": conversation, **body}), headers)
             with client.getresponse() as response:
                 result = json.loads(response.read())
-                assert response.status == 202, result
+                assert response.status == 202, (route, conversation, result)
                 return result
 
     def stop(turn):
@@ -176,7 +176,10 @@ def test_stop_returns_before_child_exit_and_retires_workers(tmp_path, monkeypatc
         assert not calls, calls
         assert len({r["operation_id"] for r in replies}) == len(selected)
         for reply, (_, _, claim) in zip(replies, selected, strict=True):
-            assert reply["ok"] and reply["control_state"] in {"prepared", "executing", "stop_convergence_pending"}
+            assert reply["ok"] and reply["control_state"] == "stop_convergence_pending"
+            assert reply["request_id"] == claim.request_id and reply["receipt_id"] == reply["operation_id"]
+            assert reply["delivery_status"] == "unknown"
+            assert reply["details"]["convergence"]["proofs"] == dict.fromkeys(stop_convergence.STOP_PROOF_NAMES, False)
             assert "正在停止" in reply["message"] and "秒" in reply["message"]
             receipt = operations.read_gateway_control_operation(paths, reply["operation_id"])
             assert receipt.stop_manifest["stop_requests"] == [claim.request_id]
