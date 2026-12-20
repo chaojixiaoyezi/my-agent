@@ -200,3 +200,44 @@ def test_50_listener_lifecycles_while_judge_can_start(tmp_path, monkeypatch):
             starts.clear()
     assert seen == list(range(51))
     assert _counts(starts)["starts"] == 0, _counts(starts)
+
+
+def test_deadline_reports_before_inert_model_returns():
+    # 只测期限工作项。没有 owner、审批存储或凭据，不代替授权入口验收。
+    from agent_py_agent.agent.concurrency.daemon_executor import RUNTIME_DEADLINES, DeferredCall
+
+    expired, release, other_deadline = threading.Event(), threading.Event(), threading.Event()
+    observations = []
+
+    def timeout():
+        observations.append(_MARK.get())
+        expired.set()
+        assert release.wait(10)
+
+    def delayed(request):
+        try:
+            assert expired.wait(10)
+            RUNTIME_DEADLINES.start(DeferredCall(other_deadline.set), 0)
+            # 即使本次到期的结算仍在阻塞，别的截止提示也照常派发。
+            assert other_deadline.wait(5)
+            return request
+        finally:
+            release.set()
+
+    token = _MARK.set("expiry-context")
+    try:
+        reply, late = policy._invoke_judge_before_deadline(delayed, "example", 0.01, timeout)
+    finally:
+        _MARK.reset(token)
+    assert reply == "example" and late and observations == ["expiry-context"]
+
+
+def test_50_timely_inert_model_calls_do_not_start_threads(monkeypatch):
+    starts = _count_starts(monkeypatch)
+    expired = []
+    for index in range(51):
+        reply, late = policy._invoke_judge_before_deadline(lambda x: x, index, 20, lambda: expired.append(index))
+        assert reply == index and not late
+        if index == 0:
+            starts.clear()
+    assert not expired and not starts
