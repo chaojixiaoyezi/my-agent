@@ -136,6 +136,14 @@ class RuntimeDatabaseDeferred(sqlite3.OperationalError):
         super().__init__(self.code + ": " + reason)
 
 
+class SQLiteWriteAdmissionDeferred(RuntimeDatabaseDeferred):
+    """队列登记时只需原因，等到实际超时才构造拒绝。"""
+    reason = "sqlite_write_busy"
+
+    def __init__(self):
+        super().__init__(self.reason, effect_outcome="not_started")
+
+
 class RuntimeDatabaseRecoveryRequired(RuntimeDatabaseDeferred):
     """自动抢救无法安全完成的数据库恢复需求，须保留备份并离线恢复。"""
     sqlite_errorcode = sqlite3.SQLITE_CORRUPT
@@ -557,23 +565,21 @@ def _records():
 
 def guarded_runtime_connect(
     path, connect, *, readonly_parent_fd=None, readonly_reservation=None, generation_present=True,
-    admission_wait_seconds=None, readonly_deadline: float | None = None,
+    admission_wait_seconds=None, readonly_deadline: float | None = None, database_deadline: float | None = None,
 ):
     """在打开代次门和物理库前预约，并随原连接关闭证明归还。
 
     S3-4：普通车道容量不足时在取代次门之前有界等待（默认上限 SQLITE_POOLED_CAPACITY_WAIT_SECONDS）；
-    admission_wait_seconds=0 的调用方（如不许等锁的 existing_only 打开）保持立即判定。
+    database_deadline 只供有进展的单库排队使用。admission_wait_seconds=0 仍立即判定。
     """
-    from ..io.sqlite_pool import (
-        SQLITE_POOLED_CAPACITY_WAIT_SECONDS,
-        reserve_sqlite_connection_waiting,
-    )
+    from ..io.sqlite_pool import reserve_sqlite_connection_waiting
 
     readonly = readonly_reservation is not None
     if not generation_present and not readonly:
         raise ValueError("only an existing read-only projection may lack a generation sidecar")
-    wait = SQLITE_POOLED_CAPACITY_WAIT_SECONDS if admission_wait_seconds is None else admission_wait_seconds
-    capacity = readonly_reservation() if readonly else reserve_sqlite_connection_waiting(_path(path), wait_seconds=wait)
+    capacity = readonly_reservation() if readonly else reserve_sqlite_connection_waiting(
+        _path(path), wait_seconds=admission_wait_seconds, database_deadline=database_deadline,
+    )
     try:
         guard = (runtime_db_generation_guard(
             path, readonly_parent_fd=readonly_parent_fd, readonly_existing=readonly,

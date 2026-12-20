@@ -1262,8 +1262,11 @@ class RuntimeSchemaMixin:
 
         remaining = model_read_timeout_ms()
         wait = None if remaining is None else remaining / 1000
+        # 普通读写在原连接预算内等同库归还。现存库控制面和模型短读沿用各自的短期限。
+        deadline = None if existing_only or read_only or remaining is not None else time.monotonic() + busy_timeout_ms / 1000
         conn = guarded_runtime_connect(
             self.db_path, open_native, admission_wait_seconds=0.0 if existing_only else wait,
+            database_deadline=deadline,
         )
         conn.row_factory = sqlite3.Row
         try:

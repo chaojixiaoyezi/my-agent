@@ -49,6 +49,7 @@ from ..contracts.effect_settlement import (
 )
 from ..contracts.tool_execution_result import TOOL_EXECUTION_RESULT_SCHEMA
 from ..io.sqlite_connection import sqlite_error_details
+from ..io.sqlite_pool import begin_queued_sqlite_write
 from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
 from ..local_storage.tool_operations import (
     TOOL_OPERATION_CANCELLED,
@@ -99,12 +100,14 @@ from .operations import (
 )
 from .recovery_guard import (
     RUNTIME_WRITE_BUSY_TIMEOUT_MS,
+    SETTLE_ADMISSION_RETRY_BUDGET_SECONDS,
     SETTLE_BUSY_TIMEOUT_MS,
     SETTLE_FAILURE_MARK_BUSY_TIMEOUT_MS,
     RuntimeDatabaseDeferred,
     retry_settlement_admission,
     sqlite_attempt_busy_timeout,
 )
+from .schema import parked_runtime_connection_reuse
 from .tool_result_blobs import (
     commit_tool_result_blob,
     externalize_tool_result,
@@ -229,7 +232,8 @@ class ManagedOperationStore:
             raise AuthorityContextMissing(
                 f"MANAGED 工具调用缺少调用者 attempt: {request.run_id}"
             )
-        with self._repo._runtime_connection() as conn:
+        # RPC 工位不能借用父线程的连接。复核结束就把本次短读归还停放栈，下一次仍按原身份查库。
+        with parked_runtime_connection_reuse("runtime_db.tool_authority"), self._repo._runtime_connection() as conn:
             row = conn.execute(
                 """
                 SELECT ar.current_attempt_id, ar.current_attempt_generation,
@@ -1720,7 +1724,10 @@ def _settle_operation_via_repo(
         conn = stack.enter_context(repo._runtime_connection())
         stack.enter_context(sqlite_attempt_busy_timeout(conn, SETTLE_BUSY_TIMEOUT_MS))
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            # 并发完成时只让队头争取 SQLite 写权，避免所有结算同时消耗原生忙等预算。
+            begin_queued_sqlite_write(
+                repo.db_path, conn, deadline=time.monotonic() + SETTLE_ADMISSION_RETRY_BUDGET_SECONDS,
+            )
             row = _operation_with_current_epoch_in_tx(conn, operation_id)
             payload = _outcome_payload(row)
             holder = payload.get("holder") if isinstance(payload.get("holder"), dict) else {}

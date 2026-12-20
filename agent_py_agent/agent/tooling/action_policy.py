@@ -14,11 +14,11 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable
-from contextvars import copy_context
+from contextvars import Context, copy_context
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.directory_lock import locked_private_directory
@@ -69,6 +69,9 @@ from .runtime_boundary import exact_read_boundary_error
 from .runtime_contracts import ToolCall
 from .workspace_scopes import authoritative_workspace_scopes
 from .write_boundary import validate_write_boundary, write_boundary_error_code
+
+if TYPE_CHECKING:
+    from ..concurrency.work_item_pool import WorkItemHandle
 
 ActionStatus = Literal["allow", "ask", "deny"]
 _EFFECT_RANK = {"read_only": 0, "mutating": 1, "dangerous": 2}
@@ -2051,14 +2054,33 @@ def _judge_result(response):
     return validate_object(value, JUDGE_RESPONSE_SCHEMA)
 
 
+def _invoke_judge_before_deadline(invoke, request, remaining, on_timeout):
+    """共用调度器只发布工作项，不占用其唯一线程执行超时落盘。"""
+    from ..concurrency.daemon_executor import RUNTIME_DEADLINES, DeferredCall
+    from ..concurrency.work_item_pool import TOOL_WAIT_POOL
+
+    deadline = time.monotonic() + remaining
+    expiry = TOOL_WAIT_POOL.prepare(on_timeout, context=copy_context())
+    # 真正执行结算的是带调用者 context 的 expiry，定时提示本身不带该请求。
+    timer = Context().run(DeferredCall, expiry.start)
+    try:
+        RUNTIME_DEADLINES.start(timer, deadline - time.monotonic())
+        response = invoke(request)
+        late = time.monotonic() >= deadline
+    finally:
+        # cancel 定时提示不能撤回已经被调度器领取的回调；取消/等待的是实际工作项。
+        stopped = expiry.cancel_if_not_started()
+        timer.cancel()
+        if not stopped:
+            expiry.join()
+    return response, late or not stopped
+
+
 def _run_judge(call, entry, config, model_call, clock, key):
-    """一个物理模型 worker 与至多一个定时器；两者退出前始终占同一全局槽。"""
+    """模型与已经触发的超时结算都结束后才归还原全局槽。"""
     nonce = uuid.uuid4().hex
-    claimed, reserved, timer = None, False, None
-    timer_started = False
+    claimed, reserved = None, False
     started = time.monotonic()
-    lock = threading.Lock()
-    flags = {'timed_out': False, 'returned': False}
 
     def fail():
         if claimed:
@@ -2071,13 +2093,6 @@ def _run_judge(call, entry, config, model_call, clock, key):
                 _record_usage(call.owner_home, nonce, clock(), outcome='failed')
             except Exception:
                 _policy_judge_logger.warning('W2 judge 用量结算失败', exc_info=False)
-
-    def timeout():
-        with lock:
-            if flags['returned']:
-                return
-            flags['timed_out'] = True
-        fail()
 
     try:
         claimed = _claim_judge(call, entry, nonce, clock(), config['timeout_seconds'])
@@ -2098,19 +2113,7 @@ def _run_judge(call, entry, config, model_call, clock, key):
         if remaining <= 0:
             raise HostAPIError('STATE_CONFLICT', 409)
         _record_usage(call.owner_home, nonce, clock(), called=True)
-        deadline = time.monotonic() + remaining
-        timer_context = copy_context()
-        timer = threading.Timer(remaining, lambda: timer_context.run(timeout))
-        timer.name = 'w2-judge-timeout'
-        timer.daemon = True
-        timer.start()
-        timer_started = True
-        response = invoke(request)  # 唯一一次调用；没有结构化或传输失败重试。
-        with lock:
-            flags['returned'] = True
-            late = flags['timed_out'] or time.monotonic() >= deadline
-            flags['timed_out'] = late
-        timer.cancel()
+        response, late = _invoke_judge_before_deadline(invoke, request, remaining, fail)
         if late:
             fail()
             _record_usage(call.owner_home, nonce, clock(), response=response)
@@ -2134,18 +2137,11 @@ def _run_judge(call, entry, config, model_call, clock, key):
             getattr(error, 'code', type(error).__name__))
         fail()
     finally:
-        try:
-            if timer is not None:
-                timer.cancel()
-                if timer_started:
-                    timer.join()
-        finally:
-            # 启动失败也归还槽；模型已退出才到此处，不能因 join 未启动的定时器泄漏。
-            with _jobs_lock:
-                _active_jobs.discard(key)
+        with _jobs_lock:
+            _active_jobs.discard(key)
 
 
-def schedule_judge(call, entry, config, model_call=None, clock=time.time) -> threading.Thread | None:
+def schedule_judge(call, entry, config, model_call=None, clock=time.time) -> WorkItemHandle | None:
     """无队列、非阻塞工作槽；注入的 model_call 接收 AuxiliaryModelCallRequest。"""
     if type(config) is not dict:
         config = {}
@@ -2183,22 +2179,21 @@ def schedule_judge(call, entry, config, model_call=None, clock=time.time) -> thr
     if full:
         _judge_state(call, current, 'none')
         return None
-    frozen = copy_context()
     if '_judge_material' in entry:
         current = {**current, '_judge_material': entry['_judge_material']}
     selected = replace(call, clock=clock)
     config = {'enabled': True, 'max_calls_per_hour': maximum, 'timeout_seconds': timeout,
         'model_profile_id': config.get('model_profile_id', '')}
-    thread = threading.Thread(name='w2-judge-worker', daemon=True,
-        target=lambda: frozen.run(_run_judge, selected, current, config, model_call, clock, key))
     try:
-        thread.start()
+        from ..concurrency.work_item_pool import MODEL_CALL_POOL
+
+        return MODEL_CALL_POOL.submit(lambda: _run_judge(selected, current, config, model_call, clock, key),
+                                      context=copy_context())
     except Exception:
         with _jobs_lock:
             _active_jobs.discard(key)
         _judge_state(call, current, 'failed')
         raise
-    return thread
 
 
 def schedule_for_request(request, runtime, entry, config, host):
