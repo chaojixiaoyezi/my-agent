@@ -252,8 +252,9 @@ def test_tool_dispatch_rate_limit_decisions_match_across_400_records(tmp_path, m
     _seed_400_ledger_records(store)
     assert len(store.list_runtime_gate_ledger(run_id=RUN_ID, limit=500)) == LEDGER_RECORD_COUNT
 
-    # 修前对照基线：直接经整行 list_runtime_gate_ledger 读取同样 400 条记录
-    full_row_store = SimpleNamespace(list_runtime_gate_ledger=store.list_runtime_gate_ledger)
+    # 修前对照基线：聚合入口拿到的是整行 list_runtime_gate_ledger 读出的同样 400 条记录
+    full_row_store = SimpleNamespace(list_runtime_gate_ledger=store.list_runtime_gate_ledger,
+                                     list_runtime_gate_rate_limit_rows=store.list_runtime_gate_ledger)
 
     with _runtime_dispatcher(tmp_path) as dispatch:
         for case_name in ("under_limit", "at_limit", "over_limit", "circuit_open", "recovered_tie"):

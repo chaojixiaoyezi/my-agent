@@ -129,6 +129,7 @@ class LocalStoreRuntimeGateLedgerMixin:
             ).fetchall()
         return [_runtime_gate_rate_limit_row(row) for row in rows]
 
+
 def _runtime_gate_values(record: RuntimeGateLedgerRecord, created_at: float, updated_at: float) -> tuple[object, ...]:
     return (
         record.run_id,
