@@ -13,21 +13,28 @@ from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from ..common.cancellation import ToolCancelled
-from ..common.encoding_detect import encode_like_original
+from ..common.encoding_detect import (
+    copy_and_encode_append,
+    encode_overwrite_and_utf8_before,
+)
 from ..common.file_version import StaleFileVersionError, check_file_version, file_version
 from ..common.json_io import _locked_json_path
 from ..contracts.artifact_acceptance import ArtifactAcceptanceRequest, validate_artifact
 from ..contracts.recovery import RecoveryAction
 from ..contracts.tool_input_schema import EXCLUSIVE_ARGUMENT_GROUPS_KEY
 from ..run_intent import prepare_run_intent_locators, reference_write_feedback
-from ..user_space.owner_quota import OwnerQuotaChange, OwnerQuotaExceeded, OwnerQuotaUnavailable
+from ..user_space.owner_quota import (
+    OwnerQuotaChange,
+    OwnerQuotaExceeded,
+    OwnerQuotaProjection,
+    OwnerQuotaUnavailable,
+)
 from ._filesystem_display import (
     build_text_diff_display,
     build_write_display,
-    existing_utf8_text_for_display,
 )
 from ._filesystem_helpers import (
     _MAX_WRITE_TEXT_CHARS,
@@ -141,6 +148,15 @@ class WriteRequest:
     content_policy: Any | None
     observed_version: str | None = None
     source_content: FileSourceContent | None = None
+    before_content: str | None = None
+    defer_append_encoding: bool = False
+
+
+@dataclass
+class _AppendTextPlan:
+    content: str
+    quota_projection: OwnerQuotaProjection | None = None
+    bytes_written: int = 0
 
 
 @dataclass(frozen=True)
@@ -310,11 +326,7 @@ class WriteFileTool(FileSystemTool):
                 error_code="PERSONA_INJECTION_BLOCKED",
                 effect_outcome="not_started",
             )
-        before_content = (
-            existing_utf8_text_for_display(request.target)
-            if request.mode == "overwrite" and request.content is not None
-            else None
-        )
+        before_content = request.before_content
         missing_dirs = _missing_parent_dirs(request.target)
         try:
             target = _prepare_write_target(self, request.target)
@@ -333,7 +345,9 @@ class WriteFileTool(FileSystemTool):
                 output_text=f"写入前创建父目录失败，目标文件与目录均未改变: {exc}",
             )
         diagnostics = FileSyntaxDiagnostics() if self.enable_file_syntax_diagnostics else None
-        write_error = _atomic_write_or_error(self, target, request, diagnostics, missing_dirs=missing_dirs)
+        bytes_written, write_error = _atomic_write_or_error(
+            self, target, request, diagnostics, missing_dirs=missing_dirs
+        )
         if write_error is not None:
             return write_error
         web_decision = check_web_project_post_write(target, self.workspace_root)
@@ -351,7 +365,7 @@ class WriteFileTool(FileSystemTool):
             run_scope=params.get("__run_scope"),
         )
         result = _write_result("write_file", target, output, web_decision)
-        result.result_envelope["bytes_written"] = len(request.data)
+        result.result_envelope["bytes_written"] = bytes_written
         result.result_envelope["file_version"] = file_version(target)
         if request.source_content is not None:
             result.result_envelope["source_ref"] = dict(request.source_content.source_ref)
@@ -367,7 +381,7 @@ class WriteFileTool(FileSystemTool):
                 path=self.display_path(target),
                 content=request.content,
                 mode=request.mode,
-                bytes_written=len(request.data),
+                bytes_written=bytes_written,
             )
         if feedback:
             result.result_envelope["soft_feedback"] = feedback
@@ -383,28 +397,56 @@ def _atomic_write_or_error(
     diagnostics: FileSyntaxDiagnostics | None = None,
     *,
     missing_dirs: tuple[str, ...] = (),
-) -> ToolHandlerOutcome | None:
-    """执行原子写入；失败返回 ToolHandlerOutcome，成功返回 None。从 execute 抽出以控行数。"""
-    write_started = False
+) -> tuple[int, ToolHandlerOutcome | None]:
+    """执行原子写入；失败返回 (0, ToolHandlerOutcome)，成功返回 (实际写入字节数, None)。"""
+    write_published = False
+    bytes_written = len(request.data)
     try:
         change = OwnerQuotaChange(
             target,
             len(request.data),
             append=request.mode == "append",
         )
-        with tool.quota_changes([change]):
-            write_started = True
-            observation = _atomic_write_bytes(target, request.data, mode=request.mode,
-                                              expected_version=request.observed_version, diagnostics=diagnostics)
+        with tool.quota_changes([change]) as projection:
+            append_plan = (
+                _AppendTextPlan(
+                    content=request.content,
+                    quota_projection=projection,
+                    bytes_written=bytes_written,
+                )
+                if request.defer_append_encoding and request.content is not None
+                else None
+            )
+            observation = _atomic_write_bytes(
+                target,
+                request.data,
+                mode=request.mode,
+                expected_version=request.observed_version,
+                diagnostics=diagnostics,
+                append_plan=append_plan,
+            )
+            write_published = True
+            if append_plan is not None:
+                bytes_written = append_plan.bytes_written
     except StaleFileVersionError as exc:
-        return ToolHandlerOutcome("write_file", False, str(exc), error_code="STALE_VERSION", effect_outcome="not_started", retryable=True)
+        return 0, ToolHandlerOutcome("write_file", False, str(exc), error_code="STALE_VERSION", effect_outcome="not_started", retryable=True)
     except (OwnerQuotaExceeded, OwnerQuotaUnavailable) as exc:
         outcome = owner_quota_error_result("write_file", exc)
-        if not write_started and not outcome.effect_outcome:
+        if not write_published and not outcome.effect_outcome:
             outcome.effect_outcome = "not_started"
-        return outcome
+        return 0, outcome
+    except UnicodeError as exc:
+        return 0, ToolHandlerOutcome(
+            "write_file",
+            False,
+            str(exc),
+            error_code="TOOL_INVALID_ARGUMENTS",
+            effect_outcome="not_started",
+            retryable=True,
+            recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
+        )
     except ValueError as exc:
-        return ToolHandlerOutcome(
+        return 0, ToolHandlerOutcome(
             "write_file",
             False,
             str(exc),
@@ -415,7 +457,7 @@ def _atomic_write_or_error(
         )
     except OSError as exc:
         pre_write = write_not_started(exc) and not any(os.path.lexists(path) for path in missing_dirs)
-        return os_error_outcome(
+        return 0, os_error_outcome(
             "write_file",
             exc,
             action_label="写入文件",
@@ -425,7 +467,7 @@ def _atomic_write_or_error(
             is_mutating=not pre_write,
         )
     update_syntax_diagnostics(diagnostics, observation)
-    return None
+    return bytes_written, None
 
 
 # 函数用途: 统一将 WriteScopeError 转为 ToolHandlerOutcome，并对 WRITE_FORBIDDEN 附带最多 5 个可写根与修复引导。
@@ -471,8 +513,15 @@ def _write_request(tool: WriteFileTool, params: dict[str, Any]) -> WriteRequest:
     observed_version = check_file_version(target, params.get("expected_version"))
     source = _write_source(tool, params, write_mode)
     content, data = (None, source.data) if source is not None else _write_payload(params)
+    before_content: str | None = None
+    defer_append_encoding = False
     if content is not None:
-        data = _preserve_existing_encoding(target, content, write_mode, data)
+        if write_mode == "overwrite":
+            data, before_content = _preserve_overwrite_encoding_and_before(
+                target, content, data, exists=observed_version != "absent"
+            )
+        elif write_mode == "append":
+            defer_append_encoding = True
     content_policy = _content_policy(raw_path, content, tool.max_inline_content_chars)
     return WriteRequest(
         raw_path=raw_path,
@@ -483,6 +532,8 @@ def _write_request(tool: WriteFileTool, params: dict[str, Any]) -> WriteRequest:
         content_policy=content_policy,
         observed_version=observed_version,
         source_content=source,
+        before_content=before_content,
+        defer_append_encoding=defer_append_encoding,
     )
 
 
@@ -509,18 +560,18 @@ def _persona_content(request: WriteRequest) -> str | None:
     return request.content
 
 
-# LLM: 追加与覆盖都使用同一原格式编码器；读取或编码失败必须先报错，不允许默认 UTF-8 覆盖未知字节。
-# 函数用途: 写文件前保留原编码、BOM、端序和换行；新文件继续使用 UTF-8。
-def _preserve_existing_encoding(
-    target: Path, content: str, mode: str, default_data: bytes
-) -> bytes:
-    """写既有文本文件时按其原编码+原换行写回(审计 #23):非 UTF-8/CRLF 文件不被静默改坏。
-
-    仅当覆盖/追加且目标已存在才探测；无法读取或编码时不写盘，不生成混合编码文件。
-    """
-    if mode not in ("overwrite", "append") or not target.exists():
-        return default_data
-    return encode_like_original(content, target.read_bytes(), append=mode == "append")
+# LLM: 覆盖写单次读取旧文件即可同时用于编码/换行保持和 UTF-8 差异展示；读取或编码失败写前即报错。
+# 函数用途: 覆盖已有文件时单遍提取原格式编码后字节与可选 UTF-8 旧正文；新文件维持默认 UTF-8。
+def _preserve_overwrite_encoding_and_before(
+    target: Path,
+    content: str,
+    default_data: bytes,
+    *,
+    exists: bool,
+) -> tuple[bytes, str | None]:
+    if not exists:
+        return default_data, None
+    return encode_overwrite_and_utf8_before(content, target.read_bytes())
 
 
 def _system_ledger_write_blocked_result(message: str) -> ToolHandlerOutcome:
@@ -739,20 +790,35 @@ def _atomic_write_bytes(
     target: Path, data: bytes, *, mode: str = "overwrite",
     create_only: bool = False, file_mode: int | None = None, expected_version: str | None = None,
     diagnostics: FileSyntaxDiagnostics | None = None,
+    append_plan: _AppendTextPlan | None = None,
 ) -> FileSyntaxObservation | None:
     missing_dirs = _missing_parent_dirs(target)
+    existing_stream: BinaryIO | None = None
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         check_file_version(target, expected_version)
-        original_mode = file_mode if file_mode is not None else (target.stat().st_mode & 0o777 if target.exists() else None)
+        exists = target.exists()
+        original_mode = file_mode if file_mode is not None else (target.stat().st_mode & 0o777 if exists else None)
+        if mode == "append" and exists:
+            existing_stream = target.open("rb")
         fd, tmp_name = tempfile.mkstemp(
             prefix=f".{target.name}.", suffix=_temp_suffix_for(target), dir=str(target.parent)
         )
     except OSError as exc:
+        if existing_stream is not None:
+            existing_stream.close()
         _mark_write_not_started(exc, missing_dirs)
         raise
     try:
-        observation = _write_temp_bytes(fd, target, data, mode=mode, diagnostics=diagnostics)
+        observation = _write_temp_bytes(
+            fd,
+            target,
+            data,
+            mode=mode,
+            diagnostics=diagnostics,
+            existing_stream=existing_stream,
+            append_plan=append_plan,
+        )
         _validate_final_artifact_candidate(Path(tmp_name), target)
         if original_mode is not None:
             os.chmod(tmp_name, original_mode & 0o777)
@@ -770,6 +836,9 @@ def _atomic_write_bytes(
     except Exception:
         _unlink_temp_file(tmp_name)
         raise
+    finally:
+        if existing_stream is not None and not existing_stream.closed:
+            existing_stream.close()
 
 
 # LLM: 诊断只读当前 mkstemp fd；关闭保留原写模式，普通诊断错误不拦发布，ToolCancelled 必须传播并清理候选。
@@ -777,9 +846,19 @@ def _atomic_write_bytes(
 def _write_temp_bytes(
     fd: int, target: Path, data: bytes, *, mode: str,
     diagnostics: FileSyntaxDiagnostics | None = None,
+    existing_stream: BinaryIO | None = None,
+    append_plan: _AppendTextPlan | None = None,
 ) -> FileSyntaxObservation | None:
-    with os.fdopen(fd, "w+b" if diagnostics is not None else "wb") as file:
-        _copy_existing_for_append(file, target, mode)
+    open_mode = "w+b" if (diagnostics is not None or append_plan is not None) else "wb"
+    with os.fdopen(fd, open_mode) as file:
+        data = _copy_existing_for_append(
+            file,
+            target,
+            mode,
+            data,
+            existing_stream=existing_stream,
+            append_plan=append_plan,
+        )
         file.write(data)
         file.flush()
         os.fsync(file.fileno())
@@ -811,11 +890,51 @@ def _note_atomic_publication(target: Path, candidate: os.stat_result) -> None:
     record_publication(cell.request.store, cell.record, target, installed)
 
 
-def _copy_existing_for_append(file: object, target: Path, mode: str) -> None:
-    if mode != "append" or not target.exists():
+def _copy_existing_for_append(
+    file: BinaryIO,
+    target: Path,
+    mode: str,
+    data: bytes,
+    *,
+    existing_stream: BinaryIO | None = None,
+    append_plan: _AppendTextPlan | None = None,
+) -> bytes:
+    if mode != "append":
+        return data
+    stream = existing_stream
+    if stream is None:
+        if not target.exists():
+            if append_plan is not None:
+                append_plan.bytes_written = len(data)
+            return data
+        stream = target.open("rb")
+    with stream:
+        if append_plan is None:
+            shutil.copyfileobj(stream, file)
+            return data
+        encoded = copy_and_encode_append(
+            stream,
+            file,
+            append_plan.content,
+            chunk_size=shutil.COPY_BUFSIZE,
+        )
+    _check_append_projection_growth(append_plan.quota_projection, len(data), len(encoded))
+    append_plan.bytes_written = len(encoded)
+    return encoded
+
+
+def _check_append_projection_growth(
+    projection: OwnerQuotaProjection | None,
+    reserved_bytes: int,
+    actual_bytes: int,
+) -> None:
+    if projection is None or actual_bytes <= reserved_bytes:
         return
-    with target.open("rb") as existing:
-        shutil.copyfileobj(existing, file)
+    projected = projection.projected_bytes + (actual_bytes - reserved_bytes)
+    if projected > projection.max_bytes:
+        raise OwnerQuotaExceeded(
+            OwnerQuotaProjection(projection.used_bytes, projected, projection.max_bytes)
+        )
 
 
 def _unlink_temp_file(tmp_name: str) -> None:
