@@ -343,7 +343,7 @@ _TRANSIENT_CONTROL_BUSY_CODES = frozenset({"GATEWAY_CONTROL_IO_BUSY", "GATEWAY_L
 
 def is_transient_control_contention(kind: str, result: ConversationControlResult) -> bool:
     return (
-        kind != "new"
+        kind == "model"
         and not result.operation_id
         and result.error_code in _TRANSIENT_CONTROL_BUSY_CODES
         and isinstance(result.details, dict)
@@ -538,7 +538,7 @@ def _gateway_control_result_from_body(
 
         message = unconfirmed_stop_message()
     details = dict(body["details"]) if isinstance(body.get("details"), dict) else None
-    if (http_status == 503 and body.get("ok") is False
+    if (kind == "model" and http_status == 503 and body.get("ok") is False
             and body.get("effect_outcome") == "not_started" and body.get("retryable") is True):
         if not delivery_status:
             delivery_status = "rejected"
