@@ -1207,12 +1207,14 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             self._remember_pin_ancestors(root)
         self.workspace_inventory = Path(context.home.owner_workspace_dir) / "runtime/workspaces"
         self.inventory = {Path(context.home.owner_home_dir), self.workspace_inventory}
+        self.local_store_round: Any = None
 
     def close(self):
         with self.lock:
             if self.closed:
                 return
             self.closed = True
+            self.local_store_round = None
             try:
                 self.steps.close()
             finally:
@@ -3386,6 +3388,29 @@ def release_owner_pin_builds(owner_home) -> None:
                 build.lock.release()
     for old in retired:
         old.close()
+
+
+def _active_pin_projection(owner_home: Path):
+    root = Path(owner_home)
+    resolved = root.resolve()
+    keys = (root,) if resolved == root else (resolved, root)
+    with _PIN_BUILDS_LOCK:
+        for key in keys:
+            snapshot = _CURRENT_PIN_BUILDS.get(key)
+            if snapshot is not None and not snapshot.closed:
+                return snapshot
+    return None
+
+
+def owner_local_store_round(owner_home: Path):
+    snapshot = _active_pin_projection(owner_home)
+    return None if snapshot is None else snapshot.local_store_round
+
+
+def set_owner_local_store_round(owner_home: Path, state) -> None:
+    snapshot = _active_pin_projection(owner_home)
+    if snapshot is not None:
+        snapshot.local_store_round = state
 
 
 # LLM: 共用法律保留和终态输入；仅会话扫描消费共享预算，不以mtime预筛线程权威。

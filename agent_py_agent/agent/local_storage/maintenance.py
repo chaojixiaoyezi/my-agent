@@ -88,20 +88,24 @@ def local_store_candidate_exists(
 ) -> bool:
     if not local_store_candidate_path_allowed(home, path):
         return False
-    if include_event_files:
-        event_path = path.parent / "events.jsonl"
-        if event_path.is_symlink() or (event_path.exists() and not event_path.is_file()):
+    db_is_file = path.is_file()
+    if not include_event_files:
+        return db_is_file
+    if not db_is_file and path.exists():
+        return False
+    event_path = path.parent / "events.jsonl"
+    if event_path.is_symlink():
+        return False
+    event_is_file = event_path.is_file()
+    if not event_is_file and event_path.exists():
+        return False
+    if include_segment_only_dirs:
+        segment_dir = event_segments_dir(event_path)
+        if segment_dir.is_symlink():
             return False
-        if path.exists() and not path.is_file():
-            return False
-        if include_segment_only_dirs:
-            segment_dir = event_segments_dir(event_path)
-            if segment_dir.is_symlink():
-                return False
-            if path.name == "local.db" and not (path.is_file() or event_path.is_file()):
-                return events_daily_has_segments(segment_dir)
-        return path.is_file() or (path.name == "local.db" and event_path.is_file())
-    return path.is_file()
+        if path.name == "local.db" and not (db_is_file or event_is_file):
+            return events_daily_has_segments(segment_dir)
+    return db_is_file or (path.name == "local.db" and event_is_file)
 
 
 _EVENTS_PRUNE_PENDING_KEY = "events_prune_pending_ids"
