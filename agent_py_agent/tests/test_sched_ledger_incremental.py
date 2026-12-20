@@ -568,6 +568,7 @@ def test_recent_commit_detects_in_place_external_edit_with_identical_stat(ledger
     repo, store, job_id, _ = ledger
     _coarse_ctime(monkeypatch, repo.store_path, fraction)
     _commit(repo, store)
+    assert repo._active_committed_generation() is not None
     before = repo._claim_store_generation()
     subprocess.run([
         sys.executable, "-I", "-c", """
@@ -577,12 +578,12 @@ st = path.stat()
 raw = path.read_bytes()
 edited = raw.replace('主固定巡检'.encode(), '新固定巡检'.encode(), 1)
 assert len(edited) == len(raw) and edited != raw
-if int(sys.argv[2]):
-    pos = edited.rindex(b'"updated_at":') + len(b'"updated_at":')
-    edited = edited[:pos] + b'2' + edited[pos + 1:]
+pos = edited.rindex(b'"updated_at":') + len(b'"updated_at":')
+digit = b'2' if edited[pos:pos + 1] == b'1' else b'1'
+edited = edited[:pos] + digit + edited[pos + 1:]
 path.write_bytes(edited)
 os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
-""", str(repo.store_path), str(fraction),
+""", str(repo.store_path),
     ], check=True)
     assert before == repo._claim_store_generation()
     assert not repository.cache_entry_trustworthy(repo.store_path.stat().st_mtime_ns)
@@ -624,26 +625,42 @@ def test_large_commit_is_not_retained_by_repository(ledger):
     assert repo._active_committed_generation() is None
 
 
-def test_commit_observation_releases_descriptor_on_trust_or_invalidation(ledger, monkeypatch):
+def test_commit_checks_tail_only_in_recent_window_and_rejects_new_inode(ledger, monkeypatch):
     repo, store, _, _ = ledger
-    descriptors = []
-    pending = repository._StoreWriteChanges._pending
+    path = repo.store_path
+    _coarse_ctime(monkeypatch, path, 0)
+    _commit(repo, store)
+    stamp = path.stat()
+    changed_at = max(stamp.st_mtime_ns, stamp.st_ctime_ns) / 1_000_000_000
+    reads = []
+    read = os.read
 
-    def observe(fd):
-        descriptors.append(fd)
-        return pending(fd)
+    def tracked_read(fd, size):
+        data = read(fd, size)
+        reads.append((fd, data))
+        return data
 
-    monkeypatch.setattr(repository._StoreWriteChanges, "_pending", staticmethod(observe))
-    for trusted in (False, True):
-        _commit(repo, store)
-        with monkeypatch.context() as patch:
-            patch.setattr(repository, "cache_entry_trustworthy", lambda _: trusted)
-            assert repo._active_committed_generation() is not None
-            if not trusted:
-                repo._invalidate_store_payload()
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "read", tracked_read)
+        patch.setattr(time, "time", lambda: changed_at + 1)
+        committed = repo._active_committed_generation()
+        assert committed is not None
+        [(fd, tail)] = reads
+        assert tail == b'"updated_at":' + json.dumps(store["updated_at"]).encode()
         with pytest.raises(OSError) as error:
-            os.fstat(descriptors[-1])
+            os.fstat(fd)
         assert error.value.errno == errno.EBADF
+        patch.setattr(time, "time", lambda: changed_at + 2)
+        assert repo._active_committed_generation() is committed
+        assert len(reads) == 1
+
+    # 保持内容、大小和时间戳相同，只换 inode 也必须撤销旧代。
+    replacement = path.with_suffix(".new")
+    replacement.write_bytes(path.read_bytes())
+    os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    replacement.replace(path)
+    assert path.stat().st_ino != stamp.st_ino
+    assert repo._active_committed_generation() is None
 
 
 def test_str_subclass_keys_survive_full_then_incremental_commit(ledger):

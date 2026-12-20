@@ -22,9 +22,7 @@ import logging
 import math
 import os
 import re
-import select
 import sqlite3
-import sys
 import threading
 import time
 import uuid
@@ -37,7 +35,6 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from functools import partial
 from heapq import heappop, heappush
 from itertools import chain
 from pathlib import Path
@@ -3010,15 +3007,13 @@ class _SchedulerStoreSupport:
             not committed.expired() and committed.owner == self.owner
             and self._current_committed_file_generation() == committed.generation
         )
-        if valid:
-            recent = not cache_entry_trustworthy(max(committed.stamp[3:]))
-            if recent:
-                valid = (
-                    _verify_committed_witness(self.root, self.store_path.name, committed.generation, committed.write_witness)
-                    and self._current_committed_file_generation() == committed.generation
-                )
-            if valid:
-                valid = committed.changes.unchanged(recent=recent)
+        # 正常提交会原子替换并更新 updated_at。同一时钟刻度内的外部等长原地写若恢复 mtime
+        # 且保留 updated_at，文件签名与尾部见证都无法立即识别。
+        if valid and not cache_entry_trustworthy(max(committed.stamp[3:])):
+            valid = (
+                _verify_committed_witness(self.root, self.store_path.name, committed.generation, committed.write_witness)
+                and self._current_committed_file_generation() == committed.generation
+            )
         with self._store_payload_cache_lock:
             if self._committed_generation is not published:
                 return None
@@ -3687,16 +3682,6 @@ class _SchedulerStoreSupport:
         if stamp[2] != len(prepared.data):
             self._invalidate_store_payload()
             return generation
-        try:
-            changes = _StoreWriteChanges(self.root, self.store_path.name, stamp)
-        except OSError as exc:
-            # 主账已经落盘，无法见证的提交不得发布到快照。下次仍从规范入口读盘。
-            self._invalidate_store_payload()
-            _LOGGER.warning(
-                "SCHEDULER_STORE_OBSERVATION_UNAVAILABLE errno=%s effect_outcome=store_committed "
-                "next_action=read_current_ledger_from_disk", exc.errno,
-            )
-            return generation
         jobs_map = store["jobs"]
         runs_map = store["runs"]
         if bundle.base_generation is None:
@@ -3720,7 +3705,7 @@ class _SchedulerStoreSupport:
         committed = _CommittedStoreGeneration(
             stamp=stamp, generation=generation, frozen_store=frozen, content=prepared.data,
             encoding_state=bundle.encoding_state, due_state=bundle.due_state,
-            write_witness=_store_write_witness(prepared.data, store), changes=changes,
+            write_witness=_store_write_witness(prepared.data, store),
             verified_at=time.monotonic(),
         )
         if isinstance(jobs_map, _TrackedTable):
@@ -5216,58 +5201,6 @@ class _SchedulerStoreEncoding:
         return min((value for value in (static_due, claim_due) if value), default=0.0)
 
 
-class _StoreWriteChanges:
-    """补足同一时间片内连 updated_at 也未改的原地写入。只看就绪位，平行读者不消耗事件。"""
-
-    def __init__(self, root, name, stamp):
-        with ExitStack() as handles, ExitStack() as temporary:
-            leaf = open_readonly_file_beneath(root, (name,))
-            # kqueue 需要原文件句柄，inotify 注册后只需队列本身。
-            (handles if sys.platform == "darwin" else temporary).callback(os.close, leaf)
-            if sys.platform == "darwin":
-                queue = select.kqueue()
-                handles.callback(queue.close)
-                event = select.kevent(leaf, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD,
-                                      fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_ATTRIB | select.KQ_NOTE_DELETE)
-                queue.control([event], 0, 0)
-                descriptor = queue.fileno()
-            elif sys.platform == "linux":
-                import ctypes
-
-                libc = ctypes.CDLL(None, use_errno=True)
-                descriptor = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
-                if descriptor < 0:
-                    raise OSError(ctypes.get_errno(), "inotify_init1")
-                handles.callback(os.close, descriptor)
-                # 只订阅已按 no-follow 合同打开的文件。IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF。
-                if libc.inotify_add_watch(descriptor, os.fsencode(f"/proc/self/fd/{leaf}"), 0x002 | 0x004 | 0x400) < 0:
-                    raise OSError(ctypes.get_errno(), "inotify_add_watch")
-            else:
-                raise OSError(errno.ENOTSUP, "scheduler write observation unavailable")
-            if cache_stat_signature(os.fstat(leaf)) != stamp:
-                raise OSError(errno.ESTALE, "scheduler store changed during observation")
-            # 旧代被替换或离开可信窗口时，等最后一个借用回调的读者退出再释放描述符。
-            self.changed = partial(self._pending, descriptor)
-            weakref.finalize(self.changed, handles.pop_all().close)
-
-    @staticmethod
-    def _pending(descriptor):
-        # poll 对象不能由两个线程并发调用。
-        poller = select.poll()
-        poller.register(descriptor, select.POLLIN)
-        return bool(poller.poll(0))
-
-    def unchanged(self, *, recent):
-        changed = self.changed
-        if changed is None:
-            return not recent
-        if changed():
-            return False
-        if not recent:
-            self.changed = None
-        return True
-
-
 def _store_write_witness(content: bytes | None, store: Mapping[str, Any]) -> tuple[int, bytes] | None:
     if content is None or "updated_at" not in store:
         return None
@@ -5565,7 +5498,6 @@ class _CommittedStoreGeneration:
     encoding_state: _LedgerEncodingState
     due_state: _IncrementalDueState
     write_witness: tuple[int, bytes] | None
-    changes: _StoreWriteChanges
     verified_at: float
 
     @property
