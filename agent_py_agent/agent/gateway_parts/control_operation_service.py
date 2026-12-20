@@ -738,12 +738,16 @@ def _submit_control_operation(agent, paths, command, scope, command_text):
     try:
         return _admit_control_operation(agent, paths, command, scope, operation_id, operation_input)
     except (GatewayInitialWriteConflict, OSError) as error:
-        if command.kind != "stop" and not isinstance(error, GatewayInitialWriteConflict):
+        if command.kind == "model" and not isinstance(error, GatewayInitialWriteConflict):
             refused = _unstarted_control_refusal(
                 agent, paths, command, scope, operation_id, operation_input, digest_text, error,
             )
             if refused is not None:
                 return refused
+            raise
+        if not isinstance(error, (GatewayInitialWriteConflict, BlockingIOError)):
+            raise
+        if command.kind != "stop" and not isinstance(error, GatewayInitialWriteConflict):
             raise
         saved = read_gateway_control_operation(paths, operation_id, read_only=True)
         if saved is None:
@@ -781,8 +785,10 @@ def _unstarted_control_refusal(
             raise GatewayControlOperationConflict(
                 "gateway control message id was reused with different input"
             ) from error
-        if saved.state != "prepared" or (saved.command_kind == "new" and saved.conversation_thread_id):
+        if saved.state == "completed":
             return saved
+        if saved.state != "prepared":
+            return None
         prepared = saved
     elif report.load_error is not None and not (report.lock_busy or report.transient):
         return None
@@ -929,11 +935,7 @@ def _run_control_locked(agent, paths, receipt, command, scope):
                 activity, refusal = prepare_gateway_control_activity(agent, paths, command, effect_scope)
                 if activity is not None:
                     execution_options["control_activity"] = activity
-        except (OSError, PoolCapacityExceededError) as exc:
-            from .io import _transient_read_failure
-
-            if not isinstance(exc, PoolCapacityExceededError) and not _transient_read_failure(exc):
-                raise
+        except (BlockingIOError, PoolCapacityExceededError) as exc:
             return replace(receipt, submission_refusal=control_resource_refusal(command.kind, exc))
         if refusal is not None:
             return replace(receipt, submission_refusal=refusal)
@@ -990,20 +992,22 @@ def _execute_prepared_control_locked(agent, paths, receipt, command, scope, effe
         from .memory_candidate_control import bind_memory_effect_scope
         effect_scope = bind_memory_effect_scope(scope, effect_scope, command)
     try:
-        try:
-            with setting_write_scope(begin, (BlockingIOError, PoolCapacityExceededError)) if setting else nullcontext():
-                result = execute_gateway_conversation_control(agent, paths, command, effect_scope, **execution_options)
-        except (OSError, PoolCapacityExceededError) as exc:
-            from .io import _transient_read_failure
-
-            if executing.state == "prepared" and (isinstance(exc, PoolCapacityExceededError) or _transient_read_failure(exc)):
-                return replace(receipt, submission_refusal=control_resource_refusal(command.kind, exc))
-            raise
+        with setting_write_scope(
+            begin,
+            (BlockingIOError, PoolCapacityExceededError),
+            transient_reads=(command.kind == "model"),
+        ) if setting else nullcontext():
+            result = execute_gateway_conversation_control(agent, paths, command, effect_scope, **execution_options)
         # 设置处理器可能把存储异常转换成业务答复，回执自身的写入失败必须保留原异常。
         if marker_error is not None:
             raise marker_error
     except Exception as exc:  # noqa: BLE001 未证明副作用状态时不重放
-        if executing.state == "prepared" and isinstance(exc, (BlockingIOError, PoolCapacityExceededError)):
+        from .io import _transient_read_failure
+
+        if executing.state == "prepared" and (
+            isinstance(exc, (BlockingIOError, PoolCapacityExceededError))
+            or (command.kind == "model" and _transient_read_failure(exc))
+        ):
             return replace(receipt, submission_refusal=control_resource_refusal(command.kind, exc))
         if marker_error is not None:
             raise
@@ -2172,8 +2176,6 @@ def read_gateway_control_operation(
             raise GatewayLockDeadlineExpired(
                 "控制回执暂时忙，本次查询未执行控制操作；请用同一 operation_id 重试查询。"
             )
-        if report.transient and report.source_error is not None:
-            raise report.source_error
     if report.load_error is not None:
         raise DataCorruptionError("gateway control operation receipt is unreadable")
     if not report.payload:

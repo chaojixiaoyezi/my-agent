@@ -507,7 +507,11 @@ def execute_gateway_conversation_control(
     except (OSError, PoolCapacityExceededError) as exc:
         from .io import _transient_read_failure
 
-        if command.kind == "stop" or (not isinstance(exc, PoolCapacityExceededError) and not _transient_read_failure(exc)):
+        if not isinstance(exc, (BlockingIOError, PoolCapacityExceededError)) and not (
+            command.kind == "model" and _transient_read_failure(exc)
+        ):
+            raise
+        if command.kind == "stop":
             raise
         return control_resource_refusal(command.kind, exc)
     result = _dispatch_gateway_conversation_control(
