@@ -34,6 +34,8 @@ def setting_updater(update):
 
 
 def raise_if_setting_busy(error):
+    from ..gateway_parts.io import _transient_read_failure
+
     scope = getattr(_SETTING_WRITE, "scope", None)
-    if scope is not None and isinstance(error, scope[1]):
+    if scope is not None and (isinstance(error, scope[1]) or _transient_read_failure(error)):
         raise error

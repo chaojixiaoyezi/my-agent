@@ -386,12 +386,19 @@ def test_plain_refused_control_retries_only_before_effect(monkeypatch, capsys, c
     from contextlib import nullcontext
 
     from agent_py_agent.agent.gateway_parts.control_service import control_resource_refusal
+    from agent_py_agent.agent.owner_scoped_pool import PoolCapacityExceededError
     from agent_py_agent.cli.chat_parts import control_runtime, plain
 
     now = [1000.0]
     posts, waits, gets = [], [], []
     kind = command.split()[0][1:]
-    refusal = control_resource_refusal(kind, BlockingIOError()).to_dict()
+    busy_exc = (
+        PoolCapacityExceededError("owner pool full")
+        if outcome == "expiry" and kind != "new"
+        else BlockingIOError()
+    )
+    expected_reason = "用户执行池已满" if outcome == "expiry" and kind != "new" else "本地读写资源暂时不足"
+    refusal = control_resource_refusal(kind, busy_exc).to_dict()
     refusal.update(control_state="prepared", retryable=True, effect_outcome="not_started")
     final = {"kind": kind, "ok": True, "message": "操作已完成。", "control_state": "completed"}
 
@@ -444,7 +451,7 @@ def test_plain_refused_control_retries_only_before_effect(monkeypatch, capsys, c
             assert len(posts) == 2 and not gets and "无法确认" in lines[-1] and "未生效" not in lines[-1]
         elif outcome == "expiry":
             assert 115 <= sum(waits) <= 120 and "已停止" in lines[-1] and "未生效" in lines[-1]
-            assert "本地读写资源暂时不足" in lines[-1] and refusal["error_code"] not in lines[-1]
+            assert expected_reason in lines[-1] and refusal["error_code"] not in lines[-1]
             assert "将自动重试" not in lines[-1]
         else:
             assert len(posts) == (2 if outcome == "bound" else 3)

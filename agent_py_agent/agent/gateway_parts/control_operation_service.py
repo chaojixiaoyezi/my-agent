@@ -737,8 +737,13 @@ def _submit_control_operation(agent, paths, command, scope, command_text):
     operation_input = _ControlOperationInput(command_text, input_digest, secret_command_sha256)
     try:
         return _admit_control_operation(agent, paths, command, scope, operation_id, operation_input)
-    except (GatewayInitialWriteConflict, BlockingIOError) as error:
+    except (GatewayInitialWriteConflict, OSError) as error:
         if command.kind != "stop" and not isinstance(error, GatewayInitialWriteConflict):
+            refused = _unstarted_control_refusal(
+                agent, paths, command, scope, operation_id, operation_input, digest_text, error,
+            )
+            if refused is not None:
+                return refused
             raise
         saved = read_gateway_control_operation(paths, operation_id, read_only=True)
         if saved is None:
@@ -753,6 +758,43 @@ def _submit_control_operation(agent, paths, command, scope, command_text):
 
             restore_stop_obligation(paths, operation_id, noted_at=_stop_deadline_origin(saved.stop_manifest) or saved.updated_at)
         return saved
+
+
+def _unstarted_control_refusal(
+    agent, paths, command, scope, operation_id, operation_input, digest_text, error,
+):
+    from .io import _transient_read_failure, gateway_http_effect_reference
+
+    ref = gateway_http_effect_reference()
+    if ref is not None and ref.reconciliation_owner:
+        return None
+    if not _transient_read_failure(error):
+        return None
+    report = read_json_file_report(
+        gateway_control_operation_path(paths, operation_id),
+        context="gateway.control_operation.read",
+        blocking=False,
+    )
+    if report.payload and report.load_error is None:
+        saved = GatewayControlOperationReceipt.from_dict(report.payload)
+        if not control_input_matches_receipt(saved, scope, digest_text, operation_input.input_digest):
+            raise GatewayControlOperationConflict(
+                "gateway control message id was reused with different input"
+            ) from error
+        if saved.state != "prepared" or (saved.command_kind == "new" and saved.conversation_thread_id):
+            return saved
+        prepared = saved
+    elif report.load_error is not None and not (report.lock_busy or report.transient):
+        return None
+    else:
+        prepared = _prepare_control_receipt(agent, operation_id, operation_input, command, scope)
+    cause = error
+    if (isinstance(error, GatewayLockDeadlineExpired)
+            and gateway_request_remaining_seconds()
+            and isinstance(error.__cause__, BlockingIOError)
+            and not isinstance(error.__cause__, GatewayLockDeadlineExpired)):
+        cause = error.__cause__
+    return replace(prepared, submission_refusal=control_resource_refusal(command.kind, cause))
 
 
 def _admit_control_operation(agent, paths, command, scope, operation_id, operation_input):
@@ -887,7 +929,11 @@ def _run_control_locked(agent, paths, receipt, command, scope):
                 activity, refusal = prepare_gateway_control_activity(agent, paths, command, effect_scope)
                 if activity is not None:
                     execution_options["control_activity"] = activity
-        except (BlockingIOError, PoolCapacityExceededError) as exc:
+        except (OSError, PoolCapacityExceededError) as exc:
+            from .io import _transient_read_failure
+
+            if not isinstance(exc, PoolCapacityExceededError) and not _transient_read_failure(exc):
+                raise
             return replace(receipt, submission_refusal=control_resource_refusal(command.kind, exc))
         if refusal is not None:
             return replace(receipt, submission_refusal=refusal)
@@ -944,8 +990,15 @@ def _execute_prepared_control_locked(agent, paths, receipt, command, scope, effe
         from .memory_candidate_control import bind_memory_effect_scope
         effect_scope = bind_memory_effect_scope(scope, effect_scope, command)
     try:
-        with setting_write_scope(begin, (BlockingIOError, PoolCapacityExceededError)) if setting else nullcontext():
-            result = execute_gateway_conversation_control(agent, paths, command, effect_scope, **execution_options)
+        try:
+            with setting_write_scope(begin, (BlockingIOError, PoolCapacityExceededError)) if setting else nullcontext():
+                result = execute_gateway_conversation_control(agent, paths, command, effect_scope, **execution_options)
+        except (OSError, PoolCapacityExceededError) as exc:
+            from .io import _transient_read_failure
+
+            if executing.state == "prepared" and (isinstance(exc, PoolCapacityExceededError) or _transient_read_failure(exc)):
+                return replace(receipt, submission_refusal=control_resource_refusal(command.kind, exc))
+            raise
         # 设置处理器可能把存储异常转换成业务答复，回执自身的写入失败必须保留原异常。
         if marker_error is not None:
             raise marker_error
@@ -2119,6 +2172,8 @@ def read_gateway_control_operation(
             raise GatewayLockDeadlineExpired(
                 "控制回执暂时忙，本次查询未执行控制操作；请用同一 operation_id 重试查询。"
             )
+        if report.transient and report.source_error is not None:
+            raise report.source_error
     if report.load_error is not None:
         raise DataCorruptionError("gateway control operation receipt is unreadable")
     if not report.payload:

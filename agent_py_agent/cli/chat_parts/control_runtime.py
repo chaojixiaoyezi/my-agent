@@ -324,13 +324,31 @@ def _execute_gateway_control(
             result = _gateway_control_result_from_body(command.kind, {**body, "_http_status": status})
             # 有稳定外部消息号的调用者（如 TUI outbox）自行负责重试，不能嵌套两套退避。
             if not message_id and not execution.tui_streaming and _plain_retryable_refusal(status, result):
-                return _retry_plain_refusal(execution, result, retry_deadline,
-                                            lambda remaining: send("/control", payload, min(timeout, remaining)))
+                return _retry_plain_refusal(
+                    execution,
+                    result,
+                    retry_deadline,
+                    lambda budget: send("/control", payload, timeout if budget is None else min(timeout, budget)),
+                )
             return result
     return ConversationControlResult(
         command.kind, False,
         f"Gateway 控制入口暂时不可用：{type(last_error).__name__ if last_error else 'UnknownError'}。",
         control_state="transport_unknown",
+    )
+
+
+_TRANSIENT_CONTROL_BUSY_CODES = frozenset({"GATEWAY_CONTROL_IO_BUSY", "GATEWAY_LOCK_BUSY"})
+
+
+def is_transient_control_contention(kind: str, result: ConversationControlResult) -> bool:
+    return (
+        kind != "new"
+        and not result.operation_id
+        and result.error_code in _TRANSIENT_CONTROL_BUSY_CODES
+        and isinstance(result.details, dict)
+        and result.details.get("retryable") is True
+        and result.details.get("effect_outcome") == "not_started"
     )
 
 
@@ -352,22 +370,30 @@ def _retry_plain_refusal(execution, result, deadline, post):
     while True:
         attempts += 1
         delay = control_retry_delay(attempts, ACTIVE_TURN_RETRY_INITIAL_SECONDS, ACTIVE_TURN_RETRY_MAX_SECONDS)
-        remaining = deadline - time.monotonic()
-        if remaining <= delay + 0.1:
-            break
+        transient = not operation_id and is_transient_control_contention(kind, result)
+        if not transient:
+            remaining = deadline - time.monotonic()
+            if remaining <= delay + 0.1:
+                break
         time.sleep(delay)
-        remaining = deadline - time.monotonic()
-        if remaining < 0.1:
-            break
+        if transient:
+            deadline = max(deadline, time.monotonic() + CONTROL_RETRY_WINDOW_SECONDS)
+            budget = None
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining < 0.1:
+                break
+            budget = remaining
         if operation_id:
             try:
-                result = request_gateway_control_status(execution, operation_id, timeout=min(2.0, remaining))
+                poll_timeout = 2.0 if budget is None else min(2.0, budget)
+                result = request_gateway_control_status(execution, operation_id, timeout=poll_timeout)
             except InterruptedError:
                 raise
             except (OSError, json.JSONDecodeError):
                 continue
         else:
-            status, body = post(remaining)
+            status, body = post(budget)
             result = _gateway_control_result_from_body(kind, {**body, "_http_status": status})
             if _plain_retryable_refusal(status, result):
                 continue
@@ -511,6 +537,13 @@ def _gateway_control_result_from_body(
         from ...agent.conversation.control_commands import unconfirmed_stop_message
 
         message = unconfirmed_stop_message()
+    details = dict(body["details"]) if isinstance(body.get("details"), dict) else None
+    if (http_status == 503 and body.get("ok") is False
+            and body.get("effect_outcome") == "not_started" and body.get("retryable") is True):
+        if not delivery_status:
+            delivery_status = "rejected"
+        if details is None:
+            details = {"effect_outcome": "not_started", "retryable": True}
     return ConversationControlResult(
         kind,
         bool(body.get("ok")),
@@ -522,7 +555,7 @@ def _gateway_control_result_from_body(
         operation_id=str(body.get("operation_id") or ""),
         control_state=control_state,
         error_code=error_code,
-        details=dict(body["details"]) if isinstance(body.get("details"), dict) else None,
+        details=details,
     )
 
 

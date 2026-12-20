@@ -292,6 +292,13 @@ def read_json_object_report(
         return payload, None
     except FileNotFoundError:
         return {}, None
+    except OSError as exc:
+        from ..settings.thread_setting_write import raise_if_setting_busy
+
+        raise_if_setting_busy(exc)
+        report = runtime_error_report(exc, context=context)
+        report["path"] = str(path)
+        return {}, report
     except Exception as exc:
         report = runtime_error_report(exc, context=context)
         report["path"] = str(path)
