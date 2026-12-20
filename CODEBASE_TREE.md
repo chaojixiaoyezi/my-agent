@@ -4122,7 +4122,7 @@ agent_py_agent/
 |   |   |-- shell.py                  # 非交互 run_command、独立 stdin、超时/中断与有界 pipe drain
 |   |   |-- shell_syntax.py           # 外层及字面 Shell -c 的后台语法检查，不解释普通字符串或 heredoc 正文
 |   |   |-- tool_input_completion.py # 明示安全默认值、可信上下文补参与脱敏 source/source_ref
-|   |   `-- sandbox.py                # bwrap 唯一策略、自检、worker/K8s readiness 硬门；含插件进程用的整根只读形态
+|   |   `-- sandbox.py                # bwrap 挂载、自检与 readiness。Linux 全权只挂回本人的有效视图，插件另有整根只读形态
 |   |-- capability/                    # 单一 SkillsService、逐轮 snapshot、能力路由与 capability tools
 |   |   |-- package_read.py            # 原工具与宿主共用正文分页、页验收和任务pin
 |   |   |-- package_selection.py       # 有界元数据与原后端的一次结构化选择
@@ -4645,6 +4645,7 @@ agent_py_agent/
 |   |-- test_cache_diagnostics.py       # 请求前缀诊断、无正文存储与线程隔离
 |   |-- test_gateway_status_tool.py    # Gateway 权威身份、端点与生命周期日志诊断回归
 |   |-- test_sandbox.py                # bwrap argv、自检协议、owner-scoped fail-closed
+|   |-- test_linux_bwrap_o1.py         # 本地与飞书四档全权构参计数、可见性和用户写根
 |   |-- test_shell_hide_user_home.py   # macOS 非管理员 owner 拒读用户家目录开关、HOME 改指向与真实 Seatbelt 验证
 |   |-- test_shell_sandbox_boundary_facts.py # 隔离 Shell 碰到沙箱边界时的结构化事实：允许目录、可能越界提示、开关与真实 Seatbelt
 |   |-- test_container_install.py      # 假 runtime 验证一键 build/probe/透明包装器

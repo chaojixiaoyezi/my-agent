@@ -8,7 +8,12 @@ import pytest
 from agent_py_agent.agent.attempt.sandbox import AttemptExecutionSandbox, SandboxHostPolicy
 from agent_py_agent.agent.path_access_policy import host_sandbox_paths, persona_process_projection
 from agent_py_agent.agent.tooling import sandbox, shell
-from agent_py_agent.agent.tooling.sandbox import ResourceLimits, SandboxSpec, SandboxUnavailable, build_bwrap_argv
+from agent_py_agent.agent.tooling.sandbox import (
+    ResourceLimits,
+    SandboxSpec,
+    SandboxUnavailable,
+    build_bwrap_argv,
+)
 from agent_py_agent.tests.test_agents_source_mount_order import view
 from agent_py_agent.tests.test_agents_source_protection import protected as protected
 from agent_py_agent.tests.test_persona_write_scan_o1 import _count
@@ -90,6 +95,15 @@ def test_full_shell_isolates_other_homes_and_preserves_host_rules(tmp_path, linu
     for output in (home / "workspace/out", root / "shared/skills/out", root / "outside"):
         assert view(argv, output)[0] == "--bind"
     assert not any(arg.startswith(str(peer)) for arg in argv)
+
+    # 旧规则会解析容器里的辅助目录链接。即便链接本身已被遮住，其落在本人家内的目标也不能放宽。
+    target = home / "workspace/linked"
+    target.mkdir()
+    link = (home.parent.parent if provider else root / "owners") / ".auxiliary"
+    link.symlink_to(target, target_is_directory=True)
+    linked = _shell_argv(home, mode)
+    assert view(linked, target / "file")[0] == ("--tmpfs" if mode == "isolate" else "--ro-bind")
+    assert view(linked, home / "workspace/out")[0] == "--bind"
 
 
 def test_full_owner_view_keeps_original_write_scope_and_source(protected):

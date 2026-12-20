@@ -33,15 +33,24 @@ def owner_hidden_host_roots(home_paths: object, config: object, *, platform_hide
 # LLM: 仅在已解除owner墙的Shell使用；沿当前owner祖先拆容器，兄弟容器整体收紧，原H2/H3保护不变，不读业务正文。
 # 函数用途: 将其他owner目录并入只读或隐藏视图，当前owner仍由原精确保护管理。
 def apply_other_owner_home_policy(paths, owner_home: str, mode: str):
-    from ..path_access_policy import agent_home_root_for_owner
+    from ..path_access_policy import agent_home_root_for_owner, full_access_owners_root
 
     if mode not in {"read_only", "isolate"}:
         raise ValueError("invalid full-access other-owner policy")
-    root = agent_home_root_for_owner(owner_home) if owner_home else None
-    if root is None:
-        return paths
-    own, owners = Path(owner_home).resolve(), (root / "owners").resolve()
-    pending, selected, seen = [owners], [], set()
+    links = paths.owner_container_links
+    if links is None:
+        root = agent_home_root_for_owner(owner_home) if owner_home else None
+        if root is None:
+            return paths
+        own, owners = Path(owner_home).resolve(), (root / "owners").resolve()
+        pending = [owners]
+    else:
+        if not links:
+            return paths
+        own = Path(owner_home)
+        owners = full_access_owners_root(own)
+        pending = [link for link in links if link.is_dir()]
+    selected, seen = [], set()
     while pending:
         current = pending.pop().resolve()
         if not current.is_relative_to(owners):
@@ -50,7 +59,8 @@ def apply_other_owner_home_policy(paths, owner_home: str, mode: str):
             continue
         seen.add(current)
         if own.is_relative_to(current):
-            pending.extend(path for path in sorted(current.iterdir()) if path.is_dir())
+            if links is None:
+                pending.extend(path for path in sorted(current.iterdir()) if path.is_dir())
         else:
             selected.append(current)
     field = "readonly" if mode == "read_only" else "hidden"

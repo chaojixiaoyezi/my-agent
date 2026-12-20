@@ -90,9 +90,12 @@
 
 - 入口：`run_command` 的前台和后台、`terminal_session`，都经 `shell._sandbox_exec` 进 `AttemptExecutionSandbox`。
 - **管理员 Full Access 下 `run_command` 也进沙箱**，走 `full_access` 档。这一档不加全局写拒绝，但支持精确的只读覆盖：macOS 用 Seatbelt 的 `deny file-write*`，Linux 用 bwrap 的 `--ro-bind`。
-- `shell.host_readonly_paths_for(owner, persona)` 并进 `protected_write_paths`，覆盖范围按模式分：
+- `host_sandbox_paths` 的只读声明并进 `protected_write_paths`，覆盖范围按模式分：
   - **隔离 owner**：只盖本 owner 的 `config/`、运行状态文件。数据根的配置在 owner 墙外。
-  - **Full Access**：盖数据根的 `config/`、`system/config/`，加全部 owner 的。
+  - **Full Access**。默认保护数据根配置和所有可见用户的配置、运行状态。前台管理员豁免仍只适用于原先可豁免的位置。
+  - **Linux 规范用户的全权命令**。`read_only` 和 `isolate` 两档都用只读空目录覆盖 `owners/`，只挂回本人及其原来生效的子挂载。用户容器各层的散文件和其他用户的普通工作区均不可见。管理员读取其他用户的普通文件可用原来有权限的文件工具，仍受路径策略裁决。macOS 的两档语义不变。
+  - 容器内辅助目录链接可能指向本人工作区。布局观察只保存链接名，每条命令仍按当时的真实目标保留原来的只读或隐藏限制。外部人格来源、指向可见区域的宿主声明也保留精确保护。
+  - 目录代次首次建立时核验存量用户。Linux 用 inotify 观察人格文件、来源控制记录、家内来源身份链以及宿主声明所在的目录。事件溢出、订阅失败或来源不可信时拒绝启动。首次建立、布局换代和观察项数量随存量增长。稳定布局的单次构造成本取决于平台数、待处理事件和需要单独保护的例外数量。
 - 本任务的 `data/pack_verification/` 只来自写边界里宿主写的结构化 `task_root`（3a 定，不从工作目录或写根反推）：`registry_invoke` 经 `task_host_state_paths` 放进 `__sandbox_protected_write_paths`，两个平台都生效。命令在任务树外（用户项目目录）跑、写根也不含本任务时照样只读。回执 `sandbox.task_records` 写明 `protected` 或 `no_task_root`。
 - **全部任务的核验记录（macOS）**：`shell.host_readonly_patterns_for` → `path_access_policy.host_readonly_patterns`，按同一份任务布局（`TASK_ROOT_LAYOUT` × `HOST_STATE_TASK_PARTS`）给每个 owner home 生成一组 POSIX 正则：
   - 核验记录本身及其下内容：`^<owner>/((runs|tasks)/[^/]+/[^/]+|audits/[^/]+)/(data/pack_verification)(/|$)`；
