@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import copy
-import json
 import sys
 import threading
 import time
@@ -881,25 +880,46 @@ class BackgroundTranscriptSink(AgentToolApprovalSinkMixin, ToolInputProgressSink
         if self.publication_gate.decision != "pending":
             return self._archive_rows(rows) or {}
         token = uuid4().hex
-        packed = []
+        sizes: list[str] = []
+        kinds: list[str] = []
+        texts: list[str] = []
         remaining = self.publication_gate.pending_record_budget()
-        for row in rows:
-            line = json.dumps(row, ensure_ascii=False)
-            remaining -= sys.getsizeof(line)
+        for raw in rows:
+            if not isinstance(raw, Mapping) or not isinstance(raw.get("text"), str):
+                raise display_archive.DisplayArchiveError("DISPLAY_ROW_INVALID", "原文行格式错误。")
+            kind = str(raw.get("kind") or "text")[:48]
+            text = raw["text"]
+            size_item = f"{len(kind)}:{len(text)}"
+            remaining -= sys.getsizeof(text) + len(kind) + len(size_item) + 1
             if remaining < 0:
                 self.publication_gate.mark_overflow()
                 return {}
-            packed.append(line)
-        self.publication_gate.write("archive", PublicationWrite((token, "\n".join(packed)), self._flush_tool_archive))
+            sizes.append(size_item)
+            kinds.append(kind)
+            texts.append(text)
+        packed = (token, ",".join(sizes), "".join(kinds), "".join(texts))
+        self.publication_gate.write("archive", PublicationWrite(packed, self._flush_tool_archive))
         return {"schema": "display_archive_pending.v1", "publication_token": token}
 
+    def _iter_pending_tool_rows(self, sizes: str, kinds_blob: str, texts_blob: str):
+        scrub = bool(self._publication_redactions) or self._redaction_active()
+        kind_pos = text_pos = 0
+        for item in (sizes.split(",") if sizes else ()):
+            kind_len_str, text_len_str = item.split(":")
+            kind_end = kind_pos + int(kind_len_str)
+            text_end = text_pos + int(text_len_str)
+            text = texts_blob[text_pos:text_end]
+            yield {
+                "kind": kinds_blob[kind_pos:kind_end],
+                "text": self._scrub_text(text) if scrub else text,
+            }
+            kind_pos, text_pos = kind_end, text_end
+
     def _flush_tool_archive(self, data) -> None:
-        token, lines = data
+        token, sizes, kinds_blob, texts_blob = data
         try:
-            rows = (json.loads(line) for line in lines.split("\n") if line)
-            self._tool_archive_refs[token] = self._archive_rows(
-                ({**row, "text": self._scrub_text(row["text"])} for row in rows),
-            )
+            rows = self._iter_pending_tool_rows(sizes, kinds_blob, texts_blob)
+            self._tool_archive_refs[token] = self._archive_rows(rows)
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
             self._tool_archive_refs[token] = {
                 "schema": "display_archive_error.v1", "error_code": "DISPLAY_ARCHIVE_WRITE_FAILED",
