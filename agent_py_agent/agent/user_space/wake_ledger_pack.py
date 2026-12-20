@@ -529,7 +529,7 @@ def _write_page(root, page, *, retire_expired):
     from ..conversation.store_layout import ConversationStorage
     from ..conversation.store_ledger_retention import HANDLED_WAKE_RETENTION_DAYS
     from .local_store_short_body import _catchup_grant
-    from .turn_file_pack import _export_pending, _main_granted
+    from .turn_file_pack import _main_granted
 
     retention_seconds = HANDLED_WAKE_RETENTION_DAYS * 86400
     counts = {"packed": 0, "bytes": 0, "locks": 0, "retired_segments": 0}
@@ -539,7 +539,7 @@ def _write_page(root, page, *, retire_expired):
         if not ticket or not ticket.published:
             return {**counts, "reason": "storage_fence"}
         with sqlite_owner_lane(root), k0._state(owner, ticket, write=True, nonblocking=True) as (db, _):
-            if _export_pending(db):
+            if k0._export_pending(db, ticket):
                 return {**counts, "reason": "export_pending"}
             k0._install_file_row_step(db)
             k0._install_segment_step(db)

@@ -8,6 +8,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from functools import cached_property
+from heapq import merge
 from pathlib import Path
 
 from ..common.nofollow_fs import open_directory_beneath
@@ -115,16 +116,21 @@ def require_supported_pack_catalog(db):
         need(not db.execute("SELECT 1 FROM sqlite_master WHERE name IN "
                             "('segment_catalog','segment_lookup','segment_by_part') LIMIT 1").fetchone(),
              'SOURCE_UNKNOWN', 'packed_segments')
-        return
+        return False
     for stream, (domain, _) in PENDING_PACK_HANDOFF.items():
         row = db.execute("SELECT 1 FROM segment_catalog WHERE stream=? AND state!='retired' LIMIT 1",
                          (stream,)).fetchone()
         if row or db.execute("SELECT 1 FROM segment_lookup WHERE kind=? LIMIT 1", (stream,)).fetchone():
             raise Refusal('UNREGISTERED', domain)
+    return True
 
 
-def has_rows(db):
-    require_supported_pack_catalog(db)
+def _sources(db):
+    if require_supported_pack_catalog(db):
+        from .fr_export_turns import has_segments
+
+        # 月段是 FileRows 的第二步。已核过第二步的库也已核过第一步。
+        return True, has_segments(db)
     try:
         current = state._file_row_schema_current(db)
     except state.OwnerStateError as exc:
@@ -133,17 +139,26 @@ def has_rows(db):
         # An unstamped partial or later schema is not an empty legacy home.
         need(not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name GLOB 'fr_*' LIMIT 1").fetchone(),
              'SOURCE_UNKNOWN', 'unknown')
-        return False
-    return db.execute('SELECT 1 FROM fr_namespace LIMIT 1').fetchone() is not None
+    return current, False
 
 
-def namespaces(db):
-    if not has_rows(db):
+def has_rows(db):
+    rows, segments = _sources(db)
+    return rows and (segments or db.execute('SELECT 1 FROM fr_namespace LIMIT 1').fetchone() is not None)
+
+
+def namespaces(db, owner, epoch):
+    from . import fr_export_turns as turns
+
+    current, segments = _sources(db)
+    if not current:
         return
-    yield from db.execute("""SELECT id,physical_owner,workspace,incarnation,domain,epoch,last_birth FROM fr_namespace n
+    rows = db.execute("""SELECT id,physical_owner,workspace,incarnation,domain,epoch,last_birth FROM fr_namespace n
         WHERE EXISTS(SELECT 1 FROM fr_entity WHERE ns=n.id) OR EXISTS(SELECT 1 FROM fr_staging WHERE ns=n.id)
         OR EXISTS(SELECT 1 FROM fr_segment WHERE ns=n.id) OR EXISTS(SELECT 1 FROM fr_intent WHERE ns=n.id)
         OR EXISTS(SELECT 1 FROM fr_watermark WHERE ns=n.id) ORDER BY domain,workspace,incarnation,id""")
+    packed = turns.namespaces(db, owner.path.parent, owner.key, epoch) if segments else ()
+    yield from merge(rows, packed, key=lambda row: (row[4], row[2], row[3], row[0]))
 
 
 def capture(db, row, contract):
@@ -302,8 +317,14 @@ def get_intent(source, key):
 
 
 def freeze(source, check):
+    from . import fr_export_turns as turns
+    from .owner_state_rows import Namespace, _ns
+
     mark = source.watermark
     with session(source, write=True) as db:
+        if mark.domain in turns.DOMAINS_FROM_SEGMENTS:
+            namespace = Namespace(mark.owner, mark.workspace, mark.incarnation, mark.domain, mark.epoch)
+            need(_ns(db, namespace, create=True) == (mark.ns, 0), 'WATERMARK_CHANGED', mark.domain)
         row = db.execute('SELECT id,physical_owner,workspace,incarnation,domain,epoch,last_birth FROM fr_namespace '
                          'WHERE id=?', (mark.ns,)).fetchone()
         need(row and capture(db, row, mark.contract) == mark, 'WATERMARK_CHANGED', mark.domain)
@@ -329,11 +350,12 @@ def require_exported(specs, read_header, *, check_authoritative_files):
             with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True, readonly_shm=True,
                                             require_private_directory=False) as db:
                 db.execute("BEGIN")
-                epoch = None
-                for row in namespaces(db):
-                    if epoch is None:
-                        (epoch,), = db.execute("SELECT epoch FROM owner_header WHERE id=1")
-                        owner.state_file(state._Ticket(epoch, True))
+                if not has_rows(db):
+                    need(not spec.file_domains, 'INCOMPLETE', 'unknown')
+                    continue
+                (epoch,), = db.execute("SELECT epoch FROM owner_header WHERE id=1")
+                owner.state_file(state._Ticket(epoch, True))
+                for row in namespaces(db, owner, epoch):
                     ns, physical, _, _, name, original, _ = row
                     need(physical == owner.key, 'WATERMARK_CHANGED', name)
                     saved = db.execute("SELECT witness FROM fr_watermark WHERE ns=? AND kind='export' "

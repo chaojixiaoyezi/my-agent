@@ -12,7 +12,7 @@ workspace/runtime/workspaces/<scope>/conversations/ 工作区会话库；两处�
 
 读者：原件在读原件，缺失才读同一相对路径最近发表的打包修订；打包件读不了抛 OSError，不当缺失。迟到写先在
 原 JSON 锁内把打包原字节放回原名（新 mtime，宽限内不会再被打包），再走原写口；新散件为准，字段不丢。
-回退不导回：1208/1117 看不到已打包的记录和成员，只当不存在，不重跑、不重发。
+回退时把前台晋升的记录和成员成对导回。调度建链的监控记录仍不导回。
 """
 from __future__ import annotations
 
@@ -45,7 +45,6 @@ from .turn_file_pack import (
     TurnFile,
     _activated_ns,
     _Changed,
-    _export_pending,
     _held_task_ids,
     _json,
     _main_granted,
@@ -400,7 +399,7 @@ def _write_page(root, page, borrow):
         if not ticket or not ticket.published:
             return {**counts, "reason": "storage_fence"}
         with sqlite_owner_lane(root), k0._state(owner, ticket, write=True, nonblocking=True) as (db, _):
-            if _export_pending(db):
+            if k0._export_pending(db, ticket):
                 return {**counts, "reason": "export_pending"}
             k0._install_file_row_step(db)
             k0._install_segment_step(db)

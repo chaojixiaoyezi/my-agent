@@ -3,13 +3,12 @@
 主人 12-18 01:1x：监控要在这一版做好；旧件只保证能读，从更新开始精简（12-17）。
 - 只认本版新建运行时写进 work/run_workspace.json 的归属标记（RUN_PACK_ORIGIN_KEY，建立后不变）；旧版建的、
   或标记读不清的运行永远留散件，只按 run_workspace_locks 退役六把空锁。
-- 只打包纯骨架运行：八份正文、它们的锁和骨架空目录。有子代理（child_run_ids 或子代理写出的文件）、产物、
-  工具输出或任何其它文件的运行留散件：这些文件有别的读者，本版不改。
+- 打包骨架和 work/blobs/tool_outputs 下的工具输出。带子代理、交付物或其它文件的运行留散件。
 - 次序固定：只读收集 → 逐份追加正文并读回逐字节核对 → 追加整目录清单（覆盖水位）并读回 → 借全部原写锁、
   复核目录与每份正文身份 → 整目录一次 rename 进本户回收站暂存 → 删暂存。任一步中断只留完整原目录，或已发表
   的包加回收站里的残件（下一页清掉）；原处从不出现缺 state.json 的 work/。
 - 读者：原件在读原件；原件不在才读本运行最新发表的整目录清单所列修订（逐份摘要核对）。
-- 回退：不导回。1208/1117 看不到已打包的新运行（主人 12-17 允许），它们的留存、恢复和调度只读散件。
+- 回退：纯骨架仍不导回（主人 12-17 允许）。有工具输出的运行由 export-back 按发表的清单导回。
 """
 from __future__ import annotations
 
@@ -427,7 +426,7 @@ class RunPackSession:
         from ..local_storage.segment_store import SegmentStore
         from ..local_storage.stream_frames import SegmentError
         from .local_store_short_body import _catchup_grant
-        from .turn_file_pack import _export_pending, _main_granted
+        from .turn_file_pack import _main_granted
 
         k0 = _k0()
         try:
@@ -438,12 +437,12 @@ class RunPackSession:
                 return False
             self._stack.enter_context(sqlite_owner_lane(self.root))
             db, _ = self._stack.enter_context(k0._state(owner, ticket, write=True, nonblocking=True))
-            if _export_pending(db):
+            if k0._export_pending(db, ticket):
                 self.reason = "export_pending"
                 return False
             k0._install_file_row_step(db)
             k0._install_segment_step(db)
-            # 结构章在同一短写事务；月段追加各用自己的短事务。不写 FileRows 标记：回退不导回这个流。
+            # 月段追加各用自己的短事务。停服导回从整目录清单取已发表修订。
             db.commit()
             os.close(open_directory_beneath(self.root, (_SEGMENT_ROOT,), create=True, require_dir_fd=True))
             self.store = SegmentStore(self.root / _SEGMENT_ROOT, db, scope=owner.key, stream=RUN_DIR_STREAM)

@@ -219,7 +219,7 @@ def _watermarks(owner, ticket):
             extra["workspaces"] = [r.key for r in bindings]
         from .fr_export import grants_for
 
-        grants = grants_for(db, owner.key, ticket.epoch)
+        grants = grants_for(db, owner, ticket.epoch)
         if grants:  # Preserve old batch encoding when there are no new-domain rows.
             extra["fr"] = [list(g) for g in grants]
     return rows, extra

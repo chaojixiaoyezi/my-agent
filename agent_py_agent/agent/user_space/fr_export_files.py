@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
@@ -31,6 +31,26 @@ def directory(source, relative, *, expected=None):
         check()
     finally:
         os.close(fd)
+
+
+def run_destinations(source, items, directories, *, publish):
+    """只在清单和容量已核定后，从原日目录逐级放回该运行的目录，不复制旧锁。"""
+    first, chain = items[0]
+    run = '/'.join(first.relative.split('/')[:3])
+    with directory(source, run, expected=chain) as (day, _, _check), ExitStack() as stack:
+        parents = {str(Path(run).parent): (day, chain)}
+        for subdir in sorted(directories, key=lambda d: (len(Path(d).parts), d)):
+            path = Path(run) / subdir
+            parent, ancestors = parents[str(path.parent)]
+            if publish and legacy._stat(parent, path.name) is None:
+                os.mkdir(path.name, 0o700, dir_fd=parent)
+                os.fsync(parent)
+            fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, fd)
+            info = os.fstat(fd)
+            state._legacy_mode(info)
+            parents[str(path)] = (fd, (*ancestors, state._identity(info)))
+        return [(item, parents[str(Path(item.relative).parent)][1]) for item, _ in items]
 
 
 def matches(fd, output):
