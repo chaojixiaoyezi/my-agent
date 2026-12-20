@@ -166,6 +166,10 @@ def test_permission_error_and_busy_snapshot_keep_distinct_errno(tmp_path, monkey
     import agent_py_agent.agent.scheduler.store_snapshot as snapshots
 
     case = _case(tmp_path)
+    # 写者提交后持有已核实的快照；新读者才能实际遇到此处注入的磁盘故障。
+    owner = case.repo.owner
+    reader = SchedulerRepository(case.repo.root, owner_provider=owner["provider"],
+                                 owner_kind=owner["kind"], owner_id=owner["id"])
     original_read = snapshots.read_bytes_beneath
 
     def unreadable(*_args, **_kwargs):
@@ -173,7 +177,7 @@ def test_permission_error_and_busy_snapshot_keep_distinct_errno(tmp_path, monkey
 
     monkeypatch.setattr(snapshots, "read_bytes_beneath", unreadable)
     with pytest.raises(repository_module.SchedulerStateError) as caught:
-        case.repo.list_jobs()
+        reader.list_jobs()
     assert caught.value.error_code == "SCHEDULER_STORE_UNREADABLE"
     assert caught.value.errno == errno.EROFS
     monkeypatch.setattr(snapshots, "read_bytes_beneath", original_read)
@@ -186,7 +190,7 @@ def test_permission_error_and_busy_snapshot_keep_distinct_errno(tmp_path, monkey
 
     monkeypatch.setattr(snapshots, "snapshot_signature", changed)
     with pytest.raises(repository_module.SchedulerStateError) as caught:
-        case.repo.list_jobs()
+        reader.list_jobs()
     assert caught.value.error_code == "SCHEDULER_STORE_BUSY" and caught.value.errno == errno.EAGAIN
     assert len(count) == 6, "三次有界复核，不无限等待"
 
