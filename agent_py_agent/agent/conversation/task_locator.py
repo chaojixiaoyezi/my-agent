@@ -7,6 +7,7 @@ import sqlite3
 import stat
 import uuid
 from pathlib import Path
+from typing import Literal
 
 from ..common.nofollow_fs import read_bytes_beneath
 from ..user_space.directory_paging import directory_page
@@ -35,7 +36,14 @@ def _directory_signature(root: Path, directory: Path) -> str:
     return ":".join(str(v) for v in (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
 
 
-def _read_candidate(scope: TaskRefLookupScope, candidate: str | Path, task_id: str = "") -> tuple[Path | None, dict, str]:
+_TaskLocationReason = Literal[
+    "", "outside_owner", "missing_state", "invalid_state", "task_mismatch", "owner_mismatch", "unreadable_state",
+]
+
+
+def _read_candidate(
+    scope: TaskRefLookupScope, candidate: str | Path, task_id: str = "",
+) -> tuple[Path | None, dict, _TaskLocationReason]:
     """位置先过 owner 根与 no-follow 边界，再核真实 state 的 task/owner。"""
     try:
         path = Path(candidate)
@@ -50,8 +58,10 @@ def _read_candidate(scope: TaskRefLookupScope, candidate: str | Path, task_id: s
             from ..user_space import read_packed_run_file
 
             raw = read_packed_run_file(scope.owner_root.joinpath(*relative.parts, "work", "state.json"))
-            if raw is None or len(raw) > 1048576:
+            if raw is None:
                 return None, {}, "missing_state"
+            if len(raw) > 1048576:
+                return None, {}, "unreadable_state"
         payload = json.loads(raw)
         if not isinstance(payload, dict) or not isinstance(payload.get("task_id"), str) or not payload["task_id"]:
             return None, {}, "invalid_state"
