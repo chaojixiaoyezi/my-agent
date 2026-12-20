@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import cached_property
 from hashlib import sha256
-from itertools import count
+from itertools import chain, count
 from pathlib import Path
 from threading import Lock
 from typing import ClassVar, Literal
@@ -2111,7 +2111,7 @@ class _PersonaOwnerMemo:
     owners: Path
     owners_location: Path
     aliases: dict[tuple[int, int], Path]
-    homes: tuple[Path, ...]
+    home_groups: tuple[tuple[Path, ...], ...]
     process_homes: tuple[Path, ...]
     special: tuple[Path, ...]
     canonical: dict[tuple[str, ...], Path]
@@ -2122,16 +2122,45 @@ class _PersonaOwnerMemo:
         return tuple(_persona_dir_stamp(path) for path in self.containers) == self.stamp
 
     @cached_property
+    def homes(self) -> tuple[Path, ...]:
+        return tuple(chain.from_iterable(self.home_groups))
+
+    @cached_property
     def macos_alias_homes(self) -> tuple[Path, ...]:
-        # 只在第一次编译宿主规则时检查声明的每一级节点，避免为所有普通路径分别构造和解析 Path。
-        # 真有链接的 home 仍在每次启动时解析目标；共同祖先本身有别名时必须保留全部实际目标。
+        # 共同祖先本身有别名时必须保留全部实际目标。
         if self.owners.resolve(strict=False) != self.owners:
             return self.homes
         declared = (*HOST_CONFIG_OWNER_PARTS, *_owner_state_parts(), *HOST_MANAGED_OWNER_STORE_PARTS)
-        prefixes = tuple(dict.fromkeys(
-            os.sep + os.path.join(*parts[:end]) for parts in declared for end in range(1, len(parts) + 1)
+        prefixes: dict[str, dict[str, None]] = {}
+        for parts in declared:
+            group = prefixes.setdefault(parts[0].casefold(), {})
+            for end in range(1, len(parts) + 1):
+                group[os.sep + os.path.join(*parts[:end])] = None
+        return tuple(home for home in chain.from_iterable(self.home_groups) if any(
+            os.path.islink(str(home) + suffix)
+            for key in _declared_children(home, prefixes, str) for suffix in prefixes[key]
         ))
-        return tuple(home for home in self.homes if any(os.path.islink(str(home) + part) for part in prefixes))
+
+
+def _declared_children(directory: Path | int, candidates, name):
+    """列名只排除缺失的首段。列举代价达到点查数量或涉及卷特有的等价名时直接查声明。"""
+    try:
+        entries = os.scandir(directory)
+    # absent: 目录已移走，子项不存在。沙箱返回前仍由原布局印记复核。
+    except (FileNotFoundError, NotADirectoryError):
+        return ()
+    except PermissionError:
+        # 目录可搜索但不可列举时，仍按每个完整的声明路径查询。
+        return candidates
+    names = set()
+    with entries:
+        for index, entry in enumerate(entries, 1):
+            if index >= len(candidates) or not entry.name.isascii():
+                return candidates
+            names.add(entry.name.casefold())
+    if not names:
+        return ()
+    return (item for item in candidates if not (key := name(item)).isascii() or key.casefold() in names)
 
 
 _persona_owner_memos: dict[Path, _PersonaOwnerMemo] = {}
@@ -2211,12 +2240,16 @@ def _build_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
         if home.name.casefold() == "users":
             special.append(home)
     homes.extend(_persona_memo_directories(owners / "local/users", offenders))
+    # 同一个平台的用户或群各有一个共享的治理目录。保留批次，冻结时可整组排除缺失的权威。
+    groups = [tuple(homes)] if homes else []
     for provider in _persona_memo_directories(owners / "providers", offenders):
         for scope in ("users", "groups"):
             containers.append(provider / scope)
             stamp.append(_persona_dir_stamp(provider / scope))
-            homes.extend(_persona_memo_directories(provider / scope, offenders))
-    for home in homes:
+            batch = _persona_memo_directories(provider / scope, offenders)
+            if batch:
+                groups.append(tuple(batch))
+    for home in chain.from_iterable(groups):
         _classify_persona_owner(home, special, linked, configured)
     canonical: dict[tuple[str, ...], Path] = {}
     for home in (*special, *configured):
@@ -2227,7 +2260,8 @@ def _build_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
     explicit = {main, *special, *configured, *linked.values()}
     return _PersonaOwnerMemo(
         containers=tuple(containers), stamp=tuple(stamp), owners=owners, owners_location=location,
-        aliases=aliases, homes=tuple(homes), process_homes=tuple(home for home in homes if home in explicit),
+        aliases=aliases, home_groups=tuple(groups),
+        process_homes=tuple(home for home in chain.from_iterable(groups) if home in explicit),
         special=tuple(special), canonical=canonical, linked=linked, offenders=tuple(offenders),
     )
 

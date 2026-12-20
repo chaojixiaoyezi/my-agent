@@ -11,6 +11,7 @@ from weakref import WeakSet
 
 from ..path_access_policy import (
     PathAccessPolicy,
+    _declared_children,
     _PersonaOwnerMemo,
     _process_owner_memo,
     agent_home_root_for_owner,
@@ -224,9 +225,38 @@ def _validate_default_governance(layout):
     from .agents_source_repository import source_admin_locked
 
     explicit = set(layout.process_homes)
-    for home in layout.homes:
-        if home not in explicit:
-            source_admin_locked(home)
+    for group in layout.home_groups:
+        for home in _governance_candidates(group):
+            if home not in explicit:
+                source_admin_locked(home)
+
+
+def _governance_candidates(group):
+    """平台同组的治理权威只可能位于对应账号子目录。保留原账号顺序和逐文件核验。"""
+    from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
+    from ..user_space.managed_user_governance import provider_owner_governance
+
+    # 布局枚举只接纳规范段名，每组属于同一平台及作用域。本地组不适用平台目录规则。
+    provider = provider_owner_governance(group[0])
+    if provider is None:
+        return group
+    root, _, policy = provider
+    bucket = policy.parents[1].relative_to(root).parts
+    try:
+        descriptor = open_directory_beneath(root, bucket, require_dir_fd=True)
+    # absent: 平台该作用域未建治理目录，组内不存在任何治理文件。
+    except FileNotFoundError:
+        return ()
+    except (NoFollowPathError, PermissionError):
+        # 目录不可列举或包含链接时，只能由原治理仓库判定每个账号的缺失、拒绝或错误码。
+        return group
+    try:
+        # 能读取目录项不代表可以穿过目录查询账户。后者被禁止时保留仓库的错误裁决。
+        if not os.access(".", os.X_OK, dir_fd=descriptor):
+            return group
+        return _declared_children(descriptor, group, lambda home: home.name)
+    finally:
+        os.close(descriptor)
 
 
 def _source_stamp(info):
