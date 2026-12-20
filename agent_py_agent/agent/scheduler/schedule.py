@@ -13,6 +13,7 @@ import hashlib
 import logging
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from functools import lru_cache
@@ -224,7 +225,7 @@ def monitor_dispatch_after(run, *, owner_id, window_seconds=30):
 def monitor_pickup_at(run, *, owner_id, window_seconds=30):
     """只扣除计划内错峰。dispatch_after 可能已经包含真实的预留延迟。"""
     scheduled = float(run.get('scheduled_for') or 0)
-    if not isinstance(run.get('execution_target'), dict) or run.get('trigger') != 'due':
+    if not isinstance(run.get('execution_target'), Mapping) or run.get('trigger') != 'due':
         return scheduled
     return scheduled + monitor_jitter_seconds(owner_id, run.get('job_id', ''), window_seconds=window_seconds)
 

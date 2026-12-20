@@ -1,6 +1,7 @@
 """固定调度目标开工与结案的增量账本编码、增量到期计算与同代只读快照直装回归。"""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -616,6 +617,33 @@ def test_large_commit_is_not_retained_by_repository(ledger):
     assert repo._cached_store_entry is None
     assert repo._active_committed_generation() is None
     assert repo._bounded_store_source is None
+    with repo.store_consumer_scope():
+        with repo.store_consumer_scope():
+            _commit(repo, store)
+        assert repo._active_committed_generation() is not None
+    assert repo._active_committed_generation() is None
+
+
+def test_commit_observation_releases_descriptor_on_trust_or_invalidation(ledger, monkeypatch):
+    repo, store, _, _ = ledger
+    descriptors = []
+    pending = repository._StoreWriteChanges._pending
+
+    def observe(fd):
+        descriptors.append(fd)
+        return pending(fd)
+
+    monkeypatch.setattr(repository._StoreWriteChanges, "_pending", staticmethod(observe))
+    for trusted in (False, True):
+        _commit(repo, store)
+        with monkeypatch.context() as patch:
+            patch.setattr(repository, "cache_entry_trustworthy", lambda _: trusted)
+            assert repo._active_committed_generation() is not None
+            if not trusted:
+                repo._invalidate_store_payload()
+        with pytest.raises(OSError) as error:
+            os.fstat(descriptors[-1])
+        assert error.value.errno == errno.EBADF
 
 
 def test_str_subclass_keys_survive_full_then_incremental_commit(ledger):
@@ -659,6 +687,8 @@ def test_tick_view_cannot_change_committed_rows(ledger):
             view["runs"][run_id]["owner"]["id"] = "invalid"
         with pytest.raises(TypeError):
             view["jobs"][job_id] = {}
+        with pytest.raises(TypeError):
+            view["runs"][run_id]["credential_targets"][0] = "invalid"
 
 
 def test_transaction_views_cannot_change_committed_rows(ledger):

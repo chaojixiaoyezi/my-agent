@@ -148,18 +148,20 @@ def test_supervision_witness_skips_only_stable_empty_discovery(case, monkeypatch
 
 
 def test_concurrent_generation_during_decode_rejects_stale_publication(case, monkeypatch):
-    load = case.repo._load_store_from_bytes_unlocked
+    # 创建任务的仓库已经装有提交快照。独立读者才会在本次读取中真正解码。
+    reader = case.other
+    load = reader._load_store_from_bytes_unlocked
 
     def concurrent_change(data):
         decoded = load(data)
-        case.create(case.other, "concurrent", 950)
+        case.create(case.repo, "concurrent", 950)
         return decoded
 
     with monkeypatch.context() as patch:
-        patch.setattr(case.repo, "_load_store_from_bytes_unlocked", concurrent_change)
+        patch.setattr(reader, "_load_store_from_bytes_unlocked", concurrent_change)
         with pytest.raises(SchedulerStoreBusyError, match="换代"):
-            case.repo._tick_store_source()
-    assert case.repo._bounded_store_source is None
+            reader._tick_store_source()
+    assert reader._bounded_store_source is None
     assert len(case.tick(951)) == 1
 
 

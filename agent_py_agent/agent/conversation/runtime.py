@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import field, replace
 from functools import partial
@@ -4755,11 +4755,17 @@ class _BackgroundSchedulerThreadLaneMixin:
         finally:
             _EXPLICIT_BACKGROUND_CLOCK.reset(token)
 
+    @contextmanager
     def _scheduler_sqlite_lane(self):
+        from ..scheduler.repository import SchedulerRepository
+
         # absent: 未装定时服务的后台运行时（或无仓库的宿主）没有 owner 数据库车道。
         repo = getattr(getattr(self, "scheduler_service", None), "repository", None)
         # absent: 没有持久目录的仓库不拥有 SQLite，保持原短连接路径。
-        return sqlite_owner_lane(getattr(repo, "root", None))
+        with sqlite_owner_lane(getattr(repo, "root", None)), ExitStack() as scope:
+            if isinstance(repo, SchedulerRepository):
+                scope.enter_context(repo.store_consumer_scope())
+            yield
 
     # LLM: Preparation is model-free and is called only by the supervisor thread.
     # Gateway must disable inline orphan supervision because its independent

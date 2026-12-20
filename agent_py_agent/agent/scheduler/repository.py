@@ -22,18 +22,22 @@ import logging
 import math
 import os
 import re
+import select
 import sqlite3
+import sys
 import threading
 import time
 import uuid
+import weakref
 from bisect import bisect_left, insort
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, ItemsView, Iterator, Mapping, ValuesView
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 from heapq import heappop, heappush
 from itertools import chain
 from pathlib import Path
@@ -70,7 +74,6 @@ from ..user_space.storage_lanes import (
     STORAGE_LANE_SLICE_ENTRIES,
     STORAGE_LANE_SLICE_MS,
 )
-from . import due_index as _due_index_module
 from . import watchdog
 from .delivery_policy import normalize_delivery
 from .due_index import (
@@ -1563,7 +1566,7 @@ class _SchedulerReservationOperations:
                     store = plan.patch.rebase(plan.source, current_source)
                     encoding = None
                 if any('credential_targets' not in run for run in reserved):
-                    store = {**store, 'jobs': dict(store['jobs']), 'runs': dict(store['runs'])}
+                    store = {**store, 'jobs': dict(store['jobs'].items()), 'runs': dict(store['runs'].items())}
                     reserved = self._freeze_legacy_reservations(store, reserved)
                     encoding = None
                 committed = self._write_store_unlocked(
@@ -1896,7 +1899,7 @@ class _SchedulerRunOperations:
             # 仅排队挂接不改到期时间、运行状态或领取时钟输入。
             keep_projection = bool(options) and run["status"] == "queued"
             if options and not keep_projection:
-                store = self._with_claim_clock(store)
+                self._with_claim_clock(store, in_place_runs=True)
             self._write_store_unlocked(
                 store, admission, publish_due=not keep_projection, refresh_clock=not keep_projection,
             )
@@ -2614,16 +2617,6 @@ class _SchedulerRunOperations:
         """在未观察到在途批量且文件代次稳定时复用不可变快照。"""
         if self._foreign_asset_batch_visible():
             return None
-        committed = self._active_committed_generation()
-        if committed is not None:
-            hit = self._store_payload_cache_hit(committed.stamp, readonly=True)
-            if (
-                hit is None
-                or self._foreign_asset_batch_visible()
-                or self._current_committed_file_generation() != committed.generation
-            ):
-                return None
-            return self._with_claim_clock(hit, readonly=True) if include_clock else hit
         stamp = _store_payload_stamp(self.store_path)
         hit = self._store_payload_cache_hit(stamp, readonly=True)
         if hit is None or self._foreign_asset_batch_visible() or _store_payload_stamp(self.store_path) != stamp:
@@ -2884,22 +2877,16 @@ class _SchedulerStoreSupport:
     def _tick_store_source(self, *, asset_lock=True):
         """调度拍内复用一代原账本。选中记录修改前由原事务校验文件指纹。"""
         cached = self._tick_source_candidate()
-        if (cached is not None and self._claim_store_generation() == cached.generation
-                and self._bounded_store_source is cached):
+        if (cached is not None and cached.committed_generation is None
+                and self._claim_store_generation() == cached.generation and self._bounded_store_source is cached):
             return cached
         committed = self._active_committed_generation()
         if committed is not None and not self._foreign_asset_batch_visible():
-            source = _SchedulerStoreSource(
-                committed.generation,
-                committed.raw_store,
-                None,
-                trusted_at_read=cache_entry_trustworthy(committed.stamp[3]),
-                write_witness=committed.write_witness,
-                committed_generation=committed,
-            )
-            if self._claim_store_generation() == committed.generation and not self._foreign_asset_batch_visible():
-                self._bounded_store_source = source
-                return source
+            if cached is not None and cached.committed_generation is committed:
+                return cached
+            source = committed.tick_source()
+            self._bounded_store_source = source
+            return source
         with self._asset_read_scope() if asset_lock else nullcontext():
             if not asset_lock and self._foreign_asset_batch_visible():
                 raise _asset_batch_pending_error()
@@ -2915,7 +2902,7 @@ class _SchedulerStoreSupport:
             raise _asset_batch_pending_error()
         if self._claim_store_generation() != generation:
             raise _scheduler_store_changed()
-        source = _SchedulerStoreSource(generation, store, content, trusted_at_read=trusted)
+        source = _SchedulerStoreSource(generation, _freeze_store_payload(store), content, trusted_at_read=trusted)
         self._bounded_store_source = source
         return source
 
@@ -2944,27 +2931,20 @@ class _SchedulerStoreSupport:
         """只续用原叶锁内逐字核过或原子发表的同代快照，普通发现缓存不授予写权。"""
         if source is not self._bounded_store_source or source.write_witness is None:
             return False
-        offset, revision = source.write_witness
-        fd = open_readonly_file_beneath(self.root, (self.store_path.name,))
-        try:
-            stamp = cache_stat_signature(os.fstat(fd))
-            if json.dumps(stamp) != source.generation or not stamp[4] % 1_000_000_000:
-                return False
-            # 完整代次之外核对本次提交的原文时间字段，不能只凭同尺寸、同 mtime 复用。
-            os.lseek(fd, offset, os.SEEK_SET)
-            return os.read(fd, len(revision)) == revision and self._claim_store_generation() == source.generation
-        finally:
-            os.close(fd)
+        return (_verify_committed_witness(self.root, self.store_path.name, source.generation, source.write_witness)
+                and self._claim_store_generation() == source.generation)
 
     def _check_tick_write_source(self, source):
+        committed = source.committed_generation
+        if committed is not None and self._active_committed_generation() is committed:
+            return
         generation = self._claim_store_generation()
         if generation == source.generation and source.store["owner"] == self.owner:
-            stable = _store_payload_stamp(self.store_path)
-            if (stable is not None and json.dumps(stable) == generation
-                    and cache_entry_trustworthy(stable[4])):
-                return
-            if self._same_verified_store(source):
-                return
+            if committed is None:
+                if generation is not None and cache_entry_trustworthy(max(json.loads(generation)[3:])):
+                    return
+                if self._same_verified_store(source):
+                    return
             # 只在锁内读前、读后代次相同且正文精确相等时留下续点。旧快照不得提升为判空依据。
             if _read_store_bytes(self.store_path) == source.content and self._claim_store_generation() == generation:
                 source.note_verified_write_source()
@@ -3005,29 +2985,51 @@ class _SchedulerStoreSupport:
             return None
         return self._claim_store_generation()
 
+    @contextmanager
+    def store_consumer_scope(self):
+        """复用一次后台消费内的提交。最后一个消费者离开时撤掉大账本的强引用。"""
+        with self._store_payload_cache_lock:
+            self._store_consumers += 1
+        try:
+            yield
+        finally:
+            with self._store_payload_cache_lock:
+                self._store_consumers -= 1
+                published = self._committed_generation
+                if (not self._store_consumers and isinstance(published, _CommittedStoreGeneration)
+                        and published.stamp[2] > _STORE_PAYLOAD_CACHE_MAX_BYTES):
+                    self._committed_generation = weakref.ref(published)
+
     def _active_committed_generation(self) -> _CommittedStoreGeneration | None:
         with self._store_payload_cache_lock:
-            committed = self._committed_generation
+            published = self._committed_generation
+        committed = published() if isinstance(published, weakref.ReferenceType) else published
         if committed is None:
             return None
-        generation = self._current_committed_file_generation()
-        if generation != committed.generation or committed.owner != self.owner:
-            with self._store_payload_cache_lock:
-                if self._committed_generation is committed:
-                    self._committed_generation = None
-            return None
-        if not committed.stamp[4] % 1_000_000_000 and not cache_entry_trustworthy(committed.stamp[3]):
-            if (
-                not _verify_committed_witness(
-                    self.root, self.store_path.name, committed.generation, committed.write_witness
+        valid = (
+            not committed.expired() and committed.owner == self.owner
+            and self._current_committed_file_generation() == committed.generation
+        )
+        if valid:
+            recent = not cache_entry_trustworthy(max(committed.stamp[3:]))
+            if recent:
+                valid = (
+                    _verify_committed_witness(self.root, self.store_path.name, committed.generation, committed.write_witness)
+                    and self._current_committed_file_generation() == committed.generation
                 )
-                or self._current_committed_file_generation() != committed.generation
-            ):
-                with self._store_payload_cache_lock:
-                    if self._committed_generation is committed:
-                        self._committed_generation = None
+            if valid:
+                valid = committed.changes.unchanged(recent=recent)
+        with self._store_payload_cache_lock:
+            if self._committed_generation is not published:
                 return None
-        return committed
+            if valid:
+                return committed
+            self._committed_generation = None
+            source = self._bounded_store_source
+            if source is not None and source.committed_generation is committed:
+                self._bounded_store_source = None
+            self._store_payload_cache_epoch += 1
+        return None
 
     # LLM: 锁内只取不可变引用与代次；文件检查、必要解冻均在锁外，末尾CAS拒绝失效命中。
     # 函数用途: 为只读查询共享快照，为原写方和兼容入口提供独立可变账本。
@@ -3035,30 +3037,16 @@ class _SchedulerStoreSupport:
         lock = getattr(self, "_store_payload_cache_lock", None)
         if lock is None:
             return None
+        with lock:
+            epoch = self._store_payload_cache_epoch
         committed = self._active_committed_generation()
         if committed is not None:
+            copied = committed.frozen_store if readonly else _thaw_store_payload(committed.frozen_store)
+            if copied["owner"] != self.owner or self._current_committed_file_generation() != committed.generation:
+                return None
             with lock:
-                entry = self._cached_store_entry
-                current_committed = self._committed_generation
-                epoch = self._store_payload_cache_epoch
-            if (
-                entry is not None
-                and current_committed is committed
-                and entry[1] is committed.frozen_store
-            ):
-                copied = committed.frozen_store if readonly else _thaw_store_payload(committed.frozen_store)
-                if (
-                    copied["owner"] != self.owner
-                    or self._current_committed_file_generation() != committed.generation
-                ):
-                    return None
-                with lock:
-                    valid = (
-                        self._store_payload_cache_epoch == epoch
-                        and self._cached_store_entry is entry
-                        and self._committed_generation is committed
-                    )
-                return copied if valid else None
+                valid = self._store_payload_cache_epoch == epoch
+            return copied if valid else None
         if stamp is None or not cache_entry_trustworthy(stamp[3]):
             return None
         with lock:
@@ -3260,17 +3248,9 @@ class _SchedulerStoreSupport:
                     store = self._load_store_unlocked(recover=False, include_clock=include_clock)
             else:
                 self._check_tick_write_source(current)
-                if current.committed_generation is not None and current.committed_generation.owner == self.owner:
-                    store = current.committed_generation.open_mutable_store()
-                    if include_clock:
-                        self._with_claim_clock(store, in_place_runs=True)
-                elif not include_clock:
-                    # 仅派发的三次变更借用只读定义，写入只替换 runs 中的一行。
-                    store = {**current.store, "runs": dict(current.store["runs"])}
-                elif source is not None:
-                    store = current.editable_rows()
-                else:
-                    store = self._with_claim_clock(deepcopy(current.store))
+                store = current.editable_rows()
+                if include_clock:
+                    self._with_claim_clock(store, in_place_runs=True)
             yield store, admission
 
     def _with_claim_clock(
@@ -3362,7 +3342,7 @@ class _SchedulerStoreSupport:
         """只重建匹配的到期提示。原账代次和运行续租在同一叶锁下复核。"""
         with scheduler_tick_deadline(deadline):
             source = self._tick_store_source(asset_lock=False)
-            static, claims = _due_components(source.store, now=now)
+            static, claims = _due_components(source.editable_rows(), now=now)
             if commit_slice is not None:
                 # 旧账已完成一次读证，单独限制发表阶段，避免大账每片读到末尾又从头来。
                 deadline = time.monotonic() + commit_slice
@@ -3413,15 +3393,19 @@ class _SchedulerStoreSupport:
         self._round_check_hint = (generation, round_checks[0][0] if round_checks else 0.)
         exists = clock.exists()
         runs = store["runs"]
-        sole = _sole_unleased_run(runs)
-        # 新排队的独苗没有旧租约可清；异进程遇旧 source 时从原账核对这一行的监督时间。
-        if (sole is not None and sole["status"] == "queued" and sole.get("claim_epoch") == 0
-                and _round_checks_local_to_job(store, sole.get("job_id"))):
-            return
-        if not exists and not any(
-            isinstance(row, dict) and row.get("status") in {"claimed", "running"} for row in runs.values()
-        ):
-            return
+        # 拍内派发要为下一笔领取保留连续的时钟代次。拍外独立排队仍按原合同省去短连接。
+        in_tick = _SCHEDULER_TICK_DEADLINE.get() is not None
+        if not in_tick:
+            sole = _sole_unleased_run(runs)
+            if (sole is not None and sole["status"] == "queued" and sole.get("claim_epoch") == 0
+                    and _round_checks_local_to_job(store, sole.get("job_id"))):
+                return
+        if not exists and not (in_tick and runs):
+            has_claims = bool(components[1]) if components is not None else any(
+                isinstance(row, Mapping) and row.get("status") in {"claimed", "running"} for row in runs.values()
+            )
+            if not has_claims:
+                return
         source = f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{generation}"
         old_size = clock.path.stat().st_size if exists else 0
         if not old_size:
@@ -3635,14 +3619,11 @@ class _SchedulerStoreSupport:
             now = float(store["updated_at"])
         jobs_map = store.get("jobs")
         runs_map = store.get("runs")
-        with self._store_payload_cache_lock:
-            committed = self._committed_generation
+        committed = jobs_map.base_state if isinstance(jobs_map, _TrackedTable) else None
         can_reuse = (
             committed is not None
-            and isinstance(jobs_map, _TrackedTable)
             and isinstance(runs_map, _TrackedTable)
-            and jobs_map.base_state is committed.encoding_state
-            and runs_map.base_state is committed.encoding_state
+            and runs_map.base_state is committed
             and store.get("owner") == committed.owner
         )
         if can_reuse:
@@ -3669,12 +3650,7 @@ class _SchedulerStoreSupport:
                 previous_source=None,
             )
         data = _store_text_bytes(text)
-        due_fn = (
-            _due_components
-            if _due_components is not _ORIGINAL_DUE_COMPONENTS
-            else _due_index_module._due_components
-        )
-        components = due_fn(store, now=now, incremental_input=due_input)
+        components = _due_components(store, now=now, incremental_input=due_input)
         bundle = _PreparedLedgerCommit(
             base_generation=committed if can_reuse else None,
             changed_jobs=changed_jobs,
@@ -3711,83 +3687,58 @@ class _SchedulerStoreSupport:
         if stamp[2] != len(prepared.data):
             self._invalidate_store_payload()
             return generation
+        try:
+            changes = _StoreWriteChanges(self.root, self.store_path.name, stamp)
+        except OSError as exc:
+            # 主账已经落盘，无法见证的提交不得发布到快照。下次仍从规范入口读盘。
+            self._invalidate_store_payload()
+            _LOGGER.warning(
+                "SCHEDULER_STORE_OBSERVATION_UNAVAILABLE errno=%s effect_outcome=store_committed "
+                "next_action=read_current_ledger_from_disk", exc.errno,
+            )
+            return generation
         jobs_map = store["jobs"]
         runs_map = store["runs"]
-        if bundle.base_generation is not None:
-            base = bundle.base_generation
-            raw_jobs = dict(base.raw_store["jobs"])
-            frozen_jobs = dict(base.frozen_store["jobs"])
-            for jid in bundle.changed_jobs:
-                if jid in jobs_map:
-                    raw_item = jobs_map.peek(jid) if isinstance(jobs_map, _TrackedTable) else jobs_map[jid]
-                    job_copy = deepcopy(raw_item)
-                    raw_jobs[jid] = job_copy
-                    frozen_jobs[jid] = _freeze_store_payload(job_copy)
-                else:
-                    raw_jobs.pop(jid, None)
-                    frozen_jobs.pop(jid, None)
-            raw_runs = dict(base.raw_store["runs"])
-            frozen_runs = dict(base.frozen_store["runs"])
-            for rid in bundle.changed_runs:
-                if rid in runs_map:
-                    raw_item = runs_map.peek(rid) if isinstance(runs_map, _TrackedTable) else runs_map[rid]
-                    run_copy = deepcopy(raw_item)
-                    raw_runs[rid] = run_copy
-                    frozen_runs[rid] = _freeze_store_payload(run_copy)
-                else:
-                    raw_runs.pop(rid, None)
-                    frozen_runs.pop(rid, None)
-            top_raw = {k: deepcopy(v) for k, v in store.items() if k not in ("jobs", "runs")}
-            next_raw_store = {**top_raw, "jobs": raw_jobs, "runs": raw_runs}
-            top_frozen = {k: _freeze_store_payload(v) for k, v in top_raw.items()}
-            next_frozen_store: Mapping[str, Any] = MappingProxyType({
-                **top_frozen,
-                "jobs": MappingProxyType(frozen_jobs),
-                "runs": MappingProxyType(frozen_runs),
-            })
+        if bundle.base_generation is None:
+            frozen = _freeze_store_payload(store)
         else:
-            raw_jobs = {
-                k: deepcopy(jobs_map.peek(k) if isinstance(jobs_map, _TrackedTable) else v)
-                for k, v in jobs_map.items()
-            }
-            raw_runs = {
-                k: deepcopy(runs_map.peek(k) if isinstance(runs_map, _TrackedTable) else v)
-                for k, v in runs_map.items()
-            }
-            top_raw = {k: deepcopy(v) for k, v in store.items() if k not in ("jobs", "runs")}
-            next_raw_store = {**top_raw, "jobs": raw_jobs, "runs": raw_runs}
-            next_frozen_store = _freeze_store_payload(next_raw_store)
-        witness = _store_write_witness(prepared.data, next_raw_store)
-        committed_gen = _CommittedStoreGeneration(
-            stamp=stamp,
-            generation=generation,
-            owner=dict(self.owner),
-            frozen_store=next_frozen_store,
-            raw_store=next_raw_store,
-            encoding_state=bundle.encoding_state,
-            due_state=bundle.due_state,
-            write_witness=witness,
-        )
-        verified_at = time.monotonic()
-        with self._store_payload_cache_lock:
-            discarded_entry = self._cached_store_entry
-            discarded_gen = self._committed_generation
-            self._cached_store_entry = (stamp, next_frozen_store, verified_at)
-            self._committed_generation = committed_gen
-            self._store_payload_cache_epoch += 1
-        del discarded_entry, discarded_gen
-        self._bounded_store_source = _SchedulerStoreSource(
-            generation,
-            next_raw_store,
-            prepared.data,
-            trusted_at_read=cache_entry_trustworthy(stamp[3]),
-            write_witness=witness,
-            committed_generation=committed_gen,
+            base = bundle.base_generation.frozen_store
+            top = {key: _freeze_store_payload(value) for key, value in store.items() if key not in ("jobs", "runs")}
+            for name, changed in (("jobs", bundle.changed_jobs), ("runs", bundle.changed_runs)):
+                if not changed:
+                    top[name] = base[name]
+                    continue
+                rows = base[name].copy()
+                table = store[name]
+                for key in changed:
+                    if key in table:
+                        rows[key] = _freeze_store_payload(table.peek(key))
+                    else:
+                        rows.pop(key, None)
+                top[name] = MappingProxyType(rows)
+            frozen = MappingProxyType(top)
+        committed = _CommittedStoreGeneration(
+            stamp=stamp, generation=generation, frozen_store=frozen, content=prepared.data,
+            encoding_state=bundle.encoding_state, due_state=bundle.due_state,
+            write_witness=_store_write_witness(prepared.data, store), changes=changes,
+            verified_at=time.monotonic(),
         )
         if isinstance(jobs_map, _TrackedTable):
-            jobs_map.mark_committed(raw_jobs, bundle.encoding_state)
+            jobs_map.mark_committed(frozen["jobs"], committed)
         if isinstance(runs_map, _TrackedTable):
-            runs_map.mark_committed(raw_runs, bundle.encoding_state, bundle.due_state.runs_by_job)
+            runs_map.mark_committed(frozen["runs"], committed, committed.due_state.runs_by_job)
+        tick_source = committed.tick_source() if _SCHEDULER_TICK_DEADLINE.get() is not None else None
+        with self._store_payload_cache_lock:
+            discarded = self._cached_store_entry, self._committed_generation, self._bounded_store_source
+            self._cached_store_entry = None
+            # 大账本只在执行期间保留。原事务仍持有草稿时可借用同代基座，仓库不延长其寿命。
+            self._committed_generation = (
+                committed if stamp[2] <= _STORE_PAYLOAD_CACHE_MAX_BYTES or self._store_consumers
+                else weakref.ref(committed)
+            )
+            self._bounded_store_source = tick_source
+            self._store_payload_cache_epoch += 1
+        del discarded
         return generation
 
     def _shared_pickup_delay(self, since, now):
@@ -3879,7 +3830,8 @@ class _SchedulerStoreSupport:
         write_text_file_atomic_unlocked(self.store_path, store_blob)
         generation = self._install_committed_generation_unlocked(store, prepared)
         clock_delta = prepared.commit_bundle.clock_delta if prepared.commit_bundle is not None else None
-        if refresh_clock:
+        # 拍内派发可省全局投影，不能让本地续租时钟和监督提示落后一代。
+        if refresh_clock or not publish_due:
             try:
                 self._refresh_claim_clock(
                     store, admission=admission, components=prepared.components,
@@ -4786,7 +4738,8 @@ class SchedulerRepository(
         self._store_payload_cache_lock = threading.Lock()
         self._store_payload_flight_lock = threading.RLock()
         self._cached_store_entry: tuple[tuple, Mapping, float] | None = None
-        self._committed_generation: _CommittedStoreGeneration | None = None
+        self._committed_generation: _CommittedStoreGeneration | weakref.ReferenceType[_CommittedStoreGeneration] | None = None
+        self._store_consumers = 0
         self._store_payload_cache_epoch = 0
         self._round_check_hint = None
         self._history_maintenance_complete = None
@@ -4815,6 +4768,7 @@ class SchedulerRepository(
 
     def dispose_ephemeral_runtime_references(self) -> None:
         """仅供独占 worker 确认退场后调用；不动持久历史或共享索引。"""
+        self._invalidate_store_payload()
         self.interval_overlap_policy_provider = None
         # 仓库经抖动配置闭包回指服务；历史读取器持有本仓库的绑定解析方法。
         self.monitor_jitter_window_provider = None
@@ -5166,12 +5120,11 @@ class _SchedulerStoreSource:
     """单代规范 JSON 的私有解析结果，只向调度拍内的只读选择器借用。"""
 
     generation: str | None
-    store: dict
+    store: Mapping[str, Any]
     content: bytes | None
     _runs_by_job: dict | None = None
     trusted_at_read: bool = False
     write_witness: tuple[int, bytes] | None = None
-    dispatch_fields: dict[str, str] | None = None
     committed_generation: _CommittedStoreGeneration | None = None
 
     def note_verified_write_source(self):
@@ -5181,10 +5134,7 @@ class _SchedulerStoreSource:
             self.write_witness = witness
 
     def editable_rows(self):
-        if self.committed_generation is not None:
-            return self.committed_generation.open_mutable_store()
-        # 预约者只替换选中的行，原缓存中的嵌套记录仍归来源快照持有。
-        return {**self.store, "jobs": dict(self.store["jobs"]), "runs": dict(self.store["runs"])}
+        return _editable_store(self.store, self.committed_generation)
 
     def patch(self, edited, job_ids):
         original_runs, edited_runs = self.store["runs"], edited["runs"]
@@ -5266,7 +5216,56 @@ class _SchedulerStoreEncoding:
         return min((value for value in (static_due, claim_due) if value), default=0.0)
 
 
-_ORIGINAL_DUE_COMPONENTS = _due_components
+class _StoreWriteChanges:
+    """补足同一时间片内连 updated_at 也未改的原地写入。只看就绪位，平行读者不消耗事件。"""
+
+    def __init__(self, root, name, stamp):
+        with ExitStack() as handles, ExitStack() as temporary:
+            leaf = open_readonly_file_beneath(root, (name,))
+            # kqueue 需要原文件句柄，inotify 注册后只需队列本身。
+            (handles if sys.platform == "darwin" else temporary).callback(os.close, leaf)
+            if sys.platform == "darwin":
+                queue = select.kqueue()
+                handles.callback(queue.close)
+                event = select.kevent(leaf, filter=select.KQ_FILTER_VNODE, flags=select.KQ_EV_ADD,
+                                      fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_ATTRIB | select.KQ_NOTE_DELETE)
+                queue.control([event], 0, 0)
+                descriptor = queue.fileno()
+            elif sys.platform == "linux":
+                import ctypes
+
+                libc = ctypes.CDLL(None, use_errno=True)
+                descriptor = libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+                if descriptor < 0:
+                    raise OSError(ctypes.get_errno(), "inotify_init1")
+                handles.callback(os.close, descriptor)
+                # 只订阅已按 no-follow 合同打开的文件。IN_MODIFY | IN_ATTRIB | IN_DELETE_SELF。
+                if libc.inotify_add_watch(descriptor, os.fsencode(f"/proc/self/fd/{leaf}"), 0x002 | 0x004 | 0x400) < 0:
+                    raise OSError(ctypes.get_errno(), "inotify_add_watch")
+            else:
+                raise OSError(errno.ENOTSUP, "scheduler write observation unavailable")
+            if cache_stat_signature(os.fstat(leaf)) != stamp:
+                raise OSError(errno.ESTALE, "scheduler store changed during observation")
+            # 旧代被替换或离开可信窗口时，等最后一个借用回调的读者退出再释放描述符。
+            self.changed = partial(self._pending, descriptor)
+            weakref.finalize(self.changed, handles.pop_all().close)
+
+    @staticmethod
+    def _pending(descriptor):
+        # poll 对象不能由两个线程并发调用。
+        poller = select.poll()
+        poller.register(descriptor, select.POLLIN)
+        return bool(poller.poll(0))
+
+    def unchanged(self, *, recent):
+        changed = self.changed
+        if changed is None:
+            return not recent
+        if changed():
+            return False
+        if not recent:
+            self.changed = None
+        return True
 
 
 def _store_write_witness(content: bytes | None, store: Mapping[str, Any]) -> tuple[int, bytes] | None:
@@ -5299,12 +5298,27 @@ def _verify_committed_witness(
         os.close(fd)
 
 
+def _same_store_value(value, frozen):
+    """仅比较事务解冻过的行。Python 的数值相等不能证明 JSON 字面量相同。"""
+    if value is frozen:
+        return True
+    if isinstance(frozen, MappingProxyType):
+        return (isinstance(value, Mapping) and value.keys() == frozen.keys()
+                and all(_same_store_value(item, frozen[key]) for key, item in value.items()))
+    if isinstance(frozen, tuple):
+        return (isinstance(value, (tuple, list)) and len(value) == len(frozen)
+                and all(map(_same_store_value, value, frozen)))
+    if isinstance(frozen, float) and isinstance(value, float):
+        return value.hex() == frozen.hex()
+    return type(value) is type(frozen) and value == frozen
+
+
 class _TrackedTable(dict):
-    """记录事务内被改写的键，并对单键读取做写时深拷贝以隔离已提交快照。"""
+    """未访问的行共享冻结图。所有可变读取按行解冻，peek 只借用冻结行或事务自己的副本。"""
 
     def __init__(
         self,
-        source: dict[str, Any],
+        source: Mapping[str, Any],
         *,
         base_state: object,
         base_runs_by_job: dict[str, frozenset[str]] | None = None,
@@ -5319,10 +5333,19 @@ class _TrackedTable(dict):
     def peek(self, key: str, default: Any = None) -> Any:
         return super().get(key, default)
 
+    def items(self):
+        return ItemsView(self)
+
+    def values(self):
+        return ValuesView(self)
+
+    def __deepcopy__(self, memo):
+        return {key: deepcopy(row, memo) for key, row in self.items()}
+
     def __getitem__(self, key: str) -> Any:
         value = super().__getitem__(key)
         if key not in self._copied:
-            value = deepcopy(value)
+            value = _thaw_store_payload(value)
             super().__setitem__(key, value)
             self._copied.add(key)
         return value
@@ -5335,7 +5358,7 @@ class _TrackedTable(dict):
     def __setitem__(self, key: str, value: Any) -> None:
         self.dirty.add(key)
         self._copied.add(key)
-        super().__setitem__(key, value)
+        super().__setitem__(key, _thaw_store_payload(value))
 
     def __delitem__(self, key: str) -> None:
         super().__delitem__(key)
@@ -5348,13 +5371,13 @@ class _TrackedTable(dict):
         if present:
             self.dirty.add(key)
             self._copied.discard(key)
-        return value
+        return _thaw_store_payload(value)
 
     def popitem(self) -> tuple[str, Any]:
         key, value = super().popitem()
         self.dirty.add(key)
         self._copied.discard(key)
-        return key, value
+        return key, _thaw_store_payload(value)
 
     def setdefault(self, key: str, default: Any = None) -> Any:
         if key in self:
@@ -5385,7 +5408,7 @@ class _TrackedTable(dict):
         changed = set(self.dirty)
         base = self._base_source
         for key in self._copied - changed:
-            if key not in base or super().get(key) != base[key]:
+            if not _same_store_value(super().get(key), base[key]):
                 changed.add(key)
         return changed
 
@@ -5396,7 +5419,7 @@ class _TrackedTable(dict):
 
     def mark_committed(
         self,
-        new_base: dict[str, Any],
+        new_base: Mapping[str, Any],
         new_state: object,
         new_runs_by_job: dict[str, frozenset[str]] | None = None,
     ) -> None:
@@ -5404,8 +5427,8 @@ class _TrackedTable(dict):
         self.base_state = new_state
         if self.base_runs_by_job is not None or new_runs_by_job is not None:
             self.base_runs_by_job = new_runs_by_job
+        # 同一事务可能有第二次提交，先前交出的可变引用仍需参与比较。
         self.dirty.clear()
-        self._copied.clear()
 
 
 _STANDARD_TOP_PREFIXES = {
@@ -5425,11 +5448,10 @@ class _MapEncoding:
 
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, Any], *, transform: Callable[[Any], Any] | None = None) -> _MapEncoding:
-        raw_get = mapping.peek if isinstance(mapping, _TrackedTable) else mapping.__getitem__
-        keys = sorted(mapping.keys())
+        keys = sorted(str.__str__(key) for key in mapping)
         entries: dict[str, str] = {}
         for key in keys:
-            item = raw_get(key)
+            item = mapping[key]
             if transform is not None:
                 item = transform(item)
             entries[key] = _compact_json(key) + ":" + _compact_json(item)
@@ -5444,12 +5466,12 @@ class _MapEncoding:
     ) -> _MapEncoding:
         if not changed_keys:
             return self
-        raw_get = mapping.peek if isinstance(mapping, _TrackedTable) else mapping.__getitem__
         keys = list(self.keys)
         entries = dict(self.entries)
-        for key in changed_keys:
+        for changed in changed_keys:
+            key = str.__str__(changed)
             if key in mapping:
-                item = raw_get(key)
+                item = mapping[key]
                 if transform is not None:
                     item = transform(item)
                 fragment = _compact_json(key) + ":" + _compact_json(item)
@@ -5485,32 +5507,13 @@ def _persisted_health_due(store: Mapping[str, Any], due: Any) -> Any:
 class _LedgerEncodingState:
     jobs: _MapEncoding
     runs: _MapEncoding
-    owner_value: Any
-    owner_json: str
-    schema_value: Any
-    schema_json: str
 
     @classmethod
     def encode_full(cls, store: Mapping[str, Any]) -> tuple[str, _LedgerEncodingState]:
-        jobs_map = store.get("jobs")
-        runs_map = store.get("runs")
-        if (
-            not isinstance(jobs_map, dict)
-            or not isinstance(runs_map, dict)
-            or any(type(k) is not str for k in store)
-            or any(type(k) is not str for k in jobs_map)
-            or any(type(k) is not str for k in runs_map)
-        ):
-            text = _store_text(store)
-            empty = _MapEncoding([], {}, "{}")
-            return text, cls(empty, empty, None, "", None, "")
-        jobs_enc = _MapEncoding.from_mapping(jobs_map, transform=_persisted_job)
-        runs_enc = _MapEncoding.from_mapping(runs_map)
-        owner_val = deepcopy(store.get("owner"))
-        owner_json = _compact_json(owner_val) if "owner" in store else ""
-        schema_val = store.get("schema_version")
-        schema_json = _compact_json(schema_val) if "schema_version" in store else ""
-        state = cls(jobs_enc, runs_enc, owner_val, owner_json, schema_val, schema_json)
+        state = cls(
+            _MapEncoding.from_mapping(store["jobs"], transform=_persisted_job),
+            _MapEncoding.from_mapping(store["runs"]),
+        )
         return state._assemble_document(store), state
 
     def encode_incremental(
@@ -5520,25 +5523,9 @@ class _LedgerEncodingState:
         changed_jobs: set[str],
         changed_runs: set[str],
     ) -> tuple[str, _LedgerEncodingState]:
-        if (
-            any(type(k) is not str for k in store)
-            or any(type(k) is not str for k in changed_jobs)
-            or any(type(k) is not str for k in changed_runs)
-        ):
-            return _LedgerEncodingState.encode_full(store)
         jobs_enc = self.jobs.apply_changes(store["jobs"], changed_jobs, transform=_persisted_job)
         runs_enc = self.runs.apply_changes(store["runs"], changed_runs)
-        owner_val = self.owner_value
-        owner_json = self.owner_json
-        if "owner" in store and store["owner"] != owner_val:
-            owner_val = deepcopy(store["owner"])
-            owner_json = _compact_json(owner_val)
-        schema_val = self.schema_value
-        schema_json = self.schema_json
-        if "schema_version" in store and store["schema_version"] != schema_val:
-            schema_val = store["schema_version"]
-            schema_json = _compact_json(schema_val)
-        next_state = _LedgerEncodingState(jobs_enc, runs_enc, owner_val, owner_json, schema_val, schema_json)
+        next_state = _LedgerEncodingState(jobs_enc, runs_enc)
         return next_state._assemble_document(store), next_state
 
     def _assemble_document(self, store: Mapping[str, Any]) -> str:
@@ -5551,13 +5538,10 @@ class _LedgerEncodingState:
                 parts.append(prefix + self.jobs.json_text)
             elif key == "runs":
                 parts.append(prefix + self.runs.json_text)
-            elif key == "owner" and store["owner"] == self.owner_value:
-                parts.append(prefix + self.owner_json)
-            elif key == "schema_version" and store["schema_version"] == self.schema_value:
-                parts.append(prefix + self.schema_json)
             elif key == "health_due":
                 parts.append(prefix + _compact_json(_persisted_health_due(store, store[key])))
             else:
+                # 顶层小字段直接按原 JSON 编码，避免 Python 相等的 1、1.0、True 复用错误字面量。
                 parts.append(prefix + _compact_json(store[key]))
         return "{" + ",".join(parts) + "}\n"
 
@@ -5576,22 +5560,40 @@ class _PreparedLedgerCommit:
 class _CommittedStoreGeneration:
     stamp: tuple[int, int, int, int, int]
     generation: str
-    owner: dict[str, str]
     frozen_store: Mapping[str, Any]
-    raw_store: dict[str, Any]
+    content: bytes
     encoding_state: _LedgerEncodingState
     due_state: _IncrementalDueState
     write_witness: tuple[int, bytes] | None
+    changes: _StoreWriteChanges
+    verified_at: float
+
+    @property
+    def owner(self):
+        return self.frozen_store["owner"]
+
+    def expired(self):
+        return time.monotonic() - self.verified_at >= _STORE_PAYLOAD_CACHE_RECHECK_SECONDS
+
+    def tick_source(self) -> _SchedulerStoreSource:
+        return _SchedulerStoreSource(
+            self.generation, self.frozen_store, self.content,
+            trusted_at_read=cache_entry_trustworthy(max(self.stamp[3:])),
+            write_witness=self.write_witness, committed_generation=self,
+        )
 
     def open_mutable_store(self) -> dict[str, Any]:
-        top = {key: deepcopy(val) for key, val in self.raw_store.items() if key not in ("jobs", "runs")}
-        top["jobs"] = _TrackedTable(self.raw_store["jobs"], base_state=self.encoding_state)
-        top["runs"] = _TrackedTable(
-            self.raw_store["runs"],
-            base_state=self.encoding_state,
-            base_runs_by_job=self.due_state.runs_by_job,
-        )
-        return top
+        return _editable_store(self.frozen_store, self)
+
+
+def _editable_store(store, committed):
+    top = {key: _thaw_store_payload(val) for key, val in store.items() if key not in ("jobs", "runs")}
+    top["jobs"] = _TrackedTable(store["jobs"], base_state=committed)
+    top["runs"] = _TrackedTable(
+        store["runs"], base_state=committed,
+        base_runs_by_job=committed.due_state.runs_by_job if committed is not None else None,
+    )
+    return top
 
 
 @dataclass(frozen=True)
@@ -5716,16 +5718,6 @@ def _store_text(store):
 
 def _compact_json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-
-
-def _dispatch_store_text(store, fixed):
-    """准入、冻结、挂接各自原子提交 v1，只编码一次不变的定义和投影。"""
-    if fixed is None:
-        fixed = {key: _compact_json(value) for key, value in persisted_store(store).items()
-                 if key not in {"runs", "updated_at"}}
-    fields = {**fixed, "runs": _compact_json(store["runs"]), "updated_at": _compact_json(store["updated_at"])}
-    body = ",".join(_compact_json(key) + ":" + fields[key] for key in sorted(fields))
-    return "{" + body + "}\n", fixed
 
 
 def _store_text_bytes(text):

@@ -961,7 +961,7 @@ class SchedulerClaimClock:
         static_projection: tuple[str, float] | None = None,
     ) -> Mapping[str, Any]:
         """复核当前恢复片中的原 claim，一次连接内按主键查询。"""
-        from .repository import _claim_matches
+        from .repository import _claim_matches, _thaw_store_payload
 
         check_io_deadline(deadline)
         keys = {
@@ -991,7 +991,8 @@ class SchedulerClaimClock:
                 ).fetchone()
                 if renewed is not None:
                     expiry, updated = renewed
-                    row = runs[key]
+                    # 叠合后外层变成普通字典，解析器不再能从外层识别冻结的嵌套字段。
+                    row = _thaw_store_payload(runs[key])
                     updates[key] = {
                         **row, "claim_expires_at": expiry,
                         "updated_at": max(updated, _positive_timestamp(row.get("updated_at"))),
@@ -1422,7 +1423,7 @@ def _advance_incremental_due_state(
     previous_source: str | None,
 ) -> tuple[float, dict[str, tuple[str, float, float]], _IncrementalDueState, _ClaimClockDelta]:
     from .monitor_attention import retryable_notices
-    from .repository import _claim_matches
+    from .repository import _claim_matches, _run_lane_key
     from .schedule import compute_next_run
     from .watchdog import due_entries
 
@@ -1465,19 +1466,29 @@ def _advance_incremental_due_state(
     new_parsed_by_key = _validate_runs_by_key(store, active_changed_items)
 
     for rkey in changed_runs:
-        old_jid = run_job_key.pop(rkey, None)
-        if old_jid is not None:
-            remaining_runs = runs_by_job[old_jid] - {rkey}
-            if remaining_runs:
-                runs_by_job[old_jid] = remaining_runs
-            else:
-                runs_by_job.pop(old_jid, None)
         raw = raw_runs.get(rkey)
-        if isinstance(raw, Mapping) and isinstance(new_jid := raw.get("job_id"), str):
-            run_job_key[rkey] = new_jid
-            runs_by_job[new_jid] = runs_by_job.get(new_jid, frozenset()) | {rkey}
+        old_jid = run_job_key.get(rkey)
+        new_jid = raw.get("job_id") if isinstance(raw, Mapping) else None
+        if old_jid != new_jid:
+            if old_jid is not None:
+                del run_job_key[rkey]
+                remaining_runs = runs_by_job[old_jid] - {rkey}
+                if remaining_runs:
+                    runs_by_job[old_jid] = remaining_runs
+                else:
+                    del runs_by_job[old_jid]
+            if isinstance(new_jid, str):
+                run_job_key[rkey] = new_jid
+                runs_by_job[new_jid] = runs_by_job.get(new_jid, frozenset()) | {rkey}
 
         old_parsed = run_parsed.pop(rkey, None)
+        new_parsed = new_parsed_by_key.get(rkey)
+        if rkey in new_parsed_by_key:
+            run_parsed[rkey] = new_parsed
+        # 同一车道从排队到执行始终占用规则。租约和监督时间仍由下面的运行增量重算。
+        if (old_parsed is not None and new_parsed is not None
+                and _run_lane_key(old_parsed) == _run_lane_key(new_parsed)):
+            continue
         if old_parsed is not None:
             old_ejid = str(old_parsed["job_id"])
             old_rule = str(old_parsed.get("rule_id") or "")
@@ -1493,18 +1504,15 @@ def _advance_incremental_due_state(
             else:
                 del active_rule_counts[old_ejid]
 
-        if rkey in new_parsed_by_key:
-            new_parsed = new_parsed_by_key[rkey]
-            run_parsed[rkey] = new_parsed
-            if new_parsed is not None:
-                new_ejid = str(new_parsed["job_id"])
-                new_rule = str(new_parsed.get("rule_id") or "")
-                counts = dict(active_rule_counts.get(new_ejid, {}))
-                prev_cnt = counts.get(new_rule, 0)
-                counts[new_rule] = prev_cnt + 1
-                if prev_cnt == 0:
-                    affected_effective_jobs.add(new_ejid)
-                active_rule_counts[new_ejid] = counts
+        if new_parsed is not None:
+            new_ejid = str(new_parsed["job_id"])
+            new_rule = str(new_parsed.get("rule_id") or "")
+            counts = dict(active_rule_counts.get(new_ejid, {}))
+            prev_cnt = counts.get(new_rule, 0)
+            counts[new_rule] = prev_cnt + 1
+            if prev_cnt == 0:
+                affected_effective_jobs.add(new_ejid)
+            active_rule_counts[new_ejid] = counts
 
     runs_to_eval = set(changed_runs) | (now_dep_runs & raw_runs.keys())
     for rkey in runs_to_eval:
