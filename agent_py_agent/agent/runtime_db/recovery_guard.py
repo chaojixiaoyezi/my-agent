@@ -407,7 +407,7 @@ def runtime_db_generation_guard(
     path: Path, *, exclusive: bool = False, blocking: bool = False, create_intent: bool = True,
     readonly_parent_fd: int | None = None, readonly_existing: bool = False, consume_intent: bool = False,
     readonly_deadline: float | None = None,
-) -> ContextManager[None]:
+) -> ContextManager[int | None]:
     """锁侧车永不换 inode；各平台以 SH 保连接、EX 证明恢复前已排空。"""
     path = _path(path)
     owner = (os.getpid(), threading.current_thread())
@@ -416,7 +416,7 @@ def runtime_db_generation_guard(
         # 同一 EX 内的 salvage 子连接仍持有同一 open-file-description，外层退出也不能提前解锁。
         descriptor = os.dup(active[2])
         try:
-            yield
+            yield descriptor
         finally:
             os.close(descriptor)
         return
@@ -484,7 +484,7 @@ def runtime_db_generation_guard(
             token = _EXCLUSIVE.set(state)
         elif runtime_db_recovery_pending(path, parent_fd=readonly_parent_fd):
             raise RuntimeDatabaseDeferred("recovery_pending")
-        yield
+        yield descriptor
         completed = True
     finally:
         if token is not None:
@@ -531,7 +531,7 @@ def guarded_runtime_connect(
             path, readonly_parent_fd=readonly_parent_fd, readonly_existing=readonly,
             readonly_deadline=readonly_deadline,
         ) if generation_present else nullcontext())
-        guard.__enter__()
+        guard_fd = guard.__enter__()
     except BaseException:
         capacity.release()
         raise
@@ -547,7 +547,9 @@ def guarded_runtime_connect(
             else:
                 capacity.opened()
                 try:
-                    _register_runtime_connection(path, unclosed, guard, capacity, idle=True, readonly=readonly)
+                    _register_runtime_connection(
+                        path, unclosed, guard, capacity, idle=True, readonly=readonly, guard_fd=guard_fd,
+                    )
                 except RuntimeDatabaseDeferred as conflict:
                     error.sqlite_guard_error = conflict
                 raise
@@ -557,14 +559,14 @@ def guarded_runtime_connect(
             capacity.release()
         raise
     capacity.opened()
-    return _register_runtime_connection(path, conn, guard, capacity, readonly=readonly)
+    return _register_runtime_connection(path, conn, guard, capacity, readonly=readonly, guard_fd=guard_fd)
 
 
 def _note_held_locked(record):
     _HELD_FEED.set(id(record["conn"]), (record["path"], not record["idle"], False, record.get("leased_since")))
 
 
-def _register_runtime_connection(path, conn, guard, capacity, *, idle=False, readonly=False):
+def _register_runtime_connection(path, conn, guard, capacity, *, idle=False, readonly=False, guard_fd=None):
     """工厂成功与初始化关闭失败共用同一物理寿命登记。"""
     by_id, by_path = _records()
     existing = by_id.get(id(conn))
@@ -576,7 +578,7 @@ def _register_runtime_connection(path, conn, guard, capacity, *, idle=False, rea
         if existing["path"] != _path(path) or existing["pid"] != os.getpid():
             raise RuntimeDatabaseDeferred("connection_generation_conflict")
         return conn
-    record = dict(conn=conn, path=_path(path), guard=guard, pid=os.getpid(),
+    record = dict(conn=conn, path=_path(path), guard=guard, guard_fd=guard_fd, pid=os.getpid(),
                   thread=threading.current_thread(), idle=idle, detach=None, capacity=capacity, readonly=readonly,
                   leased_since=None if idle else health_metrics.monotonic())
     by_id[id(conn)] = record
@@ -586,6 +588,12 @@ def _register_runtime_connection(path, conn, guard, capacity, *, idle=False, rea
         _HELD_CONNECTIONS[(record["pid"], id(conn))] = record
         _note_held_locked(record)
     return conn
+
+
+def runtime_connection_guard_fd(conn) -> int | None:
+    """返回当前线程登记在该连接上的代次门描述符（连接关闭前一直持 SH）。"""
+    record = _records()[0].get(id(conn))
+    return None if record is None else record["guard_fd"]
 
 
 # LLM: 只看本线程登记、正借出（非 idle）的物理连接；已关闭的连接读 in_transaction 会抛 ProgrammingError，跳过。

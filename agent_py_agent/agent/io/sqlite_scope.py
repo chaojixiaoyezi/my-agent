@@ -845,6 +845,46 @@ def scoped_budgeted_connection(path: Path, kind: str, connect, *, prepare, share
 
 # 已登记的工厂在初始化前持门；缓存命中复用同一物理连接，不再重入锁。
 @contextmanager
+def borrow_reused_projection_read(
+    path: Path,
+    *,
+    generation: tuple,
+    verify_before: Callable[[sqlite3.Connection], str],
+) -> Iterator[SQLiteConnectionLease | None]:
+    """当前自有作用域已有该库空闲连接且读前核验为 reuse 时直接借出；stale 立即退役，不新开连接。"""
+    scope = _SQLITE_ACTIVE_SCOPE.get()
+    if scope is None or not _scope_owned(scope):
+        yield None
+        return
+    key = scope.pid, scope.thread_id, path, ("projection_read", sqlite_pool.capacity_class(), generation)
+    entry = scope.entries.get(key)
+    if entry is None or entry.in_use:
+        yield None
+        return
+    try:
+        decision = verify_before(entry.conn)
+    except BaseException:
+        _discard_entry(scope, key)
+        raise
+    if decision != "reuse":
+        if decision == "stale":
+            _discard_entry(scope, key)
+        yield None
+        return
+    entry.in_use = True
+    mark_runtime_connection_idle(entry.conn, False)
+    body_error = None
+    try:
+        with _leased_connection(entry.conn, scope) as lease:
+            yield lease
+    except BaseException as exc:
+        body_error = exc
+        raise
+    finally:
+        _cleanup_preserving_error(lambda: _release_entry(scope, key, entry, error=body_error), body_error)
+
+
+@contextmanager
 def scoped_projection_read(path, connect, *, generation):
     """有已建代次门才可在当前请求内复用，跨 owner/线程与过期作用域均用短连接。"""
     scope = _SQLITE_ACTIVE_SCOPE.get()
