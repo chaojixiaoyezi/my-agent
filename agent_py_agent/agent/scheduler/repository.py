@@ -2919,9 +2919,10 @@ class _SchedulerStoreSupport:
         self._bounded_store_source = None
 
     def _tick_active_runs(self, source, job_ids):
+        runs = source.store["runs"]
         return [
-            run for job_id in job_ids for raw in source.job_runs(job_id)
-            if (run := self._parse_run(raw)[0]) is not None
+            run for job_id in job_ids for key in source.job_run_ids(job_id)
+            if (run := self._parse_run(runs[key])[0]) is not None
         ]
 
     def _same_verified_store(self, source):
@@ -5135,19 +5136,18 @@ class _SchedulerStoreSource:
         }
         return _SchedulerStorePatch(patched_jobs, changed, removed)
 
-    def job_runs(self, job_id):
-        if self.committed_generation is not None:
-            run_ids = self.committed_generation.due_state.runs_by_job.get(job_id, ())
-            raw_runs = self.store["runs"]
-            return [raw_runs[rid] for rid in run_ids if rid in raw_runs]
+    def job_run_ids(self, job_id):
+        # 冷读和提交快照按同一组账本键核对，空集合和遍历顺序都不代表运行发生了变化。
         index = self._runs_by_job
-        if index is None:
+        if self.committed_generation is not None:
+            index = self.committed_generation.due_state.runs_by_job
+        elif index is None:
             index = {}
-            for row in self.store["runs"].values():
+            for run_id, row in self.store["runs"].items():
                 if isinstance(row, Mapping) and isinstance(key := row.get("job_id"), str):
-                    index.setdefault(key, []).append(row)
+                    index.setdefault(key, set()).add(run_id)
             self._runs_by_job = index
-        return index.get(job_id, ())
+        return index.get(job_id, frozenset())
 
 
 @dataclass(frozen=True)
@@ -5163,7 +5163,10 @@ class _SchedulerStorePatch:
         for job_id in self.jobs:
             if old["jobs"].get(job_id) != new["jobs"].get(job_id):
                 raise _scheduler_store_changed()
-            if original.job_runs(job_id) != current.job_runs(job_id):
+            run_ids = original.job_run_ids(job_id)
+            if run_ids != current.job_run_ids(job_id) or any(
+                old["runs"][key] != new["runs"][key] for key in run_ids
+            ):
                 raise _scheduler_store_changed()
         if any(key in new["runs"] and key not in old["runs"] for key in self.runs):
             raise _scheduler_store_changed()

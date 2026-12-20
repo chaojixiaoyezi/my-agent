@@ -543,6 +543,41 @@ def test_tick_dispatch_advances_clock_before_claim(ledger, monkeypatch):
     assert hint == (generation, watchdog.due_entries(store, repository.compute_next_run)[0][0])
 
 
+def test_renewed_run_only_conflicts_with_its_own_reservation(ledger):
+    repo, store, job_id, run_id = ledger
+    _commit(repo, store)
+    claim = repo.claim_run(run_id, now=1032, lease_seconds=30)
+    source = repo._tick_store_source()
+    peer_id = next(row["job_id"] for row in store["runs"].values() if row["job_id"] != job_id)
+    draft = source.editable_rows()
+    draft["jobs"][peer_id]["name"] = "另一任务的修改"
+    peer_patch = source.patch(draft, {peer_id})
+    draft["jobs"][job_id]["name"] = "过期草稿中的修改"
+    own_patch = source.patch(draft, {job_id})
+
+    other = SchedulerRepository(
+        repo.root, owner_provider=repo.owner["provider"], owner_kind=repo.owner["kind"], owner_id=repo.owner["id"],
+    )
+    assert other.heartbeat_run(run_id, claim["claim_id"], now=1033, lease_seconds=90)
+    assert repo.get_active_run(run_id)["claim_expires_at"] == 1123
+    with repo._mutation_scope() as (updated, admission):
+        prepared = repo._encode_store_write(updated)
+        assert prepared.commit_bundle.changed_runs == {run_id}
+        repo._write_store_unlocked(updated, admission, prepared=prepared)
+
+    # 键仍相同，只有这一条运行的租期变了。独立读者从盘上确认续租确实写入。
+    current = other._tick_store_source()
+    assert source.store["runs"][run_id]["claim_expires_at"] == 1062
+    assert current.store["runs"][run_id]["claim_expires_at"] == 1123
+    assert source.store["jobs"][job_id] == current.store["jobs"][job_id]
+    merged = peer_patch.rebase(source, current)
+    assert merged["jobs"][peer_id]["name"] == "另一任务的修改"
+    assert merged["runs"][run_id]["claim_expires_at"] == 1123
+    with pytest.raises(repository.SchedulerStoreBusyError) as conflict:
+        own_patch.rebase(source, current)
+    assert conflict.value.error_code == "SCHEDULER_STORE_CHANGED"
+
+
 def test_cross_tick_content_allows_phase_selection_and_write_on_coarse_clock(ledger, monkeypatch):
     repo, store, job_id, run_id = ledger
     # 正好一片，超过此数时 _PhaseIndex 按合同不参与判空。
