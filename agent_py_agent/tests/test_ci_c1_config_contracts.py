@@ -121,7 +121,6 @@ def test_other_owner_policy_reaches_shell_sandbox(tmp_path, monkeypatch, mode, s
         assert view(argv, own / "out")[0] == "--bind"
         for other in others:
             assert view(argv, other / "file") == ("--tmpfs", None, tmp_path / "owners")
-        return
     for other in others:
         assert any(other.is_relative_to(path) for path in spec.protected_write_paths) is (not scoped and mode == "read_only")
         assert any(other.is_relative_to(path) for path in spec.hidden_paths) is (not scoped and mode == "isolate")

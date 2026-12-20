@@ -128,8 +128,10 @@ def test_full_snapshot_is_sparse_and_linux_hides_peer_sources(layout):
     _select(root, other, custom)
     paths = policy.persona_process_protected_paths(main, all_owners=True)
     assert custom in paths and main / "SOUL.md" in paths and peer / "SOUL.md" not in paths
+    protected = {item.path for item in policy.persona_mount_protection_snapshot(main, all_owners=True)}
     argv = build_bwrap_argv(SandboxSpec(main, main, full_access=True, bwrap_path="/fake/bwrap"))
     for target in (custom, *(peer / name for name in ("SOUL.md", "USER.md", "AGENTS.md", "persona"))):
+        assert target in protected
         assert view(argv, target) == ("--tmpfs", None, root / "owners")
         assert str(target) not in argv
     assert view(argv, main / "SOUL.md")[0] == "--ro-bind"

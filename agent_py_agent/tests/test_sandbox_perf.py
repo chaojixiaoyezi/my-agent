@@ -46,6 +46,9 @@ def test_multi_owner_build_is_fast_and_compact(multi_owner_spec):
     print(json.dumps({'build_cpu_seconds': elapsed, 'build_wall_seconds': wall_elapsed, 'argv_length': len(argv), 'owners': 26,
                       'readonly_candidates': len(spec.read_only_paths), 'hidden_paths': len(spec.hidden_paths)}))
     mounts = sandbox._mount_snapshot(argv)
+    owners = str(spec.owner_home.parents[1])
+    index = argv.index(owners)
+    assert argv[index - 1:index + 5] == ['--tmpfs', owners, '--dir', str(spec.owner_home), '--remount-ro', owners]
     for hidden in spec.hidden_paths:
         mount = sandbox._effective_mount(hidden, mounts)
         assert mount.source is None and not mount.writable

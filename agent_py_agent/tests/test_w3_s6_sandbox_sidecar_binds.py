@@ -172,6 +172,10 @@ def test_multi_owner_wall_invariants_hold_with_and_without_sidecars(tmp_path, mo
         # 结构化写边界把 owner home 整体只读：本 owner 的侧车随父目录保护而省略。
         assert bool(removed) is (sidecars and "write_roots" in options), (options, removed)
         mounts = sandbox._mount_snapshot(argv)
+        if spec.full_access:
+            owners = str(root / "owners")
+            index = argv.index(owners)
+            assert argv[index - 1:index + 5] == ["--tmpfs", owners, "--dir", str(main), "--remount-ro", owners]
         # 隐藏区仍是最终只读空目录，所有现存受保护文件（含侧车）在沙箱里仍不可写。
         for path in hidden:
             mount = sandbox._effective_mount(path, mounts)

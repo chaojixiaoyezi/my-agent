@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.attempt.sandbox import AttemptExecutionSandbox, SandboxHostPolicy
-from agent_py_agent.agent.path_access_policy import host_sandbox_paths, persona_process_projection
+from agent_py_agent.agent.path_access_policy import persona_process_projection
 from agent_py_agent.agent.tooling import sandbox, shell
 from agent_py_agent.agent.tooling.sandbox import (
     ResourceLimits,
@@ -54,16 +54,46 @@ def _shell_argv(home, mode="read_only"):
 
 
 @pytest.mark.parametrize("provider", [False, True])
-def test_bwrap_owner_count(tmp_path, provider, linux_argv):
+def test_bwrap_owner_count(tmp_path, provider, linux_argv, monkeypatch):
+    isolate = sandbox._isolate_other_owners
+    validate = sandbox.validate_persona_configuration
+    checked, projections = [], []
+
+    def record_check(item):
+        validate(item)
+        if item.configuration is not None:
+            checked.append(item.path.parent)
+
+    def record_projection(*args):
+        _, calls = _count(isolate, *args)
+        projections.append(calls)
+
+    monkeypatch.setattr(sandbox, "validate_persona_configuration", record_check)
+    monkeypatch.setattr(sandbox, "_isolate_other_owners", record_projection)
+
+    scans = {"shell": {}, "full": {}}
     samples = {}
     for size in (1, 100, 1140, 11400):
         root = (tmp_path / f"n{size}" / "store").resolve()
         home = _layout(root, size, provider)
-        # 先完成路径裁决的布局观察，计数仍覆盖整个 Linux 构造器。
+        homes = {home, *(root / "owners/providers/feishu/users").iterdir()}
+        assert len(homes) == size
+        # 预建原有布局清单。每次全权构造仍须逐户复核，最后的视图收窄不能再访问文件系统。
         persona_process_projection(home, all_owners=True)
-        host_sandbox_paths(root, home, system="Linux", compact=True)
-        command, calls = _count(_shell_argv, home)
-        cases = {"shell": (len(command), calls)}
+
+        def measure(kind, fn, arg):
+            checked.clear()
+            projections.clear()
+            argv, calls = _count(fn, arg)
+            if kind == "scoped":
+                assert checked == [home] and not projections
+                return len(argv), calls
+            assert len(checked) == size and set(checked) == homes
+            assert projections == [(0, 0, 0, 0, 0)]
+            scans[kind][size] = calls
+            return len(argv), calls[2:], projections[0]
+
+        cases = {"shell": measure("shell", _shell_argv, home)}
         for full in (False, True):
             # 全权沿用 controlled_exec 的整棵 owners 只读、本人恢复写；受限沿用任务写根。
             spec = SandboxSpec(
@@ -72,10 +102,18 @@ def test_bwrap_owner_count(tmp_path, provider, linux_argv):
                 write_scope_denied_roots=(root / "owners",) if full else (), full_access=full,
                 resource_limits=ResourceLimits(nice_increment=0, oom_score_adj=0),
             )
-            argv, calls = _count(build_bwrap_argv, spec)
-            cases["full" if full else "scoped"] = (len(argv), calls)
+            kind = "full" if full else "scoped"
+            cases[kind] = measure(kind, build_bwrap_argv, spec)
         samples[size] = cases
     assert samples[1] == samples[100] == samples[1140] == samples[11400], json.dumps(samples)
+    for scan in scans.values():
+        # 全链路 open、scandir、listdir 已逐档比对。stat 逐户增加，首次出现兄弟目录还有共享祖先的 lstat。
+        for field in (0, 1):
+            a, b, c, d = (scan[n][field] for n in (1, 100, 1140, 11400))
+            assert a < b < c < d, json.dumps(scans)
+            assert (c - b) * (11400 - 1140) == (d - c) * (1140 - 100), json.dumps(scans)
+            if field == 1:
+                assert (b - a) * (1140 - 100) == (c - b) * (100 - 1), json.dumps(scans)
 
 
 @pytest.mark.parametrize("provider", [False, True])
@@ -130,10 +168,15 @@ def test_invalid_peer_authority_cannot_become_a_write_grant(tmp_path, change):
     root = (tmp_path / "store").resolve()
     home = _layout(root, 100, False)
     other = root / "owners/providers/feishu/users/peer00000"
-    if change == "hardlink":
-        (home / "workspace/duplicate").hardlink_to(other / "USER.md")
-    else:
-        (other / "persona/agents_source.json").write_bytes(b"{")
     spec = SandboxSpec(home, home / "workspace", bwrap_path="/usr/bin/bwrap", full_access=True)
+    original = build_bwrap_argv(spec)
+    if change == "hardlink":
+        changed = home / "workspace/duplicate"
+        changed.hardlink_to(other / "USER.md")
+    else:
+        changed = other / "persona/agents_source.json"
+        changed.write_bytes(b"{")
     with pytest.raises(SandboxUnavailable, match="PATH_AGENTS_SOURCE_PROTECTION_INVALID"):
         build_bwrap_argv(spec)
+    changed.unlink()
+    assert build_bwrap_argv(spec) == original

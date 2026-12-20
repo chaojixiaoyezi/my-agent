@@ -39,11 +39,8 @@ from agent_py_agent.agent.contracts.gates.command_policy import (
     evaluate_command_policy,
 )
 from agent_py_agent.agent.path_access_policy import (
-    AgentsSourceProtectionError,
     PathAccessPolicy,
     agent_home_root_for_owner,
-    full_access_owners_root,
-    host_sandbox_paths,
     owner_home_containing,
 )
 
@@ -908,38 +905,34 @@ def _sandbox_exec(
     full_access = not owner_text and credential_file is None
     layout_access = full_access and not host_policy.exact_read_scope
     grant = host_policy.foreground_admin_full_access is True and layout_access
-    persona = Path(persona_text).expanduser().resolve(strict=False) if persona_text else None
+    host_paths = _host_sandbox_paths_for(owner_text, persona_text, full_access=layout_access,
+                                         foreground_admin_full_access=grant)
+    if full_access:
+        from ..user_space.owner_access import apply_other_owner_home_policy
+
+        host_paths = apply_other_owner_home_policy(host_paths, persona_text, host_policy.full_access_other_owner_homes)
     if owner_text:
-        base = Path(owner_text).expanduser().resolve(strict=False)
-    elif persona is not None:
-        base = persona
+        owner = Path(owner_text).expanduser().resolve(strict=False)
+        shared = owner
+        base = owner
+    elif persona_text:
+        # Full Access 仍需要一个稳定字段承载 persona 精确只读覆盖；这不是 owner 墙。
+        owner = Path(persona_text).expanduser().resolve(strict=False)
+        shared = owner
+        base = Path(persona_text).expanduser().resolve(strict=False)
     else:
-        base = Path(target).expanduser().resolve(strict=False)
-
-    # Linux 两档均由 bwrap 整体遮住其他用户。携卡、精确读和非规范路径不能套用这条假设。
-    from ..user_space.owner_access import apply_other_owner_home_policy
-
-    try:
-        owners = (full_access_owners_root(persona)
-                  if layout_access and sys.platform == "linux" and persona is not None else None)
-        if owners is not None:
-            host_paths = host_sandbox_paths(owners.parent, persona, system=sys.platform, compact=True,
-                                            foreground_admin_full_access=grant)
-        else:
-            host_paths = _host_sandbox_paths_for(owner_text, persona_text, full_access=layout_access,
-                                                 foreground_admin_full_access=grant)
-        if full_access:
-            host_paths = apply_other_owner_home_policy(
-                host_paths, str(persona) if owners is not None else persona_text, host_policy.full_access_other_owner_homes
-            )
-    except (AgentsSourceProtectionError, OSError) as error:
-        raise SandboxUnavailable("SANDBOX_UNAVAILABLE: PATH_AGENTS_SOURCE_PROTECTION_INVALID") from error
+        shared = Path(target).expanduser().resolve(strict=False)
+        base = shared
     spec = AttemptSandboxSpec(
         attempt_view=Path(target).expanduser().resolve(strict=False),
         staging_root=Path(target).expanduser().resolve(strict=False),
-        shared_workspace=base,
+        shared_workspace=shared,
         owner_home=base,
-        protected_persona_root=persona,
+        protected_persona_root=(
+            Path(persona_text).expanduser().resolve(strict=False)
+            if persona_text
+            else None
+        ),
         extra_write_roots=tuple(Path(r).expanduser().resolve(strict=False) for r in (write_roots or ())),
         public_read_roots=tuple(Path(r).expanduser().resolve(strict=False) for r in (read_roots or ())),
         protected_write_paths=tuple(
@@ -992,7 +985,7 @@ def _sandbox_exec(
 # LLM: 只从规范owner锚点推导数据根；非规范布局沿旧语义返回空集合，不增加_sandbox_exec参数。
 # 函数用途: 一次准备获取全部宿主路径保护。
 def _host_sandbox_paths_for(owner_text: str, persona_text: str, *, full_access: bool, foreground_admin_full_access: bool):
-    from ..path_access_policy import HostSandboxPaths
+    from ..path_access_policy import HostSandboxPaths, agent_home_root_for_owner, host_sandbox_paths
 
     if (
         host_readonly_paths_for is not _DEFAULT_HOST_READONLY_PATHS_FOR

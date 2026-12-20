@@ -878,16 +878,6 @@ def owner_home_containing(path: Path, agent_home_root: Path) -> Path | None:
     return _prefix_of(path, parts, depth) if depth else None
 
 
-def full_access_owners_root(home: Path) -> Path | None:
-    """只接受完整的用户目录。用户编号、平台名本身也可能叫 owners。"""
-    for owners in home.parents:
-        if owners.name == "owners" and owner_home_containing(home, owners.parent) == home:
-            if home == owners / "local/users":
-                raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: owner container")
-            return owners
-    return None
-
-
 # 对外入口也接受 resolve 后仍保留目录别名的路径。策略内部已统一映射，直接使用同一份规范路径判据。
 def host_managed_store_for_path(path: Path, agent_home_root: Path) -> Path | None:
     return _host_managed_store(_canonical_host_path(path, agent_home_root), agent_home_root)
@@ -1263,30 +1253,14 @@ class HostSandboxPaths:
     patterns: tuple[str, ...] = ()
     directory_write_patterns: tuple[str, ...] = ()
     directory_unlink_patterns: tuple[str, ...] = ()
-    # 空容器覆盖了所有普通兄弟名，只有目录链接的真实目标可能仍可见。None 表示没有这层覆盖。
-    owner_container_links: tuple[Path, ...] | None = None
 
 
-# Linux 全权仅具体挂回本人，其他家目录由空容器覆盖。旧的全量查询接口仍返回全量声明。
+# LLM: 默认每次只枚举一次owner并复用全部字段；仅显式compact的Darwin全owner投影免枚举，不能缓存权限或目录。
+#   生产shell全权档直接请求Darwin布局投影；已知owner不枚举他人，Linux挂载保持具体覆盖。
+# 函数用途: 返回本次新鲜路径快照，或调用方明确选择的Darwin固定拒绝投影。
 def host_sandbox_paths(agent_home_root: Path, owner_home: Path | None = None, system: str | None = None,
                        *, compact: bool = False, config: object | None = None, foreground_admin_full_access: bool = False) -> HostSandboxPaths:
-    platform_name = (system or platform.system()).casefold()
-    mac = platform_name == "darwin"
-    if compact and platform_name == "linux" and owner_home is not None:
-        elevated = foreground_admin_full_access is True
-        main = agent_home_root / "owners/local/main"
-        layout = _process_owner_memo(agent_home_root)
-        aliases = _mount_owner_exceptions(layout).aliases
-        links = layout.container_links
-        redirected = (link for link in links if owner_home_containing(link, agent_home_root) == link and link.is_dir())
-        homes = tuple(home for home in dict.fromkeys((owner_home, *aliases, *redirected)) if not elevated or home != main)
-        exclusive = retained_host_exclusive_paths(host_exclusive_paths(agent_home_root, config), agent_home_root,
-                                                 config=config, foreground_admin_full_access=elevated)
-        return HostSandboxPaths(
-            readonly=_readonly_from_homes(agent_home_root, homes, include_home=not elevated),
-            hidden=tuple(dict.fromkeys((*_hidden_from_homes(homes), *exclusive))),
-            owner_container_links=tuple(link for link in links if link.parent in owner_home.parents),
-        )
+    mac = (system or platform.system()).casefold() == "darwin"
     if foreground_admin_full_access is True:
         own = agent_home_root / "owners" / "local" / "main"
         prefix = macos_owner_prefix(agent_home_root)
@@ -2086,12 +2060,8 @@ def persona_process_projection(owner_home: Path, *, all_owners: bool, declared_h
 
 
 def persona_mount_protection_snapshot(owner_home: Path, *, all_owners: bool) -> tuple[PersonaProtectedPath, ...]:
-    """空容器切断其他用户的家内路径，外部来源、别名和异常记录仍按原合同逐次核对。"""
+    """bwrap 无法按布局匹配挂载点，每次仍逐个核对目录、控制记录和配置来源身份。"""
     home = Path(owner_home)
-    owners = full_access_owners_root(home) if all_owners else None
-    if owners is not None:
-        exceptions = _mount_owner_exceptions(_process_owner_memo(owners.parent))
-        return _process_protection_items(home, exceptions.authorities)
     root = agent_home_root_for_owner(home) if all_owners else None
     homes = _persona_owner_homes(root) if root is not None else ()
     return _process_protection_items(home, homes)
@@ -2152,17 +2122,6 @@ class _PersonaOwnerMemo:
         return tuple(_persona_dir_stamp(path) for path in self.containers) == self.stamp
 
     @cached_property
-    def container_links(self) -> tuple[Path, ...]:
-        # 旧的兄弟目录规则先解析链接再收紧真实目标，包括容器内不属于规范用户的辅助名。
-        # 代次内只保存名称，命令准备时仍解析本次指向。
-        links = []
-        for directory, stamp in zip(self.containers, self.stamp, strict=True):
-            if stamp is not None:
-                with os.scandir(directory) as entries:
-                    links.extend(Path(entry.path) for entry in entries if entry.is_symlink())
-        return tuple(sorted(links))
-
-    @cached_property
     def macos_alias_homes(self) -> tuple[Path, ...]:
         # 只在第一次编译宿主规则时检查声明的每一级节点，避免为所有普通路径分别构造和解析 Path。
         # 真有链接的 home 仍在每次启动时解析目标；共同祖先本身有别名时必须保留全部实际目标。
@@ -2176,175 +2135,6 @@ class _PersonaOwnerMemo:
 
 
 _persona_owner_memos: dict[Path, _PersonaOwnerMemo] = {}
-
-
-@dataclass(frozen=True)
-class _MountExceptions:
-    authorities: tuple[Path, ...]
-    aliases: tuple[Path, ...]
-
-
-class _LinuxMountObservation:
-    """每个布局只订阅一次。目录时间无法发现子文件增加硬链接或原地修改配置。"""
-
-    # Linux inotify.h：名称的创建、移入、移出、删除，以及被观察节点自身的移动、删除和属性变化。
-    _NAMES = 0x100 | 0x80 | 0x40 | 0x200
-    _NODE = 0x800 | 0x400 | 0x04
-    _MODIFY = 0x02
-    _DONT_FOLLOW = 0x02000000
-    _MASK_ADD = 0x20000000
-    _OVERFLOW = 0x4000
-    _IGNORED = 0x8000
-
-    def __init__(self):
-        import ctypes
-        import weakref
-
-        self._libc = ctypes.CDLL(None, use_errno=True)
-        self._fd = self._libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
-        if self._fd < 0:
-            raise OSError(ctypes.get_errno(), "inotify_init1")
-        self.close = weakref.finalize(self, os.close, self._fd)
-        self._homes: dict[int, Path] = {}
-        self._marks: dict[Path, set[int]] = {}
-        self._authorities: set[Path] = set()
-        self._aliases: set[Path] = set()
-        self._branches = {}
-        for parts in (*HOST_CONFIG_OWNER_PARTS, *_owner_state_parts(), *HOST_MANAGED_OWNER_STORE_PARTS):
-            node = self._branches
-            for part in parts:
-                node = node.setdefault(part, {})
-
-    def _watch(self, home: Path, path: Path, mask: int) -> bool:
-        import ctypes
-        import errno
-
-        wd = self._libc.inotify_add_watch(self._fd, os.fsencode(path), mask | self._DONT_FOLLOW | self._MASK_ADD)
-        if wd < 0:
-            code = ctypes.get_errno()
-            if code == errno.ENOENT:
-                return False
-            raise OSError(code, "inotify_add_watch")
-        if self._homes.setdefault(wd, home) != home:
-            raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: shared owner inode")
-        self._marks[home].add(wd)
-        return True
-
-    def _observe_branches(self, home: Path, parent: Path, branches: dict) -> None:
-        for name, children in branches.items():
-            path = parent / name
-            stamp = _protection_path_stamp(path)
-            if stamp is None:
-                continue
-            if stat.S_ISLNK(stamp[0]):
-                self._aliases.add(home)
-            elif children and stat.S_ISDIR(stamp[0]):
-                self._watch(home, path, self._NAMES | self._NODE)
-                self._observe_branches(home, path, children)
-
-    def _observe(self, home: Path) -> None:
-        self._aliases.discard(home)
-        self._authorities.discard(home)
-        if not self._watch(home, home, self._NAMES | self._NODE):
-            raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: owner moved")
-        self._observe_branches(home, home, self._branches)
-        for name in _PERSONA_PROTECTION_NAMES:
-            path = home / name
-            if self._watch(home, path, self._NODE):
-                info = path.lstat()
-                if stat.S_ISLNK(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink != 1:
-                    self._authorities.add(home)
-        control = home / "persona"
-        if not self._watch(home, control, self._NAMES | self._NODE):
-            return
-        if not stat.S_ISDIR(control.lstat().st_mode):
-            raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: persona directory")
-        if self._watch(home, control / "agents_source.json", self._NODE | self._MODIFY):
-            for item in _persona_protection_snapshot(home):
-                if item.identity is None:
-                    continue
-                if not item.path.is_relative_to(home):
-                    self._authorities.add(home)
-                    continue
-                # 家内来源隐藏后仍要证明原身份。改名任一祖先或改变链接数都会使证明失效。
-                path = home
-                for part in item.path.relative_to(home).parts:
-                    path = path / part
-                    if not self._watch(home, path, self._NODE):
-                        raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: source moved")
-                validate_persona_source_identity(item.path, item.identity)
-
-    def pending(self) -> int:
-        import struct
-        import termios
-
-        size, = struct.unpack("i", fcntl.ioctl(self._fd, termios.FIONREAD, bytes(struct.calcsize("i"))))
-        return size
-
-    def changes(self, size: int) -> set[Path]:
-        import struct
-
-        header = struct.Struct("iIII")
-        batch = os.read(self._fd, size)
-        changed: set[Path] = set()
-        offset = 0
-        while offset < len(batch):
-            wd, mask, _, length = header.unpack_from(batch, offset)
-            offset += header.size + length
-            if mask & self._OVERFLOW:
-                raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: owner event overflow")
-            home = self._homes[wd]
-            if mask & self._IGNORED:
-                del self._homes[wd]
-                if wd not in self._marks[home]:
-                    continue
-                self._marks[home].remove(wd)
-            changed.add(home)
-        return changed
-
-    def project(self, homes: Iterable[Path]) -> None:
-        import ctypes
-
-        for home in homes:
-            previous = self._marks.get(home)
-            self._marks[home] = set()
-            self._observe(home)
-            # 换源和改名后及时撤销旧 inode 的订阅，不能积累已经移出保护域的观察对象。
-            # 注册撤销前发生的事件仍需归属，收到 IN_IGNORED 后才移除映射。
-            if previous:
-                for wd in previous - self._marks[home]:
-                    if self._libc.inotify_rm_watch(self._fd, wd) < 0:
-                        raise OSError(ctypes.get_errno(), "inotify_rm_watch")
-        self.snapshot = _MountExceptions(tuple(sorted(self._authorities)), tuple(sorted(self._aliases)))
-
-
-# 只保留最近一次布局。取得观察器才可消费其事件；并发构建者不会共享可变集合或漏掉彼此读走的事件。
-_mount_observations: dict[_PersonaOwnerMemo, _LinuxMountObservation] = {}
-
-
-def _mount_owner_exceptions(layout: _PersonaOwnerMemo) -> _MountExceptions:
-    global _mount_observations
-    if os.name != "posix" or os.uname().sysname != "Linux":
-        return _MountExceptions(tuple(dict.fromkeys((*layout.special, *layout.linked.values()))),
-                                layout.macos_alias_homes)
-    cache = _mount_observations
-    existing = cache.get(layout)
-    if existing is not None:
-        size = existing.pending()
-        if size == 0 and cache.get(layout) is existing:
-            return existing.snapshot
-        existing = cache.pop(layout, None)
-    observation = existing if existing is not None else _LinuxMountObservation()
-    try:
-        homes = observation.changes(size) if existing is not None else layout.homes
-        observation.project(homes)
-        if not layout.is_current():
-            raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: layout changed")
-    except BaseException:
-        observation.close()
-        raise
-    _mount_observations = {layout: observation}
-    return observation.snapshot
 
 
 # LLM: 入口已解析目标。每次写只看local/main、备忘里的特殊owner、目标所在owner、目标是布局上层时其下第一个owner、目标与
@@ -2422,8 +2212,6 @@ def _build_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
             special.append(home)
     homes.extend(_persona_memo_directories(owners / "local/users", offenders))
     for provider in _persona_memo_directories(owners / "providers", offenders):
-        containers.append(provider)
-        stamp.append(_persona_dir_stamp(provider))
         for scope in ("users", "groups"):
             containers.append(provider / scope)
             stamp.append(_persona_dir_stamp(provider / scope))
