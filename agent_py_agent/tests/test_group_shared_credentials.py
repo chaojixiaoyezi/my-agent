@@ -180,15 +180,17 @@ def test_explicit_retirement_releases_own_priority(tmp_path, status):
     assert not found['own_credential_present'] and found['selected_credential_ref'] == a
 
 
-def test_same_group_new_task_and_child_keep_original_actor_and_no_new_grant(tmp_path):
+def test_same_group_main_can_reuse_pool_but_child_only_discovers_its_task_card(tmp_path):
     from agent_py_agent.tests.test_im_credentials_security_matrix import _child
 
     ctx = _group_case(tmp_path)
     ref = _issue(ctx)
     _switch_actor(ctx, 'ou_actor_c')
     assert _api().discover_group_credentials(ctx.agent, url='https://example.com', operation='find')['selected_credential_ref'] == ref
+    task_ref = _issue(ctx, submitter='ou_actor_c', url='https://current.example.test')
     _child(ctx.agent)
-    assert _api().discover_group_credentials(ctx.agent, url='https://example.com', operation='find')['selected_credential_ref'] == ref
+    assert not _api().discover_group_credentials(ctx.agent, url='https://example.com', operation='find')['selected_credential_ref']
+    assert _api().discover_group_credentials(ctx.agent, url='https://current.example.test', operation='find')['selected_credential_ref'] == task_ref
 
 
 @pytest.mark.parametrize('operation', ['configure', 'update', 'revoke', 'share'])
