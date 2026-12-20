@@ -12,14 +12,14 @@ from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
-from ..common.nofollow_fs import open_directory_beneath
+from ..common.nofollow_fs import _openat_directory, _supports_dir_fd, open_directory_beneath
 from ..common.sharded_dir_routing import (
     ensure_routing_manifest,
     hex_prefix_bucket,
     legacy_fallback_enabled,
 )
 
-_OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
+_NOFOLLOW_FLAG = os.__dict__.get("O_NOFOLLOW", 0)
 
 DISPLAY_ARCHIVE_SCHEMA = "display_archive_ref.v1"
 # 展示归档：单页最多 256 行，控制分页行数。
@@ -58,37 +58,33 @@ def archive_display_rows(agent: object, *, thread_id: str, rows: Iterable[Mappin
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = display_archive_dir(root, archive_id)
     ensure_routing_manifest(root, strategy="hash_prefix_2")
-    with _archive_directory(root, (directory.parent.name,), create=True) as bucket_fd:
-        if bucket_fd is None:
-            directory.mkdir(mode=0o700)
-        else:
-            os.mkdir(directory.name, mode=0o700, dir_fd=bucket_fd)
-    page: list[dict[str, object]] = []
-    page_chars = page_index = row_count = char_count = 0
-    for row_index, raw in enumerate(rows):
-        if not isinstance(raw, Mapping) or not isinstance(raw.get("text"), str):
-            raise DisplayArchiveError("DISPLAY_ROW_INVALID", "原文行格式错误。")
-        text = raw["text"]
-        kind = str(raw.get("kind") or "text")[:48]
-        count = max(1, (len(text) + DISPLAY_ROW_CHARS - 1) // DISPLAY_ROW_CHARS)
-        for part_index in range(count):
-            chunk = text[part_index * DISPLAY_ROW_CHARS:(part_index + 1) * DISPLAY_ROW_CHARS]
-            if page and (len(page) >= DISPLAY_PAGE_ROWS_COUNT or page_chars + len(chunk) > DISPLAY_PAGE_CHARS):
-                _write_json_new(directory / f"{page_index}.json", {"rows": page})
-                page_index += 1
-                page, page_chars = [], 0
-            page.append({"kind": kind, "text": chunk, "row_index": row_index,
-                         "part_index": part_index, "part_count": count})
-            page_chars += len(chunk)
-        row_count += 1
-        char_count += len(text)
-    if page or not page_index:
-        _write_json_new(directory / f"{page_index}.json", {"rows": page})
-        page_index += 1
-    reference = {"schema": DISPLAY_ARCHIVE_SCHEMA, "archive_id": archive_id,
-                 "thread_id": thread_id, "page_count": page_index,
-                 "row_count": row_count, "char_count": char_count}
-    _write_json_new(directory / "manifest.json", reference)
+    with _create_archive_directory(root, directory) as archive_fd:
+        page: list[dict[str, object]] = []
+        page_chars = page_index = row_count = char_count = 0
+        for row_index, raw in enumerate(rows):
+            if not isinstance(raw, Mapping) or not isinstance(raw.get("text"), str):
+                raise DisplayArchiveError("DISPLAY_ROW_INVALID", "原文行格式错误。")
+            text = raw["text"]
+            kind = str(raw.get("kind") or "text")[:48]
+            count = max(1, (len(text) + DISPLAY_ROW_CHARS - 1) // DISPLAY_ROW_CHARS)
+            for part_index in range(count):
+                chunk = text[part_index * DISPLAY_ROW_CHARS:(part_index + 1) * DISPLAY_ROW_CHARS]
+                if page and (len(page) >= DISPLAY_PAGE_ROWS_COUNT or page_chars + len(chunk) > DISPLAY_PAGE_CHARS):
+                    _write_json_new(directory, f"{page_index}.json", {"rows": page}, dir_fd=archive_fd)
+                    page_index += 1
+                    page, page_chars = [], 0
+                page.append({"kind": kind, "text": chunk, "row_index": row_index,
+                             "part_index": part_index, "part_count": count})
+                page_chars += len(chunk)
+            row_count += 1
+            char_count += len(text)
+        if page or not page_index:
+            _write_json_new(directory, f"{page_index}.json", {"rows": page}, dir_fd=archive_fd)
+            page_index += 1
+        reference = {"schema": DISPLAY_ARCHIVE_SCHEMA, "archive_id": archive_id,
+                     "thread_id": thread_id, "page_count": page_index,
+                     "row_count": row_count, "char_count": char_count}
+        _write_json_new(directory, "manifest.json", reference, dir_fd=archive_fd)
     return reference
 
 
@@ -190,8 +186,15 @@ def _archive_root(store: object) -> Path:
 
 # LLM: UUID目录及排他新建防覆写；fdopen失败也关闭裸FD，私有文件fsync后由producer发表manifest。
 # 函数用途: 保存一个不可覆写 JSON 页，关闭前落盘，确保发布后的页面完整。
-def _write_json_new(path: Path, payload: dict) -> None:
-    descriptor = _open_archive_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+def _write_json_new(directory: Path, name: str, payload: dict, *, dir_fd: int | None) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW_FLAG
+    if dir_fd is not None:
+        descriptor = os.open(name, flags, 0o600, dir_fd=dir_fd)
+    else:
+        path = directory / name
+        if path.is_symlink():
+            raise OSError("unsafe archive file")
+        descriptor = os.open(path, flags, 0o600)
     with _fdopen_owned(descriptor, "w", encoding="utf-8") as stream:
         json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
         stream.flush()
@@ -263,7 +266,7 @@ def resolve_display_archive_dir(root: Path, archive_id: str) -> Path:
 # 函数用途: 固定归档的桶或UUID目录，退出关闭描述符。
 @contextmanager
 def _archive_directory(root: Path, parts: tuple[str, ...], *, create: bool = False):
-    if _OPEN_BY_DIR_FD:
+    if _supports_dir_fd():
         descriptor = open_directory_beneath(root, parts, create=create, require_dir_fd=True)
         try:
             yield descriptor
@@ -278,6 +281,26 @@ def _archive_directory(root: Path, parts: tuple[str, ...], *, create: bool = Fal
         if not stat.S_ISDIR(directory.lstat().st_mode):
             raise NotADirectoryError("unsafe archive directory")
     yield None
+
+
+@contextmanager
+def _create_archive_directory(root: Path, directory: Path):
+    with _archive_directory(root, (directory.parent.name,), create=True) as bucket_fd:
+        if bucket_fd is None:
+            directory.mkdir(mode=0o700)
+            if not stat.S_ISDIR(directory.lstat().st_mode) or not directory.resolve().is_relative_to(root.resolve()):
+                raise NotADirectoryError("unsafe archive directory")
+            archive_fd = None
+        else:
+            os.mkdir(directory.name, mode=0o700, dir_fd=bucket_fd)
+            archive_fd = _openat_directory(bucket_fd, directory.name)
+    if archive_fd is None:
+        yield None
+        return
+    try:
+        yield archive_fd
+    finally:
+        os.close(archive_fd)
 
 
 # LLM: 两种布局都从归档根逐段nofollow打开；不从路径形状推导其他受管根。

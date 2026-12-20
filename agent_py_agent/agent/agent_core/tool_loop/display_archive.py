@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 from ...common.mapping_types import is_mapping
@@ -11,7 +11,12 @@ from ...common.mapping_types import is_mapping
 
 # LLM: 调用方必须是完成的真实ToolResult；child使用agent_thread_id而非父conversation_thread_id。
 # 函数用途: 对本次输出保存公开原文归档；无会话或归档失败时返回明确展示缺口，不影响执行结果。
-def archive_tool_display(event: Any, raw_display: object) -> dict[str, object]:
+def archive_tool_display(
+    event: Any,
+    raw_display: object,
+    *,
+    prepared_rows: Iterable[dict[str, str]] | None = None,
+) -> dict[str, object]:
     agent = event.request.agent
     attrs = getattr(event.request.params, "task_attributes", None)
     attrs = attrs if isinstance(attrs, dict) else {}
@@ -20,7 +25,7 @@ def archive_tool_display(event: Any, raw_display: object) -> dict[str, object]:
         return {}
     from ...conversation.display_archive import archive_display_rows
     try:
-        rows = _safe_rows(event, raw_display)
+        rows = _safe_rows(event, raw_display) if prepared_rows is None else prepared_rows
         writer = getattr(event.request.params, "on_chunk", None)
         publish = getattr(type(writer), "archive_tool_rows", None)
         if callable(publish):
