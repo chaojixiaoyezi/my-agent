@@ -361,6 +361,7 @@ def _execute_target_tool(agent, params, target, *, on_target_start=None):
     from ..agent_core.tool_only_execution import _tool_only_params
     from ..common.cancellation import CancellationToken
     from ..concurrency.interrupt import is_interrupted, register_interrupt_callback
+    from ..io.sqlite_scope import sqlite_owner_lane
     from ..settings.model_scope import model_dependencies_scope, prepare_host_tool_dependencies
     from ..settings.owner_permission_config import ApprovalModeError
     from ..tooling.runtime_contracts import ToolCall
@@ -382,7 +383,7 @@ def _execute_target_tool(agent, params, target, *, on_target_start=None):
         raise ExecutionTargetError(str(exc), error_code='SCHEDULER_EXECUTION_TARGET_UNAVAILABLE',
                                    reason='owner_tool_policy') from exc
     cancellation = CancellationToken(_external_check=is_interrupted)
-    with (model_dependencies_scope(agent, dependencies),
+    with (sqlite_owner_lane(agent.scheduler_repository.root), model_dependencies_scope(agent, dependencies),
           host_turn_scope(agent, params.root_user_prompt, params, reason='host_tool_work',
                           tool_rounds=1, conversation=False) as turn):
         bound = turn.params

@@ -831,6 +831,15 @@ def _owner_key(owner: dict[str, object]) -> tuple[str, str, str]:
     return provider, owner_kind, owner_id
 
 
+def _sole_unleased_run(runs):
+    """只判断常见的单条快照；不额外遍历多个运行。"""
+    if len(runs) == 1:
+        row = next(iter(runs.values()))
+        if isinstance(row, Mapping) and row.get("status") in {"queued", "waiting"}:
+            return row
+    return None
+
+
 # LLM: 活动 job/rule 不再重复投影旧周期；queued 按派发、claimed/running 按租约唤醒，waiting 由原会话续接。
 # 函数用途: 合并可运行规则与活动进程的真实关注时间，避免等待阶段用 now 重复唤醒 owner。
 class SchedulerClaimClock:
@@ -921,6 +930,9 @@ class SchedulerClaimClock:
 
         runs = store["runs"]
         if not runs or not self.exists():
+            return store
+        # 单条排队或等待记录不接受续租；不为了预检再遍历整份多运行账本。
+        if _sole_unleased_run(runs) is not None:
             return store
         result = None
         with self._connection() as conn:
