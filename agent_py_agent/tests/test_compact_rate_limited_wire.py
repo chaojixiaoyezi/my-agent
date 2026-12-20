@@ -1,4 +1,4 @@
-"""Synthetic Anthropic Messages transport under the normal committed-compact Gateway entry."""
+"""Text-only synthetic Gateway requests; recorded tool history does not execute external actions."""
 import errno
 import json
 import select
@@ -39,15 +39,19 @@ from agent_py_agent.tests.test_gateway_model_observation import install_backend
 def _gateway(tmp_path, monkeypatch, *, endpoint=None):
     fixture = _history_request(tmp_path, mode="disabled", original_window=100_000, history_repeat=2500)
     fixture.agent.config.memory_compact_trigger_percent = 50
-    profile = model_profiles.read_model_profiles(model_profiles.model_profiles_path(fixture.agent.home_paths))["profiles"][fixture.original]
+    path = model_profiles.model_profiles_path(fixture.agent.home_paths)
+    profile = model_profiles.read_model_profiles(path)["profiles"][fixture.original]
     if endpoint is not None:
-        profile = {**profile, "api_base": endpoint}
+        model_profiles.execute_model_profile_operation(fixture.agent, "save_provider", {
+            "provider_id": profile["provider_id"], "editing": True,
+            "provider": {"api_base": endpoint, "api_key": "synthetic-loopback"},
+        })
     model_profiles.execute_model_profile_operation(fixture.agent, "save_model", {
         "profile_id": fixture.original, "editing": True, "profile": {**profile, "reasoning_control": "budget"},
     })
     if endpoint is not None:
-        saved = model_profiles.read_model_profiles(model_profiles.model_profiles_path(fixture.agent.home_paths))
-        assert saved["profiles"][fixture.original]["api_base"] == endpoint
+        saved = model_profiles.read_model_profiles(path)
+        assert saved["providers"][saved["profiles"][fixture.original]["provider_id"]]["api_base"] == endpoint
     install_backend(monkeypatch, fixture)
     return fixture
 
