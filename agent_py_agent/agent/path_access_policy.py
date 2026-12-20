@@ -23,7 +23,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import cached_property
 from hashlib import sha256
-from itertools import count
+from itertools import chain, count
 from pathlib import Path
 from threading import Lock
 from typing import ClassVar, Literal
@@ -2097,6 +2097,38 @@ def persona_write_decision(path: Path, agent_home_root: Path, owner_home: Path |
     return _persona_write_decision(candidate, root, owner_home)
 
 
+# Linux UAPI 的 CLOCK_REALTIME_COARSE 是 5。用内核报告的一个粗时钟刻度，避免把用户态 CPU 计时频率当成 HZ。
+_LINUX_CLOCK_REALTIME_COARSE = 5
+_PERSONA_TICK_NS = round(1_000_000_000 * (
+    time.clock_getres(_LINUX_CLOCK_REALTIME_COARSE) if sys.platform == "linux" else time.get_clock_info("time").resolution
+))
+
+
+@dataclass(frozen=True)
+class _PersonaOwnerGroup:
+    """原备忘按布局容器分组。同刻度复核时，其他容器的目录项和人格分类可以原样保留。"""
+    homes: tuple[Path, ...]
+    candidates: tuple[Path, ...]
+    special: tuple[Path, ...]
+    configured: tuple[Path, ...]
+    linked: dict[tuple[int, int], Path]
+    offenders: tuple[tuple[str, Path], ...]
+
+    @cached_property
+    def macos_alias_homes(self) -> tuple[Path, ...]:
+        # 别名也跟随原分组复用，局部换代时不重新探测其他平台的宿主路径。
+        declared = (*HOST_CONFIG_OWNER_PARTS, *_owner_state_parts(), *HOST_MANAGED_OWNER_STORE_PARTS)
+        prefixes: dict[str, dict[str, None]] = {}
+        for parts in declared:
+            group = prefixes.setdefault(parts[0].casefold(), {})
+            for end in range(1, len(parts) + 1):
+                group[os.sep + os.path.join(*parts[:end])] = None
+        return tuple(home for home in self.homes if any(
+            os.path.islink(str(home) + suffix)
+            for key in _declared_children(home, prefixes, str) for suffix in prefixes[key]
+        ))
+
+
 # LLM: 备忘不保存任何放行或拒写结论，只记下按布局找不到其保护的owner：来源配置投影出错或有保护路径在自家home之外、persona
 #   不是目录、默认人格节点是符号链接或lstat出错、owner名折叠大小写后与local/users容器同名（这些每次仍走单owner原判定，修好即
 #   自愈）；默认人格节点有多个硬链接时记inode到owner；枚举出错的布局项单列；owners及其各级上层目录的设备/inode用来把别名写法
@@ -2106,32 +2138,75 @@ def persona_write_decision(path: Path, agent_home_root: Path, owner_home: Path |
 # 类用途: 一个数据根下Full Access人格保护的owner备忘。
 @dataclass(frozen=True, eq=False)
 class _PersonaOwnerMemo:
+    built_ns: int
     containers: tuple[Path, ...]
     stamp: tuple[tuple[int, ...] | None, ...]
     owners: Path
     owners_location: Path
     aliases: dict[tuple[int, int], Path]
-    homes: tuple[Path, ...]
+    groups: dict[Path, _PersonaOwnerGroup]
     process_homes: tuple[Path, ...]
     special: tuple[Path, ...]
     canonical: dict[tuple[str, ...], Path]
     linked: dict[tuple[int, int], Path]
     offenders: tuple[tuple[str, Path], ...]
 
+    def recent_directories(self) -> frozenset[Path] | None:
+        """印记不同须按原规则换代。印记相同也可能在采集那一刻发生了第二次变化。"""
+        if tuple(_persona_dir_stamp(path) for path in self.containers) != self.stamp:
+            return None
+        cutoff = self.built_ns - _PERSONA_TICK_NS
+        # owners 直接下属的 local 和 providers 已按固定路径各自取印记；它本身没有账号条目。
+        return frozenset(path for path, value in zip(self.containers, self.stamp)
+                         if value is not None and max(value[2], value[3]) >= cutoff and path in self.groups)
+
     def is_current(self) -> bool:
-        return tuple(_persona_dir_stamp(path) for path in self.containers) == self.stamp
+        # 渲染后的核对只比较本次布局，不替下一次准入发布新备忘。
+        recent = self.recent_directories()
+        return recent is not None and all(
+            _persona_owner_group(self.owners, directory) == self.groups[directory] for directory in recent
+        )
+
+    def owner_groups(self) -> Iterable[_PersonaOwnerGroup]:
+        providers = self.owners / "providers"
+        return (group for directory, group in self.groups.items() if directory != providers and group.homes)
+
+    @property
+    def home_groups(self) -> tuple[tuple[Path, ...], ...]:
+        return tuple(group.homes for group in self.owner_groups())
 
     @cached_property
+    def homes(self) -> tuple[Path, ...]:
+        return tuple(chain.from_iterable(self.home_groups))
+
+    @property
     def macos_alias_homes(self) -> tuple[Path, ...]:
-        # 只在第一次编译宿主规则时检查声明的每一级节点，避免为所有普通路径分别构造和解析 Path。
-        # 真有链接的 home 仍在每次启动时解析目标；共同祖先本身有别名时必须保留全部实际目标。
-        if self.owners.resolve(strict=False) != self.owners:
+        # 共同祖先本身有别名时必须保留全部实际目标。
+        location = self.owners_location if sys.platform == "darwin" else self.owners.resolve(strict=False)
+        if location != self.owners:
             return self.homes
-        declared = (*HOST_CONFIG_OWNER_PARTS, *_owner_state_parts(), *HOST_MANAGED_OWNER_STORE_PARTS)
-        prefixes = tuple(dict.fromkeys(
-            os.sep + os.path.join(*parts[:end]) for parts in declared for end in range(1, len(parts) + 1)
-        ))
-        return tuple(home for home in self.homes if any(os.path.islink(str(home) + part) for part in prefixes))
+        return tuple(home for group in self.owner_groups() for home in group.macos_alias_homes)
+
+
+def _declared_children(directory: Path | int, candidates, name):
+    """列名只排除缺失的首段。列举代价达到点查数量或涉及卷特有的等价名时直接查声明。"""
+    try:
+        entries = os.scandir(directory)
+    # absent: 目录已移走，子项不存在。沙箱返回前仍由原布局印记复核。
+    except (FileNotFoundError, NotADirectoryError):
+        return ()
+    except PermissionError:
+        # 目录可搜索但不可列举时，仍按每个完整的声明路径查询。
+        return candidates
+    names = set()
+    with entries:
+        for index, entry in enumerate(entries, 1):
+            if index >= len(candidates) or not entry.name.isascii():
+                return candidates
+            names.add(entry.name.casefold())
+    if not names:
+        return ()
+    return (item for item in candidates if not (key := name(item)).isascii() or key.casefold() in names)
 
 
 _persona_owner_memos: dict[Path, _PersonaOwnerMemo] = {}
@@ -2165,14 +2240,15 @@ def _persona_write_decision(candidate: Path, root: Path, owner_home: Path | None
     return None
 
 
-# LLM: 印记只取备忘建立时记下的布局容器；容器里新增、删除或换成符号链接的owner，修好的枚举错误项，都会改所在容器的时间或身份，
-#   于是重建。
-# 函数用途: 取得数据根当前可用的owner备忘，必要时重建。
 def _current_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
-    memo = _persona_owner_memos.get(root)
-    if memo is None or not memo.is_current():
+    previous = _persona_owner_memos.get(root)
+    if previous is not None and (recent := previous.recent_directories()) is not None:
+        if not recent:
+            return previous
+        memo = _build_persona_owner_memo(root, previous, recent)
+    else:
         memo = _build_persona_owner_memo(root)
-        _persona_owner_memos[root] = memo
+    _persona_owner_memos[root] = memo
     return memo
 
 
@@ -2187,48 +2263,79 @@ def _persona_dir_stamp(path: Path) -> tuple[int, ...] | None:
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
 
 
-# LLM: 与_persona_owner_homes同一严格规则，owners取数据根下的字面写法（与原判定一致：owners本身是符号链接时，有配置的owner照原
-#   判定拒写）；符号链接owner或非目录布局层记为错误项而不中断，调用方据此拒写。每个布局容器先取印记再列出，列出途中的变化在下一次
-#   写时触发重建。每个owner lstat persona与三个默认节点，有配置的再按原只读投影核对一次。
-# 函数用途: 一次枚举全部owner并建立备忘。
-def _build_persona_owner_memo(root: Path) -> _PersonaOwnerMemo:
-    owners = root / "owners"
-    containers = [owners, owners / "local", owners / "local/users", owners / "providers"]
-    stamp = [_persona_dir_stamp(path) for path in containers]
-    # macOS 在读写公共入口按当前祖先链取身份。其他平台仍只在 Full Access 人格门使用原备忘。
-    aliases = {} if sys.platform == "darwin" else _host_directory_aliases(owners)
+def _persona_owner_group(owners: Path, directory: Path) -> _PersonaOwnerGroup:
     offenders: list[tuple[str, Path]] = []
     special: list[Path] = []
     configured: list[Path] = []
     linked: dict[tuple[int, int], Path] = {}
-    main = owners / "local/main"
-    homes = [main] if main.is_dir() else []
-    for home in _persona_memo_directories(owners / "local", offenders):
-        if home.name in {"main", "users"}:
-            continue
-        homes.append(home)
-        # 折叠大小写后与local/users容器同名的owner，按布局会被当成容器而找不到，同原全量枚举每次都核对。
-        if home.name.casefold() == "users":
-            special.append(home)
-    homes.extend(_persona_memo_directories(owners / "local/users", offenders))
-    for provider in _persona_memo_directories(owners / "providers", offenders):
-        for scope in ("users", "groups"):
-            containers.append(provider / scope)
-            stamp.append(_persona_dir_stamp(provider / scope))
-            homes.extend(_persona_memo_directories(provider / scope, offenders))
+    if directory == owners / "local":
+        main = directory / "main"
+        homes = [main] if main.is_dir() else []
+        for home in _persona_memo_directories(directory, offenders):
+            if home.name in {"main", "users"}:
+                continue
+            homes.append(home)
+            # 折叠大小写后与 local/users 同名的账号无法按布局找到，逐次核对。
+            if home.name.casefold() == "users":
+                special.append(home)
+    else:
+        homes = _persona_memo_directories(directory, offenders)
+    if directory == owners / "providers":
+        return _PersonaOwnerGroup(tuple(homes), (), (), (), {}, tuple(offenders))
     for home in homes:
         _classify_persona_owner(home, special, linked, configured)
+    explicit = {owners / "local/main", *special, *configured, *linked.values()}
+    candidates = tuple(home for home in homes if home in explicit)
+    return _PersonaOwnerGroup(tuple(homes), candidates, tuple(special), tuple(configured), linked, tuple(offenders))
+
+
+def _build_persona_owner_memo(root: Path, previous: _PersonaOwnerMemo | None = None,
+                              recent: frozenset[Path] = frozenset()) -> _PersonaOwnerMemo:
+    # 用采集开始时刻作下界。旧印记即使放了很久，也必须实际复核一次才能以新时刻继续使用。
+    built_ns = time.time_ns()
+    owners = root / "owners"
+    providers = owners / "providers"
+    containers = [owners, owners / "local", owners / "local/users", providers]
+    if previous is None:
+        known = {path: _persona_dir_stamp(path) for path in containers}
+        aliases = {} if sys.platform == "darwin" else _host_directory_aliases(owners)
+        location = owners.resolve(strict=False) if sys.platform == "darwin" else owners
+    else:
+        known = dict(zip(previous.containers, previous.stamp))
+        aliases, location = previous.aliases, previous.owners_location
+    groups: dict[Path, _PersonaOwnerGroup] = {}
+
+    def collect(directory: Path) -> None:
+        # 先取印记再读目录。复核时复用刚刚比对过的印记，新出现的平台要先登记两种作用域。
+        if directory not in known:
+            known[directory] = _persona_dir_stamp(directory)
+        if previous is not None and directory in previous.groups and directory not in recent:
+            groups[directory] = previous.groups[directory]
+        else:
+            groups[directory] = _persona_owner_group(owners, directory)
+
+    for directory in containers[1:]:
+        collect(directory)
+    for provider in groups[providers].homes:
+        for scope in ("users", "groups"):
+            directory = provider / scope
+            containers.append(directory)
+            collect(directory)
+
+    special = tuple(home for group in groups.values() for home in group.special)
+    configured = tuple(home for group in groups.values() for home in group.configured)
+    linked = {key: home for group in groups.values() for key, home in group.linked.items()}
     canonical: dict[tuple[str, ...], Path] = {}
     for home in (*special, *configured):
         canonical.setdefault(tuple(part.casefold() for part in home.parts), home)
-    # owners 自身为链接时，策略与 owner 墙使用 resolve 后的位置，来源归属仍以布局中的字面 home 核验。
-    location = owners.resolve(strict=False) if sys.platform == "darwin" else owners
-    # 家内来源也需要精确 CAS 和路径。复用分类时的磁盘写法，保留布局顺序和已有硬链接的身份复核。
-    explicit = {main, *special, *configured, *linked.values()}
+    # 跨组硬链接仍按原枚举顺序取最后一户。只合并各组已选出的候选，稳定组不再逐户遍历。
+    explicit = {owners / "local/main", *special, *configured, *linked.values()}
     return _PersonaOwnerMemo(
-        containers=tuple(containers), stamp=tuple(stamp), owners=owners, owners_location=location,
-        aliases=aliases, homes=tuple(homes), process_homes=tuple(home for home in homes if home in explicit),
-        special=tuple(special), canonical=canonical, linked=linked, offenders=tuple(offenders),
+        built_ns=built_ns, containers=tuple(containers), stamp=tuple(known[path] for path in containers),
+        owners=owners, owners_location=location, aliases=aliases, groups=groups,
+        process_homes=tuple(home for group in groups.values() for home in group.candidates if home in explicit),
+        special=special, canonical=canonical, linked=linked,
+        offenders=tuple(item for group in groups.values() for item in group.offenders),
     )
 
 
