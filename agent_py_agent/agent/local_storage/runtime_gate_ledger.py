@@ -24,6 +24,15 @@ class RuntimeGateLedgerRecord:
     updated_at: float = 0.0
 
 
+@dataclass(frozen=True, slots=True)
+class RuntimeGateRateLimitRow:
+    tool: str
+    args_hash: str
+    status: str
+    created_at: float = 0.0
+    updated_at: float = 0.0
+
+
 class LocalStoreRuntimeGateLedgerMixin:
 
     def record_runtime_gate_ledger(self, record: RuntimeGateLedgerRecord) -> RuntimeGateLedgerRecord:
@@ -92,6 +101,34 @@ class LocalStoreRuntimeGateLedgerMixin:
             ).fetchall()
         return [_runtime_gate_record_from_row(row) for row in rows]
 
+    # 函数用途: 仅投影限速聚合所需的工具、参数哈希、状态与时间戳列，保持最新 N 条截取与时间正序不变。
+    def list_runtime_gate_rate_limit_rows(
+        self,
+        *,
+        run_id: str = "",
+        task_id: str = "",
+        tool: str = "",
+        limit: int = 100,
+    ) -> list[RuntimeGateRateLimitRow]:
+        if limit <= 0:
+            return []
+        where, params = _runtime_gate_query(run_id=run_id, task_id=task_id, tool=tool)
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT tool, args_hash, status, created_at, updated_at FROM (
+                    SELECT operation_id, tool, args_hash, status, created_at, updated_at
+                    FROM runtime_gate_ledger
+                    {where}
+                    ORDER BY created_at DESC, operation_id DESC
+                    LIMIT ?
+                )
+                ORDER BY created_at ASC, operation_id ASC
+                """,
+                [*params, limit],
+            ).fetchall()
+        return [_runtime_gate_rate_limit_row(row) for row in rows]
+
 def _runtime_gate_values(record: RuntimeGateLedgerRecord, created_at: float, updated_at: float) -> tuple[object, ...]:
     return (
         record.run_id,
@@ -138,6 +175,16 @@ def _runtime_gate_record_from_row(row: Any) -> RuntimeGateLedgerRecord:
     )
 
 
+def _runtime_gate_rate_limit_row(row: Any) -> RuntimeGateRateLimitRow:
+    return RuntimeGateRateLimitRow(
+        tool=str(row["tool"]),
+        args_hash=str(row["args_hash"]),
+        status=str(row["status"]),
+        created_at=float(row["created_at"]),
+        updated_at=float(row["updated_at"]),
+    )
+
+
 def _json_dumps(value: object) -> str:
     payload = value if isinstance(value, dict) else {}
     return json.dumps(payload, ensure_ascii=False, sort_keys=True)
@@ -153,4 +200,8 @@ def _json_loads(value: object) -> dict[str, Any]:
     return dict(payload) if isinstance(payload, dict) else {}
 
 
-__all__ = ["LocalStoreRuntimeGateLedgerMixin", "RuntimeGateLedgerRecord"]
+__all__ = [
+    "LocalStoreRuntimeGateLedgerMixin",
+    "RuntimeGateLedgerRecord",
+    "RuntimeGateRateLimitRow",
+]
