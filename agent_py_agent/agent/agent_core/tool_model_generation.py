@@ -9,7 +9,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -24,11 +24,7 @@ from ..backends.errors import (
     ProviderUsageLimitError,
     provider_error_http_status,
 )
-from ..backends.gateway_helpers import (
-    SubmittedResponseLost,
-    provider_attempt_observer,
-    submitted_response_receipt,
-)
+from ..backends.gateway_helpers import provider_attempt_observer
 from ..backends.provider_backoff import provider_logical_call_id, register_provider_logical_success
 from ..backends.reply_diagnostics import remember_model_call
 from ..backends.request_budget import RequestBudgetExceeded, RequestTokenBudget
@@ -2483,12 +2479,7 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
         try:
             if isinstance(liveness, _CallLiveness):
                 _submit_guidance_before_send(state, liveness)
-            with submitted_response_receipt() if attempt is not None else nullcontext():
-                result = backend.generate(prompt, **kwargs)
-        except SubmittedResponseLost as exc:
-            if attempt is None:
-                raise
-            raise attempt.response_lost() from exc
+            result = backend.generate(prompt, **kwargs)
         except (InterruptedError, ToolCancelled, ModelCallAbandonedError, SchedulerEffectRejected):
             if attempt is not None:
                 attempt.finish(retry=False)

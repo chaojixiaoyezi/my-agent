@@ -514,10 +514,6 @@ class _CompactPhysicalAttempt:
     payload_digest: str
     number: int
 
-    def response_lost(self) -> Exception:
-        self.finish(retry=False)
-        return _compact_send_error(self, "ATTEMPT_CONFLICT", "请求体已写完，等待供应商回执时连接中断")
-
     def finish(self, *, retry: bool, refused: bool = False, refused_reasoning: tuple[bool, str] | None = None) -> None:
         permit = self.proof.permit
         with permit.lock:

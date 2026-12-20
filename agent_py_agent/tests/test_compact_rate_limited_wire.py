@@ -173,12 +173,11 @@ def test_received_compact_post_obeys_real_http_outcome(tmp_path, monkeypatch, ou
                     request_execution._run_gateway_ask(fixture.context)
                 assert len(posted) == 2 and not waits
             else:
-                with pytest.raises(ConversationCompactError) as lost:
-                    request_execution._run_gateway_ask(fixture.context)
-                assert lost.value.code == "COMPACT_RETRY_ATTEMPT_CONFLICT"
-                assert lost.value.details["side_effect_state"] == "unknown"
-                assert lost.value.details["next_request_sent"] is False
-                assert len(posted) == 2 and not waits
+                # 回执丢失（复位、超时、截断）沿原退避重发同一份正文，自愈完成，不让用户核对回执。
+                result = request_execution._run_gateway_ask(fixture.context)
+                assert result.response == "资料整理完成。"
+                assert len(posted) == 3 and posted[1] == posted[2]
+                assert len(waits) == 1
         finally:
             server.shutdown()
             thread.join()
