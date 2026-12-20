@@ -168,6 +168,7 @@ class _ConnectionScope:
     thread: threading.Thread = field(default_factory=threading.current_thread)
     closed: bool = field(default=False, init=False)
     owner: Path | None = None
+    roots: frozenset[Path] = frozenset()
     pressure: Path | None = None
     entries: OrderedDict[_ScopeKey, _ConnectionEntry] = field(default_factory=OrderedDict)
     uncached: dict[int, sqlite3.Connection] = field(default_factory=dict, init=False)
@@ -808,6 +809,14 @@ def current_sqlite_owner() -> Path | None:
     return scope.owner if scope is not None and _scope_owned(scope) else None
 
 
+def _lane_owner_roots(root: Path) -> frozenset[Path]:
+    resolved = root.resolve()
+    if resolved.name == "scheduler":
+        home = resolved.parent.parent if resolved.parent.name == "data" else resolved.parent
+        return frozenset((root, resolved, home))
+    return frozenset((root, resolved))
+
+
 @contextmanager
 def sqlite_owner_lane(root: Path | None):
     """调度拍内连续分片共用连接。其它 owner、线程或派生进程不继承物理租期。"""
@@ -818,9 +827,11 @@ def sqlite_owner_lane(root: Path | None):
         scope = _SQLITE_ACTIVE_SCOPE.get()
         yield
     else:
+        lane_roots = _lane_owner_roots(root)
         with sqlite_pool._REGISTRY.owner_lane(root), sqlite_connection_scope(True):
             scope = _SQLITE_ACTIVE_SCOPE.get()
             scope.owner = root
+            scope.roots = lane_roots
             yield
     if scope.pressure is not None and scope.pid == os.getpid() and scope.thread is threading.current_thread():
         path, scope.pressure = scope.pressure, None
@@ -828,11 +839,13 @@ def sqlite_owner_lane(root: Path | None):
 
 
 @contextmanager
-def scoped_budgeted_connection(path: Path, kind: str, connect, *, prepare, shared_index=False):
+def scoped_budgeted_connection(path: Path, kind: str, connect, *, prepare, shared_index=False,
+                               owner_roots: tuple[Path, ...] = ()):
     """只复用调度车道内已明确分离模式的预算直连。关闭仍随车道，不跨线程停放。"""
     scope = _SQLITE_ACTIVE_SCOPE.get()
     owner = current_sqlite_owner()
-    if (owner is None or (not shared_index and owner != path.parent)
+    if (owner is None
+            or (not shared_index and owner != path.parent and scope.roots.isdisjoint(owner_roots))
             or sqlite_pool.capacity_class() != "ordinary"):
         with closing(connect()) as conn:
             yield conn

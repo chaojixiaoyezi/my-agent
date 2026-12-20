@@ -150,20 +150,58 @@ def signal_responsibility_guard(storage: ConversationStorage, signal: WakeSignal
             yield
 
 
+def _storage_owner_roots(storage: ConversationStorage, resolved_index_path: Path) -> tuple[Path, ...]:
+    wake_dir = resolved_index_path.parent
+    conv_root = wake_dir.parent
+    if storage.compact_root is not None:
+        return (wake_dir, conv_root, storage.compact_root.parent.resolve())
+    if (len(conv_root.parents) >= 4 and conv_root.parent.parent.name == "workspaces"
+            and conv_root.parents[2].name == "runtime" and conv_root.parents[3].name == "workspace"):
+        return (wake_dir, conv_root, conv_root.parents[3].parent)
+    return (wake_dir, conv_root, conv_root.parent)
+
+
+def _open_task_index(path: Path, *, writable: bool, blocking: bool):
+    from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..io.sqlite_scope import sqlite_connection_factory
+    mode = "rw" if writable else "ro"
+    return open_budgeted_sqlite(
+        path,
+        path.as_uri() + "?mode=" + mode,
+        uri=True,
+        timeout=5.0 if blocking else 0,
+        factory=sqlite_connection_factory(),
+        isolation_level=None,
+    )
+
+
 # LLM: ro/rw均禁止SQLite自动创建；query只读，不建表、不修账、不写journal。阻塞调用（含只读报告）等在途定位写最多5秒，非阻塞立即报忙。
 # 函数用途: 打开已存在的派生定位库，调用方负责关闭连接。
 def _task_index_connection(storage: ConversationStorage, *, writable: bool = False, blocking: bool = True):
-    from ..io.sqlite_pool import open_budgeted_sqlite
-    mode = "rw" if writable else "ro"
-    return open_budgeted_sqlite(storage.wake_task_index_path, storage.wake_task_index_path.resolve().as_uri() + "?mode=" + mode,
-        uri=True, timeout=5.0 if blocking else 0)
+    return _open_task_index(storage.wake_task_index_path.resolve(), writable=writable, blocking=blocking)
+
+
+@contextmanager
+def _scoped_task_index(storage: ConversationStorage, *, writable: bool = False, blocking: bool = True):
+    from ..io.sqlite_scope import scoped_budgeted_connection
+    path = storage.wake_task_index_path.resolve()
+    timeout_ms = 5000 if blocking else 0
+    kind = "wake_locator_rw" if writable else "wake_locator_ro"
+    with scoped_budgeted_connection(
+        path,
+        kind,
+        lambda: _open_task_index(path, writable=writable, blocking=blocking),
+        prepare=lambda conn: conn.execute(f"PRAGMA busy_timeout={timeout_ms}"),
+        owner_roots=_storage_owner_roots(storage, path),
+    ) as connection:
+        yield connection
 
 
 # LLM: 纯ro只读metadata与表结构，不建表、不修账；缺失、空文件、无效字节或schema不符都返回None，锁忙原样上抛而不当成缺失。
 # 函数用途: 返回派生定位库的覆盖标记（complete/unknown），供初始化决定保留、原子新建或从canonical重建。
 def _task_index_coverage(storage: ConversationStorage, *, blocking: bool = True) -> str | None:
     try:
-        with closing(_task_index_connection(storage, blocking=blocking)) as connection:
+        with _scoped_task_index(storage, blocking=blocking) as connection:
             metadata = dict(connection.execute("SELECT key, value FROM metadata"))
             locators = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='locators'").fetchone()
@@ -219,7 +257,7 @@ def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> N
             return
         if coverage == "legacy_complete":
             # 旧 task 索引仍准确；启动只装空的根投影和持久目录游标，历史由后台按页补。
-            with closing(_task_index_connection(storage, writable=True, blocking=blocking)) as conn, conn:
+            with _scoped_task_index(storage, writable=True, blocking=blocking) as conn, conn:
                 conn.execute('BEGIN IMMEDIATE')
                 _create_root_locators(conn)
                 _start_root_cursor(conn)
@@ -325,7 +363,7 @@ class WakeIndexRepairRequired(DataCorruptionError):
 
 def _root_index_state(storage):
     try:
-        with closing(_task_index_connection(storage, blocking=False)) as conn:
+        with _scoped_task_index(storage, blocking=False) as conn:
             metadata = dict(conn.execute('SELECT key,value FROM metadata'))
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' "
                                                 "AND name IN ('root_locators','locators','root_upgrade')")}
@@ -351,7 +389,7 @@ def settled_monitor_roots_unreferenced(storage, signal, *, should_yield):
     # No database, an incomplete upgrade, busy/corrupt index or exhausted page cannot prove absence.
     roots = {key for key in (signal.root_task_id, signal.source_agent_id) if key}
     try:
-        with closing(_task_index_connection(storage, blocking=False)) as conn:
+        with _scoped_task_index(storage, blocking=False) as conn:
             conn.set_progress_handler(lambda: int(should_yield()), 128)
             conn.execute("BEGIN")
             if dict(conn.execute("SELECT key,value FROM metadata LIMIT 3")) != {
@@ -413,7 +451,7 @@ def advance_root_wake_index(storage, limit, *, rebuild=False):
             return True
         if state in ('rebuild', 'complete'):
             _install_empty_task_index(storage, complete=False, blocking=False)
-        with closing(_task_index_connection(storage, writable=True, blocking=False)) as conn, conn:
+        with _scoped_task_index(storage, writable=True, blocking=False) as conn, conn:
             conn.execute('BEGIN IMMEDIATE')
             if state == 'legacy':
                 _create_root_locators(conn)
@@ -447,7 +485,7 @@ def _advance_root_page(storage, conn, directories, limit):
 
 def root_wake_pending(storage, roots, ignore_id, limit):
     """每个执行根只需找一条当前或 prepared 唤醒。孤立定位或不完整覆盖保持未知。"""
-    with closing(_task_index_connection(storage, blocking=False)) as conn:
+    with _scoped_task_index(storage, blocking=False) as conn:
         conn.execute('BEGIN')
         if dict(conn.execute('SELECT key,value FROM metadata')) != {
                 'schema': 'wake-task-locators.v2', 'coverage': 'complete'}:
@@ -485,7 +523,8 @@ def register_task_locator(storage: ConversationStorage, signal: WakeSignal, *, b
     if not (session_task_identity(signal) or signal.root_task_id or signal.source_agent_id):
         return
     try:
-        with closing(_task_index_connection(storage, writable=True, blocking=blocking)) as connection, connection:
+        with _scoped_task_index(storage, writable=True, blocking=blocking) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
             _index_signal(connection, signal, bool(signal.dedupe_key))
     except sqlite3.DatabaseError as exc:
         if is_sqlite_busy(exc):
@@ -515,7 +554,8 @@ def _try_remove_task_locator(storage: ConversationStorage, signal: WakeSignal, *
         else:
             return False
     try:
-        with closing(_task_index_connection(storage, writable=True, blocking=blocking)) as connection, connection:
+        with _scoped_task_index(storage, writable=True, blocking=blocking) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
             if identity:
                 connection.execute("DELETE FROM locators WHERE thread_id=? AND task_id=? AND wake_id=?",
                                    (*identity, signal.wake_signal_id))
@@ -974,7 +1014,7 @@ def _task_locator_fact(storage, thread_id, task_id, locator):
 # 函数用途: 查询准确任务仍承担调度的原wake或prepared发布，供持task锁的producer判定。
 def task_responsibility_report(storage: ConversationStorage, thread_id: str, task_id: str):
     try:
-        with closing(_task_index_connection(storage)) as connection:
+        with _scoped_task_index(storage) as connection:
             metadata = dict(connection.execute("SELECT key, value FROM metadata"))
             if metadata != {"schema": "wake-task-locators.v2", "coverage": "complete"}:
                 raise DataCorruptionError("task wake locator coverage is unknown")
