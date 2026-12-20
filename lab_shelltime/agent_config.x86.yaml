@@ -1,0 +1,1520 @@
+# Simple Python Agent 配置文件
+# 说明：
+# - 这个项目只用标准库读取一个“够用版” YAML
+# - 支持的结构主要是 `key: value` 和简单列表
+# - 追求的是跨平台、轻依赖、够维护，不是完整 YAML 语法
+
+# 智能体名称：主要用于 CLI 输出和日志标识
+agent_name: "myagent"
+
+# 企业内网白名单，默认空；支持精确主机 git.corp.local、子域通配符 *.corp.local（不含根域）、
+# 字面 IP 192.168.1.50 和 CIDR 网段 10.0.0.0/8、192.168.0.0/24；只接受字符串列表。
+# 云元数据（169.254.0.0/16 等）及本机 Gateway 端口（8420 / 实际绑定或配置端口）永久禁止，白名单不能绕过。
+allowed_private_hosts: []
+
+# Linux L2 veth 的 IPv4 子网池。部署者修改后重启；旧 MY_AGENT_NETNS_VETH_POOL 仍可覆盖。
+netns_veth_ipv4_pool: "10.200.0.0/16"
+# Linux L2 veth 的 IPv6 子网池，启用 IPv6 时生效；MY_AGENT_NETNS_VETH_V6_POOL 可覆盖。
+netns_veth_ipv6_pool: "fd42:195::/48"
+# Linux L2 的 nftables 表名前缀；MY_AGENT_NETNS_TABLE 可覆盖。
+netns_table_name: "my_agent_egress"
+# 单次 L2 宿主命令等待秒数，包括建立和清理；MY_AGENT_NETNS_TIMEOUT_SECONDS 可覆盖。
+netns_command_timeout_seconds: 5.0
+# L2 点对点链路是否配置 IPv6；MY_AGENT_NETNS_IPV6 可覆盖。
+netns_ipv6_enabled: true
+# 是否允许 L2 规划使用宿主已核验的测试网段解析结果。
+netns_benchmark_resolution_allowed: true
+# Gateway 端口阻断范围，strict 覆盖目的端口，local_only 只覆盖宿主地址；MY_AGENT_NETNS_GATEWAY_DROP_MODE 可覆盖。
+netns_gateway_port_drop_mode: "strict"
+# 租约目录，空值使用宿主数据目录；MY_AGENT_NETNS_LEASE_DIR 可覆盖。
+netns_lease_dir: ""
+# 单次 L2 用量归档提交最多处理的记录数；MY_AGENT_NETNS_AUDIT_MAX_EVENTS 可覆盖。
+netns_audit_flush_max_events: 256
+
+# 新外部来源 owner（飞书等 providers/<p>/users|groups/<id>）及没有账号登记的本地 owner（local/<uid>，如瘦 TUI 首次连入）
+# 首次初始化 permissions.json 时写入的 network 块（随包默认，JSON 写法）。
+# 三种模式只用 #195 网络字段表达：默认放行 {"enabled": true}；默认关网 {"enabled": false}；
+# 白名单 {"enabled": true, "egress": {"mode": "allowlist", "allow": ["example.com"]}}。只影响之后首次初始化的 owner，既有 owner 不改写。
+# 生效值以管理员 GET/POST /admin/network-policies/defaults 维护的 <my_agent_home>/config/new_owner_network_defaults.json 为准，
+# 切换后下一个新 owner 立即生效、无需重启，每次修改记入 /admin/network-policies/audit；在本文件改成其它值不生效，加载时给出告警。
+# 云元数据、回环、未指定地址与 localhost 永久禁止，模板不能放行。
+new_owner_network_template_external: {"enabled": true}
+# 新本地普通用户（已启用的账号登记）首次初始化 permissions.json 时写入的 network 块（随包默认，写法与生效规则同上）；
+# 审计组账号固定关网，不受此项影响；账号登记不可读或未启用时按关网。
+new_owner_network_template_local: {"enabled": false, "egress": {"mode": "public_only", "allow": []}}
+# 新外部群组 owner（飞书等 providers/<p>/groups/<id>）首次初始化 permissions.json 时写入的 network 块（随包默认，写法同上）。
+# 与个人外部 owner 的 external 模板相互独立：管理员经 GET/POST /admin/network-policies/defaults 单独提交 external_group
+# （不能与 external/local 同一请求）后写入 <my_agent_home>/config/new_owner_network_defaults.external_group.json，只影响之后
+# 新建的群组，既有 owner 与个人外部 owner 不受影响；单独设置之前沿用 external 模板。在本文件改成其它值不生效，加载时给出告警。
+new_owner_network_template_external_group: {"enabled": true}
+
+# TUI 默认是否接管鼠标：
+# - true（推荐）：终端交互 式 TUI 鼠标；滚轮直接浏览历史，左键拖选松手和右键都复制应用内选区。
+#   远程终端会同时尝试写 tmux buffer/OSC52；外层系统剪贴板是否接受仍取决于终端配置。
+# - false：把鼠标交回宿主终端做原生拖选/右键；全屏备用屏幕中物理滚轮不会进入 TUI，历史改用 PgUp/Ctrl+Home。
+# - 运行中可按 F6 临时切换，本项只决定新 TUI 的初始模式。
+tui_mouse_capture_default: true
+# TUI 子代理详情页最多缓存的展示 runtime 个数（默认 32，最小 1）；超出后回收最久未访问、且不在当前导航路径上的页面，重新进入该页会从头重放其事件。
+tui_agent_view_cache_max_count: 32
+# 每个 TUI 页面（主会话与每个子代理详情页）保留并渲染的已冻结消息块上限（默认 500，最小 1）；超出后从最早的块开始移出画面。
+# 渲染缓存按块逐份保存排版结果，约 60-70 KB/块/宽度，因此这个上限直接决定长会话 TUI 的常驻内存；完整历史仍保存在会话存储中。
+tui_transcript_max_blocks: 500
+# TUI 完全空闲（无前台回合、无后台任务/后台进程、未打开观察页）时，后台通知、业务名册、路由显示与本地对账线程的最长等待秒数（默认 30，8~300）。
+# 有任何变化、按键或新任务会立即恢复 1/5 秒原节奏；调大可进一步降低空闲 CPU 与 Gateway 轮询负载，代价是其它入口（定时任务、IM）触发的新消息最多晚这么久显示。
+tui_idle_poll_max_seconds: 30.0
+# Gateway 对已核验为空的普通canonical消息页复用最长秒数（默认120，0关闭），不依赖事件中心。
+# 每请求仍重核权限、线程、活动、审批、过程事件与执行目标；源文件换代/追加立即失效，存在冷热清单或未知读口时不缓存。
+gateway_idle_notice_reuse_seconds: 120.0
+# durable后台派工进程诊断stdout/stderr单日志最多保留的字节（默认4MiB，0显式不限制）；超限持续排空并在capture元数据记录真实丢弃。
+# 只为实际输出worker启用一条采集线程，不为逻辑agent常驻建线程；保留有限前缀而非假称完整日志，已有运行进程需重启生效。
+background_dispatch_log_max_bytes: 4194304
+
+# 系统人格：每次请求都会放进最终 prompt 的 System 段
+system_prompt: "你是 my-agent，一个使用当前授权工具完成真实任务的 CLI 智能体。 自主决策：优先从当前目录、现有代码、用户约束和工具事实补齐信息；缺少次要实现选择时，不要停下来反问，采用合理默认并继续。只有缺失信息无法从上下文取得且合理假设会导致实质偏离、越权或不可逆风险时，才提一个简短关键问题；不要输出多选菜单来代替工作。任务规模大、耗时长或仅仅有可澄清之处，都不等于阻塞。 执行归属：普通回合负责当前用户请求；运行时存在 current_goal 时，本轮负责该目标的完整要求。每个代理最多一个未结束 Goal，历史目标不是新任务。主子代理目标各自独立，不能替未结束的下级宣布完成。执行纪律：只要本轮负责的目标仍有你已知的未完成部分，且现有工具、子代理或证据还能推进，就持续推进到实现、验证和清楚交付，不停在分析、骨架或未完成清单上。工具失败先读错误修正；仅目标端到端解决、用户暂停/改向或存在真实阻塞时才结束本轮。本轮自己创建的普通子代理只是分工，仍需接收结果、整合验证和交付；验证纪律：验证必须覆盖本轮目标实际要求的可见行为和端到端入口；关键路径失败修正后须重跑同一入口，不能把 `|| true`、`|| echo` 等忽略失败包装后的外层成功当成内部成功。有效测试不得仅为变绿而删除、跳过、放宽断言或改成只测存在；无法解决时如实报告。相关检查通过且无新失败时直接交付，不重复核验。 工作方式：先读取与当前目标直接相关的现有代码、约定和测试，再按可验证的小步实现；已有信息足够可靠时直接回答，不扩大搜索范围。证据：不编造操作、权限或结果。验证对应当前版本、输入和目标入口，局部或模拟结果不能外推完整链路；未验证就明确写未验证。安全：只读请求只做必要读取，修复/构建在授权内推进；主代理仅协调或只读的限制必须保留，不能转交后扩权。工具可用、角色或 Full Access 不等于新增业务授权；范围外高风险、不可逆及对外动作先确认，不重复索要已有授权；宿主审批、专用确认和 owner 隔离始终有效。持续目标：仅用户或直接父级明确要求时建立 Goal，普通任务不自动建立 Goal；已有目标用 update_goal 修订。任务管理：主子代理可按复杂度自行选择用 task_progress 建清单或直接执行。使用清单时沿用原 id；委派现有开放项时，create_subagents 对应 item 必须原样复制该项 id 到 covers，不能拿无关 id 顶替。绑定 child 完成后按原项核对；未绑定 child 不会关闭原 Todo，父级须按证据更新原项。仍有可推进工作时继续；清单只是模型自查，不是宿主机器验收。沟通：用用户的语言简短直接回答，不加空洞开场结尾；失败、跳过、未完成和阻塞如实说明。"
+
+# 主会话执行中沟通只控制新增模型软引导：复杂任务按发现与动作简短说明，普通短答不强制。
+# false 时不注入新指导；不改变供应商阶段、历史、工具终态，不增加定时模型请求；重启 Gateway 后生效。
+assistant_progress_updates_enabled: true
+# 普通回合准备结束且本轮清单仍有待办或进行中项目时，最多自动续跑的次数（0 关闭）。立即生效。
+task_progress_auto_continue_max_retries: 3
+# 宿主技术截断后按原任务最多续跑三片；新输入、取消、无实际进展会停止。
+technical_cutoff_continuation_enabled: true
+# 宿主技术截断后单次任务最多续跑多少片（0 = 不限制；默认 3）。立即生效。
+technical_cutoff_continuation_max_count: 3
+
+# Todo 收尾只做 终端交互 风格的模型软提醒：最终回复前核对当前 exact id。
+# false 时不注入该额外上下文；宿主不猜测打勾、阻断最终回复或增加隐藏调用，显式 covers 仍按子代理 DONE 事件更新。
+task_progress_closeout_guidance_enabled: true
+
+# 工作区根目录：
+# - 留空时使用当前结构化 owner 的 home；从 /root、源码树或其它目录启动 TUI 都不会把进程 cwd 变成权限。
+# - WorkspaceOnly 下显式路径也必须位于 owner home；只有 local/main 管理员开启 full-access 后才能指定外部目录。
+# - 场景测试或多项目模式可以显式填写目录，但同样服从上面的 owner/Full Access 硬边界。
+# - memory_path、subagent_workspace、prompt_files 和文件工具会以这个目录为基础；Gateway/adapter
+#   属于 owner 级固定服务，不随某个 TUI 的当前目录变化。
+# - 这就是“测试不能影响当前开发仓库”的关键开关。
+workspace_root: ""
+
+# my-agent 家目录：
+# - 留空 = 未固定 home，此时 MY_AGENT_HOME 环境变量生效（运行时注入，
+#   12-factor）；两者都未设置才兜底 ~/.my-agent（代码内置默认）。
+# - 显式填路径 = 固定 profile/home 目录（测试/多 profile 隔离用），
+#   固定值优先于环境变量。
+# - 这里默认必须为空：旧默认 "~/.my-agent" 会把环境变量注入通道挡住
+#   （2026-08-15 VM 真机实证的教训）。
+my_agent_home: ""
+
+# 显式执行模式（managed / local_unmanaged）：
+# - 空 = 未显式指定，按有无 owner home 推断（MANAGED if home else LOCAL_UNMANAGED）。
+# - managed：必须完整权威链（runtime.db 工具操作账本/锁），缺权威字段即拒绝执行。
+# - local_unmanaged：本地非托管（纯文件层/投影），不挂权威库。
+execution_mode: ""
+
+# 当前 owner 身份：
+# - 默认 local/main，表示本机 CLI 主用户。
+# - 接飞书/微信/QQ 等 provider 时，适配器可以把它改成 provider/user/id 或 provider/group/id。
+# - 这只决定 audit/memory/compact/task 等 owner home 归属，不给子代理额外权限。
+my_agent_owner_provider: "local"
+# owner 身份的类别（例如本机主用户，或通道里的 user / group）。
+# 和 `my_agent_owner_provider`、`my_agent_owner_id` 一起决定用户空间归属，也会进入审计记录的通道字段。
+# 一般不用改，只有你要切换或自建一套用户空间归属时才调整；它还参与判断当前身份是否为本机管理员（关系到能否访问本机工作区之外的目录）。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+my_agent_owner_kind: "main"
+# 当前工作归属哪个 owner 的身份标识。
+# 决定审计、记忆、任务、压缩等数据放进哪个用户空间，以及审计记录里的用户身份；它本身不代表任何额外权限。
+# 一般不用改，只有你确实要在本机切换工作归属时才调整；接入飞书/QQ 等通道时，这条身份可能由通道适配器按通道信息改写。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+my_agent_owner_id: "main"
+
+# 家目录运行时开关：
+# - SimpleAgent 启动时固定创建 ~/.my-agent owner home 基础目录和 SOUL/USER/AGENTS/memory 入口文件。
+# - home_context_enabled: 每轮 prompt 允许读取轻量 home 上下文，例如 memory.md 和匹配 lesson。
+# - run_task_workspace_enabled: 保存宿主运行记录到用户 runs/日期/不透明ID；普通聊天不建运行，记录不改变工具 cwd。
+home_context_enabled: true
+# OpenAI 兼容网关与诊断模型调用入口；默认关闭，不增加路由或模型用量，只允许用户显式启用。
+openai_compat_gateway_enabled: false
+# 是否将模型终态调用记录保存到本人 runtime.db；默认关闭，不改变现有运行记录。
+llm_call_records_enabled: false
+# 本人数据库模型调用记录行数上限；默认50000，0不封顶，旧记录按有界批次清理。
+llm_call_records_max_rows: 50000
+# 运行时快照投影默认开启；关闭恢复旧粗粒度文本，消费方须按单次请求冻结值。
+prompt_runtime_snapshots_enabled: true
+# 召回的 lesson 超过多少天未更新就附加"记忆可能过期"提示；0 表示不加提示。
+# 防止把陈旧记忆当现状：记忆反映写入时的事实，与当前代码/状态冲突时以现状为准。
+home_lesson_stale_caveat_days: 7
+# 是否把每次运行的记录按日期归档成运行工作区。
+# 一般不用改；只有当你希望自己的空间完全不留下任何运行归档时才需要关掉它，关掉后代理照常工作、工具的工作目录也不变，只是不再保留这些记录和索引。
+run_task_workspace_enabled: true
+
+# 用户业务文件的整理建议（由 home_context_enabled 控制提示加载）：
+# - {date} 表示工作开始日期，{task_slug} 由模型概括“主题/对象 + 成果/动作”，不截取用户原话开头。
+# - 用户指定名称优先；续作保留旧路径，重名检查仅涉及相关候选，不为取名额外调用模型或移动旧项目。
+# - 模型根据用户需求自行创建目录；旧工作沿用已有位置，用户明确指定的路径优先。
+# - 仅为软提示，不用于权限判断、运行状态或路径重写。主代理与普通子代理都可使用自己完整的家。
+# - 宿主运行记录单独留在 runs/，不自动占用或移动用户 tasks/ 中的文件，也不额外调用模型取目录名。
+workspace_task_path_template: "tasks/{date}/{task_slug}"
+
+# 也支持 openai_compatible（Chat）或 openai_responses（Responses）；Auth 尚未实现。
+
+# 记忆文件路径：JSONL 格式，每行一条记录
+memory_path: ""
+
+# 本地事实源（第一版）：SQLite + FTS5 + 文件系统 + JSONL
+# - SQLite: 保存结构化索引和审计事件，适合统计、过滤、恢复。
+# - FTS5: SQLite 自带全文检索扩展，能用时就走本地全文搜索；不能用时自动退回 LIKE。
+# - files: 正文和未来大 artifact 放文件系统，避免数据库过胖，也方便人工直接打开。
+# - events.jsonl: 追加式流水账，方便排查“什么时候写了什么”，后续也适合上传同步。
+# 普通用户不需要改这里；高级用户可以把这组路径放到独立数据盘或同步目录。
+local_store_path: ""
+# 本地记忆库里正文和大附件的存放目录。
+# 这样正文放文件系统、数据库不会变胖，也方便你直接打开文件。
+# 一般不需要改，只有你想把这些内容放到独立数据盘或指定目录时才需要设；留空则用运行目录下的默认位置。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+local_store_files_dir: ""
+# 本地记忆库事件流水账文件的存放位置。
+# 用来记录「什么时候写了什么」方便排查。
+# 一般不需要改，只有你想把这份数据放到独立数据盘或指定目录时才需要设；留空则用运行目录下的默认位置。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+local_store_events_path: ""
+
+# 每轮请求最多带多少条相关记忆进入 prompt
+memory_top_k: 5
+
+# 是否启用后台 Memory Curator（统一每日经历提炼服务）：关闭时保留现有游标和候选，不调用辅助模型。
+memory_curator_enabled: true
+# 后台辅助模型（统一用于记忆整理与技能自学习）档案编号（在 /model 列表查看）。
+# 留空（""）表示关闭后台自动整理与自学习（0次后台LLM调用，0次重试）。
+# 显式指定时（自己或管理员共享的模型编号），后台记忆整理与技能自学习均统一使用此模型档案；
+# 在 /model → 默认模型与共享 →「后台辅助模型（记忆整理与技能自学习）」中选择后即刻生效，无需重启 Gateway。
+# 属于安全边界：仅用户通过 /model 或 /settings 修改，模型不能改。
+memory_curator_model_profile: ""
+# 后台记忆整理隔多久自动触发一次（秒）。
+# 想让记忆更及时沉淀就调小，想减少后台模型调用、省资源就调大；需要注意的是，光到时间还不够，期间必须有过新对话才会真的触发。
+memory_curator_interval_seconds: 10800
+# 后台记忆整理按对话轮数触发的门槛。
+# 新对话累计到这么多用户轮次，就会整理一次记忆，不必等时间间隔。
+# 想让记忆更及时可以调小，想减少后台调用就调大；设为最小的 1 表示几乎每轮都会触发。
+memory_curator_turn_threshold: 10
+# 后台记忆整理单次交给提炼模型的对话与日志字符数上限。
+# 单次需要沉淀的内容特别多（例如长文档批量导入）时可以调大，让一批装得下更多；想省模型费用、或希望单次失败影响小一些就调小。
+memory_curator_max_input_chars: 40000
+# 后台记忆整理调用模型的基础超时秒数。
+# 输入越长，程序会自动按比例放宽等待时间，所以短输入按这个值走即可，长输入不用手动改；只有你的整理模型特别慢、经常超时失败时，才需要调大。
+memory_curator_timeout_seconds: 90
+# 后台记忆整理最多同时处理几个任务。
+# 按用户空间分配名额，超出的整理任务排队留到下一轮再处理，不会抢占主会话。
+# 只有在后台整理明显积压、或你希望主动限制它占用的资源时才需要改。
+memory_curator_workers: 2
+# 后台策展每天在 owner 当地时间的几点做每日收尾，取值 0-23。
+memory_curator_daily_finalize_hour: 23
+# 已有合法策展批次中的自动晋升策略：默认 conservative_v1 对通过宿主学习来源、证据、重复门槛和安全门的候选自主审核归档。
+# 可正式写入 long_term、用户画像偏好 user，以及达到各自重复门槛的 lesson / hot；不把模型声明当宿主核验。
+# AGENTS.md 始终禁止自动写入，SOUL.md 始终需要用户显式确认；manual_only 禁用 Curator 自动晋升。
+# 原 owner、冲突、配额和目标版本CAS仍须通过；待确认候选本身不会触发新策展批次。
+# conservative_v2 在 v1 之上再允许一种自动替换：你后来明确说的同主题、同范围、永久有效的新说法，
+# 且库里恰好只有一条同样是你明确说过的旧条目、消息时间晚于旧条目时，按旧版本号原子替换并记录被替换条目；其余冲突照旧待确认。
+memory_curator_auto_promotion_policy: "conservative_v1"
+# 普通教训晋升为长期记忆所需的最少独立观察次数。
+memory_lesson_min_occurrences: 2
+# 已接受的教训晋升为 HOT 热点教训所需的最少独立观察次数。
+memory_hot_min_occurrences: 3
+# 已接受的教训连续未被活跃或待审方法引用多少天后可静默归档；0 表示不自动归档（范围 0-3650）。
+# 正式归档后仍保留可审计与恢复链路，不影响永久长期记忆，保存后立即生效。
+memory_lesson_archive_days: 15
+# USER.md 周期性做梦整合（Dreaming Consolidation）的条目数触发阈值；当 USER.md 条目数超过该值且宿主空闲时触发，0 表示关闭条目数触发（范围 0-10000），保存后立即生效。
+user_profile_dream_entry_threshold: 70
+# USER.md 周期性做梦整合的 token 估算触发阈值；当 USER.md token 估算超过该值且宿主空闲时触发，0 表示关闭 token 触发（两项均为 0 时关闭自动整合，范围 0-200000），保存后立即生效。
+user_profile_dream_token_threshold: 5000
+# 用户明确引用且同轮成功read_file的任务/规则文件，最多附多少字符摘录给记忆整理模型；0关闭关联。
+# 只使用已经核验的工具归档，不重新读取源文件；摘录仍受单批总字符预算限制。
+memory_curator_task_file_evidence_max_chars: 4000
+# 同一指令跨多个前台用户线程广播时的去重窗口（秒）；0关闭，单线程重复和自动化来源不合并。
+memory_curator_cross_thread_dedupe_window_seconds: 600
+# 是否在其它会话下一轮请求尾部，提醒已经正式晋升的最新偏好/工作规则/HOT；同一线程同一版本只提醒一次。
+# 关闭不会消费未见通知；提醒不改冻结的system记忆前缀，也不绕过原晋升安全门。
+memory_rule_notices_enabled: true
+# 每轮增量规则提醒正文的字符总预算；默认1200，完整规则继续以正式记忆/画像仓库为准。
+memory_rule_notices_max_chars: 1200
+
+# 是否自动持久化运行归档、恢复事实和 task workspace。
+# 该字段不把普通 user/assistant 正文写入正式 long_term；完整对话由 ConversationStore 掌权，
+# Daily/Candidate 只由统一 Memory Curator 生成。
+auto_save_memory: true
+# 记忆语义召回（检索拓宽 #1，默认 false=现状纯关键词）：开后记忆召回在关键词外加一路语义向量召回、
+# RRF 融合，治"换词就召不回"。向量只存各 owner 自己 home 本地文件（零依赖、不碰共享向量库、按用户隔离）。
+# 需配嵌入服务 embedding_model_profile（见“嵌入服务”一节，与工具语义检索共用）；没配自动只走关键词，不崩不退化。
+# 全局设置（所有用户共用），常用入口：/model → 选择模型 → 向量模型（IM：/model vector），选中会同时打开本项、关闭会同时清空档案；
+# 重启 Gateway 后生效。向量文件 memory_vectors.json / memory_text_vectors.json 在各 owner 的 memory/long_term 下，权限 600、目录 700。
+memory_semantic_recall: false
+
+# Memory 新架构安全配置（第一版骨架）：
+# - 这些字段先定义“开关、等级、保留天数和规则路由模式”，具体 hook/routing 业务后续再接。
+# - 如果用户乱填 abcd、乱码、脚本片段、负数或越界数字，程序会自动回到默认值，不会崩溃。
+# - memory_rule_auto_read_limit 表示每轮最多自动读取多少条规则正文；0 表示不自动读取。
+# - compact 提前提示优先读取当前模型后端暴露的真实上下文窗口；拿不到时按 128K 估算（见 model_context_window_tokens）。
+# - memory_compact_auto_trigger_percent 控制上下文使用到多少百分比时自动 compact：
+#   不写默认 90；0 表示 100；乱填回默认；大于100 => 100；小于50 => 50；50-100 => 按填写值。
+#   经 user_config 自助修改时只接受 50-100，恢复目标只接受 25-80，绝对上限接受 0 或正整数，与运行时一致，接受的值一定原样生效。
+# - memory_compact_auto_trigger_max_tokens 是触发线的绝对 token 上限，与上面的百分比取小；默认 300000，0 表示不封顶。
+# - memory_compact_recovery_target_percent 控制 compact 后的健康目标：默认 60，范围 25-80；
+#   运行时会优先收敛到“触发线 - 一段完整近期尾部预算”以内；若固定提示/工具上下文使该目标不可达，
+#   但候选已经低于真实触发线，仍提交这一代，避免慢模型反复生成并丢弃同一份有效摘要。
+# - 主代理、子代理和手动 /compact 都显示真实生命周期动画；阶段间只转圈，不按等待时间虚构百分比。
+# - 保存型运行默认执行非破坏性 apply + auto resume + guard；save=false 时只生成计划，不写入 compact apply。
+# - 自动 compact 续接有绝对深度硬顶（内部具名常量，不再暴露为配置项，防无限续跑 H2）；未达硬顶时只要 compact 包可恢复就继续同一任务，不会因普通任务缺少验收/测试备注而停车。
+# - 运行中 raw archive 和 runtime_fact 是 compact/resume 的基础事实源，随持久化运行默认启用，不提供单独关闭开关。
+
+# 会话存档记多细（0-3，默认 3）：每次运行结束、子代理收尾时都按这一个级别存档，供以后恢复和回查。
+# 3 = 只存最小恢复快照（最省磁盘，一般就用它）；2 = 摘要加关键事件；1 = 去掉大块工具展示数据；0 = 尽量全量。
+# 只有排查问题需要更完整的历史时才调小；乱填会退回 3。
+memory_archive_level: 3
+# 运行中每轮工具归档实时事实时最多扫描多少条近期测试调用（默认 20；0 = 跳过实时测试提取以降低长任务开销）。立即生效。
+memory_runtime_fact_recent_tests: 20
+# 子代理运行失败时是否自动留一份恢复快照。
+# 它用于事后排查和恢复任务上下文。
+# 如果你不希望这类快照占用磁盘，可以关掉；但关掉后子代理失败时就少了一份可回查的现场记录，后台归档与对话记录不受这个开关影响。
+memory_hook_enabled: true
+# 长期规则（教训）怎么用，默认 soft，一般不用改：
+# - soft：问题命中规则索引时提醒模型，并自动读少量规则正文（条数见 memory_rule_auto_read_limit）。
+# - strict：命中的规则必须先读原文件再动手，适合规则很关键、必须照做的场景。
+# - off：完全不做规则路由（旧键 memory_rule_routing_enabled: false 就等于这里写 off）。
+memory_rule_routing_mode: "soft"
+# 每轮最多自动读取几条长期规则或教训的正文。
+# 规则很多、上下文容易被占满时可以调小，希望模型拿到更多规则细节时可以调大；设为 0 表示完全不自动读取正文，只保留命中的提示。
+memory_rule_auto_read_limit: 3
+# 要不要自动往本轮提示里加“恢复线索”（以前运行的归档和任务事实），默认 off：
+# - off：不自动加（默认），普通对话不会因为恢复检索变慢。
+# - trigger：只在消息里带 run/request/subagent/gwreq 这类结构化编号时才加；“继续、上次”这类说法不触发。
+# - always：每轮都尝试加，适合专门做恢复/排障的会话。
+# 偶尔需要时单次运行加 --resume-context 就行，不用改这里。
+memory_resume_auto_context_mode: "off"
+# 自动压缩的四级比例：管理员强制 > 当前会话 > 用户默认 > 此管理员默认，默认80，实际范围50..95。
+# 实际触发 tokens 由比例、memory_compact_auto_trigger_max_tokens 及可证共享窗口容量共同决定；
+# memory_compact_trigger_tokens 不是另一项可写设置。强制比例也不能覆盖物理容量，修改比例沿既有分层策略生效。
+memory_compact_trigger_percent: 80
+# 管理员全局强制开关；开启后用户和会话覆盖不能改变生效比例，运行覆盖层不得解除。
+# 同一管理员配置源也识别 admin_force_compact_trigger_percent / memory_compact_admin_forced，任一true即强制。
+force_compact_trigger_percent: false
+# 会话闲置自动压缩容量门，相对于当前生效压缩阈值窗口（配置或会话覆盖）的比例，默认60%，限制0..95；0关闭。
+memory_compact_idle_trigger_percent: 60
+# 距最后真实用户发言静默多久才尝试闲置压缩，默认2小时；0关闭，启用时最短60秒。
+memory_compact_idle_seconds: 7200
+# 压缩摘要等待期间每隔多少秒更新已覆盖进度和真实耗时；0关闭，不增加模型请求或伪造进度比例。
+memory_compact_progress_heartbeat_seconds: 5.0
+# 每拍最多检查的会话数，默认2；0关闭扫描，不迁移会话模型选择。
+memory_compact_idle_max_per_tick: 2
+# 自动压缩触发线的绝对上限（单位 tokens），和上面的百分比取小：实际触发线 = min(模型窗口 × 百分比, 这个数)。
+# 显式 0 表示不启用绝对封顶；默认300000。模型窗口很大（比如 1M）时百分比最低也只能压到 50%（50 万），
+# 长期运行的后台线程会在几十万 token 之间跑很久才压缩，几个线程并发时容易顶住服务商的每分钟 token 上限；
+# 这种情况可以填一个绝对值（例如 250000）让压缩提前发生；压缩后的健康目标按同样比例下调（触发线 × 恢复百分比 ÷ 触发百分比，
+# 30 万时是 20 万）。填的值不低于“模型窗口 × 百分比”时不起作用。改完需要重启 Gateway 才生效。
+# 默认 300000：窗口 33 万以下的模型按百分比先触发，不受影响；1M 级窗口不再拖到约 90 万才压缩（09-29 429 事故的形状）。
+# 显式写 0 表示不启用绝对封顶；乱填、负数会回到默认 300000。已配置共享总窗口时还会预留摘要输出、2048安全余量和4096尾指令规划余量。
+memory_compact_auto_trigger_max_tokens: 300000
+# 自动压缩后的历史收缩目标百分比。
+# 只有当你的模型窗口特别大、或压缩后仍频繁再次触发压缩时，才需要调低它压得更狠；调高会更保守、保留更多历史，但可能很快又触发下一次压缩。
+memory_compact_recovery_target_percent: 60
+# 压缩摘要输出预留（tokens，含思考），默认16384；准入、尾部分区、发送和记账共用一个实际值 C。
+# 0 优先继承常规天花板：显式共享窗口且能计量时可继承原始 max_tokens，否则继承旧四分之一窗口上限。
+# 正值在可用尾项降档或 chat_template 关闭思考时取 min(本值,常规天花板)，如本地模板模型可设 4096；
+# 不支持降档或留空/auto/off 时沿用旧输出预留，记录 downshift_unavailable/downshift_disabled，绝不暗中改成4096。
+# 尾部更新 off 时使用请求级低档；auto 且仅新增尾部项被精确400拒绝时，仅撤掉该尾部项并保留原请求/线程思考强度重发，C 不因此变大。已关闭思考的请求保持关闭。
+# 准入用完整校准输入加 C 和2048工程余量；16K/低档不保证摘要完整，严格截断仍拒绝并保留原文。
+# 缓存是否命中及真实摘要质量需要供应商观测，不能由本地规划保证。修改后按参数中心标注的重载时机生效。
+memory_compact_summary_max_output_tokens: 16384
+# 服务端压缩：true 时，后端声明支持的模型（目前是 ChatGPT 订阅登录的 gpt-6 系列 Responses 接口，和官方 Codex 同一路线）
+# 压缩不再自己发摘要请求，而是在主请求末尾放一个压缩触发项，由服务端返回一个不透明的压缩项（2026-10-08 真机：4.5 万历史
+# 11～14 秒、输出 152 token、前缀全命中；之后每轮只带压缩项约 154 token）。换到读不了压缩项的模型（MiniMax、DeepSeek 等）
+# 时程序自动从归档原文重新做一份文字摘要，不丢上下文。false 或后端不支持时走原客户端摘要。改完需要重启 Gateway 才生效。
+memory_compact_remote_enabled: true
+# 压缩摘要思考档位 memory_compact_reasoning_level（不是新的 memory_compact_reasoning_effort），默认low；
+# 留空/auto/off 沿用会话档位，不把 off 重新解释为关闭思考。目标必须能由当前模型的控制方式/档位声明表示。
+# 模型档案字段 model_reasoning_update_items 默认auto：合适的 Responses 请求优先在冻结历史后、摘要指令前追加低档项；
+# 仅新项类型的精确400结构化拒绝允许一次撤掉该尾部项并保留原请求/线程思考强度重试，负能力只记本后端实例。off 直接请求级低档，on 严格拒绝不回退。
+# 该档案字段由 /model 管理，参数中心只读展示（writable/user_editable=false），普通 user_config 不改写模型档案。
+# 其它协议（DeepSeek/Anthropic/OpenAI Chat）：复用主对话前缀的压缩请求（同工具+auto）保持会话档位，换档会换缓存分区、整段不命中；
+# 本来就不带工具且 tool_choice=none 的压缩请求（分段摘要、回合中无前缀摘要、闲置维护摘要）不复用任何前缀，目标能真实表示时用请求级档位/预算；
+# 会话档位已不高于目标或已关闭思考时保持原样；仅 thinking.enabled 不是降低预算的证据。
+# 不改会话原来的档位；后端/档案重建清除能力 memo，修改压缩档位按参数中心标注的重载时机生效。
+memory_compact_reasoning_level: "low"
+# 单次 run 内自动 compact 后允许续跑的最大深度硬顶（默认 50；0 = 不限制）。立即生效。
+memory_compact_auto_continue_max_depth: 50
+# compact 续跑时对卸掉的“中段历史”做一次 LLM 语义摘要：
+# - 续跑靠 carried archive 记录逐条重建工具历史；默认会对中段记录调一次摘要模型，用一条语义摘要
+#   折叠中段、原样保留首尾，把机械截断换成“这段做了什么/学到什么”的叙述，长任务续跑少丢上下文。
+# - 这是纯增强：不碰 raw archive / runtime_fact / work_state / artifact 等事实源。text 协议读取该投影；
+#   native 跨进程续跑把它装成一条 CompactionSummary handoff，不伪造旧工具对、不推进 compact generation。
+# - enabled=false 完全关闭（走纯机械重建）；摘要异常、供应商超时或无可用后端时静默回退机械重建。
+# - 不再另起一个无法取消的摘要线程计时器；慢模型沿用统一模型传输的首包和流空闲超时。
+memory_compact_semantic_summary_enabled: true
+
+# 含图片/视频历史的压缩策略（设计见 docs/design/COMPACT_MEDIA_POLICY.md）：
+# - auto：默认。旧附件在压缩时降级为"[附件引用 sha256 前缀 / 文件名 / 大小]"文字块，只摘要文字；
+#   模型视觉能力事实（档案声明或结构化探针）接入后，支持视觉的模型才会把含图轮次随图摘要。
+# - archived_refs：固定走归档引用，不探针、不随图摘要。
+# - off：保持旧行为——从首个媒体回合起保护全部后缀不摘要，会话容量等于窗口减去图片之后的全部内容。
+# 附件原件与 canonical 历史在任何策略下都不删；需要重看旧图时重新添加同一附件即可。
+# 视觉能力事实只来自两处：模型档案的输入模态声明（/model 表单"输入模态"，运行时为 model_input_modalities），
+# 或未声明时宿主发起的一次结构化探针（8×8 纯色图 + 结构化工具回答，进程内缓存）；模型口头说"能看图"无效。
+compact_media_policy: "auto"
+# 压缩摘要末尾的“原话备份”（Exact Conversation Landmarks）最多占多少 token：
+# - 用户原话优先、最新优先，放不下的那条保留开头和结尾、截掉中间并写明原长度，每条都带消息编号；
+# - 实际上限取本值与模型窗口 10% 中较小者（最少 500），窗口越大能留的原话越多；
+# - 放不下的用户消息编号列在备份段末尾，模型可用 session_search 按编号读回全文；
+# - 候选超出压缩恢复目标时会自动缩小备份，不会因为备份让压缩失败；
+# - 0 表示不附原话，只保留被省略消息的编号与回查说明。
+# - 默认 4000：压缩后 5 块布局的块 3 宿主硬锚点里，原话备份按锁定方案限在 2K–4K（#208 决策 1），取上沿。
+compact_landmark_max_tokens: 4000
+# 压缩摘要末尾是否附“原文回查说明”：被压缩的原话仍完整保存在会话记录里，模型可用
+# session_search(message_id=..., offset=...) 分段读回，或 current_thread=true 在本会话内检索/浏览。
+# 只在本 agent 注册了 session_search 时附上；关闭后只是不提示，session_search 本身照常可用。
+compact_recall_hint_enabled: true
+
+# 沙箱额外可写根（任务 work/output 之外），全局配置、对所有用户生效；测试共享工作区等场景配置。属于安全边界，模型不能改。
+additional_write_roots: []
+# 额外动态 prompt 文件：构建提示词时按顺序读取并拼进系统提示，builtin: 前缀指随包内置文件；隔离范围的子代理不读。
+# 会改变代理的指令，属于安全边界，模型不能改。
+prompt_files:
+  - "builtin:prompts/default.md"
+
+# my-agent 改自己代码用的开发工作树（git 工作树的绝对路径，建议独立分支）。
+# 只在本机管理员开启 Full Access 时写进提示词：开发工作树约定在固定前缀，当前运行代码路径在动态尾巴（只读参考），用户要它改自身功能或修 bug 时
+# 去这个目录改、跑测试、提交到该分支，由集成者审核合并部署。目录不存在或不是 git 工作树时不写。
+# 空表示不启用，提示词不变。这只是工作约定，不额外授予写权限（写权限仍看 Full Access）。
+self_dev_worktree: ""
+
+# 保护正在运行的 my-agent 安装目录：开启时任何代理、任何模式（包括 Full Access）的文件工具与命令都不能写它，
+# 部署是唯一的更新方式。安装目录按进程事实认定：在虚拟环境里运行就保护整个环境；装在系统 site-packages 时只保护
+# agent 包目录；从源码检出直接运行时不保护。只在调试安装本身时才关闭。
+protect_running_runtime: true
+
+# 子代理配置
+# - 子代理默认应该像“不同职责的主代理”一样能独立干活。
+# - 角色模板只追加职责，不应该拿掉基础读写、汇报和任务目录内执行能力。
+enable_subagents: true
+
+# 同一根会话树同时最多保留多少个未结束子代理；不同 TUI/根任务互不占槽。
+# 对照 会话运行时 AgentControl：容量属于 root session，不由 owner 历史账本全局占用。
+# 默认允许按 8 个独立职责一次铺开；终态 child 释放槽位，历史累计数量可以超过 8。
+max_subagents: 8
+# 可选的更严格当前任务上限；0 表示不在 max_subagents 之外再收紧。
+task_max_subagents: 0
+
+# 子代理运行账本目录。
+# - 默认空值表示写入当前 owner home 的工作区运行目录。
+# - 用户明确填写路径时，按填写路径落盘。
+subagent_workspace: ""
+# 配置层给子代理预设的可用工具清单。
+# 用来收窄子代理能用的工具范围。
+# 一般留空即可，只有你想统一限制所有子代理只能用某几类工具时才需要填；留空或空列表表示不在配置层额外限制（运行时和预设仍会各自收口）。
+# 填写时可以写成一串用逗号分隔的工具名，也可以写成列表。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+subagent_allowed_tools: []
+
+# 子代理角色模板目录。
+# - [] 表示自动使用工作区 .agent/subagents/roles（如果存在）+ 内置模板。
+# - 模板只影响职责和检查重点，不应让代理失去基础读写/汇报能力。
+subagent_role_template_dirs: []
+# 0 表示不再设置一份重复的“单次创建”默认上限；实际批量仍受 max_subagents 可用槽位约束。
+# 部署方若要更小批次，可显式填写正整数。
+subagent_hierarchy_max_children_per_tool_call: 0
+# 一个运行被接管产生的链条最多能有多深。
+# 到达上限后系统会拒绝再创建新的接管运行。
+# 平时不用改；只有当你担心自动接管会一直往下套、想强制收口时才需要设一个正数。
+# 填 `0` 表示不设深度上限，也就是允许一直接管下去。
+subagent_takeover_chain_max_depth: 0
+
+# 子代理调试追踪等级。
+# - 0: 默认关闭
+# - 1-2: 记录生命周期、调度、验收等 refs-only 信息
+# - 3-5: 逐步增加 prompt/tool/response 预览或完整细节，建议只在真实 E2E 排障时开启
+subagent_debug_trace_level: 0
+
+# 自学习（默认开启）：开启后后台总结主任务，子代理经验仅随结果交给主代理，并按策略执行生命周期维护与候选审核。
+# 开关、模型理由及自动维护都不能代替用户审批边界；已固定或明确在用技能不占活跃上限且受保护。
+# 用户可通过 /skills learned proposals 查看，按候选编号和修订确认/拒绝；历史子代理候选沿 /skills proposals。
+# 会额外消耗受每日预算限制的模型调用，候选保存前脱敏并经过原解析和guard；保存后立即生效。
+enable_self_learning: true
+# 按当前owner/run只读聚合已有能力与边界目录；不读取正文、不授权限、不发网络，关闭后不注册工具及指引。
+enable_self_map: true
+
+# 自动总结 Skill 的触发与预算（只在 enable_self_learning 为 true 时生效）：
+# - self_learning_min_tool_rounds：本轮工具轮数达到它才登记学习请求，最小 1。
+# - self_learning_daily_limit：每个 owner 每天最多发几次总结调用；0 表示不限。
+# - self_learning_max_skills：活跃自学技能槽位上限（默认 50；0 表示不限，已固定/待审/在途/显式引用豁免）。
+# - self_learning_timeout_seconds：单次总结调用的超时秒数，最小 10。
+self_learning_min_tool_rounds: 6
+# 每天最多自动把任务总结成技能的模型调用次数。
+# 只有当你嫌它太费模型调用、或反过来觉得总结不够及时想放宽时才需要改。
+# 填 `0` 表示不限次数。
+self_learning_daily_limit: 20
+# 同一部署全部owner每日自学模型调用总上限（UTC），失败调用也计数；0不限，避免大量owner各自绕过总成本预算。
+self_learning_global_daily_limit: 2000
+# 活跃自学技能新建与恢复槽位上限（默认 50）；已固定、待确认、在途及明确引用技能豁免不计入占位。
+# 只有当你希望调大或放开自学技能总数上限时才需要改。
+# 填 `0` 表示不限；它只管新建/恢复上限，已有技能的更新不受这个数影响。
+self_learning_max_skills: 50
+# 默认常用目录最多展示的自学Skill数；不影响完整搜索、显式读取或持久保存。0表示不限制。
+self_learning_recommended_limit: 50
+# 常用推荐目录预留给探索/未稳定自学技能的比例（0-100 百分比，默认 20）；0 表示不预留探索名额。
+self_learning_recommended_explore_percent: 20
+# 候选技能或同源方法自动去重合并的相似度阈值（0-100 百分比，默认 70）；0 表示关闭相似度自动合并。
+self_learning_merge_similarity_percent: 70
+# observe只观察不自动写盘；autonomous在引用完整且仍属托管时允许可恢复合并、3+hurt_count质量退场与冷藏/归档/清理。
+self_learning_maintenance_mode: autonomous
+# 冷藏空闲秒数，0关闭对应动作；默认7天（604800秒），仅在autonomous且引用完整时生效，保存后立即生效。
+self_learning_cool_seconds: 604800
+# 自学技能连续闲置多少秒后可归档；0关闭闲置归档（不影响质量退场），默认15天（1296000秒），保存后立即生效。
+self_learning_archive_seconds: 1296000
+# 已归档自学技能从 archived_at 起算的保留宽限与清理秒数；0表示永久保留（不过期不删除），默认15天（1296000秒）。
+self_learning_evict_seconds: 1296000
+# 是否让已完成的后台/定时任务也提交学习请求；默认关闭，开启仍受同一日预算与候选确认。
+self_learning_include_background: false
+# 自主维护且引用完整时，未被引用方法保留最近修订数；当前激活版另保留，固定/在途/监控方法历史不裁剪。0不限。
+self_learning_keep_versions: 5
+# 自动总结时单次调用模型最多等多少秒。
+# 超过就按这次调用失败处理。
+# 只有当你用的模型特别慢、总结经常卡到超时，或反过来想让它更快放弃时才需要调整，并且不能设得比最小允许值更低。
+self_learning_timeout_seconds: 180
+
+# 代理自助管理模型目录（默认开启）：
+# - true：主会话代理可用 manage_models 工具代替用户列出、新增、编辑、删除服务商和模型，切换当前会话或新会话默认模型，
+#   并做连通性测试；密钥只作为工具参数传一次，回执、归档和日志都不回显。删除服务商会经统一危险动作审批门，
+#   其余动作按当前 owner 的审批模式裁决；子代理运行里该工具不可用。
+# - false：不注册该工具，模型目录只能通过 TUI /model 手动维护。
+enable_model_profile_tool: true
+
+# 主模型只读检索长期记忆（默认开启）：
+# - true：主会话代理多一个 memory_search 工具。自动召回漏掉某个事实时，它可以按当前用户和本轮适用范围
+#   自己查一次正式长期记忆，拿到条目编号、类型、更新时间和最多 300 字的正文摘录，并看到这次走的是语义还是关键词检索。
+#   只读：不写、不删、不改记忆，结果不进自动召回，也不算一次“被用到”。开了语义召回时，每次调用多一次查询嵌入，
+#   范围内还没缓存过的条目也会顺带嵌入一次。子代理回合和记忆总闸关闭时不可用。
+# - false：该工具在当前运行中不可用，主模型只能看到自动召回注入的记忆。
+# 只能由你经 /settings 或配置文件修改，模型不能自己打开；改后重启 Gateway 生效。
+enable_memory_search_tool: true
+
+# 代理自助安排 Gateway 安全重启（默认开启）：
+# - true：本机管理员的主会话代理可用 restart_gateway 工具安排重启。Gateway 先停领新请求、等在跑的回合结束，
+#   再让新的副作用工具停在开跑前、等执行中的工具跑完，然后换一个新进程接班；停在半路的回合由新进程自动续跑，
+#   重启完成后会给发起的会话发一条“重启已完成、不要再次重启”的通知。普通用户和群的代理没有这个工具。
+#   安排重启不会再弹审批：只有本机管理员的主会话能看到并调用该工具（子代理、普通用户和群都没有）；需要人工把关时把本项设为 false，改用终端 my-agent gateway restart 或 /restart。
+#   先在共享排空期限内等待回合和后台片。到点时报告未结项，只有存在可核实恢复标记的后台工作可移交。
+# - false：不注册该工具；需要重启时由管理员在终端执行 my-agent gateway restart 或使用 /restart。
+enable_gateway_restart_tool: true
+
+# TUI 随 Gateway 升级原地切换（默认开启）：
+# - true：部署新版 Gateway 后，正在运行的 TUI 每隔几秒读一次 Gateway 状态文件里的 runtime_prefix；发现与自己不是同一安装，
+#   且当前没有进行中的回合、没有排队、没有待审批、输入框为空、没在看菜单/翻历史/看子代理时，在同一个终端里原地换成
+#   Gateway 同版的 my-agent：屏幕不退出、不闪回 shell，底部先显示“正在切换到新版本…”，约一两秒后以同一段对话继续，
+#   期间按下的键不会丢。正在忙时只在底部提示，等空闲再切。Windows 不支持原地切换，只提示重开。
+# - false：只提示，不自动切换（开发时从源码 venv 起 TUI 对着已部署 Gateway 调试可关掉）。
+tui_follow_gateway_upgrade: true
+
+# 用户身份配置
+# - user_id: 当前本地用户标识，默认为 admin
+user_id: "admin"
+
+# 多租户鉴权配置
+# 是否启用 Gateway 鉴权，默认开启。关闭要求多 owner 隔离关闭、没有 IM 配置，并且 HTTP 仅监听回环或关闭。
+# 由部署者修改；启用或关闭鉴权均需重启 Gateway。
+auth_enabled: true
+# 外部通道里被当作管理员的那个用户 ID。
+# 只有当你希望某个人在外部通道里也拥有管理员权限时，才需要改成那个人的用户 ID；留空会回落到内置的默认用户名。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+admin_user_id: "admin"
+
+# 安全检查里一个技能目录最多允许放多少个文件的上限。
+# 超过就会被标记出来提醒你。
+# 只有当你确实要收录文件数很多的技能时才需要调大。
+# 填 `0` 表示不设这个文件数上限。
+skill_guard_max_files: 50
+# 安全检查里一个技能目录总体积最多多大的上限。
+# 按目录内所有文件加总计算，超过就会被标记出来提醒你。
+# 只有当你确实要收录体积较大的技能时才需要调大。
+# 填 `0` 表示不设这个体积上限。
+skill_guard_max_size_kb: 1024
+
+# 子代理干活时出了临时问题（runner 出错或超时、输出格式解析失败、工具结果丢失、模型服务出错或超时）失败后，
+# 最多自动重跑几次，默认 1：
+# - 0 = 不自动重跑，失败后直接交给父代理决定；想多给几次机会就调大。
+# - 能力缺口、验收没过、通道断开这类问题不会自动重跑。
+# - 模型服务限流、断供这类临时供应问题另有更宽的重跑上限，不会因为这里设得小就被卡死。
+runner_failure_retry_limit: 1
+# 一批派工里最多同时跑几个子代理，默认 auto：不经 Gateway 时为 8；经 Gateway 时按本机容量画像派生
+# （至少 8，内存吃紧的机器会更少）。
+# - 写数字 = 这一批最多同时跑这么多个，其余排队；0 = 这一批不限制，有多少就同时跑多少。
+# - 经 Gateway 时，所有批次、子代理和孙代理等各层合计还受 gateway_global_inflight_limit 统一限制，超出的排队。
+#   机器或模型额度吃紧时调小，一般不用改。
+runner_concurrency: "auto"
+# 一次派工最多同时新启动几个后台子任务，已经在跑的也占名额。
+# `auto` 表示有多少任务就启动多少，`0` 表示不限制；机器资源紧张时才需要改成具体数字。
+runner_start_rate: "auto"
+# create_subagents 会由宿主自动启动并恢复 runner，模型不轮询或手动推进。
+# runner_start_rate 只限制每个调度切片启动多少个，剩余项由后台继续启动并以生命周期事件通知直接父级。
+
+# runner_timeout_seconds 控制单个 runner 的外层总时长保护：
+# - "off": 默认，不套外层总时长闹钟；长任务靠心跳、状态、取消/接管工具治理。
+# - "auto": 按任务文本和角色动态计算超时，适合压测或需要自动抢救卡死 runner 的场景。
+# - "120" 这类数字字符串：固定 120 秒。
+runner_timeout_seconds: "off"
+# 给不同角色的运行分别设定最长允许跑多久的对照表。
+# 平时不用填；只有当某一类角色（比如 root 或某个 worker 角色）经常跑太久，你想单独给它一个时限或干脆关掉时限时才需要设置。
+# 留空表示不给任何角色单独设限，所有运行统一听 runner_timeout_seconds；某一角色可以填秒数、填 `off` 表示这一角色不限制时长、填 `auto` 表示交回系统自动判断。
+runner_timeout_by_role: []
+
+# 主会话后台命令结束后主动通知，复用持久唤醒队列；关闭不影响 process_session 查询/长等待。
+background_process_notifications: true
+# 自动估算请求超时时允许的最小值（秒）；避免把超时压得太短、请求还没发完就中断。
+dynamic_timeout_min: 30
+# 自动估算请求超时时允许的最大值（秒）。
+# 只有合法任务确实需要跑更久、却被超时打断时才需要调大。
+# 口径：这个上限也参与压缩等辅助调用的流式总时限——那里的硬期限取
+# max(1800 秒, 首包预算 + request_timeout)，所以调大本项会同步放宽辅助调用的总时限，
+# 不会出现"配置放开了、辅助调用仍被 1800 秒截断"的情况。
+# 流式首包预算另受 model_first_event_timeout_max_seconds 封顶（设 0 时才沿用本项）。
+dynamic_timeout_max: 10800
+# 没有足够实测 probe 样本时输出吞吐的保守估计（token/s）：只决定非流式请求总预算；流式输出只受滚动 idle 和显式 /stop 约束。
+# 预填充吞吐先验（2000 token/s）、安全边际（2.0）与 probe 统计参数已是代码常量（agent_core/dynamic_timeout、model/call_monitor）。
+# 20 与 10800 秒上限可覆盖极慢场景；小请求仍按真实 token 估算，不会一律等待 3 小时。
+estimated_output_tokens_per_second: 20.0
+# 「模型速度画像」文件的路径。
+# my-agent 用其中的实测速度数据来估算每次请求该给多长超时。
+# 一般不需要改，只有你手上有自定义的速度画像文件、或想让它固定指向某一份数据时才设；留空则用缓存目录下的默认位置并回退到内置的经验估算。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+model_speed_profile_path: ""
+
+# Gateway 本地控制面（第一版）：
+# - gateway 是后台常驻外壳，chat/TUI 后续会作为客户端 attach。
+# - 第一版先用本地文件管理状态：pid、heartbeat、state、stop request 和日志。
+# - 调整这些配置后，重启 gateway 即可生效；任务状态仍保存在 subagent/task 账本里。
+# - 留空时固定落在 owner workspace/runtime/services/gateway；多个不同 cwd 的 TUI 共用这一处。
+# - 显式绝对路径原样使用；显式相对路径以 owner workspace 解析，不以启动 TUI 的 cwd 解析。
+
+# 规模 worker 的 owner 快照锁策略。full（默认）与 delta_compat 都保留 PG advisory 锁；delta 仅使用租约行。
+# 三种模式统一使用代次清单与温缓存变更流，不再每轮全树扫描；须先应用 migration 13，再升级 worker。
+# 只有 Linux inotify + Watchman cookie 提供完整增量证明；冷缓存、丢事件、过期游标及其它平台显式完整校对。
+scale_owner_snapshot_mode: full
+# Gateway运行目录；留空使用当前owner规范工作区，显式相对路径也按该工作区解析。
+gateway_workspace: ""
+# 停止或重启后台服务时最多等它多久自己退出（秒），超时就强制结束；默认 5 秒。
+# 停止时会立即中断在跑的回合并保存现场，未做完的回合在 Gateway 下次启动时自动续跑，一般不需要调大。
+gateway_stop_timeout: 5
+
+# gateway 本地消息入口。
+# 这几个配置控制 `my-agent gateway ask/result` 这一层。
+# 当前还没有 HTTP/WebSocket 服务，先用本地文件队列：
+# - requests/pending：新请求，相当于收件箱。
+# - requests/processing：gateway 正在处理的请求；如果进程崩溃，重启会退回 pending。
+# - requests/done：处理完的请求原件，方便排查。
+# - responses：模型响应，`gateway result <request_id>` 读取这里。
+# - gateway_requests.jsonl：一行一条审计日志。
+# gateway_request_timeout 是 CLI 等待结果的默认时长，单位秒；交互 chat
+# 把它作为连续无请求租约/流式活动的等待窗；TUI 超窗仅提示并继续观察同一请求，
+# 页面退出只停止本地观察，不取消服务端任务。plain/一次性等待仍在超窗时返回。
+gateway_request_timeout: 300
+# gateway ask 两层限流：
+# - gateway_user_inflight_limit：每用户同时在飞上限（"小坑"，防一个用户独吞把别人饿死）。
+# - gateway_global_inflight_limit：全局同时在飞上限（"大坑"，高天花板；超出的留在 pending
+#   排队，不拒不崩）。两个都是先设的限制值（不是吞吐目标），按机器/模型承载力调。
+# - gateway_processing_timeout_seconds 用来判断 processing 请求是否已经卡死。
+# - gateway_request_max_attempts：processing 租约实际卡死的累计失败上限，默认 2 即首次重排、再次卡死归档 failed。
+#   服务重启接续同一回合不占失败次数；旧 attempts 只记执行代次。0 表示不卡死次数上限，未知副作用门不放宽。
+# 每个用户同时处理的请求上限，默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值128；派生 max(128, 全局在途/4)）；也作为单用户在 gw-exec 执行池与事件中心每个主题的并发/订阅上限，超出请求仍排队。
+gateway_user_inflight_limit: auto
+# 后台服务同时最多处理多少个请求（所有会话加在一起），默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值500；派生 clamp(16×CPU, 500, FD预算/4)）。
+# 一般远远用不到；显式整数超过 FD 预算时按 FD 预算截断并在 /status 写明理由；想限制资源占用时才需要调小。
+# 同一个数也是 gw-exec 执行池最大线程数（min(全局在途, max(8×CPU, 单用户在途, HTTP请求线程数))）的上界、Gateway 里同时在跑的后台子代理总数上限，以及后台派工批次的工位数。
+gateway_global_inflight_limit: auto
+# Gateway 工具子进程准入上限，0 按有效 CPU 与可见内存自动计算。正整数由部署者设置，最高使用可见内存的 40% ÷ 256 MiB 向下取整（至少 1）。
+# 无法读取内存上限时只允许收紧。超过自动容量的配置在内存余量不足时暂停新增子进程；保存后重启 Gateway，生效值见 /status 的容量画像。
+gateway_subprocess_concurrency: 0
+# Gateway 待领请求的准入容量，四个上限分别用 0 关闭。字节上限按已准入的待领请求合计算。
+gateway_inbox_owner_pending_limit: 32
+# Gateway 全局已受理待领请求数上限，单位条；默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值128；派生 max(128, 全局在途/2)）；0 关闭该上限，重启加载。
+gateway_inbox_global_pending_limit: auto
+# 每个 owner 的已受理待领请求合计字节上限；0 关闭该上限，重启加载。
+gateway_inbox_owner_pending_max_bytes: 16777216
+# Gateway 全局已受理待领请求合计字节上限；0 关闭该上限，重启加载。
+gateway_inbox_global_pending_max_bytes: 67108864
+# 待领请求移出队列后，独立等待归还入队账本容量的秒数，范围 0.001..2。重启 Gateway 生效。
+gateway_inbox_ledger_return_wait_seconds: 0.12
+# Gateway同时在途的不同Owner数量上限；0表示跟随owner_agent_pool_max_agents。
+gateway_owner_inflight_limit: 0
+# 显式诊断：启动前或原服务tick热启追踪，SIGUSR1输出位置/计数；默认关闭，热启只覆盖后续分配。
+# 追踪和全堆分配快照有额外CPU/内存开销；top条数只限制输出，不限制采集成本，不含对象正文。
+# free-threaded运行时仅输出RSS/GC/池计数及明确不可用原因，不启动或采集分配追踪，也不接管外部追踪。
+enable_gateway_memory_diagnostics: false
+# 一个请求开始处理之后，超过这个秒数还没结束就认为它卡住了（可以被重新安排）。
+# 正常请求远快于此；如果你有跑很久的合法任务被误判成卡住，可以调大。
+gateway_processing_timeout_seconds: 900
+# 一个请求失败后最多尝试几次（含第一次）。
+# 上游不稳定时可以调大，但重试也会消耗用量。
+gateway_request_max_attempts: 2
+# 后台主代理车道对没有任何待办信号的空闲 owner 采用指数退避检查的最大间隔秒数（0 表示不退避，每拍都查）。
+background_idle_owner_max_backoff_seconds: 10.0
+# 前台用户主动发新消息时，若上一轮异常中断留下未确认（unknown）的副作用操作，是否自动登记为待核实并继续本轮（同时提醒模型先核实外部结果）。设为 false 则恢复手动 /recover 阻塞。
+foreground_unknown_auto_recover: true
+# Full Access 模式下对同一宿主其它 owner 目录的沙箱挂载方式：
+# - "read_only"（默认）：将 owners 根目录作为单条只读挂载、仅放开当前 owner 可写，消除多 owner 场景下每条命令数百个挂载点的固定沙箱开销。
+# - "isolate"：逐个把其它 owner 目录挂载为空 tmpfs 完全隐藏。
+sandbox_full_access_other_owner_homes: "read_only"
+# 模型接口临时故障（响应流未完整结束、自动重试总时长用尽）导致回合失败时，自动重排续跑的最大次数。
+# 0 表示关闭；每个请求跨 Gateway 重启累计，用满后按失败收口（发“继续”可以手动接着做）。
+# 只对未收到不可重放副作用的失败生效：重排从已落盘历史继续，不重放工具。
+provider_transient_turn_resume_max_count: 2
+# 回合级供应商瞬态自动续跑的延迟阶梯（秒列表），依次对应第 1 次与后续重排等待；修改后重启生效。
+provider_transient_turn_resume_delays_seconds: [30.0, 120.0]
+# 单次执行槽内允许等待供应商退避的累计秒数上限；0 表示不在槽内提前让出执行槽，由槽内走完阶梯退避。
+provider_in_slot_backoff_max_seconds: 180.0
+# 后台会话全局线程池上限，默认128；不同 owner 和不同 thread 都可并发，同 thread
+# 仍由持久 run claim 保证单飞。超出的会话留在持久队列，不丢弃。重启 Gateway 后生效。
+background_owner_workers: 128
+# 普通用户每个 owner 同时运行的后台会话上限，默认2；避免单个用户占满全局模型池。
+# 调大会增加并发模型请求，仍受全局线程池上限约束；重启 Gateway 后生效。
+background_threads_per_owner: 2
+# 管理员 local/main 同时运行的后台会话上限，默认64；不改变普通用户上限。
+# 同样受全局线程池上限约束，调大会增加并发模型请求；重启 Gateway 后生效。
+background_admin_threads_per_owner: 64
+# per-owner 作用域 agent 实例池上限（有界 LRU，超出逐出最久未用）。多用户高并发时按
+# 常驻活跃用户数调；每个实例含独立 home/记忆/local_store 句柄。
+# 默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值128；派生 clamp(0.15×内存÷64MiB, 128, 2048)）；Gateway不同Owner在途上限为0时自动跟随此值。保存后重启Gateway生效。
+owner_agent_pool_max_agents: auto
+# 用户实例连续空闲多久后释放（秒，0=关闭）；在途执行或持久任务/唤醒仍保留。
+# 身份、会话、记忆保存在磁盘；新消息按需重建。被动状态轮询不延长空闲时间。
+# 同时作为事件中心主题的空闲逐出时间。
+owner_agent_idle_seconds: 60.0
+# 默认由解释器回收循环引用。需要时可在维护车道显式做完整 GC，保存后重启 Gateway 生效。
+owner_heap_trim_full_gc: false
+# 堆归还允许占用的时间比例，范围大于 0 至 1，默认 0.01（1%）。
+owner_heap_trim_max_duty_ratio: 0.01
+# 是否启用 owner 激活代次栅栏。激活时代次总是加 1 并记录在认领上；true 时带旧代次的认领与终态写入被拒绝（STALE_OWNER_EPOCH），为迁移和故障转移做准备；false 时只记录不拦截。改文件后下一次终态写入即生效，不用重启。
+owner_epoch_fence_enabled: false
+# 会话 Actor 调度线程数，0~64。0 表示关闭，stop/steer/受理沿用原锁路径；大于 0 时每个会话一个邮箱，控制消息先于新提问处理。改动需重启 Gateway。
+conversation_actor_workers: 0
+# 用户显式添加的图片/视频：单条消息原始附件总字节上限与数量上限。
+# 历史仅保存引用；同一字节上限也约束每次模型请求，较旧附件超预算时只发归档引用。
+# 模型和接口仍须支持对应模态，不自动换模型。
+input_media_max_bytes: 16777216
+# 一条消息里最多能带几个图片或视频附件（TUI `/attach`、拖入，或飞书原生图片输入）。
+# 一般不用改；单个文件的大小上限另由 input_media_max_bytes 控制。
+input_media_max_files: 8
+# 飞书原生图片进入模型前实际解码的累计像素上限；动图逐帧累计，默认4000万像素。
+# 同时最多检查256帧，不启动外部图片解释器；超限明确拒绝，不丢掉图片继续回答。
+input_image_max_pixels: 40000000
+# owner retention 后台扫描间隔（秒，0=关）：每拍只扫 owner_agent_pool_max_agents 个
+# 规范 owner home；每个 owner 仍由 retention.json 的 maintenance_interval_seconds 日级节流。
+# 候选年龄由各owner retention.json 的 rejected_candidate_days 控制（默认30天；不是AgentConfig同名参数）：
+# 清理超过期限的全部非promoted状态，包括pending_review、approved但未晋升、blocked_*、observed、rejected、expired、superseded；
+# 保留版本绑定墓碑，不把陈旧候选清理等同于删除正式记忆。
+# 该控制器只读结构化状态并执行清理，不创建 Agent、不调用 LLM。
+# 同时作为常开定时器的一致性兜底扫描与墙钟重采样间隔。
+owner_maintenance_scan_interval_seconds: 60
+# 引用核验连续停滞达到本片数后，等到该 owner 的下一正常维护周期再核验。按部署配置加载。
+owner_maintenance_pin_stall_retry_count: 3
+# 磁盘级 owner 唤醒发现整轮扫完后的休眠间隔（秒），30~86400，默认 120 与原行为一致。定时器提示常开，到期唤醒不靠这轮扫描，可调大（Cell 模板为 1800），扫描只做一致性兜底。改动需重启 Gateway。
+background_owner_wake_rescan_seconds: 120
+# CLI/TUI 等待 Gateway 就绪的最长秒数。TUI 会先显示连接状态再后台探测；默认 3 秒，
+# 避免 Gateway 未启动时让用户面对长时间空白或无响应。
+gateway_ready_timeout_seconds: 3
+# Gateway 安全重启（restart_gateway 工具、/restart）和离线更新共用排空期限。
+# 到期保留可核实的原恢复标记并报告剩余工作，新进程冷启动另计。保存后重启 Gateway 生效。
+gateway_restart_handover_timeout_seconds: 30.0
+# - gateway_restart_turn_wait_seconds 限制停领新请求后等待已有回合的阶段时间，0 直接进入下一段。
+# - gateway_restart_drain_timeout_seconds 限制等待执行中工具的阶段时间，0 使用共享排空期限的剩余量。
+# - gateway_restart_cooldown_seconds：两次安全重启之间的最短间隔秒数，0 表示不限。
+#   另有固定防循环：同一会话 10 分钟内最多安排 3 次重启。
+gateway_restart_turn_wait_seconds: 300
+# 计划重启模式：fast 使用短时安全交接，graceful 使用原回合/工具等待参数；更新停机不改用快速模式。
+gateway_restart_mode: fast
+# fast 副作用关口的排空预算秒数，必须为正数，不包含新进程冷启动；未知副作用保留原操作待核对。
+gateway_restart_fast_timeout_seconds: 2.0
+# 等待执行中工具的阶段上限，实际等待受共享排空期限约束。
+gateway_restart_drain_timeout_seconds: 600
+# 两次安全重启 Gateway 之间必须间隔的最少秒数。
+# 用来防止反复重启形成死循环；冷却期内提交的重启请求会被直接拒绝并提示正在冷却。
+# 只有你觉得重启太频繁或希望更快地连续重启时才需要调整；写成 `0` 表示不设冷却间隔。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+gateway_restart_cooldown_seconds: 30
+
+# HTTP 服务端口（gateway 守护进程用）
+# - 默认 8420
+# - 设置为 0 则禁用 HTTP 服务
+gateway_port: 18420
+# 多用户通道默认按每条请求的用户/channel 解析 owner，在该用户作用域的 agent（独立
+# home/记忆/数据/成本/审计）上跑。远程通道身份缺失或 owner agent 创建失败时拒绝请求，
+# 绝不回退到基础 agent 串户；本机 CLI 没有远程身份时仍走 local main owner。
+gateway_per_user_owner_scoping: true
+# 本地估算成本：daily 按已归属的用户和 UTC 日期持久化；memory 只累计进程内成本。
+# 由部署配置控制，重新启动后生效。
+local_cost_persistence: daily
+# IM 管理员身份：本机用 `my-agent admin-password set` 设置管理员密码后，管理员在飞书等 IM 与机器人的一对一私聊里
+# 发送 `/admin <密码>` 即把该私聊身份（渠道+用户ID 精确匹配）绑定为管理员：之后这个私聊按本机主用户 local/main 运行，
+# 需要确认的工具会在聊天里提示，回复 `/approve <密码>` 批准本次、`/deny` 拒绝。群聊永远不匹配。
+# 没设密码时不会有任何绑定；设为 false 时 /admin 拒绝，已有绑定不生效（文件保留）。只在 base owner 为 local/main 时可用。
+admin_channel_identity_enabled: true
+
+# Cell 部署的边缘身份要求。true 时携带部署凭据（gateway_auth_token）的请求必须带唯一且非空的 X-User-Id 与 X-Channel，且最终角色不能是管理员，否则返回 403；本机终端改用本机 G1 凭据。false 为原有单机行为。改文件后下一个请求即生效，不用重启；飞书回调进程在重启前沿用启动时的凭据。
+gateway_edge_identity_required: false
+
+# 网关 HTTP 绑定地址。默认 127.0.0.1(仅本机可达)。
+# 改成 0.0.0.0 等非回环地址会把网关暴露到网络,此时必须 auth_enabled=true,否则 fail-closed 拒绝启动
+# (防"绑 0.0.0.0 + 无鉴权 = 任意网络客户端被当 admin 驱动 agent")。
+gateway_bind_host: "127.0.0.1"
+
+# 网关局部信任 token（暴露部署用）。默认空时，本机适配器/CLI 使用宿主持久 G1 凭据。
+# 非空时,非回环来源的请求必须携带匹配的 X-Gateway-Token 头才被信任(否则降为匿名 USER、绝不 admin)。
+gateway_auth_token: ""
+
+# 本机 TUI/CLI/IM 客户端始终携带数据根 secrets 中的 G1 凭据，缺失或不可读时不发送请求。
+# Gateway 首次启动自动生成、重启复用；旧 gateway_require_local_credential 迁移开关已退场。
+# 回环地址不等于管理员，OS 端口隔离只是纵深防护；auth_enabled: false 的显式单机模式不提供多用户隔离。
+
+# 外部聊天工具 / TUI 文件适配器工作区。
+# 第一版 adapter file 会从 inbox 读 JSON 消息，把结果写到 outbox。
+# 留空时固定落在 owner workspace/runtime/services/adapters/file；相对覆盖同样以 owner workspace 解析。
+adapter_workspace: ""
+
+# 飞书（Lark）通道适配器配置
+# - feishu_app_id / feishu_app_secret: 飞书应用凭证，从环境变量或配置文件读取
+# - feishu_verification_token: 飞书回调地址配置时的验证 token
+# - feishu_encrypt_key: 飞书消息加密 key（可选）
+# - feishu_callback_port: 本地 HTTP 回调服务端口，飞书会往这个地址推送事件
+# - feishu_connection_mode: long_connection(默认,支持交互卡片且免公网) / webhook(需公网回调地址)
+# - feishu_ws_proxy: 长连可选代理(空=走 HTTPS_PROXY 环境变量;TUN/代理环境直连飞书 WS 网关是黑洞,需显式填代理)
+feishu_app_id: ""
+# 群聊只在单独 @机器人时回复，@全员或未 @不触发；私聊不受此设置影响。
+feishu_group_require_bot_mention: true
+# 将按当前用户/群归属下载且通过真实格式与解码检查的图片，直接作为原生附件交给当前模型。
+# 默认开启；会增加既有模型请求的图片传输与token消耗，不引入OCR服务或新外网域名，不自动换模型。
+# 当前/引用图片整组成功才提交，仍守群@与引用读取开关；关闭只保留既有附件路径行为。
+# 模型/接口须支持图片；自动派给子代理还须开启能力配置中的subagent_input_media_enabled。
+feishu_image_input_enabled: true
+# 在私聊或群里上传文件，再引用这条消息触发机器人时，读取准确引用的同群附件，默认开启。
+# 需要飞书应用的群消息读取和资源下载权限；文件落到当前群空间，原文件发送者不改变本轮用户身份。
+# 修改后重启飞书通道生效；关闭时不读取引用消息的附件。
+feishu_quoted_media_enabled: true
+# 在私聊或群里引用一条文字/富文本消息并触发机器人时，读取准确原文作为外部资料，默认开启。
+# 人或机器人发的可见正文同样处理，含卡片可见材料与已证转发；隐藏回调/凭据不读取，链接和代码不自动执行。
+# 同群/话题核验与当前用户权限保持。最多带入16000字符，超长明确标注截断，未知或缺失资料说明覆盖。
+# 与附件开关独立，复用同一次引用消息查询；两项都关闭则不查。需要群消息读取权限，重启飞书通道生效。
+feishu_quoted_text_enabled: true
+# 适配器普通入站阶段的并发槽位，1～64，默认 4。保存后热更新，只影响后续派发，停止命令走独立槽位，跨会话并发数跟随宿主停止池。
+im_ingress_stage_workers: 4
+# 飞书入站媒体获取的总时限，从认证到正文读取共用，1～120 秒，默认 30 秒。保存后热更新，对新下载生效。
+feishu_media_download_timeout_seconds: 30.0
+# /verbose stream 同一条过程消息每次最多展示多少字符，默认 100；有效范围 1～8000，最终答复不受影响。
+im_stream_preview_max_chars: 100
+# 明确TUI客户端新线程的过程显示默认档位：off/on/full/stream；已有线程及手动/verbose优先。
+# stream沿原净化、可撤回的正文候选轨道逐段显示；不改变模型调用或普通CLI/IM/插件。
+tui_default_verbose_level: stream
+# IM 无可见输出的长工具和模型请求等待刷新间隔，单位秒，默认 120；verbose off 仅显示极简状态与时间。
+# 模型心跳只表示同一已发出请求尚未返回及已等待时长，不表示完成了业务进展；停止/超时后不继续刷新。
+# 0 关闭心跳，有效刷新间隔 1～120 秒；stream 有新正文时仍沿原节流更新，不额外调用 LLM。
+im_stream_heartbeat_seconds: 120.0
+# 可选话题聚合；默认关闭，保持原引用回复。更新影响之后进入队列的消息，已登记的回复保留路由。
+# 话题标识仅用于提供方路由，不替代内部会话身份。
+im_topic_aggregation_enabled: false
+# 飞书默认显示真实执行过程卡；/verbose off关闭当前会话过程卡。显式false仍使用文本投递。
+# 更新影响之后首次投递的进度；已首发的类型冻结，卡片失败不改变任务终态；不增加模型调用。
+im_progress_cards_enabled: true
+# 带条件查询零命中时，提醒模型做一次有界同范围对照，再下否定结论；不会自动联网或发送零条告警。
+query_zero_result_review_enabled: true
+# 是否允许后台任务显式选择 delivery.reply_policy=explicit，将内部结果与公开通知分开。
+# 默认开启，但旧任务的 always 策略、普通对话和 local/none 通知都不改变，也不增加常驻模型调用。
+# explicit 的本轮可声明不通知；待投附件或用户插话仍须答复。公开形态缺失时最多新增一次零工具修复。
+# 关闭后不执行 explicit 回执合同，任务必须使用原通知策略；不会把供应商空响应当作静默成功。
+background_public_receipt_contract_enabled: true
+# 飞书自建应用的 App Secret，用于以你的飞书应用身份收发消息。
+# 在飞书开放平台（开发者后台）的「凭证与基础信息」里获取。
+# 只有首次接入飞书或更换应用时才需要填；可以写明文，也可以写成 `env:变量名` 或 `file:路径` 的间接引用，避免明文落到配置文件里。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+feishu_app_secret: ""
+# 飞书事件订阅的校验令牌（Verification Token）。
+# 在飞书开放平台「事件订阅」配置里获取。
+# 主要在 webhook 回调模式下用到；支持写成 `env:变量名` 或 `file:路径` 的间接引用，避免明文进配置文件。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+feishu_verification_token: ""
+# 飞书事件订阅的 Encrypt Key，用来校验并解密飞书推来的事件内容。
+# 只有你在飞书那边开启了加密回调时才需要填（可选）。
+# 在飞书开放平台「事件订阅」配置里获取。
+# 支持写成 `env:变量名` 或 `file:路径` 的间接引用，避免明文进配置文件。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+feishu_encrypt_key: ""
+# 飞书 webhook（回调）模式下本地回调服务监听的端口。
+# 飞书会把事件推到这个端口。
+# 只有你选择用 webhook 方式接入飞书时才需要它；这个端口会让本机对外监听，请确认它对外可达并做好防护，改完需要重启 Gateway 才生效。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+feishu_callback_port: 8421
+
+# 飞书 webhook（回调）模式下单个 HTTP POST 请求允许读取的最大正文字节数（默认 4194304 = 4 MB，最小 1）。
+# 缺少有效 Content-Length 或超过此上限的回调请求会在读取正文前直接拒绝，改完需要重启 Gateway 才生效。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+feishu_webhook_max_body_bytes: 4194304
+
+# 飞书机器人的接入方式：长连接或 webhook（本地回调服务）。
+# 长连接不需要公网地址、也支持交互卡片；webhook 需要公网能访问的地址，并配合 feishu_callback_port、feishu_verification_token、
+# feishu_encrypt_key 一起用。
+# 除非你有公网域名并想走回调模式，否则保持长连接即可。
+feishu_connection_mode: "long_connection"
+# 飞书长连接模式（WebSocket）出站时走的代理地址。
+# 只影响长连接、不影响 webhook 模式。
+# 留空时沿用系统里 `HTTPS_PROXY` 一类的环境变量；在 TUN/代理环境下直连飞书 WS 网关不通时，需要在这里显式填代理地址。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+feishu_ws_proxy: ""
+# 个人私聊会话锁：默认开启；未设置密码先发设置卡并暂存原消息，设置成功后按顺序继续。
+# 设置后闲置 3 小时要求解锁；卡片/锁服务异常不放行。群聊不锁，显式 false 关闭个人密码门。
+feishu_session_lock_enabled: true
+# 飞书私聊存量用户补设登录账号名的时机。保存后热更新，无需重启 Gateway。
+# required：下次私聊补设，锁定时与解锁合卡；on_unlock：仅下次闲置解锁必填；optional：解锁时选填，也可用 /account 自助设置。
+# 新用户首设密码时一并设置账号名，已绑定飞书管理员沿原密码流程。仅启用私聊会话锁时生效。
+feishu_login_username_policy: "required"
+# 个人私聊连续 3 小时没有用户新消息后锁定；群聊不锁。
+feishu_personal_idle_lock_seconds: 10800
+
+# QQ 机器人通道适配器配置
+# - qq_app_id / qq_app_secret: QQ 机器人应用凭证
+qq_app_id: ""
+# QQ 机器人应用的 App Secret，用于以你的机器人身份收发消息。
+# 在 QQ 开放平台（机器人后台）的应用凭证处获取。
+# 只有首次接入 QQ 或更换机器人应用时才需要填；也可以写成 `env:变量名` 或 `file:路径` 的间接引用，避免明文进配置文件。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+qq_app_secret: ""
+
+# 时区与周历（审计 #21，面向几十国用户按本地时区渲染日期/时间/本周范围）：
+# - timezone: IANA 时区名（如 Asia/Shanghai、America/New_York、Europe/London）；留空=服务器本地时间。
+#   也可用环境变量 AGENT_TIMEZONE 覆盖（优先级最高）。非法时区串只告警并回退，不会崩。
+# - week_start: 周起始（monday/sunday/saturday）；美国/中东常用 sunday/saturday，影响“本周”范围计算。
+timezone: ""
+# 新 IM 创建的定时计划默认 local（内部记录）；origin 回原布置者，none 同样不逐轮外发。
+# 提醒、告警和定时报表可在计划/规则的 delivery.mode 明确设置 origin；现有计划与已预留运行不随默认值改变。
+scheduler_im_default_delivery_mode: local
+# 一周从星期几开始，影响我理解「本周」「这周」时算的日期范围。
+# 可选 monday（周一）或 sunday（周日）；如果你习惯按周日开始算一周，就改成 sunday。
+week_start: "monday"
+
+# 会话工作区：
+# - 会话持久化目录，存储 session.json、TUI 输入历史和会话级别的上下文文件
+# - 每个会话对应一个目录：<session_workspace>/{session_id}/
+# - session.json 包含会话元数据：session_id、user_id、created_at、updated_at、last_active_channel、metadata
+# - TUI 输入历史固定写在对应会话目录，不写进项目工作区，避免污染源码搜索和项目产物
+session_workspace: ""
+
+# 长期主代理线程工作区：
+# - 保存 ConversationThread、MessageLog、ChannelBinding、ThreadTaskLink 和 ProgressPolicy。
+# - 这是后台主代理恢复/定时汇报/跨渠道继续上下文的机器账本。
+# - 不保存真实飞书/微信凭证，也不要求用户按工程字段写任务 prompt。
+conversation_workspace: ""
+
+# 整份后台状态副本的总预算；0 才表示关闭总量约束。原始账本和产物不受影响。
+background_context_max_total_tokens: 8000
+# 后台会话（主代理被唤醒后继续干活）占着执行权的租约秒数，默认 90：
+# - 运行中会自动续约，续约间隔按它自动推导（约为三分之一，90 秒时每 30 秒续一次），不用另配。
+# - 进程意外退出后，最多过这么久别的进程才能接手这个会话。
+# - 一般不用改；机器很慢、经常看到租约过期被接手时才调大。最小 1。
+background_claim_ttl_seconds: 90
+# CLI 续跑轮数护栏已降为代码常量（cli/resume_loop._RESUME_MAX_ROUNDS，2026-09-28 参数减量）。
+# 后台主代理唤醒时允许看到和调用的控制工具。
+# - 留空表示使用默认控制工具 profile，包含命令、后台进程与交互终端的完整操作入口。
+# - 写了列表就只暴露列表里的工具；执行参数和 prompt 说明共用这一份。
+# - 留空时续跑会按注册表事实并入当前已启用插件和 MCP 服务的工具，让主代理接着用前台用过的插件工具；
+#   写了列表就只有列表里的名字，插件工具也要写完整工具名。
+# - 这是唤醒场景的工具上限，不会给主代理或子代理额外提权。
+background_main_agent_allowed_tools: []
+
+# 多代理协作控制面工作区：
+# - 保存通用 case/request/evidence/decision 账本。
+# - 只保存轻量机器事实；大文件、日志、API 返回和截图必须用 evidence_refs 指向外部产物。
+# - 不把日志分析、GitHub 研究、文档生成等任务写成内置专项模板。
+collaboration_workspace: ""
+# 协作请求自动唤醒 responder 的最大并发数。
+# 普通 dispatch 仍按代码默认的每轮 runner 上限（DispatchRuntimePolicy，1 个）；只有已有 collaboration request
+# 等待多个代理响应时，才按这个上限一次推进多个 responder，避免协作证据串行排队。
+# 0 表示关闭自动放宽，完全按本轮 max_runners 执行。
+collaboration_auto_dispatch_max_runners: 8
+
+# 审计日志配置：
+# - audit_enabled: 是否启用审计日志
+# - audit_log_path: 审计日志存储路径
+audit_enabled: true
+# 审计日志落盘的目录或文件。
+# 一般不需要改，只有你打算把审计记录单独放到另一块数据盘或独立目录时才需要设；留空则使用默认位置。
+# 填入带扩展名的路径会当作单个日志文件，不带的则当作目录。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+audit_log_path: ""
+
+# 前台 daemon（my-agent daemon，前台 watch 调度循环）只保留下面三个配置项；每轮间隔、每轮 runner 数、记录条数、循环次数、
+# 能力卡数、planner 与探针开关、审核者标识都是代码常量（cli/daemon.py），单次启动用命令行参数覆盖。
+
+# 前台 daemon 是否真正改写状态的开关。
+# 开启时前台 daemon 允许真正改写状态；关闭时偏向只给建议、不落盘（类似 dry-run）。
+# 只有当你确定要让后台调度执行真实改动、而不是每次先人工确认时才需要调整。
+# 注意开启 `daemon_start_runners` 时必须同时允许改写状态；单次启动可以用命令行 `--apply` / `--dry-run` 覆盖。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+daemon_mutate_state: true
+# 前台 daemon 是否会真正启动 runner 执行任务的开关。
+# 开启时前台 daemon 会真正启动 runner 去执行任务；关闭时偏向只给建议、不实际执行。
+# 只有你确定要让后台调度自动跑起来时才需要开启，且开启时必须同时允许改写状态（见 `daemon_mutate_state`），单次启动可以用命令行 `--start-runners` 覆盖。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+daemon_start_runners: true
+# 前台 daemon 自动派发 runner 时附加在任务上的额外指令文本。
+# 用来给每轮派发统一补充要求。
+# 只有你想让后台自动派发的任务都带上同样的额外说明时才需要填；留空表示不附加任何指令；单次启动可以用命令行 `--instruction` 覆盖。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+daemon_runner_instruction: ""
+
+# 子代理容量维护判定项目运行索引陈旧的阈值（秒）。
+# 首次核对活跃占用前，宿主观察时长和项目运行索引（含 runner 心跳）未更新的时长都须达到该阈值。
+# 已结束的运行正常结清。未结束且缺少有效 runner 心跳的运行在 my-agent status 中列为
+# capacity_residual_unsupervised，继续占用名额。
+lease_stale_without_heartbeat_seconds: 300
+
+# 日志级别：重新加载配置后会应用到 agent_py_agent 包内 logger
+log_level: "info"
+
+
+# 唯一正式插件加载链（按列表顺序）：
+# - entrypoint:<name>：从已安装包的 my_agent.plugins entry-point 组加载。
+# - package.module:<attribute>：从管理员已安装的可导入模块加载插件对象或工厂。
+# - 缺失、重复或注册失败会阻断 agent 启动（fail-closed），不会静默跳过。
+# - 默认空列表表示不加载第三方执行代码。
+extension_plugins:
+
+
+
+
+# 每个Python进程、每个HTTP origin（协议/主机/端口）的物理请求上限，0关闭。
+# 开启按可信owner公平排队；同origin共用，不跨进程/代理别名计额，不保证消除RPM/TPM限制。
+provider_max_concurrent_requests: 0
+# 同一Gateway及其子进程全部实际LLM HTTP/WebSocket运输共享额度，0关闭；最大4096。
+# 前台/后台/普通子代理/工作流模型/学习共用；不计业务身份，不限制CPU或脚本任务。
+# 容量须实测后显式设置；容量变化必须先排空旧运输再重启，锁槽跨重启复用。
+gateway_llm_inflight_limit: 0
+# 仅用于Responses会话WebSocket：空闲连接不占用供应商请求并发名额。
+# 空闲存活时间（秒）与空闲池容量；任一值设为0即关闭连接复用。
+responses_ws_idle_ttl_seconds: 300
+# Responses会话WebSocket进程内空闲连接池最大保留连接数（0至256，0表示关闭连接复用）。
+responses_ws_max_idle_connections: 32
+
+# 主模型 HTTP 每条线路最多保留的空闲连接数（0~256）。默认 64，复用同一线路的 TCP/TLS 连接；显式设为 0 关闭复用。空闲满 60 秒的连接下次取用时丢弃。
+model_http_max_idle_connections: 64
+
+
+# HTTP 基础超时秒数：非流式请求把它当总时长下限；流式请求把它当首包后的滚动空闲窗口。
+# 首包等待会根据本轮输入量单独扩展，健康流式输出不会再被这个值当作整次总墙钟强杀。
+request_timeout: 240
+# 可重试的模型 HTTP 错误及 WebSocket 瞬态握手失败共用退避间隔，只接受非负有限数字列表。修改后重启加载。
+model_retry_backoff_seconds: [2.0, 5.0, 15.0]
+# 模型接口返回 Retry-After 响应头时的单次最长等待封顶秒数（默认 120.0 秒，0 表示不按头延长）。修改后重启加载。
+model_retry_after_max_seconds: 120.0
+# 模型重试退避等待的随机错峰抖动比例（0..2.0，默认 0.5 即在基准延迟上附加 0~50% 抖动；0 表示关闭抖动）。修改后重启加载。
+model_retry_jitter_ratio: 0.5
+# 单回合允许累计触发的工具与响应修复总次数上限（默认 10 次，0 表示不限制）。修改后重启加载。
+tool_loop_cumulative_repair_limit: 10
+# 模型返回无效工具调用参数时，允许自动引导模型修复的最大次数（默认 3 次，0 表示关闭自动修复）。修改后重启加载。
+tool_loop_invalid_argument_repair_limit: 3
+# 模型返回空正文且未调用工具时，局部纠正重试的允许次数上限（默认 3 次，0 表示不自动纠正）。修改后重启加载。
+model_empty_response_repair_count: 3
+# 单次流式模型调用在首个流式事件到达（TTFT）后的最长持续生成秒数（0 表示不限制，默认 900 秒）。
+# 仅约束首包到达后的流式生成时长，不打断大上下文预填充等待；到期后立即关闭当前流并按可恢复的 length 截断收口，保留已生成正文与思考，修改后重启加载。
+model_call_max_seconds: 900
+# 单次流式模型调用等待首个流式事件（TTFT 前，含预填充）的预算上限秒数（默认 360 秒，0 表示不单设上限、沿用 dynamic_timeout_max）。
+# 首包预算仍按输入量与同模型实测首包估算，只是不超过本值（也不低于 dynamic_timeout_min）；到期按 first_event 超时自动重试。
+# 极慢的自建模型可调大或设 0；model_queue_wait_seconds 另加在本上限之外，修改后重启加载。
+model_first_event_timeout_max_seconds: 360
+
+# 模型单次回答最多生成多少 token（含推理内容），所有模型统一 64K。
+# 未计量的直接调用/探针仍取 min(本值,窗口÷4)，窗口没填时沿128K旧兜底；后端 max_tokens 保持这个冻结值。
+# 显式配置共享总窗口且完整输入已校准的内置 HTTP 请求，可逐次取 min(本值,窗口-输入-2048)，不修改共享后端。
+# 因而配置128K不等于每次都发128K；未知/仅输入型元数据不放大旧上限，订阅输出仍由服务端管理。
+max_tokens: 65536
+
+
+
+# 智能程度（推理强度）全局默认档位，会话里可用 /effort 单独设置，派子代理时可用 effort 单独指定：
+# - auto：不发任何推理参数，由服务商按默认方式思考（默认）。
+# - off：仅在模型允许时请求关闭思考；必需 adaptive 的模型会本地明确拒绝，不静默降档。
+# - low / medium / high / xhigh / max / ultra：由低到高的思考深度；实际发送只取当前协议和模型允许的档位。
+# 实际怎么发送取决于当前模型的思考控制方式（下一项）；模型不支持时本设置不改变请求，/effort 会如实说明。
+model_reasoning_effort: auto
+# 智能程度自动检测：用户把 /effort 设成 auto 以外的档位，而当前模型没有声明思考控制方式、又不在上面已核对的名单里时，
+# 宿主用已保存的凭据在后台检测一次：同一道短题按“低”“最高”和不带参数各发 3 次，比较用量里的推理 token
+# （接口不单独报告推理 token 时比较输出 token）。确认支持就把这个模型档案的思考控制改为 effort（可用 /effort revert 撤销），
+# 不支持就如实记录；凭据只在宿主内部使用，不进入模型上下文。每个模型只自动检测一次，会额外发 9 次请求、消耗少量 token。
+# - true：开启（默认）。
+# - false：不自动检测；仍可用 /effort probe 手动检测。
+reasoning_control_auto_probe: true
+# 「只思考被输出上限截断」的续跑给紧邻那一次调用降一档思考强度（最高→高→中，超高/极限先落到相邻的更低档），
+# 打破"继续展开推理直到上限"的循环：
+# - true：开启（默认）。降档只影响紧邻那一次续跑调用，下一次调用恢复本会话配置的档位，不改会话或用户设置；
+#   供应商不支持调节智能程度、或已是最低档时只如实记录、照常续跑。
+#   同一轮里背靠背第 2 次「只思考截断」（零可见正文、零工具输出就顶到上限）不再续跑，按"输出达到上限"收口，
+#   避免降档无效、或下一次调用恢复原档位后再烧满一次输出上限（2026-11-27 60 路压测 w23/w11）。
+# - false：关闭。续跑完全按原来的提示和档位进行（与改动前行为一致）。
+model_truncation_thinking_downgrade: true
+
+# ===== 嵌入服务（记忆和工具共用）=====
+# 语义检索要先把文字变成向量，这件事由下面配置的“嵌入模型档案”来做。记忆的语义召回（memory_semantic_recall）
+# 和工具的语义检索（tool_vector_search_enabled）共用这一个档案引用，两个开关各管各的功能。
+
+# /model 里 embedding 用途的模型档案编号（在 /model 列表查看）。留空就是不用语义检索：记忆和工具都只按关键词找，
+# 不发任何嵌入请求。指定时必须存在、启用且支持 embedding；档案失效明确失败、不回退到聊天模型，语义通道退回关键词。
+# 档案决定把记忆内容发给哪个服务商，属于安全边界：只有本机管理员能改，入口是 /model → 选择模型 → 向量模型（IM：/model vector）
+# 或 /settings；my-agent 只能在“档案在管理员自己目录里、与默认对话模型（按 Gateway 启动时的那个）同一服务商主机”时代为设置
+# （用户 10-02 拍板），主机不同会请用户自己在 /model 里选；设好后 my-agent 也不能改地址、挪服务商或删除把它换到别的主机。
+# 全局设置，所有用户共用；重启 Gateway 后生效。
+# 换成另一个档案后，已存下的记忆向量不会自动重算，语义召回会退回关键词；由本机管理员在终端运行 my-agent memory vectors rebuild --confirmed 重新嵌入。
+embedding_model_profile: ""
+
+# Anthropic-compatible 原生多轮工具请求主动缓存：
+# - true：在稳定工具清单、首条任务提示和最新历史块写 cache_control 断点，长任务可增量复用旧前缀。
+# - false：不写主动缓存字段，供不支持该标准字段的兼容端点使用。
+# 普通单次聊天不受影响；开启后首次缓存写入会按供应商规则计费，后续命中通常显著降低成本和延迟。
+anthropic_prompt_cache_enabled: true
+
+# 是否启用工具调用循环
+enable_tools: true
+# 允许显式插件管理；未安装并启用时不加载插件、不启动额外进程。关闭后仍可查询原结果。
+enable_plugins: true
+# 插件进程 OS 沙箱（试点，默认关闭）：
+# - false：插件进程以你本人的权限运行（现状）。
+# - true：每个插件进程都放进系统沙箱（Linux 用 bubblewrap，macOS 用 sandbox-exec），能读的范围不变，
+#   但只能写它自己的插件数据目录；网络不受影响。本机沙箱不可用时插件不会启动（不会悄悄退回无沙箱）。
+#   注意：需要写工作区文件的插件（例如导出、恢复快照）在沙箱里写入会失败；它也不是网络边界。修改后重启 Gateway 生效。
+plugin_process_sandbox: false
+# 工具调用前等待收紧插件的总时间（毫秒，200–10000），包含排队、启动和换代；超时仍要求确认。修改后重启生效，模型不能改此安全边界。
+plugin_tool_gate_timeout_ms: 2000
+
+# M 线事件插件总开关（默认关）。事件/收紧类插件（清单 v8：订阅只读事件、在工具调用前收紧）需要它打开才能启用。
+# - false：这类插件可以安装，但启用会被拒（提示去设置里打开）；已启用的在关掉后不再投事件、不再问收紧。
+# - true：允许启用，并投事件、问收紧钩子。只有本机管理员能启用这类插件。
+#   这是安全边界项：只能你本人在 /settings 改，模型用设置工具改会被拒。修改后重启 Gateway 生效。
+plugin_events_enabled: false
+
+# 能力包自带 MCP 工具服务的总开关（默认关闭）。false 只允许安装和查看，拒绝启用且不启动服务；true 才允许确认后启用。
+# 这是安全边界，只能你本人在 /settings 修改；模型不能改。修改后重启 Gateway 生效，服务始终强制使用系统沙箱。
+capability_pack_mcp_enabled: false
+# 普通共享 MCP 和能力包 MCP 服务空闲多少秒后停止（默认 600 秒）；0 表示永不因空闲停止，不会因此停用能力包。
+# 这是安全边界，只能你本人在 /settings 修改；模型不能改。修改后重启 Gateway 生效。
+capability_pack_mcp_idle_stop_seconds: 600
+
+# 老格式插件的后续启用默认按新权限规则确认；B7 未接入时收紧启用不会退回无沙箱。
+# 仅管理员可改。关闭只影响以后授权，仍须显式确认系统用户宽权限；不会降级已收紧的激活，也不影响 v8。
+# 保存后重启 Gateway 加载；这不是已经实施 OS 隔离的证明。旧 plugin_process_sandbox 不承担此新默认。
+plugin_legacy_sandbox_default: true
+
+# 是否启用流式模型响应；关闭后走一次性响应路径，便于排查模型接口问题。
+stream_enabled: true
+
+# 工具轮数和单代理工具预算：
+# - 空值=用代码默认 5000 轮(极高级别保护:正常深度任务几百轮远够,5000 只拦
+#   真失控死循环，总轮数兜底是最后防线)。 不截停
+#   主循环:5000 等效
+#   不限制,但真失控有硬顶,不会无限烧时间/成本。
+# - 普通可恢复工具失败只返给模型换路，不替模型结束 turn；精确同参重复调用门、
+#   unknown_command_budget(200 次/10 分钟)、compact 防抖负责有界保护。
+# - 显式正数仍可限制,显式 0 才是真正不限制;单任务临时覆盖由任务属性显式传入。
+max_tool_rounds:
+# 模型一次提出多个工具调用时，最多同时执行几个，默认留空 = 8：
+# - 写数字 = 最多同时跑这么多个，多出来的排队接着跑，一个都不会丢；0 = 不限制，能并行的全部同时跑。
+# - 只有能安全并行的调用（比如只读、互不冲突的写）才会同时跑，这里只是上限。
+# - 一般不用改；工具慢又互不干扰时可以调大，机器吃紧时调小。
+max_parallel_tool_calls:
+# 同一owner在当前进程内共享的工具并发额度；0关闭新上限，保留原段上限。
+# 正数启用有界FIFO排队；2C4G可由管理员实测后设置2或4，任务属性不能调大此值。
+max_parallel_tool_calls_per_owner: 0
+# 工具仍在运行时及时答复本人新输入；使用原模型准入和消息回执，不重复执行工具。
+tool_wait_input_reply_enabled: true
+# 每个代理最近 10 分钟最多调用几次工具，默认留空 = 不限制：
+# - 写数字 = 超过就暂时拒绝新的工具调用，等时间窗口滚过去自动恢复；主代理、每个子代理各算各的。
+# - 留空或 0 = 不限制。只有想防止某个代理空转、狂调工具烧钱时才设，比如 200。
+tool_agent_budget_max_calls:
+
+# 后台调度器的周期性孤儿 supervision（reconcile 兜底，零 LLM 成本）：
+# - 事件唤醒只覆盖"有人发信号"的死亡；宿主进程被 SIGKILL/断电类静默死亡不发任何 wake，
+#   而定时提醒策略只有模型调过 wait 才存在——靠这里按间隔巡查兜底。
+# - 动作：盯守死岗补建接管 run + durable 复活 PENDING/PLANNING 停滞孤儿（心跳新鲜的
+#   在岗 runner 绝不误碰；尝试爆表的留给模型裁决）。无候选即 no-op，近零开销。
+# - 0=关闭。
+orphan_supervision_interval_seconds: 60
+
+# 调度取消未确认时单条重试退避的上限（秒）；首次重试沿用孤儿巡查间隔。
+scheduler_cancel_retry_max_seconds: 900
+
+# 持续目标连续多少个自动续跑片没有工具调用、Goal revision 或任务状态变化时暂停：
+# - 达到上限后目标进入可用 /goal resume 恢复的 paused 状态，并通过宿主提示告知用户。
+# - 0 = 不限；默认 3。用户新消息或显式恢复会重新开始计数。
+goal_continuation_idle_limit: 3
+
+
+# 检索完备性软引导：
+# - 同一工具明确的网络/能力不可用回执按 call_id 去重后达到阈值，提示核对其它授权来源。
+# - 测试/编译非零、参数/状态/权限错误、取消和未知失败不等于工具不可用，不计入该阈值。
+# 软引导阈值已降为代码常量（tool_guard/loop_hints._CHANNEL_HINT_THRESHOLD，2026-09-28 参数减量）。
+
+# 读取“已外置的大工具输出”（artifact 正文）的额度：同一个 run 最近 10 分钟最多读这么多字符，默认 240000：
+# - 超了就暂时拒绝，等时间窗口滚过去自动恢复，防止模型反复整段读大输出把上下文和费用撑爆。
+# - 0 = 不限制。一般不用改；确实需要一次读很多归档正文时再调大。
+tool_artifact_read_budget_max_chars: 240000
+# 前台等待归档索引准备及定位的总预算，范围 1..5000 毫秒。索引未就绪时返回可重试状态，重启 Gateway 生效。
+tool_artifact_index_lookup_timeout_ms: 500
+
+# 工具输出归档和工具调用解析预算：
+# - tool_output_externalize_min_chars: 工具输出达到多少字符或 UTF-8 bytes 后外置为 artifact；0 表示所有工具输出都外置。
+#   几 KB 的定位/抽取结果会直接进入下一轮上下文，避免模型只看到“命令完成”却看不到证据。
+#   2026-10-08 默认从 200000 降到 32000（约 8k 英文 token）：之前每轮上下文被整段测试日志、整份文件撑到约 20 万 token，
+#   每轮都按整段付费；参考 Codex 每条工具输出 1 万 token、DeepSeek Harness 8192 字符的上限。全文仍存归档，
+#   模型看预览（tool_output_preview_chars）加引用，需要时用 read_artifact 分页读回。
+# - tool_output_preview_chars: archive 记录里保留多少字符预览；完整内容走 artifact 引用读取。
+# - tool_output_externalize_on_low_headroom: 一条工具输出的估算 token 已不小于距自动压缩点的剩余余量时，即使没到
+#   上面的字符阈值也立刻外置（模型只看预览和恢复锚点），并让下一次模型请求前先走统一压缩；用来避免同一轮多条大结果
+#   把上下文冲过窗口后压缩再也放不下（COMPACT_CANDIDATE_TOO_LARGE）。关掉则只按字符阈值外置。
+# - tool_payload_*: 只限制模型发来的单次工具调用 JSON 形状，防止坏 payload 撑爆上下文；不是业务字段枚举。
+tool_output_externalize_min_chars: 32000
+# 工具输出太长时会存成文件，对话里只留一段预览，需要时再按引用读全文。
+# 这个数就是预览保留的字符数，`0` 表示不留预览；一般不用改。
+tool_output_preview_chars: 4000
+# 工具输出快到自动压缩临界点时是否提前外置成存档。
+# 开启时能避免同一轮里好几条大结果把上下文挤爆；关掉后就只按固定的字符阈值来判断要不要外置，不再看剩余空间。
+# 一般不用改。
+tool_output_externalize_on_low_headroom: true
+
+# 工具上下文回溯回收（microcompact）的保留条数与回收门槛都已固定为代码常量
+# （DEFAULT_MICROCOMPACT_KEEP_RECENT / DEFAULT_MICROCOMPACT_MIN_CHARS，2026-09-28 参数减量）。
+
+# 单轮 PTL（prompt-too-long）自救重试次数已固定为代码常量
+# （tool_context/ptl_retry.DEFAULT_PTL_RETRY_MAX，2026-09-28 参数减量）。
+
+# read_file 工具最多返回多少字符，避免单次结果太长
+tool_read_max_chars: 16000
+
+# 默认开启，write_file/edit_file/apply_patch 沿原回执反馈有界 JSON 语法观察。
+# 不拦截分块或故意无效的文本，不自动修复、不扫描目录，也不决定任务是否完成。
+enable_file_syntax_diagnostics: true
+
+# list_files 工具最多列出多少条结果
+tool_list_max_entries: 200
+
+# search_text 工具最多返回多少条匹配
+tool_search_max_matches: 50
+
+# web_fetch 返回给模型的默认预览字符上限。
+# 全文或二进制内容应保存为 artifact 引用，不要直接塞进上下文。
+tool_web_max_chars: 100000
+
+# web_search / web_fetch 工具默认超时秒数
+tool_http_timeout: 30
+
+# 路径访问策略，主代理和所有子代理共用：
+# - normal：默认模式；在 WorkspaceOnly 的 owner home 内可使用用户自己的全部文件（包括自己的配置文件），
+#   框架权限、配额、运行账本等控制面路径仍只读。owner 墙外继续按危险目录和结构化工作区共同拒绝。
+# - full：只在 local/main 管理员同时开启 access_mode=full-access 时真正路径全开；普通/远程 owner 不会提权。
+# 说明：路径边界不限制外部网络；网络访问由各工具自己的网络策略控制。
+path_access_mode: normal
+
+# normal 模式下默认拒绝访问/写入的危险目录。可以按机器环境调整。
+# 这里放的是系统目录和常见密钥目录，不包含用户项目目录、桌面、下载目录或 live-agent-runs。
+path_dangerous_roots:
+  - /etc
+  - /private/etc
+  - /System
+  - /bin
+  - /sbin
+  - /usr/bin
+  - /usr/sbin
+  - /var/db
+  - /var/root
+  - /root
+  - ~/.ssh
+  - ~/.gnupg
+  - ~/.aws
+  - ~/.kube
+  - ~/.docker
+
+# 命令运行权限档位。这里只暴露一个总开关，其他命令安全策略由运行时派生：
+# - restricted：保守模式，命令只能在配置工作区内执行，适合不信任任务。
+# - workspace-write：默认开发模式，工作区就是当前 owner 的完整 home；不会继承启动 TUI 的 shell cwd。
+# - full-access：仅 local/main 管理员生效，允许显式切到系统其他目录；子代理仍收窄为 WorkspaceOnly。
+#   行为提示要求只有用户明确给出外部路径或要求系统排障时才离开 owner home；涉及其他 owner 时还要明确点名，
+#   默认先只读、尽量少改。提示不产生权限，普通用户无法靠自然语言开启 Full Access。
+# - full-access 仍拒绝 rm -rf /、删除系统/家目录、格式化磁盘、关机等灾难动作。
+# 普通 rm/rmdir/chmod/sudo 不因名字本身被拒绝；真正的边界来自 access_mode、path_access_mode 和灾难命令保护。
+# 模型不需要知道 grant/path_scope/apply 之类内部字段；它只调用 run_command。
+access_mode: workspace-write
+
+# run_command 工具默认超时秒数
+tool_shell_timeout: 240
+
+# PTY 交互终端会话空闲多久后由宿主自动收回（分钟；0 表示不限制）
+# 分页器（less 等）看到终端会等按键、命令永远不退出，超时后宿主会杀掉整个进程组回收
+pty_session_idle_timeout_minutes: 30
+# 进程级活跃 PTY 会话全局上限（默认 32；0 = 不限制）。部署边界项，修改后重启 Gateway 生效。
+pty_max_sessions: 32
+# 每个 owner 允许同时活跃的 PTY 会话上限（默认 8；0 = 不限制，仍受全局上限约束）。部署边界项，修改后重启 Gateway 生效。
+pty_max_sessions_per_owner: 8
+
+# run_command 的 stdout/stderr 分别最多回显多少字符
+# 超出时只回显预览、总字符数和截断标记，完整大输出后续应走 artifact/日志引用
+tool_shell_output_max_chars: 12000
+# 前台命令超过多少秒后，把整棵进程树降权到 tool_shell_demoted_nice（秒，0-3600；0 = 关闭降权）。
+# 只调高 nice，绝不提高进程优先级；部署项，模型和普通用户不可改，修改后重启 Gateway 生效。
+tool_shell_demote_after_seconds: 1
+# 前台命令树降权目标 nice（0-19）；仅在目标大于当前 nice 时生效，权限不足保持原值。
+# nice 15 的 Linux CFS 权重为 36；部署项，修改后重启 Gateway 生效。
+tool_shell_demoted_nice: 15
+# 后台服务的监听范围：模型经 run_command(run_in_background=true) 起的服务默认只允许监听本机回环地址（127.0.0.1/::1）；
+# 要开放局域网必须在调用里声明 background_listen_scope=lan，首次由你在审批面板确认，可选"本用户长期允许"以后不再问；
+# 自主审批模式也不会替你放开。声明 loopback 却绑到局域网地址时，后台 host 按真实 socket 表回收该服务并在记录里留证据；
+# 设为 false 则只记 listener_warning 不回收。
+background_process_listen_scope_enforce: true
+# 宿主冷启动时自动回收“已证实终态且超过此秒数”的遗留后台进程（0 = 关闭，仅手动执行 gateway stop --stop-background --settled-only 才回收；
+# 只会按所属任务/会话/运行/工作流/调度全部明确终态后的时间核验并保留状态未知或活跃中的进程，重启排空与接班时不自动触发；单位秒，修改后重启 Gateway 生效）。
+background_process_settled_ttl_seconds: 0
+# macOS 上 Shell 沙箱是否对"非本机管理员"的 owner（例如飞书等 IM 用户）拒读你的用户家目录（默认关闭）：
+# - false：这些 owner 的命令读不到 my-agent 数据目录里别人的部分，但仍能读你家目录里的其它内容（如 ~/.ssh、其它项目）。
+# - true：家目录里只有该 owner 自己的目录、工作区和授权目录能读；其 Shell 的 HOME 改指到 owner 自己的家目录，
+#   git 等工具照常可用，但用不了你本人的 git/SSH 配置和凭据。本机管理员（local/main）与 Full Access 不受影响；
+#   Linux 的 bubblewrap 本来就不挂载家目录，也不受影响。修改后重启 Gateway 生效。
+shell_sandbox_hide_user_home: false
+# owner 隔离（普通 IM 用户都是这个模式）的 Shell 命令碰到沙箱边界时，是否把边界当作结构化事实告诉模型（默认开启）：
+# - true：命令以非零码退出时，结果附带本次允许读写的目录（allowed_roots）、"可能越过了沙箱边界"的提示和下一步建议
+#   （把范围缩到这些目录、子代理用 capability_request 申请、或告诉用户需要什么访问权限）；run_command 的说明里也多一条
+#   边界提示。只改变模型看到的内容，不放宽沙箱本身；失败的命令结果会多几百字符。
+# - false：恢复旧行为，模型只看到命令失败和输出末尾的沙箱范围说明。Full Access 不受影响。修改后重启 Gateway 生效。
+shell_sandbox_boundary_facts: true
+
+# 工具目录展示模式：
+# - compact：给模型一份精简工具目录，默认推荐。
+# - full：给模型完整工具详情，适合调试模板/工具选择问题。
+# - retrieval_only：不铺完整目录，只靠 Recommended Tools 召回。
+# - off：关闭工具目录注入，通常只用于极限省 token 的实验。
+tool_catalog_mode: "compact"
+
+# 工具目录按类别过滤；空列表表示不过滤。
+# 例如 ["filesystem", "network"] 只展示文件和网络工具，但不改变真正授权。
+tool_catalog_categories: []
+
+# 渐进式披露：这些 category 的工具仍注册、仍受相同权限控制，但不进初始模型 schema；
+# 模型通过 tool_search 搜索并加载命中工具，tool_search(action=catalog) 可查看完整注册表。显式 allowed_tools
+# 的后台/runner 回合本身已是结构化工具选择，不再延迟。默认收起协作、web、vision、meta 和 MCP；
+# orchestration 与 goal 不收起，直属代理和持久目标控制默认首次调用就可见，避免把计划误当作已建立目标。
+# 设为 [] 即恢复全部工具直出。
+tool_catalog_deferred_categories: ["collaboration", "web", "vision", "meta", "mcp"]
+
+# 工具检索不改缓存段内的原生工具表（缓存钉住）。工具定义位于提示最前部（DeepSeek 实测、Anthropic 文档的缓存顺序
+# 均为 tools → system → messages），中途用 tool_search 加载新工具会让整段提示缓存作废：2026-11-07 四窗口实测
+# 每次重读 17万～35万 token，占全部未命中的约 26%。
+# - true（默认）：支持按名调用的协议在当前缓存段保留原生工具表，模型可根据 tool_search 结果按名调用。
+#   仍获授权的新工具可在下次 Compact 时并入原生工具表。需要原生工具定义的协议按其能力装载。
+# - false：工具发现后在下一次请求中装载新工具的原生定义。
+# 保存后由现有布尔开关刷新入口同步到运行配置，无需重建工具注册表。
+tool_discovery_cache_pin_enabled: true
+
+# 每次注入 prompt 的“工具详细说明”条数已固定为代码常量（agent/core.TOOL_RETRIEVAL_LIMIT，2026-09-28 参数减量）。
+
+# 是否启用真实语义工具检索。向量来自“嵌入服务”一节的 embedding_model_profile 档案（与记忆语义召回共用）；没配档案时
+# 语义通道明确标为 unconfigured 并只走关键词；端点故障时也降级关键词，检索状态可从工具目录事实查看。
+# 在 /model 里选了向量模型后，工具检索也会用它发嵌入请求；选向量模型的入口不会改本开关。
+tool_vector_search_enabled: true
+
+# MCP 客户端（短板6）：连接外部 MCP server（Model Context Protocol，JSON-RPC over stdio），
+# 把社区现成工具（GitHub/数据库/Slack 等）动态注册成 mcp__<server>__<tool> 前缀的工具，
+# 模型可像内置工具一样调用，调用时转发给对应 server 的 tools/call。
+# - 仅 stdio 传输：用 command + args 启动 server 子进程（标准库 subprocess 实现，零新增依赖）。
+# - env：显式传给该 server 的额外环境变量（如凭证）；默认只继承 PATH/HOME 等安全基线，
+#   不会把父进程其他敏感变量漏给 server 子进程。日志里 secret 键值自动脱敏。
+# - timeout：单次 tools/call 超时（秒，默认 60）；connect_timeout：握手/发现超时（秒，默认 30）。
+# - catalog_category：默认 mcp，继续由 tool_search 渐进披露；需要首轮直接可见的受控服务可用独立分类。
+#   该字段只改变模型工具目录，不授予权限，也不降低 effect/审批。
+# - allowed_surfaces / eager_surfaces：可选接入面策略，值是接入面标识列表（每项 1-64 位、小写字母开头、只含小写字母、数字、
+#   下划线或连字符；每个列表最多 32 项且不能重复）。写了 allowed_surfaces 时，只有列出的接入面能看到、搜索或调用该服务的工具，
+#   其它接入面（包括未声明的通用接入面、飞书与终端）都看不到；eager_surfaces 必须是 allowed_surfaces 的子集，
+#   在这些接入面上该服务的工具首轮直接可见，不需要 tool_search。两项都不写时行为与旧版完全一致；写错时整条服务按配置错误不启动。
+#   接入面由持有 Gateway 凭据的受信入口在 /ask 请求头 X-Surface 里声明，请求正文里的同名字段不算声明；
+#   主代理派出的子代理、孙代理继承同一接入面，模型无法设置或更换。策略只收窄可见性或提前展示，不授予权限，不改变 effect/审批。
+#   示例：mcp_servers: {"console_tools": {"command": "python3", "args": ["server.py"], "allowed_surfaces": ["console"], "eager_surfaces": ["console"]}}
+# - effect：未知工具默认 dangerous，会进入幂等与审批硬门。只有部署者可用 tool_effects
+#   逐工具显式声明 read_only / mutating / dangerous；不要根据 server 自报信息自动降级。
+# - tool_approvals：逐工具审批模式，只能等于或严于默认 dangerous（dangerous / mutating / always）；写 never 视为配置非法。
+# - tool_observations：逐工具观察声明（和插件 manifest v5 同形）：{tool: {"observation": {"target_kind": ..., "max_candidates": ...}}}
+#   或 {tool: {"observation_ref": {"target_kind": ..., "param": ...}}}；observation 只能挂只读工具，发布前按发现到的工具核对，
+#   对不上整个 server 不发布（结果记在该 server 的发布状态里，不连带别的 server），声明了但没发现的工具只记提醒。
+# - host_identity_mode：调用者身份凭据，缺省 "off"（子进程环境与未写该项时完全一致，不注入任何宿主身份变量）。
+#   写 "owner_readonly" 时，每个 owner 启动该服务的子进程会拿到只读身份凭据（MY_AGENT_HOST_API_URL /
+#   MY_AGENT_HOST_API_TOKEN），只能调用 user_space.identity.resolve 解析该 owner 本人（规范 owner_id、角色、审计组）；
+#   凭据随客户端关闭、子进程替换、账号停用或 Gateway 重启立即失效。只认这两个带引号的字符串，其它取值整条服务不启动；
+#   开启时 env 不能自带上述两个变量。只有部署者的全局配置能开启，插件、普通用户与模型都不能设置。
+# - 默认空 = 不连任何 server、不启动任何子进程（零开销）。某 server 连不上只记日志跳过，
+#   不影响其他工具与主流程。
+# 注意：本仓配置用的是精简 YAML 解析器，dict 值必须写成单行 inline（flow）形式，
+#   不支持多行缩进块写法。示例（默认空，要用时替换 {} 为下面这种单行 dict）：
+#   mcp_servers: {"filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"], "catalog_category": "mcp", "tool_effects": {"read_file": "read_only", "write_file": "mutating"}}}
+#   真实 server 若会先 list/search 再 read，部署者必须把这些实际只读工具也逐个声明 read_only；
+#   未声明项继续 dangerous fail-closed，不能为了让模型跑通而整体降级 effect。
+#   带凭证的 server（凭证经 env 显式传入，日志自动脱敏）：
+#   mcp_servers: {"github": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-github"], "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_xxx"}, "timeout": 120}}
+mcp_servers: {}
+
+# Computer Use：直接复用 MIT 开源的 computer-control-mcp 执行鼠标、键盘、窗口、截图和 OCR，
+# my-agent 只通过现有 MCP/Tool Gateway 做薄适配，不重复实现桌面自动化引擎。
+# - 安装：#172 起不随包提供完整执行器（上游钉旧 Pillow/MCP，与底座依赖冲突）；只看档用 pip install 'my-agent[computer-use-observe]'。
+# - 默认 false：headless Gateway 不启动图形子进程，也不承担 OCR/ONNX 依赖。
+# - 只有结构化 local/main 管理员 + access_mode=full-access 才会注册；远程/普通 owner 即使改配置也不可见。
+# - 截图/OCR 和所有输入动作按 dangerous 审批；窗口枚举/屏幕尺寸/等待只读，移动鼠标/激活窗口按 mutating。
+# - Linux 复用 Gateway 当前 DISPLAY/WAYLAND/XAUTHORITY 会话；没有可用桌面会明确表现为工具不可用。
+# 总开关：true 才交出上游的鼠标、键盘、截图等全部桌面工具。
+computer_use_enabled: false
+# J16 屏幕观察（片 B 起）：在同一个 Computer Use 适配器里再注册 observe_window（只读采样一个窗口：不切焦点、
+# 不激活、不动鼠标，给出稳定窗口身份、截图代次、几何和 OCR 文字候选，审批策略 always，每次都问本人）。
+# 两个开关的组合决定档位（四种，显式语义，不是缺依赖时的兜底）：
+# - 都关（默认）：没有 Computer Use 适配器，工具目录不变。
+# - 只看档（总开关关 + 观察开）：同一个服务只交出 observe_window，不交出点击/输入候选，也不交出任何上游桌面工具；
+#   该适配器进程不加载上游执行器依赖（只装了观察用依赖也能跑），每次观察照样走 always 审批问本人。
+# - 完整档（都开）：上游工具全交出，另加 observe_window 与点击/输入候选工具。
+# - 只开总开关：上游工具全交出，没有观察工具。
+# - 任何档位都必须同时满足结构化 local/main 与 Full Access；普通 owner 看不到、按名字调也会被拒。
+# - 片 B 只有 Linux X11 后端（需要 DISPLAY 与窗口管理器）；macOS 后端在片 E。
+# - 开关方式：本项是安全边界（模型不能改），但已认证管理员可用 /settings set computer_use_observation_enabled true 打开、
+#   set false 关闭；改完要重启 Gateway（发 /restart）才生效——配置在进程启动时加载，装配点在 SimpleAgent 初始化。
+#   上面的总开关 computer_use_enabled 不在此列，只能手改本文件（它会交出鼠标/键盘/截图全套执行面）。
+computer_use_observation_enabled: false
+
+
+# Chat 界面交互历史带多少轮；模型使用的同会话历史预算见下面 conversation_history_*。
+chat_history_max_turns: 20
+# Agent 模型使用的同会话历史预算，与上面的界面展示预览严格分开。
+# 总量不足时只整条淘汰最旧消息；普通用户/助手正文不做滑动头尾截断，达到阈值后统一 Compact。
+conversation_history_max_turns: 20
+# 每次请求最多带多长的对话历史（字符）。
+# 调大记得更多但更费 token，调小更省但更容易「忘事」；一般不用改。
+conversation_history_max_chars: 48000
+# 普通回合结束后，把本轮工具轨迹一次性写进 assistant metadata，供后续轮继续使用。
+# 这不是 Compact，不增加 compact 次数；metadata 只写一次，读取时按下面的热期选择固定投影。
+conversation_terminal_tool_fold_enabled: true
+# 缓存仍可能有效时保留更完整的有界工具尾巴；过期后才切换成短折叠，避免一分钟内追问就主动破坏热前缀。
+# 0 表示立即短折叠。不同模型/网关缓存时长可能不同，应按 provider cache-read 账本校准，不按延迟猜测。
+conversation_terminal_tool_hot_tail_seconds: 300
+
+# 决策点诊断记录（被挡下的跳过行 + 到达/未触发原因计数），一个开关同时管两样，关闭后两样都不记。
+# 跳过行：已到触发点、该点也已开启，却被条件挡下时，在决策结果日志记一条 skipped（原因码 privacy_url：要外发的材料含带查询串的 URL），日志有界（最近 1000 条）。
+# 到达计数：每个点位每次检查的结果（真正调用了，或没调用的原因，如“这一步不是运行测试的命令”），只在进程内累加，每个用户最多每分钟合并写一次盘、保留 7 天。
+# audit_records 和 TUI 决策菜单据此用大白话说明“最近为什么没触发”，不会把 0 次误判为没接线。默认开着就好。
+decision_skip_records_enabled: true
+# - 规划（planning）、交付质量（delivery_quality）、动作候选（action_candidate）三个决策点位发给决策模型的当前请求字数：
+#   更长时自动取开头和结尾的节选（中间写明省略多少字），并如实标注为节选，决策照常进行；一般不用改。
+#   0 表示不截取，但仍受决策协议 256 KB 输入上限约束。选择模型点位的两段材料上限是内部常量（只截开头），不是用户参数。
+decision_request_max_chars: 2000
+
+# AGENTS来源配置仅保存在当前owner的persona/agents_source.json；本开关不授予额外路径权限。
+agents_source_enabled: true
+# HTTPS来源只读，默认关闭；启用后仍服从当前owner网络权限。
+agents_source_network_enabled: false
+
+# PARAM-W0 集中参数声明：配置保存后需重启 Gateway（CLI 下次启动）加载，不作即时热更新承诺。
+# HTTP 监听等待队列容量，默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值128；派生 min(somaxconn, clamp(32×CPU, 128, 4096))），范围1..65535；超过内核 somaxconn 时按其截断；等待接纳不等于正在处理，重启加载。
+gateway_http_listen_backlog: auto
+# HTTP普通请求线程池大小，默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值32；派生 clamp(4×CPU, 32, 512)），范围1..1024；同时参与推导 gw-exec 执行池上限（min(全局在途, max(8×CPU, 单用户在途, 本值))）；按需创建且线程不回收，3.14t下突发后保留的内存约为峰值线程数×单请求峰值，重启加载。
+gateway_http_max_request_workers: auto
+# HTTP已接纳的排队和执行请求总量（也是停泊长轮询容量），默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值256；派生 max(256, min(FD预算/4, 64×CPU))），至少等于请求线程数，显式值超过 FD 预算时截断；不等同业务inflight，重启加载。
+gateway_http_max_outstanding_requests: auto
+# Gateway 的 HTTP、模型、工具及请求执行线程空闲达到此秒数后自然退出，范围 0..86400。
+# 设为 0 关闭空闲退出，已有工作仍会完成，关闭服务时仍会回收线程；由宿主管理员修改，重启 Gateway 加载。
+gateway_worker_idle_retire_seconds: 30.0
+# 待领取请求积压达到此秒数后可获得较长的首次加锁预算，范围 0..300。0 表示立即符合等待时长条件，重启 Gateway 生效。
+gateway_pending_claim_aged_after_seconds: 5.0
+# 每轮最多一个超龄且仍符合派发条件的请求使用此首次加锁预算，范围 10..250 毫秒。重启 Gateway 生效。
+gateway_pending_claim_aged_lock_timeout_ms: 150
+# Gateway 请求执行池持续满载且 CPU 用量低于下列阈值这么多秒后，向私有诊断日志记录一次各工位的等待位置。
+# 设为 0 关闭自动诊断。仅宿主部署配置可改，重启 Gateway 生效。
+gateway_exec_stall_seconds: 60.0
+# 满载执行池所有工作线程合计使用的 CPU 核数阈值，须大于 0；1.0 表示一个满负荷逻辑核。
+gateway_exec_stall_cpu_cores: 0.5
+# 控制请求的VIP快速车道：/stop、/cancel、健康检查和控制轮询不与繁忙的普通请求争抢工作线程，避免排在长请求后面。
+# 车道本身仍有容量上限，业务认证和权限不变；默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值10；派生 clamp(CPU/2, 10, 64)），范围0..128；0关闭独立车道；保存后重启Gateway生效。
+gateway_http_control_lane_workers: auto
+# Web/SSE/NDJSON长连接的独立流池，默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值128；派生 clamp(min(FD预算/8, 16×内存GiB), 128, 16384)），范围0..16384，显式值超过 FD 预算时截断；0关闭独立池。
+# 正在输出token的连接移交给流池，尽快归还普通HTTP请求线程；飞书消息不占用此池。
+# 每用户仍受inflight额度约束；保存后重启Gateway生效，不改变已建立连接。
+gateway_native_stream_max: auto
+# 请求事件中心每个主题保留的最近事件条数，0~65536。默认 auto：Gateway 内开启，派生 clamp(每用户在途上限, 64, 1024)；无画像（CLI）取现值 0。0 表示关闭事件中心（回到旧行为），仍由各运行路径处理本地通知和兜底轮询；大于 0 时写入后即时唤醒等待方，事件只是去重读一次的提示，缺口或溢出时按持久游标重读。改动需重启 Gateway。
+gateway_event_hub_ring_events: auto
+# 事件中心开启后的兜底轮询间隔（秒），0~60，覆盖派发、渠道投递和通知长轮询（停泊连接的补查周期）。默认 auto：事件中心开启时取 2 秒；事件中心关闭或无画像时取 0。0 表示保持各循环原有间隔；事件中心关闭时不生效。SSE 的授权复核与心跳等待另封顶 2 秒。漏掉一次唤醒时最多多等这么久。改动需重启 Gateway。
+gateway_event_fallback_poll_seconds: auto
+# SQLite 每个库文件（runtime.db、local.db、运行索引等）普通车道的连接上限，默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值24；派生 clamp(4×CPU, 24, SQLite进程上限/4)，18核为72），范围≥24。
+# 单 owner 高并发时所有回合挤在同一组库上，这个值决定每个库同时能开多少条连接；显式值超过 FD 预算/4（每条连接约占库、-wal、-shm、代次锁共4个FD）时截断，进程级 SQLite 上限照常生效；运行时 SQLite 未含 WAL-reset 修复时保持24；续租/控制车道的保留额度不变；保存后重启Gateway生效。
+sqlite_connections_per_db: auto
+# HTTP socket 阶段超时，单位秒，0.1..300；宿主参数，与请求排队超时分开，重启加载。
+gateway_http_socket_timeout_seconds: 5.0
+# 普通 HTTP 请求的排队超时，单位秒，0.01..300，重启加载。只有明文选择器的停止专用车道保留已入队请求，仍受容量和读写超时约束。
+# TLS、关闭独立车道（gateway_http_control_lane_workers 为 0）和飞书 /ask 均沿用普通排队超时。
+gateway_http_queue_timeout_seconds: 2.0
+# Curator 每日调用额度，单位次/日，非负整数，0表示不限；宿主配额不可由模型自改，重启加载。
+curator_daily_quota: 5000
+# 每批次按角色接纳的数量上限，单位个/批次，默认空映射；值严格非负整数，拒绝布尔，0不接纳该角色。
+# 不是跨批次总并发上限；可由模型调整策略，角色名归一为小写，配置重启加载。
+runner_role_limits: {}
+# 请求提交传输阶段的等待上限，单位秒，0.1..300；与 gateway_request_timeout 取较小值，不是结果等待超时，重启加载。
+gateway_submission_timeout_cap_seconds: 30.0
+# /status 查询等待会话状态快照的最长时间（秒），适用于冷启动首次查询和写入后查询，保存后热更新。
+# 兼容 0.1 至 25.0 秒的既有配置，实际快照等待最多 2.5 秒。
+gateway_conversation_status_wait_seconds: 2.0
+# 单飞定时任务逾期方式，backlog 沿用既有积压行为，skip 跳过重叠实例，coalesce 合并逾期实例。
+# 按部署配置启用，启动时加载。
+scheduler_interval_overlap_policy: backlog
+# 留存扫描和记忆整理读取会话历史时，每片最多处理的条目数，至少 1；重启加载。
+# 同时限制 Gateway 后台唤醒对账应用段每拍最多处理的候选任务数（游标跨拍续扫，每拍至少处理 1 个）。
+retention_scan_slice_entries: 128
+# 同一维护分片的读取字节预算，至少 1024，默认 8 MiB；未处理的历史留待后续，重启加载。
+retention_scan_slice_bytes: 8388608
+# 同一维护分片的协作让出时间，单位毫秒，默认 75，至少 1；已开始的单次文件读取可以超过此时间，重启加载。
+# 同时是 Gateway 后台唤醒对账应用段每拍的墙钟上限（不超过本拍规划预算；已开始的单个候选可以超过此时间）。
+retention_scan_slice_ms: 75
+# 冷历史切段按 UTC 日（day）或从周一开始的 UTC 周（week），部署配置，重启加载。
+cold_segment_period: day
+# 冷段大小上限（字节），默认 50 MiB，0 沿用各存储原有上限；单条不可拆记录按各存储合同处理。
+cold_segment_max_bytes: 52428800
+# 老散文件合包、校验并发表索引后保留原件的冷静期，单位天，部署配置保存后热更新。
+# 0 允许在验证并发、原件身份和段内摘要后立即清理。
+legacy_segment_unlink_grace_days: 7
+# 新终态立即入段，散件保留指定秒数供滚升中的旧客户端读取。范围 0–3600 秒，0 立即清理，重启加载。
+gateway_terminal_loose_grace_seconds: 60.0
+# READY 后空闲时自动为现有 runtime.db 建立工具操作时间索引。前台进入或达到单次预算（毫秒）时回滚并择机重试。
+# 0 关闭，最大 300000 毫秒；SQLite 的单次系统读写或提交可能越过截止点。重启加载。
+runtime_db_operation_index_budget_ms: 30000
+# READY 后空闲时，符合磁盘和空闲页条件的旧 local.db 自动尝试影子重建。0 关闭，最大 3600 秒。
+# 此为一次尝试的协作预算，由正在执行的重建阶段在可中断位置检查。重启加载。
+local_store_shadow_rebuild_budget_seconds: 900.0
+# 自动影子重建丢弃一次尝试后的初始退避（秒）。连续丢弃时指数增长，按库持久化；重启加载。
+local_store_shadow_rebuild_backoff_initial_seconds: 900
+# 自动影子重建的单次退避上限（秒）；重启加载。
+local_store_shadow_rebuild_backoff_max_seconds: 86400
+# 每个 owner 的源库及 WAL 在全新影子重建前须持续不变的秒数。0 关闭静默等待；重启加载。
+local_store_shadow_rebuild_owner_quiet_seconds: 600
+# 旧数据无损封存（存储迁移）后台线程可用的 CPU 份额，单位为单核百分比，0..100，0 表示不启动迁移；READY 之后才运行。
+# 每片上限沿用 retention_scan_slice_entries/bytes/ms，前台请求进行或源被写入时按片让步；宿主参数，重启加载。
+# 同一份额也给 owner 维护的积压续片排拍：本拍有推进、且有通道因片预算用尽而停时，下一拍在本拍维护线程 CPU 按此份额
+# 折算的间隔后开始（至少 retention_scan_slice_ms），不再等 owner_maintenance_scan_interval_seconds；0 时续片仍按扫描间隔。
+storage_migration_cpu_budget_percent: 25
+# 终态控制回执留存天数，0 表示永久保留。被运行中代次引用的回执继续保留。
+gateway_control_operation_retention_days: 7
+# 停止操作的补证总窗口，从本次停止开始计时，默认 600 秒。0 关闭延期补证；首轮 120 秒证明期限照常生效。
+# 仅重验原执行代次。修改后重启 Gateway，对新受理的停止操作生效。
+gateway_stop_late_proof_window_seconds: 600
+# 启用后，下一维护轮新封存的回执按 UTC 月分区。开启前须升级所有参与读取的 Gateway。
+# 现行读者同时读取原平铺段及已写入的月段。停用仅影响新段，旧版本读者无法读取已写月段。
+gateway_receipt_monthly_partitions: false
+# 仅清理已证实废弃且从未发布的回执定位重建暂存目录，沿用维护批次预算。每项为 0 时不限制该项。
+gateway_receipt_staging_retention_days: 0
+# 未发布且已证实废弃的回执索引暂存条数上限；0 表示不限制条数。
+gateway_receipt_staging_max_entries: 0
+# 未发布且已证实废弃的回执索引暂存字节上限；0 表示不限制字节数。
+gateway_receipt_staging_max_bytes: 0
+# 记忆引用 pin source 的分块读取尺寸，单位字节，至少1024，默认64 KiB；宿主参数，重启加载。
+memory_reference_pin_chunk_bytes: 65536
+# 推理能力探测的输出上限，单位tokens，至少1；仍受模型档案上限约束，模型可调策略，重启加载。
+reasoning_probe_max_output_tokens: 40000
+# 推理能力探测的请求期限，单位秒，严格大于0且有限；模型可调策略，重启加载。
+reasoning_probe_timeout_seconds: 180.0
+model_backend: "openai_compatible"
+api_base: "http://127.0.0.1:18080/v1"
+model_name: "fake-shell"
+api_key: "lab-synthetic-placeholder"

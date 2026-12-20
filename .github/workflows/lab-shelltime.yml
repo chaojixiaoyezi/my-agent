@@ -1,0 +1,37 @@
+name: Lab shell timing (native x86_64)
+
+on:
+  push:
+    branches: ["lab/shelltime-*"]
+
+jobs:
+  shelltime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14t"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+      - name: Install
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -e ".[dev,secrets,scale]"
+      - name: Prepare bubblewrap sandbox on the runner
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          python3 -c 'from agent_py_agent.agent.tooling.sandbox import main; raise SystemExit(main([]))'
+      - name: Host facts
+        run: nproc; uname -r; cat /proc/loadavg; python3 -c 'import sys; print(sys.version, sys._is_gil_enabled())'; command -v bwrap; bwrap --version
+      - name: Measure
+        env:
+          LEVELS: "1 10 100"
+        run: bash lab_shelltime/measure.sh
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: shelltime-out
+          path: ${{ runner.temp }}/out
