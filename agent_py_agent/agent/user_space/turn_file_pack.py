@@ -545,13 +545,6 @@ def _activated_ns(root):
     return int(value * 1_000_000_000) if type(value) in (int, float) and value > 0 else None
 
 
-def _export_pending(db):
-    if db.execute("SELECT 1 FROM meta WHERE state IN ('exporting','exported') LIMIT 1").fetchone():
-        return True
-    return (k0._file_row_schema_current(db)
-            and db.execute("SELECT 1 FROM fr_watermark WHERE kind='export' LIMIT 1").fetchone() is not None)
-
-
 class _Changed(OSError):
     """原件在打包后被改写或替换；保留原件，下一页按新修订再打包。"""
 
@@ -594,7 +587,7 @@ def _write_page(root, page):
         if not ticket or not ticket.published:
             return {**counts, "reason": "storage_fence"}
         with sqlite_owner_lane(root), k0._state(owner, ticket, write=True, nonblocking=True) as (db, _):
-            if _export_pending(db):
+            if k0._export_pending(db, ticket):
                 return {**counts, "reason": "export_pending"}
             k0._install_file_row_step(db)
             k0._install_segment_step(db)

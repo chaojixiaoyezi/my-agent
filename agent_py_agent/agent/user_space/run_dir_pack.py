@@ -3,13 +3,12 @@
 主人 12-18 01:1x：监控要在这一版做好；旧件只保证能读，从更新开始精简（12-17）。
 - 只认本版新建运行时写进 work/run_workspace.json 的归属标记（RUN_PACK_ORIGIN_KEY，建立后不变）；旧版建的、
   或标记读不清的运行永远留散件，只按 run_workspace_locks 退役六把空锁。
-- 只打包纯骨架运行：八份正文、它们的锁和骨架空目录。有子代理（child_run_ids 或子代理写出的文件）、产物、
-  工具输出或任何其它文件的运行留散件：这些文件有别的读者，本版不改。
+- 打包骨架和 work/blobs/tool_outputs 下的工具输出。带子代理、交付物或其它文件的运行留散件。
 - 次序固定：只读收集 → 逐份追加正文并读回逐字节核对 → 追加整目录清单（覆盖水位）并读回 → 借全部原写锁、
   复核目录与每份正文身份 → 整目录一次 rename 进本户回收站暂存 → 删暂存。任一步中断只留完整原目录，或已发表
   的包加回收站里的残件（下一页清掉）；原处从不出现缺 state.json 的 work/。
 - 读者：原件在读原件；原件不在才读本运行最新发表的整目录清单所列修订（逐份摘要核对）。
-- 回退：不导回。1208/1117 看不到已打包的新运行（主人 12-17 允许），它们的留存、恢复和调度只读散件。
+- 回退：纯骨架仍不导回（主人 12-17 允许）。有工具输出的运行由 export-back 按发表的清单导回。
 """
 from __future__ import annotations
 
@@ -43,11 +42,13 @@ _FILES = ("work/state.json", "work/task.yaml", "work/run_workspace.json", "work/
           "work/refs/artifacts/manifest.json", "work/collab/messages.jsonl", "work/collab/findings.jsonl",
           "work/collab/blackboard.md")
 _LOCKS = frozenset(name + ".lock" for name in _FILES)
-# 真实运行一调过工具就有 work/blobs/tool_outputs（索引在里面）；留存回收工具输出后只剩这两层空目录，
-# 空的算骨架。里面有任何文件（索引、锁、输出）就不是纯骨架：读工具输出的读者不经月段（见 SA-9 报告）。
+# 已结算运行的 work/blobs/tool_outputs（索引与外置包装/侧文件）随整目录一起进本户月段，各工具输出读口按散件优先回退月段。
 _DIRS = frozenset(("output", "work", "work/runtime", "work/agents", "work/logs", "work/collab",
                    "work/collab/evidence_packets", "work/refs", "work/refs/artifacts", "work/summaries",
                    "work/blobs", "work/blobs/tool_outputs"))
+_TOOL_OUTPUT_DIR = "work/blobs/tool_outputs"
+_TOOL_OUTPUT_WITNESS = ".index.append-witness.json"
+_TOOL_INDEX_MEMBER = "work/blobs/tool_outputs/index.jsonl"
 # 一个运行目录最多检查的目录项；骨架只有 30 项左右，超过即不是纯骨架。
 _UNIT_MAX_ENTRIES = 64
 # measured: 12-18 07:2x, sweeping 8 skeleton leftovers took 61-206 ms (median 116) at load 50 on 18 cores
@@ -59,6 +60,35 @@ _LATEST = ("SELECT revision FROM segment_lookup WHERE scope=? AND kind=? AND id=
            "ORDER BY packed_at DESC, revision DESC LIMIT 1")
 _HAS = "SELECT 1 FROM segment_lookup WHERE scope=? AND kind=? AND id=? AND revision=?"
 _UNITS = "SELECT DISTINCT id FROM segment_lookup WHERE scope=? AND kind=? AND id GLOB ?"
+_PACKED_TOOL_INDEXES = (
+    "SELECT DISTINCT id FROM segment_lookup WHERE scope=? AND kind=? AND id GLOB ? ORDER BY id"
+)
+
+
+def _tool_output_leaf(rel: str) -> str:
+    parent, sep, leaf = rel.rpartition("/")
+    if not sep or parent != _TOOL_OUTPUT_DIR or not leaf or leaf in (".", ".."):
+        return ""
+    if leaf.endswith(".lock"):
+        base = leaf[:-5]
+        if base in ("index.jsonl", _TOOL_OUTPUT_WITNESS) or (
+            not base.startswith(".") and base.endswith((".json", ".blob"))
+        ):
+            return "lock"
+        return ""
+    if leaf in ("index.jsonl", _TOOL_OUTPUT_WITNESS) or (
+        not leaf.startswith(".") and leaf.endswith((".json", ".blob"))
+    ):
+        return "file"
+    return ""
+
+
+def _packable_file(rel: str) -> bool:
+    return rel in _FILES or _tool_output_leaf(rel) == "file"
+
+
+def _packable_lock(rel: str) -> bool:
+    return rel in _LOCKS or _tool_output_leaf(rel) == "lock"
 
 
 def _k0():
@@ -97,7 +127,7 @@ def _key(name):
 def _locate(path):
     """<owner>/runs/<日>/<键>[/<成员>] → (owner, "runs/<日>/<键>", 成员相对路径)；不是规范运行路径返回 None。"""
     parts = Path(path).absolute().parts
-    for index in range(len(parts) - 3, max(len(parts) - 8, 0), -1):
+    for index in range(len(parts) - 3, max(len(parts) - 10, 0), -1):
         if parts[index] == "runs" and _day(parts[index + 1]) and _key(parts[index + 2]):
             return Path(*parts[:index]), "/".join(parts[index:index + 3]), "/".join(parts[index + 3:])
     return None
@@ -286,6 +316,39 @@ def packed_run_roots(owner_home: str | Path, day: str | None = None) -> list[Pat
     return list(_roots_from_rows(owner, _unit_rows(owner, day)))
 
 
+def packed_run_tool_output_index_paths(owner_home: str | Path) -> tuple[Path, ...]:
+    """返回本户已发表整目录包中含 work/blobs/tool_outputs/index.jsonl 的规范路径（原目录仍在时跳过）。"""
+    owner = Path(owner_home).expanduser().resolve(strict=False)
+    if not _stream_present(owner):
+        return ()
+    suffix = "/" + _TOOL_INDEX_MEMBER
+    pattern = f"runs/*/*/{_TOOL_INDEX_MEMBER}"
+    try:
+        with ExitStack() as stack:
+            snapshot = _Snapshot(owner, stack)
+            rows = snapshot.db.execute(
+                _PACKED_TOOL_INDEXES, (snapshot.scope, RUN_DIR_STREAM, pattern)
+            ).fetchall()
+            paths: list[Path] = []
+            for (member_id,) in rows:
+                if not member_id.endswith(suffix):
+                    continue
+                relative = member_id[:-len(suffix)]
+                parts = relative.split("/")
+                if len(parts) != 3 or parts[0] != "runs" or not _day(parts[1]) or not _key(parts[2]):
+                    continue
+                run_root = owner.joinpath(*parts)
+                if os.path.lexists(run_root):
+                    continue
+                if snapshot.db.execute(
+                    _LATEST, (snapshot.scope, RUN_DIR_STREAM, _UNIT_PREFIX + relative)
+                ).fetchone() is not None:
+                    paths.append(owner.joinpath(*member_id.split("/")))
+            return tuple(paths)
+    except _read_errors() as exc:
+        raise _unreadable(exc, owner / "runs") from exc
+
+
 def packed_run_state_paths(owner_home: str | Path, day: str | None, loose: set[Path] | None, *,
                            limit: int | None = None, before: Path | None = None) -> list[Path]:
     """默认在完整快照中按升序取缺失散件；列表用逆序键页和上页末项续读。
@@ -363,7 +426,7 @@ class RunPackSession:
         from ..local_storage.segment_store import SegmentStore
         from ..local_storage.stream_frames import SegmentError
         from .local_store_short_body import _catchup_grant
-        from .turn_file_pack import _export_pending, _main_granted
+        from .turn_file_pack import _main_granted
 
         k0 = _k0()
         try:
@@ -374,12 +437,12 @@ class RunPackSession:
                 return False
             self._stack.enter_context(sqlite_owner_lane(self.root))
             db, _ = self._stack.enter_context(k0._state(owner, ticket, write=True, nonblocking=True))
-            if _export_pending(db):
+            if k0._export_pending(db, ticket):
                 self.reason = "export_pending"
                 return False
             k0._install_file_row_step(db)
             k0._install_segment_step(db)
-            # 结构章在同一短写事务；月段追加各用自己的短事务。不写 FileRows 标记：回退不导回这个流。
+            # 月段追加各用自己的短事务。停服导回从整目录清单取已发表修订。
             db.commit()
             os.close(open_directory_beneath(self.root, (_SEGMENT_ROOT,), create=True, require_dir_fd=True))
             self.store = SegmentStore(self.root / _SEGMENT_ROOT, db, scope=owner.key, stream=RUN_DIR_STREAM)
@@ -417,7 +480,9 @@ def _walk(base, stack):
                 name = entry.name
                 entries += 1
                 child = f"{rel}/{name}" if rel else name
-                if entries > _UNIT_MAX_ENTRIES or (child not in _DIRS and child not in _FILES and child not in _LOCKS):
+                if entries > _UNIT_MAX_ENTRIES or (
+                    child not in _DIRS and not _packable_file(child) and not _packable_lock(child)
+                ):
                     return None
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 if stat.S_ISDIR(info.st_mode) and child in _DIRS:
@@ -428,9 +493,9 @@ def _walk(base, stack):
                         return None
                     dirs[child] = (sub, opened)
                     pending.append(child)
-                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and child in _FILES:
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and _packable_file(child):
                     files[child] = info
-                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and child in _LOCKS and info.st_size == 0:
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and _packable_lock(child) and info.st_size == 0:
                     locks[child] = info
                 else:
                     return None
@@ -651,7 +716,7 @@ def _remove_leftover(parent, name, stack, rel=""):
         info = os.stat(entry, dir_fd=fd, follow_symlinks=False)
         if stat.S_ISDIR(info.st_mode) and child in _DIRS:
             removed += _remove_leftover(fd, entry, stack, child)
-        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and (child in _FILES or child in _LOCKS):
+        elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and (_packable_file(child) or _packable_lock(child)):
             os.unlink(entry, dir_fd=fd)
             removed += 1
         else:
@@ -754,6 +819,7 @@ __all__ = [
     "pack_run_directory",
     "packed_run_roots",
     "packed_run_state_paths",
+    "packed_run_tool_output_index_paths",
     "read_packed_run_file",
     "read_packed_run_files",
     "restore_packed_run",

@@ -361,6 +361,7 @@ def _packer(owner, now, ports, pages, result, start):
 
 
 def _page(root, parts, ports, cutoff, until, days, current_day, position, result, kept, busy, packer):
+    mutated = bool(position.get("visit_changed"))
     try:
         while (current_day is not None and result["scanned"] < _PAGE_RUNS
                and time.monotonic() + _FINISH_RESERVE < until):
@@ -382,18 +383,24 @@ def _page(root, parts, ports, cutoff, until, days, current_day, position, result
                 if packed is not None:
                     result["packed_runs"] += 1
                     result["packed_files"] += packed
+                    mutated = True
                     # Packing has its own page budget (_PACK_RUNS, _PACK_SECONDS); the scan goes on within it.
                     until = max(until, time.monotonic() + _PAGE_SECONDS)
                 if reason:
                     kept[reason] = kept.get(reason, 0) + 1
             if not end:
-                position = following
+                position = {**following, "visit_changed": True} if mutated else following
+                continue
+            if mutated:
+                position = {}
+                mutated = False
                 continue
             index = days.index(current_day) + 1
             current_day = days[index] if index < len(days) else None
             position = {}
     except _Yield:  # keep: partial, the page budget is spent and the cursor resumes at this run next tick
-        pass
+        if mutated and position:
+            position = {**position, "visit_changed": True}
     except (OSError, NoFollowPathError, ValueError):
         # An unknown source never relaxes a check; start from the first day on the next due pass.
         kept["page_unverified"] = kept.get("page_unverified", 0) + 1

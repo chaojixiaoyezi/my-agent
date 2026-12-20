@@ -502,6 +502,17 @@ class ConversationDomain:
 _MARKER_SCHEMA = "plugin_thread_delete.v1"
 _INDEX_NAME = re.compile(r"[0-9a-f]{64}\.json")
 _SHARDS = tuple(f"{value:02x}" for value in range(256))
+_NODE_STORE_MEMBERS = (
+    ".nodes.sqlite3-wal",
+    ".nodes.sqlite3-shm",
+    ".nodes.sqlite3-journal",
+    ".nodes.sqlite3",
+)
+_NODE_STORE_LOCKS = (
+    ".nodes.sqlite3.lock",
+    ".nodes.sqlite3.recovery-intent.json.lock",
+    ".nodes.sqlite3.generation.lock",
+)
 
 
 def _parts(root, path):
@@ -551,6 +562,7 @@ def _unlink(root, parts, *, stamp=None, identity=None):
             raise NoFollowPathError("thread deletion member was replaced")
         os.unlink(parts[-1], dir_fd=parent)
         os.fsync(parent)
+        return True
     finally:
         os.close(parent)
 
@@ -687,6 +699,7 @@ class _DeleteReadBudget:
 
 
 def _delete_index_bucket(root, parts, required_prefix, budget, read_budget):
+    node_members = set()
     try:
         directory = open_directory_beneath(root, parts, require_dir_fd=True)
     except FileNotFoundError:
@@ -704,6 +717,11 @@ def _delete_index_bucket(root, parts, required_prefix, budget, read_budget):
                         if not emptied:
                             return budget, False
                         continue
+                    if name in _NODE_STORE_LOCKS:
+                        continue
+                    if name in _NODE_STORE_MEMBERS:
+                        node_members.add(name)
+                        continue
                 if _INDEX_NAME.fullmatch(name) is None or (
                     required_prefix is not None and not name.startswith(required_prefix)
                 ):
@@ -715,6 +733,23 @@ def _delete_index_bucket(root, parts, required_prefix, budget, read_budget):
                 budget -= 1
     finally:
         os.close(directory)
+    if node_members:
+        from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
+
+        if not budget:
+            return budget, False
+        # 消息锁已封住写入。整批只排空一次连接，删除不签发恢复意图。
+        try:
+            with runtime_db_generation_guard(root.joinpath(*parts, ".nodes.sqlite3"),
+                                             exclusive=True, create_intent=False):
+                for name in _NODE_STORE_MEMBERS:
+                    if name in node_members:
+                        if not budget:
+                            return budget, False
+                        _unlink(root, (*parts, name))
+                        budget -= 1
+        except RuntimeDatabaseDeferred as exc:
+            raise NoFollowPathError("transcript index generation is busy") from exc
     if required_prefix is not None and not _remove_empty(root, parts):
         return budget, False
     return budget, True
@@ -764,7 +799,15 @@ def _cleanup_archives(root, archive, state):
         if not emptied:
             return False
         state["index_bucket"] += 1
-    return state["index_bucket"] > len(_SHARDS)
+    if state["index_bucket"] <= len(_SHARDS):
+        return False
+    # 扫描顺序不能决定代次锁寿命。旧删除记录可能已扫完全部桶，只剩守卫生成的锁。
+    for name in _NODE_STORE_LOCKS:
+        if not budget:
+            return False
+        if _unlink(root, (*index_parts, name)):
+            budget -= 1
+    return True
 
 
 def _pending(thread_id, code, instruction):

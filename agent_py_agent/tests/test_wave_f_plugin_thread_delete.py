@@ -202,6 +202,15 @@ def test_delete_cleans_prepared_rotation_before_hot_publish(channel, compact_cas
     assert not stage.exists() and not manifest.exists() and not archive.exists()
 
 
+def _legacy_node(index, key):
+    """轮转现在只写节点库。用原散件写口留下一份旧节点，覆盖两种存量并存的删除。"""
+    from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
+
+    writer = ImmutableJsonIndex(index.parent, (index.name,))
+    name = writer._save({"entries": {key: True}})["ref"]["ref"]
+    return index / name
+
+
 @pytest.mark.parametrize("member_kind", ["segment", "index", "hot"])
 def test_delete_rejects_regular_file_replacement_between_pages(member_kind, compact_case, monkeypatch):
     from agent_py_agent.agent.plugin_host import conversations
@@ -212,15 +221,15 @@ def test_delete_rejects_regular_file_replacement_between_pages(member_kind, comp
     assert len(segments) > 1
     handler = ThreadSettingsV2Handlers(store, context, authorized=authorized)
     params = {"thread_id": hot.stem}
-    monkeypatch.setattr(conversations, "DELETE_BATCH_SIZE", 1)
-    assert handler.delete_thread(params)["cleanup_pending"] is True
-    assert not segments[0].exists() and store.threads.load(hot.stem) is None
     if member_kind == "segment":
         target = segments[-1]
     elif member_kind == "index":
-        target = next((archive / "index").rglob("*.json"))
+        target = _legacy_node(archive / "index", "previous")
     else:
         target = hot
+    monkeypatch.setattr(conversations, "DELETE_BATCH_SIZE", 1)
+    assert handler.delete_thread(params)["cleanup_pending"] is True
+    assert not segments[0].exists() and store.threads.load(hot.stem) is None
     saved = target.with_name(target.name + ".save")
     if member_kind == "hot":
         assert not target.exists()
@@ -319,8 +328,7 @@ def gc_swept_thread(request, compact_case):
         assert transcript_manifest(hot, root=store.storage.root)["segment_count"] >= 2
 
         index = hot.parent / "archive" / thread_id / "index"
-        for node in index.glob("*.json"):
-            aged(node)
+        aged(_legacy_node(index, "obsolete"))
         gc_home = SimpleNamespace(owner_home_dir=home.home_dir, owner_workspace_dir=home.workspace_dir,
                                   owner_data_dir=home.data_dir, owner_compact_dir=home.compact_dir)
         maintenance = request_for(gc_home, kind="conversation_messages")
@@ -353,16 +361,14 @@ def gc_swept_thread(request, compact_case):
 
 @pytest.mark.parametrize("retained", [False, True], ids=["empty", "interrupted-gc"])
 def test_delete_reclaims_gc_quarantine(gc_swept_thread, retained, monkeypatch):
-    from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
     from agent_py_agent.agent.plugin_host import conversations
 
     case = gc_swept_thread
     if retained:
-        writer = ImmutableJsonIndex(case.index.parent, (case.index.name,))
         for number in range(2):
-            name = writer._save({"entries": {f"interrupted-{number}": True}})["ref"]["ref"]
+            node = _legacy_node(case.index, f"interrupted-{number}")
             # 模拟 GC 已重命名、尚未 unlink 就退出。
-            (case.index / name).rename(case.quarantine / name)
+            node.rename(case.quarantine / node.name)
     monkeypatch.setattr(conversations, "DELETE_BATCH_SIZE", 1)
 
     def remaining_members():

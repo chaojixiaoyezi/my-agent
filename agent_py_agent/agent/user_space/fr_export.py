@@ -22,8 +22,9 @@ from types import MappingProxyType
 from . import fr_domain_registry as catalog
 from . import fr_export_k7 as k7
 from . import fr_export_state as journal
+from . import fr_export_turns as turns
 from . import owner_state as state
-from .fr_export_files import directory, install_output, matches
+from .fr_export_files import directory, install_output, matches, run_destinations
 from .fr_export_old import FrozenReaders, OldReader, Probe
 from .fr_export_state import Refusal, Source, need
 from .fr_export_state import Watermark as Watermark
@@ -41,13 +42,14 @@ class Output:
 @dataclass(frozen=True)
 class Page:
     files: tuple[Output, ...]
-    next_cursor: int | None
+    next_cursor: int | str | None
+    directories: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class Exporter:
     version: str
-    page: Callable[[Source, str, int], Page]
+    page: Callable[[Source, str, int | str], Page]
     body: Callable[[Source, Output], bytes]
     # Run the original reader in a child of this exact release; return evidence only on semantic match.
     # No script, executable, release path or opt-out is accepted from the DB or CLI.
@@ -68,7 +70,7 @@ def registry(entries):
     return MappingProxyType(result)
 
 
-EXPORTERS = registry(((k7.DOMAIN, k7.EXPORTER),))
+EXPORTERS = registry(((k7.DOMAIN, k7.EXPORTER), *turns.exporters(Exporter)))
 
 
 def order():
@@ -101,6 +103,9 @@ def collect(db, owner_key, current_epoch):
                                    entry.export_order, entry.export_after, journal._RELEASES,
                                    [asdict(adapter.old_reader.probe(r)) for r in journal._RELEASES]])
         mark = journal.capture(db, row, contract)
+        if name in turns.DOMAINS_FROM_SEGMENTS:
+            need(mark.workspace == turns.ARCHIVE and not mark.last_birth and not mark.revision
+                 and not mark.visible_prefix and not mark.outbox_count, 'SOURCE_UNKNOWN', name)
         active = mark.epoch == current_epoch
         if not active:
             need(journal.verified(db, mark), 'WATERMARK_CHANGED', name)
@@ -171,22 +176,31 @@ def _page(source, stage, cursor):
         raise
     except Exception as exc:
         raise Refusal('SOURCE_UNKNOWN', name) from exc
-    need(type(page) is Page and type(page.files) is tuple and len(page.files) <= state._OWNER_STATE_MAX_ENTRIES
-         and (page.next_cursor is None or type(page.next_cursor) is int
-              and cursor < page.next_cursor < 2**63 and page.files), 'PLAN_INVALID', name)
+    need(type(page) is Page and type(page.files) is tuple and len(page.files) <= state._OWNER_STATE_MAX_ENTRIES,
+         'PLAN_INVALID', name)
+    following = page.next_cursor
+    if following is not None:
+        advances = (type(following) is str and following > (cursor or '') if name in turns.DOMAINS_FROM_SEGMENTS
+                    else type(following) is int and cursor < following < 2**63)
+        need(advances and page.files, 'PLAN_INVALID', name)
     sized, items, h = 0, [], hashlib.sha256()
+    if page.directories:
+        need(name in turns.RUN_DOMAINS and page.files, 'PLAN_INVALID', name)
+        journal.feed(h, page.directories)
     for item in page.files:
         relative = _checked_relative(item, name)
         sized += item.size
         need(sized <= state._OWNER_STATE_MAX_BYTES, 'PLAN_INVALID', name)
         try:
-            with directory(source, relative) as (_, chain, _check):
+            # 整目录退役后只剩运行日目录。计划固定这一层，放回时再核每个新建父目录的身份。
+            target = '/'.join(relative.split('/')[:3]) if page.directories else relative
+            with directory(source, target) as (_, chain, _check):
                 items.append((item, chain))
                 journal.feed(h, (asdict(item), chain))
         except (OSError, ValueError) as exc:
             raise Refusal('TARGET_UNSUPPORTED', name) from exc
     journal.feed(h, (stage, cursor, page.next_cursor))
-    return items, page.next_cursor, h.hexdigest()
+    return items, page.next_cursor, h.hexdigest(), page.directories
 
 
 def inventory(source, seen, *, disk_for=None, db=None):
@@ -200,14 +214,24 @@ def inventory(source, seen, *, disk_for=None, db=None):
     for stage in catalog.DOMAINS[name].export_order:
         cursor, pages = 0, []
         while cursor is not None:
-            items, following, digest = _page(source, stage, cursor)
-            for item, chain in items:
+            items, following, digest, directories = _page(source, stage, cursor)
+            for index, (item, chain) in enumerate(items):
                 # Physical parent + normalized leaf, not arbitrary path text, identifies the destination.
-                key = (*chain[-1], unicodedata.normalize('NFD', Path(item.relative).name).casefold())
+                parts = Path(item.relative).parts
+                suffix = '/'.join(parts[len(chain) - 1:])
+                key = (*chain[-1], unicodedata.normalize('NFD', suffix).casefold())
                 need(key not in seen, 'OVERLAP', name)
                 seen.add(key)
                 if disk_for is not None:
-                    disk_for((source.root / item.relative).parent).add_file(item.size)
+                    disk = disk_for(source.root.joinpath(*parts[:len(chain) - 1]))
+                    disk.add_file(item.size)
+                    if index == 0 and directories:
+                        # 每页是一棵运行目录，跨导出阶段和域也只计一次。
+                        for subdir in directories:
+                            folder = (*chain[-1], parts[2], subdir)
+                            if folder not in seen:
+                                seen.add(folder)
+                                disk.add_file(1)
             pages.append((cursor, following, digest))
             cursor = following
         schedule.append((stage, pages))
@@ -265,9 +289,11 @@ def _page_receipt(source, index, cursor, following, page_hash):
     return f'page/{index}/{cursor}', ('done', {'next': following, 'hash': page_hash})
 
 
-def _read_page(source, stage, cursor, following, page_hash):
-    items, actual, h = _page(source, stage, cursor)
+def _read_page(source, stage, cursor, following, page_hash, *, publish=False):
+    items, actual, h, directories = _page(source, stage, cursor)
     need(actual == following and h == page_hash, 'WATERMARK_CHANGED', source.watermark.domain)
+    if directories:
+        return run_destinations(source, items, directories, publish=publish)
     return items
 
 
@@ -279,7 +305,7 @@ def _export_stage(source, index, stage, pages, fence):
         if saved is not None:
             need(saved == receipt, 'WATERMARK_CHANGED', source.watermark.domain)
             continue
-        for item, identity in _read_page(source, stage, cursor, following, page_hash):
+        for item, identity in _read_page(source, stage, cursor, following, page_hash, publish=True):
             install_output(source, item, identity, content=EXPORTERS[source.watermark.domain].body,
                            check=fence.check)
         journal.put_intent(source, key, None, receipt)

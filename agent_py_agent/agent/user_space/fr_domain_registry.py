@@ -74,6 +74,7 @@ _BODIES = _paths('store', 'files/<rid>.txt', 'files/<bucket>/<rid>.txt',
                  'local.db:records.content_path', 'files/.dir-routing.json', '.files.dir-routing.json.lock')
 _CONV = 'workspace/conversations'
 _HIST = f'{_CONV}/threads/task_history/<thread>'
+_OWNER_CONV = ('owner/conversations', 'owner/workspace/runtime/workspaces/<scope>/conversations')
 _ARCHIVE = 'owner/memory_archive'
 _RUN = 'owner/runs/<day>/<run>/work'
 _OLD_TASK = 'owner/tasks/<day>/<slug>/work'
@@ -166,11 +167,14 @@ _DOMAINS = (
            forms=(KeyForm('publication', ('thread_id', 'dedupe_key'), 'workspace'),
                   KeyForm('responsibility', ('thread_id', 'task_id'), 'workspace'))),
     Domain('run_task', 'workspace', ('task_id',),
-           _paths(f'{_CONV}/tasks', '<task>.json', '.<task>.transition.lock'), refs.RUN_TASK, 'original_conversations',
+           _paths(f'{_CONV}/tasks', '<task>.json', '.<task>.transition.lock')
+           + tuple(f'{root}/tasks/<task>.json' for root in _OWNER_CONV), refs.RUN_TASK, 'original_conversations',
            ('original task link, owner and lifecycle evidence', 'task bytes and quiesced transition presence'),
            ('run_workspace',)),
     Domain('run_history', 'workspace', ('thread_id', 'task_id'),
-           _paths(_HIST, 'members/<bucket>/<member_hash>.json', 'pages/<page>.json', 'index.json'),
+           _paths(_HIST, 'members/<bucket>/<member_hash>.json', 'pages/<page>.json', 'index.json')
+           + tuple(f'{root}/threads/task_history/<thread>/members/<bucket>/<member_hash>.json'
+                   for root in _OWNER_CONV),
            refs.RUN_HISTORY, 'original_conversations',
            ('members/positions including removed entries', 'ordered pages', 'committed history head'), ('run_task',),
            forms=(KeyForm('history_page', ('thread_id', 'page'), 'workspace'), KeyForm('head', ('thread_id',), 'workspace'))),
