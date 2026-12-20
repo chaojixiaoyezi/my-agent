@@ -1896,7 +1896,7 @@ class _SchedulerRunOperations:
             # 仅排队挂接不改到期时间、运行状态或领取时钟输入。
             keep_projection = bool(options) and run["status"] == "queued"
             if options and not keep_projection:
-                self._with_claim_clock(store, in_place_runs=True)
+                store = self._with_claim_clock(store)
             self._write_store_unlocked(
                 store, admission, publish_due=not keep_projection, refresh_clock=not keep_projection,
             )
@@ -3238,22 +3238,20 @@ class _SchedulerStoreSupport:
                 if committed is not None:
                     store = committed.open_mutable_store()
                     if include_clock:
-                        self._with_claim_clock(store, in_place_runs=True)
+                        store = self._with_claim_clock(store)
                 else:
                     store = self._load_store_unlocked(recover=False, include_clock=include_clock)
             else:
                 self._check_tick_write_source(current)
                 store = current.editable_rows()
                 if include_clock:
-                    self._with_claim_clock(store, in_place_runs=True)
+                    store = self._with_claim_clock(store)
             yield store, admission
 
-    def _with_claim_clock(
-        self, store: Mapping[str, Any], *, readonly: bool = False, in_place_runs: bool = False
-    ) -> Mapping[str, Any]:
+    def _with_claim_clock(self, store: Mapping[str, Any], *, readonly: bool = False) -> Mapping[str, Any]:
         # 缓存只保存原始 JSON，跨进程续租不会被旧缓存盖掉。
         try:
-            result = self._claim_clock.apply_renewals(store, in_place_runs=in_place_runs)
+            result = self._claim_clock.apply_renewals(store)
         except (sqlite3.Error, OSError, SchedulerDueIndexError) as exc:
             raise SchedulerStateError(
                 f"续租时钟不可读取（{type(exc).__name__}）",

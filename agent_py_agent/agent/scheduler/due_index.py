@@ -925,9 +925,9 @@ class SchedulerClaimClock:
     def logical_bytes(conn: sqlite3.Connection) -> int:
         return conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
 
-    def apply_renewals(self, store: Mapping[str, Any], *, in_place_runs: bool = False) -> Mapping[str, Any]:
+    def apply_renewals(self, store: Mapping[str, Any]) -> Mapping[str, Any]:
         """只从已存在的权威时间表读取，并按当前活动身份叠合。"""
-        from .repository import _claim_matches
+        from .repository import _TrackedTable, _claim_matches
 
         runs = store["runs"]
         if not runs or not self.exists():
@@ -935,7 +935,8 @@ class SchedulerClaimClock:
         # 单条排队或等待记录不接受续租；不为了预检再遍历整份多运行账本。
         if _sole_unleased_run(runs) is not None:
             return store
-        result = runs if in_place_runs else None
+        # 只有写事务独占的行表可直接叠合，转成普通字典会丢失变更键和编码基座。
+        result = runs if isinstance(runs, _TrackedTable) else None
         with self._connection() as conn:
             # 安全创建空文件后，首个 schema 事务可能尚未提交。
             if not conn.execute("PRAGMA user_version").fetchone()[0]:
@@ -952,7 +953,7 @@ class SchedulerClaimClock:
                         **row, "claim_expires_at": expiry,
                         "updated_at": max(updated, _positive_timestamp(row.get("updated_at"))),
                     }
-        if in_place_runs or result is None:
+        if result is runs or result is None:
             return store
         return {**store, "runs": result}
 
