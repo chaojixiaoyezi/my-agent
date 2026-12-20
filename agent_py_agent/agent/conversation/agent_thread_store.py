@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..capability.subagent_entry_authority import PACKAGE_ENTRY_PURPOSE, SubagentEntryInitialization
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
 def ensure_agent_thread_record(
     store: ThreadStore,
     request: dict[str, Any],
+    staged: StagedAgentThread | None = None,
 ) -> ConversationThread:
     thread_id = str(request.get("thread_id") or "").strip()
     agent_run_id = str(request.get("agent_run_id") or "").strip()
@@ -46,19 +48,13 @@ def ensure_agent_thread_record(
         raise ValueError("agent_run_id is required")
     path = store.storage.thread_path(thread_id)
     transition = path.with_name(f".{path.name}.agent-thread")
-    current = now(request.get("now"))
-    expected_metadata = {
-        "thread_kind": "agent",
-        "agent_run_id": agent_run_id,
-        "parent_agent_thread_id": str(
-            request.get("parent_agent_thread_id") or ""
-        ).strip(),
-        "root_agent_thread_id": str(
-            request.get("root_agent_thread_id") or thread_id
-        ).strip(),
-        "agent_depth": max(0, int(request.get("agent_depth") or 0)),
-    }
     with locked_file_transition(transition):
+        if staged is not None:
+            # 新线程由原子写事务核对首次写入，竞争者已落盘时不得覆盖。
+            store.write(staged.thread, prepared_path=staged.path)
+            return staged.thread
+        current = now(request.get("now"))
+        expected_metadata = _agent_metadata(request, thread_id, agent_run_id)
         payload, error = read_json_object_report(
             path,
             context="conversation.agent_thread.read",
@@ -75,52 +71,88 @@ def ensure_agent_thread_record(
                     current=current,
                 ),
             )
-        advice = request.get("model_advice")
-        entry = request.get("package_entry_initialization")
-        if entry is not None and (not isinstance(entry, SubagentEntryInitialization)
-                                  or entry.run_id != agent_run_id or entry.thread_id != thread_id):
-            raise ValueError("subagent package entry requires an exact host preparation")
-        if advice is not None:
-            if not isinstance(advice, PendingSubagentModelAdvice):
-                raise ValueError("subagent model advice requires a host preparation")
-            expected_metadata[SUBAGENT_MODEL_ADVICE_KEY] = advice.pending_metadata(run_id=agent_run_id, thread_id=thread_id)
-            expected_metadata[SUBAGENT_FIRST_REQUEST_KEY] = {
-                "schema": SUBAGENT_FIRST_REQUEST_KEY, "status": "unsubmitted",
-                "operation_id": advice.operation_id, "child_run_id": agent_run_id,
-                "child_thread_id": thread_id,
-            }
-        elif entry is not None:
-            expected_metadata[SUBAGENT_FIRST_REQUEST_KEY] = {
-                "schema": SUBAGENT_FIRST_REQUEST_KEY, "status": "unsubmitted",
-                "child_run_id": agent_run_id, "child_thread_id": thread_id, "purpose": PACKAGE_ENTRY_PURPOSE,
-            }
-        thread = ConversationThread(
-            thread_id=thread_id,
-            canonical_user_id=str(
-                request.get("canonical_user_id") or agent_run_id
-            ).strip(),
-            owner_id=str(request.get("owner_id") or "").strip(),
-            owner_home=str(request.get("owner_home") or "").strip(),
-            # 子代理线程来源由宿主在 spawn 边界冻结；坏值或旧入口缺省时归一为空（未知、不可学）。
-            # 已有线程走 _ensure_existing_agent_thread，不覆盖创建时的来源。
-            learning_source=thread_source_projection(request.get("learning_source")) or {},
-            model_profile_id=str(request.get("model_profile_id") or "default"),
-            model_selection_revision=1,
-            model_selection_source="explicit" if request.get("explicit_model") is True else "inherited",
-            model_selection_last_explicit_revision=int(request.get("explicit_model") is True),
-            # 子代理档位只在物化新线程时写入一次；已有线程（恢复、重放）保持创建时的档位。
-            reasoning_effort=str(request.get("reasoning_effort") or ""),
-            title=str(request.get("title") or agent_run_id).strip()[:240],
-            created_at=current,
-            updated_at=current,
-            cwd=str(request.get("cwd") or "").strip(),
-            runtime_workspace_roots=normalized_runtime_workspace_roots(
-                request.get("runtime_workspace_roots")
-            ),
-            metadata=expected_metadata,
-        )
+        thread = _new_agent_thread(request, thread_id, agent_run_id, expected_metadata, current)
         store.write(thread)
         return thread
+
+
+@dataclass(frozen=True)
+class StagedAgentThread:
+    request: dict[str, Any]
+    thread: ConversationThread
+    path: Path
+
+
+def stage_agent_thread(request, path: Path) -> StagedAgentThread:
+    from ..common.json_io import write_private_json_file_atomic_no_newline_unlocked
+
+    thread_id, run_id = request["thread_id"], request["agent_run_id"]
+    metadata = _agent_metadata(request, thread_id, run_id)
+    thread = _new_agent_thread(request, thread_id, run_id, metadata, now(request.get("now")))
+    write_private_json_file_atomic_no_newline_unlocked(path, thread.to_dict(), durable=True)
+    return StagedAgentThread(request, thread, path)
+
+
+def _agent_metadata(request, thread_id, agent_run_id):
+    return {
+        "thread_kind": "agent",
+        "agent_run_id": agent_run_id,
+        "parent_agent_thread_id": str(
+            request.get("parent_agent_thread_id") or ""
+        ).strip(),
+        "root_agent_thread_id": str(
+            request.get("root_agent_thread_id") or thread_id
+        ).strip(),
+        "agent_depth": max(0, int(request.get("agent_depth") or 0)),
+    }
+
+
+def _new_agent_thread(request, thread_id, agent_run_id, expected_metadata, current):
+    advice = request.get("model_advice")
+    entry = request.get("package_entry_initialization")
+    if entry is not None and (not isinstance(entry, SubagentEntryInitialization)
+                              or entry.run_id != agent_run_id or entry.thread_id != thread_id):
+        raise ValueError("subagent package entry requires an exact host preparation")
+    if advice is not None:
+        if not isinstance(advice, PendingSubagentModelAdvice):
+            raise ValueError("subagent model advice requires a host preparation")
+        expected_metadata[SUBAGENT_MODEL_ADVICE_KEY] = advice.pending_metadata(run_id=agent_run_id, thread_id=thread_id)
+        expected_metadata[SUBAGENT_FIRST_REQUEST_KEY] = {
+            "schema": SUBAGENT_FIRST_REQUEST_KEY, "status": "unsubmitted",
+            "operation_id": advice.operation_id, "child_run_id": agent_run_id,
+            "child_thread_id": thread_id,
+        }
+    elif entry is not None:
+        expected_metadata[SUBAGENT_FIRST_REQUEST_KEY] = {
+            "schema": SUBAGENT_FIRST_REQUEST_KEY, "status": "unsubmitted",
+            "child_run_id": agent_run_id, "child_thread_id": thread_id, "purpose": PACKAGE_ENTRY_PURPOSE,
+        }
+    thread = ConversationThread(
+        thread_id=thread_id,
+        canonical_user_id=str(
+            request.get("canonical_user_id") or agent_run_id
+        ).strip(),
+        owner_id=str(request.get("owner_id") or "").strip(),
+        owner_home=str(request.get("owner_home") or "").strip(),
+        # 子代理线程来源由宿主在 spawn 边界冻结；坏值或旧入口缺省时归一为空（未知、不可学）。
+        # 已有线程走 _ensure_existing_agent_thread，不覆盖创建时的来源。
+        learning_source=thread_source_projection(request.get("learning_source")) or {},
+        model_profile_id=str(request.get("model_profile_id") or "default"),
+        model_selection_revision=1,
+        model_selection_source="explicit" if request.get("explicit_model") is True else "inherited",
+        model_selection_last_explicit_revision=int(request.get("explicit_model") is True),
+        # 子代理档位只在物化新线程时写入一次；已有线程（恢复、重放）保持创建时的档位。
+        reasoning_effort=str(request.get("reasoning_effort") or ""),
+        title=str(request.get("title") or agent_run_id).strip()[:240],
+        created_at=current,
+        updated_at=current,
+        cwd=str(request.get("cwd") or "").strip(),
+        runtime_workspace_roots=normalized_runtime_workspace_roots(
+            request.get("runtime_workspace_roots")
+        ),
+        metadata=expected_metadata,
+    )
+    return thread
 
 
 # LLM: Called only with the current record from ThreadStore.update_atomic; preserve model,

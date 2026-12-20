@@ -266,7 +266,7 @@ def _rebuild_published(
     force: bool,
     blocking: bool = True,
 ) -> tuple[int | None, tuple[ProjectionRecord, ...]]:
-    from .service import task_from_payload
+    from .service import sync_committed_workspace, task_from_payload
 
     workspace = getattr(manager, "workspace", None)
     if workspace is None:
@@ -300,6 +300,8 @@ def _rebuild_published(
         ):
             return published, ()
         task = task_from_payload(snapshot.payload)
+        if not force and task.agent_run_workspace_dir:
+            sync_committed_workspace(manager, task)
         records = _sync_task_projections(manager, task)
         failed = failed_projection_steps(records)
         if failed:
@@ -346,6 +348,7 @@ def publish_derived_projections(
     *,
     workspace: Path,
     key: str,
+    workspace_sync: Callable[[Any, SubAgentTask], None] | None = None,
 ) -> tuple[ProjectionRecord, ...]:
     workspace = Path(workspace)
     revision = _revision(task)
@@ -375,6 +378,8 @@ def publish_derived_projections(
         except (OSError, ValueError, TypeError) as exc:
             raise ProjectionFenceUnavailable(f"subagent projection fence unavailable: {type(exc).__name__}") from exc
         if revision != published:
+            if workspace_sync is not None:
+                workspace_sync(manager, task)
             records = sync_derived_projections(manager, task, task_dir, owner_projection)
             if failed_projection_steps(records):
                 return records

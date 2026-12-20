@@ -445,18 +445,17 @@ class RuntimeOperationsMixin:
         登记的 directory_id。
         """
         directory_id = directory_id_for_opaque(opaque_id, kind=kind)
-        now = time.time()
         with self._runtime_connection() as conn:
-            conn.execute(
-                """
-                INSERT OR IGNORE INTO id_path_mapping(opaque_id, id_kind,
-                                                      directory_id, created_at)
-                VALUES(?, ?, ?, ?)
-                """,
-                (opaque_id, kind, directory_id, now),
-            )
+            self._register_id_path(conn, opaque_id, kind, directory_id)
             conn.commit()
         return directory_id
+
+    @staticmethod
+    def _register_id_path(conn, opaque_id, kind, directory_id):
+        conn.execute(
+            "INSERT OR IGNORE INTO id_path_mapping(opaque_id, id_kind, directory_id, created_at) VALUES(?, ?, ?, ?)",
+            (opaque_id, kind, directory_id, time.time()),
+        )
 
     def directory_id_for(self, opaque_id: str, *, kind: str) -> str:
         """B.3：查映射；未登记先登记（路径拼接统一入口）。

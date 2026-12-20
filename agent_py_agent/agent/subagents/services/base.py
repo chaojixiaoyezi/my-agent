@@ -15,16 +15,21 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from agent_py_agent.agent.subagents.model_task import TakeoverRecord
+    from ...conversation.agent_thread_store import StagedAgentThread
+    from .persistence.service import InitialRunFiles
 
 import os
 import time
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from ...capability.subagent_entry_authority import SubagentEntryInitialization
 from ...common.id_generator import new_id as _framework_new_id
+from ...common.nofollow_fs import ensure_private_dir
 from ...conversation.business_contracts import BusinessExecutionContext, HostParentExecutionRef
 from ...conversation.host_actor import HostActorError, HostChannelActor, validate_actor_ancestor
 from ...path_access_policy import (
@@ -49,7 +54,7 @@ from .persistence.model_normalizers import (
     _normalize_context_packs,
     _normalize_quality_contract,
 )
-from .run_authority import write_create_run_authority
+from .run_authority import _persist_runtime_authority_attrs, write_create_run_authority
 
 
 # LLM: CreateRunParams is the sole normalized creation contract shared by root
@@ -101,6 +106,15 @@ class PreparedSubagentRun:
     parent_revision: int | None
     model_advice: PendingSubagentModelAdvice | None = None
     package_entry_initialization: SubagentEntryInitialization | None = None
+    initial: InitialRunFiles | None = field(default=None, repr=False, compare=False)
+    thread: StagedAgentThread | None = field(default=None, repr=False, compare=False)
+
+
+@contextmanager
+def staged_creations(manager, runs):
+    """每次锁外重备独占一组临时目录，失去代次或命中复用时随栈释放。"""
+    with ExitStack() as stack:
+        yield [manager.base_service.stage_run(run, stack) if run else None for run in runs]
 
 
 @dataclass(frozen=True)
@@ -474,6 +488,50 @@ class SubAgentBaseService:
             tasks.append(task)
         return tasks
 
+    def stage_run(self, prepared: PreparedSubagentRun, stack: ExitStack) -> PreparedSubagentRun:
+        from .persistence.service import stage_initial_run
+
+        manager = self.manager
+        home = Path(manager.owner_home_dir) if manager.owner_home_dir else manager.workspace
+        temporary = home / "tmp"
+        ensure_private_dir(temporary)
+        pending = stack.enter_context(TemporaryDirectory(dir=temporary, prefix="pending-"))
+        task = deepcopy(prepared.task)
+        self._set_scheduled_deadline(task)
+        thread = None
+        if manager.conversation_store is not None:
+            from ...conversation.agent_thread import subagent_thread_request
+            from ...conversation.agent_thread_store import stage_agent_thread
+
+            request = subagent_thread_request(manager, task, prepared.model_advice, prepared.package_entry_initialization)
+            thread = stage_agent_thread(request, Path(pending) / "thread.json")
+            task.attributes.pop("host_model_inheritance_diagnostic.v1", None)
+        identity = None
+        if manager.runtime_db is not None:
+            parent = prepared.params.host_parent_execution
+            identity = manager.runtime_db.prepare_run_identity(
+                parent.run_id if parent is not None else task.parent_id,
+                str((prepared.params.attributes or {}).get("conversation_task_id") or "").strip(),
+            )
+            _persist_runtime_authority_attrs(task, {
+                "task_id": identity.task_id, "task_run_id": identity.task_run_id,
+                "agent_run_id": identity.agent_run_id, "attempt_id": identity.attempt_id,
+            })
+        initial = stage_initial_run(manager.persistence, task, Path(pending), identity)
+        return replace(prepared, initial=initial, thread=thread)
+
+    def _set_scheduled_deadline(self, task: SubAgentTask) -> None:
+        task.attributes.pop("scheduled_run_deadline_at", None)
+        lookup = self.manager.scheduled_child_deadline
+        if lookup is not None and (task.root_id or "").startswith("srun_"):
+            deadline = lookup(task.root_id)
+            if deadline is not None:
+                if time.time() >= deadline:
+                    from ...runtime_db.operations import RuntimeConflictError
+
+                    raise RuntimeConflictError("定时轮次已到时限，不能再创建子代理")
+                task.attributes["scheduled_run_deadline_at"] = deadline
+
     # LLM: 原创建锁串行线程/DB/canonical 发布，权威未提交失败时回滚本次新建的孤立子线程与目标，绝不删复用旧线程。
     # 函数用途: 创建孩子及独立会话，传递宿主首次准备材料；复用准备时拒绝输入、父代次、权限或对象漂移。
     def create_run(
@@ -483,49 +541,59 @@ class SubAgentBaseService:
         prepared: PreparedSubagentRun | None = None,
     ) -> SubAgentTask:
         """Create one explicit subagent task record."""
-        with self._creation_guard_for(params):
+        from ..coordination import bind_creation_root_creator, holds_any_creation_guard
+
+        with ExitStack() as stack:
+            if not holds_any_creation_guard():
+                prepared = self.stage_run(prepared or self.prepare_run(params=params), stack)
+            stack.enter_context(self._creation_guard_for(params))
             prepared = (
                 self.prepare_run(params=params)
                 if prepared is None
                 else self._validated_prepared_run(params, prepared)
             )
             task = prepared.task
-            # 在原创建门内重新求值；预览、重试与续接都不能提交自报的剩余时间。
-            task.attributes.pop("scheduled_run_deadline_at", None)
-            lookup = getattr(self.manager, "scheduled_child_deadline", None)
-            if lookup is not None and (task.root_id or "").startswith("srun_"):
-                deadline = lookup(task.root_id)
-                if deadline is not None:
-                    if time.time() >= deadline:
-                        from ...runtime_db.operations import RuntimeConflictError
-
-                        raise RuntimeConflictError("定时轮次已到时限，不能再创建子代理")
-                    task.attributes["scheduled_run_deadline_at"] = deadline
-            from ..coordination import bind_creation_root_creator
+            self._set_scheduled_deadline(task)
+            initial = prepared.initial
+            if initial is not None:
+                ready = initial.publication.task
+                if task.attributes.get("scheduled_run_deadline_at") != ready.attributes.get("scheduled_run_deadline_at"):
+                    raise ValueError("准备期间定时运行期限已变更，请重新派工")
 
             host_parent = prepared.params.host_parent_execution
             creating_parent = host_parent.run_id if host_parent is not None else task.parent_id
             bind_creation_root_creator(self.manager.workspace, task.root_id, task.id, creating_parent)
             had_existing_thread, had_existing_goal = self._existing_thread_and_goal_flags(task)
             materialized = False
+            if initial is not None:
+                self.manager.persistence.run_index.mark_pending(task.id, task=ready)
             try:
                 self._materialize_agent_thread(
                     task,
                     model_advice=prepared.model_advice,
                     package_entry_initialization=prepared.package_entry_initialization,
+                    staged=prepared.thread, initializing=not had_existing_thread,
                 )
-                materialized = True
-                write_create_run_authority(self.manager, task, prepared.params)
+                materialized = self.manager.runtime_db is not None
+                write_create_run_authority(self.manager, task, prepared.params, initial)
             except BaseException as exc:
                 if (not materialized) or getattr(exc, "_run_authority_not_committed", False) is True:
-                    self._rollback_uncommitted_thread_and_goal(
-                        task,
-                        exc=exc,
-                        had_existing_thread=had_existing_thread,
-                        had_existing_goal=had_existing_goal,
-                    )
+                    try:
+                        if initial is not None:
+                            self.manager.persistence.run_index.discard_unpublished(task.id)
+                    finally:
+                        self._rollback_uncommitted_thread_and_goal(
+                            task,
+                            exc=exc,
+                            had_existing_thread=had_existing_thread,
+                            had_existing_goal=had_existing_goal,
+                        )
                 raise
-            _finalize_created_task(self.manager, task, prepared.params.parent_id)
+            if initial is not None:
+                for item in fields(ready):
+                    setattr(task, item.name, getattr(ready, item.name))
+                task._extra_fields = ready._extra_fields
+            _finalize_created_task(self.manager, task, prepared.params.parent_id, initial)
             bind_creation_root_creator(self.manager.workspace, task.root_id, task.id, creating_parent, confirmed=True)
             return task
 
@@ -545,6 +613,12 @@ class SubAgentBaseService:
     # LLM: 沿原算法重算但保留未发布 task 身份；参数/有效权限变化丢弃 init-only 建议，单纯父 revision 变化可保留，不重新授权。
     # 函数用途: 重新冻结原对象，拒绝已发布或身份漂移，让建议始终关联同一份创建事实。
     def refreeze_run(self, *, params: CreateRunParams, prepared: PreparedSubagentRun) -> PreparedSubagentRun:
+        if prepared.initial is not None:
+            # 同批的前一个孩子可能推进了父版本。权限和完整任务仍由 create_run 复核一次。
+            if prepared.parent_revision is None:
+                return prepared
+            parent = _load_parent_task(self.manager, params.parent_id)
+            return replace(prepared, parent_revision=_creation_parent_revision(parent))
         with self._creation_guard_for(params):
             self._require_unpublished_preparation(prepared)
             normalized = self._normalized_create_params(params)
@@ -611,11 +685,13 @@ class SubAgentBaseService:
     # LLM: 生命周期发布前沿原入口物化准确线程和 Goal；建议及包资格只来自宿主 typed 准备，已有 thread 不重植 pending/首请求标记。
     # 函数用途: 建立孩子会话并只在新线程初始化待验证建议，实际模型保持原继承或用户显式选择。
     def _materialize_agent_thread(self, task: SubAgentTask, *, model_advice: PendingSubagentModelAdvice | None = None,
-                                  package_entry_initialization: SubagentEntryInitialization | None = None) -> None:
+                                  package_entry_initialization: SubagentEntryInitialization | None = None,
+                                  staged: StagedAgentThread | None = None, initializing: bool) -> None:
         from ...conversation.agent_thread import ensure_subagent_thread
 
         ensure_subagent_thread(self.manager, task, model_advice=model_advice,
-                               package_entry_initialization=package_entry_initialization)
+                               package_entry_initialization=package_entry_initialization,
+                               staged=staged, initializing=initializing)
         from ...conversation.goal_delegation import seed_delegated_goal
 
         seed_delegated_goal(self.manager, task)
@@ -947,12 +1023,12 @@ def _task_permission_snapshot(manager: Any, params: CreateRunParams, parent_task
 
 
 # 权威写入后保存规范任务、登记协作能力及父子链接；本地任务表由可重放的派生投影更新。
-def _finalize_created_task(manager: Any, task: SubAgentTask, parent_id: str) -> None:
+def _finalize_created_task(manager: Any, task: SubAgentTask, parent_id: str, initial: InitialRunFiles | None) -> None:
     """Save task, register in local store, and link to parent if needed."""
     from ..coordination import defer_until_creation_guards_exit
     from ..debug_trace import trace_task_created
 
-    manager.save(task)
+    manager.save(task, initial=initial)
     created = deepcopy(task)
 
     def publish(_failure):

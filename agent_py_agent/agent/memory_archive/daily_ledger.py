@@ -58,6 +58,11 @@ def daily_events_path_for(root: str | Path, created_at: str | int | float | None
     return Path(root) / "daily" / _date_key(created_at) / "events.jsonl"
 
 
+def daily_event_ref(root: str | Path, task: Any, now: float) -> DailyLedgerAppendResult:
+    task_id = str(task.root_id or task.id)
+    return DailyLedgerAppendResult(daily_events_path_for(root, now), _event_id(task_id, task.id, now))
+
+
 def append_subagent_task_event(
     request: AppendSubagentTaskEventRequest | str | Path | None = None,
     task: Any | None = None,

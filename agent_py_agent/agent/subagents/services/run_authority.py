@@ -22,12 +22,14 @@ from ..models import SubAgentTask
 
 if TYPE_CHECKING:
     from .base import CreateRunParams
+    from .persistence.service import InitialRunFiles
 
 
 # LLM: 行为与原 SubAgentBaseService._write_authority_records 逐行一致，只把 self.manager 换成显式 manager；
 #   有写库副作用，失败按原口径记告警并原样抛出。
 # 函数用途: 创建子代理时写入权威运行链并回存链身份；没有权威库且非托管模式时直接返回。
-def write_create_run_authority(manager: Any, task: SubAgentTask, params: CreateRunParams) -> None:
+def write_create_run_authority(manager: Any, task: SubAgentTask, params: CreateRunParams,
+                               initial: InitialRunFiles | None = None) -> None:
     """R1：create_run 权威主链写入（A.4/A.5/A.6/A.7/A.9）。
 
     单事务落 Task→TaskRun→root AgentRun→第一个 pending AgentAttempt→(child)
@@ -53,6 +55,9 @@ def write_create_run_authority(manager: Any, task: SubAgentTask, params: CreateR
             except Exception:
                 pass
             raise err
+        if initial is not None:
+            with initial.publish():
+                pass
         return  # LOCAL_UNMANAGED（纯文件层/投影）→ 只走投影（显式选择）
     attrs = params.attributes if isinstance(params.attributes, dict) else {}
     task_attrs = getattr(task, "attributes", None)
@@ -90,6 +95,8 @@ def write_create_run_authority(manager: Any, task: SubAgentTask, params: CreateR
                 **({"delegation_scope": constraints_data} if constraints_data is not None else {}),
             }
 
+            if initial is not None:
+                call_kwargs.update(identity=initial.identity, publish=initial.publish)
             if origin := _planning_origin(manager, task):
                 call_kwargs["planning_origin"] = origin
             caller_budget = 0.0 if getattr(repo, "existing_only", False) else None
@@ -112,15 +119,15 @@ def write_create_run_authority(manager: Any, task: SubAgentTask, params: CreateR
         raise
     # seq 253 闭合：链身份回存任务属性——runner 启动时激活 pending attempt、
     # run scope 携带 DB task_id（授权门比对键）都要从这里拿，不另起查询。
-    _persist_runtime_authority_attrs(task, record)
+    if initial is None:
+        _persist_runtime_authority_attrs(task, record)
 
 
-# LLM: 只在 record_run_creation 成功返回后调用；四个身份字段来自权威库回执，不另起查询。
-# 函数用途: 把权威链身份回存到任务属性，供 runner 与授权门共用。
+# 准备副本只接受仓储预分配的身份，旧的直接提交路径取同一事务回执。
 def _persist_runtime_authority_attrs(task: SubAgentTask, record: dict[str, object]) -> None:
     """回存权威链身份到任务属性（save 前调用）。
 
-    只有 record_run_creation 成功返回才调用（LOCAL_UNMANAGED 早退不经过）。
+    暂存副本在提交前不向调用方或读者发布。
     子代理 runner 启动（attempt 轮换）、授权门比对（scope task_id）共用这份
     单一权威来源，不另起查询。
     """

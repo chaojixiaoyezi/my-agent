@@ -28,7 +28,7 @@ from ..runtime_db.recovery_guard import classify_sqlite_operational_error
 from ..runtime_errors import compact_error_message
 from ..settings.model_profiles import ModelProfileError
 from ..subagents.capability_scope import bind_creation_tool_authority
-from ..subagents.services.base import CreateRunParams, PreparedSubagentRun
+from ..subagents.services.base import CreateRunParams, PreparedSubagentRun, staged_creations
 from ..subagents.services.hierarchy.scheduled_role import (
     agent_name_has_trailing_identifier,
     is_placeholder_agent_name,
@@ -167,7 +167,6 @@ class PreparedSubagentCreation:
     request_params: dict[str, object]
     batch: bool = False
     prepared_runs: list[PreparedSubagentRun | None] = field(default_factory=list, repr=False, compare=False)
-    entry_initialized: bool = field(default=False, repr=False, compare=False)
 
 
 _MATERIALIZATION_TRACKER: ContextVar[dict[str, Any] | None] = ContextVar(
@@ -423,7 +422,6 @@ def _apply_creation_prep(
             prepare_subagent_entry_initialization(agent, run) if run else None
             for run in prepared.prepared_runs
         ]
-        return replace(prepared, entry_initialized=True)
     return prepared
 
 
@@ -450,7 +448,9 @@ def _refresh_stale_creation_outside_guard(
         )
     ):
         return _owner_reservation_lost_result()
-    refreshed = replace(current, prepared_runs=prepared.prepared_runs, entry_initialized=False)
+    refreshed = replace(current, prepared_runs=prepared.prepared_runs)
+    if prepared.prepared_runs and decision is None:
+        _decision_children(agent, refreshed)
     return _apply_creation_prep(agent, refreshed, decision, outcome)
 
 
@@ -499,13 +499,16 @@ def execute_create_subagents_service(
                     roots = (item.root_id for item in prepared.task_params) if manager is not None else ()
                     need_outside_reprep = False
                     # 全项目代次仍覆盖锁外准备；取得根锁后只在此处核对，随后不同根可并行发表。
-                    with prepare_scheduled_children(agent, roots), guard:
+                    with (prepare_scheduled_children(agent, roots),
+                          staged_creations(manager, prepared.prepared_runs) as staged, guard):
                         raise_if_cancelled()
                         if reservation is not None and not owner_reservation_held(reservation):
                             return _owner_reservation_lost_result()
                         if _prepared_is_stale(agent, root_generation if root else generation, decision, root_id=root):
                             if prep_attempt < max_outside_reprep and callable(getattr(manager, "creation_guard", None)):
                                 need_outside_reprep = True
+                            elif any(staged):
+                                return _owner_reservation_lost_result()
                             else:
                                 refreshed = _refresh_stale_creation_outside_guard(
                                     agent, params, prepared, decision, outcome, root=root,
@@ -514,6 +517,8 @@ def execute_create_subagents_service(
                                     return refreshed
                                 prepared = refreshed
                         if not need_outside_reprep:
+                            if staged:
+                                prepared = replace(prepared, prepared_runs=staged)
                             materialization_started = True
                             token = _MATERIALIZATION_TRACKER.set(tracker)
                             deferred_slot: list[Any] | None = (
@@ -654,12 +659,12 @@ def execute_create_subagents_service(
         release_owner_reservation(reservation, manager=getattr(agent, "subagents", None))
 
 
-# LLM: L40：只有 owner 级上限适用时才在锁外给尚未冻结的新孩子分配准备身份（不重冻已有项、不取创建锁），让预留记下将发表的
-#   run id 作“从未发表”的核验依据；锁内物化沿同一准备对象重冻并提交，id 不变。分配出错不在这里报，留给锁内原物化路径照旧处理。
-# 函数用途: 在根创建锁之前为本批申请 owner 级整批预留，返回预留、结构化拒绝或 None。
+# 预留和暂存必须使用同一组运行身份。无 owner 限额也要在取锁前准备新孩子。
 def _reserve_owner_batch(agent: SimpleAgent, prepared: PreparedSubagentCreation):
+    from ..subagents.manager import SubAgentManager
+
     caps = _owner_capacity_caps(agent)
-    if not caps or not prepared.task_params:
+    if not prepared.task_params or not isinstance(agent.subagents, SubAgentManager):
         return None
     runs = prepared.prepared_runs
     while len(runs) < len(prepared.task_params):
@@ -908,16 +913,6 @@ def _publication_root(agent, prepared: PreparedSubagentCreation) -> str:
 # LLM: 唯一物化出口持原 creation_guard；开启包准备时给同一 canonical 对象传 typed 初始化材料，Jev off 不调用选择模型。
 # 函数用途: 把最终验证过的单项或批量规格沿原幂等和发布机制落盘。
 def _materialize_create_subagents(agent: SimpleAgent, prepared: PreparedSubagentCreation, *, release_before_start=False):
-    if not getattr(prepared, "entry_initialized", False):
-        from ..capability.subagent_package_entries import (
-            prepare_subagent_entry_initialization,
-            subagent_entries_enabled,
-        )
-
-        if subagent_entries_enabled(agent):
-            _decision_children(agent, prepared)
-            prepared.prepared_runs[:] = [prepare_subagent_entry_initialization(agent, run) if run else None
-                                         for run in prepared.prepared_runs]
     resolutions = _resolve_task_params(agent, prepared.task_params, prepared.prepared_runs)
     if not prepared.batch:
         def finish():

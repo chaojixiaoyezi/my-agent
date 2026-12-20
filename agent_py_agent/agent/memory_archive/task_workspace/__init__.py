@@ -31,6 +31,7 @@ from ..agent_run_workspace import (
 from ..artifact.registry import (
     ArtifactManifestResult,
     SyncArtifactManifestsRequest,
+    stage_agent_manifest,
     sync_artifact_manifests,
 )
 from ..daily_ledger import (
@@ -210,6 +211,7 @@ def ensure_subagent_task_workspace(
     task: Any | None = None,
     *,
     workspace: str | Path | None = None,
+    prepared_manifest: list[dict[str, object]] | None = None,
 ) -> TaskWorkspacePaths:
     """Create/update the Phase 0 task workspace for a persisted subagent task.
 
@@ -240,17 +242,25 @@ def ensure_subagent_task_workspace(
     shared = sync_shared_workspace(
         SyncSharedWorkspaceRequest(task_workspace_root=paths.work_dir, task=inputs.task, now=now)
     )
-    ensure_agent_run_workspace(
-        EnsureAgentRunWorkspaceRequest(
-            root=paths.agent_adapter_dir,
-            task=inputs.task,
-            task_id=task_id,
-            now=now,
+    if prepared_manifest is None:
+        ensure_agent_run_workspace(
+            EnsureAgentRunWorkspaceRequest(root=paths.agent_adapter_dir, task=inputs.task, task_id=task_id, now=now)
         )
-    )
-    runtime_refs = _sync_runtime_refs(_RuntimeSyncInputs(inputs.workspace, inputs.task, paths, now))
+    runtime_refs = _sync_runtime_refs(_RuntimeSyncInputs(inputs.workspace, inputs.task, paths, now), prepared_manifest)
     append_timeline(paths.timeline_jsonl, timeline_event(inputs.task, now, previous_state))
     return _paths_for(path_inputs, runtime_refs=runtime_refs, shared=shared)
+
+
+def stage_agent_run_workspace(workspace: Path, task: Any, directory: Path) -> list[dict[str, object]]:
+    """只写本次运行的独立目录。共享状态、时间线和日账等正式发布后再合并。"""
+    inputs = _task_workspace_path_inputs(workspace, task)
+    paths = _paths_for(inputs)
+    ensure_private_dir(paths.agents_dir)
+    ensure_agent_run_workspace(EnsureAgentRunWorkspaceRequest(
+        root=directory, task=task, task_id=inputs.task_id, now=task.updated_at,
+        published_root=paths.agent_adapter_dir,
+    ))
+    return stage_agent_manifest(_manifest_inputs(_RuntimeSyncInputs(workspace, task, paths, task.updated_at)), directory)
 
 
 def _workspace_task_id(
@@ -296,15 +306,17 @@ def _coerce_ensure_request(
     return EnsureSubagentTaskWorkspaceRequest(workspace=resolved_workspace, task=task)
 
 
-def _sync_runtime_refs(inputs: _RuntimeSyncInputs) -> _TaskWorkspaceRuntimeRefs:
-    artifact_manifest = sync_artifact_manifests(
-        SyncArtifactManifestsRequest(
-            task=inputs.task,
-            task_workspace_root=inputs.paths.work_dir,
-            agent_run_workspace_root=inputs.paths.agent_adapter_dir,
-            now=inputs.now,
-        )
+def _manifest_inputs(inputs: _RuntimeSyncInputs) -> SyncArtifactManifestsRequest:
+    return SyncArtifactManifestsRequest(
+        task=inputs.task,
+        task_workspace_root=inputs.paths.work_dir,
+        agent_run_workspace_root=inputs.paths.agent_adapter_dir,
+        now=inputs.now,
     )
+
+
+def _sync_runtime_refs(inputs: _RuntimeSyncInputs, prepared_manifest) -> _TaskWorkspaceRuntimeRefs:
+    artifact_manifest = sync_artifact_manifests(_manifest_inputs(inputs), prepared_records=prepared_manifest)
     daily_ledger = _append_daily_ledger(inputs, artifact_manifest)
     return _TaskWorkspaceRuntimeRefs(
         artifact_manifest=artifact_manifest,

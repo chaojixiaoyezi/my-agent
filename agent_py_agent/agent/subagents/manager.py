@@ -56,6 +56,7 @@ from .utils import _new_id
 
 if TYPE_CHECKING:
     from ..local_storage import LocalStore
+    from .services.persistence.service import InitialRunFiles
     from ..path_access_policy import DelegableScope
 
 
@@ -300,10 +301,12 @@ class SubAgentManager(SubagentKernelMixin):
         task: SubAgentTask,
         *,
         allow_terminal_reactivation: bool = False,
+        initial: InitialRunFiles | None = None,
     ) -> None:
         self.persistence.save(
             task,
             allow_terminal_reactivation=allow_terminal_reactivation,
+            initial=initial,
         )
 
     # LLM: Critical lifecycle domains use persistence.mutate so reducers observe and commit one
@@ -770,6 +773,7 @@ def _attach_services(manager: SubAgentManager) -> None:
 # 函数用途: 初始化原管理器依赖并预留唯一恢复配置读取依赖。
 def _init_manager_state(manager: SubAgentManager, workspace: str | Path, params: SubAgentManagerInitParams) -> None:
     manager.workspace = Path(workspace)
+    manager.scheduled_child_deadline = None
     manager.workspace.mkdir(parents=True, exist_ok=True)
     manager.cards: dict[str, SubAgentCard] = {}
     manager.local_store = params.local_store

@@ -20,7 +20,8 @@ import time
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack, contextmanager
 from contextvars import Context
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -29,11 +30,13 @@ from weakref import WeakValueDictionary
 from ....common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_stat_signature
 from ....common.cancellation import bind_cancellation_token
 from ....common.json_io import (
+    _sync_parent_directory,
     locked_json_path,
     read_json_object_report,
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
     write_private_text_file_atomic,
+    write_private_text_file_atomic_unlocked,
 )
 from ....common.nofollow_fs import _supports_dir_fd, read_bytes_beneath
 from ....common.opaque_id import validate_opaque_id
@@ -44,6 +47,7 @@ from ....io.sqlite_pool import nonblocking_sqlite_checkout
 from ....memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 from ....owner_activity_index import note_orphan_change
 from ....runtime_db.operations import directory_id_for_opaque
+from ....runtime_db.run_creation import RunCreationIdentity
 from ....runtime_errors import runtime_error_report
 from ...coordination import (
     creation_guard_held,
@@ -96,7 +100,7 @@ from ..output_alignment import (
 )
 from ..recovery.strategy import RECOVERY_COUNTER_NAMES, recovery_counters
 from ..takeover.readiness import write_takeover_readiness_files
-from ..task_workspace_adapter import sync_task_workspace_fields
+from ..task_workspace_adapter import prepare_workspace_fields, staged_work_order_paths, sync_task_workspace_fields
 from .model_normalizers import (
     _field_names,
     _normalize_context_manifest,
@@ -1180,12 +1184,16 @@ class SubAgentPersistenceService:
         *,
         preserve_child_links: bool = True,
         allow_terminal_reactivation: bool = False,
+        initial: InitialRunFiles | None = None,
     ) -> None:
         """Persist a task as JSON plus human-readable Markdown."""
 
         if self.read_only:
             raise PermissionError("read-only subagent persistence")
 
+        if initial is not None:
+            _finish_initial_publication(self, task, initial)
+            return
         _apply_missing_paths(task, self.manager._build_work_order_paths(task.id, task.task_dir or None))
         prefetched = _prefetched_progress_fingerprint(self, task)
         # canonical state 有两类写者:业务状态保存与 runner-session 窄心跳。
@@ -1597,6 +1605,83 @@ class _ProjectionPublication:
     task_dir: Path
     owner_projection: dict[str, Any]
     key: str
+    workspace_sync: Callable[[Any, SubAgentTask], None] | None = None
+
+
+@dataclass(frozen=True)
+class InitialRunFiles:
+    pending: Path
+    locator_dir: Path
+    publication: _ProjectionPublication
+    identity: RunCreationIdentity | None
+
+    @contextmanager
+    def publish(self):
+        # 两个旧读口各有一个目录。先放完整运行目录，最后一次 rename 才让按 ID 的读者看到它。
+        # 项目代次的目录同步同样覆盖 locator_dir。这里仅需同步运行目录的父级。
+        with ExitStack() as undo:
+            directory = self.publication.task_dir
+            (self.pending / "run").rename(directory)
+            undo.callback(directory.rename, self.pending / "run")
+            _sync_parent_directory(directory)
+            (self.pending / "locator").rename(self.locator_dir)
+            undo.callback(self.locator_dir.rename, self.pending / "locator")
+            yield
+            undo.pop_all()
+
+
+def stage_initial_run(service: SubAgentPersistenceService, task: SubAgentTask, pending: Path,
+                      identity: RunCreationIdentity | None) -> InitialRunFiles:
+    from ....memory_archive.task_workspace import stage_agent_run_workspace
+    from ...manager_work_orders import ensure_work_order_documents, ensure_work_order_inputs
+
+    if service.read_only:
+        raise PermissionError("read-only subagent persistence")
+    directory = pending / "run"
+    _advance_task_revision(service, task, None, True, None)
+    manifest = stage_agent_run_workspace(service.workspace, task, directory)
+    prepare_workspace_fields(service.workspace, task)
+    _prepare_task_metadata(task)
+    target = staged_work_order_paths(service.workspace, task, directory)
+    ensure_work_order_inputs(target)
+    ensure_work_order_documents(target, published=task)
+    _write_work_order_state(task, target)
+    state = _full_task_state(task)
+    write_agent_run_state(replace(state, canonical_path=directory / state.canonical_path.name))
+    locator = build_agent_state_locator(task, state)
+    for folder in (directory, pending / "locator"):
+        for name in ("task.json", "run.json"):
+            write_private_json_file_atomic(folder / name, locator)
+    key = directory_id_for_opaque(task.id, kind="run_id")
+    publication = _ProjectionPublication(task, Path(task.task_dir), build_owner_agent_projection(task, state),
+                                         key, partial(_merge_prepared_workspace, manifest))
+    return InitialRunFiles(pending, service.workspace / key, publication, identity)
+
+
+def _merge_prepared_workspace(manifest, manager, task):
+    from ....memory_archive.task_workspace import ensure_subagent_task_workspace
+
+    ensure_subagent_task_workspace(manager.workspace, task, prepared_manifest=manifest)
+
+
+def _finish_initial_publication(service, task, initial):
+    from ...capability_updates import observe_capability_updates
+
+    publication = initial.publication
+    # pending 已在目录可见前登记。若提交后进程退出，原 recover_pending_run_index 可从规范记录补全索引。
+    with _rearm_replay_on_commit_failure(service) as attempt, locked_json_path(
+        _canonical_state_guard_path(service.workspace, task)
+    ):
+        attempt.committing = True
+        if service.run_index.pending_record(task.id) is None:
+            # 目录出现后已有更新者完成后继版本，不得以首版覆盖。
+            return
+        note_projection_pending(service.workspace, publication.key, task.state_revision)
+        service.run_index.upsert(task)
+        _remember_commit_attempt(service, task)
+        observe_capability_updates(service.manager, task)
+
+    _publish_or_defer_task_projections(service, publication, propagate_failure=True)
 
 
 @dataclass
@@ -1637,6 +1722,7 @@ def _publish_or_defer_task_projections(
     # 同批后续写入可能修改 task；发表必须对应当时已经提交的版本。
     snapshot = _ProjectionPublication(
         copy.deepcopy(publication.task), publication.task_dir, publication.owner_projection, publication.key,
+        publication.workspace_sync,
     )
     batch.pending.append((snapshot, propagate_failure))
 
@@ -1735,7 +1821,7 @@ def _publish_task_projections(service: SubAgentPersistenceService, publication: 
         with sqlite_connection_reuse():
             records = publish_derived_projections(
                 service.manager, publication.task, publication.task_dir, publication.owner_projection,
-                workspace=service.workspace, key=publication.key,
+                workspace=service.workspace, key=publication.key, workspace_sync=publication.workspace_sync,
             )
     except ProjectionFenceUnavailable as exc:
         logging.getLogger(__name__).warning("subagent projection publication deferred to replay: %s", exc)
@@ -1762,6 +1848,13 @@ def _commit_task_inside_guard(
     defer_projection: bool,
     prefetched: tuple | None = None,
 ) -> _ProjectionPublication:
+    _advance_task_revision(service, task, previous, preserve_child_links, prefetched)
+    publication = _prepare_and_write_state(service, task, previous=previous, defer_projection=defer_projection)
+    _remember_commit_attempt(service, task)
+    return publication
+
+
+def _advance_task_revision(service, task, previous, preserve_child_links, prefetched):
     previous_locked = list(previous.locked_files or []) if previous is not None else None
     if preserve_child_links and previous is not None:
         task.child_ids = _unique_strings([*previous.child_ids, *task.child_ids])
@@ -1776,12 +1869,6 @@ def _commit_task_inside_guard(
     authority_changed = previous is None or capability_authority_fields(previous) != capability_authority_fields(task)
     task.capability_revision = prior_capability_revision + int(authority_changed)
     task.state_revision = max(existing_revision, int(task.state_revision or 0)) + 1
-    task_dir, owner_projection = _prepare_and_write_state(
-        service, task, previous=previous, defer_projection=defer_projection,
-    )
-    _remember_commit_attempt(service, task)
-    key = _canonical_state_guard_path(service.workspace, task).parent.name
-    return _ProjectionPublication(task, task_dir, owner_projection, key)
 
 
 # 函数用途: 记下本服务最近一次提交的执行轮字段，供下一次 save 在 guard 外预判起止边沿；超上限按先进先出淘汰。
@@ -2027,26 +2114,76 @@ def _prepare_and_write_state(
     *,
     previous: SubAgentTask | None,
     defer_projection: bool,
-) -> tuple[Path, dict[str, Any]]:
+) -> _ProjectionPublication:
     from ...manager_work_orders import ensure_work_order_inputs
 
-    sync_task_workspace_fields(service.workspace, task)
-    task_dir = Path(task.task_dir)
-    task_dir.mkdir(parents=True, exist_ok=True)
+    # 已有规范位置的提交先保全控制事实。工作区及镜像随原投影水位，不能由迟到的旧版覆盖新版。
+    workspace_sync = None
+    if previous is not None and previous.agent_run_workspace_dir and (
+        holds_any_creation_guard() or projection_pending_noted(service.workspace, task.id, previous.state_revision)
+    ):
+        prepare_workspace_fields(service.workspace, task)
+        if task.agent_run_workspace_dir == previous.agent_run_workspace_dir:
+            workspace_sync = sync_committed_workspace
+    if workspace_sync is None:
+        sync_task_workspace_fields(service.workspace, task)
+        ensure_work_order_inputs(task)
+    _prepare_task_metadata(task)
+    if workspace_sync is None:
+        _write_work_order_state(task, task)
+    state = _full_task_state(task)
+    needs_run_index = _run_index_write_needed(service.run_index, previous, task)
+    require_marker = defer_projection or workspace_sync is not None
+    if state.canonical_path is not None and require_marker:
+        note_projection_pending(service.workspace, task.id, task.state_revision, required=True)
+    if needs_run_index:
+        service.run_index.mark_pending(task.id, task=task)
+    write_agent_run_state(state)
+    # canonical 已落盘；即使后续 locator 或读投影发表失败，监督也会看到 pending。
+    if (needs_run_index or previous is None or previous.failure_type != task.failure_type
+            or previous.runner_active_attempt_id != task.runner_active_attempt_id):
+        note_orphan_change(service.manager.owner_home_dir)
+    if state.canonical_path is not None and not require_marker:
+        note_projection_pending(service.workspace, _canonical_state_guard_path(service.workspace, task).parent.name,
+                                task.state_revision)
+    if workspace_sync is None:
+        _write_task_locators(service, task, state)
+    if needs_run_index:
+        service.run_index.upsert(task)
+    from ...capability_updates import observe_capability_updates
+    observe_capability_updates(service.manager, task)
+    key = _canonical_state_guard_path(service.workspace, task).parent.name
+    return _ProjectionPublication(task, Path(task.task_dir), build_owner_agent_projection(task, state),
+                                  key, workspace_sync)
+
+
+def sync_committed_workspace(manager, task):
+    from ...manager_work_orders import ensure_work_order_inputs
+
+    sync_task_workspace_fields(manager.workspace, task)
     ensure_work_order_inputs(task)
+    _write_work_order_state(task, task)
+    _write_task_locators(manager.persistence, task, build_agent_run_state(task))
+
+
+def _prepare_task_metadata(task):
     task.updated_at = task.updated_at or time.time()
     if task.checkpoint_json:
         task.checkpoint_ref = task.checkpoint_json
     _refresh_system_tree_snapshot(task)
     task.latest_status_report = build_status_report(task)
     refresh_failure_handoff(task)
+    _set_canonical_state_ref(task)
+
+
+def _write_work_order_state(task, target):
     output_report = (
         read_json_object_report(
-            Path(task.output_json),
+            Path(target.output_json),
             parse_nested_string=True,
             context="subagent.persistence.output_json",
         )
-        if task.output_json
+        if target.output_json
         else None
     )
     output_payload = output_report.payload if output_report else {}
@@ -2055,28 +2192,22 @@ def _prepare_and_write_state(
         append_checkpoint_load_error(checkpoint_artifacts, output_report.load_error)
     if output_report and output_report.load_error:
         append_agent_run_checkpoint_load_error(task, output_report.load_error)
-    _set_canonical_state_ref(task)
-    write_inheritance_manifest(task)
-    write_failure_handoff(task)
-    write_checkpoint_output_files(task, checkpoint_artifacts)
+    write_inheritance_manifest(target)
+    write_failure_handoff(target)
+    write_checkpoint_output_files(task, checkpoint_artifacts, target=target)
+
+
+def _full_task_state(task):
     state = build_agent_run_state(task)
     # 未识别的未来字段只允许补空位，绝不能覆盖当前模型身份、权限及生命周期字段。
     extra = getattr(task, "_extra_fields", {})
     if extra:
         state.payload.update(copy.deepcopy({key: value for key, value in extra.items() if key not in state.payload}))
-    needs_run_index = _run_index_write_needed(service.run_index, previous, task)
-    if state.canonical_path is not None and defer_projection:
-        note_projection_pending(service.workspace, task.id, task.state_revision, required=True)
-    if needs_run_index:
-        service.run_index.mark_pending(task.id, task=task)
-    write_agent_run_state(state)
-    # canonical 已落盘；即使后续 locator 或读投影发表失败，监督也会看到 pending。
-    if (needs_run_index or previous is None or previous.failure_type != task.failure_type
-            or previous.runner_active_attempt_id != task.runner_active_attempt_id):
-        note_orphan_change(getattr(service.manager, "owner_home_dir", None))
-    if state.canonical_path is not None and not defer_projection:
-        note_projection_pending(service.workspace, _canonical_state_guard_path(service.workspace, task).parent.name,
-                                task.state_revision)
+    return state
+
+
+def _write_task_locators(service, task, state):
+    task_dir = Path(task.task_dir)
     locator_payload = build_agent_state_locator(task, state)
     locator_dir = service.workspace / _directory_id_for_task(service, task)
     # locator 目录缺失时由首次私有写按 0700 建；已存在的目录一律不动；同目录路径去重且未变更时跳过冗余 fsync。
@@ -2087,11 +2218,6 @@ def _prepare_and_write_state(
         task_dir / "run.json",
     )):
         _write_private_locator_if_changed(target_path, locator_payload)
-    if needs_run_index:
-        service.run_index.upsert(task)
-    from ...capability_updates import observe_capability_updates
-    observe_capability_updates(service.manager, task)
-    return task_dir, build_owner_agent_projection(task, state)
 
 
 def _set_canonical_state_ref(task: SubAgentTask) -> None:
@@ -2164,9 +2290,8 @@ def normalize_inheritance_manifest(value: object) -> InheritanceManifest:
 def write_inheritance_manifest(task: SubAgentTask) -> None:
     if not task.inheritance_manifest_json:
         return
-    Path(task.inheritance_manifest_json).write_text(
-        json.dumps(asdict(task.inheritance_manifest), ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    write_private_text_file_atomic_unlocked(
+        Path(task.inheritance_manifest_json), json.dumps(asdict(task.inheritance_manifest), ensure_ascii=False, indent=2),
     )
 
 
@@ -2285,10 +2410,12 @@ def append_agent_run_checkpoint_load_error(task: SubAgentTask, error: dict[str, 
     path.write_text(json.dumps(checkpoint, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def write_checkpoint_output_files(task: SubAgentTask, checkpoint_artifacts: dict[str, object]) -> None:
+def write_checkpoint_output_files(task: SubAgentTask, checkpoint_artifacts: dict[str, object],
+                                  *, target: SubAgentTask | None = None) -> None:
+    target = target or task
     for field_name, artifact_payload in checkpoint_artifacts.items():
-        _write_checkpoint_artifact(getattr(task, field_name, ""), artifact_payload)
-    write_takeover_readiness_files(task)
+        _write_checkpoint_artifact(getattr(target, field_name), artifact_payload)
+    write_takeover_readiness_files(task, target=target)
 
 
 def _summary_delta(task: SubAgentTask) -> dict[str, list[str]]:

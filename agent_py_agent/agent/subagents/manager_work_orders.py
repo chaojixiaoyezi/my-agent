@@ -122,7 +122,7 @@ def ensure_work_order_inputs(task: SubAgentTask) -> None:
     _write_json_if_missing(Path(task.output_json), _output_json_template(task.id, task.status))
 
 
-def ensure_work_order_documents(task: SubAgentTask) -> None:
+def ensure_work_order_documents(task: SubAgentTask, *, published: SubAgentTask | None = None) -> None:
     """人读模板按现有投影版本串行补缺，保留执行者已写入的内容。"""
     _write_if_missing(Path(task.status_file), _status_content(task))
     _write_if_missing(Path(task.work_log_file), _WORK_LOG_TMPL.format(
@@ -134,7 +134,7 @@ def ensure_work_order_documents(task: SubAgentTask) -> None:
     _write_if_missing(Path(task.bugs_file), _BUGS_TMPL)
     _write_if_missing(Path(task.skill_usage_file), _SKILL_USAGE_TMPL)
     _write_if_missing(Path(task.skill_sparks_file), _skill_sparks_content(task))
-    _write_if_missing(Path(task.handoff_file), _handoff_content(task))
+    _write_if_missing(Path(task.handoff_file), _handoff_content(published or task))
     _write_if_missing(Path(task.debrief_file), _DEBRIEF_TMPL)
     _write_json_if_missing(Path(task.dependencies_json), _deps_json_template(task.id))
 
