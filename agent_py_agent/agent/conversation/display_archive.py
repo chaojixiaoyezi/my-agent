@@ -19,7 +19,6 @@ from ..common.sharded_dir_routing import (
     legacy_fallback_enabled,
 )
 
-_NOFOLLOW_FLAG = os.O_NOFOLLOW
 
 DISPLAY_ARCHIVE_SCHEMA = "display_archive_ref.v1"
 # 展示归档：单页最多 256 行，控制分页行数。
@@ -187,14 +186,10 @@ def _archive_root(store: object) -> Path:
 # LLM: UUID目录及排他新建防覆写；fdopen失败也关闭裸FD，私有文件fsync后由producer发表manifest。
 # 函数用途: 保存一个不可覆写 JSON 页，关闭前落盘，确保发布后的页面完整。
 def _write_json_new(directory: Path, name: str, payload: dict, *, dir_fd: int | None) -> None:
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW_FLAG
     if dir_fd is not None:
-        descriptor = os.open(name, flags, 0o600, dir_fd=dir_fd)
+        descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
     else:
-        path = directory / name
-        if path.is_symlink():
-            raise OSError("unsafe archive file")
-        descriptor = os.open(path, flags, 0o600)
+        descriptor = _open_archive_file(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     with _fdopen_owned(descriptor, "w", encoding="utf-8") as stream:
         json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
         stream.flush()
