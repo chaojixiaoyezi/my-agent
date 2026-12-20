@@ -61,31 +61,62 @@ def subagent_credential_scope(agent, scope) -> SubagentCredentialScope | None:
     return SubagentCredentialScope(scope.root_task_id, scope.run_id, run.get('job_id', ''), frozenset(targets))
 
 
-def require_task_reference(agent, scope, row, *, requested_ref=''):
+def require_task_reference(agent, scope, row):
     grant = subagent_credential_scope(agent, scope)
     if grant is not None and not grant.allows(row):
-        raise target_not_granted(requested_ref or row['credential_ref'], binding_source='reference', target_kind='credential_ref')
+        raise target_not_granted('', binding_source='reference', target_kind='credential_ref')
 
 
-def target_not_granted(target, *, binding_source, target_kind):
-    label = {'script': '脚本绑定的目标', 'explicit': '指定的目标', 'command': '命令所需的目标',
-             'reference': '指定的凭据引用'}[binding_source]
-    action = f'请原发起人在原聊天中决定是否授权本任务使用 {target}。确认后由主代理通过安全凭据卡或监控绑定完成授权。'
-    return CredentialInputError(
-        'CREDENTIAL_NOT_AUTHORIZED', f'当前子任务未获授权使用{label} {target}，未使用凭据、未启动执行。{action}',
-        stage='authorization', effect_outcome='not_started',
-        diagnostic={'reason': 'target_not_granted', 'target': target, 'target_kind': target_kind,
-                    'binding_source': binding_source, 'granted_to_task': False,
-                    'authorization_required_from': 'original_requester', 'authorization_channel': 'original_chat',
-                    'next_action': action},
-    )
+def target_not_granted(target, *, binding_source, target_kind, targets=()):
+    message, diagnostic = task_denial_notice(target, binding_source=binding_source, target_kind=target_kind,
+                                             targets=targets)
+    return CredentialInputError('CREDENTIAL_NOT_AUTHORIZED', message, stage='authorization',
+                                effect_outcome='not_started', diagnostic=diagnostic)
 
 
-def invalid_task_binding(message, *, binding_source):
+def task_denial_notice(target, *, binding_source, target_kind, targets=()):
+    """产生拒绝文案和结构化事实，供脚本在租约核验失败时保留原绑定。"""
+    if binding_source == 'reference':
+        reason = '这张凭据卡未授权给当前子任务'
+        subject = '这张卡'
+    else:
+        label = {'script': '脚本绑定的目标', 'explicit': '指定的目标', 'command': '命令所需的目标'}[binding_source]
+        reason = f'当前子任务未获授权使用{label} {target}'
+        subject = target
+    action = f'请原发起人在原聊天中决定是否授权本任务使用{subject}。确认后由主代理通过安全凭据卡或监控绑定完成授权。'
+    message = f'{reason}，未使用凭据、未启动执行。{_binding_summary(targets)}{action}'
+    diagnostic = {
+        'reason': 'target_not_granted', 'target_kind': target_kind,
+        'binding_source': binding_source, 'granted_to_task': False,
+        'authorization_required_from': 'original_requester', 'authorization_channel': 'original_chat',
+        'next_action': action,
+    }
+    if target:
+        diagnostic['target'] = target
+    if targets:
+        diagnostic['targets'] = targets
+    return message, diagnostic
+
+
+def _binding_summary(targets):
+    if not targets:
+        return ''
+    labels = []
+    for item in targets:
+        name = item['target']
+        if 'origin' in item:
+            name += f" [{item['origin']}]"
+        state = '已授权' if item['granted_to_task'] else '未授权'
+        labels.append(f'{name}（{state}）')
+    return '脚本绑定了' + '、'.join(labels) + '。'
+
+
+def invalid_task_binding(message, *, binding_source, targets=()):
     action = '请原发起人在原聊天中确认所需的凭据目标，由主代理核对绑定。'
     return CredentialInputError(
-        'CREDENTIAL_BINDING_INVALID', f'{message}，未使用凭据、未启动执行。{action}', stage='authorization',
+        'CREDENTIAL_BINDING_INVALID', f'{message}，未使用凭据、未启动执行。{_binding_summary(targets)}{action}', stage='authorization',
         diagnostic={'reason': 'binding_invalid', 'binding_source': binding_source, 'next_action': action,
+                    **({'targets': targets} if targets else {}),
                     'authorization_required_from': 'original_requester', 'authorization_channel': 'original_chat'},
     )
 

@@ -1336,7 +1336,7 @@ def _notice_destination_text(agent, delivery):
 def _job_projection(
     job: dict[str, object],
     *,
-    agent=None,
+    agent,
     active_run: dict[str, object] | None = None,
     metadata_only: bool = False,
 ) -> dict[str, object]:
@@ -1391,9 +1391,7 @@ def _job_projection(
     payload["pre_script"] = pre_script
     payload["pre_script_inputs"] = deepcopy(job.get("pre_script_inputs") or {}) if pre_script else None
     # 监控详情是可编辑的最新配置，子执行只能从当轮冻结快照发现目标。
-    if "credential_targets" in job and (
-        not job["credential_targets"] or agent is not None and is_main_agent_run(agent, agent._current_run_params)
-    ):
+    if "credential_targets" in job and (not job["credential_targets"] or is_main_agent_run(agent, agent._current_run_params)):
         payload["credential_targets"] = list(job["credential_targets"])
     if job.get("execution_target") is not None:
         payload["execution_target"] = job.get("execution_target")

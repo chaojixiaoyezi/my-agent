@@ -24,6 +24,7 @@ from agent_py_agent.tests.test_space_shared_credential_pool import (
     _create_job,
     _network,
     _no_secret,
+    _release,
     _scheduled_run,
     _space,
     _submit,
@@ -317,3 +318,70 @@ def test_multi_script_refusal_explains_grant_for_each_declared_site(delegated):
         ]
         assert "cred_" not in result.output and "inventory" not in result.output
         assert _url("orders") in payload["error_message"] and _url("billing") in payload["error_message"]
+
+
+@pytest.mark.parametrize("kind", ["main", "user"])
+def test_multi_script_distinguishes_bound_aliases_at_one_site(tmp_path, kind):
+    space = _space(tmp_path, kind)
+    url = _url("shared")
+    other = _submit(space, url, alias="billing", secret="Synthetic-billing-other-task")
+    _new_parent(space)
+    current = _submit(space, url, alias="orders", secret="Synthetic-orders-this-task")
+    store = ScriptStore(space.agent.home_paths.owner_home_dir, workspace_root=space.agent.root)
+    store.save_script(AssetDescriptor.from_dict({
+        "id": "shared", "kind": "script", "name": "同站点两项绑定", "metadata": {"effects": "read_only"},
+        "credential_refs": [{"credential_ref": current, "alias": "orders"},
+                            {"credential_ref": other, "alias": "billing"}],
+    }), "print('started')\n")
+    _delegate(space.agent)
+    result = _tool(space, "scripts", {"action": "run", "script_id": "shared"})
+    _assert_denied(result, "billing")
+    payload = json.loads(result.output)
+    assert not payload["started"] and "cred_" not in result.output
+    assert all(text in payload["error_message"] for text in ("orders", "billing", url))
+    assert payload["credential_space"]["targets"] == [
+        {"target": "orders", "origin": credential_origin(url), "granted_to_task": True},
+        {"target": "billing", "origin": credential_origin(url), "granted_to_task": False},
+    ]
+    _no_secret(space, result.output, result.metadata)
+
+    # 显式选择脚本声明的一项时，只消费这一项，仍逐项核对任务授权。
+    run = {"action": "run", "script_id": "shared"}
+    denied = _tool(space, "scripts", {**run, "credentials": ["billing"]})
+    _assert_denied(denied, "billing")
+    assert "cred_" not in denied.output and json.loads(denied.output)["credential_space"]["binding_source"] == "script"
+    allowed = _tool(space, "scripts", {**run, "credentials": ["orders"]})
+    assert allowed.ok, allowed.output
+    started = json.loads(allowed.output)
+    assert started["started"] and started["credential_resolution"]["credential_ref"] == current
+    assert other not in allowed.output
+
+
+@pytest.mark.parametrize("kind", ["main", "user"])
+def test_legacy_script_keeps_site_when_successor_is_not_granted(tmp_path, kind):
+    space = _space(tmp_path, kind)
+    _new_parent(space)
+    agent = space.agent
+    parent = agent._current_run_params
+    url = _url("billing")
+    old = _submit(space, url, alias="billing", secret="Synthetic-legacy-first")
+    store = ScriptStore(agent.home_paths.owner_home_dir, workspace_root=agent.root)
+    store.save_script(AssetDescriptor.from_dict({
+        "id": "rotated", "kind": "script", "name": "旧站点", "metadata": {"effects": "read_only"},
+        "credential_refs": [{"credential_ref": old}],
+    }), "print('started')\n")
+    _new_parent(space)
+    _submit(space, url, alias="billing", secret="Synthetic-legacy-replacement")
+    _release(space)
+    agent.conversation_store.claims.acquire({
+        "thread_id": parent.task_attributes["conversation_thread_id"], "task_id": parent.task_id,
+        "reason": "thread_goal_continue",
+    })
+    agent._current_run_params = parent
+    _delegate(agent)
+    result = _tool(space, "scripts", {"action": "run", "script_id": "rotated"})
+    _assert_denied(result, credential_origin(url))
+    payload = json.loads(result.output)
+    assert payload["credential_space"]["binding_source"] == "script"
+    assert not payload["started"] and "cred_" not in result.output and url in payload["error_message"]
+    _no_secret(space, result.output, result.metadata)

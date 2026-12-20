@@ -539,34 +539,37 @@ class HostCredentialUse:
                         )
 
     # LLM: web_fetch 未给 credential_ref 时只读本空间池预选同origin的已配置HTTP凭据；不授权、不解密（随后仍走原认证器全部门），
-    #   任何解析异常都返回 None，保证公开URL照常匿名请求。
+    #   没匹配到卡的公开 URL 仍可匿名请求，执行身份失效则在发送前拒绝。
     # 函数用途: 为 web_fetch 自动匹配本空间凭据，返回选择结论或 None。
     def space_credential_for_url(self, url: str) -> Any:
         if not self._armed:
             return None
         from ..capability.runtime_config_reload import capability_config_for_agent
-        from .task_credential_groups import select_space_credential, subagent_credential_scope
+        from .task_credential_groups import (
+            _current_scope,
+            select_space_credential,
+            subagent_credential_scope,
+        )
 
         with self._bound_run_params() as current:
             if current is None:
                 return None
+            grant = subagent_credential_scope(self._agent, _current_scope(self._agent)) if self.is_subagent else None
             try:
                 capability = capability_config_for_agent(self._agent)
                 if capability is None or not capability.im_task_credentials_enabled:
                     return None
-                grant = None
-                if self.is_subagent:
-                    grant = subagent_credential_scope(self._agent, tool_approval_scope(self._agent, current.run_id))
                 selection = select_space_credential(self._agent, ('origin', credential_origin(url)), consumer='http',
                                                     authorize=False, task_scope=grant)
                 return None if selection.status == 'not_granted' else selection
+            except CredentialInputError:
+                raise
             except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
                 return None
 
-    # LLM: 显式 credential_target（origin URL 或系统别名）在每次执行时从当前空间池重新解析；缺失/不可用直接结构化失败（fail fast），
-    #   调用者身份与执行有效性在此核验，随后解密仍走原 __call__ 全部门。
-    # 函数用途: 将 credential_target 解析为本空间当前凭据选择。
-    def resolve_space_target(self, target: str, *, consumer: str = 'shell', binding_source: str = 'command') -> Any:
+    def _require_target_resolution(self):
+        from ..capability.runtime_config_reload import capability_config_for_agent
+
         if not self._armed:
             raise CredentialInputError(
                 "CREDENTIAL_NOT_AUTHORIZED",
@@ -574,14 +577,51 @@ class HostCredentialUse:
                 stage="authorization",
                 effect_outcome="not_started",
             )
-        from ..capability.runtime_config_reload import capability_config_for_agent
+        capability = capability_config_for_agent(self._agent)
+        if capability is None or not capability.im_task_credentials_enabled:
+            raise CredentialInputError('TOOL_UNAVAILABLE', '当前未启用私人凭据输入，未解析凭据目标。',
+                                       stage='configuration', effect_outcome='not_started')
+
+    def script_binding_targets(self, bindings):
+        """只读脚本精确绑定的原卡，验签后投影站点和任务授权，不选替代卡或解密。"""
+        from dataclasses import asdict
+
+        from .task_credential_forms import assert_credential_record_signature
+        from .task_credential_groups import (
+            authorize_space_caller,
+            invalid_task_binding,
+            space_pool_scope,
+            subagent_credential_scope,
+        )
+
+        with self._bound_run_params():
+            self._require_target_resolution()
+            scope = authorize_space_caller(self._agent, space_pool_scope(self._agent))
+            grant = subagent_credential_scope(self._agent, scope)
+            owner = asdict(owner_identity_from_config(self._agent.config))
+            home = self._agent.home_paths.owner_home_dir
+            targets = []
+            for binding in bindings:
+                ref = binding['credential_ref']
+                row = read_credential_row(credential_path(home, ref), stage='script_binding')
+                if not row or row['owner'] != owner or row['credential_ref'] != ref:
+                    raise invalid_task_binding('脚本原有绑定无法在当前空间核实', binding_source='script')
+                assert_credential_record_signature(self._agent, row)
+                origin = credential_origin(row['origin'])
+                item = {'target': origin, 'granted_to_task': grant.allows(row)}
+                # 同站点可有多份绑定，只展示脚本与签名记录共同确认的别名。
+                alias = binding.get('alias', '').strip().lower()
+                if alias and alias == row.get('alias') and not is_valid_credential_ref(alias):
+                    item.update(target=alias, origin=origin)
+                targets.append(item)
+            return targets
+
+    def resolve_space_target(self, target: str, *, consumer: str = 'shell', binding_source: str = 'command') -> Any:
+        """每次从当前空间解析，实际解密仍由调用入口复核。"""
         from .task_credential_groups import require_space_credential
 
         with self._bound_run_params() as current:
-            capability = capability_config_for_agent(self._agent)
-            if capability is None or not capability.im_task_credentials_enabled:
-                raise CredentialInputError('TOOL_UNAVAILABLE', '当前未启用私人凭据输入，未解析凭据目标。',
-                                           stage='configuration', effect_outcome='not_started')
+            self._require_target_resolution()
             if self.pre_script_authority is not None:
                 from .task_credentials import scheduled_card_selection
 

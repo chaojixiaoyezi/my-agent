@@ -747,7 +747,7 @@ class ScriptRunResult:
 def _declared_origins(desc_payload: dict[str, Any], *, include_endpoint: bool = False) -> list[str]:
     from ..user_space.task_credentials import credential_origin
 
-    raw_targets = (desc_payload.get("descriptor") or desc_payload).get("access_targets") or ()
+    raw_targets = desc_payload["access_targets"]
     declared: list[str] = []
     for tgt in raw_targets:
         url_candidate = ""
@@ -905,6 +905,16 @@ def _format_credential_prestart_error(
         msg = f"凭据目标 {target_label}：{classified['message']} {classified['next_action']}"
     elif reason in ("target_not_granted", "binding_invalid"):
         code = classified["error_code"]
+        cred_ref = ""
+        if space["binding_source"] == "reference" and failed_target:
+            from ..user_space.task_credential_groups import (
+                parse_credential_target,
+                task_denial_notice,
+            )
+
+            kind, target = parse_credential_target(failed_target)
+            classified["message"], space = task_denial_notice(target, binding_source="script", target_kind=kind)
+            classified["next_action"] = space["next_action"]
         target_label = space.get("target", "")
         msg = classified["message"]
     elif reason == "missing":
@@ -1019,9 +1029,13 @@ def _read_run_definition(active_store, resolved_home, resolved_ws, script_id):
         return _prestart_error("TOOL_INVALID_ARGUMENTS", f'脚本 "{script_id}" 定义无效：{exc}。脚本未启动，请修正定义。')
 
 
-def _subagent_script_binding(raw_refs, sites, targets):
+def _subagent_script_binding(raw_refs, sites, targets, credential_use):
     """同一声明的别名与站点只选一次。没有稳定名字时保留脚本的精确引用。"""
-    from ..user_space.task_credential_groups import invalid_task_binding, parse_credential_target
+    from ..user_space.task_credential_groups import (
+        invalid_task_binding,
+        parse_credential_target,
+        target_not_granted,
+    )
 
     if len(raw_refs) == 1:
         binding = raw_refs[0]
@@ -1029,11 +1043,21 @@ def _subagent_script_binding(raw_refs, sites, targets):
             return [binding["alias"]], None
         if len(sites) == 1:
             return [sites[0]], None
-        return [], binding["credential_ref"]
-    declared = {item["alias"].strip().lower() for item in raw_refs if item.get("alias")} | set(sites)
-    if targets and all(parse_credential_target(target)[1] in declared for target in targets):
-        return targets, None
-    raise invalid_task_binding("脚本声明了多份凭据，本次无法确定所需的绑定组合", binding_source="script")
+    elif targets:
+        # 明确选了已声明的目标时，仍由解析和实际消费逐项核权，不要求同时使用脚本的其他绑定。
+        declared = {item["alias"].strip().lower() for item in raw_refs if item.get("alias")} | set(sites)
+        if all(parse_credential_target(target)[1] in declared for target in targets):
+            return targets, None
+    # 精确引用只能在宿主使用。诊断只取脚本自身声明的卡片，不能用访问站点的顺序猜测对应关系。
+    bindings = credential_use.script_binding_targets(raw_refs)
+    for item in bindings:
+        if not item["granted_to_task"]:
+            kind, target = parse_credential_target(item["target"])
+            raise target_not_granted(target, binding_source="script", target_kind=kind, targets=bindings)
+    if len(raw_refs) == 1:
+        # 原卡已获授权，轮换后的实际卡仍可能被拒。站点只用于回执，租约保留精确引用。
+        return [bindings[0]["target"]], raw_refs[0]["credential_ref"]
+    raise invalid_task_binding("脚本声明了多份凭据，本次无法确定所需的绑定组合", binding_source="script", targets=bindings)
 
 
 def execute_fixed_script(
@@ -1180,12 +1204,12 @@ def execute_fixed_script(
     resolutions: list[dict[str, object]] = []
     current_target = ""
     try:
-        raw_refs = (old.get("descriptor") or old).get("credential_refs") or ()
+        raw_refs = old["credential_refs"]
         bound_child = (bool(raw_refs) and not offline_test and (credential_targets is None or bool(targets))
                        and credential_use is not None and credential_use.is_subagent)
         sites = _declared_origins(old, include_endpoint=True) if targets or bound_child else []
         if bound_child:
-            targets, explicit_credential_ref = _subagent_script_binding(raw_refs, sites, targets)
+            targets, explicit_credential_ref = _subagent_script_binding(raw_refs, sites, targets, credential_use)
         if explicit_credential_ref:
             if callable(authority_check):
                 authority_check()
@@ -1448,6 +1472,8 @@ def execute_fixed_script(
             if type(index) is int and 0 <= index < len(lease_entries):
                 failed_target, lease = lease_entries[index]
                 ref = lease.credential_ref
+            if bound_child and explicit_credential_ref:
+                failed_target = targets[0]
             return _format_credential_prestart_error(
                 exc,
                 monitor=getattr(credential_use, "pre_script_authority", None) is not None,

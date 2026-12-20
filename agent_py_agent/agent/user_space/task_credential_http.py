@@ -34,6 +34,7 @@ from .task_credential_verification import credential_http_status, credential_res
 from .task_credentials import (
     _cipher,
     _credential_for_use,
+    _credential_for_verified_row,
     _credential_headers_from_values,
     _credential_mutation,
     _map_credential_use_error,
@@ -178,8 +179,7 @@ def credential_authenticated_request(agent, reference, request, *, send, credent
             )
         try:
             assert_credential_record_signature(auth_agent, initial_row)
-            row = _credential_for_use(auth_agent, reference, scope, request.url)
-            assert_credential_record_signature(auth_agent, row)
+            row = _credential_for_verified_row(auth_agent, initial_row, scope, request.url)
         except ValueError as exc:
             raise _map_credential_use_error(exc) from None
         path = credential_path(home_paths.owner_home_dir, row['credential_ref'])
@@ -680,7 +680,6 @@ def _recheck_after_preflight(agent, scope, row, url):
     # GET 可能跨过取消、换卡或成员变更。只复核原引用，不能拿旧明文跟随池里的新卡。
     try:
         latest = _credential_for_use(agent, row['credential_ref'], scope, url)
-        assert_credential_record_signature(agent, latest)
     except ValueError:
         latest = {}
     if (latest.get('credential_ref') != row['credential_ref'] or not _login_current(row, latest)
