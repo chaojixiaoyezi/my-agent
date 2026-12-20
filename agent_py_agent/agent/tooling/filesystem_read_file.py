@@ -37,6 +37,7 @@ from .host_output_redaction import (
     credential_projection_receipt,
     redact_host_tool_outcome,
     redact_source_window,
+    redact_window_with_context,
 )
 from .models import ToolHandlerOutcome, os_error_outcome, output_policy_for_outcome
 
@@ -307,8 +308,8 @@ def _stream_numbered_result(request: ReadFileRequest) -> ToolHandlerOutcome:
     params = request.params
     checkpoint = _read_decode_checkpoint(request.target, params["checkpoint"]) if "checkpoint" in params else None
     policy = getattr(request.tool, "_host_output_redaction", None)
-    secrets = policy.snapshot.secret_values if policy is not None else ()
-    lookbehind = max((len(value) for value in secrets if value), default=1) - 1
+    secrets = tuple(value for value in (policy.snapshot.secret_values if policy is not None else ()) if value)
+    lookbehind = max((len(value) for value in secrets), default=1) - 1
     provider = getattr(request.tool, "snapshot_provider", None)
     if provider is not None:
         index = provider(request.target)
@@ -335,53 +336,88 @@ def _stream_numbered_result(request: ReadFileRequest) -> ToolHandlerOutcome:
     if not index.total_chars:
         return ToolHandlerOutcome("read_file", True, "(空文件)")
     limit = _line_max_chars(params, request.max_chars)
-    rendered, used, number, offset, last = [], 0, 1, 0, start - 1
+    raw_parts: list[str] = []
+    before, suffix, truncated_footer = "", "", ""
+    used, number, offset, last, cookie = 0, 1, 0, start - 1, 0
+    decode_checkpoint: dict[str, object] | None = None
     with index.open() as handle:
         if isinstance(index, TextFileIndex):
             offset, number = index.seek_line(handle, start), start
-            if checkpoint is not None and index.line_byte_offset(start, handle.tell()) != checkpoint["byte_offset"]:
+            start_cookie = handle.tell()
+            if checkpoint is not None and index.line_byte_offset(start, start_cookie) != checkpoint["byte_offset"]:
                 raise ValueError("checkpoint.byte_offset 与指定行边界不符，请复制上一页完整检查点。")
+            if lookbehind > 0 and offset > 0:
+                pre_start = max(0, offset - lookbehind)
+                index.seek_character(handle, pre_start)
+                before = handle.read(offset - pre_start)
+                handle.seek(start_cookie)
         else:
             while number < start:
                 part = handle.readline(65536)
                 if not part:
                     break
+                if lookbehind > 0:
+                    before = (before + part)[-lookbehind:]
                 offset += len(part)
                 number += int(part.endswith("\n"))
         while number <= min(end, index.total_lines):
             previous_cookie = handle.tell() if isinstance(index, TextFileIndex) else 0
             part = handle.readline(limit + 1)
             part_chars = len(part)
-            if secrets:
-                part = redact_source_window(index.read, offset=offset, limit=len(part),
-                    total_chars=index.total_chars, secret_values=secrets)
             prefix = f"{number}: "
-            item = prefix + part.rstrip("\n")
-            if used + int(bool(rendered)) + len(item) > limit:
-                if rendered:
-                    rendered.append(_truncated_read_footer(TruncatedReadFooterRequest(
-                        index.total_lines, number, limit, request.max_chars)))
-                    if isinstance(index, TextFileIndex):
-                        handle.seek(previous_cookie)
+            item_len = len(prefix) + len(part.rstrip("\n"))
+            if used + int(bool(raw_parts)) + item_len > limit:
+                if raw_parts:
+                    truncated_footer = _truncated_read_footer(TruncatedReadFooterRequest(
+                        index.total_lines, number, limit, request.max_chars))
+                    cookie = previous_cookie
+                    if lookbehind > 0:
+                        suffix = (part[:lookbehind] if part_chars >= lookbehind
+                                  else part + handle.read(lookbehind - part_chars))
                     break
                 visible = max(1, limit - len(prefix))
-                body = part[:visible]
+                raw_body = part[:visible]
+                if secrets:
+                    tail = part[len(raw_body):]
+                    after = (tail[:lookbehind] if len(tail) >= lookbehind
+                             else tail + handle.read(lookbehind - len(tail)))
+                    body = redact_window_with_context(raw_body, prefix=before, suffix=after, secret_values=secrets)
+                else:
+                    body = raw_body
                 window = _char_read_window(offset, len(body), index.total_chars)
                 footer = _truncated_read_footer(TruncatedReadFooterRequest(
                     index.total_lines, number, limit, request.max_chars, offset + len(body)))
                 index.check_current()
                 return ToolHandlerOutcome("read_file", True, f"{prefix}{body}\n{footer}",
                                           result_envelope={"read_window": window})
-            rendered.append(item)
-            used += len(item) + int(len(rendered) > 1)
+            raw_parts.append(part)
+            used += item_len + int(len(raw_parts) > 1)
             offset += part_chars
             last = number
             number += 1
-        cookie = handle.tell() if isinstance(index, TextFileIndex) else 0
+        else:
+            cookie = handle.tell() if isinstance(index, TextFileIndex) else 0
+            if lookbehind > 0 and offset < index.total_chars:
+                suffix = handle.read(lookbehind)
+        if isinstance(index, TextFileIndex) and number <= index.total_lines:
+            decode_checkpoint = index.checkpoint(
+                handle, line=number, chars=offset, cookie=cookie, lookbehind=lookbehind,
+            )
+    page_text = "".join(raw_parts)
+    if secrets:
+        page_text = redact_window_with_context(page_text, prefix=before, suffix=suffix, secret_values=secrets)
+    rendered: list[str] = []
+    position = 0
+    for line_number, raw_part in enumerate(raw_parts, start=start):
+        next_position = position + len(raw_part)
+        line_body = page_text[position:next_position].rstrip("\n")
+        rendered.append(f"{line_number}: {line_body}")
+        position = next_position
+    if truncated_footer:
+        rendered.append(truncated_footer)
     window = _line_read_window(start, last, index.total_lines)
     envelope: dict[str, object] = {"read_window": window}
-    if isinstance(index, TextFileIndex) and number <= index.total_lines:
-        decode_checkpoint = index.checkpoint(line=number, chars=offset, cookie=cookie, lookbehind=lookbehind)
+    if decode_checkpoint is not None:
         envelope["decode_checkpoint"] = decode_checkpoint
         window["decode_checkpoint"] = decode_checkpoint
     index.check_current()
