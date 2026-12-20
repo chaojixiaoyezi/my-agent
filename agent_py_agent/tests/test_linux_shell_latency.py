@@ -180,6 +180,8 @@ def test_shell_prepares_host_paths_once(tmp_path, monkeypatch):
     shell._sandbox_exec("true", main, None, main)
     assert calls == [tmp_path]
     assert main / "config" in specs[-1].protected_write_paths
+    assert tmp_path / "config" in specs[-1].protected_write_paths
+    assert main / "data/private_interactions" in specs[-1].hidden_paths
 
 
 # LLM: 不运行shell；只创建本测试拥有的两条真实管道，调用方负责关闭写端。

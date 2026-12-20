@@ -42,6 +42,7 @@ if not _IS_RESOURCE_LAUNCHER:
         HOST_STATE_LOCK_SUFFIX,
         SQLITE_SIDECAR_SUFFIXES,
         AgentsSourceProtectionError,
+        owner_home_containing,
         persona_mount_protection_snapshot,
         persona_sandbox_root,
         validate_persona_configuration,
@@ -1787,6 +1788,39 @@ def _append_memory_seed_mount(argv: list[str], owner: Path, path: Path) -> None:
     argv.extend(("--ro-bind", str(path), str(path)))
 
 
+def _full_access_owners_root(home: Path) -> Path | None:
+    """只接受完整的用户目录。用户编号、平台名本身也可能叫 owners。"""
+    for owners in home.parents:
+        if owners.name == "owners" and owner_home_containing(home, owners.parent) == home:
+            if home == owners / "local/users":
+                raise SandboxUnavailable("SANDBOX_UNAVAILABLE: PATH_AGENTS_SOURCE_PROTECTION_INVALID: owner container")
+            return owners
+    return None
+
+
+def _isolate_other_owners(argv: list[str], home: Path, owners: Path) -> None:
+    """只在原挂载决策完成后收窄视图，不能用全权标记猜本人原来可写。"""
+    mounts = _mount_snapshot(argv)
+    covering = _effective_mount(home, mounts)
+    if covering is None or covering.alias or covering.source not in (None, covering.target):
+        raise SandboxUnavailable("SANDBOX_UNAVAILABLE: OWNER_MOUNT_SOURCE_INVALID")
+    # 单独重建容器内挂载。原来被后发父挂载盖掉的写根绝不能重新生效。
+    _remove_shadowed_mount_arguments(argv, {
+        mount.arguments for mount in mounts if mount.target.is_relative_to(owners)
+    })
+    if covering.source is None:
+        if covering.target.is_relative_to(owners):
+            argv.extend(("--tmpfs", str(owners), "--remount-ro", str(owners)))
+        return
+    # 先在空目录上建本人挂载点再封住各级父目录，不能在宿主上创建占位或递归改掉本人的写位。
+    argv.extend(("--tmpfs", str(owners), "--dir", str(home), "--remount-ro", str(owners),
+                 "--bind" if covering.writable else "--ro-bind", str(home), str(home)))
+    start = next(i for i, mount in enumerate(mounts) if mount is covering)
+    for mount in mounts[start + 1:]:
+        if mount.target.is_relative_to(home):
+            argv.extend(mount.arguments)
+
+
 # LLM: 原完整底图与人格保护完成后才套资源启动器；原网络/owner/别名/新session标志均不变，不在父进程施加限制。
 #   宿主独占单文件遮罩排在全部挂载与人格占位之后、--chdir 之前，任何业务重挂都不能再压过它。
 # 函数用途: 组合原沙箱与人格拒写，确保新增祖先挂载不会擦掉既有安全限制或合法B7重挂。
@@ -1811,7 +1845,13 @@ def build_bwrap_argv(spec: SandboxSpec) -> list[str]:
         root = str(spec.credential_rpc.parent)
         egress_mounts.extend(["--ro-bind", root, root])
     # 凭据先重挂私有 /dev/shm，再只读挂回本次原出站代理的 socket 目录。
-    return wrap_resource_command([*mounted, *masks, *cred_mounts, *egress_mounts, *chdir], spec.resource_limits)
+    mounted.extend((*masks, *cred_mounts, *egress_mounts))
+    if spec.full_access and authority_root is not None:
+        home = authority_root.authority_root
+        owners = _full_access_owners_root(home)
+        if owners is not None:
+            _isolate_other_owners(mounted, home, owners)
+    return wrap_resource_command([*mounted, *chdir], spec.resource_limits)
 
 
 # LLM: CLI必须等所有argv构造器完成定义再启动；只移动启动时机，不把binary成功升级成完整隔离成功。

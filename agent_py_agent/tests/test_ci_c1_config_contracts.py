@@ -111,6 +111,16 @@ def test_other_owner_policy_reaches_shell_sandbox(tmp_path, monkeypatch, mode, s
     assert spec.full_access is not scoped
     assert spec.network_access is False
     assert not any(own.is_relative_to(path) for path in (*spec.protected_write_paths, *spec.hidden_paths))
+    if sys.platform == "linux" and not scoped:
+        from dataclasses import replace
+
+        from agent_py_agent.tests.test_agents_source_mount_order import view
+
+        linux = AttemptExecutionSandbox(replace(spec, bwrap_path="/usr/bin/bwrap"))
+        argv = linux._linux_argv(["true"])
+        assert view(argv, own / "out")[0] == "--bind"
+        for other in others:
+            assert view(argv, other / "file") == ("--tmpfs", None, tmp_path / "owners")
     for other in others:
         assert any(other.is_relative_to(path) for path in spec.protected_write_paths) is (not scoped and mode == "read_only")
         assert any(other.is_relative_to(path) for path in spec.hidden_paths) is (not scoped and mode == "isolate")

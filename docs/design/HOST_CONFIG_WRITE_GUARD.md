@@ -90,9 +90,12 @@
 
 - 入口：`run_command` 的前台和后台、`terminal_session`，都经 `shell._sandbox_exec` 进 `AttemptExecutionSandbox`。
 - **管理员 Full Access 下 `run_command` 也进沙箱**，走 `full_access` 档。这一档不加全局写拒绝，但支持精确的只读覆盖：macOS 用 Seatbelt 的 `deny file-write*`，Linux 用 bwrap 的 `--ro-bind`。
-- `shell.host_readonly_paths_for(owner, persona)` 并进 `protected_write_paths`，覆盖范围按模式分：
+- `host_sandbox_paths` 的只读声明并进 `protected_write_paths`，覆盖范围按模式分：
   - **隔离 owner**：只盖本 owner 的 `config/`、运行状态文件。数据根的配置在 owner 墙外。
-  - **Full Access**：盖数据根的 `config/`、`system/config/`，加全部 owner 的。
+  - **Full Access**。默认保护数据根的 `config/`、`system/config/` 和所有用户的配置、运行状态。前台管理员豁免仍只适用于原先可豁免的位置。
+  - **Linux 规范用户的全权命令**。`read_only` 和 `isolate` 两档都用只读空目录覆盖 `owners/`，只挂回本人及其原来生效的子挂载。用户容器各层的散文件和其他用户的普通工作区均不可见。管理员读取其他用户的普通文件可用原来有权限的文件工具，仍受路径策略裁决。macOS 的两档语义不变。
+  - Linux 每次构造全权命令都枚举宿主保护路径，解析兄弟目录链接，并逐户核验人格文件、来源配置、身份和硬链接。其他用户的来源或链接可能指回本人工作区，必须保留真实目标上的只读或隐藏限制。
+  - 完成保护检查后才收窄用户目录视图。普通用户数量增加不会为每个用户追加最终挂载参数。首次建立及布局变更后需要重建原有的用户目录清单，布局不变时逐户保护检查的开销仍随用户数增长。
 - 本任务的 `data/pack_verification/` 只来自写边界里宿主写的结构化 `task_root`（3a 定，不从工作目录或写根反推）：`registry_invoke` 经 `task_host_state_paths` 放进 `__sandbox_protected_write_paths`，两个平台都生效。命令在任务树外（用户项目目录）跑、写根也不含本任务时照样只读。回执 `sandbox.task_records` 写明 `protected` 或 `no_task_root`。
 - **全部任务的核验记录（macOS）**：`shell.host_readonly_patterns_for` → `path_access_policy.host_readonly_patterns`，按同一份任务布局（`TASK_ROOT_LAYOUT` × `HOST_STATE_TASK_PARTS`）给每个 owner home 生成一组 POSIX 正则：
   - 核验记录本身及其下内容：`^<owner>/((runs|tasks)/[^/]+/[^/]+|audits/[^/]+)/(data/pack_verification)(/|$)`；

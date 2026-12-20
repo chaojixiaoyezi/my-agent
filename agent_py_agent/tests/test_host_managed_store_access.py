@@ -153,7 +153,7 @@ def test_bwrap_covers_the_store_with_a_read_only_tmpfs_last(tmp_path):
             full_access=full_access, hidden_paths=(home["store"],),
         ))
         store = str(home["store"])
-        index = argv.index("--tmpfs")
+        index = next(i for i, flag in enumerate(argv) if flag == "--tmpfs" and argv[i + 1] == store)
         assert argv[index:index + 4] == ["--tmpfs", store, "--remount-ro", store]
         # 在所有 bind 之后、chdir 之前：盖住可写父目录里的这一层。
         assert index > max(i for i, item in enumerate(argv) if item in {"--bind", "--ro-bind"})
