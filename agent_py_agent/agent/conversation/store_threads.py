@@ -1306,12 +1306,15 @@ class ThreadStore:
     # LLM: C首次模型元数据仅显式blocking=False透传原锁链；默认True不改调用形状、规范路径、创建/绑定次序或CAS。
     # LLM: 原writer与blocking形状不变；返回时另一写者可能已提交，仅失效缓存，不给旧对象贴新文件指纹。
     # 函数用途: 原子保存线程并丢弃旧投影，下次读取从磁盘建立新缓存。
-    def write(self, thread: ConversationThread, *, blocking: bool = True) -> None:
+    def write(self, thread: ConversationThread, *, blocking: bool = True, prepared_path: Path | None = None) -> None:
         path = self.storage.thread_path(thread.thread_id)
         root_key = _dir_mutation_key(self.storage.threads_dir)
         _enter_non_display_mutation(root_key)
         try:
-            write_json_file_atomic(path, thread.to_dict(), **({} if blocking else {"blocking": False}))
+            options = {} if blocking else {"blocking": False}
+            if prepared_path is not None:
+                options["prepared_path"] = prepared_path
+            write_json_file_atomic(path, thread.to_dict(), **options)
         finally:
             _exit_non_display_mutation(root_key, mutated=True)
             _drop_cached_thread(path)

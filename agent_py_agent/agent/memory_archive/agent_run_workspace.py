@@ -61,6 +61,7 @@ class EnsureAgentRunWorkspaceRequest:
     task: Any
     task_id: str
     now: float
+    published_root: Path | None = None
 
 
 def ensure_agent_run_workspace(
@@ -90,9 +91,15 @@ def ensure_agent_run_workspace(
     _write_final_report(paths.final_report_md, inputs.task, inputs.task_id)
     _write_findings(paths.findings_jsonl, inputs.task, inputs.now)
     event = _timeline_event(inputs.task, inputs.task_id, inputs.now)
-    _append_timeline(paths.timeline_jsonl, event)
-    _append_timeline(paths.events_jsonl, event)
-    write_private_jsonl_records(paths.artifacts_jsonl, agent_run_artifact_records(paths, inputs.task, inputs.task_id, inputs.now))
+    for path in (paths.timeline_jsonl, paths.events_jsonl):
+        if inputs.published_root is None:
+            _append_timeline(path, event)
+        else:
+            # 暂存目录是本次独占的空目录，首行和其它文件一样在发布前刷盘。
+            write_private_jsonl_records(path, [event])
+    records = agent_run_artifact_records(paths, inputs.task, inputs.task_id, inputs.now,
+                                         published_root=inputs.published_root)
+    write_private_jsonl_records(paths.artifacts_jsonl, records)
     return paths
 
 
@@ -159,6 +166,8 @@ def agent_run_artifact_records(
     task: Any,
     task_id: str,
     now: float,
+    *,
+    published_root: Path | None = None,
 ) -> list[dict[str, object]]:
     run_id = str(getattr(task, "id", ""))
     records: list[dict[str, object]] = [
@@ -167,7 +176,7 @@ def agent_run_artifact_records(
             "kind": "final_report",
             "task_id": task_id,
             "run_id": run_id,
-            "path": str(paths.final_report_md),
+            "path": str((published_root or paths.root) / paths.final_report_md.name),
             "exists": paths.final_report_md.exists(),
             "scope": "task_local_subagent",
             "updated_at": now,

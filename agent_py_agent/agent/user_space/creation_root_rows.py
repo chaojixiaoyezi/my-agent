@@ -155,7 +155,7 @@ def _repair(repo, project, root, root_key, *, mutation, acquired, creator):
 
 
 def mirror_creation_root(workspace, project: Path, root: Path | None, anchor: str, *,
-                         mutation=False, acquired=False, creator=None):
+                         mutation=False, acquired=False, creator=None, missing_witnesses=None):
     """One point lookup; unavailable K0 or an unregistered override never changes file semantics."""
     ws = Path(os.path.abspath(workspace))
     if ws.name != "subagents" or ws.parts[-5:-2] != ("workspace", "runtime", "workspaces"):
@@ -167,6 +167,11 @@ def mirror_creation_root(workspace, project: Path, root: Path | None, anchor: st
         try:
             (home / "owner_state.sqlite3").lstat()
         except FileNotFoundError:
+            # 缺库时只查曾经登记的证据，不参与本次授权。整批同一 owner 退出创建锁后
+            # 复核一次；期间若已建库，按当时文件核对，不把旧的创建者身份写到新库。
+            if missing_witnesses is not None:
+                missing_witnesses[home] = lambda _: mirror_creation_root(workspace, project, root, anchor)
+                return
             # Never turn a previously witnessed database loss into a normal
             # unadmitted owner. The witness probe does not birth a runtime DB.
             from . import owner_state

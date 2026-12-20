@@ -88,14 +88,18 @@ def _join_maintenance(*managers: SubAgentManager) -> None:
             assert not worker.is_alive()
 
 
-def _wire_publication(monkeypatch, published: list[str]) -> None:
-    """锁外准备给出带 run 身份的整批；锁内物化把这些 run 作为活跃行发表到本项目索引（与真实提交同一写者）。"""
+def _batch(manager, goals):
+    # 暂存和代次变动后的重新准备都消费完整派工项，预留必须沿用同一组运行身份。
+    params = [CreateRunParams(goal=goal, thought="", plan=[]) for goal in goals]
+    return module.PreparedSubagentCreation(
+        params, [module.CreateSubagentItem(p.goal, {"goal": p.goal}) for p in params],
+        [None] * len(params), {}, batch=True,
+        prepared_runs=[manager.base_service.prepare_run(params=p) for p in params],
+    )
 
-    def prepare(_agent, params):
-        ids = params["ids"]
-        return module.PreparedSubagentCreation(
-            [CreateRunParams(goal=run_id, thought="", plan=[]) for run_id in ids], [], [], {}, batch=True,
-            prepared_runs=[SimpleNamespace(run_id=run_id) for run_id in ids])
+
+def _wire_publication(monkeypatch, published: list[str]) -> None:
+    """锁内物化把预留的运行作为活跃行发表到本项目索引（与真实提交同一写者）。"""
 
     def materialize(agent, prepared):
         manager = agent.subagents
@@ -105,7 +109,7 @@ def _wire_publication(monkeypatch, published: list[str]) -> None:
         published.extend(run.run_id for run in prepared.prepared_runs)
         return module.ToolHandlerOutcome("create_subagents", True, "ok")
 
-    monkeypatch.setattr(module, "_prepare_create_subagents", prepare)
+    monkeypatch.setattr(module, "_prepare_create_subagents", lambda agent, params: params["batch"])
     monkeypatch.setattr(module, "prepare_subagent_model_decision", lambda *args: None)
     monkeypatch.setattr(module, "_materialize_create_subagents", materialize)
 
@@ -115,15 +119,18 @@ def test_two_projects_with_owner_limit_50_never_admit_more_than_50(tmp_path, mon
     managers = [_manager(tmp_path, "project-a"), _manager(tmp_path, "project-b")]
     published: list[str] = []
     _wire_publication(monkeypatch, published)
-    work = [(managers[slot % 2], [f"run-{slot:02d}-{index:02d}" for index in range(size)]) for slot in range(batches)]
+    work = []
+    for slot in range(batches):
+        manager = managers[slot % 2]
+        work.append((manager, _batch(manager, [f"run-{slot:02d}-{index:02d}" for index in range(size)])))
     barrier = threading.Barrier(len(work))
     outcomes = [None] * len(work)
 
-    def create(slot, manager, ids):
+    def create(slot, manager, batch):
         barrier.wait(10)
-        outcomes[slot] = module.execute_create_subagents_service(_agent(manager), {"ids": ids})
+        outcomes[slot] = module.execute_create_subagents_service(_agent(manager), {"batch": batch})
 
-    threads = [threading.Thread(target=create, args=(slot, manager, ids)) for slot, (manager, ids) in enumerate(work)]
+    threads = [threading.Thread(target=create, args=(slot, *item)) for slot, item in enumerate(work)]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -138,8 +145,8 @@ def test_two_projects_with_owner_limit_50_never_admit_more_than_50(tmp_path, mon
     remaining = _reservations(managers[0])
     if remaining:
         # 并发释放可保留预留，正常过期回收必须保全已发表的批次。
-        admitted_batches = {(str(manager.workspace.resolve()), tuple(ids))
-                            for (manager, ids), outcome in zip(work, outcomes, strict=True) if outcome.ok}
+        admitted_batches = {(str(manager.workspace.resolve()), tuple(run.run_id for run in batch.prepared_runs))
+                            for (manager, batch), outcome in zip(work, outcomes, strict=True) if outcome.ok}
         remaining_batches = {(row["workspace"], tuple(row["run_ids"])) for row in remaining.values()}
         assert len(remaining_batches) == len(remaining)
         assert remaining_batches <= admitted_batches
@@ -275,7 +282,7 @@ def test_slow_creator_whose_reservation_was_reclaimed_never_publishes(tmp_path, 
             yield
 
     monkeypatch.setattr(module, "_create_subagents_transaction", late_transaction)
-    outcome = module.execute_create_subagents_service(_agent(a), {"ids": ["run-a1", "run-a2"]})
+    outcome = module.execute_create_subagents_service(_agent(a), {"batch": _batch(a, ["run-a1", "run-a2"])})
     assert reclaims[0].reclaimed == 2
     assert not outcome.ok and outcome.error_code == "SUBAGENT_CAPACITY_UNAVAILABLE"
     assert outcome.effect_outcome == "not_started"

@@ -62,10 +62,32 @@ class AgentThreadTurnContext:
 # LLM: 谱系只读 canonical task/父；模型建议与包资格仅接受宿主 typed 参数，绝不从 attrs 恢复；新线程冻结档位，既有线程不改。
 # 函数用途: 物化或校验孩子独立会话，透传同一个孩子的宿主初始化材料，读取/恢复不修改模型或首请求资格。
 def ensure_subagent_thread(manager: object, task: object, *, model_advice: PendingSubagentModelAdvice | None = None,
-                           package_entry_initialization: SubagentEntryInitialization | None = None) -> ConversationThread | None:
+                           package_entry_initialization: SubagentEntryInitialization | None = None,
+                           staged=None, initializing: bool | None = None) -> ConversationThread | None:
     store = getattr(manager, "conversation_store", None)
     if store is None:
         return None
+    if staged is None or not initializing:
+        request = subagent_thread_request(manager, task, model_advice, package_entry_initialization)
+        if initializing is None:
+            initializing = store.threads.load(request["thread_id"]) is None
+        thread = store.threads.ensure_agent(request)
+    else:
+        from .agent_thread_store import ensure_agent_thread_record
+
+        thread = ensure_agent_thread_record(store.threads, staged.request, staged)
+    attrs = task.attributes
+    if initializing:
+        from ..settings.model_profiles import emit_model_inheritance_diagnostic
+
+        emit_model_inheritance_diagnostic(attrs)
+    else:
+        attrs.pop("host_model_inheritance_diagnostic.v1", None)
+    return thread
+
+
+def subagent_thread_request(manager, task, model_advice, package_entry_initialization):
+    store = manager.conversation_store
     thread_id = str(getattr(task, "agent_thread_id", "") or "").strip()
     run_id = str(getattr(task, "id", "") or "").strip()
     if not thread_id or not run_id:
@@ -119,36 +141,25 @@ def ensure_subagent_thread(manager: object, task: object, *, model_advice: Pendi
         or getattr(task, "goal", "")
         or run_id
     ).strip()[:240]
-    # 原创建锁串行同一 child 的初始化；恢复已有线程不重发诊断，预检临时材料不进入持久模型引用。
-    initializing = store.threads.load(thread_id) is None
-    thread = store.threads.ensure_agent(
-        {
-            "thread_id": thread_id,
-            "agent_run_id": run_id,
-            "parent_agent_thread_id": parent_thread_id,
-            "root_agent_thread_id": root_thread_id or thread_id,
-            "agent_depth": max(0, int(getattr(task, "depth", 0) or 0)),
-            "canonical_user_id": owner_id or run_id,
-            "owner_id": owner_id,
-            "owner_home": str(getattr(manager, "owner_home_dir", "") or "").strip(),
-            "model_profile_id": str((attrs.get("host_model_profile.v1") or {}).get("profile_id") or "default"),
-            "explicit_model": attrs.get("host_model_selection_source") == "explicit",
-            "reasoning_effort": child_reasoning_level(attrs),
-            "title": title,
-            "cwd": cwd,
-            "runtime_workspace_roots": roots,
-            "learning_source": learning_source,
-            "model_advice": model_advice,
-            "package_entry_initialization": package_entry_initialization,
-        }
-    )
-    if initializing:
-        from ..settings.model_profiles import emit_model_inheritance_diagnostic
-
-        emit_model_inheritance_diagnostic(attrs)
-    else:
-        attrs.pop("host_model_inheritance_diagnostic.v1", None)
-    return thread
+    return {
+        "thread_id": thread_id,
+        "agent_run_id": run_id,
+        "parent_agent_thread_id": parent_thread_id,
+        "root_agent_thread_id": root_thread_id or thread_id,
+        "agent_depth": max(0, int(task.depth or 0)),
+        "canonical_user_id": owner_id or run_id,
+        "owner_id": owner_id,
+        "owner_home": str(manager.owner_home_dir or "").strip(),
+        "model_profile_id": str((attrs.get("host_model_profile.v1") or {}).get("profile_id") or "default"),
+        "explicit_model": attrs.get("host_model_selection_source") == "explicit",
+        "reasoning_effort": child_reasoning_level(attrs),
+        "title": title,
+        "cwd": cwd,
+        "runtime_workspace_roots": roots,
+        "learning_source": learning_source,
+        "model_advice": model_advice,
+        "package_entry_initialization": package_entry_initialization,
+    }
 
 
 # LLM: The current child prompt is appended once before preflight and excluded by its typed request

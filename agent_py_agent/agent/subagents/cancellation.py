@@ -39,6 +39,7 @@ from .cancellation_hosts import (
     freeze_runner_stop,
     signal_runner_attempt,
 )
+from .coordination import defer_until_creation_guards_exit
 from .direct_parent_lifecycle import terminal_lessons, terminal_snapshot
 from .lesson_ledger import LessonIdentity, append_run_status
 from .model_capabilities import capability_request_requires_parent_resolution
@@ -124,7 +125,9 @@ class FrozenSubagentStops:
     @property
     def unconfirmed(self) -> bool:
         return bool(self.failed) or bool(self.deferred) or any(
-            stop.resources is not None and (stop.resources.background_freeze_error or stop.resources.pty_request_error)
+            "activity_failure" in stop.report or (
+                stop.resources is not None and (stop.resources.background_freeze_error or stop.resources.pty_request_error)
+            )
             for stop in self.stops
         )
 
@@ -276,7 +279,8 @@ def _freeze_closed_run(agent, request, authority, tasks, closed_ids, signal, fai
                   "launch_id": str(((request.task.attributes or {}).get("background_start") or {}).get("launch_id") or ""),
                   "runner_status": str(runner.report.get("status") or "")}}
     try:
-        report.update(_close_projection(agent, request, authority, by_id=by_id, stop_receipt=report["stop_receipt"]))
+        report.update(_close_projection(agent, request, authority, by_id=by_id, stop_receipt=report["stop_receipt"],
+                                        cleanup_report=report if deferred is not None else None))
     except Exception as exc:
         _note_stop_failure(failed, deferred, exc, _DeferredStopStep(
             "projection", request, _failure(run_id, exc, "subagent_stop.projection"), authority, report))
@@ -533,6 +537,7 @@ def _redo_deferred_stops(batch: FrozenSubagentStops, deadline: float, clean: Cal
 def _stop_scope_tasks(manager, requests, include_descendants, current):
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
     from .manager import SubAgentManager, request_scope_runs, select_recovery_runs
+    from .runner_session_liveness import runner_session_of
 
     if not isinstance(manager, SubAgentManager):
         return list(manager.list_runs())
@@ -546,7 +551,11 @@ def _stop_scope_tasks(manager, requests, include_descendants, current):
             frontier.extend(task.id for task in tasks if task.id not in selected)
             for task in tasks:
                 selected.setdefault(task.id, task)
-    if any(request.kill_process for request in requests):
+    # 已取齐原子树且没有进程外会话时，freeze_runner_stop 不会选择 PID，
+    # 无需为宿主排他性再加载同一 owner 其它根的所有活跃运行。
+    if any(request.kill_process for request in requests) and (
+        not include_descendants or any(runner_session_of(task).get("in_process") is False for task in selected.values())
+    ):
         # 共享宿主的其它活跃轮/未结清理仍参与排他性判定，终态后代保留在原停止范围。
         for task in select_recovery_runs(manager):
             selected.setdefault(task.id, task)
@@ -676,6 +685,8 @@ def _cleanup_frozen_stops(stops, *, reports: list, failed: list) -> None:
     def cleanup(stop):
         report = dict(stop.report)
         failed = []
+        if "activity_failure" in report:
+            failed.append(report.pop("activity_failure"))
         try:
             report["resources"] = process_resources.cleanup_process_stop(stop.resources) if stop.resources is not None else {"status": "not_requested"}
             if report["resources"].get("background_confirmed") is False:
@@ -932,7 +943,7 @@ def _stop_receipt_with_sessions(receipt, task, attempt_id):
 #   暂停保留未决授权申请、必要输入和原 runner 会话句柄，句柄由原宿主收尾随正向清理证明结束。
 # 函数用途: 暂停精确子目标、取消其必要输入并记录投影；兄弟输入和既有业务终态保持。
 def _close_projection(agent: object, request: CancelSubagentTaskRequest, authority: dict, *, by_id, stop_receipt=None,
-                      confirm_quiescent=None) -> dict[str, object]:
+                      confirm_quiescent=None, cleanup_report=None) -> dict[str, object]:
     task = request.task
     projection = request.projection
     now, closed_requests = time.time(), []
@@ -1023,12 +1034,23 @@ def _close_projection(agent: object, request: CancelSubagentTaskRequest, authori
         # 维护只结清已静止的原代，不发进程信号。提交后立即走同版索引和投影发表。
         task = agent.subagents.mutate(task.id, close, expected_revision=task.state_revision)
     elif authority_absent or not preserved or agent.subagents.runtime_db is None:
-        task = agent.subagents.mutate(task.id, close, defer_projection=True)
+        # 主任务冻结批次在最外层创建锁退出后发表。独立取消仍交后台重放，不等待正在发表的创建投影。
+        task = agent.subagents.mutate(task.id, close, defer_projection=cleanup_report is None)
     if not preserved and applied[0]:
-        label = "cancel_subagents" if projection == TaskStatus.CANCELLED.value else "task_control"
-        agent.subagents.actions._append_task_work_log(task, f"{label}: status={projection} reason={request.reason}")
-        if projection == TaskStatus.CANCELLED.value:
-            _record_cancelled_lesson_status(task, attempt_id, now)
+        def append_activity():
+            label = "cancel_subagents" if projection == TaskStatus.CANCELLED.value else "task_control"
+            agent.subagents.actions._append_task_work_log(task, f"{label}: status={projection} reason={request.reason}")
+            if projection == TaskStatus.CANCELLED.value:
+                _record_cancelled_lesson_status(task, attempt_id, now)
+
+        def finish_activity(_failure_in_guard):
+            try:
+                append_activity()
+            except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+                cleanup_report["activity_failure"] = _failure(task.id, exc, "subagent_stop.projection")
+
+        if cleanup_report is None or not defer_until_creation_guards_exit(finish_activity):
+            append_activity()
     transition_delegated_goal(agent.subagents, task, expected_status="active", status="paused")
     link = _sync_cancelled_conversation_link(agent, task.id, _LINK_STATUS_BY_PROJECTION[projection]) if not preserved else {"status": "preserved"}
     if (not preserved and projection != TaskStatus.PAUSED.value) or task.status == "CANCELLED":

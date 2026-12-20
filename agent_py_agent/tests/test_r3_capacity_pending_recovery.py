@@ -112,20 +112,22 @@ def test_legacy_pending_and_contended_locator(pending):
 
 
 def test_only_proven_unpublished_is_discarded(tmp_path, monkeypatch):
-    from agent_py_agent.agent.subagents.services.persistence import service as persistence
-
     monkeypatch.setattr(SubAgentPersistenceService, "_start_run_index_maintenance", lambda self, **kw: None)
     manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
+    index = manager.persistence.run_index
+    mark_pending = index.mark_pending
     interrupted = []
 
-    def interrupt(state):
-        interrupted.append(state.run_id)
+    def interrupt(run_id, *, task):
+        # 正文已写到私有目录。占位提交后、目录发布前中断，恢复才有可判定的首存凭据。
+        mark_pending(run_id, task=task)
+        interrupted.append(run_id)
+        assert not (Path(task.agent_run_workspace_dir) / "canonical_state.json").exists()
         raise OSError("首次发表前掉电")
 
-    monkeypatch.setattr(persistence, "write_agent_run_state", interrupt)
-    with pytest.raises(OSError, match="首次发表"):
+    with monkeypatch.context() as failure, pytest.raises(OSError, match="首次发表"):
+        failure.setattr(index, "mark_pending", interrupt)
         manager.create_run(goal="没有规范正文的首存")
-    index = manager.persistence.run_index
     assert index.pending_record(interrupted[0])[2] == 0
     index.mark_pending("legacy-unknown")
     seen = []

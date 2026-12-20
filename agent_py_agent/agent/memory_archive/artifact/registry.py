@@ -66,6 +66,7 @@ def sync_artifact_manifests(
     task_workspace_root: Path | None = None,
     agent_run_workspace_root: Path | None = None,
     now: float | None = None,
+    prepared_records: list[dict[str, object]] | None = None,
 ) -> ArtifactManifestResult:
     """Write task-level and run-level artifact manifests from task artifact refs."""
 
@@ -76,17 +77,26 @@ def sync_artifact_manifests(
         agent_run_workspace_root=agent_run_workspace_root,
         now=now,
     )
-    records = _artifact_records(
-        inputs.task,
-        inputs.now,
-        task_workspace_root=inputs.task_workspace_root,
-        agent_run_workspace_root=inputs.agent_run_workspace_root,
-    )
+    records = _manifest_records(inputs) if prepared_records is None else prepared_records
     task_manifest = inputs.task_workspace_root / "artifacts" / "manifest.jsonl"
     agent_manifest = inputs.agent_run_workspace_root / "artifacts" / "manifest.jsonl"
     _write_manifest(task_manifest, records)
-    _write_manifest(agent_manifest, records)
+    if prepared_records is None:
+        _write_manifest(agent_manifest, records)
     return ArtifactManifestResult(task_manifest_jsonl=task_manifest, agent_manifest_jsonl=agent_manifest)
+
+
+def stage_agent_manifest(inputs: SyncArtifactManifestsRequest, directory: Path) -> list[dict[str, object]]:
+    records = _manifest_records(inputs)
+    _write_manifest(directory / "artifacts" / "manifest.jsonl", records)
+    return records
+
+
+def _manifest_records(inputs: SyncArtifactManifestsRequest) -> list[dict[str, object]]:
+    return _artifact_records(
+        inputs.task, inputs.now, task_workspace_root=inputs.task_workspace_root,
+        agent_run_workspace_root=inputs.agent_run_workspace_root,
+    )
 
 
 def _coerce_sync_request(

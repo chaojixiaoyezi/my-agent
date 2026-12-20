@@ -98,5 +98,4 @@ class HierarchyCreateChildRequest:
 class HierarchyResultBuildRequest:
     parent: SubAgentTask
     request: HierarchyScheduleRequest
-    quality_advice: QaOrchestrationAdvice | None = None
     sibling_start_index: int = 1

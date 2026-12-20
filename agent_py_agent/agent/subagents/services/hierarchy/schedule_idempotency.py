@@ -5,6 +5,7 @@ from __future__ import annotations
 """Schedule idempotency using shared TaskStatus lifecycle sets."""
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from ....common.value_parsing import text_value
@@ -36,10 +37,30 @@ def resolve_scheduled_child(manager: Any, params: CreateRunParams, *, prepared: 
 
 
 def find_reusable_scheduled_child(manager: Any, params: CreateRunParams):
+    from ...manager import creation_run_index, read_after_pending_commit
+
     parent_id = text_value(params.parent_id)
     if not parent_id:
         return None
-    for child in reversed(_direct_children(manager, parent_id)):
+    identity = repair_contract_identity_from_context_packs(params.context_packs)
+    kind = "repair"
+    if not identity:
+        identity = idempotency_contract_identity_from_context_packs(params.context_packs)
+        kind = "idempotency"
+    if not identity:
+        return None
+
+    index = creation_run_index(manager)
+    if index is None:
+        candidates = reversed(_direct_children(manager, parent_id))
+    else:
+        ids = set(read_after_pending_commit(partial(index.reusable_ids, params, kind, identity, scheduled=True)))
+        if not ids:
+            return None
+        # 索引只缩小范围。仍按父记录最后挂入的孩子优先，逐个核对原合同与权限。
+        children = manager.load(parent_id).child_ids
+        candidates = (manager.load(child_id) for child_id in reversed(children) if child_id in ids)
+    for child in candidates:
         if _same_schedule_contract(child, params):
             return child
     return None

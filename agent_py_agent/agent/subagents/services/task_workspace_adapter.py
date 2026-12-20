@@ -5,6 +5,7 @@ from __future__ import annotations
 """sync subagent task records into runtime memory task workspaces."""
 
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 
 from ...common.opaque_id import OpaqueIdError
@@ -37,6 +38,25 @@ def project_task_workspace_fields(workspace: str | Path, task: SubAgentTask) -> 
 
 # LLM: 此处是预览与原保存共用的静态字段映射，沿原算法收敛写根；不复制运行事件，不写任何文件。
 # 函数用途: 把已计算的工作区、工单、runner 和产物索引地址写到调用方指定对象。
+def prepare_workspace_fields(workspace: Path, task: SubAgentTask) -> None:
+    """日账和目录使用同一批次时间，临时位置不能进入任何公开引用。"""
+    from ...memory_archive.daily_ledger import daily_event_ref
+
+    paths = subagent_task_workspace_paths(workspace, task)
+    _sync_static_workspace_paths(workspace, task, paths)
+    event = daily_event_ref(workspace, task, task.updated_at)
+    task.daily_ledger_file = str(event.events_jsonl)
+    task.daily_ledger_last_event_id = event.event_id
+
+
+def staged_work_order_paths(workspace: Path, task: SubAgentTask, directory: Path) -> SubAgentTask:
+    paths = replace(subagent_task_workspace_paths(workspace, task), agent_adapter_dir=directory)
+    target = replace(task)
+    _sync_work_order_paths(target, paths, workspace)
+    _sync_runner_io_paths(target, paths)
+    return target
+
+
 def _sync_static_workspace_paths(workspace: str | Path, task: SubAgentTask, task_workspace_paths: TaskWorkspacePaths) -> None:
     _sync_task_workspace_paths(task, task_workspace_paths)
     _sync_agent_run_paths(task, task_workspace_paths)

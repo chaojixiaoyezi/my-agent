@@ -1300,12 +1300,12 @@ class SubagentRunIndex:
                 "(excluded.parent_id,excluded.depth,excluded.ordinal)",
                 projection.system_name,
             )
-        if not projection.reusable:
-            db.execute("DELETE FROM reusable WHERE run_id=?", (run_id,))
-        else:
-            kinds = tuple(row[0] for row in projection.reusable)
-            placeholders = ",".join("?" for _ in kinds)
-            db.execute(f"DELETE FROM reusable WHERE run_id=? AND kind NOT IN ({placeholders})", (run_id, *kinds))
+        # 主键顺序为 (kind, run_id)。只按 run_id 删除会在每次创建时扫描所有复用合同。
+        removed_kinds = {"work", "repair", "idempotency"}.difference(row[0] for row in projection.reusable)
+        if removed_kinds:
+            placeholders = ",".join("?" for _ in removed_kinds)
+            db.execute(f"DELETE FROM reusable WHERE kind IN ({placeholders}) AND run_id=?", (*removed_kinds, run_id))
+        if projection.reusable:
             db.executemany(
                 "INSERT INTO reusable VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(kind,run_id) DO UPDATE SET "
                 "identity=excluded.identity,parent_id=excluded.parent_id,root_id=excluded.root_id,"
@@ -1972,7 +1972,7 @@ class SubagentRunIndex:
 
     # LLM: 这里只比较持久化身份等值，不计算或扩大权限；合约解析复用原 helper，最终 _same_* 仍由调用方复核。
     # 函数用途: 精确检索三种复用候选，保留原 reversed(list_runs) 顺序及 root/role wildcard 语义。
-    def reusable_ids(self, params, kind, identity) -> list[str]:
+    def reusable_ids(self, params, kind, identity, *, scheduled: bool = False) -> list[str]:
         if kind not in {"work", "repair", "idempotency"}:
             raise ValueError("unsupported reusable index kind")
         sql = "SELECT run_id FROM reusable WHERE kind=? AND identity=? AND parent_id=? AND write_roots=?"
@@ -1980,18 +1980,20 @@ class SubagentRunIndex:
         if text_value(params.root_id):
             sql += " AND root_id=?"
             values.append(text_value(params.root_id))
-        if text_value(params.role):
-            sql += " AND role IN ('',?)"
-            values.append(text_value(params.role))
-        if kind == "idempotency":
-            sql += " AND display_identity=?"
-            values.append(_display_identity(params.agent_name))
-        sql += " ORDER BY updated ASC,run_id DESC LIMIT 65"
+        # 递归调度另有角色别名与宿主自动命名来源规则，须由规范记录判断。
+        if not scheduled:
+            if text_value(params.role):
+                sql += " AND role IN ('',?)"
+                values.append(text_value(params.role))
+            if kind == "idempotency":
+                sql += " AND display_identity=?"
+                values.append(_display_identity(params.agent_name))
+            sql += " ORDER BY updated ASC,run_id DESC LIMIT 65"
         with self.committed() as db:
             db.execute("BEGIN")
             self._require_parent_complete(db, text_value(params.parent_id))
             candidates = [row[0] for row in db.execute(sql, values)]
-        if len(candidates) > 64:
+        if not scheduled and len(candidates) > 64:
             raise RuntimeError("subagent reusable candidate budget exceeded")
         return candidates
 

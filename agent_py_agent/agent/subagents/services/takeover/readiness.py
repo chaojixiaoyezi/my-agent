@@ -1,7 +1,7 @@
 
 from __future__ import annotations
 
-from ....common.json_io import jsonl_lines
+from ....common.json_io import jsonl_lines, write_private_text_file_atomic_unlocked
 
 """Takeover readiness packet builders for failed or blocked subagent runs."""
 
@@ -89,15 +89,17 @@ def render_takeover_readiness_markdown(packet: dict[str, object]) -> str:
     )
 
 
-def write_takeover_readiness_files(task: SubAgentTask) -> dict[str, object]:
+def write_takeover_readiness_files(task: SubAgentTask, *, target: SubAgentTask | None = None) -> dict[str, object]:
     packet = build_takeover_readiness_packet(task)
-    if task.takeover_readiness_json:
-        Path(task.takeover_readiness_json).write_text(
-            json.dumps(packet, ensure_ascii=False, indent=2),
-            encoding="utf-8",
+    target = target or task
+    if target.takeover_readiness_json:
+        write_private_text_file_atomic_unlocked(
+            Path(target.takeover_readiness_json), json.dumps(packet, ensure_ascii=False, indent=2),
         )
-    if task.takeover_readiness_md:
-        Path(task.takeover_readiness_md).write_text(render_takeover_readiness_markdown(packet), encoding="utf-8")
+    if target.takeover_readiness_md:
+        write_private_text_file_atomic_unlocked(
+            Path(target.takeover_readiness_md), render_takeover_readiness_markdown(packet),
+        )
     return packet
 
 

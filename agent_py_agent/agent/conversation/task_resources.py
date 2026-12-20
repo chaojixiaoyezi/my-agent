@@ -62,17 +62,16 @@ class FrozenTaskResources:
             self.main, FrozenSubagentStops(children.stops, children.failed)).unconfirmed
 
 
-# LLM: 调用方持原 task/creation 锁且已关闭主权限；主清单提交后，孩子失败不得丢掉已冻结主清单。
-# 函数用途: 同步固定主资源和原子树，清理阶段不能把恢复后新增的资源算进来。
+# 主资源由任务锁保护。调用方也可在释放任务锁前先冻结主清单，仍持创建锁时再固定原子树。
 def freeze_task_resources(
     agent: object, scope: ProcessExecutionScope | None, request_id: str, *, related_request_ids: tuple[str, ...] = (),
     process_session_ids: frozenset[str] | None = None,
+    frozen_main: FrozenProcessStop | None = None,
 ) -> FrozenTaskResources:
     frozen_at = time.time()
-    main = None
     if scope is not None:
         process_selection = {} if process_session_ids is None else {"session_ids": process_session_ids}
-        main = process_resources.freeze_process_stop(scope, **process_selection)
+        frozen_main = process_resources.freeze_process_stop(scope, **process_selection)
     try:
         children = agent.prepare_request_subagent_stop(
             request_id, reason="conversation_user_stop", related_request_ids=related_request_ids,
@@ -86,7 +85,7 @@ def freeze_task_resources(
             agent.prepare_request_subagent_stop, request_id, reason="conversation_user_stop",
             related_request_ids=related_request_ids, created_before=frozen_at,
         )) if deferrable_stop_error(exc) else FrozenSubagentStops(failed=(report,)))
-    return FrozenTaskResources(main, children)
+    return FrozenTaskResources(frozen_main, children)
 
 
 # LLM: 所有锁外执行，只处理给定清单；一项清理异常不抑制其它成员，不查询 agent 或当前树。

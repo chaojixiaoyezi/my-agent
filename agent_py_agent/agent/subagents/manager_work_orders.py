@@ -97,6 +97,18 @@ def _work_order_runner_paths(task_dir: Path) -> dict[str, str]:
 
 
 def ensure_work_order_files(task: SubAgentTask) -> None:
+    ensure_work_order_inputs(task)
+    ensure_work_order_documents(task)
+    _write_json_if_missing(Path(task.status_report_json), _status_report_json_template(task.id, task.status))
+    _write_json_if_missing(Path(task.checkpoint_json), _CHECKPOINT_JSON_TMPL(task.id, task.status))
+    _write_json_if_missing(Path(task.decision_ledger_json), _DECISION_LEDGER_JSON_TMPL(task.id))
+    _write_if_missing(Path(task.progress_md), _PROGRESS_MD_TMPL.format(task_id=task.id, status=task.status))
+    _write_json_if_missing(Path(task.failing_tests_json), _FAILING_TESTS_JSON_TMPL(task.id))
+    _write_json_if_missing(Path(task.next_actions_json), _NEXT_ACTIONS_JSON_TMPL(task.id))
+
+
+def ensure_work_order_inputs(task: SubAgentTask) -> None:
+    """权威提交要读 output.json，并直接写本版检查点。"""
     for directory in [
         task.data_dir,
         task.output_dir,
@@ -107,7 +119,11 @@ def ensure_work_order_files(task: SubAgentTask) -> None:
     ]:
         # 目录缺失时逐级按 0700 新建（pbfix 2026-10-04：统一走 nofollow_fs.ensure_private_dir；已存在的目录一律不动）。
         ensure_private_dir(Path(directory))
+    _write_json_if_missing(Path(task.output_json), _output_json_template(task.id, task.status))
 
+
+def ensure_work_order_documents(task: SubAgentTask, *, published: SubAgentTask | None = None) -> None:
+    """人读模板按现有投影版本串行补缺，保留执行者已写入的内容。"""
     _write_if_missing(Path(task.status_file), _status_content(task))
     _write_if_missing(Path(task.work_log_file), _WORK_LOG_TMPL.format(
         time_str=time.strftime("%Y-%m-%d %H:%M:%S"), task_id=task.id,
@@ -118,15 +134,8 @@ def ensure_work_order_files(task: SubAgentTask) -> None:
     _write_if_missing(Path(task.bugs_file), _BUGS_TMPL)
     _write_if_missing(Path(task.skill_usage_file), _SKILL_USAGE_TMPL)
     _write_if_missing(Path(task.skill_sparks_file), _skill_sparks_content(task))
-    _write_if_missing(Path(task.handoff_file), _handoff_content(task))
+    _write_if_missing(Path(task.handoff_file), _handoff_content(published or task))
     _write_if_missing(Path(task.debrief_file), _DEBRIEF_TMPL)
-    _write_json_if_missing(Path(task.output_json), _output_json_template(task.id, task.status))
-    _write_json_if_missing(Path(task.status_report_json), _status_report_json_template(task.id, task.status))
-    _write_json_if_missing(Path(task.checkpoint_json), _CHECKPOINT_JSON_TMPL(task.id, task.status))
-    _write_json_if_missing(Path(task.decision_ledger_json), _DECISION_LEDGER_JSON_TMPL(task.id))
-    _write_if_missing(Path(task.progress_md), _PROGRESS_MD_TMPL.format(task_id=task.id, status=task.status))
-    _write_json_if_missing(Path(task.failing_tests_json), _FAILING_TESTS_JSON_TMPL(task.id))
-    _write_json_if_missing(Path(task.next_actions_json), _NEXT_ACTIONS_JSON_TMPL(task.id))
     _write_json_if_missing(Path(task.dependencies_json), _deps_json_template(task.id))
 
 

@@ -219,6 +219,7 @@ def write_json_file_atomic(
     path: Path, payload: dict, *, blocking: bool = True, deadline: float | None = None, sort_keys: bool = True,
     durability: str = "", inbox_paths: GatewayPaths | None = None,
     write_stage: Callable[[str], None] | None = None,
+    prepared_path: Path | None = None,
 ) -> None:
     from .request_ready_index import pending_ready_directory_stamp
 
@@ -235,7 +236,9 @@ def write_json_file_atomic(
             write_stage("validate")
         current, _readable, _raw, _version = _read_json_dict_unlocked_report(path)
         require_schema_generation(current)
-        if gateway_initial_write_path.get() == path and (_version is not None or os.path.lexists(path)):
+        if (prepared_path is not None or gateway_initial_write_path.get() == path) and (
+            _version is not None or os.path.lexists(path)
+        ):
             raise GatewayInitialWriteConflict(path)
         check_io_deadline(deadline)
         from .recovery_pending_index import record_canonical_change
@@ -267,7 +270,11 @@ def write_json_file_atomic(
             if write_stage is not None:
                 write_stage("write")
             try:
-                write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
+                if prepared_path is None:
+                    write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
+                else:
+                    # 首次发布的私有文件已经刷盘，仍通过原事务核对目标、代次和截止时间。
+                    prepared_path.replace(path)
             finally:
                 if write_stage is not None:
                     write_stage("release")

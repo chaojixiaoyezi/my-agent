@@ -6,6 +6,7 @@ from __future__ import annotations
 """
 
 import json
+from collections.abc import Callable
 from dataclasses import asdict
 
 from ....common.json_io import write_private_text_file_atomic
@@ -32,7 +33,10 @@ class SubAgentHierarchyService:
         self.manager = manager
 
     def schedule_child_runs(self, *, params: HierarchyScheduleRequest) -> HierarchyScheduleResult:
-        return SubAgentHierarchyScheduler(self.manager).schedule_children(params)
+        return self.materialize_child_runs(params=params)()
+
+    def materialize_child_runs(self, *, params: HierarchyScheduleRequest) -> Callable[[], HierarchyScheduleResult]:
+        return SubAgentHierarchyScheduler(self.manager).materialize_children(params)
 
     def build_hierarchy_recovery_packet(self, *, params: HierarchyRecoveryRequest) -> HierarchyRecoveryResult:
         result = SubAgentHierarchyRecoveryService(self.manager).build_packet(params)

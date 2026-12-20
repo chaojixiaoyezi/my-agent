@@ -20,9 +20,9 @@ from .role_templates import (
     ROLE_TEMPLATE_ATTRIBUTE_KEY,
     RoleTemplate,
     active_model_subagent_tools,
-    role_template_id_for_role,
+    load_role_template_store,
+    resolve_role_template_id,
     role_template_snapshot,
-    template_for_role,
 )
 
 REPORTER_ROLE = "reporter"
@@ -42,14 +42,15 @@ def normalize_subagent_role(role: str) -> str:
 def apply_role_contract_to_create_params(params: Any, role_template_dirs: object = None):
     original_role = str(getattr(params, "role", "") or "general")
     contract_role = normalize_subagent_role(original_role)
-    template_role = role_template_id_for_role(
+    store = load_role_template_store(role_template_dirs)
+    template_role = resolve_role_template_id(
+        store,
         contract_role,
-        role_template_dirs,
         default_id=_default_template_role(contract_role),
     )
     stored_role = _stored_role(original_role, contract_role, template_role, getattr(params, "normalize_role", True))
     effective_role = template_role or contract_role
-    template = template_for_role(template_role, role_template_dirs) if template_role else None
+    template = store.get(template_role) if template_role else None
     tools = _allowed_tools_for_role(effective_role, getattr(params, "allowed_tools", None), template)
     tools = _tools_within_creation_scope(tools, getattr(params, "attributes", None))
     quality_contract = _quality_contract_for_role(effective_role, getattr(params, "quality_contract", None), template)

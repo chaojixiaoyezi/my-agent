@@ -134,6 +134,7 @@ from .operations import (
     RuntimeRecoveryRequiredError,
     RuntimeStopFenced,
     _unknown_operation_outcome,
+    directory_id_for_opaque,
     exec_lock_scope,
     holder_is_alive,
     require_unfenced_attempt,
@@ -145,7 +146,7 @@ from .recovery_guard import (
     retry_transient_sqlite_busy,
     sqlite_attempt_busy_timeout,
 )
-from .run_creation import RunCreation, create_run_chain
+from .run_creation import RunCreation, RunCreationIdentity, create_run_chain, prepare_run_identity
 from .schema import (
     RuntimeSchemaMixin,
     RuntimeWriteFence,
@@ -1044,6 +1045,10 @@ class RuntimeRepository(
     # owner/thread/goal 等耐久身份，不写本次执行状态。
     # 与宿主命令共用 run_creation 的同连接写入；本入口仍负责校验与事务，联测主代理及子代理创建。
     # 函数用途: 在同一事务登记任务、运行、首次尝试和委托，并把同请求阶段账绑定到真实 attempt。
+    def prepare_run_identity(self, parent_run_id: str, conversation_task_id: str) -> RunCreationIdentity:
+        with self._runtime_connection() as conn:
+            return prepare_run_identity(conn, parent_run_id, conversation_task_id)
+
     def record_run_creation(
         self,
         *,
@@ -1060,6 +1065,8 @@ class RuntimeRepository(
         invocation_source: str = "",
         delegation_scope: dict[str, Any] | str | None = None,
         planning_origin: dict[str, object] | None = None,
+        identity: RunCreationIdentity | None = None,
+        publish: Callable[[], AbstractContextManager] | None = None,
     ) -> dict[str, str]:
         """create_run 权威主链写入（单事务）。
 
@@ -1138,7 +1145,7 @@ class RuntimeRepository(
                         RunCreation(
                             owner_id=owner_id, goal=goal, conversation_task_id=conversation_task_id,
                             thread_id=thread_id, run_id=run_id, role=role, parent_run_id=effective_parent_run_id,
-                            attempt_status=normalized_attempt_status,
+                            attempt_status=normalized_attempt_status, identity=identity,
                             task_run_metadata=metadata,
                             attempt_metadata={
                                 **(_runner_identity_metadata() if normalized_attempt_status == "running"
@@ -1162,8 +1169,17 @@ class RuntimeRepository(
                             "UPDATE delegations SET granted_scope_json = ? WHERE delegation_id = ?",
                             (scope_json, result["delegation_id"]),
                         )
-                    conn.commit()
-                    committed = True
+                    if identity is not None:
+                        directory_id = directory_id_for_opaque(run_id, kind="run_id")
+                        self._register_id_path(conn, run_id, "run_id", directory_id)
+                        mapped = conn.execute("SELECT directory_id FROM id_path_mapping WHERE opaque_id=?",
+                                              (run_id,)).fetchone()
+                        if mapped["directory_id"] != directory_id:
+                            raise RuntimeConflictError("子代理目录登记已变化，请重新派工")
+                    # 文件已在事务外写完。目录发布出错则回滚本次登记，提交失败同样撤回目录。
+                    with publish() if publish is not None else nullcontext():
+                        conn.commit()
+                        committed = True
                     note_orphan_change(self.db_path.parent)
                     return result
                 except BaseException as exc:

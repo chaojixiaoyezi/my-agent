@@ -2,6 +2,7 @@
 # 模块用途: 根据父级授权规划和创建孩子，把锁外建议所用的同一 task 交给原保存链。
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
@@ -57,32 +58,26 @@ class SubAgentHierarchyScheduler:
     # LLM: Recursive creation uses the parent's canonical child history for the
     # next sibling ordinal; dry-run, blocked, and apply must see one snapshot.
     # 函数用途: 为指定父代理规划或创建下一层直属子代理，并返回结构化结果。
-    def schedule_children(self, request: HierarchyScheduleRequest) -> HierarchyScheduleResult:
+    def materialize_children(self, request: HierarchyScheduleRequest) -> Callable[[], HierarchyScheduleResult]:
         parent = self.manager.load(request.parent_run_id)
-        quality_advice = qa_orchestration_advice(manager=self.manager, parent=parent, specs=request.child_specs)
         result_build = HierarchyResultBuildRequest(
             parent=parent,
             request=request,
-            quality_advice=quality_advice,
             sibling_start_index=max(1, len(parent.child_ids) + 1),
         )
         if reason := _explicit_limit_reason(parent, request):
-            return trace_hierarchy_schedule(
-                self.manager,
-                parent,
-                limit_schedule_result(result_build, reason),
-            )
-        if not request.apply:
-            return trace_hierarchy_schedule(
-                self.manager,
-                parent,
-                dry_schedule_result(result_build),
-            )
-        return trace_hierarchy_schedule(
-            self.manager,
-            parent,
-            _apply_result(self.manager, result_build),
-        )
+            result = limit_schedule_result(result_build, reason)
+        elif not request.apply:
+            result = dry_schedule_result(result_build)
+        else:
+            result = _apply_result(self.manager, result_build)
+
+        def publish() -> HierarchyScheduleResult:
+            # 保留本批创建前的父快照。后代 QA 证据只用于建议，不参与授权、名额或创建。
+            advice = qa_orchestration_advice(manager=self.manager, parent=parent, specs=request.child_specs)
+            return trace_hierarchy_schedule(self.manager, parent, replace(result, quality_advice=advice))
+
+        return publish
 
 
 def _explicit_limit_reason(parent: SubAgentTask, request: HierarchyScheduleRequest) -> str:
