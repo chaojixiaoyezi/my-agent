@@ -206,7 +206,7 @@ _CachedProcessRecord = dict[str, object] | Literal["settled"]
 _ProcessFileEntries = dict[str, tuple[tuple[int, ...], _CachedProcessRecord]]
 
 
-# LLM: 逐文件投影只存指纹和未结清正文；已结束且不欠投递的文件只留 settled 标记。
+# LLM: 逐文件投影通常只存指纹和未结清正文；完整历史扫描暂停期间，原表暂存已核验的历史正文供续扫。
 #   多会话持续写入时目录 mtime 常驻 2 秒窗口，目录级投影永不可信，但绝大多数历史终态文件早已不变；
 #   指纹一致且该文件 mtime 已离开 2 秒窗口才复用(cache_freshness 唯一实现)，读前冻结可信、读后复核指纹
 #   未变才登记；每次完整扫描整体替换该根映射，删除的文件随之消失。记录对象与目录投影共享、只读使用，
@@ -351,11 +351,19 @@ def _process_record_files(root: Path) -> _ProcessRecordFiles:
 
 # LLM: 超时只保留已验证的逐文件进度，绝不推进整轮核对时刻或发表目录投影。
 # 函数用途: 用本次扫描的逐文件结果整体替换该根映射，按常驻 owner 容量做 LRU 淘汰。
-def _store_process_record_files(root: Path, files: _ProcessRecordFiles, *, dir_fd: int | None = None) -> None:
+def _store_process_record_files(
+    root: Path, files: _ProcessRecordFiles, *, dir_fd: int | None = None,
+    hot_snapshot: _ProcessRecordFiles | None = None,
+) -> None:
     if dir_fd is not None and not os.path.samestat(os.fstat(dir_fd), root.lstat()):
         raise ProcessSessionScanIncomplete("directory_changed")
     key = str(root)
     with _PROCESS_RECORDS_PROJECTION_LOCK:
+        if hot_snapshot is not None:
+            published = _PROCESS_RECORD_FILES_CACHE.get(key)
+            # 热读晚于完整历史发表时，不得从旧快照复活已降格的正文；也不覆盖期间新发表的续扫进度。
+            if published is not hot_snapshot and (published is not None or hot_snapshot.entries):
+                return
         _PROCESS_RECORD_FILES_CACHE[key] = files
         _PROCESS_RECORD_FILES_CACHE.move_to_end(key)
         while len(_PROCESS_RECORD_FILES_CACHE) > _process_records_capacity():
@@ -370,9 +378,12 @@ def _completion_pending(record: dict[str, object]) -> bool:
     return isinstance(target, dict) and bool(target) and not str(record.get("completion_notice_id") or "").strip()
 
 
+def _terminal_outbox_clear(record: dict[str, object]) -> bool:
+    return record["status"] in PROCESS_TERMINAL_STATUSES and record.get("completion_notification_status") != "pending"
+
+
 def _cache_record(record: dict[str, object]) -> _CachedProcessRecord:
-    if (record["status"] in PROCESS_TERMINAL_STATUSES and not _completion_pending(record)
-            and record.get("completion_notification_status") != "pending"):
+    if _terminal_outbox_clear(record) and not _completion_pending(record):
         return "settled"
     return record
 
@@ -415,19 +426,30 @@ def _read_listed_record(
             raise ProcessListProjectionUnavailable("completion_record_changed")
         return record, False
     cached = previous.get(name)
-    if (inode is not None and cached is not None and cached[0][1] == inode
-            and (cached[1] == "settled" or not _completion_pending(cached[1]))):
-        current[name] = cached
-        return cached[1], True
+    if inode is not None and cached is not None and cached[0][1] == inode:
+        record = cached[1]
+        if record == "settled":
+            current[name] = cached
+            return record, True
+        if not _completion_pending(record):
+            current[name] = cached
+            return ("settled" if _terminal_outbox_clear(record) else record), True
     try:
         before = _listed_metadata(root, name, dir_fd)
     except FileNotFoundError:
         return None, False
     signature = cache_stat_signature(before)
     trusted = cache_entry_trustworthy(before.st_mtime_ns)
-    if trusted and cached is not None and cached[0] == signature and (omit_settled or cached[1] != "settled"):
-        current[name] = cached
-        return cached[1], False
+    if trusted and cached is not None and cached[0] == signature:
+        record = cached[1]
+        if record == "settled":
+            if omit_settled:
+                current[name] = cached
+                return record, False
+        else:
+            compact = _cache_record(record)
+            current[name] = cached if omit_settled or compact is record else (signature, compact)
+            return (compact if omit_settled else record), False
     record = read_process_record(root, name[:-len(".json")])
     if record is None:
         return None, False
@@ -612,16 +634,7 @@ class ProcessSessionTransaction:
         skip_settled = skip_settled and previous is not None and previous.fresh(scanned_at)
         current: _ProcessFileEntries = {}
         reused_unverified = False
-        # 九个合成文件、每片够读一个：按名重读历史前缀九片只核到一个，先核无标记的文件可覆盖九个。
-        resume_full = not omit_settled and previous is not None and previous.entries and previous.pending is None
-        if resume_full:
-            def scan_order(item):
-                cached = previous.entries.get(item[0])
-                return (cached is not None and cached[1] == "settled", item[0])
-
-            names.sort(key=scan_order)
-        else:
-            names.sort()
+        names.sort()
         visited = 0
         dir_fd = open_directory_beneath(self.root, ()) if previous is not None and names and _STAT_BY_DIR_FD else None
         try:
@@ -654,6 +667,13 @@ class ProcessSessionTransaction:
                 raise ProcessSessionScanIncomplete("deadline")
         except ProcessSessionScanIncomplete as exc:
             if exc.reason == "deadline" and previous is not None and visited:
+                if not omit_settled:
+                    # 只为未完成的完整历史保留本轮已核指纹的正文；正常完成路径直接发表已降格的条目。
+                    for record in records:
+                        name = f"{record['session_id']}.json"
+                        cached = current.get(name)
+                        if cached is not None and cached[1] == "settled":
+                            current[name] = (cached[0], record)
                 # 名称以本次完整枚举为界，绝不累积已删除文件；保留旧表中未及检查的尾部。
                 for name, _ in islice(names, visited, None):
                     if name in previous.entries:
@@ -661,14 +681,12 @@ class ProcessSessionTransaction:
                 try:
                     _store_process_record_files(
                         self.root, _ProcessRecordFiles(current, previous.validated_at), dir_fd=dir_fd,
+                        hot_snapshot=previous if omit_settled else None,
                     )
                 except (OSError, ProcessSessionScanIncomplete):
                     pass  # 进度只作优化，仍向调用者报告原截止原因。
             raise
         else:
-            if resume_full:
-                records.sort(key=lambda record: f"{record['session_id']}.json")
-                errors.sort(key=lambda error: error["path"])
             if previous is not None:
                 self.listed_unverified = reused_unverified
                 validated_at = previous.validated_at if reused_unverified else scanned_at
@@ -677,6 +695,7 @@ class ProcessSessionTransaction:
                 )
                 _store_process_record_files(
                     self.root, _ProcessRecordFiles(current, validated_at, pending), dir_fd=dir_fd,
+                    hot_snapshot=previous if omit_settled else None,
                 )
         finally:
             if dir_fd is not None:
