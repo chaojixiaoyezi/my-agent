@@ -485,7 +485,8 @@ def test_empty_boundary_record_cannot_shadow_persisted_runtime_ledger_history(tm
         )
         for _ in range(3)
     ]
-    store = SimpleNamespace(list_runtime_gate_ledger=lambda **_kwargs: persisted_records)
+    store = SimpleNamespace(list_runtime_gate_ledger=lambda **_kwargs: persisted_records,
+                            list_runtime_gate_rate_limit_rows=lambda **_kwargs: persisted_records)
     agent = SimpleNamespace(local_store=store, owner_policy=None, home_paths=None, config=None)
     raw_boundary = {
         "tool_rate_limit_policy": {"failure_threshold": 3, "backoff_schedule_seconds": [30]},

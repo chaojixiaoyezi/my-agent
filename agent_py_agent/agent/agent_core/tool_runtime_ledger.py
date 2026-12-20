@@ -954,7 +954,7 @@ def _completion_status(record: Mapping[str, object], runtime_gate: Mapping[str, 
 def _runtime_tool_rate_limit_rows(store: object, run_id: str) -> tuple[dict[str, object], ...]:
     if not hasattr(store, "list_runtime_gate_ledger"):
         return ()
-    records = store.list_runtime_gate_ledger(run_id=run_id, limit=500)
+    records = store.list_runtime_gate_rate_limit_rows(run_id=run_id, limit=500)
     by_identity: dict[tuple[str, str], dict[str, object]] = {}
     for record in records:
         identity = _rate_limit_identity(record)
