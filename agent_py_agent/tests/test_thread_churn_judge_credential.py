@@ -12,6 +12,12 @@ from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
+from agent_py_agent.agent.conversation.run_claim import (
+    ConversationRunClaimHeartbeat,
+    claim_heartbeat_interval_seconds,
+)
 from agent_py_agent.agent.tooling import action_policy as policy
 from agent_py_agent.agent.tooling._filesystem_read import ReadFileTool
 from agent_py_agent.agent.tooling.runtime_contracts import ToolCall
@@ -104,8 +110,34 @@ def test_50_indexed_judge_requests_reuse_workers_and_leave_decisions_with_owner(
     assert _counts(starts)["starts"] == 0, _counts(starts)
 
 
-def _saved_script(tmp_path, monkeypatch):
+@contextmanager
+def _held_script_space(tmp_path):
     space = space_fixture._space(tmp_path, "user")
+    # 原压力夹具只 acquire；90 秒后所有者执行已失效。复用生产心跳维护同一次认领，不补签或放宽期限。
+    agent = space.agent
+    store = agent.conversation_store
+    tid = agent._current_run_params.task_attributes["conversation_thread_id"]
+    claim = store.claims.load(tid)
+    ttl = agent.config.background_claim_ttl_seconds
+    heartbeat = ConversationRunClaimHeartbeat({
+        "store": store, "thread_id": tid, "claim_id": claim["claim_id"], "lease_seconds": ttl,
+        "interval_seconds": claim_heartbeat_interval_seconds(ttl_seconds=ttl),
+    })
+    heartbeat.start()
+    try:
+        yield space
+    finally:
+        heartbeat.stop()
+        store.claims.finish({"thread_id": tid, "claim_id": claim["claim_id"], "status": "finished"})
+
+
+@pytest.fixture
+def active_saved_script(tmp_path, monkeypatch):
+    with _held_script_space(tmp_path) as space:
+        yield _save_read_only_script(space, monkeypatch)
+
+
+def _save_read_only_script(space, monkeypatch):
     origin = space_fixture.LOG_PORTAL
     secret = space_fixture._secret("user", "thread-reuse")
     space_fixture._submit(space, origin, secret=secret, alias="reports")
@@ -132,8 +164,8 @@ def _run_script(space, index):
         "action": "run", "script_id": "thread_reuse", "credentials": ["reports"], "inputs": {"sample": index}})
 
 
-def test_50_saved_scripts_each_use_their_own_credential_rpc(tmp_path, monkeypatch):
-    space, seen = _saved_script(tmp_path, monkeypatch)
+def test_50_saved_scripts_each_use_their_own_credential_rpc(active_saved_script, monkeypatch):
+    space, seen = active_saved_script
     starts = _count_starts(monkeypatch)
     failures = Counter()
     for index in range(51):
@@ -152,7 +184,8 @@ def test_50_saved_scripts_each_use_their_own_credential_rpc(tmp_path, monkeypatc
     assert seen == list(range(51))
     # 完整 scripts.run 还会按需启动独立的出站路由线程；基线 50 轮有 31 条。
     counts = _counts(starts)
-    assert counts["starts"] == counts["egress"], counts
+    lease_starts = sum(name.startswith("lease-renew_") for name in starts)
+    assert counts["starts"] == counts["egress"] + lease_starts, {**counts, "lease_renew": lease_starts}
 
 
 @contextmanager
