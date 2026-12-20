@@ -165,3 +165,64 @@ def test_result_rejects_stale_claim_and_never_partially_saves_usage(owner):
 
 def test_nested_redaction_still_uses_the_shared_filter():
     assert redact_bearer_values({'nested': ['safe', 'Bearer example']}) == {'nested': ['safe', 'Bearer <redacted>']}
+
+
+def test_warm_script_reserves_claim_clock_at_most_three_times(owner, monkeypatch):
+    from agent_py_agent.agent.io import sqlite_pool
+
+    repo = owner.scheduler_repository
+    scheduler, _ = _enqueue(owner)
+    reservations = []
+    reserve = sqlite_pool._CAPACITY.reserve
+
+    def count(ticket, *args, **kwargs):
+        if ticket.database == repo._claim_clock.path:
+            reservations.append(ticket.lane)
+        return reserve(ticket, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite_pool._CAPACITY, 'reserve', count)
+    for index in range(6):
+        reservations.clear()
+        now = 1031 + index * 3600
+        if index:
+            owner.scheduler_service.enqueue_ready_runs(now=now)
+        for step in range(4):
+            scheduler.tick(now=now + 1 + step)
+        history, errors = repo.history()
+        assert not errors and len(history) == index + 1
+        assert all(row['status'] == 'done' for row in history)
+        if index >= 3:
+            assert len(reservations) <= 3, (index, len(reservations))
+
+
+def test_second_process_heartbeat_visible_between_reads(owner):
+    import sqlite3
+    import subprocess
+    import sys
+    from contextlib import closing
+
+    from agent_py_agent.agent.io.sqlite_scope import sqlite_owner_lane
+
+    repo = owner.scheduler_repository
+    run, = repo.reserve_due_runs(now=1000)
+    key = run['run_id']
+    claim = repo.claim_run(key, lease_seconds=30, now=1001)['claim_id']
+    repo.mark_run_running(key, claim, now=1001)
+    repo.record_target_start(key, claim, run['execution_target'], 'read_only', 'run')
+    source = repo.store_path.read_bytes()
+    with closing(sqlite3.connect(repo._claim_clock.path)) as keeper, sqlite_owner_lane(repo.root):
+        assert keeper.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        main_file = repo._claim_clock.path.read_bytes()
+        assert repo.get_active_run(key)['claim_expires_at'] == 1031
+        subprocess.run([
+            sys.executable, '-X', 'gil=0', '-c',
+            "import sys\n"
+            "from agent_py_agent.agent.scheduler.repository import SchedulerRepository\n"
+            "root, provider, kind, owner, key, claim = sys.argv[1:]\n"
+            "repo = SchedulerRepository(root, owner_provider=provider, owner_kind=kind, owner_id=owner)\n"
+            "assert repo.heartbeat_run(key, claim, lease_seconds=90, now=1002)\n",
+            str(repo.root), repo.owner['provider'], repo.owner['kind'], repo.owner['id'], key, claim,
+        ], check=True)
+        assert repo.store_path.read_bytes() == source and repo._claim_clock.path.read_bytes() == main_file
+        updated = repo.get_active_run(key)
+        assert (updated['claim_id'], updated['claim_expires_at'], updated['updated_at']) == (claim, 1092, 1002)

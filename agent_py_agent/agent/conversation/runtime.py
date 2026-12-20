@@ -4740,10 +4740,17 @@ class _BackgroundSchedulerThreadLaneMixin:
         current = now if now is not None else __import__("time").time()
         token = _EXPLICIT_BACKGROUND_CLOCK.set(now is not None)
         try:
-            self.prepare_tick(now=current)
-            return self._consume_ready_sources(now=current)
+            with self._scheduler_sqlite_lane():
+                self.prepare_tick(now=current)
+                return self._consume_ready_sources(now=current)
         finally:
             _EXPLICIT_BACKGROUND_CLOCK.reset(token)
+
+    def _scheduler_sqlite_lane(self):
+        # absent: 未装定时服务的后台运行时（或无仓库的宿主）没有 owner 数据库车道。
+        repo = getattr(getattr(self, "scheduler_service", None), "repository", None)
+        # absent: 没有持久目录的仓库不拥有 SQLite，保持原短连接路径。
+        return sqlite_owner_lane(getattr(repo, "root", None))
 
     # LLM: Preparation is model-free and is called only by the supervisor thread.
     # Gateway must disable inline orphan supervision because its independent
@@ -4915,8 +4922,7 @@ class _BackgroundSchedulerThreadLaneMixin:
         token = _EXPLICIT_BACKGROUND_CLOCK.set(now is not None)
         try:
             # 仅复用短借用；领取事务仍独立，模型/工具长等待沿用既有闲置连接释放点。
-            repo = getattr(getattr(self, "scheduler_service", None), "repository", None)
-            with parked_runtime_connection_reuse("conversation.tick_thread"), sqlite_owner_lane(getattr(repo, "root", None)):
+            with parked_runtime_connection_reuse("conversation.tick_thread"), self._scheduler_sqlite_lane():
                 return self._consume_ready_sources(now=current, target_thread_id=normalized)
         finally:
             _EXPLICIT_BACKGROUND_CLOCK.reset(token)

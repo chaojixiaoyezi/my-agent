@@ -78,6 +78,7 @@ from .due_index import (
     _due_components,
     _positive_timestamp,
     _queued_due_at,
+    _sole_unleased_run,
 )
 from .event_effects import (
     SchedulerEventEffectOperations,
@@ -2193,8 +2194,11 @@ class _SchedulerRunOperations:
                 raise SchedulerConflictError('本轮已停止，定时目标尚未开始')
             store['runs'][run_id] = {**run, 'target_start': {'phase': 'started', 'effects': effects,
                 'operation': operation, 'definition': target['execution_definition_ref'], 'epoch': run['claim_epoch']}}
-            # 锁内只编码一次，配额、索引、原子替换和续租时钟共享同一份数据。
-            self._write_store_unlocked(store, admission, prepared=self._encode_store_write(store))
+            # target_start 不改变租约或监督时间。检查仅涉及该作业时，冷读取旧代可从原账核对；
+            # 首次心跳仍在原叶锁下按新代重建，刚读到的外部续租也照常写回主账。
+            refresh_clock = len(store["runs"]) != 1 or not _round_checks_local_to_job(store, run["job_id"])
+            self._write_store_unlocked(store, admission, prepared=self._encode_store_write(store),
+                                       refresh_clock=refresh_clock)
 
     # LLM: 数字只来自同 run 的原模型账汇总，原 claim CAS 下存历史投影，不作为执行或授权依据。
     # 函数用途: 在投递冻结或终态前保存本次资产执行的实际模型调用数。
@@ -3308,12 +3312,19 @@ class _SchedulerStoreSupport:
         if round_checks is None:
             round_checks = watchdog.due_entries(store, compute_next_run)
         self._round_check_hint = (generation, round_checks[0][0] if round_checks else 0.)
-        if not clock.exists() and not any(
-            isinstance(row, dict) and row.get("status") in {"claimed", "running"} for row in store["runs"].values()
+        exists = clock.exists()
+        runs = store["runs"]
+        sole = _sole_unleased_run(runs)
+        # 新排队的独苗没有旧租约可清；异进程遇旧 source 时从原账核对这一行的监督时间。
+        if (sole is not None and sole["status"] == "queued" and sole.get("claim_epoch") == 0
+                and _round_checks_local_to_job(store, sole.get("job_id"))):
+            return
+        if not exists and not any(
+            isinstance(row, dict) and row.get("status") in {"claimed", "running"} for row in runs.values()
         ):
             return
         source = f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{generation}"
-        old_size = clock.path.stat().st_size if clock.exists() else 0
+        old_size = clock.path.stat().st_size if exists else 0
         if not old_size:
             if admission is None:
                 return  # 批量恢复不隐式新建时钟账本，旧 claim 由下一写入拍播种。
@@ -4708,6 +4719,12 @@ class SchedulerRepository(
                 self._write_store_unlocked(store, admission, publish_due=publish_due, refresh_clock=publish_due)
             frozen = deepcopy(run)
             return frozen if job is None else _DispatchAdmission(frozen, deepcopy(job))
+
+
+def _round_checks_local_to_job(store, job_id):
+    # 冷读只需本作业：单作业的通知有既有上限；跨作业通知与聚合批次仍保留完整索引。
+    due = store.get("health_due")
+    return not store.get("stall_batch") and (not due or len(due) == 1 and job_id in due)
 
 
 # LLM: queued带原wake或派发准入标记代表dispatched；claimed/running/waiting均未终结，不能靠时间猜完成。
