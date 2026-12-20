@@ -53,7 +53,7 @@ class SchedulerRunPreparation:
     # LLM: 只读原快照并调用同一 epoch/claim 校验；不是续租，执行写入仍须各自 CAS。
     # 函数用途: 准入读完任务记录后确认持有者未变，避免把旧领取报告为当前执行权。
     def check_run_claim(self, run_id: str, claim_id: str) -> None:
-        self._require_claim(self._store_snapshot(), run_id, claim_id)
+        self._require_claim(self._store_snapshot(readonly=True, include_clock=False), run_id, claim_id)
 
     def _queued_preparation_run(self, store, run_id, expected_queued, expected_job):
         """复核原准入取得的排队事实和来源定义，防止跨拍变更污染唤醒。"""

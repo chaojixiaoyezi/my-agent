@@ -19,6 +19,7 @@ from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
+from heapq import heappop, heappush
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import Any
@@ -926,7 +927,7 @@ class SchedulerClaimClock:
 
     def apply_renewals(self, store: Mapping[str, Any]) -> Mapping[str, Any]:
         """只从已存在的权威时间表读取，并按当前活动身份叠合。"""
-        from .repository import _claim_matches
+        from .repository import _TrackedTable, _claim_matches
 
         runs = store["runs"]
         if not runs or not self.exists():
@@ -934,7 +935,8 @@ class SchedulerClaimClock:
         # 单条排队或等待记录不接受续租；不为了预检再遍历整份多运行账本。
         if _sole_unleased_run(runs) is not None:
             return store
-        result = None
+        # 只有写事务独占的行表可直接叠合，转成普通字典会丢失变更键和编码基座。
+        result = runs if isinstance(runs, _TrackedTable) else None
         with self._connection() as conn:
             # 安全创建空文件后，首个 schema 事务可能尚未提交。
             if not conn.execute("PRAGMA user_version").fetchone()[0]:
@@ -951,14 +953,16 @@ class SchedulerClaimClock:
                         **row, "claim_expires_at": expiry,
                         "updated_at": max(updated, _positive_timestamp(row.get("updated_at"))),
                     }
-        return store if result is None else {**store, "runs": result}
+        if result is runs or result is None:
+            return store
+        return {**store, "runs": result}
 
     def apply_selected_renewals(
         self, runs: Mapping[str, Any], claim_ids: Mapping[str, str], *, deadline: float,
         static_projection: tuple[str, float] | None = None,
     ) -> Mapping[str, Any]:
         """复核当前恢复片中的原 claim，一次连接内按主键查询。"""
-        from .repository import _claim_matches
+        from .repository import _claim_matches, _thaw_store_payload
 
         check_io_deadline(deadline)
         keys = {
@@ -988,7 +992,8 @@ class SchedulerClaimClock:
                 ).fetchone()
                 if renewed is not None:
                     expiry, updated = renewed
-                    row = runs[key]
+                    # 叠合后外层变成普通字典，解析器不再能从外层识别冻结的嵌套字段。
+                    row = _thaw_store_payload(runs[key])
                     updates[key] = {
                         **row, "claim_expires_at": expiry,
                         "updated_at": max(updated, _positive_timestamp(row.get("updated_at"))),
@@ -1029,12 +1034,34 @@ class SchedulerClaimClock:
             return rows, False
 
     def sync(self, conn: sqlite3.Connection, source: str, store: dict[str, Any], *, now: float, components=None,
-             round_checks=None) -> None:
+             round_checks=None, clock_delta: _ClaimClockDelta | None = None) -> None:
         if round_checks is None:
             from .schedule import compute_next_run
             from .watchdog import due_entries
             round_checks = due_entries(store, compute_next_run)
         static_due, claims = _due_components(store, now=now, round_checks=round_checks) if components is None else components
+        if (
+            clock_delta is not None
+            and clock_delta.previous_source
+            and self.current_source(conn) == clock_delta.previous_source
+            and conn.execute("SELECT 1 FROM sqlite_master WHERE name='round_checks'").fetchone() is not None
+        ):
+            if clock_delta.removed_checks:
+                conn.executemany(
+                    'DELETE FROM round_checks WHERE due_at=? AND kind=? AND item=?',
+                    clock_delta.removed_checks,
+                )
+            if clock_delta.added_checks:
+                conn.executemany('INSERT OR IGNORE INTO round_checks VALUES(?,?,?)', clock_delta.added_checks)
+            if clock_delta.removed_claims:
+                conn.executemany(
+                    "DELETE FROM claim_clock WHERE run_id=?",
+                    ((key,) for key in clock_delta.removed_claims),
+                )
+            if clock_delta.upserted_claims:
+                _upsert_claim_clock_rows(conn, clock_delta.upserted_claims)
+            conn.execute("INSERT OR REPLACE INTO claim_clock_state VALUES (1, ?, ?)", (source, static_due))
+            return
         conn.execute('CREATE TABLE IF NOT EXISTS round_checks (due_at REAL, kind TEXT, item TEXT, '
                      'PRIMARY KEY(due_at,kind,item)) WITHOUT ROWID')
         conn.execute('CREATE INDEX IF NOT EXISTS round_checks_by_kind ON round_checks(kind,due_at,item)')
@@ -1045,21 +1072,7 @@ class SchedulerClaimClock:
         conn.executemany('INSERT INTO round_checks VALUES(?,?,?)', requested_checks - existing_checks)
         existing = {key for key, in conn.execute("SELECT run_id FROM claim_clock")}
         conn.executemany("DELETE FROM claim_clock WHERE run_id=?", ((key,) for key in existing - claims.keys()))
-        # 续租只随原 claim 保留，由 SQLite 在原主键冲突处合并。
-        conn.executemany("""
-            INSERT INTO claim_clock VALUES (?, ?, ?, ?, 0)
-            ON CONFLICT(run_id) DO UPDATE SET
-                claim_id=excluded.claim_id,
-                expires_at=CASE WHEN claim_clock.renewed=1 AND claim_clock.claim_id=excluded.claim_id
-                                THEN claim_clock.expires_at ELSE excluded.expires_at END,
-                updated_at=CASE WHEN claim_clock.renewed=1 AND claim_clock.claim_id=excluded.claim_id
-                               THEN MAX(claim_clock.updated_at, excluded.updated_at) ELSE excluded.updated_at END,
-                renewed=CASE WHEN claim_clock.claim_id=excluded.claim_id THEN claim_clock.renewed ELSE 0 END
-            WHERE claim_clock.claim_id != excluded.claim_id
-               OR (claim_clock.renewed=0 AND (claim_clock.expires_at != excluded.expires_at
-                                              OR claim_clock.updated_at != excluded.updated_at))
-               OR (claim_clock.renewed=1 AND excluded.updated_at > claim_clock.updated_at)
-        """, ((key, identity, expiry, updated) for key, (identity, expiry, updated) in claims.items()))
+        _upsert_claim_clock_rows(conn, claims)
         conn.execute("INSERT OR REPLACE INTO claim_clock_state VALUES (1, ?, ?)", (source, static_due))
 
     @staticmethod
@@ -1082,6 +1095,591 @@ class SchedulerClaimClock:
         return True
 
 
+def _upsert_claim_clock_rows(
+    conn: sqlite3.Connection, claims: Mapping[str, tuple[str, float, float]]
+) -> None:
+    # 续租只随原 claim 保留，由 SQLite 在原主键冲突处合并。
+    conn.executemany("""
+        INSERT INTO claim_clock VALUES (?, ?, ?, ?, 0)
+        ON CONFLICT(run_id) DO UPDATE SET
+            claim_id=excluded.claim_id,
+            expires_at=CASE WHEN claim_clock.renewed=1 AND claim_clock.claim_id=excluded.claim_id
+                            THEN claim_clock.expires_at ELSE excluded.expires_at END,
+            updated_at=CASE WHEN claim_clock.renewed=1 AND claim_clock.claim_id=excluded.claim_id
+                           THEN MAX(claim_clock.updated_at, excluded.updated_at) ELSE excluded.updated_at END,
+            renewed=CASE WHEN claim_clock.claim_id=excluded.claim_id THEN claim_clock.renewed ELSE 0 END
+        WHERE claim_clock.claim_id != excluded.claim_id
+           OR (claim_clock.renewed=0 AND (claim_clock.expires_at != excluded.expires_at
+                                          OR claim_clock.updated_at != excluded.updated_at))
+           OR (claim_clock.renewed=1 AND excluded.updated_at > claim_clock.updated_at)
+    """, ((key, identity, expiry, updated) for key, (identity, expiry, updated) in claims.items()))
+
+
+class _MinCountHeap:
+    """维护可重集合的最小值，支持增量增删而不全表重排。"""
+
+    __slots__ = ("_counts", "_heap")
+
+    def __init__(self) -> None:
+        self._counts: dict[Any, int] = {}
+        self._heap: list[Any] = []
+
+    def copy(self) -> _MinCountHeap:
+        cloned = _MinCountHeap()
+        cloned._counts = dict(self._counts)
+        cloned._heap = list(self._heap)
+        return cloned
+
+    def add(self, item: Any) -> None:
+        current = self._counts.get(item, 0)
+        self._counts[item] = current + 1
+        if current == 0:
+            heappush(self._heap, item)
+
+    def remove(self, item: Any) -> None:
+        remaining = self._counts[item] - 1
+        if remaining > 0:
+            self._counts[item] = remaining
+        else:
+            del self._counts[item]
+
+    def minimum(self, default: Any = None) -> Any:
+        counts = self._counts
+        heap = self._heap
+        while heap and heap[0] not in counts:
+            heappop(heap)
+        return heap[0] if heap else default
+
+    def __bool__(self) -> bool:
+        return bool(self._counts)
+
+    def distinct_items(self) -> set[Any]:
+        return set(self._counts)
+
+
+class _RoundChecksView:
+    """按需暴露 round_checks 首项与完整有序序列，热路径不复制全集。"""
+
+    __slots__ = ("_heap",)
+
+    def __init__(self, heap: _MinCountHeap) -> None:
+        self._heap = heap
+
+    def __bool__(self) -> bool:
+        return bool(self._heap)
+
+    def __len__(self) -> int:
+        return len(self._heap._counts)
+
+    def __getitem__(self, index: int):
+        if index == 0:
+            first = self._heap.minimum()
+            if first is None:
+                raise IndexError("round_checks is empty")
+            return first
+        return sorted(self._heap.distinct_items())[index]
+
+    def __iter__(self):
+        return iter(sorted(self._heap.distinct_items()))
+
+
+@dataclass(frozen=True)
+class _ClaimClockDelta:
+    previous_source: str | None
+    removed_checks: frozenset[tuple[float, str, str]]
+    added_checks: frozenset[tuple[float, str, str]]
+    removed_claims: frozenset[str]
+    upserted_claims: dict[str, tuple[str, float, float]]
+
+
+@dataclass(frozen=True)
+class _IncrementalDueState:
+    owner: dict[str, Any]
+    static_heap: _MinCountHeap
+    claim_heap: _MinCountHeap
+    round_checks_heap: _MinCountHeap
+    claims: dict[str, tuple[str, float, float]]
+    run_parsed: dict[str, dict[str, Any] | None]
+    run_job_key: dict[str, str]
+    runs_by_job: dict[str, frozenset[str]]
+    active_rule_counts: dict[str, dict[str, int]]
+    job_candidates: dict[str, tuple[float, ...]]
+    job_effective_id: dict[str, str]
+    job_keys_by_effective_id: dict[str, frozenset[str]]
+    now_dependent_jobs: frozenset[str]
+    run_candidates: dict[str, tuple[float, ...]]
+    now_dependent_runs: frozenset[str]
+    run_round_checks: dict[str, tuple[float, str, str]]
+    health_round_checks: dict[str, tuple[tuple[float, str, str], ...]]
+    health_due_snapshot: dict[str, Any]
+    batch_round_check: tuple[float, str, str] | None
+    stall_batch_until: Any
+
+
+@dataclass
+class _DueIncrementalInput:
+    prior_state: _IncrementalDueState | None
+    changed_jobs: set[str]
+    changed_runs: set[str]
+    previous_source: str | None = None
+    next_state: _IncrementalDueState | None = None
+    round_checks: Any = None
+    clock_delta: _ClaimClockDelta | None = None
+    claim_due: float = 0.0
+
+
+def _job_static_candidates(
+    raw: Any, active_rules_for_job: Any, now: float, retryable_notices_fn: Any
+) -> tuple[tuple[float, ...], bool]:
+    items: list[float] = []
+    if isinstance(raw, dict) and raw.get("attention"):
+        for notice in retryable_notices_fn(raw):
+            if notice.get("retry_at"):
+                items.append(notice["retry_at"])
+    is_active = isinstance(raw, dict) and str(raw.get("status") or "") == "active"
+    if is_active:
+        items.extend(_job_due_times(raw, active_rules_for_job, now))
+    return tuple(items), bool(is_active and raw.get("event_source_state"))
+
+
+def _run_due_contribution(
+    run_key: str,
+    raw: Any,
+    parsed: dict[str, Any] | None,
+    owner_id: str,
+    now: float,
+    claim_matches_fn: Any,
+) -> tuple[tuple[float, ...], tuple[str, float, float] | None, bool]:
+    if not isinstance(raw, dict):
+        return (), None, False
+    status = str(raw.get("status") or "")
+    if status not in _ACTIVE_RUN_STATUSES or status == "waiting":
+        return (), None, False
+    if status == "queued":
+        depends_on_now = not _positive_timestamp(raw.get("dispatch_after"))
+        return (_queued_due_at(raw, owner_id, now),), None, depends_on_now
+    raw_expiry = _positive_timestamp(raw.get("claim_expires_at"))
+    depends_on_now = not raw_expiry
+    value = raw_expiry or now
+    run_id = str(raw.get("run_id") or "")
+    identity = raw.get("claim_id")
+    if (
+        status in {"claimed", "running"}
+        and isinstance(identity, str)
+        and identity
+        and run_id == run_key
+        and parsed is not None
+        and str(parsed["run_id"]) == run_key
+        and claim_matches_fn(parsed, identity)
+    ):
+        return (), (identity, value, _positive_timestamp(raw.get("updated_at"))), depends_on_now
+    return (value,), None, depends_on_now
+
+
+def _validate_runs_by_key(
+    store: dict[str, Any], active_items: list[tuple[str, dict[str, Any]]]
+) -> dict[str, dict[str, Any] | None]:
+    if not active_items:
+        return {}
+    validated = _validated_active_runs(store, [raw for _, raw in active_items])
+    if len(validated) == len(active_items):
+        return {key: parsed for (key, _), parsed in zip(active_items, validated, strict=True)}
+    result: dict[str, dict[str, Any] | None] = {}
+    for key, raw in active_items:
+        single = _validated_active_runs(store, [raw])
+        result[key] = single[0] if single else None
+    return result
+
+
+def _build_incremental_due_state(
+    store: dict[str, Any], *, now: float
+) -> tuple[float, dict[str, tuple[str, float, float]], _IncrementalDueState]:
+    from .monitor_attention import retryable_notices
+    from .repository import _claim_matches
+    from .schedule import compute_next_run
+    from .watchdog import due_entries
+
+    raw_owner = store.get("owner")
+    owner_copy = dict(raw_owner) if isinstance(raw_owner, dict) else {}
+    owner_id = str(owner_copy.get("id") or "")
+    raw_jobs = store.get("jobs")
+    jobs = raw_jobs if isinstance(raw_jobs, dict) else {}
+    raw_runs = store.get("runs")
+    runs_map = raw_runs if isinstance(raw_runs, dict) else {}
+
+    static_heap = _MinCountHeap()
+    claim_heap = _MinCountHeap()
+    round_checks_heap = _MinCountHeap()
+    claims: dict[str, tuple[str, float, float]] = {}
+    run_parsed: dict[str, dict[str, Any] | None] = {}
+    run_job_key: dict[str, str] = {}
+    runs_by_job_mut: dict[str, set[str]] = defaultdict(set)
+    active_rule_counts: dict[str, dict[str, int]] = {}
+    run_candidates: dict[str, tuple[float, ...]] = {}
+    now_dep_runs: set[str] = set()
+
+    active_items: list[tuple[str, dict[str, Any]]] = []
+    for rkey, raw in runs_map.items():
+        if isinstance(raw, Mapping) and isinstance(jid := raw.get("job_id"), str):
+            run_job_key[rkey] = jid
+            runs_by_job_mut[jid].add(rkey)
+        if isinstance(raw, dict) and str(raw.get("status") or "") in _ACTIVE_RUN_STATUSES:
+            active_items.append((rkey, raw))
+
+    parsed_by_key = _validate_runs_by_key(store, active_items)
+    for rkey, _raw in active_items:
+        parsed = parsed_by_key[rkey]
+        run_parsed[rkey] = parsed
+        if parsed is not None:
+            ejid = str(parsed["job_id"])
+            rid = str(parsed.get("rule_id") or "")
+            bucket = active_rule_counts.setdefault(ejid, {})
+            bucket[rid] = bucket.get(rid, 0) + 1
+
+    for rkey, raw in active_items:
+        cands, claim_entry, dep_now = _run_due_contribution(
+            rkey, raw, run_parsed.get(rkey), owner_id, now, _claim_matches
+        )
+        if cands:
+            run_candidates[rkey] = cands
+            for val in cands:
+                static_heap.add(val)
+        if claim_entry is not None:
+            claims[rkey] = claim_entry
+            claim_heap.add(claim_entry[1])
+        if dep_now:
+            now_dep_runs.add(rkey)
+
+    job_candidates: dict[str, tuple[float, ...]] = {}
+    job_effective_id: dict[str, str] = {}
+    job_keys_mut: dict[str, set[str]] = defaultdict(set)
+    now_dep_jobs: set[str] = set()
+    for jkey, raw in jobs.items():
+        eff_id = str((raw.get("job_id") if isinstance(raw, Mapping) else None) or jkey)
+        job_effective_id[jkey] = eff_id
+        job_keys_mut[eff_id].add(jkey)
+        cands, dep_now = _job_static_candidates(
+            raw, active_rule_counts.get(eff_id, ()), now, retryable_notices
+        )
+        if cands:
+            job_candidates[jkey] = cands
+            for val in cands:
+                static_heap.add(val)
+        if dep_now:
+            now_dep_jobs.add(jkey)
+
+    run_round_checks: dict[str, tuple[float, str, str]] = {}
+    health_mut: dict[str, list[tuple[float, str, str]]] = defaultdict(list)
+    batch_round_check: tuple[float, str, str] | None = None
+    for entry in due_entries(store, compute_next_run):
+        round_checks_heap.add(entry)
+        _, kind, item = entry
+        if kind == "run":
+            run_round_checks[item] = entry
+        elif kind == "batch":
+            batch_round_check = entry
+        else:
+            health_mut[item].append(entry)
+
+    raw_health = store.get("health_due")
+    health_due_snapshot = dict(raw_health) if isinstance(raw_health, Mapping) and raw_health else {}
+    batch = store.get("stall_batch") or {}
+    stall_batch_until = batch.get("until") if isinstance(batch, Mapping) else None
+
+    state = _IncrementalDueState(
+        owner=owner_copy,
+        static_heap=static_heap,
+        claim_heap=claim_heap,
+        round_checks_heap=round_checks_heap,
+        claims=claims,
+        run_parsed=run_parsed,
+        run_job_key=run_job_key,
+        runs_by_job={k: frozenset(v) for k, v in runs_by_job_mut.items() if v},
+        active_rule_counts={k: dict(v) for k, v in active_rule_counts.items() if v},
+        job_candidates=job_candidates,
+        job_effective_id=job_effective_id,
+        job_keys_by_effective_id={k: frozenset(v) for k, v in job_keys_mut.items() if v},
+        now_dependent_jobs=frozenset(now_dep_jobs),
+        run_candidates=run_candidates,
+        now_dependent_runs=frozenset(now_dep_runs),
+        run_round_checks=run_round_checks,
+        health_round_checks={k: tuple(v) for k, v in health_mut.items()},
+        health_due_snapshot=health_due_snapshot,
+        batch_round_check=batch_round_check,
+        stall_batch_until=stall_batch_until,
+    )
+    min_static = static_heap.minimum()
+    first_check = round_checks_heap.minimum()
+    top_candidates = [v for v in (min_static, first_check[0] if first_check is not None else None) if v is not None]
+    return min(top_candidates, default=0.0), claims, state
+
+
+def _advance_incremental_due_state(
+    prior: _IncrementalDueState,
+    store: dict[str, Any],
+    *,
+    now: float,
+    changed_jobs: set[str],
+    changed_runs: set[str],
+    previous_source: str | None,
+) -> tuple[float, dict[str, tuple[str, float, float]], _IncrementalDueState, _ClaimClockDelta]:
+    from .monitor_attention import retryable_notices
+    from .repository import _claim_matches, _run_lane_key
+    from .schedule import compute_next_run
+    from .watchdog import due_entries
+
+    raw_jobs = store["jobs"]
+    raw_runs = store["runs"]
+    owner_id = str(prior.owner.get("id") or "")
+
+    static_heap = prior.static_heap.copy()
+    claim_heap = prior.claim_heap.copy()
+    round_checks_heap = prior.round_checks_heap.copy()
+    claims = dict(prior.claims)
+    run_parsed = dict(prior.run_parsed)
+    run_job_key = dict(prior.run_job_key)
+    runs_by_job = dict(prior.runs_by_job)
+    active_rule_counts = dict(prior.active_rule_counts)
+    job_candidates = dict(prior.job_candidates)
+    job_effective_id = dict(prior.job_effective_id)
+    job_keys_by_effective_id = dict(prior.job_keys_by_effective_id)
+    now_dep_jobs = set(prior.now_dependent_jobs)
+    run_candidates = dict(prior.run_candidates)
+    now_dep_runs = set(prior.now_dependent_runs)
+    run_round_checks = dict(prior.run_round_checks)
+    health_round_checks = dict(prior.health_round_checks)
+    health_due_snapshot = prior.health_due_snapshot
+    batch_round_check = prior.batch_round_check
+    stall_batch_until = prior.stall_batch_until
+
+    removed_checks: set[tuple[float, str, str]] = set()
+    added_checks: set[tuple[float, str, str]] = set()
+    removed_claims: set[str] = set()
+    upserted_claims: dict[str, tuple[str, float, float]] = {}
+    affected_effective_jobs: set[str] = set()
+
+    active_changed_items = [
+        (rkey, raw)
+        for rkey in changed_runs
+        if isinstance(raw := raw_runs.get(rkey), dict)
+        and str(raw.get("status") or "") in _ACTIVE_RUN_STATUSES
+    ]
+    new_parsed_by_key = _validate_runs_by_key(store, active_changed_items)
+
+    for rkey in changed_runs:
+        raw = raw_runs.get(rkey)
+        old_jid = run_job_key.get(rkey)
+        new_jid = raw.get("job_id") if isinstance(raw, Mapping) else None
+        if old_jid != new_jid:
+            if old_jid is not None:
+                del run_job_key[rkey]
+                remaining_runs = runs_by_job[old_jid] - {rkey}
+                if remaining_runs:
+                    runs_by_job[old_jid] = remaining_runs
+                else:
+                    del runs_by_job[old_jid]
+            if isinstance(new_jid, str):
+                run_job_key[rkey] = new_jid
+                runs_by_job[new_jid] = runs_by_job.get(new_jid, frozenset()) | {rkey}
+
+        old_parsed = run_parsed.pop(rkey, None)
+        new_parsed = new_parsed_by_key.get(rkey)
+        if rkey in new_parsed_by_key:
+            run_parsed[rkey] = new_parsed
+        # 同一车道从排队到执行始终占用规则。租约和监督时间仍由下面的运行增量重算。
+        if (old_parsed is not None and new_parsed is not None
+                and _run_lane_key(old_parsed) == _run_lane_key(new_parsed)):
+            continue
+        if old_parsed is not None:
+            old_ejid = str(old_parsed["job_id"])
+            old_rule = str(old_parsed.get("rule_id") or "")
+            counts = dict(active_rule_counts[old_ejid])
+            rem = counts[old_rule] - 1
+            if rem > 0:
+                counts[old_rule] = rem
+            else:
+                del counts[old_rule]
+                affected_effective_jobs.add(old_ejid)
+            if counts:
+                active_rule_counts[old_ejid] = counts
+            else:
+                del active_rule_counts[old_ejid]
+
+        if new_parsed is not None:
+            new_ejid = str(new_parsed["job_id"])
+            new_rule = str(new_parsed.get("rule_id") or "")
+            counts = dict(active_rule_counts.get(new_ejid, {}))
+            prev_cnt = counts.get(new_rule, 0)
+            counts[new_rule] = prev_cnt + 1
+            if prev_cnt == 0:
+                affected_effective_jobs.add(new_ejid)
+            active_rule_counts[new_ejid] = counts
+
+    runs_to_eval = set(changed_runs) | (now_dep_runs & raw_runs.keys())
+    for rkey in runs_to_eval:
+        for old_val in run_candidates.pop(rkey, ()):
+            static_heap.remove(old_val)
+        old_claim = claims.pop(rkey, None)
+        if old_claim is not None:
+            claim_heap.remove(old_claim[1])
+        raw = raw_runs.get(rkey)
+        if raw is None:
+            now_dep_runs.discard(rkey)
+            if old_claim is not None:
+                removed_claims.add(rkey)
+            continue
+        cands, claim_entry, dep_now = _run_due_contribution(
+            rkey, raw, run_parsed.get(rkey), owner_id, now, _claim_matches
+        )
+        if cands:
+            run_candidates[rkey] = cands
+            for val in cands:
+                static_heap.add(val)
+        if claim_entry is not None:
+            claims[rkey] = claim_entry
+            claim_heap.add(claim_entry[1])
+            upserted_claims[rkey] = claim_entry
+        elif old_claim is not None:
+            removed_claims.add(rkey)
+        if dep_now:
+            now_dep_runs.add(rkey)
+        else:
+            now_dep_runs.discard(rkey)
+
+    for jkey in changed_jobs:
+        old_eff = job_effective_id.pop(jkey, None)
+        if old_eff is not None:
+            rem_keys = job_keys_by_effective_id[old_eff] - {jkey}
+            if rem_keys:
+                job_keys_by_effective_id[old_eff] = rem_keys
+            else:
+                job_keys_by_effective_id.pop(old_eff, None)
+        if jkey in raw_jobs:
+            raw_j = raw_jobs[jkey]
+            new_eff = str((raw_j.get("job_id") if isinstance(raw_j, Mapping) else None) or jkey)
+            job_effective_id[jkey] = new_eff
+            job_keys_by_effective_id[new_eff] = job_keys_by_effective_id.get(new_eff, frozenset()) | {jkey}
+
+    jobs_to_eval = set(changed_jobs) | (now_dep_jobs & raw_jobs.keys())
+    for eff_id in affected_effective_jobs:
+        jobs_to_eval.update(job_keys_by_effective_id.get(eff_id, ()))
+
+    for jkey in jobs_to_eval:
+        for old_val in job_candidates.pop(jkey, ()):
+            static_heap.remove(old_val)
+        if jkey not in raw_jobs:
+            now_dep_jobs.discard(jkey)
+            continue
+        eff_id = job_effective_id[jkey]
+        cands, dep_now = _job_static_candidates(
+            raw_jobs[jkey], active_rule_counts.get(eff_id, ()), now, retryable_notices
+        )
+        if cands:
+            job_candidates[jkey] = cands
+            for val in cands:
+                static_heap.add(val)
+        if dep_now:
+            now_dep_jobs.add(jkey)
+        else:
+            now_dep_jobs.discard(jkey)
+
+    watchdog_runs = set(changed_runs)
+    for jkey in changed_jobs:
+        watchdog_runs.update(prior.runs_by_job.get(jkey, ()))
+        watchdog_runs.update(runs_by_job.get(jkey, ()))
+    for rkey in watchdog_runs:
+        old_rc = run_round_checks.pop(rkey, None)
+        if old_rc is not None:
+            round_checks_heap.remove(old_rc)
+            removed_checks.add(old_rc)
+        raw_r = raw_runs.get(rkey)
+        if raw_r is not None:
+            entries = due_entries({"runs": {rkey: raw_r}, "jobs": raw_jobs}, compute_next_run)
+            if entries:
+                new_rc = entries[0]
+                run_round_checks[rkey] = new_rc
+                round_checks_heap.add(new_rc)
+                added_checks.add(new_rc)
+
+    raw_health = store.get("health_due")
+    cur_health = dict(raw_health) if isinstance(raw_health, Mapping) and raw_health else {}
+    if cur_health != health_due_snapshot or (changed_jobs & cur_health.keys()):
+        health_keys = (set(health_due_snapshot) ^ set(cur_health)) | {
+            k for k in cur_health if health_due_snapshot.get(k) != cur_health[k] or k in changed_jobs
+        }
+        for hkey in health_keys:
+            for old_entry in health_round_checks.pop(hkey, ()):
+                round_checks_heap.remove(old_entry)
+                removed_checks.add(old_entry)
+            if hkey in cur_health:
+                h_entries = tuple(
+                    due_entries(
+                        {"runs": {}, "jobs": raw_jobs, "health_due": {hkey: cur_health[hkey]}},
+                        compute_next_run,
+                    )
+                )
+                if h_entries:
+                    health_round_checks[hkey] = h_entries
+                    for entry in h_entries:
+                        round_checks_heap.add(entry)
+                        added_checks.add(entry)
+        health_due_snapshot = cur_health
+
+    batch = store.get("stall_batch") or {}
+    cur_until = batch.get("until") if isinstance(batch, Mapping) else None
+    if cur_until != stall_batch_until:
+        if batch_round_check is not None:
+            round_checks_heap.remove(batch_round_check)
+            removed_checks.add(batch_round_check)
+            batch_round_check = None
+        if cur_until:
+            b_entries = due_entries({"runs": {}, "jobs": {}, "stall_batch": batch}, compute_next_run)
+            if b_entries:
+                batch_round_check = b_entries[0]
+                round_checks_heap.add(batch_round_check)
+                added_checks.add(batch_round_check)
+        stall_batch_until = cur_until
+
+    unchanged_checks = removed_checks & added_checks
+    if unchanged_checks:
+        removed_checks -= unchanged_checks
+        added_checks -= unchanged_checks
+
+    next_state = _IncrementalDueState(
+        owner=prior.owner,
+        static_heap=static_heap,
+        claim_heap=claim_heap,
+        round_checks_heap=round_checks_heap,
+        claims=claims,
+        run_parsed=run_parsed,
+        run_job_key=run_job_key,
+        runs_by_job=runs_by_job,
+        active_rule_counts=active_rule_counts,
+        job_candidates=job_candidates,
+        job_effective_id=job_effective_id,
+        job_keys_by_effective_id=job_keys_by_effective_id,
+        now_dependent_jobs=frozenset(now_dep_jobs),
+        run_candidates=run_candidates,
+        now_dependent_runs=frozenset(now_dep_runs),
+        run_round_checks=run_round_checks,
+        health_round_checks=health_round_checks,
+        health_due_snapshot=health_due_snapshot,
+        batch_round_check=batch_round_check,
+        stall_batch_until=stall_batch_until,
+    )
+    delta = _ClaimClockDelta(
+        previous_source=previous_source,
+        removed_checks=frozenset(removed_checks),
+        added_checks=frozenset(added_checks),
+        removed_claims=frozenset(removed_claims),
+        upserted_claims=upserted_claims,
+    )
+    min_static = static_heap.minimum()
+    first_check = round_checks_heap.minimum()
+    top_candidates = [v for v in (min_static, first_check[0] if first_check is not None else None) if v is not None]
+    return min(top_candidates, default=0.0), claims, next_state, delta
+
+
 def _earliest_due_at(store: dict[str, object], *, now: float) -> float:
     static, claims = _due_components(store, now=now)
     claim_due = min((row[1] for row in claims.values()), default=0.0)
@@ -1089,8 +1687,37 @@ def _earliest_due_at(store: dict[str, object], *, now: float) -> float:
 
 
 def _due_components(
-    store: dict[str, object], *, now: float, round_checks=None,
+    store: dict[str, object],
+    *,
+    now: float,
+    round_checks=None,
+    incremental_input: _DueIncrementalInput | None = None,
 ) -> tuple[float, dict[str, tuple[str, float, float]]]:
+    if incremental_input is not None:
+        prior = incremental_input.prior_state
+        if (
+            prior is not None
+            and isinstance(store.get("jobs"), dict)
+            and isinstance(store.get("runs"), dict)
+            and store.get("owner") == prior.owner
+        ):
+            static_due, claims, next_state, delta = _advance_incremental_due_state(
+                prior,
+                store,
+                now=now,
+                changed_jobs=incremental_input.changed_jobs,
+                changed_runs=incremental_input.changed_runs,
+                previous_source=incremental_input.previous_source,
+            )
+            incremental_input.clock_delta = delta
+        else:
+            static_due, claims, next_state = _build_incremental_due_state(store, now=now)
+            incremental_input.clock_delta = None
+        incremental_input.next_state = next_state
+        incremental_input.round_checks = _RoundChecksView(next_state.round_checks_heap)
+        incremental_input.claim_due = next_state.claim_heap.minimum(default=0.0)
+        return static_due, claims
+
     from .monitor_attention import retryable_notices
     from .repository import _claim_matches
 

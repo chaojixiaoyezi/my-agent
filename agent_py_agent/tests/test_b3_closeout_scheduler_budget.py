@@ -883,6 +883,8 @@ def test_waiting_closeout_loses_to_late_cancel_before_mutation(tmp_path, monkeyp
 
 
 def test_due_and_event_commit_after_slow_reload_with_unrelated_inserts(tmp_path, monkeypatch):
+    from itertools import product
+
     from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
     from agent_py_agent.agent.scheduler.repository import (
         SchedulerRepository,
@@ -890,8 +892,8 @@ def test_due_and_event_commit_after_slow_reload_with_unrelated_inserts(tmp_path,
     )
     from agent_py_agent.tests.test_scheduler_event_sources import create, event, repository
 
-    for phase in ("due", "event"):
-        folder = tmp_path / phase
+    for phase, warm in product(("due", "event"), (False, True)):
+        folder = tmp_path / phase / ("warm" if warm else "cold")
         _store, thread, due = _setup(folder / "due")
         repo = due if phase == "due" else repository(folder)
         target = (_create(repo, thread.thread_id, name=phase) if phase == "due" else create(repo))
@@ -900,6 +902,9 @@ def test_due_and_event_commit_after_slow_reload_with_unrelated_inserts(tmp_path,
         other = SchedulerRepository(
             repo.root, owner_provider=repo.owner["provider"], owner_kind=repo.owner["kind"], owner_id=repo.owner["id"],
         )
+        # 创建任务的仓库持有提交快照，独立读者还要经历首次慢解码。
+        if not warm:
+            repo, other = other, repo
         clock = [runtime.time.monotonic()]
         original_load = repo._load_store_from_bytes_unlocked
         original_encode = repo._encode_store_write
@@ -937,7 +942,12 @@ def test_due_and_event_commit_after_slow_reload_with_unrelated_inserts(tmp_path,
                 inserted.append(_create(other, thread.thread_id, name=f"unrelated-{tick}")["job_id"])
 
         assert [row["job_id"] for row in completed] == [target["job_id"]]
-        assert len(decodes) >= 3 and len(encodes) >= 2 and len(inserted) >= 2
+        assert len(encodes) >= 2 and len(inserted) >= 2
+        if warm:
+            # 直接编码首份草稿，随后在锁外变基和锁内提交时各重载一次。
+            assert len(decodes) == 2 and encodes[0] < decodes[0] < encodes[1] < decodes[1]
+        else:
+            assert len(decodes) >= 3 and decodes[0] < encodes[0]
         assert all(other.get_job(job_id)["job_id"] == job_id for job_id in inserted)
         assert [row["run_id"] for row in other.queued_runs(now=1100)] == [completed[0]["run_id"]]
         if phase == "event":
