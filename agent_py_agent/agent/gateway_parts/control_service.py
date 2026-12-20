@@ -504,8 +504,10 @@ def execute_gateway_conversation_control(
 ) -> ConversationControlResult:
     try:
         keep = _control_reply_keeps_host_paths(agent, scope)
-    except (BlockingIOError, PoolCapacityExceededError) as exc:
-        if command.kind == "stop":
+    except (OSError, PoolCapacityExceededError) as exc:
+        from .io import _transient_read_failure
+
+        if command.kind == "stop" or (not isinstance(exc, PoolCapacityExceededError) and not _transient_read_failure(exc)):
             raise
         return control_resource_refusal(command.kind, exc)
     result = _dispatch_gateway_conversation_control(

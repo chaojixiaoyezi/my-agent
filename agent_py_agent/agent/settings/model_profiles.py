@@ -446,7 +446,10 @@ def _model_selection_projection(
     try:
         shared = public_shared_profiles(agent.home_paths)
         initial = initial_profile_key(agent.home_paths)
-    except (ModelProfileError, OSError):
+    except (ModelProfileError, OSError) as exc:
+        from .thread_setting_write import raise_if_setting_busy
+
+        raise_if_setting_busy(exc)
         shared, initial = [], ""
         result["inventory_status"]["shared"] = "unavailable"
         result["warning"] = "共享模型目录暂不可用；仍可选择自己的私有模型或显式部署配置。"

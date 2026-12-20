@@ -32,6 +32,7 @@ from .control_runtime import (
     CONTROL_SETTLED_STATES,
     control_result_needs_poll,
     control_retry_delay,
+    is_transient_control_contention,
 )
 
 _CONTROL_OUTBOX_SCHEMA = "tui_control_operation_outbox.v1"
@@ -494,8 +495,13 @@ class TuiControlOperationReconciler:
         delay = control_retry_delay(attempts, self.initial_delay, self.maximum_delay)
         now = time.time()
         next_attempt_at = now + delay
-        if entry.setting_expires_at is not None:
-            next_attempt_at = min(next_attempt_at, entry.setting_expires_at)
+        setting_expires_at = entry.setting_expires_at
+        if (setting_expires_at is not None and not operation_id
+                and is_transient_control_contention(entry.command_kind, result)
+                and not self._has_following_new(entry)):
+            setting_expires_at = now + CONTROL_RETRY_WINDOW_SECONDS
+        if setting_expires_at is not None:
+            next_attempt_at = min(next_attempt_at, setting_expires_at)
         if entry.command_kind == "stop" and not operation_id:
             # 丢失应答可能发生在服务端提交之后，后一次明确未执行不能抹去前一次的不确定性。
             if (result.details or {}).get("effect_outcome") != "not_started":
@@ -518,6 +524,7 @@ class TuiControlOperationReconciler:
         retry_saved = self._replace(
             replace(
                 entry,
+                setting_expires_at=setting_expires_at,
                 retry_notice_sent=entry.retry_notice_sent or bool(notice),
                 operation_id=operation_id,
                 attempts=attempts,
@@ -534,6 +541,12 @@ class TuiControlOperationReconciler:
             self.on_error(ControlRetryNotice(notice))
         elif retry_saved and attempts == 1 and not stop_delivery_confirmed:
             self.on_error(RuntimeError("控制确认尚未收到，已安排退避重试。"))
+
+    def _has_following_new(self, entry: TuiControlOperationEntry) -> bool:
+        return any(
+            row.command_kind == "new" and row.sequence > entry.sequence
+            for row in self._read_entries().values()
+        )
 
     def _expire_stop(self, entry: TuiControlOperationEntry) -> None:
         reason = ("停止请求已过期，网关未返回送达确认，无法确定原任务是否已停止。系统已停止重试。"
