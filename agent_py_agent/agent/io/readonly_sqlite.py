@@ -15,7 +15,6 @@ from ..common.json_io import check_io_deadline
 from ..common.nofollow_fs import directory_real_path as _directory_real_path
 from .projection_read_error import ProjectionReadUnavailableError as ProjectionReadUnavailableError
 from .sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
-from .sqlite_lease import SQLiteConnectionLease
 
 _OPEN_BY_DIR_FD = os.open in os.supports_dir_fd
 _STAT_BY_DIR_FD = os.stat in os.supports_dir_fd
@@ -211,7 +210,7 @@ def _projection_directory(
     *,
     read_only=False,
     require_private_directory=True,
-    chain_out: list[tuple[Path, int, int]] | None = None,
+    chain_out: list[tuple[Path, int, int, int]] | None = None,
 ):
     if read_only and _windows_sqlite_platform():
         # Windows没有POSIX uid/mode和dir_fd；不建目录、不改ACL，沿原portable契约拒绝全部reparse。
@@ -253,7 +252,10 @@ def _projection_directory(
                 raise ProjectionPermissionRepairRequired("projection directory requires permission repair")
             os.fchmod(descriptor, 0o700)
         if chain_out is not None:
-            chain_out.extend((directory, item.st_dev, item.st_ino) for (directory, _), item in zip(chain, opened_stats))
+            chain_out.extend(
+                (directory, item.st_dev, item.st_ino, item.st_uid)
+                for (directory, _), item in zip(chain, opened_stats)
+            )
 
         # LLM: 复核所有已打开父节点及相同信任门。S4-4/V2-W7：每级只做一次单分量观测——名字相对本链已持有的上一级FD
         #   no-follow fstatat（根按绝对路径），与该级打开时 fstat 的 (dev, ino, 类型, 属主) 比对，整链 O(深度)。持有FD期间
@@ -287,14 +289,9 @@ class ProjectionPermissionRepairRequired(PermissionError):
 
 @dataclass(frozen=True)
 class _ProjectionReadBinding:
-    db_fd: int
-    guard_fd: int
     db_identity: tuple[int, int]
     lock_identity: tuple[int, int]
-    parent_identity: tuple[int, int]
-    ancestors: tuple[tuple[Path, int, int], ...]
-    real_path: bytes
-    uid: int
+    ancestors: tuple[tuple[Path, int, int, int], ...]
     require_private_directory: bool
     stable_wal_snapshot: bool
 
@@ -306,54 +303,34 @@ class _ProjectionSQLiteConnection(TrackedSQLiteConnection):
     _projection_binding: _ProjectionReadBinding | None = None
 
 
-def _locate_opened_db_fd(identity: tuple[int, int], *, after_fd: int) -> int | None:
-    from .sqlite_header import borrowed_sqlite_header, scan_open_sqlite_header
-    from .sqlite_probe import _SQLITE_HEADER_NEAR_PROBE_COUNT
-
-    for descriptor in range(after_fd + 1, after_fd + 1 + _SQLITE_HEADER_NEAR_PROBE_COUNT):
-        if borrowed_sqlite_header(descriptor, identity, size=0) is not None:
-            return descriptor
-    descriptor, _ = scan_open_sqlite_header(identity, size=0)
-    return descriptor
-
-
 def _reused_binding_decision(
     path: Path,
-    conn: sqlite3.Connection,
+    conn: _ProjectionSQLiteConnection,
     *,
     blocking: bool,
     deadline: float | None,
-) -> str:
+) -> bool:
     from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_recovery_pending
 
-    if not isinstance(conn, _ProjectionSQLiteConnection) or conn._projection_binding is None:
-        return "cold"
     binding = conn._projection_binding
-    uid = os.geteuid()
-    if uid != binding.uid:
-        return "stale"
-    db_stat = os.fstat(binding.db_fd)
-    if (not stat.S_ISREG(db_stat.st_mode) or db_stat.st_nlink != 1 or db_stat.st_uid != uid
-            or (db_stat.st_dev, db_stat.st_ino) != binding.db_identity):
-        return "stale"
-    guard_stat = os.fstat(binding.guard_fd)
-    if (not stat.S_ISREG(guard_stat.st_mode) or guard_stat.st_nlink != 1 or guard_stat.st_uid != uid
-            or (guard_stat.st_mode & 0o077) or (guard_stat.st_dev, guard_stat.st_ino) != binding.lock_identity):
-        return "stale"
-    if _directory_real_path(binding.db_fd) != binding.real_path:
-        return "stale"
-    parent_stat = path.parent.lstat()
-    _reject_reparse(parent_stat)
+    trusted = None
+    for directory, exp_dev, exp_ino, exp_uid in binding.ancestors:
+        observed = directory.lstat()
+        _reject_reparse(observed)
+        if (not stat.S_ISDIR(observed.st_mode)
+                or (observed.st_dev, observed.st_ino, observed.st_uid) != (exp_dev, exp_ino, exp_uid)):
+            return False
+        trusted = _ensure_trusted_ancestor(None, directory, observed, read_only=True)
+    if trusted.st_uid != os.geteuid():
+        raise PermissionError("projection directory must belong to the current identity")
     forbidden = 0o077 if binding.require_private_directory else 0o022
-    if (not stat.S_ISDIR(parent_stat.st_mode)
-            or (parent_stat.st_dev, parent_stat.st_ino) != binding.parent_identity
-            or parent_stat.st_uid != uid or (parent_stat.st_mode & forbidden)):
-        return "stale"
+    if trusted.st_mode & forbidden:
+        raise ProjectionPermissionRepairRequired("projection directory requires permission repair")
     if _regular_identity(path, require_owner=True) != binding.db_identity:
-        return "stale"
+        return False
     generation_path = path.with_name(path.name + ".generation.lock")
     if _generation_identity(generation_path) != binding.lock_identity:
-        return "stale"
+        return False
     if runtime_db_recovery_pending(path):
         raise RuntimeDatabaseDeferred("recovery_pending")
     wait_wal = blocking and deadline is not None
@@ -363,43 +340,29 @@ def _reused_binding_decision(
         require_wal_coverage=binding.stable_wal_snapshot and not wait_wal,
     )
     if binding.stable_wal_snapshot and (incomplete_wal or not any_sidefile):
-        return "stale"
-    return "reuse"
+        return False
+    return True
 
 
 def _verify_reused_after_read(path: Path, binding: _ProjectionReadBinding) -> None:
-    uid = os.geteuid()
-    if uid != binding.uid:
-        raise PermissionError("projection directory must belong to the current identity")
-    if _directory_real_path(binding.db_fd) != binding.real_path:
-        for directory, exp_dev, exp_ino in binding.ancestors:
-            observed = directory.lstat()
-            _reject_reparse(observed)
-            if not stat.S_ISDIR(observed.st_mode) or (observed.st_dev, observed.st_ino) != (exp_dev, exp_ino):
-                raise ValueError("projection parent identity or trust changed")
-            _ensure_trusted_ancestor(None, directory, observed, read_only=True)
-    parent_stat = path.parent.lstat()
-    _reject_reparse(parent_stat)
-    if not stat.S_ISDIR(parent_stat.st_mode) or (parent_stat.st_dev, parent_stat.st_ino) != binding.parent_identity:
-        raise ValueError("projection parent identity or trust changed")
-    if parent_stat.st_uid != uid:
+    trusted = None
+    for directory, exp_dev, exp_ino, exp_uid in binding.ancestors:
+        observed = directory.lstat()
+        _reject_reparse(observed)
+        if (not stat.S_ISDIR(observed.st_mode)
+                or (observed.st_dev, observed.st_ino, observed.st_uid) != (exp_dev, exp_ino, exp_uid)):
+            raise ValueError("projection parent identity or trust changed")
+        trusted = _ensure_trusted_ancestor(None, directory, observed, read_only=True)
+    if trusted.st_uid != os.geteuid():
         raise PermissionError("projection directory must belong to the current identity")
     forbidden = 0o077 if binding.require_private_directory else 0o022
-    if parent_stat.st_mode & forbidden:
+    if trusted.st_mode & forbidden:
         raise PermissionError("projection directory is no longer private")
-    db_stat = os.fstat(binding.db_fd)
-    if (_regular_identity(path, require_owner=True) != binding.db_identity
-            or not stat.S_ISREG(db_stat.st_mode) or db_stat.st_nlink != 1 or db_stat.st_uid != uid
-            or (db_stat.st_dev, db_stat.st_ino) != binding.db_identity):
+    if _regular_identity(path, require_owner=True) != binding.db_identity:
         raise BlockingIOError(errno.EAGAIN, "projection identity changed during read")
     generation_path = path.with_name(path.name + ".generation.lock")
-    guard_stat = os.fstat(binding.guard_fd)
-    if (_generation_identity(generation_path) != binding.lock_identity
-            or not stat.S_ISREG(guard_stat.st_mode) or guard_stat.st_nlink != 1
-            or (guard_stat.st_dev, guard_stat.st_ino) != binding.lock_identity):
+    if _generation_identity(generation_path) != binding.lock_identity:
         raise BlockingIOError(errno.EAGAIN, "projection database generation changed")
-    if guard_stat.st_uid != uid or (guard_stat.st_mode & 0o077):
-        raise PermissionError("projection generation lock is not private")
     _verify_sidefiles(path, transient_unlinked=True, require_wal_coverage=binding.stable_wal_snapshot)
 
 
@@ -503,7 +466,6 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
         classify_sqlite_operational_error,
         guarded_runtime_connect,
         retire_local_idle_runtime_connections,
-        runtime_connection_guard_fd,
         runtime_db_recovery_pending,
     )
     from .sqlite_pool import (
@@ -511,7 +473,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
         check_read_cancelled,
         reserve_readonly_sqlite_connection,
     )
-    from .sqlite_scope import borrow_reused_projection_read, scoped_projection_read
+    from .sqlite_scope import borrow_reused_projection_read, owns_connection_scope, scoped_projection_read
 
     path = Path(path).absolute()
     now = time.monotonic()
@@ -520,6 +482,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
     if deadline is not None:
         capacity_deadline = min(capacity_deadline, deadline)
     mode_key = (require_private_directory, stable_wal_snapshot)
+    posix = not _windows_sqlite_platform()
     directory_capacity = None
     stage = "not_started"
     caller_error = False
@@ -527,7 +490,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
     try:
         check_read_cancelled()
         check_io_deadline(deadline)
-        if not _windows_sqlite_platform() and not readonly_shm:
+        if posix and not readonly_shm:
             with borrow_reused_projection_read(
                 path,
                 generation=mode_key,
@@ -536,7 +499,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                 ),
             ) as reused_db:
                 if reused_db is not None:
-                    physical_conn = reused_db._target if isinstance(reused_db, SQLiteConnectionLease) else reused_db
+                    physical_conn = reused_db._target
                     binding = physical_conn._projection_binding
                     with _deadline_progress_guard(
                         reused_db, deadline, native_timeout=native_timeout, reused=True,
@@ -556,11 +519,12 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                     check_io_deadline(deadline)
                     _verify_reused_after_read(path, binding)
                     return
-        if not _windows_sqlite_platform():
+        scope_owned = posix and owns_connection_scope()
+        if posix:
             directory_capacity = reserve_readonly_sqlite_connection(
                 path, deadline=capacity_deadline, directory_fds=len(path.parent.parts),
             )
-        chain_ancestors: list[tuple[Path, int, int]] = []
+        chain_ancestors: list[tuple[Path, int, int, int]] | None = [] if scope_owned else None
         with _projection_directory(
             path,
             read_only=True,
@@ -687,28 +651,24 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                     readonly_reservation=lambda: reserve_readonly_sqlite_connection(path, deadline=capacity_deadline),
                     readonly_deadline=deadline,
                 )
-                if cacheable and not _windows_sqlite_platform() and chain_ancestors:
-                    guard_fd = runtime_connection_guard_fd(conn)
-                    db_fd = _locate_opened_db_fd(identity, after_fd=guard_fd) if guard_fd is not None else None
-                    real_path = _directory_real_path(db_fd) if db_fd is not None else None
-                    if guard_fd is not None and db_fd is not None and real_path is not None:
-                        conn._projection_binding = _ProjectionReadBinding(
-                            db_fd=db_fd,
-                            guard_fd=guard_fd,
-                            db_identity=identity,
-                            lock_identity=lock_identity,
-                            parent_identity=(chain_ancestors[-1][1], chain_ancestors[-1][2]),
-                            ancestors=tuple(chain_ancestors),
-                            real_path=real_path,
-                            uid=os.geteuid(),
-                            require_private_directory=require_private_directory,
-                            stable_wal_snapshot=stable_wal_snapshot,
-                        )
+                if cacheable and scope_owned:
+                    conn._projection_binding = _ProjectionReadBinding(
+                        db_identity=identity,
+                        lock_identity=lock_identity,
+                        ancestors=tuple(chain_ancestors),
+                        require_private_directory=require_private_directory,
+                        stable_wal_snapshot=stable_wal_snapshot,
+                    )
                 return conn
 
             verify_read()
             # 新开连接先预约并核实整条目录链；未持代次共享锁或没有侧车时的稳定快照仍走短连接，绝不缓存 immutable 探针。
-            cache_generation = mode_key if cacheable else None
+            if not cacheable:
+                cache_generation = None
+            elif posix:
+                cache_generation = mode_key
+            else:
+                cache_generation = (identity, lock_identity, require_private_directory, stable_wal_snapshot)
             with scoped_projection_read(path, open_guarded, generation=cache_generation) as db:
                 check_read_cancelled()
                 if opened_new and not connect_verified:

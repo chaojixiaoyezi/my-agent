@@ -340,7 +340,7 @@ def _acquire_entry(scope: _ConnectionScope, key: _ScopeKey, connect: Callable[[]
 #   原线程正常归还不提交，先前中断不能被退役 close 的后续中断覆盖。
 # 函数用途: 回滚遗留事务后标为空闲，失败连接永不复用。
 def _release_entry(scope: _ConnectionScope, key: _ScopeKey, entry: _ConnectionEntry,
-                   *, error: BaseException | None = None) -> None:
+                   *, error: BaseException | None = None, identity_verified: bool = False) -> None:
     if not _scope_owned(scope):
         return
     try:
@@ -362,7 +362,7 @@ def _release_entry(scope: _ConnectionScope, key: _ScopeKey, entry: _ConnectionEn
             if entry.conn.isolation_level is not None:
                 _discard_entry(scope, key)
                 return
-        if _scope_identity(key) != entry.file_identity or runtime_db_recovery_pending(key[2]):
+        if (not identity_verified and _scope_identity(key) != entry.file_identity) or runtime_db_recovery_pending(key[2]):
             _discard_entry(scope, key)
             return
         entry.in_use = False
@@ -849,9 +849,9 @@ def borrow_reused_projection_read(
     path: Path,
     *,
     generation: tuple,
-    verify_before: Callable[[sqlite3.Connection], str],
+    verify_before: Callable[[sqlite3.Connection], bool],
 ) -> Iterator[SQLiteConnectionLease | None]:
-    """当前自有作用域已有该库空闲连接且读前核验为 reuse 时直接借出；stale 立即退役，不新开连接。"""
+    """当前自有作用域已有该库空闲连接且读前核验通过时直接借出；失配立即退役，不新开连接。"""
     scope = _SQLITE_ACTIVE_SCOPE.get()
     if scope is None or not _scope_owned(scope):
         yield None
@@ -862,13 +862,12 @@ def borrow_reused_projection_read(
         yield None
         return
     try:
-        decision = verify_before(entry.conn)
+        reusable = verify_before(entry.conn)
     except BaseException:
         _discard_entry(scope, key)
         raise
-    if decision != "reuse":
-        if decision == "stale":
-            _discard_entry(scope, key)
+    if not reusable:
+        _discard_entry(scope, key)
         yield None
         return
     entry.in_use = True
@@ -881,7 +880,10 @@ def borrow_reused_projection_read(
         body_error = exc
         raise
     finally:
-        _cleanup_preserving_error(lambda: _release_entry(scope, key, entry, error=body_error), body_error)
+        _cleanup_preserving_error(
+            lambda: _release_entry(scope, key, entry, error=body_error, identity_verified=body_error is None),
+            body_error,
+        )
 
 
 @contextmanager
