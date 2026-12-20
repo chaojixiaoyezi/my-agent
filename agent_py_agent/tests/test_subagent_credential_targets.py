@@ -2,20 +2,27 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.agent_core.orchestration.create_policy import create_run_params
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+from agent_py_agent.agent.agent_core.tool_runtime_ledger import write_boundary_with_runtime_ledger
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.conversation.host_actor import task_host_actor
+from agent_py_agent.agent.plugin_runtime import PluginProxyTool
+from agent_py_agent.agent.tooling.host_output_redaction import turn_credential_redaction
+from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
 from agent_py_agent.agent.user_space.task_credential_material import HostCredentialUse
 from agent_py_agent.agent.user_space.task_credentials import credential_origin
 from agent_py_agent.tests.test_monitor_card_handoff import _tui
 from agent_py_agent.tests.test_space_shared_credential_pool import (
     _as,
+    _bearer,
     _create_job,
+    _network,
     _no_secret,
     _scheduled_run,
     _space,
@@ -36,7 +43,7 @@ def _new_parent(space):
 
 
 def _delegate(agent):
-    tools = ["request_credentials", "run_command", "schedule"]
+    tools = ["request_credentials", "run_command", "schedule", "web_fetch"]
     if "scripts" in agent.tools.tools:
         tools.append("scripts")
     params = create_run_params(agent, {"goal": "检查已保存脚本"}, "检查已保存脚本", tools)
@@ -195,3 +202,118 @@ def test_active_parent_job_limits_discovery_and_does_not_override_script(tmp_pat
     command = _tool(space, "run_command", {"command": 'echo "${MY_AGENT_CREDENTIAL_FILE:+present}"'})
     assert command.ok, command.output
     assert command.metadata["handler_details"]["credential_resolution"]["credential_ref"] == refs["orders"]
+
+
+def _browser_fill(space, reference, phases):
+    # 只模拟安装身份和浏览器端的文档/填表回执，保留真实 fill 分派、会话校验和宿主凭据授权。
+    agent = space.agent
+    params = agent._current_run_params
+    redaction = write_boundary_with_runtime_ledger(agent, params)["_host_output_redaction"]
+    use = redaction._credential_use.begin_invocation(redaction)
+    installation = SimpleNamespace(manifest=SimpleNamespace(plugin_id="browser-lite", tools=()))
+    transport = object()
+    client = SimpleNamespace(
+        installation=installation, activation_ref=SimpleNamespace(require=lambda: installation),
+        is_running=lambda: True, connection=lambda: transport,
+    )
+    tool = PluginProxyTool(client, "fill", SimpleNamespace(name="fill"), None, transport=transport)
+    identity = {"installation_ref": "1" * 64, "package_sha256": "2" * 64, "activation_id": "test", "tool": "fill"}
+    tool._verify_browser_lite_consumer = lambda ref: (installation, identity)
+
+    def send(_params, _context, meta):
+        phases.append(meta["credential_fill"]["phase"])
+        page = {"origin": credential_origin(_url("billing")), "target_id": "entry",
+                "document_id": "page", "generation": "one"}
+        return ToolHandlerOutcome("fill", True, json.dumps({"result": page}))
+
+    tool._execute_with_meta = send
+    try:
+        return tool.execute_scoped(
+            {"selector": "#field", "credential_ref": reference, "field": "secret"},
+            SimpleNamespace(credential_use=use, execution_authority_check=None),
+        )
+    finally:
+        use.disarm()
+        turn_credential_redaction(agent, params).close()
+
+
+@pytest.mark.parametrize("kind", ["main", "user", "group"])
+@pytest.mark.parametrize("consumer", ["web_fetch", "fill"])
+def test_explicit_card_needs_child_grant_before_sending_or_filling(tmp_path, monkeypatch, kind, consumer):
+    space = _space(tmp_path, kind)
+    reference = _submit(space, _url("billing"), alias="billing", secret="Synthetic-explicit-foreign")
+    _new_parent(space)
+    sent, accepted = _network(monkeypatch)
+    accepted[_bearer(space.secrets[0])] = 200
+    phases = []
+
+    def invoke():
+        if consumer == "fill":
+            return _browser_fill(space, reference, phases)
+        return _tool(space, "web_fetch", {"url": _url("billing") + "/api", "credential_ref": reference})
+
+    parent = invoke()
+    assert parent.ok, parent.output
+    assert phases == ["inspect", "apply"] if consumer == "fill" else len(sent) == 1
+    phases.clear()
+    sent.clear()
+    _delegate(space.agent)
+    denied = invoke()
+    assert not denied.ok and denied.error_code == "CREDENTIAL_NOT_AUTHORIZED", denied.output
+    assert denied.effect_outcome == "not_started"
+    assert all(word in denied.output for word in ("当前子任务", "授权", "原发起人", "原聊天"))
+    action = denied.next_action if consumer == "fill" else denied.metadata.get("next_action", "")
+    assert "cred_" not in denied.output and "operation=" not in action
+    assert not sent and phases == (["inspect"] if consumer == "fill" else [])
+    _no_secret(space, parent.output, denied.output)
+
+
+@pytest.mark.parametrize("delegated", ["main", "user", "group"], indirect=True)
+def test_auto_fetch_propagates_inactive_child_scope_before_anonymous_request(delegated, monkeypatch):
+    space, _refs = delegated
+    sent, _accepted = _network(monkeypatch)
+    monkeypatch.setattr("agent_py_agent.agent.user_space.task_credential_verification.current_consumer_run",
+                        lambda agent: ("another-root", {}))
+    result = _tool(space, "web_fetch", {"url": _url("orders") + "/api"})
+    assert not result.ok and result.error_code == "CREDENTIAL_TASK_NOT_ACTIVE", result.output
+    assert "原任务" in result.output and result.effect_outcome == "not_started"
+    assert not sent
+
+
+@pytest.mark.parametrize("delegated", ["main", "user"], indirect=True)
+@pytest.mark.parametrize("sites", [[], ["orders", "billing"]])
+def test_legacy_script_opaque_binding_reports_only_its_site(delegated, sites):
+    space, refs = delegated
+    store = ScriptStore(space.agent.home_paths.owner_home_dir, workspace_root=space.agent.root)
+    store.save_script(AssetDescriptor.from_dict({
+        "id": "legacy", "kind": "script", "name": "旧记录", "metadata": {"effects": "read_only"},
+        "access_targets": [{"target_id": site, "type": "http", "endpoint": _url(site)} for site in sites],
+        "credential_refs": [{"credential_ref": refs["billing"]}],
+    }), "print('started')\n")
+    result = _tool(space, "scripts", {"action": "run", "script_id": "legacy"})
+    _assert_denied(result, credential_origin(_url("billing")))
+    payload = json.loads(result.output)
+    assert not payload["started"] and payload["credential_space"]["binding_source"] == "script"
+    assert "cred_" not in result.output and "orders" not in result.output
+    assert refs["billing"] not in json.dumps(result.metadata["handler_details"])
+
+
+@pytest.mark.parametrize("delegated", ["main", "user"], indirect=True)
+def test_multi_script_refusal_explains_grant_for_each_declared_site(delegated):
+    space, refs = delegated
+    store = ScriptStore(space.agent.home_paths.owner_home_dir, workspace_root=space.agent.root)
+    store.save_script(AssetDescriptor.from_dict({
+        "id": "multi", "kind": "script", "name": "联合查询", "metadata": {"effects": "read_only"},
+        "credential_refs": [{"credential_ref": refs[site]} for site in ("orders", "billing")],
+    }), "print('started')\n")
+    for options in ({}, {"credentials": ["inventory"]}):
+        result = _tool(space, "scripts", {"action": "run", "script_id": "multi", **options})
+        _assert_denied(result, credential_origin(_url("billing")))
+        payload = json.loads(result.output)
+        assert not payload["started"] and payload["credential_space"]["binding_source"] == "script"
+        assert payload["credential_space"]["targets"] == [
+            {"target": credential_origin(_url("orders")), "granted_to_task": True},
+            {"target": credential_origin(_url("billing")), "granted_to_task": False},
+        ]
+        assert "cred_" not in result.output and "inventory" not in result.output
+        assert _url("orders") in payload["error_message"] and _url("billing") in payload["error_message"]
