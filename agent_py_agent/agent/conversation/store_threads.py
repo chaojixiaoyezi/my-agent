@@ -292,12 +292,12 @@ def _clear_cached_threads() -> None:
 # LLM: 默认克隆保持公开隔离；clone=False仅供模块内只读筛选排序，返回前必须克隆最终切片，错误及磁盘校验不变。
 # 函数用途: 读取稳定线程快照，内部列表扫描可避免对不会返回的线程深拷贝。
 def _read_thread_record_report(
-    path: Path, *, thread_id: str = "", clone: bool = True,
+    path: Path, *, thread_id: str = "", clone: bool = True, use_cache: bool = True,
 ) -> tuple[ConversationThread | None, dict[str, Any] | None]:
     actual_thread_id = str(thread_id or path.stem)
-    before_fp = _file_fingerprint(path)
+    before_fp = _file_fingerprint(path) if use_cache else None
     cached_thread = None
-    if before_fp is not None and before_fp[1] <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
+    if use_cache and before_fp is not None and before_fp[1] <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES:
         cache = _THREAD_RECORD_CACHE
         key = str(path)
         if isinstance(cache, ShardedByteBudgetCache):
@@ -324,6 +324,8 @@ def _read_thread_record_report(
         thread = ConversationThread.from_dict(payload)
         if not thread.thread_id or thread.thread_id != actual_thread_id:
             raise DataCorruptionError(f"conversation thread identity is invalid: {actual_thread_id}")
+        if not use_cache:
+            return thread, None
         after_fp = _file_fingerprint(path)
         if (before_fp is not None and after_fp == before_fp
                 and before_fp[1] <= _THREAD_RECORD_CACHE_MAX_RECORD_BYTES):
@@ -1260,6 +1262,20 @@ class ThreadStore:
             return None, None
         return self._load_path_report(self.storage.thread_path(thread_id), thread_id=thread_id)
 
+    def load_uncached(self, thread_id: str) -> ConversationThread | None:
+        thread, _load_error = self.load_report_uncached(thread_id)
+        return thread
+
+    def load_report_uncached(
+        self, thread_id: str
+    ) -> tuple[ConversationThread | None, dict[str, Any] | None]:
+        """与 load_report 共用解析与继任可见性校验，不读写 _THREAD_RECORD_CACHE、不做缓存深拷贝。"""
+        if not thread_id:
+            return None, None
+        return self._load_path_report(
+            self.storage.thread_path(thread_id), thread_id=thread_id, clone=False, use_cache=False
+        )
+
     def load_published_predecessor_report(
         self, successor: ConversationThread, binding: list[str]
     ) -> tuple[ConversationThread | None, dict[str, Any] | None]:
@@ -1534,13 +1550,21 @@ class ThreadStore:
         *,
         thread_id: str = "",
         clone: bool = True,
+        use_cache: bool = True,
     ) -> tuple[ConversationThread | None, dict[str, Any] | None]:
-        thread, error = _read_thread_record_report(path, thread_id=thread_id, clone=clone)
+        thread, error = _read_thread_record_report(
+            path, thread_id=thread_id, clone=clone, use_cache=use_cache
+        )
         pending = _thread_predecessor(thread)
         if pending is not None:
             predecessor, scope = pending
             try:
-                prior, prior_error = _read_thread_record_report(self.storage.thread_path(predecessor), thread_id=predecessor)
+                prior, prior_error = _read_thread_record_report(
+                    self.storage.thread_path(predecessor),
+                    thread_id=predecessor,
+                    clone=clone,
+                    use_cache=use_cache,
+                )
             except (TypeError, ValueError) as exc:
                 return None, runtime_error_report(exc, context="conversation.thread.predecessor")
             if prior_error:

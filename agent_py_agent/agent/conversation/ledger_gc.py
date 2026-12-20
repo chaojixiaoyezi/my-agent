@@ -26,7 +26,7 @@ from .run_claim import detached_task_claim_scope_id
 from .store_claims import _FINISH_STATUSES, _read_claim_report, _stale_finished_claim, float_value
 from .store_io import safe_file_stem
 from .store_progress import _read_progress_policy_report
-from .store_threads import _binding_key
+from .store_threads import ThreadStore, _binding_key
 from .store_wake_quarantine_archive import (
     WAKE_QUARANTINE_ARCHIVE_AFTER_SECONDS,
     _archive_loose,
@@ -128,8 +128,13 @@ def settled_claim(store, path, current):
     # existing normal claim-retention path; do not authorize early unlink from partial evidence.
     if claim.get("reason") == "scheduled_job_due":
         return None
+    loader = (
+        store.threads.load_report_uncached
+        if isinstance(store.threads, ThreadStore)
+        else store.threads.load_report
+    )
     try:
-        thread, error = store.threads.load_report(thread_id)
+        thread, error = loader(thread_id)
     except (OSError, ValueError):
         return None
     if error is not None or thread is None or not _quiet(store, thread, current):
@@ -453,7 +458,12 @@ def ledger_gc_page(store, *, current, retention_seconds, cursor=None, max_items=
                 result['bytes'] += source_cost
                 if phase == 'threads' and name.endswith('.json') and _regular(path):
                     state.update(thread=name, scan=position, directory_complete=complete)
-                    thread, error = store.threads.load_report(path.stem)
+                    loader = (
+                        store.threads.load_report_uncached
+                        if isinstance(store.threads, ThreadStore)
+                        else store.threads.load_report
+                    )
+                    thread, error = loader(path.stem)
                     if error is not None or thread is None:
                         raise ValueError('gc_thread_unreadable')
                     remaining = max_items - result['items']

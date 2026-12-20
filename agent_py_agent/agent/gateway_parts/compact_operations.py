@@ -29,7 +29,7 @@ from ..conversation.compact_threshold_policy import (
 from ..conversation.model_execution_scope import selected_model_scope
 from ..conversation.models import THREAD_TASK_LINK_INACTIVE_STATUSES
 from ..conversation.run_claim import user_input_turn_on_lane
-from ..conversation.store_threads import IdleCompactActivityChanged
+from ..conversation.store_threads import IdleCompactActivityChanged, ThreadStore
 from ..io.bounded_directory import DirectoryCursor
 from ..local_storage.owner_read_index import OwnerReadIndex, pending_projection_changes
 from ..settings.config_layers import compact_idle_parameters
@@ -749,7 +749,12 @@ def _compact_snapshot(base_agent, pool, snapshot, cursor, now, *, scoped=False):
             if repair_thread is not None:
                 remaining -= 1
                 thread_id = repair_thread
-                row, error = store.threads.load_report(thread_id)
+                loader = (
+                    store.threads.load_report_uncached
+                    if isinstance(store.threads, ThreadStore)
+                    else store.threads.load_report
+                )
+                row, error = loader(thread_id)
                 report['checked'] += 1
                 if error or row is None:
                     report['failed'] += 1
@@ -777,7 +782,12 @@ def _compact_snapshot(base_agent, pool, snapshot, cursor, now, *, scoped=False):
                 continue
             thread_id = (store.storage.threads_dir / entry.name).stem
         checked_keys.add((key, thread_id))
-        row, error = store.threads.load_report(thread_id)
+        loader = (
+            store.threads.load_report_uncached
+            if isinstance(store.threads, ThreadStore)
+            else store.threads.load_report
+        )
+        row, error = loader(thread_id)
         report["checked"] += 1
         if error or row is None or row.owner_home and row.owner_home != key:
             if is_continuation:
