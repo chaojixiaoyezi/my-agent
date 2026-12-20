@@ -311,6 +311,12 @@ class HostCredentialUse:
     def __repr__(self) -> str:
         return "HostCredentialUse()"
 
+    @property
+    def is_subagent(self) -> bool:
+        from ..runtime_context import is_main_agent_run
+
+        return not is_main_agent_run(self._agent, self._params)
+
     def __reduce__(self):
         raise TypeError("HostCredentialUse is non-serializable")
 
@@ -539,7 +545,7 @@ class HostCredentialUse:
         if not self._armed:
             return None
         from ..capability.runtime_config_reload import capability_config_for_agent
-        from .task_credential_groups import select_space_credential
+        from .task_credential_groups import select_space_credential, subagent_credential_scope
 
         with self._bound_run_params() as current:
             if current is None:
@@ -548,15 +554,19 @@ class HostCredentialUse:
                 capability = capability_config_for_agent(self._agent)
                 if capability is None or not capability.im_task_credentials_enabled:
                     return None
-                return select_space_credential(self._agent, ('origin', credential_origin(url)), consumer='http',
-                                               authorize=False)
+                grant = None
+                if self.is_subagent:
+                    grant = subagent_credential_scope(self._agent, tool_approval_scope(self._agent, current.run_id))
+                selection = select_space_credential(self._agent, ('origin', credential_origin(url)), consumer='http',
+                                                    authorize=False, task_scope=grant)
+                return None if selection.status == 'not_granted' else selection
             except (AttributeError, KeyError, OSError, RuntimeError, TypeError, ValueError):
                 return None
 
     # LLM: 显式 credential_target（origin URL 或系统别名）在每次执行时从当前空间池重新解析；缺失/不可用直接结构化失败（fail fast），
     #   调用者身份与执行有效性在此核验，随后解密仍走原 __call__ 全部门。
     # 函数用途: 将 credential_target 解析为本空间当前凭据选择。
-    def resolve_space_target(self, target: str, *, consumer: str = 'shell') -> Any:
+    def resolve_space_target(self, target: str, *, consumer: str = 'shell', binding_source: str = 'command') -> Any:
         if not self._armed:
             raise CredentialInputError(
                 "CREDENTIAL_NOT_AUTHORIZED",
@@ -578,7 +588,7 @@ class HostCredentialUse:
                 scope = tool_approval_scope(self._agent, current.run_id)
                 selection, _ = scheduled_card_selection(self._agent, self.pre_script_authority, scope, target=target)
                 return selection
-            return require_space_credential(self._agent, target, consumer=consumer)
+            return require_space_credential(self._agent, target, consumer=consumer, binding_source=binding_source)
 
     # LLM: 只读当前空间池与监控声明，不授权、不解密；供隐式解析判断候选目标是否存在。
     # 函数用途: 读取当前计划运行所属监控声明的凭据目标列表（非计划运行返回空）。
@@ -588,6 +598,8 @@ class HostCredentialUse:
         with self._bound_run_params():
             try:
                 _task, run = current_consumer_run(self._agent)
+                if self.is_subagent and run.get('pre_script'):
+                    return []
                 targets = run.get('credential_targets')
                 return targets.copy() if isinstance(targets, list) else []
             except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
@@ -603,9 +615,13 @@ class HostCredentialUse:
             pool_member_rows,
             read_space_credential_rows,
             space_pool_scope,
+            subagent_credential_scope,
         )
 
-        with self._bound_run_params():
+        with self._bound_run_params() as current:
+            grant = None
+            if self.is_subagent:
+                grant = subagent_credential_scope(self._agent, tool_approval_scope(self._agent, current.run_id))
             try:
                 scope = space_pool_scope(self._agent)
                 if not scope:
@@ -615,7 +631,7 @@ class HostCredentialUse:
                 owner = asdict(owner_identity_from_config(self._agent.config))
                 submitted = [row for row in rows if row.get('access_scope') == scope and row.get('owner') == owner
                              and credential_was_submitted(row)]
-                members = pool_member_rows(home, owner, scope, submitted)
+                members = pool_member_rows(home, owner, scope, submitted, task_scope=grant)
             except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
                 return frozenset(), frozenset()
             return (frozenset(str(row['origin']) for row in members),
@@ -726,7 +742,9 @@ def classify_credential_exception(
         code = str(exc.code or "CREDENTIAL_INPUT_UNAVAILABLE")
         eff = str(exc.effect_outcome or effect_outcome)
         raw_stage = str(exc.stage or default_stage)
-        if code == "NETWORK_DISABLED":
+        if exc.diagnostic.get("reason") in {"target_not_granted", "binding_invalid"}:
+            next_action = exc.diagnostic["next_action"]
+        elif code == "NETWORK_DISABLED":
             next_action = "请确认本次脚本允许联网并取得网络授权后重试。离线运行请移除凭据和网络请求。"
         elif code == "TOOL_INVALID_ARGUMENTS":
             if tool_name == 'scripts':

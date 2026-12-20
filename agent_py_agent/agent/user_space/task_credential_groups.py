@@ -28,6 +28,68 @@ _RETIRED = frozenset({'revoked', 'cancelled', 'failed'})
 _MANAGEMENT = frozenset({'configure', 'update', 'revoke', 'share'})
 
 
+@dataclass(frozen=True)
+class SubagentCredentialScope:
+    """子执行只继承原任务的卡和本轮监控目标。兄弟执行填的卡不产生横向授权。"""
+
+    root_task_id: str
+    run_id: str
+    job_id: str
+    job_targets: frozenset[str]
+
+    def allows(self, row: dict) -> bool:
+        source = row.get('scope')
+        if (isinstance(source, dict) and source.get('root_task_id') == self.root_task_id
+                and source.get('run_id') in (self.root_task_id, self.run_id)):
+            return True
+        if _access_scope(row) == 'task':
+            return bool(self.job_id and row.get('job_id') == self.job_id)
+        return row['origin'] in self.job_targets or row.get('alias') in self.job_targets
+
+
+def subagent_credential_scope(agent, scope) -> SubagentCredentialScope | None:
+    if scope.agent_kind != 'subagent':
+        return None
+    from .task_credential_verification import current_consumer_run
+
+    task_id, run = current_consumer_run(agent)
+    if task_id != scope.root_task_id:
+        raise CredentialInputError('CREDENTIAL_TASK_NOT_ACTIVE', '子执行与原任务不一致，未使用凭据。请回到原聊天继续。',
+                                   stage='execution_scope')
+    # 先跑脚本的固定卡片另有本轮认领、代次和脚本校验，不把它变成后续子执行的通用授权。
+    targets = () if run.get('pre_script') else run.get('credential_targets', ())
+    return SubagentCredentialScope(scope.root_task_id, scope.run_id, run.get('job_id', ''), frozenset(targets))
+
+
+def require_task_reference(agent, scope, row, *, requested_ref=''):
+    grant = subagent_credential_scope(agent, scope)
+    if grant is not None and not grant.allows(row):
+        raise target_not_granted(requested_ref or row['credential_ref'], binding_source='reference', target_kind='credential_ref')
+
+
+def target_not_granted(target, *, binding_source, target_kind):
+    label = {'script': '脚本绑定的目标', 'explicit': '指定的目标', 'command': '命令所需的目标',
+             'reference': '指定的凭据引用'}[binding_source]
+    action = f'请原发起人在原聊天中决定是否授权本任务使用 {target}。确认后由主代理通过安全凭据卡或监控绑定完成授权。'
+    return CredentialInputError(
+        'CREDENTIAL_NOT_AUTHORIZED', f'当前子任务未获授权使用{label} {target}，未使用凭据、未启动执行。{action}',
+        stage='authorization', effect_outcome='not_started',
+        diagnostic={'reason': 'target_not_granted', 'target': target, 'target_kind': target_kind,
+                    'binding_source': binding_source, 'granted_to_task': False,
+                    'authorization_required_from': 'original_requester', 'authorization_channel': 'original_chat',
+                    'next_action': action},
+    )
+
+
+def invalid_task_binding(message, *, binding_source):
+    action = '请原发起人在原聊天中确认所需的凭据目标，由主代理核对绑定。'
+    return CredentialInputError(
+        'CREDENTIAL_BINDING_INVALID', f'{message}，未使用凭据、未启动执行。{action}', stage='authorization',
+        diagnostic={'reason': 'binding_invalid', 'binding_source': binding_source, 'next_action': action,
+                    'authorization_required_from': 'original_requester', 'authorization_channel': 'original_chat'},
+    )
+
+
 # LLM: 默认选择只在部署能力明确开启的群生效；启用群缺实时身份则失败而非降级发卡。
 #   飞书私聊与本机 local/main（含 TUI 发起）同为 owner 空间：带 URL 即 owner 池，不再看发起线程通道，保持 Feishu/TUI 对等。
 # 函数用途: 在原申请入口决定新凭据采用群共享、owner空间池还是原任务作用域，不写记录或发送卡片。
@@ -108,6 +170,7 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
         _denied('当前凭据调用已失效。')
     scope = tool_approval_scope(agent, str(current.run_id or current.task_id))
     actor, owner, chat = _context(agent, scope, require_enabled=False)
+    task_scope = subagent_credential_scope(agent, scope)
     origin = _origin(url) if url else ''
     if operation == 'find' and not origin:
         _denied('operation=find 需要完整的系统 url。')
@@ -122,13 +185,19 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
         except (KeyError, OSError, RuntimeError, TypeError, ValueError):
             continue
         signed_own_tasks.append(row)
-    active = _active_rows(rows)
+    active = _active_rows(rows, task_scope)
     active_combined_refs = {row['credential_ref'] for row in _active_rows([*rows, *signed_own_tasks])}
-    active_own_tasks = [row for row in signed_own_tasks if row['credential_ref'] in active_combined_refs]
+    active_own_tasks = [row for row in signed_own_tasks if row['credential_ref'] in active_combined_refs
+                        and (task_scope is None or task_scope.allows(row))]
     enabled = getattr(capability_config_for_agent(agent), 'im_group_shared_credentials_enabled', False) is True
+    if task_scope is not None:
+        # 群发现原本只验任务卡。子执行还须验证用于判断归属的共享卡签名。
+        match = ('origin', origin) if origin else None
+        rows = active = pool_member_rows(agent.home_paths.owner_home_dir, owner, 'group', active, match=match) if enabled else []
     usable_own_tasks = [
         row for row in active_own_tasks
-        if origin and row['origin'] == origin and _usable(row) and credential_usable_in_task(agent, row, scope)
+        if (origin or task_scope is not None) and (not origin or row['origin'] == origin)
+        and _usable(row) and credential_usable_in_task(agent, row, scope)
     ]
     own_scope_tasks = [
         row for row in active_own_tasks
@@ -153,10 +222,6 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
             row for row in rows
             if (not origin or row['origin'] == origin) and (not name or row.get('credential_name') == name)
         ]
-        visible_own_tasks = [
-            row for row in usable_own_tasks
-            if operation == 'find' and (not name or row.get('credential_name') == name)
-        ]
     else:
         own_present = bool(own_scope_tasks)
         candidates = (
@@ -172,11 +237,10 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
             if operation == 'list'
             else []
         )
-        visible_own_tasks = (
-            [row for row in own_scope_tasks if not name or row.get('credential_name') == name]
-            if operation == 'find'
-            else []
-        )
+    visible_own_tasks = [
+        row for row in (usable_own_tasks if enabled or task_scope is not None else own_scope_tasks)
+        if (operation == 'find' or task_scope is not None) and (not name or row.get('credential_name') == name)
+    ]
 
     selected_row = sorted(candidates, key=selection_key)[0] if candidates else None
     selected = selected_row['credential_ref'] if selected_row is not None else ''
@@ -188,6 +252,7 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
         _summary(
             row,
             actor.actor_id,
+            task_scope=task_scope,
             superseded=row['credential_ref'] not in active_refs,
             usable_override=enabled and row['credential_ref'] in active_refs and _usable(row),
         )
@@ -197,6 +262,7 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
         _summary(
             row,
             actor.actor_id,
+            task_scope=task_scope,
             superseded=row['credential_ref'] not in active_combined_refs,
             usable_override=(
                 row['credential_ref'] in active_combined_refs
@@ -208,7 +274,7 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
     ]
     result = {
         'credentials': group_entries + task_entries,
-        'shareable_credentials': [
+        'shareable_credentials': [] if task_scope is not None else [
             _summary(row, actor.actor_id)
             for row in _stable(all_rows)
             if enabled
@@ -235,7 +301,7 @@ def discover_group_credentials(agent, *, url='', name='', operation='list') -> d
         'group_sharing_enabled': enabled,
         'unreadable': getattr(all_rows, 'unreadable', 0),
     }
-    if operation == 'list':
+    if operation == 'list' and task_scope is None:
         result['ledger'] = _space_ledger(agent, owner, 'group' if enabled else '')
     return result
 
@@ -257,6 +323,7 @@ def discover_owner_credentials(agent, *, url: str = '', name: str = '', operatio
     if not _scope_is_current(agent, scope):
         _denied('当前凭据调用已失效。')
     channel, actor_id = approval_recipient(agent, scope)
+    task_scope = subagent_credential_scope(agent, scope)
     owner = asdict(owner_identity_from_config(agent.config))
     origin = _origin(url) if url else ''
     if operation == 'find' and not origin:
@@ -326,8 +393,8 @@ def discover_owner_credentials(agent, *, url: str = '', name: str = '', operatio
             owner_rows.append(row)
     from .task_credentials import credential_public_view, credential_usable_in_task
 
-    active = _active_rows(owner_rows)
-    active_combined = _active_rows([*owner_rows, *[r for r in task_rows if r.get('origin')]])
+    active = _active_rows(owner_rows, task_scope)
+    active_combined = _active_rows([*owner_rows, *[r for r in task_rows if r.get('origin')]], task_scope)
     active_refs = {r['credential_ref'] for r in active}
     active_all_refs = {r['credential_ref'] for r in active_combined}
     own = _own_rows(active, actor_id, origin or None)
@@ -360,7 +427,7 @@ def discover_owner_credentials(agent, *, url: str = '', name: str = '', operatio
     ]
     usable_candidates = [*usable_owner, *usable_task]
     visible = [
-        r for r in owner_rows
+        r for r in (active if task_scope is not None else owner_rows)
         if (not origin or r.get('origin') == origin)
         and (not name or r.get('credential_name') == name)
     ]
@@ -377,7 +444,9 @@ def discover_owner_credentials(agent, *, url: str = '', name: str = '', operatio
             else ('own_unavailable' if own_present else 'none')
         )
     )
-    if operation == 'list':
+    if task_scope is not None:
+        task_visible = usable_task
+    elif operation == 'list':
         task_visible = [
             r for r in task_rows
             if (not origin or r.get('origin') == origin)
@@ -402,7 +471,7 @@ def discover_owner_credentials(agent, *, url: str = '', name: str = '', operatio
         superseded = r['credential_ref'] not in active_all_refs if r.get('origin') else False
         task_usable = not superseded and _usable(r) and credential_usable_in_task(agent, r, scope)
         task_entries.append({
-            **_summary(r, actor_id, superseded=superseded, usable_override=task_usable),
+            **_summary(r, actor_id, task_scope=task_scope, superseded=superseded, usable_override=task_usable),
             'submitted_at': r.get('submitted_at'),
             **{
                 key: value
@@ -415,7 +484,7 @@ def discover_owner_credentials(agent, *, url: str = '', name: str = '', operatio
         superseded = r['credential_ref'] not in active_refs
         owner_usable = not superseded and _usable(r)
         owner_entries.append({
-            **_summary(r, actor_id, superseded=superseded, usable_override=owner_usable),
+            **_summary(r, actor_id, task_scope=task_scope, superseded=superseded, usable_override=owner_usable),
             'submitted_at': r.get('submitted_at'),
             'expires_at': r.get('ready_expires_at', r.get('expires_at')),
         })
@@ -445,7 +514,7 @@ def discover_owner_credentials(agent, *, url: str = '', name: str = '', operatio
         ),
         'credentials': owner_entries + task_entries,
     }
-    if operation == 'list':
+    if operation == 'list' and task_scope is None:
         result['ledger'] = _space_ledger(agent, owner, 'owner')
     return result
 
@@ -593,9 +662,10 @@ def _superseded(rows):
 
 # LLM: 统一用空间池的替换/轮换判定排除已退役记录，环路失败关闭（成员全部退役）而不是抛出阻断整个池。
 # 函数用途: 返回本次集合中仍为当前的记录。
-def _active_rows(rows):
+def _active_rows(rows, task_scope=None):
+    # 先算完整替换关系再收窄，隐藏的新卡不能让旧卡重新生效。
     retired = _superseded(rows)
-    return [row for row in rows if row['credential_ref'] not in retired]
+    return [row for row in rows if row['credential_ref'] not in retired and (task_scope is None or task_scope.allows(row))]
 
 
 # LLM: 请求row的身份/代次/状态/密文必须仍等于原记录；旧handle可已revoked但不能伪造scope/代次来跨群定位，也不复活旧密文。
@@ -674,7 +744,7 @@ def _origin(url):
 
 # LLM: 只投影明确公开的标量；名称属于用户非秘密标签，其余任意metadata不透传；认证方式仅放行已知枚举，未知记录标unknown。
 # 函数用途: 为群成员展示引用、origin、可用状态、认证方式与本人/管理资格，不暴露账号或密文。
-def _summary(row, actor_id, *, superseded=False, usable_override=None):
+def _summary(row, actor_id, *, task_scope=None, superseded=False, usable_override=None):
     name = row.get('credential_name', '')
     usable = (
         bool(usable_override)
@@ -682,6 +752,7 @@ def _summary(row, actor_id, *, superseded=False, usable_override=None):
         else (_access_scope(row) == 'group' and not superseded and _usable(row))
     )
     return {'credential_ref': row['credential_ref'], 'access_scope': _access_scope(row), 'origin': row['origin'],
+        **({'alias': row['alias']} if task_scope is not None and row.get('alias') else {}),
         'name': name[:128] if isinstance(name, str) else '',
         'status': row.get('status') if row.get('status') in ('pending', 'ready', 'expired', 'revoked', 'cancelled', 'failed') else 'unknown',
         'verification_status': row.get('verification_status') if row.get('verification_status') in ('unverified', 'verified', 'rejected') else 'unknown',
@@ -812,7 +883,7 @@ def credential_was_submitted(row) -> bool:
 
 # LLM: 群行须属本群且schema原样，个人行须v2；签名用宿主现有交互密钥核验，不创建密钥。坏签名只是不入池。
 # 函数用途: 从空间全部记录中筛出属于当前池的、身份可核验的记录。
-def pool_member_rows(owner_home, owner: dict, pool_scope: str, rows, *, match=None) -> list[dict]:
+def pool_member_rows(owner_home, owner: dict, pool_scope: str, rows, *, match=None, task_scope=None) -> list[dict]:
     from .task_credential_forms import verify_credential_row_signature_for_home
 
     members = []
@@ -822,6 +893,8 @@ def pool_member_rows(owner_home, owner: dict, pool_scope: str, rows, *, match=No
         if match is not None and not _matches(row, *match):
             continue
         if not isinstance(row.get('origin'), str) or not row['origin']:
+            continue
+        if task_scope is not None and not task_scope.allows(row):
             continue
         if pool_scope == 'owner' and row.get('schema_version') != 'task_credential.v2':
             continue
@@ -1004,7 +1077,8 @@ def _replacement_alias(members, replaced, reference, now):
 # LLM: 只读当前owner目录；authorize=False 仅用于随后必经原授权门（web_fetch认证器）的预选，避免重复成员REST。
 # 函数用途: 按R4顺序为目标(origin或别名)选择本空间当前可用凭据，并触发去重的到期提醒。
 def select_space_credential(agent, target, *, consumer='any', explicit_ref='', authorize=True, scope=None,
-                            notify_expiry=True, require_origin='', now=None) -> SpaceCredentialSelection:
+                            notify_expiry=True, require_origin='', now=None,
+                            task_scope: SubagentCredentialScope | None = None) -> SpaceCredentialSelection:
     kind, value = target if isinstance(target, tuple) else parse_credential_target(target)
     pool_scope = space_pool_scope(agent)
     if not pool_scope:
@@ -1022,8 +1096,12 @@ def select_space_credential(agent, target, *, consumer='any', explicit_ref='', a
             members = pool_member_rows(home, owner, pool_scope, candidates)
         else:
             members = pool_member_rows(home, owner, pool_scope, rows, match=('origin', require_origin or value))
-    submitted = [row for row in members if _matches(row, kind, value) and credential_was_submitted(row)]
+    # 只收窄可选记录，下面仍用完整的同源成员判断旧卡是否退役。
+    submitted = [row for row in members if _matches(row, kind, value) and credential_was_submitted(row)
+                 and (task_scope is None or task_scope.allows(row))]
     if not submitted:
+        if task_scope is not None and value not in task_scope.job_targets:
+            return SpaceCredentialSelection('not_granted', kind, value, pool_scope)
         foreign = any(row.get('owner') != owner and _matches(row, kind, value) for row in rows)
         return SpaceCredentialSelection('missing', kind, value, pool_scope, origin=value if kind == 'origin' else '',
                                         unavailable_reason='foreign' if foreign else 'missing',
@@ -1036,7 +1114,7 @@ def select_space_credential(agent, target, *, consumer='any', explicit_ref='', a
     if kind == 'alias' and not current:
         sample = next((row for row in submitted if row['credential_ref'] == explicit_ref), None)
         sample = sample or min(submitted, key=selection_key)
-        alias = _replacement_alias(members, replaced, sample['credential_ref'], now)
+        alias = _replacement_alias(members, replaced, sample['credential_ref'], now) if task_scope is None else ''
         return SpaceCredentialSelection('replaced', kind, value, pool_scope, origin=sample['origin'], alias=alias)
     usable = [row for row in current if credential_row_usable(row, now=now, consumer=consumer)]
     if notify_expiry:
@@ -1113,9 +1191,14 @@ def space_credential_error(selection: SpaceCredentialSelection, *, stage='creden
 
 # LLM: 解析失败一律抛结构化错误，调用方据此 fail-fast；成功只返回宿主记录，引用之外的字段不得交给模型。
 # 函数用途: 将显式 credential_target 解析成本空间当前应使用的凭据记录。
-def require_space_credential(agent, target, *, consumer='any', explicit_ref='', authorize=True, scope=None):
+def require_space_credential(agent, target, *, consumer='any', explicit_ref='', authorize=True, scope=None,
+                             binding_source='command'):
+    if scope is None:
+        scope = _current_scope(agent)
     selection = select_space_credential(agent, target, consumer=consumer, explicit_ref=explicit_ref,
-                                        authorize=authorize, scope=scope)
+                                        authorize=authorize, scope=scope, task_scope=subagent_credential_scope(agent, scope))
+    if selection.status == 'not_granted':
+        raise target_not_granted(selection.target, binding_source=binding_source, target_kind=selection.target_kind)
     if selection.status != 'selected':
         raise space_credential_error(selection)
     return selection
@@ -1208,8 +1291,18 @@ def resolve_execution_credential(credential_use, *, explicit_target=None, texts=
         return selection, _execution_facts(selection, explicit_target, auto=False)
     if not consumption_declared:
         return None, None
-    pool_origins, pool_aliases = credential_use.space_targets()
     text_origins = origins_in_texts(texts)
+    if credential_use.is_subagent:
+        # 命令已指明站点时直接核验，不能因它未获授权而改用任务里的另一张卡。
+        targets = text_origins or credential_use.job_credential_targets()
+        if not targets:
+            targets = credential_use.space_targets()[0]
+        if len(targets) != 1:
+            raise invalid_task_binding('命令需要凭据，当前任务无法唯一确定目标', binding_source='command')
+        target = next(iter(targets))
+        selection = credential_use.resolve_space_target(target, consumer=consumer)
+        return selection, _execution_facts(selection, target, auto=True)
+    pool_origins, pool_aliases = credential_use.space_targets()
     job_targets = list(credential_use.job_credential_targets() or ())
     candidates: list[str] = [origin for origin in text_origins if origin in pool_origins]
     if not candidates:

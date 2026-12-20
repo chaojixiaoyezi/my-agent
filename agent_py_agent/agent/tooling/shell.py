@@ -2963,14 +2963,12 @@ def _resolve_shell_space_credential(tool, params, command, context):
         selection, facts = resolve_execution_credential(
             cred_use, explicit_target=explicit, texts=(command,), consumption_declared=declared, consumer="shell")
     except CredentialInputError as exc:
-        envelope_extra = {"credential_space": {**exc.diagnostic, "message": str(exc)}} if exc.diagnostic.get("reason") else {}
-        outcome = _shell_credential_prestart_error(
+        return _shell_credential_prestart_error(
             tool.model_spec.name, error_code=exc.code,
             failure_stage="validation" if exc.code == "TOOL_INVALID_ARGUMENTS" else "authorization",
-            message=str(exc), next_action=str(exc.diagnostic.get("card_guidance") or str(exc)),
+            message=str(exc), next_action=exc.diagnostic.get("next_action") or exc.diagnostic.get("card_guidance") or str(exc),
+            credential_space=exc.diagnostic,
             field_name="credential_target")
-        outcome.result_envelope.update(envelope_extra)
-        return outcome
     if selection is None:
         return None
     return selection.credential_ref, facts
@@ -3017,6 +3015,7 @@ def _shell_credential_prestart_error(
     next_action: str,
     field_name: str = "",
     credential_ref: str = "",
+    credential_space: dict | None = None,
 ) -> ToolHandlerOutcome:
     from ..user_space.task_credential_material import build_credential_telemetry
 
@@ -3042,6 +3041,10 @@ def _shell_credential_prestart_error(
         ),
         "process": {"status": "not_started", "reason": error_code.lower()},
     }
+    if credential_space and credential_space.get("reason"):
+        envelope["credential_space"] = {**credential_space, "message": message}
+        if credential_space["reason"] in {"target_not_granted", "binding_invalid"}:
+            err_payload["credential_space"] = envelope["credential_space"]
     return ToolHandlerOutcome(
         tool_name,
         False,
@@ -3176,6 +3179,8 @@ def _execute_credentialed_shell_command(
     except BaseException as auth_exc:
         if isinstance(auth_exc, (KeyboardInterrupt, SystemExit)):
             raise
+        from ..user_space.task_credential_storage import CredentialInputError
+
         classified = classify_credential_exception(
             auth_exc,
             tool_name=tool.model_spec.name,
@@ -3190,6 +3195,7 @@ def _execute_credentialed_shell_command(
             message=classified["message"],
             next_action=classified["next_action"],
             credential_ref=cred_ref,
+            credential_space=auth_exc.diagnostic if isinstance(auth_exc, CredentialInputError) else None,
         )
 
     sandbox_write_roots, sandbox_read_roots, sandbox_protected_paths = sandbox_roots

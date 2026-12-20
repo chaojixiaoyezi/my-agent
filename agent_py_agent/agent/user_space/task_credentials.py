@@ -1086,6 +1086,10 @@ def authorized_credential_material(
                 stage='authorization',
                 effect_outcome='not_started',
             ) from None
+        if consumer == 'shell':
+            from .task_credential_groups import require_task_reference
+
+            require_task_reference(agent, scope, initial_row)
         lookup_url = target_url if consumer != 'shell' else (initial_row.get('origin') or '')
         try:
             if initial_row.get('access_scope') != 'group':
@@ -1107,6 +1111,9 @@ def authorized_credential_material(
                 )
             observed = _credential_for_use(agent, reference, scope, lookup_url)
             assert_credential_record_signature(agent, observed)
+            if consumer == 'shell' and observed['reference'] != initial_row['reference']:
+                # 旧引用轮换后只能交付本任务也获准使用的后继，回执只提调用者传入的引用。
+                require_task_reference(agent, scope, observed, requested_ref=reference)
         except ValueError as exc:
             raise _map_credential_use_error(exc) from None
     if expected_generation is not None and observed.get('generation', 1) != expected_generation:
@@ -1308,7 +1315,12 @@ def _assert_credential_scope(agent, row, scope, url, *, require_ready=True, oper
         raise CredentialValidationError('凭据不属于此调用或接口，credential_ref 对应的记录版本无效，请重新申请。')
     if require_ready and (row.get('verification_status') == 'rejected' or row.get('status')!='ready' or credential_ready_expired(row, now=time.time())):
         raise _CredentialUnavailableError('凭据未就绪、已过期或已撤销，请用 operation=status 核对 credential_ref。')
-    from .task_credential_groups import group_credential_access
+    from .task_credential_groups import group_credential_access, require_task_reference
+    if scope.agent_kind == 'subagent' and operation in ('status', 'revoke', 'configure'):
+        from .task_credential_forms import assert_credential_record_signature
+
+        assert_credential_record_signature(agent, row)
+        require_task_reference(agent, scope, row)
     if group_credential_access(agent, row, scope, operation=operation):
         return
     if row.get('access_scope') == 'owner':
