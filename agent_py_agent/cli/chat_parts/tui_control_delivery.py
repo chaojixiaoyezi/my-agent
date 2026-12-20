@@ -537,7 +537,10 @@ class TuiControlOperationReconciler:
             and result.delivery_status == "accepted"
             and bool(operation_id)
         )
-        if retry_saved and notice and not entry.retry_notice_sent:
+        if (retry_saved and entry.command_kind == "stop" and not entry.operation_id and operation_id
+                and result.ok and result.control_state in {"prepared", "executing"} and result.message):
+            self.on_error(ControlRetryNotice(result.message))
+        elif retry_saved and notice and not entry.retry_notice_sent:
             self.on_error(ControlRetryNotice(notice))
         elif retry_saved and attempts == 1 and not stop_delivery_confirmed:
             self.on_error(RuntimeError("控制确认尚未收到，已安排退避重试。"))

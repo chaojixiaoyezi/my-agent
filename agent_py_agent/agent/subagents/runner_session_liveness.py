@@ -74,6 +74,28 @@ def runner_session_matches_stop(task: object, session: dict) -> bool:
             and all(previous.get(key) == session.get(key) for key in fields))
 
 
+def cancelled_runner_accepts_exit(task, session: dict) -> bool:
+    """仅准原 worker 在取消后提交退出，不用于授予中断或进程信号权限。"""
+    if isinstance(task, dict):
+        attrs, run_id, active = task["attributes"], task["id"], task["runner_active_attempt_id"]
+    else:
+        attrs, run_id, active = task.attributes, task.id, task.runner_active_attempt_id
+    if "cancel_subagents" in attrs:
+        return runner_session_matches_stop(task, session)
+    # worker 先观察到整树栅栏并自行写成 CANCELLED 时，没有控制方的 stop_receipt。
+    # 必须仍是原任务的同一受管执行轮、同一未退出会话。后继轮及已结会话均不接受迟到的写入。
+    previous = attrs.get("runner_session")
+    authority = attrs.get("runtime_authority")
+    fields = ("session_id", "run_id", "attempt_id", "launch_id", "worker_pid", "worker_birth_token",
+              "process_epoch", "started_at", "in_process", "schema_version")
+    return (not active and isinstance(previous, dict) and previous.get("status") == "running"
+            and isinstance(authority, dict) and bool(session.get("attempt_id"))
+            and authority.get("attempt_id") == session["attempt_id"] and session.get("run_id") == run_id
+            and session.get("schema_version") == "runner_session_pool.v1" and bool(session.get("session_id"))
+            and all(key in session and key in previous and type(previous[key]) is type(session[key])
+                    and previous[key] == session[key] for key in fields))
+
+
 def _fresh_window_seconds(session: dict) -> float:
     try:
         interval = float(session.get("interval_seconds") or 0.0)

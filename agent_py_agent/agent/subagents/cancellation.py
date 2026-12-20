@@ -673,9 +673,9 @@ def _log_unconfirmed_stops(failed):
 # LLM: 逐项异常只记入失败，不中断其它停止项；共享宿主不发信号，独占 runner 升级后仍活或身份不明必须失败。
 # 函数用途: 清理一组已冻结的子代理停止项（资源与 runner），把报告与失败项追加到调用方的列表。
 def _cleanup_frozen_stops(stops, *, reports: list, failed: list) -> None:
-    for stop in stops:
+    def cleanup(stop):
         report = dict(stop.report)
-        failures_before = len(failed)
+        failed = []
         try:
             report["resources"] = process_resources.cleanup_process_stop(stop.resources) if stop.resources is not None else {"status": "not_requested"}
             if report["resources"].get("background_confirmed") is False:
@@ -698,7 +698,10 @@ def _cleanup_frozen_stops(stops, *, reports: list, failed: list) -> None:
             elif runner_status == "cooperative_requested":
                 if (not authority_absent and pid_report.get("host_exited") is False
                         and pid_report.get("identity_confirmed") is True):
-                    pid_report.update(escalate_exclusive_runner_stop(stop.runner))
+                    if len(stops) == 1:
+                        pid_report.update(escalate_exclusive_runner_stop(stop.runner))
+                    else:
+                        pid_report.update((yield from cancellation_hosts.runner_stop_steps(stop.runner)))
                 if pid_report.get("host_exited") is not True:
                     failed.append({
                         "run_id": report["run_id"], "cancellation_attempted": True,
@@ -732,7 +735,7 @@ def _cleanup_frozen_stops(stops, *, reports: list, failed: list) -> None:
                 failure["error_code"] = "RUNNER_WORKER_EXIT_UNCONFIRMED"
                 report["pid_report"] = {**stop.runner.report, "host_exited": False, "identity_confirmed": False}
             failed.append(failure)
-        if stop.confirm_cleanup is not None and "cancel_status" in report and len(failed) == failures_before:
+        if stop.confirm_cleanup is not None and "cancel_status" in report and not failed:
             try:
                 pty = (report.get("resources") or {}).get("pty") or {}
                 if pty.get("status") not in {None, "not_selected"}:
@@ -742,7 +745,11 @@ def _cleanup_frozen_stops(stops, *, reports: list, failed: list) -> None:
                     stop.confirm_cleanup()
             except Exception as exc:
                 failed.append(_failure(str(report["run_id"]), exc, "subagent_stop.confirm_cleanup"))
+        return report, failed
+
+    for report, failures in cancellation_hosts.finish_runner_stops(cleanup(stop) for stop in stops):
         reports.append(report)
+        failed.extend(failures)
 
 
 def _orphan_stop_identity(task: SubAgentTask, authority: dict) -> dict:

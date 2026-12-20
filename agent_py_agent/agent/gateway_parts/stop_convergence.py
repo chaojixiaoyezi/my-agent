@@ -500,6 +500,7 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
     roots: set[str] = set()
     turns: set[tuple[str, str]] = set()
     turn_claims = {}
+    foreground_claims = {}
     processes: set[str] = set()
     running = []
     thread_ids: list[str] = []
@@ -535,6 +536,8 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
             if error:
                 inventory_errors["claim_inventory"] = "original_claim_unreadable"
             if _claim_is_current(claim, thread_id):
+                if claim.get("reason") == "gateway_foreground_turn":
+                    foreground_claims[thread_id] = claim.get("task_id")
                 authority = claim.get("runtime_authority")
                 turn_id = authority.get("invocation_run_id") if isinstance(authority, dict) else None
                 if isinstance(turn_id, str) and turn_id:
@@ -542,7 +545,8 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
                     target = _background_target(store, claim, thread_id)
                     if target is not None and target.turn_id == turn_id:
                         turn_claims[turn_id] = _stop_claim_reference(target, target.task_id)
-        if thread_ids:
+        wide = scope.metadata.get("stop_scope") == "session" or scope.metadata.get("target_thread_id")
+        if thread_ids and (wide or not (_steer_expected_turn_id(scope) or expected)):
             owner_home = str(Path(str(owner.home_paths.owner_home_dir)).expanduser().resolve(strict=False))
             running, errors = list_running_background_processes(background_store_root(owner_home, owner_home))
             complete = complete and not errors
@@ -577,7 +581,7 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
         with _fence_observation(manifest, "resolve_owner"):
             owner = _request_agent_for_scope(agent, scope)
             with stop_targets_scope(manifest):
-                _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, selected)
+                _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, selected, foreground_claims)
         if len(roots) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
             _note_fence_failure(manifest, "root_limit", "target_limit")
         manifest["stop_attempts"] = [list(row) for row in sorted(roots)[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS]]
@@ -726,7 +730,7 @@ def _fence_observation(manifest, stage):
         _note_fence_failure(manifest, stage, getattr(exc, "sqlite_errorname", None) or type(exc).__name__)
 
 
-def _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, selected):
+def _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, selected, foreground_claims):
     from dataclasses import replace
 
     from .control_service import (
@@ -780,8 +784,14 @@ def _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, sele
         scoped = replace(scope, metadata={**scope.metadata, "selected_stop_thread_id": thread})
         target = active = None
         bound_tasks = set()
-        with _fence_observation(manifest, "execution_lookup"):
-            target, active = resolve_execution_control(agent, paths, scoped)
+        live = by_thread.get(thread, [])
+        # 唯一前台原件与本轮已核的 claim 一致时，直接走下方的请求绑定。发布时仍复核终态、归属和代次。
+        direct = (not wide and "expected_execution" not in scope.metadata and len(live) == 1
+                  and foreground_claims.get(thread) == f"gateway:{_record_id(live[0])}"
+                  and not live[0].payload.get("system_task") and not _request_is_detached(live[0]))
+        if not direct:
+            with _fence_observation(manifest, "execution_lookup"):
+                target, active = resolve_execution_control(agent, paths, scoped)
         if target and active and (bind_execution_scope(scoped, target) or rebind_stop_to_original_request(scoped, target)):
             if target.kind == "request" and target.turn_id in requests:
                 selected.add(target.turn_id)
@@ -799,7 +809,6 @@ def _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, sele
                         manifest["stop_roots"].append(binding["task_id"])
         if "expected_execution" in scope.metadata or (target and active and not wide):
             continue
-        live = by_thread.get(thread, [])
         if wide or len(live) == 1:
             for record in live:
                 selected.add(_record_id(record))
@@ -2756,12 +2765,8 @@ def restore_stop_obligation(paths, operation_id: str, *, noted_at: float | None 
     return restored
 
 
-def stop_handoff_available(paths, receipt, *, backlogged: bool = False) -> bool:
-    from .http_lanes import http_lane_queued_requests, stop_handoff_allowed
-
-    # 原清单落盘和首送期间也可能开始排队。同 ID 重放可沿同一义务让出工位。
-    if not stop_handoff_allowed.get() and not backlogged and not http_lane_queued_requests():
-        return False
+def stop_handoff_available(paths, receipt) -> bool:
+    # 回执冻结了原代，有运行中的收尾车道且义务可发现时即可交接。
     key = _root_key(paths)
     with _LOCK:
         if not _WAKERS.get(key):
@@ -2840,18 +2845,31 @@ def register_stop_obligation_waker(paths, callback: Callable[[], object]) -> Cal
 #   返回按到期先后排的至多一页 operation_id，以及距下一条未到期义务的秒数（账空时 None）。
 # 函数用途: 取停止义务里已到期的有界工作页。
 def due_stop_obligations(paths, *, now: float | None = None) -> tuple[list[str], float | None]:
+    page, wait = _due_stop_page(paths, now)
+    return [operation_id for operation_id, _ in page], wait
+
+
+def due_stop_batches(paths):
+    """同一页只取一次。新登记的停止优先发布原代栅栏，已首送的按原顺序清理和核证。"""
+    page, wait = _due_stop_page(paths, None)
+    fresh, pending = [], []
+    for operation_id, record in page:
+        (pending if record["checks"] else fresh).append(operation_id)
+    return fresh, pending, wait
+
+
+def _due_stop_page(paths, now):
     directory = _obligation_directory(paths)
     key = _root_key(paths)
     with _LOCK:
         index = _INDEXES.setdefault(key, _ObligationIndex())
         if index.changed or index.changed_targets:
             _rouse_quiet_records(index, time.time() if now is None else now)
-    page, wait = index.page(
+    return index.page(
         _LOCK, directory, names=_obligation_names, read=_new_obligation_record,
         field="next_check_at", limit=_STOP_OBLIGATION_PAGE_RECORDS, clock=time.time, now=now,
         suffix=".json", due_on_discovery=True,
     )
-    return [operation_id for operation_id, _ in page], wait
 
 
 def _new_obligation_record(path, operation_id, current):
