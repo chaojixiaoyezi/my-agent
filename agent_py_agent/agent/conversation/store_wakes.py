@@ -31,7 +31,7 @@ from .models import (
     WakeSignal,
     new_id,
 )
-from .store_index import ScanIndex
+from .store_index import ScanIndex, _OrderedScanSnapshot
 from .store_io import (
     now,
     unlink_quietly,
@@ -625,6 +625,7 @@ class WakeStore:
             sweep = directory not in self._orphan_lock_swept_dirs
             self._orphan_lock_swept_dirs.add(directory)
         observer = _discard_orphan_lock_entry if sweep else None
+        scan_snapshot: _OrderedScanSnapshot | None = None
         if thread_id:
             paths, use_index = selected_paths(
                 self.storage.indexes, index, directory, thread_id, _read_wake_signal_entry,
@@ -632,7 +633,7 @@ class WakeStore:
             )
         else:
             paths = index.ordered_paths(directory, "*.json", on_entry=observer)
-            use_index = self.storage.indexes.usable(
+            use_index, scan_snapshot = self.storage.indexes.usable_snapshot(
                 index, key=f"wake:{kind}", directory=directory, pattern="*.json",
             )
         if use_index and tier_limits is not None:
@@ -642,6 +643,7 @@ class WakeStore:
                 paths,
                 thread_id=thread_id,
                 tier_limits=tier_limits,
+                scan_snapshot=scan_snapshot,
             )
         return self._pending_kind_full_scan(
             index,
@@ -727,6 +729,7 @@ class WakeStore:
         *,
         thread_id: str,
         tier_limits: tuple[int, int],
+        scan_snapshot: _OrderedScanSnapshot | None = None,
     ) -> tuple[list[WakeSignal], list[dict[str, Any]]]:
         allowed = {path.name for path in paths} if thread_id else None
         to_verify, scan_token, steady = index.prepare_ordered_scan(
@@ -734,6 +737,7 @@ class WakeStore:
             _wake_order_projection,
             directory=directory,
             full_directory=not thread_id,
+            snapshot=scan_snapshot,
         )
         if to_verify is None:
             return self._pending_kind_full_scan(
@@ -768,7 +772,9 @@ class WakeStore:
                     index, path, raw_reads=raw_reads,
                 )
         if not thread_id and not steady:
-            if not index.note_ordered_scan_complete(directory, uncached_names, scan_token):
+            if not index.note_ordered_scan_complete(
+                directory, uncached_names, scan_token, snapshot=scan_snapshot
+            ):
                 return self._pending_kind_full_scan(
                     index,
                     paths,

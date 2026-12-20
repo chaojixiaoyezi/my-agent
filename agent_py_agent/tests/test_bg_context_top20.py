@@ -698,3 +698,234 @@ def test_cross_process_replace_after_rank20_promotes_into_top20_or_reports_error
     }
     assert refreshed_errors == expected_errors
 
+
+def test_concurrent_interleaved_scan_and_stamp_never_misses_front_wake(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    root = tmp_path / "conversations"
+    store = ConversationStore(root)
+    t0, t1 = _create_threads(store, channel="internal", count=2)
+
+    urgent_paths: list[Path] = []
+    for idx in range(25):
+        urgent_paths.append(
+            _write_synthetic_wake(
+                root,
+                kind="urgent",
+                wake_id=f"wake-u-{idx:03d}",
+                thread_id=t0.thread_id if idx == 22 else t1.thread_id,
+                created_at=100.0 + float(idx),
+            )
+        )
+
+    # 先预热一次索引，再改写第 25 名触发一次非稳态扫描。
+    warm_signals, warm_errors = store.wakes.pending_report(limit=_LIMIT_COUNT)
+    assert not warm_errors
+    assert len(warm_signals) == _LIMIT_COUNT
+
+    tail_payload = json.loads(urgent_paths[24].read_text(encoding="utf-8"))
+    tail_payload["created_at"] = 124.5
+    _atomic_replace_text(
+        urgent_paths[24],
+        json.dumps(tail_payload, ensure_ascii=False, sort_keys=True),
+    )
+
+    urgent_index = store.storage.indexes.get("wake:urgent")
+    orig_note_complete = store_index.ScanIndex.note_ordered_scan_complete
+    orig_prepare = store_index.ScanIndex.prepare_ordered_scan
+
+    a_before_stamp = threading.Event()
+    allow_a_stamp = threading.Event()
+    b_entered_prepare = threading.Event()
+    allow_b_finish = threading.Event()
+    thread_ids: dict[str, int] = {}
+
+    def hooked_note_complete(self, *args, **kwargs):
+        if self is urgent_index and threading.get_ident() == thread_ids.get("A"):
+            a_before_stamp.set()
+            assert allow_a_stamp.wait(timeout=5.0)
+        return orig_note_complete(self, *args, **kwargs)
+
+    def hooked_prepare(self, *args, **kwargs):
+        if self is urgent_index and threading.get_ident() == thread_ids.get("B"):
+            b_entered_prepare.set()
+            assert allow_b_finish.wait(timeout=5.0)
+        return orig_prepare(self, *args, **kwargs)
+
+    results: dict[str, Any] = {}
+    errors_caught: list[BaseException] = []
+
+    def run_thread_a() -> None:
+        thread_ids["A"] = threading.get_ident()
+        try:
+            results["A"] = store.wakes.pending_report(limit=_LIMIT_COUNT)
+        except BaseException as exc:
+            errors_caught.append(exc)
+
+    def run_thread_b() -> None:
+        thread_ids["B"] = threading.get_ident()
+        try:
+            results["B"] = store.wakes.pending_report(limit=_LIMIT_COUNT)
+        except BaseException as exc:
+            errors_caught.append(exc)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_index.ScanIndex, "note_ordered_scan_complete", hooked_note_complete)
+        patch.setattr(store_index.ScanIndex, "prepare_ordered_scan", hooked_prepare)
+
+        thread_a = threading.Thread(target=run_thread_a, name="wake-scan-A")
+        thread_a.start()
+        assert a_before_stamp.wait(timeout=5.0)
+
+        # 线程 A 已扫完旧版本并停在盖章前；此时把第 23 名提升到队首（created_at=1.0）。
+        front_payload = json.loads(urgent_paths[22].read_text(encoding="utf-8"))
+        front_payload["created_at"] = 1.0
+        _atomic_replace_text(
+            urgent_paths[22],
+            json.dumps(front_payload, ensure_ascii=False, sort_keys=True),
+        )
+
+        # 线程 B 完成新目录列表与 usable 探测后停在 prepare_ordered_scan，再放行线程 A 盖章。
+        thread_b = threading.Thread(target=run_thread_b, name="wake-scan-B")
+        thread_b.start()
+        assert b_entered_prepare.wait(timeout=5.0)
+
+        allow_a_stamp.set()
+        thread_a.join(timeout=5.0)
+        assert not thread_a.is_alive()
+
+        allow_b_finish.set()
+        thread_b.join(timeout=5.0)
+        assert not thread_b.is_alive()
+
+    assert not errors_caught
+    expected_rows, expected_errors = _full_scan_reference(root, limit=_LIMIT_COUNT)
+    assert expected_rows[0]["wake_signal_id"] == "wake-u-022"
+    assert expected_rows[0]["created_at"] == 1.0
+
+    # 交错结束后，下一次读取绝不能因为线程 A 的旧盖章而漏掉队首的 wake-u-022。
+    after_signals, after_errors = store.wakes.pending_report(limit=_LIMIT_COUNT)
+    assert after_errors == expected_errors
+    assert after_signals[0].wake_signal_id == "wake-u-022"
+    assert after_signals[0].created_at == 1.0
+    assert [item.to_dict() for item in after_signals] == expected_rows
+
+
+def test_directory_replacement_and_inode_reuse_see_new_content(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "conversations"
+    store = ConversationStore(root)
+    t0, t1 = _create_threads(store, channel="internal", count=2)
+
+    urgent_dir = root / "wake_queue" / "urgent"
+    for idx in range(25):
+        _write_synthetic_wake(
+            root,
+            kind="urgent",
+            wake_id=f"wake-u-{idx:03d}",
+            thread_id=t0.thread_id if idx == 22 else t1.thread_id,
+            created_at=100.0 + float(idx),
+        )
+
+    warm_signals, warm_errors = store.wakes.pending_report(limit=_LIMIT_COUNT)
+    assert not warm_errors
+    assert [item.wake_signal_id for item in warm_signals] == [
+        f"wake-u-{idx:03d}" for idx in range(_LIMIT_COUNT)
+    ]
+
+    # 1) 整个 urgent 目录被换成另一份全新目录（不同 st_ino），其中第 23 名跃升到队首。
+    replacement_root = tmp_path / "replacement_stage"
+    for idx in range(25):
+        _write_synthetic_wake(
+            replacement_root,
+            kind="urgent",
+            wake_id=f"wake-u-{idx:03d}",
+            thread_id=t0.thread_id if idx == 22 else t1.thread_id,
+            created_at=2.0 if idx == 22 else 100.0 + float(idx),
+        )
+    old_dir_stat = urgent_dir.stat()
+    backup_dir = root / "wake_queue" / "urgent.old"
+    urgent_dir.rename(backup_dir)
+    (replacement_root / "wake_queue" / "urgent").rename(urgent_dir)
+    new_dir_stat = urgent_dir.stat()
+    assert (new_dir_stat.st_dev, new_dir_stat.st_ino) != (
+        old_dir_stat.st_dev,
+        old_dir_stat.st_ino,
+    )
+
+    with _count_fingerprints_and_json_loads(monkeypatch) as dir_swap_counts:
+        after_swap, swap_errors = store.wakes.pending_report(limit=_LIMIT_COUNT)
+    assert not swap_errors
+    assert after_swap[0].wake_signal_id == "wake-u-022"
+    assert after_swap[0].created_at == 2.0
+    assert [item.to_dict() for item in after_swap] == _full_scan_reference(
+        root, limit=_LIMIT_COUNT
+    )[0]
+    # 目录换代按全扫处理，全部 25 个文件都会走指纹核验。
+    assert dir_swap_counts["fingerprints"] >= 25
+
+    # 先再读一次回到稳态索引。
+    re_warmed, re_warm_errors = store.wakes.pending_report(limit=_LIMIT_COUNT)
+    assert not re_warm_errors
+    assert re_warmed[0].wake_signal_id == "wake-u-022"
+
+    # 2) 同一文件名（wake-u-023，原排第 24 名）连续两次原子替换后恰好复用旧 inode，
+    # 同时另一文件（wake-u-024）正常换新 inode；必须按四元组指纹发现 wake-u-023 的新内容。
+    target_path = urgent_dir / "wake-u-023.json"
+    old_target_ino = target_path.stat().st_ino
+    step1_payload = json.loads(target_path.read_text(encoding="utf-8"))
+    step1_payload["summary"] = "intermediate atomic replace"
+    _atomic_replace_text(
+        target_path,
+        json.dumps(step1_payload, ensure_ascii=False, sort_keys=True),
+    )
+    step2_payload = json.loads(target_path.read_text(encoding="utf-8"))
+    step2_payload["created_at"] = 0.5
+    step2_payload["summary"] = "second atomic replace reusing old inode with longer summary text"
+    _atomic_replace_text(
+        target_path,
+        json.dumps(step2_payload, ensure_ascii=False, sort_keys=True),
+    )
+    other_path = urgent_dir / "wake-u-024.json"
+    other_payload = json.loads(other_path.read_text(encoding="utf-8"))
+    other_payload["created_at"] = 124.75
+    _atomic_replace_text(
+        other_path,
+        json.dumps(other_payload, ensure_ascii=False, sort_keys=True),
+    )
+
+    real_take_inodes = store_index._take_scan_inodes
+
+    def reused_inode_snapshot(directory: Path, pattern: str, names):
+        inodes = real_take_inodes(directory, pattern, names)
+        if inodes is not None and directory == urgent_dir and "wake-u-023.json" in inodes:
+            inodes = dict(inodes)
+            inodes["wake-u-023.json"] = old_target_ino
+        return inodes
+
+    real_fp = store_index._file_fingerprint
+
+    def reused_inode_fp(path: Path):
+        fp = real_fp(path)
+        if fp is not None and path == target_path:
+            return (old_target_ino, fp[1], fp[2], fp[3])
+        return fp
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_index, "_take_scan_inodes", reused_inode_snapshot)
+        patch.setattr(store_index, "_file_fingerprint", reused_inode_fp)
+        after_reuse, reuse_errors = store.wakes.pending_report(limit=_LIMIT_COUNT)
+
+    assert not reuse_errors
+    assert after_reuse[0].wake_signal_id == "wake-u-023"
+    assert after_reuse[0].created_at == 0.5
+    assert [item.to_dict() for item in after_reuse] == _full_scan_reference(
+        root, limit=_LIMIT_COUNT
+    )[0]
+
+
