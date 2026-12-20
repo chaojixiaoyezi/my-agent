@@ -1,4 +1,9 @@
 """精确 ID 预留与创建前后故障的副作用边界。"""
+import json
+import os
+from contextlib import closing
+from multiprocessing import get_context
+from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 
@@ -71,7 +76,7 @@ def test_create_index_failure_receipt_respects_materialization_boundary(monkeypa
     from agent_py_agent.agent.agent_core import orchestration_tools as module
 
     calls = []
-    prepared = SimpleNamespace(prepared_runs=[])
+    prepared = module.PreparedSubagentCreation([], [], [], {}, batch=True)
     agent = SimpleNamespace(subagents=None)
 
     def prepare(*args):
@@ -86,7 +91,7 @@ def test_create_index_failure_receipt_respects_materialization_boundary(monkeypa
 
     monkeypatch.setattr(module, "_prepare_create_subagents", prepare)
     monkeypatch.setattr(module, "prepare_subagent_model_decision", lambda *args: object() if phase == "second_preflight" else None)
-    monkeypatch.setattr(module, "decide_subagent_models", lambda *args: object())
+    monkeypatch.setattr(module, "decide_subagent_models", lambda *args: SimpleNamespace(response=None))
     monkeypatch.setattr(module, "_materialize_create_subagents", materialize)
     outcome = module.execute_create_subagents_service(agent, {"items": []})
     assert not outcome.ok
@@ -103,33 +108,45 @@ def test_create_index_failure_receipt_respects_materialization_boundary(monkeypa
         assert "coverage is partial" in outcome.output and "list_agents" in outcome.output
 
 
-def test_published_pending_run_recovers_same_identity_before_concurrent_reuse(tmp_path, monkeypatch):
+def _exit_before_locator(tmp_path, params):
+    from agent_py_agent.agent.subagents.manager import SubAgentManager
+    from agent_py_agent.agent.subagents.services.persistence import service
+
+    manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
+    sync = service._sync_parent_directory
+
+    def interrupt(directory):
+        sync(directory)
+        # 普通异常会撤回目录。只在独立创建进程里模拟两次改名之间掉电。
+        os._exit(0)
+
+    service._sync_parent_directory = interrupt
+    manager.create_run(params=params)
+    pytest.fail("未在发布定位目录之前中断")
+
+
+def test_published_pending_run_recovers_same_identity_before_concurrent_reuse(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 
     from agent_py_agent.agent.agent_core.orchestration.create_constraints import resolve_create_run
     from agent_py_agent.agent.subagents.manager import SubAgentManager
     from agent_py_agent.agent.subagents.services.base import CreateRunParams
-    from agent_py_agent.agent.subagents.services.persistence import service
 
     manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
     params = CreateRunParams(goal="同一工作", thought="", plan=[], attributes={"work_scope_key": "one-work"})
-    original = service.write_private_json_file_atomic
-    published_ids = []
-
-    def fail_locator(path, payload, *args, **kwargs):
-        if path.parent.parent == manager.workspace and path.name == "task.json":
-            published_ids.append(payload["run_id"])
-            raise OSError("locator interrupted after canonical publication")
-        return original(path, payload, *args, **kwargs)
-
-    with monkeypatch.context() as failure:
-        failure.setattr(service, "write_private_json_file_atomic", fail_locator)
-        with pytest.raises(OSError, match="locator interrupted"):
-            manager.create_run(params=params)
-    run_id, = published_ids
+    with closing(get_context("spawn").Process(target=_exit_before_locator, args=(tmp_path, params))) as writer:
+        writer.start()
+        writer.join()
+        assert writer.exitcode == 0
+    (record,) = manager.persistence.run_index.pending_rows()
+    run_id, binding, _ = record
+    canonical = Path(json.loads(binding)["agent_run_workspace_dir"]) / "canonical_state.json"
+    assert json.loads(canonical.read_bytes())["id"] == run_id
+    assert not (manager.workspace / run_id / "task.json").exists()
     assert manager.persistence.run_index.known_ids([run_id, "missing"]) == {run_id}
     recovery = manager.persistence.prepare_run_index()
     assert recovery["recovered"] == 1 and not recovery["errors"] and not recovery["pending"]
+    assert manager.load(run_id).id == run_id
     with ThreadPoolExecutor(max_workers=4) as pool:
         resolutions = list(pool.map(lambda _: resolve_create_run(manager, params), range(8)))
     assert {item.task.id for item in resolutions} == {run_id}

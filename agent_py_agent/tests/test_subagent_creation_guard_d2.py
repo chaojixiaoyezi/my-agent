@@ -196,3 +196,34 @@ def test_lost_creation_does_not_publish_prepared_files(tmp_path, monkeypatch, fa
     assert not canonical.exists() and not list(pending.rglob("canonical_state.json"))
     _assert_unpublished(agent, record)
     assert _created(agent, _create(agent)).id != record["id"]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_final_generation_check_only_publishes_matching_staged_run(tmp_path, monkeypatch, changed):
+    from agent_py_agent.agent.agent_core import orchestration_tools
+
+    agent = _agent(tmp_path / "churn", "local")
+    manager = agent.subagents
+    prepare = orchestration_tools._prepare_create_subagents
+    checked = []
+
+    def compete(agent, params):
+        if not coordination.holds_any_creation_guard():
+            # 每次锁外准备都遇到一次真实提交，直至原有的最后一次锁内复核。
+            with manager.creation_guard():
+                manager.create_run(goal="其它任务", root_id="other")
+        else:
+            (canonical,) = (Path(manager.owner_home_dir) / "tmp").rglob("canonical_state.json")
+            checked.append(json.loads(canonical.read_bytes()))
+            if changed:
+                params = {**params, "items": [{"goal": "更新后的派工"}]}
+        return prepare(agent, params)
+
+    monkeypatch.setattr(orchestration_tools, "_prepare_create_subagents", compete)
+    result = _create(agent)
+    assert len(checked) == 1, result.output
+    if changed:
+        assert not result.ok and result.effect_outcome == "not_started"
+        _assert_unpublished(agent, checked[0])
+    else:
+        assert _created(agent, result).id == checked[0]["id"]
