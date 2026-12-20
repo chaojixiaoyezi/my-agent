@@ -6,9 +6,14 @@ import gc
 import json
 import tracemalloc
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent.agent_core import tool_ir_history
+from agent_py_agent.agent.agent_core.model.context_estimate_cache import ContextEstimateMemo
 from agent_py_agent.agent.agent_core.tool_ir_history import (
     open_assistant_turn_ir,
     project_native_provider_messages,
@@ -16,6 +21,11 @@ from agent_py_agent.agent.agent_core.tool_ir_history import (
 )
 from agent_py_agent.agent.agent_core.tool_model_generation import _native_provider_messages
 from agent_py_agent.agent.backends import message_adapter
+from agent_py_agent.agent.backends.anthropic_prompt_cache import (
+    anthropic_messages_with_optional_cache,
+)
+from agent_py_agent.agent.backends.openai_chat import _openai_messages_from_native
+from agent_py_agent.agent.backends.responses_wire import input_items
 from agent_py_agent.agent.backends.tool_ir import (
     AssistantTurn,
     RuntimeFactsTurn,
@@ -110,6 +120,7 @@ def _measure_two_turns(monkeypatch, base_count: int) -> dict[str, int]:
     history = _build_synthetic_history(base_count)
     first_messages = project_native_provider_messages(history)
     assert len(first_messages) == base_count
+    print("首轮缓存字节", base_count, tool_ir_history._PROJECTION_CACHE_BYTES)
     turn1_freeze = counts["freeze"]
     turn1_deepcopy = counts["deepcopy"]
 
@@ -129,6 +140,7 @@ def _measure_two_turns(monkeypatch, base_count: int) -> dict[str, int]:
 def test_tail_append_freeze_and_deepcopy_counts_do_not_grow_with_history(monkeypatch):
     stats_200 = _measure_two_turns(monkeypatch, 200)
     stats_400 = _measure_two_turns(monkeypatch, 400)
+    print("直接投影 200 / 400", stats_200, stats_400)
 
     assert stats_200["turn2_freeze"] <= stats_200["turn1_freeze"] * 0.10, stats_200
     assert stats_200["turn2_deepcopy"] <= stats_200["turn1_deepcopy"] * 0.10, stats_200
@@ -221,6 +233,7 @@ def _measure_native_provider_turn2_blocks_and_copies(monkeypatch, base_count: in
 def test_native_provider_messages_tail_append_allocations_do_not_grow_with_history(monkeypatch):
     res_200 = _measure_native_provider_turn2_blocks_and_copies(monkeypatch, 200)
     res_400 = _measure_native_provider_turn2_blocks_and_copies(monkeypatch, 400)
+    print("原生发送 200 / 400", res_200, res_400)
 
     assert res_200["turn2_copies"] <= res_200["turn1_copies"] * 0.10, res_200
     assert res_400["turn2_copies"] <= res_400["turn1_copies"] * 0.05, res_400
@@ -299,3 +312,129 @@ def test_tail_projection_isolates_in_place_message_mutations_from_next_turn_and_
     turn3_messages = project_native_provider_messages(history, prior_messages=prior)
     expected_turn3 = message_adapter.project_native_history_messages(copy.deepcopy(history), copy.deepcopy(prior))
     assert json.dumps(turn3_messages, ensure_ascii=False) == json.dumps(expected_turn3, ensure_ascii=False)
+
+
+@pytest.fixture
+def isolated_projection_cache(monkeypatch):
+    monkeypatch.setattr(tool_ir_history, "_PROJECTION_CACHE", OrderedDict())
+    monkeypatch.setattr(tool_ir_history, "_PROJECTION_CACHE_SIZES", {})
+    monkeypatch.setattr(tool_ir_history, "_PROJECTION_CACHE_BYTES", 0)
+    return tool_ir_history._PROJECTION_CACHE
+
+
+def _wire_bytes(messages):
+    from agent_py_agent.agent.backends.wire_contract import repair_native_messages
+
+    rows = repair_native_messages(messages)
+    anthropic, _ = anthropic_messages_with_optional_cache(
+        prompt="继续", messages=rows, tools=[], cache_enabled=True,
+    )
+    chat = _openai_messages_from_native(rows, initial_user_prompt="继续")
+    responses = input_items("继续", rows, "", "fixture")
+    return tuple(json.dumps(value, ensure_ascii=False).encode() for value in (messages, anthropic, chat, responses))
+
+
+@pytest.mark.parametrize("copy_prior", [True, False])
+def test_retained_prefix_isolated_across_extensions(isolated_projection_cache, copy_prior):
+    history = _build_synthetic_history(200)
+    prior = [{"role": "user", "content": [{"type": "text", "text": "上一轮"}]}]
+    first = project_native_provider_messages(history, prior_messages=prior, copy_prior=copy_prior)
+    before = _wire_bytes(first)
+    _append_two_messages(history, 200)
+    reference = message_adapter.project_native_history_messages(copy.deepcopy(history), prior)
+    second = project_native_provider_messages(history, prior_messages=prior, copy_prior=copy_prior)
+    assert _wire_bytes(second) == _wire_bytes(reference)
+    if copy_prior:
+        second[0]["content"][0]["text"] = "改写旧消息"
+    else:
+        assert second[0] is prior[0]
+    # 索引取得的副本可改，或者共享的嵌套节点明确拒绝写入。
+    block = second[3]["content"][1]
+    try:
+        block["input"]["options"]["tags"].append("新标签")
+    except TypeError:
+        assert block == reference[3]["content"][1]
+    assert _wire_bytes(first) == before
+    assert _wire_bytes(project_native_provider_messages(history, prior_messages=prior)) == _wire_bytes(reference)
+    assert _wire_bytes(message_adapter.project_native_history_messages(history, prior)) == _wire_bytes(reference)
+
+
+def test_publication_keeps_both_readers_and_cache_isolated(isolated_projection_cache):
+    history = _build_synthetic_history(200)
+    prefix = history[:32]
+    first = project_native_provider_messages(prefix)
+    saved = next(iter(isolated_projection_cache.values()))
+    expected = message_adapter.project_native_history_messages(copy.deepcopy(prefix))
+    second = project_native_provider_messages(history[:34])
+    # 迭代和下标都不能将共享的可写容器泄漏给消费者。
+    block = next(iter(second))["content"][0]
+    try:
+        block["text"] = "上游临时改写"
+    except TypeError:
+        assert block["text"] == expected[0]["content"][0]["text"]
+    assert first == expected
+    assert saved.entry_bytes == tool_ir_history._projection_entry_bytes(saved.key, saved)
+    assert project_native_provider_messages(prefix, copy_prior=False) == expected
+
+
+@pytest.mark.parametrize("use_memo", [False, True])
+def test_concurrent_projection_and_extension_match_single_thread(isolated_projection_cache, use_memo):
+    history = _build_synthetic_history(200)
+    memo = ContextEstimateMemo() if use_memo else None
+    # 同一组真实 IR、相同的共享前缀，既读已有版本又并发发表不同长度的尾部。
+    versions = [history[:end] for end in (24, 26, 30, 32)]
+    reference = [message_adapter.project_native_history_messages(copy.deepcopy(rows)) for rows in versions]
+    first = project_native_provider_messages(versions[0], memo=memo)
+    assert isolated_projection_cache
+    start = Barrier(8)
+
+    def project(worker):
+        start.wait()
+        results = []
+        for step in range(8):
+            index = (worker + step) % len(versions)
+            messages = project_native_provider_messages(
+                versions[index], copy_prior=worker % 2 == 0, memo=memo,
+            )
+            assert messages == reference[index]
+            results.append((index, messages))
+        return results
+
+    with ThreadPoolExecutor(max_workers=start.parties) as pool:
+        outputs = list(pool.map(project, range(start.parties)))
+    for batch in outputs:
+        for index, messages in batch:
+            assert messages == reference[index]
+    assert first == reference[0]
+    assert sum(tool_ir_history._PROJECTION_CACHE_SIZES.values()) == tool_ir_history._PROJECTION_CACHE_BYTES
+
+
+@pytest.mark.parametrize("use_memo", [False, True])
+def test_combined_projection_over_single_entry_budget_is_not_retained(isolated_projection_cache, use_memo):
+    # 每条单独冻结均未超限，合在一起才跨过单条缓存预算。
+    history = [UserTurn(letter * (140 * 1024)) for letter in ("a", "b")]
+    memo = ContextEstimateMemo() if use_memo else None
+    projected = project_native_provider_messages(history, memo=memo)
+    assert projected == message_adapter.project_native_history_messages(history)
+    assert not isolated_projection_cache
+    assert not tool_ir_history._PROJECTION_CACHE_SIZES
+    assert tool_ir_history._PROJECTION_CACHE_BYTES == 0
+    if memo is not None:
+        assert memo.ir_projection() is None
+
+
+def test_replaced_tail_charged_only_for_retained_bytes(isolated_projection_cache):
+    memo = ContextEstimateMemo()
+    history = [UserTurn("保留前缀"), RuntimeFactsTurn("a" * 65536)]
+    project_native_provider_messages(history, memo=memo)
+    previous = memo.ir_projection()
+    for length in (4096, 32768, 8192):
+        history[-1] = RuntimeFactsTurn("b" * length)
+        assert project_native_provider_messages(history, memo=memo) == message_adapter.project_native_history_messages(history)
+        entry = memo.ir_projection()
+        actual = tool_ir_history._projection_entry_bytes(entry.key, entry)
+        assert entry.entry_bytes == actual
+        assert isolated_projection_cache[entry.key] is entry
+        assert tool_ir_history._PROJECTION_CACHE_SIZES[entry.key] == actual
+        assert (actual < previous.entry_bytes) == (length < len(previous.ir_snapshots[-1].text))
+        previous = entry
