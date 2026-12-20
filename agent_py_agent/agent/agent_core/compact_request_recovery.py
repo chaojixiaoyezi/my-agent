@@ -907,6 +907,7 @@ def _summary_surface(prepared: ToolLoopRequestInput) -> ConversationCompactProvi
     return ConversationCompactProviderSurface(
         layout.stable_prefix, prepared.native_tools, prepared.system_instruction,
         tuple(section for section in layout.volatile_sections if section[0] == "prompt.tool_recommendations"),
+        stable_user_prefix=layout.stable_user_prefix,
     )
 
 
