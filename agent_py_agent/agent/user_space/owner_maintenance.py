@@ -17,6 +17,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
@@ -903,7 +904,8 @@ def run_owner_retention_if_due(
             with owner_maintenance_target(home.owner_home_dir) as current_owner:
                 if not current_owner:
                     return OwnerMaintenanceResult(False, 'not_due')
-                return _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config)
+                with _drop_interrupted_store_round(home.owner_home_dir):
+                    return _run_due_retention(home, current, include_global_indexes, quota_max_ms, quota_max_entries, config)
     except CoreStateIO.AccessDenied as exc:
         _logger.warning("%s: 本户维护未完成；保留原件，等待下次核验", exc.code)
         return OwnerMaintenanceResult(False, exc.code)
@@ -1247,6 +1249,11 @@ def _derived_refs(home, now, tick):
 
 
 def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None, index_only=False) -> dict[str, Any]:
+    with _drop_interrupted_store_round(home):
+        return _prune_derived_page(home, now=now, cursor=cursor, index_only=index_only)
+
+
+def _prune_derived_page(home, *, now, cursor, index_only):
     from ..local_storage.fts_upgrade import current_tick_budget
     from .storage_migration import idle_foreground_window
 
@@ -1254,7 +1261,8 @@ def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None
     tick = current_tick_budget()
     pending = None
     protected_refs = None
-    with _store_discovery_page(owner_home, cursor, limit=1) as page_state:
+    # 引用未就绪时不选页；只确认还有一个真库，引用就绪后才按原游标顺序取库。
+    with _store_discovery_page(owner_home, cursor, limit=0) as page_state:
         paths, errors = _local_store_database_paths(owner_home)
         if not paths:
             return {"executed": False, "reason": "error" if errors else "no_local_store", **({"discovery_errors": errors} if errors else {})}
@@ -1276,8 +1284,7 @@ def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None
         # Preparatory work uses a single owner-wide wall/foreground reservation and
         # the existing round-robin cursor. With no proof it may not enter TTL at all.
         page_limit = 1 if pending is not None else 8
-        if page_limit > 1:
-            _extend_store_discovery_page(page_state, paths, errors, target_count=page_limit + 1)
+        _extend_store_discovery_page(page_state, paths, errors, target_count=page_limit + 1)
         selected, position = _maintenance_store_page(paths, home, cursor, limit=page_limit)
     deadline = min(tick.deadline, _derived_index_deadline()) if tick is not None else None
     idle = idle_foreground_window() if deadline is not None and not tick.exhausted() else None
@@ -1443,8 +1450,7 @@ class _StoreDiscoveryRound:
     stamp: tuple[int, ...] | None = None
     workspaces: tuple[str, ...] = ()
     active_modes: set[tuple[bool, bool]] = field(default_factory=set)
-    progress: dict[tuple[bool, bool], tuple[str, int]] = field(default_factory=dict)
-    staged: dict[tuple[bool, bool, str], tuple[list[tuple[Path, int | None]], bool]] = field(default_factory=dict)
+    later_store: dict[tuple[bool, bool], Path] = field(default_factory=dict)
 
 
 class _StorePageCursor(dict):
@@ -1475,7 +1481,7 @@ class _StoreDiscoveryPage:
     used_window: bool = False
     exhausted: bool = False
     stream: Any = None
-    entries: list[tuple[Path, int | None]] = field(default_factory=list)
+    entries: list[Path] = field(default_factory=list)
     absent_pending: set[str] = field(default_factory=set)
 
     def close(self) -> None:
@@ -1487,6 +1493,19 @@ class _StoreDiscoveryPage:
 _STORE_DISCOVERY_WINDOW: ContextVar[_StoreDiscoveryPage | None] = ContextVar(
     "owner_store_discovery_window", default=None
 )
+
+
+@contextmanager
+def _drop_interrupted_store_round(home: Path):
+    completed = False
+    try:
+        yield
+        completed = True
+    finally:
+        if not completed:
+            from ..memory_store.retention_scan import set_owner_local_store_round
+
+            set_owner_local_store_round(home, None)
 
 
 @contextmanager
@@ -1524,9 +1543,7 @@ def _resolve_round_state(
         round_state = _StoreDiscoveryRound()
     elif cursor is None and mode_key in round_state.active_modes:
         round_state.active_modes.discard(mode_key)
-        round_state.progress.pop(mode_key, None)
-        for key in [key for key in round_state.staged if key[:2] == mode_key]:
-            del round_state.staged[key]
+        round_state.later_store.pop(mode_key, None)
         if not round_state.active_modes:
             round_state = _StoreDiscoveryRound()
     set_owner_local_store_round(home, round_state)
@@ -1547,9 +1564,7 @@ def _retire_discovery_mode(
         position._round = None
     if round_state is not None:
         round_state.active_modes.discard(mode_key)
-        round_state.progress.pop(mode_key, None)
-        for key in [key for key in round_state.staged if key[:2] == mode_key]:
-            del round_state.staged[key]
+        round_state.later_store.pop(mode_key, None)
         if not round_state.active_modes:
             round_state.stamp = None
             round_state.workspaces = ()
@@ -1571,8 +1586,7 @@ def _ensure_round_workspaces(
         if not is_real_directory_within(home, workspaces):
             round_state.stamp = None
             round_state.workspaces = ()
-            round_state.progress.clear()
-            round_state.staged.clear()
+            round_state.later_store.clear()
             return
         stamp = _workspace_dir_stamp(workspaces)
         if round_state.stamp != stamp:
@@ -1580,14 +1594,12 @@ def _ensure_round_workspaces(
                 names = tuple(sorted(entry.name for entry in entries))
             round_state.stamp = stamp
             round_state.workspaces = names
-            round_state.progress.clear()
-            round_state.staged.clear()
+            round_state.later_store.clear()
     except OSError as exc:
         errors.append({"source": "workspace_scan", "error_type": type(exc).__name__})
         round_state.stamp = None
         round_state.workspaces = ()
-        round_state.progress.clear()
-        round_state.staged.clear()
+        round_state.later_store.clear()
 
 
 def _candidate_exists_checked(
@@ -1642,27 +1654,22 @@ def _iter_discovery_pass(
         if not after or rel > after:
             path = home / fixed_rel
             if _candidate_exists_checked(home, path, mode_key, errors):
-                yield path, None
+                yield path
     names = round_state.workspaces
     if not names:
         return
-    saved = round_state.progress.get(mode_key)
-    if after and saved is not None and saved[0] == after:
-        prefix_indices: tuple[int, ...] = ()
-        start_idx = saved[1]
-    else:
-        prefix_indices, start_idx = _seek_workspace_indices(names, after)
+    prefix_indices, start_idx = _seek_workspace_indices(names, after)
     for idx in prefix_indices:
         path = home / _workspace_relpath(names[idx])
         if _candidate_exists_checked(home, path, mode_key, errors):
-            yield path, None
+            yield path
     for idx in range(start_idx, len(names)):
         rel = _workspace_relpath(names[idx])
         if after and rel <= after:
             continue
         path = home / rel
         if _candidate_exists_checked(home, path, mode_key, errors):
-            yield path, idx
+            yield path
 
 
 def _iter_discovery_candidates(
@@ -1671,14 +1678,12 @@ def _iter_discovery_candidates(
     after: str,
     mode_key: tuple[bool, bool],
     errors: list[dict[str, str]],
-    *,
-    allow_wrap: bool = True,
 ):
     yielded = False
     for item in _iter_discovery_pass(home, round_state, after, mode_key, errors):
         yielded = True
         yield item
-    if allow_wrap and after and not yielded:
+    if after and not yielded:
         yield from _iter_discovery_pass(home, round_state, "", mode_key, errors)
 
 
@@ -1689,8 +1694,6 @@ def _iter_pending_candidates(
     mode_key: tuple[bool, bool],
     errors: list[dict[str, str]],
     absent_pending: set[str],
-    *,
-    allow_wrap: bool = True,
 ):
     valid_paths: list[Path] = []
     for ref in pending_refs:
@@ -1709,18 +1712,41 @@ def _iter_pending_candidates(
             exists = _candidate_exists_checked(home, path, mode_key, errors)
             if exists is True:
                 yielded = True
-                yield path, None
+                yield path
             elif exists is False:
                 absent_pending.add(ref)
-    if allow_wrap and after and not yielded:
+    if after and not yielded:
         for path in ordered:
             ref = str(path.relative_to(home))
             if ref <= after:
                 exists = _candidate_exists_checked(home, path, mode_key, errors)
                 if exists is True:
-                    yield path, None
+                    yield path
                 elif exists is False:
                     absent_pending.add(ref)
+
+
+def _later_discovery_store(page, after, known, errors):
+    # W=2000/D=40 的顺向前探会跨两页重复探空档（2206 次）。末端真库只证明 more，不作为 seek 起点。
+    state, mode = page.round_state, page.mode_key
+    boundary = page.entries[-1].relative_to(page.home)
+    hint = state.later_store.get(mode)
+    if hint is not None and hint > boundary and str(hint) > after:
+        path = page.home / hint
+        if path == known or _candidate_exists_checked(page.home, path, mode, errors):
+            return path
+
+    workspaces = (_workspace_relpath(name) for name in reversed(state.workspaces))
+    for name in chain(workspaces, reversed(_FIXED_STORE_CANDIDATES)):
+        rel = Path(name)
+        if rel <= boundary:
+            break
+        path = page.home / rel
+        if rel != hint and str(rel) > after and _candidate_exists_checked(page.home, path, mode, errors):
+            state.later_store[mode] = rel
+            return path
+    state.later_store.pop(mode, None)
+    return None
 
 
 def _extend_store_discovery_page(
@@ -1730,42 +1756,42 @@ def _extend_store_discovery_page(
     *,
     target_count: int,
 ) -> None:
-    if not page.used_window or page.exhausted or len(page.entries) >= target_count:
+    if not page.used_window:
         return
-    cursor = page.cursor if isinstance(page.cursor, dict) else {}
-    is_pending = cursor.get("mode") == "pending"
-    if page.stream is None and page.entries:
-        last_path, last_ws_idx = page.entries[-1]
-        last_rel = str(last_path.relative_to(page.home))
-        if is_pending:
-            page.stream = _iter_pending_candidates(
-                page.home,
-                set(cursor.get("pending", ())),
-                last_rel,
-                page.mode_key,
-                errors,
-                page.absent_pending,
-                allow_wrap=False,
-            )
-        elif page.round_state is not None:
-            if last_ws_idx is not None:
-                page.round_state.progress[page.mode_key] = (last_rel, last_ws_idx + 1)
-            page.stream = _iter_discovery_candidates(
-                page.home,
-                page.round_state,
-                last_rel,
-                page.mode_key,
-                errors,
-                allow_wrap=False,
-            )
-    while page.stream is not None and len(page.entries) < target_count:
-        item = next(page.stream, None)
-        if item is None:
+    state = page.round_state
+    probe = state is not None and target_count == 1
+    if probe:
+        hint = state.later_store.get(page.mode_key)
+        if hint is not None and _candidate_exists_checked(page.home, page.home / hint, page.mode_key, errors):
+            paths[:] = [page.home / hint]
+            return
+
+    # entries 始终是页首的连续真库。页末额外一项即使远在后面也只供 more 判断；
+    # 同拍扩页仍从原迭代器继续，下一拍总从持久 after 重新定位。
+    known = paths[-1] if len(paths) > len(page.entries) else None
+    count = target_count if state is None or probe else target_count - 1
+    while not page.exhausted and len(page.entries) < count:
+        path = next(page.stream, None)
+        if path is None:
             page.exhausted = True
             page.close()
-            break
-        page.entries.append(item)
-    paths[:] = [path for path, _ in page.entries]
+        else:
+            page.entries.append(path)
+    paths[:] = page.entries
+    if state is None or page.exhausted:
+        return
+    if probe:
+        state.later_store[page.mode_key] = page.entries[0].relative_to(page.home)
+        return
+    after = (page.cursor or {}).get("after", "")
+    if str(page.entries[0].relative_to(page.home)) <= after:
+        after = ""  # 没有大于旧续点的库时，与原全扫一样绕回第一页。
+    later = _later_discovery_store(page, after, known, errors)
+    if later is None:
+        page.exhausted = True
+        page.close()
+    else:
+        paths.append(later)
 
 
 # LLM: 三个固定库名与workspace一层沿当前游标按页检查；pending阶段直接定位未完路径，轮次结束即丢弃有序候选。
@@ -1780,10 +1806,7 @@ def _local_store_database_paths(
     if window is None or window.home != home:
         round_state = _StoreDiscoveryRound()
         _ensure_round_workspaces(home, round_state, errors)
-        result = [
-            path
-            for path, _ in _iter_discovery_pass(home, round_state, "", mode_key, errors)
-        ]
+        result = list(_iter_discovery_pass(home, round_state, "", mode_key, errors))
         return result, errors
 
     window.used_window = True
@@ -1800,51 +1823,19 @@ def _local_store_database_paths(
             errors,
             window.absent_pending,
         )
-        while len(window.entries) < window.max_count:
-            item = next(window.stream, None)
-            if item is None:
-                window.exhausted = True
-                window.close()
-                break
-            window.entries.append(item)
-        return [path for path, _ in window.entries], errors
-
-    round_state = _resolve_round_state(home, window.cursor, mode_key)
-    window.round_state = round_state
-    _ensure_round_workspaces(home, round_state, errors)
-    stage_key = (*mode_key, after)
-    staged = round_state.staged.get(stage_key)
-    if staged is not None:
-        staged_entries, staged_exhausted = staged
-        if len(staged_entries) >= window.max_count or staged_exhausted:
-            still_valid: list[tuple[Path, int | None]] = []
-            for path, ws_idx in staged_entries:
-                if _candidate_exists_checked(home, path, mode_key, errors) is True:
-                    still_valid.append((path, ws_idx))
-            if len(still_valid) == len(staged_entries):
-                window.entries = list(still_valid[:window.max_count])
-                window.exhausted = staged_exhausted and len(still_valid) <= window.max_count
-                return [path for path, _ in window.entries], errors
-        round_state.staged.pop(stage_key, None)
-
-    window.stream = _iter_discovery_candidates(home, round_state, after, mode_key, errors)
-    while len(window.entries) < window.max_count:
-        item = next(window.stream, None)
-        if item is None:
-            window.exhausted = True
-            window.close()
-            break
-        window.entries.append(item)
-    if window.entries:
-        round_state.active_modes.add(mode_key)
-        round_state.staged[stage_key] = (list(window.entries), window.exhausted)
     else:
-        _retire_discovery_mode(
-            home,
-            window.cursor if isinstance(window.cursor, _StorePageCursor) else None,
-            mode_key,
-        )
-    return [path for path, _ in window.entries], errors
+        window.round_state = _resolve_round_state(home, window.cursor, mode_key)
+        _ensure_round_workspaces(home, window.round_state, errors)
+        window.stream = _iter_discovery_candidates(home, window.round_state, after, mode_key, errors)
+
+    paths: list[Path] = []
+    _extend_store_discovery_page(window, paths, errors, target_count=window.max_count)
+    if window.round_state is not None:
+        if paths:
+            window.round_state.active_modes.add(mode_key)
+        else:
+            _retire_discovery_mode(home, window.cursor, mode_key)
+    return paths, errors
 
 
 # LLM: caller已持原maintenance锁；仍写原唯一schema/状态口径，不把局部成功变成新许可或第二账。
@@ -1941,7 +1932,6 @@ def _maybe_release_owner_pins(owner_root: Path, marker: dict[str, Any]) -> None:
     pin_needed = (
         marker.get("retention_scan_partial") is True
         or (isinstance(derived, dict) and derived.get("partial") is True)
-        or events_discovering
         or bool(set(pending_kinds or ()) & _PIN_READING_LANES)
     )
     if not pin_needed:
@@ -2178,14 +2168,8 @@ def _run_owner_event_slice(home, *, now, config, cursor):
         return _maintain_local_store_events(home, now=now, cursor=cursor, config=config)
 
 
-# LLM: 共用本owner单次候选发现，不再重复扫描同一workspace/DB；保留JSONL-only恢复和每库一批，四类未知原抛。
-#   Q-15：普通（非协调者）路径为每次破坏性提交挂上只读策略小 JSON 的写门，被否决立即停止并保留可续游标；
-#   Q-22：每个无库事件目录的下一候选与段内进度持久化在 maintenance.json 的 cursor.segment_cursors。
-#   executed=False表示没有完整返回成功，非未写入证明；异常后的副作用未知及不完整计数须单列。
-#   Home当前没有owner_local_store_dir字段，真实默认库由runtime_paths放在workspace/runtime/workspaces/*/local_store。
-# 函数用途: 在原owner后台周期裁剪既有事件库，把执行或跳过事实交给同一maintenance.json。
-def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, cursor=None, config=None) -> dict[str, Any]:
-    try:
+def _maintain_local_store_event_page(home, *, now, cursor, config):
+    with _drop_interrupted_store_round(home.owner_home_dir):
         from ..local_storage.events import event_maintenance_expired
         from ..local_storage.maintenance import (
             build_local_events_policy_gate,
@@ -2299,6 +2283,17 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, cursor=N
         if discovery_errors:
             summary = {**summary, "ok": False, "counts_complete": False, "discovery_errors": discovery_errors}
         return summary
+
+
+# LLM: 共用本owner单次候选发现，不再重复扫描同一workspace/DB；保留JSONL-only恢复和每库一批，四类未知原抛。
+#   Q-15：普通（非协调者）路径为每次破坏性提交挂上只读策略小 JSON 的写门，被否决立即停止并保留可续游标；
+#   Q-22：每个无库事件目录的下一候选与段内进度持久化在 maintenance.json 的 cursor.segment_cursors。
+#   executed=False表示没有完整返回成功，非未写入证明；异常后的副作用未知及不完整计数须单列。
+#   Home当前没有owner_local_store_dir字段，真实默认库由runtime_paths放在workspace/runtime/workspaces/*/local_store。
+# 函数用途: 在原owner后台周期裁剪既有事件库，把执行或跳过事实交给同一maintenance.json。
+def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, cursor=None, config=None) -> dict[str, Any]:
+    try:
+        return _maintain_local_store_event_page(home, now=now, cursor=cursor, config=config)
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception as exc:
@@ -3632,19 +3627,11 @@ def _maintenance_store_page(paths, home, cursor, *, limit=8):
     position['more'] = more
     new_after = str(selected[-1].relative_to(home)) if selected else ''
     position['after'] = new_after
-    if in_window and window.used_window and round_state is not None:
-        mode_key = window.mode_key
-        round_state.staged.pop((*mode_key, after), None)
-        if position.get('mode') != 'pending' and more and len(window.entries) > len(selected):
-            next_entry_path, next_ws_idx = window.entries[len(selected)]
-            if remaining[len(selected)] == next_entry_path and next_ws_idx is not None:
-                round_state.progress[mode_key] = (new_after, next_ws_idx)
-            else:
-                round_state.progress.pop(mode_key, None)
-            round_state.active_modes.add(mode_key)
+    if in_window and round_state is not None:
+        if more:
             set_owner_local_store_round(owner_home, round_state)
-        elif not more:
-            _retire_discovery_mode(owner_home, position, mode_key)
+        else:
+            _retire_discovery_mode(owner_home, position, window.mode_key)
     return selected, position
 
 
