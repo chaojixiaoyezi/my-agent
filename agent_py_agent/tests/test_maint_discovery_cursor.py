@@ -747,11 +747,20 @@ def test_mid_round_workspace_additions_and_deletions_handled_cleanly(tmp_path):
     assert behind_store2.get_record(behind_fresh2[0]) is not None
 
 
-@pytest.mark.parametrize("page_end,leading", [("ws-X-sub", 6), ("ws-X.2", 5)])
-@pytest.mark.parametrize("resume", ["live_cursor", "next_tick", "restart"])
-def test_prefix_pages_match_full_scan_at_each_boundary(tmp_path, page_end, leading, resume):
+@pytest.fixture
+def discovery_owner(tmp_path):
     home = ensure_my_agent_home(tmp_path / "home")
     _write_retention_policy(home)
+    try:
+        yield home
+    finally:
+        retention_scan.release_owner_pin_builds(home.owner_home_dir)
+
+
+@pytest.mark.parametrize("page_end,leading", [("ws-X-sub", 6), ("ws-X.2", 5)])
+@pytest.mark.parametrize("resume", ["live_cursor", "next_tick", "restart"])
+def test_prefix_pages_match_full_scan_at_each_boundary(discovery_owner, page_end, leading, resume):
+    home = discovery_owner
     owner = home.owner_home_dir
     workspaces = owner / "workspace/runtime/workspaces"
     names = [*(f"a{i}" for i in range(leading)), "ws-X", "ws-X-sub", "ws-X.2", "ws-Y", "ws-Z"]
@@ -775,9 +784,8 @@ def test_prefix_pages_match_full_scan_at_each_boundary(tmp_path, page_end, leadi
 
 
 @pytest.mark.parametrize("selection", ["deferred_proof", "advanced_page"])
-def test_new_database_in_existing_workspace_is_processed_at_next_eligible_page(tmp_path, monkeypatch, selection):
-    home = ensure_my_agent_home(tmp_path / "home")
-    _write_retention_policy(home)
+def test_new_database_in_existing_workspace_is_processed_at_next_eligible_page(discovery_owner, monkeypatch, selection):
+    home = discovery_owner
     owner = home.owner_home_dir
     workspaces = owner / "workspace/runtime/workspaces"
     before = ["ws-010"] if selection == "deferred_proof" else [f"ws-{i:03d}" for i in range(3, 11)]
@@ -816,10 +824,9 @@ def test_new_database_in_existing_workspace_is_processed_at_next_eligible_page(t
             ]
 
 
-@pytest.mark.parametrize("interrupt_at", ["discovering", "before_marker"])
-def test_interruption_detaches_local_store_round_without_retiring_needed_pins(tmp_path, monkeypatch, interrupt_at):
-    home = ensure_my_agent_home(tmp_path / "home")
-    _write_retention_policy(home)
+@pytest.mark.parametrize("interrupt_at", ["discovering", "processing_derived", "processing_events", "before_marker"])
+def test_interruption_detaches_local_store_round_without_retiring_needed_pins(discovery_owner, monkeypatch, interrupt_at):
+    home = discovery_owner
     owner = home.owner_home_dir
     for n in range(10):
         _seed_store(owner / f"workspace/runtime/workspaces/w{n}/local_store/local.db", f"w{n}")
@@ -830,21 +837,27 @@ def test_interruption_detaches_local_store_round_without_retiring_needed_pins(tm
         interrupted.append(retention_scan._CURRENT_PIN_BUILDS[owner])
         raise RuntimeError("synthetic maintenance interruption")
 
-    with monkeypatch.context() as mp, pytest.raises(RuntimeError, match="^synthetic maintenance interruption$"):
-        if interrupt_at == "discovering":
-            mp.setattr(local_maintenance, "local_store_candidate_exists", interrupt_once)
-            owner_maintenance._prune_local_store_derived_records(owner, now=_NOW_DT)
-        else:
-            mp.setattr(owner_maintenance, "run_owner_storage_maintenance_slice", interrupt_once)
-            owner_maintenance.run_owner_retention_if_due(home, now=_NOW_TS, include_global_indexes=False)
+    if interrupt_at == "processing_events":
+        monkeypatch.setattr(owner_maintenance, "_maintain_event_store", interrupt_once)
+        result = owner_maintenance._maintain_local_store_events(home, now=_NOW_TS)
+        assert result == {"executed": False, "reason": "error", "error_type": "RuntimeError"}
+    else:
+        with pytest.raises(RuntimeError, match="^synthetic maintenance interruption$"):
+            if interrupt_at == "before_marker":
+                monkeypatch.setattr(owner_maintenance, "run_owner_storage_maintenance_slice", interrupt_once)
+                owner_maintenance.run_owner_retention_if_due(home, now=_NOW_TS, include_global_indexes=False)
+            else:
+                target, name = ((local_maintenance, "local_store_candidate_exists") if interrupt_at == "discovering"
+                                else (owner_maintenance, "_prune_derived_store"))
+                monkeypatch.setattr(target, name, interrupt_once)
+                owner_maintenance._prune_local_store_derived_records(owner, now=_NOW_DT)
     assert len(interrupted) == 1
     assert retention_scan._CURRENT_PIN_BUILDS[owner] is interrupted[0]
     assert vars(interrupted[0]).get("local_store_round") is None
 
 
-def test_events_only_discovery_does_not_extend_pin_projection_lifetime(tmp_path):
-    home = ensure_my_agent_home(tmp_path / "home")
-    _write_retention_policy(home)
+def test_events_only_discovery_does_not_extend_pin_projection_lifetime(discovery_owner):
+    home = discovery_owner
     owner = home.owner_home_dir
     retention_scan.current_retention_pins(home, (), [], now=_NOW_DT)
     projection = retention_scan._CURRENT_PIN_BUILDS[owner]
