@@ -356,6 +356,7 @@ class HostCredentialUse:
     def script_http_handler(self):
         # RPC 线程不会自动继承当前 RunParams。只传递身份，授权仍逐次从宿主复核。
         from ..runtime_context import bind_run_scope, snapshot_run_scope
+        from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 
         state = snapshot_run_scope(self._agent)
         params = getattr(self._agent, "_current_run_params", None)
@@ -367,6 +368,11 @@ class HostCredentialUse:
                     return self._script_http(call, lease, material, network=network, effects=effects, cancel=cancel)
                 except CredentialInputError as exc:
                     return {"error_code": exc.code, "message": f"{exc} 请用 request_credentials 查询当前卡片。"}
+                except RuntimeDatabaseDeferred as exc:
+                    # 50 个合法调用中，实际单库容量拒绝被上层包装为通用 RPC 错误；只公开已观察的固定原因，不复制异常正文。
+                    if exc.reason != "sqlite_connection_capacity_database":
+                        raise
+                    return {"error_code": exc.error_code, "message": "单库连接名额暂满（sqlite_connection_capacity_database）。请先核对请求结果，勿重复提交。"}
 
         return invoke
 

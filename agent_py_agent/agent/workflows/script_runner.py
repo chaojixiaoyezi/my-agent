@@ -1229,6 +1229,11 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                     prelaunch_check = capture.get('prelaunch_check') if isinstance(capture, dict) else None
                     if prelaunch_check is not None:
                         prelaunch_check()
+                    if cred_files:
+                        from ..io.sqlite_scope import release_idle_scope_connections
+
+                        # 50 个同账号脚本有 16 个持闲置库；准入后的凭据复核也会重借 runtime.db，应在这里还掉再等子进程。
+                        release_idle_scope_connections()
                     launching = time.monotonic()
                     process = spawn_popen(
                         spawn_cmd,
