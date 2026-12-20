@@ -459,3 +459,242 @@ def test_newly_written_and_deleted_wakes_take_effect_immediately_and_keep_batchi
     assert [item.to_dict() for item in after_delete] == _full_scan_reference(
         root, limit=_LIMIT_COUNT
     )[0]
+
+
+def _atomic_replace_text(target: Path, content: str) -> None:
+    """按产品原子写同一方式（同目录临时文件 + os.replace）模拟另一进程改写同名唤醒文件。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = target.parent / f".{target.name}.external.tmp"
+    staged.write_text(content, encoding="utf-8")
+    staged.replace(target)
+
+
+def test_exceeding_max_entries_eviction_keeps_front_wakes_and_load_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "conversations"
+    store = ConversationStore(root)
+    max_entries = 25
+    for kind in ("urgent", "normal"):
+        store.storage.indexes.get(f"wake:{kind}").max_entries = max_entries
+    t0, t1 = _create_threads(store, channel="internal", count=2)
+    agent = SimpleNamespace(config=AgentConfig(model_backend="echo"))
+
+    # 先写入不超过 max_entries 的前排高优唤醒与两类坏账（语法损坏 + 字段建模失败），预热全局与按线程视图。
+    for idx in range(12):
+        _write_synthetic_wake(
+            root,
+            kind="urgent",
+            wake_id=f"wake-front-{idx:03d}",
+            thread_id=t0.thread_id,
+            created_at=1.0 + float(idx),
+        )
+    for idx in range(8):
+        _write_synthetic_wake(
+            root,
+            kind="normal",
+            wake_id=f"wake-norm-early-{idx:03d}",
+            thread_id=t1.thread_id,
+            created_at=50.0 + float(idx),
+        )
+    urgent_bad_syntax = root / "wake_queue" / "urgent" / "wake-000-bad-syntax.json"
+    urgent_bad_syntax.write_text("{corrupt urgent json", encoding="utf-8")
+    urgent_bad_field = root / "wake_queue" / "urgent" / "wake-001-bad-field.json"
+    urgent_bad_field.write_text(
+        json.dumps(
+            {
+                "wake_signal_id": "wake-001-bad-field",
+                "thread_id": t0.thread_id,
+                "urgency": "urgent",
+                "status": "pending",
+                "created_at": "not-a-number",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    warm_global, warm_errors = store.wakes.pending_report(limit=_LIMIT_COUNT)
+    assert len(warm_global) == _LIMIT_COUNT
+    assert len(warm_errors) == 2
+    warm_t0, warm_t0_errors = store.wakes.pending_report(
+        limit=_LIMIT_COUNT, thread_id=t0.thread_id
+    )
+    assert len(warm_t0) == 12
+    assert len(warm_t0_errors) == 2
+
+    # 继续发布大量较晚唤醒使两个目录文件数均超过 max_entries，并新增损坏文件，触发 ScanIndex 预算淘汰。
+    for idx in range(35):
+        store.wakes.raise_signal(
+            {
+                "thread_id": t0.thread_id,
+                "urgency": "urgent",
+                "reason": "agent_event",
+                "now": 200.0 + float(idx),
+            }
+        )
+    for idx in range(25):
+        store.wakes.raise_signal(
+            {
+                "thread_id": t1.thread_id,
+                "urgency": "normal",
+                "reason": "agent_event",
+                "now": 400.0 + float(idx),
+            }
+        )
+    normal_bad_syntax = root / "wake_queue" / "normal" / "wake-002-bad-normal.json"
+    _atomic_replace_text(normal_bad_syntax, "{corrupt normal json")
+
+    expected_global, expected_errors = _full_scan_reference(root, limit=_LIMIT_COUNT)
+    assert {err["path"] for err in expected_errors} == {
+        str(urgent_bad_syntax),
+        str(urgent_bad_field),
+        str(normal_bad_syntax),
+    }
+    assert [row["wake_signal_id"] for row in expected_global[:12]] == [
+        f"wake-front-{idx:03d}" for idx in range(12)
+    ]
+
+    # 1) 按线程带 limit 读取（selected_paths 热路径触发 LRU 淘汰后进入 _pending_kind_ordered）绝不能丢前排或坏账。
+    expected_all_rows, _ = _full_scan_reference(root, limit=0)
+    expected_t0_top20 = [
+        row for row in expected_all_rows if row["thread_id"] == t0.thread_id
+    ][:_LIMIT_COUNT]
+    t0_signals, t0_errors = store.wakes.pending_report(
+        limit=_LIMIT_COUNT, thread_id=t0.thread_id
+    )
+    assert [item.to_dict() for item in t0_signals] == expected_t0_top20
+    assert {err["path"] for err in t0_errors} == {
+        str(urgent_bad_syntax),
+        str(urgent_bad_field),
+        str(normal_bad_syntax),
+    }
+
+    # 2) 全局 limit=20 与 prepare_background_context 在超 max_entries 时回退全扫，前排唤醒和报错与修前完全一致。
+    with _count_fingerprints_and_json_loads(monkeypatch) as overflow_counts:
+        global_signals, global_errors = store.wakes.pending_report(limit=_LIMIT_COUNT)
+    assert [item.to_dict() for item in global_signals] == expected_global
+    assert global_errors == expected_errors
+    assert overflow_counts["fingerprints"] >= 49 + 34
+
+    prepared = prepare_background_context(
+        agent=agent,
+        store=store,
+        thread=t0,
+        request=_ContextRequest(thread_id=t0.thread_id),
+    )
+    assert prepared.payload.pending_wake_signals == [
+        model_visible_wake_signal(row) or {}
+        for row in expected_global
+        if row["thread_id"] == t0.thread_id
+    ]
+    assert {
+        err.get("path")
+        for err in prepared.payload.load_errors
+        if err.get("context") == "conversation.wake_signal.read"
+    } == {
+        str(urgent_bad_syntax),
+        str(urgent_bad_field),
+        str(normal_bad_syntax),
+    }
+
+
+def test_cross_process_replace_after_rank20_promotes_into_top20_or_reports_error(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "conversations"
+    store = ConversationStore(root)
+    t_target, t_other = _create_threads(store, channel="feishu", count=2)
+    agent = SimpleNamespace(config=AgentConfig(model_backend="echo"))
+
+    # 预置 25 条 urgent（100..124）与 15 条 normal（200..214），并预热本进程索引。
+    urgent_paths: list[Path] = []
+    for idx in range(25):
+        urgent_paths.append(
+            _write_synthetic_wake(
+                root,
+                kind="urgent",
+                wake_id=f"wake-u-{idx:03d}",
+                thread_id=t_target.thread_id if idx >= 21 else t_other.thread_id,
+                created_at=100.0 + float(idx),
+            )
+        )
+    normal_paths: list[Path] = []
+    for idx in range(15):
+        normal_paths.append(
+            _write_synthetic_wake(
+                root,
+                kind="normal",
+                wake_id=f"wake-n-{idx:03d}",
+                thread_id=t_target.thread_id,
+                created_at=200.0 + float(idx),
+            )
+        )
+
+    initial_signals, initial_errors = store.wakes.pending_report(limit=_LIMIT_COUNT)
+    assert not initial_errors
+    assert [item.wake_signal_id for item in initial_signals] == [
+        f"wake-u-{idx:03d}" for idx in range(_LIMIT_COUNT)
+    ]
+
+    # 1) 另一进程把第 23 名（wake-u-022，原 created_at=122.0）原子替换成 created_at=5.0，下一次读取须跃入队首。
+    promoted_path = urgent_paths[22]
+    promoted_payload = json.loads(promoted_path.read_text(encoding="utf-8"))
+    promoted_payload["created_at"] = 5.0
+    _atomic_replace_text(
+        promoted_path,
+        json.dumps(promoted_payload, ensure_ascii=False, sort_keys=True),
+    )
+
+    after_promote, promote_errors = store.wakes.pending_report(limit=_LIMIT_COUNT)
+    assert not promote_errors
+    assert after_promote[0].wake_signal_id == "wake-u-022"
+    assert after_promote[0].created_at == 5.0
+    assert [item.to_dict() for item in after_promote] == _full_scan_reference(
+        root, limit=_LIMIT_COUNT
+    )[0]
+
+    prepared_promoted = prepare_background_context(
+        agent=agent,
+        store=store,
+        thread=t_target,
+        request=_ContextRequest(thread_id=t_target.thread_id),
+    )
+    assert [
+        row["wake_signal_id"] for row in prepared_promoted.payload.pending_wake_signals
+    ] == ["wake-u-022"]
+
+    # 2) 另一进程把第 21 名之后的 urgent（wake-u-024）写坏语法，并把排在 25 条 urgent 之后的 normal（wake-n-010）写坏字段。
+    corrupted_urgent_path = urgent_paths[24]
+    _atomic_replace_text(corrupted_urgent_path, "{corrupted by other process")
+    corrupted_normal_path = normal_paths[10]
+    bad_normal_payload = json.loads(corrupted_normal_path.read_text(encoding="utf-8"))
+    bad_normal_payload["created_at"] = "corrupt-timestamp"
+    _atomic_replace_text(
+        corrupted_normal_path,
+        json.dumps(bad_normal_payload, ensure_ascii=False, sort_keys=True),
+    )
+
+    expected_rows, expected_errors = _full_scan_reference(root, limit=_LIMIT_COUNT)
+    assert {err["path"] for err in expected_errors} == {
+        str(corrupted_urgent_path),
+        str(corrupted_normal_path),
+    }
+
+    for _ in range(2):
+        signals_after_corrupt, errors_after_corrupt = store.wakes.pending_report(
+            limit=_LIMIT_COUNT
+        )
+        assert [item.to_dict() for item in signals_after_corrupt] == expected_rows
+        assert errors_after_corrupt == expected_errors
+
+    # 3) 另一进程通过真实 ConversationStore.wakes.cache_delivery 原子更新同名唤醒元数据，本进程也能立即看见。
+    other_process_store = ConversationStore(root)
+    other_process_store.wakes.cache_delivery("wake-u-022", {"prompt": "cross-process-delivery"})
+    refreshed_signals, refreshed_errors = store.wakes.pending_report(limit=_LIMIT_COUNT)
+    assert refreshed_signals[0].wake_signal_id == "wake-u-022"
+    assert refreshed_signals[0].metadata["owner_delivery"] == {
+        "prompt": "cross-process-delivery"
+    }
+    assert refreshed_errors == expected_errors
+
