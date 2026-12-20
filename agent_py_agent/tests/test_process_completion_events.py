@@ -155,6 +155,7 @@ def test_posix_process_probes_force_c_locale(monkeypatch, probe, locale_name):
     monkeypatch.setenv("PROCESS_LOCALE_TEST_MARKER", "inherited")
     monkeypatch.setattr(registry_module, "sys", SimpleNamespace(platform="freebsd"))
     monkeypatch.setattr(registry_module, "_IS_WINDOWS", False)
+    monkeypatch.setattr(registry_module, "_PROC_MOUNTED", False)
     original_read_text, original_is_dir = Path.read_text, Path.is_dir
 
     def without_proc_read(path, *args, **kwargs):
@@ -238,6 +239,7 @@ def legacy_birth_probe(monkeypatch):
 
     monkeypatch.setattr(registry_module, "sys", SimpleNamespace(platform="freebsd"))
     monkeypatch.setattr(registry_module, "_IS_WINDOWS", False)
+    monkeypatch.setattr(registry_module, "_PROC_MOUNTED", False)
     # 每个旧locale样本独立复核，避免其它用例的成功等价缓存掩盖拒读/复用反例。
     monkeypatch.setattr(registry_module, "_LEGACY_BIRTH_EQUIVALENTS", {}, raising=False)
     monkeypatch.setattr(registry_module, "capture_process_birth_token", lambda observed: current)
@@ -875,6 +877,7 @@ def native_process_probe(monkeypatch):
     # 无 proc 且没有 Darwin libproc 的 POSIX 仍从 ps 获取兼容投影。
     monkeypatch.setattr(module, "sys", SimpleNamespace(platform="freebsd"))
     monkeypatch.setattr(module, "_IS_WINDOWS", False)
+    monkeypatch.setattr(module, "_PROC_MOUNTED", False)
     monkeypatch.setattr(module.subprocess, "run", run)
     monkeypatch.setattr(module, "_DEFAULT_SUBPROCESS_RUN", run, raising=False)
     monkeypatch.setattr(module, "_native_host_birth_text", lambda _birth: "")
