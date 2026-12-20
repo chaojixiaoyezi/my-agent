@@ -444,12 +444,19 @@ def pending_run_fields(agent, run, current):
 # LLM: 检查只读准确 job 所有 active rules 和 TaskLink，不读正文或其它监控；runner 活性由原出生指纹合同判定。
 # 函数用途: 展示当前执行、等待及取消状态，供用户决定是否重新核对或停止。
 def inspect_monitor_execution(agent, repository, job_id, *, actor=None):
+    from ..conversation.run_claim import user_input_lane_view
     from .repository import _runner_liveness
     job = repository.get_job(job_id)
     authorize_job(repository, job, actor, home_root=getattr(getattr(agent, 'home_paths', None), 'root', None), operation='read')
     rows, errors = repository._valid_runs(repository._store_snapshot(readonly=True))
     result = []
     current = time.time()
+    with user_input_lane_view():
+        pending_by_run = {
+            run['run_id']: pending_run_fields(agent, run, current)
+            for run in rows
+            if run['job_id'] == job_id
+        }
     for run in rows:
         if run['job_id'] != job_id:
             continue
@@ -460,7 +467,7 @@ def inspect_monitor_execution(agent, repository, job_id, *, actor=None):
             'runner_liveness': _runner_liveness(run) if run['status'] in {'claimed', 'running'} else 'not_claimed',
             'cancel_requested': bool(run.get('cancel_requested_at')), 'cancel_cleanup_confirmed': run.get('cancel_cleanup_confirmed') is True,
             'pending_input_count': len(getattr(link, 'input_dependency_refs', ())) if not error else None,
-            **pending_run_fields(agent, run, current)})
+            **pending_by_run[run['run_id']]})
     return {'job_id': job_id, 'version': job['version'], 'definition_generation': job.get('definition_generation', 1),
             'runs': result, 'load_error_codes': errors}
 

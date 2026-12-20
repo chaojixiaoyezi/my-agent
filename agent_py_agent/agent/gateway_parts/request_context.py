@@ -329,9 +329,41 @@ def _processing_stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _processing_lane(entry):
+def _read_processing_lane(path: Path, stamp: tuple) -> tuple[tuple | None, tuple]:
     from .io import read_json_file_report, read_json_snapshot
 
+    for step in (0, 1):
+        report = read_json_file_report(path, context="gateway.s11.admitted_request", blocking=False)
+        if report.lock_busy:
+            # processing 写者原子发布。只读提示不等文件锁，后续持久领取仍须独立核验。
+            report = read_json_snapshot(path, context="gateway.s11.admitted_request", trusted_root=path.parent)
+        current = path.lstat()
+        if not stat.S_ISREG(current.st_mode):
+            return None, ()
+        observed = _processing_stamp(current)
+        if observed == stamp:
+            lane = () if report.load_error or not report.payload else _admitted_lane(report.payload, path.stem)
+            return stamp, lane
+        # DirEntry 会记住第一次 stat；普通更新改用刚核实的版本重读，不复用旧提示。
+        if step == 0:
+            stamp = observed
+    # 连续更新时仅取一次当前原子快照作让行提示，不把它绑定到未经核实的版本。
+    report = read_json_snapshot(path, context="gateway.s11.admitted_request", trusted_root=path.parent)
+    return None, (() if report.load_error or not report.payload else _admitted_lane(report.payload, path.stem))
+
+
+def _store_admitted_lanes(items) -> None:
+    if not items:
+        return
+    with _HISTORY_REPAIR_LOCK:
+        for path, stamp, lane in items:
+            _ADMITTED_LANES[path] = stamp, lane
+            _ADMITTED_LANES.move_to_end(path)
+        while len(_ADMITTED_LANES) > _HISTORY_REPAIR_LIMIT:
+            _ADMITTED_LANES.popitem(last=False)
+
+
+def _processing_lane(entry):
     path = Path(entry.path)
     info = entry.stat(follow_symlinks=False)
     if not stat.S_ISREG(info.st_mode):
@@ -342,35 +374,118 @@ def _processing_lane(entry):
         if cached is not None and cached[0] == stamp:
             _ADMITTED_LANES.move_to_end(path)
             return cached[1]
-    for _ in range(2):
-        report = read_json_file_report(path, context="gateway.s11.admitted_request", blocking=False)
-        if report.lock_busy:
-            # processing 写者原子发布。只读提示不等文件锁，后续持久领取仍须独立核验。
-            report = read_json_snapshot(path, context="gateway.s11.admitted_request", trusted_root=path.parent)
-        current = path.lstat()
-        if not stat.S_ISREG(current.st_mode):
-            return ()
-        observed = _processing_stamp(current)
-        if observed == stamp:
-            if report.load_error or not report.payload:
-                return ()
-            lane = _admitted_lane(report.payload, path.stem)
-            break
-        # DirEntry 会记住第一次 stat；普通更新改用刚核实的版本重读，不复用旧提示。
-        stamp = observed
-    else:
-        # 连续更新时仅取一次当前原子快照作让行提示，不把它绑定到未经核实的版本。
-        report = read_json_snapshot(path, context="gateway.s11.admitted_request", trusted_root=path.parent)
-        return () if report.load_error or not report.payload else _admitted_lane(report.payload, path.stem)
-    with _HISTORY_REPAIR_LOCK:
-        _ADMITTED_LANES[path] = stamp, lane
-        _ADMITTED_LANES.move_to_end(path)
-        if len(_ADMITTED_LANES) > _HISTORY_REPAIR_LIMIT:
-            _ADMITTED_LANES.popitem(last=False)
+    verified_stamp, lane = _read_processing_lane(path, stamp)
+    if verified_stamp is not None:
+        _store_admitted_lanes(((path, verified_stamp, lane),))
     return lane
 
 
-def admitted_user_input_on_lane(agent: object, thread_id: str) -> bool:
+def _indexed_owner_processing_names(paths, identity) -> tuple[str, ...] | None:
+    from . import request_active_index as active_index
+    from .paths import GatewayPaths
+
+    if not isinstance(paths, GatewayPaths):
+        return None
+    shards = (active_index.owner_active_shard(identity),)
+    view = active_index.read_active_shards(paths.inbox, shards, limit=None, include_pending=True)
+    if view.gap in active_index.ACTIVE_INDEX_ASSISTABLE_GAPS:
+        if view.gap == "STATUS_ACTIVE_INDEX_MISSING" and active_index.active_spool_is_known_empty(paths.inbox):
+            return ()
+        try:
+            active_index.reconcile_active_slice(paths.inbox)
+        except active_index.ACTIVE_INDEX_READ_FAILURES:
+            active_index.wake_active_index_after_failure(paths.inbox)
+            return None
+        view = active_index.read_active_shards(paths.inbox, shards, limit=None, include_pending=True)
+    if view.gap:
+        active_index.wake_active_index_after_failure(paths.inbox)
+        return None
+    return view.names
+
+
+def _stat_candidate_file(path: Path) -> os.stat_result | None:
+    try:
+        info = path.stat(follow_symlinks=False)
+    except FileNotFoundError:  # absent: active_members also holds pending turns and finished turns before forget
+        return None
+    return info if stat.S_ISREG(info.st_mode) else None
+
+
+def _stat_scandir_entry(entry) -> os.stat_result | None:
+    try:
+        info = entry.stat(follow_symlinks=False)
+    except FileNotFoundError:  # absent: processing request left directory between readdir and stat
+        return None
+    return info if stat.S_ISREG(info.st_mode) else None
+
+
+def _read_processing_lane_if_present(path: Path, stamp: tuple) -> tuple[tuple | None, tuple]:
+    try:
+        return _read_processing_lane(path, stamp)
+    except FileNotFoundError:  # absent: processing request left directory while reading snapshot
+        return None, ()
+
+
+def _observe_processing_candidates(paths, names: tuple[str, ...] | None) -> list[tuple[Path, tuple]]:
+    observed: list[tuple[Path, tuple]] = []
+    if names is not None:
+        for name in names:
+            path = paths.processing / name
+            info = _stat_candidate_file(path)
+            if info is not None:
+                observed.append((path, _processing_stamp(info)))
+        return observed
+    try:
+        scandir = os.scandir(paths.processing)
+    except FileNotFoundError:  # absent: processing spool directory has not been created yet
+        return observed
+    with scandir as entries:
+        for entry in entries:
+            if not entry.name.endswith(".json"):
+                continue
+            info = _stat_scandir_entry(entry)
+            if info is not None:
+                observed.append((Path(entry.path), _processing_stamp(info)))
+    return observed
+
+
+def _partition_cached_lanes(observed: list[tuple[Path, tuple]]) -> tuple[list[tuple], list[tuple[Path, tuple]]]:
+    lanes: list[tuple] = []
+    misses: list[tuple[Path, tuple]] = []
+    with _HISTORY_REPAIR_LOCK:
+        for path, stamp in observed:
+            cached = _ADMITTED_LANES.get(path)
+            if cached is not None and cached[0] == stamp:
+                _ADMITTED_LANES.move_to_end(path)
+                if cached[1]:
+                    lanes.append(cached[1])
+            else:
+                misses.append((path, stamp))
+    return lanes, misses
+
+
+def _collect_owner_lanes(paths, identity) -> tuple[tuple, ...]:
+    observed = _observe_processing_candidates(paths, _indexed_owner_processing_names(paths, identity))
+    if not observed:
+        return ()
+    lanes, misses = _partition_cached_lanes(observed)
+    verified: list[tuple[Path, tuple, tuple]] = []
+    for path, stamp in misses:
+        verified_stamp, lane = _read_processing_lane_if_present(path, stamp)
+        if verified_stamp is not None:
+            verified.append((path, verified_stamp, lane))
+        if lane:
+            lanes.append(lane)
+    _store_admitted_lanes(verified)
+    return tuple(lane for lane in lanes if lane and lane[0] == identity)
+
+
+def admitted_user_input_on_lane(
+    agent: object,
+    thread_id: str,
+    *,
+    lane_view: dict | None = None,
+) -> bool:
     """只读取当前准入请求，按宿主冻结的 owner 和会话归属确认用户回合。"""
     from .paths import gateway_paths
 
@@ -388,11 +503,7 @@ def admitted_user_input_on_lane(agent: object, thread_id: str) -> bool:
             return False
     paths = gateway_paths(agent)
 
-    def matches(entry):
-        try:
-            lane = _processing_lane(entry)
-        except OSError:
-            return False  # 该请求已经离开处理队列，继续核对其它文件。
+    def lane_matches(lane):
         if not lane or lane[0] != identity:
             return False
         _, thread, route = lane
@@ -406,11 +517,33 @@ def admitted_user_input_on_lane(agent: object, thread_id: str) -> bool:
         )
         return selected is not None and not error and selected.thread_id == thread_id
 
-    try:
-        with os.scandir(paths.processing) as entries:
-            return any(entry.name.endswith(".json") and matches(entry) for entry in entries)
-    except OSError:
+    if lane_view is not None:
+        view_key = (paths.processing, identity)
+        owner_lanes = lane_view.get(view_key)
+        if owner_lanes is None:
+            owner_lanes = _collect_owner_lanes(paths, identity)
+            lane_view[view_key] = owner_lanes
+        return any(lane_matches(lane) for lane in owner_lanes)
+
+    observed = _observe_processing_candidates(paths, _indexed_owner_processing_names(paths, identity))
+    if not observed:
         return False
+    lanes, misses = _partition_cached_lanes(observed)
+    if any(lane_matches(lane) for lane in lanes):
+        return True
+    if not misses:
+        return False
+    verified: list[tuple[Path, tuple, tuple]] = []
+    matched = False
+    for path, stamp in misses:
+        verified_stamp, lane = _read_processing_lane_if_present(path, stamp)
+        if verified_stamp is not None:
+            verified.append((path, verified_stamp, lane))
+        if lane_matches(lane):
+            matched = True
+            break
+    _store_admitted_lanes(verified)
+    return matched
 
 
 # LLM: 这里只表示准确请求、目标或活动任务选出的合格工作区，不证明当前回合已执行任务；生命周期仍在首个可升级工具调用时激活。

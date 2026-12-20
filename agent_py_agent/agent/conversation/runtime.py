@@ -132,7 +132,12 @@ from .models import (
     WakeSignal,
     new_id,
 )
-from .run_claim import claim_heartbeat_interval_seconds, user_input_turn_on_lane
+from .run_claim import (
+    claim_heartbeat_interval_seconds,
+    suspend_user_input_lane_view,
+    user_input_lane_view,
+    user_input_turn_on_lane,
+)
 from .session_tasks import SESSION_TASK_CANCELLED, SESSION_TASK_TERMINAL_STATUSES
 from .store import ConversationStore
 
@@ -3736,30 +3741,33 @@ def _consume_pending_wake_signals(
     wakes = scheduler.store.wakes
     wake_signals = wakes.pending(limit=0, thread_id=target_thread_id) if target_thread_id else wakes.pending(limit=0)
     _prefer_independent_due(wake_signals, current)
-    for signal in wake_signals:
-        if current_slice_stopping() or current_slice_restart_parked():
-            break
-        if target_thread_id and signal.thread_id != target_thread_id:
-            continue
-        if wake_limit > 0 and len(attempted) >= wake_limit:
-            break
-        if _is_scheduler_attention_wake(signal):
-            if not (_wake_waits_this_tick(scheduler, signal, current) or wake_attempt_deferred(scheduler, signal, current)):
-                attempted.add(signal.wake_signal_id)
-                _consume_scheduler_attention_wake(scheduler, signal, current=current, handled=handled)
-            continue
-        if _skip_pending_wake_signal(
-            scheduler,
-            signal,
-            current=current,
-            reported=reported,
-            handled=handled,
-            attempted=attempted,
-        ):
-            continue
-        _consume_wake_signal_batch(
-            scheduler, signal, wake_signals, reports, reported, handled, attempted, current,
-        )
+    with user_input_lane_view():
+        for signal in wake_signals:
+            if current_slice_stopping() or current_slice_restart_parked():
+                break
+            if target_thread_id and signal.thread_id != target_thread_id:
+                continue
+            if wake_limit > 0 and len(attempted) >= wake_limit:
+                break
+            if _is_scheduler_attention_wake(signal):
+                if not (_wake_waits_this_tick(scheduler, signal, current) or wake_attempt_deferred(scheduler, signal, current)):
+                    attempted.add(signal.wake_signal_id)
+                    with suspend_user_input_lane_view():
+                        _consume_scheduler_attention_wake(scheduler, signal, current=current, handled=handled)
+                continue
+            if _skip_pending_wake_signal(
+                scheduler,
+                signal,
+                current=current,
+                reported=reported,
+                handled=handled,
+                attempted=attempted,
+            ):
+                continue
+            with suspend_user_input_lane_view():
+                _consume_wake_signal_batch(
+                    scheduler, signal, wake_signals, reports, reported, handled, attempted, current,
+                )
     return reported
 
 
@@ -4612,19 +4620,20 @@ def _ready_background_thread_ids(
         # 准备阶段的单次 I/O 可能越过截止点。只给唤醒补一个有界读片，观察和策略仍用原截止点。
         wake_deadline = max(deadline, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
         signals = _gateway_ready_wakes(scheduler, limit, wake_deadline, ready)
-    for signal in signals:
-        if limit > 0 and len(ready) >= limit:
-            break
-        normalized = str(signal.thread_id or "").strip()
-        if not normalized or normalized in seen:
-            continue
-        retirement = _is_legacy_audit_wake(signal)
-        if not retirement and _wake_waits_this_tick(scheduler, signal, current):
-            continue
-        append(normalized, signal.root_task_id, retirement=retirement or _is_scheduler_attention_wake(signal),
-               wake=signal)
-        if limit > 0 and len(ready) >= limit:
-            return tuple(ready)
+    with user_input_lane_view():
+        for signal in signals:
+            if limit > 0 and len(ready) >= limit:
+                break
+            normalized = str(signal.thread_id or "").strip()
+            if not normalized or normalized in seen:
+                continue
+            retirement = _is_legacy_audit_wake(signal)
+            if not retirement and _wake_waits_this_tick(scheduler, signal, current):
+                continue
+            append(normalized, signal.root_task_id, retirement=retirement or _is_scheduler_attention_wake(signal),
+                   wake=signal)
+            if limit > 0 and len(ready) >= limit:
+                return tuple(ready)
     if limit > 0 and len(ready) >= limit:
         return tuple(ready)
     if deadline is None:
@@ -4844,19 +4853,20 @@ class _BackgroundSchedulerThreadLaneMixin:
         deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
         cursor = self.store.wakes.planning_pending_cursor()
         try:
-            for signal in cursor.page(limit=16, deadline=deadline):
-                if time.monotonic() >= deadline:
-                    break
-                if _is_legacy_audit_wake(signal):
-                    return True
-                if _is_scheduler_attention_wake(signal):
-                    if not _wake_waits_this_tick(self, signal, now):
+            with user_input_lane_view():
+                for signal in cursor.page(limit=16, deadline=deadline):
+                    if time.monotonic() >= deadline:
+                        break
+                    if _is_legacy_audit_wake(signal):
                         return True
-                    continue
-                if (not _wake_waits_this_tick(self, signal, now)
-                        and self._recovery_guard.block_for_task(signal.root_task_id) is None
-                        and _wake_supply_ready(self, signal, now)):
-                    return True
+                    if _is_scheduler_attention_wake(signal):
+                        if not _wake_waits_this_tick(self, signal, now):
+                            return True
+                        continue
+                    if (not _wake_waits_this_tick(self, signal, now)
+                            and self._recovery_guard.block_for_task(signal.root_task_id) is None
+                            and _wake_supply_ready(self, signal, now)):
+                        return True
             return False
         finally:
             cursor.close()
