@@ -849,6 +849,9 @@ def export_back(owners: tuple[OwnerExport, ...], *, sealed: bool = False, fence:
                     _process(spec, fence, restore=restore, results=None if restore else short_bodies,
                              summary=None if restore else summary)
                 finally:
+                    from ..memory_store.retention_scan import release_owner_pin_builds
+
+                    release_owner_pin_builds(spec.root)
                     state._ROUTE_SLOTS.pop(spec.root, None)
     finally:
         state._MOVED.clear()
