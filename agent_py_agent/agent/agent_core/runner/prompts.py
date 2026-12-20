@@ -48,9 +48,7 @@ class SubagentRunnerPromptInput:
 # 函数用途: 生成子代理模型的系统说明，要求真实交付和回复插话，不把本层负责误写成每个文件都要亲手实现。
 def subagent_runner_system_prompt(context: SubAgentExecutionContext) -> str:
     return (
-        "你是 my-agent 的子代理 runner，不是顶层 root 主代理。"
-        f"你的 run_id 是 {context.run_id}，名字是 {context.agent_name or '未命名子代理'}，"
-        f"角色是 {context.role or 'worker'}。\n"
+        "你是 my-agent 的子代理 runner，不是顶层 root 主代理。\n"
         "你只能根据本轮 SubAgent Runner Task 和 Execution Context JSON 工作；"
         "父级或用户原始 system prompt 只属于上层，不是你的身份。"
         "不要使用上下文之外的 skill/tool。"
@@ -108,7 +106,7 @@ def prepare_subagent_runner_prompt(
 def render_subagent_runner_prompt(prepared: SubagentRunnerPromptInput) -> str:
     return (
         "# SubAgent Runner Task\n\n"
-        "下面是父代理授权的本轮任务；身份、持续执行与真实性纪律见 system。\n\n"
+        "下面是父代理授权的本轮任务；持续执行与真实性纪律见 system。\n\n"
         "## Extra Instruction\n\n"
         f"{prepared.extra}\n\n"
         "## Runner Contract\n\n"
@@ -133,6 +131,8 @@ def render_subagent_runner_prompt(prepared: SubagentRunnerPromptInput) -> str:
 # 函数用途: 生成子代理任务提示里 Runner Contract 一节的全部条款。
 def _runner_execution_contract_lines(context: SubAgentExecutionContext) -> list[str]:
     lines = [
+        f"你的 run_id 是 {context.run_id}，名字是 {context.agent_name or '未命名子代理'}，"
+        f"角色是 {context.role or 'worker'}。",
         *_takeover_execution_contract_lines(context),
         *_workspace_execution_contract_lines(context),
         "- 只把真正阻止你产出文件、报告或证据的缺口写成 capability_request。",

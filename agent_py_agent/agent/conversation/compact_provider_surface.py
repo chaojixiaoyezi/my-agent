@@ -60,6 +60,7 @@ class ConversationCompactProviderSurface:
         default=None, repr=False, compare=False,
     )
     media_decision: CompactMediaDecision | None = field(default=None, repr=False, compare=False)
+    stable_user_prefix: str = ""
 
 
 # LLM: Tool registration, protocol selection, catalog rendering, and native schemas intentionally
@@ -172,6 +173,7 @@ def prepare_conversation_compact_provider_surface(
     )
     return ConversationCompactProviderSurface(
         stable_prompt_prefix=str(layout.stable_prefix),
+        stable_user_prefix=layout.stable_user_prefix,
         tools=tuple(deepcopy(list(native_tools))) if native_tools is not None else None,
         system_instruction=provider_system_instruction(getattr(agent, "backend", None)),
         volatile_sections=tuple(
@@ -243,6 +245,7 @@ def conversation_compact_provider_prompt(
     return CacheStructuredPrompt(
         surface.stable_prompt_prefix,
         str(instruction or "").strip(),
+        stable_user_prefix=surface.stable_user_prefix,
     )
 
 

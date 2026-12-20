@@ -30,7 +30,7 @@ from ..common import agent_time
 from ..settings import AgentConfig
 from ..settings.defaults import context_window_or_default
 from ..user_space.approval_mode import is_permission_admin
-from .cache_layout import CacheStructuredPrompt
+from .cache_layout import CacheStructuredPrompt, prompt_cache_layout
 from .memory_context import MemoryContextOptions, memory_context_text
 from .runtime_injection import (
     InjectionValue,
@@ -499,11 +499,14 @@ def render_prepared_prompt(prepared: PromptRenderInput) -> str:
     from ..agent_core.runtime.turn_trigger import current_turn_text
 
     if prepared.native_tool_use:
+        # 目录随授权范围变化，协议说明仍在 system。按来源拆分，避免从展示文案反推边界。
+        catalog = prompt_cache_layout(prepared.tool_catalog)
         return CacheStructuredPrompt(
             _native_cache_stable_prefix(
                 system_prompt=prepared.system_prompt, owner_scope=prepared.owner_scope,
-                dynamic=prepared.dynamic, tool_catalog=prepared.tool_catalog,
+                dynamic=prepared.dynamic, tool_catalog=catalog.stable_prefix if catalog else prepared.tool_catalog,
             ),
+            stable_user_prefix=catalog.stable_user_prefix if catalog else "",
             stable_components=prepared.stable_components,
             volatile_sections=_native_cache_volatile_sections(
                 memory_text=prepared.memory_text, tool_recommendations=prepared.recommendations,
