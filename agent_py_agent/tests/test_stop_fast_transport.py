@@ -181,6 +181,8 @@ def test_feishu_stop_waits_past_ordinary_http_lock_budget(gateway, monkeypatch, 
     code, result = replies[0]
     assert code in {200, 202} and result.get("error_code") != "GATEWAY_LOCK_BUSY", result
     assert result["operation_id"] == operation_id
+    # 此宿主只启动了 HTTP。锁释放后按原义务推进，队列清空才检查实际终态。
+    assert operations.drain_stop_obligations(gateway[0], gateway[1]) is None
     assert read_json_file(gateway[1].terminal / queued.name)["terminal_response"]["status"] == "cancelled"
 
 
@@ -343,15 +345,12 @@ def test_stop_pool_hands_off_before_unlock_and_preserves_original_generation(gat
 
     _, paths, server = gateway
     assert server.server._lanes._lane_executors["stop"]._max_workers == 2
-    monkeypatch.setattr(http_lanes, "HTTP_REQUEST_DEADLINE_SECONDS", 0.15)
     _, thread = _owner_thread(gateway, "feishu")
     original = _queue_for_thread(gateway, "feishu", thread.thread_id, "original")
-    replies, waiting = {}, []
-    transition = operations.gateway_control_operation_transition
-
-    def observe(paths, operation_id):
-        waiting.append(operation_id)
-        return transition(paths, operation_id)
+    # 短预算只施加于被测停止请求。两次普通 /ask 要完成真实入队，才能检验原代和后继。
+    ordinary_deadline = http_lanes.HTTP_REQUEST_DEADLINE_SECONDS
+    monkeypatch.setattr(http_lanes, "HTTP_REQUEST_DEADLINE_SECONDS", 0.15)
+    replies = {}
 
     def stop(message, conversation):
         replies[message] = _post(gateway, "feishu", "/client/turn-stop",
@@ -364,12 +363,11 @@ def test_stop_pool_hands_off_before_unlock_and_preserves_original_generation(gat
                 scope = GatewayControlScope("wave-user", "feishu", "wave-session", metadata={"message_id": message})
                 ids.append(operations.gateway_control_operation_id(scope))
                 assert stack.enter_context(operations.try_gateway_control_operation_transition(paths, ids[-1]))
-            monkeypatch.setattr(operations, "gateway_control_operation_transition", observe)
             for message in ("first", "second"):
                 workers.append(threading.Thread(target=stop, args=(message, "wave-session")))
                 workers[-1].start()
-            assert _until(lambda: set(ids) <= set(waiting))
-            time.sleep(0.2)
+            # 两把操作锁保持占用。应能在解锁之前交接两份原代义务、释放两个 HTTP 工位。
+            assert _until(lambda: set(ids) <= set(stop_convergence.due_stop_obligations(paths)[0]))
             workers.append(threading.Thread(target=stop, args=("independent", "unrelated")))
             workers[-1].start()
             budget = stop_convergence.STOP_FIRST_CONVERGENCE_WAIT_SECONDS + operations._STOP_RESPONSE_MARGIN_SECONDS
@@ -382,7 +380,9 @@ def test_stop_pool_hands_off_before_unlock_and_preserves_original_generation(gat
                 assert code == 202 and reply["operation_id"] == operation_id and "正在停止" in reply["message"], reply
                 receipt = operations.read_gateway_control_operation(paths, operation_id, read_only=True)
                 assert original.stem in receipt.stop_manifest["stop_requests"]
-            successor = _queue_for_thread(gateway, "feishu", thread.thread_id, "successor")
+            with monkeypatch.context() as ordinary:
+                ordinary.setattr(http_lanes, "HTTP_REQUEST_DEADLINE_SECONDS", ordinary_deadline)
+                successor = _queue_for_thread(gateway, "feishu", thread.thread_id, "successor")
             code, replay = _post(gateway, "feishu", "/client/turn-stop", {"message_id": "first"})
             assert code == 202 and replay["operation_id"] == ids[0], replay
             code, conflict = _post(gateway, "feishu", "/client/turn-stop", {"message_id": "first", "scope": "session"})

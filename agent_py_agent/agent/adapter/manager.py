@@ -792,15 +792,6 @@ class _ChannelIngressCoordinator:
                 # 清理被中断的回复后先释放停止队头。本条命令仍经原操作号投递唯一结论。
                 if ingress_lane(record)[1]:
                     return GatewayIngressAdvance(INGRESS_STOP_REPLY_PENDING)
-                if submission.ok and submission.control_state in {"prepared", "executing"} and submission.message:
-                    # 受理进度与最后的退出结论分用原操作号的两个投递键，入站恢复不会重复发进度。
-                    key = _gateway_delivery_key(
-                        message_id=msg.message_id, request_id=submission.operation_id, phase="progress",
-                    )
-                    if not self._manager._send_gateway_reply(
-                        msg, submission.operation_id, submission.message, idempotency_key=key,
-                    ):
-                        raise RuntimeError("停止已登记，受理进度尚未送达，请按原操作号继续核对。")
             if needs_watcher:
                 adapter = self._manager._adapters.get(record.channel)
                 if adapter is None:

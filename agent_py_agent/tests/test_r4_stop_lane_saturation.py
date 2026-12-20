@@ -295,24 +295,31 @@ def test_simultaneous_turn_stops_survive_queue_wait_and_settle_original_turns(tm
         for client, data in clients:
             client.send(data)
         operations_by_request = {}
-        for (client, _), (_, owner, path) in zip(clients, scopes, strict=True):
+        for (client, _), (_, _, path) in zip(clients, scopes, strict=True):
             with client.getresponse() as response:
                 body = json.loads(response.read())
                 assert response.status in (200, 202), body
-            assert read_json_file(path)["cancel_requested"] is True
             operations_by_request[path.stem] = body["operation_id"]
-            request_worker._finish_claimed_gateway_request(
-                paths, path, path.stem, {"id": path.stem, "status": "interrupted", "ok": False, "response": "已中断"},
-                conversation_store=owner.conversation_store, execution_agent=owner,
-            )
         assert len(set(operations_by_request.values())) == len(scopes)
-        # 冷读磁盘义务，不再发 POST。
+        # 冷读磁盘义务，不再发 POST。与飞书一样由原回合在实际收到取消后退出。
         monkeypatch.setattr(stop_convergence, "_INDEXES", {})
+        pending = {path: owner for _, owner, path in scopes}
         deadline = time.monotonic() + 30
         while (delay := operations.drain_stop_obligations(agent, paths)) is not None:
             assert time.monotonic() < deadline
+            for path, owner in list(pending.items()):
+                original = read_json_file(path)
+                if "cancel_requested" not in original:
+                    continue
+                assert original["cancel_requested"] is True
+                request_worker._finish_claimed_gateway_request(
+                    paths, path, path.stem, {"id": path.stem, "status": "interrupted", "ok": False, "response": "已中断"},
+                    conversation_store=owner.conversation_store, execution_agent=owner,
+                )
+                del pending[path]
             if delay > 0:
                 time.sleep(min(delay, 0.1))
+        assert not pending
         for key, op in operations_by_request.items():
             receipt = operations.read_gateway_control_operation(paths, op)
             assert receipt.state == "completed" and receipt.expected_turn_id == key, receipt.stop_manifest

@@ -538,7 +538,8 @@ class TuiControlOperationReconciler:
             and bool(operation_id)
         )
         if (retry_saved and entry.command_kind == "stop" and not entry.operation_id and operation_id
-                and result.ok and result.control_state in {"prepared", "executing"} and result.message):
+                and result.ok and result.message and result.delivery_status == "unknown"
+                and result.control_state in {"prepared", "executing", "stop_convergence_pending"}):
             self.on_error(ControlRetryNotice(result.message))
         elif retry_saved and notice and not entry.retry_notice_sent:
             self.on_error(ControlRetryNotice(notice))
