@@ -118,7 +118,10 @@ def _plain_gateway_handle(
     if is_silent_user_stop(response):
         ctx.job.completion_status = "interrupted"
         return "", False
-    if response.get("status") == "work_pending":
+    if (
+        response.get("status") == "work_pending"
+        or response.get("turn_end_reason") == "unfinished"
+    ):
         ctx.job.completion_status = "unfinished"
     else:
         ctx.job.completion_status = "completed" if response.get("ok") else "failed"

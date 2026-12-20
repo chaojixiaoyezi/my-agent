@@ -477,7 +477,16 @@ class ForegroundSupplyUnavailable(RuntimeError):
     def host_result(self):
         from .agent_core.models import AgentRunResult
 
-        return AgentRunResult("", str(self), "host", 0, runtime_source="foreground_supply")
+        return AgentRunResult(
+            "",
+            str(self),
+            "host",
+            0,
+            runtime_status="unfinished",
+            runtime_reason="foreground_supply_unavailable",
+            runtime_source="foreground_supply",
+            turn_end_reason="unfinished",
+        )
 
 
 def _supply_public_name(config, fallback):

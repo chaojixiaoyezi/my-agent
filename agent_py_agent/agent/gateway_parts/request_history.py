@@ -158,7 +158,7 @@ class GatewayAssistantTurn:
             from ..conversation.background_history import completed_display_snapshot
 
             display_status = {
-                "done": "failed" if self.end_reason == "max-tokens" else "completed",
+                "done": "failed" if self.end_reason == "max-tokens" else ("unfinished" if self.end_reason == "unfinished" else "completed"),
                 "failed": "failed",
                 "interrupted": "interrupted",
                 "work_pending": "unfinished",
