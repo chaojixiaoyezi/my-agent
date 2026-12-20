@@ -25,13 +25,8 @@ _ROUTING_VERSION_COUNT = 2
 _ROUTING_CACHE_MAX_ENTRIES_COUNT = 128
 # 分桶清单的最大可读字节数。
 _ROUTING_MANIFEST_MAX_BYTES = 4096
-class _RoutingCacheLocal(local):
-    def __init__(self) -> None:
-        self.states: OrderedDict[Path, tuple[tuple[int, int, int, int], dict | None]] = OrderedDict()
-
-
 # 清单缓存随线程释放，读写均不争用全局锁。
-_routing_cache = _RoutingCacheLocal()
+_routing_cache = local()
 
 
 # 函数用途: 从已验证的十六进制标识取一级分桶名。
@@ -75,7 +70,9 @@ def read_routing_state(root: Path) -> dict | None:
     path = root / ROUTING_MANIFEST_NAME
     try:
         signature = _manifest_signature(path)
-        cache = _routing_cache.states
+        cache = getattr(_routing_cache, "states", None)
+        if cache is None:
+            cache = _routing_cache.states = OrderedDict()
         cached = cache.get(path)
         if cached is not None and cached[0] == signature:
             cache.move_to_end(path)
@@ -86,18 +83,11 @@ def read_routing_state(root: Path) -> dict | None:
     except (OSError, ValueError):
         return None
     state = _decode_routing_state(raw)
-    _cache_routing_state(path, signature, state)
-    return state.copy() if state is not None else None
-
-
-def _cache_routing_state(
-    path: Path, signature: tuple[int, int, int, int], state: dict | None
-) -> None:
-    cache = _routing_cache.states
     cache[path] = signature, state
     cache.move_to_end(path)
     if len(cache) > _ROUTING_CACHE_MAX_ENTRIES_COUNT:
         cache.popitem(last=False)
+    return state.copy() if state is not None else None
 
 
 # 函数用途: 以原子替换发表清单，只有完成确认后才记录退役时间。
@@ -110,8 +100,6 @@ def _write_routing_state(root: Path, strategy: str, *, empty: bool) -> dict:
         "marked_empty_at": time.time() if empty else None,
     }
     write_text_atomic_beneath(root, (ROUTING_MANIFEST_NAME,), json.dumps(state))
-    path = root / ROUTING_MANIFEST_NAME
-    _cache_routing_state(path, _manifest_signature(path), state.copy())
     return state
 
 

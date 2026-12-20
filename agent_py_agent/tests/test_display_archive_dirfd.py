@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +18,7 @@ from agent_py_agent.agent.common import log_redaction, nofollow_fs
 from agent_py_agent.agent.conversation import display_archive as conv_display_archive
 from agent_py_agent.agent.conversation.background_publication_gate import PublicationGate
 from agent_py_agent.agent.conversation.background_transcript import BackgroundTranscriptSink
+from agent_py_agent.agent.conversation.channels import INTERNAL_SIGNAL_PREFIXES, project_user_reply
 from agent_py_agent.agent.conversation.display_archive import (
     DISPLAY_ARCHIVE_SCHEMA,
     DISPLAY_PAGE_CHARS,
@@ -27,6 +29,7 @@ from agent_py_agent.agent.conversation.display_archive import (
     read_display_archive_page,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.tooling import mcp_client
 from agent_py_agent.agent.tooling.runtime_contracts import ToolResult, ToolSuccessFacts
 from agent_py_agent.tests.test_tool_round_execution import _canonical_calls, _round_request
 
@@ -251,13 +254,13 @@ def test_display_archive_dir_chain_open_count_is_constant(
         assert ref["page_count"] == pages
         cold_counts[pages] = len(recorder.dir_opens)
 
-    assert cold_counts[20] == cold_counts[40]
-    assert cold_counts[20] <= 5
+    assert cold_counts[20] == cold_counts[40] == 4
 
-    # 2. 已初始化路由清单的归档根：20 页与 40 页均只打开归档目录链一次（root -> bucket -> archive_id 共 3 次），
+    # 2. 已初始化路由清单并读热清单签名的归档根：20 页与 40 页均只打开归档目录链一次（root -> bucket -> archive_id 共 3 次），
     #    同时不重复对已投影展示行做二次脱敏投影或待决队列逐行 JSON 序列化。
     agent, store, thread_id = _make_store_and_thread(tmp_path / "warm")
-    archive_display_rows(agent, thread_id=thread_id, rows=[{"kind": "text", "text": "warmup"}])
+    archive_display_rows(agent, thread_id=thread_id, rows=[{"kind": "text", "text": "warmup-create"}])
+    archive_display_rows(agent, thread_id=thread_id, rows=[{"kind": "text", "text": "warmup-read"}])
 
     warm_counts: dict[int, int] = {}
     redaction_counts: dict[int, int] = {}
@@ -277,6 +280,7 @@ def test_display_archive_dir_chain_open_count_is_constant(
         with monkeypatch.context() as patch_ctx:
             recorder.install(patch_ctx)
             patch_ctx.setattr(log_redaction, "redact_sensitive_output_text", counted_redact)
+            patch_ctx.setattr(mcp_client, "redact_sensitive_output_text", counted_redact)
             payload = _structured_tool_progress(event, "write_file", "synthetic/module.py")
         ref = payload["display_archive_ref"]
         assert ref["page_count"] == pages
@@ -469,3 +473,277 @@ def test_display_archive_dirfd_and_portable_outputs_match_each_other_and_pending
         assert manifest == expected_ref
         assert manifest["page_count"] == 20
         assert manifest["row_count"] == len(expected_public_rows)
+
+
+def _baseline_e137abcac_public_text(
+    event: ToolProgressEvent,
+    value: object,
+    *,
+    max_chars: int | None,
+) -> str:
+    text = mcp_client.sanitize_credentials(str(value or ""))
+    if any(marker in text for marker in INTERNAL_SIGNAL_PREFIXES):
+        return "（内部运行状态已省略）"
+    owner_home = str(
+        getattr(getattr(event.request.agent, "home_paths", None), "owner_home_dir", "") or ""
+    )
+    if owner_home:
+        text = text.replace(owner_home, "~/.my-agent/owner")
+    projected = project_user_reply(text).content
+    text = text if max_chars is None and projected == text.strip() else projected
+    if max_chars is None or len(text) <= max_chars:
+        return text
+    keep_head = max_chars * 2 // 3
+    keep_tail = max_chars - keep_head
+    return f"{text[:keep_head]}\n…（内容过长，已省略）…\n{text[-keep_tail:]}"
+
+
+def _baseline_e137abcac_display(
+    event: ToolProgressEvent,
+    value: dict[str, object],
+) -> dict[str, object]:
+    kind = str(value.get("kind") or "").strip().lower()
+    if kind == "diff":
+        rows: list[dict[str, object]] = []
+        raw_rows = value.get("lines")
+        assert isinstance(raw_rows, list)
+        for raw in raw_rows[:180]:
+            if not isinstance(raw, dict):
+                continue
+            row_kind = str(raw.get("kind") or "context").strip().lower()
+            if row_kind not in {"header", "context", "add", "remove"}:
+                row_kind = "context"
+            rows.append(
+                {
+                    "kind": row_kind,
+                    "old_line": raw.get("old_line"),
+                    "new_line": raw.get("new_line"),
+                    "text": _baseline_e137abcac_public_text(
+                        event, raw.get("text"), max_chars=360
+                    ),
+                }
+            )
+        return {
+            "kind": "diff",
+            "path": _baseline_e137abcac_public_text(event, value.get("path"), max_chars=240),
+            "lines_added": int(value.get("lines_added") or 0),
+            "lines_removed": int(value.get("lines_removed") or 0),
+            "lines": rows,
+            "hidden_lines": int(value.get("hidden_lines") or 0) + max(0, len(raw_rows) - 180),
+        }
+    if kind == "write":
+        raw_lines = value.get("lines")
+        assert isinstance(raw_lines, list)
+        return {
+            "kind": "write",
+            "path": _baseline_e137abcac_public_text(event, value.get("path"), max_chars=240),
+            "mode": str(value.get("mode") or "overwrite")[:16],
+            "bytes": int(value.get("bytes") or 0),
+            "binary": value.get("binary") is True,
+            "total_lines": int(value.get("total_lines") or 0),
+            "lines": [
+                _baseline_e137abcac_public_text(event, line, max_chars=360)
+                for line in raw_lines[:180]
+            ],
+            "hidden_lines": int(value.get("hidden_lines") or 0) + max(0, len(raw_lines) - 180),
+        }
+    assert kind == "patch"
+    raw_files = value.get("files")
+    assert isinstance(raw_files, list)
+    files: list[dict[str, object]] = []
+    for raw_file in raw_files[:20]:
+        assert isinstance(raw_file, dict)
+        projected = _baseline_e137abcac_display(event, raw_file)
+        if projected.get("kind") == "diff":
+            files.append(projected)
+    return {
+        "kind": "patch",
+        "files": files,
+        "hidden_files": int(value.get("hidden_files") or 0) + max(0, len(raw_files) - 20),
+    }
+
+
+def _baseline_e137abcac_raw_rows(display: dict[str, object]) -> list[dict[str, str]]:
+    out: list[dict[str, str]] = []
+    kind = display.get("kind")
+    if display.get("path"):
+        out.append({"kind": "header", "text": str(display["path"])})
+    if kind == "patch":
+        raw_files = display.get("files")
+        assert isinstance(raw_files, list)
+        for item in raw_files:
+            if isinstance(item, dict):
+                out.extend(_baseline_e137abcac_raw_rows(item))
+    if kind == "diff":
+        raw_lines = display.get("lines")
+        assert isinstance(raw_lines, list)
+        for row in raw_lines:
+            if isinstance(row, dict):
+                row_kind = str(row.get("kind") or "context")
+                mark = "+" if row_kind == "add" else "-" if row_kind == "remove" else " "
+                number = row.get("new_line") if mark == "+" else row.get("old_line")
+                out.append(
+                    {"kind": row_kind, "text": f"{number or ''} {mark} {row.get('text') or ''}"}
+                )
+    if kind == "write":
+        raw_lines = display.get("lines")
+        assert isinstance(raw_lines, list)
+        for number, text in enumerate(raw_lines, 1):
+            out.append({"kind": "text", "text": f"{number} {text}"})
+    for field in ("hidden_lines", "hidden_files"):
+        if display.get(field):
+            out.append(
+                {
+                    "kind": "notice",
+                    "text": f"执行工具已省略 {display[field]} 项，归档不能恢复未提供的原文。",
+                }
+            )
+    return out
+
+
+def _baseline_e137abcac_safe_rows(
+    event: ToolProgressEvent,
+    display: dict[str, object],
+) -> list[dict[str, str]]:
+    return [
+        {
+            "kind": row["kind"],
+            "text": _baseline_e137abcac_public_text(event, row["text"], max_chars=None),
+        }
+        for row in _baseline_e137abcac_raw_rows(display)
+    ]
+
+
+def _read_archived_rows(store: ConversationStore, ref: Mapping[str, object]) -> list[dict[str, str]]:
+    page_count = int(ref["page_count"])
+    row_count = int(ref["row_count"])
+    texts = ["" for _ in range(row_count)]
+    kinds = ["" for _ in range(row_count)]
+    for page_idx in range(page_count):
+        page = read_display_archive_page(store, dict(ref), page_idx)
+        for row in page["rows"]:
+            idx = row["row_index"]
+            texts[idx] += row["text"]
+            kinds[idx] = row["kind"]
+    return [{"kind": kind, "text": text} for kind, text in zip(kinds, texts, strict=True)]
+
+
+def test_write_diff_patch_protocol_leading_lines_match_baseline_verbatim(
+    tmp_path: Path,
+) -> None:
+    special_samples = {
+        2: "    <tool_call>",
+        3: "    <ns:tag>alpha",
+        4: '    <tag_with_underscore id="1">beta',
+        5: "    【逐条结论|结论项",
+        182: "    <tool_call>",
+        183: "    <ns:tag>omega",
+        184: '    <tag_with_underscore id="2">delta',
+        185: "    【逐条结论|尾部结论项",
+    }
+    source_lines = [
+        special_samples.get(number, f"    value_{number} = {number}")
+        for number in range(1, 206)
+    ]
+
+    # 1. write 预览与归档逐字等于 e137abcac
+    agent_w, store_w, thread_w = _make_store_and_thread(tmp_path / "write-case")
+    write_display: dict[str, object] = {
+        "kind": "write",
+        "path": "synthetic/protocol_lines.py",
+        "lines": list(source_lines),
+        "total_lines": len(source_lines),
+    }
+    write_event = _build_finished_write_event(agent_w, thread_w, write_display)
+    write_result = _structured_tool_progress(write_event, "write_file", "synthetic/protocol_lines.py")
+    assert write_result["display"] == _baseline_e137abcac_display(write_event, write_display)
+    write_rows = _read_archived_rows(store_w, write_result["display_archive_ref"])
+    assert write_rows == _baseline_e137abcac_safe_rows(write_event, write_display)
+
+    # 写死改前关键行输出：预览前 180 行中的行首标签行剥为空串，归档中前 180 行与 180 行后具有完全一致的行号前缀行为
+    assert write_result["display"]["lines"][1:5] == ["", "", "", ""]
+    assert write_rows[2:6] == [
+        {"kind": "text", "text": "2"},
+        {"kind": "text", "text": "3     <ns:tag>alpha"},
+        {"kind": "text", "text": '4     <tag_with_underscore id="1">beta'},
+        {"kind": "text", "text": "5     【逐条结论|结论项"},
+    ]
+    assert write_rows[182:186] == [
+        {"kind": "text", "text": "182"},
+        {"kind": "text", "text": "183     <ns:tag>omega"},
+        {"kind": "text", "text": '184     <tag_with_underscore id="2">delta'},
+        {"kind": "text", "text": "185     【逐条结论|尾部结论项"},
+    ]
+
+    # 2. diff 预览与归档逐字等于 e137abcac
+    diff_lines: list[dict[str, object]] = [
+        {
+            "kind": "add" if number in special_samples else "context",
+            "old_line": None if number in special_samples else number,
+            "new_line": number,
+            "text": text,
+        }
+        for number, text in enumerate(source_lines, 1)
+    ]
+    agent_d, store_d, thread_d = _make_store_and_thread(tmp_path / "diff-case")
+    diff_display: dict[str, object] = {
+        "kind": "diff",
+        "path": "synthetic/protocol_diff.py",
+        "lines_added": len(special_samples),
+        "lines_removed": 0,
+        "lines": diff_lines,
+    }
+    diff_event = _build_finished_write_event(agent_d, thread_d, diff_display)
+    diff_result = _structured_tool_progress(diff_event, "edit_file", "synthetic/protocol_diff.py")
+    assert diff_result["display"] == _baseline_e137abcac_display(diff_event, diff_display)
+    diff_rows = _read_archived_rows(store_d, diff_result["display_archive_ref"])
+    assert diff_rows == _baseline_e137abcac_safe_rows(diff_event, diff_display)
+    assert [row["text"] for row in diff_result["display"]["lines"][1:5]] == ["", "", "", ""]
+    assert diff_rows[2:6] == [
+        {"kind": "add", "text": "2 +"},
+        {"kind": "add", "text": "3 +     <ns:tag>alpha"},
+        {"kind": "add", "text": '4 +     <tag_with_underscore id="1">beta'},
+        {"kind": "add", "text": "5 +     【逐条结论|结论项"},
+    ]
+    assert diff_rows[182:186] == [
+        {"kind": "add", "text": "182 +"},
+        {"kind": "add", "text": "183 +     <ns:tag>omega"},
+        {"kind": "add", "text": '184 +     <tag_with_underscore id="2">delta'},
+        {"kind": "add", "text": "185 +     【逐条结论|尾部结论项"},
+    ]
+
+    # 3. patch 预览与归档（同时覆盖前 20 个预览子文件与第 21 个溢出子文件，且子文件内均含前 180 行与 181+ 行标签行）逐字等于 e137abcac
+    patch_files: list[dict[str, object]] = [
+        {
+            "kind": "diff",
+            "path": f"synthetic/pkg/file_{idx:02d}.py",
+            "lines_added": len(special_samples),
+            "lines_removed": 0,
+            "lines": diff_lines if idx in (0, 20) else diff_lines[:6],
+        }
+        for idx in range(21)
+    ]
+    agent_p, store_p, thread_p = _make_store_and_thread(tmp_path / "patch-case")
+    patch_display: dict[str, object] = {
+        "kind": "patch",
+        "files": patch_files,
+    }
+    patch_event = _build_finished_write_event(agent_p, thread_p, patch_display)
+    patch_result = _structured_tool_progress(patch_event, "apply_patch", "synthetic/pkg")
+    assert patch_result["display"] == _baseline_e137abcac_display(patch_event, patch_display)
+    patch_rows = _read_archived_rows(store_p, patch_result["display_archive_ref"])
+    assert patch_rows == _baseline_e137abcac_safe_rows(patch_event, patch_display)
+    assert len(patch_result["display"]["files"]) == 20
+    assert patch_result["display"]["hidden_files"] == 1
+    assert [row["text"] for row in patch_result["display"]["files"][0]["lines"][1:5]] == [
+        "",
+        "",
+        "",
+        "",
+    ]
+    assert patch_rows[2:6] == diff_rows[2:6]
+    assert patch_rows[182:186] == diff_rows[182:186]
+    tail_file_offset = len(patch_rows) - len(diff_rows)
+    assert patch_rows[tail_file_offset] == {"kind": "header", "text": "synthetic/pkg/file_20.py"}
+    assert patch_rows[tail_file_offset + 2 : tail_file_offset + 6] == diff_rows[2:6]
+    assert patch_rows[tail_file_offset + 182 : tail_file_offset + 186] == diff_rows[182:186]

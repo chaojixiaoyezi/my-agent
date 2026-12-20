@@ -11,7 +11,7 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -154,7 +154,11 @@ from ..tool_context.call_reducer import (
 )
 from ..tool_context.decision_action_execute import HostAction, record_auto_execution
 from ..tool_ir_history import native_tool_ir_history, open_assistant_turn_ir, record_tool_call_ir
-from .display_archive import _display_rows, archive_tool_display, command_display_incomplete
+from .display_archive import (
+    archive_tool_display,
+    command_display_incomplete,
+    format_diff_archive_prefix,
+)
 
 # 无动作闸只由执行轮消费和计数；收口层读取原halt事实，不另设阈值副本。
 # 无动作闸门停止的次数阈值。
@@ -2388,21 +2392,25 @@ def _structured_tool_progress(
             if isinstance(handler_details, dict)
             else None
         )
-        if event.phase == "finished":
-            output, display, prepared_rows = _finished_tool_progress_projection(
-                event, raw_display
-            )
-        else:
-            output = _tool_progress_output(event)
-            display = _public_progress_display(event, raw_display)
-            prepared_rows = None
+        collect_archive = event.phase == "finished"
+        display, display_preprojected = _project_progress_display(
+            event, raw_display, collect_archive=collect_archive
+        )
+        output, output_preprojected = _project_tool_progress_output(
+            event, collect_archive=collect_archive and display_preprojected is None
+        )
         if output:
             payload["output"] = output
         if display:
             payload["display"] = display
-        if event.phase == "finished":
+        if collect_archive:
+            preprojected = (
+                display_preprojected
+                if display_preprojected is not None
+                else output_preprojected
+            )
             reference = archive_tool_display(
-                event, raw_display, prepared_rows=prepared_rows
+                event, raw_display, preprojected=preprojected
             )
             if reference:
                 payload["display_archive_ref"] = reference
@@ -2453,17 +2461,31 @@ def _tool_progress_input(event: ToolProgressEvent, *, max_input_chars: int = 163
 # LLM: 外置输出展示既有安全 preview 或 typed inline text，不读取 blob、不展开 refs；正文仍经统一公开脱敏和大小预算。
 # 函数用途: 为主/子工具卡保留真实结果预览，避免 Read/计划等一归档就只剩操作号；归档身份和完整结果不改写。
 def _tool_progress_output(event: ToolProgressEvent) -> str:
+    return _project_tool_progress_output(event, collect_archive=False)[0]
+
+
+def _project_tool_progress_output(
+    event: ToolProgressEvent,
+    *,
+    collect_archive: bool,
+) -> tuple[str, dict[str, object] | None]:
     result = event.result
     if result is None:
-        return ""
+        return "", None
     archive = result.metadata.get("archive_output_record")
     if is_mapping(archive) and archive.get("output_externalized") is True:
         preview = archive.get("output_preview")
         if not isinstance(preview, str) or not preview.strip():
             # ToolResult.output 会把 ref 物理路径也拼入正文；这里只取已经投影好的文字块。
             preview = "\n".join(block.text for block in result.content_blocks if block.type == "text")
-        return _public_progress_text(event, preview, max_chars=1600) or "完整输出已归档（暂无文字预览）"
-    return _public_progress_text(event, result.output, max_chars=1600)
+        text = _public_progress_text(event, preview, max_chars=1600) or "完整输出已归档（暂无文字预览）"
+        return text, None
+    if collect_archive and (not is_mapping(archive) or not archive.get("output_externalized")):
+        raw_output = str(result.output or "")
+        if "\n" not in raw_output:
+            unbounded, projected, _ = _project_progress_pair(event, raw_output)
+            return _clip_progress_text(projected, 1600), {"plain_row": unbounded}
+    return _public_progress_text(event, result.output, max_chars=1600), None
 
 
 # LLM: Result envelopes are the durable source for Todo snapshots after large
@@ -2500,22 +2522,25 @@ def _task_progress_identity_from_result(result: ToolResult) -> tuple[str, int]:
 
 
 # LLM: 所有工具公开文本共享凭据/内部协议净化；None只取消显示字数限制，不取消净化。
-# 函数用途: 单次完成凭据遮蔽与内部协议剥离，同时产出保留原缩进的原文与去首尾空白的预览基文本。
+# 函数用途: 单次完成凭据遮蔽与内部协议剥离，同时产出保留原缩进的原文、预览基文本及无协议剥离标志。
 def _project_progress_pair(
     event: ToolProgressEvent,
     value: object,
-) -> tuple[str, str]:
+) -> tuple[str, str, bool]:
     text = mcp_client.sanitize_credentials(str(value or ""))
     if any(marker in text for marker in INTERNAL_SIGNAL_PREFIXES):
-        return "（内部运行状态已省略）", "（内部运行状态已省略）"
+        omitted = "（内部运行状态已省略）"
+        return omitted, omitted, False
     owner_home = str(
         getattr(getattr(event.request.agent, "home_paths", None), "owner_home_dir", "") or ""
     )
     if owner_home:
         text = text.replace(owner_home, "~/.my-agent/owner")
-    projected = sanitize_user_visible_text(text).content
+    sanitization = sanitize_user_visible_text(text)
+    projected = sanitization.content
+    unchanged = not sanitization.removed_protocol and projected == text.strip()
     unbounded = text if projected == text.strip() else projected
-    return unbounded, projected
+    return unbounded, projected, unchanged
 
 
 def _clip_progress_text(text: str, max_chars: int) -> str:
@@ -2533,407 +2558,142 @@ def _public_progress_text(
     *,
     max_chars: int | None,
 ) -> str:
-    unbounded, projected = _project_progress_pair(event, value)
+    unbounded, projected, _ = _project_progress_pair(event, value)
     if max_chars is None:
         return unbounded
     return _clip_progress_text(projected, max_chars)
 
 
-def _can_prefix_projected_line(raw_line: object, unbounded: str, projected: str) -> bool:
-    if raw_line is not None and not isinstance(raw_line, str):
-        return False
-    body = raw_line or ""
-    return (
-        unbounded != "（内部运行状态已省略）"
-        and not body.lstrip().startswith(("{", "["))
-        and projected == unbounded.strip()
-    )
-
-
-def _hidden_archive_notices(raw_display: Mapping[str, object]) -> tuple[str, ...]:
-    notices: list[str] = []
-    for field in ("hidden_lines", "hidden_files"):
-        count = raw_display.get(field)
-        if count:
-            notices.append(f"执行工具已省略 {count} 项，归档不能恢复未提供的原文。")
-    return tuple(notices)
-
-
-def _project_write_display_and_rows(
+def _prefix_projected_archive_line(
     event: ToolProgressEvent,
-    value: dict[str, object],
-) -> tuple[dict[str, object], Iterable[dict[str, str]]]:
-    raw_path = value.get("path")
-    if raw_path:
-        path_unbounded, path_projected = _project_progress_pair(event, str(raw_path))
-        display_path = _clip_progress_text(path_projected, 240)
-    else:
-        path_unbounded = None
-        display_path = _public_progress_text(event, raw_path, max_chars=240)
-    raw_lines = value.get("lines")
-    source_lines = raw_lines if isinstance(raw_lines, list) else []
-    preview_lines: list[str] = []
-    head_archive_lines: list[str] = []
-    for number, raw_line in enumerate(source_lines[:180], 1):
-        line_unbounded, line_projected = _project_progress_pair(event, raw_line)
-        preview_lines.append(_clip_progress_text(line_projected, 360))
-        if isinstance(raw_line, str) and _can_prefix_projected_line(
-            raw_line, line_unbounded, line_projected
-        ):
-            head_archive_lines.append(f"{number} {line_unbounded}")
-        else:
-            head_archive_lines.append(
-                _public_progress_text(event, f"{number} {raw_line}", max_chars=None)
-            )
-    tail_lines = tuple(source_lines[180:])
-    binary = value.get("binary") is True
-    raw_bytes = value.get("bytes", 0)
-    notices = _hidden_archive_notices(value)
-    display: dict[str, object] = {
-        "kind": "write",
-        "path": display_path,
-        "mode": str(value.get("mode") or "overwrite")[:16],
-        "bytes": _nonnegative_progress_int(value.get("bytes")),
-        "binary": binary,
-        "total_lines": _nonnegative_progress_int(value.get("total_lines")),
-        "lines": preview_lines,
-        "hidden_lines": _nonnegative_progress_int(value.get("hidden_lines"))
-        + max(0, len(raw_lines) - 180 if isinstance(raw_lines, list) else 0),
-    }
-
-    def _rows() -> Iterator[dict[str, str]]:
-        if path_unbounded is not None:
-            yield {"kind": "header", "text": path_unbounded}
-        for line_text in head_archive_lines:
-            yield {"kind": "text", "text": line_text}
-        for number, raw_line in enumerate(tail_lines, 181):
-            yield {
-                "kind": "text",
-                "text": _public_progress_text(
-                    event, f"{number} {raw_line}", max_chars=None
-                ),
-            }
-        if binary:
-            yield {
-                "kind": "text",
-                "text": _public_progress_text(
-                    event, f"二进制内容：{raw_bytes} 字节", max_chars=None
-                ),
-            }
-        for notice in notices:
-            yield {
-                "kind": "notice",
-                "text": _public_progress_text(event, notice, max_chars=None),
-            }
-
-    return display, _rows()
+    prefix: str,
+    raw_line: object,
+    unbounded: str,
+    *,
+    unchanged: bool,
+) -> str:
+    if (
+        unchanged
+        and isinstance(raw_line, str)
+        and "\n" not in raw_line
+        and "\r" not in raw_line
+        and not raw_line.lstrip().startswith(("{", "["))
+    ):
+        return f"{prefix}{unbounded}"
+    return _public_progress_text(event, f"{prefix}{raw_line}", max_chars=None)
 
 
-def _project_diff_display_and_rows(
+def _project_display_path(
     event: ToolProgressEvent,
-    value: dict[str, object],
-) -> tuple[dict[str, object], Iterable[dict[str, str]]]:
-    raw_path = value.get("path")
-    if raw_path:
-        path_unbounded, path_projected = _project_progress_pair(event, str(raw_path))
-        display_path = _clip_progress_text(path_projected, 240)
-    else:
-        path_unbounded = None
-        display_path = _public_progress_text(event, raw_path, max_chars=240)
-    raw_rows = value.get("lines")
-    source_rows = raw_rows if isinstance(raw_rows, list) else []
-    preview_rows: list[dict[str, object]] = []
-    head_archive_rows: list[dict[str, str]] = []
-    for raw in source_rows[:180]:
-        if not isinstance(raw, dict):
-            continue
-        archive_kind = str(raw.get("kind") or "context")
-        preview_kind = archive_kind.strip().lower()
-        if preview_kind not in {"header", "context", "add", "remove"}:
-            preview_kind = "context"
-        raw_text = raw.get("text")
-        text_unbounded, text_projected = _project_progress_pair(event, raw_text)
-        preview_rows.append(
-            {
-                "kind": preview_kind,
-                "old_line": _optional_progress_int(raw.get("old_line")),
-                "new_line": _optional_progress_int(raw.get("new_line")),
-                "text": _clip_progress_text(text_projected, 360),
-            }
-        )
-        mark = "+" if archive_kind == "add" else "-" if archive_kind == "remove" else " "
-        number = raw.get("new_line") if mark == "+" else raw.get("old_line")
-        prefix = f"{number or ''} {mark} "
-        if _can_prefix_projected_line(raw_text, text_unbounded, text_projected):
-            row_text = f"{prefix}{text_unbounded}"
-        else:
-            row_text = _public_progress_text(
-                event, f"{prefix}{raw_text or ''}", max_chars=None
-            )
-        head_archive_rows.append({"kind": archive_kind, "text": row_text})
-    tail_items = tuple(
-        (
-            str(raw.get("kind") or "context"),
-            raw.get("old_line"),
-            raw.get("new_line"),
-            raw.get("text"),
-        )
-        for raw in source_rows[180:]
-        if isinstance(raw, dict)
-    )
-    notices = _hidden_archive_notices(value)
-    display: dict[str, object] = {
-        "kind": "diff",
-        "path": display_path,
-        "lines_added": _nonnegative_progress_int(value.get("lines_added")),
-        "lines_removed": _nonnegative_progress_int(value.get("lines_removed")),
-        "lines": preview_rows,
-        "hidden_lines": _nonnegative_progress_int(value.get("hidden_lines"))
-        + max(0, len(raw_rows) - 180 if isinstance(raw_rows, list) else 0),
-    }
-
-    def _rows() -> Iterator[dict[str, str]]:
-        if path_unbounded is not None:
-            yield {"kind": "header", "text": path_unbounded}
-        yield from head_archive_rows
-        for archive_kind, old_line, new_line, raw_text in tail_items:
-            mark = "+" if archive_kind == "add" else "-" if archive_kind == "remove" else " "
-            number = new_line if mark == "+" else old_line
-            formatted = f"{number or ''} {mark} {raw_text or ''}"
-            yield {
-                "kind": archive_kind,
-                "text": _public_progress_text(event, formatted, max_chars=None),
-            }
-        for notice in notices:
-            yield {
-                "kind": "notice",
-                "text": _public_progress_text(event, notice, max_chars=None),
-            }
-
-    return display, _rows()
-
-
-def _project_patch_display_and_rows(
-    event: ToolProgressEvent,
-    value: dict[str, object],
-) -> tuple[dict[str, object], Iterable[dict[str, str]]]:
-    raw_path = value.get("path")
-    header_text = (
-        _public_progress_text(event, str(raw_path), max_chars=None) if raw_path else None
-    )
-    raw_files = value.get("files")
-    source_files = raw_files if isinstance(raw_files, list) else []
-    preview_files: list[dict[str, object]] = []
-    head_row_streams: list[Iterable[dict[str, str]]] = []
-    for raw_file in source_files[:20]:
-        if isinstance(raw_file, dict) and raw_file.get("kind") == "diff":
-            projected, file_rows = _project_diff_display_and_rows(event, raw_file)
-            preview_files.append(projected)
-            head_row_streams.append(file_rows)
-        else:
-            projected = _public_progress_display(event, raw_file)
-            if projected.get("kind") == "diff":
-                preview_files.append(projected)
-            if isinstance(raw_file, dict):
-                raw_items = tuple(_display_rows(raw_file))
-                head_row_streams.append(
-                    {
-                        "kind": item["kind"],
-                        "text": _public_progress_text(
-                            event, item["text"], max_chars=None
-                        ),
-                    }
-                    for item in raw_items
-                )
-    tail_raw_items = tuple(
-        item
-        for raw_file in source_files[20:]
-        if isinstance(raw_file, dict)
-        for item in _display_rows(raw_file)
-    )
-    notices = _hidden_archive_notices(value)
-    display: dict[str, object] = {
-        "kind": "patch",
-        "files": preview_files,
-        "hidden_files": _nonnegative_progress_int(value.get("hidden_files"))
-        + max(0, len(source_files) - 20),
-    }
-
-    def _rows() -> Iterator[dict[str, str]]:
-        if header_text is not None:
-            yield {"kind": "header", "text": header_text}
-        for stream in head_row_streams:
-            yield from stream
-        for item in tail_raw_items:
-            yield {
-                "kind": item["kind"],
-                "text": _public_progress_text(event, item["text"], max_chars=None),
-            }
-        for notice in notices:
-            yield {
-                "kind": "notice",
-                "text": _public_progress_text(event, notice, max_chars=None),
-            }
-
-    return display, _rows()
-
-
-def _project_command_display_and_rows(
-    event: ToolProgressEvent,
-    value: dict[str, object],
-) -> tuple[dict[str, object], Iterable[dict[str, str]]]:
-    raw_path = value.get("path")
-    header_path = (
-        _public_progress_text(event, str(raw_path), max_chars=None) if raw_path else None
-    )
-    incomplete = command_display_incomplete(value)
-    raw_code = value.get("return_code")
-    raw_stdout = str(value.get("stdout") or "")
-    raw_stderr = str(value.get("stderr") or "")
-    preview_streams: dict[str, str] = {}
-    single_line_archive: dict[str, str] = {}
-    for name, raw_stream in (("stdout", raw_stdout), ("stderr", raw_stderr)):
-        if "\n" not in raw_stream:
-            unbounded, projected = _project_progress_pair(event, raw_stream)
-            preview_streams[name] = _clip_progress_text(projected, 8_000)
-            single_line_archive[name] = unbounded
-        else:
-            preview_streams[name] = _public_progress_text(
-                event, raw_stream, max_chars=8_000
-            )
-    notices = _hidden_archive_notices(value)
-    display: dict[str, object] = {
-        "kind": "command",
-        "return_code": _optional_progress_int(raw_code),
-        "stdout": preview_streams["stdout"],
-        "stderr": preview_streams["stderr"],
-        "stdout_lines": _nonnegative_progress_int(value.get("stdout_lines")),
-        "stderr_lines": _nonnegative_progress_int(value.get("stderr_lines")),
-        "stdout_truncated": value.get("stdout_truncated") is True or len(raw_stdout) > 8_000,
-        "stderr_truncated": value.get("stderr_truncated") is True or len(raw_stderr) > 8_000,
-        "capture_complete": value.get("capture_complete") is not False,
-    }
-
-    def _rows() -> Iterator[dict[str, str]]:
-        if header_path is not None:
-            yield {"kind": "header", "text": header_path}
-        if incomplete:
-            yield {
-                "kind": "notice",
-                "text": "命令输出采集不完整：以下仅为已保存内容；未保留部分无法恢复。",
-            }
-        code_label = f"退出码：{raw_code if raw_code is not None else '未知'}"
-        yield {
-            "kind": "header",
-            "text": _public_progress_text(event, code_label, max_chars=None),
-        }
-        for name, raw_stream in (("stdout", raw_stdout), ("stderr", raw_stderr)):
-            if name in single_line_archive:
-                yield {"kind": name, "text": single_line_archive[name]}
-            else:
-                for line in raw_stream.split("\n"):
-                    yield {
-                        "kind": name,
-                        "text": _public_progress_text(event, line, max_chars=None),
-                    }
-        for notice in notices:
-            yield {
-                "kind": "notice",
-                "text": _public_progress_text(event, notice, max_chars=None),
-            }
-
-    return display, _rows()
-
-
-def _finished_tool_progress_projection(
-    event: ToolProgressEvent,
-    raw_display: object,
-) -> tuple[str, dict[str, object], Iterable[dict[str, str]] | None]:
-    if isinstance(raw_display, dict):
-        exact_kind = raw_display.get("kind")
-        if exact_kind == "write":
-            output = _tool_progress_output(event)
-            display, rows = _project_write_display_and_rows(event, raw_display)
-            return output, display, rows
-        if exact_kind == "diff":
-            output = _tool_progress_output(event)
-            display, rows = _project_diff_display_and_rows(event, raw_display)
-            return output, display, rows
-        if exact_kind == "patch":
-            output = _tool_progress_output(event)
-            display, rows = _project_patch_display_and_rows(event, raw_display)
-            return output, display, rows
-        if exact_kind == "command":
-            output = _tool_progress_output(event)
-            display, rows = _project_command_display_and_rows(event, raw_display)
-            return output, display, rows
-    display = _public_progress_display(event, raw_display)
-    result = event.result
-    if result is None:
-        return "", display, None
-    archive = result.metadata.get("archive_output_record")
-    if is_mapping(archive) and archive.get("output_externalized") is True:
-        return _tool_progress_output(event), display, None
-    raw_output = str(result.output or "")
-    if "\n" not in raw_output:
-        unbounded, projected = _project_progress_pair(event, raw_output)
-        return (
-            _clip_progress_text(projected, 1600),
-            display,
-            ({"kind": "text", "text": unbounded},),
-        )
-    output = _public_progress_text(event, raw_output, max_chars=1600)
-    rows = (
-        {"kind": "text", "text": _public_progress_text(event, line, max_chars=None)}
-        for line in raw_output.split("\n")
-    )
-    return output, display, rows
+    raw_path: object,
+    *,
+    collect_archive: bool,
+) -> tuple[str, dict[str, object]]:
+    if collect_archive and raw_path:
+        unbounded, projected, _ = _project_progress_pair(event, str(raw_path))
+        return _clip_progress_text(projected, 240), {"path": unbounded}
+    return _public_progress_text(event, raw_path, max_chars=240), {}
 
 
 # LLM: 富展示只白名单投影公开预览；捕获原文归archive，command的预览截断与采集完整性不得混为一谈。
-# 函数用途: 对diff、patch、write、command安全限长；未知handler字段不穿透Gateway/TUI。
+# 函数用途: 对diff、patch、write、command安全限长；完成阶段一次投影同时产出公开预览与预投影归档行。
 def _public_progress_display(
     event: ToolProgressEvent,
     value: object,
 ) -> dict[str, object]:
+    return _project_progress_display(event, value, collect_archive=False)[0]
+
+
+def _project_progress_display(
+    event: ToolProgressEvent,
+    value: object,
+    *,
+    collect_archive: bool,
+) -> tuple[dict[str, object], dict[str, object] | None]:
     if not isinstance(value, dict):
-        return {}
-    kind = str(value.get("kind") or "").strip().lower()
+        return {}, None
+    raw_kind = value.get("kind")
+    kind = str(raw_kind or "").strip().lower()
+    archive_eligible = collect_archive and raw_kind in {"patch", "diff", "write", "command"}
     if kind == "diff":
+        display_path, preprojected = _project_display_path(
+            event, value.get("path"), collect_archive=archive_eligible
+        )
         rows: list[dict[str, object]] = []
+        archive_rows: list[dict[str, str]] = []
         raw_rows = value.get("lines")
         if isinstance(raw_rows, list):
             for raw in raw_rows[:180]:
                 if not isinstance(raw, dict):
                     continue
-                row_kind = str(raw.get("kind") or "context").strip().lower()
+                archive_kind, prefix = format_diff_archive_prefix(raw)
+                row_kind = archive_kind.strip().lower()
                 if row_kind not in {"header", "context", "add", "remove"}:
                     row_kind = "context"
+                raw_body = str(raw.get("text") or "")
+                text_unbounded, text_projected, text_unchanged = _project_progress_pair(
+                    event, raw_body
+                )
                 rows.append(
                     {
                         "kind": row_kind,
                         "old_line": _optional_progress_int(raw.get("old_line")),
                         "new_line": _optional_progress_int(raw.get("new_line")),
-                        "text": _public_progress_text(event, raw.get("text"), max_chars=360),
+                        "text": _clip_progress_text(text_projected, 360),
                     }
                 )
-        return {
+                if archive_eligible:
+                    archive_rows.append(
+                        {
+                            "kind": archive_kind,
+                            "text": _prefix_projected_archive_line(
+                                event,
+                                prefix,
+                                raw_body,
+                                text_unbounded,
+                                unchanged=text_unchanged,
+                            ),
+                        }
+                    )
+            if archive_eligible:
+                preprojected["rows"] = archive_rows
+        display = {
             "kind": "diff",
-            "path": _public_progress_text(event, value.get("path"), max_chars=240),
+            "path": display_path,
             "lines_added": _nonnegative_progress_int(value.get("lines_added")),
             "lines_removed": _nonnegative_progress_int(value.get("lines_removed")),
             "lines": rows,
             "hidden_lines": _nonnegative_progress_int(value.get("hidden_lines")) + max(0, len(raw_rows) - 180 if isinstance(raw_rows, list) else 0),
         }
+        return display, (preprojected if archive_eligible else None)
     if kind == "write":
+        display_path, preprojected = _project_display_path(
+            event, value.get("path"), collect_archive=archive_eligible
+        )
         raw_lines = value.get("lines")
-        lines = [
-            _public_progress_text(event, line, max_chars=360)
-            for line in (raw_lines[:180] if isinstance(raw_lines, list) else [])
-        ]
-        return {
+        lines: list[str] = []
+        archive_lines: list[str] = []
+        if isinstance(raw_lines, list):
+            for number, line in enumerate(raw_lines[:180], 1):
+                line_unbounded, line_projected, line_unchanged = _project_progress_pair(
+                    event, line
+                )
+                lines.append(_clip_progress_text(line_projected, 360))
+                if archive_eligible:
+                    archive_lines.append(
+                        _prefix_projected_archive_line(
+                            event,
+                            f"{number} ",
+                            line,
+                            line_unbounded,
+                            unchanged=line_unchanged,
+                        )
+                    )
+            if archive_eligible:
+                preprojected["lines"] = archive_lines
+        display = {
             "kind": "write",
-            "path": _public_progress_text(event, value.get("path"), max_chars=240),
+            "path": display_path,
             "mode": str(value.get("mode") or "overwrite")[:16],
             "bytes": _nonnegative_progress_int(value.get("bytes")),
             "binary": value.get("binary") is True,
@@ -2941,15 +2701,22 @@ def _public_progress_display(
             "lines": lines,
             "hidden_lines": _nonnegative_progress_int(value.get("hidden_lines")) + max(0, len(raw_lines) - 180 if isinstance(raw_lines, list) else 0),
         }
+        return display, (preprojected if archive_eligible else None)
     if kind == "patch":
         raw_files = value.get("files")
         source_files = raw_files if isinstance(raw_files, list) else []
         files: list[dict[str, object]] = []
+        archive_files: list[dict[str, object] | None] = []
         for raw_file in source_files[:20]:
-            projected = _public_progress_display(event, raw_file)
+            projected, sub_pre = _project_progress_display(
+                event, raw_file, collect_archive=archive_eligible
+            )
             if projected.get("kind") == "diff":
                 files.append(projected)
-        return {
+            if archive_eligible:
+                archive_files.append(sub_pre)
+        preprojected = {"files": archive_files} if archive_eligible and isinstance(raw_files, list) else {}
+        display = {
             "kind": "patch",
             "files": files,
             "hidden_files": (
@@ -2957,20 +2724,34 @@ def _public_progress_display(
                 + max(0, len(source_files) - 20)
             ),
         }
+        return display, (preprojected if archive_eligible else None)
     if kind == "command":
-        return {
+        raw_stdout = str(value.get("stdout") or "")
+        raw_stderr = str(value.get("stderr") or "")
+        streams: dict[str, str] = {}
+        archive_streams: dict[str, str] = {}
+        for stream_name, raw_stream in (("stdout", raw_stdout), ("stderr", raw_stderr)):
+            if archive_eligible and "\n" not in raw_stream:
+                unbounded, projected, _ = _project_progress_pair(event, raw_stream)
+                streams[stream_name] = _clip_progress_text(projected, 8_000)
+                archive_streams[stream_name] = unbounded
+            else:
+                streams[stream_name] = _public_progress_text(event, raw_stream, max_chars=8_000)
+        display = {
             "kind": "command",
             "return_code": _optional_progress_int(value.get("return_code")),
-            "stdout": _public_progress_text(event, value.get("stdout"), max_chars=8_000),
-            "stderr": _public_progress_text(event, value.get("stderr"), max_chars=8_000),
+            "stdout": streams["stdout"],
+            "stderr": streams["stderr"],
             "stdout_lines": _nonnegative_progress_int(value.get("stdout_lines")),
             "stderr_lines": _nonnegative_progress_int(value.get("stderr_lines")),
-            "stdout_truncated": value.get("stdout_truncated") is True or len(str(value.get("stdout") or "")) > 8_000,
-            "stderr_truncated": value.get("stderr_truncated") is True or len(str(value.get("stderr") or "")) > 8_000,
+            "stdout_truncated": value.get("stdout_truncated") is True or len(raw_stdout) > 8_000,
+            "stderr_truncated": value.get("stderr_truncated") is True or len(raw_stderr) > 8_000,
             "capture_complete": value.get("capture_complete") is not False,
         }
+        return display, ({"streams": archive_streams} if archive_eligible else None)
     summary = _public_progress_text(event, value.get("summary"), max_chars=800)
-    return {"kind": kind[:40] or "generic", "summary": summary} if summary else {}
+    display = {"kind": kind[:40] or "generic", "summary": summary} if summary else {}
+    return display, None
 
 
 # LLM: display 计数只能由结构化数值进入，畸形值归零且不能通过异常打断真实工具执行。

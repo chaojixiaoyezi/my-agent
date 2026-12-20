@@ -19,7 +19,7 @@ from ..common.sharded_dir_routing import (
     legacy_fallback_enabled,
 )
 
-_NOFOLLOW_FLAG = os.__dict__.get("O_NOFOLLOW", 0)
+_NOFOLLOW_FLAG = os.O_NOFOLLOW
 
 DISPLAY_ARCHIVE_SCHEMA = "display_archive_ref.v1"
 # 展示归档：单页最多 256 行，控制分页行数。
