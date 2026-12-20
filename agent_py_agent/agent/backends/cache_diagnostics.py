@@ -28,7 +28,15 @@ _ROW_DIGEST_CACHE: OrderedDict[tuple, tuple[str, int]] = OrderedDict()
 # 缓存诊断单条消息摘要进程内LRU缓存当前已占用的总字节数
 _ROW_CACHE_BYTES = 0
 _CHAIN_STEP_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
-_DIGEST_TLS = threading.local()
+class _DigestThreadState(threading.local):
+    """每线程的摘要观测状态；类属性给出线程首次访问时的初值。"""
+
+    track_key = False
+    observed_key = None
+    batch = None
+
+
+_DIGEST_TLS = _DigestThreadState()
 
 # 链式摘要每个检查点之间的消息条数：块越小，定位越准，但保存的检查点越多。
 _CHAIN_BLOCK_SIZE_COUNT = 32
@@ -198,7 +206,7 @@ class _RequestDigestBatch:
 # LLM: 结构冻结、JSON、SHA256和大小估算均在锁外；仅当序列化载荷与前后结构键一致才入LRU，finally清理TLS防止驻留。
 # 函数用途: 为未变化的消息复用摘要，并发原位改写（含内层ABA）或超大行不污染缓存也不滞留TLS。
 def _row_digest(message: object) -> str:
-    batch: _RequestDigestBatch | None = getattr(_DIGEST_TLS, "batch", None)
+    batch: _RequestDigestBatch | None = _DIGEST_TLS.batch
     key = batch.key_for(message) if batch is not None else _strict_json_cache_key(message)
     if key is not None:
         if batch is not None:
@@ -238,7 +246,7 @@ def _row_digest(message: object) -> str:
 def _chain_step_digest(previous_chain: str, row_digest: str) -> str:
     """行结构只核对一次；运输链和正文链共享已计算的严格行摘要。"""
     key = (previous_chain, row_digest)
-    batch: _RequestDigestBatch | None = getattr(_DIGEST_TLS, "batch", None)
+    batch: _RequestDigestBatch | None = _DIGEST_TLS.batch
     if batch is not None:
         hit = batch.chain_hits.get(key)
         if hit is not None:
@@ -334,7 +342,7 @@ def _message_checkpoints(
     checkpoints: deque[dict] = deque(maxlen=_CHAIN_CHECKPOINT_LIMIT_COUNT)
     content_checkpoints: deque[dict] = deque(maxlen=_CHAIN_CHECKPOINT_LIMIT_COUNT)
     extra_set = {p for p in (extra_positions or ()) if type(p) is int and 1 <= p <= len(rows)}
-    previous_batch = getattr(_DIGEST_TLS, "batch", None)
+    previous_batch = _DIGEST_TLS.batch
     _DIGEST_TLS.batch = batch
     try:
         for position, (row, _wire_key, content_row, _content_key) in enumerate(row_plan, start=1):
