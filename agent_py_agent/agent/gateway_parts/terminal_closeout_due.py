@@ -21,6 +21,7 @@ from ..common.json_io import write_private_json_file_atomic_unlocked
 from ..observability import health_metrics
 from . import _due_waker_index as due_index
 from ._due_waker_index import root_key as _root_key
+from .io import _transient_read_failure
 
 logger = logging.getLogger(__name__)
 
@@ -216,7 +217,9 @@ def settle_due_closeout(paths, entry: DueCloseout) -> None:
     health_metrics.TERMINAL_CLOSEOUT.add("drain_settled")
 
 
-# LLM: 未结清（另一方正在收尾或抛错）都按连续次数指数退避并持久化下次重试时间；达到毒阈值后改按独立长间隔。
+# LLM: 未结清（另一方正在收尾或抛错）都按连续次数指数退避并持久化下次重试时间。瞬时争用（error=None 即另一方正在收尾，或
+#   收尾预算耗尽、锁或投影读忙：_transient_read_failure）是整进程的争用，不是坏记录：只退避到 _DUE_RETRY_MAX_SECONDS，不转毒；
+#   非瞬时错误连续达到毒阈值后才改按独立长间隔，免得负载高峰把已生成的回答拖到十分钟后才交付。
 #   只记错误类型名，不记异常文本。写盘失败时只更新本进程索引，下次重启再按原记录重试。
 # 函数用途: 推迟一条未结清的 due 记录。
 def retry_due_closeout(paths, entry: DueCloseout, *, error: BaseException | None) -> None:
@@ -226,7 +229,8 @@ def retry_due_closeout(paths, entry: DueCloseout, *, error: BaseException | None
     if record is None:
         return
     failures = int(record["failures"]) + 1
-    poison = failures >= _DUE_POISON_ATTEMPT_COUNT
+    transient = error is None or _transient_read_failure(error)
+    poison = not transient and failures >= _DUE_POISON_ATTEMPT_COUNT
     delay = (_DUE_POISON_RETRY_SECONDS if poison
              else min(_DUE_RETRY_MAX_SECONDS, _DUE_RETRY_BASE_SECONDS * (2 ** (failures - 1))))
     updated = dict(record, failures=failures, poison=poison, next_retry_at=time.time() + delay,
