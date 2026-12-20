@@ -28,6 +28,7 @@ from agent_py_agent.agent.backends.openai_chat import _openai_messages_from_nati
 from agent_py_agent.agent.backends.responses_wire import input_items
 from agent_py_agent.agent.backends.tool_ir import (
     AssistantTurn,
+    CompactionSummary,
     RuntimeFactsTurn,
     ToolCall,
     ToolResult,
@@ -438,3 +439,57 @@ def test_replaced_tail_charged_only_for_retained_bytes(isolated_projection_cache
         assert tool_ir_history._PROJECTION_CACHE_SIZES[entry.key] == actual
         assert (actual < previous.entry_bytes) == (length < len(previous.ir_snapshots[-1].text))
         previous = entry
+
+
+def test_readonly_messages_keep_token_and_diagnostic_cache_keys(isolated_projection_cache):
+    from agent_py_agent.agent.backends.cache_diagnostics import _strict_json_cache_key
+    from agent_py_agent.agent.memory_archive import tokens
+
+    history = _build_synthetic_history(200)
+    project_native_provider_messages(history)
+    expected = message_adapter.project_native_history_messages(history)
+    for copy_prior in (True, False):
+        result = project_native_provider_messages(history, copy_prior=copy_prior)
+        for row, original in zip(result, expected, strict=True):
+            assert _strict_json_cache_key(row) == _strict_json_cache_key(original)
+            assert tokens._item_length_fingerprint(row) == tokens._item_length_fingerprint(original)
+        assert tokens._composed_lengths(result) == tokens._composed_lengths(expected)
+        assert tokens.estimate_tokens({"messages": result}) == tokens.estimate_tokens({"messages": expected})
+
+
+def test_uncacheable_readonly_tool_inputs_do_not_alias_ir(isolated_projection_cache):
+    history = _build_synthetic_history(200)
+    # 单条工具轮本身就超限，不能让适配器浅拷工具参数时泄漏嵌套容器。
+    history[2].tool_calls[0].arguments["large"] = "a" * (256 * 1024)
+    expected = copy.deepcopy(history)
+    first = project_native_provider_messages(history, copy_prior=False)
+    second = project_native_provider_messages(history, copy_prior=False)
+    tags = second[2]["content"][1]["input"]["options"]["tags"]
+    try:
+        tags.append("只改本次返回")
+    except TypeError:
+        assert tags == expected[2].tool_calls[0].arguments["options"]["tags"]
+    assert history == expected
+    assert first == message_adapter.project_native_history_messages(expected)
+
+
+def test_reuse_across_complete_turns_respects_compaction_and_global_pairing(isolated_projection_cache):
+    history = _build_synthetic_history(400)
+    memo = ContextEstimateMemo()
+    prior = [{"role": "user", "content": "历史"}]
+
+    def check_wire():
+        projected = project_native_provider_messages(history, prior_messages=prior, memo=memo)
+        assert _wire_bytes(projected) == _wire_bytes(message_adapter.project_native_history_messages(history, prior))
+        assert all(entry.entry_bytes <= 256 * 1024 for entry in isolated_projection_cache.values())
+        assert memo.ir_projection() is None or memo.ir_projection().entry_bytes <= 256 * 1024
+        assert sum(tool_ir_history._PROJECTION_CACHE_SIZES.values()) == tool_ir_history._PROJECTION_CACHE_BYTES
+        assert tool_ir_history._PROJECTION_CACHE_BYTES <= 2 * 1024 * 1024
+
+    check_wire()
+    # 两处回执互换，跨界匹配才能决定是否补桩。后置的 applied 摘要必须越过 prior。
+    history[3], history[-1] = history[-1], history[3]
+    check_wire()
+    history[3], history[-1] = history[-1], history[3]
+    history.append(CompactionSummary("摘要", source="applied_compact"))
+    check_wire()
