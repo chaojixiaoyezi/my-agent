@@ -9,7 +9,7 @@ import json
 import sqlite3
 import threading
 import time
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -469,3 +469,36 @@ def test_the_full_scan_leaves_a_lock_busy_or_vanished_record_for_the_next_pass(t
     _unreadable_once(monkeypatch, vanished.path, lock_busy=False, unlink=True)
     summary = recovery.recover_gateway_processing_requests(paths, agent=agent)
     assert summary["failed"] == 0 and not (paths.failed / vanished.path.name).exists()
+
+
+@pytest.mark.parametrize("cause", ["budget_expired", "held_by_worker"])
+def test_transient_contention_backs_off_but_never_poisons(tmp_path, clock, monkeypatch, cause):
+    # 12-20 53 窗口压测：GC 全停顿 6–17 s 让 2 s 收尾预算连续过期，6 次后转毒按 600 s 重试，已生成的回答 24–29 分钟没显示。
+    #   瞬时争用只退避到 _DUE_RETRY_MAX_SECONDS，不转毒；争用消失的下一步就结清。
+    agent, paths, (claim,) = _claimed(tmp_path)
+    _retained(paths, claim)
+    real = recovery._recover_one_processing_request
+
+    def expired(paths_, request_path, context, report):
+        raise BlockingIOError("local IO resource budget expired")
+
+    attempts = due._DUE_POISON_ATTEMPT_COUNT + 3
+    delays = []
+    with ExitStack() as held:
+        if cause == "held_by_worker":
+            assert held.enter_context(terminal_closeout_attempt(paths, claim.request_id, claim.execution_attempt_id))
+        else:
+            monkeypatch.setattr(recovery, "_recover_one_processing_request", expired)
+        for attempt in range(1, attempts + 1):
+            before = due.time.time()
+            recover_deferred_terminal_closeouts(paths, _context(agent))
+            (record_path,) = _due_files(paths)
+            record = json.loads(record_path.read_text())
+            assert record["failures"] == attempt and record["poison"] is False
+            delays.append(round(record["next_retry_at"] - before))
+            clock["offset"] = record["next_retry_at"] - time.time() + 0.01
+    assert delays == [min(round(due._DUE_RETRY_MAX_SECONDS), 2 ** n) for n in range(attempts)]
+    assert due.closeout_watermark()["poison_records"] == 0
+    monkeypatch.setattr(recovery, "_recover_one_processing_request", real)
+    assert recover_deferred_terminal_closeouts(paths, _context(agent)) is None
+    assert not claim.path.exists() and (paths.terminal / claim.path.name).is_file() and _due_files(paths) == []
