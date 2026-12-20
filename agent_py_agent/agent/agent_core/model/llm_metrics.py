@@ -16,6 +16,7 @@ import math
 import sqlite3
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import combinations, islice
@@ -303,9 +304,17 @@ def _status(record):
 
 def make_record_sink(agent):
     """闭包创建无 I/O；core 在绑定 home_paths 之前安装，调用时才解析真实 owner。"""
+    agent_ref = (
+        weakref.ref(agent)
+        if type(agent).__weakrefoffset__
+        else (lambda pinned=agent: pinned)
+    )
     clock_offset = time.time() - time.monotonic()
 
     def record_sink(record):
+        agent = agent_ref()
+        if agent is None:
+            return
         from ...settings.model_scope import deployment_model_config
 
         config = deployment_model_config(agent)

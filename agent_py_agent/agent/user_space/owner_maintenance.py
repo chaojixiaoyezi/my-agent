@@ -1055,7 +1055,12 @@ def _run_task_unsettled(store, task_id, cutoff):
         return "task_unverified"
     if changed > cutoff:
         return "recent_or_changed"
-    thread, error = store.threads.load_report(link.thread_id)
+    loader = (
+        store.threads.load_report_uncached
+        if isinstance(store.threads, ThreadStore)
+        else store.threads.load_report
+    )
+    thread, error = loader(link.thread_id)
     if error is not None or thread is None:
         return "task_unverified"
     if task_id in thread.active_task_ids:
@@ -3220,8 +3225,9 @@ def _thread_record(root, parts, thread, owner_id):
 def _assignment_record(root, parts, task, threads, owner_id):
     if not legacy_business_assignment(task):
         return False
-    source = threads.load(task.sender_thread_id)
-    target = threads.load(task.target_thread_id)
+    loader = threads.load_uncached if isinstance(threads, ThreadStore) else threads.load
+    source = loader(task.sender_thread_id)
+    target = loader(task.target_thread_id)
     # 早期线程记录没有 owner_id，读出为空串；与 _thread_record 一样按本 owner 目录里的旧记录处理。
     if any(thread.owner_id not in ("", owner_id) for thread in (source, target) if thread is not None):
         raise PermissionError("BUSINESS_RETIREMENT_OWNER_MISMATCH")
@@ -3299,7 +3305,7 @@ def _archive_page(root, owner, store_parts, lane, names, failures):
         parts = (*store_parts, lane, name)
         try:
             if tasks is None:
-                thread, error = threads.load_report(name[:-5])
+                thread, error = threads.load_report_uncached(name[:-5])
                 if error is not None:
                     raise ValueError("BUSINESS_RETIREMENT_THREAD_UNREADABLE")
                 if thread is not None:

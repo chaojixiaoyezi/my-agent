@@ -36,6 +36,7 @@ class ThreadReadIndex(SessionListIndex):
 
     def __init__(self, threads):
         self.threads = threads
+        self._uncached_refresh = False
         super().__init__(threads.storage.threads_dir, kind="thread", reader=self._read)
 
     def _oversize(self, path):
@@ -60,10 +61,12 @@ class ThreadReadIndex(SessionListIndex):
         error = self._oversize(path)
         if error:
             return {}, error
-        thread, error = self.threads._load_path_report(path, clone=False)
+        thread, error = self.threads._load_path_report(
+            path, clone=False, use_cache=not self._uncached_refresh
+        )
         if error or thread is None:
             return {}, error
-        payload = _clone_cached_thread(thread).to_dict()
+        payload = (thread if self._uncached_refresh else _clone_cached_thread(thread)).to_dict()
         payload["workspace_root"] = _workspace(thread.workspace_root)
         return payload, None
 
@@ -199,7 +202,11 @@ class ThreadReadIndex(SessionListIndex):
             return {"coverage": "partial", "side_effects": "not_started"}
         with self._connection(blocking=budget is None) as conn:
             passes = self._meta(conn, "passes_completed", "0")
-            complete = self._refresh(conn, budget=budget)
+            self._uncached_refresh = True
+            try:
+                complete = self._refresh(conn, budget=budget)
+            finally:
+                self._uncached_refresh = False
             ended = self._meta(conn, "passes_completed", "0") != passes
         outcome = {"coverage": "complete" if complete else "partial", "side_effects": "projection_only"}
         if ended:
