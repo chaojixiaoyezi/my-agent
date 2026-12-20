@@ -36,7 +36,6 @@ _PARKED = OrderedDict()
 # 在同一把 _PARKED_LOCK 下维护“库路径 -> 分组键表”与“库路径 -> 精确停放连接数”，避免持全局锁线性扫描 _PARKED。
 _PARKED_BY_PATH: dict[Path, dict[tuple, None]] = {}
 _PARKED_PATH_COUNTS: dict[Path, int] = {}
-_PARKED_INDEX_OWNER: object | None = _PARKED
 # 维护轮转会移动整个栈。另按单条归还次序索引，避免每次缓存竞争都遍历所有停放库。
 _PARKED_LRU = OrderedDict()
 _PARKED_LOCK = threading.Lock()
@@ -55,25 +54,7 @@ _INHERITED_PARKED = []
 SQLITE_PARKED_PER_DB_COUNT = 3
 
 
-def _sync_parked_index_locked() -> None:
-    global _PARKED_INDEX_OWNER
-    if _PARKED_INDEX_OWNER is _PARKED:
-        if not _PARKED and (_PARKED_BY_PATH or _PARKED_PATH_COUNTS):
-            _PARKED_BY_PATH.clear()
-            _PARKED_PATH_COUNTS.clear()
-        return
-    _PARKED_BY_PATH.clear()
-    _PARKED_PATH_COUNTS.clear()
-    for key, stack in _PARKED.items():
-        if stack:
-            db_path = key[0]
-            _PARKED_BY_PATH.setdefault(db_path, {})[key] = None
-            _PARKED_PATH_COUNTS[db_path] = _PARKED_PATH_COUNTS.get(db_path, 0) + len(stack)
-    _PARKED_INDEX_OWNER = _PARKED
-
-
 def _parked_push_locked(key: tuple, record: dict) -> None:
-    _sync_parked_index_locked()
     db_path = key[0]
     _PARKED.setdefault(key, []).append(record)
     _PARKED_LRU[id(record)] = record
@@ -82,53 +63,50 @@ def _parked_push_locked(key: tuple, record: dict) -> None:
 
 
 def _parked_pop_locked(key: tuple, index: int = -1):
-    _sync_parked_index_locked()
     stack = _PARKED.get(key)
     if not stack:
         return None
     record = stack.pop(index)
-    _PARKED_LRU.pop(id(record), None)
+    del _PARKED_LRU[id(record)]
     db_path = key[0]
     if not stack:
         del _PARKED[key]
-        keys_for_path = _PARKED_BY_PATH.get(db_path)
-        if keys_for_path is not None:
-            keys_for_path.pop(key, None)
-            if not keys_for_path:
-                _PARKED_BY_PATH.pop(db_path, None)
-    remaining = _PARKED_PATH_COUNTS.get(db_path, 1) - 1
+        keys_for_path = _PARKED_BY_PATH[db_path]
+        del keys_for_path[key]
+        if not keys_for_path:
+            del _PARKED_BY_PATH[db_path]
+    remaining = _PARKED_PATH_COUNTS[db_path] - 1
     if remaining > 0:
         _PARKED_PATH_COUNTS[db_path] = remaining
     else:
-        _PARKED_PATH_COUNTS.pop(db_path, None)
+        del _PARKED_PATH_COUNTS[db_path]
     return record
 
 
 def _parked_pop_path_locked(path: Path) -> list:
-    _sync_parked_index_locked()
-    keys = tuple(_PARKED_BY_PATH.pop(path, ()))
-    _PARKED_PATH_COUNTS.pop(path, None)
+    if path not in _PARKED_BY_PATH:
+        return []
+    keys = tuple(_PARKED_BY_PATH.pop(path))
+    del _PARKED_PATH_COUNTS[path]
     records = []
     for key in keys:
-        stack = _PARKED.pop(key, None)
-        if stack:
-            for record in stack:
-                _PARKED_LRU.pop(id(record), None)
-            records.extend(stack)
+        stack = _PARKED.pop(key)
+        for record in stack:
+            del _PARKED_LRU[id(record)]
+        records.extend(stack)
     return records
 
 
 # LLM: fork 回调里不调 SQLite C 接口、不关任何 FD；继承的停放栈只留引用（S3-11a）。
 # 函数用途: 子进程重置登记锁并换一个空的停放栈。
 def _after_fork():
-    global _HELD_FEED, _HELD_LOCK, _PARKED, _PARKED_BY_PATH, _PARKED_PATH_COUNTS, _PARKED_INDEX_OWNER
+    global _HELD_FEED, _HELD_LOCK, _PARKED, _PARKED_BY_PATH, _PARKED_PATH_COUNTS
     global _PARKED_LRU, _PARKED_LOCK, _UNCLOSED_PARKED, _UNCLOSED_RETIREMENT_CURSOR
     _HELD_LOCK = threading.Lock()
     _HELD_FEED = GaugeFeed()
     _INHERITED_PARKED.extend((_PARKED, _UNCLOSED_PARKED))
     _PARKED, _PARKED_LRU, _UNCLOSED_PARKED = OrderedDict(), OrderedDict(), []
     _PARKED_BY_PATH, _PARKED_PATH_COUNTS = {}, {}
-    _PARKED_INDEX_OWNER = _PARKED
     _UNCLOSED_RETIREMENT_CURSOR = 0
     _PARKED_LOCK = threading.Lock()
 
@@ -906,7 +884,6 @@ def park_runtime_connection(conn) -> bool:
     with _HELD_LOCK:
         _note_held_locked(record)
     with _PARKED_LOCK:
-        _sync_parked_index_locked()
         same_db = _PARKED_PATH_COUNTS.get(path, 0)
         total = len(_PARKED_LRU)
         retired = _PARKED_EPOCHS.get(path, 0) != record["epoch"]
@@ -1049,8 +1026,7 @@ def _prune_parked_epoch(path) -> None:
     if live:
         return
     with _PARKED_LOCK:
-        _sync_parked_index_locked()
-        if not _PARKED_PATH_COUNTS.get(path):
+        if path not in _PARKED_PATH_COUNTS:
             _PARKED_EPOCHS.pop(path, None)
 
 
@@ -1065,16 +1041,14 @@ def parked_runtime_connections_present() -> bool:
 # 函数用途: 回收一条停放连接；返回是否回收了。
 def evict_parked_runtime_connection(path=None, *, before=None) -> bool:
     with _PARKED_LOCK:
-        _sync_parked_index_locked()
         if path is None:
             record = next(iter(_PARKED_LRU.values()), None)
         else:
             keys = _PARKED_BY_PATH.get(path)
             record = (
                 min(
-                    (_PARKED[key][0] for key in keys if _PARKED.get(key)),
+                    (_PARKED[key][0] for key in keys),
                     key=lambda item: item["parked_since"],
-                    default=None,
                 )
                 if keys
                 else None
@@ -1129,7 +1103,6 @@ def parked_retirement_candidates(now, deadline):
         if time.monotonic() >= deadline or not _PARKED_LOCK.acquire(blocking=False):
             return
         try:
-            _sync_parked_index_locked()
             if not _PARKED:
                 return
             key = next(iter(_PARKED))
@@ -1143,7 +1116,6 @@ def parked_retirement_candidates(now, deadline):
         if ((pending or now - parked_since >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
                 and time.monotonic() < deadline and _PARKED_LOCK.acquire(blocking=False)):
             try:
-                _sync_parked_index_locked()
                 stack = _PARKED.get(key)
                 if stack and stack[0] is record and record.get("parked_since") == parked_since:
                     if pending and _PARKED_EPOCHS.get(key[0], 0) == record["epoch"]:
@@ -1159,12 +1131,10 @@ def sweep_parked_runtime_connections(now) -> int:
     from ..io.sqlite_pool import SQLITE_POOL_IDLE_TIMEOUT_SECONDS
 
     with _PARKED_LOCK:
-        _sync_parked_index_locked()
         paths = tuple(_PARKED_BY_PATH)
     closed = sum(retire_parked_runtime_connections(path) for path in paths if runtime_db_recovery_pending(path))
     expired = []
     with _PARKED_LOCK:
-        _sync_parked_index_locked()
         for key, stack in tuple(_PARKED.items()):
             keep = [record for record in stack if now - record["parked_since"] < SQLITE_POOL_IDLE_TIMEOUT_SECONDS]
             removed = [record for record in stack if now - record["parked_since"] >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS]
@@ -1176,16 +1146,15 @@ def sweep_parked_runtime_connections(now) -> int:
                 _PARKED[key] = keep
             else:
                 del _PARKED[key]
-                keys_for_path = _PARKED_BY_PATH.get(db_path)
-                if keys_for_path is not None:
-                    keys_for_path.pop(key, None)
-                    if not keys_for_path:
-                        _PARKED_BY_PATH.pop(db_path, None)
-            remaining = _PARKED_PATH_COUNTS.get(db_path, len(removed)) - len(removed)
+                keys_for_path = _PARKED_BY_PATH[db_path]
+                del keys_for_path[key]
+                if not keys_for_path:
+                    del _PARKED_BY_PATH[db_path]
+            remaining = _PARKED_PATH_COUNTS[db_path] - len(removed)
             if remaining > 0:
                 _PARKED_PATH_COUNTS[db_path] = remaining
             else:
-                _PARKED_PATH_COUNTS.pop(db_path, None)
+                del _PARKED_PATH_COUNTS[db_path]
         for record in expired:
-            _PARKED_LRU.pop(id(record), None)
+            del _PARKED_LRU[id(record)]
     return closed + sum(_close_parked_quietly(record) for record in expired)

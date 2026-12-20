@@ -75,6 +75,8 @@ def _isolate_parked_state(monkeypatch, *, process_capacity: int = 1000) -> _Coun
     counting = _CountingOrderedDict()
     monkeypatch.setattr(recovery_guard, "_PARKED", counting)
     monkeypatch.setattr(recovery_guard, "_PARKED_LRU", OrderedDict())
+    monkeypatch.setattr(recovery_guard, "_PARKED_BY_PATH", {})
+    monkeypatch.setattr(recovery_guard, "_PARKED_PATH_COUNTS", {})
     monkeypatch.setattr(recovery_guard, "_PARKED_EPOCHS", {})
     monkeypatch.setattr(recovery_guard, "_UNCLOSED_PARKED", [])
     monkeypatch.setattr(

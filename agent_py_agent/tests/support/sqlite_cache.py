@@ -18,6 +18,8 @@ def sqlite_cache_state():
         isolated.setattr(sqlite_pool, "_CAPACITY", capacity)
         isolated.setattr(recovery_guard, "_PARKED", OrderedDict())
         isolated.setattr(recovery_guard, "_PARKED_LRU", OrderedDict())
+        isolated.setattr(recovery_guard, "_PARKED_BY_PATH", {})
+        isolated.setattr(recovery_guard, "_PARKED_PATH_COUNTS", {})
         isolated.setattr(recovery_guard, "_PARKED_EPOCHS", {})
         isolated.setattr(recovery_guard, "_UNCLOSED_PARKED", [])
         try:
@@ -28,6 +30,7 @@ def sqlite_cache_state():
                 recovery_guard.retire_parked_runtime_connections(path)
             assert not registry.entries and not registry.idle_lru and not capacity.by_type
             assert not recovery_guard._PARKED and not recovery_guard._PARKED_LRU
+            assert not recovery_guard._PARKED_BY_PATH and not recovery_guard._PARKED_PATH_COUNTS
             assert not recovery_guard._UNCLOSED_PARKED
 
 
