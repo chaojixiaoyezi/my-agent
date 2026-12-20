@@ -172,7 +172,7 @@ def test_native_adapter_over_real_local_http_records_exact_request_and_response(
             f"http://127.0.0.1:{server.server_port}/v1", "local-test-key", "jev-test"))
         request = DecisionRequest(binding(), {"input": "中文原始材料"}, questions())
         result = backend.decide(request, deadline=time.monotonic() + 2)
-        expected_body = json.dumps(request.payload("jev-test")).encode("utf-8")
+        expected_body = json.dumps(request.payload("jev-test"), ensure_ascii=False).encode("utf-8")
         assert captured == [("/v1/systemone", expected_body, "Bearer local-test-key")]
         assert result.usage == {"input_tokens": 120, "output_tokens": 30}
         assert result.answers[0].value == "model-a"

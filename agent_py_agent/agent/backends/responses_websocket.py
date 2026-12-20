@@ -488,9 +488,8 @@ def _send_create_message(connection, request: GatewayRequest) -> float:
 
     check_current_provider_retry_start()
     # LLM: WebSocket 首包不经 HTTP（直接 socket.send），编码仍复用唯一编码器 gateway_request_body：
-    #   历史结构化对象的键序同样受磁盘重排影响，与 HTTP 路径共用「同一语义 → 同一字节」口径。
-    #   编码器用 json.dumps 默认转义（含中文时输出 \uXXXX，JSON 解析语义等价）；旧实现
-    #   ensure_ascii=False 只在切换瞬间产生一次性字节变化，不改变服务端可见内容或 token。
+    #   历史结构化对象的键序同样受磁盘重排影响，与 HTTP 路径共用「同一语义 → 同一字节」口径，
+    #   直接输出 UTF-8 中文（不转义 \uXXXX）并保持调用方键序。
     #   改首包格式须同步 test_responses_websocket.py 的首包用例。
     message = gateway_request_body({"type": "response.create", **request.payload}).decode("utf-8")
     admit_execution_provider({"method": "WEBSOCKET", "model": request.payload.get("model")})
