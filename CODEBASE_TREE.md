@@ -1,3 +1,9 @@
+## 创建事务和工具索引的分层
+
+- `agent_py_agent/agent/concurrency/creation_scope.py` 保存原创建事务的线程内登记，供持锁方和投影写入方共享退出回调。
+- `agent_py_agent/agent/user_space/tool_output_index.py` 把运行目录包的发现、缺失原件读取接入通用索引流。
+- `agent_py_agent/agent/user_space/fr_export_state.py` 统一导回盘点和分页读取的月段选择、文件与页结构。
+
 ## 子代理记忆写入边界
 
 - `agent_py_agent/agent/common/owner_memory.py` 定义用户记忆路径、专属工具和子运行的拒绝回执。

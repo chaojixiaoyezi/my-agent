@@ -24,12 +24,12 @@ from ..common.tool_index_stream import (
     _skip_record_bytes as _skip_record_bytes,
 )
 from ..common.tool_index_stream import (
-    iter_prescreened_tool_index_lines as iter_prescreened_tool_index_lines,
-)
-from ..common.tool_index_stream import (
     tool_index_prescreen_pattern as _tool_ref_prescreen_pattern,
 )
-from ..common.tool_output_paths import tool_output_index_paths_for_lookup
+from ..user_space.tool_output_index import (
+    iter_prescreened_tool_index_lines,
+    tool_output_index_paths_for_lookup,
+)
 from .schema import (
     RuntimeMemorySchemaOptions,
     runtime_memory_schema_payload,

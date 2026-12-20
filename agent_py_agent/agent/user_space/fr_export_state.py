@@ -15,9 +15,15 @@ from ..common.nofollow_fs import open_directory_beneath
 from ..common.strict_json import load_strict_json
 from ..contracts.pack_handoff import PENDING_PACK_HANDOFF
 from ..io.sqlite_scope import sqlite_owner_lane
+from ..local_storage.segment_store import SegmentStore
+from ..local_storage.stream_frames import SegmentError
 from . import owner_state as state
+from . import run_dir_pack as runs
+from . import task_record_pack as tasks
 from .fr_domain_registry import ROOT_LOCK_DOMAIN
 from .owner_state_row_schema import EXPORT_WATERMARK_KEY
+from .turn_file_pack import _LATEST, parse_revision
+from .turn_file_pack import _SEGMENT_ROOT as ARCHIVE
 
 # Public FileRows forbids NUL in canonical keys. Never treat a business outbox row as our journal.
 _KEY = EXPORT_WATERMARK_KEY
@@ -56,6 +62,22 @@ def feed(h, row):
         raw = val if isinstance(val, bytes) else encode(val)
         h.update((b'b' if isinstance(val, bytes) else b'j') + len(raw).to_bytes(8, 'big'))
         h.update(raw)
+
+
+@dataclass(frozen=True)
+class Output:
+    """Owner-relative regular file. Nonexistent or unverifiable parent is not a grant to create it."""
+    relative: str
+    size: int
+    sha256: str
+    mtime_ns: int | None = None
+
+
+@dataclass(frozen=True)
+class Page:
+    files: tuple[Output, ...]
+    next_cursor: int | str | None
+    directories: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -125,10 +147,123 @@ def require_supported_pack_catalog(db):
     return True
 
 
+RUN_DOMAINS = ('run_tool_output', 'run_workspace')
+TASK_DOMAINS = ('run_task', 'run_history')
+DOMAINS_FROM_SEGMENTS = RUN_DOMAINS + TASK_DOMAINS
+
+
+def has_segments(db):
+    return db.execute("SELECT 1 FROM segment_catalog WHERE stream IN (?,?) AND state!='retired' LIMIT 1",
+                      (runs.RUN_DIR_STREAM, tasks.TASK_RECORD_STREAM)).fetchone() is not None
+
+
+def _latest(store, key):
+    row = store.db.execute(_LATEST, (store.scope, store.stream, key)).fetchone()
+    need(row, 'SOURCE_UNKNOWN', store.stream)
+    return row[0]
+
+
+def read_segment(store, key, revision):
+    meta = parse_revision(revision)
+    payload = store.read(key, revision).payload
+    need(meta and hashlib.sha256(payload).hexdigest() == meta[2], 'SOURCE_UNKNOWN', store.stream)
+    return payload, meta[0], meta[2]
+
+
+def _keys(store, after, prefix=''):
+    # 主键直接从上页末项定位。运行只枚举清单，未发表清单的零散成员不参与导回。
+    for key, in store.db.execute(
+            'SELECT DISTINCT id FROM segment_lookup WHERE scope=? AND kind=? AND id>? ORDER BY id',
+            (store.scope, store.stream, after or prefix)):
+        if not key.startswith(prefix):
+            break
+        yield key
+
+
+def run_units(db, root, owner, after):
+    store = SegmentStore(root / ARCHIVE, db, scope=owner, stream=runs.RUN_DIR_STREAM)
+    for key in _keys(store, after, runs._UNIT_PREFIX + 'runs/'):
+        relative = key.removeprefix(runs._UNIT_PREFIX)
+        revision = _latest(store, key)
+        unit = runs._manifest(read_segment(store, key, revision)[0], relative)
+        files = unit['files']
+        if not any(runs._tool_output_leaf(name) == 'file' for name in files):
+            continue
+        need(runs._locate(root / relative) == (root, relative, '')
+             and all(runs._packable_file(name) for name in files)
+             and {'', 'work', 'work/blobs', runs._TOOL_OUTPUT_DIR} <= unit['dirs'].keys() <= runs._DIRS | {''}
+             and {'work/run_workspace.json', 'work/state.json'} <= files.keys(),
+             'TARGET_UNSUPPORTED', runs.RUN_DIR_STREAM)
+        identity = load_strict_json(read_segment(store, relative + '/work/run_workspace.json',
+                                                 files['work/run_workspace.json'])[0])
+        need(identity[runs.RUN_PACK_ORIGIN_KEY] == runs.RUN_PACK_ORIGIN
+             and identity['task_root'] == str(root / relative) and identity['owner_home'] == str(root),
+             'SOURCE_UNKNOWN', runs.RUN_DIR_STREAM)
+        yield key, revision, unit, store
+
+
+def task_pairs(db, root, owner, after):
+    from ..conversation import task_history
+    from ..conversation.models import TASK_LINK_PACK_ORIGIN
+
+    records, members = (SegmentStore(root / ARCHIVE, db, scope=owner, stream=kind)
+                        for kind in (tasks.TASK_RECORD_STREAM, tasks.TASK_MEMBER_STREAM))
+    for key in _keys(records, after):
+        revision = _latest(records, key)
+        link = load_strict_json(read_segment(records, key, revision)[0])
+        # 调度建链也带同一打包标记，但没有前台晋升绑定的任务路径。
+        if link.get('pack_origin') != TASK_LINK_PACK_ORIGIN or not link.get('task_path'):
+            continue
+        task, thread = link['task_id'], link['thread_id']
+        path = root / key
+        need(tasks._locate(path) == (records.stream, root, key) and path.stem == task
+             and thread and Path(thread).name == thread and thread not in ('.', '..'),
+             'TARGET_UNSUPPORTED', 'run_task')
+        history = task_history.history_root(path.parents[1] / 'threads' / (thread + '.json'))
+        member = history.joinpath(*task_history._member_parts(task)).relative_to(root).as_posix()
+        member_rev = _latest(members, member)
+        entry = load_strict_json(read_segment(members, member, member_rev)[0])
+        need(entry['task_id'] == task, 'SOURCE_UNKNOWN', 'run_history')
+        yield (key, revision, records), (member, member_rev, members)
+
+
+def _segment_namespaces(db):
+    """盘点不能写库。按正式冻结顺序推演编号，冻结时再用 FR 原生分配结果核对。"""
+    if not db.execute("SELECT 1 FROM meta WHERE state!='exported' LIMIT 1").fetchone():
+        return
+    # 从已打开的 K0 主库取物理户根，不接受清单、任务正文里的绝对路径作读取根。
+    (database, epoch), = db.execute("SELECT file,epoch FROM pragma_database_list CROSS JOIN owner_header "
+                                   "WHERE name='main' AND id=1")
+    root, owner = Path(database).parent, epoch.partition(':')[0]
+    pending = {}
+    for domains, units in ((RUN_DOMAINS, run_units), (TASK_DOMAINS, task_pairs)):
+        digest = hashlib.sha256()
+        found = False
+        try:
+            for row in units(db, root, owner, ''):
+                if domains == RUN_DOMAINS:
+                    feed(digest, row[:2])
+                else:
+                    feed(digest, (row[0][:2], row[1][:2]))
+                found = True
+        except (OSError, ValueError, TypeError, KeyError, SegmentError) as exc:
+            raise Refusal('SOURCE_UNKNOWN', domains[0]) from exc
+        if not found:
+            continue
+        for name in domains:
+            existing = db.execute('SELECT incarnation FROM fr_namespace WHERE physical_owner=? AND workspace=? '
+                                  'AND domain=? AND epoch=?', (owner, ARCHIVE, name, epoch)).fetchone()
+            if existing:
+                need(existing[0] == digest.hexdigest(), 'WATERMARK_CHANGED', name)
+                continue
+            pending[name] = digest.hexdigest()
+    last, = db.execute('SELECT coalesce(max(id),0) FROM fr_namespace').fetchone()
+    for identifier, name in enumerate(sorted(pending), last + 1):
+        yield identifier, owner, ARCHIVE, pending[name], name, epoch, 0
+
+
 def _sources(db):
     if require_supported_pack_catalog(db):
-        from .fr_export_turns import has_segments
-
         # 月段是 FileRows 的第二步。已核过第二步的库也已核过第一步。
         return True, has_segments(db)
     try:
@@ -148,8 +283,6 @@ def has_rows(db):
 
 
 def namespaces(db):
-    from . import fr_export_turns as turns
-
     current, segments = _sources(db)
     if not current:
         return
@@ -157,7 +290,7 @@ def namespaces(db):
         WHERE EXISTS(SELECT 1 FROM fr_entity WHERE ns=n.id) OR EXISTS(SELECT 1 FROM fr_staging WHERE ns=n.id)
         OR EXISTS(SELECT 1 FROM fr_segment WHERE ns=n.id) OR EXISTS(SELECT 1 FROM fr_intent WHERE ns=n.id)
         OR EXISTS(SELECT 1 FROM fr_watermark WHERE ns=n.id) ORDER BY domain,workspace,incarnation,id""")
-    packed = turns.namespaces(db) if segments else ()
+    packed = _segment_namespaces(db) if segments else ()
     yield from merge(rows, packed, key=lambda row: (row[4], row[2], row[3], row[0]))
 
 
@@ -317,12 +450,11 @@ def get_intent(source, key):
 
 
 def freeze(source, check):
-    from . import fr_export_turns as turns
     from .owner_state_rows import Namespace, _ns
 
     mark = source.watermark
     with session(source, write=True) as db:
-        if mark.domain in turns.DOMAINS_FROM_SEGMENTS:
+        if mark.domain in DOMAINS_FROM_SEGMENTS:
             namespace = Namespace(mark.owner, mark.workspace, mark.incarnation, mark.domain, mark.epoch)
             need(_ns(db, namespace, create=True) == (mark.ns, 0), 'WATERMARK_CHANGED', mark.domain)
         row = db.execute('SELECT id,physical_owner,workspace,incarnation,domain,epoch,last_birth FROM fr_namespace '

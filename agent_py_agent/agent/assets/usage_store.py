@@ -327,10 +327,8 @@ def _page_rows(owner_home, path, run_ids, deadline):
 # 函数用途: 为一批轮次收集各自的工具调用，大索引只读增量。
 def collect_round_calls(owner_home, rounds, marks=None, *, allow_full_scan=False, deadline=None,
                         margin_seconds=300.0, rewind_bytes=64 * 1024, track_bytes=1024 * 1024, timed_out=None):
-    from ..common.tool_output_paths import (
-        ToolOutputIndexLookupTimeout,
-        tool_output_index_paths_for_lookup,
-    )
+    from ..common.tool_output_paths import ToolOutputIndexLookupTimeout
+    from ..user_space.tool_output_index import tool_output_index_paths_for_lookup
 
     wanted = frozenset(item["run_id"] for item in rounds)
     found: dict[str, dict[str, dict]] = {run_id: {} for run_id in wanted}
