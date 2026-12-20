@@ -121,10 +121,6 @@ def _plain_gateway_handle(
     if (
         response.get("status") == "work_pending"
         or response.get("turn_end_reason") == "unfinished"
-        or (
-            response.get("runtime_status") == "unfinished"
-            and response.get("runtime_source") == "foreground_supply"
-        )
     ):
         ctx.job.completion_status = "unfinished"
     else:

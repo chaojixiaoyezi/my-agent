@@ -314,10 +314,6 @@ def _gateway_outcome(ctx: Any, response: dict[str, Any]) -> tuple[str, bool, Tui
     unfinished = (
         response.get("status") == "work_pending"
         or response.get("turn_end_reason") == "unfinished"
-        or (
-            response.get("runtime_status") == "unfinished"
-            and response.get("runtime_source") == "foreground_supply"
-        )
     )
     if not response.get("ok") and not unfinished:
         from ...agent.gateway_parts.request_errors import gateway_model_response_error_projection

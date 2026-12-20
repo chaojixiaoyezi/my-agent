@@ -158,7 +158,7 @@ class GatewayAssistantTurn:
             from ..conversation.background_history import completed_display_snapshot
 
             display_status = {
-                "done": "failed" if self.end_reason == "max-tokens" else "completed",
+                "done": "failed" if self.end_reason == "max-tokens" else ("unfinished" if self.end_reason == "unfinished" else "completed"),
                 "failed": "failed",
                 "interrupted": "interrupted",
                 "work_pending": "unfinished",
@@ -264,14 +264,10 @@ def persist_gateway_assistant_result(
     )
     if notices:
         channel_delivery["host_notices"] = list(notices)
-    unfinished_supply = (
-        getattr(result, "runtime_status", "") == "unfinished"
-        and getattr(result, "runtime_source", "") == "foreground_supply"
-    )
     assistant_turn = GatewayAssistantTurn(
         native_messages=getattr(result, "canonical_native_messages", None),
         end_reason=result_turn_end_reason(result),
-        gateway_status="work_pending" if unfinished_supply else outcome["status"],
+        gateway_status=outcome["status"],
         display_snapshot=context.on_chunk.prepare_display_history() if isinstance(context.on_chunk, BufferedChunkStreamWriter) else None,
         host_notices=notices,
     )
