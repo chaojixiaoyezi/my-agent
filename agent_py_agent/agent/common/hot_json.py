@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 
 
 # LLM: 与 json.JSONEncoder.default 的报错文本逐字一致（差分测试钉住），作为实例属性传给编码器，
@@ -62,4 +63,68 @@ def dumps(obj: object, *, ensure_ascii: bool = True, sort_keys: bool = False, co
     return encoder.encode(obj)
 
 
-__all__ = ["dumps"]
+def _reject_json_write(self, *args, **kwargs) -> None:
+    raise TypeError("共享 JSON 节点只读，请先复制要修改的行。")
+
+
+# JSON 编码器和协议适配器识别 dict/list。禁止通过普通容器操作改写共享节点，
+# 显式复制时恢复内置容器，便于下游只改选中的那一条。
+class ReadOnlyDict(dict):
+    __slots__ = ()
+    __init__ = __setitem__ = __delitem__ = __ior__ = _reject_json_write
+    clear = pop = popitem = setdefault = update = _reject_json_write
+
+    def __reduce__(self):
+        return dict, (dict(self),)
+
+
+class ReadOnlyList(list):
+    __slots__ = ()
+    __init__ = __setitem__ = __delitem__ = __iadd__ = __imul__ = _reject_json_write
+    append = clear = extend = insert = pop = remove = reverse = sort = _reject_json_write
+
+    def __reduce__(self):
+        return list, (list(self),)
+
+
+def read_only_json(value: object) -> object:
+    """将 JSON 树的可变节点转为只读容器，保留原键序、标量类型与元组。"""
+    if type(value) is dict:
+        result = dict.__new__(ReadOnlyDict)
+        dict.__init__(result, ((key, read_only_json(item)) for key, item in value.items()))
+        return result
+    if type(value) is list or type(value) is DetachedRows:
+        result = list.__new__(ReadOnlyList)
+        list.__init__(result, map(read_only_json, value))
+        return result
+    if type(value) is tuple:
+        return tuple(map(read_only_json, value))
+    return value
+
+
+class DetachedRows(list):
+    """遍历和编码共享只读前缀，按下标取出的消息才在本次返回值内独立可写。"""
+
+    __slots__ = ()
+
+    def __getitem__(self, index):
+        item = super().__getitem__(index)
+        if isinstance(index, slice):
+            return DetachedRows(item)
+        if type(item) is ReadOnlyDict:
+            item = deepcopy(item)
+            self[index] = item
+        return item
+
+
+def json_value_type(value: object) -> type:
+    """仅将本模块定义的容器视为等价内置类型。其他子类仍须遵守原计量与缓存合同。"""
+    kind = type(value)
+    if kind is ReadOnlyDict:
+        return dict
+    if kind is ReadOnlyList or kind is DetachedRows:
+        return list
+    return kind
+
+
+__all__ = ["DetachedRows", "dumps", "json_value_type", "read_only_json"]

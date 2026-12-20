@@ -49,12 +49,12 @@ import threading
 from collections import Counter, OrderedDict
 from collections.abc import Sequence
 from copy import deepcopy
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from operator import attrgetter
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
-from ..backends.cache_diagnostics import _strict_json_cache_key
+from ..backends.cache_diagnostics import _CHAIN_BLOCK_SIZE_COUNT, _strict_json_cache_key
 from ..backends.message_adapter import (
     AnthropicMessageAdapter,
     _as_tool_results,
@@ -69,6 +69,7 @@ from ..backends.tool_ir import (
     UserTurn,
 )
 from ..common.fast_dataclass import fast_frozen, slot_setter
+from ..common.hot_json import DetachedRows, json_value_type, read_only_json
 from ..common.mapping_types import is_structured_mapping
 from ..conversation.compact_remote import provider_compaction_content
 from ..conversation.compact_summary_view import AppliedCompactContext
@@ -114,8 +115,7 @@ class _BorrowedPriorSlot(int):
     pass
 
 
-# 类用途: 保存已隔离的IR历史前缀快照、偏移、规范投影消息与可跨轮复用的出站副本槽位。
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class _ProjectionEntry:
     key: tuple
     prior_key_digest: int
@@ -126,13 +126,15 @@ class _ProjectionEntry:
     ext_ir_keys: dict[int, tuple]
     item_end_offsets: tuple[int, ...]
     canonical_messages: tuple[Any, ...]
-    send_messages: list[Any]
+    send_messages: tuple[Any, ...]
     tool_use_ids: frozenset[str]
     result_ids: frozenset[str]
     unmatched_use_ids: frozenset[str]
     dropped_result_ids: frozenset[str]
-    entry_bytes: int = 0
-    send_leased: bool = False
+    entry_bytes: int = field(init=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "entry_bytes", _projection_entry_bytes(self.key, self))
 
 
 def _same_strict_value(a: object, b: object) -> bool:
@@ -171,7 +173,7 @@ def _same_strict_value(a: object, b: object) -> bool:
 def _clone_prior_value(value: object, *, _depth: int = 0) -> object:
     if _depth > 64:
         return value
-    tv = type(value)
+    tv = json_value_type(value)
     if tv is dict:
         return {k: _clone_prior_value(v, _depth=_depth + 1) for k, v in value.items()}
     if tv is list:
@@ -187,8 +189,9 @@ def _clone_prior_value(value: object, *, _depth: int = 0) -> object:
 
 
 def _same_prior_value(live: object, snap: object) -> bool:
+    tl = json_value_type(live)
     if type(snap) is tuple and len(snap) == 2 and snap[0] is _PRIOR_MAPPING_TAG:
-        if not is_structured_mapping(live) or type(live) is dict:
+        if tl is dict or not is_structured_mapping(live):
             return False
         pairs = snap[1]
         if len(live) != len(pairs):
@@ -197,9 +200,8 @@ def _same_prior_value(live: object, snap: object) -> bool:
             if not _same_prior_value(ka, kb) or not _same_prior_value(va, vb):
                 return False
         return True
-    tl = type(live)
     if tl is dict:
-        if type(snap) is not dict or len(live) != len(snap):
+        if json_value_type(snap) is not dict or len(live) != len(snap):
             return False
         it_s = iter(snap)
         for ka in live:
@@ -208,7 +210,7 @@ def _same_prior_value(live: object, snap: object) -> bool:
                 return False
         return True
     if tl in (list, tuple):
-        if type(snap) is not tl or len(live) != len(snap):
+        if json_value_type(snap) is not tl or len(live) != len(snap):
             return False
         for va, vb in zip(live, snap):
             if not _same_prior_value(va, vb):
@@ -408,6 +410,10 @@ def _collect_ir_tool_ids(items: Sequence[Any]) -> tuple[set[str], set[str]]:
                 if isinstance(call, ToolCall) and call.call_id:
                     use_ids.add(call.call_id)
             continue
+        if isinstance(item, ToolResult):
+            if item.call_id:
+                res_ids.add(item.call_id)
+            continue
         results = _as_tool_results(item)
         if results is not None:
             for result in results:
@@ -547,40 +553,6 @@ def _projection_cache_key(history: list, prior_list: list) -> tuple | None:
     return None if frozen is None else (frozen, tuple(id(item) for item in prior_list))
 
 
-# LLM: 锁外沿唯一适配器对隔离快照投影，只缓存独立派生块并用专用槽位替代借用prior，不强引用外部可变prior字典。
-#   原位可变arguments或content_blocks必须脱离缓存；含MappingProxy等不可证明可复制值的派生块或超预算历史直接旁路缓存。
-# 函数用途: 建立隔离派生块的缓存表示；不能安全隔离或键为空时立即返回原投影及明确不可缓存标记。
-def _build_cached_projection(history: list, prior_list: list) -> tuple[list[Any], bool]:
-    from ..backends.message_adapter import project_native_history_messages
-
-    observed = _projection_cache_key(history, prior_list)
-    _PROJECTION_TLS.observed_key = observed
-    snapshot = history
-    if observed is not None:
-        try:
-            snapshot = deepcopy(history)
-        except TypeError:
-            _PROJECTION_TLS.observed_key = None
-            snapshot = history
-        else:
-            if _projection_cache_key(snapshot, prior_list) != observed:
-                _PROJECTION_TLS.observed_key = None
-                snapshot = history
-    messages = project_native_history_messages(snapshot, prior_list, copy_prior=False)
-    _PROJECTION_TLS.post_key = (
-        _projection_cache_key(history, prior_list) if _PROJECTION_TLS.observed_key is not None else None
-    )
-    if _PROJECTION_TLS.observed_key is None or _PROJECTION_TLS.post_key != _PROJECTION_TLS.observed_key:
-        return messages, False
-    prior_index_by_id = {id(item): index for index, item in enumerate(prior_list)}
-    if any(id(item) not in prior_index_by_id and _strict_json_cache_key(item) is None for item in messages):
-        return messages, False
-    return [
-        _BorrowedPriorSlot(prior_index_by_id[id(item)]) if id(item) in prior_index_by_id else deepcopy(item)
-        for item in messages
-    ], True
-
-
 # LLM: 锁外估算投影键与派生消息的保留字节，供单条上限和总字节LRU双重淘汰使用。
 # 函数用途: 计量缓存键与消息树的内存占用，避免长文本历史驻留进程缓存。
 def _projection_entry_bytes(key: object, messages: object) -> int:
@@ -599,6 +571,7 @@ def _projection_entry_bytes(key: object, messages: object) -> int:
             pending.extend(item)
         elif isinstance(item, _ProjectionEntry):
             pending.extend((
+                item.key,
                 item.prior_snapshots,
                 item.ir_snapshots,
                 item.ir_key_digests,
@@ -608,6 +581,8 @@ def _projection_entry_bytes(key: object, messages: object) -> int:
                 item.send_messages,
                 item.tool_use_ids,
                 item.result_ids,
+                item.unmatched_use_ids,
+                item.dropped_result_ids,
             ))
         elif is_dataclass(item) and not isinstance(item, type):
             readers = _PROJECTION_FIELD_READERS.get(id(type(item)))
@@ -618,12 +593,9 @@ def _projection_entry_bytes(key: object, messages: object) -> int:
 
 # LLM: 锁内写入或原地升级单条投影缓存并按64项与2MiB双预算淘汰旧项，不触碰外部状态。
 # 函数用途: 原子登记一条已验证的投影缓存（尾部扩展时替换原前缀项）并在超预算时按FIFO淘汰。
-def _store_projection_cache_entry(
-    key: tuple, entry: Any, entry_bytes: int, *, replace_key: tuple | None = None,
-) -> None:
+def _store_projection_cache_entry(entry: _ProjectionEntry, *, replace_key: tuple | None = None) -> None:
     global _PROJECTION_CACHE_BYTES
-    if entry_bytes > _MAX_PROJECTION_CACHE_BYTES:
-        return
+    key, entry_bytes = entry.key, entry.entry_bytes
     with _PROJECTION_LOCK:
         if not _PROJECTION_CACHE:
             _PROJECTION_CACHE_SIZES.clear()
@@ -658,13 +630,13 @@ def _common_ir_prefix_len(history: list, entry: _ProjectionEntry) -> int:
 
 def _find_best_prefix_entry(
     history: list, prior_list: list, memo_entry: _ProjectionEntry | None,
-) -> tuple[_ProjectionEntry | None, int, bool]:
+) -> tuple[_ProjectionEntry | None, int]:
     if memo_entry is not None and _same_prior_list(prior_list, memo_entry):
         common = _common_ir_prefix_len(history, memo_entry)
         if common == len(history) == len(memo_entry.ir_snapshots):
-            return memo_entry, common, False
+            return memo_entry, common
         if common > 0 or (prior_list and not memo_entry.ir_snapshots):
-            return memo_entry, common, False
+            return memo_entry, common
 
     with _PROJECTION_LOCK:
         candidates = list(_PROJECTION_CACHE.values())
@@ -687,13 +659,13 @@ def _find_best_prefix_entry(
             with _PROJECTION_LOCK:
                 if candidate.key in _PROJECTION_CACHE:
                     _PROJECTION_CACHE.move_to_end(candidate.key)
-            return candidate, common, True
+            return candidate, common
         if (common > 0 or (prior_list and not candidate.ir_snapshots)) and common > best_common:
             best_entry = candidate
             best_common = common
             if common == len(candidate.ir_snapshots):
                 break
-    return best_entry, max(0, best_common), best_entry is not None
+    return best_entry, max(0, best_common)
 
 
 def _build_full_projection_entry(
@@ -723,7 +695,7 @@ def _build_full_projection_entry(
 
     prior_key_digest = hash(tuple(prior_digests))
     prior_ids = tuple(id(item) for item in prior_list)
-    prior_snapshots = tuple(_clone_prior_value(item) for item in prior_list)
+    prior_snapshots = tuple(read_only_json(_clone_prior_value(item)) for item in prior_list)
     ir_key_digests = tuple(ir_digests_list)
     full_key = (prior_key_digest, ir_key_digests, prior_ids)
     _PROJECTION_TLS.observed_key = full_key
@@ -748,7 +720,7 @@ def _build_full_projection_entry(
         return None, messages, False
 
     canonical_messages = tuple(
-        _BorrowedPriorSlot(prior_index_by_id[id(item)]) if id(item) in prior_index_by_id else deepcopy(item)
+        _BorrowedPriorSlot(prior_index_by_id[id(item)]) if id(item) in prior_index_by_id else read_only_json(item)
         for item in messages
     )
     prior_use, prior_res = _collect_prior_tool_ids(prior_list)
@@ -766,16 +738,15 @@ def _build_full_projection_entry(
         prior_snapshots=prior_snapshots,
         ir_snapshots=tuple(snapshot),
         ir_key_digests=ir_key_digests,
-        ext_ir_keys=ext_ir_keys,
+        ext_ir_keys=read_only_json(ext_ir_keys),
         item_end_offsets=offsets,
         canonical_messages=canonical_messages,
-        send_messages=[None] * len(canonical_messages),
+        send_messages=(),
         tool_use_ids=all_use,
         result_ids=all_res,
         unmatched_use_ids=unmatched_use,
         dropped_result_ids=dropped_res,
     )
-    entry.entry_bytes = _projection_entry_bytes(full_key, entry)
     return entry, list(canonical_messages), True
 
 
@@ -860,31 +831,22 @@ def _extend_projection_entry(
     prior_unchanged = _same_prior_list(prior_list, base_entry)
     tail_unchanged = _same_ir_seq(tail, tail_snapshot, tail_ext_keys, start_idx=split_idx)
     _PROJECTION_TLS.post_key = full_key if (prior_unchanged and tail_unchanged) else None
-    if _PROJECTION_TLS.post_key != full_key:
+    if _PROJECTION_TLS.post_key != full_key or any(_strict_json_cache_key(msg) is None for msg in tail_messages):
         combined = [
             *(prior_list[int(m)] if isinstance(m, _BorrowedPriorSlot) else m for m in base_entry.canonical_messages[:msg_offset]),
             *tail_messages,
         ]
         return None, combined, False
 
-    if any(_strict_json_cache_key(msg) is None for msg in tail_messages):
-        combined = [
-            *(prior_list[int(m)] if isinstance(m, _BorrowedPriorSlot) else m for m in base_entry.canonical_messages[:msg_offset]),
-            *tail_messages,
-        ]
-        return None, combined, False
-
-    tail_canonical = tuple(deepcopy(msg) for msg in tail_messages)
+    tail_canonical = tuple(map(read_only_json, tail_messages))
     new_ir_snapshots = base_entry.ir_snapshots[:split_idx] + tuple(tail_snapshot)
     new_canonical = base_entry.canonical_messages[:msg_offset] + tail_canonical
-    new_send = [*base_entry.send_messages[:msg_offset], *([None] * len(tail_canonical))]
     new_use_ids = prefix_use_ids | frozenset(tail_use)
     new_res_ids = prefix_res_ids | frozenset(tail_res)
     new_unmatched_use = prefix_unmatched_use | frozenset(tail_use - tail_res)
     new_dropped_res = prefix_dropped_res | frozenset(tail_res - tail_use)
     tail_offsets = _compute_item_end_offsets(tail_snapshot, msg_offset, new_use_ids, new_unmatched_use, len(new_canonical))
     new_offsets = base_entry.item_end_offsets[:split_idx] + tail_offsets
-    delta_bytes = _projection_entry_bytes(pre_tail_digests, (tail_snapshot, tail_canonical))
     entry = _ProjectionEntry(
         key=full_key,
         prior_key_digest=base_entry.prior_key_digest,
@@ -892,50 +854,72 @@ def _extend_projection_entry(
         prior_snapshots=base_entry.prior_snapshots,
         ir_snapshots=new_ir_snapshots,
         ir_key_digests=new_ir_digests,
-        ext_ir_keys=new_ext_keys,
+        ext_ir_keys=read_only_json(new_ext_keys),
         item_end_offsets=new_offsets,
         canonical_messages=new_canonical,
-        send_messages=new_send,
+        send_messages=base_entry.send_messages[:msg_offset],
         tool_use_ids=new_use_ids,
         result_ids=new_res_ids,
         unmatched_use_ids=new_unmatched_use,
         dropped_result_ids=new_dropped_res,
-        entry_bytes=base_entry.entry_bytes + delta_bytes,
     )
     return entry, list(new_canonical), True
 
 
+def _outbound_projection(entry: _ProjectionEntry, prior_list: list) -> tuple[_ProjectionEntry, list]:
+    from ..backends import message_adapter
+
+    # 首次发送保留独立可写的新增消息。跨轮只传递完整的只读节点，绝不保留已交给调用方的副本。
+    outbound = list(entry.send_messages)
+    if len(outbound) == len(entry.canonical_messages):
+        return entry, outbound
+    ready = list(entry.send_messages)
+    for item in entry.canonical_messages[len(ready):]:
+        if isinstance(item, _BorrowedPriorSlot):
+            # 特殊映射可借给只读消费者，不能把它或其子节点留作共享出站消息。
+            raw = prior_list[item]
+            outbound.append(message_adapter.deepcopy(raw))
+            if _strict_json_cache_key(raw) is not None:
+                ready.append(entry.prior_snapshots[item])
+            else:
+                ready.append(item)
+        else:
+            ready.append(item)
+            outbound.append(message_adapter.deepcopy(item))
+    return replace(entry, send_messages=tuple(ready)), outbound
+
+
 def _resolve_projection_entry(
-    history: list, prior_list: list, *, memo: ContextEstimateMemo | None = None,
+    history: list, prior_list: list, *, memo: ContextEstimateMemo | None = None, copy_prior: bool = False,
 ) -> tuple[_ProjectionEntry | None, list[Any], bool]:
     memo_entry = memo.ir_projection() if memo is not None else None
-    base_entry, common, from_global_cache = _find_best_prefix_entry(history, prior_list, memo_entry)
+    base_entry, common = _find_best_prefix_entry(history, prior_list, memo_entry)
     if base_entry is not None and common == len(history) == len(base_entry.ir_snapshots):
-        if memo is not None and memo_entry is not base_entry:
-            memo.remember_ir_projection(base_entry)
-        return base_entry, list(base_entry.canonical_messages), True
+        entry = base_entry
+    else:
+        try:
+            if base_entry is not None:
+                entry, messages, _ = _extend_projection_entry(base_entry, common, history, prior_list)
+            else:
+                entry, messages, _ = _build_full_projection_entry(history, prior_list)
+        finally:
+            _PROJECTION_TLS.observed_key = None
+            _PROJECTION_TLS.post_key = None
+        if entry is None:
+            return None, messages, False
 
-    _PROJECTION_TLS.observed_key = None
-    _PROJECTION_TLS.post_key = None
-    try:
-        if base_entry is not None and (common > 0 or (prior_list and not base_entry.ir_snapshots)):
-            entry, messages, cacheable = _extend_projection_entry(base_entry, common, history, prior_list)
-        else:
-            entry, messages, cacheable = _build_full_projection_entry(history, prior_list)
-        if cacheable and entry is not None:
-            if memo is not None:
-                memo.remember_ir_projection(entry)
-            replace_key = (
-                base_entry.key
-                if (from_global_cache and base_entry is not None and common == len(base_entry.ir_snapshots) and common > 0)
-                else None
-            )
-            if memo is None or entry.entry_bytes <= _MAX_SINGLE_PROJECTION_BYTES:
-                _store_projection_cache_entry(entry.key, entry, entry.entry_bytes, replace_key=replace_key)
-        return entry, messages, cacheable
-    finally:
-        _PROJECTION_TLS.observed_key = None
-        _PROJECTION_TLS.post_key = None
+    if copy_prior:
+        entry, messages = _outbound_projection(entry, prior_list)
+    else:
+        messages = list(entry.canonical_messages)
+
+    if entry.entry_bytes <= _MAX_SINGLE_PROJECTION_BYTES:
+        if entry is not base_entry:
+            replace_key = base_entry.key if base_entry is not None else None
+            _store_projection_cache_entry(entry, replace_key=replace_key)
+        if memo is not None and memo_entry is not entry:
+            memo.remember_ir_projection(entry)
+    return entry, messages, True
 
 
 # LLM: 仅LRU操作持锁，冻结/投影/复制在锁外；历史前缀未变时只冻结和投影新增尾部，按64项与2MiB双预算淘汰。
@@ -1177,41 +1161,64 @@ def project_native_guidance(history: object, tool_context: object, forwarded_gui
     return projected.tool_ir_history
 
 
-# LLM: 真实guidance先在副本投影再增量比对前缀；唯一布局及applied来源保持。只读借用返回新外列表，嵌套不得改写。
-#   默认发送跨轮复用未改写的已隔离消息副本，仅对新尾部槽位或实际被外部改写的槽位调用message_adapter.deepcopy。
-# 函数用途: 让容量、指纹及发送复用未变化的消息前缀投影，避免每轮全量冻结与全量深拷贝。
+def _projection_segments(history: list, prior_list: list) -> list[list]:
+    # 沿用出站前缀检查点的粒度，只在完整工具轮之间切分。每段可独立投影、命中和淘汰，
+    # 不持有其它段。摘要前移、跨段补桩或剔除孤儿都会改变前缀，必须交给完整适配器。
+    start = 0
+    segments = []
+    for pos in range(_CHAIN_BLOCK_SIZE_COUNT, len(history)):
+        if (pos - start >= _CHAIN_BLOCK_SIZE_COUNT and isinstance(history[pos], AssistantTurn)
+                and _as_tool_results(history[pos - 1]) is not None):
+            segments.append(history[start:pos])
+            start = pos
+    if not segments:
+        return [history]
+    if any(is_applied_compact_summary(item) for item in history[len(segments[0]):]):
+        return [history]
+    if any(not isinstance(row, dict) for row in prior_list):
+        return [history]
+    segments.append(history[start:])
+    for index, segment in enumerate(segments):
+        uses, results = _collect_ir_tool_ids(segment)
+        if index == 0 and prior_list:
+            prior_uses, prior_results = _collect_prior_tool_ids(prior_list)
+            uses.update(prior_uses)
+            results.update(prior_results)
+        if uses != results:
+            return [history]
+    return segments
+
+
 def project_native_provider_messages(
     history: object, *, prior_messages: object = (),
     tool_context: object = (), forwarded_guidance: object = (), copy_prior: bool = True,
     memo: ContextEstimateMemo | None = None,
 ) -> list[dict[str, Any]]:
+    """只读计量仅借用当前调用方的 prior。出站复用只读消息，改写按本次取出的单条隔离。"""
     from ..backends import message_adapter
 
     prior_list = list(prior_messages or ())
     projected = project_native_guidance(history, tool_context, forwarded_guidance)
-    entry, messages, cacheable = _resolve_projection_entry(projected, prior_list, memo=memo)
-    if not cacheable or entry is None:
-        return [message_adapter.deepcopy(item) for item in messages] if copy_prior else list(messages)
-    if not copy_prior:
-        return [prior_list[int(item)] if isinstance(item, _BorrowedPriorSlot) else item for item in entry.canonical_messages]
-    with _PROJECTION_LOCK:
-        first_lease = not entry.send_leased
-        if first_lease:
-            entry.send_leased = True
-    if not first_lease:
-        return [
-            message_adapter.deepcopy(prior_list[int(item)] if isinstance(item, _BorrowedPriorSlot) else item)
-            for item in entry.canonical_messages
-        ]
-    send_slots = entry.send_messages
-    result: list[dict[str, Any]] = []
-    for idx, canonical in enumerate(entry.canonical_messages):
-        raw = prior_list[int(canonical)] if isinstance(canonical, _BorrowedPriorSlot) else canonical
-        cached_send = send_slots[idx]
-        if cached_send is None or not _same_strict_value(cached_send, raw):
-            cached_send = message_adapter.deepcopy(raw)
-            send_slots[idx] = cached_send
-        result.append(cached_send)
+    result = DetachedRows() if copy_prior else []
+    segments = _projection_segments(projected, prior_list)
+    for index, segment in enumerate(segments):
+        prior = prior_list if index == 0 else []
+        _, messages, cacheable = _resolve_projection_entry(
+            segment, prior, memo=memo if index == len(segments) - 1 else None, copy_prior=copy_prior,
+        )
+        if not cacheable:
+            if copy_prior:
+                result.extend(message_adapter.deepcopy(item) for item in messages)
+            else:
+                prior_ids = {id(item) for item in prior}
+                result.extend(item if id(item) in prior_ids else read_only_json(item) for item in messages)
+        elif not prior:
+            result.extend(messages)
+        else:
+            for item in messages:
+                if isinstance(item, _BorrowedPriorSlot):
+                    item = message_adapter.deepcopy(prior[item]) if copy_prior else prior[item]
+                result.append(item)
     return result
 
 

@@ -97,7 +97,7 @@ def _digest(value: object) -> str:
     return hashlib.sha256(serialized.encode()).hexdigest()
 
 
-# LLM: 只接受精确内置JSON类型；保键序、标量类型和零的符号，累计超单行预算、递归超64层或未知类型立即中止不缓存。
+# LLM: 只接受精确内置类型和 hot_json 等价容器；保键序、标量类型和零的符号，累计超单行预算、递归超64层或未知类型立即中止不缓存。
 # 函数用途: 读取当前嵌套值生成结构键，捕获原位改写而不序列化或按对象身份猜相同。
 def _strict_json_cache_key(value: object, *, _depth: int = 0, _budget: list[int] | None = None) -> tuple | None:
     if _depth > 64:
@@ -112,7 +112,8 @@ def _strict_json_cache_key(value: object, *, _depth: int = 0, _budget: list[int]
         return (type(value).__name__, value)
     if type(value) is float:
         return ("nan",) if math.isnan(value) else ("float", math.copysign(1.0, value), value)
-    if type(value) is dict:
+    kind = hot_json.json_value_type(value)
+    if kind is dict:
         pairs = []
         for key, item in value.items():
             if type(key) is not str:
@@ -123,7 +124,7 @@ def _strict_json_cache_key(value: object, *, _depth: int = 0, _budget: list[int]
                 return None
             pairs.append((ck, cv))
         return ("dict", tuple(pairs))
-    if type(value) in (list, tuple):
+    if kind in (list, tuple):
         items = []
         for item in value:
             ci = _strict_json_cache_key(item, _depth=_depth + 1, _budget=budget)

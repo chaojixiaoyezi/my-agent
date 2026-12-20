@@ -34,6 +34,7 @@ from agent_py_agent.agent.backends.tool_ir import (
     ToolResult,
     UserTurn,
 )
+from agent_py_agent.agent.common import hot_json
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.tests._tool_runtime_harness import make_test_protocol_snapshot
 
@@ -117,11 +118,13 @@ def _measure_two_turns(monkeypatch, base_count: int) -> dict[str, int]:
     monkeypatch.setattr(tool_ir_history, "_freeze_projection_value", counted_freeze)
     monkeypatch.setattr(tool_ir_history, "deepcopy", counted_ir_deepcopy)
     monkeypatch.setattr(message_adapter, "deepcopy", counted_adapter_deepcopy)
+    monkeypatch.setattr(hot_json, "deepcopy", counted_adapter_deepcopy, raising=False)
 
     history = _build_synthetic_history(base_count)
     first_messages = project_native_provider_messages(history)
     assert len(first_messages) == base_count
-    print("首轮缓存字节", base_count, tool_ir_history._PROJECTION_CACHE_BYTES)
+    print("首轮历史条数、总字节、最大单条字节", base_count, tool_ir_history._PROJECTION_CACHE_BYTES,
+          max(tool_ir_history._PROJECTION_CACHE_SIZES.values(), default=0))
     turn1_freeze = counts["freeze"]
     turn1_deepcopy = counts["deepcopy"]
 
@@ -195,6 +198,7 @@ def _measure_native_provider_turn2_blocks_and_copies(monkeypatch, base_count: in
 
     monkeypatch.setattr(tool_ir_history, "deepcopy", counted_ir_copy)
     monkeypatch.setattr(message_adapter, "deepcopy", counted_adapter_copy)
+    monkeypatch.setattr(hot_json, "deepcopy", counted_adapter_copy, raising=False)
 
     gc.collect()
     tracemalloc.start()
@@ -455,6 +459,20 @@ def test_readonly_messages_keep_token_and_diagnostic_cache_keys(isolated_project
             assert tokens._item_length_fingerprint(row) == tokens._item_length_fingerprint(original)
         assert tokens._composed_lengths(result) == tokens._composed_lengths(expected)
         assert tokens.estimate_tokens({"messages": result}) == tokens.estimate_tokens({"messages": expected})
+
+
+def test_sender_detaches_only_the_indexed_row(isolated_projection_cache):
+    history = _build_synthetic_history(200)
+    first = project_native_provider_messages(history)
+    _append_two_messages(history, 200)
+    second = project_native_provider_messages(history)
+    shared = list(second)
+    _wire_bytes(second)
+    assert all(a is b for a, b in zip(shared, second, strict=True))
+    second[2]["content"][1]["input"]["options"]["tags"].append("修改这一条")
+    assert [i for i, (a, b) in enumerate(zip(shared, second, strict=True)) if a is not b] == [2]
+    assert second[2] != first[2]
+    assert project_native_provider_messages(history)[2] == first[2]
 
 
 def test_uncacheable_readonly_tool_inputs_do_not_alias_ir(isolated_projection_cache):
