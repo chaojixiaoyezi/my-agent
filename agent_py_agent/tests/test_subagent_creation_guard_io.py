@@ -313,3 +313,37 @@ def test_recursive_advice_reads_original_children_outside_creation(
     assert result.ok, result.output
     assert seen and all(run_id in parent.child_ids and not locked for run_id, locked in seen)
     assert "tester" in json.loads(result.output)["quality_advice"]["suggested_roles"]
+
+
+@pytest.mark.parametrize(("effective", "declared", "can_spawn"), [
+    ("worker", "worker", False),
+    ("worker", "coordinator", True),
+    ("coordinator", "worker", True),
+])
+def test_recursive_tool_policy_uses_one_template_store(monkeypatch, effective, declared, can_spawn):
+    from agent_py_agent.agent.subagents import role_templates
+    from agent_py_agent.agent.subagents.services.hierarchy.scheduler_models import (
+        HierarchyChildSpec,
+    )
+    from agent_py_agent.agent.subagents.services.hierarchy.tool_policy import (
+        ToolPolicyRequest,
+        scheduled_child_tools,
+    )
+
+    fingerprint = role_templates._template_sources_fingerprint
+    reads = []
+
+    def observe(directories, excluded):
+        reads.append(tuple(directories))
+        return fingerprint(directories, excluded)
+
+    monkeypatch.setattr(role_templates, "_template_sources_fingerprint", observe)
+    spec = HierarchyChildSpec(goal="核对工具权限", role=declared)
+    request = ToolPolicyRequest(["read_file", "create_subagents"], spec, [], role=effective)
+    tools = scheduled_child_tools(request)
+    assert "read_file" in tools
+    assert ("create_subagents" in tools) is can_spawn
+    assert len(reads) == 1
+    reads.clear()
+    assert role_templates.template_for_role_identity(effective).id == effective
+    assert len(reads) == 1

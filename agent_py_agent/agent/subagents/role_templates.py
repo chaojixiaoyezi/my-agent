@@ -185,6 +185,11 @@ class RoleTemplateStore:
         template = self.templates.get(_clean_id(template_id))
         return template if template is not None and not template.disabled else None
 
+    def for_identity(self, role: str) -> RoleTemplate | None:
+        # 禁用检查与所用模板必须来自同一份来源快照。
+        template_id = resolve_role_template_id(self, role, default_id="")
+        return self.get(template_id) if template_id else None
+
     def all(self) -> list[RoleTemplate]:
         return [self.templates[key] for key in sorted(self.templates) if not self.templates[key].disabled]
 
@@ -275,8 +280,7 @@ def template_for_role_identity(
     role: str,
     user_template_dir: str | Path | Iterable[str | Path] | None = None,
 ) -> RoleTemplate | None:
-    template_id = role_template_id_for_role(role, user_template_dir, default_id="")
-    return template_for_role(template_id, user_template_dir) if template_id else None
+    return load_role_template_store(user_template_dir=user_template_dir).for_identity(role)
 
 
 # LLM: The creation-time role snapshot freezes both machine capability scalars
