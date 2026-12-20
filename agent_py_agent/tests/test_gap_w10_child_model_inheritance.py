@@ -50,7 +50,7 @@ def family(tmp_path, monkeypatch):
 def child(host, attrs, name="child"):
     task = SimpleNamespace(id=name, agent_thread_id="thread-" + name, attributes=attrs, parent_id="", root_id="", depth=1, owner="alice")
     manager = SimpleNamespace(conversation_store=host.conversation_store, workspace_root=host.conversation_store.storage.root,
-                              owner_id="alice", load=lambda run_id: task)
+                              owner_id="alice", owner_home_dir="", load=lambda run_id: task)
     host.subagents = manager
     return task, ensure_subagent_thread(manager, task)
 
@@ -170,7 +170,7 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 host = Host(Path(sys.argv[1]))
 host.conversation_store = ConversationStore(Path(sys.argv[2]))
 task = SimpleNamespace(attributes=json.loads(sys.argv[4]), agent_thread_id=sys.argv[3])
-host.subagents = SimpleNamespace(owner_id="alice", workspace_root=Path(sys.argv[2]))
+host.subagents = SimpleNamespace(owner_id="alice", owner_home_dir="", workspace_root=Path(sys.argv[2]))
 runner._worker_configuration_context = lambda *_: host
 runner.authorize_operation = lambda *_: task
 class Worker:
