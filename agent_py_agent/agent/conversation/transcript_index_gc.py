@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import sqlite3
 import stat
 from contextlib import ExitStack
+from itertools import islice
 from pathlib import Path
 
 from ..common.json_io import locked_json_path
@@ -28,6 +30,7 @@ from .hamt_reachability import (
     _owner_path,
     mark_reachable_nodes,
 )
+from .immutable_node_store import ImmutableNodeStore
 from .message_scan import transcript_manifest
 from .transcript_position_index import (
     quiesce_transcript_derived,
@@ -75,6 +78,46 @@ def _mark_current(work, messages, tid):
     return result, manifest["index"]["ref"]["sha256"] if manifest["index"] is not None else ""
 
 
+def _old_unreachable(db, reachable, cutoff):
+    # refs=0 的覆盖索引排除所有入边/固定引用，已完整标记的活根还可能来自旧的散文件。
+    rows = db.execute("SELECT name FROM nodes WHERE refs=0 AND touched<? ORDER BY touched,name", (cutoff,))
+    return (name for (name,) in rows if name not in reachable)
+
+
+def _packed_due(nodes, reachable, cutoff):
+    if not nodes.exists():
+        return False
+    with nodes.connection() as db:
+        return any(True for _ in _old_unreachable(db, reachable, cutoff))
+
+
+def _sweep_packed(work, nodes, reachable, cutoff):
+    # 真实轮转产生 95 个散文件扫描看不见的旧节点。保持消息写锁，按原计量和写门提交。
+    if work.exhausted():
+        return False
+    budget = work._active_budget()
+    remaining = budget.max_items - work.items
+
+    def collect():
+        deleted = 0
+        with nodes.connection(write=True) as db:
+            while deleted < remaining and budget.remaining_ms() > 0:
+                names = tuple(islice(_old_unreachable(db, reachable, cutoff), remaining - deleted))
+                if not names:
+                    return deleted, True
+                for name in names:
+                    if budget.remaining_ms() <= 0:
+                        return deleted, False
+                    nodes._delete_unreferenced(db, name)
+                    deleted += 1
+        return deleted, False
+
+    removed, complete = work.request.run_write(collect)
+    work.items += removed
+    work.deleted += removed  # SQLite 只腾出可复用页，不计物理释放字节。
+    return complete
+
+
 # LLM: pending 不存节点列表；第二拍只能在原 marked_at 的宽限期结束后执行，且总是重标当前根。
 # 函数用途: 准备或消费一个线程的两阶段索引清扫证明。
 def _thread_slice(work, messages, tid, pending):
@@ -87,7 +130,10 @@ def _thread_slice(work, messages, tid, pending):
             raise OSError("invalid transcript mark time")
         if work.request.now < started + HAMT_SWEEP_GRACE_SECONDS:
             return pending
-    if not work.preview(namespace, result.reachable, started):
+    nodes = ImmutableNodeStore(messages, ("archive", tid, "index"))
+    cutoff = min(started, work.request.now) - HAMT_SWEEP_GRACE_SECONDS
+    packed = _packed_due(nodes, result.reachable, cutoff)
+    if not packed and not work.preview(namespace, result.reachable, started):
         return pending if work.sweep_state is not None else None
     with locked_json_path(
         messages / (tid + ".jsonl"), blocking=False, birth_commit=work.request.run_write
@@ -97,6 +143,15 @@ def _thread_slice(work, messages, tid, pending):
         if pending is None:
             work.sweep_state = None
             return {"tid": tid, "root_sha": digest, "marked_at": started, "candidates": 1}
+        if packed:
+            # 首次预读之后根/节点可能已复用；在原写锁和 SQLite 写事务内以当前事实裁决。
+            if not nodes.exists():
+                work.skip("packed_index_gone")
+            elif not _sweep_packed(work, nodes, result.reachable, cutoff):
+                work.sweep_state = {"namespace": str(namespace.relative_to(work.request.home.owner_home_dir)), "scan": {}}
+                return pending
+            if not work.preview(namespace, result.reachable, started):
+                return pending if work.sweep_state is not None else None
         complete = work.sweep(namespace, result.reachable, started)
         return None if complete else pending
 
@@ -125,6 +180,15 @@ def _try_thread(work, messages, tid, pending, *, discovered=False):
             return "ok", None
         work.error("transcript_index_incomplete", "messages/archive/" + tid)
         return "error", None
+    except sqlite3.Error as exc:
+        match exc:
+            case sqlite3.Error(sqlite_errorname=reason):
+                work.sweep_state = None
+                work.skip("packed_index_unverified")
+                work.error("transcript_index_" + reason, "messages/archive/" + tid)
+                return "error", None
+            case _:
+                raise
     except (OSError, ValueError, TypeError, KeyError):
         work.sweep_state = None
         work.error("transcript_index_incomplete", "messages/archive/" + tid)

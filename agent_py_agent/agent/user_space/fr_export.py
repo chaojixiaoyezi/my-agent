@@ -26,24 +26,8 @@ from . import fr_export_turns as turns
 from . import owner_state as state
 from .fr_export_files import directory, install_output, matches, run_destinations
 from .fr_export_old import FrozenReaders, OldReader, Probe
-from .fr_export_state import Refusal, Source, need
+from .fr_export_state import Output, Page, Refusal, Source, need
 from .fr_export_state import Watermark as Watermark
-
-
-@dataclass(frozen=True)
-class Output:
-    """Owner-relative regular file. Nonexistent or unverifiable parent is not a grant to create it."""
-    relative: str
-    size: int
-    sha256: str
-    mtime_ns: int | None = None
-
-
-@dataclass(frozen=True)
-class Page:
-    files: tuple[Output, ...]
-    next_cursor: int | str | None
-    directories: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -103,8 +87,8 @@ def collect(db, owner_key, current_epoch):
                                    entry.export_order, entry.export_after, journal._RELEASES,
                                    [asdict(adapter.old_reader.probe(r)) for r in journal._RELEASES]])
         mark = journal.capture(db, row, contract)
-        if name in turns.DOMAINS_FROM_SEGMENTS:
-            need(mark.workspace == turns.ARCHIVE and not mark.last_birth and not mark.revision
+        if name in journal.DOMAINS_FROM_SEGMENTS:
+            need(mark.workspace == journal.ARCHIVE and not mark.last_birth and not mark.revision
                  and not mark.visible_prefix and not mark.outbox_count, 'SOURCE_UNKNOWN', name)
         active = mark.epoch == current_epoch
         if not active:
@@ -180,12 +164,12 @@ def _page(source, stage, cursor):
          'PLAN_INVALID', name)
     following = page.next_cursor
     if following is not None:
-        advances = (type(following) is str and following > (cursor or '') if name in turns.DOMAINS_FROM_SEGMENTS
+        advances = (type(following) is str and following > (cursor or '') if name in journal.DOMAINS_FROM_SEGMENTS
                     else type(following) is int and cursor < following < 2**63)
         need(advances and page.files, 'PLAN_INVALID', name)
     sized, items, h = 0, [], hashlib.sha256()
     if page.directories:
-        need(name in turns.RUN_DOMAINS and page.files, 'PLAN_INVALID', name)
+        need(name in journal.RUN_DOMAINS and page.files, 'PLAN_INVALID', name)
         journal.feed(h, page.directories)
     for item in page.files:
         relative = _checked_relative(item, name)

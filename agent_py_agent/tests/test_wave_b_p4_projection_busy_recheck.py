@@ -19,7 +19,7 @@ from agent_py_agent.tests.test_wave_b_p4_projection_publication import (
     _published,
 )
 from agent_py_agent.tests.test_wave_b_p4_projection_replay_review import (
-    _crash_first_save_before_locator,
+    _crash_initial_index_commit,
     _latched,
     _markers,
     _settle,
@@ -240,32 +240,36 @@ def test_lock_busy_record_clears_after_holder_publishes(tmp_path, monkeypatch):
         scene.release()
     assert scene.outcome == [None]
     assert _markers(first) == []
+    mine_revision = first.load(scene.mine.id).state_revision
     lstats = _spy(monkeypatch, "projection_pending_noted")
     listings = _spy(monkeypatch, "pending_projection_names")
     epoch, job_count = first.persistence._projection_replay_epoch, len(jobs)
     _entry(first, scene.mine.id, 0.5)
     _settle(first.persistence)
-    assert [args[1:] for args in lstats] == [(run.id, scene.revision)]
+    expected = [(scene.mine.id, mine_revision), (run.id, scene.revision)]
+    assert [args[1:] for args in lstats] == expected
     assert first.persistence._projection_replay_busy == frozenset()
     for step in range(5):
         _entry(first, scene.mine.id, 0.6 + step / 100)
         first.persistence._ensure_projection_replay()
         _settle(first.persistence)
-    assert len(lstats) == 1
+    # 自身的上版待发表状态每次只读一次；已收敛的其它 run 不再点查。
+    expected.extend((scene.mine.id, mine_revision + step + 1) for step in range(5))
+    assert [args[1:] for args in lstats] == expected
     assert listings == []
     assert len(jobs) == job_count
     assert first.persistence._projection_replay_epoch == epoch
     assert _latched(first.persistence)
 
 
-# LLM: 首存在 locator 写入前中断，run_index 仍有它的 pending 提交：重放让给索引恢复（busy），这不是锁忙，不记入复核
+# LLM: 首存在 run_index 提交前中断，它的 pending 仍在：重放让给索引恢复（busy），这不是锁忙，不记入复核
 #   记录；持创建门期间（索引恢复不会发生）服务闩住后的多次入口不点查、不列举、不起作业，没有空转。
 # 函数用途: 验证让给索引恢复的 run 不进锁忙记录、不让入口空转。
 def test_index_recovery_wait_is_not_recorded_and_entries_stay_quiet(tmp_path, monkeypatch):
     manager, _home = _manager(tmp_path)
     persistence = manager.persistence
     manager.create_run(goal="seed", thought="t", plan=["a"])
-    marker, _run_id = _crash_first_save_before_locator(manager, monkeypatch)
+    marker, _run_id = _crash_initial_index_commit(manager, monkeypatch)
     jobs = _spy(monkeypatch, "replay_pending_projections")
     with manager.creation_guard():
         persistence._rearm_projection_replay()

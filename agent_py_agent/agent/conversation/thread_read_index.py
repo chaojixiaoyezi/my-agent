@@ -217,7 +217,7 @@ class ThreadReadIndex(SessionListIndex):
 
 def publish_thread(threads, path):
     """写后重读canonical；投影失败不把已成功业务写入伪装成未执行。"""
-    from ..subagents.coordination import defer_until_creation_guards_exit
+    from ..concurrency.creation_scope import defer_until_creation_guards_exit
 
     # 传路径，创建回滚或并发推进时同样以锁外重新读取的规范线程为准。
     if not defer_until_creation_guards_exit(lambda _: _publish_current_thread(threads, path)):

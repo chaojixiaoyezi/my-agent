@@ -342,7 +342,8 @@ def test_a_fork_child_neither_reuses_nor_closes_inherited_parked_connections(tmp
     [record] = _parked(path)
     parent = recovery_guard._PARKED
     unclosed = recovery_guard._UNCLOSED_PARKED
-    for name in ("_PARKED", "_PARKED_LRU", "_PARKED_LOCK", "_HELD_LOCK", "_UNCLOSED_PARKED"):
+    for name in ("_PARKED", "_PARKED_LRU", "_PARKED_BY_PATH", "_PARKED_PATH_COUNTS", "_PARKED_LOCK",
+                 "_HELD_LOCK", "_HELD_FEED", "_UNCLOSED_PARKED", "_UNCLOSED_RETIREMENT_CURSOR"):
         monkeypatch.setattr(recovery_guard, name, getattr(recovery_guard, name))
     monkeypatch.setattr(recovery_guard, "_INHERITED_PARKED", [])
     recovery_guard._after_fork()
@@ -350,8 +351,13 @@ def test_a_fork_child_neither_reuses_nor_closes_inherited_parked_connections(tmp
     assert not recovery_guard._PARKED_LRU
     assert recovery_guard._INHERITED_PARKED[0] is parent and recovery_guard._INHERITED_PARKED[1] is unclosed
     assert not sqlite_pool.physical_sqlite_close_confirmed(record["conn"])
-    monkeypatch.setattr(recovery_guard, "_PARKED", {record["shared"]: [dict(record, pid=-1)]})
+    assert not recovery_guard._PARKED_BY_PATH and not recovery_guard._PARKED_PATH_COUNTS
+    inherited = dict(record, pid=-1)
+    recovery_guard._parked_push_locked(record["shared"], inherited)
     assert recovery_guard.checkout_parked_runtime_connection(record["shared"]) is None
+    assert not recovery_guard._PARKED and not recovery_guard._PARKED_LRU
+    assert not recovery_guard._PARKED_BY_PATH and not recovery_guard._PARKED_PATH_COUNTS
+    assert recovery_guard._INHERITED_PARKED[-1][record["shared"]][0] is inherited
     assert not sqlite_pool.physical_sqlite_close_confirmed(record["conn"])
 
 

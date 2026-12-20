@@ -876,7 +876,11 @@ def _restore_stop_submission(paths, receipt):
 
 def _stop_handoff_receipt(paths, receipt):
     """后台已接管的停止对外沿用待核证回执，磁盘仍保留恢复所需的准确写入阶段。"""
-    from .stop_convergence import acted_live_stop_request, stop_handoff_available, unproven_stop_convergence
+    from .stop_convergence import (
+        acted_live_stop_request,
+        stop_handoff_available,
+        unproven_stop_convergence,
+    )
 
     manifest = receipt.stop_manifest
     if (manifest is None or receipt.state not in {"prepared", "executing", "stop_convergence_pending"}
@@ -979,6 +983,8 @@ def _is_thread_setting(command):
 
 
 def _execute_prepared_control_locked(agent, paths, receipt, command, scope, effect_scope, execution_options):
+    from .io import _transient_read_failure
+
     operation_id = receipt.operation_id
     executing = receipt
     setting = _is_thread_setting(command)
@@ -1017,15 +1023,13 @@ def _execute_prepared_control_locked(agent, paths, receipt, command, scope, effe
         with setting_write_scope(
             begin,
             (BlockingIOError, PoolCapacityExceededError),
-            transient_reads=(command.kind == "model"),
+            transient_read=_transient_read_failure if command.kind == "model" else None,
         ) if setting else nullcontext():
             result = execute_gateway_conversation_control(agent, paths, command, effect_scope, **execution_options)
         # 设置处理器可能把存储异常转换成业务答复，回执自身的写入失败必须保留原异常。
         if marker_error is not None:
             raise marker_error
     except Exception as exc:  # noqa: BLE001 未证明副作用状态时不重放
-        from .io import _transient_read_failure
-
         if executing.state == "prepared" and (
             isinstance(exc, (BlockingIOError, PoolCapacityExceededError))
             or (command.kind == "model" and _transient_read_failure(exc))

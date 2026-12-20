@@ -1203,7 +1203,8 @@ def test_round4_yaml_scalar_shape_is_preserved(sanitize, tmp_path, text, expecte
     assert output.decode() == expected
 
 
-def test_round4_snapshot_recovers_journal_created_before_read_lock(kit, monkeypatch):
+@pytest.mark.parametrize('warm', [False, True], ids=['read-lock', 'cache-hit'])
+def test_round4_snapshot_recovers_journal_created_before_read_lock(kit, monkeypatch, warm):
     from contextlib import contextmanager
 
     from agent_py_agent.agent.assets import workspace_assets
@@ -1221,7 +1222,22 @@ def test_round4_snapshot_recovers_journal_created_before_read_lock(kit, monkeypa
         with original(root, parts):
             yield
 
-    monkeypatch.setattr(workspace_assets, '_read_lock', crash_before_read_lock)
+    if warm:
+        repo.list_jobs()
+        cache_hit = repo._store_payload_cache_hit
+
+        def crash_after_hit(stamp, *, readonly=False):
+            hit = cache_hit(stamp, readonly=readonly)
+            if not injected:
+                assert readonly and hit is not None
+                injected.append(True)
+                round3_crash(kit, sent['delivery_id'], source['job_id'], point='partial')
+            return hit
+
+        monkeypatch.setattr(repo, '_store_payload_cache_hit', crash_after_hit)
+    else:
+        repo._invalidate_store_payload()
+        monkeypatch.setattr(workspace_assets, '_read_lock', crash_before_read_lock)
     # 60-TUI 2.3：只读快照不恢复批量；读锁内见到崩溃遗留批量即报结构化 pending，批量留给调度拍（写口）恢复。
     from agent_py_agent.agent.scheduler.repository import SchedulerStateError
     with pytest.raises(SchedulerStateError) as caught:

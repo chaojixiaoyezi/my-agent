@@ -4849,7 +4849,7 @@ def _conversation_actions(
                     scan_budget=context.scan_budget if context is not None else None)
                 if proof.get("status") != "settled":
                     continue
-            related, related_errors = _conversation_related_paths(root, thread, wake_index=wake_index)
+            candidates, related_errors = _conversation_candidates(root, thread, wake_index=wake_index)
             errors.extend(related_errors)
             if related_errors:
                 continue
@@ -4857,6 +4857,8 @@ def _conversation_actions(
                                                         else _uncurated_thread_check(context, root, thread))
             if protect:
                 continue
+            # 坏布局不能打开冷索引。通过校验后，整理游标探查本身可能生成 WAL 和 SHM。
+            related = _present_conversation_paths(candidates)
             actions.append(
                 _action(
                     category="conversation",
@@ -5120,6 +5122,13 @@ def _conversation_related_paths(
     *,
     wake_index: _WakeFamilyIndex | None = None,
 ) -> tuple[tuple[Path, ...], list[MemoryRetentionError]]:
+    candidates, errors = _conversation_candidates(root, thread, wake_index=wake_index)
+    return _present_conversation_paths(candidates), errors
+
+
+def _conversation_candidates(
+    root: Path, thread: ConversationThread, *, wake_index: _WakeFamilyIndex | None,
+) -> tuple[set[Path], list[MemoryRetentionError]]:
     from ..conversation.task_history import iter_all, member_paths
 
     thread_id = thread.thread_id
@@ -5155,7 +5164,11 @@ def _conversation_related_paths(
                 )
             )
     candidates.extend(wake_index.wake_files(thread_id, errors))
-    paths = tuple(
+    return set(candidates), errors
+
+
+def _present_conversation_paths(candidates: set[Path]) -> tuple[Path, ...]:
+    return tuple(
         sorted(
             {
                 path.resolve(strict=False)
@@ -5165,7 +5178,6 @@ def _conversation_related_paths(
             key=str,
         )
     )
-    return paths, errors
 
 
 # LLM: usage路径复用原安全文件名；父目录及叶必须真实目录/普通文件，异常不当作缺失，不跟随链接。
@@ -5231,11 +5243,13 @@ def _conversation_ledger_member_paths(active: Path, errors: list[MemoryRetention
 #   不扫描整个共享 messages 目录；*.lock 侧车永远不进入搬移集合。
 # 函数用途: 返回一个会话 canonical 转写本的完整常规文件集合：热文件、清单、暂存段、archive/<thread>/ 下全部冷段与索引节点。
 def _transcript_member_paths(messages_dir: Path, thread_id: str, errors: list[MemoryRetentionError]) -> list[Path]:
+    from ..conversation.immutable_node_store import DATABASE_NAME
     from ..conversation.message_scan import transcript_manifest
     from ..conversation.transcript_position_index import (
         transcript_derived_paths,
         transcript_derived_stamp,
     )
+    from ..path_access_policy import SQLITE_SIDECAR_SUFFIXES
     from ..runtime_errors import DataCorruptionError
 
     hot = messages_dir / f"{thread_id}.jsonl"
@@ -5245,6 +5259,9 @@ def _transcript_member_paths(messages_dir: Path, thread_id: str, errors: list[Me
             _regular_member_exists(path)
         manifest = transcript_manifest(hot)
         archive, sequences = _transcript_archive_files(messages_dir / "archive" / thread_id)
+        nodes = messages_dir / "archive" / thread_id / "index" / DATABASE_NAME
+        if nodes in archive:
+            members.extend(nodes.with_name(nodes.name + suffix) for suffix in SQLITE_SIDECAR_SUFFIXES)
         highest = max(sequences, default=0)
         if sorted(sequences) != list(range(1, highest + 1)):
             raise DataCorruptionError("transcript cold segment sequence has gaps")

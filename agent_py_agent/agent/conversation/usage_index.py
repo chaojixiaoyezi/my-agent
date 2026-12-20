@@ -458,18 +458,14 @@ class UsageIndex(ObservationIndex):
     #   这里没有兜底读法，瞬时锁冲突不能当成读失败抛给调用方。
     # 函数用途: 借出时间索引的只读快照连接并核对来源一致。
     @contextmanager
-    def _range_connection(self):
+    def _range_connection(self, lease):
         """只读时间索引定位后核原行；坏/未完成投影明确unknown，绝不读全历史兜底。"""
         before, archive = _identity(self.source), archive_stamp(self.source)
         database = _identity(self.path)
         if database is None:
             raise DataCorruptionError('model usage time index unavailable; coverage=unknown')
 
-        def connect():
-            return readonly_rows(connect_projection_sqlite, self.path, timeout=5, assign=object.__setattr__)
-
-        with scoped_connection(self.path, True, connect,
-                               shared=_usage_connection_sharing("usage_index.read")) as conn:
+        with lease as conn:
             conn.execute('PRAGMA query_only=ON')
             conn.execute('PRAGMA temp_store=MEMORY')
             conn.execute('BEGIN')
@@ -493,7 +489,16 @@ class UsageIndex(ObservationIndex):
 
     def source_bounds(self):
         """两次有序定位取得来源时间界，不对全部历史重新MIN/MAX扫描。"""
-        with self._range_connection() as conn:
+        # 来源维护只查已有库。用 rw 打开让 SQLite 在最后一次关闭时自行收尾 WAL，
+        # SQL 仍受 query_only 约束。显式使用原打开预算，关闭 GIL 时也与写账连接分开复用。
+        timeout = 5
+
+        def connect():
+            return connect_projection_sqlite(self.path, timeout=timeout, reusable=True)
+
+        lease = scoped_connection(self.path, False, connect, admission_wait_seconds=timeout,
+                                  shared=_usage_connection_sharing("usage_index.bounds"))
+        with self._range_connection(lease) as conn:
             first = conn.execute('SELECT created_at FROM events WHERE thread_id=? ORDER BY created_at,id LIMIT 1', (self.thread_id,)).fetchone()
             last = conn.execute('SELECT created_at FROM events WHERE thread_id=? ORDER BY created_at DESC,id DESC LIMIT 1', (self.thread_id,)).fetchone()
             return (first[0] if first else None, last[0] if last else None)
@@ -502,7 +507,12 @@ class UsageIndex(ObservationIndex):
         """按时间索引流式核原行，limit只限制每批内存，不截断请求窗口。"""
         if type(limit) is not int or not 0 < limit <= 128 or until < since:
             raise ValueError('invalid model usage window')
-        with self._range_connection() as conn:
+
+        def connect():
+            return readonly_rows(connect_projection_sqlite, self.path, timeout=5, assign=object.__setattr__)
+
+        lease = scoped_connection(self.path, True, connect, shared=_usage_connection_sharing("usage_index.read"))
+        with self._range_connection(lease) as conn:
             cursor = conn.execute('SELECT id FROM events WHERE thread_id=? AND created_at>=? AND created_at<? '
                                   'ORDER BY created_at,id', (self.thread_id, since, until))
             while True:

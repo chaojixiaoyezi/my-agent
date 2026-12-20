@@ -54,7 +54,7 @@ def prepare_scheduled_children(agent, root_ids):
     if not roots:
         yield
         return
-    from ..subagents.manager import read_after_contention
+    from ..conversation.input_resource_retry import read_after_contention
     from .repository import SchedulerStoreBusyError
 
     repository = agent.scheduler_repository

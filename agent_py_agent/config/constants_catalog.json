@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2151,
+  "count": 2152,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8761,7 +8761,7 @@
       "value": 0.5,
       "unit": "秒",
       "category": "其它",
-      "description": "SQLite 普通通道遇到容量不足时可有界等候的最长时间。"
+      "description": "SQLite 普通通道的默认准入等待上限，同库没有进展时也用此上限。"
     },
     {
       "name": "SQLITE_POOL_IDLE_TIMEOUT_SECONDS",
@@ -11050,6 +11050,14 @@
       "unit": "字节",
       "category": "其它",
       "description": "macOS F_GETPATH 返回缓冲区字节数（MAXPATHLEN）"
+    },
+    {
+      "name": "_LINUX_CLOCK_REALTIME_COARSE",
+      "file": "agent_py_agent/agent/path_access_policy.py",
+      "value": 5,
+      "unit": "时钟编号",
+      "category": "其它",
+      "description": "Linux UAPI 的 CLOCK_REALTIME_COARSE 是 5。用内核报告的一个粗时钟刻度，避免把用户态 CPU 计时频率当成 HZ。"
     },
     {
       "name": "ERROR_BACKOFF_SECONDS",

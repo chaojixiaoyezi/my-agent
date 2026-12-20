@@ -220,7 +220,10 @@ def test_subscription_ws_preflight_route_and_full_prefix(tmp_path, monkeypatch, 
     first = next((i for i, (x, y) in enumerate(zip(a, b)) if _encode(x) != _encode(y)), min(len(a), len(b)))
     print("preflight_first_input_difference", first, "canonical_history", len(prior), "counts", len(a), len(b))
     covered = resolve_compact_summary_view(agent, prepared.thread, THREAD_COMPACT_SCOPE).source_message_ids
-    assert first == len(covered) and 0 < first <= len(prior)
+    # 折叠工具提示位于历史之前，共用同一段请求前缀，但不占摘要覆盖的消息 ID。
+    assert a[0]["role"] == "user" and "tool_search" in str(a[0]["content"])
+    assert first == 1 + len(covered) and 0 < len(covered) <= len(prior)
+    assert [row["role"] for row in a[1:first]] == [row["role"] for row in prior[:len(covered)]]
     assert _encode(b[:first]) == _encode(a[:first])
     # 主请求仍保留当前动态事实；摘要只覆盖同次 canonical 历史，不把它们补进尾部。
     assert "合成差异" in str(a[first:]) and "/synthetic/runtime" in str(a[first:])

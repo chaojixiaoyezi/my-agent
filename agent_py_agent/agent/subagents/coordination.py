@@ -9,7 +9,6 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..common.json_io import (
@@ -20,22 +19,21 @@ from ..common.json_io import (
 )
 from ..common.nofollow_fs import unlink_file_beneath
 from ..common.owner_write_errors import SubagentCreationGuardBusy
+from ..concurrency.creation_scope import (
+    CreationExit as _CreationExit,
+)
+from ..concurrency.creation_scope import (
+    defer_until_creation_guards_exit as defer_until_creation_guards_exit,
+)
+from ..concurrency.creation_scope import (
+    held_guards as _HELD_GUARDS,
+)
+from ..concurrency.creation_scope import (
+    holds_any_creation_guard as holds_any_creation_guard,
+)
 from ..concurrency.lock_order import LockLevel
 from ..user_space import mirror_creation_root
 
-
-@dataclass
-class _CreationExit:
-    pid: int
-    callbacks: list[Callable[[BaseException | None], None]] = field(default_factory=list)
-    witnesses: dict[Path, Callable[[BaseException | None], None]] = field(default_factory=dict)
-
-
-class _HeldGuards(threading.local):
-    exit_scope: _CreationExit | None = None
-
-
-_HELD_GUARDS = _HeldGuards()
 # 本进程创建锁代次表最多保留的锁路径条数；超出时只淘汰没有活动引用、最久未用的条目。
 _CREATION_GENERATION_MAX_ENTRIES = 1024
 # A18：锁路径 -> [代次, 活动引用数]。代次取自进程内单调序列，只在持锁事务真实写入后推进；
@@ -56,35 +54,13 @@ def _root_guard_path(workspace: str | Path, root_id: str) -> Path:
 
 
 def active_creation_root(workspace: str | Path) -> str:
-    roots = getattr(_HELD_GUARDS, "roots", None) or {}
-    return roots.get((os.getpid(), str(_guard_path(workspace))), "")
-
-def _held_paths() -> set:
-    held = getattr(_HELD_GUARDS, "paths", None)
-    if held is None:
-        held = _HELD_GUARDS.paths = set()
-    return held
+    return _HELD_GUARDS.roots.get((os.getpid(), str(_guard_path(workspace))), "")
 
 
 # LLM: 只读线程本地重入表，不取锁、不创建文件；用于热读判断“已在收口短事务里”，从而可在锁内点修而不新等锁。
 # 函数用途: 判断当前线程是否已持某工作区的子代理创建锁。
 def creation_guard_held(workspace: str | Path) -> bool:
-    return (os.getpid(), str(_guard_path(workspace))) in (getattr(_HELD_GUARDS, "paths", None) or ())
-
-
-# LLM: 只看本线程本进程的重入表；owner 预留据此判断是否已在某个根创建锁内（锁序要求此时 owner 锁只可尝试）。
-# 函数用途: 判断当前线程是否已持任一工作区的子代理创建锁。
-def holds_any_creation_guard() -> bool:
-    pid = os.getpid()
-    return any(owner == pid for owner, _ in (getattr(_HELD_GUARDS, "paths", None) or ()))
-
-
-def defer_until_creation_guards_exit(callback: Callable[[BaseException | None], None]) -> bool:
-    scope = _HELD_GUARDS.exit_scope
-    if scope is None or scope.pid != os.getpid() or not holds_any_creation_guard():
-        return False
-    scope.callbacks.append(callback)
-    return True
+    return (os.getpid(), str(_guard_path(workspace))) in _HELD_GUARDS.paths
 
 
 @contextmanager
@@ -192,17 +168,14 @@ def pinned_creation_generation(workspace: str | Path, *, root_id: str = ""):
 #   本来就不与锁内准备串行、不在 CAS 覆盖范围内，不推进；只读或无改动的事务（如无事可收的父回合收口）也不推进。
 # 函数用途: 记录当前创建锁事务对子代理状态做了真实提交。
 def note_creation_commit(workspace: str | Path) -> None:
-    held = getattr(_HELD_GUARDS, "paths", None)
+    held = _HELD_GUARDS.paths
     if not held:
         return
     root_id = active_creation_root(workspace)
     path = _root_guard_path(workspace, root_id) if root_id else _guard_path(workspace)
     key = (os.getpid(), str(path))
     if key in held:
-        dirty = getattr(_HELD_GUARDS, "dirty", None)
-        if dirty is None:
-            dirty = _HELD_GUARDS.dirty = set()
-        dirty.add(key)
+        _HELD_GUARDS.dirty.add(key)
 
 
 # LLM: 仍持锁时调用：先在互斥锁内推进本进程单调代次并立即释放互斥锁，再通过私有原子替换发布逻辑代次锚点给其他进程看；
@@ -224,8 +197,8 @@ def _enter_guard(key: tuple, held: set) -> None:
 # 函数用途: 外层退出创建锁前撤销重入登记并按需推进代次。
 def _exit_guard(key: tuple, held: set, path: Path) -> bool:
     held.remove(key)
-    dirty = getattr(_HELD_GUARDS, "dirty", None)
-    committed = dirty is not None and key in dirty
+    dirty = _HELD_GUARDS.dirty
+    committed = key in dirty
     if committed:
         dirty.discard(key)
     try:
@@ -241,7 +214,7 @@ def _exit_guard(key: tuple, held: set, path: Path) -> bool:
 def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True, _empty_observation=None):
     path = _guard_path(workspace)
     key = (os.getpid(), str(path))
-    held = _held_paths()
+    held = _HELD_GUARDS.paths
     if key in held:
         yield
         return
@@ -294,10 +267,8 @@ def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blockin
     root_path = _root_guard_path(workspace, root_id)
     workspace_key = (os.getpid(), str(workspace_path))
     root_key = (os.getpid(), str(root_path))
-    held = _held_paths()
-    roots = getattr(_HELD_GUARDS, "roots", None)
-    if roots is None:
-        roots = _HELD_GUARDS.roots = {}
+    held = _HELD_GUARDS.paths
+    roots = _HELD_GUARDS.roots
     with _creation_guard_exit_scope(), ExitStack() as stack:
         try:
             stack.enter_context(shared_json_file_lock(workspace_path, category=LockLevel.CG_BARRIER, blocking=blocking))
@@ -398,7 +369,7 @@ def retire_subagent_creation_root(workspace: str | Path, root_id: str, *, verifi
 def try_subagent_creation_guard(workspace: str | Path):
     path = _guard_path(workspace)
     key = (os.getpid(), str(path))
-    held = _held_paths()
+    held = _HELD_GUARDS.paths
     if key in held:
         yield False
         return

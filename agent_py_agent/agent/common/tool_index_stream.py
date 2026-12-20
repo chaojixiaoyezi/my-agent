@@ -7,7 +7,7 @@ import io
 import json
 import os
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -27,10 +27,10 @@ class InvalidToolIndexObject(ValueError):
 # 函数用途: 逐行返回文本候选，按原入口合同解码并立即丢弃无关对象。
 def iter_prescreened_tool_index_lines(
     path: Path, prescreen: re.Pattern[bytes] | None, *, universal_newlines: bool = False,
-    mark: list[int] | None = None,
+    mark: list[int] | None = None, read_missing: Callable[[Path], bytes | None] | None = None,
 ) -> Iterator[tuple[int, str]]:
     pending: Exception | None = None
-    for number, raw in _iter_index_lines(path, universal_newlines=universal_newlines, mark=mark):
+    for number, raw in _iter_index_lines(path, universal_newlines=universal_newlines, mark=mark, read_missing=read_missing):
         text = _decode_record_bytes(raw)
         try:
             _check_index_resource_errors(text, universal_newlines)
@@ -47,10 +47,11 @@ def iter_prescreened_tool_index_lines(
 # 函数用途: 共享同源换行读取，返回对象候选；坏文件及资源错误在文件读完后报告。
 def iter_decoded_tool_index_objects(
     path: Path, prescreen: re.Pattern[bytes] | None = None, *, validate_objects: bool = False,
+    read_missing: Callable[[Path], bytes | None] | None = None,
 ) -> Iterator[tuple[int, dict[str, Any]]]:
     invalid = False
     pending: Exception | None = None
-    for number, raw in _iter_index_lines(path, universal_newlines=True):
+    for number, raw in _iter_index_lines(path, universal_newlines=True, read_missing=read_missing):
         text = _decode_record_bytes(raw)
         if not text.strip():
             continue
@@ -86,7 +87,7 @@ def _check_index_resource_errors(text: str, enabled: bool) -> None:
     _decoded_index_value(text)
 
 
-def _open_index_stream(path: Any):
+def _open_index_stream(path: Any, read_missing):
     if isinstance(path, bytes):
         return io.BytesIO(path), False
     if not isinstance(path, Path):
@@ -96,9 +97,7 @@ def _open_index_stream(path: Any):
     try:
         return path.open("rb"), True
     except FileNotFoundError:
-        from ..user_space import read_packed_run_file
-
-        packed = read_packed_run_file(path)
+        packed = read_missing(path) if read_missing is not None else None
         if packed is None:
             return None, False
         return io.BytesIO(packed), False
@@ -107,9 +106,9 @@ def _open_index_stream(path: Any):
 # LLM: with保证正常/异常关闭；没有整文件读取，通用换行也不把NEL/U+2028/U+2029当边界。
 # 函数用途: 按消费方原换行合同流式提供索引字节。
 def _iter_index_lines(
-    path: Path, *, universal_newlines: bool = False, mark: list[int] | None = None,
+    path: Path, *, read_missing, universal_newlines: bool = False, mark: list[int] | None = None,
 ) -> Iterator[tuple[int, bytes | str]]:
-    opened, has_fd = _open_index_stream(path)
+    opened, has_fd = _open_index_stream(path, read_missing)
     if opened is None:
         return
     with opened as handle:

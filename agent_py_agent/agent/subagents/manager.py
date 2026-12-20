@@ -42,7 +42,6 @@ from .services.budget import SubAgentBudgetService
 from .services.capability_service import SubAgentCapabilityService
 from .services.channel_probe import SubAgentChannelProbeService
 from .services.dispatch import SubAgentDispatchService, SubAgentParentPlannerService
-from .services.hierarchy.service import SubAgentHierarchyService
 from .services.indexing import SubAgentIndexingService
 from .services.indexing.records import LocalRecordParams
 from .services.lifecycle import SubAgentLifecycleService
@@ -56,8 +55,8 @@ from .utils import _new_id
 
 if TYPE_CHECKING:
     from ..local_storage import LocalStore
-    from .services.persistence.service import InitialRunFiles
     from ..path_access_policy import DelegableScope
+    from .services.persistence.service import InitialRunFiles
 
 
 @dataclass(frozen=True)
@@ -417,43 +416,9 @@ _ReadResult = TypeVar("_ReadResult")
 
 def read_after_pending_commit(read: Callable[[], _ReadResult]) -> _ReadResult:
     """请求只重读未结提交的索引快照。持锁、取消、到期或坏账仍交回原调用方。"""
+    from ..conversation.input_resource_retry import read_after_contention
+
     return read_after_contention(read, SubagentRunIndexUnavailable, lambda exc: exc.pending_canonical_commit)
-
-
-def read_after_contention(read: Callable[[], _ReadResult], error_type, transient) -> _ReadResult:
-    """只在无锁、无事务时按原请求预算等待一次只读操作可用。"""
-    deadline = None
-    while True:
-        try:
-            return read()
-        except error_type as exc:
-            if not transient(exc):
-                raise
-            from ..common.cancellation import raise_if_cancelled
-            from ..concurrency.interrupt import wait_interruptibly
-            from ..concurrency.lock_order import held_locks
-            from ..concurrency.retry import retry_remaining_seconds
-            from ..conversation.input_resource_retry import (
-                INPUT_RESOURCE_RETRY_INTERVAL_SECONDS,
-                input_resource_deadline,
-            )
-            from ..io.sqlite_pool import thread_holds_sqlite_transaction
-
-            if held_locks() or thread_holds_sqlite_transaction():
-                raise
-            raise_if_cancelled()
-            if deadline is None:
-                deadline = input_resource_deadline()
-                remaining = retry_remaining_seconds()
-                if remaining is not None:
-                    deadline = min(deadline, time.monotonic() + remaining)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise
-            wait_interruptibly(min(remaining, INPUT_RESOURCE_RETRY_INTERVAL_SECONDS))
-            raise_if_cancelled()
-            if time.monotonic() >= deadline:
-                raise
 
 
 class _StopFreezeSelectionContext:
@@ -753,6 +718,9 @@ def _create_run_params_from_kwargs(values: dict[str, object]) -> CreateRunParams
 
 # 子运行只负责交接，管理器不持有用户记忆写入服务。
 def _attach_services(manager: SubAgentManager) -> None:
+    # 层级调度解析复用项时依赖本模块的运行索引，只在组装服务时加载。
+    from .services.hierarchy.service import SubAgentHierarchyService
+
     manager.lifecycle = SubAgentLifecycleService(manager)
     manager.persistence = SubAgentPersistenceService(manager)
     manager.base_service = SubAgentBaseService(manager)

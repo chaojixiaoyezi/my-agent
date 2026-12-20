@@ -301,18 +301,22 @@ def test_batch_reader_scans_each_index_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _build_equivalence_tree(tmp_path)
-    index_paths = [
-        path for path in control_plane.tool_output_index_paths_for_lookup(tmp_path) if path.exists()
-    ]
+    candidates = control_plane.tool_output_index_paths_for_lookup(tmp_path)
+    index_paths = [path for path in candidates if path.exists()]
+    assert len(candidates) == 5
     assert len(index_paths) == 4
 
+    attempts: list[Path] = []
     opened: list[str] = []
     real_open = Path.open
 
     def counting_open(self: Path, *args: object, **kwargs: object):
-        if self.name == "index.jsonl":
-            opened.append(str(self))
-        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+        if self.name != "index.jsonl":
+            return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+        attempts.append(self)
+        stream = real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+        opened.append(str(self))
+        return stream
 
     monkeypatch.setattr(Path, "open", counting_open)
 
@@ -332,12 +336,15 @@ def test_batch_reader_scans_each_index_once(
     )
     assert batch["ok"] is True
     assert len(lookups) == 1
+    assert sorted(attempts) == sorted(candidates)
     assert sorted(opened) == sorted(str(path) for path in index_paths)
     assert len(opened) == len(index_paths)
 
+    attempts.clear()
     opened.clear()
     for run_id in ("run-a", "run-b", "run-c"):
         query_memory_control_plane(tmp_path, MemoryControlPlaneQueryOptions(run_id=run_id, limit=10))
+    assert sorted(attempts) == sorted(list(candidates) * 3)
     legacy_counts = {path: opened.count(path) for path in set(opened)}
     assert set(legacy_counts) == {str(path) for path in index_paths}
     assert all(count == 3 for count in legacy_counts.values())

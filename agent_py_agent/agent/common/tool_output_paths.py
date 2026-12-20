@@ -11,7 +11,7 @@ import os
 import re
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from pathlib import Path
 from threading import Lock
@@ -301,15 +301,33 @@ class _HistoricalDiscovery:
 
 
 class _HistoricalIndexPaths(tuple):
-    def __new__(cls, paths, root, state):
+    def __new__(cls, paths, root, state, *, packed=(), discover=None, loose=None):
         instance = super().__new__(cls, paths)
         instance.root = root
         instance.state = state
+        instance.packed = frozenset(packed)
+        instance.discover = discover
+        instance.loose = loose
         return instance
+
+    def with_packed(self, discover):
+        packed = discover(self.root)
+        runs = sorted(
+            (p for p in (*self, *packed) if len(p.parents) > 5 and p.parents[5].name == "runs"),
+            key=lambda p: (p.parents[4].name, p.parents[3].name),
+        )
+        tasks = (p for p in self if len(p.parents) <= 5 or p.parents[5].name != "runs")
+        combined = _HistoricalIndexPaths(dict.fromkeys((*runs, *tasks)), self.root, self.state,
+                                         packed=packed, discover=discover, loose=self)
+        check_tool_output_index_deadline()
+        return combined
 
     def refreshed(self):
         self.state.validate()
-        return _finish_historical_discovery(self.root, self.state, validate=False)
+        loose = _finish_historical_discovery(self.root, self.state, validate=False)
+        if self.discover is None:
+            return loose
+        return self if self.loose is loose else loose.with_packed(self.discover)
 
 
 def revalidate_historical_tool_output_index_paths(paths):
@@ -320,7 +338,7 @@ _HISTORICAL_DISCOVERIES = OrderedDict()
 _HISTORICAL_DISCOVERIES_LOCK = Lock()
 
 
-def historical_tool_output_index_paths(root: Path) -> tuple[Path, ...]:
+def historical_tool_output_index_paths(root: Path) -> _HistoricalIndexPaths:
     if TOOL_OUTPUT_INDEX_DEADLINE.get() is None:
         state = _HistoricalDiscovery(root)
         return _finish_historical_discovery(root, state)
@@ -357,8 +375,6 @@ def _finish_historical_discovery(root, state, *, validate=True):
     if validate:
         state.read()
     if state.result is None:
-        from ..user_space import packed_run_tool_output_index_paths
-
         # 每组内的目录深度相同。按原路径组件排序，只在发布时构造 Path，避免续读游标保留组件缓存。
         groups = sorted(state.paths, key=lambda group: (group.parent.name == "tasks", group))
         loose_paths = [
@@ -366,21 +382,7 @@ def _finish_historical_discovery(root, state, *, validate=True):
             for group in groups
             for _, resolved in sorted(state.paths[group], key=lambda pair: Path(pair[0]))
         ]
-        packed_paths = packed_run_tool_output_index_paths(root)
-        run_paths = sorted(
-            (
-                p for p in (*loose_paths, *packed_paths)
-                if len(p.parents) > 5 and p.parents[5].name == "runs"
-            ),
-            key=lambda p: (p.parents[4].name, p.parents[3].name),
-        )
-        task_paths = [
-            p for p in loose_paths
-            if len(p.parents) <= 5 or p.parents[5].name != "runs"
-        ]
-        state.result = _HistoricalIndexPaths(
-            dict.fromkeys((*run_paths, *task_paths)), root, state,
-        )
+        state.result = _HistoricalIndexPaths(dict.fromkeys(loose_paths), root, state)
     check_tool_output_index_deadline()
     return state.result
 
@@ -398,6 +400,7 @@ def tool_output_root(root: str | Path) -> Path:
 # 函数用途: 显式来源只规范化去重；未提供来源的历史查找仍覆盖 owner 的全部原索引及其封存段。
 def tool_output_index_paths_for_lookup(
     root: str | Path, *, index_paths: Sequence[Path] | None = None, include_history: bool = True,
+    discover_history: Callable[[Path], _HistoricalIndexPaths] = historical_tool_output_index_paths,
 ) -> tuple[Path, ...]:
     if index_paths is not None:
         return tuple(dict.fromkeys(Path(path).expanduser().resolve(strict=False) for path in index_paths))
@@ -406,12 +409,10 @@ def tool_output_index_paths_for_lookup(
         owner = owner.expanduser().resolve(strict=False)
     sealed = sealed_tool_output_index_paths_in(owner)
     if include_history:
-        from ..user_space import packed_run_tool_output_index_paths
-
-        packed = frozenset(packed_run_tool_output_index_paths(Path(root)))
+        paths = discover_history(Path(root))
         history = (
-            path for path in historical_tool_output_index_paths(Path(root))
-            if os.path.lexists(os.path.dirname(os.fspath(path))) or path in packed
+            path for path in paths
+            if os.path.lexists(os.path.dirname(os.fspath(path))) or path in paths.packed
         )
     else:
         history = ()

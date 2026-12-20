@@ -1065,6 +1065,22 @@ def test_scheduler_history_repair_round_robin_skips_caught_up_owners(monkeypatch
     assert slot.selected[-1] is lagged
 
 
+def _observe_dispatch_clock(guard, clock):
+    # 队列元数据逐代发布辅助时钟，但不等待 SQLite 写者、不读回或合并其它运行的续租。
+    write_scope = clock.write_scope
+
+    def nonblocking(*, timeout):
+        assert timeout == 0
+        return write_scope(timeout=timeout)
+
+    def no_renewals(*_args, **_kwargs):
+        pytest.fail("queued dispatch read claim renewals")
+
+    guard.setattr(clock, "write_scope", nonblocking)
+    guard.setattr(clock, "apply_renewals", no_renewals)
+    guard.setattr(clock, "apply_selected_renewals", no_renewals)
+
+
 def test_queued_dispatch_keeps_claim_clock_and_preserves_renewal(tmp_path, monkeypatch):
     import time
 
@@ -1081,15 +1097,15 @@ def test_queued_dispatch_keeps_claim_clock_and_preserves_renewal(tmp_path, monke
     before = due.owner_due_projection(repository.due_owner, deadline=time.monotonic() + 1)
     clock = repository._claim_clock
 
-    def unexpected(*_args, **_kwargs):
-        pytest.fail("queued dispatch consulted the claim clock")
-
     service = SchedulerService(repository, conversation_store=store)
     service._tick_progress.phase = 7  # dispatch
     with monkeypatch.context() as guard:
-        guard.setattr(clock, "apply_renewals", unexpected)
-        guard.setattr(clock, "write_scope", unexpected)
+        _observe_dispatch_clock(guard, clock)
         service.prepare_tick_slice(now=1004, deadline=time.monotonic() + 1, limit=16, notify=lambda: None)
+    from agent_py_agent.agent.scheduler.repository import _CLAIM_CLOCK_PROJECTION_PREFIX
+
+    with clock._connection() as connection:
+        assert clock.current_source(connection) == _CLAIM_CLOCK_PROJECTION_PREFIX + repository._claim_store_generation()
     signal, = store.wakes.pending()
     assert signal.root_task_id == second["run_id"]
     assert repository.get_active_run(second["run_id"])["wake_signal_id"] == signal.wake_signal_id

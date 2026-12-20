@@ -32,7 +32,6 @@ from ...common.nofollow_fs import (
 )
 from ...common.tool_index_stream import (
     _verified_mark_offset,
-    iter_decoded_tool_index_objects,
     tool_index_prescreen_pattern,
 )
 from ...common.tool_output_paths import (
@@ -42,13 +41,16 @@ from ...common.tool_output_paths import (
     TOOL_OUTPUT_SEALED_SEGMENT_RE,
     ToolOutputIndexLookupTimeout,
     check_tool_output_index_deadline,
-    historical_tool_output_index_paths,
     revalidate_historical_tool_output_index_paths,
     sealed_tool_output_index_digests_in,
     sealed_tool_output_index_paths_in,
-    tool_output_index_paths_for_lookup,
 )
 from ...settings.defaults import DEFAULT_TOOL_ARTIFACT_INDEX_LOOKUP_TIMEOUT_MS
+from ...user_space.tool_output_index import (
+    historical_tool_output_index_paths,
+    iter_decoded_tool_index_objects,
+    tool_output_index_paths_for_lookup,
+)
 from ..tool_output_externalizer import _BLOB_BLOCK_SIZE
 from ..tool_output_retention import retired_tool_output
 from .offset_index import (

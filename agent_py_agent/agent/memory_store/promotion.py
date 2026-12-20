@@ -39,10 +39,8 @@ from ..common.json_io import (
 )
 from ..common.tool_index_stream import (
     InvalidToolIndexObject,
-    iter_decoded_tool_index_objects,
     tool_index_prescreen_pattern,
 )
-from ..common.tool_output_paths import tool_output_index_paths_for_lookup
 from ..conversation.learning_source import projection_is_learnable
 from ..io.cursor_cache import CursorCache, file_stamp
 from ..user_space.owner_policy import read_learning_exclusions
@@ -50,6 +48,10 @@ from ..user_space.owner_quota import (
     OwnerQuotaAdmission,
     OwnerQuotaExceeded,
     OwnerQuotaLockContention,
+)
+from ..user_space.tool_output_index import (
+    iter_decoded_tool_index_objects,
+    tool_output_index_paths_for_lookup,
 )
 from . import project_bindings
 from .candidate_models import (

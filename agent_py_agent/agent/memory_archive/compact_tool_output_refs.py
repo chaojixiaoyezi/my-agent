@@ -12,12 +12,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..common.tool_index_stream import (
-    iter_prescreened_tool_index_lines,
-    tool_index_prescreen_pattern,
-)
-from ..common.tool_output_paths import tool_output_index_paths_for_lookup, tool_output_root
+from ..common.tool_index_stream import tool_index_prescreen_pattern
+from ..common.tool_output_paths import tool_output_root
 from ..tooling.runtime_facts import project_process_runtime_facts
+from ..user_space.tool_output_index import (
+    iter_prescreened_tool_index_lines,
+    tool_output_index_paths_for_lookup,
+)
 from .artifact.reader import _verified_scope_index_rows
 from .tool_output_externalizer import model_visible_tool_parameters
 

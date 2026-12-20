@@ -49,7 +49,7 @@ import threading
 from collections import Counter, OrderedDict
 from collections.abc import Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field, fields, is_dataclass, replace
+from dataclasses import dataclass, field, fields, is_dataclass
 from operator import attrgetter
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
@@ -68,7 +68,7 @@ from ..backends.tool_ir import (
     RuntimeFactsTurn,
     UserTurn,
 )
-from ..common.fast_dataclass import fast_frozen, slot_setter
+from ..common.fast_dataclass import fast_frozen, fast_replace, slot_setter
 from ..common.hot_json import DetachedRows, json_value_type, read_only_json
 from ..common.mapping_types import is_structured_mapping
 from ..conversation.compact_remote import provider_compaction_content
@@ -115,6 +115,7 @@ class _BorrowedPriorSlot(int):
     pass
 
 
+@fast_frozen
 @dataclass(frozen=True, slots=True)
 class _ProjectionEntry:
     key: tuple
@@ -134,7 +135,10 @@ class _ProjectionEntry:
     entry_bytes: int = field(init=False)
 
     def __post_init__(self):
-        object.__setattr__(self, "entry_bytes", _projection_entry_bytes(self.key, self))
+        _set_entry_bytes(self, _projection_entry_bytes(self.key, self))
+
+
+_set_entry_bytes = slot_setter(_ProjectionEntry, "entry_bytes")
 
 
 def _same_strict_value(a: object, b: object) -> bool:
@@ -886,7 +890,7 @@ def _outbound_projection(entry: _ProjectionEntry, prior_list: list) -> tuple[_Pr
         else:
             ready.append(item)
             outbound.append(message_adapter.deepcopy(item))
-    return replace(entry, send_messages=tuple(ready)), outbound
+    return fast_replace(entry, send_messages=tuple(ready)), outbound
 
 
 def _resolve_projection_entry(

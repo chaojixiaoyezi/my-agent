@@ -18,6 +18,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace as dataclass_replace
 from pathlib import Path
@@ -119,8 +120,10 @@ def test_record_file_cache_rereads_changed_fresh_and_deleted_files(tmp_path, mon
     path.write_bytes(path.read_bytes())
     os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     os.utime(store.root, None)
-    store.list_records()
-    assert reads == ["bg-1"]
+    rows, errors = store.list_records()
+    assert errors == [] and finished in rows
+    assert sorted(reads) == ["bg-0", "bg-1"]
+    assert process_store_module._PROCESS_RECORD_FILES_CACHE[str(store.root)].entries["bg-0.json"][1] == "settled"
 
     assert store.prune_finished(0) == [finished["session_id"]]
     os.utime(store.root, None)
@@ -200,17 +203,24 @@ def test_pending_report_checks_only_the_active_pending_set(tmp_path, monkeypatch
 
     os.utime(authority.root, None)
     assert len(authority.list_records()[0]) == 41
-    assert len(checks) == 3 + 41  # 全量读口仍逐个核对
+    # 已结清的只缓存指纹，全量读取须读回正文并复核文件代次。
+    settled = [f"bg-settled-{index}" for index in range(40)]
+    assert sorted(reads) == sorted(settled)
+    expected_checks = {(authority.root / f"{name}.json").stat().st_ino: 2 for name in settled}
+    expected_checks[(authority.root / "bg-test-notice.json").stat().st_ino] = 4
+    assert Counter(checks) == expected_checks
+    reads.clear()
 
     # 60 秒兜底：核对期满的那一轮逐个核对一次，之后又只核待通知记录。
     key = str(authority.root)
     files = process_store_module._PROCESS_RECORD_FILES_CACHE[key]
+    assert all(files.entries[f"{name}.json"][1] == "settled" for name in settled)
     process_store_module._PROCESS_RECORD_FILES_CACHE[key] = dataclass_replace(files, validated_at=files.validated_at - 61)
     for expected in (41, 1):
         checks.clear()
         os.utime(authority.root, None)
         authority.list_pending_completion_records_report()
-        assert len(checks) == expected
+        assert len(checks) == expected and reads == []
 
 
 def test_pending_report_sees_new_replaced_and_deleted_records(tmp_path):

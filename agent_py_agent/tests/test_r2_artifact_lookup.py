@@ -158,12 +158,12 @@ def test_six_owners_resume_manifest_discovery_and_lookup_in_round_robin(tmp_path
         if discovery_checks == 130:
             raise paths.ToolOutputIndexLookupTimeout
 
-    def slice_scan(self, root, trusted_root, path):
+    def slice_scan(self, root, trusted_root, path, *, packed_map=None, packed_error=""):
         nonlocal scan_checks
         scan_checks += 1
         if scan_checks == 130:
             raise paths.ToolOutputIndexLookupTimeout
-        return original_refresh(self, root, trusted_root, path)
+        return original_refresh(self, root, trusted_root, path, packed_map=packed_map, packed_error=packed_error)
 
     monkeypatch.setattr(paths, "check_tool_output_index_deadline", slice_discovery)
     monkeypatch.setattr(reader._ArtifactSourceScan, "refresh", slice_scan)
@@ -214,13 +214,13 @@ def test_historical_lookup_advances_while_manifest_rotates_and_old_source_is_rep
     opened_seals = []
     calls = 0
 
-    def sliced_refresh(self, root, trusted_root, path):
+    def sliced_refresh(self, root, trusted_root, path, *, packed_map=None, packed_error=""):
         nonlocal calls
         if path in indexes:
             calls += 1
             if calls == 6:
                 raise paths.ToolOutputIndexLookupTimeout
-        return real_refresh(self, root, trusted_root, path)
+        return real_refresh(self, root, trusted_root, path, packed_map=packed_map, packed_error=packed_error)
 
     def record_open(path, *args, **kwargs):
         if paths.TOOL_OUTPUT_SEALED_SEGMENT_RE.fullmatch(path.name):

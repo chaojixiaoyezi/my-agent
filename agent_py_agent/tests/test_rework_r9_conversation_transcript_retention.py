@@ -20,6 +20,7 @@ from agent_py_agent.agent.common import nofollow_fs
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.conversation import ConversationStore, message_scan
 from agent_py_agent.agent.conversation import compact_checkpoint as checkpoints
+from agent_py_agent.agent.conversation.immutable_node_store import DATABASE_NAME, ImmutableNodeStore
 from agent_py_agent.agent.conversation.models import ConversationCompactCommit
 from agent_py_agent.agent.memory_store import retention_apply as apply
 from agent_py_agent.agent.memory_store import retention_scan as scan
@@ -160,8 +161,17 @@ def _inject_rotation_fault(patch, thread_id, fault):
     return injected
 
 
-# LLM: 只按 canonical 命名枚举转写本家族，不解析正文；用于断言规划集合与清除后的残留。
-# 函数用途: 列出某线程在会话根下的热文件、清单、暂存段与冷目录普通文件。
+def _node_guard(root, thread_id):
+    return root / "messages" / "archive" / thread_id / "index" / (DATABASE_NAME + ".generation.lock")
+
+
+def _assert_only_node_guard(guard, identity):
+    # 与热消息的锁相同，代次锁须留在原路径并保留 inode。两级目录内不许留下任何数据。
+    assert tuple(guard.parent.parent.iterdir()) == (guard.parent,)
+    assert tuple(guard.parent.iterdir()) == (guard,)
+    assert os.path.samestat(identity, guard.lstat())
+
+
 def _transcript_files(root: Path, thread_id: str) -> set[Path]:
     messages = root / "messages"
     found = {path for path in (messages / f"{thread_id}.jsonl", messages / f"{thread_id}.manifest.json")
@@ -170,6 +180,7 @@ def _transcript_files(root: Path, thread_id: str) -> set[Path]:
     archive = messages / "archive" / thread_id
     if archive.exists():
         found.update(path for path in archive.rglob("*") if path.is_file())
+        found.discard(_node_guard(root, thread_id))
     return found
 
 
@@ -195,9 +206,13 @@ def test_original_rotation_cold_set_is_trashed_then_purged_without_residue(tmp_p
     manifest = json.loads(path.with_suffix(".manifest.json").read_bytes())
     archive = root / "messages" / "archive" / thread.thread_id
     segments = sorted(archive.glob("seg-*.jsonl"))
-    index_nodes = sorted((archive / "index").glob("*.json"))
+    nodes = ImmutableNodeStore(path.parent, ("archive", thread.thread_id, "index"))
+    guard = _node_guard(root, thread.thread_id)
+    guard_identity = guard.lstat()
     assert "phase" not in manifest and manifest["segment_count"] == len(segments) >= 2
-    assert index_nodes and len(path.read_bytes()) < len(original)
+    ref = manifest["index"]["ref"]
+    assert nodes.path.is_file() and len(nodes.read(ref["ref"])) == ref["byte_length"]
+    assert len(path.read_bytes()) < len(original)
     with message_scan.TranscriptReader(path) as reader:
         assert reader.read() == original
     from agent_py_agent.agent.conversation.transcript_position_index import transcript_derived_paths
@@ -228,8 +243,9 @@ def test_original_rotation_cold_set_is_trashed_then_purged_without_residue(tmp_p
     assert _conversation_action(trashed, thread.thread_id).status == "trashed"
     assert _transcript_files(root, thread.thread_id) == set()
     assert not any(member.exists() for member in derived)
-    assert not archive.exists()
+    _assert_only_node_guard(guard, guard_identity)
     payload = action.destination / "payload"
+    assert not (payload / guard.relative_to(root)).exists()
     for source in transcript:
         assert (payload / source.relative_to(root)).is_file()
     assert owner_logical_usage_bytes(owner_root, exact=True) >= transcript_bytes
@@ -239,6 +255,7 @@ def test_original_rotation_cold_set_is_trashed_then_purged_without_residue(tmp_p
     purge = [item for item in purged.actions if item.category == "trash"]
     assert [item.status for item in purge] == ["deleted"]
     assert not action.destination.exists()
+    _assert_only_node_guard(guard, guard_identity)
     assert not list(owner_root.rglob("seg-*.jsonl"))
     assert not list(owner_root.rglob(f"*{thread.thread_id}.manifest.json"))
     audit_growth = (audit.stat().st_size if audit.exists() else 0) - audit_before
@@ -248,7 +265,7 @@ def test_original_rotation_cold_set_is_trashed_then_purged_without_residue(tmp_p
 
 # LLM: 每个中断点只有一次普通 I/O 错误；prepared/暂存/孤儿冷段必须作为同一可恢复集合整体回收，
 #   把回收载荷原样放回独立目录后，原选择器仍能读出完整原始字节（证明回收的是连贯集合）。
-# 函数用途: 验证中断冷转留下的 prepared 布局被完整、可恢复地回收，原位置不残留暂存段或冷目录。
+# 原位置只留下代次锁，暂存段和冷数据都必须随同一批次进入回收容器。
 @pytest.mark.parametrize("fault", ["prepared_write", "replace", "final_write"])
 def test_prepared_rotation_is_trashed_as_one_recoverable_set(tmp_path, monkeypatch, fault):
     home, service = _owner(tmp_path)
@@ -256,6 +273,8 @@ def test_prepared_rotation_is_trashed_as_one_recoverable_set(tmp_path, monkeypat
     assert thread.metadata["compact_transcript_maintenance"]["status"] == "pending"
     root = store.storage.root.resolve()
     transcript = _transcript_files(root, thread.thread_id)
+    guard = _node_guard(root, thread.thread_id)
+    guard_identity = guard.lstat()
     stages = [item for item in transcript if item.name.endswith(".stage")]
     assert bool(stages) is (fault != "final_write")
     assert any(item.name.startswith("seg-") for item in transcript)
@@ -265,7 +284,8 @@ def test_prepared_rotation_is_trashed_as_one_recoverable_set(tmp_path, monkeypat
     assert transcript <= set(action.related_paths)
     assert _conversation_action(_apply_completed(service, now=NOW), thread.thread_id).status == "trashed"
     assert _transcript_files(root, thread.thread_id) == set()
-    assert not (root / "messages" / "archive" / thread.thread_id).exists()
+    _assert_only_node_guard(guard, guard_identity)
+    assert not (action.destination / "payload" / guard.relative_to(root)).exists()
 
     restored = tmp_path / "restored"
     shutil.copytree(action.destination / "payload" / "messages", restored / "messages")
@@ -325,6 +345,7 @@ def test_trash_waits_for_message_writer_lock_before_thread_lock(tmp_path, monkey
             finished.set()
 
     members = _transcript_files(root, thread.thread_id)
+    assert members <= set(action.related_paths)
     with locked_json_path(path):
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
@@ -398,6 +419,8 @@ def test_related_paths_enumerate_exact_transcript_family(tmp_path, monkeypatch):
     related, errors = scan._conversation_related_paths(root, store.threads.require(thread.thread_id))
     assert errors == []
     assert _transcript_files(root, thread.thread_id) <= set(related)
+    guard = _node_guard(root, thread.thread_id)
+    assert guard.is_file() and guard.parent / DATABASE_NAME in related
     assert not [item for item in related if item.name.endswith(".lock")]
     assert root / "threads" / f"{thread.thread_id}.json" in related
 

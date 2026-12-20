@@ -246,14 +246,20 @@ class ImmutableNodeStore:
             rows = conn.execute('SELECT name FROM nodes WHERE refs=0 AND touched<? LIMIT ?',
                                 (cutoff, remaining)).fetchall()
             for (name,) in rows:
-                children = conn.execute('SELECT child FROM edges WHERE parent=?', (name,)).fetchall()
-                conn.execute('DELETE FROM edges WHERE parent=?', (name,))
-                conn.execute('DELETE FROM nodes WHERE name=? AND refs=0', (name,))
-                for (child,) in children:
-                    conn.execute('UPDATE nodes SET refs=refs-1 WHERE name=?', (child,))
+                self._delete_unreferenced(conn, name)
                 deleted += 1
         # SQLite 空闲页供后续写入复用，不把逻辑正文删除谎报成宿主磁盘释放。
         return len(candidates) + len(object_candidates) + deleted, deleted, 0
+
+    @staticmethod
+    def _delete_unreferenced(conn, name):
+        # 调用者在同一写事务中已证明根不再需要该节点，原引用触发器仍是最后一道约束。
+        removed = conn.execute('DELETE FROM nodes WHERE name=? AND refs=0', (name,)).rowcount
+        if removed != 1:
+            raise sqlite3.IntegrityError("immutable collection did not remove its unreferenced node")
+        children = conn.execute('DELETE FROM edges WHERE parent=? RETURNING child', (name,)).fetchall()
+        for (child,) in children:
+            conn.execute('UPDATE nodes SET refs=refs-1 WHERE name=?', (child,))
 
     def has_due(self, generation, cutoff):
         with self.connection() as conn:

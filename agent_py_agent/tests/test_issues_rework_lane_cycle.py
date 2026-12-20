@@ -37,9 +37,25 @@ from agent_py_agent.tests.test_issues_w3_compact_reachability import (
     read_node,
     request_for,
 )
-from agent_py_agent.tests.test_issues_w3_transcript_index_gc import rotation
+from agent_py_agent.tests.test_issues_w3_transcript_index_gc import rotation as _rotate_transcript
 
 compact_case = _compact_case
+
+
+def _age_packed_index(namespace, *, days=8):
+    from agent_py_agent.agent.conversation.immutable_node_store import ImmutableNodeStore
+
+    nodes = ImmutableNodeStore(namespace.parent, (namespace.name,))
+    assert nodes.exists()
+    with nodes.connection(write=True) as db:
+        assert db.execute("UPDATE nodes SET touched=?", (time.time() - days * 86400,)).rowcount > 0
+
+
+def rotation(case, monkeypatch):
+    result = _rotate_transcript(case, monkeypatch)
+    index = result[4]
+    _age_packed_index(index.root.joinpath(*index.parts))
+    return result
 
 
 def _rotations(case, monkeypatch, count=2):
@@ -57,13 +73,14 @@ def _rotations(case, monkeypatch, count=2):
 
 
 def _finish_first_pass(request):
-    deleted = 0
+    deleted = freed = 0
     for _ in range(50):
         result = transcript.maintain_transcript_index_lane(request)
         validate_lane_receipt(result)
         deleted += result["deleted_items"]
+        freed += result["freed_bytes"]
         if result["complete"]:
-            return {**result, "deleted_items": deleted}
+            return {**result, "deleted_items": deleted, "freed_bytes": freed}
         assert result.get("deferred_reason") == "budget_exhausted"
         request = replace(request, cursor=result["cursor"])
     pytest.fail("有限线程的发现轮次未结束")
@@ -199,13 +216,73 @@ def test_all_threads_start_grace_in_same_pass_and_old_pending_is_not_blocked(com
     assert not first.get("deferred_reason") and first["deleted_items"] == 0
     young, old = pending
     old["marked_at"] -= hamt.HAMT_SWEEP_GRACE_SECONDS
-    for node in (compact_case.root / "conversations/messages/archive" / old["tid"] / "index").glob("*.json"):
-        aged(node, days=15)
+    _age_packed_index(compact_case.root / "conversations/messages/archive" / old["tid"] / "index", days=15)
     cursor = {**first["cursor"], "pending": [young, old]}
     second = _finish_first_pass(replace(request, cursor=cursor))
     assert second["deleted_items"] > 0
     assert [row["tid"] for row in second["cursor"]["pending"]] == [young["tid"]]
     assert second["cursor"]["pending"][0]["marked_at"] == now
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_packed_transcript_collects_only_old_unreachable_rows(compact_case, monkeypatch, mixed):
+    from agent_py_agent.agent.conversation.immutable_node_store import ImmutableNodeStore
+    from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
+
+    case = compact_case
+    thread, messages, original, path, index, manifest = rotation(case, monkeypatch)
+    nodes = ImmutableNodeStore(index.root, index.parts)
+    writer = ImmutableJsonIndex(index.root, index.parts, durable_nodes=True)
+    keep = {"entries": {"reactivated": True}}
+    renewed = writer._save(keep)["ref"]["ref"]
+    loose = None
+    if mixed:
+        loose = path.parent.joinpath(*index.parts, index._save({"entries": {"legacy": True}})["ref"]["ref"])
+    loose_size = loose.stat().st_size if loose is not None else 0
+    reachable = hamt.mark_reachable_nodes(index, [manifest["index"]], max_nodes=2048)
+    assert reachable.complete
+    _age_packed_index(index.root.joinpath(*index.parts))
+    if loose is not None:
+        aged(loose)
+
+    def packed_names():
+        with nodes.connection() as db:
+            return {name for name, in db.execute("SELECT name FROM nodes WHERE raw IS NOT NULL")}
+
+    before = packed_names()
+    assert before - reachable.reachable - {renewed}
+    request = request_for(home_for(case), kind="conversation_messages")
+    first = _finish_first_pass(request)
+    assert first["deleted_items"] == 0 and packed_names() == before
+    assert writer._save(keep)["ref"]["ref"] == renewed
+    phase_two = replace(request, cursor=first["cursor"], now=request.now + hamt.HAMT_SWEEP_GRACE_SECONDS)
+    held = transcript.maintain_transcript_index_lane(replace(phase_two, legal_hold=True))
+    assert held["deferred_reason"] == "legal_hold" and held["deleted_items"] == 0
+    assert packed_names() == before
+    delete = nodes._delete_unreferenced
+
+    def interrupt(db, name):
+        delete(db, name)
+        db.execute("INSERT INTO nodes(name,refs,touched) VALUES(?, -1, 0)", ("synthetic-interruption",))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ImmutableNodeStore, "_delete_unreferenced", staticmethod(interrupt))
+        failed = transcript.maintain_transcript_index_lane(phase_two)
+    assert failed["skipped"]["packed_index_unverified"] == 1
+    assert failed["errors"][0]["code"] == "transcript_index_SQLITE_CONSTRAINT_CHECK"
+    assert failed["deleted_items"] == 0 and packed_names() == before
+    if loose is not None:
+        assert loose.exists()
+    mature = _finish_first_pass(phase_two)
+    assert mature["deleted_items"] == len(before - reachable.reachable - {renewed}) + int(mixed)
+    assert mature["freed_bytes"] == loose_size  # 只计散文件；SQLite 的空闲页仍在库内。
+    if loose is not None:
+        assert not loose.exists()
+    assert packed_names() == reachable.reachable | {renewed}
+    for message in messages:
+        assert case.store.messages.by_id_report(thread.thread_id, message.message_id) == (message, [])
+    with message_scan.TranscriptReader(path) as reader:
+        assert reader.read() == original
 
 
 def test_legacy_pending_dict_keeps_original_grace_timestamp(compact_case, monkeypatch):
