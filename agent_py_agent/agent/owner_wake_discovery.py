@@ -39,7 +39,7 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -3349,7 +3349,7 @@ def _scan_entry_path(root: Path, name: str, mode: str) -> Path:
 
 # LLM: 状态解析与现有_TASK_STATUS_CACHE同源；读期间变更的状态不允许成为稳定终态。
 # 函数用途: 一次stat读取状态与物理指纹，缺失或竞态返回需下轮重查的投影。
-def _directory_record(path: Path, mode: str, previous=None) -> tuple[Any, ...]:
+def _directory_record(path: Path, mode: str, previous=None, *, link_hint=False) -> tuple[Any, ...]:
     try:
         st = path.stat()
     except OSError:
@@ -3360,7 +3360,9 @@ def _directory_record(path: Path, mode: str, previous=None) -> tuple[Any, ...]:
     if previous is not None and previous[0] == fp:
         return previous
     # 关联字段已有目录投影；不同于账本，无需为同一活跃任务再占一个全局缓存键。
-    fields, verified = _read_task_status_fields_verified(path, stat_result=st, cache_active=mode == "ledger")
+    fields, verified = _read_task_status_fields_verified(
+        path, stat_result=st, cache_active=mode == "ledger", link_hint=link_hint,
+    )
     if not verified:
         return None, fields
     return fp, fields
@@ -3378,10 +3380,13 @@ def _refresh_task_projection(root, mode, pattern, cached, watched_ids):
     for name in names:
         path = _scan_entry_path(root, name, mode)
         previous = cached.records.get(name) if cached is not None else None
-        record = _directory_record(path, mode) if previous is None else _directory_record(path, mode, previous)
+        if mode == "link":
+            record = _directory_record(path, mode, previous, link_hint=True)
+        else:
+            record = _directory_record(path, mode) if previous is None else _directory_record(path, mode, previous)
         file_fp, fields = record
         if file_fp is not None and fields is not None:
-            task, status = fields
+            task, status = fields[:2]
             terminal = (status.upper() in _SETTLED_LEDGER_STATUSES if mode == "ledger"
                         else conversation_task_link_is_terminal(status))
             # 可按规范名精确取出的终态关联不入表；非规范标识仍参与原有冲突判定。
@@ -3391,7 +3396,7 @@ def _refresh_task_projection(root, mode, pattern, cached, watched_ids):
                 continue
         records[name] = record
         if fields is not None and fields[0]:
-            task, status = fields
+            task, status = fields[:2]
             if mode == "link":
                 statuses.setdefault(task, set()).add(status.lower())
             if (status.upper() in _UNFINISHED_RUN_STATUSES if mode == "ledger"
@@ -3488,11 +3493,90 @@ def _refresh_directory_projection(root, mode, selection, cached):
                                 time.monotonic() if full else cached.verified_at, False)
 
 
-# LLM: 根目录只枚举日期层；每个日期下运行名和状态摘要由有界目录缓存复用。
-# 函数用途: 同源提供runs与tasks的账本扫描，不下钻glob每个work目录。
-def _ledger_directory_scans(root: Path, watched_ids: frozenset[str]) -> tuple[_DirectoryProjection, ...]:
-    return tuple(_directory_scan(root / name, "ledger", watched_ids=watched_ids)
-                 for name in _scan_names(root, "ledger", ""))
+def _legacy_link_day(created_at: object) -> str | None:
+    if type(created_at) not in (int, float) or created_at <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(created_at, timezone.utc).date().isoformat()
+    # absent: 旧关联日期提示缺失或不可表示只意味着不能缩小搜索，不否定任务存在。
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _legacy_wake_ids(home: Path, links: dict[str, str | None]) -> set[str]:
+    """1208 的时间只定优先查找日期，仍须实际读到同 task ID 的活跃账本。"""
+    by_day: dict[str, set[str]] = {}
+    unresolved: set[str] = set()
+    found: set[str] = set()
+    examined: dict[Path, set[str]] = {}
+    roots = (home / "runs", home / "tasks")
+    for task_id, day in links.items():
+        if day is None:
+            unresolved.add(task_id)
+        else:
+            by_day.setdefault(day, set()).add(task_id)
+
+    def scan(directory, task_ids):
+        proof = examined.setdefault(directory, set())
+        if task_ids <= proof:
+            return set()
+        proof.update(task_ids)
+        projection = _directory_scan(directory, "ledger", watched_ids=frozenset(proof))
+        return {row[0] for row in projection.active_rows if row[0] in task_ids}
+
+    for day, ids in by_day.items():
+        pending = ids.copy()
+        for root in roots:
+            matched = scan(root / day, pending | unresolved)
+            found.update(matched)
+            unresolved.difference_update(matched)
+            pending.difference_update(matched)
+            if not pending:
+                break
+        unresolved.update(pending)
+
+    if unresolved:
+        for root in roots:
+            for day in _scan_names(root, "ledger", ""):
+                matched = scan(root / day, unresolved)
+                found.update(matched)
+                unresolved.difference_update(matched)
+                if not unresolved:
+                    return found
+    return found
+
+
+def _remembered_legacy_paths(home: Path, task_ids: dict[str, str | None]) -> dict[str, str]:
+    """已见到的活跃旧账本仍须点查；不要因同日新建新版目录就抛弃其既有定位。"""
+    with _DIRECTORY_SCAN_LOCK:
+        scans = tuple(_LEDGER_DATE_DIR_CACHE[key] for key in _LEDGER_DATES_BY_OWNER.get(home, ()))
+    return {
+        task_id: str(state.parent.parent.relative_to(home))
+        for scan in scans for task_id, _, state in scan.active_rows if task_id in task_ids
+    }
+
+
+def _located_wake_ids(home: Path, paths: Iterable[tuple[str, str]]) -> set[str]:
+    """显式定位只选择旧扫描原会读取的本户 runs/tasks 状态叶子。"""
+    from .conversation.task_locator import _read_candidate
+    from .user_space.home_indexes import task_ref_lookup_scope
+
+    scope = task_ref_lookup_scope(home)
+    supplied_home = home.absolute()
+    found = set()
+    for task_id, raw in paths:
+        if task_id in found:
+            continue
+        address = Path(raw)
+        if address.is_relative_to(supplied_home):
+            address = address.relative_to(supplied_home)
+        parts = _discovery_state_path(scope.owner_root, str(address))
+        if parts is None or len(parts) != 5 or parts[0] not in {"runs", "tasks"}:
+            continue
+        candidate, state, _reason = _read_candidate(scope, Path(*parts[:-2]), task_id)
+        if candidate is not None and str(state.get("status") or "").strip().upper() in _UNFINISHED_RUN_STATUSES:
+            found.add(task_id)
+    return found
 
 
 # LLM: 仅缓存物理指纹未变文件的字符串投影；扫描器可传已读stat，失败不缓存。
@@ -3505,7 +3589,9 @@ def _read_cached_task_status_fields(path: Path, *, stat_result=None) -> tuple[st
 #   False，扫描器据此不把它当稳定终态。T6-20：扫描器不再为确认这一点再查一次缓存（每次读两次 get 会让冷读也
 #   计成 50% 命中，并且 LRU 多挪一次）。
 # 函数用途: 读取任务状态字段，并说明这份字段是否对应入参 stat 的物理指纹。
-def _read_task_status_fields_verified(path: Path, *, stat_result=None, cache_active=True) -> tuple[tuple[str, str] | None, bool]:
+def _read_task_status_fields_verified(
+    path: Path, *, stat_result=None, cache_active=True, link_hint=False,
+) -> tuple[tuple[Any, ...] | None, bool]:
     try:
         before_st = path.stat() if stat_result is None else stat_result
     except OSError:
@@ -3513,7 +3599,7 @@ def _read_task_status_fields_verified(path: Path, *, stat_result=None, cache_act
     before_fp = (before_st.st_ino, before_st.st_size, before_st.st_mtime_ns, before_st.st_ctime_ns)
     key = str(path)
     cached = _TASK_STATUS_CACHE.get(key)
-    if cached is not None and cached[0] == before_fp:
+    if cached is not None and cached[0] == before_fp and not link_hint:
         return (cached[1], cached[2]), True
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -3538,6 +3624,14 @@ def _read_task_status_fields_verified(path: Path, *, stat_result=None, cache_act
                 entry_bytes = len(key) + len(task_id) + len(status) + _TASK_STATUS_CACHE_ENTRY_OVERHEAD_BYTES
                 _TASK_STATUS_CACHE.put(key, (after_fp, task_id, status), size_bytes=entry_bytes)
             verified = True
+    if link_hint and status.lower() == THREAD_TASK_LINK_ACTIVE_STATUS:
+        raw = payload.get("task_path")
+        # 缺字段/空串是旧格式；错误类型不能当作旧式关联去找另一个账本。
+        if raw is None or raw == "":
+            hint = (None, _legacy_link_day(payload.get("created_at")))
+        else:
+            hint = (raw, None) if isinstance(raw, str) else None
+        return (task_id, status, hint), verified
     return (task_id, status), verified
 
 
@@ -3567,29 +3661,41 @@ def unfinished_task_ids(
     在用的会话存储关联目录(``conversation_store.storage.tasks_dir``,由 runtime_paths 同一解析入口算出);
     配置了 conversation_workspace 指向默认布局之外时,它补进扫描与补关,不传或就在默认布局里时行为不变。"""
     links_root = owner_home / "workspace" / "runtime" / "workspaces"
-    active_ids: list[str] = []
     links_by_task: dict[str, Path] = {}
+    located: dict[tuple[str, str], None] = {}
+    legacy: dict[str, str | None] = {}
     link_scans, link_dirs = _conversation_task_link_scan(links_root, conversation_tasks_dir)
-    active_rows = sorted((row for scan in link_scans for row in scan.active_rows), key=lambda row: str(row[2]), reverse=True)
-    for task_id, _status, path in active_rows:
-        if task_id not in links_by_task:
-            active_ids.append(task_id)
-            links_by_task[task_id] = path
+    active_rows = sorted(
+        ((task_id, path, scan.records[path.name]) for scan in link_scans for task_id, _, path in scan.active_rows),
+        key=lambda row: str(row[1]), reverse=True,
+    )
+    for task_id, path, (fingerprint, fields) in active_rows:
+        # 保留原来选中的关联供 runtime 权威补关；同户可有多份有效关联，逐个定位直到有正证明。
+        links_by_task.setdefault(task_id, path)
+        hint = fields[2]
+        if hint is None:
+            continue
+        address, day = hint
+        if address is None:
+            legacy.setdefault(task_id, day)
+        elif fingerprint is not None and path.stem == task_id:
+            located[task_id, address] = None
     repo = _runtime_repo_for_owner(owner_home)
     if repo is not None:
         _reconcile_terminal_conversation_task_runs(repo, {}, link_dirs, link_scans=link_scans)
-    if not active_ids:
+    if not legacy and owner_home in _LEDGER_DATES_BY_OWNER:
         _forget_idle_ledger(owner_home)
+    if not links_by_task:
         return []
-    # 新记录在 runs，存量在 tasks；仅扫描标准宿主 state 叶子，不从业务文件名推断活跃运行。
+    if legacy:
+        located.update(dict.fromkeys(_remembered_legacy_paths(owner_home, legacy).items()))
     try:
-        watched_ids = frozenset(active_ids)
-        ledger_scans = tuple(scan for root in ("runs", "tasks")
-                             for scan in _ledger_directory_scans(owner_home / root, watched_ids))
+        ledger_ids = _located_wake_ids(owner_home, located) if located else set()
+        unresolved = {task_id: day for task_id, day in legacy.items() if task_id not in ledger_ids}
+        ledger_ids.update(_legacy_wake_ids(owner_home, unresolved))
     except OSError:
         return []
-    ledger_ids = {row[0] for scan in ledger_scans for row in scan.active_rows}
-    candidates = [task_id for task_id in active_ids if task_id in ledger_ids]
+    candidates = [task_id for task_id in links_by_task if task_id in ledger_ids]
     return _filter_by_runtime_authority(
         owner_home,
         candidates,
