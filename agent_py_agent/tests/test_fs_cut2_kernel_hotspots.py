@@ -320,19 +320,15 @@ def test_review1_every_ancestor_is_reverified_before_and_after_warm_read(tmp_pat
         observed.append(directory)
         return original(fd, directory, opened, **kwargs)
 
-    monkeypatch.setattr(reader, "_ensure_trusted_ancestor", observe)
     with sqlite_connection_scope(True):
+        _read_once(path)
+        monkeypatch.setattr(reader, "_ensure_trusted_ancestor", observe)
         with readonly_sqlite_connection(path, deadline=time.monotonic() + 5) as db:
             before = set(observed)
             observed.clear()
             assert db.execute("SELECT v FROM items").fetchone() == (42,)
         assert before == set(path.parents)
         assert set(observed) == before
-        observed.clear()
-        with readonly_sqlite_connection(path, deadline=time.monotonic() + 5) as db:
-            assert not observed
-            assert db.execute("SELECT v FROM items").fetchone() == (42,)
-        assert not observed
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory budget")

@@ -249,3 +249,183 @@ def test_reused_connection_preserves_per_read_snapshot_and_permission_checks(tmp
 
         with readonly_sqlite_connection(db_path, blocking=False, stable_wal_snapshot=True) as ro4:
             assert ro4.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("v3-0",)
+
+
+def _assert_same_projection_error(
+    actual: ProjectionReadUnavailableError,
+    expected: ProjectionReadUnavailableError,
+) -> None:
+    assert (
+        actual.reason,
+        actual.retryable,
+        actual.effect_outcome,
+        actual.operation,
+        actual.database,
+        str(actual),
+    ) == (
+        expected.reason,
+        expected.retryable,
+        expected.effect_outcome,
+        expected.operation,
+        expected.database,
+        str(expected),
+    )
+
+
+def _swap_parent_into_new_ancestor_chain(root_base: Path, parent_dir: Path, *, fault: str) -> Path:
+    orig_parent_ino = parent_dir.lstat().st_ino
+    orig_d2_ino = (root_base / "d1" / "d2").lstat().st_ino
+    rel_parent_parent = parent_dir.parent.relative_to(root_base)
+
+    parked_parent = root_base / "parked_projection_parent"
+    retired_d1 = root_base / f"d1_retired_{fault}"
+    parent_dir.rename(parked_parent)
+    (root_base / "d1").rename(retired_d1)
+
+    if fault == "symlink_ancestor":
+        target_d2 = root_base / "symlink_target_d2"
+        tail_parts = rel_parent_parent.parts[2:]
+        cur = target_d2
+        cur.mkdir(parents=True, exist_ok=True)
+        cur.chmod(0o700)
+        for part in tail_parts:
+            cur = cur / part
+            cur.mkdir(exist_ok=True)
+            cur.chmod(0o700)
+        new_d1 = root_base / "d1"
+        new_d1.mkdir(mode=0o700)
+        new_d1.chmod(0o700)
+        (new_d1 / "d2").symlink_to(target_d2)
+        parked_parent.rename(cur / parent_dir.name)
+        assert parent_dir.lstat().st_ino == orig_parent_ino
+        return target_d2
+
+    cur = root_base
+    for part in rel_parent_parent.parts:
+        cur = cur / part
+        cur.mkdir(exist_ok=True)
+        cur.chmod(0o700)
+    parked_parent.rename(parent_dir)
+    new_d2 = root_base / "d1" / "d2"
+    assert new_d2.lstat().st_ino != orig_d2_ino
+    assert parent_dir.lstat().st_ino == orig_parent_ino
+    if fault == "untrusted_mode":
+        new_d2.chmod(0o777)
+    return new_d2
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ancestor trust gate permissions")
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_warm_read_rejects_untrusted_chmod_ancestor_with_identical_error(
+    tmp_path: Path,
+    owner_kind: str,
+) -> None:
+    cold_base = tmp_path / "cold"
+    cold_base.mkdir(mode=0o700)
+    cold_owner = _owner_root(cold_base, owner_kind)
+    cold_db = cold_owner / "projections" / "state.sqlite3"
+    _build_projection_db(cold_db, generation_tag="gen1")
+    cold_ancestor = cold_base / "d1" / "d2"
+    cold_ancestor.chmod(0o777)
+    try:
+        with pytest.raises(ProjectionReadUnavailableError) as baseline_exc:
+            with readonly_sqlite_connection(cold_db, blocking=False):
+                pytest.fail("cold read must reject untrusted ancestor")
+    finally:
+        cold_ancestor.chmod(0o700)
+
+    warm_base = tmp_path / "warm"
+    warm_base.mkdir(mode=0o700)
+    warm_owner = _owner_root(warm_base, owner_kind)
+    db_path = warm_owner / "projections" / "state.sqlite3"
+    _build_projection_db(db_path, generation_tag="gen1")
+    warm_ancestor = warm_base / "d1" / "d2"
+
+    with sqlite_connection_scope(True):
+        for _ in range(2):
+            with readonly_sqlite_connection(db_path, blocking=False) as ro:
+                assert ro.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
+                assert ro.execute("SELECT tag FROM records WHERE idx = 63").fetchone() == ("gen1-63",)
+
+        warm_ancestor.chmod(0o777)
+        try:
+            with pytest.raises(ProjectionReadUnavailableError) as warm_exc:
+                with readonly_sqlite_connection(db_path, blocking=False):
+                    pytest.fail("reused read must reject ancestor chmod to untrusted mode")
+            assert warm_exc.value.reason == "projection_path_access_denied"
+            _assert_same_projection_error(warm_exc.value, baseline_exc.value)
+        finally:
+            warm_ancestor.chmod(0o700)
+
+        with readonly_sqlite_connection(db_path, blocking=False) as ro_recovered:
+            assert ro_recovered.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
+
+        try:
+            with pytest.raises(ProjectionReadUnavailableError) as mid_exc:
+                with readonly_sqlite_connection(db_path, blocking=False) as ro_mid:
+                    assert ro_mid.execute("SELECT tag FROM records WHERE idx = 1").fetchone() == ("gen1-1",)
+                    warm_ancestor.chmod(0o777)
+            assert mid_exc.value.reason == "projection_path_access_denied"
+            assert mid_exc.value.effect_outcome == "started"
+        finally:
+            warm_ancestor.chmod(0o700)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX ancestor chain identity and symlink checks")
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+@pytest.mark.parametrize("fault", ["untrusted_mode", "symlink_ancestor", "mid_read_private_chain"])
+def test_warm_read_rejects_parent_moved_into_new_ancestor_chain_with_identical_error(
+    tmp_path: Path,
+    owner_kind: str,
+    fault: str,
+) -> None:
+    cold_base = tmp_path / "cold"
+    cold_base.mkdir(mode=0o700)
+    cold_owner = _owner_root(cold_base, owner_kind)
+    cold_db = cold_owner / "projections" / "state.sqlite3"
+    _build_projection_db(cold_db, generation_tag="gen1")
+
+    warm_base = tmp_path / "warm"
+    warm_base.mkdir(mode=0o700)
+    warm_owner = _owner_root(warm_base, owner_kind)
+    db_path = warm_owner / "projections" / "state.sqlite3"
+    _build_projection_db(db_path, generation_tag="gen1")
+
+    cold_mutated: Path | None = None
+    warm_mutated: Path | None = None
+    try:
+        if fault == "mid_read_private_chain":
+            with pytest.raises(ProjectionReadUnavailableError) as baseline_exc:
+                with readonly_sqlite_connection(cold_db, blocking=False) as ro_cold:
+                    assert ro_cold.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
+                    cold_mutated = _swap_parent_into_new_ancestor_chain(cold_base, cold_db.parent, fault=fault)
+
+            with sqlite_connection_scope(True):
+                with readonly_sqlite_connection(db_path, blocking=False) as ro_warm1:
+                    assert ro_warm1.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
+                with pytest.raises(ProjectionReadUnavailableError) as warm_exc:
+                    with readonly_sqlite_connection(db_path, blocking=False) as ro_warm2:
+                        assert ro_warm2.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
+                        warm_mutated = _swap_parent_into_new_ancestor_chain(warm_base, db_path.parent, fault=fault)
+            assert warm_exc.value.reason == "projection_path_unverified"
+            assert warm_exc.value.effect_outcome == "started"
+            _assert_same_projection_error(warm_exc.value, baseline_exc.value)
+        else:
+            cold_mutated = _swap_parent_into_new_ancestor_chain(cold_base, cold_db.parent, fault=fault)
+            with pytest.raises(ProjectionReadUnavailableError) as baseline_exc:
+                with readonly_sqlite_connection(cold_db, blocking=False):
+                    pytest.fail("cold read must reject swapped untrusted/symlink ancestor chain")
+
+            with sqlite_connection_scope(True):
+                for _ in range(2):
+                    with readonly_sqlite_connection(db_path, blocking=False) as ro:
+                        assert ro.execute("SELECT tag FROM records WHERE idx = 0").fetchone() == ("gen1-0",)
+                warm_mutated = _swap_parent_into_new_ancestor_chain(warm_base, db_path.parent, fault=fault)
+                with pytest.raises(ProjectionReadUnavailableError) as warm_exc:
+                    with readonly_sqlite_connection(db_path, blocking=False):
+                        pytest.fail("reused read must reject parent moved into untrusted/symlink ancestor chain")
+            _assert_same_projection_error(warm_exc.value, baseline_exc.value)
+    finally:
+        for item in (cold_mutated, warm_mutated):
+            if item is not None and not item.is_symlink() and item.exists():
+                item.chmod(0o700)
