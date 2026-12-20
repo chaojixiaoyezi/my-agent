@@ -618,8 +618,6 @@ class WakeStore:
         thread_id: str = "",
         tier_limits: tuple[int, int] | None = None,
     ) -> tuple[list[WakeSignal], list[dict[str, Any]]]:
-        signals: list[WakeSignal] = []
-        load_errors: list[dict[str, Any]] = []
         directory = self.storage.wake_queue_dir / kind
         index = self.storage.indexes.get(f"wake:{kind}")
         # 旧锁只在本实例首次查询该目录时清扫；后续结案即时回收，热拍不重复扫描历史。
@@ -645,23 +643,53 @@ class WakeStore:
                 thread_id=thread_id,
                 tier_limits=tier_limits,
             )
+        return self._pending_kind_full_scan(
+            index,
+            paths,
+            thread_id=thread_id,
+            use_index=use_index,
+        )
+
+    def _pending_kind_full_scan(
+        self,
+        index: ScanIndex,
+        paths: list[Path],
+        *,
+        thread_id: str,
+        use_index: bool,
+        raw_reads: dict[str, tuple[bool, dict[str, Any] | None, dict[str, Any] | None]] | None = None,
+    ) -> tuple[list[WakeSignal], list[dict[str, Any]]]:
+        signals: list[WakeSignal] = []
+        load_errors: list[dict[str, Any]] = []
         for path in paths:
-            _ok, payload, error = self.storage.indexes.read(
-                index,
-                path,
-                _read_wake_signal_entry,
-                identity_key="wake_signal_id",
-                use_index=use_index,
-            )
+            cached_raw = raw_reads.get(path.name) if raw_reads is not None else None
+            if cached_raw is not None:
+                ok, payload, error = cached_raw
+            else:
+                ok, payload, error = self.storage.indexes.read(
+                    index,
+                    path,
+                    _read_wake_signal_entry,
+                    identity_key="wake_signal_id",
+                    use_index=use_index,
+                )
             if error is not None:
                 load_errors.append(error)
             if payload is None:
                 continue
-            signal, signal_error = _memo_wake_signal(self, path, payload, cacheable=_ok and use_index)
+            signal, signal_error = _memo_wake_signal(
+                self, path, payload, cacheable=ok and use_index,
+            )
             if signal_error is not None:
+                if ok and use_index:
+                    index.mark_ordered_error(path.name)
                 load_errors.append(signal_error)
                 continue
-            if signal is not None and signal.status == "pending" and (not thread_id or signal.thread_id == thread_id):
+            if (
+                signal is not None
+                and signal.status == "pending"
+                and (not thread_id or signal.thread_id == thread_id)
+            ):
                 signals.append(signal)
         return signals, load_errors
 
@@ -672,7 +700,7 @@ class WakeStore:
         *,
         raw_reads: dict[str, tuple[bool, dict[str, Any] | None, dict[str, Any] | None]],
     ) -> tuple[WakeSignal | None, dict[str, Any] | None]:
-        cached_raw = raw_reads.pop(path.name, None)
+        cached_raw = raw_reads.get(path.name)
         if cached_raw is not None:
             ok, payload, error = cached_raw
         else:
@@ -701,14 +729,23 @@ class WakeStore:
         tier_limits: tuple[int, int],
     ) -> tuple[list[WakeSignal], list[dict[str, Any]]]:
         allowed = {path.name for path in paths} if thread_id else None
-        unindexed = index.prepare_ordered_scan(
+        to_verify, scan_token, steady = index.prepare_ordered_scan(
             paths,
             _wake_order_projection,
+            directory=directory,
             full_directory=not thread_id,
         )
+        if to_verify is None:
+            return self._pending_kind_full_scan(
+                index,
+                paths,
+                thread_id=thread_id,
+                use_index=False,
+            )
         raw_reads: dict[str, tuple[bool, dict[str, Any] | None, dict[str, Any] | None]] = {}
         verified: dict[str, tuple[WakeSignal | None, dict[str, Any] | None]] = {}
-        for path in unindexed:
+        uncached_names: set[str] = set()
+        for path in to_verify:
             ok, payload, error = self.storage.indexes.read(
                 index,
                 path,
@@ -717,12 +754,28 @@ class WakeStore:
                 use_index=True,
             )
             raw_reads[path.name] = (ok, payload, error)
+            if not index.is_ordered_scan_intact(scan_token):
+                return self._pending_kind_full_scan(
+                    index,
+                    paths,
+                    thread_id=thread_id,
+                    use_index=False,
+                    raw_reads=raw_reads,
+                )
             if not ok or payload is None or not index.has_entry(path.name):
+                uncached_names.add(path.name)
                 verified[path.name] = self._read_wake_candidate(
                     index, path, raw_reads=raw_reads,
                 )
-        if not thread_id:
-            index.note_ordered_scan_complete(len(paths))
+        if not thread_id and not steady:
+            if not index.note_ordered_scan_complete(directory, uncached_names, scan_token):
+                return self._pending_kind_full_scan(
+                    index,
+                    paths,
+                    thread_id=thread_id,
+                    use_index=False,
+                    raw_reads=raw_reads,
+                )
 
         for name in index.ordered_error_names():
             if allowed is not None and name not in allowed:
@@ -764,6 +817,15 @@ class WakeStore:
                     stale = True
             if not stale:
                 break
+
+        if not index.is_ordered_scan_intact(scan_token):
+            return self._pending_kind_full_scan(
+                index,
+                paths,
+                thread_id=thread_id,
+                use_index=False,
+                raw_reads=raw_reads,
+            )
 
         signals: list[WakeSignal] = []
         load_errors: list[dict[str, Any]] = []
