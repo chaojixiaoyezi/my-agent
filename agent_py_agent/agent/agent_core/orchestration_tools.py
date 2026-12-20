@@ -425,8 +425,8 @@ def _apply_creation_prep(
     return prepared
 
 
-# 函数用途: 刷新一次锁外准备并保持既有的 owner 容量预留一致性。
-def _refresh_stale_creation_outside_guard(
+# 重新核对派工规格及原 owner 预留，沿用已分配的运行身份。
+def _refresh_stale_creation(
     agent: SimpleAgent,
     params: dict[str, object],
     prepared: PreparedSubagentCreation,
@@ -456,7 +456,7 @@ def _refresh_stale_creation_outside_guard(
 
 # LLM: 60-TUI 2.2：模板、工具与规格准备（含模型建议与能力包首请求准备）全部在创建锁外完成；
 #   锁内只核预留与代次 CAS 后直接物化；若进锁时发现代次已变，立即释放创建锁到锁外重做准备后再重进，
-#   不在锁内滞留；最终发射启动/绑定（release_before_start=True）同样在锁外执行。
+#   锁外重备次数用完时在锁内复核最后一份暂存，启动和绑定仍在锁外执行。
 # 函数用途: 在原创建服务批量建议模型，复核后只把 pending 绑定原准备载体，等待期间仍可取消。
 def execute_create_subagents_service(
     agent: SimpleAgent,
@@ -507,14 +507,17 @@ def execute_create_subagents_service(
                         if _prepared_is_stale(agent, root_generation if root else generation, decision, root_id=root):
                             if prep_attempt < max_outside_reprep and callable(getattr(manager, "creation_guard", None)):
                                 need_outside_reprep = True
-                            elif any(staged):
-                                return _owner_reservation_lost_result()
                             else:
-                                refreshed = _refresh_stale_creation_outside_guard(
-                                    agent, params, prepared, decision, outcome, root=root,
+                                # 其它提交也会推进代次，不能据此判定预留失效。复核会替换列表项，
+                                # 用独立列表保留暂存时的身份、模型建议和首请求资格供比对。
+                                refreshed = _refresh_stale_creation(
+                                    agent, params, replace(prepared, prepared_runs=staged.copy()),
+                                    decision, outcome, root=root,
                                 )
                                 if isinstance(refreshed, ToolHandlerOutcome):
                                     return refreshed
+                                if refreshed.task_params != prepared.task_params or refreshed.prepared_runs != staged:
+                                    return _owner_reservation_lost_result()
                                 prepared = refreshed
                         if not need_outside_reprep:
                             if staged:
@@ -547,7 +550,7 @@ def execute_create_subagents_service(
                         pins.enter_context(_pinned_creation_generation(agent, root_id=root_hint))
                         if root_hint else None
                     )
-                    refreshed = _refresh_stale_creation_outside_guard(
+                    refreshed = _refresh_stale_creation(
                         agent, params, prepared, decision, outcome, root=root,
                     )
                     if isinstance(refreshed, ToolHandlerOutcome):
