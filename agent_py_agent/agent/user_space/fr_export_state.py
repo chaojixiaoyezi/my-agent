@@ -147,7 +147,7 @@ def has_rows(db):
     return rows and (segments or db.execute('SELECT 1 FROM fr_namespace LIMIT 1').fetchone() is not None)
 
 
-def namespaces(db, owner, epoch):
+def namespaces(db):
     from . import fr_export_turns as turns
 
     current, segments = _sources(db)
@@ -157,7 +157,7 @@ def namespaces(db, owner, epoch):
         WHERE EXISTS(SELECT 1 FROM fr_entity WHERE ns=n.id) OR EXISTS(SELECT 1 FROM fr_staging WHERE ns=n.id)
         OR EXISTS(SELECT 1 FROM fr_segment WHERE ns=n.id) OR EXISTS(SELECT 1 FROM fr_intent WHERE ns=n.id)
         OR EXISTS(SELECT 1 FROM fr_watermark WHERE ns=n.id) ORDER BY domain,workspace,incarnation,id""")
-    packed = turns.namespaces(db, owner.path.parent, owner.key, epoch) if segments else ()
+    packed = turns.namespaces(db) if segments else ()
     yield from merge(rows, packed, key=lambda row: (row[4], row[2], row[3], row[0]))
 
 
@@ -350,12 +350,11 @@ def require_exported(specs, read_header, *, check_authoritative_files):
             with readonly_sqlite_connection(owner.path, stable_wal_snapshot=True, readonly_shm=True,
                                             require_private_directory=False) as db:
                 db.execute("BEGIN")
-                if not has_rows(db):
-                    need(not spec.file_domains, 'INCOMPLETE', 'unknown')
-                    continue
-                (epoch,), = db.execute("SELECT epoch FROM owner_header WHERE id=1")
-                owner.state_file(state._Ticket(epoch, True))
-                for row in namespaces(db, owner, epoch):
+                epoch = None
+                for row in namespaces(db):
+                    if epoch is None:
+                        (epoch,), = db.execute("SELECT epoch FROM owner_header WHERE id=1")
+                        owner.state_file(state._Ticket(epoch, True))
                     ns, physical, _, _, name, original, _ = row
                     need(physical == owner.key, 'WATERMARK_CHANGED', name)
                     saved = db.execute("SELECT witness FROM fr_watermark WHERE ns=? AND kind='export' "

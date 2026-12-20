@@ -96,10 +96,14 @@ def _pairs(db, root, owner, after):
         yield (key, revision, records), (member, member_rev, members)
 
 
-def namespaces(db, root, owner, epoch):
+def namespaces(db):
     """盘点不能写库。按正式冻结顺序推演编号，冻结时再用 FR 原生分配结果核对。"""
     if not db.execute("SELECT 1 FROM meta WHERE state!='exported' LIMIT 1").fetchone():
         return
+    # 从已打开的 K0 主库取物理户根，不接受清单、任务正文里的绝对路径作读取根。
+    (database, epoch), = db.execute("SELECT file,epoch FROM pragma_database_list CROSS JOIN owner_header "
+                                   "WHERE name='main' AND id=1")
+    root, owner = Path(database).parent, epoch.partition(':')[0]
     pending = {}
     for domains, units in ((RUN_DOMAINS, _units), (TASK_DOMAINS, _pairs)):
         digest = hashlib.sha256()

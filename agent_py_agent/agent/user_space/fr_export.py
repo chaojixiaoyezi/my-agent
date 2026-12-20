@@ -85,11 +85,10 @@ def order():
             emitted.add(d.name)
 
 
-def collect(db, owner, current_epoch):
+def collect(db, owner_key, current_epoch):
     """Read exact authoritative scopes. A rotated namespace is historic only with its own verified H."""
     found = []
-    owner_key = owner.key
-    for row in journal.namespaces(db, owner, current_epoch):
+    for row in journal.namespaces(db):
         name = row[4]
         entry, adapter = catalog.DOMAINS.get(name), EXPORTERS.get(name)
         if entry is None or adapter is None:
@@ -118,8 +117,8 @@ def grant(mark):
     return mark.ns, mark.domain, mark.token
 
 
-def grants_for(db, owner, current_epoch):
-    return tuple(grant(mark) for mark, active in collect(db, owner, current_epoch) if active)
+def grants_for(db, owner_key, current_epoch):
+    return tuple(grant(mark) for mark, active in collect(db, owner_key, current_epoch) if active)
 
 
 def _legacy_target(relative):
@@ -250,7 +249,7 @@ def _count_source_capacity(db, source, seen, plan, *, pre_stop):
 
 def count_capacity(db, owner, ticket, plan, *, raised, pre_stop=False):
     seen = set()
-    for mark, active in collect(db, owner, ticket.epoch):
+    for mark, active in collect(db, owner.key, ticket.epoch):
         if active:
             need(raised, 'GENERATION', mark.domain)
             _count_source_capacity(db, Source(owner.path.parent, mark), seen, plan, pre_stop=pre_stop)
@@ -268,7 +267,7 @@ def _context(specs):
                 if journal.has_rows(db):
                     (epoch,), = db.execute('SELECT epoch FROM owner_header WHERE id=1')
                     owner.state_file(state._Ticket(epoch, True))
-                    scopes = collect(db, owner, epoch)
+                    scopes = collect(db, owner.key, epoch)
             requested = spec.file_domains
             current = tuple(grant(mark) for mark, live in scopes if live or grant(mark) in requested)
             need(current == requested, 'WATERMARK_CHANGED',
