@@ -88,8 +88,13 @@ def test_missing_cold_layer_degrades_only_turn_path(compact_case, monkeypatch, c
     elif fault == 'index':
         shutil.rmtree(archive / 'index')
     else:
+        from agent_py_agent.agent.conversation.immutable_node_store import ImmutableNodeStore
+
         manifest = message_scan.transcript_manifest(path)
-        (archive / 'index' / manifest['index']['ref']['ref']).unlink()
+        nodes = ImmutableNodeStore(path.parent, ('archive', case.thread_id, 'index'))
+        with nodes.connection(write=True) as db:
+            assert db.execute('DELETE FROM nodes WHERE name=? AND refs=0',
+                              (manifest['index']['ref']['ref'],)).rowcount == 1
     assert tuple(select_message_snapshot(case.store.messages, case.thread_id)) == tuple(rows[-2:])
     with pytest.raises((DataCorruptionError, OSError)):
         _strict_read(path)
