@@ -226,7 +226,8 @@ class SchedulerService:
     # 函数用途: 先沿持久意图重试准确取消并复核已死亡领取，再预留到期执行；仅新 queued 会唤醒，不重跑已开工的未知结果。
     def enqueue_ready_runs(self, *, now: float | None = None, limit: int = 32, cheap_checks: bool = True) -> list[str]:
         from .dispatch import enqueue_ready_runs
-        return enqueue_ready_runs(self, now=now, limit=limit, cheap_checks=True)
+        with sqlite_owner_lane(self.repository.root):
+            return enqueue_ready_runs(self, now=now, limit=limit, cheap_checks=True)
 
     def slow_transition_seconds(self) -> float:
         from .schedule import scheduler_slow_seconds
