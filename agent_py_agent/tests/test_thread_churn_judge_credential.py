@@ -2,14 +2,43 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
 import threading
+import time
 from collections import Counter
+from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import Path
+from types import SimpleNamespace
 
+from agent_py_agent.agent.tooling import action_policy as policy
+from agent_py_agent.agent.tooling._filesystem_read import ReadFileTool
+from agent_py_agent.agent.tooling.runtime_contracts import ToolCall
 from agent_py_agent.agent.tooling.web_fetch_runtime import RawResponseParts
+from agent_py_agent.agent.user_space.owner_policy import OwnerServiceStore
+from agent_py_agent.agent.workflows.credential_rpc import credential_rpc
+from agent_py_agent.agent.workflows.script_runner import _credential_socket_directory
 from agent_py_agent.tests import test_space_shared_credential_pool as space_fixture
 
 _MARK = ContextVar("fixture_caller", default="unset")
+_CONFIG = {"enabled": True, "timeout_seconds": 30, "max_calls_per_hour": 100}
+
+
+def _approver(home, sequence):
+    # 原产品索引生成审批 ID/binding；使用宿主显式提供的合成模型，不调用网络模型。
+    paths = SimpleNamespace(owner_id=home.name, owner_home_dir=home)
+    host = SimpleNamespace(home_paths=paths)
+    suffix = str(sequence)
+    call = ToolCall("call-" + suffix, ReadFileTool.model_spec.name, {"path": "note.txt"},
+                    "native", ReadFileTool.model_spec.schema_hash,
+                    "run-" + suffix, "turn-" + suffix, "attempt-" + suffix)
+    request = SimpleNamespace(call=call, owner_scope_root=str(home))
+    runtime = ReadFileTool
+    row = policy.add_pending(request, runtime, SimpleNamespace(rule_id="synthetic", decision="judge"))
+    bound = policy._JudgeCall(host, home, paths.owner_id, call.turn_id, call.run_id, call.attempt_id,
+                              row["approval_id"], row["binding"], time.time)
+    return bound, row, request, runtime
 
 
 def _count_starts(monkeypatch):
@@ -27,6 +56,52 @@ def _count_starts(monkeypatch):
 def _counts(starts):
     # 同名（以及每次编号不同的 Thread-N）都必须计数，不靠过滤名字把额外线程藏掉。
     return {"starts": len(starts), "egress": sum(name.startswith("egress-accept-") for name in starts)}
+
+
+def _one_judge(home, index, model, config=_CONFIG):
+    bound, row, request, runtime = _approver(home, index)
+    if model is None:
+        worker = policy.schedule_for_request(request, runtime, row, config, bound.host)
+    else:
+        worker = policy.schedule_judge(bound, row, config, model_call=model)
+    assert worker is not None
+    return worker, row
+
+
+def _join(worker):
+    worker.join(15)
+    assert not worker.is_alive()
+
+
+def test_50_indexed_judge_requests_reuse_workers_and_leave_decisions_with_owner(tmp_path, monkeypatch):
+    seen = []
+    claim = policy._claim_judge
+
+    def observe(*args):
+        seen.append(_MARK.get())
+        _MARK.set("changed-only-in-worker")
+        return claim(*args)
+
+    monkeypatch.setattr(policy, "_claim_judge", observe)
+
+    def model(request):
+        return {"decision": "escalate", "reason": "example"}
+
+    starts = _count_starts(monkeypatch)
+    for index in range(51):
+        tag = _MARK.set(index)
+        try:
+            worker, row = _one_judge(tmp_path, index, model if index else None)
+            _join(worker)
+            assert _MARK.get() == index
+        finally:
+            _MARK.reset(tag)
+        current = OwnerServiceStore(tmp_path).get("policy_pending_index", row["approval_id"])
+        assert current["state"] == "pending"
+        if index == 0:
+            starts.clear()  # 首次裁决工位可懒启动。
+    assert seen == list(range(51))
+    assert _counts(starts)["starts"] == 0, _counts(starts)
 
 
 def _saved_script(tmp_path, monkeypatch):
@@ -78,3 +153,50 @@ def test_50_saved_scripts_each_use_their_own_credential_rpc(tmp_path, monkeypatc
     # 完整 scripts.run 还会按需启动独立的出站路由线程；基线 50 轮有 31 条。
     counts = _counts(starts)
     assert counts["starts"] == counts["egress"], counts
+
+
+@contextmanager
+def _live_rpc(home, seen):
+    env = {}
+
+    def serve(call, _lease, _material, **_):
+        seen.append(_MARK.get())
+        _MARK.set("not-the-next-listener")
+        return {"status": 200, "headers": {}, "body": b"example"}
+
+    lease = SimpleNamespace(credential_use=SimpleNamespace(script_http_handler=lambda: serve))
+    with _credential_socket_directory() as root, credential_rpc(
+        {"reports": (lease, object())}, home, None, "read_only", env, socket_root=root
+    ) as (path, start):
+        token_file = Path(env["MY_AGENT_CREDENTIAL_RPC_TOKEN_FILE"])
+        start(os.getpid())
+        # 真实内核对端、该运行自己签发的 token；不替换鉴权或身份核对。
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.connect(str(path))
+            call = {"token": token_file.read_text(), "op": "http", "target": "reports",
+                    "method": "GET", "path_or_url": "/status"}
+            conn.sendall(json.dumps(call).encode() + b"\n")
+            with conn.makefile("rb") as reply:
+                assert json.loads(reply.readline().decode())["status"] == 200
+        yield
+    assert not path.exists() and not root.exists() and not token_file.exists()
+
+
+def test_50_listener_lifecycles_while_judge_can_start(tmp_path, monkeypatch):
+    starts = _count_starts(monkeypatch)
+    seen = []
+    for index in range(51):
+        mark = _MARK.set(index)
+        try:
+            with _live_rpc(tmp_path, seen):
+                if index == 0:
+                    worker, _ = _one_judge(tmp_path, "during-listen",
+                        lambda _: {"decision": "escalate", "reason": "fixture"})
+                    _join(worker)  # 监听仍活着，评审不排在它后面。
+            assert _MARK.get() == index
+        finally:
+            _MARK.reset(mark)
+        if index == 0:
+            starts.clear()
+    assert seen == list(range(51))
+    assert _counts(starts)["starts"] == 0, _counts(starts)

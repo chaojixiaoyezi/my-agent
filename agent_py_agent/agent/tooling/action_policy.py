@@ -18,7 +18,7 @@ from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.directory_lock import locked_private_directory
@@ -69,6 +69,9 @@ from .runtime_boundary import exact_read_boundary_error
 from .runtime_contracts import ToolCall
 from .workspace_scopes import authoritative_workspace_scopes
 from .write_boundary import validate_write_boundary, write_boundary_error_code
+
+if TYPE_CHECKING:
+    from ..concurrency.work_item_pool import WorkItemHandle
 
 ActionStatus = Literal["allow", "ask", "deny"]
 _EFFECT_RANK = {"read_only": 0, "mutating": 1, "dangerous": 2}
@@ -2145,7 +2148,7 @@ def _run_judge(call, entry, config, model_call, clock, key):
                 _active_jobs.discard(key)
 
 
-def schedule_judge(call, entry, config, model_call=None, clock=time.time) -> threading.Thread | None:
+def schedule_judge(call, entry, config, model_call=None, clock=time.time) -> WorkItemHandle | None:
     """无队列、非阻塞工作槽；注入的 model_call 接收 AuxiliaryModelCallRequest。"""
     if type(config) is not dict:
         config = {}
@@ -2183,22 +2186,21 @@ def schedule_judge(call, entry, config, model_call=None, clock=time.time) -> thr
     if full:
         _judge_state(call, current, 'none')
         return None
-    frozen = copy_context()
     if '_judge_material' in entry:
         current = {**current, '_judge_material': entry['_judge_material']}
     selected = replace(call, clock=clock)
     config = {'enabled': True, 'max_calls_per_hour': maximum, 'timeout_seconds': timeout,
         'model_profile_id': config.get('model_profile_id', '')}
-    thread = threading.Thread(name='w2-judge-worker', daemon=True,
-        target=lambda: frozen.run(_run_judge, selected, current, config, model_call, clock, key))
     try:
-        thread.start()
+        from ..concurrency.work_item_pool import MODEL_CALL_POOL
+
+        return MODEL_CALL_POOL.submit(lambda: _run_judge(selected, current, config, model_call, clock, key),
+                                      context=copy_context())
     except Exception:
         with _jobs_lock:
             _active_jobs.discard(key)
         _judge_state(call, current, 'failed')
         raise
-    return thread
 
 
 def schedule_for_request(request, runtime, entry, config, host):
