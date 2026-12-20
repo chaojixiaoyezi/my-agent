@@ -42,7 +42,7 @@ from collections import OrderedDict
 from collections.abc import Generator, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from fnmatch import fnmatchcase
@@ -3292,14 +3292,14 @@ _DIRECTORY_CACHE_MAX_ENTRIES = 4096
 _DIRECTORY_SCAN_LOCK = threading.RLock()
 _directory_cache_eviction_epoch = 0
 _LEDGER_DATE_DIR_CACHE: OrderedDict[str, _DirectoryProjection] = OrderedDict()
+# 最后一个关联关闭时按本户回收日期投影；成员与既有日期 LRU 一起发表、一起逐出。
+_LEDGER_DATES_BY_OWNER: dict[Path, set[str]] = {}
 _FACT_DIRECTORY_CACHE: OrderedDict[str, _DirectoryProjection] = OrderedDict()
 
 
 @dataclass(frozen=True)
 class _DirectoryProjection:
-    """LLM: 锁内发布的只读目录投影；records/statuses 不得在发布后原地修改。
-    类用途: 同时缓存运行名、历史元数据、活跃集合和摘要，热路径不再遍历所有历史条目。
-    """
+    """锁内发布的只读投影；任务目录只保留需观察的记录，平层文件保留签名元数据。"""
 
     dir_fp: tuple[int, ...]
     run_names: tuple[str, ...]
@@ -3307,9 +3307,11 @@ class _DirectoryProjection:
     live_names: tuple[str, ...]
     active_rows: tuple[tuple[str, str, Path], ...]
     statuses: dict[str, frozenset[str]]
-    signature: tuple[Any, ...]
+    signature: tuple[Any, ...]  # 根路径、目录指纹、源条目总数；平层签名另附内容指纹摘要。
     verified_at: float
     terminal_links_verified: bool
+    watched_ids: frozenset[str] = frozenset()
+    recent_until_ns: int = 0
 
 
 # LLM: ctime补足恢复mtime的原子替换；目录不可读仍由扫描层分别处理缺失和错误。
@@ -3347,7 +3349,7 @@ def _scan_entry_path(root: Path, name: str, mode: str) -> Path:
 
 # LLM: 状态解析与现有_TASK_STATUS_CACHE同源；读期间变更的状态不允许成为稳定终态。
 # 函数用途: 一次stat读取状态与物理指纹，缺失或竞态返回需下轮重查的投影。
-def _directory_record(path: Path, mode: str) -> tuple[Any, ...]:
+def _directory_record(path: Path, mode: str, previous=None) -> tuple[Any, ...]:
     try:
         st = path.stat()
     except OSError:
@@ -3355,53 +3357,58 @@ def _directory_record(path: Path, mode: str) -> tuple[Any, ...]:
     fp = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
     if mode == "flat":
         return fp, None
-    fields, verified = _read_task_status_fields_verified(path, stat_result=st)
+    if previous is not None and previous[0] == fp:
+        return previous
+    # 关联字段已有目录投影；不同于账本，无需为同一活跃任务再占一个全局缓存键。
+    fields, verified = _read_task_status_fields_verified(path, stat_result=st, cache_active=mode == "ledger")
     if not verified:
         return None, fields
     return fp, fields
 
 
-# LLM: 仅显式合法终态可复用，未知/损坏/活跃状态必须保留实时复核；终态mtime距现在超过5秒才可稳定复用。
-# 函数用途: 判定单条账本或任务链接是否仍需每轮现读，防止未知状态被误归入已沉淀终态。
-def _status_record_live(record: tuple[Any, ...], mode: str, now_ns: int) -> bool:
-    fp, fields = record
-    if fp is None or fields is None or not fields[1]:
-        return True
-    terminal = (fields[1].upper() in _SETTLED_LEDGER_STATUSES if mode == "ledger"
-                else conversation_task_link_is_terminal(fields[1].lower()))
-    return not terminal or now_ns - fp[2] <= 5_000_000_000
-
-
-# LLM: 只在冷读或内容变更时构造全量索引/摘要；正常轮询只访问live_names与active_rows。
-# 函数用途: 从同一次记录快照生成签名和用于发现/补关的状态索引。
-def _build_directory_projection(root, mode, fp, names, records, verified_at):
-    now_ns = time.time_ns()
-    if mode == "flat":
-        recent = set(sorted(names, key=lambda name: (records[name][0] or (0, 0, 0, 0))[2], reverse=True)[:32])
-        live = tuple(name for name in names if name in recent
-                     or records[name][0] is None or now_ns - records[name][0][2] <= 60_000_000_000)
-    else:
-        live = tuple(name for name in names if _status_record_live(records[name], mode, now_ns))
-    active, statuses = [], {}
-    for name, (_file_fp, fields) in records.items():
+def _refresh_task_projection(root, mode, pattern, cached, watched_ids):
+    """未变化的目录只复核待观察文件。新增在册 ID 后查一次历史账本，不等待日期目录变化。"""
+    fp, now, now_ns = _directory_fp(root), time.monotonic(), time.time_ns()
+    full = (cached is None or cached.dir_fp != fp or cached.signature[2] <= 32
+            or now - cached.verified_at >= _HISTORY_REVERIFY_SECONDS
+            or now_ns <= cached.recent_until_ns or not watched_ids.issubset(cached.watched_ids))
+    names = _scan_names(root, mode, pattern) if full else cached.live_names
+    records, statuses, active = {}, {}, []
+    recent_until = 0
+    for name in names:
+        path = _scan_entry_path(root, name, mode)
+        previous = cached.records.get(name) if cached is not None else None
+        record = _directory_record(path, mode) if previous is None else _directory_record(path, mode, previous)
+        file_fp, fields = record
+        if file_fp is not None and fields is not None:
+            task, status = fields
+            terminal = (status.upper() in _SETTLED_LEDGER_STATUSES if mode == "ledger"
+                        else conversation_task_link_is_terminal(status))
+            # 可按规范名精确取出的终态关联不入表；非规范标识仍参与原有冲突判定。
+            if terminal and (task not in watched_ids if mode == "ledger" else task == Path(name).stem):
+                # 沿用原有 5 秒新近复核窗口，只留下目录级时间，不保留逐任务记录。
+                recent_until = max(recent_until, file_fp[2] + 5_000_000_000)
+                continue
+        records[name] = record
         if fields is not None and fields[0]:
-            task_id, status = fields
-            statuses.setdefault(task_id, set()).add(status.lower())
+            task, status = fields
+            if mode == "link":
+                statuses.setdefault(task, set()).add(status.lower())
             if (status.upper() in _UNFINISHED_RUN_STATUSES if mode == "ledger"
                     else status.lower() == THREAD_TASK_LINK_ACTIVE_STATUS):
-                active.append((task_id, status, _scan_entry_path(root, name, mode)))
-    blob = repr(tuple((name, records[name][0]) for name in names)).encode("utf-8", "surrogatepass")
-    signature = (str(root), fp, len(names), hashlib.blake2b(blob, digest_size=16).hexdigest())
-    terminal_links_verified = mode == "link" and not live and all(
-        fields is not None and fields[0] == Path(name).stem
-        for name, (_file_fp, fields) in records.items()
-    )
-    return _DirectoryProjection(fp, names, records, live, tuple(active),
-                                {key: frozenset(value) for key, value in statuses.items()}, signature, verified_at,
-                                terminal_links_verified)
+                active.append((task, status, path))
+    if not full and records == cached.records and watched_ids == cached.watched_ids:
+        return cached
+    live = tuple(records)
+    count = len(names) if full else cached.signature[2]
+    return _DirectoryProjection(fp, live, records, live, tuple(active),
+                                {task: frozenset(value) for task, value in statuses.items()},
+                                (str(root), fp, count), now if full else cached.verified_at,
+                                mode == "link" and not live and recent_until < now_ns,
+                                watched_ids, recent_until)
 
 
-def _directory_scan(root: Path, mode: str, pattern: str = "*.json") -> _DirectoryProjection:
+def _directory_scan(root: Path, mode: str, pattern: str = "*.json", *, watched_ids=frozenset()) -> _DirectoryProjection:
     global _directory_cache_eviction_epoch
 
     cache = _LEDGER_DATE_DIR_CACHE if mode == "ledger" else _FACT_DIRECTORY_CACHE
@@ -3409,7 +3416,8 @@ def _directory_scan(root: Path, mode: str, pattern: str = "*.json") -> _Director
     with _DIRECTORY_SCAN_LOCK:
         cached = cache.get(key)
         eviction_epoch = _directory_cache_eviction_epoch
-    projection = _refresh_directory_projection(root, mode, pattern, cached)
+    projection = _refresh_directory_projection(root, mode, (pattern, watched_ids), cached)
+    dropped = []
     with _DIRECTORY_SCAN_LOCK:
         current = cache.get(key)
         # 相同父目录指纹无法证明嵌套状态一致。以发布对象为代次，冷读还须防逐出后重现空槽。
@@ -3418,46 +3426,73 @@ def _directory_scan(root: Path, mode: str, pattern: str = "*.json") -> _Director
                 cache.move_to_end(key)
                 return current
             return projection
+        if mode == "ledger" and cached is None:
+            _LEDGER_DATES_BY_OWNER.setdefault(root.parent.parent, set()).add(key)
         cache[key] = projection
         cache.move_to_end(key)
         while len(cache) > _DIRECTORY_CACHE_MAX_ENTRIES:
-            cache.popitem(last=False)
+            evicted, old = cache.popitem(last=False)
+            if mode == "ledger":
+                date = Path(evicted)
+                owner = date.parent.parent
+                dates = _LEDGER_DATES_BY_OWNER[owner]
+                dates.remove(evicted)
+                if not dates:
+                    del _LEDGER_DATES_BY_OWNER[owner]
+                dropped.append((date, old))
             _directory_cache_eviction_epoch += 1
-        return projection
+    _drop_ledger_fields(dropped)
+    return projection
 
 
-# LLM: 目录变更即全量复核；小目录始终stat；大目录只检查活跃/新近记录，TTL兜手动历史改写。
-# 函数用途: 刷新共享目录快照，未变时直接返回旧摘要，避免每轮hash十万条记录。
-def _refresh_directory_projection(root, mode, pattern, cached):
+def _drop_ledger_fields(dropped):
+    for date, projection in dropped:
+        for name in projection.records:
+            _TASK_STATUS_CACHE.pop(str(_scan_entry_path(date, name, "ledger")), None)
+
+
+def _forget_idle_ledger(owner_home):
+    global _directory_cache_eviction_epoch
+    with _DIRECTORY_SCAN_LOCK:
+        dates = _LEDGER_DATES_BY_OWNER.pop(owner_home, ())
+        dropped = [(Path(key), _LEDGER_DATE_DIR_CACHE.pop(key)) for key in dates]
+        if dropped:
+            _directory_cache_eviction_epoch += 1
+    _drop_ledger_fields(dropped)
+
+
+def _refresh_directory_projection(root, mode, selection, cached):
+    pattern, watched_ids = selection
+    if mode != "flat":
+        return _refresh_task_projection(root, mode, pattern, cached, watched_ids)
+    # 平层签名与任务状态不同：保留各文件的元数据才能复算既有签名，不读取其正文。
     fp, now = _directory_fp(root), time.monotonic()
     same_dir = cached is not None and cached.dir_fp == fp
-    limit = 64 if mode == "flat" else 32
-    ttl = _FLAT_REVERIFY_SECONDS if mode == "flat" else _HISTORY_REVERIFY_SECONDS
-    full = not same_dir or len(cached.run_names) <= limit or now - cached.verified_at >= ttl
-    # 普通文件增删不改变目录nlink，粗时钟下size也可能相同；小目录及到期复核必须重新取名字。
-    # 只复核旧名字会让新链接永久不可见，即使TTL已过也无法自愈。
+    full = not same_dir or len(cached.run_names) <= 64 or now - cached.verified_at >= _FLAT_REVERIFY_SECONDS
     names = _scan_names(root, mode, pattern) if full else cached.run_names
-    check_names = names if full else cached.live_names
     updates = {}
-    for name in check_names:
+    for name in (names if full else cached.live_names):
         record = _directory_record(_scan_entry_path(root, name, mode), mode)
         if cached is None or cached.records.get(name) != record:
             updates[name] = record
     if same_dir and not updates and not full:
-        if mode == "flat":
-            return cached
-        live = tuple(name for name in cached.live_names if _status_record_live(cached.records[name], mode, time.time_ns()))
-        return cached if live == cached.live_names else replace(cached, live_names=live)
+        return cached
     records = {name: updates.get(name, cached.records.get(name)) for name in names} if cached else updates
-    projection = _build_directory_projection(root, mode, fp, names, records, now if full else cached.verified_at)
-    # 大消息目录冷扫描可能比1秒TTL还慢，平层复核完成后才开始计算复用窗口。
-    return replace(projection, verified_at=time.monotonic()) if full and mode == "flat" else projection
+    now_ns = time.time_ns()
+    recent = set(sorted(names, key=lambda name: (records[name][0] or (0, 0, 0, 0))[2], reverse=True)[:32])
+    live = tuple(name for name in names if name in recent
+                 or records[name][0] is None or now_ns - records[name][0][2] <= 60_000_000_000)
+    blob = repr(tuple((name, records[name][0]) for name in names)).encode("utf-8", "surrogatepass")
+    signature = (str(root), fp, len(names), hashlib.blake2b(blob, digest_size=16).hexdigest())
+    return _DirectoryProjection(fp, names, records, live, (), {}, signature,
+                                time.monotonic() if full else cached.verified_at, False)
 
 
 # LLM: 根目录只枚举日期层；每个日期下运行名和状态摘要由有界目录缓存复用。
 # 函数用途: 同源提供runs与tasks的账本扫描，不下钻glob每个work目录。
-def _ledger_directory_scans(root: Path) -> tuple[_DirectoryProjection, ...]:
-    return tuple(_directory_scan(root / name, "ledger") for name in _scan_names(root, "ledger", ""))
+def _ledger_directory_scans(root: Path, watched_ids: frozenset[str]) -> tuple[_DirectoryProjection, ...]:
+    return tuple(_directory_scan(root / name, "ledger", watched_ids=watched_ids)
+                 for name in _scan_names(root, "ledger", ""))
 
 
 # LLM: 仅缓存物理指纹未变文件的字符串投影；扫描器可传已读stat，失败不缓存。
@@ -3470,7 +3505,7 @@ def _read_cached_task_status_fields(path: Path, *, stat_result=None) -> tuple[st
 #   False，扫描器据此不把它当稳定终态。T6-20：扫描器不再为确认这一点再查一次缓存（每次读两次 get 会让冷读也
 #   计成 50% 命中，并且 LRU 多挪一次）。
 # 函数用途: 读取任务状态字段，并说明这份字段是否对应入参 stat 的物理指纹。
-def _read_task_status_fields_verified(path: Path, *, stat_result=None) -> tuple[tuple[str, str] | None, bool]:
+def _read_task_status_fields_verified(path: Path, *, stat_result=None, cache_active=True) -> tuple[tuple[str, str] | None, bool]:
     try:
         before_st = path.stat() if stat_result is None else stat_result
     except OSError:
@@ -3496,18 +3531,17 @@ def _read_task_status_fields_verified(path: Path, *, stat_result=None) -> tuple[
     if after_st is not None:
         after_fp = (after_st.st_ino, after_st.st_size, after_st.st_mtime_ns, after_st.st_ctime_ns)
         if after_fp == before_fp:
-            entry_bytes = (
-                len(key)
-                + len(task_id)
-                + len(status)
-                + _TASK_STATUS_CACHE_ENTRY_OVERHEAD_BYTES
-            )
-            _TASK_STATUS_CACHE.put(key, (after_fp, task_id, status), size_bytes=entry_bytes)
+            if status.upper() in _SETTLED_LEDGER_STATUSES or conversation_task_link_is_terminal(status):
+                if cached is not None:
+                    _TASK_STATUS_CACHE.pop(key, None)
+            elif cache_active:
+                entry_bytes = len(key) + len(task_id) + len(status) + _TASK_STATUS_CACHE_ENTRY_OVERHEAD_BYTES
+                _TASK_STATUS_CACHE.put(key, (after_fp, task_id, status), size_bytes=entry_bytes)
             verified = True
     return (task_id, status), verified
 
 
-# LLM: 链接生命周期、账本交集与runtime权威不变；扫描投影只复用历史项，活跃项每轮检查。
+# LLM: 链接生命周期、账本交集与 runtime 权威不变；只保留待观察记录，每轮复核其文件指纹。
 # 函数用途: 从默认/配置关联及运行账本中找仍须驱动的任务，并保留崩溃补关路径。
 def unfinished_task_ids(
     owner_home: Path,
@@ -3545,11 +3579,13 @@ def unfinished_task_ids(
     if repo is not None:
         _reconcile_terminal_conversation_task_runs(repo, {}, link_dirs, link_scans=link_scans)
     if not active_ids:
+        _forget_idle_ledger(owner_home)
         return []
     # 新记录在 runs，存量在 tasks；仅扫描标准宿主 state 叶子，不从业务文件名推断活跃运行。
     try:
+        watched_ids = frozenset(active_ids)
         ledger_scans = tuple(scan for root in ("runs", "tasks")
-                             for scan in _ledger_directory_scans(owner_home / root))
+                             for scan in _ledger_directory_scans(owner_home / root, watched_ids))
     except OSError:
         return []
     ledger_ids = {row[0] for scan in ledger_scans for row in scan.active_rows}
@@ -3933,8 +3969,15 @@ def _reconcile_terminal_conversation_task_runs(
         task_id = str(task_run["task_id"] or "").strip()
         try:
             statuses = set(link_statuses.get(task_id, set()))
-            for scan in link_scans:
+            name = f"{task_id}.json"
+            for directory, scan in zip(link_dirs, link_scans):
                 statuses.update(scan.statuses.get(task_id, ()))
+                # 原索引来自 scandir 的单个文件名。只补读本次待关任务可能省掉的规范终态；
+                # 其他状态、非规范名和未核实条目仍由目录投影给出，原补关预判不变。
+                if len(scan.records) < scan.signature[2] and name not in scan.records and Path(name).name == name:
+                    fields, _verified = _read_task_status_fields_verified(directory / name, cache_active=False)
+                    if fields is not None and fields[0] == task_id:
+                        statuses.add(fields[1].lower())
         except Exception:  # noqa: BLE001 单条坏账不影响其它 owner 任务发现
             continue
         _reconcile_terminal_conversation_task_run(repo, task_run, link_dirs, statuses)
