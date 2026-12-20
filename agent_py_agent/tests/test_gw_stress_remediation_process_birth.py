@@ -46,6 +46,7 @@ def probe(monkeypatch):
     # 这些用例观测通用 POSIX 的 ps 单飞路径；Darwin 使用独立的无子进程实现。
     monkeypatch.setattr(registry, "sys", SimpleNamespace(platform="freebsd"))
     monkeypatch.setattr(registry, "_IS_WINDOWS", False)
+    monkeypatch.setattr(registry, "_PROC_MOUNTED", False)
     monkeypatch.setattr(registry, "_native_posix_probe_enabled", lambda: True)
     monkeypatch.setattr(registry, "_native_host_birth_text", lambda _birth: "")
     monkeypatch.setattr(registry.subprocess, "run", run)

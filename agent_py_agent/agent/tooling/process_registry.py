@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from ..common.darwin_process_types import KinfoProc
 
 _IS_WINDOWS = os.name == "nt"
+_PROC_MOUNTED = Path("/proc/self/stat").exists()
 _DEFAULT_SUBPROCESS_RUN = subprocess.run
 _LOGGER = logging.getLogger(__name__)
 
@@ -1751,7 +1752,7 @@ def capture_process_birth_token(pid: int) -> str:
     except (FileNotFoundError, ProcessLookupError):
         # Linux 的 ps 也只读同一个 /proc：已挂载 /proc 而本 PID 没有条目时，ps 同样查不到出生时刻；
         #   每条命令退出后的身份复核不再为已退出进程各起一次 ps（12-19 实测每条命令 2-4 次）。
-        if Path("/proc/self/stat").exists():
+        if _PROC_MOUNTED:
             return ""
     except (IndexError, OSError):
         pass

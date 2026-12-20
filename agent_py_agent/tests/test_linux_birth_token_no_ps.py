@@ -9,19 +9,13 @@ _PID = 424242
 
 
 class _FakePath:
-    def __init__(self, text, *, proc_mounted):
+    def __init__(self, text):
         self._text = str(text)
-        self._proc_mounted = proc_mounted
 
     def read_text(self, *args, **kwargs):
         if self._text == f"/proc/{_PID}/stat":
             raise FileNotFoundError(self._text)
         return Path(self._text).read_text(*args, **kwargs)
-
-    def exists(self):
-        if self._text == "/proc/self/stat":
-            return self._proc_mounted
-        return Path(self._text).exists()
 
 
 @pytest.fixture
@@ -40,17 +34,18 @@ def linux(monkeypatch):
     monkeypatch.setattr(registry.sys, "platform", "linux")
     monkeypatch.setattr(registry, "_IS_WINDOWS", False)
     monkeypatch.setattr(registry, "_native_posix_probe_enabled", lambda: False)
+    monkeypatch.setattr(registry, "Path", _FakePath)
     monkeypatch.setattr(registry, "spawn_run", fake_ps)
     return calls
 
 
 def test_exited_pid_with_proc_mounted_spawns_no_ps(linux, monkeypatch):
-    monkeypatch.setattr(registry, "Path", lambda text: _FakePath(text, proc_mounted=True))
+    monkeypatch.setattr(registry, "_PROC_MOUNTED", True)
     assert registry.capture_process_birth_token(_PID) == ""
     assert linux == []
 
 
 def test_without_proc_the_ps_fallback_is_unchanged(linux, monkeypatch):
-    monkeypatch.setattr(registry, "Path", lambda text: _FakePath(text, proc_mounted=False))
+    monkeypatch.setattr(registry, "_PROC_MOUNTED", False)
     assert registry.capture_process_birth_token(_PID) == "host:Sat Dec 19 18:00:00 2026"
     assert linux == [["ps", "-o", "lstart=", "-p", str(_PID)]]
