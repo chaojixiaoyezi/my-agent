@@ -3,6 +3,9 @@
 import json
 import os
 import time
+from collections import OrderedDict
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -14,9 +17,9 @@ ACTIVE_TASKS = 20
 CACHE_SLACK = 0
 
 
-def _write(path, task_id, status, *, replace=False):
+def _write(path, task_id, status, *, replace=False, **details):
     target = path.with_suffix(".pending") if replace else path
-    target.write_text(json.dumps({"task_id": task_id, "status": status}), encoding="utf-8")
+    target.write_text(json.dumps({"task_id": task_id, "status": status, **details}), encoding="utf-8")
     if replace:
         target.replace(path)
 
@@ -152,3 +155,146 @@ def test_incomplete_canonical_link_keeps_the_original_closeout_precheck(tmp_path
     monkeypatch.setattr(repo, "preview_task_run_agent_tree", record)
     discovery._reconcile_terminal_conversation_task_runs(repo, {}, (folder,), link_scans=(scan,))
     assert checked == []
+
+
+def _watch_ledger_enumerations(home, monkeypatch):
+    """记录实际 scandir 的账本目录；不替换枚举结果。"""
+    real = os.scandir
+    ledger_roots = (home / "runs", home / "tasks")
+    scanned = []
+
+    def scandir(path):
+        if isinstance(path, (str, Path)):
+            path = Path(path)
+            if any(path.is_relative_to(root) for root in ledger_roots):
+                scanned.append(path)
+        return real(path)
+
+    monkeypatch.setattr(discovery.os, "scandir", scandir)
+    return scanned
+
+
+@pytest.mark.parametrize("reopen", [False, True], ids=["new", "reopen"])
+def test_located_link_only_reads_its_own_ledger(tmp_path, monkeypatch, reopen):
+    _seed(tmp_path, 40, 1)
+    day, links = _roots(tmp_path)
+    other = tmp_path / "tasks" / "2026-12-19"
+    _state(other, 0).parent.mkdir(parents=True)
+    _write(_state(other, 0), "ordinary-history", "DONE")
+    baseline = _key(40)
+    _write(links / f"{baseline}.json", baseline, "active", task_path=str(_state(day, 40).parent.parent))
+    assert discovery.unfinished_task_ids(tmp_path) == [baseline]
+    scanned = _watch_ledger_enumerations(tmp_path, monkeypatch)
+    index = 0 if reopen else 41
+    state = _state(day, index)
+    if not reopen:
+        state.parent.mkdir(parents=True)
+    key = _key(index)
+    _write(state, key, "RUNNING", replace=reopen)
+    # 同一生产格式支持本户绝对路径及相对于本户的落盘位置。
+    workspace = state.parent.parent
+    _write(links / f"{key}.json", key, "active", replace=reopen,
+           task_path=str(workspace.relative_to(tmp_path) if reopen else workspace))
+    expected = sorted([baseline, key], reverse=True)
+    assert discovery.unfinished_task_ids(tmp_path) == expected
+    assert scanned == []
+
+
+@pytest.mark.parametrize("known_day", [True, False], ids=["date-matches", "date-uncertain"])
+def test_legacy_link_uses_its_date_when_confirmed(tmp_path, monkeypatch, known_day):
+    _seed(tmp_path, 40, 0)
+    day, links = _roots(tmp_path)
+    first = tmp_path / "tasks" / "2026-12-19" / "old-run" / "work/state.json"
+    first.parent.mkdir(parents=True)
+    _write(first, "older", "DONE")
+    key = _key(0)
+    _write(_state(day, 0), key, "RUNNING", replace=True)
+    published = datetime(2026, 12, 20 if known_day else 18, 12, tzinfo=timezone.utc).timestamp()
+    _write(links / f"{key}.json", key, "active", replace=True, created_at=published)
+    scanned = _watch_ledger_enumerations(tmp_path, monkeypatch)
+    assert discovery.unfinished_task_ids(tmp_path) == [key]
+    assert day in scanned
+    if known_day:
+        assert scanned == [day]
+    else:
+        # The date hint missed; the historical date listing was resumed, but stops once it proves this task.
+        assert tmp_path / "runs" in scanned
+
+
+def test_waiting_scheduler_observes_settlement_and_drops_its_link_cache(tmp_path):
+    scheduler = tmp_path / "data/scheduler/store.json"
+    scheduler.parent.mkdir(parents=True)
+    now = time.time()
+    run_id = "waiting-monitor-run"
+    scheduler.write_text(json.dumps({"jobs": {}, "runs": {
+        run_id: {"run_id": run_id, "status": "waiting", "updated_at": now - 1},
+    }}), encoding="utf-8")
+    link = tmp_path / "conversations/tasks" / f"{run_id}.json"
+    link.parent.mkdir(parents=True)
+    _write(link, run_id, "active")
+    deadline = []
+    assert discovery._has_due_scheduler_fact(tmp_path, deadline_out=deadline) is False
+    assert deadline and deadline[0] >= now + 60
+    assert str(link) in discovery._TASK_STATUS_CACHE
+
+    _write(link, run_id, "completed", replace=True)
+    assert discovery._has_due_scheduler_fact(tmp_path) is True
+    assert str(link) not in discovery._TASK_STATUS_CACHE
+
+
+def test_date_projection_real_capacity_evicts_owner_membership(tmp_path, monkeypatch):
+    monkeypatch.setattr(discovery, "_LEDGER_DATE_DIR_CACHE", OrderedDict())
+    monkeypatch.setattr(discovery, "_LEDGER_DATES_BY_OWNER", {})
+    first = tmp_path / "runs"
+    start = date(2000, 1, 1)
+    old = first / start.isoformat()
+    state = _state(old, 0)
+    state.parent.mkdir(parents=True)
+    _write(state, "old-live", "RUNNING")
+    discovery._directory_scan(old, "ledger")
+    assert str(state) in discovery._TASK_STATUS_CACHE
+    assert discovery._DIRECTORY_CACHE_MAX_ENTRIES == 4096
+    for offset in range(1, 4097):
+        day = first / (start + timedelta(days=offset)).isoformat()
+        day.mkdir()
+        discovery._directory_scan(day, "ledger")
+    assert len(discovery._LEDGER_DATE_DIR_CACHE) == 4096
+    assert {tmp_path: set(discovery._LEDGER_DATE_DIR_CACHE)} == discovery._LEDGER_DATES_BY_OWNER
+    assert str(old) not in discovery._LEDGER_DATE_DIR_CACHE
+    assert str(state) not in discovery._TASK_STATUS_CACHE
+    assert state.is_file()
+    discovery._forget_idle_ledger(tmp_path)
+    assert not discovery._LEDGER_DATES_BY_OWNER
+    assert not discovery._LEDGER_DATE_DIR_CACHE
+
+
+def test_modern_new_link_does_not_rescan_a_previously_located_legacy_day(tmp_path, monkeypatch):
+    _seed(tmp_path, 40, 1)
+    day, links = _roots(tmp_path)
+    baseline = _key(40)
+    assert discovery.unfinished_task_ids(tmp_path) == [baseline]
+    scanned = _watch_ledger_enumerations(tmp_path, monkeypatch)
+    state = _state(day, 41)
+    state.parent.mkdir(parents=True)
+    started = _key(41)
+    _write(state, started, "RUNNING")
+    _write(links / f"{started}.json", started, "active", task_path=str(state.parent.parent))
+    assert discovery.unfinished_task_ids(tmp_path) == [started, baseline]
+    assert scanned == []
+
+
+def test_two_located_links_in_one_owner_keep_the_live_candidate(tmp_path, monkeypatch):
+    day, links = _roots(tmp_path)
+    task_id = "transferred"
+    ready, pending = day / "published", day / "in-flight"
+    for workspace in (ready, pending):
+        (workspace / "work").mkdir(parents=True)
+    _write(ready / "work/state.json", task_id, "RUNNING")
+    workspaces = links.parents[2]
+    for name, workspace in (("one", ready), ("two", pending)):
+        folder = workspaces / name / "conversations/tasks"
+        folder.mkdir(parents=True)
+        _write(folder / f"{task_id}.json", task_id, "active", task_path=str(workspace))
+    scanned = _watch_ledger_enumerations(tmp_path, monkeypatch)
+    assert discovery.unfinished_task_ids(tmp_path) == [task_id]
+    assert scanned == []
