@@ -48,7 +48,11 @@ def test_full_process_and_file_policy_share_other_owner_source_protection(protec
     result = projection(p, platform)
     for target in (other.source, other.control.parent):
         if platform == "linux":
-            assert any(flag == "--ro-bind" and result[i + 1] == str(target) for i, flag in enumerate(result)), target
+            from agent_py_agent.tests.test_agents_source_mount_order import view
+
+            assert view(result, target) == ("--tmpfs", None, p.root / "owners")
+            assert str(target) not in result
+            assert view(result, p.source)[0] == "--ro-bind"
         else:
             assert f"(literal {json.dumps(str(target))})" in result, target
     assert other.source.read_bytes() == other.before

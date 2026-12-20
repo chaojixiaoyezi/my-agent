@@ -119,7 +119,9 @@ def test_scoped_feishu_keeps_own_cas_and_ignores_other_owner_changes(layout):
     assert target in paths and root.parent / "outside.md" not in paths
 
 
-def test_full_snapshot_is_sparse_but_linux_keeps_concrete_mounts(layout):
+def test_full_snapshot_is_sparse_and_linux_hides_peer_sources(layout):
+    from agent_py_agent.tests.test_agents_source_mount_order import view
+
     root, main, peer = layout
     other = peer.with_name("person00000")
     custom = other / "workspace.rules"
@@ -127,8 +129,10 @@ def test_full_snapshot_is_sparse_but_linux_keeps_concrete_mounts(layout):
     paths = policy.persona_process_protected_paths(main, all_owners=True)
     assert custom in paths and main / "SOUL.md" in paths and peer / "SOUL.md" not in paths
     argv = build_bwrap_argv(SandboxSpec(main, main, full_access=True, bwrap_path="/fake/bwrap"))
-    bound = {argv[i + 1] for i, arg in enumerate(argv) if arg == "--ro-bind"}
-    assert {str(custom), *(str(peer / name) for name in ("SOUL.md", "USER.md", "AGENTS.md", "persona"))} <= bound
+    for target in (custom, *(peer / name for name in ("SOUL.md", "USER.md", "AGENTS.md", "persona"))):
+        assert view(argv, target) == ("--tmpfs", None, root / "owners")
+        assert str(target) not in argv
+    assert view(argv, main / "SOUL.md")[0] == "--ro-bind"
 
 
 @pytest.mark.parametrize("mode", ["plain", "compact", "foreground"])

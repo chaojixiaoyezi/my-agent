@@ -148,7 +148,7 @@ def test_host_paths_enumerate_once_and_refresh(tmp_path, monkeypatch):
 
 
 # LLM: 替换沙箱argv构建而非权限投影，观察实际shell准备阶段枚举次数。
-# 函数用途: 验证Full Access一次准备只生成一份owner投影。
+# 函数用途: 两个平台的全权命令只需要当前用户的具体保护路径。
 def test_shell_prepares_host_paths_once(tmp_path, monkeypatch):
     from agent_py_agent.agent import path_access_policy as policy
     from agent_py_agent.agent.attempt import sandbox
@@ -178,8 +178,10 @@ def test_shell_prepares_host_paths_once(tmp_path, monkeypatch):
     assert specs[-1].protected_write_patterns and main / "config" not in specs[-1].protected_write_paths
     monkeypatch.setattr(sys, "platform", "linux")
     shell._sandbox_exec("true", main, None, main)
-    assert calls == [tmp_path]
+    assert calls == []
     assert main / "config" in specs[-1].protected_write_paths
+    assert tmp_path / "config" in specs[-1].protected_write_paths
+    assert main / "data/private_interactions" in specs[-1].hidden_paths
 
 
 # LLM: 不运行shell；只创建本测试拥有的两条真实管道，调用方负责关闭写端。

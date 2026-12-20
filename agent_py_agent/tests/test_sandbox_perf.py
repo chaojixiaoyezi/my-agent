@@ -48,7 +48,11 @@ def test_multi_owner_build_is_fast_and_compact(multi_owner_spec):
     mounts = sandbox._mount_snapshot(argv)
     for hidden in spec.hidden_paths:
         mount = sandbox._effective_mount(hidden, mounts)
-        assert mount.source is None and mount.arguments == ('--tmpfs', str(hidden), '--remount-ro', str(hidden))
+        assert mount.source is None and not mount.writable
+        if hidden.is_relative_to(spec.owner_home):
+            assert mount.arguments == ('--tmpfs', str(hidden), '--remount-ro', str(hidden))
+        else:
+            assert mount.target == spec.owner_home.parents[1] and mount.arguments[0] == '--tmpfs'
     for protected in spec.read_only_paths:
         if protected.exists():
             assert not sandbox._effective_mount(protected, mounts).writable
@@ -57,15 +61,20 @@ def test_multi_owner_build_is_fast_and_compact(multi_owner_spec):
     for data in homes:
         for name in ('AGENTS.md', 'persona'):
             path = data.parent / name
-            assert sandbox._effective_mount(path, mounts).arguments == ('--ro-bind', str(path), str(path))
-        assert sandbox._effective_mount(data.parent / 'business.txt', mounts).writable
+            mount = sandbox._effective_mount(path, mounts)
+            if data.parent == spec.owner_home:
+                assert mount.arguments == ('--ro-bind', str(path), str(path))
+            else:
+                assert mount.source is None and str(path) not in argv
+        business = sandbox._effective_mount(data.parent / 'business.txt', mounts)
+        assert business.writable == (data.parent == spec.owner_home)
+        assert (business.source is None) == (data.parent != spec.owner_home)
     assert argv[-2:] == ['--chdir', str(spec.workspace)] and '--share-net' in argv
     assert elapsed < .5, f'build_bwrap_argv used {elapsed:.6f}s CPU ({wall_elapsed:.6f}s wall)'
-    # 隐藏根随宿主声明增长，每根必须有tmpfs+remount-ro四项，不能为旧总数删保护。
-    # 将必需遮罩单独计费，其余构参仍有固定500项上限，并禁止重复目标消耗预算。
+    # 只允许一层用户容器和本人托管目录的遮罩，不能为其他用户逐户增加预算。
     targets = [mount.target for mount in mounts]
     assert len(targets) == len(set(targets)), 'redundant mount targets'
-    non_mask_arguments = len(argv) - 4 * len(spec.hidden_paths)
+    non_mask_arguments = len(argv) - 4 * (1 + len(HOST_MANAGED_OWNER_STORE_PARTS))
     assert non_mask_arguments < 500, f'{non_mask_arguments} non-mask arguments ({len(argv)} total)'
 
 

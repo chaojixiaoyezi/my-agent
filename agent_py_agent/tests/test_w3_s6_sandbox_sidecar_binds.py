@@ -175,7 +175,11 @@ def test_multi_owner_wall_invariants_hold_with_and_without_sidecars(tmp_path, mo
         # 隐藏区仍是最终只读空目录，所有现存受保护文件（含侧车）在沙箱里仍不可写。
         for path in hidden:
             mount = sandbox._effective_mount(path, mounts)
-            assert mount.source is None and mount.arguments == ("--tmpfs", str(path), "--remount-ro", str(path))
+            assert mount.source is None and not mount.writable
+            if spec.full_access and not path.is_relative_to(main):
+                assert mount.target == root / "owners" and mount.arguments[0] == "--tmpfs"
+            else:
+                assert mount.arguments == ("--tmpfs", str(path), "--remount-ro", str(path))
         for path in read_only:
             if path.exists():
                 assert not sandbox._effective_mount(path, mounts).writable, (options, path)
