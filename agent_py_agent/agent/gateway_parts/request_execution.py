@@ -804,7 +804,8 @@ def _execute_gateway_conversation_turn_steps(
         observer(thread)
         if conversation.compact_source is not None:
             observer.compact_recovery = gateway_compact_recovery.prepare_gateway_compact_recovery(
-                context, conversation, force=False, trigger_source=COMPACT_TRIGGER_PREFLIGHT)
+                context, conversation, force=False, trigger_source=COMPACT_TRIGGER_PREFLIGHT,
+                reload_checkpoint=partial(_load_refused_compact_checkpoint, context, prompt))
     if not delegated_read_only:
         reset_goal_progress_fuse(getattr(context.agent, "conversation_store", None), conversation.thread_id)
         if conversation.thread_id and not request.get("system_task") and request.get("source") != "plugin":
@@ -1169,6 +1170,16 @@ def _run_gateway_turn_with_conversation_compact_steps(
     )
 
 
+# 对已确认拒绝的重建沿用原会话就绪与历史覆盖检查。
+def _load_refused_compact_checkpoint(context, prompt):
+    load = request_context.GatewayConversationLoadRequest(context.agent, context.request, context.request_id,
+                                                         prompt, context.on_chunk, defer_compact=True)
+    current = request_context.gateway_conversation_context(load)
+    _require_gateway_conversation_ready(context.request, current)
+    _require_gateway_history_coverage(context, current, deferred=False)
+    return current
+
+
 # LLM: 有宿主时transcript或活动工具都只刷新来源，下一真实render/select才计量和CAS；无宿主不能粗估压活动归档。
 # 每次overflow清前一恢复载体，不借持久结果重建展示选择；唯一产品调用方始终提供observer。
 # 触发来源从 run_params.compact_trigger_source（调用方按溢出结果的 runtime_source 写入）透传给恢复宿主。
@@ -1222,6 +1233,7 @@ def _gateway_compact_overflowing_turn(
 
         observer.compact_recovery = prepare_gateway_compact_recovery(
             context, refreshed, trigger_source=str(getattr(run_params, "compact_trigger_source", "") or ""),
+            reload_checkpoint=partial(_load_refused_compact_checkpoint, context, prompt),
             force=prior_uncommitted or str(getattr(run_params, "compact_trigger_source", "") or "") != COMPACT_TRIGGER_PREFLIGHT,
         )
         return refreshed

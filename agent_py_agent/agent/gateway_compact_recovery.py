@@ -22,7 +22,7 @@ from .gateway_parts.stream_writer import publish_gateway_compact_boundary
 # LLM: 初次自动准备和原overflow入口共用；作用域绑定准确agent/request/thread，摘要和child不能消费Gateway来源。
 #   trigger_source 是调用方给出的结构化触发来源（compact_progress.COMPACT_TRIGGER_*），只透传到压缩进度事件。
 # 函数用途: 为一次Gateway恢复组装原历史投影和成功边界回调，公共恢复器负责实际提交。
-def prepare_gateway_compact_recovery(context, conversation, *, force=True, trigger_source=""):
+def prepare_gateway_compact_recovery(context, conversation, *, reload_checkpoint=None, force=True, trigger_source=""):
     # LLM: 匹配结构化身份，不从提示正文认领来源，task_local保持独立。
     # 函数用途: 把完整恢复限制到当前Gateway请求。
     def matches(params):
@@ -39,7 +39,28 @@ def prepare_gateway_compact_recovery(context, conversation, *, force=True, trigg
             context.on_chunk, store=context.agent.conversation_store, thread=conversation.compact_source.thread,
         ), on_commit=partial(publish_gateway_compact_boundary, context.on_chunk), force=force,
         trigger_source=str(trigger_source or ""),
+        rebuild_refused=partial(_rebuild_refused_checkpoint, context, reload_checkpoint) if reload_checkpoint is not None else None,
     )
+
+
+def _rebuild_refused_checkpoint(context, reload_checkpoint, params, frozen, advanced):
+    # 沿 Gateway 原 owner、范围与历史入口读取；不重跑回合或任何工具。
+    fresh = reload_checkpoint()
+    application = fresh.compact_context
+    if (application is None or fresh.compact_source is None or application.scope != params.compact_context.scope
+            or application.thread_id != advanced.thread_id or (application.view.generation, application.view.checkpoint_id)
+            != (advanced.compact_generation, advanced.compact_checkpoint_id)):
+        raise ConversationCompactError("无法按本次拒绝核实最新会话来源；保留原记录，未重发。",
+                                       code="COMPACT_SOURCE_CHANGED")
+    current, request = replace_recovery_history(
+        params, frozen, history_seed=request_prompt.gateway_conversation_history_seed(fresh),
+        injection=request_prompt._conversation_prompt_section(fresh), injection_index=len(context.request.get("inject", [])),
+        compact_context=fresh.compact_context,
+    )
+    projection = project_tool_loop_request(request)
+    if projection.status != "ready":
+        raise ConversationCompactError("新检查点完整请求不可投影，未重发。", code="COMPACT_REQUEST_PROJECTION_UNKNOWN")
+    return CompactRecoveryMaterial(fresh, current, request, projection)
 
 
 # LLM: 候选保留行必须完整投影给容量门，不套展示窗口；只改已有注入位置和同scope视图，CAS前不发布。
