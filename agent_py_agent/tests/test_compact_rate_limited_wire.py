@@ -181,7 +181,8 @@ def test_received_compact_post_obeys_real_http_outcome(tmp_path, monkeypatch, ou
                 result = request_execution._run_gateway_ask(fixture.context)
                 assert result.response == "资料整理完成。"
                 assert len(posted) == 3 and posted[1] == posted[2]
-                assert len(waits) == 1
+                # 超时/截止走供应商超时续发：本身已经等满了超时，不再经过瞬时退避钩子。
+                assert len(waits) == (0 if outcome in ("timeout", "deadline") else 1)
         finally:
             server.shutdown()
             thread.join()
