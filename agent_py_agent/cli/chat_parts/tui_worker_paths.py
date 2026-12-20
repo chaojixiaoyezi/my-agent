@@ -311,8 +311,15 @@ def _gateway_outcome(ctx: Any, response: dict[str, Any]) -> tuple[str, bool, Tui
                 + str(response.get("prompt") or "")
                 + "\n===== RESPONSE ====="
             )
-    work_pending = response.get("status") == "work_pending"
-    if not response.get("ok") and not work_pending:
+    unfinished = (
+        response.get("status") == "work_pending"
+        or response.get("turn_end_reason") == "unfinished"
+        or (
+            response.get("runtime_status") == "unfinished"
+            and response.get("runtime_source") == "foreground_supply"
+        )
+    )
+    if not response.get("ok") and not unfinished:
         from ...agent.gateway_parts.request_errors import gateway_model_response_error_projection
 
         error = _format_gateway_client_failure(response)
@@ -323,11 +330,11 @@ def _gateway_outcome(ctx: Any, response: dict[str, Any]) -> tuple[str, bool, Tui
     context_tokens = current_context_token_estimate(response)
     with ctx.cfg.state_lock:
         ctx.cfg.last_token_estimate_ref[0] = context_tokens
-    notice = "" if work_pending else _calm_turn_notices(response)
+    notice = "" if unfinished else _calm_turn_notices(response)
     summary = TuiTurnSummary(
         response_text=text,
-        ok=not work_pending,
-        work_pending=work_pending,
+        ok=not unfinished,
+        work_pending=unfinished,
         error="",
         notice=notice,
         context_tokens=context_tokens,

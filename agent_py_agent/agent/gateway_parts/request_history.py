@@ -264,10 +264,14 @@ def persist_gateway_assistant_result(
     )
     if notices:
         channel_delivery["host_notices"] = list(notices)
+    unfinished_supply = (
+        getattr(result, "runtime_status", "") == "unfinished"
+        and getattr(result, "runtime_source", "") == "foreground_supply"
+    )
     assistant_turn = GatewayAssistantTurn(
         native_messages=getattr(result, "canonical_native_messages", None),
         end_reason=result_turn_end_reason(result),
-        gateway_status=outcome["status"],
+        gateway_status="work_pending" if unfinished_supply else outcome["status"],
         display_snapshot=context.on_chunk.prepare_display_history() if isinstance(context.on_chunk, BufferedChunkStreamWriter) else None,
         host_notices=notices,
     )
