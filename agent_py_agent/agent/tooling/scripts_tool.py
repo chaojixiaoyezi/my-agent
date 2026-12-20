@@ -747,7 +747,7 @@ class ScriptRunResult:
 def _declared_origins(desc_payload: dict[str, Any], *, include_endpoint: bool = False) -> list[str]:
     from ..user_space.task_credentials import credential_origin
 
-    raw_targets = (desc_payload.get("descriptor") or desc_payload).get("access_targets") or ()
+    raw_targets = desc_payload["access_targets"]
     declared: list[str] = []
     for tgt in raw_targets:
         url_candidate = ""
@@ -903,6 +903,20 @@ def _format_credential_prestart_error(
         code = classified["error_code"]
         classified["next_action"] = "请由本人核对卡片，再用 schedule update 重新绑定 credential_targets。"
         msg = f"凭据目标 {target_label}：{classified['message']} {classified['next_action']}"
+    elif reason in ("target_not_granted", "binding_invalid"):
+        code = classified["error_code"]
+        cred_ref = ""
+        if space["binding_source"] == "reference" and failed_target:
+            from ..user_space.task_credential_groups import (
+                parse_credential_target,
+                task_denial_notice,
+            )
+
+            kind, target = parse_credential_target(failed_target)
+            classified["message"], space = task_denial_notice(target, binding_source="script", target_kind=kind)
+            classified["next_action"] = space["next_action"]
+        target_label = space.get("target", "")
+        msg = classified["message"]
     elif reason == "missing":
         code = "CREDENTIAL_NOT_FOUND"
         label = target_label or "<未指定目标>"
@@ -1015,6 +1029,37 @@ def _read_run_definition(active_store, resolved_home, resolved_ws, script_id):
         return _prestart_error("TOOL_INVALID_ARGUMENTS", f'脚本 "{script_id}" 定义无效：{exc}。脚本未启动，请修正定义。')
 
 
+def _subagent_script_binding(raw_refs, sites, targets, credential_use):
+    """同一声明的别名与站点只选一次。没有稳定名字时保留脚本的精确引用。"""
+    from ..user_space.task_credential_groups import (
+        invalid_task_binding,
+        parse_credential_target,
+        target_not_granted,
+    )
+
+    if len(raw_refs) == 1:
+        binding = raw_refs[0]
+        if binding.get("alias"):
+            return [binding["alias"]], None
+        if len(sites) == 1:
+            return [sites[0]], None
+    elif targets:
+        # 明确选了已声明的目标时，仍由解析和实际消费逐项核权，不要求同时使用脚本的其他绑定。
+        declared = {item["alias"].strip().lower() for item in raw_refs if item.get("alias")} | set(sites)
+        if all(parse_credential_target(target)[1] in declared for target in targets):
+            return targets, None
+    # 精确引用只能在宿主使用。诊断只取脚本自身声明的卡片，不能用访问站点的顺序猜测对应关系。
+    bindings = credential_use.script_binding_targets(raw_refs)
+    for item in bindings:
+        if not item["granted_to_task"]:
+            kind, target = parse_credential_target(item["target"])
+            raise target_not_granted(target, binding_source="script", target_kind=kind, targets=bindings)
+    if len(raw_refs) == 1:
+        # 原卡已获授权，轮换后的实际卡仍可能被拒。租约保留精确引用和同源站点。
+        return [bindings[0]["target"]], raw_refs[0]["credential_ref"]
+    raise invalid_task_binding("脚本声明了多份凭据，本次无法确定所需的绑定组合", binding_source="script", targets=bindings)
+
+
 def execute_fixed_script(
     *,
     owner_home: Path,
@@ -1034,7 +1079,10 @@ def execute_fixed_script(
 ) -> tuple[ScriptRunResult, dict[str, object]]:
     """执行固定脚本并返回 (ScriptRunResult, 扩展回执字典)。"""
     from ..assets.delivery_contracts import AssetDisabledError
-    from ..user_space.task_credential_groups import resolve_execution_credential
+    from ..user_space.task_credential_groups import (
+        invalid_task_binding,
+        resolve_execution_credential,
+    )
     from ..user_space.task_credential_storage import CredentialInputError
     from ..workflows.datasource_runtime import run_bound_script
     from ..workflows.models import payload
@@ -1156,13 +1204,19 @@ def execute_fixed_script(
     resolutions: list[dict[str, object]] = []
     current_target = ""
     try:
+        raw_refs = old["credential_refs"]
+        bound_child = (bool(raw_refs) and not offline_test and (credential_targets is None or bool(targets))
+                       and credential_use is not None and credential_use.is_subagent)
+        sites = _declared_origins(old, include_endpoint=True) if targets or bound_child else []
+        if bound_child:
+            targets, explicit_credential_ref = _subagent_script_binding(raw_refs, sites, targets, credential_use)
         if explicit_credential_ref:
             if callable(authority_check):
                 authority_check()
             declared_origins = tuple(dict.fromkeys(_declared_origins(old)))
             lease_entries.append(
                 (
-                    "",
+                    targets[0] if bound_child else "",
                     ScriptCredentialLease(
                         credential_ref=str(explicit_credential_ref),
                         credential_use=credential_use,
@@ -1178,17 +1232,20 @@ def execute_fixed_script(
             # 旧脚本声明过凭据或访问站点时，显式传入的凭据也只能是声明过的（新脚本未声明，不受限）；
             #   按站点或别名命中的轮换新凭据照旧放行。
             declared_origins = tuple(dict.fromkeys(_declared_origins(old)))
-            raw_refs = (old.get("descriptor") or old).get("credential_refs") or ()
             declared_refs = {str(item.get("credential_ref")).strip() for item in raw_refs
                              if isinstance(item, dict) and str(item.get("credential_ref") or "").strip()}
             declared_aliases = {str(item.get("alias")).strip().lower() for item in raw_refs
                                 if isinstance(item, dict) and item.get("alias")}
-            declared_sites = set(_declared_origins(old, include_endpoint=True))
+            declared_sites = set(sites)
             for tgt in targets:
                 current_target = tgt
-                selection = credential_use.resolve_space_target(tgt, consumer="shell")
-                facts = _execution_facts(selection, tgt, auto=False)
+                selection = credential_use.resolve_space_target(
+                    tgt, consumer="shell", binding_source="script" if bound_child else "explicit",
+                )
+                facts = _execution_facts(selection, tgt, auto=credential_targets is None)
                 resolutions.append(facts)
+                if bound_child and declared_sites and facts["origin"] not in declared_sites:
+                    raise invalid_task_binding("凭据与脚本声明的站点不一致", binding_source="script")
                 if declared_refs and facts["credential_ref"] not in declared_refs and not (
                         facts["origin"] in declared_sites
                         or (facts["alias"] and facts["alias"].strip().lower() in declared_aliases)):
@@ -1213,7 +1270,6 @@ def execute_fixed_script(
                 )
         elif credential_targets is None and not offline_test:
             # 只有省略参数的旧调用可自动选卡；显式空列表表示本轮不使用凭据。
-            raw_refs = (old.get("descriptor") or old).get("credential_refs") or ()
             if raw_refs and credential_use is not None and callable(getattr(credential_use, "resolve_space_target", None)):
                 if callable(authority_check):
                     authority_check()

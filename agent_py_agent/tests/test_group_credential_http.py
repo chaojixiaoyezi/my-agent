@@ -173,11 +173,13 @@ def test_disabling_group_sharing_rejects_old_card_submission_but_cancel_works(tm
     assert resolve_private_interaction(ctx.agent, body, channel='feishu', actor_id='ou_actor_b')['ok']
 
 
-@pytest.mark.parametrize('child', [False, True])
-def test_monitor_and_its_child_reuse_group_key_from_different_original_task(tmp_path, child):
+@pytest.mark.parametrize(('child', 'granted'), [(False, False), (True, True), (True, False)])
+def test_monitor_reuses_group_key_but_child_needs_declared_target(tmp_path, child, granted):
     from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
     from agent_py_agent.agent.conversation.host_actor import background_host_actor
     from agent_py_agent.agent.scheduler.service import SchedulerService
+    from agent_py_agent.agent.scheduler.tool import ScheduleTool
+    from agent_py_agent.agent.user_space.task_credential_storage import CredentialInputError
     from agent_py_agent.tests._credential_test_helpers import _scheduled_execution
     from agent_py_agent.tests.test_im_credentials_security_matrix import _child
 
@@ -185,6 +187,10 @@ def test_monitor_and_its_child_reuse_group_key_from_different_original_task(tmp_
     shared = _issue(ctx)
     _switch_actor(ctx, 'ou_actor_c')
     job = _scheduled_execution(ctx.agent)
+    if granted:
+        update = ScheduleTool(ctx.agent).execute({
+            'action': 'update', 'job_id': job, 'credential_targets': ['https://example.com']})
+        assert update.ok, update.output
     run = ctx.agent.scheduler_repository.reserve_manual_run(job)
     service = SchedulerService(ctx.agent.scheduler_repository, conversation_store=ctx.agent.conversation_store)
     service.enqueue_ready_runs(now=run['dispatch_after'] + 1)
@@ -197,6 +203,12 @@ def test_monitor_and_its_child_reuse_group_key_from_different_original_task(tmp_
         host_channel_actor=background_host_actor(ctx.agent, signal.thread_id, run['run_id']))
     if child:
         _child(ctx.agent)
+    if child and not granted:
+        with pytest.raises(CredentialInputError) as denied:
+            _fetch(ctx, shared)
+        assert denied.value.code == 'CREDENTIAL_NOT_AUTHORIZED'
+        assert denied.value.diagnostic['granted_to_task'] is False
+        return
     result, _secrets, calls = _fetch(ctx, shared)
     assert len(calls) == 1 and result.credential_selection['effective_credential_ref'] == shared
     assert calls[0].headers['Authorization'] == 'Bearer SyntheticGroupSecret-ou_actor_a'

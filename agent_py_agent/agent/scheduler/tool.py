@@ -609,7 +609,7 @@ class ScheduleTool(BaseTool):
                 return _monitor_write_success(self.agent, repository, action, job, change.description,
                                               warn=asset_input["present"], cleared=receipt.get('credential_targets_cleared', False),
                                               credential_report=asset_input.get("credential_report"))
-        return _success(action, {"job": _job_projection(job)})
+        return _success(action, {"job": _job_projection(job, agent=self.agent)})
 
     # LLM: 原 tool actor 与命令共用控制服务；不可从参数替换收件人、身份或取消范围，仍由原 job CAS 验证。
     # 函数用途: 执行删除、当前取消、恢复核对和未来通知接管，返回原账本准确事实。
@@ -624,9 +624,9 @@ class ScheduleTool(BaseTool):
             handler = delete_monitor if action == 'delete' else cancel_monitor
             facts = handler(self.agent, repository, job_id, expected_version, actor=actor,
                 host_foreground_interactive=self._foreground_admin())
-            return _success(action, {**facts, 'job': _job_projection(facts['job'])})
+            return _success(action, {**facts, 'job': _job_projection(facts['job'], agent=self.agent)})
         job = takeover_notifications(self.agent, repository, job_id, expected_version, actor)
-        return _success(action, {'job': _job_projection(job)})
+        return _success(action, {'job': _job_projection(job, agent=self.agent)})
 
     # LLM: 锁外事件证明与锁内群授权仍守原门；job source沿原ExecutionOrigin/typed actor规范，工作任务编号仅作原执行审计。
     # 函数用途: 保存原聊天来源与后台位置，认证目标在创建线程前验证；非法策略不留下空后台线程。
@@ -1038,7 +1038,7 @@ def _lookup_monitor(agent, repository, action, params, metadata_only):
 
     active_runs, run_errors = repository.active_runs_by_job()
     detail = _with_monitor_detail(repository, job, _job_projection(
-        job, metadata_only=metadata_only, active_run=active_runs.get(str(job["job_id"])),
+        job, agent=agent, metadata_only=metadata_only, active_run=active_runs.get(str(job["job_id"])),
     ), include_history=True, metadata_only=metadata_only)
     if not metadata_only:
         from .monitor_attention import open_occurrences
@@ -1236,7 +1236,7 @@ def _with_monitor_detail(repository, job: dict[str, object], projection: dict[st
 # 函数用途: 生成 create/update 成功回执（含描述字段与非阻断 warnings）。
 def _monitor_write_success(agent, repository, action: str, job: dict[str, object], description, *, warn: bool,
                            cleared: bool = False, credential_report=None) -> ToolHandlerOutcome:
-    projection = _with_monitor_detail(repository, job, _job_projection(job), include_history=False)
+    projection = _with_monitor_detail(repository, job, _job_projection(job, agent=agent), include_history=False)
     payload: dict[str, object] = {"job": projection, "settings_summary": _settings_summary(agent, job)}
     if cleared:
         payload["credential_targets_cleared"] = True
@@ -1245,7 +1245,7 @@ def _monitor_write_success(agent, repository, action: str, job: dict[str, object
         warnings = monitor_reference_warnings(agent, job, projection.get("description") or description or "")
         if warnings:
             payload["warnings"] = warnings
-    if credential_report is not None:
+    if credential_report is not None and "credential_targets" in projection:
         payload["credential_targets"] = _credential_report(credential_report, job)
     return _success(action, payload)
 
@@ -1336,9 +1336,11 @@ def _notice_destination_text(agent, delivery):
 def _job_projection(
     job: dict[str, object],
     *,
+    agent,
     active_run: dict[str, object] | None = None,
     metadata_only: bool = False,
 ) -> dict[str, object]:
+    from ..runtime_context import is_main_agent_run
     from .policy import normalize_policy
 
     rules = job.get("rules") or []
@@ -1388,7 +1390,8 @@ def _job_projection(
     pre_script = str(job.get("pre_script") or "").strip() or None
     payload["pre_script"] = pre_script
     payload["pre_script_inputs"] = deepcopy(job.get("pre_script_inputs") or {}) if pre_script else None
-    if "credential_targets" in job:
+    # 监控详情是可编辑的最新配置，子执行只能从当轮冻结快照发现目标。
+    if "credential_targets" in job and (not job["credential_targets"] or is_main_agent_run(agent, agent._current_run_params)):
         payload["credential_targets"] = list(job["credential_targets"])
     if job.get("execution_target") is not None:
         payload["execution_target"] = job.get("execution_target")
@@ -1574,15 +1577,26 @@ def _run_projection(run: dict[str, object], *, metadata_only: bool = False) -> d
 def _prepare_credential_targets(agent, targets, *, pin_cards):
     """卡片只能在创建或显式改绑时选择，不能把晚到的卡片当成原授权。"""
     from ..assets.asset_dependents import unattended_run
-    from ..user_space.task_credential_groups import select_space_credential, space_credential_error
+    from ..conversation.tool_approval_scope import tool_approval_scope
+    from ..runtime_context import is_main_agent_run
+    from ..user_space.task_credential_groups import (
+        select_space_credential,
+        space_credential_error,
+        subagent_credential_scope,
+    )
     from ..user_space.task_credential_storage import CredentialInputError
 
-    if pin_cards and targets and unattended_run(getattr(agent, "_current_run_params", None)):
+    current = agent._current_run_params if targets else None
+    if pin_cards and targets and unattended_run(current):
         raise MonitorAssetInputError("CREDENTIAL_NOT_AUTHORIZED", "后台轮次不能绑定凭据，监控未修改。请由本人在原会话确认绑定。")
     report, bindings = {}, {}
+    scope = grant = None
+    if targets and not is_main_agent_run(agent, current):
+        scope = tool_approval_scope(agent, current.run_id)
+        grant = subagent_credential_scope(agent, scope)
     for target in targets:
         try:
-            selection = select_space_credential(agent, target, notify_expiry=False)
+            selection = select_space_credential(agent, target, notify_expiry=False, scope=scope, task_scope=grant)
         except CredentialInputError as exc:
             report[target] = {"target": target, "status": "unavailable", "message": str(exc)}
             continue
@@ -1590,6 +1604,10 @@ def _prepare_credential_targets(agent, targets, *, pin_cards):
             report[target] = {"target": target, "status": "unavailable",
                               "message": f"当前无法核验空间凭据（{type(exc).__name__}），请稍后重新绑定。"}
             continue
+        if selection.status == "not_granted":
+            raise MonitorAssetInputError(
+                "CREDENTIAL_NOT_AUTHORIZED", f"当前子任务未获授权使用 {target}，监控未修改。请原发起人在原聊天中确认绑定。",
+            )
         item = {"target": target, "status": selection.status, "credential_ref": selection.credential_ref,
                 "selection_reason": selection.reason}
         if selection.status != "selected":

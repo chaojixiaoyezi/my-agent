@@ -518,9 +518,13 @@ class _WebFetchRequest:
 def _credential_input_error_next_action(exc: CredentialInputError) -> str:
     effect = str(exc.effect_outcome or "not_started")
     code = str(exc.code or "CREDENTIAL_INPUT_UNAVAILABLE")
+    if exc.diagnostic.get("reason") == "target_not_granted":
+        return exc.diagnostic["next_action"]
+    if code == "CREDENTIAL_TASK_NOT_ACTIVE":
+        return str(exc)
     if code == "TOOL_INVALID_ARGUMENTS":
         return f"本次 HTTP 请求未发送（effect_outcome={effect}）；请修正 credential_ref 或目标 URL 参数后再试。"
-    if code in {"CREDENTIAL_NOT_AUTHORIZED", "CREDENTIAL_BINDING_INVALID", "CREDENTIAL_TASK_NOT_ACTIVE"}:
+    if code in {"CREDENTIAL_NOT_AUTHORIZED", "CREDENTIAL_BINDING_INVALID"}:
         return (
             f"本次 HTTP 请求状态 effect_outcome={effect}；请在原授权会话由本人发起调用，"
             "或用 request_credentials(operation=\"find\", url=\"...\") 核实当前可用引用，禁止盲目原样重试。"
@@ -611,7 +615,10 @@ def _execute_single_request(
     credential_use: object | None = None,
 ) -> ToolHandlerOutcome:
     # 自动匹配必须在缓存判断之前：命中空间凭据的请求带 credential_ref，绝不读写公共缓存。
-    request = _with_space_credential(tool, request, credential_use)
+    try:
+        request = _with_space_credential(tool, request, credential_use)
+    except CredentialInputError as exc:
+        return _credential_input_error_outcome(exc)
     cache_key = request.method == "GET" and not request.headers and request.body_text is None and not request.credential_ref
     cached = _cache_get(tool, request.url, request.fmt) if cache_key and not request.refresh else None
     cache_hit = cached is not None

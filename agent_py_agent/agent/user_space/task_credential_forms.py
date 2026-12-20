@@ -242,6 +242,7 @@ def assert_credential_reissue_scope(agent, row, scope):
     from ..conversation.im_tool_approval import approval_recipient
     from ..conversation.tool_approval_scope import tool_approval_scope_is_current
     from .owner_resolver import owner_identity_from_config
+    from .task_credential_groups import require_task_reference
 
     if not row:
         raise CredentialValidationError('待更新的凭据不存在，请用 operation=list 核对 credential_ref。')
@@ -269,6 +270,7 @@ def assert_credential_reissue_scope(agent, row, scope):
         if current_error or current is None:
             raise CredentialValidationError('凭据重发不属于原会话，请在有效会话更新该 credential_ref。')
     assert_credential_record_signature(agent, row)
+    require_task_reference(agent, scope, row)
 
 
 def valid_browser_consumer_binding(value: object) -> bool:
@@ -348,7 +350,7 @@ def share_credential(agent, reference):
         tool_approval_scope_is_current,
     )
     from .interaction_refs import sign_interaction_reference
-    from .task_credential_groups import group_credential_access
+    from .task_credential_groups import group_credential_access, require_task_reference
     from .task_credentials import (
         _assert_credential_unchanged,
         _credential_mutation,
@@ -367,6 +369,7 @@ def share_credential(agent, reference):
     if observed.get('status') != 'ready' or observed.get('presentation', {}).get('kind') != 'group':
         raise CredentialValidationError('只有已保存的原群卡凭据可供本群共享，请核对 credential_ref。')
     assert_credential_record_signature(agent, observed)
+    require_task_reference(agent, scope, observed)
     group_credential_access(agent, {**observed, 'access_scope': 'group'}, scope, operation='share')
     import base64
     import json

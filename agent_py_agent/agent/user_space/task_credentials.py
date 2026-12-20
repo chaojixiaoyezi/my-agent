@@ -1088,9 +1088,7 @@ def authorized_credential_material(
             ) from None
         lookup_url = target_url if consumer != 'shell' else (initial_row.get('origin') or '')
         try:
-            if initial_row.get('access_scope') != 'group':
-                _assert_credential_scope(agent, initial_row, scope, lookup_url, require_ready=False, operation='use')
-            elif not lookup_url:
+            if not lookup_url and initial_row.get('access_scope') == 'group':
                 group_credential_access(agent, initial_row, scope, operation='status')
                 raise CredentialInputError(
                     'CREDENTIAL_INPUT_UNAVAILABLE',
@@ -1099,14 +1097,14 @@ def authorized_credential_material(
                     effect_outcome='not_started',
                 )
             if not lookup_url:
+                _assert_credential_scope(agent, initial_row, scope, lookup_url, require_ready=False)
                 raise CredentialInputError(
                     'CREDENTIAL_INPUT_UNAVAILABLE',
                     '凭据尚未填写完成或缺少目标站点，不能使用。',
                     stage='credential_use',
                     effect_outcome='not_started',
                 )
-            observed = _credential_for_use(agent, reference, scope, lookup_url)
-            assert_credential_record_signature(agent, observed)
+            observed = _credential_for_verified_row(agent, initial_row, scope, lookup_url)
         except ValueError as exc:
             raise _map_credential_use_error(exc) from None
     if expected_generation is not None and observed.get('generation', 1) != expected_generation:
@@ -1240,9 +1238,21 @@ def credential_headers(agent,reference,url):
 # LLM: 调用方已核active scope；共享选择只在原group+准确origin内，返回当前实际row，不写alias、任务或凭据。
 # 函数用途: 让普通HTTP和来源请求复用同一凭据选择，原引用失效后仍遵循用户的本群择取规则。
 def _credential_for_use(agent, reference, scope, url):
+    from .task_credential_forms import assert_credential_record_signature
+
     row = read_credential_row(credential_path(agent.home_paths.owner_home_dir, reference), stage='credential_use')
+    assert_credential_record_signature(agent, row)
+    return _credential_for_verified_row(agent, row, scope, url)
+
+
+def _credential_for_verified_row(agent, initial_row, scope, url):
+    """显式引用先核原卡，再核轮换后的实际卡。HTTP 预检和所有材料消费共用此路径。"""
+    from .task_credential_groups import require_task_reference, resolve_group_credential
+
+    row = initial_row
     if row.get('access_scope') == 'group':
-        from .task_credential_groups import resolve_group_credential
+        # 群卡允许跟随同源轮换，不走要求旧卡仍有效的 group_credential_access(use)。
+        require_task_reference(agent, scope, row)
         row = resolve_group_credential(agent, row, scope, origin=credential_origin(url))
         if (row.get('owner') != asdict(owner_identity_from_config(agent.config))
                 or row.get('access_scope') != 'group' or row.get('origin') != credential_origin(url)
@@ -1254,9 +1264,12 @@ def _credential_for_use(agent, reference, scope, url):
         row = _resolve_owner_space_credential(agent, row, scope, credential_origin(url))
     else:
         _assert_credential_scope(agent, row, scope, url)
+    if row['reference'] != initial_row['reference']:
+        # 池选择只返回已验签记录。旧引用本身不能把授权转给另一任务的后继卡。
+        require_task_reference(agent, scope, row)
     import logging
     logging.getLogger(__name__).info('credential_selection requested_ref=%s effective_ref=%s access_scope=%s',
-        reference, row['credential_ref'], row.get('access_scope', 'task'))
+        initial_row['credential_ref'], row['credential_ref'], row.get('access_scope', 'task'))
     return row
 
 
@@ -1308,7 +1321,13 @@ def _assert_credential_scope(agent, row, scope, url, *, require_ready=True, oper
         raise CredentialValidationError('凭据不属于此调用或接口，credential_ref 对应的记录版本无效，请重新申请。')
     if require_ready and (row.get('verification_status') == 'rejected' or row.get('status')!='ready' or credential_ready_expired(row, now=time.time())):
         raise _CredentialUnavailableError('凭据未就绪、已过期或已撤销，请用 operation=status 核对 credential_ref。')
-    from .task_credential_groups import group_credential_access
+    from .task_credential_groups import group_credential_access, require_task_reference
+    if scope.agent_kind == 'subagent' and operation in ('use', 'status', 'revoke', 'configure'):
+        if operation != 'use':
+            from .task_credential_forms import assert_credential_record_signature
+
+            assert_credential_record_signature(agent, row)
+        require_task_reference(agent, scope, row)
     if group_credential_access(agent, row, scope, operation=operation):
         return
     if row.get('access_scope') == 'owner':
