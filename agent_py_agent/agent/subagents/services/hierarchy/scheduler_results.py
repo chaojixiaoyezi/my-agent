@@ -36,7 +36,6 @@ def limit_schedule_result(build: HierarchyResultBuildRequest, reason: str) -> Hi
         planned_count=len(request.child_specs),
         created_run_ids=[],
         items=planned_schedule_items(build),
-        quality_advice=build.quality_advice,
     )
 
 
@@ -57,7 +56,6 @@ def dry_schedule_result(build: HierarchyResultBuildRequest) -> HierarchySchedule
         planned_count=len(request.child_specs),
         created_run_ids=[],
         items=planned_schedule_items(build),
-        quality_advice=build.quality_advice,
     )
 
 
@@ -83,7 +81,6 @@ def applied_schedule_result(
         reused_run_ids=[item.id for item in reused],
         dispatch_run_ids=[item.id for item in dispatchable],
         items=[resolved_schedule_item(item) for item in resolutions],
-        quality_advice=build.quality_advice,
     )
 
 

@@ -9,6 +9,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..common.json_io import (
@@ -22,7 +23,19 @@ from ..common.owner_write_errors import SubagentCreationGuardBusy
 from ..concurrency.lock_order import LockLevel
 from ..user_space import mirror_creation_root
 
-_HELD_GUARDS = threading.local()
+
+@dataclass
+class _CreationExit:
+    pid: int
+    callbacks: list[Callable[[BaseException | None], None]] = field(default_factory=list)
+    witnesses: dict[Path, Callable[[BaseException | None], None]] = field(default_factory=dict)
+
+
+class _HeldGuards(threading.local):
+    exit_scope: _CreationExit | None = None
+
+
+_HELD_GUARDS = _HeldGuards()
 # 本进程创建锁代次表最多保留的锁路径条数；超出时只淘汰没有活动引用、最久未用的条目。
 _CREATION_GENERATION_MAX_ENTRIES = 1024
 # A18：锁路径 -> [代次, 活动引用数]。代次取自进程内单调序列，只在持锁事务真实写入后推进；
@@ -67,22 +80,22 @@ def holds_any_creation_guard() -> bool:
 
 
 def defer_until_creation_guards_exit(callback: Callable[[BaseException | None], None]) -> bool:
-    scope = getattr(_HELD_GUARDS, "exit_scope", None)
-    if scope is None or scope[0] != os.getpid() or not holds_any_creation_guard():
+    scope = _HELD_GUARDS.exit_scope
+    if scope is None or scope.pid != os.getpid() or not holds_any_creation_guard():
         return False
-    scope[1].append(callback)
+    scope.callbacks.append(callback)
     return True
 
 
 @contextmanager
 def _creation_guard_exit_scope():
-    current = getattr(_HELD_GUARDS, "exit_scope", None)
+    current = _HELD_GUARDS.exit_scope
     pid = os.getpid()
-    if current is not None and current[0] == pid:
+    if current is not None and current.pid == pid:
         yield
         return
-    callbacks = []
-    _HELD_GUARDS.exit_scope = (pid, callbacks)
+    scope = _CreationExit(pid)
+    _HELD_GUARDS.exit_scope = scope
     failure = None
     try:
         yield
@@ -92,7 +105,7 @@ def _creation_guard_exit_scope():
     finally:
         del _HELD_GUARDS.exit_scope
         primary = failure
-        for callback in callbacks:
+        for callback in itertools.chain(scope.witnesses.values(), scope.callbacks):
             try:
                 callback(primary)
             except Exception as exc:
@@ -134,13 +147,19 @@ def _unpin_generation(key: str) -> None:
             entry[1] -= 1
 
 
+def _mirror_creation_root(workspace, project, root, anchor, **facts):
+    scope = _HELD_GUARDS.exit_scope
+    witnesses = scope.witnesses if scope is not None and scope.pid == os.getpid() else None
+    mirror_creation_root(workspace, project, root, anchor, missing_witnesses=witnesses, **facts)
+
+
 # LLM: 代次 = 本进程代次值 + 逻辑代次锚点文件 (ino, mtime_ns, ctime_ns)；任一进程的持锁事务真实写入后退出前都原子替换
 #   逻辑锚点（绝不替换活跃 .lock），跨进程在 POSIX 与 Windows 上均可观测。只 stat，不创建文件；缺失记 None（尚无提交）。
 # 函数用途: 读取工作区子代理创建事务的当前代次。
 def creation_generation(workspace: str | Path, *, root_id: str = "") -> tuple:
     project = _guard_path(workspace)
     path = _root_guard_path(workspace, root_id) if root_id else project
-    mirror_creation_root(workspace, project, path if root_id else None, root_id)
+    _mirror_creation_root(workspace, project, path if root_id else None, root_id)
     with _CREATION_GENERATIONS_LOCK:
         local = _generation_entry_locked(str(path))[0]
     stamp = _guard_stamp(path)
@@ -250,12 +269,12 @@ def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True, _em
         try:
             # For an empty-root closeout observe the actual absence under this same exclusive
             # barrier. K7 still derives both heads from files in one operation; it grants nothing.
-            mirror_creation_root(workspace, path, observed, anchor, acquired=True)
+            _mirror_creation_root(workspace, path, observed, anchor, acquired=True)
             yield True if _empty_observation is not None else None
         finally:
             if _exit_guard(key, held, path):
                 write_private_json_file_atomic_unlocked(path.with_name(".creation-exclusive-generation.lock"), {})
-                mirror_creation_root(workspace, path, None, "", mutation=True)
+                _mirror_creation_root(workspace, path, None, "", mutation=True)
 
 
 @contextmanager
@@ -288,7 +307,7 @@ def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blockin
         _enter_guard(root_key, held)
         roots[workspace_key] = root_id
         try:
-            mirror_creation_root(workspace, workspace_path, root_path, root_id, acquired=True)
+            _mirror_creation_root(workspace, workspace_path, root_path, root_id, acquired=True)
             yield
         finally:
             del roots[workspace_key]
@@ -296,14 +315,14 @@ def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blockin
                 # _exit_guard 已原子发布 root_path 逻辑代次锚点；这里再发布聚合工作区代次锚点，
                 # 不触碰 .creation-exclusive-generation.lock，避免无关根被连带失效。
                 _bump_creation_generation(workspace_path)
-                mirror_creation_root(workspace, workspace_path, root_path, root_id, mutation=True)
+                _mirror_creation_root(workspace, workspace_path, root_path, root_id, mutation=True)
 
 
 def bind_creation_root_creator(workspace: str | Path, root_id: str, run_id: str, parent_id: str, *,
                                confirmed: bool = False) -> None:
     """Attach the actual prepared identity while the original root guard pins its reservation."""
     if root_id and active_creation_root(workspace) == root_id:
-        mirror_creation_root(workspace, _guard_path(workspace), _root_guard_path(workspace, root_id),
+        _mirror_creation_root(workspace, _guard_path(workspace), _root_guard_path(workspace, root_id),
                                   root_id, creator=(run_id, parent_id, confirmed), mutation=True)
 
 
@@ -339,7 +358,7 @@ def empty_closeout_barrier(workspace: str | Path, root_id: str, *, unused: Calla
 
 def creation_root_sidecars_exist(workspace: str | Path, root_id: str) -> bool:
     path = _root_guard_path(workspace, root_id)
-    mirror_creation_root(workspace, _guard_path(workspace), path, root_id)
+    _mirror_creation_root(workspace, _guard_path(workspace), path, root_id)
     return _root_sidecars_present(path)
 
 
@@ -366,7 +385,7 @@ def retire_subagent_creation_root(workspace: str | Path, root_id: str, *, verifi
                 write_private_json_file_atomic_unlocked(project.with_name(".creation-exclusive-generation.lock"), {})
                 unlink_file_beneath(project.parent, stamp.relative_to(project.parent).parts)
                 unlink_file_beneath(project.parent, lock.relative_to(project.parent).parts)
-                mirror_creation_root(workspace, project, stamp, root_id, mutation=True)
+                _mirror_creation_root(workspace, project, stamp, root_id, mutation=True)
                 return True
     except SubagentCreationGuardBusy:
         return False
@@ -394,8 +413,8 @@ def try_subagent_creation_guard(workspace: str | Path):
             _enter_guard(key, held)
         try:
             if acquired:
-                mirror_creation_root(workspace, path, None, "", acquired=True)
+                _mirror_creation_root(workspace, path, None, "", acquired=True)
             yield acquired
         finally:
             if acquired and _exit_guard(key, held, path):
-                mirror_creation_root(workspace, path, None, "", mutation=True)
+                _mirror_creation_root(workspace, path, None, "", mutation=True)

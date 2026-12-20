@@ -4308,9 +4308,10 @@ def _prepare_main_task_stop(
                             from .logging import _report_gateway_side_effect_error
 
                             _report_gateway_side_effect_error("cancel_task_inputs", task_id, exc)
-                    resources = freeze_task_resources(
-                        owner_agent, resource_scope, task_id, related_request_ids=(_record_id(active.linked_request),),
-                    )
+                    from ..tooling import process_resource_stop as process_resources
+
+                    # 主进程按 run 选择，仍须在 task/claim 换轮前冻结。
+                    main = process_resources.freeze_process_stop(resource_scope) if resource_scope is not None else None
                     if resource_scope is None:
                         # 执行权关闭延后时同样立即按原 task/thread 请求回收终端（不访问数据库）：重做可能整窗都拿不到准入，
                         #   不能把终端停止押在重做上。重做冻结主资源时按原 run/attempt 再请求一次，重复请求沿注册表原合同处理。
@@ -4319,6 +4320,10 @@ def _prepare_main_task_stop(
                 _pause_goal_for_stopped_task(store, stopped)
             except (OSError, RuntimeError, ValueError) as exc:
                 preparation_errors.append(f"goal_pause:{type(exc).__name__}")
+        # 仍持外层创建锁，子树不能新增或换轮。选择、授权和逐孩子冻结不占用会话目标锁。
+        resources = freeze_task_resources(
+            owner_agent, None, task_id, frozen_main=main, related_request_ids=(_record_id(active.linked_request),),
+        )
     return _MainTaskStop(stopped, resources, tuple(preparation_errors), authority_deferred)
 
 

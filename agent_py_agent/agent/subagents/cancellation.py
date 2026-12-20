@@ -533,6 +533,7 @@ def _redo_deferred_stops(batch: FrozenSubagentStops, deadline: float, clean: Cal
 def _stop_scope_tasks(manager, requests, include_descendants, current):
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
     from .manager import SubAgentManager, request_scope_runs, select_recovery_runs
+    from .runner_session_liveness import runner_session_of
 
     if not isinstance(manager, SubAgentManager):
         return list(manager.list_runs())
@@ -546,7 +547,11 @@ def _stop_scope_tasks(manager, requests, include_descendants, current):
             frontier.extend(task.id for task in tasks if task.id not in selected)
             for task in tasks:
                 selected.setdefault(task.id, task)
-    if any(request.kill_process for request in requests):
+    # 已取齐原子树且没有进程外会话时，freeze_runner_stop 不会选择 PID，
+    # 无需为宿主排他性再加载同一 owner 其它根的所有活跃运行。
+    if any(request.kill_process for request in requests) and (
+        not include_descendants or any(runner_session_of(task).get("in_process") is False for task in selected.values())
+    ):
         # 共享宿主的其它活跃轮/未结清理仍参与排他性判定，终态后代保留在原停止范围。
         for task in select_recovery_runs(manager):
             selected.setdefault(task.id, task)

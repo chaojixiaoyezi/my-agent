@@ -130,6 +130,7 @@ def execute_child_creation(
     if descendant_check is not None:
         return descendant_check
     params = _schedule_tool_params(params)
+    from ..scheduler.effect_scope import prepare_scheduled_children
     from ..subagents.services.persistence.owner_capacity import (
         bind_owner_reservation,
         owner_reservation_held,
@@ -157,9 +158,9 @@ def execute_child_creation(
                 if isinstance(reservation, ToolHandlerOutcome):
                     return reservation
             manager = agent.subagents
-            root = _nested_publication_root(manager, prepared)
+            root, lineage_root = _nested_publication_roots(manager, prepared)
             guard = manager.root_creation_guard(root) if root else _creation_guard(agent)
-            with bind_owner_reservation(reservation), guard:
+            with bind_owner_reservation(reservation), prepare_scheduled_children(agent, (lineage_root,)), guard:
                 raise_if_cancelled()
                 if reservation is not None and not owner_reservation_held(reservation):
                     return _owner_reservation_lost_result()
@@ -168,7 +169,7 @@ def execute_child_creation(
                     if isinstance(current, ToolHandlerOutcome):
                         return current
                     prepared = replace(current, prepared_runs=prepared.prepared_runs)
-                    if root and _nested_publication_root(manager, prepared) != root:
+                    if root and _nested_publication_roots(manager, prepared)[0] != root:
                         return _owner_reservation_lost_result()
                     if caps and prepared.apply:
                         _decision_children(agent, params, prepared)
@@ -188,15 +189,15 @@ def execute_child_creation(
 
 
 
-def _nested_publication_root(manager, prepared: HierarchyScheduleRequest) -> str:
+def _nested_publication_roots(manager, prepared: HierarchyScheduleRequest) -> tuple[str, str]:
     if not prepared.apply or not callable(getattr(manager, "root_creation_guard", None)):
-        return ""
+        return "", ""
     parent = manager.load(prepared.parent_run_id)
     attributes = getattr(parent, "attributes", None) or {}
     root = attributes.get("conversation_task_id") if isinstance(attributes, dict) else None
     if isinstance(root, str) and root and parent.root_id == root:
-        return root
-    return ""
+        return root, root
+    return "", parent.root_id or parent.id
 
 # LLM: 锁对象仍由 manager 唯一拥有，本函数不新建锁或持久状态；普通测试适配器允许没有该接口。
 # 函数用途: 取得原递归创建事务边界，确保网络前后使用同一把锁。
@@ -336,7 +337,7 @@ def _materialize_child_creation(agent: object, params: dict, prepared: Hierarchy
             _decision_children(agent, params, prepared)
             prepared.prepared_runs[:] = [prepare_subagent_entry_initialization(agent, run) if run else None
                                          for run in prepared.prepared_runs]
-        result = agent.subagents.hierarchy.schedule_child_runs(params=prepared)
+        publish = agent.subagents.hierarchy.materialize_child_runs(params=prepared)
     except (IndexError, TypeError, ValueError) as exc:
         return _schedule_error(
             _schedule_validation_error_message(exc),
@@ -350,7 +351,7 @@ def _materialize_child_creation(agent: object, params: dict, prepared: Hierarchy
             error_code="TOOL_PERMISSION_DENIED",
             effect_outcome="not_started",
         )
-    return lambda: _child_creation_response(agent, result, params, tool_name=tool_name)
+    return lambda: _child_creation_response(agent, publish(), params, tool_name=tool_name)
 
 
 def _child_creation_response(agent, result, params, *, tool_name: str) -> ToolHandlerOutcome:

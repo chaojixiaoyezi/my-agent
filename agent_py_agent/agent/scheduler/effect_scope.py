@@ -8,7 +8,8 @@ import logging
 import re
 import time
 from contextlib import contextmanager
-from dataclasses import asdict
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass
 
 from . import watchdog
 
@@ -36,11 +37,52 @@ def _canonical_scheduled_root(value):
     return match.group(1) if match else value
 
 
+@dataclass(frozen=True)
+class _CreationRuns:
+    repository: object
+    generation: str | None
+    runs: dict[str, dict | None]
+
+
+_creation_runs: ContextVar[_CreationRuns | None] = ContextVar("scheduled_child_creation_runs", default=None)
+
+
+@contextmanager
+def prepare_scheduled_children(agent, root_ids):
+    """在取创建锁之前读本批涉及的定时根。等待只包读取，绝不重放创建。"""
+    roots = dict.fromkeys(_canonical_scheduled_root(root) for root in root_ids if root.startswith('srun_'))
+    if not roots:
+        yield
+        return
+    from ..subagents.manager import read_after_contention
+    from .repository import SchedulerStoreBusyError
+
+    repository = agent.scheduler_repository
+
+    def read():
+        generation = repository._claim_store_generation()
+        runs = {root: repository.get_active_run(root, include_clock=False) for root in roots}
+        return _CreationRuns(repository, generation, runs)
+
+    # 这里只读不可变快照。领取投影等其它操作有自己的忙子类和接续点。
+    snapshot = read_after_contention(read, SchedulerStoreBusyError, lambda exc: type(exc) is SchedulerStoreBusyError)
+    with _creation_runs.set(snapshot):
+        yield
+
+
 def scheduled_child_deadline(repository, root_id):
     # 只从已核实的任务根读取冻结时刻；模型参数和可改写的会话属性都不是权限来源。
     if not root_id.startswith('srun_'):
         return None
-    run = repository.get_active_run(_canonical_scheduled_root(root_id), include_clock=False)
+    root = _canonical_scheduled_root(root_id)
+    snapshot = _creation_runs.get()
+    # 每个孩子在原发布点核对同一账本代次。批内取消或换代必须重新取权威，不能沿用首个孩子的许可。
+    if (snapshot is not None and snapshot.repository is repository and root in snapshot.runs
+            and snapshot.generation is not None and not repository._foreign_asset_batch_visible()
+            and repository._claim_store_generation() == snapshot.generation):
+        run = snapshot.runs[root]
+    else:
+        run = repository.get_active_run(root, include_clock=False)
     if run is None or run.get('cancel_requested_at'):
         from ..runtime_db.operations import RuntimeConflictError
 

@@ -464,6 +464,7 @@ def execute_create_subagents_service(
 ) -> ToolHandlerOutcome:
     """Create children through the runtime service without pretending an internal service call is a model tool call."""
 
+    from ..scheduler.effect_scope import prepare_scheduled_children
     from ..subagents.services.persistence.owner_capacity import (
         bind_owner_reservation,
         owner_reservation_held,
@@ -495,9 +496,10 @@ def execute_create_subagents_service(
                 for prep_attempt in range(max_outside_reprep + 1):
                     root = _publication_root(agent, prepared)
                     guard = manager.root_creation_guard(root) if root else _create_subagents_transaction(agent)
+                    roots = (item.root_id for item in prepared.task_params) if manager is not None else ()
                     need_outside_reprep = False
                     # 全项目代次仍覆盖锁外准备；取得根锁后只在此处核对，随后不同根可并行发表。
-                    with guard:
+                    with prepare_scheduled_children(agent, roots), guard:
                         raise_if_cancelled()
                         if reservation is not None and not owner_reservation_held(reservation):
                             return _owner_reservation_lost_result()

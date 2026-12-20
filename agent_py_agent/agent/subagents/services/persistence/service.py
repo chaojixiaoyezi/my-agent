@@ -33,6 +33,7 @@ from ....common.json_io import (
     read_json_object_report,
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
+    write_private_text_file_atomic,
 )
 from ....common.nofollow_fs import _supports_dir_fd, read_bytes_beneath
 from ....common.opaque_id import validate_opaque_id
@@ -1192,19 +1193,23 @@ class SubAgentPersistenceService:
         # 自己还会取该路径的非可重入锁。
         with _rearm_replay_on_commit_failure(self) as attempt, \
                 locked_json_path(_canonical_state_guard_path(self.workspace, task)):
+            # 锁内只有一个提交前版本，终态、权限、父子链接和版本递增共用这一次读取。
+            previous = _previous_state(self, task)
             if _restore_newer_closed_state(
-                self,
+                previous,
                 task,
                 allow_terminal_reactivation=allow_terminal_reactivation,
             ):
                 if not self.run_index.has_published_projection(self.run_index._prepare_projection(task)):
                     self.run_index.upsert(task)
                 return
-            _merge_concurrent_capability_and_runner_state(self, task)
+            if previous is not None:
+                _merge_concurrent_capability_and_runner_state(self, task, previous)
             attempt.committing = True
             publication = _persist_task_inside_guard(
                 self,
                 task,
+                previous=previous,
                 preserve_child_links=preserve_child_links,
                 defer_projection=False,
                 prefetched=prefetched,
@@ -1232,20 +1237,22 @@ class SubAgentPersistenceService:
         publish_via_replay = bool(defer_projection)
         with _rearm_replay_on_commit_failure(self) as attempt, \
                 locked_json_path(_canonical_state_guard_path(self.workspace, initial)):
-            task = self.load(normalized_run_id)
-            actual_revision = max(0, int(task.state_revision or 0))
+            previous = self.load(normalized_run_id)
+            actual_revision = max(0, int(previous.state_revision or 0))
             if expected_revision is not None and actual_revision != int(expected_revision):
                 raise ConcurrencyConflictError(
                     task_id=normalized_run_id,
                     expected_version=int(expected_revision),
                     actual_version=actual_revision,
                 )
+            task = copy.deepcopy(previous)
             reducer(task)
             _advance_granted_capability_resume_state(task)
             attempt.committing = True
             publication = _persist_task_inside_guard(
                 self,
                 task,
+                previous=previous,
                 preserve_child_links=preserve_child_links,
                 defer_projection=publish_via_replay,
             )
@@ -1685,6 +1692,7 @@ def _persist_task_inside_guard(
     service: SubAgentPersistenceService,
     task: SubAgentTask,
     *,
+    previous: SubAgentTask | None,
     preserve_child_links: bool,
     defer_projection: bool,
     prefetched: tuple | None = None,
@@ -1694,7 +1702,7 @@ def _persist_task_inside_guard(
     # S3-10f：子代理派工线程没有连接作用域，一次提交里本库的索引日志、控制面投影与任务注册每次读写各开一条连接；
     #   提交在权威锁内、不等模型或工具，整次提交共用连接（已有自有作用域时并入），返回前作用域关闭。
     with sqlite_connection_reuse():
-        return _commit_task_inside_guard(service, task, preserve_child_links=preserve_child_links,
+        return _commit_task_inside_guard(service, task, previous=previous, preserve_child_links=preserve_child_links,
                                          prefetched=prefetched, defer_projection=defer_projection)
 
 
@@ -1749,23 +1757,19 @@ def _commit_task_inside_guard(
     service: SubAgentPersistenceService,
     task: SubAgentTask,
     *,
+    previous: SubAgentTask | None,
     preserve_child_links: bool,
     defer_projection: bool,
     prefetched: tuple | None = None,
 ) -> _ProjectionPublication:
-    previous_locked = _existing_locked_files(service, task)
-    if preserve_child_links:
-        _merge_existing_child_links(service, task)
-        _merge_existing_takeover_state(service, task)
+    previous_locked = list(previous.locked_files or []) if previous is not None else None
+    if preserve_child_links and previous is not None:
+        task.child_ids = _unique_strings([*previous.child_ids, *task.child_ids])
+        _merge_existing_takeover_state(previous, task)
     now = time.time()
     sanitize_self_locked_delivery_targets(task, now)
     record_locked_files_change(task, previous_locked, now)
-    try:
-        previous = service.load(task.id)
-        existing_revision = int(previous.state_revision or 0)
-    except (FileNotFoundError, json.JSONDecodeError, TypeError, ValueError):
-        previous = None
-        existing_revision = 0
+    existing_revision = int(previous.state_revision or 0) if previous is not None else 0
     _update_recovery_counters(task, previous, service.manager, prefetched)
     from ...capability_updates import capability_authority_fields
     prior_capability_revision = previous.capability_revision if previous is not None else 0
@@ -2024,10 +2028,12 @@ def _prepare_and_write_state(
     previous: SubAgentTask | None,
     defer_projection: bool,
 ) -> tuple[Path, dict[str, Any]]:
+    from ...manager_work_orders import ensure_work_order_inputs
+
     sync_task_workspace_fields(service.workspace, task)
     task_dir = Path(task.task_dir)
     task_dir.mkdir(parents=True, exist_ok=True)
-    service.manager._ensure_work_order_files(task)
+    ensure_work_order_inputs(task)
     task.updated_at = task.updated_at or time.time()
     if task.checkpoint_json:
         task.checkpoint_ref = task.checkpoint_json
@@ -2309,18 +2315,13 @@ def _write_checkpoint_artifact(path_text: str, artifact_payload: object) -> None
     if not path_text:
         return
     path = Path(path_text)
-    if isinstance(artifact_payload, str):
-        path.write_text(artifact_payload, encoding="utf-8")
-        return
-    path.write_text(json.dumps(artifact_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
-
-def _merge_existing_child_links(service: SubAgentPersistenceService, task: SubAgentTask) -> None:
-    try:
-        existing = service.load(task.id)
-    except (FileNotFoundError, json.JSONDecodeError, TypeError):
-        return
-    task.child_ids = _unique_strings([*existing.child_ids, *task.child_ids])
+    content = (artifact_payload if isinstance(artifact_payload, str)
+               else json.dumps(artifact_payload, ensure_ascii=False, indent=2))
+    if path.exists():
+        path.write_text(content, encoding="utf-8")
+    else:
+        # 首写仍须私有权限，直接写本版内容，省去先落空模板再覆盖。
+        write_private_text_file_atomic(path, content)
 
 
 # LLM: Capability records form an independent append-only domain and are merged on every full save.
@@ -2334,11 +2335,8 @@ def _merge_existing_child_links(service: SubAgentPersistenceService, task: SubAg
 def _merge_concurrent_capability_and_runner_state(
     service: SubAgentPersistenceService,
     task: SubAgentTask,
+    existing: SubAgentTask,
 ) -> bool:
-    try:
-        existing = service.load(task.id)
-    except (FileNotFoundError, json.JSONDecodeError, TypeError):
-        return False
     incoming_requests = copy.deepcopy(task.capability_requests)
     incoming_grants = copy.deepcopy(task.capability_grants)
     incoming_gaps = copy.deepcopy(task.capability_gaps)
@@ -2552,16 +2550,12 @@ def _merge_capability_requests(
 # LLM: 较新的终态恢复时同时复制未知扩展，不允许旧执行器覆盖已关闭的canonical事实。
 # 函数用途: 恢复较新关闭快照并保留扩展字段。
 def _restore_newer_closed_state(
-    service: SubAgentPersistenceService,
+    existing: SubAgentTask | None,
     task: SubAgentTask,
     *,
     allow_terminal_reactivation: bool,
 ) -> bool:
-    if allow_terminal_reactivation:
-        return False
-    try:
-        existing = service.load(task.id)
-    except (FileNotFoundError, json.JSONDecodeError, TypeError):
+    if allow_terminal_reactivation or existing is None:
         return False
     existing_status = str(existing.status or "").strip().upper()
     incoming_status = str(task.status or "").strip().upper()
@@ -2600,23 +2594,18 @@ def _union_takeover_records(first: list[TakeoverRecord], second: list[TakeoverRe
     return copy.deepcopy([*first, *fresh])
 
 
-# 函数用途: 读上一份落盘状态的 locked_files(锁变更账本的对比基准;首存返回 None)。
-def _existing_locked_files(service: SubAgentPersistenceService, task: SubAgentTask) -> list[str] | None:
+def _previous_state(service: SubAgentPersistenceService, task: SubAgentTask) -> SubAgentTask | None:
     try:
         existing = service.load(task.id)
     except (FileNotFoundError, json.JSONDecodeError, TypeError):
         return None
-    return list(existing.locked_files or [])
+    return existing
 
 
 # LLM: 只在保留层级链接的保存路径上调用。同状态的旧快照（例如接替前读到的 DONE）不能冲掉已落盘的接替关系：
 #   superseded_by 与 TakeoverRecord 只增不减；已 TAKEN_OVER 的记录不被未接管快照写回。只改内存中的 task。
 # 函数用途: 保存前把磁盘上已有的接管/接替关系合并回本次要写的快照。
-def _merge_existing_takeover_state(service: SubAgentPersistenceService, task: SubAgentTask) -> None:
-    try:
-        existing = service.load(task.id)
-    except (FileNotFoundError, json.JSONDecodeError, TypeError):
-        return
+def _merge_existing_takeover_state(existing: SubAgentTask, task: SubAgentTask) -> None:
     if existing.superseded_by and not task.superseded_by:
         task.superseded_by = existing.superseded_by
     task.takeover_records = _union_takeover_records(existing.takeover_records, task.takeover_records)

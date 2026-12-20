@@ -136,6 +136,9 @@ def sync_derived_projections(
     task_dir: Path,
     owner_projection: dict[str, Any],
 ) -> tuple[ProjectionRecord, ...]:
+    from ...manager_work_orders import ensure_work_order_documents
+
+    ensure_work_order_documents(task)
     records: list[ProjectionRecord] = []
     projection_dir = _projection_dir(task, task_dir)
 

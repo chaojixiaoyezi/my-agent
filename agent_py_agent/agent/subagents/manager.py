@@ -414,12 +414,17 @@ _ReadResult = TypeVar("_ReadResult")
 
 def read_after_pending_commit(read: Callable[[], _ReadResult]) -> _ReadResult:
     """请求只重读未结提交的索引快照。持锁、取消、到期或坏账仍交回原调用方。"""
+    return read_after_contention(read, SubagentRunIndexUnavailable, lambda exc: exc.pending_canonical_commit)
+
+
+def read_after_contention(read: Callable[[], _ReadResult], error_type, transient) -> _ReadResult:
+    """只在无锁、无事务时按原请求预算等待一次只读操作可用。"""
     deadline = None
     while True:
         try:
             return read()
-        except SubagentRunIndexUnavailable as exc:
-            if not exc.pending_canonical_commit:
+        except error_type as exc:
+            if not transient(exc):
                 raise
             from ..common.cancellation import raise_if_cancelled
             from ..concurrency.interrupt import wait_interruptibly

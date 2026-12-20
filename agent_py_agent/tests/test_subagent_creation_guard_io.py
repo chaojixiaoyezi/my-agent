@@ -118,6 +118,7 @@ def test_create_subagents_opens_independent_of_siblings(
 def _fake_wait(monkeypatch):
     clock = SimpleNamespace(now=10.0)
     clock.monotonic = lambda: clock.now
+    clock.time = lambda: 1_800_000_000.0 + clock.now
     waits = []
 
     def advance(seconds):
@@ -131,10 +132,23 @@ def _fake_wait(monkeypatch):
 
 
 @pytest.mark.parametrize("channel", ["local", "feishu"])
-def test_create_subagents_waits_for_two_busy_scheduler_reads(tmp_path, monkeypatch, channel):
+@pytest.mark.parametrize("recursive", [False, True])
+def test_create_subagents_waits_for_two_busy_scheduler_reads(
+    tmp_path, monkeypatch, channel, recursive, bind_test_subagent_run,
+):
     agent = _agent(tmp_path / "workspace", channel)
     root = "srun_original"
-    agent._current_run_params = RunParams(task_id=root, task_attributes={"conversation_task_id": root})
+    attrs = {"conversation_task_id": root}
+    agent._current_run_params = RunParams(task_id=root, task_attributes=attrs)
+    params = {"items": [{"goal": "派一个孩子"}]}
+    if recursive:
+        monkeypatch.setattr(agent.scheduler_repository, "get_active_run", lambda run_id, **_: {"run_id": run_id})
+        parent = agent.subagents.create_run(goal="协调", allowed_tools=["create_subagents"], root_id=root, attributes=attrs)
+        agent._current_run_params = RunParams(run_id=parent.id, task_id=root, task_attributes=attrs)
+        bind_test_subagent_run(agent, parent.id)
+        monkeypatch.setattr(lifecycle, "auto_start_tasks", lambda *_: {"status": "deferred"})
+    else:
+        params["defer_start"] = True
     reads = []
     waits = _fake_wait(monkeypatch)
 
@@ -145,11 +159,17 @@ def test_create_subagents_waits_for_two_busy_scheduler_reads(tmp_path, monkeypat
                                           details={"effect_outcome": "not_started"})
         return {"run_id": run_id, "run_deadline_at": 4102444800.0}
 
+    # 合成的活跃账本有可核对的稳定代次。另测换代和撤销。
+    monkeypatch.setattr(agent.scheduler_repository, "_claim_store_generation", lambda: "stable")
     monkeypatch.setattr(agent.scheduler_repository, "get_active_run", active_run)
-    result = CreateSubagentsTool(agent).execute({"items": [{"goal": "派一个孩子"}], "defer_start": True})
+    result = CreateSubagentsTool(agent).execute(params)
     assert result.ok, result.output
-    (child,) = agent.subagents.list_runs()
-    assert child.id == json.loads(result.output)["created_run_ids"][0]
+    (child_id,) = json.loads(result.output)["created_run_ids"]
+    child = agent.subagents.load(child_id)
+    expected_ids = {child_id, parent.id} if recursive else {child_id}
+    assert {run.id for run in agent.subagents.list_runs()} == expected_ids
+    if recursive:
+        assert agent.subagents.load(parent.id).child_ids == [child_id]
     assert child.attributes["scheduled_run_deadline_at"] == 4102444800.0
     assert reads == [(root, False, False)] * 3
     assert waits == [(input_resource_retry.INPUT_RESOURCE_RETRY_INTERVAL_SECONDS, False)] * 2
@@ -189,3 +209,107 @@ def test_prepare_main_task_stop_releases_goal_before_child_freeze(tmp_path, monk
     assert prepared.task_link.status == "interrupted"
     assert not prepared.preparation_errors
     assert observed == [(False, True, "paused")]
+
+
+@pytest.mark.parametrize("channel", ["local", "feishu"])
+def test_new_root_cost_and_projection_boundary(tmp_path, monkeypatch, channel):
+    from pathlib import Path
+
+    from agent_py_agent.agent.conversation.thread_read_index import ThreadReadIndex
+    from agent_py_agent.agent.subagents import manager_work_orders
+
+    documents = manager_work_orders._write_if_missing
+    publish = ThreadReadIndex.publish
+    observations = []
+
+    def record(fn, name):
+        def call(*args, **kwargs):
+            observations.append((name, _inside_creation()))
+            return fn(*args, **kwargs)
+        return call
+
+    monkeypatch.setattr(manager_work_orders, "_write_if_missing", record(documents, "work_order"))
+    monkeypatch.setattr(ThreadReadIndex, "publish", record(publish, "thread"))
+    counts = []
+    for size in (2, 200):
+        agent = _agent(tmp_path / str(size), channel)
+        _with_history(agent, size, root="existing")
+        agent._current_run_params = RunParams(task_id="fresh", task_attributes={"conversation_task_id": "fresh"})
+        observations.clear()
+        with _count_opens(monkeypatch) as calls:
+            result = CreateSubagentsTool(agent).execute({"items": [{"goal": "另一会话"}], "defer_start": True})
+        assert result.ok, result.output
+        assert set(observations) == {("work_order", False), ("thread", False)}
+        child = agent.subagents.load(json.loads(result.output)["created_run_ids"][0])
+        assert json.loads(Path(child.checkpoint_json).read_text())["run_id"] == child.id
+        assert Path(child.work_log_file).is_file()
+        counts.append((calls["file"], calls["sqlite"]))
+    assert counts[0] == counts[1], counts
+
+
+def test_changed_scheduler_generation_revokes_prefetched_run(tmp_path, monkeypatch):
+    agent = _agent(tmp_path / "workspace", "feishu")
+    root = "srun_original-continue-abcdef12"
+    agent._current_run_params = RunParams(task_id=root, task_attributes={"conversation_task_id": root})
+    reads = []
+
+    def active_run(run_id, *, include_clock):
+        reads.append((run_id, include_clock, _inside_creation()))
+        return {"run_id": run_id, "cancel_requested_at": 1.0 if _inside_creation() else None}
+
+    repository = agent.scheduler_repository
+    monkeypatch.setattr(repository, "_claim_store_generation", lambda: "new" if _inside_creation() else "old")
+    monkeypatch.setattr(repository, "get_active_run", active_run)
+    result = CreateSubagentsTool(agent).execute({"items": [{"goal": "撤销后不得发表"}], "defer_start": True})
+    assert not result.ok
+    assert reads == [("srun_original", False, False), ("srun_original", False, True)]
+    assert agent.subagents.list_runs() == []
+
+
+def test_scheduler_wait_is_interruptible_before_publication(tmp_path, monkeypatch):
+    from agent_py_agent.agent.common.cancellation import CancellationToken, bind_cancellation_token
+
+    agent = _agent(tmp_path / "workspace", "local")
+    root = "srun_cancel"
+    agent._current_run_params = RunParams(task_id=root, task_attributes={"conversation_task_id": root})
+    token = CancellationToken()
+    reads = []
+
+    def busy(run_id, *, include_clock):
+        reads.append((run_id, include_clock, _inside_creation()))
+        raise SchedulerStoreBusyError("事务占用", error_code="SCHEDULER_STORE_BUSY",
+                                      details={"effect_outcome": "not_started"})
+
+    monkeypatch.setattr(agent.scheduler_repository, "get_active_run", busy)
+    monkeypatch.setattr(interrupt, "wait_interruptibly", lambda _: token.cancel())
+    with bind_cancellation_token(token):
+        result = CreateSubagentsTool(agent).execute({"items": [{"goal": "等待被取消"}], "defer_start": True})
+    assert not result.ok
+    assert reads == [(root, False, False)]
+    assert json.loads(result.output)["status"] == "cancelled"
+    assert agent.subagents.list_runs() == []
+
+
+def test_recursive_advice_reads_original_children_outside_creation(
+    tmp_path, monkeypatch, bind_test_subagent_run,
+):
+    from agent_py_agent.agent.subagents.services.hierarchy import qa_scheduler
+
+    agent = _agent(tmp_path / "workspace", "feishu")
+    parent = _with_history(agent, 200, root="root")
+    parent.attributes["required_qa_roles"] = ["tester"]
+    agent.subagents.save(parent)
+    bind_test_subagent_run(agent, parent.id)
+    monkeypatch.setattr(lifecycle, "auto_start_tasks", lambda *_: {"status": "deferred"})
+    load = qa_scheduler._load_child_for_qa_scan
+    seen = []
+
+    def observe(manager, run_id):
+        seen.append((run_id, _inside_creation()))
+        return load(manager, run_id)
+
+    monkeypatch.setattr(qa_scheduler, "_load_child_for_qa_scan", observe)
+    result = CreateSubagentsTool(agent).execute({"items": [{"goal": "执行新工作"}]})
+    assert result.ok, result.output
+    assert seen and all(run_id in parent.child_ids and not locked for run_id, locked in seen)
+    assert "tester" in json.loads(result.output)["quality_advice"]["suggested_roles"]
