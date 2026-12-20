@@ -9,7 +9,6 @@ import secrets
 import socket
 import struct
 import sys
-import threading
 from contextlib import contextmanager, suppress
 from contextvars import copy_context
 from pathlib import Path
@@ -176,8 +175,9 @@ def credential_rpc(targets, scratch, network, effects, env, *, socket_root):
         def start(root_pid):
             # 先监听，Popen 返回后才开始 accept，避免快速子进程抢在身份绑定前发起首请求。
             nonlocal worker
-            worker = threading.Thread(target=copy_context().run, args=(run.serve, listener, root_pid), daemon=True)
-            worker.start()
+            from ..concurrency.work_item_pool import TOOL_WAIT_POOL
+
+            worker = TOOL_WAIT_POOL.submit(lambda: run.serve(listener, root_pid), context=copy_context())
             return run.cancel.cancel
 
         with _token_file(scratch, run.token) as token_file, register_cancellation_callback(run.cancel.cancel):
@@ -188,5 +188,5 @@ def credential_rpc(targets, scratch, network, effects, env, *, socket_root):
                 run.cancel.cancel()
                 _shutdown(listener)
                 listener.close()
-                if worker is not None and worker.ident is not None:
+                if worker is not None:
                     worker.join()
