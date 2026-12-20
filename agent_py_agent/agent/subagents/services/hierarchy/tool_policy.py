@@ -16,8 +16,8 @@ from ...role_templates import (
     RECORD_LESSON_TOOL,
     RETIRED_MODEL_SUBAGENT_CONTROL_TOOLS,
     active_model_subagent_tools,
+    load_role_template_store,
     role_template_snapshot_for_role,
-    template_for_role,
 )
 
 # LLM: Recursive leaf defaults share the canonical write-tool order with direct
@@ -91,7 +91,15 @@ def scheduled_child_tools(request: ToolPolicyRequest) -> list[str]:
         raw_items = list(raw_explicit) if isinstance(raw_explicit, (list, tuple)) else [raw_explicit]
         if any(str(item or "").strip() for item in raw_items):
             return []
-    template = template_for_role(request.role or str(getattr(request.spec, "role", "") or ""))
+    # 默认工具与两处下派资格判断共用当前模板库，避免计算中途拼接不同版本的权限。
+    templates = load_role_template_store()
+    declared_role = request.spec.role
+    role = request.role or declared_role
+    template = templates.for_identity(role)
+    can_spawn = bool(template and template.can_spawn_children)
+    if not can_spawn and declared_role != role:
+        declared = templates.for_identity(declared_role)
+        can_spawn = bool(declared and declared.can_spawn_children)
     narrow_defaults = template is not None and not template.inherit_base_tools
     # 窄角色的显式空清单也是上界，不能由默认候选重新补回。
     requested_tools = (explicit_tools if raw_explicit is not None
@@ -101,7 +109,7 @@ def scheduled_child_tools(request: ToolPolicyRequest) -> list[str]:
         candidates = intersect_tool_grants(permitted_tools, requested_tools) if narrow_defaults else permitted_tools
     elif narrow_defaults:
         candidates = requested_tools
-    elif _can_spawn_children(request.role, request.spec):
+    elif can_spawn:
         candidates = _merge_preserving_explicit_ceilings(requested_tools, [*_DEFAULT_LEAF_CODING_TOOLS, *COORDINATOR_TOOLS])
     else:
         candidates = _merge_preserving_explicit_ceilings(requested_tools, _DEFAULT_LEAF_CODING_TOOLS)
@@ -115,7 +123,7 @@ def scheduled_child_tools(request: ToolPolicyRequest) -> list[str]:
     if "shell_execution" in prohibited_actions:
         candidates = [t for t in candidates if t.partition(":")[0] not in ("run_command", "process_session", "terminal_session")]
 
-    if _can_spawn_children(request.role, request.spec) and "spawn_children" not in prohibited_actions:
+    if can_spawn and "spawn_children" not in prohibited_actions:
         return _coordinator_tools(candidates, parent_tools=parent_tools)
     return _leaf_write_tools(candidates, parent_tools=parent_tools)
 
@@ -131,11 +139,6 @@ def should_infer_leaf_coding_tools(request: LeafWriteIntentRequest) -> bool:
 def is_coordinator_spec(spec: Any) -> bool:
     snapshot = role_template_snapshot_for_role(str(getattr(spec, "role", "") or ""))
     return bool(snapshot.get("can_spawn_children"))
-
-
-def _can_spawn_children(role: str, spec: Any) -> bool:
-    snapshot = role_template_snapshot_for_role(str(role or ""))
-    return bool(snapshot.get("can_spawn_children")) or is_coordinator_spec(spec)
 
 
 # LLM: Scheduled leaf creation follows the same role boundary as direct
