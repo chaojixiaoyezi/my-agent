@@ -99,3 +99,33 @@ def test_background_shares_system_and_all_common_schemas(tmp_path, channel):
         prefixes.append(encode(front))
     assert len(set(prefixes)) == 1
     assert all(set(group[: len(COMMON)]) == COMMON for group in names)
+
+
+def test_recovery_summary_keeps_the_frozen_catalog(tmp_path):
+    from agent_py_agent.agent.agent_core.compact_request_recovery import _summary_surface
+    from agent_py_agent.agent.agent_core.tool_request_projection import ToolLoopRequestInput
+    from agent_py_agent.agent.conversation.compact_provider_surface import (
+        conversation_compact_provider_prompt,
+    )
+    from agent_py_agent.agent.prompting_parts.builder import (
+        PromptBuilder,
+        PromptBuildRequest,
+        ToolSections,
+    )
+    from agent_py_agent.agent.prompting_parts.cache_layout import CacheStructuredPrompt
+    from agent_py_agent.agent.settings.config import AgentConfig
+
+    builder = PromptBuilder(AgentConfig(prompt_files=[]), tmp_path)
+    catalog = CacheStructuredPrompt("原生协议", stable_user_prefix="折叠目录")
+    request = PromptBuildRequest(
+        user_prompt="核对记录",
+        memories=[],
+        tools=ToolSections(native_tool_use=True, tool_catalog_section=catalog),
+    )
+    prepared = ToolLoopRequestInput(
+        prompt_input=builder.prepare_render_input(request), system_instruction=""
+    )
+    prompt = conversation_compact_provider_prompt(_summary_surface(prepared), "归纳")
+    assert prompt.cache_layout.stable_prefix.endswith("原生协议")
+    assert prompt.cache_layout.stable_user_prefix == "折叠目录"
+    assert prompt.count("折叠目录") == 1
