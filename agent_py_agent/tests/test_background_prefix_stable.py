@@ -1,0 +1,101 @@
+"""从同一条真实网关链路取三次 HTTP 请求，冻结 d50edfe6c 的模型可见集合。"""
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from agent_py_agent.tests.tools.cache_prefix_replay import CHANNELS, encode, measure
+
+COMMON = {
+    "apply_patch",
+    "cancel_subagents",
+    "create_subagents",
+    "edit_file",
+    "list_agents",
+    "list_files",
+    "list_pending_requests",
+    "process_session",
+    "read_artifact",
+    "read_file",
+    "request_credentials",
+    "resolve_capability_requests",
+    "run_command",
+    "search_text",
+    "self_map",
+    "send_guidance",
+    "session_search",
+    "skill_search",
+    "task_progress",
+    "terminal_session",
+    "tool_search",
+    "write_file",
+}
+MAIN = COMMON | {"find_files", "audit_records", "get_goal", "create_goal", "update_goal"}
+BACKGROUND = {"manage_requirement_provenance", "scripts", "web_fetch", "web_search"}
+
+
+def _requests(root, channel):
+    # 审计钩子、配置目录和子代理都限定在独立进程中。第六轮正好触发两类唤醒。
+    directory = root / "d50edfe6c" / channel
+    for name in ("home", "agent", "tmp", "raw"):
+        (directory / name).mkdir(parents=True)
+    subprocess.run(
+        [
+            "nice",
+            "-n",
+            "10",
+            sys.executable,
+            "-c",
+            "from types import SimpleNamespace; "
+            "from agent_py_agent.tests.tools.cache_prefix_replay import worker; "
+            f"worker(SimpleNamespace(worker={channel!r}, sessions=1, turns=6))",
+        ],
+        cwd=directory,
+        check=True,
+        env=dict(
+            HOME=str(directory / "home"),
+            MY_AGENT_HOME=str(directory / "agent"),
+            TMPDIR=str(directory / "tmp"),
+            PYTHONPATH=str(Path(__file__).resolve().parents[2]),
+            PYTHONHASHSEED="0",
+            PATH=os.defpath + os.pathsep + str(Path(sys.executable).parent),
+            LANG="en_US.UTF-8",
+            NO_PROXY="*",
+            PYTHONNOUSERSITE="1",
+        ),
+    )
+    rows = [r for r in measure(directory) if r["turn"] == 6 and r["kind"] in ("主对话", "后台")]
+    assert [r.get("wake") for r in rows] == [
+        None,
+        "reason: scheduled_job_due",
+        "reason: subagent_runner_finished",
+    ]
+    return [json.loads((directory / "raw" / f"{r['n']:04d}.json").read_bytes()) for r in rows]
+
+
+@pytest.mark.parametrize("channel", CHANNELS)
+def test_background_shares_system_and_all_common_schemas(tmp_path, channel):
+    bodies = _requests(tmp_path, channel)
+    extra = BACKGROUND | ({"send_message"} if channel == "feishu" else set())
+    names = [[t["function"]["name"] for t in body["tools"]] for body in bodies]
+    assert [set(group) for group in names] == [
+        MAIN,
+        MAIN | extra | {"schedule"},
+        COMMON | extra | {"manage_handoff_board"},
+    ]
+    assert all(len(group) == len(set(group)) for group in names)
+
+    # 保留传输字段顺序、描述和完整 schema。禁止先排序再比较或只比较工具名。
+    prefixes = []
+    for body in bodies:
+        system = body["messages"][0]
+        assert system["role"] == "system" and system["content"]
+        front = {k: v for k, v in body.items() if k not in ("messages", "tools", "tool_choice")}
+        front.update(system=[system], tools=body["tools"][: len(COMMON)])
+        prefixes.append(encode(front))
+    assert len(set(prefixes)) == 1
+    assert all(set(group[: len(COMMON)]) == COMMON for group in names)
