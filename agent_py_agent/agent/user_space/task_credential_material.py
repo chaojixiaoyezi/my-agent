@@ -268,11 +268,11 @@ def credential_file_for_child(
         ):
             raise SandboxUnavailable("SANDBOX_UNAVAILABLE: CREDENTIAL_FD_INODE_VERIFICATION_FAILED")
 
-        # 关键顺序：先 unlink 命名文件并移除临时目录，确保写秘密前磁盘目录树已零命名残留。
+        # 写入前仍移除文件名和本次私有目录。只在退出时裁剪共享父目录，减少与兄弟脚本
+        # 在核验父目录后、分配私有目录前发生的删除竞争。
         os.unlink(file_path)
         file_path = None
         _try_prune_empty_dir(stage_dir)
-        _try_prune_empty_dir(stage_root)
 
         if os.fstat(read_fd).st_nlink != 0:
             raise SandboxUnavailable("SANDBOX_UNAVAILABLE: CREDENTIAL_FD_UNLINK_INCOMPLETE")

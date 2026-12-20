@@ -627,12 +627,13 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
 @contextmanager
 def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3.Connection],
                       *, rebuild_projection=False, admission_wait_seconds=None, shared=None,
-                      prepare=None) -> Iterator[sqlite3.Connection]:
+                      prepare=None, database_deadline: float | None = None) -> Iterator[sqlite3.Connection]:
     """每条物理连接只登记一次代次门；可重建投影显式提供canonical来源身份回调。
 
     回调缺失/返回假值不准建空候选；普通权威数据库仍必须证明全部记录无损。
     S3 复审 D-P1-6：admission_wait_seconds 是新开连接时容量准入的等待上限，调用方按自己给 SQLite 的忙等上限传
     （timeout=0 的非阻塞打开传 0）；不传时沿用 guarded_runtime_connect 的默认上限。
+    database_deadline 是同库有进展时的排队截止，重建前后共用。
     S3-11a：shared 是开启方标签（常量）。给出时物理连接归还后停放到跨线程停放栈，按 (库, 只读与否, 标签) 复用；
     只给每次借用的事务/PRAGMA 都在借用处设置、且工厂超时固定的开启方使用。
     S3-11b：prepare(conn) 放每次借用的工作（按本次期限的 busy_timeout、读事务、按次的安装核对）。工厂只做固定设置，
@@ -668,13 +669,15 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
 
     def guarded_connect():
         try:
-            return guarded_runtime_connect(path, connect, admission_wait_seconds=admission_wait_seconds)
+            return guarded_runtime_connect(path, connect, admission_wait_seconds=admission_wait_seconds,
+                                           database_deadline=database_deadline)
         except BaseException as error:
             # 只重试打开前的可重建定位投影；yield后的业务事务从不自动重放。
             if not rebuildable(error):
                 raise
             rebuild(error)
-            return guarded_runtime_connect(path, connect, admission_wait_seconds=admission_wait_seconds)
+            return guarded_runtime_connect(path, connect, admission_wait_seconds=admission_wait_seconds,
+                                           database_deadline=database_deadline)
 
     def borrow(checked: bool = False):
         return scoped_guarded_connection(path, read_only, guarded_connect, shared=shared,

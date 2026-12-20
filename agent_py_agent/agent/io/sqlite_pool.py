@@ -48,7 +48,7 @@ SQLITE_RESERVED_CONNECTIONS_PER_DB_COUNT = 2
 SQLITE_CACHE_PER_PROCESS_COUNT = 96
 # 单个 SQLite 数据库可保留的空闲连接数的默认容量下界。
 SQLITE_CACHE_PER_DB_COUNT = 16
-# SQLite 普通通道遇到容量不足时可有界等候的最长时间。
+# SQLite 普通通道的默认准入等待上限，同库没有进展时也用此上限。
 SQLITE_POOLED_CAPACITY_WAIT_SECONDS = 0.5
 # 进程重复采样可用文件描述符容量的最短间隔。
 FD_SAMPLE_INTERVAL_SECONDS = 0.25
@@ -1126,17 +1126,17 @@ def reserve_readonly_sqlite_connection(path, *, deadline, directory_fds=0):
 #   仍不足且未到期则按 wait_key 排 FIFO，只有队头重试，每次归还/取消/中断都唤醒重查；到期以最近一次原因拒绝。
 #   may_wait 返回假时不排队、直接拒绝；check 在每次醒来后调用，决定取消/中断时抛什么。
 # 函数用途: 只读投影与普通连接共用的“回收 + 有界 FIFO 等待”容量预约。
-def _reserve_waiting(path, reserve, *, deadline, wait_key, check, may_wait=None):
+def _reserve_waiting(path, reserve, *, deadline, wait_key, check, may_wait=None, database_deadline=None):
     from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 
-    sequence = _CAPACITY.progress()
+    sequence = _CAPACITY.progress(path)
     try:
         return reserve()
     except RuntimeDatabaseDeferred as initial:
         if initial.reason not in SQLITE_READ_CAPACITY_REASONS:
             raise
         _evict_for_refusal(path, initial.reason)
-        if _CAPACITY.progress() != sequence:
+        if _CAPACITY.progress(path) != sequence:
             try:
                 return reserve()
             except RuntimeDatabaseDeferred as refreshed:
@@ -1145,11 +1145,17 @@ def _reserve_waiting(path, reserve, *, deadline, wait_key, check, may_wait=None)
                 refusal = refreshed
         else:
             refusal = initial
-        if deadline <= _now() or (may_wait is not None and not may_wait(refusal)):
+        queue_deadline = deadline
+        if database_deadline is not None and refusal.reason == "sqlite_connection_capacity_database":
+            queue_deadline = database_deadline
+            deadline = min(deadline, queue_deadline)
+        # 回收闲置项本身可能已经用掉短预算。入队前看本次排队截止，进展由队头按最初的序号核对。
+        if queue_deadline <= _now() or (may_wait is not None and not may_wait(refusal)):
             raise refusal from None
     admitted = False
     try:
-        ticket = _reserve_in_fifo(path, reserve, deadline=deadline, wait_key=wait_key, check=check, refusal=refusal)
+        ticket = _reserve_in_fifo(path, reserve, deadline=deadline, wait_key=wait_key, check=check, refusal=refusal,
+                                  queue_deadline=queue_deadline, initial_db_sequence=sequence[1])
         admitted = True
         return ticket
     finally:
@@ -1177,7 +1183,7 @@ def _progress_scope(path, reason):
     return path if reason == "sqlite_connection_capacity_database" else _ANY_DATABASE
 
 
-def _reserve_in_fifo(path, reserve, *, deadline, wait_key, check, refusal):
+def _reserve_in_fifo(path, reserve, *, deadline, wait_key, check, refusal, queue_deadline, initial_db_sequence):
     from ..common.cancellation import register_cancellation_callback
     from ..concurrency.interrupt import register_interrupt_callback
     from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
@@ -1187,14 +1193,17 @@ def _reserve_in_fifo(path, reserve, *, deadline, wait_key, check, refusal):
     def wake():
         ledger.note_progress(path)
 
-    with (ledger.fifo_turn(wait_key, deadline, refusal, cancellable=True, check=lambda: check(refusal)),
+    with (ledger.fifo_turn(wait_key, queue_deadline, refusal, cancellable=True, check=lambda: check(refusal)),
           register_interrupt_callback(wake), register_cancellation_callback(wake)):
         while True:
             sequence = ledger.progress(path)
             try:
                 return reserve()
             except RuntimeDatabaseDeferred as error:
-                remaining = deadline - _now()
+                # 队尾可等前面的借用者依次通过。队头若从申请起一直没看到同库进展，或改为
+                # 进程/FD 紧张，仍受原短截止约束。进展不重置开启方给的绝对截止。
+                moving = error.reason == "sqlite_connection_capacity_database" and sequence[1] != initial_db_sequence
+                remaining = (queue_deadline if moving else deadline) - _now()
                 if error.reason not in SQLITE_READ_CAPACITY_REASONS or remaining <= 0:
                     raise
                 if _evict_for_refusal(path, error.reason):
@@ -1263,12 +1272,12 @@ def _refuse_if_stopped(refusal) -> None:
 
 
 # LLM: S3-4：普通车道不再一碰上限就拒绝，与只读路径同一流程（先试 → 回收本线程闲置连接 → 按库有界 FIFO 等待）。
-#   等待上限 = min(wait_seconds, SQLITE_POOLED_CAPACITY_WAIT_SECONDS)，wait_seconds 由调用方的忙等上限给出
+#   默认等待上限 = min(wait_seconds, SQLITE_POOLED_CAPACITY_WAIT_SECONDS)，单库可由开启方传入原操作的绝对截止
 #   （busy_timeout=0 的非阻塞打开就不等）。到期、取消或中断都以最近一次原因拒绝（not_started），调用方看到的
 #   仍只有 RuntimeDatabaseDeferred；本线程持有事务时不等待，拒绝上标 admission_wait=skipped_in_transaction。
 #   续租/控制车道有自己的保留额度，保持立即判定。
 # 函数用途: 预约一条普通 SQLite 连接，容量不足时有界等待。
-def reserve_sqlite_connection_waiting(path, *, wait_seconds=None):
+def reserve_sqlite_connection_waiting(path, *, wait_seconds=None, database_deadline=None):
     path = _absolute(path)
     limit = SQLITE_POOLED_CAPACITY_WAIT_SECONDS
     wait = limit if wait_seconds is None else min(max(0.0, float(wait_seconds)), limit)
@@ -1277,7 +1286,7 @@ def reserve_sqlite_connection_waiting(path, *, wait_seconds=None):
     # S3 复审 D-P2-5：不等待（wait=0）的打开也先回收一条本线程/本车道的闲置连接再试一次，只是不排队。
     return _reserve_waiting(path, lambda: reserve_sqlite_connection(path), deadline=_now() + wait,
                             wait_key=(path, "ordinary"), check=_refuse_if_stopped,
-                            may_wait=_may_wait_outside_transaction)
+                            may_wait=_may_wait_outside_transaction, database_deadline=database_deadline if wait else None)
 
 
 def reserve_sqlite_connection(path, *, fds=None):
@@ -1290,6 +1299,18 @@ def reserve_sqlite_connection(path, *, fds=None):
         process_limit=(max(SQLITE_CONNECTIONS_PER_PROCESS_COUNT, limits.per_process) if ordinary
                        else SQLITE_RESERVED_CONNECTIONS_PER_PROCESS_COUNT),
     )
+
+
+def begin_queued_sqlite_write(path: Path, conn, *, deadline: float) -> None:
+    """只排 BEGIN IMMEDIATE，取得 SQLite 写事务后马上移交队头。"""
+    from ..runtime_db.recovery_guard import SQLiteWriteAdmissionDeferred
+
+    if capacity_class() != "ordinary" or not sqlite_checkout_may_wait() or thread_holds_sqlite_transaction():
+        conn.execute("BEGIN IMMEDIATE")
+        return
+    # 写入方已经持有连接，不能排在等待连接归还的队头后面。
+    with _CAPACITY.fifo_turn((_absolute(path), "ordinary", "write"), deadline, SQLiteWriteAdmissionDeferred):
+        conn.execute("BEGIN IMMEDIATE")
 
 
 def physical_sqlite_close_confirmed(connection) -> bool:

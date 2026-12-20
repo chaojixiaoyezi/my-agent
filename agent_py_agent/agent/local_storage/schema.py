@@ -484,8 +484,10 @@ class LocalStoreSchemaMixin:
             return
         with LocalStoreConnectionTimingStack() as resources:
             with local_store_stage("local_store_connection_acquire_ms"):
+                timeout = _LOCAL_CONNECTION_TIMEOUT.get()
+                deadline = time.monotonic() + timeout
                 conn = resources.enter_context(_shadow_aware_connection(self.db_path, lambda: scoped_connection(
-                    self.db_path, False, self._connect, admission_wait_seconds=_LOCAL_CONNECTION_TIMEOUT.get())))
+                    self.db_path, False, self._connect, admission_wait_seconds=timeout, database_deadline=deadline)))
             yield conn
 
 

@@ -67,6 +67,7 @@ from ..common.subprocess_admission import (
     global_subprocess_admission,
     record_lease_process_exit,
 )
+from ..io.sqlite_scope import release_idle_scope_connections
 from ..path_access_policy import (
     HostSandboxPaths,
     owner_home_containing,
@@ -1230,8 +1231,6 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                     if prelaunch_check is not None:
                         prelaunch_check()
                     if cred_files:
-                        from ..io.sqlite_scope import release_idle_scope_connections
-
                         # 50 个同账号脚本有 16 个持闲置库；准入后的凭据复核也会重借 runtime.db，应在这里还掉再等子进程。
                         release_idle_scope_connections()
                     launching = time.monotonic()
@@ -1857,6 +1856,8 @@ class ScriptRunner:
             for idx, lease in enumerate(cred_leases):
                 with _checking_script_credential(idx):
                     lease.verify_before_attempt(capture['definition_ref'])
+            # 准备沙箱和等待进程名额期间无需占用工具领取、执行权复核留下的连接。
+            release_idle_scope_connections()
             if not self.use_sandbox or os.name != 'posix' or sys.platform not in ('darwin', 'linux'):
                 raise SandboxUnavailableError('SANDBOX_UNAVAILABLE: SCRIPT_CREDENTIAL_SANDBOX_REQUIRED')
             if sys.platform == 'linux':
