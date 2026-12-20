@@ -298,3 +298,67 @@ def test_two_located_links_in_one_owner_keep_the_live_candidate(tmp_path, monkey
     scanned = _watch_ledger_enumerations(tmp_path, monkeypatch)
     assert discovery.unfinished_task_ids(tmp_path) == [task_id]
     assert scanned == []
+
+
+def _dated_link_pair(home, task_id):
+    day, links = _roots(home)
+    original = _state(home / "runs/2026-12-19", 0)
+    current = _state(day, 0)
+    for state in (original, current):
+        state.parent.mkdir(parents=True)
+    links.mkdir(parents=True)
+    _write(links / f"{task_id}.json", task_id, "active", task_path=str(original.parent.parent))
+    _write(current, task_id, "RUNNING")
+    return original
+
+
+def test_missing_located_ledger_recovers_same_owner_task_in_another_date(tmp_path):
+    task_id = "moved"
+    original = _dated_link_pair(tmp_path, task_id)
+    assert not original.exists()
+    assert discovery.unfinished_task_ids(tmp_path) == [task_id]
+
+
+@pytest.mark.parametrize("status", ["DONE", "PAUSED"])
+def test_present_nonactive_location_does_not_search_old_runs(tmp_path, monkeypatch, status):
+    task_id = "settled-pointer"
+    original = _dated_link_pair(tmp_path, task_id)
+    _write(original, task_id, status)
+    scanned = _watch_ledger_enumerations(tmp_path, monkeypatch)
+    assert discovery.unfinished_task_ids(tmp_path) == []
+    assert scanned == []
+
+
+def test_malformed_located_ledger_is_not_missing(tmp_path):
+    task_id = "incomplete-pointer"
+    original = _dated_link_pair(tmp_path, task_id)
+    original.write_text("{", encoding="utf-8")
+    assert discovery.unfinished_task_ids(tmp_path) == []
+
+
+def test_terminal_location_for_duplicate_link_blocks_missing_location_recovery(tmp_path):
+    task_id = "settled-at-another-location"
+    original = _dated_link_pair(tmp_path, task_id)
+    _day, links = _roots(tmp_path)
+    finished = original.parents[2] / "finished" / "work/state.json"
+    finished.parent.mkdir(parents=True)
+    _write(finished, task_id, "DONE")
+    alternative = links.parents[2] / "two/conversations/tasks"
+    alternative.mkdir(parents=True)
+    _write(alternative / f"{task_id}.json", task_id, "active", task_path=str(finished.parent.parent))
+    assert discovery.unfinished_task_ids(tmp_path) == []
+
+
+def test_oversized_packed_state_is_not_a_missing_leaf(tmp_path, monkeypatch):
+    from agent_py_agent.agent import user_space
+    from agent_py_agent.agent.conversation.task_locator import _read_candidate
+    from agent_py_agent.agent.user_space.home_indexes import task_ref_lookup_scope
+
+    task_id = "archived-oversize"
+    original = _dated_link_pair(tmp_path, task_id)
+    scope = task_ref_lookup_scope(tmp_path)
+    workspace = original.parent.parent
+    assert _read_candidate(scope, workspace, task_id)[2] == "missing_state"
+    monkeypatch.setattr(user_space, "read_packed_run_file", lambda _: b" " * (1048576 + 1))
+    assert _read_candidate(scope, workspace, task_id)[2] == "unreadable_state"
+    assert discovery.unfinished_task_ids(tmp_path) == []
