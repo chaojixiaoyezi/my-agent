@@ -1421,20 +1421,25 @@ def gateway_conversation_context(
         )
     from ..conversation.technical_continuation import active_user_input_yield_parked_task_id
 
+    goal_reports: dict[str, tuple[list, dict | None]] = {}
+    loaded_tasks: dict[str, object] = {}
+    load_task = partial(_load_request_task, store, loaded_tasks)
     with _measure_context_prep_step(steps, "history_source"):
         previous_turn = _PreviousUserTurnObserver()
         history_source = _gateway_history_source(
             history_rows, inputs.request_id,
-            parked_task_id=active_user_input_yield_parked_task_id(store, thread),
+            parked_task_id=active_user_input_yield_parked_task_id(store, thread, load_task=load_task),
             observer=previous_turn,
         )
     with _measure_context_prep_step(steps, "artifacts"):
         recent_artifacts = request_history.gateway_recent_artifacts(agent, thread.thread_id, inputs.request_id, load_errors)
     delegated_read_only = gateway_request_delegated_read_only(inputs.request)
     with _measure_context_prep_step(steps, "goal"):
-        thread_goal = None if delegated_read_only else _gateway_thread_goal(store, thread.thread_id, load_errors)
+        thread_goal = None if delegated_read_only else _gateway_thread_goal(
+            store, thread.thread_id, load_errors, goal_reports=goal_reports, loaded_tasks=loaded_tasks,
+        )
     with _measure_context_prep_step(steps, "named_work"):
-        named_work = _gateway_named_work(store, thread.thread_id, load_errors)
+        named_work = _gateway_named_work(store, thread.thread_id, load_errors, goal_reports=goal_reports)
     with _measure_context_prep_step(steps, "workspace_task"):
         workspace_task = None if delegated_read_only else _gateway_workspace_task(
             store,
@@ -1443,6 +1448,7 @@ def gateway_conversation_context(
             load_errors,
             request=inputs.request,
             request_id=inputs.request_id,
+            load_task=load_task,
         )
     with _measure_context_prep_step(steps, "recent_task_workspaces"):
         recent_task_workspaces = _gateway_recent_task_workspaces(
@@ -1794,13 +1800,48 @@ def _compact_operation_evidence_ref(agent: object, thread_id: str) -> str:
     return str(path) if path.is_file() else ""
 
 
+def _gateway_goal_report(
+    store: object,
+    thread_id: str,
+    goal_reports: dict[str, tuple[list, dict | None]] | None,
+) -> tuple[list, dict | None]:
+    reports = {} if goal_reports is None else goal_reports
+    if thread_id not in reports:
+        reports[thread_id] = store.goals.list_report(thread_id)
+    return reports[thread_id]
+
+
+def _load_request_task(
+    store: object,
+    loaded_tasks: dict[str, object],
+    task_id: str,
+) -> object:
+    if task_id not in loaded_tasks:
+        loaded_tasks[task_id] = store.tasks.load(task_id)
+    return loaded_tasks[task_id]
+
+
+def _is_detached_goal_task(
+    store: object,
+    loaded_tasks: dict[str, object],
+    task_id: str,
+) -> bool:
+    link = _load_request_task(store, loaded_tasks, task_id)
+    return link is not None and str(link.cancellation_scope or "") == "detached"
+
+
 # LLM: 当前目标由任务执行范围决定並透传权威 revision，不以名字或后台剩余数量选取；独立 Goal 仍由精确身份续跑。
 # 函数用途: 给前台注入唯一属于前台的未结束目标及修订号，避免后台只剩一项时误占前台或导致加载失败。
 def _gateway_thread_goal(
-    store: object, thread_id: str, load_errors: list[dict]
+    store: object,
+    thread_id: str,
+    load_errors: list[dict],
+    *,
+    goal_reports: dict[str, tuple[list, dict | None]] | None = None,
+    loaded_tasks: dict[str, object] | None = None,
 ) -> dict[str, object] | None:
     try:
-        goals, error = store.goals.list_report(thread_id)
+        goals, error = _gateway_goal_report(store, thread_id, goal_reports)
     except Exception as exc:
         _degrade(load_errors, runtime_error_report(exc, context="gateway.conversation.goal"))
         return None
@@ -1808,10 +1849,11 @@ def _gateway_thread_goal(
         _degrade(load_errors, error)
         return None
     unfinished = [goal for goal in goals if str(getattr(goal, "status", "") or "") != "complete"]
+    tasks = {} if loaded_tasks is None else loaded_tasks
     try:
         unfinished = [
             goal for goal in unfinished
-            if str(getattr(store.tasks.load(goal.task_id), "cancellation_scope", "") or "") != "detached"
+            if not _is_detached_goal_task(store, tasks, goal.task_id)
         ]
     except Exception as exc:
         _degrade(load_errors, runtime_error_report(exc, context="gateway.conversation.goal_task"))
@@ -1838,10 +1880,12 @@ def _gateway_named_work(
     store: object,
     thread_id: str,
     load_errors: list[dict],
+    *,
+    goal_reports: dict[str, tuple[list, dict | None]] | None = None,
 ) -> tuple[dict[str, str], ...]:
     """Project only active user-visible names, never an implicit current objective."""
     try:
-        goals, goal_error = store.goals.list_report(thread_id)
+        goals, goal_error = _gateway_goal_report(store, thread_id, goal_reports)
     except Exception as exc:
         _degrade(load_errors, runtime_error_report(exc, context="gateway.conversation.named_work"))
         return ()
@@ -1980,6 +2024,7 @@ def _gateway_workspace_task(
     *,
     request: object = None,
     request_id: str = "",
+    load_task: Callable[[str], object] | None = None,
 ) -> GatewayWorkspaceSelection | None:
     thread_id = str(getattr(thread, "thread_id", "") or "").strip()
     exact_id = request_binding.gateway_bound_request_task_id(
@@ -2035,6 +2080,7 @@ def _gateway_workspace_task(
         request=request,
         request_id=request_id,
         store=store,
+        load_task=load_task,
     )
     if selected is None:
         return None
@@ -2084,6 +2130,7 @@ def _select_gateway_workspace_link(
     request: object,
     request_id: str,
     store: object = None,
+    load_task: Callable[[str], object] | None = None,
 ) -> tuple[object | None, bool]:
     allowed = {
         str(getattr(link, "task_id", "") or "").strip(): link for link in selectable
@@ -2112,7 +2159,7 @@ def _select_gateway_workspace_link(
     from ..conversation.technical_continuation import active_user_input_yield_parked_task_id
 
     # 为用户回合让出车道的定时执行仍是 active，等续跑接着做；隐式选择不接管它（S11）。
-    parked_task_id = active_user_input_yield_parked_task_id(store, thread)
+    parked_task_id = active_user_input_yield_parked_task_id(store, thread, load_task=load_task)
     if parked_task_id:
         allowed.pop(parked_task_id, None)
         selectable = [link for link in selectable if getattr(link, "task_id", "") != parked_task_id]
