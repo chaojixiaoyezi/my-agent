@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from copy import deepcopy
 from functools import wraps
@@ -21,6 +22,7 @@ from agent_py_agent.agent.conversation import (
 )
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.scheduler import due_index, repository, watchdog
+from agent_py_agent.agent.scheduler.dispatch import _PhaseIndex
 from agent_py_agent.agent.scheduler.due_index import _earliest_due_at
 from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.monitor_state import persisted_store
@@ -229,12 +231,10 @@ def _measure_start_and_closeout(tmp_path: Path, monkeypatch, provider: str, *, j
             "watchdog_runs_traversed": 0,
             "store_full_reads": 0,
         }
-        in_due = 0
-
         orig_store_text = repository._store_text
+        orig_full = repository._LedgerEncodingState.encode_full
         orig_compact_json = repository._compact_json
         orig_read_bytes = repository.read_atomic_store_bytes
-        orig_due_components = due_index._due_components
         orig_job_due_times = due_index._job_due_times
         orig_validated_runs = due_index._validated_active_runs
         orig_check_at = watchdog.check_at
@@ -243,6 +243,11 @@ def _measure_start_and_closeout(tmp_path: Path, monkeypatch, provider: str, *, j
         def counted_store_text(store):
             metrics["full_store_encodes"] += 1
             return orig_store_text(store)
+
+        @wraps(orig_full)
+        def counted_full(store):
+            metrics["full_store_encodes"] += 1
+            return orig_full(store)
 
         @wraps(orig_compact_json)
         def counted_compact_json(value):
@@ -256,25 +261,16 @@ def _measure_start_and_closeout(tmp_path: Path, monkeypatch, provider: str, *, j
                 metrics["store_full_reads"] += 1
             return orig_read_bytes(path)
 
-        @wraps(orig_due_components)
-        def counted_due_components(*args, **kwargs):
-            nonlocal in_due
-            in_due += 1
-            try:
-                return orig_due_components(*args, **kwargs)
-            finally:
-                in_due -= 1
-
+        # owner 唤醒发现也调用此函数，但只取计划时间；只统计到期索引的实际计算。
         @wraps(orig_job_due_times)
         def counted_job_due_times(*args, **kwargs):
-            if in_due:
+            if not kwargs.get("scheduled_only"):
                 metrics["due_jobs_traversed"] += 1
             return orig_job_due_times(*args, **kwargs)
 
         @wraps(orig_validated_runs)
         def counted_validated_runs(store, runs):
-            if in_due:
-                metrics["due_runs_traversed"] += len(runs)
+            metrics["due_runs_traversed"] += len(runs)
             return orig_validated_runs(store, runs)
 
         @wraps(orig_check_at)
@@ -284,10 +280,9 @@ def _measure_start_and_closeout(tmp_path: Path, monkeypatch, provider: str, *, j
 
         with monkeypatch.context() as patch:
             patch.setattr(repository, "_store_text", counted_store_text)
+            patch.setattr(repository._LedgerEncodingState, "encode_full", staticmethod(counted_full))
             patch.setattr(repository, "_compact_json", counted_compact_json)
             patch.setattr(repository, "read_atomic_store_bytes", counted_read_bytes)
-            patch.setattr(due_index, "_due_components", counted_due_components)
-            patch.setattr(repository, "_due_components", counted_due_components)
             patch.setattr(due_index, "_job_due_times", counted_job_due_times)
             patch.setattr(due_index, "_validated_active_runs", counted_validated_runs)
             patch.setattr(watchdog, "check_at", counted_check_at)
@@ -446,6 +441,7 @@ def test_fixed_target_start_and_closeout_counts_independent_of_ledger_size(
 ):
     small = _measure_start_and_closeout(tmp_path, monkeypatch, provider, jobs_count=2000, runs_count=5000)
     large = _measure_start_and_closeout(tmp_path, monkeypatch, provider, jobs_count=4000, runs_count=10000)
+    print(provider, small, large)
 
     assert (small["store_full_reads"], large["store_full_reads"]) == (0, 0), (small, large)
     assert (small["full_store_encodes"], large["full_store_encodes"]) == (0, 0), (small, large)
@@ -461,3 +457,226 @@ def test_fixed_target_start_and_closeout_counts_independent_of_ledger_size(
         0 < small["watchdog_runs_traversed"] <= 32
         and abs(large["watchdog_runs_traversed"] - small["watchdog_runs_traversed"]) <= 2
     ), (small, large)
+
+
+@pytest.fixture(scope="module", params=["local", "feishu"])
+def ledger_template(request, tmp_path_factory):
+    with _build_synthetic_owner(
+        tmp_path_factory.mktemp(request.param), request.param, jobs_count=1000, runs_count=1000,
+    ) as (agent, _, job, run):
+        repo = agent.scheduler_repository
+        return repo.owner, repo.store_path.read_bytes(), job["job_id"], run["run_id"]
+
+
+@pytest.fixture
+def ledger(tmp_path, ledger_template):
+    owner, data, job_id, run_id = ledger_template
+    repo = SchedulerRepository(
+        tmp_path / "scheduler", owner_provider=owner["provider"],
+        owner_kind=owner["kind"], owner_id=owner["id"],
+    )
+    store = repo._load_store_from_bytes_unlocked(data)
+    assert len(data) < repository._STORE_PAYLOAD_CACHE_MAX_BYTES
+    return repo, store, job_id, run_id
+
+
+def _commit(repo, store):
+    with repo._owned_store_write() as admission:
+        repo._write_store_unlocked(store, admission)
+
+
+def _coarse_ctime(monkeypatch, path, fraction):
+    # 只固定目标文件的 ctime。原子替换、打开的描述符、文件正文和其它指纹均走真实路径。
+    real_stat, real_fstat = os.stat, os.fstat
+    coarse = int(time.time()) * 1_000_000_000 + fraction
+
+    def fixed(st):
+        return os.stat_result(st, {
+            "st_atime_ns": st.st_atime_ns, "st_mtime_ns": st.st_mtime_ns, "st_ctime_ns": coarse,
+        })
+
+    def stat(name, *args, **kwargs):
+        result = real_stat(name, *args, **kwargs)
+        return fixed(result) if name == path or name == str(path) else result
+
+    def fstat(fd):
+        result = real_fstat(fd)
+        if path.exists() and result.st_ino == real_stat(path).st_ino:
+            return fixed(result)
+        return result
+
+    monkeypatch.setattr(os, "stat", stat)
+    monkeypatch.setattr(os, "fstat", fstat)
+
+
+def test_tick_dispatch_advances_clock_before_claim(ledger, monkeypatch):
+    repo, store, _, run_id = ledger
+    _commit(repo, store)
+    clock = repo._claim_clock
+    statements = []
+    connect = clock.connect
+
+    def traced_connection(**kwargs):
+        db = connect(**kwargs)
+        db.set_trace_callback(statements.append)
+        return db
+
+    monkeypatch.setattr(clock, "connect", traced_connection)
+    with repository.scheduler_tick_deadline(time.monotonic() + 30):
+        repo.attach_wake_signal(run_id, "wake_reassigned")
+    generation = repo._claim_store_generation()
+    with clock._connection() as db:
+        dispatch_source = clock.current_source(db)
+    hint = repo._round_check_hint
+    repo._release_tick_store_source()
+    claimed = repo.claim_run(run_id, now=1032, lease_seconds=600)
+    assert claimed["status"] == "claimed"
+    with clock._connection() as db:
+        assert clock.current_source(db) == repository._CLAIM_CLOCK_PROJECTION_PREFIX + repo._claim_store_generation()
+        assert db.execute("SELECT claim_id FROM claim_clock WHERE run_id=?", (run_id,)).fetchone()[0] == claimed["claim_id"]
+    assert any("INSERT INTO claim_clock " in sql for sql in statements)
+    assert [sql for sql in statements if sql.strip() in (
+        "SELECT due_at,kind,item FROM round_checks", "SELECT run_id FROM claim_clock",
+    )] == []
+    assert dispatch_source == repository._CLAIM_CLOCK_PROJECTION_PREFIX + generation
+    assert hint == (generation, watchdog.due_entries(store, repository.compute_next_run)[0][0])
+
+
+def test_cross_tick_content_allows_phase_selection_and_write_on_coarse_clock(ledger, monkeypatch):
+    repo, store, job_id, run_id = ledger
+    # 正好一片，超过此数时 _PhaseIndex 按合同不参与判空。
+    jobs = store["jobs"]
+    store["jobs"] = {job_id: jobs.pop(job_id)}
+    store["jobs"].update(list(jobs.items())[:repository.STORAGE_LANE_SLICE_ENTRIES - 2])
+    store["runs"] = {run_id: store["runs"][run_id]}
+    _coarse_ctime(monkeypatch, repo.store_path, 0)
+    _commit(repo, store)
+    repo._release_tick_store_source()
+    with repository.scheduler_tick_deadline(time.monotonic() + 30):
+        source = repo._tick_store_source()
+        with repo._mutation_scope(source=source) as (draft, admission):
+            assert source.content == repo.store_path.read_bytes()
+            assert _PhaseIndex.select(source, 30, None) is not None
+            draft["runs"][run_id]["wake_signal_id"] = "wake_next_tick"
+            repo._write_store_unlocked(draft, admission, publish_due=False, refresh_clock=False)
+    assert repo.get_active_run(run_id)["wake_signal_id"] == "wake_next_tick"
+
+
+@pytest.mark.parametrize("fraction", [0, 123_000_000])
+def test_recent_commit_detects_in_place_external_edit_with_identical_stat(ledger, monkeypatch, fraction):
+    repo, store, job_id, _ = ledger
+    _coarse_ctime(monkeypatch, repo.store_path, fraction)
+    _commit(repo, store)
+    before = repo._claim_store_generation()
+    subprocess.run([
+        sys.executable, "-I", "-c", """
+import os, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+st = path.stat()
+raw = path.read_bytes()
+edited = raw.replace('主固定巡检'.encode(), '新固定巡检'.encode(), 1)
+assert len(edited) == len(raw) and edited != raw
+if int(sys.argv[2]):
+    pos = edited.rindex(b'"updated_at":') + len(b'"updated_at":')
+    edited = edited[:pos] + b'2' + edited[pos + 1:]
+path.write_bytes(edited)
+os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+""", str(repo.store_path), str(fraction),
+    ], check=True)
+    assert before == repo._claim_store_generation()
+    assert not repository.cache_entry_trustworthy(repo.store_path.stat().st_mtime_ns)
+    assert repo.get_job(job_id)["name"] == "新固定巡检"
+    with repository.scheduler_tick_deadline(time.monotonic() + 30):
+        assert repo.get_job(job_id)["name"] == "新固定巡检"
+
+
+def test_committed_snapshot_expires_at_recheck(ledger, monkeypatch):
+    repo, store, job_id, _ = ledger
+    _commit(repo, store)
+    read_bytes = repository.read_atomic_store_bytes
+    reads = []
+
+    def counted(path):
+        if path == repo.store_path:
+            reads.append(path)
+        return read_bytes(path)
+
+    monkeypatch.setattr(repository, "read_atomic_store_bytes", counted)
+    monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic() + repository._STORE_PAYLOAD_CACHE_RECHECK_SECONDS)
+    assert repo.get_job(job_id)["name"] == "主固定巡检"
+    assert reads == [repo.store_path]
+
+
+def test_large_commit_is_not_retained_by_repository(ledger):
+    repo, store, job_id, _ = ledger
+    store["jobs"][job_id]["prompt"] = "测" * (repository._STORE_PAYLOAD_CACHE_MAX_BYTES // 3)
+    _commit(repo, store)
+    assert repo.store_path.stat().st_size > repository._STORE_PAYLOAD_CACHE_MAX_BYTES
+    assert repo._cached_store_entry is None
+    assert repo._active_committed_generation() is None
+    assert repo._bounded_store_source is None
+
+
+def test_str_subclass_keys_survive_full_then_incremental_commit(ledger):
+    class LedgerKey(str):
+        pass
+
+    repo, store, job_id, run_id = ledger
+    for name in ("jobs", "runs"):
+        store[name] = {LedgerKey(key): row for key, row in store[name].items()}
+    _commit(repo, store)
+    assert repo.store_path.read_bytes() == _canonical_reference_bytes(store)
+    with repo._mutation_scope() as (draft, admission):
+        draft["jobs"][job_id]["name"] = "新的巡检"
+        draft["runs"][run_id]["wake_signal_id"] = "wake_changed"
+        repo._write_store_unlocked(draft, admission)
+        expected = _canonical_reference_bytes(deepcopy(draft))
+    actual = repo.store_path.read_bytes()
+    decoded = json.loads(actual)
+    assert len(decoded["jobs"]) == len(decoded["runs"]) == 1000
+    assert actual == expected
+
+
+def test_top_level_json_keeps_numeric_types_and_signed_zero(ledger):
+    _, store, _, _ = ledger
+    store["schema_version"] = store["owner"] = 1
+    _, state = repository._LedgerEncodingState.encode_full(store)
+    for value in (1.0, True, 0.0, -0.0, False, {"count": 1}, {"count": True}):
+        store["schema_version"] = store["owner"] = value
+        text, state = state.encode_incremental(store, changed_jobs=set(), changed_runs=set())
+        assert text == repository._store_text(store)
+
+
+def test_tick_view_cannot_change_committed_rows(ledger):
+    repo, store, job_id, run_id = ledger
+    _commit(repo, store)
+    with repository.scheduler_tick_deadline(time.monotonic() + 30):
+        view = repo._tick_store_view()
+        with pytest.raises(TypeError):
+            view["jobs"][job_id]["schedule"]["kind"] = "invalid"
+        with pytest.raises(TypeError):
+            view["runs"][run_id]["owner"]["id"] = "invalid"
+        with pytest.raises(TypeError):
+            view["jobs"][job_id] = {}
+
+
+def test_transaction_views_cannot_change_committed_rows(ledger):
+    repo, store, job_id, run_id = ledger
+    _commit(repo, store)
+    view = repo._store_snapshot(readonly=True, include_clock=False)
+    with repo._mutation_scope() as (draft, _):
+        for name, key in (("jobs", job_id), ("runs", run_id)):
+            table = draft[name]
+            for row in (next(iter(table.values())), next(iter(table.items()))[1], table.peek(key)):
+                if isinstance(row, dict):
+                    row["owner"]["id"] = "invalid"
+                else:
+                    with pytest.raises(TypeError):
+                        row["owner"]["id"] = "invalid"
+            table[key]["owner"]["id"] = "private"
+            assert view[name][key]["owner"]["id"] == repo.owner["id"]
+    with repo._mutation_scope() as (draft, _):
+        assert draft["jobs"][job_id]["owner"] == draft["runs"][run_id]["owner"] == repo.owner
+        for name in ("jobs", "runs"):
+            assert next(iter(draft[name].values()))["owner"] == repo.owner
