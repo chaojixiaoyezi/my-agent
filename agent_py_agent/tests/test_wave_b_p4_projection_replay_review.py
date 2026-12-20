@@ -63,30 +63,23 @@ def _projection_or_none(tmp_path, run_id):
     return _owner_projection(tmp_path, run_id) if path.exists() else None
 
 
-# LLM: 首存在 canonical 与登记写入之后、首个 locator 写入之前中断（与进程在此处崩溃同态）；返回登记名与 run 编号。
-# 函数用途: 制造一个 canonical 已写、locator 缺失、run_index 仍 pending 的首存。
-def _crash_first_save_before_locator(manager, monkeypatch):
-    original_write = service_module._write_private_locator_if_changed
-    armed = {"on": True}
-
-    # 函数用途: 第一次写一个尚不存在的 task.json locator 时中断，其余透传。
-    def crash_locator(path, payload):
-        if armed["on"] and path.name == "task.json" and not path.exists():
-            armed["on"] = False
-            raise _SimulatedCrash("process died before the first locator write")
-        return original_write(path, payload)
+# 首版目录已经原子发表，投影登记也已落盘；在真正的索引提交边界模拟一次崩溃。
+def _crash_initial_index_commit(manager, monkeypatch):
+    def crash_index(task):
+        assert manager.persistence.run_index.pending_record(task.id) is not None
+        assert (manager.workspace / task.id / "task.json").is_file()
+        raise _SimulatedCrash("process died before the first run-index commit")
 
     with monkeypatch.context() as patch:
-        patch.setattr(service_module, "_write_private_locator_if_changed", crash_locator)
+        patch.setattr(manager.persistence.run_index, "upsert", crash_index)
         with pytest.raises(_SimulatedCrash):
-            manager.create_run(goal="crashes before locator", thought="t", plan=["a"])
+            manager.create_run(goal="crashes before initial index commit", thought="t", plan=["a"])
     [marker] = _markers(manager)
     return marker, marker.rpartition(".")[0]
 
 
-# LLM: 评审 P2-1 场景 1：另一服务的首存停在 guard 内（canonical 与登记已写、locator 未写）时，未闩住的同工作区
-#   服务触发重放；重放必须让路（busy）并保留在途登记，首存放行后照常发表收敛。
-# 函数用途: 验证重放不撤销在途首存的登记。
+# 新版首存先发表两个目录，再在 canonical guard 内登记投影并提交 run_index。
+# 即使 locator 已可读，重放仍须让路；不能抢在提交者之前发表或撤销登记。
 def test_replay_yields_to_inflight_first_commit_and_keeps_its_marker(tmp_path, monkeypatch):
     manager, home = _manager(tmp_path)
     seed = manager.create_run(goal="seed", thought="t", plan=["a"])
@@ -127,7 +120,7 @@ def test_replay_yields_to_inflight_first_commit_and_keeps_its_marker(tmp_path, m
         release.set()
         thread.join(30)
     run_id = seen["key"]
-    assert seen["locator"] is False
+    assert seen["locator"] is True
     assert report == {"replayed": 0, "skipped": 0, "cleared": 0, "busy": 1, "errors": 0}
     assert f"{run_id}.{seen['revision']}" in markers_during
     assert errors == []
@@ -204,14 +197,20 @@ def test_replay_does_not_publish_inflight_commit_before_its_run_index_update(tmp
     assert _markers(manager) == []
 
 
-# LLM: 评审 P2-1 场景 2：首存在 locator 写入前崩溃，run_index 仍有它的 pending 提交。先于索引恢复运行的重放必须
-#   让路并保留登记；索引恢复补齐 locator 与索引后重新武装重放，派生投影随即发表。
+# 新版首存在索引提交前崩溃、旧版在首个 locator 前崩溃，都保留 pending。恢复前均须让路。
 # 函数用途: 验证重放对待恢复的 pending 首存让路，恢复后收敛。
-def test_replay_defers_first_commit_awaiting_index_recovery_until_recovered(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_missing_locator", [False, True])
+def test_replay_defers_first_commit_awaiting_index_recovery_until_recovered(tmp_path, monkeypatch, legacy_missing_locator):
     manager, home = _manager(tmp_path)
     persistence = manager.persistence
     manager.create_run(goal="seed", thought="t", plan=["a"])
-    marker, run_id = _crash_first_save_before_locator(manager, monkeypatch)
+    marker, run_id = _crash_initial_index_commit(manager, monkeypatch)
+    locators = [(manager.workspace / run_id / name) for name in ("task.json", "run.json")]
+    if legacy_missing_locator:
+        # 同一合成首版的旧落盘切点：原有 canonical/登记保留，仅 locator 尚未发表。
+        for path in locators:
+            assert json.loads(path.read_bytes())["run_id"] == run_id
+            path.unlink()
     assert persistence.run_index.pending_record(run_id) is not None
     # 持创建门：期间任何索引恢复都要等待，重放一定先于恢复运行。
     with manager.creation_guard():
@@ -225,6 +224,7 @@ def test_replay_defers_first_commit_awaiting_index_recovery_until_recovered(tmp_
     report = _settle(persistence)
     assert report == {"replayed": 1, "skipped": 0, "cleared": 1, "busy": 0, "errors": 0}
     assert _markers(manager) == []
+    assert all(json.loads(path.read_bytes())["run_id"] == run_id for path in locators)
     assert _projection_or_none(tmp_path, run_id) is not None
     assert run_id in _run_ref_ids(home)
 
@@ -235,7 +235,7 @@ def test_replay_defers_first_commit_awaiting_index_recovery_until_recovered(tmp_
 def test_restart_prepare_recovers_first_commit_before_replaying_it(tmp_path, monkeypatch):
     manager, home = _manager(tmp_path)
     manager.create_run(goal="seed", thought="t", plan=["a"])
-    _marker, run_id = _crash_first_save_before_locator(manager, monkeypatch)
+    _marker, run_id = _crash_initial_index_commit(manager, monkeypatch)
     # 持创建门：重启服务的启动维护等待，索引恢复只在本线程的 prepare_run_index 内发生。
     with manager.creation_guard():
         restarted, _ = _manager(tmp_path, home)

@@ -414,6 +414,7 @@ def test_planner_lane_handoff_preserves_dispatch_cursor_and_one_history_turn(tmp
 @BOTH
 def test_publication_crossing_slice_deadline_resumes_attach_without_touching_renewal(tmp_path, owner, monkeypatch):
     from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
+    from agent_py_agent.tests.test_stage12_scheduler_progress import _observe_dispatch_clock
 
     store, thread, _ = _setup(tmp_path / "conversation-fixture")
     repo = _open(tmp_path, owner)
@@ -436,13 +437,9 @@ def test_publication_crossing_slice_deadline_resumes_attach_without_touching_ren
         clock[0] += 1
         return signal
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("queued dispatch consulted the claim clock")
-
     def guarded_dispatch(*args, **kwargs):
         with monkeypatch.context() as guard:
-            guard.setattr(repo._claim_clock, "apply_renewals", unexpected)
-            guard.setattr(repo._claim_clock, "write_scope", unexpected)
+            _observe_dispatch_clock(guard, repo._claim_clock)
             return original_dispatch(*args, **kwargs)
 
     def step(direct):

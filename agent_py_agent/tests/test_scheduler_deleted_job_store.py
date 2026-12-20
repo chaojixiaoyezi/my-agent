@@ -112,6 +112,7 @@ def test_one_encoding_per_commit_and_quota_matches_published_bytes(home, monkeyp
     encodings, sizes = [], []
     dumps = json.dumps
     check = scheduler.OwnerQuotaAdmission.check
+    assemble = scheduler._LedgerEncodingState._assemble_document
 
     def count(payload, *args, **kwargs):
         text = dumps(payload, *args, **kwargs)
@@ -119,11 +120,18 @@ def test_one_encoding_per_commit_and_quota_matches_published_bytes(home, monkeyp
             encodings.append((text + "\n").encode())
         return text
 
+    def count_assembly(state, store):
+        text = assemble(state, store)
+        encodings.append(text.encode())
+        return text
+
     def check_sizes(self, changes, **kwargs):
         changes = list(changes)
         sizes.extend(row.final_size for row in changes if row.path == repo.store_path)
         return check(self, changes, **kwargs)
 
+    # 新编码器逐行复用后只组装一次整账本；同时监听旧整本编码，不能双做。
+    monkeypatch.setattr(scheduler._LedgerEncodingState, "_assemble_document", count_assembly)
     monkeypatch.setattr(json, "dumps", count)
     monkeypatch.setattr(scheduler.OwnerQuotaAdmission, "check", check_sizes)
 
