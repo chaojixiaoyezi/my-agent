@@ -28,7 +28,15 @@ _ROW_DIGEST_CACHE: OrderedDict[tuple, tuple[str, int]] = OrderedDict()
 # 缓存诊断单条消息摘要进程内LRU缓存当前已占用的总字节数
 _ROW_CACHE_BYTES = 0
 _CHAIN_STEP_CACHE: OrderedDict[tuple[str, str], str] = OrderedDict()
-_DIGEST_TLS = threading.local()
+class _DigestThreadState(threading.local):
+    """每线程的摘要观测状态；类属性给出线程首次访问时的初值。"""
+
+    track_key = False
+    observed_key = None
+    batch = None
+
+
+_DIGEST_TLS = _DigestThreadState()
 
 # 链式摘要每个检查点之间的消息条数：块越小，定位越准，但保存的检查点越多。
 _CHAIN_BLOCK_SIZE_COUNT = 32
@@ -146,34 +154,71 @@ def _row_cache_size(key: tuple, digest: str) -> int:
     return size
 
 
+def _store_row_digest_unlocked(key: tuple, digest: str, size: int) -> None:
+    global _ROW_CACHE_BYTES
+    if not _ROW_DIGEST_CACHE:
+        _ROW_CACHE_BYTES = 0
+    previous = _ROW_DIGEST_CACHE.pop(key, None)
+    if previous is not None:
+        _ROW_CACHE_BYTES = max(0, _ROW_CACHE_BYTES - previous[1])
+    _ROW_DIGEST_CACHE[key] = (digest, size)
+    _ROW_CACHE_BYTES += size
+    while _ROW_DIGEST_CACHE and (
+        len(_ROW_DIGEST_CACHE) > _MAX_ROW_CACHE_ENTRIES or _ROW_CACHE_BYTES > _MAX_ROW_CACHE_BYTES
+    ):
+        _ROW_CACHE_BYTES = max(0, _ROW_CACHE_BYTES - _ROW_DIGEST_CACHE.popitem(last=False)[1][1])
+
+
+def _store_chain_step_unlocked(key: tuple[str, str], chain: str) -> None:
+    _CHAIN_STEP_CACHE[key] = chain
+    _CHAIN_STEP_CACHE.move_to_end(key)
+    while len(_CHAIN_STEP_CACHE) > _MAX_CHAIN_CACHE_ENTRIES:
+        _CHAIN_STEP_CACHE.popitem(last=False)
+
+
 # LLM: 只在锁内更新LRU和字节账；并发重复计算可替换同键，但不能重复计费或遗留超限缓存。
 # 函数用途: 保存一条可缓存摘要，按最久未使用顺序同时满足条数和字节上限。
 def _remember_row_digest(key: tuple, digest: str, size: int) -> None:
-    global _ROW_CACHE_BYTES
     with _CACHE_LOCK:
-        if not _ROW_DIGEST_CACHE:
-            _ROW_CACHE_BYTES = 0
-        previous = _ROW_DIGEST_CACHE.pop(key, None)
-        if previous is not None:
-            _ROW_CACHE_BYTES = max(0, _ROW_CACHE_BYTES - previous[1])
-        _ROW_DIGEST_CACHE[key] = (digest, size)
-        _ROW_CACHE_BYTES += size
-        while _ROW_DIGEST_CACHE and (
-            len(_ROW_DIGEST_CACHE) > _MAX_ROW_CACHE_ENTRIES or _ROW_CACHE_BYTES > _MAX_ROW_CACHE_BYTES
-        ):
-            _ROW_CACHE_BYTES = max(0, _ROW_CACHE_BYTES - _ROW_DIGEST_CACHE.popitem(last=False)[1][1])
+        _store_row_digest_unlocked(key, digest, size)
+
+
+class _RequestDigestBatch:
+    """单次请求局部摘要与不变前缀链状态：整次扫描至多批量读一次、有新项时批量写一次。"""
+
+    def __init__(self, pre_keys: list[tuple[object, tuple | None]]) -> None:
+        self._pre_keys = pre_keys
+        self._cursor = 0
+        self.row_hits: dict[tuple, str] = {}
+        self.chain_hits: dict[tuple[str, str], str] = {}
+        self.pending_rows: list[tuple[tuple, str, int]] = []
+        self.pending_chains: list[tuple[tuple[str, str], str]] = []
+
+    def key_for(self, message: object) -> tuple | None:
+        if self._cursor < len(self._pre_keys):
+            expected, cached_key = self._pre_keys[self._cursor]
+            self._cursor += 1
+            if expected is message:
+                return cached_key
+        return _strict_json_cache_key(message)
 
 
 # LLM: 结构冻结、JSON、SHA256和大小估算均在锁外；仅当序列化载荷与前后结构键一致才入LRU，finally清理TLS防止驻留。
 # 函数用途: 为未变化的消息复用摘要，并发原位改写（含内层ABA）或超大行不污染缓存也不滞留TLS。
 def _row_digest(message: object) -> str:
-    key = _strict_json_cache_key(message)
+    batch: _RequestDigestBatch | None = _DIGEST_TLS.batch
+    key = batch.key_for(message) if batch is not None else _strict_json_cache_key(message)
     if key is not None:
-        with _CACHE_LOCK:
-            cached = _ROW_DIGEST_CACHE.get(key)
-            if cached is not None:
-                _ROW_DIGEST_CACHE.move_to_end(key)
-                return cached[0]
+        if batch is not None:
+            hit = batch.row_hits.get(key)
+            if hit is not None:
+                return hit
+        else:
+            with _CACHE_LOCK:
+                cached = _ROW_DIGEST_CACHE.get(key)
+                if cached is not None:
+                    _ROW_DIGEST_CACHE.move_to_end(key)
+                    return cached[0]
     _DIGEST_TLS.track_key = key is not None
     _DIGEST_TLS.observed_key = None
     try:
@@ -185,18 +230,31 @@ def _row_digest(message: object) -> str:
         ):
             size = _row_cache_size(key, digest)
             if size <= _MAX_SINGLE_ROW_CACHE_BYTES:
-                _remember_row_digest(key, digest, size)
+                if batch is not None:
+                    batch.row_hits[key] = digest
+                    batch.pending_rows.append((key, digest, size))
+                else:
+                    _remember_row_digest(key, digest, size)
         return digest
     finally:
         _DIGEST_TLS.track_key = False
         _DIGEST_TLS.observed_key = None
 
 
-# LLM: 链步按上一链值与严格行摘要缓存，散列在锁外；中间消息变更仍会改变它之后的每个检查点。
+# LLM: 链步在请求内走局部状态与已命中的不变前缀，不逐条消息争抢全局LRU锁；中间变更仍改变其后全部检查点。
 # 函数用途: 复用未变化前缀的链步，保留原“上一链值+NUL+行摘要”字节算法。
 def _chain_step_digest(previous_chain: str, row_digest: str) -> str:
     """行结构只核对一次；运输链和正文链共享已计算的严格行摘要。"""
     key = (previous_chain, row_digest)
+    batch: _RequestDigestBatch | None = _DIGEST_TLS.batch
+    if batch is not None:
+        hit = batch.chain_hits.get(key)
+        if hit is not None:
+            return hit
+        chain = hashlib.sha256(f"{previous_chain}\0{row_digest}".encode()).hexdigest()
+        batch.chain_hits[key] = chain
+        batch.pending_chains.append((key, chain))
+        return chain
     with _CACHE_LOCK:
         cached = _CHAIN_STEP_CACHE.get(key)
         if cached is not None:
@@ -204,10 +262,7 @@ def _chain_step_digest(previous_chain: str, row_digest: str) -> str:
             return cached
     chain = hashlib.sha256(f"{previous_chain}\0{row_digest}".encode()).hexdigest()
     with _CACHE_LOCK:
-        _CHAIN_STEP_CACHE[key] = chain
-        _CHAIN_STEP_CACHE.move_to_end(key)
-        while len(_CHAIN_STEP_CACHE) > _MAX_CHAIN_CACHE_ENTRIES:
-            _CHAIN_STEP_CACHE.popitem(last=False)
+        _store_chain_step_unlocked(key, chain)
     return chain
 
 
@@ -217,25 +272,103 @@ def _message_checkpoints(
     include_content: bool,
     extra_positions: Sequence[int] = (),
 ) -> tuple[list[dict], list[dict]]:
-    """单遍读取消息，逐行共享摘要；仅保留固定尾窗，不积累全历史检查点或正文副本。"""
-    chain = content_chain = _digest("request_surface.v2.seed")
+    """单遍读取消息，按请求批量预取行摘要与不变前缀链步，逐行局部推进链值。"""
+    seed = _digest("request_surface.v2.seed")
+    pre_keys: list[tuple[object, tuple | None]] = []
+    row_plan: list[tuple[object, tuple | None, object, tuple | None]] = []
+    for row in rows:
+        wire_key = _strict_json_cache_key(row)
+        pre_keys.append((row, wire_key))
+        if include_content:
+            content_row = _without_message_cache_control(row)
+            if content_row is row:
+                content_key = wire_key
+            else:
+                content_key = _strict_json_cache_key(content_row)
+                pre_keys.append((content_row, content_key))
+        else:
+            content_row, content_key = row, wire_key
+        row_plan.append((row, wire_key, content_row, content_key))
+
+    batch = _RequestDigestBatch(pre_keys)
+    if row_plan:
+        with _CACHE_LOCK:
+            for _, key in pre_keys:
+                if key is not None and key not in batch.row_hits:
+                    cached = _ROW_DIGEST_CACHE.get(key)
+                    if cached is not None:
+                        _ROW_DIGEST_CACHE.move_to_end(key)
+                        batch.row_hits[key] = cached[0]
+            pref_chain = pref_content_chain = seed
+            wire_alive = True
+            content_alive = include_content
+            for row, wire_key, content_row, content_key in row_plan:
+                prev_pref_chain = pref_chain
+                wire_digest = batch.row_hits.get(wire_key) if wire_key is not None else None
+                if wire_alive and wire_digest is not None:
+                    step_key = (pref_chain, wire_digest)
+                    next_chain = _CHAIN_STEP_CACHE.get(step_key)
+                    if next_chain is not None:
+                        _CHAIN_STEP_CACHE.move_to_end(step_key)
+                        batch.chain_hits[step_key] = next_chain
+                        pref_chain = next_chain
+                    else:
+                        wire_alive = False
+                else:
+                    wire_alive = False
+                if content_alive:
+                    content_digest = (
+                        wire_digest
+                        if content_row is row
+                        else (batch.row_hits.get(content_key) if content_key is not None else None)
+                    )
+                    if wire_alive and pref_content_chain == prev_pref_chain and content_digest == wire_digest:
+                        pref_content_chain = pref_chain
+                    elif content_digest is not None:
+                        c_step_key = (pref_content_chain, content_digest)
+                        next_c_chain = _CHAIN_STEP_CACHE.get(c_step_key)
+                        if next_c_chain is not None:
+                            _CHAIN_STEP_CACHE.move_to_end(c_step_key)
+                            batch.chain_hits[c_step_key] = next_c_chain
+                            pref_content_chain = next_c_chain
+                        else:
+                            content_alive = False
+                    else:
+                        content_alive = False
+                if not wire_alive and not content_alive:
+                    break
+
+    chain = content_chain = seed
     checkpoints: deque[dict] = deque(maxlen=_CHAIN_CHECKPOINT_LIMIT_COUNT)
     content_checkpoints: deque[dict] = deque(maxlen=_CHAIN_CHECKPOINT_LIMIT_COUNT)
     extra_set = {p for p in (extra_positions or ()) if type(p) is int and 1 <= p <= len(rows)}
-    for position, row in enumerate(rows, start=1):
-        row_digest = _row_digest(row)
-        previous_chain = chain
-        chain = _chain_step_digest(chain, row_digest)
-        if include_content:
-            content_row = _without_message_cache_control(row)
-            content_digest = row_digest if content_row is row else _row_digest(content_row)
-            content_chain = (chain if content_chain == previous_chain and content_digest == row_digest
-                             else _chain_step_digest(content_chain, content_digest))
-        if position % _CHAIN_BLOCK_SIZE_COUNT == 0 or position in extra_set or position == len(rows):
-            checkpoints.append({"index": position, "chain": chain})
+    previous_batch = _DIGEST_TLS.batch
+    _DIGEST_TLS.batch = batch
+    try:
+        for position, (row, _wire_key, content_row, _content_key) in enumerate(row_plan, start=1):
+            row_digest = _row_digest(row)
+            previous_chain = chain
+            chain = _chain_step_digest(chain, row_digest)
             if include_content:
-                content_checkpoints.append({"index": position, "chain": content_chain})
-    return list(checkpoints), list(content_checkpoints)
+                content_digest = row_digest if content_row is row else _row_digest(content_row)
+                content_chain = (
+                    chain
+                    if content_chain == previous_chain and content_digest == row_digest
+                    else _chain_step_digest(content_chain, content_digest)
+                )
+            if position % _CHAIN_BLOCK_SIZE_COUNT == 0 or position in extra_set or position == len(rows):
+                checkpoints.append({"index": position, "chain": chain})
+                if include_content:
+                    content_checkpoints.append({"index": position, "chain": content_chain})
+        if batch.pending_rows or batch.pending_chains:
+            with _CACHE_LOCK:
+                for key, digest, size in batch.pending_rows:
+                    _store_row_digest_unlocked(key, digest, size)
+                for step_key, step_chain in batch.pending_chains:
+                    _store_chain_step_unlocked(step_key, step_chain)
+        return list(checkpoints), list(content_checkpoints)
+    finally:
+        _DIGEST_TLS.batch = previous_batch
 
 
 # LLM: OpenAI Responses 会在外层包一层 type=="namespace" 容器，内层才是真实工具列表；
