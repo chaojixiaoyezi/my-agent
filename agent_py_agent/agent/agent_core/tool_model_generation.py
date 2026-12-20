@@ -130,6 +130,7 @@ from .runtime.guidance import (
     mark_injected_turn_input_submitted,
     restore_turn_input_after_failed_provider_call,
 )
+from .model.context_estimate_cache import estimate_memo_for
 from .subagent import model_selection
 from .tool_ir_guidance import unforwarded_runtime_guidance
 from .tool_ir_history import (
@@ -1209,6 +1210,7 @@ def _native_provider_messages(agent: object, params: object) -> list[dict] | Non
     return _with_pending_observation_screenshot(
         project_native_provider_messages(
             history, prior_messages=getattr(params, "provider_history_messages", None),
+            memo=estimate_memo_for(params),
         ),
         params,
         agent,
