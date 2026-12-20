@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -131,9 +132,9 @@ def test_quiet_passes_reuse_the_single_head_epoch_and_a_publication_rolls_it_ove
     loads = []
     original = candidate_node_maintenance.read_marks
 
-    def read_marks(home, name, size):
+    def read_marks(home, name, size, *, offset=0):
         loads.append(name)
-        return original(home, name, size)
+        return original(home, name, size, offset=offset)
 
     monkeypatch.setattr(candidate_node_maintenance, "read_marks", read_marks)
 
@@ -141,10 +142,20 @@ def test_quiet_passes_reuse_the_single_head_epoch_and_a_publication_rolls_it_ove
         return report.scan_cursor[KEY]["status"] == "complete"
 
     first = _until(retention, later, complete).scan_cursor[KEY]["mark"]
-    second = _until(retention, later, complete).scan_cursor[KEY]["mark"]
+    assert first["marked"] > 128 and loads == []
+    assert path not in retention_scan._CANDIDATE_NODE_MARKS
+    # 轮末释放驻留集合。下一轮可以从同一份检查点核对分片，不能遍历旧树或追加标记。
+    with monkeypatch.context() as quiet:
+        quiet.setattr(retention_scan, "_push_candidate_reference", lambda *_: pytest.fail("静默轮重新标记"))
+        quiet.setattr(candidate_node_maintenance, "append_marks", lambda *_: pytest.fail("静默轮重写标记"))
+        second = _until(retention, later, complete).scan_cursor[KEY]["mark"]
     # 只见过一个头的周期，下一轮沿用同一集合与日志，只重新清扫，不重新标记整棵树。
     assert (second["epoch"], second["marked"], second["merged"]) == (first["epoch"], first["marked"], False)
-    assert first["marked"] > 128 and loads == []
+    assert second["digest"] == first["digest"] and not second["pending"]
+    assert path not in retention_scan._CANDIDATE_NODE_MARKS
+    index = candidate_node_maintenance.index_name(first["epoch"], first["digest"])
+    shards = {name for name in _checkpoint_files(home) if name.endswith(".marks")}
+    assert shards and Counter(loads) == {index: len(shards), **dict.fromkeys(shards, 1)}
 
     service.transition(candidate_row(0).candidate_id, "approved", reviewer="gc-safety")
     third = _until(retention, later, complete).scan_cursor[KEY]["mark"]

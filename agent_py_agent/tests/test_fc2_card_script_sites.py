@@ -508,6 +508,10 @@ def test_sm4_gmt_0002_2012_vector_and_end_to_end_dual_loopback_sites_zero_leak(t
         encoding="utf-8",
     )
 
+    from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
+
+    # 在相同的连接生命周期比较工作区，保留运行中 FD 核对和全文件泄漏扫描。
+    assert retire_idle_runtime_connections(ws_dir / "runtime.db")
     tmpdir_before = set(os.listdir(tmpdir_path))
     ws_before = set(os.listdir(ws_dir))
     children_before = _child_pids_of_self()
@@ -743,6 +747,7 @@ def test_sm4_gmt_0002_2012_vector_and_end_to_end_dual_loopback_sites_zero_leak(t
             turn_red.close()
 
         # 5. Verify zero lingering child processes, zero temp files/cookie jars
+        assert retire_idle_runtime_connections(ws_dir / "runtime.db")
         children_after = _child_pids_of_self()
         tmpdir_after = set(os.listdir(tmpdir_path))
         ws_after = set(os.listdir(ws_dir))
