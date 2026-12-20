@@ -302,6 +302,29 @@ def provider_attempt_admission(callback: Callable[[dict[str, object]], None]) ->
         _PROVIDER_ATTEMPT_ADMISSION.reset(binding)
 
 
+class SubmittedResponseLost(RuntimeError):
+    """压缩后的业务正文已写完，但没有确认的供应商回执。"""
+
+    provider_retry_eligible = False
+
+
+_EXPECT_SUBMITTED_RECEIPT: ContextVar[bool] = ContextVar("expect_submitted_receipt", default=False)
+
+
+@contextmanager
+def submitted_response_receipt() -> Iterator[None]:
+    binding = _EXPECT_SUBMITTED_RECEIPT.set(True)
+    try:
+        yield
+    finally:
+        _EXPECT_SUBMITTED_RECEIPT.reset(binding)
+
+
+def _raise_if_submitted_response_lost(error: BaseException) -> None:
+    if _EXPECT_SUBMITTED_RECEIPT.get():
+        raise SubmittedResponseLost("业务请求体已写完，读取供应商回执时连接中断") from error
+
+
 def has_provider_attempt_admission() -> bool:
     return _PROVIDER_ATTEMPT_ADMISSION.get() is not None
 
@@ -458,7 +481,7 @@ def _post_json(request: GatewayRequest) -> dict[str, Any]:
     #   正文完整读完才结束分段计时的读正文阶段（未开启计时时 finish_body_read 原样返回）。
     # 函数用途: 完成一次有界 HTTP 正文读取，所有出口释放当前响应。
     def _once() -> bytes:
-        with _gateway_response_scope(_open_gateway_request(request)) as (resp, response_guard):
+        with _gateway_response_scope(_open_gateway_request(request), submitted_result=True) as (resp, response_guard):
             with _provider_interrupt_callback(response_guard.cancel):
                 try:
                     with _request_deadline_scope(request, response_guard):
@@ -655,7 +678,7 @@ def _stream_watchdog_timeout_error(
 # LLM: Valid SSE data resets rolling idle; teardown IncompleteRead preserves the watchdog's typed phase before outer transport normalization.
 # 函数用途: 读取模型流并及时收回超时连接；因超时关闭产生的断流仍记真实超时阶段。
 def _stream_with_watchdog(request: GatewayRequest) -> Iterator[str]:
-    with _gateway_response_scope(_open_gateway_request(request)) as (resp, response_guard):
+    with _gateway_response_scope(_open_gateway_request(request), submitted_result=True) as (resp, response_guard):
         with _provider_interrupt_callback(response_guard.cancel):
             if _provider_is_interrupted():
                 raise InterruptedError("模型接口流式请求已被用户停止")
@@ -1016,7 +1039,7 @@ class _GatewayResponseGuard:
 # LLM: 有池租约时先证明 EOF 再关闭；消费者停止可零等待读取尾部，异常或中止不归还连接，无池路径保持原收尾。
 # 函数用途: 独占一次 provider 响应的生命周期，结束时关闭它并归还连接与排队资源。
 @contextmanager
-def _gateway_response_scope(response: Any):
+def _gateway_response_scope(response: Any, *, submitted_result: bool = False):
     """Own one provider response without invoking urllib's racy context exit."""
     guard = _GatewayResponseGuard(response)
     ending = "error"
@@ -1025,6 +1048,10 @@ def _gateway_response_scope(response: Any):
         ending = "normal"
     except GeneratorExit:
         ending = "consumer_stopped"
+        raise
+    except (ConnectionResetError, TimeoutError, http.client.IncompleteRead, ProviderTimeoutError) as exc:
+        if submitted_result:
+            _raise_if_submitted_response_lost(exc)
         raise
     finally:
         body_complete = None
@@ -1058,6 +1085,9 @@ def _request_deadline_scope(request: GatewayRequest, guard: Any):
     watchdog.start()
     try:
         yield
+    except SubmittedResponseLost:
+        # 实测 1 秒总期限曾把已发未确认改成可重试超时，本机接收端收到两份业务 POST。
+        raise
     except Exception:
         _check_gateway_deadline(request, guard)
         raise
@@ -1249,6 +1279,10 @@ def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt
             raise
         _request_retry_wait(request, retry_wait_seconds)
         return None
+    except SubmittedResponseLost as exc:
+        _emit_provider_attempt({**base_event, "status": "failed", "error_type": type(exc).__name__,
+                                "retry_scheduled": False}, timing)
+        raise
     except _NETWORK_IO_ERRORS as exc:
         retry_scheduled = _should_retry_network_error(exc, attempt, last_attempt)
         stale = getattr(exc, "stale_reused_connection", False) is True
@@ -1443,7 +1477,7 @@ def _gateway_urlopen_unlimited(req: urllib.request.Request, request: GatewayRequ
     except Exception as exc:
         open_guard.release()
         _close_failed_provider_open(response[0], exc, cancelled=open_guard.cancelled)
-        if stream:
+        if stream and not isinstance(exc, SubmittedResponseLost):
             remaining_deadline_seconds(request.deadline)
             if open_guard.first_event_expired or _is_timeout_exception(exc):
                 phase = "" if open_guard.first_event_deadline is not None else "handshake"
@@ -1689,9 +1723,19 @@ def _connect_with_split_timeout(connection: _SplitTimeoutHTTPConnection | _Split
         connection.sock.settimeout(min(connection._provider_read_timeout, remaining) if remaining is not None else connection._provider_read_timeout)
 
 
+class _SubmittedResponseConnection:
+    def getresponse(self):
+        # 本机接收端读完正文后复位；标准库只在写入 request() 返回后才进入 getresponse()。
+        try:
+            return super().getresponse()
+        except (ConnectionResetError, TimeoutError) as exc:
+            _raise_if_submitted_response_lost(exc)
+            raise
+
+
 # LLM: HTTP 连接必须绑定本 attempt guard，显式总期限不得在连接后重新获得完整读取预算。
 # 类用途: 为 HTTP provider 分离连接和读取限制，保留当前连接取消与总期限事实。
-class _SplitTimeoutHTTPConnection(http.client.HTTPConnection):
+class _SplitTimeoutHTTPConnection(_SubmittedResponseConnection, http.client.HTTPConnection):
     # LLM: guard/deadline 只属于当前 attempt；None 保留普通请求合同，不能跨请求共享取消状态。
     #   分段计时只在选项带 timing 时装到本实例上（没有 TLS 阶段）。
     # 函数用途: 初始化带双超时和可选绝对期限的 HTTPConnection。
@@ -1729,7 +1773,7 @@ class _SplitTimeoutHTTPConnection(http.client.HTTPConnection):
 
 # LLM: HTTPS 与 HTTP 共用 guard/deadline 合同，TLS 完成后读取窗口仍受同一个绝对期限约束。
 # 类用途: 为 HTTPS provider 分离连接和读取限制，暴露当前 TLS 连接的中断句柄。
-class _SplitTimeoutHTTPSConnection(http.client.HTTPSConnection):
+class _SplitTimeoutHTTPSConnection(_SubmittedResponseConnection, http.client.HTTPSConnection):
     # LLM: guard/deadline 只绑定本 attempt；TLS context 和代理隧道继续沿标准库入口，不复制第二传输链。
     #   分段计时只在选项带 timing 时装到本实例上（含 TLS 握手阶段）。
     # 函数用途: 初始化带 TLS、双超时和可选绝对期限的 HTTPSConnection。

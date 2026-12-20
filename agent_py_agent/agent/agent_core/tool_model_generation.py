@@ -9,7 +9,7 @@ import sys
 import time
 import uuid
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -21,8 +21,14 @@ from ..backends.errors import (
     ProviderRequestRejectedError,
     ProviderResponseError,
     ProviderTimeoutError,
+    ProviderUsageLimitError,
+    provider_error_http_status,
 )
-from ..backends.gateway_helpers import provider_attempt_observer
+from ..backends.gateway_helpers import (
+    SubmittedResponseLost,
+    provider_attempt_observer,
+    submitted_response_receipt,
+)
 from ..backends.provider_backoff import provider_logical_call_id, register_provider_logical_success
 from ..backends.reply_diagnostics import remember_model_call
 from ..backends.request_budget import RequestBudgetExceeded, RequestTokenBudget
@@ -70,6 +76,7 @@ from ..scheduler.effect_scope import SchedulerEffectRejected, scheduler_effect_s
 from ..settings.defaults import config_value_or_default
 from ..settings.reasoning_effort import (
     clear_next_call_reasoning_level,
+    next_call_override_applies,
     next_call_override_owned,
     request_reasoning_options,
 )
@@ -376,6 +383,7 @@ class _ModelGenerationState:
     logical_call_id: str = ""
     compact_proof: CommittedCompactProof | None = field(default=None, repr=False, compare=False)
     compact_previous_call_id: str = ""
+    compact_refused_reasoning: tuple[bool, str] | None = None
 
 
 # LLM: 工具模型轮先按可选真实 child 范围冻结输入，再沿原 IR/preflight/调用/用量路径；冻结未知不改变有效模型。
@@ -1066,6 +1074,7 @@ def _start_model_generation(request: ModelGenerateParams) -> _ModelGenerationSta
     tool_choice = model_turn_tool_choice(request.params, tools)
     _remember_model_turn_tool_choice(request.params, tool_choice)
     proof = committed_compact_proof(request.params)
+    previous, refused_reasoning = proof.permit.previous_send() if proof is not None else ("", None)
     return _ModelGenerationState(
         agent=request.agent,
         params=request.params,
@@ -1075,7 +1084,7 @@ def _start_model_generation(request: ModelGenerateParams) -> _ModelGenerationSta
         tool_rounds=request.tool_rounds,
         logical_call_id=request.logical_call_id,
         compact_proof=proof,
-        compact_previous_call_id=proof.permit.current_call_id() if proof is not None else "",
+        compact_previous_call_id=previous, compact_refused_reasoning=refused_reasoning,
         first_token_timeout_seconds=first_token_estimate.timeout_seconds,
         on_chunk=on_chunk,
         retry_sink=request.params.effective_on_chunk,
@@ -2375,7 +2384,8 @@ def _provider_request_options(backend, state: _ModelGenerationState, *, forced: 
         if bool(getattr(backend, "stream_enabled", False))
         else None
     )
-    thinking_disabled, effort = request_reasoning_options(
+    refused = state.compact_refused_reasoning if isinstance(state, _ModelGenerationState) else None
+    thinking_disabled, effort = refused or request_reasoning_options(
         getattr(state, "agent", None), getattr(state, "params", None), backend, forced=forced,
     )
     token_budget = getattr(state, "token_budget", None)
@@ -2473,10 +2483,25 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
         try:
             if isinstance(liveness, _CallLiveness):
                 _submit_guidance_before_send(state, liveness)
-            result = backend.generate(prompt, **kwargs)
+            with submitted_response_receipt() if attempt is not None else nullcontext():
+                result = backend.generate(prompt, **kwargs)
+        except SubmittedResponseLost as exc:
+            if attempt is None:
+                raise
+            raise attempt.response_lost() from exc
         except (InterruptedError, ToolCancelled, ModelCallAbandonedError, SchedulerEffectRejected):
             if attempt is not None:
                 attempt.finish(retry=False)
+            raise
+        except ProviderUsageLimitError as exc:
+            if attempt is not None:
+                # 合成 Gateway 的 429 后，单次降档被消费，重投影唯一变化是 thinking；只交接本次临时选项。
+                options = kwargs.get("request_options")
+                one_shot = state.compact_refused_reasoning is not None or next_call_override_applies(state.params)
+                refused = provider_error_http_status(exc) == 429
+                reasoning = ((options.thinking_disabled, options.reasoning_effort)
+                             if refused and one_shot and options is not None else None)
+                attempt.finish(retry=True, refused=refused, refused_reasoning=reasoning)
             raise
         except (ProviderRequestRejectedError, ProviderResponseError):
             # 明确拒绝或已返回的响应可沿原策略重新组装；其后的纠正请求是新的业务输入。

@@ -46,7 +46,10 @@ from ..conversation import (
     technical_continuation,
     tool_discovery,
 )
-from ..conversation.compact_guard import raise_if_compact_interrupted
+from ..conversation.compact_guard import (
+    RefusedCompactCheckpointAdvanced,
+    raise_if_compact_interrupted,
+)
 from ..conversation.compact_progress import (
     COMPACT_AUTHORITY_CONVERSATION,
     COMPACT_AUTHORITY_TURN_LOCAL,
@@ -2673,6 +2676,11 @@ def _prepare_and_send_tool_loop_request_steps(
             agent, selected, tool_rounds, first_prompt=selected_prompt, timings=timings,
         )
         return ModelTurnRequest(prompt, response, selected)
+    except RefusedCompactCheckpointAdvanced as advanced:
+        # 沿用 429 后已安排的那一次尝试；此时还没有新的物理发送或工具轮。
+        prepared, prompt = advanced.previous.proof.rebuild_refused(agent, advanced)
+        prompt, response = yield from request_steps(agent, prepared, tool_rounds, first_prompt=prompt, timings=timings)
+        return ModelTurnRequest(prompt, response, prepared)
     except model_request_selection.ModelRequestSelectionRejected:
         # 宿主只在候选首次发送前拒绝；撤销候选后沿同一次准备的原参数与原 prompt 执行一次。
         model_request_selection.reject_request_selection(agent, selected)

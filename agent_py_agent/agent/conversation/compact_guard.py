@@ -95,6 +95,16 @@ class ConversationCompactError(RecoverableRuntimeError):
         self.fixed_floor_proof = fixed_floor_proof
 
 
+class RefusedCompactCheckpointAdvanced(ConversationCompactError):
+    """上一请求已被明确拒绝，现有更新的已提交检查点；不授予重放旧正文的资格。"""
+
+    def __init__(self, previous, thread):
+        super().__init__("供应商已明确拒绝上一请求；检查点已前移，旧载荷未重发。",
+                         code="COMPACT_REFUSED_CHECKPOINT_ADVANCED")
+        self.previous = previous
+        self.thread = thread
+
+
 @dataclass
 class CompactAttemptBudget:
     """同一次候选的物理调用账本：remaining 是缓存、纠正、缩窗及底层重试共用且永不回补的重试配额；

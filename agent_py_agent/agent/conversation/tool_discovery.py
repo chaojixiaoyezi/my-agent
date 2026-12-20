@@ -464,11 +464,18 @@ class _CompactSendPermit:
     lock: Lock = field(default_factory=Lock, repr=False)
     attempt: _CompactPhysicalAttempt | None = field(default=None, repr=False)
     retry_ready: bool = False
+    refused_reasoning: tuple[bool, str] | None = None
+    refused: bool = False
     completed: bool = False
 
-    def current_call_id(self):
+    def previous_send(self) -> tuple[str, tuple[bool, str] | None]:
         with self.lock:
-            return self.attempt.call_id if self.attempt is not None else ""
+            if self.attempt is None:
+                return "", self.refused_reasoning if not self.used else None
+            return self.attempt.call_id, self.refused_reasoning if self.retry_ready else None
+
+    def current_call_id(self):
+        return self.previous_send()[0]
 
     def consume_once(self, attempt=None) -> bool:
         with self.lock:
@@ -489,6 +496,7 @@ class CommittedCompactProof:
     # 原件与合法候选共享一次发送资格，候选被拒或探针超时均不消费。
     permit: _CompactSendPermit = field(default_factory=_CompactSendPermit, repr=False, compare=False)
     recovery_facts: CompactRecoveryFacts | None = field(default=None, repr=False, compare=False)
+    rebuild_refused: Callable | None = field(default=None, repr=False, compare=False)
 
     def __deepcopy__(self, memo):
         # 原生 IR 恢复也会复制 live state；所有副本始终共用一次发送资格。
@@ -506,11 +514,17 @@ class _CompactPhysicalAttempt:
     payload_digest: str
     number: int
 
-    def finish(self, *, retry: bool) -> None:
+    def response_lost(self) -> Exception:
+        self.finish(retry=False)
+        return _compact_send_error(self, "ATTEMPT_CONFLICT", "请求体已写完，等待供应商回执时连接中断")
+
+    def finish(self, *, retry: bool, refused: bool = False, refused_reasoning: tuple[bool, str] | None = None) -> None:
         permit = self.proof.permit
         with permit.lock:
             if permit.attempt is self:
                 permit.retry_ready = retry
+                permit.refused_reasoning = refused_reasoning
+                permit.refused = refused
                 if not retry:
                     permit.attempt = None
 
@@ -570,7 +584,7 @@ def _compact_authority(params):
 
 
 def bind_committed_compact_surface(params, surface: CompactSurfaceCAS | None, *, thread=None, projection=None,
-                                   recovery_facts=None) -> None:
+                                   recovery_facts=None, rebuild_refused=None, refused_reasoning=None) -> None:
     """获胜后把一次性的表面凭据带到真正发请求的边界。"""
     state = getattr(params, "live_archive_state", None)
     if surface is not None and isinstance(state, dict):
@@ -578,7 +592,8 @@ def bind_committed_compact_surface(params, surface: CompactSurfaceCAS | None, *,
             surface, _checkpoint_identity(thread) if thread is not None else None,
             _compact_authority(params) if thread is not None else None,
             _payload_digest((projection.provider_prompt, projection.messages)) if projection is not None else "",
-            recovery_facts=recovery_facts)
+            permit=_CompactSendPermit(refused_reasoning=refused_reasoning),
+            recovery_facts=recovery_facts, rebuild_refused=rebuild_refused)
 
 
 def _payload_digest(payload) -> str:
@@ -669,6 +684,16 @@ def verify_committed_compact_projection(agent, params, projection, *, consume=Fa
                     change = "PAYLOAD_CHANGED", "实际业务载荷与首发冻结摘要不同"
     if change:
         if previous is not None:
+            if (change[0] == "CHECKPOINT_CHANGED" and proof.rebuild_refused is not None and latest is not None
+                    and latest.compact_generation > proof.checkpoint[1] and _checkpoint_identity(latest)[3] == proof.checkpoint[3]):
+                from .compact_guard import RefusedCompactCheckpointAdvanced
+
+                # 只有已明确拒绝的那次重试可交接至新检查点；在途或结果未知的发送不能交接。
+                with permit.lock:
+                    if permit.attempt is previous and permit.retry_ready and permit.refused:
+                        permit.attempt = None
+                        permit.retry_ready = False
+                        raise RefusedCompactCheckpointAdvanced(previous, latest)
             previous.finish(retry=False)
         raise _compact_send_error(previous, *change)
     if not consume:
@@ -686,6 +711,8 @@ def verify_committed_compact_projection(agent, params, projection, *, consume=Fa
                 raise _compact_send_error(previous, "ATTEMPT_CONFLICT", "另一物理调用已取得或结束本次重试")
             permit.attempt = attempt
             permit.retry_ready = False
+            permit.refused_reasoning = None
+            permit.refused = False
     return attempt
 
 

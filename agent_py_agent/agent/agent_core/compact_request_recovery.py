@@ -102,6 +102,7 @@ class PreparedCompactRecovery:
     progress_callback: Callable[[dict[str, object]], object] | None = field(default=None, repr=False)
     interrupt_check: Callable[[], bool] | None = field(default=None, repr=False)
     on_commit: Callable[[int], object] | None = field(default=None, repr=False)
+    rebuild_refused: Callable[..., CompactRecoveryMaterial] | None = field(default=None, repr=False, kw_only=True)
     force: bool = True
     # 结构化触发来源区分本地预检和供应商已拒绝的原请求。
     trigger_source: str = ""
@@ -335,6 +336,7 @@ class PreparedCompactRecovery:
             bind_committed_compact_surface(
                 material.params, result.admitted_surface, thread=result.thread, projection=material.projection,
                 recovery_facts=_recovery_budget_facts(self, params, before_tokens, committed=True),
+                rebuild_refused=self.rebuild_refused_checkpoint if self.rebuild_refused is not None else None,
             )
         raw_tokens = result.request_projection.projected_tokens
         surface_fingerprint = None
@@ -357,6 +359,25 @@ class PreparedCompactRecovery:
     def remember_request(self, params, prompt):
         self.committed_request = (params, prompt)
         self.committed_proof = committed_compact_proof(params)
+
+    def rebuild_refused_checkpoint(self, agent, failure):
+        from ..conversation.tool_discovery import bind_committed_compact_surface
+
+        prior = failure.previous
+        if (self.rebuild_refused is None or agent is not self.agent or prior.proof is not self.committed_proof
+                or self.committed_request is None or prior.params is not self.committed_request[0]):
+            raise failure
+        material = self.rebuild_refused(prior.params, self.resolved_input, failure.thread)
+        # 读取新历史可交出执行权；即使期间执行身份变化，也不能据此重新取得发送资格。
+        if not prior.proof.authorized(prior.params):
+            raise ConversationCompactError("重建期间原请求授权或执行身份已变化，未重发。", code="COMPACT_SOURCE_CHANGED")
+        bind_committed_compact_surface(material.params, prior.proof.surface, thread=failure.thread,
+                                       projection=material.projection, rebuild_refused=self.rebuild_refused_checkpoint,
+                                       refused_reasoning=prior.proof.permit.refused_reasoning)
+        self.resolved_input, self.host_state = material.request_input, material.host_state
+        self.committed_thread = failure.thread
+        self.remember_request(material.params, material.projection.prompt)
+        return self.committed_request
 
     def committed_selection(self, agent: object, params: object) -> tuple[object, str] | None:
         """瞬断交还原件和证明，已明确结束的采样只向宿主交接一次已采用参数。"""
