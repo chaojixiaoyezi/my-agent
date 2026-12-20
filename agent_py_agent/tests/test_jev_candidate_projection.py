@@ -100,8 +100,8 @@ def test_full_53_candidate_projection_fits_native_request_window():
     questions, projection = selection_questions(rows)
     assert projection["truncated"] == {field: {"fields": 0, "bytes": 0} for field in _CAPS}
     state = {"query": "", "instructions": SELECTION_INSTRUCTIONS}
-    state["query"] = "长" * ((4096 - len(gateway_request_body(state))) // 6)
-    assert 4096 - 6 < len(gateway_request_body(state)) <= 4096
+    state["query"] = "长" * ((4096 - len(gateway_request_body(state))) // 3)
+    assert 4096 - 3 < len(gateway_request_body(state)) <= 4096
     binding = DecisionBinding("skill_tool", "owner", "operation", "policy", "candidate")
     payload = typesafe_payload(DecisionRequest(binding, state, questions), "jev-1.13.0")
     assert len(payload["questions"]) == len(rows)

@@ -344,6 +344,6 @@ def test_error_response_guard_shuts_down_its_actual_socket():
 
 def test_ordinary_request_bytes_are_unchanged_by_the_single_encoder():
     payload = {"model": "m", "messages": [{"role": "user", "content": "中文 😀"}], "n": 1.5, "flag": None}
-    expected = json.dumps(payload).encode("utf-8")
+    expected = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = replace(_request(payload=payload), deadline=None, max_retries=None, max_response_bytes=None, allow_redirects=True)
     assert gateway._urllib_request(request).data == expected == gateway.gateway_request_body(payload)
