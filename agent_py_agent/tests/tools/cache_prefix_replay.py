@@ -1,7 +1,7 @@
 """用两个 Git 快照与本机脚本模型测量同一 owner 的请求前缀。
 
 在仓库根目录用开发环境的 Python 3.14 执行本文件。默认串行导出并执行四组，
-打印证据目录。--analyze --root 该目录 可离线复核，--rev / --channel 可限定单组。
+打印证据目录。--analyze --root 该目录 可离线复核，--rev 九位提交号 / --channel 可限定单组。
 raw 是原始 POST，index.jsonl 是到达顺序，diff.jsonl 和 stats.json 是逐笔与汇总。
 wire 保留请求键序，front 模拟 system、tools、历史，history 只保留模型和消息。
 三个口径都保留内容及内部顺序，分母按字节加权，local 只查当前会话。
@@ -374,7 +374,7 @@ def worker(args):
         thread.start()
         try:
             scope = nullcontext
-            if Path.cwd().parent.name == REVISIONS[1]:
+            if Path.cwd().parent.name != REVISIONS[0]:
                 from agent_py_agent.agent.common.capacity_profile import gateway_hosted_scope
 
                 scope = gateway_hosted_scope
@@ -457,13 +457,17 @@ def cause(row, body, previous, field):
         return "切换模型首调"
     if row["turn"] == 1 and row["session"] != previous["session"]:
         return "同用户新会话"
-    if field.startswith("$.messages[1].content") and str(body["messages"][1]["content"]).startswith("# Earlier"):
-        return "压缩后摘要"
+    # 工具目录可占用 system 后的独立消息。只调整断点标签，不改变计量字节。
+    for i, message in enumerate(body["messages"][1:3], 1):
+        if field.startswith(f"$.messages[{i}].content"):
+            content = str(message.get("content"))
+            if content.startswith("# Earlier Conversation Summary"):
+                return "压缩后摘要"
+            if row["kind"] == "后台" and previous["session"] != row["session"] and content.startswith("# User Task"):
+                return "后台跨会话首条输入"
     if row["kind"] == "后台":
         if field.startswith("$.messages[0].content"):
             return "后台系统提示"
-        if previous["session"] != row["session"] and field.startswith("$.messages[1].content"):
-            return "后台跨会话首条输入"
     return field.split("@")[0]
 
 
@@ -504,7 +508,9 @@ def measure(directory):
         )
         messages = body["messages"]
         if kind == "主对话":
-            row["summary"] = str(messages[1].get("content")).startswith("# Earlier Conversation Summary")
+            row["summary"] = any(
+                str(m.get("content")).startswith("# Earlier Conversation Summary") for m in messages[1:3]
+            )
             last = last_main.get(label)
             if last:
                 prior_messages = last["messages"]
@@ -670,9 +676,11 @@ def main():
     p.add_argument("--analyze", action="store_true", help="仅读取已捕获的请求并重新生成统计")
     p.add_argument("--sessions", type=int, default=3, help=argparse.SUPPRESS)
     p.add_argument("--turns", type=int, default=34)
-    p.add_argument("--rev", choices=REVISIONS)
+    p.add_argument("--rev", help="九位 Git 提交号，默认依次测量两个基准版本")
     p.add_argument("--channel", choices=CHANNELS)
     args = p.parse_args()
+    if args.rev is not None and not re.fullmatch("[0-9a-f]{9}", args.rev):
+        p.error("--rev 请使用九位小写十六进制提交号")
     if args.sessions != 3 or args.turns < 30:
         p.error("每组需要 3 个会话，每个会话至少 30 轮")
     if args.worker:
