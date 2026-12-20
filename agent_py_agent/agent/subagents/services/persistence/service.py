@@ -100,7 +100,11 @@ from ..output_alignment import (
 )
 from ..recovery.strategy import RECOVERY_COUNTER_NAMES, recovery_counters
 from ..takeover.readiness import write_takeover_readiness_files
-from ..task_workspace_adapter import prepare_workspace_fields, staged_work_order_paths, sync_task_workspace_fields
+from ..task_workspace_adapter import (
+    prepare_workspace_fields,
+    staged_work_order_paths,
+    sync_task_workspace_fields,
+)
 from .model_normalizers import (
     _field_names,
     _normalize_context_manifest,
@@ -120,6 +124,7 @@ from .projections import (
     projection_pending_noted,
     publish_derived_projections,
     replay_pending_projections,
+    try_publish_pending_projection,
 )
 from .run_index import SubagentRunIndex, SubagentRunIndexUnavailable, current_run_matches
 
@@ -1686,7 +1691,7 @@ def _finish_initial_publication(service, task, initial):
 
 @dataclass
 class _CreationProjectionBatch:
-    pending: list[tuple[_ProjectionPublication, bool]] = field(default_factory=list)
+    pending: list[_ProjectionPublication | str] = field(default_factory=list)
     replay_requested: bool = False
     known_pending: bool = False
 
@@ -1719,12 +1724,16 @@ def _publish_or_defer_task_projections(
     if batch is None:
         _publish_task_projections(service, publication)
         return
+    if not propagate_failure:
+        # 冻结后的变更只按已提交的 run_id 重建，不复制可能继续变化的任务正文。
+        batch.pending.append(publication.key)
+        return
     # 同批后续写入可能修改 task；发表必须对应当时已经提交的版本。
     snapshot = _ProjectionPublication(
         copy.deepcopy(publication.task), publication.task_dir, publication.owner_projection, publication.key,
         publication.workspace_sync,
     )
-    batch.pending.append((snapshot, propagate_failure))
+    batch.pending.append(snapshot)
 
 
 def _request_projection_replay(service: SubAgentPersistenceService) -> None:
@@ -1744,9 +1753,16 @@ def _flush_creation_projections(
 ) -> None:
     projection_failure = None
     retry_replay = batch.replay_requested
-    for publication, propagate_failure in batch.pending:
+    for publication in batch.pending:
+        propagate_failure = isinstance(publication, _ProjectionPublication)
         try:
-            _publish_task_projections(service, publication)
+            if propagate_failure:
+                _publish_task_projections(service, publication)
+            elif not try_publish_pending_projection(service.manager, publication):
+                # 旧版仍在发表时保留原登记，冻结清单不能等它释放才交给进程清理。
+                service._rearm_projection_replay()
+                batch.known_pending = True
+                retry_replay = True
         except Exception as exc:
             # 取消已交还冻结清单，派生视图故障不能阻断清单驱动的进程清理。
             if propagate_failure and projection_failure is None:

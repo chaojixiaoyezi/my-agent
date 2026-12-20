@@ -9,8 +9,9 @@ import json
 import os
 import threading
 from collections import Counter
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import replace
+from multiprocessing import get_context
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -404,61 +405,65 @@ def test_manager_automatically_maintains_legacy_index(tmp_path):
     assert restarted.persistence.run_index.active_counts() == (130, 0)
 
 
-# LLM: 首存没有 locator 时仍必须用 pending 保存的精确框架路径恢复；不重放业务写入。
-# 函数用途: 覆盖 canonical 已发表而首次 locator 写失败的真实保存入口及重启恢复。
-def test_pending_first_write_repairs_missing_locator_on_restart(tmp_path, monkeypatch):
+def _interrupt_initial_publication(tmp_path, point):
     from agent_py_agent.agent.subagents.services.persistence import service
 
     manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
-    original = service.write_private_json_file_atomic
-    failed = []
+    sync = service._sync_parent_directory
 
-    def unavailable(path, payload, *args, **kwargs):
-        if path.parent.parent == manager.workspace and path.name == "task.json":
-            failed.append(payload["run_id"])
-            raise OSError("simulated I/O error")
-        return original(path, payload, *args, **kwargs)
+    def before_publication(initial):
+        assert (initial.pending / "run" / "canonical_state.json").is_file()
+        os._exit(71)
 
-    monkeypatch.setattr(service, "write_private_json_file_atomic", unavailable)
-    with pytest.raises(OSError, match="simulated"):
-        manager.create_run(goal="首次发表")
-    assert failed and not (manager.workspace / failed[0] / "task.json").exists()
+    def before_locator(directory):
+        sync(directory)
+        os._exit(72)
+
+    # 普通异常会撤回已发表目录，独立写进程退出才能留下真实的半提交现场。
+    if point == "canonical":
+        service.InitialRunFiles.publish = before_publication
+    else:
+        service._sync_parent_directory = before_locator
+    manager.create_run(goal="首次发表")
+    pytest.fail("没有到达预定的目录发布边界")
+
+
+def _pending_first_write(tmp_path, point):
+    manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
+    with closing(get_context("spawn").Process(target=_interrupt_initial_publication, args=(tmp_path, point))) as writer:
+        writer.start()
+        writer.join()
+        assert writer.exitcode == {"canonical": 71, "locator": 72}[point]
+    [(run_id, binding, _)] = manager.persistence.run_index.pending_rows()
+    canonical = Path(json.loads(binding)["agent_run_workspace_dir"]) / "canonical_state.json"
+    assert not (manager.workspace / run_id / "task.json").exists()
     assert manager.persistence.run_index.coverage()["pending"] == 1
-    monkeypatch.setattr(service, "write_private_json_file_atomic", original)
+    return manager, run_id, canonical
+
+
+def test_pending_first_write_repairs_missing_locator_on_restart(tmp_path, monkeypatch):
+    manager, run_id, canonical = _pending_first_write(tmp_path, "locator")
+    assert json.loads(canonical.read_bytes())["id"] == run_id
     with monkeypatch.context() as recovery:
         recovery.setattr(os, "scandir", _unexpected_scan)
         restarted = SubAgentManager(manager.workspace, workspace_root=tmp_path)
         _join_maintenance(restarted.persistence)
-    assert restarted.load(failed[0]).id == failed[0]
+    assert restarted.load(run_id).id == run_id
+    assert (manager.workspace / run_id / "task.json").is_file()
     assert restarted.persistence.run_index.active_counts() == (1, 0)
     assert restarted.persistence.run_index.coverage()["pending"] == 0
 
 
-# LLM: 未发表首存的 pending 只能在同 canonical 锁内确认没有旧状态后删除，不制造新 run。
-# 函数用途: 覆盖 canonical 尚未发表、没有 locator 的首次保存中断及自动恢复。
 def test_pending_first_write_without_publication_is_removed_on_restart(tmp_path, monkeypatch):
-    from agent_py_agent.agent.subagents.services.persistence import service
-
-    manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
-    original = service.write_agent_run_state
-    failed = []
-
-    def unavailable(state):
-        failed.append(state)
-        raise OSError("simulated I/O error")
-
-    monkeypatch.setattr(service, "write_agent_run_state", unavailable)
-    with pytest.raises(OSError, match="simulated"):
-        manager.create_run(goal="尚未发表")
-    assert failed and not failed[0].canonical_path.exists()
-    assert manager.persistence.run_index.coverage()["pending"] == 1
-    monkeypatch.setattr(service, "write_agent_run_state", original)
+    manager, run_id, canonical = _pending_first_write(tmp_path, "canonical")
+    assert not canonical.exists()
     with monkeypatch.context() as recovery:
         recovery.setattr(os, "scandir", _unexpected_scan)
         restarted = SubAgentManager(manager.workspace, workspace_root=tmp_path)
         _join_maintenance(restarted.persistence)
     assert restarted.persistence.run_index.active_counts() == (0, 0)
-    assert restarted.persistence.run_index.known_ids([failed[0].run_id]) == set()
+    assert restarted.persistence.run_index.known_ids([run_id]) == set()
+    assert restarted.persistence.run_index.coverage()["pending"] == 0
 
 
 # LLM: 坏行必须保留 partial，修复同一精确文件后再续批，不能把错误当成“迁移完成”。
