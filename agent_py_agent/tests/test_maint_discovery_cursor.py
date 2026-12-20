@@ -15,7 +15,7 @@ import pytest
 
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.local_storage import maintenance as local_maintenance
-from agent_py_agent.agent.memory_store import retention_scan_budget
+from agent_py_agent.agent.memory_store import retention_scan, retention_scan_budget
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
 from agent_py_agent.agent.user_space import owner_maintenance
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
@@ -236,7 +236,7 @@ def _baseline_expected_pages(
     return pages
 
 
-def test_discovery_counts_scale_with_w_plus_cd_on_feishu_scoped_owner(tmp_path, monkeypatch):
+def test_discovery_counts_scale_with_w_plus_cd_on_feishu_scoped_owner(tmp_path, monkeypatch, capsys):
     """W=2000 个 workspace、D=40 个待处理库、每页 8 个：整轮目录条目访问和存在检查约为 W + c*D，而非 ceil(D/8)*W。"""
     W, D = 2000, 40
     base = ensure_my_agent_home(tmp_path / "home")
@@ -341,13 +341,15 @@ def test_discovery_counts_scale_with_w_plus_cd_on_feishu_scoped_owner(tmp_path, 
         f"events(dir={event_counts['dir_entries']}, exists={event_counts['events_existence_checks']}), "
         f"derived(dir={derived_counts['dir_entries']}, exists={derived_counts['derived_existence_checks']})"
     )
+    with capsys.disabled():
+        print(f" W={W} D={D} {summary_msg}", flush=True)
     assert W <= event_counts["dir_entries"] <= W + 2 * D, summary_msg
     assert W <= event_counts["events_existence_checks"] <= W + 3 * D, summary_msg
     assert W <= derived_counts["dir_entries"] <= W + 2 * D, summary_msg
     assert W <= derived_counts["derived_existence_checks"] <= W + 3 * D, summary_msg
 
 
-def test_run_owner_retention_round_reuses_candidates_across_ticks_and_drops_after_round(tmp_path, monkeypatch):
+def test_run_owner_retention_round_reuses_candidates_across_ticks_and_drops_after_round(tmp_path, monkeypatch, capsys):
     """通过真实 run_owner_retention_if_due 跨拍落盘回读 maintenance.json 跑完整轮，计数约 W+c*D 且轮次结束即丢。"""
     W, D = 300, 24
     home = ensure_my_agent_home(tmp_path / "home")
@@ -427,6 +429,8 @@ def test_run_owner_retention_round_reuses_candidates_across_ticks_and_drops_afte
         for rec_id in fresh_ids:
             assert store.get_record(rec_id) is not None
 
+    with capsys.disabled():
+        print(f" W={W} D={D} owner_round={round1_counts}", flush=True)
     assert W <= round1_counts["dir_entries"] <= W + 2 * D, (
         f"round1 dir_entries={round1_counts['dir_entries']} expected <= {W + 2 * D}, got O(pages*W)"
     )
@@ -741,3 +745,112 @@ def test_mid_round_workspace_additions_and_deletions_handled_cleanly(tmp_path):
     behind_store2 = LocalStore(added_behind_db2)
     assert behind_store2.get_record(behind_exp2[0]) is None
     assert behind_store2.get_record(behind_fresh2[0]) is not None
+
+
+@pytest.mark.parametrize("page_end,leading", [("ws-X-sub", 6), ("ws-X.2", 5)])
+@pytest.mark.parametrize("resume", ["live_cursor", "next_tick", "restart"])
+def test_prefix_pages_match_full_scan_at_each_boundary(tmp_path, page_end, leading, resume):
+    home = ensure_my_agent_home(tmp_path / "home")
+    _write_retention_policy(home)
+    owner = home.owner_home_dir
+    workspaces = owner / "workspace/runtime/workspaces"
+    names = [*(f"a{i}" for i in range(leading)), "ws-X", "ws-X-sub", "ws-X.2", "ws-Y", "ws-Z"]
+    paths = [workspaces / name / "local_store/local.db" for name in names]
+    for path, name in zip(paths, names, strict=True):
+        _seed_store(path, name, expired_derived=0, fresh_derived=0)
+    expected = _baseline_expected_pages(owner, paths, pending_Slice_counts={})
+    assert Path(expected[0][-1]).parts[-3] == page_end
+    assert Path(expected[1][0]).parts[-3] == "ws-X"
+
+    retention_scan.current_retention_pins(home, (), [], now=_NOW_DT)
+    first = owner_maintenance._maintain_local_store_events(home, now=_NOW_TS)
+    cursor = first["cursor"]
+    if resume != "live_cursor":
+        cursor = json.loads(json.dumps(cursor))
+    if resume == "restart":
+        retention_scan.release_owner_pin_builds(owner)
+    second = owner_maintenance._maintain_local_store_events(home, now=_NOW_TS + 1, cursor=cursor)
+    assert not second["partial"]
+    assert [[s["database"] for s in step["stores"]] for step in (first, second)] == expected
+
+
+@pytest.mark.parametrize("selection", ["deferred_proof", "advanced_page"])
+def test_new_database_in_existing_workspace_is_processed_at_next_eligible_page(tmp_path, monkeypatch, selection):
+    home = ensure_my_agent_home(tmp_path / "home")
+    _write_retention_policy(home)
+    owner = home.owner_home_dir
+    workspaces = owner / "workspace/runtime/workspaces"
+    before = ["ws-010"] if selection == "deferred_proof" else [f"ws-{i:03d}" for i in range(3, 11)]
+    for name in [*before, "ws-020", "ws-030"]:
+        _seed_store(workspaces / name / "local_store/local.db", name)
+    late = workspaces / "ws-015/local_store/local.db"
+    late.parent.mkdir(parents=True)
+
+    if selection == "deferred_proof":
+        def pause_proof(*args):
+            raise OSError("synthetic proof not ready")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(owner_maintenance, "_derived_refs", pause_proof)
+            first = owner_maintenance._prune_local_store_derived_records(owner, now=_NOW_DT)
+        assert first["error_message"] == "synthetic proof not ready"
+    else:
+        first = owner_maintenance._maintain_local_store_events(home, now=_NOW_TS)
+    assert first["partial"]
+    expired, fresh = _seed_store(late, "ws-015")
+
+    if selection == "deferred_proof":
+        step = owner_maintenance._prune_local_store_derived_records(owner, now=_NOW_DT, cursor=first["cursor"])
+        assert [s["database"] for s in step["stores"]] == [
+            str((workspaces / name / "local_store/local.db").relative_to(owner))
+            for name in ("ws-010", "ws-015", "ws-020", "ws-030")
+        ]
+        store = LocalStore(late)
+        assert store.get_record(expired[0]) is None and store.get_record(fresh[0]) is not None
+    else:
+        step = owner_maintenance._maintain_local_store_events(home, now=_NOW_TS + 1, cursor=first["cursor"])
+        assert [Path(s["database"]).parts[-3] for s in step["stores"]] == ["ws-015", "ws-020", "ws-030"]
+        with sqlite3.connect(late) as conn:
+            assert conn.execute("SELECT event_id FROM events WHERE event_type='maint_test'").fetchall() == [
+                ("ws-015-ev-recent-0",)
+            ]
+
+
+@pytest.mark.parametrize("interrupt_at", ["discovering", "before_marker"])
+def test_interruption_detaches_local_store_round_without_retiring_needed_pins(tmp_path, monkeypatch, interrupt_at):
+    home = ensure_my_agent_home(tmp_path / "home")
+    _write_retention_policy(home)
+    owner = home.owner_home_dir
+    for n in range(10):
+        _seed_store(owner / f"workspace/runtime/workspaces/w{n}/local_store/local.db", f"w{n}")
+    retention_scan.current_retention_pins(home, (), [], now=_NOW_DT)
+    interrupted = []
+
+    def interrupt_once(*args, **kwargs):
+        interrupted.append(retention_scan._CURRENT_PIN_BUILDS[owner])
+        raise RuntimeError("synthetic maintenance interruption")
+
+    with monkeypatch.context() as mp, pytest.raises(RuntimeError, match="^synthetic maintenance interruption$"):
+        if interrupt_at == "discovering":
+            mp.setattr(local_maintenance, "local_store_candidate_exists", interrupt_once)
+            owner_maintenance._prune_local_store_derived_records(owner, now=_NOW_DT)
+        else:
+            mp.setattr(owner_maintenance, "run_owner_storage_maintenance_slice", interrupt_once)
+            owner_maintenance.run_owner_retention_if_due(home, now=_NOW_TS, include_global_indexes=False)
+    assert len(interrupted) == 1
+    assert retention_scan._CURRENT_PIN_BUILDS[owner] is interrupted[0]
+    assert vars(interrupted[0]).get("local_store_round") is None
+
+
+def test_events_only_discovery_does_not_extend_pin_projection_lifetime(tmp_path):
+    home = ensure_my_agent_home(tmp_path / "home")
+    _write_retention_policy(home)
+    owner = home.owner_home_dir
+    retention_scan.current_retention_pins(home, (), [], now=_NOW_DT)
+    projection = retention_scan._CURRENT_PIN_BUILDS[owner]
+    owner_maintenance._maybe_release_owner_pins(owner, {
+        "maintenance_partial": True,
+        "local_store_events_maintenance": {"partial": True, "cursor": {"after": "ws", "pending": []}},
+    })
+    assert owner not in retention_scan._CURRENT_PIN_BUILDS
+    assert projection.closed
