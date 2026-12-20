@@ -13,6 +13,7 @@ import weakref
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from ..backends.bounded_call import BoundedCallStillRunningError
@@ -38,6 +39,38 @@ def _monotonic_now() -> float:
 # 不是执行权、不落盘；进程退出即消失，重启后排队的请求重新等车道时再登记。
 _USER_INPUT_TURNS: dict[str, int] = {}
 _USER_INPUT_TURNS_LOCK = threading.Lock()
+_USER_INPUT_LANE_VIEW: ContextVar[dict | None] = ContextVar("user_input_lane_view", default=None)
+
+
+@contextmanager
+def user_input_lane_view() -> Iterator[dict]:
+    """在同一次只读调度规划或唤醒筛选中复用一份核验过的 owner 活动请求视图。"""
+    current = _USER_INPUT_LANE_VIEW.get()
+    if current is not None:
+        yield current
+        return
+    view: dict = {}
+    token = _USER_INPUT_LANE_VIEW.set(view)
+    try:
+        yield view
+    finally:
+        _USER_INPUT_LANE_VIEW.reset(token)
+
+
+@contextmanager
+def suspend_user_input_lane_view() -> Iterator[None]:
+    """进入真实回合或持久动作前清空并挂起当前视图，避免跨执行期复用旧快照。"""
+    current = _USER_INPUT_LANE_VIEW.get()
+    if current is None:
+        yield
+        return
+    current.clear()
+    token = _USER_INPUT_LANE_VIEW.set(None)
+    try:
+        yield
+    finally:
+        current.clear()
+        _USER_INPUT_LANE_VIEW.reset(token)
 
 
 # LLM: threading.Lock 不能被弱引用，包一层才能放进弱值字典；有线程在闸内或在等闸时持有强引用，互斥不会因回收而失效。
@@ -357,7 +390,7 @@ def user_input_turn_on_lane(store: object, thread_id: str, *, agent: object | No
         return False
     from ..gateway_parts.request_context import admitted_user_input_on_lane
 
-    return admitted_user_input_on_lane(agent, thread_id)
+    return admitted_user_input_on_lane(agent, thread_id, lane_view=_USER_INPUT_LANE_VIEW.get())
 
 
 # LLM: C5 判定时点：后台 Goal 熔断在这把车道闸里读“用户回合在场”并完成落账，用户回合登记（+1）也要过同一把闸，
@@ -504,6 +537,8 @@ __all__ = [
     "conversation_run_lane",
     "conversation_claim_interrupt_name",
     "detached_task_claim_scope_id",
+    "suspend_user_input_lane_view",
+    "user_input_lane_view",
     "user_input_turn_gate",
     "user_input_turn_on_lane",
 ]

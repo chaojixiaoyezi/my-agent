@@ -41,6 +41,7 @@ from .request_ready_schema import ready_index_database as _database
 _log = logging.getLogger(__name__)
 _RETRYABLE = (OSError, ValueError, sqlite3.Error)
 _READ_FAILURES = (OSError, ValueError, RuntimeError, sqlite3.Error, ProjectionReadUnavailableError)
+ACTIVE_INDEX_READ_FAILURES = _READ_FAILURES
 _TABLES = ("active_members", "active_frontiers", "active_intents", "active_coverage")
 _FOLDERS = ("pending", "processing")
 # B5A：判断一个名字是否还有热文件时的探测顺序。认领（pending→processing）夹在前两次之间必在 processing 看到；
@@ -135,9 +136,12 @@ def active_request_shard(payload: dict) -> str:
 
 # LLM: 必须与 frozen_request_owner 的三元组同序同值，写者与读者两边都只经这里拼键。
 # 函数用途: owner 身份的分片键（provider、owner_kind、owner_id 三元组）。
-def _owner_shard(owner) -> str:
+def owner_active_shard(owner) -> str:
     return "owner:" + json.dumps([owner.provider, owner.owner_kind, owner.owner_id],
                                  ensure_ascii=False, separators=(",", ":"))
+
+
+_owner_shard = owner_active_shard
 
 
 # LLM: 会话范围没有用户编号时旧记录可匹配任意用户，无法分片，返回 None，由调用方按缺口处理（绝不判空闲）。
@@ -389,7 +393,7 @@ def _forget_finished_once(db_path: Path, inbox: Path, name: str, *, deadline: fl
 # LLM: S5-1b：先非阻塞读一次（无竞争时与原路径相同）；只读打开或查询撞上写者提交、检查点占锁而不可读时，按
 #   _ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS 的绝对截止阻塞重读一次。仍不可读照旧给缺口码，绝不判空闲。
 # 函数用途: 读取若干 owner 分片的成员名与提交前沿；未覆盖时给出缺口诊断码。
-def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
+def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int | None = None,
                        include_pending: bool = False, include_cold: bool = False,
                        stop_deadline: float | None = None) -> ActiveShardRead:
     """停止可保留已持久化的旧成员作候选，启动核对前仍保留覆盖缺口。"""
@@ -418,7 +422,7 @@ def read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
 #   才返回成员名；否则只给缺口码。只读这些分片的索引行，不读任何请求正文。deadline 为 None 时非阻塞，
 #   否则阻塞到该绝对截止（锁等待与 SQLite 忙等共用）。
 # 函数用途: 按给定截止做一次活动索引分片快照读。
-def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
+def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int | None,
                         deadline: float | None, include_pending: bool, include_cold: bool) -> ActiveShardRead:
     placeholders = ",".join("?" for _ in shards)
     db_path = _database(inbox)
@@ -450,18 +454,33 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
                 # 先用 (shard, name) 的顺序逐分片限页，再合并为全局前缀。
                 members = []
                 for shard in dict.fromkeys(shards):
-                    members.extend(name for name, in db.execute(
-                        "SELECT name FROM active_members WHERE shard=? ORDER BY name LIMIT ?", (shard, limit + 1)))
-                names = tuple(sorted(members)[:limit + 1])
-                if pending and len(names) <= limit:
-                    # 仅停止完整性复核消费这个超集。意图也按行数限页，避免未决重写放大读量。
-                    intents = [name for name, in db.execute(
-                        f"SELECT name FROM active_intents WHERE shard IN ({placeholders}) LIMIT ?",
-                        (*shards, limit + 1))]
-                    if len(intents) > limit:
+                    rows = (
+                        db.execute("SELECT name FROM active_members WHERE shard=? ORDER BY name", (shard,))
+                        if limit is None
+                        else db.execute(
+                            "SELECT name FROM active_members WHERE shard=? ORDER BY name LIMIT ?",
+                            (shard, limit + 1),
+                        )
+                    )
+                    members.extend(name for name, in rows)
+                ordered = sorted(members)
+                names = tuple(ordered if limit is None else ordered[:limit + 1])
+                if pending and (limit is None or len(names) <= limit):
+                    # 仅停止完整性复核与车道准入读取消费这个超集。意图在给定上限时同样按行数限页。
+                    intent_rows = (
+                        db.execute(f"SELECT name FROM active_intents WHERE shard IN ({placeholders})", shards)
+                        if limit is None
+                        else db.execute(
+                            f"SELECT name FROM active_intents WHERE shard IN ({placeholders}) LIMIT ?",
+                            (*shards, limit + 1),
+                        )
+                    )
+                    intents = [name for name, in intent_rows]
+                    if limit is not None and len(intents) > limit:
                         return ActiveShardRead((), committed, "STATUS_ACTIVE_INDEX_FRONTIER_GAP", generation,
                                                retryable=True)
-                    names = tuple(sorted(set(names).union(intents))[:limit + 1])
+                    merged = sorted(set(names).union(intents))
+                    names = tuple(merged if limit is None else merged[:limit + 1])
                 if not complete and (not names or not any(committed)):
                     # 代次编号本身不能证明在这个范围已经登记过原件或写前意图。
                     return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_REBUILDING")

@@ -435,7 +435,7 @@ def claim_request(
                 if not_before > claim_now and not deadline_expired:
                     return None
             try:
-                indexed = move_pending_request(request_path, processing_path)
+                indexed = move_pending_request(request_path, processing_path, pending_payload)
                 claimed_payload = _gateway_claim_payload(paths, report.payload, processing_path)
                 write_json_file_atomic(processing_path, claimed_payload, durability="state")
                 sync_moved_source(request_path)

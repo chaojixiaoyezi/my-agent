@@ -38,6 +38,7 @@ from .request_active_index import (
     register_active_intent,
     resolve_active_intent,
     wake_active_index,
+    wake_active_index_after_failure,
 )
 from .request_ready_schema import (
     advance_backoff_migration,
@@ -729,7 +730,7 @@ def pending_ready_change(path: Path, payload: dict | None, *, blocking: bool = T
 #   T4-01：登记已提交而搬运没完成（任何异常）时，请求仍在待派发目录里、它的索引行却是脏的（对派发不可见），只有维护
 #   车道能补：上抛之前立即唤醒它。搬运已完成后的异常不唤醒（请求已离开待派发目录，脏行隐藏它正是对的）。
 # 函数用途: 认领搬运 pending→processing：先提交脏行，再在投影写锁内 rename。
-def _move_claimed_pending_request(source: Path, target: Path) -> bool:
+def _move_claimed_pending_request(source: Path, target: Path, payload: dict | None = None) -> bool:
     """提交脏行后只持原投影写锁完成 rename，防止维护方重新发布旧正文。
 
     返回 False 表示投影锁忙、索引留给维护车道补登（陈旧行），派发窗口据此收缩。"""
@@ -741,6 +742,8 @@ def _move_claimed_pending_request(source: Path, target: Path) -> bool:
     try:
         with private_projection_connection(_database(source.parent), blocking=False) as db:
             _register_pending_change(db, source, revision)
+            if payload is not None:
+                adopt_active_request(db, source, payload)
             db.commit()
             committed = True
             source.replace(target)
@@ -757,6 +760,8 @@ def _move_claimed_pending_request(source: Path, target: Path) -> bool:
         _log.debug("Gateway pending move deferred ready indexing for %s", source.name, exc_info=True)
         source.replace(target)
         _wake_ready_dirty(source.parent)
+        if payload is not None:
+            wake_active_index_after_failure(source.parent)
         return False
     finally:
         if committed and not moved:
@@ -780,7 +785,7 @@ def move_pending_request(
             and source.parent.parent.name == "requests"
             and target == source.parent.with_name("processing") / source.name):
         # 认领搬运把“索引已同步登记”与否交回调用方；其余搬运不返回结果。
-        return _move_claimed_pending_request(source, target)
+        return _move_claimed_pending_request(source, target, payload)
     is_requeue = (
         target.suffix == ".json"
         and target.parent.name == "pending"
