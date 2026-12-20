@@ -39,7 +39,7 @@ BACKGROUND = {"manage_requirement_provenance", "scripts", "web_fetch", "web_sear
 
 
 def _requests(root, channel):
-    # 审计钩子、配置目录和子代理都限定在独立进程中。第六轮正好触发两类唤醒。
+    # 只有本用例要求第六轮前已有子代理完成唤醒，常规回放保留原有调度时序。
     directory = root / "d50edfe6c" / channel
     for name in ("home", "agent", "tmp", "raw"):
         (directory / name).mkdir(parents=True)
@@ -52,7 +52,7 @@ def _requests(root, channel):
             "-c",
             "from types import SimpleNamespace; "
             "from agent_py_agent.tests.tools.cache_prefix_replay import worker; "
-            f"worker(SimpleNamespace(worker={channel!r}, sessions=1, turns=6))",
+            f"worker(SimpleNamespace(worker={channel!r}, sessions=1, turns=6), child_wake_timeout=90)",
         ],
         cwd=directory,
         check=True,
@@ -68,13 +68,21 @@ def _requests(root, channel):
             PYTHONNOUSERSITE="1",
         ),
     )
-    rows = [r for r in measure(directory) if r["turn"] == 6 and r["kind"] in ("主对话", "后台")]
-    assert [r.get("wake") for r in rows] == [
-        None,
-        "reason: scheduled_job_due",
-        "reason: subagent_runner_finished",
+    rows = [
+        r
+        for r in measure(directory)
+        if r["kind"] == "后台" or (r["turn"] == 6 and r["kind"] == "主对话")
     ]
-    return [json.loads((directory / "raw" / f"{r['n']:04d}.json").read_bytes()) for r in rows]
+    assert [(r["turn"], r.get("wake")) for r in rows] == [
+        (5, "reason: subagent_runner_finished"),
+        (6, None),
+        (6, "reason: scheduled_job_due"),
+    ]
+    child, main, timer = rows
+    return [
+        json.loads((directory / "raw" / f"{r['n']:04d}.json").read_bytes())
+        for r in (main, timer, child)
+    ]
 
 
 @pytest.mark.parametrize("channel", CHANNELS)

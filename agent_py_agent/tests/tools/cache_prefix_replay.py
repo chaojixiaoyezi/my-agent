@@ -187,7 +187,30 @@ class Script:
         return model_reply(payload, None if tool else text, tool)
 
 
-def replay(channel, sessions, turns, server):
+def _wait_for_child_wake(scheduler, thread_id, timeout):
+    # 成功通知先发布唤醒，再写关联观察，还要等调度器的合批窗口结束。
+    deadline = time.monotonic() + timeout
+    while True:
+        events = scheduler.store.observations.unhandled_requiring_main(thread_id=thread_id)
+        for event in events:
+            if event.event_type == "subagent_runner_finished":
+                wake = scheduler.store.wakes.pending_one(event.wake_signal_id)
+                if (
+                    wake is not None
+                    and wake.reason == event.event_type
+                    and thread_id in scheduler.ready_thread_ids()
+                ):
+                    return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                f"第六轮前等待 {timeout} 秒，线程 {thread_id} 的 subagent_runner_finished 仍未就绪。"
+                f"请检查第五轮子代理终态、父级通知和调度队列，当前观察为 {[e.event_type for e in events]}"
+            )
+        time.sleep(min(0.2, remaining))
+
+
+def replay(channel, sessions, turns, server, *, child_wake_timeout=None):
     from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
     from agent_py_agent.agent.gateway_parts import control_service
     from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
@@ -331,6 +354,12 @@ def replay(channel, sessions, turns, server):
                 raise RuntimeError(str(result)[:800])
             if turn == 5 and not wire.child.wait(90):
                 raise RuntimeError("子代理未向本地模型发出请求，请检查 create_subagents 回执")
+            if turn == 5 and child_wake_timeout is not None:
+                _wait_for_child_wake(chain.scheduler, tid, child_wake_timeout)
+                # 下一次前台请求也能接收完成事件，先让真实调度器单独处理这条唤醒。
+                wire.background = True
+                chain.drain()
+                wire.background = False
             if turn == 6:
                 wire.background = True
                 now = time.time()
@@ -359,7 +388,7 @@ def replay(channel, sessions, turns, server):
                 wire.background = False
 
 
-def worker(args):
+def worker(args, *, child_wake_timeout=None):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.wire = Script()
 
@@ -379,7 +408,7 @@ def worker(args):
 
                 scope = gateway_hosted_scope
             with scope():
-                replay(args.worker, args.sessions, args.turns, server)
+                replay(args.worker, args.sessions, args.turns, server, child_wake_timeout=child_wake_timeout)
         finally:
             server.shutdown()
             thread.join()
