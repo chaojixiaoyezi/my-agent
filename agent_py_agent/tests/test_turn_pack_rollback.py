@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,9 +21,11 @@ from agent_py_agent.agent.memory_archive.tool_output_externalizer import (
     externalize_tool_output_record,
 )
 from agent_py_agent.agent.user_space.run_dir_pack import read_packed_run_files
+from agent_py_agent.agent.user_space.storage_activation import Activation
 from agent_py_agent.agent.user_space.task_record_pack import read_packed_task_files
 from agent_py_agent.tests.test_fr_monitor_run_pack import (
     CHANNELS,
+    NOW,
     R1208,
     _bodies,
     _maintain,
@@ -112,9 +115,26 @@ def test_packed_tools_and_promoted_link_visible_to_1208(tmp_path, monkeypatch, c
             refs[record["scoped_call_id"]] = hashlib.sha256(output.encode()).hexdigest()
     with store.tasks.transition_guard(task):
         store.tasks.update_status({"task_id": task, "status": "completed", "now": time.time()})
+    # 前台的工具也可能写在户级目录。任务对的导回不依赖这个运行自身是否含工具输出。
+    other = "promoted-without-run-output"
+    plain = _promote(env, store, thread, other)
+    with store.tasks.transition_guard(other):
+        store.tasks.update_status({"task_id": other, "status": "completed", "now": time.time()})
+    # 调度首次建链同样带标记，但不绑定晋升路径。旧版仍不应看到这份监控任务对。
+    scheduled = "srun_" + "1" * 32
+    with store.tasks.transition_guard(scheduled):
+        store.tasks.bind({"thread_id": thread, "task_id": scheduled, "goal": "合成调度"},
+                         pack_origin=TASK_LINK_PACK_ORIGIN)
+        store.tasks.update_status({"task_id": scheduled, "status": "completed", "now": time.time()})
     history = task_history.history_root(store.storage.thread_path(thread))
-    paths = (store.storage.task_path(task), history.joinpath(*task_history._member_parts(task)))
+
+    def link_files(key):
+        return store.storage.task_path(key), history.joinpath(*task_history._member_parts(key))
+
+    paths = (*link_files(task), *link_files(other))
+    scheduled_paths = link_files(scheduled)
     tasks = {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths}
+    dirs = {p.relative_to(run): p.stat().st_mode for p in run.rglob("*") if p.is_dir()}
     bodies = _bodies(run)
     assert any(p.endswith(".blob") for p in bodies)
     expected = dict(task="completed", member=True, outputs=refs, calls=["small"], external=list(refs))
@@ -129,13 +149,28 @@ def test_packed_tools_and_promoted_link_visible_to_1208(tmp_path, monkeypatch, c
 
     assert read_old() == expected
     receipt = _maintain(env)
-    assert receipt["packed_runs"] == 2 and not skeleton.exists() and not run.exists(), receipt
-    assert all(not p.exists() for p in paths)
+    assert receipt["packed_runs"] == 3 and not any(p.exists() for p in (skeleton, plain, run)), receipt
+    assert all(not p.exists() for p in (*paths, *scheduled_paths))
+    assert set(read_packed_task_files(scheduled_paths)) == set(scheduled_paths)
     files = {run / name: data for name, (data, _, _) in bodies.items()}
     assert read_packed_run_files(files) == files
     assert {p: row.data for p, row in read_packed_task_files(paths).items()} == {p: v[0] for p, v in tasks.items()}
     assert wiring.main(["storage", "export-back", "--all", "--json"]) == 0
-    assert not skeleton.exists()
+    assert not any(p.exists() for p in (skeleton, plain, *scheduled_paths))
     assert read_old() == expected
     assert _bodies(run) == bodies
+    assert {p.relative_to(run): p.stat().st_mode for p in run.rglob("*") if p.is_dir()} == dirs
     assert {p: (p.read_bytes(), p.stat().st_mtime_ns) for p in paths} == tasks
+
+    # 导回时的水位属于上一代。二次升级不能让旧水位永久挡住本户后续打包。
+    ctx.runner = Activation(ctx.home)
+    wiring.finish(ctx)
+    assert wiring.markers(env.root)[0] == "3"
+    following = "next-promoted-turn"
+    next_run = _promote(env, store, thread, following)
+    with store.tasks.transition_guard(following):
+        store.tasks.update_status({"task_id": following, "status": "completed", "now": time.time()})
+    _maintain(env, now=NOW + timedelta(days=1))
+    assert not next_run.exists()
+    assert not store.storage.task_path(following).exists()
+    assert store.tasks.load(following).status == "completed"

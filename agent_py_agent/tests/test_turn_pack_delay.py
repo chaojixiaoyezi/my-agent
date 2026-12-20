@@ -80,7 +80,6 @@ from agent_py_agent.agent.user_space.turn_file_pack import (
 )
 
 TOTAL_TURNS_COUNT = 200
-SETTLED_LOOSE_MAX_FILES_COUNT = 4
 ARCHIVE_INDEX_MAX_FILES_COUNT = 4
 RELEASE_1208 = "155d6e71a514093a82a6c9c988487b53176a606f"
 CHANNELS = ("local_main", "feishu")
@@ -729,11 +728,12 @@ def test_packed_turns_and_archived_messages_read_back_identically(synthesized_da
 
 def test_settled_tool_turns_pack_on_next_maintenance_and_archive_index_merges(synthesized_day):
     day = synthesized_day
-    assert day.loose_before["total"] >= 2000, day.loose_before
-    assert day.loose_after["total"] <= SETTLED_LOOSE_MAX_FILES_COUNT, (
+    assert day.loose_before["total"] == 3244, day.loose_before
+    assert day.loose_after["total"] == 0, (
         f"settled loose files remained after maintenance (ticks={day.ticks}): "
         f"before={day.loose_before}, after={day.loose_after}"
     )
-    assert 1 <= len(day.archive_index_files) <= ARCHIVE_INDEX_MAX_FILES_COUNT, (
+    assert ".nodes.sqlite3" in day.archive_index_files
+    assert len(day.archive_index_files) <= ARCHIVE_INDEX_MAX_FILES_COUNT, (
         f"archive index still has {len(day.archive_index_files)} files: {day.archive_index_files[:12]}"
     )
