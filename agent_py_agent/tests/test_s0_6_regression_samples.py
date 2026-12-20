@@ -353,7 +353,8 @@ def test_sample2_get_and_same_id_retry_do_not_freeze_an_executing_stop(sample_ga
             get_status, get_body = _get_stop(g, headers, conversation, operation)
             mutated_by_get = path.read_bytes() != before
             after_get = json.loads(path.read_text())
-            assert get_status == 200 and get_body["control_state"] == "executing", (get_status, get_body)
+            assert get_status == 200 and get_body["control_state"] == "stop_convergence_pending", (get_status, get_body)
+            assert not mutated_by_get and after_get == payload and after_get["state"] == "executing"
             _assert_stop_identity(get_body, operation)
             retry_status, retry = _control(g, headers, "/stop", conversation, message_id)
         finally:

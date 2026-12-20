@@ -11,6 +11,7 @@ from agent_py_agent.agent.agent_core.tool_loop import round_execution
 from agent_py_agent.agent.agent_core.tool_only_execution import _tool_only_params
 from agent_py_agent.agent.backends import ModelResponse, get_backend
 from agent_py_agent.agent.common.cancellation import CancellationToken
+from agent_py_agent.agent.common.hot_json import DetachedRows
 from agent_py_agent.agent.conversation import agent_tool_approval as approval
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
 from agent_py_agent.agent.tooling.executor import ToolExecutor, ToolExecutorRequest
@@ -310,8 +311,10 @@ def test_actual_http_dispatcher_allows_same_thread_followup_while_cleanup_busy(t
         assert next_run['status'] == 'done' and not repo.has_active_exec_lock(next_run['agent_run_id'])
         assert seen['handle'].scope.thread_id == seen['thread_id']
         assert seen['followup_params'].task_attributes['conversation_thread_id'] == seen['thread_id']
-        assert provider_messages and all(type(messages) is list for messages in provider_messages)
+        assert provider_messages
         for messages in provider_messages:
+            assert type(messages) in (list, DetachedRows)
+            assert json.loads(json.dumps(messages)) == messages
             pending, consumed = set(), set()
             for message in messages:
                 tool_calls = [call['id'] for call in message.get('tool_calls', ())]

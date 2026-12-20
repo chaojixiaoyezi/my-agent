@@ -112,6 +112,7 @@ def test_production_loop_retires_request_slice_while_provider_and_stop_are_live(
     loop = threading.Thread(target=gateway_loops._gateway_request_loop,
                             args=(run_context, paths, stop), name="production-slope-dispatch", daemon=True)
     server.start()
+    run_context.stop_lane_binding.set_result(server.server._lanes)
     loop.start()
     try:
         headers = {**GatewayClientCredentials(agent.home_paths.root).headers(),
