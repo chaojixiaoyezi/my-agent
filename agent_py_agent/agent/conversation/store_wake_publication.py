@@ -63,10 +63,12 @@ class _WakeSourceError(DataCorruptionError):
         msg = f"WAKE_LOCATOR_SOURCE_UNREADABLE record={path.stem}{code}: {detail} (path={path})"
         super().__init__(msg, record_family="conversation.wake_publication",
                          invariant="readable_original", record_key=path.stem)
-        self.path, self.missing = path, missing
+        self.path, self.missing, self.reason = path, missing, cause
 
 
 _WakeGeneration = tuple[int, int, int, int, int]
+_WakePageCursor = tuple[int, str, str]
+_ROOT_UPGRADE_START: _WakePageCursor = (0, "", "")
 
 
 @dataclass(frozen=True)
@@ -80,7 +82,8 @@ class _WakeSourceFailure:
 class _UnknownIndexRebuild:
     index: tuple[int, int]
     failures: tuple[_WakeSourceFailure, ...]
-    complete: bool = False
+    checkpoint: _WakePageCursor
+    following: _WakePageCursor | None  # None 只表示本轮已走完全部页。
 
 
 # 同根重建沿原索引 EX 串行；弱值随会话根上下文一同释放，不常驻累积历史根。
@@ -300,16 +303,17 @@ def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> N
                 conn.execute("UPDATE metadata SET value='wake-task-locators.v2' WHERE key='schema'")
             return
         if coverage is None:
-            with closing(_wake_source_paths(storage)) as paths:
+            with closing(_wake_source_paths(storage, only_json=blocking)) as paths:
                 if next(paths, None) is None:
                     _install_empty_task_index(storage, complete=True, blocking=blocking)
                     return
         if not blocking:
             return
         debt = _unknown_index_rebuild(storage) if coverage == "unknown" else None
-        if debt is not None and debt.complete and _same_failed_sources(debt.failures):
+        if debt is not None and debt.following is None and _same_failed_sources(debt.failures):
             fault = debt.failures[0].error
-            raise fault from fault.__cause__
+            # 复用原始原因，不重抛同一外层异常：实测24次抑制重读时堆栈从8帧增至100帧。
+            raise _WakeSourceError(fault.path, fault.reason, missing=fault.missing) from fault.__cause__
         _rebuild_task_index_locked(storage)
 
 
@@ -323,15 +327,18 @@ def _wake_generation(path: Path) -> _WakeGeneration | None:
 
 
 def _unknown_index_rebuild(storage: ConversationStorage) -> _UnknownIndexRebuild | None:
+    root = str(storage.root.resolve())
     with _UNKNOWN_INDEX_REBUILDS_LOCK:
-        debt = _UNKNOWN_INDEX_REBUILDS.get(str(storage.root.resolve()))
+        debt = _UNKNOWN_INDEX_REBUILDS.get(root)
         if debt is not None:
             storage.__dict__["_wake_index_rebuild"] = debt
     observed = _wake_generation(storage.wake_task_index_path) if debt is not None else None
     return debt if observed is not None and observed[:2] == debt.index else None
 
 
-def _remember_index_rebuild(storage: ConversationStorage, failures=(), *, complete: bool = False) -> None:
+def _remember_index_rebuild(storage: ConversationStorage, failures=(), *,
+                            checkpoint: _WakePageCursor = _ROOT_UPGRADE_START,
+                            following: _WakePageCursor | None = None) -> None:
     root = str(storage.root.resolve())
     index = _wake_generation(storage.wake_task_index_path) if failures else None
     with _UNKNOWN_INDEX_REBUILDS_LOCK:
@@ -339,7 +346,7 @@ def _remember_index_rebuild(storage: ConversationStorage, failures=(), *, comple
             storage.__dict__.pop("_wake_index_rebuild", None)
             _UNKNOWN_INDEX_REBUILDS.pop(root, None)
             return
-        debt = _UnknownIndexRebuild(index[:2], tuple(failures), complete)
+        debt = _UnknownIndexRebuild(index[:2], tuple(failures), checkpoint, following)
         storage.__dict__["_wake_index_rebuild"] = debt
         _UNKNOWN_INDEX_REBUILDS[root] = debt
 
@@ -450,9 +457,13 @@ def settled_monitor_roots_unreferenced(storage, signal, *, should_yield):
         return False
 
 
-def _start_root_cursor(conn, part: int = 0):
+def _start_root_cursor(conn):
     conn.execute('CREATE TABLE root_upgrade (part INTEGER, cookie TEXT, generation TEXT)')
-    conn.execute("INSERT INTO root_upgrade VALUES(?,'','')", (part,))
+    conn.execute("INSERT INTO root_upgrade VALUES(?,?,?)", _ROOT_UPGRADE_START)
+
+
+def _save_root_cursor(conn, cursor: _WakePageCursor) -> None:
+    conn.execute('UPDATE root_upgrade SET part=?,cookie=?,generation=?', cursor)
 
 
 def _install_empty_task_index(storage, *, complete, blocking):
@@ -497,8 +508,8 @@ def advance_root_wake_index(storage, limit, *, rebuild=False):
                 _create_root_locators(conn)
                 _start_root_cursor(conn)
                 conn.execute("UPDATE metadata SET value='wake-task-locators.v2' WHERE key='schema'")
-            ready, faults, complete, error = _advance_root_page(storage, conn, directories, limit, debt)
-        _remember_index_rebuild(storage, faults, complete=complete)
+            ready, faults, checkpoint, following, error = _advance_root_page(storage, conn, directories, limit, debt)
+        _remember_index_rebuild(storage, faults, checkpoint=checkpoint, following=following)
         if error is not None:
             raise error
         return ready
@@ -507,31 +518,41 @@ def advance_root_wake_index(storage, limit, *, rebuild=False):
 def _advance_root_page(storage, conn, directories, limit, debt):
     from ..io.bounded_directory import directory_generation, directory_page
 
-    raw_part, cookie, generation = conn.execute('SELECT part,cookie,generation FROM root_upgrade').fetchone()
-    tainted, part = raw_part < 0, (~raw_part if raw_part < 0 else raw_part)
-    if part >= len(directories):
-        if debt is not None and debt.complete and _same_failed_sources(debt.failures):
-            return False, debt.failures, True, None
-        tainted, part, cookie, generation = False, 0, '', ''
+    checkpoint = tuple(conn.execute('SELECT part,cookie,generation FROM root_upgrade').fetchone())
+    if checkpoint[0] < 0:
+        # 093 曾把未覆盖的页编码成负数；旧版 v2 实测读崩。无法证明此前页，重走旧格式起点。
+        _LOG.warning("WAKE_LOCATOR_LEGACY_CURSOR_RESET path=%s part=%s", storage.wake_task_index_path, checkpoint[0])
+        checkpoint, debt = _ROOT_UPGRADE_START, None
+        _save_root_cursor(conn, checkpoint)
+
+    position, faults = checkpoint, {}
+    if debt is not None and debt.checkpoint == checkpoint:
+        if debt.following is not None:
+            position = debt.following
+            faults = {fault.path: fault for fault in debt.failures}
+        elif _same_failed_sources(debt.failures):
+            return False, debt.failures, checkpoint, None, None
+    part, cookie, generation = position
     directory = directories[part]
     current = directory_generation(directory)
     stamp = str(current)
     names, next_cookie, done = (directory_page(directory, cookie if generation == stamp else '', limit=limit)
                                 if current is not None else ((), '', True))
-    faults = {f.path: f for f in debt.failures} if (tainted and debt is not None) else {}
     page_failures, first_error = _project_wake_sources(
         storage, conn, ((directory / name, part == 2) for name in names if name.endswith('.json')))
     faults.update(page_failures)
-    tainted, next_part = tainted or bool(page_failures), part + int(done)
-    if not tainted and next_part == len(directories):
+    following = (part + int(done), '' if done else next_cookie, '' if done else stamp)
+    finished = following[0] == len(directories)
+    if faults:
+        # 耐久进度停在最早未核实的页；实测重开丢早页坏账时，从后页接力会漏掉恢复后的健康定位。
+        conn.execute("UPDATE metadata SET value='unknown' WHERE key='coverage' AND value<>'unknown'")
+        return False, tuple(faults.values()), checkpoint, None if finished else following, first_error
+    if finished:
         conn.execute("UPDATE metadata SET value='complete' WHERE key='coverage'")
         conn.execute('DROP TABLE root_upgrade')
-        return True, (), False, None
-    if tainted:
-        conn.execute("UPDATE metadata SET value='unknown' WHERE key='coverage' AND value<>'unknown'")
-    conn.execute('UPDATE root_upgrade SET part=?,cookie=?,generation=?',
-                 (~next_part if tainted else next_part, '' if done else next_cookie, '' if done else stamp))
-    return False, tuple(faults.values()), tainted and next_part == len(directories), first_error
+        return True, (), checkpoint, None, None
+    _save_root_cursor(conn, following)
+    return False, (), checkpoint, None, None
 
 
 def root_wake_pending(storage, roots, ignore_id, limit):
@@ -1096,7 +1117,8 @@ def task_responsibility_report(storage: ConversationStorage, thread_id: str, tas
                   if error is not None else None)
 
 
-def _wake_source_paths(storage: ConversationStorage):
+# 非阻塞初始化只需证明目录为空；实测无 JSON 时，16/128 个发布侧车被全部读了一遍。
+def _wake_source_paths(storage: ConversationStorage, *, only_json: bool = True):
     for directory in (storage.wake_queue_dir / "urgent", storage.wake_queue_dir / "normal", storage.wake_dedupe_dir):
         try:
             entries = os.scandir(directory)
@@ -1105,7 +1127,7 @@ def _wake_source_paths(storage: ConversationStorage):
             continue
         with entries:
             for entry in entries:
-                if entry.name.endswith(".json"):
+                if not only_json or entry.name.endswith(".json"):
                     yield Path(entry.path), directory == storage.wake_dedupe_dir
 
 
@@ -1176,7 +1198,7 @@ def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
         with closing(open_budgeted_sqlite(temporary, timeout=5.0)) as connection, connection:
             faults, first_error = _project_wake_sources(storage, connection, _task_projection_sources(storage))
             if faults:
-                _start_root_cursor(connection, ~3)
+                _start_root_cursor(connection)
             else:
                 connection.execute("UPDATE metadata SET value='complete' WHERE key='coverage'")
     finally:
@@ -1187,6 +1209,6 @@ def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
-    _remember_index_rebuild(storage, faults.values(), complete=True)
+    _remember_index_rebuild(storage, faults.values())
     if first_error is not None:
         raise first_error
