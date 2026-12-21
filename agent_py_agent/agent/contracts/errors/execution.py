@@ -3507,4 +3507,10 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         code="REPO_NOT_REGISTERED",
         hint="该仓库未登记在当前允许的查询范围；请管理员登记准确仓库后再查询。",
     ),
+    _error_entry(
+        code="LEDGER_LOCK_DESCRIPTOR_UNAVAILABLE",
+        category="storage",
+        action=RecoveryAction.REPORT_BLOCKER,
+        hint="当前运行环境不支持目录文件描述符安全固定，已拒绝盲删孤儿台账锁并保留原锁文件；无需重试删除，请在支持目录描述符的宿主环境维护或保持现状。",
+    ),
 )

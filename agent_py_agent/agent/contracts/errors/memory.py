@@ -1380,4 +1380,9 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.CHANGE_STRATEGY,
         "向量空间身份已换代；刷新当前向量空间快照并重新查询，保留正式记忆源。",
     ),
+    error_entry(
+        "COMPACT_REFUSED_CHECKPOINT_ADVANCED", "compact",
+        RecoveryAction.RECOVER_FROM_CHECKPOINT,
+        "上一请求已被模型服务明确拒绝，且当前会话压缩检查点已前移，旧请求载荷未重发；请从最新检查点重建请求，不要原样重放旧载荷。",
+    ),
 )
