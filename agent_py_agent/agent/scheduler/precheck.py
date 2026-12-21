@@ -79,6 +79,7 @@ def admit_prechecked_work(agent, service, claim, signal, *, run_kwargs: dict, no
 # 函数用途: 沿同一后台请求执行预检并比较 checkpoint，错误不伪装成无变化。
 def observe(agent, claim, spec: dict, *, run_kwargs: dict) -> dict:
     from ..agent_core.tool_only_execution import HostToolRefusal
+    from ..common.cancellation import ToolCancelled
 
     try:
         execution, output = _execute_read_only(agent, claim, spec, run_kwargs=run_kwargs)
@@ -97,6 +98,8 @@ def observe(agent, claim, spec: dict, *, run_kwargs: dict) -> dict:
         return {"status": status, "fingerprint": fingerprint, "call_id": receipt.call_id, "observed_at": time.time()}
     except InterruptedError:
         raise
+    except ToolCancelled as exc:
+        raise InterruptedError("只读预检工具执行已中断") from exc
     except Exception as exc:  # noqa: BLE001 - 预检失败沿原 run 留结构化原因，不等于无变化
         from ..runtime_errors import compact_error_message
 
