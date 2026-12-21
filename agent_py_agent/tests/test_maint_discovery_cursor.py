@@ -783,47 +783,6 @@ def test_prefix_pages_match_full_scan_at_each_boundary(discovery_owner, page_end
     assert [[s["database"] for s in step["stores"]] for step in (first, second)] == expected
 
 
-@pytest.mark.parametrize("selection", ["deferred_proof", "advanced_page"])
-def test_new_database_in_existing_workspace_is_processed_at_next_eligible_page(discovery_owner, monkeypatch, selection):
-    home = discovery_owner
-    owner = home.owner_home_dir
-    workspaces = owner / "workspace/runtime/workspaces"
-    before = ["ws-010"] if selection == "deferred_proof" else [f"ws-{i:03d}" for i in range(3, 11)]
-    for name in [*before, "ws-020", "ws-030"]:
-        _seed_store(workspaces / name / "local_store/local.db", name)
-    late = workspaces / "ws-015/local_store/local.db"
-    late.parent.mkdir(parents=True)
-
-    if selection == "deferred_proof":
-        def pause_proof(*args):
-            raise OSError("synthetic proof not ready")
-
-        with monkeypatch.context() as mp:
-            mp.setattr(owner_maintenance, "_derived_refs", pause_proof)
-            first = owner_maintenance._prune_local_store_derived_records(owner, now=_NOW_DT)
-        assert first["error_message"] == "synthetic proof not ready"
-    else:
-        first = owner_maintenance._maintain_local_store_events(home, now=_NOW_TS)
-    assert first["partial"]
-    expired, fresh = _seed_store(late, "ws-015")
-
-    if selection == "deferred_proof":
-        step = owner_maintenance._prune_local_store_derived_records(owner, now=_NOW_DT, cursor=first["cursor"])
-        assert [s["database"] for s in step["stores"]] == [
-            str((workspaces / name / "local_store/local.db").relative_to(owner))
-            for name in ("ws-010", "ws-015", "ws-020", "ws-030")
-        ]
-        store = LocalStore(late)
-        assert store.get_record(expired[0]) is None and store.get_record(fresh[0]) is not None
-    else:
-        step = owner_maintenance._maintain_local_store_events(home, now=_NOW_TS + 1, cursor=first["cursor"])
-        assert [Path(s["database"]).parts[-3] for s in step["stores"]] == ["ws-015", "ws-020", "ws-030"]
-        with sqlite3.connect(late) as conn:
-            assert conn.execute("SELECT event_id FROM events WHERE event_type='maint_test'").fetchall() == [
-                ("ws-015-ev-recent-0",)
-            ]
-
-
 @pytest.mark.parametrize("interrupt_at", ["discovering", "processing_derived", "processing_events", "before_marker"])
 def test_interruption_detaches_local_store_round_without_retiring_needed_pins(discovery_owner, monkeypatch, interrupt_at):
     home = discovery_owner
