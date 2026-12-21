@@ -1,0 +1,4 @@
+test_authenticated_http_plain_no_tls.py
+test_feishu_sdk_startup_ownership.py
+test_feishu_transport_security.py
+test_adapter_manager.py
