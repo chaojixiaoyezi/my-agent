@@ -55,7 +55,8 @@ class RequestCredentialsTool(BaseTool):
             'web_fetch自动匹配同源凭据，按有效引用、最近验证成功、最近提交选择。run_command用credential_target，scripts run用credentials，监控用credential_targets（URL或alias）。'
             '固定脚本用 agent_py_agent.runtime_sdk 的 credential_request(target, method, path_or_url)，collected 先 configure。'
             '无匹配或401拒绝才request。401记rejected并通知空间，403或不可达不判密码错误，均不自动换账号。'
-            'collected交web_fetch前先configure（login可用preflight预取登录页），也可直接用于前台同步run_command或浏览器fill。'),
+            'collected可直接用于前台同步run_command或browser-lite.fill；交web_fetch前先configure。'
+            'login可用preflight预取登录页；auth_config.body_encoding默认json，表单用form。'),
             input_schema={'type':'object','properties':{'url':{'type':'string','description':'find须提供真实目标URL，按同origin发现；不得编造占位URL代查已有引用，已有ref用status。'}, 'authentication':{'type':'string','enum':['collected','basic','bearer','header','login','signature'],'description':'认证注入方案枚举：collected安全保存原始秘密字段（可直接传给run_command的credential_ref、browser-lite的fill(credential_ref,field)，或configure后再交web_fetch）；basic/bearer/header/login/signature由宿主向同origin请求注入秘密。'},
             'collection_mode':{'type':'string','enum':['username_password','password'], 'description':'常规账号密码或仅密码使用本项；宿主自动生成相应秘密字段，以及缺失的目标链接、可选名称和备注。'},'header_name':{'type':'string','description':'HTTP认证请求头名称（默认Authorization；如authentication=header时可填X-API-Key等单行头名）。'},'job_id':{'type':'string','description':'可选。绑定当前请求者名下已存在定时监控任务的精确job_id。'},
             'fields':{'type':'array','description':'需要自定义秘密字段时才传；常规账号密码优先使用collection_mode。目标链接、可选名称和备注由宿主表单提供，不要在此重复声明。', 'items':{'type':'object','properties':{'name':{'type':'string','description':'字段名，如api_key，勿填秘密。'},'label':{'type':'string','description':'卡片字段标题。'}},'required':['name','label'],'additionalProperties':False}},
