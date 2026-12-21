@@ -26,6 +26,7 @@ from .control_service import (
     _scope_request_payload,
     build_gateway_status_snapshot,
 )
+from .http_lanes import http_admission
 from .read_views import (
     ReadView,
     directory_stamp,
@@ -401,7 +402,9 @@ def read_snapshot_conversation_control(server, scope, *, handler=None, body=None
         watch = _StatusWatch(key, entry, view, since, required, binding.version if binding is not None else None,
                              publication)
         wait = _status_wait_seconds(config)
-        if defer(handler, body, owner_id=owner_key, scope_key=(key,), watch=watch, seconds=wait):
+        admission = http_admission.get()
+        if defer(handler, body, owner_id=owner_key, scope_key=(key,), watch=watch, seconds=wait,
+                 start_at=admission.enqueued_at if admission else None):
             return None
     return _snapshot_pending(write=bool(required), snapshot=snapshot)
 
