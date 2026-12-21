@@ -36,7 +36,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from heapq import heappop, heappush
-from itertools import chain
+from itertools import chain, repeat
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -5377,7 +5377,6 @@ _STANDARD_TOP_PREFIXES = {
 class _MapEncoding:
     keys: list[str]
     entries: dict[str, str]
-    json_text: str
 
     @classmethod
     def from_mapping(cls, mapping: Mapping[str, Any], *, transform: Callable[[Any], Any] | None = None) -> _MapEncoding:
@@ -5388,7 +5387,7 @@ class _MapEncoding:
             if transform is not None:
                 item = transform(item)
             entries[key] = _compact_json(key) + ":" + _compact_json(item)
-        return cls(keys, entries, "{" + ",".join(entries[key] for key in keys) + "}")
+        return cls(keys, entries)
 
     def apply_changes(
         self,
@@ -5415,7 +5414,16 @@ class _MapEncoding:
                 del entries[key]
                 index = bisect_left(keys, key)
                 del keys[index]
-        return _MapEncoding(keys, entries, "{" + ",".join(entries[key] for key in keys) + "}")
+        return _MapEncoding(keys, entries)
+
+    def append_json_parts(self, parts: list[str]) -> None:
+        # 753 的 5,001 job/5,000 run 实测同代常驻约 18.75 MB 的两份拼接表；直接用现有片段组装整库。
+        parts.append("{")
+        if self.keys:
+            entries = map(self.entries.__getitem__, self.keys)
+            parts.append(next(entries))
+            parts.extend(chain.from_iterable(zip(repeat(","), entries)))
+        parts.append("}")
 
 
 def _persisted_health_due(store: Mapping[str, Any], due: Any) -> Any:
@@ -5462,21 +5470,25 @@ class _LedgerEncodingState:
         return next_state._assemble_document(store), next_state
 
     def _assemble_document(self, store: Mapping[str, Any]) -> str:
-        parts: list[str] = []
-        for key in sorted(store.keys()):
+        parts = ["{"]
+        for i, key in enumerate(sorted(store.keys())):
+            if i:
+                parts.append(",")
             prefix = _STANDARD_TOP_PREFIXES.get(key)
             if prefix is None:
                 prefix = _compact_json(key) + ":"
+            parts.append(prefix)
             if key == "jobs":
-                parts.append(prefix + self.jobs.json_text)
+                self.jobs.append_json_parts(parts)
             elif key == "runs":
-                parts.append(prefix + self.runs.json_text)
+                self.runs.append_json_parts(parts)
             elif key == "health_due":
-                parts.append(prefix + _compact_json(_persisted_health_due(store, store[key])))
+                parts.append(_compact_json(_persisted_health_due(store, store[key])))
             else:
                 # 顶层小字段直接按原 JSON 编码，避免 Python 相等的 1、1.0、True 复用错误字面量。
-                parts.append(prefix + _compact_json(store[key]))
-        return "{" + ",".join(parts) + "}\n"
+                parts.append(_compact_json(store[key]))
+        parts.append("}\n")
+        return "".join(parts)
 
 
 @dataclass(frozen=True)
