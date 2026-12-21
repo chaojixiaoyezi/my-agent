@@ -287,6 +287,9 @@ class GatewayAskRunContext:
     stages: dict[str, object] | None = None
     # Identity only, local to the pre-lane handoff. History is reloaded under the actual claim.
     resolved_preflight: GatewayConversationContext | None = field(default=None, kw_only=True, repr=False)
+    defer_unfinished_assistant: Callable[[Callable[[dict, bool], None]], None] | None = field(
+        default=None, kw_only=True, repr=False,
+    )
 
 
 # 只留不可变的车道定位信息。跨 owner 共享解析结果，绝不保存正文或会话解析结果。

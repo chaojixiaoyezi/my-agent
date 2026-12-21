@@ -13,8 +13,9 @@ import stat
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -194,7 +195,9 @@ def persist_gateway_assistant_result(
     conversation: request_context.GatewayConversationContext,
     result: object,
     host_notices: tuple[HostNotice, ...] = (),
-    *, supply_prefix: str = "",
+    *,
+    supply_prefix: str = "",
+    defer_unfinished: Callable[[Callable[[dict, bool], None]], None] | None = None,
 ):
     if is_silent_user_stop(result):
         persist_gateway_partial_result(context, conversation, result, gateway_status="interrupted")
@@ -291,9 +294,21 @@ def persist_gateway_assistant_result(
         assistant_turn=assistant_turn,
         assistant_part_id="final",
     )
-    if not _append_or_queue_gateway_assistant(context, conversation, fields):
+    append_error = "assistant transcript append deferred for repair"
+    if defer_unfinished is not None and assistant_turn.end_reason == TurnEndReason.UNFINISHED.value:
+        # 实测额度断供后的同代 /stop 可在此之后胜出；正文和证据已冻结，final 等原收口裁决后只写一次。
+        def append_final(response: dict, interrupted: bool) -> None:
+            if interrupted:
+                fields["assistant_turn"] = replace(
+                    assistant_turn, end_reason=TurnEndReason.INTERRUPTED.value, gateway_status="interrupted",
+                )
+            if not _append_or_queue_gateway_assistant(context, conversation, fields):
+                response.update(conversation_persist_degraded=True, conversation_persist_error=append_error)
+
+        defer_unfinished(append_final)
+    elif not _append_or_queue_gateway_assistant(context, conversation, fields):
         result.conversation_persist_degraded = True
-        result.conversation_persist_error = "assistant transcript append deferred for repair"
+        result.conversation_persist_error = append_error
     return result
 
 
