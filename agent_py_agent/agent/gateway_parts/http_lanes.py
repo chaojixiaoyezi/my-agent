@@ -8,6 +8,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from contextvars import Context, ContextVar
+from dataclasses import dataclass
 from functools import partial
 from heapq import heapify, heappop, heappush
 from itertools import count
@@ -25,6 +26,16 @@ from .request_event_hub import Gap
 
 lane_queue_ms: ContextVar[int | None] = ContextVar('gateway_http_lane_queue_ms', default=None)
 http_enqueued_at: ContextVar[float | None] = ContextVar('gateway_http_enqueued_at', default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class HTTPAdmission:
+    enqueued_at: float
+    lane: str
+
+
+# 同一原请求的排队起点与实际工位，只在首次处理器内发布。
+http_admission: ContextVar[HTTPAdmission | None] = ContextVar('gateway_http_admission', default=None)
 # 当前请求所在车道的排队计数探针；只在车道 worker 执行原处理器期间有值。
 _lane_backlog: ContextVar[Callable[[], int] | None] = ContextVar('gateway_http_lane_backlog', default=None)
 
@@ -570,6 +581,11 @@ class HTTPLaneRouter:
                 return True
             return False
 
+    def lane_resources(self, lane):
+        """返回同一执行车道的执行器和准入席位。"""
+        return (self._lane_executors.get(lane, self.server._request_executor),
+                self._lane_slots.get(lane, self.server._request_slots))
+
     def release_lane(self, lane, slots):
         slots.release()
         if slots is self.server._request_slots and (lane == 'stream' or self._body_waiters):
@@ -596,8 +612,7 @@ class HTTPLaneRouter:
     # LLM: S5-5：车道席位已满时未入队即拒绝，计入 <车道>:rejected；其余提交与出生门语义不变。
     # 函数用途: 把已分类的连接作为票据提交到车道执行器，并登记排队期限。
     def _submit(self, lane, sock, addr, shard):
-        executor = self._lane_executors.get(lane, self.server._request_executor)
-        slots = self._lane_slots.get(lane, self.server._request_slots)
+        executor, slots = self.lane_resources(lane)
         if lane != 'stream' and not slots.acquire(blocking=False):
             health_metrics.HTTP_LANE_EVENTS.add(f'{lane}:rejected')
             self.server._reject_without_wait(sock, reason="HTTP_REQUEST_CAPACITY")
@@ -634,30 +649,38 @@ class HTTPLaneRouter:
     # LLM: S5-5：出队即记排队时长（开工或过期各一次，过期另计事件），之后才进入原处理器。
     # 函数用途: 在车道 worker 上领取票据运行权并执行原 HTTP 处理器。
     def _run_ticket(self, ticket):
-        ticket._ready.wait()
-        start = time.monotonic()
-        deadline = ticket.queue_deadline(self.queue_timeout_seconds)
-        if deadline is not None and start >= deadline:
-            if ticket.claim_expired():
-                record_lane_dequeue(ticket.lane, start - ticket.enqueued_at, expired=True)
-                ticket.reject_once(self.server, reason="HTTP_QUEUE_EXPIRED")
-            return
+        # 线程扩容的提交握手晚于出队；先从选择器接过截止判定权，再等票据登记。
+        dequeued_at = time.monotonic()
         if not ticket.claim_running():
             return
-        record_lane_dequeue(ticket.lane, start - ticket.enqueued_at)
-        token = lane_queue_ms.set(int((start - ticket.enqueued_at) * 1000))
+        ticket._ready.wait()
+        # 已取到的作业也可能遇到提交中断；此时提交方回收票据，worker 不会进原处理器。
+        if ticket.future is None:
+            return
+        deadline = ticket.queue_deadline(self.queue_timeout_seconds)
+        waited = dequeued_at - ticket.enqueued_at
+        if deadline is not None and dequeued_at >= deadline:
+            record_lane_dequeue(ticket.lane, waited, expired=True)
+            ticket.reject_once(self.server, reason="HTTP_QUEUE_EXPIRED")
+            return
+        record_lane_dequeue(ticket.lane, waited)
+        token = lane_queue_ms.set(int(waited * 1000))
+        # stream 共用普通执行器；其初始正文名额随原票据释放，停泊回放不再次预约正文。
+        lane = 'general' if ticket.lane == 'stream' else ticket.lane
+        admission_token = http_admission.set(HTTPAdmission(ticket.enqueued_at, lane))
         # 本票已出队；探针只数同一执行器里仍在排队的其它票，供处理器内的可选等待让出 worker。
         queue = getattr(ticket.executor, '_work_queue', None)
         backlog = _lane_backlog.set(queue.qsize if queue is not None else None)
         # 排队时长仍如实上报。只有无排队截止的票据从开工算处理预算。
         budget = HTTP_STATUS_LANE_DEADLINE_SECONDS if ticket.lane == 'status' else HTTP_REQUEST_DEADLINE_SECONDS
-        budget_start = start if deadline is None else ticket.enqueued_at
+        budget_start = time.monotonic() if deadline is None else ticket.enqueued_at
         handed_off = False
         try:
             with gateway_request_deadline_scope(budget, http=True, enqueued_at=budget_start):
                 handed_off = self.server._finish_http_request(ticket.request, ticket.client_address)
         finally:
             _lane_backlog.reset(backlog)
+            http_admission.reset(admission_token)
             lane_queue_ms.reset(token)
             if not handed_off:
                 ticket.close_once(self.server)

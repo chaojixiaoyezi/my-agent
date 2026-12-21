@@ -22,6 +22,7 @@ import time
 from concurrent.futures import Future
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
@@ -37,8 +38,10 @@ from ..settings.config import AgentConfig
 from .http_body_readiness import HTTP_READY_PREFIX_BYTES, PrefetchedSocket
 from .http_lanes import (
     HTTP_STOP_LANE_ROUTES,
+    HTTPAdmission,
     HTTPLaneRouter,
     _DeferredHTTPResponses,
+    http_admission,
     http_enqueued_at,
     lane_queue_ms,
     record_lane_dequeue,
@@ -58,6 +61,7 @@ class _DeferredHTTPResponse:
     # 本 Gateway 根绑定的事件中心（可为空）：只供停泊 reactor 订阅 owner 唤醒提示，不参与恢复时的认证。
     hub: object = None
     private_binding_delivery: bool = False
+    lane: str = 'general'
 
 
 # 只在原处理器运行期间接受连接移交，退出后不传播请求 Context。
@@ -313,10 +317,12 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         record_lane_dequeue('general', start - enqueued_at)
         token = lane_queue_ms.set(int((start - enqueued_at) * 1000))
         enqueue_token = http_enqueued_at.set(enqueued_at)
+        admission_token = http_admission.set(HTTPAdmission(enqueued_at, 'general'))
         handed_off = False
         try:
             handed_off = self._finish_http_request(request, client_address)
         finally:
+            http_admission.reset(admission_token)
             http_enqueued_at.reset(enqueue_token)
             lane_queue_ms.reset(token)
             if not handed_off:
@@ -342,7 +348,8 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
 
     # LLM: hub 只是唤醒提示来源，可为空；恢复仍回放原请求并重新认证，停泊期间不持有 handler 或身份。
     # 函数用途: 在原已认证 handler 完成后移交连接，交给停泊 reactor 等待变化、提示或截止。
-    def defer_http_response(self, handler, body, *, owner_id, scope_key, watch, seconds, hub=None):
+    def defer_http_response(self, handler, body, *, owner_id, scope_key, watch, seconds, hub=None,
+                            start_at: float | None = None):
         """在原已认证 handler 完成后移交连接。恢复时原路由重新认证，票据不持有 handler。"""
         handoff = _deferred_handoff.get()
         if handoff is None or handoff[0] is not handler.connection or handoff[1] is not None:
@@ -368,8 +375,13 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
         prefix = bytearray(b'\r\n'.join(lines))
         if len(prefix) > HTTP_READY_PREFIX_BYTES:
             return False
+        now = time.monotonic()
+        deadline = (now if start_at is None else start_at) + seconds
+        if start_at is not None and now >= deadline:
+            return False
+        admission = http_admission.get()
         response = _DeferredHTTPResponse(handler.connection, handler.client_address, prefix,
-            owner_id, scope_key, watch, time.monotonic() + seconds, hub=hub)
+            owner_id, scope_key, watch, deadline, hub=hub, lane=admission.lane if admission else 'general')
         try:
             reserved = self._deferred.reserve(response)
         except (RuntimeError, OSError, ValueError) as error:
@@ -404,19 +416,26 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             finally:
                 future.add_done_callback(lambda completed: self._deferred_http_done(response))
             return
-        if self._closing.is_set() or not self._request_slots.acquire(blocking=False):
+        lanes = self._lanes
+        if lanes is None:
+            executor, slots = self._request_executor, self._request_slots
+            release = slots.release
+        else:
+            executor, slots = lanes.lane_resources(response.lane)
+            release = partial(lanes.release_lane, response.lane, slots)
+        if self._closing.is_set() or not slots.acquire(blocking=False):
             self._reject_deferred_http(response)
             return
         try:
-            future = self._request_executor.submit(self._run_deferred_http, response)
+            future = executor.submit(self._run_deferred_http, response)
         except (RuntimeError, OSError, ValueError):
-            self._release_request_slot()
+            release()
             self._reject_deferred_http(response)
             return
         except BaseException:
-            self._deferred_http_done(response)
+            self._deferred_http_done(response, release)
             raise
-        future.add_done_callback(lambda completed: self._deferred_http_done(response))
+        future.add_done_callback(lambda completed: self._deferred_http_done(response, release))
 
     def _reject_deferred_http(self, response):
         try:
@@ -454,14 +473,16 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             _deferred_replay.watch = previous
             _deferred_replay.response = previous_response
 
-    def _deferred_http_done(self, response):
+    def _deferred_http_done(self, response, release=None):
         try:
             response.prefix.clear()
             self.shutdown_request(response.connection)
         finally:
-            if not getattr(response, "private_binding_delivery", False):
-                self._release_request_slot()
-            self._deferred.finished(response)
+            try:
+                if release is not None:
+                    release()
+            finally:
+                self._deferred.finished(response)
 
     # LLM: A queued request cancelled during shutdown never reaches the worker,
     # so its socket must be closed here. Slot release happens exactly once for
