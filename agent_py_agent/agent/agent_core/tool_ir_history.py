@@ -677,21 +677,17 @@ def _build_full_projection_entry(
 ) -> tuple[_ProjectionEntry | None, list[Any], bool]:
     from ..backends import message_adapter
 
-    if any(not isinstance(item, dict) for item in prior_list):
-        return None, message_adapter.project_native_history_messages(history, prior_list, copy_prior=False), False
+    # 700 的 512/1024 条历史单条未超限、合计却超限；整条目冻结成功才复制。
+    budget = [_MAX_SINGLE_PROJECTION_BYTES]
     prior_digests: list[int] = []
     for item in prior_list:
-        pk = _freeze_projection_value(item)
-        if pk is None:
+        if not isinstance(item, dict) or (pk := _freeze_projection_value(item, _budget=budget)) is None:
             return None, message_adapter.project_native_history_messages(history, prior_list, copy_prior=False), False
         prior_digests.append(hash(pk))
-    if any(not _is_isolatable_ir_value(item) for item in history):
-        return None, message_adapter.project_native_history_messages(history, prior_list, copy_prior=False), False
     ir_digests_list: list[int] = []
     ext_ir_keys: dict[int, tuple] = {}
     for idx, item in enumerate(history):
-        ik = _freeze_projection_value(item)
-        if ik is None:
+        if not _is_isolatable_ir_value(item) or (ik := _freeze_projection_value(item, _budget=budget)) is None:
             return None, message_adapter.project_native_history_messages(history, prior_list, copy_prior=False), False
         ir_digests_list.append(hash(ik))
         if not _is_fast_ir_snapshot_type(item):
@@ -777,7 +773,10 @@ def _extend_projection_entry(
     if split_idx <= 0:
         return _build_full_projection_entry(history, prior_list)
 
+    budget = [_MAX_SINGLE_PROJECTION_BYTES]
     if split_idx == len(base_entry.ir_snapshots):
+        # 完整追加会保留原投影；替换尾部时不能把已换下的旧片段也计进去。
+        budget[0] -= base_entry.entry_bytes
         msg_offset = len(base_entry.canonical_messages)
         prefix_use_ids = base_entry.tool_use_ids
         prefix_res_ids = base_entry.result_ids
@@ -794,13 +793,10 @@ def _extend_projection_entry(
         prefix_dropped_res = base_entry.dropped_result_ids
 
     tail = history[split_idx:]
-    if any(not _is_isolatable_ir_value(item) for item in tail):
-        return None, message_adapter.project_native_history_messages(history, prior_list, copy_prior=False), False
     tail_digests_list: list[int] = []
     tail_ext_keys: dict[int, tuple] = {}
     for offset, item in enumerate(tail):
-        tk = _freeze_projection_value(item)
-        if tk is None:
+        if not _is_isolatable_ir_value(item) or (tk := _freeze_projection_value(item, _budget=budget)) is None:
             return None, message_adapter.project_native_history_messages(history, prior_list, copy_prior=False), False
         tail_digests_list.append(hash(tk))
         if not _is_fast_ir_snapshot_type(item):
