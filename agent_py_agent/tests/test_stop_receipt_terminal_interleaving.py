@@ -64,8 +64,8 @@ def test_bound_stop_finishes_after_the_original_turn_closes(local_stop, monkeypa
     initial = operations.gateway_control_operation_status_payload(submit())
     op_id = initial["operation_id"]
     assert (initial["receipt_id"], initial["request_id"], initial["ok"], initial["delivery_status"],
-            initial["control_state"]) == (op_id, target, True, "unknown", "stop_convergence_pending")
-    assert initial["details"]["convergence"]["proofs"] == dict.fromkeys(stop_convergence.STOP_PROOF_NAMES, False)
+            initial["control_state"]) == (op_id, target, True, "unknown", "prepared")
+    assert "convergence" not in initial.get("details", {})
 
     def finish():
         _finish_claimed_gateway_request(
