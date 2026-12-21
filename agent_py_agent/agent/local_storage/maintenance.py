@@ -839,10 +839,11 @@ def _local_events_database_page(request, cursor, budget, receipt, *, workspace_e
             path = home.joinpath(*parts, scope, "local_store", "local.db")
         try:
             exists = local_store_candidate_exists(home, path, include_event_files=True)
-        except OSError:
+        except OSError as exc:
             cursor["cycle_pending"] = True
             if len(receipt["errors"]) < STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT:
-                receipt["errors"].append({"code": "local_store_discovery", "path": path.relative_to(home).as_posix()})
+                receipt["errors"].append({"code": "local_store_discovery", "path": path.relative_to(home).as_posix(),
+                                          "errno": exc.errno})
             continue
         if exists:
             if fixed_candidate:

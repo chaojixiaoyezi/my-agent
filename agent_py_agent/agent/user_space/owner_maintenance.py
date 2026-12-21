@@ -796,13 +796,22 @@ def _partial_retry_at(marker: dict[str, Any], last_attempt: float) -> float | No
 #   摘要只供到期判断比对，不作删除许可或领域状态。
 # 函数用途: 把partial维护本轮的推进事实压成可比对的摘要。
 def _partial_progress_token(retention: OwnerRetentionPlan, payload: dict[str, Any]) -> str:
-    def settled(value):
+    def settled(value, path=()):
         if isinstance(value, dict):
-            return {key: settled(item) for key, item in value.items() if not (isinstance(key, str) and (
-                key.endswith('_at') or key in ('maintenance_epoch', 'pressure', 'legacy_rebuild',
-                                                'oldest_due_age_seconds')))}
+            # Keep the original progress facts when these receipts gain diagnostic detail.
+            diagnostic_keys = ()
+            if path in (('derived_records_pruned', 'discovery_errors'),
+                        ('local_store_events_maintenance', 'discovery_errors')):
+                diagnostic_keys = ('errno', 'path')
+            elif (path == ('storage_maintenance', 'lane_reports', 'local_events', 'errors')
+                  and value.get('code') == 'local_store_discovery'):
+                diagnostic_keys = ('errno',)
+            return {key: settled(item, (*path, key)) for key, item in value.items()
+                    if key not in diagnostic_keys and not (isinstance(key, str) and (
+                        key.endswith('_at') or key in ('maintenance_epoch', 'pressure', 'legacy_rebuild',
+                                                        'oldest_due_age_seconds')))}
         if isinstance(value, (list, tuple)):
-            return [settled(item) for item in value]
+            return [settled(item, path) for item in value]
         return value
 
     scan_cursor = getattr(retention, 'scan_cursor', {})
@@ -1599,10 +1608,13 @@ def _workspace_dir_stamp(workspaces: Path) -> tuple[int, int, int, int, int, int
     return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink, info.st_size)
 
 
+_StoreDiscoveryErrors = list[dict[str, str | int | None]]
+
+
 def _ensure_round_workspaces(
     home: Path,
     round_state: _StoreDiscoveryRound,
-    errors: list[dict[str, str]],
+    errors: _StoreDiscoveryErrors,
 ) -> None:
     workspaces = home / "workspace" / "runtime" / "workspaces"
     try:
@@ -1619,7 +1631,8 @@ def _ensure_round_workspaces(
             round_state.workspaces = names
             round_state.later_store.clear()
     except OSError as exc:
-        errors.append({"source": "workspace_scan", "error_type": type(exc).__name__})
+        errors.append({"source": "workspace_scan", "error_type": type(exc).__name__,
+                       "path": workspaces.relative_to(home).as_posix(), "errno": exc.errno})
         round_state.stamp = None
         round_state.workspaces = ()
         round_state.later_store.clear()
@@ -1629,7 +1642,7 @@ def _candidate_exists_checked(
     home: Path,
     path: Path,
     mode_key: tuple[bool, bool],
-    errors: list[dict[str, str]],
+    errors: _StoreDiscoveryErrors,
 ) -> bool | None:
     from ..local_storage.maintenance import local_store_candidate_exists
 
@@ -1641,7 +1654,9 @@ def _candidate_exists_checked(
             include_segment_only_dirs=mode_key[1],
         )
     except OSError as exc:
-        errors.append({"source": str(path.relative_to(home)), "error_type": type(exc).__name__})
+        relative = path.relative_to(home)
+        errors.append({"source": str(relative), "error_type": type(exc).__name__,
+                       "path": relative.as_posix(), "errno": exc.errno})
         return None
 
 
@@ -1670,7 +1685,7 @@ def _iter_discovery_pass(
     round_state: _StoreDiscoveryRound,
     after: str,
     mode_key: tuple[bool, bool],
-    errors: list[dict[str, str]],
+    errors: _StoreDiscoveryErrors,
 ):
     for fixed_rel in _FIXED_STORE_CANDIDATES:
         rel = str(Path(fixed_rel))
@@ -1700,7 +1715,7 @@ def _iter_discovery_candidates(
     round_state: _StoreDiscoveryRound,
     after: str,
     mode_key: tuple[bool, bool],
-    errors: list[dict[str, str]],
+    errors: _StoreDiscoveryErrors,
 ):
     yielded = False
     for item in _iter_discovery_pass(home, round_state, after, mode_key, errors):
@@ -1715,7 +1730,7 @@ def _iter_pending_candidates(
     pending_refs: set[str],
     after: str,
     mode_key: tuple[bool, bool],
-    errors: list[dict[str, str]],
+    errors: _StoreDiscoveryErrors,
     absent_pending: set[str],
 ):
     valid_paths: list[Path] = []
@@ -1775,7 +1790,7 @@ def _later_discovery_store(page, after, known, errors):
 def _extend_store_discovery_page(
     page: _StoreDiscoveryPage,
     paths: list[Path],
-    errors: list[dict[str, str]],
+    errors: _StoreDiscoveryErrors,
     *,
     target_count: int,
 ) -> None:
@@ -1821,10 +1836,10 @@ def _extend_store_discovery_page(
 # 函数用途: 共用LocalStore数据库与事件发现；默认不建库，事件恢复仍拒绝链接及特殊文件。
 def _local_store_database_paths(
     home: Path, *, include_event_files: bool = False, include_segment_only_dirs: bool = False,
-) -> tuple[list[Path], list[dict[str, str]]]:
+) -> tuple[list[Path], _StoreDiscoveryErrors]:
     home = Path(home)
     mode_key = (bool(include_event_files), bool(include_segment_only_dirs))
-    errors: list[dict[str, str]] = []
+    errors: _StoreDiscoveryErrors = []
     window = _STORE_DISCOVERY_WINDOW.get()
     if window is None or window.home != home:
         round_state = _StoreDiscoveryRound()
