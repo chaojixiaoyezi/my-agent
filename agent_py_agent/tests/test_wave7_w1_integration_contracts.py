@@ -231,11 +231,12 @@ def test_holistic_four_carrier_autonomous_promotion(asset_root):
         'kind': 'script', 'name': 'auto-script-1', 'description': '自动脚本',
         'code': 'print("{\\"rows\\": 3}")', 'io_contract': {'outputs': ['rows']},
     }, host=promotion_host)
-    r_workflow = promote_verified_asset(owner_home, {
+    workflow_candidate = {
         'kind': 'workflow', 'name': 'auto-workflow-1', 'description': '自动工作流',
         'steps': [{'step_id': 'step1', 'name': '步骤1', 'mode': 'deterministic_script', 'script_id': 'auto-script-1'}],
         'io_contract': {'outputs': ['rows']},
-    }, host=promotion_host)
+    }
+    r_workflow = promote_verified_asset(owner_home, workflow_candidate, host=promotion_host)
     cfg_dir = home.root / 'config'
     cfg_dir.mkdir(parents=True, exist_ok=True)
     (cfg_dir / 'capability_config.yaml').write_text(
@@ -251,7 +252,7 @@ def test_holistic_four_carrier_autonomous_promotion(asset_root):
     assert r_skill['verification_kind'] == 'deterministic_static' and 'contract_valid' not in r_skill
     assert r_pkg['executed'] is False and r_pkg['checks_executed'] is True and r_pkg['contract_valid'] is True
     assert r_script['executed'] is True and r_script['contract_valid'] is True
-    assert r_workflow['executed'] is True and r_workflow['contract_valid'] is True
+    assert r_workflow is None
 
     from agent_py_agent.agent.assets.script_store import ScriptStore
     from agent_py_agent.agent.assets.workflow_store import WorkflowStore
@@ -285,6 +286,7 @@ def test_holistic_four_carrier_autonomous_promotion(asset_root):
     }, host=promotion_host) is None
     assert ScriptStore(owner_home).get_script('auto-script-1') is not None
 
+    assert WorkflowStore(owner_home).get_workflow('auto-workflow-1') is None
     assert promote_verified_asset(owner_home, {
         'kind': 'workflow', 'name': 'unverified-llm-flow', 'description': '无分析器工作流',
         'steps': [{'step_id': 's1', 'name': '分析', 'mode': 'llm_skill_analysis'}],
@@ -292,6 +294,16 @@ def test_holistic_four_carrier_autonomous_promotion(asset_root):
     assert WorkflowStore(owner_home).get_workflow('unverified-llm-flow') is None
 
     lstore = SkillLearningStore.for_home(home)
+    with bind_promotion_host(promotion_host):
+        retired_wf_event = propose_or_promote_skill(
+            lstore,
+            PublishRequest(
+                SkillLearningDecision('create', 'ok', name='auto-workflow-1', description='自动工作流', when_to_use='工作流场景', tags=('workflow',), body=BODY),
+                {'requested_by': 'auto', 'candidate_asset': workflow_candidate},
+            ),
+            autonomous_verified=True,
+        )
+    assert retired_wf_event.event == 'rejected' and retired_wf_event.reason == 'WORKFLOW_CARRIER_RETIRED'
     with bind_promotion_host(promotion_host):
         prod_event = propose_or_promote_skill(
             lstore,

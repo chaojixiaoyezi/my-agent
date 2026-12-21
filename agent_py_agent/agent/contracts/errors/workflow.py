@@ -200,6 +200,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "旧工作流引擎已退役，未执行。请用固定脚本和一段说明重建监控。",
     ),
     error_entry(
+        "WORKFLOW_CARRIER_RETIRED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "旧工作流载体已退役，自动晋升在启动前已停止且未执行任何步骤；请将可复用步骤改写为固定脚本（script）或技能（skill）。",
+    ),
+    error_entry(
         "WORKFLOW_SETTLE_DECISION_INVALID", "tool",
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,
         "未执行重做。请在原监控核对本轮，选择已发生或未发生。",

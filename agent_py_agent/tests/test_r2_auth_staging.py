@@ -139,18 +139,27 @@ def test_staging_entry_stops_after_revocation_between_samples_or_steps(tmp_path,
             assert result["verdict"] == "inconclusive"
             assert result["effect_outcome"] == "not_started"
             assert result["replayed"] == 1
+            assert len(launches) == 1
         else:
+            from agent_py_agent.agent.capability.skill_learning_validation import (
+                default_machine_promotion_verifier,
+            )
+
             ScriptStore(owner.home_dir).save_script(descriptor, code)
-            result = promote_verified_asset(owner.home_dir, {
+            candidate = {
                 "kind": "workflow", "name": "sample", "description": "离线多步验证",
                 "steps": [
                     {"step_id": step, "name": step, "mode": "deterministic_script", "script_id": "collect"}
                     for step in ("one", "two")
                 ],
                 "io_contract": {"outputs": ["rows"]},
-            })
+            }
+            verification = default_machine_promotion_verifier(candidate)
+            assert verification["outcome"] == "permanent_reject"
+            assert verification["reason"] == "WORKFLOW_CARRIER_RETIRED"
+            result = promote_verified_asset(owner.home_dir, candidate)
             assert result is None
-    assert len(launches) == 1
+            assert len(launches) == 0
 
 
 @pytest.mark.parametrize("mismatch", ["snapshot_host", "first_host", "current_host", "current_owner"])
