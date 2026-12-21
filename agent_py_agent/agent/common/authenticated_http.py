@@ -15,6 +15,16 @@ class NoAuthenticatedRedirect(urllib.request.HTTPRedirectHandler):
 
 
 # LLM: 只替换原运输 opener；响应生命周期仍由 caller with/HTTPError.close 管理，无缓存、日志或新认证状态。
+# 每次请求照旧新建 opener（代理环境和 TLS 信任随时生效）；明文 http 请求不装 HTTPSHandler：
+# 它每次都新建一个载入整套 CA 的 SSLContext，又被 opener↔handler 的循环引用留到循环 GC，
+# 本机 adapter 轮询网关时 17 分钟约多占 50 MB 物理内存（741）。
 # 函数用途: 以原超时发一次不可重定向的认证请求。
 def open_authenticated_request(request: urllib.request.Request, *, timeout: float):
-    return urllib.request.build_opener(NoAuthenticatedRedirect()).open(request, timeout=timeout)
+    if request.type == "https":
+        return urllib.request.build_opener(NoAuthenticatedRedirect()).open(request, timeout=timeout)
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.ProxyHandler(), urllib.request.UnknownHandler(), urllib.request.HTTPHandler(),
+                    urllib.request.HTTPDefaultErrorHandler(), NoAuthenticatedRedirect(),
+                    urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener.open(request, timeout=timeout)
