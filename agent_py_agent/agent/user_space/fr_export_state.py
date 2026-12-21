@@ -33,15 +33,16 @@ _RELEASE_NAMES = dict(zip(_RELEASES, ('20261208.1', '20261217.1'), strict=True))
 
 
 class Refusal(state.OwnerStateError):
-    def __init__(self, code, domain, *, missing_release=None):
+    def __init__(self, code, domain, *, missing_release=None, relative=None):
         self.domain = domain if isinstance(domain, str) and re.fullmatch('[a-z][a-z0-9_]{0,63}', domain) else 'unknown'
         self.release = None
+        self.relative = relative
         if code == 'READBACK_SOURCE_MISSING':
             # Never render repository paths, error output, or release text supplied by a row.
             self.release = _RELEASE_NAMES[missing_release]
             super().__init__('EXPORT_READBACK_SOURCE_MISSING', detail=f'{self.domain}: {self.release}')
         else:
-            super().__init__('EXPORT_DOMAIN_' + code, detail=self.domain)
+            super().__init__('EXPORT_DOMAIN_' + code, detail=f'{self.domain}: {relative}' if relative else self.domain)
 
 
 def need(ok, code, domain):
@@ -78,6 +79,7 @@ class Page:
     files: tuple[Output, ...]
     next_cursor: int | str | None
     directories: tuple[str, ...] = ()
+    already_present: bool = False
 
 
 @dataclass(frozen=True)

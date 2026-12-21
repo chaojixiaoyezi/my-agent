@@ -168,6 +168,9 @@ def _page(source, stage, cursor):
                     else type(following) is int and cursor < following < 2**63)
         need(advances and page.files, 'PLAN_INVALID', name)
     sized, items, h = 0, [], hashlib.sha256()
+    if page.already_present:
+        need(name in journal.RUN_DOMAINS and not page.directories and page.files, 'PLAN_INVALID', name)
+        journal.feed(h, ('current-loose',))
     if page.directories:
         need(name in journal.RUN_DOMAINS and page.files, 'PLAN_INVALID', name)
         journal.feed(h, page.directories)
@@ -184,7 +187,7 @@ def _page(source, stage, cursor):
         except (OSError, ValueError) as exc:
             raise Refusal('TARGET_UNSUPPORTED', name) from exc
     journal.feed(h, (stage, cursor, page.next_cursor))
-    return items, page.next_cursor, h.hexdigest(), page.directories
+    return items, page.next_cursor, h.hexdigest(), page.directories, page.already_present
 
 
 def inventory(source, seen, *, disk_for=None, db=None):
@@ -198,7 +201,7 @@ def inventory(source, seen, *, disk_for=None, db=None):
     for stage in catalog.DOMAINS[name].export_order:
         cursor, pages = 0, []
         while cursor is not None:
-            items, following, digest, directories = _page(source, stage, cursor)
+            items, following, digest, directories, already_present = _page(source, stage, cursor)
             for index, (item, chain) in enumerate(items):
                 # Physical parent + normalized leaf, not arbitrary path text, identifies the destination.
                 parts = Path(item.relative).parts
@@ -206,7 +209,7 @@ def inventory(source, seen, *, disk_for=None, db=None):
                 key = (*chain[-1], unicodedata.normalize('NFD', suffix).casefold())
                 need(key not in seen, 'OVERLAP', name)
                 seen.add(key)
-                if disk_for is not None:
+                if disk_for is not None and not already_present:
                     disk = disk_for(source.root.joinpath(*parts[:len(chain) - 1]))
                     disk.add_file(item.size)
                     if index == 0 and directories:
@@ -274,11 +277,12 @@ def _page_receipt(source, index, cursor, following, page_hash):
 
 
 def _read_page(source, stage, cursor, following, page_hash, *, publish=False):
-    items, actual, h, directories = _page(source, stage, cursor)
+    items, actual, h, directories, already_present = _page(source, stage, cursor)
     need(actual == following and h == page_hash, 'WATERMARK_CHANGED', source.watermark.domain)
     if directories:
-        return run_destinations(source, items, directories, publish=publish)
-    return items
+        items = run_destinations(source, items, directories, publish=publish)
+    body = None if already_present else EXPORTERS[source.watermark.domain].body
+    return items, body
 
 
 def _export_stage(source, index, stage, pages, fence):
@@ -289,9 +293,9 @@ def _export_stage(source, index, stage, pages, fence):
         if saved is not None:
             need(saved == receipt, 'WATERMARK_CHANGED', source.watermark.domain)
             continue
-        for item, identity in _read_page(source, stage, cursor, following, page_hash, publish=True):
-            install_output(source, item, identity, content=EXPORTERS[source.watermark.domain].body,
-                           check=fence.check)
+        items, content = _read_page(source, stage, cursor, following, page_hash, publish=True)
+        for item, identity in items:
+            install_output(source, item, identity, content=content, check=fence.check)
         journal.put_intent(source, key, None, receipt)
 
 
@@ -303,13 +307,14 @@ def _verify(source, schedule, fence, readers):
             fence.check()
             key, receipt = _page_receipt(source, i, cursor, following, h)
             need(journal.get_intent(source, key) == receipt, 'INCOMPLETE', name)
-            for item, chain in _read_page(source, stage, cursor, following, h):
+            items, content = _read_page(source, stage, cursor, following, h)
+            for item, chain in items:
                 with directory(source, item.relative, expected=chain) as (fd, _, _check):
                     output_key = 'file/' + journal.digest(item.relative)
                     before = journal.get_intent(source, output_key)
                     need(before is not None and type(before[1].get('attempt')) is int, 'INCOMPLETE', name)
                     if before[0] != 'done' and before[1].get('conflict'):
-                        install_output(source, item, chain, content=EXPORTERS[name].body, check=fence.check)
+                        install_output(source, item, chain, content=content, check=fence.check)
                         before = journal.get_intent(source, output_key)
                     need(before[0] == 'done', 'INCOMPLETE', name)
                     kept += before[1]['attempt']
