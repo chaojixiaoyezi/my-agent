@@ -11,21 +11,22 @@ from agent_py_agent.agent.conversation.authority import (
     CONVERSATION_EXECUTION_WORKSPACE_EXPLICIT_ATTR,
 )
 from agent_py_agent.agent.tooling.registry_workspace import freeze_workspace_ref
+from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.tests._tool_runtime_harness import execute_approved_registry_test_call
 from agent_py_agent.tests.test_tool_gateway_contract import _execute, _registry
 from agent_py_agent.tests.test_web_fetch_ssrf import server  # noqa: F401
 
 
 def _workspace(tmp_path):
-    owner = tmp_path / "owner"
+    home_paths = ensure_my_agent_home(tmp_path / "home")
+    owner = home_paths.owner_home_dir
     task = owner / "tasks" / "current"
-    task.mkdir(parents=True)
+    task.mkdir(parents=True, exist_ok=True)
     registry = _registry(owner, shell_output_max_chars=3000)
     registry.owner_scope_root = str(owner)
     agent = SimpleNamespace(
         tools=registry,
-        home_paths=SimpleNamespace(owner_home_dir=owner, owner_runs_dir=owner / "runs",
-                                   owner_tasks_dir=owner / "tasks"),
+        home_paths=home_paths,
         subagents=SimpleNamespace(owner_scope_root=str(owner)),
         config=SimpleNamespace(access_mode="workspace-write"),
     )
