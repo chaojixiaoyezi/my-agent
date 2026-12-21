@@ -29,6 +29,10 @@ TOOL_OUTPUT_INDEX_LOOKUP_MAX_CURSORS = 256
 TOOL_OUTPUT_INDEX_DEADLINE: ContextVar[float | None] = ContextVar("tool_output_index_deadline", default=None)
 
 
+class RunPackReadError(OSError):
+    """本户快照或单个归档成员不可读；保留原始原因与逻辑路径。"""
+
+
 class ToolOutputIndexLookupTimeout(Exception):
     """索引发现或核验未在本次前台预算内完成。"""
 
@@ -311,7 +315,9 @@ class _HistoricalIndexPaths(tuple):
         return instance
 
     def with_packed(self, discover):
-        packed = discover(self.root)
+        return self.merge_packed(discover(self.root), discover=discover)
+
+    def merge_packed(self, packed, *, discover=None):
         runs = sorted(
             (p for p in (*self, *packed) if len(p.parents) > 5 and p.parents[5].name == "runs"),
             key=lambda p: (p.parents[4].name, p.parents[3].name),
