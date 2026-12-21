@@ -388,11 +388,11 @@ def _cache_record(record: dict[str, object]) -> _CachedProcessRecord:
     return record
 
 
-# LLM: POSIX 的 inode 来自 readdir，不发系统调用；取不到时返回 None，该文件照常逐个 stat。
-# 函数用途: 取目录项自带的 inode，供待通知读取识别未被替换的已结清文件。
+# LLM: POSIX 的 inode 与 d_type 来自 readdir，不发系统调用；仅普通文件可按原 inode 免核复用，符号链接等走逐个 lstat 拒绝。
+# 函数用途: 取普通文件目录项自带的 inode，供待通知读取识别未被替换的已结清普通文件。
 def _listed_inode(entry: os.DirEntry) -> int | None:
     try:
-        return entry.inode()
+        return entry.inode() if entry.is_file(follow_symlinks=False) else None
     except OSError:
         return None
 

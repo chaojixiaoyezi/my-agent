@@ -1183,8 +1183,11 @@ def _hardlinked_host_file(path: Path, agent_home_root: Path) -> Path | None:
 # 函数用途: 列出一个路径本身（是文件时）或它下面的全部文件；不存在或读取出错时返回空元组。
 def _files_at(root: Path) -> tuple[Path, ...]:
     try:
-        if root.is_file():
+        info = root.stat()
+        if stat.S_ISREG(info.st_mode):
             return (root,)
+        if not stat.S_ISDIR(info.st_mode):
+            return ()
         return tuple(item for item in root.rglob("*") if item.is_file())
     except OSError:
         return ()
@@ -2595,17 +2598,18 @@ def persona_sources_changed(owner_home: Path) -> None:
             return
 
 
-_owner_host_link_memos: dict[Path, tuple[_PersonaOwnerMemo, dict[tuple[int, int], tuple[Path, ...]]]] = {}
+_owner_host_link_memos: dict[Path, tuple[tuple[object, ...], dict[tuple[int, int], tuple[Path, ...]]]] = {}
 
 
 # LLM: 宿主文件与目标同inode时两者链接数相同，所以只需记下各owner配置与运行状态声明文件里链接数>=2的那些，同一inode按原枚举
 #   顺序保留全部声明路径；用时排除目标自己并按当前身份复核（宿主原子替换后旧inode不再算宿主文件）。与人格备忘同一失效信号
-#   （owners与各层布局容器的印记），owner集合不变时不重扫，只在遇到多链接目标时才建立（owner 12-18「不要有O(N)那些」）。
+#   （owners与各层布局容器的印记、offenders与owner集合），只在遇到多链接目标时才建立（owner 12-18「不要有O(N)那些」）。
 # 函数用途: 返回各owner宿主配置与运行状态文件中有多个链接者的inode表。
 def _owner_host_links(agent_home_root: Path) -> dict[tuple[int, int], tuple[Path, ...]]:
     memo = _current_persona_owner_memo(agent_home_root)
+    state_key = (memo.stamp, memo.offenders, memo.home_groups)
     cached = _owner_host_link_memos.get(agent_home_root)
-    if cached is not None and cached[0] is memo:
+    if cached is not None and cached[0] == state_key:
         return cached[1]
     links: dict[tuple[int, int], list[Path]] = {}
     declared = (*HOST_CONFIG_OWNER_PARTS, *_owner_state_file_parts())
@@ -2619,7 +2623,7 @@ def _owner_host_links(agent_home_root: Path) -> dict[tuple[int, int], tuple[Path
             if info.st_nlink > 1:
                 links.setdefault((info.st_dev, info.st_ino), []).append(item)
     table = {key: tuple(paths) for key, paths in links.items()}
-    _owner_host_link_memos[agent_home_root] = (memo, table)
+    _owner_host_link_memos[agent_home_root] = (state_key, table)
     return table
 
 

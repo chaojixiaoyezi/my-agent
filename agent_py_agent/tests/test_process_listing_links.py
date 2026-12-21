@@ -355,6 +355,38 @@ def test_symlink_replacement_matches_full_scan(tmp_path, monkeypatch, owner_kind
 
 
 @pytest.mark.parametrize("owner_kind", ["local", "feishu"])
+def test_symlink_reusing_settled_inode_matches_full_scan(tmp_path, monkeypatch, owner_kind):
+    """复现 Linux ext4/tmpfs unlink 后立即 symlink 复用同一 st_ino 时，待通知免核路径不得跳过符号链接拒绝。"""
+    env = _build_env(tmp_path, owner_kind, monkeypatch, include_pending=False)
+    _age_tree(env.store.root)
+    _warm_all_caches(env)
+
+    target_path = env.store.record_path("bg-plain")
+    outside = tmp_path / "outside-bg-plain.json"
+    outside.write_bytes(target_path.read_bytes())
+    target_path.unlink()
+    target_path.symlink_to(outside)
+    symlink_ino = target_path.lstat().st_ino
+
+    with os.scandir(env.store.root) as entries:
+        symlink_entry = next(entry for entry in entries if entry.name == "bg-plain.json")
+        assert storage._listed_inode(symlink_entry) is None
+
+    # 模拟 Linux 文件系统将刚释放的已结清普通文件 inode 原号分配给新建符号链接。
+    files = storage._process_record_files(env.store.root)
+    old_sig, old_val = files.entries["bg-plain.json"]
+    reused_sig = (old_sig[0], symlink_ino, *old_sig[2:])
+    storage._store_process_record_files(
+        env.store.root,
+        storage._ProcessRecordFiles({**files.entries, "bg-plain.json": (reused_sig, old_val)}, files.validated_at, files.pending),
+    )
+
+    _assert_all_callers_match_full_scan(env, check_reconcile_task="two")
+    report = env.store.list_pending_completion_records_report()
+    assert any("not a regular single-link file" in str(err.get("message") or "") for err in report.load_errors)
+
+
+@pytest.mark.parametrize("owner_kind", ["local", "feishu"])
 @pytest.mark.parametrize("subject", ["pending", "settled"])
 def test_second_hard_link_matches_full_scan(tmp_path, monkeypatch, owner_kind, subject):
     now = [time.time()]
