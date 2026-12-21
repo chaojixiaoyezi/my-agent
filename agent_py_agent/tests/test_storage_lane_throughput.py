@@ -9,16 +9,19 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common import cache_freshness
+from agent_py_agent.agent.common.json_io import write_private_json_file_atomic
 from agent_py_agent.agent.local_storage import LocalStore, records, short_body_inventory
 from agent_py_agent.agent.local_storage.schema import _read_local_state
 from agent_py_agent.agent.memory_store import retention_scan as scan
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import core_state, owner_state
 from agent_py_agent.agent.user_space import local_store_short_body as bodies
 from agent_py_agent.agent.user_space import owner_maintenance as maintenance
 from agent_py_agent.agent.user_space import storage_activation as activation
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.test_fr_storage_lane_watchdog import StorageVisit, drive_retirement
+from agent_py_agent.tests.test_storage_enabled import _seed
 from agent_py_agent.tests.test_storage_enabled import home as home
 
 
@@ -41,6 +44,11 @@ def _controller(home):
     ctrl = loops._GatewayOwnerMaintenanceController(SimpleNamespace(agent=agent))
     ctrl._startup_started_at -= loops.STARTUP_GRACE_WINDOW_SECONDS + 1
     return ctrl
+
+
+def _publish_owner_witness(root):
+    # 无 st_birthtime 的系统只凭正式发布的 owner 代次承接跨片引用批。
+    assert owner_state.activate(root, core_state.MAINTENANCE, ready=True).state == "imported"
 
 
 def test_incomplete_projection_never_borrows_a_pin_slice(home, monkeypatch):
@@ -154,12 +162,14 @@ def test_multislice_verification_cannot_starve_projection(home, monkeypatch):
 
 
 def test_sample_batch_tracks_each_owner_and_rechecks_new_reference(home, monkeypatch):
-    from agent_py_agent.agent.common.json_io import write_private_json_file_atomic
     from agent_py_agent.agent.conversation.models import ConversationThread
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
 
     main = home / "owners/local/main"
     peer = ensure_owner_home(home, OwnerIdentity.provider_user("feishu", "example")).home_dir
+    _seed(peer)
+    for root in (main, peer):
+        _publish_owner_witness(root)
     stores = {root: LocalStore(root / "workspace/runtime/workspaces/ws/local_store/local.db")
               for root in (main, peer)}
     row = stores[main].upsert_record(source_type="memory", source_id="r", title="item", content="short")
@@ -195,6 +205,7 @@ def test_derived_prune_reuses_batch_not_burst_or_new_deadline(home, monkeypatch)
     )
 
     root = home / "owners/local/main"
+    _publish_owner_witness(root)
     store, _ = _large(root)
     checked = []
     original = scan.current_retention_pins
