@@ -1,0 +1,17 @@
+test_fw41_w3_taxonomy_and_write_guidance.py
+test_opus60_p2_run_index_reads.py
+test_review_sa10_monitor_task_records.py
+test_rework_r1_candidate_gc_safety.py
+test_s2_1_event_segment_proofs.py
+test_sqlite_schema_digest_cache.py
+test_plugin_host_v2_observations.py
+test_p14_bootstrap_retirement.py
+test_gateway_admission_wait.py
+test_fc2_card_script_sites.py
+test_fc2_credential_shell_boundary.py
+test_projection_wal_recovery.py
+test_monitor_run_cost_r5.py
+test_linux_bwrap_o1.py
+test_im_subagent_permission_matrix.py
+test_r2_auth_staging.py
+test_wave7_w1_integration_contracts.py
