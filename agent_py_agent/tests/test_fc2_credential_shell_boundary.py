@@ -44,6 +44,7 @@ from agent_py_agent.agent.gateway_parts.private_interaction_service import (
 )
 from agent_py_agent.agent.gateway_parts.stream_writer import BufferedChunkStreamWriter
 from agent_py_agent.agent.io.process_pipe_pump import watch_native_reads
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
 from agent_py_agent.agent.tooling.host_output_redaction import (
     HostOutputRedaction,
     HostOutputStreamRedactor,
@@ -77,6 +78,8 @@ from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_cal
 from agent_py_agent.tests.gateway_projections import public_progress
 from agent_py_agent.tests.golden.replayer import _shell_python
 from agent_py_agent.tests.test_im_progress_draft import Adapter
+
+_CREDENTIAL_SANDBOX_CAPABILITY = "nested_sandbox_exec" if sys.platform == "darwin" else "linux_bwrap"
 
 
 # LLM: 进程级 FD 计数会被同批次前序用例留下、恰在本窗口内到期释放的资源抵消（Linux CI 全量分片里窗口内少了 99 个，
@@ -193,6 +196,7 @@ def _run_formal_tool(agent, tool_name: str, arguments: dict[str, object]):
     )
 
 
+@pytest.mark.sandbox_capability("ps", _CREDENTIAL_SANDBOX_CAPABILITY)
 def test_real_seatbelt_subprocess_reads_verbatim_unicode_custom_fields_and_enforces_readonly(tmp_path):
     install_log_redaction()
     agent = _agent(tmp_path, "user", full=False)
@@ -270,6 +274,7 @@ def test_real_seatbelt_subprocess_reads_verbatim_unicode_custom_fields_and_enfor
         assert ready.done.wait(timeout=5)
     broker = default_egress_broker()
     broker.reap_idle_routes()
+    retire_idle_runtime_connections(agent.subagents.runtime_db.db_path)
     fd_before = _open_fd_identities()
     children_before = _child_pids_of_self()
 
@@ -283,6 +288,7 @@ def test_real_seatbelt_subprocess_reads_verbatim_unicode_custom_fields_and_enfor
     )
     # 活租约、在途隧道和受保护的路由会继续占用 FD，仍会触发下面的严格断言。
     broker.reap_idle_routes()
+    retire_idle_runtime_connections(agent.subagents.runtime_db.db_path)
     fd_after = _open_fd_identities()
     children_after = _child_pids_of_self()
     tmpdir_after = set(os.listdir(tmpdir_path))
@@ -850,6 +856,7 @@ def test_store_messages_explicit_send_background_delivery_forbidden_attachments_
     assert "legacy unverified text" not in withheld_commit.content
 
 
+@pytest.mark.sandbox_capability(_CREDENTIAL_SANDBOX_CAPABILITY)
 def test_two_concurrent_barrier_cards_and_unauthorized_actor_creates_zero_files(tmp_path, monkeypatch):
     agent_1 = _agent(tmp_path / "u1", "user", full=False)
     agent_2 = _agent(tmp_path / "u2", "user", full=False)
@@ -998,6 +1005,7 @@ def test_two_concurrent_barrier_cards_and_unauthorized_actor_creates_zero_files(
     turn_credential_redaction(agent_2, agent_2._current_run_params).close()
 
 
+@pytest.mark.sandbox_capability(_CREDENTIAL_SANDBOX_CAPABILITY)
 def test_registered_scripts_action_run_with_credential_ref_and_artifact_gate(tmp_path):
     agent = _agent(tmp_path, "user", full=False)
     _active(agent)
@@ -1146,3 +1154,24 @@ def test_session_scope_cli_non_task_graceful_and_turn_eviction_clears_log_secret
         for tr in turns:
             tr.close()
     assert not any(k.startswith("evict-owner::") for k in log_red_mod._ACTIVE_TURN_LOG_SECRETS)
+
+
+def test_formal_tool_call_retires_parked_runtime_db_fds_cleanly(tmp_path):
+    agent = _agent(tmp_path, "user", full=False)
+    _active(agent)
+    agent.tools.workspace_root.mkdir(parents=True, exist_ok=True)
+    sample = agent.tools.workspace_root / "probe.txt"
+    sample.write_text("ok\n", encoding="utf-8")
+    if os.name == "posix":
+        ready = watch_native_reads({}, lambda _error: None)
+        assert ready.done.wait(timeout=5)
+    broker = default_egress_broker()
+    broker.reap_idle_routes()
+    retire_idle_runtime_connections(agent.subagents.runtime_db.db_path)
+    fd_before = _open_fd_identities()
+    outcome = _run_formal_tool(agent, "read_file", {"path": str(sample)})
+    broker.reap_idle_routes()
+    retire_idle_runtime_connections(agent.subagents.runtime_db.db_path)
+    fd_after = _open_fd_identities()
+    assert outcome.ok is True, outcome.output
+    assert fd_after - fd_before == set()

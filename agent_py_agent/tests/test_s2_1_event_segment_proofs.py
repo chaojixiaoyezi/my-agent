@@ -196,7 +196,7 @@ def test_file_changed_after_rotation_falls_back_to_age_only(tmp_path):
 
 def test_corrupt_segment_is_quarantined_and_later_segments_still_expire(tmp_path):
     store = LocalStore(tmp_path / "local.db", enable_fts=False)
-    now = time.time()
+    now = time.mktime((2026, 12, 10, 12, 0, 0, 0, 0, 0))
     bad = _seal(store, "2026-11-19.jsonl", [_line("gone-a", now), b"{broken\n", _line("gone-b", now)])
     good = _seal(store, "2026-11-20.jsonl", [_line("gone-c", now)])
     result = maintenance._expire_event_segments(store, 64 * 1024)
