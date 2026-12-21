@@ -138,6 +138,14 @@ def _capped(paths, domain: str, outcome: str) -> str:
     return outcome
 
 
+def _prune_cap_logged_locked(root: str, records: dict[str, dict]) -> None:
+    if not _CAP_LOGGED:
+        return
+    active = {record.get("domain") for record in records.values()}
+    for key in [k for k in _CAP_LOGGED if k[0] == root and (not records if k[1] == "" else k[1] not in active)]:
+        _CAP_LOGGED.pop(key, None)
+
+
 def _wake(paths) -> None:
     due_index.wake(_LOCK, _WAKERS, paths, logger, "GATEWAY_TERMINAL_CLOSEOUT_DUE_WAKE_FAILED")
 
@@ -159,6 +167,8 @@ def due_terminal_closeouts(paths, *, now: float | None = None) -> tuple[list[Due
         _LOCK, directory, names=_names, read=lambda path, _key, _now: _read_record(path),
         field="next_retry_at", limit=_DUE_PAGE_RECORDS, clock=time.time, now=now,
     )
+    with _LOCK:
+        _prune_cap_logged_locked(key, index.records)
     return [_entry(name, record) for name, record in page], wait
 
 
@@ -210,10 +220,12 @@ def _read_record(path: Path) -> dict | None:
 # 函数用途: 定向收尾已结清（或记录已不再归本账负责）时删除该 due 记录。
 def settle_due_closeout(paths, entry: DueCloseout) -> None:
     (_directory(paths) / entry.name).unlink(missing_ok=True)
+    root = _root_key(paths)
     with _LOCK:
-        index = _INDEXES.get(_root_key(paths))
+        index = _INDEXES.get(root)
         if index is not None:
             index.records.pop(entry.name, None)
+            _prune_cap_logged_locked(root, index.records)
     health_metrics.TERMINAL_CLOSEOUT.add("drain_settled")
 
 

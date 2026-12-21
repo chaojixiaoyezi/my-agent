@@ -502,3 +502,46 @@ def test_transient_contention_backs_off_but_never_poisons(tmp_path, clock, monke
     monkeypatch.setattr(recovery, "_recover_one_processing_request", real)
     assert recover_deferred_terminal_closeouts(paths, _context(agent)) is None
     assert not claim.path.exists() and (paths.terminal / claim.path.name).is_file() and _due_files(paths) == []
+
+
+def test_cap_logged_releases_after_capped_domains_clear(tmp_path, monkeypatch, caplog):
+    # 087：N 个不同 owner 域依次触顶并清空待结清项后，_CAP_LOGGED 不残留历史域条目；
+    #   域未清空时仍保持 60 秒告警节流，total_capped 在整账清空后也一并释放。
+    domain_count = 5
+    agent, paths, claims = _claimed(tmp_path, domain_count * 2 + 2)
+    root = due._root_key(paths)
+    monkeypatch.setattr(due, "_DUE_DOMAIN_LIMIT_RECORDS", 1)
+
+    for index in range(domain_count):
+        owner = f"providers/feishu/users/ou_cap_hist_{index}"
+        first = dict(read_json_file(claims[index * 2].path), owner_id=owner)
+        second = dict(read_json_file(claims[index * 2 + 1].path), owner_id=owner)
+        assert due.note_deferred_terminal_closeout(paths, first) == "noted"
+        assert due.note_deferred_terminal_closeout(paths, second) == "domain_capped"
+        assert (root, owner) in due._CAP_LOGGED
+        assert recover_deferred_terminal_closeouts(paths, _context(agent)) is None
+        assert _due_files(paths) == []
+
+    assert [key for key in due._CAP_LOGGED if key[0] == root] == []
+
+    # 域内仍有待结清项时，重复触顶保持原 60 秒节流；总账触顶并在清空后也释放。
+    monkeypatch.setattr(due, "_DUE_DOMAIN_LIMIT_RECORDS", 2)
+    monkeypatch.setattr(due, "_DUE_TOTAL_LIMIT_RECORDS", 2)
+    owner_a = "providers/feishu/users/ou_cap_throttle"
+    owner_b = "providers/feishu/users/ou_cap_total"
+    tail = [read_json_file(claim.path) for claim in claims[-4:]]
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=due.logger.name):
+        assert due.note_deferred_terminal_closeout(paths, dict(tail[0], owner_id=owner_a)) == "noted"
+        assert due.note_deferred_terminal_closeout(paths, dict(tail[1], owner_id=owner_a)) == "noted"
+        assert due.note_deferred_terminal_closeout(paths, dict(tail[2], owner_id=owner_a)) == "domain_capped"
+        assert due.note_deferred_terminal_closeout(paths, dict(tail[3], owner_id=owner_a)) == "domain_capped"
+        assert due.note_deferred_terminal_closeout(paths, dict(tail[3], owner_id=owner_b)) == "total_capped"
+    cap_warnings = [rec.message for rec in caplog.records if "GATEWAY_TERMINAL_CLOSEOUT_DUE_CAPPED" in rec.message]
+    assert len(cap_warnings) == 2
+    assert (root, owner_a) in due._CAP_LOGGED and (root, "") in due._CAP_LOGGED
+
+    assert recover_deferred_terminal_closeouts(paths, _context(agent)) is None
+    assert _due_files(paths) == []
+    assert [key for key in due._CAP_LOGGED if key[0] == root] == []
+
