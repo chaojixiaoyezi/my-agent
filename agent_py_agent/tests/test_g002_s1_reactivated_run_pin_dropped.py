@@ -27,6 +27,7 @@ from agent_py_agent.agent.user_space.run_workspace import (
     finish_run_workspace,
 )
 from agent_py_agent.tests.test_fr_monitor_run_pack import NOW, env  # noqa: F401
+from agent_py_agent.tests.test_fr_run_pack_with_retention_scan import maintenance_day
 
 
 def _settled_packable_run(o):
@@ -86,7 +87,7 @@ def test_reactivated_packed_run_keeps_pin_protection_for_referenced_task(env):  
     for idx in range(120):
         (root / "tasks" / "2026-12-01" / f"empty_task_{idx:04d}").mkdir(parents=True)
 
-    day1 = (NOW + timedelta(days=1, minutes=1)).timestamp()
+    day1 = maintenance_day(run0_root)
 
     first = owner_maintenance.run_owner_retention_if_due(env.home, now=day1)
     marker1 = json.loads((root / "data" / "maintenance.json").read_text())

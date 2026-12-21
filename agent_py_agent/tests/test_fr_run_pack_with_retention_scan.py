@@ -17,14 +17,14 @@ from __future__ import annotations
 import functools
 import json
 import time
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 from agent_py_agent.agent.user_space import owner_maintenance
-from agent_py_agent.tests.test_fr_monitor_run_pack import NOW, _run, env  # noqa: F401  （env 是夹具）
+from agent_py_agent.tests.test_fr_monitor_run_pack import _run, env  # noqa: F401  （env 是夹具）
 
 # 实测（12-18 等扫描版本 6 路并发）：第一天 72–86 拍、第二天 22–24 拍；更重并发时见过一次超过 200 拍，
 # 上限取 1000 拍，超过按续作不收敛报错。
@@ -45,6 +45,11 @@ def small_scan_budget(monkeypatch):
     monkeypatch.setattr(owner_maintenance, "apply_owner_retention", apply)
 
 
+def maintenance_day(run_root, days=1):
+    """按写者目录的本地日期走到次日中午：宽限已过，第一拍仍覆盖这批运行。"""
+    return (datetime.fromisoformat(run_root.parent.name) + timedelta(days=days, hours=12)).timestamp()
+
+
 def _day(home, now):
     for _ in range(_TICKS):
         if not owner_maintenance.run_owner_retention_if_due(home, now=now).ran:
@@ -55,7 +60,7 @@ def _day(home, now):
 def test_runs_packed_during_the_retention_scan_do_not_stall_it(env, monkeypatch):  # noqa: F811
     small_scan_budget(monkeypatch)
     roots = [_run(env, n)[1] for n in range(30)]
-    reports = [_day(env.home, (NOW + timedelta(days=day, minutes=day)).timestamp()) for day in (1, 2)]
+    reports = [_day(env.home, maintenance_day(roots[0], day) + day * 60) for day in (1, 2)]
     left = [root.name for root in roots if root.exists()]
     final = reports[-1]
     assert not left and final.get("retention_scan_partial") is False, {
