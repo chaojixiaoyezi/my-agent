@@ -244,8 +244,9 @@ def test_late_edit_is_not_lost_when_a_published_loose_record_moves_after_prechec
         real_restore = store_tasks._restore_packed_link
         moved = []
 
-        def after_probe(path):
-            result = real_restore(path)
+        def after_probe(path, *, blocking=True):
+            assert blocking is True
+            result = real_restore(path, blocking=blocking)
             if not moved and path == x.record:
                 assert path.read_bytes() == x.read((path,))[path].data
                 with locked_json_path(path):
