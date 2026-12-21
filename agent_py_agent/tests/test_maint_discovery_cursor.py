@@ -867,3 +867,67 @@ def test_events_only_discovery_does_not_extend_pin_projection_lifetime(discovery
     })
     assert owner not in retention_scan._CURRENT_PIN_BUILDS
     assert projection.closed
+
+
+def test_pending_segment_only_discovery_oserror_keeps_cursor_and_resumes(discovery_owner, monkeypatch):
+    """最后一个 pending 的 segment-only 目录在发现时瞬态抛 OSError，应保留未验证原游标与 segment_cursors，并清除已确认不存在的 pending。"""
+    home = discovery_owner
+    owner = home.owner_home_dir
+    workspaces = owner / "workspace" / "runtime" / "workspaces"
+    seg_ls_dir = workspaces / "ws-seg-only" / "local_store"
+    _seed_segment_only_workspace(seg_ls_dir, "ws-seg-only")
+    seg_path = seg_ls_dir / "local.db"
+    seg_ref = str(seg_path.relative_to(owner))
+    gone_ref = str(Path("workspace", "runtime", "workspaces", "ws-gone", "local_store", "local.db"))
+    saved_seg_cursor = {"after": "2026-10-01.jsonl"}
+
+    real_exists = local_maintenance.local_store_candidate_exists
+    failed_once = {"done": False}
+
+    def flaky_exists(h: Path, path: Path, *, include_event_files: bool, include_segment_only_dirs: bool = False) -> bool:
+        if path == seg_path and not failed_once["done"]:
+            failed_once["done"] = True
+            raise OSError("transient stat failure")
+        return real_exists(
+            h, path, include_event_files=include_event_files, include_segment_only_dirs=include_segment_only_dirs,
+        )
+
+    initial_cursor = {
+        "after": "",
+        "mode": "pending",
+        "pending": [gone_ref, seg_ref],
+        "segment_cursors": {gone_ref: {"after": "2026-09-01.jsonl"}, seg_ref: saved_seg_cursor},
+    }
+
+    with monkeypatch.context() as mp:
+        mp.setattr(local_maintenance, "local_store_candidate_exists", flaky_exists)
+        first = owner_maintenance._maintain_local_store_events(home, now=_NOW_TS, cursor=initial_cursor)
+
+    assert failed_once["done"] is True
+    assert first["executed"] is False
+    assert first["reason"] == "error"
+    assert first["counts_complete"] is False
+    assert first["discovery_errors"] == [{"source": seg_ref, "error_type": "OSError"}]
+    assert first.get("partial") is True
+    assert first.get("cursor") == {
+        "after": "",
+        "mode": "pending",
+        "pending": [seg_ref],
+        "segment_cursors": {seg_ref: saved_seg_cursor},
+    }
+
+    observed_cursors = []
+    real_maintain = owner_maintenance._maintain_event_store
+
+    def spy_maintain(directory: Path, **kwargs):
+        observed_cursors.append((directory, kwargs.get("segment_cursor")))
+        return real_maintain(directory, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(owner_maintenance, "_maintain_event_store", spy_maintain)
+        resumed = owner_maintenance._maintain_local_store_events(home, now=_NOW_TS + 1, cursor=first["cursor"])
+
+    assert resumed["executed"] is True
+    assert not resumed.get("partial")
+    assert observed_cursors == [(seg_ls_dir, saved_seg_cursor)]
+

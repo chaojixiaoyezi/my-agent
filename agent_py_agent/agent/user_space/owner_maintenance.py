@@ -1267,7 +1267,13 @@ def _prune_derived_page(home, *, now, cursor, index_only):
     with _store_discovery_page(owner_home, cursor, limit=0) as page_state:
         paths, errors = _local_store_database_paths(owner_home)
         if not paths:
-            return {"executed": False, "reason": "error" if errors else "no_local_store", **({"discovery_errors": errors} if errors else {})}
+            if errors:
+                report = {"executed": False, "reason": "error", "counts_complete": False,
+                          "error_type": errors[0]["error_type"], "discovery_errors": errors}
+                if cursor is not None:
+                    report.update(partial=True, cursor=_preserve_store_cursor(owner_home, cursor, page_state))
+                return report
+            return {"executed": False, "reason": "no_local_store"}
         try:
             if index_only:
                 pending = _DerivedPinScanPending("MEMORY_RETENTION_PIN_SCAN_PENDING")
@@ -1525,6 +1531,15 @@ def _preserve_store_cursor(home: Path, cursor: dict | None, page: _StoreDiscover
     from ..memory_store.retention_scan import set_owner_local_store_round
 
     preserved = deepcopy(cursor) if isinstance(cursor, _StorePageCursor) else _StorePageCursor(deepcopy(cursor or {}))
+    if page.used_window and page.absent_pending:
+        pending = [ref for ref in preserved.get("pending", ()) if ref not in page.absent_pending]
+        preserved["pending"] = pending
+        if isinstance(preserved.get("segment_cursors"), dict):
+            active = {key: value for key, value in preserved["segment_cursors"].items() if key in pending}
+            if active:
+                preserved["segment_cursors"] = active
+            else:
+                preserved.pop("segment_cursors", None)
     if page.used_window and page.round_state is not None:
         preserved._round = page.round_state
         set_owner_local_store_round(home, page.round_state)
@@ -2190,14 +2205,17 @@ def _maintain_local_store_event_page(home, *, now, cursor, config):
         age_before = (now - timedelta(days=policy.audit_days).total_seconds()
                       if policy is not None and policy_error is None and policy.maintenance_enabled
                       and policy.audit_days > 0 else None)
-        with _store_discovery_page(home.owner_home_dir, cursor, limit=8):
+        with _store_discovery_page(home.owner_home_dir, cursor, limit=8) as page_state:
             databases, discovery_errors = _local_store_database_paths(
                 home.owner_home_dir, include_event_files=True, include_segment_only_dirs=True,
             )
             if not databases:
                 if discovery_errors:
-                    return {"executed": False, "reason": "error", "counts_complete": False,
-                            "error_type": discovery_errors[0]["error_type"], "discovery_errors": discovery_errors}
+                    report = {"executed": False, "reason": "error", "counts_complete": False,
+                              "error_type": discovery_errors[0]["error_type"], "discovery_errors": discovery_errors}
+                    if cursor is not None:
+                        report.update(partial=True, cursor=_preserve_store_cursor(home.owner_home_dir, cursor, page_state))
+                    return report
                 return {"executed": False, "reason": "no_local_store"}
             selected, position = _maintenance_store_page(databases, home.owner_home_dir, cursor)
         policy_gate = build_local_events_policy_gate(policy_path, now=now, age_before=age_before)
