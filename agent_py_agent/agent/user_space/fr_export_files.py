@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
-from ..common.nofollow_fs import open_directory_beneath
+from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
 from . import fr_export_state as journal
 from . import owner_state as state
 from . import storage_export as legacy
@@ -53,6 +53,60 @@ def run_destinations(source, items, directories, *, publish):
         return [(item, parents[str(Path(item.relative).parent)][1]) for item, _ in items]
 
 
+def _same_leaf(before, observed):
+    return (os.path.samestat(before, observed)
+            and before.st_mode == observed.st_mode and before.st_uid == observed.st_uid
+            and before.st_nlink == observed.st_nlink and before.st_size == observed.st_size
+            and before.st_mtime_ns == observed.st_mtime_ns and before.st_ctime_ns == observed.st_ctime_ns)
+
+
+def _unchanged_digest(fd, leaf, initial):
+    """用原父 FD 逐块核见证；读前后文件必须仍是同一份普通原件。"""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    h = hashlib.sha256()
+    descriptor = os.open(leaf, flags, dir_fd=fd)
+    try:
+        if not _same_leaf(initial, os.fstat(descriptor)):
+            raise NoFollowPathError("export file changed before reading")
+        left = initial.st_size
+        while left:
+            block = os.read(descriptor, min(left, 1 << 20))
+            if not block:
+                raise NoFollowPathError("export file ended before its observed size")
+            h.update(block)
+            left -= len(block)
+        final = os.fstat(descriptor)
+        now = legacy._stat(fd, leaf)
+        if now is None or not _same_leaf(initial, final) or not _same_leaf(initial, now):
+            raise NoFollowPathError("export file changed during reading")
+    finally:
+        os.close(descriptor)
+    return h.hexdigest()
+
+
+def read_loose_output(source, relative):
+    """只为本来就在旧位置的散件取大小、摘要与 mtime，不产生写出正文。"""
+    if state._legacy_source(source.root, relative, parents_only=True) is False:
+        return None
+    parts = tuple(relative.split('/'))
+    parents = []
+    fd = open_directory_beneath(source.root, parts[:-1], require_dir_fd=True, observations=parents)
+    try:
+        leaf = parts[-1]
+        initial = legacy._stat(fd, leaf)
+        output = None
+        if initial is not None:
+            state._private_source(initial)
+            if stat.S_IMODE(initial.st_mode) != 0o600:
+                raise state.AccessDenied("OWNER_STATE_PERMISSION_DENIED")
+            digest = _unchanged_digest(fd, leaf, initial)
+            output = journal.Output(relative, initial.st_size, digest, initial.st_mtime_ns)
+        state._legacy_source(source.root, relative, parents=tuple(parents), parents_only=True)
+        return output
+    finally:
+        os.close(fd)
+
+
 def matches(fd, output):
     leaf = Path(output.relative).name
     initial = legacy._stat(fd, leaf)
@@ -62,22 +116,11 @@ def matches(fd, output):
             or stat.S_IMODE(initial.st_mode) != 0o600 or initial.st_size != output.size
             or output.mtime_ns is not None and initial.st_mtime_ns != output.mtime_ns):
         return False
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    h = hashlib.sha256()
-    with os.fdopen(os.open(leaf, flags, dir_fd=fd), 'rb') as file:
-        if not os.path.samestat(initial, os.fstat(file.fileno())):
-            return False
-        left = initial.st_size
-        while left:
-            block = file.read(min(left, 1 << 20))
-            if not block:
-                return False
-            h.update(block)
-            left -= len(block)
-        final = os.fstat(file.fileno())
-    now = legacy._stat(fd, leaf)
-    return (now is not None and os.path.samestat(initial, now) and os.path.samestat(initial, final)
-            and initial.st_ctime_ns == now.st_ctime_ns == final.st_ctime_ns and h.hexdigest() == output.sha256)
+    try:
+        return _unchanged_digest(fd, leaf, initial) == output.sha256
+    # keep: EXPORT_DOMAIN_CONFLICT，读中身份变化，调用方记录冲突并保留原件。
+    except NoFollowPathError:
+        return False
 
 
 def install_output(source, output, identity, *, content, check):
