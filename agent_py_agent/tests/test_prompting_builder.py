@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from agent_py_agent.agent.common import agent_time
 from agent_py_agent.agent.memory_store import MemoryRecord
 from agent_py_agent.agent.prompting_parts.builder import (
     PromptBuilder,
@@ -601,6 +602,20 @@ class TestReadPromptFiles:
         assert "# Prompt File:" in result[0]
 
 
+@pytest.fixture
+def prompt_day(monkeypatch) -> date:
+    # 从渲染真正使用的本地时钟取一次；时区选择/周起点仍由产品计算。
+    captured = agent_time.now()
+
+    class PromptDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return captured.astimezone(tz) if tz is not None else captured.astimezone().replace(tzinfo=None)
+
+    monkeypatch.setattr(agent_time, "datetime", PromptDateTime)
+    return captured.date()
+
+
 class TestBuildBasic:
     def test_build_empty_prompt(self, tmp_path):
         config = AgentConfig()
@@ -680,21 +695,21 @@ class TestBuildBasic:
         assert "task_progress 是软清单" not in rendered
         assert "task_progress 是模型可选的当前运行清单" not in rendered
 
-    def test_build_includes_current_local_date(self, tmp_path):
+    def test_build_includes_current_local_date(self, tmp_path, prompt_day):
         """主代理每轮都能看到当前日期，报告日期不要从旧文件里猜。"""
         config = AgentConfig()
         builder = PromptBuilder(config, tmp_path)
 
         result = builder.build("写报告", [])
 
-        assert f"current_local_date: {date.today().isoformat()}" in result
+        assert f"current_local_date: {prompt_day.isoformat()}" in result
         assert "写报告日期时优先使用 current_local_date" in result
 
-    def test_build_includes_relative_time_ranges(self, tmp_path):
+    def test_build_includes_relative_time_ranges(self, tmp_path, prompt_day):
         """主代理做搜索前应把“最近一周”等相对时间换成明确日期范围。"""
         config = AgentConfig()
         builder = PromptBuilder(config, tmp_path)
-        today = date.today()
+        today = prompt_day
         week_start = today - timedelta(days=today.weekday())
         last_7_days_start = today - timedelta(days=6)
 

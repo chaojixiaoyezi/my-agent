@@ -1,7 +1,7 @@
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from http.server import ThreadingHTTPServer
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -16,6 +16,7 @@ from agent_py_agent.agent.conversation.auxiliary_model_call import (
     generate_auxiliary_model_response,
 )
 from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPHandler
+from agent_py_agent.agent.llm_scale import cost_ledger
 from agent_py_agent.agent.llm_scale.cost_ledger import (
     CostLedger,
     global_cost_ledger,
@@ -163,7 +164,21 @@ def test_timeline_rotation_and_late_tool_preserve_summary(tmp_path, monkeypatch,
     assert missing_summary["summary"]["model_rounds"] == 8
 
 
-def test_cost_ledger_preserves_total_and_reopens_daily_aggregate(tmp_path):
+@pytest.fixture
+def ledger_day(monkeypatch) -> date:
+    # 账本在 record 时按 UTC 分桶；让本例的所有写入与精确日账断言共享该日期。
+    recorded_at = cost_ledger.datetime.now(timezone.utc)
+
+    class LedgerDateTime(datetime):
+        @classmethod
+        def now(cls, tz):
+            return recorded_at.astimezone(tz)
+
+    monkeypatch.setattr(cost_ledger, "datetime", LedgerDateTime)
+    return recorded_at.date()
+
+
+def test_cost_ledger_preserves_total_and_reopens_daily_aggregate(tmp_path, ledger_day):
     ledger = CostLedger(max_tenants=3, max_runs=3)
     for index in range(10_000):
         ledger.record(0.25, tenant=f"tenant-{index}", run_id=f"run-{index}")
@@ -173,7 +188,6 @@ def test_cost_ledger_preserves_total_and_reopens_daily_aggregate(tmp_path):
 
     database = tmp_path / "private" / "cost.sqlite3"
     persistent = CostLedger(max_tenants=2, max_runs=3, database=database)
-    day = datetime.now(timezone.utc).date()
     for index in range(10):
         persistent.record(0.25, tenant=f"tenant-{index % 4}", run_id=f"run-{index}")
     assert persistent.flush(timeout=5)
@@ -181,11 +195,11 @@ def test_cost_ledger_preserves_total_and_reopens_daily_aggregate(tmp_path):
     assert not persistent._tenant_usd
     assert reopened.total_cost() == 2.5
     assert reopened.tenant_cost("tenant-0") == 0.75
-    assert reopened.tenant_day_cost("tenant-0", day) == 0.75
+    assert reopened.tenant_day_cost("tenant-0", ledger_day) == 0.75
     assert reopened.coverage()["tenant_scope"] == "persisted"
 
 
-def test_local_model_cost_producer_coalesces_pending_calls(tmp_path, monkeypatch):
+def test_local_model_cost_producer_coalesces_pending_calls(tmp_path, monkeypatch, ledger_day):
     agent = SimpleNamespace(config=SimpleNamespace(local_cost_persistence="daily", my_agent_owner_id="owner-test"),
                             home_paths=SimpleNamespace(system_metrics_dir=tmp_path / "system" / "metrics"))
     ledger = llm_metrics.cost_ledger_for_agent(agent)
@@ -215,7 +229,7 @@ def test_local_model_cost_producer_coalesces_pending_calls(tmp_path, monkeypatch
     assert ledger.flush(timeout=5)
     assert batch_sizes == [1, 1]
     assert ledger.total_cost() == 303
-    assert ledger.tenant_day_cost("owner-test", datetime.now(timezone.utc).date()) == 303
+    assert ledger.tenant_day_cost("owner-test", ledger_day) == 303
     assert ledger.coverage()["process_persistence_errors"] == 0
 
 
@@ -267,9 +281,7 @@ def test_daily_cost_write_failure_is_partial_and_emits_fixed_metric(tmp_path, mo
 
 
 @pytest.mark.parametrize("mode", ("daily", "memory", None))
-def test_compact_auxiliary_cost_uses_runtime_mode_and_owner(tmp_path, monkeypatch, mode):
-    from agent_py_agent.agent.llm_scale import cost_ledger
-
+def test_compact_auxiliary_cost_uses_runtime_mode_and_owner(tmp_path, monkeypatch, mode, ledger_day):
     registry = metrics.MetricsRegistry()
     memory = CostLedger()
     monkeypatch.setattr(metrics, "_DEFAULT_REGISTRY", registry)
@@ -300,7 +312,7 @@ def test_compact_auxiliary_cost_uses_runtime_mode_and_owner(tmp_path, monkeypatc
         database = paths.system_metrics_dir / "local-model-cost.sqlite3"
         with closing(sqlite3.connect(database)) as connection:
             rows = connection.execute("SELECT tenant, day, usd FROM cost_totals").fetchall()
-        day = datetime.now(timezone.utc).date().isoformat()
+        day = ledger_day.isoformat()
         assert set(rows) == {("", "", 3.0), ("private-owner-a", "", 3.0), ("private-owner-a", day, 3.0)}
         assert "private-usage-value" not in repr(rows)
         assert daily.tenant_cost("private-owner-b") == memory.total_cost() == 0
