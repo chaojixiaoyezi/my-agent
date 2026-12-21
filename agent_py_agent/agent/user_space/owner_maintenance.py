@@ -22,7 +22,10 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
-from ..common.host_path_safety import is_real_directory_within
+from ..common.host_path_safety import (
+    is_real_directory_within,
+    is_real_directory_within_or_raise,
+)
 from ..common.json_io import (
     locked_json_path,
     read_json_object_report,
@@ -1603,7 +1606,7 @@ def _ensure_round_workspaces(
 ) -> None:
     workspaces = home / "workspace" / "runtime" / "workspaces"
     try:
-        if not is_real_directory_within(home, workspaces):
+        if not is_real_directory_within_or_raise(home, workspaces):
             round_state.stamp = None
             round_state.workspaces = ()
             round_state.later_store.clear()
