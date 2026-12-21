@@ -5739,6 +5739,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                     self._inflight.move_to_end(key)
                 else:
                     self._inflight[key] = self._inflight.pop(key)
+                del future
                 continue
             self._inflight.pop(key, None)
             active = getattr(self, "_active_by_owner", None)
@@ -5757,8 +5758,10 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                     lane_counts[agent_id] -= 1
             if isinstance(key, tuple) and len(key) == 2 and key[1] == _SCHEDULER_LANE_ID:
                 self._finish_scheduler_lane(key[0], future)
-                continue
-            out.extend(self._tick_result(future, key))
+            else:
+                out.extend(self._tick_result(future, key))
+            # 实测 EIO 的回溯用 f_back 指回收割帧；完成 Future 不留在该帧。
+            del future
         return out
 
     # LLM: 只在规划线程合并车道结果：唤醒提示写回原调度器，新发唤醒或本轮仍可续做时把 owner 排进原活动队列。
@@ -5768,6 +5771,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         try:
             scheduler, wake_ids, continuable = future.result()
         except Exception as exc:
+            del future  # 保留原异常，仅释放消费帧持有的 Future。
             _print_gateway_loop_error("gateway_background_main.scheduler_lane", str(owner_key), exc)
             return
         scheduler._note_gateway_scheduler_wake_ids(wake_ids)
@@ -5786,6 +5790,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         try:
             return list(future.result() or [])
         except Exception as exc:
+            del future
             _print_gateway_loop_error("gateway_background_main.owner_result", str(key), exc)
             return []
 
@@ -8668,12 +8673,15 @@ class _GatewayOrphanReconciler:
             elif not self._base_pending and self._base_seq:
                 self._clear_journal("local/main", self._base_seq)
                 self._base_seq = 0
+        del future  # 异常回溯可留下收割帧；不在这里持有 Future。
         for key in list(self._owner_inflight):
             future = self._owner_inflight[key]
             if not getattr(future, "done", lambda: True)():
+                del future
                 continue
             self._owner_inflight.pop(key, None)
             report = self._consume_sweep_result(future, "/".join(key))
+            del future
             if key in self._orphan_inflight:
                 self._orphan_inflight.discard(key)
                 self._retire_orphan_owner(key, report)
@@ -8732,6 +8740,7 @@ class _GatewayOrphanReconciler:
         try:
             return future.result()
         except Exception as exc:
+            del future
             _print_gateway_loop_error(
                 "gateway_orphan_reconcile.owner",
                 label,
