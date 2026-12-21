@@ -319,6 +319,7 @@ def kernel_record(monkeypatch, tmp_path):
         return 0
     monkeypatch.setattr(heartbeat, '_darwin_sysctl', lambda: query)
     monkeypatch.setattr(registry, 'sys', SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(registry, '_PROC_MOUNTED', False)
     monkeypatch.setattr(native, 'sys', SimpleNamespace(platform='darwin'))
     monkeypatch.setattr(native, '_darwin_info', lambda pid: (None, errno.ESRCH))
     monkeypatch.setattr(registry, '_native_posix_probe_enabled', lambda: True)

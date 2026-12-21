@@ -17,6 +17,11 @@ from agent_py_agent.agent.io.readonly_sqlite import (
 )
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
+from agent_py_agent.tests.support.sqlite_cache import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
+
+pytestmark = pytest.mark.usefixtures("isolated_sqlite_cache")
 
 
 def _owner_root(tmp_path: Path, owner_kind: str) -> Path:

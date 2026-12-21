@@ -23,7 +23,12 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     resolve_owner_home_location,
 )
+from agent_py_agent.tests.support.sqlite_cache import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
 from agent_py_agent.tests.test_subagent_creation_guard_io import _agent, _with_history
+
+pytestmark = pytest.mark.usefixtures("isolated_sqlite_cache")
 
 
 @contextmanager

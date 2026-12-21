@@ -27,6 +27,11 @@ from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.subagents import protocol
 from agent_py_agent.agent.subagents.kernel import SubagentKernelMixin, SubagentKernelQuery
 from agent_py_agent.agent.subagents.models import SubAgentTask
+from agent_py_agent.tests.support.sqlite_cache import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
+
+pytestmark = pytest.mark.usefixtures("isolated_sqlite_cache")
 
 
 class _History(SubagentKernelMixin):
