@@ -288,11 +288,8 @@ def retry_transient_sqlite_busy(
 _SETTLEMENT_DEADLINE: ContextVar[float | None] = ContextVar("settlement_deadline", default=None)
 
 
-def settlement_remaining_seconds() -> float | None:
-    deadline = _SETTLEMENT_DEADLINE.get()
-    if deadline is None:
-        return None
-    return max(0.0, deadline - time.monotonic())
+def settlement_deadline() -> float | None:
+    return _SETTLEMENT_DEADLINE.get()
 
 
 def _call_with_settlement_deadline(persist: Callable[[], T], deadline: float) -> T:

@@ -105,7 +105,7 @@ from .recovery_guard import (
     SETTLE_FAILURE_MARK_BUSY_TIMEOUT_MS,
     RuntimeDatabaseDeferred,
     retry_settlement_admission,
-    settlement_remaining_seconds,
+    settlement_deadline,
     sqlite_attempt_busy_timeout,
 )
 from .schema import parked_runtime_connection_reuse
@@ -1723,14 +1723,16 @@ def _settle_operation_via_repo(
                 result_blob = None
         stack.enter_context(sqlite_commit_durability(SQLiteCommitDurability.POST_EFFECT))
         conn = stack.enter_context(repo._runtime_connection())
-        remaining = settlement_remaining_seconds()
-        budget = SETTLE_ADMISSION_RETRY_BUDGET_SECONDS if remaining is None else remaining
-        busy_ms = min(SETTLE_BUSY_TIMEOUT_MS, max(0, int(budget * 1000)))
+        deadline = settlement_deadline()
+        now = time.monotonic()
+        if deadline is None:
+            deadline = now + SETTLE_ADMISSION_RETRY_BUDGET_SECONDS
+        busy_ms = min(SETTLE_BUSY_TIMEOUT_MS, max(0, int((deadline - now) * 1000)))
         stack.enter_context(sqlite_attempt_busy_timeout(conn, busy_ms))
         try:
             # 并发完成时只让队头争取 SQLite 写权，避免所有结算同时消耗原生忙等预算。
             begin_queued_sqlite_write(
-                repo.db_path, conn, deadline=time.monotonic() + budget,
+                repo.db_path, conn, deadline=deadline,
             )
             row = _operation_with_current_epoch_in_tx(conn, operation_id)
             payload = _outcome_payload(row)

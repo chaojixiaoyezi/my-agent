@@ -16,6 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.local_storage.tool_operations import (
     TOOL_OPERATION_SUCCEEDED,
@@ -36,7 +37,7 @@ from agent_py_agent.tests.test_tool_operation_managed_gate import (
 )
 
 
-# LLM: 假时钟只替换 recovery_guard 模块里的 time：sleep 推进 monotonic，重试循环确定性结束，不真睡。
+# LLM: 假时钟同步替换 recovery_guard/managed 的 time 与 sqlite_pool._now：sleep 推进 monotonic，重试与入队共享同一时钟。
 # 函数用途: 安装可推进的假时钟，返回记录的睡眠时长列表。
 def _fake_clock(monkeypatch):
     clock = {"now": 1000.0}
@@ -46,7 +47,10 @@ def _fake_clock(monkeypatch):
         sleeps.append(seconds)
         clock["now"] += seconds
 
-    monkeypatch.setattr(recovery_guard, "time", SimpleNamespace(monotonic=lambda: clock["now"], sleep=sleep))
+    fake_time = SimpleNamespace(monotonic=lambda: clock["now"], sleep=sleep, time=time.time)
+    monkeypatch.setattr(recovery_guard, "time", fake_time)
+    monkeypatch.setattr(managed, "time", fake_time)
+    monkeypatch.setattr(sqlite_pool, "_now", lambda: clock["now"])
     return sleeps
 
 

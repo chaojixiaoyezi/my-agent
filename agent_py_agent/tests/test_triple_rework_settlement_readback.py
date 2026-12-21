@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
+import time
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.common import cancellation
 from agent_py_agent.agent.concurrency import interrupt
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.local_storage.tool_operations import (
     TOOL_OPERATION_SUCCEEDED,
     ToolOperationCompletionRequest,
@@ -240,7 +242,10 @@ def _stop_during_backoff(monkeypatch, stop):
         else:
             flags[stop] = True
 
-    monkeypatch.setattr(recovery_guard, "time", SimpleNamespace(monotonic=lambda: clock["now"], sleep=sleep))
+    fake_time = SimpleNamespace(monotonic=lambda: clock["now"], sleep=sleep, time=time.time)
+    monkeypatch.setattr(recovery_guard, "time", fake_time)
+    monkeypatch.setattr(managed, "time", fake_time)
+    monkeypatch.setattr(sqlite_pool, "_now", lambda: clock["now"])
     monkeypatch.setattr(cancellation, "cancellation_requested", lambda: flags["cancel"])
     monkeypatch.setattr(interrupt, "is_interrupted", lambda *args, **kwargs: flags["interrupt"])
     return sleeps
