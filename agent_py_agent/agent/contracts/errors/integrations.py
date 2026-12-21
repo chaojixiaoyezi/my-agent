@@ -211,6 +211,67 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "DNS 返回值不是有效 IP；换可信公开 URL，不要继续请求。",
     ),
     error_entry(
+        "EGRESS_DESTINATION_INVALID", "network",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "出站目标主机或端口不合法；核对 URL 或连接目标中的 host:port 后重试。",
+    ),
+    error_entry(
+        "EGRESS_METADATA_BLOCKED", "network",
+        RecoveryAction.REPORT_BLOCKER,
+        "目标是云 metadata 或链路本地凭证端点；任何出站策略和白名单均永久禁止访问。",
+    ),
+    error_entry(
+        "EGRESS_PORT_DENIED", "permission",
+        RecoveryAction.REQUEST_PERMISSION,
+        "目标端口在当前 owner 的 network.egress.denied_ports 拒绝列表中；换允许端口或请宿主管理员调整 permissions.json。",
+    ),
+    error_entry(
+        "EGRESS_DENYLISTED", "permission",
+        RecoveryAction.CHANGE_STRATEGY,
+        "目标命中当前 owner 的 network.egress.deny 黑名单；换允许来源或请宿主管理员核对 permissions.json。",
+    ),
+    error_entry(
+        "EGRESS_DNS_FAILED", "network",
+        RecoveryAction.RETRY,
+        "出站目标域名解析失败；确认域名拼写，稍后重试或改用可解析来源。",
+        retryable=True,
+    ),
+    error_entry(
+        "EGRESS_LOOPBACK_BLOCKED", "permission",
+        RecoveryAction.REQUEST_PERMISSION,
+        "当前 owner 出站策略未获准访问本机回环或未指定地址；改用非回环来源，或由宿主管理员在 permissions.json 的 network.egress.allow 中显式登记 IP:端口。",
+    ),
+    error_entry(
+        "EGRESS_GATEWAY_PORT_BLOCKED", "network",
+        RecoveryAction.REPORT_BLOCKER,
+        "本机 Gateway 端口永久禁止从工具和沙箱访问，任何白名单均不能放行；请改用 Gateway 之外的来源。",
+    ),
+    error_entry(
+        "EGRESS_GATEWAY_LOCAL_ADDRESS_UNAVAILABLE", "network",
+        RecoveryAction.REPORT_BLOCKER,
+        "无法确认目标地址是否属于本机，已拒绝本机 Gateway 同端口请求；请改用 Gateway 之外的来源。",
+    ),
+    error_entry(
+        "EGRESS_HOSTNAME_LOOPBACK_BLOCKED", "permission",
+        RecoveryAction.REQUEST_PERMISSION,
+        "主机名白名单条目解析到了本机回环地址，为防 DNS 重绑定已拒绝；确需访问本机服务请由宿主管理员在 network.egress.allow 中显式登记 IP:端口。",
+    ),
+    error_entry(
+        "EGRESS_NOT_ALLOWLISTED", "permission",
+        RecoveryAction.REQUEST_PERMISSION,
+        "目标不在当前 owner 的 network.egress.allow 出站白名单（mode=allowlist）中；换白名单内来源，或请宿主管理员补充授权。",
+    ),
+    error_entry(
+        "EGRESS_PRIVATE_BLOCKED", "permission",
+        RecoveryAction.REQUEST_CAPABILITY,
+        "目标是私网或本机回环地址，当前 owner 出站策略（mode=public_only）默认拦截；子代理可用 capability_request 申请网络范围，或由宿主管理员在 network.egress.allow 或 allowed_private_hosts 中显式放行。",
+    ),
+    error_entry(
+        "EGRESS_TRANSPORT_UNCHECKED", "network",
+        RecoveryAction.REPORT_BLOCKER,
+        "当前传输通道未经宿主出站安全代理核验，已拒绝直连出站；请走受管 HTTP 工具或代理通道。",
+    ),
+    error_entry(
         "CHANNEL", "orchestration",
         RecoveryAction.REPAIR_CHANNEL,
         "子代理通道异常来自结构化 channel probe；先修通道或重新创建 runner。",

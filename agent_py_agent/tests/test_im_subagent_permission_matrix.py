@@ -97,11 +97,18 @@ def test_same_owner_model_network_setting_and_api_auth_agree(tmp_path, monkeypat
         'url': f'http://127.0.0.1:{server.server_address[1]}/page',
         'headers': {'Authorization': 'Bearer synthetic-test-only'}, 'mode': 'text',
     }, write_boundary=boundary, register_with=agent)
-    assert result.ok is (explicit is not False), (role, explicit, result.error_code, result.output)
-    if explicit is not False:
+    expected_ok = (role != 'ordinary') and (explicit is not False)
+    expected_error = (
+        '' if expected_ok
+        else ('NETWORK_PRIVATE_HOST_BLOCKED' if explicit is False else 'EGRESS_LOOPBACK_BLOCKED')
+    )
+    assert result.ok is expected_ok, (role, explicit, result.error_code, result.output)
+    if expected_ok:
         assert 'Hello world' in result.output
         assert server.request_headers[-1]['Authorization'] == 'Bearer synthetic-test-only'
     else:
+        assert result.error_code == expected_error
+        assert result.error_code != 'UNKNOWN_ERROR'
         assert not server.request_paths
     assert agent.owner_policy.network_enabled is True
     assert agent.config.model_backend == 'echo'

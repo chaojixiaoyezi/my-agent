@@ -81,6 +81,7 @@ class NetworkSafetyFacts:
     local_address_probe: LocalAddressProbe | None = None
     egress_policy: NetworkEgressPolicy | None = None
     http_owner: str = ""
+    private_resolution_disabled: bool = False
 
 
 # LLM: 无 owner 出站策略时直接走原闸（逐字节不变）；有策略时 owner allow 中与本端口相符的条目先并入私网授权，
@@ -98,8 +99,8 @@ def evaluate_network_safety_gate(facts: NetworkSafetyFacts) -> GateDecision:
     grants = _egress_private_grants(policy, port)
     if grants:
         facts = replace(facts, allowed_private_hosts=(*_string_items(facts.allowed_private_hosts), *grants))
-    # 受管 HTTP 的私网判定只由 egress_decision 执行，保留原闸的元数据、重绑定和 Gateway 检查。
-    if facts.http_owner:
+    # 受管 HTTP 的私网判定只由 egress_decision 执行（显式关闭 allow_private_resolution=False 时保留私网拦截）。
+    if facts.http_owner and not facts.private_resolution_disabled:
         facts = replace(facts, allow_private_resolution=True)
     decision = _evaluate_baseline_network_safety_gate(facts)
     if not decision.allowed:

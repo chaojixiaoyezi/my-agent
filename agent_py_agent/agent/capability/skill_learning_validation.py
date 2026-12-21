@@ -91,7 +91,7 @@ def _validate_procedure(kind, asset):
             raise ValueError('MACHINE_DRAFT_SCRIPT_EMPTY')
         return compile(code, '<machine-candidate>', 'exec', dont_inherit=True)
     if kind == 'workflow':
-        return _validate_steps(asset.get('steps'))
+        raise ValueError('WORKFLOW_CARRIER_RETIRED')
     if kind != 'capability_package' or not isinstance(asset.get('entry_document', 'CAPABILITY.md'), str) or not (asset.get('body') or asset.get('files')):
         raise ValueError('MACHINE_DRAFT_PACKAGE_INVALID' if kind == 'capability_package' else 'MACHINE_DRAFT_CARRIER_UNSUPPORTED')
 

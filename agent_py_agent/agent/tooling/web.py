@@ -85,6 +85,7 @@ def _network_safety_error(
             local_address_probe=_probe_local_address,
             egress_policy=settings.egress_policy,
             http_owner=settings.http_owner,
+            private_resolution_disabled=settings.allow_private_resolution is False,
         )
     )
     if decision.allowed:

@@ -483,10 +483,13 @@ def _path_url_command_decision(
             path_dangerous_roots=request.path_dangerous_roots,
             owner_scope_root=request.owner_scope_root,
             allowed_private_hosts=effective_private_hosts,
-            # 受管 HTTP 在逐跳 pin 时统一核对 owner、端口和 DNS。此处仍拒绝禁网、文件与元数据。
-            allow_private_resolution=((isinstance(runtime.handler, WebFetchTool) and runtime.handler.network_agent is not None)
-                                      or _effective_allow_private_resolution(
-                                          private_setting if type(private_setting) is bool else None)),
+            # 受管 HTTP 在逐跳 pin 时统一核对 owner、端口和 DNS。此处仍拒绝禁网、文件、元数据及显式关闭私网。
+            allow_private_resolution=(
+                (private_setting is not False)
+                if (isinstance(runtime.handler, WebFetchTool) and runtime.handler.network_agent is not None)
+                else _effective_allow_private_resolution(
+                    private_setting if type(private_setting) is bool else None)
+            ),
             network_enabled=boundary.get("network_access_mode") != "disabled",
             local_file_url_fields=runtime.runtime_policy.input_policy.local_file_url_parameters,
             metadata_url_fields=runtime.runtime_policy.input_policy.metadata_url_parameters,
