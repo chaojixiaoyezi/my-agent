@@ -100,7 +100,10 @@ def test_settlement_retry_shares_outer_deadline_for_queue_and_busy_wait(tmp_path
     def fake_sleep(seconds: float) -> None:
         clock["now"] += 3.5
 
-    monkeypatch.setattr(recovery_guard, "time", SimpleNamespace(monotonic=lambda: clock["now"], sleep=fake_sleep))
+    fake_time = SimpleNamespace(monotonic=lambda: clock["now"], sleep=fake_sleep, time=time.time)
+    monkeypatch.setattr(recovery_guard, "time", fake_time)
+    monkeypatch.setattr(managed, "time", fake_time)
+    monkeypatch.setattr(sqlite_pool, "_now", lambda: clock["now"])
     repo, store_obj, claim, run_id = _managed_claim(tmp_path, run_id="run-deadline-share")
 
     observed_queue_budgets: list[float] = []
@@ -110,7 +113,7 @@ def test_settlement_retry_shares_outer_deadline_for_queue_and_busy_wait(tmp_path
 
     def spy_begin(path, conn, *, deadline):
         attempt["n"] += 1
-        observed_queue_budgets.append(deadline - time.monotonic())
+        observed_queue_budgets.append(deadline - clock["now"])
         observed_busy_ms.append(int(conn.execute("PRAGMA busy_timeout").fetchone()[0]))
         if attempt["n"] == 1:
             raise recovery_guard.SQLiteWriteAdmissionDeferred()
@@ -174,3 +177,43 @@ def test_begin_queued_sqlite_write_tightens_busy_timeout_after_fifo_wait(tmp_pat
         assert observed_busy[0] <= 200
     finally:
         conn.close()
+
+
+def test_settlement_queue_deadline_matches_outer_deadline_when_clock_advances(tmp_path, monkeypatch):
+    """091: PRAGMA 设置与入队之间推进 X 秒，传给 begin_queued_sqlite_write 的 deadline 必须严格等于外层 deadline。"""
+    clock = {"now": 1000.0}
+    advance_seconds = 1.25
+    real_time = time
+
+    fake_time = SimpleNamespace(
+        monotonic=lambda: clock["now"],
+        sleep=lambda seconds: clock.__setitem__("now", clock["now"] + seconds),
+        time=real_time.time,
+    )
+    monkeypatch.setattr(recovery_guard, "time", fake_time)
+    monkeypatch.setattr(managed, "time", fake_time)
+    monkeypatch.setattr(sqlite_pool, "_now", lambda: clock["now"])
+
+    repo, store_obj, claim, run_id = _managed_claim(tmp_path, run_id="run-one-deadline")
+    outer_deadline = 1000.0 + recovery_guard.SETTLE_ADMISSION_RETRY_BUDGET_SECONDS
+
+    real_busy_timeout = managed.sqlite_attempt_busy_timeout
+
+    def advancing_busy_timeout(conn, timeout_ms):
+        clock["now"] += advance_seconds
+        return real_busy_timeout(conn, timeout_ms)
+
+    monkeypatch.setattr(managed, "sqlite_attempt_busy_timeout", advancing_busy_timeout)
+
+    observed_deadlines: list[float] = []
+    real_begin = managed.begin_queued_sqlite_write
+
+    def spy_begin(path, conn, *, deadline):
+        observed_deadlines.append(deadline)
+        return real_begin(path, conn, deadline=deadline)
+
+    monkeypatch.setattr(managed, "begin_queued_sqlite_write", spy_begin)
+
+    record = _finish(store_obj, claim, run_id)
+    assert record.status == "succeeded"
+    assert observed_deadlines == [outer_deadline]
