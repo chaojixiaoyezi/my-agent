@@ -875,21 +875,14 @@ def _restore_stop_submission(paths, receipt):
 
 
 def _stop_handoff_receipt(paths, receipt):
-    """后台已接管的停止对外沿用待核证回执，磁盘仍保留恢复所需的准确写入阶段。"""
-    from .stop_convergence import stop_handoff_available, unproven_stop_convergence
+    """有后台车道接续时，仍按已持久化的阶段应答；登记本身不是首送。"""
+    from .stop_convergence import stop_handoff_available
 
-    manifest = receipt.stop_manifest
-    if (manifest is None or receipt.state not in {"prepared", "executing", "stop_convergence_pending"}
-            or not stop_handoff_available(paths, receipt)):
-        return None
-    # 已有核证结果或仅投递中断信号时保留原回执，重放仍由原调度器负责。
-    if receipt.state == "stop_convergence_pending" or "stop_requests" not in manifest:
+    if (receipt.stop_manifest is not None
+            and (receipt.state == "prepared" or receipt.state in _STOP_IN_PROGRESS_STATES)
+            and stop_handoff_available(paths, receipt)):
         return receipt
-    # 首送尚无任何证明；回合绑定统一在状态投影从原清单取得。
-    state = "stop_convergence_pending"
-    result = {"kind": "stop", "ok": True, "request_id": ""}
-    return replace(receipt, state=state, result=_stop_convergence_result(
-        manifest, result, unproven_stop_convergence(manifest), state))
+    return None
 
 
 # 操作锁覆盖状态推进；重复请求沿已持久化的原回执恢复。
@@ -2203,14 +2196,14 @@ def read_gateway_control_operation(
     return receipt
 
 
-def _stop_progress_message(receipt):
+def _stop_progress_message(receipt, lead):
     from .stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS
 
     origin = _stop_deadline_origin(receipt.stop_manifest) if receipt.stop_manifest else receipt.updated_at
     remaining = math.ceil(origin + STOP_CONVERGENCE_DEADLINE_SECONDS - time.time())
     if remaining <= 0:
-        return "正在停止，已超过预计时间，仍在核实原目标是否退出。"
-    return f"正在停止，预计在 {remaining} 秒内确认退出。届时若仍未确认，系统会说明原因。"
+        return f"{lead}已超过预计时间，仍在核实原目标是否退出。"
+    return f"{lead}预计在 {remaining} 秒内确认退出。届时若仍未确认，系统会说明原因。"
 
 
 # LLM: HTTP/TUI/adapter共用此投影；operation_id仍是独立轮询身份，request_id只标目标回合。
@@ -2239,20 +2232,18 @@ def gateway_control_operation_status_payload(
             _project_stop_delivery(payload, receipt.stop_manifest, receipt.state)
             if (receipt.state == "stop_convergence_pending" and manifest["acted"] is None
                     and payload.get("ok") and payload["delivery_status"] == "unknown"):
-                payload["message"] = f'{_stop_progress_message(receipt)}{payload["message"]}'
+                payload["message"] = f'{_stop_progress_message(receipt, "正在停止，")}{payload["message"]}'
         if (receipt.state == "completed" and receipt.command_kind != "steer"
                 and "delivery_status" not in receipt.result):
             payload["delivery_status"] = "accepted"
     elif receipt.state in {"prepared", "executing"}:
-        payload.update(
-            {
-                "ok": True,
-                "message": (_stop_progress_message(receipt) if receipt.command_kind == "stop"
-                            else "控制操作正在处理；客户端可使用同一 operation_id 查询进度。"),
-                "request_id": receipt.expected_turn_id,
-                "delivery_status": "unknown",
-            }
-        )
+        if receipt.command_kind != "stop":
+            message = "控制操作正在处理；客户端可使用同一 operation_id 查询进度。"
+        elif receipt.state == "prepared":
+            message = _stop_progress_message(receipt, "正在停止：已受理停止请求，等待送达原目标；")
+        else:
+            message = _stop_progress_message(receipt, "正在停止：停止操作正在处理，尚未确认送达；")
+        payload.update(ok=True, message=message, request_id=receipt.expected_turn_id, delivery_status="unknown")
     elif receipt.error.get("error_code") == QueuedStopCleanupPending.error_code:
         payload.update({
             "ok": False,
