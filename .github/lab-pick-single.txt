@@ -1,0 +1,9 @@
+agent_py_agent/tests/test_backends_native_tool_use.py
+agent_py_agent/tests/test_background_claim_interrupt_scope.py
+agent_py_agent/tests/test_background_input_recovery.py
+agent_py_agent/tests/test_background_public_receipt_integration.py
+agent_py_agent/tests/test_background_thread_ready.py
+agent_py_agent/tests/test_batch4_m32_curator_repair_eligibility.py
+agent_py_agent/tests/test_bounded_call_lifetime.py
+agent_py_agent/tests/test_business_tool_display.py
+agent_py_agent/tests/test_busy_owner_runs_pack.py

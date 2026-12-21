@@ -1,0 +1,48 @@
+name: Lab Linux pick
+
+on:
+  push:
+    branches: ["lab/lp-**"]
+
+permissions:
+  contents: read
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PYTHONPATH: .:agent_py_agent
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14t"
+      - name: Isolate runtime home
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/my-agent-ft-home"
+          echo "HOME=$RUNNER_TEMP/my-agent-ft-home" >> "$GITHUB_ENV"
+          echo "MY_AGENT_HOME=$RUNNER_TEMP/my-agent-ft-home" >> "$GITHUB_ENV"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpq5
+          python -m pip install ".[dev,secrets,scale]"
+      - name: Run picked files, one pytest process each
+        shell: bash
+        run: |
+          rc=0
+          if [ -f .github/lab-pick-single.txt ]; then
+            python -m pytest -o addopts= -p no:cacheprovider -q -m "not slow" --tb=short --timeout=120 $(cat .github/lab-pick-single.txt) || rc=1
+            exit $rc
+          fi
+          while read -r f; do
+            [ -n "$f" ] || continue
+            echo "::group::$f"
+            python -m pytest -o addopts= -p no:cacheprovider -q --tb=short --timeout=120 "agent_py_agent/tests/$f" || rc=1
+            echo "::endgroup::"
+          done < .github/lab-pick.txt
+          exit $rc
