@@ -23,6 +23,7 @@ from .observation_index import (
     ObservationIndex,
     ObservationIndexError,
     _identity,
+    _ObservationReadSnapshotChanged,
     _reader,
 )
 from .owner_usage_index import (
@@ -457,6 +458,30 @@ class UsageIndex(ObservationIndex):
     #   此时开读事务得到 SQLITE_BUSY(_RECOVERY)；3.14t 上用量连接不停放、每次读写都新开和关闭，这个窗口反复出现。
     #   这里没有兜底读法，瞬时锁冲突不能当成读失败抛给调用方。
     # 函数用途: 借出时间索引的只读快照连接并核对来源一致。
+    @staticmethod
+    def _usage_schema_ready(conn):
+        return conn.execute(
+            "SELECT COUNT(*) = 4 FROM sqlite_schema "
+            "WHERE type='table' AND name IN ('meta','thread_meta','events','archives')"
+        ).fetchone()[0]
+
+    def _verify_range_snapshot(self, conn, before, archive):
+        stored = json.loads(self._get(conn, 'source', 'null'))
+        offset = int(self._get(conn, 'offset', '0'))
+        source_matches = stored == (list(before) if before is not None else None)
+        source_matches |= not stored and offset == 0 and (before is None or before[2] == 0)
+        if (not source_matches or offset != (before[2] if before else 0)
+                or self._get(conn, 'archive_stamp', '') != json.dumps(archive)
+                or self._get(conn, 'coverage', 'complete') != 'complete'
+                or self._has_incomplete_archives(conn) or self._has_missing_times(conn)):
+            raise DataCorruptionError('model usage time index incomplete; coverage=unknown')
+
+    def _check_range_unchanged(self, before, archive, database):
+        current = _identity(self.path)
+        if (_identity(self.source) != before or archive_stamp(self.source) != archive
+                or current is None or current[:2] != database[:2]):
+            raise DataCorruptionError('model usage window source changed; coverage=unknown')
+
     @contextmanager
     def _range_connection(self):
         """只读时间索引定位后核原行；坏/未完成投影明确unknown，绝不读全历史兜底。"""
@@ -464,6 +489,17 @@ class UsageIndex(ObservationIndex):
         database = _identity(self.path)
         if database is None:
             raise DataCorruptionError('model usage time index unavailable; coverage=unknown')
+        if all(_identity(Path(str(self.path) + suffix)) is None for suffix in ('-wal', '-shm', '-journal')):
+            try:
+                with self._read_connection(confirm_schema=self._usage_schema_ready) as conn:
+                    if conn is not None:
+                        conn.execute('PRAGMA temp_store=MEMORY')
+                        self._verify_range_snapshot(conn, before, archive)
+                        yield conn
+                        self._check_range_unchanged(before, archive, database)
+                        return
+            except _ObservationReadSnapshotChanged as exc:
+                raise DataCorruptionError('model usage window source changed; coverage=unknown') from exc
 
         def connect():
             return readonly_rows(connect_projection_sqlite, self.path, timeout=5, assign=object.__setattr__)
@@ -474,20 +510,9 @@ class UsageIndex(ObservationIndex):
             conn.execute('PRAGMA temp_store=MEMORY')
             conn.execute('BEGIN')
             try:
-                stored = json.loads(self._get(conn, 'source', 'null'))
-                offset = int(self._get(conn, 'offset', '0'))
-                source_matches = stored == (list(before) if before is not None else None)
-                source_matches |= not stored and offset == 0 and (before is None or before[2] == 0)
-                if (not source_matches or offset != (before[2] if before else 0)
-                        or self._get(conn, 'archive_stamp', '') != json.dumps(archive)
-                        or self._get(conn, 'coverage', 'complete') != 'complete'
-                        or self._has_incomplete_archives(conn) or self._has_missing_times(conn)):
-                    raise DataCorruptionError('model usage time index incomplete; coverage=unknown')
+                self._verify_range_snapshot(conn, before, archive)
                 yield conn
-                current = _identity(self.path)
-                if (_identity(self.source) != before or archive_stamp(self.source) != archive or current is None
-                        or current[:2] != database[:2]):
-                    raise DataCorruptionError('model usage window source changed; coverage=unknown')
+                self._check_range_unchanged(before, archive, database)
             finally:
                 conn.rollback()
 
