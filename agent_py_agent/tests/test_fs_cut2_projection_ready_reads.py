@@ -19,6 +19,7 @@ from agent_py_agent.agent.io.readonly_sqlite import (
 )
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
+from agent_py_agent.tests.test_fs_cut2_projection_write_admission import assert_projection_write_admission_cost
 
 
 def _owner_root(tmp_path: Path, kind: str) -> Path:
@@ -199,33 +200,17 @@ def test_regression_guard_projection_and_ready_reconcile_syscalls(tmp_path: Path
     db_path = owner_dir / "perf_proj" / "sub" / "state.sqlite3"
     _seed_projection_db(db_path, value=9)
     depth = len(db_path.parent.parts)
-    assert depth >= 11
+    assert_projection_write_admission_cost(db_path, monkeypatch)
 
-    orig_open = os.open
     orig_stat = os.stat
-    counts = {"open": 0, "fstatat": 0}
-
-    def spy_open(path, flags, mode=0o777, *, dir_fd=None):
-        counts["open"] += 1
-        return orig_open(path, flags, mode, dir_fd=dir_fd)
+    counts = {"fstatat": 0}
 
     def spy_stat(path, *args, dir_fd=None, follow_symlinks=True, **kwargs):
         if dir_fd is not None and not isinstance(path, int):
             counts["fstatat"] += 1
         return orig_stat(path, *args, dir_fd=dir_fd, follow_symlinks=follow_symlinks, **kwargs)
 
-    monkeypatch.setattr(os, "open", spy_open)
     monkeypatch.setattr(os, "stat", spy_stat)
-
-    # 1) private_projection_connection write open:
-    # Without cut2, _projection_directory runs initial verify() (+depth fstatats) AND locked_json_path re-opens parent.
-    counts["open"] = counts["fstatat"] = 0
-    with private_projection_connection(db_path) as conn:
-        conn.execute("SELECT v FROM items").fetchone()
-    # Post-lock verify() = (depth - 1) fstatats; initial verify() skipped saves (depth - 1), and parent_fd lock birth saves depth opens.
-    assert counts["fstatat"] <= depth + 2 and counts["open"] <= depth + 6, (
-        f"expected initial verify() skip + parent_fd lock birth, got {counts} for depth={depth}"
-    )
 
     # 2) Reused readonly_sqlite_connection inside sqlite_connection_scope (with generation sidecar):
     # Second borrow skips duplicate back-to-back pre-yield verify_read() when connection is already pooled.
