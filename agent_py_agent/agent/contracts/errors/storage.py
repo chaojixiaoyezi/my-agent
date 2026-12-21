@@ -1279,6 +1279,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "导回目标路径不在该存储域声明的单层叶路径内，或触碰了数据库与锁侧车等受禁后缀，导回已被拒绝；请核对存储域导出目标契约。",
     ),
     error_entry(
+        "WAKE_LOCATOR_SOURCE_UNREADABLE", "storage",
+        RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
+        "唤醒原件读不了（错误里带记录号、路径和原始 errno），该原件的定位暂缓，同户其他唤醒照常；原件恢复可读后后台维护自动补上，长期读不了会请用户决定一次。",
+    ),
+    error_entry(
         "WATERMARK_CHANGED", "state",
         RecoveryAction.REPORT_BLOCKER,
         "导回期间用户目录身份、代次、分页摘要或已核验水位发生变化，当前导回批次已中止且未放行切换；请待写端静止后重新生成完整导回计划。",
