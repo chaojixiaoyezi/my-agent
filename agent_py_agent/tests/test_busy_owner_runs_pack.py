@@ -8,14 +8,16 @@ every=0（没有新运行）两版都绿：它守的是原停摆——打包期�
 from __future__ import annotations
 
 import json
-from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent.user_space import owner_maintenance
-from agent_py_agent.tests.test_fr_monitor_run_pack import NOW, _run, env  # noqa: F401  （env 是夹具）
-from agent_py_agent.tests.test_fr_run_pack_with_retention_scan import small_scan_budget
+from agent_py_agent.tests.test_fr_monitor_run_pack import _run, env  # noqa: F401  （env 是夹具）
+from agent_py_agent.tests.test_fr_run_pack_with_retention_scan import (
+    maintenance_day,
+    small_scan_budget,
+)
 
 # 主控探针同一上限：240 拍（时钟 4 小时）。12-18 探针在等扫描版本上 every=0 第 57–58 拍全打包、扫描收尾。
 _TICKS = 240
@@ -25,7 +27,7 @@ _TICKS = 240
 def test_settled_runs_are_packed_on_a_busy_owner(env, monkeypatch, every):  # noqa: F811
     small_scan_budget(monkeypatch)
     roots = [_run(env, n)[1] for n in range(30)]
-    start = (NOW + timedelta(days=1, minutes=1)).timestamp()
+    start = maintenance_day(roots[0])
     added, packed_at, scan_done, marker = 0, None, False, {}
     for tick in range(_TICKS):
         if every and tick % every == 0:

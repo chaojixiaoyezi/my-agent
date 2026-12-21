@@ -40,8 +40,7 @@ _SCHEDULED_SOURCES = frozenset({"scheduler_tool", "background_main_agent"})
 # run_workspace.RUN_TASK_LINK_STORE_KEY: where the run's agent keeps its task links, relative to the owner home.
 _LINK_STORE_KEY = "task_link_store"
 _PAGE_RUNS, _PAGE_SECONDS, _FINISH_RESERVE = 16, .025, .005
-# A page that packs run directories may run longer, but packs at most this many runs within this budget.
-# 打包运行目录的页可以更长，但每页最多打包这么多个运行、在这个预算内（秒）。
+# 每页的打包个数有硬上限；墙钟用于判断首项之后能否再开一次打包，不中断已接手的首项。
 _PACK_RUNS, _PACK_SECONDS = 8, .2
 # measured: 12-18 07:2x, 84 synthetic real-path monitor runs: state.json max 489 B, run_workspace.json max 1731 B
 _STATE_MAX_BYTES = 1 << 20
@@ -332,7 +331,9 @@ def _packer(owner, now, ports, pages, result, start):
     session = pages.enter_context(RunPackSession(owner, now))
 
     def budget_left():
-        return result["packed_runs"] < _PACK_RUNS and time.monotonic() < start + _PACK_SECONDS
+        # 首项在骨架核验期间也可能耗尽墙钟；它若再让出，下一拍会从同一运行重新核验。
+        return result["packed_runs"] < _PACK_RUNS and (
+            result["scanned"] == 1 or time.monotonic() < start + _PACK_SECONDS)
 
     def pack(run, busy):
         def settle(state, identity):
@@ -362,11 +363,14 @@ def _packer(owner, now, ports, pages, result, start):
 
 def _page(root, parts, ports, cutoff, until, days, current_day, position, result, kept, busy, packer):
     mutated = bool(position.get("visit_changed"))
+    first_step = True
     try:
         while (current_day is not None and result["scanned"] < _PAGE_RUNS
-               and time.monotonic() + _FINISH_RESERVE < until):
+               and (first_step or time.monotonic() + _FINISH_RESERVE < until)):
+            # 开页或开目录时被抢占也要走完一个原有的单项分页；空日、隐藏项同样只占这一次。
             names, following, end = ports.directory_page(root, parts + ("runs", current_day), position, 1,
-                                                         deadline=until - _FINISH_RESERVE)
+                                                         deadline=None if first_step else until - _FINISH_RESERVE)
+            first_step = False
             following = {key: value for key, value in following.items() if key != "last_scanned"}
             if not names and not end:
                 break
