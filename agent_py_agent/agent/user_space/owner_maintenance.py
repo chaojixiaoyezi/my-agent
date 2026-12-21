@@ -177,10 +177,13 @@ def memory_backup_due(home, cursor, now):
 
 def run_memory_backup_page(home, cursor, now, budget):
     """Shared backup root: one bounded gateway election for all source-owner lanes."""
+    from ..memory_store.migration import open_migration_backup_database
     from ..memory_store.migration_backup_pack import advance
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
     from .owner_resolver import canonical_owner_home_ref
 
-    return advance(home, cursor, now, budget, canonical_owner_home_ref)
+    return advance(home, cursor, now, budget, canonical_owner_home_ref,
+                   open_archive=open_migration_backup_database, capacity_deferred=RuntimeDatabaseDeferred)
 
 
 # LLM: 共享 global_index 的物理压缩是宿主级唯一通道：没有 Gateway 的 CLI 也要能把它推完，所以每次到点都在任何 owner 的

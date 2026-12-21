@@ -104,14 +104,14 @@ def install_output(source, output, identity, *, content, check):
                      and type(saved.get('attempt')) is int and 0 <= saved['attempt'] <= legacy._EXPORT_TEMP_RETRY_COUNT
                      and phase in ('prepared', 'applied', 'done'), 'WATERMARK_CHANGED', mark.domain)
 
-        def save(phase, **fields):
+        def save(phase: str, fields: dict[str, object]) -> None:
             nonlocal old, saved
             data = {**saved, **fields}
             journal.put_intent(source, key, old, (phase, data))
             old, saved = (phase, data), data
 
         def conflict():
-            save('prepared', conflict=True, reconciled=False)
+            save('prepared', {'conflict': True, 'reconciled': False})
             raise journal.Refusal('CONFLICT', mark.domain)
 
         if saved.get('conflict') and not saved.get('reconciled'):
@@ -120,7 +120,7 @@ def install_output(source, output, identity, *, content, check):
                 raise journal.Refusal('CONFLICT', mark.domain)
             os.fsync(fd)
             verify()
-            save('done', reconciled=True)
+            save('done', {'reconciled': True})
             return saved['attempt']
 
         while True:
@@ -142,7 +142,7 @@ def install_output(source, output, identity, *, content, check):
                 os.fsync(fd)
                 verify()
                 if old[0] != 'done':
-                    save('done')
+                    save('done', {})
                 return attempt
             if phase == 'done':
                 conflict()
@@ -154,7 +154,7 @@ def install_output(source, output, identity, *, content, check):
                     paths = [str(Path(output.relative).with_name(legacy._attempt_name(base, n)))
                              for n in range(attempt + 1) if legacy._stat(fd, legacy._attempt_name(base, n))]
                     raise legacy.TempAttemptsExhausted(paths)
-                save('prepared', attempt=attempt + 1)
+                save('prepared', {'attempt': attempt + 1})
                 continue
             if scratch is None:
                 journal.need(stamp is None, 'CONFLICT', mark.domain)
@@ -173,7 +173,7 @@ def install_output(source, output, identity, *, content, check):
                                  'OUTPUT_UNVERIFIED', mark.domain)
                     stamp = list(state._stamp(info, body))
                 os.fsync(fd)
-                save('applied', stamp=stamp)
+                save('applied', {'stamp': stamp})
                 candidate = legacy._Candidate(temp, tuple(stamp), False, attempt)
             check()
             verify()
@@ -187,5 +187,5 @@ def install_output(source, output, identity, *, content, check):
             legacy._sync_directory(fd, verify)
             if not matches(fd, output):
                 conflict()
-            save('done')
+            save('done', {})
             return attempt

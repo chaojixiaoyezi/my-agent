@@ -60,6 +60,14 @@ _MAX_CANDIDATE_CHARS = 2_000
 _CONTENT_KEYS = ("content", "candidate_content", "body", "text", "lesson", "summary", "claim")
 
 
+def open_migration_backup_database(root: Path, name: str, *, writable: bool = False, create: bool = False):
+    # 主导入组件在接入口层装配预算；归档直接引用连接池时把两个归档叶卷入主循环（1211→1213）。
+    from ..io.sqlite_pool import open_budgeted_sqlite
+    from .migration_backup_archive import database
+
+    return database(root, name, open_connection=open_budgeted_sqlite, writable=writable, create=create)
+
+
 # LLM: finding 只报告路径、类别、数量和动作，不把旧正文打印到 CLI 或迁移审计。
 # 类用途: 描述一个待迁移旧来源。
 @dataclass(frozen=True)
@@ -800,7 +808,8 @@ class _MigrationRecoveryMixin:
         from .migration_backup_pack import restore_pending_pack
 
         try:
-            restore_pending_pack(Path(self.home.root), self.owner_home, journal)
+            restore_pending_pack(Path(self.home.root), self.owner_home, journal,
+                                 open_archive=open_migration_backup_database)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             return None, [MemoryMigrationError(
                 "MEMORY_MIGRATION_RECOVERY_PENDING", str(self.journal_path),

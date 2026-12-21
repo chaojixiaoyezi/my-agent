@@ -74,11 +74,12 @@ def test_completed_backup_is_packed_losslessly_and_recoverable(tmp_path):
     assert not folder.exists() and archive.is_file()
     assert archive.stat().st_mode & 0o777 == 0o600
     assert (base.global_index_dir / "compaction_lane.json").stat().st_mode & 0o777 == 0o600
+    from agent_py_agent.agent.memory_store.migration import open_migration_backup_database
     from agent_py_agent.agent.memory_store.migration_backup_pack import restore_pending_pack
     marker = json.loads(migration.marker_path.read_text())
     journal = {"status":"prepared", "schema_version":"my-agent.memory-migration-journal.v1", "owner_home": str(migration.owner_home), "run_id": marker["run_id"], "backup_dir": str(folder),
                "backup_manifest_sha256": __import__("hashlib").sha256(expected["manifest.json"]).hexdigest()}
-    restore_pending_pack(base.root, migration.owner_home, journal)
+    restore_pending_pack(base.root, migration.owner_home, journal, open_archive=open_migration_backup_database)
     assert {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()} == expected
     assert (folder / "empty-dir").is_dir()
     assert all(p.stat().st_mode & 0o777 == (0o700 if p.is_dir() else 0o600) for p in [folder, *folder.rglob("*")])

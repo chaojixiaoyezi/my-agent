@@ -134,6 +134,13 @@ def test_description_matches_candidate(name):
     assert _sha(_specs()[name].description) == _DESCRIPTION_HASHES[name]
 
 
+def test_credential_card_description_explains_consumers_and_login_body_encoding():
+    spec = RequestCredentialsTool(None).model_spec
+    assert 'run_command' in spec.description and 'browser-lite.fill' in spec.description
+    assert 'web_fetch前先configure' in spec.description
+    assert 'auth_config.body_encoding默认json，表单用form' in spec.description
+
+
 def test_native_skill_search_requires_kind_and_owner_readback():
     description = build_skill_search_model_spec().description
     assert all(kind in description for kind in ('skill', 'script', 'capability_package'))
@@ -268,7 +275,7 @@ _DESCRIPTION_HASHES = {
     'task_progress': '94d82078e87c120893bf3a7eeb0b0da2d7e6ad3253b5ac592903c46595bdb4a5',
     'remember': '76559007c2450169afa2b3bdafce8c7743ea7ec0b67673240f7acbe9c258a234',
     # 仅说明更新：查询范围与停止条件、别名查账和固定脚本的宿主调用说明。输入快照不变。
-    'request_credentials': '2f352b42efdf9b3965fbe2946ff5b8be60c30ad145cd6e13e53c52c3aae66b9e',
+    'request_credentials': '98daf8e3111d773309cee4b2f41b79807b0e68d9681365197adc35e63b297cb9',
     'memory_search': '76bc3cecf07b2d896983ee76a03e3578e233bd355099dda78157b05c03429b05',
     'channel_messages': 'c22b941c0c12027b5a2e1d965090c1e3888cad1960046cc2cd1be09bb9966124',
 }

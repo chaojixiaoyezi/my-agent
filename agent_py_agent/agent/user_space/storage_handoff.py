@@ -132,6 +132,7 @@ def recover_stopped_wal(roots, fence, confirm_scope):
 
 def restore_memory_migration_backups(roots, check):
     """The stopped, fenced handoff materializes only archives named by current journals."""
+    from ..memory_store.migration import open_migration_backup_database
     from ..memory_store.migration_backup_pack import restore_handoff_packs
     from .owner_resolver import canonical_owner_home_ref
 
@@ -144,7 +145,7 @@ def restore_memory_migration_backups(roots, check):
                 continue  # direct/legacy runtime DB locations are not separate owner homes
             yield target.owner_home
 
-    restore_handoff_packs(roots, check, owners)
+    restore_handoff_packs(roots, check, owners, open_archive=open_migration_backup_database)
 
 
 def _require_pack_files_supported(target):

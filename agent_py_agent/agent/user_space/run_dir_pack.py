@@ -392,7 +392,7 @@ class RunPackSession:
     def __enter__(self):
         return self
 
-    def __exit__(self, *exc):
+    def __exit__(self, _exc_type, _exc_value, _traceback):
         self._stack.close()
         return False
 

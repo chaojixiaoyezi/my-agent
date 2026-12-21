@@ -650,17 +650,17 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
     finally:
         os.close(root_fd)
 
-    def rest_for(seconds, reason, **extra):
-        return {**cursor, "resume_at": now + seconds, "pending": False, "reason": reason, **extra}
+    def rest_for(seconds: float, reason: str, receipt: dict) -> dict:
+        return {**cursor, "resume_at": now + seconds, "pending": False, "reason": reason, **receipt}
 
     held = _held_task_ids(home)
     if held is None:
-        return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "legal_hold_or_policy")
+        return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "legal_hold_or_policy", {})
     if "activated_ns" not in cursor:
         # 启用时刻只取一次并随续点保存；还没启用的户一小时后再看，不扫目录。
         activated = _activated_ns(root)
         if activated is None:
-            return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "not_activated")
+            return rest_for(TURN_FILE_PACK_GRACE_SECONDS, "not_activated", {})
         cursor["activated_ns"] = activated
     # 先只读发现；有可打包件才在写页里核门（升代、导回、K0 见证），无件的整轮不碰运行库。
     page = _Page(now, time.monotonic() + _TURN_FILE_PACK_PAGE_MS / 1000, cursor["activated_ns"])
@@ -675,11 +675,11 @@ def pack_turn_files_slice(home, prior: dict, *, now: float) -> dict:
         except (OSError, ValueError, sqlite3.Error, SegmentError, k0.OwnerStateError) as exc:
             # 未核件一个都没删；短暂休息后从同一续点重来，不在坏状态上逐拍空转。
             reason = exc.code if isinstance(exc, k0.OwnerStateError) else type(exc).__name__
-            return rest_for(_TURN_FILE_PACK_RETRY_SECONDS, reason, **page.receipt())
+            return rest_for(_TURN_FILE_PACK_RETRY_SECONDS, reason, page.receipt())
         reason = counts.pop("reason", None)
         if reason:
             # 门未开或导回待办：续点不动，宽限后再看。
-            return rest_for(TURN_FILE_PACK_GRACE_SECONDS, reason, **page.receipt())
+            return rest_for(TURN_FILE_PACK_GRACE_SECONDS, reason, page.receipt())
     if bundle_done and fact_done:
         # 一轮走完：续点清零，到下一次宽限后的维护才再列目录。
         return {"activated_ns": cursor["activated_ns"], "resume_at": now + TURN_FILE_PACK_GRACE_SECONDS,

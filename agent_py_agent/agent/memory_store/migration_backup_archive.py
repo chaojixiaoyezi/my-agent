@@ -115,26 +115,32 @@ def put(db, key, value):
 
 
 @contextlib.contextmanager
-def database(root, name, *, writable=False, create=False):
+def database(root, name, *, open_connection, writable=False, create=False):
     # The archive's parent is host-owned and not writable by any other principal.
     # Never open an unbound/shared leaf (including a SQLite recovery sidecar).
     with directory(root, ROOT) as fd:
         path = root.joinpath(*ROOT, name)
         parent = checked(os.fstat(fd))
         require(os.path.samestat(parent, path.parent.stat(follow_symlinks=False)))
-        if create:
-            new = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-            os.close(new)
-        before = checked(os.stat(name, dir_fd=fd, follow_symlinks=False), private=True)
-        for suffix in ("-journal", "-wal", "-shm"):
-            try:
-                extra = os.stat(name + suffix, dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:  # absent: no -journal/-wal/-shm beside this database
-                continue
-            require(writable and suffix == "-journal")
-            checked(extra, private=True)
+        before: os.stat_result
+
+        def prepare_file():
+            # 普查实测直连占用额度时仍创建 stage；由预算入口准入后再做原文件检查及创建。
+            nonlocal before
+            if create:
+                new = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+                os.close(new)
+            before = checked(os.stat(name, dir_fd=fd, follow_symlinks=False), private=True)
+            for suffix in ("-journal", "-wal", "-shm"):
+                try:
+                    extra = os.stat(name + suffix, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:  # absent: no -journal/-wal/-shm beside this database
+                    continue
+                require(writable and suffix == "-journal")
+                checked(extra, private=True)
+
         uri = path.as_uri() + ("?mode=rw" if writable else "?mode=ro&immutable=1")
-        with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+        with contextlib.closing(open_connection(path, uri, uri=True, timeout=0, before_connect=prepare_file)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             require(os.path.samestat(before, os.stat(name, dir_fd=fd, follow_symlinks=False)))
             if writable:

@@ -123,10 +123,14 @@ def _unpin_generation(key: str) -> None:
             entry[1] -= 1
 
 
-def _mirror_creation_root(workspace, project, root, anchor, **facts):
+def _mirror_creation_root(
+    workspace: str | Path, project: Path, root: Path | None, anchor: str, *,
+    mutation: bool = False, acquired: bool = False, creator: tuple[str, str, bool] | None = None,
+) -> None:
     scope = _HELD_GUARDS.exit_scope
     witnesses = scope.witnesses if scope is not None and scope.pid == os.getpid() else None
-    mirror_creation_root(workspace, project, root, anchor, missing_witnesses=witnesses, **facts)
+    mirror_creation_root(workspace, project, root, anchor, mutation=mutation, acquired=acquired,
+                         creator=creator, missing_witnesses=witnesses)
 
 
 # LLM: 代次 = 本进程代次值 + 逻辑代次锚点文件 (ino, mtime_ns, ctime_ns)；任一进程的持锁事务真实写入后退出前都原子替换

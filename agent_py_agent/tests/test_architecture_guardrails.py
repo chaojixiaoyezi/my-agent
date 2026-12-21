@@ -26,6 +26,10 @@ JUNK_NAME_BASELINE = {
 FORBIDDEN_CLASS_BASELINE: set[str] = set()
 
 BUNDLE_VARARG_FUNCTION_EXEMPTIONS = {
+    "agent_py_agent/agent/common/hot_json.py:_reject_json_write": (
+        "One immutable dict/list protocol rejector serves mutators with different standard signatures; "
+        "it rejects every input with the same TypeError and never forwards a call."
+    ),
     "agent_py_agent/agent/common/process_spawn.py:spawn_popen": "Forwards all positional arguments to Popen or its SpawnPopen subclass.",
     "agent_py_agent/agent/common/process_spawn.py:spawn_run": "Preserves subprocess.run positional Popen arguments for both native and patched run.",
     "agent_py_agent/agent/adapter/feishu_ws.py:connect_kwargs": (
@@ -92,6 +96,10 @@ BUNDLE_VARARG_FUNCTION_EXEMPTIONS = {
 }
 
 BUNDLE_KWARG_FUNCTION_EXEMPTIONS = {
+    "agent_py_agent/agent/common/hot_json.py:_reject_json_write": (
+        "Preserves the same immutable-container TypeError for dict.update keyword members; "
+        "no arguments are accepted as business fields or forwarded."
+    ),
     "agent_py_agent/agent/common/process_spawn.py:spawn_popen": "Forwards platform-specific keywords unchanged to Popen or its SpawnPopen subclass.",
     "agent_py_agent/agent/common/process_spawn.py:spawn_run": "Forwards the unmodified subprocess.run keyword set, preserving even omitted options for patched run.",
     "agent_py_agent/agent/adapter/feishu_ws.py:connect_kwargs": (

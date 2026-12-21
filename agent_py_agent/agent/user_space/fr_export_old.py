@@ -68,7 +68,7 @@ class FrozenReaders:
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, _exc_type, _exc_value, _traceback):
         if self.scratch is not None:
             self.scratch.cleanup()
 

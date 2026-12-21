@@ -29,7 +29,7 @@ import uuid
 import weakref
 from bisect import bisect_left, insort
 from collections import OrderedDict
-from collections.abc import Callable, ItemsView, Iterator, Mapping, ValuesView
+from collections.abc import Callable, ItemsView, Iterable, Iterator, Mapping, ValuesView
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
@@ -5247,6 +5247,9 @@ def _same_store_value(value, frozen):
     return type(value) is type(frozen) and value == frozen
 
 
+_NO_TRACKED_DEFAULT = object()
+
+
 class _TrackedTable(dict):
     """未访问的行共享冻结图。所有可变读取按行解冻，peek 只借用冻结行或事务自己的副本。"""
 
@@ -5299,9 +5302,9 @@ class _TrackedTable(dict):
         self.dirty.add(key)
         self._copied.discard(key)
 
-    def pop(self, key: str, *default: Any) -> Any:
+    def pop(self, key: str, default: Any = _NO_TRACKED_DEFAULT, /) -> Any:
         present = key in self
-        value = super().pop(key, *default)
+        value = super().pop(key) if default is _NO_TRACKED_DEFAULT else super().pop(key, default)
         if present:
             self.dirty.add(key)
             self._copied.discard(key)
@@ -5319,13 +5322,9 @@ class _TrackedTable(dict):
         self[key] = default
         return default
 
-    def update(self, *args: Any, **kwargs: Any) -> None:
-        if args:
-            other = args[0]
-            items = other.items() if isinstance(other, Mapping) else other
-            for key, value in items:
-                self[key] = value
-        for key, value in kwargs.items():
+    def update(self, other: Mapping[str, Any] | Iterable[tuple[str, Any]] = (), /) -> None:
+        items = other.items() if isinstance(other, Mapping) else other
+        for key, value in items:
             self[key] = value
 
     def __ior__(self, other: Any):
