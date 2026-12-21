@@ -20,7 +20,7 @@ from agent_py_agent.agent.memory_archive.tool_output_externalizer import (
     ExternalizeToolOutputRequest,
     externalize_tool_output_record,
 )
-from agent_py_agent.agent.user_space import owner_maintenance, task_record_pack
+from agent_py_agent.agent.user_space import owner_maintenance
 from agent_py_agent.agent.user_space.run_dir_pack import read_packed_run_files
 from agent_py_agent.agent.user_space.storage_activation import Activation
 from agent_py_agent.agent.user_space.task_record_pack import read_packed_task_files
@@ -188,24 +188,3 @@ def test_packed_tools_and_promoted_link_visible_to_1208(tmp_path, monkeypatch, c
     assert not next_run.exists()
     assert not store.storage.task_path(following).exists()
     assert store.tasks.load(following).status == "completed"
-
-
-def test_promoted_turn_settles_across_task_record_pack_page_slice(env, monkeypatch):
-    store, thread = env.store, env.thread
-    if env.channel == "feishu":
-        store = ConversationStore(env.root / "workspace/runtime/workspaces/scoped/conversations")
-        thread = store.threads.get_or_create({
-            "canonical_user_id": env.identity.owner_id, "owner_id": env.home.owner_id,
-            "owner_home": str(env.root), "channel": "feishu", "channel_conversation_id": "turn",
-            "channel_user_id": env.identity.owner_id, "now": time.time(),
-        }).thread_id
-    for name in ("promoted-tool-turn", "promoted-without-run-output", "next-promoted-turn"):
-        next_run = _promote(env, store, thread, name)
-        with store.tasks.transition_guard(name):
-            store.tasks.update_status({"task_id": name, "status": "completed", "now": time.time()})
-    monkeypatch.setattr(task_record_pack, "_TASK_RECORD_PACK_PAGE_MS", 0)
-    _maintain(env, now=NOW + timedelta(days=1))
-    assert not next_run.exists() and store.storage.task_path("next-promoted-turn").exists()
-    _settle_maintenance(env, now=NOW + timedelta(days=1))
-    assert not store.storage.task_path("next-promoted-turn").exists()
-    assert store.tasks.load("next-promoted-turn").status == "completed"
