@@ -9,6 +9,7 @@ import logging
 import os
 import sqlite3
 import threading
+import weakref
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -56,34 +57,34 @@ _LOG = logging.getLogger(__name__)
 
 
 class _WakeSourceError(DataCorruptionError):
-    def __init__(self, path: Path, cause: BaseException | str):
+    def __init__(self, path: Path, cause: BaseException | str, *, missing: tuple[Path, ...] = ()):
         detail = compact_error_message(cause) if isinstance(cause, BaseException) else cause
-        super().__init__(f"wake source {path}: {detail}", record_family="conversation.wake_publication",
+        code = f" errno={cause.errno}" if isinstance(cause, OSError) and cause.errno is not None else ""
+        msg = f"WAKE_LOCATOR_SOURCE_UNREADABLE record={path.stem}{code}: {detail} (path={path})"
+        super().__init__(msg, record_family="conversation.wake_publication",
                          invariant="readable_original", record_key=path.stem)
-        self.path = path
+        self.path, self.missing = path, missing
 
 
 _WakeGeneration = tuple[int, int, int, int, int]
-_WakePagePosition = tuple[int, str, str]
 
 
 @dataclass(frozen=True)
 class _WakeSourceFailure:
     path: Path
     generation: _WakeGeneration | None
-    message: str
+    error: _WakeSourceError
 
 
 @dataclass(frozen=True)
 class _UnknownIndexRebuild:
     index: tuple[int, int]
     failures: tuple[_WakeSourceFailure, ...]
-    checkpoint: _WakePagePosition | None = None
-    following: _WakePagePosition | None = None
+    complete: bool = False
 
 
-# 同根重建沿原索引 EX 串行；登记只保留实际坏原件与未升格的扫描位置。
-_UNKNOWN_INDEX_REBUILDS: dict[str, _UnknownIndexRebuild] = {}
+# 同根重建沿原索引 EX 串行；弱值随会话根上下文一同释放，不常驻累积历史根。
+_UNKNOWN_INDEX_REBUILDS: weakref.WeakValueDictionary[str, _UnknownIndexRebuild] = weakref.WeakValueDictionary()
 # 保护上面登记表的进程内锁，只在判定/登记时短暂持有，不包住任何文件锁或重建IO。
 _UNKNOWN_INDEX_REBUILDS_LOCK = threading.Lock()
 
@@ -298,28 +299,17 @@ def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> N
                 _start_root_cursor(conn)
                 conn.execute("UPDATE metadata SET value='wake-task-locators.v2' WHERE key='schema'")
             return
-        sources = (storage.wake_queue_dir / "urgent", storage.wake_queue_dir / "normal", storage.wake_dedupe_dir)
-        if blocking:
-            with closing(_task_projection_sources(storage)) as original_paths:
-                legacy = next(original_paths, None) is not None
-        else:
-            # 每个目录最多取一个条目；无法证明源为空时由阻塞路径核实覆盖范围。
-            if coverage is not None:
-                return
-            for directory in sources:
-                try:
-                    with os.scandir(directory) as entries:
-                        if next(entries, None) is not None:
-                            return
-                except FileNotFoundError:
-                    continue
-            legacy = False
-        if coverage is None and not legacy:
-            _install_empty_task_index(storage, complete=True, blocking=blocking)
+        if coverage is None:
+            with closing(_wake_source_paths(storage)) as paths:
+                if next(paths, None) is None:
+                    _install_empty_task_index(storage, complete=True, blocking=blocking)
+                    return
+        if not blocking:
             return
         debt = _unknown_index_rebuild(storage) if coverage == "unknown" else None
-        if debt is not None and _same_failed_sources(debt.failures):
-            raise _incomplete_task_index(debt)
+        if debt is not None and debt.complete and _same_failed_sources(debt.failures):
+            fault = debt.failures[0].error
+            raise fault from fault.__cause__
         _rebuild_task_index_locked(storage)
 
 
@@ -332,36 +322,32 @@ def _wake_generation(path: Path) -> _WakeGeneration | None:
     return observed.st_dev, observed.st_ino, observed.st_mtime_ns, observed.st_ctime_ns, observed.st_size
 
 
-def _unknown_index_rebuild(storage) -> _UnknownIndexRebuild | None:
-    root = str(storage.root.resolve())
+def _unknown_index_rebuild(storage: ConversationStorage) -> _UnknownIndexRebuild | None:
     with _UNKNOWN_INDEX_REBUILDS_LOCK:
-        debt = _UNKNOWN_INDEX_REBUILDS.get(root)
+        debt = _UNKNOWN_INDEX_REBUILDS.get(str(storage.root.resolve()))
+        if debt is not None:
+            storage.__dict__["_wake_index_rebuild"] = debt
     observed = _wake_generation(storage.wake_task_index_path) if debt is not None else None
     return debt if observed is not None and observed[:2] == debt.index else None
 
 
-def _remember_index_rebuild(storage, failures=(), *, checkpoint=None, following=None):
+def _remember_index_rebuild(storage: ConversationStorage, failures=(), *, complete: bool = False) -> None:
     root = str(storage.root.resolve())
     index = _wake_generation(storage.wake_task_index_path) if failures else None
     with _UNKNOWN_INDEX_REBUILDS_LOCK:
-        if index is not None:
-            _UNKNOWN_INDEX_REBUILDS[root] = _UnknownIndexRebuild(index[:2], tuple(failures), checkpoint, following)
-        else:
+        if index is None:
+            storage.__dict__.pop("_wake_index_rebuild", None)
             _UNKNOWN_INDEX_REBUILDS.pop(root, None)
+            return
+        debt = _UnknownIndexRebuild(index[:2], tuple(failures), complete)
+        storage.__dict__["_wake_index_rebuild"] = debt
+        _UNKNOWN_INDEX_REBUILDS[root] = debt
 
 
-def _same_failed_sources(failures):
-    return all(failure.generation is not None and _wake_generation(failure.path) == failure.generation
-               for failure in failures)
-
-
-def _incomplete_task_index(debt):
-    if debt is not None:
-        fault = debt.failures[0]
-        return DataCorruptionError(f"task wake locator coverage is unknown: {fault.message}",
-                                   record_family="conversation.wake_publication",
-                                   invariant="complete_locator_coverage", record_key=fault.path.stem)
-    return DataCorruptionError("task wake locator coverage is unknown")
+def _same_failed_sources(failures) -> bool:
+    return bool(failures) and all(
+        f.generation is not None and _wake_generation(f.path) == f.generation
+        and all(_wake_generation(p) is None for p in f.error.missing) for f in failures)
 
 
 # LLM: _read_record把OS错误包装成DataCorruptionError；必须沿显式cause核实，不能只按外层类型永久节流。
@@ -376,8 +362,8 @@ def _invalid_task_index_source(error: BaseException) -> bool:
 
 def _note_failed_source(error: _WakeSourceError) -> _WakeSourceFailure:
     generation = _wake_generation(error.path) if _invalid_task_index_source(error) else None
-    _LOG.warning("WAKE_LOCATOR_SOURCE_UNREADABLE record=%s error=%s", error.path.stem, error)
-    return _WakeSourceFailure(error.path, generation, str(error))
+    _LOG.warning("%s", str(error))
+    return _WakeSourceFailure(error.path, generation, error)
 
 
 # LLM: 显式可写恢复边界，必须在普通task/index共享门外；complete仅点查metadata，unknown才按ownerSH→indexEX重建。
@@ -464,9 +450,9 @@ def settled_monitor_roots_unreferenced(storage, signal, *, should_yield):
         return False
 
 
-def _start_root_cursor(conn):
+def _start_root_cursor(conn, part: int = 0):
     conn.execute('CREATE TABLE root_upgrade (part INTEGER, cookie TEXT, generation TEXT)')
-    conn.execute("INSERT INTO root_upgrade VALUES(0,'','')")
+    conn.execute("INSERT INTO root_upgrade VALUES(?,'','')", (part,))
 
 
 def _install_empty_task_index(storage, *, complete, blocking):
@@ -511,8 +497,8 @@ def advance_root_wake_index(storage, limit, *, rebuild=False):
                 _create_root_locators(conn)
                 _start_root_cursor(conn)
                 conn.execute("UPDATE metadata SET value='wake-task-locators.v2' WHERE key='schema'")
-            ready, faults, checkpoint, following, error = _advance_root_page(storage, conn, directories, limit, debt)
-        _remember_index_rebuild(storage, faults, checkpoint=checkpoint, following=following)
+            ready, faults, complete, error = _advance_root_page(storage, conn, directories, limit, debt)
+        _remember_index_rebuild(storage, faults, complete=complete)
         if error is not None:
             raise error
         return ready
@@ -521,37 +507,31 @@ def advance_root_wake_index(storage, limit, *, rebuild=False):
 def _advance_root_page(storage, conn, directories, limit, debt):
     from ..io.bounded_directory import directory_generation, directory_page
 
-    checkpoint = tuple(conn.execute('SELECT part,cookie,generation FROM root_upgrade').fetchone())
-    position = checkpoint
-    faults = {}
-    if debt is not None and debt.checkpoint == checkpoint and debt.following is not None:
-        if debt.following[0] < len(directories):
-            position = debt.following
-            faults = {fault.path: fault for fault in debt.failures}
-        elif _same_failed_sources(debt.failures):
-            return False, debt.failures, checkpoint, debt.following, None
-    part, cookie, generation = position
+    raw_part, cookie, generation = conn.execute('SELECT part,cookie,generation FROM root_upgrade').fetchone()
+    tainted, part = raw_part < 0, (~raw_part if raw_part < 0 else raw_part)
+    if part >= len(directories):
+        if debt is not None and debt.complete and _same_failed_sources(debt.failures):
+            return False, debt.failures, True, None
+        tainted, part, cookie, generation = False, 0, '', ''
     directory = directories[part]
     current = directory_generation(directory)
     stamp = str(current)
     names, next_cookie, done = (directory_page(directory, cookie if generation == stamp else '', limit=limit)
                                 if current is not None else ((), '', True))
+    faults = {f.path: f for f in debt.failures} if (tainted and debt is not None) else {}
     page_failures, first_error = _project_wake_sources(
-        storage, conn, ((directory / name, part == 2) for name in names if name.endswith('.json')),
-    )
+        storage, conn, ((directory / name, part == 2) for name in names if name.endswith('.json')))
     faults.update(page_failures)
-    following = (part + int(done), '' if done else next_cookie, '' if done else stamp)
-    if faults:
-        # 先坏 urgent 后健康 normal 的实测中，原事务反复回滚同一页。坏页之后的正证可提交，
-        # 但耐久游标停在未证实的位置；重启从此复核，不可能用丢失的错误清单升格覆盖。
-        conn.execute("UPDATE metadata SET value='unknown' WHERE key='coverage' AND value<>'unknown'")
-        return False, tuple(faults.values()), checkpoint, following, first_error
-    if following[0] == len(directories):
+    tainted, next_part = tainted or bool(page_failures), part + int(done)
+    if not tainted and next_part == len(directories):
         conn.execute("UPDATE metadata SET value='complete' WHERE key='coverage'")
         conn.execute('DROP TABLE root_upgrade')
-        return True, (), None, None, None
-    conn.execute('UPDATE root_upgrade SET part=?,cookie=?,generation=?', following)
-    return False, (), None, None, None
+        return True, (), False, None
+    if tainted:
+        conn.execute("UPDATE metadata SET value='unknown' WHERE key='coverage' AND value<>'unknown'")
+    conn.execute('UPDATE root_upgrade SET part=?,cookie=?,generation=?',
+                 (~next_part if tainted else next_part, '' if done else next_cookie, '' if done else stamp))
+    return False, tuple(faults.values()), tainted and next_part == len(directories), first_error
 
 
 def root_wake_pending(storage, roots, ignore_id, limit):
@@ -733,20 +713,23 @@ def _stable_signal(signal: WakeSignal) -> dict[str, Any]:
 #   只换物理位置、不改发布语义：同键再发布仍返回原结案信号，不新开一代）；消费和结案都先落终态记录后删 pending，
 #   不能把交接误当信号丢失。结案记录顶层的 quarantine 键不是 WakeSignal 字段，不参与冻结内容对账。
 # 函数用途: 严格读回固定信号，保留合法的已消费或已结案事实并拒绝同 ID 的内容冲突。
+def _signal_install_paths(storage: ConversationStorage, frozen: WakeSignal) -> tuple[Path, ...]:
+    return (storage.wake_signal_path(frozen), storage.wake_handled_dir / f"{frozen.wake_signal_id}.json",
+            storage.wake_quarantine_path(frozen.wake_signal_id),
+            storage.wake_quarantine_archive_path(frozen.wake_signal_id))
+
+
 def _installed_signal(storage: ConversationStorage, frozen: WakeSignal) -> WakeSignal | None:
-    paths = (storage.wake_signal_path(frozen), storage.wake_handled_dir / f"{frozen.wake_signal_id}.json",
-             storage.wake_quarantine_path(frozen.wake_signal_id),
-             storage.wake_quarantine_archive_path(frozen.wake_signal_id))
-    for path in paths:
+    for path in _signal_install_paths(storage, frozen):
         payload = _read_record(path)
         if payload is None:
             continue
         try:
             existing = _signal(payload)
-            if _stable_signal(existing) != _stable_signal(frozen):
-                raise DataCorruptionError("wake publication signal conflicts with frozen content")
         except (ValueError, TypeError, DataCorruptionError) as exc:
             raise _WakeSourceError(path, exc) from exc
+        if _stable_signal(existing) != _stable_signal(frozen):
+            raise _WakeSourceError(path, "wake publication signal conflicts with frozen content")
         return existing
     return None
 
@@ -1092,10 +1075,12 @@ def task_responsibility_report(storage: ConversationStorage, thread_id: str, tas
             metadata = dict(connection.execute("SELECT key, value FROM metadata"))
             complete = metadata == {"schema": "wake-task-locators.v2", "coverage": "complete"}
             if not complete and metadata != {"schema": "wake-task-locators.v2", "coverage": "unknown"}:
-                raise _incomplete_task_index(None)
+                raise DataCorruptionError("task wake locator coverage is unknown")
             locators = connection.execute("SELECT wake_id, dedupe_key, urgency, receipt_required FROM locators "
                 "WHERE thread_id=? AND task_id=? ORDER BY wake_id", (thread_id, task_id)).fetchall()
-        error = None if complete else _incomplete_task_index(_unknown_index_rebuild(storage))
+        debt = None if complete else _unknown_index_rebuild(storage)
+        error = (None if complete else debt.failures[0].error if debt is not None
+                 else DataCorruptionError("task wake locator coverage is unknown"))
     except (OSError, ValueError, TypeError, sqlite3.Error, DataCorruptionError) as exc:
         return [], runtime_error_report(exc, context="conversation.wake_task_responsibility.read")
     rows = []
@@ -1111,8 +1096,7 @@ def task_responsibility_report(storage: ConversationStorage, thread_id: str, tas
                   if error is not None else None)
 
 
-# LLM: 仅由阻塞恢复调用；目录 I/O 失败不能被通配枚举当成空目录。
-def _task_projection_sources(storage: ConversationStorage):
+def _wake_source_paths(storage: ConversationStorage):
     for directory in (storage.wake_queue_dir / "urgent", storage.wake_queue_dir / "normal", storage.wake_dedupe_dir):
         try:
             entries = os.scandir(directory)
@@ -1125,34 +1109,36 @@ def _task_projection_sources(storage: ConversationStorage):
                     yield Path(entry.path), directory == storage.wake_dedupe_dir
 
 
+# LLM: 仅由阻塞恢复调用；目录 I/O 失败不能被通配枚举当成空目录。
+def _task_projection_sources(storage: ConversationStorage):
+    return _wake_source_paths(storage)
+
+
 def _projection_source(storage, path, *, receipt):
+    record = _read_record(path)
+    if record is None:
+        raise _WakeSourceError(path, "task wake record missing during rebuild")
     try:
-        return _projection_source_item(storage, path, receipt=receipt)
+        if not receipt:
+            signal = _signal(record)
+            if path.stem != signal.wake_signal_id:
+                raise _WakeSourceError(path, "task wake filename identity conflicts")
+        elif _is_retired_wake_receipt(record):
+            return None
+        else:
+            _, frozen = _frozen_pair(record, record.get("thread_id"), record.get("dedupe_key"))
+            if not (frozen.root_task_id or frozen.source_agent_id or session_task_identity(frozen)):
+                return None
+            signal = _installed_signal(storage, frozen)
+            if signal is None:
+                if record["phase"] != "prepared":
+                    msg = f"published task wake {frozen.wake_signal_id} is missing during rebuild"
+                    raise _WakeSourceError(path, msg, missing=_signal_install_paths(storage, frozen))
+                signal = frozen
     except _WakeSourceError:
         raise
     except (OSError, ValueError, TypeError, DataCorruptionError) as exc:
         raise _WakeSourceError(path, exc) from exc
-
-
-def _projection_source_item(storage, path, *, receipt):
-    record = _read_record(path)
-    if record is None:
-        raise DataCorruptionError("task wake record missing during rebuild")
-    if not receipt:
-        signal = _signal(record)
-        if path.stem != signal.wake_signal_id:
-            raise DataCorruptionError("task wake filename identity conflicts")
-    elif _is_retired_wake_receipt(record):
-        return None
-    else:
-        _, frozen = _frozen_pair(record, record.get("thread_id"), record.get("dedupe_key"))
-        if not (frozen.root_task_id or frozen.source_agent_id or session_task_identity(frozen)):
-            return None
-        signal = _installed_signal(storage, frozen)
-        if signal is None:
-            if record["phase"] != "prepared":
-                raise _WakeSourceError(storage.wake_signal_path(frozen), "published task wake is missing during rebuild")
-            signal = frozen
     if signal.status == "pending" and (signal.root_task_id or signal.source_agent_id or session_task_identity(signal)):
         required = receipt or bool(signal.dedupe_key and storage.wake_dedupe_path(signal.thread_id, signal.dedupe_key).is_file())
         return signal, required
@@ -1190,7 +1176,7 @@ def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
         with closing(open_budgeted_sqlite(temporary, timeout=5.0)) as connection, connection:
             faults, first_error = _project_wake_sources(storage, connection, _task_projection_sources(storage))
             if faults:
-                _start_root_cursor(connection)
+                _start_root_cursor(connection, ~3)
             else:
                 connection.execute("UPDATE metadata SET value='complete' WHERE key='coverage'")
     finally:
@@ -1201,6 +1187,6 @@ def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
-    _remember_index_rebuild(storage, faults.values())
+    _remember_index_rebuild(storage, faults.values(), complete=True)
     if first_error is not None:
         raise first_error

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import gc
 import json
 from collections import Counter
 from pathlib import Path
@@ -211,3 +212,159 @@ def test_closeout_yields_during_workspace_lookup_without_reusing_stale_absence(t
     )
     assert finished.cursor is None
     assert repo.get_task_run(task_run_id)["closed_at"] == 0
+
+
+def test_partial_maintenance_debt_does_not_suppress_blocking_full_recovery(tmp_path):
+    store, thread_id, (unreadable, healthy_a, healthy_b) = _signals(tmp_path)
+    failed_path = store.storage.wake_signal_path(unreadable)
+    saved = json.loads(failed_path.read_bytes())
+    failed_path.write_text("{", encoding="utf-8")
+
+    with pytest.raises(DataCorruptionError):
+        publication.advance_root_wake_index(store.storage, limit=4)
+    assert store.wakes.task_responsibility_report(thread_id, "healthy-a")[0] == []
+
+    with pytest.raises(DataCorruptionError):
+        store.wakes.recover_task_responsibility_index()
+    for task_id, healthy in (("healthy-a", healthy_a), ("healthy-b", healthy_b)):
+        refs, incomplete = store.wakes.task_responsibility_report(thread_id, task_id)
+        assert refs == [{"wake_signal_id": healthy.wake_signal_id, "phase": "published"}]
+        assert incomplete is not None
+
+    before = store.storage.wake_task_index_path.stat().st_ino
+    with pytest.raises(DataCorruptionError):
+        store.wakes.recover_task_responsibility_index()
+    assert store.storage.wake_task_index_path.stat().st_ino == before
+
+    publication.write_private_json_file_atomic(failed_path, saved)
+    store.wakes.recover_task_responsibility_index()
+    assert store.wakes.task_responsibility_report(thread_id, "broken") == (
+        [{"wake_signal_id": unreadable.wake_signal_id, "phase": "published"}], None,
+    )
+
+
+def test_long_tmpdir_preserves_error_code_record_key_errno_and_cause(tmp_path, monkeypatch):
+    long_root = tmp_path.joinpath(*(f"long_tmpdir_segment_{i:02d}" for i in range(10)))
+    store, thread_id, (unreadable, healthy_a, _) = _signals(long_root)
+    failed_path = store.storage.wake_signal_path(unreadable)
+    assert len(str(failed_path)) > 260
+    original = Path.read_text
+
+    io_problem = OSError(errno.EIO, "synthetic long-tmpdir io error", str(failed_path))
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            Path,
+            "read_text",
+            lambda path, *a, **kw: (_ for _ in ()).throw(io_problem) if path == failed_path else original(path, *a, **kw),
+        )
+        with pytest.raises(DataCorruptionError) as failed:
+            store.wakes.recover_task_responsibility_index()
+        assert failed.value.__cause__ is io_problem
+        assert str(failed.value).startswith("WAKE_LOCATOR_SOURCE_UNREADABLE ")
+        refs, incomplete = store.wakes.task_responsibility_report(thread_id, "healthy-a")
+        assert refs == [{"wake_signal_id": healthy_a.wake_signal_id, "phase": "published"}]
+        assert incomplete is not None
+        msg = incomplete["message"]
+        assert msg.startswith("WAKE_LOCATOR_SOURCE_UNREADABLE ")
+        assert unreadable.wake_signal_id in msg
+        assert f"[Errno {errno.EIO}]" in msg and "synthetic long-tmpdir io error" in msg
+
+    store.storage.wake_task_index_path.unlink()
+    parse_problem = json.JSONDecodeError("synthetic corrupt wake", "{", 1)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            Path,
+            "read_text",
+            lambda path, *a, **kw: (_ for _ in ()).throw(parse_problem) if path == failed_path else original(path, *a, **kw),
+        )
+        for _ in range(2):
+            with pytest.raises(DataCorruptionError) as failed:
+                store.wakes.recover_task_responsibility_index()
+            assert failed.value.__cause__ is parse_problem
+        _, incomplete = store.wakes.task_responsibility_report(thread_id, "healthy-a")
+        assert incomplete is not None
+        assert incomplete["message"].startswith("WAKE_LOCATOR_SOURCE_UNREADABLE ")
+        assert unreadable.wake_signal_id in incomplete["message"]
+        assert "synthetic corrupt wake" in incomplete["message"]
+
+
+def test_missing_published_signal_throttles_on_dedupe_receipt_and_recovers(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path / "conversations")
+    thread = store.threads.get_or_create({"canonical_user_id": "wake-dedupe-missing", "now": 10.0})
+    missing_sig = store.wakes.raise_signal({
+        "thread_id": thread.thread_id,
+        "reason": "session_task",
+        "urgency": "normal",
+        "dedupe_key": "session_task:missing-sig:dispatch",
+        "retain_handled": True,
+        "metadata": {"session_task_id": "missing-sig"},
+        "now": 20.0,
+    })
+    healthy_sig = store.wakes.raise_signal({
+        "thread_id": thread.thread_id,
+        "reason": "session_task",
+        "urgency": "normal",
+        "metadata": {"session_task_id": "healthy-sig"},
+        "now": 21.0,
+    })
+    signal_path = store.storage.wake_signal_path(missing_sig)
+    healthy_path = store.storage.wake_signal_path(healthy_sig)
+    dedupe_path = store.storage.wake_dedupe_path(thread.thread_id, "session_task:missing-sig:dispatch")
+    saved_bytes = signal_path.read_bytes()
+    signal_path.unlink()
+    store.storage.wake_task_index_path.unlink()
+
+    original = Path.read_text
+    healthy_reads = []
+
+    def count_healthy_reads(path, *args, **kwargs):
+        if path == healthy_path:
+            healthy_reads.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", count_healthy_reads)
+    with pytest.raises(DataCorruptionError) as failed:
+        store.wakes.recover_task_responsibility_index()
+    assert dedupe_path.stem in str(failed.value)
+    baseline_reads = len(healthy_reads)
+    assert baseline_reads >= 1
+
+    with pytest.raises(DataCorruptionError):
+        store.wakes.recover_task_responsibility_index()
+    assert publication.advance_root_wake_index(store.storage, limit=8) is False
+    assert publication.advance_root_wake_index(store.storage, limit=8) is False
+    assert len(healthy_reads) == baseline_reads
+
+    signal_path.write_bytes(saved_bytes)
+    store.wakes.recover_task_responsibility_index()
+    assert store.wakes.task_responsibility_report(thread.thread_id, "missing-sig") == (
+        [{"wake_signal_id": missing_sig.wake_signal_id, "phase": "published"}], None,
+    )
+
+
+def test_cold_rebuild_skips_first_maintenance_rescan_and_releases_with_root(tmp_path, monkeypatch):
+    def make_ephemeral_debt():
+        store, _thread_id, (unreadable, _a, _b) = _signals(tmp_path / "ephemeral")
+        root_key = str(store.storage.root.resolve())
+        failed_path = store.storage.wake_signal_path(unreadable)
+        failed_path.write_text("{", encoding="utf-8")
+        with pytest.raises(DataCorruptionError):
+            store.wakes.recover_task_responsibility_index()
+
+        original = Path.read_text
+        maintenance_reads = []
+
+        def track_reads(path, *args, **kwargs):
+            maintenance_reads.append(path)
+            return original(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_text", track_reads)
+            assert publication.advance_root_wake_index(store.storage, limit=8) is False
+        assert maintenance_reads == []
+        assert root_key in publication._UNKNOWN_INDEX_REBUILDS
+        return root_key
+
+    key = make_ephemeral_debt()
+    gc.collect()
+    assert key not in publication._UNKNOWN_INDEX_REBUILDS
