@@ -19,11 +19,12 @@ import os
 import sqlite3
 import stat
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import date
 from pathlib import Path
 
 from ..common.nofollow_fs import open_directory_beneath
+from ..common.tool_output_paths import RunPackReadError, check_tool_output_index_deadline
 
 # 运行工作区在热路径上导入本模块（run_workspace）：owner_state、月段与 SQLite 模块只在真要读写包时才导入。
 
@@ -61,7 +62,10 @@ _LATEST = ("SELECT revision FROM segment_lookup WHERE scope=? AND kind=? AND id=
 _HAS = "SELECT 1 FROM segment_lookup WHERE scope=? AND kind=? AND id=? AND revision=?"
 _UNITS = "SELECT DISTINCT id FROM segment_lookup WHERE scope=? AND kind=? AND id GLOB ?"
 _PACKED_TOOL_INDEXES = (
-    "SELECT DISTINCT id FROM segment_lookup WHERE scope=? AND kind=? AND id GLOB ? ORDER BY id"
+    "SELECT DISTINCT m.id FROM segment_lookup AS m "
+    "WHERE m.scope=? AND m.kind=? AND m.id GLOB ? AND m.id > ? "
+    "AND EXISTS (SELECT 1 FROM segment_lookup AS u WHERE u.scope=m.scope AND u.kind=m.kind "
+    "AND u.id=? || substr(m.id, 1, length(m.id) - ?)) ORDER BY m.id"
 )
 
 
@@ -214,31 +218,84 @@ class _Snapshot:
             raise ValueError("segment_payload_mismatch: digest")
         return payload, meta[0], meta[1]
 
+    def read_payload(self, path, relative, member):
+        try:
+            result = self.member(relative, member)
+        except _read_errors() as exc:
+            return _unreadable(exc, path)
+        return result[0] if result is not None else None
+
+    def get(self, path):
+        located = _locate(path)
+        if located is None or located[0] != self.owner_root or not located[2]:
+            return None
+        return self.read_payload(path, located[1], located[2])
+
+    def tool_output_indexes(self, after):
+        suffix = "/" + _TOOL_INDEX_MEMBER
+        try:
+            for (key,) in self.db.execute(
+                _PACKED_TOOL_INDEXES,
+                (self.scope, RUN_DIR_STREAM, f"runs/*/*/{_TOOL_INDEX_MEMBER}", after, _UNIT_PREFIX, len(suffix)),
+            ):
+                check_tool_output_index_deadline()
+                parts = key[:-len(suffix)].split("/")
+                if len(parts) != 3 or parts[0] != "runs" or not _day(parts[1]) or not _key(parts[2]):
+                    yield key, None, None
+                    continue
+                run_root = self.owner_root.joinpath(*parts)
+                path = run_root / _TOOL_INDEX_MEMBER
+                try:
+                    run_root.lstat()
+                except FileNotFoundError:
+                    yield key, path, None
+                except OSError as exc:
+                    yield key, path, _unreadable(exc, path)
+                else:
+                    yield key, None, None
+        except sqlite3.Error as exc:
+            raise _unreadable(exc, self.owner_root / "runs") from exc
+
 
 def _unreadable(exc, path):
-    return OSError(errno.EIO, f"RUN_DIR_PACKED_UNREADABLE: {type(exc).__name__}", str(path))
+    error = RunPackReadError(errno.EIO, f"RUN_DIR_PACKED_UNREADABLE: {type(exc).__name__}: {exc}", str(path))
+    error.__cause__ = exc
+    return error
+
+
+@contextmanager
+def _packed_run_snapshot(owner: Path):
+    """读取一页时共享一个快照；只有成功退出才确认这页。"""
+    with ExitStack() as stack:
+        try:
+            snapshot = _Snapshot(owner, stack) if _stream_present(owner) else None
+        except _read_errors() as exc:
+            raise _unreadable(exc, owner / "runs") from exc
+        yield snapshot
+        try:
+            stack.close()
+        except _read_errors() as exc:
+            raise _unreadable(exc, owner / "runs") from exc
 
 
 def read_packed_run_files(paths) -> dict[Path, bytes]:
-    """原件缺失的运行文件从本户最新发表的整目录清单读回；只返回找到的。打包件坏抛 OSError。
-
-    本户从没打包过运行目录时只多一次 stat，不开 owner_state。"""
+    """只返回找到的成员；严格读者仍在首个归档错误处失败。"""
     groups: dict[Path, list[tuple[Path, str, str]]] = {}
     for path in map(Path, paths):
         located = _locate(path)
-        if located is not None and located[2] and _stream_present(located[0]):
+        if located is not None and located[2]:
             groups.setdefault(located[0], []).append((path, located[1], located[2]))
     found: dict[Path, bytes] = {}
     for owner, items in groups.items():
-        try:
-            with ExitStack() as stack:
-                snapshot = _Snapshot(owner, stack)
-                for path, relative, member in items:
-                    read = snapshot.member(relative, member)
-                    if read is not None:
-                        found[path] = read[0]
-        except _read_errors() as exc:
-            raise _unreadable(exc, items[0][0]) from exc
+        with _packed_run_snapshot(owner) as snapshot:
+            if snapshot is None:
+                continue
+            for path, relative, member in items:
+                result = snapshot.read_payload(path, relative, member)
+                if isinstance(result, OSError):
+                    raise result
+                if result is not None:
+                    found[path] = result
     return found
 
 
@@ -316,37 +373,23 @@ def packed_run_roots(owner_home: str | Path, day: str | None = None) -> list[Pat
     return list(_roots_from_rows(owner, _unit_rows(owner, day)))
 
 
-def packed_run_tool_output_index_paths(owner_home: str | Path) -> tuple[Path, ...]:
-    """返回本户已发表整目录包中含 work/blobs/tool_outputs/index.jsonl 的规范路径（原目录仍在时跳过）。"""
-    owner = Path(owner_home).expanduser().resolve(strict=False)
-    if not _stream_present(owner):
+def _collect_tool_output_indexes(snapshot):
+    if snapshot is None:
         return ()
-    suffix = "/" + _TOOL_INDEX_MEMBER
-    pattern = f"runs/*/*/{_TOOL_INDEX_MEMBER}"
-    try:
-        with ExitStack() as stack:
-            snapshot = _Snapshot(owner, stack)
-            rows = snapshot.db.execute(
-                _PACKED_TOOL_INDEXES, (snapshot.scope, RUN_DIR_STREAM, pattern)
-            ).fetchall()
-            paths: list[Path] = []
-            for (member_id,) in rows:
-                if not member_id.endswith(suffix):
-                    continue
-                relative = member_id[:-len(suffix)]
-                parts = relative.split("/")
-                if len(parts) != 3 or parts[0] != "runs" or not _day(parts[1]) or not _key(parts[2]):
-                    continue
-                run_root = owner.joinpath(*parts)
-                if os.path.lexists(run_root):
-                    continue
-                if snapshot.db.execute(
-                    _LATEST, (snapshot.scope, RUN_DIR_STREAM, _UNIT_PREFIX + relative)
-                ).fetchone() is not None:
-                    paths.append(owner.joinpath(*member_id.split("/")))
-            return tuple(paths)
-    except _read_errors() as exc:
-        raise _unreadable(exc, owner / "runs") from exc
+    paths = []
+    for _, path, error in snapshot.tool_output_indexes(""):
+        if error is not None:
+            raise error
+        if path is not None:
+            paths.append(path)
+    return tuple(paths)
+
+
+def packed_run_tool_output_index_paths(owner_home: str | Path, *, read_page=_collect_tool_output_indexes):
+    """在同一户的快照内读已发表工具索引，默认返回全部规范路径；前台读者只消费当前页。"""
+    owner = Path(owner_home).expanduser().resolve(strict=False)
+    with _packed_run_snapshot(owner) as snapshot:
+        return read_page(snapshot)
 
 
 def packed_run_state_paths(owner_home: str | Path, day: str | None, loose: set[Path] | None, *,

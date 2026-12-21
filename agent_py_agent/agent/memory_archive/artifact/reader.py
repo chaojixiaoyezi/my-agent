@@ -39,15 +39,17 @@ from ...common.tool_output_paths import (
     TOOL_OUTPUT_INDEX_LOOKUP_MAX_CURSORS,
     TOOL_OUTPUT_SEALED_MANIFEST_NAME,
     TOOL_OUTPUT_SEALED_SEGMENT_RE,
+    RunPackReadError,
     ToolOutputIndexLookupTimeout,
     check_tool_output_index_deadline,
+    historical_tool_output_index_paths,
     revalidate_historical_tool_output_index_paths,
     sealed_tool_output_index_digests_in,
     sealed_tool_output_index_paths_in,
 )
 from ...settings.defaults import DEFAULT_TOOL_ARTIFACT_INDEX_LOOKUP_TIMEOUT_MS
+from ...user_space import packed_run_tool_output_index_paths
 from ...user_space.tool_output_index import (
-    historical_tool_output_index_paths,
     iter_decoded_tool_index_objects,
     tool_output_index_paths_for_lookup,
 )
@@ -251,6 +253,9 @@ class _ArtifactSourceScan:
         self.owner_validation_position = 0
         self.history_position = 0
         self.history = None
+        self.packed_after = ""
+        self.packed_done = False
+        self.packed_paths = set()
         self.validation_position = 0
         self.ordered_paths = None
         self.source_positions = None
@@ -280,15 +285,15 @@ class _ArtifactSourceScan:
 
     def refresh(self, root, trusted_root, path, *, packed_map=None, packed_error=""):
         check_tool_output_index_deadline()
-        before = _index_path_generation(path)
         digest = self.owner_digests.get(path)
+        if packed_error and _is_under_allowed_root(path, root):
+            self.records.pop(path, None)
+            self.errors[path] = str(packed_error)
+            self.observations[path] = (None, digest)
+            return
+        before = _index_path_generation(path)
         observation = (before, digest)
         if self.observations.get(path) == observation:
-            return
-        if before is None and packed_error and _is_under_allowed_root(path, root):
-            self.records.pop(path, None)
-            self.errors[path] = packed_error
-            self.observations[path] = observation
             return
         query = replace(self.query, open_errors=[])
         rows = (
@@ -316,31 +321,44 @@ class _ArtifactSourceScan:
             self.errors.pop(path, None)
         self.observations[path] = observation
 
-    def scan(self, root, trusted_root, paths, position_name):
+    def scan(self, root, trusted_root, paths, position_name, *, packed_map=None):
         position = getattr(self, position_name)
-        packed_map = None
-        packed_error = ""
-        missing = [
-            paths[idx]
-            for idx in range(position, len(paths))
-            if self.observations.get(paths[idx]) != (None, self.owner_digests.get(paths[idx]))
-            and _is_under_allowed_root(paths[idx], root)
-            and not os.path.lexists(paths[idx])
-        ]
-        if missing:
-            from ...user_space import read_packed_run_files
-
-            try:
-                packed_map = read_packed_run_files(missing)
-            except OSError as exc:
-                packed_error = f"{type(exc).__name__}: {exc}"
         while position < len(paths):
-            self.refresh(
-                root, trusted_root, paths[position],
-                packed_map=packed_map, packed_error=packed_error,
-            )
+            self.refresh(root, trusted_root, paths[position], packed_map=packed_map)
             position += 1
             setattr(self, position_name, position)
+
+    def scan_history(self, root, trusted_root):
+        if self.history_position == len(self.history) and self.packed_done:
+            return
+
+        def read_page(snapshot):
+            try:
+                self.scan(root, trusted_root, self.history, "history_position", packed_map=snapshot or {})
+                if snapshot is not None and not self.packed_done:
+                    for key, path, error in snapshot.tool_output_indexes(self.packed_after):
+                        if path is not None:
+                            self.refresh(root, trusted_root, path, packed_map=snapshot, packed_error=error)
+                            self.packed_paths.add(path)
+                        self.packed_after = key
+                self.packed_done = True
+            except ToolOutputIndexLookupTimeout as exc:
+                # 截止只提交已看完的前缀；先正常退出快照核验户身份，再把原游标交给下一次查找。
+                return exc
+            return None
+
+        deferred = packed_run_tool_output_index_paths(root, read_page=read_page)
+        if deferred is not None:
+            raise deferred
+
+    def restart_packed(self):
+        for path in self.packed_paths:
+            self.observations.pop(path, None)
+            self.records.pop(path, None)
+            self.errors.pop(path, None)
+        self.packed_after = ""
+        self.packed_done = False
+        self.packed_paths.clear()
 
     def validate(self, root, trusted_root):
         self.scan(root, trusted_root, self.owner_paths, "owner_validation_position")
@@ -373,6 +391,9 @@ def _resume_artifact_source_scan(key, artifact_ref):
     try:
         yield scan
     except (ToolOutputIndexLookupTimeout, _ArtifactIndexDeferred):
+        raise
+    except RunPackReadError:
+        _discard_artifact_source_scan(key, scan)
         raise
     else:
         _discard_artifact_source_scan(key, scan)
@@ -432,21 +453,21 @@ def _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, art
                 scan.errors.pop(primary, None)
                 scan.observations[primary] = primary_before, None
                 absent_binding = binding
-        scan.scan(root, trusted_root, scan.history, "history_position")
-        if scan.ordered_paths is None:
-            scan.source_positions = {
-                path: i for i, path in enumerate(dict.fromkeys((*scan.owner_paths, primary, *scan.history)))
-            }
-            scan.ordered_paths = tuple(scan.source_positions)
+        scan.scan_history(root, trusted_root)
         scan.validate(root, trusted_root)
         refreshed = revalidate_historical_tool_output_index_paths(scan.history)
         if refreshed is not scan.history:
-            changed = refreshed != scan.history
             scan.history = refreshed
-            if changed:
-                scan.history_position = scan.validation_position = 0
-                scan.ordered_paths = None
-                raise ToolOutputIndexLookupTimeout
+            scan.history_position = scan.validation_position = 0
+            scan.restart_packed()
+            scan.ordered_paths = None
+            raise ToolOutputIndexLookupTimeout
+        if scan.ordered_paths is None:
+            history = scan.history.merge_packed(scan.packed_paths)
+            scan.source_positions = {
+                path: i for i, path in enumerate(dict.fromkeys((*scan.owner_paths, primary, *history)))
+            }
+            scan.ordered_paths = tuple(scan.source_positions)
         scan.refresh(root, trusted_root, primary)
         for path in tuple(scan.records):
             if path in scan.source_positions:
@@ -459,9 +480,11 @@ def _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, art
         matching_paths = sorted(scan.records.keys() & scan.source_positions.keys(), key=scan.source_positions.__getitem__)
         records = [candidate for path in matching_paths for candidate in scan.records[path]]
         record = _select_index_record(records, scan.query, request)
-        error = "" if record is not None else (
-            next(iter(scan.errors.values())) if scan.errors else _verify_trusted_artifact_root(trusted_root)
-        )
+        error = ""
+        if record is None:
+            failed = scan.errors.keys() & scan.source_positions.keys()
+            error = (scan.errors[min(failed, key=scan.source_positions.__getitem__)] if failed
+                     else _verify_trusted_artifact_root(trusted_root))
         if (record is not None or scan.ordered_paths != (primary,)
                 or (absent_binding is not None and (absent_binding.generation, None) != scan.observations.get(primary))):
             absent_binding = None
@@ -538,6 +561,8 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
             dict(record) if record is not None else None,
             read_error=read_error, primary_binding=absent_binding,
         )
+    except RunPackReadError as exc:
+        return PreparedToolOutputArtifactRead(request, root, artifact_ref, (), None, read_error=str(exc))
     except (ToolOutputIndexLookupTimeout, _ArtifactIndexDeferred) as exc:
         if isinstance(exc, ToolOutputIndexLookupTimeout):
             exc = _ArtifactIndexDeferred("lookup_incomplete", "前台索引发现或核验超过时间额度", resumable=True)
@@ -1410,7 +1435,7 @@ class _ArtifactIndexSource:
 def _index_records(
     index_path: Path, query: _ArtifactIndexQuery | None = None, *,
     root: Path | None = None, trusted_root: Path | None = None,
-    packed_map: dict[Path, bytes] | None = None,
+    packed_map=None,
 ) -> list[_ArtifactIndexCandidate]:
     source = _ArtifactIndexSource(trusted_root or root, index_path, index_path.relative_to(root).parts) if root is not None else index_path
     if query is None:
@@ -1419,6 +1444,9 @@ def _index_records(
     records: list[_ArtifactIndexCandidate] = []
     if packed_map is not None:
         packed = packed_map.get(index_path)
+        if isinstance(packed, RunPackReadError):
+            query.open_errors.append(str(packed))
+            return []
         if packed is None:
             return []
         for _, record in iter_decoded_tool_index_objects(_OpenArtifactIndex(io.BytesIO(packed))):
