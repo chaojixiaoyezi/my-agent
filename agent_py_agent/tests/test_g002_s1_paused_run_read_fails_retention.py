@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,7 +50,8 @@ def test_run_packed_across_pin_slice_boundary_defers_once_and_heals_next_pass(en
     settled_roots = [_run(env, idx)[1] for idx in range(4)]
 
     cfg = SimpleNamespace(retention_scan_slice_ms=60_000)
-    pass1_start = (NOW + timedelta(days=1, minutes=1)).timestamp()
+    # CI 在 23 点起跑时，原先向后约 26 小时跨过两天，页首日跳过运行；两小时已过一小时结算宽限。
+    pass1_start = time.time() + timedelta(hours=2).total_seconds()
     pass1_results = []
     for step in range(32):
         res = owner_maintenance.run_owner_retention_if_due(
