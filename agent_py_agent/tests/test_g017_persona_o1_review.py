@@ -15,6 +15,7 @@ from agent_py_agent.agent.path_access_policy import (
     AgentsSourceProtectionError,
     PathAccessDecision,
     PathAccessPolicy,
+    _current_persona_owner_memo,
     _persona_home_write_decision,
     _persona_owner_homes,
     persona_write_decision,
@@ -172,7 +173,7 @@ def test_g017_06_configured_owners_with_in_home_sources_do_not_cause_on_syscalls
 
 def test_g017_07_hardlinked_ordinary_file_write_cost_does_not_grow_with_owner_count(tmp_path):
     """问题 7 (path_access_policy.py:397,697,751-761): 写任意多硬链接普通业务文件时 _hardlinked_host_file 仍扫全部用户，代价 O(N)。"""
-    samples = {}
+    fixtures = {}
     for count in (1, 20, 100):
         root = (tmp_path / f"hl_{count}/store").resolve()
         main, _ = _home_fixture(root, count)
@@ -181,13 +182,42 @@ def test_g017_07_hardlinked_ordinary_file_write_cost_does_not_grow_with_owner_co
         outside.mkdir()
         linked_file = outside / "linked-business.txt"
         os.link(main / "workspace/existing.txt", linked_file)
+        fixtures[count] = (root, main, admin, outside, linked_file)
 
+    samples = {}
+    for count, (root, _main, admin, _outside, linked_file) in fixtures.items():
+        # 先在刚建完目录时预热一次（Linux 上可能仍落在粗时钟同刻度内），再等布局离开当前粗时钟刻度后直接测下一次：
+        # 验证第一次 check_write 内部 memo 换代不会让后续已过刻度的调用退化回 O(N)。
         assert admin.check_write(linked_file).allowed
+        while _current_persona_owner_memo(root).recent_directories():
+            pass
         decision, counts = _count(admin.check_write, linked_file)
         assert decision.allowed
         samples[count] = counts
 
     assert samples[1] == samples[20] == samples[100], f"syscalls grew with N: {samples}"
+
+    # 补充断言：布局容器确实刚改过（新增 owner 及其硬链接宿主状态文件）时，必须重查该容器一次并拦住硬链接写入；
+    # 重查完成且离开当前粗时钟刻度后，再次检查普通硬链接业务文件回到同一 O(1) 热态计数。
+    root_20, _main_20, admin_20, outside_20, linked_20 = fixtures[20]
+    added_owner = root_20 / "owners/providers/feishu/users/person99999"
+    (added_owner / "persona").mkdir(parents=True)
+    (added_owner / "SOUL.md").write_bytes(b"Synthetic persona\n")
+    host_state = added_owner / "permissions.json"
+    host_state.write_bytes(b"{}\n")
+    linked_host = outside_20 / "linked-permissions.json"
+    os.link(host_state, linked_host)
+
+    blocked, recheck_counts = _count(admin_20.check_write, linked_host)
+    assert not blocked.allowed and blocked.code == "PATH_HOST_STATE_WRITE_BLOCKED"
+    assert recheck_counts[1] > samples[20][1], (recheck_counts, samples[20])
+
+    while _current_persona_owner_memo(root_20).recent_directories():
+        pass
+    assert admin_20.check_write(linked_20).allowed
+    settled_decision, settled_counts = _count(admin_20.check_write, linked_20)
+    assert settled_decision.allowed
+    assert settled_counts == samples[20], (settled_counts, samples[20])
 
 
 def test_g017_09_owner_segment_named_owners_invalidates_memo_on_source_change(tmp_path):
