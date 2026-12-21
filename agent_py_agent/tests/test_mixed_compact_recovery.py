@@ -213,7 +213,10 @@ def test_preflight_mixed_recovery_reaches_healthy_target_with_retired_runtime_fa
     assert len(summary_wires) == 1
     assert "a" * 415000 in summary_requests[0] and "b" * 300000 in summary_requests[0]
     from agent_py_agent.tests.test_transcript_compact_prefix import _blocks
-    assert _blocks(summary_wires[0])[:-1] == _blocks({"messages": json.loads(summary_requests[0])})
+    wire_blocks = _blocks(summary_wires[0])
+    # d1296acfc 起收起的工具目录作为首个用户块随请求发出，摘要请求的逻辑消息不含它。
+    assert wire_blocks[0][0] == "user" and "tool_search" in wire_blocks[0][1]["text"]
+    assert wire_blocks[1:-1] == _blocks({"messages": json.loads(summary_requests[0])})
     assert "最新状态" not in json.dumps(summary_wires[0], ensure_ascii=False)
     assert "最新状态" in json.dumps(business[0], ensure_ascii=False)
     committed = store.threads.require(thread.thread_id)
