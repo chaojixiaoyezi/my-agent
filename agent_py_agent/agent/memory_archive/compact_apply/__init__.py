@@ -41,7 +41,7 @@ from ...common.nofollow_fs import (
     _supports_dir_fd,
     open_readonly_file_beneath,
 )
-from ...common.tool_output_paths import tool_output_index_paths_for_lookup
+from ...common.tool_output_paths import RunPackReadError, tool_output_index_paths_for_lookup
 from ...common.value_parsing import sequence_strings
 from ..compact import MemoryCompactPlanOptions, build_memory_compact_plan
 from ..compact_context_bundle import (
@@ -76,10 +76,11 @@ COMPACT_APPLY_LEDGER_SCHEMA = RuntimeMemorySchemaOptions("compact_apply_ledger")
 COMPACT_RESTORE_REFS_SCHEMA = RuntimeMemorySchemaOptions("compact_apply_restore_refs")
 COMPACT_SELF_CHECK_SCHEMA = RuntimeMemorySchemaOptions("compact_apply_self_check")
 COMPACT_SELF_CHECK_FAILURE_SCHEMA = RuntimeMemorySchemaOptions("compact_apply_self_check_failure")
+COMPACT_TOOL_INDEX_INCOMPLETE = "COMPACT_TOOL_INDEX_INCOMPLETE"
 
 
 class IncompleteCompactSources(ValueError):
-    """自动来源缺失或原窗口失效；不得改读历史前缀获得完整性。"""
+    """来源未核实或原窗口失效；不得把已有片段当完整来源。"""
 
     def __init__(self, reason: str, *, source_error: dict[str, Any] | None = None) -> None:
         super().__init__(reason)
@@ -571,8 +572,22 @@ def _source_refs(plan: dict[str, Any], *, index_paths: Sequence[Path] | None = N
             raise IncompleteCompactSources("missing_tool_index_window")
         index_paths = tool_output_index_paths_for_lookup(plan["workspace_root"], index_paths=index_paths)
         before = _validate_tool_index_window(Path(plan["workspace_root"]), index_paths, marks)
-    tools = tool_source_refs(plan["workspace_root"], plan["scope"], index_paths=index_paths,
-                             marks=marks, modified_since_ns=modified_since_ns)
+    try:
+        tools = tool_source_refs(plan["workspace_root"], plan["scope"], index_paths=index_paths,
+                                 marks=marks, modified_since_ns=modified_since_ns)
+    except RunPackReadError as exc:
+        original = exc.__cause__ or exc
+        path = Path(exc.filename)
+        root = Path(plan["workspace_root"]).expanduser().resolve(strict=False)
+        relative = path.relative_to(root).as_posix() if path.is_relative_to(root) else path.name
+        error = {
+            "error_code": COMPACT_TOOL_INDEX_INCOMPLETE, "path": relative,
+            "error_type": type(original).__name__, "errno": original.errno if isinstance(original, OSError) else None,
+            "reason": (original.strerror or str(original)) if isinstance(original, OSError) else str(original),
+            "effect_outcome": "not_started",
+        }
+        raise IncompleteCompactSources(f"{error['error_code']}: {relative}: {error['reason']}",
+                                       source_error=error) from exc
     if automatic:
         _validate_tool_index_window(Path(plan["workspace_root"]), index_paths, before)
     return {

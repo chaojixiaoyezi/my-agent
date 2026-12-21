@@ -13,7 +13,12 @@ import json
 
 from ..agent.agent_core.runtime.owner_roots import runtime_owner_root
 from ..agent.memory_archive.compact import MemoryCompactPlanOptions, build_memory_compact_plan
-from ..agent.memory_archive.compact_apply import MemoryCompactApplyOptions, apply_memory_compact
+from ..agent.memory_archive.compact_apply import (
+    COMPACT_TOOL_INDEX_INCOMPLETE,
+    IncompleteCompactSources,
+    MemoryCompactApplyOptions,
+    apply_memory_compact,
+)
 from ..agent.user_space.context_bundle import latest_main_context_bundle_path
 from .common import make_agent
 
@@ -32,14 +37,27 @@ def cmd_memory_compact(args) -> int:
 
 def _cmd_memory_compact_apply(args) -> int:
     agent = make_agent(args)
-    result = apply_memory_compact(
-        _compact_root(agent),
-        MemoryCompactApplyOptions(
-            plan_options=_options_from_args(args, agent=agent),
-            main_context_bundle_ref=_main_context_bundle_ref_for_args(args, agent),
-            main_context_bundle_ref_explicit=bool(getattr(args, "main_context_bundle_ref", "") or ""),
-        ),
-    )
+    try:
+        result = apply_memory_compact(
+            _compact_root(agent),
+            MemoryCompactApplyOptions(
+                plan_options=_options_from_args(args, agent=agent),
+                main_context_bundle_ref=_main_context_bundle_ref_for_args(args, agent),
+                main_context_bundle_ref_explicit=bool(getattr(args, "main_context_bundle_ref", "") or ""),
+            ),
+        )
+    except IncompleteCompactSources as exc:
+        issue = exc.source_error
+        if issue is None or issue.get("error_code") != COMPACT_TOOL_INDEX_INCOMPLETE:
+            raise
+        result = {"ok": False, "compact_status": "blocked_incomplete_sources", "content_preserved": True,
+                  "source_load_errors": [issue]}
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+        else:
+            print("compact_status=blocked_incomplete_sources")
+            _print_json_line("source_error", issue)
+        return 2
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
         return 0 if result["ok"] else 2

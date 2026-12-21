@@ -172,7 +172,7 @@ _ARTIFACT_INDEX_RETRY_AFTER_MS = 250
 
 
 class _ArtifactIndexDeferred(Exception):
-    def __init__(self, state: str, reason: str, *, resumable: bool = False) -> None:
+    def __init__(self, state: str, reason: str, *, resumable: bool = False, legacy_path: bool = False) -> None:
         self.state = state
         self.retry_after_ms = _ARTIFACT_INDEX_RETRY_AFTER_MS if resumable or state in {"initializing", "saturated"} else None
         action = (
@@ -181,6 +181,8 @@ class _ArtifactIndexDeferred(Exception):
             if self.retry_after_ms is not None
             else "使用原始完整逻辑 artifact_ref 或直接读取已授权的原始来源，勿原样盲重试。"
         )
+        if legacy_path and self.retry_after_ms is not None:
+            action = f"至少等待 {self.retry_after_ms} 毫秒，用原已登记引用继续查找一次，不要并行重试。"
         super().__init__(f"工具产物索引覆盖未确认（{state}，{reason}），本次未读取正文，未消耗正文字符额度。{action}")
 
 
@@ -239,9 +241,9 @@ def _verify_trusted_artifact_root(trusted_root: Path) -> str:
 class _ArtifactSourceScan:
     """仅在原索引代次内续扫，完成前不交付任何候选。"""
 
-    def __init__(self, artifact_ref):
+    def __init__(self, query):
         self.lock = threading.Lock()
-        self.query = _ArtifactIndexQuery(artifact_ref, None)
+        self.query = query
         self.observations = {}
         self.records = {}
         self.errors = {}
@@ -377,11 +379,11 @@ def _index_path_generation(path):
 
 
 @contextmanager
-def _resume_artifact_source_scan(key, artifact_ref):
+def _resume_artifact_source_scan(key, query):
     with _ARTIFACT_SOURCE_SCANS_LOCK:
         scan = _ARTIFACT_SOURCE_SCANS.get(key)
         if scan is None:
-            scan = _ArtifactSourceScan(artifact_ref)
+            scan = _ArtifactSourceScan(query)
             _ARTIFACT_SOURCE_SCANS[key] = scan
         _ARTIFACT_SOURCE_SCANS.move_to_end(key)
         if len(_ARTIFACT_SOURCE_SCANS) > TOOL_OUTPUT_INDEX_LOOKUP_MAX_CURSORS:
@@ -407,7 +409,7 @@ def _discard_artifact_source_scan(key, scan):
             _ARTIFACT_SOURCE_SCANS.pop(key)
 
 
-def _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, artifact_ref):
+def _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, artifact_ref, *, query=None):
     directory = primary.parent
     manifest = directory / TOOL_OUTPUT_SEALED_MANIFEST_NAME
 
@@ -422,8 +424,9 @@ def _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, art
         return _index_path_generation(manifest), (_index_path_generation(primary) or ())[:2]
 
     generations = generations_now()
-    key = trusted_root, root, artifact_ref, generations
-    with _resume_artifact_source_scan(key, artifact_ref) as scan:
+    query = _ArtifactIndexQuery(artifact_ref, None) if query is None else query
+    key = trusted_root, root, artifact_ref, query.resolved_ref, query.physical_only, generations
+    with _resume_artifact_source_scan(key, query) as scan:
         witness = owner_witness_now()
         if scan.owner_witness != witness:
             sealed = sealed_tool_output_index_digests_in(directory, trusted_root=trusted_root)
@@ -493,6 +496,19 @@ def _scan_exact_artifact_sources(root, trusted_root, primary, hint, request, art
         )
 
 
+def _legacy_paged_artifact_query(artifact_ref):
+    path = _safe_expanduser(Path(artifact_ref))
+    if artifact_ref.endswith(".blob"):
+        if not path.is_absolute():
+            # 相对 .blob 也可能是字面 call_id，旧双重匹配不接入单查询游标。
+            return None
+        lookup = f"{artifact_ref[:-5]}.json"
+        return _ArtifactIndexQuery(lookup, _safe_expanduser(Path(lookup)).resolve(strict=False), physical_only=True)
+    if not (path.is_absolute() or _looks_like_path(artifact_ref)):
+        return None
+    return _ArtifactIndexQuery(artifact_ref, path.resolve(strict=False))
+
+
 # LLM: 主根完整 scoped 引用优先核验。短引用只查当前归档，历史身份不明时要求完整引用；其他回退共享前台截止时间。
 # 函数用途: 为预算和读取生成同一次计划，主根精确命中时不展开历史目录。
 def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) -> PreparedToolOutputArtifactRead:
@@ -502,6 +518,8 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
         return PreparedToolOutputArtifactRead(request, root, "", (), None)
     token = _PREPARE_INDEX_READ.set(())
     deadline_token = TOOL_OUTPUT_INDEX_DEADLINE.set(time.monotonic() + request.index_lookup_timeout_ms / 1000)
+    legacy_path = False
+    resumable = True
     try:
         primary = root / "blobs" / "tool_outputs" / "index.jsonl"
         trusted_root = Path(request.root).expanduser()
@@ -531,9 +549,15 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
                 return plan
             # 相对物理路径沿旧读取口回退，同时复用已经核查的历史路径。
             paths = plan.index_paths
+            resumable = False
         elif short_literal:
             paths = (*sealed_tool_output_index_paths_in(primary.parent, trusted_root=trusted_root), primary)
         else:
+            query = _legacy_paged_artifact_query(artifact_ref)
+            if query is not None:
+                legacy_path = True
+                return _scan_exact_artifact_sources(root, trusted_root, primary, None, request, artifact_ref, query=query)
+            resumable = False
             paths = tool_output_index_paths_for_lookup(root)
         lookup_paths = paths
         if not has_scoped and verified_rows == ():
@@ -565,7 +589,8 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
         return PreparedToolOutputArtifactRead(request, root, artifact_ref, (), None, read_error=str(exc))
     except (ToolOutputIndexLookupTimeout, _ArtifactIndexDeferred) as exc:
         if isinstance(exc, ToolOutputIndexLookupTimeout):
-            exc = _ArtifactIndexDeferred("lookup_incomplete", "前台索引发现或核验超过时间额度", resumable=True)
+            exc = _ArtifactIndexDeferred("lookup_incomplete", "前台索引发现或核验超过时间额度",
+                                         resumable=resumable, legacy_path=legacy_path)
         return PreparedToolOutputArtifactRead(
             request, root, artifact_ref, (), None, read_error=str(exc),
             index_state=exc.state, retry_after_ms=exc.retry_after_ms,
