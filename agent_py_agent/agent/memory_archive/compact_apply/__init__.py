@@ -43,6 +43,7 @@ from ...common.nofollow_fs import (
 )
 from ...common.tool_output_paths import RunPackReadError, tool_output_index_paths_for_lookup
 from ...common.value_parsing import sequence_strings
+from ...contracts.errors import error_contract
 from ..compact import MemoryCompactPlanOptions, build_memory_compact_plan
 from ..compact_context_bundle import (
     compact_context_bundle_match,
@@ -200,13 +201,15 @@ def _write_apply_state_documents(
     context: str,
     scoped_activity_reader=None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
-    restore_refs = restore_refs_payload(payload, plan, paths, now)
+    packed_tool_sources: set[tuple[str, ...]] = set()
+    restore_refs = restore_refs_payload(payload, plan, paths, now, packed_tool_sources=packed_tool_sources)
     # 当前回合的日文件 refs 只作精确恢复定位；旧工作状态 reader 不得为推断正文重新整读日历史。
     state_refs = restore_refs
     if plan.get("source_scope", {}).get("mode") == "current_turn":
         state_refs = {**restore_refs, "source_refs": {**restore_refs["source_refs"], "archive_files": []}}
     work_state = build_work_state_snapshot(
-        WorkStateSnapshotRequest(plan, state_refs, paths, now, payload["apply_id"], payload["plan_id"], scoped_activity_reader)
+        WorkStateSnapshotRequest(plan, state_refs, paths, now, payload["apply_id"], payload["plan_id"],
+                                 scoped_activity_reader, frozenset(packed_tool_sources))
     )
     source_error = incomplete_task_location(work_state)
     # 可续扫的位置投影只限制本次事实覆盖；不可恢复的来源错误仍禁止发布。
@@ -360,7 +363,8 @@ def compact_apply_refs(paths: dict[str, Path]) -> dict[str, str]:
     }
 
 
-def restore_refs_payload(payload: dict[str, Any], plan: dict[str, Any], paths: dict[str, Path], now: str) -> dict[str, Any]:
+def restore_refs_payload(payload: dict[str, Any], plan: dict[str, Any], paths: dict[str, Path], now: str, *,
+                         packed_tool_sources: set[tuple[str, ...]] | None = None) -> dict[str, Any]:
     window = {}
     if plan.get("source_scope", {}).get("mode") == "current_turn":
         bundle = payload.get("main_context_bundle", {})
@@ -388,7 +392,7 @@ def restore_refs_payload(payload: dict[str, Any], plan: dict[str, Any], paths: d
         "created_at": now,
         "lineage": dict(payload.get("lineage", {})),
         "source_scope": dict(plan.get("source_scope", {})),
-        "source_refs": _source_refs(plan, **window),
+        "source_refs": _source_refs(plan, packed_tool_sources=packed_tool_sources, **window),
         "apply_refs": compact_apply_refs(paths),
         "content_preserved": True,
     }
@@ -561,11 +565,12 @@ def build_self_check_failure_payload(
     }
 
 
-# LLM: 原文件来源不变，两类工具引用交给同一 scope 单扫描读取器；只读元数据、不改变恢复 schema 或归属。
+# LLM: 两类工具引用共用同一 scope 扫描；归档存在证据仅供原硬门，不改变恢复 schema 或归属。
 # 函数用途: 生成压缩恢复来源，一遍读取同时保留小调用和大输出，避免每次压缩重复扫描全部索引。
 def _source_refs(plan: dict[str, Any], *, index_paths: Sequence[Path] | None = None,
                  marks: dict[str, list[int]] | None = None,
-                 modified_since_ns: int | None = None) -> dict[str, list[dict[str, Any]]]:
+                 modified_since_ns: int | None = None,
+                 packed_tool_sources: set[tuple[str, ...]] | None = None) -> dict[str, list[dict[str, Any]]]:
     automatic = plan.get("source_scope", {}).get("mode") == "current_turn"
     if automatic:
         if index_paths is None or (index_paths and not marks):
@@ -574,17 +579,20 @@ def _source_refs(plan: dict[str, Any], *, index_paths: Sequence[Path] | None = N
         before = _validate_tool_index_window(Path(plan["workspace_root"]), index_paths, marks)
     try:
         tools = tool_source_refs(plan["workspace_root"], plan["scope"], index_paths=index_paths,
-                                 marks=marks, modified_since_ns=modified_since_ns)
+                                 marks=marks, modified_since_ns=modified_since_ns, packed_sources=packed_tool_sources)
     except RunPackReadError as exc:
-        original = exc.__cause__ or exc
+        original = exc.source_cause
         path = Path(exc.filename)
         root = Path(plan["workspace_root"]).expanduser().resolve(strict=False)
         relative = path.relative_to(root).as_posix() if path.is_relative_to(root) else path.name
+        contract = error_contract(COMPACT_TOOL_INDEX_INCOMPLETE)
         error = {
             "error_code": COMPACT_TOOL_INDEX_INCOMPLETE, "path": relative,
             "error_type": type(original).__name__, "errno": original.errno if isinstance(original, OSError) else None,
             "reason": (original.strerror or str(original)) if isinstance(original, OSError) else str(original),
             "effect_outcome": "not_started",
+            "recommended_action": contract.recommended_action, "next_action": contract.recovery_hint,
+            "retryable": contract.retryable,
         }
         raise IncompleteCompactSources(f"{error['error_code']}: {relative}: {error['reason']}",
                                        source_error=error) from exc

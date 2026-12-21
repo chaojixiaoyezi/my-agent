@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import re
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence, Set
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,11 +21,17 @@ from ..user_space.tool_output_index import (
     tool_output_index_paths_for_lookup,
 )
 from .artifact.reader import _verified_scope_index_rows
-from .tool_output_externalizer import model_visible_tool_parameters
+from .tool_output_externalizer import (
+    _tool_output_index_line,
+    _tool_output_index_record,
+    model_visible_tool_parameters,
+)
 
 _INTERNAL_LEDGER_TOOLS = frozenset({"task_progress"})
 # 与 conversation/compact_tool_identity.TOOL_REF_FIELDS 同一四元身份；本层不上引 conversation。
 _CALL_IDENTITY_FIELDS = ("run_id", "attempt_id", "turn_id", "call_id")
+_PACKED_OUTPUT_FIELDS = (*_CALL_IDENTITY_FIELDS, "request_id", "conversation_request_id", "task_id", "tool",
+                         "scoped_call_id", "sha256", "size_bytes")
 # 携带记录上的结构化标记：值为 True 表示这条记录属于已经写进会话历史的回合（历史里已有它的原生工具对），
 # 续跑只用它重建运行时状态（一次性编排去重、已执行工具、工具轮数），不进本片工具账、模型可见交接或压缩来源。
 CARRIED_RUNTIME_ONLY_FIELD = "carried_runtime_only"
@@ -167,9 +174,12 @@ def tool_call_source_refs(workspace: str | Path, scope: dict[str, Any], *,
 # 函数用途: 一次枚举和读取索引生成压缩包的小调用与大输出引用，避免原先重复整读两遍。
 def tool_source_refs(workspace: str | Path, scope: dict[str, Any], *,
                      index_paths: Sequence[Path] | None = None, marks: dict[str, list[int]] | None = None,
-                     modified_since_ns: int | None = None) -> dict[str, list[dict[str, Any]]]:
-    return _read_scope_refs(Path(workspace), scope, {"tool_calls": _tool_call_ref, "tool_outputs": _source_ref},
-                            marks, modified_since_ns, index_paths=index_paths)
+                     modified_since_ns: int | None = None,
+                     packed_sources: set[tuple[str, ...]] | None = None) -> dict[str, list[dict[str, Any]]]:
+    verified = packed_sources if packed_sources is not None else set()
+    projectors = {"tool_calls": _tool_call_ref, "tool_outputs": lambda row: _source_ref(row, packed=verified)}
+    return _read_scope_refs(Path(workspace), scope, projectors, marks, modified_since_ns,
+                            index_paths=index_paths, packed_sources=verified)
 
 
 # LLM: 只保留匹配投影与每类首错，不保留原始索引全集；整次读取错误优先于投影错误，投影错按原调用类别顺序抛出。
@@ -178,11 +188,12 @@ def tool_source_refs(workspace: str | Path, scope: dict[str, Any], *,
 def _read_scope_refs(
     workspace: Path, scope: dict[str, Any], projectors: dict[str, Callable[[dict[str, Any]], dict[str, Any]]],
     marks: dict[str, list[int]] | None = None, modified_since_ns: int | None = None,
-    *, index_paths: Sequence[Path] | None = None,
+    *, index_paths: Sequence[Path] | None = None, packed_sources: set[tuple[str, ...]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     result: dict[str, list[dict[str, Any]]] = {key: [] for key in projectors}
     errors: dict[str, Exception] = {}
-    for row in _scoped_tool_index_rows(Path(workspace), scope, marks, modified_since_ns, index_paths=index_paths):
+    for row in _scoped_tool_index_rows(workspace, scope, marks, modified_since_ns,
+                                      index_paths=index_paths, packed_sources=packed_sources):
         _collect_scope_projection(row, projectors, result, errors)
     for key in projectors:
         if key in errors:
@@ -212,15 +223,24 @@ def _collect_scope_projection(
 def _scoped_tool_index_rows(
     workspace: Path, scope: dict[str, Any],
     marks: dict[str, list[int]] | None = None, modified_since_ns: int | None = None,
-    *, index_paths: Sequence[Path] | None = None,
+    *, index_paths: Sequence[Path] | None = None, packed_sources: set[tuple[str, ...]] | None = None,
 ) -> Iterator[dict[str, Any]]:
     prescreen = _scope_prescreen_pattern(scope)
     paths = (tool_output_index_paths_for_lookup(workspace) if index_paths is None else
              tool_output_index_paths_for_lookup(workspace, index_paths=index_paths))
     packed_map: dict[Path, bytes] = {}
+    packed_rows: dict[Path, list[dict[str, Any]]] = {}
     if index_paths is None:
         missing = [p for p in paths if not os.path.lexists(p)]
-        if missing:
+        if missing and packed_sources is not None:
+            from ..user_space import project_packed_tool_indexes
+
+            packed_rows = project_packed_tool_indexes(
+                workspace.expanduser().resolve(strict=False), missing,
+                project=lambda raw, read: _compact_packed_rows(raw, read, prescreen, scope, packed_sources),
+                outside_scope=lambda digest, wrappers: _index_proves_outside_scope(digest, wrappers, scope),
+            )
+        elif missing:
             from ..user_space import read_packed_run_files
 
             packed_map = read_packed_run_files(missing)
@@ -229,14 +249,12 @@ def _scoped_tool_index_rows(
         mark = (marks or {}).get(str(path))
         if index_paths is not None and mark != [0, 0, 0] and not path.exists():
             raise FileNotFoundError(path)
+        if path in packed_rows:
+            yield from packed_rows[path]
+            continue
         packed_bytes = packed_map.get(path)
         if packed_bytes is not None:
-            yield from (
-                row for _, text in iter_prescreened_tool_index_lines(
-                    packed_bytes, prescreen, universal_newlines=True,
-                )
-                if (row := _json_line(text)) and _matches_scope(row, scope)
-            )
+            yield from _packed_rows_in_scope(packed_bytes, prescreen, scope)
             continue
         if mark is None and _unchanged_since(path, modified_since_ns):
             continue
@@ -248,6 +266,61 @@ def _scoped_tool_index_rows(
                 row for _, text in iter_prescreened_tool_index_lines(path, prescreen, universal_newlines=True, mark=mark)
                 if (row := _json_line(text)) and _matches_scope(row, scope)
             )
+
+
+def _packed_rows_in_scope(raw, prescreen, scope):
+    return (row for _, text in iter_prescreened_tool_index_lines(raw, prescreen, universal_newlines=True)
+            if (row := _json_line(text)) and _matches_scope(row, scope))
+
+
+def _compact_packed_rows(raw, read_member, prescreen, scope, packed_sources):
+    # 只取当前 scope 的已登记产物；健康请求不读无关工作区的包装或正文。
+    rows = list(_packed_rows_in_scope(raw, prescreen, scope))
+    for row in rows:
+        if _is_tool_output_row(row) and _confirmed_packed_tool_output(Path(str(row["path"])), row, read_member):
+            packed_sources.add(packed_tool_source_identity(row))
+    return rows
+
+
+def packed_tool_source_identity(row: dict[str, Any]) -> tuple[str, ...]:
+    """同路径不同 scope/调用/正文不能复用本次存在证明。"""
+    return tuple(str(row.get(key) or "") for key in ("path", *_PACKED_OUTPUT_FIELDS))
+
+
+def _confirmed_packed_tool_output(path, row, read_member):
+    raw = read_member(path) if path.suffix == ".json" else None
+    payload = _json_line(raw.decode("utf-8")) if raw is not None else {}
+    if payload.get("kind") != "tool_output" or any(payload.get(key) != row.get(key) for key in _PACKED_OUTPUT_FIELDS):
+        return False
+    if payload.get("artifact_format") == "blob_v1":
+        sidecar = path.with_suffix(".blob")
+        if "content" in payload or payload.get("content_blob") != sidecar.name:
+            return False
+        body = read_member(sidecar)
+    else:
+        content = payload.get("content")
+        body = content.encode("utf-8") if isinstance(content, str) else None
+    return (body is not None and len(body) == row["size_bytes"]
+            and hashlib.sha256(body).hexdigest() == row["sha256"])
+
+
+def _index_proves_outside_scope(expected_digest, wrappers, scope):
+    # 工作区可合法续用并换执行 ID，不能只看最新 workspace。只有完整重构原索引字节才能排除小调用、缺行或排序不明。
+    rows = []
+    try:
+        for path, raw in wrappers:
+            payload = json.loads(raw)
+            if not isinstance(payload, dict) or payload.get("kind") != "tool_output":
+                return False
+            record = _tool_output_index_record(path, payload)
+            if _matches_scope(record, scope):
+                return False
+            rows.append(record)
+        rows.sort(key=lambda row: (row["created_at"], row["path"]))
+        reencoded = "".join(map(_tool_output_index_line, rows)).replace("\n", os.linesep).encode("utf-8")
+    except (KeyError, TypeError, ValueError):  # keep: COMPACT_TOOL_INDEX_INCOMPLETE 保留索引原异常、路径与原材料。
+        return False
+    return hashlib.sha256(reencoded).hexdigest() == expected_digest
 
 
 def _single_scope_literal(scope: dict[str, Any]) -> str:
@@ -511,13 +584,13 @@ def _tool_ref_fields(row: dict[str, Any]) -> dict[str, Any]:
 # LLM: A source ref carries the indexed call's exact identity and both parameter views; absent
 # attempt/turn ids remain empty rather than inferred from the current Compact request.
 # 函数用途: 把工具输出索引行转换成保留真实调用身份的 Compact 来源引用。
-def _source_ref(row: dict[str, Any]) -> dict[str, Any]:
+def _source_ref(row: dict[str, Any], *, packed: Set[tuple[str, ...]] = frozenset()) -> dict[str, Any]:
     path = Path(str(row.get("path") or ""))
     return {
         "kind": "tool_output",
         "path": str(path),
         "artifact_ref": str(path),
-        "exists": path.exists(),
+        "exists": (bool(packed) and packed_tool_source_identity(row) in packed) or path.exists(),
         **_tool_ref_fields(row),
         "read_window": dict(row.get("read_window", {}) if isinstance(row.get("read_window"), dict) else {}),
         "page_window": dict(row.get("page_window", {}) if isinstance(row.get("page_window"), dict) else {}),
