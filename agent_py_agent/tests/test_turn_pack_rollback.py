@@ -20,6 +20,7 @@ from agent_py_agent.agent.memory_archive.tool_output_externalizer import (
     ExternalizeToolOutputRequest,
     externalize_tool_output_record,
 )
+from agent_py_agent.agent.user_space import owner_maintenance, task_record_pack
 from agent_py_agent.agent.user_space.run_dir_pack import read_packed_run_files
 from agent_py_agent.agent.user_space.storage_activation import Activation
 from agent_py_agent.agent.user_space.task_record_pack import read_packed_task_files
@@ -32,6 +33,7 @@ from agent_py_agent.tests.test_fr_monitor_run_pack import (
     _run,
     _toy_env,
 )
+from agent_py_agent.tests.test_fr_monitor_run_pack import env as env
 
 _READ = """
 import hashlib, json, sys
@@ -58,6 +60,17 @@ print(json.dumps(dict(task=link.status if link else None, member=member, outputs
                       calls=[row["call_id"] for row in rows["tool_calls"]],
                       external=[row["scoped_call_id"] for row in rows["tool_outputs"]])))
 """
+
+
+def _settle_maintenance(env, *, now=NOW, ticks=64):
+    receipt = _maintain(env, now=now, ticks=ticks)
+    marker_path = Path(env.home.owner_home_dir) / "data" / "maintenance.json"
+    for _ in range(ticks):
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        if marker.get("storage_maintenance", {}).get("task_record_pack", {}).get("pending") is not True:
+            return receipt
+        assert owner_maintenance.run_owner_retention_if_due(env.home, now=now.timestamp()).ran
+    raise AssertionError(json.loads(marker_path.read_text(encoding="utf-8")))
 
 
 @pytest.fixture(scope="module")
@@ -148,7 +161,7 @@ def test_packed_tools_and_promoted_link_visible_to_1208(tmp_path, monkeypatch, c
         return json.loads(proc.stdout)
 
     assert read_old() == expected
-    receipt = _maintain(env)
+    receipt = _settle_maintenance(env)
     assert receipt["packed_runs"] == 3 and not any(p.exists() for p in (skeleton, plain, run)), receipt
     assert all(not p.exists() for p in (*paths, *scheduled_paths))
     assert set(read_packed_task_files(scheduled_paths)) == set(scheduled_paths)
@@ -170,7 +183,28 @@ def test_packed_tools_and_promoted_link_visible_to_1208(tmp_path, monkeypatch, c
     next_run = _promote(env, store, thread, following)
     with store.tasks.transition_guard(following):
         store.tasks.update_status({"task_id": following, "status": "completed", "now": time.time()})
-    _maintain(env, now=NOW + timedelta(days=1))
+    _settle_maintenance(env, now=NOW + timedelta(days=1))
     assert not next_run.exists()
     assert not store.storage.task_path(following).exists()
     assert store.tasks.load(following).status == "completed"
+
+
+def test_promoted_turn_settles_across_task_record_pack_page_slice(env, monkeypatch):
+    store, thread = env.store, env.thread
+    if env.channel == "feishu":
+        store = ConversationStore(env.root / "workspace/runtime/workspaces/scoped/conversations")
+        thread = store.threads.get_or_create({
+            "canonical_user_id": env.identity.owner_id, "owner_id": env.home.owner_id,
+            "owner_home": str(env.root), "channel": "feishu", "channel_conversation_id": "turn",
+            "channel_user_id": env.identity.owner_id, "now": time.time(),
+        }).thread_id
+    for name in ("promoted-tool-turn", "promoted-without-run-output", "next-promoted-turn"):
+        next_run = _promote(env, store, thread, name)
+        with store.tasks.transition_guard(name):
+            store.tasks.update_status({"task_id": name, "status": "completed", "now": time.time()})
+    monkeypatch.setattr(task_record_pack, "_TASK_RECORD_PACK_PAGE_MS", 0)
+    _maintain(env, now=NOW + timedelta(days=1))
+    assert not next_run.exists() and store.storage.task_path("next-promoted-turn").exists()
+    _settle_maintenance(env, now=NOW + timedelta(days=1))
+    assert not store.storage.task_path("next-promoted-turn").exists()
+    assert store.tasks.load("next-promoted-turn").status == "completed"
