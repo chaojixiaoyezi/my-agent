@@ -1319,7 +1319,8 @@ def test_r3_f07_default_production_promotion_is_static_not_business_execution(tm
 # LLM: 默认验证器应区分合法脚本、语法错误和空工作流等草稿结构；这些静态结果不证明业务执行。
 # 函数用途: 检查脚本与工作流候选的默认语法及结构验证结果。
 @pytest.mark.parametrize('kind,body,passed', [('script','print("ok")',True), ('script','def broken(',False),
-    ('workflow',[{'step_id':'a','mode':'deterministic_script','script_id':'s'}],True), ('workflow',[],False)])
+    # 6c8951e78 起 workflow 载体退役，合法步骤的草稿也明确拒绝（WORKFLOW_CARRIER_RETIRED）。
+    ('workflow',[{'step_id':'a','mode':'deterministic_script','script_id':'s'}],False), ('workflow',[],False)])
 def test_r3_f07_default_machine_verifier_checks_draft_syntax(kind, body, passed):
     from agent_py_agent.agent.capability import asset_promotion
 
