@@ -876,11 +876,7 @@ def _restore_stop_submission(paths, receipt):
 
 def _stop_handoff_receipt(paths, receipt):
     """后台已接管的停止对外沿用待核证回执，磁盘仍保留恢复所需的准确写入阶段。"""
-    from .stop_convergence import (
-        acted_live_stop_request,
-        stop_handoff_available,
-        unproven_stop_convergence,
-    )
+    from .stop_convergence import stop_handoff_available, unproven_stop_convergence
 
     manifest = receipt.stop_manifest
     if (manifest is None or receipt.state not in {"prepared", "executing", "stop_convergence_pending"}
@@ -889,10 +885,9 @@ def _stop_handoff_receipt(paths, receipt):
     # 已有核证结果或仅投递中断信号时保留原回执，重放仍由原调度器负责。
     if receipt.state == "stop_convergence_pending" or "stop_requests" not in manifest:
         return receipt
-    # 首送尚无任何证明。只读冻结的请求代次，不从当前会话重新选择目标。
-    target = receipt.expected_turn_id or acted_live_stop_request(manifest, {"requests": manifest["stop_requests"]})
+    # 首送尚无任何证明；回合绑定统一在状态投影从原清单取得。
     state = "stop_convergence_pending"
-    result = {"kind": "stop", "ok": True, "request_id": target}
+    result = {"kind": "stop", "ok": True, "request_id": ""}
     return replace(receipt, state=state, result=_stop_convergence_result(
         manifest, result, unproven_stop_convergence(manifest), state))
 
@@ -1487,9 +1482,10 @@ def _continue_stop_operation_locked(agent, paths, receipt, *, automatic=False, r
             partial = partial or targets.partial
             manifest = merge_stop_input_cleanup(manifest, targets)
             count_stop_outcome("redriven")
-        result = _redriven_stop_result(receipt, outcome, acted, manifest)
         manifest = {**manifest, "acted": acted}
         manifest = _classify_stop_first_delivery(agent, paths, scope, manifest, partial=partial)
+        # 投递调用可赶在原回合归档后读到空闲；用本拍复核纳入的原代证据组装结果。
+        result = _redriven_stop_result(receipt, outcome, manifest["acted"], manifest)
         receipt = replace(receipt, stop_manifest=manifest)
     else:
         redeliver_stop_interrupts(paths, manifest, agent=agent, scope=scope)
@@ -2276,6 +2272,12 @@ def gateway_control_operation_status_payload(
                 "error_code": "CONTROL_OPERATION_DELIVERY_UNKNOWN",
             }
         )
+    if receipt.command_kind == "stop" and receipt.stop_manifest is not None and receipt.submission_refusal is None:
+        from .stop_convergence import frozen_live_stop_request
+
+        # 已绑定的是首次受理的原代。车道离线或本拍尚无物证，都不撤销展示身份。
+        if target := receipt.expected_turn_id or frozen_live_stop_request(receipt.stop_manifest):
+            payload["request_id"] = target
     # 只在对外投影时补充选择，旧件、重放和新写使用同一说明，不把展示文案写回证明。
     if receipt.command_kind == "stop" and receipt.state in {"physical_exit_unconfirmed", "terminal_unknown"}:
         reason = payload.get("message")
