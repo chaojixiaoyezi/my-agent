@@ -334,7 +334,10 @@ def project_gateway_terminal_display(payload: dict) -> dict:
         return dict(payload)
     projected = {key: value for key, value in payload.items() if key not in _TERMINAL_DISPLAY_FIELDS}
     end_reason = response.get("turn_end_reason") or result_turn_end_reason(response)
-    if (
+    if response.get("status") in ("cancelled", "stopped", "interrupted"):
+        phase = "interrupted"
+        message = _TERMINAL_PHASE_MESSAGES["interrupted"]
+    elif (
         response.get("status") != "work_pending"
         and is_gateway_turn_unfinished(status=response.get("status"), turn_end_reason=end_reason)
     ):

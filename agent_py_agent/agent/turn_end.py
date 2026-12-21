@@ -51,8 +51,11 @@ def normalize_turn_end_reason(value: object) -> str:
 # LLM: 只按宿主结构化 status 与 turn_end_reason 判断前台未完成，飞书、TUI 与历史回放共用，不读正文。
 # 函数用途: 统一网关响应、终态归档与会话历史的前台未完成判据。
 def is_gateway_turn_unfinished(*, status: object = "", turn_end_reason: object = "") -> bool:
+    normalized_status = str(status or "").strip().lower()
+    if normalized_status in {"cancelled", "stopped", "interrupted", "failed"}:
+        return False
     return (
-        str(status or "").strip().lower() == "work_pending"
+        normalized_status == "work_pending"
         or normalize_turn_end_reason(turn_end_reason) == TurnEndReason.UNFINISHED.value
     )
 

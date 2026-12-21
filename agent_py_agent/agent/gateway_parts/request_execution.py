@@ -2135,6 +2135,15 @@ def _finalize_gateway_response(context: dict, response: dict) -> None:
         response.update(status_phase="interrupted", status_message="已停止")
     elif response.get("status") == "work_pending" or response.get("error_code") == response_renderer.OPERATION_VERIFICATION_FAILED:
         pass  # 冻结投影已按实际前台结果填入状态和文案。
+    elif response_renderer.is_gateway_turn_unfinished(
+        status=response.get("status"),
+        turn_end_reason=response.get("turn_end_reason") or response_renderer.result_turn_end_reason(response),
+    ):
+        response.update(
+            turn_end_reason=response_renderer.TurnEndReason.UNFINISHED.value,
+            status_phase=response_renderer.TurnEndReason.UNFINISHED.value,
+            status_message="未完成",
+        )
     elif response.get("ok") is True:
         response.update(status_phase="completed", status_message="已完成")
     else:
@@ -2936,6 +2945,8 @@ def _apply_cancelled_gateway_response(response: dict, *, delivery: dict | None =
     if response.get("error_code") == response_renderer.OPERATION_VERIFICATION_FAILED:
         for key in ("user_error", "category", "retryable", "effect_outcome", "next_action"):
             response.pop(key, None)
+    if "turn_end_reason" in response:
+        response["turn_end_reason"] = response_renderer.TurnEndReason.INTERRUPTED.value
     response.update(
         {
             "ok": True,
