@@ -26,6 +26,20 @@ from agent_py_agent.agent.gateway_parts.local_client_token import load_local_cli
 from scripts.bench.measure_gateway_http_heap import native_usage
 
 
+def pair_observation():
+    from agent_py_agent.agent.agent_core.orchestration.background.dispatch import (
+        _legacy_thread_seam_patched,
+    )
+    from agent_py_agent.agent.common.capacity_profile import is_gateway_hosted
+
+    return {
+        "gil_enabled": bool(sys._is_gil_enabled()),
+        "sample_monotonic_s": time.monotonic(),
+        "gateway_hosted": is_gateway_hosted(),
+        "dispatch_uses_test_thread_seam": _legacy_thread_seam_patched(),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--one-wave-trace", action="store_true")
@@ -36,13 +50,16 @@ def main():
     parser.add_argument("--stage-seconds", type=float, default=300)
     parser.add_argument("--idle-stage-seconds", type=float)
     parser.add_argument("--windows", type=int, default=50)
+    parser.add_argument("--paired-port", type=int, help="固定两臂网关端口并保留产品原生线程派工")
+    parser.add_argument("--delay-seed", type=int, help="固定对应逻辑模型调用的 1–3 秒服务时间")
+    parser.add_argument("--trace-totals", action="store_true", help="只取 GIL=1 当前分配及跟踪器大小")
     args = parser.parse_args()
     if args.closed_loop_rate and not args.shape:
         parser.error("--closed-loop-rate needs a real shaped fixture")
     if args.closed_loop_rate:
         from scripts.bench.gateway_heap_rate import PacingSSE, Windows
 
-    quick_trace, tracing = args.one_wave_trace, args.one_wave_trace or args.shaped_trace
+    quick_trace, tracing = args.one_wave_trace, args.one_wave_trace or args.shaped_trace or args.trace_totals
     if tracing:
         if not sys._is_gil_enabled():
             raise ValueError("use -X gil=1 for Python allocation tracing")
@@ -95,7 +112,8 @@ def main():
         original_start(thread)
         events.put(re.sub(r"[_-][0-9]+$", "", thread.name))
 
-    threading.Thread.start = count_start
+    if args.paired_port is None:
+        threading.Thread.start = count_start
     gc.callbacks.append(gc_cb)
 
     def counts():
@@ -106,7 +124,7 @@ def main():
                 break
             births[born] += 1
         alive = Counter(re.sub(r"[_-][0-9]+$", "", x.name) for x in threading.enumerate())
-        return dict(births=dict(births), live=dict(alive), gc_max_ns=max_gc_ns, gc_cycles=cycles)
+        return dict(births=dict(births) if args.paired_port is None else None, live=dict(alive), gc_max_ns=max_gc_ns, gc_cycles=cycles)
 
     tag = TAG if args.shape else "bench740-complete"
 
@@ -288,13 +306,13 @@ def main():
             self.wfile.write(body)
 
     if args.closed_loop_rate:
-        provider = PacingSSE(Provider.prepare)
+        provider = PacingSSE(Provider.prepare, delay_seed=args.delay_seed)
     else:
         provider = (FixtureServer if args.shape else HTTPServer)(("127.0.0.1", 0), Provider)
         pt = threading.Thread(target=provider.serve_forever, name="bench-fake-sse", daemon=True)
         pt.start()
     with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
+        probe.bind(("127.0.0.1", args.paired_port if args.paired_port is not None else 0))
         port = probe.getsockname()[1]
     cfg = lab / "config.yaml"
     config = {
@@ -459,6 +477,9 @@ def main():
                         "foreground_result_reads": rate.result_reads,
                         "seen_background_handoffs": len(rate.deferred),
                     }
+                if args.paired_port is not None:
+                    extra.update(pair_observation(), first_submission_monotonic_s=rate_first,
+                                 last_submission_monotonic_s=rate_last)
                 if tracing:
                     extra["traced_bytes"], extra["traced_peak_bytes"] = tracemalloc.get_traced_memory()
                     extra["tracer_overhead_bytes"] = tracemalloc.get_tracemalloc_memory()
@@ -614,6 +635,8 @@ def main():
                                     break
                                 start_rate_order(*nxt)
                         if now >= next_sample:
+                            if command == "idle" and args.paired_port is not None:
+                                poll_rate()
                             log_point(command)
                             next_sample += 60
                         wake = min(until, next_sample)
@@ -621,6 +644,8 @@ def main():
                             start_due = rate.following_wake(time.monotonic(), rate_origin, 0.12)
                             wake = min(wake, next_result, start_due if start_due is not None else until)
                         exit_event.wait(max(0, wake - time.monotonic()))
+                    if args.paired_port is not None:
+                        poll_rate()
                     log_point(command + "_end")
                     continue
                 while time.monotonic() < until:
@@ -669,7 +694,8 @@ def main():
             provider.shutdown()
             pt.join()
             provider.server_close()
-        threading.Thread.start = original_start
+        if args.paired_port is None:
+            threading.Thread.start = original_start
         gc.callbacks.remove(gc_cb)
     observer_result.result()
     if rc not in (0, None):

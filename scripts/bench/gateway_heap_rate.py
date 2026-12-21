@@ -12,7 +12,7 @@ from collections import Counter, deque
 from concurrent.futures import Future
 from dataclasses import dataclass
 
-from .gateway_heap_shape import native_sse
+from .gateway_heap_shape import CHILD_MARKER, ORDER_MARKER, Shape, native_sse
 
 
 @dataclass(frozen=True)
@@ -125,11 +125,29 @@ def response_delay(body):
     return 1.0 + (crc32(body) % 9) * 0.25
 
 
+def matched_delay(seed, request):
+    """同工作单、同模型轮次用同一延迟；排除两侧独立生成的路径和 UUID。"""
+    messages = request["messages"]
+    marker, after = "protocol", 0
+    for index in range(len(messages) - 1, -1, -1):
+        block = messages[index]
+        if block.get("role") != "user":
+            continue
+        text = Shape._text(block)
+        matches = list(CHILD_MARKER.finditer(text)) or list(ORDER_MARKER.finditer(text))
+        if matches:
+            marker, after = matches[-1][0], index + 1
+            break
+    signature = [seed, marker, [m.get("role") for m in messages[after:]], request.get("stream")]
+    return response_delay(json.dumps(signature).encode())
+
+
 class PacingSSE:
     """同 PID 独立线程的多连接 SSE server；在事件循环上等模拟运输，不占模型工位。"""
 
-    def __init__(self, prepare):
+    def __init__(self, prepare, *, delay_seed=None):
         self.prepare = prepare
+        self.delay_seed = delay_seed
         self.ready = Future()
         self.counts = Counter()
         self.active = 0
@@ -191,8 +209,9 @@ class PacingSSE:
             if method != "POST" or path != "/v1/chat/completions":
                 raise ValueError("unexpected URL in isolated model fixture")
             body = await reader.readexactly(int(headers["content-length"]))
-            seconds = response_delay(body)
             request = json.loads(body)
+            seconds = (response_delay(body) if self.delay_seed is None
+                       else matched_delay(self.delay_seed, request))
             del body
             reply, message, reason = self.prepare(request)
             stream = bool(request.get("stream"))
