@@ -30,7 +30,9 @@ from ...backends.output_limits import (
     request_budget_supported_backend as request_budget_supported_backend,
 )
 from ...backends.request_budget import RequestTokenBudget, resolve_request_token_budget
+from ...backends.retry_diagnostics import failure_code_from_diagnostics
 from ...backends.stream_parsers import STREAM_RECEIPT_STATUS
+from ...contracts.errors import ERROR_CONTRACTS
 from ...contracts.model_call_ledger import (
     _TERMINAL_STATUSES,
     ModelCallActivityParams,
@@ -408,9 +410,14 @@ def record_model_call_failed(
     exc: BaseException,
 ) -> None:
     _pop_stream_receipt(ledger, call_id)
+    # absent: 无码 429 与首包超时均没有这两个结构化属性；缺失时取已有原因类型。
+    explicit, legacy = getattr(exc, "error_code", None), getattr(exc, "code", None)
+    error_code = next((code for code in (explicit, legacy) if isinstance(code, str) and code in ERROR_CONTRACTS), "")
+    if not error_code:
+        error_code = failure_code_from_diagnostics(exc, explicit=explicit, legacy=legacy)
     record = ledger.failed(ModelCallFailureParams(
             call_id=call_id, error_type=type(exc).__name__,
-            error_code=str(getattr(exc, "error_code", "") or getattr(exc, "code", "") or ""),
+            error_code=error_code,
         ))
     _remember_model_call_completion(ledger, record)
     with suppress(Exception):

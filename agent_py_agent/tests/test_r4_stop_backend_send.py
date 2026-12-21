@@ -159,7 +159,7 @@ def test_stop_while_waiting_for_physical_model_slot(tmp_path, monkeypatch, mode,
     else:
         assert store.receipt(stopped[1]).status == "reserved"
     denied = records[-1]
-    error_code = {"stop": "MODEL_CALL_ABANDONED_BEFORE_SEND", "read_refused": rejection.error_code, "missing": ""}[decision]
+    error_code = {"stop": "MODEL_CALL_ABANDONED_BEFORE_SEND", "read_refused": rejection.error_code, "missing": "RuntimeError"}[decision]
     assert (denied.run_id, denied.status, denied.error_code) == (stopped[1], "failed", error_code)
     assert denied.provider_attempt_count == 0
     assert ("submission_skipped_after_abandon" in denied.events) == (decision == "stop")

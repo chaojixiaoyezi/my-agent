@@ -103,18 +103,33 @@ def _cause(error):
     return _label(type(error).__name__)
 
 
-def retry_facts(route, error, attempt, wait, *, status=None, code="-", key_hash=None):
-    if not isinstance(route, tuple) or len(route) != 2:
-        route = ("-", "-")
+def _details(error):
     details = getattr(error, "details", None)
-    if not isinstance(details, dict):
-        details = {}
+    return details if isinstance(details, dict) else {}
+
+
+def _recordable_code(details, explicit, *, code="-", legacy=None, key_hash=None):
     if code == "-":
         code = _code(details.get("provider_error"))
     if code == "-":
-        code = _code({"code": getattr(error, "error_code", None) or details.get("error_code")})
-    if hash(code) == key_hash:
-        code = "-"
+        code = _code({"code": explicit or details.get("error_code"), "error_code": legacy})
+    return "-" if hash(code) == key_hash else code
+
+
+def failure_code_from_diagnostics(error, *, explicit, legacy):
+    """失败账本复用退避诊断的脱敏和原因类型，不读取错误正文。"""
+    trace = _TRACE.get()
+    code = _recordable_code(_details(error), explicit, legacy=legacy,
+                            key_hash=trace.key_hash if trace is not None else None)
+    return _cause(error) if code == "-" else code
+
+
+def retry_facts(route, error, attempt, wait, *, status=None, code="-", key_hash=None):
+    if not isinstance(route, tuple) or len(route) != 2:
+        route = ("-", "-")
+    details = _details(error)
+    # absent: 瞬时供应商错误可只携带 details；没有属性并不表示读取失败。
+    code = _recordable_code(details, getattr(error, "error_code", None), code=code, key_hash=key_hash)
     status = (status or getattr(error, "status_code", None) or details.get("status_code")
               or getattr(error, "last_http_status", None))
     return {
