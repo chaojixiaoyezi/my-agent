@@ -24,6 +24,7 @@ class TurnEndReason(str, Enum):
     ABORTED = "aborted"
     ERROR = "error"
     INTERRUPTED = "interrupted"
+    UNFINISHED = "unfinished"
 
 
 TURN_END_REASONS = frozenset(item.value for item in TurnEndReason)
@@ -37,6 +38,7 @@ _MAX_TOKEN_REASONS = frozenset(
     }
 )
 _ABORT_REASONS = frozenset({"user_stop", "conversation_control", "cancelled"})
+_UNFINISHED_REASONS = frozenset({"foreground_supply_unavailable"})
 
 
 # LLM: 仅接受当前协议值；未知字符串不得被猜成 completed。
@@ -44,6 +46,18 @@ _ABORT_REASONS = frozenset({"user_stop", "conversation_control", "cancelled"})
 def normalize_turn_end_reason(value: object) -> str:
     text = str(value or "").strip().lower()
     return text if text in TURN_END_REASONS else ""
+
+
+# LLM: 只按宿主结构化 status 与 turn_end_reason 判断前台未完成，飞书、TUI 与历史回放共用，不读正文。
+# 函数用途: 统一网关响应、终态归档与会话历史的前台未完成判据。
+def is_gateway_turn_unfinished(*, status: object = "", turn_end_reason: object = "") -> bool:
+    normalized_status = str(status or "").strip().lower()
+    if normalized_status in {"cancelled", "stopped", "interrupted", "failed"}:
+        return False
+    return (
+        normalized_status == "work_pending"
+        or normalize_turn_end_reason(turn_end_reason) == TurnEndReason.UNFINISHED.value
+    )
 
 
 # LLM: 优先级是显式宿主 reason > provider stop_reason > runtime status/reason；
@@ -73,6 +87,8 @@ def infer_turn_end_reason(
         return TurnEndReason.ERROR.value
     if status == "ok":
         return TurnEndReason.COMPLETED.value
+    if status == "unfinished" and reason in _UNFINISHED_REASONS:
+        return TurnEndReason.UNFINISHED.value
     return TurnEndReason.INTERRUPTED.value
 
 
@@ -216,7 +232,7 @@ def subagent_outcome_for_turn_end(reason: object) -> tuple[str, str, bool]:
         return "CANCELLED", "cancelled", False
     if selected == TurnEndReason.MAX_TOKENS.value:
         return "PENDING", "model_error", False
-    if selected == TurnEndReason.INTERRUPTED.value:
+    if selected in {TurnEndReason.INTERRUPTED.value, TurnEndReason.UNFINISHED.value}:
         return "PENDING", "", False
     return "FAILED", "runner_error", False
 
@@ -274,11 +290,12 @@ def should_continue_task(final_response: object) -> tuple[bool, str]:
 __all__ = [
     "TURN_END_REASONS",
     "TurnEndReason",
-    "should_continue_task",
     "infer_turn_end_reason",
+    "is_gateway_turn_unfinished",
     "normalize_turn_end_reason",
     "operation_verification_calm_notice",
     "result_turn_end_reason",
+    "should_continue_task",
     "subagent_outcome_for_turn_end",
     "turn_end_notice",
 ]
