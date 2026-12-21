@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from agent_py_agent.agent.subagents.model_task import TakeoverRecord
+
     from ...conversation.agent_thread_store import StagedAgentThread
     from .persistence.service import InitialRunFiles
 
@@ -24,12 +25,10 @@ from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any
 
 from ...capability.subagent_entry_authority import SubagentEntryInitialization
 from ...common.id_generator import new_id as _framework_new_id
-from ...common.nofollow_fs import ensure_private_dir
 from ...conversation.business_contracts import BusinessExecutionContext, HostParentExecutionRef
 from ...conversation.host_actor import HostActorError, HostChannelActor, validate_actor_ancestor
 from ...path_access_policy import (
@@ -492,19 +491,15 @@ class SubAgentBaseService:
         from .persistence.service import stage_initial_run
 
         manager = self.manager
-        home = Path(manager.owner_home_dir) if manager.owner_home_dir else manager.workspace
-        temporary = home / "tmp"
-        ensure_private_dir(temporary)
-        pending = stack.enter_context(TemporaryDirectory(dir=temporary, prefix="pending-"))
         task = deepcopy(prepared.task)
         self._set_scheduled_deadline(task)
         thread = None
-        if manager.conversation_store is not None:
+        if (store := manager.conversation_store) is not None:
             from ...conversation.agent_thread import subagent_thread_request
             from ...conversation.agent_thread_store import stage_agent_thread
 
             request = subagent_thread_request(manager, task, prepared.model_advice, prepared.package_entry_initialization)
-            thread = stage_agent_thread(request, Path(pending) / "thread.json")
+            thread = stage_agent_thread(store.threads, request, stack)
             task.attributes.pop("host_model_inheritance_diagnostic.v1", None)
         identity = None
         if manager.runtime_db is not None:
@@ -517,7 +512,7 @@ class SubAgentBaseService:
                 "task_id": identity.task_id, "task_run_id": identity.task_run_id,
                 "agent_run_id": identity.agent_run_id, "attempt_id": identity.attempt_id,
             })
-        initial = stage_initial_run(manager.persistence, task, Path(pending), identity)
+        initial = stage_initial_run(manager.persistence, task, stack, identity)
         return replace(prepared, initial=initial, thread=thread)
 
     def _set_scheduled_deadline(self, task: SubAgentTask) -> None:
