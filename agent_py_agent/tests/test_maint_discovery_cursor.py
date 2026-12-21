@@ -931,3 +931,82 @@ def test_pending_segment_only_discovery_oserror_keeps_cursor_and_resumes(discove
     assert not resumed.get("partial")
     assert observed_cursors == [(seg_ls_dir, saved_seg_cursor)]
 
+
+@pytest.mark.parametrize("fail_target", ["parent_dir", "db_file"])
+def test_pending_candidate_eio_stat_error_preserves_cursor_and_resumes(discovery_owner, monkeypatch, fail_target):
+    """候选目录或库文件底层 stat/lstat 瞬态抛 EIO 时，不得误判为不存在而清空 pending 与 segment_cursors。"""
+    import errno
+
+    home = discovery_owner
+    owner = home.owner_home_dir
+    workspaces = owner / "workspace" / "runtime" / "workspaces"
+    ls_dir = workspaces / "ws-eio" / "local_store"
+    db_path = ls_dir / "local.db"
+    if fail_target == "parent_dir":
+        _seed_segment_only_workspace(ls_dir, "ws-eio")
+        target = ls_dir
+    else:
+        _seed_store(db_path, "ws-eio", expired_derived=0, fresh_derived=0, old_events=1, recent_events=1)
+        target = db_path
+    ref = str(db_path.relative_to(owner))
+    gone_ref = str(Path("workspace", "runtime", "workspaces", "ws-gone", "local_store", "local.db"))
+    saved_seg_cursor = {"after": "2026-10-01.jsonl"}
+
+    real_stat = os.stat
+    real_lstat = os.lstat
+    failed = {"count": 0}
+
+    def maybe_raise_eio(path):
+        if isinstance(path, (str, bytes, os.PathLike)) and Path(os.fsdecode(path)) == target:
+            failed["count"] += 1
+            raise OSError(errno.EIO, os.strerror(errno.EIO), str(target))
+
+    def flaky_stat(path, *args, **kwargs):
+        maybe_raise_eio(path)
+        return real_stat(path, *args, **kwargs)
+
+    def flaky_lstat(path, *args, **kwargs):
+        maybe_raise_eio(path)
+        return real_lstat(path, *args, **kwargs)
+
+    initial_cursor = {
+        "after": "",
+        "mode": "pending",
+        "pending": [gone_ref, ref],
+        "segment_cursors": {gone_ref: {"after": "2026-09-01.jsonl"}, ref: saved_seg_cursor},
+    }
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "stat", flaky_stat)
+        mp.setattr(os, "lstat", flaky_lstat)
+        first = owner_maintenance._maintain_local_store_events(home, now=_NOW_TS, cursor=initial_cursor)
+
+    assert failed["count"] >= 1
+    assert first["executed"] is False
+    assert first["reason"] == "error"
+    assert first["counts_complete"] is False
+    assert first["discovery_errors"] == [{"source": ref, "error_type": "OSError"}]
+    assert first.get("partial") is True
+    assert first.get("cursor") == {
+        "after": "",
+        "mode": "pending",
+        "pending": [ref],
+        "segment_cursors": {ref: saved_seg_cursor},
+    }
+
+    observed_cursors = []
+    real_maintain = owner_maintenance._maintain_event_store
+
+    def spy_maintain(directory: Path, **kwargs):
+        observed_cursors.append((directory, kwargs.get("segment_cursor")))
+        return real_maintain(directory, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(owner_maintenance, "_maintain_event_store", spy_maintain)
+        resumed = owner_maintenance._maintain_local_store_events(home, now=_NOW_TS + 1, cursor=first["cursor"])
+
+    assert resumed["executed"] is True
+    assert not resumed.get("partial")
+    assert observed_cursors == [(ls_dir, saved_seg_cursor)]
+
+

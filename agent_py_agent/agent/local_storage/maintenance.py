@@ -29,6 +29,7 @@ from pathlib import Path
 from types import EllipsisType
 from typing import TYPE_CHECKING, Any, Protocol
 
+from ..common.host_path_safety import lstat_mode_or_none
 from ..common.json_io import _sync_parent_directory, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir, unlink_file_beneath
 from ..io.sqlite_connection import sqlite_error_details
@@ -88,20 +89,25 @@ def local_store_candidate_exists(
 ) -> bool:
     if not local_store_candidate_path_allowed(home, path):
         return False
-    db_is_file = path.is_file()
+    db_mode = lstat_mode_or_none(path)
+    if db_mode is not None and stat.S_ISLNK(db_mode):
+        return False
+    db_is_file = db_mode is not None and stat.S_ISREG(db_mode) and path.is_file()
     if not include_event_files:
         return db_is_file
-    if not db_is_file and path.exists():
+    if not db_is_file and db_mode is not None:
         return False
     event_path = path.parent / "events.jsonl"
-    if event_path.is_symlink():
+    event_mode = lstat_mode_or_none(event_path)
+    if event_mode is not None and stat.S_ISLNK(event_mode):
         return False
-    event_is_file = event_path.is_file()
-    if not event_is_file and event_path.exists():
+    event_is_file = event_mode is not None and stat.S_ISREG(event_mode)
+    if not event_is_file and event_mode is not None:
         return False
     if include_segment_only_dirs:
         segment_dir = event_segments_dir(event_path)
-        if segment_dir.is_symlink():
+        seg_mode = lstat_mode_or_none(segment_dir)
+        if seg_mode is not None and stat.S_ISLNK(seg_mode):
             return False
         if path.name == "local.db" and not (db_is_file or event_is_file):
             return events_daily_has_segments(segment_dir)
