@@ -19,7 +19,7 @@ from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
-from heapq import heappop, heappush
+from heapq import heapify, heappop, heappush
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from typing import Any
@@ -1127,7 +1127,8 @@ class _MinCountHeap:
     def copy(self) -> _MinCountHeap:
         cloned = _MinCountHeap()
         cloned._counts = dict(self._counts)
-        cloned._heap = list(self._heap)
+        cloned._heap = list(self._counts)
+        heapify(cloned._heap)
         return cloned
 
     def add(self, item: Any) -> None:
@@ -1565,9 +1566,10 @@ def _advance_incremental_due_state(
         jobs_to_eval.update(job_keys_by_effective_id.get(eff_id, ()))
 
     for jkey in jobs_to_eval:
-        for old_val in job_candidates.pop(jkey, ()):
-            static_heap.remove(old_val)
+        old_cands = job_candidates.pop(jkey, ())
         if jkey not in raw_jobs:
+            for old_val in old_cands:
+                static_heap.remove(old_val)
             now_dep_jobs.discard(jkey)
             continue
         eff_id = job_effective_id[jkey]
@@ -1578,6 +1580,8 @@ def _advance_incremental_due_state(
             job_candidates[jkey] = cands
             for val in cands:
                 static_heap.add(val)
+        for old_val in old_cands:
+            static_heap.remove(old_val)
         if dep_now:
             now_dep_jobs.add(jkey)
         else:

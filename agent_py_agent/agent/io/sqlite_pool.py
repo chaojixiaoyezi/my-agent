@@ -1303,14 +1303,24 @@ def reserve_sqlite_connection(path, *, fds=None):
 
 def begin_queued_sqlite_write(path: Path, conn, *, deadline: float) -> None:
     """只排 BEGIN IMMEDIATE，取得 SQLite 写事务后马上移交队头。"""
-    from ..runtime_db.recovery_guard import SQLiteWriteAdmissionDeferred
+    from ..runtime_db.recovery_guard import (
+        SQLiteWriteAdmissionDeferred,
+        sqlite_attempt_busy_timeout,
+    )
+
+    def _begin_with_remaining() -> None:
+        remaining = deadline - _now()
+        if remaining <= 0:
+            raise SQLiteWriteAdmissionDeferred()
+        with sqlite_attempt_busy_timeout(conn, int(remaining * 1000)):
+            conn.execute("BEGIN IMMEDIATE")
 
     if capacity_class() != "ordinary" or not sqlite_checkout_may_wait() or thread_holds_sqlite_transaction():
-        conn.execute("BEGIN IMMEDIATE")
+        _begin_with_remaining()
         return
     # 写入方已经持有连接，不能排在等待连接归还的队头后面。
     with _CAPACITY.fifo_turn((_absolute(path), "ordinary", "write"), deadline, SQLiteWriteAdmissionDeferred):
-        conn.execute("BEGIN IMMEDIATE")
+        _begin_with_remaining()
 
 
 def physical_sqlite_close_confirmed(connection) -> bool:

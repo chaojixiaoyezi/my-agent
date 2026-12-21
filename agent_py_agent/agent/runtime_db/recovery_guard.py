@@ -285,15 +285,36 @@ def retry_transient_sqlite_busy(
 #   （每次重试仍先走池的“回收 + 有界 FIFO 等待”），抖动错开同秒重试；总时长不超过 SETTLE_ADMISSION_RETRY_BUDGET_SECONDS，
 #   到期把最后一次延后原样上抛。醒来后按退避前同一口径复核期限与取消/中断：退避期间到来的停止不能再换来一次重放。
 # 函数用途: 在有界预算内重放效果后结算的持久化，返回 persist 的结果。
+_SETTLEMENT_DEADLINE: ContextVar[float | None] = ContextVar("settlement_deadline", default=None)
+
+
+def settlement_remaining_seconds() -> float | None:
+    deadline = _SETTLEMENT_DEADLINE.get()
+    if deadline is None:
+        return None
+    return max(0.0, deadline - time.monotonic())
+
+
+def _call_with_settlement_deadline(persist: Callable[[], T], deadline: float) -> T:
+    token = _SETTLEMENT_DEADLINE.set(deadline)
+    try:
+        return persist()
+    finally:
+        _SETTLEMENT_DEADLINE.reset(token)
+
+
 def retry_settlement_admission(persist: Callable[[], T]) -> T:
     from ..concurrency.retry import jittered_backoff
     from ..io.sqlite_pool import SQLITE_POOLED_CAPACITY_WAIT_SECONDS
 
+    existing = _SETTLEMENT_DEADLINE.get()
     deadline = time.monotonic() + SETTLE_ADMISSION_RETRY_BUDGET_SECONDS
+    if existing is not None:
+        deadline = min(deadline, existing)
     attempt = 0
     while True:
         try:
-            return persist()
+            return _call_with_settlement_deadline(persist, deadline)
         except Exception as exc:
             remaining = deadline - time.monotonic()
             if remaining <= 0 or not is_transient_sqlite_busy_error(exc):
