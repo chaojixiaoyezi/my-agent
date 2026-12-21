@@ -11,6 +11,7 @@ _dispatch(下游对来源无感知)。依赖飞书官方 ``lark-oapi`` 的 ws.Cl
 报清晰中文错误、webhook 模式不受影响。
 """
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -307,6 +308,20 @@ def _card_response(resp: dict):
     return P2CardActionTriggerResponse(resp)
 
 
+def _retire_failed_sdk_start(inner) -> None:
+    # 1.7.1/1.9.0 的原 Client 各自创建 ExpiringCache._cron；只取消这一个首连失败实例的任务。
+    cron = inner._cache._cron
+    loop = cron.get_loop()
+    # 任务不一定属于 SDK 运输环：导入线程与启动线程不同时，缓存会取得启动线程的默认环。
+    if loop.is_running():
+        loop.call_soon_threadsafe(cron.cancel)
+    else:
+        cron.cancel()
+        [outcome] = loop.run_until_complete(asyncio.gather(cron, return_exceptions=True))
+        if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
+            raise outcome
+
+
 # LLM: 原 seen 缓存只是运输优化；inflight claim 必须释放，持久执行去重仍由 GatewayIngressStore 负责。
 # 类用途: 把官方 WS 事件交给同一飞书入站入口，按受理事实完成或撤销临时去重。
 class FeishuWsClient:
@@ -511,6 +526,7 @@ class FeishuWsClient:
         """启动长连(阻塞;lark-oapi 内部自管握手/心跳/重连)。"""
         try:
             import lark_oapi as lark
+            from lark_oapi.ws.exception import ClientException, ServerUnreachableException
         except ImportError as exc:
             raise RuntimeError(
                 "飞书长连接模式需要 lark-oapi:请 `pip install lark-oapi`。webhook 模式不受影响。"
@@ -534,13 +550,20 @@ class FeishuWsClient:
             builder = builder.register_p2_card_action_trigger(self._handle_card_action)
         handler = builder.build()
         _install_ws_actor_name_capture(handler)
-        self._client = lark.ws.Client(
+        inner = self._client = lark.ws.Client(
             self.app_id, self.app_secret, event_handler=handler, log_level=lark.LogLevel.INFO,
         )
-        install_ws_observation(self._client, card_handler_registered=self.on_card_action is not None
+        install_ws_observation(inner, card_handler_registered=self.on_card_action is not None
                                and hasattr(builder, 'register_p2_card_action_trigger'))
         logger.info("飞书长连接(WebSocket)已启动:主动连飞书网关收消息(免公网/不绑端口)")
-        self._client.start()  # 阻塞:内部 wss 长连 + 自动重连
+        try:
+            inner.start()  # 阻塞:内部 wss 长连 + 自动重连
+        except (ClientException, ServerUnreachableException):
+            # 两版 SDK 这两个起错出口都在创建 ping 前；已连的运输不在此收场。
+            if inner._conn is None:
+                _retire_failed_sdk_start(inner)
+                self._client = None
+            raise
 
     # LLM: 只发布停止请求，不丢 SDK 句柄；退出由外层线程 join 观察。
     # 函数用途: 中断重连退避并尽力关闭原 SDK，不声称已退出。
