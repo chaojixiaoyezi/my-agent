@@ -63,6 +63,7 @@ from ...models import (
     SUBAGENT_FAILED_RESULT_STATUSES,
     SUBAGENT_RECOVERY_CLOSED_STATUSES,
     SUBAGENT_RETRYABLE_FAILURE_STATUSES,
+    SUBAGENT_TERMINAL_STATUSES,
     CapabilityGap,
     CapabilityGrant,
     CapabilityRequest,
@@ -224,7 +225,7 @@ class SubAgentRunSummariesReport:
 
 # LLM: 仅摘要投影调用此纯校验；严格内置类型排除容器、bool及可变子类，不转换坏值，不修改缓存或完整读取器。
 # 函数用途: 验证身份、非空状态和有限数值时间后构造轻摘要，让坏字段沿扫描器原逐条 load_errors 返回。
-def _validated_run_summary(task: SubAgentTask) -> SubAgentRunSummary:
+def _validated_run_summary(task: SubAgentTask | SubAgentRunSummary) -> SubAgentRunSummary:
     run_id, root_id, status = task.id, task.root_id, task.status
     updated_at, created_at = task.updated_at, task.created_at
     for name, value in (("id", run_id), ("root_id", root_id), ("status", status)):
@@ -355,7 +356,7 @@ class SubAgentPersistenceService:
         # 近期 mtime 仍强制重读，以防多代替换后 inode 重用且时间戳同片；旧文件继续享有缓存收益。
         # 其余情况同时核对 inode、大小和 ctime，避免只看 mtime 漏掉原子替换。
         # 命中后仍只 stat；返回 deepcopy 副本，调用方修改不会污染缓存对象。
-        self._run_cache: dict[str, tuple[tuple[int, int, int, int, int], SubAgentTask]] = {}
+        self._run_cache: dict[str, tuple[tuple[int, int, int, int, int], SubAgentTask | SubAgentRunSummary]] = {}
         self._run_cache_canonical: dict[str, tuple[Path, tuple]] = {}
         self._missing_canonical_cache: dict[str, tuple[tuple[int, int, int, int, int], Path]] = {}
         self._run_cache_lock = threading.RLock()
@@ -839,7 +840,7 @@ class SubAgentPersistenceService:
             run_id = task_file.parent.name
             seen.add(run_id)
             try:
-                task = self._cached_run_ref(run_id, task_file)
+                task = self._cached_run_ref(run_id, task_file, summary_only=True)
                 runs.append(_validated_run_summary(task))
             except Exception as exc:
                 report = runtime_error_report(exc, context="subagents.load")
@@ -1069,7 +1070,9 @@ class SubAgentPersistenceService:
 
     # LLM: stat/解析在锁外，命中/发布同时核locator与canonical年龄和指纹；引用不可改，年轻canonical绝不复用。
     # 函数用途: 核对locator和canonical后复用快照，不让慢磁盘占住其它run的缓存锁。
-    def _cached_run_ref(self, run_id: str, task_file: Path) -> SubAgentTask:
+    def _cached_run_ref(
+        self, run_id: str, task_file: Path, *, summary_only: bool = False,
+    ) -> SubAgentTask | SubAgentRunSummary:
         stat = task_file.stat()
         signature = cache_stat_signature(stat)
         with self._run_cache_lock:
@@ -1079,6 +1082,8 @@ class SubAgentPersistenceService:
         age = _now() - stat.st_mtime_ns / 1e9
         if missing is not None and missing[0] == signature and not missing[1].exists():
             raise FileNotFoundError(f"子代理记录不存在: {run_id}")
+        canonical = before = None
+        repeat_detail = False
         if cached is not None and cached[0] == signature and target is not None:
             try:
                 canonical_stat = target[0].stat()
@@ -1087,10 +1092,11 @@ class SubAgentPersistenceService:
             except OSError:
                 unchanged = False
             if unchanged and age >= self._RUN_CACHE_COARSE_MTIME_GUARD_SECONDS:
-                return cached[1]
-        canonical = None
-        before = None
-        if stat.st_size <= self._MAX_RUN_CACHE_ITEM_BYTES:
+                if summary_only or not isinstance(cached[1], SubAgentRunSummary):
+                    return cached[1]
+                canonical, before = target[0], canonical_stat
+                repeat_detail = True
+        if before is None and stat.st_size <= self._MAX_RUN_CACHE_ITEM_BYTES:
             payload = json.loads(task_file.read_text(encoding="utf-8"))
             if isinstance(payload, dict):
                 canonical = canonical_state_path_from_payload(payload) or task_file
@@ -1126,6 +1132,11 @@ class SubAgentPersistenceService:
                              and _now() - before.st_mtime_ns / 1e9 >= self._RUN_CACHE_COARSE_MTIME_GUARD_SECONDS)
             except OSError:
                 pass
+        snapshot: SubAgentTask | SubAgentRunSummary = task
+        if cacheable and not repeat_detail and task_status_in(task.status, SUBAGENT_TERMINAL_STATUSES):
+            # 755：2,304 个终态只读一次详情却保留约 106 MB。先留摘要；同代再次读详情才留完整记录。
+            # 这里保留原字段值；只有摘要入口沿既有严格校验报告旧记录的字段错误。
+            snapshot = SubAgentRunSummary(task.id, task.root_id, task.status, task.updated_at, task.created_at)
         with self._run_cache_lock:
             self._missing_canonical_cache.pop(run_id, None)
             if cacheable:
@@ -1133,7 +1144,7 @@ class SubAgentPersistenceService:
                     evicted = next(iter(self._run_cache))
                     self._run_cache.pop(evicted, None)
                     self._run_cache_canonical.pop(evicted, None)
-                self._run_cache[run_id] = (signature, task)
+                self._run_cache[run_id] = (signature, snapshot)
                 self._run_cache_canonical[run_id] = (canonical, cache_stat_signature(before))
             else:
                 self._run_cache.pop(run_id, None)
