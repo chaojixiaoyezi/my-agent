@@ -25,26 +25,34 @@ def _task(workspace, run_id: str, root: str) -> SubAgentTask:
 
 
 def _published_pending_run(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
     from agent_py_agent.agent.subagents.manager import SubAgentManager
     from agent_py_agent.agent.subagents.services.base import CreateRunParams
     from agent_py_agent.agent.subagents.services.persistence import service
 
     manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
     params = CreateRunParams(goal="同一工作", thought="", plan=[], attributes={"work_scope_key": "one-work"})
-    original = service.write_private_json_file_atomic
     published = []
 
-    def fail_locator(path, payload, *args, **kwargs):
-        if path.parent.parent == manager.workspace and path.name == "task.json":
-            published.append(payload["run_id"])
-            raise OSError("locator interrupted after canonical publication")
-        return original(path, payload, *args, **kwargs)
+    @contextmanager
+    def publish_canonical_only(initial):
+        directory = initial.publication.task_dir
+        (initial.pending / "run").rename(directory)
+        service._sync_parent_directory(directory)
+        published.append(initial.publication.task.id)
+        yield
+
+    def fail_after_canonical_publish(*_args, **_kwargs):
+        raise OSError("locator interrupted after canonical publication")
 
     with monkeypatch.context() as failure:
-        failure.setattr(service, "write_private_json_file_atomic", fail_locator)
+        failure.setattr(service.InitialRunFiles, "publish", publish_canonical_only)
+        failure.setattr(service, "_finish_initial_publication", fail_after_canonical_publish)
         with pytest.raises(OSError, match="locator interrupted"):
             manager.create_run(params=params)
     run_id, = published
+    assert not (manager.workspace / run_id / "task.json").exists()
     assert manager.persistence.run_index.readiness()["pending"]
     return manager, run_id
 
