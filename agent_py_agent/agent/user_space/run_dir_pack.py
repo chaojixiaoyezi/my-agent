@@ -15,6 +15,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import stat
@@ -27,6 +28,8 @@ from ..common.nofollow_fs import open_directory_beneath
 from ..common.tool_output_paths import RunPackReadError, check_tool_output_index_deadline
 
 # 运行工作区在热路径上导入本模块（run_workspace）：owner_state、月段与 SQLite 模块只在真要读写包时才导入。
+
+_logger = logging.getLogger(__name__)
 
 RUN_DIR_STREAM = "run_workspace"
 # 本版新建运行时写进 run_workspace.json 的归属标记；之后本版重写沿用，旧版不写也不认。
@@ -379,6 +382,20 @@ def _collect_tool_output_indexes(snapshot):
     paths = []
     for _, path, error in snapshot.tool_output_indexes(""):
         if error is not None:
+            relative = path.relative_to(snapshot.owner_root)
+            # 722 已证实单条 lstat EIO 会阻断历史引用；只在原散目录独立证实缺席时采信已发表的包。
+            try:
+                os.close(open_directory_beneath(snapshot.owner_root, relative.parts[:3], require_dir_fd=True))
+            except FileNotFoundError:
+                source = error.__cause__
+                _logger.warning("RUN_PACK_METADATA_READ_RECOVERED path=%s errno=%s source=%s",
+                                relative.as_posix(), source.errno, source.strerror)
+                paths.append(path)
+                continue
+            except OSError as proof_error:
+                error.add_note(f"RUN_PACK_DIRECTORY_PROOF_UNAVAILABLE: {type(proof_error).__name__} errno={proof_error.errno}")
+                raise error from error.__cause__
+            # 原散目录仍在：当前覆盖未知，不拿旧包替代。
             raise error
         if path is not None:
             paths.append(path)
