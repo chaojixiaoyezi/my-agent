@@ -1043,4 +1043,244 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         RecoveryAction.REPORT_BLOCKER,
         "静态站点扫描没有完整覆盖；核对原扫描限制和未读范围后重新验证。",
     ),
+    error_entry(
+        "FR_BOUND_CURSOR_REQUIRED", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "分页游标未绑定当前命名空间、代次或合法非负修订号，读取已被拒绝；请清空失效游标从第一页重读，或传入同域返回的原游标。",
+    ),
+    error_entry(
+        "FR_CANONICAL_KEY_REQUIRED", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "来源身份键缺少必填字段、包含空字节或字段类型不合法，操作已被拒绝；请按该存储域声明的键字段补齐规范字符串键后重试。",
+    ),
+    error_entry(
+        "FR_CANONICAL_SOURCE_FIELD_MISSING", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "构造规范来源身份时缺少域契约要求的键字段，未执行任何读写；请核对域键定义并补齐全部必需字段后重新提交。",
+    ),
+    error_entry(
+        "FR_DUPLICATE_DOMAIN", "contract",
+        RecoveryAction.REPORT_BLOCKER,
+        "存储域注册表中存在重复域名，装载已被拒绝；请核查存储域目录声明并移除重复域名。",
+    ),
+    error_entry(
+        "FR_INCOMPLETE_DOMAIN_CONTRACT", "contract",
+        RecoveryAction.REPORT_BLOCKER,
+        "存储域契约缺少键字段、来源模式或导回阶段声明，或包含重复键字段，装载已被拒绝；请补齐该存储域的完整契约定义。",
+    ),
+    error_entry(
+        "FR_INVALID_KEY_FORM", "contract",
+        RecoveryAction.REPORT_BLOCKER,
+        "存储域声明的键形式名称重复、字段为空或可空字段超出键集合，契约校验被拒绝；请修正该存储域的键形式定义。",
+    ),
+    error_entry(
+        "FR_OWNER_FD_UNAVAILABLE", "storage",
+        RecoveryAction.REPORT_BLOCKER,
+        "无法打开受保护的物理用户目录文件描述符，操作在写入前已拒绝；请核查宿主文件系统目录描述符支持与用户目录状态。",
+    ),
+    error_entry(
+        "FR_PHYSICAL_OWNER_ANCHOR_REQUIRED", "permission",
+        RecoveryAction.REPORT_BLOCKER,
+        "用户级存储域要求工作区路径精确锚定在物理用户根目录，传入子路径已被拒绝；请改用对应的物理用户根路径并核对作用域。",
+    ),
+    error_entry(
+        "FR_PHYSICAL_OWNER_CHANGED", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "核验期间物理用户根目录身份发生变化，本次操作已中止且未覆盖数据；请保留现场并重新确认当前物理用户目录绑定。",
+    ),
+    error_entry(
+        "FR_POSITIVE_BOUNDED_PAGE_REQUIRED", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "分页大小不是正整数或超出了单页上限，请求未执行；请将分页大小调整到允许的正整数范围内后重试。",
+    ),
+    error_entry(
+        "FR_REGISTERED_WORKSPACE_REQUIRED", "permission",
+        RecoveryAction.REPORT_BLOCKER,
+        "目标工作区不是已登记的规范运行工作区或存储库路径，访问已被拒绝；请核对工作区路径及本地库登记状态后再操作。",
+    ),
+    error_entry(
+        "FR_RELEASE_READER_COVERAGE_REQUIRED", "contract",
+        RecoveryAction.REPORT_BLOCKER,
+        "存储域旧版回读目录缺少有效且无重复的读口模块声明，契约已被拒绝；请补齐各兼容版本的回读模块清单。",
+    ),
+    error_entry(
+        "FR_UNKNOWN_KEY_FORM", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "请求的键形式未在该存储域契约中声明，操作未执行；请改用该存储域已登记的键形式名称后重新调用。",
+    ),
+    error_entry(
+        "FR_UNRESOLVABLE_EXPORT_ORDER", "contract",
+        RecoveryAction.REPORT_BLOCKER,
+        "存储域导回依赖存在循环或引用了未登记的前置域，无法确定导回顺序；请修正存储域间的导回前置依赖声明。",
+    ),
+    error_entry(
+        "FR_WORKSPACE_CHANGED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "读取窗口内工作区登记信息已换代，本次结果不作为有效依据；请重新获取当前工作区快照后从头读取。",
+    ),
+    error_entry(
+        "K7_MIRROR_MISMATCH", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "权威控制文件与状态库镜像记录不一致，导回核验已拒绝放行；请保留原控制文件与状态库，人工核对差异原因后再处理。",
+    ),
+    error_entry(
+        "OWNER_DAY_VOLUME_PROOF_MISMATCH", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "按日归档卷尾部证明与见证记录或准备票不匹配，未采用磁盘尾部；请保留原卷并核对同一物理用户的见证记录与准备票后再恢复。",
+    ),
+    error_entry(
+        "OWNER_DAY_VOLUME_SEQUENCE_EXHAUSTED", "resource",
+        RecoveryAction.REPORT_BLOCKER,
+        "当天按日归档卷的段序号已达上限，本次追加已被拒绝；请保留现有归档卷并切换到新的归档代次。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_BYTE_LIMIT", "resource",
+        RecoveryAction.CHANGE_STRATEGY,
+        "单次写入或单页读取的键值与签名字节总量超出状态库上限，本次未整批执行；请拆小批次或缩减单条记录体积后重试。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_CURSOR_MISMATCH", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "状态行分页游标不属于当前命名空间或超出当前可见序号上界，读取已被拒绝；请清空旧游标并从首页重新分页读取。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_INVALID_KEY_OR_LIMIT", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "状态行键名非法（为空、含空字节或超长）或批次条数不在允许范围内，操作未开始；请修正键名与条数参数后重新提交。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_INVALID_REVISION", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "传入的期望修订号不是合法非负整数或超出整数上限，写入已被拒绝；请先读取当前头记录取得真实修订号后再提交。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_INVALID_SOURCE_OR_VALUE", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "待写入的状态值、非空来源签名字节不合法或同一批次内存在重复键，本次未写入；请核对字节负载与唯一键后重新提交。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_INVALID_STORED_SIZE", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "状态库中已存记录的字节长度异常或超出单页上限，分页读取已中止；请保留原状态库并核查该命名空间的数据完整性。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_NAMESPACE_LIMIT", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "工作区、化身标识与域名合计长度超出命名空间字节上限，仓库未打开；请核对规范工作区与存储域参数。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_PAGE_LIMIT", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "请求的分页行数不在状态库允许的单页行数范围内，读取未执行；请将分页行数调整到允许范围内后重试。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_PREPARE_CONFLICT", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "同一键下已存在内容或票据不同的待提交准备票，本次准备或撤回已被拒绝；请先读取待提交记录核对现状后再决定提交或撤回。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_PREPARE_MISSING", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "未找到匹配的待提交准备票或当前头状态已不满足发表条件，本次未发表；请重新读取当前头记录与待提交票据后再处理。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_PREPARE_NAMESPACE_MISMATCH", "validation",
+        RecoveryAction.REPAIR_TOOL_ARGUMENTS,
+        "传入的准备票对象无效或不属于当前命名空间仓库，操作已被拒绝；请使用同一命名空间仓库签发的准备票提交或撤回。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_REV_CONFLICT", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "期望修订号与当前已提交头记录不一致，本次条件更新未改动数据；请重新读取最新头记录与修订号后合并再试。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_REVISION_EXHAUSTED", "resource",
+        RecoveryAction.REPORT_BLOCKER,
+        "该状态键的修订号已达整数上限，已拒绝原地递增写入；请保留现有记录并执行换代迁移。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_SCHEMA_MISMATCH", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "状态库内登记的文件缩减表结构指纹与当前版本不一致，未覆盖改动；请保留原状态库并核实结构版本后再按兼容流程升级。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_SCHEMA_REQUIRED", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "当前用户状态库尚未安装所需的文件缩减行表结构，读写已被拒绝；请先通过受控迁移事务完成表结构安装。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_SEQUENCE_EXHAUSTED", "resource",
+        RecoveryAction.REPORT_BLOCKER,
+        "当前命名空间的行出生序号或已发布段序号已达上限，本次未写入；请保留原库并切换到新的归档代次。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_SOURCE_CHANGED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "镜像写入前后核验发现底层来源文件已变化，事务已回滚；请按最新来源文件重新读取采样后再提交。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_TOMBSTONED", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该规范键已记录删除墓碑，系统已拒绝恢复旧准备票或回填旧来源；请尊重已删除状态，不要用旧文件覆盖墓碑。",
+    ),
+    error_entry(
+        "OWNER_STATE_FR_TRANSACTION_REQUIRED", "contract",
+        RecoveryAction.REPORT_BLOCKER,
+        "安装或更新状态库表结构必须在显式数据库写事务内执行，当前非事务调用已被拒绝；请通过宿主受控写事务入口调用。",
+    ),
+    error_entry(
+        "READBACK_SOURCE_MISSING", "storage",
+        RecoveryAction.REPORT_BLOCKER,
+        "缺少旧版发布源码归档（如本地仓库历史不可用），无法完成导回前的旧读口回读校验，已拒绝放行交接；请在具备完整源码归档的环境执行。",
+    ),
+    error_entry(
+        "ROOT_HEAD_TOMBSTONED", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "子代理创建根影子记录已标记删除墓碑，影子写入已被拒绝；请保留现有墓碑交由写端切换流程处理，不要从旁路重建。",
+    ),
+    error_entry(
+        "ROOT_PHYSICAL_OWNER_CHANGED", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "子代理创建根所在工作区的物理用户与状态库命名空间不一致，影子同步已被拒绝；请核对物理用户目录归属，不得跨用户写入。",
+    ),
+    error_entry(
+        "ROOT_SOURCE_MOVING", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "创建根控制文件在连续核验期间持续并发变动，本次影子同步未确认落定并以原文件为准；请待并发创建稳定后由后续操作重新核对。",
+    ),
+    error_entry(
+        "ROOT_SOURCE_UNVERIFIED", "storage",
+        RecoveryAction.REPORT_BLOCKER,
+        "创建根来源标记或锁文件不是单链接普通文件，影子核验已拒绝读取；请核查工作区子代理目录下的锁与标记文件类型及硬链接数。",
+    ),
+    error_entry(
+        "ROOT_WORKSPACE_UNVERIFIED", "path",
+        RecoveryAction.REPORT_BLOCKER,
+        "子代理创建根工作区路径包含符号链接、父目录不匹配或目录缺失，已拒绝同步状态库；请核对规范运行工作区目录结构。",
+    ),
+    error_entry(
+        "RUN_SOURCE_INCOMPLETE", "storage",
+        RecoveryAction.REPORT_BLOCKER,
+        "导回运行工作区时发现已恢复运行的散件缺少必需文件（如身份、状态、时间线或工具输出），导回已中止；请保留原包与现有散件并补齐核查缺失项。",
+    ),
+    error_entry(
+        "RUN_SOURCE_UNREADABLE", "storage",
+        RecoveryAction.REPORT_BLOCKER,
+        "导回运行工作区散件无法安全读取、文件权限不是私有或结构损坏，导回已被拒绝；请核查散件权限、链接状态与文件内容完整性。",
+    ),
+    error_entry(
+        "SOURCE_UNKNOWN", "source",
+        RecoveryAction.MANUAL_REVIEW,
+        "导回分页或归档段修订元数据出现未识别状态，无法证明来源完整，导回已停止；请保留原状态库与卷段并人工核查水位与段清单。",
+    ),
+    error_entry(
+        "TARGET_UNSUPPORTED", "contract",
+        RecoveryAction.REPORT_BLOCKER,
+        "导回目标路径不在该存储域声明的单层叶路径内，或触碰了数据库与锁侧车等受禁后缀，导回已被拒绝；请核对存储域导出目标契约。",
+    ),
+    error_entry(
+        "WATERMARK_CHANGED", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "导回期间用户目录身份、代次、分页摘要或已核验水位发生变化，当前导回批次已中止且未放行切换；请待写端静止后重新生成完整导回计划。",
+    ),
 )
