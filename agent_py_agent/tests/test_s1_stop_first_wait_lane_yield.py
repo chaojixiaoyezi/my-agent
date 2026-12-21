@@ -144,7 +144,7 @@ def test_stop_lane_backlog_hands_off_first_proof_after_original_manifest_is_dura
     unregister = stop_convergence.register_stop_obligation_waker(paths, lambda: woken.append(True))
     try:
         code, body = _stop(gateway, "stop-proof-handoff")
-        assert code == 202 and body["control_state"] == "stop_convergence_pending", body
+        assert code == 202 and body["control_state"] == "prepared", body
         operation_id = body["operation_id"]
         assert not evaluated and woken and _obligations(gateway) == [operation_id]
         receipt = operations.read_gateway_control_operation(paths, operation_id)

@@ -34,10 +34,15 @@ def test_stop_handoff_receipt_follows_original_cancel_and_exit_evidence(gateway)
     def post():
         return _request(gateway, "POST", "/control", body)
 
-    def assert_unknown(reply):
-        assert reply["delivery_status"] == "unknown" and reply["control_state"] == "stop_convergence_pending", reply
-        assert reply["details"]["convergence"]["proofs"] == dict.fromkeys(_ALL_PROVEN, False)
-        assert "已送达" not in reply["message"] and "operation_id" in reply["message"]
+    def assert_unknown(reply, state="prepared"):
+        assert reply["delivery_status"] == "unknown" and reply["control_state"] == state, reply
+        if state == "prepared":
+            # 708 起锁被占时首回执停在 prepared，尚无任何收敛证明。
+            assert "convergence" not in reply.get("details", {}), reply
+            assert "已送达" not in reply["message"] and "等待送达" in reply["message"]
+        else:
+            assert reply["details"]["convergence"]["proofs"] == dict.fromkeys(_ALL_PROVEN, False)
+            assert "已送达" not in reply["message"]
 
     def prove_on_stop_lane():
         assert current_thread().name.startswith("gateway-http-stop")
@@ -82,14 +87,14 @@ def test_stop_handoff_receipt_follows_original_cancel_and_exit_evidence(gateway)
         # 等磁盘真的进入 pending 才模拟旧版回执，使用首个 HTTP 回执中尚未确认的四证。
         stored = read_json_file(path)
         assert stored["state"] == "stop_convergence_pending"
-        stored["result"]["details"]["convergence"] = pending["details"]["convergence"]
+        stored["result"]["details"]["convergence"]["proofs"] = dict.fromkeys(_ALL_PROVEN, False)
         stored["result"].pop("delivery_status", None)
         stored["result"]["message"] = "停止已送达，正在确认目标全部退出；可用同一 operation_id 查询进度。"
         write_json_file_atomic(path, stored)
         old = path.read_bytes()
         code, reread = _request(gateway, "GET", f"/control-status/{op}")
         assert code == 200 and reread["operation_id"] == op and path.read_bytes() == old
-        assert_unknown(reread)
+        assert_unknown(reread, "stop_convergence_pending")
         write_json_file_atomic(path, positive)
 
         # 旧回执也可能保留真实资源失败；已核实的取消与该失败分开，显式拒绝仍须保留。
@@ -147,8 +152,8 @@ def test_first_stop_write_preserves_handoff_on_readback(gateway, monkeypatch, wi
         op = replies[0][1]["operation_id"]
         for code, reply in replies:
             assert code == 202 and reply["operation_id"] == op, reply
-            assert reply["control_state"] == "stop_convergence_pending" and reply["delivery_status"] == "unknown", reply
-            assert reply["details"]["convergence"]["proofs"] == dict.fromkeys(_ALL_PROVEN, False)
+            assert reply["control_state"] == "prepared" and reply["delivery_status"] == "unknown", reply
+            assert "convergence" not in reply.get("details", {}), reply
         assert read_json_file(_receipt_path(gateway, op))["state"] == "prepared"
     assert operations.drain_stop_obligations(agent, paths) is None
     assert read_json_file(paths.terminal / original.name)["terminal_response"]["status"] == "cancelled"
