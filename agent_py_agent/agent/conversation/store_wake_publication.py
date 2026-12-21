@@ -58,6 +58,12 @@ _TASK_GUARDS = ContextVar("wake_task_responsibility_guards", default=())
 _LOG = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class _WakeRootBinding:
+    wake_id: str
+    roots: frozenset[str]
+
+
 class _WakeSourceError(WakeLocatorSourceUnreadableError):
     def __init__(self, path: Path, cause: BaseException | str, *, missing: tuple[Path, ...] = ()):
         detail = compact_error_message(cause) if isinstance(cause, BaseException) else cause
@@ -67,6 +73,7 @@ class _WakeSourceError(WakeLocatorSourceUnreadableError):
                          invariant="readable_original", record_key=path.stem)
         # 解析异常用于重建原因链，不是 watchdog 要落盘的字符串 reason。
         self.path, self.missing, self.source_reason = path, missing, cause
+        self.root_binding: _WakeRootBinding | None = None
 
 
 _WakeGeneration = tuple[int, int, int, int, int]
@@ -111,9 +118,15 @@ class _RootPageAdvance:
     checkpoint: _WakePageCursor
     following: _WakePageCursor | None = None
     error: _WakeSourceError | None = None
-    blocked: _WakeSourceError | None = None
     inspection: _RootInspection | None = None
     examined: tuple[_WakeExaminedEntry, ...] = ()
+
+    @property
+    def can_observe_roots(self) -> bool:
+        return self.ready or (bool(self.faults) and self.inspection is not None and self.following is None)
+
+    def unattributed_fault(self) -> _WakeSourceError | None:
+        return next((error for error, binding in _scope_wake_failures(self.faults) if binding is None), None)
 
 
 # 同根重建沿原索引 EX 串行；弱值随会话根上下文一同释放，不常驻累积历史根。
@@ -435,6 +448,10 @@ def recover_task_responsibility_index(storage: ConversationStorage, *, blocking:
         raise DataCorruptionError("task wake locator recovery is pending")
 
 
+def _signal_roots(signal, identity):
+    return frozenset(key for key in (signal.root_task_id, signal.source_agent_id, identity[1] if identity else '') if key)
+
+
 # LLM: 定位先于prepared/canonical提交；崩溃留下孤儿引用会返回unknown，绝不会漏掉已提交责任。
 #   锁忙原样上抛，非阻塞争用仍在任何prepared/canonical写前拒绝；其它SQLite错误是投影丢失：删索引让读者报unknown，
 #   canonical照常发布，下次task门入口或可写初始化从权威源重建；删不掉则上抛，不能带着缺这条定位的complete覆盖继续。
@@ -444,13 +461,38 @@ def _index_signal(conn, signal, receipt_required):
     if identity is not None:
         conn.execute("INSERT OR REPLACE INTO locators VALUES (?, ?, ?, ?, ?, ?)",
                      (*identity, signal.wake_signal_id, signal.dedupe_key, signal.urgency, int(receipt_required)))
-    roots = {key for key in (signal.root_task_id, signal.source_agent_id, identity[1] if identity else '') if key}
+    roots = _signal_roots(signal, identity)
     conn.executemany("INSERT OR REPLACE INTO root_locators VALUES(?,?,?,?)",
                      ((key, signal.wake_signal_id, signal.thread_id, signal.dedupe_key) for key in roots))
 
 
 class WakeIndexRepairRequired(DataCorruptionError):
     pass
+
+
+class WakeRootCoveragePending(WakeIndexRepairRequired):
+    pass
+
+
+class WakeRootSourceUnavailable(WakeIndexRepairRequired):
+    def __init__(self, error: _WakeSourceError, *, attributed: bool):
+        super().__init__(str(error))
+        self.reason = error.error_code
+        self.attributed = attributed
+
+
+def _scope_wake_failures(failures):
+    # 队列和回执可指向同一个失读位置；只信解冻并核对路径的原回执，不信派生索引。
+    by_path = {}
+    for fault in failures:
+        by_path.setdefault(fault.path, []).append(fault.error)
+    for errors in by_path.values():
+        bindings = {error.root_binding for error in errors if error.root_binding is not None}
+        yield errors[0], next(iter(bindings)) if len(bindings) == 1 else None
+
+
+def _root_source_directories(storage):
+    return storage.wake_queue_dir / 'urgent', storage.wake_queue_dir / 'normal', storage.wake_dedupe_dir
 
 
 def _root_index_state(storage):
@@ -538,21 +580,23 @@ def _install_empty_task_index(storage, *, complete, blocking):
 
 def advance_root_wake_index(storage, limit, *, rebuild=False):
     """维护工位每次只推进一个目录页，完整覆盖随最后一页提交。"""
-    ready, _ = advance_root_wake_index_report(storage, limit, rebuild=rebuild)
-    return ready
+    page = advance_root_wake_index_report(storage, limit, rebuild=rebuild)
+    if page.error is not None:
+        raise page.error
+    return page.ready
 
 
 def advance_root_wake_index_report(storage, limit, *, rebuild=False):
-    """沿同一维护拍取就绪与已证实的持续原件故障；正常分页尚未完成不是故障。"""
+    """返回本拍覆盖与原始故障；正常分页尚未完成并不证明无后续唤醒。"""
     if not rebuild and "_wake_index_rebuild" not in storage.__dict__ and _root_index_state(storage) == 'complete':
-        return True, None
-    directories = (storage.wake_queue_dir / 'urgent', storage.wake_queue_dir / 'normal', storage.wake_dedupe_dir)
+        return _RootPageAdvance(True, (), _ROOT_UPGRADE_START)
+    directories = _root_source_directories(storage)
     with _publication_guard(storage.root, blocking=False), _task_index_guard(storage, exclusive=True, blocking=False):
         state = _root_index_state(storage)
         if state == 'complete' and not rebuild:
             # 另一进程也能完成同根迁移；沿原 EX 释放这边仍挂着的旧清单。
             _remember_index_rebuild(storage)
-            return True, None
+            return _RootPageAdvance(True, (), _ROOT_UPGRADE_START)
         if state in ('rebuild', 'complete'):
             _install_empty_task_index(storage, complete=False, blocking=False)
         debt = _unknown_index_rebuild(storage)
@@ -569,9 +613,7 @@ def advance_root_wake_index_report(storage, limit, *, rebuild=False):
                 page.inspection.examined[part][name] = inode
         _remember_index_rebuild(storage, page.faults, checkpoint=page.checkpoint,
                                 following=page.following, inspection=page.inspection)
-        if page.error is not None:
-            raise page.error
-        return page.ready, page.blocked
+        return page
 
 
 def _advance_root_page(storage, conn, directories, limit, debt):
@@ -595,10 +637,9 @@ def _advance_root_page(storage, conn, directories, limit, debt):
     if debt is not None and debt.following is not None:
         position = debt.following
         faults = {fault.source: fault for fault in debt.failures}
-    elif debt is not None and _same_failed_sources(debt.failures):
-        # 已核实是原坏件而非正常续页；watchdog 可累计既有检查，不必再读原件。
-        return _RootPageAdvance(False, debt.failures, checkpoint, blocked=debt.failures[0].error,
-                                inspection=inspection)
+    elif inspection is not None and _same_failed_sources(debt.failures):
+        # 本轮已经完成清点，确证同一坏件时保留证据，不必重读原件。
+        return _RootPageAdvance(False, debt.failures, checkpoint, inspection=inspection)
     if inspection is None:
         # 旧进程的 cookie 能继续旧读，但本进程没有此前核实的原件身份。
         if position != _ROOT_UPGRADE_START:
@@ -722,14 +763,44 @@ def _settle_root_page(conn, checkpoint, following, finished, faults, first_error
     _save_root_cursor(conn, following)
     return _RootPageAdvance(False, (), following, inspection=inspection, examined=tuple(examined))
 
-def root_wake_pending(storage, roots, ignore_id, limit):
+def _check_partial_root_coverage(storage, roots, ignore_id):
+    from ..io.bounded_directory import directory_generation
+
+    # 清点和最终收口不在同一事务；进入原门复核时，旧代次不能证明当前没有待办。
+    debt = _unknown_index_rebuild(storage)
+    if (debt is None or not debt.failures or debt.inspection is None or debt.following is not None
+            or debt.inspection.stamps != tuple(directory_generation(path) for path in _root_source_directories(storage))):
+        raise WakeRootCoveragePending('wake root migration incomplete')
+    unattributed = None
+    for error, binding in _scope_wake_failures(debt.failures):
+        if binding is None:
+            unattributed = unattributed or error
+        elif binding.wake_id != ignore_id and not binding.roots.isdisjoint(roots):
+            raise WakeRootSourceUnavailable(error, attributed=True) from error
+    if unattributed is not None:
+        raise WakeRootSourceUnavailable(unattributed, attributed=False) from unattributed
+
+
+def _original_wake_matches_root(storage, error, wake_id, thread_id, key, root):
+    # 热索引点查失读先核准确回执；已证是本轮原件，无须重建全户投影。
+    record, source = _read_record(storage.wake_dedupe_path(thread_id, key)), error.path
+    if record is None or _is_retired_wake_receipt(record):
+        return False
+    _, frozen = _frozen_pair(record, thread_id, key)
+    return (frozen.wake_signal_id == wake_id and source in _signal_install_paths(storage, frozen)
+            and root in _signal_roots(frozen, session_task_identity(frozen)))
+
+
+def root_wake_pending(storage, roots, ignore_id, limit, *, scoped=False):
     """每个执行根只需找一条当前或 prepared 唤醒。孤立定位或不完整覆盖保持未知。"""
     with _scoped_task_index(storage, blocking=False) as conn:
         conn.execute('BEGIN')
-        if dict(conn.execute('SELECT key,value FROM metadata')) != {
-                'schema': 'wake-task-locators.v2', 'coverage': 'complete'}:
-            raise WakeIndexRepairRequired('wake root coverage incomplete')
-        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='root_upgrade'").fetchone():
+        metadata = dict(conn.execute('SELECT key,value FROM metadata'))
+        if metadata != {'schema': 'wake-task-locators.v2', 'coverage': 'complete'}:
+            if not scoped or metadata != {'schema': 'wake-task-locators.v2', 'coverage': 'unknown'}:
+                raise WakeIndexRepairRequired('wake root coverage incomplete')
+            _check_partial_root_coverage(storage, roots, ignore_id)
+        elif conn.execute("SELECT 1 FROM sqlite_master WHERE name='root_upgrade'").fetchone():
             raise WakeIndexRepairRequired('wake root migration incomplete')
         for root in roots:
             rows = conn.execute('SELECT wake_id,thread_id,dedupe_key FROM root_locators '
@@ -737,7 +808,21 @@ def root_wake_pending(storage, roots, ignore_id, limit):
             for index, (wake_id, thread_id, key) in enumerate(rows):
                 if index == limit:
                     raise WakeIndexRepairRequired('wake root locator page incomplete')
-                signal = _read_existing_identity(storage, wake_id)
+                try:
+                    signal = _read_existing_identity(storage, wake_id)
+                except _WakeSourceError as exc:
+                    if scoped and key and isinstance(exc.source_reason, OSError):
+                        try:
+                            matches = _original_wake_matches_root(storage, exc, wake_id, thread_id, key, root)
+                        except (ValueError, TypeError, DataCorruptionError) as receipt_error:
+                            raise WakeIndexRepairRequired(
+                                f"cannot attribute unreadable wake {wake_id}: "
+                                f"publication receipt also failed ({compact_error_message(receipt_error)})"
+                            ) from exc
+                        if matches:
+                            _LOG.warning("%s", exc)
+                            raise WakeRootSourceUnavailable(exc, attributed=True) from exc
+                    raise
                 if signal is None and str(key or "").startswith("scheduler-run:"):
                     # 残留的根定位可能指向已结算、已打包的调度轮次：读打包件，仍按原件核身份；
                     # 读不了与原件缺失同样要求修索引（重建只按原件取源，会去掉这条残留）。
@@ -1318,9 +1403,17 @@ def _projection_source(storage, path, *, receipt):
             return None
         else:
             _, frozen = _frozen_pair(record, record.get("thread_id"), record.get("dedupe_key"))
-            if not (frozen.root_task_id or frozen.source_agent_id or session_task_identity(frozen)):
+            roots = _signal_roots(frozen, session_task_identity(frozen))
+            if not roots:
                 return None
-            signal = _installed_signal(storage, frozen)
+            try:
+                signal = _installed_signal(storage, frozen)
+            except _WakeSourceError as exc:
+                # 回执证明精确失读位置的全部根；内容冲突不借回执宣称归属。
+                if (isinstance(exc.source_reason, OSError)
+                        and path == storage.wake_dedupe_path(frozen.thread_id, frozen.dedupe_key)):
+                    exc.root_binding = _WakeRootBinding(frozen.wake_signal_id, roots)
+                raise
             if signal is None:
                 if record["phase"] != "prepared":
                     msg = f"published task wake {frozen.wake_signal_id} is missing during rebuild"

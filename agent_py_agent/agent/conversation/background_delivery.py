@@ -1485,6 +1485,12 @@ def _primary_attention_route(agent, job):
 
 
 def _verified_primary_route(agent, job):
+    if (job.get('owner') or {}).get('id') == agent.home_paths.owner_id:
+        return _verified_owner_primary_route(agent)
+    return None
+
+
+def _verified_owner_primary_route(agent):
     """只认本机默认对话或可核实的本人私聊。群没有个人兜底，不能按最近活跃的人选收件人。"""
     import json
 
@@ -1493,8 +1499,6 @@ def _verified_primary_route(agent, job):
 
     home = agent.home_paths
     owner = owner_identity_from_owner_id(home.owner_id)
-    if (job.get('owner') or {}).get('id') != home.owner_id:
-        return None
     if owner.provider == 'local' and owner.owner_kind == 'main':
         thread = _local_primary_thread(agent)
         if thread is not None:
@@ -1536,6 +1540,20 @@ def deliver_pickup_pressure(agent, key):
     metadata = {'background_delivery_reason': 'gateway_pickup_delay'}
     return deliver_thread_attention(agent.conversation_store, agent.delivery_service, thread, context, text,
                                     metadata, exact_local=True) == 'sent'
+
+
+def deliver_owner_wake_unverified(agent, source):
+    # 不走任何监控订阅或接管地址。同一原件沿已有会话/通道回执使用同一个投递键。
+    route = _verified_owner_primary_route(agent)
+    if route is None:
+        return 'no_owner_route'
+    thread, channel, target, _ = route
+    key = 'scheduler-owner-wake:' + _route_digest((agent.home_paths.owner_id, str(source)))
+    context = DeliveryContext(channel=channel, target=target, thread_id=thread.thread_id,
+                              mode='proactive', idempotency_key=key, hold_recipient_rejection=True)
+    text = '本空间有一条唤醒记录未核实，暂不能确定属于哪一轮。系统不会据此暂停或重跑任何一轮，会继续核对。'
+    return deliver_thread_attention(agent.conversation_store, resolve_delivery_channels(agent), thread, context, text,
+                                    {'background_delivery_reason': 'scheduler_owner_wake_unverified'}, exact_local=True)
 
 
 def _delivery_failure_routes(agent, job):

@@ -249,7 +249,10 @@ def _wakes(agent, run, children):
     from .store_wake_publication import WakeIndexRepairRequired, root_wake_pending
     roots = (run['run_id'], *(child.id for child in children))
     try:
-        return root_wake_pending(agent.conversation_store.storage, roots, run.get('wake_signal_id') or '', EVIDENCE_LIMIT_COUNT)
+        return root_wake_pending(agent.conversation_store.storage, roots, run.get('wake_signal_id') or '',
+                                 EVIDENCE_LIMIT_COUNT, scoped=True)
+    except WakeIndexRepairRequired:
+        raise
     except sqlite3.DatabaseError as exc:
         if is_sqlite_busy(exc):
             raise
