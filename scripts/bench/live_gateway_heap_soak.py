@@ -2,6 +2,7 @@
 控制端分三次 load 与两次 idle，分段写入 <lab>/control 管道；最后 stop。只输出合成数据的汇总。
 """
 
+import argparse
 from collections import Counter
 from queue import SimpleQueue, Empty
 import gc
@@ -26,13 +27,24 @@ from scripts.bench.measure_gateway_http_heap import native_usage
 
 
 def main():
-    quick_trace = sys.argv[1:] == ["--one-wave-trace"]
-    if sys.argv[1:] and not quick_trace:
-        raise ValueError("unknown diagnostic argument")
-    if quick_trace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--one-wave-trace", action="store_true")
+    parser.add_argument("--shape", choices=("control", "history", "children", "output", "large-db"))
+    parser.add_argument("--shaped-trace", action="store_true")
+    parser.add_argument("--wide-file-reads", action="store_true")
+    parser.add_argument("--stage-seconds", type=float, default=300)
+    parser.add_argument("--idle-stage-seconds", type=float)
+    parser.add_argument("--windows", type=int, default=50)
+    args = parser.parse_args()
+    quick_trace, tracing = args.one_wave_trace, args.one_wave_trace or args.shaped_trace
+    if tracing:
         if not sys._is_gil_enabled():
             raise ValueError("use -X gil=1 for Python allocation tracing")
         tracemalloc.start(1)
+    shape = None
+    if args.shape:
+        from scripts.bench.gateway_heap_shape import Shape, native_sse, TAG
+        from scripts.bench.gateway_heap_shape_metrics import snapshot as shape_snapshot, trace_top
     lab = Path(os.environ["HEAP_LAB"])
     home = Path(os.environ["MY_AGENT_HOME"])
     if (
@@ -85,7 +97,10 @@ def main():
         alive = Counter(re.sub(r"[_-][0-9]+$", "", x.name) for x in threading.enumerate())
         return dict(births=dict(births), live=dict(alive), gc_max_ns=max_gc_ns, gc_cycles=cycles)
 
-    tag = "bench740-complete"
+    tag = TAG if args.shape else "bench740-complete"
+
+    class FixtureServer(HTTPServer):
+        request_queue_size = 128  # 50 窗的假服务监听，两档并发用同一个接收深度。
 
     class Provider(BaseHTTPRequestHandler):
         calls = read_requests = child_request = child_accepted = child_calls = unclassified = 0
@@ -105,6 +120,7 @@ def main():
             names = {item["function"]["name"] for item in request.get("tools", [])}
             message, call = {"content": "fixture-no-verified-tools"}, None
             key = None
+            shape_message = None
             texts = [
                 str(m.get("content", ""))
                 for m in messages
@@ -144,6 +160,10 @@ def main():
                             user_text.split("Pass these exact arguments: ", 1)[1]
                         )[0]
                     call = ("my_agent_capability_probe", args, "probe")
+            elif shape is not None:
+                shape_message = shape.dispatch(names, messages)
+                if shape_message is not None:
+                    message = shape_message
             else:
                 user_text = [str(m.get("content", "")) for m in messages if m.get("role") == "user"]
                 matches = [k for text in user_text for k in re.findall(r"heap740-turn=(\d+/\d+);", text)]
@@ -191,7 +211,7 @@ def main():
                     message = {"content": "blue"}
                 else:
                     Provider.unclassified += 1
-            reason = "stop"
+            reason = "tool_calls" if message.get("tool_calls") else "stop"
             if call:
                 reason = "tool_calls"
                 name, args, kind = call
@@ -216,6 +236,17 @@ def main():
                     {"index": 0, "message": {"role": "assistant", **message}, "finish_reason": reason}
                 ],
             }
+            if request.get("stream") and shape is not None:
+                # 分帧按 TCP 写入；不靠人为 sleep 拉长业务。
+                raw = [b"data: " + msg(event) + b"\n\n" for event in native_sse(message, reason)]
+                raw.append(b"data: [DONE]\n\n")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(sum(map(len, raw))))
+                self.end_headers()
+                for frame in raw:
+                    self.wfile.write(frame)
+                return
             if request.get("stream"):
                 if call:
                     message["tool_calls"][0]["index"] = 0
@@ -240,7 +271,7 @@ def main():
             self.end_headers()
             self.wfile.write(body)
 
-    provider = HTTPServer(("127.0.0.1", 0), Provider)
+    provider = (FixtureServer if args.shape else HTTPServer)(("127.0.0.1", 0), Provider)
     pt = threading.Thread(target=provider.serve_forever, name="bench-fake-sse", daemon=True)
     pt.start()
     with socket.socket() as probe:
@@ -257,7 +288,6 @@ def main():
         "api_key": "loopback-fixture",
         "gateway_workspace": str(lab / "queue"),
     }
-    cfg.write_text("".join(f"{k}: {json.dumps(v)}\n" for k, v in config.items()))
     record(phase="starting", pid=os.getpid(), port=port, provider_port=provider.server_port)
     from agent_py_agent.agent.user_space.owner_resolver import ensure_owner_home, home_paths_with_owner
     from types import SimpleNamespace
@@ -275,6 +305,27 @@ def main():
     def note_value(key, kind):
         return "fixture-order-" + key.replace("/", "-") + "-" + kind + "-verified"
 
+    if args.shape:
+        workspace = owner.owner_workspace_dir
+        conversation_workspace = workspace / "heap743-conversations"
+        config["conversation_workspace"] = str(conversation_workspace)
+        # 都用同一现有的显示预算，不改访问模式或宿主批准。只有阶梯长输出才发 shell。
+        config["tool_shell_output_max_chars"] = 200000
+        if args.wide_file_reads:
+            # 默认 S3 实测 model 16,532 B；只在隔离对照使用公开的读回执大小，
+            # 原有 32K 归档和权限不变。
+            config["tool_read_max_chars"] = 200000
+        shape = Shape(args.shape, args.windows, workspace)
+        shape.seed_histories(conversation_workspace, owner)
+        if args.shape == "large-db":
+            seed = lab / "seed-runtime.db"
+            if not seed.is_file():
+                raise ValueError("large-db requires the measured native-schema synthetic seed")
+            os.link(seed, owner.owner_home_dir / "runtime.db")
+            seed.unlink()
+            record(phase="seed_adopted", db_bytes=(owner.owner_home_dir / "runtime.db").stat().st_size)
+        record(phase="shape_prepared", **shape.summary())
+    cfg.write_text("".join(f"{k}: {json.dumps(v)}\n" for k, v in config.items()))
     setup = SimpleNamespace(home_paths=owner, config=AgentConfig(my_agent_home=str(home)))
     profile_id = "24f4fe17-ca9c-417f-b340-36a68520d84c"
     profile = {
@@ -282,7 +333,7 @@ def main():
         "model_name": "local-echo",
         "api_base": config["api_base"],
         "api_key": "loopback-fixture",
-        "model_context_window_tokens": 200000,
+        "model_context_window_tokens": 262144 if args.shape else 200000,
     }
     execute_model_profile_operation(setup, "add", {"profile_id": profile_id, "profile": profile})
     execute_model_profile_operation(setup, "set_default", {"profile_id": profile_id})
@@ -323,14 +374,13 @@ def main():
                     raise RuntimeError(f"lsof exit {found.returncode}")
                 exit_event.wait(0.4)
             else:
-                record(phase="startup_not_ready")
-                return
+                raise TimeoutError("private gateway listener not ready before startup deadline")
             token = load_local_client_credential(home)
             status, snapshot = send_path("GET", "/status", token)
             record(phase="status", http=status, listener_owner_matches=True, **native_usage(pid))
             if status != 200:
                 raise RuntimeError(f"status_http_{status}")
-            windows = 50
+            windows = args.windows
             material = " yes" * 85000
             pending, accept, terminal, intermediate = {}, Counter(), Counter(), Counter()
             completed = verified_answers = skipped_busy = waves = attempted = 0
@@ -340,9 +390,19 @@ def main():
             os.mkfifo(control, 0o600)
 
             def log_point(phase, **extra):
-                if quick_trace:
+                if tracing:
                     extra["traced_bytes"], extra["traced_peak_bytes"] = tracemalloc.get_traced_memory()
                     extra["tracer_overhead_bytes"] = tracemalloc.get_tracemalloc_memory()
+                footprint = native_usage(pid)
+                if shape is not None:
+                    extra.update(shape.summary())
+                    extra.update(
+                        shape_snapshot(
+                            lab / "queue", trace=args.shaped_trace and phase in ("ready", "idle_end")
+                        )
+                    )
+                    if args.shaped_trace and phase in ("ready", "load", "load_end", "idle_end"):
+                        extra["tracemalloc_top20"] = trace_top()
                 record(
                     phase=phase,
                     elapsed_s=round(time.monotonic() - start, 2),
@@ -367,7 +427,7 @@ def main():
                     other_calls=Provider.unclassified,
                     compact_responses=Provider.compact_responses,
                     **counts(),
-                    **native_usage(pid),
+                    **footprint,
                     **extra,
                 )
 
@@ -392,31 +452,37 @@ def main():
                         skipped_busy += 1
                         continue
                     key = f"{wave}/{lane}"
-                    for side in ("a", "b"):
-                        with note_path(key, side).open("x") as f:
-                            print(note_value(key, side), file=f)
-                    prompt = (
-                        f"heap740-turn={key}; Read both work-order files: "
-                        f"{note_path(key, 'a')} and {note_path(key, 'b')}.\n" + material
-                    )
-                    status, ask = send_path(
-                        "POST",
-                        "/ask",
-                        token,
-                        {
-                            "prompt": prompt,
-                            "conversation_id": f"heap740-c{lane}",
-                            "message_id": f"heap740-w{wave}-{lane}",
-                            "channel": "chat",
-                            "user_id": "local-agent",
-                        },
-                    )
+                    if shape is not None:
+                        prompt = shape.make_order(wave, lane)
+                        conversation_id = shape.conversation(lane)
+                    else:
+                        for side in ("a", "b"):
+                            with note_path(key, side).open("x") as f:
+                                print(note_value(key, side), file=f)
+                        prompt = (
+                            f"heap740-turn={key}; Read both work-order files: "
+                            f"{note_path(key, 'a')} and {note_path(key, 'b')}.\n" + material
+                        )
+                        conversation_id = f"heap740-c{lane}"
+                    payload = {
+                        "prompt": prompt,
+                        "conversation_id": conversation_id,
+                        "message_id": f"heap740-w{wave}-{lane}",
+                        "channel": "chat",
+                        "user_id": "local-agent",
+                    }
+                    status, ask = send_path("POST", "/ask", token, payload)
                     attempted += 1
                     accept[str(status) + ":" + str(ask.get("status") or ask.get("error_code"))] += 1
                     if status == 202 and ask.get("request_id"):
                         pending[lane] = ask["request_id"], key
 
-            log_point("ready", fixture_units=85000, material_bytes=len(material), ports_owned=True)
+            log_point(
+                "ready",
+                fixture_units=85000 if shape is None else 0,
+                material_bytes=len(material) if shape is None else 0,
+                ports_owned=True,
+            )
             while True:
                 with control.open() as fp:
                     command = fp.read().strip()
@@ -427,7 +493,15 @@ def main():
                 if command not in ("load", "idle"):
                     raise ValueError("unknown fixture stage: " + command)
                 # 对照只出一波，记录其短期活分配，不冒充十五分钟主基线。
-                seconds = (25 if command == "load" else 15) if quick_trace else 300
+                seconds = (
+                    (25 if command == "load" else 15)
+                    if quick_trace
+                    else (
+                        args.idle_stage_seconds
+                        if command == "idle" and args.idle_stage_seconds is not None
+                        else args.stage_seconds
+                    )
+                )
                 until = time.monotonic() + seconds
                 next_wave = next_sample = time.monotonic()
                 while time.monotonic() < until:
@@ -462,7 +536,10 @@ def main():
     ct = threading.Thread(target=check, name="bench-local-observer")
     ct.start()
     try:
-        rc = gateway_main(["--config", str(cfg), "gateway", "run"])
+        argv = ["--config", str(cfg), "gateway", "run"]
+        if shape is not None:
+            argv += ["--workspace-root", str(owner.owner_workspace_dir)]
+        rc = gateway_main(argv)
         record(phase="cli_return", rc=rc, model_requests=Provider.calls)
     finally:
         exit_event.set()

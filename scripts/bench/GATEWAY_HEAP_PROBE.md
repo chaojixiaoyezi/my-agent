@@ -54,3 +54,14 @@ isolated "$PY" -X gil=0 -m scripts.bench.trace_gateway_http_allocations --bare-w
 ```
 
 `tracemalloc` 只用于 GIL=1 辅助对照，不是所有物理页，也不能给每个线程分摊内存；`GC` 回调量到的是 collection 首尾墙钟时间，不是独立测得的全进程停顿。`vmmap` 的虚拟保留地址与 RSS 的可回收页都不能当作物理泄漏。
+
+## 负载形状阶梯（743）
+
+各档换全新目录，沿用上面的网关启动及控制命令，只增加诊断脚本参数。`--shape` 从短订单对照起，依次是 `control`、`history`（正常持久会话 16 条，provider 计实际看到的历史）、`children`（每第 3 波普通派 4–8 个子代理，每个两次工具+第三轮）、`output`（20–199 KB 文件和一个普通只读 shell）、`large-db`（前项加原生 schema 的 2 GiB 合成本户库）。分档结果只比较相近注入节拍下的实际物理，不把收到 202 或模型调用数当成工具结果/子代理终态。
+
+- 启动例：`isolated "$PY" -X gil=0 -m scripts.bench.live_gateway_heap_soak --shape history --stage-seconds 95 --idle-stage-seconds 35`。保留同样的控制文件与 PID 记录方式；`--windows` 只用于校准，正式阶梯默认 50。核实 80–90K 用产品保守估算器，只数已经发到假模型的真实历史，非供应商分词器计费。
+- `large-db` 跑前，先让 `isolated "$PY" -m scripts.bench.seed_gateway_heap_runtime "$LAB"` 退出（同席串行）。它使用原 schema 写关联的合成已结束任务/attempt/事件/工具/模型记录，写入 `$LAB/seed-runtime.db`，由新专属网关接入。没有大 BLOB 伪占盘，也不称作任何真实库的拷贝。重跑再构造或从专属不变种子克隆，在新 app 目录内采用。
+- `-X gil=1 --shaped-trace` 另做独立对象观察。在离散的高占用采样和冷却末各保存前20分配点；不把追踪带来的 RSS 或捕获瞬间说成真实 GIL=0 峰值。缓存预算字节、去重可达 Python 字节、进程 SQLite C 分配器的全局 current/highwater、内核 phys 各自独立。
+- 冷却段没有新业务，保留产品正常后台动作。应用 SIGTERM 退出码/未确认结果必须如实记录。没有跑两对同时 A/B 和交换端口，不写修后结论。
+
+可另外用诊断参数 `--wide-file-reads` 在新隔离配置使用已支持的 `tool_read_max_chars=200000`，不要和默认输出档合表成修后。它不改原 32K 工具归档/预览、调用授权和任何产品默认。handler 长度从合成 owner 的原生工具索引 `size_bytes` 聚合，另数模型实际收到了多少。

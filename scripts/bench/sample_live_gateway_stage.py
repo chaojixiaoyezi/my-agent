@@ -31,9 +31,9 @@ def run(lab, command, label):
         result = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
         expected = result.stdout.strip().split()
         module = ["-m", "scripts.bench.live_gateway_heap_soak"]
-        return result.returncode == 0 and (
-            expected[-2:] == module or expected[-3:] == module + ["--one-wave-trace"]
-        )
+        if result.returncode:
+            return False
+        return any(expected[i : i + 2] == module for i in range(1, len(expected)))
 
     def sample(i, detailed):
         base = lab / "external" / f"{label}-{i:02}"
@@ -69,6 +69,10 @@ def run(lab, command, label):
         time.sleep(0.5)
     if command != "stop":
         sample(index, True)
+    else:
+        # S2 已写 cli_return=0，但 liveness 仍见本 PID 在清理夹具；下档只在本进程实退后起。
+        while check_owner():
+            time.sleep(0.1)
     print(
         json.dumps(
             {
