@@ -522,8 +522,9 @@ class Replayer:
             result = self.call("/control", {"command": "/" + step["action"], "conversation_id": session,
                 "metadata": {"message_id": step["ref"]}}, session=session, stop_target=stop_target)
         if hold_turn:
+            # 704: the frozen original turn is bound from the first receipt; held lock only keeps it undelivered.
             assert (result.get("control_state"), result.get("delivery_status"), result.get("request_id")) == (
-                "prepared", "unknown", ""), result
+                "prepared", "unknown", stop_target), result
         if stop_target is not None:
             row = self.observe_start(stop_target)
             delivered = self._wait_stop(result, stop_target, session, exit_required=False)

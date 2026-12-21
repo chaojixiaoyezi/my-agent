@@ -2196,6 +2196,16 @@ def read_gateway_control_operation(
     return receipt
 
 
+def _stop_progress_message(receipt, lead):
+    from .stop_convergence import STOP_CONVERGENCE_DEADLINE_SECONDS
+
+    origin = _stop_deadline_origin(receipt.stop_manifest) if receipt.stop_manifest else receipt.updated_at
+    remaining = math.ceil(origin + STOP_CONVERGENCE_DEADLINE_SECONDS - time.time())
+    if remaining <= 0:
+        return f"{lead}已超过预计时间，仍在核实原目标是否退出。"
+    return f"{lead}预计在 {remaining} 秒内确认退出。届时若仍未确认，系统会说明原因。"
+
+
 # LLM: HTTP/TUI/adapter共用此投影；operation_id仍是独立轮询身份，request_id只标目标回合。
 #   仅completed非steer完整结果未声明投递状态时补accepted（可回送，不等于业务ok或provider已sent）；显式值/未知不改。
 # 函数用途: 投影原控制回执并闭合同步领域结果的运输语义，不改原账本、领域成功或发送门。
@@ -2220,6 +2230,9 @@ def gateway_control_operation_status_payload(
                 and manifest and (not manifest["complete"] or manifest.get("pending_queue_coverage")
                                   or manifest.get("acted_partial"))):
             _project_stop_delivery(payload, receipt.stop_manifest, receipt.state)
+            if (receipt.state == "stop_convergence_pending" and manifest["acted"] is None
+                    and payload.get("ok") and payload["delivery_status"] == "unknown"):
+                payload["message"] = f'{_stop_progress_message(receipt, "正在停止，")}{payload["message"]}'
         if (receipt.state == "completed" and receipt.command_kind != "steer"
                 and "delivery_status" not in receipt.result):
             payload["delivery_status"] = "accepted"
@@ -2227,9 +2240,9 @@ def gateway_control_operation_status_payload(
         if receipt.command_kind != "stop":
             message = "控制操作正在处理；客户端可使用同一 operation_id 查询进度。"
         elif receipt.state == "prepared":
-            message = "已受理停止请求，等待送达原目标。可用同一 operation_id 查询进度。"
+            message = _stop_progress_message(receipt, "正在停止：已受理停止请求，等待送达原目标；")
         else:
-            message = "停止操作正在处理，尚未确认送达。可用同一 operation_id 查询进度。"
+            message = _stop_progress_message(receipt, "正在停止：停止操作正在处理，尚未确认送达；")
         payload.update(ok=True, message=message, request_id=receipt.expected_turn_id, delivery_status="unknown")
     elif receipt.error.get("error_code") == QueuedStopCleanupPending.error_code:
         payload.update({

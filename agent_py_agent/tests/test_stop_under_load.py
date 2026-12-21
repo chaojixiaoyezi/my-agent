@@ -180,7 +180,7 @@ def test_stop_returns_before_child_exit_and_retires_workers(tmp_path, monkeypatc
             assert reply["request_id"] == claim.request_id and reply["receipt_id"] == reply["operation_id"]
             assert reply["delivery_status"] == "unknown"
             assert "convergence" not in reply.get("details", {})
-            assert "等待送达" in reply["message"] and "预计" not in reply["message"]
+            assert "等待送达" in reply["message"] and "预计" in reply["message"] and "秒" in reply["message"]
             receipt = operations.read_gateway_control_operation(paths, reply["operation_id"])
             assert receipt.stop_manifest["stop_requests"] == [claim.request_id]
         assert all(event.wait(60) for event in delivered.values())

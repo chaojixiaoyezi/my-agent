@@ -143,7 +143,7 @@ def test_held_stop_distinguishes_admission_from_delivery(loopback, monkeypatch, 
     operation_id = first["operation_id"]
     for reply in (first, held):
         assert (reply["control_state"], reply["delivery_status"], reply["request_id"]) == ("prepared", "unknown", target), reply
-        assert "等待送达" in reply["message"] and "正在停止" not in reply["message"] and "预计" not in reply["message"]
+        assert "等待送达" in reply["message"] and "预计" in reply["message"]
         assert "convergence" not in reply.get("details", {})
     assert (started["control_state"], started["delivery_status"]) == ("executing", "unknown"), started
     assert "尚未确认送达" in started["message"]
