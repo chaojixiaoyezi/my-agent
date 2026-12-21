@@ -123,6 +123,17 @@ def test_circular_reference_error_matches():
     assert _outcome(hot_json.dumps, loop)[1][0] is ValueError
 
 
+def test_shared_json_rejects_builtin_mutators_with_the_same_reason():
+    shared = hot_json.read_only_json({"rows": [1]})
+    with pytest.raises(TypeError, match="共享 JSON 节点只读"):
+        shared.update(extra=True)
+    with pytest.raises(TypeError, match="共享 JSON 节点只读"):
+        shared["rows"].insert(0, 2)
+    with pytest.raises(TypeError, match="共享 JSON 节点只读"):
+        shared.clear()
+    assert shared == {"rows": [1]}
+
+
 def test_eight_module_level_encoders_with_every_attribute_set_on_the_instance():
     encoders = hot_json._ENCODERS
     assert len(encoders) == 8
