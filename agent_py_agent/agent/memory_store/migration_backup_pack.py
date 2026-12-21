@@ -21,6 +21,7 @@ from copy import deepcopy
 from pathlib import Path
 
 from ..common.bounded_walk import directory_page
+from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from . import migration_backup_archive as arc
 
 _RUN = re.compile(r"memory-v2-[0-9]{8}T[0-9]{12}Z-[0-9a-f]{12}\Z")
@@ -467,6 +468,9 @@ def advance(home, previous, now, budget, owner_id):
                 return state  # save the private stage reservation before its first mutation
     except _PageFull:
         return state
+    except RuntimeDatabaseDeferred:
+        # 连接额度满不是归档坏了；原维护者看到同一拒绝，不清暂存库或消耗它的续点。
+        raise
     except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
         if state.get("active"):
             active = state.pop("active")

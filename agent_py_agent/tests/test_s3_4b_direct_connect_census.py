@@ -207,3 +207,44 @@ def test_a_direct_projection_open_is_budgeted_only_when_asked(tmp_path, monkeypa
     finally:
         conn.close()
     assert reserved == ([sqlite_pool._absolute(path)] if budgeted else []) and _booked(ledger, path) == 0
+
+
+def test_migration_backup_archive_charges_the_file_for_both_uri_modes(tmp_path, ledger):
+    from agent_py_agent.agent.memory_store.migration_backup_archive import ROOT, database
+
+    parent = tmp_path.joinpath(*ROOT)
+    parent.mkdir(parents=True)
+    path = parent / "synthetic.mbak"
+    with database(tmp_path, path.name, writable=True, create=True) as db:
+        assert _booked(ledger, path) == 1
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+        assert db.execute("PRAGMA trusted_schema").fetchone()[0] == 0
+        db.execute("CREATE TABLE proof(value INTEGER)")
+        db.execute("INSERT INTO proof VALUES (7)")
+    assert _booked(ledger, path) == 0
+
+    with database(tmp_path, path.name) as db:
+        assert _booked(ledger, path) == 1
+        assert db.execute("PRAGMA query_only").fetchone()[0] == 1
+        assert db.execute("SELECT value FROM proof").fetchone()[0] == 7
+    assert _booked(ledger, path) == 0
+
+
+def test_migration_archive_refused_by_budget_does_not_create_a_stage(tmp_path, monkeypatch, ledger):
+    from agent_py_agent.agent.memory_store.migration_backup_archive import ROOT, database
+
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
+    monkeypatch.setattr(sqlite_pool, "_APPLIED_LIMITS", sqlite_pool._AppliedSqliteLimits())
+    parent = tmp_path.joinpath(*ROOT)
+    parent.mkdir(parents=True)
+    path = parent / "synthetic-stage"
+    ticket = sqlite_pool.reserve_sqlite_connection(path)
+    try:
+        with pytest.raises(RuntimeDatabaseDeferred) as refused:
+            with database(tmp_path, path.name, writable=True, create=True):
+                pass
+        assert refused.value.effect_outcome == "not_started"
+        assert not path.exists()
+    finally:
+        ticket.release()
+    assert _booked(ledger, path) == 0
