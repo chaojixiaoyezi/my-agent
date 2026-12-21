@@ -866,7 +866,7 @@ def test_pending_segment_only_discovery_oserror_keeps_cursor_and_resumes(discove
     assert first["executed"] is False
     assert first["reason"] == "error"
     assert first["counts_complete"] is False
-    assert first["discovery_errors"] == [{"source": seg_ref, "error_type": "OSError"}]
+    assert first["discovery_errors"] == [{"source": seg_ref, "error_type": "OSError", "path": seg_ref, "errno": None}]
     assert first.get("partial") is True
     assert first.get("cursor") == {
         "after": "",
@@ -944,7 +944,7 @@ def test_pending_candidate_eio_stat_error_preserves_cursor_and_resumes(discovery
     assert first["executed"] is False
     assert first["reason"] == "error"
     assert first["counts_complete"] is False
-    assert first["discovery_errors"] == [{"source": ref, "error_type": "OSError"}]
+    assert first["discovery_errors"] == [{"source": ref, "error_type": "OSError", "path": ref, "errno": errno.EIO}]
     assert first.get("partial") is True
     assert first.get("cursor") == {
         "after": "",
