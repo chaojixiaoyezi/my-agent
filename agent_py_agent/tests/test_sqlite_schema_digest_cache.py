@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
 
 import pytest
 
@@ -17,6 +18,8 @@ from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 
 @pytest.fixture
 def digest_calls(monkeypatch):
+    # LocalStore 首次使用会惰性导入已知旧版本戳；这里量的是声明的重复建库，不是模块启动。
+    import_module("agent_py_agent.agent.local_storage.body_legacy")
     cache = getattr(sqlite_schema, '_cached_fingerprint', None)
     if cache is not None:
         cache.cache_clear()

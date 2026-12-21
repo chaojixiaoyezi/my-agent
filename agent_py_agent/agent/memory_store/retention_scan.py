@@ -202,20 +202,25 @@ class _CandidateNodeMark:
             self.marks = candidate_node_maintenance.ShardedMarks(self.epoch)
 
 
-def _load_candidate_page(directory, page, budget):
+def _candidate_page_capacity(budget):
+    return min(RETENTION_SCAN_SLICE_ENTRIES, budget.max_entries - budget.entries)
+
+
+def _load_candidate_page(directory, page, budget, *, extend=False):
     """用原生目录续点读取一页，未处理的名字保存在当前切片状态。"""
     names = page.setdefault("names", [])
     if type(names) is not list or len(names) > RETENTION_SCAN_SLICE_ENTRIES or any(type(name) is not str for name in names):
         raise ValueError("candidate scan cursor names must be a bounded list of strings")
-    if not names and not page.get("complete") and not budget.exhausted():
+    limit = _candidate_page_capacity(budget) - len(names)
+    if (not names or extend) and limit > 0 and not page.get("complete") and not budget.exhausted():
         checkpoint = page.get("checkpoint", {})
         if not isinstance(checkpoint, dict):
             raise ValueError("candidate directory checkpoint must be an object")
-        limit = min(RETENTION_SCAN_SLICE_ENTRIES, budget.max_entries - budget.entries)
-        names, checkpoint, complete = directory_page(
+        additional, checkpoint, complete = directory_page(
             directory.parent, (directory.name,), checkpoint, limit, require_dir_fd=False,
         )
-        names.reverse()
+        additional.reverse()
+        names = additional + names
         page.pop("membership", None)
         page.update(names=names, checkpoint=checkpoint, complete=complete)
         if not names:
@@ -414,6 +419,9 @@ def _incorporate_candidate_head(path, generation, mark):
         return False
     if header is not None and header["root"] is not None:
         _push_candidate_reference(mark, header["root"])
+    if mark.shard_prefix and mark.shard_page.get("names") and "membership" not in mark.shard_page:
+        # 两拍间正常发布实测当前分片新增 1 个名字，继续旧 native 尾部读到 0；未证明队列从分片头重列。
+        mark.shard_page.clear()
     mark.merged = mark.merged or mark.head is not None
     mark.head = head
     return True
@@ -581,14 +589,22 @@ def _sweep_candidate_nodes(home, directory, mark, budget, now, authority_ns, pro
         prefix = mark.shard_prefix
         current = directory / prefix
         page = mark.shard_page if prefix else mark.root_page
+        new_shard = bool(prefix) and not page
+        available = _candidate_page_capacity(budget)
         try:
-            names = _load_candidate_page(current, page, budget)
+            # 只补尚未做成员证明的队列；已开的证明始终绑定原来的准确样本。
+            names = _load_candidate_page(current, page, budget, extend=bool(prefix) and "membership" not in page)
         except OSError as exc:
             if not prefix:
                 raise
             errors.append(_candidate_node_issue("枚举", current, exc))
             page.update(names=[], complete=True)
             names = []
+        if (new_shard and not page.get("complete") and names
+                and len(names) == available < min(RETENTION_SCAN_SLICE_ENTRIES, budget.max_entries)):
+            # 128 条实测尾页只容一项时，两片各读同一 .index/.marks；已列的名字留到下一片合成一个样本。
+            budget.charge(entries=len(names))
+            return False
         membership = None
         if prefix:
             sample = {name for name in names if name.startswith(prefix) and candidate_node_name(name)}
