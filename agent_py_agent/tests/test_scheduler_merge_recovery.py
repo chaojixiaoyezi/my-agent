@@ -223,7 +223,9 @@ def test_wake_queue_io_failure_delivers_one_direct_decision(tmp_path, owner, sli
             attention_writes.append(request['dedupe_key'])
         raise OSError('合成唤醒目录写入失败')
 
+    # 收口证据经 advance_root_wake_index_report 取本拍覆盖（f1abf5da3），重建仍走 advance_root_wake_index；两处都读不了。
     monkeypatch.setattr(store_wake_publication, 'advance_root_wake_index', unreadable)
+    monkeypatch.setattr(store_wake_publication, 'advance_root_wake_index_report', unreadable)
     monkeypatch.setattr(store.wakes, 'raise_signal', unwritable)
     start = run['watchdog']['check_at'] + 1
     for step in range(7):

@@ -779,7 +779,9 @@ class RoundSupervision:
                                         self._notice_unattributed_wake(unattributed.path)
                             watch = run.get('watchdog') or {}
                             if wake_error is not None:
-                                repo.update_round_check(run, watchdog.defer_read(watch, now, wake_error))
+                                # 整个唤醒根都读不了时，没有哪一轮能证明已收口：照原合同计数，满 ESCALATION_COUNT
+                                # 交本人决定（停掉重跑），不能让本户所有轮次无声地一直等。单条原件故障走上面的归属/通知。
+                                changed |= bool(self._defer_wake(run, now, wake_error))
                                 continue
                             if not wake_index.can_observe_roots:
                                 if watch.get('state') not in ('unknown', 'awaiting_decision'):
