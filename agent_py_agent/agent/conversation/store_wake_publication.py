@@ -33,6 +33,7 @@ from ..gateway_parts.io import locked_file_transition
 from ..runtime_errors import (
     DataCorruptionError,
     RecoverableRuntimeError,
+    WakeLocatorSourceUnreadableError,
     compact_error_message,
     runtime_error_report,
 )
@@ -56,11 +57,11 @@ _TASK_GUARDS = ContextVar("wake_task_responsibility_guards", default=())
 _LOG = logging.getLogger(__name__)
 
 
-class _WakeSourceError(DataCorruptionError):
+class _WakeSourceError(WakeLocatorSourceUnreadableError):
     def __init__(self, path: Path, cause: BaseException | str, *, missing: tuple[Path, ...] = ()):
         detail = compact_error_message(cause) if isinstance(cause, BaseException) else cause
         code = f" errno={cause.errno}" if isinstance(cause, OSError) and cause.errno is not None else ""
-        msg = f"WAKE_LOCATOR_SOURCE_UNREADABLE record={path.stem}{code}: {detail} (path={path})"
+        msg = f"{self.error_code} record={path.stem}{code}: {detail} (path={path})"
         super().__init__(msg, record_family="conversation.wake_publication",
                          invariant="readable_original", record_key=path.stem)
         self.path, self.missing, self.reason = path, missing, cause
@@ -1182,7 +1183,7 @@ def _project_wake_sources(storage, conn, sources):
     return faults, first_error
 
 
-# LLM: 调用方已持ownerSH→索引EX；只读当前队列与原发布账，临时库先提交unknown再填定位，finally原子替换并fsync目录。
+# LLM: 调用方已持ownerSH→索引EX；只读当前队列与原发布账，提交可验证的替代库后才原子换入并fsync目录。
 # 函数用途: 在已持锁内从canonical重建定位库，供显式重建与初始化升级共用。
 def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
     import tempfile
@@ -1201,7 +1202,7 @@ def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
                 _start_root_cursor(connection)
             else:
                 connection.execute("UPDATE metadata SET value='complete' WHERE key='coverage'")
-    finally:
+        # 目录读取 EIO 曾使事务回滚后仍替换旧库，已核对的健康定位从 1 变 0。
         os.replace(temporary, storage.wake_task_index_path)
         if os.name == "posix":
             descriptor = os.open(storage.wake_queue_dir, os.O_RDONLY | os.O_DIRECTORY)
@@ -1209,6 +1210,8 @@ def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
                 os.fsync(descriptor)
             finally:
                 os.close(descriptor)
+    finally:
+        temporary.unlink(missing_ok=True)
     _remember_index_rebuild(storage, faults.values())
     if first_error is not None:
         raise first_error
