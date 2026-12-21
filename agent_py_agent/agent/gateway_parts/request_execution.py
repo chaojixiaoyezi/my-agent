@@ -848,6 +848,7 @@ def _execute_gateway_conversation_turn_steps(
     notices += _publish_gateway_host_notices(context, conversation, notices=promoted)
     return request_history.persist_gateway_assistant_result(
         context, conversation, result, host_notices=notices, supply_prefix=supply_prefix,
+        defer_unfinished=context.defer_unfinished_assistant,
     )
 
 
@@ -2021,6 +2022,7 @@ def _execute_gateway_request_body_steps(context: dict, on_chunk, *, park=True):
                 ask_context = request_context.GatewayAskRunContext(
                     context["agent"], ask_request, context["request_path"],
                     context["response_path"], context["request_id"], on_chunk, context.get("stage_timings"),
+                    defer_unfinished_assistant=context.get("defer_unfinished_assistant"),
                 )
                 if park:
                     result = yield from _run_gateway_ask_steps(ask_context)
@@ -2396,12 +2398,15 @@ def _handle_gateway_request_steps(
     failure: Exception | None = None
     uncertain = False
     history_preparation_pending = False
+    unfinished_history = []
 
     with observation_scope:
         try:
             with _measure_gateway_stage(stage_timings, "execution_body_ms"):
                 _publish_gateway_turn_resumed(chunk_writer, context["request"], context["request_id"])
-                execution_context = {**context, "agent": agent}
+                execution_context = {
+                    **context, "agent": agent, "defer_unfinished_assistant": unfinished_history.append,
+                }
                 try:
                     with bound_run_tool_surface(_gateway_request_tool_surface(context["request"])):
                         if park:
@@ -2446,18 +2451,21 @@ def _handle_gateway_request_steps(
                     )
             _record_gateway_stage(stage_timings, "execution_ms", execution_started_mono)
             stage_timings["total_ms"] = round((time.monotonic() - started_mono) * 1000, 1)
+    if resume_marker is None:
+        _project_observed_gateway_run_facts(response, chunk_writer)
+        # 异常在 catch 里按原代定案。清理期间的新停止不能再把先前失败改成成功中断；
+        # 未投影结果的旧入口默认也是 failed，但没有失败码或诊断，仍允许正常停止。
+        failed_result = response.get("status") == "failed" and (response.get("error_code") or response.get("error"))
+        if failure is None and not failed_result and _original_execution_snapshot(context).get("cancel_requested") is True:
+            _apply_cancelled_gateway_response(response)
+    for append_final in unfinished_history:
+        append_final(response, resume_marker is None and response.get("status") == "interrupted")
     if resume_marker is not None:
         # 不写终态、不记审计：重启类原样留在 processing 等恢复；供应商故障类由 worker 收尾重排回队列
         # （request_worker._finish_claimed_gateway_request → recovery.requeue_provider_transient_processing）。
         response[resume_field] = resume_marker
         turn_ended(event_context, response, (time.monotonic() - execution_started_mono) * 1000)
         return response
-    _project_observed_gateway_run_facts(response, chunk_writer)
-    # 异常在 catch 里按原代定案。清理期间的新停止不能再把先前失败改成成功中断；
-    # 未投影结果的旧入口默认也是 failed，但没有失败码或诊断，仍允许正常停止。
-    failed_result = response.get("status") == "failed" and (response.get("error_code") or response.get("error"))
-    if failure is None and not failed_result and _original_execution_snapshot(context).get("cancel_requested") is True:
-        _apply_cancelled_gateway_response(response)
     _finalize_gateway_response(context, response)
     _complete_gateway_request_audit(agent, context, request_path, response)
     turn_ended(event_context, response, (time.monotonic() - execution_started_mono) * 1000)
