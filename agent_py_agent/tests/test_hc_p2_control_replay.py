@@ -64,14 +64,7 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
         assert stop_res.get("control_state") != "completed", stop_res
         stop_op = stop_res["operation_id"]
 
-        def pending_on_held_turn():
-            status, observed = client.control_status(owner, stop_op)
-            if status != 200 or observed.get("control_state") != "stop_convergence_pending":
-                return None
-            pending = observed.get("details", {}).get("convergence", {}).get("pending", [])
-            return observed if any(item.get("kind") == "request" and item.get("id") == turn for item in pending) else None
-
-        _until(pending_on_held_turn, "p2-stop-pending-on-held-turn", seconds=5)
+        # 本地退场可能先于轮询完成；挂起中的 pending 证据由 test_hc_own_stop_transport 确定地覆盖。
         backend.allow_followup.set()
         backend.release_endpoint("p2-stop-accepted")
 
