@@ -23,6 +23,7 @@ from contextvars import Context
 from dataclasses import asdict, dataclass, field, fields, replace
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from typing import Any
 from weakref import WeakValueDictionary
@@ -38,7 +39,7 @@ from ....common.json_io import (
     write_private_text_file_atomic,
     write_private_text_file_atomic_unlocked,
 )
-from ....common.nofollow_fs import _supports_dir_fd, read_bytes_beneath
+from ....common.nofollow_fs import _supports_dir_fd, ensure_private_dir, read_bytes_beneath
 from ....common.opaque_id import validate_opaque_id
 from ....common.value_parsing import sequence_strings
 from ....concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
@@ -1616,6 +1617,7 @@ class _ProjectionPublication:
 @dataclass(frozen=True)
 class InitialRunFiles:
     pending: Path
+    locator_stage: Path
     locator_dir: Path
     publication: _ProjectionPublication
     identity: RunCreationIdentity | None
@@ -1629,22 +1631,22 @@ class InitialRunFiles:
             (self.pending / "run").rename(directory)
             undo.callback(directory.rename, self.pending / "run")
             _sync_parent_directory(directory)
-            (self.pending / "locator").rename(self.locator_dir)
-            undo.callback(self.locator_dir.rename, self.pending / "locator")
+            self.locator_stage.rename(self.locator_dir)
+            undo.callback(self.locator_dir.rename, self.locator_stage)
             yield
             undo.pop_all()
 
 
-def stage_initial_run(service: SubAgentPersistenceService, task: SubAgentTask, pending: Path,
+def stage_initial_run(service: SubAgentPersistenceService, task: SubAgentTask, stack: ExitStack,
                       identity: RunCreationIdentity | None) -> InitialRunFiles:
     from ....memory_archive.task_workspace import stage_agent_run_workspace
     from ...manager_work_orders import ensure_work_order_documents, ensure_work_order_inputs
 
     if service.read_only:
         raise PermissionError("read-only subagent persistence")
-    directory = pending / "run"
     _advance_task_revision(service, task, None, True, None)
-    manifest = stage_agent_run_workspace(service.workspace, task, directory)
+    pending, manifest = stage_agent_run_workspace(service.workspace, task, stack)
+    directory = pending / "run"
     prepare_workspace_fields(service.workspace, task)
     _prepare_task_metadata(task)
     target = staged_work_order_paths(service.workspace, task, directory)
@@ -1654,13 +1656,16 @@ def stage_initial_run(service: SubAgentPersistenceService, task: SubAgentTask, p
     state = _full_task_state(task)
     write_agent_run_state(replace(state, canonical_path=directory / state.canonical_path.name))
     locator = build_agent_state_locator(task, state)
-    for folder in (directory, pending / "locator"):
+    # locator 与 run 不一定同卷；独占外层目录中不放正式 locator，旧索引枚举也不会当作发布。
+    ensure_private_dir(service.workspace)
+    locator_stage = Path(stack.enter_context(TemporaryDirectory(dir=service.workspace, prefix=".pending-"))) / "locator"
+    for folder in (directory, locator_stage):
         for name in ("task.json", "run.json"):
             write_private_json_file_atomic(folder / name, locator)
     key = directory_id_for_opaque(task.id, kind="run_id")
     publication = _ProjectionPublication(task, Path(task.task_dir), build_owner_agent_projection(task, state),
                                          key, partial(_merge_prepared_workspace, manifest))
-    return InitialRunFiles(pending, service.workspace / key, publication, identity)
+    return InitialRunFiles(pending, locator_stage, service.workspace / key, publication, identity)
 
 
 def _merge_prepared_workspace(manifest, manager, task):

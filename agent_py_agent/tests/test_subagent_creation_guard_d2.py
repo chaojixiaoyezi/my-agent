@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sys
@@ -15,7 +16,13 @@ import pytest
 from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.gateway_parts import control_service
+from agent_py_agent.agent.memory_archive.task_workspace import subagent_task_workspace_paths
+from agent_py_agent.agent.runtime_db.operations import directory_id_for_opaque
 from agent_py_agent.agent.subagents import coordination
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    resolve_owner_home_location,
+)
 from agent_py_agent.tests.test_subagent_creation_guard_io import _agent, _with_history
 
 
@@ -99,6 +106,66 @@ def test_first_child_publication_budget(tmp_path, monkeypatch, capsys, channel):
     assert 0 < calls["fsync"] <= 5 and 0 < calls["replace"] <= 5 and 0 < calls["open"] <= 40, calls
 
 
+@pytest.mark.parametrize("mounted", ["thread", "run", "locator"])
+@pytest.mark.parametrize("channel", ["local", "feishu"])
+def test_first_child_publishes_on_each_destination_device(tmp_path, monkeypatch, mounted, channel):
+    # 只模拟当前 owner 的目录挂在不同设备；文件、授权库与创建事务仍真实运行。
+    folder = tmp_path / "workspace"
+    home = folder / "home"
+    identity = OwnerIdentity.local_main() if channel == "local" else OwnerIdentity.provider_user(channel, "ou_synthetic")
+    owner_home = resolve_owner_home_location(home, identity).owner_home_dir
+    agent = _agent(folder, channel, conversation_workspace=str(owner_home / "conversations-volume"),
+                   subagent_workspace=str(owner_home / "subagents-volume"))
+    manager = agent.subagents
+    stage = manager.base_service.stage_run
+    destinations = {}
+    published = set()
+    cross_device = []
+
+    def record_destinations(prepared, stack):
+        task = prepared.task
+        storage = agent.conversation_store.storage
+        paths = subagent_task_workspace_paths(manager.workspace, task)
+        destinations.update(
+            thread=storage.thread_path(task.agent_thread_id),
+            run=paths.agent_adapter_dir,
+            locator=manager.workspace / directory_id_for_opaque(task.id, kind="run_id"),
+        )
+        assert all(path.is_relative_to(owner_home) for path in destinations.values())
+        assert len({path.parent for path in destinations.values()}) == 3
+        return stage(prepared, stack)
+
+    def device(path):
+        for kind, target in destinations.items():
+            if kind != "locator" and path.is_relative_to(target.parent):
+                return kind if kind == mounted else "owner"
+        if "locator" in destinations and path.is_relative_to(destinations["locator"].parent):
+            return "locator" if mounted == "locator" else "owner"
+        return "owner"
+
+    def enforce_device(operation):
+        def rename(source, target, **kwargs):
+            source_path, target_path = Path(os.fsdecode(source)), Path(os.fsdecode(target))
+            if source_path.is_absolute() and target_path.is_absolute():
+                for kind, destination in destinations.items():
+                    if target_path == destination:
+                        if device(source_path) != device(target_path):
+                            cross_device.append(kind)
+                            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), source, None, target)
+                        assert coordination.holds_any_creation_guard()
+                        published.add(kind)
+            return operation(source, target, **kwargs)
+        return rename
+
+    monkeypatch.setattr(manager.base_service, "stage_run", record_destinations)
+    monkeypatch.setattr(os, "replace", enforce_device(os.replace))
+    monkeypatch.setattr(os, "rename", enforce_device(os.rename))
+    result = _create(agent)
+    assert result.ok, (mounted, cross_device, result.output)
+    _created(agent, result)
+    assert published == {"thread", "run", "locator"} and cross_device == []
+
+
 @pytest.mark.parametrize("channel", ["local", "feishu"])
 def test_stop_freezes_both_children_without_writing_workspaces_in_guard(tmp_path, monkeypatch, capsys, channel):
     from agent_py_agent.agent.memory_archive import task_workspace
@@ -159,20 +226,42 @@ def _assert_unpublished(agent, record):
         assert not path.exists() or run_id not in path.read_text()
 
 
+def _capture_staging(monkeypatch, manager):
+    stage_run = manager.base_service.stage_run
+    staged = []
+
+    def observe(prepared, stack):
+        result = stage_run(prepared, stack)
+        staged.append(result)
+        return result
+
+    monkeypatch.setattr(manager.base_service, "stage_run", observe)
+    return staged
+
+
+def _assert_staging_removed(staged):
+    assert staged
+    for prepared in staged:
+        assert not prepared.initial.pending.exists()
+        assert not prepared.initial.locator_stage.parent.exists()
+        assert not prepared.thread.path.parent.exists()
+
+
 @pytest.mark.parametrize("fault", ["generation", "publish"])
 @pytest.mark.parametrize("channel", ["local", "feishu"])
 def test_lost_creation_does_not_publish_prepared_files(tmp_path, monkeypatch, fault, channel):
     agent = _agent(tmp_path / "conflict", channel)
     manager = agent.subagents
     _created(agent, _create(agent, "other"))
-    pending = Path(manager.owner_home_dir) / "tmp"
+    preparations = _capture_staging(monkeypatch, manager)
     original = manager.root_creation_guard
     staged = []
 
     @contextmanager
     def interleave(root):
         if not staged:
-            (canonical,) = pending.rglob("canonical_state.json")
+            (prepared,) = preparations
+            canonical = prepared.initial.pending / "run" / "canonical_state.json"
             record = json.loads(canonical.read_text())
             staged.append((canonical, record))
             assert (canonical.parent / "reports" / "checkpoint.json").is_file()
@@ -193,7 +282,8 @@ def test_lost_creation_does_not_publish_prepared_files(tmp_path, monkeypatch, fa
         result = _create(agent)
     assert not result.ok
     ((canonical, record),) = staged
-    assert not canonical.exists() and not list(pending.rglob("canonical_state.json"))
+    assert not canonical.exists()
+    _assert_staging_removed(preparations)
     _assert_unpublished(agent, record)
     assert _created(agent, _create(agent)).id != record["id"]
 
@@ -206,6 +296,7 @@ def test_final_generation_check_only_publishes_matching_staged_run(tmp_path, mon
     manager = agent.subagents
     prepare = orchestration_tools._prepare_create_subagents
     checked = []
+    preparations = _capture_staging(monkeypatch, manager)
 
     def compete(agent, params):
         if not coordination.holds_any_creation_guard():
@@ -213,7 +304,7 @@ def test_final_generation_check_only_publishes_matching_staged_run(tmp_path, mon
             with manager.creation_guard():
                 manager.create_run(goal="其它任务", root_id="other")
         else:
-            (canonical,) = (Path(manager.owner_home_dir) / "tmp").rglob("canonical_state.json")
+            canonical = preparations[-1].initial.pending / "run" / "canonical_state.json"
             checked.append(json.loads(canonical.read_bytes()))
             if changed:
                 params = {**params, "items": [{"goal": "更新后的派工"}]}
@@ -222,6 +313,7 @@ def test_final_generation_check_only_publishes_matching_staged_run(tmp_path, mon
     monkeypatch.setattr(orchestration_tools, "_prepare_create_subagents", compete)
     result = _create(agent)
     assert len(checked) == 1, result.output
+    _assert_staging_removed(preparations)
     if changed:
         assert not result.ok and result.effect_outcome == "not_started"
         _assert_unpublished(agent, checked[0])

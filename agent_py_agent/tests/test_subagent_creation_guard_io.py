@@ -28,14 +28,14 @@ from agent_py_agent.agent.subagents import manager as managers
 from agent_py_agent.agent.subagents.models import SubAgentTask
 
 
-def _agent(folder, channel):
+def _agent(folder, channel, **paths):
     folder.mkdir()
     local = channel == "local"
     config = AgentConfig(
         model_backend="echo", enable_plugins=False, max_subagents=256,
         my_agent_home=str(folder / "home"), my_agent_owner_provider=channel,
         my_agent_owner_kind="main" if local else "user", my_agent_owner_id="main" if local else "ou_synthetic",
-        access_mode="full-access" if local else "workspace-write",
+        access_mode="full-access" if local else "workspace-write", **paths,
     )
     return SimpleAgent(config, folder)
 

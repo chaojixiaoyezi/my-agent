@@ -4,8 +4,10 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from ..capability.subagent_entry_authority import PACKAGE_ENTRY_PURPOSE, SubagentEntryInitialization
@@ -83,12 +85,17 @@ class StagedAgentThread:
     path: Path
 
 
-def stage_agent_thread(request, path: Path) -> StagedAgentThread:
+def stage_agent_thread(store: ThreadStore, request: dict[str, Any], stack: ExitStack) -> StagedAgentThread:
     from ..common.json_io import write_private_json_file_atomic_no_newline_unlocked
+    from ..common.nofollow_fs import ensure_private_dir
 
     thread_id, run_id = request["thread_id"], request["agent_run_id"]
     metadata = _agent_metadata(request, thread_id, run_id)
     thread = _new_agent_thread(request, thread_id, run_id, metadata, now(request.get("now")))
+    # 会话目录可独立挂载；在正式线程目录的卷上预写，原首写事务仍只做原子替换。
+    parent = store.storage.thread_path(thread_id).parent
+    ensure_private_dir(parent)
+    path = Path(stack.enter_context(TemporaryDirectory(dir=parent, prefix=".pending-"))) / "thread.json"
     write_private_json_file_atomic_no_newline_unlocked(path, thread.to_dict(), durable=True)
     return StagedAgentThread(request, thread, path)
 

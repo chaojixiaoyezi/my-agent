@@ -11,8 +11,10 @@ memory design. Subagent runs live under the current task workspace at
 """
 
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from ...common.json_io import (
@@ -251,16 +253,20 @@ def ensure_subagent_task_workspace(
     return _paths_for(path_inputs, runtime_refs=runtime_refs, shared=shared)
 
 
-def stage_agent_run_workspace(workspace: Path, task: Any, directory: Path) -> list[dict[str, object]]:
+def stage_agent_run_workspace(workspace: Path, task: Any, stack: ExitStack) -> tuple[Path, list[dict[str, object]]]:
     """只写本次运行的独立目录。共享状态、时间线和日账等正式发布后再合并。"""
     inputs = _task_workspace_path_inputs(workspace, task)
     paths = _paths_for(inputs)
     ensure_private_dir(paths.agents_dir)
+    pending = Path(stack.enter_context(TemporaryDirectory(dir=paths.agents_dir, prefix=".pending-")))
+    directory = pending / "run"
     ensure_agent_run_workspace(EnsureAgentRunWorkspaceRequest(
         root=directory, task=task, task_id=inputs.task_id, now=task.updated_at,
         published_root=paths.agent_adapter_dir,
     ))
-    return stage_agent_manifest(_manifest_inputs(_RuntimeSyncInputs(workspace, task, paths, task.updated_at)), directory)
+    return pending, stage_agent_manifest(
+        _manifest_inputs(_RuntimeSyncInputs(workspace, task, paths, task.updated_at)), directory,
+    )
 
 
 def _workspace_task_id(
