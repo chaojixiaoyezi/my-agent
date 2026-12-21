@@ -182,18 +182,20 @@ def _keys(store, after, prefix=''):
         yield key
 
 
-def run_units(db, root, owner, after):
+def run_units(db, root, owner, after, *, tools_only=False):
     store = SegmentStore(root / ARCHIVE, db, scope=owner, stream=runs.RUN_DIR_STREAM)
     for key in _keys(store, after, runs._UNIT_PREFIX + 'runs/'):
         relative = key.removeprefix(runs._UNIT_PREFIX)
         revision = _latest(store, key)
         unit = runs._manifest(read_segment(store, key, revision)[0], relative)
         files = unit['files']
-        if not any(runs._tool_output_leaf(name) == 'file' for name in files):
+        has_tools = any(runs._tool_output_leaf(name) == 'file' for name in files)
+        if tools_only and not has_tools:
             continue
+        required_dirs = {'', 'work', 'work/blobs', runs._TOOL_OUTPUT_DIR} if has_tools else {'', 'work'}
         need(runs._locate(root / relative) == (root, relative, '')
              and all(runs._packable_file(name) for name in files)
-             and {'', 'work', 'work/blobs', runs._TOOL_OUTPUT_DIR} <= unit['dirs'].keys() <= runs._DIRS | {''}
+             and required_dirs <= unit['dirs'].keys() <= runs._DIRS | {''}
              and {'work/run_workspace.json', 'work/state.json'} <= files.keys(),
              'TARGET_UNSUPPORTED', runs.RUN_DIR_STREAM)
         identity = load_strict_json(read_segment(store, relative + '/work/run_workspace.json',
@@ -201,7 +203,7 @@ def run_units(db, root, owner, after):
         need(identity[runs.RUN_PACK_ORIGIN_KEY] == runs.RUN_PACK_ORIGIN
              and identity['task_root'] == str(root / relative) and identity['owner_home'] == str(root),
              'SOURCE_UNKNOWN', runs.RUN_DIR_STREAM)
-        yield key, revision, unit, store
+        yield key, revision, unit, store, has_tools
 
 
 def task_pairs(db, root, owner, after):
@@ -237,28 +239,38 @@ def _segment_namespaces(db):
     (database, epoch), = db.execute("SELECT file,epoch FROM pragma_database_list CROSS JOIN owner_header "
                                    "WHERE name='main' AND id=1")
     root, owner = Path(database).parent, epoch.partition(':')[0]
+    digests = {}
+
+    def record(name, row):
+        if name not in digests:
+            digests[name] = hashlib.sha256()
+        feed(digests[name], row)
+
+    try:
+        for key, revision, _, _, has_tools in run_units(db, root, owner, ''):
+            # 709 合成回滚实测：无工具包的状态也在月段，不能从工作区域的冻结清单漏掉。
+            record('run_workspace', (key, revision))
+            if has_tools:
+                record('run_tool_output', (key, revision))
+    except (OSError, ValueError, TypeError, KeyError, SegmentError) as exc:
+        raise Refusal('SOURCE_UNKNOWN', 'run_workspace') from exc
+    try:
+        for link, member in task_pairs(db, root, owner, ''):
+            record('run_task', (link[:2], member[:2]))
+    except (OSError, ValueError, TypeError, KeyError, SegmentError) as exc:
+        raise Refusal('SOURCE_UNKNOWN', TASK_DOMAINS[0]) from exc
+    if 'run_task' in digests:
+        digests['run_history'] = digests['run_task']
+
     pending = {}
-    for domains, units in ((RUN_DOMAINS, run_units), (TASK_DOMAINS, task_pairs)):
-        digest = hashlib.sha256()
-        found = False
-        try:
-            for row in units(db, root, owner, ''):
-                if domains == RUN_DOMAINS:
-                    feed(digest, row[:2])
-                else:
-                    feed(digest, (row[0][:2], row[1][:2]))
-                found = True
-        except (OSError, ValueError, TypeError, KeyError, SegmentError) as exc:
-            raise Refusal('SOURCE_UNKNOWN', domains[0]) from exc
-        if not found:
+    for name, digest in digests.items():
+        stamp = digest.hexdigest()
+        existing = db.execute('SELECT incarnation FROM fr_namespace WHERE physical_owner=? AND workspace=? '
+                              'AND domain=? AND epoch=?', (owner, ARCHIVE, name, epoch)).fetchone()
+        if existing:
+            need(existing[0] == stamp, 'WATERMARK_CHANGED', name)
             continue
-        for name in domains:
-            existing = db.execute('SELECT incarnation FROM fr_namespace WHERE physical_owner=? AND workspace=? '
-                                  'AND domain=? AND epoch=?', (owner, ARCHIVE, name, epoch)).fetchone()
-            if existing:
-                need(existing[0] == digest.hexdigest(), 'WATERMARK_CHANGED', name)
-                continue
-            pending[name] = digest.hexdigest()
+        pending[name] = stamp
     last, = db.execute('SELECT coalesce(max(id),0) FROM fr_namespace').fetchone()
     for identifier, name in enumerate(sorted(pending), last + 1):
         yield identifier, owner, ARCHIVE, pending[name], name, epoch, 0

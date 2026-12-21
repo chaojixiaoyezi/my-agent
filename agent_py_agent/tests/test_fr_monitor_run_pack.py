@@ -505,14 +505,14 @@ def releases():
 
     if not (Path(__file__).resolve().parents[2] / ".git").exists():
         pytest.skip("1208 源码要从本地 Git 对象库归档；没有源码不算已验证。")
-    legacy = os.getenv("MY_AGENT_B2_LEGACY_EXPORT")
-    if not legacy:
-        pytest.skip("set MY_AGENT_B2_LEGACY_EXPORT to an exact 1117 Git export")
     with FrozenReaders() as readers:
         tree, run_env = readers._tree(R1208)
-        old = Path(legacy).resolve(strict=True)
-        assert (old / "agent_py_agent/agent/user_space/run_workspace.py").is_file()
-        yield {"1208": (tree, run_env), "1117": (old, {**run_env, "PYTHONPATH": str(old)})}
+        available = {"1208": (tree, run_env)}
+        if legacy := os.getenv("MY_AGENT_B2_LEGACY_EXPORT"):
+            old = Path(legacy).resolve(strict=True)
+            assert (old / "agent_py_agent/agent/user_space/run_workspace.py").is_file()
+            available["1117"] = (old, {**run_env, "PYTHONPATH": str(old)})
+        yield available
 
 
 def _old(release, env, action, **data):
@@ -590,6 +590,8 @@ def _schedule(env):
 @pytest.mark.parametrize("name", ["1208", "1117"])
 def test_rollback_keeps_old_runs_visible_and_reupdate_reads_everything(tmp_path, monkeypatch, channel, name,
                                                                        releases):
+    if name not in releases:
+        pytest.skip("set MY_AGENT_B2_LEGACY_EXPORT to an exact 1117 Git export")
     release = releases[name]
     ctx, env, wiring = _toy_env(tmp_path, monkeypatch, channel)
     # 更新前：旧版自己建的两轮运行（真实旧写者）。
@@ -601,6 +603,7 @@ def test_rollback_keeps_old_runs_visible_and_reupdate_reads_everything(tmp_path,
     job, run = _schedule(env)
     new = [_run(env, 60 + n) for n in range(3)]
     new_answers = _readers(env, new)
+    new_before = {root: _bodies(root) for _, root in new}
     receipt = _maintain(env)
     assert receipt["packed_runs"] == 3 and not any(root.exists() for _, root in new), receipt
     assert {root: _bodies(root) for root in old_roots} == old_before
@@ -610,15 +613,15 @@ def test_rollback_keeps_old_runs_visible_and_reupdate_reads_everything(tmp_path,
         _convert_for_1117(env)
     seen = _old(release, env, "probe", now=(NOW + timedelta(days=3)).timestamp(), run=run)
     # 旧版：维护跑完，不卡；调度不重跑（没有新预约、没有等待或活跃的一轮）；不重发（投递待发为 0）；
-    # 监控结果照旧读到；/status 列出全部旧运行，已打包的新运行看不到（主人 12-17 允许）。
+    # 监控结果照旧读到；/status 同时列出旧运行和本次导回的无工具纯包。
     assert seen["maintenance"][0] is True and seen["maintenance"][1] in ("success", "partial"), seen
     assert seen["reserved"] == 0 and seen["waiting"] == [0, 0] and seen["active"] is False, seen
     assert seen["pending_before"] == seen["pending_after"] == 0, seen
     assert seen["jobs"] == [[job, 1], 0] and [run, "done"] in seen["history"] and seen["history"][-1] == 0, seen
-    assert seen["status"] == sorted([root.name, "DONE", False] for root in old_roots), seen
+    assert seen["status"] == sorted([root.name, "DONE", False] for root in (*old_roots, *new_before)), seen
     assert {root: _bodies(root) for root in old_roots} == old_before
-    assert not any(root.exists() for _, root in new)
-    # 重新升级：同一启用流程再升代；新版读回全部，新运行来自月段，旧运行照旧是散件且永不打包。
+    assert {root: _bodies(root) for _, root in new} == new_before
+    # 重新升级：同一启用流程再升代；新版读回全部，旧运行照旧是散件且永不打包。
     wiring.finish(ctx)
     assert _readers(env, new) == new_answers
     _maintain(env, now=NOW + timedelta(days=1))

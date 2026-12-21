@@ -169,7 +169,8 @@ def test_packed_tools_and_promoted_link_visible_to_1208(tmp_path, monkeypatch, c
     assert read_packed_run_files(files) == files
     assert {p: row.data for p, row in read_packed_task_files(paths).items()} == {p: v[0] for p, v in tasks.items()}
     assert wiring.main(["storage", "export-back", "--all", "--json"]) == 0
-    assert not any(p.exists() for p in (skeleton, plain, *scheduled_paths))
+    # 无工具输出的运行也要导回，1208 才能读到它的状态；监控任务对仍不导回。
+    assert skeleton.is_dir() and plain.is_dir() and not any(p.exists() for p in scheduled_paths)
     assert read_old() == expected
     assert _bodies(run) == bodies
     assert {p.relative_to(run): p.stat().st_mode for p in run.rglob("*") if p.is_dir()} == dirs

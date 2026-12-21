@@ -146,6 +146,7 @@ def install_output(source, output, identity, *, content, check):
         journal.need(type(saved) is dict and saved.get('binding') == binding
                      and type(saved.get('attempt')) is int and 0 <= saved['attempt'] <= legacy._EXPORT_TEMP_RETRY_COUNT
                      and phase in ('prepared', 'applied', 'done'), 'WATERMARK_CHANGED', mark.domain)
+        issue_relative = output.relative if content is None or mark.domain == 'run_workspace' else None
 
         def save(phase: str, fields: dict[str, object]) -> None:
             nonlocal old, saved
@@ -155,12 +156,12 @@ def install_output(source, output, identity, *, content, check):
 
         def conflict():
             save('prepared', {'conflict': True, 'reconciled': False})
-            raise journal.Refusal('CONFLICT', mark.domain, relative=output.relative if content is None else None)
+            raise journal.Refusal('CONFLICT', mark.domain, relative=issue_relative)
 
         if saved.get('conflict') and not saved.get('reconciled'):
             # Keep the debt unless the authorized old path independently matches exactly.
             if not matches(fd, output):
-                raise journal.Refusal('CONFLICT', mark.domain, relative=output.relative if content is None else None)
+                raise journal.Refusal('CONFLICT', mark.domain, relative=issue_relative)
             os.fsync(fd)
             verify()
             save('done', {'reconciled': True})
