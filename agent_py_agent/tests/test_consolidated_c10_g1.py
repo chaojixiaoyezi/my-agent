@@ -360,7 +360,9 @@ def test_failed_or_cancelled_migration_releases_retry_and_resources(tmp_path, mo
         else:
             with pytest.raises(KeyboardInterrupt):
                 ConversationStore(store.storage.root)
-    assert failures == [record] and publication._task_index_coverage(store.storage) == "unknown"
+    # 721 起取消的重建不再换入未提交的替代库：原本缺失的索引保持缺失，下次打开再重建。
+    expected = None if missing and isinstance(interruption, KeyboardInterrupt) else "unknown"
+    assert failures == [record] and publication._task_index_coverage(store.storage) == expected
     assert store.wakes.task_responsibility_report(live.thread_id, "stask-live")[1] is not None
     assert _fd_count() == before
     ConversationStore(store.storage.root)

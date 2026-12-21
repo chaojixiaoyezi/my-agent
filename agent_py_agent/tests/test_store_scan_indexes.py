@@ -945,7 +945,9 @@ def test_missing_wake_record_keeps_rebuilt_task_index_unknown(tmp_path, monkeypa
     rows, error = publication.task_responsibility_report(store.storage, 'thread', 'task')
     assert observed == [record]
     assert rows == [] and error is not None
-    assert 'coverage is unknown' in error['message']
+    # 715 起报出具体缺失的原件（错误码 + 记录号）；索引覆盖仍是 unknown，不当成完整。
+    assert 'WAKE_LOCATOR_SOURCE_UNREADABLE record=wake-unreadable' in error['message']
+    assert publication._task_index_coverage(store.storage) == 'unknown'
 
 
 # LLM: 超限判断只计查询模式匹配文件，不匹配成员不得抬高规模。
