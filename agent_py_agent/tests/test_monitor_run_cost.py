@@ -16,7 +16,12 @@ from agent_py_agent.agent.scheduler.repository import (
 )
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.workflows.models import redact_bearer_values
+from agent_py_agent.tests.support.sqlite_cache import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
 from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
+
+pytestmark = pytest.mark.usefixtures("isolated_sqlite_cache")
 
 _PROBE = """
 import json, sys

@@ -99,6 +99,21 @@ def test_mcp_declared_source_filters_default_baseline_but_preserves_native_expli
     assert raw.host_credential_env_names == frozenset()
 
 
+@pytest.fixture
+def isolated_mcp_pool(monkeypatch):
+    from agent_py_agent.agent.gateway_parts.background_resource_report import (
+        begin_gateway_mcp_drain,
+    )
+    from agent_py_agent.agent.tooling import mcp_client
+
+    monkeypatch.setattr(mcp_client, "_SHARED_SERVERS", {})
+    monkeypatch.setattr(mcp_client, "_SHARED_DRAINING", mcp_client._SHARED_DRAINING)
+    mcp_client.open_gateway_mcp_pool()
+    yield
+    assert begin_gateway_mcp_drain()(2) == 0
+
+
+@pytest.mark.usefixtures("isolated_mcp_pool")
 @pytest.mark.parametrize("explicit", [False, True])
 # LLM: 本用例守真实握手环境来源而非默认连接时机，显式即时连接，保留擦洗上界及原生env全部断言。
 # 函数用途: 验证真实根MCP握手保留固定凭据来源并按授权处理显式环境。

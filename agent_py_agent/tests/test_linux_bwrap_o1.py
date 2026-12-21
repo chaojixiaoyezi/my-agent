@@ -1,10 +1,12 @@
 """核对 Linux 挂载开销和真实源校验，构造 argv 不需要 Linux 或 Docker。"""
 import json
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent import path_access_policy
 from agent_py_agent.agent.attempt.sandbox import AttemptExecutionSandbox, SandboxHostPolicy
 from agent_py_agent.agent.path_access_policy import persona_process_projection
 from agent_py_agent.agent.tooling import sandbox, shell
@@ -70,6 +72,12 @@ def test_bwrap_owner_count(tmp_path, provider, linux_argv, monkeypatch):
 
     monkeypatch.setattr(sandbox, "validate_persona_configuration", record_check)
     monkeypatch.setattr(sandbox, "_isolate_other_owners", record_projection)
+    offset_ns = 0
+    monkeypatch.setattr(
+        path_access_policy,
+        "time",
+        SimpleNamespace(time_ns=lambda: time.time_ns() + offset_ns),
+    )
 
     scans = {"shell": {}, "full": {}}
     samples = {}
@@ -78,6 +86,7 @@ def test_bwrap_owner_count(tmp_path, provider, linux_argv, monkeypatch):
         home = _layout(root, size, provider)
         homes = {home, *(root / "owners/providers/feishu/users").iterdir()}
         assert len(homes) == size
+        offset_ns += 2 * path_access_policy._PERSONA_TICK_NS
         # 预建原有布局清单。每次全权构造仍须逐户复核，最后的视图收窄不能再访问文件系统。
         persona_process_projection(home, all_owners=True)
 

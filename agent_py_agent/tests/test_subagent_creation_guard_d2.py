@@ -16,7 +16,12 @@ from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsT
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.gateway_parts import control_service
 from agent_py_agent.agent.subagents import coordination
+from agent_py_agent.tests.support.sqlite_cache import (
+    isolated_sqlite_cache as isolated_sqlite_cache,
+)
 from agent_py_agent.tests.test_subagent_creation_guard_io import _agent, _with_history
+
+pytestmark = pytest.mark.usefixtures("isolated_sqlite_cache")
 
 
 @contextmanager

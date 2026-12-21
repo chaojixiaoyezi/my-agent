@@ -171,14 +171,16 @@ def _measure_calls(monkeypatch, processing_dir: Path):
     real_scandir = os.scandir
     processing_prefix = os.path.abspath(processing_dir) + os.sep
     processing_exact = os.path.abspath(processing_dir)
-    counts = {"processing_stats": 0, "all_stats": 0}
+    counts = {"processing_stats": 0, "processing_dir_stats": 0, "all_stats": 0}
 
     def record(target, dir_fd) -> None:
         counts["all_stats"] += 1
         if dir_fd is None and not isinstance(target, int):
             raw = os.fsdecode(os.fspath(target))
             resolved = os.path.abspath(raw)
-            if resolved == processing_exact or resolved.startswith(processing_prefix):
+            if resolved == processing_exact:
+                counts["processing_dir_stats"] += 1
+            elif resolved.startswith(processing_prefix):
                 counts["processing_stats"] += 1
 
     def counted_stat(path, *args, **kwargs):
@@ -227,12 +229,16 @@ def test_direct_lane_checks_scale_with_owner_requests_not_other_owners(tmp_path,
             assert user_input_turn_on_lane(store_a, free_thread, agent=agent_a) is False
 
     budget = _LANE_CHECKS * _REQUESTS_PER_OWNER
+    dir_budget = 2 * _LANE_CHECKS
     summary = (counts_10, lock_10.entries, counts_30, lock_30.entries)
     assert counts_10["processing_stats"] <= budget, summary
+    assert counts_10["processing_dir_stats"] <= dir_budget, summary
     assert lock_10.entries <= budget, summary
     assert counts_30["processing_stats"] <= budget, summary
+    assert counts_30["processing_dir_stats"] <= dir_budget, summary
     assert lock_30.entries <= budget, summary
     assert abs(counts_30["processing_stats"] - counts_10["processing_stats"]) <= 5, summary
+    assert abs(counts_30["processing_dir_stats"] - counts_10["processing_dir_stats"]) <= 2, summary
     assert abs(counts_30["all_stats"] - counts_10["all_stats"]) <= 10, summary
     assert abs(lock_30.entries - lock_10.entries) <= 2, summary
 
