@@ -84,12 +84,12 @@ def install_output(source, output, identity, *, content, check):
     """Ledger writes bracket each material effect; 419 retry policy never claims an unregistered temp."""
     mark = source.watermark
     check()
-    body = content(source, output)
-    journal.need(type(body) is bytes and len(body) == output.size and hashlib.sha256(body).hexdigest() == output.sha256,
-                 'WATERMARK_CHANGED', mark.domain)
+    if content is not None:
+        body = content(source, output)
+        journal.need(type(body) is bytes and len(body) == output.size and hashlib.sha256(body).hexdigest() == output.sha256,
+                     'WATERMARK_CHANGED', mark.domain)
     with directory(source, output.relative, expected=identity) as (fd, chain, verify):
         parent = chain[-1]
-        item = legacy._File(output.relative, body, False, None, parent, output.sha256)
         base = '.export-' + journal.digest([source.plan, mark.token, output.relative, parent])
         key = 'file/' + journal.digest(output.relative)
         binding = journal.digest([asdict(output), chain, source.plan])
@@ -112,17 +112,28 @@ def install_output(source, output, identity, *, content, check):
 
         def conflict():
             save('prepared', {'conflict': True, 'reconciled': False})
-            raise journal.Refusal('CONFLICT', mark.domain)
+            raise journal.Refusal('CONFLICT', mark.domain, relative=output.relative if content is None else None)
 
         if saved.get('conflict') and not saved.get('reconciled'):
             # Keep the debt unless the authorized old path independently matches exactly.
             if not matches(fd, output):
-                raise journal.Refusal('CONFLICT', mark.domain)
+                raise journal.Refusal('CONFLICT', mark.domain, relative=output.relative if content is None else None)
             os.fsync(fd)
             verify()
             save('done', {'reconciled': True})
             return saved['attempt']
 
+        if content is None:
+            # 恢复后散件只作已有权威的核验；即使在盘点后消失，也不能从旧包补写。
+            if not matches(fd, output):
+                conflict()
+            os.fsync(fd)
+            verify()
+            if old[0] != 'done':
+                save('done', {})
+            return saved['attempt']
+
+        item = legacy._File(output.relative, body, False, None, parent, output.sha256)
         while True:
             check()
             verify()

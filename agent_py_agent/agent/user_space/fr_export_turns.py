@@ -1,12 +1,147 @@
-"""只从已发表的运行清单和晋升任务对导回旧路径。容量盘点与导回共用同一份月段选择规则。"""
+"""导回已发表的运行和晋升任务对；已合法恢复的运行保留当前散件。"""
 from __future__ import annotations
 
+import hashlib
+import stat
+from pathlib import Path
+
+from ..common.nofollow_fs import read_bytes_snapshot_beneath
+from ..common.strict_json import load_strict_json
+from ..contracts.state_machine import REGISTERED_STATES
 from . import fr_export_state as journal
+from . import owner_state as state
 from . import run_dir_pack as runs
 from . import task_record_pack as tasks
 from .fr_domain_registry import DOMAINS
 from .fr_export_old import OldReader, Probe
 from .fr_export_state import RUN_DOMAINS, TASK_DOMAINS, Output, Page
+
+_IDENTITY, _STATE, _TIMELINE = 'work/run_workspace.json', 'work/state.json', 'work/timeline.jsonl'
+_SAME_RUN = ('schema_version', 'owner_id', 'owner_home', 'task_id', 'task_root', 'work_dir', 'output_dir',
+             runs.RUN_PACK_ORIGIN_KEY)
+
+
+def _loose(source, relative):
+    try:
+        # 同户 1208 导回实测：纯打包运行的中间目录本就不在；只确认初始缺席，不吞读中的路径变化。
+        if state._legacy_source(source.root, relative, parents_only=True) is False:
+            return None
+        result = read_bytes_snapshot_beneath(source.root, tuple(relative.split('/')),
+                                             max_bytes=state._OWNER_STATE_MAX_BYTES, require_dir_fd=True)
+        if result is not None:
+            state._legacy_source(source.root, relative, parents=result.parents, parents_only=True)
+            state._private_source(result.stat)
+    except (OSError, ValueError, state.OwnerStateError) as exc:
+        raise journal.Refusal('RUN_SOURCE_UNREADABLE', source.watermark.domain, relative=relative) from exc
+    if result is not None and stat.S_IMODE(result.stat.st_mode) != 0o600:
+        raise journal.Refusal('RUN_SOURCE_UNREADABLE', source.watermark.domain, relative=relative)
+    return result
+
+
+def _object(source, relative, data):
+    try:
+        result = load_strict_json(data)
+    except ValueError as exc:
+        raise journal.Refusal('RUN_SOURCE_UNREADABLE', source.watermark.domain, relative=relative) from exc
+    if not isinstance(result, dict):
+        raise journal.Refusal('RUN_SOURCE_UNREADABLE', source.watermark.domain, relative=relative)
+    return result
+
+
+def _resumed_outputs(source, unit, store, step):
+    name = source.watermark.domain
+    run, files = unit['root'], unit['files']
+    outputs = {}
+
+    def path(member):
+        return f'{run}/{member}'
+
+    def observe(member):
+        relative = path(member)
+        row = _loose(source, relative)
+        if row is not None:
+            outputs[member] = Output(relative, row.stat.st_size, hashlib.sha256(row.content).hexdigest(),
+                                     row.stat.st_mtime_ns)
+        return row
+
+    def present(member, row):
+        if row is None:
+            raise journal.Refusal('RUN_SOURCE_INCOMPLETE', name, relative=path(member))
+        return row.content
+
+    def packed(member):
+        return journal.read_segment(store, path(member), files[member])[0]
+
+    # 导回自己写出的部分散件仍和包同字节，不可把这类重入误判为恢复后的新权威。
+    probes = {member: observe(member) for member in (_IDENTITY, _STATE, runs._TOOL_INDEX_MEMBER) if member in files}
+    changed = False
+    for member, row in probes.items():
+        if row is not None:
+            revision = journal.parse_revision(files[member])
+            journal.need(revision, 'SOURCE_UNKNOWN', name)
+            changed |= outputs[member].sha256 != revision[2]
+    if not changed:
+        return None
+
+    original = _object(source, path(_IDENTITY), packed(_IDENTITY))
+    current = _object(source, path(_IDENTITY), present(_IDENTITY, probes[_IDENTITY]))
+    if any(not current.get(key) or current[key] != original.get(key) for key in _SAME_RUN):
+        raise journal.Refusal('CONFLICT', name, relative=path(_IDENTITY))
+    current_state = _object(source, path(_STATE), present(_STATE, probes[_STATE]))
+    active = current.get('run_id'), current.get('request_id')
+    status = current_state.get('status')
+    if (not all(isinstance(value, str) and value for value in active)
+            or current_state.get('task_id') != current['task_id']
+            or current_state.get('primary_run_id') != active[0]
+            or current_state.get('version') != 1
+            or not isinstance(status, str) or status not in REGISTERED_STATES):
+        raise journal.Refusal('CONFLICT', name, relative=path(_STATE))
+
+    # 同一执行可以只改 state；重新激活的新执行必须另有原 timeline 记下的宿主激活记录。
+    if _TIMELINE not in files:
+        raise journal.Refusal('RUN_SOURCE_INCOMPLETE', name, relative=path(_TIMELINE))
+    before = packed(_TIMELINE)
+    timeline = present(_TIMELINE, observe(_TIMELINE))
+    if not timeline.startswith(before):
+        raise journal.Refusal('CONFLICT', name, relative=path(_TIMELINE))
+    if active != (original.get('run_id'), original.get('request_id')):
+        activation = dict(zip(('run_id', 'request_id'), active, strict=True), event_type='run_workspace_saved',
+                          task_id=current['task_id'], owner_id=current['owner_id'], owner_home=current['owner_home'])
+        events = (_object(source, path(_TIMELINE), line) for line in timeline[len(before):].splitlines())
+        if not any(all(event.get(k) == v for k, v in activation.items()) for event in events):
+            raise journal.Refusal('CONFLICT', name, relative=path(_TIMELINE))
+
+    # 全域盘点先于写入；各阶段只读取本阶段成员，工具域另取当前索引登记的新包装和正文。
+    members = set(files)
+    index = runs._TOOL_INDEX_MEMBER
+    if name == 'run_tool_output' and index in files:
+        old_index = packed(index)
+        current_index = present(index, probes[index])
+        if not current_index.startswith(old_index):
+            raise journal.Refusal('CONFLICT', name, relative=path(index))
+        for line in current_index[len(old_index):].splitlines():
+            entry = _object(source, path(index), line)
+            if entry.get('kind') != 'tool_output':
+                continue
+            registered = entry.get('path')
+            if not isinstance(registered, str):
+                raise journal.Refusal('CONFLICT', name, relative=path(index))
+            member = f'{runs._TOOL_OUTPUT_DIR}/{Path(registered).name}'
+            if not (member.endswith('.json') and runs._tool_output_leaf(member) == 'file'
+                    and registered == str(source.root / path(member))):
+                raise journal.Refusal('CONFLICT', name, relative=path(index))
+            wrapper = _object(source, path(member), present(member, observe(member)))
+            members.add(member)
+            if wrapper.get('artifact_format') == 'blob_v1':
+                blob = str(Path(member).with_suffix('.blob'))
+                if wrapper.get('content_blob') != Path(blob).name:
+                    raise journal.Refusal('CONFLICT', name, relative=path(member))
+                members.add(blob)
+    selected = sorted(member for member in members if _run_stage(member) == (name, step))
+    for member in selected:
+        if member not in outputs:
+            present(member, observe(member))
+    return tuple(outputs[member] for member in selected)
 
 
 def _run_stage(member):
@@ -30,6 +165,11 @@ def page(source, stage, cursor):
     with journal.session(source) as db:
         if name in RUN_DOMAINS:
             for key, _, unit, store in journal.run_units(db, source.root, mark.owner, after):
+                resumed = _resumed_outputs(source, unit, store, step)
+                if resumed is not None:
+                    if resumed:
+                        return Page(resumed, key, already_present=True)
+                    continue
                 outputs = tuple(_output(store, unit['root'] + '/' + member, rev)
                                 for member, rev in unit['files'].items() if _run_stage(member) == (name, step))
                 if outputs:

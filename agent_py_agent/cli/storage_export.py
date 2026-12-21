@@ -44,6 +44,8 @@ _CAUSES = {
     "EXPORT_READBACK_SOURCE_MISSING": "缺少可核实的 {release} 版读取程序，无法证明旧版能读这些文件；请保留当前版本。",
     "EXPORT_DOMAIN_READBACK": "旧版本没能读回预期的数据，系统不会放行回退；请保留当前版本。",
     "EXPORT_DOMAIN_CONFLICT": "已有文件与本批内容不同，系统不覆盖原件；请保留当前版本，待两份内容核实后再决定是否回退。",
+    "EXPORT_DOMAIN_RUN_SOURCE_INCOMPLETE": "已恢复的运行缺少必需散件，没有从旧包补写；请保留当前版本，核对并补齐该运行的当前文件后再回退。",
+    "EXPORT_DOMAIN_RUN_SOURCE_UNREADABLE": "已恢复运行的散件无法核实，原件未改写；请保留当前版本，核对该文件的可读性和内容后再回退。",
     "EXPORT_DOMAIN_WATERMARK_CHANGED": "数据或导回记录与本批开始时不同，系统不会沿用旧的检查结果；请保留当前版本。",
     "EXPORT_DOMAIN_INCOMPLETE": "还有文件或核对记录未完成，系统没有交接；可保留当前版本，或选择继续核对同一批资料。",
     "EXPORT_DOMAIN_SOURCE_PENDING": "还有未确认的写入，系统不会替原业务确认或撤回；请保留当前版本，等写入有明确结果后再回退。",
@@ -139,7 +141,8 @@ def _cause(code, release=None):
 
 
 def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None, gateway="unchanged",
-          pending=None, note="", retire=None, next_step="", capacity="", decision="", kept_temps=0, domain=None, release=None):
+          pending=None, note="", retire=None, next_step="", capacity="", decision="", kept_temps=0, domain=None,
+          release=None, relative=None):
     text = _MESSAGES.get(reason, "已完成。")
     if domain is not None and reason == "discover_failed":
         # 域预检也在停服前；没有得到进程检查失败的证据。
@@ -172,6 +175,9 @@ def _emit(args, step, reason="ok", *, short_bodies=None, receipt=None, code=None
         if domain is not None:
             payload["domain"] = domain
             text = f"{code} {domain}：{text}"
+        if relative is not None:
+            payload["source_issue"] = {"relative": relative, "code": code, "count": 1}
+            text += f"受影响文件（户内相对路径）：{json.dumps(relative, ensure_ascii=False)}。"
         if code == "EXPORT_READBACK_SOURCE_MISSING" and release is not None:
             payload["release"] = release
         payload.update(message=text, code=code, gateway=gateway, pending=pending)
@@ -834,7 +840,8 @@ def rollback(args, *, prefix=None, expected=None):
         try:
             capacity_refusal, _, capacity_plan = _capacity_check(scope, pending=prior, domain_errors=True)
         except Refusal as exc:
-            _emit(args, "discover", "discover_failed", code=exc.code, domain=exc.domain, release=exc.release, pending=prior)
+            _emit(args, "discover", "discover_failed", code=exc.code, domain=exc.domain, release=exc.release,
+                  relative=exc.relative, pending=prior)
             return 1
         confirm_scope()
         if capacity_refusal:
@@ -990,6 +997,7 @@ def rollback(args, *, prefix=None, expected=None):
               retire=exc if isinstance(exc, export.RetireBlocked) else None,
               domain=exc.domain if isinstance(exc, Refusal) else None,
               release=exc.release if isinstance(exc, Refusal) else None,
+              relative=exc.relative if isinstance(exc, Refusal) else None,
               decision=exc.decision if isinstance(exc, export.TempAttemptsExhausted) else "")
         return 1
 
