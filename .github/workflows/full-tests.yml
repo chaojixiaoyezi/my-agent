@@ -61,6 +61,17 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           python3 -c 'from agent_py_agent.agent.tooling.sandbox import main; raise SystemExit(main([]))'
 
+      - name: Export old release trees for rollback-compat tests
+        # 回滚兼容测试要读 20261208.1（155d6e71a）与 1117 线（3db9d1300）的只读源码导出；浅克隆里没有，按 SHA 单独取。
+        run: |
+          for spec in "MY_AGENT_RELEASE_1208_EXPORT 155d6e71a514093a82a6c9c988487b53176a606f" "MY_AGENT_B2_LEGACY_EXPORT 3db9d1300851c18e5ef0d3d45e9e5d9f801b3d1c"; do
+            set -- $spec
+            git fetch --no-tags --depth 1 origin "$2"
+            mkdir -p "$RUNNER_TEMP/export-$2"
+            git archive "$2" | tar -x -C "$RUNNER_TEMP/export-$2"
+            echo "$1=$RUNNER_TEMP/export-$2" >> "$GITHUB_ENV"
+          done
+
       - name: Run all tests
         if: matrix.shard != 'acceptance'
         # slow 测试有专门步骤（300s 限时）；这里排除，避免压力测试在 120s 限时下双跑超时
