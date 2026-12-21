@@ -1,0 +1,8 @@
+agent_py_agent/tests/test_darwin_process_tree_snapshot.py
+agent_py_agent/tests/test_ro_projection_reuse.py
+agent_py_agent/tests/test_linux_bwrap_o1.py
+agent_py_agent/tests/test_host_secret_environment_boundary.py
+agent_py_agent/tests/test_background_slice_cost.py
+agent_py_agent/tests/test_subagent_creation_guard_d2.py
+agent_py_agent/tests/test_monitor_run_cost.py
+agent_py_agent/tests/test_active_lane_view.py
