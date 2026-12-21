@@ -50,7 +50,12 @@ from ..conversation.tool_context_window import (
 from ..io.verified_read_cache import registry_directory_key
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..tooling.operation_verification import public_operation_verification
-from ..turn_end import normalize_turn_end_reason, result_turn_end_reason
+from ..turn_end import (
+    TurnEndReason,
+    is_gateway_turn_unfinished,
+    normalize_turn_end_reason,
+    result_turn_end_reason,
+)
 from .history_ledger import (
     GatewayHistoryLedger,
     HistoryIndexPending,
@@ -143,8 +148,12 @@ class GatewayAssistantTurn:
 
     def permits_empty_content(self) -> bool:
         """允许写入已知终态的原生历史，公开正文仍为空。"""
-        return (self.gateway_status in {"work_pending", "failed", "interrupted"}
-                or self.end_reason in {"max-tokens", "error", "aborted", "interrupted"})
+        reason = normalize_turn_end_reason(self.end_reason)
+        return (
+            is_gateway_turn_unfinished(status=self.gateway_status, turn_end_reason=reason)
+            or self.gateway_status in {"failed", "interrupted"}
+            or reason in {"max-tokens", "error", "aborted", "interrupted"}
+        )
 
     # LLM: 只消费显示片原冻结时钟；终态展示与原生结束原因独立，repair使用同一个冻结包。
     # 函数用途: 为正常落账与延迟补交生成同一份元数据；显示快照复制后传出，避免调用方污染原包。
@@ -152,20 +161,23 @@ class GatewayAssistantTurn:
         metadata: dict[str, object] = {}
         if envelope := canonical_native_messages_envelope(self.native_messages):
             metadata[CANONICAL_NATIVE_MESSAGES_METADATA_KEY] = envelope
-        if reason := normalize_turn_end_reason(self.end_reason):
+        reason = normalize_turn_end_reason(self.end_reason)
+        if reason:
             metadata["turn_end_reason"] = reason
         if self.display_snapshot:
             from ..conversation.background_history import completed_display_snapshot
 
-            display_status = {
-                "done": "failed" if self.end_reason == "max-tokens" else ("unfinished" if self.end_reason == "unfinished" else "completed"),
-                "failed": "failed",
-                "interrupted": "interrupted",
-                "work_pending": "unfinished",
-            }.get(self.gateway_status, "")
+            if is_gateway_turn_unfinished(status=self.gateway_status, turn_end_reason=reason):
+                display_status = TurnEndReason.UNFINISHED.value
+            else:
+                display_status = {
+                    "done": "failed" if reason == TurnEndReason.MAX_TOKENS.value else "completed",
+                    "failed": "failed",
+                    "interrupted": "interrupted",
+                }.get(self.gateway_status, "")
             metadata["background_transcript_request_id"] = self.display_snapshot["request_id"]
             metadata["background_display_turn"] = completed_display_snapshot(
-                self.display_snapshot, self.end_reason, display_status=display_status,
+                self.display_snapshot, reason or self.end_reason, display_status=display_status,
             )
         if self.host_notices:
             metadata["host_notices"] = [dict(row) for row in self.host_notices]

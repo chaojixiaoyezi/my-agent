@@ -23,6 +23,7 @@ from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signatu
 from ..contracts.error_taxonomy import error_contract
 from ..conversation.user_visible_text import sanitize_user_visible_text
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+from ..turn_end import TurnEndReason, is_gateway_turn_unfinished, result_turn_end_reason
 from .io import (
     GatewayJsonReadReport,
     read_json_snapshot,
@@ -192,6 +193,14 @@ def project_gateway_terminal_outcome(response: dict) -> dict:
             "status_phase": "work_pending", "status_message": "前台回合结束，后台工作待续",
             "error_code": "", "error": "",
         }
+    end_reason = response.get("turn_end_reason") or result_turn_end_reason(response)
+    if is_gateway_turn_unfinished(status=response.get("status"), turn_end_reason=end_reason):
+        return {
+            **response,
+            "turn_end_reason": TurnEndReason.UNFINISHED.value,
+            "status_phase": TurnEndReason.UNFINISHED.value,
+            "status_message": _TERMINAL_PHASE_MESSAGES[TurnEndReason.UNFINISHED.value],
+        }
     return response
 
 
@@ -312,6 +321,7 @@ _TERMINAL_PHASE_MESSAGES = {
     "completed": "已完成",
     "failed": "执行失败",
     "interrupted": "已停止",
+    "unfinished": "未完成",
     "work_pending": "前台回合结束，后台工作待续",
 }
 _TERMINAL_DISPLAY_FIELDS = ("status_phase", "status_message", "foreground_work")
@@ -323,8 +333,16 @@ def project_gateway_terminal_display(payload: dict) -> dict:
     if not isinstance(response, dict):
         return dict(payload)
     projected = {key: value for key, value in payload.items() if key not in _TERMINAL_DISPLAY_FIELDS}
-    phase = response.get("status_phase")
-    message = response.get("status_message")
+    end_reason = response.get("turn_end_reason") or result_turn_end_reason(response)
+    if (
+        response.get("status") != "work_pending"
+        and is_gateway_turn_unfinished(status=response.get("status"), turn_end_reason=end_reason)
+    ):
+        phase = TurnEndReason.UNFINISHED.value
+        message = _TERMINAL_PHASE_MESSAGES[TurnEndReason.UNFINISHED.value]
+    else:
+        phase = response.get("status_phase")
+        message = response.get("status_message")
     if not isinstance(phase, str) or phase not in _TERMINAL_PHASE_MESSAGES:
         if phase is not None:
             message = ""
