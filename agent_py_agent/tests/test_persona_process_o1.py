@@ -2,7 +2,9 @@
 import json
 import os
 import subprocess
+import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,7 +46,10 @@ def _measure(root, size):
     return sample
 
 
-def test_hot_process_file_calls_are_independent_of_owner_count(tmp_path):
+def test_hot_process_file_calls_are_independent_of_owner_count(tmp_path, monkeypatch):
+    # 布局刚写完时，粗时钟系统（Linux）上目录时间仍在采集的同一刻度内，首读要做同刻度复核。
+    # 这里把策略时钟拨过两拍，只量热读；同刻度复核本身由 test_persona_process_coarse_clock 覆盖。
+    monkeypatch.setattr(policy, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 2 * policy._PERSONA_TICK_NS))
     samples = {size: _measure(tmp_path / f"n{size}" / "store", size) for size in (1, 100, 2000)}
     assert samples[1] == samples[100] == samples[2000], json.dumps(samples)
 
