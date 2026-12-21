@@ -40,6 +40,7 @@ from .store_layout import ConversationStorage, wake_urgency
 from .store_observations import observation_from_request
 from .store_wake_attempts import WakeAttemptStore
 from .store_wake_publication import (
+    attach_root_migration,
     publication_receipt,
     publish_deduped,
     recover_task_responsibility_index,
@@ -320,6 +321,7 @@ class WakeStore:
         mark_observations_handled: Callable[..., None],
     ) -> None:
         self.storage = storage
+        attach_root_migration(storage)
         self._require_thread = require_thread
         self._update_thread_atomic = update_thread_atomic
         self._mark_observations_handled = mark_observations_handled
