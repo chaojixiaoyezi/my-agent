@@ -59,9 +59,17 @@ def test_prompt_context_renders_in_configured_timezone(tmp_path, monkeypatch) ->
     from agent_py_agent.agent.settings import AgentConfig
 
     monkeypatch.delenv("AGENT_TIMEZONE", raising=False)
+    # 两次渲染和日期断言共享一个东京日末时刻，仍走产品的时区选择和转换。
+    tokyo_now = datetime(2026, 12, 31, 23, 59, tzinfo=ZoneInfo("Asia/Tokyo"))
+
+    class PromptDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return tokyo_now.astimezone(tz) if tz is not None else tokyo_now.astimezone().replace(tzinfo=None)
+
+    monkeypatch.setattr(agent_time, "datetime", PromptDateTime)
     builder = SimpleNamespace(root=str(tmp_path), config=SimpleNamespace(timezone="Asia/Tokyo", week_start="monday"))
     text = _workspace_context_text(builder)
-    tokyo_now = datetime.now(ZoneInfo("Asia/Tokyo"))
     expected_date = tokyo_now.date().isoformat()
     assert f"current_local_date: {expected_date}" in text  # 按东京时区算日期(非服务器本地)
     assert "current_local_time:" not in text  # 秒级时钟已拆分至 snapshot_clock_context / prompt.clock

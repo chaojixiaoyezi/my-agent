@@ -176,7 +176,7 @@ def _request_save_false(tmp_path: Path) -> MainContextBundleRequest:
     )
 
 
-def _legacy_expected_outputs(request: MainContextBundleRequest) -> dict[str, object]:
+def _legacy_expected_outputs(request: MainContextBundleRequest, archive_day: date) -> dict[str, object]:
     """按旧实现的调用顺序在内存里重放渲染/定稿（不落盘），得到旧实现的最终输出。
 
     旧顺序：render("") + finalize 两轮 → （写）→ render(带路径) + finalize → （重写）→
@@ -200,7 +200,7 @@ def _legacy_expected_outputs(request: MainContextBundleRequest) -> dict[str, obj
         return expected
     archive = context_bundle_module._memory_archive_root(request.home_paths)
     base = Path(
-        os.path.abspath(archive / "snapshots" / "context_bundles" / date.today().isoformat())
+        os.path.abspath(archive / "snapshots" / "context_bundles" / archive_day.isoformat())
     )
     stem = context_bundle_module._bundle_stem(request)
     json_path = base / f"{stem}.json"
@@ -226,9 +226,18 @@ def _legacy_expected_outputs(request: MainContextBundleRequest) -> dict[str, obj
     [_request_basic, _request_rich, _request_special_chars, _request_save_false],
     ids=["basic", "rich", "special_chars", "save_false"],
 )
-def test_snapshot_outputs_match_legacy_order_byte_for_byte(tmp_path: Path, factory) -> None:
+def test_snapshot_outputs_match_legacy_order_byte_for_byte(tmp_path: Path, factory, monkeypatch) -> None:
+    # 写者按当天分目录，而非请求的 created_at（本组用的是 10 月 7 日）。
+    archive_day = date(2026, 10, 8)
+
+    class ArchiveDate(date):
+        @classmethod
+        def today(cls):
+            return archive_day
+
+    monkeypatch.setattr(context_bundle_module, "date", ArchiveDate)
     request = factory(tmp_path)
-    expected = _legacy_expected_outputs(request)
+    expected = _legacy_expected_outputs(request, archive_day)
     result = build_main_context_bundle(request)
 
     assert result.prompt_section == expected["prompt_section"]

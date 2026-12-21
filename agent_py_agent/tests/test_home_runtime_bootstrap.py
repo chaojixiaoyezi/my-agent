@@ -5,16 +5,33 @@ import json
 from datetime import date
 from pathlib import Path
 
+import pytest
+
 from agent_py_agent.agent.backends import get_backend
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.memory_store import MemoryRecord
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.user_space import run_workspace
+
+
+@pytest.fixture
+def run_day(monkeypatch) -> str:
+    # 同一场景的写盘和路径断言共享一次采样，不在运行结束后重取日历日。
+    day = date.today()
+
+    class RunDate(date):
+        @classmethod
+        def today(cls):
+            return day
+
+    monkeypatch.setattr(run_workspace, "date", RunDate)
+    return day.isoformat()
 
 
 # LLM: 独立检查结构化身份对应的归档契约，不能把 prompt 标题当作路径或复用依据。
 # 函数用途: 定位预期运行记录，供测试核对它在当前用户的 runs 中而不侵入业务 tasks。
-def _run_root(agent: SimpleAgent, identity: str) -> Path:
-    root = agent.home_paths.owner_runs_dir / date.today().isoformat()
+def _run_root(agent: SimpleAgent, identity: str, run_day: str) -> Path:
+    root = agent.home_paths.owner_runs_dir / run_day
     return root / hashlib.sha256(identity.encode("utf-8")).hexdigest()[:24]
 
 
@@ -81,7 +98,7 @@ def test_relative_gateway_service_overrides_are_owner_scoped(tmp_path: Path) -> 
     assert agent.config.adapter_workspace == str(owner_workspace / "custom" / "adapter")
 
 
-def test_saved_run_creates_home_task_workspace(tmp_path: Path):
+def test_saved_run_creates_home_task_workspace(tmp_path: Path, run_day):
     repo = tmp_path / "repo"
     home = tmp_path / "home"
     cfg = AgentConfig(
@@ -94,7 +111,7 @@ def test_saved_run_creates_home_task_workspace(tmp_path: Path):
 
     agent.run("做一个示例网站", request_id="req-1", run_id="run-1", task_id="示例网站 E2E")
 
-    task_root = _run_root(agent, "示例网站 E2E")
+    task_root = _run_root(agent, "示例网站 E2E", run_day)
     assert (task_root / "output").is_dir()
     assert (task_root / "work").is_dir()
     assert (task_root / "work" / "runtime").is_dir()
@@ -116,7 +133,7 @@ def test_saved_run_creates_home_task_workspace(tmp_path: Path):
     assert not list(agent.home_paths.owner_tasks_dir.glob("*/*/work/run_workspace.json"))
 
 
-def test_saved_run_uses_opaque_identity_when_only_machine_ids_are_available(tmp_path: Path):
+def test_saved_run_uses_opaque_identity_when_only_machine_ids_are_available(tmp_path: Path, run_day):
     repo = tmp_path / "repo"
     home = tmp_path / "home"
     cfg = AgentConfig(
@@ -128,12 +145,12 @@ def test_saved_run_uses_opaque_identity_when_only_machine_ids_are_available(tmp_
 
     agent.run("分析多个项目源码并写一份中文报告", request_id="gw-123", run_id="run-456")
 
-    date_root = agent.home_paths.owner_runs_dir / date.today().isoformat()
+    date_root = agent.home_paths.owner_runs_dir / run_day
     task_dirs = [item for item in date_root.iterdir() if item.is_dir()]
     assert len(task_dirs) == 1
     assert task_dirs[0].name not in {"gw-123", "run-456"}
     assert not task_dirs[0].name.startswith(("gw-", "run-", "req-"))
-    assert task_dirs[0] == _run_root(agent, "run-456")
+    assert task_dirs[0] == _run_root(agent, "run-456", run_day)
     workspace = json.loads(
         (task_dirs[0] / "work" / "run_workspace.json").read_text(encoding="utf-8")
     )
@@ -141,7 +158,7 @@ def test_saved_run_uses_opaque_identity_when_only_machine_ids_are_available(tmp_
     assert workspace["run_id"] == "run-456"
 
 
-def test_same_prompt_new_run_keeps_independent_identity_and_timeline(tmp_path: Path):
+def test_same_prompt_new_run_keeps_independent_identity_and_timeline(tmp_path: Path, run_day):
     """相同需求不代表相同任务；只有显式 task_id 才允许继续同一运行归档。"""
     repo = tmp_path / "repo"
     home = tmp_path / "home"
@@ -156,12 +173,12 @@ def test_same_prompt_new_run_keeps_independent_identity_and_timeline(tmp_path: P
     agent.run(prompt, request_id="req-one", run_id="run-one")
     agent.run(prompt, request_id="req-two", run_id="run-two")
 
-    date_root = agent.home_paths.owner_runs_dir / date.today().isoformat()
+    date_root = agent.home_paths.owner_runs_dir / run_day
     task_dirs = sorted(item for item in date_root.iterdir() if item.is_dir())
     assert len(task_dirs) == 2
     for suffix in ("one", "two"):
         run_id = f"run-{suffix}"
-        work = _run_root(agent, run_id) / "work"
+        work = _run_root(agent, run_id, run_day) / "work"
         workspace = json.loads((work / "run_workspace.json").read_text(encoding="utf-8"))
         state = json.loads((work / "state.json").read_text(encoding="utf-8"))
         manifest = json.loads((work / "refs/artifacts/manifest.json").read_text(encoding="utf-8"))
@@ -177,7 +194,9 @@ def test_same_prompt_new_run_keeps_independent_identity_and_timeline(tmp_path: P
         ]
 
 
-def test_same_task_resume_keeps_canonical_run_and_refreshes_request_without_losing_workspace_facts(tmp_path: Path):
+def test_same_task_resume_keeps_canonical_run_and_refreshes_request_without_losing_workspace_facts(
+    tmp_path: Path, run_day,
+):
     repo = tmp_path / "repo"
     home = tmp_path / "home"
     cfg = AgentConfig(
@@ -189,7 +208,7 @@ def test_same_task_resume_keeps_canonical_run_and_refreshes_request_without_losi
 
     prompt = "持续维护同一个项目"
     agent.run(prompt, request_id="req-one", run_id="run-one", task_id="goal-one")
-    task_root = _run_root(agent, "goal-one")
+    task_root = _run_root(agent, "goal-one", run_day)
     state_path = task_root / "work" / "state.json"
     manifest_path = task_root / "work" / "refs" / "artifacts" / "manifest.json"
     state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -227,10 +246,10 @@ def test_same_task_resume_keeps_canonical_run_and_refreshes_request_without_losi
     assert len(list(agent.home_paths.owner_runs_dir.glob("*/*/work/run_workspace.json"))) == 1
 
 
-def test_workspace_identity_does_not_reuse_old_state_json(tmp_path: Path):
+def test_workspace_identity_does_not_reuse_old_state_json(tmp_path: Path, run_day):
     repo = tmp_path / "repo"
     home = tmp_path / "home"
-    owner_tasks = home / "owners" / "local" / "main" / "tasks" / date.today().isoformat()
+    owner_tasks = home / "owners" / "local" / "main" / "tasks" / run_day
     old_task = owner_tasks / "分析-all-agent-项目并写中文报告"
     old_work = old_task / "work"
     old_work.mkdir(parents=True)
@@ -252,14 +271,14 @@ def test_workspace_identity_does_not_reuse_old_state_json(tmp_path: Path):
     agent.run("分析 all-agent 项目并写中文报告", request_id="req-one", run_id="run-one")
 
     assert not (old_work / "run_workspace.json").exists()
-    new_task = _run_root(agent, "run-one")
+    new_task = _run_root(agent, "run-one", run_day)
     assert (new_task / "work" / "run_workspace.json").exists()
     assert json.loads((old_work / "state.json").read_text()) == {
         "request_id": "req-one", "primary_run_id": "run-one",
     }
 
 
-def test_long_project_prompt_labels_archive_without_selecting_its_path(tmp_path: Path):
+def test_long_project_prompt_labels_archive_without_selecting_its_path(tmp_path: Path, run_day):
     repo = tmp_path / "repo"
     home = tmp_path / "home"
     cfg = AgentConfig(
@@ -275,7 +294,7 @@ def test_long_project_prompt_labels_archive_without_selecting_its_path(tmp_path:
     )
     agent.run(prompt, request_id="req-all-agent", run_id="run-all-agent")
 
-    task_root = _run_root(agent, "run-all-agent")
+    task_root = _run_root(agent, "run-all-agent", run_day)
     assert (task_root / "output").is_dir()
     workspace = json.loads((task_root / "work" / "run_workspace.json").read_text(encoding="utf-8"))
     task_yaml = (task_root / "work" / "task.yaml").read_text(encoding="utf-8")
@@ -285,7 +304,7 @@ def test_long_project_prompt_labels_archive_without_selecting_its_path(tmp_path:
     assert 'task_title: "all-agent-架构分析"' in task_yaml
 
 
-def test_two_provider_owners_write_separate_task_workspaces(tmp_path: Path):
+def test_two_provider_owners_write_separate_task_workspaces(tmp_path: Path, run_day):
     repo = tmp_path / "repo"
     home = tmp_path / "home"
     feishu = SimpleAgent(
@@ -318,8 +337,8 @@ def test_two_provider_owners_write_separate_task_workspaces(tmp_path: Path):
     feishu.run("整理飞书任务", request_id="req-f", run_id="run-f", task_id="任务A")
     wechat.run("整理微信任务", request_id="req-w", run_id="run-w", task_id="任务A")
 
-    feishu_root = _run_root(feishu, "任务A")
-    wechat_root = _run_root(wechat, "任务A")
+    feishu_root = _run_root(feishu, "任务A", run_day)
+    wechat_root = _run_root(wechat, "任务A", run_day)
     assert (feishu_root / "work" / "state.json").exists()
     assert (wechat_root / "work" / "state.json").exists()
     assert feishu_root != wechat_root
@@ -327,7 +346,7 @@ def test_two_provider_owners_write_separate_task_workspaces(tmp_path: Path):
     assert wechat.home_paths.owner_id == "providers/wechat/users/u001"
 
 
-def test_saved_run_writes_main_context_bundle_v1(tmp_path: Path):
+def test_saved_run_writes_main_context_bundle_v1(tmp_path: Path, run_day):
     repo = tmp_path / "repo"
     home = tmp_path / "home"
     cfg = AgentConfig(
@@ -342,7 +361,7 @@ def test_saved_run_writes_main_context_bundle_v1(tmp_path: Path):
     )
 
     assert "# Main Agent Context Bundle v1" in result.prompt
-    task_root = _run_root(agent, "主代理任务")
+    task_root = _run_root(agent, "主代理任务", run_day)
     assert "# Current Task Workspace" in result.prompt
     assert f"- cwd: {agent.home_paths.owner_home_dir}" in result.prompt
     assert f"- output_dir: {task_root / 'output'}" not in result.prompt
