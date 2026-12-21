@@ -67,14 +67,15 @@ def test_prepared_is_frozen_detached_and_reused_for_estimate_and_read(tmp_path):
     path = _write_externalized_tool_output(tmp_path, content="中文正文abcdef" * 10)
     request = reader.ReadToolOutputArtifactRequest(tmp_path, str(path))
     original = reader._find_index_record(tmp_path, str(path), request)
-    with patch.object(reader, "_find_index_record", return_value=original) as lookup:
+    # 物理路径引用经可续扫的来源查找出计划（26bf5c19f）；估算和读取只复用这一次查找。
+    with patch.object(reader, "_scan_exact_artifact_sources", wraps=reader._scan_exact_artifact_sources) as lookup:
         plan = _prepare(request)
+        assert plan.record == original and plan.record is not original
         original["path"] = ""
         original["size_bytes"] = 1
         assert reader.estimate_tool_output_artifact_size(request, prepared=plan) == len(("中文正文abcdef" * 10).encode())
         result = reader.read_tool_output_artifact(replace(request, max_chars=4), prepared=plan)
     assert lookup.call_count == 1 and result["content"] == "中文正文"
-    assert plan.record is not original
     with pytest.raises(FrozenInstanceError):
         plan.artifact_ref = "other"
     assert plan.index_paths == (path.parent / "index.jsonl",)

@@ -383,7 +383,11 @@ def test_storage_maintenance_diagnostics_never_authorize_replay():
     for code in codes | {"GATEWAY_OLD_TERMINAL_PROJECTION_UNPROVEN"}:
         contract = ERROR_CONTRACTS[code]
         assert contract.code == code and contract.category != "unknown" and contract.recovery_hint
-        assert contract.recommended_action == RecoveryAction.REPORT_BLOCKER.value
+        # 文件精简（OWNER_STATE_FR_*）的分页/结构错误可以让调用方换策略或人工核对，但同样不授予重放。
+        expected = ({RecoveryAction.CHANGE_STRATEGY.value, RecoveryAction.MANUAL_REVIEW.value}
+                    | {RecoveryAction.REPORT_BLOCKER.value} if code.startswith("OWNER_STATE_FR_")
+                    else {RecoveryAction.REPORT_BLOCKER.value})
+        assert contract.recommended_action in expected, (code, contract.recommended_action)
         assert contract.retryable is False
         assert contract.for_effect_outcome("not_started", read_only=True).retryable is False
         assert code_policy(code).disposition not in {"repairable", "recovering"}

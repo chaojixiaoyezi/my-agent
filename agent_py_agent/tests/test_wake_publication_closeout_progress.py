@@ -360,8 +360,12 @@ def test_cold_rebuild_skips_first_maintenance_rescan_and_releases_with_root(tmp_
 
         with monkeypatch.context() as patch:
             patch.setattr(Path, "read_text", track_reads)
+            # 冷失败后本进程还没有本轮清点（f1abf5da3）：首拍为清点重核一次坏件并报同一原因，次拍确证同一坏件后不再读原件。
+            with pytest.raises(DataCorruptionError, match="WAKE_LOCATOR_SOURCE_UNREADABLE"):
+                publication.advance_root_wake_index(store.storage, limit=8)
+            first = len(maintenance_reads)
             assert publication.advance_root_wake_index(store.storage, limit=8) is False
-        assert maintenance_reads == []
+        assert maintenance_reads[first:] == []
         assert root_key in publication._UNKNOWN_INDEX_REBUILDS
         return root_key
 
