@@ -19,7 +19,6 @@ import threading
 
 from ..common.bounded_walk import directory_page
 from ..common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
-from ..io.sqlite_pool import open_budgeted_sqlite
 
 ROOT = ("system", "backups", "memory-migration")
 
@@ -116,7 +115,7 @@ def put(db, key, value):
 
 
 @contextlib.contextmanager
-def database(root, name, *, writable=False, create=False):
+def database(root, name, *, open_connection, writable=False, create=False):
     # The archive's parent is host-owned and not writable by any other principal.
     # Never open an unbound/shared leaf (including a SQLite recovery sidecar).
     with directory(root, ROOT) as fd:
@@ -141,7 +140,7 @@ def database(root, name, *, writable=False, create=False):
                 checked(extra, private=True)
 
         uri = path.as_uri() + ("?mode=rw" if writable else "?mode=ro&immutable=1")
-        with contextlib.closing(open_budgeted_sqlite(path, uri, uri=True, timeout=0, before_connect=prepare_file)) as db:
+        with contextlib.closing(open_connection(path, uri, uri=True, timeout=0, before_connect=prepare_file)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             require(os.path.samestat(before, os.stat(name, dir_fd=fd, follow_symlinks=False)))
             if writable:

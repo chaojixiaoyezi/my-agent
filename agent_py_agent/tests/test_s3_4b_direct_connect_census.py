@@ -21,6 +21,7 @@ import threading
 import time
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -210,12 +211,13 @@ def test_a_direct_projection_open_is_budgeted_only_when_asked(tmp_path, monkeypa
 
 
 def test_migration_backup_archive_charges_the_file_for_both_uri_modes(tmp_path, ledger):
-    from agent_py_agent.agent.memory_store.migration_backup_archive import ROOT, database
+    from agent_py_agent.agent.memory_store.migration import open_migration_backup_database
+    from agent_py_agent.agent.memory_store.migration_backup_archive import ROOT
 
     parent = tmp_path.joinpath(*ROOT)
     parent.mkdir(parents=True)
     path = parent / "synthetic.mbak"
-    with database(tmp_path, path.name, writable=True, create=True) as db:
+    with open_migration_backup_database(tmp_path, path.name, writable=True, create=True) as db:
         assert _booked(ledger, path) == 1
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
         assert db.execute("PRAGMA trusted_schema").fetchone()[0] == 0
@@ -223,7 +225,7 @@ def test_migration_backup_archive_charges_the_file_for_both_uri_modes(tmp_path, 
         db.execute("INSERT INTO proof VALUES (7)")
     assert _booked(ledger, path) == 0
 
-    with database(tmp_path, path.name) as db:
+    with open_migration_backup_database(tmp_path, path.name) as db:
         assert _booked(ledger, path) == 1
         assert db.execute("PRAGMA query_only").fetchone()[0] == 1
         assert db.execute("SELECT value FROM proof").fetchone()[0] == 7
@@ -231,7 +233,8 @@ def test_migration_backup_archive_charges_the_file_for_both_uri_modes(tmp_path, 
 
 
 def test_migration_archive_refused_by_budget_does_not_create_a_stage(tmp_path, monkeypatch, ledger):
-    from agent_py_agent.agent.memory_store.migration_backup_archive import ROOT, database
+    from agent_py_agent.agent.memory_store.migration import open_migration_backup_database
+    from agent_py_agent.agent.memory_store.migration_backup_archive import ROOT
 
     monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
     monkeypatch.setattr(sqlite_pool, "_APPLIED_LIMITS", sqlite_pool._AppliedSqliteLimits())
@@ -241,10 +244,49 @@ def test_migration_archive_refused_by_budget_does_not_create_a_stage(tmp_path, m
     ticket = sqlite_pool.reserve_sqlite_connection(path)
     try:
         with pytest.raises(RuntimeDatabaseDeferred) as refused:
-            with database(tmp_path, path.name, writable=True, create=True):
+            with open_migration_backup_database(tmp_path, path.name, writable=True, create=True):
                 pass
         assert refused.value.effect_outcome == "not_started"
         assert not path.exists()
+    finally:
+        ticket.release()
+    assert _booked(ledger, path) == 0
+
+
+def test_migration_budget_refusal_retains_existing_stage_and_cursor(tmp_path, monkeypatch, ledger):
+    from agent_py_agent.agent.memory_store import migration_backup_pack as pack
+    from agent_py_agent.agent.memory_store.migration import open_migration_backup_database
+    from agent_py_agent.agent.memory_store.migration_backup_archive import ROOT
+    from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
+    from agent_py_agent.agent.user_space.owner_maintenance import run_memory_backup_page
+
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
+    monkeypatch.setattr(sqlite_pool, "_APPLIED_LIMITS", sqlite_pool._AppliedSqliteLimits())
+    active = {"run": "memory-v2-20270101T000000000000Z-aaaaaaaaaaaa", "token": "b" * 24, "step": "build"}
+    _, stage, _, _ = pack._names(active)
+    parent = tmp_path.joinpath(*ROOT)
+    parent.mkdir(parents=True)
+    path = parent / stage
+    with open_migration_backup_database(tmp_path, stage, writable=True, create=True) as db:
+        db.execute("CREATE TABLE proof(value INTEGER)")
+        db.execute("INSERT INTO proof VALUES (7)")
+    original = path.read_bytes()
+    cursor = {"phase": "stock", "active": dict(active), "pending": []}
+
+    def reach_existing_stage(root, current, _now, _pending, _budget, _owner_id, open_archive):
+        assert current == active
+        with open_archive(root, stage, writable=True):
+            pytest.fail("a refused connection cannot reach the archive transaction")
+
+    monkeypatch.setattr(pack, "_advance_active", reach_existing_stage)
+    ticket = sqlite_pool.reserve_sqlite_connection(path)
+    try:
+        budget = RetentionScanBudget(2, 4096, time.monotonic() + 30)
+        with pytest.raises(RuntimeDatabaseDeferred) as refused:
+            run_memory_backup_page(SimpleNamespace(root=tmp_path), cursor, 10, budget)
+        assert refused.value.reason == "sqlite_connection_capacity_database"
+        assert path.read_bytes() == original
+        assert cursor == {"phase": "stock", "active": active, "pending": []}
     finally:
         ticket.release()
     assert _booked(ledger, path) == 0

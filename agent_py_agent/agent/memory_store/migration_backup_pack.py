@@ -21,7 +21,6 @@ from copy import deepcopy
 from pathlib import Path
 
 from ..common.bounded_walk import directory_page
-from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from . import migration_backup_archive as arc
 
 _RUN = re.compile(r"memory-v2-[0-9]{8}T[0-9]{12}Z-[0-9a-f]{12}\Z")
@@ -337,7 +336,7 @@ def _clear_stage(root, active):
                 os.unlink(name, dir_fd=fd)
 
 
-def _advance_active(root, active, now, pending, budget, owner_id):
+def _advance_active(root, active, now, pending, budget, owner_id, open_archive):
     run, stage, archive, aside = _names(active)
     arc.require(run not in pending)
     # The token is stored before first staging. A crash can put the verified
@@ -346,7 +345,7 @@ def _advance_active(root, active, now, pending, budget, owner_id):
         with arc.directory(root, arc.ROOT) as parent:
             existing = _stat(parent, archive)
         if existing is not None:
-            with arc.database(root, archive) as db:
+            with open_archive(root, archive) as db:
                 authority = arc.get(db, "authority")
                 if arc.get(db, "token") == active["token"]:
                     original = json.loads(db.execute("SELECT stamp FROM members WHERE path=''").fetchone()[0])
@@ -376,7 +375,7 @@ def _advance_active(root, active, now, pending, budget, owner_id):
         if active["step"] == "build":
             arc.require(src is not None and retired is None and (final is None or active.get("prior")))
             new = _stat(fd, stage) is None
-            with arc.database(root, stage, writable=True, create=new) as db:
+            with open_archive(root, stage, writable=True, create=new) as db:
                 if new:
                     arc.init(db, authority, src, active["token"])
                 sealed = arc.build(db, root, run, active["token"], budget)
@@ -388,7 +387,7 @@ def _advance_active(root, active, now, pending, budget, owner_id):
                 return False
         if active["step"] == "compare":
             arc.require(arc.stamp(arc.checked(_stat(fd, stage), private=True))[:4] == active["seal"])
-            with arc.database(root, archive) as prior, arc.database(root, stage) as fresh:
+            with open_archive(root, archive) as prior, open_archive(root, stage) as fresh:
                 arc.require(arc.get(fresh, "token") == active["token"])
                 if not arc.verify_existing(prior, fresh, active.setdefault("comparison", {}), budget):
                     return False
@@ -417,7 +416,7 @@ def _advance_active(root, active, now, pending, budget, owner_id):
         index = stage if active.get("prior") else archive
         if active.get("prior"):
             arc.require(arc.stamp(arc.checked(_stat(fd, stage), private=True))[:4] == active["seal"])
-        with arc.database(root, index) as db:
+        with open_archive(root, index) as db:
             arc.require(arc.get(db, "work")["phase"] == "sealed" and arc.get(db, "token") == active["token"]
                         and arc.get(db, "authority") == authority)
             left = arc.retire(db, root, aside, active.get("left"), budget)
@@ -429,7 +428,7 @@ def _advance_active(root, active, now, pending, budget, owner_id):
         return not left
 
 
-def advance(home, previous, now, budget, owner_id):
+def advance(home, previous, now, budget, owner_id, *, open_archive, capacity_deferred: type[sqlite3.Error]):
     root = home.root
     state = deepcopy(previous) if isinstance(previous, dict) else {}
     state.setdefault("phase", "journals")
@@ -442,7 +441,7 @@ def advance(home, previous, now, budget, owner_id):
                 state["active"] = suspended.pop(0)
             active = state.get("active")
             if active:
-                if not _advance_active(root, active, now, state["pending"], budget, owner_id):
+                if not _advance_active(root, active, now, state["pending"], budget, owner_id, open_archive):
                     return state
                 state.pop("active")
                 state["progress"] = True
@@ -468,7 +467,7 @@ def advance(home, previous, now, budget, owner_id):
                 return state  # save the private stage reservation before its first mutation
     except _PageFull:
         return state
-    except RuntimeDatabaseDeferred:
+    except capacity_deferred:
         # 连接额度满不是归档坏了；原维护者看到同一拒绝，不清暂存库或消耗它的续点。
         raise
     except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
@@ -550,7 +549,7 @@ def _check_extraction(db, root, dest):
     arc.require(found == db.execute("SELECT count(*) FROM members").fetchone()[0])
 
 
-def restore_pending_pack(root, owner, journal, *, before_publish=lambda: None):
+def restore_pending_pack(root, owner, journal, *, open_archive, before_publish=lambda: None):
     """Materialize only the journal's own run. Never extract into an existing folder."""
     root, owner = Path(root), Path(owner)
     run = journal.get("run_id")
@@ -576,7 +575,7 @@ def restore_pending_pack(root, owner, journal, *, before_publish=lambda: None):
             arc.require(stat.S_ISDIR(arc.checked(existing).st_mode))
             return False
         seal = arc.stamp(arc.checked(_stat(parent, archive), private=True))
-        with arc.database(root, archive) as db:
+        with open_archive(root, archive) as db:
             authority = arc.get(db, "authority")
             arc.require(arc.get(db, "format") == arc.FORMAT and arc.get(db, "work")["phase"] == "sealed"
                         and authority["owner"] == owner_name and authority["run"] == run)
@@ -611,7 +610,7 @@ def restore_pending_pack(root, owner, journal, *, before_publish=lambda: None):
         return True
 
 
-def restore_handoff_packs(roots, check, owners_for_root):
+def restore_handoff_packs(roots, check, owners_for_root, *, open_archive):
     """Called only after the real --all stop/fence. Homes with no packed runs need nothing."""
     for root in roots:
         try:
@@ -635,4 +634,4 @@ def restore_handoff_packs(roots, check, owners_for_root):
                 journal, _ = _json(root, (*owner.relative_to(root).parts, *_JOURNAL), 256 << 20)
             except FileNotFoundError:  # absent: this owner has no migration journal, so it has no pending pack
                 continue
-            restore_pending_pack(root, owner, journal, before_publish=check)
+            restore_pending_pack(root, owner, journal, open_archive=open_archive, before_publish=check)
