@@ -64,7 +64,8 @@ class _WakeSourceError(WakeLocatorSourceUnreadableError):
         msg = f"{self.error_code} record={path.stem}{code}: {detail} (path={path})"
         super().__init__(msg, record_family="conversation.wake_publication",
                          invariant="readable_original", record_key=path.stem)
-        self.path, self.missing, self.reason = path, missing, cause
+        # 解析异常用于重建原因链，不是 watchdog 要落盘的字符串 reason。
+        self.path, self.missing, self.source_reason = path, missing, cause
 
 
 _WakeGeneration = tuple[int, int, int, int, int]
@@ -85,6 +86,16 @@ class _UnknownIndexRebuild:
     failures: tuple[_WakeSourceFailure, ...]
     checkpoint: _WakePageCursor
     following: _WakePageCursor | None  # None 只表示本轮已走完全部页。
+
+
+@dataclass(frozen=True)
+class _RootPageAdvance:
+    ready: bool
+    faults: tuple[_WakeSourceFailure, ...]
+    checkpoint: _WakePageCursor
+    following: _WakePageCursor | None = None
+    error: _WakeSourceError | None = None
+    blocked: _WakeSourceError | None = None
 
 
 # 同根重建沿原索引 EX 串行；弱值随会话根上下文一同释放，不常驻累积历史根。
@@ -314,7 +325,7 @@ def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> N
         if debt is not None and debt.following is None and _same_failed_sources(debt.failures):
             fault = debt.failures[0].error
             # 复用原始原因，不重抛同一外层异常：实测24次抑制重读时堆栈从8帧增至100帧。
-            raise _WakeSourceError(fault.path, fault.reason, missing=fault.missing) from fault.__cause__
+            raise _WakeSourceError(fault.path, fault.source_reason, missing=fault.missing) from fault.__cause__
         _rebuild_task_index_locked(storage)
 
 
@@ -493,13 +504,19 @@ def _install_empty_task_index(storage, *, complete, blocking):
 
 def advance_root_wake_index(storage, limit, *, rebuild=False):
     """维护工位每次只推进一个目录页，完整覆盖随最后一页提交。"""
+    ready, _ = advance_root_wake_index_report(storage, limit, rebuild=rebuild)
+    return ready
+
+
+def advance_root_wake_index_report(storage, limit, *, rebuild=False):
+    """沿同一维护拍取就绪与已证实的持续原件故障；正常分页尚未完成不是故障。"""
     if not rebuild and _root_index_state(storage) == 'complete':
-        return True
+        return True, None
     directories = (storage.wake_queue_dir / 'urgent', storage.wake_queue_dir / 'normal', storage.wake_dedupe_dir)
     with _publication_guard(storage.root, blocking=False), _task_index_guard(storage, exclusive=True, blocking=False):
         state = _root_index_state(storage)
         if state == 'complete' and not rebuild:
-            return True
+            return True, None
         if state in ('rebuild', 'complete'):
             _install_empty_task_index(storage, complete=False, blocking=False)
         debt = _unknown_index_rebuild(storage)
@@ -509,11 +526,11 @@ def advance_root_wake_index(storage, limit, *, rebuild=False):
                 _create_root_locators(conn)
                 _start_root_cursor(conn)
                 conn.execute("UPDATE metadata SET value='wake-task-locators.v2' WHERE key='schema'")
-            ready, faults, checkpoint, following, error = _advance_root_page(storage, conn, directories, limit, debt)
-        _remember_index_rebuild(storage, faults, checkpoint=checkpoint, following=following)
-        if error is not None:
-            raise error
-        return ready
+            page = _advance_root_page(storage, conn, directories, limit, debt)
+        _remember_index_rebuild(storage, page.faults, checkpoint=page.checkpoint, following=page.following)
+        if page.error is not None:
+            raise page.error
+        return page.ready, page.blocked
 
 
 def _advance_root_page(storage, conn, directories, limit, debt):
@@ -532,7 +549,8 @@ def _advance_root_page(storage, conn, directories, limit, debt):
             position = debt.following
             faults = {fault.path: fault for fault in debt.failures}
         elif _same_failed_sources(debt.failures):
-            return False, debt.failures, checkpoint, None, None
+            # 已核实是原坏件而非正常续页；watchdog 可累计既有检查，不必再读原件。
+            return _RootPageAdvance(False, debt.failures, checkpoint, blocked=debt.failures[0].error)
     part, cookie, generation = position
     directory = directories[part]
     current = directory_generation(directory)
@@ -547,13 +565,14 @@ def _advance_root_page(storage, conn, directories, limit, debt):
     if faults:
         # 耐久进度停在最早未核实的页；实测重开丢早页坏账时，从后页接力会漏掉恢复后的健康定位。
         conn.execute("UPDATE metadata SET value='unknown' WHERE key='coverage' AND value<>'unknown'")
-        return False, tuple(faults.values()), checkpoint, None if finished else following, first_error
+        return _RootPageAdvance(False, tuple(faults.values()), checkpoint,
+                                following=None if finished else following, error=first_error)
     if finished:
         conn.execute("UPDATE metadata SET value='complete' WHERE key='coverage'")
         conn.execute('DROP TABLE root_upgrade')
-        return True, (), checkpoint, None, None
+        return _RootPageAdvance(True, (), checkpoint)
     _save_root_cursor(conn, following)
-    return False, (), checkpoint, None, None
+    return _RootPageAdvance(False, (), checkpoint)
 
 
 def root_wake_pending(storage, roots, ignore_id, limit):
@@ -1197,7 +1216,9 @@ def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
         with closing(open_budgeted_sqlite(temporary, timeout=5.0)) as connection, connection:
             _create_task_index(connection, "unknown")
         with closing(open_budgeted_sqlite(temporary, timeout=5.0)) as connection, connection:
-            faults, first_error = _project_wake_sources(storage, connection, _task_projection_sources(storage))
+            # 取消的回溯会保留扫描帧；本次迁移拥有目录游标，退出时直接关闭。
+            with closing(_task_projection_sources(storage)) as sources:
+                faults, first_error = _project_wake_sources(storage, connection, sources)
             if faults:
                 _start_root_cursor(connection)
             else:
