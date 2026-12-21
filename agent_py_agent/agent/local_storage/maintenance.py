@@ -29,7 +29,7 @@ from pathlib import Path
 from types import EllipsisType
 from typing import TYPE_CHECKING, Any, Protocol
 
-from ..common.host_path_safety import lstat_mode_or_none
+from ..common.host_path_safety import is_real_directory_within_or_raise, lstat_mode_or_none
 from ..common.json_io import _sync_parent_directory, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir, unlink_file_beneath
 from ..io.sqlite_connection import sqlite_error_details
@@ -43,7 +43,6 @@ from .body_chunks import (
     read_stored_body,
     stored_byte_length,
 )
-from .candidate_paths import local_store_candidate_path_allowed
 from .event_segment_proofs import (
     EVENT_SEGMENT_VERIFY_KEY,
     EventSegmentCorrupt,
@@ -87,12 +86,15 @@ class DirectoryEntry(Protocol):
 def local_store_candidate_exists(
     home: Path, path: Path, *, include_event_files: bool, include_segment_only_dirs: bool = False,
 ) -> bool:
-    if not local_store_candidate_path_allowed(home, path):
+    if not is_real_directory_within_or_raise(home, path.parent):
+        return False
+    files_mode = lstat_mode_or_none(path.parent / "files")
+    if files_mode is not None and stat.S_ISLNK(files_mode):
         return False
     db_mode = lstat_mode_or_none(path)
     if db_mode is not None and stat.S_ISLNK(db_mode):
         return False
-    db_is_file = db_mode is not None and stat.S_ISREG(db_mode) and path.is_file()
+    db_is_file = db_mode is not None and stat.S_ISREG(db_mode)
     if not include_event_files:
         return db_is_file
     if not db_is_file and db_mode is not None:

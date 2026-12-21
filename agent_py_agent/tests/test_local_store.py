@@ -1260,21 +1260,21 @@ def test_b2_r3_event_discovery_fault_is_isolated(tmp_path, monkeypatch, owner_ev
     bad = workspaces / "bad" / "local_store" / "local.db"
     bad.parent.mkdir(parents=True)
     bad.touch()
-    original_scandir, original_file = os.scandir, Path.is_file
+    original_scandir, original_lstat = os.scandir, os.lstat
     # LLM: 只拒一个规范扫描目录，其它真实目录枚举保持原调用。
     # 函数用途: 模拟workspace枚举时的权限错误。
     def scandir(path="."):
         if fault == "workspace" and isinstance(path, (str, bytes, os.PathLike)) and Path(os.fsdecode(path)) == workspaces:
             raise PermissionError("synthetic directory failure")
         return original_scandir(path)
-    # LLM: 只拒一个候选库的普通文件检查，不影响正常兼容库。
+    # LLM: 只拒一个候选库的元数据检查，不影响正常兼容库。
     # 函数用途: 模拟单个候选的读取权限错误。
-    def is_file(path):
-        if path == bad and fault == "candidate":
+    def lstat(path, *args, **kwargs):
+        if fault == "candidate" and isinstance(path, (str, bytes, os.PathLike)) and Path(os.fsdecode(path)) == bad:
             raise PermissionError("synthetic candidate failure")
-        return original_file(path)
+        return original_lstat(path, *args, **kwargs)
     monkeypatch.setattr(os, "scandir", scandir)
-    monkeypatch.setattr(Path, "is_file", is_file)
+    monkeypatch.setattr(os, "lstat", lstat)
     _, marker, _, _ = _r3_run_owner_event_slices(home, store)
     effect = marker["local_store_events_maintenance"]
     assert effect["executed"] is True and effect["deleted_db"] == _EVENT_PRUNE_SQL_ROWS_PER_SLICE

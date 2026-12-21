@@ -20,6 +20,19 @@ def is_real_directory_within(root: str | Path, directory: Path) -> bool:
         parts = directory.relative_to(current).parts
     except ValueError:
         return False
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            return False
+    return directory.is_dir()
+
+
+def is_real_directory_within_or_raise(root: str | Path, directory: Path) -> bool:
+    """预检调用方提供的可信根和规范候选路径，逐级拒绝根下的符号链接；读取错误原样上抛。"""
+    current = Path(root)
+    if not directory.is_relative_to(current):
+        return False
+    parts = directory.relative_to(current).parts
     mode: int | None = None
     for part in parts:
         current = current / part
