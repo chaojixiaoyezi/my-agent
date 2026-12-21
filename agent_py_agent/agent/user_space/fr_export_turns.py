@@ -13,6 +13,7 @@ from . import owner_state as state
 from . import run_dir_pack as runs
 from . import task_record_pack as tasks
 from .fr_domain_registry import DOMAINS
+from .fr_export_files import read_loose_output
 from .fr_export_old import OldReader, Probe
 from .fr_export_state import RUN_DOMAINS, TASK_DOMAINS, Output, Page
 
@@ -139,7 +140,17 @@ def _resumed_outputs(source, unit, store, step):
                 members.add(blob)
     selected = sorted(member for member in members if _run_stage(member) == (name, step))
     for member in selected:
-        if member not in outputs:
+        if member.endswith('.blob'):
+            relative = path(member)
+            # 合法续跑已实证会留下独立超过 8MiB 的正文；此页只核见证，不读入整个散件或补写旧包。
+            try:
+                existing = read_loose_output(source, relative)
+            except (OSError, ValueError, state.OwnerStateError) as exc:
+                raise journal.Refusal('RUN_SOURCE_UNREADABLE', name, relative=relative) from exc
+            if existing is None:
+                raise journal.Refusal('RUN_SOURCE_INCOMPLETE', name, relative=relative)
+            outputs[member] = existing
+        elif member not in outputs:
             present(member, observe(member))
     return tuple(outputs[member] for member in selected)
 

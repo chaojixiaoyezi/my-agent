@@ -136,7 +136,7 @@ def _declared_owner_leaf(name, relative):
 
 def _checked_relative(item, name):
     need(type(item) is Output and type(item.relative) is str and type(item.size) is int
-         and 0 <= item.size <= state._OWNER_STATE_MAX_BYTES and type(item.sha256) is str
+         and item.size >= 0 and type(item.sha256) is str
          and re.fullmatch('[0-9a-f]{64}', item.sha256)
          and (item.mtime_ns is None or type(item.mtime_ns) is int and 0 <= item.mtime_ns < 2**63),
          'PLAN_INVALID', name)
@@ -176,8 +176,10 @@ def _page(source, stage, cursor):
         journal.feed(h, page.directories)
     for item in page.files:
         relative = _checked_relative(item, name)
-        sized += item.size
-        need(sized <= state._OWNER_STATE_MAX_BYTES, 'PLAN_INVALID', name)
+        # 实测同一页两件 5,033,164 B 的已存在正文造成误拒；仅给实际写出页计原 8MiB 额度。
+        if not page.already_present:
+            sized += item.size
+            need(sized <= state._OWNER_STATE_MAX_BYTES, 'PLAN_INVALID', name)
         try:
             # 整目录退役后只剩运行日目录。计划固定这一层，放回时再核每个新建父目录的身份。
             target = '/'.join(relative.split('/')[:3]) if page.directories else relative
@@ -322,7 +324,7 @@ def _verify(source, schedule, fence, readers):
                     if not matches(fd, item):
                         debt = {**before[1], 'conflict': True, 'reconciled': False}
                         journal.put_intent(source, output_key, before, ('prepared', debt))
-                        raise Refusal('CONFLICT', name)
+                        raise Refusal('CONFLICT', name, relative=item.relative)
     fence.check()
     if EXPORTERS[name] is k7.EXPORTER:
         with journal.session(source) as db:
