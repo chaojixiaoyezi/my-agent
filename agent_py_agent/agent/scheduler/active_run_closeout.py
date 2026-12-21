@@ -738,11 +738,11 @@ class RoundSupervision:
         repo = self.agent.scheduler_repository
         from ..conversation.store_wake_publication import (
             WakeIndexRepairRequired,
-            advance_root_wake_index,
+            advance_root_wake_index_report,
         )
         # 同页先核实到期的执行身份，再决定是否放行补跑或聚合通知。
         changed = False
-        wake_index_ready = None
+        wake_index = None
         for kind, key in keys:
             try:
                 if kind == 'batch':
@@ -765,11 +765,16 @@ class RoundSupervision:
                     elif run and run.get('status') in ('running', 'waiting'):
                         if not run.get('cancel_requested_at'):
                             try:
-                                if wake_index_ready is None:
-                                    wake_index_ready = advance_root_wake_index(self.agent.conversation_store.storage,
-                                                                               watchdog.EVIDENCE_LIMIT_COUNT)
+                                if wake_index is None:
+                                    wake_index = advance_root_wake_index_report(
+                                        self.agent.conversation_store.storage, watchdog.EVIDENCE_LIMIT_COUNT,
+                                    )
                             except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
                                 changed |= bool(self._defer_wake(run, now, exc))
+                                continue
+                            wake_index_ready, blocked = wake_index
+                            if blocked is not None:
+                                changed |= bool(self._defer_wake(run, now, blocked))
                                 continue
                             if not wake_index_ready:
                                 watch = run.get('watchdog') or {}
