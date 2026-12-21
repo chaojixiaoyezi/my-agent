@@ -31,7 +31,7 @@ from ..common.nofollow_fs import (
 )
 from ..common.opaque_id import validate_opaque_id
 from ..gateway_parts.io import locked_file_transition
-from ..io.verified_read_cache import resolve_directory_cached
+from ..io.verified_read_cache import registry_directory_key
 from ..runtime_errors import (
     DataCorruptionError,
     RecoverableRuntimeError,
@@ -371,8 +371,8 @@ def _wake_generation(path: Path) -> _WakeGeneration | None:
 
 
 def attach_root_migration(storage: ConversationStorage) -> _UnknownIndexRebuild | None:
-    # 新打开的同根 Store 仍属于当前迁移；没有活着的根上下文则从头核。每次建 Store 都走这里，根解析复用缓存。
-    root = str(resolve_directory_cached(storage.root))
+    # 新打开的同根 Store 仍属于当前迁移；没有活着的根上下文则从头核。每次建 Store 都走这里，根解析复用登记键（相对根保留 resolve 原语义）。
+    root = str(registry_directory_key(storage.root))
     with _UNKNOWN_INDEX_REBUILDS_LOCK:
         anchor = _UNKNOWN_INDEX_REBUILDS.get(root)
         if anchor is not None:
@@ -391,7 +391,7 @@ def _remember_index_rebuild(storage: ConversationStorage, failures=(), *,
                             checkpoint: _WakePageCursor = _ROOT_UPGRADE_START,
                             following: _WakePageCursor | None = None,
                             inspection: _RootInspection | None = None) -> None:
-    root = str(resolve_directory_cached(storage.root))
+    root = str(registry_directory_key(storage.root))
     index = _wake_generation(storage.wake_task_index_path) if failures or inspection is not None else None
     with _UNKNOWN_INDEX_REBUILDS_LOCK:
         anchor = _UNKNOWN_INDEX_REBUILDS.get(root)
