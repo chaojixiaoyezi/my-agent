@@ -339,7 +339,9 @@ def make_record_sink(agent):
             'input_tokens': max(0, record.accounted_input_tokens if record.status == 'finished' else record.input_tokens),
             'output_tokens': max(0, record.output_tokens), 'cached_tokens': max(0, record.cached_input_tokens),
             'latency_ms': max(0, round((record.total_latency_seconds or 0) * 1000)),
-            'error_code': mask_value('error_code', record.error_code)[:64],
+            # 超时终态不带供应商码；阶段来自封闭集合 TIMEOUT_STAGES，写成原因码，SQL 行不再是无因的 failed。
+            'error_code': mask_value('error_code', record.error_code or (
+                f'timeout_{record.timeout_stage}' if record.status == 'timed_out' else ''))[:64],
             'metadata_json': _metadata(metadata, usage_facts=record.usage_facts()),
             'started_at': max(0, clock_offset + record.started_at),
             'finished_at': max(0, clock_offset + terminal_at), 'created_at': time.time(),

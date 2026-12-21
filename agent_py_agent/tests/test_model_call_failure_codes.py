@@ -144,3 +144,21 @@ def test_sensitive_shape_is_not_recorded_in_failure_code(tmp_path, caplog, field
         pytest.fail("a synthetic sensitive-shaped value reached the record or log (value omitted)", pytrace=False)
     assert status == "failed"
     assert code == record.error_code == expected
+
+
+def test_timed_out_call_row_names_its_timeout_stage(tmp_path):
+    from agent_py_agent.agent.agent_core.model.call_runtime import ModelCallTimeoutFacts, record_model_call_timeout
+
+    agent = SimpleNamespace(
+        config=SimpleNamespace(llm_call_records_enabled=True),
+        home_paths=SimpleNamespace(owner_id="synthetic-owner", owner_home_dir=tmp_path),
+    )
+    ledger = ModelCallLedger(ModelCallLedgerOptions(record_sink=make_record_sink(agent)))
+    ledger.started(ModelCallStartedParams("synthetic-call", "synthetic-backend", "synthetic-model", 3))
+    record_model_call_timeout(ledger, ModelCallTimeoutFacts("synthetic-call", 30.0, "first_event", elapsed_seconds=30.0))
+    record, = ledger.records()
+    with closing(sqlite3.connect(runtime_db_path(tmp_path))) as conn:
+        row, = conn.execute(
+            "SELECT status, error_code FROM llm_call_records WHERE call_id=?", ("synthetic-call",)).fetchall()
+    assert (record.status, record.error_code) == ("timed_out", "")
+    assert row == ("failed", "timeout_first_event")
