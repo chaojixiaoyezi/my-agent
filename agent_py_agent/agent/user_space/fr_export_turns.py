@@ -164,7 +164,9 @@ def page(source, stage, cursor):
     after = '' if cursor == 0 else cursor
     with journal.session(source) as db:
         if name in RUN_DOMAINS:
-            for key, _, unit, store in journal.run_units(db, source.root, mark.owner, after):
+            for key, _, unit, store, _ in journal.run_units(
+                db, source.root, mark.owner, after, tools_only=name == 'run_tool_output',
+            ):
                 resumed = _resumed_outputs(source, unit, store, step)
                 if resumed is not None:
                     if resumed:
@@ -194,10 +196,10 @@ def _arguments(source, release):
     with journal.session(source) as db:
         if mark.domain == 'run_tool_output':
             return [(str(source.root / unit['root'] / 'work'), runs._TOOL_INDEX_MEMBER in unit['files'])
-                    for _, _, unit, _ in journal.run_units(db, source.root, mark.owner, '')]
+                    for _, _, unit, _, _ in journal.run_units(db, source.root, mark.owner, '', tools_only=True)]
         if mark.domain == 'run_workspace':
             return [str(source.root / unit['root'] / 'work')
-                    for _, _, unit, _ in journal.run_units(db, source.root, mark.owner, '')]
+                    for _, _, unit, _, _ in journal.run_units(db, source.root, mark.owner, '')]
         index = TASK_DOMAINS.index(mark.domain)
         return [str(source.root / pair[index][0]) for pair in journal.task_pairs(db, source.root, mark.owner, '')]
 
