@@ -104,7 +104,6 @@ def scheduling_view(store: object, *, thread_id: str, tasks: list, identity_stat
             refs, error = [], {"code": "READ_FAILED"}
         if error is not None:
             view["coverage"] = "partial"
-            continue
         for ref in refs:
             wake_id = str(ref.get("wake_signal_id") or "")
             if not wake_id:

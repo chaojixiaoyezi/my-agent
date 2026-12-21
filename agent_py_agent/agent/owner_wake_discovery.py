@@ -39,7 +39,7 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Generator, Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -96,6 +96,7 @@ from .runtime_db.repository import (
 )
 from .runtime_db.schema import runtime_db_path, runtime_evidence_paths
 from .runtime_db.user_interrupt import user_interrupt_resume_until
+from .runtime_errors import DataCorruptionError
 from .user_space.directory_paging import directory_page
 from .user_space.owner_directory_index import OwnerDirectoryProjection
 from .user_space.owner_quiet_revisions import QuietOwnerRevisions
@@ -3869,9 +3870,14 @@ def _unfinished_task_scan_steps(cursor):
                 repo = RuntimeRepository(db_path, existing_only=True, existing_write_busy_timeout_ms=0)
                 open_runs = repo.next_open_task_runs_reconcile_page()
                 yield
+                page = _TaskRunCloseoutPage(link_dirs)
                 for task_run in open_runs:
-                    outcome = _reconcile_terminal_conversation_task_run(repo, task_run, link_dirs, namespace=namespace)
+                    outcome = yield from _reconcile_terminal_conversation_task_run(
+                        repo, task_run, page, namespace=namespace,
+                    )
                     runtime_db_busy |= outcome == "task_run_writer_busy"
+                    if outcome == "task_run_link_unreadable":
+                        link_coverage.unreadable()
                     yield
         except (OSError, ValueError, sqlite3.Error) as exc:
             if classify_sqlite_operational_error(exc) == "bounded_backoff":
@@ -4095,6 +4101,7 @@ def _reconcile_terminal_conversation_task_runs(
         open_runs = repo.next_open_task_runs_reconcile_page()
     except Exception:  # noqa: BLE001 恢复投影失败不能阻断 owner 发现
         return
+    page = _TaskRunCloseoutPage(link_dirs)
     for task_run in open_runs:
         task_id = str(task_run["task_id"] or "").strip()
         try:
@@ -4110,29 +4117,60 @@ def _reconcile_terminal_conversation_task_runs(
                         statuses.add(fields[1].lower())
         except Exception:  # noqa: BLE001 单条坏账不影响其它 owner 任务发现
             continue
-        _reconcile_terminal_conversation_task_run(repo, task_run, link_dirs, statuses)
+        for _ in _reconcile_terminal_conversation_task_run(repo, task_run, page, statuses):
+            pass
 
 
-def _reconcile_terminal_conversation_task_run(repo, task_run, link_dirs, statuses=None, *, namespace=None):
-    task_id = str(task_run["task_id"] or "").strip()
-    try:
-        if statuses is not None and not _task_run_reconcile_reason(repo, task_id, statuses, link_dirs):
-            return
+@dataclass
+class _TaskRunCloseoutPage:
+    directories: Sequence[Path]
+    stores: list[Any] = field(default_factory=list)
+    ordered: tuple[Path, ...] | None = None
+
+    def prepare_stores(self):
         from .conversation.store import ConversationStore
+
+        # 实测 6 条 × 12 工作区构造 72 次；一页复用只读入口，不缓存任务或目录代次。
+        if self.ordered is None:
+            self.ordered = tuple(sorted(set(self.directories)))
+        for directory in self.ordered[len(self.stores):]:
+            yield
+            self.stores.append(ConversationStore(directory.parent, initialize=False))
+        return self.stores
+
+
+def _reconcile_terminal_conversation_task_run(repo, task_run, page, statuses=None, *, namespace=None):
+    task_id = str(task_run["task_id"] or "").strip()
+    if not task_id:
+        return
+    try:
+        if statuses is not None:
+            if not statuses and any((folder / f"{task_id}.json").exists() for folder in page.directories):
+                return
+            if not _task_run_reconcile_reason(repo, task_id, statuses):
+                return
 
         # 锁外只读预检代理树：树终态 CAS 此刻必拒的候选不取任何关联目录锁，下一轮再看。
         task_run_id = str(task_run["task_run_id"] or "")
         if not repo.preview_task_run_agent_tree(task_run_id=task_run_id)["eligible"]:
             return
-        # 完整解析和身份核验可慢。锁内只比较同一文件代次，避免使用旧状态为新关联收口。
-        stores = [ConversationStore(directory.parent, initialize=False) for directory in sorted(set(link_dirs))]
-        snapshot = _task_run_link_snapshot(stores, task_id)
+        stores = yield from page.prepare_stores()
+        if namespace is None:
+            snapshot = _task_run_link_snapshot(stores, task_id)
+        else:
+            snapshot = None
+            for snapshot in _task_run_link_snapshot_steps(stores, task_id):
+                if snapshot is not None:
+                    break
+                yield
         if snapshot is None:
             return
         current_statuses, generations = snapshot
-        reason = _task_run_reconcile_reason(repo, task_id, current_statuses, link_dirs)
+        # 缺失已由精确快照证明，原事务内还会复核；不再锁外遍历一次 exists()。
+        reason = _task_run_reconcile_reason(repo, task_id, current_statuses)
         if not reason:
             return
+        yield
         outcome = repo.settle_task_run_if_agent_tree_terminal(
             task_run_id=task_run_id, task_id=task_id,
             operator="wake-discovery-task-run-reconcile", reason=reason,
@@ -4140,10 +4178,11 @@ def _reconcile_terminal_conversation_task_run(repo, task_run, link_dirs, statuse
             require_latest_terminal_main=not current_statuses,
         )
         return outcome["reason"] if not outcome["settled"] else None
-    except Exception as exc:  # noqa: BLE001 单条坏账不影响其它 owner 任务发现
+    except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as exc:
         if classify_sqlite_operational_error(exc) == "bounded_backoff":
             return "task_run_writer_busy"
-        return None
+        _LOGGER.warning("TASK_RUN_LINK_UNREADABLE task=%s path=%s error=%s", task_id, repo.db_path, exc)
+        return "task_run_link_unreadable"
 
 
 def _task_run_link_generation(path: Path) -> tuple[int, ...]:
@@ -4159,12 +4198,18 @@ def _task_run_link_generation(path: Path) -> tuple[int, ...]:
 
 
 def _task_run_link_snapshot(stores, task_id: str):
+    return next((proof for proof in _task_run_link_snapshot_steps(stores, task_id) if proof is not None), None)
+
+
+def _task_run_link_snapshot_steps(stores, task_id: str):
     """锁外完成规范关联解析。读期间换代或关联存在但无法读出时放弃本次补关。"""
     statuses: set[str] = set()
     generations = []
     for store in stores:
+        yield
         path = store.storage.task_path(task_id)
         generation = _task_run_link_generation(path)
+        yield
         if generation:
             link = store.tasks.load(task_id)
             if link is None or _task_run_link_generation(path) != generation:
@@ -4179,7 +4224,7 @@ def _task_run_link_snapshot(stores, task_id: str):
             if link is not None:
                 statuses.add(str(link.status))
         generations.append((path, generation))
-    return statuses, generations
+    yield statuses, generations
 
 
 @contextmanager
@@ -4263,19 +4308,14 @@ def _conversation_task_link_dirs(links_root: Path) -> tuple[Path, ...] | None:
         return None
 
 
-# LLM: 返回补关原因，空串表示保持打开。唯一可读的终态关联 → conversation_task_<状态>；没有读出状态时，只有
-#   link_dirs 列全、任何目录里都没有这个任务的关联文件（读坏的文件也算"有"）、且根主代理执行轮已终态，才返回
-#   no_conversation_task——树里其余执行是否终态/静止仍由仓库的树终态 CAS 判。只读：stat 与一次运行库查询。
+# LLM: 返回补关原因，空串表示保持打开。唯一可读的终态关联 → conversation_task_<状态>；调用者须先证明关联确实
+#   不存在才能传空集。主代理执行轮也已终态时返回 no_conversation_task；其余执行仍由仓库的树终态 CAS 核对。
 # 函数用途: 决定一条未关的执行总账能不能由发现层补关，以及用什么原因。
-def _task_run_reconcile_reason(
-    repo: RuntimeRepository, task_id: str, statuses: set[str], link_dirs: tuple[Path, ...] | None,
-) -> str:
+def _task_run_reconcile_reason(repo: RuntimeRepository, task_id: str, statuses: set[str]) -> str:
     if len(statuses) == 1:
         status = next(iter(statuses))
         return f"conversation_task_{status}" if conversation_task_link_is_terminal(status) else ""
-    if statuses or not task_id or link_dirs is None:
-        return ""
-    if any((folder / f"{task_id}.json").exists() for folder in link_dirs):
+    if statuses:
         return ""
     root = _main_run_row_for_task(repo, task_id)
     if root is None or str(root["status"] or "") not in AGENT_RUN_TERMINAL_STATUSES:
