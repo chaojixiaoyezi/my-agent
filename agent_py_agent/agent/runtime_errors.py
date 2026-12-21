@@ -111,6 +111,12 @@ class DataCorruptionError(RecoverableRuntimeError):
         self.record_key = str(record_key or "")
 
 
+class WakeLocatorSourceUnreadableError(DataCorruptionError):
+    """An original wake locator source could not be read."""
+
+    error_code = "WAKE_LOCATOR_SOURCE_UNREADABLE"
+
+
 # 包名前缀：抛出位置只报包内相对模块名，不带安装目录或绝对路径。
 _PACKAGE_MODULE_PREFIX = "agent_py_agent."
 
@@ -224,6 +230,8 @@ def runtime_error_report(exc: BaseException, *, context: str = "") -> dict[str, 
         detail = data_corruption_detail(exc)
         if detail:
             report["corruption"] = detail
+        if isinstance(exc, WakeLocatorSourceUnreadableError):
+            report["error_code"] = exc.error_code
         return report
     if isinstance(exc, RecoverableRuntimeError):
         return _report(
