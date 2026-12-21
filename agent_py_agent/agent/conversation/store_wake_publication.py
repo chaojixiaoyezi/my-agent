@@ -9,6 +9,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 import weakref
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
@@ -70,14 +71,23 @@ class _WakeSourceError(WakeLocatorSourceUnreadableError):
 
 _WakeGeneration = tuple[int, int, int, int, int]
 _WakePageCursor = tuple[int, str, str]
+_WakeDirectoryGeneration = tuple[int, int, int, int] | None
+_WakeExaminedEntry = tuple[int, str, int]
 _ROOT_UPGRADE_START: _WakePageCursor = (0, "", "")
 
 
 @dataclass(frozen=True)
 class _WakeSourceFailure:
+    source: Path  # 本页处理的原件；path 也可能指向回执关联的信号。
     path: Path
     generation: _WakeGeneration | None
     error: _WakeSourceError
+
+
+@dataclass(frozen=True)
+class _RootInspection:
+    stamps: tuple[_WakeDirectoryGeneration, ...]
+    examined: tuple[dict[str, int], ...]
 
 
 @dataclass(frozen=True)
@@ -86,6 +96,12 @@ class _UnknownIndexRebuild:
     failures: tuple[_WakeSourceFailure, ...]
     checkpoint: _WakePageCursor
     following: _WakePageCursor | None  # None 只表示本轮已走完全部页。
+    inspection: _RootInspection | None
+
+
+@dataclass
+class _RebuildAnchor:
+    record: _UnknownIndexRebuild | None
 
 
 @dataclass(frozen=True)
@@ -96,10 +112,12 @@ class _RootPageAdvance:
     following: _WakePageCursor | None = None
     error: _WakeSourceError | None = None
     blocked: _WakeSourceError | None = None
+    inspection: _RootInspection | None = None
+    examined: tuple[_WakeExaminedEntry, ...] = ()
 
 
 # 同根重建沿原索引 EX 串行；弱值随会话根上下文一同释放，不常驻累积历史根。
-_UNKNOWN_INDEX_REBUILDS: weakref.WeakValueDictionary[str, _UnknownIndexRebuild] = weakref.WeakValueDictionary()
+_UNKNOWN_INDEX_REBUILDS: weakref.WeakValueDictionary[str, _RebuildAnchor] = weakref.WeakValueDictionary()
 # 保护上面登记表的进程内锁，只在判定/登记时短暂持有，不包住任何文件锁或重建IO。
 _UNKNOWN_INDEX_REBUILDS_LOCK = threading.Lock()
 
@@ -338,29 +356,45 @@ def _wake_generation(path: Path) -> _WakeGeneration | None:
     return observed.st_dev, observed.st_ino, observed.st_mtime_ns, observed.st_ctime_ns, observed.st_size
 
 
-def _unknown_index_rebuild(storage: ConversationStorage) -> _UnknownIndexRebuild | None:
+def attach_root_migration(storage: ConversationStorage) -> _UnknownIndexRebuild | None:
+    # 新打开的同根 Store 仍属于当前迁移；没有活着的根上下文则从头核。
     root = str(storage.root.resolve())
     with _UNKNOWN_INDEX_REBUILDS_LOCK:
-        debt = _UNKNOWN_INDEX_REBUILDS.get(root)
-        if debt is not None:
-            storage.__dict__["_wake_index_rebuild"] = debt
+        anchor = _UNKNOWN_INDEX_REBUILDS.get(root)
+        if anchor is not None:
+            storage.__dict__["_wake_index_rebuild"] = anchor
+            return anchor.record
+    return None
+
+
+def _unknown_index_rebuild(storage: ConversationStorage) -> _UnknownIndexRebuild | None:
+    debt = attach_root_migration(storage)
     observed = _wake_generation(storage.wake_task_index_path) if debt is not None else None
     return debt if observed is not None and observed[:2] == debt.index else None
 
 
 def _remember_index_rebuild(storage: ConversationStorage, failures=(), *,
                             checkpoint: _WakePageCursor = _ROOT_UPGRADE_START,
-                            following: _WakePageCursor | None = None) -> None:
+                            following: _WakePageCursor | None = None,
+                            inspection: _RootInspection | None = None) -> None:
     root = str(storage.root.resolve())
-    index = _wake_generation(storage.wake_task_index_path) if failures else None
+    index = _wake_generation(storage.wake_task_index_path) if failures or inspection is not None else None
     with _UNKNOWN_INDEX_REBUILDS_LOCK:
+        anchor = _UNKNOWN_INDEX_REBUILDS.get(root)
         if index is None:
+            if anchor is not None:
+                # 旧 Store 句柄仍活着时也不再留着本次清单。
+                anchor.record = None
             storage.__dict__.pop("_wake_index_rebuild", None)
             _UNKNOWN_INDEX_REBUILDS.pop(root, None)
             return
-        debt = _UnknownIndexRebuild(index[:2], tuple(failures), checkpoint, following)
-        storage.__dict__["_wake_index_rebuild"] = debt
-        _UNKNOWN_INDEX_REBUILDS[root] = debt
+        debt = _UnknownIndexRebuild(index[:2], tuple(failures), checkpoint, following, inspection)
+        if anchor is None:
+            anchor = _RebuildAnchor(debt)
+            _UNKNOWN_INDEX_REBUILDS[root] = anchor
+        else:
+            anchor.record = debt
+        storage.__dict__["_wake_index_rebuild"] = anchor
 
 
 def _same_failed_sources(failures) -> bool:
@@ -379,10 +413,10 @@ def _invalid_task_index_source(error: BaseException) -> bool:
     return True
 
 
-def _note_failed_source(error: _WakeSourceError) -> _WakeSourceFailure:
+def _note_failed_source(source: Path, error: _WakeSourceError) -> _WakeSourceFailure:
     generation = _wake_generation(error.path) if _invalid_task_index_source(error) else None
     _LOG.warning("%s", str(error))
-    return _WakeSourceFailure(error.path, generation, error)
+    return _WakeSourceFailure(source, error.path, generation, error)
 
 
 # LLM: 显式可写恢复边界，必须在普通task/index共享门外；complete仅点查metadata，unknown才按ownerSH→indexEX重建。
@@ -510,12 +544,14 @@ def advance_root_wake_index(storage, limit, *, rebuild=False):
 
 def advance_root_wake_index_report(storage, limit, *, rebuild=False):
     """沿同一维护拍取就绪与已证实的持续原件故障；正常分页尚未完成不是故障。"""
-    if not rebuild and _root_index_state(storage) == 'complete':
+    if not rebuild and "_wake_index_rebuild" not in storage.__dict__ and _root_index_state(storage) == 'complete':
         return True, None
     directories = (storage.wake_queue_dir / 'urgent', storage.wake_queue_dir / 'normal', storage.wake_dedupe_dir)
     with _publication_guard(storage.root, blocking=False), _task_index_guard(storage, exclusive=True, blocking=False):
         state = _root_index_state(storage)
         if state == 'complete' and not rebuild:
+            # 另一进程也能完成同根迁移；沿原 EX 释放这边仍挂着的旧清单。
+            _remember_index_rebuild(storage)
             return True, None
         if state in ('rebuild', 'complete'):
             _install_empty_task_index(storage, complete=False, blocking=False)
@@ -527,14 +563,20 @@ def advance_root_wake_index_report(storage, limit, *, rebuild=False):
                 _start_root_cursor(conn)
                 conn.execute("UPDATE metadata SET value='wake-task-locators.v2' WHERE key='schema'")
             page = _advance_root_page(storage, conn, directories, limit, debt)
-        _remember_index_rebuild(storage, page.faults, checkpoint=page.checkpoint, following=page.following)
+        if page.inspection is not None:
+            # 正文与定位提交都成功后才将原件写入已核清单。
+            for part, name, inode in page.examined:
+                page.inspection.examined[part][name] = inode
+        _remember_index_rebuild(storage, page.faults, checkpoint=page.checkpoint,
+                                following=page.following, inspection=page.inspection)
         if page.error is not None:
             raise page.error
         return page.ready, page.blocked
 
 
 def _advance_root_page(storage, conn, directories, limit, debt):
-    from ..io.bounded_directory import directory_generation, directory_page
+    from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_MS
+    from ..io.bounded_directory import directory_entry_page, directory_generation
 
     checkpoint = tuple(conn.execute('SELECT part,cookie,generation FROM root_upgrade').fetchone())
     if checkpoint[0] < 0:
@@ -543,37 +585,142 @@ def _advance_root_page(storage, conn, directories, limit, debt):
         checkpoint, debt = _ROOT_UPGRADE_START, None
         _save_root_cursor(conn, checkpoint)
 
+    debt = debt if debt is not None and debt.checkpoint == checkpoint else None
+    inspection = debt.inspection if debt is not None else None
+    stamps = tuple(directory_generation(directory) for directory in directories)
+    if inspection is not None and stamps != inspection.stamps:
+        return _refresh_root_page(storage, conn, directories, limit, stamps, inspection, debt.failures)
+
     position, faults = checkpoint, {}
-    if debt is not None and debt.checkpoint == checkpoint:
-        if debt.following is not None:
-            position = debt.following
-            faults = {fault.path: fault for fault in debt.failures}
-        elif _same_failed_sources(debt.failures):
-            # 已核实是原坏件而非正常续页；watchdog 可累计既有检查，不必再读原件。
-            return _RootPageAdvance(False, debt.failures, checkpoint, blocked=debt.failures[0].error)
+    if debt is not None and debt.following is not None:
+        position = debt.following
+        faults = {fault.source: fault for fault in debt.failures}
+    elif debt is not None and _same_failed_sources(debt.failures):
+        # 已核实是原坏件而非正常续页；watchdog 可累计既有检查，不必再读原件。
+        return _RootPageAdvance(False, debt.failures, checkpoint, blocked=debt.failures[0].error,
+                                inspection=inspection)
+    if inspection is None:
+        # 旧进程的 cookie 能继续旧读，但本进程没有此前核实的原件身份。
+        if position != _ROOT_UPGRADE_START:
+            position = checkpoint = _ROOT_UPGRADE_START
+            _save_root_cursor(conn, checkpoint)
+        inspection = _RootInspection(stamps, tuple({} for _ in directories))
+
+    deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
     part, cookie, generation = position
-    directory = directories[part]
-    current = directory_generation(directory)
+    current = stamps[part]
     stamp = str(current)
-    names, next_cookie, done = (directory_page(directory, cookie if generation == stamp else '', limit=limit)
-                                if current is not None else ((), '', True))
-    page_failures, first_error = _project_wake_sources(
-        storage, conn, ((directory / name, part == 2) for name in names if name.endswith('.json')))
-    faults.update(page_failures)
+    directory = directories[part]
+    examined = []
+    first_error = None
+    if current is None:
+        done, next_cookie = True, ''
+    else:
+        page = directory_entry_page(directory, cookie if generation == stamp else '', limit=limit)
+        consumed = 0
+        for name, inode, _ in page.entries:
+            if time.monotonic() >= deadline:
+                break
+            consumed += 1
+            if not name.endswith('.json') or inspection.examined[part].get(name) == inode:
+                continue
+            path = directory / name
+            if path in faults:
+                continue
+            failure = _project_wake_source(storage, conn, path, receipt=part == 2)
+            if failure is not None:
+                faults[path] = failure
+                first_error = first_error or failure.error
+            else:
+                examined.append((part, name, inode))
+        done = consumed == len(page.entries) and page.done
+        next_cookie = '' if done else page.cookie(consumed)
     following = (part + int(done), '' if done else next_cookie, '' if done else stamp)
+    # 三个目录代次均未换，每张原生页属于同一个完整目录清点。
     finished = following[0] == len(directories)
+    return _settle_root_page(conn, checkpoint, following, finished, faults, first_error, inspection, examined)
+
+
+def _root_names(directories, stamps, inspection, limit, previous_faults):
+    from ..io.bounded_directory import open_native_directory
+
+    examined = tuple({} for _ in directories)
+    pending, unchecked, faults = [], 0, {}
+    for part, (directory, stamp, previous) in enumerate(zip(directories, stamps, inspection.stamps, strict=True)):
+        if stamp is None:
+            continue
+        # 设备或目录身份换了，原 d_ino 不属于新目录；沿原 native 页的 no-follow 打开。
+        checked = inspection.examined[part] if previous is not None and previous[:2] == stamp[:2] else {}
+        descriptor = open_native_directory(directory)
+        try:
+            with os.scandir(descriptor) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if not name.endswith('.json'):
+                        continue
+                    inode = entry.inode()
+                    if checked.get(name) == inode:
+                        examined[part][name] = inode
+                        continue
+                    unchecked += 1
+                    if len(pending) < limit:
+                        pending.append((part, name, inode))
+                    if previous_faults:
+                        path = directory / name
+                        if path in previous_faults:
+                            faults[path] = previous_faults[path]
+        finally:
+            os.close(descriptor)
+    return _RootInspection(stamps, examined), pending, unchecked, faults
+
+
+def _refresh_root_page(storage, conn, directories, limit, stamps, inspection, prior_faults):
+    from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_MS
+    from ..scheduler.watchdog import EVIDENCE_LIMIT_COUNT
+
+    previous_faults = {fault.source: fault for fault in prior_faults}
+    inspection, pending, unchecked, faults = _root_names(directories, stamps, inspection, limit, previous_faults)
+    # 全名清点可超过 75ms；从第一条正文起使用原时限。
+    deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+    remaining = EVIDENCE_LIMIT_COUNT
+    examined = []
+    first_error = None
+    attempted = 0
+    for part, name, inode in pending:
+        # 回执除自身最多只读一个存在的关联信号；预留两份，避免最后一份做半件。
+        cost = 2 if part == 2 else 1
+        if cost > remaining or time.monotonic() >= deadline:
+            break
+        remaining -= cost
+        attempted += 1
+        path = directories[part] / name
+        failure = _project_wake_source(storage, conn, path, receipt=part == 2)
+        if failure is not None:
+            faults[path] = failure
+            first_error = first_error or failure.error
+        else:
+            faults.pop(path, None)
+            examined.append((part, name, inode))
+    # 跨进程没有内存清单；写回起点而不是把部分清点当作新旧通用的覆盖证明。
+    if faults:
+        _save_root_cursor(conn, _ROOT_UPGRADE_START)
+    return _settle_root_page(conn, _ROOT_UPGRADE_START, _ROOT_UPGRADE_START, attempted == unchecked,
+                             faults, first_error, inspection, examined)
+
+
+def _settle_root_page(conn, checkpoint, following, finished, faults, first_error, inspection, examined):
     if faults:
         # 耐久进度停在最早未核实的页；实测重开丢早页坏账时，从后页接力会漏掉恢复后的健康定位。
         conn.execute("UPDATE metadata SET value='unknown' WHERE key='coverage' AND value<>'unknown'")
         return _RootPageAdvance(False, tuple(faults.values()), checkpoint,
-                                following=None if finished else following, error=first_error)
+                                following=None if finished else following, error=first_error,
+                                inspection=inspection, examined=tuple(examined))
     if finished:
         conn.execute("UPDATE metadata SET value='complete' WHERE key='coverage'")
         conn.execute('DROP TABLE root_upgrade')
         return _RootPageAdvance(True, (), checkpoint)
     _save_root_cursor(conn, following)
-    return _RootPageAdvance(False, (), checkpoint)
-
+    return _RootPageAdvance(False, (), following, inspection=inspection, examined=tuple(examined))
 
 def root_wake_pending(storage, roots, ignore_id, limit):
     """每个执行根只需找一条当前或 prepared 唤醒。孤立定位或不完整覆盖保持未知。"""
@@ -1120,8 +1267,10 @@ def task_responsibility_report(storage: ConversationStorage, thread_id: str, tas
             locators = connection.execute("SELECT wake_id, dedupe_key, urgency, receipt_required FROM locators "
                 "WHERE thread_id=? AND task_id=? ORDER BY wake_id", (thread_id, task_id)).fetchall()
         debt = None if complete else _unknown_index_rebuild(storage)
-        error = (None if complete else debt.failures[0].error if debt is not None
-                 else DataCorruptionError("task wake locator coverage is unknown"))
+        error = None
+        if not complete:
+            error = (debt.failures[0].error if debt is not None and debt.failures
+                     else DataCorruptionError("task wake locator coverage is unknown"))
     except (OSError, ValueError, TypeError, sqlite3.Error, DataCorruptionError) as exc:
         return [], runtime_error_report(exc, context="conversation.wake_task_responsibility.read")
     rows = []
@@ -1187,20 +1336,25 @@ def _projection_source(storage, path, *, receipt):
     return None
 
 
+def _project_wake_source(storage, conn, path, *, receipt):
+    try:
+        item = _projection_source(storage, path, receipt=receipt)
+    except _WakeSourceError as exc:
+        return _note_failed_source(path, exc)
+    if item is not None:
+        _index_signal(conn, *item)
+    return None
+
+
 def _project_wake_sources(storage, conn, sources):
     faults = {}
     first_error = None
     for path, receipt in sources:
-        try:
-            item = _projection_source(storage, path, receipt=receipt)
-        except _WakeSourceError as exc:
-            faults[exc.path] = _note_failed_source(exc)
-            first_error = first_error or exc
-        else:
-            if item is not None:
-                _index_signal(conn, *item)
+        fault = _project_wake_source(storage, conn, path, receipt=receipt)
+        if fault is not None:
+            faults[path] = fault
+            first_error = first_error or fault.error
     return faults, first_error
-
 
 # LLM: 调用方已持ownerSH→索引EX；只读当前队列与原发布账，提交可验证的替代库后才原子换入并fsync目录。
 # 函数用途: 在已持锁内从canonical重建定位库，供显式重建与初始化升级共用。

@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -60,10 +61,36 @@ def directory_generation(directory: Path) -> tuple[int, int, int, int] | None:
 #   只支持已明确实现dirent ABI的Darwin/Linux，未知平台保守报错，绝不悄悄全量枚举或跳过N个前缀。
 # 函数用途: 按原生目录位置领取固定数量真实目录项，返回下一内核位置和EOF。
 def directory_page(directory: Path, cookie: str = "", *, limit: int = 128) -> tuple[tuple[str, ...], str, bool]:
+    page = directory_entry_page(directory, cookie, limit=limit)
+    return tuple(name for name, _, _ in page.entries), page.cookie(), page.done
+
+
+@dataclass(frozen=True)
+class _NativeDirectoryPage:
+    entries: tuple[tuple[str, int, int], ...]
+    block: bytes
+    position: int
+    tail_offset: int
+    done: bool
+
+    def cookie(self, consumed: int | None = None) -> str:
+        # Stop before the first unprocessed dirent, retaining the old wire cursor.
+        offset = self.tail_offset if consumed is None or consumed == len(self.entries) else self.entries[consumed][2]
+        return json.dumps({"offset": self.position, "tail": base64.b64encode(self.block[offset:]).decode("ascii")},
+                          separators=(",", ":"))
+
+
+def open_native_directory(directory: Path) -> int:
+    """Use the original platform and no-follow requirements for both enumerators."""
     if not native_directory_cursor_supported():
         raise OSError(errno.ENOTSUP, "bounded directory discovery requires a supported native cursor")
+    return os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def directory_entry_page(directory: Path, cookie: str = "", *, limit: int = 128) -> _NativeDirectoryPage:
+    """Return the same native offsets plus d_ino, without another file lookup."""
     limit = min(128, max(1, int(limit)))
-    descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = open_native_directory(directory)
     try:
         state = json.loads(cookie) if cookie else {}
         position = int(state.get("offset", 0))
@@ -90,7 +117,7 @@ def directory_page(directory: Path, cookie: str = "", *, limit: int = 128) -> tu
                 raise OSError(ctypes.get_errno(), "cannot read bounded directory cursor", str(directory))
             position = os.lseek(descriptor, 0, os.SEEK_CUR)
             data = buffer.raw[:count]
-        names = []
+        entries = []
         consumed = 0
         offset = 0
         while offset < len(data) and consumed < limit:
@@ -100,10 +127,9 @@ def directory_page(directory: Path, cookie: str = "", *, limit: int = 128) -> tu
                 raise ValueError("invalid native directory entry length")
             name = os.fsdecode(data[offset + name_offset:offset + length].split(b"\0", 1)[0])
             if name not in {".", ".."}:
-                names.append(name)
+                entries.append((name, int.from_bytes(data[offset:offset + 8], sys.byteorder), offset))
             offset += length
             consumed += 1
-        next_cookie = json.dumps({"offset": position, "tail": base64.b64encode(data[offset:]).decode("ascii")}, separators=(",", ":"))
-        return tuple(names), next_cookie, count == 0
+        return _NativeDirectoryPage(tuple(entries), data, position, offset, count == 0)
     finally:
         os.close(descriptor)
