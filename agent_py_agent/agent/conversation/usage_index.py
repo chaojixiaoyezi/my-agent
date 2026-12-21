@@ -23,6 +23,7 @@ from .observation_index import (
     ObservationIndex,
     ObservationIndexError,
     _identity,
+    _ObservationReadSnapshotChanged,
     _reader,
 )
 from .owner_usage_index import (
@@ -457,61 +458,67 @@ class UsageIndex(ObservationIndex):
     #   此时开读事务得到 SQLITE_BUSY(_RECOVERY)；3.14t 上用量连接不停放、每次读写都新开和关闭，这个窗口反复出现。
     #   这里没有兜底读法，瞬时锁冲突不能当成读失败抛给调用方。
     # 函数用途: 借出时间索引的只读快照连接并核对来源一致。
-    def _sidecars_absent(self):
-        return all(_identity(Path(str(self.path) + suffix)) is None for suffix in ('-wal', '-shm', '-journal'))
+    @staticmethod
+    def _usage_schema_ready(conn):
+        return conn.execute(
+            "SELECT COUNT(*) = 4 FROM sqlite_schema "
+            "WHERE type='table' AND name IN ('meta','thread_meta','events','archives')"
+        ).fetchone()[0]
+
+    def _verify_range_snapshot(self, conn, before, archive):
+        stored = json.loads(self._get(conn, 'source', 'null'))
+        offset = int(self._get(conn, 'offset', '0'))
+        source_matches = stored == (list(before) if before is not None else None)
+        source_matches |= not stored and offset == 0 and (before is None or before[2] == 0)
+        if (not source_matches or offset != (before[2] if before else 0)
+                or self._get(conn, 'archive_stamp', '') != json.dumps(archive)
+                or self._get(conn, 'coverage', 'complete') != 'complete'
+                or self._has_incomplete_archives(conn) or self._has_missing_times(conn)):
+            raise DataCorruptionError('model usage time index incomplete; coverage=unknown')
+
+    def _check_range_unchanged(self, before, archive, database):
+        current = _identity(self.path)
+        if (_identity(self.source) != before or archive_stamp(self.source) != archive
+                or current is None or current[:2] != database[:2]):
+            raise DataCorruptionError('model usage window source changed; coverage=unknown')
 
     @contextmanager
-    def _range_connection(self, *, clean_wal=False):
+    def _range_connection(self):
         """只读时间索引定位后核原行；坏/未完成投影明确unknown，绝不读全历史兜底。"""
         before, archive = _identity(self.source), archive_stamp(self.source)
         database = _identity(self.path)
         if database is None:
             raise DataCorruptionError('model usage time index unavailable; coverage=unknown')
-        cold = self._sidecars_absent()
-        if cold:
-            def connect():
-                conn = connect_projection_sqlite(self.path, read_only=True, timeout=5, immutable=True)
-                conn.row_factory = sqlite3.Row
-                return conn
+        if all(_identity(Path(str(self.path) + suffix)) is None for suffix in ('-wal', '-shm', '-journal')):
+            try:
+                with self._read_connection(confirm_schema=self._usage_schema_ready) as conn:
+                    if conn is not None:
+                        conn.execute('PRAGMA temp_store=MEMORY')
+                        self._verify_range_snapshot(conn, before, archive)
+                        yield conn
+                        self._check_range_unchanged(before, archive, database)
+                        return
+            except _ObservationReadSnapshotChanged as exc:
+                raise DataCorruptionError('model usage window source changed; coverage=unknown') from exc
 
-            lease = scoped_connection(self.path, True, connect, admission_wait_seconds=5)
-        elif clean_wal:
-            def connect():
-                return connect_projection_sqlite(self.path, timeout=5, reusable=True)
+        def connect():
+            return readonly_rows(connect_projection_sqlite, self.path, timeout=5, assign=object.__setattr__)
 
-            lease = scoped_connection(self.path, False, connect, admission_wait_seconds=5,
-                                      shared=_usage_connection_sharing("usage_index.bounds"))
-        else:
-            def connect():
-                return readonly_rows(connect_projection_sqlite, self.path, timeout=5, assign=object.__setattr__)
-
-            lease = scoped_connection(self.path, True, connect, shared=_usage_connection_sharing("usage_index.read"))
-
-        with lease as conn:
+        with scoped_connection(self.path, True, connect,
+                               shared=_usage_connection_sharing("usage_index.read")) as conn:
             conn.execute('PRAGMA query_only=ON')
             conn.execute('PRAGMA temp_store=MEMORY')
             conn.execute('BEGIN')
             try:
-                stored = json.loads(self._get(conn, 'source', 'null'))
-                offset = int(self._get(conn, 'offset', '0'))
-                source_matches = stored == (list(before) if before is not None else None)
-                source_matches |= not stored and offset == 0 and (before is None or before[2] == 0)
-                if (not source_matches or offset != (before[2] if before else 0)
-                        or self._get(conn, 'archive_stamp', '') != json.dumps(archive)
-                        or self._get(conn, 'coverage', 'complete') != 'complete'
-                        or self._has_incomplete_archives(conn) or self._has_missing_times(conn)):
-                    raise DataCorruptionError('model usage time index incomplete; coverage=unknown')
+                self._verify_range_snapshot(conn, before, archive)
                 yield conn
-                current = _identity(self.path)
-                if (_identity(self.source) != before or archive_stamp(self.source) != archive or current is None
-                        or current[:2] != database[:2] or (cold and (current != database or not self._sidecars_absent()))):
-                    raise DataCorruptionError('model usage window source changed; coverage=unknown')
+                self._check_range_unchanged(before, archive, database)
             finally:
                 conn.rollback()
 
     def source_bounds(self):
         """两次有序定位取得来源时间界，不对全部历史重新MIN/MAX扫描。"""
-        with self._range_connection(clean_wal=True) as conn:
+        with self._range_connection() as conn:
             first = conn.execute('SELECT created_at FROM events WHERE thread_id=? ORDER BY created_at,id LIMIT 1', (self.thread_id,)).fetchone()
             last = conn.execute('SELECT created_at FROM events WHERE thread_id=? ORDER BY created_at DESC,id DESC LIMIT 1', (self.thread_id,)).fetchone()
             return (first[0] if first else None, last[0] if last else None)

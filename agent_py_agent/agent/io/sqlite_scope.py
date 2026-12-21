@@ -564,7 +564,7 @@ def _scope_connection(scope: _ConnectionScope, key: _ScopeKey, connect: Callable
 # LLM: 头探针只在这次物理打开里做一次（S3-2）；S3-11a 的可停放打开只由 _SHAREABLE_OPEN 指明同一路径时生效，
 #   预算直连（budgeted=True）从不可停放。打开失败照旧关闭并把未关连接挂在异常上。
 # 函数用途: 打开投影库连接并在任何 SQL 之前核对文件头。
-def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=False, reusable=False, immutable=False):
+def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=False, reusable=False):
     """只在原连接FD借读固定格式头；任何SQL前识别NOTADB，不让SQLite先改SHM。
 
     POSIX不能为此另开关DB FD（会释放同进程SQLite record locks）；Windows句柄锁无此限制。
@@ -577,7 +577,7 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
     from .sqlite_probe import _opened_sqlite_header, lowest_free_descriptor
 
     path = Path(path).absolute()
-    address = path.as_uri() + ('?mode=ro&immutable=1' if read_only and immutable else '?mode=ro' if read_only else '?mode=rw')
+    address = path.as_uri() + ('?mode=ro' if read_only else '?mode=rw')
     # S3-10e：本线程有自有作用域时用可跟踪游标的连接类，归还后才能留在作用域里复用（原先一律标准库连接，
     #   作用域归还时总被丢弃，每次读写投影都新开一次、再借读一次库头）；无作用域时仍是标准库连接。
     # S3-10h：只对声明 reusable 的开启方这样做，其余开启方仍用标准库连接（见上）。
