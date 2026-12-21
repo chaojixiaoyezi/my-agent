@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import errno
 import json
-import os
 import subprocess
 import sys
 import weakref
@@ -210,7 +209,8 @@ def test_new_interpreter_restarts_old_cursor_and_complete_releases_progress(tmp_
     anchor = _anchor(store)
     inspection = weakref.ref(anchor.record.inspection)
     root = store.storage.root
-    env = {name: os.environ[name] for name in ("HOME", "MY_AGENT_HOME", "TMPDIR")}
+    # 子解释器自带隔离的 HOME/TMPDIR，不依赖外层是否设置（Linux 选跑没有 TMPDIR）。
+    env = {"HOME": str(tmp_path / "home"), "MY_AGENT_HOME": str(tmp_path / "home" / ".my-agent"), "TMPDIR": str(tmp_path)}
     repo = Path(__file__).resolve().parents[2]
     env.update(PATH="/usr/bin:/bin", PYTHONPATH=str(repo), PYTHONDONTWRITEBYTECODE="1")
     script = """
