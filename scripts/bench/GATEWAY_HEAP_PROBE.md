@@ -65,3 +65,13 @@ isolated "$PY" -X gil=0 -m scripts.bench.trace_gateway_http_allocations --bare-w
 - 冷却段没有新业务，保留产品正常后台动作。应用 SIGTERM 退出码/未确认结果必须如实记录。没有跑两对同时 A/B 和交换端口，不写修后结论。
 
 可另外用诊断参数 `--wide-file-reads` 在新隔离配置使用已支持的 `tool_read_max_chars=200000`，不要和默认输出档合表成修后。它不改原 32K 工具归档/预览、调用授权和任何产品默认。handler 长度从合成 owner 的原生工具索引 `size_bytes` 聚合，另数模型实际收到了多少。
+
+## 续单速率（746）
+
+使用同一套隔离真 CLI、S4 合成种子与宽读配置；启动参数为 `--shape large-db --wide-file-reads --closed-loop-rate --windows 50 --stage-seconds 400 --idle-stage-seconds 300`。控制命令指定 `--interval 60`。三条独立 `load load1`、`load load2`、`load load3`（各约6分40秒），然后两条 `idle idle1`、`idle idle2`（合约10分钟），最后 `stop close`。只计实际已跑完的段；缩窗结果不是 60 分钟持续负载等价品。
+
+- 50 窗初入队短错峰，此后去掉 30 秒定波。同一窗发现原结果 `done` 或明确前台结束时提交新订单，保留已有鉴权、准入与标准独立队列接口。只有网关明确给出 `work_pending` + `foreground_work.foreground_ended=true` + `foreground_work.work_pending=true` 才释放前台；原请求另记后台未完全终态，冷却后按原 ID 复核。拒绝的原订单不重发；只有新的前台结单事件才释放该窗下一张新订单。
+- 同 PID 的回环 SSE 用单事件循环承接多次请求，各响应按请求字节确定 1–3 秒模拟传输时间并分帧，不阻塞其它流。记录实际模型 wire 完成数/分钟、时间直方图、并发流，以及纯足窗前台/最终结果/后台派工的差异。wire 完成不是产品持久账本，由两者互核。
+- 完整运行后才做独立 `-X gil=1 --shaped-trace` 的可负担短窗，使用新隔离目录和同形状。快照按代码行聚合后再差分，报告实际快照时间与追踪器开销，不读取自由线程进程帧。不宣称未覆盖的 20/60 分钟时间点。
+
+若负载截止后发现同机有其它正式进程，不重新发流量，也不干预这些进程。可以只对已验证归属的原 PID 留下带外部进程状态的轻量内核 phys/RSS 样本，并在原时点正常结束自己；这种结果注明重叠，不能当成独占冷却。完整阶段是否具备席位，按本轮调度约束。

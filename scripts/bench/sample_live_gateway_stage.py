@@ -19,7 +19,7 @@ def check_cli_return(outcome):
         raise SystemExit(rc)
 
 
-def run(lab, command, label):
+def run(lab, command, label, interval=10):
     pid = int((lab / "pid").read_text())
     facts = lab / "facts.jsonl"
 
@@ -63,8 +63,8 @@ def run(lab, command, label):
         if not check_owner():
             raise RuntimeError("private baseline exited before " + end_phase)
         now = time.monotonic()
-        if command != "stop" and now >= started + index * 10:
-            sample(index, index % 15 == 0)
+        if command != "stop" and now >= started + index * interval:
+            sample(index, index % max(1, 150 // interval) == 0)
             index += 1
         time.sleep(0.5)
     if command != "stop":
@@ -95,5 +95,6 @@ if __name__ == "__main__":
     parser.add_argument("lab", type=Path)
     parser.add_argument("command", choices=("load", "idle", "stop"))
     parser.add_argument("label")
+    parser.add_argument("--interval", type=int, choices=(10, 60), default=10)
     opt = parser.parse_args()
-    run(opt.lab, opt.command, opt.label)
+    run(opt.lab, opt.command, opt.label, opt.interval)

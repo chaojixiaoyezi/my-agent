@@ -181,3 +181,31 @@ def trace_top():
         label = str(path.relative_to(workdir)) if path.is_relative_to(workdir) else "/".join(path.parts[-2:])
         rows.append({"path_line": f"{label}:{top.lineno}", "bytes": item.size, "blocks": item.count})
     return rows
+
+
+def trace_inventory():
+    return {
+        str(item.traceback[0]): (item.size, item.count)
+        for item in tracemalloc.take_snapshot().statistics("lineno")
+    }
+
+
+def trace_diff(current, baseline):
+    root = Path.cwd()
+    out = []
+    for loc in current.keys() | baseline.keys():
+        size, blocks = current.get(loc, (0, 0))
+        old_size, old_blocks = baseline.get(loc, (0, 0))
+        path, _, line = loc.rpartition(":")
+        path = Path(path)
+        name = str(path.relative_to(root)) if path.is_relative_to(root) else "/".join(path.parts[-2:])
+        out.append(
+            {
+                "path_line": f"{name}:{line}",
+                "bytes": size,
+                "delta_bytes": size - old_size,
+                "blocks": blocks,
+                "delta_blocks": blocks - old_blocks,
+            }
+        )
+    return sorted(out, key=lambda row: (-abs(row["delta_bytes"]), row["path_line"]))[:20]

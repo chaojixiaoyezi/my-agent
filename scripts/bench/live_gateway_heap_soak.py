@@ -31,11 +31,17 @@ def main():
     parser.add_argument("--one-wave-trace", action="store_true")
     parser.add_argument("--shape", choices=("control", "history", "children", "output", "large-db"))
     parser.add_argument("--shaped-trace", action="store_true")
+    parser.add_argument("--closed-loop-rate", action="store_true")
     parser.add_argument("--wide-file-reads", action="store_true")
     parser.add_argument("--stage-seconds", type=float, default=300)
     parser.add_argument("--idle-stage-seconds", type=float)
     parser.add_argument("--windows", type=int, default=50)
     args = parser.parse_args()
+    if args.closed_loop_rate and not args.shape:
+        parser.error("--closed-loop-rate needs a real shaped fixture")
+    if args.closed_loop_rate:
+        from scripts.bench.gateway_heap_rate import PacingSSE, Windows
+
     quick_trace, tracing = args.one_wave_trace, args.one_wave_trace or args.shaped_trace
     if tracing:
         if not sys._is_gil_enabled():
@@ -44,7 +50,12 @@ def main():
     shape = None
     if args.shape:
         from scripts.bench.gateway_heap_shape import Shape, native_sse, TAG
-        from scripts.bench.gateway_heap_shape_metrics import snapshot as shape_snapshot, trace_top
+        from scripts.bench.gateway_heap_shape_metrics import (
+            snapshot as shape_snapshot,
+            trace_diff,
+            trace_inventory,
+            trace_top,
+        )
     lab = Path(os.environ["HEAP_LAB"])
     home = Path(os.environ["MY_AGENT_HOME"])
     if (
@@ -113,9 +124,9 @@ def main():
         def log_message(self, *_):
             pass
 
-        def do_POST(self):
-            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            type(self).calls += 1
+        @staticmethod
+        def prepare(request):
+            Provider.calls += 1
             messages = request.get("messages", [])
             names = {item["function"]["name"] for item in request.get("tools", [])}
             message, call = {"content": "fixture-no-verified-tools"}, None
@@ -236,6 +247,11 @@ def main():
                     {"index": 0, "message": {"role": "assistant", **message}, "finish_reason": reason}
                 ],
             }
+            return result, message, reason
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            result, message, reason = self.prepare(request)
             if request.get("stream") and shape is not None:
                 # 分帧按 TCP 写入；不靠人为 sleep 拉长业务。
                 raw = [b"data: " + msg(event) + b"\n\n" for event in native_sse(message, reason)]
@@ -248,7 +264,7 @@ def main():
                     self.wfile.write(frame)
                 return
             if request.get("stream"):
-                if call:
+                if message.get("tool_calls"):
                     message["tool_calls"][0]["index"] = 0
                 chunks = [
                     {"id": "bench", "choices": [{"index": 0, "delta": message, "finish_reason": reason}]}
@@ -271,9 +287,12 @@ def main():
             self.end_headers()
             self.wfile.write(body)
 
-    provider = (FixtureServer if args.shape else HTTPServer)(("127.0.0.1", 0), Provider)
-    pt = threading.Thread(target=provider.serve_forever, name="bench-fake-sse", daemon=True)
-    pt.start()
+    if args.closed_loop_rate:
+        provider = PacingSSE(Provider.prepare)
+    else:
+        provider = (FixtureServer if args.shape else HTTPServer)(("127.0.0.1", 0), Provider)
+        pt = threading.Thread(target=provider.serve_forever, name="bench-fake-sse", daemon=True)
+        pt.start()
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -385,11 +404,61 @@ def main():
             pending, accept, terminal, intermediate = {}, Counter(), Counter(), Counter()
             completed = verified_answers = skipped_busy = waves = attempted = 0
             start = time.monotonic()
+            rate = Windows(windows) if args.closed_loop_rate else None
+            rate_origin = None
+            wire_minutes, wire_delays = Counter(), Counter()
+            rate_first = rate_last = None
+            phase_snapshots = []
             # 管道的每个命令只驱动一个 <= 5 min 段；网关本身跨段存活以保留分配器历史。
             control = lab / "control"
             os.mkfifo(control, 0o600)
 
+            def start_rate_order(order, lane):
+                nonlocal rate_first, rate_last
+                key = f"{order}/{lane}"
+                prompt = shape.make_order(order, lane)
+                rate_last = time.monotonic()
+                rate_first = rate_last if rate_first is None else rate_first
+                code, reply = send_path(
+                    "POST",
+                    "/ask",
+                    token,
+                    {
+                        "prompt": prompt,
+                        "conversation_id": shape.conversation(lane),
+                        "metadata": {"message_id": f"heap746-work-{key}"},
+                        "delivery_intent": "queue",
+                    },
+                )
+                rate.admitted(order, lane, code, reply)
+
+            def rate_result(rid):
+                return send_path("GET", "/result/" + rid, token)
+
+            def poll_rate():
+                for lane, (rid, _) in list(rate.pending.items()):
+                    code, reply = rate_result(rid)
+                    rate.observe(lane, code, reply, tag)
+
             def log_point(phase, **extra):
+                if rate is not None:
+                    if rate_origin is not None:
+                        for minute, milliseconds in provider.sample_completions(rate_origin):
+                            wire_minutes[minute] += 1
+                            wire_delays[100 * (milliseconds // 100)] += 1
+                    extra["rate"] = {
+                        **provider.phases(),
+                        "peak_foreground_inflight": rate.max_inflight,
+                        "windows_admitted": len(rate.admitted_lanes),
+                        "windows_ramped": len(rate.ramped),
+                        "model_wire_completed_by_minute": dict(wire_minutes),
+                        "model_wire_duration_ms_lower_bins": dict(wire_delays),
+                        "first_to_last_submission_s": round(rate_last - rate_first, 4)
+                        if rate_first is not None
+                        else 0,
+                        "foreground_result_reads": rate.result_reads,
+                        "seen_background_handoffs": len(rate.deferred),
+                    }
                 if tracing:
                     extra["traced_bytes"], extra["traced_peak_bytes"] = tracemalloc.get_traced_memory()
                     extra["tracer_overhead_bytes"] = tracemalloc.get_tracemalloc_memory()
@@ -403,18 +472,34 @@ def main():
                     )
                     if args.shaped_trace and phase in ("ready", "load", "load_end", "idle_end"):
                         extra["tracemalloc_top20"] = trace_top()
+                        if args.closed_loop_rate and phase in ("load", "load_end"):
+                            absolute = time.monotonic()
+                            if (
+                                not phase_snapshots
+                                or absolute - phase_snapshots[-1][0] >= 45
+                                or phase == "load_end"
+                            ):
+                                base = trace_inventory()
+                                if phase_snapshots:
+                                    before, older = phase_snapshots[0]
+                                    extra["trace_diff_since_first_active_s"] = round(absolute - before, 2)
+                                    extra["tracemalloc_diff_top20"] = trace_diff(base, older)
+                                    del older
+                                if not phase_snapshots:
+                                    phase_snapshots.append((absolute, base))
+                                del base
                 record(
                     phase=phase,
                     elapsed_s=round(time.monotonic() - start, 2),
                     waves=waves,
-                    attempted=attempted,
-                    accepted=dict(accept),
-                    states=dict(terminal),
-                    observed_nonterminal=dict(intermediate),
-                    pending=len(pending),
+                    attempted=rate.attempts if rate is not None else attempted,
+                    accepted=dict(rate.acceptance if rate is not None else accept),
+                    states=dict(rate.closes if rate is not None else terminal),
+                    observed_nonterminal=dict(rate.nonterminal if rate is not None else intermediate),
+                    pending=len(rate.pending if rate is not None else pending),
                     skipped_busy=skipped_busy,
-                    completed=completed,
-                    verified_answers=verified_answers,
+                    completed=sum(rate.closes.values()) if rate is not None else completed,
+                    verified_answers=rate.verified if rate is not None else verified_answers,
                     reads_issued=Provider.read_requests,
                     two_tool_values_verified=sum(v >= {"a", "b"} for v in Provider.verified.values()),
                     a_verified=sum("a" in v for v in Provider.verified.values()),
@@ -487,8 +572,17 @@ def main():
                 with control.open() as fp:
                     command = fp.read().strip()
                 if command == "stop":
-                    poll()
-                    log_point("final_results")
+                    if rate is None:
+                        poll()
+                        log_point("final_results")
+                    else:
+                        poll_rate()
+                        dispositions, later_matches = rate.verify_deferred(rate_result, tag)
+                        log_point(
+                            "final_results",
+                            rechecked_background=dispositions,
+                            rechecked_background_now_matches=later_matches,
+                        )
                     return
                 if command not in ("load", "idle"):
                     raise ValueError("unknown fixture stage: " + command)
@@ -504,6 +598,31 @@ def main():
                 )
                 until = time.monotonic() + seconds
                 next_wave = next_sample = time.monotonic()
+                if rate is not None:
+                    if command == "load" and rate_origin is None:
+                        rate_origin = time.monotonic()
+                    next_result = time.monotonic()
+                    while time.monotonic() < until:
+                        now = time.monotonic()
+                        if command == "load":
+                            if now >= next_result:
+                                poll_rate()
+                                next_result = time.monotonic() + 0.35
+                            while time.monotonic() < until:
+                                nxt = rate.next_order(time.monotonic(), rate_origin, 0.12)
+                                if nxt is None:
+                                    break
+                                start_rate_order(*nxt)
+                        if now >= next_sample:
+                            log_point(command)
+                            next_sample += 60
+                        wake = min(until, next_sample)
+                        if command == "load":
+                            start_due = rate.following_wake(time.monotonic(), rate_origin, 0.12)
+                            wake = min(wake, next_result, start_due if start_due is not None else until)
+                        exit_event.wait(max(0, wake - time.monotonic()))
+                    log_point(command + "_end")
+                    continue
                 while time.monotonic() < until:
                     now = time.monotonic()
                     if command == "load" and now >= next_wave:
@@ -544,9 +663,12 @@ def main():
     finally:
         exit_event.set()
         ct.join()
-        provider.shutdown()
-        pt.join()
-        provider.server_close()
+        if args.closed_loop_rate:
+            provider.stop()
+        else:
+            provider.shutdown()
+            pt.join()
+            provider.server_close()
         threading.Thread.start = original_start
         gc.callbacks.remove(gc_cb)
     observer_result.result()
