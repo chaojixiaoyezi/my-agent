@@ -22,6 +22,7 @@ import stat
 import time
 from contextlib import ExitStack, contextmanager
 from datetime import date
+from functools import partial
 from pathlib import Path
 
 from ..common.nofollow_fs import open_directory_beneath
@@ -304,6 +305,60 @@ def read_packed_run_files(paths) -> dict[Path, bytes]:
 
 def read_packed_run_file(path: str | Path) -> bytes | None:
     return read_packed_run_files((path,)).get(Path(path))
+
+
+def project_packed_tool_indexes(owner, paths, *, project, outside_scope):
+    """只投影本户规范索引；引用核对与不可读索引的证据都来自读取该索引的同一个包代次。"""
+    entries = [(path, located[1]) for path in paths if (located := _locate(path)) is not None
+               and (located[0], located[2]) == (owner, _TOOL_INDEX_MEMBER)]
+    if not entries:
+        return {}
+    found = {}
+    with _packed_run_snapshot(owner) as snapshot:
+        if snapshot is None:
+            return found
+        for path, relative in entries:
+            result = snapshot.read_payload(path, relative, _TOOL_INDEX_MEMBER)
+            if isinstance(result, RunPackReadError):
+                cause = result.source_cause
+                if (not isinstance(cause, OSError) or cause.errno != errno.EIO
+                        or not _tool_index_proves_outside_scope(snapshot, path, relative, outside_scope)):
+                    raise result
+                _logger.warning("RUN_PACK_INDEX_OUTSIDE_SCOPE path=%s errno=%s", path.relative_to(owner), cause.errno)
+                found[path] = []
+            elif result is not None:
+                read_member = partial(_read_packed_tool_member, snapshot, path, relative)
+                found[path] = project(result, read_member)
+    return found
+
+
+def _read_packed_tool_member(snapshot, index, relative, path):
+    if path.parent != index.parent or path.name.startswith(".") or path.suffix not in (".json", ".blob"):
+        return None
+    result = snapshot.read_payload(path, relative, f"{_TOOL_OUTPUT_DIR}/{path.name}")
+    if isinstance(result, OSError):
+        raise result
+    return result
+
+
+def _tool_index_proves_outside_scope(snapshot, path, relative, outside_scope):
+    # 仅索引正文 I/O 失败才用已读到的清单作证；清单未核验就保留原异常。
+    unit = snapshot.units.get(relative)
+    if unit is None:
+        return False
+    files = unit["files"]
+    digest = _parse_revision(files[_TOOL_INDEX_MEMBER])[2]
+    wrappers = []
+    for member in files:
+        parent, _, leaf = member.rpartition("/")
+        if parent != _TOOL_OUTPUT_DIR or not leaf.endswith(".json") or leaf.startswith("."):
+            continue
+        wrapper = path.parent / leaf
+        result = snapshot.read_payload(wrapper, relative, member)
+        if isinstance(result, OSError):
+            return False  # 不能用不完整证据丢弃索引原异常。
+        wrappers.append((wrapper, result))
+    return outside_scope(digest, wrappers)
 
 
 class RunFileSource:
@@ -880,6 +935,7 @@ __all__ = [
     "packed_run_roots",
     "packed_run_state_paths",
     "packed_run_tool_output_index_paths",
+    "project_packed_tool_indexes",
     "read_packed_run_file",
     "read_packed_run_files",
     "restore_packed_run",

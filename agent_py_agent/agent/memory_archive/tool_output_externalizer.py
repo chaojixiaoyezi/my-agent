@@ -349,7 +349,11 @@ def _write_private_blob_atomic(path: Path, encoded: bytes) -> None:
 #   索引行带参数摘要，改走私有追加（0600/0700）。
 # 函数用途: 为外置输出追加携带原始 attempt/turn 身份的轻量索引行（写文件、可能 chmod 目录与文件）。
 def _append_index(path: Path, payload: dict[str, Any]) -> None:
-    record = {
+    _append_index_with_witness(path.parent / "index.jsonl", _tool_output_index_record(path, payload))
+
+
+def _tool_output_index_record(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    return {
         "version": TOOL_OUTPUT_INDEX_SCHEMA.version,
         "schema": runtime_memory_schema_payload(TOOL_OUTPUT_INDEX_SCHEMA),
         "kind": payload["kind"],
@@ -375,8 +379,6 @@ def _append_index(path: Path, payload: dict[str, Any]) -> None:
         "size_bytes": payload["size_bytes"],
         "created_at": payload["created_at"],
     }
-    index_path = path.parent / "index.jsonl"
-    _append_index_with_witness(index_path, record)
 
 
 # LLM: Small outputs retain exact attempt/turn and dual parameters in the original append-only
@@ -428,7 +430,7 @@ def _append_tool_call_index(request: ExternalizeToolOutputRequest, record: dict[
 
 def _append_index_with_witness(path: Path, record: dict[str, Any]) -> None:
     """在已有索引锁中写原 JSONL，再为大文件发布可失效的追加见证。"""
-    content = json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
+    content = _tool_output_index_line(record)
     ensure_private_dir(path.parent)
     with locked_json_path(path):
         try:
@@ -438,6 +440,10 @@ def _append_index_with_witness(path: Path, record: dict[str, Any]) -> None:
         append_private_text_unlocked(path, content)
         if before is not None and before[2] >= ARTIFACT_OFFSET_MIN_BYTES:
             _publish_append_witness(path, before, content)
+
+
+def _tool_output_index_line(record: dict[str, Any]) -> str:
+    return json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n"
 
 
 def _publish_append_witness(path: Path, before: tuple, content: str) -> None:

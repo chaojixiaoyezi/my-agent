@@ -5,6 +5,10 @@ from .models import ErrorContract, error_entries_with_hint, error_entry
 
 CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
+        "COMPACT_TOOL_INDEX_INCOMPLETE", "storage", RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        "原始材料已保留。等原来源恢复可读后，手动重试原请求。",
+    ),
+    error_entry(
         "COLD_LOCATOR_INVALID", "storage",
         RecoveryAction.MANUAL_REVIEW,
         "冷段索引的定位字段无法核验。保留原索引与源数据，先核对原段编号和字节范围。",

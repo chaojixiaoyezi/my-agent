@@ -14,7 +14,7 @@ from ..compact_state_run_intent import (
     optional_int,
     successful_read_ref,
 )
-from ..compact_tool_output_refs import tool_call_refs, tool_output_artifact_refs
+from ..compact_tool_output_refs import packed_tool_source_identity, tool_call_refs, tool_output_artifact_refs
 from ..schema import (
     RuntimeMemorySchemaOptions,
     runtime_memory_schema_payload,
@@ -32,6 +32,7 @@ class WorkStateSnapshotRequest:
     apply_id: str
     plan_id: str
     scoped_activity_reader: ScopedActivityReader | None = None
+    packed_tool_sources: frozenset[tuple[str, ...]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -193,7 +194,7 @@ def _work_state_snapshot_payload(request: WorkStateSnapshotPayloadRequest) -> di
         "tool_progress": tool_state.tool_progress,
         "pending_deferred_tool_calls": _pending_deferred_tool_calls(tool_state.call_refs),
         "artifact_refs": tool_state.artifact_refs,
-        "restore_refs": _work_state_restore_refs(snapshot.paths, snapshot.restore_refs),
+        "restore_refs": _work_state_restore_refs(snapshot),
         "refs": _work_state_refs(snapshot.paths, snapshot.restore_refs),
         "git_state": {"status": "not_captured", "changed_files": []},
         "latest_tests": field_sources.latest_tests,
@@ -648,11 +649,11 @@ def _tool_call_key(record: dict[str, Any]) -> str:
         return ""
 
 
-def _work_state_restore_refs(paths: dict[str, Path], restore_refs: dict[str, Any]) -> dict[str, Any]:
+def _work_state_restore_refs(snapshot: WorkStateSnapshotRequest) -> dict[str, Any]:
     return {
-        "path": str(paths["restore_refs_json"]),
-        "source_counts": restore_refs_summary(restore_refs),
-        "all_source_paths_exist": _all_source_paths_exist(restore_refs),
+        "path": str(snapshot.paths["restore_refs_json"]),
+        "source_counts": restore_refs_summary(snapshot.restore_refs),
+        "all_source_paths_exist": _all_source_paths_exist(snapshot.restore_refs, snapshot.packed_tool_sources),
     }
 
 
@@ -703,14 +704,15 @@ def _source_load_errors(source_state: dict[str, Any]) -> list[dict[str, object]]
     return [dict(item) for item in value if isinstance(item, dict)] if isinstance(value, list) else []
 
 
-def _all_source_paths_exist(restore_refs: dict[str, Any]) -> bool:
-    paths = [
-        str(item.get("path") or "")
-        for group in restore_refs["source_refs"].values()
+def _all_source_paths_exist(restore_refs: dict[str, Any], packed_tool_sources: frozenset[tuple[str, ...]]) -> bool:
+    # 原件仍核路径；归档只接受本次扫描的同户、同索引、同身份与正文证据，不信任落盘 exists 字段。
+    return all(
+        (name == "tool_outputs" and packed_tool_sources and packed_tool_source_identity(item) in packed_tool_sources)
+        or Path(path).exists()
+        for name, group in restore_refs["source_refs"].items()
         for item in group
-        if isinstance(item, dict)
-    ]
-    return all(Path(path).exists() for path in paths if path)
+        if isinstance(item, dict) and (path := str(item.get("path") or ""))
+    )
 
 
 __all__ = [

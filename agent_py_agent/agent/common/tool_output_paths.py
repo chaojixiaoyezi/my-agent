@@ -32,6 +32,14 @@ TOOL_OUTPUT_INDEX_DEADLINE: ContextVar[float | None] = ContextVar("tool_output_i
 class RunPackReadError(OSError):
     """本户快照或单个归档成员不可读；保留原始原因与逻辑路径。"""
 
+    @property
+    def source_cause(self) -> BaseException:
+        cause = self.__cause__ or self
+        # 帧读取会在 OS 错误外附存储诊断；公开原 errno，而不摘掉异常链。
+        if not isinstance(cause, OSError) and isinstance(cause.__cause__, OSError):
+            return cause.__cause__
+        return cause
+
 
 class ToolOutputIndexLookupTimeout(Exception):
     """索引发现或核验未在本次前台预算内完成。"""

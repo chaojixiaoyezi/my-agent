@@ -57,6 +57,7 @@ def _cmd_memory_compact_apply(args) -> int:
         else:
             print("compact_status=blocked_incomplete_sources")
             _print_json_line("source_error", issue)
+            print(f"next_action={issue['next_action']}")
         return 2
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
