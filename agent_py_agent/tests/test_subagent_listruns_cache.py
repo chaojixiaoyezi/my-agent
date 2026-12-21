@@ -487,7 +487,9 @@ def test_selected_matching_copies_are_sorted_isolated_and_outside_lock(tmp_path,
     assert result.load_errors == []
     assert [task.id for task in result.runs] == ["second", "first"]
     assert sorted(copied) == ["first", "second"]
-    assert all(task is service._run_cache[task.id][1] for task in selected_refs)
+    # 755：首次读到的终态条目在缓存里只留摘要；筛选仍在锁外、直接用缓存里的完整对象的，只剩未终态条目。
+    assert all(task is service._run_cache[task.id][1] for task in selected_refs if task.status == "RUNNING")
+    assert all(service._run_cache[task.id][1].id == task.id for task in selected_refs if task.status != "RUNNING")
     result.runs[0].attributes["nested"].append("caller mutation")
     assert service._run_cache["second"][1].attributes["nested"] == []
 
