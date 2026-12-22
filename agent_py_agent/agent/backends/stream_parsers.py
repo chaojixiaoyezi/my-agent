@@ -14,6 +14,7 @@ from ..common.fast_dataclass import fast_frozen
 from ..contracts.diagnostics import redact_diagnostic_text
 from ..conversation.tool_input_progress import TOOL_INPUT_PROGRESS_SCHEMA
 from .errors import (
+    ANSWER_TOO_LONG_STOP,
     ProviderContextWindowError,
     ProviderQuotaExhaustedError,
     ProviderRequestRejectedError,
@@ -21,7 +22,6 @@ from .errors import (
     ProviderTransientError,
     ProviderUsageLimitError,
 )
-from .response_completion import ANSWER_TOO_LONG_STOP
 from .think_prefix import ThinkPrefixSplitter
 
 

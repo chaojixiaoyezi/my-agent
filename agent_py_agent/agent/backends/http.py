@@ -45,6 +45,7 @@ from .base import (
     _utc_now_iso,
 )
 from .errors import (
+    ANSWER_TOO_LONG_STOP,
     ProviderConfigurationError,
     ProviderRecoverableError,
     ProviderRequestRejectedError,
@@ -67,7 +68,6 @@ from .model_metadata import ProviderMetadataOptions, discover_provider_model_met
 from .probe_attestation import ProbeProfile, begin_probe
 from .provider_headers import current_probe_accounting, endpoint_parts, request_headers
 from .request_budget import RequestBudgetExceeded, RequestTokenBudget
-from .response_completion import ANSWER_TOO_LONG_STOP
 from .retry_diagnostics import backend_profile
 from .stream_parsers import STREAM_RECEIPT_STATUS, StreamProgress, remember_decoded_line
 

@@ -5,6 +5,10 @@ from __future__ import annotations
 
 from ..contracts.model_call_ledger import TIMEOUT_STAGES, TIMEOUT_WAIT_PHASES
 
+# 传输层在答案超过 MODEL_ANSWER_MAX_CHARS 时合成的停止原因。它不是供应商的长度截断：续写只会再收一遍超长内容，
+#   所以按错误收口，不自动再叫模型。放在这里是因为流解析与完成判定都要用它，而两者不能互相导入。
+ANSWER_TOO_LONG_STOP = "answer_too_long"
+
 
 class ProviderRecoverableError(RuntimeError):
     """Base class for model-provider failures that can be retried or resumed."""
