@@ -35,6 +35,7 @@ from .monitor_attention import (
     _retry_state,
     clock_text,
     monitor_name,
+    notice_outcomes,
     pending_people_notices,
 )
 
@@ -43,22 +44,27 @@ _LOGGER = logging.getLogger(__name__)
 _SENDERS = DurableDaemonThreadPoolExecutor(max_workers=4, thread_name_prefix='monitor-people-notice')
 # 正在发送的监控；同一监控同时只由一个工位处理，它收尾前会再读一次账，把途中新排的一起发完。
 _SENDING: dict[str, object] = {}
+# 回复落账元数据里的一项：第一次发送时判定的“这是不是结果通知”，重投沿用，不按那时的任务状态重判。
+RESULT_NOTICE_KEY = 'monitor_result_notice'
 # 多个目标各有结果时，留下最确定发生过的一个。
 _RING_RANK = ('not_sent', 'unsupported', 'rejected', 'unknown', 'confirmed')
 
 
 # LLM: 只有任务已经完成的那条最终回复才是结果通知；过程回复、等待续跑、请用户处理的通知，任务都还没完成，不满足这里；失败排查、
 #   整理脚本这类宿主轮次说的不是监控发现的事。静默轮次没有正文，调用方在到这里之前已经返回。严重程度没有命中任何目标时，
-#   这条结果本来就不发，也不转告别人。
+#   这条结果本来就不发，也不转告别人。判定写进 metadata 随整封冻结：没送达的过程回复在任务完成后重投，不能变成会响的结果。
 # 函数用途: 这条后台回复如果是监控的结果通知，返回本轮运行；否则返回 None。
-def result_run(delivery, request):
+def result_run(delivery, request, metadata):
     from .delivery_policy import delivery_specs, normalize_delivery
     from .execution import execution_run
     from .service import scheduler_terminal_status_for_task
 
     run = execution_run(delivery.agent, request)
-    if (run is None or not run.get('delivery_extras') or run.get('trigger') in _NON_BUSINESS_TRIGGERS
-            or scheduler_terminal_status_for_task(delivery.task_status(request)) != 'done'):
+    if run is None or not run.get('delivery_extras') or run.get('trigger') in _NON_BUSINESS_TRIGGERS:
+        return None
+    if RESULT_NOTICE_KEY not in metadata:
+        metadata[RESULT_NOTICE_KEY] = scheduler_terminal_status_for_task(delivery.task_status(request)) == 'done'
+    if not metadata[RESULT_NOTICE_KEY]:
         return None
     policy = normalize_delivery(run.get('delivery'))
     return None if policy['mode'] == 'severity_routed' and not delivery_specs(policy, request) else run
@@ -70,12 +76,15 @@ def result_ring_fields(agent, run, context, *, local) -> dict:
 
 
 # LLM: 只有一个目标而它是本机会话时，设置的加急永远打不出去，必须如实记成不支持并告诉创建人；多目标时由能加急的目标负责。
-# 函数用途: 记下结果通知的加急结果。
-def record_result_rings(agent, run, context, receipt, *, only_route) -> None:
+#   转告在这时才交给工位：创建人先看到结果，再看到“谁没通知到”；主通知没发成也照样转告。
+# 函数用途: 结果通知发完之后，记下它的加急结果，并开始转告名单里的人。
+def finish_result_notice(agent, run, context, receipt, *, only_route, channels) -> None:
     facts = ring_facts(receipt)
     if only_route and supports_transcript_delivery(context.channel):
         facts = [_ring_fact(UrgentOutcome(kind, 'unsupported')) for kind in run['delivery_extras'].get('urgent', ())]
     record_rings(agent, run['run_id'], run['job_id'], 'result', facts)
+    if run['delivery_extras'].get('notify'):
+        submit_people_notices(agent, run['job_id'], channels)
 
 
 # LLM: 加急只跟着真的发往 IM 的目标走。群里只打给创建人；监控被接管后通知发到管理员私聊，打给收件人本人。
@@ -142,25 +151,24 @@ def record_rings(agent, run_id, job_id, notice, facts, *, now=None) -> None:
 
 
 # LLM: 账忙或配额不足时，加急与转告的记录不能拖垮本轮或引起重发；日志只记类型，不含正文和收件人。
-# 函数用途: 把一次改写提交到监控账，返回是否写成。
-def _save(agent, job_id, update, now) -> bool:
+# 函数用途: 把一次改写提交到监控账；done 为真的监控已经写过，不再写第二次。
+def _save(agent, job_id, update, now, *, done=None) -> None:
     from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
     from .repository import SchedulerRepositoryError
 
-    saved = False
+    repository = agent.scheduler_repository
     try:
-        agent.scheduler_repository.update_job_attention(job_id, update, now=now)
-        saved = True
+        if done is None or not done(repository.get_job(job_id, include_deleted=True)):
+            repository.update_job_attention(job_id, update, now=now)
     except (OSError, SchedulerRepositoryError, OwnerQuotaExceeded, OwnerQuotaUnavailable) as exc:
         _LOGGER.warning('MONITOR_NOTICE_REACH_NOT_SAVED job=%s error_type=%s', job_id, type(exc).__name__)
-    return saved
 
 
-# LLM: 待办编号只由运行和脚本消息键推出：同一条通知重投、崩溃后重来都是同一项；已经有结果的一轮不再排第二次。
+# LLM: 待办编号只由运行和脚本消息键推出：同一条通知发给几个目标、重投、崩溃后重来都是同一项；已经有结果的一轮不再排第二次。
 #   text 只给没有这个功能的旧版本看：它会把这一项当普通提醒发给创建人，正好说明还有谁没通知到。
 #   一个监控最多排 PENDING_NOTICES_MAX_COUNT 的一半，再多就放弃最早的一条并照样告诉创建人，不会被合并掉而没有下文。
-# 函数用途: 为一条通知给名单里的人排一条待办，并交给独立工位发送；notify 不给时用监控自己的名单，没有名单就不做事。
-def queue_people(agent, run, content, *, notify=None, attachments=(), key='', refused=(), channels=None, now=None) -> None:
+# 函数用途: 发主通知之前，为名单里的人排一条待办；notify 不给时用监控自己的名单，没有名单就不做事。
+def queue_people(agent, run, content, *, notify=None, attachments=(), key='', refused=(), now=None) -> None:
     notify = run['delivery_extras'].get('notify') if notify is None else notify
     if not notify:
         return
@@ -171,13 +179,15 @@ def queue_people(agent, run, content, *, notify=None, attachments=(), key='', re
         content = f"{content}\n\n（附件 {'、'.join(attachments)} 没有随通知机器人发出，请向发起人索取。）".strip()
     people = [*({**person, 'status': 'pending'} for person in notify['people']), *refused]
 
+    def queued(job):
+        return (key in (notice_outcomes(job).get(run_id) or {}).get('people', {})
+                or any(item['notice_id'] == notice_id for item in (job.get('attention') or {}).get('notices', ())))
+
     def update(job):
-        attention = dict(job.get('attention') or {})
-        notices = attention.get('notices', ())
-        settled = (attention.get('notice_outcomes') or {}).get(run_id) or {}
-        if key in settled.get('people', {}) or any(item['notice_id'] == notice_id for item in notices):
+        if queued(job):
             return job
-        waiting = [item for item in notices if item['event'] == PEOPLE_NOTICE]
+        attention = dict(job.get('attention') or {})
+        waiting = [item for item in attention.get('notices', ()) if item['event'] == PEOPLE_NOTICE]
         if len(waiting) * 2 >= PENDING_NOTICES_MAX_COUNT:
             job = _settle_people(job, waiting[0], {}, clock, give_up='积压的通知太多，这一条不再重试')
             attention = job['attention']
@@ -188,8 +198,7 @@ def queue_people(agent, run, content, *, notify=None, attachments=(), key='', re
         return {**job, 'attention': {**attention, 'notices': _bounded_notices(
             job, [*attention.get('notices', ()), notice], clock)}}
 
-    if _save(agent, run['job_id'], update, clock):
-        submit_people_notices(agent, run['job_id'], channels)
+    _save(agent, run['job_id'], update, clock, done=queued)
 
 
 def _digest(value) -> str:
@@ -389,17 +398,20 @@ class ScriptReach:
         parts = [f"已交给通知机器人：{'、'.join(person['label'] for person in people['people'])}"] if people['people'] else []
         return {'notify': '；'.join([*parts, *(f"没有转告 {row['label']}：{row['reason']}" for row in refused)])}
 
-    def record_rings(self, facts) -> None:
+    def finish(self, facts) -> None:
+        """主消息发完之后，记下它的加急结果，并开始转告。"""
         if self.run is not None:
             record_rings(self.agent, self.run['run_id'], self.run['job_id'], f'script:{self.key}', facts)
+            submit_people_notices(self.agent, self.run['job_id'])
 
 
 __all__ = [
+    'RESULT_NOTICE_KEY',
     'failure_ring_fields',
     'outcome_text',
     'ScriptReach',
+    'finish_result_notice',
     'queue_people',
-    'record_result_rings',
     'record_rings',
     'result_ring_fields',
     'result_run',

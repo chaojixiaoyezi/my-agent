@@ -246,18 +246,16 @@ def _record_background_owner_response(
     ), local_transcript_only)
     origin_valid = _validated_background_origin(delivery.agent, request, delivery_context, frozen_retry)
     from ..scheduler.notice_reach import (
+        finish_result_notice,
         queue_people,
-        record_result_rings,
         result_ring_fields,
         result_run,
     )
 
-    scheduled = result_run(delivery, request)
+    scheduled = result_run(delivery, request, message_metadata)
     if scheduled is not None:
-        if frozen_retry is None:
-            # 转告先落账再发主通知：之后任何一处中断，都不会漏掉名单里的人；重投冻结结果时已经排过。
-            queue_people(delivery.agent, scheduled, projection.content, attachments=[item.name for item in attachments],
-                         channels=delivery.channels)
+        # 转告先落账再发主通知：之后任何一处中断，都不会漏掉名单里的人；多个目标和重投只排一次。
+        queue_people(delivery.agent, scheduled, projection.content, attachments=[item.name for item in attachments])
         envelope = replace(envelope, **result_ring_fields(delivery.agent, scheduled, delivery_context, local=local_transcript_only))
     receipt, delivery_status = _background_delivery_for_origin(
         delivery, delivery_context, envelope,
@@ -267,8 +265,8 @@ def _record_background_owner_response(
     )
     if scheduled is not None:
         # 在冻结之前记：这里中断后会用同一投递键重入，投递层交还同一份加急结果，不会再打一次。
-        record_result_rings(delivery.agent, scheduled, delivery_context, receipt,
-                            only_route=not (local_transcript_only or delivery_target_key))
+        finish_result_notice(delivery.agent, scheduled, delivery_context, receipt, channels=delivery.channels,
+                             only_route=not (local_transcript_only or delivery_target_key))
     from ..scheduler.watchdog import RUN_BUDGET_CODE
 
     if getattr(receipt, 'error_code', '') == RUN_BUDGET_CODE:

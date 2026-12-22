@@ -17,6 +17,7 @@ from agent_py_agent.tests._monitor_reach import (
     MAIL,
     MEMBER,
     OWNERS,
+    PEOPLE,
     PHONE,
     create,
     reach_case,
@@ -96,7 +97,7 @@ def test_a_missing_notify_bot_is_said_before_saving(tmp_path, monkeypatch):
     ({"urgent": ["phone"], "urgent_on_failure": "yes"}, "必须是 true 或 false"),
     ({"notify": {"people": []}, "urgent": ["phone"], "mode": "local"}, "没有消息可以加急"),
     ({"notify": {"people": [PHONE], "text": "x"}}, "只有 people 和 urgent 两项"),
-    ({"notify": {"people": [""]}}, "要写 1 到 16 个人"),
+    ({"notify": {"people": [""]}}, "要写 1 到 16 个人，每项是姓名、手机号、邮箱，或 @ 当前聊天里的成员"),
     ({"notify": {"people": [f"1380000{i:04d}" for i in range(17)]}}, "要写 1 到 16 个人"),
     ({"notify": {"urgent": ["sms"]}}, "要写 1 到 16 个人"),
     ({"notify": {"people": [PHONE], "urgent": ["call"]}}, "delivery.notify.urgent 只能填"),
@@ -227,7 +228,10 @@ def test_the_create_fingerprint_only_changes_with_the_settings(tmp_path, monkeyp
     """同一请求号重放旧监控时要对得上旧指纹：没有新设置，指纹里就没有新字段。"""
     import hashlib
 
-    from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, _new_job_payload
+    from agent_py_agent.agent.scheduler.repository import (
+        SchedulerJobCreateRequest,
+        _new_job_payload,
+    )
 
     request = {"name": "库存检查", "prompt": "检查库存", "thread_id": "thread-1", "now": 900,
                "schedule": {"kind": "every", "every_seconds": 600, "anchor_at": 1000, "timezone": "UTC"}, "delivery": {"mode": "origin"}}
@@ -247,3 +251,14 @@ def test_the_tool_schema_is_closed_and_tells_the_model_when_not_to_ring():
     assert validate_tool_input(example, spec.input_schema).ok
     assert not validate_tool_input({**example, "delivery": {"ring": True}}, spec.input_schema).ok
     assert "仅用户明说才填" in spec.description and "短信电话花钱吵人" in spec.description
+    assert "姓名/手机号/邮箱/@成员" in spec.input_schema["properties"]["delivery"]["properties"]["notify"]["description"]
+    assert "用action=settle（job_id、decision）" in spec.description  # 不能写得像另有一个叫 settle 的工具
+
+
+def test_a_person_can_be_named_and_a_name_that_is_not_enough_is_answered(tmp_path, monkeypatch):
+    case = reach_case(tmp_path, monkeypatch, "feishu-user")
+    outcome, payload = schedule(case, "create", delivery={"mode": "origin", "notify": {"people": ["赵六（研发部）", PHONE]}})
+    assert not outcome.ok and "第 1 个（赵六（研发部））：查不到这个人" in json.dumps(payload, ensure_ascii=False)
+    monkeypatch.setitem(PEOPLE, "赵六（研发部）", ("on_zhao", "赵六（研发部）"))
+    job = create(case, {"notify": {"people": ["赵六（研发部）", PHONE]}})
+    assert [person["label"] for person in job["delivery_extras"]["notify"]["people"]] == ["赵六（研发部）", "张三"]

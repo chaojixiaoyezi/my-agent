@@ -126,11 +126,11 @@ def _resolve(lookups):
     return resolve_people
 
 
-def reach_case(tmp_path, monkeypatch, owner, *, notify=True, enable_tools=False):
-    """一个用户空间：飞书单聊用户、飞书群，或在 TUI 里并绑定了飞书的管理员。"""
+def reach_case(tmp_path, monkeypatch, owner, *, notify=True, enable_tools=False, bots=None):
+    """一个用户空间：飞书单聊用户、飞书群，或在 TUI 里并绑定了飞书的管理员。给出 bots（两个机器人的凭据）时用真实投递服务。"""
     owners = {"feishu-user": ("user", "ou_creator"), "feishu-group": ("group", "oc_team")}
     settings = AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"), enable_tools=enable_tools,
-                           enable_plugins=False, orphan_supervision_interval_seconds=0)
+                           enable_plugins=False, orphan_supervision_interval_seconds=0, **(bots or {}))
     if owner in owners:
         kind, identifier = owners[owner]
         settings = replace(settings, my_agent_owner_provider="feishu", my_agent_owner_kind=kind, my_agent_owner_id=identifier)
@@ -138,7 +138,7 @@ def reach_case(tmp_path, monkeypatch, owner, *, notify=True, enable_tools=False)
     agent._capability_config_runtime_snapshot = SimpleNamespace(config=CapabilityConfig())
     agent.scheduler_service.monitor_jitter_window_seconds = 0
     agent.backend = _Backend()
-    transport = Transport(notify=notify)
+    transport = agent.delivery_service if bots else Transport(notify=notify)
     agent.delivery_service = transport
     lookups, access, senders = [], Access(), Senders()
     monkeypatch.setattr(feishu_people, "resolve_people", _resolve(lookups))

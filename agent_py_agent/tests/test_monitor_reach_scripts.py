@@ -132,7 +132,7 @@ def test_a_script_cannot_add_people(make, owner):
     case.lookups.clear()
     row = _round(case, job)
     # 名单里的人照样收到；多写的人没有去查、没有联系，创建人听到一次，记录里没有号码和邮箱。
-    assert row["status"] == "done" and [ring for ring in case.transport.rings] == [] and case.lookups == []
+    assert row["status"] == "done" and case.transport.rings == [] and case.lookups == []
     assert {target for channel, target, _text in case.transport.messages if channel == NOTIFY_CHANNEL} == {"on_zhang"}
     people = next(rows for key, rows in row["notice_outcomes"]["people"].items() if key)
     assert [(person["label"], person["status"]) for person in people] == [
@@ -183,7 +183,7 @@ def test_a_script_outside_a_monitor_says_that_notify_has_no_list(tmp_path, monke
     case = reach_case(tmp_path, monkeypatch, "feishu-user")
     reach = ScriptReach.of(case.agent, "task-of-a-chat", "key")
     assert reach.run is None and "notify 只在监控里有效" in reach.queue_people({"people": ["张三"]}, LOW, ())["notify"]
-    assert reach.record_rings([{"kind": "phone", "status": "confirmed", "text": "电话加急已打出"}]) is None
+    assert reach.finish([{"kind": "phone", "status": "confirmed", "text": "电话加急已打出"}]) is None
     assert reach.ring_fields(["phone"]) == {"urgent": ("phone",), "urgent_people": ()} and reach.ring_fields(()) == {}
 
 

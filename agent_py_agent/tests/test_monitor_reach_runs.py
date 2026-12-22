@@ -143,6 +143,26 @@ def test_progress_and_questions_to_the_user_never_ring(tmp_path, monkeypatch, ow
     assert case.transport.rings == [] and case.transport.texts(NOTIFY_CHANNEL) == []
 
 
+@pytest.mark.parametrize("owner", OWNERS)
+def test_progress_that_is_delivered_late_does_not_become_a_ringing_result(tmp_path, monkeypatch, owner):
+    """过程回复当时没送达、任务完成后才重投：仍是过程回复，同一投递键的内容也不能变。"""
+    from agent_py_agent.agent.conversation.background_delivery import (
+        cached_owner_delivery,
+        frozen_owner_delivery,
+    )
+
+    case = reach_case(tmp_path, monkeypatch, owner)
+    run = _started(case, create(case, FULL))
+    case.transport.refusals[TARGET[owner]] = {"delivery_status": "failed", "error_code": "CHANNEL_SEND_FAILED"}
+    assert _record(case, run, "正在检查", status="active").delivery_status == "failed"
+    case.transport.refusals.clear()
+    (signal,) = [row for row in case.agent.conversation_store.wakes.pending() if row.root_task_id == run["run_id"]]
+    frozen = frozen_owner_delivery(cached_owner_delivery(signal))
+    assert _record(case, run, frozen.content, status="completed", frozen_retry=frozen).delivery_status == "sent"
+    assert case.transport.texts() == ["正在检查"]
+    assert case.transport.rings == [] and case.transport.texts(NOTIFY_CHANNEL) == []
+
+
 @pytest.mark.parametrize("trigger", ["failure_investigation", "workflow_adoption"])
 def test_host_rounds_never_ring(tmp_path, monkeypatch, trigger):
     case = reach_case(tmp_path, monkeypatch, "feishu-user")
@@ -192,7 +212,8 @@ def test_access_taken_away_later_keeps_the_monitor_running_and_says_why(tmp_path
     job = create(case, FULL)
     case.access.reason = "管理员收回了通知机器人的使用权"
     row = run_round(case, job)
-    assert row["status"] == "done" and row["delivery_status"] == "sent" and case.transport.texts()[0] == "库存只剩 3 件"
+    assert row["status"] == "done" and row["delivery_status"] == "sent"
+    assert case.transport.texts()[0] == "库存只剩 3 件"  # 先看到结果，再看到谁没通知到
     assert case.transport.texts(NOTIFY_CHANNEL) == []
     assert [person["status"] for person in row["notice_outcomes"]["people"][""]] == ["refused", "refused"]
     (said,) = [text for text in heard(case) if "收回了" in text]
@@ -345,7 +366,7 @@ def _crash_after(function, *, before=False):
 
 
 @pytest.mark.parametrize("owner", OWNERS)
-@pytest.mark.parametrize("point", ["people_queued", "message_sent", "rings_recorded", "reply_frozen"])
+@pytest.mark.parametrize("point", ["before_people", "people_queued", "message_sent", "rings_recorded", "reply_frozen"])
 def test_a_crash_at_any_point_of_the_result_rings_nobody_twice_and_forgets_nobody(tmp_path, monkeypatch, owner, point):
     from agent_py_agent.agent.conversation import background_delivery
 
@@ -355,21 +376,26 @@ def test_a_crash_at_any_point_of_the_result_rings_nobody_twice_and_forgets_nobod
     submit = notice_reach.submit_people_notices
     monkeypatch.setattr(notice_reach, "submit_people_notices", lambda *_args: None)
     with monkeypatch.context() as patch:
-        if point == "people_queued":
+        if point == "before_people":
+            patch.setattr(notice_reach, "queue_people", _crash_after(notice_reach.queue_people, before=True))
+        elif point == "people_queued":
             patch.setattr(notice_reach, "queue_people", _crash_after(notice_reach.queue_people))
         elif point == "message_sent":
-            patch.setattr(notice_reach, "record_result_rings", _crash_after(notice_reach.record_result_rings, before=True))
+            patch.setattr(notice_reach, "finish_result_notice", _crash_after(notice_reach.finish_result_notice, before=True))
         elif point == "rings_recorded":
-            patch.setattr(notice_reach, "record_result_rings", _crash_after(notice_reach.record_result_rings))
+            patch.setattr(notice_reach, "finish_result_notice", _crash_after(notice_reach.finish_result_notice))
         else:
             patch.setattr(background_delivery, "_commit_background_response",
                           _crash_after(background_delivery._commit_background_response, before=True))
         with pytest.raises(_Crash):
             _record(case, run, "库存只剩 3 件", status="completed")
     assert len(case.transport.texts(NOTIFY_CHANNEL)) == 0
-    # 重启后同一唤醒再交一次同一份结果；待办由后台扫描接着发。
+    # 重启后同一唤醒再交一次同一份结果，已经冻结的就从冻结的那份继续；待办由后台扫描接着发。
     monkeypatch.setattr(notice_reach, "submit_people_notices", submit)
-    _record(case, run, "库存只剩 3 件", status="completed")
+    (signal,) = [row for row in case.agent.conversation_store.wakes.pending() if row.root_task_id == run["run_id"]]
+    cached = background_delivery.cached_owner_delivery(signal)
+    _record(case, run, "库存只剩 3 件", status="completed",
+            frozen_retry=background_delivery.frozen_owner_delivery(cached) if cached else None)
     _AttentionWake(job["job_id"]).publish(case.agent.scheduler_service)
     case.senders.settle()
     assert len([ring for ring in case.transport.rings if ring[0] == "feishu"]) == 1

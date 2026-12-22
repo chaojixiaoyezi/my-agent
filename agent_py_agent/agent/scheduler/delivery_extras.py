@@ -60,12 +60,12 @@ def _merged_notify(agent, raw, current):
         return None
     if not isinstance(raw, dict) or not raw or set(raw) - {'people', 'urgent'}:
         raise ScheduleValidationError(
-            'delivery.notify 只有 people 和 urgent 两项，例如 {"people": ["zhang@example.com"], "urgent": ["sms"]}；'
+            'delivery.notify 只有 people 和 urgent 两项，例如 {"people": ["张三", "li@example.com"], "urgent": ["sms"]}；'
             '取消另行通知填 {"people": []}。')
     refs = raw.get('people', [person['label'] for person in current.get('people', ())])
     if (not isinstance(refs, list) or not 1 <= len(refs) <= 16
             or any(not isinstance(ref, str) or not ref.strip() for ref in refs)):
-        raise ScheduleValidationError('delivery.notify.people 要写 1 到 16 个人，每项是手机号、邮箱，或 @ 当前聊天里的成员。')
+        raise ScheduleValidationError('delivery.notify.people 要写 1 到 16 个人，每项是姓名、手机号、邮箱，或 @ 当前聊天里的成员。')
     urgent = _urgent_kinds(raw['urgent'], 'delivery.notify.urgent') if 'urgent' in raw else current.get('urgent', [])
     from ..adapter import feishu_people
 

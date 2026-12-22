@@ -782,7 +782,7 @@ def _commit_background_response(runtime: BackgroundMainAgentRuntime, plan: _Back
     )
     # 工具自己发出的消息没有按监控设置加急和转告；监控要求了这些时，最终回复仍由系统发出，不当作已经通知。
     if verified and not (plan.deliver and project_user_reply(plan.response, finalized=True).content.strip()
-                         and result_run(dependencies, request) is not None):
+                         and result_run(dependencies, request, {}) is not None):
         delivery_reason = message_tool_delivery_reason(request)
         commit = mirror_message_tool_deliveries(
             dependencies, request, plan.delivery_context, verified, delivery_reason=delivery_reason)

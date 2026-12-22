@@ -107,7 +107,7 @@ _ACTIONS = {
     "recover": "核对中断卡顿",
     "run_now": "预约一轮",
     "history": "查历史(上次limit=1)和等待轮次",
-    "status": "调度器状态",
+    "status": "调度状态",
 }
 _REMOVED_PARAMS = frozenset({
     "precheck", "postcheck", "execution_target", "use_llm", "uses", "new_monitor_basis",
@@ -134,7 +134,7 @@ def _build_compact_subschemas() -> dict[str, dict[str, object]]:
         "properties": {
             "mode": {"type": "string", "description": "origin/local/none/bound/multi等"},
             "reply_policy": {"type": "string", "enum": ["always", "explicit"], "description": "explicit仅对外事项发"},
-            "include_origin": {"type": "boolean", "description": "同时发原会话"},
+            "include_origin": {"type": "boolean", "description": "兼发原会话"},
             "follow_latest_channel_session": {"type": "boolean", "description": "跟随新会话"},
             "targets": {
                 "type": "array",
@@ -142,8 +142,8 @@ def _build_compact_subschemas() -> dict[str, dict[str, object]]:
                 "items": {"type": "object", "description": "target_kind/binding_id"},
             },
             "urgent": {"type": "array", "items": {"type": "string"}, "description": "加急：app/sms/phone"},
-            "urgent_on_failure": {"type": "boolean", "description": "失败也加急"},
-            "notify": {"type": "object", "description": "通知机器人另发people(手机/邮箱/@成员)，可加urgent"},
+            "urgent_on_failure": {"type": "boolean", "description": "失败加急"},
+            "notify": {"type": "object", "description": "通知机器人另发people(姓名/手机号/邮箱/@成员)，可加urgent"},
         },
     }
     return {"event_source": event_source, "delivery": delivery}
@@ -161,7 +161,7 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "最快60秒，群建改需/group授权。create必填name/description/prompt/schedule_kind及时间或事件；改逻辑须同步改description。"
             "提醒delivery.mode=origin，纯巡检local，指定渠道先查delivery_targets。"
             "加急urgent、通知他人notify仅用户明说才填；短信电话花钱吵人。点名或查上次先get(name)，没有就停止并告知。"
-            "结果未确认只按本人决定调settle(job_id,decision)：已发生done，未发生或不用not_done，重做redo。"
+            "结果未确认只按本人决定用action=settle（job_id、decision）：已发生done，未发生或不用not_done，重做redo。"
             "优先带提醒的run_id，多轮不明先问本人。停掉重跑先cancel再run_now，调长间隔用update。"
         ),
         input_schema={
@@ -182,12 +182,12 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "prompt": {"type": "string", "description": "执行指令"},
                 "pre_script": {"type": ["string", "null"], "description": "固定脚本ID，空清除"},
                 "pre_script_inputs": {"type": ["object", "null"], "description": "脚本输入"},
-                "credential_targets": {"type": "array", "items": {"type": "string"}, "description": "脚本凭据目标"},
+                "credential_targets": {"type": "array", "items": {"type": "string"}, "description": "凭据目标"},
                 "schedule_kind": {"type": "string", "enum": ["at", "every", "cron", "event_source"], "description": "触发类型"},
                 "event_source": subschemas["event_source"],
                 "at": {"type": "string", "description": "带时区ISO-8601"},
                 "after_seconds": {"type": "integer", "description": "at相对秒数"},
-                "every_seconds": {"type": "integer", "description": "间隔秒(≥60)"},
+                "every_seconds": {"type": "integer", "description": "间隔秒"},
                 "anchor_at": {"description": "every锚点"},
                 "cron": {"type": "string", "description": "五段cron"},
                 "timezone": {"type": "string", "description": "IANA时区"},

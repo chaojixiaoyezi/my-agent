@@ -93,7 +93,7 @@ def _script_delivery_handler(agent, params):
             raise ValueError(f"{receipt.get('error_code') or 'CHANNEL_SEND_FAILED'}: 脚本投递未获宿主原持久受理")
         if reach is not None:
             # 同键已有另一份内容时没有再发，也就没有新的加急结果。
-            reach.record_rings(receipt.get('urgent', ()))
+            reach.finish(receipt.get('urgent', ()))
         return {**receipt, **told}
 
     return admit
