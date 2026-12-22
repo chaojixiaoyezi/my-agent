@@ -135,7 +135,7 @@ def runtime_responsibility_snapshot(owner, *, prepare_read_facilities=False):
 
 
 # LLM: 复核线程在已经接待用户的网关里跑遍全部 owner。这里再开关一次 runtime.db 或 -shm，本进程对它们的全部记录锁就没了：
-#   外部读者随后截短 -shm，网关读映射页即 SIGBUS（2026-12-22 线上）。库文件族只由 SQLite 打开和关闭，身份只比元数据，
+#   外部读者随后截短 -shm，网关读映射页即 SIGBUS（2026-12-22 本机压测网关）。库文件族只由 SQLite 打开和关闭，身份只比元数据，
 #   库头借这条连接自己的描述符读。链接、非普通文件、多链接和父链由元数据核对拒绝，属主由原只读连接核对。
 # 函数用途: 借原只读连接读一个 owner 的运行库，读前读后须是同一个库和同一组读设施。
 @contextmanager
