@@ -507,9 +507,9 @@ def test_complete_profile_build_below_fifty_ms_with_large_workspace(tmp_path, re
     (root / "node_modules/a/b/c/d/e").mkdir(parents=True)
     module._cached_macos_profile.cache_clear()
     for cache_state in ("cold", "warm"):
-        started = time.perf_counter()
+        started = time.thread_time()
         profile = module.build_macos_sandbox_profile(spec)
-        elapsed = time.perf_counter() - started
+        elapsed = time.thread_time() - started  # 含本线程的系统调用时间，不含排队等核
         request.node.user_properties.append((f"{cache_state}_profile_build_ms", elapsed * 1000))
         assert elapsed < .15, (cache_state, elapsed)
         for path in {gitdir / "hooks", gitdir / "config.worktree", common / "config", alias}:

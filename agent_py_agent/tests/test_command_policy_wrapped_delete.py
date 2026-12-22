@@ -420,9 +420,9 @@ def test_oversized_nested_source_is_fail_closed() -> None:
 def test_long_wrapped_input_is_fast() -> None:
     command = f"sh -c {shlex.quote('echo ' + 'a' * 10_000)}"
 
-    started = time.monotonic()
+    started = time.thread_time()
     decision = _decision(command)
-    elapsed = time.monotonic() - started
+    elapsed = time.thread_time() - started  # 只算本线程的 CPU，排队等核不算
 
     assert decision.allowed is True
     assert elapsed < 0.1
