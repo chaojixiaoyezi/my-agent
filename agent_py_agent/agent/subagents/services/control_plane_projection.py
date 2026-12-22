@@ -26,8 +26,7 @@ def sync_subagent_control_plane_projection(
     if local_store is None:
         return
     run_record = _agent_run_record_from_task(task, conversation_store)
-    local_store.upsert_agent_run(run_record)
-    local_store.rebuild_task_rollup(run_record.root_task_id)
+    local_store.publish_agent_run_and_rollup(run_record)
 
 
 # LLM: The LocalStore row is a read-model projection of one canonical task and
