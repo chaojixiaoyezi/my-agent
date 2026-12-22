@@ -474,6 +474,7 @@ def test_coalesced_appends_keep_one_repair_slice_each(tmp_path):
 
 def test_repair_yields_to_an_inflight_writer_without_spending_its_budget(tmp_path, monkeypatch):
     from agent_py_agent.agent.conversation import store_usage
+    from agent_py_agent.agent.conversation.usage_sources import UsageSourceIndex
 
     store = ConversationStore(tmp_path / "conversations")
     settled, added, inflight = (store.threads.get_or_create({
@@ -494,6 +495,18 @@ def test_repair_yields_to_an_inflight_writer_without_spending_its_budget(tmp_pat
         return recover(path, *args, **kwargs)
 
     monkeypatch.setattr(store_usage, "recover_pending", held)
+    reports = []
+    prepare = UsageSourceIndex.prepare
+    source_directory = usage._source_index().directory
+
+    def observe_prepare(index, *args, **kwargs):
+        report = prepare(index, *args, **kwargs)
+        if index.directory == source_directory:
+            reports.append((report["coverage"], report["sources_examined"], sorted((report["cursor"] or {}).keys()),
+                            [error["code"] for error in report["errors"]]))
+        return report
+
+    monkeypatch.setattr(UsageSourceIndex, "prepare", observe_prepare)
     writer = Thread(target=_append, args=(usage, inflight, "inflight"))
     writer.start()
     try:
@@ -504,9 +517,14 @@ def test_repair_yields_to_an_inflight_writer_without_spending_its_budget(tmp_pat
     finally:
         release.set()
         writer.join(10)
-    assert usage.wait_window_sources(10)
+    assert usage.wait_window_sources(10), {"prepare": reports[-3:]}
     expected = sorted(thread.thread_id for thread in (settled, added, inflight))
-    assert sorted(row[0] for row in usage.window_source_plan().rows()) == expected
+    try:
+        observed = sorted(row[0] for row in usage.window_source_plan().rows())
+    except ValueError as error:
+        error.add_note(f"usage_source_prepare={reports[-3:]}")
+        raise
+    assert observed == expected, {"prepare": reports[-3:]}
 
 
 def _settle(index, store, *, limit=128, attempts=64):
