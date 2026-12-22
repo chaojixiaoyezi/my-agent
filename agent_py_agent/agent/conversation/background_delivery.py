@@ -280,6 +280,18 @@ def _record_background_owner_response(
         # 转告先落账再发主通知：之后任何一处中断，都不会漏掉名单里的人；多个目标和重投只排一次。
         queued = queue_people(delivery.agent, scheduled, projection.content, attachments=people)
         envelope = replace(envelope, **result_ring_fields(delivery.agent, scheduled, delivery_context, local=local_transcript_only))
+    freeze = _OwnerDeliveryFreeze(request=request, content=projection.content,
+        delivery_artifacts=delivery_artifacts, assistant_commentaries=assistant_commentaries,
+        evidence_refs=evidence_refs, message_metadata=message_metadata, delivery_status='',
+        target=delivery_context.target, ownership=route.ownership,
+        canonical_record=bool(route.canonical_record and origin_valid),
+        persisted=False, credential_redaction_verified=cred_verified,
+        goal_slice_facts=frozen_retry.goal_slice_facts if frozen_retry is not None else goal_slice_facts)
+    persist_frozen = partial(_freeze_pending_owner_delivery, delivery.store)
+    if (request.reason == "scheduled_job_due" and frozen_retry is None and delivery_observer is None
+            and not local_transcript_only):
+        # 定时轮次先存答复再外发：发送途中进程没了，下一次领取按同一正文和同一投递键补发，这一轮不用重做。
+        gate.write("frozen_retry", PublicationWrite(freeze, persist_frozen, withheld))
     receipt, delivery_status = _background_delivery_for_origin(
         delivery, delivery_context, envelope,
         origin_valid=origin_valid,
@@ -307,15 +319,10 @@ def _record_background_owner_response(
         message_metadata["channel_message_ids"] = list(outbound_message_ids(
             receipt, frozen_metadata=frozen_retry.message_metadata if frozen_retry is not None else None))
         message_metadata["receipt_id"] = str(getattr(receipt, "receipt_id", "") or "")
-    freeze = _OwnerDeliveryFreeze(request=request, content=committed_content,
-        delivery_artifacts=delivery_artifacts, assistant_commentaries=assistant_commentaries,
-        evidence_refs=evidence_refs, message_metadata=message_metadata, delivery_status=delivery_status,
-        receipt_id=str(getattr(receipt, 'receipt_id', '') or ''), target=delivery_context.target,
-        ownership=route.ownership, canonical_record=bool(route.canonical_record and origin_valid or delivery_status == 'sent'),
-        persisted=False, credential_redaction_verified=cred_verified,
-        goal_slice_facts=frozen_retry.goal_slice_facts if frozen_retry is not None else goal_slice_facts,
-        monitor_owed=owed)
-    persist_frozen = partial(_freeze_pending_owner_delivery, delivery.store)
+    freeze = replace(freeze, content=committed_content, delivery_status=delivery_status,
+        # absent: 本地留档和发送前就被拒绝的回执没有编号。
+        receipt_id=str(getattr(receipt, 'receipt_id', '') or ''),
+        canonical_record=freeze.canonical_record or delivery_status == 'sent', monitor_owed=owed)
     if delivery_observer is not None:
         gate.write("frozen_retry", PublicationWrite(freeze, delivery_observer, withheld))
     if (delivery_status == 'sent' or freeze.canonical_record or owed) and delivery_observer is None:

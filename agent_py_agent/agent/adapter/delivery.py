@@ -103,6 +103,12 @@ def _dispatch_claim_blocked(record: PendingGatewayReply) -> bool:
     return _dispatch_owner_live(marker.get("owner_process")) is not False
 
 
+# 函数用途: 领取租约还没到期时，只有外发意图里记的进程已证实死亡才可以提前接手，用同一投递键接着发。
+def _claim_held(record: PendingGatewayReply, now: float) -> bool:
+    return bool(record.claim_owner and record.claim_expires_at > now
+                and (not record.dispatch or _dispatch_owner_live(record.dispatch.get("owner_process")) is not False))
+
+
 # LLM: 原进程核验的 is_pid_alive 把所有 OSError 当死；先排除权限/不可读，再复用 host/PID/start_time 判定。
 # 函数用途: 只在当前进程域有明确死亡证据时允许接管，异常与字段缺失一律未知。
 def _dispatch_owner_live(identity: object) -> bool | None:
@@ -475,7 +481,7 @@ class _GatewayReplyClaimStoreMixin:
                 current = self._volatile_pending.get(stable_id)
                 if current != observed:
                     return None
-                if current.claim_owner and current.claim_expires_at > now:
+                if _claim_held(current, now):
                     return None
                 if not cleanup and _dispatch_claim_blocked(current):
                     return None
@@ -495,7 +501,7 @@ class _GatewayReplyClaimStoreMixin:
             current = self._read_pending(path, include_sent=cleanup)
             if current != observed or current is None:
                 return None
-            if current.claim_owner and current.claim_expires_at > now:
+            if _claim_held(current, now):
                 return None
             if not cleanup and _dispatch_claim_blocked(current):
                 return None
