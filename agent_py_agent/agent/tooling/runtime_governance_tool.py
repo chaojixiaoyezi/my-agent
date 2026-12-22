@@ -294,7 +294,7 @@ def _unit_text(tool, prefix):
     extra = ('Environment=' + json.dumps('MY_AGENT_HOME=' + str(home).replace('%', '%%'), ensure_ascii=False) + '\n') if home else ''
     if working:
         extra += 'WorkingDirectory=' + json.dumps(str(working).replace('%', '%%'), ensure_ascii=False) + '\n'
-    return command, '[Unit]\nDescription=my-agent Gateway supervisor\n[Service]\nType=simple\n' + extra + 'ExecStart=' + quoted + '\nRestart=always\nRestartSec=5\n[Install]\nWantedBy=default.target\n'
+    return command, '[Unit]\nDescription=my-agent Gateway supervisor\n[Service]\nType=simple\n' + extra + 'ExecStart=' + quoted + '\nRestart=always\nRestartSec=5\nOOMPolicy=continue\n[Install]\nWantedBy=default.target\n'
 
 
 # LLM: 经原resolver得到目标owner规范home，不创建目录；只读视图只给库路径，收口视图才打开可写运行库；会话库不初始化。
