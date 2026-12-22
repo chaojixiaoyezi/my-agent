@@ -336,6 +336,7 @@ OBSERVE_ONLY_ADAPTER_MODULES = (
 # 只看档会走到的第三方 import 名 → 清单里的分布名（首段不同时在这里映射）。
 _IMPORT_TO_REQUIREMENT = {
     "mcp": "mcp",
+    "anyio": "mcp",  # mcp 的硬依赖；宿主取消由它投递，停止检查点必须用同一套
     "objc": "pyobjc-framework-Quartz",
     "Quartz": "pyobjc-framework-Quartz",
     "ScreenCaptureKit": "pyobjc-framework-ScreenCaptureKit",

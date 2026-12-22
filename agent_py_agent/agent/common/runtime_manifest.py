@@ -28,7 +28,7 @@ _GATEWAY_MIMALLOC_DEFAULTS = {
     "MIMALLOC_ABANDONED_PAGE_PURGE": "1",
     "MIMALLOC_ABANDONED_RECLAIM_ON_FREE": "1",
     "MIMALLOC_MAX_SEGMENT_RECLAIM": "100",
-    # 释放即归还：50 毫秒时，8420 五十窗口压测峰值 10.1 GB、停发后 5.8 GB；0 时 3.3、3.1 GB，吞吐不变。
+    # 释放即归还：同负载对照峰值 macOS 少 37%、Linux 少 16–17%，完成量不变，CPU 多 2–12%。
     "MIMALLOC_PURGE_DELAY": "0",
     "MIMALLOC_ARENA_PURGE_MULT": "2",
     "MIMALLOC_OS_TAG": "240",

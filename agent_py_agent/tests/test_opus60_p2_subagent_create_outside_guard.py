@@ -553,6 +553,8 @@ def test_replay_releases_canonical_guard_before_projection_io(tmp_path, monkeypa
         latest = cancelled.result(timeout=5)
 
     assert latest.status == "CANCELLED" and latest.state_revision > original_watermark
+    # 取消的发表撞上重放占着的发表锁时只登记待发表；产品由后台重放补上，本用例关了后台，这里补跑一次。
+    projections.replay_pending_projections(manager)
     assert projections._published_revision(manager.workspace, child.id) == latest.state_revision
 
 
