@@ -305,6 +305,38 @@ def test_background_command_stops_at_its_deadline_and_says_when(tmp_path):
         process_registry.clear()
 
 
+# 12-22：每条后台命令常驻一个约 39 MB 的宿主进程，模型一次回答可以起 200 条（7.8 GB）。到上限后不再启动，说明原因和
+#   腾名额的办法；停掉一条就能再起；宿主已经不在的旧记录不占名额。
+def test_background_commands_of_one_user_are_limited_and_a_stopped_one_frees_its_place(tmp_path, monkeypatch):
+    from agent_py_agent.agent.contracts.errors import ERROR_CONTRACTS
+    from agent_py_agent.agent.tooling import shell as shell_module
+
+    monkeypatch.setattr(shell_module, "_MAX_BACKGROUND_COMMAND_COUNT", 2)
+    process_registry.clear()
+    shell, request = _owned_shell(tmp_path), {"command": 'python3 -c "import time; time.sleep(60)"', "run_in_background": True}
+    started = []
+    try:
+        for _ in range(2):
+            started.append(json.loads(shell.execute(dict(request)).output)["session_id"])
+        refused = shell.execute(dict(request))
+        assert not refused.ok and refused.error_code == "BACKGROUND_COMMAND_LIMIT" and refused.effect_outcome == "not_started"
+        assert refused.error_code in ERROR_CONTRACTS
+        assert all(part in refused.output for part in ("已有 2 条", "上限是 2 条", "action='stop'"))
+        process_registry.kill(started.pop())
+        again = json.loads(shell.execute(dict(request)).output)
+        assert again["status"] == "started"
+        started.append(again["session_id"])
+        assert not shell.execute(dict(request)).ok
+        monkeypatch.setattr(shell_module, "_process_instance_terminated", lambda pid, birth: True)
+        after_reboot = json.loads(shell.execute(dict(request)).output)
+        assert after_reboot["status"] == "started"
+        started.append(after_reboot["session_id"])
+    finally:
+        for session_id in started:
+            process_registry.kill(session_id)
+        process_registry.clear()
+
+
 # LLM: 真Store/投影/monitor保留；仅替代时钟、内核观察和终止树边界，提前poll/wait立即失败。
 # 函数用途: 核对三段退避、稳定记录复用及不回收组长的原顺序。
 def test_w16_monitor_adapts_sleep_without_reaping_or_reparsing_each_tick(tmp_path, monkeypatch):

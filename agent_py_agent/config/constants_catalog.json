@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2165,
+  "count": 2166,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -14834,6 +14834,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "EOF后的退出复探从2ms指数退避到50ms，既不盲等短命令，也不忙轮询长存活父进程。"
+    },
+    {
+      "name": "_MAX_BACKGROUND_COMMAND_COUNT",
+      "file": "agent_py_agent/agent/tooling/shell.py",
+      "value": 32,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "measured: 12-22 Linux 上每条 39 MB；一次回答里的 200 条全部启动，79 条时已占 3.1 GB，200 条约 7.8 GB。"
     },
     {
       "name": "_MAX_BACKGROUND_JOB_RECORD_COUNT",
