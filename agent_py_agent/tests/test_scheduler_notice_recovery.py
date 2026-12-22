@@ -70,7 +70,7 @@ def test_activity_wakes_backoff_before_due_once(tmp_path, owner, edge, monkeypat
     worker = BackgroundMainAgentScheduler({'runtime': SimpleNamespace(agent=agent), 'store': store})
     health = SimpleNamespace(state='unhealthy')
     monkeypatch.setattr(agent.channel_registry, 'runtime_snapshot',
-                        lambda: [SimpleNamespace(name='feishu', health=health)])
+                        lambda: [SimpleNamespace(name='feishu', health=health, support='runtime_adapter')])
     clock = [time.monotonic()]
     monkeypatch.setattr(dispatch, 'time', SimpleNamespace(time=lambda: now + 1, monotonic=lambda: clock[0]))
 
