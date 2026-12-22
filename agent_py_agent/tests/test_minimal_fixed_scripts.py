@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 import os
+import py_compile
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -15,6 +18,7 @@ from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.memory_archive.tokens import estimate_tokens
 from agent_py_agent.agent.tooling.host_output_redaction import turn_credential_redaction
 from agent_py_agent.agent.tooling.scripts_tool import ScriptsTool
+from agent_py_agent.agent.workflows.datasource_runtime import sdk_preload_bootstrap
 from agent_py_agent.tests.test_space_shared_credential_pool import (
     LOG_ALIAS,
     LOG_PORTAL,
@@ -555,3 +559,24 @@ def test_cross_build_save_on_new_tree_loads_and_runs_on_1208_base155(tmp_path):
     )
     assert completed.returncode == 0, f"12-08 probe failed:\nSTDOUT:\n{completed.stdout}\nSTDERR:\n{completed.stderr}"
     assert json.loads(completed.stdout.strip().splitlines()[-1]) == {"compat": True, "echo": "from-1208"}
+
+
+def test_a_script_starts_from_an_installed_package_that_has_no_source_files(tmp_path):
+    """12-22 安装包实测：包里只有编译后的文件，启动代码却按名字找 __init__.py，所有 Python 脚本和带检查脚本的监控都起不来。"""
+    script = tmp_path / "check.py"
+    script.write_text("import json, sys\nprint(json.dumps([m for m in sys.modules if m.startswith('agent_py_agent')]))\n")
+    start = sdk_preload_bootstrap() + 'runpy.run_path(sys.argv.pop(1),run_name="__main__")'
+
+    def run(site):
+        return subprocess.run([sys.executable, "-I", "-B", "-c", start, str(site), str(script)],
+                              capture_output=True, text=True, timeout=60)
+
+    source = Path(importlib.util.find_spec("agent_py_agent").origin).parents[1]
+    from_source = run(source)
+    assert from_source.returncode == 0, from_source.stderr
+    for name in json.loads(from_source.stdout):
+        origin = Path(importlib.util.find_spec(name).origin)
+        py_compile.compile(str(origin), cfile=str(tmp_path / "site" / origin.relative_to(source).with_suffix(".pyc")), doraise=True)
+    assert not list((tmp_path / "site").rglob("*.py"))
+    installed = run(tmp_path / "site")
+    assert (installed.returncode, installed.stdout) == (0, from_source.stdout), installed.stderr
