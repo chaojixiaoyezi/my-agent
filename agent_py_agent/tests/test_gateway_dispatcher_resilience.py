@@ -504,32 +504,6 @@ def test_wedged_dispatcher_captures_once_per_episode(tmp_path, monkeypatch):
     assert len(_stall_records(paths)) == 2
 
 
-# LLM: 只包派发tick，不包worker、idle等待或退避；BaseException也须撤销。
-# 函数用途: 守住正常、异常和退出的arm/finally-disarm顺序。
-@pytest.mark.parametrize("error", [None, RuntimeError, SystemExit])
-def test_dispatch_tick_watchdog_lifetime(monkeypatch, error):
-    calls = []
-    monkeypatch.setattr(hang_diagnostics, "arm_stall_watchdog", lambda seconds: calls.append(("arm", seconds)))
-    monkeypatch.setattr(hang_diagnostics, "disarm_stall_watchdog", lambda: calls.append(("disarm",)), raising=False)
-    dispatcher = _ScriptedTick(["idle"])
-
-    # LLM: tick内部观察已武装状态，再按参数模拟结果。
-    # 函数用途: 提供受控派发结果。
-    def tick():
-        calls.append(("tick",))
-        if error:
-            raise error("test")
-        return 0
-
-    dispatcher.tick = tick
-    if error is SystemExit:
-        with pytest.raises(SystemExit):
-            gateway_loops._guarded_dispatch_tick(dispatcher)
-    else:
-        gateway_loops._guarded_dispatch_tick(dispatcher)
-    assert calls == [("arm", 120.0), ("tick",), ("disarm",)]
-
-
 # LLM: 退出态优先于旧tick；诊断失败不能杀心跳。
 # 函数用途: 检查采集失败仍发布stalled，以及退出后不误报。
 def test_dispatcher_stall_capture_failure_keeps_heartbeat(tmp_path, monkeypatch):
@@ -551,26 +525,23 @@ def test_dispatcher_stall_capture_failure_keeps_heartbeat(tmp_path, monkeypatch)
     assert heartbeat["dispatcher_stalled"] is False and heartbeat["dispatcher_state"] == "exited"
 
 
-# LLM: 不先安装主线程信号入口，必须由真实派发入口在首tick前准备私有fd。
-# 函数用途: 复现启动首拍未布防窗口。
-def test_first_dispatch_tick_has_watchdog_before_signal_install(tmp_path, monkeypatch):
-    paths = _paths(tmp_path)
-    stop, armed = threading.Event(), []
-    monkeypatch.setattr(hang_diagnostics.faulthandler, "dump_traceback_later", lambda *a, **kw: armed.append(kw["file"]))
+# LLM: 旧看门狗在一拍超过 1 秒后启动 faulthandler 的 C 计时线程；无 GIL 时它到点读别的线程正在用的帧，会让整个网关永远卡死。
+# 函数用途: 证明真实派发循环遇到慢拍时不再启动这个计时器。
+def test_a_slow_dispatch_tick_never_starts_the_c_traceback_timer(tmp_path, monkeypatch):
+    started = []
+    monkeypatch.setattr(hang_diagnostics.faulthandler, "dump_traceback_later", lambda *a, **kw: started.append(a))
     monkeypatch.setattr(hang_diagnostics.faulthandler, "cancel_dump_traceback_later", lambda: None)
-    dispatcher = _ScriptedTick(["idle"])
+    paths, stop, dispatcher = _paths(tmp_path), threading.Event(), _ScriptedTick(["idle"])
 
-    # LLM: 第一次tick即记录是否在途，随后退出，失败不产生无限循环。
-    # 函数用途: 在真正派发循环内观察首拍资源。
-    def tick():
+    def slow_tick():
+        stop.wait(1.3)
         stop.set()
         return 0
 
-    dispatcher.tick = tick
-    dispatcher.shutdown = lambda: None
+    dispatcher.tick, dispatcher.shutdown = slow_tick, lambda: None
     monkeypatch.setattr(gateway_loops, "_RequestDispatcher", lambda *a: dispatcher)
     gateway_loops._gateway_request_loop(SimpleNamespace(agent=None), paths, stop)
-    assert len(armed) == 1 and not armed[0].closed
+    assert started == []
 
 
 # LLM: 分离墙钟与单调钟，只让校时发生，不能据展示时间误报或延迟真实deadline。
