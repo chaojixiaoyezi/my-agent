@@ -83,10 +83,19 @@ _SEND_ERROR_BYTES = 16_384
 _FEISHU_IDENTITY_NAME_WRITE_BUSY = "FEISHU_IDENTITY_NAME_WRITE_BUSY"
 
 
+def _token_expiry(seconds: float) -> tuple[float, float]:
+    return time.time() + seconds, time.monotonic() + seconds
+
+
+# 墙钟被拨回后，只按墙钟会把过期凭证多用拨回的那一段；虚拟机暂停时单调钟又不走。两个钟都没到期才继续用。
+def _token_usable(expires_at: tuple[float, float]) -> bool:
+    return time.time() < expires_at[0] - 60 and time.monotonic() < expires_at[1] - 60
+
+
 @dataclass
 class _TokenRefresh:
     token: str | None = None
-    expires_at: float = 0.0
+    expires_at: tuple[float, float] = (0.0, 0.0)
     retry_at: float = 0.0
     # 最近一次飞书拒绝这组应用凭证时的数字码；取到凭证或只是连不上时为空。
     refused_code: int | None = None
@@ -1456,7 +1465,7 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         self._lock = threading.Lock()
 
         self._tenant_access_token: str | None = None
-        self._token_expires_at: float = 0
+        self._token_expires_at = (0.0, 0.0)
         self._token_generation_key = (self.app_id, self.config_generation)
 
         # 个人私聊会话锁默认开启；显式 false 才关闭。首次私聊要求设置密码，
@@ -2012,17 +2021,16 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
     # LLM: 凭据仍沿原有效期缓存，失败日志只exceptiontype，不以异常正文形成用户回复。
     # 函数用途: 按原周期获取飞书token，失败明确不可发送。
     def _get_tenant_access_token(self) -> str | None:
-        now = time.time()
         key = (self.app_id, self.config_generation)
-        if key == self._token_generation_key and self._tenant_access_token and now < self._token_expires_at - 60:
+        if key == self._token_generation_key and self._tenant_access_token and _token_usable(self._token_expires_at):
             return self._tenant_access_token
         with _TOKEN_REFRESH_LOCK:
             state = _TOKEN_REFRESHES.setdefault(key, _TokenRefresh())
-            if state.token and now < state.expires_at - 60:
+            if state.token and _token_usable(state.expires_at):
                 self._tenant_access_token, self._token_expires_at = state.token, state.expires_at
                 self._token_generation_key = key
                 return state.token
-            if now < state.retry_at:
+            if time.monotonic() < state.retry_at:
                 return None
             leader = not state.inflight
             if leader:
@@ -2040,12 +2048,12 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
             self._tenant_access_token, self._token_expires_at = state.token, state.expires_at
             self._token_generation_key = key
             return state.token
-        token, expires_at, refused_code = None, 0.0, None
+        token, expires_at, refused_code = None, (0.0, 0.0), None
         try:
             result = self._request_tenant_access_token()
             if result.get("code") == 0:
                 token = str(result.get('tenant_access_token') or '') or None
-                expires_at = time.time() + float(result.get('expire', 7200))
+                expires_at = _token_expiry(float(result.get('expire', 7200)))
             else:
                 code = _provider_code(result)
                 # "太快了"不是凭证不对，下次自然会再取。
@@ -2058,7 +2066,7 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         finally:
             with _TOKEN_REFRESH_LOCK:
                 state.token, state.expires_at, state.refused_code = token, expires_at, refused_code
-                state.retry_at = 0 if token else time.time() + 1.0
+                state.retry_at = 0 if token else time.monotonic() + 1.0
                 state.inflight = False
                 state.done.set()
         if key != (self.app_id, self.config_generation):
