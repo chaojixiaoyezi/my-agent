@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import sqlite3
 from contextlib import closing, contextmanager
@@ -14,7 +15,7 @@ import pytest
 from agent_py_agent.agent.common import cache_freshness
 from agent_py_agent.agent.conversation import compact as compact_module
 from agent_py_agent.agent.conversation import compact_checkpoint as checkpoints
-from agent_py_agent.agent.conversation import store_io
+from agent_py_agent.agent.conversation import store_io, transcript_generation
 from agent_py_agent.agent.conversation.compact_guard import ConversationCompactError
 from agent_py_agent.agent.conversation.compact_index_lifecycle import index_transaction
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
@@ -113,6 +114,42 @@ def test_replaced_segment_store_still_drops_the_verified_load(windows):
     assert healed.timing['compact_cache_mode'] == 'fill'
     assert not mine.store.threads.require(mine.thread_id).compact_checkpoint_id
     assert len(healed.result[1]) == 46
+
+
+def test_index_restored_in_place_drops_the_verified_load(windows, tmp_path):
+    mine = windows('mine', generations=1, rows=20, tail=0)
+    _copy_in_place(_index(mine), tmp_path / 'earlier.sqlite3')
+    _commit_generation(mine, _append_rows(
+        mine, [_row(mine.thread_id, 'second', index, random.Random(5)) for index in range(20)]), 200)
+    _append_rows(mine, [_row(mine.thread_id, 'tail', index, random.Random(6)) for index in range(6)])
+    loaded = [_gateway_load(mine, 'req-first') for _ in range(2)]
+    assert [(item.timing['compact_cache_mode'], len(item.result[1])) for item in loaded] == [('fill', 6), ('hit', 6)]
+    inode = _index(mine).stat().st_ino
+    _copy_in_place(tmp_path / 'earlier.sqlite3', _index(mine))
+    assert _index(mine).stat().st_ino == inode
+    # 第二代的证据已随恢复消失：不拿内存里的旧结果顶替，由原读取路径重置压缩头，读回完整原文。
+    healed = _gateway_load(mine, 'req-first')
+    assert (healed.timing['compact_cache_mode'], len(healed.result[1])) == ('fill', 46)
+    assert not mine.store.threads.require(mine.thread_id).compact_checkpoint_id
+
+
+def test_only_this_process_can_change_the_index_without_dropping_the_verified_load(windows):
+    mine = windows('mine', generations=2, rows=20)
+    index = _index(mine)
+
+    def mode():
+        return _gateway_load(mine, 'req-first').timing['compact_cache_mode']
+
+    assert [mode(), mode()] == ['fill', 'hit']
+    with transcript_generation.own_transaction(index):
+        os.utime(index, ns=(1, 1))  # 提交先改文件、最后才放锁；此刻文件已变、还没登记
+        assert mode() == 'hit'
+        with transcript_generation.own_transaction(index):  # 锁已交给下一个写者，上一个还没来得及登记
+            os.utime(index, ns=(2, 2))
+            assert mode() == 'hit'
+    assert mode() == 'hit'
+    os.utime(index, ns=(3, 3))  # 同样的变化，但不是本进程的写事务做的
+    assert [mode(), mode()] == ['fill', 'hit']
 
 
 def test_first_load_reads_only_what_the_sealed_head_does_not_carry(windows, monkeypatch):

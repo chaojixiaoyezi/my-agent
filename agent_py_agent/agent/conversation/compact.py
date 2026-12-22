@@ -3094,7 +3094,7 @@ class _LoadEntry:
 
 
 # LLM: 新鲜度证据：静态部分（消息路径、scope、线程压缩字段、后端可读性键、转写清单与冷归档目录、Compact 账本/元数据/
-#   归档目录、证据目录、段库与段卷身份）必须逐项相同；revision/hot 是热转写代次，只有经登记纯追加才可增量前进。
+#   归档目录、证据目录、段库身份）必须逐项相同；revision/hot 是热转写代次，只有经登记纯追加才可增量前进。
 # 类用途: 一次加载开始时冻结的完整新鲜度戳。
 @dataclass(frozen=True, slots=True)
 class _Freshness:
@@ -3136,7 +3136,8 @@ def _load_cache_thread_stamp(thread) -> tuple:
 
 
 # LLM: 目录戳覆盖“删除/新增文件”（目录 mtime 随之变化）；文件戳覆盖原地改写。冷归档段与内容寻址节点只增不改，删除
-#   必然改变所在目录。段库由同 owner 全部会话共写，只取文件身份：别的会话压缩不作废本会话已核验的结果，删除或替换照旧换戳。
+#   必然改变所在目录。段库由同 owner 全部会话共写，只认文件身份和本进程写入链：别的会话压缩不作废本会话已核验的结果，
+#   删除、替换、别的进程写入或就地恢复照旧换戳。
 #   ctime 进入 2 秒粗时间窗内的戳不能证明“之后未变”，此时只返回本次结果、不入缓存（racily-clean）。
 # 函数用途: 冻结一次加载的完整新鲜度戳。
 def _load_cache_freshness(agent, store, thread, scope, root: Path, path: Path) -> _Freshness:
@@ -3156,10 +3157,11 @@ def _load_cache_freshness(agent, store, thread, scope, root: Path, path: Path) -
         _path_stamp(evidence / "indexes"),
         _path_stamp(evidence / "timeline"),
     )
+    segments = segment_identity(root)
     static = (str(path), scope, _load_cache_thread_stamp(thread), _backend_view_key(getattr(agent, "backend", None)),
-              transcript_static, compact_static, segment_identity(root))
+              transcript_static, compact_static, segments)
     stamps = [item for item in (*transcript_static, *compact_static) if item is not None]
-    settled = all(cache_entry_trustworthy(item[4]) for item in stamps)
+    settled = all(cache_entry_trustworthy(item[4]) for item in stamps) and (segments is None or segments[1] is not None)
     return _Freshness(static, revision, hot, settled)
 
 

@@ -18,7 +18,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
@@ -56,6 +56,7 @@ from .compact_evidence_segments import (
     segment_frame,
 )
 from .immutable_node_store import ImmutableNodeStore, node_children
+from .transcript_generation import own_lineage, own_transaction
 
 _UTIME_NOFOLLOW_BY_DIR_FD = os.utime in os.supports_dir_fd and os.utime in os.supports_follow_symlinks
 
@@ -860,18 +861,19 @@ def _db_path(root, name, *, create):
 
 
 def segment_identity(root):
-    """段库、段卷和分片目录的文件身份摘要，缺目录返回 None。
+    """段库现状的身份：各文件名字与 inode 的摘要，加索引所在的本进程写入链；缺目录返回 None。
 
-    同 owner 的会话共写一个段库，但各写各名下的记录，别的会话写入不改变本会话已核验的结果，所以不看大小和时间；
-    删除或替换任一文件都会换身份。
+    同 owner 的会话共写一个段库，但各写各名下的记录，本进程里别的会话写入不改变本会话已核验的结果，所以不看大小和时间。
+    删除、替换任一文件，或索引被别的进程写入、被旧备份就地盖掉，身份都会换；刚被这样改过、还不能证明稳定时链为 None。
     """
+    segments = Path(root) / 'segments'
     try:
-        with os.scandir(Path(root) / 'segments') as items:
+        with os.scandir(segments) as items:
             found = sorted((item.name, item.inode()) for item in items
                            if item.name.endswith(('.sqlite3', '.cepack', '.parts')))
     except FileNotFoundError:  # absent: 这个 owner 还没有会话压缩过，没有段库可认
         return None
-    return sha256_hex(repr(found).encode())
+    return sha256_hex(repr(found).encode()), own_lineage(segments / _INDEX)
 
 
 @contextmanager
@@ -935,14 +937,15 @@ def _database(root, name=_INDEX, *, write=False, timeout=5.0):
                     db.rollback()
                     raise
             db.execute('BEGIN IMMEDIATE')
-        try:
-            yield db
-            if write:
-                db.commit()
-        except BaseException:
-            if write:
-                db.rollback()
-            raise
+        with own_transaction(path) if write else nullcontext():
+            try:
+                yield db
+                if write:
+                    db.commit()
+            except BaseException:
+                if write:
+                    db.rollback()
+                raise
 
 
 def _attach(db, root, volume, *, create=False, read_only=False):

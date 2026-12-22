@@ -934,8 +934,8 @@ def _path_stamp(path: Path):
         return None
 
 
-# LLM: 值是已按内容地址（sha256+长度）核验过的不可变原字节；键带 owner 根和段库/段卷的文件身份，段库或段卷被删除、
-#   替换会换键，原记忆随 LRU 退役，删除后的自愈仍由原读取路径判定；其它会话追加记录不换键。锁内只做字典操作。
+# LLM: 值是已按内容地址（sha256+长度）核验过的不可变原字节；键带 owner 根和段库身份，段库或段卷被删除、替换，或索引被别的
+#   进程改写、就地恢复会换键，原记忆随 LRU 退役，自愈仍由原读取路径判定；其它会话追加记录不换键。锁内只做字典操作。
 # 函数用途: 读取一个记忆节点的原字节。
 def _memo_get(key):
     with _NODE_MEMO_LOCK:
@@ -979,7 +979,7 @@ class _NodeReadSession:
     __slots__ = ("root", "scope", "_stack", "_index_db", "_volume", "_volume_stack", "_volume_db")
 
     # 函数用途: 绑定 owner Compact 根和所属索引冻结的段库身份。
-    def __init__(self, root: Path, scope: str | None):
+    def __init__(self, root: Path, scope: tuple | None):
         self.root = root
         self.scope = scope
         self._stack = ExitStack()

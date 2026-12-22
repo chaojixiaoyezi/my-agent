@@ -1,5 +1,6 @@
 # LLM: 代次链只记录“本进程持消息写锁的追加者亲手做过的纯追加”，不落盘、不授予覆盖或读取权；跨进程写、回滚版本、截断、
 #   替换及任何未登记修改都接不上链，读方随即回到原完整前缀重哈希。粗时间戳判定只调用 common.cache_freshness，不另立窗口。
+#   Compact 段索引（SQLite）用同一张表登记本进程的写事务，读方据此认出别的进程写入和用旧备份就地恢复。
 # 模块用途: 登记消息文件的追加代次转换 {dev,ino,size,mtime_ns,ctime_ns} 前→后，并为读方缓存签发/核对可信代次锚点。
 from __future__ import annotations
 
@@ -19,14 +20,15 @@ except ImportError:
 
 
 # LLM: 链对象只在本模块锁内改head/seq；链断开时换新对象，旧锚点按对象身份失配，不能借序号接到别的链。
-# 类用途: 一段连续的已登记代次：当前末代次与已登记转换次数。
+# 类用途: 一段连续的已登记代次：当前末代次、已登记转换次数，和本进程正在写、还没登记的写事务数。
 class _GenerationRun:
-    __slots__ = ('head', 'seq')
+    __slots__ = ('head', 'seq', 'writers')
 
     # 函数用途: 以一个已知可信代次开启新链。
     def __init__(self, head):
         self.head = head
         self.seq = 0
+        self.writers = 0
 
 
 # LLM: 只表示“该代次的已验证前缀此后只经本进程登记的纯追加”；不含正文，不可跨进程持久化。
@@ -88,14 +90,40 @@ def published_append(path: Path):
             _RUNS.popitem(last=False)
 
 
-# LLM: racily-clean：读方完整校验时冻结的代次只有两种可信来源——①正是本进程写者登记的末代次；②其ctime在fstat时刻已离开
-#   cache_freshness 粗时间窗（之后任何改写必然换ctime）。其余（窗口内的未知改动）返回None，下次照旧完整重哈希。
+# LLM: 调用方必须已持该库的写事务：此刻的代次不会再被别人改，不必等它稳定；不是末代次就说明别人改过，observe 会另起新链。
+#   SQLite 提交时先改文件、最后放锁，登记只能在放锁之后，所以先记下有人在写，读方这段时间沿用原链。回滚后内容不变，照样接上。
+# 函数用途: 包住本进程对一个 SQLite 库的一次写事务，结束时把新代次接到原链上。
+@contextmanager
+def own_transaction(path: Path):
+    run = observe(cache_stat_signature(os.stat(path)), True).run
+    with _RUNS_LOCK:
+        run.writers += 1
+    try:
+        yield
+    finally:
+        after = path_signature(path)
+        with _RUNS_LOCK:
+            run.head, run.seq, run.writers = after, run.seq + 1, run.writers - 1
+
+
+# LLM: 链对象没换，就是这个库自那时起只被本进程的写事务改过（含正在提交的一次）。别的进程写入、用旧备份就地恢复都接不上：
+#   稳定后另起新链，2 秒内刚改过、还不能证明不再变的返回 None。只 stat 一次，不打开库。
+# 函数用途: 返回一个 SQLite 库当前所在的本进程写入链，读方用它判断已核验的结果是否仍然有效。
+def own_lineage(path: Path):
+    signature = path_signature(path)
+    anchor = None if signature is None else observe(signature, ctime_settled(signature))
+    return None if anchor is None else anchor.run
+
+
+# LLM: racily-clean：读方完整校验时冻结的代次只有两种可信来源——①正是本进程写者登记的末代次，或本进程的写事务还没登记完；
+#   ②其ctime在fstat时刻已离开 cache_freshness 粗时间窗（之后任何改写必然换ctime）。其余（窗口内的未知改动）返回None，
+#   下次照旧完整重哈希。
 # 函数用途: 为一次完整校验过的文件代次签发可信锚点，必要时以它开启新链。
 def observe(signature, ctime_settled: bool):
     key, limit = signature[:2], _max_runs()
     with _RUNS_LOCK:
         run = _RUNS.get(key)
-        if run is not None and run.head == signature:
+        if run is not None and (run.head == signature or run.writers):
             _RUNS.move_to_end(key)
             return GenerationAnchor(run, run.seq, signature)
         if not ctime_settled:
