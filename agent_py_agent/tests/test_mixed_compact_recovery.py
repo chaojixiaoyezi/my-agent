@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -28,7 +29,20 @@ from agent_py_agent.agent.conversation.background_history_seed import (
 from agent_py_agent.agent.conversation.compact_checkpoint import committed_compact_checkpoint_chain
 from agent_py_agent.agent.conversation.compact_guard import ConversationCompactError
 from agent_py_agent.agent.conversation.runtime import _run_params
+from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
 from agent_py_agent.tests.test_background_compact_recovery import _background
+
+
+@pytest.fixture(autouse=True)
+def _retire_mixed_fixture_sqlite(tmp_path):
+    yield
+    # Mac 十个联合恢复用例共留下 70 个缓存；只退役这里各自的临时库。
+    owned = {path for path in map(Path, sqlite_pool.held_connections_by_db()) if path.is_relative_to(tmp_path)}
+    for path in sorted(owned):
+        sqlite_pool.invalidate(path)
+        retire_idle_runtime_connections(path)
+    assert not owned.intersection(map(Path, sqlite_pool.held_connections_by_db()))
 from agent_py_agent.tests.test_subagent_compact_recovery import _http
 
 
