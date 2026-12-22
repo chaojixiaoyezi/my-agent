@@ -273,10 +273,15 @@ def _resumed_task(rig):
     ledger.write_text(json.dumps({"task_id": "task-9", "status": "RUNNING"}), encoding="utf-8")
 
 
+def _hold_database_open(rig):
+    """While anybody holds it open, a commit stays in the write-ahead log."""
+    rig.reader = sqlite3.connect(runtime_db_path(rig.home))
+    rig.reader.execute("SELECT count(*) FROM agent_runs").fetchone()
+
+
 def _logged_runtime_wake(rig):
     path = runtime_db_path(rig.home)
-    rig.reader = sqlite3.connect(path)  # while anybody holds the database open, a commit stays in the write-ahead log
-    rig.reader.execute("SELECT count(*) FROM agent_runs").fetchone()
+    _hold_database_open(rig)
     before = path.stat()
     _runtime_wake(rig)
     assert path.stat() == before
@@ -549,6 +554,32 @@ def test_every_single_file_of_a_full_probe_leads_to_a_new_registration(rig, monk
             path.unlink()
         else:
             path.write_bytes(before)
+
+
+@RIG
+def test_opening_and_closing_the_database_is_not_a_change(rig):
+    """An empty write-ahead log comes and goes with the connections of other lanes; a commit makes it longer."""
+    rig.settle("soft")
+    log = rig.home / "runtime.db-wal"
+    log.write_bytes(b"")
+    assert rig.look() == ("soft", True)
+    os.utime(log)
+    assert rig.look() == ("soft", True)
+    log.unlink()
+    assert rig.look() == ("soft", True)
+    _logged_runtime_wake(rig)
+    assert log.stat().st_size and rig.look() == ("hard", False)
+
+
+@RIG
+def test_owner_with_commits_in_the_write_ahead_log_settles(rig):
+    """Our own reads open that log. As root (as in many containers) SQLite then renews its owner and with it the change time."""
+    _hold_database_open(rig)
+    with closing(sqlite3.connect(runtime_db_path(rig.home))) as conn:
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        conn.execute(f"PRAGMA user_version={version}")
+    assert (rig.home / "runtime.db-wal").stat().st_size
+    rig.settle("soft")
 
 
 @RIG

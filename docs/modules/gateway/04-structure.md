@@ -1567,8 +1567,12 @@ task workspace 摘要同步）同样改用它，避免"读时切开、写回落�
 - 发现页的安静依据（`_ActivityDiscovery._settled`，每个 owner 一条、只在内存）：两次隔开一个读缓存最长复用时间（60 秒）的
   完整探测签名相同、结论是 none/soft 且没有未核清的来源，此后到最早重判时刻之前只重算签名。
   - 签名是 `_owner_proof_digest`：完整探测读的每个文件都按 设备/inode/大小/写时间/ctime 计，原位恢复旧内容也算换代；
-    消息只看 `messages`、`threads` 两个目录的代次（同 `curator_dispatch.dispatch_stamp`）。谓词新增读源时必须同时加进这里和
-    `_owner_fact_signature`；没读完、读不出或取决于签名之外状态的判定必须置 `_FACTS_UNSETTLED`。
+    `-wal` 有内容才计，且不看 ctime（以 root 运行时只读打开也会改它）；消息只看 `messages`、`threads` 两个目录的代次
+    （同 `curator_dispatch.dispatch_stamp`）。谓词新增读源时必须同时加进这里和 `_owner_fact_signature`；
+    没读完、读不出或取决于签名之外状态的判定必须置 `_FACTS_UNSETTLED`。
+  - 到期行每圈照读照布防，一页一次（`quiet_due_page`）；同一快照里核对来源登记标记，整圈的（`event_source_discovery_v1`）
+    或该户自己的有一个就行。**不要**只等整圈的：1,100 户的网关每圈都有几户正忙，它可能一直不来；也不要只认自己的：
+    整圈完成之后才建的户没有自己的标记。
   - 排队次序和 75ms 分片不变，签名轮到该户才算；先读事实，安静了才算第一份签名，忙户不付签名的钱。
   - 随时间翻转的结论一律由判定给出绝对时刻（含每天收尾的整点）；满 600 秒后轮流兜底完整重读，每页一户。
   - 表满时不挤掉仍成立的依据，未入册的户照旧完整探测。

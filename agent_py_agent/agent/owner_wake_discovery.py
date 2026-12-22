@@ -1378,8 +1378,7 @@ def _owner_proof_digest(owner_home: Path) -> tuple[str, int]:
         _entries_stamp(owner_home / "audit", "", deadline),
         _dir_own_signature(owner_home / "compact" / "archive"),
         *(_file_stamp(f"{owner_home}/{name}") for name in _PROOF_FILE_NAMES),
-        # 以 root 运行时 SQLite 每次打开 -wal 都重设属主，只读也会改它的 ctime；提交必改它的大小或写时间。
-        *(_file_signature(owner_home / f"{name}-wal") for name in ("runtime.db", "data/runtime.db", "owner_state.sqlite3")),
+        *(_wal_stamp(f"{owner_home}/{name}-wal") for name in ("runtime.db", "data/runtime.db", "owner_state.sqlite3")),
     ]
     for root in _store_roots(owner_home):
         parts.append((str(root), _dir_own_signature(root / "messages"), _dir_own_signature(root / "threads"),
@@ -1396,6 +1395,13 @@ def _file_stamp(path: str) -> tuple[int, ...]:
     # absent: 没有这个文件也是可比的状态，它出现或消失都会让签名对不上。
     except FileNotFoundError:
         return ()
+
+
+def _wal_stamp(path: str) -> tuple[int, ...]:
+    """有内容的 -wal 才可能带着还没并回主库的提交；空文件随连接开合来去，和没有一样。"""
+    stamp = _file_stamp(path)
+    # 不看 ctime：以 root 运行时 SQLite 每次打开都重设属主，只读也会改它；提交必改大小或写时间。
+    return stamp[:4] if stamp and stamp[2] else ()
 
 
 def _entries_stamp(directory: Path, prefix: str, deadline: float) -> tuple:
