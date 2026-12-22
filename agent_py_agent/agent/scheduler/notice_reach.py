@@ -42,8 +42,8 @@ from .monitor_attention import (
 _LOGGER = logging.getLogger(__name__)
 # 发给别人的消息不占会话车道、监控工位和看门狗；待办都在账上，进程退出后由下一次扫描接着发。
 _SENDERS = DurableDaemonThreadPoolExecutor(max_workers=4, thread_name_prefix='monitor-people-notice')
-# 正在发送的监控；同一监控同时只由一个工位处理，它收尾前会再读一次账，把途中新排的一起发完。
-_SENDING: dict[str, object] = {}
+# 正在发送的监控和它此刻在发的那条；同一监控同时只由一个工位处理，它收尾前会再读一次账，把途中新排的一起发完。
+_SENDING: dict[str, list[str]] = {}
 # 回复落账元数据里的一项：第一次发送时判定的“这是不是结果通知”，重投沿用，不按那时的任务状态重判。
 RESULT_NOTICE_KEY = 'monitor_result_notice'
 # 多个目标各有结果时，留下最确定发生过的一个。
@@ -77,14 +77,34 @@ def result_ring_fields(agent, run, context, *, local) -> dict:
 
 # LLM: 只有一个目标而它是本机会话时，设置的加急永远打不出去，必须如实记成不支持并告诉创建人；多目标时由能加急的目标负责。
 #   转告在这时才交给工位：创建人先看到结果，再看到“谁没通知到”；主通知没发成也照样转告。
-# 函数用途: 结果通知发完之后，记下它的加急结果，并开始转告名单里的人。
-def finish_result_notice(agent, run, context, receipt, *, only_route, channels) -> None:
-    facts = ring_facts(receipt)
+#   已外发的回复重投时不再经过投递层，回执里没有加急结果，用冻结里记着的那份（known）。
+# 函数用途: 结果通知发完之后，记下它的加急结果，并开始转告名单里的人；返回加急结果和它有没有写进监控账。
+def finish_result_notice(agent, run, context, receipt, *, only_route, channels, known) -> tuple[list[dict], bool]:
+    facts = ring_facts(receipt) or known
     if only_route and supports_transcript_delivery(context.channel):
         facts = [_ring_fact(UrgentOutcome(kind, 'unsupported')) for kind in run['delivery_extras'].get('urgent', ())]
-    record_rings(agent, run['run_id'], run['job_id'], 'result', facts)
+    recorded = record_rings(agent, run['run_id'], run['job_id'], 'result', facts)
     if run['delivery_extras'].get('notify'):
         submit_people_notices(agent, run['job_id'], channels)
+    return facts, recorded
+
+
+def monitor_debt(run, attachments, facts, *, local) -> dict:
+    """监控账写不进去时，随回复冻结的欠账：转告谁、加急结果是什么；正文就是冻结的那份。"""
+    return {'run': {key: run[key] for key in ('run_id', 'job_id', 'delivery_extras')}, 'attachments': attachments,
+            'rings': facts, 'local': local}
+
+
+# LLM: 补写只认冻结里的欠账，不看原轮还在不在：进程重启后原轮会按中断结清。两件事都按轮次编号幂等，已写过的不会再写出第二份。
+# 函数用途: 补上回复发出时没写进监控账的转告和加急结果；没有欠账或都补上了为真。
+def pay_frozen_debt(agent, frozen, channels) -> bool:
+    if frozen is None or not frozen.monitor_owed:
+        return True
+    run = frozen.monitor_owed['run']
+    paid = (queue_people(agent, run, frozen.content, attachments=frozen.monitor_owed['attachments'])
+            and record_rings(agent, run['run_id'], run['job_id'], 'result', frozen.monitor_owed['rings']))
+    submit_people_notices(agent, run['job_id'], channels)
+    return paid
 
 
 # LLM: 加急只跟着真的发往 IM 的目标走。群里只打给创建人；监控被接管后通知发到管理员私聊，打给收件人本人。
@@ -133,10 +153,10 @@ def _tell_creator(job, attention, run_id, topic, text, now) -> dict:
     return {**attention, 'notices': _bounded_notices(job, [*attention.get('notices', ()), notice], now)}
 
 
-def record_rings(agent, run_id, job_id, notice, facts, *, now=None) -> None:
-    """记下一条通知的加急结果。notice 说明是哪条：result 结果、failure 失败提醒、script:键 脚本自己发的。"""
+def record_rings(agent, run_id, job_id, notice, facts, *, now=None) -> bool:
+    """记下一条通知的加急结果，返回有没有写进监控账。notice 说明是哪条：result 结果、failure 失败提醒、script:键 脚本自己发的。"""
     if not facts:
-        return
+        return True
     clock = time.time() if now is None else now
 
     def update(job):
@@ -147,32 +167,35 @@ def record_rings(agent, run_id, job_id, notice, facts, *, now=None) -> None:
         text = failed and f'监控「{monitor_name(job)}」{clock_text(clock)} 的通知已经发出，但{failed}。'
         return {**job, 'attention': _tell_creator(job, attention, run_id, 'rings', text, clock)}
 
-    _save(agent, job_id, update, clock)
+    return _save(agent, job_id, update, clock)
 
 
-# LLM: 账忙或配额不足时，加急与转告的记录不能拖垮本轮或引起重发；日志只记类型，不含正文和收件人。
-# 函数用途: 把一次改写提交到监控账；done 为真的监控已经写过，不再写第二次。
-def _save(agent, job_id, update, now, *, done=None) -> None:
+# LLM: 账忙、配额不足或磁盘出错时，加急与转告的记录不能拖垮本轮或引起重发；没写成由调用方留着欠账，等原有的重投补写。
+#   监控已经不在时没有账可写，也没有人要转告，算写完。日志只记类型，不含正文和收件人。
+# 函数用途: 把一次改写提交到监控账，返回写成没有；done 为真的监控已经写过，不再写第二次。
+def _save(agent, job_id, update, now, *, done=None) -> bool:
     from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
-    from .repository import SchedulerRepositoryError
+    from .repository import SchedulerNotFoundError, SchedulerRepositoryError
 
     repository = agent.scheduler_repository
     try:
         if done is None or not done(repository.get_job(job_id, include_deleted=True)):
             repository.update_job_attention(job_id, update, now=now)
-    # keep: an unwritable ledger must not fail the run or send its notice twice; the run's own closing writes the same ledger and reports it
+        saved = True
     except (OSError, SchedulerRepositoryError, OwnerQuotaExceeded, OwnerQuotaUnavailable) as exc:
         _LOGGER.warning('MONITOR_NOTICE_REACH_NOT_SAVED job=%s error_type=%s', job_id, type(exc).__name__)
+        saved = isinstance(exc, SchedulerNotFoundError)
+    return saved
 
 
 # LLM: 待办编号只由运行和脚本消息键推出：同一条通知发给几个目标、重投、崩溃后重来都是同一项；已经有结果的一轮不再排第二次。
 #   text 只给没有这个功能的旧版本看：它会把这一项当普通提醒发给创建人，正好说明还有谁没通知到。
-#   一个监控最多排 PENDING_NOTICES_MAX_COUNT 的一半，再多就放弃最早的一条并照样告诉创建人，不会被合并掉而没有下文。
-# 函数用途: 发主通知之前，为名单里的人排一条待办；notify 不给时用监控自己的名单，没有名单就不做事。
-def queue_people(agent, run, content, *, notify=None, attachments=(), key='', refused=(), now=None) -> None:
+#   一个监控最多排 PENDING_NOTICES_MAX_COUNT 的一半，再多就放弃最早的一条并记下来，告诉创建人一共有多少轮没通知到，不会被合并掉而没有下文。
+# 函数用途: 发主通知之前，为名单里的人排一条待办，返回有没有写进监控账；notify 不给时用监控自己的名单，没有名单就不做事。
+def queue_people(agent, run, content, *, notify=None, attachments=(), key='', refused=(), now=None) -> bool:
     notify = run['delivery_extras'].get('notify') if notify is None else notify
     if not notify:
-        return
+        return True
     clock = time.time() if now is None else now
     run_id = run['run_id']
     notice_id = f'people-{run_id}' + (f':{key}' if key else '')
@@ -190,7 +213,9 @@ def queue_people(agent, run, content, *, notify=None, attachments=(), key='', re
         attention = dict(job.get('attention') or {})
         waiting = [item for item in attention.get('notices', ()) if item['event'] == PEOPLE_NOTICE]
         if len(waiting) * 2 >= PENDING_NOTICES_MAX_COUNT:
-            job = _settle_people(job, waiting[0], {}, clock, give_up='积压的通知太多，这一条不再重试')
+            # 正在发的那条可能马上就送到，不能算作放弃。
+            oldest = next(item for item in waiting if item['notice_id'] not in _SENDING.get(run['job_id'], ()))
+            job = _settle_people(job, oldest, {}, clock, give_up='积压的通知太多，不再重试')
             attention = job['attention']
         text = (f"监控「{monitor_name(job)}」{clock_text(clock)} 的结果还没有通知到 "
                 f"{'、'.join(person['label'] for person in people)}，请自己转告。")
@@ -199,7 +224,7 @@ def queue_people(agent, run, content, *, notify=None, attachments=(), key='', re
         return {**job, 'attention': {**attention, 'notices': _bounded_notices(
             job, [*attention.get('notices', ()), notice], clock)}}
 
-    _save(agent, run['job_id'], update, clock, done=queued)
+    return _save(agent, run['job_id'], update, clock, done=queued)
 
 
 def _digest(value) -> str:
@@ -211,9 +236,8 @@ def _digest(value) -> str:
 def submit_people_notices(agent, job_id, channels=None) -> None:
     from ..conversation.background_delivery import resolve_delivery_channels
 
-    service = resolve_delivery_channels(agent, channels)
-    token = object()
-    if _SENDING.setdefault(job_id, token) is not token:
+    service, sending = resolve_delivery_channels(agent, channels), []
+    if _SENDING.setdefault(job_id, sending) is not sending:
         return
 
     def done(future):
@@ -239,7 +263,9 @@ def send_people_notices(agent, job_id, service, *, now=None) -> None:
         due = pending_people_notices(job, now=clock)
         if not due:
             break
-        item, sent = due[0], _send_notice(agent, service, job, due[0])
+        item = due[0]
+        _SENDING.get(job_id, [])[:] = [item['notice_id']]
+        sent = _send_notice(agent, service, job, item)
         repository.update_job_attention(
             job_id, lambda current, item=item, sent=sent, clock=clock: _settle_people(current, item, sent, clock), now=clock)
     flush_attention(agent, job_id, now=now, channels=service)
@@ -302,7 +328,8 @@ def _settle_people(job, item, sent, now, *, give_up='') -> dict:
     notices = list(attention.get('notices', ()))
     current = next((row for row in notices if row['notice_id'] == item['notice_id']), None)
     if current is None:
-        return job
+        # 刚读出来就被别处当作积压放弃了：以真的送达为准，把记录改回来。
+        return {**job, 'attention': _delivered_after_all(attention, item, sent)}
     rows = [{**person, **sent.get(person.get('union_id'), {})} for person in current['people']]
     state = _retry_state(current, 'failed', now)
     final = (bool(give_up) or state['attempts'] >= NOTICE_ATTEMPTS_MAX_COUNT
@@ -315,20 +342,57 @@ def _settle_people(job, item, sent, now, *, give_up='') -> dict:
     attention['notices'] = [{**row, **state, 'people': rows} if row is current else row
                             for row in notices if row is not current or not final]
     if final:
-        attention = _tell_creator(job, attention, current['run_id'], 'people', _people_failure_text(job, rows, now), now)
+        attention = _tell_unreached(job, attention, current, rows, now)
     return {**job, 'attention': attention}
 
 
-def _people_failure_text(job, rows, now) -> str:
+# 函数用途: 把一条已被放弃、其实送到了的转告改记为送达，并从没通知到的轮数里减去。
+def _delivered_after_all(attention, item, sent) -> dict:
+    reached = {person['label']: result for person in item['people']
+               if (result := sent.get(person.get('union_id'), {})).get('status') == 'sent'}
+    rows = notice_outcomes({'attention': attention}).get(item['run_id'], {'people': {}})['people'].get(item['key'])
+    if not reached or not rows:
+        return attention
+    fixed = [{'label': row['label'], **{key: value for key, value in reached[row['label']].items() if value}}
+             if row['label'] in reached else row for row in rows]
+    attention = _with_outcome(attention, item['run_id'], lambda entry: {**entry, 'people': {**entry['people'], item['key']: fixed}})
+    missed = attention.get('people_missed')
+    if missed and all(row['status'] == 'sent' for row in fixed):
+        attention['people_missed'] = {**missed, 'rounds': missed['rounds'] - 1}
+    return attention
+
+
+# LLM: 通知机器人停几个小时，每轮说一次就是刷屏。同样的人因同样的原因连续没通知到，第 1 轮马上说并说明以后不逐轮说，
+#   满 16、256… 轮各补一次已有多少轮，恢复时说总数。发不出去和因积压放弃算同一个原因；被拒绝的按原因分，人或原因变了马上再说。
+# 函数用途: 一条转告有了最终结果后，决定这时要不要告诉创建人、说哪几轮。
+def _tell_unreached(job, attention, item, rows, now) -> dict:
+    run_id = item['run_id']
+    if 'people' in attention['notice_outcomes'][run_id]['told']:
+        return attention
     missed = [row for row in rows if row['status'] != 'sent']
+    rings = [(row, ring) for row in rows if row['status'] == 'sent' for ring in row.get('rings', ()) if ring['status'] != 'confirmed']
+    known = attention.get('people_missed') or {}
+    if not missed and not rings:
+        attention = {key: value for key, value in attention.items() if key != 'people_missed'}
+        text = known.get('rounds', 0) > known.get('said', 0) and (
+            f"监控「{monitor_name(job)}」从 {clock_text(known['since'])} 起共有 {known['rounds']} 轮的结果没有通知到 {known['names']}，"
+            '现在通知机器人恢复了。需要的话请转告。')
+        return _tell_creator(job, attention, run_id, 'people', text, now)
+    cause = [*([row['label'], row['reason'] if row['status'] == 'refused' else ''] for row in missed),
+             *([row['label'], ring['kind'], ring['status']] for row, ring in rings)]
+    if known.get('cause') != cause:
+        known = {'cause': cause, 'since': item['created_at'], 'rounds': 0, 'said': 0,
+                 'names': '、'.join(dict.fromkeys(row['label'] for row in [*missed, *(row for row, _ring in rings)]))}
+    rounds = known['rounds'] + 1
+    said = rounds if rounds in (1, 16, 256, 4096) else known['said']
+    attention = {**attention, 'people_missed': {**known, 'rounds': rounds, 'said': said}}
+    when = f"{clock_text(item['created_at'])} 的结果" if rounds == 1 else f"从 {clock_text(known['since'])} 起已有 {rounds} 轮的结果"
     lines = [f"没有通知到 {'、'.join(row['label'] for row in missed if row['reason'] == reason)}：{reason}"
              for reason in dict.fromkeys(row['reason'] for row in missed)]
-    lines.extend(f"{row['label']} 已通知，但{ring['text']}" for row in rows if row['status'] == 'sent'
-                 for ring in row.get('rings', ()) if ring['status'] != 'confirmed')
-    if not lines:
-        return ''
-    return (f"监控「{monitor_name(job)}」{clock_text(now)} 的结果，通知机器人{'；'.join(lines)}。"
-            '你自己的通知和后续轮次不受影响，需要的话请转告。')
+    lines.extend(f"{row['label']} 已通知，但{ring['text']}" for row, ring in rings)
+    text = said == rounds and (f"监控「{monitor_name(job)}」{when}，通知机器人{'；'.join(lines)}。"
+                               '你自己的通知和后续轮次不受影响，需要的话请转告；一直这样时不逐轮提醒，恢复后告诉你一共几轮。')
+    return _tell_creator(job, attention, run_id, 'people', text, now)
 
 
 # LLM: 只认带有本轮编号的失败提醒：监控没有要求失败也加急时，排提醒的一方不会写上编号。
@@ -347,7 +411,7 @@ def outcome_text(outcome) -> str:
         parts.extend(name + row['text'] for row in rows)
     for rows in outcome['people'].values():
         for row in rows:
-            state = {'sent': '已通知', 'pending': '还没有结果'}.get(row['status'], '没有通知到')
+            state = {'sent': '已通知', 'pending': '这一轮结束时还没有发到'}.get(row['status'], '没有通知到')
             detail = '，'.join([*([row['reason']] if row.get('reason') else []), *(ring['text'] for ring in row.get('rings', ()))])
             parts.append(f"通知机器人：{row['label']} {state}" + (f'（{detail}）' if detail else ''))
     return '；'.join(parts)
@@ -386,15 +450,19 @@ class ScriptReach:
         group = self.agent.home_paths.owner_kind == 'group' and actor is not None
         return {'urgent': tuple(kinds), 'urgent_people': (actor.actor_id,) if group else ()} if kinds else {}
 
-    def queue_people(self, wanted, message, attachments) -> dict:
-        """把同一条消息转告监控名单里的人；返回放进脚本回执的一句说明。"""
+    # LLM: 脚本的消息在本轮中间发出，没有冻结重投可以补账。账写不进去时不留暗账：直接在这条消息和脚本回执里说谁没通知到。
+    # 函数用途: 把同一条消息转告监控名单里的人；返回要发的正文和放进脚本回执的一句说明。
+    def queue_people(self, wanted, message, attachments) -> tuple[str, dict]:
         if self.run is None:
-            return {'notify': '没有转告别人：notify 只在监控里有效，名单由监控设置。'}
+            return message, {'notify': '没有转告别人：notify 只在监控里有效，名单由监控设置。'}
         people, refused = _script_people(self.run, wanted)
-        queue_people(self.agent, self.run, message, notify=people, attachments=[item.name for item in attachments],
-                     key=self.key, refused=refused)
-        parts = [f"已交给通知机器人：{'、'.join(person['label'] for person in people['people'])}"] if people['people'] else []
-        return {'notify': '；'.join([*parts, *(f"没有转告 {row['label']}：{row['reason']}" for row in refused)])}
+        names = '、'.join(person['label'] for person in people['people'])
+        if not queue_people(self.agent, self.run, message, notify=people, attachments=[item.name for item in attachments],
+                            key=self.key, refused=refused):
+            missed = f"没有通知到 {names or '其他人'}：监控账暂时写不进去"
+            return f'{message}\n\n（{missed}，请自己转告。）'.strip(), {'notify': missed}
+        parts = [f'已交给通知机器人：{names}'] if names else []
+        return message, {'notify': '；'.join([*parts, *(f"没有转告 {row['label']}：{row['reason']}" for row in refused)])}
 
     def finish(self, facts) -> None:
         """主消息发完之后，记下它的加急结果，并开始转告。"""
@@ -409,6 +477,8 @@ __all__ = [
     'outcome_text',
     'ScriptReach',
     'finish_result_notice',
+    'monitor_debt',
+    'pay_frozen_debt',
     'queue_people',
     'record_rings',
     'result_ring_fields',

@@ -3424,6 +3424,7 @@ IM 多任务和公共包的新长期入口及关键文件职责（均复用原 S
 |-- agent_py_agent/tests/_monitor_reach.py # 加急和转告测试的共用环境：飞书用户、飞书群、TUI 管理员
 |-- agent_py_agent/tests/test_monitor_reach_settings.py # 加急和转告的设置、拒绝、说明文字与旧记录不变
 |-- agent_py_agent/tests/test_monitor_reach_runs.py # 哪条通知响、结果记录、失败告知、中断点与重试
+|-- agent_py_agent/tests/test_monitor_reach_debts.py # 监控账写不进去时的补写、换进程、积压与刷屏
 |-- agent_py_agent/tests/test_monitor_reach_scripts.py # 不经过模型的监控和脚本消息自带的加急、转告
 |-- agent_py_agent/tests/test_monitor_reach_end_to_end.py # 两个飞书应用的真实 HTTP 投递（本机替身）
 |-- agent_py_agent/tests/test_im_control_cards.py # 原生卡片运输、真实消息身份与 SDK/webhook 回调归一

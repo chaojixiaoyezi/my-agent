@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.backends.base import ModelResponse
 from agent_py_agent.agent.conversation.background_delivery import flush_attention
 from agent_py_agent.agent.scheduler import notice_reach
+from agent_py_agent.agent.scheduler.dispatch import _AttentionWake
 from agent_py_agent.tests._fake_feishu import fake_feishu
 from agent_py_agent.tests._monitor_reach import (
     CREATOR,
@@ -99,3 +104,83 @@ def test_a_crash_after_the_ring_leaves_one_ring_and_one_message(tmp_path, monkey
     notice_reach.send_people_notices(case.agent, job["job_id"], case.transport)
     assert len(feishu.calls) == calls and pending(case, job) == []
     assert [person["status"] for person in latest(case, job)["notice_outcomes"]["people"][""]] == ["sent", "sent"]
+
+
+# 子进程跑到指定位置就用 os._exit 直接没了，等同被强制结束：不走任何清理，只剩磁盘上的账和飞书已经收到的请求。
+KILLED_RUN = """
+import os, sys
+from pathlib import Path
+import pytest
+from agent_py_agent.agent.adapter import feishu
+from agent_py_agent.agent.conversation import background_delivery, runtime
+from agent_py_agent.agent.scheduler import notice_reach
+from agent_py_agent.tests import _monitor_reach as reach
+from agent_py_agent.tests.test_monitor_reach_end_to_end import BOTS, FULL
+
+root, base, point = sys.argv[1:]
+patch = pytest.MonkeyPatch()
+patch.setattr(feishu, "_FEIHSU_API_BASE", base)
+case = reach.reach_case(Path(root), patch, "feishu-user", bots=BOTS)
+job = reach.create(case, FULL)
+
+def die(*_args, **_kwargs):
+    os._exit(9)
+
+def die_after(function):
+    def killed(*args, **kwargs):
+        function(*args, **kwargs)
+        os._exit(9)
+    return killed
+
+module, name, killed = {
+    "before_people": (notice_reach, "queue_people", die),
+    "people_queued": (notice_reach, "queue_people", die_after(notice_reach.queue_people)),
+    "message_sent": (notice_reach, "record_rings", die),
+    "rings_recorded": (notice_reach, "record_rings", die_after(notice_reach.record_rings)),
+    "reply_frozen": (background_delivery, "_commit_background_response", die),
+    "people_sent": (notice_reach, "_settle_people", die),
+    "ledger_busy": (runtime, "_finish_scheduler_wake_claim", die),
+}[point]
+patch.setattr(module, name, killed)
+if point == "ledger_busy":
+    def busy(*_args, **_kwargs):
+        raise BlockingIOError(11, "synthetic store lock busy")
+    patch.setattr(case.repo, "update_job_attention", busy)
+reach.run_round(case, job)
+"""
+
+
+# ledger_busy：监控账一直写不进去，主通知发完、这一轮还没收口就被杀；转告只记在冻结的回复里。
+POINTS = ("before_people", "people_queued", "message_sent", "rings_recorded", "reply_frozen", "ledger_busy", "people_sent")
+
+
+@pytest.mark.parametrize("point", POINTS)
+def test_a_killed_process_rings_nobody_twice_and_forgets_nobody_on_the_books(tmp_path, monkeypatch, feishu, point):
+    """被强制结束的一轮不会重跑：已经记账的转告由下一个进程发完，已经发出和打出的不再重复，创建人听到这一轮被打断。"""
+    child = subprocess.run([sys.executable, "-c", KILLED_RUN, str(tmp_path), feishu.base, point],
+                           cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True)
+    assert child.returncode == 9, child.stderr[-3000:]
+    case = reach_case(tmp_path, monkeypatch, "feishu-user", bots=BOTS)
+    case.agent.backend.generate = lambda *_args, **_kwargs: ModelResponse(text="", backend="scheduler-test")
+    (job,), _errors = case.repo.list_jobs()
+    for step in range(2):
+        case.agent.scheduler_service.enqueue_ready_runs(now=float(job["next_run_at"]) + step)
+        case.scheduler.tick(now=float(job["next_run_at"]) + step)
+        _AttentionWake(job["job_id"]).publish(case.agent.scheduler_service)
+        case.senders.settle()
+        flush_attention(case.agent, job["job_id"])
+    findings = [(call.app, call.body["receive_id"]) for call in feishu.of("send") if "库存只剩 3 件" in call.body["content"]]
+    rings = sorted((app, how, people) for app, _message, how, _id_type, people in feishu.rings())
+    others, main = POINTS.index(point) >= POINTS.index("people_queued"), POINTS.index(point) >= POINTS.index("message_sent")
+    assert sorted(findings) == ([("cli_agent", "ou_creator")] if main else []) + (
+        [("cli_notify", "on_li"), ("cli_notify", "on_zhang")] if others else [])
+    assert rings == ([("cli_agent", "phone", ("ou_creator",))] if main else []) + (
+        [("cli_notify", "sms", ("on_li",)), ("cli_notify", "sms", ("on_zhang",))] if others else [])
+    rows, _errors = case.repo.history(job_id=job["job_id"], limit=10)
+    killed = next(row for row in rows if row["status"] == "unknown" or row["delivery_status"] == "sent")
+    told = [call for call in feishu.of("send") if "结果未确认" in json.loads(call.body["content"])["text"]]
+    # 最后一处被杀时这一轮已经正常收口，只剩转告还没记账。
+    assert (killed["status"], len(told)) == (("done", 0) if point == "people_sent" else ("unknown", 1))
+    people = killed.get("notice_outcomes", {}).get("people", {}).get("", [])
+    assert [person["status"] for person in people] == (["sent", "sent"] if others else [])
+    assert pending(case, job) == []

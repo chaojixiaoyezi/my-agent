@@ -454,7 +454,8 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
                 "created_at": time.time(), "content": freeze.content, "delivery_artifacts": list(freeze.delivery_artifacts),
                 "assistant_commentaries": list(freeze.assistant_commentaries), "evidence_refs": list(freeze.evidence_refs),
                 "message_metadata": freeze.message_metadata, "external_sent": sent,
-                "receipt_id": freeze.receipt_id, "ownership": freeze.ownership}
+                "receipt_id": freeze.receipt_id, "ownership": freeze.ownership,
+                **({"monitor_owed": freeze.monitor_owed} if freeze.monitor_owed else {})}
             try:
                 repository.record_delivery_receipt(run["run_id"], key, {**saved, "state": "sent" if sent else "pending",
                     "delivery_status": freeze.delivery_status, "external_sent": sent, "receipt_id": freeze.receipt_id,
@@ -485,7 +486,8 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
         commits.append(commit)
         saved = repository.delivery_receipts(run["run_id"], event_key=event_key).get(key, {})
         repository.record_delivery_receipt(run["run_id"], key, {**saved,
-            "state": "committed" if commit.persisted and (commit.delivery_status == "sent" or local and commit.delivery_status == "local_only")
+            "state": "committed" if commit.persisted and not commit.monitor_owed and (
+                commit.delivery_status == "sent" or local and commit.delivery_status == "local_only")
                 else "sent" if saved.get("external_sent") else "pending",
             "delivery_status": "sent" if stopped else commit.delivery_status,
             "context": _context_identity(target), "message_id": commit.message_id}, event_key=event_key)
@@ -499,7 +501,7 @@ def record_alert_delivery(delivery, request, context, content, *, record_one, op
         message_id=next((row.message_id for row in reversed(commits) if row.message_id), ""),
         commit_kind=("external_delivery" if any(row.get("delivery_status") == "sent" for row in receipts.values())
             else "canonical_transcript") if complete else "outbox_pending", transcript_route=True,
-        outbox_frozen=cached or any(row.outbox_frozen for row in commits))
+        outbox_frozen=cached or any(row.outbox_frozen for row in commits), monitor_owed=any(row.monitor_owed for row in commits))
 
 
 # LLM: 发送适配沿原 DeliveryService 协议，不另建发送出口或修改共享配置。
