@@ -716,7 +716,8 @@ class UsageSourceIndex:
                 state = {'phase': 0, 'epoch': epoch, 'stamp': self.stamps(), 'cursor': {}}
                 self._put(conn, 'epoch', epoch)
                 self._put(conn, 'complete', 0)
-            while work < limit and (deadline is None or time.monotonic() < deadline):
+            # 每片至少走一步：慢盘上光开库就可能用完本片，只看时钟会每片都停在原处。
+            while work < limit and (not work or deadline is None or time.monotonic() < deadline):
                 if state['phase'] == 2:
                     if state['stamp'] != self.stamps():
                         state = {}

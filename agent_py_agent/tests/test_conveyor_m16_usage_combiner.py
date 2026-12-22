@@ -5,6 +5,7 @@ import os
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from threading import Barrier, Event, Thread, get_ident
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -48,7 +49,23 @@ def _rows(index):
         )]
 
 
-def test_contended_submissions_leave_no_refused_projection(tmp_path, caplog):
+@pytest.fixture
+def logical_drain_clock(monkeypatch):
+    from agent_py_agent.agent.concurrency import lock_order
+    from agent_py_agent.agent.conversation import store_usage, usage_sources
+    from agent_py_agent.agent.io import readonly_sqlite, sqlite_pool
+
+    clock = SimpleNamespace(now=monotonic(), time=time.time, time_ns=time.time_ns,
+                            monotonic_ns=time.monotonic_ns, sleep=time.sleep)
+    clock.monotonic = lambda: clock.now
+    # 排空、清点与持久 I/O 同用一个逻辑绝对时钟。
+    for module in (store_usage, usage_sources, json_io, lock_order, readonly_sqlite):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(sqlite_pool, "_now", clock.monotonic)
+    return clock
+
+
+def test_contended_submissions_leave_no_refused_projection(tmp_path, caplog, logical_drain_clock):
     store = _store(tmp_path / "usage")
     index = store._source_index()
     for position in range(128):
@@ -58,19 +75,22 @@ def test_contended_submissions_leave_no_refused_projection(tmp_path, caplog):
     def submit(position):
         identifier = f"thread-{position}"
         before, token = store._begin_usage_source(identifier)
-        ready.wait(timeout=20)
+        ready.wait()
         store._refresh_usage_source(identifier, before, token)
 
     with ThreadPoolExecutor(max_workers=128) as pool, locked_json_path(index.path):
         list(pool.map(submit, range(128)))
-    _finish(index, timeout=10)
+    assert store.wait_window_sources(timeout=None)
+    _finish(index)
     assert not [record for record in caplog.records if "USAGE_SOURCE_PROJECTION_PARTIAL" in record.message]
     # 清理之后仍可能有一轮覆盖维护。取得同一索引锁再验证最终行。
     with locked_json_path(index.path, deadline_s=monotonic() + 5):
         assert len(_rows(index)) == 128
 
 
-def test_128_publishers_at_20_per_second(tmp_path, caplog, record_property):
+def test_128_publishers_leave_nothing_behind(tmp_path, caplog, record_property, logical_drain_clock):
+    # The drainer hands its backlog to maintenance after one second without progress. On the logical clock that
+    # second never passes by itself, so the publishers need no pacing: they press as hard as the machine allows.
     store = _store(tmp_path / "usage")
     index = store._source_index()
     identifiers = [f"thread-{position}" for position in range(128)]
@@ -84,7 +104,7 @@ def test_128_publishers_at_20_per_second(tmp_path, caplog, record_property):
         pytest.fail("initial source coverage did not settle")
     with index.read_connection() as connection:
         initial_generation = int(index._get(connection, "generation"))
-    # 测量投影服务速率。凭据发布的同步开销单独验证，定时环节只提交真实已存在的凭据。
+    # 测量投影服务。凭据发布的同步开销单独验证，这里只提交真实已存在的凭据。
     for position, identifier in enumerate(identifiers):
         for step in range(200):
             token = f"{position * 200 + step:032x}"
@@ -94,22 +114,16 @@ def test_128_publishers_at_20_per_second(tmp_path, caplog, record_property):
     ready = Barrier(len(identifiers), action=lambda: begun.append(monotonic()))
 
     def submit(position):
-        identifier = identifiers[position]
-        ready.wait(timeout=20)
+        ready.wait()
         for step in range(200):
-            due = begun[0] + step / 20
-            remaining = due - monotonic()
-            if remaining > 0:
-                sleep(remaining)
-            token = f"{position * 200 + step:032x}"
-            store._refresh_usage_source(identifier, before, token)
+            store._refresh_usage_source(identifiers[position], before, f"{position * 200 + step:032x}")
         return 200
 
     with ThreadPoolExecutor(max_workers=128) as pool:
         assert sum(pool.map(submit, range(128))) == 25_600
     record_property("seconds_to_submit_25600", round(monotonic() - begun[0], 4))
-    # Publisher pacing is measured separately from asynchronous settlement on a shared host.
-    assert store.wait_window_sources(timeout=60), "the shared drainer did not retire"
+    assert store.wait_window_sources(timeout=None)
+    record_property("seconds_to_settle_25600", round(monotonic() - begun[0], 4))
     _finish(index)
     assert not [record for record in caplog.records if "USAGE_SOURCE_PROJECTION_PARTIAL" in record.message]
     with locked_json_path(index.path, deadline_s=monotonic() + 5):
@@ -342,7 +356,7 @@ def test_reader_waits_for_the_drain_of_a_completed_append(tmp_path):
     assert rows == [(thread.thread_id, tuple(usage.revision(thread.thread_id)))]
 
 
-def test_back_to_back_appends_restore_coverage_with_bounded_repair(tmp_path, monkeypatch):
+def test_back_to_back_appends_restore_coverage_with_bounded_repair(tmp_path, monkeypatch, logical_drain_clock):
     from agent_py_agent.agent.conversation.usage_sources import UsageSourceIndex
 
     store = ConversationStore(tmp_path / "conversations")
@@ -369,22 +383,6 @@ def test_back_to_back_appends_restore_coverage_with_bounded_repair(tmp_path, mon
     # SQLite sidecar churn can invalidate the writer's stamp. Repair can spend only the two queued slices.
     assert len(slices) <= 2
     assert [row[0] for row in usage.window_source_plan().rows()] == [thread.thread_id]
-
-
-@pytest.fixture
-def logical_drain_clock(monkeypatch):
-    from agent_py_agent.agent.concurrency import lock_order
-    from agent_py_agent.agent.conversation import store_usage, usage_sources
-    from agent_py_agent.agent.io import readonly_sqlite, sqlite_pool
-
-    clock = SimpleNamespace(now=monotonic(), time=time.time, time_ns=time.time_ns,
-                            monotonic_ns=time.monotonic_ns, sleep=time.sleep)
-    clock.monotonic = lambda: clock.now
-    # 排空、清点与持久 I/O 同用一个逻辑绝对时钟。
-    for module in (store_usage, usage_sources, json_io, lock_order, readonly_sqlite):
-        monkeypatch.setattr(module, "time", clock)
-    monkeypatch.setattr(sqlite_pool, "_now", clock.monotonic)
-    return clock
 
 
 @pytest.mark.parametrize("first_slice", ["examines_nothing", "truncated"])
@@ -427,6 +425,34 @@ def test_repair_budget_survives_a_drain_window_that_ends_early(
     assert len(reports) >= 2 and reports[-1]["coverage"] == "complete", reports
     assert windows[1] > windows[0]
     assert limits[:2] == [16, 16 - reports[0]["sources_examined"]]
+    assert [row[0] for row in usage.window_source_plan().rows()] == [thread.thread_id]
+
+
+def test_repair_advances_when_opening_the_index_outlasts_the_window(tmp_path, monkeypatch, logical_drain_clock):
+    from agent_py_agent.agent.conversation.usage_sources import UsageSourceIndex
+
+    store = ConversationStore(tmp_path / "conversations")
+    thread = store.threads.get_or_create({"canonical_user_id": "owner", "channel": "internal"})
+    usage = store.model_usage
+    opened, reports, prepare = UsageSourceIndex.write_connection, [], UsageSourceIndex.prepare
+
+    @contextmanager
+    def slow_open(self, **options):
+        with opened(self, **options) as connection:
+            # A slow disk: opening the index alone uses up the 25 ms window of the slice.
+            logical_drain_clock.now += 0.03
+            yield connection
+
+    def observed(self, *args, **kwargs):
+        reports.append(prepare(self, *args, **kwargs))
+        return reports[-1]
+
+    monkeypatch.setattr(UsageSourceIndex, "write_connection", slow_open)
+    monkeypatch.setattr(UsageSourceIndex, "prepare", observed)
+    _append(usage, thread, "first")
+    assert usage.wait_window_sources(10)
+    # Every slice still examines something, so the writer's own repair finishes the inventory.
+    assert all(report["sources_examined"] for report in reports[:-1]), reports
     assert [row[0] for row in usage.window_source_plan().rows()] == [thread.thread_id]
 
 
