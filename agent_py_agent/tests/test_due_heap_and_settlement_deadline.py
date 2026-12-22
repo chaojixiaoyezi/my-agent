@@ -128,9 +128,11 @@ def test_settlement_retry_shares_outer_deadline_for_queue_and_busy_wait(tmp_path
     assert observed_busy_ms[1] <= 1550
 
 
-def test_begin_queued_sqlite_write_tightens_busy_timeout_after_fifo_wait(tmp_path):
+def test_begin_queued_sqlite_write_tightens_busy_timeout_after_fifo_wait(tmp_path, monkeypatch):
     """P2: begin_queued_sqlite_write 排完 FIFO 队头后，应按剩余截止时间收紧 PRAGMA busy_timeout。"""
     db_path = tmp_path / "queued_write.db"
+    now = [1000.0]
+    monkeypatch.setattr(sqlite_pool, "_now", lambda: now[0])
     conn = sqlite3.connect(db_path, isolation_level=None)
     try:
         conn.execute("PRAGMA busy_timeout=2500")
@@ -140,17 +142,20 @@ def test_begin_queued_sqlite_write_tightens_busy_timeout_after_fifo_wait(tmp_pat
 
         def hold_head():
             with sqlite_pool._CAPACITY.fifo_turn(
-                wait_key, time.monotonic() + 2.0, recovery_guard.SQLiteWriteAdmissionDeferred
+                wait_key, now[0] + 60.0, recovery_guard.SQLiteWriteAdmissionDeferred
             ):
                 entered.set()
-                release.wait(timeout=2.0)
+                release.wait()
 
         holder = threading.Thread(target=hold_head)
         holder.start()
-        assert entered.wait(timeout=1.0)
+        entered.wait()
 
         def release_later():
-            time.sleep(0.18)
+            # 写入者真的排在后面了，时钟才走 0.18 秒并让出队头。
+            while len(sqlite_pool._CAPACITY.waiters[wait_key]) < 2:
+                time.sleep(0.002)
+            now[0] += 0.18
             release.set()
 
         releaser = threading.Thread(target=release_later)
@@ -167,14 +172,13 @@ def test_begin_queued_sqlite_write_tightens_busy_timeout_after_fifo_wait(tmp_pat
                     observed_busy.append(int(self._inner.execute("PRAGMA busy_timeout").fetchone()[0]))
                 return self._inner.execute(sql, *args)
 
-        deadline = time.monotonic() + 0.32
-        sqlite_pool.begin_queued_sqlite_write(db_path, _SpyConn(conn), deadline=deadline)
+        sqlite_pool.begin_queued_sqlite_write(db_path, _SpyConn(conn), deadline=now[0] + 0.32)
         conn.rollback()
-        holder.join(timeout=2.0)
-        releaser.join(timeout=2.0)
+        holder.join()
+        releaser.join()
 
         assert len(observed_busy) == 1
-        assert observed_busy[0] <= 200
+        assert 139 <= observed_busy[0] <= 140
     finally:
         conn.close()
 
