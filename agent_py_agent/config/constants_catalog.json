@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2160,
+  "count": 2165,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -13428,6 +13428,38 @@
       "description": "Todo 收尾软提醒最多列 24 个 open id：防清单过长刷屏，超出的只给计数。"
     },
     {
+      "name": "_DIFF_COMPARE_CHARS",
+      "file": "agent_py_agent/agent/tooling/_filesystem_display.py",
+      "value": 65536,
+      "unit": "字符",
+      "category": "其它",
+      "description": "去掉首尾相同部分时每次比较的字符数。"
+    },
+    {
+      "name": "_DIFF_MAX_LINE_COUNT",
+      "file": "agent_py_agent/agent/tooling/_filesystem_display.py",
+      "value": 20000,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "measured: 12-22 6.5 万行相同的 1 MB 文件改一处，原来 120 秒没算完，现在 1.0 秒；近 200 万行的 30 MB 文件 3.1 秒。"
+    },
+    {
+      "name": "_DIFF_MAX_PAIR_COUNT",
+      "file": "agent_py_agent/agent/tooling/_filesystem_display.py",
+      "value": 5000000,
+      "unit": "个",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_DIFF_MAX_ROWS",
+      "file": "agent_py_agent/agent/tooling/_filesystem_display.py",
+      "value": 200000,
+      "unit": "行",
+      "category": "上限预算",
+      "description": "measured: 12-22 每行连同文字 369 字节，20 万行 70 MB。"
+    },
+    {
       "name": "_FIND_SNAPSHOT_MAX_BYTES",
       "file": "agent_py_agent/agent/tooling/_filesystem_find.py",
       "value": 4194304,
@@ -13522,6 +13554,14 @@
       "unit": "字符",
       "category": "上限预算",
       "description": "写文件正文最多 100 万字符：超长拒绝，防异常输入。"
+    },
+    {
+      "name": "_WHOLE_FILE_MAX_BYTES",
+      "file": "agent_py_agent/agent/tooling/_filesystem_helpers.py",
+      "value": 33554432,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "measured: 12-22 30 MB、近 200 万行的文件改一处多占 500 MB，只有一行的 205 MB；没有上限时 100 MB 日志要 1.4 GB，1 GB 的会让整个进程被系统杀掉。"
     },
     {
       "name": "_MAX_MISSING_CONTEXT_PREVIEW_CHARS",

@@ -38,6 +38,10 @@ _MAX_SEARCH_QUERY_CHARS = 4000
 _MAX_SEARCH_LINE_CHARS = 500
 # 写文件正文最多 100 万字符：超长拒绝，防异常输入。
 _MAX_WRITE_TEXT_CHARS = 1_000_000
+# 编辑、打补丁和覆盖已有文件要把原文件整份读进 Gateway，解码、替换、编码时同时有好几份；最多 32 MB，
+#   按最占内存的文字算约 500 MB。更大的文件交给工具子进程改。
+# measured: 12-22 30 MB、近 200 万行的文件改一处多占 500 MB，只有一行的 205 MB；没有上限时 100 MB 日志要 1.4 GB，1 GB 的会让整个进程被系统杀掉。
+_WHOLE_FILE_MAX_BYTES = 32 * 1024 * 1024
 # 文件查找与内容搜索共用候选及整次扫描预算，原生程序与 Python 路径都不能绕过：
 # 结果标为不完整，不能据此判定“没有匹配”；只保护单个 Gateway 不被大目录长期占住。
 _FALLBACK_SCAN_MAX_FILES = 20_000
@@ -45,6 +49,25 @@ _FALLBACK_SCAN_MAX_FILES = 20_000
 _FALLBACK_SCAN_MAX_SECONDS = 8.0
 # 文件发现命令参数允许累计的最大字节数，避免超过系统参数上限。
 _DISCOVERY_ARG_MAX_BYTES = 192 * 1024
+
+
+class FileTooLargeError(ValueError):
+    """The existing file is too large to be changed in the memory of the gateway."""
+
+
+# 函数用途: 读出要在内存里修改的整个文件；超过上限时说明多大、什么都没改、该怎么做。
+def read_whole_file(target: Path) -> bytes:
+    with target.open("rb") as handle:
+        data = handle.read(_WHOLE_FILE_MAX_BYTES + 1)
+    if len(data) > _WHOLE_FILE_MAX_BYTES:
+        raise FileTooLargeError(
+            f"文件 {target.name} 有 {target.stat().st_size / (1 << 20):.1f} MB，文件工具一次最多修改 "
+            f"{_WHOLE_FILE_MAX_BYTES >> 20} MB 的已有文件；没有改动任何内容。"
+            "请用 run_command 在子进程里改（例如 sed -i，或逐行读写的 python 脚本），或先把文件拆小；要整份换掉就先删除原文件再写。"
+        )
+    return data
+
+
 _INTERNAL_AGENT_STATUS_FILES = frozenset(
     {
         "final_report.md",
