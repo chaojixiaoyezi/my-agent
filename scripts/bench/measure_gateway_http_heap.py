@@ -5,8 +5,8 @@ import argparse
 import asyncio
 import ctypes
 import json
-import subprocess
 import struct
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -70,6 +70,11 @@ async def turn(port, seq, wave, material):
 
 
 def native_usage(pid):
+    if sys.platform == "linux":
+        facts = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines())
+        size = {key: int(facts[key].split()[0]) * 1024 for key in ("VmRSS", "VmHWM")}
+        return {"rss_bytes": size["VmRSS"], "phys_bytes": size["VmRSS"], "lifetime_peak_phys_bytes": size["VmHWM"],
+                "native_threads": int(facts["Threads"])}
     # Darwin SDK sys/resource.h:rusage_info_v4 / sys/proc_info.h:proc_taskinfo。
     lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
     ru = ctypes.create_string_buffer(16 + 35 * 8)
