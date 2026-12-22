@@ -946,9 +946,9 @@ agent_py_agent/
 |   |   |-- build_identity.py                      # 构建身份指纹与环境元数据生成
 |   |   |-- capacity_profile.py                    # S0-3 宿主容量画像（CPU/内存/NOFILE）、NOFILE 提升与 §2.2 派生值
 |   |   |-- fd_wait.py                             # S0-2 无 FD 编号上限的就绪等待（poll），替换 select.select
+|   |   |-- native_repairs.py                      # 随包的 SQLite/JSON 修复模块没有生效时拒绝启动
 |   |   |-- regex_process.py                       # 外来正则（模型给的）在可结束的子进程里执行，不进网关的 re 引擎
-|   |   |-- runtime_manifest.py                    # S0-1/S0-4 运行时清单、SQLite WAL-reset 与关文件丢锁告警、free-threaded 追踪护栏
-|   |   `-- sqlite_repair.py                       # 随包 SQLite 修复模块没有生效时拒绝启动
+|   |   `-- runtime_manifest.py                    # S0-1/S0-4 运行时清单、SQLite 与 JSON 编码器的缺陷告警、free-threaded 追踪护栏
 |   |-- conversation/
 |   |   `-- background_scheduling_view.py          # 后台调度视图与活跃任务投影
 |   |-- gateway_parts/
@@ -1002,16 +1002,17 @@ deploy/cell-template/agent_config.cell.yaml # 五键的Cell部署值，不改变
 agent_py_agent/
 `-- tests/
     |-- test_sandbox_helper.py             # SP1-W1 原生 C 沙箱启动器与预构建 Landlock FD 回归单测
-    |-- test_sqlite_repair.py              # 随包 SQLite 修复模块：钩子不退回自带库、没生效就拒绝启动和出包
+    |-- test_native_repairs.py             # 随包 SQLite/JSON 修复模块：钩子不退回自带库、没生效就拒绝启动和出包
     |-- test_shell_adaptive_demote.py      # SP1-W2 长耗时命令 1 秒自适应 nice 降权回归单测
     `-- test_private_release_installer.py  # GW-PRESETS-12 发行包安装器老机器配置升级自动迁移单测
 scripts/
 |-- build_sandbox_helper.py                # SP1-W1 编译/校验 my-agent-sandbox-helper 原生二进制构建脚本
-|-- build_sqlite_module.py                 # 把 _sqlite3 + SQLite 3.53.1 + 上游关文件丢锁修复编成随包 wheel
+|-- build_sqlite_module.py                 # 把修复过的 _sqlite3（SQLite 3.53.1）和 _json 编成随包 wheel
 |-- sqlite_module/
 |   |-- unix-close-race.patch              # 上游修复 cb28ed859d（含其竞态测试），只改 SQLite 单文件源码
-|   |-- train.py                           # 编译采样用的固定 SQL 工作量，不进 wheel
-|   `-- my_agent_sqlite/__init__.py        # 解释器启动钩子：让 import _sqlite3 指向修复后的库
+|   |-- json-dumps-race.patch              # 上游修复 gh-116738：编码时锁住正在读的 dict/list
+|   |-- train.py                           # 编译采样用的固定工作量，不进 wheel
+|   `-- my_agent_sqlite/__init__.py        # 解释器启动钩子：让 import _sqlite3 和 _json 指向修复后的库
 `-- sandbox_helper/
     `-- sandbox_helper.c                   # SP1-W1 零 Python 解释器开销的 Landlock restrict_self + rlimit + execv 原生预执行助手
 ```

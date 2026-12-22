@@ -34,8 +34,9 @@ def candidate(tmp_path):
     dist_info = site / "my_agent-0.3.0.dist-info"
     dist_info.mkdir(parents=True)
     (dist_info / "METADATA").write_text("Name: my-agent\nVersion: 0.3.0\n")
-    (site / "my_agent_sqlite-3.53.1.1.dist-info").mkdir()
-    (site / "my_agent_sqlite-3.53.1.1.dist-info/METADATA").write_text("Name: my-agent-sqlite\nVersion: 3.53.1.1\n")
+    (site / "my_agent_sqlite").mkdir()
+    for name in ("_sqlite3", "_json"):
+        (site / f"my_agent_sqlite/{name}.cpython-314t-darwin.so").write_bytes(b"library")
     old_sha = "a" * 40
     (dist_info / "my-agent-release.json").write_text(json.dumps({"commit": old_sha, "git_sha": old_sha}))
     (runtime / "my-agent-release.json").write_text(json.dumps({"commit": "b" * 40, "git_sha": "c" * 40}))
@@ -144,16 +145,16 @@ def test_sync_checks_frozen_commit_against_both_installed_stamps(candidate, stal
     assert "Processing my_agent wheel" in invocation.stderr
 
 
-def test_sync_refuses_a_candidate_without_the_sqlite_repair(candidate):
+@pytest.mark.parametrize("missing", ["_sqlite3", "_json"])
+def test_sync_refuses_a_candidate_without_the_repaired_modules(candidate, missing):
     repo, runtime, _, env, _ = candidate
-    (runtime / "lib/site-packages/my_agent_sqlite-3.53.1.1.dist-info/METADATA").unlink()
-    (runtime / "lib/site-packages/my_agent_sqlite-3.53.1.1.dist-info").rmdir()
+    (runtime / f"lib/site-packages/my_agent_sqlite/{missing}.cpython-314t-darwin.so").unlink()
     before = (runtime / "my-agent-release.json").read_bytes()
     invocation = subprocess.run(
         ["bash", str(_SYNC), str(runtime), str(repo)], env=env, text=True, capture_output=True, timeout=30,
     )
     assert invocation.returncode == 1 and invocation.stdout == ""
-    assert "没有装 SQLite 修复模块" in invocation.stderr
+    assert "没有装 SQLite/JSON 修复模块" in invocation.stderr
     assert (runtime / "my-agent-release.json").read_bytes() == before
 
 
