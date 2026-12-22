@@ -212,6 +212,7 @@ def test_a_second_worker_during_the_call_does_not_ring_the_same_kind(tmp_path, f
     assert first.urgent == OK
     assert [(row.kind, row.status) for row in seen['second'].urgent] == [('app', 'unknown'), ('phone', 'confirmed')]
     assert [ring[2] for ring in feishu.rings()] == ['app', 'phone'] and len(_sent_messages(feishu)) == 1
+    assert not list(tmp_path.glob('**/channel-delivery/pending/*'))
 
 
 def test_a_hanging_call_does_not_hold_the_message_record_or_other_deliveries(tmp_path, feishu):
@@ -308,6 +309,7 @@ def test_two_processes_resuming_the_same_record_together_ring_each_kind_once(tmp
         thread.join(60)
     assert sorted(ring[2] for ring in feishu.rings()) == ['app', 'phone'] and len(_sent_messages(feishu)) == 1
     assert [status for status, _ in results] == ['sent', 'sent']
+    assert not list(tmp_path.glob('**/channel-delivery/pending/*'))
     # 每种方式至少有一方拿到真实答复，另一方最多说"没有答复"，不会说错。
     for index, kind in enumerate(('app', 'phone')):
         told = {rows[index][1] for _, rows in results}

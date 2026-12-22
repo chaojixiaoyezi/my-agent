@@ -1213,15 +1213,17 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
     def _record_urgent(self, stable_id: str, outcome: UrgentOutcome, *, claim: bool) -> dict | None:
         path = self._sent_path(stable_id)
         with terminal_json_path(self._pending_path(stable_id)) as cleanup:
-            cleanup()
             receipt = json.loads(path.read_text(encoding="utf-8"))
             facts = receipt.get("urgent", {})
-            if claim and outcome.kind in facts:
-                return facts[outcome.kind]
-            receipt["urgent"] = {**facts, outcome.kind: asdict(outcome)}
-            _atomic_write_json(path, receipt)
-            _sync_parent_directory(path)
-            return None
+            taken = facts.get(outcome.kind) if claim else None
+            if taken is None:
+                receipt["urgent"] = {**facts, outcome.kind: asdict(outcome)}
+                _atomic_write_json(path, receipt)
+                _sync_parent_directory(path)
+            if taken is not None or not claim:
+                # 占下之后马上还要回来记答复，锁文件留到那时再清，免得同时续收的几方反复换锁。
+                cleanup()
+            return taken
 
     # LLM: All workers share this store's cursor/deadline; disk-failed markers never enter retirement.
     # 函数用途: 每拍有限清理七天前的持久回执及其内存去重标记。
