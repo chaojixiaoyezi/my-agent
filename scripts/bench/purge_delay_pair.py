@@ -52,7 +52,8 @@ def facts(label):
         end = phase(n, label)[-1]
         print(json.dumps({"arm": n, "at": label, "rss_mib": use["rss_bytes"] >> 20, "peak_mib": use["lifetime_peak_phys_bytes"] >> 20,
                           "threads": use["native_threads"], "cpu_s": cpu_seconds(kid.pid),
-                          "answers": end["rate"]["stream_ready_counts"].get("sse_finished", 0), "turns": end["states"].get("done", 0)}), flush=True)
+                          "answers": end["rate"]["stream_ready_counts"].get("sse_finished", 0), "turns": end["states"].get("done", 0),
+                          "states": end["states"], "accepted": end.get("accept"), "stream": end["rate"]["stream_ready_counts"]}), flush=True)
 
 
 out.mkdir(parents=True)
@@ -68,7 +69,7 @@ try:
                "NO_PROXY": "127.0.0.1,localhost", "LC_ALL": "C.UTF-8", "TZ": "UTC", "PYTHONDONTWRITEBYTECODE": "1", "MIMALLOC_PURGE_DELAY": ms}
         apply_gateway_allocator_defaults(env)
         argv = [sys.executable, "-X", "gil=0", "-m", "scripts.bench.live_gateway_heap_soak", "--closed-loop-rate", "--shape", "large-db", "--wide-file-reads",
-                "--windows", windows, "--stage-seconds", load, "--idle-stage-seconds", idle, "--paired-port", str(36431 + i), "--delay-seed", "759"]
+                "--windows", windows, "--stage-seconds", load, "--idle-stage-seconds", idle, "--paired-port", str(int(os.environ.get("PAIR_PORT", "36431")) + i), "--delay-seed", "759"]
         kids[name] = subprocess.Popen(argv, cwd=tree, env=env, stdin=subprocess.DEVNULL, stdout=(lab / "cli-private.log").open("xb"), stderr=subprocess.STDOUT)
     wait("ready", 240)
     print("READY", os.cpu_count(), "cores load", os.getloadavg(), flush=True)
