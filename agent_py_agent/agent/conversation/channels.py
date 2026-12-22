@@ -320,6 +320,11 @@ class UrgentOutcome:
 _URGENT_WORDS = {"app": ("应用内加急", "发"), "sms": ("短信加急", "发"), "phone": ("电话加急", "打")}
 
 
+# 函数用途: 列出加急方式的叫法，例如“短信加急、电话加急”。
+def urgent_names(kinds) -> str:
+    return "、".join(_URGENT_WORDS[kind][0] for kind in kinds)
+
+
 # 函数用途: 把一种加急方式的结果写成一句中文，工具结果和任务运行记录共用；不含收件人编号。
 def urgent_outcome_text(outcome: UrgentOutcome) -> str:
     name, verb = _URGENT_WORDS[outcome.kind]
@@ -492,6 +497,7 @@ __all__ = [
     "ReplyEnvelope",
     "URGENT_KINDS",
     "UrgentOutcome",
+    "urgent_names",
     "urgent_outcome_text",
     "urgent_reason_text",
     "LOCAL_PRIVATE_CHANNELS",

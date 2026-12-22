@@ -6,17 +6,10 @@ from __future__ import annotations
 import re
 
 from ..contracts.delivery_schema import DELIVERY_EXTRA_FIELDS
-from ..conversation.channels import URGENT_KINDS, supports_transcript_delivery
+from ..conversation.channels import URGENT_KINDS, supports_transcript_delivery, urgent_names
 from ..delivery.registry import NOTIFY_CHANNEL
 from .delivery_policy import available_delivery_targets, verified_target_row
 from .schedule import ScheduleValidationError
-
-_KIND_TEXT = {'app': '应用内', 'sms': '短信', 'phone': '电话'}
-
-
-def urgent_text(kinds) -> str:
-    """把加急方式写成一句人话，例如“短信、电话加急”。"""
-    return '、'.join(_KIND_TEXT[kind] for kind in kinds) + '加急'
 
 
 def extras_from_params(params) -> dict:
@@ -75,7 +68,7 @@ def _merged_notify(agent, raw, current):
     if not allowed:
         raise ScheduleValidationError(f'现在不能用通知机器人通知别人，设置没有保存：{reason}')
     if missing := _unsupported(agent, (NOTIFY_CHANNEL,), urgent):
-        raise ScheduleValidationError(f'通知机器人不支持{urgent_text(missing)}，设置没有保存。')
+        raise ScheduleValidationError(f'通知机器人不支持{urgent_names(missing)}，设置没有保存。')
     people = _people(agent, list(dict.fromkeys(ref.strip() for ref in refs)), current.get('people', ()))
     return {'people': people, **({'urgent': urgent} if urgent else {})}
 
@@ -103,7 +96,7 @@ def _people(agent, refs, current) -> list[dict]:
 def ref_text(refs, ref) -> str:
     digits = re.sub(r'\D', '', ref)
     hint = (f'（尾号 {digits[-4:]}）' if len(digits) >= 7 else '（邮箱）' if '@' in ref[1:]
-            else '' if ref.startswith(('ou_', 'on_', '@ou_')) else f'（{ref}）')
+            else '' if re.search(r'\bo[un]_\w', ref) else f'（{ref}）')
     return f'第 {refs.index(ref) + 1} 个{hint}'
 
 
@@ -127,7 +120,7 @@ def require_ringable(agent, delivery, job, kinds, *, asked) -> None:
         return
     if missing := _unsupported(agent, _notice_channels(agent, delivery, job), kinds):
         raise ScheduleValidationError(
-            f'这个监控的通知发到的地方不支持{urgent_text(missing)}（本机 TUI 会话不能加急），设置没有保存。'
+            f'这个监控的通知发到的地方不支持{urgent_names(missing)}（本机 TUI 会话不能加急），设置没有保存。'
             '可以先用 delivery_targets 查到已绑定的飞书目标，改成 mode=bound 发到飞书；'
             '或用 delivery.notify 让通知机器人通知并加急；不加急请填 urgent=[]。')
     if agent.home_paths.owner_kind == 'group' and not (job.get('creator') or {}).get('actor_id'):
@@ -171,7 +164,7 @@ def _visible_notify(notify) -> dict:
 
 def _notify_text(notify) -> str:
     names = '、'.join(person['label'] for person in notify['people'])
-    return names + (f"（{urgent_text(notify['urgent'])}）" if notify.get('urgent') else '')
+    return names + (f"（{urgent_names(notify['urgent'])}）" if notify.get('urgent') else '')
 
 
 def extras_text(job) -> str:
@@ -183,7 +176,7 @@ def extras_text(job) -> str:
     silent = mode in {'local', 'none'}
     main = '本人只留档' if silent else '发回原会话' if mode == 'origin' else '发到选定的目标'
     if kinds:
-        main += (f'，不加急（设置的{urgent_text(kinds)}在恢复通知后生效）' if silent else f'并{urgent_text(kinds)}'
+        main += (f'，不加急（设置的{urgent_names(kinds)}在恢复通知后生效）' if silent else f'并{urgent_names(kinds)}'
                  + ('（打给监控创建人）' if (job.get('owner') or {}).get('kind') == 'group' else ''))
     parts = [main]
     if notify:
@@ -201,7 +194,7 @@ def run_extras_prompt(run) -> str:
         return ''
     facts = []
     if extras.get('urgent') and run['delivery']['mode'] not in {'local', 'none'}:
-        facts.append(f"由系统发出并{urgent_text(extras['urgent'])}")
+        facts.append(f"由系统发出并{urgent_names(extras['urgent'])}")
     if notify := extras.get('notify'):
         facts.append(f'由通知机器人同时发给 {_notify_text(notify)}')
     if not facts:
@@ -217,6 +210,5 @@ __all__ = [
     'ref_text',
     'require_ringable',
     'run_extras_prompt',
-    'urgent_text',
     'visible_delivery',
 ]

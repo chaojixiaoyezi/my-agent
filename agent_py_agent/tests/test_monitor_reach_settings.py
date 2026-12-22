@@ -65,12 +65,13 @@ def test_phone_numbers_and_mails_are_never_stored_or_shown(tmp_path, monkeypatch
 def test_unknown_people_refuse_the_whole_creation_with_every_reason(tmp_path, monkeypatch, owner):
     case = reach_case(tmp_path, monkeypatch, owner)
     outcome, payload = schedule(case, "create", delivery={
-        **case.delivery, "notify": {"people": [PHONE, "13900005678", "nobody@example.com", "@赵六", "ou_1234567890123"]}})
+        **case.delivery, "notify": {"people": [PHONE, "13900005678", "nobody@example.com", "@赵六", "ou_abcdef", "赵六 ou_abcdef"]}})
     assert not outcome.ok and case.repo.list_jobs()[0] == []
     message = json.dumps(payload, ensure_ascii=False)
-    for part in ("第 2 个（尾号 5678）：查不到这个人", "第 3 个（邮箱）：查不到这个人", "第 4 个（@赵六）：查不到这个人", "设置没有保存"):
+    for part in ("第 2 个（尾号 5678）：查不到这个人", "第 3 个（邮箱）：查不到这个人", "第 4 个（@赵六）：查不到这个人",
+                 "第 5 个：查不到这个人", "第 6 个：查不到这个人", "设置没有保存"):
         assert part in message, message
-    assert not [secret for secret in ("13900005678", "nobody@example.com", "ou_1234567890123", "尾号 1234") if secret in message]
+    assert not [secret for secret in ("13900005678", "nobody@example.com", "ou_abcdef", "尾号 1234") if secret in message]
 
 
 @pytest.mark.parametrize("owner", OWNERS)
