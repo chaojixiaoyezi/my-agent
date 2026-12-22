@@ -227,6 +227,7 @@ def _connect(
         note_projection_write,
         private_projection_connection,
         set_aside_damaged_projection,
+        settle_projection_conflict,
         structurally_damaged,
     )
 
@@ -236,8 +237,13 @@ def _connect(
         if _hot_identity(path) is None:
             yield None
             return
-        with readonly_sqlite_connection(path, timeout=wait, deadline=read_deadline, stable_wal_snapshot=True) as conn:
-            yield conn if _ledger_ready(conn) else None
+        try:
+            with readonly_sqlite_connection(path, timeout=wait, deadline=read_deadline, stable_wal_snapshot=True) as conn:
+                yield conn if _ledger_ready(conn) else None
+        except ProjectionReadUnavailableError as error:
+            if error.reason == "recovery_pending":
+                settle_projection_conflict(path)
+            raise
         return
     try:
         path.lstat()

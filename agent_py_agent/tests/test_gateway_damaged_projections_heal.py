@@ -17,7 +17,10 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
-from agent_py_agent.agent.runtime_db.recovery_guard import request_runtime_db_recovery
+from agent_py_agent.agent.runtime_db.recovery_guard import (
+    request_runtime_db_recovery,
+    runtime_db_recovery_pending,
+)
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
 DAMAGE = pytest.mark.parametrize("damage", [
@@ -148,3 +151,15 @@ def test_running_delivery_finds_every_reply_again_after_a_conflict(tmp_path):
         store.maintain_pending()
 
     assert {reply.request_id for reply in store.pending()} == {"before", "after"}
+
+
+def test_inbox_ledger_is_checked_again_after_a_conflict(paths):
+    _ask(paths, "ask-1", OwnerIdentity.local_main())
+    ledger = inbox_fairness._ledger(paths)
+    request_runtime_db_recovery(ledger, reason="connection_generation_conflict")
+
+    assert inbox_fairness.reconcile_gateway_inbox(paths, limit=8, slice_ms=50) is None
+    assert not runtime_db_recovery_pending(ledger)
+
+    assert _ask(paths, "ask-2", OwnerIdentity.provider_user("feishu", "ou_a")).is_file()
+    assert inbox_fairness.reconcile_gateway_inbox(paths, limit=8, slice_ms=50) > 0

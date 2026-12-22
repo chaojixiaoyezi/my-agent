@@ -365,10 +365,8 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
             ) as db:
                 yield db
         except ProjectionReadUnavailableError as error:
-            # 不少读口失败后不会再走到写口，所以读口也要收尾，本次仍按原错误拒绝。
-            if error.reason == "recovery_pending" and _self_healed_intent(path):
-                with _projection_directory(path) as (parent_fd, _), locked_json_path(path, blocking=False):
-                    _heal_projection_conflict(path, parent_fd)
+            if error.reason == "recovery_pending":
+                settle_projection_conflict(path)
             raise
         except sqlite3.DatabaseError as error:
             if structurally_damaged(error):
@@ -522,6 +520,13 @@ def _self_healed_intent(path: Path) -> str | None:
         if runtime_db_recovery_requested_for(path, reason):
             return reason
     return None
+
+
+def settle_projection_conflict(path: Path) -> None:
+    """因恢复意图读不到投影时调用。不少读口失败后不会再走到写口，所以读口也收尾；本次仍由调用方按原错误拒绝。"""
+    if _self_healed_intent(path):
+        with _projection_directory(path) as (parent_fd, _), locked_json_path(path, blocking=False):
+            _heal_projection_conflict(path, parent_fd)
 
 
 def _heal_projection_conflict(path: Path, parent_fd: int | None) -> None:
