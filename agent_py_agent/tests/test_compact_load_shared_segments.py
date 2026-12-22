@@ -1,8 +1,9 @@
 # 同一 owner 的全部会话（TUI 多窗口、飞书群里的多个话题、子代理）共写一个 Compact 段库。段库用回滚日志，提交时独占
 #   索引直到落盘，读者只能忙等。这里约束压缩写入和会话加载碰这把锁的次数；一律数真实文件或真实连接，不断言耗时。
-# 模块用途: 回归 compact_load 在同 owner 并发压缩下的等待。
+# 模块用途: 回归 compact_load 在同 owner 并发压缩下的等待，并用不经产品选择器的逐行重放核对模型历史逐字节不变。
 from __future__ import annotations
 
+import json
 import random
 import sqlite3
 from contextlib import closing, contextmanager
@@ -15,8 +16,13 @@ from agent_py_agent.agent.conversation import compact_checkpoint as checkpoints
 from agent_py_agent.agent.conversation import store_io
 from agent_py_agent.agent.conversation.compact_index_lifecycle import index_transaction
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
+from agent_py_agent.agent.conversation.history_projection import history_row_selected
 from agent_py_agent.agent.conversation.immutable_node_store import ImmutableNodeStore
-from agent_py_agent.agent.conversation.models import ConversationCompactCommit
+from agent_py_agent.agent.conversation.message_replay import message_rows_iterator
+from agent_py_agent.agent.conversation.models import ConversationCompactCommit, MessageLogEntry
+from agent_py_agent.agent.conversation.native_history import (
+    iter_provider_history_messages_from_rows,
+)
 from agent_py_agent.tests.test_compact_load_incremental_cache_perf import (
     _LAYOUTS,
     _append_rows,
@@ -102,6 +108,25 @@ def test_replaced_segment_store_still_drops_the_verified_load(windows):
     assert len(healed.result[1]) == 46
 
 
+def test_first_load_reads_only_what_the_sealed_head_does_not_carry(windows, monkeypatch):
+    case = windows('mine', generations=3, rows=20)
+    opened, real = [], store_io._database
+
+    @contextmanager
+    def counted(root, name=store_io._INDEX, **options):
+        opened.append(name)
+        with real(root, name, **options) as db:
+            yield db
+
+    monkeypatch.setattr(store_io, '_database', counted)
+    monkeypatch.setattr(checkpoints, '_database', counted)
+    loaded = _gateway_load(case, 'req-first')
+    assert loaded.timing['compact_cache_mode'] == 'fill'
+    # 只剩两次：选中检查点的操作证据，和热文件的覆盖证明。覆盖 ID 全在封印窗口里，头部就是最新一代，都不必再查。
+    assert opened.count(store_io._INDEX) == 2, opened
+    assert _signature(loaded.result) == _signature(_uncached_load(case, 'req-first', base_reader=True).result)
+
+
 def test_one_compaction_commits_the_shared_index_four_times(windows):
     case = windows('mine', generations=2, rows=20, tail=0)
     rows = _append_rows(case, [_row(case.thread_id, 'next', index, random.Random(2)) for index in range(20)])
@@ -166,3 +191,57 @@ def test_legacy_node_store_registers_without_holding_the_shared_index(windows):
     rows = _append_rows(case, [_row(case.thread_id, 'next', index, random.Random(4)) for index in range(4)])
     assert _commit_generation(case, rows, 200).compact_generation == 2
     assert _gateway_load(case, 'req-after').result[5].view.generation == 2
+
+
+def _stopped_turn(case, label):
+    """用户中途停止的一轮：用户行已写入，助手行只有半截正文和一次没有结果的工具调用。"""
+    request_id = f'req-{label}'
+    metadata = {'gateway_request_id': request_id, 'conversation_request_id': request_id}
+    case.store.messages.append({'thread_id': case.thread_id, 'role': 'user', 'content': f'做一半 {label}', 'metadata': metadata})
+    case.store.messages.append({
+        'thread_id': case.thread_id, 'role': 'assistant', 'content': '我先看一下',
+        'metadata': {**metadata, 'turn_end_reason': 'aborted', 'canonical_native_messages': {
+            'schema': 'conversation_native_messages.v1', 'messages': [
+                {'role': 'assistant', 'content': [{'type': 'text', 'text': '我先看一下'}]}]}},
+    })
+
+
+def _history(name, windows):
+    case = windows(name, **{
+        'plain': {'tail': 0}, 'tool_results': {'tail': 24}, 'stopped': {'tail': 4},
+        'compacted': {'generations': 3, 'rows': 20}, 'long_compacted': {'generations': 3, 'rows': 120},
+    }[name])
+    if name == 'plain':
+        for index in range(4):
+            _append_turn(case, f'plain{index}')
+    if name == 'stopped':
+        _stopped_turn(case, 'halted')
+    return case
+
+
+def _plain_replay(case, request_id):
+    """不经产品的选择器和索引：逐行读原账本，去掉各代检查点封印的来源行和本请求自己的行。"""
+    thread = case.store.threads.require(case.thread_id)
+    covered = {identity for row in checkpoints.committed_compact_checkpoint_chain(case.agent, thread)
+               for identity in row['source_message_ids']}
+    path = case.store.storage.message_path(case.thread_id)
+    rows = [MessageLogEntry.from_dict(json.loads(line)) for line in path.read_bytes().splitlines()]
+    return [row for row in rows if row.message_id not in covered and history_row_selected(row, current_request_id=request_id)]
+
+
+@pytest.mark.parametrize('name', ['plain', 'tool_results', 'stopped', 'compacted', 'long_compacted'])
+def test_model_history_is_the_plain_replay_on_every_load_path(windows, name):
+    case = _history(name, windows)
+
+    def check(request_id):
+        loaded = _gateway_load(case, request_id)
+        plain = _plain_replay(case, request_id)
+        with message_rows_iterator(loaded.result[1]) as rows:
+            assert [row.to_dict() for row in rows] == [row.to_dict() for row in plain] != []
+        wire, expected = (json.dumps(list(iter_provider_history_messages_from_rows(items)), ensure_ascii=False)
+                          for items in (loaded.result[1], plain))
+        assert wire == expected
+        return loaded.timing['compact_cache_mode']
+
+    assert [check('req-first'), check('req-first')] == ['fill', 'hit']
+    assert [check(_append_turn(case, 'later', assistant=True)), check('req-after')] == ['delta', 'hit']

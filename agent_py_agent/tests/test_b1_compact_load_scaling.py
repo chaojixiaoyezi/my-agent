@@ -19,8 +19,11 @@ from agent_py_agent.agent.conversation.models import ConversationCompactCommit
 from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 
-# 每代真实提交覆盖的消息行数；N=200 时累计覆盖超过 256 行近期窗口，窗口外覆盖行只能查封印索引。
+# N=200 一侧每代覆盖的消息行数。两侧累计覆盖都超过 256 行近期窗口，窗口外覆盖行只能查封印索引：窗口装得下全部覆盖时
+#   加载本来就不查索引，拿它作对比量不出随代次的增长。
 _ROWS_PER_GENERATION_COUNT = 2
+# N=10 一侧每代覆盖的消息行数。
+_FEW_GENERATIONS_ROWS_COUNT = 30
 # 最后一代之后追加、尚未压缩的热尾行数。
 _TAIL_ROWS_COUNT = 20
 
@@ -90,10 +93,10 @@ def _commit_generation_in_scope(case, rows):
 
 
 # 函数用途: 构造 N 代已提交 Compact 加固定未压缩热尾，返回已覆盖行 ID 与尾行 ID。
-def _build(case, generations):
+def _build(case, generations, rows_per_generation=_ROWS_PER_GENERATION_COUNT):
     covered = []
     for generation in range(generations):
-        rows = [_append(case, f'{generation}-{row}') for row in range(_ROWS_PER_GENERATION_COUNT)]
+        rows = [_append(case, f'{generation}-{row}') for row in range(rows_per_generation)]
         _commit_generation(case, rows)
         covered.extend(row.message_id for row in rows)
     return covered, [_append(case, f'tail-{row}').message_id for row in range(_TAIL_ROWS_COUNT)]
@@ -140,15 +143,16 @@ def _measure_load(case, monkeypatch):
 @pytest.mark.timeout(240)
 def test_compact_load_work_does_not_grow_with_compact_generations(tmp_path, monkeypatch):
     small, large = _case(tmp_path / 'n10'), _case(tmp_path / 'n200')
-    _, small_tail = _build(small, 10)
+    small_covered, small_tail = _build(small, 10, _FEW_GENERATIONS_ROWS_COUNT)
     large_covered, large_tail = _build(large, 200)
     first = _measure_load(small, monkeypatch)
     second = _measure_load(large, monkeypatch)
-    for case, measured, generations, tail in ((small, first, 10, small_tail), (large, second, 200, large_tail)):
+    for case, measured, generations, covered, tail in ((small, first, 10, small_covered, small_tail),
+                                                       (large, second, 200, large_covered, large_tail)):
         assert case.store.threads.require(case.thread_id).compact_generation == generations
         view = measured.source.compact_context.view
         assert view.generation == generations
-        assert len(view.source_message_ids) == generations * _ROWS_PER_GENERATION_COUNT
+        assert len(view.source_message_ids) == len(covered) > 256
         assert [row.message_id for row in measured.source.messages] == tail
     coverage = second.source.compact_context.view.source_message_ids
     candidates = [*large_covered[:10], *large_covered[-10:], *large_tail[:5], 'missing-id', 7]

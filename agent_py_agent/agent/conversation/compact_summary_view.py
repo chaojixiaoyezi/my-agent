@@ -420,6 +420,8 @@ class _IndexedMessageCoverage(Set):
         self.recent_set = frozenset(self.recent)
         self.index, self.reference, self.count = coverage_index(index), reference, count
         self.checkpoint_id, self.lineage = checkpoint_id, lineage
+        # 总数与窗口同在一份封印里：窗口装得下全部覆盖时，窗口外就是未覆盖，不必再查根。
+        self.complete = count <= len(self.recent_set)
 
     # LLM: ABC的显式并/差集结果是独立值集合，不能以单个iterable误调用需要封印根参数的领域构造器。
     # 函数用途: 保持标准Set结果工厂兼容；只有显式全集运算允许物化历史，热交集仍走候选查询。
@@ -433,12 +435,12 @@ class _IndexedMessageCoverage(Set):
         return bool(checkpoint_id) and (checkpoint_id == self.checkpoint_id or
                                        self.index.get(self.lineage, checkpoint_id) is True)
 
-    # LLM: 阴性必须查询精确根，不把窗口外历史误当未覆盖。
+    # LLM: 窗口不完整时，阴性必须查询精确根，不把窗口外历史误当未覆盖。
     # 函数用途: 以固定深度验证一个消息ID。
     def __contains__(self, identity):
         if identity in self.recent_set:
             return True
-        return isinstance(identity, str) and self.index.get(self.reference, identity) is True
+        return not self.complete and isinstance(identity, str) and self.index.get(self.reference, identity) is True
 
     # LLM: 计数随根封印，不通过枚举计算。
     # 函数用途: 返回精确覆盖数量。
@@ -467,7 +469,7 @@ class _IndexedMessageCoverage(Set):
     # 函数用途: 带取消检查地批量判定候选ID中已被覆盖的子集。
     def covered_subset(self, candidates, *, check_cancelled=None):
         candidates = tuple(candidates)
-        misses = [item for item in candidates if isinstance(item, str) and item not in self.recent_set]
+        misses = [item for item in candidates if isinstance(item, str) and item not in self.recent_set and not self.complete]
         found = self.index.get_many(self.reference, misses, check_cancelled=check_cancelled) if misses else {}
         return frozenset(item for item in candidates
                          if (found[item] is True if item in found else item in self))
@@ -586,9 +588,9 @@ def _carried_selected_row(agent, head, scope, index, timeline):
     from .compact_checkpoint import _scope_key, _timeline_key
 
     meta = head['carried_view']
-    candidates = []
     if scope_can_inherit(scope, _checkpoint_scope(head), head['created_at']):
-        candidates.append(head)
+        return head  # 目录只登记更早的代次，头部适用时必是最新一代
+    candidates = []
     descriptor = index.get(meta['scope_heads'], _scope_key(scope))
     if descriptor is not None:
         candidates.append(_carried_descriptor_row(agent, head, descriptor))
