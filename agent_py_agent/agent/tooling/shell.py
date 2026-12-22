@@ -92,6 +92,7 @@ from .process_output_capture import ProcessOutputCapture
 from .process_registry import (
     BackgroundProcess,
     ProcessTerminationReceipt,
+    _process_instance_terminated,
     capture_process_birth_token,
     finish_foreground_process,
     process_registry,
@@ -104,7 +105,7 @@ from .process_scope import (
     exact_process_read_scope,
     process_access_scope,
 )
-from .process_session_store import process_session_store_root
+from .process_session_store import ProcessSessionStore, process_session_store_root
 from .sandbox import SandboxUnavailable, prune_transient_bwrap_sidecar_mounts
 from .shell_syntax import contains_unmanaged_background_operator
 from .write_boundary import SandboxWriteProtection
@@ -613,6 +614,9 @@ _MAX_BG_LOG_BYTES = (
 BACKGROUND_DEFAULT_HOURS = 2
 # 后台命令最长运行小时数上限：用户明确要更久时也不超过它。
 BACKGROUND_MAX_HOURS = 72
+# 一个用户同时在跑的后台命令上限，与终端会话的 32 个同数：每条都要一个常驻宿主进程，不设上限时模型一次回答就能占满整台机器。
+# measured: 12-22 Linux 上每条 39 MB；一次回答里的 200 条全部启动，79 条时已占 3.1 GB，200 条约 7.8 GB。
+_MAX_BACKGROUND_COMMAND_COUNT = 32
 # 进程管道排空超时 2 秒：收尾时防止子进程输出把管道堵死。
 _PROCESS_PIPE_DRAIN_SECONDS = 2.0
 # EOF后的退出复探从2ms指数退避到50ms，既不盲等短命令，也不忙轮询长存活父进程。
@@ -1686,6 +1690,10 @@ class ShellTool(BaseTool):
             validate_launch_owner_scopes(access_scope, execution_scope)
             if launch_deadline is not None and launch_deadline - time.monotonic() <= 0:
                 return _tool_deadline_exceeded_outcome(self.model_spec.name)
+            session_root = process_session_store_root(self.workspace_root, access_scope.owner_home)
+            running = _running_background_command_count(session_root)
+            if running >= _MAX_BACKGROUND_COMMAND_COUNT:
+                return _background_limit_outcome(self.model_spec.name, running)
             egress = _sandbox_network_plan(self)
             try:
                 egress.provision_netns()
@@ -1709,7 +1717,6 @@ class ShellTool(BaseTool):
                                             **({"sandbox_factory": self.sandbox_factory} if self.sandbox_factory is not None else {}))
             jobs_dir = self.workspace_root / ".background_jobs"
             ensure_private_dir(jobs_dir)
-            session_root = process_session_store_root(self.workspace_root, access_scope.owner_home)
             # 日志与持久执行身份同属宿主权威目录，外部工作区不能使只读观察越过 owner 边界。
             log_dir = session_root / ".background_jobs"
             ensure_private_dir(log_dir)
@@ -2627,6 +2634,28 @@ def _tool_deadline_exceeded_outcome(tool_name: str) -> ToolHandlerOutcome:
         error_code="TOOL_TIMEOUT",
         effect_outcome="not_started",
         result_envelope={"process": {"status": "not_started", "reason": "deadline_exceeded"}},
+    )
+
+
+# LLM: 只数宿主进程此刻确实活着的命令；机器重启后留下的旧记录和插件 MCP 服务不占名额。记录读不出时不在这里拦，
+#   随后的预留走同一个 Store，会报它自己的错误。
+# 函数用途: 返回这个用户正在运行的后台命令条数。
+def _running_background_command_count(store_root: Path) -> int:
+    records, _errors = ProcessSessionStore(store_root).list_records(active_only=True)
+    return sum(record["status"] == "running" and record.get("activation_scope") is None
+               and not _process_instance_terminated(record["pid"], record["pid_birth_token"]) for record in records)
+
+
+# 函数用途: 告诉模型后台命令已到上限、为什么有上限、怎样腾出名额；没有启动任何进程。
+def _background_limit_outcome(tool_name: str, running: int) -> ToolHandlerOutcome:
+    return ToolHandlerOutcome(
+        tool_name, False,
+        f"后台命令未启动：这个用户已有 {running} 条后台命令在运行，上限是 {_MAX_BACKGROUND_COMMAND_COUNT} 条。每条后台命令都常驻一个进程，"
+        "不限条数会占满整台机器的内存，影响所有用户。请先用 process_session(action='list') 查看，用 "
+        "process_session(action='stop', session_id=...) 停掉不再需要的；或把多件事写进一个脚本，用一条后台命令运行。",
+        error_code="BACKGROUND_COMMAND_LIMIT", effect_outcome="not_started",
+        result_envelope={"process": {"status": "not_started", "reason": "background_command_limit",
+                                     "running": running, "limit": _MAX_BACKGROUND_COMMAND_COUNT}},
     )
 
 

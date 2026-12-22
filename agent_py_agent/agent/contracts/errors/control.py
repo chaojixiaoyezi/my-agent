@@ -870,6 +870,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
     ),
     error_entry(
+        "BACKGROUND_COMMAND_LIMIT", "tool",
+        RecoveryAction.CHANGE_STRATEGY,
+        "这个用户同时运行的后台命令已到上限，本次没有启动；先停掉不再需要的，或把多件事合并到一条后台命令里。",
+    ),
+    error_entry(
         "BACKGROUND_SESSION_ATTACH_UNCONFIRMED", "tool",
         RecoveryAction.MANUAL_REVIEW,
         "后台命令已交接给持久会话，但登记或查询这一会话失败；用返回的 session_id 查看进程状态，不要重新启动同一命令。",
