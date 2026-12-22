@@ -231,7 +231,8 @@ def test_twenty_monitors_whose_first_close_is_refused_all_go_on(tmp_path, monkey
             _tick(case, begin + step)
         rows = [_rows(case, job) for job in jobs]
         assert [[row["status"] for row in of_job] for of_job in rows] == [["done"] * (number + 1)] * 20
-        assert all(begin - 1 <= of_job[0]["scheduled_for"] <= begin for of_job in rows)
+        # 每个监控按自己的时间表走；建 20 个监控在慢机器上可能超过一秒，不能拿最后一个的时间去比。
+        assert [of_job[0]["scheduled_for"] - float(job["next_run_at"]) for job, of_job in zip(jobs, rows, strict=True)] == [600 * number] * 20
         assert case.transport.texts().count(text) == 20 and heard(case) == []
     assert len(started) == 40 and set(started.values()) == {1}
     assert case.agent.conversation_store.wakes.pending() == []
