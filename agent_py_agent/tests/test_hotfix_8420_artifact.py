@@ -92,24 +92,32 @@ def test_first_waiters_join_same_build_and_wake_when_ready(tmp_path, monkeypatch
            "output_externalized": False, "source_input": "x" * 1024}
     index.write_text(json.dumps(row) + "\n" + "{}\n" * 3000)
     pages = reader._ARTIFACT_PAGES
-    original = pages._build_unit
-    started, proceed = threading.Event(), threading.Event()
+    original, join = pages._build_unit, pages.wait_for_build
+    joined, proceed = threading.Semaphore(0), threading.Event()
     builds = []
 
     def synchronized(*args):
         builds.append(args)
-        started.set()
-        assert proceed.wait(2)
+        proceed.wait()
         return original(*args)
 
+    def counted_join(*args):
+        joined.release()
+        return join(*args)
+
     monkeypatch.setattr(pages, "_build_unit", synchronized)
-    request = reader.ReadToolOutputArtifactRequest(root=tmp_path, artifact_ref="run:target", run_id="run")
+    monkeypatch.setattr(pages, "wait_for_build", counted_join)
+    # 查找额度给足：这里看的是两个读者被同一次构建叫醒，漏叫就等到用例超时；额度用完的回答另有用例。
+    request = reader.ReadToolOutputArtifactRequest(root=tmp_path, artifact_ref="run:target", run_id="run",
+                                                   index_lookup_timeout_ms=600_000)
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(reader.read_tool_output_artifact, request)
-        assert started.wait(2)
-        second = pool.submit(reader.read_tool_output_artifact, request)
-        proceed.set()
-        results = first.result(), second.result()
+        readers = [pool.submit(reader.read_tool_output_artifact, request) for _ in range(2)]
+        try:
+            for _ in readers:
+                joined.acquire()  # 两个读者都等在构建上，才放行构建
+        finally:
+            proceed.set()
+        results = [item.result() for item in readers]
     pages.drain()
 
     assert [result["error_code"] for result in results] == ["artifact_not_externalized"] * 2
@@ -174,14 +182,14 @@ def test_append_pending_witness_keeps_published_watermark(tmp_path, monkeypatch)
 
     def paused_witness(*args):
         entered.set()
-        assert release.wait(2)
+        release.wait()
         original(*args)
 
     monkeypatch.setattr(tool_output_externalizer, "_publish_append_witness", paused_witness)
     with ThreadPoolExecutor(max_workers=1) as pool:
         writer = pool.submit(tool_output_externalizer._append_index_with_witness, index, {"call_id": "later"})
         try:
-            assert entered.wait(2)
+            entered.wait()
             with pytest.raises(BlockingIOError):
                 build_slice()
             assert manifest.read_bytes() == watermark
