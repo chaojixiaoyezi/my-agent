@@ -1,5 +1,6 @@
 """同一到期点确实无人可派发才复核。发现页重访不算首次登记。"""
 import time
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -21,22 +22,34 @@ from agent_py_agent.tests.test_s2w4_due_wakeup import context_for
 from agent_py_agent.tests.test_scheduler_policy import _job
 
 
+class _Page(Future):
+    """真实 Future；修复页到收取时才执行，提交和消费之间可以插入其它写者。"""
+
+    def __init__(self, worker):
+        super().__init__()
+        self.worker = worker
+
+    def done(self):
+        return True
+
+    def exception(self, timeout=None):
+        fn, root, options = self.worker.pages.pop(0)
+        try:
+            self.set_result(fn(root, **options))
+        except Exception as error:
+            self.set_exception(error)
+        return super().exception(timeout)
+
+
 class _Worker:
-    """在测试时钟内推进真实修复页，提交和消费之间可以插入其它写者。"""
+    """在测试时钟内推进真实修复页。"""
 
     def __init__(self):
         self.pages = []
 
     def submit(self, fn, root, **options):
         self.pages.append((fn, root, options))
-        return self
-
-    def done(self):
-        return True
-
-    def result(self):
-        fn, root, options = self.pages.pop(0)
-        return fn(root, **options)
+        return _Page(self)
 
 
 def _tick_owner(service, now):
@@ -201,7 +214,8 @@ def test_discovery_counts_new_members_and_promotions_but_still_touches_residents
     first = OwnerIdentity.provider_user("feishu", "first")
     second = OwnerIdentity.provider_user("feishu", "second")
     page = SimpleNamespace(hard_owners=(first,), soft_owners=(second,), next_cursor=None)
-    ready = SimpleNamespace(result=lambda: page)
+    ready = Future()
+    ready.set_result(page)
 
     def apply():
         supervisor._apply_owner_discovery(ready, None, 60)

@@ -78,7 +78,27 @@ def _checkpoint_offsets(root: Path):
     return store.path, read
 
 
-@pytest.mark.parametrize("product", [_artifact_locator, _token_turn, _token_export, _pending_card, _checkpoint_offsets])
+def _plugin_memory(root: Path):
+    """插件每次查记忆，都要核对永久删除账前后还是同一份。"""
+    from agent_py_agent.agent.memory_store.generation_manifest import MemoryGenerationStore
+    from agent_py_agent.agent.memory_store.jsonl import JsonlMemory
+    from agent_py_agent.agent.plugin_host.memory import _formal_records
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+    from agent_py_agent.tests.test_plugin_host_v2_observations import memory_row, put_memories
+
+    home = resolve_owner_home(root, OwnerIdentity.local_main())
+    put_memories(home, [memory_row("forgotten", "旧"), memory_row("kept", "新", created_at=2.0)])
+    JsonlMemory(home.long_term_jsonl).remove("forgotten", expected_version=1)
+
+    def read():
+        records, _digest, errors = _formal_records(SimpleNamespace(owner_home=home))
+        assert ([row.entry_id for row in records], errors) == (["kept"], [])
+
+    return MemoryGenerationStore(home.long_term_jsonl).tombstones.index.path, read
+
+
+@pytest.mark.parametrize("product", [
+    _artifact_locator, _token_turn, _token_export, _pending_card, _checkpoint_offsets, _plugin_memory])
 def test_live_locks_survive(tmp_path, product):
     root = tmp_path / "owner"
     root.mkdir(mode=0o700)
@@ -149,7 +169,8 @@ def test_content_digest_under_the_replacement_gate_keeps_the_gate(tmp_path):
         assert sqlite_lock_holders(database)["main"] == os.getpid()
         assert file_fingerprint(database) == content
         assert sqlite_lock_holders(database)["main"] == os.getpid()
-    assert file_fingerprint(database) == content
+    # 搬进回收站以后没有人会连它，自己打开读出的是同一份摘要。
+    assert file_fingerprint(database.rename(tmp_path / "trashed.sqlite3")) == content
 
 
 @pytest.mark.parametrize("suffix", ["", "-shm"])
@@ -178,6 +199,35 @@ def test_file_tools_answer_about_a_live_database_without_opening_it(tmp_path, mo
     # 名字像库、内容是文本的文件照旧能读、能搜。
     assert execute_read_file(reader, {"path": "notes.db"}, 1000).ok
     assert "notes.db" in reader.execute({"query": "facts", "path": "notes.db"}).output
+
+
+def test_plugin_import_takes_a_database_from_the_folder_without_opening_it(tmp_path):
+    """用户给错目录时，来源里可能正是宿主自己连着的库。"""
+    from agent_py_agent.agent.capability.external_plugin_import import (
+        ExternalImportRequest,
+        import_claude_plugin,
+    )
+    from agent_py_agent.tests.test_cpack_w4_import_synthesis import members
+
+    database = tmp_path / "pack" / "data" / "facts.sqlite3"
+    database.parent.mkdir(parents=True)
+    database.with_name("notes.db").write_text("plain text\n", encoding="utf-8")
+    with closing(sqlite3.connect(database, isolation_level=None)) as live:
+        live.execute("PRAGMA journal_mode=WAL")
+        live.execute("CREATE TABLE facts(value TEXT)")
+        live.execute("PRAGMA wal_checkpoint")
+        live.execute("SELECT count(*) FROM facts").fetchone()
+        held = {"main": os.getpid(), "shm": os.getpid()}
+        assert sqlite_lock_holders(database) == held
+        result = import_claude_plugin(ExternalImportRequest(tmp_path / "pack"))
+        assert sqlite_lock_holders(database) == held
+    taken = members(result)
+    assert taken["data/facts.sqlite3"] == database.read_bytes()
+    assert taken["data/notes.db"] == b"plain text\n"
+    # 共享内存只属于正连着的进程：不进包，回执里写明。
+    assert "data/facts.sqlite3-wal" in taken and "data/facts.sqlite3-shm" not in taken
+    assert [(row["source_path"], row["status"]) for row in result.receipt["components"]
+            if row["code"] == "database_shared_memory_ignored"] == [("data/facts.sqlite3-shm", "ignored")]
 
 
 def _exclusive_generation(database):

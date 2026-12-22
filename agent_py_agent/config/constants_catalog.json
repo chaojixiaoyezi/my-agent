@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2168,
+  "count": 2169,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -298,6 +298,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "飞书原生消息去重窗；运输和只读取证用同一声明。"
+    },
+    {
+      "name": "FEISHU_REPLAY_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/adapter/feishu_receipt_policy.py",
+      "value": 3000.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 飞书文档给出的去重窗是 3600 秒；负责人 2026-12-22 定下 50 分钟（3000 秒）为重发上限。"
     },
     {
       "name": "MAX_MESSAGE_CHARS",
@@ -7113,7 +7121,7 @@
       "value": 1048576,
       "unit": "字节",
       "category": "上限预算",
-      "description": "measured: 12-22 普通消息的记录 2 KB 到 10 KB；800,000 字节的消息 2.5 秒正常答完。"
+      "description": "measured: 沿用原来写死在读取函数里的 1 MiB，没有改大小；只是收消息时也要用到，所以提成常数。"
     },
     {
       "name": "GATEWAY_STATE_MAX_BYTES",
@@ -7162,14 +7170,6 @@
       "unit": "秒",
       "category": "其它",
       "description": "触发网关 GC 停顿诊断日志的耗时阈值。"
-    },
-    {
-      "name": "_DEFERRED_C_WATCHDOG_PROMOTE_SECONDS",
-      "file": "agent_py_agent/agent/gateway_parts/hang_diagnostics.py",
-      "value": 1.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "延迟升级到原生C看门狗的最小卡死观察窗口（秒）。"
     },
     {
       "name": "HTTP_READY_PREFIX_BYTES",
@@ -13594,6 +13594,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "文件搜索允许处理的单行最大字节数。"
+    },
+    {
+      "name": "_SEARCH_READ_CHUNK_BYTES",
+      "file": "agent_py_agent/agent/tooling/_filesystem_search.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "其它",
+      "description": "measured: 与原来写死的读取块同为 64 KB；12-22 实测每批往返约 0.1–0.3 毫秒，再小只会多往返。"
     },
     {
       "name": "_SEARCH_READ_MAX_BYTES",

@@ -3378,7 +3378,7 @@ def _retain_and_publish_claimed_terminal(
     with terminal_closeout_intent.terminal_closeout_attempt(paths, request_id, attempt_id) as acquired:
         if not acquired:
             return
-        intent = None
+        intent = payload = None
         try:
             payload = terminal_closeout_intent.read_closeout_processing_snapshot(paths, processing_path, request_id)
             if payload is not None and payload.get("status") == "processing":
@@ -3402,6 +3402,9 @@ def _retain_and_publish_claimed_terminal(
         except _TerminalCloseoutIntentConflict:
             raise
         except (OSError, ValueError, DataCorruptionError) as error:
+            if isinstance(error, OSError) and payload is not None:
+                # 磁盘写不进：原结果由本进程保管，登记到期重试，空间恢复后由恢复车道补交。
+                terminal_closeout_due.note_deferred_terminal_closeout(paths, payload)
             raise _TerminalCloseoutIntentUnavailable(
                 f"GATEWAY_TERMINAL_CLOSEOUT_INTENT_UNAVAILABLE: {type(error).__name__}, "
                 "原业务结果已产生。请核实 processing 与终态责任记录后补交原结果，勿重新执行请求。"

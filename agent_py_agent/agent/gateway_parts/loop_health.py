@@ -82,9 +82,12 @@ def evaluate_background_main_stall(snapshot: dict[str, object], *, now: float | 
     inflight = bool(snapshot.get("background_main_tick_inflight"))
     baseline = started if inflight else finished
     age = max(0.0, now - baseline) if baseline > 0 and math.isfinite(now) and math.isfinite(baseline) else 0.0
-    stalled = inflight and started > 0 and stall_timeout_s > 0 and age >= stall_timeout_s
-    return {"background_main_progress_age_s": round(age, 3), "background_main_stalled": stalled,
-            "background_main_stall_reason": "tick_wedged" if stalled else "",
+    state = snapshot.get("background_main_state", "not_started")
+    wedged = inflight and started > 0 and stall_timeout_s > 0 and age >= stall_timeout_s
+    # 线程没有经过正常停机就不在了：监控、提醒和后台回合都不会再跑，不能继续报“没有卡住”。
+    reason = "exited" if state == "exited" else "tick_wedged" if wedged else ""
+    return {"background_main_progress_age_s": round(age, 3), "background_main_state": state,
+            "background_main_stalled": bool(reason), "background_main_stall_reason": reason,
             "background_main_stall_timeout_s": stall_timeout_s}
 
 
@@ -274,7 +277,8 @@ class GatewayLoopHealth:
         self._bg_tick_finished_monotonic = 0.0
         self._bg_tick_inflight = False
         self._bg_tick_count = 0
-        self._bg_thread_ident: int | None = None
+        self._bg_thread: threading.Thread | None = None
+        self._bg_stopped = False
         self._bg_stall_reported = False
 
     # LLM: 派发线程自己保存current_thread；清退出与_stall_reported。含monotonic的tick起止及_tick_inflight仍由起止接口维护，登记不冒认完成。
@@ -316,13 +320,24 @@ class GatewayLoopHealth:
             self._tick_count += 1
             self._last_tick_dispatched = int(dispatched)
 
-    # LLM: 后台主循环每拍前后各调一次；只记单调钟、在途位、拍数与线程 ident（供卡死转储先抓该线程栈）。
+    def mark_background_main_started(self) -> None:
+        """后台主循环线程登记自己；构造和第一拍之前也能看出它在不在。"""
+        with self._lock:
+            self._bg_thread = threading.current_thread()
+            self._bg_stopped = False
+
+    def mark_background_main_stopped(self) -> None:
+        """后台主循环随停机正常返回；没有这个登记而线程已不在，就是意外退出。"""
+        with self._lock:
+            self._bg_stopped = True
+
+    # LLM: 后台主循环每拍前后各调一次；只记单调钟、在途位、拍数与线程（供卡死转储先抓该线程栈）。
     # 函数用途: 标记一次后台主循环 tick 开始。
     def mark_background_main_tick_started(self) -> None:
         with self._lock:
             self._bg_tick_started_monotonic = time.monotonic()
             self._bg_tick_inflight = True
-            self._bg_thread_ident = threading.get_ident()
+            self._bg_thread = threading.current_thread()
 
     # 函数用途: 标记一次后台主循环 tick 结束（出错拍也要调），清在途位并计数。
     def mark_background_main_tick_finished(self) -> None:
@@ -465,8 +480,16 @@ class GatewayLoopHealth:
                 "background_main_tick_finished_monotonic": self._bg_tick_finished_monotonic,
                 "background_main_tick_inflight": self._bg_tick_inflight,
                 "background_main_tick_count": self._bg_tick_count,
-                "background_main_thread_ident": self._bg_thread_ident,
+                "background_main_thread_ident": self._bg_thread.ident if self._bg_thread is not None else None,
+                "background_main_state": self._background_main_state_locked(),
             }
+
+    def _background_main_state_locked(self) -> str:
+        if self._bg_thread is None:
+            return "not_started"
+        if self._bg_stopped:
+            return "stopped"
+        return "running" if self._bg_thread.is_alive() else "exited"
 
     # LLM: 线程存活用保存的 Thread.is_alive()：线程对象不会被复用，ident 会。锁内调用，不能再取锁。
     # 函数用途: 四态：not_started（没登记过）、exited（记了退出）、vanished（登记的线程已不在）、running。

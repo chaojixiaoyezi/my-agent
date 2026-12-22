@@ -148,6 +148,7 @@ def _drive_update(case, monkeypatch, race_window, events):
         'unit': unit, 'unit_path': case.tmp / 'absent.service', 'unit_before': None, 'unit_after': None})
     monkeypatch.setattr(installer, 'apply_supervisor_unit_reconcile', lambda _plan, restore=False: None)
     monkeypatch.setattr(installer, '_linux_bwrap_preflight', lambda _prefix: None)
+    monkeypatch.setattr(installer, '_unattended_gateway_notice', lambda *_: None)
     real_verify = installer.verify
     verified = []
     monkeypatch.setattr(installer, 'verify', lambda root: verified.append(Path(root).resolve()) or real_verify(root))
@@ -363,6 +364,7 @@ def stopped_installation(tmp_path, monkeypatch):
     monkeypatch.setattr(installer, 'resolve_install_prefix', lambda _requested: prefix)
     monkeypatch.setattr(installer, 'skill_link_preflight', lambda _prefix: [])
     monkeypatch.setattr(installer, '_linux_bwrap_preflight', lambda _prefix: None)
+    monkeypatch.setattr(installer, '_unattended_gateway_notice', lambda *_: None)
     return case
 
 

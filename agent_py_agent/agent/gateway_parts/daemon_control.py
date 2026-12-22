@@ -152,15 +152,21 @@ def gateway_start_slot(pid_path: Path):
         yield partial(_inspect_gateway_start, pid_path)
 
 
-def _inspect_gateway_start(pid_path):
+def _inspect_gateway_start(pid_path, lifecycle=None):
+    """持生命周期锁的调用者已证明原服务退出：读不出的记录留存后按空槽启动，记录里的 PID 只有出生时间相符才算在运行。"""
     report = read_pid_record_report(pid_path)
     prior = report.payload
     if report.load_error or (os.path.lexists(pid_path) and (
         not prior or prior.get("kind") != "my-agent-gateway" or (_pid_from_record(prior) or 0) <= 0
         or type(prior.get("pid")) is not int or not pid_path.is_file() or pid_path.is_symlink()
     )):
-        raise GatewayStartUnverified("无法确认上次启动记录，已保留原记录，未重复启动。可稍后重试或取消。")
+        if lifecycle is None or not pid_path.is_file() or pid_path.is_symlink():
+            raise GatewayStartUnverified("无法确认上次启动记录，已保留原记录，未重复启动。可稍后重试或取消。")
+        lifecycle.set_aside(pid_path, ValueError("启动记录为空或不是本服务写的完整记录"))
+        report, prior = PidRecordReadReport(None), None
     running = check_running_pid_record(prior)
+    if lifecycle is not None and process_identity_is_live(prior) is not True:
+        running = RunningPidReport(None)
     if running.load_error:
         raise GatewayStartUnverified("无法确认原服务是否仍在运行，已保留原记录，未重复启动。可稍后重试或取消。")
 

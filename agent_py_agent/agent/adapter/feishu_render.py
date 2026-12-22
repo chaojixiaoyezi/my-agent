@@ -12,17 +12,21 @@ from __future__ import annotations
 import json
 import re
 
+from ..common.text_spans import replace_spans
+
 # 单条飞书消息正文最多 8000 字符：超过则按行边界拆片发送。
 MAX_MESSAGE_CHARS = 8000
 
 # markdown 痕迹:标题/列表/有序列表/围栏/行内码/粗体/删除线/斜体链接/引用。
 _MARKDOWN_HINT_RE = re.compile(
-    r"(^#{1,6}\s)|(^\s*[-*]\s)|(^\s*\d+\.\s)|(```)|(`[^`\n]+`)"
+    r"(^#{1,6}\s)|(^[^\S\n]*[-*]\s)|(^[^\S\n]*\d+\.\s)|(```)|(`[^`\n]+`)"
     r"|(\*\*[^*\n].*?\*\*)|(~~[^~\n].*?~~)|(\[[^\]]+\]\([^)]+\))|(^>\s)",
     re.MULTILINE,
 )
 _MARKDOWN_TABLE_RE = re.compile(r"^\|.*\|\s*\n\|[-|: ]+\|", re.MULTILINE)
 _FENCE_RE = re.compile(r"^\s*```")
+# 第二支一次跳过配不成链接的 […，不从里面每个 [ 重新找。
+_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)|\[[^\]]*")
 
 
 def looks_like_markdown(text: str) -> bool:
@@ -80,7 +84,7 @@ def strip_markdown_to_plain_text(text: str) -> str:
     out = re.sub(r"`([^`\n]+)`", r"\1", out)
     out = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", out)
     out = re.sub(r"~~([^~\n]+)~~", r"\1", out)
-    out = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", r"\1 (\2)", out)
+    out = replace_spans(_LINK_RE, ")", lambda link: f"{link[1]} ({link[2]})" if link[1] else link[0], out)
     out = re.sub(r"^#{1,6}\s+", "", out, flags=re.MULTILINE)
     out = re.sub(r"^>\s?", "", out, flags=re.MULTILINE)
     return out

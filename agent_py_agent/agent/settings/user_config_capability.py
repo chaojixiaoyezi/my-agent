@@ -95,7 +95,8 @@ _ENTRY_SHAPE = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+(?:=|:(?!//))")
 # 值到下一个空白为止，引号开头的值到配对引号为止（libpq 的 password='a b'）
 _TEXT_PAIR = re.compile(r"""(?<![^\s"'])(-*[A-Za-z_][\w.-]*)=('[^']*'?|"[^"]*"?|\S+)""")
 # 文本里的网址：scheme:// 起，到下一个空白为止（修改记录外层的 YAML 引号已先剥掉）
-_URL_IN_TEXT = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S+")
+# 只从一串方案字符的开头找，不从中间每个字母重来：没有 :// 的长串（base64）也只扫一遍。
+_URL_IN_TEXT = re.compile(r"(?<![A-Za-z0-9+.-])([0-9+.-]*+)([A-Za-z][A-Za-z0-9+.-]*+://\S+)")
 
 
 # LLM: 小写、连字符与点当下划线、去掉开头的下划线，让 X-Api-Key、--api-key、db.password 与 api_key、password 走同一条凭据判定。
@@ -180,7 +181,7 @@ def _masked_text(text: str) -> str:
     if len(text) > 1 and text[0] == text[-1] and text[0] in "\"'":
         return text[0] + _masked_text(text[1:-1]) + text[0]
     paired = _TEXT_PAIR.sub(_masked_text_pair, text)
-    return _URL_IN_TEXT.sub(lambda match: _masked_url(match.group(0)), paired)
+    return _URL_IN_TEXT.sub(lambda match: match[1] + _masked_url(match[2]), paired)
 
 
 # LLM: 按规范化名字的最后一段认（headers/header/env/environ/environment），不按请求头名或变量名写死名单；映射与开关共用。

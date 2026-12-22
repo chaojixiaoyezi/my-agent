@@ -614,7 +614,9 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
     shareable = not budgeted and _SHAREABLE_OPEN.get() == Path(os.path.abspath(path))
     factory = (TrackedSQLiteConnection if shareable
                else sqlite_connection_factory() if reusable else sqlite3.Connection)
-    options = {'check_same_thread': False} if shareable else {}
+    # 停放的连接换线程用，不能留语句缓存：别的线程把一条语句挤出缓存或关掉连接时，若建它的线程正在运行，就要由它来释放。
+    #   那条线程得等这条连接空出来；它若正拿着同库写锁，双方互等满一个 busy 时限（30 秒），库文件也没有随 close 立刻关掉。
+    options = {'check_same_thread': False, 'cached_statements': 0} if shareable else {}
     # T4-10：可停放打开在原生打开之前（外层代次门已持 SH）取一次库与代次锁身份，标记可停放时与那一刻比对。
     birth = parked_runtime_facts(path) if shareable else None
     near = lowest_free_descriptor()
@@ -648,6 +650,18 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
             error.sqlite_cleanup_error = cleanup
             error.sqlite_unclosed_factory_connection = conn
         raise
+
+
+def rebuild_damaged_projection(path: Path, error: BaseException, rebuild_projection) -> None:
+    """结构损坏的可重建投影先保全四文件，再发表空库，由调用方按规范来源重放；恢复不了时沿 error 报告原因。"""
+    request_runtime_db_recovery(path, reason="sqlite_structural_error")
+    from .sqlite_recovery import recover_sqlite_database
+
+    report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection)
+    if report['status'] not in {'healthy', 'recovered', 'superseded'}:
+        deferred = RuntimeDatabaseDeferred(str(report.get('reason', report['status'])))
+        deferred.sqlite_recovery = report
+        raise deferred from error
 
 
 # LLM: 结构错误只对可重建写投影在 yield 之前恢复重试一次；shared（S3-11a）只改变物理连接的去向（停放复用），
@@ -688,13 +702,7 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
 
     def rebuild(error):
         nonlocal rebuilt
-        request_runtime_db_recovery(path, reason="sqlite_structural_error")
-        from .sqlite_recovery import recover_sqlite_database
-        report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection)
-        if report['status'] not in {'healthy', 'recovered', 'superseded'}:
-            deferred = RuntimeDatabaseDeferred(str(report.get('reason', report['status'])))
-            deferred.sqlite_recovery = report
-            raise deferred from error
+        rebuild_damaged_projection(path, error, rebuild_projection)
         rebuilt = True
 
     def guarded_connect():

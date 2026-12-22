@@ -22,6 +22,7 @@ from typing import Any
 
 from ..common.cancellation import ToolCancelled, raise_if_cancelled, register_cancellation_callback
 from ..common.process_spawn import spawn_popen
+from ..common.regex_process import RegexProcess
 from ._filesystem_helpers import (
     _FALLBACK_SCAN_MAX_FILES,
     _FALLBACK_SCAN_MAX_SECONDS,
@@ -144,6 +145,9 @@ class SearchScanState:
     current_path: Path | None = None
     limit_path: Path | None = None
     budget_exhausted: bool = False
+    resources: contextlib.ExitStack = field(default_factory=contextlib.ExitStack)
+    regex_process: RegexProcess | None = None
+    regex_stopped_at: str = ""
 
     # LLM: 读取预算或来源失败须停止消费，候选发现仅直接设置limited；原因列表有帽且后续命中不能抹去失败。
     # 函数用途: 记录正文消费停止，并将原因并入覆盖事实。
@@ -156,6 +160,9 @@ class SearchScanState:
             self.issues.append(reason)
 
 
+# 每次读文件的大小，也是一批交给正则子进程的正文大小。
+# measured: 与原来写死的读取块同为 64 KB；12-22 实测每批往返约 0.1–0.3 毫秒，再小只会多往返。
+_SEARCH_READ_CHUNK_BYTES = 64 * 1024
 # 后备文件搜索单次允许读取的源文件总字节数。
 _SEARCH_READ_MAX_BYTES = 16 * 1024 * 1024
 # 单次文件搜索允许保留在结果中的最大字节数。
@@ -426,8 +433,9 @@ class SearchTextTool(FileSystemTool):
     def _search_target(
         self, target: Path, request: SearchRequest, *, cursor: _DiscoveryCursor | None = None,
     ) -> ToolHandlerOutcome:
-        token = _SEARCH_STATE.set(SearchScanState(started_at=time.monotonic(), tool=self,
-                                                 current_path=target if target.is_dir() else target.parent))
+        state = SearchScanState(started_at=time.monotonic(), tool=self,
+                                current_path=target if target.is_dir() else target.parent)
+        token = _SEARCH_STATE.set(state)
         try:
             outcome = (self._search_target_run(target, request) if cursor is None
                        else self._search_cursor_page(target, request, cursor))
@@ -450,6 +458,7 @@ class SearchTextTool(FileSystemTool):
             return outcome
         finally:
             _SEARCH_STATE.reset(token)
+            state.resources.close()
 
     def _search_cursor_page(
         self, target: Path, request: SearchRequest, cursor: _DiscoveryCursor,
@@ -520,10 +529,11 @@ class SearchTextTool(FileSystemTool):
             cursor.scan_after = walk.processed_entry() or cursor.scan_after
         if state.limited or has_more:
             if cursor == initial:
-                next_action = "搜索未取得可前进结果，请缩小搜索目录、补充 file_glob 过滤，或改用更具体的关键词后再检索。"
+                notice = _regex_stop_notice(state)
+                next_action = notice or "搜索未取得可前进结果，请缩小搜索目录、补充 file_glob 过滤，或改用更具体的关键词后再检索。"
                 return ToolHandlerOutcome(
                     "search_text", False,
-                    f"搜索在记录下一位置前停止（{state.limit_reason}）。未写入文件，请缩小范围或核对源文件。",
+                    f"搜索在记录下一位置前停止（{state.limit_reason}）。未写入文件，{notice or '请缩小范围或核对源文件'}。",
                     error_code="TOOL_RUNTIME_ERROR",
                     reported_error_code="SEARCH_SCAN_LIMIT",
                     effect_outcome="not_started",
@@ -564,6 +574,8 @@ class SearchTextTool(FileSystemTool):
                 body = f"搜索未完整覆盖（{state.limit_reason}）。"
             elif has_prior_progress:
                 body = "剩余范围没有匹配项。"
+        if notice := _regex_stop_notice(state):
+            body += f"\n{notice}。"
         if next_cursor:
             body += f"\ncursor={next_cursor}\n继续时保留查询条件，并原样传入 cursor。"
         result["page_window"].update(kind="cursor_page", next_offset=0, cursor=next_cursor)
@@ -737,7 +749,8 @@ class SearchTextTool(FileSystemTool):
                 accepted = _append_search_hit(RgHitAppendRequest(request.hits,
                     request.seen_files, hit, request.search.output_mode))
                 state = _SEARCH_STATE.get()
-                if state is not None and state.limited:
+                # 正文按批读在前面，到量的标记可能先于这一批的命中；已收下的命中照常留着，收不下才停。
+                if not accepted and state is not None and state.limited:
                     return True
                 if accepted and len(request.hits) >= request.hit_budget:
                     return True
@@ -784,6 +797,7 @@ class SearchTextTool(FileSystemTool):
         except ValueError:
             return
         rel = _item_relative_path(self, item, safe_item)
+        _start_regex(matcher)
         try:
             yield from _iter_matching_lines(MatchingLineRequest(
                 path=safe_item,
@@ -925,20 +939,21 @@ def _scan_cursor_search_file(
     if position is not None and history.maxlen:
         start_byte, start_line = position.context_offset, position.context_line
     byte = start_byte
+    _start_regex(page.matcher)
     with _checked_search_file(tool, item) as handle:
         identity = _discovery_identity(os.fstat(handle.fileno()))[:4]
         if position is not None and identity != position.file_id:
             raise _CursorSourceChanged("file_id", position.after_entry)
-        for number, line, end_byte in _positioned_source_lines(
+        for number, line, end_byte, matched in _judged_source_lines(page.matcher, rel, _positioned_source_lines(
             handle, byte_offset=start_byte, line=start_line,
             progress_through_line=resume_line if require_progress else None,
-        ):
+        ), judged_through=resume_line):
             line_start = (byte, number - 1)
             byte = end_byte
             if number <= resume_line:
                 history.append(line_start)
                 continue
-            if page.matcher.matches(line):
+            if matched:
                 if mode == "count":
                     count += 1
                 else:
@@ -955,8 +970,10 @@ def _scan_cursor_search_file(
             cursor.candidate, cursor.file_id = key, identity
             cursor.byte_offset, cursor.line, cursor.matches = end_byte, number, count
             cursor.context_offset, cursor.context_line = history[0] if history else (end_byte, number)
-    if state.limited:
-        return True, False
+        else:
+            # 只在逐行来源自己走完时看是否到量：正文按批读在前面，按文件去重的模式命中一行就离开，这个文件已有结论。
+            if state.limited:
+                return True, False
     if mode == "count" and count and not page.append(key, identity, SearchHit(rel, 0, ""), count=count):
         return True, False
     cursor.candidate, cursor.file_id = key, identity
@@ -1052,6 +1069,8 @@ def _search_result_envelope(
         })
         if scan_state.budget_exhausted:
             envelope['search_result']['scan_budget'] = _scan_budget_details(tool, scan_state)
+        if notice := _regex_stop_notice(scan_state):
+            envelope['search_result'].update(regex_notice=notice, suggested_actions=['rewrite_regex', 'use_literal'])
     return envelope
 
 
@@ -1102,7 +1121,8 @@ def _with_search_result_guidance(
             [
                 f"- scanned_files: {facts.get('scanned_files', 0)}",
                 f"- scan_limit_reason: {page_window.get('scan_limit_reason', '')}",
-                "- next: 搜索未完整覆盖；请缩小 path/file_glob，避免重复全根扫描，不能据此认定本地完全无匹配",
+                "- next: 搜索未完整覆盖；" + str(facts.get('regex_notice') or "请缩小 path/file_glob，避免重复全根扫描")
+                + "，不能据此认定本地完全无匹配",
             ]
         )
         if facts.get('scan_budget'):
@@ -1160,25 +1180,87 @@ def _iter_matching_lines(request: MatchingLineRequest):
     state = _SEARCH_STATE.get()
     if state is None or state.tool is None:
         raise _SearchReadAbort('search_execution_state_missing')
+    # 收集阶段只构造匹配，不为跳过行、哨兵或非正文模式打开上下文窗口。
     with _checked_search_file(state.tool, request.path) as handle:
-        for idx, line in _bounded_source_lines(handle):
-            hit = _matching_line_hit(request, idx, line)
-            if hit is not None:
-                yield hit
+        for idx, line, _, matched in _judged_source_lines(request.matcher, request.rel, _positioned_source_lines(handle)):
+            if matched:
+                yield SearchHit(rel=request.rel, line_number=idx, line=_safe_search_line(state.tool, line))
 
 
-# LLM: 收集阶段只构造匹配，不为跳过行、哨兵或非正文模式打开上下文窗口。
-# 函数用途: 将匹配行转换为无上下文命中。
-def _matching_line_hit(request: MatchingLineRequest, idx: int, raw_line: str) -> SearchHit | None:
-    line = raw_line.rstrip("\n")
-    if not request.matcher.matches(line):
-        return None
-    return SearchHit(
-        rel=request.rel,
-        line_number=idx,
-        line=_safe_search_line(state.tool if (state := _SEARCH_STATE.get()) else None, line),
-        context_lines=(),
-    )
+# LLM: 正则整批交给子进程、一批的答案全部取回后才往外给，调用方中途停下也不会把上一批的答案留给下一个文件。
+#   子进程被时限结束时，算完的行照常交出，停在哪一行记进状态；取消按取消抛出，不当成搜索不完整。
+# 函数用途: 逐行给出（行号、正文、行尾位置、是否命中）；judged_through 之前的行上一页已判过，只作上下文。
+def _judged_source_lines(matcher: SearchMatcher, rel: str, rows, *, judged_through: int = 0):
+    if matcher.literal:
+        for row in rows:
+            yield *row, row[0] > judged_through and matcher.contains(row[1])
+        return
+    state = _SEARCH_STATE.get()
+    failure = None
+    while failure is None:
+        batch, failure = _source_line_batch(rows)
+        if not batch:
+            break
+        pending = [text for number, text, _ in batch if number > judged_through]
+        answers = state.regex_process.search(pending) if pending else []
+        skipped = len(batch) - len(pending)
+        yield from ((*row, False) for row in batch[:skipped])
+        yield from ((*row, answer) for row, answer in zip(batch[skipped:], answers, strict=False))
+        if len(answers) < len(pending):
+            raise_if_cancelled()
+            state.regex_stopped_at = f"{rel}:{batch[skipped + len(answers)][0]}"
+            state.mark('regex_time_limit' if state.budget_exhausted else 'regex_process_ended')
+            return
+    if failure is not None:
+        raise failure
+
+
+# LLM: 坏编码或读错误之前的行仍要判完并交出，错误随批返回、由调用方在这一批之后抛出。
+# 函数用途: 从逐行来源取出一批，凑满一次读取的大小就停。
+def _source_line_batch(rows) -> tuple[list[tuple[int, str, int]], Exception | None]:
+    batch, size = [], 0
+    try:
+        for row in rows:
+            batch.append(row)
+            size += len(row[1]) + 1
+            if size >= _SEARCH_READ_CHUNK_BYTES:
+                break
+    except (UnicodeDecodeError, OSError) as exc:
+        return batch, exc
+    return batch, None
+
+
+# LLM: 到第一个要搜的文件才启动；启动失败按系统错误原样抛出，不能被单个文件的读错误吞掉。
+# 函数用途: 确保本次搜索的正则子进程在运行；原文搜索不需要。
+def _start_regex(matcher: SearchMatcher) -> None:
+    state = _SEARCH_STATE.get()
+    if matcher.regex is not None and state.regex_process is None:
+        state.regex_process = state.resources.enter_context(_running_regex(state, matcher.regex))
+
+
+# LLM: 时限从子进程启动算起：续扫先走到上次位置可能已用完整次扫描的时间，仍要保证每页至少判完一行。
+# 函数用途: 让一条模型给的正则在子进程里运行，按时限或取消结束，用完收口。
+@contextlib.contextmanager
+def _running_regex(state: SearchScanState, pattern):
+    regex = RegexProcess(pattern)
+    try:
+        with register_cancellation_callback(lambda: _stop_process(regex.process)), _discovery_process_budget(
+            regex.process, state, _stop_process, from_now=True, reason='regex_time_limit',
+        ):
+            yield regex
+    finally:
+        regex.process.stdin.close()
+        _finish_discovery_read(regex.process, _stop_process)
+
+
+# 函数用途: 说明正则在哪里停下、为什么、哪些内容没有搜，以及怎么改。
+def _regex_stop_notice(state: SearchScanState | None) -> str:
+    if state is None or not state.regex_stopped_at:
+        return ""
+    why = (f"这条正则运行满 {_FALLBACK_SCAN_MAX_SECONDS:g} 秒被停止" if state.budget_exhausted
+           else "运行这条正则的子进程提前结束")
+    return (f"{why}，停在 {state.regex_stopped_at} 这一行；这一行和它后面的内容没有搜。请改写正则：去掉嵌套重复"
+            "（如 (a+)+）和连着的多个 .*，或缩小范围，或用 literal=true 搜固定文字")
 
 
 def _safe_search_line(tool, line: str) -> str:
@@ -1505,11 +1587,6 @@ def _rg_event_path(tool: SearchTextTool, path_text: str) -> Path:
 
 # LLM: 单次真实FD读取至多64KiB，空档和预读计入预算；单行不能无界分配。
 # 函数用途: 在时间、字节及行大小上限内解码来源。
-def _bounded_source_lines(handle):
-    for number, text, _ in _positioned_source_lines(handle):
-        yield number, text
-
-
 def _positioned_source_lines(
     handle, *, byte_offset: int = 0, line: int = 0, progress_through_line: int | None = None,
 ):
@@ -1548,7 +1625,7 @@ def _positioned_source_lines(
             if state is not None:
                 state.mark('read_byte_limit')
             return
-        chunk = handle.read(min(64 * 1024, remaining))
+        chunk = handle.read(min(_SEARCH_READ_CHUNK_BYTES, remaining))
         if state is not None:
             state.read_bytes += len(chunk)
         if not chunk:

@@ -2049,8 +2049,14 @@ def test_cold_plugin_observation_preserves_active_locks_and_durable_state(case, 
     def forbidden(*args, **kwargs):
         pytest.fail("被动读取尝试启动维护或写入本地存储")
 
+    start_thread = threading.Thread.start
+
+    def only_the_pool_clock(thread):
+        # 归还连接时，回收空闲连接的公用时钟线程若已闲置退场会重新起来；它不读写业务数据。
+        return start_thread(thread) if thread.name == "storage-idle-retirement" else forbidden()
+
     monkeypatch.setattr(SubAgentPersistenceService, "_start_run_index_maintenance", forbidden)
-    monkeypatch.setattr(threading.Thread, "start", forbidden)
+    monkeypatch.setattr(threading.Thread, "start", only_the_pool_clock)
     calls = case.writer.call_count
     # 提交故障状态，后面的活事务更改它；独立读者必须仍然看到故障状态。
     _retire_cold_plugin_index(index.path)

@@ -2,6 +2,9 @@
 
 # 飞书原生消息去重窗；运输和只读取证用同一声明。
 FEISHU_NATIVE_WINDOW_SECONDS = 3600.0
+# 同一投递键只在首发后的 50 分钟内重发，比飞书的一小时早停十分钟，留给网络和时钟误差。
+# measured: 飞书文档给出的去重窗是 3600 秒；负责人 2026-12-22 定下 50 分钟（3000 秒）为重发上限。
+FEISHU_REPLAY_WINDOW_SECONDS = 3000.0
 # 仅用于消息创建，不能把回复、卡片内容、鉴权或其它接口中的同号错误当作收件人拒绝。
 # https://open.feishu.cn/document/uAjLw4CM/ukTMukTMukTM/reference/im-v1/message/create?lang=en-US
 # 原四码、跨租户单聊、用户屏蔽机器人及下表的跨企业禁发 10010。单聊也可用 chat_id。230035 可能是租户策略。

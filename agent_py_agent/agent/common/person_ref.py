@@ -54,7 +54,8 @@ def _masked(text: str) -> str:
     digits = len(re.findall(r"\d", text))
     if digits >= 7:
         text = re.sub(r"\d", "*", text, count=digits - 4)
-    text = re.sub(r"([^\s@<>])[^\s@<>]*@(?=[^\s@<>]+\.)", r"\1***@", text)
+    # 只从一段连续字符的开头找：开头找不到，后面的字符也找不到。
+    text = re.sub(r"(?<![^\s@<>])([^\s@<>])[^\s@<>]*@(?=[^\s@<>]+\.)", r"\1***@", text)
     return re.sub(r"\b(o[a-z]_)\w+", r"\1***", text)
 
 

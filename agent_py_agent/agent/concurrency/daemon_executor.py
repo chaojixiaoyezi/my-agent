@@ -246,6 +246,22 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
         self._threads.add(thread)
 
 
+class JobEndedError(RuntimeError):
+    """一个作业没有按普通异常结束，例如插件或参数解析器调用了 sys.exit。"""
+
+
+def job_result(future):
+    """共享循环收取某个作业的结果：作业抛出的任何东西都只算这个作业失败，沿循环原有的失败处理，不能结束循环所在线程。"""
+    error = future.exception()
+    try:
+        if error is None or isinstance(error, Exception):
+            return future.result()
+        raise JobEndedError(f"作业以 {type(error).__name__} 结束：{error}") from error
+    finally:
+        # 回溯会留住本帧；不在这里再持有已完成的 Future。
+        del future, error
+
+
 class DeferredCall:
     """可取消的短延时回调。调度器领取后取消不再撤回本次执行。"""
 
@@ -374,6 +390,6 @@ if hasattr(os, "register_at_fork"):
 
 
 __all__ = [
-    "DeferredCall", "DurableDaemonThreadPoolExecutor", "RUNTIME_DEADLINES", "SharedDeferredCalls",
-    "gateway_worker_idle_timeout",
+    "DeferredCall", "DurableDaemonThreadPoolExecutor", "JobEndedError", "RUNTIME_DEADLINES", "SharedDeferredCalls",
+    "gateway_worker_idle_timeout", "job_result",
 ]

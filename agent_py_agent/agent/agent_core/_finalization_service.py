@@ -337,7 +337,7 @@ class FinalizationService:
             context_scope=params.context_scope,
             task_attributes=params.task_attributes,
         ):
-            ledger = append_session_token_usage(
+            ledger = _record_turn_tokens(
                 root,
                 usage=TurnTokenUsage(
                     session_id=getattr(self._agent, "session_id", self._agent.config.agent_name),
@@ -676,6 +676,20 @@ def _model_call_result_fields(model_calls: dict[str, object]) -> dict[str, objec
             else None
         ),
     }
+
+
+# LLM: 与 _settle_final_model_usage 同一口径：答复已经写好，统计记不进去只留日志；取消/期限中断与代码缺陷照常上抛。
+# 函数用途: 记一轮 token 用量；账写不进或读坏时按本轮自己的数给出，不影响答复。
+def _record_turn_tokens(root, *, usage: TurnTokenUsage) -> dict[str, object]:
+    try:
+        return append_session_token_usage(root, usage=usage)
+    except (InterruptedError, ProgrammerBug):
+        raise
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+        logging.getLogger(__name__).error(
+            "TOKEN_LEDGER_NOT_WRITTEN error_type=%s turn_id=%s", type(error).__name__, usage.turn_id)
+        turn_total = usage.input_tokens + usage.output_tokens + usage.tool_tokens
+        return {"turn_total": turn_total, "cumulative_tokens": turn_total}
 
 
 def _estimate_token_params(ctx: FinalizeContext, run_request_id: str) -> EstimateTokenParams:

@@ -44,6 +44,18 @@ bash my-agent-版本-linux-x86_64.run --prefix /app/.my-agent
 /app/.my-agent/bin/my-agent-preview
 ```
 
+安装和更新都不会替你启用守望服务：没有启用时，网关崩溃或机器重启后不会自己启动，安装程序会在最后提示这一点。
+有 systemd 的 Linux 上，用运行网关的账号执行一次下面两条命令即可，之后的更新会自动沿用：
+
+```bash
+loginctl enable-linger appuser
+/app/.my-agent/bin/my-agent-preview gateway supervisor install-service
+```
+
+第一条让这个账号的服务在没有人登录时也运行，并随机器启动，系统要求授权时由管理员执行；第二条写入并启用当前用户的
+`my-agent-gw-supervisor.service`。没有 systemd 的机器（例如 macOS）不能安装这个服务：可以手动执行
+`gateway supervisor start`，网关崩溃后会自动拉起；机器重启后这条命令要再执行一次。
+
 如需直接输入 `my-agent`，可为当前用户创建固定入口（不复制程序，后续更新仍跟随 current）：
 
 ```bash
@@ -205,6 +217,37 @@ systemctl --user show "$unit" -p OOMPolicy   # 应显示 OOMPolicy=continue
 `prepare_runtime.sh` 最后一步打印运行时清单（Python 版本、SQLite 版本与 `sqlite_source_id()`）。
 内嵌 SQLite 落在 WAL-reset 损坏缺陷范围（3.7.0–3.51.2，3.44.6+/3.50.7+ 回移植除外）时，脚本以非零退出，拒绝产出运行时。
 基座解释器须换成内嵌 SQLite ≥3.51.3 的构建。Gateway 启动日志与 `/status` 的 `runtime_manifest` 报出同一组事实。
+
+### 修复模块 my_agent_sqlite（SQLite 与 JSON）
+
+随包解释器自带的两个 C 模块各有一处多线程缺陷，上游已修，但能用的发行版都还没带上。我们把它们连同修复另编成一个 wheel，随运行时安装：
+
+- `_sqlite3`：SQLite 3.25.0 到 3.55.0 关闭数据库文件时，会抹掉同一进程里另一个线程刚加上的文件锁，别的进程随后就能写坏这个库
+  （Windows 除外）。上游 2026-12-09 修复（cb28ed859d）。模块里的 SQLite 固定为 3.53.1。
+- `_json`：自由线程的 3.14 里，一个线程 `json.dumps` 时别的线程改同一个 dict 或 list，整个进程段错误。上游只在 3.15 修了（gh-116738）。
+
+1. 编译：用目标运行时的解释器执行，Linux 在 Ubuntu 20.04 构建机上，Mac 在本机。只读两份官方源码包，不联网。
+   脚本核对源码摘要、打 `scripts/sqlite_module/` 下的两个补丁，编译两遍（第二遍按 `train.py` 的实测数据优化，速度才不低于自带的），
+   再跑两个竞态测试并逐项比对 SQLite 的编译选项，全部通过才产出 wheel。
+
+   ```bash
+   <runtime>/bin/python3 -I -B scripts/build_sqlite_module.py --cpython Python-3.14.11.tar.xz \
+     --sqlite sqlite-autoconf-3530100.tar.gz --output <输出目录>
+   ```
+
+2. 安装：`<runtime>/bin/python3 -I -m pip install --no-index --no-deps --no-compile <wheel>`。`prepare_runtime.sh` 从构建目录的
+   `wheels/` 里装；复用旧载荷和 Mac 本机候选要各装一次，`sync_local_runtime.sh` 不收没装它的候选。
+   wheel 里的 `.pth` 让这份运行时的每个 Python 进程（含 `-I` 子进程）都改用它们。
+3. 重编：换解释器小版本时必须重编，并把新版 CPython 源码包的摘要登记进脚本。解释器自带这两处修复后，删掉这个模块，
+   并更新 `agent/common/native_repairs.py`。
+
+`prepare_runtime.sh` 和 `build.py` 检查随包解释器实际加载的两个模块，缺任何一处修复就拒绝出包（`RELEASE_NATIVE_REPAIR_REQUIRED`）。
+运行时装了模块却没用上（库文件坏了、`.pth` 没执行）时，`my-agent` 命令以 `NATIVE_REPAIR_NOT_LOADED` 说明原因并退出，只有停网关、看门狗和适配器的命令照常执行。
+重装当前版本（`bash 同一个包.run --update`）会补回坏掉的文件，更新到新版本也可以。
+正常时 `/status` 的 `runtime_manifest` 里 `sqlite.close_race_fixed` 和 `python.json_dumps_race_fixed` 都为 `true`、`sqlite.source_id` 以 `lock` 结尾；
+没装模块的开发环境照常运行，告警码是 `sqlite_close_race_affected` 和 `json_dumps_race_affected`。
+
+不加载它的只有两类进程：用 `-S` 启动的（沙箱启动器、出网转发器、能力包核验脚本），以及插件自己的虚拟环境。产品代码不在这些进程里打开业务库。
 
 发行运行时只有自由线程 CPython 3.14t 一种，GIL 版 3.14 不再出包。`prepare_runtime.sh` 拒绝编译标志
 `Py_GIL_DISABLED` 不为 1 或 `-I` 启动时 GIL 已开启的基座；装完依赖后在 `-I` 下导入生产入口与原生依赖，

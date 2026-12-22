@@ -39,6 +39,7 @@ class SearchHit:
     context_lines: tuple[tuple[int, str], ...] = ()
 
 
+# LLM: regex 只用来在宿主校验语法和携带标志，绝不在网关里拿它匹配正文；匹配走 common/regex_process 的子进程。
 @dataclass(frozen=True)
 class SearchMatcher:
     query: str
@@ -62,11 +63,9 @@ class SearchMatcher:
         except re.error as exc:
             raise ValueError(f"正则表达式无效: {exc}") from exc
 
-    def matches(self, line: str) -> bool:
-        if self.literal:
-            target = line.lower() if self.ignore_case else line
-            return self.query in target
-        return bool(self.regex and self.regex.search(line))
+    # 函数用途: 判断一行是否含有要找的原文。
+    def contains(self, line: str) -> bool:
+        return self.query in (line.lower() if self.ignore_case else line)
 
 
 @dataclass(frozen=True)

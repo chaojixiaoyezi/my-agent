@@ -1541,6 +1541,8 @@ def portable_build_case(tmp_path, monkeypatch):
     (package / "config/agent_config.yaml").write_text('workspace_root: ""\ngateway_port: 8420\n')
     argv = ["build", "--bundle", str(root), "--helpers", str(SCRIPTS), "--output", str(output),
             "--version", "test.r5", "--base-commit", "fixture", "--source-sha256", "0" * 64]
+    # 测试解释器没装 SQLite/JSON 修复模块；这道门由 test_native_repairs.py 单独验证。
+    monkeypatch.setattr(build, "require_repaired_modules", lambda root: None)
     monkeypatch.setattr(sys, "argv", argv)
     return SimpleNamespace(root=root, package=package, python=python, output=output, argv=argv)
 

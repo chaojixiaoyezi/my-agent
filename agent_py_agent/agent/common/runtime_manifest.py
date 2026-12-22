@@ -2,8 +2,8 @@ from __future__ import annotations
 
 # LLM: 运行时清单只读本进程已加载的解释器与 SQLite 事实：不派生子进程、不读业务数据。
 #   静态部分按进程缓存一次；GIL 实际状态每次现取，因为导入 C 扩展后 GIL 可能被重新启用。
-#   清单进入 /status 与启动日志。SQLite 落在 WAL-reset 损坏缺陷范围内、或缺少本仓依赖的编译特性时，给出结构化告警码。
-# 模块用途: 汇总 CPython 构建与 SQLite 版本、源码标识、编译选项，判定 WAL-reset 缺陷是否已修复（S0-1）。
+#   清单进入 /status 与启动日志。SQLite 落在 WAL-reset 或关文件丢锁缺陷范围内、或缺少本仓依赖的编译特性时，给出结构化告警码。
+# 模块用途: 汇总 CPython 构建与 SQLite 版本、源码标识、编译选项，判定 WAL-reset 与关文件丢锁两个缺陷是否已修复（S0-1）。
 import functools
 import hashlib
 import json
@@ -14,6 +14,8 @@ import sys
 import sysconfig
 import threading
 from pathlib import Path
+
+from .native_repairs import close_race_fixed, json_race_fixed
 
 # SQLite WAL-reset 缺陷（sqlite.org/wal.html 第 11 节）影响 3.7.0–3.51.2；3.51.3 起修复，3.44.6 与 3.50.7 是同线回移植修复版。
 _SQLITE_WAL_RESET_BACKPORT_FIXES = ((3, 44, 6), (3, 50, 7))
@@ -116,6 +118,10 @@ def _static_manifest() -> dict:
     warnings = []
     if not sqlite_wal_reset_fixed(version):
         warnings.append("sqlite_wal_reset_affected")
+    if not close_race_fixed(source_id):
+        warnings.append("sqlite_close_race_affected")
+    if not json_race_fixed():
+        warnings.append("json_dumps_race_affected")
     warnings.extend(f"sqlite_missing_option:{name}" for name in _SQLITE_REQUIRED_OPTIONS if name not in option_names)
     if threadsafe == "0":
         warnings.append("sqlite_not_threadsafe")
@@ -129,6 +135,7 @@ def _static_manifest() -> dict:
             "soabi": str(sysconfig.get_config_var("SOABI") or ""),
             "with_mimalloc": bool(sysconfig.get_config_var("WITH_MIMALLOC")),
             "platform": f"{sys.platform}-{platform.machine()}",
+            "json_dumps_race_fixed": json_race_fixed(),
         },
         "sqlite": {
             "version": sqlite3.sqlite_version,
@@ -136,6 +143,7 @@ def _static_manifest() -> dict:
             "compile_options": options,
             "compile_options_sha256": hashlib.sha256("\n".join(options).encode("utf-8")).hexdigest(),
             "wal_reset_fixed": sqlite_wal_reset_fixed(version),
+            "close_race_fixed": close_race_fixed(source_id),
         },
         "warnings": warnings,
     }

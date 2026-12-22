@@ -59,6 +59,7 @@ from ..common.nofollow_fs import (
 from ..common.process_identity import linux_process_exited
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..local_storage.owner_read_index import OwnerReadIndex
+from ..local_storage.tool_operations import tool_operation_host_id
 from ..runtime_errors import RecoverableRuntimeError, runtime_error_report
 from ..user_space.owner_quota import (
     OwnerQuotaAdmission,
@@ -1943,11 +1944,7 @@ class _SchedulerRunOperations:
             fresh_queued = resolved is run and run["status"] == "queued"
             if resolved is not run:
                 if resolved["status"] == "unknown":
-                    from .recovery import settle_dead_run
-
-                    terminal = settle_dead_run(self, store, run, current=current)
-                    self._write_store_unlocked(store, admission, history_records=[terminal])
-                    return None
+                    return None  # 已开工的轮次先由恢复阶段核对执行账：能重来就回队列，再按同一唤醒领取。
                 run = resolved
                 store["runs"][run_id] = run
                 # 已确认未开工且旧 runner 死亡，先提交 queued，再产生新领取 epoch。
@@ -1971,6 +1968,7 @@ class _SchedulerRunOperations:
                 # runner_start_time 是跨平台启动指纹字符串(schedstart 统一口径), 不可读时 None。
                 "runner_pid": os.getpid(),
                 "runner_start_time": process_start_time(os.getpid()),
+                "runner_host": tool_operation_host_id(),
                 "updated_at": current,
             }
             store["runs"][run_id] = claimed
@@ -3884,6 +3882,9 @@ class _SchedulerStoreSupport:
                 cause = exc.__cause__
                 if isinstance(cause, BlockingIOError):
                     _check_scheduler_write_budget(deadline)
+                if (deadline is None and prepared_due is not None and _due_projection_contended(exc)
+                        and self._published_due_covers(prepared_due)):
+                    return
                 if deadline is None or not _sqlite_lock_contended(cause):
                     raise
                 raise SchedulerStoreBusyError(
@@ -3892,6 +3893,18 @@ class _SchedulerStoreSupport:
                     details={"lock_kind": "due_projection_sqlite", "effect_outcome": "not_started",
                              "next_action": "保留原调度续点，待全局到期索引写锁释放后重试。"},
                 ) from exc
+
+    # LLM: 索引只负责叫醒，执行前总按主账重新核对（与 _write_queued_claim_unlocked 的覆盖口径相同）：已发表的提示不晚于新的
+    #   到期时间就不会漏醒，主账照写；提示到点后，到期车道按主账重算并补上索引。没有提示、提示更晚或读不到时不算覆盖。
+    #   只用于正在执行的轮次（没有调度拍期限）：拍内写入仍按原样推迟，下一拍重试，不丢。
+    # 函数用途: 索引正忙写不进时，判断留着旧提示是否仍能按时叫醒本户。
+    def _published_due_covers(self, next_due: float) -> bool:
+        try:
+            published = self.due_index.owner_due_projection(
+                self.due_owner, deadline=time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0)
+        except SchedulerDueIndexError:  # keep: 读不到旧提示就证明不了覆盖，调用方照原样报告这次写入被拒绝
+            return False
+        return published is not None and (next_due <= 0 or 0 < published[0] <= next_due)
 
     # LLM: 只读遍历本代不可变账本，坏行仍隔离披露；不修改来源或提供运行终态证明。
     # 函数用途: 汇总当前owner计划和run的损坏诊断。
@@ -6185,7 +6198,9 @@ def _resolve_expired_claim(
 ) -> dict[str, object] | None:
     if run["status"] not in {"claimed", "running"}:
         return run
-    if float(run.get("claim_expires_at") or 0.0) > current:
+    # 租约没到期时只认本机另一个进程的死亡证明：它已确证不在，就不必再等；本进程自己的领取和别处写下的仍等租约。
+    if float(run.get("claim_expires_at") or 0.0) > current and (
+            run.get("runner_host") != tool_operation_host_id() or run["runner_pid"] == os.getpid()):
         return None
     if _runner_liveness(run) != "dead":
         return None

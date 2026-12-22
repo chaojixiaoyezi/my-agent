@@ -45,7 +45,7 @@ from ..agent.common.fast_dataclass import fast_frozen, fast_replace
 from ..agent.common.fast_time import utc_now_iso
 from ..agent.common.keyed_heap import KeyedHeap
 from ..agent.concurrency import DurableDaemonThreadPoolExecutor
-from ..agent.concurrency.daemon_executor import gateway_worker_idle_timeout
+from ..agent.concurrency.daemon_executor import gateway_worker_idle_timeout, job_result
 from ..agent.concurrency.wake_event import WakeableEvent
 from ..agent.contracts.diagnostics import redact_diagnostic_text
 from ..agent.conversation import (
@@ -81,7 +81,6 @@ from ..agent.gateway_parts.lease_service import (
     GATEWAY_HEARTBEAT_INTERVAL_SECONDS as _REQUEST_LEASE_INTERVAL_SECONDS,
 )
 from ..agent.gateway_parts.loop_health import (
-    DISPATCHER_STALL_TIMEOUT_SECONDS,
     collect_segment_stages,
     evaluate_background_main_stall,
     evaluate_dispatcher_stall,
@@ -435,15 +434,12 @@ def _note_dispatch_progress(scan_gate, *, completed: bool) -> None:
 def _guarded_dispatch_tick(dispatcher: _RequestDispatcher) -> float:
     loop_health.mark_tick_started()
     site = _LoopSite("dispatcher", "gateway_request_dispatch.tick", "dispatcher", GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
-    _dispatch_stall_watchdog(DISPATCHER_STALL_TIMEOUT_SECONDS)
     try:
         dispatched = dispatcher.tick()
     except Exception as exc:
         _note_loop_tick_error(site, exc, dispatcher.backoff)
         loop_health.mark_tick_finished(0)
         return _wait_after_loop_error(dispatcher.backoff, site.interval)
-    finally:
-        _dispatch_stall_watchdog(0)
     loop_health.mark_tick_finished(dispatched)
     if dispatched > 0:
         return 0.0
@@ -451,18 +447,6 @@ def _guarded_dispatch_tick(dispatcher: _RequestDispatcher) -> float:
         return _wait_after_loop_error(dispatcher.backoff, site.interval)
     dispatcher.backoff.record_success()
     return site.interval
-
-
-# LLM: 诊断故障不能改变tick、退避或原BaseException；模块持有fd时才操作C定时器。
-# 函数用途: 尽力武装或撤销派发看门狗，异常仅报告。
-def _dispatch_stall_watchdog(seconds: float) -> None:
-    try:
-        if seconds > 0:
-            hang_diagnostics.arm_stall_watchdog(seconds)
-        else:
-            hang_diagnostics.disarm_stall_watchdog()
-    except Exception as exc:
-        _print_gateway_loop_error("gateway.dispatcher.watchdog", "dispatcher", exc)
 
 
 # LLM: 一个后台循环的错误落点：loop 是 loop_health 里的计数键，context 是错误报告上下文，worker_id 是打印里的执行者，
@@ -1922,7 +1906,7 @@ class _RequestDispatcher:
         self._note_segment_progress()
         closing_backoff = self.__dict__.setdefault("_closing_backoff", LoopErrorBackoff())
         self._run_segment(_CLOSING_SITE, closing_backoff, self._closing_deadline_once)
-        # 与 closing 段同为每轮有界段（retention_scan_slice_ms 限时），只刷新看门狗不插重派发；
+        # 与 closing 段同为每轮有界段（retention_scan_slice_ms 限时），只刷新在途时钟不插重派发；
         # 失败按本段退避推迟，成功时下一轮立即继续上一片留下的游标。
         if time.monotonic() >= self.__dict__.get("_next_control_retention_at", 0.0):
             self._note_segment_progress()
@@ -2018,12 +2002,12 @@ class _RequestDispatcher:
         for key, job in tuple(publishing.items()):
             if job.done():
                 del publishing[key]
-                job.result()
+                job_result(job)
         previous = self.__dict__.get('_stop_proof_flight')
         if previous is not None and previous.done():
             self._stop_proof_flight = None
             if not previous.cancelled():
-                previous.result()
+                job_result(previous)
             previous = None
         binding = getattr(getattr(self, 'context', None), 'stop_lane_binding', None)
         if binding is not None and not binding.done():
@@ -2298,11 +2282,10 @@ class _RequestDispatcher:
         return LaneIdle(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS,
                         None if due is None else max(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS, due))
 
-    # LLM: 相邻维护段切换时同步刷新loop_health在途单调钟与faulthandler看门狗预算；裸调tick不在途时不武装看门狗。
+    # LLM: 相邻维护段切换时刷新loop_health在途单调钟；裸调tick不在途时不刷新。
     # 函数用途: 在进入下一维护段前重置单段卡死超时预算。
     def _note_segment_progress(self) -> None:
-        if loop_health.note_dispatch_tick_progress():
-            _dispatch_stall_watchdog(DISPATCHER_STALL_TIMEOUT_SECONDS)
+        loop_health.note_dispatch_tick_progress()
 
 
     def _run_lane_segment_result(
@@ -3596,13 +3579,44 @@ def _ready_for_background_work(ready_event, stop_event) -> bool:
     return not stop_event.is_set()
 
 
-def _gateway_background_main_loop(context: GatewayRunContext, stop_event: threading.Event) -> None:
+def _construct_with_backoff(build: Callable[[], object], stop_event: threading.Event, site: _LoopSite) -> object:
+    """开机时数据库忙或句柄暂缺，只按循环原有的退避推迟这条车道，不能让它到下次重启前一直缺席；停机时返回 None。"""
+    backoff = LoopErrorBackoff()
+    while not stop_event.is_set():
+        try:
+            return build()
+        except Exception as exc:
+            _note_loop_tick_error(site, exc, backoff)
+        stop_event.wait(_wait_after_loop_error(backoff, site.interval))
+    return None
+
+
+def _start_lane(start: Callable, context, stop_event: threading.Event, worker_id: str) -> threading.Thread | None:
+    """辅助车道造不出来时留一条线程按退避再造，不挡住后台主循环和其他车道。"""
+    site = _LoopSite(worker_id, start.__name__, worker_id)
     try:
-        supervisor = _BackgroundMainSupervisor(context)
-        poll_interval = supervisor.poll_interval
+        return start(context, stop_event)
     except Exception as exc:
-        _print_gateway_loop_error("gateway_background_main.initialize", "background-main", exc)
+        _print_gateway_loop_error(site.context, worker_id, exc)
+
+    def start_later() -> None:
+        lane = _construct_with_backoff(lambda: start(context, stop_event), stop_event, site)
+        if lane is not None:
+            lane.join()
+
+    return start_gateway_loop_thread(f"gateway-{worker_id}-start", start_later)
+
+
+def _gateway_background_main_loop(context: GatewayRunContext, stop_event: threading.Event) -> None:
+    loop_health.mark_background_main_started()
+    supervisor = _construct_with_backoff(
+        lambda: _BackgroundMainSupervisor(context), stop_event,
+        _LoopSite("background-main", "gateway_background_main.initialize", "background-main"),
+    )
+    if supervisor is None:
+        loop_health.mark_background_main_stopped()
         return
+    poll_interval = supervisor.poll_interval
     # 提示初始化失败只降级本次提示，不能让原三条辅助循环和主循环等候重试。
     hints = None
     try:
@@ -3616,16 +3630,17 @@ def _gateway_background_main_loop(context: GatewayRunContext, stop_event: thread
             hints.close()
         hints = context.agent._owner_wake_hints = None
         supervisor._wake_hints = None
-    reconcile_thread = _start_orphan_reconcile_loop(context, stop_event)
-    maintenance_thread = _start_owner_maintenance_loop(context, stop_event)
-    migration_thread = _start_storage_migration_loop(context, stop_event)
+    reconcile_thread = _start_lane(_start_orphan_reconcile_loop, context, stop_event, "orphan-reconcile")
+    maintenance_thread = _start_lane(_start_owner_maintenance_loop, context, stop_event, "owner-maintenance")
+    migration_thread = _start_lane(_start_storage_migration_loop, context, stop_event, "storage-migration")
     scheduler_due_thread = None
     try:
         # 只闸住领取和执行：启动恢复、监听、停机和提示订阅均不依赖本轮首次 tick。
         if not _ready_for_background_work(getattr(context, "cold_start_ready_event", None), stop_event):
             return
-        scheduler_due_thread = _start_scheduler_due_loop(context, stop_event)
+        scheduler_due_thread = _start_lane(_start_scheduler_due_loop, context, stop_event, "scheduler-due")
         _run_background_main_ticks(supervisor, stop_event, poll_interval)
+        loop_health.mark_background_main_stopped()
     finally:
         if hints is not None:
             hints.close()
@@ -3696,11 +3711,7 @@ def _start_orphan_reconcile_loop(
     is blocked.  This controller owns no conversation turn; it only reconciles
     structured runner state on its own clock.
     """
-    try:
-        reconciler = _GatewayOrphanReconciler(context)
-    except Exception as exc:
-        _print_gateway_loop_error("gateway_orphan_reconcile.initialize", "orphan-reconcile", exc)
-        return None
+    reconciler = _GatewayOrphanReconciler(context)
     if reconciler.interval <= 0:
         return None
     return start_gateway_loop_thread("gateway-orphan-reconcile", reconciler.run, (stop_event,))
@@ -3712,11 +3723,7 @@ def _start_owner_maintenance_loop(
     context: GatewayRunContext,
     stop_event: threading.Event,
 ) -> threading.Thread | None:
-    try:
-        controller = _GatewayOwnerMaintenanceController(context)
-    except Exception as exc:
-        _print_gateway_loop_error("gateway_owner_maintenance.initialize", "owner-maintenance", exc)
-        return None
+    controller = _GatewayOwnerMaintenanceController(context)
     has_cold_settled = int(getattr(controller, "_cold_settled_ttl", 0) or 0) > 0
     if controller.interval <= 0 and not has_cold_settled:
         return None
@@ -3732,11 +3739,7 @@ def _start_storage_migration_loop(
     context: GatewayRunContext,
     stop_event: threading.Event,
 ) -> threading.Thread | None:
-    try:
-        controller = _GatewayStorageMigrationController(context)
-    except Exception as exc:
-        _print_gateway_loop_error("gateway_storage_migration.initialize", "storage-migration", exc)
-        return None
+    controller = _GatewayStorageMigrationController(context)
     if controller.cpu_budget <= 0 or controller.owners_dir is None:
         return None
     return start_gateway_loop_thread("gateway-storage-migration", controller.run, (stop_event,))
@@ -4340,11 +4343,7 @@ def _start_scheduler_due_loop(
     context: GatewayRunContext,
     stop_event: threading.Event,
 ) -> threading.Thread | None:
-    try:
-        controller = _GatewaySchedulerDueController(context)
-    except Exception as exc:
-        _print_gateway_loop_error("gateway_scheduler_due.initialize", "scheduler-due", exc)
-        return None
+    controller = _GatewaySchedulerDueController(context)
     hints = getattr(getattr(context, "agent", None), "_owner_wake_hints", None)
     if hints is not None:
         hints.bind_controller("scheduler_due", controller)
@@ -5549,7 +5548,6 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         self._startup_started_at = time.monotonic()
         self._base_agent = _gateway_agent_from_context(context)
         self._shutdown_control = getattr(context, "background_shutdown", None) or BackgroundShutdown()
-        self._shutdown_control.bind(self)
         self._channels = self._base_agent.delivery_service
         self._registry = shared_active_owner_registry(getattr(context, "agent", None))
         self._base_scheduler = self._new_owner_scheduler(self._base_agent)
@@ -5616,6 +5614,8 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             self._curator_quota_path = Path(str(index_dir)) / "curator_daily_quota.json"
             self._heartbeat_path = Path(str(index_dir)) / "background_supervisor_heartbeat.json"
             self._load_curator_quota()
+        # 造完才绑定：中途失败的实例没有责任可收，也不能占住唯一绑定位挡住下一次构造。
+        self._shutdown_control.bind(self)
 
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
     # 函数用途: 读取当天Curator已用配额，跨天重置而非恢复旧日额度。
@@ -5769,7 +5769,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
     def _finish_scheduler_lane(self, owner_key: object, future: object) -> None:
         self.__dict__.get("_scheduler_lane_owners", set()).discard(owner_key)
         try:
-            scheduler, wake_ids, continuable = future.result()
+            scheduler, wake_ids, continuable = job_result(future)
         except Exception as exc:
             del future  # 保留原异常，仅释放消费帧持有的 Future。
             _print_gateway_loop_error("gateway_background_main.scheduler_lane", str(owner_key), exc)
@@ -5788,7 +5788,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
     # 函数用途: 解析一次维护future的真实结果，不把异常写成成功。
     def _tick_result(self, future: object, key: object) -> list[object]:
         try:
-            return list(future.result() or [])
+            return list(job_result(future) or [])
         except Exception as exc:
             del future
             _print_gateway_loop_error("gateway_background_main.owner_result", str(key), exc)
@@ -5890,7 +5890,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
     def _apply_owner_discovery(self, future, cursor, interval) -> None:
         """在原停机提交门内登记完成页。读失败保留原游标并限制重试频率。"""
         try:
-            page = future.result()
+            page = job_result(future)
         except Exception:  # noqa: BLE001 发现只是提示，失败保留原页
             logging.getLogger(__name__).warning("owner wake discovery failed (owners_dir=%s)",
                                                 getattr(getattr(self._base_agent, "home_paths", None), "owners_dir", None),
@@ -6216,7 +6216,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             previous, future, submitted = work
             self._scheduler_history_work = work = None
             try:
-                result = future.result()
+                result = job_result(future)
             except Exception as exc:
                 result = {"complete": False, "error": type(exc).__name__}
             if result.get("error"):
@@ -6295,7 +6295,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         if future is not None and future.done():
             self._learning_repair_future = self._learning_repair_scheduler = None
             try:
-                future.result()
+                job_result(future)
             except Exception:
                 logging.getLogger(__name__).warning("GATEWAY_LEARNING_REPAIR_WORKER_FAILED", exc_info=True)
         from ..agent.conversation.session_tasks import completed_learning_repair_due
@@ -8492,7 +8492,7 @@ class _GatewaySchedulerDueController:
             return
         self._projection_future = None
         try:
-            pending = future.result()
+            pending = job_result(future)
         except Exception as exc:
             from ..agent.io.projection_read_error import ProjectionReadUnavailableError
             from ..agent.scheduler.due_index import SchedulerDueIndexError
@@ -8735,7 +8735,7 @@ class _GatewayOrphanReconciler:
     @staticmethod
     def _consume_sweep_result(future: object, label: str) -> object:
         try:
-            return future.result()
+            return job_result(future)
         except Exception as exc:
             del future
             _print_gateway_loop_error(
@@ -9369,6 +9369,8 @@ def _write_gateway_heartbeat(
             "inflight": admission.snapshot(),
             # 派发线程存活与最近一次 tick：有 pending 却没人派发时，先看这里而不是只看 pending 数。
             **health,
+            # 后台主循环管监控、提醒和后台回合；它不在了，前台照常回答，只有这里看得出来。
+            **background,
         },
     )
 

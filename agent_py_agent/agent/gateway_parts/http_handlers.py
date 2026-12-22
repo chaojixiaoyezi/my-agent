@@ -839,6 +839,13 @@ def handle_input_status(handler, server) -> None:
     handler._send_json(200, gateway_http_input_status_payload(receipt))
 
 
+# 函数用途: 原记录正在移动、改写或暂时读不到，归属还核不了：请客户端稍后按原编号再查，不当成没有权限。
+def _send_record_busy(handler, request_id: str) -> None:
+    handler._send_json(503, {"request_id": request_id, "ok": False, "status": "waiting",
+                             "error_code": "GATEWAY_LOCK_BUSY", "effect_outcome": "not_started",
+                             "next_action": "稍后按原 request_id 重新读取。请勿重发任务。"})
+
+
 # 规范归档已包含完整答复，显示端直接读取，响应投影由独立维修循环维护。
 def _send_archived_terminal_result(
     handler,
@@ -860,8 +867,8 @@ def _send_archived_terminal_result(
         include_sealed=include_sealed,
     )
     payload = terminal_report.payload
-    # 索引忙/覆盖初始化只说明暂时无法核对归属，普通用户也回可重试 503，不能当越权 403 让渠道隔离待回送。
-    if terminal_report.lock_busy:
+    # 索引忙/覆盖初始化/暂时读不到只说明暂时无法核对归属，普通用户也回可重试 503，不能当越权 403 让渠道隔离待回送。
+    if terminal_report.lock_busy or terminal_report.transient:
         pending = isinstance(terminal_report.source_error, GatewayArchiveCoveragePending)
         handler._send_json(503, {
             "request_id": access.request_id,
@@ -950,9 +957,7 @@ def handle_progress(handler, server) -> None:
         _send_request_denial(handler, 404, "not found", request_id)
         return
     if access_state is _FinishedRequestAccess.BUSY:
-        handler._send_json(503, {"request_id": request_id, "ok": False, "status": "waiting",
-                                 "error_code": "GATEWAY_LOCK_BUSY", "effect_outcome": "not_started",
-                                 "next_action": "稍后按原 request_id 重新读取进度。请勿重发任务。"})
+        _send_record_busy(handler, request_id)
         return
     if access_state is not _FinishedRequestAccess.ALLOWED:
         _send_request_denial(handler, 403, "forbidden", request_id)
@@ -1401,7 +1406,10 @@ def _send_pending_state(handler, folder, status: str, access: _ResultAccessConte
         if payload else _all_user_access(access)
     )
     if not can_read:
-        _send_request_denial(handler, 403, "forbidden", access.request_id)
+        if observed.lock_busy or observed.transient:
+            _send_record_busy(handler, access.request_id)
+        else:
+            _send_request_denial(handler, 403, "forbidden", access.request_id)
         return True
     response = {"status": status, "request_id": access.request_id}
     if payload and request_load_error is None:
@@ -1588,8 +1596,14 @@ def _can_read_finished_request(paths, access: _ResultAccessContext) -> _Finished
         if not request_path.exists():
             continue
         found_request = True
-        payload, load_error = _read_payload_report(request_path, context="gateway.http_result_request.read")
-        if load_error or not _can_read_payload(payload, access.user_id, access.permission, access.channel):
+        try:
+            payload = json.loads(request_path.read_text(encoding="utf-8"))
+        except OSError:
+            return _FinishedRequestAccess.BUSY  # 刚被队列移到下一处，或暂时读不到：稍后再问，不是没有权限。
+        except ValueError:
+            return _FinishedRequestAccess.DENIED
+        if not isinstance(payload, dict) or not _can_read_payload(
+                payload, access.user_id, access.permission, access.channel):
             return _FinishedRequestAccess.DENIED
     if found_request:
         return _FinishedRequestAccess.ALLOWED
@@ -1603,30 +1617,6 @@ def _can_read_finished_request(paths, access: _ResultAccessContext) -> _Finished
     if sealed.load_error or not _can_read_payload(sealed.payload, access.user_id, access.permission, access.channel):
         return _FinishedRequestAccess.DENIED
     return _FinishedRequestAccess.ALLOWED
-
-
-# LLM: JSON根必须为对象，IO/编码/解析错误保留诊断；本函数只读，不授权文件来源。
-# 函数用途: 读取HTTP结果文件并同时返回真实结构化读取错误。
-def _read_payload_report(path, *, context: str) -> tuple[dict, dict[str, Any] | None]:
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
-        return {}, _payload_load_error(path, exc, context)
-    if isinstance(payload, dict):
-        return payload, None
-    return {}, _payload_load_error(
-        path,
-        ValueError(f"gateway payload JSON root is {type(payload).__name__}, expected object"),
-        context,
-    )
-
-
-# LLM: 原runtime错误结构加准确路径，不按异常正文改变权限、任务状态或重试路线。
-# 函数用途: 构造结果文件读取失败的统一诊断。
-def _payload_load_error(path, exc: BaseException, context: str) -> dict[str, Any]:
-    report = runtime_error_report(exc, context=context)
-    report["path"] = str(path)
-    return report
 
 
 # LLM: 原认证/HostActor/media/receipt-first不变；delivery_intent只选原auto/queue分派，坏值零准备，queue两Count禁活动追加且纳入digest。任务只由原goal/prompt解析，客户端system_task不授信。

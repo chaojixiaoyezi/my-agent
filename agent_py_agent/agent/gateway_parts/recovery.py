@@ -486,7 +486,7 @@ def _recover_processing_paths(paths, entries, context, *, deadline=None, retry=N
 
                 # 已观察到终态依据，按原执行代次交给持久化车道。登记不占用已过期扫描片。
                 outcome = note_deferred_terminal_closeout(paths, payload_report.payload)
-                if outcome not in ("noted", "present") and retry is not None:
+                if outcome not in ("noted", "present", "held") and retry is not None:
                     retry(request_path)
                 if deadline is not None and time.monotonic() >= deadline:
                     break

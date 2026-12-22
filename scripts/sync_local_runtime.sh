@@ -37,6 +37,9 @@ paths = [Path(sys.prefix), Path(sysconfig.get_path("data"))]
 site = Path(sysconfig.get_path("purelib"))
 if any(path.resolve() != runtime for path in paths) or not site.resolve().is_relative_to(runtime):
     sys.exit("解释器安装路径与候选运行时不符。尚未安装，请检查候选解释器。")
+# 解释器自带的 SQLite 关文件时会丢锁，_json 在别的线程改对象时段错误。这里只看两个修复过的库在不在，在却没生效由网关启动时拒绝。
+if not all(list(site.glob(f"my_agent_sqlite/{name}.*")) for name in ("_sqlite3", "_json")):
+    sys.exit("候选运行时没有装 SQLite/JSON 修复模块 my_agent_sqlite。尚未安装，请先按 docs/guides/PRIVATE_OFFLINE_RELEASE.md 编译并装好它。")
 ' "$runtime"
 
   while IFS= read -r name; do

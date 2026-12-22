@@ -1,5 +1,6 @@
 """写回只提前原复核，不提前结案；只受理仍在池中的那一代。"""
 import time
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +19,9 @@ def _collect(s, agent, monkeypatch, *, wake_ids=()):
     s._registry.scheduler_changes(8)
     scheduler = s._owner_schedulers[id(agent)]
     monkeypatch.setattr(retire, '_scan_owner_retirement', lambda *_: pytest.fail('regular rotation'))
-    s._finish_scheduler_lane(id(agent), SimpleNamespace(result=lambda: (scheduler, wake_ids, False)))
+    finished = Future()
+    finished.set_result((scheduler, wake_ids, False))
+    s._finish_scheduler_lane(id(agent), finished)
 
     def submit(operation, rows, kept):
         assert operation is retire._verify_owner_retirement and kept is state.kept_until

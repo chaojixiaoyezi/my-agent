@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import re
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,6 +17,7 @@ from html import unescape
 from html.parser import HTMLParser
 from typing import Any
 
+from ..backends.gateway_request_limits import stdlib_response_socket
 from ..common.cancellation import (
     ToolCancelled,
     cancellation_requested,
@@ -590,6 +593,15 @@ def _provider_egress_denial(provider: WebSearchProvider, policy: NetworkEgressPo
     return {"provider": provider.name, "error": decision.code, "message": decision.message()}
 
 
+# LLM: 由停止线程调用，只断开 socket 让读取立刻返回；关闭留给读取线程。响应的 close 要等读取线程放开缓冲锁，
+#   在停止线程里 close 会一直等到读超时，对端慢慢发时没有尽头。正文已读完时没有 socket，无需唤醒。
+# 函数用途: 唤醒正在等搜索来源数据的读取线程。
+def _wake_search_reader(response: Any) -> None:
+    transport = stdlib_response_socket(response)
+    if transport is not None:
+        transport.shutdown(socket.SHUT_RDWR)
+
+
 # LLM: 搜索 HTML 与抓取正文一样必须有读取上限；超过容量报告来源失败，不能先读完再切片。有 owner 出站层时改走逐跳
 #   校验传输（每跳含重定向都过同一网络闸并固定连接 IP）；无 owner 出站层（管理员未收窄）时 urlopen 路径逐字节不变。
 # 函数用途: 可取消地读取最多 2 MiB 搜索页面，避免异常上游撑爆内存。
@@ -600,12 +612,12 @@ def _read_search_response(request: urllib.request.Request, timeout: int) -> str:
     if scope is not None:
         return _read_checked_search_response(request, timeout, scope)
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        with register_cancellation_callback(response.close):
+        with register_cancellation_callback(lambda: _wake_search_reader(response)):
             try:
                 body = response.read(_SEARCH_RESPONSE_MAX_BYTES + 1)
                 if len(body) > _SEARCH_RESPONSE_MAX_BYTES:
                     raise ValueError("搜索响应超过 2 MiB 上限")
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, http.client.HTTPException) as exc:
                 if cancellation_requested():
                     raise ToolCancelled("cancelled") from exc
                 raise

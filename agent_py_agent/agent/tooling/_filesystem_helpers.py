@@ -270,8 +270,8 @@ def _finish_discovery_read(process: subprocess.Popen[str], stop: Callable[[subpr
 
 
 @contextmanager
-def _discovery_process_budget(process, state, stop, *, on_timeout=None):
-    """期限堆只提交短通知，实际停止与原子进程回收仍由原回调负责。"""
+def _discovery_process_budget(process, state, stop, *, on_timeout=None, from_now=False, reason='rg_time_limit'):
+    """期限堆只提交短通知，实际停止与原子进程回收仍由原回调负责；from_now 从此刻而不是从整次扫描开始计时。"""
     if state is None:
         yield
         return
@@ -286,7 +286,7 @@ def _discovery_process_budget(process, state, stop, *, on_timeout=None):
         try:
             if process.poll() is not None:
                 return
-            _mark_scan_timeout(state, 'rg_time_limit')
+            _mark_scan_timeout(state, reason)
             if on_timeout is not None:
                 on_timeout()
             stop(process)
@@ -301,7 +301,8 @@ def _discovery_process_budget(process, state, stop, *, on_timeout=None):
 
     handle = DeferredCall(submit_expiry)
     try:
-        remaining = max(0.0, _FALLBACK_SCAN_MAX_SECONDS - (time.monotonic() - state.started_at))
+        elapsed = 0.0 if from_now else time.monotonic() - state.started_at
+        remaining = max(0.0, _FALLBACK_SCAN_MAX_SECONDS - elapsed)
         _DISCOVERY_DEADLINES.start(handle, remaining)
         yield
     finally:

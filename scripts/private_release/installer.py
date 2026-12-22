@@ -7,6 +7,7 @@ import contextvars
 import ctypes
 import errno
 import fcntl
+import getpass
 import hashlib
 import json
 import math
@@ -89,6 +90,27 @@ def prune_runtime_bytecode(root: Path, manifest: dict) -> list[str]:
         if not os.listdir(directory):
             os.rmdir(directory)
     return sorted(removed)
+
+
+# LLM: 只用已校验安装包里的同名成员补回缺失或内容不符的清单内文件与链接，逐个原子替换；清单外的文件不动，仍由随后的 verify 拒绝。
+#   调用方已持安装锁并确认没有本安装进程在运行，且两边 release.json 逐字节相同。
+# 函数用途: 重装同一版本时修好坏掉的已装文件，返回补回的相对路径。
+def restore_damaged_files(target: Path, bundle: Path, manifest: dict) -> list[str]:
+    restored = []
+    for relative, expected in manifest["files"].items():
+        path = target / relative
+        if "link" in expected:
+            if path.is_symlink() and os.readlink(path) == expected["link"]:
+                continue
+        elif (path.is_file() and not path.is_symlink()
+                and hashlib.sha256(path.read_bytes()).hexdigest() == expected["sha256"]):
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        replacement = path.with_name(f".restore-{os.getpid()}")
+        shutil.copy2(bundle / relative, replacement, follow_symlinks=False)
+        os.replace(replacement, path)
+        restored.append(relative)
+    return restored
 
 
 # LLM: 只按本安装releases下真实exe发现PID；stat或命令行不可读也不能绕过最后安装阻断，不发信号。
@@ -1035,7 +1057,13 @@ def install(bundle: Path, prefix: Path, *, settle_background_on_update: bool = F
             if (target / "release.json").read_bytes() != (bundle / "release.json").read_bytes():
                 raise ValueError("同版本已有不同内容，必须使用新的发行版本号")
             prune_runtime_bytecode(target, manifest)
-            if verify(target) != manifest:
+            try:
+                installed = verify(target)
+            except ValueError as damage:
+                restored = restore_damaged_files(target, bundle, manifest)
+                print(f"已装的同一版本不完整（{damage}），已从安装包补回 {len(restored)} 个文件：{'、'.join(restored[:5])}", flush=True)
+                installed = verify(target)
+            if installed != manifest:
                 raise ValueError("发行包在校验后已改变，请重新取得完整安装包")
         else:
             staging = releases / f".staging-{os.getpid()}"
@@ -1993,6 +2021,23 @@ def _linux_bwrap_preflight(prefix: Path) -> str | None:
     return None
 
 
+# LLM: 只读提示，不安装、不启用任何服务；守望状态读不出时按没有启用提示，不把已完成的安装改判失败。
+# 函数用途: 本安装没有启用守望服务时，说明网关崩溃或重启后不会自己启动，并给出要执行的命令。
+def _unattended_gateway_notice(prefix: Path, command: str) -> str | None:
+    try:
+        if _installed_supervisor_unit(prefix, _update_service_paths(prefix).root) is not None:
+            return None
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"守望服务状态没有读到：{error}")
+    if shutil.which("systemctl") is None:
+        return ("注意：这台机器没有 systemd，网关崩溃或机器重启后不会自己启动，"
+                f"需要手动执行：{command} gateway start --ready-timeout 30\n"
+                f"执行 {command} gateway supervisor start 后，网关崩溃会自动重启；机器重启后这条命令要再执行一次。")
+    account = shlex.quote(getpass.getuser())
+    return ("注意：守望服务还没有启用，网关崩溃或机器重启后不会自己启动。需要自动启动时，用运行网关的账号执行这两条命令：\n"
+            f"loginctl enable-linger {account}\n{command} gateway supervisor install-service")
+
+
 # LLM: 安装切换沿原服务排空；主失败与恢复失败必须同时报告，中断亦尝试原恢复，不将超时/未知签成功。
 #   失败回滚只恢复更新前在运行的组件；仅--update成功才确保Gateway、已配置飞书与本安装已启用Supervisor在线。
 # 函数用途: 校验并更新原实例，恢复原连接；保留安装首因且不掩盖恢复欠账。
@@ -2067,6 +2112,8 @@ def main() -> int:
     print(f"更新：退出 TUI 后，执行 {command} update --package 新包.run；也可 bash 新包.run --update（自动识别原目录）")
     if warning := _linux_bwrap_preflight(Path(result["prefix"])):
         print(warning)
+    if notice := _unattended_gateway_notice(Path(result["prefix"]), command):
+        print(notice)
     return 0
 
 

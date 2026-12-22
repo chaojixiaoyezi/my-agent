@@ -1,4 +1,4 @@
-"""卡顿诊断：单测模拟内核只读事实；真实信号和C看门狗仅作用于临时子进程。"""
+"""卡顿诊断：单测模拟内核只读事实；真实信号仅作用于临时子进程。"""
 from __future__ import annotations
 
 import gc
@@ -18,25 +18,23 @@ from agent_py_agent.agent.gateway_parts import hang_diagnostics as hd
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
 
-# LLM: pytest主进程不能安装真实信号或C定时器；真实导出在独立子进程中验证，替身仅记录生命周期调用。
+# LLM: pytest主进程不能安装真实信号；真实导出在独立子进程中验证，替身仅记录生命周期调用。
 # 函数用途: 隔离模块状态并捕获faulthandler参数，测试结束恢复原回调。
 @pytest.fixture(autouse=True)
 def isolated_diagnostics(monkeypatch):
     calls = []
     monkeypatch.setattr(hd.faulthandler, "register", lambda *a, **kw: calls.append(("register", a, kw)), raising=False)
     monkeypatch.setattr(hd.faulthandler, "unregister", lambda *a: calls.append(("unregister", a, {})), raising=False)
-    monkeypatch.setattr(hd.faulthandler, "dump_traceback_later", lambda *a, **kw: calls.append(("arm", a, kw)))
-    monkeypatch.setattr(hd.faulthandler, "cancel_dump_traceback_later", lambda: calls.append(("cancel", (), {})))
     hd.close()
     calls.clear()
     yield calls
     hd.close()
 
 
-# LLM: 注册、定时器参数及退出顺序必须来自公开入口；不把调用成功等同真实栈导出。
+# LLM: 注册参数及退出顺序必须来自公开入口；不把调用成功等同真实栈导出。
 # 函数用途: 钉住安装、重置及幂等关闭的文件和回调生命周期。
 @pytest.mark.skipif(os.name != "posix" or not hasattr(signal, "SIGUSR1"), reason="需要POSIX SIGUSR1")
-def test_install_arm_close_lifecycle(tmp_path, isolated_diagnostics):
+def test_install_close_lifecycle(tmp_path, isolated_diagnostics):
     assert hd.install(tmp_path) is True
     handle = hd._handle
     assert handle is not None and not handle.closed
@@ -44,16 +42,14 @@ def test_install_arm_close_lifecycle(tmp_path, isolated_diagnostics):
     register = next(call for call in isolated_diagnostics if call[0] == "register")
     assert register[1] == (signal.SIGUSR1,)
     assert register[2] == {"file": handle, "all_threads": True, "chain": False}
-    hd.arm_stall_watchdog(2.5)
-    assert isolated_diagnostics[-1] == ("arm", (2.5,), {"repeat": False, "file": handle, "exit": False})
     hd.close()
     assert handle.closed and hd._handle is None
     assert hd._gc_probe not in gc.callbacks
-    assert [call[0] for call in isolated_diagnostics][-2:] == ["cancel", "unregister"]
+    assert [call[0] for call in isolated_diagnostics] == ["register", "unregister"]
     hd.close()
 
 
-# LLM: 重装必须撤销旧C引用再关闭旧fd；同文件追加保留原记录，不重复挂GC回调。
+# LLM: 重装必须撤销旧注册再关闭旧fd；同文件追加保留原记录，不重复挂GC回调。
 # 函数用途: 防止重复初始化泄漏文件描述符和回调。
 @pytest.mark.skipif(os.name != "posix" or not hasattr(signal, "SIGUSR1"), reason="需要POSIX SIGUSR1")
 def test_reinstall_closes_old_handle_and_preserves_append(tmp_path):
@@ -68,14 +64,13 @@ def test_reinstall_closes_old_handle_and_preserves_append(tmp_path):
     assert dump.stat().st_mode & 0o777 == 0o600
 
 
-# LLM: 打开失败不能安装半套回调，且未安装时arm必须无副作用。
-# 函数用途: 验证诊断不可写时降级，不阻断业务或触发定时器。
+# LLM: 打开失败不能安装半套回调。
+# 函数用途: 验证诊断不可写时降级，不阻断业务。
 def test_install_open_failure_leaves_no_state(tmp_path, isolated_diagnostics):
     bad_root = tmp_path / "file"
     bad_root.write_text("not a directory")
     assert hd.install(bad_root) is False
     assert hd._handle is None and hd._gc_probe not in gc.callbacks
-    hd.arm_stall_watchdog(1)
     assert isolated_diagnostics == []
 
 
@@ -132,18 +127,6 @@ def test_gc_threshold_and_generation(tmp_path, monkeypatch, generation, elapsed,
     hd._gc_probe("start", {"generation": generation})
     hd._gc_probe("stop", {"generation": generation, "collected": 0})
     assert len((tmp_path / hd.GATEWAY_HANG_DUMP_FILENAME).read_text().splitlines()) == expected
-
-
-# LLM: 已启动的进程级watchdog在配置0时必须取消，非有限值不能传给C层定时器。
-# 函数用途: 防止关闭/非法阈值仍留下旧定时导出。
-@pytest.mark.parametrize("seconds", [0, -1, float("nan"), float("inf")])
-def test_disabled_watchdog_cancels_previous_arm(tmp_path, isolated_diagnostics, seconds):
-    hd.install(tmp_path)
-    assert hd._handle is not None
-    hd.arm_stall_watchdog(5)
-    hd.arm_stall_watchdog(seconds)
-    assert [call[0] for call in isolated_diagnostics].count("arm") == 1
-    assert isolated_diagnostics[-1][0] == "cancel"
 
 
 # LLM: 仅建立合成/proc，不读取真实进程正文；状态白名单与等待点频次使用明确可重算样本。
@@ -273,33 +256,29 @@ def test_gc_probe_tolerates_closed_handle(tmp_path, monkeypatch):
 
 
 # LLM: 仅对测试自身持有的新子进程注册/发送信号，Windows不执行POSIX用例；无/proc平台明确使用合成捕获位。
-# 函数用途: 真正验证SIGUSR1导出和C层一次性watchdog，不拿mock回执冒充线程栈。
+# 函数用途: 真正验证SIGUSR1导出，不拿mock回执冒充线程栈。
 @pytest.mark.skipif(os.name != "posix" or not hasattr(signal, "SIGUSR1"), reason="需要POSIX SIGUSR1")
-@pytest.mark.parametrize("mode", ["signal", "watchdog"])
-def test_real_child_dumps_all_threads(tmp_path, mode):
+def test_real_child_dumps_all_threads(tmp_path):
     script = textwrap.dedent('''
         import json, os, signal, sys, threading, time
         from pathlib import Path
         from agent_py_agent.agent.gateway_parts import hang_diagnostics as hd
-        root, mode = Path(sys.argv[1]), sys.argv[2]
+        root = Path(sys.argv[1])
         assert hd.install(root)
         stop = threading.Event()
         worker = threading.Thread(target=lambda: stop.wait(), daemon=True)
         worker.start()
         source = "kernel"
         try:
-            if mode == "signal":
-                if not Path(f"/proc/{os.getpid()}/status").exists():
-                    source = "fixture"
-                    hd._PROC_ROOT = root / "proc-fixture"
-                    proc = hd._PROC_ROOT / str(os.getpid())
-                    proc.mkdir(parents=True)
-                    mask = 1 << (int(signal.SIGUSR1) - 1)
-                    (proc / "status").write_text(f"SigCgt:\\t{mask:x}\\n")
-                facts = hd.capture_gateway_hang_facts(root, os.getpid())
-                assert facts["sigusr1_sent"]
-            else:
-                hd.arm_stall_watchdog(0.05)
+            if not Path(f"/proc/{os.getpid()}/status").exists():
+                source = "fixture"
+                hd._PROC_ROOT = root / "proc-fixture"
+                proc = hd._PROC_ROOT / str(os.getpid())
+                proc.mkdir(parents=True)
+                mask = 1 << (int(signal.SIGUSR1) - 1)
+                (proc / "status").write_text(f"SigCgt:\\t{mask:x}\\n")
+            facts = hd.capture_gateway_hang_facts(root, os.getpid())
+            assert facts["sigusr1_sent"]
             deadline = time.monotonic() + 3
             dump = root / hd.GATEWAY_HANG_DUMP_FILENAME
             text = dump.read_text()
@@ -309,42 +288,23 @@ def test_real_child_dumps_all_threads(tmp_path, mode):
                 time.sleep(0.01)
                 text = dump.read_text()
             assert text.count("most recent call first") >= 2, text
-            if mode == "signal":
-                assert json.loads(text.splitlines()[0])["event"] == "supervisor_hang_capture"
-            else:
-                assert "Timeout (" in text
-            print(json.dumps({"mode": mode, "proc_source": source}))
+            assert json.loads(text.splitlines()[0])["event"] == "supervisor_hang_capture"
+            print(json.dumps({"proc_source": source}))
         finally:
             hd.close()
             stop.set()
             worker.join(1)
     ''')
-    completed = subprocess.run([sys.executable, "-c", script, str(tmp_path), mode],
+    completed = subprocess.run([sys.executable, "-c", script, str(tmp_path)],
         cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=10)
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    assert json.loads(completed.stdout)["mode"] == mode
-
-
-# LLM: 超大但有限的正数也可能被C计时器拒绝；失败后必须取消先前已武装的deadline。
-# 函数用途: 复现OverflowError传播并守住旧watchdog的收尾策略。
-def test_watchdog_overflow_cancels_old_deadline(tmp_path, monkeypatch, isolated_diagnostics):
-    hd.install(tmp_path)
-    hd.arm_stall_watchdog(60)
-
-    # LLM: 只替换计时器入口，不触发真实进程级倒计时。
-    # 函数用途: 模拟底层时间范围溢出。
-    def overflow(*args, **kwargs):
-        raise OverflowError("timeout out of range")
-
-    monkeypatch.setattr(hd.faulthandler, "dump_traceback_later", overflow)
-    hd.arm_stall_watchdog(1e20)
-    assert isolated_diagnostics[-1][0] == "cancel"
+    assert json.loads(completed.stdout)["proc_source"] in {"kernel", "fixture"}
 
 
 # LLM: FIFO只建在测试临时目录，子进程由subprocess.run超时回收；不允许诊断入口自身无限阻塞。
 # 函数用途: 在真实OS下复现FIFO打开阻塞和C层有限大数溢出，不用mock冒充修复。
 @pytest.mark.skipif(os.name != "posix" or not hasattr(os, "mkfifo") or not hasattr(signal, "SIGUSR1"), reason="需要POSIX FIFO及SIGUSR1")
-@pytest.mark.parametrize("case", ["fifo_install", "fifo_capture", "watchdog_overflow"])
+@pytest.mark.parametrize("case", ["fifo_install", "fifo_capture"])
 def test_real_child_failure_paths_return_without_hang(tmp_path, case):
     if case.startswith("fifo"):
         os.mkfifo(tmp_path / hd.GATEWAY_HANG_DUMP_FILENAME)

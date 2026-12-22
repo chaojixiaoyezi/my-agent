@@ -185,6 +185,7 @@ from .gateway_start_command import (
     _spawn_gateway_process,
     _write_gateway_start_files,
     run_gateway_start,
+    set_aside_records_of_gone_gateway,
 )
 from .gateway_start_command import (
     _wait_for_gateway_start_ready as _wait_for_gateway_start_ready,
@@ -1376,7 +1377,7 @@ def _run_gateway_service_loop(context: GatewayRunContext, *, memory_tracing=None
 # LLM: 仅进程内保存原handler及同代公告目标，兼容原字典调用方；不增加持久生命周期权威。
 # 类用途: 让恢复函数能先撤销诊断公告，再注销本次安装的SIGUSR1。
 # LLM: 信号回调只置位；全线程帧读取和stderr IO放在守护线程，避免C信号处理器遍历活动帧。
-# 类用途: 管理本代SIGUSR1栈导出线程及其停止事件，不改变独立C停滞看门狗。
+# 类用途: 管理本代SIGUSR1栈导出线程及其停止事件。
 class _GatewayStackDumper:
     def __init__(self, dump_root: Path | None = None) -> None:
         self.pending = threading.Event()
@@ -2343,6 +2344,7 @@ def cmd_gateway_restart(args) -> int:
     args = frozen_gateway_arguments(args)
     agent = make_lightweight_cli_agent_context(args, factory=make_agent)
     paths = gateway_paths(agent)
+    set_aside_records_of_gone_gateway(paths)
     if _refuse_retired_gateway_replacement(paths):
         return 2
     if getattr(args, "drain", False) is True and getattr(args, "force", False) is not True:

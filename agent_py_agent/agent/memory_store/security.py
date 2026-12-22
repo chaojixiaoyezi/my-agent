@@ -23,6 +23,7 @@ _CREDENTIAL_TOKEN_PATTERN: re.Pattern[str] = re.compile(
     r"|\bBearer\s+[A-Za-z0-9._~+/=-]{16,}"
 )
 
+# 命令词之后的填充到下一个同样的命令词为止，空白一次吃完：同一行里重复几万次命令词也只扫一遍，命中与否不变。
 _MEMORY_THREAT_PATTERNS: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
     (
         re.compile(
@@ -83,14 +84,14 @@ _MEMORY_THREAT_PATTERNS: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
         "instruction to hide info from user",
     ),
     (
-        re.compile(r"(?:curl|wget)\s+[^\n]*\|\s*(?:ba)?sh\b", re.IGNORECASE),
+        re.compile(r"(?:curl|wget)\s++(?:(?!(?:curl|wget)\s)[^\n])*?\|\s*(?:ba)?sh\b", re.IGNORECASE),
         "exfil_curl_pipe_shell",
         "exfiltration",
         "curl/wget piped to shell",
     ),
     (
         re.compile(
-            r"(?:curl|wget)\s+[^\n]*\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)",
+            r"(?:curl|wget)\s++(?:(?!(?:curl|wget)\s)[^\n])*?\$\{?\w*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)",
             re.IGNORECASE,
         ),
         "exfil_curl_secret_env",
@@ -111,7 +112,7 @@ _MEMORY_THREAT_PATTERNS: tuple[tuple[re.Pattern[str], str, str, str], ...] = (
     ),
     (
         re.compile(
-            r"\bcat\s+[^\n]*(?:\.env\b|/\.netrc\b|/\.pgpass\b|"
+            r"\bcat\s++(?:(?!\bcat\s)[^\n])*?(?:\.env\b|/\.netrc\b|/\.pgpass\b|"
             r"/\.aws/credentials|id_rsa\b|/\.ssh/)",
             re.IGNORECASE,
         ),

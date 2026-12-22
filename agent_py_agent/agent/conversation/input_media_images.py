@@ -37,7 +37,7 @@ def inspect_input_image(data: bytes, *, max_pixels: int = DEFAULT_IMAGE_PIXELS) 
     if not isinstance(data, bytes) or not data or type(max_pixels) is not int or max_pixels < 1:
         raise InputMediaError("图片为空或像素预算无效，请重新发送图片。")
     try:
-        from PIL import Image, UnidentifiedImageError
+        from PIL import Image
     except ImportError as exc:
         raise InputMediaError("当前安装缺少图片解码依赖，请管理员更新安装。") from exc
     try:
@@ -51,8 +51,7 @@ def inspect_input_image(data: bytes, *, max_pixels: int = DEFAULT_IMAGE_PIXELS) 
             return media_type
     except InputMediaError:
         raise
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, SyntaxError,
-            EOFError, OverflowError) as exc:
+    except Exception as exc:  # 损坏的图片在各格式解码器里抛的类型不固定（TypeError、IndexError、RuntimeError 等都见过）；漏一种就会无限重试。
         raise InputMediaError("图片损坏、格式不可识别或超过安全解码上限，请重新发送图片。") from exc
 
 
