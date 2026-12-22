@@ -247,7 +247,7 @@ def test_background_main_run_registers_the_durable_task_control_name(monkeypatch
             observed["registered_before_claim"] = is_interruptible_registered(
                 "conversation-request:req-background"
             )
-            return {"claim_id": "claim-1"}
+            return {"claim_id": "claim-1", "previous_claim": {}}
 
         def finish(self, payload):
             observed["finish"] = payload
