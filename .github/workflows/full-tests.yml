@@ -16,7 +16,7 @@ jobs:
       matrix:
         python-version:
           - "3.14t"
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, lock-gate, acceptance]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, lock-gate-1, lock-gate-2, lock-gate-3, acceptance]
 
     steps:
       - uses: actions/checkout@v7
@@ -90,7 +90,7 @@ jobs:
           sudo chmod 1777 /tmp
 
       - name: Run all tests
-        if: matrix.shard != 'acceptance' && matrix.shard != 'lock-gate'
+        if: matrix.shard != 'acceptance' && !startsWith(matrix.shard, 'lock-gate')
         # slow 测试有专门步骤（300s 限时）；这里排除，避免压力测试在 120s 限时下双跑超时
         run: |
           python3 - <<'PY'
@@ -167,9 +167,19 @@ jobs:
         run: python3 -m pytest -q -m slow --tb=short --timeout=300 --ignore=agent_py_agent/tests/ft/test_ft_lock_wait_gate.py
 
       - name: Run lock-wait gate
-        # 每个用例开 128 个线程量吞吐，共约 25 分钟：独占一台机器，既不挤别的用例，也不拖长验收。
-        if: matrix.shard == 'lock-gate'
-        run: python3 -m pytest -q -m slow --tb=short --timeout=300 agent_py_agent/tests/ft/test_ft_lock_wait_gate.py
+        # 每个用例开 128 个线程量吞吐，四核机器上一例约 20 秒：独占机器，既不挤别的用例，也不拖长验收；三台各跑三分之一。
+        if: startsWith(matrix.shard, 'lock-gate')
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          from agent_py_agent.tests.ft.test_ft_lock_wait_gate import CASES
+
+          part = int("${{ matrix.shard }}".rpartition("-")[2]) - 1
+          test = "agent_py_agent/tests/ft/test_ft_lock_wait_gate.py::test_throughput_at_128_threads_holds_against_16_threads"
+          names = [f"{test}[{label}]" for _factory, label in CASES[part::3]]
+          raise SystemExit(subprocess.run(
+              [sys.executable, "-m", "pytest", "-q", "-m", "slow", "--tb=short", "--timeout=300", *names]).returncode)
+          PY
 
       - name: Record SLO measurements
         if: ${{ !cancelled() && matrix.shard == 'acceptance' && (steps.slow.outcome == 'success' || steps.slow.outcome == 'failure') }}
