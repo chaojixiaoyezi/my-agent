@@ -18,6 +18,7 @@ from agent_py_agent.agent.gateway_parts import http_lanes
 from agent_py_agent.agent.gateway_parts.http_lanes import _DeferredHTTPResponses
 from agent_py_agent.agent.gateway_parts.request_event_hub import RequestEventHub
 from agent_py_agent.agent.observability import health_metrics as hm
+from agent_py_agent.tests.support.slice_clock import slice_clock
 
 try:
     import resource
@@ -26,6 +27,15 @@ except ImportError:  # 原生 Windows 没有 resource；只有千连接用例要
 
 # 等待条件成立的上限秒数（只作失败兜底，正常路径由事件推进）。
 _WAIT_SECONDS = 5.0
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """reactor 与用例同看一只逻辑钟：截止和补查时刻只在用例推进时才到，先后不受机器快慢影响。
+
+    select 的超时照旧是真实秒数，睡醒后按逻辑钟判断；条件一直不成立就由整条用例的超时判红。
+    """
+    return slice_clock(monkeypatch, http_lanes, sys.modules[__name__])
 
 
 class _Box:
@@ -157,6 +167,16 @@ def _until(predicate, timeout=_WAIT_SECONDS):
         time.sleep(0.002)
 
 
+def _until_hinted(deferred, clock, predicate):
+    """等条件成立；其间有待收的提示，就把时钟推到合并间隔结束的那一刻，除此之外一步不走。"""
+    def check():
+        if deferred._hint_pending:
+            clock.now = max(clock.now, deferred._hint_after)
+        return predicate()
+
+    _until(check)
+
+
 def _admitted(deferred, *responses):
     return all(response.connection in deferred._slots for response in responses)
 
@@ -219,9 +239,12 @@ def test_released_fd_number_can_be_parked_again(harness):
         assert deferred._selector.get_map()[number].data is second
 
 
-def test_hub_hint_wakes_only_that_owners_connections_fast(harness, monkeypatch):
-    # 计划补查推到很远，证明唤醒只来自提示。
-    monkeypatch.setattr(http_lanes, "PARKED_RECHECK_PERIOD_SECONDS", 60.0)
+def test_hub_hint_wakes_only_that_owners_connections_fast(harness, monkeypatch, clock):
+    # 计划补查推到三十年后（分桶相位随机，60 秒的周期也可能下一秒就到），时钟也不走，证明唤醒只来自提示。
+    monkeypatch.setattr(http_lanes, "PARKED_RECHECK_PERIOD_SECONDS", 1e9)
+    selects = _Calls()
+    monkeypatch.setattr(_CountingSelector, "timeouts", selects)
+    monkeypatch.setattr(selectors, "DefaultSelector", _CountingSelector)
     hub = _hub()
     server, deferred = harness.build()
     box_a, box_b, calls = _Box(), _Box(), _Calls()
@@ -229,16 +252,14 @@ def test_hub_hint_wakes_only_that_owners_connections_fast(harness, monkeypatch):
     b = _park(deferred, _response(_pair(harness)[0], owner="owner-b", thread="tb", box=box_b, calls=calls, hub=hub))
     _until(lambda: _admitted(deferred, a, b) and calls.count() == 2)
     assert deferred._bridge is not None and deferred._bridge.is_alive()
-    # 订阅建立时的空提示收集结束后再计数。
-    _until(lambda: not deferred._hint_pending)
+    # 订阅建立时的空提示收集结束、reactor 睡进一次几十秒的 select 之后再计数：接下来马上恢复，只能是提示把它叫醒的。
+    _until_hinted(deferred, clock,
+                  lambda: not deferred._hint_pending and (selects.snapshot()[-1][1] or 0) > _WAIT_SECONDS)
     reads_b = calls.count(lambda row: row[0] == "src-tb")
     before = _wakes()
     box_a.value += 1
-    started = time.monotonic()
     hub.publish(("notice", "owner-a"), "message", "", {})
-    assert server.resume_event.wait(_WAIT_SECONDS)
-    latency = server.resumed.snapshot()[0][0] - started
-    assert latency < 0.1, f"提示到恢复 {latency * 1000:.1f} ms"
+    _until_hinted(deferred, clock, server.resume_event.is_set)
     assert [row[1] for row in server.resumed.snapshot()] == [a]
     assert calls.count(lambda row: row[0] == "src-tb") == reads_b
     assert a.connection.fileno() not in deferred._selector.get_map()
@@ -247,45 +268,51 @@ def test_hub_hint_wakes_only_that_owners_connections_fast(harness, monkeypatch):
     # 另一个 owner 的提示只复核它自己的来源，没有变化就留在停泊。
     reads_a = calls.count(lambda row: row[0] == "src-ta")
     hub.publish(("notice", "owner-b"), "message", "", {})
-    _until(lambda: calls.count(lambda row: row[0] == "src-tb") == reads_b + 1)
+    _until_hinted(deferred, clock, lambda: calls.count(lambda row: row[0] == "src-tb") == reads_b + 1)
     assert calls.count(lambda row: row[0] == "src-ta") == reads_a
     assert deferred.parked_count() == 1 and server.resumed.count() == 1
 
 
-def test_hub_off_external_write_is_seen_on_the_tick_never_earlier(harness):
+def test_hub_off_external_write_is_seen_on_the_tick_never_earlier(harness, clock):
     server, deferred = harness.build()
     box, calls = _Box(), _Calls()
     response = _park(deferred, _response(_pair(harness)[0], box=box, calls=calls))
     tick = http_lanes.PARKED_RECHECK_TICK_SECONDS
-    _until(lambda: calls.count() >= 4)
+    _until(lambda: _admitted(deferred, response) and calls.count() == 1)
+    # 登记复核之后只按节拍补查：时钟每走一拍恰好多读一次，不走就一次也不多。
+    for ticks in range(1, 4):
+        time.sleep(2 * tick)
+        assert calls.count() == ticks
+        clock.now += tick
+        _until(lambda: calls.count() == ticks + 1)
     box.value += 1
-    written = time.monotonic()
-    assert server.resume_event.wait(_WAIT_SECONDS)
-    resumed = server.resumed.snapshot()[0][0]
-    assert resumed - written <= tick + 0.1
-    times = [row[1] for row in calls.snapshot()][1:]
-    # 登记复核之后只按节拍补查：观察区间内的补查次数不多于区间跨过的节拍数（不会提前或额外补查）。
-    assert len(times) >= 2 and len(times) - 1 <= (times[-1] - times[0]) / tick + 1.5, times
+    assert not server.resume_event.wait(2 * tick) and calls.count() == 4
+    clock.now += tick
+    server.resume_event.wait()
     assert response.ready and deferred.parked_count() == 0
 
 
-def test_hub_on_external_write_waits_for_the_owner_bucket(harness, monkeypatch):
+def test_hub_on_external_write_waits_for_the_owner_bucket(harness, monkeypatch, clock):
     monkeypatch.setattr(http_lanes, "PARKED_RECHECK_PERIOD_SECONDS", 0.5)
     hub = _hub()
     server, deferred = harness.build()
     box, calls = _Box(), _Calls()
     response = _park(deferred, _response(_pair(harness)[0], box=box, calls=calls, hub=hub))
-    _until(lambda: calls.count() >= 3)
+    _until_hinted(deferred, clock,
+                  lambda: _admitted(deferred, response) and calls.count() >= 1 and not deferred._hint_pending)
+    settled = calls.count()
+    # 时钟每走满一个周期恰好补查一次；周期内的分桶时刻之前不读。
+    for periods in range(1, 3):
+        clock.now += 0.5
+        _until(lambda: calls.count() == settled + periods)
     box.value += 1  # 外部写者：没有任何提示。
-    written = time.monotonic()
-    assert server.resume_event.wait(_WAIT_SECONDS)
-    assert server.resumed.snapshot()[0][0] - written <= 0.5 + 0.15
-    times = [row[1] for row in calls.snapshot()][1:]
-    assert len(times) >= 2 and len(times) - 1 <= (times[-1] - times[0]) / 0.5 + 1.2, times
+    assert not server.resume_event.wait(0.3) and calls.count() == settled + 2
+    clock.now += 0.5
+    server.resume_event.wait()
     assert response.ready
 
 
-def test_deadlines_expire_in_order_and_expired_resume_is_rejected(harness, monkeypatch):
+def test_deadlines_expire_in_order_and_expired_resume_is_rejected(harness, monkeypatch, clock):
     monkeypatch.setattr(http_lanes, "PARKED_RECHECK_PERIOD_SECONDS", 60.0)
     hub = _hub()
     server, deferred = harness.build(workers=4, queue_timeout=0.2, auto_finish=False)
@@ -294,8 +321,11 @@ def test_deadlines_expire_in_order_and_expired_resume_is_rejected(harness, monke
     early = _park(deferred, _response(_pair(harness)[0], thread="t1", seconds=0.10, hub=hub))
     middle = _park(deferred, _response(_pair(harness)[0], thread="t2", seconds=0.20, hub=hub))
     before = _wakes()
+    _until(lambda: _admitted(deferred, late, early, middle))
     # 第一个到期者占住唯一的恢复名额；其余就绪后被名额挡住，到 deadline + 排队时限时按原过期路径拒绝。
-    _until(lambda: server.rejected.count() == 2)
+    for done, (resumed, rejected_count) in ((0.11, (1, 0)), (0.31, (1, 0)), (0.41, (1, 1)), (0.51, (1, 2))):
+        clock.now = early.deadline - 0.10 + done
+        _until(lambda: (server.resumed.count(), server.rejected.count()) == (resumed, rejected_count))
     assert [row[1] for row in server.resumed.snapshot()] == [early]
     rejected = server.rejected.snapshot()
     assert [row[2] for row in rejected] == [middle.connection, late.connection]
@@ -457,24 +487,25 @@ def test_thousand_idle_parked_connections_do_no_per_connection_work(harness, mon
     assert deferred.parked_count() == 1000 and server.resumed.count() == 0
 
 
-def test_select_timeout_follows_deadline_then_blocks_forever_when_empty(harness, monkeypatch):
-    monkeypatch.setattr(http_lanes, "PARKED_RECHECK_PERIOD_SECONDS", 60.0)
+def test_select_timeout_follows_deadline_then_blocks_forever_when_empty(harness, monkeypatch, clock):
+    monkeypatch.setattr(http_lanes, "PARKED_RECHECK_PERIOD_SECONDS", 1e9)
     selects = _Calls()
     monkeypatch.setattr(_CountingSelector, "timeouts", selects)
     monkeypatch.setattr(selectors, "DefaultSelector", _CountingSelector)
     hub = _hub()
     server, deferred = harness.build()
     response = _park(deferred, _response(_pair(harness)[0], seconds=0.4, hub=hub))
-    assert server.resume_event.wait(_WAIT_SECONDS)
-    resumed_at = server.resumed.snapshot()[0][0]
-    assert resumed_at >= response.deadline
-    _until(lambda: selects.snapshot()[-1][1] is None)
-    timeouts = [timeout for at, timeout in selects.snapshot() if at < resumed_at]
-    # 有提示订阅的来源补查在 60 秒外，等待只由 0.4 秒的截止驱动：至少有一次超时长于一拍补查节拍。
-    #   按节拍补查时每次 select 超时都不超过一拍（结构性上限），超过一拍只能来自截止；不按“接近整段截止”判，
-    #   因为截止从建响应时起算，CI 负载下移交到首次 select 已用去约 0.22 秒（[None, 0.179, 0.218]）。
-    tick = http_lanes.PARKED_RECHECK_TICK_SECONDS
-    assert any(timeout is not None and timeout > tick for timeout in timeouts), timeouts
+    # 有提示订阅的来源补查在三十年后，等待只由 0.4 秒的截止驱动：超时恰好是离截止还剩的时间，按节拍补查时不会超过一拍。
+    _until_hinted(deferred, clock,
+                  lambda: selects.snapshot()[-1][1] == pytest.approx(response.deadline - clock.now))
+    assert selects.snapshot()[-1][1] > http_lanes.PARKED_RECHECK_TICK_SECONDS and not server.resumed.count()
+    clock.now += 0.4
+    server.resume_event.wait()
+    assert server.resumed.snapshot()[0][0] >= response.deadline
+    # 最后一条连接离开后只剩订阅保留期这一个到期点，它也过了就再没有要等的时刻。
+    _until(lambda: deferred._hub_idle)
+    clock.now += http_lanes.PARKED_HUB_LINGER_SECONDS
+    _until_hinted(deferred, clock, lambda: selects.snapshot()[-1][1] is None)
     assert deferred.parked_count() == 0
 
 
