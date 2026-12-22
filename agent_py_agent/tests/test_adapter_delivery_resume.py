@@ -2,6 +2,7 @@
 # 模块用途: 钉住外发意图、死亡证明、幂等恢复与旧 epoch 栅栏，不把租约到期当成死亡。
 from __future__ import annotations
 
+import errno
 import os
 from dataclasses import replace
 from types import SimpleNamespace
@@ -234,6 +235,40 @@ def test_dispatch_write_failure_has_zero_external_effect_then_sends_once(tmp_pat
     world.update(now=1010.0, live=False)
     assert _worker(tmp_path, provider, "second").run_once() == 1
     assert len(provider.messages) == 1
+
+
+@pytest.mark.parametrize("still_full_for", (0, 3))
+def test_a_reply_cut_off_by_a_full_disk_goes_out_without_a_restart(tmp_path, world, monkeypatch, still_full_for):
+    """12-22 实测：外发意图刚写下磁盘就满了，发送和“可以重发”都没写成；空间恢复后这条答复一直等到重启才会再发。"""
+    provider = _Provider(None)
+    worker = _worker(tmp_path, provider)
+    _enqueue(worker)
+    write, full = delivery._atomic_write_json, []
+
+    def disk(path, payload):
+        if full:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return write(path, payload)
+
+    monkeypatch.setattr(delivery, "_atomic_write_json", disk)
+    sent = provider.send
+
+    def disk_fills_up_now(record, text):
+        full.append(True)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(worker, "_deliver_response", disk_fills_up_now)
+    assert worker.run_once() == 0
+    monkeypatch.setattr(worker, "_deliver_response", sent)
+    for _ in range(still_full_for):
+        world["now"] += 1
+        assert worker.run_once() == 0
+    full.clear()
+    for _ in range(4):
+        world["now"] += 2
+        worker.run_once()
+    assert len(provider.messages) == 1, "原进程还活着，别的进程不会接手，只能由它自己补上"
+    assert worker.store.terminal_receipt("req-resume")["disposition"] == "sent"
 
 
 def test_old_epoch_receipt_cannot_overwrite_new_unknown(tmp_path, world):

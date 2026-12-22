@@ -1699,15 +1699,19 @@ class _GatewayReplyDispatchWorkerMixin:
             _LOGGER.warning("gateway reply dispatch failed request_id=%s error_type=%s%s", record.request_id, type(exc).__name__, errno_part)
             return started, False
 
-    # LLM: bool False 不证明未发生；只有仍在去重窗口内的 provider 才能退避原键重发，其余收 unknown。
+    # LLM: bool False 不证明未发生；只有仍在去重窗口内的 provider 才能退避原键重发，其余收 unknown。结论写不下时记在内存里，
+    #   下一拍由 _process_record 先补写：本进程活着，别的投递者和租约到期都不会接手这条记录。
     # 函数用途: 明确记录当前发送尝试已返回，决定安全退避或停止自动重发。
     def _dispatch_failed(self, record: PendingGatewayReply) -> None:
+        self._unwritten_failures[record.stable_id] = record
         adapter = _delivery_adapter(self._deliver_response, record.channel)
         if not _provider_replay_allowed(adapter, record.dispatch):
             self._terminalize_without_reply(record, disposition="unknown", reason="channel_dispatch_result_unknown")
+            del self._unwritten_failures[record.stable_id]
             return
         finished = replace(record, dispatch={**record.dispatch, "state": "retryable", "retry_reason": "provider_idempotent"})
         committed = self.store.commit_claim(record, finished, owner=self._claim_owner, epoch=record.claim_epoch, release=False)
+        del self._unwritten_failures[record.stable_id]
         if committed is not None:
             self.store.defer_claimed(committed, owner=self._claim_owner, epoch=committed.claim_epoch)
 
@@ -1783,6 +1787,8 @@ class GatewayReplyDeliveryWorker(
         self._thread: threading.Thread | None = None
         self._cleanup_thread: threading.Thread | None = None
         self._initial_controls: list[PendingGatewayReply] = []
+        # 外发已返回失败、结果却没写成（磁盘满）的记录：盘上仍是“正在外发”，只有本投递线程知道它已经结束。
+        self._unwritten_failures: dict[str, PendingGatewayReply] = {}
         self._recent_initial_controls: deque[str] = deque(maxlen=_INITIAL_CONTROL_BATCH_COUNT)
         # 投递循环异常日志的限频状态：只在投递线程内访问，不需要加锁。
         self._due_after: tuple[float, float, str] | None = None
@@ -1933,6 +1939,9 @@ class GatewayReplyDeliveryWorker(
         self, record: PendingGatewayReply, now: float, *, initial_controls: list[PendingGatewayReply] | None = None,
     ) -> int:
         if record.watch_kind == "host_delivery" or self._stop.is_set() or _reply_due_at(record) > now:
+            return 0
+        if record.stable_id in self._unwritten_failures:
+            self._dispatch_failed(self._unwritten_failures[record.stable_id])
             return 0
         if record.dispatch and _dispatch_claim_blocked(record):
             return 0
