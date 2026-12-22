@@ -318,7 +318,7 @@ def test_prefixed_key_with_pure_reference_is_kept() -> None:
 #   匹配失败时回溯指数增长（9b 实测 21 个下划线 0.15 秒、29 个 37.7 秒）。打码函数要处理每一段工具
 #   输出、每一行日志，Markdown 分隔线、ASCII 表格、日志横线这类长串下划线就能卡住回合和 Gateway 线程。
 #   这里用"上万字符的同类输入"把线性复杂度钉住：超时阈值取得很宽（0.1 秒，实测都在毫秒级），
-#   目的是抓"又变成指数级"这种量级差异，不是抓 CI 抖动。计时用单调时钟。
+#   目的是抓"又变成指数级"这种量级差异，不是抓 CI 抖动。计时只算本线程的 CPU 时间。
 # 函数用途: 用长下划线/连字符/蛇形输入验证打码耗时是线性的，不因输入变长而爆炸。
 _PERF_BUDGET_SECONDS = 0.1
 _PERF_INPUTS = (
@@ -359,15 +359,16 @@ def _hard_time_limit(seconds: int):
         signal.signal(signal.SIGALRM, previous)
 
 
-# LLM: 统一的"打码必须在线性时间内返回"断言：先套墙钟兜底（防变异跑成小时级），再用单调时钟量实际耗时。
-#   阈值 0.1 秒相对实测的毫秒级留了上百倍余量，只抓量级差异（比如回退成嵌套量词），不抓 CI 抖动。
+# LLM: 统一的"打码必须在线性时间内返回"断言：先套墙钟兜底（防变异跑成小时级），再量本线程自己用掉的 CPU 时间。
+#   打码是纯计算，回溯变多必然多用 CPU；墙钟会把同机别的进程占着核、本线程排队的几十毫秒也算进来，把好代码判红。
+#   阈值 0.1 秒相对实测的毫秒级留了余量，只抓量级差异（比如回退成嵌套量词）。
 # 函数用途: 断言一段输入的打码耗时在预算内，超时或超预算都让用例变红。
 def _assert_redacts_within_budget(label: str, text: str, budget: float = _PERF_BUDGET_SECONDS) -> float:
     with _hard_time_limit(10):
-        started = time.perf_counter()
+        started = time.thread_time()
         redact_sensitive_text(text)
-        elapsed = time.perf_counter() - started
-    assert elapsed < budget, f"{label} 打码耗时 {elapsed:.3f}s，超过 {budget}s（复杂度退化了吗？）"
+        elapsed = time.thread_time() - started
+    assert elapsed < budget, f"{label} 打码用了 {elapsed:.3f}s CPU，超过 {budget}s（复杂度退化了吗？）"
     return elapsed
 
 
