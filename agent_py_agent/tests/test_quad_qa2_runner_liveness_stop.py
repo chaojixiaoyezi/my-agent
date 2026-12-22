@@ -127,8 +127,7 @@ def test_launch_hold_is_reference_counted():
 
 # 函数用途: Q-01：立即开工的作业从接纳持到作业结束，期间记录再旧也不判残留；结束后回到心跳/时效判定。
 def test_immediate_start_job_is_held_until_it_ends():
-    pool = ManagedBackgroundDispatchPool(max_workers=1, max_queued=4, resident_core=False,
-                                         memory_headroom_low=lambda: False)
+    pool = ManagedBackgroundDispatchPool(max_workers=1, max_queued=4, memory_headroom_low=lambda: False)
     started, release = threading.Event(), threading.Event()
     task = SimpleNamespace(attributes={})
     record = {"launch_id": "qa2-now", "updated_at": time.time() - 3600}

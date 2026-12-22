@@ -6,17 +6,13 @@ import threading
 import pytest
 
 from agent_py_agent.agent.concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
-from agent_py_agent.agent.concurrency.lifo_work_queue import CancellableWorkQueue
 
 
-@pytest.mark.parametrize("queue_factory", [None, CancellableWorkQueue])
-def test_idle_budget_is_per_pool_and_does_not_reap_running_socket_wait(queue_factory):
+def test_idle_budget_is_per_pool_and_does_not_reap_running_socket_wait():
     with (
         DurableDaemonThreadPoolExecutor(2, "short-slice", idle_timeout_seconds=0.05) as slices,
         DurableDaemonThreadPoolExecutor(1, "transport", idle_timeout_seconds=60) as transport,
     ):
-        if queue_factory is not None:
-            slices._work_queue = queue_factory()
         reader, writer = socket.socketpair()
         with reader, writer:
             entered = threading.Event()

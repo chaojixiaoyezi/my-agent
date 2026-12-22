@@ -264,16 +264,6 @@ def _apply_sqlite_capacity_limits(config=None) -> None:
           "reasons=%s" % facts, flush=True)
 
 
-# LLM: S4-1g：容量画像就绪之后、建池用工之前设一次；画像缺这一项时保持 0（原行为：空闲工位全部按时退役）。
-# 函数用途: 按容量画像设定持久线程池默认的核心常驻线程数（min(池上限, C) 中的 C）。
-def _apply_core_resident_threads() -> None:
-    from ..agent.common.capacity_profile import capacity_profile_status
-    from ..agent.concurrency.daemon_executor import apply_core_resident_threads
-
-    derived = (capacity_profile_status() or {}).get("derived") or {}
-    apply_core_resident_threads(int((derived.get("core_resident_threads") or {}).get("value") or 0))
-
-
 # LLM: S5-A：冻结配置已在画像就绪后构造，§2.2 键已归一；这里只把逐键 requested/effective/reason 记进画像（/status，
 #   applied 置 True），并按画像设定 owner 构造槽（S5-7）。写日志并打一行启动状态，不改任何配置值。
 #   S5-9：同一时刻武装新工作内存准入闸（有效内存取画像，requested 取已归一的全局在途上限）。

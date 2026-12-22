@@ -20,8 +20,7 @@ def wait_until(predicate, timeout=5):
         time.sleep(0.005)
 
 
-@pytest.mark.parametrize("cancellable_queue", [False, True])
-def test_three_bursts_retire_actual_workers_and_reinitialize(monkeypatch, cancellable_queue):
+def test_three_bursts_retire_actual_workers_and_reinitialize(monkeypatch):
     monkeypatch.setattr(module, "DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS", 0.04, raising=False)
     local = threading.local()
     initializer_threads = []
@@ -31,8 +30,6 @@ def test_three_bursts_retire_actual_workers_and_reinitialize(monkeypatch, cancel
         initializer_threads.append(threading.current_thread())
 
     pool = module.DurableDaemonThreadPoolExecutor(4, "drain", initialize, ("owner",))
-    if cancellable_queue:
-        pool._work_queue = CancellableWorkQueue()
 
     def handle(barrier, release):
         barrier.wait(5)
@@ -85,7 +82,6 @@ def test_submit_at_timeout_never_strands_work():
 def test_shutdown_wait_joins_active_worker_and_cancels_queued_futures():
     started, release, finished = (threading.Event() for _ in range(3))
     pool = module.DurableDaemonThreadPoolExecutor(1)
-    pool._work_queue = CancellableWorkQueue()
 
     def busy():
         started.set()

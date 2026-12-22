@@ -48,7 +48,7 @@ def test_sequential_callback_batches_reuse_pool_workers(monkeypatch):
     for index in range(20):
         interrupt._run_interrupt_callbacks_bounded((lambda index=index: ran.append(index),))
         assert _wait(lambda index=index: index in ran)
-        assert _wait(lambda: interrupt._interrupt_cleanups()._waiting_workers >= 1)
+        assert _wait(lambda: interrupt._interrupt_cleanups()._work_queue.has_spare_worker())
     assert ran == list(range(20))
     assert len(started) <= 1, started
 

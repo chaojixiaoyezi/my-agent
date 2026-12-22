@@ -1,10 +1,11 @@
 """监控专用有界线程池：非阻塞准入，业务并发权仍沿原工作流策略。"""
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from contextlib import nullcontext
 from contextvars import Context, copy_context
 from pathlib import Path
 from threading import Condition, Lock
 
+from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..workflows.concurrency_policy import dispatch
 
 _SHARED_LOCK = Lock()
@@ -30,7 +31,7 @@ class MonitorPool:
     def __init__(self, *, max_workers=4, queue_limit=8):
         if type(max_workers) is not int or max_workers < 1 or type(queue_limit) is not int or queue_limit < 0:
             raise ValueError('monitor pool limits must be bounded nonnegative integers')
-        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='monitor')
+        self._executor = DurableDaemonThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='monitor')
         self._capacity = max_workers + queue_limit
         self._lock, self._pending, self._closed = Lock(), set(), False
         self._condition = Condition(self._lock)
@@ -47,18 +48,8 @@ class MonitorPool:
             # 标准执行器没有公开的调容入口；沿提交/关闭锁修改，旧线程另由执行门约束。
             with self._executor._shutdown_lock:
                 self._executor._max_workers = max_workers
-            self._retire_idle_workers()
             self._condition.notify_all()
             return True
-
-    def _retire_idle_workers(self):
-        """调用方持池锁；只在全部任务归还后回收超额线程，不关闭 owner 手中的池引用。"""
-        if not self._closed and not self._pending and len(self._executor._threads) > self._shared_limits[0]:
-            previous = self._executor
-            self._executor = Context().run(ThreadPoolExecutor, max_workers=self._shared_limits[0],
-                                           thread_name_prefix='monitor')
-            # 最后一份占位可能由 worker 自己归还，不能在此等待并 join 自身。
-            previous.shutdown(wait=False)
 
     # LLM: 提交不等待容量，worker必须显式绑定宿主run参数。
     # 函数用途: 返回一次监控执行的Future或已完成的跳过Future。
@@ -110,7 +101,6 @@ class MonitorPool:
         with self._lock:
             self._pending.discard(key)
             self._waiting.pop(key, None)
-            self._retire_idle_workers()
 
     # LLM: 关闭仅作用于本池，等待行为由宿主显式选择。
     # 函数用途: 回收监控池线程。

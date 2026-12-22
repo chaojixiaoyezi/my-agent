@@ -292,9 +292,8 @@ def derive_capacity(cpus: int, memory_bytes: int, nofile: int, *, somaxconn: int
     global_inflight = put("global_inflight", *_clamp(16 * cpus, 500, budget // 4))
     put("user_inflight", max(128, global_inflight // 4))
     put("inbox_global_pending", max(128, global_inflight // 2))
-    pool = put("owner_pool_max", *_clamp(int(0.15 * memory_bytes) // OWNER_RSS_P95_INITIAL_BYTES, 128, 2048))
+    put("owner_pool_max", *_clamp(int(0.15 * memory_bytes) // OWNER_RSS_P95_INITIAL_BYTES, 128, 2048))
     put("owner_construction_slots", *_clamp(cpus // 4, 4, 16))
-    put("core_resident_threads", min(pool, cpus))
     memory_total = max(0, int(memory_bytes))
     if memory_total > 0:
         subprocess_mem_cap = _subprocess_memory_cap(memory_total)

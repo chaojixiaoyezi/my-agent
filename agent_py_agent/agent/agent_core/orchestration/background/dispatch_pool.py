@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 # LLM: S7-1（决策 D-3 方案 A）Gateway 托管后台派工受管池：取代每次派工裸起 threading.Thread，
-#   使用独立的 DurableDaemonThreadPoolExecutor（resident_core=True）与有界 owner 公平队列，
+#   使用独立的 DurableDaemonThreadPoolExecutor 与有界 owner 公平队列，
 #   工位数按 I/O 型在途上限 gateway_global_inflight_limit 的生效值（T7-10：工位只是等子代理的协调线程，整批占到收尾，
 #   长期值守批次不能按进程 RSS 公式的十几个工位把全 Gateway 派工堵死；子代理真并发另由 runner 准入闸门统一限住），
 #   无容量画像（CLI、单测）时仍取下限 4，绝不占用前台 HTTP 请求车道。
@@ -103,14 +103,13 @@ class _PendingDispatchJob:
 #   ③ shutdown(wait=False, cancel_futures=True) 立即丢弃未开工队列条目且绝不 join 守护工位线程。
 # 类用途: 有界、owner 公平、内存余量感知的进程内后台派工池。
 class ManagedBackgroundDispatchPool:
-    # 函数用途: 初始化受管后台派工池及其底层常驻核心守护线程池。
+    # 函数用途: 初始化受管后台派工池及其底层守护线程池。
     def __init__(
         self,
         *,
         max_workers: int | None = None,
         max_queued: int | None = None,
         thread_name_prefix: str = "my-agent-bg-dispatch",
-        resident_core: bool = True,
         idle_timeout_seconds: float | None = None,
         memory_headroom_low: Callable[[], bool] | None = None,
     ) -> None:
@@ -142,7 +141,6 @@ class ManagedBackgroundDispatchPool:
             max_workers=resolved_workers,
             thread_name_prefix=thread_name_prefix,
             idle_timeout_seconds=idle_timeout_seconds,
-            resident_core=resident_core,
         )
         self._active = 0
         self._queued = 0
@@ -589,7 +587,7 @@ def managed_background_dispatch_pool() -> ManagedBackgroundDispatchPool:
         return pool
     with _pool_lock:
         if capacity_profile.gateway_shutdown_running() and (_pool is None or _pool.is_shutdown):
-            fenced = ManagedBackgroundDispatchPool(max_workers=1, max_queued=0, resident_core=False)
+            fenced = ManagedBackgroundDispatchPool(max_workers=1, max_queued=0)
             fenced.shutdown(wait=False, cancel_futures=True)
             return fenced
         if _pool is None or _pool.is_shutdown:

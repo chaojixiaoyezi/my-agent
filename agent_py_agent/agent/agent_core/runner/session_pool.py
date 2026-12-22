@@ -173,7 +173,7 @@ _HEARTBEAT_POOL = None
 _HEARTBEAT_POOL_LOCK = threading.Lock()
 
 
-# LLM: 进程级常驻池（resident_core），首次有进程内租约时才建；不与到期堆共线程，慢的一拍不拖住别的租约或别的期限。
+# LLM: 进程级共享池，首次有进程内租约时才建；不与到期堆共线程，慢的一拍不拖住别的租约或别的期限。
 # 函数用途: 返回进程内 runner 心跳拍的共享执行池。
 def _heartbeat_pool():
     global _HEARTBEAT_POOL
@@ -184,8 +184,7 @@ def _heartbeat_pool():
         with _HEARTBEAT_POOL_LOCK:
             if _HEARTBEAT_POOL is None:
                 _HEARTBEAT_POOL = DurableDaemonThreadPoolExecutor(
-                    max_workers=_RUNNER_HEARTBEAT_WORKERS_COUNT, thread_name_prefix="runner-heartbeat",
-                    resident_core=True)
+                    max_workers=_RUNNER_HEARTBEAT_WORKERS_COUNT, thread_name_prefix="runner-heartbeat")
             pool = _HEARTBEAT_POOL
     return pool
 

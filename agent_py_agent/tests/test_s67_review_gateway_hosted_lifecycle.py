@@ -51,7 +51,7 @@ def gateway_run(monkeypatch, tmp_path):
 
     noop = lambda *_a, **_k: None  # noqa: E731 测试替身
     for name in ("_isolate_gateway_package_path", "_initialize_capacity_profile", "mark_hosting_gateway_process",
-                 "_apply_sqlite_capacity_limits", "_apply_core_resident_threads", "_apply_capacity_auto",
+                 "_apply_sqlite_capacity_limits", "_apply_capacity_auto",
                  "_install_health_meters", "_heal_runtime_db_before_agent"):
         monkeypatch.setattr(gateway_process, name, noop)
     monkeypatch.setattr(gateway_process, "wait_for_predecessor_exit", lambda _pid: behavior["predecessor_exited"])

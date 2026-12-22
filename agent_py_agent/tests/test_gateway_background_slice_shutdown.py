@@ -414,9 +414,11 @@ def test_monitor_growth_preserves_running_and_queued_jobs(tmp_path, reconfigurab
             event.set()
 
 
-def test_monitor_shrink_keeps_accepted_jobs_and_bounds_new_execution(tmp_path, reconfigurable_monitor_pool):
+def test_monitor_shrink_keeps_accepted_jobs_and_bounds_new_execution(tmp_path, monkeypatch, reconfigurable_monitor_pool):
+    from agent_py_agent.agent.concurrency import daemon_executor
+
+    monkeypatch.setattr(daemon_executor, 'DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS', 0.05)
     pool = reconfigurable_monitor_pool(max_workers=3, queue_limit=1)
-    previous = pool._executor
     entered = [threading.Event() for _ in range(4)]
     release = [threading.Event() for _ in range(4)]
 
@@ -438,7 +440,7 @@ def test_monitor_shrink_keeps_accepted_jobs_and_bounds_new_execution(tmp_path, r
         release[1].set()
         assert [future.result(timeout=10) for future in running[:2]] == [0, 1]
         # FIFO 队列后的探针已执行，证明旧 worker 已接走排队任务，但执行门仍等待缩容。
-        previous.submit(lambda: None).result(timeout=10)
+        pool._executor.submit(lambda: None).result(timeout=10)
         assert queued.running() and not entered[3].is_set()
         release[2].set()
         assert running[2].result(timeout=10) == 2
@@ -447,14 +449,13 @@ def test_monitor_shrink_keeps_accepted_jobs_and_bounds_new_execution(tmp_path, r
         queued.add_done_callback(lambda completed: returned.set())
         release[3].set()
         assert queued.result(timeout=10) == 3
-        # Future 唤醒可早于 done callback，等池锁下最后一份占位归还再检查回收。
+        # Future 唤醒可早于 done callback，等池锁下最后一份占位归还再检查；缩容前的线程随空闲到期退役。
         assert returned.wait(10) and not pool._pending
-        assert pool._executor is not previous and previous._shutdown
-        for worker in previous._threads:
-            worker.join(timeout=10)
-            assert not worker.is_alive()
+        deadline = time.monotonic() + 10
+        while pool._executor._threads and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not pool._executor._threads
         assert pool.submit(tmp_path, 'reuse', 'reuse', lambda: 'done').result(timeout=10) == 'done'
-        assert len(pool._executor._threads) == 1
     finally:
         for event in release:
             event.set()

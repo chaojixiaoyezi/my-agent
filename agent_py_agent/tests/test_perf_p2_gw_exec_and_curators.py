@@ -102,13 +102,11 @@ def test_gw_exec_limits_scale_with_config_and_expose_health(tmp_path, monkeypatc
         dispatcher.shutdown()
 
 
-def test_gw_exec_executor_idle_shrink_retires_elastic_threads(monkeypatch):
-    monkeypatch.setattr(daemon_executor, "_core_resident_threads", 1)
+def test_gw_exec_executor_idle_shrink_retires_elastic_threads():
     executor = daemon_executor.DurableDaemonThreadPoolExecutor(
         max_workers=8,
         thread_name_prefix="gw-exec-test",
         idle_timeout_seconds=0.05,
-        resident_core=True,
     )
     try:
         barrier = threading.Barrier(4)
@@ -117,9 +115,9 @@ def test_gw_exec_executor_idle_shrink_retires_elastic_threads(monkeypatch):
             fut.result(timeout=5)
         assert len(executor._threads) == 4
         deadline = time.monotonic() + 5.0
-        while len(executor._threads) > 1 and time.monotonic() < deadline:
+        while executor._threads and time.monotonic() < deadline:
             time.sleep(0.05)
-        assert len(executor._threads) == 1
+        assert not executor._threads
     finally:
         executor.shutdown(wait=True)
 

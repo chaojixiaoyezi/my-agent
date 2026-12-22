@@ -1,13 +1,13 @@
 # LLM: PERF-R3-W1 回归：HTTP/业务流工作队列必须让最近空闲的线程接手新请求，短请求不得在整池线程间轮转
 #   （3.14t mimalloc 按线程保留峰值，轮转会让 128 个工作线程各自长到峰值）；条目出队顺序与丢弃语义保持原样。
-# 模块用途: 固定 _CancellableWorkQueue 的唤醒顺序、池内线程集中度与 FIFO/丢弃合同，不起 Gateway、不触网。
+# 模块用途: 固定 CancellableWorkQueue 的唤醒顺序、池内线程集中度与 FIFO/丢弃合同，不起 Gateway、不触网。
 from __future__ import annotations
 
 import threading
 import time
 
 from agent_py_agent.agent.concurrency import DurableDaemonThreadPoolExecutor
-from agent_py_agent.agent.gateway_parts.http_lanes import _CancellableWorkQueue
+from agent_py_agent.agent.concurrency.lifo_work_queue import CancellableWorkQueue
 
 
 # 函数用途: 等待条件成立（最多 5 秒），避免依赖固定睡眠。
@@ -19,7 +19,7 @@ def _until(predicate) -> None:
 
 
 def test_put_wakes_the_most_recent_waiter():
-    queue = _CancellableWorkQueue()
+    queue = CancellableWorkQueue()
     got: dict[str, object] = {}
 
     # 函数用途: 阻塞取一项并记录是哪个消费者拿到。
@@ -45,7 +45,6 @@ def test_put_wakes_the_most_recent_waiter():
 
 def test_pool_serves_sequential_requests_from_one_hot_thread_after_a_burst():
     executor = DurableDaemonThreadPoolExecutor(max_workers=16, thread_name_prefix="perf-r3-w1")
-    executor._work_queue = _CancellableWorkQueue()
     try:
         gate = threading.Event()
         burst = [executor.submit(gate.wait, 5) for _ in range(16)]
@@ -65,7 +64,7 @@ def test_pool_serves_sequential_requests_from_one_hot_thread_after_a_burst():
 
 
 def test_items_stay_fifo_and_discard_still_removes_queued_work():
-    queue = _CancellableWorkQueue()
+    queue = CancellableWorkQueue()
     for item in ("a", "b", "c"):
         queue.put(item)
     assert [queue.get_nowait() for _ in range(3)] == ["a", "b", "c"]

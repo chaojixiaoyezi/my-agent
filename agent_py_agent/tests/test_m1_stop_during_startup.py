@@ -122,7 +122,7 @@ def boot(tmp_path, monkeypatch):
     monkeypatch.setattr(host, "_gateway_background_main_loop", background)
     monkeypatch.setattr(host, "_run_gateway_service_loop", bounded)
     monkeypatch.setattr(host, "_cmd_gateway_run_cleanup", finish)
-    for name in ("_apply_sqlite_capacity_limits", "_apply_core_resident_threads", "_apply_capacity_auto",
+    for name in ("_apply_sqlite_capacity_limits", "_apply_capacity_auto",
                  "_install_health_meters", "_gateway_request_loop", "_configure_owner_capacity_maintenance",
                  "_install_gateway_signal_handlers", "_restore_gateway_signal_handlers", "_record_runtime_manifest",
                  "open_gateway_mcp_pool", "record_standalone_stop"):

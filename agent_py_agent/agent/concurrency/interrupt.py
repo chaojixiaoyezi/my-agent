@@ -915,7 +915,7 @@ _INTERRUPT_CLEANUPS_LOCK = threading.Lock()
 _HANDLE_CLEANUPS = None
 
 
-# LLM: 进程级常驻池（resident_core），首次真有句柄清理时才建；慢关闭各占一个工位，池按需长到上限后排队，句柄仍保持待清理。
+# LLM: 进程级共享池，首次真有句柄清理时才建；慢关闭各占一个工位，池按需长到上限后排队，句柄仍保持待清理。
 # 函数用途: 返回取消句柄清理作业的共享执行池。
 def _handle_cleanups():
     global _HANDLE_CLEANUPS
@@ -926,8 +926,7 @@ def _handle_cleanups():
         with _INTERRUPT_CLEANUPS_LOCK:
             if _HANDLE_CLEANUPS is None:
                 _HANDLE_CLEANUPS = DurableDaemonThreadPoolExecutor(
-                    max_workers=_INTERRUPT_CLEANUP_WORKERS_COUNT, thread_name_prefix="interrupt-handle-cleanup",
-                    resident_core=True)
+                    max_workers=_INTERRUPT_CLEANUP_WORKERS_COUNT, thread_name_prefix="interrupt-handle-cleanup")
             pool = _HANDLE_CLEANUPS
     return pool
 

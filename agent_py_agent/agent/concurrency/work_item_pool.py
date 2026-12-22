@@ -24,7 +24,6 @@ from contextlib import contextmanager
 
 from .daemon_executor import DurableDaemonThreadPoolExecutor, gateway_worker_idle_timeout
 from .interrupt import set_interrupt
-from .lifo_work_queue import CancellableWorkQueue
 
 # 每个池的常驻线程硬上限（R3 §4.9）：只限定池内复用线程数，超出时改用一次性守护线程运行，从不限制准入。
 WORK_ITEM_POOL_MAX_THREADS_COUNT = 512
@@ -314,13 +313,11 @@ class WorkItemPool:
             raise ValueError("max_threads must be at least 1")
         self.name = name
         self.max_threads = max_threads
-        self._queue = CancellableWorkQueue()
-        # S4-1g：两个实例（模型调用、工具等待）都是进程级常驻池，核心工位不随空闲退役。
         self._executor = DurableDaemonThreadPoolExecutor(
             max_workers=max_threads, thread_name_prefix=name, idle_timeout_seconds=idle_timeout_seconds,
-            account_worker_start=True, resident_core=True,
+            account_worker_start=True,
         )
-        self._executor._work_queue = self._queue
+        self._queue = self._executor._work_queue
         self._lock = threading.Lock()
         self._overflow_active = 0
         self._overflow_started = 0
