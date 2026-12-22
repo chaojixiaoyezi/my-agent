@@ -20,9 +20,11 @@
 
 from __future__ import annotations
 
-import time
 from types import SimpleNamespace
 
+import pytest
+
+from agent_py_agent.agent.agent_core import tool_model_generation
 from agent_py_agent.agent.agent_core._runtime_params import ToolLoopExecuteParams
 from agent_py_agent.agent.agent_core.tool_loop.response_decision import (
     _PROVIDER_TIMEOUT_RESUME,
@@ -50,6 +52,7 @@ from agent_py_agent.tests._tool_runtime_harness import (
     make_test_protocol_snapshot,
     runtime_snapshot_for_model_specs,
 )
+from agent_py_agent.tests.support.slice_clock import hang_past_deadline, slice_clock
 
 # 超时预算必须是正数且极小，才能让「挂起」的假后端在墙钟保护线程里被掐断。
 _TINY_REQUEST_TIMEOUT = 0.02
@@ -109,6 +112,12 @@ def _params(*, run_id: str = "run-timeout") -> ToolLoopExecuteParams:
     )
 
 
+# 生成层的等待期限改看逻辑钟：只有剧本里的“挂起超时”会让它到点，机器慢时正常的一枪不会被误判超时。
+@pytest.fixture(autouse=True)
+def scripted_clock(monkeypatch):
+    return slice_clock(monkeypatch, tool_model_generation)
+
+
 # LLM: 第一次物理调用挂起触发墙钟超时，之后每次都直接给出模型正文（零工具调用）——
 #   正是真机「重试救回来了，但模型只回一句承诺」的形状。
 # 类用途: 模拟「超时 + 重试成功但只承诺」的供应商。
@@ -123,7 +132,7 @@ class _TimeoutThenPromiseBackend:
     def generate(self, prompt: str, on_chunk=None, **kwargs: object) -> ModelResponse:
         self.calls += 1
         if self.calls <= self.fail_calls:
-            time.sleep(0.5)  # > request_timeout -> wall_clock 超时
+            hang_past_deadline(tool_model_generation.time, _TINY_REQUEST_TIMEOUT)
         return ModelResponse(text=self.text, backend=self.name)
 
 
@@ -545,8 +554,6 @@ def test_fail_closed_retry_eligibility_is_not_relaxed() -> None:
 
 def test_sync_wait_respects_original_send_deadline_and_preserves_other_failures(monkeypatch):
     """首次投入工位时即冻结截止；模拟提交耗时、到期交错和已明确的拒绝。"""
-    import pytest
-
     from agent_py_agent.agent.agent_core import tool_model_generation as generation
 
     now = [0.0]

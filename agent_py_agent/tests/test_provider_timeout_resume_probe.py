@@ -26,11 +26,13 @@
 
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
+from agent_py_agent.agent.agent_core import tool_model_generation
 from agent_py_agent.agent.agent_core._runtime_params import ToolLoopExecuteParams
 from agent_py_agent.agent.agent_core.tool_loop.response_decision import (
     _PROVIDER_TIMEOUT_RESUME,
@@ -53,6 +55,7 @@ from agent_py_agent.tests._tool_runtime_harness import (
     make_test_runtime_policy,
     runtime_snapshot_for_model_specs,
 )
+from agent_py_agent.tests.support.slice_clock import hang_past_deadline, slice_clock
 
 # 供应商超时预算必须极小，才能让「挂起」的 fake 后端被墙钟保护拿下（与产品默认值无关）。
 _TINY_REQUEST_TIMEOUT = 0.02
@@ -168,6 +171,12 @@ class _RecordingPrompts:
         return text
 
 
+# 生成层的等待期限改看逻辑钟：只有剧本里的“挂起超时”会让它到点，机器慢时正常的一枪不会被误判超时。
+@pytest.fixture(autouse=True)
+def scripted_clock(monkeypatch):
+    return slice_clock(monkeypatch, tool_model_generation)
+
+
 # LLM: 脚本后端按序号回放「工具调用 / 挂起超时 / 任意正文」；每次进入一次物理采样前先拍一次
 #   工具账本指纹，用来证明「探针那一枪进入时账本零增量」。
 # 类用途: 模拟可按剧本复现供应商时序的假后端。
@@ -190,7 +199,7 @@ class _ScriptedBackend:
             self.entries.append(self._fingerprint())
         step = self.script[min(self.calls, len(self.script)) - 1]
         if step == "TIMEOUT":
-            time.sleep(0.5)  # > request_timeout -> 墙钟超时
+            hang_past_deadline(tool_model_generation.time, _TINY_REQUEST_TIMEOUT)
             return ModelResponse(text="", backend=self.name)
         if isinstance(step, tuple) and step[0] == "tool":
             _, name, arguments = step
