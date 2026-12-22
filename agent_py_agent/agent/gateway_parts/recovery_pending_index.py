@@ -41,7 +41,7 @@ from ..runtime_db.recovery_guard import (
     request_runtime_db_recovery,
     runtime_db_generation_guard,
     runtime_db_recovery_pending,
-    runtime_db_recovery_reason,
+    runtime_db_recovery_requested_for,
 )
 from ._due_waker_index import register_ordered_waker
 from .loop_health import segment_stage
@@ -366,7 +366,7 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                 yield db
         except ProjectionReadUnavailableError as error:
             # 不少读口失败后不会再走到写口，所以读口也要收尾，本次仍按原错误拒绝。
-            if error.reason == "recovery_pending" and runtime_db_recovery_reason(path) in _SELF_HEALED_INTENTS:
+            if error.reason == "recovery_pending" and _self_healed_intent(path):
                 with _projection_directory(path) as (parent_fd, _), locked_json_path(path, blocking=False):
                     _heal_projection_conflict(path, parent_fd)
             raise
@@ -517,13 +517,20 @@ def _set_aside_damaged_projection(path: Path, parent_fd: int | None, identity: t
         _move_projection_aside(path, parent_fd, error)
 
 
+def _self_healed_intent(path: Path) -> str | None:
+    for reason in _SELF_HEALED_INTENTS:
+        if runtime_db_recovery_requested_for(path, reason):
+            return reason
+    return None
+
+
 def _heal_projection_conflict(path: Path, parent_fd: int | None) -> None:
     """持路径锁收尾投影自己的恢复意图：整族改名留存，再清掉意图，之后按缺库重建。别人的意图不碰。
 
     代次门 EX 证明没有受守护的读连接还在用这一代；拿不到就按忙拒绝这一次，文件和意图都不动。中途退出时意图还在，下次接着收尾。
     """
-    reason = runtime_db_recovery_reason(path)
-    if reason not in _SELF_HEALED_INTENTS:
+    reason = _self_healed_intent(path)
+    if reason is None:
         return
     discard_budgeted_writer(path)
     try:
@@ -681,7 +688,7 @@ def _require_projection_generation(path: Path) -> None:
             "connection_generation_conflict", effect_scope="projection_write", effect_outcome="not_started",
         )
         error.next_action = ("retry: the next open keeps the old files aside and rebuilds the projection from the request files"
-                             if runtime_db_recovery_reason(path) in _SELF_HEALED_INTENTS else
+                             if _self_healed_intent(path) else
                              "wait until the offline recovery that owns the recovery intent has finished, then retry")
         raise error
 
