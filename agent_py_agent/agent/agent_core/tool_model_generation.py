@@ -102,6 +102,7 @@ from .model.call_runtime import (
 from .model.call_runtime import (
     effective_model_request_timeout_seconds as _effective_model_request_timeout_seconds,
 )
+from .model.context_estimate_cache import estimate_memo_for
 from .model.context_pressure import (
     context_pressure_response,
     is_context_window_error,
@@ -134,7 +135,6 @@ from .runtime.guidance import (
     mark_injected_turn_input_submitted,
     restore_turn_input_after_failed_provider_call,
 )
-from .model.context_estimate_cache import estimate_memo_for
 from .subagent import model_selection
 from .tool_ir_guidance import unforwarded_runtime_guidance
 from .tool_ir_history import (
