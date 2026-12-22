@@ -488,7 +488,9 @@ def _recover_processing_paths(paths, entries, context, *, deadline=None, retry=N
                 outcome = note_deferred_terminal_closeout(paths, payload_report.payload)
                 if outcome not in ("noted", "present") and retry is not None:
                     retry(request_path)
-                break
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                continue
             if action in summary:
                 summary[action] += 1
     return GatewayProcessingRecoveryReport(summary, load_errors)
@@ -2703,7 +2705,7 @@ def _fail_resume_limit_processing(context: dict) -> str:
 
 # LLM: 过期请求收成失败的唯一提交口：在回合锁内按原执行编号、租约代次、心跳、状态、阶段和取消标记做 CAS，
 #   terminalize 同时释放执行车道、收口插话；归档成功后才写 response、history 和 request_aborted 流事件。
-#   归档 I/O 失败只记副作用错误、返回空串，留给下次恢复重试，不重跑模型。
+#   归档 I/O 失败只记副作用错误，启动扫描遇暂忙即重试，其余登记延期收尾，都不重跑模型。
 # 函数用途: 把已经构造好的失败答复按精确执行身份提交成终态并对外发布。
 def _commit_stale_processing_failure(
     context: dict, failure_context: dict, response: dict, *, wait_for_turn: bool = True,
@@ -2736,14 +2738,15 @@ def _commit_stale_processing_failure(
             )
         except OSError as exc:
             if isinstance(exc, _TerminalConfirmationError) or (
-                context.get("startup") and isinstance(exc, BlockingIOError)
+                context.get("startup") and _transient_read_failure(exc)
             ):
                 raise
             if model_wait_source is not None and isinstance(exc, InterruptedError):
                 # 原回合内已有新领取、取消或真实终态。按下一拍的规范记录决定。
                 return ""
             _report_gateway_side_effect_error("archive_gateway_failed_request", request_path.stem, exc)
-            return ""
+            # 答复可能已经写进处理中的记录、只差发表：交给延期收尾，不等下一次全量扫描（默认五分钟）。
+            return "deferred_terminal_closeout"
         _publish_gateway_failure_response(paths, failure_context, response)
     return "failed"
 
@@ -3797,7 +3800,8 @@ def _settle_stopped_foreground_link(payload, request_id, store, binding, identit
                 or claim.get("claim_scope_id") != thread_id or claim.get("gateway_execution_identity") != identity
                 or claim.get("status") not in ("running", "cancelled")):
             return
-        if not _stopped_foreground_runtime_attempt(thread.owner_home, request_id, thread_id, owner_id, stop_id, authority):
+        if not _stopped_foreground_runtime_attempt(thread.owner_home, request_id, thread_id, owner_id, stop_id, authority,
+                                                   payload.get("lease_process_identity")):
             return
         if store.tasks.update_status({
             "task_id": request_id, "expected_status": link.status, "status": "interrupted",
@@ -3805,11 +3809,15 @@ def _settle_stopped_foreground_link(payload, request_id, store, binding, identit
             raise BlockingIOError("Gateway 前台停止收尾的任务链接在提交时发生变化")
 
 
-def _stopped_foreground_runtime_attempt(owner_home, request_id, thread_id, owner_id, stop_id, authority) -> bool:
+def _stopped_foreground_runtime_attempt(owner_home, request_id, thread_id, owner_id, stop_id, authority, process) -> bool:
     from ..runtime_db.repository import RuntimeRepository
+    from ..runtime_db.run_cancellation import RuntimeCancellationTarget, cancel_runtime_run
     from ..runtime_db.schema import runtime_db_path
+    from .daemon_metadata import process_identity_is_live
+    from .stop_convergence import retryable_stop_busy
 
-    repo = RuntimeRepository(runtime_db_path(Path(owner_home)), read_only=True, existing_only=True)
+    path = runtime_db_path(Path(owner_home))
+    repo = RuntimeRepository(path, read_only=True, existing_only=True)
     # 在同一读快照核对原 owner、现行代次以及原停止操作的持久栅栏。
     with repo._runtime_connection() as connection:
         original = connection.execute(
@@ -3822,9 +3830,20 @@ def _stopped_foreground_runtime_attempt(owner_home, request_id, thread_id, owner
             "AND f.thread_id=t.thread_id AND f.stop_id=?",
             (request_id, owner_id, thread_id, authority["agent_run_id"], authority["run_id"], authority["attempt_id"], stop_id),
         ).fetchone()
-    if original is not None and original["status"] in ("created", "pending", "running", "unknown"):
+    if original is None or original["status"] not in ("created", "pending", "running", "unknown"):
+        return original is not None and original["status"] == "cancelled"
+    if process_identity_is_live(process) is not False:
         raise BlockingIOError("Gateway 前台停止收尾等待原执行轮提交终态")
-    return original is not None and original["status"] == "cancelled"
+    # 原执行轮所在的进程已经不在，不会再有人提交它的终态：接手的进程按同一次停止关闭它的执行权（结果未知的仍记未知）。
+    target = RuntimeCancellationTarget(request_id, authority["run_id"], authority["agent_run_id"], authority["attempt_id"])
+    try:
+        cancel_runtime_run(RuntimeRepository(path, existing_only=True), target,
+                           reason="conversation_user_stop", source="gateway_stop_closeout")
+    except sqlite3.OperationalError as error:
+        if not retryable_stop_busy(error):
+            raise
+        raise BlockingIOError("Gateway 前台停止收尾等待运行账本写锁") from error
+    return True
 
 
 # LLM: Release only the host-bound request's running recovery claim, using the already scoped

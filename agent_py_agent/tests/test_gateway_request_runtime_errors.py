@@ -34,6 +34,7 @@ from agent_py_agent.agent.gateway_parts.request_worker import (
 )
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.tests.gateway_pending_samples import pending_paths
+from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth
 
 
 def test_request_rejection_does_not_guess_credentials_or_deny_prior_work():
@@ -964,6 +965,7 @@ def _recoverable_claim_fixture(tmp_path):
 
 @pytest.mark.parametrize("later", [
     "original", "successor_claim", "successor_attempt", "missing_fence", "goal", "pending_terminal",
+    "process_gone", "process_gone_unknown",
 ])
 def test_stopped_terminal_commit_settles_only_original_late_foreground_link(tmp_path, later):
     from dataclasses import replace
@@ -1009,6 +1011,14 @@ def test_stopped_terminal_commit_settles_only_original_late_foreground_link(tmp_
     stopped = mark_request_stopping_payload(
         {**read_json_file(path), "tool_stop_fence": stop_id}, user_id="owner", now=original["started_at"] + 1,
     )
+    process_gone = later.startswith("process_gone")
+    if process_gone:
+        # 网关停机时这一轮还没收完就退出：原执行轮再也不会提交终态，接手的进程自己结清，不能一直等。
+        stopped["lease_process_identity"] = _old_birth(True)[1]
+        if later == "process_gone_unknown":
+            with repo.transaction() as conn:
+                conn.execute("UPDATE agent_attempts SET status='unknown' WHERE attempt_id=?", (attempt["attempt_id"],))
+                conn.execute("UPDATE agent_runs SET status='unknown' WHERE agent_run_id=?", (run["agent_run_id"],))
     write_json_file_atomic(path, stopped)
     response = {"id": request_id, "status": "interrupted", "ok": True, "error_code": "INTERRUPTED"}
     if later == "pending_terminal":
@@ -1018,7 +1028,8 @@ def test_stopped_terminal_commit_settles_only_original_late_foreground_link(tmp_
         assert store.tasks.load(request_id).status == "active"
         assert store.claims.load(thread_id)["status"] == "running"
         assert not (paths.terminal / path.name).exists()
-    repo.settle_agent_run(agent_run_id=run["agent_run_id"], attempt_id=attempt["attempt_id"], status="cancelled")
+    if not process_gone:
+        repo.settle_agent_run(agent_run_id=run["agent_run_id"], attempt_id=attempt["attempt_id"], status="cancelled")
     successor = None
     if later == "successor_claim":
         assert store.claims.finish({"thread_id": thread_id, "claim_id": original["claim_id"], "status": "cancelled"})
@@ -1034,7 +1045,11 @@ def test_stopped_terminal_commit_settles_only_original_late_foreground_link(tmp_
 
     terminalize_gateway_request_file(paths, path, paths.done, request_id, conversation_store=store,
                                      terminal_response=response)
-    settled = later in {"original", "pending_terminal"}
+    settled = process_gone or later in {"original", "pending_terminal"}
+    if process_gone:
+        assert not path.exists() and (paths.terminal / path.name).is_file()
+        assert store.claims.load(thread_id)["status"] == "cancelled"
+        assert repo.get_attempt(attempt["attempt_id"])["status"] == ("unknown" if later == "process_gone_unknown" else "cancelled")
     expected_status = "interrupted" if settled else "active"
     assert store.tasks.load(request_id).status == expected_status
     idle, live = control_service._status_view_indexed_tasks(store, store.threads.require(thread_id))
