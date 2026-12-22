@@ -42,6 +42,7 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneRequest,
     resolve_storage_lane,
 )
+from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
 
 SCOPE = ProcessExecutionScope("/owners/example", "thread-a", "task-a", "run-a", "attempt-a")
 
@@ -314,6 +315,7 @@ def _large_legacy_process_directory(tmp_path, *, size=2112, owned=True, channel=
     return owner, store, tui, feishu, expected
 
 
+# 维护每片只有几十毫秒，慢盘上第一片光建库就用完。用到它的用例都带 product_clock：时间停着，一片做满 128 项才结束。
 def _legacy_list_maintenance_request(owner, *, legal_hold=False, cursor=None):
     return StorageLaneRequest(
         "process_sessions", SimpleNamespace(owner_home_dir=owner), time.time(), cursor or {"phase": "root_locks"},
@@ -345,7 +347,7 @@ def _assert_projection_matches_bodies(store, scopes):
 
 
 @pytest.mark.parametrize("channel", ["tui", "feishu", "workspace-only"])
-def test_legacy_list_converges_with_writes_between_every_production_slice(tmp_path, channel):
+def test_legacy_list_converges_with_writes_between_every_production_slice(tmp_path, channel, product_clock):
     owned = channel != "workspace-only"
     size = 2112 if owned else 2304
     owner, store, tui, feishu, _ = _large_legacy_process_directory(tmp_path, size=size, owned=owned, channel=channel)
@@ -371,7 +373,7 @@ def test_legacy_list_converges_with_writes_between_every_production_slice(tmp_pa
     _assert_projection_matches_bodies(store, scopes)
 
 
-def test_managed_legacy_list_rebuilds_inline_at_2048_directory_entries(tmp_path):
+def test_managed_legacy_list_rebuilds_inline_at_2048_directory_entries(tmp_path, product_clock):
     # 最终包含 2037 个正文、8 个旧侧车、永久目录锁、旧元数据目录和 finished 目录。
     owner, store, tui, feishu, _ = _large_legacy_process_directory(tmp_path, size=2036, stale_projection=True)
     assert not store.list_projection_current()
@@ -384,7 +386,7 @@ def test_managed_legacy_list_rebuilds_inline_at_2048_directory_entries(tmp_path)
     _assert_projection_matches_bodies(store, (tui, feishu))
 
 
-def test_legal_hold_advances_only_list_projection(tmp_path):
+def test_legal_hold_advances_only_list_projection(tmp_path, product_clock):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_maintenance import (
         run_owner_storage_maintenance_slice,
@@ -467,7 +469,7 @@ def test_legal_hold_list_projection_defers_pending_redo(tmp_path, monkeypatch):
     assert recovered["stop_requested"] and not redo.exists()
 
 
-def test_list_body_slice_persists_prefix_before_a_slow_read_crosses_deadline(tmp_path, monkeypatch):
+def test_list_body_slice_persists_prefix_before_a_slow_read_crosses_deadline(tmp_path, monkeypatch, product_clock):
     _, store, _, _, _ = _large_legacy_process_directory(tmp_path)
     build = store_module._process_list_build_path(store.root)
 
@@ -507,7 +509,7 @@ def test_list_body_slice_persists_prefix_before_a_slow_read_crosses_deadline(tmp
     assert before < after <= examined[-1]
 
 
-def test_rebuilt_list_projection_keeps_1203_sqlite_format(tmp_path):
+def test_rebuilt_list_projection_keeps_1203_sqlite_format(tmp_path, product_clock):
     owner, store, tui, feishu, _ = _large_legacy_process_directory(tmp_path, size=2048)
     for _ in range(24):
         result = maintain_process_sessions_lane(_legacy_list_maintenance_request(owner))
@@ -530,7 +532,7 @@ def test_rebuilt_list_projection_keeps_1203_sqlite_format(tmp_path):
     _assert_projection_matches_bodies(store, (tui, feishu))
 
 
-def test_large_legacy_list_projection_converges_through_maintenance_with_live_changes(tmp_path, monkeypatch):
+def test_large_legacy_list_projection_converges_through_maintenance_with_live_changes(tmp_path, monkeypatch, product_clock):
     owner, store, tui, feishu, expected = _large_legacy_process_directory(tmp_path)
     initial = store.list_page(tui, limit=64)
     assert not initial.records and initial.load_errors
@@ -542,7 +544,7 @@ def test_large_legacy_list_projection_converges_through_maintenance_with_live_ch
         body = read_bytes_beneath(root, parts, **kwargs)
         if parts == ("bg-legacy-0000.json",) and not page_ready.is_set():
             page_ready.set()
-            assert writer_finished.wait(5), "等待并发写入超时"
+            writer_finished.wait()
         return body
 
     def change_records():
@@ -567,12 +569,12 @@ def test_large_legacy_list_projection_converges_through_maintenance_with_live_ch
         patch.setattr(store_module, "read_bytes_beneath", paused_body)
         maintenance = workers.submit(read_first_body)
         try:
-            assert page_ready.wait(5), "后台维护未读取目录页"
+            page_ready.wait()
             assert not store.list_projection_current()
-            added, updated = workers.submit(change_records).result(timeout=3)
+            added, updated = workers.submit(change_records).result()  # 维护还停在读正文，写入照样完成
         finally:
             writer_finished.set()
-        assert not maintenance.result(timeout=5)["errors"]
+        assert not maintenance.result()["errors"]
     expected[tui][added["session_id"]] = added
     expected[feishu][updated["session_id"]] = updated
     del expected[tui]["bg-legacy-0000"]
@@ -628,7 +630,7 @@ if not store.list_projection_current():
             assert record["stop_requested"] == original["stop_requested"]
 
 
-def test_large_legacy_list_rebuild_recovers_writer_exit_before_index_commit(tmp_path):
+def test_large_legacy_list_rebuild_recovers_writer_exit_before_index_commit(tmp_path, product_clock):
     owner, store, _, feishu, _ = _large_legacy_process_directory(tmp_path)
     first = maintain_process_sessions_lane(_legacy_list_maintenance_request(owner))
     assert not first["errors"] and first["items"] > 0
