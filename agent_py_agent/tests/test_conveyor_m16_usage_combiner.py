@@ -3,9 +3,11 @@ import json
 import multiprocessing
 import os
 import shutil
+import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event, Thread, get_ident
 from time import monotonic, sleep
+from types import SimpleNamespace
 
 import pytest
 
@@ -369,16 +371,39 @@ def test_back_to_back_appends_restore_coverage_with_bounded_repair(tmp_path, mon
     assert [row[0] for row in usage.window_source_plan().rows()] == [thread.thread_id]
 
 
+@pytest.fixture
+def logical_drain_clock(monkeypatch):
+    from agent_py_agent.agent.concurrency import lock_order
+    from agent_py_agent.agent.conversation import store_usage, usage_sources
+    from agent_py_agent.agent.io import readonly_sqlite, sqlite_pool
+
+    clock = SimpleNamespace(now=monotonic(), time=time.time, time_ns=time.time_ns,
+                            monotonic_ns=time.monotonic_ns, sleep=time.sleep)
+    clock.monotonic = lambda: clock.now
+    # 排空、清点与持久 I/O 同用一个逻辑绝对时钟。
+    for module in (store_usage, usage_sources, json_io, lock_order, readonly_sqlite):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(sqlite_pool, "_now", clock.monotonic)
+    return clock
+
+
 @pytest.mark.parametrize("first_slice", ["examines_nothing", "truncated"])
-def test_repair_budget_survives_a_drain_window_that_ends_early(tmp_path, monkeypatch, first_slice):
+def test_repair_budget_survives_a_drain_window_that_ends_early(
+    tmp_path, monkeypatch, logical_drain_clock, first_slice,
+):
     from agent_py_agent.agent.conversation.usage_sources import UsageSourceIndex
 
     store = ConversationStore(tmp_path / "conversations")
     thread = store.threads.get_or_create({"canonical_user_id": "owner", "channel": "internal"})
     usage = store.model_usage
     prepare, reports = UsageSourceIndex.prepare, []
+    windows, limits = [], []
 
     def first_window_ends_early(self, source, *, limit, deadline=None):
+        if source is not usage:
+            return prepare(self, source, limit=limit, deadline=deadline)
+        windows.append(deadline)
+        limits.append(limit)
         if reports:
             report = prepare(self, source, limit=limit, deadline=deadline)
         elif first_slice == "examines_nothing":
@@ -387,6 +412,10 @@ def test_repair_budget_survives_a_drain_window_that_ends_early(tmp_path, monkeyp
         else:
             # The window ends after part of the inventory.
             report = prepare(self, source, limit=min(limit, 4), deadline=deadline)
+        if not reports:
+            # CI 先用尽 25ms 单片；只推进本片，原重试总预算不变。
+            assert deadline is not None
+            logical_drain_clock.now = deadline
         reports.append(report)
         return report
 
@@ -396,6 +425,8 @@ def test_repair_budget_survives_a_drain_window_that_ends_early(tmp_path, monkeyp
     assert usage.wait_window_sources(10)
     assert reports[0]["coverage"] == "partial" and reports[0]["sources_examined"] < 16
     assert len(reports) >= 2 and reports[-1]["coverage"] == "complete", reports
+    assert windows[1] > windows[0]
+    assert limits[:2] == [16, 16 - reports[0]["sources_examined"]]
     assert [row[0] for row in usage.window_source_plan().rows()] == [thread.thread_id]
 
 
