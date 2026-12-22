@@ -3,6 +3,7 @@ X11 后端在假 Xlib 上的事实提取。"""
 from __future__ import annotations
 
 import asyncio
+import gc
 import inspect
 import json
 import sys
@@ -616,3 +617,97 @@ def test_observe_screenshot_wish_comes_only_from_strict_host_meta(monkeypatch):
     assert observed_wish({key: {"version": OBSERVATION_SCREENSHOT_META_VERSION, "enabled": False}}) is False
     assert observed_wish({key: {"version": OBSERVATION_SCREENSHOT_META_VERSION}}) is False
     assert observed_wish({key: True}) is False
+
+
+def _observation_requests(monkeypatch):
+    types = _fake_types()
+    monkeypatch.setitem(sys.modules, "mcp", SimpleNamespace(types=types))
+    monkeypatch.setitem(sys.modules, "mcp.types", types)
+    meta = SimpleNamespace(model_extra={OBSERVATION_META_EXTENSION: {
+        "version": "1", "key": "ocr:1", "target": {"ref": "win:b:1", "generation": "b-1-1"}}})
+    observe = SimpleNamespace(params=SimpleNamespace(name="observe_window", arguments={}, meta=None))
+    click = SimpleNamespace(params=SimpleNamespace(name="click_candidate", arguments={"candidate_id": "cand-x"}, meta=meta))
+    return observe, click
+
+
+@pytest.mark.parametrize("stopped", [True, False])
+def test_stop_accepted_when_the_click_is_next_in_line_never_clicks(monkeypatch, stopped):
+    """前一个动作刚结束、点击已轮到但还没交给工作线程时受理停止：宿主的取消走 AnyIO，不能点下去。"""
+    import anyio
+
+    observe, click = _observation_requests(monkeypatch)
+    submitted = []
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        native_observation = loop.create_future()
+        scope = anyio.CancelScope()
+
+        def submit(executor, function, *args):
+            submitted.append(args[0])
+            if args[0] == "observe_window":
+                return native_observation
+            work = loop.create_future()
+            work.set_result(function(*args))  # 工作线程抢先跑完：停止还没投递到协程。
+            return work
+
+        monkeypatch.setattr(loop, "run_in_executor", submit)
+        handler = glue.observation_call_handler(None, _Observer())
+
+        async def host_request():
+            with scope:
+                return await handler(click)
+
+        slow = asyncio.create_task(handler(observe))
+        while submitted != ["observe_window"]:
+            await asyncio.sleep(0)
+        queued = asyncio.create_task(host_request())
+        while queued._fut_waiter is None:
+            await asyncio.sleep(0)
+        slow.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await slow
+        native_observation.set_result(({}, {}, False))
+        while not queued._fut_waiter.done():
+            await asyncio.sleep(0)
+        if stopped:
+            scope.cancel()
+        await queued
+
+    asyncio.run(scenario())
+    assert submitted == (["observe_window"] if stopped else ["observe_window", "click_candidate"])
+
+
+def test_failure_after_stop_is_logged_with_its_tool_and_frees_the_queue(monkeypatch, caplog):
+    observe, _ = _observation_requests(monkeypatch)
+    loose = []
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _, facts: loose.append(facts["message"]))
+        native = [loop.create_future(), loop.create_future()]
+        started = []
+
+        def submit(executor, function, *args):
+            started.append(args[0])
+            return native[len(started) - 1]
+
+        monkeypatch.setattr(loop, "run_in_executor", submit)
+        handler = glue.observation_call_handler(None, _Observer())
+        stopped, following = asyncio.create_task(handler(observe)), asyncio.create_task(handler(observe))
+        while not started:
+            await asyncio.sleep(0)
+        stopped.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stopped
+        native[0].set_exception(OSError("synthetic back-end failure"))
+        while len(started) < 2:
+            await asyncio.sleep(0)
+        native[1].set_result(({}, {}, False))
+        await following
+
+    with caplog.at_level("WARNING"):
+        asyncio.run(scenario())
+    gc.collect()
+    messages = [row.getMessage() for row in caplog.records]
+    assert "OBSERVATION_FAILED_AFTER_STOP tool=observe_window error_type=OSError" in messages and not loose

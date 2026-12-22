@@ -11,6 +11,7 @@
 # FastMCP 会把 Optional 生成 anyOf[string, null]，过不了宿主"候选参数必须是可选的 string"这条声明规则。
 import asyncio
 import json
+import logging
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -28,6 +29,8 @@ from .computer_use_profile import (
     observation_tool_description,
 )
 from .screen_observation import OBSERVATION_SCREENSHOT_KEY, ObservationError
+
+_LOG = logging.getLogger(__name__)
 
 OBSERVATION_TOOL_NAMES = ("observe_window", "click_candidate", "type_into_candidate")
 # LLM: 只看档下唯一允许执行的工具名；集中成常量，避免"档位判定"和"目录注册"两处各写一份字面量后走偏。
@@ -276,11 +279,14 @@ def encode_call_result(body: dict, structured: dict | None, is_error: bool) -> A
 #   底层 Server 处理（取消这次等待、丢弃结果；线程里的 OCR 跑完自然结束）。同一时刻只跑一次观察（锁），快照环不被并发写。
 #   合成交错实测：排进 worker 锁的点击可能在 Task.cancel() 之后、协程收到 CancelledError 之前执行。
 #   先在事件循环排队，上一份原 worker 完成才放行；已进入 worker 的调用仍把取消事件交给真正点/输之前的复核。
+#   刚轮到、还没交给 worker 时受理的停止，AnyIO 要到下一次让出才投递；提交前查一次，这一瞬间的停止也不会点下去。
 #   只看档由环境标记在装配处定死（observe_only 参数），执行面据此拒绝 observe_window 之外的任何工具名：目录层只列一个工具，
 #   执行层再兜一道，绕开目录直接点名也不会点到 observer 的点击/输入。
 # 函数用途: 生成底层 tools/call 处理器：观察工具自己处理，其余交给原处理器；只看档下非 observe_window 一律结构化拒绝。
 def observation_call_handler(delegate: Callable[[Any], Any], observer: Any, *,
                              observe_only: bool = False) -> Callable[[Any], Any]:
+    from anyio.lowlevel import checkpoint_if_cancelled
+
     gate = asyncio.Lock()
 
     def run(name: str, arguments: dict, context: CallContext) -> tuple[dict, dict | None, bool]:
@@ -294,13 +300,20 @@ def observation_call_handler(delegate: Callable[[Any], Any], observer: Any, *,
         cancelled = threading.Event()
         context = CallContext(meta=extra.get(OBSERVATION_META_EXTENSION), cancelled=cancelled.is_set, observe_only=observe_only,
                               want_screenshot=_screenshot_requested(extra))
+        def finished(done: asyncio.Future) -> None:
+            gate.release()
+            # 已停止的请求没人再取结果；异常在这里连同工具名记下，不留成无归属的 Future 警告。
+            if cancelled.is_set() and not done.cancelled() and (error := done.exception()) is not None:
+                _LOG.warning("OBSERVATION_FAILED_AFTER_STOP tool=%s error_type=%s", params.name, type(error).__name__, exc_info=error)
+
         await gate.acquire()
         try:
+            await checkpoint_if_cancelled()
             work = asyncio.get_running_loop().run_in_executor(None, run, params.name, dict(params.arguments or {}), context)
         except BaseException:
             gate.release()
             raise
-        work.add_done_callback(lambda _: gate.release())
+        work.add_done_callback(finished)
         try:
             body, structured, is_error = await asyncio.shield(work)
         except asyncio.CancelledError:
