@@ -27,6 +27,7 @@ from ..observability import health_metrics
 from ..runtime_errors import DataCorruptionError
 from ..settings.defaults import DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS
 from ..storage_backend import ensure_sqlite_wal
+from .gateway_state_bounds import GATEWAY_INTAKE_MAX_BYTES
 from .request_owner_binding import frozen_request_owner
 
 if TYPE_CHECKING:
@@ -901,6 +902,9 @@ def reserve_gateway_inbox(paths: GatewayPaths, payload: dict, *, source: str):
     request_id = _request_id(payload)
     owner = json.dumps(gateway_inbox_owner(payload), ensure_ascii=False, separators=(",", ":"))
     size = _request_bytes(payload)
+    if size > GATEWAY_INTAKE_MAX_BYTES:
+        raise GatewayInboxRefused("GATEWAY_INBOX_PAYLOAD_TOO_LARGE", bound="request_bytes",
+                                  limit=GATEWAY_INTAKE_MAX_BYTES, requested=size)
     try:
         try:
             ticket = _admit(paths, policy, request_id, owner, size, source)

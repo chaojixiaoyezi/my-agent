@@ -55,6 +55,7 @@ from ..concurrency.retry import bind_retry_remaining
 from ..contracts.optimization_contracts import require_schema_generation
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+from .gateway_state_bounds import GATEWAY_RECORD_MAX_BYTES
 from .paths import GatewayPaths, gateway_paths_from_root
 from .standalone_stop import NORMAL_STOP_KINDS, STANDALONE_STOP_SCHEMA
 
@@ -639,12 +640,11 @@ def _read_json_dict_unlocked_report(path: Path) -> tuple[dict, bool, str, os.sta
             before = os.fstat(handle.fileno())
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError('gateway JSON target is not a regular file')
-            limit = 1024 * 1024
-            if before.st_size > limit:
+            if before.st_size > GATEWAY_RECORD_MAX_BYTES:
                 raise ValueError('gateway JSON header exceeds bounded read limit')
             # 按已核验的文件大小分配读取缓冲，多读一字节观察并发增长。
             raw = handle.read(before.st_size + 1)
-            if len(raw) > limit:
+            if len(raw) > GATEWAY_RECORD_MAX_BYTES:
                 raise ValueError('gateway JSON header exceeds bounded read limit')
             raw_text = raw.decode('utf-8')
             after = os.fstat(handle.fileno())

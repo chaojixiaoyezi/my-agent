@@ -120,6 +120,30 @@ def test_bytes_are_measured_on_real_writer_format_before_commit(tmp_path):
     assert not (paths.inbox / "second.json").exists() and not (paths.inbox / "huge.json").exists()
 
 
+# 12-22：请求记录超过 1 MiB 就写不回去。以前 1 MiB 以上的消息被说成"消息标识冲突"；刚好塞得下的那几 KB 更糟，收下后补写
+#   字段时超限，回合永远停在 processing。现在收下之前就按"消息太长"拒绝，并给处理过程留出余量。
+@pytest.mark.parametrize("size", [1_044_000, 1_500_000])
+def test_a_message_that_could_not_be_written_back_is_refused_as_too_long(tmp_path, size):
+    from agent_py_agent.agent.gateway_parts.gateway_state_bounds import (
+        GATEWAY_INTAKE_MAX_BYTES,
+        GATEWAY_RECORD_MAX_BYTES,
+    )
+    from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(32, 250, 16 << 20, 64 << 20))
+    ensure_gateway_folders(paths)
+    with pytest.raises(GatewayInboxRefused) as refused:
+        write_gateway_request(paths, _payload("too-long", "owner", "x" * size))
+    assert (refused.value.error_code, refused.value.retryable) == ("GATEWAY_INBOX_PAYLOAD_TOO_LARGE", False)
+    assert refused.value.limit == GATEWAY_INTAKE_MAX_BYTES and refused.value.requested > size
+    assert not list(paths.inbox.glob("*.json"))
+
+    longest = write_gateway_request(paths, _payload("fits", "owner", "x" * (GATEWAY_INTAKE_MAX_BYTES - 200)))
+    room = GATEWAY_RECORD_MAX_BYTES - GATEWAY_INTAKE_MAX_BYTES - 1000
+    assert update_json_file_atomic(longest, lambda row: {**row, "lease": "y" * room}, require_existing=True)["lease"]
+    assert json.loads(longest.read_text(encoding="utf-8"))["lease"]
+
+
 def test_each_lane_rotates_only_after_a_real_admission():
     state = GatewayLaneFairness()
     rows = {"a": ["a1", "a2", "a3"], "b": ["b1", "b2"], "c": ["c1"]}

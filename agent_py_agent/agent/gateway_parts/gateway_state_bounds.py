@@ -13,6 +13,11 @@ from ..common.json_io import serialize_private_json_no_newline
 GATEWAY_STATE_MAX_BYTES = 1024 * 1024
 # gateway_state.json 新写入预算（D-4）：所有写者在最终合并结果上按实际 UTF-8 字节核对，超限拒写并逐字节保留原文件。
 GATEWAY_STATE_WRITE_MAX_BYTES = 16 * 1024
+# 一条请求记录改写前允许读回的最大字节数，超过就不再改写。
+GATEWAY_RECORD_MAX_BYTES = 1024 * 1024
+# 收下一条消息时允许的最大字节数，差额留给处理过程中补写的领取、归属和收尾字段。
+# measured: 12-22 一次普通问答会补写约 5 KB；1,044,000 到 1,046,500 字节的消息收下后写不回去，回合永远停在 processing。
+GATEWAY_INTAKE_MAX_BYTES = GATEWAY_RECORD_MAX_BYTES - 64 * 1024
 # 只投影这些收尾列表字段（含 cleanup_result/restart_drain 等嵌套结果里的同名字段），其它字段原样保留。
 _PROJECTED_LIST_KEYS = frozenset({
     "alive_threads", "background_blockers", "unresolved_operation_refs", "continuation_refs",
