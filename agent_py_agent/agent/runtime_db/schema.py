@@ -70,6 +70,10 @@ from .recovery_guard import (
 logger = logging.getLogger(__name__)
 
 SALVAGE_REQUEST_SUFFIX = ".salvage-request"
+# 这份账从哪一刻开始有记录（metadata，Unix 秒）。更早开始的事在这里查不到，是结果未知，不是没有开始。旧库没有这一条。
+RECORDS_SINCE_KEY = "records_since"
+# 坏库抢救不全、丢过记录：值是另存的坏库文件名。告诉本人一次后删掉。
+RECORDS_LOST_KEY = "records_lost"
 CORRUPTION_RESULT_CODES = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 
 
@@ -1178,6 +1182,7 @@ class RuntimeSchemaMixin:
             if new_database:
                 conn.execute(TOOL_OPERATION_EQUIVALENT_INDEX_SQL)
                 conn.execute(TOOL_OPERATION_CREATED_INDEX_SQL)
+                conn.execute("INSERT INTO metadata(key,value) VALUES(?,?)", (RECORDS_SINCE_KEY, repr(time.time())))
             stamp_schema(conn, fingerprint)
             if not new_database:
                 _adopt_tool_result_blob_generation_in_tx(conn)

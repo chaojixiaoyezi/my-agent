@@ -502,8 +502,12 @@ def resolve_dead_round(repository, store, run, *, now: float) -> dict:
         result = repo.recover_recorded_active_turn_attempt(
             task_id=run_id, run_id=run_id, operator="scheduler-dead-round",
             recorded_operation_facts=finished if script or not finished else _next_attempt_records(repository, run_id))
-        uncertain = (result["status"] not in {"recovered", "not_required", "absent"}
-                     or result["status"] != "absent" and repo.attempt_has_uncertain_operation_effects(result["attempt_id"]))
+        if result["status"] == "absent":
+            # 查不到记录：账是在这一轮开工之后才换新的，就不知道它做过什么；否则是真的还没开始。
+            uncertain = (run.get("started_at") or 0.0) < repo.records_since()
+        else:
+            uncertain = (result["status"] not in {"recovered", "not_required"}
+                         or repo.attempt_has_uncertain_operation_effects(result["attempt_id"]))
     except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
         if isinstance(exc, BlockingIOError) or is_transient_sqlite_busy_error(exc):
             raise SchedulerStoreBusyError(

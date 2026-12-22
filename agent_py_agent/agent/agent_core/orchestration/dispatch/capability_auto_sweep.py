@@ -1364,7 +1364,7 @@ def _project_runtime_terminal_result(
             attempt_id=attempt_id,
             dry_run=False,
             ok=ok,
-            message=(
+            message=terminal_projection.get("message") or (
                 "Gateway 恢复时发现本轮运行账本已收口；"
                 "已按结构化终态补齐子代理任务投影。"
             ),

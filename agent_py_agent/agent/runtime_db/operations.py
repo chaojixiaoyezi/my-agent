@@ -57,6 +57,13 @@ RUN_STATUS_LEGACY_CREATED = frozenset({"", "created"})
 # fail-closed 拒绝)。recovered = 人工核对后显式释放, 恢复路径的唯一出口。
 ATTEMPT_STATUS_PENDING = "pending"
 ATTEMPT_STATUS_UNKNOWN = "unknown"
+# 执行轮的操作账丢了：补一条结果未知的操作，做过什么已经查不到。后接筛选条件；参数依次是操作状态和当前时间。
+LOST_OPERATION_SQL = (
+    "INSERT OR IGNORE INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
+    "tool_operation_generation,operation_type,status,handler_started_at,created_at,updated_at) "
+    "SELECT 'lost-' || attempt_id,agent_run_id,attempt_id,attempt_generation,0,'lost_records',?,"
+    "started_at,started_at,? FROM agent_attempts "
+)
 ATTEMPT_STATUS_RECOVERED = "recovered"
 #: unknown → recovered 的人工处置结构化取值：confirmed_noop(已核实无副作用) /
 #: recorded(副作用已核实并入账) / abandoned(不再核对，接受未知后果)。

@@ -99,6 +99,7 @@ def test_requires_recovery_raises_terminal_error_in_schema_and_startup(tmp_path:
         {
             "status": "requires_recovery",
             "reason": "authority_check_failed",
+            "error": {"exception_type": "StoreSchemaNewerError"},  # 只剩新版本写的库不自动处理
             "identity": list(identity),
         },
         "requires_recovery",

@@ -114,7 +114,7 @@ def test_receipt_read_error_fails_open() -> None:
 def _dependencies(admission):
     finished: list[dict] = []
     retired: list[dict] = []
-    claims = SimpleNamespace(acquire=lambda _payload: {"claim_id": "claim-1"}, finish=finished.append)
+    claims = SimpleNamespace(acquire=lambda _payload: {"claim_id": "claim-1", "previous_claim": {}}, finish=finished.append)
     dependencies = BackgroundClaimDependencies(
         claims=claims, claim_scope_id=lambda thread_id, _task: thread_id, child_owns_task=lambda _task: False,
         terminal_task=lambda _kwargs: False, recovery_block=lambda _task: None,

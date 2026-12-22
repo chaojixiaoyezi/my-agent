@@ -120,6 +120,7 @@ from .operations import (
     EXEC_LOCK_GRACE_SECONDS,
     EXEC_LOCK_LEASE_SECONDS,
     EXEC_LOCK_SCOPE_PREFIX,
+    LOST_OPERATION_SQL,
     OP_CANCELLED,
     OP_CLAIMED,
     OP_EXECUTING,
@@ -148,6 +149,8 @@ from .recovery_guard import (
 )
 from .run_creation import RunCreation, RunCreationIdentity, create_run_chain, prepare_run_identity
 from .schema import (
+    RECORDS_LOST_KEY,
+    RECORDS_SINCE_KEY,
     RuntimeSchemaMixin,
     RuntimeWriteFence,
     _close_runtime_after_error,
@@ -1039,6 +1042,49 @@ class RuntimeRepository(
             if wake:
                 conn.execute("INSERT INTO metadata(key,value) VALUES('curator.compact.wake','1')"
                              " ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
+
+    def records_since(self) -> float:
+        """这份账开始有记录的时刻，旧库是 0。更早开始、这里又查不到的事是结果未知，不是没有开始。"""
+        with self._runtime_connection() as conn:
+            row = conn.execute("SELECT value FROM metadata WHERE key=?", (RECORDS_SINCE_KEY,)).fetchone()
+        return float(row["value"]) if row else 0.0
+
+    def records_lost(self) -> str:
+        """坏库抢救不全又还没告诉本人时，返回另存的坏库文件名。"""
+        with self._runtime_connection() as conn:
+            row = conn.execute("SELECT value FROM metadata WHERE key=?", (RECORDS_LOST_KEY,)).fetchone()
+        return row["value"] if row else ""
+
+    def records_lost_told(self, kept_as: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM metadata WHERE key=? AND value=?", (RECORDS_LOST_KEY, kept_as))
+
+    def register_lost_attempt(
+        self, binding: dict[str, str], *, started_at: float, owner_id: str, thread_id: str, role: str = "main",
+    ) -> bool:
+        """这份账开始之前就绑定过执行身份、现在查不到，是记录丢了：照原身份补登成结果未知，核对、接手和拦截都沿原来的规则走。
+
+        补登的时间用原来的开工时间，本人后来说的话总是更新，不会又被它挡住。账开始之后的执行查不到，是正常清理掉的旧记录。
+        """
+        if started_at >= self.records_since():
+            return False
+        with self.transaction() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM agent_runs WHERE agent_run_id=? UNION ALL "
+                            "SELECT 1 FROM agent_attempts WHERE attempt_id=?",
+                            (binding["agent_run_id"], binding["attempt_id"])).fetchone() is not None:
+                return False
+            create_run_chain(conn, RunCreation(
+                owner_id=owner_id, run_id=binding["run_id"], role=role, attempt_status=ATTEMPT_STATUS_UNKNOWN,
+                attempt_metadata={"records_lost": True}, thread_id=thread_id,
+                identity=RunCreationIdentity(binding["task_id"], new_id("task_run_id"), binding["agent_run_id"],
+                                             binding["attempt_id"], ""),
+            ), now=started_at)
+            conn.execute("UPDATE agent_runs SET status=? WHERE agent_run_id=?",
+                         (ATTEMPT_STATUS_UNKNOWN, binding["agent_run_id"]))
+            conn.execute("UPDATE agent_attempts SET ended_at=? WHERE attempt_id=?", (started_at, binding["attempt_id"]))
+            conn.execute(LOST_OPERATION_SQL + "WHERE attempt_id=?", (OP_UNKNOWN, started_at, binding["attempt_id"]))
+        return True
 
     # -------------------------------------------- A.4/A.5/A.6/A.9 主链写入
     # LLM: 根运行创建新的 TaskRun，child 复用父 TaskRun；Task 本身只承载

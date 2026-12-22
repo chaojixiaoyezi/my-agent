@@ -110,6 +110,8 @@ class BackgroundClaimDependencies:
     failed_root_admission: Callable[[dict, dict], bool | None] | None = field(default=None, kw_only=True)
     restart_pending_wake: Callable[..., WakeSignal | None] | None = field(default=None, kw_only=True)
     restart_scheduler_claim: tuple | None = field(default=None, kw_only=True)
+    # 上一次执行绑定过、运行账里却没有它（坏库换新账）时，补登成结果未知。
+    register_lost_attempt: Callable[..., bool] | None = field(default=None, kw_only=True)
     # 观察没有单独的执行回执，只有确切 claim 的终态 CAS 成功才能确认本批。
     retire_terminal_batch: Callable[[dict, dict], None] | None = field(default=None, kw_only=True)
 
@@ -255,6 +257,11 @@ def _run_acquired_claim(
         elif settled and settled.get("claim_id") == claim.get("claim_id") and claim.get("claim_id"):
             dependencies.retire_terminal_batch(kwargs, settled)
         return None
+    previous = claim["previous_claim"]
+    if (dependencies.register_lost_attempt is not None and previous and previous["status"] != "finished"
+            and previous["runtime_authority"]):
+        dependencies.register_lost_attempt(
+            previous["runtime_authority"], started_at=previous["started_at"], thread_id=claim["thread_id"])
     recovery_block = dependencies.recovery_block(str(kwargs.get("task_id") or "").strip())
     if recovery_block is not None:
         finish_nonexecuted(claim_id=str(claim.get("claim_id") or ""), admission="authority_recovery_required",

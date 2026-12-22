@@ -52,7 +52,7 @@ def _dependencies(observer, *, acquired=True, terminal=False, admission="", run=
             raise run
         return run
 
-    claims = SimpleNamespace(acquire=lambda _payload: {"claim_id": "claim-1"} if acquired else None,
+    claims = SimpleNamespace(acquire=lambda _payload: {"claim_id": "claim-1", "previous_claim": {}} if acquired else None,
                              finish=finished.append, heartbeat=lambda *_a, **_k: True, load=lambda *_a, **_k: {})
     dependencies = BackgroundClaimDependencies(
         claims=claims, claim_scope_id=lambda thread_id, _task: thread_id, child_owns_task=lambda _task: False,
