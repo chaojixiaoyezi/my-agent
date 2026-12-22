@@ -58,6 +58,8 @@ def _urgent_kinds(raw, field) -> list[str]:
 def _merged_notify(agent, raw, current):
     if raw is None or raw == {'people': []}:
         return None
+    if current and raw == _visible_notify(current):
+        return current  # 页面把读到的设置原样写回：没有改动，不查人也不重新要使用权。
     if not isinstance(raw, dict) or not raw or set(raw) - {'people', 'urgent'}:
         raise ScheduleValidationError(
             'delivery.notify 只有 people 和 urgent 两项，例如 {"people": ["张三", "li@example.com"], "urgent": ["sms"]}；'
@@ -112,13 +114,13 @@ def _unsupported(agent, channels, kinds) -> list[str]:
 
 
 # LLM: 只看通知实际会去的渠道能不能加急，做不到就在保存前说清楚并给出可行做法；群里加急打给创建人，必须知道是谁。
-#   given 表示这次明确要求加急：只留档的监控没有消息可加急，明说矛盾；只改 mode 时原设置留着，改回通知后继续有效。
+#   asked 表示这次新提出加急：只留档的监控没有消息可加急，明说矛盾；只改 mode 时原设置留着，改回通知后继续有效。
 # 函数用途: 确认这个监控的通知真的能按要求加急，不能就拒绝保存。
-def require_ringable(agent, delivery, job, kinds, *, given) -> None:
+def require_ringable(agent, delivery, job, kinds, *, asked) -> None:
     if not kinds:
         return
     if delivery['mode'] in {'local', 'none'}:
-        if given:
+        if asked:
             raise ScheduleValidationError(
                 f"delivery.mode={delivery['mode']} 只留档、不发通知，没有消息可以加急，设置没有保存。要加急请填 mode=origin 发回原会话"
                 '（只在有事时发就加 reply_policy=explicit）；只想通知别人请用 delivery.notify；不加急请填 urgent=[]。')
@@ -159,9 +161,11 @@ def visible_delivery(job, delivery) -> dict:
     """工具和页面看到的通知设置：把加急和名单并回 delivery，名单只给称呼，不给编号。"""
     extras = job.get('delivery_extras') or {}
     shown = {key: extras[key] for key in ('urgent', 'urgent_on_failure') if key in extras}
-    if notify := extras.get('notify'):
-        shown['notify'] = {**notify, 'people': [person['label'] for person in notify['people']]}
-    return {**delivery, **shown}
+    return {**delivery, **shown, **({'notify': _visible_notify(extras['notify'])} if extras.get('notify') else {})}
+
+
+def _visible_notify(notify) -> dict:
+    return {**notify, 'people': [person['label'] for person in notify['people']]}
 
 
 def _notify_text(notify) -> str:

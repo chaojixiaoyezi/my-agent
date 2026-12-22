@@ -160,6 +160,7 @@ def _save(agent, job_id, update, now, *, done=None) -> None:
     try:
         if done is None or not done(repository.get_job(job_id, include_deleted=True)):
             repository.update_job_attention(job_id, update, now=now)
+    # keep: an unwritable ledger must not fail the run or send its notice twice; the run's own closing writes the same ledger and reports it
     except (OSError, SchedulerRepositoryError, OwnerQuotaExceeded, OwnerQuotaUnavailable) as exc:
         _LOGGER.warning('MONITOR_NOTICE_REACH_NOT_SAVED job=%s error_type=%s', job_id, type(exc).__name__)
 

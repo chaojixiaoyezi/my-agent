@@ -131,7 +131,7 @@ def test_a_group_monitor_without_a_known_creator_cannot_ring(tmp_path, monkeypat
     from agent_py_agent.agent.scheduler.schedule import ScheduleValidationError
 
     with pytest.raises(ScheduleValidationError, match="没有可确认的创建人"):
-        require_ringable(case.agent, job["delivery"], case.repo.get_job(job["job_id"]), ["phone"], given=True)
+        require_ringable(case.agent, job["delivery"], case.repo.get_job(job["job_id"]), ["phone"], asked=True)
 
 
 @pytest.mark.parametrize("owner", OWNERS)
@@ -183,6 +183,28 @@ def test_moving_an_urgent_monitor_to_a_place_that_cannot_ring_is_refused(tmp_pat
     outcome, payload = schedule(case, "update_delivery", job_id=job["job_id"], delivery={"mode": "origin"})
     assert not outcome.ok and "不支持电话加急" in json.dumps(payload, ensure_ascii=False)
     assert case.repo.get_job(job["job_id"])["delivery"] == job["delivery"]
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_a_web_page_can_save_the_settings_it_read(tmp_path, monkeypatch, owner):
+    """网页入口读到什么就能写回什么：没改的加急和名单不变，不重新查人，也不因为使用权已收回而存不了别的改动。"""
+    from agent_py_agent.agent.plugin_host.contracts import decode_call
+    from agent_py_agent.agent.scheduler.tool import ScheduleTool
+
+    case = reach_case(tmp_path, monkeypatch, owner)
+    job = create(case, {**FULL, "urgent_on_failure": True})
+    page = ScheduleTool(case.agent, host_authorizer=lambda _job, _action: None)
+    read = json.loads(page.execute({"action": "get", "job_id": job["job_id"]}).output)["job"]["delivery"]
+    case.lookups.clear()
+    case.access.reason = "使用权已收回"
+    changed = {**{key: value for key, value in read.items() if key != "targets"}, "mode": "local"}
+    call = decode_call(json.dumps({"schema": "plugin_host_call.v2", "action": "monitors.delivery.update",
+        "idempotency_key": "web-delivery-update-0001", "payload": {"monitor_id": job["job_id"],
+            "expected_version": case.repo.get_job(job["job_id"])["version"], "delivery_policy": changed}}).encode())
+    outcome = page.execute({"action": "update_delivery", "job_id": job["job_id"], "delivery_policy": changed})
+    assert call.action == "monitors.delivery.update" and outcome.ok, outcome.output
+    after = case.repo.get_job(job["job_id"])
+    assert after["delivery"] == {"mode": "local"} and after["delivery_extras"] == job["delivery_extras"] and case.lookups == []
 
 
 @pytest.mark.parametrize("owner", ["feishu-user", "feishu-group"])

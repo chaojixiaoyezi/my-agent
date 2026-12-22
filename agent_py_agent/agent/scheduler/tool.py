@@ -600,9 +600,10 @@ class ScheduleTool(BaseTool):
                 patch["delivery_extras"] = extras
             if extras is not None or "delivery" in patch:
                 current = repository.get_job(job_id)
-                effective = current.get("delivery_extras") or {} if extras is None else extras
+                before = (current.get("delivery_extras") or {}).get("urgent")
+                kinds = before if extras is None else extras.get("urgent")
                 require_ringable(self.agent, patch.get("delivery") or normalize_delivery(current.get("delivery")), current,
-                                 effective.get("urgent"), given="urgent" in extras_from_params(params))
+                                 kinds, asked=kinds != before)
             change = _update_asset_change(asset_input) if action == "update" else None
             if not patch and not (change is not None and (change.description or change.allow_self_repair is not None)):
                 return _error("update 至少需要一个可修改字段", "TOOL_INVALID_ARGUMENTS")
@@ -680,7 +681,7 @@ class ScheduleTool(BaseTool):
         creator = _creator_identity(self.agent, thread_id)
         if extras is not None:
             require_ringable(self.agent, delivery, {"source_thread_id": source_thread_id, "creator": creator},
-                             extras.get("urgent"), given=True)
+                             extras.get("urgent"), asked=True)
         source_request_id = _source_request_id(self.agent, params)
         # 请求号重放（含升级前发出的同一工具调用）照旧返回原监控，不受描述必填影响。
         replayed, _candidates = monitor_create_precheck(
