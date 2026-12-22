@@ -1,0 +1,2 @@
+golden/test_golden_replay.py
+golden/test_golden_normalize.py
