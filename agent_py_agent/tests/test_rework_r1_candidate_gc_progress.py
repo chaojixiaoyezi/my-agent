@@ -20,6 +20,7 @@ from agent_py_agent.agent.memory_store.candidate_ledger import (
 from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.memory_store.retention import MemoryRetentionService
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.tests.support.directory_clock import wait_for_later_tick
 from agent_py_agent.tests.test_memory_candidate_daily_v2 import _user_observation
 from agent_py_agent.tests.test_memory_candidates import candidate as candidate_row
 from agent_py_agent.tests.test_memory_retention_wave5 import runtime
@@ -317,6 +318,7 @@ def test_cold_sweep_resumes_dense_membership_proofs_within_byte_budget(tmp_path,
     prefix = orphan.name[:2]
     reachable = orphan.with_name(prefix + "a" * 62 + ".json")
     reachable.write_bytes(b"current node")
+    wait_for_later_tick(orphan)
     newly_created = orphan.with_name(prefix + "b" * 62 + ".json")
     newly_created.write_bytes(b"new node")
     mark_files = candidate_node_maintenance

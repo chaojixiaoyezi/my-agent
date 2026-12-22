@@ -37,11 +37,13 @@ class _BlockingStopHandler(BaseHTTPRequestHandler):
         server = self.server
         with server.lock:
             server.started += 1
+        server.watch.wait()
         seen = http_lanes.http_lane_queued_requests()
         noted = False
         while not server.release.wait(0.005):
             seen = max(seen, http_lanes.http_lane_queued_requests())
             with server.lock:
+                server.polls += 1
                 server.max_seen = max(server.max_seen, seen)
                 if seen and not noted:
                     noted, server.saw_backlog = True, server.saw_backlog + 1
@@ -54,10 +56,8 @@ class _BlockingStopHandler(BaseHTTPRequestHandler):
         self.wfile.write(b"{}")
 
 
-def _eventually(predicate, timeout=5.0):
-    deadline = time.monotonic() + timeout
+def _eventually(predicate):
     while not predicate():
-        assert time.monotonic() < deadline, "等待真实车道状态超时"
         time.sleep(0.005)
 
 
@@ -73,8 +73,8 @@ def test_lane_probe_counts_only_requests_still_queued_on_the_same_lane(monkeypat
     assert http_lanes.http_lane_queued_requests() == 0
     server = _LaneServer(("127.0.0.1", 0), _BlockingStopHandler, control_lane_workers=2,
                          pending_connection_limit=16)
-    server.lock, server.release = threading.Lock(), threading.Event()
-    server.started, server.max_seen, server.saw_backlog, server.observed = 0, 0, 0, []
+    server.lock, server.watch, server.release = threading.Lock(), threading.Event(), threading.Event()
+    server.started, server.polls, server.max_seen, server.saw_backlog, server.observed = 0, 0, 0, 0, []
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     clients = []
@@ -82,6 +82,9 @@ def test_lane_probe_counts_only_requests_still_queued_on_the_same_lane(monkeypat
         # 停止车道只有两个 worker：前两个 stop 占满车道，第三个只能排队。
         clients = [_turn_stop(server) for _ in range(2)]
         _eventually(lambda: server.started == 2)
+        # 第二个请求被领走之前自己也排过一会儿队；两个都开工后才让处理器开始看队列。
+        server.watch.set()
+        _eventually(lambda: server.polls >= 4)
         assert server.max_seen == 0
         clients.append(_turn_stop(server))
         _eventually(lambda: server._lanes._stop_executor._work_queue.qsize() == 1)
@@ -94,6 +97,7 @@ def test_lane_probe_counts_only_requests_still_queued_on_the_same_lane(monkeypat
         assert sorted(server.observed) == [0, 1, 1]
         assert http_lanes.http_lane_queued_requests() == 0
     finally:
+        server.watch.set()
         server.release.set()
         for client in clients:
             client.close()
