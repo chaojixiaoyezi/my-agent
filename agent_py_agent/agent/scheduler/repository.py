@@ -6183,8 +6183,9 @@ def _resolve_expired_claim(
 ) -> dict[str, object] | None:
     if run["status"] not in {"claimed", "running"}:
         return run
-    # 租约没到期时只认本机的死亡证明：本机写下的领取、进程已确证不在，就不必再等；别处写下的仍等租约。
-    if float(run.get("claim_expires_at") or 0.0) > current and run.get("runner_host") != tool_operation_host_id():
+    # 租约没到期时只认本机另一个进程的死亡证明：它已确证不在，就不必再等；本进程自己的领取和别处写下的仍等租约。
+    if float(run.get("claim_expires_at") or 0.0) > current and (
+            run.get("runner_host") != tool_operation_host_id() or run["runner_pid"] == os.getpid()):
         return None
     if _runner_liveness(run) != "dead":
         return None

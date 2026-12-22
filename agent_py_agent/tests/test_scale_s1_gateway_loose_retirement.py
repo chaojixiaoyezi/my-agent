@@ -14,7 +14,7 @@ import pytest
 
 from agent_py_agent.agent.auth.manager import AuthManager
 from agent_py_agent.agent.auth.middleware import AuthMiddleware
-from agent_py_agent.agent.gateway_parts import inbox_fairness, request_ready_index
+from agent_py_agent.agent.gateway_parts import http_handlers, inbox_fairness, request_ready_index
 from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
 from agent_py_agent.agent.gateway_parts import owner_retention as archive
 from agent_py_agent.agent.gateway_parts import queued_steer_expiry as expiry
@@ -33,7 +33,7 @@ from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
 )
-from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.io import GatewayJsonReadReport, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.local_client_token import ensure_local_client_credential
 from agent_py_agent.agent.gateway_parts.owner_retention import gateway_terminal_exists
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
@@ -141,6 +141,32 @@ def test_progress_acl_sees_sealed_request(tmp_path, request_id, user, expected):
     _seal(paths)
     permission = SimpleNamespace(can_access_all_users=False)
     assert _can_read_finished_request(paths, _ResultAccessContext(request_id, user, permission)) is expected
+
+
+@pytest.mark.parametrize('moment', ('queued', 'archived', 'progress'))
+def test_a_record_that_cannot_be_read_right_now_is_never_answered_as_forbidden(tmp_path, monkeypatch, moment):
+    """12-22 实测：刚提交的请求正从排队移到处理中，飞书里的人收到“鉴权失败，请重启”，答复再也没有送到。"""
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    access = _ResultAccessContext('request-a', 'alice', SimpleNamespace(can_access_all_users=False))
+    write_json_file_atomic((paths.terminal if moment == 'archived' else paths.inbox) / 'request-a.json',
+                           {'id': 'request-a', 'user_id': 'alice'})
+    if moment == 'progress':
+        def moved(*_args, **_kwargs):
+            raise FileNotFoundError(2, 'moved to processing')
+
+        monkeypatch.setattr(http_handlers.Path, 'read_text', moved)
+        assert _can_read_finished_request(paths, access) is _FinishedRequestAccess.BUSY
+        return
+    busy = GatewayJsonReadReport({}, {'error': 'busy'}, transient=True)
+    reader = 'read_json_snapshot' if moment == 'queued' else 'read_gateway_terminal_envelope_report'
+    monkeypatch.setattr(http_handlers, reader, lambda *_args, **_kwargs: busy)
+    replies = []
+    handler = SimpleNamespace(_send_json=lambda code, body: replies.append((code, body['error_code'])))
+    if moment == 'queued':
+        assert http_handlers._send_pending_state(handler, paths.inbox, 'queued', access)
+    else:
+        assert _send_archived_terminal_result(handler, SimpleNamespace(paths=paths), access)
+    assert replies == [(503, 'GATEWAY_LOCK_BUSY')]
 
 
 def test_sealed_terminal_lookup_preserves_original_bytes(tmp_path):

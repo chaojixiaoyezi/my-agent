@@ -1185,7 +1185,7 @@ def _openat_directory(parent_fd: int, name: str, *, observations: list[tuple[int
     return descriptor
 
 
-# LLM: 仅在 open 到 fstat 之间旧普通文件被同目录新单链接普通文件原子替换（旧 fd st_nlink==0 且当前路径为不同 inode 普通文件）时返回真。
+# LLM: 仅在 open 到 fstat 之间旧普通文件被同目录普通文件原子替换（旧 fd st_nlink==0 且名称现在仍是普通文件）时返回真。
 # 函数用途: 区分 open/fstat 窗口的合法原子替换与被直接删除或硬链篡改。
 def _is_transient_unlinked_open_race(
     parent_fd: int,
@@ -1197,39 +1197,28 @@ def _is_transient_unlinked_open_race(
         before is None
         or not stat.S_ISREG(after.st_mode)
         or int(after.st_nlink) != 0
-        or not _same_identity(before, after)
     ):
         return False
+    return _leaf_replaced(parent_fd, name)
+
+
+# LLM: 调用方已看到这个名称的旧文件链接数为 0。连续替换时 Linux 会马上把刚释放的 inode 编号给新文件，当前这一份也可能正被
+#   再换掉（链接数又是 0）：编号相同不代表还是旧文件，所以不比编号。名称不在了是真删除；链接、非普通文件、多链接仍按篡改处理。
+# 函数用途: 判断名称现在是否仍指向一个普通文件，即旧文件是被替换而不是被删除。
+def _leaf_replaced(parent_fd: int, name: str) -> bool:
     try:
         current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
     except OSError:
         return False
-    return (
-        not stat.S_ISLNK(current.st_mode)
-        and stat.S_ISREG(current.st_mode)
-        and int(current.st_nlink) == 1
-        and not _same_identity(before, current)
-    )
+    return stat.S_ISREG(current.st_mode) and current.st_nlink <= 1
 
 
 # 函数用途: 拒绝链接、特殊文件和多链接叶子，并标出查找与取元数据之间的原子替换。
 def _require_regular_leaf(parent_fd: int, name: str, before: os.stat_result) -> None:
     if stat.S_ISREG(before.st_mode) and int(before.st_nlink) == 1:
         return
-    transient = False
     # Linux 可能在路径查找后、复制 stat 元数据前完成原子替换。
-    if stat.S_ISREG(before.st_mode) and before.st_nlink == 0:
-        try:
-            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-        # absent: 这个名字现在查不到，就没有“刚被原子替换”的证据，按普通拒绝上抛
-        except OSError:
-            pass
-        else:
-            transient = (
-                stat.S_ISREG(current.st_mode)
-                and current.st_nlink == 1
-                and not _same_identity(before, current)
-            )
+    transient = stat.S_ISREG(before.st_mode) and before.st_nlink == 0 and _leaf_replaced(parent_fd, name)
     error = NoFollowPathError("managed file is not a regular file", transient_open_race=transient)
     error.unlinked_during_open = stat.S_ISREG(before.st_mode) and before.st_nlink == 0 and not transient
     raise error
