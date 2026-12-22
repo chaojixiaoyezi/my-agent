@@ -23,11 +23,13 @@ from agent_py_agent.agent.delivery import (
     build_default_channel_registry,
 )
 from agent_py_agent.agent.delivery.registry import NOTIFY_CHANNEL, notify_bot_facts
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.scheduler.delivery_policy import available_delivery_targets
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.cli import adapter as cli_adapter
 from agent_py_agent.cli.adapter_daemon import checked_notify_bot
 from agent_py_agent.tests._fake_feishu import fake_feishu
+from agent_py_agent.tests._gateway_status_sampling import sample_status_once
 
 BOTH = {'feishu_app_id': 'cli_agent', 'feishu_app_secret': 'agent-secret',
         'feishu_notify_app_id': 'cli_notify', 'feishu_notify_app_secret': 'notify-secret'}
@@ -150,6 +152,32 @@ def test_the_state_of_the_bot_is_told_in_plain_words(tmp_path, feishu, monkeypat
     monkeypatch.setattr(feishu_adapter, '_FEIHSU_API_BASE', 'http://127.0.0.1:9/open-apis')
     feishu_adapter._TOKEN_REFRESHES.clear()
     assert checked_notify_bot(_config(tmp_path), _registry(tmp_path))['state'] == 'unreachable'
+
+
+def test_gateway_status_and_adapter_status_show_the_same_sentence(tmp_path, feishu, monkeypatch, capsys):
+    config = _config(tmp_path, feishu_notify_app_secret='wrong-secret-value')
+    registry = build_default_channel_registry(config)
+    agent = SimpleNamespace(config=config, channel_registry=registry)
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    for folder in (paths.root, paths.inbox, paths.processing):
+        folder.mkdir(parents=True, exist_ok=True)
+
+    def status():
+        shown = []
+        sample_status_once(SimpleNamespace(_send_json=lambda _code, body: shown.append(body)), SimpleNamespace(paths=paths, agent=agent))
+        assert 'adapter_facts_error' not in shown[0]
+        return shown[0]['notify_bot']
+
+    assert status()['state'] == 'not_used' and not feishu.calls
+    DeliveryService(registry).deliver(TO_LI, ReplyEnvelope('告警'))
+    calls, refused = len(feishu.calls), status()
+    assert (refused['state'], refused['provider_code']) == ('refused', 10014) and len(feishu.calls) == calls
+
+    monkeypatch.setattr(cli_adapter, 'make_lightweight_cli_agent_context', lambda _args, factory: agent)
+    monkeypatch.setattr(cli_adapter, 'gateway_paths', lambda _agent: paths)
+    cli_adapter.cmd_adapter_status(SimpleNamespace())
+    printed = capsys.readouterr().err
+    assert refused['message'] in printed and 'wrong-secret-value' not in printed + str(refused)
 
 
 def test_it_is_not_an_inbound_channel_and_does_not_count_as_im(tmp_path):

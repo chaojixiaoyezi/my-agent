@@ -179,6 +179,16 @@ def test_build_local_doctor_report_basic(tmp_path):
         "configured_value": "",
     }
     assert any("--workspace-root" in item for item in result["suggestions"])
+    notify = next(row for row in result["checks"] if row["name"] == "notify_bot")
+    assert notify["ok"] is True and notify["message"].startswith("没有配置通知机器人（可选）")
+
+
+def test_build_local_doctor_report_flags_a_half_configured_notify_bot(tmp_path):
+    mock_agent = _mock_agent_for_doctor(tmp_path)
+    mock_agent.config.feishu_notify_app_id = "cli_only_half"
+    result = _build_doctor_report_with_mocks(mock_agent, tmp_path)
+    notify = next(row for row in result["checks"] if row["name"] == "notify_bot")
+    assert result["ok"] is False and "feishu_notify_app_secret 没有填" in notify["message"]
 
 
 def test_build_local_doctor_report_marks_explicit_workspace(tmp_path):
