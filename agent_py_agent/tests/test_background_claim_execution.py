@@ -130,8 +130,9 @@ def _claim_fixture(monkeypatch):
         # 夹具补全：领取后准入按任务号读 store.session_tasks（派活正文是否已放弃），替身也得有这个属性。
         session_tasks=None,
     )
-    agent = SimpleNamespace(subagents=SimpleNamespace(
-        load=load_child, runtime_db=SimpleNamespace(main_agent_recovery_block_for_task=recovery),
+    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_id="owner"), subagents=SimpleNamespace(
+        load=load_child, runtime_db=SimpleNamespace(
+            main_agent_recovery_block_for_task=recovery, register_lost_attempt=lambda _binding, **_facts: False),
     ))
     # 原构造器绑定agent.conversation_store到同store；只替换业务执行替身，保留真实身份读取和claim门。
     runtime = runtime_module.BackgroundMainAgentRuntime(agent=agent, store=store)

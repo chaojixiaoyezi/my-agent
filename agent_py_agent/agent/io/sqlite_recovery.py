@@ -111,7 +111,7 @@ def _discard_unpublished_candidate(db, state):
         return
     if state.get('phase') not in {'backed_up', 'building_candidate', 'requires_recovery'}:
         raise ValueError('sqlite_unpublished_candidate_phase_unknown')
-    if salvage._source_signature(db) != state['source_signature']:
+    if salvage._source_content_signature(db) != state['source_signature']:
         raise ValueError('sqlite_source_changed_before_candidate_retry')
     with runtime_db_generation_guard(candidate, exclusive=True):
         require_plain_sqlite_files(candidate, beneath=db.parent)
@@ -190,7 +190,7 @@ def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_proj
                     token = uuid.uuid4().hex
                     state = {'identity': list(identity), 'backup': db.name + '.damaged-' + token,
                              'candidate': db.name + '.salvage-' + token,
-                             'source_signature': salvage._source_signature(db)}
+                             'source_signature': salvage._source_content_signature(db)}
                     salvage._save_state(db, state, 'backing_up')
                     salvage._copy_backup(db, salvage._artifact(db, state, 'backup'))
                     salvage._save_state(db, state, 'backed_up')
@@ -233,7 +233,7 @@ def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_proj
                 if rebuild_projection and rebuild_projection() != projection_proof:
                     raise ValueError('sqlite_projection_canonical_sources_changed')
                 candidate = salvage._artifact(db, state, 'candidate')
-                if salvage._source_signature(db) != state['source_signature']:
+                if salvage._source_content_signature(db) != state['source_signature']:
                     raise ValueError('sqlite_source_changed_during_recovery')
                 state.update(candidate_identity=list(runtime_db_identity(candidate)), candidate_digest=salvage._file_digest(candidate))
                 salvage._save_state(db, state, 'candidate_ready')
