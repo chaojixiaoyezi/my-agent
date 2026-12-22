@@ -6,7 +6,7 @@ from .protocol import FeishuEventDisposition, _feishu_timestamp
 
 
 # LLM: 观察和实时事实只扩展原 adapter 合同，不承担执行、权限或第二存储。
-# 类用途: 为实际飞书适配器提供群事实查询和观察消费者接线。
+# 类用途: 为实际飞书适配器提供群事实查询、通讯录找人和观察消费者接线。
 class FeishuObservationMixin:
     # LLM: 只复用当前 REST adapter 认证，不依赖另一进程的 WS 或新增成员权限缓存。
     # 函数用途: 向原群授权门提供官方当前角色和完整成员证明。
@@ -19,6 +19,18 @@ class FeishuObservationMixin:
     def group_member_snapshot(self, chat_id: str) -> dict:
         from .feishu_provider_facts import adapter_group_member_snapshot
         return adapter_group_member_snapshot(self, chat_id)
+
+    # LLM: 失败抛 FeishuProviderFactError（固定原因码 + 飞书数字码）；找不到的人在 missing 里，不会被省略。
+    # 函数用途: 按邮箱、手机号找人，返回可以跨应用使用的 union_id。
+    def lookup_union_ids(self, emails, mobiles):
+        from .feishu_provider_facts import adapter_lookup_union_ids
+        return adapter_lookup_union_ids(self, emails, mobiles)
+
+    # LLM: open_id 必须是本机器人的用户；另一个机器人的 open_id 不能拿来查。
+    # 函数用途: 把本机器人一个用户的 open_id 换成 union_id。
+    def union_id_of(self, open_id: str) -> str:
+        from .feishu_provider_facts import adapter_union_id_of
+        return adapter_union_id_of(self, open_id)
 
     # LLM: callback 来自唯一宿主 manager，bot观察不进入人类命令、actor 或 /ask 入口。
     # 函数用途: 注册结构化机器人观察的持久入站消费者。
