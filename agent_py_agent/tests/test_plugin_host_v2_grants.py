@@ -2,6 +2,7 @@
 # 模块用途: 锁定v9授权的闭合结构、确认绑定和激活生命周期。
 from __future__ import annotations
 
+import base64
 import json
 from copy import deepcopy
 from dataclasses import replace
@@ -279,8 +280,18 @@ def test_cursor_integrity_scope_and_expiry(live_issuer):
     assert decoded.snapshot_id == "snap-1" and decoded.position["offset"] == 735
     with pytest.raises(HostAPIError):
         codec.decode(authorized, cursor, {"status": "all"})
+    # 句柄与签名逐处翻转一位。直接把末尾换成固定字符时，256 次里有一次换的就是原字符，等于没改。
+    raw = base64.urlsafe_b64decode(cursor + "==")
+    for index in (0, 31, 32, 63):
+        changed = bytearray(raw)
+        changed[index] ^= 1
+        with pytest.raises(HostAPIError):
+            codec.decode(authorized, base64.urlsafe_b64encode(changed).rstrip(b"=").decode(), {"status": "active"})
+    # 末字符只用到高两位；解出同样字节的另一种写法也不是原游标。
+    respelled = cursor[:-1] + chr(ord(cursor[-1]) + 1)
+    assert base64.urlsafe_b64decode(respelled + "==") == raw
     with pytest.raises(HostAPIError):
-        codec.decode(authorized, cursor[:-2] + "AA", {"status": "active"})
+        codec.decode(authorized, respelled, {"status": "active"})
     now[0] = 110.0
     with pytest.raises(HostAPIError) as expired:
         codec.decode(authorized, cursor, {"status": "active"})

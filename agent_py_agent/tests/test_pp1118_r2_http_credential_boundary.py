@@ -748,7 +748,8 @@ def test_presend_revocation_wrong_actor_origin_mismatch_and_signature_fail_close
     _start_turn(agent, actor_id="ou_http_owner", conversation_id="oc_dm_http_owner")
     saved_row = read_json_object_report(card_path, context="r2.sig.backup").payload
     with _credential_mutation(agent, card_path) as admission:
-        corrupted = {**saved_row, "reference": saved_row["reference"][:-4] + "0000"}
+        reference = saved_row["reference"]
+        corrupted = {**saved_row, "reference": reference[:-1] + ("0" if reference[-1] != "0" else "1")}
         _save_credential_row(admission, card_path, corrupted)
     bad_sig_res = _invoke_production_web_fetch(
         agent,
