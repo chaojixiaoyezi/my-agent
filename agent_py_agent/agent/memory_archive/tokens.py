@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import stat
 import threading
 from collections import OrderedDict
 from contextlib import closing
@@ -136,7 +137,7 @@ def append_session_token_usage(
 
 def materialize_session_token_ledger_json(root: str | Path, session_id: str) -> dict[str, Any]:
     """展开完整 JSON 账本，包含尚未导入的降级写入，保留原持久化数据。"""
-    from ..common.nofollow_fs import open_readonly_file_beneath
+    from ..common.nofollow_fs import stat_regular_file_beneath
     from ..io.sqlite_pool import open_budgeted_sqlite
 
     session_id = str(session_id)
@@ -145,7 +146,7 @@ def materialize_session_token_ledger_json(root: str | Path, session_id: str) -> 
     with locked_json_path(path):
         legacy = _read_token_ledger_json(path, session_id)
         try:
-            os.close(open_readonly_file_beneath(database.parent, (database.name,)))
+            stat_regular_file_beneath(database.parent, (database.name,))
         except FileNotFoundError:
             return _full_legacy_token_ledger(legacy, session_id)
         uri = database.absolute().as_uri() + "?mode=ro"
@@ -165,12 +166,14 @@ def materialize_session_token_ledger_json(root: str | Path, session_id: str) -> 
 
 
 def _commit_token_turn(path: Path, session_id: str, turn: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    from ..common.nofollow_fs import open_private_lock_beneath_tightened
     from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
     from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..io.sqlite_scope import ensure_private_sqlite_beneath
 
     database = path.with_suffix(".sqlite3")
-    os.close(open_private_lock_beneath_tightened(database.parent, (database.name,)))
+    info = ensure_private_sqlite_beneath(database.parent, (database.name,))
+    if os.name != "nt" and stat.S_IMODE(info.st_mode) & 0o077:
+        os.chmod(database, 0o600, follow_symlinks=False)
     uri = database.absolute().as_uri() + "?mode=rw"
     with closing(open_budgeted_sqlite(database, uri, uri=True)) as db, db:
         db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")

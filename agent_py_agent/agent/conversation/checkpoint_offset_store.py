@@ -11,6 +11,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from ..io.sqlite_probe import _opened_sqlite_header
 from ..io.sqlite_scope import scoped_connection, sqlite_connection_factory
 from .projection_sqlite import close_failed_factory
 
@@ -50,28 +51,6 @@ class CheckpointOffsetStore:
             else:
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise OSError('untrusted checkpoint offset projection')
-            if not write:
-                before = self.path.lstat()
-                descriptor = os.open(self.path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-                                     | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
-                try:
-                    opened = os.fstat(descriptor)
-                    def identity(value):
-                        return (value.st_dev, value.st_ino, value.st_mode, value.st_nlink, value.st_size,
-                                value.st_mtime_ns)
-                    def version(value):
-                        return (*identity(value), value.st_ctime_ns)
-                    # Windows的path ctime是创建时间，FD ctime是元数据变更时间。
-                    # 身份跨读口核对，版本只在各自读口前后比较，不能把两种时钟当成相同事实。
-                    cross_identity = identity if os.name == 'nt' else version
-                    if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
-                            or cross_identity(opened) != cross_identity(before)
-                            or os.read(descriptor, 16) != b'SQLite format 3\x00'
-                            or version(os.fstat(descriptor)) != version(opened)
-                            or version(self.path.lstat()) != version(before)):
-                        raise OSError('untrusted checkpoint offset projection header')
-                finally:
-                    os.close(descriptor)
             mode = 'rw' if write else 'ro'
             conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=' + mode, uri=True, timeout=5,
                                    factory=sqlite_connection_factory())
@@ -83,6 +62,8 @@ class CheckpointOffsetStore:
                         offset INTEGER PRIMARY KEY, identity TEXT NOT NULL, length INTEGER NOT NULL, digest BLOB NOT NULL);
                         CREATE INDEX IF NOT EXISTS offsets_identity ON offsets(identity,offset DESC);
                         CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);''')
+                else:
+                    self._require_header(info)
                 return conn
             except BaseException as primary:
                 close_failed_factory(conn, primary)
@@ -94,6 +75,20 @@ class CheckpointOffsetStore:
                 yield conn
             finally:
                 conn.rollback()
+
+    # LLM: 只读借用不触发修复，坏头在任何 SQL 之前拒绝。库头借这条连接自己的描述符读：另开再关一个，会释放本进程对
+    #   这个库的全部记录锁；Windows 的句柄锁不受影响。
+    # 函数用途: 核对刚打开的库仍是连接前看过的那个文件，且是 SQLite 格式。
+    def _require_header(self, checked):
+        if os.name == 'nt':
+            with self.path.open('rb') as reader:
+                header = reader.read(16)
+        else:
+            header = _opened_sqlite_header(self.path)
+        current = self.path.lstat()
+        if ((current.st_dev, current.st_ino, current.st_nlink) != (checked.st_dev, checked.st_ino, 1)
+                or header[:16] != b'SQLite format 3\x00'):
+            raise OSError('untrusted checkpoint offset projection header')
 
     def retire_broken(self):
         from ..io.sqlite_scope import retire_scoped_database

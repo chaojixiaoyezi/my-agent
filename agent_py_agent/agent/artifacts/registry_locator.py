@@ -12,12 +12,15 @@ from ..common.nofollow_fs import (
     _portable_directory,
     _supports_dir_fd,
     open_directory_beneath,
-    open_private_lock_beneath,
     read_bytes_beneath,
     unlink_file_beneath,
     write_bytes_atomic_beneath,
 )
-from ..io.sqlite_scope import connect_projection_sqlite, scoped_connection
+from ..io.sqlite_scope import (
+    connect_projection_sqlite,
+    ensure_private_sqlite_beneath,
+    scoped_connection,
+)
 from ..path_access_policy import agent_home_root_for_owner, owner_home_containing
 
 _PARTS = ('data', 'artifacts', '.registry-locations.sqlite3')
@@ -54,8 +57,7 @@ def connection(owner):
         info = Path(owner).stat()
         return info.st_dev, info.st_ino
     with locked_json_path(path):
-        descriptor = open_private_lock_beneath(owner, _PARTS)
-        os.close(descriptor)
+        ensure_private_sqlite_beneath(owner, _PARTS)
         with scoped_connection(path, False, factory, rebuild_projection=source_proof) as db:
             try:
                 yield db

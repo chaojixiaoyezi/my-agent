@@ -169,11 +169,16 @@ def stat_regular_file_beneath(root: str | Path, relative_parts: tuple[str, ...])
     _validate_relative_parts(relative_parts)
     parent_fd = open_directory_beneath(root, relative_parts[:-1], require_dir_fd=True)
     try:
-        observed = os.stat(relative_parts[-1], dir_fd=parent_fd, follow_symlinks=False)
-        _require_regular_leaf(parent_fd, relative_parts[-1], observed)
-        return observed
+        return stat_regular_leaf(parent_fd, relative_parts[-1])
     finally:
         os.close(parent_fd)
+
+
+# 函数用途: 同 stat_regular_file_beneath，用于调用方已经持有并核过的父目录。
+def stat_regular_leaf(parent_fd: int, name: str) -> os.stat_result:
+    observed = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    _require_regular_leaf(parent_fd, name, observed)
+    return observed
 
 
 # LLM: 默认0保持原读链；显式snapshot仅strict原parent FD有限重读安全regular替换，硬路径错误不重读，预算仍限制每次实际读取。
@@ -1471,6 +1476,7 @@ __all__ = [
     "open_directory_beneath",
     "open_readonly_file_beneath",
     "stat_regular_file_beneath",
+    "stat_regular_leaf",
     "read_text_beneath",
     "read_bytes_beneath",
     "read_tail_snapshot_beneath",

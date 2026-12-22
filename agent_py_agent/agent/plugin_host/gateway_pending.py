@@ -22,7 +22,6 @@ from ..common.nofollow_fs import (
     ManagedFileReadLimitExceeded,
     ensure_private_dir,
     open_directory_beneath,
-    open_private_lock_beneath,
     read_bytes_beneath,
 )
 from ..concurrency.lock_order import LockLevel
@@ -57,13 +56,14 @@ def _pending_thread(row):
 @contextmanager
 def _pending_db(root, *, write=False):
     from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..io.sqlite_scope import ensure_private_sqlite_beneath
+
     path = root / "index.sqlite3"
     identity = root.lstat()
     if not stat.S_ISDIR(identity.st_mode):
         raise OSError("私卡索引目录形态无效")
     if write:
-        descriptor = open_private_lock_beneath(root, (path.name,))
-        os.close(descriptor)
+        ensure_private_sqlite_beneath(root, (path.name,))
     before = path.lstat()
     if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
         raise OSError("私卡索引文件形态无效")
