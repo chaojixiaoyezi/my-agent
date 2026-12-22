@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2159,
+  "count": 2162,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -2212,6 +2212,30 @@
       "description": "不改变其它 400 的\"不重试\"语义，不重试未知错误，也不掩盖 typed 错误。"
     },
     {
+      "name": "MODEL_ANSWER_MAX_CHARS",
+      "file": "agent_py_agent/agent/backends/gateway_request_limits.py",
+      "value": 4194304,
+      "unit": "字符",
+      "category": "上限预算",
+      "description": "更长的文字会让脱敏等正则一次跑几十秒；无 GIL 的解释器里那段时间所有用户都停着。"
+    },
+    {
+      "name": "MODEL_STREAM_MAX_CHARS",
+      "file": "agent_py_agent/agent/backends/gateway_request_limits.py",
+      "value": 268435456,
+      "unit": "字符",
+      "category": "上限预算",
+      "description": "一次流式答案的事件原文合计最多收多少字符：每个 token 的事件约 300～500 字符，25.6 万 token 约 1.2 亿字符，留两倍余量。"
+    },
+    {
+      "name": "PROVIDER_ERROR_MAX_BYTES",
+      "file": "agent_py_agent/agent/backends/gateway_request_limits.py",
+      "value": 1048576,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "供应商错误正文只用来取错误码和诊断，正常几 KB，网页形式的错误页也不到 1 MB；多出来的不收。"
+    },
+    {
       "name": "_STRICT_JSON_MAX_DEPTH",
       "file": "agent_py_agent/agent/backends/gateway_request_limits.py",
       "value": 64,
@@ -2266,6 +2290,14 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "空闲长连接最长保留秒数：取最早断开（103 秒）以下留 40 秒余量；安全兜底，不进配置。"
+    },
+    {
+      "name": "_DRAIN_TAIL_MAX_BYTES",
+      "file": "agent_py_agent/agent/backends/keepalive_transport.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "归还连接前最多再读这么多已到达的正文尾部（字节），与一次块读取相同。"
     },
     {
       "name": "_MAX_PROBES",
@@ -2426,14 +2458,6 @@
       "unit": "秒",
       "category": "超时",
       "description": "两分钟给正常拥塞排空机会，但不允许线程无限等；调用方绝对期限更短时不能滚动延长。"
-    },
-    {
-      "name": "_MAX_MESSAGE_BYTES",
-      "file": "agent_py_agent/agent/backends/responses_websocket.py",
-      "value": 67108864,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "终态事件会带回整份请求配置（含 instructions、tools），单条消息可能很大；只防失控，不截断正常回复。"
     },
     {
       "name": "_STOP_CHECK_SECONDS",

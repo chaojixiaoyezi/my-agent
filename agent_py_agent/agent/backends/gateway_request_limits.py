@@ -18,6 +18,20 @@ if TYPE_CHECKING:
 
 # 严格 JSON 校验嵌套最多 64 层：防畸形深嵌套请求拖垮解析，无物理单位。
 _STRICT_JSON_MAX_DEPTH = 64
+# 单个流事件（SSE 的一行、WebSocket 的一条消息）或整份非流式正文最多收多少字节。最大的正常内容是终态事件：它带回
+#   整份请求配置（说明与工具表）和全部输出，几 MB；更大的只会来自坏掉的接口。
+MODEL_EVENT_MAX_BYTES = 64 * 1024 * 1024
+# 一次答案（正文、思考、工具参数合计）最多收多少字符。现有模型一次最多输出约 25.6 万 token，约 100 万字符，留四倍余量。
+#   更长的文字会让脱敏等正则一次跑几十秒；无 GIL 的解释器里那段时间所有用户都停着。
+MODEL_ANSWER_MAX_CHARS = 4 * 1024 * 1024
+# 一次流式答案的事件原文合计最多收多少字符：每个 token 的事件约 300～500 字符，25.6 万 token 约 1.2 亿字符，留两倍余量。
+MODEL_STREAM_MAX_CHARS = 256 * 1024 * 1024
+# 供应商错误正文只用来取错误码和诊断，正常几 KB，网页形式的错误页也不到 1 MB；多出来的不收。
+PROVIDER_ERROR_MAX_BYTES = 1024 * 1024
+
+
+class ModelAnswerTooLong(Exception):
+    """One event of the model stream is larger than any real answer; what came before it stays valid."""
 
 
 # LLM: 仅校验新增显式限制，不重解释既有普通模型配置；发网前统一拒绝布尔、非有限数、溢出数和非法计数。
@@ -82,11 +96,35 @@ def stdlib_response_socket(response: Any) -> socket.socket | None:
     return transport if isinstance(transport, socket.socket) else None
 
 
-# LLM: 普通请求保持 read() 原语义；严格请求分块收取至多上限加一字节，并按剩余期限更新真实 socket，不启动线程。
+# LLM: 每种请求都有字节上限（没有显式上限时用 MODEL_EVENT_MAX_BYTES）；严格请求分块收取并按剩余期限更新真实 socket，不启动线程。
 # 函数用途: 读取完整 HTTP 正文，在超量、取消或到期时拒绝返回半份响应；调用方负责 guard 和 watchdog 的生命周期。
 def read_response_body(response: Any, request: GatewayRequest) -> bytes:
+    limit = MODEL_EVENT_MAX_BYTES if request.max_response_bytes is None else request.max_response_bytes
+    body = _read_body(response, request, limit)
+    if len(body) > limit:
+        raise ProviderResponseError(
+            f"模型接口响应超过本次字节上限（{limit} 字节），已停止接收", error_code="PROVIDER_RESPONSE_TOO_LARGE",
+        )
+    return body
+
+
+# LLM: 只截错误正文；显式设了上限的请求仍按原合同报超量。调用方截断后必须中止连接，剩余字节不能留给下一次请求。
+# 函数用途: 读取供应商错误正文的开头，返回（内容, 是否读完）。
+def read_error_body(response: Any, request: GatewayRequest) -> tuple[bytes, bool]:
+    if request.max_response_bytes is not None:
+        return read_response_body(response, request), True
+    body = _read_body(response, request, PROVIDER_ERROR_MAX_BYTES)
+    return body[:PROVIDER_ERROR_MAX_BYTES], len(body) <= PROVIDER_ERROR_MAX_BYTES
+
+
+# 函数用途: 最多读 limit + 1 字节；多出的一字节告诉调用方后面还有内容。没到上限就断流按半份正文报错。
+def _read_body(response: Any, request: GatewayRequest, limit: int) -> bytes:
     if request.deadline is None and request.max_response_bytes is None:
-        return response.read()
+        body = response.read(limit + 1)
+        unread = getattr(response, "length", None)
+        if len(body) <= limit and isinstance(unread, int) and unread > 0:
+            raise http.client.IncompleteRead(body, unread)
+        return body
     body = bytearray()
     read = getattr(response, "read1", None)
     if not callable(read):
@@ -96,10 +134,7 @@ def read_response_body(response: Any, request: GatewayRequest) -> bytes:
         transport = stdlib_response_socket(response)
         if remaining is not None and transport is not None:
             transport.settimeout(min(remaining, float(request.timeout)))
-        size = 65536
-        if request.max_response_bytes is not None:
-            size = min(size, request.max_response_bytes + 1 - len(body))
-        chunk = read(size)
+        chunk = read(min(65536, limit + 1 - len(body)))
         remaining_deadline_seconds(request.deadline)
         if not chunk:
             unread = getattr(response, "length", None)
@@ -107,10 +142,8 @@ def read_response_body(response: Any, request: GatewayRequest) -> bytes:
                 raise http.client.IncompleteRead(bytes(body), unread)
             return bytes(body)
         body.extend(chunk)
-        if request.max_response_bytes is not None and len(body) > request.max_response_bytes:
-            raise ProviderResponseError(
-                "模型接口响应超过本次字节上限", error_code="PROVIDER_RESPONSE_TOO_LARGE",
-            )
+        if len(body) > limit:
+            return bytes(body)
 
 
 # LLM: 显式限制请求先检查嵌套资源，再复用原 strict_json；成功或失败都复核同一 deadline，领域 schema 留给后端。

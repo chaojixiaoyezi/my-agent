@@ -425,7 +425,8 @@ def test_drain_reads_once_in_nonblocking_mode_and_restores_timeout(failure):
     left.settimeout(1.25)
     calls, complete = [], [False]
 
-    def read():
+    def read(most):
+        assert most == 65536, "an endless stream must not be read to the end just to reuse its connection"
         calls.append(left.gettimeout())
         if failure is not None:
             raise failure("not complete")

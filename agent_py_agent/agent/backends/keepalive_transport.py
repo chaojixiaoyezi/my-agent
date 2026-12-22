@@ -275,6 +275,10 @@ def has_pooled_lease(response: Any) -> bool:
     return isinstance(getattr(response, "_my_agent_keepalive_lease", None), _Lease)
 
 
+# 归还连接前最多再读这么多已到达的正文尾部（字节），与一次块读取相同。
+_DRAIN_TAIL_MAX_BYTES = 65536
+
+
 # LLM: 关闭响应前以零等待单次读取证明 EOF；任何不完整或不可读取结果都拒绝归还，退出恢复原 socket 超时。
 # 函数用途: 尝试读完已就绪的正文尾部，不等待终止块或后续网络数据。
 def drain_completed_response(response: Any) -> bool:
@@ -288,7 +292,8 @@ def drain_completed_response(response: Any) -> bool:
         timeout = sock.gettimeout()
         restore_timeout = True
         sock.settimeout(0.0)
-        response.read()
+        # 正常的尾部只有结束事件；一直有数据的流不能为了归还连接而读下去。
+        response.read(_DRAIN_TAIL_MAX_BYTES)
         return response.isclosed()
     except (OSError, ValueError, TypeError, http.client.HTTPException):
         return False

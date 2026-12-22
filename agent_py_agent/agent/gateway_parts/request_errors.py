@@ -219,6 +219,9 @@ _CLIENT_MESSAGES = {
     "MODEL_RESPONSE_INCOMPLETE": "模型没能完成回复，已有进度保留；" + _RESUME_OR_SWITCH,
     "MODEL_SCHEMA_INVALID": "模型给出的结果格式不对，这一步没有执行；" + _RESUME_OR_SWITCH,
     "MODEL_RESPONSE_CONTENT_FILTERED": "模型服务过滤了本次回复，已有进度保留；可以告诉我想调整哪部分要求。",
+    "MODEL_ANSWER_TOO_LONG": "模型这次输出超过 400 万字符还没有结束，已在这里停止接收，前面收到的内容保留。"
+                             "多半是模型在重复或接口有问题，可以把任务拆小再试；" + _RESUME_OR_SWITCH,
+    "PROVIDER_RESPONSE_TOO_LARGE": "模型接口返回的内容太大，已停止接收，这次没有得到回复，已有进度保留；" + _RESUME_OR_SWITCH,
     "PROVIDER_REQUEST_REJECTED": "模型服务拒绝了这次请求，已完成的操作不会撤销；可以告诉我怎么调整任务，" + _SWITCH_MODEL,
     "PROVIDER_REQUEST_SHAPE_INVALID": "这次模型请求格式有误，没有发出，本轮已停止。",
     "PROVIDER_CONFIGURATION_INVALID": "这个模型暂时用不了；" + _SWITCH_MODEL,

@@ -42,7 +42,11 @@ from .errors import (
     ProviderUsageLimitError,
 )
 from .gateway_request_limits import (
+    MODEL_EVENT_MAX_BYTES,
+    PROVIDER_ERROR_MAX_BYTES,
+    ModelAnswerTooLong,
     decode_response_json,
+    read_error_body,
     read_response_body,
     remaining_deadline_seconds,
     stdlib_response_socket,
@@ -548,7 +552,7 @@ def get_json(request: GatewayRequest) -> dict[str, Any]:
         with _gateway_response_scope(_gateway_urlopen(req, request)) as (resp, response_guard):
             with _provider_interrupt_callback(response_guard.cancel):
                 try:
-                    raw = resp.read()
+                    raw = read_response_body(resp, request)
                 except _NETWORK_IO_ERRORS as exc:
                     if response_guard.cancelled:
                         raise InterruptedError("模型接口请求已被用户停止") from exc
@@ -598,7 +602,7 @@ def _post_stream_lines_bound(request: GatewayRequest) -> Iterator[str]:
     _require_api_key(request.api_key)
     try:
         yield from _stream_with_watchdog(request)
-    except (InterruptedError, PostTtftStreamBudgetExpired):
+    except (InterruptedError, PostTtftStreamBudgetExpired, ModelAnswerTooLong):
         raise
     except urllib.error.HTTPError as exc:
         _dump_provider_rejection(exc)
@@ -1360,7 +1364,9 @@ def _consume_http_error(
             try:
                 with _provider_interrupt_callback(guard.cancel), _request_deadline_scope(request, guard):
                     if not _provider_is_interrupted():
-                        raw = read_response_body(response, request)
+                        raw, whole = read_error_body(response, request)
+                        if not whole:
+                            guard.abort()
             except InterruptedError:
                 guard.abort()
                 raise
@@ -2236,7 +2242,7 @@ def _http_error_detail(exc: urllib.error.HTTPError) -> str:
     if isinstance(cached, str):
         return cached
     try:
-        raw = exc.read()
+        raw = exc.read(PROVIDER_ERROR_MAX_BYTES)
     except InterruptedError:
         raise
     except Exception:
@@ -2367,7 +2373,8 @@ _SSE_READ_BLOCK_BYTES = 65536
 
 # LLM: 只对声明 io.BufferedIOBase 合同的真实二进制流（http.client.HTTPResponse 即是）走已解 chunked 的 read1，
 #   不碰 .fp/socket；按 b"\n" 切行并保留残行——0x0A 不会出现在 UTF-8 多字节序列内，跨块的多字节字符随残行拼回整行
-#   后才由调用方解码；CRLF 的 \r 由调用方 strip 去掉；EOF 交出无换行的尾行。其它对象（MagicMock 等测试替身、
+#   后才由调用方解码；CRLF 的 \r 由调用方 strip 去掉；EOF 交出无换行的尾行。一直不换行的行到 MODEL_EVENT_MAX_BYTES
+#   就停止读取（ModelAnswerTooLong），不再攒进内存。其它对象（MagicMock 等测试替身、
 #   逐行可迭代对象）退回原逐行迭代：替身自动生成的 read1 返回非 bytes 真值，块读会无界循环。块不是 bytes 即报错。
 # 函数用途: 以块读取产出与逐行迭代相同的原始 SSE 行。
 def _iter_sse_raw_lines(response) -> Iterator[bytes]:
@@ -2376,15 +2383,19 @@ def _iter_sse_raw_lines(response) -> Iterator[bytes]:
         yield from response
         return
     pending: list[bytes] = []
+    pending_bytes = 0
     while block := read1(_SSE_READ_BLOCK_BYTES):
         if not isinstance(block, (bytes, bytearray)):
             raise TypeError(f"SSE read1 返回 {type(block).__name__}，应为 bytes")
         pending.append(block)
+        pending_bytes += len(block)
         if b"\n" not in block:
+            if pending_bytes > MODEL_EVENT_MAX_BYTES:
+                raise ModelAnswerTooLong(f"单个事件超过 {MODEL_EVENT_MAX_BYTES} 字节")
             continue
         lines = b"".join(pending).split(b"\n")
         tail = lines.pop()
-        pending = [tail] if tail else []
+        pending, pending_bytes = ([tail], len(tail)) if tail else ([], 0)
         yield from lines
     if pending:
         yield b"".join(pending)

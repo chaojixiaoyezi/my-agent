@@ -5,6 +5,9 @@ from __future__ import annotations
 from typing import Any
 
 _LENGTH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
+# 传输层在答案超过 MODEL_ANSWER_MAX_CHARS 时合成的停止原因。它不是供应商的长度截断：续写只会再收一遍超长内容，
+#   所以按错误收口，不自动再叫模型。
+ANSWER_TOO_LONG_STOP = "answer_too_long"
 _ERROR_REASONS = {
     "stream_eof": "MODEL_STREAM_INCOMPLETE",
     "invalid_tool_arguments": "MODEL_TOOL_ARGUMENTS_INVALID",
@@ -29,10 +32,12 @@ def has_reasoning_content(blocks: list[dict[str, Any]]) -> bool:
     return False
 
 
-# LLM: 空字典表示没有不完整事实；长度优先于同轮半截参数，未知原因仍是错误而不是长度上限。
+# LLM: 空字典表示没有不完整事实；超长与长度都优先于同轮半截参数，未知原因仍是错误而不是长度上限。
 # 函数用途: 给 ModelResponse 填写统一终态，原 stop_reason 原样保留，不额外发起任何请求。
 def incomplete_response_fields(stop_reason: str, *, incomplete_reason: str = "") -> dict[str, Any]:
-    if stop_reason in _LENGTH_REASONS:
+    if stop_reason == ANSWER_TOO_LONG_STOP:
+        status, reason, end = "error", "MODEL_ANSWER_TOO_LONG", "error"
+    elif stop_reason in _LENGTH_REASONS:
         status, reason, end = "unfinished", "MODEL_RESPONSE_TRUNCATED", "max-tokens"
     elif incomplete_reason or stop_reason == "content_filter":
         status = "error"
