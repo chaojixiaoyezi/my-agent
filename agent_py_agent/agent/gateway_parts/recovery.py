@@ -980,7 +980,9 @@ def _model_wait_runtime_repo(record: dict, agent: object):
             if not db_path.is_file():
                 return None
             return RuntimeRepository(db_path, read_only=True, existing_only=True)
-        except Exception:
+        except Exception as exc:
+            if _retryable_recovery_io(exc):
+                raise
             return None
     return getattr(getattr(agent, "subagents", None), "runtime_db", None) or getattr(agent, "runtime_db", None)
 
@@ -1050,7 +1052,9 @@ def _model_wait_has_no_mutating_operations(
                 "FROM tool_operations WHERE attempt_id = ?",
                 (attempt_id,),
             ).fetchall()
-    except Exception:
+    except Exception as exc:
+        if _retryable_recovery_io(exc):
+            raise  # 账本这一刻正忙不等于无法确认：什么都不判，这条请求留到下一拍再看。
         return False
     names: set[str] = set()
     for row in rows:

@@ -4,16 +4,22 @@ import time
 import pytest
 
 from agent_py_agent.agent.gateway_parts import io, recovery, request_ready_index, request_worker
-from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
+from agent_py_agent.agent.gateway_parts.request_continuation import _record_model_wait
 from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.tests.test_b3_closeout_gateway_budget import (
     _claim,
     _earlier_wait,
     _recover_page,
     paths,  # noqa: F401 - 共用的空网关目录夹具
 )
+from agent_py_agent.tests.test_decisive_gateway_stop_restart import _owner_agent
 from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth
+from agent_py_agent.tests.test_w3_bulkhead_effect_and_im_deferral import _seed_runtime_attempt
 
 
 def _ask(paths, window):  # noqa: F811
@@ -87,3 +93,34 @@ def test_a_slow_machine_still_starts_every_waiting_request(paths, monkeypatch, i
         if started == waiting:
             break
     assert started == waiting
+
+
+@pytest.mark.parametrize("read", ("main_agent_run_for_task", "attempt_has_uncertain_operation_effects"))
+def test_a_question_cut_off_during_the_model_call_goes_on_although_the_ledger_was_busy_once(tmp_path, monkeypatch, read):
+    """12-22 实测：断电后重启，账本正被别的线程打开，这一次没读到就回“无法确认本轮结果，请核对”，其实什么工具都没用过。"""
+    agent = _owner_agent(tmp_path, "tui")
+    paths = gateway_paths(agent)  # noqa: F811
+    ensure_gateway_folders(paths)
+    claim = claim_request(paths, _ask(paths, "win-1"))
+    _, dead = _old_birth(True)
+    io.update_json_file_atomic(claim.path, lambda row: dict(row, lease_process_identity=dead))
+    assert _record_model_wait(claim, "cut-off-call", "prepared") == "recorded"
+    _seed_runtime_attempt(runtime_db_path(agent.home_paths.owner_home_dir), claim.request_id)
+    original, pending = getattr(RuntimeRepository, read), [
+        ProjectionReadUnavailableError("snapshot changed", reason="projection_generation_changed", retryable=True)]
+
+    def busy_once(self, *args, **options):
+        if pending:
+            raise pending.pop()
+        return original(self, *args, **options)
+
+    monkeypatch.setattr(RuntimeRepository, read, busy_once)
+    context = recovery._RecoveryContext(time.time(), 2, 5, True, agent, None)
+    scan, seen = recovery.ProcessingRecoveryScan(), []
+    try:
+        while scan.more:
+            seen.append(recovery.recover_gateway_processing_slice(paths, scan, context, limit=8, slice_ms=1000).summary)
+    finally:
+        scan.close()
+    assert not pending and not (paths.terminal / claim.path.name).exists()
+    assert sum(row["requeued"] for row in seen) == 1 and (paths.inbox / claim.path.name).exists()
