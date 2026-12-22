@@ -10,6 +10,7 @@ import sqlite3
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import asdict
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -45,13 +46,15 @@ def _inside_creation():
 
 
 @contextmanager
-def _count_opens(monkeypatch):
+def _count_opens(monkeypatch, *, observed_paths=None):
     calls = Counter()
 
     def counted(fn, name):
         def call(*args, **kwargs):
             if _inside_creation() and not isinstance(args[0], int):
                 calls[name] += 1
+                if observed_paths is not None:
+                    observed_paths.append((name, args[0]))
             return fn(*args, **kwargs)
         return call
 
@@ -90,7 +93,7 @@ def test_create_subagents_opens_independent_of_siblings(
     tmp_path, monkeypatch, bind_test_subagent_run, channel, root, contract,
 ):
     monkeypatch.setattr(lifecycle, "auto_start_tasks", lambda *_: {"status": "deferred"})
-    counts = []
+    counts, categories = [], {}
     for size in (2, 200):
         agent = _agent(tmp_path / str(size), channel)
         parent = _with_history(agent, size, root=root)
@@ -101,8 +104,11 @@ def test_create_subagents_opens_independent_of_siblings(
                 "schema": "subagent_idempotency_contract.v1", "kind": "test",
                 "idempotency_key": "dispatch", "scope_refs": ["result.md"],
             }}]
-        with _count_opens(monkeypatch) as calls:
+        discovered = []
+        with _count_opens(monkeypatch, observed_paths=discovered) as calls:
             result = CreateSubagentsTool(agent).execute({"items": [item]})
+        # 只记录锁内原已有的打开，锁外出分类，失败时不打印路径。
+        categories[size] = Counter((api, Path(os.fsdecode(path)).suffix or "(无扩展名)") for api, path in discovered)
         assert result.ok, result.output
         (child_id,) = json.loads(result.output)["created_run_ids"]
         assert agent.subagents.load(parent.id).child_ids == [*parent.child_ids, child_id]
@@ -112,7 +118,7 @@ def test_create_subagents_opens_independent_of_siblings(
             repeated = CreateSubagentsTool(agent).execute({"items": [item]})
             assert repeated.ok, repeated.output
             assert json.loads(repeated.output)["reused_run_ids"] == [child_id]
-    assert counts[0] == counts[1], counts
+    assert counts[0] == counts[1], {"totals": counts, "open_categories": categories}
 
 
 def _fake_wait(monkeypatch):
