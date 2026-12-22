@@ -174,12 +174,14 @@ def test_natural_reply_rejection_does_not_resurrect_original_phase_blocks(reason
     assert "旧终答" not in final_response_text(rejected)
 
 
-def test_timeout_probe_composite_keeps_both_current_text_segments():
+def test_timeout_probe_composite_keeps_both_current_text_segments(monkeypatch):
     from pathlib import Path
     from tempfile import TemporaryDirectory
 
+    from agent_py_agent.agent.agent_core import tool_model_generation
     from agent_py_agent.agent.agent_core.tool_loop.response_decision import ToolLoopRepairCounters
     from agent_py_agent.agent.backends.assistant_messages import final_response_text
+    from agent_py_agent.tests.support.slice_clock import slice_clock
     from agent_py_agent.tests.test_provider_timeout_resume_probe import (
         _decide,
         _FakeAgent,
@@ -188,6 +190,8 @@ def test_timeout_probe_composite_keeps_both_current_text_segments():
         _RecordingPrompts,
         _ScriptedBackend,
     )
+
+    slice_clock(monkeypatch, tool_model_generation)  # 剧本里的“挂起超时”靠它让期限到点
     with TemporaryDirectory() as directory:
         params = _params(run_id="run-composite-phase", executed_tools=["read_file"])
         backend = _ScriptedBackend(["TIMEOUT", "前一枪正文", "终态正文"])
