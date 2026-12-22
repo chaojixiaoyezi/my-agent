@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -445,3 +446,22 @@ def test_group_writable_install_dirs_still_get_the_stamp(release_with_stamp):
     info = (target / relative).stat()
     assert info.st_mode & 0o020
     assert before <= info.st_mtime_ns <= after
+
+
+@pytest.mark.parametrize(("systemd", "enabled"), ((True, True), (True, False), (False, False)),
+                         ids=("enabled", "not_installed", "no_systemd"))
+def test_the_installer_says_when_nothing_restarts_a_dead_gateway(tmp_path, monkeypatch, systemd, enabled):
+    prefix, command = tmp_path / "prefix", str(tmp_path / "prefix/bin/my-agent-preview")
+    monkeypatch.setattr(installer, "_update_service_paths", lambda _prefix: types.SimpleNamespace(root=tmp_path))
+    monkeypatch.setattr(installer, "_installed_supervisor_unit", lambda *_: "my-agent-gw-supervisor.service" if enabled else None)
+    monkeypatch.setattr(installer.shutil, "which", lambda name: "/usr/bin/systemctl" if systemd and name == "systemctl" else None)
+    monkeypatch.setattr(installer.getpass, "getuser", lambda: "appuser")
+    monkeypatch.setattr(installer.subprocess, "run", lambda *_a, **_k: pytest.fail("只提示，不执行任何命令"))
+    notice = installer._unattended_gateway_notice(prefix, command)
+    if enabled:
+        assert notice is None
+    elif systemd:
+        assert notice.splitlines()[1:] == ["loginctl enable-linger appuser", f"{command} gateway supervisor install-service"]
+    else:
+        assert f"{command} gateway start --ready-timeout 30" in notice and f"{command} gateway supervisor start" in notice
+        assert "enable-linger" not in notice

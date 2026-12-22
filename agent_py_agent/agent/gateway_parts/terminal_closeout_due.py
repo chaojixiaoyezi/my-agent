@@ -22,6 +22,7 @@ from ..observability import health_metrics
 from . import _due_waker_index as due_index
 from ._due_waker_index import root_key as _root_key
 from .io import _transient_read_failure
+from .terminal_closeout_intent import forget_unwritten_closeout
 
 logger = logging.getLogger(__name__)
 
@@ -44,9 +45,17 @@ _DUE_POISON_RETRY_SECONDS = 600.0
 # 同一故障域“已达上限”告警的最短间隔秒数，避免故障风暴刷屏。
 _DUE_CAP_LOG_INTERVAL_SECONDS = 60.0
 
+
+# 类用途: due 账的进程内索引；磁盘写不进的登记只在这里，盘上没有对应文件也不能丢。
+class _CloseoutIndex(due_index.DueIndex):
+    def discard(self, key):
+        if "unwritten" not in self.records.get(key, ()):
+            super().discard(key)
+
+
 _LOCK = threading.Lock()
 _WAKERS: dict[str, set[Callable[[], object]]] = {}
-_INDEXES: dict[str, due_index.DueIndex] = {}
+_INDEXES: dict[str, _CloseoutIndex] = {}
 _CAP_LOGGED: dict[tuple[str, str], float] = {}
 
 
@@ -100,14 +109,21 @@ def note_deferred_terminal_closeout(paths, payload) -> str:
                 return _counted(_capped(paths, domain, "domain_capped"))
             if len(names) >= _DUE_TOTAL_LIMIT_RECORDS:
                 return _counted(_capped(paths, "", "total_capped"))
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             now = time.time()
-            write_private_json_file_atomic_unlocked(directory / name, {
+            record = {
                 "schema_version": _SCHEMA, "request_id": request_id, "execution_attempt_id": attempt_id,
                 "domain": domain, "deferred_at": now, "next_retry_at": now, "failures": 0, "poison": False,
                 "last_outcome": "deferred",
-            })
-            outcome = "noted"
+            }
+            try:
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                write_private_json_file_atomic_unlocked(directory / name, record)
+                outcome = "noted"
+            except OSError:
+                # 磁盘写不进：先只记在本进程，按同一节奏重试，空间恢复后照常补交。
+                with _LOCK:
+                    _INDEXES.setdefault(_root_key(paths), _CloseoutIndex()).records[name] = {**record, "unwritten": True}
+                outcome = "held"
         with _LOCK:
             index = _INDEXES.get(_root_key(paths))
             if index is not None:
@@ -162,7 +178,7 @@ def due_terminal_closeouts(paths, *, now: float | None = None) -> tuple[list[Due
     directory = _directory(paths)
     key = _root_key(paths)
     with _LOCK:
-        index = _INDEXES.setdefault(key, due_index.DueIndex())
+        index = _INDEXES.setdefault(key, _CloseoutIndex())
     page, wait = index.page(
         _LOCK, directory, names=_names, read=lambda path, _key, _now: _read_record(path),
         field="next_retry_at", limit=_DUE_PAGE_RECORDS, clock=time.time, now=now,
@@ -217,9 +233,21 @@ def _read_record(path: Path) -> dict | None:
     return value
 
 
+# 函数用途: 磁盘满、库忙或读写失败，包括被上层错误包住的原因（如用户目录因磁盘满而建不起来）。
+def _storage_not_ready(error: BaseException | None) -> bool:
+    from .request_history import history_repair_error_retryable
+
+    while error is not None:
+        if history_repair_error_retryable(error):
+            return True
+        error = error.__cause__
+    return False
+
+
 # 函数用途: 定向收尾已结清（或记录已不再归本账负责）时删除该 due 记录。
 def settle_due_closeout(paths, entry: DueCloseout) -> None:
     (_directory(paths) / entry.name).unlink(missing_ok=True)
+    forget_unwritten_closeout(paths, entry.request_id, entry.attempt_id)
     root = _root_key(paths)
     with _LOCK:
         index = _INDEXES.get(root)
@@ -230,7 +258,8 @@ def settle_due_closeout(paths, entry: DueCloseout) -> None:
 
 
 # LLM: 未结清（另一方正在收尾或抛错）都按连续次数指数退避并持久化下次重试时间。瞬时争用（error=None 即另一方正在收尾，或
-#   收尾预算耗尽、锁或投影读忙：_transient_read_failure）是整进程的争用，不是坏记录：只退避到 _DUE_RETRY_MAX_SECONDS，不转毒；
+#   收尾预算耗尽、锁或投影读忙：_transient_read_failure；磁盘满、库忙：_storage_not_ready）是整进程的争用，
+#   不是坏记录：只退避到 _DUE_RETRY_MAX_SECONDS，不转毒；
 #   非瞬时错误连续达到毒阈值后才改按独立长间隔，免得负载高峰把已生成的回答拖到十分钟后才交付。
 #   只记错误类型名，不记异常文本。写盘失败时只更新本进程索引，下次重启再按原记录重试。
 # 函数用途: 推迟一条未结清的 due 记录。
@@ -241,7 +270,7 @@ def retry_due_closeout(paths, entry: DueCloseout, *, error: BaseException | None
     if record is None:
         return
     failures = int(record["failures"]) + 1
-    transient = error is None or _transient_read_failure(error)
+    transient = error is None or _transient_read_failure(error) or _storage_not_ready(error)
     poison = not transient and failures >= _DUE_POISON_ATTEMPT_COUNT
     delay = (_DUE_POISON_RETRY_SECONDS if poison
              else min(_DUE_RETRY_MAX_SECONDS, _DUE_RETRY_BASE_SECONDS * (2 ** (failures - 1))))

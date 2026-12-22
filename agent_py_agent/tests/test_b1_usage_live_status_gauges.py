@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.agent_core import _finalization_service
 from agent_py_agent.agent.agent_core._finalization_service import FinalizationService
 from agent_py_agent.agent.agent_core.model.call_runtime import (
     record_model_call_finished,
@@ -204,3 +206,19 @@ def test_finalize_still_propagates_interrupts_raised_while_settling_usage(tmp_pa
     monkeypatch.setattr(store.model_usage, "append_snapshot_once", interrupted)
     with pytest.raises(InterruptedError):
         service.finalize(_finalize_ctx(params, last))
+
+
+@pytest.mark.parametrize("error", [sqlite3.OperationalError("database is locked"), OSError("disk full")])
+def test_a_token_count_that_cannot_be_written_never_costs_the_answer(tmp_path, caplog, monkeypatch, error):
+    """12-22 实测：别的程序占住统计库 30 秒，三个已经写好的答复变成“任务处理失败”。"""
+    _store, thread, clock, ledger, service, params = _harness(tmp_path)
+    last = _settle(ledger, clock, thread.thread_id, call_id="main-a", purpose="main", seconds=2, cached=None)
+
+    def refuse(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(_finalization_service, "append_session_token_usage", refuse)
+    result = service.finalize(_finalize_ctx(params, last))
+    assert result.response == last.text and result.runtime_status == "ok"
+    assert result.cumulative_token_estimate == result.turn_token_estimate > 0
+    assert "TOKEN_LEDGER_NOT_WRITTEN" in caplog.text and type(error).__name__ in caplog.text

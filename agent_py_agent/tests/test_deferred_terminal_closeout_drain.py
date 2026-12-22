@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import errno
 import json
 import sqlite3
 import threading
@@ -19,7 +20,9 @@ from agent_py_agent.agent.gateway_parts import (
     GatewayAskParams,
     gateway_paths,
     recovery,
+    request_worker,
     submit_gateway_ask,
+    terminal_closeout_intent,
 )
 from agent_py_agent.agent.gateway_parts import terminal_closeout_due as due
 from agent_py_agent.agent.gateway_parts.durable_commit import (
@@ -545,3 +548,39 @@ def test_cap_logged_releases_after_capped_domains_clear(tmp_path, monkeypatch, c
     assert _due_files(paths) == []
     assert [key for key in due._CAP_LOGGED if key[0] == root] == []
 
+
+def test_a_result_that_did_not_fit_on_the_disk_is_published_once_there_is_space(tmp_path, clock, monkeypatch):
+    """12-22 实测：磁盘满 60 秒后空间恢复，写不进去的终答全部丢失，请求十几分钟停在处理中。"""
+    agent, paths, (claim,) = _claimed(tmp_path)
+    disk = {"full": True}
+
+    def refuse_while_full(module, name):
+        real = getattr(module, name)
+
+        def write(*args, **kwargs):
+            if disk["full"]:
+                full = OSError(errno.ENOSPC, "No space left on device")
+                if name == "_recover_terminal_closeout":
+                    raise RuntimeError("无法建立 owner 隔离 agent") from full  # 第一次来的人：用户目录也建不起来
+                raise full
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, write)
+
+    refuse_while_full(terminal_closeout_intent, "_write_complete_intent")
+    refuse_while_full(due, "write_private_json_file_atomic_unlocked")
+    refuse_while_full(recovery, "_recover_terminal_closeout")
+    with pytest.raises(request_worker._TerminalCloseoutIntentUnavailable):
+        _finish_claimed_gateway_request(
+            paths, claim.path, claim.request_id, _response(claim.request_id),
+            expected_execution_attempt_id=claim.execution_attempt_id, expected_lease_epoch=claim.lease_epoch,
+        )
+    for _ in range(due._DUE_POISON_ATTEMPT_COUNT + 3):
+        wait = recover_deferred_terminal_closeouts(paths, _context(agent))
+        assert wait is not None and wait <= due._DUE_RETRY_MAX_SECONDS, "磁盘满不是坏记录，不能拖到十分钟后"
+        clock["offset"] += wait + 0.01
+    assert claim.path.exists() and _due_files(paths) == []
+    disk["full"] = False
+    assert recover_deferred_terminal_closeouts(paths, _context(agent)) is None
+    assert read_json_file(paths.terminal / claim.path.name)["terminal_response"] == _response(claim.request_id)
+    assert not claim.path.exists() and terminal_closeout_intent._UNWRITTEN == {}
