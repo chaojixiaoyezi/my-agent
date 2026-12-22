@@ -705,12 +705,15 @@ class SchedulerTickProgress:
             self._attention_scan_after = time.monotonic() + _ATTENTION_WAKE_SCAN_INTERVAL_SECONDS
 
     def _adapter_recovered(self, service):
-        # 入站适配器在另一进程，只读共享健康快照，不构造适配器或探测网络。
+        # 入站适配器在另一进程，只读共享健康快照，不构造适配器或探测网络。只发不收的通道没有"恢复连接"这回事。
+        from ..delivery.registry import OUTBOUND_ONLY
+
         agent = getattr(getattr(service, 'round_supervision', None), 'agent', None)
         registry = getattr(agent, 'channel_registry', None)
         if registry is None:
             return False
-        healthy = {row.name for row in registry.runtime_snapshot() if row.health.state == 'healthy'}
+        healthy = {row.name for row in registry.runtime_snapshot()
+                   if row.health.state == 'healthy' and row.support != OUTBOUND_ONLY}
         previous, self._healthy_channels = self._healthy_channels, healthy
         return previous is not None and bool(healthy - previous)
 

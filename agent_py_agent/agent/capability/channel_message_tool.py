@@ -599,14 +599,12 @@ def _script_delivery_attachments(owner_root: Path, attachments: object) -> tuple
     return tuple(adapted)
 
 
-# LLM: 仅镜像 deliver_host_envelope 的原 payload 身份(正文/格式/附件 id+hash+size/证据)做同键冲突只读比对，
-#   不作授权或发送依据；原口径若变化，同键重放会 fail-closed 成冲突而不会重发。
+# LLM: 与 deliver_host_envelope 共用同一份内容身份做同键冲突只读比对，不作授权或发送依据。
 # 函数用途: 计算与原 host-delivery 记录 host_payload_sha256 同口径的信封摘要。
 def _host_payload_digest(envelope: ReplyEnvelope) -> str:
-    payload = json.dumps({"content": envelope.content, "format": envelope.format,
-        "attachments": [(item.artifact_id, item.sha256, item.size_bytes) for item in envelope.attachments],
-        "evidence_refs": envelope.evidence_refs}, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(payload.encode()).hexdigest()
+    from ..adapter.delivery import host_payload
+
+    return hashlib.sha256(host_payload(envelope).encode()).hexdigest()
 
 
 # LLM: 只读原 sent/pending 账冻结的路由与 payload 摘要，判断同键是否仍是同一业务；不写、不建第二份记录。

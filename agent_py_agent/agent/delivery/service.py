@@ -33,6 +33,7 @@ from .registry import (
     component_delivery_scope,
     current_component_delivery,
 )
+from .urgent import outcomes_without_ring
 
 _LOGGER = logging.getLogger(__name__)
 _DELIVERY_MODES = frozenset({"reply", "proactive"})
@@ -202,9 +203,16 @@ class DeliveryService:
                 reconcile_pending=reconcile_pending())
 
     # LLM: context 是收件权威、envelope 是内容；任何发送前都校验模式、目标、内部协议和 adapter 能力。
+    #   加急只由宿主耐久投递在消息落成已发后完成；走到这里还没有加急结果的回执，说明没有加急并写明原因。
     # 函数用途: 投递一份回复信封并返回不抛异常的结构化回执。
     def deliver(self, context: DeliveryContext, envelope: ReplyEnvelope, *,
                 reply_policy: str | None = None, components: ComponentDeliveryState | None = None) -> DeliveryReceipt:
+        receipt = self._deliver_message(context, envelope, reply_policy=reply_policy, components=components)
+        if envelope.urgent and not receipt.urgent:
+            return replace(receipt, urgent=outcomes_without_ring(envelope, receipt))
+        return receipt
+
+    def _deliver_message(self, context, envelope, *, reply_policy, components) -> DeliveryReceipt:
         prepared = self._prepare(context, envelope)
         if isinstance(prepared, DeliveryReceipt):
             return prepared
@@ -259,6 +267,13 @@ class DeliveryService:
             return replace(prepared.receipt, delivery_status='failed', error_code='CHANNEL_RECIPIENT_REJECTED',
                            phase='recipient_rejected', effect_outcome='not_started',
                            provider_code=facts[0].provider_code, component_receipts=state.snapshot())
+        if status == 'failed' and not facts:
+            credentials = getattr(attempt.adapter, 'credential_facts', None)  # absent: adapters of other IMs keep no credential facts, their failure stays CHANNEL_SEND_FAILED
+            refused = credentials() if credentials is not None else {}
+            if refused.get('state') == 'refused':
+                # 凭证被平台拒绝时一条都没发出去；原因要让人看得懂，不能只说发送失败。
+                return replace(prepared.receipt, delivery_status=status, error_code='CHANNEL_CREDENTIALS_REJECTED',
+                               effect_outcome='not_started', provider_code=refused['provider_code'])
         return replace(prepared.receipt, delivery_status=status, error_code=error_code,
             component_receipts=state.snapshot())
 

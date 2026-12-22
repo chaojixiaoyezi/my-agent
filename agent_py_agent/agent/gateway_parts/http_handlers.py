@@ -88,6 +88,7 @@ from ..conversation.goal_control import execute_agent_goal_control
 from ..conversation.message_stream import NoticeDisplayCapabilities
 from ..conversation.store import ConversationStore
 from ..conversation.store_usage import unknown_purpose_key_counts
+from ..delivery.registry import NOTIFY_CHANNEL, notify_bot_facts
 from ..io.sqlite_pool import sqlite_capacity_class
 from ..observability.concurrency_metrics import gateway_request_enqueued
 from ..owner_scoped_pool import _config_with_owner
@@ -714,8 +715,11 @@ def collect_gateway_status(server, *, watch_counts=None) -> dict:
     # G2a 凭据状态：只给 ok / unavailable:<原因码>，不给路径、内容或异常文字。
     response["local_credential"] = getattr(server, "local_credential_status", "unavailable:not_prepared")
     # 适配器是否真活着按 adapter.pid 的进程存活判定，状态文件只作补充；事实读取失败不影响 /status 本身。
+    # 通知机器人不归适配器进程管，单独说明配好没有、凭证用起来怎么样；这里只读内存，不联网。
     try:
         response.update(adapter_process_facts(server.paths))
+        if server.agent is not None:
+            response["notify_bot"] = notify_bot_facts(server.agent.config, server.agent.channel_registry.adapter_for(NOTIFY_CHANNEL))
     except Exception as exc:  # noqa: BLE001 - 状态页不能因为适配器事实读取失败而 500
         response["adapter_facts_error"] = runtime_error_report(exc, context="gateway.status.adapter_facts")
     # S0-5：常开的轻量健康观测；读取失败只记错误码，状态页本身不能因此 500。

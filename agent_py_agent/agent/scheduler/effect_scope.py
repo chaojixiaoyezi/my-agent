@@ -168,13 +168,15 @@ def run_scheduler_delivery(agent, context, envelope, send, *, allow_terminal=Fal
     """同一定时运行链按冻结投递键复用已发回执。"""
     from ..conversation.channels import ComponentDeliveryReceipt, DeliveryReceipt
     from ..delivery.service import ComponentDeliveryReceipt as HostDeliveryReceipt
+    from ..delivery.urgent import stored_outcome, urgent_identity
 
     # 网关请求和 wake ID 会换代。操作键仍绑定实际收件方、回复范围和附件字节。
     actor_task = "" if str(context.task_id or "").startswith("srun_") else context.task_id
     payload = (actor_task, context.channel, context.target, context.mode, context.conversation_id, context.reply_to,
                context.reply_policy, context.provider_thread_id, context.root_id, context.parent_id,
                envelope.content, envelope.format,
-               [(item.name, item.sha256 or item.artifact_id) for item in envelope.attachments], envelope.evidence_refs)
+               [(item.name, item.sha256 or item.artifact_id) for item in envelope.attachments], envelope.evidence_refs,
+               *([urgent_identity(envelope)] if envelope.urgent else ()))
     digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
     key = f"delivery-payload:{digest}"
     if request_key is not None:
@@ -192,12 +194,15 @@ def run_scheduler_delivery(agent, context, envelope, send, *, allow_terminal=Fal
                                            else tuple(ComponentDeliveryReceipt(**row) for row in components))
             for name in ('attachment_ids', 'evidence_refs'):
                 fields[name] = tuple(fields.get(name, ()))
-            return receipt_type(content=envelope.content, **fields)
+            return receipt_type(content=envelope.content,
+                                urgent=tuple(stored_outcome(row) for row in lease['replayed_urgent']), **fields)
         receipt = send()
         if lease is not None:
             if isinstance(receipt, DeliveryReceipt) and receipt.delivery_status == 'sent':
                 lease['receipt'] = asdict(receipt)
                 lease['receipt'].pop('content')
+                # 旧版本按字段名重建回执，多一个字段就会在重放时报错；加急结果另记一项，旧版本读不到也不受影响。
+                lease['urgent'] = lease['receipt'].pop('urgent')
                 lease['receipt']['payload_digest'] = digest
                 if isinstance(receipt, HostDeliveryReceipt):
                     lease['receipt']['host_delivery'] = True

@@ -31,6 +31,7 @@ from ..common.authenticated_http import NoAuthenticatedRedirect
 from ..common.authenticated_http import open_authenticated_request as _open_authenticated_request
 from ..common.nofollow_fs import write_bytes_atomic_beneath
 from ..common.strict_json import decode_strict_json, load_strict_json
+from ..conversation.channels import UrgentOutcome, urgent_reason_text
 from ..gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
 from ..settings.config import (
     DEFAULT_FEISHU_MEDIA_DOWNLOAD_TIMEOUT_SECONDS,
@@ -73,6 +74,10 @@ _FEIHSU_API_BASE = "https://open.feishu.cn/open-apis"
 # 幂等发送最多尝试 3 次：飞书接口偶发网络错误时重发，靠 message_id 去重防止重复投递。
 _FEISHU_IDEMPOTENT_SEND_ATTEMPT_COUNT = 3
 _FEISHU_RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
+# 飞书说"太快了"的业务码；它和 HTTP 429 都表示这次请求没有执行。
+_FEISHU_TOO_FAST_CODE = 99991400
+# 飞书一次加急最多收 200 个人。
+_FEISHU_URGENT_PEOPLE_PER_CALL = 200
 # 飞书发送失败时最多解析 16 KiB 错误体；超限不作为收件人拒绝的依据。
 _SEND_ERROR_BYTES = 16_384
 _FEISHU_IDENTITY_NAME_WRITE_BUSY = "FEISHU_IDENTITY_NAME_WRITE_BUSY"
@@ -83,6 +88,8 @@ class _TokenRefresh:
     token: str | None = None
     expires_at: float = 0.0
     retry_at: float = 0.0
+    # 最近一次飞书拒绝这组应用凭证时的数字码；取到凭证或只是连不上时为空。
+    refused_code: int | None = None
     inflight: bool = False
     done: threading.Event = field(default_factory=threading.Event)
 
@@ -144,6 +151,8 @@ def _feishu_msg_api(method: str, path: str, body: dict[str, Any], token: str, *,
     )
     if method == 'POST' and (path.startswith('/im/v1/messages?') or path.endswith('/reply')):
         return _post_feishu_message(req, timeout)
+    if method == 'PATCH' and '/urgent_' in path:
+        return _request_urgent(req, timeout)
     with open_authenticated_request(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", "replace"))
 
@@ -188,6 +197,34 @@ def _post_feishu_message(request: urllib.request.Request, timeout: float) -> dic
         raise
 
 
+class _UrgentRefused(Exception):
+    """飞书明确拒绝了这次加急，没有打扰任何人；只带 HTTP 状态和数字码。"""
+
+    def __init__(self, status: int, code: int | None):
+        super().__init__(f'FEISHU_URGENT_REFUSED http_status={status} provider_code={code}')
+        self.code = code
+        self.rate_limited = status == 429 or code == _FEISHU_TOO_FAST_CODE
+
+
+# LLM: 只有带数字码的 4xx/200 答复和 429 才算明确拒绝；5xx、断线、超时和读不懂的正文都说不清有没有打出去，原样上抛，由调用方记成 unknown。
+# 函数用途: 发出一次加急请求，明确拒绝时抛出数字码，正文不外传。
+def _request_urgent(request: urllib.request.Request, timeout: float) -> dict[str, Any]:
+    try:
+        with open_authenticated_request(request, timeout=timeout) as response:
+            status, raw = response.status, response.read()
+        result = decode_strict_json(raw)
+        code = _provider_code(result)
+    except urllib.error.HTTPError as exc:
+        status, code = exc.code, _http_error_code(exc)
+        if status >= 500 or code is None and status != 429:
+            raise
+    if code == 0:
+        return result
+    if code is None and status != 429:
+        raise ValueError('FEISHU_URGENT_ANSWER_UNREADABLE')
+    raise _UrgentRefused(status, code)
+
+
 def _send_error_code(raw: bytes) -> int | None:
     return _provider_code(load_strict_json(raw)) if len(raw) <= _SEND_ERROR_BYTES else None
 
@@ -227,13 +264,9 @@ def _feishu_msg_api_with_retry(
     *,
     require_active: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
-    """只在请求带飞书原生 uuid 时重试传输故障；所有尝试复用同一 uuid。"""
-    attempts = (
-        _FEISHU_IDEMPOTENT_SEND_ATTEMPT_COUNT
-        if str(body.get("uuid") or "").strip()
-        else 1
-    )
-    for attempt in range(attempts):
+    """只在请求带飞书原生 uuid 时重试传输故障，所有尝试复用同一 uuid；加急没有 uuid，只在飞书明确答复限流时再试。"""
+    idempotent = bool(str(body.get("uuid") or "").strip())
+    for attempt in range(_FEISHU_IDEMPOTENT_SEND_ATTEMPT_COUNT):
         if require_active is not None:
             require_active()
         _require_current_delivery()
@@ -241,8 +274,8 @@ def _feishu_msg_api_with_retry(
             return _feishu_msg_api(method, path, body, token)
         except Exception as exc:
             if (
-                attempt >= attempts - 1
-                or not _feishu_retryable_send_error(exc)
+                attempt >= _FEISHU_IDEMPOTENT_SEND_ATTEMPT_COUNT - 1
+                or not _feishu_retryable_send_error(exc, idempotent)
             ):
                 raise
             time.sleep(float(2**attempt))
@@ -257,7 +290,11 @@ def _require_current_delivery() -> None:
         state.require_current()
 
 
-def _feishu_retryable_send_error(exc: Exception) -> bool:
+def _feishu_retryable_send_error(exc: Exception, idempotent: bool) -> bool:
+    if isinstance(exc, _UrgentRefused):
+        return exc.rate_limited
+    if not idempotent:
+        return False
     if isinstance(exc, urllib.error.HTTPError):
         return int(getattr(exc, "code", 0) or 0) in _FEISHU_RETRYABLE_HTTP_STATUS
     return isinstance(
@@ -344,7 +381,12 @@ def _confirm_feishu_fragment(state, receipt, result: dict, *, require_message_id
 
 # LLM: 地址来自原owner/origin投影；内部topic必须先由授权绑定选basechat，运输不自行剥topic借权，不回落管理员。
 # 函数用途: 选择供应商接收编号类型，原始topic或坏群地址在发请求前拒绝。
-def _message_send_path(target: str) -> str:
+def _message_send_path(target: str, *, union_id: bool = False) -> str:
+    if union_id:
+        # 通知机器人是另一个应用：只认跨应用通用的 union_id，拿 agent 机器人的 open_id 来发会找错人或被拒。
+        if target.startswith('on_') and len(target) > 3:
+            return '/im/v1/messages?receive_id_type=union_id'
+        raise ValueError('CHANNEL_TARGET_INVALID')
     if target.startswith('ou_') and len(target) > 3:
         return '/im/v1/messages?receive_id_type=open_id'
     if target.startswith('oc_') and len(target) > 3:
@@ -359,7 +401,7 @@ def _message_send_path(target: str) -> str:
 # 函数用途: 向用户或原群发送渲染后的文字。
 def _send_feishu_rendered(
     user_id: str, text: str, token: str, uuid_value: str = '', *,
-    component_id: str = '', provider=None,
+    component_id: str = '', provider=None, union_id: bool = False,
 ):
     """普通文字沿原渲染发送，可选记录同一分片的提供方事实。"""
     from ..delivery.registry import current_component_delivery
@@ -367,7 +409,7 @@ def _send_feishu_rendered(
     def send(kind, content):
         try:
             result = _feishu_msg_api_with_retry(
-                'POST', _message_send_path(user_id),
+                'POST', _message_send_path(user_id, union_id=union_id),
                 _message_body(receive_id=user_id, msg_type=kind, content=content, uuid_value=uuid_value), token)
         except urllib.error.HTTPError as exc:
             # 不把 429、5xx 或认证错误正文中的码当作收件人拒绝。
@@ -1383,6 +1425,8 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
 
         self.app_id = config.get("feishu_app_id", "")
         self.app_secret = config.get("feishu_app_secret", "")
+        # 通知机器人按 union_id 发给全公司的人；agent 机器人只认自己应用里的 open_id 和群。
+        self.sends_to_union_ids = config.get("sends_to_union_ids") is True
         # 未显式给代次的旧构造按有效配置摘要共享；摘要不进入用户回执。
         self.config_generation = str(config.get('config_generation') or config.get('feishu_config_generation')
             or hashlib.sha256(json.dumps([self.app_id, self.app_secret, config.get('feishu_ws_proxy', '')]).encode()).hexdigest())
@@ -1739,6 +1783,7 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
                         index=index,
                     ),
                     **({'component_id': f'text:{index}', 'provider': self} if state is not None else {}),
+                    **({'union_id': True} if self.sends_to_union_ids else {}),
                 )
                 for index, piece in enumerate(pieces)
             ]
@@ -1749,6 +1794,12 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
             if not hasattr(exc, '_feishu_send_code'):
                 _log_send_failure(None, None)
             return False
+
+    # LLM: 加急没有提供方去重键，调用方必须先把"即将调用"落盘；这里只在飞书明确答复限流（什么都没发生）时再试。
+    #   返回只带数字码、无效编号和本机的说明，飞书的文字不外传；超时与普通发送一样是十秒，三种都没答复时合计不超过一次普通发送的上限。
+    # 函数用途: 把本机器人发出的一条消息对指定的人加急一次（app、sms 或 phone）。
+    def make_urgent(self, message_id: str, kind: str, people: tuple[str, ...]) -> UrgentOutcome:
+        return _make_feishu_urgent(self, message_id, kind, people)
 
     def reply_message(
         self,
@@ -1989,19 +2040,24 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
             self._tenant_access_token, self._token_expires_at = state.token, state.expires_at
             self._token_generation_key = key
             return state.token
-        token, expires_at = None, 0.0
+        token, expires_at, refused_code = None, 0.0, None
         try:
             result = self._request_tenant_access_token()
             if result.get("code") == 0:
                 token = str(result.get('tenant_access_token') or '') or None
                 expires_at = time.time() + float(result.get('expire', 7200))
+            else:
+                code = _provider_code(result)
+                # "太快了"不是凭证不对，下次自然会再取。
+                refused_code = None if code == _FEISHU_TOO_FAST_CODE else code
+                logger.error('飞书没有给这个应用访问凭证 provider_code=%s', code)
         except FeishuMediaDeadlineExceeded:
             raise
         except Exception as exc:
             logger.error('获取飞书 token 失败 error_type=%s', type(exc).__name__)
         finally:
             with _TOKEN_REFRESH_LOCK:
-                state.token, state.expires_at = token, expires_at
+                state.token, state.expires_at, state.refused_code = token, expires_at, refused_code
                 state.retry_at = 0 if token else time.time() + 1.0
                 state.inflight = False
                 state.done.set()
@@ -2011,14 +2067,36 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         self._token_generation_key = key
         return token
 
+    # 函数用途: 当场向飞书要一次访问凭证，核实这个应用的凭证能不能用；不发消息，凭证本身不返回。
+    def check_credentials(self) -> dict[str, Any]:
+        self._get_tenant_access_token()
+        return self.credential_facts()
+
+    # LLM: 只投影原 token 缓存里的事实，不发请求；凭证被拒与连不上飞书分开，前者要改配置，后者会自己恢复。
+    # 函数用途: 说明这个应用的凭证最近一次用起来怎么样：还没用过、可用，或被飞书拒绝（带数字码）。
+    def credential_facts(self) -> dict[str, Any]:
+        with _TOKEN_REFRESH_LOCK:
+            state = _TOKEN_REFRESHES.get((self.app_id, self.config_generation), _TokenRefresh())
+            if state.refused_code is not None:
+                return {'state': 'refused', 'provider_code': state.refused_code}
+            if state.token:
+                return {'state': 'accepted', 'provider_code': None}
+            return {'state': 'unreachable' if state.retry_at else 'not_used', 'provider_code': None}
+
     # LLM: 应用凭据仅发原固定认证目标且拒绝HTTP跳转，原token响应只供本adapter内存缓存。
     # 函数用途: 用原超时申请宿主token，不记录或导出凭据正文。
     def _request_tenant_access_token(self) -> dict[str, Any]:
         url = f"{_FEIHSU_API_BASE}/auth/v3/tenant_access_token/internal"
         payload = json.dumps({"app_id": self.app_id, "app_secret": self.app_secret}).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
-        with open_authenticated_request(req, timeout=10) as resp:
-            return json.loads(resp.read().decode("utf-8", "replace"))
+        try:
+            with open_authenticated_request(req, timeout=10) as resp:
+                return json.loads(resp.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            code = _http_error_code(exc)
+            if code is None or exc.code >= 500:
+                raise
+            return {'code': code}
 
 
 def _feishu_webhook_max_body_bytes(adapter: FeishuAdapter) -> int:
@@ -2149,6 +2227,30 @@ class _FeishuCallbackHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
+
+
+def _make_feishu_urgent(adapter: FeishuAdapter, message_id: str, kind: str, people: tuple[str, ...]) -> UrgentOutcome:
+    if len(people) > _FEISHU_URGENT_PEOPLE_PER_CALL:
+        return UrgentOutcome(kind, 'rejected', reason=f'飞书一次最多加急 {_FEISHU_URGENT_PEOPLE_PER_CALL} 人，这次没有加急')
+    token = adapter._get_tenant_access_token()
+    if not token:
+        return UrgentOutcome(kind, 'rejected', reason='拿不到飞书的访问凭证，没有加急')
+    id_type = 'union_id' if people[0].startswith('on_') else 'open_id'
+    path = f"/im/v1/messages/{quote(message_id, safe='')}/urgent_{kind}?user_id_type={id_type}"
+    try:
+        answer = _feishu_msg_api_with_retry('PATCH', path, {'user_id_list': list(people)}, token)
+    except _UrgentRefused as refused:
+        code = _FEISHU_TOO_FAST_CODE if refused.rate_limited else refused.code
+        return UrgentOutcome(kind, 'rejected', code, urgent_reason_text(code))
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        logger.error('飞书加急没有得到答复 kind=%s error_type=%s', kind, type(exc).__name__)
+        return UrgentOutcome(kind, 'unknown', reason=urgent_reason_text(None))
+    data = answer.get('data')
+    listed = data.get('invalid_user_id_list') if isinstance(data, dict) else None
+    invalid = tuple(item for item in listed if isinstance(item, str)) if isinstance(listed, list) else ()
+    if set(invalid) >= set(people):
+        return UrgentOutcome(kind, 'rejected', 230001, urgent_reason_text(230001), invalid)
+    return UrgentOutcome(kind, 'confirmed', invalid_people=invalid)
 
 
 # LLM: 首次进度固定 text 类型并沿真实 API/稳定 uuid 创建；响应 ID 是唯一后续编辑身份，无 fallback 或新会话唤醒。

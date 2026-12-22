@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass, field
+from http.client import HTTPException
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 
@@ -14,7 +16,11 @@ _FACT_REASON_CODES = frozenset({
     'FEISHU_BOT_GROUP_MEMBERSHIP_REQUIRED', 'FEISHU_GROUP_OWNER_UNVERIFIED', 'FEISHU_GROUP_TENANT_UNVERIFIED',
     'FEISHU_GROUP_MEMBERS_INCOMPLETE', 'FEISHU_OBSERVATION_SCOPE_MISMATCH', 'FEISHU_BOT_LOOP_SUPPRESSED',
 })
-_FACT_STAGES = frozenset({'auth', 'registry', 'chat_info', 'bot_membership', 'members', 'message', 'response_validation'})
+_FACT_STAGES = frozenset({'auth', 'registry', 'chat_info', 'bot_membership', 'members', 'message', 'contact', 'response_validation'})
+# 飞书回这些码表示应用没有开通或没有取得接口权限。
+_SCOPE_CODES = frozenset({99991663, 99991668, 99991672, 99991679, 230001})
+# 飞书按手机号、邮箱找人的接口，每次最多收 50 个邮箱加 50 个手机号。
+_CONTACT_LOOKUP_SIZE = 50
 
 
 # LLM: code 仅来自供应商结构化响应，响应正文和秘密不得成为异常消息。
@@ -66,12 +72,77 @@ def _read(token, path, *, timeout=5.0, stage='response_validation'):
         raise FeishuProviderFactError('FEISHU_PROVIDER_RESPONSE_INVALID', stage=stage)
     code = response['code']
     if code != 0:
-        reason = 'FEISHU_PROVIDER_SCOPE_REQUIRED' if code in {99991663, 99991668, 99991672, 99991679, 230001} else 'FEISHU_PROVIDER_READ_REJECTED'
+        reason = 'FEISHU_PROVIDER_SCOPE_REQUIRED' if code in _SCOPE_CODES else 'FEISHU_PROVIDER_READ_REJECTED'
         raise FeishuProviderFactError(reason, code, stage=stage)
     data = response.get('data')
     if not isinstance(data, dict):
         raise FeishuProviderFactError('FEISHU_PROVIDER_RESPONSE_INVALID', stage=stage)
     return data
+
+
+@dataclass(frozen=True)
+class UnionIdLookup:
+    """按手机号、邮箱找人的结果；每个查询值要么在 found（查询值 -> union_id），要么在 missing。"""
+
+    found: dict[str, str] = field(default_factory=dict, repr=False)
+    missing: tuple[str, ...] = field(default=(), repr=False)
+
+
+# LLM: 通讯录接口拒绝时，业务码在 400/403 的响应正文里；只取这个整数，正文、手机号和编号不进异常。
+# 函数用途: 用机器人自己的认证调一次通讯录接口，缺权限、断网和坏答复各有固定原因码。
+def _contact_data(adapter, method, path, body):
+    from .feishu import _feishu_msg_api, _http_error_code, _provider_code
+
+    token = adapter._get_tenant_access_token()
+    if not token:
+        raise FeishuProviderFactError('FEISHU_PROVIDER_AUTH_UNAVAILABLE', stage='auth')
+    try:
+        response = _feishu_msg_api(method, path, body, token)
+        code = _provider_code(response)
+    except HTTPError as exc:
+        response, code = None, _http_error_code(exc)
+        if code is None:
+            raise FeishuProviderFactError('FEISHU_PROVIDER_HTTP_REJECTED', exc.code, stage='contact') from exc
+    except (OSError, HTTPException) as exc:
+        raise FeishuProviderFactError('FEISHU_PROVIDER_TRANSPORT_UNAVAILABLE', stage='contact') from exc
+    except ValueError as exc:
+        raise FeishuProviderFactError('FEISHU_PROVIDER_RESPONSE_INVALID', stage='contact') from exc
+    if code in _SCOPE_CODES:
+        raise FeishuProviderFactError('FEISHU_PROVIDER_SCOPE_REQUIRED', code, stage='contact')
+    if code:
+        raise FeishuProviderFactError('FEISHU_PROVIDER_READ_REJECTED', code, stage='contact')
+    if response is None or code is None or not isinstance(response.get('data'), dict):
+        raise FeishuProviderFactError('FEISHU_PROVIDER_RESPONSE_INVALID', stage='contact')
+    return response['data']
+
+
+# LLM: 同一开发者的应用共用 union_id，结果可以交给通知机器人；飞书不认识的人照样列出，不悄悄少人。
+# 函数用途: 把邮箱和手机号换成 union_id，超过接口单次上限时分批查。
+def adapter_lookup_union_ids(adapter, emails, mobiles):
+    emails, mobiles = tuple(dict.fromkeys(emails)), tuple(dict.fromkeys(mobiles))
+    found = {}
+    for start in range(0, max(len(emails), len(mobiles)), _CONTACT_LOOKUP_SIZE):
+        asked = {'emails': emails[start:start + _CONTACT_LOOKUP_SIZE], 'mobiles': mobiles[start:start + _CONTACT_LOOKUP_SIZE]}
+        data = _contact_data(adapter, 'POST', '/contact/v3/users/batch_get_id?user_id_type=union_id',
+                             {**{key: values for key, values in asked.items() if values}, 'include_resigned': False})
+        rows = data.get('user_list')
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise FeishuProviderFactError('FEISHU_PROVIDER_RESPONSE_INVALID', stage='contact')
+        # 邮箱不分大小写，飞书可能改写大小写后回填。
+        answered = {str(row.get('email') or row.get('mobile')).casefold(): row['user_id'] for row in rows if row.get('user_id')}
+        found.update({value: answered[value.casefold()] for values in asked.values() for value in values
+                      if value.casefold() in answered})
+    return UnionIdLookup(found, tuple(value for value in (*emails, *mobiles) if value not in found))
+
+
+# LLM: open_id 只能交给发出它的那个应用查；换成 union_id 后才能给另一个机器人用。
+# 函数用途: 用本机器人查出它的一个用户的 union_id，查不到时抛出带数字码的固定原因。
+def adapter_union_id_of(adapter, open_id):
+    data = _contact_data(adapter, 'GET', '/contact/v3/users/' + quote(open_id, safe='') + '?user_id_type=open_id', {})
+    user = data.get('user')
+    if not isinstance(user, dict) or not user.get('union_id'):
+        raise FeishuProviderFactError('FEISHU_PROVIDER_RESPONSE_INVALID', stage='contact')
+    return user['union_id']
 
 
 # LLM: 群与消息均是准确不透明 ID，编码后只访问单个资源；引用正文和 sender 不能变成 actor。

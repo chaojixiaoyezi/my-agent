@@ -21,6 +21,6 @@ _CHAT_REJECTIONS = frozenset({
 def recipient_rejection(target: str, code: int | None) -> bool:
     return type(code) is int and (
         code in _RECIPIENT_REJECTIONS
-        or target.startswith('ou_') and code in _USER_REJECTIONS
+        or target.startswith(('ou_', 'on_')) and code in _USER_REJECTIONS
         or target.startswith('oc_') and code in _CHAT_REJECTIONS
     )
