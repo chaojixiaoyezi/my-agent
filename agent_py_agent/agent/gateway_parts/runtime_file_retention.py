@@ -754,8 +754,6 @@ _INDEX = "terminal-segments.sqlite3"
 _SEGMENTS = ("archive", "segments")
 _SEGMENT = re.compile(r"(day|week)-\d{4}-\d{2}-\d{2}-[0-9a-f]{32}\.jsonl\Z")
 _COMMIT_PREFIX = b'{"published":'
-# 帧里正文之前的字段都在开头这一段内（文件名最长 255 字节）。
-_FRAME_HEAD_BYTES = 4096
 # 单个 Gateway 终态段的默认体积上限。
 _DEFAULT_BYTES = 50 * 1024 * 1024
 # 单个 Gateway 根可保留的待回收终态散件对数。
@@ -865,7 +863,7 @@ def _archived_rows(paths):
             continue
         with os.fdopen(open_readonly_file_beneath(paths.root, (*_SEGMENTS, segment)), "rb") as source:
             offset = 0
-            while head := source.readline(_FRAME_HEAD_BYTES):
+            while head := source.readline(DEFAULT_BUFFER_SIZE):  # 正文之前的字段不到一千字节，都在这一段里
                 part, length = head, len(head)
                 while not part.endswith(b"\n") and (part := source.readline(DEFAULT_BUFFER_SIZE)):
                     length += len(part)
