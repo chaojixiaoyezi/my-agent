@@ -31,6 +31,7 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 from agent_py_agent.agent.gateway_parts.standalone_sources import (
     StandaloneSourceUnproven,
+    check_standalone_sources,
     require_standalone_sources,
 )
 from agent_py_agent.cli import gateway_process
@@ -153,9 +154,12 @@ def test_state_above_shared_limit_reports_oversized_with_size(tmp_path, capsys):
         read_bytes_beneath(paths.root, ("gateway_state.json",), max_bytes=GATEWAY_STATE_MAX_BYTES)
     assert str(raised.value) == "managed file exceeds read limit"
     assert isinstance(raised.value, ValueError) and raised.value.observed_bytes == size
+    # 没有持锁证明的换代前核对照旧拒绝并报准确字节数；持锁启动已证明写者退出，留存原文件后照常启动。
+    with pytest.raises(StandaloneSourceUnproven, match=f"retirement_source_oversized：{size} 字节"):
+        check_standalone_sources(paths)
     with standalone_lifecycle_guard(paths.root) as lifecycle:
-        with pytest.raises(StandaloneSourceUnproven, match=f"retirement_source_oversized：{size} 字节"):
-            require_standalone_sources(paths, lifecycle)
+        assert require_standalone_sources(paths, lifecycle) is None
+    assert f"damaged_record_set_aside file={paths.state} bytes={size}" in capsys.readouterr().err
 
 
 def test_writer_refuses_payload_that_cannot_fit_and_keeps_readable_file(tmp_path, capsys):
