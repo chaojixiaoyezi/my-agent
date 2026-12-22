@@ -3,9 +3,12 @@ from __future__ import annotations
 """完整工具输入 Schema 的纯合同回归，不启动模型、网络或真实副作用。"""
 
 import json
+import re
+import time
 
 import pytest
 
+from agent_py_agent.agent.common import regex_process
 from agent_py_agent.agent.contracts.tool_input_schema import (
     normalize_tool_input,
     validate_tool_input,
@@ -449,3 +452,41 @@ def test_enum_branch_diagnostics_preserve_rejection_and_do_not_guess():
     for value in ({"action": "read"}, {"action": "read", "item": 1, "other": 1}, {}):
         issue, = validate_tool_input(value, schema).issues
         assert (issue.path, issue.keyword) == ("$", "oneOf")
+
+
+def _pattern_issue(pattern: str, value: str) -> dict | None:
+    schema = {"type": "object", "properties": {"title": {"type": "string", "pattern": pattern}}}
+    issues = validate_tool_input({"title": value}, schema).issues
+    return issues[0].to_dict() if issues else None
+
+
+def test_a_pattern_that_never_ends_is_refused_in_time_with_its_reason(monkeypatch):
+    """插件作者常写的格式遇到对不上的 60 个字符就算不完：不占住本进程，到时限按不符合处理并说明原因。"""
+    monkeypatch.setattr(regex_process, "_JUDGE_SECONDS", 1.0)
+    before = time.thread_time()
+
+    issue = _pattern_issue(r"^(\w+\s?)+$", "Report for the finance department of the northern region 2026!")
+
+    assert issue["keyword"] == "pattern" and "时限" in issue["details"]["reason"]
+    assert time.thread_time() - before < 0.5
+
+
+@pytest.mark.parametrize("pattern", [
+    r"^(\w+\s?)+$", r"^[\w.+-]+@[\w-]+\.[\w.-]+$", r"^(?:https?|ftp)://\S+$", r"\d{4}-\d\d", r"^[a-z_]+(\+[a-z_]+)*$",
+    r"^[a-z][a-z0-9_-]{0,7}$", r"^\d{4}-\d{2}$", r"^a.*z$", r"^[^/]+\.txt$", r"^\$\d+$", r"^x{2,3}y?$",
+])
+@pytest.mark.parametrize("value", [
+    "", "monthly report", "a@b.example", "https://x/y", "2026-12", "2026-12-22", "red+blue", "abc-1", "abcdefghi", "a\nz",
+    "a z", "notes.txt", "a/b.txt", "$42", "xx", "xxy", "中文 abc", "\ud800",
+])
+def test_a_pattern_means_the_same_wherever_it_is_judged(pattern, value):
+    assert (_pattern_issue(pattern, value) is None) == (re.search(pattern, value) is not None)
+
+
+@pytest.mark.parametrize("pattern", [
+    "^[0-9a-f]{64}$", "^cred_[0-9a-f]{32}$", r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$", r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+    "^[a-z0-9][a-z0-9._-]{0,63}$", r"^[A-Z][A-Z0-9_]{0,63}$",
+])
+def test_the_formats_of_our_own_tools_start_no_process(monkeypatch, pattern):
+    monkeypatch.setattr(regex_process, "RegexProcess", lambda _regex: pytest.fail("自己的格式不需要子进程"))
+    assert _pattern_issue(pattern, "!")["keyword"] == "pattern"

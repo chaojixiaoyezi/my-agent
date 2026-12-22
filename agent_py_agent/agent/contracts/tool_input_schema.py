@@ -14,6 +14,8 @@ from decimal import Decimal, InvalidOperation
 from itertools import islice
 from typing import Any
 
+from ..common.regex_process import finds_foreign_pattern
+
 _MAX_SCHEMA_DEPTH = 32
 # 工具参数校验最多报告的问题条数；超出截断，保持错误回执有界。
 _MAX_ISSUE_COUNT = 32
@@ -705,6 +707,11 @@ def _validate_array(
         )
 
 
+# 正则在时限内没有算完时，随 pattern 问题一起交给模型的说明。
+_PATTERN_NOT_JUDGED = {"reason": "这条格式要求没有在时限内判断完，按不符合处理。请换一个更短或更简单的值；"
+                                 "反复出现时，请工具的作者改写这条正则（重复的括号里不要再套重复）。"}
+
+
 # LLM: pattern 使用 JSON Schema 的搜索语义；Schema 自身正则错误按 pattern 约束失败处理。
 # 函数用途: 检查字符串长度和声明的正则格式。
 def _validate_string(
@@ -718,11 +725,11 @@ def _validate_string(
     if not isinstance(pattern, str):
         return
     try:
-        matched = re.search(pattern, value) is not None
+        matched = finds_foreign_pattern(pattern, value)
     except re.error:
         matched = False
     if not matched:
-        issues.append(ToolInputIssue("pattern", path, pattern, "string"))
+        issues.append(ToolInputIssue("pattern", path, pattern, "string", _PATTERN_NOT_JUDGED if matched is None else None))
 
 
 # LLM: Python bool 不得作为 number；NaN/Infinity 不属于合法 JSON 数字。
