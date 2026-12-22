@@ -30,6 +30,7 @@ from ..backends.errors import (
     is_provider_usage_limit_error,
 )
 from ..common.owner_write_errors import ToolWriteContextUnavailable
+from ..concurrency.daemon_executor import job_result
 from ..concurrency.interrupt import is_interrupted as is_interrupted
 from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_MS
 from ..io.sqlite_scope import sqlite_owner_lane
@@ -3201,7 +3202,7 @@ def _submit_observation_planning_repair(scheduler, after) -> None:
             return
         scheduler._gateway_observation_repair_future = None
         try:
-            future.result()
+            job_result(future)
         except Exception:
             _HEARTBEAT_LOGGER.warning("observation planning repair failed", exc_info=True)
         return  # 下一拍再竞争维护工位。
@@ -5045,7 +5046,7 @@ class _BackgroundSchedulerTickMixin:
                 return
             self._orphan_reclaim_future = None
             try:
-                self._orphan_reclaim_sweep = future.result()
+                self._orphan_reclaim_sweep = job_result(future)
             except Exception:
                 self._orphan_reclaim_sweep = None
                 _HEARTBEAT_LOGGER.warning("orphan reclaim scan failed", exc_info=True)
@@ -5234,7 +5235,7 @@ class _BackgroundSchedulerTickMixin:
             if not job.future.done():
                 return
             try:
-                receipt = job.future.result()
+                receipt = job_result(job.future)
                 if not receipt.complete and receipt.cursor is not None:
                     job.future = self._submit_wake_reconcile_discovery(context, receipt.cursor)
                     return
