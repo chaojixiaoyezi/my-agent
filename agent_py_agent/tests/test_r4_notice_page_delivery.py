@@ -292,3 +292,56 @@ def test_notice_page_delivery_accept_owner_catches_type_error():
     assert body['error_code'] == 'NOTICE_WAIT_OWNER_UNAVAILABLE'
     assert body['effect'] == 'not_started'
     assert 'TypeError' in body['message']
+
+
+@pytest.mark.parametrize('seconds', [25.0, 0])
+def test_change_seen_shortly_before_the_end_keeps_the_source_budget(tmp_path, seconds):
+    """长询最后一刻看到新消息、重读还在进行时到点：重读照样有一次来源预算，不能直接回 503；wait=0 不会多得一次。"""
+    from agent_py_agent.agent.gateway_parts.control_service import GatewayControlScope
+    from agent_py_agent.agent.gateway_parts.notice_page_delivery import (
+        NoticePage,
+        NoticePageDelivery,
+    )
+    from agent_py_agent.agent.gateway_parts.read_views import ReadView
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    options = {'after': 0, 'event_after': 0, 'event_stream_id': 'stream-a'}
+    messages, release, done = [], threading.Event(), threading.Semaphore(0)
+
+    class Watch:
+        source_key = (str(tmp_path), 1)
+
+        def read_stamp(self):
+            return len(messages)
+
+        def changed(self, stamp):
+            return stamp != 0
+
+    def build(_owner, _version):
+        if messages or not seconds:
+            release.wait()
+        page = {'ok': True, 'binding_state': 'confirmed', 'thread_id': 'thread-a', 'cursor': 0, 'event_cursor': 0,
+                'event_stream_id': 'stream-a', 'notices': list(messages), 'transcript_events': []}
+        return NoticePage.freeze(page, owner_id='local/main', watch=Watch(), options=options, binding=None)
+
+    owner, view = OwnerIdentity.local_main(), ReadView('conversation_status', refresh_interval_seconds=60.0, max_workers=2)
+    delivery = NoticePageDelivery(
+        scope=GatewayControlScope('alice', 'chat', 'conv'), owner_key='local/main', owner=owner, publication=None,
+        binding_version=None, resolve_binding=lambda _snap: (owner, 'local/main'), shared_refresh=lambda: None,
+        binding_view=view, view=view, build=build, seconds=seconds, source_timeout=2.0, hub=None,
+    )
+    delivery.start(lambda _future: done.release())
+    if seconds:
+        done.acquire()
+        assert delivery.changed({}) is False  # 首页没有新内容，停下来等
+        messages.append('new')
+    assert delivery.changed({}) is False  # 读取已经开始，还没读完
+    assert delivery.source_deadline(100.0) == (102.0 if seconds else None)
+    assert delivery.source_deadline(102.0) is None  # 预算只有一次
+    code, body = delivery.response(delivery.scope)
+    assert code == 503 and body['error_code'] == 'GATEWAY_HTTP_RESUME_UNAVAILABLE'
+    release.set()
+    done.acquire()
+    assert delivery.changed({}) is True
+    code, page = delivery.response(delivery.scope)
+    assert code == 200 and json.loads(page.payload)['notices'] == messages

@@ -66,6 +66,7 @@ class NoticePageDelivery:
         self._binding_entry = None
         self._view = view
         self._build = build
+        self._immediate = seconds <= 0
         self._waiting = seconds > 0
         self._source_timeout = source_timeout
         self._hub = hub
@@ -308,10 +309,10 @@ class NoticePageDelivery:
                      "message": f"本次通知归属无法核验（{reason}），请保留游标重新连接。", "effect": "not_started"}
 
     def source_deadline(self, now):
-        """原长询截止后仅给原读口留既有来源预算；不延长再次等事件的时间。"""
+        """长询到点时，不管一直没变化还是刚看到变化正在重读，都只再给一次来源预算；wait=0 的预算开头已给过，不再给。"""
         if self.awaiting_owner:
             return None
-        if not self._waiting or self._expired:
+        if self._immediate or self._expired:
             self.changed({})
             return None
         self._expired = True
