@@ -17,6 +17,7 @@ from ..user_space.admin_channel_identity import (
     list_admin_channel_identities,
 )
 from ..user_space.identity_store import lookup_provider_identity
+from .feishu_directory import Person, find_by_name
 from .feishu_mentions import normalize_mentions
 from .feishu_provider_facts import FeishuProviderFactError, _message, _provider
 
@@ -24,15 +25,6 @@ PERSON_NOT_FOUND = "FEISHU_NOTIFY_PERSON_NOT_FOUND"
 # 公司通讯录按姓名没有给出人时，各种情况对应的错误码；原因文字由通讯录给出。
 _DIRECTORY_CODES = {"none": PERSON_NOT_FOUND, "no_permission": "FEISHU_APP_PERMISSION_REQUIRED",
                     "syncing": "FEISHU_DIRECTORY_SYNCING", "unavailable": "FEISHU_PROVIDER_UNAVAILABLE"}
-
-
-@dataclass(frozen=True)
-class Person:
-    """一个可以用通知机器人找到的人；label 是给人看的称呼，例如“张三”或“尾号 1234”。"""
-
-    union_id: str = field(repr=False)
-    label: str
-    source: str
 
 
 @dataclass(frozen=True)
@@ -170,11 +162,9 @@ def _chat_members(agent) -> dict[str, str]:
     return {name: open_id for open_id, name in names.items() if counts[name] == 1}
 
 
-# LLM: 通讯录模块反过来用这里的 Person，所以在用到时才导入。它给的原因已经是中文，直接交给用户。
+# LLM: 通讯录给的原因已经是中文，直接交给用户。
 # 函数用途: 在公司通讯录里按姓名找一个人，找不到、同名、没权限、还在同步都说清楚。
 def _from_directory(agent, entry: PersonRef) -> Person | PersonProblem:
-    from .feishu_directory import find_by_name
-
     lookup = find_by_name(agent, entry.value)
     if lookup.status == "found":
         return _person(entry, lookup.people[0].union_id, lookup.people[0].label)
