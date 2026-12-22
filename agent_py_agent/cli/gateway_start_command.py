@@ -151,6 +151,30 @@ def _gateway_ready_budget_seconds(agent: object, requested: object) -> float:
     return explicit if explicit > 0 else fallback
 
 
+def set_aside_records_of_gone_gateway(paths) -> None:
+    """终端命令先试取生命周期锁。取得到就证明没有 Gateway 在运行，读不出或无法核验的记录由持锁者处理，不再挡住启动。
+
+    取不到说明确有服务在运行；旧多进程记录也不在这里放行。两种情况都原样留给随后的检查给出原因。
+    """
+    from ..agent.gateway_parts.standalone_lifecycle import (
+        StandaloneLifecycleUnavailable,
+        standalone_lifecycle_guard,
+    )
+    from ..agent.gateway_parts.standalone_sources import require_standalone_sources
+
+    if not paths.root.is_dir():
+        return
+    try:
+        # 与新进程同一次序：先占启动槽再取生命周期锁，正在启动的子进程只会短暂等待，不会误判为已有持锁者。
+        with daemon_control.gateway_start_slot(paths.pid) as inspect_slot, standalone_lifecycle_guard(paths.root) as lifecycle:
+            require_standalone_sources(paths, lifecycle)
+            running, _ = inspect_slot(lifecycle)
+            if running is None:
+                paths.pid.unlink(missing_ok=True)
+    except (StandaloneLifecycleUnavailable, daemon_control.GatewayStartUnverified):
+        return
+
+
 def _refuse_retired_gateway_replacement(paths) -> bool:
     """换代前只读原状态，保留旧服务的运行权和未结工作。"""
     from ..agent.gateway_parts.standalone_sources import (
@@ -187,6 +211,7 @@ def run_gateway_start(args, cli) -> int:
     args = frozen_gateway_arguments(args)
     agent = cli.make_lightweight_cli_agent_context(args, factory=cli.make_agent)
     paths = cli.gateway_paths(agent)
+    set_aside_records_of_gone_gateway(paths)
     if args.force and cli._refuse_retired_gateway_replacement(paths):
         return 2
     paths.root.mkdir(parents=True, exist_ok=True)

@@ -145,6 +145,7 @@ def test_count0_mp_source_refuses_before_agent_credentials_or_recovery(tmp_path,
 ])
 def test_public_cli_never_stops_a_retired_or_unknown_gateway(tmp_path, monkeypatch, capsys, operation, raw, code):
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 
     paths = gateway_paths_from_root(tmp_path / "gateway")
     paths.root.mkdir()
@@ -163,7 +164,9 @@ def test_public_cli_never_stops_a_retired_or_unknown_gateway(tmp_path, monkeypat
     for name in ("_write_gateway_stop_request", "terminate_pid", "safe_restart_from_cli", "cmd_gateway_stop", "_spawn_gateway_process"):
         monkeypatch.setattr(gateway_process, name, effects)
     cli = gateway_process.cmd_gateway_start if operation == "force_start" else gateway_process.cmd_gateway_restart
-    assert cli(Namespace(config=path, force=operation != "restart", timeout=1)) == 2
+    # 读不出的状态只有在确有服务持锁运行时才必须拒绝；锁空闲即证明没有服务，见 test_gateway_start_after_damaged_records。
+    with standalone_lifecycle_guard(paths.root):
+        assert cli(Namespace(config=path, force=operation != "restart", timeout=1)) == 2
     assert code in capsys.readouterr().err
     assert source.read_bytes() == before and paths.state.exists() is (raw is not None)
     effects.assert_not_called()

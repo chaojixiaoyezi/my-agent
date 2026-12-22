@@ -81,6 +81,31 @@ def test_reused_or_unprovable_pid_never_prevents_the_start(tmp_path, monkeypatch
     assert _start(tmp_path, monkeypatch, paths) == 19
 
 
+@pytest.mark.parametrize("operation", ["start", "force_start", "restart"])
+@pytest.mark.parametrize("damage", ["state", "pid", "pid_of_other_host"])
+def test_terminal_commands_start_too_when_no_gateway_holds_the_lifecycle(tmp_path, monkeypatch, operation, damage):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.root.mkdir()
+    if damage == "pid_of_other_host":
+        paths.pid.write_text(json.dumps({**build_process_identity(os.getppid()), "kind": "my-agent-gateway", "host_id": "old"}))
+    else:
+        getattr(paths, damage).write_bytes(b"")
+    config = tmp_path / "chosen.yaml"
+    config.write_text(f'model_backend: echo\nmy_agent_home: "{tmp_path / "home"}"\n')
+    started = []
+
+    def spawn(*_args, **_kwargs):
+        started.append(True)
+        raise InterruptedError("到达真实启动子进程的位置")
+
+    monkeypatch.setattr(gateway_process, "gateway_paths", lambda _: paths)
+    monkeypatch.setattr(gateway_process, "_spawn_gateway_process", spawn)
+    command = gateway_process.cmd_gateway_restart if operation == "restart" else gateway_process.cmd_gateway_start
+    with pytest.raises(InterruptedError):
+        command(Namespace(config=config, force=operation == "force_start", timeout=1, workspace_root=""))
+    assert started == [True]
+
+
 def test_live_start_of_another_process_is_still_respected(tmp_path, monkeypatch, capsys):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     paths.root.mkdir()

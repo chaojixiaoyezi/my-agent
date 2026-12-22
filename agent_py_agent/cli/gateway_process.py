@@ -185,6 +185,7 @@ from .gateway_start_command import (
     _spawn_gateway_process,
     _write_gateway_start_files,
     run_gateway_start,
+    set_aside_records_of_gone_gateway,
 )
 from .gateway_start_command import (
     _wait_for_gateway_start_ready as _wait_for_gateway_start_ready,
@@ -2343,6 +2344,7 @@ def cmd_gateway_restart(args) -> int:
     args = frozen_gateway_arguments(args)
     agent = make_lightweight_cli_agent_context(args, factory=make_agent)
     paths = gateway_paths(agent)
+    set_aside_records_of_gone_gateway(paths)
     if _refuse_retired_gateway_replacement(paths):
         return 2
     if getattr(args, "drain", False) is True and getattr(args, "force", False) is not True:
