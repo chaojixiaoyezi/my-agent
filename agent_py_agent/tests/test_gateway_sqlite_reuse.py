@@ -365,6 +365,9 @@ def test_scope_reclaims_own_oldest_idle_before_peer(home, peer, monkeypatch, iso
 
 def test_scope_uses_oldest_idle_across_pool_stacks(home, peer, monkeypatch, isolated_sqlite_cache):
     _cache_limit(monkeypatch, 3)
+    # 归还时刻用整秒逻辑钟：真实单调钟是小数，加 60 再减回来可能差一个舍入误差而不满 60 秒。
+    now = [1000.0]
+    monkeypatch.setattr(sqlite_pool, "_now", lambda: now[0])
     repo = RuntimeRepository(home / "runtime.db")
     warm = _warm_index(peer / "workspace")
     registry = sqlite_pool._REGISTRY
@@ -373,7 +376,9 @@ def test_scope_uses_oldest_idle_across_pool_stacks(home, peer, monkeypatch, isol
         with warm.connect():
             pass
         oldest = next(entry for entry in registry.entries[warm.path] if not entry.leased)
+        now[0] += 1
         cold = _warm_index(home / "workspace")
+        now[0] += 1
     assert registry.retire_idle(oldest.idle_since + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS, path=warm.path) == 1
     _cache_limit(monkeypatch, 2)
     with sqlite_connection_scope(True), repo._runtime_connection():
