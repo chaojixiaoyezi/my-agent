@@ -207,16 +207,19 @@ def _spelling(text: str) -> str:
 # 函数用途: 在通讯录里找写法完全一样的人，并写好找不到或有同名时的说明。
 def _match(db: sqlite3.Connection, text: str, whole_company: int) -> DirectoryLookup:
     namesakes: list[_Employee] = []
+    found: dict[str, _Employee] = {}
+    # “张三（研发部）”可能是研发部的张三，也可能有人的姓名就这么写；两种读法各有一个人时也要问，不能替用户挑。
     for name, department in _readings(text):
         called = _called(db, name)
-        people = [one for one in called if not department or one.works_in(department)]
-        if len(people) == 1:
-            return DirectoryLookup("found", (Person(people[0].union_id, people[0].name, "directory"),))
-        if people:
-            return DirectoryLookup("ambiguous", tuple(Person(one.union_id, one.label, "directory") for one in people), (
-                f"有 {len(people)} 个人叫这个名字：{_listed(people)}。请连部门一起写，例如“{people[0].label}”；"
-                "部门也一样或者看不到部门时，请给手机号或邮箱"))
+        found.update((one.union_id, one) for one in called if not department or one.works_in(department))
         namesakes = namesakes or called
+    people = list(found.values())
+    if len(people) == 1:
+        return DirectoryLookup("found", (Person(people[0].union_id, people[0].name, "directory"),))
+    if people:
+        return DirectoryLookup("ambiguous", tuple(Person(one.union_id, one.label, "directory") for one in people), (
+            f"有 {len(people)} 个人叫这个名字：{_listed(people)}。请连部门一起写，例如“{people[0].label}”；"
+            "部门也一样或者看不到部门时，请给手机号或邮箱"))
     if namesakes:
         reason = f"这个部门里没有叫这个名字的人。叫这个名字的有：{_listed(namesakes)}。请核对部门，或者给手机号、邮箱"
     else:

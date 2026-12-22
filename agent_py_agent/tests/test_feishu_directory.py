@@ -131,6 +131,18 @@ def test_name_english_name_and_nickname_count_and_case_spaces_and_bracket_width_
     assert find_by_name(asking_agent(tmp_path), written).people == (Person('on_leaf', '叶文', 'directory'),)
 
 
+def test_a_name_that_looks_like_a_name_with_its_department_is_never_picked_silently(tmp_path, company):
+    company.found(dict(company.departments), [*STAFF, employee('odd', '张三（研发部）', 'od-sale')])
+    agent = asking_agent(tmp_path)
+    choice = next(person for person in find_by_name(agent, '张三').people if person.union_id == 'on_zhang1')
+    # 研发部的张三和姓名就写成这样的另一个人，同一种写法指两个人：都列出来，请用户给手机号。
+    lookup = find_by_name(agent, choice.label)
+    assert lookup.status == 'ambiguous' and '手机号或邮箱' in lookup.reason
+    assert {person.union_id: person.label for person in lookup.people} == {
+        'on_zhang1': '张三（研发部）', 'on_odd': '张三（研发部）（市场、销售部）'}
+    assert find_by_name(agent, '张三（研发部）（市场、销售部）').people == (Person('on_odd', '张三（研发部）', 'directory'),)
+
+
 def test_people_with_one_name_are_told_apart_by_department(tmp_path, company):
     agent = asking_agent(tmp_path)
     lookup = find_by_name(agent, '张三')

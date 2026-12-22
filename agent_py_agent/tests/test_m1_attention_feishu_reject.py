@@ -111,7 +111,7 @@ def test_one_post_then_hold_until_next_owner_turn(tmp_path, monkeypatch, http, s
     key = job['job_id']
     health = SimpleNamespace(state='unhealthy')
     monkeypatch.setattr(agent.channel_registry, 'runtime_snapshot',
-                        lambda: [SimpleNamespace(name='feishu', health=health)])
+                        lambda: [SimpleNamespace(name='feishu', health=health, support='runtime_adapter')])
     _turn(agent, job)  # 已经发生、还没消费的旧请求不能解除随后出现的拒收。
     _queue(repo, job, event, now)
     _flush(agent, job, event, now)
