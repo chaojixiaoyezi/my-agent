@@ -162,6 +162,20 @@ def open_readonly_file_beneath(
         os.close(parent_fd)
 
 
+# LLM: 关闭任一同 inode 描述符会释放本进程对该文件的全部 POSIX 记录锁，SQLite 主库和 -shm 的身份只能这样核对。
+#   父目录逐段严格打开、叶子不跟随链接且须为普通单链接文件，与 open_readonly_file_beneath 打开前的条件相同。
+# 函数用途: 返回受管普通文件的元数据，不打开这个文件。
+def stat_regular_file_beneath(root: str | Path, relative_parts: tuple[str, ...]) -> os.stat_result:
+    _validate_relative_parts(relative_parts)
+    parent_fd = open_directory_beneath(root, relative_parts[:-1], require_dir_fd=True)
+    try:
+        observed = os.stat(relative_parts[-1], dir_fd=parent_fd, follow_symlinks=False)
+        _require_regular_leaf(parent_fd, relative_parts[-1], observed)
+        return observed
+    finally:
+        os.close(parent_fd)
+
+
 # LLM: 默认0保持原读链；显式snapshot仅strict原parent FD有限重读安全regular替换，硬路径错误不重读，预算仍限制每次实际读取。
 # 函数用途: 有界读取宿主管理的普通二进制文件，不跟随链接，也不创建目录。
 def read_bytes_beneath(
@@ -1190,6 +1204,29 @@ def _is_transient_unlinked_open_race(
     )
 
 
+# 函数用途: 拒绝链接、特殊文件和多链接叶子，并标出查找与取元数据之间的原子替换。
+def _require_regular_leaf(parent_fd: int, name: str, before: os.stat_result) -> None:
+    if stat.S_ISREG(before.st_mode) and int(before.st_nlink) == 1:
+        return
+    transient = False
+    # Linux 可能在路径查找后、复制 stat 元数据前完成原子替换。
+    if stat.S_ISREG(before.st_mode) and before.st_nlink == 0:
+        try:
+            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        # absent: 这个名字现在查不到，就没有“刚被原子替换”的证据，按普通拒绝上抛
+        except OSError:
+            pass
+        else:
+            transient = (
+                stat.S_ISREG(current.st_mode)
+                and current.st_nlink == 1
+                and not _same_identity(before, current)
+            )
+    error = NoFollowPathError("managed file is not a regular file", transient_open_race=transient)
+    error.unlinked_during_open = stat.S_ISREG(before.st_mode) and before.st_nlink == 0 and not transient
+    raise error
+
+
 # LLM: 只接受单链接普通文件；no-follow 与 inode 比较阻止替换，非阻塞打开避免预检后换成 FIFO 使线程卡住。
 #   打开与 fstat 之间若被同目录 os.replace 原子替换，原普通文件 inode 的 st_nlink 会降为 0，标记 transient_open_race=True。
 # 函数用途: 在已验证父目录中打开并复核最终文件，调用方负责关闭描述符。
@@ -1203,27 +1240,8 @@ def _openat_file(
             before = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             pass
-    if before is not None and (
-        stat.S_ISLNK(before.st_mode)
-        or not stat.S_ISREG(before.st_mode)
-        or int(before.st_nlink) != 1
-    ):
-        transient = False
-        # Linux 可能在路径查找后、复制 stat 元数据前完成原子替换。
-        if stat.S_ISREG(before.st_mode) and before.st_nlink == 0:
-            try:
-                current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            except OSError:
-                pass
-            else:
-                transient = (
-                    stat.S_ISREG(current.st_mode)
-                    and current.st_nlink == 1
-                    and not _same_identity(before, current)
-                )
-        error = NoFollowPathError("managed file is not a regular file", transient_open_race=transient)
-        error.unlinked_during_open = stat.S_ISREG(before.st_mode) and before.st_nlink == 0 and not transient
-        raise error
+    if before is not None:
+        _require_regular_leaf(parent_fd, name, before)
     descriptor = os.open(
         name,
         flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
@@ -1452,6 +1470,7 @@ __all__ = [
     "list_names_beneath",
     "open_directory_beneath",
     "open_readonly_file_beneath",
+    "stat_regular_file_beneath",
     "read_text_beneath",
     "read_bytes_beneath",
     "read_tail_snapshot_beneath",

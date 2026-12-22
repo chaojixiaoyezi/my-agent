@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sqlite3
 import time
+from contextlib import contextmanager
 
-from ..common.nofollow_fs import open_readonly_file_beneath
+from ..common.nofollow_fs import stat_regular_file_beneath
 from ..io.projection_read_error import ProjectionReadUnavailableError
+from ..io.sqlite_connection import sqlite_error_details
+from ..io.sqlite_probe import _opened_sqlite_header
 from ..runtime_db.operations import (
     AGENT_RUN_TERMINAL_STATUSES,
     ATTEMPT_STATUS_PENDING,
@@ -91,48 +93,34 @@ def _reject(reason, ref):
     raise StopInventoryBlocked(reason, "用原恢复入口收口该执行责任，再正常停止。", ref)
 
 
-# LLM: canonical根先nofollow打开并保原FD，原existing/ro连接不初始化或迁移；同一BEGIN事务读全行且锁忙即拒。
+# LLM: canonical根逐段nofollow只取库身份，原existing/ro连接不初始化或迁移；同一BEGIN事务读全行且锁忙即拒。
 # 函数用途: 读取一个owner的原运行库，验证身份/refs并返回结构摘要与native引用索引。
 def runtime_responsibility_snapshot(owner, *, prepare_read_facilities=False):
-    path = runtime_db_path(owner.home_dir)
-    try:
-        descriptor = open_readonly_file_beneath(owner.home_dir, (path.name,))
-    except FileNotFoundError:
+    origin = runtime_database_identity(owner)
+    if origin is None:
         return {"digest": None, "tasks": {}, "executions": {}}
     try:
-        origin = os.fstat(descriptor)
-        facilities = _sqlite_facilities(owner.home_dir, path.name, descriptor, prepare_read_facilities)
-        repo = RuntimeRepository(path, read_only=True, existing_only=True)
-        try:
-            with repo._runtime_connection(
-                deadline=check_inventory_deadline(), prepare_read_facilities=prepare_read_facilities,
-            ) as conn:
-                conn.execute("BEGIN")
-                # 准备读口只需实际打开原库并读取架构，不能用它签发责任摘要。
-                if prepare_read_facilities:
-                    conn.execute("PRAGMA schema_version").fetchone()
-                else:
-                    rows = {}
-                    for table, columns in _COLUMNS.items():
-                        check_inventory_deadline()
-                        cursor = conn.execute("SELECT " + columns + " FROM " + table)
-                        rows[table] = [dict(row) for row in _inventory_items(cursor)]
+        with runtime_inventory_connection(
+            owner, origin, deadline=check_inventory_deadline(), prepare_read_facilities=prepare_read_facilities,
+        ) as conn:
+            # 准备读口只需实际打开原库并读取架构，不能用它签发责任摘要。
+            if prepare_read_facilities:
+                conn.execute("PRAGMA schema_version").fetchone()
+            else:
+                rows = {}
+                for table, columns in _COLUMNS.items():
                     check_inventory_deadline()
-                    _validate_runtime_rows(rows, owner.owner_id)
-                _same_database(owner.home_dir, path.name, origin)
-        except (sqlite3.Error, TimeoutError, ProjectionReadUnavailableError) as exc:
-            # 读租期超时须由停机预算再次确认；其他投影拒绝不能借逾期改成可交接。
-            if not isinstance(exc, ProjectionReadUnavailableError) or exc.reason == "projection_read_deadline":
+                    cursor = conn.execute("SELECT " + columns + " FROM " + table)
+                    rows[table] = [dict(row) for row in _inventory_items(cursor)]
                 check_inventory_deadline()
-            raise
-        _same_database(owner.home_dir, path.name, origin)
-        latest = _sqlite_facilities(owner.home_dir, path.name, descriptor, False)
-        if prepare_read_facilities:
-            return None
-        if latest != facilities:
-            _reject("runtime_read_facilities_changed", path.name)
-    finally:
-        os.close(descriptor)
+                _validate_runtime_rows(rows, owner.owner_id)
+    except (sqlite3.Error, TimeoutError, ProjectionReadUnavailableError) as exc:
+        # 读租期超时须由停机预算再次确认；其他投影拒绝不能借逾期改成可交接。
+        if not isinstance(exc, ProjectionReadUnavailableError) or exc.reason == "projection_read_deadline":
+            check_inventory_deadline()
+        raise
+    if prepare_read_facilities:
+        return None
     for table in rows:
         rows[table].sort(key=responsibility_digest)
     tasks = {row["task_id"]: row for row in _inventory_items(rows["tasks"])}
@@ -146,40 +134,78 @@ def runtime_responsibility_snapshot(owner, *, prepare_read_facilities=False):
     return {"digest": responsibility_digest(rows), "tasks": tasks, "executions": executions}
 
 
-# LLM: WAL不可忽略或immutable读取；后继不创建缺失设施，只有真实停止writer先沿原ro API准备，设施不是业务证据。
-# 函数用途: 在SQLite连接前核准确辅助叶类型，缺sidecar时给正常0桥接动作，不跟链接或恢复journal。
-def _sqlite_facilities(root, name, descriptor, prepare):
+# LLM: 复核线程在已经接待用户的网关里跑遍全部 owner。这里再开关一次 runtime.db 或 -shm，本进程对它们的全部记录锁就没了：
+#   外部读者随后截短 -shm，网关读映射页即 SIGBUS（2026-12-22 线上）。库文件族只由 SQLite 打开和关闭，身份只比元数据，
+#   库头借这条连接自己的描述符读。链接、非普通文件、多链接和父链由元数据核对拒绝，属主由原只读连接核对。
+# 函数用途: 借原只读连接读一个 owner 的运行库，读前读后须是同一个库和同一组读设施。
+@contextmanager
+def runtime_inventory_connection(owner, origin, *, deadline=None, prepare_read_facilities=False):
+    path = runtime_db_path(owner.home_dir)
+    facilities = _sqlite_facilities(owner.home_dir, path.name)
+    if not prepare_read_facilities and (facilities["-wal"] is None) != (facilities["-shm"] is None):
+        # 只剩一半时 SQLite 一读就会补建另一半；后继不创建设施。
+        _reject("runtime_read_facilities_missing", path.name)
+    repo = RuntimeRepository(path, read_only=True, existing_only=True)
+    try:
+        with repo._runtime_connection(deadline=deadline, prepare_read_facilities=prepare_read_facilities) as conn:
+            _same_database(owner, origin)
+            header = _opened_sqlite_header(path)
+            if header[:16] != b"SQLite format 3\x00":
+                _reject("runtime_database_header_invalid", path.name)
+            if not prepare_read_facilities:
+                _require_wal_facilities(header, facilities, path.name)
+            conn.execute("BEGIN")
+            yield conn
+            _same_database(owner, origin)
+    except sqlite3.DatabaseError as exc:
+        if sqlite_error_details(exc)["sqlite_primary_code"] == sqlite3.SQLITE_NOTADB:
+            _reject("runtime_database_header_invalid", path.name)
+        raise
+    _same_database(owner, origin)
+    latest = _sqlite_facilities(owner.home_dir, path.name)
+    _require_wal_facilities(header, latest, path.name)
+    if not prepare_read_facilities and latest != facilities:
+        _reject("runtime_read_facilities_changed", path.name)
+
+
+# 函数用途: 取一个 owner 当前运行库文件的身份；从未建库返回 None。
+def runtime_database_identity(owner):
+    try:
+        info = stat_regular_file_beneath(owner.home_dir, (runtime_db_path(owner.home_dir).name,))
+    # absent: 从未建过运行库的 owner 没有任何执行责任，缺库就是完整答案
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+# LLM: 只有真实停止writer先沿原ro API准备，设施不是业务证据；不跟链接，也不恢复journal。
+# 函数用途: 核准确辅助叶类型并记下身份，遗留回滚日志给正常恢复动作。
+def _sqlite_facilities(root, name):
     found = {}
     for suffix in ("-wal", "-shm", "-journal"):
         try:
-            current = open_readonly_file_beneath(root, (name + suffix,))
+            info = stat_regular_file_beneath(root, (name + suffix,))
         except FileNotFoundError:
             found[suffix] = None
         else:
-            info = os.fstat(current)
             found[suffix] = (info.st_dev, info.st_ino)
-            os.close(current)
     if found["-journal"]:
         _reject("runtime_journal_requires_original_recovery", name + "-journal")
-    os.lseek(descriptor, 0, os.SEEK_SET)
-    header = os.read(descriptor, 100)
-    if header[:16] != b"SQLite format 3\x00":
-        _reject("runtime_database_header_invalid", name)
-    if header[18:20] == b"\x02\x02" and not prepare and not (found["-wal"] and found["-shm"]):
-        _reject("runtime_read_facilities_missing", name)
     return found
 
 
-# LLM: 同一原库路径首末须仍是最初FD的实例；不只看SQLite逻辑内容而忽略路径被换。
+# LLM: WAL不可忽略；后继不创建缺失设施。
+# 函数用途: 库头写明 WAL 时要求 -wal 与 -shm 都在。
+def _require_wal_facilities(header, facilities, name):
+    if header[18:20] == b"\x02\x02" and not (facilities["-wal"] and facilities["-shm"]):
+        _reject("runtime_read_facilities_missing", name)
+
+
+# LLM: 同一原库路径首末须仍是最初那个文件；连接打开期间 SQLite 自己的描述符占着 inode，号码不会被复用。
 # 函数用途: 拒绝数据库inode、父链或叶类型在只读期间变化。
-def _same_database(root, name, origin):
-    current = open_readonly_file_beneath(root, (name,))
-    try:
-        info = os.fstat(current)
-        if (info.st_dev, info.st_ino) != (origin.st_dev, origin.st_ino):
-            _reject("runtime_source_changed", name)
-    finally:
-        os.close(current)
+def _same_database(owner, origin):
+    if runtime_database_identity(owner) != origin:
+        _reject("runtime_source_changed", runtime_db_path(owner.home_dir).name)
 
 
 # LLM: task/run只收原created/legacy空串及原终态常量，未知协议拒；已知非终态不等于物理busy，仍核实际attempt/op/lock/refs。
