@@ -19,6 +19,8 @@ from typing import Any
 from ..conversation.channels import ChannelTargetDecision, DeliveryContext
 
 _LOGGER = logging.getLogger(__name__)
+# 通知机器人的出站通道名：另一个对更多人开放的飞书机器人，只发不收，配好凭据才注册。
+NOTIFY_CHANNEL = "feishu_notify"
 AdapterFactory = Callable[[], Any | None]
 TargetValidator = Callable[[str, object], ChannelTargetDecision]
 RuntimeHealthProvider = Callable[[], Mapping[str, object]]
@@ -149,6 +151,8 @@ class ChannelCapabilities:
     provider_idempotency_window_seconds: float = field(default=0.0, kw_only=True)
     component_receipts: bool = field(default=False, kw_only=True)
     reply_policy: bool = field(default=False, kw_only=True)
+    # 本通道能做的加急方式（channels.URGENT_KINDS 的子集）；空表示不支持加急。
+    urgent: tuple[str, ...] = field(default=(), kw_only=True)
 
 
 # LLM: health 是 adapter 生命周期/探针写入的结构化事实；configured、binding 不能隐式升级它。

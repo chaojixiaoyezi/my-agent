@@ -278,6 +278,42 @@ class DeliveryContext:
     hold_recipient_rejection: bool = field(default=False, kw_only=True)
 
 
+# 加急方式：应用内、短信、电话。元组顺序就是调用顺序，由轻到重。
+URGENT_KINDS = ("app", "sms", "phone")
+
+# 提供方拒绝加急时给用户看的原因；没列出的码只报数字，不猜原因。
+_URGENT_REASONS = {
+    230001: "收件人无效",
+    230002: "机器人不在这个群里",
+    230006: "飞书应用没有开启机器人能力",
+    230012: "只能加急机器人自己发的消息",
+    230013: "对方不在机器人的可用范围内，或已离职",
+    230023: "对方未读的加急消息已超过 200 条",
+    230024: "公司的加急额度用完了",
+    230027: "飞书应用没有开通这种加急的权限，或这是外部群",
+    230052: "飞书不允许加急这条消息",
+    230098: "这条消息被折叠了，不能加急",
+    230110: "消息已被删除",
+    232009: "群已解散",
+}
+
+
+# 函数用途: 把提供方的加急拒绝码写成一句人话。
+def urgent_reason_text(code: int | None) -> str:
+    return _URGENT_REASONS.get(code) or (f"飞书返回错误码 {code}" if code is not None else "飞书没有答复")
+
+
+# LLM: 加急没有提供方幂等键，同一条消息每种方式最多调用一次；unknown 表示已调用但没有答复，永不重复。
+# 类用途: 记录一条已发消息的一种加急方式的结果，不影响消息本身是否送达。
+@dataclass(frozen=True)
+class UrgentOutcome:
+    kind: str
+    status: str  # confirmed / rejected / unknown / unsupported / not_sent
+    provider_code: int | None = None
+    reason: str = ""
+    invalid_people: tuple[str, ...] = ()
+
+
 # LLM: 回复信封只描述用户可见正文与已校验附件，不携带收件人；路由权威必须留在 DeliveryContext。
 # 类用途: 用一个通道无关的结构承载普通最终回复、主动消息和附件。
 @dataclass(frozen=True)
@@ -287,6 +323,10 @@ class ReplyEnvelope:
     format: str = "markdown"
     # 由工具结果、观察事件或任务账本提供的逻辑引用；DeliveryService 只搬运，不从正文提取。
     evidence_refs: tuple[str, ...] = ()
+    # 消息送达后再加急的方式（URGENT_KINDS 的子集）；只由工具参数或任务设置给出，不从正文推断。
+    urgent: tuple[str, ...] = ()
+    # 群消息里要加急的人（提供方用户编号）；私聊留空，就是收件人本人。
+    urgent_people: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -322,6 +362,7 @@ class DeliveryReceipt:
     phase: str = field(default="", kw_only=True)
     effect_outcome: str = field(default="", kw_only=True)
     provider_code: str | int | None = field(default=None, kw_only=True)
+    urgent: tuple[UrgentOutcome, ...] = field(default=(), kw_only=True)
 
 
 # LLM: 后台会话运行时只依赖这一最小投递协议，不能反向依赖网关或某个 provider 实现。
@@ -426,6 +467,9 @@ __all__ = [
     "FakeDeliveryAdapter",
     "FakeDeliveryService",
     "ReplyEnvelope",
+    "URGENT_KINDS",
+    "UrgentOutcome",
+    "urgent_reason_text",
     "LOCAL_PRIVATE_CHANNELS",
     "UserReplyProjection",
     "leads_with_internal_signal",

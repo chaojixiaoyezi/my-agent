@@ -2227,6 +2227,31 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "tunable_validate": _non_empty_text,
         },
     )
+    # 通知机器人：另一个飞书应用，通常对全员开放。agent 用它给自己可用范围以外的人发通知和加急；它不接收消息。
+    feishu_notify_app_id: str = field(
+        default="",
+        metadata={
+            "secret_ref": True,
+            "deployment": True,
+            "cli_deployment_write": True,
+            "tunable_description": '通知机器人的飞书 App ID（用它给全员发通知和加急）',
+            "tunable_validate": _non_empty_text,
+        },
+    )
+    feishu_notify_app_secret: str = field(
+        default="",
+        metadata={
+            "secret_ref": True,
+            "deployment": True,
+            "cli_deployment_write": True,
+            "tunable_description": '通知机器人的飞书 App Secret（写入时不回显明文）',
+            "tunable_validate": _non_empty_text,
+        },
+    )
+    # 谁可以让 agent 用通知机器人找别人：admin=管理员，all=所有能用 agent 的人，或 agent 用户的 open_id。
+    feishu_notify_allowed_users: list[str] = field(
+        default_factory=lambda: ["admin"], metadata={"deployment": True, "security_boundary": True},
+    )
     feishu_verification_token: str = field(
         default="",
         metadata={

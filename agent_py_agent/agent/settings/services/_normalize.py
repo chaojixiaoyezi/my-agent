@@ -350,7 +350,8 @@ class AdapterFieldsService:
             if warn:
                 warnings.append(warn)
 
-        for key in ("feishu_app_id", "feishu_app_secret", "feishu_verification_token", "feishu_encrypt_key"):
+        for key in ("feishu_app_id", "feishu_app_secret", "feishu_notify_app_id", "feishu_notify_app_secret",
+                    "feishu_verification_token", "feishu_encrypt_key"):
             out[key] = _string_config_value(out.get(key, defaults.feishu_app_id if key == "feishu_app_id" else ""))
 
         v, w = CoercionService.coerce_int(
