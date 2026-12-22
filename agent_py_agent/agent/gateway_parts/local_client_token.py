@@ -145,11 +145,10 @@ def ensure_local_client_credential(data_root: str | Path) -> str:
 def _ensure_credential_locked(data_root: str | Path) -> str:
     try:
         return load_local_client_credential(data_root)
-    except _DamagedLocalClientCredential:
-        _LOGGER.warning("LOCAL_CLIENT_CREDENTIAL_REPLACED 本机客户端凭据文件内容残缺，已换成新的")
     except LocalClientCredentialError as exc:
-        if exc.reason_code != "LOCAL_CLIENT_CREDENTIAL_MISSING":
+        if exc.reason_code != "LOCAL_CLIENT_CREDENTIAL_MISSING" and not isinstance(exc, _DamagedLocalClientCredential):
             raise
+        _LOGGER.warning("LOCAL_CLIENT_CREDENTIAL_CREATED reason=%s 本机客户端凭据缺失或内容残缺，已写入新的", exc.reason_code)
     token = secrets.token_urlsafe(LOCAL_CLIENT_CREDENTIAL_ENTROPY_BYTES)
     write_text_atomic_beneath(data_root, _LOCAL_CLIENT_CREDENTIAL_PARTS, token + "\n")
     return load_local_client_credential(data_root)
