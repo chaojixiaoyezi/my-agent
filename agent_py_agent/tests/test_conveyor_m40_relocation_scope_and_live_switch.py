@@ -20,6 +20,7 @@ from agent_py_agent.agent.memory_store.retention_scan import read_live_extractio
 from agent_py_agent.agent.memory_store.user_profile_dream import run_user_profile_dream_if_due
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
 from agent_py_agent.agent.user_space.home_doctor import build_home_doctor_report
+from agent_py_agent.tests.support.slice_clock import product_clock  # noqa: F401
 from agent_py_agent.tests.test_mem_wave1_s4_bounded_reads_retention import (
     _NOW,
     _ROWS,
@@ -33,6 +34,9 @@ from agent_py_agent.tests.test_nw3_w9_user_profile_dream_and_agents_receipt impo
     _make_repo,
     persona_entry_id,
 )
+
+# 每片扫描的毫秒额度改看逻辑钟：本文件看的是归属和开关，机器慢时一片不该自己用完额度。
+pytestmark = pytest.mark.usefixtures("product_clock")
 
 
 def _recall(store, query, thread_id="thread-a"):

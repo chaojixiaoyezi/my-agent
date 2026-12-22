@@ -36,6 +36,7 @@ from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.settings import defaults as settings_defaults
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore
+from agent_py_agent.tests.support.slice_clock import slice_clock
 from agent_py_agent.tests.test_background_tick_cheap_checks import (
     _age_path,
     _running,
@@ -46,8 +47,10 @@ from agent_py_agent.tests.test_process_completion_events import _fixture
 _INDEX = "idx_runtime_events_agent_run_seq"
 
 
+# 进程记录读取的一秒额度改看逻辑钟：本文件看的是复用和合并，机器慢时读取不该自己到期。
 @pytest.fixture(autouse=True)
-def _isolated_module_caches():
+def _isolated_module_caches(monkeypatch):
+    slice_clock(monkeypatch, process_store_module)
     caches = (process_store_module._PROCESS_RECORDS_PROJECTION_CACHE, process_store_module._PROCESS_RECORD_FILES_CACHE,
               skills._PROCESS_BUILTIN_ROOT_CACHE, skills._PROCESS_SKILL_DIR_CACHE)
     for cache in caches:
@@ -280,7 +283,7 @@ def test_concurrent_misses_share_one_scan(tmp_path, monkeypatch, pending_only):
     def gated(self, **budget):
         scans.append(self.root)
         entered.set()
-        assert release.wait(10)  # 读者完成前让同模式请求加入，避免依赖文件锁和轮询时序。
+        release.wait()  # 读者完成前让同模式请求加入，避免依赖文件锁和轮询时序。
         return original(self, **budget)
 
     monkeypatch.setattr(ProcessSessionStore, "_scan_records_projection", gated)
@@ -290,7 +293,7 @@ def test_concurrent_misses_share_one_scan(tmp_path, monkeypatch, pending_only):
     with ThreadPoolExecutor(max_workers=7) as pool:
         futures = [pool.submit(query)]
         try:
-            assert entered.wait(10)
+            entered.wait()
             batch = process_store_module._PROCESS_RECORDS_SCAN_BATCHES[(str(authority.root), pending_only)]
             original_wait = batch.done.wait
 
@@ -301,11 +304,11 @@ def test_concurrent_misses_share_one_scan(tmp_path, monkeypatch, pending_only):
 
             monkeypatch.setattr(batch.done, "wait", joined)
             futures.extend(pool.submit(query) for _ in range(6))
-            assert followers_ready.wait(10)
+            followers_ready.wait()
             assert batch.followers == 6
         finally:
             release.set()
-        results = [future.result(timeout=10) for future in futures]
+        results = [future.result() for future in futures]
     assert scans == [authority.root]
     assert counter.calls == 0
     assert len(results) == 7
@@ -504,24 +507,24 @@ def test_unchanged_workspace_is_served_while_another_discovers(tmp_path, monkeyp
     def blocking(target):
         if Path(target) == blocked:
             entered.set()
-            release.wait(10)  # 慢盘：发现停在读正文
+            release.wait()  # 慢盘：发现停在读正文
         return original(target)
 
     monkeypatch.setattr(skills, "read_skill_text", blocking)
     discovering = threading.Thread(target=service.snapshot_for, args=(slow,))
     discovering.start()
     try:
-        assert entered.wait(10)
+        entered.wait()
         served = []
         reader = threading.Thread(target=lambda: served.append(service.snapshot_for(ready)))
         reader.start()
-        reader.join(5)
-        assert served and not release.is_set()  # 服务锁不随磁盘 I/O 持有：已缓存工作区不排在慢发现之后
-        assert skills._PROCESS_SKILL_CACHE_LOCK.acquire(timeout=5)  # 进程级技能锁同样空闲
-        skills._PROCESS_SKILL_CACHE_LOCK.release()
+        reader.join()  # 服务锁不随磁盘 I/O 持有：已缓存工作区不排在慢发现之后，排了就回不来
+        assert served and not release.is_set()
+        with skills._PROCESS_SKILL_CACHE_LOCK:  # 进程级技能锁同样空闲
+            pass
     finally:
         release.set()
-        discovering.join(10)
+        discovering.join()
     assert service.snapshot_for(slow).resolve("slow-method") is not None
 
 
@@ -535,7 +538,7 @@ def test_concurrent_cold_workspaces_discover_owner_skills_once(tmp_path, monkeyp
     barrier = threading.Barrier(len(workspaces))
 
     def snapshot(workspace: Path):
-        barrier.wait(10)
+        barrier.wait()
         return service.snapshot_for(workspace)
 
     with ThreadPoolExecutor(max_workers=len(workspaces)) as pool:

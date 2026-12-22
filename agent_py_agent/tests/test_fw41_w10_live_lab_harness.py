@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.settings import load_config
+from agent_py_agent.agent.tooling import process_session_store
+from agent_py_agent.tests.support.slice_clock import slice_clock
 from scripts.live_lab.compact_observations import (
     LiveLabIsolationError,
     aggregate_usage_records,
@@ -34,6 +36,12 @@ from scripts.live_lab.main_agent_compact_stress import (
 from scripts.live_lab.reporter import LabReporter
 from scripts.live_lab.runner import LabRunner, LiveLabError, _isolated_subprocess_env
 from scripts.live_lab.session import LabSessionManager
+
+
+# 进程清点读取的一秒额度改看逻辑钟：本文件看的是清点结论，机器慢时读取不该自己到期。
+@pytest.fixture(autouse=True)
+def _census_reads_do_not_expire(monkeypatch):
+    slice_clock(monkeypatch, process_session_store)
 
 
 def _make_args(tmp_path: Path, *, run_id: str = "w10-test", suite: str = "smoke", timeout: int = 120) -> SimpleNamespace:
