@@ -12,7 +12,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ..io.sqlite_probe import _opened_sqlite_header
-from ..io.sqlite_scope import scoped_connection, sqlite_connection_factory
+from ..io.sqlite_scope import (
+    ensure_private_sqlite_birth,
+    scoped_connection,
+    sqlite_connection_factory,
+)
 from .projection_sqlite import close_failed_factory
 
 
@@ -40,14 +44,10 @@ class CheckpointOffsetStore:
             except FileNotFoundError:
                 if self.existing_only or not write:
                     raise
-                try:
-                    descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                except FileExistsError:
+                if not ensure_private_sqlite_birth(self.path):
                     info = self.path.lstat()
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                         raise OSError('untrusted checkpoint offset projection') from None
-                else:
-                    os.close(descriptor)
             else:
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     raise OSError('untrusted checkpoint offset projection')

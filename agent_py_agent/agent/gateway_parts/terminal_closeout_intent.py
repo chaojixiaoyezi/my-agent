@@ -1,18 +1,20 @@
 """保存 worker 已得到的原终答，供原 processing 恢复器在原 T 内核实并结清。"""
 from __future__ import annotations
 
-import errno
 import hashlib
 import json
 import os
 import secrets
-import sys
 from contextlib import contextmanager
-from functools import lru_cache
 from threading import Lock
 
 from ..common.json_io import write_private_json_file_atomic_unlocked
-from ..common.nofollow_fs import _openat_file, open_directory_beneath, read_bytes_beneath
+from ..common.nofollow_fs import (
+    _openat_file,
+    open_directory_beneath,
+    publish_exclusive,
+    read_bytes_beneath,
+)
 from ..io.verified_read_cache import registry_directory_key
 from ..runtime_errors import DataCorruptionError
 from .io import read_json_snapshot, validated_gateway_request_fingerprint
@@ -96,7 +98,8 @@ def _publish_once(paths, path, record):
         finally:
             os.close(descriptor)
         try:
-            _publish_exclusive(directory, temporary, path.name)
+            # 原子拒绝覆盖，不让严格快照读取器观察到临时双链接。
+            publish_exclusive(temporary, path.name, directory=directory)
         except FileExistsError:
             _require_same_record(paths, path, record)
         os.fsync(directory)
@@ -127,39 +130,6 @@ def _write_complete_intent(descriptor, content):
             raise OSError("terminal closeout intent short write")
         remaining = remaining[count:]
     os.fsync(descriptor)
-
-
-@lru_cache(maxsize=1)
-def _linux_rename_noreplace():
-    import ctypes
-
-    rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
-    if rename is None:
-        raise OSError(errno.ENOTSUP, "terminal closeout requires atomic no-replace publication")
-    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-    rename.restype = ctypes.c_int
-    return rename
-
-
-def _publish_exclusive(directory, temporary, destination):
-    import ctypes
-
-    if sys.platform == "darwin":
-        rename = ctypes.CDLL(None, use_errno=True).renameatx_np
-        rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-        rename.restype = ctypes.c_int
-        flags = 4  # RENAME_EXCL
-    elif sys.platform.startswith("linux"):
-        rename = _linux_rename_noreplace()
-        flags = 1  # RENAME_NOREPLACE
-    else:
-        os.link(temporary, destination, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
-        return
-
-    # 原子拒绝覆盖，不让严格快照读取器观察到临时双链接。
-    if rename(directory, os.fsencode(temporary), directory, os.fsencode(destination), flags) != 0:
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code), destination)
 
 
 def _require_same_record(paths, path, record):

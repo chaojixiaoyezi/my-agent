@@ -13,6 +13,7 @@ import errno
 import os
 import secrets
 import stat
+import sys
 from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from ctypes import wintypes
@@ -1447,6 +1448,46 @@ def _write_chunks_portable(
         temporary.unlink(missing_ok=True)
 
 
+# 各平台"目标已存在即失败"的改名调用：函数名、标志位、代表当前目录的描述符。其它平台没有这个调用。
+_EXCLUSIVE_RENAMES = {"darwin": ("renameatx_np", 4, -2), "linux": ("renameat2", 1, -100)}
+# 文件系统（如部分网络盘）不支持这个标志时的错误号。
+_EXCLUSIVE_RENAME_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOSYS, errno.ENOTSUP})
+
+
+# LLM: 只加载一次本机函数；没有时返回 None，由 publish_exclusive 改用硬链接。
+# 函数用途: 取得本机的无覆盖改名函数、标志位和代表当前目录的描述符。
+@lru_cache(maxsize=1)
+def _exclusive_rename():
+    if sys.platform not in _EXCLUSIVE_RENAMES:
+        return None
+    name, flag, here = _EXCLUSIVE_RENAMES[sys.platform]
+    call = getattr(ctypes.CDLL(None, use_errno=True), name, None)  # absent: 旧 libc 没有这个函数，改用硬链接发表
+    if call is None:
+        return None
+    call.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    call.restype = ctypes.c_int
+    return call, flag, here
+
+
+# LLM: 正式名字从出现起就是完整文件，且只有一个链接：并发的打开者都按单链接核对，硬链接发表到删掉临时名之间的双链接
+#   会被它们当成不可信文件拒绝。只有平台或文件系统没有无覆盖改名时才退回硬链接。目标已存在抛 FileExistsError，绝不覆盖。
+#   成功后临时名已经不在；失败时临时名原样留着，由调用方删除。
+# 函数用途: 把同目录里写好的临时文件以正式名字发表；directory 是两个名字所在目录的描述符，为空时按路径。
+def publish_exclusive(source: str | Path, target: str | Path, *, directory: int | None = None) -> None:
+    rename = _exclusive_rename()
+    if rename is not None:
+        call, flag, here = rename
+        parent = here if directory is None else directory
+        if call(parent, os.fsencode(source), parent, os.fsencode(target), flag) == 0:
+            return
+        code = ctypes.get_errno()
+        if code not in _EXCLUSIVE_RENAME_UNSUPPORTED:
+            raise OSError(code, os.strerror(code), os.fspath(target))
+    parents = {} if directory is None else {"src_dir_fd": directory, "dst_dir_fd": directory}
+    os.link(source, target, follow_symlinks=False, **parents)
+    os.unlink(source, dir_fd=directory)
+
+
 def _supports_dir_fd() -> bool:
     """返回当前解释器支持安全逐段目录调用的能力。"""
     return _DIR_FD_SUPPORTED
@@ -1475,6 +1516,7 @@ __all__ = [
     "list_names_beneath",
     "open_directory_beneath",
     "open_readonly_file_beneath",
+    "publish_exclusive",
     "stat_regular_file_beneath",
     "stat_regular_leaf",
     "read_text_beneath",

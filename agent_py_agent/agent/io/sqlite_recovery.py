@@ -20,7 +20,11 @@ from ..runtime_db.recovery_guard import (
     runtime_db_recovery_pending,
 )
 from ..runtime_db.schema import runtime_db_identity
-from .sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
+from .sqlite_probe import (
+    _require_no_local_database_handles,
+    require_plain_sqlite_files,
+    sqlite_connections_locked_out,
+)
 
 
 def _inventory(conn):
@@ -172,6 +176,8 @@ def recover_sqlite_database(path: Path, *, automatic: bool = False, rebuild_proj
                         if not callable(rebuild_projection) or not rebuild_projection():
                             raise ValueError('sqlite_projection_canonical_sources_unverified')
                     if current_identity == tuple(state.get('candidate_identity', ())):
+                        # EX 已推迟新的连接；先确认没有更早打开、不经代次门的读者，摘要关描述符时才碰不到它的锁。
+                        _require_no_local_database_handles(db)
                         if salvage._file_digest(db) != state['candidate_digest']:
                             raise ValueError('sqlite_published_candidate_changed')
                     return salvage._publish_candidate(db, state)

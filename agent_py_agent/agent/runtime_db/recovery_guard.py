@@ -9,7 +9,7 @@ import sqlite3
 import stat
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from contextlib import AbstractContextManager as ContextManager
 from contextlib import contextmanager, nullcontext
@@ -30,6 +30,10 @@ _CONNECTIONS = threading.local()
 _HELD_CONNECTIONS = {}
 _HELD_FEED = GaugeFeed()
 _HELD_LOCK = threading.Lock()
+# 本进程正被某个线程独占的库 -> (进程号, 线程)：代次锁 EX 或换库门。代次锁只排除取了 SH 的连接，不取 SH 的短连接在
+#   打开前查这张表；下一张是它们正在打开、还没进描述符表的条数。两张表都在 _HELD_LOCK 下改，两边至少一方看得见对方。
+_EXCLUSIVE_PATHS: dict[Path, tuple[int, threading.Thread]] = {}
+_UNGATED_OPENINGS: Counter[Path] = Counter()
 # S3-11a：跨线程停放的受守护连接，键为 (库绝对路径, 是否只读, 开启方标签)，值为后进先出的登记记录列表。
 #   停放中的记录不属于任何线程（不在任何线程的 _CONNECTIONS 里），仍留在 _HELD_CONNECTIONS 里按闲置计入 /status。
 _PARKED = OrderedDict()
@@ -102,8 +106,10 @@ def _parked_pop_path_locked(path: Path) -> list:
 def _after_fork():
     global _HELD_FEED, _HELD_LOCK, _PARKED, _PARKED_BY_PATH, _PARKED_PATH_COUNTS
     global _PARKED_LRU, _PARKED_LOCK, _UNCLOSED_PARKED, _UNCLOSED_RETIREMENT_CURSOR
+    global _EXCLUSIVE_PATHS, _UNGATED_OPENINGS
     _HELD_LOCK = threading.Lock()
     _HELD_FEED = GaugeFeed()
+    _EXCLUSIVE_PATHS, _UNGATED_OPENINGS = {}, Counter()
     _INHERITED_PARKED.extend((_PARKED, _UNCLOSED_PARKED))
     _PARKED, _PARKED_LRU, _UNCLOSED_PARKED = OrderedDict(), OrderedDict(), []
     _PARKED_BY_PATH, _PARKED_PATH_COUNTS = {}, {}
@@ -420,6 +426,52 @@ def runtime_db_exclusive_owned(path):
                 (_path(path), (os.getpid(), threading.current_thread())))
 
 
+# LLM: 独占方接着会用普通描述符读、搬走或替换库文件。同进程里任何新连接都会从它手里拿走 SQLite 锁，它关描述符又会把
+#   那条连接的锁一起放掉，所以独占期间别的线程不经代次门的打开一律推迟。同一线程嵌套（EX 里再进换库门）由最外层注销。
+# 函数用途: 登记当前线程独占一个库。
+@contextmanager
+def ungated_openings_refused(path):
+    path, owner = _path(path), (os.getpid(), threading.current_thread())
+    with _HELD_LOCK:
+        holder = _EXCLUSIVE_PATHS.setdefault(path, owner)
+        outermost = holder is owner
+    if holder != owner:
+        raise RuntimeDatabaseDeferred("generation_busy")
+    try:
+        yield
+    finally:
+        if outermost:
+            with _HELD_LOCK:
+                _EXCLUSIVE_PATHS.pop(path, None)
+
+
+# LLM: 只包物理打开这一步：打开后连接已在本进程描述符表里，换库门按 inode 看得见它。
+# 函数用途: 不经代次门打开一条连接；别的线程正独占这个库时推迟，由调用方按库忙处理。
+@contextmanager
+def ungated_opening(path):
+    path, owner = _path(path), (os.getpid(), threading.current_thread())
+    with _HELD_LOCK:
+        refused = _EXCLUSIVE_PATHS.get(path, owner) != owner
+        if not refused:
+            _UNGATED_OPENINGS[path] += 1
+    if refused:
+        raise RuntimeDatabaseDeferred("generation_busy", effect_scope="database_connection_admission",
+                                      effect_outcome="not_started")
+    try:
+        yield
+    finally:
+        with _HELD_LOCK:
+            _UNGATED_OPENINGS[path] -= 1
+            if not _UNGATED_OPENINGS[path]:
+                del _UNGATED_OPENINGS[path]
+
+
+# 函数用途: 这个库是否有不经代次门的连接正在打开。
+def ungated_opening_in_progress(path) -> bool:
+    with _HELD_LOCK:
+        return _path(path) in _UNGATED_OPENINGS
+
+
 def request_runtime_db_recovery(path, *, reason=None):
     """意图跨进程持久保留；失败的 EX 不清除它，也不借 TTL 推断执行体死亡。"""
     intent = _intent_path(path)
@@ -558,7 +610,8 @@ def runtime_db_generation_guard(
             token = _EXCLUSIVE.set(state)
         elif runtime_db_recovery_pending(path, parent_fd=readonly_parent_fd):
             raise RuntimeDatabaseDeferred("recovery_pending")
-        yield
+        with ungated_openings_refused(path) if exclusive else nullcontext():
+            yield
         completed = True
     finally:
         if token is not None:
@@ -608,7 +661,9 @@ def guarded_runtime_connect(
         capacity.release()
         raise
     try:
-        conn = connect()
+        # 没有代次锁侧车的库取不到 SH，打开这一步同样要避开独占方。
+        with nullcontext() if generation_present else ungated_opening(path):
+            conn = connect()
     except BaseException as error:
         unclosed = getattr(error, 'sqlite_unclosed_factory_connection', None)
         if isinstance(unclosed, sqlite3.Connection):

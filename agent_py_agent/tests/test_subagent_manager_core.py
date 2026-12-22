@@ -352,7 +352,7 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
             birth_descriptors[path] = (descriptor, os.fstat(descriptor))
         return descriptor, path
 
-    def publish_birth(source, target, **kwargs):
+    def publish_birth(source, target, *, directory=None):
         descriptor, seed_info = birth_descriptors.pop(source)
         try:
             current = os.fstat(descriptor)
@@ -361,14 +361,12 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
         else:
             # FD 号码可能已被重用，核对它是否仍指向种子文件。
             assert not os.path.samestat(seed_info, current)
-        result = os.link(source, target, **kwargs)
+        publish(source, target, directory=directory)
         published.append(Path(target))
-        return result
 
     monkeypatch.setattr(tempfile, "mkstemp", track_birth)
-    birth_os = SimpleNamespace(**vars(os))
-    monkeypatch.setattr(birth_os, "link", publish_birth)
-    monkeypatch.setattr(sqlite_scope, "os", birth_os)
+    publish = nofollow_fs.publish_exclusive
+    monkeypatch.setattr(nofollow_fs, "publish_exclusive", publish_birth)
     if kind == "runs":
         manager = SubAgentManager(tmp_path)
         index = manager.persistence.run_index

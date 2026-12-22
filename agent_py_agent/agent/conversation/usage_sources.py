@@ -22,7 +22,11 @@ from pathlib import Path
 from ..common import nofollow_fs
 from ..common.json_io import locked_json_path, write_private_json_file_atomic_unlocked
 from ..common.nofollow_fs import ensure_private_dir, read_bytes_beneath, unlink_file_beneath
-from ..io.sqlite_scope import connect_projection_sqlite, scoped_connection
+from ..io.sqlite_scope import (
+    connect_projection_sqlite,
+    ensure_private_sqlite_birth,
+    scoped_connection,
+)
 from ..path_access_policy import owner_home_containing
 from .observation_index import _identity, _stat_identity
 from .projection_sqlite import close_failed_factory, readonly_rows
@@ -327,8 +331,7 @@ class UsageSourceIndex:
         options = {} if deadline_s is None else {'deadline_s': deadline_s}
         with locked_json_path(self.path, blocking=False, **options):
             if not self.path.exists():
-                fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
-                os.close(fd)
+                ensure_private_sqlite_birth(self.path)
             self._database_identity()
             # S3-11a：事务在借用处开启、工厂超时固定，物理连接可跨线程停放复用。
             with scoped_connection(self.path, False, self._open, rebuild_projection=self._projection_rebuild_proof,

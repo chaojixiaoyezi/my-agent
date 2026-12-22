@@ -435,8 +435,7 @@ class SessionListIndex:
                 )
                 with birth_guard:
                     if not self.path.exists():
-                        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                        os.close(fd)
+                        sqlite_scope.ensure_private_sqlite_birth(self.path)
             _stamp(self.path)
             info = self.path.lstat()
             if info.st_nlink != 1:

@@ -3,6 +3,7 @@
 # 模块用途: 回归 P1-R9-05——会话保留期按 canonical 热/清单/暂存/冷段/索引整体收集，锁内重验后整体回收与清除。
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -31,6 +32,7 @@ from agent_py_agent.agent.user_space.owner_quota import (
     owner_logical_usage_bytes,
     owner_quota_enforcer_from_policy,
 )
+from agent_py_agent.tests._sqlite_lock_probe import sqlite_lock_holders
 from agent_py_agent.tests.test_local_store_derived_ttl_wave6 import (
     _assert_case_fd_unchanged,
     _case_fd_snapshot,
@@ -261,6 +263,27 @@ def test_original_rotation_cold_set_is_trashed_then_purged_without_residue(tmp_p
     audit_growth = (audit.stat().st_size if audit.exists() else 0) - audit_before
     released = usage_before + audit_growth - owner_logical_usage_bytes(owner_root, exact=True)
     assert released >= transcript_bytes
+
+
+# LLM: 规划和执行都不能另开再关读者正连着的节点库：锁一丢，别的进程就能删它的 WAL、截短它的 -shm。
+# 函数用途: 有人正读旧会话时本轮不搬、读者的锁完整；读完后照常回收，清单仍记节点库的正文摘要。
+def test_reader_of_old_history_keeps_its_locks_and_only_delays_retirement(tmp_path, monkeypatch):
+    home, service = _owner(tmp_path)
+    store, thread, path, _original = _rotated_conversation(home, monkeypatch)
+    nodes = ImmutableNodeStore(path.parent, ("archive", thread.thread_id, "index"))
+    with nodes.connection() as reader:
+        rows = reader.execute("SELECT count(*) FROM nodes").fetchone()
+        held = sqlite_lock_holders(nodes.path)
+        assert held["main"] == os.getpid()
+        refused = _conversation_action(_apply_completed(service, now=NOW), thread.thread_id)
+        assert refused.status == "failed" and "generation_busy" in refused.reason
+        assert sqlite_lock_holders(nodes.path) == held
+        assert reader.execute("SELECT count(*) FROM nodes").fetchone() == rows
+    content = hashlib.sha256(nodes.path.read_bytes()).hexdigest()
+    trashed = _conversation_action(_apply_completed(service, now=NOW), thread.thread_id)
+    assert trashed.status == "trashed" and not nodes.path.exists()
+    members = json.loads((trashed.destination / "tombstone.json").read_text(encoding="utf-8"))["members"]
+    assert members[str(nodes.path.relative_to(store.storage.root))] == content
 
 
 # LLM: 每个中断点只有一次普通 I/O 错误；prepared/暂存/孤儿冷段必须作为同一可恢复集合整体回收，

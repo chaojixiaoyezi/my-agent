@@ -14,7 +14,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..common import nofollow_fs as fs
-from ..io.sqlite_scope import scoped_connection, sqlite_connection_factory
+from ..io.sqlite_scope import (
+    ensure_private_sqlite_birth,
+    scoped_connection,
+    sqlite_connection_factory,
+)
 from .projection_sqlite import close_failed_factory
 
 DATABASE_NAME = '.nodes.sqlite3'
@@ -119,12 +123,8 @@ class ImmutableNodeStore:
             if not self.exists():
                 if not write:
                     raise FileNotFoundError(self.path)
-                try:
-                    descriptor = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                except FileExistsError:
+                if not ensure_private_sqlite_birth(self.path):
                     self.exists()
-                else:
-                    os.close(descriptor)
             mode = 'rw' if write else 'ro'
             conn = sqlite3.connect(self.path.absolute().as_uri() + '?mode=' + mode, uri=True,
                                    timeout=5, factory=sqlite_connection_factory())
