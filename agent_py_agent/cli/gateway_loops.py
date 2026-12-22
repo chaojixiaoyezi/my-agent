@@ -133,7 +133,7 @@ from ..agent.owner_wake_discovery import (
 )
 from ..agent.runtime_errors import DataCorruptionError, runtime_error_report
 from ..agent.scheduler import SchedulerDueIndex
-from ..agent.scheduler.timer_service import TimerService
+from ..agent.scheduler.timer_service import TimerService, WallClockWatch
 from ..agent.settings.config import AgentConfig
 from ..agent.settings.thread_model_selection import (
     thread_model_fingerprint,
@@ -8405,6 +8405,7 @@ class _GatewaySchedulerDueController:
         self._legacy_repair_done = False
         self._legacy_repair_retry_at = 0.0
         self._projection_repair_at = 0.0
+        self._wall_clock = WallClockWatch()
         self._base_agent = _gateway_agent_from_context(context)
         self._registry = shared_active_owner_registry(getattr(context, "agent", None))
         repository = getattr(self._base_agent, "scheduler_repository", None)
@@ -8549,6 +8550,9 @@ class _GatewaySchedulerDueController:
                 f"[gateway-scheduler-due] due owners announced: {announced}",
                 flush=True,
             )
+        if self._wall_clock.moved() < 0:
+            # 墙钟被向后拨动，已排好的时点都落在将来。逐个账本按新时间重排，不能等旧时间再到一次。
+            self._projection_repair_at = current
         self._repair_projection_page(current, rows)
         self._repair_legacy_once()
         return announced

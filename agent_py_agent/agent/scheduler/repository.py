@@ -1635,6 +1635,7 @@ class _SchedulerReservationOperations:
 
         reserved, skipped = [], []
         cutoff = self._pickup_cutoff(current, scan_started_at)
+        clock_moved_at = (self.due_index.gateway_clock_moved_at() if self.due_index is not None else None) or 0
         active_jobs = {str(run["job_id"]) for run in active_runs}
         active_rules = {(str(run["job_id"]), str(run.get("rule_id") or "")) for run in active_runs}
         max_selected = max(1, int(limit or 1))
@@ -1654,7 +1655,8 @@ class _SchedulerReservationOperations:
                     grace_start = released
             # 宽限只计未在线或明确退避的时间。运行身份、实际迟到和排队期限仍按原时点与真实当前时间记录。
             pickup = max(cutoff, grace_start, job.get("backoff_until") or 0)
-            if normalize_policy(job.get("policy"))["misfire"] == "coalesce":
+            # 墙钟跳过的那段时间没有发生过。拨动之前到期的时点合成一轮，不逐个补跑，随后按新时间继续。
+            if normalize_policy(job.get("policy"))["misfire"] == "coalesce" or scheduled_for < clock_moved_at:
                 slot, pickup = scheduled_for, current
             else:
                 slot = _due_pickup_slot(job, pickup, scheduled_for, grace_start, overlap=occurrence is not None)
@@ -3343,6 +3345,21 @@ class _SchedulerStoreSupport:
     def _can_renew_claim(self, store, run_id: str, claim_id: str) -> bool:
         run, _error = self._parse_run(store["runs"].get(run_id))
         return run is not None and _claim_matches(run, claim_id) and run["status"] in {"claimed", "running"}
+
+    def replan_after_clock_moved_back(self) -> None:
+        """墙钟被向后拨动后，按新时间重排仍等着旧时钟的监控。没有这种监控时不写账本。"""
+        current = time.time()
+
+        def late(store):
+            pairs = ((job, _regular_plan(job, current)) for job in self._valid_jobs(store)[0] if job["status"] == "active")
+            return [planned for job, planned in pairs if planned is not job]
+
+        if not late(self._store_snapshot(readonly=True)):
+            return
+        with self._mutation_scope() as (store, admission):
+            for job in late(store):
+                store["jobs"][job["job_id"]] = {**job, "updated_at": current, "version": job["version"] + 1}
+            self._write_store_unlocked(store, admission)
 
     def refresh_due_projection(self, expected, *, now: float, deadline: float,
                                commit_slice: float | None = None) -> float | None:
@@ -7158,6 +7175,28 @@ def _resume_next_run(job: dict[str, object], current: float) -> float:
             )
         return max(target, current + _MANUAL_DISPATCH_DELAY_SECONDS)
     return float(compute_next_run(schedule, after=current) or 0.0)
+
+
+def _regular_plan(plan, now):
+    """周期计划最晚排在下一个时点。比再下一个时点还晚，说明它是按被拨回之前的墙钟排的。"""
+    if plan.get("rules"):
+        from .monitor_state import _project
+
+        rules = [_regular_plan(rule, now) for rule in plan["rules"]]
+        changed = any(new is not old for new, old in zip(rules, plan["rules"], strict=True))
+        return _project({**plan, "rules": rules}) if changed else plan
+    schedule = validate_schedule(plan["schedule"])
+    if schedule["kind"] not in ("every", "cron") or not plan.get("next_run_at"):
+        return plan
+    if schedule["kind"] == "every" and now < schedule["anchor_at"] < plan["next_run_at"]:
+        # 起点已经过了一次，也是旧时钟定的。保持间隔的相位，挪到现在之前。用户指定的将来起点不动。
+        interval = schedule["every_seconds"]
+        passed = (schedule["anchor_at"] - now) // interval + 1
+        schedule = {**schedule, "anchor_at": schedule["anchor_at"] - passed * interval}
+    slot = compute_next_run(schedule, after=now)
+    if plan["next_run_at"] <= slot or plan["next_run_at"] <= compute_next_run(schedule, after=slot):
+        return plan
+    return {**plan, "schedule": schedule, "next_run_at": slot, "backoff_until": min(plan.get("backoff_until") or 0, slot)}
 
 
 def _initial_next_run(schedule: dict[str, object], current: float) -> float:

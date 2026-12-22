@@ -231,3 +231,32 @@ def test_old_event_projection_defers_unreadable_owner_and_uses_same_pending_afte
     assert index.repair_due_projection_page(home, now=clock[0], limit=1, retry_delay=30, slice_seconds=1) is None
     assert index.next_due_at(repo.due_owner) == 1500
     assert repo.get_job(job["job_id"])["event_source_state"]["event"]["pending"] == [incoming]
+
+
+@pytest.mark.parametrize("seconds", [300, 3600, 86400])
+def test_monitor_does_not_wait_for_the_old_time_after_the_clock_moved_back(scheduler_case, seconds):
+    restart, index, clock, home = scheduler_case
+    clock[0] = 200_000.0
+    repo = restart()
+    job, _ = repo.create_job(SchedulerJobCreateRequest(
+        name="每分钟", prompt="看一次", thread_id="thread-1", now=clock[0],
+        schedule={"kind": "every", "every_seconds": 60, "anchor_at": clock[0], "timezone": "UTC"},
+    ))
+    clock[0] = repo.get_job(job["job_id"])["next_run_at"]
+    run, = repo.reserve_due_runs(now=clock[0])
+    claim = repo.claim_run(run["run_id"], lease_seconds=60, now=clock[0])
+    repo.mark_run_running(run["run_id"], claim["claim_id"], now=clock[0])
+    repo.finish_run(run["run_id"], claim["claim_id"], SchedulerRunFinish(status="done", now=clock[0]))
+    assert index.claim_due_owners(now=clock[0] + 60)
+
+    clock[0] -= seconds
+    now = clock[0]
+    assert index.repair_due_projection_page(home, now=now, limit=1, retry_delay=30, slice_seconds=5) is None
+    due = repo.get_job(job["job_id"])["next_run_at"]
+    assert now < due <= now + 60
+    assert index.next_due_at(repo.due_owner) == due
+    clock[0] = due
+    assert len(index.claim_due_owners(now=due)) == 1
+    run, = repo.reserve_due_runs(now=due)
+    assert run["scheduled_for"] == due
+    assert repo.get_job(job["job_id"])["next_run_at"] == due + 60

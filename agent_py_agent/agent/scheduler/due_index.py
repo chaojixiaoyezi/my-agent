@@ -40,6 +40,7 @@ from .source_owner_index import (
     SchedulerSourceOwnerIndex,
     create_source_owner_schema,
 )
+from .timer_service import TIMER_WALL_CLOCK_JUMP_SECONDS, WallClockWatch
 
 _SCHEMA_VERSION = 3
 _SCHEMA_INIT_LOCK = threading.Lock()
@@ -126,7 +127,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         """注册同一 Gateway 的轻量入口，注册本身不修改到期权威。"""
         key = str(self.path)
         # owner 冷建、退役重建和重复领取不代表网关重启。登记只活到同代消费者退出。
-        registration = (notice, later, time.time())
+        registration = (notice, later, time.time(), WallClockWatch())
         with _DUE_LISTENER_LOCK:
             _GATEWAY_DUE_CONSUMERS[key] = registration
 
@@ -142,6 +143,15 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         with _DUE_LISTENER_LOCK:
             consumer = _GATEWAY_DUE_CONSUMERS.get(str(self.path))
             return consumer[2] if consumer is not None else None
+
+    def gateway_clock_moved_at(self):
+        """网关在场期间墙钟最近一次被拨动后的时刻，没拨动过时返回 None。"""
+        with _DUE_LISTENER_LOCK:
+            consumer = _GATEWAY_DUE_CONSUMERS.get(str(self.path))
+            if consumer is None:
+                return None
+            consumer[3].moved()
+            return consumer[3].moved_at
 
     def bind_gateway_pickups(self, window):
         """仅在网关存活期间共享同一物理到期库的负载观测，旧代退出不得摘掉新代。"""
@@ -347,10 +357,12 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         self, home_root: Path, *, now: float, limit: int, retry_delay: float, slice_seconds: float,
     ) -> float | None:
         """分片复核旧版写入或重复领取的索引行，续点和失败退避留在同一索引。"""
+        from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
         from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
         from .repository import SchedulerRepository, SchedulerStateError
 
         deadline = time.monotonic() + slice_seconds
+        self._restamp_future_rows(deadline)
         with self._read_connection(deadline=deadline) as conn:
             rows = conn.execute(
                 "SELECT provider, owner_kind, owner_id, next_due_at, updated_at FROM scheduler_due_owners "
@@ -384,9 +396,11 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                     owner.scheduler_dir, owner_provider=provider, owner_kind=kind, owner_id=owner.owner_id,
                     due_owner_id=identity, due_index=self, initialize_storage=False,
                 )
+                repo.replan_after_clock_moved_back()
                 repo.refresh_due_projection(expected, now=now, deadline=deadline, commit_slice=slice_seconds)
-            except (OSError, ValueError, sqlite3.Error, SchedulerDueIndexError, SchedulerStateError) as exc:
-                # 坏账或锁忙只延后该行，后面的 owner 仍可推进。
+            except (OSError, ValueError, sqlite3.Error, SchedulerDueIndexError, SchedulerStateError,
+                    OwnerQuotaExceeded, OwnerQuotaUnavailable) as exc:
+                # 坏账、锁忙或空间用完只延后该行，后面的 owner 仍可推进。
                 retry_deadline = time.monotonic() + slice_seconds
                 with closing(self._connect(deadline=retry_deadline)) as conn, conn:
                     conn.execute(
@@ -402,6 +416,22 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 "SELECT MIN(projection_retry_at) FROM scheduler_due_owners WHERE projection_at IS NOT updated_at",
             ).fetchone()[0]
         return float(retry_at) if retry_at is not None else None
+
+    def _restamp_future_rows(self, deadline):
+        """墙钟被向后拨动后，原来的行带着将来的写入时刻，会把新发布当成旧数据拒绝。改成待复核。"""
+        newer = "SELECT 1 FROM scheduler_due_owners WHERE updated_at>? LIMIT 1"
+        with self._read_connection(deadline=deadline) as conn:
+            if conn.execute(newer, (time.time() + TIMER_WALL_CLOCK_JUMP_SECONDS,)).fetchone() is None:
+                return
+        with self._projection_writer(deadline=deadline) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            # 持有写权后再读钟，已提交的行不会晚于这一刻，除非墙钟被拨回。
+            current = time.time()
+            conn.execute(
+                "UPDATE scheduler_due_owners SET updated_at=?, projection_at=NULL, projection_retry_at=0, lease_until=0 "
+                "WHERE updated_at>?", (current, current + TIMER_WALL_CLOCK_JUMP_SECONDS),
+            )
+            conn.commit()
 
     def publish_later_due(
         self, owner: dict[str, object], next_due_at: float, *, confirmed_at: float, deadline: float,

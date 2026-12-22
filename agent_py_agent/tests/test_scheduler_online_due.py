@@ -6,8 +6,12 @@ import time
 import pytest
 
 from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
-from agent_py_agent.agent.scheduler.repository import SchedulerRepository, SchedulerRunFinish
-from agent_py_agent.agent.scheduler.schedule import default_misfire_grace_seconds
+from agent_py_agent.agent.scheduler.repository import (
+    SchedulerRepository,
+    SchedulerRunFinish,
+    _regular_plan,
+)
+from agent_py_agent.agent.scheduler.schedule import compute_next_run, default_misfire_grace_seconds
 from agent_py_agent.tests.test_scheduler_prepare_progress import due_job as due_job
 
 
@@ -28,10 +32,10 @@ def interval(due_job, tmp_path):
 
 def _register(repo, started, monkeypatch):
     # 注册用另一实例，与 Gateway 的全局调度入口和各 owner 仓库共享同一个物理索引。
+    # 墙钟在整个用例里停在注册时刻，各步时间由 now 传入，不构成一次拨动。
     index = SchedulerDueIndex(repo.due_index.path)
-    with monkeypatch.context() as clock:
-        clock.setattr(time, "time", lambda: started)
-        return index.add_gateway_due_consumer(lambda *args: None, lambda *args: None)
+    monkeypatch.setattr(time, "time", lambda: started)
+    return index.add_gateway_due_consumer(lambda *args: None, lambda *args: None)
 
 
 def _finish(repo, run, now):
@@ -131,3 +135,37 @@ def test_first_page_observation_survives_due_scan_overrun(interval, monkeypatch)
     run = repo.get_active_run(signal.root_task_id)
     assert run["job_id"] == job["job_id"] and run["scheduled_for"] == 1000
     assert not repo.history(job_id=job["job_id"])[0]
+
+
+def test_slots_skipped_by_a_forward_clock_jump_become_one_round(interval, monkeypatch):
+    service, job = interval
+    repo = service.repository
+    clock = [990.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    remove = SchedulerDueIndex(repo.due_index.path).add_gateway_due_consumer(lambda *args: None, lambda *args: None)
+    try:
+        clock[0] = 990.0 + 7200
+        run, = repo.reserve_due_runs(now=clock[0])
+        assert run["scheduled_for"] == 1000
+        _finish(repo, run, clock[0])
+        assert repo.get_job(job["job_id"])["next_run_at"] == 8200
+        assert not repo.reserve_due_runs(now=clock[0] + 5)
+        run, = repo.reserve_due_runs(now=8200)
+        assert run["scheduled_for"] == 8200
+    finally:
+        remove()
+
+
+@pytest.mark.parametrize("expression,moved_back,expected", [
+    ("0 * * * *", 86400, 3600),  # 每小时一轮：按新时间继续，不空等一天
+    ("0 9 * * *", 3600, None),  # 每天一轮：今天的已经跑过，不在一小时后再跑一遍
+    ("0 * * * *", 2, None),
+])
+def test_calendar_plan_after_the_clock_moved_back(expression, moved_back, expected):
+    schedule = {"kind": "cron", "expression": expression, "timezone": "UTC"}
+    ran_at = 9 * 3600.0 + 86400
+    plan = {"schedule": schedule, "next_run_at": compute_next_run(schedule, after=ran_at)}
+    now = ran_at + 1 - moved_back
+    replanned = _regular_plan(plan, now)
+    assert replanned["next_run_at"] == (plan["next_run_at"] if expected is None else ran_at - moved_back + expected)
+    assert _regular_plan(replanned, now) is replanned
