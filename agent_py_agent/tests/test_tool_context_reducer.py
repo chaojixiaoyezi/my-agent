@@ -538,7 +538,7 @@ def test_process_cleanup_facts_survive_all_model_output_surfaces(surface, confir
             "confirmed": confirmed,
             "return_code": return_code,
             "observed_processes": 3,
-            "unresolved_pids": [] if confirmed else [4001, 4002],
+            "unresolved_pids": [] if confirmed else [4000000001, 4000000002],
         },
         "stderr_head": "private diagnostic text",
         "command": "private command text",
@@ -571,7 +571,7 @@ def test_process_cleanup_facts_survive_all_model_output_surfaces(surface, confir
     assert "private diagnostic text" not in rendered
     assert "private command text" not in rendered
     assert "private output path" not in rendered
-    assert "4001" not in rendered and "4002" not in rendered
+    assert "4000000001" not in rendered and "4000000002" not in rendered
     assert result.metadata["handler_details"] == before
     assert result.output == "ordinary output"
     assert result.with_live_prompt_projection(rendered).render_for_model_prompt() == rendered
@@ -618,8 +618,8 @@ def test_session_cleanup_and_child_termination_stay_independent_and_bounded():
     result = _result("process_session", True, "output", result_envelope={
         "process": {"status": "exited", "termination": {
             "confirmed": True,
-            "instances": [{"pid": 4001}] * 10000,
-            "cleanup": {"confirmed": False, "instances": [{"pid": 4002}] * 20000},
+            "instances": [{"pid": 4000000001}] * 10000,
+            "cleanup": {"confirmed": False, "instances": [{"pid": 4000000002}] * 20000},
         }},
     })
     rendered = render_tool_result_for_live_prompt(result, {})
@@ -629,7 +629,7 @@ def test_session_cleanup_and_child_termination_stay_independent_and_bounded():
         "cleanup": {"confirmed": False, "instances_count": 20000},
     }
     assert len(rendered) < 1500
-    assert "4001" not in rendered and "4002" not in rendered
+    assert "4000000001" not in rendered and "4000000002" not in rendered
 
 
 @pytest.mark.parametrize("archive_threshold", [32, 100000])
@@ -654,7 +654,7 @@ def test_process_facts_follow_real_executor_archive_and_native_pair(tmp_path, mo
     from agent_py_agent.tests.test_tool_output_externalizer import _tool_loop_params
 
     process = {"status": "exited", "return_code": 0, "command_succeeded": True,
-               "termination": {"confirmed": False, "unresolved_pids": [4001]}}
+               "termination": {"confirmed": False, "unresolved_pids": [4000000001]}}
     tool = BaseTool()
     tool.model_spec = make_test_model_spec("receipt_probe", input_schema={"type": "object", "properties": {}})
     tool.runtime_policy = make_test_runtime_policy()
@@ -700,7 +700,7 @@ def test_process_facts_follow_real_executor_archive_and_native_pair(tmp_path, mo
     carried = _reconstructed_tool_context_entry(params.archive_tool_calls[0])
     assert "[runtime-process-facts]" in carried
     assert '"confirmed": false' in carried and '"unresolved_count": 1' in carried
-    assert "4001" not in carried
+    assert "4000000001" not in carried
     assert 'effect_outcome: unknown' in carried
 
     from agent_py_agent.agent.memory_archive.compact_tool_output_refs import (
@@ -718,8 +718,8 @@ def test_process_facts_follow_real_executor_archive_and_native_pair(tmp_path, mo
     index_rows = [json.loads(line) for path in tool_output_index_paths_for_lookup(tmp_path)
                   for line in path.read_text().split("\n") if line]
     assert all(row["tool_process"] == archived_process for row in index_rows)
-    assert "4001" not in json.dumps(index_rows)
+    assert "4000000001" not in json.dumps(index_rows)
     resumed = _reconstructed_tool_context_entry(recovered[0])
     assert "[runtime-process-facts]" in resumed
     assert '"confirmed": false' in resumed and '"unresolved_count": 1' in resumed
-    assert "4001" not in resumed
+    assert "4000000001" not in resumed
