@@ -1,0 +1,3 @@
+test_capability_package_recommendations.py
+test_curator_recovery_critical_section.py
+test_cache_diagnostics.py
