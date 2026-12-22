@@ -72,15 +72,15 @@ class SchedulerSourceOwnerIndex:
         return bool(row and row[0] == 'complete')
 
     def quiet_due_page(self, owners):
-        """同一只读快照取来源代次、全量就绪标记，以及各 owner 可再次领取的时间（没有登记的不在结果里）。"""
+        """同一只读快照取一页 owner 可再次领取的时间，没有到期行为 None。整圈和该户都没有重建完成标记的 owner 不在结果里。"""
         with _source_connection(self) as conn:
             conn.execute("BEGIN")
-            meta = dict(conn.execute("SELECT key,value FROM scheduler_due_meta "
-                                     "WHERE key IN ('event_source_epoch_v1','event_source_discovery_v1')"))
-            rows = {owner: conn.execute("SELECT MAX(next_due_at,lease_until) FROM scheduler_due_owners "
-                                        "WHERE provider=? AND owner_kind=? AND owner_id=?", owner).fetchone() for owner in owners}
-        return (meta.get('event_source_epoch_v1'), meta.get('event_source_discovery_v1') == 'complete',
-                {owner: float(row[0]) for owner, row in rows.items() if row is not None})
+            rows = {owner: conn.execute(
+                "SELECT (SELECT MAX(next_due_at,lease_until) FROM scheduler_due_owners "
+                "WHERE provider=? AND owner_kind=? AND owner_id=?) FROM scheduler_due_meta "
+                "WHERE key IN ('event_source_discovery_v1',?) AND value='complete'",
+                (*owner, _source_owner_key(owner))).fetchone() for owner in owners}
+        return {owner: row[0] for owner, row in rows.items() if row is not None}
 
     def mark_source_discovery_complete(self, *, expected_epoch=None):
         def complete(conn):

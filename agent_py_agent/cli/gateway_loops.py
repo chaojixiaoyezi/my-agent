@@ -3369,16 +3369,14 @@ class _OwnerWakeHints:
             # 本进程的索引升级提示由定期完整重读补上。
             owners = [owner for owner in owners if owner not in self._continuation_seen]
             if self._closed or not owners:
-                return []
+                return {}
             try:
-                epoch, ready, dues = self.due_index.quiet_due_page(owners)
+                dues = self.due_index.quiet_due_page(owners)
             except SourceOwnerIndexError:
-                return []
-            if not ready or epoch != self._source_repair_epoch:
-                return []
-            for owner in owners:
-                self._publish(owner, "scheduler_due", dues.get(owner))
-            return owners
+                return {}
+            for owner, due in dues.items():
+                self._publish(owner, "scheduler_due", due)
+            return dues
 
     def _source_current(self):
         if (not self._source_repair_failed and self._source_repair_epoch == self.due_index.source_projection_epoch()

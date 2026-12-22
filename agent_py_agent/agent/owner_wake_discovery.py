@@ -214,7 +214,7 @@ class _QuietLooks:
     proven: list
     oldest: tuple | None  # 兜底完整重读每页只放行依据最旧的一户，否则整圈都停在它们身上
     revision: int  # 读取之前取得，迟到的结论盖不掉其间登记的新事实
-    registered: list | None = None
+    registered: dict | None = None
     rows: dict = field(default_factory=dict)
 
 

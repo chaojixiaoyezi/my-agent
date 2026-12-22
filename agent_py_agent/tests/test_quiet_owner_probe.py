@@ -30,6 +30,10 @@ from agent_py_agent.agent.memory_store.read_index import MemoryReadIndex
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.scheduler import SchedulerDueIndex, SchedulerJobCreateRequest
+from agent_py_agent.agent.scheduler.source_owner_index import (
+    SourceOwnerIndexError,
+    create_source_owner_schema,
+)
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.process_session_store import (
     ProcessSessionStore,
@@ -65,9 +69,9 @@ class _Rig:
         self.say("earlier question")
         self.repository = RuntimeRepository(runtime_db_path(self.home))
         self.hints = loops._OwnerWakeHints(SimpleNamespace(agent=self.agent))
-        self.hints.due_index.mark_source_discovery_complete()
         self.key = activity.owner_key(self.identity)
         self.target = discovery.OwnerHomeDiscoveryTarget(self.identity, self.home)
+        self.hints.note_owner(self.key, self.home)  # registered in the due index, before a test writes a ledger by hand
 
     def say(self, text):
         self.store.messages.append({"thread_id": self.thread, "role": "user", "content": text})
@@ -826,23 +830,39 @@ def test_due_row_written_elsewhere_still_arms_the_timer(rig):
 
 
 @RIG
-@pytest.mark.parametrize("state", ("not-ready", "replaced", "partial-maintenance"))
-def test_unfinished_source_repair_or_maintenance_needs_the_full_probe(rig, state):
+def test_owner_in_partial_maintenance_needs_the_full_probe(rig):
     rig.settle("soft")
-    if state == "partial-maintenance":
-        rig.hints._continuation_seen[rig.key] = (1, {}, None)
-        assert rig.look() == ("soft", False)
-        return
-    with sqlite3.connect(rig.hints.due_index.path) as conn:
-        if state == "not-ready":
-            conn.execute("DELETE FROM scheduler_due_meta WHERE key='event_source_discovery_v1'")
-        else:
-            conn.execute("UPDATE scheduler_due_meta SET value='another-epoch' WHERE key='event_source_epoch_v1'")
-    conn.close()
+    rig.hints._continuation_seen[rig.key] = (1, {}, None)
+    assert rig.look() == ("soft", False)
+
+
+@RIG
+def test_owner_created_after_a_complete_sweep_settles(rig):
+    """Such an owner never gets a mark of its own, the signature of the whole sweep covers it."""
+    rig.hints.due_index.mark_source_discovery_complete()
+    with closing(sqlite3.connect(rig.hints.due_index.path)) as conn, conn:
+        conn.execute("DELETE FROM scheduler_due_meta WHERE key LIKE 'event_sources_v1:%'")
+    rig.settle("soft")
+
+
+@RIG
+@pytest.mark.parametrize("state", ("renewed", "unreadable"))
+def test_owner_missing_from_a_new_due_index_needs_the_full_probe(rig, state, monkeypatch):
+    # One busy owner is enough to leave a whole sweep unsigned, so the cheap look must not wait for that signature.
+    assert not rig.hints.due_index.source_discovery_ready()
+    rig.settle("soft")
     noted = []
     real, rig.hints.discovery.note_owner = rig.hints.discovery.note_owner, lambda *args: noted.append(args) or real(*args)
-    assert rig.look() == ("soft", False)
+    with monkeypatch.context() as patch:
+        if state == "unreadable":
+            patch.setattr(rig.hints.due_index, "quiet_due_page", lambda owners: (_ for _ in ()).throw(SourceOwnerIndexError("synthetic")))
+        else:
+            with closing(sqlite3.connect(rig.hints.due_index.path)) as conn, conn:
+                conn.execute("DELETE FROM scheduler_due_meta WHERE key='event_source_epoch_v1'")
+                create_source_owner_schema(conn)
+        assert rig.look() == ("soft", False)
     assert noted == [(rig.key, rig.home)]
+    assert rig.look() == ("soft", True)
 
 
 @RIG
