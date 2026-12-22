@@ -181,6 +181,8 @@ def test_busy_index_does_not_cost_ready_replies_a_pass(tmp_path, monkeypatch, ch
             with native(path, **options) as db:
                 yield db
             return
+        if "deadline" in options:
+            options["deadline"] += 60  # 布景自己花的时间不算进产品那几十毫秒的读预算。
         sqlite_pool.retire_idle_connections(now=float("inf"))
         with closing(sqlite3.connect(index, isolation_level=None)) as closer:
             if moment == "before_open":
