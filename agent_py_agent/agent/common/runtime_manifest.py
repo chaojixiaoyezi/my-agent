@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import sysconfig
 import threading
+from pathlib import Path
 
 # SQLite WAL-reset 缺陷（sqlite.org/wal.html 第 11 节）影响 3.7.0–3.51.2；3.51.3 起修复，3.44.6 与 3.50.7 是同线回移植修复版。
 _SQLITE_WAL_RESET_BACKPORT_FIXES = ((3, 44, 6), (3, 50, 7))
@@ -23,14 +24,17 @@ _SQLITE_REQUIRED_OPTIONS = ("ENABLE_FTS5",)
 _TRACEMALLOC_GUARD_LOCK = threading.Lock()
 _TRACEMALLOC_GUARD: str | None = None
 
+_HUGE_PAGE_MODE_FILE = Path("/sys/kernel/mm/transparent_hugepage/enabled")
 _GATEWAY_GLIBC_DEFAULTS = {"MALLOC_ARENA_MAX": "2", "MALLOC_TRIM_THRESHOLD_": "131072"}
 _GATEWAY_MIMALLOC_DEFAULTS = {
     "MIMALLOC_ABANDONED_PAGE_PURGE": "1",
     "MIMALLOC_ABANDONED_RECLAIM_ON_FREE": "1",
     "MIMALLOC_MAX_SEGMENT_RECLAIM": "100",
-    # 释放即归还：同负载对照峰值 macOS 少 37%、Linux 少 16–17%，完成量不变，CPU 多 2–12%。
+    # 释放即归还：Linux 同负载对照峰值少 15–33%，完成量不变，CPU 多 1–12%；macOS 的 phys_footprint 会漏计归还后又用上的页，不作依据。
     "MIMALLOC_PURGE_DELAY": "0",
     "MIMALLOC_ARENA_PURGE_MULT": "2",
+    # 不用透明大页，只在宿主设成 always 时生效：同工作量 50 窗两对峰值少 25–34%、停发后少 20–26%，CPU 多 1–2%。
+    "MIMALLOC_ALLOW_THP": "0",
     "MIMALLOC_OS_TAG": "240",
 }
 GATEWAY_ONLY_MALLOC_ENV_VARS = (*_GATEWAY_GLIBC_DEFAULTS, *_GATEWAY_MIMALLOC_DEFAULTS, "MallocLargeCache")
@@ -76,10 +80,17 @@ def apply_gateway_allocator_defaults(environment: dict[str, str]) -> dict[str, s
     for name, value in _GATEWAY_GLIBC_DEFAULTS.items():
         environment.setdefault(name, value)
     if sysconfig.get_config_var("Py_GIL_DISABLED") and environment.get("PYTHON_GIL") != "1":
+        applies = {"MIMALLOC_OS_TAG": sys.platform == "darwin", "MIMALLOC_ALLOW_THP": _host_always_uses_huge_pages()}
         for name, value in _GATEWAY_MIMALLOC_DEFAULTS.items():
-            if name != "MIMALLOC_OS_TAG" or sys.platform == "darwin":
+            if applies.get(name, True):
                 environment.setdefault(name, value)
     return environment
+
+
+# LLM: 开关经 prctl 对整个进程生效并随 fork 传给工具命令；madvise 宿主上网关本来就不用大页，关了只会拖慢 numpy 这类自己申请大页的命令。
+# 函数用途: 判断宿主是否把透明大页设成 always；macOS 和不带大页的内核没有这个文件。
+def _host_always_uses_huge_pages() -> bool:
+    return _HUGE_PAGE_MODE_FILE.exists() and "[always]" in _HUGE_PAGE_MODE_FILE.read_text()
 
 
 # LLM: 回移植只修同一 minor 线（3.44.x 自 3.44.6、3.50.x 自 3.50.7）；其余版本必须不低于 3.51.3。

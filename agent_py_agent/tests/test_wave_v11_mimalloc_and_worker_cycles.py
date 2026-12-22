@@ -4,6 +4,7 @@ from __future__ import annotations
 import gc
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -29,9 +30,17 @@ _MIMALLOC = {"MIMALLOC_ABANDONED_PAGE_PURGE": "1", "MIMALLOC_ABANDONED_RECLAIM_O
 _GLIBC = {"MALLOC_ARENA_MAX": "2", "MALLOC_TRIM_THRESHOLD_": "131072"}
 
 
+@pytest.fixture
+def huge_page_mode(tmp_path, monkeypatch):
+    """写入宿主的透明大页设置；不写就等于没有这个文件的 macOS 或精简内核。"""
+    mode = tmp_path / "transparent_hugepage"
+    monkeypatch.setattr(runtime_manifest, "_HUGE_PAGE_MODE_FILE", mode)
+    return mode
+
+
 @pytest.mark.parametrize("platform", ["linux", "darwin"])
 @pytest.mark.parametrize(("free_threaded", "gil"), [(1, "0"), (1, "1"), (0, "0")])
-def test_allocator_defaults_follow_target_interpreter_and_platform(monkeypatch, platform, free_threaded, gil):
+def test_allocator_defaults_follow_target_interpreter_and_platform(monkeypatch, huge_page_mode, platform, free_threaded, gil):
     monkeypatch.setattr(runtime_manifest.sysconfig, "get_config_var", lambda name: free_threaded)
     monkeypatch.setattr(runtime_manifest, "sys", SimpleNamespace(platform=platform))
     env = {"PYTHON_GIL": gil}
@@ -47,7 +56,7 @@ def test_allocator_defaults_follow_target_interpreter_and_platform(monkeypatch, 
 
 
 @pytest.mark.parametrize("entry", ["supervised_gateway", "cli_gateway", "daemon"])
-def test_spawned_process_sees_gateway_defaults_and_shell_drops_them(tmp_path, monkeypatch, entry):
+def test_spawned_process_sees_gateway_defaults_and_shell_drops_them(tmp_path, monkeypatch, huge_page_mode, entry):
     for name in (*_MIMALLOC, *_GLIBC, "MIMALLOC_OS_TAG"):
         monkeypatch.delenv(name, raising=False)
     if runtime_manifest.sysconfig.get_config_var("Py_GIL_DISABLED"):
@@ -85,6 +94,30 @@ def test_spawned_process_sees_gateway_defaults_and_shell_drops_them(tmp_path, mo
     shell_env = shell._subprocess_text_env()
     assert {*_GLIBC, *_MIMALLOC, "MIMALLOC_OS_TAG", "MallocLargeCache"}.isdisjoint(shell_env)
     assert shell_env["MIMALLOC_VERBOSE"] == os.environ["MIMALLOC_VERBOSE"]
+
+
+@pytest.mark.parametrize(("setting", "expected"), [
+    ("[always] madvise never", {"MIMALLOC_ALLOW_THP": "0"}), ("always [madvise] never", {}), (None, {})])
+def test_huge_pages_are_refused_only_where_the_host_forces_them(monkeypatch, huge_page_mode, setting, expected):
+    monkeypatch.setattr(runtime_manifest.sysconfig, "get_config_var", lambda name: 1)
+    if setting:
+        huge_page_mode.write_text(setting + "\n")
+    env = runtime_manifest.apply_gateway_allocator_defaults({})
+    assert {k: v for k, v in env.items() if "THP" in k} == expected
+    assert runtime_manifest.apply_gateway_allocator_defaults({"MIMALLOC_ALLOW_THP": "1"})["MIMALLOC_ALLOW_THP"] == "1"
+    monkeypatch.setenv("MIMALLOC_ALLOW_THP", "0")
+    assert "MIMALLOC_ALLOW_THP" not in shell._subprocess_text_env()
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not runtime_manifest.sysconfig.get_config_var("Py_GIL_DISABLED"),
+                    reason="透明大页开关只存在于 Linux 的自由线程解释器")
+def test_gateway_interpreter_really_runs_without_huge_pages(huge_page_mode):
+    # 解释器自带的 mimalloc 若改了选项名，环境变量会被悄悄忽略；这里看内核记下的结果。
+    huge_page_mode.write_text("[always] madvise never\n")
+    env = runtime_manifest.apply_gateway_allocator_defaults({"PYTHON_GIL": "0"})
+    status = subprocess.run([sys.executable, "-c", "print(open('/proc/self/status').read())"],
+                            env=env, capture_output=True, text=True, check=True).stdout
+    assert "THP_enabled:\t0" in status.splitlines()
 
 
 def test_renewal_worker_stays_warm_between_owners_and_shutdown_wakes_it(monkeypatch):
