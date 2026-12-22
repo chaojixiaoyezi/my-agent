@@ -647,6 +647,10 @@ def deliver_host_script_intent(
     result: dict[str, object] = {"operation_ref": operation_ref, "status": _script_delivery_status(receipt, stored[1])}
     if result["status"] != "sent" and receipt.error_code:
         result["error_code"] = receipt.error_code
+    if envelope.urgent:
+        from ..scheduler.notice_reach import ring_facts
+
+        result["urgent"] = ring_facts(receipt)
     return result
 
 

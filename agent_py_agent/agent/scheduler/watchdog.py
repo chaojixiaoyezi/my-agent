@@ -231,7 +231,7 @@ def defer_read(watch, now, error):
 STALL_DECISIONS = frozenset({'stall_escalation', 'stall_uncertain', 'wake_read_unavailable'})
 # 单个监控的变更和延迟按原会话投递，不与跨监控的停滞裁决合并。
 JOB_WAKE_EVENTS = frozenset({'monitor_changed', 'pickup_delay', 'model_paused', 'space_paused', 'model_fallback',
-                             'script_repair', 'creator_pause', 'run_budget'})
+                             'script_repair', 'creator_pause', 'run_budget', 'people_notice', 'notice_unreached'})
 
 
 def next_notice_time(job, now, *, events=STALL_DECISIONS | JOB_WAKE_EVENTS):

@@ -122,10 +122,12 @@ def execute_schedule_control(agent, command, scope):
         if operation == 'history':
             stage = 'history'
             from ..scheduler.monitor_attention import round_decision_text, uncertain_overflow_text
+            from ..scheduler.notice_reach import outcome_text
             history, failures = repo.history(job_id=job['job_id'], limit=3)
             # 结果未确认的轮次带上 /schedule settle 记录的裁决（或"待裁决"），两个渠道同一行文；
             # 跳过的轮次（如退避跳过）没有投递，如实标“未投递”，不写“未知”。
-            text = '\n'.join(f"{_time(run.get('started_at') or run.get('scheduled_for'),agent)}  {run.get('rule_id') or 'rule1'}  {run['status']}  投递:{run.get('delivery_status') or ('未投递（本轮跳过）' if run['status'] == 'skipped' else '未知')}{round_decision_text(job, run)}" for run in history)
+            text = '\n'.join(f"{_time(run.get('started_at') or run.get('scheduled_for'),agent)}  {run.get('rule_id') or 'rule1'}  {run['status']}  投递:{run.get('delivery_status') or ('未投递（本轮跳过）' if run['status'] == 'skipped' else '未知')}{round_decision_text(job, run)}"
+                             + (f"\n  {reached}" if (reached := outcome_text(run.get('notice_outcomes'))) else '') for run in history)
             overflow_note = uncertain_overflow_text(job)
             if overflow_note:
                 text = f"{text}\n{overflow_note}" if text else overflow_note
@@ -202,7 +204,7 @@ def execute_schedule_control(agent, command, scope):
             return _result(True, body, {'job_id': job['job_id'], 'version': job['version'], **facts})
         rules = job.get('rules') or [{'id':'rule1','name':job['name'],'use_llm':True,'enabled':True}]
         text += '\n' + '\n'.join(f"{r['id']}：{r['name'][:80]}（{'LLM' if r['use_llm'] else 'NO'}）{' stop' if not r['enabled'] else ''}" for r in rules)
-        text += f"\n通知:{job['delivery']['mode']}（更改只影响后续运行；暂停不终止已开工的规则）"
+        text += f"\n{_notice_text(job)}"
         return _result(True,_space_label(scope)+'\n'+text,{'job_id':job['job_id'],'version':job['version']})
     except GroupAuthorizationError as exc:
         return _result(False, str(exc), code=exc.error_code)
@@ -398,7 +400,7 @@ def _monitor_detail(
     lines.append('前置检查：' + _per_rule(shown_rules, composite, lambda row: _precheck_text(row.get('precheck')), '无', hidden_rules)
                  + '；后置检查：' + _per_rule(shown_rules, composite, lambda row: _postcheck_text(row.get('postcheck')), '无',
                                          hidden_rules))
-    lines.append(f"通知:{job['delivery']['mode']}（更改只影响后续运行；暂停不终止已开工的规则）")
+    lines.append(_notice_text(job))
     if job.get('pre_script'):
         lines.append(f"前置脚本：{job['pre_script']}")
     return '\n'.join(lines), {'logic_version': logic_version, 'description_revision': view['revision']}
@@ -497,6 +499,15 @@ def _time(value,agent):
 # 函数用途: 统一确定性 schedule 控制回执。
 def _result(ok,text,details=None,*,code=''):
     return ConversationControlResult('schedule',ok,text,details=details,error_code=code)
+
+
+def _notice_text(job):
+    """通知方式的一行说明；设置了加急或转告时再加一行，改通知方式不会丢掉它们。"""
+    from ..scheduler.delivery_extras import extras_text
+
+    text = f"通知:{job['delivery']['mode']}（更改只影响后续运行；暂停不终止已开工的规则）"
+    extras = extras_text(job)
+    return f'{text}\n{extras}' if extras else text
 
 
 # LLM: 所有变更走原 version CAS，来源和已预留 run 不改；通知字段不从 prompt 推断。
