@@ -37,6 +37,7 @@ from ..common.nofollow_fs import (
     read_bytes_beneath,
 )
 from ..common.owner_write_errors import ToolWriteContextUnavailable
+from ..conversation.immutable_node_store import DATABASE_NAME as NODE_DATABASE_NAME
 from ..conversation.models import ConversationThread
 from ..conversation.thread_ledger_segments import archive_dir_for
 from ..conversation.transcript_position_index import quiesce_transcript_derived
@@ -1072,6 +1073,16 @@ def _lock_usage_projections(locks, index, *, payload=None):
         locks.enter_context(sqlite_connections_locked_out(path))
 
 
+# LLM: 节点库的每条连接都持有代次共享锁直到关闭，EX 门证明本进程和别的进程都没有连接：此后读它的正文、搬走它都碰不到
+#   别人的 SQLite 锁。有人正在读这个会话时抛 RuntimeDatabaseDeferred，本次不动，下一轮再来。回收容器里不建锁侧车。
+# 函数用途: 会话有转写节点库时（原处或回收容器里），在整个事务期间排空并排除它的连接。
+def _drain_node_store(locks, messages, *, payload=None):
+    nodes = messages.parent / "archive" / messages.stem / "index" / NODE_DATABASE_NAME
+    copies = [nodes] if payload is None else [nodes, payload / nodes.relative_to(messages.parent.parent)]
+    if any(os.path.lexists(path) for path in copies):
+        locks.enter_context(runtime_db_generation_guard(nodes, exclusive=True, create_intent=False))
+
+
 # LLM: 与消息writer同锁序；锁内重验摘要、绑定、active task、cutoff及快路投影，提交后才追加退休证明。
 #   并重新枚举热/清单/暂存/冷段/索引完整成员；集合或指纹与规划不一致就放弃本轮，绝不搬半套或漏下冷段。
 #   保持消息 -> 线程次序，再依原用量 append-once -> JSON -> SQLite 投影锁取锁，最后取观察 JSON 锁；
@@ -1148,6 +1159,7 @@ def _trash_conversation(
             return replace(action, status="state_changed")
         for path in action.related_paths:
             _assert_safe_target(path, (root,))
+        _drain_node_store(locks, messages)
         locks.enter_context(quiesce_transcript_derived(messages))
         bindings_path = root / "channel_bindings.json"
         latest_path = root / "user_latest_threads.json"
@@ -1263,6 +1275,7 @@ def _restore_curator_conversation(home, action, pins, *, config):
         locks.enter_context(locked_json_path(usage))
         _lock_usage_projections(locks, UsageIndex(usage, action.record_id), payload=payload)
         locks.enter_context(locked_json_path(observation))
+        _drain_node_store(locks, hot, payload=payload)
         if intent is None and "members" not in meta:
             members = _legacy_restore_members(payload, root, thread, started)
         transfers = _curator_restore_transfers(payload, root, thread, members, started)

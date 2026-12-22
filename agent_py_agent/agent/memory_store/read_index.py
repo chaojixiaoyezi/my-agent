@@ -10,7 +10,7 @@ import stat
 import time
 from contextlib import closing
 
-from ..common.nofollow_fs import NoFollowPathError
+from ..common.nofollow_fs import NoFollowPathError, unlink_file_beneath
 from ..common.text_norm import fold_key
 from .generation_manifest import MemoryGenerationStore
 from .scope_contract import canonical_scope_key
@@ -569,7 +569,7 @@ class MemoryReadIndex:
         return [normalize_dream_relocation(record) for record in records
                 if record.entry_id not in blocked and (include_expired or not record.expires_at or record.expires_at > now)]
 
-    # LLM: 删除后整份派生库可丢弃，清空字节后移除精确DB及journal/WAL/SHM；调用方持formal锁，无常驻连接。
+    # LLM: 删除后整份派生库可丢弃，精确移除DB及journal/WAL/SHM并刷父目录；调用方持formal锁，写连接不会并存。
     # 函数用途: 让已遗忘正文不留在SQLite空闲页或FTS历史段中。
     def invalidate(self, *, admission=None):
         from ..user_space.owner_quota import OwnerQuotaChange
@@ -578,24 +578,20 @@ class MemoryReadIndex:
         if getattr(admission, "enabled", False):
             admission.check([OwnerQuotaChange(self.path.with_name(self.path.name + suffix), None)
                              for suffix in suffixes])
-        # LLM: 固定四个本库路径的擦除进入当前C末门，符号链接/多链接拒绝，不扩大到其它owner。
+        # LLM: 固定四个本库路径的擦除进入当前C末门，符号链接/多链接拒绝，不扩大到其它owner。检索不取 formal 锁，可能正读着
+        #   这个库：不为它开描述符（关闭会释放那条连接的全部记录锁），也不截短（它会读到半个库），只移除名字。
         # 函数用途: 安全擦除本次删除的派生索引文件。
         def erase():
             for suffix in suffixes:
                 path = self.path.with_name(self.path.name + suffix)
                 try:
-                    descriptor = os.open(path, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0))
+                    metadata = path.lstat()
+                # absent: 平时只有主库；没有的旁车不用删
                 except FileNotFoundError:
                     continue
-                try:
-                    metadata = os.fstat(descriptor)
-                    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
-                        raise NoFollowPathError("invalid memory read index")
-                    os.ftruncate(descriptor, 0)
-                    os.fsync(descriptor)
-                    path.unlink()
-                finally:
-                    os.close(descriptor)
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+                    raise NoFollowPathError("invalid memory read index")
+                unlink_file_beneath(path.parent, (path.name,))
         erase()
 
 

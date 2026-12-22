@@ -5,6 +5,7 @@ POSIX 上关闭任一同 inode 描述符，会释放本进程对它的全部记�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -113,6 +114,57 @@ def test_read_index_keeps_the_lock_of_another_reader(tmp_path):
         assert index.advance("telemetry", PARTS)["reason"] == "sqlite_busy"
         assert sqlite_lock_holders(database) == held
     assert index.query(index.advance("telemetry", PARTS))["total_count"] == 6
+
+
+def test_planning_a_conversation_cleanup_keeps_the_locks_of_its_reader(tmp_path):
+    from agent_py_agent.agent.conversation.immutable_node_store import ImmutableNodeStore
+    from agent_py_agent.agent.memory_store.retention_scan import (
+        paths_fingerprint,
+        valid_fingerprint,
+    )
+
+    store = ImmutableNodeStore(tmp_path, ("archive", "chat", "index"))
+    with store.connection(write=True):
+        pass
+    family = tuple(store.path.with_name(store.path.name + suffix) for suffix in ("", "-wal", "-shm"))
+    with closing(sqlite3.connect(store.path, isolation_level=None)) as reader:
+        reader.execute("SELECT count(*) FROM nodes").fetchone()
+        held = {"main": os.getpid(), "shm": os.getpid()}
+        assert sqlite_lock_holders(store.path) == held
+        assert valid_fingerprint(paths_fingerprint(family))
+        assert sqlite_lock_holders(store.path) == held
+
+
+def test_content_digest_under_the_replacement_gate_keeps_the_gate(tmp_path):
+    from agent_py_agent.agent.io.sqlite_probe import sqlite_connections_locked_out
+    from agent_py_agent.agent.memory_store.retention_scan import file_fingerprint
+
+    database = tmp_path / ".chat-usage.sqlite3"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE usage(body TEXT)")
+        db.executemany("INSERT INTO usage VALUES (?)", [("x" * 3000,)] * 50)
+    content = hashlib.sha256(database.read_bytes()).hexdigest()
+    with sqlite_connections_locked_out(database):
+        assert sqlite_lock_holders(database)["main"] == os.getpid()
+        assert file_fingerprint(database) == content
+        assert sqlite_lock_holders(database)["main"] == os.getpid()
+    assert file_fingerprint(database) == content
+
+
+def test_resetting_the_memory_index_does_not_break_a_running_search(tmp_path):
+    from agent_py_agent.agent.memory_store.read_index import MemoryReadIndex
+
+    index = MemoryReadIndex(tmp_path / "memory.jsonl")
+    with closing(index._connect(write=True)) as writer, writer:
+        writer.execute("CREATE TABLE body(text TEXT)")
+        writer.executemany("INSERT INTO body VALUES (?)", [("x" * 3000,)] * 50)
+    with closing(sqlite3.connect(index.path, isolation_level=None)) as search:
+        search.execute("PRAGMA cache_size=1")
+        search.execute("BEGIN")
+        search.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        index.invalidate()
+        assert os.listdir(tmp_path) == []
+        assert search.execute("SELECT count(*), sum(length(text)) FROM body").fetchone() == (50, 150000)
 
 
 def _claim_clock(root: Path):

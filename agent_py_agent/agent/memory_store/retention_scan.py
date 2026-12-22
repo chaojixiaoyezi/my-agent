@@ -11,6 +11,7 @@ import io
 import json
 import math
 import os
+import re
 import secrets
 import sqlite3
 import stat
@@ -24,6 +25,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from fnmatch import fnmatchcase
+from functools import partial
 from itertools import chain, islice
 from pathlib import Path
 from types import SimpleNamespace
@@ -46,6 +48,7 @@ from ..conversation.store_io import (
 )
 from ..conversation.thread_ledger_segments import archive_dir_for
 from ..conversation.workspace_paths import canonical_task_root, durable_work_root
+from ..io.sqlite_header import scan_open_sqlite_header
 from ..user_space.directory_paging import directory_page
 from ..user_space.home_layout import safe_task_slug
 from ..user_space.home_layout_v2 import owner_retention_view
@@ -109,6 +112,8 @@ _CONTEXT_BUNDLE_SNAPSHOT_DAYS = 30
 _CONTEXT_BUNDLE_LATEST_PREFIX = "latest_context_bundle"
 # 最后墓碑发布可能成功后才报fsync错误；此保护件在整个事务已确认后才移除。
 _TRASH_COMMIT_PENDING = ".retention-pending"
+# 会话家族里的 SQLite 主库及其旁车：节点库、旧用量库、去重库。
+_SQLITE_MEMBER = re.compile(r"\.sqlite3(?:-wal|-shm|-journal)?\Z")
 _TRASH_PURGE_PAYLOAD = ".retention-purge-payload"
 _PIN_CURSOR_KEY = "pins:projection"
 # 规划器须先交出真实失效原因，再重读该单元；不是工作量，也不是发布许可。
@@ -5734,10 +5739,30 @@ def _transcript_sqlite_fingerprint(path: Path, *, plan=False) -> str | None:
         return "unreadable"
     if info is None:
         return "missing"
+    return _stat_fingerprint(info, plan=plan)
+
+
+def _stat_fingerprint(info: os.stat_result, *, plan: bool) -> str:
     identity = (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_nlink, info.st_mtime_ns)
     if plan:
         identity += (info.st_ctime_ns,)
     return hashlib.sha256(repr(identity).encode("ascii")).hexdigest()
+
+
+# LLM: 会话的节点库和旧用量库可能正被本进程别的线程连着，关闭同 inode 的任一描述符会释放那些连接的全部记录锁。
+#   规划不持任何门，所以这些库连同旁车只比身份；正文摘要只在执行方排空连接后算（见 retention_apply._drain_node_store）。
+# 函数用途: 返回会话家族里一个 SQLite 文件的规划身份；不是 SQLite 文件时返回 None。
+def _sqlite_member_identity(path: Path) -> str | None:
+    if _SQLITE_MEMBER.search(path.name) is None:
+        return None
+    try:
+        info = path.lstat()
+    # absent: 库刚被整理掉；按缺失使本次动作失效，下一轮重新规划
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unreadable"
+    return _stat_fingerprint(info, plan=True) if stat.S_ISREG(info.st_mode) else "unreadable"
 
 
 def file_fingerprint(path: Path) -> str:
@@ -5745,14 +5770,14 @@ def file_fingerprint(path: Path) -> str:
     if observed is not None:
         return observed
     try:
-        with _fingerprint_source(path) as source:
-            before = os.fstat(source.fileno())
+        with _fingerprint_chunks(path) as (descriptor, chunks):
+            before = os.fstat(descriptor)
             if not stat.S_ISREG(before.st_mode):
                 return "unreadable"
             digest = hashlib.sha256()
-            while chunk := source.read(65536):
+            for chunk in chunks:
                 digest.update(chunk)
-            after = os.fstat(source.fileno())
+            after = os.fstat(descriptor)
             current = path.stat(follow_symlinks=False)
         if _file_identity(before) != _file_identity(after) or _file_identity(after) != _file_identity(current):
             return "unreadable"
@@ -5761,6 +5786,28 @@ def file_fingerprint(path: Path) -> str:
         return "missing"
     except OSError:
         return "unreadable"
+
+
+# LLM: 换库门（sqlite_connections_locked_out）自己就开着旧用量库：另开再关会把门上的锁一起放掉，所以借它的描述符读，
+#   不移动它的读位置也不关闭它。其它文件照旧自己打开。
+# 函数用途: 交出要读的描述符和按 64KiB 分块的正文。
+@contextmanager
+def _fingerprint_chunks(path: Path):
+    if path.name.endswith(".sqlite3"):
+        info = path.lstat()
+        held, _header = scan_open_sqlite_header((info.st_dev, info.st_ino))
+        if held is not None:
+            yield held, _borrowed_chunks(held)
+            return
+    with _fingerprint_source(path) as source:
+        yield source.fileno(), iter(partial(source.read, 65536), b"")
+
+
+def _borrowed_chunks(descriptor: int):
+    offset = 0
+    while chunk := os.pread(descriptor, 65536, offset):
+        yield chunk
+        offset += len(chunk)
 
 
 # LLM: 不跟随最终链接并非阻塞打开，再由调用者fstat验证普通文件；fdopen失败也关闭原FD。
@@ -5861,12 +5908,16 @@ def paths_fingerprint(paths: tuple[Path, ...], *, member_fingerprints: dict[Path
                              if (value := _transcript_sqlite_fingerprint(path, plan=True)) is not None}
     material = []
     for path in sorted(paths, key=str):
-        sqlite_digest = sqlite_identities.get(path)
+        sqlite_digest = sqlite_identities.get(path) or _sqlite_member_identity(path)
         digest = file_fingerprint(path) if sqlite_digest is None else sqlite_digest
         if not valid_fingerprint(digest):
             return "unreadable"
         if member_fingerprints is not None:
-            member_fingerprints[path] = digest if sqlite_digest is None else file_fingerprint(path)
+            # 回收清单里一直记正文摘要，新旧版本都按它核对搬回来的文件。
+            member = digest if sqlite_digest is None else file_fingerprint(path)
+            if not valid_fingerprint(member):
+                return "unreadable"
+            member_fingerprints[path] = member
         material.append(f"{path}:{digest}")
     return hashlib.sha256("\n".join(material).encode("utf-8")).hexdigest()
 
