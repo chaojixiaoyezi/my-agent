@@ -46,6 +46,9 @@ from agent_py_agent.agent.gateway_parts import (
     standalone_inventory as inventory,
 )
 from agent_py_agent.agent.gateway_parts import (
+    standalone_runtime_inventory as runtime_inventory,
+)
+from agent_py_agent.agent.gateway_parts import (
     standalone_stop_writer as stop,
 )
 from agent_py_agent.agent.gateway_parts.command_stream_protocol import command_approval_path
@@ -735,7 +738,7 @@ def test_real_writer_evidence_inventory_is_readonly(tmp_path, monkeypatch):
     case = stopped_home(tmp_path, monkeypatch)
     _writer_history(case)
     inventory.prepare_standalone_read_facilities(case.home)
-    original, calls = inventory.RuntimeRepository, []
+    original, calls = runtime_inventory.RuntimeRepository, []
 
     # LLM: 仅记录构造参数并调用原类，任何读写模式漂移都直接失败。
     # 函数用途: 确认审批库存连接不初始化或迁移现存库。
@@ -744,11 +747,11 @@ def test_real_writer_evidence_inventory_is_readonly(tmp_path, monkeypatch):
         calls.append(path)
         return original(path, **kwargs)
 
-    monkeypatch.setattr(inventory, "RuntimeRepository", observed)
+    monkeypatch.setattr(runtime_inventory, "RuntimeRepository", observed)
     before = {str(path.relative_to(case.home)): path.read_bytes()
               for path in case.home.rglob("*") if path.is_file()}
     assert inventory.standalone_inventory(case.home, case.config, case.paths)
-    assert calls == [runtime_db_path(case.owner.home_dir)]
+    assert calls == [runtime_db_path(case.owner.home_dir)] * 2  # 审批证据一次，责任清单一次
     after = {str(path.relative_to(case.home)): path.read_bytes()
              for path in case.home.rglob("*") if path.is_file()}
     assert after == before

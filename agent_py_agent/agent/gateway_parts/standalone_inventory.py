@@ -16,8 +16,8 @@ from ..common.nofollow_fs import (
     _openat_directory,
     _openat_file,
     open_directory_beneath,
-    open_readonly_file_beneath,
     read_bytes_beneath,
+    stat_regular_file_beneath,
 )
 from ..common.opaque_id import validate_opaque_id
 from ..common.path_segments import safe_path_segment
@@ -34,8 +34,6 @@ from ..runtime_db.operations import (
     OP_FAILED,
     OP_SUCCEEDED,
 )
-from ..runtime_db.repository import RuntimeRepository
-from ..runtime_db.schema import runtime_db_path
 from ..runtime_errors import DataCorruptionError
 from ..tooling.process_cleanup_evidence import confirm_cleanup_reference, process_cleanup_reference
 from ..tooling.process_registry import _process_instance_terminated
@@ -48,10 +46,10 @@ from .control_operation_service import GatewayControlOperationReceipt
 from .owner_resources import resolve_owner_resource_configuration
 from .standalone_runtime_inventory import (
     StopInventoryBlocked,
-    _same_database,
-    _sqlite_facilities,
     check_inventory_deadline,
     responsibility_digest,
+    runtime_database_identity,
+    runtime_inventory_connection,
     runtime_responsibility_snapshot,
 )
 from .standalone_stop import NORMAL_STOP_KINDS
@@ -281,43 +279,30 @@ def _missing_leaf(parent, name):
 # LLM: 只读原canonical DB；精确op联结原run/attempt/task，同一事务读身份与结算，不恢复或初始化。
 # 函数用途: 返回审批所指操作的原始责任行，并把新读取事实及库实例纳入原首末摘要。
 def _approval_runtime_row(owner, operation_id, files):
-    path = runtime_db_path(owner.home_dir)
-    try:
-        descriptor = open_readonly_file_beneath(owner.home_dir, (path.name,))
-    except FileNotFoundError:
+    origin = runtime_database_identity(owner)
+    if origin is None:
         return None
-    try:
-        origin = os.fstat(descriptor)
-        facilities = _sqlite_facilities(owner.home_dir, path.name, descriptor, False)
-        repo = RuntimeRepository(path, read_only=True, existing_only=True)
-        with repo._runtime_connection() as conn:
-            conn.execute("BEGIN")
-            row = conn.execute(
-                "SELECT op.*, ar.run_id, ar.status AS run_status, ar.current_attempt_id, "
-                "ar.current_attempt_generation, aa.agent_run_id AS attempt_run_id, "
-                "aa.attempt_generation AS recorded_generation, aa.status AS attempt_status, aa.ended_at, "
-                "ca.agent_run_id AS current_attempt_run_id, ca.status AS current_attempt_status, "
-                "ca.attempt_generation AS current_recorded_generation, ca.ended_at AS current_ended_at, "
-                "tr.task_run_id, tr.task_id, tr.status AS task_run_status, tr.closed_at, t.owner_id, "
-                "(SELECT COUNT(*) FROM resource_locks WHERE attempt_id IN "
-                "(SELECT attempt_id FROM agent_attempts WHERE agent_run_id=op.agent_run_id)) AS lock_count "
-                "FROM tool_operations op LEFT JOIN agent_runs ar ON ar.agent_run_id=op.agent_run_id "
-                "LEFT JOIN agent_attempts aa ON aa.attempt_id=op.attempt_id "
-                "LEFT JOIN agent_attempts ca ON ca.attempt_id=ar.current_attempt_id "
-                "LEFT JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
-                "LEFT JOIN tasks t ON t.task_id=tr.task_id WHERE op.operation_id=?", (operation_id,)
-            ).fetchone()
-            value = dict(row) if row is not None else None
-            _same_database(owner.home_dir, path.name, origin)
-        _same_database(owner.home_dir, path.name, origin)
-        if _sqlite_facilities(owner.home_dir, path.name, descriptor, False) != facilities:
-            _reject("runtime_read_facilities_changed", path.name)
-        # 不以SQLite/WAL字节作业务CAS；只把实际读取的规范行和原库身份加入既有摘要。
-        key = "approval-runtime/" + owner.owner_id + "/" + hashlib.sha256(operation_id.encode()).hexdigest()
-        files[key] = responsibility_digest({"database": (origin.st_dev, origin.st_ino), "row": value})
-        return value
-    finally:
-        os.close(descriptor)
+    with runtime_inventory_connection(owner, origin) as conn:
+        row = conn.execute(
+            "SELECT op.*, ar.run_id, ar.status AS run_status, ar.current_attempt_id, "
+            "ar.current_attempt_generation, aa.agent_run_id AS attempt_run_id, "
+            "aa.attempt_generation AS recorded_generation, aa.status AS attempt_status, aa.ended_at, "
+            "ca.agent_run_id AS current_attempt_run_id, ca.status AS current_attempt_status, "
+            "ca.attempt_generation AS current_recorded_generation, ca.ended_at AS current_ended_at, "
+            "tr.task_run_id, tr.task_id, tr.status AS task_run_status, tr.closed_at, t.owner_id, "
+            "(SELECT COUNT(*) FROM resource_locks WHERE attempt_id IN "
+            "(SELECT attempt_id FROM agent_attempts WHERE agent_run_id=op.agent_run_id)) AS lock_count "
+            "FROM tool_operations op LEFT JOIN agent_runs ar ON ar.agent_run_id=op.agent_run_id "
+            "LEFT JOIN agent_attempts aa ON aa.attempt_id=op.attempt_id "
+            "LEFT JOIN agent_attempts ca ON ca.attempt_id=ar.current_attempt_id "
+            "LEFT JOIN task_runs tr ON tr.task_run_id=ar.task_run_id "
+            "LEFT JOIN tasks t ON t.task_id=tr.task_id WHERE op.operation_id=?", (operation_id,)
+        ).fetchone()
+        value = dict(row) if row is not None else None
+    # 不以SQLite/WAL字节作业务CAS；只把实际读取的规范行和原库身份加入既有摘要。
+    key = "approval-runtime/" + owner.owner_id + "/" + hashlib.sha256(operation_id.encode()).hexdigest()
+    files[key] = responsibility_digest({"database": origin, "row": value})
+    return value
 
 
 # LLM: 历史操作核自身attempt；当前链另核终态和身份，不用current执行权fence误拦已结算历史。
@@ -553,7 +538,7 @@ def _native_list_facility(home, parts, namespaces):
         ref = (*parts, name)
         if name not in {_PROCESS_LIST_DB, _PROCESS_LIST_DB + "-journal"}:
             _reject("native_list_facility_unknown", "/".join(ref))
-        os.close(open_readonly_file_beneath(home, ref))
+        stat_regular_file_beneath(home, ref)  # 在线网关可能正开着这个投影库，只核形状不打开
     namespaces["/".join(parts)] = namespace
 
 
