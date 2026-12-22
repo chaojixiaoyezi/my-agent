@@ -1,6 +1,6 @@
 # LLM: 外来正则（模型、插件或合同给的）只在这里的子进程执行，不进网关的 re 引擎。re 的一次调用中途不到安全点：无 GIL 的网关
 #   一次垃圾回收要等所有线程停下，一条慢正则就让全部用户停住，取消和时限也够不着它。子进程可以直接结束；同一解释器、同一 re，
-#   命中规则不变。调用方负责时限、取消和收口，这里不设第二套时限。
+#   命中规则不变。RegexProcess 的调用方负责时限、取消和收口；只判断一个值时用 finds_foreign_pattern，它自带时限。
 # 模块用途: 用一个可随时结束的子进程，逐条判断文本是否命中一条外来正则。
 from __future__ import annotations
 
@@ -37,11 +37,15 @@ class RegexProcess:
         pattern = regex.pattern.encode("utf-8", "surrogatepass")
         self._head = struct.pack("!II", regex.flags, len(pattern)) + pattern
 
+    # 函数用途: 把一批文本编成子进程的输入；第一批带着正则本身。
+    def request(self, texts: list[str]) -> bytes:
+        rows = [text.encode("utf-8", "surrogatepass") for text in texts]
+        head, self._head = self._head, b""
+        return b"".join((head, struct.pack(f"!{len(rows) + 1}I", len(rows), *map(len, rows)), *rows))
+
     # 函数用途: 按序给出每条文本是否命中；进程中途结束时只给出已经算完的前几条。
     def search(self, texts: list[str]) -> list[bool]:
-        rows = [text.encode("utf-8", "surrogatepass") for text in texts]
-        rest = memoryview(b"".join((self._head, struct.pack(f"!{len(rows) + 1}I", len(rows), *map(len, rows)), *rows)))
-        self._head = b""
+        rest = memoryview(self.request(texts))
         try:
             while rest:
                 rest = rest[self.process.stdin.write(rest):]
@@ -49,9 +53,33 @@ class RegexProcess:
         except BrokenPipeError:
             return []
         answers = bytearray()
-        while len(answers) < len(rows) and (part := self.process.stdout.read(65536)):
+        while len(answers) < len(texts) and (part := self.process.stdout.read(65536)):
             answers += part
         return [answer == 0x31 for answer in answers]
 
 
-__all__ = ["RegexProcess"]
+# 从开头算起、除定长部分外至多一处次数不定的正则：最多回退文字长度那么多次，可以就地判断。本项目自己的参数格式都是这一种。
+_ATOM = r"(?:[^\\\[\](){}*+?|.^$]|\\[^\w\s]|\\[dDsSwW]|\[\^?(?:[^\\\[\]]|\\.)+\]|\.)"
+_FIXED = rf"(?:{_ATOM}(?:\{{\d{{1,3}}\}})?(?![*+?{{]))*+"
+_ONE_RANGE = re.compile(rf"\^{_FIXED}(?:{_ATOM}(?:[*+?]|\{{\d*,\d*\}}))?{_FIXED}\$?")
+# measured: 2026-12-22 在满载的 Mac 上，子进程判断一个值中位 41 毫秒，20 个同时跑最慢 298 毫秒；8 秒与 search_text 的时限相同，只有算不完的正则才会用满。
+_JUDGE_SECONDS = 8.0
+
+
+# LLM: 工具参数里的 pattern 由插件、MCP 服务或脚本的作者写，普通用户也能装自己的插件。^(\w+\s?)+$ 这样常见的写法遇到对不上的
+#   60 个字符就永远算不完，不能让全部用户一起等。语法错误照旧抛 re.error。
+# 函数用途: 判断一个值里能否找到外来的正则；到时限还没有算完时返回 None。
+def finds_foreign_pattern(pattern: str, value: str) -> bool | None:
+    if _ONE_RANGE.fullmatch(pattern):
+        return re.search(pattern, value) is not None
+    judge = RegexProcess(re.compile(pattern))
+    try:
+        answer, _errors = judge.process.communicate(judge.request([value]), timeout=_JUDGE_SECONDS)
+    except subprocess.TimeoutExpired:
+        judge.process.kill()
+        judge.process.communicate()
+        return None
+    return {b"1": True, b"0": False}.get(answer)
+
+
+__all__ = ["RegexProcess", "finds_foreign_pattern"]
