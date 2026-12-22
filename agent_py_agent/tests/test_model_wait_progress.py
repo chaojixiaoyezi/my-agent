@@ -28,30 +28,24 @@ def _state(writer, *, interval=1):
         started_at=time.monotonic(), stream_observer_events=set(), system_instruction='')
 
 
-# LLM: 验证思考增量不泄漏到公开流，且1秒心跳在单次等待窗口内稳定产出唯一model_liveness事件并在返回或异常后立即停止。
-# 函数用途: 确认仅输出思考而无可见正文的模型生成会刷新一次等待心跳并在结束时停止。
+# LLM: 验证思考增量不泄漏到公开流，1秒心跳在等待期间产出model_liveness事件、相邻两次至少隔一个间隔，并在返回或异常后立即停止。
+# 函数用途: 确认仅输出思考而无可见正文的模型生成会按间隔刷新等待心跳并在结束时停止。
 @pytest.mark.parametrize('raises', [False, True])
 def test_actual_model_generation_thinking_without_visible_output_refreshes_and_stops(tmp_path, raises):
     writer = BufferedChunkStreamWriter(tmp_path / 'chunks.jsonl', delivery_channel='feishu')
     writer.set_verbose_level('stream', timezone='Asia/Shanghai')
 
-    # LLM: 模拟支持思考流但不立即可见输出的模型后端；保底等待1.15s，若CI高负载下首个1.0s心跳尚未落盘则最多顺延至1.85s（低于第二次心跳阈值）。
+    # LLM: 模拟支持思考流但不立即可见输出的模型后端；首个心跳落盘后才返回，机器再慢也只是晚一点看到，不猜它要多久。
     # 类用途: 在受控时间窗内持续发送敏感思考增量，结束后按参数返回结果或抛出异常。
     class Backend:
         supports_thinking_completion = True
         supports_provider_request_options = False
 
-        # LLM: 持续推送思考增量直到满1.15s且首个model_liveness事件落盘（上限1.85s），消除CI线程调度抖动导致的0事件偶发假阴性。
+        # LLM: 持续推送思考增量，直到首个model_liveness事件落盘。
         # 函数用途: 执行模拟模型生成并在退出前触发一次等待心跳。
         def generate(self, prompt, **kwargs):
             observer = kwargs.get('on_thinking_delta')
-            started = time.monotonic()
-            until = started + 1.15
-            deadline = started + 1.85
-            while time.monotonic() < until or (
-                not (writer.chunk_path.exists() and writer.chunk_path.stat().st_size > 0)
-                and time.monotonic() < deadline
-            ):
+            while not public_progress(writer.chunk_path, 0, channel='feishu')[0]:
                 if callable(observer):
                     observer('sensitive-thinking-not-public')
                 time.sleep(.05)
@@ -65,14 +59,17 @@ def test_actual_model_generation_thinking_without_visible_output_refreshes_and_s
             _do_backend_generate(Backend(), 'synthetic prompt', state)
     else:
         assert _do_backend_generate(Backend(), 'synthetic prompt', state).text == 'final'
-    public, _ = public_progress(writer.chunk_path, 0, channel='feishu')
-    assert len(public) == 2 and public[0] == {'kind': 'process_settings', 'verbose_level': 'stream'}
-    liveness = public[1]
-    assert liveness['kind'] == 'model_liveness'
-    assert liveness['wait_state'] == 'model_response'
-    assert liveness['model_call_id'] == state.call_id
-    assert liveness['elapsed_seconds'] >= .9
-    assert liveness['updated_at'] and liveness['preview_max_chars'] == 100
+    (settings, *beats), _ = public_progress(writer.chunk_path, 0, channel='feishu')
+    assert settings == {'kind': 'process_settings', 'verbose_level': 'stream'}
+    elapsed = 0.0
+    for liveness in beats:
+        assert liveness['kind'] == 'model_liveness'
+        assert liveness['wait_state'] == 'model_response'
+        assert liveness['model_call_id'] == state.call_id
+        assert liveness['elapsed_seconds'] - elapsed >= .9
+        assert liveness['updated_at'] and liveness['preview_max_chars'] == 100
+        elapsed = liveness['elapsed_seconds']
+    assert elapsed
     assert 'sensitive-thinking-not-public' not in writer.chunk_path.read_text()
     before = writer.chunk_path.read_text()
     time.sleep(.08)
