@@ -18,6 +18,7 @@ from agent_py_agent.agent.user_space import storage_activation as activation
 from agent_py_agent.agent.user_space import storage_control as control
 from agent_py_agent.tests import test_storage_activation_heal as heal
 from agent_py_agent.tests import test_storage_second_rollback as cycle
+from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
 from agent_py_agent.tests.test_storage_core_retire_budget import clock as clock
 
 _MAIN = cycle.OWNERS[0]
@@ -26,7 +27,8 @@ _PENDING = "LOCAL_STORE_PROJECTION_PENDING"
 
 
 @pytest.fixture
-def ctx(tmp_path, monkeypatch):
+def ctx(tmp_path, monkeypatch, product_clock):
+    # 一拍的两秒页按逻辑钟算：真实时间会让机器忙时少走几户、多出一拍，拍数就对不上了。
     ctx = cycle._home(tmp_path, monkeypatch)
     ctx.now = 1_800_000_000
     monkeypatch.setattr(activation, "time", SimpleNamespace(time=lambda: ctx.now, monotonic=time.monotonic))
