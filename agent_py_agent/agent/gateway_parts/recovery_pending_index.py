@@ -354,10 +354,15 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
     is_wal_projection = _uses_projection_wal(path)
     if read_only:
         check_io_deadline(deadline)
-        with readonly_sqlite_connection(
-            path, blocking=blocking, deadline=deadline, stable_wal_snapshot=is_wal_projection,
-        ) as db:
-            yield db
+        try:
+            with readonly_sqlite_connection(
+                path, blocking=blocking, deadline=deadline, stable_wal_snapshot=is_wal_projection,
+            ) as db:
+                yield db
+        except sqlite3.DatabaseError as error:
+            if structurally_damaged(error):
+                _confirm_projection_damage(path)
+            raise
         return
     entered_lock = False
     deferred = None
@@ -445,8 +450,10 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
             except BlockingIOError:
                 # 借用前的争用不能淘汰健康连接；借用者的失败由池在归还时释放。
                 raise
-            except BaseException:
+            except BaseException as error:
                 discard_budgeted_writer(path)
+                if written and structurally_damaged(error):
+                    _set_aside_damaged_projection(path, parent_fd, written[0], error)
                 raise
         if deferred is not None:
             raise deferred
@@ -462,6 +469,44 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
     finally:
         if written:
             note_projection_write(written[0])
+
+
+def structurally_damaged(error: BaseException) -> bool:
+    return isinstance(error, sqlite3.DatabaseError) and sqlite_error_details(error).get("category") == "structural"
+
+
+def _confirm_projection_damage(path: Path) -> None:
+    """只读快照报损坏时由持锁的写连接核实整库；确实坏了就沿写路径留存，误报则不动原库，由调用方上抛原错误。"""
+    with private_projection_connection(path, blocking=False) as db:
+        found = db.execute("PRAGMA quick_check(1)").fetchall()
+        if [tuple(row) for row in found] != [("ok",)]:
+            error = sqlite3.DatabaseError(f"projection quick_check failed: {tuple(found[0])[0]}")
+            error.sqlite_errorcode, error.sqlite_errorname = sqlite3.SQLITE_CORRUPT, "SQLITE_CORRUPT"
+            raise error
+
+
+def set_aside_damaged_projection(path: Path, identity: tuple[int, int], error: BaseException) -> None:
+    """不持路径锁的打开方确认主库损坏后调用；并发者可能已换好新库，锁内仍按原身份核对。"""
+    with _projection_directory(path) as (parent_fd, _), locked_json_path(path, blocking=False):
+        _set_aside_damaged_projection(path, parent_fd, identity, error)
+
+
+def _set_aside_damaged_projection(path: Path, parent_fd: int | None, identity: tuple[int, int], error: BaseException) -> None:
+    """请求目录才是正本。损坏的投影连同侧车改名留存，下一次打开按缺库重建；否则所有用户都一直得不到回答。
+
+    只改名，不删除、不截断：别的线程还开着的旧连接继续指向原文件，下次借用时会因身份不符重新打开。
+    先移侧车后移主库，中途退出时留下的仍是同一个损坏主库，下次照样处理，不会出现只剩侧车的库。
+    """
+    if _regular_identity(path) != identity:
+        return
+    kept = f"{path.name}.damaged-{time.time_ns()}"
+    for suffix in ("-journal", "-wal", "-shm", ""):
+        if _regular_identity(path.with_name(path.name + suffix)) is not None:
+            os.rename(path.name + suffix if parent_fd is not None else f"{path}{suffix}",
+                      kept + suffix if parent_fd is not None else path.with_name(kept + suffix),
+                      src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    _logger.warning("GATEWAY_PROJECTION_SET_ASIDE path=%s kept_as=%s reason=%s next_action=rebuild_from_request_files",
+                    path, kept, error)
 
 
 def _parent_fd_lock_birth(parent_fd: int, leaf: str, fallback, attempts: list[int]) -> int:
