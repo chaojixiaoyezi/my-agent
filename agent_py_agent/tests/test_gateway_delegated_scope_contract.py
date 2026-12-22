@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 
 from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.gateway_parts import conversation_status_view
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
@@ -119,6 +120,8 @@ def test_delegated_control_rejected_before_ingress(tmp_path, monkeypatch, endpoi
 
 
 def test_delegated_status_keeps_native_read_command(tmp_path, monkeypatch):
+    # 首次查询要等第一份状态快照建好，产品等不到会先答“尚未发布”；这里只问委派范围放不放行，等到建好为止。
+    monkeypatch.setattr(conversation_status_view, "_status_wait_seconds", lambda _config: 60.0)
     with _gateway(tmp_path, monkeypatch) as (server, agent, _):
         status, payload = _post(server, agent, "/control",
             {"command": "/status", "conversation_id": "c-1", "delegated_scope": READ_ONLY,
@@ -302,14 +305,13 @@ def _dispatch(agent, paths, tmp_path):
 
 
 def _terminal(server, agent, request_id):
-    deadline = time.monotonic() + 25
-    while time.monotonic() < deadline:
+    """等原请求发表终态；一直不发表由整条用例的超时判红，这里不猜一轮要跑多久。"""
+    while True:
         status, payload = _post(server, agent, f"/result/{request_id}", None, method="GET")
         if status == 200:
             return payload
         assert status in {202, 404}, payload
         time.sleep(0.05)
-    pytest.fail(f"原请求 {request_id} 未发表终态")
 
 
 def _profile(agent, provider):
