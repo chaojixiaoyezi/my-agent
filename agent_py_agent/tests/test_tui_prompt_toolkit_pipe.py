@@ -168,9 +168,7 @@ def test_submitted_input_is_immediately_available_to_same_session_history(tmp_pa
 
                 pipe_input.send_text("本轮刚提交的三行\n第二行\n第三行")
                 pipe_input.send_bytes(b"\r")
-                # 提交后的空输入框还会查一次补全，查完之前上键归补全菜单，不翻历史。
-                await _drawn(app, lambda: params.jobs.qsize() and app.current_buffer.text == ""
-                             and app.current_buffer.complete_state is None)
+                await _drawn(app, lambda: params.jobs.qsize() and app.current_buffer.text == "")
                 assert params.jobs.get_nowait().user == "本轮刚提交的三行\n第二行\n第三行"
 
                 pipe_input.send_bytes(b"\x1b[A")
