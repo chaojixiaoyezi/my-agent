@@ -107,6 +107,23 @@ export PATH="$HOME/.local/bin:$PATH"
 并在回滚窗口保留旧位置的同值设置。启动日志的 `APPROVAL_SWITCH_CONFIG_MOVED` 指出旧值和应检查的共享文件。
 更新后用隔离会话验证已配置的审批与目标范围约束，再恢复流量。
 
+### 已安装的 systemd 服务补一行 `OOMPolicy=continue`
+
+用户的命令和 Gateway 在同一个 systemd 服务里运行。内存耗尽时内核先杀掉占内存的那条命令，但 systemd 默认的
+`OOMPolicy=stop` 随后会停掉整个服务，所有用户都会中断。新版写出的服务文件已带 `OOMPolicy=continue`：只有那条命令失败，
+服务继续运行。更新不改写已经安装的服务文件，用 systemd 运行的旧安装请补一个附加文件：
+
+```bash
+unit=my-agent-gw-supervisor.service   # 或 my-agent-gateway.service，以实际安装的服务名为准
+mkdir -p ~/.config/systemd/user/"$unit".d
+printf '[Service]\nOOMPolicy=continue\n' > ~/.config/systemd/user/"$unit".d/oom.conf
+systemctl --user daemon-reload
+systemctl --user show "$unit" -p OOMPolicy   # 应显示 OOMPolicy=continue
+```
+
+系统级服务去掉 `--user`，目录换成 `/etc/systemd/system/`。243 之前的 systemd 没有这个设置，也不会因此停掉服务，无需处理。
+以上依据 systemd.service(5) 手册，尚未在真实 systemd 上复现内存耗尽的过程。
+
 ### 安装升代与版本激活的状态分离（`.runtime-db-generation-adoption.json`）
 
 离线更新严格区分**数据代际接管完成**（`data_adoption`）与**新程序激活完成**（`activation`），并在变更首个 owner 运行库前先将原 `current` 身份（`previous_release`）与待发布候选身份（`candidate_release`）写入 `<prefix>/.runtime-db-generation-adoption.json`：
