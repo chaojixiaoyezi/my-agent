@@ -188,15 +188,15 @@
       "count": 1,
       "reason": "cold-path: 仅在该服务首次登记状态计数视图时构造。"
     },
+    "agent/gateway_parts/http_handlers.py::_can_read_finished_request::read_write_text": {
+      "count": 1,
+      "reason": "baseline-d9caa95af pending M21"
+    },
     "agent/gateway_parts/http_handlers.py::_http_idempotent_request_identity::json_dumps_default": {
       "count": 1,
       "reason": "baseline-d9caa95af pending M21"
     },
     "agent/gateway_parts/http_handlers.py::_prepare_http_gateway_input::replace_on_fast_frozen": {
-      "count": 1,
-      "reason": "baseline-d9caa95af pending M21"
-    },
-    "agent/gateway_parts/http_handlers.py::_read_payload_report::read_write_text": {
       "count": 1,
       "reason": "baseline-d9caa95af pending M21"
     },
