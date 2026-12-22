@@ -68,7 +68,7 @@ def _claim_fixture(monkeypatch):
         event("acquire")
         records["acquire"].append(dict(payload))
         state.after_acquire()
-        return None if state.busy else {"claim_id": "claim"}
+        return None if state.busy else {"claim_id": "claim", "thread_id": "thread", "previous_claim": {}}
 
     def finish(payload):
         event("finish")

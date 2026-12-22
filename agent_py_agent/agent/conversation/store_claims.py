@@ -227,6 +227,8 @@ def _previous_claim_summary(data: dict[str, Any], current: float) -> dict[str, A
         "status": status,
         "reason": str(data.get("reason") or ""),
         "task_id": str(data.get("task_id") or ""),
+        "runtime_authority": data.get("runtime_authority"),
+        "started_at": float_value(data.get("started_at")),
         "heartbeat_at": float_value(data.get("heartbeat_at")),
         "expires_at": expires_at,
         "expired": bool(expires_at and expires_at <= current),

@@ -6714,6 +6714,7 @@ def _background_claim_dependencies(
     from .execution_threads import delegated_turn_id
 
     repository = getattr(getattr(scheduler.runtime.agent, "subagents", None), "runtime_db", None)
+    register_lost_attempt = getattr(repository, "register_lost_attempt", None)
     return background_claim.BackgroundClaimDependencies(
         attempt=attempt,
         claims=scheduler.store.claims,
@@ -6726,6 +6727,8 @@ def _background_claim_dependencies(
         ),
         recovery_block=scheduler._recovery_guard.block_for_task,
         recovery_claim_scope=getattr(repository, "recovery_claim_scope", None),
+        register_lost_attempt=register_lost_attempt and partial(
+            register_lost_attempt, owner_id=scheduler.runtime.agent.home_paths.owner_id),
         restart_pending_wake=scheduler.store.wakes.pending_one,
         source_admission=partial(
             _background_wake_source_admission,

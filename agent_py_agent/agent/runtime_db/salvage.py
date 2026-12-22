@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import stat
+import time
 import uuid
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
@@ -18,6 +20,12 @@ from ..contracts.optimization_contracts import StoreSchemaNewerError
 from ..io import sqlite_probe
 from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_scope import sqlite_connection_scope
+from .operations import (
+    AGENT_RUN_TERMINAL_STATUSES,
+    ATTEMPT_STATUS_UNKNOWN,
+    LOST_OPERATION_SQL,
+    OP_UNKNOWN,
+)
 from .recovery_guard import (
     RuntimeDatabaseDeferred,
     close_runtime_connection,
@@ -29,7 +37,22 @@ from .recovery_guard import (
     runtime_db_recovery_pending,
 )
 from .repository import RuntimeRepository
-from .schema import SALVAGE_REQUEST_SUFFIX, require_runtime_schema_generation, runtime_db_identity
+from .schema import (
+    RECORDS_LOST_KEY,
+    RECORDS_SINCE_KEY,
+    SALVAGE_REQUEST_SUFFIX,
+    require_runtime_schema_generation,
+    runtime_db_identity,
+)
+
+_LOGGER = logging.getLogger(__name__)
+# 这些是运行环境的问题，不是库坏了：读不成不能当成数据丢了。
+_ENVIRONMENT_CODES = frozenset({
+    sqlite3.SQLITE_PERM, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_NOMEM, sqlite3.SQLITE_READONLY,
+    sqlite3.SQLITE_INTERRUPT, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_FULL, sqlite3.SQLITE_CANTOPEN,
+})
+# 执行轮做过什么只记在这两张表里。
+_EFFECT_TABLES = frozenset({"tool_operations", "resource_mutations"})
 
 
 @contextmanager
@@ -93,9 +116,47 @@ def _count(conn, schema, table):
     return int(_rows(conn, f"SELECT count(*) FROM {schema}.{_quote(table)}")[0][0])
 
 
+def _require_damage(error):
+    if sqlite_error_details(error).get("sqlite_primary_code") in _ENVIRONMENT_CODES:
+        raise error
+
+
+def _copy_readable_rows(conn, table):
+    """坏一页只丢那一页：从头读到坏处，再从尾倒着读到坏处，两段都留下。先读完一批再写，坏页的读错不落在写事务里。"""
+    from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
+
+    names = ",".join(map(_quote, _columns(conn, table)))
+    insert = f"INSERT OR IGNORE INTO main.{_quote(table)}({names}) VALUES({','.join('?' * (names.count(',') + 1))})"
+    before, edges = conn.total_changes, {"ASC": -(1 << 63), "DESC": (1 << 63) - 1}
+    for order in edges:
+        damaged = False
+        while not damaged:
+            batch = []
+            try:
+                with closing(conn.execute(
+                    f"SELECT rowid,{names} FROM src.{_quote(table)} NOT INDEXED WHERE rowid > ? AND rowid < ? "
+                    f"ORDER BY rowid {order} LIMIT ?", (*edges.values(), RETENTION_SCAN_SLICE_ENTRIES),
+                )) as cursor:
+                    for row in cursor:
+                        batch.append(row)
+            except sqlite3.DatabaseError as error:
+                _require_damage(error)
+                damaged = True
+            if not batch:
+                break
+            with closing(conn.executemany(insert, (row[1:] for row in batch))):
+                pass
+            conn.commit()
+            edges[order] = batch[-1][0]
+    return conn.total_changes - before
+
+
 def _copy_table(conn, table):
-    """每表独立提交；指纹由规范安装器拥有，不计入源候选行或实际复制行。"""
+    """每表独立提交；指纹由规范安装器拥有，不计入源候选行或实际复制行。整表读不通时留下读得出的行，error 如实写明。"""
     result = {"source_rows": None, "copied": 0, "error": ""}
+    if table == "metadata":
+        # 起始时刻跟着原来的记录走；安装器给新库写的那一个不能冒充。
+        _execute(conn, "DELETE FROM main.metadata WHERE key=?", (RECORDS_SINCE_KEY,))
     try:
         result["source_rows"] = _count(conn, "src", table)
         columns = _columns(conn, table)
@@ -114,7 +175,9 @@ def _copy_table(conn, table):
         result["copied"] = copied
     except sqlite3.DatabaseError as error:
         conn.rollback()
+        _require_damage(error)
         result["error"] = str(error)
+        result["copied"] = _copy_readable_rows(conn, table)
     return result
 
 
@@ -138,6 +201,7 @@ def _copy_events(conn, batch_rows):
                     for row in cursor:
                         batch.append(row)
             except sqlite3.DatabaseError as failure:
+                _require_damage(failure)
                 error = str(failure)
             if batch:
                 with closing(conn.executemany(f"INSERT INTO main.runtime_events({names}) VALUES({placeholders})", batch)):
@@ -149,6 +213,7 @@ def _copy_events(conn, batch_rows):
                 break
     except sqlite3.DatabaseError as failure:
         conn.rollback()
+        _require_damage(failure)
         error = error or str(failure)
     return copied, last_seq, error
 
@@ -201,10 +266,13 @@ def salvage_runtime_db(source: Path, target: Path, *, batch_rows: int | None = N
         attached = False
         try:
             try:
+                # 文件比头部写的页数短（断电截断）时，SQLite 默认整份拒读；这样前半段仍读得出来。源库只读挂载，不会被改。
+                _execute(conn, "PRAGMA writable_schema=ON")
                 _execute(conn, "ATTACH DATABASE ? AS src", (source.as_uri() + "?mode=ro",))
                 attached = True
                 source_tables = set(_tables(conn, "src"))
             except sqlite3.DatabaseError as error:
+                _require_damage(error)
                 for table in _tables(conn, "main"):
                     tables[table] = {"source_rows": None, "copied": 0, "error": str(error)}
                 events_error = str(error)
@@ -221,6 +289,7 @@ def salvage_runtime_db(source: Path, target: Path, *, batch_rows: int | None = N
                 conn.rollback()
             if attached:
                 _execute(conn, "DETACH DATABASE src")
+            _execute(conn, "PRAGMA writable_schema=OFF")
         try:
             integrity = str(_rows(conn, "PRAGMA integrity_check")[0][0])
         except sqlite3.DatabaseError as error:
@@ -381,9 +450,58 @@ def _validate_candidate(candidate, receipt, facts):
         if (events != receipt["events_copied"] or last != receipt["events_last_seq"]
                 or not watermark or watermark[0][0] < facts["watermark"]):
             raise ValueError("runtime_db_candidate_watermark_unverified")
-        busy, frames, merged = _rows(conn, "PRAGMA wal_checkpoint(TRUNCATE)")[0]
-        if busy or frames != merged:
-            raise RuntimeDatabaseDeferred("candidate_wal_busy")
+        _merge_candidate_wal(conn)
+    _sync_closed_candidate(candidate)
+
+
+def _accept_readable_part(db, state, reason):
+    """坏掉的部分找不回来时，这个人也要能继续用：发表读得出的部分，写明缺了什么，原库的备份照旧留着。
+
+    查不到记录不等于没有做过。新库记下这一刻，更早开始又查不到记录的事都是结果未知；操作账不全时，留下来的未结清
+    执行轮各补一条结果未知的操作，原有的恢复检查就都认得出来，不会自动再做一遍。
+    """
+    candidate, now = _artifact(db, state, "candidate"), time.time()
+    lost = {table: f"{row['copied']}/{'?' if row['source_rows'] is None else row['source_rows']}"
+            for table, row in state["receipt"]["tables"].items() if row["error"] or row["copied"] != row["source_rows"]}
+    with _recovery_connection(candidate, read_only=False) as conn:
+        require_runtime_schema_generation(conn)
+        if _rows(conn, "PRAGMA integrity_check") != [("ok",)]:
+            raise ValueError("runtime_db_candidate_integrity_unverified")
+        if lost:
+            _mark_lost_records(conn, lost, now)
+            for key, value in ((RECORDS_SINCE_KEY, repr(now)), (RECORDS_LOST_KEY, state["backup"])):
+                _execute(conn, "INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                         (key, value))
+            conn.commit()
+        _merge_candidate_wal(conn)
+    _sync_closed_candidate(candidate)
+    state["lost"] = lost
+    _LOGGER.warning(
+        "RUNTIME_DB_RECORDS_LOST path=%s kept_as=%s lost=%s events_error=%s reason=%s "
+        "坏掉的运行记录已另存，读得出的部分已接着用；查不到记录的未结清工作按结果未知处理，不会自动重做",
+        db, state["backup"], json.dumps(lost), state["receipt"]["events_error"] or "-", reason)
+
+
+def _mark_lost_records(conn, lost, now):
+    finished = ",".join(f"'{status}'" for status in sorted(AGENT_RUN_TERMINAL_STATUSES))
+    if "agent_attempts" in lost:
+        _execute(conn, "INSERT OR IGNORE INTO agent_attempts(attempt_id,agent_run_id,attempt_generation,status,started_at,ended_at) "
+                 "SELECT current_attempt_id,agent_run_id,current_attempt_generation,?,updated_at,? FROM agent_runs r "
+                 f"WHERE current_attempt_id != '' AND status NOT IN ({finished}) "
+                 "AND NOT EXISTS (SELECT 1 FROM agent_attempts a WHERE a.attempt_id=r.current_attempt_id)",
+                 (ATTEMPT_STATUS_UNKNOWN, now))
+    if _EFFECT_TABLES & lost.keys():
+        _execute(conn, LOST_OPERATION_SQL + "WHERE status IN ('','created','running',?)", (OP_UNKNOWN, now, ATTEMPT_STATUS_UNKNOWN))
+    _execute(conn, "DELETE FROM thread_stop_fences WHERE attempt_id NOT IN (SELECT attempt_id FROM agent_attempts)")
+
+
+def _merge_candidate_wal(conn):
+    busy, frames, merged = _rows(conn, "PRAGMA wal_checkpoint(TRUNCATE)")[0]
+    if busy or frames != merged:
+        raise RuntimeDatabaseDeferred("candidate_wal_busy")
+
+
+def _sync_closed_candidate(candidate):
     # SQLite 连接全关后再核 sidecar；最终发布的主文件必须独立可用。
     wal = Path(f"{candidate}-wal")
     if wal.exists() and wal.stat().st_size:
@@ -396,16 +514,25 @@ def _validate_candidate(candidate, receipt, facts):
     json_io._sync_parent_directory(candidate)
 
 
+def _remove_artifacts(db, state):
+    """只移除本次 journal 明确列出的产物，不扫描历史归档。"""
+    for key in ("candidate", "backup"):
+        if key in state:
+            artifact = _artifact(db, state, key)
+            for suffix in _RECOVERY_SUFFIXES:
+                Path(f"{artifact}{suffix}").unlink(missing_ok=True)
+
+
+def _refused_newer_schema(state):
+    return state.get("phase") == "requires_recovery" and (
+        state.get("error", {}).get("exception_type") == StoreSchemaNewerError.__name__)
+
+
 def _complete_recovery(db, state, status, *, preserve_evidence=False):
     report = {**state, "status": status, "path": str(db), "published_identity": runtime_db_identity(db)}
     json_io.write_private_json_file_atomic_unlocked(Path(f"{db}.recovery-result.json"), report)
     if status == "healthy" and not preserve_evidence:
-        # 瞬态故障清除时只移除本次 journal 明确列出的产物，不扫描历史归档。
-        for key in ("candidate", "backup"):
-            if key in state:
-                artifact = _artifact(db, state, key)
-                for suffix in _RECOVERY_SUFFIXES:
-                    Path(f"{artifact}{suffix}").unlink(missing_ok=True)
+        _remove_artifacts(db, state)
     _marker(db).unlink(missing_ok=True)
     json_io._sync_parent_directory(db)
     return report
@@ -525,8 +652,13 @@ def _recover_locked(db, state, expected_identity, batch_rows):
     if tuple(state.get("identity", ())) != current:
         state.clear()
         state["identity"] = list(current)
-    if state.get("phase") == "requires_recovery":
+    if _refused_newer_schema(state):
         raise _RecoveryStopped({**state, "status": "requires_recovery", "path": str(db)})
+    if state.get("phase") == "requires_recovery":
+        # 旧版本抢救不全就停在这里，这个人从此打不开。源库还在原地没动过，从头再抢救一次。
+        _remove_artifacts(db, state)
+        state.clear()
+        state["identity"] = list(current)
     if state.get("phase") != "candidate_ready":
         token = uuid.uuid4().hex
         state.update(backup=db.name + ".damaged-" + token,
@@ -537,14 +669,23 @@ def _recover_locked(db, state, expected_identity, batch_rows):
         _save_state(db, state, "building_candidate")
         receipt = salvage_runtime_db(db, _artifact(db, state, "candidate"), batch_rows=batch_rows)
         state["receipt"] = receipt.to_dict()
-        state["facts"] = _source_facts(db)
-        state["events_loss"] = bool(receipt.events_error or receipt.events_last_seq < state["facts"]["watermark"])
+        try:
+            state["facts"] = _source_facts(db)
+            state["events_loss"] = bool(receipt.events_error or receipt.events_last_seq < state["facts"]["watermark"])
+            _validate_candidate(_artifact(db, state, "candidate"), state["receipt"], state["facts"])
+        except StoreSchemaNewerError:
+            raise
+        except (sqlite3.DatabaseError, ValueError) as error:
+            # 只有坏页、坏文件头和核对不上才算找不回来；连接关不上、忙等仍留着源库以后再来。
+            if isinstance(error, sqlite3.Error) and sqlite_error_details(error)["sqlite_primary_code"] not in (
+                    sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+                raise
+            _accept_readable_part(db, state, error)
     candidate = _artifact(db, state, "candidate")
     if state.get("phase") == "candidate_ready" and (
             runtime_db_identity(candidate) != tuple(state["candidate_identity"])
             or _file_digest(candidate) != state["candidate_digest"]):
         raise ValueError("runtime_db_candidate_identity_changed")
-    _validate_candidate(candidate, state["receipt"], state["facts"])
     state.update(candidate_identity=list(runtime_db_identity(candidate)), candidate_digest=_file_digest(candidate))
     _save_state(db, state, "candidate_ready")
     # 最后一个校验连接关闭后再独立复核：瞬态 WAL 不一致清除时不作无谓换库。
@@ -571,7 +712,7 @@ def recover_runtime_database(path: Path, *, expected_identity: tuple[int, int], 
     try:
         state = _load_state(db)
         current = runtime_db_identity(db)
-        if state.get("phase") == "requires_recovery" and tuple(state.get("identity", ())) == current:
+        if _refused_newer_schema(state) and tuple(state.get("identity", ())) == current:
             if "candidate" in state:
                 retire_idle_runtime_connections(_artifact(db, state, "candidate"))
             return {**state, "status": "requires_recovery", "path": str(db)}

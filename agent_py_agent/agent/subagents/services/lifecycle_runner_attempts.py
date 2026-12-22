@@ -298,7 +298,18 @@ def reconcile_dead_runner_attempt(
         return {"ready": True, "reason": "legacy_unmanaged"}
     run = repo.agent_run_for_run_id(str(run_id or "").strip())
     if run is None:
-        return {"ready": True, "reason": "legacy_unregistered"}
+        task = manager.load(run_id)
+        authority = task.attributes.get("runtime_authority")
+        if not authority:
+            return {"ready": True, "reason": "legacy_unregistered"}
+        # 登记过、现在却查不到，是运行记录丢了：不知道它做到哪一步，按失败交还上级，不重跑。
+        repo.register_lost_attempt(
+            {**authority, "run_id": run_id, "attempt_id": normalized_attempt_id}, started_at=task.created_at,
+            owner_id=task.owner, thread_id=str(task.attributes.get("conversation_thread_id") or ""), role=task.role)
+        return {"ready": False, "reason": "runtime_records_lost", "terminal_projection": {
+            "runtime_status": "failed", "runtime_reason": "runtime_records_lost",
+            "message": "运行记录文件坏了，查不到这个子代理坏掉之前做到哪一步，结果未知；没有自动重做，需要时请先核对再重新派。",
+        }}
     current_attempt_id = str(run["current_attempt_id"] or "").strip()
     if current_attempt_id != normalized_attempt_id:
         return {

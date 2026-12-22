@@ -168,6 +168,8 @@ def test_quarantined_claim_keeps_started_round_unknown_and_closes_unstarted_roun
     case = monitor
     repo = case.agent.scheduler_repository
     service = case.agent.scheduler_service
+    with case.agent.subagents.runtime_db.transaction() as conn:  # 这里用假时刻，执行账要比它早
+        conn.execute("UPDATE metadata SET value='0' WHERE key='records_since'")
     run, wake = _ready(case, 1000)
     started = service.claim_wake(wake, lease_seconds=20, now=1001).claim
     assert started is not None and started.run["claim_epoch"] == 1

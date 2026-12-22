@@ -752,7 +752,7 @@ def test_readonly_open_corruption_reports_numeric_cause_without_recovery_writes(
 
 
 @pytest.mark.parametrize("table", [None, "tasks"])
-def test_unverifiable_core_is_retained_and_deduplicated(tmp_path, monkeypatch, table):
+def test_unverifiable_core_goes_on_once_with_the_readable_part(tmp_path, monkeypatch, table):
     source = _source(tmp_path / "source/runtime.db")
     if table:
         db = _damaged_copy(source, tmp_path / "owner/runtime.db", table=table)
@@ -763,12 +763,12 @@ def test_unverifiable_core_is_retained_and_deduplicated(tmp_path, monkeypatch, t
     identity, raw = runtime_db_identity(db), db.read_bytes()
     _request(db).touch()
     first = salvage.recover_runtime_database(db, expected_identity=identity)
-    assert first["status"] == "requires_recovery", first
-    assert db.with_name(first["candidate"]).exists()
+    assert first["status"] == "recovered" and first["lost"]["tasks"].startswith("0/"), first
+    assert db.with_name(first["backup"]).read_bytes() == raw and not _request(db).exists()
     monkeypatch.setattr(salvage, "salvage_runtime_db", lambda *a, **kw: pytest.fail("同源不可重复抢救"))
     second = salvage.recover_runtime_database(db, expected_identity=identity)
-    assert second["status"] == "requires_recovery"
-    assert db.read_bytes() == raw and runtime_db_identity(db) == identity and _request(db).exists()
+    assert second["status"] == "already_recovered"
+    assert RuntimeRepository(db).records_lost() == first["backup"]
     healthy = RuntimeRepository(tmp_path / "healthy/runtime.db")
     with healthy._runtime_connection() as conn:
         assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 0

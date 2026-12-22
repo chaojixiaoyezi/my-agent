@@ -73,6 +73,7 @@ from ..conversation.host_notices import (
     host_notice,
     host_notices_from,
     pending_host_notices,
+    queue_host_notice,
     turn_host_notices,
 )
 
@@ -866,6 +867,17 @@ def _turn_tool_notices(
     return tuple(notice for notice in rows if notice.notice_id not in seen)
 
 
+def _queue_records_lost_notice(agent, store, thread_id) -> None:
+    """坏掉的运行记录换成新账以后，在这个人下一次说话的会话里告诉他一次。"""
+    repo = agent.subagents.runtime_db
+    kept_as = repo.records_lost()
+    if kept_as and queue_host_notice(store, thread_id, host_notice(
+        "runtime_db", "records_lost",
+        f"你的运行记录文件坏了，已经另存为 {kept_as}；坏掉之前没做完的事不会自动重做，需要的话再说一遍。", dedupe_key=kept_as,
+    )):
+        repo.records_lost_told(kept_as)
+
+
 # LLM: 开轮读取原队列，收尾只发布传入的新提示；不取走，最终回复提交才按编号消费，失败留下一轮。没有流也返回同批提示。
 # 函数用途: 让开轮提示与收尾设置变化共用同一个前台流出口和最终交付批次。
 def _publish_gateway_host_notices(
@@ -875,6 +887,8 @@ def _publish_gateway_host_notices(
 ) -> tuple[HostNotice, ...]:
     if notices is None:
         store = getattr(context.agent, "conversation_store", None)
+        if store is not None and conversation.thread_id:
+            _queue_records_lost_notice(context.agent, store, conversation.thread_id)
         notices = pending_host_notices(store, conversation.thread_id) if store is not None and conversation.thread_id else ()
     if notices and isinstance(context.on_chunk, BufferedChunkStreamWriter):
         write_host_notice_events(context.on_chunk, notices)
@@ -1446,7 +1460,8 @@ def _recover_gateway_active_turn_authority(
             original = restart_binding["attempt_id"]
             proof.predecessor = (result.get("attempt_id") or original, original)
         return None
-    if recovery_status == "absent" and not carried_archive_tool_calls and not restart_binding:
+    # 绑定过执行身份才会开工；绑定过又查不到是运行记录丢了，不能当成没有开始。
+    if recovery_status == "absent" and not carried_archive_tool_calls and not context.request.get("runtime_authority"):
         return None
     # 诊断同时给出网关侧身份：发布绑定的执行代次、当前认领的执行代次与租约代次，配合 RuntimeDB 的 binding_mismatch
     # 能直接看出是哪一个 ID 变了（60-TUI w39 的回执只有 execution_binding_changed，无法区分）。
