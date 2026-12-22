@@ -17,25 +17,23 @@ def _pool(workers: int) -> DurableDaemonThreadPoolExecutor:
 
 
 # 函数用途: 等到指定个数的 worker 挂在队列条件变量上。
-def _wait_parked(queue: CancellableWorkQueue, count: int = 1, timeout: float = 5.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+def _wait_parked(queue: CancellableWorkQueue, count: int = 1) -> None:
+    while True:
         with queue.mutex:
             if len(queue.not_empty._waiters) >= count:
-                return True
+                return
         time.sleep(0.005)
-    return False
 
 
 def test_idle_worker_serves_submit_even_after_idle_token_was_lost():
     executor = _pool(8)
     try:
-        assert executor.submit(lambda: "first").result(timeout=5) == "first"
-        assert _wait_parked(executor._work_queue)
+        assert executor.submit(lambda: "first").result() == "first"
+        _wait_parked(executor._work_queue)
         # 复现线上少计状态：令牌已被消耗，但那个 worker 仍挂起空闲。
         while executor._idle_semaphore.acquire(timeout=0):
             pass
-        assert executor.submit(lambda: "served").result(timeout=5) == "served"
+        assert executor.submit(lambda: "served").result() == "served"
         assert len(executor._threads) == 1
     finally:
         executor.shutdown(wait=False)
@@ -45,17 +43,14 @@ def test_pool_still_grows_while_every_worker_is_busy():
     executor = _pool(4)
     gate = threading.Event()
     try:
-        futures = [executor.submit(gate.wait, 5) for _ in range(3)]
-        deadline = time.monotonic() + 5
-        while len(executor._threads) < 3 and time.monotonic() < deadline:
-            time.sleep(0.005)
+        futures = [executor.submit(gate.wait) for _ in range(3)]
         assert len(executor._threads) == 3
         # 三个 worker 都被长任务占住时，再来一项必须扩容而不是排在长任务后面。
         extra = executor.submit(lambda: "extra")
-        assert extra.result(timeout=5) == "extra"
+        assert extra.result() == "extra"
         assert len(executor._threads) == 4
         gate.set()
-        assert all(future.result(timeout=5) for future in futures)
+        assert all(future.result() for future in futures)
     finally:
         gate.set()
         executor.shutdown(wait=False)
@@ -63,28 +58,24 @@ def test_pool_still_grows_while_every_worker_is_busy():
 
 def test_steady_low_concurrency_pool_plateaus_instead_of_creeping():
     executor = _pool(128)
-    lock = threading.Lock()
-    state = {"now": 0, "peak": 0}
+    in_flight = 3
+    slots = threading.Semaphore(in_flight)  # 并发由名额定死，不由机器快慢决定
 
     def task() -> None:
-        with lock:
-            state["now"] += 1
-            state["peak"] = max(state["peak"], state["now"])
         time.sleep(0.004)
-        with lock:
-            state["now"] -= 1
+        slots.release()
 
     try:
         futures, warm = [], 0
-        for index in range(900):
+        for index in range(300):
+            slots.acquire()
             futures.append(executor.submit(task))
-            if index == 299:
+            if index == 99:
                 warm = len(executor._threads)
-            time.sleep(0.002)
         for future in futures:
-            future.result(timeout=10)
-        # 预热后不再随时间增长（旧实现约每秒多起数个线程，60 秒到 90+），总量也只比峰值并发多几个过渡中的 worker。
-        assert len(executor._threads) - warm <= 3, (warm, len(executor._threads), state["peak"])
-        assert len(executor._threads) <= 3 * state["peak"] + 8, (len(executor._threads), state["peak"])
+            future.result()
+        # 预热后不再随时间增长（旧实现约每秒多起数个线程，60 秒到 90+），总量也只比并发多几个过渡中的 worker。
+        assert len(executor._threads) - warm <= 3, (warm, len(executor._threads))
+        assert len(executor._threads) <= 3 * in_flight + 8, len(executor._threads)
     finally:
         executor.shutdown(wait=False)

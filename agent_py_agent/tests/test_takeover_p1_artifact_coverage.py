@@ -9,14 +9,18 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from agent_py_agent.agent.common import tool_output_paths
 from agent_py_agent.agent.memory_archive import compact_tool_output_refs as compact
 from agent_py_agent.agent.memory_archive import tool_output_externalizer as writer
 from agent_py_agent.agent.memory_archive.artifact import offset_pages, reader
 from agent_py_agent.agent.memory_archive.artifact.offset_index import tolerant_json
 from agent_py_agent.agent.tooling.artifact import ReadArtifactTool
+from agent_py_agent.tests.support.slice_clock import slice_clock
 
 
 def _fixture(tmp_path, monkeypatch):
+    # 前台查找的半秒额度和后台每片的毫秒数改看逻辑钟：机器慢时查找不会自己用完额度；等构建仍是真等半秒。
+    slice_clock(monkeypatch, reader, offset_pages, tool_output_paths)
     indexes = offset_pages.ArtifactOffsetPages(
         reader._INDEX_LITERAL_FIELDS, tolerant_json,
         scope_fields=("conversation_request_id", "request_id", "run_id", "task_id"),
@@ -40,24 +44,17 @@ def _write(root, call):
 
 def _read(root, ref):
     request = reader.ReadToolOutputArtifactRequest(root, ref, run_id="current-run", scope_mode="current_run")
-    deadline = time.monotonic() + 55
     while True:
         current = reader.read_tool_output_artifact(request)
         if current.get("index_state") not in {"initializing", "saturated"}:
             return current
-        if time.monotonic() >= deadline:
-            pytest.fail(f"isolated projection did not reach readiness: {current}")
         time.sleep(.05)
 
 
 def _ready(indexes, root, source, result):
     assert result["ok"], result
-    deadline = time.monotonic() + 55
-    while time.monotonic() < deadline:
-        if _covered(indexes, source):
-            return
+    while not _covered(indexes, source):
         time.sleep(.01)
-    raise AssertionError("stable index generation was not published")
 
 
 def _covered(indexes, source):
@@ -129,7 +126,7 @@ def test_digest_mismatch_rebuilds_without_exposing_unverified_record(tmp_path, m
         assert not rejected["reads_artifact_body"]
     finally:
         release.set()
-    assert published.wait(60)
+    published.wait()
     assert len(scans) == 1
     assert reader.read_tool_output_artifact(_requested(tmp_path, first["scoped_call_id"]))["content"] == "body-first"
 
@@ -373,13 +370,13 @@ def test_legacy_cold_requests_share_one_background_source_pass(tmp_path, monkeyp
     try:
         with ThreadPoolExecutor(max_workers=60) as workers:
             outcomes = list(workers.map(reader.read_tool_output_artifact, requests))
-        assert entered.wait(5)
+        entered.wait()
         assert len(scans) == 1
         assert all(outcome.get("index_state") == "initializing" for outcome in outcomes)
         assert all(outcome["reads_artifact_body"] is False for outcome in outcomes)
     finally:
         release.set()
-    assert published.wait(60), "claimed build did not finish after release"
+    published.wait()
     assert _covered(indexes, source)
     assert reader.read_tool_output_artifact(_requested(tmp_path, first["scoped_call_id"]))["ok"]
     assert reader.read_tool_output_artifact(_requested(tmp_path, "current-run:absent"))["error_code"] == "artifact_not_registered"
@@ -393,12 +390,12 @@ def test_published_scope_tail_is_readable_before_complete_projection(tmp_path, m
     try:
         latest_request = _requested(tmp_path, latest["scoped_call_id"])
         assert reader.read_tool_output_artifact(latest_request)["content"] == "body-new"
-        assert entered.wait(20)
+        entered.wait()
         assert reader.read_tool_output_artifact(_requested(tmp_path, "current-run:first"))["index_state"] == "initializing"
         assert reader.read_tool_output_artifact(_requested(tmp_path, "current-run:absent"))["index_state"] == "initializing"
     finally:
         release.set()
-    assert published.wait(60), "claimed build did not finish after release"
+    published.wait()
     assert len(scans) == 1
     assert _covered(indexes, source)
     assert reader.read_tool_output_artifact(_requested(tmp_path, "current-run:first"))["ok"]

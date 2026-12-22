@@ -20,6 +20,7 @@ from agent_py_agent.agent.user_space import owner_maintenance as maintenance
 from agent_py_agent.agent.user_space import storage_activation as activation
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.cli import gateway_loops as loops
+from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
 from agent_py_agent.tests.test_fr_storage_lane_watchdog import StorageVisit, drive_retirement
 from agent_py_agent.tests.test_storage_enabled import _seed
 from agent_py_agent.tests.test_storage_enabled import home as home
@@ -198,7 +199,7 @@ def test_sample_batch_tracks_each_owner_and_rechecks_new_reference(home, monkeyp
     assert checked[-1][1:] == (True, True)
 
 
-def test_derived_prune_reuses_batch_not_burst_or_new_deadline(home, monkeypatch):
+def test_derived_prune_reuses_batch_not_burst_or_new_deadline(home, monkeypatch, product_clock):
     from agent_py_agent.agent.local_storage.fts_upgrade import (
         current_tick_budget,
         fts_upgrade_tick_scope,
@@ -220,7 +221,7 @@ def test_derived_prune_reuses_batch_not_burst_or_new_deadline(home, monkeypatch)
     now = datetime.now(UTC)
     # b5c94056b 让每拍扫描行数服从共同截止时间；原合同是一拍只索取一片引用，并非固定 256+2 行。
     for visit in range(1, 101):
-        deadline = time.monotonic() + 10
+        deadline = product_clock.now + 10
         with fts_upgrade_tick_scope(deadline=deadline) as outer:
             result = maintenance._prune_local_store_derived_records(root, now=now)
         assert len(checked) == visit and checked[-1][2] is outer and outer.deadline == deadline

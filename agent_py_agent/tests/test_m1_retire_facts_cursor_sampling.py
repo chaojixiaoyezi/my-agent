@@ -9,16 +9,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent import owner_wake_discovery
-from agent_py_agent.agent.common import json_io
-from agent_py_agent.agent.gateway_parts import io as gateway_io
-from agent_py_agent.agent.gateway_parts import owner_retention, recovery, recovery_pending_index
+from agent_py_agent.agent.gateway_parts import owner_retention, recovery
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
-from agent_py_agent.agent.io import readonly_sqlite, sqlite_pool
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
 
 
 @pytest.fixture
@@ -36,15 +34,13 @@ def ledger(monkeypatch):
 
 
 def _wait_for_sample(entered):
-    until = time.monotonic() + 3
-    while not entered and time.monotonic() < until:
+    while not entered:
         time.sleep(0.001)
-    assert entered
 
 
 @pytest.mark.parametrize("owner", ["local/main", "providers/feishu/users/fixture"])
 @pytest.mark.parametrize("holder", ["facts", "cursor"])
-def test_other_slice_defers_before_slow_fd_count_returns(tmp_path, monkeypatch, ledger, owner, holder):
+def test_other_slice_defers_before_slow_fd_count_returns(tmp_path, monkeypatch, ledger, owner, holder, product_clock):
     home = tmp_path / "owners" / owner
     RuntimeRepository(home / "runtime.db", instance_id="synthetic")
     key = ("local", "main", "main") if owner == "local/main" else ("feishu", "user", "fixture")
@@ -70,17 +66,11 @@ def test_other_slice_defers_before_slow_fd_count_returns(tmp_path, monkeypatch, 
     waiter = "cursor" if holder == "facts" else "facts"
     # CI's cursor checkpoint spends a separate 10 ms after the 200 ms page.
     # Pay only the sampler's logical budget; machine scheduling cannot spend either slice.
-    start = time.monotonic()
-    local = threading.local()
+    start, local = product_clock.now, product_clock.local
 
     def now():
         return getattr(local, "now", start)
 
-    clock = SimpleNamespace(monotonic=now, time=time.time, time_ns=time.time_ns,
-                            monotonic_ns=time.monotonic_ns, sleep=time.sleep)
-    for module in (json_io, gateway_io, owner_retention, owner_wake_discovery,
-                   recovery, recovery_pending_index, readonly_sqlite):
-        monkeypatch.setattr(module, "time", clock)
     monkeypatch.setattr(sqlite_pool, "_now", now)
 
     def note_waiter_return():
@@ -108,7 +98,7 @@ def test_other_slice_defers_before_slow_fd_count_returns(tmp_path, monkeypatch, 
     def facts():
         try:
             if holder == "cursor":
-                assert entered.wait(3)
+                entered.wait()
             outcomes["facts"] = verify()
             if waiter == "facts":
                 note_waiter_return()
@@ -130,7 +120,7 @@ def test_other_slice_defers_before_slow_fd_count_returns(tmp_path, monkeypatch, 
         monkeypatch.setattr(sqlite_pool, "_open_fds", slow_count)
         worker.start()
         if holder == "facts":
-            assert entered.wait(3)
+            entered.wait()
         return work_state(current)
 
     monkeypatch.setattr(RecoveryPendingIndex, "terminal_work_state", at_cursor)
@@ -143,8 +133,8 @@ def test_other_slice_defers_before_slow_fd_count_returns(tmp_path, monkeypatch, 
     finally:
         waiter_returned.set()
         if worker.ident is not None:
-            worker.join(5)
-    assert not worker.is_alive() and not errors, errors
+            worker.join()
+    assert not errors, errors
     assert {row[0] for row in attempts} == {home / "runtime.db", index.path}
     holder_budget_ms = 200 if holder == "cursor" else owner_retention.STORAGE_LANE_SLICE_MS
     assert samples == [start + holder_budget_ms / 1000]

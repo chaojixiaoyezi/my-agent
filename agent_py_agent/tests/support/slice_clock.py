@@ -40,13 +40,14 @@ def product_clock(monkeypatch):
     """期限要穿过很多产品模块时用：本仓代码（含用例里才导入的模块）看到的 time.monotonic 都是 clock.now，用例推进它才走。
 
     标准库和第三方库照旧看真实时间，事件和条件变量的等待也是真的等。夹具结束后，已经拿走这个函数的模块自动回到真实时间。
+    某个线程要走得比别人快时，在那个线程里设 clock.local.now。
     """
     real = time.monotonic
-    clock = SimpleNamespace(now=real(), active=True)
+    clock = SimpleNamespace(now=real(), local=threading.local(), active=True)
 
     def monotonic():
         ours = clock.active and sys._getframe(1).f_globals.get("__name__", "").startswith("agent_py_agent.")
-        return clock.now if ours else real()
+        return getattr(clock.local, "now", clock.now) if ours else real()
 
     monkeypatch.setattr(time, "monotonic", monotonic)
     for name, module in list(sys.modules.items()):
