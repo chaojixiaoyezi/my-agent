@@ -13449,7 +13449,7 @@
       "value": 5000000,
       "unit": "个",
       "category": "上限预算",
-      "description": ""
+      "description": "measured: 12-22 五百万对相同的行 difflib 要 0.8 秒 CPU；2 万行里每隔一行改一处 7.4 秒。"
     },
     {
       "name": "_DIFF_MAX_ROWS",
