@@ -1,6 +1,6 @@
-# 编译采样用的固定工作量，只在编译时跑，不进 wheel：把产品里常见的 SQL 写法各跑一些，编译器据此安排代码。
+# 编译采样用的固定工作量，只在编译时跑，不进 wheel：把产品里常见的 SQL 和 JSON 写法各跑一些，编译器据此安排代码。
 # 没跑到的函数会按体积而不是速度编译，产品用上新的 SQL 能力时在这里补一句。
-# 模块用途: 在临时目录里用自建数据走一遍常用语句，为第二遍编译提供性能数据。
+# 模块用途: 在临时目录里用自建数据走一遍常用语句和编解码，为第二遍编译提供性能数据。
 import json
 import sqlite3
 import sys
@@ -49,7 +49,24 @@ def rows(count):
         yield i % 97, ("open", "done", "wait")[i % 3], f"{WORDS[i % 8]}-{i % 500}", i * 0.5, doc, bytes(i % 300)
 
 
+def json_work():
+    text = 'line one\nline "two" with a longer tail, 监控任务已经完成\t'
+    turn = {"role": "user", "id": 7, "final": True, "parent": None, "cost": 0.125, "usage": {"input": 1200, "output": 88},
+            "content": [{"type": "text", "text": text * 6}, {"type": "tool", "name": "run_command", "input": {"command": "ls"}}]}
+    body = {"model": "m", "stream": False, "messages": [dict(turn, id=i, cost=i / 7) for i in range(40)], 5: 1.5, None: []}
+    for options in ({}, {"ensure_ascii": False}, {"ensure_ascii": False, "separators": (",", ":")}, {"indent": 2}):
+        for i in range(150):
+            json.loads(json.dumps(body, **options))
+    plain = {str(key): value for key, value in body.items()}
+    for i in range(150):
+        json.dumps(plain, ensure_ascii=False, sort_keys=True)
+    for i in range(6000):
+        json.loads(json.dumps(turn["usage"]))
+        json.dumps({"rows": [{"id": i, "ok": True, "v": [1, 2, 3], "m": {}}]}, ensure_ascii=False)
+
+
 def main(folder):
+    json_work()
     path = str(folder / "train.db")
     db = sqlite3.connect(path, isolation_level=None)
     db.executescript(SCHEMA)

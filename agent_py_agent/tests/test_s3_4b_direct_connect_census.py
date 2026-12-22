@@ -49,7 +49,7 @@ _REGISTERED = {
     ("agent/owner_snapshot_cache.py", "connect"): (1, "scoped_connection 工厂"),
     ("agent/local_storage/schema.py", "_connect"): (1, "scoped_connection 工厂；协调器分支改走 _connect_coordinator 的预算连接"),
     ("agent/common/runtime_manifest.py", "_static_manifest"): (1, ":memory: 读 SQLite 版本"),
-    ("agent/common/sqlite_repair.py", "loaded_sqlite_source_id"): (1, ":memory: 读 SQLite 源码标识"),
+    ("agent/common/native_repairs.py", "loaded_sqlite_source_id"): (1, ":memory: 读 SQLite 源码标识"),
     ("agent/user_space/storage_export.py", "_scratch"): (1, ":memory: 仅反序列化并只读核验独立的导回页像，不打开共享库"),
     ("agent/user_space/owner_directory_index.py", "__init__"): (1, "匿名临时库，SQLite 自建自删，不落 owner 目录"),
     ("agent/conversation/thread_ready_index.py", "put"): (1, "空文件名的 SQLite 匿名临时库，连接关闭即删除"),
