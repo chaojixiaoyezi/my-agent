@@ -10,6 +10,7 @@ from agent_py_agent.tests._feishu_people_case import (
     APPS,
     answer,
     call,
+    logged,
     make_agent,
     rows,
     sent,
@@ -27,7 +28,7 @@ def company(monkeypatch, caplog):
     with _feishu_company.fake_company(monkeypatch, {'od_dev': ('研发部', '0'), 'od_sale': ('市场部', '0')}, staff) as service:
         service.apps.update(APPS)
         yield service
-        assert not [person[key] for person in service.staff for key in ('union_id', 'open_id', 'mobile', 'email') if person[key] in caplog.text]
+        assert not [person[key] for person in service.staff for key in ('union_id', 'open_id', 'mobile', 'email') if person[key] in logged(caplog)]
 
 
 def test_the_owners_sentence_works_and_a_shared_name_asks_for_the_department(tmp_path, company):

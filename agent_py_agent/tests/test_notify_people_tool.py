@@ -31,6 +31,7 @@ from agent_py_agent.tests._feishu_people_case import (
     answer,
     call,
     company,
+    logged,
     make_agent,
     message_with_mentions,
     person,
@@ -51,7 +52,7 @@ def feishu(monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
     with fake_feishu(monkeypatch, apps=dict(APPS)) as service:
         yield company(service)
-        leaked = [value for value in private_values(service) if value in caplog.text]
+        leaked = [value for value in private_values(service) if value in logged(caplog)]
         assert not leaked, '日志里出现了别人的号码、邮箱或编号'
 
 
