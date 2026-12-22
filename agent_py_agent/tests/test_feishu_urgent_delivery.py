@@ -220,39 +220,36 @@ def test_a_hanging_call_does_not_hold_the_message_record_or_other_deliveries(tmp
 
     def hang(call):
         hanging.set()
-        release.wait(20)
+        release.wait()
         return 'usual'
 
     feishu.script = {'urgent_app': [hang]}
     service, results = _service(tmp_path), []
     worker = threading.Thread(target=lambda: results.append(service.deliver(TO_ZHANG, ALARM)))
     worker.start()
-    assert hanging.wait(20)
+    hanging.wait()
     try:
-        # 消息在加急之前就已经落成"已发"，别的投递（包括同一用户的）照常进行。
+        # 消息在加急之前就已经落成"已发"，别的投递（包括同一用户的）在它挂着的时候照样做完。
         assert _record(service)['disposition'] == 'sent'
-        started = time.monotonic()
         other = service.deliver(DeliveryContext('feishu', 'ou_zhang', idempotency_key='other'), ReplyEnvelope('另一条', urgent=('phone',)))
         assert (other.delivery_status, other.urgent) == ('sent', (UrgentOutcome('phone', 'confirmed'),))
-        assert time.monotonic() - started < 5 and worker.is_alive()
+        assert worker.is_alive()
     finally:
         release.set()
-        worker.join(20)
+        worker.join()
     assert results[0].urgent == OK
 
 
 CHILD = '''
-import json, os, signal, sys, time
+import json, os, signal, sys
 from agent_py_agent.agent.adapter import delivery, feishu
 from agent_py_agent.agent.delivery import DeliveryContext, DeliveryService, ReplyEnvelope, build_default_channel_registry
 from agent_py_agent.agent.settings.config import AgentConfig
 
-base, home, die_in, hours = sys.argv[1:]
+base, home, die_in = sys.argv[1:]
 feishu._FEIHSU_API_BASE = base
 if die_in:
     setattr(delivery.GatewayReplyDeliveryStore, die_in, lambda *a, **k: os.kill(os.getpid(), signal.SIGKILL))
-real = time.time
-time.time = lambda: real() + float(hours) * 3600
 service = DeliveryService(build_default_channel_registry(
     AgentConfig(my_agent_home=home, feishu_app_id='cli_agent', feishu_app_secret='agent-secret')))
 print('ready', flush=True)
@@ -263,50 +260,61 @@ print(json.dumps([receipt.delivery_status, [[row.kind, row.status] for row in re
 '''
 
 
-def _child(feishu, home, die_in='', hours=0.0):
+def _child(feishu, home, die_in=''):
     source = str(Path(agent_py_agent.__file__).parents[1])
-    child = subprocess.Popen([sys.executable, '-c', CHILD, feishu.base, str(home), die_in, str(hours)], cwd=source,
+    child = subprocess.Popen([sys.executable, '-c', CHILD, feishu.base, str(home), die_in], cwd=source,
                              env={**os.environ, 'PYTHONPATH': source}, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     assert child.stdout.readline() == 'ready\n'
     return child
 
 
 def _run(child):
-    output = child.communicate('go\n', timeout=60)[0]
+    output = child.communicate('go\n')[0]
     return json.loads(output) if child.returncode == 0 else child.returncode
 
 
-# 每一格是：进程死在哪里、重来时要不要等旧领取过期、死前打过什么、重来后的结果。
-@pytest.mark.parametrize('die_in,hours,rung_before,resumed', [
-    ('mark_terminal_claimed', 0.1, [], [['app', 'confirmed'], ['phone', 'confirmed']]),   # 消息已发，还没落成已发
-    ('begin_urgent', 0, [], [['app', 'confirmed'], ['phone', 'confirmed']]),              # 已发已落盘，还没开始加急
-    ('', 0, ['app'], [['app', 'unknown'], ['phone', 'confirmed']]),                       # 打出去了，等答复时死
-    ('finish_urgent', 0, ['app'], [['app', 'unknown'], ['phone', 'confirmed']]),          # 有答复，还没记下就死
+# 每一格是：进程死在哪里、死前打过什么、另一个进程重来后的结果。
+@pytest.mark.parametrize('die_in,rung_before,resumed', [
+    ('mark_terminal_claimed', [], [('app', 'confirmed'), ('phone', 'confirmed')]),   # 消息已发，还没落成已发
+    ('begin_urgent', [], [('app', 'confirmed'), ('phone', 'confirmed')]),            # 已落成已发，还没开始加急
+    ('', ['app'], [('app', 'unknown'), ('phone', 'confirmed')]),                     # 打出去了，等答复时死
+    ('finish_urgent', ['app'], [('app', 'unknown'), ('phone', 'confirmed')]),        # 有答复，还没记下就死
 ])
-def test_a_process_killed_at_any_step_neither_sends_nor_rings_twice(tmp_path, feishu, die_in, hours, rung_before, resumed):
+def test_a_process_killed_at_any_step_neither_sends_nor_rings_twice(tmp_path, feishu, monkeypatch, die_in, rung_before, resumed):
     first = _child(feishu, tmp_path, die_in)
     if not die_in:
         feishu.script = {'urgent_app': [lambda call: first.kill()]}
     assert _run(first) == -signal.SIGKILL
     assert [ring[2] for ring in feishu.rings()] == rung_before and len(_sent_messages(feishu)) == 1
 
-    assert _run(_child(feishu, tmp_path, hours=hours)) == ['sent', resumed]
-    assert [ring[2] for ring in feishu.rings()] == ['app', 'phone'] and len(_sent_messages(feishu)) == 1
-    # 再来一次、隔很久再来，都只返回记下的结果。
-    calls = len(feishu.of('send', 'urgent_app', 'urgent_sms', 'urgent_phone'))
-    assert _run(_child(feishu, tmp_path, hours=30)) == ['sent', resumed]
-    assert len(feishu.of('send', 'urgent_app', 'urgent_sms', 'urgent_phone')) == calls
+    # 三分钟后（旧进程的领取已过期）由这个进程重来；再隔一天多又来一次，只返回记下的结果。
+    now = time.time()
+    for later in (180, 100_000):
+        monkeypatch.setattr(time, 'time', lambda: now + later)
+        receipt = _service(tmp_path).deliver(TO_ZHANG, ALARM)
+        assert receipt.delivery_status == 'sent' and [(row.kind, row.status) for row in receipt.urgent] == resumed
+        assert [ring[2] for ring in feishu.rings()] == ['app', 'phone'] and len(_sent_messages(feishu)) == 1
 
 
-def test_two_processes_resuming_the_same_record_together_ring_each_kind_once(tmp_path, feishu):
-    assert _run(_child(feishu, tmp_path, 'begin_urgent')) == -signal.SIGKILL
+def test_two_processes_resuming_the_same_record_together_ring_each_kind_once(tmp_path, feishu, monkeypatch):
+    class Killed(BaseException):
+        pass
+
+    def killed(*_args):
+        raise Killed
+
+    with monkeypatch.context() as crash:
+        crash.setattr(GatewayReplyDeliveryStore, 'begin_urgent', killed)
+        with pytest.raises(Killed):
+            _service(tmp_path).deliver(TO_ZHANG, ALARM)
+    assert len(_sent_messages(feishu)) == 1 and not feishu.rings()
     pair = [_child(feishu, tmp_path) for _ in range(2)]
     results = []
     threads = [threading.Thread(target=lambda child=child: results.append(_run(child))) for child in pair]
     for thread in threads:
         thread.start()
     for thread in threads:
-        thread.join(60)
+        thread.join()
     assert sorted(ring[2] for ring in feishu.rings()) == ['app', 'phone'] and len(_sent_messages(feishu)) == 1
     assert [status for status, _ in results] == ['sent', 'sent']
     assert not list(tmp_path.glob('**/channel-delivery/pending/*'))

@@ -25,6 +25,9 @@ def _adapter():
 @pytest.mark.parametrize('kind', ['app', 'sms', 'phone'])
 @pytest.mark.parametrize('people,id_type', [(('ou_a', 'ou_b'), 'open_id'), (('on_a',), 'union_id')])
 def test_each_kind_calls_its_own_interface_with_the_right_id_type(feishu, kind, people, id_type):
+    if kind == 'sms':
+        # 答复说成功但没有名单，或名单不是列表，都是成功。
+        feishu.script = {'urgent_sms': [(200, {'code': 0, 'data': 5 if len(people) == 1 else {'invalid_user_id_list': 5}})]}
     assert _adapter().make_urgent('om_1', kind, people) == UrgentOutcome(kind, 'confirmed')
     (call,) = feishu.of(f'urgent_{kind}')
     assert (call.method, call.path) == ('PATCH', f'/im/v1/messages/om_1/urgent_{kind}')
@@ -86,18 +89,25 @@ def test_without_a_readable_answer_the_outcome_is_unknown_and_the_call_is_not_re
 
 
 def test_a_slow_provider_is_given_up_after_the_timeout_of_a_normal_send(feishu, monkeypatch):
-    asked, release = [], threading.Event()
+    asked, arrived, release = [], threading.Event(), threading.Event()
+
+    def hang(call):
+        arrived.set()
+        release.wait()
+        return 'usual'
+
     real = feishu_adapter._open_authenticated_request
 
     def short(request, *, timeout):
         asked.append((request.get_method(), timeout))
-        return real(request, timeout=0.3)
+        return real(request, timeout=1.0)
 
     adapter = _adapter()
     assert adapter._get_tenant_access_token()
     monkeypatch.setattr(feishu_adapter, '_open_authenticated_request', short)
-    feishu.script = {'urgent_phone': [lambda call: release.wait(20) and 'usual']}
+    feishu.script = {'urgent_phone': [hang]}
     outcome = adapter.make_urgent('om_1', 'phone', ('ou_a',))
+    arrived.wait()
     release.set()
 
     assert outcome.status == 'unknown'

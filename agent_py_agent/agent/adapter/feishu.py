@@ -2245,7 +2245,9 @@ def _make_feishu_urgent(adapter: FeishuAdapter, message_id: str, kind: str, peop
     except (OSError, http.client.HTTPException, ValueError) as exc:
         logger.error('飞书加急没有得到答复 kind=%s error_type=%s', kind, type(exc).__name__)
         return UrgentOutcome(kind, 'unknown', reason=urgent_reason_text(None))
-    invalid = tuple((answer.get('data') or {}).get('invalid_user_id_list') or ())
+    data = answer.get('data')
+    listed = data.get('invalid_user_id_list') if isinstance(data, dict) else None
+    invalid = tuple(item for item in listed if isinstance(item, str)) if isinstance(listed, list) else ()
     if set(invalid) >= set(people):
         return UrgentOutcome(kind, 'rejected', 230001, urgent_reason_text(230001), invalid)
     return UrgentOutcome(kind, 'confirmed', invalid_people=invalid)
