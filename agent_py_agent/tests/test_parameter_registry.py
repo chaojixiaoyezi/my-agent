@@ -735,7 +735,7 @@ def test_gateway_worker_idle_retire_deployment_authority_and_restart(tmp_path):
     key = "gateway_worker_idle_retire_seconds"
     path = tmp_path / "agent_config.yaml"
     bundled = Path(__file__).parents[1] / "config" / "agent_config.yaml"
-    assert load_config(bundled).gateway_worker_idle_retire_seconds == AgentConfig().gateway_worker_idle_retire_seconds == 30.0
+    assert load_config(bundled).gateway_worker_idle_retire_seconds == AgentConfig().gateway_worker_idle_retire_seconds == 1.0
     assert load_config(bundled).gateway_event_hub_ring_events == AgentConfig().gateway_event_hub_ring_events == 0
     assert load_config(bundled).gateway_event_fallback_poll_seconds == AgentConfig().gateway_event_fallback_poll_seconds == 0.0
     path.write_text(f"{key}: 15\n", encoding="utf-8")

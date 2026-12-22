@@ -30,8 +30,12 @@ from time import monotonic as _monotonic
 
 from .lifo_work_queue import CancellableWorkQueue
 
+# measured: 12-21 Linux，25 个窗口跑 6 分钟：30 秒改 1 秒，负载期平均常驻少 15%，每次答复的 CPU 不变；0.2 秒再少 11%，但 CPU 多 5%。
 # 持久执行池的空闲工位默认保留时间。
-DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS = 30.0
+DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS = 1.0
+# measured: S4-1h 60 会话门，1 秒宽限下每分钟约重建 9 次。
+# 进程级延迟任务执行工位（每个调度器一条线程）的空闲保留时间。
+RESIDENT_SCHEDULER_IDLE_GRACE_SECONDS = 30.0
 # 非驻留延迟任务执行工位在空闲后回收前的等待时间。
 DEFERRED_SCHEDULER_IDLE_GRACE_SECONDS = 1.0
 
@@ -266,10 +270,10 @@ class SharedDeferredCalls:
 
     def __init__(self, name: str, *, resident: bool = False) -> None:
         self._name = name
-        # S4-1h：进程级单例声明 resident：空闲宽限取持久池的空闲时长，负载下的流量间隙里不反复退场、重建线程
-        #   （原 1 s 宽限下约 9 次/min）；按对象或在测试里新建的调度器沿用 1 s 宽限。
+        # S4-1h：进程级单例声明 resident：空闲宽限更长，负载下的流量间隙里不反复退场、重建线程；
+        #   按对象或在测试里新建的调度器沿用 1 s 宽限。
         self._resident = resident
-        self._idle_grace = DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS if resident else DEFERRED_SCHEDULER_IDLE_GRACE_SECONDS
+        self._idle_grace = RESIDENT_SCHEDULER_IDLE_GRACE_SECONDS if resident else DEFERRED_SCHEDULER_IDLE_GRACE_SECONDS
         self._cv = threading.Condition()
         self._heap = []
         self._seq = itertools.count()

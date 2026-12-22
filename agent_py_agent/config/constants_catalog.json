@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2152,
+  "count": 2153,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4102,10 +4102,18 @@
     {
       "name": "DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS",
       "file": "agent_py_agent/agent/concurrency/daemon_executor.py",
-      "value": 30.0,
+      "value": 1.0,
       "unit": "秒",
       "category": "超时",
       "description": "持久执行池的空闲工位默认保留时间。"
+    },
+    {
+      "name": "RESIDENT_SCHEDULER_IDLE_GRACE_SECONDS",
+      "file": "agent_py_agent/agent/concurrency/daemon_executor.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "进程级延迟任务执行工位（每个调度器一条线程）的空闲保留时间。"
     },
     {
       "name": "_GRACEFUL_INTERRUPT_TIMEOUT_SECONDS",

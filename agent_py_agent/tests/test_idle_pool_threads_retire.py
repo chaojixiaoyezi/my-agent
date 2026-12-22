@@ -81,8 +81,10 @@ def test_monitor_pool_threads_retire_after_a_burst(monkeypatch, tmp_path):
 _EXIT_PROBE = """
 import sys, threading, time
 from pathlib import Path
+from agent_py_agent.agent.concurrency import daemon_executor
 from agent_py_agent.agent.scheduler.monitor_pool import MonitorPool
 
+daemon_executor.DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS = 600.0
 root = Path(sys.argv[1])
 pool = MonitorPool(max_workers=1, queue_limit=1)
 started = threading.Event()
@@ -97,12 +99,10 @@ pool.submit(root, "queued", "run2", lambda: (root / "queued").write_text("done")
 assert started.wait(10)
 idle = MonitorPool(max_workers=2, queue_limit=0)
 idle.submit(root, "idle", "run3", lambda: None).result(10)
-(root / "leaving").write_text(str(time.time()))
 """
 
 
 def test_accepted_monitors_finish_before_a_normal_exit(tmp_path):
+    # 空闲期限设成 600 秒：空闲工位若等到自己的期限才放行，进程就不会在 60 秒内退出。
     subprocess.run([sys.executable, "-c", _EXIT_PROBE, str(tmp_path)], check=True, timeout=60)
-    left = time.time() - float((tmp_path / "leaving").read_text())
     assert (tmp_path / "running").read_text() == (tmp_path / "queued").read_text() == "done"
-    assert left < daemon_executor.DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS / 2, "空闲工位没有等到自己的空闲期限才放行退出"

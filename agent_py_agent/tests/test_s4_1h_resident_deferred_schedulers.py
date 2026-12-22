@@ -45,7 +45,7 @@ def test_plain_scheduler_still_retires_after_the_short_grace():
 def test_fork_reset_keeps_residency():
     scheduler = SharedDeferredCalls("s4-1h-fork", resident=True)
     scheduler._reset_after_fork()
-    assert scheduler._resident and scheduler._idle_grace == daemon_executor.DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS
+    assert scheduler._resident and scheduler._idle_grace == daemon_executor.RESIDENT_SCHEDULER_IDLE_GRACE_SECONDS
 
 
 def test_process_level_schedulers_are_resident():

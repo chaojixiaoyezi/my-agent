@@ -790,7 +790,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
         },
     )
     gateway_worker_idle_retire_seconds: float = field(
-        default=30.0,
+        default=1.0,
         kw_only=True,
         metadata={
             "bounds": (0.0, 86400.0),
