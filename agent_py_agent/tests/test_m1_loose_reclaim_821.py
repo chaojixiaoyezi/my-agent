@@ -1,6 +1,7 @@
 """本地合法终态、迟到的第二位正常写者和启动时尚未写完的投影。"""
 from __future__ import annotations
 
+import hashlib
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +12,7 @@ from agent_py_agent.agent.gateway_parts import recovery, request_worker
 from agent_py_agent.agent.gateway_parts import runtime_file_retention as segments
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
+from agent_py_agent.agent.gateway_parts.terminal_closeout_due import closeout_watermark
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.tests.test_r5_terminal_projection_recovery import _archive
 from agent_py_agent.tests.test_wave_s_terminal_loose_grace import _complete, _start
@@ -96,3 +98,28 @@ def test_startup_waits_for_genuine_projection_then_uses_the_original_queue(paths
     segments.pack_completed_gateway_terminal(paths, "next-after-commit", now=time.time() + 61)
     assert kept_until_commit and not canonical.exists() and not (paths.responses / canonical.name).exists()
     assert recovery.read_json_file_report(canonical).payload["status"] == "failed"
+
+
+def test_rejected_original_kept_status_reason_opaque_request_id_and_existing_sweep(paths, caplog):
+    _start(paths, 60.0)
+    rid = "private-synthetic-fixture-name"
+    canonical = _archive(paths, rid)
+    recovery._project_recovered_terminal_response(paths, rid, True)
+    response = paths.responses / canonical.name
+    originals = canonical.read_bytes(), response.read_bytes()
+    reason = "gateway_terminal_record_exceeds_segment_limit"
+    label = "loose_kept:" + reason
+    before = closeout_watermark()["counts"].get(label, 0)
+    now = time.time() + 61
+    segments.pack_completed_gateway_terminal(paths, "other-turn", now=now, max_bytes=64)
+    assert (canonical.read_bytes(), response.read_bytes()) == originals
+    warnings = [r.getMessage() for r in caplog.records if "gateway_terminal_loose_reclaim_rejected" in r.getMessage()]
+    counts = closeout_watermark()["counts"].get(label, 0) - before
+    digest = hashlib.sha256(rid.encode()).hexdigest()[:16]
+    assert warnings == [f"gateway_terminal_loose_reclaim_rejected error_type=ValueError reason={reason} "
+                        f"request_hash={digest} action=kept_for_maintenance"]
+    assert counts == 1
+    report = segments.compact_legacy_gateway_terminal_slice(paths, now=now, max_ms=5000, unlink_grace_seconds=0)
+    assert report["complete"] and not report["errors"] and report["unlinked"] >= 2, report
+    assert not canonical.exists() and not response.exists()
+    assert segments.lookup_gateway_terminal_segment(paths, "responses", canonical.name) == originals[1]

@@ -1415,6 +1415,15 @@ def write_consumed_gateway_input_locked(paths, receipt, *, period, max_bytes):
     return True
 
 
+# 只能进入健康标签的宿主固定码；第三方异常正文（包括路径和请求）不能成为计数标签。
+_LOOSE_REJECT_CODES = {"gateway_terminal_segment_" + suffix for suffix in (
+    "index_missing", "index_unreadable", "index_replaced", "empty_index", "index_schema", "locator_invalid", "file_missing",
+    "multiple_links", "readback_invalid", "tail_invalid", "committed_prefix_missing", "size_exceeded", "identity_invalid",
+    "commit_bit_invalid", "source_changed", "publication_missing", "stamp_mismatch",
+)} | {"invalid_gateway_segment_key", "gateway_terminal_record_exceeds_segment_limit",
+              "gateway_terminal_hot_generation_changed", "COLD_INVALID_PERIOD", "COLD_INVALID_TIMESTAMP"}
+
+
 def _retry_loose_terminal(paths, entry, *, now, period, max_bytes, grace):
     due, name = entry
     deferred = []
@@ -1451,7 +1460,14 @@ def _retry_loose_terminal(paths, entry, *, now, period, max_bytes, grace):
     except (OSError, sqlite3.Error):
         return due
     except (ValueError, DataCorruptionError) as exc:
-        logger.warning("gateway_terminal_loose_reclaim_rejected error_type=%s", type(exc).__name__)
+        from ..observability.health_metrics import TERMINAL_CLOSEOUT
+
+        code = str(exc).partition(":")[0]
+        reason = code if code in _LOOSE_REJECT_CODES else type(exc).__name__
+        TERMINAL_CLOSEOUT.add(f"loose_kept:{reason}")
+        logger.warning("gateway_terminal_loose_reclaim_rejected error_type=%s reason=%s request_hash=%s "
+                       "action=kept_for_maintenance", type(exc).__name__, reason,
+                       hashlib.sha256(name[:-5].encode()).hexdigest()[:16])
     return None
 
 
