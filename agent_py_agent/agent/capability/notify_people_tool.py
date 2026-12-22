@@ -61,7 +61,7 @@ def build_notify_people_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name=TOOL_NAME,
         description=(
-            "用通知机器人给当前用户以外的人发一条文字通知；发给当前用户自己用 send_message。"
+            "用通知机器人给当前用户以外的人发一条文字通知；只在用户要求、或任务写明要通知别人时用，发给当前用户自己用 send_message。"
             "people 每项写一个人：姓名、手机号、邮箱，或当前聊天里的人（消息里的 @_user_2，或 channel_messages 返回的 sender_id），最多 50 人。"
             "对方看到的发件人是通知机器人，收件人互相看不到，所以 message 里要写清是谁让通知的、什么事。"
             "有人找不到或有同名时一条都不发，按结果请用户选部门（写成“张三（研发部）”）或给手机号、邮箱，再整批重发。"
@@ -206,8 +206,10 @@ def _key(request_scope: str, content: object) -> str:
     return f"{TOOL_NAME}:{hashlib.sha256(encoded.encode('utf-8')).hexdigest()}"
 
 
-def _refused(code: str, reason: str, **details: object) -> ToolHandlerOutcome:
-    return ToolHandlerOutcome(TOOL_NAME, False, json.dumps({"ok": False, "error": reason, **details}, ensure_ascii=False),
+# 函数用途: 报告什么都没有发以及原因；有人找不到时，problems 里逐个写明是谁、为什么。
+def _refused(code: str, reason: str, problems: tuple[PersonProblem, ...] = ()) -> ToolHandlerOutcome:
+    people = {"problems": [{"person": problem.label, "reason": problem.reason} for problem in problems]} if problems else {}
+    return ToolHandlerOutcome(TOOL_NAME, False, json.dumps({"ok": False, "error": reason, **people}, ensure_ascii=False),
                               error_code=code, effect_outcome="not_started", effect_source_ref="notify_people_preflight")
 
 
@@ -216,11 +218,10 @@ def _refused(code: str, reason: str, **details: object) -> ToolHandlerOutcome:
 def _nobody_told(problems: tuple[PersonProblem, ...]) -> ToolHandlerOutcome:
     codes = {problem.reason_code for problem in problems}
     code = PERSON_NOT_FOUND if PERSON_NOT_FOUND in codes else problems[0].reason_code
-    return _refused(code, f"有 {len(problems)} 人没能找到，所以一条都没有发",
-                    problems=[{"person": problem.label, "reason": problem.reason} for problem in problems])
+    return _refused(code, f"有 {len(problems)} 人没能找到，所以一条都没有发", problems)
 
 
-# LLM: 只要有人收到就算成功，没收到的人逐个写原因；全都没收到时，确定没发出去和没有答复分开，后者不能当成没发。
+# LLM: 只要发给了一个人就算成功，没发到的人逐个写原因；一个都没发到时，确定没发出去和没有答复分开，后者不能当成没发。
 # 函数用途: 把每个人的回执汇总成一张表。
 def _report(results: list[tuple[Person, DeliveryReceipt | str]], kinds: tuple[str, ...]) -> ToolHandlerOutcome:
     rows, steps, codes = [], {}, []
@@ -249,7 +250,8 @@ def _report(results: list[tuple[Person, DeliveryReceipt | str]], kinds: tuple[st
                               effect_source_ref="notify_people_delivery")
 
 
-_STATUS_TEXT = (("sent", "已收到通知"), ("not_sent", "没有发出去"), ("unknown", "没有得到飞书的答复"))
+# 飞书答复成功只说明它收下了这条消息，不知道对方看没看，所以说“已发出”。
+_STATUS_TEXT = (("sent", "已发出"), ("not_sent", "没有发出去"), ("unknown", "没有得到飞书的答复"))
 
 
 # LLM: 确定没发出去只看宿主给出的 not_started 或发送前拒绝；其余失败都可能已经送到，不说成失败，也不自动再发。

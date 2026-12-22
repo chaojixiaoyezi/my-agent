@@ -595,7 +595,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ),
     error_entry(
         'FEISHU_APP_PERMISSION_REQUIRED', 'permission', RecoveryAction.REPORT_BLOCKER,
-        '飞书应用没有开通需要的权限。告诉用户：请管理员在飞书开放平台给对应的机器人开通并发布新版本（应用内加急 im:message.urgent，短信加急 im:message.urgent:sms，电话加急 im:message.urgent:phone，按手机号或邮箱找人 contact:user.id:readonly）；开通前不要重试，已经送达的消息不要重发。',
+        '飞书应用没有开通需要的权限。告诉用户：请管理员在飞书开放平台给对应的机器人开通并发布新版本，都是应用身份权限（应用内加急 im:message.urgent，短信加急 im:message.urgent:sms，电话加急 im:message.urgent:phone，按手机号或邮箱找人 contact:user.id:readonly，按姓名找人 contact:contact.base:readonly、contact:user.base:readonly、contact:department.base:readonly）；开通前不要重试，已经送达的消息不要重发。',
     ),
     error_entry(
         "REMOTE_AGENT_PUSH_NETWORK_DISABLED", "permission",

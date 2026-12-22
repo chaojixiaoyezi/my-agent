@@ -281,6 +281,13 @@ class DeliveryContext:
 # 加急方式：应用内、短信、电话。元组顺序就是调用顺序，由轻到重。
 URGENT_KINDS = ("app", "sms", "phone")
 
+
+# LLM: 去重键和进度卡片在参数校验之前就要用，写错类型的先当作没有，随后由校验拒绝，不会真的发出去。
+# 函数用途: 从工具参数里取出要的加急方式，去重并按固定顺序排好；没有加急时为空。
+def requested_urgent_kinds(value: object) -> tuple[str, ...]:
+    return tuple(kind for kind in URGENT_KINDS if kind in value) if isinstance(value, list) else ()
+
+
 # 提供方拒绝加急时给用户看的原因；没列出的码只报数字，不猜原因。
 _URGENT_REASONS = {
     230001: "收件人无效",
@@ -318,12 +325,6 @@ class UrgentOutcome:
 
 # 加急方式给人看的叫法和动词；工具结果、任务记录和说明书用同一套词。
 _URGENT_WORDS = {"app": ("应用内加急", "发"), "sms": ("短信加急", "发"), "phone": ("电话加急", "打")}
-
-
-# LLM: 去重键和进度卡片在参数校验之前就要用，写错类型的先当作没有，随后由校验拒绝，不会真的发出去。
-# 函数用途: 从工具参数里取出要的加急方式，去重并按固定顺序排好；没有加急时为空。
-def requested_urgent_kinds(value: object) -> tuple[str, ...]:
-    return tuple(kind for kind in URGENT_KINDS if kind in value) if isinstance(value, list) else ()
 
 
 # 函数用途: 列出加急方式的叫法，例如“短信加急、电话加急”。
@@ -503,7 +504,6 @@ __all__ = [
     "ReplyEnvelope",
     "URGENT_KINDS",
     "UrgentOutcome",
-    "requested_urgent_kinds",
     "urgent_names",
     "urgent_outcome_text",
     "urgent_reason_text",
@@ -518,6 +518,7 @@ __all__ = [
     "HOST_PATH_REDACTION_NOTE",
     "project_host_paths_report",
     "project_message_paths_for_channel",
+    "requested_urgent_kinds",
 ]
 
 
