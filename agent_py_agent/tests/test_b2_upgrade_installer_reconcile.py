@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -79,6 +81,34 @@ def test_bytecode_pruning_never_weakens_the_strict_verify(installed, extra):
     with pytest.raises(ValueError, match="发行成员清单不完整或包含额外文件"):
         installer.install(bundle, prefix)
     assert target.is_symlink() or target.exists()
+
+
+def test_reinstalling_the_same_version_puts_damaged_files_back(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(installer, "active_processes", lambda _: [])
+    bundle = _bundle(tmp_path / "bundle")
+    manifest = json.loads((bundle / "release.json").read_text())
+    config, = manifest["files"]
+    (bundle / "runtime/library.so").write_bytes(b"library")
+    (bundle / "runtime/alias").symlink_to("library.so")
+    manifest["files"].update({"runtime/library.so": {"sha256": hashlib.sha256(b"library").hexdigest()},
+                              "runtime/alias": {"link": "library.so"}})
+    (bundle / "release.json").write_text(json.dumps(manifest))
+    prefix = tmp_path / "install"
+    installer.install(bundle, prefix)
+    release = prefix / "releases/test.1"
+    (prefix / "data/keep.txt").write_bytes(b"user data")
+    (release / "runtime/library.so").unlink()
+    (release / "runtime/alias").unlink()
+    (release / "runtime/alias").symlink_to("elsewhere")
+    (release / config).write_bytes(b"damaged")
+    capsys.readouterr()
+
+    installer.install(bundle, prefix)
+    installer.verify(release)
+    assert "已从安装包补回 3 个文件" in capsys.readouterr().out
+    assert (prefix / "data/keep.txt").read_bytes() == b"user data"
+    installer.install(bundle, prefix)
+    assert "补回" not in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("state", ["file", "stale_link", "dangling_link"])

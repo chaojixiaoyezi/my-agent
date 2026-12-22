@@ -212,7 +212,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 `prepare_runtime.sh` 和 `build.py` 检查随包解释器实际加载的 SQLite，不含修复就拒绝出包（`RELEASE_SQLITE_REPAIR_REQUIRED`）。
 运行时装了模块却没用上（库文件坏了、`.pth` 没执行）时，`my-agent` 命令以 `SQLITE_REPAIR_NOT_LOADED` 说明原因并退出，只有停网关、看门狗和适配器的命令照常执行。
-更新到新版本即可恢复。
+重装当前版本（`bash 同一个包.run --update`）会补回坏掉的文件，更新到新版本也可以。
 正常时 `/status` 的 `runtime_manifest.sqlite` 里 `close_race_fixed` 为 `true`、`source_id` 以 `lock` 结尾；没装模块的开发环境照常运行，
 告警码是 `sqlite_close_race_affected`。
 
