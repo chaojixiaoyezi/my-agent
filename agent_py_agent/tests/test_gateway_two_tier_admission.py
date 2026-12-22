@@ -164,6 +164,28 @@ class TestDispatchPending:
             rw.dispatch_pending_requests(paths, rw.AdmissionLimits(8, 500), boom)
         assert fresh_admission.snapshot()["total"] == 0  # 提交失败不漏坑
 
+    # 12-22：进程数到顶、系统不给新线程时执行池收不下已认领的请求。处理租约跟着进程走不会过期，不放回待办这条消息就永远没有回答。
+    def test_request_the_executor_did_not_take_goes_back_to_the_queue(self, tmp_path, fresh_admission, monkeypatch):
+        paths = _paths(tmp_path)
+        _enqueue(paths, "r0", "user-a", time.time() - 5, conversation_id="oc-a")
+        original = json.loads((paths.inbox / "r0.json").read_text(encoding="utf-8"))
+
+        def no_thread(*_args):
+            raise RuntimeError("can't start new thread")
+
+        limits = rw.AdmissionLimits(8, 500)
+        with pytest.raises(RuntimeError, match="can't start new thread"):
+            rw.dispatch_pending_requests(paths, limits, no_thread)
+        assert not list(paths.processing.glob("*.json"))
+        waiting = json.loads((paths.inbox / "r0.json").read_text(encoding="utf-8"))
+        assert waiting["status"] == "pending" and waiting["deferred_reason"] == "executor_unavailable"
+        assert {key: waiting[key] for key in original} == original
+
+        now, taken = time.time(), []
+        monkeypatch.setattr(rw.time, "time", lambda: now + 2)
+        assert rw.dispatch_pending_requests(paths, limits, lambda claim, *_: taken.append(claim)) == 1
+        assert [(claim.request_id, claim.lease_epoch) for claim in taken] == [("r0", 2)]
+
     def test_same_conversation_stays_pending_until_previous_finishes(self, tmp_path, fresh_admission):
         paths = _paths(tmp_path)
         base = time.time() - 10
