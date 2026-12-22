@@ -122,6 +122,7 @@ def check_preparation_deadline(deadline: float) -> None:
 # LLM: argv 只来自宿主；原进程 Store 先预留再启动，交接后仍受原 operation 和期限约束，不能回退裸 Popen。
 #   宿主启动等待也只受同一准备期限约束，不另设固定秒数：负载高时宿主冷启动（解释器启动加模块导入）会超过 3 秒，
 #   旧的 3 秒上限会在交接前放弃并杀掉仍健康的宿主，回执不能确认就成了 process_exit_unknown，整次启用被封成 UNKNOWN。
+#   宿主写完退出记录后自己的退出也一样，固定秒数会把已经成功的命令判成 preparation_timeout。
 # 函数用途: 同步等待一个精确托管准备命令，失败只清理本次 session，日志仅保存在私有候选。
 def run_environment_process(
     argv: tuple[str, ...], *, cwd: Path, environment: dict[str, str], deadline: float,
@@ -149,7 +150,7 @@ def run_environment_process(
     store = ProcessSessionStore(hosted.store_root)
     try:
         record = _wait_for_preparation(hosted, store, operation, deadline)
-        hosted.process.wait(timeout=2.0)
+        hosted.process.wait(timeout=max(0.1, deadline - time.monotonic()))
     except BaseException as exc:
         try:
             receipt = stop_process_session(store, hosted.record, host_process=hosted.process)
