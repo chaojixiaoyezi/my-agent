@@ -17,6 +17,10 @@ from threading import Event
 
 import pytest
 
+from agent_py_agent.agent import owner_wake_discovery
+from agent_py_agent.agent.common import json_io
+from agent_py_agent.agent.io import sqlite_probe
+from agent_py_agent.agent.local_storage import owner_read_index
 from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry
 from agent_py_agent.agent.owner_wake_discovery import (
     discover_owner_home_page,
@@ -25,6 +29,16 @@ from agent_py_agent.agent.owner_wake_discovery import (
     seed_registry_from_disk,
     seed_registry_page_from_disk,
 )
+from agent_py_agent.agent.runtime_db import input_lifecycle
+from agent_py_agent.agent.runtime_db import schema as runtime_schema
+from agent_py_agent.tests.support.slice_clock import slice_clock
+
+
+# LLM: 每个 owner 的判定只有 75 毫秒一片，到期就是“未知”，留给下一拍；本文件只问磁盘上的事实该得出什么结论。
+# 函数用途: 让一片不随机器快慢到期，要试到期的用例自己换钟。
+@pytest.fixture(autouse=True)
+def discovery_clock(monkeypatch):
+    return slice_clock(monkeypatch, owner_wake_discovery, json_io, sqlite_probe, owner_read_index, input_lifecycle, runtime_schema)
 
 
 def _store_root(owners: Path, provider: str, bucket: str, owner_id: str, layout: str) -> Path:
