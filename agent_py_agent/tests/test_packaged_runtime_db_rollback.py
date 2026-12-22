@@ -32,6 +32,7 @@ from agent_py_agent.agent.tooling.tool_operation_coordinator import (
     ToolOperationExecutionRequest,
     execute_tool_operation,
 )
+from agent_py_agent.agent.workflows.datasource_runtime import sdk_preload_bootstrap
 from agent_py_agent.cli import prepare_runtime_db_rollback as rollback_cli
 from scripts.private_release import build, installer
 
@@ -912,6 +913,17 @@ def test_packaged_sourceless_archive_executes_guide_rollback_and_legacy_replay(t
         assert mod_path.is_relative_to(releases_root)
         assert not mod_path.is_relative_to(_WORKTREE_ROOT.resolve())
         assert mod_path.suffix == ".pyc"
+
+    # 固定脚本的启动代码在同一份安装里也要能用：包里没有 __init__.py，按名字找源码会让所有 Python 脚本起不来。
+    script = ops_cwd / "check.py"
+    script.write_text("from agent_py_agent.agent.workflows.runtime_sdk import emit_delivery_request\n"
+                      "print(emit_delivery_request('库存只剩 3 件', request_key='low').message)\n", encoding="utf-8")
+    ran = subprocess.run(
+        [str(bundled_python), "-I", "-B", "-c", sdk_preload_bootstrap() + 'runpy.run_path(sys.argv.pop(1),run_name="__main__")',
+         str(Path(origins["cli"]).resolve().parents[2]), str(script)],
+        cwd=str(ops_cwd), env=isolated_ops_env, capture_output=True, text=True, timeout=30, check=False,
+    )
+    assert (ran.returncode, ran.stdout.strip()) == (0, "库存只剩 3 件"), ran.stderr
 
     # 2. 构造含两条外置大结果的升级盘，并复制独立离线副本。
     upgrade_owner, repo, store, attempt = _seed_owner(tmp_path, "upgrade_owner", prior_gen="0")
