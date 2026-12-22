@@ -189,6 +189,35 @@ export PATH="$HOME/.local/bin:$PATH"
 内嵌 SQLite 落在 WAL-reset 损坏缺陷范围（3.7.0–3.51.2，3.44.6+/3.50.7+ 回移植除外）时，脚本以非零退出，拒绝产出运行时。
 基座解释器须换成内嵌 SQLite ≥3.51.3 的构建。Gateway 启动日志与 `/status` 的 `runtime_manifest` 报出同一组事实。
 
+### SQLite 修复模块 my_agent_sqlite
+
+解释器自带的 SQLite（3.25.0 到 3.55.0 都一样，Windows 除外）有一处多线程缺陷：一个线程关闭数据库文件时，会抹掉同一进程里另一个线程刚加上的
+文件锁，别的进程随后就能写坏这个库。上游 2026-12-09 修复（cb28ed859d），还没有发行版带上。`_sqlite3` 又编在解释器里，不能单独换文件，
+所以把它连同修复另编成一个 wheel，随运行时安装。
+
+1. 编译：用目标运行时的解释器执行，Linux 在 Ubuntu 20.04 构建机上，Mac 在本机。只读两份官方源码包，不联网。
+   脚本核对源码摘要、打 `scripts/sqlite_module/unix-close-race.patch`，编译两遍（第二遍按 `train.py` 的实测数据优化，速度才不低于自带的），
+   再跑上游的竞态测试并逐项比对编译选项，全部通过才产出 wheel。
+
+   ```bash
+   <runtime>/bin/python3 -I -B scripts/build_sqlite_module.py --cpython Python-3.14.10.tar.xz \
+     --sqlite sqlite-autoconf-3530100.tar.gz --output <输出目录>
+   ```
+
+2. 安装：`<runtime>/bin/python3 -I -m pip install --no-index --no-deps --no-compile <wheel>`。`prepare_runtime.sh` 从构建目录的
+   `wheels/` 里装；复用旧载荷和 Mac 本机候选要各装一次，`sync_local_runtime.sh` 不收没装它的候选。
+   wheel 里的 `.pth` 让这份运行时的每个 Python 进程（含 `-I` 子进程）都改用它。
+3. 重编：换解释器小版本时必须重编。解释器自带的 SQLite 含上游修复后，删掉这个模块，并把新版的源码标识加进
+   `agent/common/sqlite_repair.py`。
+
+`prepare_runtime.sh` 和 `build.py` 检查随包解释器实际加载的 SQLite，不含修复就拒绝出包（`RELEASE_SQLITE_REPAIR_REQUIRED`）。
+运行时装了模块却没用上（库文件坏了、`.pth` 没执行）时，`my-agent` 命令以 `SQLITE_REPAIR_NOT_LOADED` 说明原因并退出，只有停网关、看门狗和适配器的命令照常执行。
+更新到新版本即可恢复。
+正常时 `/status` 的 `runtime_manifest.sqlite` 里 `close_race_fixed` 为 `true`、`source_id` 以 `lock` 结尾；没装模块的开发环境照常运行，
+告警码是 `sqlite_close_race_affected`。
+
+不加载它的只有两类进程：用 `-S` 启动的（沙箱启动器、出网转发器、能力包核验脚本），以及插件自己的虚拟环境。产品代码不在这些进程里打开业务库。
+
 发行运行时只有自由线程 CPython 3.14t 一种，GIL 版 3.14 不再出包。`prepare_runtime.sh` 拒绝编译标志
 `Py_GIL_DISABLED` 不为 1 或 `-I` 启动时 GIL 已开启的基座；装完依赖后在 `-I` 下导入生产入口与原生依赖，
 任一导入重新打开 GIL 即拒绝并报出模块，须改装对应的 cp314t wheel。`build.py` 默认用包内解释器做同样检查，

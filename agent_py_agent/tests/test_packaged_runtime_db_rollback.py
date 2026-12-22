@@ -564,6 +564,8 @@ def _build_sourceless_private_bundle(
     (lark_dir / "release.json").write_text('{"version":"fixture"}', encoding="utf-8")
 
     output_dir = tmp_path / "archive_out"
+    # 测试解释器没装 SQLite 修复模块；这道门由 test_sqlite_repair.py 单独验证。
+    monkeypatch.setattr(build, "require_repaired_sqlite", lambda root: None)
     monkeypatch.setattr(
         sys,
         "argv",
