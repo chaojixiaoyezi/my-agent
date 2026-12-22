@@ -157,16 +157,16 @@ def test_projection_repair_preserves_canonical_approval_and_never_replays(tmp_pa
 
     with http_case(tmp_path, monkeypatch, lock_kind) as (world, seen, tool, dispatcher, submit):
         failed = []
-        writer = request_worker.recovery.write_json_file_atomic
+        writer = request_worker.recovery.update_json_file_atomic
 
-        def fail(path, payload, **kwargs):
+        def fail(path, update, **kwargs):
             if path.parent == world.paths.responses and path.stem == seen['first_request']:
                 failed.append(path)
                 raise OSError(errno.EIO, 'synthetic response projection failure')
-            return writer(path, payload, **kwargs)
+            return writer(path, update, **kwargs)
 
         with monkeypatch.context() as scoped:
-            scoped.setattr(request_worker.recovery, 'write_json_file_atomic', fail)
+            scoped.setattr(request_worker.recovery, 'update_json_file_atomic', fail)
             future, first = submit('projection-failure')
         request_id = first['request_id']
         canonical = world.paths.terminal / (request_id + '.json')

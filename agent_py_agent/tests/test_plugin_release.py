@@ -121,7 +121,11 @@ def test_management_result_persistence_failure_never_consumes_resource_proof(tmp
         result = service.command("/plugins disable sample-peek", revision=service.catalog().revision, request_id="disable")
         assert result["state"] == "outcome_unknown", result
         assert service.installations.snapshot()[0].activation is None
+        # 宿主进程此刻可能正在提交自己的退出记录，读到"提交日志待恢复"就再读；整条用例仍受总时限约束。
         records, errors = store.list_records()
+        while errors and errors[0]["error_type"] == "ProcessSessionRedoPending":
+            time.sleep(0.01)
+            records, errors = store.list_records()
         assert not errors and len(records) == 1 and records[0]["termination"]["cleanup"]["confirmed"]
         assert "cleanup_consumption" not in result
 
