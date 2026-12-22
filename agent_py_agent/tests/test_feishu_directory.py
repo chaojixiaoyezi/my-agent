@@ -49,8 +49,9 @@ def company(monkeypatch, caplog):
         private = {value for one in service.staff for value in (one['name'], one['en_name'], one['nickname'], one['union_id'], one['open_id'],
                                                                 one['mobile'], one['email']) if value}
         private |= {name for name, _parent in service.departments.values()} | set(service.departments)
-        leaked = sorted(value for value in private if value in caplog.text)
-        assert not leaked, '日志里出现了姓名、部门或编号'
+        # 收尾时 caplog.text 已经清空，要取测试正文那一段的记录。
+        logged = '\n'.join(map(logging.Formatter().format, caplog.get_records('call')))
+        assert not sorted(value for value in private if value in logged), '日志里出现了姓名、部门或编号'
 
 
 @pytest.fixture
