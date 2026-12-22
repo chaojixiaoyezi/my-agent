@@ -676,7 +676,7 @@ def test_redeliver_stop_interrupts_processing_archived_toctou_with_background_cl
 
     class FakeClaims:
         def acquire(self, _payload):
-            return {"claim_id": "claim-gen3-real"}
+            return {"claim_id": "claim-gen3-real", "previous_claim": {}}
 
         def finish(self, payload):
             return {"status": payload.get("status", "finished")}
@@ -1465,7 +1465,7 @@ def test_bg_first_delivery_bare_name_and_prepare_main_task_stop_else_reach_manag
 
     class FakeClaims:
         def acquire(self, _payload):
-            return {"claim_id": "claim-fd-1"}
+            return {"claim_id": "claim-fd-1", "previous_claim": {}}
 
         def finish(self, payload):
             return {"status": payload.get("status", "finished")}
@@ -1899,7 +1899,7 @@ def test_redelivery_bare_name_atomic_isolation_against_late_bg_gen3(
 
     class FakeClaims:
         def acquire(self, _payload):
-            return {"claim_id": f"claim-p1-1-{style}"}
+            return {"claim_id": f"claim-p1-1-{style}", "previous_claim": {}}
 
         def finish(self, payload):
             return {"status": payload.get("status", "finished")}
