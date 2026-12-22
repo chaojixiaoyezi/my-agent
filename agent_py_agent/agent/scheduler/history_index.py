@@ -26,9 +26,11 @@ from ..common.json_io import (
     seal_private_jsonl_tail_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir, open_readonly_file_beneath
+from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_scope import (
     current_sqlite_owner,
     ensure_private_sqlite_birth,
+    rebuild_damaged_projection,
     scoped_budgeted_connection,
     sqlite_connection_factory,
 )
@@ -340,8 +342,15 @@ class SchedulerHistoryIndex:
     def _install(self, *, deadline=None):
         ensure_private_dir(self.source.parent)
         ensure_private_sqlite_birth(self.path)
-        if self._probe_for_writer(deadline=deadline, schema_only=True):
-            return
+        try:
+            if self._probe_for_writer(deadline=deadline, schema_only=True):
+                return
+        except sqlite3.DatabaseError as error:
+            if sqlite_error_details(error).get("category") != "structural":
+                raise
+            # 主身份的 Agent 构造时就打开本索引，它写坏了不能让整个网关起不来；JSONL 才是原始账本，备份后从头重放。
+            rebuild_damaged_projection(self.path, error, lambda: {"source": _snapshot(self.source)})
+            logger.warning("SCHEDULER_HISTORY_INDEX_REBUILT path=%s reason=%s source=%s", self.path, error, self.source)
         with closing(self._connect(**_deadline_options(deadline))) as conn:
             self._install_schema(conn)
 
