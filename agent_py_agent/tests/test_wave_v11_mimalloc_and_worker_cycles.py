@@ -25,7 +25,7 @@ from agent_py_agent.agent.tooling import shell
 from agent_py_agent.cli import gateway_process, supervisor
 
 _MIMALLOC = {"MIMALLOC_ABANDONED_PAGE_PURGE": "1", "MIMALLOC_ABANDONED_RECLAIM_ON_FREE": "1",
-             "MIMALLOC_MAX_SEGMENT_RECLAIM": "100", "MIMALLOC_PURGE_DELAY": "50", "MIMALLOC_ARENA_PURGE_MULT": "2"}
+             "MIMALLOC_MAX_SEGMENT_RECLAIM": "100", "MIMALLOC_PURGE_DELAY": "0", "MIMALLOC_ARENA_PURGE_MULT": "2"}
 _GLIBC = {"MALLOC_ARENA_MAX": "2", "MALLOC_TRIM_THRESHOLD_": "131072"}
 
 
