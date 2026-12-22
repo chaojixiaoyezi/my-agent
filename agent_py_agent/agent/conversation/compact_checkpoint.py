@@ -178,15 +178,19 @@ def _compact_root(agent, thread_id):
 
 # LLM: 私有JSON采用indent=2/sort_keys/尾LF，与原原子JSON写者同字节格式；目录和叶均走严格no-follow。
 # 已存在内容地址必须逐字相同，不覆盖坏文件；文件落盘先于候选发布，失败最多留下不可见冷孤儿。
+# batch 为正在写的证据索引时只暂存，随该批节点一次提交。
 # 函数用途: 将完整载荷耐久保存为0600内容寻址对象，返回封印所需的摘要、长度和固定文件名。
-def _write_cold_payload(root, thread_id, payload, *, period="day", max_bytes=DEFAULT_MAX_BYTES):
+def _write_cold_payload(root, thread_id, payload, *, period="day", max_bytes=DEFAULT_MAX_BYTES, batch=None):
     text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
     raw = text.encode('utf-8')
     if len(raw) > _MAX_COLD_PAYLOAD_BYTES:
         raise ValueError('conversation compact cold payload exceeds byte budget')
     digest = hashlib.sha256(raw).hexdigest()
     parts = ('evidence', thread_id, f'{digest}.json')
-    write_evidence(root, parts, raw, period=period, max_bytes=max_bytes)
+    if batch is None:
+        write_evidence(root, parts, raw, period=period, max_bytes=max_bytes)
+    else:
+        batch.stage(parts, raw)
     return {'sha256': digest, 'byte_length': len(raw), 'ref': parts[-1]}
 
 
@@ -344,29 +348,34 @@ def wake_compact_curator(agent, thread):
         _request_memory_curator(agent, "pre_compact")
 
 
-def _append_checkpoint(agent, row: dict[str, object]) -> str:
-    from .compact_checkpoint_scan import _CHECKPOINT_ROW_MAX_BYTES, checkpoint_row_lookup
-
-    root = _compact_root(agent, row['thread_id'])
-    period, max_bytes = segment_policy(agent)
+# 函数用途: 把一行候选的两类冷载荷换成封印引用，正文并入 batch 随节点一次提交。
+def _stage_cold_payloads(root, row, batch):
     for name in _COLD_PAYLOAD_FIELDS:
         if name in row:
             payload = row.pop(name)
             if type(payload) is not dict:
                 raise ValueError('conversation compact cold payload must be an object')
-            row[f'{name}_ref'] = _write_cold_payload(root, row['thread_id'], payload, period=period, max_bytes=max_bytes)
+            row[f'{name}_ref'] = _write_cold_payload(root, row['thread_id'], payload, batch=batch)
             if name == 'provider_compaction':
                 row['provider_compaction_info'] = {key: payload.get(key) for key in ('protocol', 'endpoint')}
+
+
+def _append_checkpoint(agent, row: dict[str, object]) -> str:
+    from .compact_checkpoint_scan import _CHECKPOINT_ROW_MAX_BYTES, checkpoint_row_lookup
+
+    root = _compact_root(agent, row['thread_id'])
     row["pending_consumption_ids"] = [compact_consumption_id(row)]
     row["checkpoint_id"] = scoped_compact_checkpoint_id(row)
     if len((json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n').encode('utf-8')) >= min(_CHECKPOINT_ROW_MAX_BYTES, _ACTIVE_CHECKPOINT_BYTE_BUDGET):
         raise ValueError('conversation compact checkpoint record exceeds byte budget')
     # 私有追加：0600/0700，存量宽权限 checkpoint 账本下次写入即收紧；内容逐字节不变。
-    _save_checkpoint_copy(root, row)
-    remember_checkpoint_policy(root, row['thread_id'], period, max_bytes)
-    from .compact_index_lifecycle import pin_checkpoint_indexes
+    _save_checkpoint_copy(root, row, track=False)
+    from .compact_index_lifecycle import index_transaction, pin_checkpoint_indexes
 
-    pin_checkpoint_indexes(root, row)
+    # 段策略与两处 pin（含副本登记）一次提交；候选此时还没有进账本，中途失败整批不生效。
+    with index_transaction(root, row['thread_id']):
+        remember_checkpoint_policy(root, row['thread_id'], *segment_policy(agent))
+        pin_checkpoint_indexes(root, row)
     path = root / 'conversations' / f"{row['thread_id']}.jsonl"
     with locked_json_path(path):
         _seal_torn_ledger_tail(path)
@@ -554,8 +563,9 @@ def committed_live_tool_compact_source_refs(agent: SimpleAgent, thread: Conversa
 
 
 # LLM: 记录副本是不可变冷存储，不是提交权威；只有原线程head或其封印目录可赋予可见性。
+# track=False 只供紧接着 pin 同一副本的发布路径：pin 在自己的事务里登记它。
 # 函数用途: 将候选元数据按原内容身份耐久保存，允许热账本轮转后准确读取。
-def _save_checkpoint_copy(root, row):
+def _save_checkpoint_copy(root, row, *, track=True):
     from .store_io import read_packed_compact
 
     checkpoint_id, thread_id = row['checkpoint_id'], row['thread_id']
@@ -572,7 +582,8 @@ def _save_checkpoint_copy(root, row):
         write_bytes_atomic_beneath(root, parts, raw)
     elif previous is not None:
         _touch_node(root, parts, raw)
-    evidence_node_store(root, ('evidence', thread_id, 'indexes')).track_file('copy', name)
+    if track:
+        evidence_node_store(root, ('evidence', thread_id, 'indexes')).track_file('copy', name)
 
 
 # LLM: 冷副本缺失才按精确ID查热账本；刚查过热账本的调用方禁重试；任何已有冷副本损坏不回退。
@@ -750,6 +761,7 @@ def _readability_key(record):
 
 
 # LLM: 新锚点只继承实际summary_base的覆盖，提交前驱只更新可选scope目录；所有根都由新候选ID封印。
+#   row 的两类冷载荷在此原地换成封印引用，与两棵索引的节点同批提交，不再各占一次独占提交。
 # 函数用途: 把累计覆盖和scope/后端回退目录改成固定深度不可变根，热行仅保留有界近期引用。
 def _prepare_carried_view(agent, request, row):
     from .compact_summary_view import resolve_compact_summary_view
@@ -757,8 +769,10 @@ def _prepare_carried_view(agent, request, row):
     root, thread_id = _compact_root(agent, row['thread_id']), row['thread_id']
     period, max_bytes = segment_policy(agent)
     index = CompactEvidenceIndex(root, ('evidence', thread_id, 'indexes'), period=period, max_bytes=max_bytes)
-    timeline = CompactEvidenceIndex(root, ('evidence', thread_id, 'timeline'), ordered=True, period=period, max_bytes=max_bytes)
-    with index.write_batch(), timeline.write_batch():
+    timeline = CompactEvidenceIndex(root, ('evidence', thread_id, 'timeline'), ordered=True, period=period,
+                                    max_bytes=max_bytes, batch=index)
+    with index.write_batch():
+        _stage_cold_payloads(root, row, index)
         view = resolve_compact_summary_view(agent, request.thread, request.scope)
         base = view.carried_metadata
         previous = load_latest_committed_compact_checkpoint(agent, request.thread)

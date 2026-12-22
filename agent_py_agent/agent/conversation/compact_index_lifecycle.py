@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from .store_io import CompactEvidenceIndex, evidence_node_store, read_evidence
+from .store_io import CompactEvidenceIndex, _SegmentGraph, evidence_node_store, read_evidence
 
 _INDEX_FIELDS = ('messages', 'tools', 'scope_heads', 'readable_bases', 'checkpoint_lineage')
 # 常规写入与维护只接触固定数量 checkpoint/节点，迁移继续位置保存在事务仓。
@@ -14,6 +15,15 @@ _MIGRATION_BATCH_COUNT = 128
 
 def _stores(root, tid):
     return tuple(evidence_node_store(Path(root), ('evidence', tid, name)) for name in ('indexes', 'timeline'))
+
+
+@contextmanager
+def index_transaction(root, tid):
+    """同一检查点在两棵索引上的连续登记，每个仓只提交一次。旧节点仓先取锁、段库后取锁，与回收同序。"""
+    with ExitStack() as stack:
+        for store in sorted(_stores(root, tid), key=lambda store: isinstance(store, _SegmentGraph)):
+            stack.enter_context(store.batch())
+        yield
 
 
 def pin_checkpoint_indexes(root, row, *, committed=False):
@@ -58,10 +68,11 @@ def commit_index_checkpoint(root, thread):
     row = _cold_checkpoint(Path(root), thread.thread_id, thread.compact_checkpoint_id)
     if row is None or row['generation'] != thread.compact_generation:
         raise OSError('committed compact index checkpoint is unavailable')
-    pin_checkpoint_indexes(root, row, committed=True)
-    for store in stores:
-        if store.state('sealed_head') == row.get('previous_checkpoint_id', ''):
-            store.set_state('sealed_head', row['checkpoint_id'])
+    with index_transaction(root, thread.thread_id):
+        pin_checkpoint_indexes(root, row, committed=True)
+        for store in stores:
+            if store.state('sealed_head') == row.get('previous_checkpoint_id', ''):
+                store.set_state('sealed_head', row['checkpoint_id'])
 
 
 def _recover_chain(work, root, thread, stores):
@@ -104,8 +115,9 @@ def _recover_chain(work, root, thread, stores):
                          'generation': progress['generation'] - 1}
 
         def publish():
-            pin_checkpoint_indexes(root, row, committed=True)
-            stores[0].set_state('chain_progress', json.dumps(next_progress))
+            with index_transaction(root, thread.thread_id):
+                pin_checkpoint_indexes(root, row, committed=True)
+                stores[0].set_state('chain_progress', json.dumps(next_progress))
             return True
 
         if not work.request.run_write(publish):

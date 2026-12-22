@@ -735,6 +735,8 @@ class ImmutableJsonIndex:
 
 # Compact 证据段与 HAMT 节点共用存储层，寻址索引与证据段原子提交。
 _SLICE_END = ContextVar('compact_evidence_slice_end', default=None)
+# 本线程已打开、正在合并登记的 owner 索引写事务：(根, 线程, 连接)；新线程会继承上下文，所以核对线程。
+_OPEN_WRITE = ContextVar('compact_evidence_open_write', default=None)
 # 单条 Compact 证据原始记录可读取的字节上限。
 _MAX_RECORD_BYTES = 64 * 1024 * 1024
 _INDEX = 'index.sqlite3'
@@ -858,7 +860,25 @@ def _db_path(root, name, *, create):
 
 
 @contextmanager
+def segment_transaction(root):
+    """把本线程对同一 owner 索引的连续登记合成一次提交。
+
+    每次提交从写日志到落盘都独占索引；一次压缩拆成十来次提交，同 owner 其它窗口的读取会在忙等里一再错过空隙。
+    """
+    with _database(root, write=True) as db:
+        token = _OPEN_WRITE.set((Path(root), threading.get_ident(), db))
+        try:
+            yield
+        finally:
+            _OPEN_WRITE.reset(token)
+
+
+@contextmanager
 def _database(root, name=_INDEX, *, write=False, timeout=5.0):
+    batch = _OPEN_WRITE.get()
+    if write and batch is not None and batch[:2] == (Path(root), threading.get_ident()):
+        yield batch[2]
+        return
     path, identity = _db_path(Path(root), name, create=write)
     uri = path.as_uri() + ('?mode=rw' if write else '?mode=ro')
     deadline = _SLICE_END.get()
@@ -1319,10 +1339,11 @@ def _publish_page(root, records, period, cap, *, skipped=None, deferred=None):
 class CompactEvidenceIndex(ImmutableJsonIndex):
     """沿用旧 HAMT 的引用、封印和路由，只有节点的物理读写位置改变。"""
 
-    def __init__(self, root, parts, *, ordered=False, period='day', max_bytes=DEFAULT_MAX_BYTES):
+    def __init__(self, root, parts, *, ordered=False, period='day', max_bytes=DEFAULT_MAX_BYTES, batch=None):
         super().__init__(root, parts, ordered=ordered)
         self.period, self.max_bytes = period, max_bytes
-        self._local = threading.local()
+        # batch：与同 owner 的另一索引共用暂存，两处节点随它一次提交。
+        self._local = threading.local() if batch is None else batch._local
 
     @contextmanager
     def write_batch(self):
@@ -1345,6 +1366,15 @@ class CompactEvidenceIndex(ImmutableJsonIndex):
             records.clear()
             self._local.size = 0
 
+    def stage(self, parts, raw):
+        """把一条证据并入当前批次，与节点一次提交。"""
+        pending = self._local.pending
+        if parts not in pending:
+            pending[parts] = _prepare(self.root, parts, raw, time.time(), None)
+            self._local.size += len(raw)
+            if len(pending) >= 64 or self._local.size >= 2 * 1024 * 1024:
+                self._flush()
+
     def _save(self, node):
         raw = (json.dumps(node, ensure_ascii=False, sort_keys=True, separators=(',', ':')) + '\n').encode()
         digest = sha256_hex(raw)
@@ -1353,11 +1383,8 @@ class CompactEvidenceIndex(ImmutableJsonIndex):
         pending = getattr(self._local, 'pending', None)
         if pending is None:
             write_evidence(self.root, parts, raw, period=self.period, max_bytes=self.max_bytes)
-        elif name not in pending:
-            pending[name] = _prepare(self.root, parts, raw, time.time(), None)
-            self._local.size += len(raw)
-            if len(pending) >= 64 or self._local.size >= 2 * 1024 * 1024:
-                self._flush()
+        else:
+            self.stage(parts, raw)
         values = node['entries'].values() if 'entries' in node else (ref['maximum'] for ref in node['children'].values())
         return {'ref': {'sha256': digest, 'byte_length': len(raw), 'ref': name}, 'maximum': self._maximum(values)}
 
@@ -1369,7 +1396,8 @@ class CompactEvidenceIndex(ImmutableJsonIndex):
             raise MessageReadDeferred('message index read budget exhausted')
         try:
             staged = getattr(self._local, 'pending', None)
-            raw = staged[name].raw if staged and name in staged else read_packed(self.root, (*self.parts, name), max_bytes=size)
+            parts = (*self.parts, name)
+            raw = staged[parts].raw if staged and parts in staged else read_packed(self.root, parts, max_bytes=size)
             if raw is None:
                 raw = read_packed(self.root, (*self.parts, name[:2], name), max_bytes=size)
             if raw is not None:
@@ -1511,6 +1539,10 @@ class _SegmentGraph:
 
     def _object(self, kind, name):
         return '/'.join(('archive' if kind == 'copy' else 'evidence', self.parts[1], name))
+
+    def batch(self):
+        """与旧节点仓同名同义：本线程接下来的登记只提交一次。"""
+        return segment_transaction(self.root)
 
     def exists(self):
         try:

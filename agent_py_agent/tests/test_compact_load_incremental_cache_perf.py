@@ -203,7 +203,7 @@ def _legacy_loose_evidence_writer():
     from agent_py_agent.agent.common import nofollow_fs
 
     original = (store_io.CompactEvidenceIndex._save, store_io.CompactEvidenceIndex._load,
-                checkpoints.write_evidence)
+                store_io.CompactEvidenceIndex.stage, checkpoints.write_evidence)
 
     def loose_write(root, parts, raw, *, period="day", max_bytes=0, now=None, stamp=None):
         Path(root).mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -213,12 +213,13 @@ def _legacy_loose_evidence_writer():
 
     store_io.CompactEvidenceIndex._save = store_io.ImmutableJsonIndex._save
     store_io.CompactEvidenceIndex._load = store_io.ImmutableJsonIndex._load
+    store_io.CompactEvidenceIndex.stage = lambda self, parts, raw: loose_write(self.root, parts, raw)
     checkpoints.write_evidence = loose_write
     try:
         yield
     finally:
         (store_io.CompactEvidenceIndex._save, store_io.CompactEvidenceIndex._load,
-         checkpoints.write_evidence) = original
+         store_io.CompactEvidenceIndex.stage, checkpoints.write_evidence) = original
 
 
 # 函数用途: 反复运行真实旧证据导入切片，直到扫描完成，得到 items/heads/pending 生产形状；allow_unlink 且冷静期为 0
