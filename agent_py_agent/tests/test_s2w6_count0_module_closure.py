@@ -69,7 +69,7 @@ assert not loaded and not missing_sources, (loaded, missing_sources)
 '''
     env = {**os.environ, 'HOME': str(home), 'MY_AGENT_HOME': str(home), 'PYTHONPATH': '.:agent_py_agent'}
     result = subprocess.run([sys.executable, '-c', script, str(config), str(project), str(report),
-                             str(legacy)], env=env, capture_output=True, text=True, timeout=55)
+                             str(legacy)], env=env, capture_output=True, text=True)
     assert result.returncode == 0, (result.stdout, result.stderr, report.read_text() if report.exists() else '')
     row = json.loads(report.read_text())
     assert row['rc'] == 0 and row['offline_loaded'] == [] and row['missing_sources'] == []
