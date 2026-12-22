@@ -903,7 +903,9 @@ def test_native_gateway_maintenance_tick_compacts_idle_thread(tmp_path, monkeypa
     from agent_py_agent.agent.gateway_parts.request_history import (
         append_gateway_conversation_message,
     )
+    from agent_py_agent.cli import gateway_loops
     from agent_py_agent.cli.gateway_loops import _GatewayOwnerMaintenanceController
+    from agent_py_agent.tests.support.slice_clock import slice_clock
     from agent_py_agent.tests.test_gateway_conversation_compact import (
         _agent,
         _context,
@@ -911,6 +913,8 @@ def test_native_gateway_maintenance_tick_compacts_idle_thread(tmp_path, monkeypa
         _SummaryBackend,
     )
 
+    # 一拍里各阶段分时间片；这里只问闲置阶段接没接上，不问这台机器一片能做多少。
+    slice_clock(monkeypatch, gateway_loops, idle)
     agent = _agent(tmp_path, context_tokens=1000000)
     agent.backend = _SummaryBackend()
     context = _context(agent, _request(), "tick-create", "start")

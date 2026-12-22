@@ -284,9 +284,11 @@ def _cleanup(conn):
         conn.execute('DELETE FROM retired WHERE store=? AND generation=?', retired)
 
 
-def claim_activity_state(storage, thread_id):
+def claim_activity_state(storage, thread_id, unfinished='activity_unknown'):
     """每拍最多128项；超过16项的目录另受25ms片限，跨 store 淘汰、线程切换不丢失目录续点。
 
+    unfinished 是本片没核完、也没看到本会话活动时的答案。开始前没证明空闲就不开始；已付过摘要费的压缩
+    传空串继续做，后面的检查从续点往下核。坏记录和读取失败不算没核完，始终是 activity_unknown。
     目录 cookie 与活跃线程只存在进程私有临时 SQLite 中，不授予 claim 状态。
     canonical 原子换叶使目录版本变化，旧代投影立即失效、垃圾分片回收。
     """
@@ -345,19 +347,19 @@ def claim_activity_state(storage, thread_id):
                     cursor['_small_proof'] = proof
                     conn.execute('INSERT OR REPLACE INTO scans VALUES (?,?,?,?,?,?,?,?)',
                                  (key, signature, generation, json.dumps(cursor), int(complete), int(unknown), checked, time.monotonic()))
+                    if conn.execute('SELECT 1 FROM busy WHERE store=? AND generation=? AND thread=?',
+                                    (key, generation, thread_id)).fetchone():
+                        return 'foreground_active'
+                    if unknown:
+                        return 'activity_unknown'
                     if small_names is None and time.monotonic() >= deadline:
                         # 正常预算yield必须提交本片续点/busy证明；回滚SQL时Windows目录流已经前移，
                         # 随后可能漏掉这一片的活动claim。
                         conn.execute('UPDATE scans SET complete=0,checked=0 WHERE store=?', (key,))
-                        return 'activity_unknown'
+                        return unfinished
                     after_proof, _, _ = _small_proof(directory)
-                    if after_proof != proof or json.dumps(_signature(directory)) != signature:
-                        return 'activity_unknown'
-                    if conn.execute('SELECT 1 FROM busy WHERE store=? AND generation=? AND thread=?',
-                                    (key, generation, thread_id)).fetchone():
-                        return 'foreground_active'
-                    if not complete or unknown:
-                        return 'activity_unknown'
+                    if not complete or after_proof != proof or json.dumps(_signature(directory)) != signature:
+                        return unfinished
                     return ''
             except (OSError, ValueError, TypeError, sqlite3.Error):
                 # 回滚和便携流复位守同一模块锁，其他线程不能看到丢失busy证明的前移流。

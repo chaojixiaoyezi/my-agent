@@ -4,10 +4,13 @@ import pytest
 from agent_py_agent.agent.common.json_io import write_private_json_file_atomic_unlocked as write
 from agent_py_agent.agent.conversation import claim_activity_projection as view
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.tests.support.slice_clock import slice_clock
 
 
 @pytest.mark.parametrize("portable,count", [(False, 6), (True, 12)])
 def test_six_large_stores_round_robin_converge(tmp_path, monkeypatch, portable, count):
+    # 只数每片做了多少、续点有没有丢；25毫秒片限按逻辑钟不到期，轮数才与机器快慢无关。
+    slice_clock(monkeypatch, view)
     # 只在支持目录FD的平台启用原生cookie；Windows同时覆盖6/12个store的实际后端。
     monkeypatch.setattr(view, "_NATIVE", view._NATIVE and not portable)
     stores = []
@@ -287,17 +290,36 @@ def test_portable_budget_yield_preserves_already_observed_busy_proof(tmp_path, i
     for item in range(17):
         write(store.storage.background_claims_dir / f'{item}.json',
               {'status': 'running', 'thread_id': 'thread'})
-    assert view.claim_activity_state(store.storage, 'thread') == 'activity_unknown'
+    # 本片没核完，但已经看到这个会话在运行：当片就答，证明也留给后面的片。
+    assert view.claim_activity_state(store.storage, 'thread') == 'foreground_active'
+    assert view.claim_activity_state(store.storage, 'other') == 'activity_unknown'
     key = str(store.storage.background_claims_dir.absolute())
     with view._LOCK:
         conn = view._connection()
         assert conn.execute('SELECT 1 FROM scans WHERE store=? AND complete=0', (key,)).fetchone()
         assert conn.execute('SELECT 1 FROM busy WHERE store=? AND thread=?', (key, 'thread')).fetchone()
     for _ in range(10):
-        state = view.claim_activity_state(store.storage, 'thread')
-        if state == 'foreground_active':
-            break
-    assert state == 'foreground_active'
+        assert view.claim_activity_state(store.storage, 'thread') == 'foreground_active'
+
+
+@pytest.mark.parametrize('record,expected', [
+    ('{"status": "running", "thread_id": "thread"}', 'foreground_active'), ('{broken', 'activity_unknown')])
+def test_unfinished_answer_never_covers_activity_or_damage(tmp_path, isolated_portable_projection, record, expected):
+    """调用方只能替换“还没核完”的答案；看到活动、坏记录都照实返回。"""
+    store = ConversationStore(tmp_path / 'started')
+    directory = store.storage.background_claims_dir
+    for item in range(40):
+        write(directory / f'{item}.json', {'status': 'finished', 'thread_id': 'other'})
+    (directory / 'last.json').write_text(record, encoding='utf-8')
+    seen = []
+    while not seen or seen[-1] == '':
+        seen.append(view.claim_activity_state(store.storage, 'thread', ''))
+    assert seen[-1] == expected
+    # 换一个会话从头核：默认答案仍是未知，不会把没核完说成空闲。
+    fresh = ConversationStore(tmp_path / 'fresh')
+    for item in range(40):
+        write(fresh.storage.background_claims_dir / f'{item}.json', {'status': 'finished', 'thread_id': 'other'})
+    assert view.claim_activity_state(fresh.storage, 'thread') == 'activity_unknown'
 
 
 @pytest.mark.parametrize('wait_seconds', [0, 6])

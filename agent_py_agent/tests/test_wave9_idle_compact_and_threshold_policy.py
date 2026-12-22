@@ -300,6 +300,45 @@ def test_slow_claim_reads_do_not_discard_a_paid_summary(claims_case, monkeypatch
     assert case.agent.backend.calls == 1
 
 
+# LLM: 开始前仍须把整个认领目录核完，一拍一片；模型调用超过5秒后要从头复核，没核完不等于有人在用。
+# 函数用途: 推进到摘要真正开始，返回那一次的结果。
+def _compact_when_claims_are_checked(case):
+    while not case.agent.backend.calls:
+        result = idle.maybe_auto_compact_idle_session(case.agent, case.store, case.row, now=7400.0)
+        assert case.agent.backend.calls or result["reason"] == "activity_unknown"
+    return result
+
+
+# LLM: 95个以上认领一片核不完；旧实现在这里每拍付一次摘要费，永远提交不了。
+# 函数用途: 验证认领很多的用户也只付一次摘要费并提交。
+@pytest.mark.parametrize("claims", [100, 300])
+def test_many_claims_do_not_discard_a_paid_summary(claims_case, claims):
+    for number in range(claims):
+        claims_case.claim(f"other-{number}", "finished", f"other-{number}")
+    result = _compact_when_claims_are_checked(claims_case)
+    assert result["compacted"], result
+    assert claims_case.agent.backend.calls == 1
+
+
+# LLM: 后台运行用别的作用域名登记，只有核目录才看得到；复核途中见到它必须让位，不能提交。
+# 函数用途: 验证认领很多时，摘要期间开始的后台运行仍挡住提交。
+def test_background_run_among_many_claims_still_stops_the_commit(claims_case):
+    case = claims_case
+    for number in range(300):
+        case.claim(f"other-{number}", "finished", f"other-{number}")
+    generate = case.agent.backend.generate
+
+    def run_starts_during_summary(*args, **kwargs):
+        case.claim("background-scope", "running", case.row.thread_id)
+        return generate(*args, **kwargs)
+
+    case.agent.backend.generate = run_starts_during_summary
+    result = _compact_when_claims_are_checked(case)
+    assert result["reason"] == "activity_changed" and not result["compacted"]
+    latest = case.store.threads.require(case.row.thread_id)
+    assert latest.compact_generation == 0 and latest.summary == ""
+
+
 # LLM: 本地压缩回归；副作用仅限测试数据，替身不代表真实供应商，保留原Store/CAS及错误断言。
 # 函数用途: 验证任何新角色消息追加都使旧闲置幂等标记失效。
 @pytest.mark.parametrize("role", ["assistant", "user", "tool"])

@@ -141,8 +141,9 @@ def _retire_stale_approval_cursor(
 
 
 # LLM: 只读任务/claim/子代理的含错报告及原审批账；任何坏读失败关闭，状态正文不参与裁决。
+#   started 表示摘要已经开始：认领目录还没核完不是活动证据，不能因此扔掉已付费的摘要；看到活动或坏记录仍立即让位。
 # 函数用途: 按原run属性定位同会话运行/待审批，未知归属保守让位，不续租或清理审批。
-def idle_compact_busy_state(agent, store, thread):
+def idle_compact_busy_state(agent, store, thread, started=False):
     if user_input_turn_on_lane(store, thread.thread_id) or thread.active_task_ids:
         return "foreground_active"
     claim, error = store.claims.load_report(thread.thread_id)
@@ -150,7 +151,7 @@ def idle_compact_busy_state(agent, store, thread):
         return "activity_unknown"
     if claim.get("status") in {"running", "claimed"}:
         return "foreground_active"
-    claim_state = claim_activity_state(store.storage, thread.thread_id)
+    claim_state = claim_activity_state(store.storage, thread.thread_id, "" if started else "activity_unknown")
     if claim_state:
         return claim_state
     try:
@@ -650,7 +651,7 @@ def _compact_available_idle_session(agent, store, latest, generation, marker, id
         current_tail, errors = store.messages.tail_marker_report(latest.thread_id)
         return (row.metadata.get("user_activity_generation", 0) != generation
                 or bool(errors) or current_tail != marker
-                or bool(idle_compact_busy_state(agent, store, row)))
+                or bool(idle_compact_busy_state(agent, store, row, True)))
 
     # 闲置压缩与普通阈值压缩同一保留近期完整回合的分区策略（#208 决策 2）：不传 force，idle_compact 本身准许低于
     #   输入上限时压缩；活动代、消息指纹与短提交门照旧。
