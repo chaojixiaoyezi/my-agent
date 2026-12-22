@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -208,6 +209,16 @@ def test_retained_plugin_actions_match_frozen_catalog():
     ]
     assert canonical_json(old["users.auth.login"]["schema"]) == canonical_json(expected_login)
     old["users.auth.login"]["schema"] = frozen_login
+    # 监控通知多出三个可选项（加急、失败也加急、另行通知）；必填项不变，去掉它们后仍是原 schema。
+    delivery = deepcopy(old["monitors.delivery.update"]["schema"])
+    policy = delivery["properties"]["delivery_policy"]
+    assert not {"urgent", "urgent_on_failure", "notify"} & set(policy["required"])
+    kinds = {"type": "array", "maxItems": 3, "items": {"type": "string", "enum": ["app", "sms", "phone"]}}
+    urgent, on_failure, notify = (policy["properties"].pop(name) for name in ("urgent", "urgent_on_failure", "notify"))
+    assert {key: urgent[key] for key in kinds} == {key: notify["properties"]["urgent"][key] for key in kinds} == kinds
+    assert on_failure["type"] == "boolean" and notify["type"] == ["object", "null"]
+    assert set(notify["properties"]) == {"people", "urgent"} and notify["additionalProperties"] is False
+    old["monitors.delivery.update"]["schema"] = delivery
     assert digest(old) == "492b60a59062bc1d39b9523e64c44e02bb5b3f0305838d78472fb460f4488814"
     assert action_spec("tasks.list").validate_payload({"thread_id": "thread-one"}) == {
         "thread_id": "thread-one", "limit": 50}
