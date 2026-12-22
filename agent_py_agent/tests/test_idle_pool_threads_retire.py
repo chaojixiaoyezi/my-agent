@@ -4,10 +4,12 @@
 （Linux 实测 40 个窗口停下 16 分钟后，175 个线程里的闲置线程仍占 800 多 MiB）。锁定：
 - 突发过后，空闲到期的线程全部退役，包括进程级的共享池；
 - 小流量只让最近空闲的那个线程接活，其余线程照样到期退役，不会被轮流唤醒而一直留着；
-- 监控池同样退役，之后的提交照常执行。
+- 监控池同样退役，之后的提交照常执行；进程正常退出时，已接受的监控（在跑的和排队的）都做完才退出，空闲线程不拖延退出。
 """
 from __future__ import annotations
 
+import subprocess
+import sys
 import threading
 import time
 
@@ -67,3 +69,33 @@ def test_monitor_pool_threads_retire_after_a_burst(monkeypatch, tmp_path):
         assert submit(lambda: "ran").result(10) == "ran"
     finally:
         pool.shutdown()
+
+
+_EXIT_PROBE = """
+import sys, threading, time
+from pathlib import Path
+from agent_py_agent.agent.scheduler.monitor_pool import MonitorPool
+
+root = Path(sys.argv[1])
+pool = MonitorPool(max_workers=1, queue_limit=1)
+started = threading.Event()
+
+def first():
+    started.set()
+    time.sleep(0.5)
+    (root / "running").write_text("done")
+
+pool.submit(root, "running", "run1", first)
+pool.submit(root, "queued", "run2", lambda: (root / "queued").write_text("done"))
+assert started.wait(10)
+idle = MonitorPool(max_workers=2, queue_limit=0)
+idle.submit(root, "idle", "run3", lambda: None).result(10)
+(root / "leaving").write_text(str(time.time()))
+"""
+
+
+def test_accepted_monitors_finish_before_a_normal_exit(tmp_path):
+    subprocess.run([sys.executable, "-c", _EXIT_PROBE, str(tmp_path)], check=True, timeout=60)
+    left = time.time() - float((tmp_path / "leaving").read_text())
+    assert (tmp_path / "running").read_text() == (tmp_path / "queued").read_text() == "done"
+    assert left < daemon_executor.DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS / 2, "空闲工位没有等到自己的空闲期限才放行退出"

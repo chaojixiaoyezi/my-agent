@@ -31,7 +31,8 @@ class MonitorPool:
     def __init__(self, *, max_workers=4, queue_limit=8):
         if type(max_workers) is not int or max_workers < 1 or type(queue_limit) is not int or queue_limit < 0:
             raise ValueError('monitor pool limits must be bounded nonnegative integers')
-        self._executor = DurableDaemonThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='monitor')
+        self._executor = DurableDaemonThreadPoolExecutor(max_workers=max_workers, thread_name_prefix='monitor',
+                                                         join_at_exit=True)
         self._capacity = max_workers + queue_limit
         self._lock, self._pending, self._closed = Lock(), set(), False
         self._condition = Condition(self._lock)

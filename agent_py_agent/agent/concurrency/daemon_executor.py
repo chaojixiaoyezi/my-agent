@@ -7,7 +7,8 @@ interpreter exit while one worker is stuck in a provider or tool call.
 The shared daemon pool preserves normal executor behavior, but workers are daemon threads and are not
 registered in the global join table.  It is only appropriate when the work has
 an authoritative durable lease/attempt record so a later process can recover it
-and a stale worker is fenced from committing.
+and a stale worker is fenced from committing.  A pool whose accepted work must
+finish before a normal exit passes ``join_at_exit=True`` and keeps the standard rule.
 """
 
 from __future__ import annotations
@@ -143,8 +144,11 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
         self, max_workers=None, thread_name_prefix="", initializer=None, initargs=(), *,
         idle_timeout_seconds: float | None = None,
         account_worker_start: bool = False,
+        join_at_exit: bool = False,
     ):
         super().__init__(max_workers, thread_name_prefix, initializer, initargs)
+        # 进程正常退出时等已接受的工作做完，与标准库线程池相同；空闲工位由标准库退出钩子放一个空项叫醒，不拖延退出。
+        self._join_at_exit = join_at_exit
         # 最近空闲的工位先接活。标准库队列先进先出，小流量会轮流唤醒每个工位，谁也等不到空闲到期。
         self._work_queue = CancellableWorkQueue()
         # 短执行片和长期同步运输有不同的复用窗口，由构造该池的宿主决定。
@@ -225,10 +229,12 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
                 name=f"{self._thread_name_prefix or self}_{next(self._next_worker)}",
                 target=_daemon_worker,
                 args=args,
-                daemon=True,
+                daemon=not self._join_at_exit,
                 **kwargs,
             )
             thread.start()
+            if self._join_at_exit:
+                futures_thread._threads_queues[thread] = queue
         except BaseException:
             if credit is not None:
                 queue.cancel_worker_start(credit)

@@ -1665,8 +1665,11 @@ def _start_dispatcher_maintenance_lanes(dispatcher) -> _DispatcherMaintenanceLan
     return lanes
 
 
-# 函数用途: 返回本进程可用的 CPU 数，至少为 1。
-def _available_cpu_count() -> int:
+def _runnable_gateway_worker_limits(
+    limits: AdmissionLimits,
+    config: object | None = None,
+) -> tuple[int, int]:
+    """按可用 CPU、HTTP 请求并发与原准入额度派生 gw-exec 短业务片容量，空席由多个 owner 轮转借用。"""
     process_cpu_count = getattr(os, "process_cpu_count", None)
     available = process_cpu_count() if process_cpu_count is not None else None
     if available is None and hasattr(os, "sched_getaffinity"):
@@ -1674,15 +1677,7 @@ def _available_cpu_count() -> int:
             available = len(os.sched_getaffinity(0))
         except OSError:
             available = None
-    return max(1, available or os.cpu_count() or 1)
-
-
-def _runnable_gateway_worker_limits(
-    limits: AdmissionLimits,
-    config: object | None = None,
-) -> tuple[int, int]:
-    """按可用 CPU、HTTP 请求并发与原准入额度派生 gw-exec 短业务片容量，空席由多个 owner 轮转借用。"""
-    cpus = _available_cpu_count()
+    cpus = max(1, available or os.cpu_count() or 1)
     http_workers = 0
     if config is not None:
         raw_http = getattr(config, "gateway_http_max_request_workers", 0)
@@ -8586,8 +8581,7 @@ class _GatewayOrphanReconciler:
         )
         self._base_executor: DurableDaemonThreadPoolExecutor | None = None
         self._owner_executor: DurableDaemonThreadPoolExecutor | None = None
-        # 巡检是短的本地读写，比 CPU 多的并发只会多养线程；每个线程都留着自己忙时的峰值内存。
-        self._owner_worker_limit = min(_background_owner_workers(self._base_agent), max(8, _available_cpu_count()))
+        self._owner_worker_limit = _background_owner_workers(self._base_agent)
         self._base_inflight: object | None = None
         self._owner_inflight: dict[tuple[str, str, str], object] = {}
         self._base_next_at = 0.0
