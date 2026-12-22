@@ -21,6 +21,7 @@ from .errors import (
     ProviderTransientError,
     ProviderUsageLimitError,
 )
+from .response_completion import ANSWER_TOO_LONG_STOP
 from .think_prefix import ThinkPrefixSplitter
 
 
@@ -75,7 +76,8 @@ class StreamCompletion:
     # 函数用途: 供既有消费者查询本次响应是否不完整。
     @property
     def truncated(self) -> bool:
-        return bool(self.incomplete_reason or self.stop_reason in {"length", "max_tokens", "content_filter"})
+        return bool(self.incomplete_reason
+                    or self.stop_reason in {"length", "max_tokens", "content_filter", ANSWER_TOO_LONG_STOP})
 
 
 # 思考原文的字段名：reasoning_content 是 DeepSeek 等沿用的旧名，vLLM（0.9 起，含 0.34）与 OpenRouter
@@ -753,6 +755,11 @@ class StreamProgress:
         self._recent_lines: deque[int] = deque()
         self._recent_counts: dict[int, int] = {}
 
+    # 函数用途: 返回这次答案已收到的字符数：正文、思考与工具参数合计。
+    @property
+    def answer_chars(self) -> int:
+        return self.text_chars + self.reasoning_chars + self.tool_argument_chars
+
     # 函数用途: 记一条流事件的时刻，并按协议累计其中的正文、思考与工具参数增量。
     def observe(self, obj: dict[str, Any] | None, now: float) -> None:
         last = self.last_at
@@ -883,7 +890,8 @@ class StreamProgress:
     def _offset_ms(self, at: float | None) -> float | None:
         return None if at is None else round(max(0.0, at - self.started_at) * 1000.0, 3)
 
-    # 函数用途: 生成只含计数与毫秒偏移的回执；end 说明流以自然终态（natural）、EOF（eof）还是墙钟截断（wall_clock）结束。
+    # 函数用途: 生成只含计数与毫秒偏移的回执；end 说明流以自然终态（natural）、EOF（eof）、墙钟截断（wall_clock）
+    #   还是超过答案长度上限（answer_too_long）结束。
     def receipt(self, end: str) -> dict[str, Any]:
         return {
             "protocol": self.protocol, "end": end, "events": self.events,

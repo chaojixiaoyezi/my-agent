@@ -341,7 +341,7 @@ def test_strict_http_error_consumer_uses_cache_independently_of_admission(monkey
         body.close()
         setattr(exc, http._HTTP_ERROR_DETAIL_ATTR, "cached-body")
     reads = []
-    monkeypatch.setattr(http, "read_response_body", lambda response, envelope: reads.append(envelope) or b"{}")
+    monkeypatch.setattr(http, "read_error_body", lambda response, envelope: reads.append(envelope) or (b"{}", True))
     monkeypatch.setattr(http, "_should_retry_http_error", lambda *a: True)
     assert http._request_http_retry(exc, req, 0, 1)
     assert reads == ([] if cached else [req])

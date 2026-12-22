@@ -67,7 +67,12 @@ from .gateway_helpers import (
     gateway_request_body,
     retry_after_seconds_from_headers,
 )
-from .gateway_request_limits import remaining_deadline_seconds, stream_deadline_phase
+from .gateway_request_limits import (
+    MODEL_EVENT_MAX_BYTES,
+    ModelAnswerTooLong,
+    remaining_deadline_seconds,
+    stream_deadline_phase,
+)
 from .provider_backoff import (
     check_current_provider_retry_start,
     finish_provider_transport_failure,
@@ -95,8 +100,6 @@ BETA_HEADER_VALUE = "responses_websockets=2026-02-06"
 _DROPPED_HEADERS = frozenset({"content-type", "accept", "content-length", "user-agent", "openai-beta"})
 # 与 HTTP 传输的默认 UA 保持一致（gateway_helpers._urllib_request），不冒充其他客户端。
 _DEFAULT_USER_AGENT = "my-agent/1.0 (anthropic-compatible client)"
-# 终态事件会带回整份请求配置（含 instructions、tools），单条消息可能很大；只防失控，不截断正常回复。
-_MAX_MESSAGE_BYTES = 64 * 1024 * 1024
 # 等待消息时每隔这么久醒来一次检查用户停止；连接关闭回调才是主停止路径，这里只是兜底检查点。
 _STOP_CHECK_SECONDS = 2.0
 _STOPPED_MESSAGE = "模型接口流式请求已被用户停止"
@@ -473,7 +476,7 @@ def _connect(request: GatewayRequest):
     remaining = remaining_deadline_seconds(request.deadline)
     return connect(websocket_url(request.url), additional_headers=headers, user_agent_header=user_agent,
                    open_timeout=min(connect_timeout, remaining) if remaining is not None else connect_timeout,
-                   max_size=_MAX_MESSAGE_BYTES,
+                   max_size=MODEL_EVENT_MAX_BYTES,
                    ping_interval=None, ping_timeout=None, close_timeout=5)
 
 
@@ -627,6 +630,9 @@ def _events(connection, request: GatewayRequest, *, first_event_deadline: float 
             continue
         except ConnectionClosed as exc:
             _raise_if_stopped(exc)
+            # 1009 由本端发出：收到的单条消息超过 max_size，重发请求只会再收一遍。
+            if exc.sent is not None and exc.sent.code == 1009:
+                raise ModelAnswerTooLong(f"单个事件超过 {MODEL_EVENT_MAX_BYTES} 字节") from exc
             now = time.monotonic()
             if now >= cutoff:
                 raise _events_deadline_error(

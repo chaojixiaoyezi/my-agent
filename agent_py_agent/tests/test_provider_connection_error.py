@@ -224,7 +224,7 @@ def test_incomplete_non_streaming_body_after_user_abort_is_not_retried(monkeypat
     stopped = False
     closed = []
 
-    def read_body():
+    def read_body(_most):
         nonlocal stopped
         stopped = True
         raise http.client.IncompleteRead(b"")

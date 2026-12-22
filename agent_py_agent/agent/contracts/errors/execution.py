@@ -1580,6 +1580,13 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         retryable=True,
     ),
     _error_entry(
+        code="MODEL_ANSWER_TOO_LONG",
+        category="model",
+        action=RecoveryAction.CHANGE_STRATEGY,
+        hint="一次模型答案（正文、思考与工具参数合计）超过 400 万字符，已停止接收并关闭连接；收到的部分保留，其中的工具调用一个都没有执行。"
+             "不要原样重发：缩小单次输出或拆分任务，仍然出现时检查模型是否在重复、接口是否正常。",
+    ),
+    _error_entry(
         code="MODEL_RESPONSE_NOT_DECODABLE",
         category="model",
         action=RecoveryAction.RETRY,

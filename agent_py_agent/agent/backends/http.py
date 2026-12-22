@@ -57,11 +57,17 @@ from .gateway_helpers import (
     post_stream,
     post_stream_iter,
 )
-from .gateway_request_limits import remaining_deadline_seconds
+from .gateway_request_limits import (
+    MODEL_ANSWER_MAX_CHARS,
+    MODEL_STREAM_MAX_CHARS,
+    ModelAnswerTooLong,
+    remaining_deadline_seconds,
+)
 from .model_metadata import ProviderMetadataOptions, discover_provider_model_metadata
 from .probe_attestation import ProbeProfile, begin_probe
 from .provider_headers import current_probe_accounting, endpoint_parts, request_headers
 from .request_budget import RequestBudgetExceeded, RequestTokenBudget
+from .response_completion import ANSWER_TOO_LONG_STOP
 from .retry_diagnostics import backend_profile
 from .stream_parsers import STREAM_RECEIPT_STATUS, StreamProgress, remember_decoded_line
 
@@ -941,12 +947,18 @@ def _stream_receipt_log_fields(receipt: dict[str, Any]) -> str:
     return " ".join(f"{key}={value}" for key, value in receipt.items() if key != "protocol")
 
 
-# LLM: 到期后合成各协议标准 length 族终态帧，交由既有 response_completion.incomplete_response_fields 归一为
-#   MODEL_RESPONSE_TRUNCATED（可恢复），不引入第二套截断状态码，也不执行半截工具调用。
-# 函数用途: 生成与协议匹配的 length/max_tokens/max_output_tokens 收口 SSE 帧。
-def _synthetic_length_terminal_lines(protocol: str, responses_partial_text: list[str]) -> Iterator[str]:
+# 墙钟到期时各协议标准的长度停止原因。
+_WALL_CLOCK_STOP_REASONS = {
+    "anthropic_compatible": "max_tokens", "openai_responses": "max_output_tokens", "openai_compatible": "length",
+}
+
+
+# LLM: 传输层自己停下时合成终态帧，交由既有 response_completion.incomplete_response_fields 归一：墙钟到期用各协议的
+#   length 族（MODEL_RESPONSE_TRUNCATED，可恢复），答案超长用 ANSWER_TOO_LONG_STOP（按错误收口）。都不执行半截工具调用。
+# 函数用途: 生成与协议匹配的收口 SSE 帧。
+def _synthetic_terminal_lines(protocol: str, stop_reason: str, responses_partial_text: list[str]) -> Iterator[str]:
     if protocol == "anthropic_compatible":
-        yield '{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}'
+        yield hot_json.dumps({"type": "message_delta", "delta": {"stop_reason": stop_reason}})
         yield '{"type":"message_stop"}'
         return
     if protocol == "openai_responses":
@@ -958,9 +970,10 @@ def _synthetic_length_terminal_lines(protocol: str, responses_partial_text: list
                     "content": [{"type": "output_text", "text": "".join(responses_partial_text)}],
                 },
             })
-        yield '{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}}'
+        yield hot_json.dumps({"type": "response.incomplete", "response": {
+            "status": "incomplete", "incomplete_details": {"reason": stop_reason}, "output": []}})
         return
-    yield '{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}'
+    yield hot_json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": stop_reason}]})
     yield "[DONE]"
 
 
@@ -1570,19 +1583,12 @@ class HttpBackend(BaseBackend):
     #   不得覆盖本次超限，真实异常与期限内自然终态原样透传。
     #   同时为放行的每一行累计流进度（StreamProgress：事件数、首末事件偏移、最大间隔、正文/思考/工具参数增量的
     #   字符与字节数、正文重复行计数），在自然终态、EOF、截断三个确定时点发布回执；截断日志带同一份回执字段。
-    #   守卫关闭（model_call_max_seconds=0）时原样透传，不计数、不发回执。
-    # 函数用途: 为流式行迭代器应用可配置的首包后墙钟保护，并记录流进度回执。
+    #   model_call_max_seconds=0 只关掉墙钟；答案长度上限始终有效：正文、思考与工具参数合计超过 MODEL_ANSWER_MAX_CHARS、
+    #   事件原文合计超过 MODEL_STREAM_MAX_CHARS、或单个事件超过 MODEL_EVENT_MAX_BYTES 时停止读取并关闭连接，
+    #   已放行的部分保留，回合按 MODEL_ANSWER_TOO_LONG 收口，不自动重叫模型。
+    # 函数用途: 为流式行迭代器应用首包后墙钟保护与答案长度上限，并记录流进度回执。
     def _iter_post_ttft_guarded_stream(self, lines: Iterator[str], *, path: str) -> Iterator[str]:
         max_seconds = self._stream_wall_clock_max_seconds()
-        if max_seconds is None:
-            try:
-                yield from lines
-            finally:
-                close = getattr(lines, "close", None)
-                if callable(close):
-                    close()
-            return
-
         protocol = _stream_protocol_for_backend(self, path)
         progress = StreamProgress(protocol, time.monotonic())
         share_decoded = protocol != "openai_responses"
@@ -1591,20 +1597,26 @@ class HttpBackend(BaseBackend):
         responses_partial_text: list[str] = []
         closed_naturally = False
         truncated_elapsed: float | None = None
+        received_chars = 0
+        too_long = False
         try:
             for line in lines:
                 now = time.monotonic()
-                if closed_naturally:
-                    yield line
-                    continue
                 if first_event_at is None:
                     first_event_at = now
-                    post_ttft_deadline = now + max_seconds
-                elif post_ttft_deadline is not None and now >= post_ttft_deadline:
+                    post_ttft_deadline = None if max_seconds is None else now + max_seconds
+                elif not closed_naturally and post_ttft_deadline is not None and now >= post_ttft_deadline:
                     truncated_elapsed = max(0.0, now - first_event_at)
                     break
                 obj = _parse_stream_json_line(line) if _stream_line_needs_decode(protocol, line) else None
                 progress.observe(obj, now)
+                received_chars += len(line)
+                if progress.answer_chars > MODEL_ANSWER_MAX_CHARS or received_chars > MODEL_STREAM_MAX_CHARS:
+                    too_long = True
+                    break
+                if closed_naturally:
+                    yield line
+                    continue
                 if _is_natural_stream_terminal_line(protocol, line, obj):
                     closed_naturally = True
                     _publish_stream_receipt(progress.receipt("natural"))
@@ -1616,13 +1628,24 @@ class HttpBackend(BaseBackend):
         except PostTtftStreamBudgetExpired as exc:
             if not closed_naturally:
                 truncated_elapsed = exc.elapsed_seconds
+        except ModelAnswerTooLong:
+            too_long = not closed_naturally
         finally:
             remember_decoded_line(None, None)
             close = getattr(lines, "close", None)
             if callable(close):
                 close()
 
-        if truncated_elapsed is not None and not closed_naturally:
+        if too_long:
+            receipt = progress.receipt(ANSWER_TOO_LONG_STOP)
+            _publish_stream_receipt(receipt)
+            _logger.warning(
+                "MODEL_ANSWER_TOO_LONG protocol=%s path=%s model=%s max_chars=%d received_chars=%d %s",
+                protocol, path, str(getattr(self, "model_name", "") or ""), MODEL_ANSWER_MAX_CHARS, received_chars,
+                _stream_receipt_log_fields(receipt),
+            )
+            yield from _synthetic_terminal_lines(protocol, ANSWER_TOO_LONG_STOP, responses_partial_text)
+        elif truncated_elapsed is not None and not closed_naturally:
             receipt = progress.receipt("wall_clock")
             _publish_stream_receipt(receipt)
             _logger.warning(
@@ -1634,7 +1657,7 @@ class HttpBackend(BaseBackend):
                 max_seconds,
                 _stream_receipt_log_fields(receipt),
             )
-            yield from _synthetic_length_terminal_lines(protocol, responses_partial_text)
+            yield from _synthetic_terminal_lines(protocol, _WALL_CLOCK_STOP_REASONS[protocol], responses_partial_text)
         elif not closed_naturally:
             _publish_stream_receipt(progress.receipt("eof"))
 
@@ -1656,8 +1679,6 @@ class HttpBackend(BaseBackend):
                     StreamCall(path=path, payload=payload, headers=headers), options=options,
                 )
             )
-            if self._stream_wall_clock_max_seconds() is None:
-                return post_stream(request)
             source = (
                 post_stream_iter(request)
                 if post_stream is gateway_helpers.post_stream
