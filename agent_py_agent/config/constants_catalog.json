@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2166,
+  "count": 2167,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -13580,12 +13580,12 @@
       "description": "文件搜索允许处理的单行最大字节数。"
     },
     {
-      "name": "_SEARCH_READ_CHUNK",
+      "name": "_SEARCH_READ_CHUNK_BYTES",
       "file": "agent_py_agent/agent/tooling/_filesystem_search.py",
       "value": 65536,
-      "unit": "",
+      "unit": "字节",
       "category": "其它",
-      "description": "每次读文件的大小，也是一批交给正则子进程的正文大小。"
+      "description": "measured: 与原来写死的读取块同为 64 KB；12-22 实测每批往返约 0.1–0.3 毫秒，再小只会多往返。"
     },
     {
       "name": "_SEARCH_READ_MAX_BYTES",
@@ -14842,6 +14842,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "EOF后的退出复探从2ms指数退避到50ms，既不盲等短命令，也不忙轮询长存活父进程。"
+    },
+    {
+      "name": "_MAX_BACKGROUND_COMMAND_COUNT",
+      "file": "agent_py_agent/agent/tooling/shell.py",
+      "value": 32,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "measured: 12-22 Linux 上每条 39 MB；一次回答里的 200 条全部启动，79 条时已占 3.1 GB，200 条约 7.8 GB。"
     },
     {
       "name": "_MAX_BACKGROUND_JOB_RECORD_COUNT",

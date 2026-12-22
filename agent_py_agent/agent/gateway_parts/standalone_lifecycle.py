@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -55,6 +56,15 @@ class StandaloneLifecycle:
                 or (info.st_dev, info.st_ino) != self.signature
                 or (current.st_dev, current.st_ino) != self.signature):
             raise StandaloneLifecycleUnavailable("单进程生命周期锁路径已变化。")
+
+    def set_aside(self, path: Path, error: Exception) -> None:
+        """持锁即证明写这份记录的进程已退出。读不出的记录改名留作核查，不再挡住启动；责任仍从数据库和请求目录恢复。"""
+        self.require_held()
+        size = path.lstat().st_size
+        kept = path.with_name(f"{path.name}.damaged-{time.time_ns()}")
+        path.rename(kept)
+        print(f"[gateway-run] damaged_record_set_aside file={path} bytes={size} kept_as={kept.name} "
+              f"error_type={type(error).__name__} reason={error}", file=sys.stderr, flush=True)
 
 
 # LLM: 共用原canonical锁/FD，POSIX只在原inode写诊断；512字节holder记录不授锁权，finally仍只释放原资源；联查生命周期测试。

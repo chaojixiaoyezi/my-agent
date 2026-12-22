@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from ..common.bounded_walk import bounded_walk
+from ..common.text_spans import html_elements
 from ..common.value_parsing import sequence_strings
 
 # 静态站点校验时直接单次读取的小型文本文件字节上限（256 KiB）。
@@ -687,7 +688,8 @@ def _repair_hints(result: StaticSiteCheckResult) -> list[str]:
 
 
 def _has_visible_template_placeholder(text: str) -> bool:
-    visible_text = re.sub(
-        r"<(script|style)\b[^>]*>.*?</\1>", "", text, flags=re.IGNORECASE | re.DOTALL
-    )
-    return "${" in visible_text
+    visible, at = [], 0
+    for hidden in html_elements(text, (r"<script\b", "</script>"), (r"<style\b", "</style>")):
+        visible.append(text[at:hidden.start])
+        at = hidden.end
+    return "${" in "".join((*visible, text[at:]))

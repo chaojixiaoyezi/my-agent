@@ -27,6 +27,7 @@ from ..common.cancellation import (
     cancellation_requested,
     register_cancellation_callback,
 )
+from ..common.text_spans import html_elements, strip_tags
 from .models import ToolHandlerOutcome
 from .web_html_preview import is_html_response, visible_html_text
 from .web_http_helpers import MIN_RESPONSE_PREVIEW_CHARS
@@ -686,12 +687,10 @@ def artifact_extension(content_type: str) -> str:
 
 
 def extract_html_title(body: str) -> str:
-    match = re.search(r"<title[^>]*>(.*?)</title>", body, flags=re.IGNORECASE | re.DOTALL)
-    if match:
-        return re.sub(r"\s+", " ", match.group(1)).strip()
-    heading = re.search(r"<h1[^>]*>(.*?)</h1>", body, flags=re.IGNORECASE | re.DOTALL)
-    if heading:
-        return re.sub(r"<[^>]+>", "", re.sub(r"\s+", " ", heading.group(1))).strip()
+    for title in html_elements(body, ("<title", "</title>")):
+        return re.sub(r"\s+", " ", title.inner).strip()
+    for heading in html_elements(body, ("<h1", "</h1>")):
+        return strip_tags(re.sub(r"\s+", " ", heading.inner), "").strip()
     return ""
 
 

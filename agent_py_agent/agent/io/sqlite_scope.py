@@ -652,6 +652,18 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
         raise
 
 
+def rebuild_damaged_projection(path: Path, error: BaseException, rebuild_projection) -> None:
+    """结构损坏的可重建投影先保全四文件，再发表空库，由调用方按规范来源重放；恢复不了时沿 error 报告原因。"""
+    request_runtime_db_recovery(path, reason="sqlite_structural_error")
+    from .sqlite_recovery import recover_sqlite_database
+
+    report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection)
+    if report['status'] not in {'healthy', 'recovered', 'superseded'}:
+        deferred = RuntimeDatabaseDeferred(str(report.get('reason', report['status'])))
+        deferred.sqlite_recovery = report
+        raise deferred from error
+
+
 # LLM: 结构错误只对可重建写投影在 yield 之前恢复重试一次；shared（S3-11a）只改变物理连接的去向（停放复用），
 #   不改变准入、代次门与错误分型。S3-11b：prepare 算作打开的一部分，每次借用（新开、作用域命中、停放借出）都在
 #   yield 之前执行；它的结构错误与工厂里的一样先恢复再重借一次，工厂这次已恢复过的不再恢复。
@@ -690,13 +702,7 @@ def scoped_connection(path: Path, read_only: bool, connect: Callable[[], sqlite3
 
     def rebuild(error):
         nonlocal rebuilt
-        request_runtime_db_recovery(path, reason="sqlite_structural_error")
-        from .sqlite_recovery import recover_sqlite_database
-        report = recover_sqlite_database(path, automatic=True, rebuild_projection=rebuild_projection)
-        if report['status'] not in {'healthy', 'recovered', 'superseded'}:
-            deferred = RuntimeDatabaseDeferred(str(report.get('reason', report['status'])))
-            deferred.sqlite_recovery = report
-            raise deferred from error
+        rebuild_damaged_projection(path, error, rebuild_projection)
         rebuilt = True
 
     def guarded_connect():

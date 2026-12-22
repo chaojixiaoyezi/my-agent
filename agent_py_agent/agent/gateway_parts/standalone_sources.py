@@ -51,23 +51,27 @@ def require_standalone_request(payload: dict) -> None:
     )
 
 
-# LLM: 仅在原生命周期锁内、Agent/凭据/恢复前调用；坏格式/危险路径不转换为空来源。
+# LLM: 仅在原生命周期锁内、Agent/凭据/恢复前调用；危险路径和旧角色仍拒绝，内容读不出的状态由持锁者留存后按无状态启动。
 # 函数用途: 容许空根和单进程状态，拒绝旧角色和不可确认的来源。
 def require_standalone_sources(paths, lifecycle) -> bytes | None:
     """返回通过原两次有界核验的旧状态，供本代首次写入时复核，不能从诊断文件取得所有权。"""
     lifecycle.require_held()
-    original = check_standalone_sources(paths, verify_stable=True)
+    original = check_standalone_sources(paths, lifecycle=lifecycle)
     lifecycle.require_held()
     return original
 
 
-def check_standalone_sources(paths, *, verify_stable=False) -> bytes | None:
+def check_standalone_sources(paths, *, lifecycle=None) -> bytes | None:
     """换代前读取当前来源；持生命周期锁的启动入口还需复核来源稳定。"""
     try:
+        if lifecycle is None:
+            _source_snapshot(paths.root)
+            return None
+        _set_aside_damaged_state(paths, lifecycle)
         before = _source_snapshot(paths.root)
-        if verify_stable and _source_snapshot(paths.root) != before:
+        if _source_snapshot(paths.root) != before:
             raise StandaloneSourceUnproven("原启动来源在读取期间变化。")
-        return before[0] if verify_stable else None
+        return before[0]
     except StandaloneSourceUnproven:
         raise
     except ManagedFileReadLimitExceeded as exc:
@@ -104,10 +108,25 @@ def _state(raw):
         if (isinstance(value.get("c_run_id"), str) and value["c_run_id"]
                 and type(value.get("worker_count")) is int and value["worker_count"] > 0):
             raise ReverseMigrationUnsupported("已有旧版多进程 Gateway 状态；请核实旧服务已经退出并保留原始目录。")
-        raise ValueError("state_topology_unconfirmed")
+        raise StandaloneSourceUnproven("原状态带有不完整的旧版多进程角色；请核实旧服务已经退出并保留原始目录。")
     if (type(value.get("pid")) is not int or value["pid"] <= 0
             or value.get("status") not in {"starting", "running", "stopped", "failed", "interrupted", "http_server_error", "killed"}):
         raise ValueError("standalone_state_unconfirmed")
+
+
+def _read_state(root):
+    return read_bytes_beneath(
+        root, ("gateway_state.json",), max_bytes=GATEWAY_STATE_MAX_BYTES,
+        snapshot_retries=2 if _supports_dir_fd() else 0,
+    )
+
+
+def _set_aside_damaged_state(paths, lifecycle):
+    """断电或写坏的状态只是已退出进程的自述，不能让服务从此起不来；旧角色和危险路径仍由原核验拒绝。"""
+    try:
+        _state(_read_state(paths.root))
+    except (ValueError, TypeError) as error:
+        lifecycle.set_aside(paths.state, error)
 
 
 def _old_record(root, parts, max_bytes):
@@ -147,10 +166,7 @@ def _check_old_worker_records(root):
 
 
 def _source_snapshot(root):
-    raw = read_bytes_beneath(
-        root, ("gateway_state.json",), max_bytes=GATEWAY_STATE_MAX_BYTES,
-        snapshot_retries=2 if _supports_dir_fd() else 0,
-    )
+    raw = _read_state(root)
     _state(raw)
     journal = read_bytes_beneath(root, ("single_process_migration.json",), max_bytes=GATEWAY_STATE_MAX_BYTES)
     if journal is not None:

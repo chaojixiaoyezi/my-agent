@@ -92,6 +92,7 @@ from .process_output_capture import ProcessOutputCapture
 from .process_registry import (
     BackgroundProcess,
     ProcessTerminationReceipt,
+    _process_instance_terminated,
     capture_process_birth_token,
     finish_foreground_process,
     process_registry,
@@ -104,7 +105,7 @@ from .process_scope import (
     exact_process_read_scope,
     process_access_scope,
 )
-from .process_session_store import process_session_store_root
+from .process_session_store import ProcessSessionStore, process_session_store_root
 from .sandbox import SandboxUnavailable, prune_transient_bwrap_sidecar_mounts
 from .shell_syntax import contains_unmanaged_background_operator
 from .write_boundary import SandboxWriteProtection
@@ -131,10 +132,8 @@ _OWNER_SANDBOX_BOUNDARY_HINT = (
 _ACCESS_MODE_RANK = {"restricted": 0, "workspace-write": 1, "full-access": 2}
 _TOOL_DEADLINE_UNIX_ENV = "MY_AGENT_TOOL_DEADLINE_UNIX"
 _TOOL_DEADLINE_MARGIN_SECONDS_ENV = "MY_AGENT_TOOL_DEADLINE_MARGIN_SECONDS"
-_INTERNAL_AGENT_PATH_RE = re.compile(
-    r"(?P<prefix>(?:^|[\s'\";|&])(?:\S*/)?tasks/\S+/work/agents(?:/|\b)|(?:^|[\s'\";|&])work/agents(?:/|\b))",
-    re.I,
-)
+_WORK_AGENTS_RE = re.compile(r"work/agents(?:/|\b)", re.I)
+_TASKS_DIR_RE = re.compile(r"(?:^|(?<=[/'\";|&]))tasks/", re.I)
 _INTERNAL_AGENT_RUN_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?P<run_id>(?:subagent|run)-[A-Za-z0-9_-]+)"
 )
@@ -289,7 +288,7 @@ def parse_shell_command(tool_name: str, raw_command: object) -> str | ToolHandle
 # 函数用途: 识别并拒绝通过命令行窥探 work/agents 内部状态文件的操作。
 def _internal_agent_status_command(command: str) -> dict[str, object] | None:
     normalized = command.replace("\\", "/")
-    if not _INTERNAL_AGENT_PATH_RE.search(normalized):
+    if not any(_names_work_agents(word) for word in normalized.split()):
         return None
     run_match = _INTERNAL_AGENT_RUN_RE.search(normalized)
     run_id = run_match.group("run_id") if run_match else ""
@@ -304,6 +303,21 @@ def _internal_agent_status_command(command: str) -> dict[str, object] | None:
             "child_result_index.expected_outputs",
         ],
     }
+
+
+# LLM: 命令里可能整份带着文件正文（here-document 写 JSON），一个不含空白的词就有几百 KB。只取词里第一个 tasks/ 和之后的
+#   work/agents 各找一遍；从每个引号、竖线重新扫到词尾会让 100 KB 的命令算五秒多，全网关一起等。
+# 函数用途: 判断命令里的一个词是不是指向 work/agents 状态目录：直接以它开头，或位于某个 tasks/<任务>/ 之下。
+def _names_work_agents(word: str) -> bool:
+    places = [found.start() for found in _WORK_AGENTS_RE.finditer(word)]
+    tasks = _TASKS_DIR_RE.search(word) if places else None
+    for start in places:
+        if start == 0 or word[start - 1] in "'\";|&":
+            return True
+        # tasks/ 与 /work/agents 之间至少隔着一个字符的任务名。
+        if word[start - 1] == "/" and tasks is not None and tasks.end() < start - 1:
+            return True
+    return False
 
 
 def _timeout_from_params(params: dict[str, Any], default_timeout: int) -> int:
@@ -613,6 +627,9 @@ _MAX_BG_LOG_BYTES = (
 BACKGROUND_DEFAULT_HOURS = 2
 # 后台命令最长运行小时数上限：用户明确要更久时也不超过它。
 BACKGROUND_MAX_HOURS = 72
+# 一个用户同时在跑的后台命令上限，与终端会话的 32 个同数：每条都要一个常驻宿主进程，不设上限时模型一次回答就能占满整台机器。
+# measured: 12-22 Linux 上每条 39 MB；一次回答里的 200 条全部启动，79 条时已占 3.1 GB，200 条约 7.8 GB。
+_MAX_BACKGROUND_COMMAND_COUNT = 32
 # 进程管道排空超时 2 秒：收尾时防止子进程输出把管道堵死。
 _PROCESS_PIPE_DRAIN_SECONDS = 2.0
 # EOF后的退出复探从2ms指数退避到50ms，既不盲等短命令，也不忙轮询长存活父进程。
@@ -1686,6 +1703,10 @@ class ShellTool(BaseTool):
             validate_launch_owner_scopes(access_scope, execution_scope)
             if launch_deadline is not None and launch_deadline - time.monotonic() <= 0:
                 return _tool_deadline_exceeded_outcome(self.model_spec.name)
+            session_root = process_session_store_root(self.workspace_root, access_scope.owner_home)
+            running = _running_background_command_count(session_root)
+            if running >= _MAX_BACKGROUND_COMMAND_COUNT:
+                return _background_limit_outcome(self.model_spec.name, running)
             egress = _sandbox_network_plan(self)
             try:
                 egress.provision_netns()
@@ -1709,7 +1730,6 @@ class ShellTool(BaseTool):
                                             **({"sandbox_factory": self.sandbox_factory} if self.sandbox_factory is not None else {}))
             jobs_dir = self.workspace_root / ".background_jobs"
             ensure_private_dir(jobs_dir)
-            session_root = process_session_store_root(self.workspace_root, access_scope.owner_home)
             # 日志与持久执行身份同属宿主权威目录，外部工作区不能使只读观察越过 owner 边界。
             log_dir = session_root / ".background_jobs"
             ensure_private_dir(log_dir)
@@ -2627,6 +2647,28 @@ def _tool_deadline_exceeded_outcome(tool_name: str) -> ToolHandlerOutcome:
         error_code="TOOL_TIMEOUT",
         effect_outcome="not_started",
         result_envelope={"process": {"status": "not_started", "reason": "deadline_exceeded"}},
+    )
+
+
+# LLM: 只数宿主进程此刻确实活着的命令；机器重启后留下的旧记录和插件 MCP 服务不占名额。记录读不出时不在这里拦，
+#   随后的预留走同一个 Store，会报它自己的错误。
+# 函数用途: 返回这个用户正在运行的后台命令条数。
+def _running_background_command_count(store_root: Path) -> int:
+    records, _errors = ProcessSessionStore(store_root).list_records(active_only=True)
+    return sum(record["status"] == "running" and record.get("activation_scope") is None
+               and not _process_instance_terminated(record["pid"], record["pid_birth_token"]) for record in records)
+
+
+# 函数用途: 告诉模型后台命令已到上限、为什么有上限、怎样腾出名额；没有启动任何进程。
+def _background_limit_outcome(tool_name: str, running: int) -> ToolHandlerOutcome:
+    return ToolHandlerOutcome(
+        tool_name, False,
+        f"后台命令未启动：这个用户已有 {running} 条后台命令在运行，上限是 {_MAX_BACKGROUND_COMMAND_COUNT} 条。每条后台命令都常驻一个进程，"
+        "不限条数会占满整台机器的内存，影响所有用户。请先用 process_session(action='list') 查看，用 "
+        "process_session(action='stop', session_id=...) 停掉不再需要的；或把多件事写进一个脚本，用一条后台命令运行。",
+        error_code="BACKGROUND_COMMAND_LIMIT", effect_outcome="not_started",
+        result_envelope={"process": {"status": "not_started", "reason": "background_command_limit",
+                                     "running": running, "limit": _MAX_BACKGROUND_COMMAND_COUNT}},
     )
 
 

@@ -7,6 +7,8 @@ from html import unescape
 from pathlib import Path
 from typing import Any
 
+from ..common.text_spans import html_elements, strip_tags
+
 
 @dataclass(frozen=True)
 class ArtifactIntegrityCheckRequest:
@@ -40,9 +42,7 @@ class ArtifactIntegrityDecision:
 
 
 _HTML_ID_RE = re.compile(r"\bid\s*=\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
-_HTML_ANCHOR_TAG_RE = re.compile(r"<a\b(?P<attrs>[^>]*)>(?P<label>.*?)</a>", re.IGNORECASE | re.DOTALL)
 _HTML_HREF_ATTR_RE = re.compile(r"\bhref\s*=\s*(['\"])(?P<href>.*?)\1", re.IGNORECASE | re.DOTALL)
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
 # 链接完整性检查最多报 5 条问题示例：反馈够定位又不刷屏。
 _MAX_LINK_ISSUE_EXAMPLE_COUNT = 5
 # 链接标签最多 60 字符：超长截断，控制回执体积。
@@ -175,11 +175,11 @@ def _html_link_issues(text: str) -> list[ArtifactIntegrityIssue]:
 
 def _html_anchor_hrefs(text: str) -> list[tuple[str, str]]:
     items: list[tuple[str, str]] = []
-    for match in _HTML_ANCHOR_TAG_RE.finditer(text or ""):
-        href_match = _HTML_HREF_ATTR_RE.search(match.group("attrs") or "")
+    for anchor in html_elements(text or "", (r"<a\b", "</a>")):
+        href_match = _HTML_HREF_ATTR_RE.search(anchor.attributes)
         if not href_match:
             continue
-        items.append((href_match.group("href"), _clean_anchor_label(match.group("label") or "")))
+        items.append((href_match.group("href"), _clean_anchor_label(anchor.inner)))
     return items
 
 
@@ -211,7 +211,7 @@ def _html_link_issue_example(label: str, href: str) -> str:
 
 
 def _clean_anchor_label(label: str) -> str:
-    without_tags = _HTML_TAG_RE.sub(" ", label or "")
+    without_tags = strip_tags(label or "", " ")
     return _clip(" ".join(unescape(without_tags).split()), _MAX_LINK_LABEL_CHARS)
 
 

@@ -8,6 +8,7 @@ from typing import Any
 
 from ...common import hot_json
 from ...common.fast_dataclass import fast_frozen
+from ...common.text_spans import replace_spans
 
 
 @fast_frozen
@@ -93,8 +94,11 @@ def _large_text_summary(text: str, max_preview_chars: int) -> str:
     )
 
 
+_TOOL_CALL_BLOCK = re.compile(r"\[TOOL_CALL\].*?\[/TOOL_CALL\]", re.DOTALL)
+
+
 def _non_tool_text_preview(text: str, max_preview_chars: int) -> str:
-    without_calls = re.sub(r"\[TOOL_CALL\].*?\[/TOOL_CALL\]", " ", text, flags=re.DOTALL)
+    without_calls = replace_spans(_TOOL_CALL_BLOCK, "[/TOOL_CALL]", " ", text)
     compact = " ".join(without_calls.split())
     return compact[:max_preview_chars]
 
