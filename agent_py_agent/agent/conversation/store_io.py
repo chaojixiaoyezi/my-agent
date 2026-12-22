@@ -1049,10 +1049,10 @@ def _clean_spans(root, limit=8):
             db.execute('UPDATE spill_cleanup SET next_part=? WHERE name=?', (end, name))
 
 
-def read_packed(root, parts, *, max_bytes):
+def read_packed(root, parts, *, max_bytes, timeout=5.0):
     path = _relative(parts)
     try:
-        with _database(root) as db:
+        with _database(root, timeout=timeout) as db:
             db.execute('BEGIN')
             head = _head(db, path)
             if head is None:
@@ -1060,15 +1060,15 @@ def read_packed(root, parts, *, max_bytes):
             volume, sha, size = head
             if type(size) is not int or not 0 < size <= min(max_bytes, _MAX_RECORD_BYTES) or (_NODE.fullmatch(parts[-1]) and sha != parts[-1][:-5]):
                 raise ValueError('COMPACT_EVIDENCE_RECORD_SIZE_OR_SEAL：核实封印和读取上限')
-            with _database(root, volume) as segment:
+            with _database(root, volume, timeout=timeout) as segment:
                 return _raw(segment, 'records', root, path, sha, size)
     except FileNotFoundError:
         return None
 
 
-def read_evidence(root, parts, *, max_bytes):
+def read_evidence(root, parts, *, max_bytes, timeout=5.0):
     try:
-        raw = read_packed(root, parts, max_bytes=max_bytes)
+        raw = read_packed(root, parts, max_bytes=max_bytes, timeout=timeout)
     except _ERRORS:
         raw = fs.read_bytes_beneath(root, parts, max_bytes=max_bytes)
         if raw is None:

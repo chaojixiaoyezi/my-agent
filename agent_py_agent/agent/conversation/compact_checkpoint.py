@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
@@ -178,13 +179,16 @@ def _compact_root(agent, thread_id):
     return Path(raw_root)
 
 
+def _cold_payload_bytes(payload):
+    return (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + '\n').encode('utf-8')
+
+
 # LLM: 私有JSON采用indent=2/sort_keys/尾LF，与原原子JSON写者同字节格式；目录和叶均走严格no-follow。
 # 已存在内容地址必须逐字相同，不覆盖坏文件；文件落盘先于候选发布，失败最多留下不可见冷孤儿。
 # batch 为正在写的证据索引时只暂存，随该批节点一次提交。
 # 函数用途: 将完整载荷耐久保存为0600内容寻址对象，返回封印所需的摘要、长度和固定文件名。
 def _write_cold_payload(root, thread_id, payload, *, period="day", max_bytes=DEFAULT_MAX_BYTES, batch=None):
-    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
-    raw = text.encode('utf-8')
+    raw = _cold_payload_bytes(payload)
     if len(raw) > _MAX_COLD_PAYLOAD_BYTES:
         raise ValueError('conversation compact cold payload exceeds byte budget')
     digest = hashlib.sha256(raw).hexdigest()
@@ -197,8 +201,10 @@ def _write_cold_payload(root, thread_id, payload, *, period="day", max_bytes=DEF
 
 
 # LLM: 缺失载荷单独报告FileNotFoundError供turn路径识别；摘要、长度、JSON与no-follow错误仍拒绝，不降级为空。
+#   held 是线程头随同一次CAS带着的那份载荷：段库读得到时照旧以段库为准；段库正被别的会话提交时，字节与封印摘要相同
+#   就直接用它，不相同才排队等。
 # 函数用途: 按需恢复本owner的一份冷证据或供应商记录，验证固定路径、字节长度和SHA256。
-def _read_cold_payload(root, thread_id, ref):
+def _read_cold_payload(root, thread_id, ref, held=None):
     if type(ref) is not dict or set(ref) != {'sha256', 'byte_length', 'ref'}:
         raise OSError('conversation compact cold payload reference is invalid')
     digest, size = ref['sha256'], ref['byte_length']
@@ -206,7 +212,15 @@ def _read_cold_payload(root, thread_id, ref):
             or type(size) is not int or not 0 < size <= _MAX_COLD_PAYLOAD_BYTES
             or ref['ref'] != f'{digest}.json'):
         raise OSError('conversation compact cold payload reference is invalid')
-    raw = read_evidence(root, ('evidence', thread_id, ref['ref']), max_bytes=size)
+    parts = ('evidence', thread_id, ref['ref'])
+    try:
+        raw = read_evidence(root, parts, max_bytes=size, timeout=5.0 if held is None else 0)
+    except sqlite3.OperationalError:
+        if held is None:
+            raise
+        raw = _cold_payload_bytes(held)
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raw = read_evidence(root, parts, max_bytes=size)
     if raw is None:
         raise FileNotFoundError('conversation compact cold payload is missing')
     if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:
@@ -223,13 +237,14 @@ def _read_cold_payload(root, thread_id, ref):
 # LLM: 默认显式完整链水合两类载荷；summary reader只在选中后调用，保留旧inline记录原值。
 # 冷引用存在时始终从冷对象恢复，忽略热行里可能被伪造的同名inline字段。
 # 函数用途: 在不修改原行的情况下恢复实际需要的完整操作证据及供应商密文。
-def hydrate_compact_checkpoint(agent, row):
+def hydrate_compact_checkpoint(agent, row, held_evidence=None):
     result = dict(row)
     root = _compact_root(agent, row['thread_id'])
     for name in _COLD_PAYLOAD_FIELDS:
         ref = row.get(f'{name}_ref')
         if ref is not None:
-            result[name] = _read_cold_payload(root, row['thread_id'], ref)
+            result[name] = _read_cold_payload(root, row['thread_id'], ref,
+                                              held_evidence if name == 'operation_evidence' else None)
     return result
 
 

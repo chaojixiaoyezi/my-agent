@@ -116,12 +116,13 @@ def publish_coverage_proof(compact_root, thread, positions, end, shift, identity
 # LLM: 读方与写方续接共用同一完整校验：键集/模式/线程/热文件身份/边界/行数/行链一致，封印覆盖全部字段，未覆盖偏移须为
 #   边界内非display行起点且严格递增；任一不符返回None（读方回到完整选择，写方回到完整复核），绝不据坏证明省略消息。
 # 函数用途: 读取并校验证明，返回证明、未覆盖条目、偏移集合与覆盖见证。
-def _verified_proof(root, thread_id, index):
+def _verified_proof(root, thread_id, index, *, timeout=5.0):
     from .message_scan import TRANSCRIPT_MAX_SEGMENT_BYTES
     from .store_io import read_evidence
 
     try:
-        raw = read_evidence(root, ('evidence', thread_id, PROOF_NAME), max_bytes=TRANSCRIPT_MAX_SEGMENT_BYTES)
+        raw = read_evidence(root, ('evidence', thread_id, PROOF_NAME), max_bytes=TRANSCRIPT_MAX_SEGMENT_BYTES,
+                            timeout=timeout)
     except (OSError, ValueError, sqlite3.Error):
         return None
     key = (str(root), thread_id)
@@ -183,7 +184,8 @@ def pending_coverage_entries(coverage, thread_id, index):
     checkpoint_id = getattr(coverage, 'checkpoint_id', None)
     if root is None or not checkpoint_id:
         return index.entries
-    verified = _verified_proof(root, thread_id, index)
+    # 覆盖全在内存窗口里时，没有证明也不用查段库；它只省工作，不为它排队等别的会话提交。
+    verified = _verified_proof(root, thread_id, index, timeout=0 if coverage.complete else 5.0)
     if (verified is None or verified[0]['checkpoint_id'] != checkpoint_id
             or verified[0]['messages_root'] != getattr(coverage, 'reference', None)):
         return index.entries

@@ -7,6 +7,7 @@ import json
 import random
 import sqlite3
 from contextlib import closing, contextmanager
+from dataclasses import replace
 
 import pytest
 
@@ -68,8 +69,7 @@ def _another_window_is_committing(case):
     """段库此刻的状态与别的会话提交落盘期间相同：索引被独占，读者只能等。"""
     with closing(sqlite3.connect(_index(case), isolation_level=None)) as writer:
         writer.execute('BEGIN EXCLUSIVE')
-        yield
-        writer.execute('ROLLBACK')
+        yield writer
 
 
 def _index_commits(case):
@@ -125,6 +125,31 @@ def test_first_load_reads_only_what_the_sealed_head_does_not_carry(windows, monk
     # 只剩两次：选中检查点的操作证据，和热文件的覆盖证明。覆盖 ID 全在封印窗口里，头部就是最新一代，都不必再查。
     assert opened.count(store_io._INDEX) == 2, opened
     assert _signature(loaded.result) == _signature(_uncached_load(case, 'req-first', base_reader=True).result)
+
+
+@pytest.mark.parametrize('sealed', [True, False], ids=['sealed_copy', 'other_copy'])
+def test_first_load_does_not_queue_for_bytes_the_thread_head_already_holds(windows, monkeypatch, sealed):
+    case = windows('mine', generations=2, rows=20)
+    expected = _signature(_uncached_load(case, 'req-first', base_reader=True).result)
+    if not sealed:
+        case.store.threads.update_atomic(case.thread_id, lambda row: replace(row, compact_operation_evidence={'summary': '别的内容'}))
+    real, timeouts = checkpoints.read_evidence, []
+
+    def reader(*args, timeout=5.0, **options):
+        timeouts.append(timeout)
+        if timeout:
+            writer.execute('ROLLBACK')  # 排队的读取等到了那次提交结束
+        return real(*args, timeout=timeout, **options)
+
+    monkeypatch.setattr(checkpoints, 'read_evidence', reader)
+    with _another_window_is_committing(case) as writer:
+        loaded = _gateway_load(case, 'req-first')
+    assert loaded.timing['compact_cache_mode'] == 'fill'
+    # 线程头里的载荷与封印摘要相同才顶替；不相同的一份从不采用，照旧等段库。
+    assert timeouts == ([0] if sealed else [0, 5.0])
+    assert loaded.result[5].view.operation_evidence == {'summary': 'g2'}
+    actual = _signature(loaded.result)
+    assert all(actual[key] == expected[key] for key in ('snapshot', 'rows', 'evidence', 'view'))
 
 
 def test_one_compaction_commits_the_shared_index_four_times(windows):

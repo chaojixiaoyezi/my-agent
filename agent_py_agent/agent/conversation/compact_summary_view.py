@@ -693,7 +693,7 @@ def _resolve_carried_view(agent, thread, scope):
         if (base is None or base['generation'] >= selected['generation']
                 or not scope_can_inherit(_checkpoint_scope(selected), _checkpoint_scope(base), base['created_at'])):
             raise OSError('conversation compact summary base crosses scope or is missing')
-    hydrated = hydrate_compact_checkpoint(agent, selected)
+    hydrated = hydrate_compact_checkpoint(agent, selected, thread.compact_operation_evidence)
     evidence = hydrated.get('operation_evidence')
     if type(evidence) is not dict:
         raise OSError('conversation compact operation evidence is invalid')
