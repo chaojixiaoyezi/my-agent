@@ -36,6 +36,26 @@ def test_invalid_bytes_are_permanent_input_errors(data):
         inspect_input_image(data)
 
 
+# 能识别格式但内容损坏的图片，解码器抛的不是 OSError/ValueError 一类：第二页没有尺寸的 TIFF 抛 TypeError，像素格式未知的 DDS 抛 NotImplementedError。
+def tiff_with_damaged_second_page() -> bytes:
+    data = bytearray(_image_bytes("TIFF"))
+    entries, = struct.unpack_from("<H", data, 8)
+    struct.pack_into("<I", data, 10 + 12 * entries, len(data))
+    return bytes(data) + struct.pack("<HHHIII", 1, 258, 3, 1, 8, 0)
+
+
+def dds_with_unknown_pixels() -> bytes:
+    data = bytearray(_image_bytes("DDS"))
+    data[80:84] = b"\0\0\0\xff"
+    return bytes(data)
+
+
+@pytest.mark.parametrize("data", [tiff_with_damaged_second_page(), dds_with_unknown_pixels()], ids=["tiff", "dds"])
+def test_any_decoder_failure_is_a_damaged_picture(data):
+    with pytest.raises(InputMediaError, match="图片损坏"):
+        inspect_input_image(data)
+
+
 def test_truncated_image_rejected():
     with pytest.raises(InputMediaError):
         inspect_input_image(_image_bytes()[:-14])

@@ -23,6 +23,7 @@ from agent_py_agent.agent.conversation.input_media import (
     provider_media_messages,
 )
 from agent_py_agent.tests.test_feishu_quoted_media import _event, _manager, _prepare
+from agent_py_agent.tests.test_input_image_validation import tiff_with_damaged_second_page
 
 
 # LLM: 仅生成合成小图，真实解码器必须完整读取；不依赖伪png字节或真实附件。
@@ -160,8 +161,9 @@ def test_cold_retry_reuses_exact_frozen_image_hashes_without_download(tmp_path, 
     assert worker.run_once() == 1 and submitted == [payload] and len(downloads) == 1
 
 
-def test_bad_image_is_durably_settled_and_failed_error_reply_only_retries_reply(tmp_path, monkeypatch):
-    manager, _, _, _, downloads = native_case(tmp_path, monkeypatch, resources={'image': b'bad'})
+@pytest.mark.parametrize('content', [b'bad', tiff_with_damaged_second_page()], ids=['not an image', 'damaged tiff'])
+def test_bad_image_is_durably_settled_and_failed_error_reply_only_retries_reply(tmp_path, monkeypatch, content):
+    manager, _, _, _, downloads = native_case(tmp_path, monkeypatch, resources={'image': content})
     message = feishu_to_incoming(current_event(), bot_open_id='ou_bot')
     record = build_gateway_ingress_record(channel=message.channel, user_id=message.user_id,
         conversation_id=message.conversation_id, provider_message_id=message.message_id,
