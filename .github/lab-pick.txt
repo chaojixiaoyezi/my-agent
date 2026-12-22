@@ -1,0 +1,14 @@
+test_gateway_orphan_reconciler.py
+test_hc65_worker_lifetime_and_shutdown.py
+test_hc_b13_executor_yield.py
+test_model_wait_progress.py
+test_opus60_p2_background_main_budget.py
+test_orchestration_dispatch_state_contract.py
+test_quad_qa1_pool_reaper_fence.py
+test_quad_qa2_runner_liveness_stop.py
+test_r5a_w5_memory_residency.py
+test_rework_r3_model_worker_cancellation.py
+test_s3_review_model_wait_release.py
+test_s4_1c_stop_cleanup_pool.py
+test_s1w1_http_lanes.py
+test_s1w1_native_stream_pool.py
