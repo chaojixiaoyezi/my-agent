@@ -1,19 +1,23 @@
 """答应过的转告：监控账一时写不进去也不能丢；通知机器人长时间发不出去也不刷屏。"""
 from __future__ import annotations
 
+from contextlib import suppress
 from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.assets import AssetLockBusy
 from agent_py_agent.agent.conversation import (
     BackgroundMainAgentRuntime,
     BackgroundMainAgentScheduler,
+    runtime,
 )
 from agent_py_agent.agent.conversation.channels import UrgentOutcome
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.delivery.registry import NOTIFY_CHANNEL
 from agent_py_agent.agent.scheduler import notice_reach
 from agent_py_agent.agent.scheduler.repository import SchedulerStateError
+from agent_py_agent.agent.scheduler.watchdog import RUN_BUDGET_CODE
 from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaExceeded
 from agent_py_agent.tests._monitor_reach import (
     MAIL,
@@ -52,6 +56,10 @@ def _break_ledger(monkeypatch, case, error):
 
     monkeypatch.setattr(case.repo, "update_job_attention", write)
     return state
+
+
+def _refuse(*_args, **_kwargs):
+    raise AssetLockBusy("synthetic store lock busy")
 
 
 def _tick(case, now):
@@ -125,6 +133,55 @@ def test_the_next_round_is_on_time_while_the_others_are_still_owed(tmp_path, mon
     _tick(case, float(job["next_run_at"]) + 680)
     assert sorted(case.transport.texts(NOTIFY_CHANNEL)) == ["库存只剩 2 件"] * 2 + [FINDING] * 2
     assert len(case.transport.rings) == 6 and case.transport.texts() == [FINDING, "库存只剩 2 件"]
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_a_round_ended_by_its_time_limit_still_pays_what_it_owes(tmp_path, monkeypatch, owner):
+    """回复按时写好、转告没写进账，收口却落在时限之后，这一轮记成超时：只留档的回复没有外发回执，答应的转告照样要送到。"""
+    case = reach_case(tmp_path, monkeypatch, owner)
+    outcome, payload = schedule(case, "create", delivery={"mode": "local", "notify": NOTIFY}, policy={"run_timeout_seconds": 300})
+    assert outcome.ok, payload
+    job = case.repo.get_job(payload["job"]["job_id"])
+    ledger, finish, due = _break_ledger(monkeypatch, case, ERRORS["busy"]), case.agent.scheduler_service.finish, float(job["next_run_at"])
+
+    def close_late(claim, **options):
+        return finish(claim, **{**options, "now": case.repo.get_active_run(claim.run_id)["run_deadline_at"] + 1})
+
+    monkeypatch.setattr(case.agent.scheduler_service, "finish", close_late)
+    row = run_round(case, job)
+    assert row["cancel_reason"] == RUN_BUDGET_CODE and case.transport.texts(NOTIFY_CHANNEL) == []
+    ledger.down = False
+    _tick(case, due + 31)
+    _tick(case, due + 62)
+    _told_once(case)
+    assert [person["status"] for person in latest(case, job)["notice_outcomes"]["people"][""]] == ["sent", "sent"]
+    assert case.transport.texts().count(FINDING) == 0 and case.agent.conversation_store.wakes.pending() == []
+
+
+@pytest.mark.parametrize("owner", OWNERS)
+def test_a_ledger_that_cannot_be_read_for_a_moment_does_not_end_the_wake(tmp_path, monkeypatch, owner):
+    """重投前要看一眼监控还在不在：这一眼正好读不出来，不能当成"没有要送的"把唤醒结掉。"""
+    case = reach_case(tmp_path, monkeypatch, owner)
+    job = create(case, FULL)
+    ledger, due = _break_ledger(monkeypatch, case, ERRORS["busy"]), float(job["next_run_at"])
+    run_round(case, job)
+    ledger.down = False
+    look, looks = runtime._scheduled_delivery_pending, []
+
+    def look_while_busy(scheduler, signal):
+        looks.append(signal.wake_signal_id)
+        with monkeypatch.context() as busy:
+            busy.setattr(case.repo, "get_job", _refuse)
+            return look(scheduler, signal)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "_scheduled_delivery_pending", look_while_busy)
+        with suppress(BlockingIOError):
+            _tick(case, due + 31)
+    assert len(looks) == 1 and case.transport.texts(NOTIFY_CHANNEL) == []
+    _tick(case, due + 62)
+    _tick(case, due + 93)
+    _told_once(case)
 
 
 @pytest.mark.parametrize("owner", ["feishu-user", "feishu-group", "tui-admin"])

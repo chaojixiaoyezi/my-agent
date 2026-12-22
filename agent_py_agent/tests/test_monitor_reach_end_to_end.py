@@ -163,7 +163,8 @@ def test_a_killed_process_rings_nobody_twice_and_forgets_nobody_on_the_books(tmp
     case = reach_case(tmp_path, monkeypatch, "feishu-user", bots=BOTS)
     case.agent.backend.generate = lambda *_args, **_kwargs: ModelResponse(text="", backend="scheduler-test")
     (job,), _errors = case.repo.list_jobs()
-    for step in range(2):
+    # 随进程消失的那次尝试要隔 30 秒才重投：冻结在回复里的转告在那之后发出；其它情况多走这一步也不能多发。
+    for step in (0, 1, 31, 62):
         case.agent.scheduler_service.enqueue_ready_runs(now=float(job["next_run_at"]) + step)
         case.scheduler.tick(now=float(job["next_run_at"]) + step)
         _AttentionWake(job["job_id"]).publish(case.agent.scheduler_service)
