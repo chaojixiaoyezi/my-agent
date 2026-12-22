@@ -451,6 +451,18 @@ class SubAgentPersistenceService:
             self._start_run_index_maintenance(state=state)
         return state
 
+    def prepare_run_index_for_creation(self):
+        state = self.prepare_run_index_for_read()
+        if state["complete"] or self.read_only or holds_any_creation_guard():
+            return
+        from ....concurrency.retry import retry_remaining_seconds
+
+        # 812 首派看到尚未建完的同一索引；只在已有请求预算内等当前作业，之后仍由原 SQL 核定占用。
+        remaining = retry_remaining_seconds()
+        worker = self._run_index_maintenance_thread
+        if worker is not None and remaining is not None and remaining > 0:
+            worker.join(remaining)
+
     def _run_index_identity(self):
         try:
             info = self.run_index.path.lstat()
