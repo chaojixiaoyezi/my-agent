@@ -359,14 +359,16 @@ def _read_snapshot_leaf(parent_fd, name, max_bytes, allow_missing, *, observatio
         raise NoFollowPathError("managed snapshot leaf is not regular single-link")
     if before.st_nlink == 0:
         raise _SnapshotLeafChanged("regular_leaf_detached")
+    if not read_content:
+        # 只要身份时不打开文件：它可能是本进程连着的 SQLite 库，关闭描述符会放掉库上的全部记录锁。
+        observation.append((before, before.st_ctime_ns))
+        return b""
     flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
     descriptor = os.open(name, flags, 0o600, dir_fd=parent_fd)
     try:
         _snapshot_leaf_identity(parent_fd, name, before, os.fstat(descriptor), descriptor)
         generation_before = file_descriptor_change_ns(descriptor, os.fstat(descriptor)) if observation is not None else None
-        content = b""
-        if read_content:
-            content = _read_tail_descriptor(descriptor, max_bytes) if tail else _read_descriptor(descriptor, max_bytes)
+        content = _read_tail_descriptor(descriptor, max_bytes) if tail else _read_descriptor(descriptor, max_bytes)
         observed = os.fstat(descriptor)
         _snapshot_leaf_identity(parent_fd, name, before, observed, descriptor)
         if observation is not None:
@@ -430,7 +432,7 @@ def read_tail_snapshot_beneath(root, relative_parts, *, max_bytes, require_dir_f
 
 
 def inspect_file_snapshot_beneath(root, relative_parts, *, require_dir_fd=False):
-    """只打开原普通文件核FD/父链，不读正文；不单凭路径stat认证旧内容。"""
+    """核普通文件和父链的身份，不读正文，也不打开这个文件；只有 Windows 的变更时间仍取自句柄。"""
     return _binary_file_snapshot(root, relative_parts, None, require_dir_fd, False)
 
 

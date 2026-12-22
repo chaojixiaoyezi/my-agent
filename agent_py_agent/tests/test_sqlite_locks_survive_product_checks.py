@@ -78,7 +78,27 @@ def _checkpoint_offsets(root: Path):
     return store.path, read
 
 
-@pytest.mark.parametrize("product", [_artifact_locator, _token_turn, _token_export, _pending_card, _checkpoint_offsets])
+def _plugin_memory(root: Path):
+    """插件每次查记忆，都要核对永久删除账前后还是同一份。"""
+    from agent_py_agent.agent.memory_store.generation_manifest import MemoryGenerationStore
+    from agent_py_agent.agent.memory_store.jsonl import JsonlMemory
+    from agent_py_agent.agent.plugin_host.memory import _formal_records
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+    from agent_py_agent.tests.test_plugin_host_v2_observations import memory_row, put_memories
+
+    home = resolve_owner_home(root, OwnerIdentity.local_main())
+    put_memories(home, [memory_row("forgotten", "旧"), memory_row("kept", "新", created_at=2.0)])
+    JsonlMemory(home.long_term_jsonl).remove("forgotten", expected_version=1)
+
+    def read():
+        records, _digest, errors = _formal_records(SimpleNamespace(owner_home=home))
+        assert ([row.entry_id for row in records], errors) == (["kept"], [])
+
+    return MemoryGenerationStore(home.long_term_jsonl).tombstones.index.path, read
+
+
+@pytest.mark.parametrize("product", [
+    _artifact_locator, _token_turn, _token_export, _pending_card, _checkpoint_offsets, _plugin_memory])
 def test_live_locks_survive(tmp_path, product):
     root = tmp_path / "owner"
     root.mkdir(mode=0o700)
