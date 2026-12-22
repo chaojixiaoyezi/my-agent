@@ -23,7 +23,12 @@ from agent_py_agent.agent.agent_core.tool_ir_history import (
     project_native_prompt_history,
     project_native_provider_messages,
 )
-from agent_py_agent.agent.backends import ModelResponse, gateway_helpers
+from agent_py_agent.agent.backends import (
+    ModelResponse,
+    bounded_call,
+    gateway_helpers,
+    gateway_request_limits,
+)
 from agent_py_agent.agent.backends.anthropic import AnthropicCompatibleBackend
 from agent_py_agent.agent.backends.base import BackendOptions
 from agent_py_agent.agent.backends.tool_ir import UserTurn
@@ -32,6 +37,7 @@ from agent_py_agent.agent.backends.typesafe_decision_wire import (
     parse_typesafe_response,
     typesafe_payload,
 )
+from agent_py_agent.agent.capability import decision_recommendation
 from agent_py_agent.agent.capability.config import CapabilityConfig, load_capability_config
 from agent_py_agent.agent.capability.decision_recommendation import (
     CapabilityPresentation,
@@ -40,6 +46,7 @@ from agent_py_agent.agent.capability.decision_recommendation import (
 from agent_py_agent.agent.capability.package_snapshot import CapabilityPackageSnapshot
 from agent_py_agent.agent.capability.router import CapabilityRouter
 from agent_py_agent.agent.capability.skill_snapshot import SkillSnapshot
+from agent_py_agent.agent.conversation import decision_model_call, decision_service
 from agent_py_agent.agent.conversation.compact_provider_surface import (
     ConversationCompactModelSurface,
     prepare_conversation_compact_provider_surface,
@@ -307,6 +314,13 @@ def test_real_compact_preparation_passes_revalidated_selection_and_model_scope(t
     agent.backend = _TestNativeBackend()
     profile, _ = decision(agent)
     patch(agent, {"enabled": True, "profile_id": profile, "points.skill_tool.mode": "apply"})
+    # This fixture checks revalidated selection, not the amount of wall time needed to run it.
+    # CI exhausted the real deadline during the call or later adoption; keep a single logical clock.
+    now = decision_service.time.monotonic()
+    clock = SimpleNamespace(monotonic=lambda: now)
+    for module in (decision_service, decision_model_call, bounded_call,
+                   gateway_request_limits, decision_recommendation):
+        monkeypatch.setattr(module, "time", clock)
     calls = []
 
     def choose(backend, request, *, deadline):
