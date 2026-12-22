@@ -174,7 +174,9 @@ def _service_working_directory(config_path: str | Path | None = None, *, home_ro
     return home_root / "service-cwd"
 
 
-# LLM: 仅WorkingDirectory沿原生单路径字段，argv/Environment保各自原转义；不新增重启预算或内存策略。
+# LLM: 仅WorkingDirectory沿原生单路径字段，argv/Environment保各自原转义；不新增重启预算或内存上限。
+#   OOMPolicy=continue：工具子进程和 Gateway 在同一个 unit 里，内存不够时系统按 oom_score_adj 先杀工具子进程；
+#   systemd 默认的 stop 会因此把整个 unit 停掉，一个用户的命令吃光内存就中断所有人。
 # 函数用途: 生成systemd服务段，按字段自身语法运输原目录与环境值。
 def _format_systemd_unit_section(exec_start: str, working_dir: str, sane_path: str, *, environment=None) -> str:
     variables = {"PATH": sane_path, **(environment or {})}
@@ -187,6 +189,7 @@ WorkingDirectory={_systemd_directory_value(working_dir)}
 {lines}
 Restart=on-failure
 RestartSec=30
+OOMPolicy=continue
 RestartForceExitStatus={GATEWAY_SERVICE_RESTART_EXIT_CODE}
 KillMode=mixed
 KillSignal=SIGTERM

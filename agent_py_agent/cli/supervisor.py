@@ -89,6 +89,7 @@ def supervisor_exec_start_line(command: list[str]) -> str:
 
 
 # LLM: 安装只描述supervisor；工作目录不套引号，命令用冒号禁用环境展开保留美元字面量，启动状态另由回执给出。
+#   OOMPolicy=continue 见 gateway_service._format_systemd_unit_section：工具子进程被系统杀掉时不能停掉整个 unit。
 # 函数用途: 构造用户级OS看门狗unit文本。
 def _supervisor_unit_text(command: list[str], config_path: str | Path, home_root: Path) -> str:
     executable = " ".join(_systemd_literal(part) for part in command)
@@ -96,7 +97,7 @@ def _supervisor_unit_text(command: list[str], config_path: str | Path, home_root
             f"WorkingDirectory={_systemd_literal(home_root, quoted=False)}\n"
             f"Environment={_systemd_literal('MY_AGENT_HOME=' + str(home_root))}\n"
             f"Environment={_systemd_literal('MY_AGENT_CONFIG=' + str(config_path))}\n"
-            f"ExecStart=:{executable}\nRestart=always\nRestartSec=15s\n\n[Install]\nWantedBy=default.target\n")
+            f"ExecStart=:{executable}\nRestart=always\nRestartSec=15s\nOOMPolicy=continue\n\n[Install]\nWantedBy=default.target\n")
 
 
 # LLM: 仅Linux且systemctl存在时触及本人user bus；命令有界，异常和非零返回都保留错误，不伪称启动。

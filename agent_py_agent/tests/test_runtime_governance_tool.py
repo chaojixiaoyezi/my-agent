@@ -209,7 +209,7 @@ def test_configure_watchdog_service(case, stable):
     unit = case.root / 'user/.config/systemd/user/my-agent-gw-supervisor.service'
     text = unit.read_text()
     record = json.loads((case.workspace / 'supervisor_service.json').read_text())
-    assert 'ExecStart=' in text and 'gateway' in text and 'supervisor' in text and 'Restart=always' in text
+    assert 'ExecStart=' in text and 'gateway' in text and 'supervisor' in text and 'Restart=always' in text and 'OOMPolicy=continue' in text
     assert record['unit_name'] == unit.name and data['activated'] is False
     assert (str(case.prefix / 'bin/my-agent') in text) if stable else ('-m' in text and 'agent_py_agent' in text)
 

@@ -222,6 +222,8 @@ def test_service_install_uninstall(case, monkeypatch, tmp_path, start):
     unit = tmp_path / ".config/systemd/user/my-agent-gw-supervisor.service"
     text = unit.read_text()
     assert "Restart=always" in text and "RestartSec=15s" in text
+    # 工具子进程因内存不足被系统杀掉时，systemd 默认会停掉整个 unit，也就是所有用户的 Gateway。
+    assert "OOMPolicy=continue" in text
     assert f'WorkingDirectory={tmp_path}\n' in text
     assert "ExecStart=" in text and "gateway" in text and "supervisor" in text
     record = json.loads(case._paths.supervisor_service.read_text())
