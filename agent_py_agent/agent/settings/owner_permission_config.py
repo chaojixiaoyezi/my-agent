@@ -22,6 +22,11 @@ class ApprovalModeError(ValueError):
     pass
 
 
+# 类用途: 文件内容坏了（断电后空的或半截），不是有人写了不认识的设置。只有本机管理员自己的入口据此换成最严的一份。
+class DamagedToolPolicyError(ApprovalModeError):
+    pass
+
+
 # LLM: home 由宿主解析；缺字段保留为继承，未知 schema/模式和坏 JSON 均拒绝，不能按默认值掩盖坏账。
 # 函数用途: 读取本用户原有工具策略，保留其他字段，不创建文件。
 def read_owner_tool_policy(home: object) -> dict:
@@ -30,10 +35,12 @@ def read_owner_tool_policy(home: object) -> dict:
         payload = decode_json_document(path.read_bytes())
     except FileNotFoundError:
         payload = {}
-    except (OSError, JSONDecodeError, UnicodeDecodeError):
+    except (JSONDecodeError, UnicodeDecodeError):
+        raise DamagedToolPolicyError("工具审批配置无法读取，未放宽权限。") from None
+    except OSError:
         raise ApprovalModeError("工具审批配置无法读取，未放宽权限。") from None
     if not isinstance(payload, dict):
-        raise ApprovalModeError("工具审批配置无法读取，未放宽权限。")
+        raise DamagedToolPolicyError("工具审批配置无法读取，未放宽权限。")
     data = payload if path.exists() else default_tool_policy_payload()
     mode = data.get("permission_mode", "ask")
     if data.get("schema_version") != "tool-policy.v1" or not isinstance(mode, str) or mode not in APPROVAL_MODES:
