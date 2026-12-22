@@ -6,6 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.json_io import write_private_json_file_atomic_unlocked
+from agent_py_agent.agent.conversation import claim_activity_projection
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.gateway_parts import compact_operations as idle
@@ -255,6 +257,47 @@ def summary_case(tmp_path, monkeypatch):
     agent.backend = _SummaryBackend()
     monkeypatch.setattr(idle, "inspect_conversation_context", lambda *_: SimpleNamespace(projected_tokens=650000, context_window_tokens=1000000))
     return agent, store, row
+
+
+# LLM: 认领探测用逻辑钟；真实认领文件、摘要链和提交照走。模型调用推进20秒，越过已完成扫描的5秒复核期。
+# 函数用途: 给闲置压缩准备若干已结束的认领，返回逻辑时间和一次只付一次摘要费的模型调用。
+@pytest.fixture
+def claims_case(summary_case, monkeypatch):
+    agent, store, row = summary_case
+    now = [1000.0]
+    monkeypatch.setattr(claim_activity_projection, "time", SimpleNamespace(
+        monotonic=lambda: now[0], monotonic_ns=lambda: int(now[0] * 1e9)))
+    generate = agent.backend.generate
+
+    def slow_summary(*args, **kwargs):
+        now[0] += 20
+        return generate(*args, **kwargs)
+
+    agent.backend.generate = slow_summary
+
+    def claim(name, status, thread_id):
+        write_private_json_file_atomic_unlocked(
+            store.storage.background_claims_dir / f"{name}.json", {"status": status, "thread_id": thread_id})
+
+    return SimpleNamespace(agent=agent, store=store, row=row, now=now, claim=claim)
+
+
+# LLM: 每读一个认领都比25毫秒的片长；这是慢机器，不是用户活动，已付费的摘要必须提交，不能反复重付。
+# 函数用途: 验证慢机器上的小认领目录既不挡住开始，也不作废已生成的摘要。
+def test_slow_claim_reads_do_not_discard_a_paid_summary(claims_case, monkeypatch):
+    case = claims_case
+    for number in range(4):
+        case.claim(f"other-{number}", "finished", f"other-{number}")
+    read = claim_activity_projection._read_claim_report
+
+    def slow_read(path):
+        case.now[0] += 0.026
+        return read(path)
+
+    monkeypatch.setattr(claim_activity_projection, "_read_claim_report", slow_read)
+    result = idle.maybe_auto_compact_idle_session(case.agent, case.store, case.row, now=7400.0)
+    assert result["compacted"], result
+    assert case.agent.backend.calls == 1
 
 
 # LLM: 本地压缩回归；副作用仅限测试数据，替身不代表真实供应商，保留原Store/CAS及错误断言。

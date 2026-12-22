@@ -31,8 +31,8 @@ def _signature(path):
         return None
 
 
-def _small_proof(directory, deadline):
-    """最多17项区分小目录；原子换叶的 inode 使同时间刻度的变更也可见。"""
+def _small_proof(directory):
+    """最多17项区分小目录，工作量由条数封顶；原子换叶的 inode 使同时间刻度的变更也可见。"""
     descriptor = None
     try:
         try:
@@ -49,15 +49,11 @@ def _small_proof(directory, deadline):
         rows, bounded = [], []
         with os.scandir(directory if descriptor is None else descriptor) as entries:
             for entry in entries:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError('claim_probe_budget')
                 if len(bounded) == 16:
                     return None, 17, None
                 bounded.append(entry)
             # 先确认确为小目录再stat；大历史目录不做每拍两组无用的16次元数据IO。
             for entry in bounded:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError('claim_probe_budget')
                 info = entry.stat(follow_symlinks=False)
                 rows.append((entry.name, info.st_dev, info.st_ino, info.st_size,
                              info.st_mtime_ns, info.st_ctime_ns, info.st_mode))
@@ -289,7 +285,7 @@ def _cleanup(conn):
 
 
 def claim_activity_state(storage, thread_id):
-    """每拍最多128项/25ms；跨 store 淘汰、线程切换不丢失目录续点。
+    """每拍最多128项；超过16项的目录另受25ms片限，跨 store 淘汰、线程切换不丢失目录续点。
 
     目录 cookie 与活跃线程只存在进程私有临时 SQLite 中，不授予 claim 状态。
     canonical 原子换叶使目录版本变化，旧代投影立即失效、垃圾分片回收。
@@ -302,7 +298,7 @@ def claim_activity_state(storage, thread_id):
                 with conn:
                     _cleanup(conn)
                     deadline = time.monotonic() + .025
-                    proof, probe_items, small_names = _small_proof(directory, deadline)
+                    proof, probe_items, small_names = _small_proof(directory)
                     signature = json.dumps(_signature(directory))
                     key = str(directory.absolute())
                     row = conn.execute('SELECT signature,generation,cursor,complete,unknown,checked '
@@ -324,18 +320,17 @@ def claim_activity_state(storage, thread_id):
                     conn.execute('INSERT OR REPLACE INTO scans VALUES (?,?,?,?,?,?,?,?)',
                                  (key, signature, generation, json.dumps(cursor), int(complete), int(unknown), checked, time.monotonic()))
                     complete = bool(complete or cursor.get('_awaiting_proof'))
-                    if not complete:
+                    if not complete and small_names is not None:
+                        # 小目录proof已有完整且有界的名字集，不应等待无关大目录的八个FD槽。
+                        # 至多16项由条数封顶，一次读完；按时间中断只会让慢机器反复重来，始终没有结论。
+                        for name in small_names:
+                            unknown = _consume_claim(conn, key, generation, directory, name) or unknown
+                        complete, checked = True, time.monotonic()
+                    elif not complete:
                         # 单项推进保证 canonical 读取也受时间预算约束；cookie 立即落入本事务。
                         # 为前后小目录探针各预留至多17项，总目录项成本仍不超过128。
                         for _ in range(128 - probe_items - 17):
-                            if small_names is not None:
-                                # 小目录proof已有完整且有界的名字集，不应等待无关大目录的八个FD槽。
-                                position = cursor.get('_small_position', 0)
-                                names = small_names[position:position + 1]
-                                cursor['_small_position'] = position + len(names)
-                                complete = position + len(names) >= len(small_names)
-                            else:
-                                names, cursor, complete = _page(conn, key, directory, cursor)
+                            names, cursor, complete = _page(conn, key, directory, cursor)
                             for name in names:
                                 unknown = _consume_claim(conn, key, generation, directory, name) or unknown
                             if complete or time.monotonic() >= deadline:
@@ -350,16 +345,12 @@ def claim_activity_state(storage, thread_id):
                     cursor['_small_proof'] = proof
                     conn.execute('INSERT OR REPLACE INTO scans VALUES (?,?,?,?,?,?,?,?)',
                                  (key, signature, generation, json.dumps(cursor), int(complete), int(unknown), checked, time.monotonic()))
-                    if time.monotonic() >= deadline:
-                        # 正常预算yield必须提交本片续点/busy证明；让尾部proof抛Timeout会回滚SQL，
-                        # 但Windows目录流已经前移，随后可能漏掉这一片的活动claim。
+                    if small_names is None and time.monotonic() >= deadline:
+                        # 正常预算yield必须提交本片续点/busy证明；回滚SQL时Windows目录流已经前移，
+                        # 随后可能漏掉这一片的活动claim。
                         conn.execute('UPDATE scans SET complete=0,checked=0 WHERE store=?', (key,))
                         return 'activity_unknown'
-                    try:
-                        after_proof, _, _ = _small_proof(directory, deadline)
-                    except TimeoutError:
-                        conn.execute('UPDATE scans SET complete=0,checked=0 WHERE store=?', (key,))
-                        return 'activity_unknown'
+                    after_proof, _, _ = _small_proof(directory)
                     if after_proof != proof or json.dumps(_signature(directory)) != signature:
                         return 'activity_unknown'
                     if conn.execute('SELECT 1 FROM busy WHERE store=? AND generation=? AND thread=?',

@@ -301,11 +301,12 @@ def test_portable_budget_yield_preserves_already_observed_busy_proof(tmp_path, i
 
 
 @pytest.mark.parametrize('wait_seconds', [0, 6])
-def test_small_finished_scan_can_validate_on_next_slice_without_replaying_body(
+def test_small_directory_is_answered_in_one_call_on_a_slow_machine(
     tmp_path, monkeypatch, isolated_portable_projection, wait_seconds,
 ):
     store = ConversationStore(tmp_path / 'slow-small')
-    write(store.storage.background_claims_dir / 'done.json', {'status': 'finished', 'thread_id': 'thread'})
+    for number in range(16):
+        write(store.storage.background_claims_dir / f'{number}.json', {'status': 'finished', 'thread_id': 'thread'})
     read = view._read_claim_report
     bodies = []
     def very_slow(path):
@@ -313,10 +314,9 @@ def test_small_finished_scan_can_validate_on_next_slice_without_replaying_body(
         isolated_portable_projection[0] += .026
         return read(path)
     monkeypatch.setattr(view, '_read_claim_report', very_slow)
-    assert view.claim_activity_state(store.storage, 'thread') == 'activity_unknown'
-    isolated_portable_projection[0] += wait_seconds
-    if wait_seconds:
-        # 未核完的source快照也不能越过原5秒TTL；过期必须重读canonical。
-        assert view.claim_activity_state(store.storage, 'thread') == 'activity_unknown'
+    # 每个文件都比一片还慢。至多16项由条数封顶，当次就要给出结论，不能让慢机器每次都是“未知”。
     assert view.claim_activity_state(store.storage, 'thread') == ''
-    assert len(bodies) == (2 if wait_seconds else 1)
+    isolated_portable_projection[0] += wait_seconds
+    assert view.claim_activity_state(store.storage, 'thread') == ''
+    # 5秒内沿用已核结果；过期必须重读canonical。
+    assert len(bodies) == (32 if wait_seconds else 16)
