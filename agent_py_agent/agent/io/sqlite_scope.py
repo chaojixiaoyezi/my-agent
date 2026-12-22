@@ -126,6 +126,31 @@ def ensure_private_sqlite_birth(path: Path, *, parent_fd: int | None = None) -> 
             pass
 
 
+# LLM: 已有主库只看元数据。为了核对而另开再关它的描述符，会释放本进程其它连接在它上面的全部记录锁。
+#   受信根自身是链接时跟随一次，其下每一级和库文件本身都不跟随链接，库须为普通单链接文件；缺失目录按 0700、库按 0600 新建。
+# 函数用途: 保证受管目录里这个库的主文件存在，返回它的元数据。
+def ensure_private_sqlite_beneath(root: str | Path, relative_parts: tuple[str, ...]) -> os.stat_result:
+    from ..common import nofollow_fs as fs
+
+    root = fs.resolve_existing_symlink_anchor(root)
+    if not fs._supports_dir_fd():
+        target = fs._portable_path(root, relative_parts, create=True)
+        ensure_private_sqlite_birth(target)
+        info = target.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise fs.NoFollowPathError("managed database is not a regular single-link file")
+        return info
+    try:
+        return fs.stat_regular_file_beneath(root, relative_parts)
+    except FileNotFoundError:
+        parent = fs.open_directory_beneath(root, relative_parts[:-1], create=True)
+        try:
+            ensure_private_sqlite_birth(Path(relative_parts[-1]), parent_fd=parent)
+        finally:
+            os.close(parent)
+        return fs.stat_regular_file_beneath(root, relative_parts)
+
+
 # 一个 WAL 库约三个句柄；每作用域八条仅限制闲置缓存，不是进程上限，也不限制在用的嵌套短连接。
 _SQLITE_SCOPE_MAX_CONNECTIONS_COUNT = 8
 
