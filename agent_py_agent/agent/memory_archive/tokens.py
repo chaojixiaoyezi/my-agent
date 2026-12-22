@@ -472,9 +472,8 @@ def _cached_element_lengths(item: Any) -> tuple[int, int] | None:
         if cached is not None:
             _ITEM_LENGTH_CACHE[fingerprint] = cached
             return _unpack_lengths(cached)
-    lengths = _encode_element_lengths(item)
-    if lengths is None:
-        return None
+    # 有指纹即已证明是精确内置类型：超过直接编码上界的单条只流式计量这一条，不让整个请求每次都重走流式编码器。
+    lengths = _encode_element_lengths(item) or _payload_lengths(item)
     with _ITEM_LENGTH_CACHE_LOCK:
         _ITEM_LENGTH_CACHE[fingerprint] = _pack_lengths(lengths)
         while len(_ITEM_LENGTH_CACHE) > _ITEM_LENGTH_CACHE_MAX_ENTRY_COUNT:
@@ -496,11 +495,11 @@ def _unpack_lengths(packed: int) -> tuple[int, int]:
 
 # 函数用途: 纯计算（不记账）的单值编码：str 按 JSON 值编码（含引号转义），容器递归，标量直接编码。
 def _encode_element_lengths(item: Any) -> tuple[int, int] | None:
+    if type(item) is str:
+        return _json_string_lengths(item)
     if _bounded_json_size(item, _SMALL_JSON_MAX_BYTES) is None:
         # 超大或不能证明有界的元素不逐元素物化编码，放弃合成交原逻辑流式处理。
         return None
-    if isinstance(item, str):
-        return _json_string_lengths(item)
     kind = json_value_type(item)
     if kind is list or kind is tuple:
         return _composed_sequence_lengths(item, False)
@@ -511,10 +510,15 @@ def _encode_element_lengths(item: Any) -> tuple[int, int] | None:
     return None
 
 
+# LLM: ensure_ascii=False 时转义逐字符独立，分段编码的长度之和与整串一致；每段只物化 8192 个字符。
 # 函数用途: 一个"作为 JSON 值"的字符串的编码长度（含引号与转义）；顶层裸文本不走这里。
 def _json_string_lengths(value: str) -> tuple[int, int]:
-    text = json.dumps(value, ensure_ascii=False)
-    return len(text), len(text.encode("utf-8"))
+    chars = utf8_bytes = 2
+    for offset in range(0, len(value), 8192):
+        text = json.dumps(value[offset:offset + 8192], ensure_ascii=False)
+        chars += len(text) - 2
+        utf8_bytes += len(text.encode("utf-8")) - 2
+    return chars, utf8_bytes
 
 
 # LLM: 合成只覆盖可证明与整段编码逐位一致的容器：JSON 数组元素独立编码、", " 连接；元素/值不能
@@ -593,8 +597,6 @@ def _composed_value_lengths(value: Any, use_cache: bool) -> tuple[int, int] | No
     if kind is dict:
         return _composed_mapping_lengths(value, use_cache)
     if kind is str:
-        if _bounded_json_size(value, _SMALL_JSON_MAX_BYTES) is None:
-            return None
         return _json_string_lengths(value)
     if kind is bool or kind is int or kind is float or value is None:
         return _payload_lengths(value)
