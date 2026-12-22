@@ -628,16 +628,29 @@ class WakeStore:
             self._orphan_lock_swept_dirs.add(directory)
         observer = _discard_orphan_lock_entry if sweep else None
         scan_snapshot: _OrderedScanSnapshot | None = None
+        listing_errors = []
+
+        def read_directory(path, pattern):
+            # 813：真实 EIO 时 Path.glob 会给四条已落盘提醒返回零条零错；原回退枚举需保留 OSError。
+            try:
+                return sorted(entry for entry in path.iterdir() if entry.match(pattern))
+            except OSError as exc:
+                listing_errors.append({**runtime_error_report(exc, context="conversation.wake_queue.read"),
+                                       "path": str(path), "errno": exc.errno})
+                return []
+
         if thread_id:
             paths, use_index = selected_paths(
                 self.storage.indexes, index, directory, thread_id, _read_wake_signal_entry,
-                "wake_signal_id", on_entry=observer,
+                "wake_signal_id", on_entry=observer, unreadable=read_directory,
             )
         else:
-            paths = index.ordered_paths(directory, "*.json", on_entry=observer)
+            paths = index.ordered_paths(directory, "*.json", on_entry=observer, unreadable=read_directory)
             use_index, scan_snapshot = self.storage.indexes.usable_snapshot(
                 index, key=f"wake:{kind}", directory=directory, pattern="*.json",
             )
+        if listing_errors:
+            return [], listing_errors
         if use_index and tier_limits is not None:
             return self._pending_kind_ordered(
                 index,

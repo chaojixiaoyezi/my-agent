@@ -153,7 +153,7 @@ def _select(view, directory, stamp, thread, due_before, locate):
 
 
 def selected_paths(indexes, index, directory, thread, reader, identity_key, *, on_entry=None,
-                   project=None, due_before=None):
+                   project=None, due_before=None, unreadable=None):
     """按真实目录版本复用定位；未跟踪的变更、冷启动、错误沿原目录入口核对。"""
     key = directory.absolute()
     prior = _active(key)
@@ -168,7 +168,7 @@ def selected_paths(indexes, index, directory, thread, reader, identity_key, *, o
         except (OSError, sqlite3.Error, UnicodeError):
             with prior.lock:
                 prior.stamp = None
-    paths = index.ordered_paths(directory, "*.json", on_entry=on_entry)
+    paths = index.ordered_paths(directory, "*.json", on_entry=on_entry, unreadable=unreadable)
     usable = indexes.usable(index, key=index.name, directory=directory, pattern="*.json")
     if stamp is None or paths is not index._order_paths or (not usable and len(paths) <= index.max_entries):
         return paths, usable
