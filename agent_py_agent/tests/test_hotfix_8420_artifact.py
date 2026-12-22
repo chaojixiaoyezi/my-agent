@@ -5,6 +5,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,14 +34,18 @@ def test_scoped_history_scan_stops_at_request_deadline(tmp_path, monkeypatch):
         (historical / f"run-{number}").mkdir()
 
     original = tool_output_paths.os.scandir
-    probes = []
+    probes, now = [], [0.0]
 
+    # 每个历史目录在预算时钟上花 4 毫秒；机器自己的快慢不算进这 20 毫秒。
     def slow_scandir(path):
         if str(path).startswith(str(historical)):
             probes.append(path)
-            threading.Event().wait(0.004)
+            now[0] += 0.004
         return original(path)
 
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(reader, "time", clock)
+    monkeypatch.setattr(tool_output_paths, "time", clock)
     monkeypatch.setattr(tool_output_paths.os, "scandir", slow_scandir)
     response = reader.read_tool_output_artifact(reader.ReadToolOutputArtifactRequest(
         root=tmp_path, artifact_ref="historical:missing", index_lookup_timeout_ms=20,
