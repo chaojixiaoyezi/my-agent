@@ -16,6 +16,7 @@ from agent_py_agent.agent.gateway_parts.daemon_metadata import (
 )
 from agent_py_agent.agent.gateway_parts.recovery import terminalize_gateway_request_file
 from agent_py_agent.agent.gateway_parts.standalone_stop import STANDALONE_STOP_SCHEMA
+from agent_py_agent.agent.tooling.process_session_store import ProcessSessionStore
 from agent_py_agent.cli import gateway_process
 from agent_py_agent.cli.common import cold_gateway_paths, frozen_gateway_arguments
 
@@ -46,9 +47,15 @@ def test_standalone_bootstrap_retirement_uses_original_stop_evidence(tmp_path, m
     config = tmp_path / "config.yaml"
     config.write_text(
         f'my_agent_home: "{home}"\ngateway_workspace: private-gateway\n'
-        "gateway_port: 0\nmodel_backend: echo\n",
+        "gateway_port: 0\nmodel_backend: echo\ngateway_stop_timeout: 100\n",
         encoding="utf-8",
     )
+    # 这里核对停机证据写得对不对，不核对停机快慢：慢机器上停机的几秒预算会先用完，证据只能记成"没核清"。
+    monkeypatch.setattr(gateway_process, "STOP_BUDGET_SECONDS", 100.0)
+    monkeypatch.setattr(gateway_process, "SHUTDOWN_WAIT_SECONDS", 100.0)
+    count = ProcessSessionStore.bounded_active_count
+    monkeypatch.setattr(ProcessSessionStore, "bounded_active_count",
+                        lambda self, *, max_entries, max_ms: count(self, max_entries=max_entries, max_ms=100_000.0))
     monkeypatch.setenv("MY_AGENT_HOME", str(home))
     monkeypatch.delenv("MY_AGENT_DAEMON_LOG_PATH", raising=False)
     monkeypatch.setattr(sys, "path", list(sys.path))
