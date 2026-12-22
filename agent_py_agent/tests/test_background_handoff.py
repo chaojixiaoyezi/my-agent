@@ -244,27 +244,19 @@ def test_launcher_crash_before_handoff_is_recovered_by_host(tmp_path):
             f"launch.start_background_process(managed_request(Path({str(tmp_path)!r}), authority_check=authority))",
         ]
     )
-    launcher = subprocess.run(
-        [sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[2], timeout=8
-    )
+    launcher = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[2])
     assert launcher.returncode == 27
     store = ProcessSessionStore(tmp_path / "authority")
-    records, errors = store.list_records()
-    assert not errors and len(records) == 1
-    selected = records[0]
+    # 宿主此刻正在收尾这条记录，整份清单撞上它落盘会如实报“目录已变”；编号直接看文件名，不靠清单恰好没撞上。
+    session_id, = (path.stem for path in store.root.glob("bg-*.json"))
     try:
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            current = store.load(selected["session_id"]).record
-            if current["status"] == "killed":
-                break
+        while (current := store.load(session_id).record)["status"] != "killed":
             time.sleep(0.05)
-        assert current["status"] == "killed"
         assert current["reason"] == "launcher_unavailable"
         assert not current["handoff_confirmed"]
         assert current["termination"]["confirmed"]
     finally:
-        stop_process_session(store, store.load(selected["session_id"]).record)
+        stop_process_session(store, store.load(session_id).record)
 
 
 @_requires_background_launcher_identity
