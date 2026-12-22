@@ -1044,11 +1044,17 @@ def host_readonly_paths(agent_home_root: Path, owner_home: Path | None = None) -
 
 
 # LLM: 纯投影共享原声明，不枚举owner、不按存在性删掉尚未创建的保护路径。
+#   own_home 只由 Linux 全权投影给出：挂载层本来就跳过不存在的名称，其他人家里不存在的在这里核一次就不再往下传；本人的照旧全列。
 # 函数用途: 从本次owner集合生成宿主只读覆盖。
-def _readonly_from_homes(agent_home_root: Path, homes: tuple[Path, ...], *, include_home: bool) -> tuple[Path, ...]:
-    home_parts = HOST_CONFIG_HOME_PARTS if include_home else ()
-    paths = [*(agent_home_root.joinpath(*parts) for parts in home_parts),
-             *(home.joinpath(*parts) for home in homes for parts in (*HOST_CONFIG_OWNER_PARTS, *_owner_state_parts()))]
+def _readonly_from_homes(agent_home_root: Path, homes: tuple[Path, ...], *, include_home: bool,
+                         own_home: Path | None = None) -> tuple[Path, ...]:
+    owner_names = ["/".join(parts) for parts in (*HOST_CONFIG_OWNER_PARTS, *_owner_state_parts())]
+    paths = [agent_home_root.joinpath(*parts) for parts in (HOST_CONFIG_HOME_PARTS if include_home else ())]
+    for home in homes:
+        names = [f"{home}/{name}" for name in owner_names]
+        if own_home is not None and home != own_home:
+            names = filter(os.path.lexists, names)
+        paths.extend(map(Path, names))
     return tuple(dict.fromkeys(paths))
 
 
@@ -1262,7 +1268,8 @@ class HostSandboxPaths:
 #   生产shell全权档直接请求Darwin布局投影；已知owner不枚举他人，Linux挂载保持具体覆盖。
 # 函数用途: 返回本次新鲜路径快照，或调用方明确选择的Darwin固定拒绝投影。
 def host_sandbox_paths(agent_home_root: Path, owner_home: Path | None = None, system: str | None = None,
-                       *, compact: bool = False, config: object | None = None, foreground_admin_full_access: bool = False) -> HostSandboxPaths:
+                       *, compact: bool = False, config: object | None = None, foreground_admin_full_access: bool = False,
+                       own_home: Path | None = None) -> HostSandboxPaths:
     mac = (system or platform.system()).casefold() == "darwin"
     if foreground_admin_full_access is True:
         own = agent_home_root / "owners" / "local" / "main"
@@ -1286,7 +1293,8 @@ def host_sandbox_paths(agent_home_root: Path, owner_home: Path | None = None, sy
         return replace(result, hidden=tuple(dict.fromkeys((*result.hidden, *host_exclusive_paths(agent_home_root, config)))))
     homes = (owner_home,) if owner_home is not None else _existing_owner_homes(agent_home_root)
     return HostSandboxPaths(
-        readonly=_readonly_from_homes(agent_home_root, homes, include_home=owner_home is None),
+        readonly=_readonly_from_homes(agent_home_root, homes, include_home=owner_home is None,
+                                      own_home=None if mac else own_home),
         hidden=tuple(dict.fromkeys((*_hidden_from_homes(homes), *host_exclusive_paths(agent_home_root, config)))),
         patterns=_patterns_from_homes(homes) if mac else (),
         directory_write_patterns=_patterns_from_homes(homes, directory_operation="write") if mac else (),

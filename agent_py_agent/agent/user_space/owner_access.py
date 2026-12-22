@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -53,6 +54,30 @@ def apply_other_owner_home_policy(paths, owner_home: str, mode: str):
             pending.extend(path for path in sorted(current.iterdir()) if path.is_dir())
         else:
             selected.append(current)
+    covered, owners_prefix, own_prefix = set(selected), f"{owners}/", f"{own}/"
+    covered_directories: dict[Path, bool] = {}
+
+    def covers(path: Path) -> bool:
+        actual = path.resolve(strict=False)
+        return not covered.isdisjoint((actual, *actual.parents))
+
+    # LLM: 其他owner的目录已整体收紧，里面还不存在的、或真实位置仍在里面的保护名称不必再单独挂一遍。每个名称仍当场核存在和
+    #   是否链接，所在目录每次构造解析一次：指到用户目录之外或本人家里的，那边没有整体保护，照旧逐个只读；不在用户目录下的
+    #   和本人的名称一律保留。
+    # 函数用途: 判断一个保护名称是否已被其他用户目录的整体只读或隐藏盖住。
+    def already_covered(path: Path) -> bool:
+        text = os.fspath(path)
+        if not text.startswith(owners_prefix) or text.startswith(own_prefix):
+            return False
+        if not os.path.lexists(text):
+            return True
+        if path.is_symlink():
+            return covers(path)
+        if path.parent not in covered_directories:
+            covered_directories[path.parent] = covers(path.parent)
+        return covered_directories[path.parent]
+
+    paths = replace(paths, readonly=tuple(path for path in paths.readonly if not already_covered(path)))
     field = "readonly" if mode == "read_only" else "hidden"
     return replace(paths, **{field: tuple(dict.fromkeys((*getattr(paths, field), *selected)))})
 

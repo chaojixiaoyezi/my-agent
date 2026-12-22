@@ -21,6 +21,7 @@ import os
 import platform
 import sys
 from dataclasses import asdict, dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 
 # 独立资源启动器在进入bwrap前运行，只依赖最小标准库并尽早exec，避免编译完整模块与污染stderr。
@@ -35,7 +36,7 @@ if not _IS_RESOURCE_LAUNCHER:
     import tempfile
     import threading
     from collections import OrderedDict
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Sequence
 
     from ..common.process_spawn import spawn_run
     from ..path_access_policy import (
@@ -629,6 +630,16 @@ def _str_parents(s: str) -> tuple[str, ...]:
     return tuple(res)
 
 
+# LLM: 等于 _str_parents(s) 的第一项。规范绝对路径直接切掉最后一段，其余写法仍由原函数裁决。
+# 函数用途: 返回最近一级词法父路径字符串，没有上级时返回 None。
+def _str_parent(s: str) -> str | None:
+    cut = s.rfind("/")
+    if cut > 0 and s[0] == "/" and cut < len(s) - 1 and "//" not in s:
+        return s[:cut]
+    parents = _str_parents(s)
+    return parents[0] if parents else None
+
+
 # LLM: 整根只读后再挂新的 /dev、/proc，最后逐个可写绑定 write_roots；受保护只读路径最后覆盖。不挂私有 /tmp：
 #   owner home 或工作区可能就在 /tmp 下（测试与部分部署），tmpfs 会把它们整个盖住；需要临时文件的进程应由调用方把
 #   TMPDIR 指到某个写根里。不收窄读范围、不隔离网络，只防改写——这是插件进程试点的边界，不能替代 owner 墙形态。
@@ -855,7 +866,7 @@ def _append_readonly_mounts(argv: list[str], paths: tuple[Path, ...]) -> None:
     resolved_parents: dict[Path, Path] = {}
     for raw in paths:
         try:
-            path = Path(raw).expanduser()
+            path = raw.expanduser()
             st = path.lstat()
             if stat.S_ISLNK(st.st_mode):
                 path = path.resolve(strict=False)
@@ -1364,9 +1375,41 @@ class _MountProjection:
     arguments: tuple[str, ...] = ()
 
 
+# LLM: 查表随快照走，不放进程全局：两条命令同时构造时不会互相挤掉对方的表，也不会跨调用留下路径权限。
+# 类用途: 同一轮不可变挂载快照，附带按目标查最新挂载、异名挂载和各上级目录结论的查表。
+class _MountSnapshot(tuple):
+    @cached_property
+    def targets(self) -> dict[str, tuple[int, _MountProjection]]:
+        return {os.fspath(mount.target): (idx, mount) for idx, mount in enumerate(self)}
+
+    @cached_property
+    def remapped(self) -> tuple[_MountProjection, ...]:
+        return tuple(mount for mount in self if mount.source is not None and mount.source != mount.target)
+
+    @cached_property
+    def covering(self) -> dict[str, tuple[int, _MountProjection] | None]:
+        return {}
+
+    @cached_property
+    def resolved_parents(self) -> dict[Path, Path]:
+        return {}
+
+    # LLM: 与 path.resolve(strict=False) 同值。沿用只读挂载与隐藏目录的既有做法：上级目录每次构造只解析一次，末段每次都当场
+    #   lstat，是软链接就完整解析；不存在或读不到时与原函数一样按名字拼回，缺失和身份仍由后面的核验裁决。
+    # 函数用途: 解析一个保护名称的真实宿主路径，不为同目录的每个名称重走全部上级。
+    def resolve(self, path: Path) -> Path:
+        parent = path.parent
+        resolved = self.resolved_parents.get(parent)
+        if resolved is None:
+            resolved = self.resolved_parents[parent] = parent.resolve(strict=False)
+        if path.is_symlink() or path.name in ("", ".."):
+            return path.resolve(strict=False)
+        return resolved / path.name
+
+
 # LLM: 只解析本模块argv，ro-bind及ro-bind-try同为RO；原参数供祖先重挂恢复，不从别名新增授权或模拟内核成功。
 # 函数用途: 冻结底图源、目标、写位和必要的空视图只读参数，供投影及挂载次序保护共用。
-def _mount_snapshot(argv: list[str]) -> tuple[_MountProjection, ...]:
+def _mount_snapshot(argv: list[str]) -> _MountSnapshot:
     mounts: list[_MountProjection] = []
     for index, flag in enumerate(argv):
         if flag in {"--bind", "--ro-bind", "--ro-bind-try", "--dev-bind"}:
@@ -1381,7 +1424,7 @@ def _mount_snapshot(argv: list[str]) -> tuple[_MountProjection, ...]:
         elif flag in {"--tmpfs", "--proc", "--dev"}:
             mounts.append(_MountProjection(None, Path(argv[index + 1]),
                                            arguments=_empty_mount_arguments(argv, index)))
-    return tuple(mounts)
+    return _MountSnapshot(mounts)
 
 
 # LLM: 只保留同次空视图紧邻的remount-ro，不把全根稍后的策略或其它mount复制成新授权。
@@ -1392,66 +1435,42 @@ def _empty_mount_arguments(argv: list[str], index: int) -> tuple[str, ...]:
     return tuple(argv[index:end])
 
 
-_LAST_MOUNT_LOOKUP_INDEX: tuple[
-    tuple[_MountProjection, ...],
-    dict[str, tuple[int, _MountProjection]],
-    tuple[_MountProjection, ...],
-] | None = None
-
-
-# LLM: 仅为同一不可变挂载快照元组构建目标最新下标与异名挂载子表，不跨调用缓存路径权限。
-# 函数用途: 将同一轮底图快照的线性遍历转换为按路径祖先查表与异名挂载过滤。
-def _mount_lookup_index(
-    mounts: tuple[_MountProjection, ...],
-) -> tuple[dict[str, tuple[int, _MountProjection]], tuple[_MountProjection, ...]]:
-    global _LAST_MOUNT_LOOKUP_INDEX
-    cached = _LAST_MOUNT_LOOKUP_INDEX
-    if cached is not None and cached[0] is mounts:
-        return cached[1], cached[2]
-    target_map: dict[str, tuple[int, _MountProjection]] = {}
-    remap_mounts: list[_MountProjection] = []
-    for idx, mount in enumerate(mounts):
-        target_map[os.fspath(mount.target)] = (idx, mount)
-        if mount.source is not None and mount.source != mount.target:
-            remap_mounts.append(mount)
-    remapped = tuple(remap_mounts)
-    _LAST_MOUNT_LOOKUP_INDEX = (mounts, target_map, remapped)
-    return target_map, remapped
+# LLM: 后发者胜：自身挂载与最近上级的结论里下标大的那个。逐级结论与展开全部上级相同，同一份快照里每个目录只算一次。
+# 函数用途: 求一个词法路径自身及全部上级中最后生效的挂载。
+def _latest_covering_mount(mounts: _MountSnapshot, path_str: str) -> tuple[int, _MountProjection] | None:
+    own = mounts.targets.get(path_str)
+    parent = _str_parent(path_str)
+    if parent is None:
+        return own
+    if parent not in mounts.covering:
+        mounts.covering[parent] = _latest_covering_mount(mounts, parent)
+    above = mounts.covering[parent]
+    return above if own is None or (above is not None and above[0] > own[0]) else own
 
 
 # LLM: 后发父覆盖压过旧子mount；只比较已保存的词法坐标，不能再resolve根或把骨架/symlink当新读源。
 # 函数用途: 找到最终底图覆盖一个namespace路径的有效挂载。
-def _effective_mount(path: Path, mounts: tuple[_MountProjection, ...]) -> _MountProjection | None:
-    target_map, _ = _mount_lookup_index(mounts)
-    path_str = os.fspath(path)
-    best_idx = -1
-    best_mount: _MountProjection | None = None
-    pair = target_map.get(path_str)
-    if pair is not None:
-        best_idx, best_mount = pair
-    for parent_str in _str_parents(path_str):
-        pair = target_map.get(parent_str)
-        if pair is not None and pair[0] > best_idx:
-            best_idx, best_mount = pair
-    return best_mount
+def _effective_mount(path: Path, mounts: _MountSnapshot) -> _MountProjection | None:
+    latest = _latest_covering_mount(mounts, os.fspath(path))
+    return latest[1] if latest is not None else None
 
 
 # LLM: 已发symlink/异名bind沿同批mount映射回host源；元数据根缺mount时只准入口冻结权威，隐藏覆盖不能变成读授权。
 #   其它已核验来源的宿主定位不授予读权；返回路径仍不保证最终内核bind前无竞争。
 # 函数用途: 从冻结namespace名称链投影人格源，host-only根使用已保存权威而不晚读可变别名。
 def _persona_projected_source(
-    path: Path, mounts: tuple[_MountProjection, ...], *, unmounted_root: Path | None = None
+    path: Path, mounts: _MountSnapshot, *, unmounted_root: Path | None = None
 ) -> Path | None:
     location = path.expanduser().absolute()
     for _ in range(64):
         mount = _effective_mount(location, mounts)
         if mount is None or (mount.source is None and mount.target == Path("/")):
-            return unmounted_root if unmounted_root is not None else location.resolve(strict=False)
+            return unmounted_root if unmounted_root is not None else mounts.resolve(location)
         if mount.source is None:
             return None
-        source = mount.source / location.relative_to(mount.target)
+        source = location if mount.source == mount.target else mount.source / location.relative_to(mount.target)
         if not mount.alias:
-            return source.resolve(strict=False)
+            return mounts.resolve(source)
         location = source
     raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: namespace alias cycle")
 
@@ -1461,13 +1480,16 @@ def _persona_projected_source(
 # 函数用途: 对完整人格名称链及链接目标链中位于实际可写父目录的symlink失败关闭。
 def _reject_persona_mutable_alias(
     path: Path,
-    mounts: tuple[_MountProjection, ...],
+    mounts: _MountSnapshot,
     *,
     checked_nodes: set[Path] | None = None,
 ) -> None:
     original = path.expanduser().absolute()
-    parent = Path(original.anchor)
-    pending = list(original.parts[1:])
+    if checked_nodes is not None and original.parent in checked_nodes:
+        # 登记过的目录，每一级上级都在同一趟里核过不是链接；直接从它往下核。
+        parent, pending = original.parent, [original.name]
+    else:
+        parent, pending = Path(original.anchor), list(original.parts[1:])
     links = 0
     while pending:
         part = pending.pop(0)
@@ -1502,14 +1524,13 @@ def _reject_persona_mutable_alias(
 
 # LLM: 对已冻结host源反向遍历bind/symlink事实；每个候选必须正向核回同一source且仍有有效mount，不能增读或跟随后改spec。
 # 函数用途: 枚举同一保护源在当前namespace中的所有有效名称，包括/tmp异名和多层显式别名。
-def _persona_namespace_names(path: Path, mounts: tuple[_MountProjection, ...]) -> tuple[Path, ...]:
-    source = path.resolve(strict=False)
+def _persona_namespace_names(path: Path, mounts: _MountSnapshot) -> tuple[Path, ...]:
+    source = mounts.resolve(path)
     names = {path, source}
     pending = list(names)
-    _, remap_mounts = _mount_lookup_index(mounts)
     while pending:
         location = pending.pop()
-        for mount in remap_mounts:
+        for mount in mounts.remapped:
             if mount.source is None or not _lexically_within(location, mount.source):
                 continue
             name = mount.target / location.relative_to(mount.source)
@@ -1522,13 +1543,24 @@ def _persona_namespace_names(path: Path, mounts: tuple[_MountProjection, ...]) -
                          and _persona_projected_source(name, mounts) == source), key=str))
 
 
+# LLM: 结果与逐个展开 path.parents 再去掉根目录完全相同。目录一旦收过，它的全部上级也已收过，上千个用户共用的上级只走一遍。
+# 函数用途: 收集一批保护路径的全部上级目录，不含根目录。
+def _ancestor_directories(paths: Iterable[Path]) -> set[Path]:
+    root, found = Path("/"), set()
+    for path in paths:
+        parent = path.parent
+        while parent not in found and parent != root:
+            found.add(parent)
+            parent = parent.parent
+    return found
+
+
 # LLM: 异名祖先只按冻结底图原写位绑定同源，并恢复同次有效子mount；已有mount根不重挂，不能借/tmp投影重露限制。
 # 函数用途: 给异名名称链添加防rename节点，同时保持原精确拒写、隐藏及业务子目录权限。
 def _append_persona_namespace_ancestors(
-    argv: list[str], paths: tuple[Path, ...], mounts: tuple[_MountProjection, ...]
+    argv: list[str], paths: tuple[Path, ...], mounts: _MountSnapshot
 ) -> None:
-    parents = {parent for name in paths for parent in name.parents if parent != Path("/")}
-    for parent in sorted(parents, key=lambda path: (len(path.parts), str(path))):
+    for parent in sorted(_ancestor_directories(paths), key=lambda path: (len(path.parts), str(path))):
         mount = _effective_mount(parent, mounts)
         source = _persona_projected_source(parent, mounts)
         if (mount is not None and mount.target != parent and not mount.alias and source is not None and source != parent
@@ -1541,7 +1573,7 @@ def _append_persona_namespace_ancestors(
 #   身份/配置代次返回前复核，路径argv仍不消除最后核验到内核bind的竞争；普通同级业务写位保持原权限。
 # 函数用途: 按同次来源和全部有效namespace别名保护人格及必要名称祖先，未知或不安全链失败关闭。
 def _append_persona_readonly_mounts(
-    argv: list[str], root: _PersonaRootProjection | None, spec: SandboxSpec, *, mounts_snapshot: tuple[_MountProjection, ...]
+    argv: list[str], root: _PersonaRootProjection | None, spec: SandboxSpec, *, mounts_snapshot: _MountSnapshot
 ) -> list[str]:
     if root is None:
         return []
@@ -1563,13 +1595,13 @@ def _append_persona_readonly_mounts(
         snapshot = persona_mount_protection_snapshot(authority_root, all_owners=spec.full_access)
         for item in snapshot:
             _reject_persona_mutable_alias(item.path, mounts_snapshot, checked_nodes=checked_alias_nodes)
-        projection = [(name, item.path.resolve(strict=False)) for item in snapshot
+        projection = [(name, mounts_snapshot.resolve(item.path)) for item in snapshot
                       for name in _persona_namespace_names(item.path, mounts_snapshot)]
         sources = dict(projection)
         paths = tuple(path for path in sources if sources[path].exists() or path.name != "persona"
                       or _persona_parent_writable(path.parent, mounts_snapshot))
-        candidate_parents = {parent for _, canonical in projection for parent in canonical.parents if parent != Path('/')}
-        ancestors = {parent for parent in candidate_parents if _persona_parent_writable(parent, mounts_snapshot)
+        ancestors = {parent for parent in _ancestor_directories(canonical for _, canonical in projection)
+                     if _persona_parent_writable(parent, mounts_snapshot)
                      and _persona_projected_source(parent, mounts_snapshot) == parent}
         identities = {item.path: item.identity for item in snapshot if item.identity is not None}
         _append_persona_ancestors(argv, ancestors)
@@ -1629,7 +1661,7 @@ def _append_persona_path(
 
 # LLM: 保护名称必须已有最终mount授权，异名与canonical同等处理；精确source一致性由反投影调用方检查，隐藏覆盖不回退。
 # 函数用途: 判断当前namespace名称是否有非空底图，不能为未挂宿主原名增加读取入口。
-def _persona_path_visible(path: Path, mounts: tuple[_MountProjection, ...]) -> bool:
+def _persona_path_visible(path: Path, mounts: _MountSnapshot) -> bool:
     location = path
     for _ in range(64):
         mount = _effective_mount(location, mounts)
@@ -1643,7 +1675,7 @@ def _persona_path_visible(path: Path, mounts: tuple[_MountProjection, ...]) -> b
 
 # LLM: 只消费同次mount写位，symlink名称沿冻结namespace指向实际mount；readonly/隐藏覆盖和循环均不能授予父写权。
 # 函数用途: 判断canonical或异名祖先的实际写位，不解析spec或从Full Access标志另开权限。
-def _persona_parent_writable(path: Path, mounts: tuple[_MountProjection, ...]) -> bool:
+def _persona_parent_writable(path: Path, mounts: _MountSnapshot) -> bool:
     location = path
     for _ in range(64):
         mount = _effective_mount(location, mounts)
@@ -1805,8 +1837,9 @@ def _isolate_other_owners(argv: list[str], home: Path, owners: Path) -> None:
     if covering is None or covering.alias or covering.source not in (None, covering.target):
         raise SandboxUnavailable("SANDBOX_UNAVAILABLE: OWNER_MOUNT_SOURCE_INVALID")
     # 单独重建容器内挂载。原来被后发父挂载盖掉的写根绝不能重新生效。
+    owners_str = os.fspath(owners)
     _remove_shadowed_mount_arguments(argv, {
-        mount.arguments for mount in mounts if mount.target.is_relative_to(owners)
+        mount.arguments for mount in mounts if _str_lexically_within(os.fspath(mount.target), owners_str)
     })
     if covering.source is None:
         if covering.target.is_relative_to(owners):
