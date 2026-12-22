@@ -200,7 +200,9 @@ def test_update_orders_reconcile_between_stop_and_switch_and_rolls_back(tmp_path
     printed = capsys.readouterr().out
     assert "shared/skills/linked（SKILL_PATH_ESCAPE" in printed and "正在运行发行 old.1" in printed
     assert (unit.read_bytes() == original) is install_fails
-    assert fake_systemctl == [["--user", "daemon-reload"]] * (2 if install_fails else 1)
+    # 装完只再问一次守望服务有没有启用（用来决定要不要提示），不改动任何服务。
+    asked = [] if install_fails else [["--user", "is-enabled", _UNIT]]
+    assert fake_systemctl == [["--user", "daemon-reload"]] * (2 if install_fails else 1) + asked
 
 
 def test_update_step_diagnostics_name_the_step_wait_and_timeout(tmp_path, monkeypatch, capsys):

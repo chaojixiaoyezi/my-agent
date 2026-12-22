@@ -44,6 +44,18 @@ bash my-agent-版本-linux-x86_64.run --prefix /app/.my-agent
 /app/.my-agent/bin/my-agent-preview
 ```
 
+安装和更新都不会替你启用守望服务：没有启用时，网关崩溃或机器重启后不会自己启动，安装程序会在最后提示这一点。
+有 systemd 的 Linux 上，用运行网关的账号执行一次下面两条命令即可，之后的更新会自动沿用：
+
+```bash
+loginctl enable-linger appuser
+/app/.my-agent/bin/my-agent-preview gateway supervisor install-service
+```
+
+第一条让这个账号的服务在没有人登录时也运行，并随机器启动，系统要求授权时由管理员执行；第二条写入并启用当前用户的
+`my-agent-gw-supervisor.service`。没有 systemd 的机器（例如 macOS）不能安装这个服务：可以手动执行
+`gateway supervisor start`，网关崩溃后会自动拉起；机器重启后这条命令要再执行一次。
+
 如需直接输入 `my-agent`，可为当前用户创建固定入口（不复制程序，后续更新仍跟随 current）：
 
 ```bash
