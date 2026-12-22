@@ -1438,14 +1438,18 @@ def _empty_mount_arguments(argv: list[str], index: int) -> tuple[str, ...]:
 # LLM: 后发者胜：自身挂载与最近上级的结论里下标大的那个。逐级结论与展开全部上级相同，同一份快照里每个目录只算一次。
 # 函数用途: 求一个词法路径自身及全部上级中最后生效的挂载。
 def _latest_covering_mount(mounts: _MountSnapshot, path_str: str) -> tuple[int, _MountProjection] | None:
-    own = mounts.targets.get(path_str)
-    parent = _str_parent(path_str)
-    if parent is None:
-        return own
-    if parent not in mounts.covering:
-        mounts.covering[parent] = _latest_covering_mount(mounts, parent)
-    above = mounts.covering[parent]
-    return above if own is None or (above is not None and above[0] > own[0]) else own
+    pending = [path_str]
+    while (parent := _str_parent(pending[-1])) is not None and parent not in mounts.covering:
+        pending.append(parent)
+    latest = None if parent is None else mounts.covering[parent]
+    while pending:
+        location = pending.pop()
+        own = mounts.targets.get(location)
+        if own is not None and (latest is None or own[0] > latest[0]):
+            latest = own
+        if pending:
+            mounts.covering[location] = latest
+    return latest
 
 
 # LLM: 后发父覆盖压过旧子mount；只比较已保存的词法坐标，不能再resolve根或把骨架/symlink当新读源。

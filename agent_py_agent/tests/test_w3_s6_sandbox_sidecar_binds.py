@@ -201,3 +201,14 @@ def test_a_later_try_bind_parent_does_not_count_as_cover():
             "--ro-bind-try", "/data", "/data"]
     # 后发 try-bind 的源可能在 exec 前消失而被跳过，不能证明它覆盖了侧车；可写父目录下的侧车保留。
     assert sandbox._without_redundant_sidecar_mounts(argv) == argv
+
+
+def test_a_very_deep_path_resolves_its_mount_without_recursion():
+    deep = "/data" + "/d" * 1500
+    argv = ["bwrap", "--ro-bind", "/data", "/data", "--bind", deep, deep]
+    mounts = sandbox._mount_snapshot(argv)
+    assert sandbox._effective_mount(Path(deep + "/file"), mounts).writable
+    assert not sandbox._effective_mount(Path(deep).parent / "other", mounts).writable
+    # 后发的父目录挂载压过先发的深层挂载，与逐项比较的结论一致。
+    later = sandbox._mount_snapshot([*argv, "--ro-bind", "/data/d", "/data/d"])
+    assert not sandbox._effective_mount(Path(deep + "/file"), later).writable
