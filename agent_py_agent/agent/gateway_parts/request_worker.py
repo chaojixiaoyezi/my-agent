@@ -1559,11 +1559,15 @@ def _admit_and_submit(
         claim = claim_request(paths, request.path, admission_snapshot=request.payload)
         if claim is None:
             return "raced"
-        submit(claim, user_key, conversation_key)
+        try:
+            submit(claim, user_key, conversation_key)
+        except Exception:
+            _requeue_unsubmitted(paths, claim)
+            raise
         handed_off = True
     finally:
         if not handed_off:
-            # 移交前任何出口都归还名额。已认领请求由原恢复流程继续负责。
+            # 移交前任何出口都归还名额。
             admission.release(user_key, conversation_key=conversation_key)
             if reserved is not None:
 
@@ -1571,6 +1575,17 @@ def _admit_and_submit(
     # 认领成功但途中遇到投影锁或入箱账本忙：仍已移交，只供驻留派发窗口收缩。
     return "contended" if claims is not None and getattr(claim, "contended", False) else "claimed"
 
+
+
+# LLM: submit 抛错说明执行池没有收下（例如进程数到顶、起不来新线程），业务一步也没跑。处理租约跟着本进程走，进程活着它就不
+#   过期，恢复流程不会来接；不放回待办，用户的这条消息就永远停在 processing。沿原代次短事务回队，保留优先级与会话顺序。
+# 函数用途: 把已认领、但执行池没有收下的请求放回待办。
+def _requeue_unsubmitted(paths: GatewayPaths, claim: GatewayClaim) -> None:
+    transition = request_binding.GatewayActiveTurnTransition(claim.path, claim.request_id, claim.execution_attempt_id)
+    recovery.requeue_current_processing_request(
+        paths, claim, transition, not_before_at=time.time() + GATEWAY_LANE_DEFER_SECONDS, preserve_priority=True,
+        deferred_reason="executor_unavailable", preserve_pin_identity=True, lane_deferred=True,
+    )
 
 
 # LLM: 与 executor_overflow 计数同一口径：只有从未执行过、可以安全延后的新 ask 才算“新工作”；恢复、续跑、回队、
