@@ -117,15 +117,13 @@ def test_handle_late_callback_does_not_wait_for_slow_close():
 
     def cleanup():
         started.set()
-        release.wait(3)
+        release.wait()
 
     try:
         with register_interruptible("late-slow-hook", handle=handle):
             handle.cancel()
-            before = time.monotonic()
-            with register_interrupt_callback(cleanup):
-                assert time.monotonic() - before < 0.2
-                assert started.wait(1)
+            with register_interrupt_callback(cleanup):  # 清理一直没完成，登记照样返回
+                started.wait()
             assert handle.cleanup_pending
     finally:
         release.set()

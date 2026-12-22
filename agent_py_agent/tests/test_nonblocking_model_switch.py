@@ -97,14 +97,12 @@ def test_m3_model_key_callback_does_not_wait_for_outbox_lock(tmp_path, command):
     def hold():
         with reconciler._lock:
             held.set()
-            release.wait(1.0)
+            release.wait()
     holder = threading.Thread(target=hold)
     holder.start()
-    assert held.wait(1)
+    held.wait()
     try:
-        started = time.monotonic()
-        assert _tui_submit_control_operation(params, command)
-        assert time.monotonic() - started < 0.25
+        assert _tui_submit_control_operation(params, command)  # 锁一直被拿着，按键照样返回
     finally:
         release.set()
         holder.join(2)

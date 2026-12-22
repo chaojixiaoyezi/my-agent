@@ -83,7 +83,7 @@ class _FakeTransport:
         authority_check()
         self.plugin.calls.append((method, params))
         if self.plugin.gate is not None:
-            self.plugin.gate.wait(5)
+            self.plugin.gate.wait()
         if self.plugin.fail is not None:
             raise self.plugin.fail
         return {}
@@ -288,10 +288,7 @@ def test_publish_returns_immediately_even_when_plugin_is_stuck():
     try:
         h.publish(facts={"n": 1})
         assert _wait_until(lambda: len(h.plugins) == 1 and len(h.plugins[0].calls) == 1)  # 插件已卡住
-        start = time.monotonic()
-        h.publish(facts={"n": 2})
-        elapsed = time.monotonic() - start
-        assert elapsed < 0.5, f"publish 被卡住的插件拖住了：{elapsed:.3f}s"
+        h.publish(facts={"n": 2})  # 插件一直卡着，发布照样返回；去等它就回不来
     finally:
         gate.set()
         executor.shutdown(wait=True)

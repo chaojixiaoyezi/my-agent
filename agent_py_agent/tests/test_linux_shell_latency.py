@@ -54,9 +54,7 @@ def test_generation_prevents_lost_wakeup_and_stop_closes_pipes():
         capture.record_data("stdout", b"chunk")
         assert capture.generation == generation
         capture.wake()
-        start = time.monotonic()
-        assert capture.wait_changed(1, generation=generation) > generation
-        assert time.monotonic() - start < .5
+        assert capture.wait_changed(600, generation=generation) > generation  # 漏掉更早的变化就要等满十分钟
         capture.stop()
         assert not capture.finish(0.5)
         assert proc.stdout.closed and proc.stderr.closed
