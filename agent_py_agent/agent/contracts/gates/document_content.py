@@ -7,6 +7,7 @@ from typing import Any
 from xml.etree.ElementTree import ParseError
 from zipfile import BadZipFile
 
+from ...common.text_spans import html_elements, strip_tags
 from ...common.value_parsing import sequence_strings
 from ..artifact_structured_contracts import _normalized_markdown_heading
 from .models import GateFinding
@@ -281,9 +282,9 @@ def _markdown_facts(text: str) -> DocumentContentFacts:
 def _html_facts(text: str) -> DocumentContentFacts:
     plain = _strip_tags(text)
     heading_rows = [
-        (1, unescape(match.group(1)).strip())
-        for match in re.finditer(r"<h[1-6][^>]*>(.*?)</h[1-6]>", text, re.I | re.S)
-        if match.group(1).strip()
+        (1, unescape(heading.inner).strip())
+        for heading in html_elements(text, ("<h[1-6]", "</h[1-6]>"))
+        if heading.inner.strip()
     ]
     sections = [DocumentSection(heading, _html_section_body(text, heading), 1, 1) for _, heading in heading_rows]
     return DocumentContentFacts(
@@ -392,7 +393,7 @@ def _heading_text(line: str) -> str:
 
 
 def _strip_tags(value: str) -> str:
-    return unescape(re.sub(r"<[^>]+>", " ", value))
+    return unescape(strip_tags(value, " "))
 
 
 def _pdf_text(data: bytes) -> str:

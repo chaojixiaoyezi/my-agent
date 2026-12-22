@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..capability.persona_repository import PersonaRepository, PersonaRepositoryError
 from ..common import agent_time
+from ..common.text_spans import replace_spans
 from ..settings import AgentConfig
 from ..settings.defaults import context_window_or_default
 from ..user_space.approval_mode import is_permission_admin
@@ -1249,7 +1250,7 @@ def _render_persona_sections(snapshots: dict, persona_epoch: int | None = None) 
 def _strip_injection_comments(text: str) -> str:
     """注入系统提示词前剥离 HTML 注释：注释供维护者查看，Read 原文件时仍可见。
     让人格/记忆模板里的引导注释零 token——模板可带丰富填写提示,却不占每轮上下文。"""
-    stripped = _HTML_COMMENT_RE.sub("", text)
+    stripped = replace_spans(_HTML_COMMENT_RE, "-->", "", text)
     stripped = _MULTI_NEWLINE_RE.sub("\n\n", stripped)  # 注释删掉后收敛多余空行
     return stripped.strip("\n")
 
