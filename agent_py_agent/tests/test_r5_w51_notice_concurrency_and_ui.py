@@ -36,6 +36,7 @@ from agent_py_agent.cli.chat_parts.tui_threading import (
 from agent_py_agent.cli.chat_parts.tui_view_model import TuiSyncObservation
 from agent_py_agent.tests import test_architecture_guardrails as guardrails
 from agent_py_agent.tests import test_gateway_delegated_scope_contract as gateway_case
+from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
 from agent_py_agent.tests.test_r4_parked_binding_delivery import (
     _begin as _begin_scoped,
 )
@@ -52,6 +53,12 @@ from agent_py_agent.tests.test_takeover_p1_notice_wire import (
 from agent_py_agent.tests.test_takeover_p1_notice_wire import gateway as gateway
 
 
+def _idling(parked):
+    """已读完首页、正等变化或到期的停泊连接数。首页还没读完时到期走的是另一条路，要先等到这里再推进时钟。"""
+    with parked._lock:
+        return sum(getattr(row.watch, "_watch", None) is not None for row in parked._waiting.values())
+
+
 def test_read_view_60_concurrent_owner_reads_scale_and_preserve_single_flight_and_c20():
     """60 路并发 _CurrentRead 按有界工位并行提速，同 scope 单飞与 C20 watch_complete_after 不变。"""
     view = ReadView("conversation_status", refresh_interval_seconds=60.0, max_workers=8)
@@ -61,24 +68,23 @@ def test_read_view_60_concurrent_owner_reads_scale_and_preserve_single_flight_an
     peak = [0]
     lock = threading.Lock()
     worker_names: set[str] = set()
+    # 前 56 次每 8 个必须同时在场才放行：串行或工位不足 8 个就永远凑不齐，不靠总耗时推断并行。
+    together = threading.Barrier(8)
 
     def build_notice(index: int):
         with lock:
             active[0] += 1
             peak[0] = max(peak[0], active[0])
             worker_names.add(threading.current_thread().name)
-        time.sleep(0.025)
+        if index < 56:
+            together.wait()
         with lock:
             active[0] -= 1
         return index
 
-    started = time.monotonic()
     futures = [view.submit_owner_read(f"owner-{idx}", partial(build_notice, idx)) for idx in range(60)]
-    results = [future.result(timeout=5) for future in futures]
-    elapsed = time.monotonic() - started
-    assert results == list(range(60))
-    assert 4 <= peak[0] <= 8, f"应并发执行且不越过 max_workers=8，实测峰值 {peak[0]}"
-    assert elapsed < 0.9, f"60×25ms 并行构建应远低于 1.5s 串行时间，实际 {elapsed:.3f}s"
+    assert [future.result() for future in futures] == list(range(60))
+    assert peak[0] == 8, f"应 8 路并发且不越过 max_workers=8，实测峰值 {peak[0]}"
     assert all(name.startswith("read-view-conversation_status-") for name in worker_names)
 
     # 验证同一 _Scope 严格单飞 + C20 watch_complete_after 正确触发。
@@ -180,7 +186,7 @@ def test_notice_page_idle_long_poll_timeout_reuses_snapshot_without_second_read(
 
 @pytest.mark.parametrize("trigger", ["new_message", "thread_rebind", "write_watermark", "uncertain_stamp"])
 def test_notice_page_long_poll_falls_back_to_full_read_when_invariant_changes_or_uncertain(
-    gateway, monkeypatch, trigger,
+    gateway, monkeypatch, trigger, request,
 ):
     """任何新事件、线程换绑、写水位推进或 stamp 不确定时，绝不误复用旧快照，必须回退完整读取。"""
     server, agent, client = gateway
@@ -229,6 +235,7 @@ def test_notice_page_long_poll_falls_back_to_full_read_when_invariant_changes_or
         eventually(lambda: server.server._deferred.counts() == (0, 0))
         return
 
+    product_clock = request.getfixturevalue("product_clock")
     with ExitStack() as stack:
         conn = begin(
             server,
@@ -239,7 +246,7 @@ def test_notice_page_long_poll_falls_back_to_full_read_when_invariant_changes_or
             cursor=seed["cursor"],
             stream=seed["event_stream_id"],
         )
-        eventually(lambda: server.server._deferred.counts() == (1, 0) and calls[0] == 1)
+        eventually(lambda: _idling(server.server._deferred) == 1 and calls[0] == 1)
         if trigger == "new_message":
             msg = append(agent, thread, "new-notice-during-wait")
         elif trigger == "thread_rebind":
@@ -253,6 +260,7 @@ def test_notice_page_long_poll_falls_back_to_full_read_when_invariant_changes_or
             )
             conversation_status_view.note_conversation_status_write(server.paths, scope, reference="manual-bump")
 
+        product_clock.now += 0.7  # 变化先发生，长询随后才到期
         status, result = finish(conn)
 
     assert status == 200
@@ -269,7 +277,7 @@ def test_notice_page_long_poll_falls_back_to_full_read_when_invariant_changes_or
     eventually(lambda: server.server._deferred.counts() == (0, 0))
 
 
-def test_notice_page_idle_reuse_still_enforces_private_revocation_on_expiry(tmp_path, monkeypatch):
+def test_notice_page_idle_reuse_still_enforces_private_revocation_on_expiry(tmp_path, monkeypatch, product_clock):
     """空长询期间外部解除管理员身份绑定，到期发送前仍严格拦截并返回 403。"""
     with gateway_case._gateway(tmp_path, monkeypatch, scoped=True) as (server, agent, _):
         home = agent.home_paths.root
@@ -309,9 +317,10 @@ def test_notice_page_idle_reuse_still_enforces_private_revocation_on_expiry(tmp_
                 user="alice",
                 conversation="revoke-idle",
             )
-            eventually(lambda: server.server._deferred.counts() == (1, 0))
+            eventually(lambda: _idling(server.server._deferred) == 1)
             assert remove_admin_channel_identity(home, "feishu", "alice")
-            code, denied = fut.result(timeout=6)
+            product_clock.now += 0.5  # 先解除身份，长询随后才到期
+            code, denied = fut.result()
         assert code == 403 and denied["error_code"] == "NOTICE_WAIT_OWNER_UNAVAILABLE"
         eventually(lambda: server.server._deferred.counts() == (0, 0))
 
@@ -347,7 +356,7 @@ def test_notice_page_expiry_reuse_offloads_path_stat_off_source_deadline_caller(
     def slow_reuse_check() -> bool:
         check_threads.append(threading.current_thread().name)
         check_entered.set()
-        assert check_release.wait(5)
+        check_release.wait()
         return http_handlers._capture_notice_path_stamps((probe_file,)) == initial_stamps
 
     def build_page(_owner, _version):
@@ -388,24 +397,23 @@ def test_notice_page_expiry_reuse_offloads_path_stat_off_source_deadline_caller(
         hub=None,
     )
     delivery.start(lambda _future: wakes.release())
-    assert wakes.acquire(timeout=3)
+    wakes.acquire()
     assert delivery.changed({}) is False
     assert build_calls[0] == 1
 
     caller_thread = threading.current_thread().name
     started = time.monotonic()
     try:
+        # 慢检查一直卡着，调用照样返回：它若在本线程里做，这里就回不来。
         next_deadline = delivery.source_deadline(started)
-        elapsed = time.monotonic() - started
         assert next_deadline == pytest.approx(started + 2.0)
-        assert elapsed < 0.08, f"source_deadline 不得阻塞在 reactor 线程，实际耗时 {elapsed * 1000:.1f}ms"
-        assert check_entered.wait(3), "慢路径 reuse_check 应在后台 ReadView 工位开始执行"
+        check_entered.wait()
         assert check_threads and check_threads[0] != caller_thread
         assert check_threads[0].startswith("read-view-conversation_status-")
     finally:
         check_release.set()
 
-    assert wakes.acquire(timeout=3)
+    wakes.acquire()
     assert delivery.changed({}) is True
     code, page = delivery.response(scope)
     assert code == 200 and isinstance(page, NoticePage)
@@ -414,7 +422,7 @@ def test_notice_page_expiry_reuse_offloads_path_stat_off_source_deadline_caller(
     assert build_calls[0] == 1, f"未变空长询复用应保持 1 次构建，实际 {build_calls[0]} 次"
 
 
-def test_notice_page_slow_expiry_stat_does_not_stall_shared_reactor_for_other_owner(tmp_path, monkeypatch):
+def test_notice_page_slow_expiry_stat_does_not_stall_shared_reactor_for_other_owner(tmp_path, monkeypatch, product_clock):
     """ASTRA-A03 实连交错回归：owner A 到期路径 stat 慢阻塞期间，健康 owner B 仍按预算送出、复用并回收。"""
     monkeypatch.setattr(
         gateway_case,
@@ -496,7 +504,7 @@ def test_notice_page_slow_expiry_stat_does_not_stall_shared_reactor_for_other_ow
                 if hit == 3:
                     slow_stat_threads.append(threading.current_thread().name)
                     a_stat_entered.set()
-                    assert a_stat_release.wait(10)
+                    a_stat_release.wait()
             return original_stamp(path)
 
         monkeypatch.setattr(http_handlers, "_notice_path_stamp", controlled_path_stamp)
@@ -520,7 +528,9 @@ def test_notice_page_slow_expiry_stat_does_not_stall_shared_reactor_for_other_ow
         parked = server.server._deferred
         conn_a = _begin_scoped(stack, server, agent, "/client/notices", "alice", "feishu", "conv-a", wait_a)
         try:
-            assert a_stat_entered.wait(5), "owner A 到期复用检查未触发慢路径 stat"
+            eventually(lambda: _idling(parked) == 1)
+            product_clock.now += 0.2  # A 读完首页、停下来等之后才到期，到期检查卡在慢路径 stat 上
+            a_stat_entered.wait()
             assert slow_stat_threads == [slow_stat_threads[0]]
             assert slow_stat_threads[0].startswith(("read-view-notice_page-", "read-view-conversation_status-")), slow_stat_threads
             assert "parked" not in slow_stat_threads[0]
@@ -532,14 +542,13 @@ def test_notice_page_slow_expiry_stat_does_not_stall_shared_reactor_for_other_ow
             eventually(lambda: parked.counts() == (1, 0))
 
             before_b_reads = read_calls["conv-b"]
-            started_b = time.monotonic()
             conn_b = _begin_scoped(stack, server, agent, "/client/notices", "bob", "feishu", "conv-b", wait_b)
+            eventually(lambda: _idling(parked) == 1)  # B 真的停下来等了，A 卡在到期检查里不算
+            product_clock.now += 0.2
             code_b, res_b = _end_scoped(conn_b)
-            elapsed_b = time.monotonic() - started_b
             assert not a_stat_release.is_set(), "健康 owner B 必须在 owner A 慢 stat 释放前按预算完成"
             assert code_b == 200 and res_b["ok"] is True and res_b["thread_id"] == thread_b
             assert read_calls["conv-b"] - before_b_reads == 1, "健康 owner B 也应命中 1 次读取的空长询快照复用"
-            assert 0.10 <= elapsed_b < 1.2, f"owner B 应真实停泊后按预算送出，实际 {elapsed_b:.3f}s"
             eventually(lambda: parked.counts() == (1, 0))
         finally:
             a_stat_release.set()
