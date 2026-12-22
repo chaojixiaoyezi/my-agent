@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -851,6 +852,37 @@ def test_store_snapshot_open_to_fstat_atomic_replace_retries_transient_race(tmp_
     with pytest.raises(fs.NoFollowPathError) as caught:
         read_atomic_store_bytes(store)
     assert caught.value.transient_open_race is False and len(hard_calls) == 1
+
+
+# LLM: 连续两次替换时 Linux 会立即复用刚释放的 inode 编号，当前文件也可能正被再次替换（链接数又是 0），两种都是正常换代。
+#   12-22 实测两处后果：监控那一轮直接失败（SCHEDULER_STORE_UNREADABLE）；刚提交的飞书消息查结果得到 403，答复不再送达。
+# 函数用途: 验证调度账本和请求记录的读取都把连续替换当作竞争重读，而不是当成可疑文件。
+@pytest.mark.parametrize("links", (1, 0), ids=("inode_number_reused", "being_replaced_again"))
+def test_two_quick_replacements_are_read_again_and_not_refused(tmp_path, monkeypatch, links):
+    from agent_py_agent.agent.common import nofollow_fs as fs
+    from agent_py_agent.agent.gateway_parts.io import read_json_snapshot
+    from agent_py_agent.agent.scheduler.store_snapshot import read_atomic_store_bytes
+
+    if not fs._supports_dir_fd():
+        pytest.skip("只有逐段打开的平台会看到链接数为 0 的旧文件")
+    monkeypatch.setattr(fs, "_supports_dir_fd", lambda: True)
+    store, original, seen = tmp_path / "store.json", os.stat, []
+    store.write_bytes(b'{"v":2}')
+
+    def while_replaced(name, *args, **kwargs):
+        info = original(name, *args, **kwargs)
+        if name != "store.json" or len(seen) == 2:
+            return info
+        seen.append(name)
+        fields = list(info[:10])
+        fields[stat.ST_NLINK] = 0 if len(seen) == 1 else links
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(os, "stat", while_replaced)
+    assert read_atomic_store_bytes(store) == b'{"v":2}' and len(seen) == 2
+    seen.clear()
+    report = read_json_snapshot(store)
+    assert (report.payload, report.load_error, len(seen)) == ({"v": 2}, None, 2)
 
 
 # LLM: 保留小文件追加、跨4KiB和首部改写加追加覆盖，用真实索引解码代替已删除全集helper。
