@@ -13,6 +13,10 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.runtime_db.recovery_guard import request_runtime_db_recovery
 from agent_py_agent.agent.scheduler.repository import SchedulerRepository
 from agent_py_agent.agent.scheduler.service import SchedulerService
+from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
+
+# 一拍跑完整轮才谈得上“空转证据”。prepare_tick_slice 每拍最多 75 毫秒，按逻辑钟算，盘慢时几次落盘用不完它。
+pytestmark = pytest.mark.usefixtures("product_clock")
 
 
 def _make_owner_scheduler(owner_dir: Path, *, provider: str, kind: str, owner_id: str, jobs: dict):
