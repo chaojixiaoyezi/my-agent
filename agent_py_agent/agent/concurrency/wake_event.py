@@ -25,9 +25,9 @@ def _call_wake(wake: Callable[[], None]) -> None:
 class WakeableEvent(threading.Event):
     # LLM: 只建锁与订阅表，不起线程。
     # 函数用途: 建立未置位的事件与空订阅表。
-    def __init__(self) -> None:
+    def __init__(self, lock=None) -> None:
         super().__init__()
-        self._wake_lock = threading.Lock()
+        self._wake_lock = threading.Lock() if lock is None else lock
         self._wakes: dict[object, Callable[[], None]] = {}
 
     # LLM: 返回的退订函数可重复调用；已置位时立即在锁外回调一次且不登记。
