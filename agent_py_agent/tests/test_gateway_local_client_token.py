@@ -93,9 +93,10 @@ def test_read_corrupt_has_separate_reason_and_never_echoes(tmp_path, content):
     with pytest.raises(LocalClientCredentialError) as caught:
         load_local_client_credential(tmp_path)
     assert caught.value.reason_code == "LOCAL_CLIENT_CREDENTIAL_INVALID"
-    with pytest.raises(LocalClientCredentialError):
-        ensure_local_client_credential(tmp_path)
-    assert path.read_bytes() == content
+    assert path.read_bytes() == content, "客户端只读，不能替宿主换凭据"
+    token = ensure_local_client_credential(tmp_path)
+    assert load_local_client_credential(tmp_path) == token == ensure_local_client_credential(tmp_path)
+    assert path.stat().st_mode & 0o777 == 0o600
 
 
 def test_read_rejects_symlink(tmp_path):
@@ -172,7 +173,7 @@ def test_start_hook_uses_canonical_root_and_restart_does_not_delete(tmp_path, mo
 
 
 @pytest.mark.parametrize("damage,expected_reason", [
-    ("corrupt", "LOCAL_CLIENT_CREDENTIAL_INVALID"),
+    ("symlink", "LOCAL_CLIENT_CREDENTIAL_INVALID"),
     ("file_mode", "LOCAL_CLIENT_CREDENTIAL_PERMISSIONS"),
     ("dir_mode", "LOCAL_CLIENT_CREDENTIAL_PERMISSIONS"),
 ])
@@ -181,8 +182,9 @@ def test_unavailable_credential_refuses_start_with_reason_without_rotation(tmp_p
     root = tmp_path / "data-root"
     ensure_local_client_credential(root)
     path = _credential_path(root)
-    if damage == "corrupt":
-        path.write_bytes(b"not-a-credential")
+    if damage == "symlink":
+        path.replace(tmp_path / "elsewhere")
+        path.symlink_to(tmp_path / "elsewhere")
     elif damage == "file_mode":
         path.chmod(0o644)
     else:
@@ -296,3 +298,23 @@ def test_ensure_rejects_secrets_directory_symlink_without_writing(tmp_path):
     assert list(outside.iterdir()) == []
     assert caught is not None
     assert caught.reason_code == "LOCAL_CLIENT_CREDENTIAL_INVALID"
+
+
+@pytest.mark.parametrize("content", [b"", b"half-of-a-token"])
+def test_a_damaged_credential_is_replaced_at_start_and_running_clients_go_on(tmp_path, content):
+    """断电后凭据文件可能是空的或半截：谁都用不了它，服务换一份新的照常启动，已经开着的客户端下一次发送就用新的。"""
+    from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientCredentials
+
+    root = tmp_path / "data-root"
+    old = ensure_local_client_credential(root)
+    client = GatewayClientCredentials(root)
+    assert client.headers() == {"X-Gateway-Token": old}
+    _credential_path(root).write_bytes(content)
+    server = GatewayHTTPServer(0, gateway_paths_from_root(tmp_path / "queue"),
+                               params=GatewayHTTPServerParams(agent=_agent(root)))
+    server.start()
+    try:
+        new = load_local_client_credential(root)
+        assert new != old and client.headers() == {"X-Gateway-Token": new}
+    finally:
+        server.stop()

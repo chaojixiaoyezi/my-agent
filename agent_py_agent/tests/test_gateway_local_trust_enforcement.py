@@ -128,15 +128,16 @@ def test_enforced_startup_refuses_when_credential_cannot_be_created(tmp_path):
 
 
 @pytest.mark.parametrize("damage,expected_reason", [
-    ("corrupt", "LOCAL_CLIENT_CREDENTIAL_INVALID"),
+    ("symlink", "LOCAL_CLIENT_CREDENTIAL_INVALID"),
     ("file_mode", "LOCAL_CLIENT_CREDENTIAL_PERMISSIONS"),
 ])
 def test_enforced_startup_refuses_unusable_credential(tmp_path, damage, expected_reason):
     root = tmp_path / "data-root"
     ensure_local_client_credential(root)
     path = local_client_credential_path(root)
-    if damage == "corrupt":
-        path.write_bytes(b"not-a-credential")
+    if damage == "symlink":
+        path.replace(tmp_path / "elsewhere")
+        path.symlink_to(tmp_path / "elsewhere")
     else:
         path.chmod(0o644)
     before = (path.read_bytes(), path.stat().st_mtime_ns)
@@ -146,7 +147,7 @@ def test_enforced_startup_refuses_unusable_credential(tmp_path, damage, expected
         server.start()
     assert caught.value.reason_code == expected_reason
     server.stop()
-    # 坏文件/坏权限不被覆盖、不轮换。
+    # 链接和坏权限不被覆盖、不轮换。
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
 
 
@@ -441,7 +442,7 @@ def test_gateway_run_preflight_generates_missing_credential_and_reaches_setup(tm
 
 
 def test_gateway_run_preflight_refuses_even_with_configured_token(tmp_path, monkeypatch):
-    # g2bf2 用例 2：配了 gateway_auth_token + 本机凭据坏 → 预检仍必须拒绝（exit 2，setup 不被调用）。
+    # g2bf2 用例 2：配了 gateway_auth_token + 本机凭据权限不对 → 预检仍必须拒绝（exit 2，setup 不被调用）。
     # 旧实现用客户端只读逻辑，配了 token 就完全不读本机凭据，这里会错误放行。
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.cli import gateway_process
@@ -449,7 +450,7 @@ def test_gateway_run_preflight_refuses_even_with_configured_token(tmp_path, monk
     root = tmp_path / "data-root"
     root.mkdir()
     ensure_local_client_credential(root)
-    local_client_credential_path(root).write_bytes(b"not-a-credential")
+    local_client_credential_path(root).chmod(0o644)
     calls = {"setup": 0}
     agent = SimpleNamespace(config=SimpleNamespace(gateway_require_local_credential=True, gateway_auth_token="deploy-token"),
                             home_paths=SimpleNamespace(root=root, owner_home_dir=root / "owners" / "local" / "main"))
