@@ -946,6 +946,7 @@ agent_py_agent/
 |   |   |-- build_identity.py                      # 构建身份指纹与环境元数据生成
 |   |   |-- capacity_profile.py                    # S0-3 宿主容量画像（CPU/内存/NOFILE）、NOFILE 提升与 §2.2 派生值
 |   |   |-- fd_wait.py                             # S0-2 无 FD 编号上限的就绪等待（poll），替换 select.select
+|   |   |-- regex_process.py                       # 外来正则（模型给的）在可结束的子进程里执行，不进网关的 re 引擎
 |   |   |-- runtime_manifest.py                    # S0-1/S0-4 运行时清单、SQLite WAL-reset 与关文件丢锁告警、free-threaded 追踪护栏
 |   |   `-- sqlite_repair.py                       # 随包 SQLite 修复模块没有生效时拒绝启动
 |   |-- conversation/

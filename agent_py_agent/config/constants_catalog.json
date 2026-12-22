@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2158,
+  "count": 2159,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -13522,6 +13522,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "文件搜索允许处理的单行最大字节数。"
+    },
+    {
+      "name": "_SEARCH_READ_CHUNK",
+      "file": "agent_py_agent/agent/tooling/_filesystem_search.py",
+      "value": 65536,
+      "unit": "",
+      "category": "其它",
+      "description": "每次读文件的大小，也是一批交给正则子进程的正文大小。"
     },
     {
       "name": "_SEARCH_READ_MAX_BYTES",
