@@ -52,7 +52,7 @@ from .feishu_media import (
     stream_multipart,
 )
 from .feishu_observations import FeishuObservationMixin
-from .feishu_receipt_policy import FEISHU_NATIVE_WINDOW_SECONDS
+from .feishu_receipt_policy import FEISHU_REPLAY_WINDOW_SECONDS
 from .feishu_receipt_policy import recipient_rejection as _recipient_rejection
 from .feishu_render import build_outbound_payload, split_message, strip_markdown_to_plain_text
 from .feishu_typing import FeishuTypingMixin
@@ -1396,7 +1396,7 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
     # 字段用途: 向统一通道注册表声明 provider 原生幂等能力。
     provider_idempotent_delivery = True
     provider_delivery_queryable = False
-    provider_idempotency_window_seconds = FEISHU_NATIVE_WINDOW_SECONDS
+    provider_idempotency_window_seconds = FEISHU_REPLAY_WINDOW_SECONDS
 
     adapter_name = "feishu"
     supports_edit_progress = True

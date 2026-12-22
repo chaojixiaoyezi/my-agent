@@ -155,7 +155,7 @@ def test_same_owner_sessions_keep_explicit_target_and_reject_changed_binding(tmp
     assert len(sent) == 2
 
 
-@pytest.mark.parametrize('moment,allowed', [(1001, True), (4599.99, True), (4600, False), (999, False)])
+@pytest.mark.parametrize('moment,allowed', [(1001, True), (3999.99, True), (4000, False), (999, False)])
 def test_message_tool_and_normal_reply_use_identical_window(tmp_path, monkeypatch, moment, allowed):
     from agent_py_agent.agent.delivery import registry as registry_module
 

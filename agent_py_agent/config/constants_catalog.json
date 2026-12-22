@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2157,
+  "count": 2158,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -298,6 +298,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "飞书原生消息去重窗；运输和只读取证用同一声明。"
+    },
+    {
+      "name": "FEISHU_REPLAY_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/adapter/feishu_receipt_policy.py",
+      "value": 3000.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 飞书文档给出的去重窗是 3600 秒；负责人 2026-12-22 定下 50 分钟（3000 秒）为重发上限。"
     },
     {
       "name": "MAX_MESSAGE_CHARS",

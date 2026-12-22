@@ -15,9 +15,13 @@ from agent_py_agent.agent.adapter.delivery import (
     GatewayReplyDeliveryStore,
     GatewayReplyDeliveryWorker,
     PendingGatewayReply,
+    deliver_host_envelope,
 )
 from agent_py_agent.agent.adapter.feishu import FeishuAdapter
 from agent_py_agent.agent.adapter.manager import _gateway_delivery_key
+from agent_py_agent.agent.conversation.channels import DeliveryContext, ReplyEnvelope
+from agent_py_agent.agent.delivery.registry import ChannelAdapterRegistry
+from agent_py_agent.agent.delivery.service import DeliveryService
 from agent_py_agent.agent.gateway_parts import daemon_metadata
 
 
@@ -147,6 +151,36 @@ def test_dead_dispatch_replays_same_provider_key_once(tmp_path, world, stage):
     assert len(provider.messages) == 1
     assert provider.attempts[0] == provider.attempts[1]
     assert second.store.terminal_receipt("req-resume")["claim_epoch"] == 2
+
+
+@pytest.mark.parametrize(("minutes", "again"), [(1, True), (49, True), (51, False)])
+def test_a_host_message_cut_off_in_flight_goes_out_again_with_the_same_key(tmp_path, world, minutes, again):
+    """发送途中进程没了：不等租约到期，50 分钟内用同一投递键把同一内容再发一次；过了就不再发。"""
+    registry = ChannelAdapterRegistry()
+    registry.register_adapter("feishu", SimpleNamespace(
+        provider_idempotent_delivery=True, send_message=lambda *_: True,
+        provider_idempotency_window_seconds=FeishuAdapter.provider_idempotency_window_seconds))
+    keys = []
+
+    def deliver(send):
+        def dispatch():
+            keys.append(store.pending()[0].dispatch["message_key"])
+            return send()
+        store = GatewayReplyDeliveryStore(tmp_path)
+        return deliver_host_envelope(
+            DeliveryService(registry), store,
+            DeliveryContext("feishu", "ou_fixture", mode="proactive", idempotency_key="background-wake:wake-1"),
+            ReplyEnvelope(content="该开会了。"), send_prepared=dispatch)
+
+    def crash():
+        raise _Crash()
+
+    with pytest.raises(_Crash):
+        deliver(crash)
+    world.update(now=1000.0 + minutes * 60, live=False)
+    receipt = deliver(lambda: SimpleNamespace(delivery_status="sent"))
+    assert receipt.delivery_status == ("sent" if again else "unknown")
+    assert len(keys) == (2 if again else 1) and len(set(keys)) == 1
 
 
 @pytest.mark.parametrize("stage", ["before_accept", "after_accept"])
@@ -280,7 +314,8 @@ def test_channel_recovery_capabilities_are_explicit_and_windowed():
     assert getattr(BaseChannelAdapter, "provider_delivery_queryable", None) is False
     assert FeishuAdapter.provider_idempotent_delivery is True
     assert getattr(FeishuAdapter, "provider_delivery_queryable", None) is False
-    assert getattr(FeishuAdapter, "provider_idempotency_window_seconds", None) == 3600.0
+    # 飞书的去重窗是一小时；重发在 50 分钟时就停。
+    assert getattr(FeishuAdapter, "provider_idempotency_window_seconds", None) == 3000.0
 
 
 @pytest.mark.parametrize("stage", ["before_accept", "after_accept"])

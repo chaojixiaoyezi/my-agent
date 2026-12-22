@@ -461,7 +461,98 @@ def _recovery_transition(repository, store, run, current):
             return _resolve_expired_claim(run, current)
         result = SchedulerRunFinish(status=status, error_code=code, error_message=_UNSTARTED_MESSAGE, now=current)
         return _terminal_run_payload(run, result, now=current)
-    return _resolve_expired_claim(run, current)
+    resolved = _resolve_expired_claim(run, current)
+    if resolved is not None and resolved["status"] == "unknown":
+        return resolve_dead_round(repository, store, run, now=current)
+    return resolved
+
+
+# LLM: 交接资格沿用普通重启的口径（_restart_handoff_run_safe）；效果只认执行账：启动过又没有回执的操作、未稳定的资源仍是未知，
+#   声明只读的脚本没有外部效果，按失败结清后可以再跑。有回执的操作必须在本轮工具索引里有准确记录，下一次执行才看得到它们。
+#   执行账正忙时抛 SchedulerStoreBusyError，由调度阶段按原退避再看，不据此下结论。
+# 函数用途: 原进程已证实死亡的已开工轮次怎么收：原轮回到队列重来、按已有记录结束，或者结果未知。
+def resolve_dead_round(repository, store, run, *, now: float) -> dict:
+    from ..runtime_db.recovery_guard import (
+        RUNTIME_WRITE_BUSY_TIMEOUT_MS,
+        is_transient_sqlite_busy_error,
+    )
+    from ..runtime_db.repository import RuntimeRepository
+    from ..runtime_db.schema import runtime_db_path
+    from .monitor_attention import ROUND_CUT_OFF_REASON
+    from .repository import (
+        SchedulerRunFinish,
+        SchedulerStoreBusyError,
+        _queued_after_dead_runner,
+        _terminal_run_payload,
+        _unknown_after_dead_runner,
+    )
+
+    unknown = _unknown_after_dead_runner(run, now=now)
+    home = _repository_owner_home(repository)
+    # 原口径不交接正在跑的脚本轮；这里由下面的执行账逐项核对，所以只取其余条件。
+    if (home is None or not runtime_db_path(home).is_file()
+            or not repository._restart_handoff_run_safe(store, {**run, "status": "claimed"})):
+        return unknown
+    run_id = run["run_id"]
+    try:
+        script = _interrupted_read_only_script(home, run)
+        repo = RuntimeRepository(runtime_db_path(home), existing_only=True,
+                                 existing_write_busy_timeout_ms=RUNTIME_WRITE_BUSY_TIMEOUT_MS)
+        finished = repo.finished_round_operations(run_id, interrupted_read_only=script)
+        result = repo.recover_recorded_active_turn_attempt(
+            task_id=run_id, run_id=run_id, operator="scheduler-dead-round",
+            recorded_operation_facts=finished if script or not finished else _next_attempt_records(repository, run_id))
+        uncertain = (result["status"] not in {"recovered", "not_required", "absent"}
+                     or result["status"] != "absent" and repo.attempt_has_uncertain_operation_effects(result["attempt_id"]))
+    except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
+        if isinstance(exc, BlockingIOError) or is_transient_sqlite_busy_error(exc):
+            raise SchedulerStoreBusyError(
+                "执行账正忙，这一轮的去留下一拍再看。", error_code="SCHEDULER_STORE_BUSY",
+                details={"lock_kind": "runtime_db_sqlite", "effect_outcome": "not_started",
+                         "next_action": "保留原运行记录，执行账可读后重新核对。"}) from exc
+        # 账坏了就证明不了没有效果：这一轮照结果未知收口，不挡住本户其它轮次。
+        logging.getLogger(__name__).warning("SCHEDULER_DEAD_ROUND_UNREADABLE run=%s error_type=%s", run_id, type(exc).__name__)
+        return unknown
+    if result.get("reason") == "operation_record_incomplete":
+        # 做完的工具带不进下一次执行：重来就可能再做一遍，所以按已记录的事实结束，并告诉创建人一句。
+        done = "、".join(sorted({row["operation_type"] for row in finished.values()}))
+        return _terminal_run_payload(repository._with_notice_outcomes(store["jobs"], run), SchedulerRunFinish(
+            status="done", delivery_status="suppressed", delivery_reason=ROUND_CUT_OFF_REASON, reexecutable=False,
+            response=f"服务重启打断了这一轮。打断前已经做完 {done}，没做完的部分不会补做", now=now), now=now)
+    if uncertain:
+        return unknown
+    again = _queued_after_dead_runner(run, now=now)
+    if (run.get("pre_script_observation") or {}).get("status") == "started":
+        # 先跑脚本没有启动过、或只读：重来时从脚本开始。
+        del again["pre_script_observation"]
+    return again
+
+
+def _interrupted_read_only_script(home, run) -> str:
+    """执行中被打断、并且声明只读的脚本操作名；没有这样的脚本时是空串。"""
+    from ..assets.script_effects import script_effects
+    from ..assets.script_store import ScriptStore
+
+    target = run.get("target_start") or {}
+    if target.get("phase") == "started":
+        return target["operation"] if target["effects"] == "read_only" else ""
+    if (run.get("pre_script_observation") or {}).get("status") != "started":
+        return ""
+    return "scripts" if script_effects(ScriptStore(home).get_script(run["pre_script"])) == "read_only" else ""
+
+
+def _next_attempt_records(repository, run_id) -> dict:
+    """本轮工具索引里下一次执行会带给模型的操作（与 conversation.runtime 的续跑携带读同一份索引）。"""
+    from pathlib import Path
+
+    from ..memory_archive.compact_tool_output_refs import carried_tool_call_records
+
+    link = repository.conversation_store.tasks.load(run_id) if repository.conversation_store is not None else None
+    if link is None or not link.task_path:
+        return {}
+    return {row["operation_id"]: {"status": row["tool_operation_status"], "operation_type": row["tool"]}
+            for row in carried_tool_call_records(Path(link.task_path) / "work", {"conversation_request_id": run_id})
+            if "operation_id" in row}
 
 
 def _record_unstarted(repository, store, run, terminal, late_ids):
@@ -497,7 +588,7 @@ def _observe_recovery(repository, observation, key, current, *, failure=None):
         observation.late_ids = set()
         observation.records = [settle_dead_run(repository, store, run, current=current, terminal_by_run={},
                                                late_ids=observation.late_ids)]
-    elif resolved["status"] in ("skipped", "cancelled", "failed"):
+    elif resolved["status"] in ("skipped", "cancelled", "failed", "done"):
         observation.late_ids = set()
         observation.records = [_record_unstarted(repository, store, run, resolved, observation.late_ids)]
     else:

@@ -502,7 +502,8 @@ class WakeStore:
                 return data
             metadata = dict(signal.metadata or {})
             existing = metadata.get("owner_delivery")
-            if isinstance(existing, dict):
+            # 外发前存下的那份（投递状态为空）由发送之后带回执的那份接替；其它冻结值不可覆盖。
+            if isinstance(existing, dict) and existing.get("last_delivery_status") != "":
                 cached = signal
                 return data
             metadata["owner_delivery"] = dict(delivery)

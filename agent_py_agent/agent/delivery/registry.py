@@ -480,7 +480,7 @@ def build_default_channel_registry(
     runtime_health_provider: RuntimeHealthProvider | None = None,
 ) -> ChannelAdapterRegistry:
     from ..adapter.feishu_media import MAX_FILE_BYTES, MAX_IMAGE_BYTES
-    from ..adapter.feishu_receipt_policy import FEISHU_NATIVE_WINDOW_SECONDS
+    from ..adapter.feishu_receipt_policy import FEISHU_REPLAY_WINDOW_SECONDS
     from ..user_space.home_layout import resolve_my_agent_home
     from ..user_space.home_root import configured_home_root
     from ..user_space.owner_resolver import owner_identity_from_config, resolve_owner_home
@@ -503,7 +503,7 @@ def build_default_channel_registry(
             frozen_attachment_content=True,
             max_file_bytes=MAX_FILE_BYTES,
             max_image_bytes=MAX_IMAGE_BYTES,
-            provider_idempotency_window_seconds=FEISHU_NATIVE_WINDOW_SECONDS,
+            provider_idempotency_window_seconds=FEISHU_REPLAY_WINDOW_SECONDS,
             component_receipts=True,
             reply_policy=True,
             urgent=URGENT_KINDS,
@@ -519,7 +519,7 @@ def build_default_channel_registry(
                 reply=False,
                 proactive=True,
                 provider_idempotency=True,
-                provider_idempotency_window_seconds=FEISHU_NATIVE_WINDOW_SECONDS,
+                provider_idempotency_window_seconds=FEISHU_REPLAY_WINDOW_SECONDS,
                 component_receipts=True,
                 urgent=URGENT_KINDS,
             ),
