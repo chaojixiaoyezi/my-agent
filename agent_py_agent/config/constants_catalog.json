@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2166,
+  "count": 2167,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7098,6 +7098,14 @@
       "unit": "个文件",
       "category": "上限预算",
       "description": "每次增量恢复历史索引可访问的分段文件数上限。"
+    },
+    {
+      "name": "GATEWAY_RECORD_MAX_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/gateway_state_bounds.py",
+      "value": 1048576,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "一条请求记录改写前允许读回的最大字节数，超过就不再改写。"
     },
     {
       "name": "GATEWAY_STATE_MAX_BYTES",
