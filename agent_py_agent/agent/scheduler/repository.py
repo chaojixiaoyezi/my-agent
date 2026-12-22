@@ -51,6 +51,7 @@ from ..common.json_io import (
     write_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
+    NoFollowPathError,
     ensure_private_dir,
     open_readonly_file_beneath,
     regular_file_exists_beneath,
@@ -5235,7 +5236,12 @@ def _verify_committed_witness(
     if witness is None:
         return False
     offset, revision = witness
-    fd = open_readonly_file_beneath(root, (name,))
+    try:
+        fd = open_readonly_file_beneath(root, (name,))
+    except NoFollowPathError as exc:
+        if not exc.transient_open_race:
+            raise
+        return False  # 打开的瞬间正好换上了更新的一次提交，手里这一代已经不是现行账本
     try:
         stamp = cache_stat_signature(os.fstat(fd))
         if json.dumps(stamp) != expected_generation:

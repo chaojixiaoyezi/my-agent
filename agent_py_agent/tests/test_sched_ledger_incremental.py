@@ -660,6 +660,33 @@ def test_large_commit_is_not_retained_by_repository(ledger):
     assert repo._active_committed_generation() is None
 
 
+def test_a_commit_that_replaces_the_ledger_while_it_is_checked_is_no_error(ledger, monkeypatch):
+    """核对刚提交的快照时，另一个线程正好换上新账本：旧快照作废、读新账本，不能让这一轮监控报错晚跑。"""
+    repo, store, _, run_id = ledger
+    _coarse_ctime(monkeypatch, repo.store_path, 0)
+    _commit(repo, store)
+    stamp, real_open, check, replaced = repo.store_path.stat(), os.open, repository.open_readonly_file_beneath, []
+    changed_at = max(stamp.st_mtime_ns, stamp.st_ctime_ns) / 1_000_000_000
+
+    def replace_then_open(path, flags, *args, **kwargs):
+        if path == repo.store_path.name and not replaced:
+            replaced.append(path)
+            newer = repo.store_path.with_name("newer")
+            newer.write_bytes(repo.store_path.read_bytes())
+            newer.replace(repo.store_path)
+        return real_open(path, flags, *args, **kwargs)
+
+    def check_during_a_commit(root, parts):
+        with monkeypatch.context() as commit:
+            commit.setattr(os, "open", replace_then_open)
+            return check(root, parts)
+
+    monkeypatch.setattr(time, "time", lambda: changed_at + 1)
+    monkeypatch.setattr(repository, "open_readonly_file_beneath", check_during_a_commit)
+    assert repo.get_active_run(run_id)["run_id"] == run_id
+    assert replaced == [repo.store_path.name]
+
+
 def test_commit_checks_tail_only_in_recent_window_and_rejects_new_inode(ledger, monkeypatch):
     repo, store, _, _ = ledger
     path = repo.store_path
