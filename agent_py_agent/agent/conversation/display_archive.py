@@ -20,7 +20,6 @@ from ..common.sharded_dir_routing import (
     legacy_fallback_enabled,
 )
 
-
 DISPLAY_ARCHIVE_SCHEMA = "display_archive_ref.v1"
 # 展示归档：单页最多 256 行，控制分页行数。
 DISPLAY_PAGE_ROWS_COUNT = 256
