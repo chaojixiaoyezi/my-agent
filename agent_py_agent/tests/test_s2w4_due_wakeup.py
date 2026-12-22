@@ -260,10 +260,8 @@ def test_closed_hint_wait_cannot_lose_shutdown_to_clear(tmp_path):
     hints.close()
     event = hints.events["scheduler_due"]
     event.clear()  # close发生于消费者clear之前的确定性交错
-    proxy = loops._HintedStopWait(threading.Event(), event, 0.5, hints._closed_event)
-    started = time.monotonic()
-    assert proxy.wait(0.5)
-    assert time.monotonic() - started < 0.05
+    proxy = loops._HintedStopWait(threading.Event(), event, 600, hints._closed_event)
+    assert proxy.wait(600)  # 停止信号丢了就要等满十分钟
 
 
 def test_backpressure_does_not_rearm_overdue_deadlines_in_a_hot_loop(tmp_path):

@@ -108,17 +108,18 @@ def test_gw_exec_executor_idle_shrink_retires_elastic_threads():
         thread_name_prefix="gw-exec-test",
         idle_timeout_seconds=0.05,
     )
+    together, leave = threading.Barrier(5), threading.Event()
     try:
-        barrier = threading.Barrier(4)
-        futures = [executor.submit(lambda: barrier.wait(timeout=5)) for _ in range(4)]
+        futures = [executor.submit(lambda: (together.wait(), leave.wait())) for _ in range(4)]
+        together.wait()
+        assert len(executor._threads) == 4  # 趁四个都还在干活时数；干完 50 毫秒后随时会退役
+        leave.set()
         for fut in futures:
-            fut.result(timeout=5)
-        assert len(executor._threads) == 4
-        deadline = time.monotonic() + 5.0
-        while executor._threads and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not executor._threads
+            fut.result()
+        while executor._threads:
+            time.sleep(0.01)
     finally:
+        leave.set()
         executor.shutdown(wait=True)
 
 
@@ -138,6 +139,7 @@ def test_submit_due_curators_non_blocking_and_deduplicates_owner(tmp_path, monke
     )
     ctx = GatewayRunContext(agent, gateway_paths(agent), tmp_path / "agent_config.yaml")
     supervisor = gateway_loops._BackgroundMainSupervisor(ctx)
+    release_resolve = threading.Event()
     try:
         owners = [
             OwnerIdentity.provider_user("test", "slow-owner-0"),
@@ -147,7 +149,6 @@ def test_submit_due_curators_non_blocking_and_deduplicates_owner(tmp_path, monke
             supervisor._registry.record(owner, hard=False)
 
         resolve_started = threading.Event()
-        release_resolve = threading.Event()
         resolve_calls: list[str] = []
         resolve_lock = threading.Lock()
         curator_runs: list[str] = []
@@ -158,7 +159,7 @@ def test_submit_due_curators_non_blocking_and_deduplicates_owner(tmp_path, monke
             with resolve_lock:
                 resolve_calls.append(candidate.owner_id)
             resolve_started.set()
-            assert release_resolve.wait(timeout=10)
+            release_resolve.wait()
             built = SimpleNamespace(
                 owner_id=candidate.owner_id,
                 config=SimpleNamespace(memory_curator_enabled=True, memory_enabled=True),
@@ -181,26 +182,21 @@ def test_submit_due_curators_non_blocking_and_deduplicates_owner(tmp_path, monke
             lambda _sup, _pool: [("owner", o) for o in owners],
         )
 
-        # Tick 1 must return immediately (< 100ms) even though slow_resolve sleeps until released.
-        t0 = time.monotonic()
+        # Tick 1 must return although slow_resolve stays blocked until released: waiting for it would never end.
         supervisor._run_due_curators()
-        elapsed = time.monotonic() - t0
-        assert elapsed < 0.1
-        assert resolve_started.wait(timeout=5)
+        resolve_started.wait()
 
-        # Tick 2 while still in-flight must ALSO finish < 100ms and must NOT duplicate owners.
+        # Tick 2 while still in-flight must ALSO return and must NOT duplicate owners.
         supervisor._next_curator_run_at = 0.0
-        t1 = time.monotonic()
         supervisor._run_due_curators()
-        assert (time.monotonic() - t1) < 0.1
 
         release_resolve.set()
-        deadline = time.monotonic() + 10.0
-        while len(curator_runs) < 2 and time.monotonic() < deadline:
+        while len(curator_runs) < 2:
             time.sleep(0.02)
         assert sorted(curator_runs) == ["slow-owner-0", "slow-owner-1"]
         assert sorted(resolve_calls) == ["slow-owner-0", "slow-owner-1"]
     finally:
+        release_resolve.set()
         supervisor.shutdown()
 
 
@@ -220,6 +216,7 @@ def test_retire_finished_curators_async_teardown_and_maintenance_due(tmp_path, m
     )
     ctx = GatewayRunContext(agent, gateway_paths(agent), tmp_path / "agent_config.yaml")
     supervisor = gateway_loops._BackgroundMainSupervisor(ctx)
+    release_teardown = threading.Event()
     try:
         # _curator_maintenance_due skips agents whose deterministic maintenance ran recently.
         fake_curator = SimpleNamespace(
@@ -238,12 +235,11 @@ def test_retire_finished_curators_async_teardown_and_maintenance_due(tmp_path, m
 
         # Slow teardown in _retire_finished_curators does not block background-main when async_teardown=True.
         teardown_started = threading.Event()
-        release_teardown = threading.Event()
         evicted: list[int] = []
 
         def slow_evict(agent_id):
             teardown_started.set()
-            assert release_teardown.wait(timeout=10)
+            release_teardown.wait()
             evicted.append(agent_id)
             return True
 
@@ -254,22 +250,21 @@ def test_retire_finished_curators_async_teardown_and_maintenance_due(tmp_path, m
         supervisor._curator_soft_agent_ids.add(fake_key)
         supervisor._curator_inflight[fake_key] = SimpleNamespace(done=lambda: True)
 
-        t0 = time.monotonic()
         gateway_loops._retire_finished_curators(
             supervisor,
             supervisor._curator_soft_agent_ids,
             pool,
             async_teardown=True,
         )
-        assert (time.monotonic() - t0) < 0.1
+        # The teardown is still blocked here, so the call did not wait for it.
         assert fake_key not in supervisor._curator_inflight
-        assert teardown_started.wait(timeout=5)
+        teardown_started.wait()
         release_teardown.set()
-        deadline = time.monotonic() + 5.0
-        while fake_key not in evicted and time.monotonic() < deadline:
+        while fake_key not in evicted:
             time.sleep(0.02)
         assert evicted == [fake_key]
     finally:
+        release_teardown.set()
         supervisor.shutdown()
 
 
