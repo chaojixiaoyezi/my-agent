@@ -20,6 +20,7 @@ from .artifact_collection_contract import collection_contract_findings
 from .artifact_html_contract import html_contract_findings
 from .artifact_html_refs import image_ref_findings, scan_html_refs
 from .artifact_openers import (
+    ARTIFACT_CONTENT_MAX_BYTES,
     JsonView,
     TabularView,
     open_csv,
@@ -82,6 +83,10 @@ def validate_artifact(request: ArtifactAcceptanceRequest) -> ArtifactAcceptanceR
         return _outside_workspace_report(path)
     if not path.exists():
         return _missing_report(path, kind=_request_capability(request).kind)
+    if path.stat().st_size > ARTIFACT_CONTENT_MAX_BYTES:
+        kind = _request_capability(request).kind or kind_for_path(path)
+        signature = binary_signature_finding(path)
+        return _report_with_findings(path, kind, [signature or _content_not_checked(path)])
     validator = _resolve_artifact_validator(
         request,
         named_validators=_named_validators(),
@@ -89,6 +94,14 @@ def validate_artifact(request: ArtifactAcceptanceRequest) -> ArtifactAcceptanceR
         default_validator=_validate_generic_request,
     )
     return validator(request)
+
+
+# 函数用途: 说明这个文件的内容太大，没有在网关里打开检查；不当作文件有问题。
+def _content_not_checked(path: Path) -> ArtifactFinding:
+    return ArtifactFinding(
+        "ARTIFACT_CONTENT_NOT_CHECKED", "warning",
+        f"文件内容超过 {ARTIFACT_CONTENT_MAX_BYTES >> 20} MB，只核对了格式标记，没有检查内容。", str(path),
+    )
 
 
 def _resolve_artifact_validator(
@@ -471,10 +484,12 @@ def _validate_xlsx(
     *,
     workspace_root: Path | None = None,
 ) -> ArtifactAcceptanceReport:
-    opened = open_xlsx(path)
+    opened = open_xlsx(path, with_cells=bool(_required_columns((validation_contract or {}).get("required_columns"))))
     if opened.finding is not None:
         return _report_with_finding(path, "xlsx", opened.finding)
     view = opened.view if isinstance(opened.view, TabularView) else TabularView()
+    if not view.content_checked:
+        return _report_with_findings(path, "xlsx", [_content_not_checked(path)])
     findings = advisory_artifact_findings([
         *_xlsx_structure_findings(path, view, validation_contract or {}),
         *staged_source_evidence_findings(validation_contract or {}, workspace_root or path.parent),
@@ -578,7 +593,8 @@ def binary_signature_finding(path: Path) -> ArtifactFinding | None:
     }.get(kind_for_path(path))
     if expected is None:
         return None
-    data = path.read_bytes()[:8]
+    with path.open("rb") as handle:
+        data = handle.read(8)
     if any(data.startswith(signature) for signature in expected):
         return None
     return ArtifactFinding(

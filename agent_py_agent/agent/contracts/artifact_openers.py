@@ -16,6 +16,7 @@ import csv
 import importlib.util
 import json
 import os
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
@@ -23,6 +24,10 @@ from zipfile import BadZipFile, ZipFile
 from ..runtime_errors import runtime_error_report
 from .artifact_acceptance_models import ArtifactFinding
 from .artifact_xlsx_contract import workbook_text, worksheet_tables
+
+# 在本进程里打开检查的内容上限，与文件工具整读的 32 MB 相同；压缩包按解开后的大小算。更大的只核对格式标记，不检查内容。
+# measured: 12-22 用户收到表格后让它重新生成：30 万行（7.5 MB，解开 115 MB）的检查让网关多占 1.9 GB、21 秒，100 万行约 6 GB。
+ARTIFACT_CONTENT_MAX_BYTES = 32 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -33,6 +38,7 @@ class TabularView:
     names: set[str] = field(default_factory=set)               # xlsx zip 成员名
     text: str = ""                                             # xlsx 全文本（列名匹配用）
     tables: list[list[list[str]]] = field(default_factory=list)  # xlsx 每个 sheet 的行
+    content_checked: bool = True                               # 解开后超过上限的 xlsx 只核对成员名
 
 
 @dataclass(frozen=True)
@@ -82,13 +88,20 @@ def open_csv(path: Path) -> OpenedArtifact:
     return OpenedArtifact("csv", view=TabularView(rows=rows))
 
 
-def open_xlsx(path: Path) -> OpenedArtifact:
+# LLM: 单元格解析出来约是解开后 XML 的 16 倍，只有合同真的要核对列时才做；平时逐块核对压缩包的校验和，不留内容。
+# 函数用途: 打开一个 xlsx，返回成员名，按需返回全部单元格。
+def open_xlsx(path: Path, *, with_cells: bool = True) -> OpenedArtifact:
+    text, tables = "", []
     try:
         with ZipFile(path) as workbook:
             names = set(workbook.namelist())
-            text = workbook_text(workbook, names)
-            tables = worksheet_tables(workbook, names)
-    except (BadZipFile, OSError) as exc:
+            checked = sum(part.file_size for part in workbook.infolist()) <= ARTIFACT_CONTENT_MAX_BYTES
+            if checked and with_cells:
+                text = workbook_text(workbook, names)
+                tables = worksheet_tables(workbook, names)
+            elif checked and (damaged := workbook.testzip()) is not None:
+                raise BadZipFile(f"Bad CRC-32 for file {damaged!r}")
+    except (BadZipFile, OSError, zlib.error) as exc:
         return OpenedArtifact("xlsx", finding=ArtifactFinding(code="XLSX_INVALID", severity="hard", message=f"Invalid XLSX package: {exc}"))
     missing_parts = _missing_xlsx_parts(names)
     if missing_parts:
@@ -98,6 +111,8 @@ def open_xlsx(path: Path) -> OpenedArtifact:
             message="XLSX package is missing required workbook parts.",
             value=",".join(missing_parts),
         ))
+    if not checked:
+        return OpenedArtifact("xlsx", view=TabularView(names=names, content_checked=False))
     open_finding = _xlsx_workbook_open_finding(path)
     if open_finding is not None:
         return OpenedArtifact("xlsx", finding=open_finding)
