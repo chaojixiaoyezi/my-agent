@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import locked_json_path
-from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
+from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor, job_result
 from ..concurrency.interrupt import is_interrupted
 from ..contracts.subagent_completion import (
     CONVERSATION_SUBAGENT_COMPLETIONS_SCHEMA_VERSION,
@@ -1199,7 +1199,7 @@ def maintain_gateway_history_repairs(*, limit: int = 4) -> int:
             raise
         wait_futures(futures)
         for future in futures:
-            future.result()
+            job_result(future)
     return len(jobs)
 
 

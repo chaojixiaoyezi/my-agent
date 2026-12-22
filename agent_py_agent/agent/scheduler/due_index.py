@@ -26,9 +26,11 @@ from typing import Any
 
 from ..common.json_io import check_io_deadline
 from ..common.nofollow_fs import open_directory_beneath
+from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_scope import (
     current_sqlite_owner,
     ensure_private_sqlite_birth,
+    rebuild_damaged_projection,
     scoped_budgeted_connection,
     sqlite_connection_factory,
 )
@@ -641,7 +643,16 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                     return
                 _SCHEMA_INITIALIZED_DBS.pop(key, None)
                 for _attempt in range(3):
-                    identity = self._initialize_current_schema()
+                    try:
+                        identity = self._initialize_current_schema()
+                    except sqlite3.DatabaseError as error:
+                        if sqlite_error_details(error).get("category") != "structural":
+                            raise
+                        # 全体用户共用的到期投影坏了不能让网关起不来。各 owner 的 store.json 才是账本；
+                        # 新库没有补扫完成标记，原启动补扫会把全部 owner 重新登记，轮次只会晚到。
+                        rebuild_damaged_projection(self.path, error, lambda: {"source": "owner_scheduler_ledgers"})
+                        _LOGGER.warning("SCHEDULER_DUE_INDEX_REBUILT path=%s reason=%s", self.path, error)
+                        continue
                     if identity is None:
                         continue
                     _SCHEMA_INITIALIZED_DBS[key] = identity

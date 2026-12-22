@@ -37,6 +37,7 @@ from ..common.nofollow_fs import (
 )
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency import DurableDaemonThreadPoolExecutor
+from ..concurrency.daemon_executor import job_result
 from ..contracts.optimization_contracts import StoreSchemaNewerError, require_schema_generation
 from ..io.bounded_directory import directory_generation, directory_page
 from ..io.sqlite_pool import sqlite_fd_sampling_slice
@@ -583,7 +584,7 @@ def tick_owner_retirement(supervisor, *, slow_seconds: float) -> None:
             return
         maintenance.future = None
         try:
-            result = future.result()
+            result = job_result(future)
         except Exception as exc:
             _LOG.warning("GATEWAY_OWNER_RETIRE_FAILED phase=%s error_type=%s",
                          "check" if maintenance.checking else "finish", type(exc).__name__)
