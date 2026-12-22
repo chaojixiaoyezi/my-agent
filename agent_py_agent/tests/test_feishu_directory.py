@@ -1,7 +1,9 @@
 """按姓名找人：通知机器人自己存的公司通讯录读得全、读得省、说得清，姓名和编号不进日志，也不给模型的文件工具看。"""
 from __future__ import annotations
 
+import itertools
 import logging
+import re
 import sqlite3
 import stat
 import threading
@@ -245,12 +247,86 @@ def test_too_fast_answers_slow_the_reading_down_and_nobody_is_lost(tmp_path, com
     assert len(pauses) == 1 + len(busy) and set(pauses) <= {1, 2, 4, 8} and len(company.of('find_by_department')) == 41 + len(busy)
 
 
+def _lost(_call):
+    """这一次连接断了，没有答复。"""
+
+
+@pytest.fixture
+def no_pauses(monkeypatch):
+    monkeypatch.setattr(feishu_directory, 'apply_retry_jitter', lambda pause: 0.001)
+
+
+def test_lost_connections_and_server_errors_do_not_end_the_reading(tmp_path, company, monkeypatch, no_pauses, caplog):
+    company.found({f'od-{index}': (f'部门{index}', '0') for index in range(150)},
+                  [employee(f'p{index}', f'员工{index}号', f'od-{index % 150}') for index in range(600)])
+    usual, count, lost = company._usual, itertools.count(1), []
+
+    def shaky(call):
+        # 每 40 次答复断一次连接。
+        if call.endpoint != 'auth' and next(count) % 40 == 0:
+            return lost.append(call)
+        return usual(call)
+
+    monkeypatch.setattr(company, '_usual', shaky)
+    company.script = {'find_by_department': ['usual'] * 25 + [(503, b'<html>busy</html>'), (500, {'code': 2200})]}
+    agent = asking_agent(tmp_path)
+    assert all(find_by_name(agent, f'员工{index}号').status == 'found' for index in range(600))
+    # 根部门的成员、3 页部门、150 个部门；断掉和出错的各补一次，不多不少。
+    assert len(lost) >= 3 and len(company.of('children', 'find_by_department')) == 1 + 3 + 150 + 2 + len(lost)
+    assert caplog.text.count('FEISHU_DIRECTORY_ASKED_AGAIN') == 2 + len(lost)
+
+
+def test_a_lost_token_request_does_not_end_the_reading_either(tmp_path, company, monkeypatch):
+    # 取访问凭证没有答复以后，适配器一秒内不再去取，所以这里真的等一秒多。
+    monkeypatch.setattr(feishu_directory, 'apply_retry_jitter', lambda pause: pause + 0.1)
+    company.script = {'auth': [_lost]}
+    assert find_by_name(asking_agent(tmp_path), '大叶子').status == 'found' and len(company.of('auth')) == 2
+
+
+@pytest.mark.parametrize('answer,reason', [(_lost, '连不上飞书'), ((503, b'<html>busy</html>'), '飞书答复码 503')])
+def test_a_page_that_never_answers_ends_the_reading_and_the_old_directory_stays(tmp_path, company, no_pauses, answer, reason):
+    agent = asking_agent(tmp_path)
+    find_by_name(agent, '大叶子')
+    _make_old(tmp_path)
+    before, asked = _directory_file(tmp_path).read_bytes(), len(company.of('children'))
+    company.script = {'children': [answer] * 7}
+    lookup = find_by_name(agent, '没有这个人')
+    assert lookup.status == 'unavailable' and reason in lookup.reason and '手机号或邮箱' in lookup.reason
+    assert len(company.of('children')) == asked + 7
+    assert _directory_file(tmp_path).read_bytes() == before and find_by_name(agent, '大叶子').status == 'found'
+
+
+@pytest.mark.parametrize('endpoint,answer', [
+    ('children', NO_SCOPE), ('children', (400, {'code': 40008, 'msg': 'dept info is null'})), ('children', (404, b'not here')),
+    ('auth', (200, {'code': 10014, 'msg': 'app secret invalid'})),
+])
+def test_a_refusal_is_not_asked_again(tmp_path, company, no_pauses, caplog, endpoint, answer):
+    company.script = {endpoint: [answer]}
+    assert find_by_name(asking_agent(tmp_path), '大叶子').status in {'no_permission', 'unavailable'}
+    assert len(company.of(endpoint)) == 1 and 'FEISHU_DIRECTORY_ASKED_AGAIN' not in caplog.text
+
+
+def test_who_asks_waits_no_longer_for_a_lost_page_and_hears_how_far_it_is(tmp_path, company, impatient, monkeypatch):
+    company.found({f'od-{index}': (f'部门{index}', '0') for index in range(30)}, [employee('leaf', '大叶子', 'od-1')])
+    pause = threading.Event()
+    monkeypatch.setattr(feishu_directory, 'apply_retry_jitter', lambda seconds: 0.001 if pause.is_set() else 2)
+    company.script = {'find_by_department': ['usual'] * 12 + [_lost]}
+    started = time.monotonic()
+    lookup = find_by_name(asking_agent(tmp_path), '大叶子')
+    assert lookup.status == 'syncing' and time.monotonic() - started < 1.5
+    read, found = map(int, re.search(r'已经读完 (\d+) 个部门，共 (\d+) 个', lookup.reason).groups())
+    assert 0 < read <= 30 and found == 31
+    pause.set()
+    _until(lambda: _files(tmp_path) and not feishu_directory._SYNCS)
+    assert find_by_name(asking_agent(tmp_path), '大叶子').status == 'found'
+
+
 def test_endless_too_fast_answers_end_the_reading_with_a_reason(tmp_path, company, monkeypatch):
     monkeypatch.setattr(feishu_directory, 'apply_retry_jitter', lambda pause: 0.001)
     company.script = {'children': [(429, {'code': 99991400})] * 7}
     lookup = find_by_name(asking_agent(tmp_path), '大叶子')
     assert lookup.status == 'unavailable' and '请求太快' in lookup.reason and len(company.of('children')) == 7
-    assert sum(feishu_directory._PAUSES_WHEN_TOO_FAST_SECONDS) > 60 and not _files(tmp_path)
+    assert sum(feishu_directory._PAUSES_BEFORE_ASKING_AGAIN_SECONDS) > 60 and not _files(tmp_path)
 
 
 def test_an_old_directory_answers_at_once_and_is_read_again_meanwhile(tmp_path, company):
@@ -297,24 +373,24 @@ def test_a_long_reading_goes_on_after_the_answer_and_everybody_waits_for_the_sam
 
 def test_a_failed_reading_says_why_keeps_the_old_directory_and_is_tried_by_the_next_lookup(tmp_path, company, monkeypatch):
     agent = asking_agent(tmp_path)
-    company.script = {'find_by_department': [lambda call: None]}
+    company.script = {'find_by_department': [(400, {'code': 40008})]}
     lookup = find_by_name(agent, '大叶子')
-    assert (lookup.status, lookup.people) == ('unavailable', ()) and '连不上飞书' in lookup.reason
+    assert (lookup.status, lookup.people) == ('unavailable', ()) and '飞书答复码 40008' in lookup.reason
     assert len(company.of('find_by_department')) == 1, '没有读成不会自己再读'
     assert find_by_name(agent, '大叶子').status == 'found'
 
     _make_old(tmp_path)
     before = _directory_file(tmp_path).read_bytes()
-    company.script = {'children': [(500, {'code': 2200})]}
+    company.script = {'children': [(403, {'code': 40004})]}
     lookup = find_by_name(agent, '没有这个人')
-    assert lookup.status == 'unavailable' and '2200' in lookup.reason
+    assert lookup.status == 'unavailable' and '40004' in lookup.reason
     assert _directory_file(tmp_path).read_bytes() == before and find_by_name(agent, '大叶子').status == 'found'
 
 
-def test_the_reason_of_a_reading_that_failed_unseen_is_told_with_the_next_answer(tmp_path, company, impatient):
+def test_the_reason_of_a_reading_that_failed_unseen_is_told_with_the_next_answer(tmp_path, company, impatient, no_pauses):
     agent = asking_agent(tmp_path)
     release = threading.Event()
-    company.script = {'children': [lambda call: release.wait(20) and None]}
+    company.script = {'children': [lambda call: release.wait(20) and None] * 7}
     assert find_by_name(agent, '大叶子').status == 'syncing'
     release.set()
     _until(lambda: not feishu_directory._SYNCS)

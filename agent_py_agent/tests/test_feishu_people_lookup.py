@@ -77,6 +77,7 @@ def test_missing_permission_is_a_typed_failure_with_the_number(feishu, status, c
 @pytest.mark.parametrize('answer,reason,code', [
     (lambda call: None, 'FEISHU_PROVIDER_TRANSPORT_UNAVAILABLE', None),
     ((502, b'<html>bad gateway</html>'), 'FEISHU_PROVIDER_HTTP_REJECTED', 502),
+    ((500, {'code': 2200, 'msg': 'internal error'}), 'FEISHU_PROVIDER_HTTP_REJECTED', 500),
     ((200, b'not json'), 'FEISHU_PROVIDER_RESPONSE_INVALID', None),
     ((200, {'code': 0, 'data': {'user_list': 'x'}}), 'FEISHU_PROVIDER_RESPONSE_INVALID', None),
 ])
