@@ -17,6 +17,16 @@ from agent_py_agent.agent.concurrency.interrupt import (
     register_interrupt_callback,
     register_interruptible,
 )
+from agent_py_agent.tests.support.slice_clock import slice_clock
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """调用期限按逻辑钟算：机器慢不会让期限提前到，要它到期的用例在想要的那一步自己推进。
+
+    “没有无限等下去”不再靠量用了几毫秒，而靠次序：被扣住的线程一直不放，调用照样返回；真的在死等就会撞上整条用例的超时。
+    """
+    return slice_clock(monkeypatch, bounded, interrupt_module)
 
 
 @pytest.fixture
@@ -29,10 +39,9 @@ def tracked():
         call.interrupt.cancel()
         worker = call.worker
         if worker is not None:
-            assert worker._started.wait(2)
-            worker.join(2)
-            assert not worker.is_alive()
-        assert call.interrupt.wait_cleanup_until(time.monotonic() + 2)
+            worker._started.wait()
+            worker.join()
+        assert call.interrupt.wait_cleanup_until(bounded.time.monotonic() + 60)
         assert not call.retained()
     with bounded._CALL_LOCK:
         bounded._reap_calls_locked()
@@ -40,13 +49,13 @@ def tracked():
 
 # LLM: 只创建受事件控制的 Python 宿主线程；最终释放/真实 join，测试不创建进程或外部运行时。
 # 函数用途: 观察调用等待与错误，保持生产 worker 和测试驱动线程身份分离。
-def _caller(operation, *, key, seconds=1, handle=None, wait_for_exit=True):
+def _caller(operation, *, key, seconds=1, deadline=None, handle=None, wait_for_exit=True):
     result, done = {}, threading.Event()
 
     def run():
         try:
             result['value'] = bounded.call_with_deadline(
-                operation, deadline=time.monotonic() + seconds, resource_key=key,
+                operation, deadline=time.monotonic() + seconds if deadline is None else deadline, resource_key=key,
                 interrupt_handle=handle, wait_for_exit=wait_for_exit,
             )
         except BaseException as error:
@@ -71,7 +80,7 @@ def _lost_ack(monkeypatch):
         if worker.name.startswith('bounded-call:'):
             seen['worker'] = worker
             born.set()
-            assert release.wait(3)
+            release.wait()
         return original_bootstrap(worker)
 
     def start(worker):
@@ -83,7 +92,7 @@ def _lost_ack(monkeypatch):
                 nonlocal first
                 if first:
                     first = False
-                    assert born.wait(1)
+                    born.wait()
                     raise RuntimeError('controlled-ACK-loss')
                 return original_wait(timeout)
 
@@ -99,16 +108,15 @@ def _lost_ack(monkeypatch):
             release.set()
             worker = seen.get('worker')
             if worker is not None:
-                assert worker._started.wait(2)
-                worker.join(2)
-                assert not worker.is_alive()
+                worker._started.wait()
+                worker.join()
 
 
 def test_real_birth_before_ack_failure_keeps_original_call(monkeypatch, tracked):
     operation = Mock()
     with _lost_ack(monkeypatch) as (seen, born, release):
         with pytest.raises(RuntimeError, match='controlled-ACK-loss'):
-            bounded.call_with_deadline(operation, deadline=time.monotonic() + 1, resource_key='ack-default')
+            bounded.call_with_deadline(operation, deadline=time.monotonic() + 60, resource_key='ack-default')
         assert born.is_set() and seen['worker'].ident is None
         assert 'ack-default' in bounded._CALLS
         call = bounded._CALLS['ack-default']
@@ -118,30 +126,26 @@ def test_real_birth_before_ack_failure_keeps_original_call(monkeypatch, tracked)
         release.set()
 
 
-def test_mp_unknown_ack_is_bounded_and_retained(monkeypatch, tracked):
+def test_mp_unknown_ack_is_bounded_and_retained(monkeypatch, tracked, clock):
     with _lost_ack(monkeypatch) as (seen, born, release):
-        before = time.monotonic()
         with pytest.raises(bounded.BoundedCallExitUnconfirmedError) as caught:
-            bounded.call_with_deadline(lambda: None, deadline=before + .05,
+            bounded.call_with_deadline(lambda: None, deadline=clock.now + .05,
                                        resource_key='ack-mp', wait_for_exit=True)
-        assert time.monotonic() - before < .3
         assert born.is_set() and seen['worker'].ident is None
         assert caught.value.reason == 'worker_exit_unconfirmed'
         assert bounded._CALLS['ack-mp'].retained()
         release.set()
 
 
-def test_attempt_without_birth_is_unknown_not_an_infinite_wait(monkeypatch):
+def test_attempt_without_birth_is_unknown_not_an_infinite_wait(monkeypatch, clock):
     operation = Mock()
     start = Mock(side_effect=RuntimeError('controlled-no-birth'))
     with monkeypatch.context() as patch:
         patch.setattr(threading.Thread, 'start', start)
-        before = time.monotonic()
         try:
             with pytest.raises(bounded.BoundedCallExitUnconfirmedError) as caught:
-                bounded.call_with_deadline(operation, deadline=before + .04,
+                bounded.call_with_deadline(operation, deadline=clock.now + .04,
                                            resource_key='no-birth', wait_for_exit=True)
-            assert time.monotonic() - before < .25
             call = bounded._CALLS['no-birth']
             assert call.retained() and call.worker.ident is None
             assert caught.value.call_id == call.call_id
@@ -159,9 +163,9 @@ def test_attempt_without_birth_is_unknown_not_an_infinite_wait(monkeypatch):
 def test_drain_snapshot_uses_original_table_without_reaping(monkeypatch, tracked):
     with monkeypatch.context() as patch:
         patch.setattr(bounded, '_reap_calls_locked', lambda: None)
-        assert bounded.call_with_deadline(lambda: 7, deadline=time.monotonic() + 1, resource_key='snapshot-dead') == 7
+        assert bounded.call_with_deadline(lambda: 7, deadline=time.monotonic() + 60, resource_key='snapshot-dead') == 7
     call = bounded._CALLS['snapshot-dead']
-    call.worker.join(1)
+    call.worker.join()
     before = dict(bounded._CALLS)
     assert bounded.bounded_call_drain_snapshot() == ()
     assert before == bounded._CALLS
@@ -176,35 +180,34 @@ def test_result_and_wake_do_not_prove_physical_exit(monkeypatch, tracked):
         result = original_run(worker)
         if worker.name.startswith('bounded-call:'):
             tail.set()
-            assert release.wait(3)
+            release.wait()
         return result
 
     monkeypatch.setattr(threading.Thread, 'run', run)
-    driver, result, done = _caller(lambda: 9, key='physical-tail')
-    assert tail.wait(1)
+    driver, result, done = _caller(lambda: 9, key='physical-tail', seconds=60)
+    tail.wait()
     call = bounded._CALLS['physical-tail']
     assert call.wake.is_set() and call.result == (True, 9)
     assert not done.wait(.03)
     assert call in bounded.bounded_call_drain_snapshot()
     release.set()
-    assert done.wait(1)
-    driver.join(1)
+    driver.join()
     assert result == {'value': 9}
 
 
-def test_mp_deadline_retains_noncooperative_worker_and_safe_typed_error(tracked):
+def test_mp_deadline_retains_noncooperative_worker_and_safe_typed_error(tracked, clock):
     ready, release = threading.Event(), threading.Event()
     tracked.append(release)
 
     def operation():
         ready.set()
-        release.wait(3)
+        clock.now += .05
+        release.wait()
 
-    before = time.monotonic()
     with pytest.raises(bounded.BoundedCallExitUnconfirmedError) as caught:
-        bounded.call_with_deadline(operation, deadline=before + .05,
+        bounded.call_with_deadline(operation, deadline=clock.now + .05,
                                    resource_key='private-resource-never-render', wait_for_exit=True)
-    assert ready.is_set() and time.monotonic() - before < .3
+    assert ready.is_set()
     call = bounded._CALLS['private-resource-never-render']
     assert caught.value.call_id == call.call_id
     assert caught.value.reason == 'worker_exit_unconfirmed'
@@ -226,7 +229,7 @@ def test_context_and_original_business_exception_preserved_when_exit_is_confirme
 
     try:
         with pytest.raises(ValueError) as caught:
-            bounded.call_with_deadline(operation, deadline=time.monotonic() + 1,
+            bounded.call_with_deadline(operation, deadline=time.monotonic() + 60,
                                        resource_key='exception-context', wait_for_exit=wait_for_exit)
         assert caught.value is error
     finally:
@@ -234,16 +237,20 @@ def test_context_and_original_business_exception_preserved_when_exit_is_confirme
 
 
 @pytest.mark.parametrize('field', ['worker', 'interrupt'])
-def test_replacing_retained_owner_reference_cannot_wash_responsibility(field, tracked):
+def test_replacing_retained_owner_reference_cannot_wash_responsibility(field, tracked, clock):
     release = threading.Event()
     tracked.append(release)
+
+    def operation():
+        clock.now += .04
+        release.wait()
+
     with pytest.raises(bounded.BoundedCallStillRunningError):
-        bounded.call_with_deadline(lambda: release.wait(3), deadline=time.monotonic() + .04,
-                                   resource_key=f'replaced-{field}')
+        bounded.call_with_deadline(operation, deadline=clock.now + .04, resource_key=f'replaced-{field}')
     call = bounded._CALLS[f'replaced-{field}']
     original = getattr(call, field)
     release.set()
-    call.worker.join(1)
+    call.worker.join()
     try:
         setattr(call, field, threading.Thread() if field == 'worker' else InterruptHandle())
         assert call.retained()
@@ -265,7 +272,7 @@ def test_wait_for_exit_accepts_only_actual_bool_before_claim(value):
 # LLM: S4-1i 起清理作业在共享池执行；作业已置终态通知、但执行器尚未落定 Future（作业帧仍在栈上）时，等价于原“完成 Event
 #   已置而清理线程尚未物理退出”，不能结清。
 # 函数用途: 锁定作业内完成 Event 不是回调已返回的证明。
-def test_cleanup_done_event_is_not_physical_exit(monkeypatch):
+def test_cleanup_done_event_is_not_physical_exit(monkeypatch, clock):
     handle = InterruptHandle()
     tail, release = threading.Event(), threading.Event()
     original_job = InterruptHandle._run_cleanup_job
@@ -274,26 +281,25 @@ def test_cleanup_done_event_is_not_physical_exit(monkeypatch):
         original_job(self, run)
         if self is handle:
             tail.set()
-            assert release.wait(3)
+            release.wait()
 
     monkeypatch.setattr(InterruptHandle, '_run_cleanup_job', held_job)
     try:
         with register_interruptible('cleanup-tail', handle=handle), register_interrupt_callback(lambda: None):
             handle.cancel()
-        assert tail.wait(1) and handle._cleanup_done.is_set()
+        tail.wait()
+        assert handle._cleanup_done.is_set()
         assert handle.cleanup_pending
-        before = time.monotonic()
-        assert not handle.wait_cleanup_until(before + .04)
-        assert time.monotonic() - before < .25
+        assert not handle.wait_cleanup_until(clock.now + .04)
     finally:
         release.set()
-    assert handle.wait_cleanup_until(time.monotonic() + 1)
+    assert handle.wait_cleanup_until(clock.now + 60)
     assert not handle.cleanup_pending
 
 
 # LLM: S4-1i 起换一个尚无工位的新清理池，让本次清理真要启动工位线程；启动失败仍保持未知、只尝试一次、回调不执行。
 # 函数用途: 锁定清理工位启动失败的未知保留语义。
-def test_cleanup_start_failure_stays_unknown_and_is_not_retried(monkeypatch):
+def test_cleanup_start_failure_stays_unknown_and_is_not_retried(monkeypatch, clock):
     handle = InterruptHandle()
     callback = Mock()
     start = Mock(side_effect=RuntimeError('controlled-cleanup-no-birth'))
@@ -303,9 +309,8 @@ def test_cleanup_start_failure_stays_unknown_and_is_not_retried(monkeypatch):
         with register_interruptible('cleanup-start-failure', handle=handle), register_interrupt_callback(callback):
             handle.cancel()
             handle.cancel()
-        before = time.monotonic()
-        assert not handle.wait_cleanup_until(before + .04)
-        assert time.monotonic() - before < .25
+        # 没有任何清理线程可等：给再长的期限也要当场回答，不能真去等。
+        assert not handle.wait_cleanup_until(clock.now + 600)
     assert handle.cleanup_pending
     start.assert_called_once()
     callback.assert_not_called()
@@ -317,7 +322,7 @@ def test_cleanup_reference_replacement_cannot_fake_done():
     handle = InterruptHandle()
     with register_interruptible('cleanup-replace', handle=handle), register_interrupt_callback(lambda: None):
         handle.cancel()
-    assert handle.wait_cleanup_until(time.monotonic() + 1)
+    assert handle.wait_cleanup_until(time.monotonic() + 60)
     original = handle._cleanup_run
     try:
         handle._cleanup_run = copy.copy(original)
@@ -336,23 +341,22 @@ def test_mp_cancel_preserves_interrupt_only_after_worker_and_cleanup_exit(tracke
     def cleanup():
         cleanup_started.set()
         worker_release.set()
-        cleanup_release.wait(3)
+        cleanup_release.wait()
 
     def operation():
         with register_interrupt_callback(cleanup):
             ready.set()
-            worker_release.wait(3)
+            worker_release.wait()
 
-    driver, result, done = _caller(operation, key='mp-cancel-cleanup', handle=handle)
-    assert ready.wait(1)
+    driver, result, done = _caller(operation, key='mp-cancel-cleanup', handle=handle, seconds=60)
+    ready.wait()
     handle.cancel()
-    assert cleanup_started.wait(1)
+    cleanup_started.wait()
     call = bounded._CALLS['mp-cancel-cleanup']
-    call.worker.join(1)
+    call.worker.join()
     assert handle.cleanup_pending and not done.wait(.03)
     cleanup_release.set()
-    assert done.wait(1)
-    driver.join(1)
+    driver.join()
     assert isinstance(result['error'], InterruptedError)
     assert not call.retained()
 
@@ -366,18 +370,19 @@ def test_mp_cleanup_constructor_failure_returns_unknown_without_retry(monkeypatc
     def operation():
         with register_interrupt_callback(callback):
             ready.set()
-            release.wait(3)
+            release.wait()
 
-    driver, result, done = _caller(operation, key='mp-cleanup-no-thread', handle=handle, seconds=.1)
-    assert ready.wait(1)
+    # 清理线程造不出来就没有可等的东西：期限给足，结论仍须在 worker 退出后立刻给出。
+    driver, result, done = _caller(operation, key='mp-cleanup-no-thread', handle=handle, seconds=600)
+    ready.wait()
     constructor = Mock(side_effect=RuntimeError('controlled-cleanup-construction-failure'))
     with monkeypatch.context() as patch:
         patch.setattr(interrupt_module, '_HANDLE_CLEANUPS', None)
         patch.setattr(threading, 'Thread', constructor)
         handle.cancel()
         release.set()
-        assert done.wait(1)
-    driver.join(1)
+        done.wait()
+    driver.join()
     error = result['error']
     assert isinstance(error, bounded.BoundedCallExitUnconfirmedError)
     assert error.reason == 'cleanup_exit_unconfirmed'
@@ -407,7 +412,7 @@ def test_mp_rechecks_original_owner_reference_after_join(field, monkeypatch, tra
     monkeypatch.setattr(_ThreadExitObservation, 'wait_until', wait)
     try:
         with pytest.raises(bounded.BoundedCallExitUnconfirmedError) as caught:
-            bounded.call_with_deadline(lambda: 1, deadline=time.monotonic() + 1,
+            bounded.call_with_deadline(lambda: 1, deadline=time.monotonic() + 60,
                                        resource_key='swap-after-join', wait_for_exit=True)
         assert caught.value.reason == f'{field}_identity_changed'
         assert seen['call'].retained()
@@ -416,7 +421,20 @@ def test_mp_rechecks_original_owner_reference_after_join(field, monkeypatch, tra
             setattr(seen['call'], field, seen['original'])
 
 
-def test_mp_cleanup_uses_original_remaining_budget_and_stays_retained(tracked):
+def test_mp_cleanup_uses_original_remaining_budget_and_stays_retained(monkeypatch, tracked, clock):
+    from agent_py_agent.agent.concurrency.interrupt import _ThreadExitObservation
+
+    original_wait = _ThreadExitObservation.wait_until
+    deadline = clock.now + 600
+
+    def wait(observation, limit):
+        exited = original_wait(observation, limit)
+        if observation.thread.name.startswith('bounded-call:'):
+            assert exited and limit == deadline
+            clock.now = deadline - .05  # worker 退出用掉了绝大部分期限，留给清理的只剩这一点；重新给满就会真等十分钟。
+        return exited
+
+    monkeypatch.setattr(_ThreadExitObservation, 'wait_until', wait)
     handle = InterruptHandle()
     ready, worker_release, cleanup_started, cleanup_release = (threading.Event() for _ in range(4))
     tracked.extend([worker_release, cleanup_release])
@@ -424,21 +442,18 @@ def test_mp_cleanup_uses_original_remaining_budget_and_stays_retained(tracked):
     def cleanup():
         cleanup_started.set()
         worker_release.set()
-        cleanup_release.wait(3)
+        cleanup_release.wait()
 
     def operation():
         with register_interrupt_callback(cleanup):
             ready.set()
-            worker_release.wait(3)
+            worker_release.wait()
 
-    before = time.monotonic()
-    driver, result, done = _caller(operation, key='cleanup-deadline', handle=handle, seconds=.08)
-    assert ready.wait(1)
+    driver, result, done = _caller(operation, key='cleanup-deadline', handle=handle, deadline=deadline)
+    ready.wait()
     handle.cancel()
-    assert cleanup_started.wait(1)
-    assert done.wait(.3)
-    assert time.monotonic() - before < .3
-    driver.join(1)
+    cleanup_started.wait()
+    driver.join()
     assert isinstance(result['error'], bounded.BoundedCallExitUnconfirmedError)
     assert result['error'].reason == 'cleanup_exit_unconfirmed'
     assert bounded._CALLS['cleanup-deadline'].retained()
@@ -448,7 +463,7 @@ def test_cleanup_wait_empty_handle_has_no_side_effects(monkeypatch):
     handle = InterruptHandle()
     start = Mock(side_effect=AssertionError('等待不能创建清理线程'))
     monkeypatch.setattr(threading.Thread, 'start', start)
-    assert handle.wait_cleanup_until(time.monotonic() + 1)
+    assert handle.wait_cleanup_until(time.monotonic() + 60)
     assert not handle.cleanup_pending and not handle.cancelled
     start.assert_not_called()
 
@@ -461,19 +476,23 @@ def test_cleanup_wait_rejects_bad_deadline_without_start(deadline):
     assert not handle.cancelled and handle._cleanup_run is None
 
 
-def test_original_started_and_tstate_reference_replacement_keeps_reservation(tracked):
+def test_original_started_and_tstate_reference_replacement_keeps_reservation(tracked, clock):
     release = threading.Event()
     tracked.append(release)
+
+    def operation():
+        clock.now += .03
+        release.wait()
+
     with pytest.raises(bounded.BoundedCallStillRunningError):
-        bounded.call_with_deadline(lambda: release.wait(3), deadline=time.monotonic() + .03,
-                                   resource_key='birth-reference')
+        bounded.call_with_deadline(operation, deadline=clock.now + .03, resource_key='birth-reference')
     call = bounded._CALLS['birth-reference']
     original_started = call.worker._started
     original_lock = getattr(call.worker, '_tstate_lock', None)
     try:
         call.worker._started = threading.Event()
         assert call.retained()
-        assert not call.worker_observation.wait_until(time.monotonic() + .03)
+        assert not call.worker_observation.wait_until(clock.now + .03)
         call.worker._started = original_started
         # 当前 CPython 3.12 的真实退出锁替换为未锁新对象，也不能把原活线程洗成已退出。
         if original_lock is not None:
