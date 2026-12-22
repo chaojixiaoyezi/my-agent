@@ -16,7 +16,6 @@ tests, and runtime entrypoints all target the same command surface.
 
 import argparse
 import faulthandler
-import gc
 import hashlib
 import json
 import logging
@@ -1837,9 +1836,6 @@ def _heal_runtime_db_before_agent(args) -> None:
 # 函数用途: 保持原认证、恢复、循环与收尾顺序，并保存本代真实身份。
 def _run_standalone_gateway(args, lifecycle) -> int:
     _tune_gateway_gil_switch_interval()
-    # 3.14t 每次自动回收都停下所有线程。默认净新增达到存活数的四分之一就触发，百万对象的堆上，几十个窗口平时的一收一放就够了；
-    #   攒满 50 万个净新增容器对象再考虑。存活超过 200 万后仍按四分之一放大，内存比上次回收后涨过一成照样回收。
-    gc.set_threshold(500_000)
     boot = getattr(args, "_gateway_startup", None)
     startup_checkpoint()
     agent = make_agent(args)
