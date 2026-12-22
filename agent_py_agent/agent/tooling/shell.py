@@ -938,8 +938,7 @@ def _sandbox_exec(
         protected_write_paths=tuple(
             Path(r).expanduser().resolve(strict=False)
             for r in protection.absolute_paths
-        ) + tuple(path.resolve(strict=False) if path.exists() or path.is_symlink() else path
-                  for path in host_paths.readonly),
+        ) + tuple(path.resolve(strict=False) if os.path.lexists(path) else path for path in host_paths.readonly),
         write_scope_denied_roots=protection.denied_roots,
         implicit_attempt_write_roots=write_roots is None and not host_policy.exact_read_scope,
         full_access=layout_access,
@@ -1010,7 +1009,7 @@ def _host_sandbox_paths_for(owner_text: str, persona_text: str, *, full_access: 
         return HostSandboxPaths()
     owner = Path(owner_text).expanduser().resolve(strict=False) if owner_text else None
     return host_sandbox_paths(agent_home, owner, system=sys.platform, compact=full_access,
-                              foreground_admin_full_access=foreground_admin_full_access)
+                              foreground_admin_full_access=foreground_admin_full_access, own_home=Path(anchor))
 
 
 # LLM: H2：模型命令看不到宿主托管存储（唯一声明 path_access_policy.HOST_MANAGED_OWNER_STORE_PARTS）。owner 隔离时只盖本 owner 的

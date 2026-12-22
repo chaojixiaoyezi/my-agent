@@ -125,6 +125,35 @@ def test_bwrap_owner_count(tmp_path, provider, linux_argv, monkeypatch):
                 assert (b - a) * (1140 - 100) == (c - b) * (100 - 1), json.dumps(scans)
 
 
+def test_other_owner_names_are_not_looked_up_over_and_over(tmp_path, linux_argv):
+    """每条全权命令都要过一遍所有用户：别人家的保护名称大多不存在，看一次就够，上级目录整次只解析一次。"""
+    calls = {}
+    for size in (20, 60):
+        home = _layout((tmp_path / f"n{size}" / "store").resolve(), size, False)
+        persona_process_projection(home, all_owners=True)
+        _, calls[size] = _count(_shell_argv, home)
+    names = len(path_access_policy.HOST_CONFIG_OWNER_PARTS) + len(path_access_policy._owner_state_parts())
+    per_owner = [(more - less) / 40 for less, more in zip(calls[20], calls[60], strict=True)]
+    assert sum(per_owner) < 4 * names, per_owner
+
+
+@pytest.mark.parametrize("mode", ["read_only", "isolate"])
+def test_other_owner_name_linked_elsewhere_keeps_its_target_read_only(tmp_path, linux_argv, mode):
+    """别人家整个目录收紧后，家里的保护名称不再逐个挂；但指到目录之外或指进本人家里的链接，目标仍须只读。"""
+    root = (tmp_path / "store").resolve()
+    home = _layout(root, 3, False)
+    first, second = (root / f"owners/providers/feishu/users/peer0000{i}" for i in range(2))
+    shared, own, other = root / "shared/linked", home / "workspace/linked", second / "linked"
+    for peer, name, target in ((first, "config", shared), (first, "capability_requests", own), (second, "config", other)):
+        target.mkdir(parents=True)
+        (peer / name).symlink_to(target, target_is_directory=True)
+    argv = _shell_argv(home, mode)
+    assert view(argv, shared / "file")[0] == view(argv, own / "file")[0] == "--ro-bind"
+    assert view(argv, home / "workspace/out")[0] == view(argv, root / "shared/out")[0] == "--bind"
+    assert view(argv, other / "file")[1] is None or view(argv, other / "file")[0] == "--ro-bind"
+    assert not any(arg.startswith((str(first), str(second))) for arg in argv)
+
+
 @pytest.mark.parametrize("provider", [False, True])
 @pytest.mark.parametrize("mode", ["read_only", "isolate"])
 def test_full_shell_isolates_other_homes_and_preserves_host_rules(tmp_path, linux_argv, provider, mode):
