@@ -313,8 +313,8 @@ def test_a_flood_of_unsent_notices_gives_up_the_oldest_and_says_so(tmp_path, mon
                                                "delivery_extras": job["delivery_extras"]}, f"第 {number} 条", now=1000 + number)
     assert [row["run_id"] for row in pending(case, job)] == [f"srun_{number}" for number in range(2, 18)]
     given_up = attention(case, job)["notice_outcomes"]["srun_0"]["people"][""]
-    assert given_up == [{"label": "张三", "status": "failed", "reason": "积压的通知太多，这一条不再重试"}]
-    assert len(pending(case, job, "notice_unreached")) == 2
+    assert given_up == [{"label": "张三", "status": "failed", "reason": "积压的通知太多，不再重试"}]
+    assert len(pending(case, job, "notice_unreached")) == 1 and attention(case, job)["people_missed"]["rounds"] == 2
 
 
 # ---- 监控自己失败 ----
@@ -465,7 +465,8 @@ def test_a_busy_ledger_never_fails_or_repeats_the_run(tmp_path, monkeypatch):
 
     monkeypatch.setattr(case.repo, "update_job_attention", busy)
     row = run_round(case, job)
-    assert row["status"] == "done" and row["delivery_status"] == "sent"
+    # 主通知已经发出；转告还欠着，所以这一轮的投递先记成待完成，补上后改成已发（见 test_monitor_reach_debts）。
+    assert row["status"] == "done" and row["delivery_status"] == "pending"
     assert case.transport.texts() == ["库存只剩 3 件"] and len(case.transport.rings) == 1
 
 

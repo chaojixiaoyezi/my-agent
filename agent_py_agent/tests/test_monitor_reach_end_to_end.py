@@ -112,7 +112,7 @@ import os, sys
 from pathlib import Path
 import pytest
 from agent_py_agent.agent.adapter import feishu
-from agent_py_agent.agent.conversation import background_delivery
+from agent_py_agent.agent.conversation import background_delivery, runtime
 from agent_py_agent.agent.scheduler import notice_reach
 from agent_py_agent.tests import _monitor_reach as reach
 from agent_py_agent.tests.test_monitor_reach_end_to_end import BOTS, FULL
@@ -139,13 +139,19 @@ module, name, killed = {
     "rings_recorded": (notice_reach, "record_rings", die_after(notice_reach.record_rings)),
     "reply_frozen": (background_delivery, "_commit_background_response", die),
     "people_sent": (notice_reach, "_settle_people", die),
+    "ledger_busy": (runtime, "_finish_scheduler_wake_claim", die),
 }[point]
 patch.setattr(module, name, killed)
+if point == "ledger_busy":
+    def busy(*_args, **_kwargs):
+        raise BlockingIOError(11, "synthetic store lock busy")
+    patch.setattr(case.repo, "update_job_attention", busy)
 reach.run_round(case, job)
 """
 
 
-POINTS = ("before_people", "people_queued", "message_sent", "rings_recorded", "reply_frozen", "people_sent")
+# ledger_busy：监控账一直写不进去，主通知发完、这一轮还没收口就被杀；转告只记在冻结的回复里。
+POINTS = ("before_people", "people_queued", "message_sent", "rings_recorded", "reply_frozen", "ledger_busy", "people_sent")
 
 
 @pytest.mark.parametrize("point", POINTS)

@@ -14,6 +14,7 @@ from agent_py_agent.agent.capability import channel_message_tool
 from agent_py_agent.agent.conversation.background_delivery import flush_attention
 from agent_py_agent.agent.conversation.channels import UrgentOutcome
 from agent_py_agent.agent.delivery.registry import NOTIFY_CHANNEL
+from agent_py_agent.agent.scheduler import notice_reach
 from agent_py_agent.agent.scheduler.execution_policy import resolve_execution_target
 from agent_py_agent.agent.scheduler.monitor_state import MonitorAssetChange
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
@@ -142,6 +143,34 @@ def test_a_script_cannot_add_people(make, owner):
     assert "没有通知到 第 2 个（尾号 5678）、第 3 个（邮箱）" in said
 
 
+@pytest.mark.parametrize("owner", SCRIPT_OWNERS)
+def test_a_script_message_says_itself_who_was_not_told_when_the_ledger_is_down(make, monkeypatch, owner):
+    """脚本消息没有冻结重投可以补账：发给创建人的这条消息和脚本回执里当场说清楚。"""
+    from agent_py_agent.agent.scheduler.repository import SchedulerStateError
+
+    case, job = make(owner, _intent(urgent=["phone"], notify={}), extras={"notify": {"people": [PHONE, MAIL]}})
+    real = case.repo.update_job_attention
+
+    def busy(*_args, **_kwargs):
+        raise SchedulerStateError("synthetic", error_code="SCHEDULER_STORE_BUSY")
+
+    reach_queue = notice_reach.ScriptReach.queue_people
+
+    def down_while_queueing(*args):
+        monkeypatch.setattr(case.repo, "update_job_attention", busy)
+        try:
+            return reach_queue(*args)
+        finally:
+            monkeypatch.setattr(case.repo, "update_job_attention", real)
+
+    monkeypatch.setattr(notice_reach.ScriptReach, "queue_people", down_while_queueing)
+    row = _round(case, job)
+    said = f"{LOW}\n\n（没有通知到 张三、李四：监控账暂时写不进去，请自己转告。）"
+    assert row["status"] == "done" and case.transport.texts().count(said) == 1
+    assert LOW not in case.transport.texts(NOTIFY_CHANNEL)
+    assert [ring[2] for ring in case.transport.rings if ring[0] == "feishu"] == ["phone"]
+
+
 def test_a_script_naming_people_for_a_monitor_without_a_list_is_answered(make):
     case, job = make("feishu-user", _intent(notify={}))
     row = _round(case, job)
@@ -182,7 +211,8 @@ def test_a_script_outside_a_monitor_says_that_notify_has_no_list(tmp_path, monke
 
     case = reach_case(tmp_path, monkeypatch, "feishu-user")
     reach = ScriptReach.of(case.agent, "task-of-a-chat", "key")
-    assert reach.run is None and "notify 只在监控里有效" in reach.queue_people({"people": ["张三"]}, LOW, ())["notify"]
+    message, told = reach.queue_people({"people": ["张三"]}, LOW, ())
+    assert reach.run is None and message == LOW and "notify 只在监控里有效" in told["notify"]
     assert reach.finish([{"kind": "phone", "status": "confirmed", "text": "电话加急已打出"}]) is None
     assert reach.ring_fields(["phone"]) == {"urgent": ("phone",), "urgent_people": ()} and reach.ring_fields(()) == {}
 

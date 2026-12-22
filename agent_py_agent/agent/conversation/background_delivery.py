@@ -74,12 +74,33 @@ ROUTE_EXTERNAL = "external"
 _ROUTE_UNDECLARED = "undeclared"
 
 
+# LLM: 冻结里可能记着上次没写进监控账的转告和加急结果。先补这些，再走原路径：原轮可能已按中断结清，原路径会把回复抑制掉，
+#   但答应转告的人不能跟着没了。还写不进去就继续欠着，唤醒留到下次重投；已外发的正文不会再发。
+# 函数用途: 后台回复落账和重投的唯一入口，返回本次提交的真实结果。
+def record_background_response(
+    delivery: BackgroundDeliveryDependencies,
+    request: BackgroundDeliveryRequest,
+    delivery_context: DeliveryContext,
+    internal_content: str,
+    **options,
+) -> BackgroundDeliveryCommit:
+    from ..scheduler.notice_reach import pay_frozen_debt
+
+    frozen = options.get("frozen_retry")
+    paid = pay_frozen_debt(delivery.agent, frozen, delivery.channels)
+    if frozen is not None and frozen.monitor_owed and frozen.monitor_owed["local"]:
+        # 只留档的回复因为欠账才冻结；原轮按中断结清后查不到它的通知方式，不能变成对外发送。
+        options["local_transcript_only"] = True
+    commit = _record_background_response(delivery, request, delivery_context, internal_content, **options)
+    return commit if paid else replace(commit, monitor_owed=True, outbox_frozen=True)
+
+
 # LLM: canonical 记录与外部投递是两条独立事实：正文归属看路线归属（声明级），外发成功与否只看回执。
 # 未送达但有外发义务的正文必须整封冻结在唤醒上重投，不能在无记录的情况下确认唤醒；
 # frozen_retry 非空表示这是重投：整封 envelope（正文/附件/过程/metadata）都来自冻结载荷。
 # 已外发的冻结回执只补canonical，不受新准入否决而再次外发；未外发事件仍须原generation与开始CAS。
 # 函数用途: 委派仅内部留档，普通及多线通知沿原sender和外发门提交；多线失败只重投欠账目标。
-def record_background_response(
+def _record_background_response(
     delivery: BackgroundDeliveryDependencies,
     request: BackgroundDeliveryRequest,
     delivery_context: DeliveryContext,
@@ -247,15 +268,17 @@ def _record_background_owner_response(
     origin_valid = _validated_background_origin(delivery.agent, request, delivery_context, frozen_retry)
     from ..scheduler.notice_reach import (
         finish_result_notice,
+        monitor_debt,
         queue_people,
         result_ring_fields,
         result_run,
     )
 
     scheduled = result_run(delivery, request, message_metadata)
+    people, owed = [item.name for item in attachments], None
     if scheduled is not None:
         # 转告先落账再发主通知：之后任何一处中断，都不会漏掉名单里的人；多个目标和重投只排一次。
-        queue_people(delivery.agent, scheduled, projection.content, attachments=[item.name for item in attachments])
+        queued = queue_people(delivery.agent, scheduled, projection.content, attachments=people)
         envelope = replace(envelope, **result_ring_fields(delivery.agent, scheduled, delivery_context, local=local_transcript_only))
     receipt, delivery_status = _background_delivery_for_origin(
         delivery, delivery_context, envelope,
@@ -265,8 +288,12 @@ def _record_background_owner_response(
     )
     if scheduled is not None:
         # 在冻结之前记：这里中断后会用同一投递键重入，投递层交还同一份加急结果，不会再打一次。
-        finish_result_notice(delivery.agent, scheduled, delivery_context, receipt, channels=delivery.channels,
-                             only_route=not (local_transcript_only or delivery_target_key))
+        facts, recorded = finish_result_notice(delivery.agent, scheduled, delivery_context, receipt, channels=delivery.channels,
+            only_route=not (local_transcript_only or delivery_target_key),
+            known=frozen_retry.monitor_owed["rings"] if frozen_retry is not None and frozen_retry.monitor_owed else [])
+        if not (queued and recorded):
+            # 监控账这时写不进去：主通知照发，欠的事随回复冻结在唤醒上，由原有的冻结重投补写。
+            owed = monitor_debt(scheduled, people, facts, local=local_transcript_only)
     from ..scheduler.watchdog import RUN_BUDGET_CODE
 
     if getattr(receipt, 'error_code', '') == RUN_BUDGET_CODE:
@@ -286,11 +313,12 @@ def _record_background_owner_response(
         receipt_id=str(getattr(receipt, 'receipt_id', '') or ''), target=delivery_context.target,
         ownership=route.ownership, canonical_record=bool(route.canonical_record and origin_valid or delivery_status == 'sent'),
         persisted=False, credential_redaction_verified=cred_verified,
-        goal_slice_facts=frozen_retry.goal_slice_facts if frozen_retry is not None else goal_slice_facts)
+        goal_slice_facts=frozen_retry.goal_slice_facts if frozen_retry is not None else goal_slice_facts,
+        monitor_owed=owed)
     persist_frozen = partial(_freeze_pending_owner_delivery, delivery.store)
     if delivery_observer is not None:
         gate.write("frozen_retry", PublicationWrite(freeze, delivery_observer, withheld))
-    if (delivery_status == 'sent' or freeze.canonical_record) and delivery_observer is None:
+    if (delivery_status == 'sent' or freeze.canonical_record or owed) and delivery_observer is None:
         # 本地 origin 同样欠 canonical；在 commentary/final 的任何可能失败写入前冻结整封。
         gate.write("frozen_retry", PublicationWrite(freeze, persist_frozen, withheld))
     commit = gate.publish("final", PublicationWrite(None, lambda _: _commit_background_response(
@@ -317,6 +345,9 @@ def _record_background_owner_response(
 
         settle(delivery.store.storage, request.thread_id, request.task_id,
                message_metadata.get("user_reply_input_ids", ()))
+    if owed and (frozen_now or delivery_observer is not None):
+        # 多线目标的欠账由 record_alert_delivery 留着这个目标不结，单路线已经冻结；冻结不了就只能照原样结案。
+        commit = replace(commit, monitor_owed=True)
     return replace(commit, outbox_frozen=frozen_now) if frozen_now else commit
 
 
@@ -392,6 +423,8 @@ class FrozenOwnerDelivery:
     credential_redaction_verified: bool = True
     # Goal 续跑片的宿主计数与结束原因（私有冻结数据，不进 canonical metadata）；旧载荷没有时为 None。
     goal_slice_facts: dict[str, object] | None = None
+    # 回复发出时没写进监控账的转告和加急结果（私有冻结数据）；没有欠账时为 None。
+    monitor_owed: dict[str, object] | None = None
 
 
 # LLM: 冻结判定所需的全部事实；target 必须用已解析的投递目标，不能回读 request.route_target。
@@ -412,6 +445,7 @@ class _OwnerDeliveryFreeze:
     receipt_id: str = ""
     credential_redaction_verified: bool = True
     goal_slice_facts: dict[str, object] | None = None
+    monitor_owed: dict[str, object] | None = None
 
 
 # LLM: 外发义务未完成、应有 canonical 记录未提交，或容量报告要求保留时，冻结完整载荷。
@@ -428,7 +462,7 @@ def _freeze_pending_owner_delivery(
     if not (str(freeze.content or "").strip() or freeze.delivery_artifacts):
         return False
     status = str(freeze.delivery_status or "").strip().lower()
-    if status in {"suppressed", "local_only"}:
+    if status == "suppressed" or status == "local_only" and not freeze.monitor_owed:
         return False
     obligation = _background_delivery_obligation(
         target=freeze.target,
@@ -439,6 +473,7 @@ def _freeze_pending_owner_delivery(
     if not (
         external_pending
         or canonical_pending
+        or freeze.monitor_owed
     ):
         return False
     # 冻结成功与否必须来自 store 的真实写入结果：唤醒不存在/已不是 pending 时
@@ -462,6 +497,7 @@ def _freeze_pending_owner_delivery(
             "credential_redaction_verified": bool(freeze.credential_redaction_verified),
             "created_at": time.time(),
             **({"goal_slice_facts": dict(freeze.goal_slice_facts)} if freeze.goal_slice_facts is not None else {}),
+            **({"monitor_owed": freeze.monitor_owed} if freeze.monitor_owed else {}),
         },
     )
     return cached is not None
@@ -498,6 +534,7 @@ def frozen_owner_delivery(payload: dict[str, object]) -> FrozenOwnerDelivery:
         ownership=str(payload.get("ownership") or ""),
         credential_redaction_verified=verified,
         goal_slice_facts=dict(goal_slice_facts) if isinstance(goal_slice_facts, dict) else None,
+        monitor_owed=payload.get("monitor_owed"),
     )
 
 
@@ -1087,6 +1124,8 @@ def background_owner_delivery_committed(
 ) -> bool:
     """Acknowledge owner-facing wakes only after their real delivery commit."""
 
+    if commit.monitor_owed:
+        return False
     status = str(commit.delivery_status or "").strip().lower()
     if status == "sent":
         # 外发成功但这条路线本来要靠 canonical 承担交付时，本地落账失败同样不能确认：
