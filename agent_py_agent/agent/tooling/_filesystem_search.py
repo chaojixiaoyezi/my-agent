@@ -22,7 +22,6 @@ from typing import Any
 
 from ..common.cancellation import ToolCancelled, raise_if_cancelled, register_cancellation_callback
 from ..common.process_spawn import spawn_popen
-from ..io.sqlite_probe import is_sqlite_file
 from ._filesystem_helpers import (
     _FALLBACK_SCAN_MAX_FILES,
     _FALLBACK_SCAN_MAX_SECONDS,
@@ -232,7 +231,7 @@ def _observe_search_source(tool, path: Path) -> tuple[int, ...]:
 def _checked_search_file(tool, path: Path):
     state = _SEARCH_STATE.get()
     expected = _observe_search_source(tool, path)
-    if is_sqlite_file(path):
+    if tool.is_sqlite_file(path):
         # 库不是文本，沿坏编码记入覆盖状态；不为此打开一个宿主可能正连着的库。
         raise UnicodeDecodeError('utf-8', b'', 0, 0, 'SQLite 数据库不是文本')
     with path.open('rb', buffering=0) as handle:

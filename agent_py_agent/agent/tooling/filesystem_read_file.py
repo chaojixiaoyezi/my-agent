@@ -14,7 +14,6 @@ from ..common.text_file_window import (
     text_file_index,
     text_file_index_from_checkpoint,
 )
-from ..io.sqlite_probe import is_sqlite_file
 from ..path_recovery_hints import suggest_workspace_typo_target
 from ._filesystem_helpers import (
     _canonical_agent_final_report_target,
@@ -242,7 +241,7 @@ def _execute_read_file_request(request: ReadFileRequest) -> ToolHandlerOutcome:
 # 函数用途: 返回可续读文本窗口；非文本结果引导模型选择已配置的合适能力。
 def _ordinary_file_result(request: ReadFileRequest) -> ToolHandlerOutcome:
     target = request.target
-    if is_sqlite_file(target):
+    if request.tool.is_sqlite_file(target):
         # 库不是文本，结论不变；但不能为了得出它而打开一个宿主可能正连着的库。
         return _non_text_file_result()
     if _has_char_window_params(request.params):
