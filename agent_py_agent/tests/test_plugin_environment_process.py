@@ -1,7 +1,9 @@
 """环境命令的取消与退出回执替身测试，不启动插件或真实模型。"""
 
 import os
+import subprocess
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -180,4 +182,35 @@ def test_host_startup_slower_than_three_seconds_within_deadline_is_still_handed_
         for holder in barrier.holders:
             holder.join()
     assert barrier.statuses == ["starting"], "屏障须落在宿主发布 running 之前"
+    assert output.strip() == b"prepared"
+
+
+# 回归（CI 20261222）：命令已经成功、记录也写了“已退出”，宿主进程自己过了 2 秒才退出，旧的固定 2 秒把整次启用
+#   判成 preparation_timeout。宿主晚走用替身表示：给它的等待不足 2.5 秒就报超时，用例自己不用真等。
+def test_finished_command_counts_when_its_host_leaves_late(tmp_path, monkeypatch):
+    operation = environment_operation(resolve_owner_home(tmp_path), package_wheels(make_wheel()))
+    launch = module.start_background_process
+
+    class LateLeaver:
+        def __init__(self, process):
+            self.process = process
+
+        def __getattr__(self, name):
+            return getattr(self.process, name)
+
+        def wait(self, timeout):
+            if timeout < 2.5:
+                raise subprocess.TimeoutExpired(self.process.args, timeout)
+            return self.process.wait(timeout)
+
+    def launch_late_leaver(*args, **kwargs):
+        hosted = launch(*args, **kwargs)
+        return replace(hosted, process=LateLeaver(hosted.process))
+
+    monkeypatch.setattr(module, "start_background_process", launch_late_leaver)
+    output = module.run_environment_process(
+        (sys.executable, "-I", "-c", "print('prepared')"), cwd=tmp_path,
+        environment=module.preparation_environment(tmp_path), deadline=module.time.monotonic() + 45,
+        operation=operation, stage="probe", capture=True,
+    )
     assert output.strip() == b"prepared"
