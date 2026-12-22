@@ -14,7 +14,7 @@ from ..common.nofollow_fs import ensure_private_dir
 from ..common.path_segments import safe_path_segment
 from ..io.verified_read_cache import resolve_directory_cached
 from ..path_access_policy import PRIVATE_INTERACTIONS_OWNER_PARTS
-from .home_layout import MyAgentHomePaths, _write_seed_file
+from .home_layout import MyAgentHomePaths, _write_seed_file, reset_damaged_quota
 from .home_layout_v2 import owner_memory_navigation, publish_owner_seed
 from .owner_policy_seed_payloads import (
     default_memory_policy_payload,
@@ -155,6 +155,9 @@ def ensure_owner_home(root: str | Path, identity: OwnerIdentity | None = None) -
     _upgrade_untouched_group_persona(result)
     for path, payload in _owner_seed_jsons(result, permissions):
         _write_seed_json(path, payload)
+    if (result.identity.provider, result.identity.owner_kind) != ("local", "user"):
+        # 受管本机用户的上限由管理员逐个设定，默认值会比它宽，坏了照旧拒绝写入，等管理员重设。
+        reset_damaged_quota(result.quota_json)
     if permissions is None:
         _release_interrupted_seed_link(result.permissions_json)
     return result
