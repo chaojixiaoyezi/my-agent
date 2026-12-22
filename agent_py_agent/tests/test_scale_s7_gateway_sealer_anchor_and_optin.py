@@ -6,6 +6,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -65,15 +66,66 @@ def _no_index(*_args, **_kwargs):
     raise AssertionError('hot path must not open the receipt index')
 
 
-def test_default_owner_maintenance_retires_originals_and_readers_follow(tmp_path):
+def test_default_owner_maintenance_retires_originals_and_readers_follow(tmp_path, monkeypatch):
+    from agent_py_agent.agent.common import json_io
+    from agent_py_agent.agent.concurrency import lock_order
+    from agent_py_agent.agent.io import readonly_sqlite, sqlite_pool
+    from agent_py_agent.agent.user_space import owner_maintenance
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
     from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
 
     home = ensure_my_agent_home(tmp_path / 'home')
     paths = gateway_paths_from_root(runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace'])
     payload, _ = _settled(paths)
-    assert run_owner_retention_if_due(home, now=2_000_000, include_global_indexes=False).ran
+
+    class SliceClock:
+        now = time.monotonic()
+
+        def monotonic(self):
+            return self.now
+
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+    # CI 的首片可能耗尽，沿真实车道截止模拟；封存、SQLite 和通用文件锁使用同一单调钟。
+    clock = SliceClock()
+    for module in (owner_maintenance, archive, json_io, lock_order, readonly_sqlite, sqlite_pool):
+        monkeypatch.setattr(module, 'time', clock)
+    seal = archive.seal_gateway_receipts_slice
+    first_slice = []
+
+    def expire_first_slice(workspace, **options):
+        if first_slice or workspace.root != paths.root:
+            return seal(workspace, **options)
+        clock.now = options['deadline']
+        first_slice.append(seal(workspace, **options))
+        return first_slice[-1]
+
+    monkeypatch.setattr(archive, 'seal_gateway_receipts_slice', expire_first_slice)
+    now = 2_000_000
+    result = owner_maintenance.run_owner_retention_if_due(home, now=now, include_global_indexes=False)
+    assert result.ran
+    state_path = home.owner_data_dir / 'maintenance.json'
+    [expired] = first_slice
+    assert expired['complete'] is False and expired['scanned_entries'] == 0
+    assert expired['errors'] == [] and (paths.terminal / 'request-a.json').exists()
+    state = json.loads(state_path.read_bytes())
+    storage = state['storage_maintenance']
+    cursor = storage['cursors']['gateway_terminal']
+    assert state['maintenance_partial'] is True and 'gateway_terminal' in storage['pending_kinds']
+    while cursor['complete'] is False:
+        due = owner_maintenance.owner_retention_maintenance_at(home.owner_home_dir, now=now, marker=state)
+        assert due is not None and due >= now
+        clock.now += due - now
+        now = due
+        result = owner_maintenance.run_owner_retention_if_due(home, now=now, include_global_indexes=False)
+        assert result.ran, result.status
+        state = json.loads(state_path.read_bytes())
+        following = state['storage_maintenance']['cursors']['gateway_terminal']
+        assert following != cursor, {'resume_after': cursor['resume_after'],
+                                     'complete': cursor['complete'], 'errors': len(cursor['errors'])}
+        cursor = following
+    assert cursor['complete'] is True and not cursor['errors']
     assert not (paths.terminal / 'request-a.json').exists()
     assert archive.gateway_terminal_exists(paths, 'request-a.json')
     sealed = read_gateway_terminal_envelope_report(paths.terminal / 'request-a.json', include_sealed=True)
