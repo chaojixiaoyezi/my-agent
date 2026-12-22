@@ -64,6 +64,9 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
         assert stop_res.get("control_state") != "completed", stop_res
         stop_op = stop_res["operation_id"]
 
+        # 202 只证明停止义务已登记：等原回合记下取消（或已经退场）再放行模型，否则答案先到，回合会照常完成。
+        _until(lambda: client.processing(turn).get("cancel_requested") is True or not client.processing(turn),
+               "停止送达原回合")
         # 本地退场可能先于轮询完成；挂起中的 pending 证据由 test_hc_own_stop_transport 确定地覆盖。
         backend.allow_followup.set()
         backend.release_endpoint("p2-stop-accepted")
