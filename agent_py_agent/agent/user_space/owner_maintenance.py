@@ -631,14 +631,20 @@ def _owner_retention_schedule(home: Path, *, now, marker) -> tuple[float | None,
         quota_at = _timestamp(observation['quota_retry_at'])
     if quota_at is None and owner_quota_reconcile_pending(home, require_ledger=True):
         return current, ''
-    if _maintenance_pressure_due(home, marker, current, last_attempt):
-        return current, ''
-    return min(at for at in (daily_at, partial_at, quota_at) if at is not None), ''
+    pressure_at = None
+    if (_owner_pressure_for_root(home) or {}).get('level') in ('high', 'critical'):
+        # 告急复做也给绝对时刻：定时器准点触发，不靠每分钟重算才发现已经到点。
+        pressure_at = max(current, _maintenance_pressure_at(marker, last_attempt))
+    return min(at for at in (daily_at, partial_at, quota_at, pressure_at) if at is not None), ''
+
+
+def _maintenance_pressure_at(marker: dict, last_attempt: float) -> float:
+    pressure_attempt = max(last_attempt, _timestamp(marker.get('maintenance_independent_attempt_at')))
+    return pressure_attempt + _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS
 
 
 def _maintenance_pressure_due(home: Path, marker: dict, current: float, last_attempt: float) -> bool:
-    pressure_attempt = max(last_attempt, _timestamp(marker.get('maintenance_independent_attempt_at')))
-    return (current - pressure_attempt >= _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS
+    return (current >= _maintenance_pressure_at(marker, last_attempt)
             and (_owner_pressure_for_root(home) or {}).get('level') in ('high', 'critical'))
 
 

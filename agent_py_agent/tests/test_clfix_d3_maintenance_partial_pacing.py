@@ -348,6 +348,17 @@ def test_parked_pins_do_not_reenter_on_independent_work(pin_home, pin_reports, m
         assert not _due(pin_home, at + 1)
 
 
+@pytest.mark.parametrize("level", ["normal", "high", "critical"])
+def test_quota_pressure_names_its_next_run_in_advance(home, monkeypatch, level):
+    # The gateway arms a timer from this value; an unchanged owner is not recomputed every minute any more.
+    (home.owner_data_dir / "maintenance.json").write_text(json.dumps({"last_attempt_at": T0, "last_daily_cleanup_at": T0}))
+    monkeypatch.setattr(maintenance, "_owner_pressure_for_root", lambda _root: {"level": level})
+    expected = T0 + (86_400 if level == "normal" else REDUE)
+    assert maintenance.owner_retention_maintenance_at(home.owner_home_dir, now=T0 + 1) == expected
+    late = T0 + REDUE + 7
+    assert maintenance.owner_retention_maintenance_at(home.owner_home_dir, now=late) == max(late, expected)
+
+
 @pytest.mark.parametrize("node_status", ["complete", "partial", "cleanup"])
 def test_candidate_checkpoint_never_reopens_pin_but_unresolved_remains_due(pin_home, pin_reports, node_status):
     observations, _ = pin_reports
