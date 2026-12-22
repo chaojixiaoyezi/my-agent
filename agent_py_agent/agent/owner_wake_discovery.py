@@ -4463,6 +4463,18 @@ def _ledger_heal_reason(repo: RuntimeRepository, run_row) -> str:
     return "user_interrupt_expired" if expired else "terminal_run_ledger_stale"
 
 
+# LLM: 普通停止把执行轮记成 cancelled，请求留在网关里，重启后由它自己续跑；只认这次执行自己记下的请求编号（接着旧任务问的一句，
+#   编号与任务不同）。请求在处理中与排队之间换位，所以处理中看两次。只看默认的网关目录：另配 gateway_workspace 时按原规则收口。
+# 函数用途: 判断被收回执行权的这次执行，它的请求是否还没有结束。
+def _request_still_in_gateway(owner_home: Path, attempt) -> bool:
+    owners = next((parent for parent in owner_home.parents if parent.name == "owners"), None)
+    request_id = attempt and json.loads(attempt["metadata_json"]).get("request_stage_timing", {}).get("request_id")
+    if owners is None or not request_id:
+        return False
+    requests = owners / "local/main/workspace/runtime/services/gateway/requests"
+    return any((requests / place / f"{request_id}.json").exists() for place in ("processing", "pending", "processing"))
+
+
 # LLM: 扫描快照不是写权限；与执行器换代共用 task transition 锁，重新核对当前 attempt 与 Goal。
 # 函数用途: 防止旧取消记录盖掉已续接的执行，或把有持续目标的一轮中断升级成整项任务取消。
 def _project_task_ledger_terminal(
@@ -4492,6 +4504,8 @@ def _project_task_ledger_terminal(
         ledger = owner_home / "data" / "scheduler" / "store.json"
         if ledger.is_file() and task_id in json.loads(ledger.read_text(encoding="utf-8"))["runs"]:
             return True  # 重启收回了执行权的定时轮次还在调度账里：由调度重新领取并收口，不能当成取消。
+        if _request_still_in_gateway(owner_home, repo.get_attempt(current["current_attempt_id"])):
+            return True  # 重启打断的请求正排队等着续跑：由它自己接着做并收口，不能当成取消。
         try:
             goal = (
                 store.goals.load(link.thread_id, task_id=task_id)

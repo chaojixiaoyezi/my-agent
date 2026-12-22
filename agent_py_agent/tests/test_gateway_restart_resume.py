@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent import owner_wake_discovery
 from agent_py_agent.agent.agent_core import _tool_loop_service as loop
 from agent_py_agent.agent.agent_core import provider_transient_auto_resume as retry
 from agent_py_agent.agent.backends import ProviderTransientError
@@ -243,6 +244,53 @@ def test_shutdown_receipt_and_same_turn_resume(tmp_path, monkeypatch, caplog, ph
     assert _recover(paths, successor)["requeued"] == 0
     assert not pending.exists() and not claim.path.exists()
     assert "GATEWAY_REQUEST_UNKNOWN_ERROR" not in caplog.text
+
+
+@pytest.mark.parametrize("owner", ("tui", "feishu"))
+def test_a_turn_waiting_for_its_restart_is_not_taken_for_cancelled(tmp_path, monkeypatch, owner):
+    """12-22 实测：普通重启后，已经写过文件的问题回来的是“已暂停处理”。它排队等续跑的几秒里，后台清点把任务收成了取消。"""
+    agent = _owner_agent(tmp_path, owner)
+    paths = gateway_paths(agent)
+    ensure_gateway_folders(paths)
+    services = agent.home_paths.root / "owners/local/main/workspace/runtime/services"
+    services.mkdir(parents=True, exist_ok=True)
+    (services / "gateway").symlink_to(paths.root)  # 夹具另配了网关目录；正式安装就在这里
+    rid, pending, _ = _ask(paths, agent, owner, "把这一行存成文件")
+    claim = claim_request(paths, pending)
+    wire = _Wire("tool")
+
+    def write_one_file(request):
+        reply = wire(request)
+        for call in reply["choices"][0]["message"].get("tool_calls", ()):
+            if call["function"]["name"] == "list_files":
+                call["function"] = {"name": "write_file", "arguments": json.dumps({"path": "note.txt", "content": "一行"})}
+        return reply
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=4) as pool:
+        turns = GatewayRequestContinuations(pool)
+        patch.setattr(http, "post_json", write_one_file)
+        _interrupt_phase(patch, "between_rounds", claim, turns, [], [])
+        _drive(agent, paths, claim, turns)
+    monkeypatch.setattr(store_claims, "process_identity_is_live", lambda _identity: False)
+    monkeypatch.setattr(daemon_metadata, "process_identity_is_live", lambda _identity: False)
+    successor = _owner_agent(tmp_path, owner)
+    assert _recover(paths, successor)["requeued"] == 1
+    link, = tmp_path.rglob(f"conversations/tasks/{rid}.json")
+
+    def look_through_unfinished_tasks():
+        scan = owner_wake_discovery.unfinished_task_ids_slice(link.parents[6], entry_limit=100_000, time_budget=60)
+        assert (scan.complete, scan.task_ids) == (True, ())
+        return json.loads(link.read_text(encoding="utf-8"))["status"]
+
+    assert look_through_unfinished_tasks() == "active"
+    replacement = claim_request(paths, pending)
+    assert look_through_unfinished_tasks() == "active"
+    monkeypatch.setattr(http, "post_json", _Wire(None))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        _drive(successor, paths, replacement, GatewayRequestContinuations(pool))
+    terminal = read_json_file(paths.terminal / f"{rid}.json")["terminal_response"]
+    assert terminal["ok"] and "RESUMED" in terminal["response"], terminal.get("error_code")
+    assert look_through_unfinished_tasks() == "completed"
 
 
 def test_saved_effect_label_cannot_replace_a_pure_read_contract(tmp_path):
