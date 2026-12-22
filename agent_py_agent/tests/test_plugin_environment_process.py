@@ -233,7 +233,7 @@ def test_a_stop_request_ends_the_wait_for_a_host_that_does_not_leave(tmp_path, m
     hosted = SimpleNamespace(record={"session_id": "exact-session"}, process=SimpleNamespace(poll=poll), store_root=tmp_path)
     monkeypatch.setattr(module, "start_background_process", lambda *a, **kw: hosted)
     monkeypatch.setattr(module, "ProcessSessionStore", lambda root: object())
-    monkeypatch.setattr(module, "_wait_for_preparation", lambda *a: {"status": "exited", "exit_code": 0})
+    monkeypatch.setattr(module, "_preparation_record", lambda *a: {"status": "exited", "exit_code": 0})
     monkeypatch.setattr(module, "stop_process_session",
                         lambda store, record, **kw: stopped.append(record) or SimpleNamespace(confirmed=True))
     with bind_cancellation_token(token), pytest.raises(ToolCancelled):
