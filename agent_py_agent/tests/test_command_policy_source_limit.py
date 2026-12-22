@@ -36,9 +36,9 @@ def test_boundary_exactly_at_limit_passes_and_plus_one_rejected() -> None:
 # 函数用途: 超限命令在 shlex 解析前被拒，且耗时远小于解析 1MB 所需的十几秒。
 def test_oversized_source_rejected_before_parse_under_50ms() -> None:
     big = "echo " + "x" * 1_000_000
-    start = time.perf_counter()
+    start = time.thread_time()
     decision = evaluate_command_policy(big, allow_shell_operators=True)
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start  # 只算本线程的 CPU：解析一兆字节必然烧 CPU，排队等核不算
     assert decision.allowed is False
     assert "COMMAND_SOURCE_TOO_LARGE" in decision.finding_codes
     assert elapsed < 0.05

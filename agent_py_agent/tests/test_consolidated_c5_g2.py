@@ -1240,9 +1240,9 @@ def test_percent_encoded_password_is_hidden(code_file):
 @pytest.mark.parametrize("code_file", [False, True])
 def test_long_unmatched_text_is_bounded(code_file):
     value = "redis://:" + "x" * 100_000
-    start = time.perf_counter()
+    start = time.thread_time()
     actual = redact_sensitive_text(value, code_file=code_file)
-    elapsed = time.perf_counter() - start
+    elapsed = time.thread_time() - start  # 回溯变多必然多烧 CPU，排队等核不算
     assert actual == value
     assert elapsed < 0.25
 
