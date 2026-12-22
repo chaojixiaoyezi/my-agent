@@ -77,6 +77,21 @@ def test_a_lost_or_damaged_index_is_refilled_from_the_archive_files(paths, how):
     assert segments.lookup_gateway_terminal_segment(paths, "requests/terminal", "new.json")
 
 
+def test_a_damaged_record_in_the_archive_costs_only_itself(paths, caplog):
+    _boot(paths)
+    for number in range(5):
+        _finish(paths, f"old-{number}")
+    segment = next((paths.receipt_archive / "segments").glob("*.jsonl"))
+    raw = segment.read_bytes()
+    at = raw.index(b"requests/terminal/old-2.json")
+    segment.write_bytes(raw[: at - 30] + b"\x00" * 40 + raw[at + 10:])
+    _damage(paths.receipt_archive / segments._INDEX, "empty")
+    _boot(paths)
+    names = {row[1] for row in _rows(paths) if row[0] == "requests/terminal"}
+    assert names == {f"old-{number}.json" for number in (0, 1, 3, 4)}
+    assert "GATEWAY_SEGMENT_FRAMES_DAMAGED count=1" in caplog.text
+
+
 def test_a_reader_refills_an_empty_index_by_itself(paths):
     _boot(paths)
     _finish(paths, "old")

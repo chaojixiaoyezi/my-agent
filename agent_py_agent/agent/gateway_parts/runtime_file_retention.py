@@ -858,6 +858,7 @@ def _archive_index_connection(index, connect, *, deadline=None, wait_for_index: 
 
 def _archived_rows(paths):
     """段里每条记录都自带去处、摘要和提交位：定位表没了就照它们重新登记，归档过的请求不会变成“没有这回事”。"""
+    damaged = 0
     for segment in sorted(os.listdir(paths.root.joinpath(*_SEGMENTS))):
         if not _SEGMENT.fullmatch(segment):
             continue
@@ -869,11 +870,19 @@ def _archived_rows(paths):
                     length += len(part)
                 # 提交位为 0 的整帧和中断留下的半截尾帧都没有发表过。
                 if part.endswith(b"\n") and head.startswith(_COMMIT_PREFIX + b"1,"):
-                    record = json.loads(head[:head.index(b',"body":')] + b"}")
-                    directory, _, name = record["original_relpath"].rpartition("/")
-                    yield (directory, name, segment, offset, length, record["sha256"], record["original_relpath"],
-                           record["packed_at"], int(record["is_legacy"]))
+                    try:
+                        record = json.loads(head[:head.index(b',"body":')] + b"}")
+                        directory, _, name = record["original_relpath"].rpartition("/")
+                        row = (directory, name, segment, offset, length, record["sha256"], record["original_relpath"],
+                               record["packed_at"], int(record["is_legacy"]))
+                    # keep: 计入 GATEWAY_SEGMENT_FRAMES_DAMAGED；段文件原样留着，只有这一条登记不回来。
+                    except (ValueError, KeyError):
+                        damaged += 1
+                    else:
+                        yield row
                 offset += length
+    if damaged:
+        logger.warning("GATEWAY_SEGMENT_FRAMES_DAMAGED count=%s 归档里有读不懂的记录，已跳过，其余照常登记", damaged)
 
 
 def _set_aside_damaged_segment_index(paths, index, error):
