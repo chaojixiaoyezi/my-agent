@@ -9,12 +9,8 @@ from ..conversation import user_visible_text
 from ..conversation.channels import _HOST_ABSOLUTE_PATH_RE
 
 # 沿用共用秘密语法，只补流切点，不另设一套凭据识别口径。
-_OPEN_URL = re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s]*\Z")
+_OPEN_URL = re.compile(log_redaction._URL_SCHEME + r"[^\s]*\Z")
 _KEY_TOKEN = re.compile(r"(?<![\w.-])([A-Za-z0-9_.-]+)")
-_UNCLOSED_XML_TOOL_BLOCK_RE = re.compile(
-    r"<(?:tool_calls?|tool_results?|function_calls?|function_responses?|function)\b[^>]*>.*\Z",
-    re.IGNORECASE | re.DOTALL,
-)
 
 
 def _retention_literals(identifiers: tuple) -> dict[str, None]:
@@ -287,24 +283,25 @@ def _safe_cut(raw: str, limit: int, identifiers: tuple, *,
         if (log_redaction._is_credential_key_name(key) or header) and match.end() >= tail_start:
             cut = min(cut, match.start())
     # 与原公开正文共用协议语法：成对块不能切开，未闭方括号块等完整后再投影，不能先泄露参数。
-    protocol_spans = []
-    for pattern in (user_visible_text._BRACKET_TOOL_BLOCK_RE, user_visible_text._FENCED_TOOL_BLOCK_RE,
-                    user_visible_text._XML_TOOL_BLOCK_RE, user_visible_text._BARE_FUNCTION_BLOCK_RE,
-                    user_visible_text._MEMORY_CONTEXT_BLOCK_RE):
+    paired_xml_spans = user_visible_text.tag_block_spans(raw, user_visible_text._XML_TOOL_OPEN_RE, unclosed_to_end=False)
+    protocol_spans = [span for span in (
+        *user_visible_text.bracket_tool_block_spans(raw), *paired_xml_spans,
+        *user_visible_text.tag_block_spans(raw, user_visible_text._MEMORY_CONTEXT_OPEN_RE, unclosed_to_end=True),
+    ) if span[0] < cut]
+    # 原投影的独占协议行与直接工具标签依赖行首和成对闭合。
+    for pattern in (user_visible_text._FENCED_TOOL_BLOCK_RE, user_visible_text._BARE_FUNCTION_BLOCK_RE,
+                    user_visible_text._PLAIN_TEXT_TOOL_LINE_RE):
         for match in pattern.finditer(raw):
             if match.start() < cut:
                 protocol_spans.append((match.start(), match.end()))
-    # 原投影的独占协议行与直接工具标签依赖行首和成对闭合。
-    for match in user_visible_text._PLAIN_TEXT_TOOL_LINE_RE.finditer(raw):
-        if match.start() < cut:
-            protocol_spans.append((match.start(), match.end()))
     direct_end = 0
     for match in user_visible_text._DIRECT_XML_TOOL_OPEN_RE.finditer(raw):
-        if match.start() >= cut:
+        tag_end = raw.find(">", match.end()) + 1
+        if match.start() >= cut or not tag_end:
             break
         if match.start() < direct_end:
             continue
-        close = re.compile(rf"</{re.escape(match.group('tag'))}\s*>", re.IGNORECASE).search(raw, match.end())
+        close = re.compile(rf"</{re.escape(match.group('tag'))}\s*>", re.IGNORECASE).search(raw, tag_end)
         if close is None or cut < close.end():
             cut = match.start()
             break
@@ -324,11 +321,13 @@ def _safe_cut(raw: str, limit: int, identifiers: tuple, *,
         if marker.start() >= covered_until:
             cut = marker.start()
             break
-    unclosed_xml_probe = user_visible_text._XML_TOOL_BLOCK_RE.sub(
-        lambda match: " " * (match.end() - match.start()), raw
-    )
-    if (match := _UNCLOSED_XML_TOOL_BLOCK_RE.search(unclosed_xml_probe)) and match.start() < cut:
-        guarded_spans.append((match.start(), match.end()))
+    probe, blanked = [], 0
+    for start, end in paired_xml_spans:
+        probe += (raw[blanked:start], " " * (end - start))
+        blanked = end
+    unclosed = user_visible_text.first_open_tag("".join((*probe, raw[blanked:])), user_visible_text._XML_TOOL_OPEN_RE)
+    if 0 <= unclosed < cut:
+        guarded_spans.append((unclosed, len(raw)))
     folded = raw.casefold()
     for marker in user_visible_text._LINE_LEADING_TOOL_MARKERS:
         if marker.startswith("[/"):

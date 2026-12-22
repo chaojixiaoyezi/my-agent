@@ -84,7 +84,7 @@ _LINE_LEADING_MARKER_RE = re.compile(
 # LLM: 方括号工具块只在【行首开标签 + 成对闭标签】时算协议；缺闭标签的旧写法会把正文里单独
 #   提到的一个开标签当成块首、把后面整段吞掉（本轮误判同类）。开闭标签同在一行或跨行都算。
 #   闭标签后的换行只向前看、不吃掉：块前块后的段落之间保留原来的空行，与旧投影的排版一致。
-#   只用于最后一个闭标签之前的文字（见 _strip_bracket_tool_blocks）。
+#   只用于最后一个闭标签之前的文字（见 bracket_tool_block_spans）。
 # 常量用途: 匹配以行首工具调用/结果开标签开始、到成对闭标签为止的整段。
 _BRACKET_TOOL_CLOSE = r"\[/TOOL_(?:CALL|RESULT)\][ \t]*(?=\r?\n|\Z)"
 _BRACKET_TOOL_CLOSE_RE = re.compile(_BRACKET_TOOL_CLOSE, re.IGNORECASE)
@@ -99,7 +99,7 @@ _FENCED_TOOL_BLOCK_RE = re.compile(
     r"(?:^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:\r?\n|\Z)|\Z)",
     re.IGNORECASE | re.MULTILINE | re.DOTALL,
 )
-# 下面几条只认开标签的名字；">" 与闭标签由 _strip_tag_blocks 顺着往后找，每段文字只看固定次数。
+# 下面几条只认开标签的名字；">" 与闭标签由 tag_block_spans 顺着往后找，每段文字只看固定次数。
 _XML_TOOL_OPEN_RE = re.compile(
     r"<(?P<tag>tool_calls?|tool_results?|function_calls?|function_responses?|function)\b",
     re.IGNORECASE,
@@ -145,10 +145,10 @@ def sanitize_user_visible_text(content: object) -> UserVisibleTextSanitization:
 
     removed = False
     for strip in (
-        lambda value: _strip_tag_blocks(value, _MEMORY_CONTEXT_OPEN_RE, unclosed_to_end=True),
+        lambda value: _without_spans(value, tag_block_spans(value, _MEMORY_CONTEXT_OPEN_RE, unclosed_to_end=True)),
         lambda value: _FENCED_TOOL_BLOCK_RE.subn("", value),
-        _strip_bracket_tool_blocks,
-        lambda value: _strip_tag_blocks(value, _XML_TOOL_OPEN_RE, unclosed_to_end=False),
+        lambda value: _without_spans(value, bracket_tool_block_spans(value)),
+        lambda value: _without_spans(value, tag_block_spans(value, _XML_TOOL_OPEN_RE, unclosed_to_end=False)),
         _cut_unclosed_xml_tool_block,
         lambda value: _BARE_FUNCTION_BLOCK_RE.subn("", value),
         lambda value: _PLAIN_TEXT_TOOL_LINE_RE.subn("", value),
@@ -203,10 +203,12 @@ def _strip_node_marker_lines(text: str) -> tuple[str, bool]:
 # LLM: 模型答案可长达约 1 MB，也会反复吐同一个开标签或在闭标签前被截断。用一条正则匹配"开标签…闭标签"时，每个配不上的
 #   开标签都会扫到文末（平方级，方括号块原来是立方级：12,000 个字符 2.7 秒）；无 GIL 的解释器里一次正则调用不返回，
 #   下一次垃圾回收就停住整个 Gateway 的线程。所以这里先定位标签再配对，配不上的结论只查一次。
-# 函数用途: 删掉 <tag …>…</tag> 整块；unclosed_to_end 为真时，没有闭标签的块一直删到文末，否则原样保留。
-def _strip_tag_blocks(text: str, opening_re: re.Pattern[str], *, unclosed_to_end: bool) -> tuple[str, int]:
-    kept, cursor, count, tag_end = [], 0, 0, 0
+#   流式切点（gateway_parts/progress_text_delta）用同一组区间，不另写一套协议语法。
+# 函数用途: 找出 <tag …>…</tag> 整块的区间；unclosed_to_end 为真时，没有闭标签的块算到文末，否则不算块。
+def tag_block_spans(text: str, opening_re: re.Pattern[str], *, unclosed_to_end: bool) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
     unclosed: set[str] = set()
+    cursor = tag_end = 0
     for opening in opening_re.finditer(text):
         tag = opening["tag"].lower()
         if opening.start() < cursor or tag in unclosed:
@@ -219,25 +221,35 @@ def _strip_tag_blocks(text: str, opening_re: re.Pattern[str], *, unclosed_to_end
         if close is None and not unclosed_to_end:
             unclosed.add(tag)
             continue
-        kept.append(text[cursor:opening.start()])
         cursor = len(text) if close is None else close.end()
-        count += 1
-    return "".join((*kept, text[cursor:])), count
+        spans.append((opening.start(), cursor))
+    return spans
+
+
+# 函数用途: 找出行首 [TOOL_CALL]…[/TOOL_CALL] 整块的区间；最后一个闭标签之后不可能再有块结束，所以只看它之前。
+def bracket_tool_block_spans(text: str) -> list[tuple[int, int]]:
+    end = max((close.end() for close in _BRACKET_TOOL_CLOSE_RE.finditer(text)), default=0)
+    return [block.span() for block in _BRACKET_TOOL_BLOCK_RE.finditer(text, 0, end)]
+
+
+# 函数用途: 返回第一个写完了开标签（后面还有 ">"）的位置，没有则返回 -1。
+def first_open_tag(text: str, opening_re: re.Pattern[str]) -> int:
+    opening = opening_re.search(text)
+    return -1 if opening is None or text.find(">", opening.end()) < 0 else opening.start()
+
+
+def _without_spans(text: str, spans: list[tuple[int, int]]) -> tuple[str, int]:
+    kept, cursor = [], 0
+    for start, end in spans:
+        kept.append(text[cursor:start])
+        cursor = end
+    return "".join((*kept, text[cursor:])), len(spans)
 
 
 def _cut_unclosed_xml_tool_block(text: str) -> tuple[str, int]:
     """Drop everything from the first tool element that is still there after the paired ones were removed."""
-    opening = _UNCLOSED_XML_TOOL_OPEN_RE.search(text)
-    if opening is None or text.find(">", opening.end()) < 0:
-        return text, 0
-    return text[:opening.start()], 1
-
-
-def _strip_bracket_tool_blocks(text: str) -> tuple[str, int]:
-    """Remove line-leading [TOOL_CALL]…[/TOOL_CALL] blocks; behind the last close tag no block can end."""
-    end = max((close.end() for close in _BRACKET_TOOL_CLOSE_RE.finditer(text)), default=0)
-    head, count = _BRACKET_TOOL_BLOCK_RE.subn("", text[:end])
-    return head + text[end:], count
+    start = first_open_tag(text, _UNCLOSED_XML_TOOL_OPEN_RE)
+    return (text, 0) if start < 0 else (text[:start], 1)
 
 
 def _strip_direct_xml_tool_blocks(text: str) -> tuple[str, int]:
