@@ -481,7 +481,7 @@ def test_injected_executor_timeout_requires_original_cleanup_proof(tmp_path, con
 def _hosted_fixture(tmp_path, process=None):
     # 纯托管句柄替身，不创建进程或伪造出生身份；生命周期实测由相邻原生测试负责。
     return background.HostedBackgroundProcess(
-        process if process is not None else SimpleNamespace(wait=Mock(return_value=0)),
+        process if process is not None else SimpleNamespace(wait=Mock(return_value=0), poll=Mock(return_value=0)),
         {"session_id": "bg-fixture", "pid": 0, "started_at": 0, "status": "exited", "exit_code": 0},
         tmp_path / "store",
     )
@@ -602,7 +602,7 @@ def test_mcp_injected_launcher_cannot_bypass_revoked_activation(tmp_path):
 @pytest.mark.parametrize("injected", [False, True])
 def test_environment_launcher_keeps_authority_deadline_capture_and_scopes(tmp_path, monkeypatch, injected):
     deadline = time.monotonic() + 20
-    process = SimpleNamespace(wait=Mock(return_value=0))
+    process = SimpleNamespace(poll=Mock(side_effect=[None, 0]))
     hosted = _hosted_fixture(tmp_path, process)
     launcher, authorize = _Launcher(hosted), Mock()
 
@@ -628,7 +628,8 @@ def test_environment_launcher_keeps_authority_deadline_capture_and_scopes(tmp_pa
     assert launched.authority_check is authorize and launched.env == {"FIXTURE": "value"}
     assert launched.execution_scope.owner_home == launched.access_scope.owner_home == str(tmp_path)
     assert authorize.call_count == (3 if injected else 1)
-    process.wait.assert_called_once_with(timeout=2.0)
+    # 命令写完退出记录后，还要等到宿主自己退出才算完。
+    assert process.poll.call_count == 2
 
 
 def test_environment_injected_launcher_never_runs_after_operation_revocation(tmp_path):

@@ -150,7 +150,7 @@ def run_environment_process(
     store = ProcessSessionStore(hosted.store_root)
     try:
         record = _wait_for_preparation(hosted, store, operation, deadline)
-        hosted.process.wait(timeout=max(0.1, deadline - time.monotonic()))
+        _wait_for_host_exit(hosted, deadline)
     except BaseException as exc:
         try:
             receipt = stop_process_session(store, hosted.record, host_process=hosted.process)
@@ -190,6 +190,14 @@ def _wait_for_preparation(hosted, store, operation, deadline: float) -> dict:
             if record["status"] in {"exited", "killed", "not_started"}:
                 return record
             raise EnvironmentPreparationError("process_exit_unknown", started=True, exit_confirmed=False)
+        time.sleep(0.05)
+
+
+# LLM: 命令的终态已经提交，这里只等宿主收尾；取消和同一准备期限仍随时打断，不另设固定秒数。
+# 函数用途: 等托管宿主进程自己退出。
+def _wait_for_host_exit(hosted, deadline: float) -> None:
+    while hosted.process.poll() is None:
+        check_preparation_deadline(deadline)
         time.sleep(0.05)
 
 

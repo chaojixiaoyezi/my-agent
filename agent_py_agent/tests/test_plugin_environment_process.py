@@ -186,20 +186,24 @@ def test_host_startup_slower_than_three_seconds_within_deadline_is_still_handed_
 
 
 # 回归（CI 20261222）：命令已经成功、记录也写了“已退出”，宿主进程自己过了 2 秒才退出，旧的固定 2 秒把整次启用
-#   判成 preparation_timeout。宿主晚走用替身表示：给它的等待不足 2.5 秒就报超时，用例自己不用真等。
+#   判成 preparation_timeout。宿主晚走用替身表示：终态之后再问 45 次（每次隔 0.05 秒）才承认退出。
 def test_finished_command_counts_when_its_host_leaves_late(tmp_path, monkeypatch):
     operation = environment_operation(resolve_owner_home(tmp_path), package_wheels(make_wheel()))
     launch = module.start_background_process
 
     class LateLeaver:
         def __init__(self, process):
-            self.process = process
+            self.process, self.staying = process, 45
 
         def __getattr__(self, name):
             return getattr(self.process, name)
 
+        def poll(self):
+            self.staying -= self.process.poll() is not None
+            return None if self.staying > 0 else self.process.poll()
+
         def wait(self, timeout):
-            if timeout < 2.5:
+            if self.staying > 0:
                 raise subprocess.TimeoutExpired(self.process.args, timeout)
             return self.process.wait(timeout)
 
@@ -214,3 +218,25 @@ def test_finished_command_counts_when_its_host_leaves_late(tmp_path, monkeypatch
         operation=operation, stage="probe", capture=True,
     )
     assert output.strip() == b"prepared"
+
+
+def test_a_stop_request_ends_the_wait_for_a_host_that_does_not_leave(tmp_path, monkeypatch):
+    operation = environment_operation(resolve_owner_home(tmp_path), package_wheels(make_wheel()))
+    token, polls, stopped = CancellationToken(), [], []
+
+    def poll():
+        polls.append(1)
+        if len(polls) == 3:
+            token.cancel()
+        assert len(polls) < 10, "取消之后还在等宿主退出"
+
+    hosted = SimpleNamespace(record={"session_id": "exact-session"}, process=SimpleNamespace(poll=poll), store_root=tmp_path)
+    monkeypatch.setattr(module, "start_background_process", lambda *a, **kw: hosted)
+    monkeypatch.setattr(module, "ProcessSessionStore", lambda root: object())
+    monkeypatch.setattr(module, "_wait_for_preparation", lambda *a: {"status": "exited", "exit_code": 0})
+    monkeypatch.setattr(module, "stop_process_session",
+                        lambda store, record, **kw: stopped.append(record) or SimpleNamespace(confirmed=True))
+    with bind_cancellation_token(token), pytest.raises(ToolCancelled):
+        module.run_environment_process(("host-python",), cwd=tmp_path, environment={},
+                                       deadline=module.time.monotonic() + 100, operation=operation, stage="venv")
+    assert stopped == [hosted.record]
