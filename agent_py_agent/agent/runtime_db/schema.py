@@ -1243,7 +1243,8 @@ class RuntimeSchemaMixin:
         shareable = not (read_only or existing_only) and shareable_open_requested(self.db_path)
         if shareable:
             factory = TrackedSQLiteConnection
-        options = {"check_same_thread": False} if shareable else {}
+        # 停放的连接不留语句缓存，原因同 connect_projection_sqlite：语句可能要由建它的线程释放，换线程后会互等。
+        options = {"check_same_thread": False, "cached_statements": 0} if shareable else {}
         birth = []
         if (read_only or existing_only) and not os.path.lexists(self.db_path):
             # ro/existing_only 的 URI 打开本就不建库；缺库时不进代次门，免得为不存在的库建目录与锁侧车。

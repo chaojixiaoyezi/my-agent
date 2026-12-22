@@ -614,7 +614,9 @@ def connect_projection_sqlite(path, *, read_only=False, timeout=5, budgeted=Fals
     shareable = not budgeted and _SHAREABLE_OPEN.get() == Path(os.path.abspath(path))
     factory = (TrackedSQLiteConnection if shareable
                else sqlite_connection_factory() if reusable else sqlite3.Connection)
-    options = {'check_same_thread': False} if shareable else {}
+    # 停放的连接换线程用，不能留语句缓存：别的线程把一条语句挤出缓存或关掉连接时，若建它的线程正在运行，就要由它来释放。
+    #   那条线程得等这条连接空出来；它若正拿着同库写锁，双方互等满一个 busy 时限（30 秒），库文件也没有随 close 立刻关掉。
+    options = {'check_same_thread': False, 'cached_statements': 0} if shareable else {}
     # T4-10：可停放打开在原生打开之前（外层代次门已持 SH）取一次库与代次锁身份，标记可停放时与那一刻比对。
     birth = parked_runtime_facts(path) if shareable else None
     near = lowest_free_descriptor()
