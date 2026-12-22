@@ -705,12 +705,15 @@ class SchedulerTickProgress:
             self._attention_scan_after = time.monotonic() + _ATTENTION_WAKE_SCAN_INTERVAL_SECONDS
 
     def _adapter_recovered(self, service):
-        # 入站适配器在另一进程，只读共享健康快照，不构造适配器或探测网络。
+        # 入站适配器在另一进程，只读共享健康快照，不构造适配器或探测网络。只发不收的通道没有"恢复连接"这回事。
+        from ..delivery.registry import OUTBOUND_ONLY
+
         agent = getattr(getattr(service, 'round_supervision', None), 'agent', None)
         registry = getattr(agent, 'channel_registry', None)
         if registry is None:
             return False
-        healthy = {row.name for row in registry.runtime_snapshot() if row.health.state == 'healthy'}
+        healthy = {row.name for row in registry.runtime_snapshot()
+                   if row.health.state == 'healthy' and row.support != OUTBOUND_ONLY}
         previous, self._healthy_channels = self._healthy_channels, healthy
         return previous is not None and bool(healthy - previous)
 
@@ -783,6 +786,7 @@ class _AttentionWake:
         from .monitor_attention import (
             ATTENTION_DELIVERY_WAKE_FIELD,
             pending_attention_notices,
+            pending_people_notices,
             record_notice_results,
         )
         from .service import _SCHEDULER_WAKE_REASON
@@ -792,6 +796,11 @@ class _AttentionWake:
             if job is None:
                 job = repo.get_job(self.job_id)
             clock = time.time() if now is None else now
+            if pending_people_notices(job, now=clock):
+                # 发给别人的消息在独立工位发送，不经过创建人的会话，也不占本次扫描。
+                from .notice_reach import submit_people_notices
+
+                submit_people_notices(service.round_supervision.agent, self.job_id)
             pending = pending_attention_notices(job, now=clock)
             if not pending:
                 return

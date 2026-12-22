@@ -40,7 +40,7 @@ _ACTION_FIELDS = frozenset({'prompt', 'schedule', 'execution', 'execution_target
 # 规则级失败串是运行计数而非规则定义；落盘收在监控顶层此键下，旧版本规则字段白名单不认识规则内的该字段。
 _RULE_FAILURE_STREAKS_KEY = 'rule_failure_streaks'
 _DEFINITION_FIELDS = ('schedule', 'prompt', 'use_llm', 'tool', 'execution', 'execution_target',
-    'precheck', 'postcheck', 'pre_script', 'pre_script_inputs', 'credential_targets', 'credential_bindings', 'policy', 'delivery', 'enabled',
+    'precheck', 'postcheck', 'pre_script', 'pre_script_inputs', 'credential_targets', 'credential_bindings', 'policy', 'delivery', 'delivery_extras', 'enabled',
     'depends_on', 'condition', 'skill_refs', 'misfire_grace_seconds', 'notification_binding')
 
 
@@ -295,12 +295,20 @@ def restore_persisted_store(store):
     return _prune_deleted_health(store)
 
 
+def with_delivery_extras(job, patch):
+    """按补丁换掉监控的加急和通知名单；补丁没提到时不变，取消后不留空键，从没设置过的记录与原来逐字节相同。"""
+    if 'delivery_extras' not in patch:
+        return job
+    rest = {key: value for key, value in job.items() if key != 'delivery_extras'}
+    return {**rest, 'delivery_extras': deepcopy(patch['delivery_extras'])} if patch['delivery_extras'] else rest
+
+
 # LLM: 对规则的修改仅影响未来预留；旧单任务显式迁移为 rule1 并保留时间、统计和 checkpoint，来源不可改绑。
 # 函数用途: 更新完整规则定义或监控公共字段，保持未改规则的周期及历史身份。
 def update_monitor(job, patch, now):
     from .repository import _updated_job
 
-    allowed = {'rules', 'name', 'delivery', 'skill_refs', 'misfire_grace_seconds'}
+    allowed = {'rules', 'name', 'delivery', 'delivery_extras', 'skill_refs', 'misfire_grace_seconds'}
     if set(patch) - allowed:
         raise ScheduleValidationError('复合监控请在 rules 内修改规则计划、动作或策略')
     if job.get('rules') is None:
@@ -328,7 +336,7 @@ def update_monitor(job, patch, now):
     view.pop('rules', None)
     view['prompt'] = view['prompt'] or view['name']
     validated = _updated_job(view, {k: v for k, v in patch.items() if k != 'rules'}, now=now)
-    result = {**job, **{k: validated[k] for k in ('name', 'delivery', 'skill_refs', 'misfire_grace_seconds')},
+    result = {**with_delivery_extras(job, patch), **{k: validated[k] for k in ('name', 'delivery', 'skill_refs', 'misfire_grace_seconds')},
               'rules': rules, 'version': int(job['version']) + 1, 'updated_at': now}
     return _project(sync_definition_generations(result, job))
 

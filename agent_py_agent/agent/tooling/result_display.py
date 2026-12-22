@@ -4,7 +4,9 @@
 from collections.abc import Mapping
 
 from ..common.log_redaction import redact_sensitive_value
+from ..common.person_ref import shown_people
 from ..contracts.errors import error_summary_for_display
+from ..conversation.channels import requested_urgent_kinds, urgent_names
 
 
 def short_tool_invocation(value: str, limit: int = 100) -> str:
@@ -19,6 +21,10 @@ def tool_invocation_summary(tool_name, payload):
     """为前台实时卡和授权后台回放提取同一份有界、脱敏的调用摘要。"""
     if not isinstance(payload, Mapping):
         return ""
+    if tool_name == 'notify_people':
+        # 加急方式放在最前面：审批的人要先看到会不会给对方发短信、打电话。
+        parts = (urgent_names(requested_urgent_kinds(payload.get('urgent'))), shown_people(payload.get('people')))
+        return short_tool_invocation('，'.join(part for part in parts if part))
     if tool_name == 'read_artifact':
         return '读取归档内容' + (f"，偏移 {payload['offset']}" if type(payload.get('offset')) is int else '')
     for key in ("path", "url", "query", "artifact_ref", "root_id", "run_id", "status", "scope"):

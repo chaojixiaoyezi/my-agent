@@ -104,6 +104,7 @@ from .history_index import (
 from .monitor_attention import (
     missing_monitor_model,
     normalize_notice_policy,
+    notice_outcomes,
     pause_for_missing_model,
     pause_for_retired_space,
     record_interval_overrun,
@@ -125,6 +126,7 @@ from .monitor_state import (
     run_matches_definition,
     sync_definition_generations,
     uses_interval_window,
+    with_delivery_extras,
 )
 from .notification_binding import normalize_notification_binding
 from .policy import ADOPTION_TRIGGER, apply_run_policy, normalize_policy
@@ -552,6 +554,8 @@ class SchedulerJobCreateRequest:
     pre_script: object = field(default=None, kw_only=True)
     pre_script_inputs: object = field(default=None, kw_only=True)
     credential_targets: list[str] | None = field(default=None, kw_only=True)
+    # 加急方式和通知机器人名单，由 delivery_extras.prepare_delivery_extras 核对过；没有这些设置时为空。
+    delivery_extras: object = field(default=None, kw_only=True)
     # 调度工具 create 才携带：描述、声明引用、新建依据与 R1 守卫（monitor_state.MonitorAssetChange）；其它入口保持 None。
     asset_change: object = field(default=None, kw_only=True)
 
@@ -2184,7 +2188,7 @@ class _SchedulerRunOperations:
                 # 开工与续租不换 claim_id；旧快照不能终结已经开工、续租或已留终态回执的运行。
                 if run != expected_claim or self._history_terminal_runs(store, run_id=run_id):
                     raise SchedulerConflictError("调度领取已变化，需重新核对开工与结清状态。")
-            terminal = _terminal_run_payload(run, result, now=current)
+            terminal = _terminal_run_payload(self._with_notice_outcomes(store["jobs"], run), result, now=current)
             late = self._record_terminal_unlocked(store, run, terminal, now=current)
             prepared = self._encode_store_write(store) if run.get('execution_target') else None
             committed = self._write_store_unlocked(store, admission, history_records=[terminal], prepared=prepared)
@@ -2223,6 +2227,13 @@ class _SchedulerRunOperations:
                 raise SchedulerConflictError('本轮已停止，未切换监控模型')
             store['runs'][run_id] = {**run, 'model_fallback_profile_id': profile_id}
             self._write_store_unlocked(store, admission)
+
+    @staticmethod
+    def _with_notice_outcomes(jobs, run):
+        """给一轮带上监控账里它的加急和转告结果：收口时随终态进历史，查询时补上之后才到的。"""
+        job = jobs.get(run["job_id"])
+        outcome = notice_outcomes(job).get(run["run_id"]) if isinstance(job, Mapping) else None
+        return {**run, "notice_outcomes": _thaw_store_payload(outcome)} if outcome else run
 
     # LLM: 正常 claim、waiting 与死亡恢复共用同一终态状态变更；调用方必须先持原锁并证明自己的状态或死亡事实。
     # 函数用途: 移出活动 run 并更新原 job；历史提交仍由同一 _write_store_unlocked 事务入口执行。
@@ -2520,6 +2531,9 @@ class _SchedulerRunOperations:
                 finals.update(self.get_job(pending_job, include_deleted=True).get("delivery_final") or {})
             except (SchedulerNotFoundError, SchedulerStateError):
                 continue
+        jobs = self._tick_store_view()["jobs"]
+        # 转告在轮次收口后才有最终结果，显示时以原 job 上最新的为准。
+        selected = [self._with_notice_outcomes(jobs, run) for run in selected]
         selected = [{**run, **{key: finals[run["run_id"]][key] for key in ("delivery_status", "delivery_reason")}}
                     if run.get("delivery_status") == "pending" and isinstance(finals.get(run["run_id"]), dict) else run
                     for run in selected]
@@ -2805,7 +2819,7 @@ class _SchedulerWaitingRunOperations:
                     self._apply_history_terminal_unlocked(store, run_id, recorded)
                     self._write_store_unlocked(store, admission)
                     return deepcopy(recorded)
-            terminal = _terminal_run_payload(run, result, now=current)
+            terminal = _terminal_run_payload(self._with_notice_outcomes(store["jobs"], run), result, now=current)
             late = self._record_terminal_unlocked(store, run, terminal, now=current)
             committed = self._write_store_unlocked(store, admission, history_records=[terminal])
         if late and committed:
@@ -6255,6 +6269,7 @@ def _new_job_payload(
     precheck = normalize_precheck(request.precheck)
     postcheck = normalize_postcheck(request.postcheck)
     delivery = normalize_delivery(request.delivery)
+    extras = {'delivery_extras': deepcopy(request.delivery_extras)} if request.delivery_extras else {}
     notices = {} if request.notice_policy is None else {'notice_policy': normalize_notice_policy(request.notice_policy)}
     pre = normalize_pre_script(request.pre_script, request.pre_script_inputs)
     if request.credential_targets is not None:
@@ -6284,6 +6299,7 @@ def _new_job_payload(
                 **({"postcheck": postcheck} if postcheck is not None else {}),
                 **pre,
                 "delivery": delivery,
+                **extras,
             },
             ensure_ascii=False,
             sort_keys=True,
@@ -6308,6 +6324,7 @@ def _new_job_payload(
         "next_run_at": next_run,
         "misfire_grace_seconds": grace,
         "delivery": delivery,
+        **extras,
         "skill_refs": normalized_refs,
         "policy": policy,
         **notices,
@@ -6357,7 +6374,7 @@ def _updated_job(
     if schedule != job["schedule"]:
         next_run = _initial_next_run(schedule, now)
     return {
-        **job,
+        **with_delivery_extras(job, patch),
         "name": normalized_name,
         "prompt": normalized_prompt,
         "schedule": schedule,
@@ -6534,6 +6551,7 @@ def _reserved_run(
         "execution_target": deepcopy(job.get('execution_target')),
         "execution_definition_ref": deepcopy((job.get('execution_target') or {}).get('execution_definition_ref')),
         "delivery": normalize_delivery(job.get("delivery")),
+        **({'delivery_extras': deepcopy(job['delivery_extras'])} if job.get('delivery_extras') else {}),
         "notification_binding": deepcopy(normalize_notification_binding(job.get('notification_binding'))),
         "precheck_checkpoint": deepcopy(job.get("precheck_checkpoint")),
         "source_task_id": str(job.get("source_task_id") or ""),

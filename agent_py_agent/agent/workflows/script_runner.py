@@ -1478,6 +1478,20 @@ def _normalized_runner_cred_entries(runner) -> tuple[tuple[str, ScriptCredential
     if single is not None:
         return (('', single),)
     return ()
+# LLM: 这里只核形状；人名是否在监控的通知名单里由宿主投递入口核对，脚本写手机号、邮箱也不会被拿去查人。
+# 函数用途: 校验一条脚本消息自带的加急方式 urgent 和转告 notify（people 写监控名单里的称呼，不写就是全部）。
+def _valid_intent_reach(intent) -> bool:
+    from ..conversation.channels import URGENT_KINDS
+
+    notify = intent.get('notify', {})
+    if not isinstance(notify, dict) or set(notify) - {'people', 'urgent'}:
+        return False
+    names = notify.get('people', [])
+    return (isinstance(names, list) and all(isinstance(name, str) and name.strip() for name in names)
+            and all(isinstance(kinds, list) and all(kind in URGENT_KINDS for kind in kinds)
+                    for kinds in (intent.get('urgent', []), notify.get('urgent', []))))
+
+
 # LLM: 新控制字段仅在显式协议中解析；旧业务JSON即使含delivery_intents也原样保留；全批先验再有任何受理。
 # 函数用途: 解开版本化结果，校验业务IO和不可变投递意向，不发送消息或登记成功。
 def _parse_result_envelope(stdout, contract):
@@ -1499,17 +1513,19 @@ def _parse_result_envelope(stdout, contract):
         return output, (), error
     intents = {}
     for intent in value.get('delivery_intents', []):
-        if (not isinstance(intent, dict) or set(intent) - {'request_key', 'message', 'output_refs', 'status'}
+        if (not isinstance(intent, dict)
+                or set(intent) - {'request_key', 'message', 'output_refs', 'status', 'urgent', 'notify'}
                 or not isinstance(intent.get('request_key'), str) or not intent['request_key'].strip()
                 or not isinstance(intent.get('message', ''), str) or intent.get('status', 'requested') != 'requested'
-                or not isinstance(intent.get('output_refs', []), (list, tuple))):
+                or not isinstance(intent.get('output_refs', []), (list, tuple)) or not _valid_intent_reach(intent)):
             return output, (), 'SCRIPT_INVALID_JSON'
         refs = intent.get('output_refs', [])
         if any(not isinstance(ref, str) or not ref or Path(ref).is_absolute()
                or '..' in Path(ref).parts or '\\' in ref for ref in refs):
             return output, (), 'SCRIPT_INVALID_JSON'
         normalized = {'request_key': intent['request_key'], 'message': intent.get('message', ''),
-                      'output_refs': list(dict.fromkeys(refs)), 'status': 'requested'}
+                      'output_refs': list(dict.fromkeys(refs)), 'status': 'requested',
+                      **{key: intent[key] for key in ('urgent', 'notify') if key in intent}}
         if intent['request_key'] in intents and intents[intent['request_key']] != normalized:
             return output, (), 'SCRIPT_INVALID_JSON'
         intents[intent['request_key']] = normalized
@@ -1812,7 +1828,8 @@ class ScriptRunner:
         for intent, attachments in checked:
             try:
                 receipt = self.delivery_handler(run_id=context['run_id'], task_id=context.get('task_id', ''),
-                    request_key=intent['request_key'], message=intent['message'], attachments=attachments)
+                    request_key=intent['request_key'], message=intent['message'], attachments=attachments,
+                    **{key: intent[key] for key in ('urgent', 'notify') if key in intent})
             except ValueError:
                 # 宿主入口带错误码的明确拒绝发生在持久受理前；此前已受理的条目由调用方按 receipts 判定。
                 raise

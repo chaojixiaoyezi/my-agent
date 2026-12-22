@@ -29,7 +29,7 @@ from typing import Any
 from weakref import WeakValueDictionary
 
 from ....common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_stat_signature
-from ....common.cancellation import bind_cancellation_token
+from ....common.cancellation import ToolCancelled, bind_cancellation_token
 from ....common.json_io import (
     _sync_parent_directory,
     locked_json_path,
@@ -44,6 +44,8 @@ from ....common.opaque_id import validate_opaque_id
 from ....common.value_parsing import sequence_strings
 from ....concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ....concurrency.exceptions import ConcurrencyConflictError
+from ....concurrency.interrupt import wait_interruptibly
+from ....concurrency.wake_event import WakeableEvent
 from ....io.sqlite_pool import nonblocking_sqlite_checkout
 from ....memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 from ....owner_activity_index import note_orphan_change
@@ -166,11 +168,15 @@ class _RunIndexMaintenanceRun:
     __slots__ = ("_done",)
 
     def __init__(self) -> None:
-        self._done = threading.Event()
+        self._done = WakeableEvent()
 
     # 函数用途: 等待本次维护结束；超时直接返回（同 Thread.join，不抛超时）。
     def join(self, timeout: float | None = None) -> None:
-        self._done.wait(timeout)
+        # 813：2,000 条旧记录的首派停止后仍等了 992 ms；只唤醒本次等待，不置共享完成信号。
+        try:
+            wait_interruptibly(timeout, wake_on_cancel=True, completed=self._done)
+        except InterruptedError as error:
+            raise ToolCancelled(str(error)) from error
 
     # 函数用途: 本次维护是否仍未结束。
     def is_alive(self) -> bool:
@@ -450,6 +456,18 @@ class SubAgentPersistenceService:
         if not state["complete"] or state["pending"] or not state["stop_ready"]:
             self._start_run_index_maintenance(state=state)
         return state
+
+    def prepare_run_index_for_creation(self):
+        state = self.prepare_run_index_for_read()
+        if state["complete"] or self.read_only or holds_any_creation_guard():
+            return
+        from ....concurrency.retry import retry_remaining_seconds
+
+        # 首派常撞上同一索引还没建完：等正在跑的那个作业，之后仍由原 SQL 核定占用。请求自己带期限时以它为限；
+        # 停止、执行轮到期都会打断这次等待。
+        worker = self._run_index_maintenance_thread
+        if worker is not None:
+            worker.join(retry_remaining_seconds())
 
     def _run_index_identity(self):
         try:

@@ -1314,7 +1314,7 @@ def _prune_derived_page(home, *, now, cursor, index_only):
     results = []
     for path in selected:
         reservation = ((deadline, idle) if deadline is not None and idle is not None
-                       and idle() and time.monotonic() < deadline else None)
+                       and idle() and (not results or time.monotonic() < deadline) else None)
         if pending is None:
             # A small/closed store uses the original single scheduling probe;
             # never add a passive database open just to discover it was idle.
@@ -1379,7 +1379,7 @@ def continue_derived_index(home, root, relative, idle, *, now):
     policy, error = _load_policy(owner_retention_view(root).owner_retention_json)
     if error or not policy or not policy.maintenance_enabled or policy.legal_hold or policy.legal_hold_task_ids:
         return False
-    if not idle() or time.monotonic() >= deadline:
+    if not idle():
         return False
     result = _prepare_derived_store(path, datetime.fromtimestamp(now, timezone.utc), deadline, idle, resume_only=True)
     return bool(result and result.get("_index_more"))

@@ -63,8 +63,8 @@ RETIRED_MODEL_SUBAGENT_CONTROL_TOOLS = frozenset(
 # 每个角色默认都能用 record_lesson 记可复用做法（可选），经验随结果交回宿主。
 # 宿主凭据和本人消息工具沿同一 owner/资源/原来源门，默认执行孩子也需要这些通用通道，不能只能在主代理手写凭据脚本。
 # LLM: 当前 owner 的通用任务工具是默认候选，父实时快照、角色和资源门仍取交集；不能将未配置能力默认为 ready。
-# 常量用途: 给普通执行子代理和后台续跑复用同一凭据、云资源与本人消息入口。
-OWNER_TASK_TOOLS = ("request_credentials", "feishu_cloud", "send_message")
+# 常量用途: 给普通执行子代理和后台续跑复用同一凭据、云资源、本人消息与通知别人的入口。
+OWNER_TASK_TOOLS = ("request_credentials", "feishu_cloud", "send_message", "notify_people")
 # LLM: 三个发现入口共用当前owner事实；子代理仍与父实时快照取交集，不因目录可见增加工具、路径或秘密权限。
 # 常量用途: 为主、子和后台复用tool_search目录/搜索与只读self_map的统一入口组。
 SELF_DISCOVERY_TOOLS = ("tool_search", "self_map")

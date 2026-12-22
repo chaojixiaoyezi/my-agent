@@ -1784,7 +1784,9 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False, 
             # BEGIN IMMEDIATE: the scheduling probe can be out of date.
             phase = job.get("phase", "reset")
             result["_index_more"] = phase == "reset" or phase == "scan" and job["position"] < job["upper_rowid"]
-            prepare.slice_end = min(prepare.deadline - 0.002, time.monotonic() + 0.008)
+            prepare.slice_end = time.monotonic() + 0.008
+            if not prepare.first:
+                prepare.slice_end = min(prepare.deadline - 0.002, prepare.slice_end)
             if (not prepare.can_work() or phase not in {"reset", "scan"}
                     or prepare.resume_only and (job.get("revision") != _DERIVED_STEP_REVISION
                                                 or plan.cutoff < job["cutoff"])):
@@ -1822,7 +1824,7 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False, 
                 result["scanned"], remaining = _derived_step_reset(conn, limit)
             else:
                 remaining = not _switch_derived_index(conn)
-                advanced = not remaining or _drain_derived_spares(conn, prepare.fetch)
+                advanced = not remaining or _drain_derived_spares(conn, prepare.fetch if prepare.in_budget() else 1)
                 # Make the switch a short self-contained transaction. Published
                 # windows must observe the schema AFTER its two b-tree swaps.
                 current = _derived_window(store, conn, job)
@@ -1853,7 +1855,9 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False, 
             # the previous runtime must replay ALL pins before closing this scan.
             job["signature"] = ""
         if remaining and phase == "scan":
-            if prepare is not None and prepare.can_work():
+            if prepare is not None and not prepare.in_budget():
+                remaining = 1
+            elif prepare is not None and prepare.idle():
                 _drain_derived_spares(conn, min(32, prepare.fetch))
             rows = _derived_scan_page(conn, job, remaining)
             taken = []
@@ -1870,6 +1874,7 @@ def _prune_derived_step(store, plan, dry_run, limit, *, watch_projection=False, 
                         break
                     tail = store._resolve_content_path(stored).relative_to(store.files_dir)
                     _derived_step_index_row(store, conn, row, plan, prepared_path=plan.body_prefixes[0] + str(tail))
+                    prepare.first = False
                 else:
                     _derived_step_index_row(store, conn, row, plan)
                 job["position"] = row["scan_id"]
@@ -2033,9 +2038,13 @@ class _DerivedPrepPage:
     slice_end: float = 0.0
     fetch: int = 96
     resume_only: bool = False
+    first: bool = True
+
+    def in_budget(self):
+        return time.monotonic() < self.slice_end
 
     def can_work(self):
-        return time.monotonic() < min(self.deadline, self.slice_end) and self.idle()
+        return self.idle() and (self.first or self.in_budget())
 
 
 def prepare_derived_index(store, now, *, deadline, idle, resume_only=False):
@@ -2051,9 +2060,8 @@ def prepare_derived_index(store, now, *, deadline, idle, resume_only=False):
                              frozenset(), frozenset(), 0, prefixes)
     total = 0
     result = {"scanned": 0, "deleted_ids": [], "partial": True, "reason_code": "LOCAL_STORE_PROJECTION_WAIT"}
-    # Keep a reserve for commit/lock-release. Deadlines apply to the ENTIRE
-    # owner slice, not afresh per store. No budget ever authorizes one delete.
-    while time.monotonic() + 0.002 < deadline and idle():
+    # 812 的 35ms 片在开库花 40ms 时零推进；首个可提交单位不因超时丢失，前台抵达仍立即让位。
+    while (page.first or time.monotonic() + 0.002 < deadline) and idle():
         try:
             result = _prune_derived_step(store, plan, False, page.fetch, prepare=page)
         except BlockingIOError:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -200,9 +201,17 @@ def test_model_can_view_switch_value_read_only(tmp_path):
     assert parameter["effect_when"] == EFFECT_IMMEDIATE
 
 
+@pytest.fixture
+def stable_capability_files(monkeypatch):
+    # 命中、并发合流和 LRU 容量都测试已稳定的文件；不改真实 stat，也不降低产品可信窗口。
+    from agent_py_agent.agent.common import cache_freshness
+    monkeypatch.setattr(cache_freshness, 'time', SimpleNamespace(
+        time=lambda: time.time() + cache_freshness.CACHE_TRUST_AGE_SECONDS + 1))
+
+
 # LLM: spy仅观察原标准库YAML入口，真实临时文件驱动配置变化，不以墙钟阈值判断缓存有效。
 # 函数用途: 验证未变文件只解析一次，磁盘改动立即生效，返回告警及其它列表互不污染。
-def test_capability_stat_cache_is_fresh_and_returns_isolated_values(tmp_path, monkeypatch):
+def test_capability_stat_cache_is_fresh_and_returns_isolated_values(tmp_path, monkeypatch, stable_capability_files):
     from agent_py_agent.agent.settings import capability_config as module
     path = tmp_path / 'capability.yaml'
     path.write_text('plugin_self_install_enabled: false\nobsolete_key: 1\nadmin_message_channels: ["feishu"]\n')
@@ -242,7 +251,7 @@ def test_capability_cache_invalidates_replacement_and_keeps_failures(tmp_path):
 
 # LLM: 锁内的miss装载须防并发重复解析；仅线程并发读取同一临时文件，不启动Gateway。
 # 函数用途: 验证配置缓存冷启动并发读与每个返回实例隔离。
-def test_capability_cache_serializes_concurrent_misses(tmp_path, monkeypatch):
+def test_capability_cache_serializes_concurrent_misses(tmp_path, monkeypatch, stable_capability_files):
     from agent_py_agent.agent.settings import capability_config as module
     path = tmp_path / 'threaded.yaml'
     path.write_text('plugin_self_install_enabled: true\n')
@@ -258,7 +267,7 @@ def test_capability_cache_serializes_concurrent_misses(tmp_path, monkeypatch):
 #   守卫原始YAML缓存已随 a12fe40c5 退役（每次读受信宿主JSON），只剩能力配置缓存。
 # 函数用途: 验证能力配置缓存有64项上限，命中会刷新LRU顺序。
 @pytest.mark.parametrize('kind', ['capability'])
-def test_config_stat_caches_are_bounded_lru(tmp_path, monkeypatch, kind):
+def test_config_stat_caches_are_bounded_lru(tmp_path, monkeypatch, kind, stable_capability_files):
     from agent_py_agent.agent.settings import capability_config as capability
     module, name, load = capability, '_CAPABILITY_CONFIG_CACHE', capability.load_capability_config
     cache = OrderedDict()

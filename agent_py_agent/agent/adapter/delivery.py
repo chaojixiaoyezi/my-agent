@@ -30,6 +30,9 @@ from time import (
 )
 
 from ..common.json_io import _sync_parent_directory, locked_json_path, terminal_json_path
+from ..conversation.channels import UrgentOutcome
+from ..delivery.registry import NOTIFY_CHANNEL
+from ..delivery.urgent import ring_sent_message, urgent_identity
 from ..gateway_parts.recovery_pending_index import directory_page, private_projection_connection
 from ..io.projection_read_error import ProjectionReadUnavailableError
 
@@ -1196,6 +1199,31 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             return None
         return payload if isinstance(payload, dict) else None
+
+    # LLM: 加急没有提供方幂等键。持回执锁写下 unknown，连目录一起落盘后才返回 None，只有这一方可以调用一次；
+    #   已有记录就返回原记录。旧版本按名取字段，看不到 urgent，也不会因此改变消息的已发状态。
+    # 函数用途: 在已发回执里占下一种加急方式。
+    def begin_urgent(self, stable_id: str, outcome: UrgentOutcome) -> dict | None:
+        return self._record_urgent(stable_id, outcome, claim=True)
+
+    # 函数用途: 把飞书对这种加急的答复写回同一条已发回执。
+    def finish_urgent(self, stable_id: str, outcome: UrgentOutcome) -> None:
+        self._record_urgent(stable_id, outcome, claim=False)
+
+    def _record_urgent(self, stable_id: str, outcome: UrgentOutcome, *, claim: bool) -> dict | None:
+        path = self._sent_path(stable_id)
+        with terminal_json_path(self._pending_path(stable_id)) as cleanup:
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            facts = receipt.get("urgent", {})
+            taken = facts.get(outcome.kind) if claim else None
+            if taken is None:
+                receipt["urgent"] = {**facts, outcome.kind: asdict(outcome)}
+                _atomic_write_json(path, receipt)
+                _sync_parent_directory(path)
+            if taken is not None or not claim:
+                # 占下之后马上还要回来记答复，锁文件留到那时再清，免得同时续收的几方反复换锁。
+                cleanup()
+            return taken
 
     # LLM: All workers share this store's cursor/deadline; disk-failed markers never enter retirement.
     # 函数用途: 每拍有限清理七天前的持久回执及其内存去重标记。
@@ -2610,13 +2638,31 @@ def _host_target_refusal(registry, store, context, receipt):
                    effect_outcome='not_started', receipt_id='')
 
 
+# LLM: 这份文字的 SHA256 是同键投递是不是同一件事的唯一口径（host_payload_sha256）；没有加急时与旧版本逐字节相同，旧记录才对得上。
+# 函数用途: 给一封宿主投递生成内容身份，要加急时连同加急的方式和人。
+def host_payload(envelope) -> str:
+    payload = {'content': envelope.content, 'format': envelope.format,
+        'attachments': [(item.artifact_id, item.sha256, item.size_bytes) for item in envelope.attachments],
+        'evidence_refs': envelope.evidence_refs}
+    if envelope.urgent:
+        payload['urgent'] = urgent_identity(envelope)
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+
+
+# LLM: 加急在消息落成已发之后才做，它失败、没有答复或进程在中途退出，都改变不了消息已送达的记录，也不会引出第二条消息。
 def deliver_host_envelope(service, store, context, envelope, *, reply_policy: str = '', send_prepared=None):
     """显式宿主/工具投递复用原 pending/sent、claim 与分组件 CAS，不另起消费队列。"""
+    receipt = _deliver_host_message(service, store, context, envelope,
+                                    reply_policy=reply_policy, send_prepared=send_prepared)
+    if envelope.urgent:
+        receipt = replace(receipt, urgent=ring_sent_message(service.registry, store, context, envelope, receipt))
+    return receipt
+
+
+def _deliver_host_message(service, store, context, envelope, *, reply_policy, send_prepared):
     from ..delivery.service import ComponentDeliveryReceipt
 
-    payload = json.dumps({'content': envelope.content, 'format': envelope.format,
-        'attachments': [(item.artifact_id, item.sha256, item.size_bytes) for item in envelope.attachments],
-        'evidence_refs': envelope.evidence_refs}, sort_keys=True, ensure_ascii=False)
+    payload = host_payload(envelope)
     digest = hashlib.sha256(payload.encode()).hexdigest()
     stable_id = 'host-delivery:' + context.idempotency_key
     base = ComponentDeliveryReceipt(context.channel, context.target, envelope.content,
@@ -2683,6 +2729,8 @@ def deliver_host_envelope(service, store, context, envelope, *, reply_policy: st
 class _HostSettlementIO:
     """Existing store operations used by both maintenance lanes. No provider, worker or new lock."""
     schema_version = _SCHEMA_VERSION
+    # 两个飞书机器人的单聊投递按同一套拒收码和去重窗结清。
+    channels = ("feishu", NOTIFY_CHANNEL)
     retention_seconds = _SENT_RECEIPT_RETENTION_SECONDS
     pending_fields = frozenset(f.name for f in fields(PendingGatewayReply)) | {'schema_version'}
     pending_record = staticmethod(PendingGatewayReply.from_dict)
@@ -2694,11 +2742,11 @@ class _HostSettlementIO:
 
     @staticmethod
     def valid_route(record):
-        from ..delivery.registry import _validate_feishu_target
+        from ..delivery.registry import _builtin_target_validator
         from .manager import _gateway_delivery_key
 
-        target = _validate_feishu_target(record.channel, record.user_id)
-        return (target.allowed and target.target_kind == 'open_id'
+        target = _builtin_target_validator(record.channel)(record.channel, record.user_id)
+        return (target.allowed and target.target_kind in ('open_id', 'union_id')
                 and record.dispatch.get('message_key') == _gateway_delivery_key(
                     message_id=record.message_id, request_id=record.stable_id, phase='final'))
 

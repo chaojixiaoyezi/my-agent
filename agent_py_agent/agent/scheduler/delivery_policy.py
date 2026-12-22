@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 
+from ..contracts.delivery_schema import DELIVERY_EXTRA_FIELDS
 from ..contracts.delivery_schema import DELIVERY_SCHEMA as DELIVERY_SCHEMA
 from ..contracts.delivery_schema import SEVERITY_RANK as _SEVERITY_RANK
 from .schedule import ScheduleValidationError
@@ -94,9 +95,16 @@ class ScheduleDeliveryTargetUnauthorized(ScheduleValidationError):
 
 
 # LLM: 入口别名只能产生同一delivery对象；冲突拒绝，不持久化第二套策略或在回执文字中猜mode。
+#   加急和另行通知由 delivery_extras 另行校验和落盘；只写了它们时算没有提到通知策略，原策略不变。
 # 函数用途: 兼容delivery_policy、现有delivery及历史notify_mode的显式输入。
 def delivery_from_params(params):
-    choices = [normalize_delivery(params[key]) for key in ('delivery', 'delivery_policy') if key in params]
+    choices = []
+    for raw in (params[key] for key in ('delivery', 'delivery_policy') if key in params):
+        base = {key: value for key, value in raw.items() if key not in DELIVERY_EXTRA_FIELDS} if isinstance(raw, dict) else raw
+        if isinstance(base, dict) and base and 'mode' not in base:
+            raise ScheduleValidationError("delivery 要写 mode，例如 origin（发回原会话）或 local（只留档）；只改加急或通知名单时不用写。")
+        if base or not raw:
+            choices.append(normalize_delivery(base))
     if 'notify_mode' in params:
         choices.append(normalize_delivery({'mode': params['notify_mode']}))
     if choices and any(value != choices[0] for value in choices):

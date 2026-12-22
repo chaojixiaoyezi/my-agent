@@ -24,6 +24,10 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneRequest,
     validate_lane_receipt,
 )
+from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
+
+# 维护一片 500 毫秒按逻辑钟算：核上挤时，每次把提交交给新线程就要等几十毫秒，几次就把一片用完，删除就留到下一片了。
+pytestmark = pytest.mark.usefixtures("product_clock")
 
 
 def _home(tmp_path):

@@ -603,7 +603,7 @@ def creation_capacity_counts(agent, task_id):
     manager = agent.subagents
     if isinstance(manager, SubAgentManager):
         selection = request_selection(agent, task_id) if task_id else ((), "", None)
-        manager.persistence.prepare_run_index_for_read()
+        manager.persistence.prepare_run_index_for_creation()
         owner_active, task_active = manager.persistence.run_index.active_counts(*selection)
         owner_count = owner_active_count(manager)
         return (owner_active if owner_count is None else owner_count), task_active

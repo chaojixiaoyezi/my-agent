@@ -366,7 +366,7 @@ def test_unsent_cleanup_never_removes_confirmed_or_foreign_reservation(tmp_path,
 def test_feishu_missing_auth_before_message_dispatch_can_retry(tmp_path, monkeypatch):
     from agent_py_agent.agent.adapter import feishu
 
-    provider = object.__new__(feishu.FeishuAdapter)
+    provider = feishu.FeishuAdapter({'feishu_app_id': 'synthetic', 'feishu_app_secret': 'synthetic'})
     monkeypatch.setattr(provider, '_get_tenant_access_token', lambda: None)
     requests = []
 

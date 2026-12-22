@@ -209,7 +209,7 @@ class ScanIndex:
     # 是 ScanIndexes.usable 的事,与"本次能看到哪些路径"无关。
     # 函数用途: 返回目录下匹配 pattern 的路径,按旧实现的 canonical 顺序排列;返回值只读。
     def ordered_paths(
-        self, directory: Path, pattern: str, *, on_entry: Callable[[Path], None] | None = None,
+        self, directory: Path, pattern: str, *, on_entry: Callable[[Path], None] | None = None, unreadable=None,
     ) -> list[Path]:
         stamp = _directory_fingerprint(directory)
         # 枚举观察者复用同一轮目录读取；观察者若清理侧车导致目录变代，usable 仍须重新核对。
@@ -223,6 +223,8 @@ class ScanIndex:
                 if stamp is not None and names is not None else None
             )
         if names is None:
+            if unreadable is not None:
+                return unreadable(directory, pattern)
             # 目录读不到 ≠ 目录是空的,因此这里也绝不更新排序记忆,否则"暂时读不到"会被记成
             # "目录为空"并在下一次冒充权威集合。glob 的返回值仍然给出真实路径。
             try:

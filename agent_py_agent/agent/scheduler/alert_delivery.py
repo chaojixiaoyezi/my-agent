@@ -685,7 +685,7 @@ class _AlertTopicChannels:
                 anchors.mark_unknown(home.owner_home_dir, key, now=now)
                 return _topic_receipt(context, envelope, key, row, sent=False)
         if not first and (root_dispatch == dispatch_key or reconciled and not root_dispatch and self._reconcile_only):
-            return _topic_receipt(context, envelope, key, row, sent=True)
+            return self._with_root_urgent(context, envelope, key, _topic_receipt(context, envelope, key, row, sent=True))
         routed = (replace(context, mode='proactive', reply_to='', progress_handle='', reply_policy='reference',
             provider_thread_id='', root_id='', parent_id='', idempotency_key='alert-topic:' + key)
             if first else replace(context, mode='reply', reply_to=row['root_message_id'], progress_handle='',
@@ -717,6 +717,16 @@ class _AlertTopicChannels:
             else:
                 anchors.mark_unknown(home.owner_home_dir, key, now=now)
         return receipt
+
+    # LLM: 根消息已送达而调用方重来时，不再经过发送；加急结果从根消息的已发回执取回，调用过的绝不再打，上次没来得及打的补第一次。
+    # 函数用途: 给已送达的告警根补上它的加急结果。
+    def _with_root_urgent(self, context, envelope, key, receipt):
+        if not envelope.urgent:
+            return receipt
+        from ..delivery.urgent import ring_sent_message
+
+        return replace(receipt, urgent=ring_sent_message(self._channels.registry, self._channels._host_delivery_store,
+            replace(context, idempotency_key='alert-topic:' + key), envelope, receipt))
 
     # LLM: 本地原宿主回执先于可选网络核对；确认发布仍持同事件锁并核对原派发和冻结证明。
     # 函数用途: 在再次发送前精确核对已创建的根消息。
@@ -758,10 +768,10 @@ class _AlertTopicChannels:
         expected = Path(home.owner_home_dir) / 'data' / 'channel-delivery'
         if store is None or not store.durable or store.root != expected or self._channels.registry.delivery_state_root != expected:
             return None
+        from ..adapter.delivery import host_payload
+
         try:
-            payload = json.dumps({'content': envelope.content, 'format': envelope.format,
-                'attachments': [(item.artifact_id, item.sha256, item.size_bytes) for item in envelope.attachments],
-                'evidence_refs': envelope.evidence_refs}, sort_keys=True, ensure_ascii=False)
+            payload = host_payload(envelope)
         except (AttributeError, TypeError, ValueError, OverflowError):
             # 可选恢复证明不能抢先替代原 service 的 typed 输入拒绝或错误语义。
             return None

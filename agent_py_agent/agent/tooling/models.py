@@ -635,6 +635,8 @@ class ToolInputPolicy:
     local_file_url_parameters: tuple[str, ...] = ()
     metadata_url_parameters: tuple[str, ...] = ()
     schema_error_code: str = ""
+    # 装着别人手机号、邮箱这类私人信息的参数；参数写错时的日志不带它们的内容。
+    personal_parameters: tuple[str, ...] = ()
 
 
 # LLM: 条件只读模型 schema 已声明的字符串参数；比较器是宿主代码枚举，不执行表达式、不解释用户自然语言。
@@ -1214,6 +1216,8 @@ def _validate_runtime_policy(
         _require_public_input_parameter(model_spec, public_names, name, "metadata URL")
         if properties[name].get("type") != "string":
             raise ValueError(f"metadata URL must be a string: {model_spec.name}.{name}")
+    for name in policy.personal_parameters:
+        _require_public_input_parameter(model_spec, public_names, name, "personal data")
     internal_names = {str(name) for name in policy.internal_parameters}
     if len(internal_names) != len(policy.internal_parameters) or "" in internal_names:
         raise ValueError(f"duplicate or empty internal parameter: {model_spec.name}")

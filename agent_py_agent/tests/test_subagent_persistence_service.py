@@ -93,7 +93,7 @@ def test_subagent_save_keeps_canonical_state_when_projection_fails(tmp_path) -> 
     """派生投影坏了也不能让 canonical_state.json 保存失败。"""
 
     class BrokenLocalStore(LocalStore):
-        def upsert_agent_run(self, _record) -> None:  # noqa: ANN001
+        def publish_agent_run_and_rollup(self, _record) -> None:  # noqa: ANN001
             msg = "projection db offline"
             raise RuntimeError(msg)
 
@@ -130,13 +130,10 @@ def test_subagent_projection_does_not_publish_takeover_readiness_for_error_statu
         def __init__(self) -> None:
             self.record = None
 
-        def upsert_agent_run(self, record) -> None:  # noqa: ANN001
+        def publish_agent_run_and_rollup(self, record) -> None:  # noqa: ANN001
             self.record = record
 
         def record_agent_event(self, _event) -> None:  # noqa: ANN001
-            pass
-
-        def rebuild_task_rollup(self, _task_id) -> None:  # noqa: ANN001
             pass
 
     manager = SubAgentManager(tmp_path)

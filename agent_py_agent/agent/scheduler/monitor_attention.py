@@ -58,6 +58,12 @@ _INTERRUPTION_CAUSES = {RUNNER_DIED_CODE: ('', '执行中网关进程退出（�
                         CANCEL_UNCONFIRMED_CODE: ('', '已停止，但执行进程或工具是否已退出一直无法确认；系统已自动结清这一轮，'
                                                       '后台会限次核验残留进程，仍无法确认时可在对话中由管理员结清清理记录，')}
 _NON_BUSINESS_TRIGGERS = frozenset({'failure_investigation', 'workflow_adoption'})
+# 把一条结果经通知机器人发给名单里的人的待办：由 notice_reach 发送，不走创建人的提醒渠道，也不发给创建人。
+PEOPLE_NOTICE = 'people_notice'
+# 加急没打出去、或有人没通知到时，告诉创建人的提醒。
+UNREACHED_NOTICE = 'notice_unreached'
+# 监控自己失败的首次提醒；只有监控设置了 urgent_on_failure 才加急。未确认、停滞裁决、恢复、修改、暂停人和一天后的重复提醒从不加急。
+FAILURE_NOTICES = frozenset({'first_failure', 'run_budget', 'paused', 'model_paused', 'space_paused', 'script_repair'})
 
 
 # 函数用途: 校验 notice_policy；未知字段、类型或越界都拒绝，并说明允许的字段与范围。
@@ -223,9 +229,19 @@ def pause_for_retired_space(job, run, now):
     return _pause_with_notice(job, run, now, reason, notice)
 
 
+# LLM: 失败提醒上的 run_id 就是“要加急、结果记到这一轮”的凭据，只在这里写；一轮只标一条，已经排队的旧提醒不补写。
+# 函数用途: 监控要求失败也加急时，给本轮新排的失败提醒标上轮次；其它监控原样返回。
+def _ringing_failure(job, run, notices):
+    if not (job.get('delivery_extras') or {}).get('urgent_on_failure'):
+        return notices
+    queued = {row['notice_id'] for row in (job.get('attention') or {}).get('notices', ())}
+    first = next((row for row in notices if row['event'] in FAILURE_NOTICES and row['notice_id'] not in queued), None)
+    return [{**row, 'run_id': run['run_id']} if row is first else row for row in notices]
+
+
 def _pause_with_notice(job, run, now, reason, notice):
     attention = dict(job.get('attention') or {})
-    attention['notices'] = _bounded_notices(job, [*attention.get('notices', ()), notice], now)
+    attention['notices'] = _bounded_notices(job, _ringing_failure(job, run, [*attention.get('notices', ()), notice]), now)
     result = {'last_run_status': run['status'], 'last_error_code': run['error_code']}
     if job.get('rules'):
         # 保留规则的启用状态，整项监控恢复时仍按原规则运行。
@@ -269,7 +285,7 @@ def _bounded_notices(job, notices, now, *, merged=0):
     if not merged and len(notices) <= limit:
         return notices
     ranked = sorted(((i, row) for i, row in enumerate(notices) if row['event'] != 'notice_overflow'), key=lambda pair: (
-        pair[1]['event'] in ('pickup_delay', 'model_paused', 'space_paused', 'script_repair'),
+        pair[1]['event'] in ('pickup_delay', 'model_paused', 'space_paused', 'script_repair', PEOPLE_NOTICE),
         pair[1]['event'] in STALL_DECISIONS or pair[1]['event'] == 'uncertain',
         bool(pair[1].get('route_receipts') or pair[1].get('attempts')), pair[0]))
     keep = {i for i, _ in ranked[-(limit - 1):]}
@@ -578,10 +594,14 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=(), r
         and delivery_reason in ('required_user_action', 'required_action_superseded', 'required_action_cancelled')
     )
 
+    # 要求失败也加急时，失败由提醒单独告知并加急：已发出的那条回复没有加急，不能算作告知。
+    told_by_result = {'blocked', 'recovered'} if (job.get('delivery_extras') or {}).get('urgent_on_failure') else {
+        'first_failure', 'blocked', 'recovered'}
+
     def tell(event, cause_key, text):
         if notice_suppressed:
             return
-        if delivered and event in ('first_failure', 'blocked', 'recovered'):
+        if delivered and event in told_by_result:
             attention['last_sent'] = {'event': event, 'cause_key': cause_key, 'at': now, 'via': 'round_result'}
         else:
             notices.append(_notice(event, cause_key, text, now))
@@ -688,7 +708,7 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=(), r
             updated.update(status='paused', paused_at=now, paused_reason='same_cause_failures')
             notices.append(_notice('paused', cause, f"监控「{monitor_name(job)}」同一原因连续失败 {episode['count']} 次，已按设置暂停。"
                                    "需要恢复时请回复「恢复监控」。", now))
-    attention['notices'] = _bounded_notices(job, notices, now)
+    attention['notices'] = _bounded_notices(job, _ringing_failure(job, run, notices), now)
     attention['updated_at'] = now
     updated['attention'] = attention
     return updated
@@ -780,14 +800,25 @@ def _stale_legacy_notice(item, now):
 def pending_attention_notices(job, *, now=None):
     clock = time.time() if now is None else now
     # 旧唤醒或轮次收口可能先于调度扫描，过期项留给写事务统一合并。
-    return tuple(item for item in retryable_notices(job) if item.get('event') not in STALL_DECISIONS
+    return tuple(item for item in retryable_notices(job) if item.get('event') not in STALL_DECISIONS | {PEOPLE_NOTICE}
                  and current_pickup_notice(job, item)
                  and item.get('retry_at', 0) <= clock and not _stale_legacy_notice(item, clock))
 
 
+def notice_outcomes(job) -> dict:
+    """监控账上最近几轮的加急和转告结果：run_id -> {rings, people, told}。"""
+    return (job.get('attention') or {}).get('notice_outcomes') or {}
+
+
+def pending_people_notices(job, *, now):
+    """到期的转告待办：由通知机器人发给名单里的人。"""
+    return tuple(item for item in retryable_notices(job) if item['event'] == PEOPLE_NOTICE and item.get('retry_at', 0) <= now)
+
+
 def notice_needs_rearm(item, *, force):
     # 未尝试过的预约提醒有独立的首次发送时间，提前唤起只适用于失败后的退避。
-    if item.get('status') == 'held':
+    # 创建人的新消息和 agent 机器人重连都说明不了通知机器人的情况，转告按自己的退避重试。
+    if item.get('status') == 'held' or item.get('event') == PEOPLE_NOTICE:
         return False
     if item.get('reminder') and not item.get('last_status') and not item.get('attempts'):
         return False

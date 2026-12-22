@@ -484,14 +484,18 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     set_policy(scoped.retention_json, owner_hold=True)
     publish_config(0)
     now += 2
+
+    def scoped_decision():
+        return json.loads((scoped.data_dir / "maintenance.json").read_bytes())["apply_outcome"]
+
+    # 飞书 owner 到了自己的时刻才重新判定；本机 owner 一路没有停顿时，删完那一拍它还没轮到，所以两件事都要等到。
     periodic_until(
-        lambda: task_unlinked[base.owner_home_dir] == 2 * (_TASKS - 1),
+        lambda: task_unlinked[base.owner_home_dir] == 2 * (_TASKS - 1) and scoped_decision() == "legal_hold",
         advance_migration=False,
         retention_pending=lambda: [base.owner_home_dir],
     )
     assert owner_graces[base.owner_home_dir, 0, now], owner_graces
     assert task_unlinked[scoped.home_dir] == 0
-    assert json.loads((scoped.data_dir / "maintenance.json").read_bytes())["apply_outcome"] == "legal_hold"
     scoped_sources = {("compact_evidence", scoped.home_dir / "compact"), ("tool_result_blobs", scoped.home_dir)}
     expected_unheld = {key: value for key, value in expected.items() if key not in scoped_sources}
     periodic_until(

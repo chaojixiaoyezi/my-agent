@@ -1876,6 +1876,8 @@ agent_py_agent/
 |-- agent_py_agent/agent/user_space/group_authorization_context.py # 原HostActor、实时provider事实及同步写租约
 |-- agent_py_agent/agent/gateway_parts/group_authorization_control.py # 人工/group控制，不向模型开放授予
 |-- agent_py_agent/agent/adapter/feishu_provider_facts.py # 原REST凭据查询完整群事实与准确原消息来源
+|-- agent_py_agent/agent/common/person_ref.py # 认出一项收件人写的是姓名、手机号、邮箱还是 @，给出遮好的称呼；不查人、不联网
+|-- agent_py_agent/agent/adapter/feishu_people.py # 谁能用通知机器人，以及把姓名、手机号、邮箱、@ 换成通知机器人能找到的人
 |-- agent_py_agent/agent/adapter/feishu_group_events.py # 真实成员与机器人事件归一化，不猜邀请人
 |-- agent_py_agent/agent/adapter/feishu_observations.py # bot观察字段规范，不制造真人actor
 |-- agent_py_agent/agent/adapter/channel_observations.py # 原Ingress观察提交和重投接线
@@ -2340,6 +2342,8 @@ agent_py_agent/
 |   |   |-- alert_topic_anchors.py # Owner 逐事件告警根锚点与幂等发送状态，未知结果不触发第二条根消息
 |   |   |-- script_repair.py # 失败脚本的修复草稿、监控暂停与前台决定
 |   |   |-- monitor_attention.py # 监控需处理事项：未确认轮次、同因合并提醒与退避、恢复提醒、/schedule settle
+|   |   |-- delivery_extras.py # 监控通知的加急方式和通知机器人名单：校验、找人、能不能加急、给人看的说明
+|   |   |-- notice_reach.py # 监控运行时的加急和转告：哪条通知响、独立工位转告、逐人逐种结果和失败告知
 |   |   `-- monitor_pool.py # 监控专用有界线程池与非阻塞准入，保留原工作流并发策略
 |   `-- workflows/
 |       `-- concurrency_policy.py # 监控运行池并发准入
@@ -3357,6 +3361,7 @@ IM 多任务和公共包的新长期入口及关键文件职责（均复用原 S
 |-- docs/guides/MODEL_GUIDE.md        # 给用户的模型管理使用说明：新增/切换/默认/effort/删除/共享/派子代理选模
 |-- docs/guides/CAPABILITY_PACK_GUIDE.md # 给用户的能力包使用说明：装/启用/停用/更新/回退/卸载/发现使用/派子代理授权/自制包/安全边界
 |-- docs/guides/PLUGIN_GUIDE.md       # 给用户的插件与安全开关使用说明：命令清单、/plugins info 四段、样例插件与写插件技能、屏幕观察只看档、G2b 本机凭据强制、锁与私有文件口径
+|-- docs/guides/FEISHU_NOTIFY_GUIDE.md # 给用户和管理员的加急与通知别人说明：怎么说、两个飞书机器人的后台步骤、三个设置、各种提示怎么办
 |-- docs/guides/FEISHU_QUICK_CHECK.md # 给用户的飞书 5 分钟手测清单：普通回复、系统命令、后台完成主动送达、Goal 熔断提示、私聊闲置锁
 |-- agent_py_agent/tests/test_capability_package_native_pipeline.py # 模型替身沿原生循环读取和精确落盘
 |-- agent_py_agent/tests/test_capability_package_prompt_guidance.py # 包采用与资源复用软规则、空选择和旧提示不变
@@ -3416,6 +3421,11 @@ IM 多任务和公共包的新长期入口及关键文件职责（均复用原 S
 |-- agent_py_agent/tests/test_im_tool_liveness.py # 静默长工具、取消及原 Registry/流出口心跳回归
 |-- agent_py_agent/tests/test_im_interaction_refs.py # 私聊交互引用的签名、身份和受保护存储回归
 |-- agent_py_agent/tests/test_scheduler_delivery_policy.py # IM 巡检内部结果、通知更新与原 run 冻结策略
+|-- agent_py_agent/tests/_monitor_reach.py # 加急和转告测试的共用环境：飞书用户、飞书群、TUI 管理员
+|-- agent_py_agent/tests/test_monitor_reach_settings.py # 加急和转告的设置、拒绝、说明文字与旧记录不变
+|-- agent_py_agent/tests/test_monitor_reach_runs.py # 哪条通知响、结果记录、失败告知、中断点与重试
+|-- agent_py_agent/tests/test_monitor_reach_scripts.py # 不经过模型的监控和脚本消息自带的加急、转告
+|-- agent_py_agent/tests/test_monitor_reach_end_to_end.py # 两个飞书应用的真实 HTTP 投递（本机替身）
 |-- agent_py_agent/tests/test_im_control_cards.py # 原生卡片运输、真实消息身份与 SDK/webhook 回调归一
 |-- agent_py_agent/tests/test_im_tool_approval.py # 无 TUI 主子孙私人审批、解锁、防转发及真实 HTTP 接线
 `-- docs/design/
@@ -4159,7 +4169,8 @@ agent_py_agent/
 |   |   |-- persona_repository.py      # owner SOUL/USER/AGENTS 受控加载、版本/CAS/回滚唯一入口
 |   |   |-- model_profile_tool.py      # manage_models：主会话代理自助增删改切 owner 模型目录，复用唯一配置服务，回执不含密钥
 |   |   |-- channel_message_target.py  # 当前 owner 与本机管理员绑定目标的唯一外发解析
-|   |   |-- channel_message_tool.py    # 当前 owner 的统一 send_message；登记产物经原生通道发送
+|   |   |-- channel_message_tool.py    # 当前 owner 的统一 send_message；登记产物经原生通道发送，可加急提醒本人
+|   |   |-- notify_people_tool.py      # notify_people：用通知机器人给别人逐个发通知，可加急；有人找不到时一条都不发
 |   |   |-- memory_search_tool.py      # memory_search：主模型只读检索本人正式长期记忆（默认关），与自动召回同范围、不写访问信号
 |   |   |-- session_search_tool.py     # session_search：本地历史检索/翻看/浏览，外加按 message_id 读原文与当前会话检索
 |   |   `-- session_history_read.py    # session_search 的会话原文读取：按消息编号分段读回、当前会话按页浏览，只读 canonical 消息文件

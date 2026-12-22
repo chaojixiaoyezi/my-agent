@@ -1538,6 +1538,10 @@ def _recover_committed_terminal_processing(
     return "archived"
 
 
+class _TerminalResponseAlreadyPacked(Exception):
+    """原响应已按同一份内容发表；本次更新不应重新创建散件。"""
+
+
 def publish_terminal_response_projection(paths: GatewayPaths, request_id: str, projection: dict) -> None:
     """只补写规范终答的派生结果。相同热件/冷件不可因重放获得新时间戳。"""
     path = gateway_response_path(paths, request_id)
@@ -1552,7 +1556,22 @@ def publish_terminal_response_projection(paths: GatewayPaths, request_id: str, p
             raise DataCorruptionError("gateway terminal response cannot be verified")
         if report.payload and json.dumps(report.payload, sort_keys=True) == json.dumps(projection, sort_keys=True):
             return
-    write_json_file_atomic(path, projection)
+    def update(current):
+        # 821 两个正规写者读到未发布：第二个落锁时，第一份可能已留热或已清退为冷件。
+        if not current and (paths.receipt_archive / "segments").is_dir():
+            from .runtime_file_retention import lookup_gateway_terminal_segment
+
+            raw = lookup_gateway_terminal_segment(paths, "responses", path.name, deadline=gateway_cleanup_deadline())
+            if raw is not None and json.dumps(json.loads(raw), sort_keys=True) == json.dumps(projection, sort_keys=True):
+                raise _TerminalResponseAlreadyPacked
+        return projection
+
+    try:
+        update_json_file_atomic(path, update, deadline=gateway_cleanup_deadline())
+    except _TerminalResponseAlreadyPacked:
+        from .io import release_moved_lock_sidecar
+
+        release_moved_lock_sidecar(path)
 
 
 def _update_terminal_marker(marker, merge, *, deadline):

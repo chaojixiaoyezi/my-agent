@@ -335,6 +335,18 @@ class HomeLayoutFieldsService:
 # Adapter / User identity (was _normalize_identity_fields.py)
 # ---------------------------------------------------------------------------
 
+# LLM: 名单写错只会让人用不了通知机器人，不会多放人；写错的项按位置说明，不把内容写进告警。
+# 函数用途: 整理谁可以用通知机器人的名单，并指出不认识的写法。
+def _apply_notify_allowed_users(out: dict[str, object], defaults: object) -> list[str]:
+    raw = out.get("feishu_notify_allowed_users", defaults.feishu_notify_allowed_users)
+    users = _normalize_string_list(raw)
+    out["feishu_notify_allowed_users"] = users
+    if not isinstance(raw, (list, tuple, str)):
+        return ['feishu_notify_allowed_users: 要写成列表，例如 ["admin"]；现在没有人能用通知机器人']
+    return [f"feishu_notify_allowed_users: 第 {position} 项不是 admin、all 或 ou_ 开头的 open_id，不起作用"
+            for position, user in enumerate(users, 1) if user not in ("admin", "all") and not user.startswith("ou_")]
+
+
 # LLM: 通道字段与进度间隔共用配置加载入口；保留凭据净化，心跳归一不触发网络或创建任务。
 # 类用途: 校验通道连接和 IM 展示参数，避免带引号的数值进入运行配置。
 class AdapterFieldsService:
@@ -353,6 +365,7 @@ class AdapterFieldsService:
         for key in ("feishu_app_id", "feishu_app_secret", "feishu_notify_app_id", "feishu_notify_app_secret",
                     "feishu_verification_token", "feishu_encrypt_key"):
             out[key] = _string_config_value(out.get(key, defaults.feishu_app_id if key == "feishu_app_id" else ""))
+        warnings.extend(_apply_notify_allowed_users(out, defaults))
 
         v, w = CoercionService.coerce_int(
             "feishu_callback_port", out.get("feishu_callback_port"),

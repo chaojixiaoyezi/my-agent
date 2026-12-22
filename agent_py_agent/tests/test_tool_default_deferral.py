@@ -36,7 +36,7 @@ DECLARED = {
     "admin_controls", "cancel_session_task", "compact_policy", "gateway_status",
     "manage_models", "memory_search", "remember", "package_build", "package_install",
     "remote_agent_push", "restart_gateway", "runtime_governance", "schedule",
-    "scripts", "send_message", "send_session_message", "skill_feedback", "skill_summarize", "stop_named_work", "update_persona",
+    "scripts", "send_message", "notify_people", "send_session_message", "skill_feedback", "skill_summarize", "stop_named_work", "update_persona",
     "create_session_task", "get_session_task", "list_owner_sessions",
     "user_config", "workflows", "feishu_cloud", "feishu_auth", "channel_messages", "skill_transfer", "tool_program",
     "manage_handoff_board", "manage_requirement_provenance",
