@@ -22,7 +22,7 @@ class _Directory:
     def __init__(self, lock, stamp):
         self.lock = lock
         self.stamp = stamp
-        self.names_unverified = True
+        self.unverified_since_ns: int | None = max(stamp[2:])
         self.pid = os.getpid()
         self.db = None
         self.dirty = set()
@@ -85,7 +85,8 @@ def changing(path):
             view.revision = object()
             if view.stamp is not None and not view.writers:
                 view.stamp = after
-                view.names_unverified = True
+                if after is not None and view.unverified_since_ns is None:
+                    view.unverified_since_ns = max(after[2:])
 
 
 def _locator(indexes, index, path, reader, identity_key, usable, project):
@@ -106,18 +107,20 @@ def _locator(indexes, index, path, reader, identity_key, usable, project):
     return str(payload.get("thread_id") or ""), -math.inf
 
 
-def _select(view, directory, stamp, thread, due_before, locate):
+def _select(view, directory, stamp, thread, due_before, locate, names_due):
     with view.lock:
         if view.stamp is None or (not view.writers and view.stamp != stamp):
             return None
         revision = view.revision
         changes = set(view.dirty)
         known = None
-        if view.names_unverified:
+        since = view.unverified_since_ns
+        if since is not None and (names_due is None or names_due(since)):
             known = {row[0] for row in view.db.execute("SELECT name FROM files")} if view.db is not None else set()
     if known is not None:
         # 两个发布者同拍改目录时，写后 stamp 不能证明只有本次名字变动。只补名字差集，不重读已知正文。
-        settled = cache_entry_trustworthy(max(stamp[2:]))
+        current_ns = max(stamp[2:])
+        settled = (names_due is not None and current_ns == since) or cache_entry_trustworthy(current_ns)
         live = set(os.listdir(directory))
         added = {name for name in live - known if name.endswith(".json") and _canonical_scan_name(name, "*.json")}
         difference = (known - live) | added
@@ -140,7 +143,7 @@ def _select(view, directory, stamp, thread, due_before, locate):
                 view.put(name, row)
             view.dirty.clear()
             if known is not None:
-                view.names_unverified = not settled
+                view.unverified_since_ns = None if settled else current_ns
         elif known is not None:
             view.dirty.update(difference)
         if view.stamp is None:
@@ -152,7 +155,7 @@ def _select(view, directory, stamp, thread, due_before, locate):
 
 
 def selected_paths(indexes, index, directory, thread, reader, identity_key, *, on_entry=None,
-                   project=None, due_before=None, unreadable=None):
+                   project=None, due_before=None, unreadable=None, names_due=None):
     """按真实目录版本复用定位；未跟踪的变更、冷启动、错误沿原目录入口核对。"""
     key = directory.absolute()
     prior = _active(key)
@@ -160,7 +163,7 @@ def selected_paths(indexes, index, directory, thread, reader, identity_key, *, o
     if prior is not None and stamp is not None and on_entry is None:
         try:
             paths = _select(prior, directory, stamp, thread, due_before,
-                            lambda path: _locator(indexes, index, path, reader, identity_key, True, project))
+                            lambda path: _locator(indexes, index, path, reader, identity_key, True, project), names_due)
             if paths is not None:
                 index.thread_files = prior
                 return paths, True
