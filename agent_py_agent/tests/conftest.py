@@ -17,31 +17,37 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from agent_py_agent.agent.capability import CapabilityRouter, SkillsService
-from agent_py_agent.agent.runtime_context import (
+from agent_py_agent.agent.concurrency import daemon_executor
+
+# 产品里空闲 1 秒的线程就退役。慢机器上测试的两步之间隔过 1 秒很常见，数线程、数复用的测试会因此时红时绿；
+# 测试进程放宽到 30 秒，专测退役的用例自己设短期限。须先于其余产品模块：进程级的池在导入时就建好了。
+daemon_executor.DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS = 30.0
+
+from agent_py_agent.agent.capability import CapabilityRouter, SkillsService  # noqa: E402
+from agent_py_agent.agent.runtime_context import (  # noqa: E402
     bind_run_scope,
     restore_current_subagent_context,
     set_current_subagent_context,
 )
-from agent_py_agent.agent.subagents.models import SubAgentTask
-from agent_py_agent.agent.tooling import computer_use_macos, computer_use_x11
-from agent_py_agent.tests._desktop_open_guard import (
+from agent_py_agent.agent.subagents.models import SubAgentTask  # noqa: E402
+from agent_py_agent.agent.tooling import computer_use_macos, computer_use_x11  # noqa: E402
+from agent_py_agent.tests._desktop_open_guard import (  # noqa: E402
     REAL_DESKTOP_MARKER,
     DesktopOpenGuard,
     failure_message,
 )
-from agent_py_agent.tests._repo_tree_guard import (
+from agent_py_agent.tests._repo_tree_guard import (  # noqa: E402
     magicmock_failure_message,
     magicmock_fingerprint,
     magicmock_violation,
     remove_magicmock_dir,
 )
-from agent_py_agent.tests._sandbox_capabilities import (
+from agent_py_agent.tests._sandbox_capabilities import (  # noqa: E402
     capabilities_required,
     missing_capabilities,
     missing_capability_reason,
 )
-from agent_py_agent.tests._screen_capture_guard import (
+from agent_py_agent.tests._screen_capture_guard import (  # noqa: E402
     LANE_SKIP_MARKER,
     forbidden_real_macos_frameworks,
     forbidden_real_x11_libraries,

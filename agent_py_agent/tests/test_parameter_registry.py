@@ -668,11 +668,11 @@ def test_compact_threshold_never_reads_the_deleted_alias():
     ("0", 0.0, False),
     ("0.125", 0.125, False),
     ("86400", 86400.0, False),
-    ("-1", 30.0, True),
-    ("86401", 30.0, True),
-    ("true", 30.0, True),
-    (".inf", 30.0, True),
-    ("nonsense", 30.0, True),
+    ("-1", 1.0, True),
+    ("86401", 1.0, True),
+    ("true", 1.0, True),
+    (".inf", 1.0, True),
+    ("nonsense", 1.0, True),
 ])
 def test_gateway_worker_idle_retire_normalizes_yaml(tmp_path, raw, expected, warns):
     key = "gateway_worker_idle_retire_seconds"
