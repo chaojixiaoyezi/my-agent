@@ -16,7 +16,6 @@ tests, and runtime entrypoints all target the same command surface.
 
 import argparse
 import faulthandler
-import gc
 import hashlib
 import json
 import logging
@@ -1343,38 +1342,35 @@ def _run_gateway_service_loop(context: GatewayRunContext, *, memory_tracing=None
     """
     process_identity = _gateway_context_process_identity(context)
     memory_refresh_error = None
-    # 启动阶段的常驻对象移入永久代，第 2 代回收不再反复扫描它们；引用计数照常释放对象。
-    gc.freeze()
-    try:
-        while True:
-            if memory_tracing is not None:
-                from ..agent.settings.live_switches import refresh_live_switches
+    # 这里不冻结启动对象：3.14t 只要冻结过，之后每次回收都跳过带预取的存活标记，服务期间长出来的对象（占绝大多数）改走慢路径，
+    #   全停顿在 400 万对象时长一倍（1.5 s 对 0.7 s）。
+    while True:
+        if memory_tracing is not None:
+            from ..agent.settings.live_switches import refresh_live_switches
 
-                try:
-                    refresh_live_switches(context.config)
-                    memory_tracing.refresh(context.config)
-                except (OSError, ValueError, TypeError, RuntimeError) as exc:
-                    # 配置短暂不可读不能终止服务；只报异常类型，不回显配置正文或秘密。
-                    error_type = type(exc).__name__
-                    if memory_refresh_error != error_type:
-                        _print_gateway_loop_error("gateway.memory.config_refresh", "gateway", RuntimeError(error_type))
-                    memory_refresh_error = error_type
-                else:
-                    memory_refresh_error = None
-            if context.paths.stop_request.exists():
-                payload = read_json_file(context.paths.stop_request)
-                if stop_request_targets_process(
-                    payload,
-                    process_identity,
-                    process_started_at=context.process_started_at,
-                ):
-                    return {"summary": "stop requested", "stop_request": payload}
-            restart_report = drain_for_requested_restart(context, process_identity)
-            if restart_report is not None:
-                return restart_report
-            time.sleep(_RESTART_POLL_SECONDS)
-    finally:
-        gc.unfreeze()
+            try:
+                refresh_live_switches(context.config)
+                memory_tracing.refresh(context.config)
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                # 配置短暂不可读不能终止服务；只报异常类型，不回显配置正文或秘密。
+                error_type = type(exc).__name__
+                if memory_refresh_error != error_type:
+                    _print_gateway_loop_error("gateway.memory.config_refresh", "gateway", RuntimeError(error_type))
+                memory_refresh_error = error_type
+            else:
+                memory_refresh_error = None
+        if context.paths.stop_request.exists():
+            payload = read_json_file(context.paths.stop_request)
+            if stop_request_targets_process(
+                payload,
+                process_identity,
+                process_started_at=context.process_started_at,
+            ):
+                return {"summary": "stop requested", "stop_request": payload}
+        restart_report = drain_for_requested_restart(context, process_identity)
+        if restart_report is not None:
+            return restart_report
+        time.sleep(_RESTART_POLL_SECONDS)
 
 
 # LLM: 仅进程内保存原handler及同代公告目标，兼容原字典调用方；不增加持久生命周期权威。
