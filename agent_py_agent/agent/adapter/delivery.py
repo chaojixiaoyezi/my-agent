@@ -836,7 +836,8 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 intents = [row[0] for row in db.execute("SELECT key FROM intents ORDER BY key LIMIT 128")]
                 legacy, cookie = db.execute("SELECT legacy, cookie FROM migration").fetchone()
         except ProjectionReadUnavailableError as exc:
-            if exc.reason != "projection_read_deadline" or not exc.retryable:
+            # 读预算用完、别处正关掉本库最后一条连接并回 WAL，都只是这次没读到；外抛会让本拍到期的回复全部晚一拍。
+            if not exc.retryable:
                 raise
             return
         except BlockingIOError as exc:

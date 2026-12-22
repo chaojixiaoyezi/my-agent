@@ -1,7 +1,7 @@
 """An ordinary pending reply does not borrow a writer or commit unrelated sweep state."""
 import hashlib
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +17,7 @@ from agent_py_agent.agent.adapter.delivery import (
 )
 from agent_py_agent.agent.adapter.progress_draft import GatewayProgressBatch
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import projection_write_token
+from agent_py_agent.agent.io import sqlite_pool
 
 
 @pytest.mark.parametrize("channel,user", [("local", "main"), ("feishu", "ou_fixture")])
@@ -150,6 +151,50 @@ def test_optional_read_deadline_preserves_ready_delivery_and_its_receipt(tmp_pat
             assert visits[0].get("blocking") is False and isinstance(visits[0].get("deadline"), float)
         assert worker.run_once() == 0
         assert calls == [(row.stable_id, "ready")] and not store.pending()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("channel,user", [("local", "main"), ("feishu", "ou_fixture")])
+@pytest.mark.parametrize("moment", ["before_open", "before_first_query"])
+def test_busy_index_does_not_cost_ready_replies_a_pass(tmp_path, monkeypatch, channel, user, moment):
+    """别处关掉本库最后一条连接、把 WAL 并回主库时会独占几毫秒：可选快照放弃本次，已就绪的回复仍在同一拍送出。"""
+    from agent_py_agent.agent.adapter import delivery
+
+    store = GatewayReplyDeliveryStore(tmp_path / "gateway" / "channel-delivery")
+    index = store.root / "pending.sqlite3"
+    sent = []
+    worker = GatewayReplyDeliveryWorker(store, poll_response=lambda _: "ready",
+        deliver_response=lambda row, text: sent.append((row.stable_id, text)) or True)
+    row, created = worker.enqueue(PendingGatewayReply("fixture-ready", channel, user, "fixture-message"))
+    assert created
+    native, busy = delivery.private_projection_connection, []
+
+    def close_elsewhere(closer):
+        assert closer.execute("PRAGMA locking_mode=EXCLUSIVE").fetchone() == ("exclusive",)
+        closer.execute("BEGIN IMMEDIATE")
+        busy.append(index)
+
+    @contextmanager
+    def projection(path, **options):
+        if options.get("blocking") is not False or busy:
+            with native(path, **options) as db:
+                yield db
+            return
+        sqlite_pool.retire_idle_connections(now=float("inf"))
+        with closing(sqlite3.connect(index, isolation_level=None)) as closer:
+            if moment == "before_open":
+                close_elsewhere(closer)
+            with native(path, **options) as db:
+                if moment == "before_first_query":
+                    close_elsewhere(closer)
+                yield db
+
+    monkeypatch.setattr(delivery, "private_projection_connection", projection)
+    try:
+        assert worker.run_once() == 1
+        assert busy == [index] and sent == [(row.stable_id, "ready")]
+        assert worker.run_once() == 0 and len(sent) == 1 and not store.pending()
     finally:
         store.close()
 
