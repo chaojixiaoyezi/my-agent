@@ -61,6 +61,7 @@ from .capability.config import CapabilityConfig
 from .capability.memory_search_tool import MemorySearchTool
 from .capability.memory_tool import RememberTool
 from .capability.model_profile_tool import ManageModelsTool
+from .capability.notify_people_tool import NotifyPeopleTool
 from .capability.persona_tool import UpdatePersonaTool
 from .capability.runtime_config_reload import (
     capability_config_for_agent,
@@ -1695,6 +1696,8 @@ def _register_orchestration_tools(agent: SimpleAgent) -> None:
     # 已连接消息通道的原生外发能力:目标固定为当前 owner,附件只接受 owner registry 已登记文件。
     # 对标 长期助手 send_message 与 通道运行时 ReplyPayload(mediaUrls),不再让模型误以为“只能写文件不能发”。
     agent.tools.register(SendMessageTool(agent))
+    # 通知机器人：给当前用户以外的人发通知；没配置或当前用户不能用时，每轮快照不给模型看。
+    agent.tools.register(NotifyPeopleTool(agent))
     # 长期记忆写入:记"需要时才想起"的具体事实/事件到 owner memory(对标 长期助手 memory_tool)。
     agent.tools.register(RememberTool(agent))
     # 长期记忆只读检索:自动召回漏掉时主模型自己按当前 owner 与范围查一次(P5-A 缺口 2);

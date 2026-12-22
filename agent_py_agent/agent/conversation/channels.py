@@ -278,6 +278,76 @@ class DeliveryContext:
     hold_recipient_rejection: bool = field(default=False, kw_only=True)
 
 
+# 加急方式：应用内、短信、电话。元组顺序就是调用顺序，由轻到重。
+URGENT_KINDS = ("app", "sms", "phone")
+
+# 提供方拒绝加急时给用户看的原因；没列出的码只报数字，不猜原因。
+_URGENT_REASONS = {
+    230001: "收件人无效",
+    230002: "机器人不在这个群里",
+    230006: "飞书应用没有开启机器人能力",
+    230012: "只能加急机器人自己发的消息",
+    230013: "对方不在机器人的可用范围内，或已离职",
+    230023: "对方未读的加急消息已超过 200 条",
+    230024: "公司的加急额度用完了",
+    230027: "飞书应用没有开通这种加急的权限，或这是外部群",
+    230052: "飞书不允许加急这条消息",
+    230098: "这条消息被折叠了，不能加急",
+    230110: "消息已被删除",
+    232009: "群已解散",
+    99991400: "飞书限流，这次没有打出去，可以稍后再加急",
+    99991672: "飞书应用没有开通这种加急的权限",
+}
+
+
+# 函数用途: 把提供方的加急拒绝码写成一句人话。
+def urgent_reason_text(code: int | None) -> str:
+    return _URGENT_REASONS.get(code) or (f"飞书返回错误码 {code}" if code is not None else "飞书没有答复")
+
+
+# LLM: 加急没有提供方幂等键，同一条消息每种方式最多调用一次；unknown 表示已调用但没有答复，永不重复。
+# 类用途: 记录一条已发消息的一种加急方式的结果，不影响消息本身是否送达。
+@dataclass(frozen=True)
+class UrgentOutcome:
+    kind: str
+    status: str  # confirmed / rejected / unknown / unsupported / not_sent
+    provider_code: int | None = None
+    reason: str = ""
+    invalid_people: tuple[str, ...] = ()
+
+
+# 加急方式给人看的叫法和动词；工具结果、任务记录和说明书用同一套词。
+_URGENT_WORDS = {"app": ("应用内加急", "发"), "sms": ("短信加急", "发"), "phone": ("电话加急", "打")}
+
+
+# LLM: 去重键和进度卡片在参数校验之前就要用，写错类型的先当作没有，随后由校验拒绝，不会真的发出去。
+# 函数用途: 从工具参数里取出要的加急方式，去重并按固定顺序排好；没有加急时为空。
+def requested_urgent_kinds(value: object) -> tuple[str, ...]:
+    return tuple(kind for kind in URGENT_KINDS if kind in value) if isinstance(value, list) else ()
+
+
+# 函数用途: 列出加急方式的叫法，例如“短信加急、电话加急”。
+def urgent_names(kinds) -> str:
+    return "、".join(_URGENT_WORDS[kind][0] for kind in kinds)
+
+
+# 函数用途: 把一种加急方式的结果写成一句中文，工具结果和任务运行记录共用；不含收件人编号。
+def urgent_outcome_text(outcome: UrgentOutcome) -> str:
+    name, verb = _URGENT_WORDS[outcome.kind]
+    if outcome.status == "confirmed":
+        missed = f"，其中 {len(outcome.invalid_people)} 人没提醒到" if outcome.invalid_people else ""
+        return f"{name}已{verb}出{missed}"
+    if outcome.status == "unknown":
+        return f"{name}没有得到答复，可能已经提醒过对方，不会再重复"
+    if outcome.status == "not_sent":
+        reason = "消息没有送达"
+    elif outcome.status == "unsupported":
+        reason = "这个通道不支持"
+    else:
+        reason = outcome.reason or urgent_reason_text(outcome.provider_code)
+    return f"{name}没{verb}出去：{reason}"
+
+
 # LLM: 回复信封只描述用户可见正文与已校验附件，不携带收件人；路由权威必须留在 DeliveryContext。
 # 类用途: 用一个通道无关的结构承载普通最终回复、主动消息和附件。
 @dataclass(frozen=True)
@@ -287,6 +357,10 @@ class ReplyEnvelope:
     format: str = "markdown"
     # 由工具结果、观察事件或任务账本提供的逻辑引用；DeliveryService 只搬运，不从正文提取。
     evidence_refs: tuple[str, ...] = ()
+    # 消息送达后再加急的方式（URGENT_KINDS 的子集）；只由工具参数或任务设置给出，不从正文推断。
+    urgent: tuple[str, ...] = ()
+    # 群消息里要加急的人（提供方用户编号）；私聊留空，就是收件人本人。
+    urgent_people: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -322,6 +396,7 @@ class DeliveryReceipt:
     phase: str = field(default="", kw_only=True)
     effect_outcome: str = field(default="", kw_only=True)
     provider_code: str | int | None = field(default=None, kw_only=True)
+    urgent: tuple[UrgentOutcome, ...] = field(default=(), kw_only=True)
 
 
 # LLM: 后台会话运行时只依赖这一最小投递协议，不能反向依赖网关或某个 provider 实现。
@@ -426,6 +501,12 @@ __all__ = [
     "FakeDeliveryAdapter",
     "FakeDeliveryService",
     "ReplyEnvelope",
+    "URGENT_KINDS",
+    "UrgentOutcome",
+    "requested_urgent_kinds",
+    "urgent_names",
+    "urgent_outcome_text",
+    "urgent_reason_text",
     "LOCAL_PRIVATE_CHANNELS",
     "UserReplyProjection",
     "leads_with_internal_signal",

@@ -207,6 +207,7 @@ def build_local_doctor_report(
     workspace_root_mode: str | None = None,
 ) -> dict:
 
+    from .adapter_daemon import checked_notify_bot
     from .local_delivery_status import format_host_discard_status, host_discard_status
 
     paths = gateway_paths(agent)
@@ -230,6 +231,9 @@ def build_local_doctor_report(
     discards = host_discard_status(agent, paths.root)
     for line in format_host_discard_status(discards):
         _add_doctor_check(checks, DoctorCheckRequest("host_delivery_discards", True, "ok", line))
+    notify_bot = checked_notify_bot(agent.config, agent.channel_registry)
+    _add_doctor_check(checks, DoctorCheckRequest("notify_bot", notify_bot["state"] in {"accepted", "not_configured"},
+                                                 "P2", notify_bot["message"], notify_bot))
     ok = all(item["ok"] for item in checks)
     return {
         "ok": ok,

@@ -16,9 +16,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..conversation.channels import ChannelTargetDecision, DeliveryContext
+from ..conversation.channels import URGENT_KINDS, ChannelTargetDecision, DeliveryContext
 
 _LOGGER = logging.getLogger(__name__)
+# 通知机器人的出站通道名：另一个对更多人开放的飞书机器人，只发不收，配好凭据才注册。
+NOTIFY_CHANNEL = "feishu_notify"
+# 只发不收的通道：没有入站连接，不归适配器进程管，也不会成为会话、定时任务或 send_message 的目标。
+OUTBOUND_ONLY = "outbound_adapter"
+# 通知机器人自己的应用凭据，两项都填才启用；它们不代表接入了 IM。
+NOTIFY_CREDENTIAL_FIELDS = ("feishu_notify_app_id", "feishu_notify_app_secret")
 AdapterFactory = Callable[[], Any | None]
 TargetValidator = Callable[[str, object], ChannelTargetDecision]
 RuntimeHealthProvider = Callable[[], Mapping[str, object]]
@@ -149,6 +155,8 @@ class ChannelCapabilities:
     provider_idempotency_window_seconds: float = field(default=0.0, kw_only=True)
     component_receipts: bool = field(default=False, kw_only=True)
     reply_policy: bool = field(default=False, kw_only=True)
+    # 本通道能做的加急方式（channels.URGENT_KINDS 的子集）；空表示不支持加急。
+    urgent: tuple[str, ...] = field(default=(), kw_only=True)
 
 
 # LLM: health 是 adapter 生命周期/探针写入的结构化事实；configured、binding 不能隐式升级它。
@@ -194,7 +202,7 @@ class ChannelRuntimeSnapshot:
             "capabilities": asdict(self.capabilities),
             "state": self.state,
             "ready": self.ready,
-            "setup": f"my-agent adapter start --channel {self.name}",
+            "setup": "" if self.support == OUTBOUND_ONLY else f"my-agent adapter start --channel {self.name}",
         }
 
 
@@ -341,7 +349,8 @@ class ChannelAdapterRegistry:
         binding: DeliveryContext | None,
         external_health: Mapping[str, ChannelHealth],
     ) -> ChannelRuntimeSnapshot:
-        external = external_health.get(key) or external_health.get("*")
+        # 适配器进程只报入站连接；只发不收的通道跟它没有关系，不能因为它没启动就显示成不可用。
+        external = None if self._support.get(key) == OUTBOUND_ONLY else external_health.get(key) or external_health.get("*")
         health = external or self._local_health(key)
         configured = self._configured.get(key)
         current_bound, target_kind, binding_error = self._binding_state(key, binding)
@@ -364,9 +373,11 @@ class ChannelAdapterRegistry:
     # 函数用途: 实时读取运输健康，防止线程存活误报在线或未运行投影覆盖准确启动失败。
     def _local_health(self, key: str) -> ChannelHealth:
         health = self._health.get(key, ChannelHealth())
+        adapter = self._resolved.get(key)
+        if self._support.get(key) == OUTBOUND_ONLY and adapter is not None:
+            return outbound_health(adapter.credential_facts())
         if self._support.get(key) != "runtime_adapter":
             return health
-        adapter = self._resolved.get(key)
         running = getattr(adapter, "running", None)
         if running is False and health.state == "unhealthy" and health.error_code == "CHANNEL_ADAPTER_START_FAILED":
             return health
@@ -448,7 +459,20 @@ def _adapter_runtime_health(provider: Callable[[], object]) -> ChannelHealth:
     return ChannelHealth(state="unhealthy", checked_at=checked_at, error_code="CHANNEL_HEALTH_PROTOCOL_INVALID")
 
 
+# LLM: 只发不收的通道没有连接可查，健康就是凭证最近一次用起来怎么样；连不上和凭证被拒是两回事，前者会自己恢复。
+# 函数用途: 把应用凭证的使用结果换成通道健康。
+def outbound_health(facts: Mapping[str, object]) -> ChannelHealth:
+    state, error_code = {
+        "accepted": ("healthy", ""),
+        "refused": ("unhealthy", "CHANNEL_CREDENTIALS_REJECTED"),
+        "unreachable": ("unhealthy", "CHANNEL_ADAPTER_UNAVAILABLE"),
+        "not_used": ("not_probed", ""),
+    }[facts["state"]]
+    return ChannelHealth(state=state, checked_at=datetime.now(timezone.utc).isoformat(), error_code=error_code)
+
+
 # LLM: 默认注册表只登记官方实现的 Feishu adapter；新增 IM 通过新工厂注册，不修改投递主流程。
+#   通知机器人两项凭据都配好才登记；它是另一个飞书应用，只发文字和加急，不收消息。
 # 函数用途: 根据当前配置创建内置通道的懒加载注册表。
 def build_default_channel_registry(
     config: Any,
@@ -482,23 +506,41 @@ def build_default_channel_registry(
             provider_idempotency_window_seconds=FEISHU_NATIVE_WINDOW_SECONDS,
             component_receipts=True,
             reply_policy=True,
+            urgent=URGENT_KINDS,
         ),
         configured=_configured_secret_fields(config, ("feishu_app_id", "feishu_app_secret")),
     )
+    if _configured_secret_fields(config, NOTIFY_CREDENTIAL_FIELDS):
+        registry.register_factory(
+            NOTIFY_CHANNEL,
+            lambda: _build_feishu_adapter(config, NOTIFY_CREDENTIAL_FIELDS, sends_to_union_ids=True),
+            capabilities=ChannelCapabilities(
+                text=True,
+                reply=False,
+                proactive=True,
+                provider_idempotency=True,
+                provider_idempotency_window_seconds=FEISHU_NATIVE_WINDOW_SECONDS,
+                component_receipts=True,
+                urgent=URGENT_KINDS,
+            ),
+            configured=True,
+            support=OUTBOUND_ONLY,
+        )
     return registry
 
 
 # LLM: 飞书凭据仅在第一次真实出站时解析；这里只构造 REST adapter，不启动入站长连接。
+#   访问凭证按 App ID 缓存，agent 机器人和通知机器人各用各的。
 # 函数用途: 从配置安全构建一个可出站的 FeishuAdapter，缺凭据返回 None。
-def _build_feishu_adapter(config: Any) -> Any | None:
+def _build_feishu_adapter(config: Any, fields: tuple[str, str] = ("feishu_app_id", "feishu_app_secret"),
+                          **options: object) -> Any | None:
     from ..adapter.feishu import FeishuAdapter
     from ..settings.secret_ref import resolve_secret_ref
 
-    app_id = resolve_secret_ref(str(getattr(config, "feishu_app_id", "") or ""))
-    app_secret = resolve_secret_ref(str(getattr(config, "feishu_app_secret", "") or ""))
+    app_id, app_secret = (resolve_secret_ref(str(getattr(config, field) or "")) for field in fields)
     if not app_id or not app_secret:
         return None
-    return FeishuAdapter({'feishu_app_id': app_id, 'feishu_app_secret': app_secret,
+    return FeishuAdapter({**options, 'feishu_app_id': app_id, 'feishu_app_secret': app_secret,
         'config_generation': getattr(config, 'config_revision', '')})
 
 
@@ -511,6 +553,31 @@ def _configured_secret_fields(config: Any, fields: tuple[str, ...]) -> bool:
         bool(resolve_secret_ref(str(getattr(config, field, "") or "")).strip())
         for field in fields
     )
+
+
+_NOTIFY_BOT_MESSAGES = {
+    "not_configured": "没有配置通知机器人（可选）。配好后 agent 才能给自己可用范围以外的人发通知和加急。",
+    "incomplete": "通知机器人没有启用：{missing} 没有填，或者 env:/file: 引用读不到。两项都填好后重启 Gateway。",
+    "not_used": "通知机器人已经配好，这次启动以来还没有用过。",
+    "accepted": "通知机器人可以用。",
+    "refused": "飞书不认通知机器人的 App ID 或 App Secret（错误码 {provider_code}）。请核对 feishu_notify_app_id 和 "
+               "feishu_notify_app_secret，改好后重启 Gateway。",
+    "unreachable": "连不上飞书，暂时不知道通知机器人能不能用；下次使用时会重新连接。",
+}
+
+
+# LLM: 只读配置和已有的访问凭证事实，不发请求，也不输出任何凭据；需要当场核实的命令先让 adapter 取一次凭证再调用。
+# 函数用途: 说明通知机器人配好没有、能不能用，状态页、适配器状态和体检共用同一句话。
+def notify_bot_facts(config: Any, adapter: Any | None) -> dict[str, object]:
+    missing: list[str] = []
+    if adapter is not None:
+        facts = adapter.credential_facts()
+    else:
+        filled = any(getattr(config, field).strip() for field in NOTIFY_CREDENTIAL_FIELDS)
+        missing = [field for field in NOTIFY_CREDENTIAL_FIELDS if not _configured_secret_fields(config, (field,))]
+        facts = {"state": "incomplete" if filled else "not_configured", "provider_code": None}
+    return {**facts, "message": _NOTIFY_BOT_MESSAGES[facts["state"]].format(
+        missing="、".join(missing), provider_code=facts["provider_code"])}
 
 
 # LLM: 附件bytes能力必须显式声明且接口真实存在，不能从旧send_file推定安全；主动发送仍需注册方声明。
@@ -540,7 +607,19 @@ def _infer_capabilities(adapter: Any) -> ChannelCapabilities:
 # LLM: 内置 provider 的地址合同集中在注册层；第三方 IM 用 register_* 的 target_validator 扩展。
 # 函数用途: 返回内置通道 validator，未知通道使用不含空白的 opaque ID 合同。
 def _builtin_target_validator(channel: str) -> TargetValidator:
-    return _validate_feishu_target if channel == "feishu" else _validate_opaque_target
+    return {"feishu": _validate_feishu_target, NOTIFY_CHANNEL: _validate_notify_target}.get(channel, _validate_opaque_target)
+
+
+# LLM: 通知机器人是另一个应用，agent 机器人的 open_id 对它无效；只收 union_id，也不往群里发。
+# 函数用途: 校验通知机器人的收件人编号。
+def _validate_notify_target(channel: str, target: object) -> ChannelTargetDecision:
+    base = _validate_opaque_target(channel, target)
+    if not base.allowed:
+        return base
+    value = str(target).strip()
+    allowed = value.startswith('on_') and len(value) > 3
+    return ChannelTargetDecision(allowed, channel, 'union_id' if allowed else 'unknown',
+                                 "" if allowed else "CHANNEL_TARGET_INVALID")
 
 
 # LLM: 此处只核供应商receive_id，不剥内部topic或授予跨群权限；原owner/origin先投影basechat，适配器同源严格复核。
@@ -609,6 +688,9 @@ def _channel_availability_state(
 
 
 __all__ = [
+    "NOTIFY_CHANNEL",
+    "NOTIFY_CREDENTIAL_FIELDS",
+    "OUTBOUND_ONLY",
     "ChannelAdapterRegistry",
     "ChannelCapabilities",
     "ChannelHealth",
@@ -616,4 +698,6 @@ __all__ = [
     "RuntimeHealthProvider",
     "TargetValidator",
     "build_default_channel_registry",
+    "notify_bot_facts",
+    "outbound_health",
 ]

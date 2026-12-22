@@ -829,6 +829,23 @@ background_public_receipt_contract_enabled: true
 # 只有首次接入飞书或更换应用时才需要填；可以写明文，也可以写成 `env:变量名` 或 `file:路径` 的间接引用，避免明文落到配置文件里。
 # （安全边界：只能由用户在配置文件里改，模型不能改）
 feishu_app_secret: ""
+# 通知机器人（可选）：另一个飞书应用，通常对全员开放。
+# agent 机器人只对一部分人开放时，用它给其他人发通知、加急（应用内 / 短信 / 电话）；它只发消息，不接收消息。
+# 飞书后台要给它开：机器人能力、im:message:send_as_bot、contact:user.id:readonly，以及要用的加急权限
+# im:message.urgent、im:message.urgent:sms、im:message.urgent:phone；要按姓名找人，再开 contact:contact.base:readonly、
+# contact:user.base:readonly，并把通讯录权限范围设成全公司。可用范围设成要通知的人，并发布版本。
+# 短信和电话加急会用公司的加急额度。两项都填才启用；可以写成 `env:变量名` 或 `file:路径`。改完需要重启 Gateway。
+# 一步步的做法见 docs/guides/FEISHU_NOTIFY_GUIDE.md。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+feishu_notify_app_id: ""
+# 通知机器人的 App Secret，和上面的 App ID 成对，在它自己的「凭证与基础信息」里获取；不要填 agent 机器人的那一份。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+feishu_notify_app_secret: ""
+# 谁可以让 agent 用通知机器人找别人。默认只有管理员。
+# admin=管理员（本机终端和他绑定的飞书身份），all=所有能用 agent 的人，也可以逐个写 agent 用户的 open_id，例如 ["admin", "ou_xxx"]。
+# 群聊里看的是提出请求的人，不是群。改完需要重启 Gateway。
+# （安全边界：只能由用户在配置文件里改，模型不能改）
+feishu_notify_allowed_users: ["admin"]
 # 飞书事件订阅的校验令牌（Verification Token）。
 # 在飞书开放平台「事件订阅」配置里获取。
 # 主要在 webhook 回调模式下用到；支持写成 `env:变量名` 或 `file:路径` 的间接引用，避免明文进配置文件。

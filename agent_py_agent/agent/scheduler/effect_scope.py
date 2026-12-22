@@ -91,6 +91,7 @@ def scheduled_child_deadline(repository, root_id):
 
 
 # LLM: 子代理根只取原SubAgentTask.root_id，当前runner上下文不允许以模型自报参数冒充其它run。
+#   父边走到主会话的任务就是尽头：它不是子代理，没有子代理记录，这时是普通前台任务；链上其它记录缺失仍拒绝。
 #   定时续接派生的身份先还原成原根再查，直接 task_id 与子代理 root_id 两条路径同一规则。
 # 函数用途: 找到当前任务所属的原scheduler根，普通前台任务快速返回空。
 def _scheduled_root(agent, task_id):
@@ -100,7 +101,7 @@ def _scheduled_root(agent, task_id):
     child = current_subagent_run_id(agent)
     if not child:
         return value if value.startswith('srun_') else ''
-    seen = set()
+    seen, root = set(), ''
     while child and child not in seen:
         if child.startswith('srun_'):
             return _canonical_scheduled_root(child)
@@ -108,6 +109,8 @@ def _scheduled_root(agent, task_id):
         try:
             task = agent.subagents.load(child)
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+            if child == root and isinstance(exc, FileNotFoundError):
+                break
             raise SchedulerEffectRejected('SCHEDULER_EFFECT_SOURCE_UNAVAILABLE') from exc
         if task is None:
             raise SchedulerEffectRejected('SCHEDULER_EFFECT_SOURCE_UNAVAILABLE')
@@ -168,13 +171,15 @@ def run_scheduler_delivery(agent, context, envelope, send, *, allow_terminal=Fal
     """同一定时运行链按冻结投递键复用已发回执。"""
     from ..conversation.channels import ComponentDeliveryReceipt, DeliveryReceipt
     from ..delivery.service import ComponentDeliveryReceipt as HostDeliveryReceipt
+    from ..delivery.urgent import stored_outcome, urgent_identity
 
     # 网关请求和 wake ID 会换代。操作键仍绑定实际收件方、回复范围和附件字节。
     actor_task = "" if str(context.task_id or "").startswith("srun_") else context.task_id
     payload = (actor_task, context.channel, context.target, context.mode, context.conversation_id, context.reply_to,
                context.reply_policy, context.provider_thread_id, context.root_id, context.parent_id,
                envelope.content, envelope.format,
-               [(item.name, item.sha256 or item.artifact_id) for item in envelope.attachments], envelope.evidence_refs)
+               [(item.name, item.sha256 or item.artifact_id) for item in envelope.attachments], envelope.evidence_refs,
+               *([urgent_identity(envelope)] if envelope.urgent else ()))
     digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
     key = f"delivery-payload:{digest}"
     if request_key is not None:
@@ -192,12 +197,15 @@ def run_scheduler_delivery(agent, context, envelope, send, *, allow_terminal=Fal
                                            else tuple(ComponentDeliveryReceipt(**row) for row in components))
             for name in ('attachment_ids', 'evidence_refs'):
                 fields[name] = tuple(fields.get(name, ()))
-            return receipt_type(content=envelope.content, **fields)
+            return receipt_type(content=envelope.content,
+                                urgent=tuple(stored_outcome(row) for row in lease['replayed_urgent']), **fields)
         receipt = send()
         if lease is not None:
             if isinstance(receipt, DeliveryReceipt) and receipt.delivery_status == 'sent':
                 lease['receipt'] = asdict(receipt)
                 lease['receipt'].pop('content')
+                # 旧版本按字段名重建回执，多一个字段就会在重放时报错；加急结果另记一项，旧版本读不到也不受影响。
+                lease['urgent'] = lease['receipt'].pop('urgent')
                 lease['receipt']['payload_digest'] = digest
                 if isinstance(receipt, HostDeliveryReceipt):
                     lease['receipt']['host_delivery'] = True

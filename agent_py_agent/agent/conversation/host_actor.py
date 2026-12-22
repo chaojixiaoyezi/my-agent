@@ -70,6 +70,13 @@ class HostChannelActor:
         return {key: getattr(self, key) for key in ("channel", "conversation_id", "actor_id")}
 
 
+# LLM: 只认宿主为本次运行冻结的发起人，不读模型参数、不核对会话；子代理和定时运行带的是原请求人。
+# 函数用途: 取得这次请求是谁提出的；本机终端和没有发起人的运行为 None。
+def requesting_actor(agent) -> HostChannelActor | None:
+    run = getattr(agent, "_current_run_params", None)  # absent: nothing is running on this thread, so nobody is asking
+    return run.host_channel_actor if run is not None else None
+
+
 # LLM: scope 是 Gateway 已验证的入口对象，不消费请求额外字段；本地通道不创建 IM 身份。
 # 函数用途: 在进入模型前冻结准确 owner/thread/request 与发起人。
 def actor_from_scope(agent, scope, thread_id: str, request_id: str) -> HostChannelActor | None:

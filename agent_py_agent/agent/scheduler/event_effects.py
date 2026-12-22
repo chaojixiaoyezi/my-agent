@@ -18,6 +18,8 @@ from . import watchdog
 from .event_sources import event_run_current
 
 MAX_ACTIVE_EVENT_EFFECTS = 64
+# 一次投递的加急结果记在它的回执旁边、另起一项：旧版本只按原键取回执，看不到这一项。
+_URGENT_SUFFIX = ':urgent'
 # 调度事件历史报告缓存最多跟踪的文件路径数。
 _HISTORY_REPORT_CACHE_MAX_PATHS = 8
 # 调度事件历史报告缓存允许占用的最大总字节数。
@@ -147,7 +149,8 @@ class SchedulerEventEffectOperations:
             identity = kind + ':' + operation_key
             receipts = run.get('effect_receipts') or {}
             if capture_receipt and identity in receipts:
-                return {'replayed_receipt': deepcopy(receipts[identity])}
+                return {'replayed_receipt': deepcopy(receipts[identity]),
+                        'replayed_urgent': deepcopy(receipts.get(identity + _URGENT_SUFFIX, []))}
             if not is_event and not track:
                 return None
             effect_id = uuid.uuid4().hex
@@ -219,7 +222,8 @@ class SchedulerEventEffectOperations:
         pending.pop(identity)
         receipts = dict(run.get('effect_receipts') or {})
         if isinstance(receipt, dict):
-            prospective = {**receipts, identity: receipt}
+            prospective = {**receipts, identity: receipt,
+                           **({identity + _URGENT_SUFFIX: lease['urgent']} if lease.get('urgent') else {})}
             try:
                 encoded = json.dumps(prospective, ensure_ascii=False, allow_nan=False)
                 if len(encoded.encode('utf-8')) <= _STORE_PROJECTION_MAX_BYTES_COUNT:

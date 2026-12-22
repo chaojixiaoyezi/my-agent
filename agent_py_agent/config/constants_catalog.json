@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2153,
+  "count": 2155,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -90,6 +90,14 @@
       "unit": "个",
       "category": "重试",
       "description": "幂等发送最多尝试 3 次：飞书接口偶发网络错误时重发，靠 message_id 去重防止重复投递。"
+    },
+    {
+      "name": "_FEISHU_URGENT_CALL_MEMBERS",
+      "file": "agent_py_agent/agent/adapter/feishu.py",
+      "value": 200,
+      "unit": "个成员",
+      "category": "其它",
+      "description": "飞书一次加急最多收 200 个人。"
     },
     {
       "name": "_SEND_ERROR_BYTES",
@@ -210,6 +218,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "比渠道30KB限制留余量，按ASCII转义后的保守JSON字节核对。"
+    },
+    {
+      "name": "_CONTACT_LOOKUP_SIZE",
+      "file": "agent_py_agent/agent/adapter/feishu_provider_facts.py",
+      "value": 50,
+      "unit": "个",
+      "category": "其它",
+      "description": "飞书按手机号、邮箱找人的接口，每次最多收 50 个邮箱加 50 个手机号。"
     },
     {
       "name": "MAX_VISIBLE_DEPTH",

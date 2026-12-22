@@ -51,7 +51,7 @@ def _stamp(value):
 def discard_reason(io, record, now):
     """Unknown shapes, mixed externally visible effects and unfinished work are not discard evidence."""
     marker = record.dispatch
-    if (record.watch_kind != 'host_delivery' or record.channel != 'feishu' or not record.user_id
+    if (record.watch_kind != 'host_delivery' or record.channel not in io.channels or not record.user_id
             or not record.stable_id.removeprefix('host-delivery:') or not record.stable_id.startswith('host-delivery:')
             or record.message_id or record.channel_chat_type in ('group', 'group_chat') or record.claim_owner
             or record.progress_handle or record.progress_cursor or record.operation_id or record.control_kind
