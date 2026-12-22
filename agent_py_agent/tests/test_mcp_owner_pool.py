@@ -147,8 +147,9 @@ def test_idle_reap_and_fresh_discovery(tmp_path, make, caplog):
     caplog.set_level(logging.INFO)
     tools = make(idle=1)
     process = invoke(tools, "one")
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and "MCP_IDLE" not in caplog.text:
+    # 日志先写、进程随后才收走；慢机器上两步隔得久，所以两件事都等到。
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and (process.returncode is None or "MCP_IDLE" not in caplog.text):
         time.sleep(0.025)
     assert process.returncode is not None and "MCP_IDLE" in caplog.text
     assert invoke(tools, "two").pid != process.pid
