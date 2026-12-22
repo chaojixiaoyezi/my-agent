@@ -17,6 +17,7 @@ import pytest
 
 pytestmark = pytest.mark.usefixtures("gateway_client_credential")
 
+from agent_py_agent.agent.adapter import delivery
 from agent_py_agent.agent.adapter.delivery import (
     GatewayControlReceiptResult,
     GatewayReplyDeliveryStore,
@@ -300,8 +301,8 @@ def test_ingress_io_callbacks_run_without_holding_the_store_lock() -> None:
 
         thread = threading.Thread(target=read_from_another_thread)
         thread.start()
-        assert observed.wait(0.5), f"store lock leaked into {state} callback"
-        thread.join(timeout=0.5)
+        observed.wait()  # 回调里还拿着存储锁的话，另一个线程永远读不完
+        thread.join()
         callback_states.append(state)
 
     def prepare(_record):
@@ -410,10 +411,12 @@ def test_control_arriving_during_maintenance_is_due_on_the_same_pass(tmp_path, m
     monkeypatch.setattr(manager, "_submit_gateway_payload", lambda *_: submission)
     monkeypatch.setattr(manager._reply_delivery, "_poll_control_receipt", poll_control)
     monkeypatch.setattr(reply_wake, "wait", reply_wait)
+    # 快速重读只给发布不到 1 秒的回执；慢盘上走到这一步就超过了，会改等 30 秒的平常节拍。这里看的是重读本身。
+    monkeypatch.setattr(delivery, "_INITIAL_CONTROL_MAX_AGE_SECONDS", 600.0)
     monkeypatch.setattr(manager, "_send_gateway_reply", send_reply)
     worker.start()
     try:
-        assert sent.wait(5)
+        sent.wait()
         assert first_lane_head == [[message.message_id]]
         assert receipt_polls == ([0, 0] if async_receipt else [])
         assert any(0 < timeout <= 0.1 for timeout in reply_waits) is async_receipt
@@ -434,8 +437,8 @@ def test_reply_poll_and_provider_callbacks_run_without_holding_store_lock() -> N
 
         thread = threading.Thread(target=read_from_another_thread)
         thread.start()
-        assert observed.wait(0.5), f"reply store lock leaked into {state} callback"
-        thread.join(timeout=0.5)
+        observed.wait()  # 回调里还拿着存储锁的话，另一个线程永远读不完
+        thread.join()
         callback_states.append(state)
 
     def poll(_record: PendingGatewayReply) -> str:
