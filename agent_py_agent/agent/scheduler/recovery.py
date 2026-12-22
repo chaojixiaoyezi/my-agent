@@ -157,7 +157,7 @@ def settle_dead_run(
         legacy = run["status"] == "unknown"
         code = str(run.get("error_code") or "SCHEDULER_RUN_OUTCOME_UNKNOWN") if legacy else "SCHEDULER_RUNNER_DIED"
         message = str(run.get("error_message") or "原执行结果未知；只归档记录，不自动重做。") if legacy else "执行者已死亡，已开工操作的结果未知；不会自动重做。"
-        terminal = _terminal_run_payload(run, SchedulerRunFinish(status="unknown",
+        terminal = _terminal_run_payload(repository._with_notice_outcomes(store["jobs"], run), SchedulerRunFinish(status="unknown",
             response=str(run.get("response") or ""), delivery_status=str(run.get("delivery_status") or ""),
             delivery_reason=str(run.get("delivery_reason") or ""), error_code=code,
             error_message=message, now=ended), now=ended)

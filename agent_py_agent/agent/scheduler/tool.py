@@ -30,6 +30,13 @@ from ..user_space.group_authorization import GroupAuthorizationError
 from ..user_space.group_authorization_context import group_capability_guard
 from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
 from .control import SETTLE_WORDS, settle_monitor_occurrence
+from .delivery_extras import (
+    extras_from_params,
+    extras_text,
+    merged_extras,
+    require_ringable,
+    visible_delivery,
+)
 from .delivery_policy import (
     ScheduleDeliveryTargetUnauthorized,
     available_delivery_targets,
@@ -65,6 +72,7 @@ from .monitor_state import (
     same_definition_value,
     set_monitor_description,
 )
+from .notice_reach import outcome_text
 from .policy import normalize_policy
 from .repository import (
     SchedulerConflictError,
@@ -86,19 +94,19 @@ _ACTIONS = {
     "search": "查ID",
     "get": "查详情",
     "update": "改定义",
-    "revert": "撤销上次修改",
+    "revert": "撤销修改",
     "update_delivery": "只改通知",
     "delivery_targets": "查通知目标",
-    "pause": "暂停触发",
-    "resume": "恢复触发",
-    "settle": "按本人决定结清",
+    "pause": "暂停",
+    "resume": "恢复",
+    "settle": "结清",
     "delete": "删除并停跑",
     "takeover": "接管通知",
-    "execution": "查执行、等待原因和预约时长",
+    "execution": "查执行、等待原因、预约时长",
     "cancel": "只停当轮",
-    "recover": "核对中断或卡顿",
-    "run_now": "预约一轮，等待调度",
-    "history": "查历史(上次limit=1)，另列等待中的轮次",
+    "recover": "核对中断卡顿",
+    "run_now": "预约一轮",
+    "history": "查历史(上次limit=1)和等待轮次",
     "status": "调度器状态",
 }
 _REMOVED_PARAMS = frozenset({
@@ -113,7 +121,7 @@ def _build_compact_subschemas() -> dict[str, dict[str, object]]:
         "additionalProperties": False,
         "description": "订阅群消息",
         "properties": {
-            "source_message_refs": {"type": "array", "items": {"type": "string"}, "description": "本次消息引用"},
+            "source_message_refs": {"type": "array", "items": {"type": "string"}, "description": "消息引用"},
             "source_message_ids": {"type": "array", "items": {"type": "string"}, "description": "om_消息ID"},
             "min_interval_seconds": {"type": "integer", "description": "最小间隔秒"},
             "max_batch_events": {"type": "integer", "description": "单批条数"},
@@ -122,18 +130,20 @@ def _build_compact_subschemas() -> dict[str, dict[str, object]]:
     delivery = {
         "type": "object",
         "additionalProperties": False,
-        "required": ["mode"],
         "description": "通知策略",
         "properties": {
-            "mode": {"type": "string", "description": "origin/local/none/bound/multi 等"},
-            "reply_policy": {"type": "string", "enum": ["always", "explicit"], "description": "explicit 仅对外事项发"},
+            "mode": {"type": "string", "description": "origin/local/none/bound/multi等"},
+            "reply_policy": {"type": "string", "enum": ["always", "explicit"], "description": "explicit仅对外事项发"},
             "include_origin": {"type": "boolean", "description": "同时发原会话"},
-            "follow_latest_channel_session": {"type": "boolean", "description": "跟随最新会话"},
+            "follow_latest_channel_session": {"type": "boolean", "description": "跟随新会话"},
             "targets": {
                 "type": "array",
                 "description": "已认证目标",
                 "items": {"type": "object", "description": "target_kind/binding_id"},
             },
+            "urgent": {"type": "array", "items": {"type": "string"}, "description": "加急：app/sms/phone"},
+            "urgent_on_failure": {"type": "boolean", "description": "失败也加急"},
+            "notify": {"type": "object", "description": "通知机器人另发people(手机/邮箱/@成员)，可加urgent"},
         },
     }
     return {"event_source": event_source, "delivery": delivery}
@@ -145,13 +155,14 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
         name="schedule",
         description=(
-            "定时监控=触发+prompt+可选pre_script（exit 0且stdout为空则静默跳过模型，否则连输出交模型）。"
-            "多步用scripts，旧rules只读。"
+            "定时监控=触发+prompt+可选pre_script（exit 0且stdout为空则跳过模型，否则连输出交模型）。"
+            "多步用scripts。"
             f"{file_event_limit}，先说明，同意定时轮询后再创建；event_source限已授权飞书群成员或机器人消息。"
             "最快60秒，群建改需/group授权。create必填name/description/prompt/schedule_kind及时间或事件；改逻辑须同步改description。"
-            "提醒delivery.mode=origin，纯巡检local，指定渠道先查delivery_targets。点名或查上次先get(name)，确认没有就停止并告知。"
-            "结果未确认只按本人决定调 schedule(action=settle,job_id,decision)：已发生 done，未发生或不用 not_done，重做一次 redo。"
-            "优先带提醒的 run_id，多轮不明先问本人。停掉重跑先 cancel 再 run_now，调长间隔用 update。"
+            "提醒delivery.mode=origin，纯巡检local，指定渠道先查delivery_targets。"
+            "加急urgent、通知他人notify仅用户明说才填；短信电话花钱吵人。点名或查上次先get(name)，没有就停止并告知。"
+            "结果未确认只按本人决定调settle(job_id,decision)：已发生done，未发生或不用not_done，重做redo。"
+            "优先带提醒的run_id，多轮不明先问本人。停掉重跑先cancel再run_now，调长间隔用update。"
         ),
         input_schema={
             "type": "object",
@@ -161,17 +172,17 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
             "properties": {
                 "action": {"type": "string", "enum": list(_ACTIONS),
                            "description": "；".join(f"{key} {usage}" for key, usage in _ACTIONS.items())},
-                "job_id": {"type": "string", "description": "get/history用ID"},
-                "decision": {"type": "string", "enum": list(SETTLE_WORDS), "description": "settle 必填"},
-                "run_id": {"type": "string", "description": "settle 的原运行编号"},
-                "occurrence_number": {"type": "integer", "minimum": 1, "description": "无 run_id 时的待确认序号"},
-                "query": {"type": "string", "description": "search模糊关键词"},
-                "name": {"type": "string", "description": "get/search精确查全名、别名或ID"},
+                "job_id": {"type": "string", "description": "监控ID"},
+                "decision": {"type": "string", "enum": list(SETTLE_WORDS), "description": "settle必填"},
+                "run_id": {"type": "string", "description": "settle原轮编号"},
+                "occurrence_number": {"type": "integer", "minimum": 1, "description": "无run_id时的序号"},
+                "query": {"type": "string", "description": "search关键词"},
+                "name": {"type": "string", "description": "get/search查全名、别名或ID"},
                 "description": {"type": "string", "description": "简明说明"},
                 "prompt": {"type": "string", "description": "执行指令"},
                 "pre_script": {"type": ["string", "null"], "description": "固定脚本ID，空清除"},
-                "pre_script_inputs": {"type": ["object", "null"], "description": "pre_script输入"},
-                "credential_targets": {"type": "array", "items": {"type": "string"}, "description": "pre_script凭据目标"},
+                "pre_script_inputs": {"type": ["object", "null"], "description": "脚本输入"},
+                "credential_targets": {"type": "array", "items": {"type": "string"}, "description": "脚本凭据目标"},
                 "schedule_kind": {"type": "string", "enum": ["at", "every", "cron", "event_source"], "description": "触发类型"},
                 "event_source": subschemas["event_source"],
                 "at": {"type": "string", "description": "带时区ISO-8601"},
@@ -185,28 +196,28 @@ def build_schedule_tool_model_spec() -> ToolModelSpec:
                 "policy": {
                     "type": "object",
                     "additionalProperties": False,
-                    "description": "逾期与失败策略",
+                    "description": "逾期失败策略",
                     "properties": {
                         "misfire": {"type": "string", "enum": ["skip", "coalesce"], "description": "逾期策略"},
                         "queue_timeout_seconds": {"type": "integer", "description": "排队超时秒"},
-                        "run_timeout_seconds": {"type": "integer", "description": "每轮开工后总时限秒，含等待子代理；0 不限"},
+                        "run_timeout_seconds": {"type": "integer", "description": "每轮开工后总时限秒，含等子代理；0不限"},
                         "failure_pause_after": {"type": "integer", "description": "连败N次暂停"},
                         "failure_backoff_seconds": {"type": "integer", "description": "失败退避秒"},
                         "on_failure": {"type": ["object", "null"], "description": "retry_once/investigate/after_failures/prompt"},
                     },
                 },
-                "skill_ids": {"type": "array", "items": {"type": "string"}, "description": "技能按名实时解析"},
+                "skill_ids": {"type": "array", "items": {"type": "string"}, "description": "技能名"},
                 "rule_id": {"type": "string", "description": "旧规则run_now用"},
                 "execution": {"type": "object", "description": "mode(followup|isolated)/model_policy(inherit|fixed)/profile_id"},
                 "delivery": subschemas["delivery"],
                 "allow_self_repair": {"type": "boolean", "description": "自修仅用户决定"},
                 "limit": {"type": "integer", "description": "list默认8最多50，search最多8"},
-                "offset": {"type": "integer", "minimum": 0, "description": "续页传next_offset"},
+                "offset": {"type": "integer", "minimum": 0, "description": "续页next_offset"},
                 "status": {"type": ["string", "array"], "items": {"type": "string"}, "description": "list筛active/paused，history筛状态"},
-                "since": {"type": "string", "description": "history起始"},
-                "until": {"type": "string", "description": "history截止"},
-                "trigger": {"type": "string", "description": "history触发类型"},
-                "metadata_only": {"type": "boolean", "description": "仅状态元数据"},
+                "since": {"type": "string", "description": "起始"},
+                "until": {"type": "string", "description": "截止"},
+                "trigger": {"type": "string", "description": "触发类型"},
+                "metadata_only": {"type": "boolean", "description": "仅元数据"},
             },
             "required": ["action"],
             "additionalProperties": False,
@@ -529,11 +540,14 @@ class ScheduleTool(BaseTool):
             bindings, report = _prepare_credential_targets(self.agent, targets, pin_cards=pin_cards)
             asset_input.update(credential_bindings=bindings, credential_report=report)
         prepared = prepare_event_sources(self.agent, params) if action in {'create', 'update'} else None
+        # 查通讯录要联网，在群策略锁之外做；锁内只核对加急能不能做到并写账。
+        given = extras_from_params(params) if action in {'create', 'update', 'update_delivery'} else {}
+        extras = merged_extras(self.agent, given, current_job.get("delivery_extras") if action != "create" else None) if given else None
         with _monitor_work_guard(self.agent, action):
             if action == "create":
-                outcome = self._create(repository, params, prepared, asset_input)
+                outcome = self._create(repository, params, prepared, asset_input, extras)
             else:
-                outcome = self._mutate_existing(repository, action, params, prepared, asset_input, actor=actor)
+                outcome = self._mutate_existing(repository, action, params, prepared, asset_input, extras, actor=actor)
         return _with_creator_display(self.agent, outcome)
 
     def _settle(self, repository, job, actor, params):
@@ -561,7 +575,7 @@ class ScheduleTool(BaseTool):
 
     # LLM: 已核原 job/creator 后才持群新工作门；写入沿原 CAS，未知编号不触发 provider 查询或泄露其它 owner。
     # 函数用途: 执行已授权监控变更；显式整体通知更新清除旧规则覆盖，只改未来策略，不重置执行统计。
-    def _mutate_existing(self, repository, action, params, prepared, asset_input=None, *, actor):
+    def _mutate_existing(self, repository, action, params, prepared, asset_input=None, extras=None, *, actor):
         job_id = str(params.get('job_id') or '').strip()
         if action == "run_now":
             from .control import reserve_requested_run
@@ -582,6 +596,13 @@ class ScheduleTool(BaseTool):
             patch = self._update_patch(repository, job_id, params, prepared)
             if isinstance(patch, ToolHandlerOutcome):
                 return patch
+            if extras is not None:
+                patch["delivery_extras"] = extras
+            if extras is not None or "delivery" in patch:
+                current = repository.get_job(job_id)
+                effective = current.get("delivery_extras") or {} if extras is None else extras
+                require_ringable(self.agent, patch.get("delivery") or normalize_delivery(current.get("delivery")), current,
+                                 effective.get("urgent"), given="urgent" in extras_from_params(params))
             change = _update_asset_change(asset_input) if action == "update" else None
             if not patch and not (change is not None and (change.description or change.allow_self_repair is not None)):
                 return _error("update 至少需要一个可修改字段", "TOOL_INVALID_ARGUMENTS")
@@ -630,7 +651,7 @@ class ScheduleTool(BaseTool):
 
     # LLM: 锁外事件证明与锁内群授权仍守原门；job source沿原ExecutionOrigin/typed actor规范，工作任务编号仅作原执行审计。
     # 函数用途: 保存原聊天来源与后台位置，认证目标在创建线程前验证；非法策略不留下空后台线程。
-    def _create(self, repository, params: dict[str, object], prepared, asset_input) -> ToolHandlerOutcome:
+    def _create(self, repository, params: dict[str, object], prepared, asset_input, extras) -> ToolHandlerOutcome:
         description = asset_input["description"]
         name = str(params.get("name") or "").strip()
         prompt = str(params.get("prompt") or "").strip()
@@ -657,6 +678,9 @@ class ScheduleTool(BaseTool):
 
         source_thread_id = schedule_source_thread_id(self.agent, thread_id)
         creator = _creator_identity(self.agent, thread_id)
+        if extras is not None:
+            require_ringable(self.agent, delivery, {"source_thread_id": source_thread_id, "creator": creator},
+                             extras.get("urgent"), given=True)
         source_request_id = _source_request_id(self.agent, params)
         # 请求号重放（含升级前发出的同一工具调用）照旧返回原监控，不受描述必填影响。
         replayed, _candidates = monitor_create_precheck(
@@ -684,6 +708,7 @@ class ScheduleTool(BaseTool):
                 notice_policy=params.get("notice_policy"),
                 execution=execution,
                 delivery=delivery,
+                delivery_extras=extras,
                 creator=creator,
                 asset_change=MonitorAssetChange(description=description, allow_self_repair=asset_input["allow_self_repair"],
                                                 credential_bindings=asset_input.get("credential_bindings")),
@@ -701,8 +726,7 @@ class ScheduleTool(BaseTool):
     # 函数用途: 组装监控更新 patch，并在原 CAS 前校验目标、执行策略与前置脚本存在性。
     def _update_patch(self, repository, job_id: str, params: dict[str, object], prepared) -> dict[str, object] | ToolHandlerOutcome:
         patch: dict[str, object] = {}
-        for key in ("name", "prompt", "misfire_grace_seconds", "policy", "notice_policy", "execution", "delivery",
-                    "credential_targets"):
+        for key in ("name", "prompt", "misfire_grace_seconds", "policy", "notice_policy", "execution", "credential_targets"):
             if key in params:
                 patch[key] = params[key]
         if "pre_script" in params or "pre_script_inputs" in params:
@@ -1204,6 +1228,8 @@ def _monitor_list_row(job, block, active_run, metadata_only):
     if not metadata_only:
         row.update(name=job["name"], prompt_preview=str(job.get("prompt") or "")[:60],
                    creator_display=job["creator_display"])
+        if notice := extras_text(job):
+            row["notice_summary"] = notice
         fields["description"] = fields["description"][:80]
     else:
         del fields["description"]
@@ -1295,7 +1321,8 @@ def _settings_summary(agent, job):
     recovery = '恢复时提醒' if notices['notify_on_recovery'] else '不发恢复提醒'
     unknown = '结果未知时仍会问你' if notices['notify_on_uncertain'] else '结果未知时记入监控状态，其他待决定事项仍会问你'
     destinations = _notice_destination_text(agent, job.get('delivery') or {})
-    return f'{summary}。{failure}，{recovery}。{unknown}。{destinations}。'
+    extras = extras_text(job)
+    return f'{summary}。{failure}，{recovery}。{unknown}。{destinations}。' + (f'{extras}。' if extras else '')
 
 
 def _notice_destination_text(agent, delivery):
@@ -1370,7 +1397,7 @@ def _job_projection(
         **({"pending_rounds": job["pending_rounds"]} if job.get("pending_rounds") else {}),
         "notice_policy": notice_switch_settings(job),
         "execution": normalize_execution(job.get("execution")),
-        "delivery": normalize_delivery(job.get("delivery")),
+        "delivery": visible_delivery(job, normalize_delivery(job.get("delivery"))),
         "notification_binding_version": int((job.get('notification_binding') or {}).get('version') or 0),
         "pre_script_enabled": bool(str(job.get("pre_script") or "").strip()),
         **({"self_heal": dict(job["attention"]["self_heal"])} if (job.get("attention") or {}).get("self_heal") else {}),
@@ -1380,8 +1407,11 @@ def _job_projection(
         "current_run": _run_projection(active_run, metadata_only=metadata_only) if active_run is not None else None,
     }
     if metadata_only:
-        payload["delivery"] = {key: value for key, value in payload["delivery"].items() if key in {"mode", "reply_policy", "include_origin"}}
+        payload["delivery"] = {key: value for key, value in payload["delivery"].items()
+                               if key in {"mode", "reply_policy", "include_origin", "urgent", "urgent_on_failure"}}
         return payload
+    if notice := extras_text(job):
+        payload["notice_summary"] = notice
     payload["creator"] = job.get("creator")
     if job.get("paused_by"):
         payload["paused_by"] = job["paused_by"]
@@ -1571,6 +1601,8 @@ def _run_projection(run: dict[str, object], *, metadata_only: bool = False) -> d
             "error_message": run.get("error_message") or "",
             "response_preview": str(run.get("response") or "")[:500],
         })
+        if reached := outcome_text(run.get("notice_outcomes")):
+            payload["notice_outcome"] = reached
     return payload
 
 

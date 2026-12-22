@@ -245,12 +245,30 @@ def _record_background_owner_response(
         route_supports_transcript=route_supports_transcript,
     ), local_transcript_only)
     origin_valid = _validated_background_origin(delivery.agent, request, delivery_context, frozen_retry)
+    from ..scheduler.notice_reach import (
+        queue_people,
+        record_result_rings,
+        result_ring_fields,
+        result_run,
+    )
+
+    scheduled = result_run(delivery, request)
+    if scheduled is not None:
+        if frozen_retry is None:
+            # 转告先落账再发主通知：之后任何一处中断，都不会漏掉名单里的人；重投冻结结果时已经排过。
+            queue_people(delivery.agent, scheduled, projection.content, attachments=[item.name for item in attachments],
+                         channels=delivery.channels)
+        envelope = replace(envelope, **result_ring_fields(delivery.agent, scheduled, delivery_context, local=local_transcript_only))
     receipt, delivery_status = _background_delivery_for_origin(
         delivery, delivery_context, envelope,
         origin_valid=origin_valid,
         external_options=_ExternalDeliveryOptions(frozen_retry=frozen_retry, local_transcript_only=local_transcript_only, request=request),
         message_metadata=message_metadata,
     )
+    if scheduled is not None:
+        # 在冻结之前记：这里中断后会用同一投递键重入，投递层交还同一份加急结果，不会再打一次。
+        record_result_rings(delivery.agent, scheduled, delivery_context, receipt,
+                            only_route=not (local_transcript_only or delivery_target_key))
     from ..scheduler.watchdog import RUN_BUDGET_CODE
 
     if getattr(receipt, 'error_code', '') == RUN_BUDGET_CODE:
@@ -1748,7 +1766,9 @@ def held_notice_releases(agent, job, notices, activity):
     return releases
 
 
-def send_attention_notices(agent, job, *, now=None, selection=None, expected_route=None, expected_thread_id='', channels=None):
+# rings 收集要加急的失败提醒各自的结果 {run_id: 事实}，由调用方在记完提醒结果之后写回那一轮。
+def send_attention_notices(agent, job, *, now=None, selection=None, expected_route=None, expected_thread_id='', channels=None,
+                           rings=None):
     import hashlib
 
     from ..scheduler.monitor_attention import (
@@ -1766,6 +1786,7 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
     service = resolve_delivery_channels(agent, channels)
     if not pending or service is None:
         return {}
+    rings = {} if rings is None else rings
     results = {}
     creator_notices = [item for item in pending if item.get('event') == 'creator_pause']
     if creator_notices:
@@ -1810,7 +1831,7 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
             row = (item.get('route_receipts') or {}).get(key, item)
             routed = {**item, 'text': text, 'dispatch_key': dispatch_key, 'delivery_epoch': row.get('delivery_epoch')}
             statuses[key] = _deliver_attention(agent, service, job, routed, dest,
-                decision=expected_route is not None, exact_local=explicit and dest[1] == 'internal')
+                decision=expected_route is not None, exact_local=explicit and dest[1] == 'internal', rings=rings)
         if explicit and expected_route is None and routes and all(
                 (item.get('route_receipts', {}).get(k) or {}).get('status') == 'sent' for k in routes):
             # 消失的地址回落到了本次已成功的目的地，直接核销旧欠账。
@@ -1820,7 +1841,9 @@ def send_attention_notices(agent, job, *, now=None, selection=None, expected_rou
     return results
 
 
-def _deliver_attention(agent, service, job, item, destination, *, decision, exact_local):
+def _deliver_attention(agent, service, job, item, destination, *, decision, exact_local, rings=None):
+    from ..scheduler.notice_reach import failure_ring_fields
+
     thread, channel, target = destination
     dispatch_key = item['dispatch_key']
     if item.get('delivery_epoch'):
@@ -1830,18 +1853,27 @@ def _deliver_attention(agent, service, job, item, destination, *, decision, exac
     metadata = {'background_delivery_reason': 'monitor_attention',
                 'monitor_attention_notice': {'job_id': str(job['job_id']), 'notice_id': item['notice_id'],
                                              'event': str(item.get('event') or '')}}
+    ring = failure_ring_fields(agent, job, item, context)
+    facts = []
     status = deliver_thread_attention(agent.conversation_store, service, thread, context, item['text'], metadata,
-                                      decision=decision, exact_local=exact_local)
+                                      decision=decision, exact_local=exact_local, ring=ring, facts=facts)
+    if facts:
+        rings.setdefault(item['run_id'], []).extend(facts)
     if status == 'recipient_rejected':
         return _rejection(agent, job, destination, item['event'], time.time_ns())
     return status
 
 
-def deliver_thread_attention(store, service, thread, context, text, metadata, *, decision=True, exact_local=False):
-    """监控和宿主提醒共用：主动通道认发送回执，本地通道只认原会话幂等写入。"""
+def deliver_thread_attention(store, service, thread, context, text, metadata, *, decision=True, exact_local=False,
+                             ring=None, facts=None):
+    """监控和宿主提醒共用：主动通道认发送回执，本地通道只认原会话幂等写入。ring 是信封要带的加急，结果放进 facts。"""
     channel = context.channel
     try:
-        receipt = service.deliver(context, ReplyEnvelope(content=text))
+        receipt = service.deliver(context, ReplyEnvelope(content=text, **(ring or {})))
+        if ring:
+            from ..scheduler.notice_reach import ring_facts
+
+            facts.extend(ring_facts(receipt))
         status = str(getattr(receipt, 'delivery_status', '') or 'failed')
     except (OSError, RuntimeError, ValueError) as exc:
         return f'failed:{type(exc).__name__}'
@@ -1922,12 +1954,17 @@ def flush_attention(agent, job_id: str, *, now=None, escalation=None, expected_t
                           for key, dest in destinations.items()}
             repository.record_owner_notice_results(frozen, status, clock, expected_versions=versions, member_routes=member_routes)
             return True
-        results = send_attention_notices(agent, job, expected_thread_id=expected_thread_id, channels=channels, **options)
+        rings = {}
+        results = send_attention_notices(agent, job, expected_thread_id=expected_thread_id, channels=channels, rings=rings, **options)
         if results:
             if ((job.get('delivery') or {}).get('targets') or all(status == 'no_route' for status in results.values())
                     or any(isinstance(status, RecipientRejection) for status in results.values())):
                 options['expected_version'] = job['version']
             repository.update_job_attention(job_id, lambda current: record_notice_results(current, results, now=clock), **options)
+        for run_id, facts in rings.items():
+            from ..scheduler.notice_reach import record_rings
+
+            record_rings(agent, run_id, job_id, 'failure', facts, now=clock)
     except SchedulerNotFoundError:
         return True
     except Exception as exc:  # noqa: BLE001 - 提醒是附加能力，失败不能影响原轮次收口

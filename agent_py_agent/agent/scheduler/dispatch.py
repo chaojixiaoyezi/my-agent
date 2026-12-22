@@ -783,6 +783,7 @@ class _AttentionWake:
         from .monitor_attention import (
             ATTENTION_DELIVERY_WAKE_FIELD,
             pending_attention_notices,
+            pending_people_notices,
             record_notice_results,
         )
         from .service import _SCHEDULER_WAKE_REASON
@@ -792,6 +793,11 @@ class _AttentionWake:
             if job is None:
                 job = repo.get_job(self.job_id)
             clock = time.time() if now is None else now
+            if pending_people_notices(job, now=clock):
+                # 发给别人的消息在独立工位发送，不经过创建人的会话，也不占本次扫描。
+                from .notice_reach import submit_people_notices
+
+                submit_people_notices(service.round_supervision.agent, self.job_id)
             pending = pending_attention_notices(job, now=clock)
             if not pending:
                 return

@@ -883,6 +883,10 @@ def _wake_metadata(run: dict[str, object]) -> dict[str, object]:
         prompt += (f"\n\n上轮合并检查因达到时限中止，{clock_text(pending['from_at'])} 至 "
                    f"{clock_text(pending['through_at'])} 仍待核对（历史轮次 {pending['run_id']}）。"
                    "先核对已完成的结果，只接续未完成的检查；结果未确认的外部操作不要自动重做。")
+    if run.get('delivery_extras'):
+        from .delivery_extras import run_extras_prompt
+
+        prompt += run_extras_prompt(run)
     return {
         "schema_version": "scheduler_wake.v1",
         "scheduler_job_id": str(run["job_id"]),

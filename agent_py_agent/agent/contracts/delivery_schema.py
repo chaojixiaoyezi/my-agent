@@ -3,6 +3,9 @@
 SEVERITY_RANK = {"debug": 0, "info": 1, "informational": 1, "normal": 1, "notice": 2, "low": 2,
     "warn": 3, "warning": 3, "medium": 3, "error": 4, "high": 4, "critical": 5, "fatal": 5, "urgent": 6, "emergency": 6}
 
+# 加急和另行通知在工具里写进 delivery，落盘时放在它旁边的 delivery_extras：旧版本的 delivery 拒绝未知字段，会把整个监控判坏。
+DELIVERY_EXTRA_FIELDS = ("urgent", "urgent_on_failure", "notify")
+
 DELIVERY_SCHEMA = {"type": "object", "properties": {
     "mode": {"type": "string", "enum": ["origin", "local", "none", "bound", "multi", "primary_only", "dual_deliver", "fallback_on_failure", "severity_routed"],
              "description": "origin 跟随同通道/new；local/none 仅内部留档；bound/multi只向delivery_targets返回的已认证绑定投递。"},

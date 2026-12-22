@@ -400,6 +400,7 @@ from .channels import (
     DeliveryServiceProtocol,
     FakeDeliveryService,
     ReplyEnvelope,
+    project_user_reply,
 )
 from .models import BackgroundDeliveryCommit as BackgroundDeliveryCommit
 from .models import BackgroundMainAgentReport
@@ -769,23 +770,26 @@ def _complete_background_slice(
 
 
 def _commit_background_response(runtime: BackgroundMainAgentRuntime, plan: _BackgroundSlicePlan) -> BackgroundMainAgentReport:
+    from ..scheduler.notice_reach import result_run
+
     request = plan.request
     verified = tuple(item for item in committed_source_replies(
         runtime.agent, request, plan.delivery_context, plan.message_tool_deliveries, execution_identity=plan.execution_identity)
         if _delivery_satisfies_request(item))
-    if verified:
+    dependencies = BackgroundDeliveryDependencies(
+        agent=runtime.agent, store=runtime.store, channels=runtime.channels,
+        task_status=partial(_background_task_link_status, runtime.agent, store=runtime.store),
+    )
+    # 工具自己发出的消息没有按监控设置加急和转告；监控要求了这些时，最终回复仍由系统发出，不当作已经通知。
+    if verified and not (plan.deliver and project_user_reply(plan.response, finalized=True).content.strip()
+                         and result_run(dependencies, request) is not None):
         delivery_reason = message_tool_delivery_reason(request)
         commit = mirror_message_tool_deliveries(
-            BackgroundDeliveryDependencies(runtime.agent, runtime.store, runtime.channels,
-                partial(_background_task_link_status, runtime.agent, store=runtime.store)),
-            request, plan.delivery_context, verified, delivery_reason=delivery_reason)
+            dependencies, request, plan.delivery_context, verified, delivery_reason=delivery_reason)
         reported_content, delivery_status = commit.content, commit.delivery_status
     else:
         commit = record_background_response(
-            BackgroundDeliveryDependencies(
-                agent=runtime.agent, store=runtime.store, channels=runtime.channels,
-                task_status=partial(_background_task_link_status, runtime.agent, store=runtime.store),
-            ),
+            dependencies,
             request,
             plan.delivery_context,
             plan.response,

@@ -314,6 +314,27 @@ class UrgentOutcome:
     invalid_people: tuple[str, ...] = ()
 
 
+# 加急方式给人看的叫法和动词；工具结果、任务记录和说明书用同一套词。
+_URGENT_WORDS = {"app": ("应用内加急", "发"), "sms": ("短信加急", "发"), "phone": ("电话加急", "打")}
+
+
+# 函数用途: 把一种加急方式的结果写成一句中文，工具结果和任务运行记录共用；不含收件人编号。
+def urgent_outcome_text(outcome: UrgentOutcome) -> str:
+    name, verb = _URGENT_WORDS[outcome.kind]
+    if outcome.status == "confirmed":
+        missed = f"，其中 {len(outcome.invalid_people)} 人没提醒到" if outcome.invalid_people else ""
+        return f"{name}已{verb}出{missed}"
+    if outcome.status == "unknown":
+        return f"{name}没有得到答复，可能已经提醒过对方，不会再重复"
+    if outcome.status == "not_sent":
+        reason = "消息没有送达"
+    elif outcome.status == "unsupported":
+        reason = "这个通道不支持"
+    else:
+        reason = outcome.reason or urgent_reason_text(outcome.provider_code)
+    return f"{name}没{verb}出去：{reason}"
+
+
 # LLM: 回复信封只描述用户可见正文与已校验附件，不携带收件人；路由权威必须留在 DeliveryContext。
 # 类用途: 用一个通道无关的结构承载普通最终回复、主动消息和附件。
 @dataclass(frozen=True)
@@ -469,6 +490,7 @@ __all__ = [
     "ReplyEnvelope",
     "URGENT_KINDS",
     "UrgentOutcome",
+    "urgent_outcome_text",
     "urgent_reason_text",
     "LOCAL_PRIVATE_CHANNELS",
     "UserReplyProjection",
