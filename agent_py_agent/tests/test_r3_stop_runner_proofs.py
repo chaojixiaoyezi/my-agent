@@ -19,6 +19,7 @@ from agent_py_agent.agent.gateway_parts.control_operation_service import (
     drain_stop_obligations,
 )
 from agent_py_agent.agent.gateway_parts.io import read_json_file
+from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
 from agent_py_agent.tests.test_gateway_unpromoted_stop import _publish
 from agent_py_agent.tests.test_gateway_unpromoted_stop import hot as hot
 from agent_py_agent.tests.test_stop_convergence_state_machine import (
@@ -388,7 +389,7 @@ def test_pending_database_and_runner_freeze_remain_independent(hot, monkeypatch,
 
 
 @pytest.mark.parametrize("with_database", [False, True], ids=["runner_only", "runner_and_database"])
-def test_expired_stop_never_rereads_runner_inventory(gateway, monkeypatch, with_database):
+def test_expired_stop_never_rereads_runner_inventory(gateway, monkeypatch, with_database, product_clock):
     from agent_py_agent.agent.gateway_parts import control_operation_service
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
     from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
