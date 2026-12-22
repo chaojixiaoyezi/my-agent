@@ -132,6 +132,9 @@ def die_after(function):
         os._exit(9)
     return killed
 
+def busy(*_args, **_kwargs):
+    raise BlockingIOError(11, "synthetic store lock busy")
+
 module, name, killed = {
     "before_people": (notice_reach, "queue_people", die),
     "people_queued": (notice_reach, "queue_people", die_after(notice_reach.queue_people)),
@@ -140,18 +143,22 @@ module, name, killed = {
     "reply_frozen": (background_delivery, "_commit_background_response", die),
     "people_sent": (notice_reach, "_settle_people", die),
     "ledger_busy": (runtime, "_finish_scheduler_wake_claim", die),
+    "close_owed": (case.repo, "finish_run", busy),
 }[point]
 patch.setattr(module, name, killed)
 if point == "ledger_busy":
-    def busy(*_args, **_kwargs):
-        raise BlockingIOError(11, "synthetic store lock busy")
     patch.setattr(case.repo, "update_job_attention", busy)
-reach.run_round(case, job)
+try:
+    reach.run_round(case, job)
+except BlockingIOError:
+    case.senders.settle()
+    os._exit(9)
 """
 
 
 # ledger_busy：监控账一直写不进去，主通知发完、这一轮还没收口就被杀；转告只记在冻结的回复里。
-POINTS = ("before_people", "people_queued", "message_sent", "rings_recorded", "reply_frozen", "ledger_busy", "people_sent")
+# close_owed：都发完了，收口被拒绝、还欠着时进程没了：欠账随进程消失，按原有的死亡恢复处理。
+POINTS = ("before_people", "people_queued", "message_sent", "rings_recorded", "reply_frozen", "ledger_busy", "close_owed", "people_sent")
 
 
 @pytest.mark.parametrize("point", POINTS)

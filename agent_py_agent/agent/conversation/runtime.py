@@ -3910,13 +3910,15 @@ def _consume_wake_signal_batch(
         attempted.update(member.wake_signal_id for member in wake_batch)
         return scheduler._run_wake_signal(_batched_wake_signal(wake_batch), now=current)
 
+    from ..scheduler.service import close_owed
+
     # 跟踪范围仍覆盖领取、执行与执行后的确认，确保每个信封只结一次尝试。
     with background_slice_commit_scope(), ExitStack() as stack:
         report = consume_with_supply_guard(
             scheduler._supply_backoff, signal.thread_id, current, run,
             task_id=signal.root_task_id or str((signal.metadata or {}).get("session_task_id") or "").strip(),
             notify=partial(_send_supply_notice, scheduler),
-            delivery_only=cached_owner_delivery(signal) is not None,
+            delivery_only=cached_owner_delivery(signal) is not None or close_owed(signal.root_task_id),
             scheduled_wake=_scheduled_wake_source(scheduler, signal),
         )
         if not wake_batch or report is None and current_slice_stopping():
@@ -5786,6 +5788,10 @@ def _claim_scheduler_wake(
         scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
         return _WakeClaimState(stop=True)
     if result.status != "claimed" or result.claim is None:
+        from ..scheduler.service import CLOSE_STILL_OWED_CODE
+
+        if result.reason_code == CLOSE_STILL_OWED_CODE:
+            scheduler._wake_retry_after[signal.wake_signal_id] = now + 30.0
         return _WakeClaimState(stop=True)
     try:
         heartbeat = scheduler.scheduler_service.heartbeat(

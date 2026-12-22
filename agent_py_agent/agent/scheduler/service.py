@@ -12,6 +12,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
+from operator import methodcaller
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -20,6 +21,7 @@ from ..conversation.learning_source import LEARNING_SOURCE_KEY, schedule_project
 from ..io.sqlite_scope import sqlite_owner_lane
 from ..runtime_errors import DataCorruptionError
 from ..settings.defaults import default_config_int
+from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
 from . import watchdog
 from .active_run_closeout import settle_stale_waiting, waiting_completion_pending
 from .postcheck import evaluate_postcheck, snapshot_execution_root, verify_execution_root
@@ -31,9 +33,14 @@ from .repository import (
     SchedulerNotFoundError,
     SchedulerRepository,
     SchedulerRunFinish,
+    SchedulerStateError,
 )
 
 _SCHEDULER_WAKE_REASON = "scheduled_job_due"
+CLOSE_STILL_OWED_CODE = "SCHEDULER_CLOSE_STILL_OWED"
+# 账本拒绝写入的收口：轮次 → （领取编号，那一次写入）。进程活着时没有别人能接管这次领取，只能由本进程补写。
+# 每个在跑的轮次最多一条，写成或对不上就删；不放在调度器上，用户空间换出再换入也还在。进程没了由原有的死亡恢复接手。
+_OWED_CLOSES: dict[str, tuple[str, Callable]] = {}
 # 认领租约默认 300 秒：够一次定时回合正常跑完，超时让其它调度器实例接管。
 _DEFAULT_CLAIM_SECONDS = 300
 # blocked 对这一次定时执行是终态（需要人来看），job 的后续周期照常派发；结算码为 SCHEDULED_TASK_BLOCKED。
@@ -88,6 +95,11 @@ class SchedulerWakeClaimResult:
     status: str
     claim: SchedulerRunClaim | None = None
     reason_code: str = ""
+
+
+def close_owed(run_id: str) -> bool:
+    """这一轮已经执行完，只差把收口写进账。"""
+    return run_id in _OWED_CLOSES
 
 
 class SchedulerRunHeartbeat:
@@ -309,7 +321,18 @@ class SchedulerService:
             return SchedulerWakeClaimResult("stale")
         run = self.repository.get_active_run(run_id)
         if run is None or str(run.get("job_id") or "") != job_id:
+            _OWED_CLOSES.pop(run_id, None)
             return SchedulerWakeClaimResult("stale")
+        if close_owed(run_id):
+            # 执行早已结束，只差写账。交还的领取写成后照常领取，其它收口到此为止，绝不再执行一遍。
+            try:
+                closed = self._write_close(SchedulerRunClaim(run_id, _OWED_CLOSES[run_id][0], run))
+            except (OSError, SchedulerStateError, OwnerQuotaExceeded, OwnerQuotaUnavailable) as exc:
+                # 账本仍不收：继续欠着，同一唤醒 30 秒后再补写。其它异常照常抛出计数。
+                logger.warning("SCHEDULER_CLOSE_STILL_OWED run=%s error_type=%s", run_id, type(exc).__name__)
+                return SchedulerWakeClaimResult("busy", reason_code=CLOSE_STILL_OWED_CODE)
+            if isinstance(closed, dict):
+                return SchedulerWakeClaimResult("stale")
         wake_id = str(getattr(signal, "wake_signal_id", "") or "").strip()
         if not wake_id:
             return SchedulerWakeClaimResult("stale")
@@ -580,29 +603,57 @@ class SchedulerService:
                 if run and supervisor is not None:
                     supervisor._check(run, current)
                 return None
-        writer = (
-            _writer
-            if _writer is not None
-            else lambda result: self.repository.finish_run(claim.run_id, claim.claim_id, result)
+        result = SchedulerRunFinish(
+            status=final_status,
+            response=response,
+            delivery_status=delivery_status,
+            delivery_reason=delivery_reason,
+            error_code=final_error_code,
+            error_message=final_error_message,
+            now=now,
+            model_call_count=model_call_count,
+            failure_kind=final_failure_kind,
+            postcheck_observation=final_postcheck_observation,
+            transcript_delivered=transcript_delivered,
         )
+        if _writer is None:
+            closed = self._write_close(claim, methodcaller("finish_run", claim.run_id, claim.claim_id, result))
+            return None if isinstance(closed, bool) else closed
         try:
-            return writer(
-                SchedulerRunFinish(
-                    status=final_status,
-                    response=response,
-                    delivery_status=delivery_status,
-                    delivery_reason=delivery_reason,
-                    error_code=final_error_code,
-                    error_message=final_error_message,
-                    now=now,
-                    model_call_count=model_call_count,
-                    failure_kind=final_failure_kind,
-                    postcheck_observation=final_postcheck_observation,
-                    transcript_delivered=transcript_delivered,
-                )
-            )
+            return _writer(result)
         except (SchedulerConflictError, SchedulerNotFoundError):
             return None
+
+    # LLM: 锁忙、配额用完、磁盘满时收口写不进去，这次领取仍挂在活着的本进程名下，谁也不能接管，监控会一直停着。
+    #   所以被拒绝的写入由本进程欠着，同一唤醒的下一次领取先补写它；同一领取之后的任何收口也先写欠着的那一次，
+    #   已经跑完的一轮不会被改记成失败，也不会被交还重跑。领取已换人、轮次已取消或到时限时写入对不上，欠账作废让路。
+    # 函数用途: 写一次收口或交还；write 为空表示只补写欠着的。被拒绝时记下并照原样抛出。
+    def _write_close(self, claim: SchedulerRunClaim, write: Callable | None = None) -> object:
+        claim_id, owed = _OWED_CLOSES.get(claim.run_id, ("", None))
+        late = claim_id == claim.claim_id
+        write = owed if late else write
+        try:
+            closed = write(self.repository)
+        except (SchedulerConflictError, SchedulerNotFoundError):  # absent: the claim is no longer ours, this round was settled elsewhere
+            closed = None
+        except Exception:
+            _OWED_CLOSES[claim.run_id] = claim.claim_id, write
+            raise
+        _OWED_CLOSES.pop(claim.run_id, None)
+        if late and isinstance(closed, dict) and closed["status"] != "waiting":
+            self._after_late_close(claim, closed)
+        return closed
+
+    def _after_late_close(self, claim: SchedulerRunClaim, terminal: dict[str, object]) -> None:
+        """补写成终态之后，把正常收口接着做的事做完：结束失败轮次的任务、执行总账，发出这一轮的提醒。"""
+        from .active_run_closeout import close_failed_run_task
+        from .dispatch import _AttentionWake
+
+        if terminal["status"] == "failed":
+            close_failed_run_task(self, claim.run, runtime_db=None, ignore_wake_ids=(claim.run["wake_signal_id"],))
+        if self.task_run_closeout is not None:
+            self.task_run_closeout(claim.run_id)
+        _AttentionWake(terminal["job_id"]).publish(self)
 
     # LLM: The scheduler process claim ends when a model slice yields, but the same-id durable
     # task may remain active while children or continuation events run. Preserve that distinction.
@@ -617,18 +668,17 @@ class SchedulerService:
         transcript_delivered: bool = False,
         now: float | None = None,
     ) -> dict[str, object] | None:
-        try:
-            return self.repository.park_run_waiting(
-                claim.run_id,
-                claim.claim_id,
-                response=response,
-                delivery_status=delivery_status,
-                delivery_reason=delivery_reason,
-                transcript_delivered=transcript_delivered,
-                now=now,
-            )
-        except (SchedulerConflictError, SchedulerNotFoundError):
-            return None
+        parked = self._write_close(claim, methodcaller(
+            "park_run_waiting",
+            claim.run_id,
+            claim.claim_id,
+            response=response,
+            delivery_status=delivery_status,
+            delivery_reason=delivery_reason,
+            transcript_delivered=transcript_delivered,
+            now=now,
+        ))
+        return None if isinstance(parked, bool) else parked
 
     # LLM: 等待对账读取精确 TaskLink、执行 claim 和 pending wake；completed 的最终投递未确认时不得结束 run。
     #   最终回执已在原 run 同事务保存，再确认 wake；重启对账沿同一字段收口，不用第一片的旧回复代替最终回执。
@@ -764,11 +814,7 @@ class SchedulerService:
         return settled
 
     def release(self, claim: SchedulerRunClaim, *, now: float | None = None) -> bool:
-        return self.repository.release_run_claim(
-            claim.run_id,
-            claim.claim_id,
-            now=now,
-        )
+        return self._write_close(claim, methodcaller("release_run_claim", claim.run_id, claim.claim_id, now=now)) is True
 
     def runtime_snapshot(self) -> dict[str, object]:
         return self.repository.runtime_snapshot()
