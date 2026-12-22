@@ -210,7 +210,7 @@ def test_a_failed_phone_ring_is_recorded_and_told_once_per_run_without_ringing(t
     flush_attention(case.agent, job["job_id"])
     flush_attention(case.agent, job["job_id"])
     (said,) = [text for text in heard(case) if "没打出去" in text]
-    assert "的通知已经发出，但电话加急没打出去：" in said and said.endswith("系统不会重复加急。")
+    assert said.endswith("的通知已经发出，但电话加急没打出去：公司的加急额度用完了。")
     assert len(case.transport.rings) == 1 and pending(case, job, "notice_unreached") == []
     # 下一轮照常：再发现一次，再试一次，再说一次。
     again = run_round(case, job, text="库存只剩 2 件")

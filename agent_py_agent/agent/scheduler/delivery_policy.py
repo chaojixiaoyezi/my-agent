@@ -101,6 +101,8 @@ def delivery_from_params(params):
     choices = []
     for raw in (params[key] for key in ('delivery', 'delivery_policy') if key in params):
         base = {key: value for key, value in raw.items() if key not in DELIVERY_EXTRA_FIELDS} if isinstance(raw, dict) else raw
+        if isinstance(base, dict) and base and 'mode' not in base:
+            raise ScheduleValidationError("delivery 要写 mode，例如 origin（发回原会话）或 local（只留档）；只改加急或通知名单时不用写。")
         if base or not raw:
             choices.append(normalize_delivery(base))
     if 'notify_mode' in params:

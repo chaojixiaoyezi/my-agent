@@ -144,7 +144,7 @@ def record_rings(agent, run_id, job_id, notice, facts, *, now=None) -> None:
             **entry, 'rings': {**entry['rings'], notice: _merged_rings(entry['rings'].get(notice, ()), facts)}})
         # 消息还没送达时原投递会继续重投，送达后再加急，这时谈不上加急失败。
         failed = '；'.join(row['text'] for row in facts if row['status'] not in ('confirmed', 'not_sent'))
-        text = failed and f'监控「{monitor_name(job)}」{clock_text(clock)} 的通知已经发出，但{failed}。系统不会重复加急。'
+        text = failed and f'监控「{monitor_name(job)}」{clock_text(clock)} 的通知已经发出，但{failed}。'
         return {**job, 'attention': _tell_creator(job, attention, run_id, 'rings', text, clock)}
 
     _save(agent, job_id, update, clock)
@@ -208,13 +208,13 @@ def _digest(value) -> str:
 
 # LLM: 只提交、不等待。起不了线程或工位里抛出错误都只记类型：待办仍在账上，由后台扫描再交过来。
 # 函数用途: 把一个监控到期的转告待办交给独立工位；已经有工位在处理时不重复交。
-def submit_people_notices(agent, job_id, channels=None):
+def submit_people_notices(agent, job_id, channels=None) -> None:
     from ..conversation.background_delivery import resolve_delivery_channels
 
     service = resolve_delivery_channels(agent, channels)
     token = object()
     if _SENDING.setdefault(job_id, token) is not token:
-        return None
+        return
 
     def done(future):
         _SENDING.pop(job_id, None)
@@ -222,13 +222,10 @@ def submit_people_notices(agent, job_id, channels=None):
             _LOGGER.warning('MONITOR_PEOPLE_NOTICE_DEFERRED job=%s error_type=%s', job_id, type(future.exception()).__name__)
 
     try:
-        future = _SENDERS.submit(Context().run, send_people_notices, agent, job_id, service)
+        _SENDERS.submit(Context().run, send_people_notices, agent, job_id, service).add_done_callback(done)
     except RuntimeError as exc:
         _SENDING.pop(job_id, None)
         _LOGGER.warning('MONITOR_PEOPLE_NOTICE_DEFERRED job=%s error_type=%s', job_id, type(exc).__name__)
-        return None
-    future.add_done_callback(done)
-    return future
 
 
 def send_people_notices(agent, job_id, service, *, now=None) -> None:

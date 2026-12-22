@@ -111,6 +111,15 @@ def test_wrong_settings_are_refused_in_plain_chinese(tmp_path, monkeypatch, bad,
     assert case.repo.list_jobs()[0] == [] and outcome.effect_outcome == "not_started"
 
 
+def test_the_way_of_notice_is_only_needed_when_it_is_changed(tmp_path, monkeypatch):
+    case = reach_case(tmp_path, monkeypatch, "feishu-user")
+    job = create(case, {})
+    outcome, payload = schedule(case, "update_delivery", job_id=job["job_id"], delivery={"reply_policy": "explicit"})
+    assert not outcome.ok and "delivery 要写 mode" in json.dumps(payload, ensure_ascii=False)
+    outcome, payload = schedule(case, "update_delivery", job_id=job["job_id"], delivery={"urgent": ["phone"]})
+    assert outcome.ok and case.repo.get_job(job["job_id"])["delivery"] == job["delivery"], payload
+
+
 def test_a_tui_only_target_refuses_urgent_and_names_two_ways_out(tmp_path, monkeypatch):
     case = reach_case(tmp_path, monkeypatch, "tui-admin")
     outcome, payload = schedule(case, "create", delivery={"mode": "origin", "urgent": ["phone"]})

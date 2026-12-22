@@ -15,7 +15,7 @@ from agent_py_agent.tests._monitor_reach import (
     PHONE,
     TARGET,
     create,
-    heard,
+    latest,
     pending,
     reach_case,
     run_round,
@@ -78,7 +78,6 @@ def test_a_person_outside_the_notify_bots_range_is_settled_and_the_creator_hears
     assert people == {"张三": "sent", "李四": "refused"}
     texts = [json.dumps(json.loads(call.body["content"]), ensure_ascii=False) for call in feishu.of("send") if call.app == "cli_agent"]
     assert len([text for text in texts if "没有通知到 李四" in text]) == 1, texts
-    assert heard is not None
 
 
 def test_a_crash_after_the_ring_leaves_one_ring_and_one_message(tmp_path, monkeypatch, feishu):
@@ -99,6 +98,4 @@ def test_a_crash_after_the_ring_leaves_one_ring_and_one_message(tmp_path, monkey
     assert len(pending(case, job)) == 1
     notice_reach.send_people_notices(case.agent, job["job_id"], case.transport)
     assert len(feishu.calls) == calls and pending(case, job) == []
-    from agent_py_agent.tests._monitor_reach import latest
-
     assert [person["status"] for person in latest(case, job)["notice_outcomes"]["people"][""]] == ["sent", "sent"]
