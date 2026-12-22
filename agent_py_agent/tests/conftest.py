@@ -987,3 +987,8 @@ def fake_model_http(monkeypatch, request):
     from agent_py_agent.tests.support.fake_model_http import FakeModelHTTP
 
     return FakeModelHTTP(monkeypatch, request.node.nodeid)
+
+
+def pytest_sessionstart(session):
+    session.config.option.durations = 12
+    session.config.option.durations_min = 3.0
