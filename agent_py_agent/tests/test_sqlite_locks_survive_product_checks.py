@@ -149,7 +149,8 @@ def test_content_digest_under_the_replacement_gate_keeps_the_gate(tmp_path):
         assert sqlite_lock_holders(database)["main"] == os.getpid()
         assert file_fingerprint(database) == content
         assert sqlite_lock_holders(database)["main"] == os.getpid()
-    assert file_fingerprint(database) == content
+    # 搬进回收站以后没有人会连它，自己打开读出的是同一份摘要。
+    assert file_fingerprint(database.rename(tmp_path / "trashed.sqlite3")) == content
 
 
 @pytest.mark.parametrize("suffix", ["", "-shm"])

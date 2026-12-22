@@ -36,6 +36,10 @@ from agent_py_agent.tests._desktop_open_guard import (  # noqa: E402
     DesktopOpenGuard,
     failure_message,
 )
+from agent_py_agent.tests._live_database_guard import (  # noqa: E402
+    LIVE_DATABASES,
+    direct_open_message,
+)
 from agent_py_agent.tests._repo_tree_guard import (  # noqa: E402
     magicmock_failure_message,
     magicmock_fingerprint,
@@ -53,6 +57,8 @@ from agent_py_agent.tests._screen_capture_guard import (  # noqa: E402
     forbidden_real_x11_libraries,
 )
 
+# 从导入起守到进程结束；每条测试收尾时取走新记录（见 pytest_runtest_teardown）。
+LIVE_DATABASES.install()
 _DESKTOP_GUARD: DesktopOpenGuard | None = None
 # 会话级 fixture 在最后一条测试收尾时就结束了，会话结束检查要用这份不清空的引用。
 _FINISHED_DESKTOP_GUARD: DesktopOpenGuard | None = None
@@ -561,7 +567,7 @@ def pytest_runtest_setup(item):
 
 
 # LLM: 回收必须在全部正常 fixture/monkeypatch finalizer 之后；finally 保留原测试及 teardown 异常。
-# 函数用途: 最外层精确回收本测试登记资源，再按原合同检查桌面防线。
+# 函数用途: 最外层精确回收本测试登记资源，再检查活库防线，并按原合同检查桌面防线。
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_teardown(item, nextitem):
     """本测试完整收尾之后（它的 fixture 与 monkeypatch 都已撤销）再检查期间的拦截记录，有就让这条测试报错。
@@ -574,6 +580,8 @@ def pytest_runtest_teardown(item, nextitem):
         result = yield
     finally:
         _cleanup_test_process_entries(item, nextitem)
+    if opened := LIVE_DATABASES.take():
+        pytest.fail(direct_open_message(opened, item.nodeid), pytrace=False)
     if guard is None or mark is None:
         return result
     records = guard.take_since(mark)
