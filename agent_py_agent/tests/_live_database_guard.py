@@ -153,6 +153,7 @@ def direct_open_message(opened: list[str], nodeid: str) -> str:
             "改用：\n"
             "  身份、属主、权限、大小：os.stat(..., follow_symlinks=False) 或 nofollow_fs.stat_regular_file_beneath\n"
             "  库头：持有连接时 io.sqlite_probe._opened_sqlite_header；只问是不是库 io.sqlite_probe.is_sqlite_file\n"
+            "  要主库的原字节：io.sqlite_probe.read_sqlite_file\n"
             "  新建库文件：io.sqlite_scope.ensure_private_sqlite_birth 或 ensure_private_sqlite_beneath\n"
             "  备份、摘要、换库必须读原字节：先持 runtime_db_generation_guard(exclusive=True) 或 sqlite_connections_locked_out\n"
             "确实不可能有连接的离线命令：在 tests/_live_database_guard.py 的 _PROVEN 里写明理由。")
