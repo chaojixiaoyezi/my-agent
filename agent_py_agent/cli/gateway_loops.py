@@ -81,7 +81,6 @@ from ..agent.gateway_parts.lease_service import (
     GATEWAY_HEARTBEAT_INTERVAL_SECONDS as _REQUEST_LEASE_INTERVAL_SECONDS,
 )
 from ..agent.gateway_parts.loop_health import (
-    DISPATCHER_STALL_TIMEOUT_SECONDS,
     collect_segment_stages,
     evaluate_background_main_stall,
     evaluate_dispatcher_stall,
@@ -435,15 +434,12 @@ def _note_dispatch_progress(scan_gate, *, completed: bool) -> None:
 def _guarded_dispatch_tick(dispatcher: _RequestDispatcher) -> float:
     loop_health.mark_tick_started()
     site = _LoopSite("dispatcher", "gateway_request_dispatch.tick", "dispatcher", GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
-    _dispatch_stall_watchdog(DISPATCHER_STALL_TIMEOUT_SECONDS)
     try:
         dispatched = dispatcher.tick()
     except Exception as exc:
         _note_loop_tick_error(site, exc, dispatcher.backoff)
         loop_health.mark_tick_finished(0)
         return _wait_after_loop_error(dispatcher.backoff, site.interval)
-    finally:
-        _dispatch_stall_watchdog(0)
     loop_health.mark_tick_finished(dispatched)
     if dispatched > 0:
         return 0.0
@@ -451,18 +447,6 @@ def _guarded_dispatch_tick(dispatcher: _RequestDispatcher) -> float:
         return _wait_after_loop_error(dispatcher.backoff, site.interval)
     dispatcher.backoff.record_success()
     return site.interval
-
-
-# LLM: 诊断故障不能改变tick、退避或原BaseException；模块持有fd时才操作C定时器。
-# 函数用途: 尽力武装或撤销派发看门狗，异常仅报告。
-def _dispatch_stall_watchdog(seconds: float) -> None:
-    try:
-        if seconds > 0:
-            hang_diagnostics.arm_stall_watchdog(seconds)
-        else:
-            hang_diagnostics.disarm_stall_watchdog()
-    except Exception as exc:
-        _print_gateway_loop_error("gateway.dispatcher.watchdog", "dispatcher", exc)
 
 
 # LLM: 一个后台循环的错误落点：loop 是 loop_health 里的计数键，context 是错误报告上下文，worker_id 是打印里的执行者，
@@ -1922,7 +1906,7 @@ class _RequestDispatcher:
         self._note_segment_progress()
         closing_backoff = self.__dict__.setdefault("_closing_backoff", LoopErrorBackoff())
         self._run_segment(_CLOSING_SITE, closing_backoff, self._closing_deadline_once)
-        # 与 closing 段同为每轮有界段（retention_scan_slice_ms 限时），只刷新看门狗不插重派发；
+        # 与 closing 段同为每轮有界段（retention_scan_slice_ms 限时），只刷新在途时钟不插重派发；
         # 失败按本段退避推迟，成功时下一轮立即继续上一片留下的游标。
         if time.monotonic() >= self.__dict__.get("_next_control_retention_at", 0.0):
             self._note_segment_progress()
@@ -2298,11 +2282,10 @@ class _RequestDispatcher:
         return LaneIdle(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS,
                         None if due is None else max(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS, due))
 
-    # LLM: 相邻维护段切换时同步刷新loop_health在途单调钟与faulthandler看门狗预算；裸调tick不在途时不武装看门狗。
+    # LLM: 相邻维护段切换时刷新loop_health在途单调钟；裸调tick不在途时不刷新。
     # 函数用途: 在进入下一维护段前重置单段卡死超时预算。
     def _note_segment_progress(self) -> None:
-        if loop_health.note_dispatch_tick_progress():
-            _dispatch_stall_watchdog(DISPATCHER_STALL_TIMEOUT_SECONDS)
+        loop_health.note_dispatch_tick_progress()
 
 
     def _run_lane_segment_result(
