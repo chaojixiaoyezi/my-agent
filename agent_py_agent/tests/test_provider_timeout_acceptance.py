@@ -39,6 +39,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.agent_core import tool_model_generation
 from agent_py_agent.agent.agent_core._runtime_params import ToolLoopExecuteParams
 from agent_py_agent.agent.agent_core.tool_loop.response_decision import (
     _EMPTY_TEXT_NUDGE,
@@ -80,8 +81,9 @@ from agent_py_agent.tests._tool_runtime_harness import (
     make_test_runtime_policy,
     runtime_snapshot_for_model_specs,
 )
+from agent_py_agent.tests.support.slice_clock import slice_clock
 
-# 供应商超时预算必须极小，才能让「挂起」的 fake 后端被墙钟保护拿下（与产品默认值无关）。
+# 供应商超时预算（与产品默认值无关）。按逻辑钟计：只有剧本里的「挂起」一枪把它走完，正常那几枪再慢也不会被误判超时。
 _TINY_REQUEST_TIMEOUT = 0.02
 # 超时后模型只回一句承诺——真机 ma-port-2 的原始形状；换成任意其它文本行为必须一致。
 _PROMISE = "在的，刚才超时了，我重新来。"
@@ -176,6 +178,12 @@ class _RecordingPrompts:
         return text
 
 
+# 用到脚本后端的用例都要带上它：生成层的等待期限改看逻辑钟。
+@pytest.fixture
+def scripted_clock(monkeypatch):
+    return slice_clock(monkeypatch, tool_model_generation)
+
+
 # LLM: 脚本后端按序号回放「工具调用 / 挂起超时 / 承诺正文 / 截断正文 / 正常正文」；
 #   每次进入一次物理采样前先拍一次工具账本指纹，用来证明「续跑那一枪进入时账本零增量」。
 # 类用途: 模拟可按剧本复现供应商时序的假后端。
@@ -198,7 +206,8 @@ class _ScriptedBackend:
             self.entries.append(self._fingerprint())
         step = self.script[min(self.calls, len(self.script)) - 1]
         if step == "TIMEOUT":
-            time.sleep(0.5)  # > request_timeout -> 墙钟超时
+            tool_model_generation.time.now += _TINY_REQUEST_TIMEOUT  # 期限到点，迟到的结果不再采用
+            time.sleep(0.5)
             return ModelResponse(text="", backend=self.name)
         if isinstance(step, tuple):
             kind = step[0]
@@ -360,6 +369,7 @@ def _fact_entries(params: ToolLoopExecuteParams) -> dict:
 # ---------------------------------------------------------------- 1. 工具副作用不重复
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_resume_adds_exactly_one_sample_and_never_replays_the_tool(
     monkeypatch, tmp_path
 ) -> None:
@@ -425,6 +435,7 @@ def test_resume_adds_exactly_one_sample_and_never_replays_the_tool(
     assert provider_timeout_resume_eligible(run.params) is False, "事实不跨 turn 生效"
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_decision_step_itself_touches_no_tool_ledger(monkeypatch, tmp_path) -> None:
     """裁决层单步对抗：从「承诺响应」到「continue」之间，工具账本一个字节都不能变。"""
     run = _drive_loop(
@@ -449,6 +460,7 @@ def test_decision_step_itself_touches_no_tool_ledger(monkeypatch, tmp_path) -> N
 # ---------------------------------------------------------------- 1b. 反例窗口
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_timeout_in_executed_but_unrecorded_window_is_fail_closed(tmp_path) -> None:
     """反例：工具已执行但结果**未**回灌（最后一条 tool_use 无配对回执）时绝不重试/续跑。
 
@@ -544,6 +556,7 @@ def test_timeout_in_executed_but_unrecorded_window_is_fail_closed(tmp_path) -> N
 # ---------------------------------------------------------------- 2. 正常回答不被无端续跑
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_stale_fact_from_earlier_sample_never_resumes_a_healthy_answer(
     monkeypatch, tmp_path
 ) -> None:
@@ -576,6 +589,7 @@ def test_stale_fact_from_earlier_sample_never_resumes_a_healthy_answer(
     assert len(_fact_entries(params)) == 1, "事实仍在但已过期（按 turn 序号精确匹配）"
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_healthy_loop_delivers_promise_verbatim_without_extra_sample(
     monkeypatch, tmp_path
 ) -> None:
@@ -601,6 +615,7 @@ def test_healthy_loop_delivers_promise_verbatim_without_extra_sample(
 # ---------------------------------------------------------------- 3. 预算独立
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_provider_resume_does_not_consume_any_other_repair_budget(tmp_path) -> None:
     """超时续跑只在自己的格子上 +1，其它修复计数逐字段不变。"""
     params = _params(run_id="run-accept-budget")
@@ -625,6 +640,7 @@ def test_provider_resume_does_not_consume_any_other_repair_budget(tmp_path) -> N
     )
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_exhausted_provider_budget_hands_over_to_truncated_resume(tmp_path) -> None:
     """超时续跑预算用尽后，截断续跑仍按自己的预算独立生效。"""
     params = _params(run_id="run-accept-budget-truncated")
@@ -648,6 +664,7 @@ def test_exhausted_provider_budget_hands_over_to_truncated_resume(tmp_path) -> N
     assert _PROVIDER_TIMEOUT_RESUME not in params.tool_context
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_second_timeout_cycle_in_one_turn_resumes_only_once(monkeypatch, tmp_path) -> None:
     """真实循环：两次「超时 → 重试 → 只承诺」也只续跑一次，第二次承诺原样交付。"""
     second_promise = "第二次：我又只回了一句承诺。"
@@ -672,6 +689,7 @@ def test_second_timeout_cycle_in_one_turn_resumes_only_once(monkeypatch, tmp_pat
     assert run.backend.entries[4] == run.backend.entries[1], "第二次重试进入时账本无增量"
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_empty_text_leaves_the_slot_to_the_existing_empty_text_nudge(tmp_path) -> None:
     """超时资格 + 空正文：让位给既有 empty-text nudge，两条预算不互相记账。"""
     params = _params(run_id="run-accept-empty")
@@ -691,6 +709,7 @@ def test_empty_text_leaves_the_slot_to_the_existing_empty_text_nudge(tmp_path) -
     assert decision.counters.provider_timeout_resume_repairs == 0
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_resume_reaches_the_production_decision_entry(tmp_path) -> None:
     """经真实入口 tool_loop_response_decision 复核资格链路（不是只有内部函数生效）。"""
     params = _params(run_id="run-accept-entry")
@@ -715,6 +734,7 @@ def test_resume_reaches_the_production_decision_entry(tmp_path) -> None:
 # ---------------------------------------------------------------- 3b. 行为刻画（设计取舍）
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_no_tool_work_round_delivers_that_sample_verbatim(monkeypatch, tmp_path) -> None:
     """收窄(R1)后的行为：零工具执行 + 超时救回 + 完整终答 -> 不续跑，那一枪的正文原样交付。
 
@@ -756,6 +776,7 @@ def _gate_request(params: ToolLoopExecuteParams, tmp_path: Path):
     return request, backend, agent
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_gate_stream_stage_refuses_retry(tmp_path) -> None:
     """闸门1：first_event / stream_idle 归外层退避链，本处不重试、不登记事实。"""
     for stage in ("first_event", "stream_idle"):
@@ -771,6 +792,7 @@ def test_gate_stream_stage_refuses_retry(tmp_path) -> None:
         assert "_provider_timeout_resume_turns" not in params.live_archive_state
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_gate_ambiguous_active_turn_input_refuses_retry(tmp_path) -> None:
     """闸门2：已随调用发出、既未确认也未退回的补充输入，重发会二次投递 -> 拒绝。"""
     params = _params(run_id="run-gate-ambiguous-submission")
@@ -782,6 +804,7 @@ def test_gate_ambiguous_active_turn_input_refuses_retry(tmp_path) -> None:
     assert "_provider_timeout_resume_turns" not in params.live_archive_state
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_gate_reserved_only_active_turn_input_allows_retry(tmp_path) -> None:
     """闸门2 的边界：只注入、没有在途提交的预留（或失败调用已退回的）不歧义，超时后照常重试一次。"""
     params = _params(run_id="run-gate-reserved-only")
@@ -793,6 +816,7 @@ def test_gate_reserved_only_active_turn_input_allows_retry(tmp_path) -> None:
     assert backend.calls == 1
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_gate_unconfirmed_tool_use_refuses_retry(tmp_path) -> None:
     """闸门3：孤儿 tool_use（无任何配对回执）一律不重试。"""
     params = _params(run_id="run-gate-orphan")
@@ -814,6 +838,7 @@ def test_gate_unconfirmed_tool_use_refuses_retry(tmp_path) -> None:
     assert "_provider_timeout_resume_turns" not in params.live_archive_state
 
 
+@pytest.mark.usefixtures("scripted_clock")
 def test_gate_second_physical_attempt_refuses_a_third(tmp_path) -> None:
     """闸门4：同一 logical turn 已有两次物理尝试时拒绝第三次（无第三次超时补救）。"""
     params = _params(run_id="run-gate-attempts")
