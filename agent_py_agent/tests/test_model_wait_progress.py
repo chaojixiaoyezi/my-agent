@@ -45,7 +45,7 @@ def test_actual_model_generation_thinking_without_visible_output_refreshes_and_s
         # 函数用途: 执行模拟模型生成并在退出前触发一次等待心跳。
         def generate(self, prompt, **kwargs):
             observer = kwargs.get('on_thinking_delta')
-            while not public_progress(writer.chunk_path, 0, channel='feishu')[0]:
+            while not any(row['kind'] == 'model_liveness' for row in public_progress(writer.chunk_path, 0, channel='feishu')[0]):
                 if callable(observer):
                     observer('sensitive-thinking-not-public')
                 time.sleep(.05)

@@ -86,7 +86,7 @@ def _script_delivery_handler(agent, params):
                                   thread_id=thread_id, task_id=frozen['task_id'], idempotency_key=key)
         reach = ScriptReach.of(agent, frozen['task_id'], request_key) if urgent or notify is not None else None
         ring = reach.ring_fields(urgent) if reach is not None else {}
-        told = reach.queue_people(notify, message, attachments) if notify is not None else {}
+        message, told = reach.queue_people(notify, message, attachments) if notify is not None else (message, {})
         receipt = deliver_host_script_intent(agent, context,
             ReplyEnvelope(content=message, attachments=tuple(attachments), **ring), request_key=request_key)
         if not receipt.get('operation_ref'):

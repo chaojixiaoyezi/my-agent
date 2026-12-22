@@ -853,6 +853,8 @@ class BackgroundDeliveryCommit:
     transcript_route: bool = False
     # 未送达的正文是否已冻结在本条唤醒上，供下次 tick 只重投、不重跑业务。
     outbox_frozen: bool = False
+    # 回复已交付，但答应转告的人或加急结果还没写进监控账；唤醒不能结案，由冻结重投补写，不再发一遍。
+    monitor_owed: bool = False
 
 
 # LLM: One background slice report separates delivery receipt from exact durable task lifecycle;
