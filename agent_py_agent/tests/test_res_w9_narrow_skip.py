@@ -4,11 +4,13 @@ from __future__ import annotations
 import errno
 import json
 import shutil
+import sqlite3
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.conversation import message_scan, store_io
+from agent_py_agent.agent.conversation import message_scan
 from agent_py_agent.agent.conversation.message_selection import select_message_snapshot
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
@@ -257,14 +259,10 @@ def test_lost_compact_coverage_index_uses_missing_signal(compact_case):
     assert tuple(source.messages) == (rows[-1],)
     root = case.root / 'compact'
     prefix = f'evidence/{case.thread_id}/indexes/'
-    with store_io._database(root, write=True) as database:
-        paths = [
-            path for path, in database.execute(
-                'SELECT path FROM heads WHERE path GLOB ?', (prefix + '*',),
-            )
-        ]
-        assert paths
-        store_io._discard(database, root, paths)
+    # 损坏来自产品之外：本进程自己的回收只删没有引用的节点，不会让已封印的覆盖索引缺失。
+    with closing(sqlite3.connect(root / 'segments' / 'index.sqlite3')) as database, database:
+        for table in ('items', 'heads'):
+            assert database.execute(f'DELETE FROM {table} WHERE path GLOB ?', (prefix + '*',)).rowcount
     if getattr(compact, '_reset_unreachable_compact_head', None) is None:
         with pytest.raises(ImmutableIndexNodeMissing):
             compact.load_conversation_compact_source(case.agent, case.store, thread, scope=THREAD_COMPACT_SCOPE)
