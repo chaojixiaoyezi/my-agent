@@ -33,8 +33,12 @@ _SQLITE_HEADER_NEAR_PROBE_COUNT = 8
 
 
 def _require_no_local_database_handles(db: Path) -> None:
+    from ..runtime_db.recovery_guard import ungated_opening_in_progress
+
     if os.name == "nt":
         return  # Windows replace 自身拒绝仍打开的 SQLite 文件。
+    if ungated_opening_in_progress(db):
+        raise BlockingIOError("runtime_db_local_reader_attached")
     expected = os.lstat(db)
     # 不打开原库：关闭任一同 inode 的新 FD 会破坏本进程已有 SQLite record lock。
     # “没有本地句柄”是对当前全部 FD 的负证明，恢复/隔离/替换前必须全量扫描，不能用读头的 FD 号提示。
@@ -52,7 +56,18 @@ def _require_no_local_database_handles(db: Path) -> None:
 def sqlite_connections_locked_out(db: Path) -> Iterator[None]:
     """本进程连接已排空后检查非托管执行体；持锁期间不能再开关 SQLite/原库 FD。
 
-    POSIX record lock 随本进程任一同 inode FD 关闭而释放，因此此门只包最后的
+    别的线程的新连接在整段期间都被推迟（调用方已持 EX 时由 EX 登记，否则由此门登记）；先登记再查描述符表，
+    所以查完之后也不会再冒出一条。
+    """
+    from ..runtime_db.recovery_guard import ungated_openings_refused
+
+    with ungated_openings_refused(db), _external_connections_locked_out(db):
+        yield
+
+
+@contextmanager
+def _external_connections_locked_out(db: Path) -> Iterator[None]:
+    """POSIX record lock 随本进程任一同 inode FD 关闭而释放，因此此门只包最后的
     sidecar 摘除与 replace，不包校验/复制。Windows 由原 EX 门和 replace 拒绝打开文件。
     """
     _require_no_local_database_handles(db)

@@ -10,6 +10,7 @@ import json
 import os
 import sqlite3
 import sys
+import threading
 import time
 from contextlib import closing
 from functools import partial
@@ -149,6 +150,99 @@ def test_content_digest_under_the_replacement_gate_keeps_the_gate(tmp_path):
         assert file_fingerprint(database) == content
         assert sqlite_lock_holders(database)["main"] == os.getpid()
     assert file_fingerprint(database) == content
+
+
+def _exclusive_generation(database):
+    from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
+
+    return runtime_db_generation_guard(database, exclusive=True, create_intent=False)
+
+
+def _replacement_gate(database):
+    from agent_py_agent.agent.io.sqlite_probe import sqlite_connections_locked_out
+
+    return sqlite_connections_locked_out(database)
+
+
+@pytest.mark.parametrize("gate", [_exclusive_generation, _replacement_gate])
+def test_no_short_reader_can_slip_in_while_a_database_is_being_replaced(tmp_path, gate):
+    """不取代次锁的短读在换库期间打开，它的锁会随换库方关描述符一起消失；所以那段时间不让它打开。"""
+    from agent_py_agent.agent.io.sqlite_pool import open_budgeted_sqlite
+    from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+    database = tmp_path / "runtime.db"
+    with closing(sqlite3.connect(database, isolation_level=None)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE facts(value TEXT)")
+    readers, refused, entered, leave = [], [], threading.Event(), threading.Event()
+
+    def read():
+        assert entered.wait(10)
+        try:
+            reader = open_budgeted_sqlite(database, timeout=0, check_same_thread=False)
+            reader.execute("SELECT count(*) FROM facts").fetchone()
+            readers.append(reader)
+        except RuntimeDatabaseDeferred as error:
+            refused.append(error.reason)
+        leave.set()
+
+    thread = threading.Thread(target=read)
+    thread.start()
+    with gate(database):
+        entered.set()
+        assert leave.wait(10)
+        # 换库方在独占期间用普通描述符读原库，和换库门自己最后关闭描述符是同一件事。
+        os.close(os.open(database, os.O_RDONLY))
+    thread.join()
+    lost = [reader for reader in readers if sqlite_lock_holders(database)["main"] != os.getpid()]
+    for reader in readers:
+        reader.close()
+    assert not lost
+    assert refused == ["generation_busy"]
+    with closing(open_budgeted_sqlite(database, timeout=0)) as reader:
+        assert reader.execute("SELECT count(*) FROM facts").fetchone() == (0,)
+
+
+def test_a_reader_that_is_just_opening_stops_the_replacement(tmp_path, monkeypatch):
+    from agent_py_agent.agent.io import sqlite_pool
+
+    database = tmp_path / "local.db"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE facts(value TEXT)")
+    opening, go = threading.Event(), threading.Event()
+
+    def pause():
+        opening.set()
+        assert go.wait(10)
+
+    done = []
+    reader = threading.Thread(target=lambda: done.append(sqlite_pool.open_budgeted_sqlite(
+        database, before_connect=pause, check_same_thread=False)))
+    reader.start()
+    assert opening.wait(10)
+    with pytest.raises(BlockingIOError), _replacement_gate(database):
+        pytest.fail("replaced a database that is being opened")
+    go.set()
+    reader.join()
+    with pytest.raises(BlockingIOError), _replacement_gate(database):
+        pytest.fail("replaced a database that is open")
+    done[0].close()
+    with _replacement_gate(database):
+        pass
+
+
+def test_the_owner_of_a_replacement_can_still_open_its_database(tmp_path):
+    from agent_py_agent.agent.io.sqlite_pool import open_budgeted_sqlite
+
+    database = tmp_path / "runtime.db"
+    with _exclusive_generation(database):
+        with closing(open_budgeted_sqlite(database)) as db, db:
+            db.execute("CREATE TABLE facts(value TEXT)")
+        with _replacement_gate(database):
+            pass
+        # 内层的换库门退出后，独占仍归这个线程。
+        with closing(open_budgeted_sqlite(database)) as db:
+            assert db.execute("SELECT count(*) FROM facts").fetchone() == (0,)
 
 
 def test_resetting_the_memory_index_does_not_break_a_running_search(tmp_path):

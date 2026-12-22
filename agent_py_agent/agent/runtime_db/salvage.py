@@ -478,7 +478,8 @@ def _remap_publication(db, candidate, state, current):
     except (OSError, ValueError) as error:
         raise RuntimeDatabaseDeferred("publication_source_device_remap_unverified") from error
     if published:
-        # 不能在 POSIX SQLite 锁内关闭摘要 fd。先核摘要，再取锁复核同一物理版本。
+        # 不能在 POSIX SQLite 锁内关闭摘要 fd。先确认本进程没有连接并核摘要，再取锁复核同一物理版本。
+        sqlite_probe._require_no_local_database_handles(db)
         signature = _require_remapped_candidate(db, current, state["candidate_digest"])
         with sqlite_probe.sqlite_connections_locked_out(db):
             if os.path.lexists(candidate) or _source_signature(db) != signature:

@@ -1476,14 +1476,17 @@ def open_budgeted_sqlite(
         options["cached_statements"] = cached_statements
     if uri is not _UNSET_SQLITE_OPTION:
         options["uri"] = uri
+    from ..runtime_db.recovery_guard import ungated_opening
+
     concrete_factory = _budgeted_factory(factory)
     # S3-4：准入等待不超过调用方给 SQLite 的忙等上限（sqlite3 默认 5 秒；timeout=0 的非阻塞打开不等）。
     wait_seconds = 5.0 if timeout is _UNSET_SQLITE_OPTION else float(timeout)
     capacity = reserve_sqlite_connection_waiting(path, wait_seconds=wait_seconds)
     try:
-        if before_connect is not None:
-            before_connect()
-        connection = sqlite3.connect(path if target is None else target, factory=concrete_factory, **options)
+        with ungated_opening(path):
+            if before_connect is not None:
+                before_connect()
+            connection = sqlite3.connect(path if target is None else target, factory=concrete_factory, **options)
     except BaseException:
         capacity.release()
         raise
