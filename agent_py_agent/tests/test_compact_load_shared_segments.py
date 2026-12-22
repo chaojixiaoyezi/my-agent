@@ -15,6 +15,7 @@ from agent_py_agent.agent.common import cache_freshness
 from agent_py_agent.agent.conversation import compact as compact_module
 from agent_py_agent.agent.conversation import compact_checkpoint as checkpoints
 from agent_py_agent.agent.conversation import store_io
+from agent_py_agent.agent.conversation.compact_guard import ConversationCompactError
 from agent_py_agent.agent.conversation.compact_index_lifecycle import index_transaction
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
 from agent_py_agent.agent.conversation.history_projection import history_row_selected
@@ -70,6 +71,12 @@ def _another_window_is_committing(case):
     with closing(sqlite3.connect(_index(case), isolation_level=None)) as writer:
         writer.execute('BEGIN EXCLUSIVE')
         yield writer
+
+
+def _copy_in_place(source, target):
+    """用 SQLite 自带的备份接口把一份库就地盖到另一份上：目标文件不换，只换内容。"""
+    with closing(sqlite3.connect(source)) as reader, closing(sqlite3.connect(target)) as writer:
+        reader.backup(writer)
 
 
 def _index_commits(case):
@@ -150,6 +157,15 @@ def test_first_load_does_not_queue_for_bytes_the_thread_head_already_holds(windo
     assert loaded.result[5].view.operation_evidence == {'summary': 'g2'}
     actual = _signature(loaded.result)
     assert all(actual[key] == expected[key] for key in ('snapshot', 'rows', 'evidence', 'view'))
+
+
+def test_first_load_still_reports_an_index_that_is_broken_rather_than_busy(windows, tmp_path):
+    case = windows('mine', generations=2, rows=20)
+    # 结构完好、但还没有建表的一份库就地盖在索引上：没有人在写，线程头里也有同封印的载荷，错误仍要让用户看到。
+    _copy_in_place(tmp_path / 'no-tables.sqlite3', _index(case))
+    with pytest.raises(ConversationCompactError) as failure:
+        _gateway_load(case, 'req-first')
+    assert isinstance(failure.value.__cause__, sqlite3.OperationalError) and 'no such table' in str(failure.value.__cause__)
 
 
 def test_one_compaction_commits_the_shared_index_four_times(windows):

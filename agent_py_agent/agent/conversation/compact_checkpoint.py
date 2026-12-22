@@ -35,6 +35,7 @@ from ..common.nofollow_fs import (
     write_bytes_atomic_beneath,
     write_text_atomic_beneath,
 )
+from ..user_space.home_indexes import is_sqlite_busy
 from .compact_evidence_segments import DEFAULT_MAX_BYTES
 from .compact_scope import THREAD_COMPACT_SCOPE, CompactScope
 from .compact_tool_identity import compact_tool_refs
@@ -201,8 +202,8 @@ def _write_cold_payload(root, thread_id, payload, *, period="day", max_bytes=DEF
 
 
 # LLM: 缺失载荷单独报告FileNotFoundError供turn路径识别；摘要、长度、JSON与no-follow错误仍拒绝，不降级为空。
-#   held 是线程头随同一次CAS带着的那份载荷：段库读得到时照旧以段库为准；段库正被别的会话提交时，字节与封印摘要相同
-#   就直接用它，不相同才排队等。
+#   held 是线程头随同一次CAS带着的那份载荷：段库读得到时照旧以段库为准；段库正被别的会话提交（只认 BUSY/LOCKED）时，
+#   字节与封印摘要相同就直接用它，不相同才排队等。缺表、损坏等其它数据库错误照旧报出，不拿它遮住。
 # 函数用途: 按需恢复本owner的一份冷证据或供应商记录，验证固定路径、字节长度和SHA256。
 def _read_cold_payload(root, thread_id, ref, held=None):
     if type(ref) is not dict or set(ref) != {'sha256', 'byte_length', 'ref'}:
@@ -215,8 +216,8 @@ def _read_cold_payload(root, thread_id, ref, held=None):
     parts = ('evidence', thread_id, ref['ref'])
     try:
         raw = read_evidence(root, parts, max_bytes=size, timeout=5.0 if held is None else 0)
-    except sqlite3.OperationalError:
-        if held is None:
+    except sqlite3.OperationalError as exc:
+        if held is None or not is_sqlite_busy(exc):
             raise
         raw = _cold_payload_bytes(held)
         if hashlib.sha256(raw).hexdigest() != digest:
