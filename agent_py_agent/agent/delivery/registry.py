@@ -540,8 +540,8 @@ def _build_feishu_adapter(config: Any, fields: tuple[str, str] = ("feishu_app_id
     app_id, app_secret = (resolve_secret_ref(str(getattr(config, field) or "")) for field in fields)
     if not app_id or not app_secret:
         return None
-    return FeishuAdapter({'feishu_app_id': app_id, 'feishu_app_secret': app_secret,
-        'config_generation': getattr(config, 'config_revision', ''), 'sends_to_union_ids': sends_to_union_ids})
+    return FeishuAdapter({'sends_to_union_ids': sends_to_union_ids, 'feishu_app_id': app_id, 'feishu_app_secret': app_secret,
+        'config_generation': getattr(config, 'config_revision', '')})
 
 
 # LLM: configured 只表示 secret ref 可解析且非空；网络健康必须由独立 runtime health 提供。
