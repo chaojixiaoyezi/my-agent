@@ -75,3 +75,24 @@ def test_two_ordinary_terminal_publishers_do_not_rewrite_the_verified_generation
     assert segments.lookup_gateway_terminal_segment(paths, "responses", canonical.name, stamp_only=True) == stamp
     assert not response.with_suffix(".json.lock").exists()
     assert recovery.read_json_file_report(response).payload == outcome
+
+
+@pytest.mark.parametrize("response_written", [False, True])
+def test_startup_waits_for_genuine_projection_then_uses_the_original_queue(paths, response_written):
+    rid = "pending-at-startup"
+    canonical = _archive(paths, rid, ok=False)
+    if response_written:
+        outcome = recovery.read_json_file_report(canonical).payload["terminal_response"]
+        projection = recovery.gateway_terminal_response_projection(paths, rid, outcome)
+        recovery.publish_terminal_response_projection(paths, rid, projection)
+    assert (paths.responses / canonical.name).exists() is response_written
+    _start(paths, 60.0)
+    queue = segments._terminal_loose_roots[paths.root]
+    assert canonical.name in queue.names
+    segments.pack_completed_gateway_terminal(paths, "next-during-write")
+    kept_until_commit = canonical.name in queue.names
+    assert canonical.exists() and (paths.responses / canonical.name).exists() is response_written
+    recovery._project_recovered_terminal_response(paths, rid, True)
+    segments.pack_completed_gateway_terminal(paths, "next-after-commit", now=time.time() + 61)
+    assert kept_until_commit and not canonical.exists() and not (paths.responses / canonical.name).exists()
+    assert recovery.read_json_file_report(canonical).payload["status"] == "failed"
