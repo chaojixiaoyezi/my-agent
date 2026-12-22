@@ -14,6 +14,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from ..common.cache_freshness import cache_entry_trustworthy
 from .config_diagnostics import ConfigParseDiagnostic
 from .config_io import load_simple_yaml
 
@@ -612,13 +613,14 @@ def load_capability_config_report(
 ) -> tuple[CapabilityConfig, tuple[ConfigParseDiagnostic, ...]]:
     path = Path(config_path) if config_path is not None else resolve_capability_config_path()
     stat_key = _config_stat_key(path)
+    cacheable = stat_key[1] != -1 and cache_entry_trustworthy(max(stat_key[-2:]))
     with _CAPABILITY_CONFIG_CACHE_LOCK:
-        if stat_key in _CAPABILITY_CONFIG_CACHE:
+        if cacheable and stat_key in _CAPABILITY_CONFIG_CACHE:
             _CAPABILITY_CONFIG_CACHE.move_to_end(stat_key)
             cached, diagnostics = _CAPABILITY_CONFIG_CACHE[stat_key]
             return _copy_capability_config(cached), diagnostics
         result, diagnostics = _load_capability_config(path)
-        if stat_key[1] != -1:
+        if cacheable:
             _CAPABILITY_CONFIG_CACHE[stat_key] = (_copy_capability_config(result), diagnostics)
             if len(_CAPABILITY_CONFIG_CACHE) > _CAPABILITY_CONFIG_CACHE_MAX_SIZE:
                 _CAPABILITY_CONFIG_CACHE.popitem(last=False)
