@@ -100,7 +100,7 @@ def test_a_refused_close_is_written_later_without_a_second_run_or_message(tmp_pa
     due, refusal = float(job["next_run_at"]), _refuse(monkeypatch, case, "finish_run", ERRORS[error], times)
     _tick(case, due, ERRORS[error])
     assert refusal.refused == 1 and [run["status"] for run in _active(case, job)] == ["running"]
-    for step in (31, 62, 93):
+    for step in (61, 122, 183):
         _tick(case, due + step)
     assert refusal.left == 0
     (row,) = _rows(case, job)
@@ -135,7 +135,7 @@ def test_a_refused_hand_back_runs_the_round_exactly_once_afterwards(tmp_path, mo
     monkeypatch.setattr(runtime, "_execute_wake_signal", execute_once)
     _tick(case, due, busy)
     assert refusal.refused == 1 and [run["status"] for run in _active(case, job)] == ["claimed"]
-    for step in (31, 62, 93, 124):
+    for step in (61, 122, 183, 244):
         _tick(case, due + step)
     (row,) = _rows(case, job)
     assert row["status"] == "done" and len(attempts) == 2 and len(thought) == 1 and heard(case) == []
@@ -152,7 +152,7 @@ def test_a_monitor_without_a_model_closes_late_and_runs_its_script_once(make, mo
     due, started, start = float(job["next_run_at"]), [], case.repo.record_target_start
     monkeypatch.setattr(case.repo, "record_target_start", lambda *args: (started.append(1), start(*args))[1])
     refusal = _refuse(monkeypatch, case, "finish_run", ERRORS[error], times)
-    for step in (0, 1, 31, 62, 93, 124):
+    for step in (0, 1, 61, 122, 183, 244):
         _tick(case, due + step, ERRORS[error])
     assert refusal.left == 0 and len(started) == 1
     (row,) = _rows(case, job)
@@ -189,7 +189,7 @@ def test_a_busy_lock_refuses_the_close_and_the_hand_back_of_a_script_round(make,
 
     monkeypatch.setattr(case.repo, "finish_run", busy_from_here)
     monkeypatch.setattr(case.repo, "_mutation_scope", busy_scope)
-    for step in (0, 1, 31, 62, 93, 600, 601, 1200, 1201, 3600):
+    for step in (0, 1, 61, 122, 183, 600, 601, 1200, 1201, 3600):
         _tick(case, due + step, ERRORS["busy"])
     rows = _rows(case, job)
     assert state.begun and state.left == 0 and [run["scheduled_for"] - due for run in _active(case, job)] == []
@@ -227,7 +227,7 @@ def test_twenty_monitors_whose_first_close_is_refused_all_go_on(tmp_path, monkey
         for step in range(40):
             _tick(case, begin + step / 2, ERRORS["busy"])
         assert len(refused) == 20 * (number + 1)
-        for step in (51, 52, 53):
+        for step in (111, 112, 113):
             _tick(case, begin + step)
         rows = [_rows(case, job) for job in jobs]
         assert [[row["status"] for row in of_job] for of_job in rows] == [["done"] * (number + 1)] * 20
@@ -294,7 +294,7 @@ def test_an_owed_close_gives_way_when_the_round_ended_otherwise(tmp_path, monkey
     if ended == "deleted":
         case.repo.delete_job(job["job_id"], expected_version=None)
         refusal.left = 0
-    for step in (31, 62, 331, 362, 393):
+    for step in (61, 122, 361, 422, 483):
         _tick(case, due + step, ERRORS["busy"])
         future = case.agent.scheduler_service.round_supervision.future
         if future is not None:
