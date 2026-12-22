@@ -35,7 +35,7 @@ def stored_outcome(fact: dict) -> UrgentOutcome:
     return UrgentOutcome(fact['kind'], fact['status'], fact['provider_code'], fact['reason'], tuple(fact['invalid_people']))
 
 
-# 函数用途: 说明一次没有加急能力的投递；消息没送达时每种都是 not_sent。
+# 函数用途: 说明一次没有打出任何加急的投递：消息没送达时每种都是 not_sent，送达了就是通道不支持。
 def outcomes_without_ring(envelope: ReplyEnvelope, receipt: DeliveryReceipt) -> tuple[UrgentOutcome, ...]:
     status, reason = (('unsupported', '这个聊天通道不支持加急') if receipt.delivery_status == 'sent'
                       else ('not_sent', '消息没有确认送达，所以没有加急'))
@@ -47,9 +47,9 @@ def outcomes_without_ring(envelope: ReplyEnvelope, receipt: DeliveryReceipt) -> 
 # 函数用途: 对一条已送达的消息按顺序逐种加急，返回每种方式的结果。
 def ring_sent_message(registry, store, context: DeliveryContext, envelope: ReplyEnvelope,
                       receipt: DeliveryReceipt) -> tuple[UrgentOutcome, ...]:
-    supported = registry.capabilities_for(context.channel).urgent
-    if receipt.delivery_status != 'sent' or not supported:
+    if receipt.delivery_status != 'sent':
         return outcomes_without_ring(envelope, receipt)
+    supported, adapter = registry.capabilities_for(context.channel).urgent, registry.adapter_for(context.channel)
     group = registry.validate_target(context.channel, context.target).target_kind == 'chat_id'
     people = tuple(dict.fromkeys(envelope.urgent_people)) if group else (context.target,)
     stable_id = 'host-delivery:' + context.idempotency_key
@@ -62,12 +62,14 @@ def ring_sent_message(registry, store, context: DeliveryContext, envelope: Reply
             outcomes.append(stored_outcome(facts[kind]))
         elif kind not in supported:
             outcomes.append(UrgentOutcome(kind, 'unsupported', reason='这个聊天通道不支持这种加急方式'))
+        elif adapter is None:
+            outcomes.append(UrgentOutcome(kind, 'rejected', reason='机器人的凭据现在读不到，所以没有加急'))
         elif not people:
             outcomes.append(UrgentOutcome(kind, 'rejected', reason='群消息要说明加急谁；这次没有指定人，所以没有加急'))
         elif not message_id:
             outcomes.append(UrgentOutcome(kind, 'rejected', reason='没有这条消息的编号或本机发送记录，所以没有加急'))
         else:
-            outcomes.append(_ring_once(registry.adapter_for(context.channel), store, stable_id, message_id, kind, people))
+            outcomes.append(_ring_once(adapter, store, stable_id, message_id, kind, people))
             _LOGGER.warning('NATIVE_CHANNEL_URGENT channel=%s kind=%s status=%s provider_code=%s people=%d invalid=%d',
                             context.channel, kind, outcomes[-1].status, outcomes[-1].provider_code, len(people),
                             len(outcomes[-1].invalid_people))

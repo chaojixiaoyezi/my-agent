@@ -537,11 +537,11 @@ def _build_feishu_adapter(config: Any, fields: tuple[str, str] = ("feishu_app_id
     from ..adapter.feishu import FeishuAdapter
     from ..settings.secret_ref import resolve_secret_ref
 
-    app_id, app_secret = (resolve_secret_ref(str(getattr(config, field, "") or "")) for field in fields)
+    app_id, app_secret = (resolve_secret_ref(str(getattr(config, field) or "")) for field in fields)
     if not app_id or not app_secret:
         return None
-    return FeishuAdapter({'feishu_app_id': app_id, 'feishu_app_secret': app_secret,
-        'config_generation': getattr(config, 'config_revision', ''), **options})
+    return FeishuAdapter({**options, 'feishu_app_id': app_id, 'feishu_app_secret': app_secret,
+        'config_generation': getattr(config, 'config_revision', '')})
 
 
 # LLM: configured 只表示 secret ref 可解析且非空；网络健康必须由独立 runtime health 提供。
@@ -569,10 +569,13 @@ _NOTIFY_BOT_MESSAGES = {
 # LLM: 只读配置和已有的访问凭证事实，不发请求，也不输出任何凭据；需要当场核实的命令先让 adapter 取一次凭证再调用。
 # 函数用途: 说明通知机器人配好没有、能不能用，状态页、适配器状态和体检共用同一句话。
 def notify_bot_facts(config: Any, adapter: Any | None) -> dict[str, object]:
-    missing = [field for field in NOTIFY_CREDENTIAL_FIELDS if not _configured_secret_fields(config, (field,))] if adapter is None else []
-    filled = any(getattr(config, field).strip() for field in NOTIFY_CREDENTIAL_FIELDS)
-    facts = adapter.credential_facts() if adapter is not None else {
-        "state": "incomplete" if filled else "not_configured", "provider_code": None}
+    missing: list[str] = []
+    if adapter is not None:
+        facts = adapter.credential_facts()
+    else:
+        filled = any(getattr(config, field).strip() for field in NOTIFY_CREDENTIAL_FIELDS)
+        missing = [field for field in NOTIFY_CREDENTIAL_FIELDS if not _configured_secret_fields(config, (field,))]
+        facts = {"state": "incomplete" if filled else "not_configured", "provider_code": None}
     return {**facts, "message": _NOTIFY_BOT_MESSAGES[facts["state"]].format(
         missing="、".join(missing), provider_code=facts["provider_code"])}
 

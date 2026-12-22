@@ -160,6 +160,21 @@ def test_the_payload_identity_of_messages_without_urgent_is_the_one_of_the_runni
     assert len(_sent_messages(feishu)) == 1 and not feishu.rings()
 
 
+def test_stored_outcomes_are_told_even_when_the_bot_is_no_longer_configured(tmp_path, feishu):
+    first = _service(tmp_path).deliver(TO_ZHANG, ReplyEnvelope('告警', urgent=('app',)))
+    without = DeliveryService(build_default_channel_registry(AgentConfig(my_agent_home=str(tmp_path))))
+    store = without._host_delivery_store
+    again = deliver_host_envelope(without, store, TO_ZHANG, ReplyEnvelope('告警', urgent=('app',)))
+    assert again.delivery_status == 'sent' and again.urgent == first.urgent == (UrgentOutcome('app', 'confirmed'),)
+
+    # 已发但上次没来得及加急，而现在凭据读不到：照实说没有加急，不影响消息已送达。
+    path = store._sent_path('host-delivery:alarm-1')
+    path.write_text(json.dumps({key: value for key, value in json.loads(path.read_text()).items() if key != 'urgent'}))
+    late = deliver_host_envelope(without, store, TO_ZHANG, ReplyEnvelope('告警', urgent=('app',)))
+    assert late.delivery_status == 'sent' and len(feishu.rings()) == 1
+    assert late.urgent == (UrgentOutcome('app', 'rejected', reason='机器人的凭据现在读不到，所以没有加急'),)
+
+
 def test_when_the_record_cannot_be_written_first_nobody_is_rung(tmp_path, feishu, monkeypatch):
     def full(*_args, **_kwargs):
         raise OSError(28, 'No space left on device')

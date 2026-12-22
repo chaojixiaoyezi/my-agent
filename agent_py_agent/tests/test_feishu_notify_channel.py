@@ -119,6 +119,18 @@ def test_a_wrong_secret_says_so_at_the_first_use_and_never_shows_the_secret(tmp_
         assert 'wrong-secret-value' not in text and 'cli_notify' not in text and 'on_li' not in text
 
 
+@pytest.mark.parametrize('answer,state', [((400, {'code': 10003}), 'refused'), ((200, {'code': 10014}), 'refused'),
+                                          ((429, {'code': 99991400}), 'unreachable'), ((200, {'code': 99991400}), 'unreachable'),
+                                          ((500, {'code': 2200}), 'unreachable'), (lambda call: None, 'unreachable')])
+def test_only_an_explicit_refusal_counts_as_wrong_credentials(tmp_path, feishu, answer, state):
+    feishu.script = {'auth': [answer]}
+    registry = _registry(tmp_path)
+    receipt = DeliveryService(registry).deliver(TO_LI, ReplyEnvelope('告警'))
+    assert receipt.delivery_status == 'failed' and not feishu.of('send')
+    assert receipt.error_code == ('CHANNEL_CREDENTIALS_REJECTED' if state == 'refused' else 'CHANNEL_SEND_FAILED')
+    assert notify_bot_facts(_config(tmp_path), registry.adapter_for(NOTIFY_CHANNEL))['state'] == state
+
+
 def test_the_state_of_the_bot_is_told_in_plain_words(tmp_path, feishu, monkeypatch):
     def state(**changes):
         config = _config(tmp_path, **changes)

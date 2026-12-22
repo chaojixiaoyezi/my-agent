@@ -31,6 +31,7 @@ from time import (
 
 from ..common.json_io import _sync_parent_directory, locked_json_path, terminal_json_path
 from ..conversation.channels import UrgentOutcome
+from ..delivery.registry import NOTIFY_CHANNEL
 from ..delivery.urgent import ring_sent_message, urgent_identity
 from ..gateway_parts.recovery_pending_index import directory_page, private_projection_connection
 from ..io.projection_read_error import ProjectionReadUnavailableError
@@ -2726,6 +2727,8 @@ def _deliver_host_message(service, store, context, envelope, *, reply_policy, se
 class _HostSettlementIO:
     """Existing store operations used by both maintenance lanes. No provider, worker or new lock."""
     schema_version = _SCHEMA_VERSION
+    # 两个飞书机器人的单聊投递按同一套拒收码和去重窗结清。
+    channels = ("feishu", NOTIFY_CHANNEL)
     retention_seconds = _SENT_RECEIPT_RETENTION_SECONDS
     pending_fields = frozenset(f.name for f in fields(PendingGatewayReply)) | {'schema_version'}
     pending_record = staticmethod(PendingGatewayReply.from_dict)

@@ -74,8 +74,8 @@ _FEIHSU_API_BASE = "https://open.feishu.cn/open-apis"
 # 幂等发送最多尝试 3 次：飞书接口偶发网络错误时重发，靠 message_id 去重防止重复投递。
 _FEISHU_IDEMPOTENT_SEND_ATTEMPT_COUNT = 3
 _FEISHU_RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
-# 飞书的限流业务码；它和 HTTP 429 都表示这次请求没有执行。
-_FEISHU_RATE_LIMITED_CODE = 99991400
+# 飞书说"太快了"的业务码；它和 HTTP 429 都表示这次请求没有执行。
+_FEISHU_TOO_FAST_CODE = 99991400
 # 飞书一次加急最多收 200 个人。
 _FEISHU_URGENT_PEOPLE_PER_CALL = 200
 # 飞书发送失败时最多解析 16 KiB 错误体；超限不作为收件人拒绝的依据。
@@ -203,7 +203,7 @@ class _UrgentRefused(Exception):
     def __init__(self, status: int, code: int | None):
         super().__init__(f'FEISHU_URGENT_REFUSED http_status={status} provider_code={code}')
         self.code = code
-        self.rate_limited = status == 429 or code == _FEISHU_RATE_LIMITED_CODE
+        self.rate_limited = status == 429 or code == _FEISHU_TOO_FAST_CODE
 
 
 # LLM: 只有带数字码的 4xx/200 答复和 429 才算明确拒绝；5xx、断线、超时和读不懂的正文都说不清有没有打出去，原样上抛，由调用方记成 unknown。
@@ -293,9 +293,11 @@ def _require_current_delivery() -> None:
 def _feishu_retryable_send_error(exc: Exception, idempotent: bool) -> bool:
     if isinstance(exc, _UrgentRefused):
         return exc.rate_limited
+    if not idempotent:
+        return False
     if isinstance(exc, urllib.error.HTTPError):
-        return idempotent and int(getattr(exc, "code", 0) or 0) in _FEISHU_RETRYABLE_HTTP_STATUS
-    return idempotent and isinstance(
+        return int(getattr(exc, "code", 0) or 0) in _FEISHU_RETRYABLE_HTTP_STATUS
+    return isinstance(
         exc,
         (TimeoutError, ConnectionError, urllib.error.URLError),
     )
@@ -2045,8 +2047,10 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
                 token = str(result.get('tenant_access_token') or '') or None
                 expires_at = time.time() + float(result.get('expire', 7200))
             else:
-                refused_code = _provider_code(result)
-                logger.error('飞书不认这个应用的 App ID 或 App Secret provider_code=%s', refused_code)
+                code = _provider_code(result)
+                # "太快了"不是凭证不对，下次自然会再取。
+                refused_code = None if code == _FEISHU_TOO_FAST_CODE else code
+                logger.error('飞书没有给这个应用访问凭证 provider_code=%s', code)
         except FeishuMediaDeadlineExceeded:
             raise
         except Exception as exc:
@@ -2090,7 +2094,7 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
                 return json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
             code = _http_error_code(exc)
-            if code is None:
+            if code is None or exc.code >= 500:
                 raise
             return {'code': code}
 
@@ -2236,7 +2240,7 @@ def _make_feishu_urgent(adapter: FeishuAdapter, message_id: str, kind: str, peop
     try:
         answer = _feishu_msg_api_with_retry('PATCH', path, {'user_id_list': list(people)}, token)
     except _UrgentRefused as refused:
-        code = _FEISHU_RATE_LIMITED_CODE if refused.rate_limited else refused.code
+        code = _FEISHU_TOO_FAST_CODE if refused.rate_limited else refused.code
         return UrgentOutcome(kind, 'rejected', code, urgent_reason_text(code))
     except (OSError, http.client.HTTPException, ValueError) as exc:
         logger.error('飞书加急没有得到答复 kind=%s error_type=%s', kind, type(exc).__name__)
