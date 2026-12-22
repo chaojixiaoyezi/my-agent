@@ -16,7 +16,7 @@ jobs:
       matrix:
         python-version:
           - "3.14t"
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, acceptance]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, acceptance]
 
     steps:
       - uses: actions/checkout@v7
@@ -80,13 +80,15 @@ jobs:
           import concurrent.futures, os, shutil, subprocess, sys, tempfile, time
           from pathlib import Path
 
-          shard_idx = int("${{ matrix.shard }}") - 1
+          # 12 份文件，每份的批次由两台机器各跑一半。
           total_shards = 12
+          half, shard_idx = divmod(int("${{ matrix.shard }}") - 1, total_shards)
           all_files = sorted(str(p) for p in Path("agent_py_agent/tests").rglob("test_*.py"))
           files = [f for idx, f in enumerate(all_files) if idx % total_shards == shard_idx]
           batch_size = 25
-          batches = [files[i:i + batch_size] for i in range(0, len(files), batch_size)]
-          workers = max(1, min(os.cpu_count() or 2, 2))
+          batches = [files[i:i + batch_size] for i in range(0, len(files), batch_size)][half::2]
+          # 一台机器一次只跑一批：两批并行时互相抢核，好好的用例会因为自己的时限跑完而误红。
+          workers = 1
           root_tmp = Path(tempfile.mkdtemp(prefix="pytest_full_shards_"))
           # 所有批次启动前建好父目录，避免相邻批次改变 SQLite 核验用的共享目录 ctime。
           batch_roots = [root_tmp / f"b{i}" for i in range(len(batches))]
