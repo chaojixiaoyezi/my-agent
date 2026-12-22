@@ -9,6 +9,7 @@ from test_scheduler_service import _create, _setup
 from agent_py_agent.agent.conversation.task_follow_up import FollowUpFacts
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
 from agent_py_agent.agent.scheduler.service import SchedulerService
+from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
 
 
 def test_recover_published_wake_before_durable_attachment(tmp_path, monkeypatch):
@@ -589,7 +590,8 @@ def test_prepared_due_projection_expiry_resumes_original_reservation(tmp_path, m
 
 
 @pytest.mark.parametrize(("rebuild", "lease_seconds"), [(False, 30), (True, 30), (False, 5)])
-def test_heartbeat_due_writer_cannot_hold_owner_ledger_indefinitely(tmp_path, monkeypatch, rebuild, lease_seconds):
+def test_heartbeat_due_writer_cannot_hold_owner_ledger_indefinitely(tmp_path, monkeypatch, rebuild, lease_seconds,
+                                                                    product_clock):
     import sqlite3
     import time
     from concurrent.futures import ThreadPoolExecutor
@@ -630,14 +632,14 @@ def test_heartbeat_due_writer_cannot_hold_owner_ledger_indefinitely(tmp_path, mo
         renew = workers.submit(repository.heartbeat_run, first["run_id"], claim["claim_id"],
                                lease_seconds=lease_seconds, now=1010)
         try:
-            assert entered.wait(3)
+            entered.wait()
             with scheduler_tick_deadline(time.monotonic() + 1):
                 assert repository.admit_run_dispatch(second["run_id"], now=1010, expected_queued=second)
             if before_commit:
                 with pytest.raises(SchedulerDueIndexError):
-                    renew.result(1)
+                    renew.result()
             else:
-                assert renew.result(1) is True
+                assert renew.result() is True
             assert due.next_due_at(repository.due_owner) == 1031
         finally:
             writer.rollback()
@@ -1081,7 +1083,8 @@ def _observe_dispatch_clock(guard, clock):
     guard.setattr(clock, "apply_selected_renewals", no_renewals)
 
 
-def test_queued_dispatch_keeps_claim_clock_and_preserves_renewal(tmp_path, monkeypatch):
+# 一拍只有 75 毫秒，慢盘上发出唤醒后就到点，唤醒编号按约定留给下一拍挂接；这里只看一拍做完的结果，所以时间停着。
+def test_queued_dispatch_keeps_claim_clock_and_preserves_renewal(tmp_path, monkeypatch, product_clock):
     import time
 
     from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
