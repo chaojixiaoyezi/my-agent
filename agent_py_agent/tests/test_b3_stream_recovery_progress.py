@@ -163,6 +163,23 @@ def test_slow_terminal_leaves_exact_pending_version_and_healthy_successor_projec
     assert list(paths.inbox.glob("*.json")) == list(paths.processing.glob("*.json")) == []
 
 
+class _StageClock:
+    """被测阶段之前停着，进入之后按真实时间走：机器再慢也走得到那一步，那之后的 25 毫秒片限仍是真的。"""
+
+    def __init__(self):
+        self._real = time.monotonic
+        self._now, self._since = self._real(), None
+
+    def monotonic(self):
+        return self._now if self._since is None else self._now + self._real() - self._since
+
+    def run(self):
+        self._since = self._real()
+
+    def stop(self):
+        self._now, self._since = self.monotonic(), None
+
+
 @pytest.mark.parametrize("stage", ("refresh", "known-key-audit"))
 @pytest.mark.parametrize("real_clock", (False, True), ids=("controlled", "real-25ms"))
 def test_terminal_dispatcher_acknowledges_recorded_rows_before_slow_discovery(
@@ -177,9 +194,8 @@ def test_terminal_dispatcher_acknowledges_recorded_rows_before_slow_discovery(
     dispatcher.paths = paths
     dispatcher.bootstrap_agent = SimpleNamespace(config=SimpleNamespace(retention_scan_slice_ms=25))
     dispatcher._terminal_projection_startup = True
-    clock = [time.monotonic()]
-    if not real_clock:
-        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    clock, stage_clock = [time.monotonic()], _StageClock()
+    monkeypatch.setattr(time, "monotonic", stage_clock.monotonic if real_clock else lambda: clock[0])
 
     original_refresh = RecoveryPendingIndex.refresh
     original_audit = recovery._terminal_marker_audit_matches
@@ -189,6 +205,7 @@ def test_terminal_dispatcher_acknowledges_recorded_rows_before_slow_discovery(
     def delay():
         started = time.monotonic()
         if real_clock:
+            stage_clock.run()
             time.sleep(0.030)
         else:
             clock[0] += 0.030
@@ -218,7 +235,7 @@ def test_terminal_dispatcher_acknowledges_recorded_rows_before_slow_discovery(
     cursor = paths.root / "projection_state" / "terminal_cursor.json"
     initial_scan_at = io.read_json_snapshot(cursor).payload["full_scan_at"]
     ticks = []
-    for sequence in range(12 if real_clock else 3):
+    for sequence in range(3):
         # 每拍都有一个排在新待核条目前的已知键，保证原审计实际进入慢点。
         known = _terminalize(paths, _claim(paths, f"r-{sequence}-known"), ok=True)
         recovery._project_recovered_terminal_response(paths, known.stem, True)
@@ -227,16 +244,11 @@ def test_terminal_dispatcher_acknowledges_recorded_rows_before_slow_discovery(
         item = _terminalize(paths, _claim(paths, f"r-{sequence}-recorded"), ok=True)
         recovery._project_recovered_terminal_response(paths, item.stem, True)
         version = dict(index.page("terminal"))[item.stem]
-        previous_delays = len(delays)
         dispatcher._project_terminals_once()
-        # 墙钟下，宿主可能在进入待测阶段前就耗尽时间。本组只统计确实发生发现超时的拍。
-        if real_clock and len(delays) == previous_delays:
-            continue
+        stage_clock.stop()
         visit = io.read_json_snapshot(cursor).payload
         ticks.append((item.stem, version, dict(index.page("terminal")), visit))
-        if len(ticks) == 3:
-            break
-    assert len(ticks) == len(delays) == 3 and all(delay > 0.025 for delay in delays)
+    assert len(delays) == 3 and all(delay > 0.025 for delay in delays)
     assert all(key not in pending for key, _version, pending, _visit in ticks), ticks
     assert dispatcher._projection_page_deferred and dispatcher._terminal_projection_startup
     if not real_clock:
@@ -244,7 +256,7 @@ def test_terminal_dispatcher_acknowledges_recorded_rows_before_slow_discovery(
                    and visit["full_scan_at"] == initial_scan_at for key, _version, _pending, visit in ticks)
 
     inject = False
-    for _ in range(12 if real_clock else 4):
+    for _ in range(4):
         dispatcher._project_terminals_once()
         if io.read_json_snapshot(cursor).payload["caught_up"]:
             break
