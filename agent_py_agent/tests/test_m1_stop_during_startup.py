@@ -213,10 +213,11 @@ def test_unverifiable_registration_and_retired_source_are_preserved(boot):
     assert boot.invoke("run") == 2
     assert not boot.phases and not paths.pid.exists() and paths.state.read_bytes() == before
     paths.state.unlink()
+    # 容器重建后主机标识会变。生命周期锁证明没有服务在跑，这份旧登记不能让服务从此起不来，也不能被当成在运行。
     paths.pid.write_text(json.dumps(dict(boot.identity, host_id="other", kind="my-agent-gateway")))
-    original = paths.pid.read_bytes()
-    assert boot.invoke("run") == 2
-    assert not boot.phases and paths.pid.read_bytes() == original
+    boot.interrupt = "db"
+    assert boot.invoke("run") == 0
+    assert boot.phases == ["db"]
 
 
 @pytest.mark.parametrize("operation", ["start", "stop"])
@@ -227,10 +228,14 @@ def test_winner_after_empty_snapshot_is_not_lost(boot, monkeypatch, operation):
     writer.touch(mode=0o600)
     previous = dc.read_pid_record_report
     delivered = []
+    # start 先持启动槽核对旧记录；槽内没有别的启动者能登记，抢先者只可能出现在下一次读取之后。
+    protected = ["start slot"] if operation == "start" else []
 
     def interleave(path):
         result = previous(path)
-        if path == paths.pid and not delivered:
+        if path == paths.pid and protected:
+            protected.pop()
+        elif path == paths.pid and not delivered:
             assert result.payload is None
             delivered.append(True)
             dc.seed_gateway_pid_record(paths.pid, boot.identity, ["gateway", "run"], time.time())
@@ -505,15 +510,17 @@ def test_stop_retires_only_proven_stale_registration(boot, monkeypatch, replaced
     assert metadata.complete_process_identity(dc.read_pid_record(paths.pid)) == (boot.identity if replaced else None)
 
 
-def test_unreadable_start_record_offers_decision_without_host_instructions(boot, capsys):
+def test_unreadable_start_record_is_kept_aside_and_the_start_goes_on(boot, capsys):
     paths = boot.paths
     paths.root.mkdir()
     paths.pid.write_text("{")
-    assert boot.invoke("run") == 2
+    boot.interrupt = "db"
+    assert boot.invoke("run") == 0
+    assert boot.phases == ["db"]
     error = capsys.readouterr().err
-    assert "保留" in error and "稍后重试" in error
+    assert "damaged_record_set_aside" in error and "启动记录为空或不是本服务写的完整记录" in error
     assert "请先核对" not in error and "请检查" not in error
-    assert paths.pid.read_text() == "{"
+    assert [path.read_text() for path in paths.root.glob("gateway.pid.damaged-*")] == ["{"]
 
 
 def test_receipt_arriving_while_waiting_preserves_normal_stop(boot, monkeypatch):

@@ -42,10 +42,20 @@ def test_original_count0_state_without_birth_can_run_but_is_not_migration_proof(
 
 @pytest.mark.parametrize("value", [
     [], {}, {"pid": True, "status": "stopped"}, {"pid": 1234, "status": "unknown"},
+    b'{"pid":1234,"status":"stopped","worker_count":0,"worker_count":2}',
+])
+def test_an_unreadable_state_is_set_aside_by_the_starter(tmp_path, value):
+    _write(tmp_path, ("gateway_state.json",), value)
+    raw = (tmp_path / "gateway_state.json").read_bytes()
+    _check(tmp_path)
+    assert not (tmp_path / "gateway_state.json").exists()
+    assert [path.read_bytes() for path in tmp_path.glob("gateway_state.json.damaged-*")] == [raw]
+
+
+@pytest.mark.parametrize("value", [
     {"pid": 1234, "status": "stopped", "worker_count": True},
     {"pid": 1234, "status": "stopped", "worker_count": 2},
     {"pid": 1234, "status": "stopped", "c_run_id": None},
-    b'{"pid":1234,"status":"stopped","worker_count":0,"worker_count":2}',
 ])
 def test_unknown_or_mixed_state_refuses_without_repair(tmp_path, value):
     _write(tmp_path, ("gateway_state.json",), value)

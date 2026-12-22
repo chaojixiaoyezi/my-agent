@@ -283,7 +283,7 @@ def _html_facts(text: str) -> DocumentContentFacts:
     plain = _strip_tags(text)
     heading_rows = [
         (1, unescape(heading.inner).strip())
-        for heading in html_elements(text, ("<h[1-6]", "</h[1-6]>"))
+        for heading in html_elements(text, (("<h[1-6]", "</h[1-6]>"),))
         if heading.inner.strip()
     ]
     sections = [DocumentSection(heading, _html_section_body(text, heading), 1, 1) for _, heading in heading_rows]

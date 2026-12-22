@@ -687,9 +687,9 @@ def artifact_extension(content_type: str) -> str:
 
 
 def extract_html_title(body: str) -> str:
-    for title in html_elements(body, ("<title", "</title>")):
+    for title in html_elements(body, (("<title", "</title>"),)):
         return re.sub(r"\s+", " ", title.inner).strip()
-    for heading in html_elements(body, ("<h1", "</h1>")):
+    for heading in html_elements(body, (("<h1", "</h1>"),)):
         return strip_tags(re.sub(r"\s+", " ", heading.inner), "").strip()
     return ""
 

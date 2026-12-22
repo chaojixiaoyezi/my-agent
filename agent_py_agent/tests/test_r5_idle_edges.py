@@ -89,7 +89,7 @@ def test_busy_thread_page_cannot_hide_completed_tail():
     checked = []
     for i in range(200):
         supervisor._inflight["main", str(i)] = SimpleNamespace(
-            done=lambda i=i: checked.append(i) is None and i >= 120, result=lambda: [])
+            done=lambda i=i: checked.append(i) is None and i >= 120, exception=lambda: None, result=lambda: [])
         supervisor._active_by_owner["main"].add(str(i))
     for _ in range(4):
         checked.clear()

@@ -31,6 +31,7 @@ from agent_py_agent.agent.agent_core.runtime.guidance import (
     has_pending_request_guidance,
     inject_pending_guidance,
 )
+from agent_py_agent.agent.backends.errors import ProviderQueueTimeoutError
 from agent_py_agent.agent.common.owner_write_errors import ToolWriteContextUnavailable
 from agent_py_agent.agent.concurrency import interrupt
 from agent_py_agent.agent.concurrency.work_item_pool import WorkItemHandle, WorkItemPool
@@ -1710,9 +1711,9 @@ def test_native_birth_with_lost_ack_is_cancelled_before_a_born_worker_runs(monke
     monkeypatch.setattr(generation, '_generate_backend_response', provider)
     try:
         with manager.observe(None) if observed else nullcontext():
-            with pytest.raises(RuntimeError) as caught:
+            with pytest.raises(ProviderQueueTimeoutError) as caught:
                 generation._generate_through_wall_guard(_guard_request(), _guard_state(ledger))
-        assert caught.value is error and born
+        assert caught.value.__cause__ is error and born
         ledger.failed(ModelCallFailureParams(call_id='guard-call', error_type='logical_failure'))
         assert not any(worker._started.is_set() for worker in born)
         assert handles[0].proven_not_started() and not _retentions(ledger, 'guard-call')
@@ -1775,9 +1776,9 @@ def test_observer_preparation_failure_releases_guard_token_without_attempting_st
     monkeypatch.setattr(WorkItemHandle, 'start', start)
     try:
         with manager.observe(None) if observed else nullcontext():
-            with pytest.raises(RuntimeError) as caught:
+            with pytest.raises(ProviderQueueTimeoutError) as caught:
                 generation._generate_through_wall_guard(_guard_request(), _guard_state(ledger))
-        assert caught.value is failure
+        assert caught.value.__cause__ is failure
         start.assert_not_called()
         provider.assert_not_called()
         assert not _retentions(ledger, 'guard-call')

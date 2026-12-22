@@ -21,7 +21,7 @@ class Element(NamedTuple):
 
 # LLM: kinds 每项是（开头标签名的正则，结束标签的正则），不带重复量词；几种标签按先出现的先算，互不嵌套，与原来的多选一正则一致。
 # 函数用途: 按出现顺序给出互不重叠的 <名字 …>…</名字>。
-def html_elements(text: str, *kinds: tuple[str, str]) -> Iterator[Element]:
+def html_elements(text: str, kinds: tuple[tuple[str, str], ...]) -> Iterator[Element]:
     pairs = [(re.compile(opening, re.IGNORECASE), re.compile(closing, re.IGNORECASE)) for opening, closing in kinds]
     heads = [opening.search(text) for opening, _closing in pairs]
     at = 0

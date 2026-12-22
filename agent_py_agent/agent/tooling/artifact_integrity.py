@@ -175,7 +175,7 @@ def _html_link_issues(text: str) -> list[ArtifactIntegrityIssue]:
 
 def _html_anchor_hrefs(text: str) -> list[tuple[str, str]]:
     items: list[tuple[str, str]] = []
-    for anchor in html_elements(text or "", (r"<a\b", "</a>")):
+    for anchor in html_elements(text or "", ((r"<a\b", "</a>"),)):
         href_match = _HTML_HREF_ATTR_RE.search(anchor.attributes)
         if not href_match:
             continue

@@ -1097,9 +1097,11 @@ def test_submit_failure_releases_exactly_once(tmp_path, admission, limits, error
     with pytest.raises(type(error)):
         rw.dispatch_pending_requests(paths, limits, submit)
     assert admission.snapshot() == held
-    # 已认领请求留在 processing 交恢复扫描，不回到 pending 被重复提交。
-    assert (paths.processing / "req-r9-submit.json").exists()
-    assert not (paths.inbox / "req-r9-submit.json").exists()
+    # 执行池没有收下（例如起不来新线程）就一步也没跑：放回待办，否则本进程活着它永远停在 processing。
+    # 本线程自己被终止时不再改动，仍留在 processing 交恢复扫描。两种情况都只有一份记录，不会重复提交。
+    refused = isinstance(error, RuntimeError)
+    assert (paths.inbox / "req-r9-submit.json").exists() is refused
+    assert (paths.processing / "req-r9-submit.json").exists() is not refused
 
 
 def test_absent_claim_releases_once_and_successful_submit_transfers_ownership(tmp_path, monkeypatch, admission,

@@ -689,7 +689,7 @@ def _repair_hints(result: StaticSiteCheckResult) -> list[str]:
 
 def _has_visible_template_placeholder(text: str) -> bool:
     visible, at = [], 0
-    for hidden in html_elements(text, (r"<script\b", "</script>"), (r"<style\b", "</style>")):
+    for hidden in html_elements(text, ((r"<script\b", "</script>"), (r"<style\b", "</style>"))):
         visible.append(text[at:hidden.start])
         at = hidden.end
     return "${" in "".join((*visible, text[at:]))

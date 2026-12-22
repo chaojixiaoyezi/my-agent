@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import time
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -49,7 +50,9 @@ def test_cold_wake_sweep_visits_each_owner_once_in_slices(tmp_path, monkeypatch)
     # 保留真实提交与回收顺序，只把执行器换成内联执行，避免依赖线程调度。
     def submit(fn, *args, **kwargs):
         result = fn(*args, **kwargs)
-        return SimpleNamespace(done=lambda: True, result=lambda: result)
+        finished = Future()
+        finished.set_result(result)
+        return finished
 
     monkeypatch.setattr(loops, "_owner_discovery_executor", lambda: SimpleNamespace(submit=submit))
     supervisor = object.__new__(loops._BackgroundMainSupervisor)

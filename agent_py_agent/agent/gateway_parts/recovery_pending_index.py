@@ -481,7 +481,7 @@ def _confirm_projection_damage(path: Path) -> None:
         found = db.execute("PRAGMA quick_check(1)").fetchall()
         if [tuple(row) for row in found] != [("ok",)]:
             error = sqlite3.DatabaseError(f"projection quick_check failed: {tuple(found[0])[0]}")
-            error.sqlite_errorcode, error.sqlite_errorname = sqlite3.SQLITE_CORRUPT, "SQLITE_CORRUPT"
+            error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
             raise error
 
 

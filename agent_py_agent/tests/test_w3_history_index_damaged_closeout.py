@@ -54,7 +54,7 @@ def gateway(tmp_path):
         server.stop()
 
 
-def test_closeout_completes_and_leaves_the_projection_marker_for_the_projector(gateway, monkeypatch):
+def test_closeout_completes_and_the_damaged_index_is_replaced_once(gateway, monkeypatch):
     agent, paths, ask = gateway
     first = ask('第一条合成请求', 'w3-history-1')
     assert request_worker._process_gateway_request_path(agent, paths, paths.inbox / (first + '.json'), 'w')
@@ -73,13 +73,18 @@ def test_closeout_completes_and_leaves_the_projection_marker_for_the_projector(g
     third = ask('第三条合成请求', 'w3-history-3')
     assert request_worker._process_gateway_requests(agent, paths) == 2
 
+    def stamped(request_id):
+        marker = paths.root / 'projection_state' / 'terminal_complete' / (request_id + '.json')
+        return 'canonical_stamp' in (json.loads(marker.read_text()) if marker.exists() else {})
+
     for request_id in (second, third):
         assert (paths.done / (request_id + '.json')).exists()
         assert json.loads((paths.root / 'responses' / (request_id + '.json')).read_text())['status'] == 'done'
-        # Archive writes only the settlement note; the completion stamp waits until the history row is projected.
-        marker = paths.root / 'projection_state' / 'terminal_complete' / (request_id + '.json')
-        assert 'canonical_stamp' not in (json.loads(marker.read_text()) if marker.exists() else {})
-    assert reported == [('archive_gateway_history', second, 'DatabaseError'),
-                        ('archive_gateway_history', third, 'DatabaseError')]
-    assert index.read_bytes()[:16] == damaged[:16]
+    # The request that meets the damage sets the file aside; its history row waits for the projector, so it has no
+    # completion stamp yet. The next request already writes into the new index.
+    assert reported == [('archive_gateway_history', second, 'DatabaseError')]
+    assert (stamped(second), stamped(third)) == (False, True)
+    kept = [path for path in paths.root.glob('history_index.sqlite3.damaged-*') if not path.name.endswith(('-wal', '-shm'))]
+    assert [path.read_bytes()[:16] for path in kept] == [damaged[:16]]
+    assert index.read_bytes()[:16] == b'SQLite format 3\x00'
     assert not list(paths.processing.glob('*.json'))

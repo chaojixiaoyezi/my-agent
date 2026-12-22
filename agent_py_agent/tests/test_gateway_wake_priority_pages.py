@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -38,7 +39,9 @@ def test_one_wake_drains_equal_deadlines_with_sticky_heads(tmp_path, monkeypatch
     def submit(fn, *args, **kwargs):
         page = fn(*args, **kwargs)
         submitted.append(page.scanned)
-        return SimpleNamespace(done=lambda: True, result=lambda: page)
+        finished = Future()
+        finished.set_result(page)
+        return finished
 
     def due(uid, kind="runtime_wake", deadline=10):
         key = ("feishu", "user", uid)

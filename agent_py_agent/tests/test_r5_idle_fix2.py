@@ -1,4 +1,5 @@
 """合成空载：租用、待规划活动、到期索引以及调度器退场的交接。"""
+from concurrent.futures import Future
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -227,7 +228,8 @@ def test_detached_scheduler_closes_once_and_drops_repair_state(case, exit_at):
         mapping[id(scheduler)] = scheduler
     if exit_at != "shutdown":
         lane = (identity, "synthetic")
-        sup._inflight[lane] = SimpleNamespace(done=lambda: True, result=list)
+        sup._inflight[lane] = finished = Future()
+        finished.set_result([])
         sup._retire_agents_by_lane = {lane: identity}
         sup._retire_lane_counts = {identity: 1}
         sup._sync_owner_schedulers()

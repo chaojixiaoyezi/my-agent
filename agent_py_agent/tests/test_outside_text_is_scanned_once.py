@@ -95,7 +95,7 @@ def test_results_are_what_they_were():
     assert strip_markdown_to_plain_text("看 [这里](http://x/y_(z) 和 [a[b](u)") == "看 这里 (http://x/y_(z) 和 a[b (u)"
     assert _masked_text("base64run1http://u:secret@h/x").endswith("***@h/x")
     assert strip_tags("a<b>c<", " ") == "a c<"
-    assert [(row.attributes, row.inner) for row in html_elements("<h2 id=1>a</h3><h1>b", ("<h[1-6]", "</h[1-6]>"))] == [(" id=1", "a")]
+    assert [(row.attributes, row.inner) for row in html_elements("<h2 id=1>a</h3><h1>b", (("<h[1-6]", "</h[1-6]>"),))] == [(" id=1", "a")]
 
 
 @pytest.mark.parametrize(("command", "found"), [

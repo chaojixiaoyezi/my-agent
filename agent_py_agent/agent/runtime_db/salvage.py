@@ -311,12 +311,17 @@ def _source_signature(db):
     for suffix in ("", "-wal", "-journal"):
         try:
             info = os.lstat(f"{db}{suffix}")
+            signature[suffix] = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
         except FileNotFoundError:
             signature[suffix] = None
-        else:
-            # 正常停机后没有 WAL；恢复自己的只读核验一打开就会建出零字节 WAL。它没有任何页，不能据此认定源库被人改过。
-            empty_wal = suffix == "-wal" and info.st_size == 0
-            signature[suffix] = None if empty_wal else [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+    return signature
+
+
+def _source_content_signature(db):
+    """正常停机后没有 WAL；恢复自己的只读核验一打开就会建出零字节 WAL。它没有任何页，不能据此认定源库被人改过。"""
+    signature = _source_signature(db)
+    if signature["-wal"] is not None and signature["-wal"][2] == 0:
+        signature["-wal"] = None
     return signature
 
 
@@ -439,9 +444,9 @@ def _publish_candidate(db, state):
         with sqlite_probe.sqlite_connections_locked_out(db):
             if runtime_db_identity(db) != current:
                 raise RuntimeDatabaseDeferred("source_identity_changed")
-            if candidate_signature is not None and _source_signature(candidate) != candidate_signature:
+            if candidate_signature is not None and _source_content_signature(candidate) != candidate_signature:
                 raise RuntimeDatabaseDeferred("publication_candidate_device_remap_unverified")
-            signature = _source_signature(db)
+            signature = _source_content_signature(db)
             expected = state["source_signature"]
             if (signature[""] != expected[""] or any(
                     signature[suffix] is not None and signature[suffix] != expected[suffix]
@@ -485,7 +490,7 @@ def _remap_publication(db, candidate, state, current):
         sqlite_probe._require_no_local_database_handles(db)
         signature = _require_remapped_candidate(db, current, state["candidate_digest"])
         with sqlite_probe.sqlite_connections_locked_out(db):
-            if os.path.lexists(candidate) or _source_signature(db) != signature:
+            if os.path.lexists(candidate) or _source_content_signature(db) != signature:
                 raise RuntimeDatabaseDeferred("published_device_remap_unverified")
     return {**state, "identity": [dev, source_ino], "candidate_identity": [dev, candidate_ino],
             "source_signature": remapped}
@@ -494,10 +499,10 @@ def _remap_publication(db, candidate, state, current):
 def _require_remapped_candidate(path, identity, digest):
     try:
         sqlite_probe.require_plain_sqlite_files(path)
-        signature = _source_signature(path)
+        signature = _source_content_signature(path)
         if (signature[""] is not None and tuple(signature[""][:2]) == identity
                 and signature["-wal"] is None and signature["-journal"] is None
-                and _file_digest(path) == digest and _source_signature(path) == signature):
+                and _file_digest(path) == digest and _source_content_signature(path) == signature):
             return signature
     except (OSError, ValueError) as error:
         raise RuntimeDatabaseDeferred("publication_candidate_device_remap_unverified") from error
@@ -530,7 +535,7 @@ def _recover_locked(db, state, expected_identity, batch_rows):
     if state.get("phase") != "candidate_ready":
         token = uuid.uuid4().hex
         state.update(backup=db.name + ".damaged-" + token,
-                     candidate=db.name + ".salvage-" + token, source_signature=_source_signature(db))
+                     candidate=db.name + ".salvage-" + token, source_signature=_source_content_signature(db))
         _save_state(db, state, "backing_up")
         _copy_backup(db, _artifact(db, state, "backup"))
         _save_state(db, state, "backed_up")
@@ -550,7 +555,7 @@ def _recover_locked(db, state, expected_identity, batch_rows):
     # 最后一个校验连接关闭后再独立复核：瞬态 WAL 不一致清除时不作无谓换库。
     if _verify_source(db):
         return _complete_recovery(db, state, "healthy")
-    if _source_signature(db) != state["source_signature"]:
+    if _source_content_signature(db) != state["source_signature"]:
         raise RuntimeDatabaseDeferred("source_contents_changed")
     return _publish_candidate(db, state)
 

@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from concurrent.futures import Future
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -18,8 +19,9 @@ from agent_py_agent.cli import gateway_loops as loops
 
 class _Executor:
     def submit(self, callback, *args):
-        result = callback(*args)
-        return NS(done=lambda: True, result=lambda: result)
+        finished = Future()
+        finished.set_result(callback(*args))
+        return finished
 
 
 def _fixture(tmp_path, monkeypatch, count=1, extra=()):
