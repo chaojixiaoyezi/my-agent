@@ -38,7 +38,6 @@ class _Directory:
             # SQLite 空文件名使用私有临时页，超出缓存后可溢写；关闭即删除。
             self.db = sqlite3.connect("", check_same_thread=False, isolation_level=None)
             weakref.finalize(self, self.db.close)
-            self.db.row_factory = sqlite3.Row
             self.db.execute("PRAGMA cache_size=-128")
             self.db.execute("CREATE TABLE files(name TEXT PRIMARY KEY, thread TEXT, due REAL) WITHOUT ROWID")
             self.db.execute("CREATE INDEX by_thread ON files(thread,due,name)")
@@ -119,9 +118,9 @@ def _select(view, directory, stamp, thread, due_before, locate):
     if known is not None:
         # 两个发布者同拍改目录时，写后 stamp 不能证明只有本次名字变动。只补名字差集，不重读已知正文。
         settled = cache_entry_trustworthy(max(stamp[2:]))
-        live = {name for name in os.listdir(directory)
-                if name.endswith(".json") and _canonical_scan_name(name, "*.json")}
-        difference = live ^ known
+        live = set(os.listdir(directory))
+        added = {name for name in live - known if name.endswith(".json") and _canonical_scan_name(name, "*.json")}
+        difference = (known - live) | added
         changes.update(difference)
     # 锁外只读有变动的准确路径；不在 SQL 或存储缓存锁内打开文件。
     rows = []
