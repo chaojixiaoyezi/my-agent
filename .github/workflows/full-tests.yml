@@ -76,13 +76,16 @@ jobs:
         if: matrix.shard != 'acceptance'
         # runner 的磁盘偶尔一次写要等 100–170 毫秒（12-22 线上实测 3,600 次落盘，中位 0.2 毫秒），会把产品里几十毫秒的
         # 小片时间预算一次用光，好好的用例就误红。没有用例验证断电，测试文件放内存不改变任何断言。
-        # 内存里仍建 ext4：直接用 tmpfs 时目录顺序和续读位置不同，目录续扫的用例会红。
+        # 内存里仍建 ext4，并沿用系统盘的目录散列种子：目录列出的顺序和在系统盘上一样，目录续扫的用例不受影响。
         # 验收机不放：那里的 SLO 用例要量真实磁盘上的耗时。
         run: |
+          system_disk=$(lsblk -nro PATH,MOUNTPOINT | awk '$2 == "/" {print $1; exit}')
+          seed=$(sudo dumpe2fs -h "$system_disk" 2>/dev/null | sed -n 's/^Directory Hash Seed: *//p')
+          test -n "$seed"
           sudo mkdir /mnt/ram
           sudo mount -t tmpfs -o size=9g tmpfs /mnt/ram
           sudo truncate -s 9g /mnt/ram/disk
-          sudo mkfs.ext4 -q -F -m 0 /mnt/ram/disk
+          sudo mkfs.ext4 -q -F -m 0 -E "hash_seed=$seed" /mnt/ram/disk
           sudo mount -o loop,discard /mnt/ram/disk /tmp
           sudo chmod 1777 /tmp
 
