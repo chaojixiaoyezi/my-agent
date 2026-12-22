@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2169,
+  "count": 2170,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4058,6 +4058,14 @@
       "unit": "个文件",
       "category": "上限预算",
       "description": "macOS <sys/syslimits.h> 的 OPEN_MAX：libc 的 posix_spawn 文件动作拒绝不小于它的 fd 号（与 RLIMIT_NOFILE 无关），用到时改走原 Popen。"
+    },
+    {
+      "name": "_JUDGE_SECONDS",
+      "file": "agent_py_agent/agent/common/regex_process.py",
+      "value": 8.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "measured: 2026-12-22 在满载的 Mac 上，子进程判断一个值中位 41 毫秒，20 个同时跑最慢 298 毫秒；8 秒与 search_text 的时限相同，只有算不完的正则才会用满。"
     },
     {
       "name": "STORAGE_FENCE_RECHECK_SECONDS",
