@@ -22,6 +22,7 @@ from agent_py_agent.agent.conversation import thread_ledger_segments as segments
 from agent_py_agent.agent.conversation.models import ObservationEvent
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.tests.support.conversation_fixtures import segment_paths
+from agent_py_agent.tests.support.directory_clock import wait_for_later_tick
 
 
 @pytest.fixture
@@ -147,6 +148,7 @@ def test_missing_archive_data_stays_partial_and_does_not_fabricate_zero(ledger_s
     _inject_limit(monkeypatch, store, 1)
     events = [store.model_usage.append_once(_request(thread, number)) for number in range(3)]
     directory = segments.archive_dir_for(store.model_usage._path(thread))
+    wait_for_later_tick(directory)
     if damage == "segment":
         segment_paths(directory)[1].unlink()
     else:

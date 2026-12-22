@@ -6,6 +6,7 @@ import pytest
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.gateway_parts import request_history as history
 from agent_py_agent.agent.gateway_parts.request_errors import GatewayHistoryPreparationPending
+from agent_py_agent.tests.support.directory_clock import wait_for_later_tick
 
 
 def test_more_than_replay_page_blocks_user_and_converges(tmp_path, monkeypatch):
@@ -113,6 +114,7 @@ def test_directory_mutation_restarts_discovery(tmp_path):
     (directory / 'one').write_text('')
     (directory / 'two').write_text('')
     legacy_repair_page(directory, 1)
+    wait_for_later_tick(directory)
     (directory / 'three').write_text('')
     entries, complete = legacy_repair_page(directory, 10)
     assert complete
