@@ -20,6 +20,8 @@ from .io import read_json_snapshot, validated_gateway_request_fingerprint
 _SCHEMA = "gateway_terminal_closeout_intent.v1"
 _ATTEMPTS_LOCK = Lock()
 _ACTIVE_ATTEMPTS = set()
+# 磁盘写不进的原结果先由本进程保管：恢复车道照常从 read_terminal_closeout 取到它并补交，结清后移走。
+_UNWRITTEN: dict = {}
 
 
 @contextmanager
@@ -181,8 +183,17 @@ def retain_terminal_closeout(paths, request, response, *, owner_epoch=None):
               "response": response, "response_sha256": _digest(response)}
     if owner_epoch is not None:
         record["owner_epoch"] = owner_epoch
-    _publish_once(paths, path, record)
+    try:
+        _publish_once(paths, path, record)
+    except OSError:
+        _UNWRITTEN[path] = record
+        raise
     return path
+
+
+# 函数用途: 这次执行的收尾已经结清（或不再需要），不再保管它没写进磁盘的原结果。
+def forget_unwritten_closeout(paths, request_id, attempt_id):
+    _UNWRITTEN.pop(_path(paths, request_id, attempt_id), None)
 
 
 def read_terminal_closeout(paths, request, *, include_owner_epoch=False):
@@ -190,9 +201,9 @@ def read_terminal_closeout(paths, request, *, include_owner_epoch=False):
     if not request_id or not attempt_id or type(epoch) is not int or epoch <= 0 or not owner:
         return None
     path = _path(paths, request_id, attempt_id)
-    if not path.exists():
-        return None
-    record = _read_snapshot(paths, path)
+    record = _UNWRITTEN.get(path)
+    if record is None and path.exists():
+        record = _read_snapshot(paths, path)
     if record is None:
         return None
     if (record.get("schema_version") != _SCHEMA
