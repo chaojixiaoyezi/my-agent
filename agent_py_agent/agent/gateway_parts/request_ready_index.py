@@ -1423,7 +1423,10 @@ class _RankedReadyPin:
 
 
 class PendingReadyRecheck:
-    """用固定大小的原件页补核尚未进入就绪索引的请求。"""
+    """用固定大小的原件页补核尚未进入就绪索引的请求。
+
+    每一步只按条数设限，不按时间：钉住核对没有续点，机器慢时按时间半途放弃等于每次从头再来，
+    所有人的消息都会停在队列里。读页在就绪工位上执行，不占派发线程。"""
 
     def __init__(self) -> None:
         self._cookie = ""
@@ -1434,7 +1437,7 @@ class PendingReadyRecheck:
         self._pins: dict[str, _RankedReadyPin] = {}
         self._pin_overflow = False
 
-    def step(self, inbox: Path, page: ReadySelection, *, now: float, deadline: float,
+    def step(self, inbox: Path, page: ReadySelection, *, now: float,
              include_pins: bool, moved: frozenset[str] = frozenset()) -> ReadySelection:
         from .request_worker import request_conversation_key
 
@@ -1456,7 +1459,7 @@ class PendingReadyRecheck:
         # 后台已核实当前目录代次且无待补条目时，直接沿权威索引放行，不在前台重扫大目录。
         if self._complete_stamp != stamp and not hints:
             try:
-                with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
+                with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
                     proof, = db.execute("""SELECT CASE
                         WHEN EXISTS (SELECT 1 FROM requests WHERE dirty=1) THEN 0
                         WHEN EXISTS (SELECT 1 FROM sweep WHERE id=1 AND complete=1 AND stamp=?) THEN 1
@@ -1472,15 +1475,15 @@ class PendingReadyRecheck:
                 proof = 0
 
         eof = self._complete_stamp == stamp or bool(proof) or bool(self._unvisited and not self._cookie)
-        if (not proof and time.monotonic() < deadline and not self._unvisited
+        if (not proof and not self._unvisited
                 and (self._cookie or self._scan_stamp != stamp or self._complete_stamp != stamp)):
             if not self._cookie:
-                self._scan_stamp = _ready_scan_start(inbox, stamp, deadline)
+                self._scan_stamp = _ready_scan_start(inbox, stamp, None)
                 self._pins.clear()
                 self._pin_overflow = False
             try:
                 found, cookie, eof = directory_page(inbox, self._cookie, limit=_READY_WRITE_BATCH_ENTRIES)
-                if not eof and len(found) < _READY_WRITE_BATCH_ENTRIES and time.monotonic() < deadline:
+                if not eof and len(found) < _READY_WRITE_BATCH_ENTRIES:
                     tail, cookie, eof = directory_page(inbox, cookie, limit=_READY_WRITE_BATCH_ENTRIES - len(found))
                     found += tail
             except OSError as exc:
@@ -1495,7 +1498,7 @@ class PendingReadyRecheck:
         known = {}
         if names:
             try:
-                with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
+                with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
                     known = dict(db.execute(
                         f"SELECT name, stamp FROM requests WHERE dirty=0 AND name IN ({','.join('?' for _ in names)})",
                         names,
@@ -1510,8 +1513,6 @@ class PendingReadyRecheck:
         unpublished = set()
         next_due = math.inf
         for name in names:
-            if time.monotonic() >= deadline:
-                break
             if name in chosen:
                 self._pins.pop(name, None)
                 visited.add(name)
@@ -1523,11 +1524,7 @@ class PendingReadyRecheck:
                     self._pins.pop(name, None)
                     visited.add(name)
                     continue
-                observed = _observe(inbox, path, current_stamp, deadline=deadline)
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    break
-                observed = None
+                observed = _observe(inbox, path, current_stamp)
             except _RETRYABLE:
                 _log.debug("Gateway pending ID recheck deferred for %s", name, exc_info=True)
                 observed = None
@@ -1568,7 +1565,7 @@ class PendingReadyRecheck:
         managed = False
         if covered and not stable:
             try:
-                with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
+                with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
                     managed = _managed_scan_covered(db, inbox, self._scan_stamp, eof_stamp)
             except _RETRYABLE:
                 managed = False
@@ -1584,15 +1581,12 @@ class PendingReadyRecheck:
             pending_conversations = conversations if not covered else set()
             if covered and conversations:
                 try:
-                    published = _rechecked_conversation_pins(inbox, conversations, deadline, require_clean=require_clean)
+                    published = _rechecked_conversation_pins(inbox, conversations, require_clean=require_clean)
                     earliest = {}
                     for row in (*self._pins.values(), *published):
                         conversation = row.pin.conversation
                         if conversation not in conversations:
                             continue
-                        if time.monotonic() >= deadline:
-                            pending_conversations = conversations
-                            break
                         name = row.order[2]
                         if projection_file_stamp(inbox / name) != row.stamp:
                             if name not in self._pins or self._pins[name] is row:
@@ -1629,10 +1623,10 @@ class PendingReadyRecheck:
                               next_due if math.isfinite(next_due) else None, pins=pins)
 
 
-def _rechecked_conversation_pins(inbox: Path, conversations: set[str], deadline: float, *,
+def _rechecked_conversation_pins(inbox: Path, conversations: set[str], *,
                                 require_clean: bool = False) -> tuple[_RankedReadyPin, ...]:
     values = ",".join("(?)" for _ in conversations)
-    with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
+    with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
         if require_clean:
             db.execute("BEGIN")
             if db.execute("SELECT 1 FROM requests WHERE dirty=1 LIMIT 1").fetchone() is not None:

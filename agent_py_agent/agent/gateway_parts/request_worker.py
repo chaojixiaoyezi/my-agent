@@ -1818,8 +1818,7 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
     if background:
         try:
             checked = scan_gate._ready_recheck.step(
-                paths.inbox, page, now=now, deadline=time.monotonic() + GATEWAY_DISPATCH_LOCK_WAIT_SECONDS,
-                include_pins=include_pins, moved=scan_gate.moved_names,
+                paths.inbox, page, now=now, include_pins=include_pins, moved=scan_gate.moved_names,
             )
         except (OSError, ValueError, SQLiteError) as exc:
             logging.getLogger(__name__).debug("Gateway pending IDs unavailable (%s): %s", type(exc).__name__, exc)
