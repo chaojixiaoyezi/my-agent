@@ -452,5 +452,6 @@ def test_guard_cannot_infer_not_sent_after_handoff_without_http_observer(store, 
         main._invoke_backend_generate(store, "echo", state)
     main.record_model_call_failed(state.ledger, state.call_id, caught.value)
     record = _assert_outcome(state, "error")
-    assert not record.error_code and main.MODEL_CALL_SUBMISSION_SKIPPED_EVENT not in record.events
+    # 原因码只如实写异常种类，不得写成"未发送"类的码。
+    assert record.error_code == "InterruptedError" and main.MODEL_CALL_SUBMISSION_SKIPPED_EVENT not in record.events
     assert store.sent == ["entered"] and not record.provider_attempt_count
