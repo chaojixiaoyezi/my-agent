@@ -101,7 +101,7 @@ def test_read_view_60_concurrent_owner_reads_scale_and_preserve_single_flight_an
             scope_active[0] -= 1
         return {"version": call_no}, "complete"
 
-    first, meta = view.read("scope-a", build_scope, owner="owner-a")
+    first, meta = view.read("scope-a", build_scope, owner="owner-a", first_wait_seconds=60.0)
     assert first is not None and first.data == {"version": 1} and meta["state"] == "ready"
     unsub = view.watch_complete_after("scope-a", first, woken.set)
     try:

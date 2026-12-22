@@ -120,6 +120,15 @@ class PurityRecorder:
         self._active = False
 
 
+@pytest.fixture(autouse=True)
+def _first_read_sees_its_build(monkeypatch):
+    """产品的首读只等 50 毫秒；这里多数用例问的是发布之后的事，机器停顿一下就会读到 initializing。
+
+    首读一直等到首个发布为止；专看“等不到就先答 initializing”的读取自己传产品的短期限。
+    """
+    monkeypatch.setitem(ReadView.read.__kwdefaults__, "first_wait_seconds", 60.0)
+
+
 @pytest.fixture
 def purity(monkeypatch):
     return PurityRecorder(monkeypatch)
@@ -146,7 +155,7 @@ def test_ready_then_stale_while_refresher_is_blocked(tmp_path):
     gate.set()
 
     def build():
-        gate.wait(10)
+        gate.wait()
         return dict(state), "complete"
 
     snap, meta = view.read("s", build, stamp=lambda: directory_stamp(marker))
@@ -154,10 +163,8 @@ def test_ready_then_stale_while_refresher_is_blocked(tmp_path):
     gate.clear()  # 刷新线程从此卡死
     state["value"] = 2
     (marker / "new").write_text("x")
-    started = time.monotonic()
+    # 刷新一直卡着、门没有开，读者照样拿得到结果；读者若在等刷新，这里就回不来。
     snap, meta = view.read("s", build, stamp=lambda: directory_stamp(marker))
-    elapsed = time.monotonic() - started
-    assert elapsed < 0.25, f"刷新卡死时读者等了 {elapsed:.3f}s"
     assert snap.data == {"value": 1} and meta["state"] == "stale"
     gate.set()
     assert _wait_until(lambda: view.read("s", build, stamp=lambda: directory_stamp(marker))[0].data == {"value": 2})
@@ -180,14 +187,14 @@ def test_blocked_refresher_latency_p99(tmp_path):
     assert samples[int(len(samples) * 0.99) - 1] <= 0.1, samples[-5:]
 
 
-def test_read_your_writes_only_for_the_writer(tmp_path):
+def test_read_your_writes_only_for_the_writer(tmp_path, monkeypatch):
     view = ReadView("ryw", refresh_interval_seconds=60.0)
     state = {"rows": ["a"]}
     gate = threading.Event()
     gate.set()
 
     def build():
-        gate.wait(10)
+        gate.wait()
         return list(state["rows"]), "complete"
 
     view.read("p\x1fs", build)
@@ -199,9 +206,11 @@ def test_read_your_writes_only_for_the_writer(tmp_path):
     gate.clear()
     state["rows"] = ["a", "b", "c"]
     view.note_write("p\x1f", writer="tui-1")
-    started = time.monotonic()
-    snap, meta = view.read("p\x1fs", build, reader="tui-2")
-    assert time.monotonic() - started < 0.25 and snap.data == ["a", "b"] and meta["state"] == "stale"
+    with monkeypatch.context() as patch:
+        # 写者的等待上限调到十分钟：非写者若也按写者的规矩等，这里就回不来。
+        patch.setattr(read_views, "READ_VIEW_WRITE_WAIT_SECONDS", 600.0)
+        snap, meta = view.read("p\x1fs", build, reader="tui-2")
+    assert snap.data == ["a", "b"] and meta["state"] == "stale"
     started = time.monotonic()
     snap, meta = view.read("p\x1fs", build, reader="tui-1")
     waited = time.monotonic() - started
@@ -288,9 +297,7 @@ def test_export_is_atomic_bounded_and_seeds_a_cold_restart(tmp_path, monkeypatch
     # 重启：新实例、刷新卡死，读者立刻拿到导出播种的旧快照。
     restarted = ReadView("exp", refresh_interval_seconds=60.0, export_dir=tmp_path)
     blocked = threading.Event()
-    started = time.monotonic()
-    snap, meta = restarted.read("scope-3", lambda: (blocked.wait(10), "complete"))
-    assert time.monotonic() - started < 0.25
+    snap, meta = restarted.read("scope-3", lambda: (blocked.wait(), "complete"))
     assert snap.data == {"i": 3} and meta["state"] == "stale" and meta["coverage"] == "complete"
     blocked.set()
 
@@ -301,13 +308,14 @@ def test_corrupt_or_foreign_export_is_ignored(tmp_path):
     path.parent.mkdir(parents=True)
     path.write_bytes(b"{not json")
     gate = threading.Event()
-    snap, meta = view.read("s", lambda: (gate.wait(10), "complete"))
+    short = read_views.READ_VIEW_FIRST_WAIT_SECONDS
+    snap, meta = view.read("s", lambda: (gate.wait(), "complete"), first_wait_seconds=short)
     assert snap is None and meta["state"] == "initializing"
     gate.set()
     other = ReadView("bad", refresh_interval_seconds=60.0, export_dir=tmp_path)
     path.write_text(json.dumps({"view": "bad", "scope": "other", "data": 1}))
     gate2 = threading.Event()
-    assert other.read("s", lambda: (gate2.wait(10), "complete"))[0] is None
+    assert other.read("s", lambda: (gate2.wait(), "complete"), first_wait_seconds=short)[0] is None
     gate2.set()
 
 
