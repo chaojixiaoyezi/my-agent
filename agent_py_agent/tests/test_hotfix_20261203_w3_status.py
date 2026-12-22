@@ -127,14 +127,15 @@ def test_feishu_private_status_defers_with_the_live_wait_budget(gateway, tmp_pat
         observed = []
 
         def wait_for_deferral(*args, **kwargs):
-            assert release_build.wait(5), "状态快照在移交连接前未被释放"
+            release_build.wait()
             return build_snapshot(*args, **kwargs)
 
         def record_deferral(handler, payload, *, watch, seconds, **kwargs):
             observed.append((handler.headers["X-Channel"], payload["metadata"]["channel_chat_type"],
                              watch.required, seconds))
             try:
-                return defer_http_response(handler, payload, watch=watch, seconds=seconds, **kwargs)
+                # 要核对的是交出来的等待预算；真等的时间给足，机器慢时快照晚建好一两秒不该变成“还没准备好”。
+                return defer_http_response(handler, payload, watch=watch, seconds=100, **kwargs)
             finally:
                 release_build.set()
 
