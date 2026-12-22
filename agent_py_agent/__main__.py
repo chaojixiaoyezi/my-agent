@@ -31,7 +31,7 @@ def _end_process(code: int) -> None:
         threading._shutdown()
         atexit._run_exitfuncs()
         sys.stdout.flush()
-        os._exit(code)
+        os._exit(code or 0)  # 没有返回值与 SystemExit(None) 一样算成功
     raise SystemExit(code)
 
 
