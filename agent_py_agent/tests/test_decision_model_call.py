@@ -4,7 +4,6 @@ from __future__ import annotations
 import contextvars
 import json
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
@@ -33,6 +32,7 @@ from agent_py_agent.agent.contracts.model_call_ledger import (
 )
 from agent_py_agent.agent.conversation import decision_model_call as service
 from agent_py_agent.agent.llm_scale import hot_path
+from agent_py_agent.tests.support.slice_clock import slice_clock
 from agent_py_agent.tests.test_decision_protocol import binding, questions, response
 
 
@@ -98,9 +98,15 @@ def metrics(monkeypatch):
     return rows
 
 
+@pytest.fixture(autouse=True)
+def call_clock(monkeypatch):
+    # 总期限按逻辑钟计：慢机器上一次假调用也可能超过 2 秒，那不是这些用例要问的；要试到期的用例自己推进。
+    return slice_clock(monkeypatch, service, bounded_call, gateway_request_limits)
+
+
 def _invoke(agent, backend, *, deadline=None, resource="resource", handle=None, request=None):
     return service.invoke_decision_model_call(agent, _params(), request or _request(), backend,
-        deadline=deadline if deadline is not None else time.monotonic() + 2,
+        deadline=deadline if deadline is not None else service.time.monotonic() + 2,
         resource_key=resource, interrupt_handle=handle)
 
 
@@ -186,7 +192,7 @@ def test_same_operation_and_digest_share_logical_call_but_not_physical_id():
     agent, backend, request = _agent(), _Backend(), _request()
     for _ in range(2):
         _invoke(agent, backend, request=request)
-        backend.threads[-1].join(2)
+        backend.threads[-1].join()
     first, second = agent._model_call_ledger.records()
     assert first.call_id != second.call_id
     assert first.metadata["logical_call_id"] == second.metadata["logical_call_id"]
@@ -208,23 +214,24 @@ def test_admission_rejection_never_calls_backend_or_counts_inflight(monkeypatch,
     assert agent._model_call_ledger._retained_calls == {}
 
 
-def test_timeout_keeps_worker_admission_and_ledger_until_late_http_and_actual_exit(metrics):
+def test_timeout_keeps_worker_admission_and_ledger_until_late_http_and_actual_exit(metrics, call_clock):
     entered, allow_http, late_http, allow_exit = (threading.Event() for _ in range(4))
 
     def operation(request, deadline):
         gateway_helpers._emit_provider_attempt({"attempt_id": "http", "status": "started"})
         entered.set()
-        assert allow_http.wait(3)
+        call_clock.now = max(call_clock.now, deadline)
+        allow_http.wait()
         gateway_helpers._emit_provider_attempt({"attempt_id": "http", "status": "response_opened", "http_status": 200})
         late_http.set()
-        assert allow_exit.wait(3)
+        allow_exit.wait()
         return _result(request)
 
     agent, backend = _agent(max_records=1), _Backend(operation)
     ledger = agent._model_call_ledger
     try:
         with pytest.raises(BoundedCallStillRunningError):
-            _invoke(agent, backend, deadline=time.monotonic() + 0.1)
+            _invoke(agent, backend, deadline=call_clock.now + 0.1)
         assert entered.is_set() and backend.threads[0].is_alive()
         call_id = ledger.records()[0].call_id
         assert ledger.records()[0].status == "timed_out"
@@ -242,7 +249,7 @@ def test_timeout_keeps_worker_admission_and_ledger_until_late_http_and_actual_ex
             ledger.finished(ModelCallFinishParams(f"normal-{index}", output_tokens=1))
         assert {record.call_id for record in ledger.records()} == {call_id, "normal-3"}
         allow_http.set()
-        assert late_http.wait(2)
+        late_http.wait()
         record = next(record for record in ledger.records() if record.call_id == call_id)
         assert record.status == "timed_out" and record.provider_attempts[0]["http_status"] == 200
         assert record.finished_at is None
@@ -251,8 +258,7 @@ def test_timeout_keeps_worker_admission_and_ledger_until_late_http_and_actual_ex
         allow_http.set()
         allow_exit.set()
         for thread in backend.threads:
-            thread.join(3)
-    assert not backend.threads[0].is_alive()
+            thread.join()
     assert hot_path._limiter().in_flight() == 0
     assert ledger._retained_calls == {}
     assert [record.call_id for record in ledger.records()] == ["normal-3"]
@@ -268,7 +274,7 @@ def test_external_cancel_wakes_caller_without_releasing_worker_or_parent_flags(m
 
     def operation(request, deadline):
         entered.set()
-        assert release.wait(3)
+        release.wait()
         return _result(request)
 
     agent, backend, handle = _agent(), _Backend(operation), InterruptHandle()
@@ -283,10 +289,10 @@ def test_external_cancel_wakes_caller_without_releasing_worker_or_parent_flags(m
     thread = threading.Thread(target=caller)
     thread.start()
     try:
-        assert entered.wait(2)
+        entered.wait()
         handle.cancel()
-        thread.join(2)
-        assert not thread.is_alive() and len(errors) == 1
+        thread.join()
+        assert len(errors) == 1
         assert isinstance(errors[0], InterruptedError)
         assert backend.threads[0].is_alive() and hot_path._limiter().in_flight() == 1
         assert not is_interrupted()
@@ -294,9 +300,9 @@ def test_external_cancel_wakes_caller_without_releasing_worker_or_parent_flags(m
         assert record.status == "failed" and record.error_code == "DECISION_CANCELLED"
     finally:
         release.set()
-        thread.join(3)
+        thread.join()
         for worker in backend.threads:
-            worker.join(3)
+            worker.join()
     assert agent._model_call_ledger._retained_calls == {}
     assert hot_path._limiter().in_flight() == 0
     assert len(metrics["calls"]) == 1 and metrics["calls"][0][3] is False
@@ -332,19 +338,14 @@ def test_provider_timeout_preserves_original_stage():
     assert record.status == "timed_out" and record.timeout_stage == "provider_declared"
 
 
-def test_late_caller_handoff_does_not_finish_an_on_time_worker_result(monkeypatch):
+def test_late_caller_handoff_does_not_finish_an_on_time_worker_result(monkeypatch, call_clock):
     original = service.call_with_deadline
-    worker_returned = threading.Event()
-    started = time.monotonic()
-    deadline = started + 0.05
-    # Linux CI 在原 worker 返回前就耗尽 50 ms；这里只在真实交接处推进逻辑时钟。
-    clock = SimpleNamespace(monotonic=lambda: deadline if worker_returned.is_set() else started)
-    for module in (service, bounded_call, gateway_request_limits):
-        monkeypatch.setattr(module, "time", clock)
+    deadline = call_clock.now + 0.05
 
     def delayed_handoff(*args, **kwargs):
+        # 原 worker 按时返回；只在真实交接处让期限到。
         result = original(*args, **kwargs)
-        worker_returned.set()
+        call_clock.now = deadline
         return result
 
     monkeypatch.setattr(service, "call_with_deadline", delayed_handoff)
@@ -433,7 +434,7 @@ def test_expired_deadline_records_timeout_without_provider_call():
     assert agent._model_call_ledger.records()[0].status == "timed_out"
 
 
-def test_caller_timeout_before_worker_retain_and_detail_pruning_never_sends(monkeypatch):
+def test_caller_timeout_before_worker_retain_and_detail_pruning_never_sends(monkeypatch, call_clock):
     agent, backend = _agent(max_records=1), _Backend()
     ledger = agent._model_call_ledger
     original_retain = ledger.retain_call
@@ -445,13 +446,14 @@ def test_caller_timeout_before_worker_retain_and_detail_pruning_never_sends(monk
         if threading.current_thread() is not caller_thread:
             worker.append(threading.current_thread())
             reached_retain.set()
-            assert release_retain.wait(3)
+            call_clock.now += 0.1
+            release_retain.wait()
         return original_retain(call_id)
 
     monkeypatch.setattr(ledger, "retain_call", delayed_worker_retain)
     try:
         with pytest.raises(BoundedCallStillRunningError):
-            _invoke(agent, backend, deadline=time.monotonic() + 0.1)
+            _invoke(agent, backend, deadline=call_clock.now + 0.1)
         assert reached_retain.is_set() and ledger._retained_calls == {}
         ledger.started(ModelCallStartedParams("next", "normal", "normal", 2))
         assert [record.call_id for record in ledger.records()] == ["next"]
@@ -460,7 +462,7 @@ def test_caller_timeout_before_worker_retain_and_detail_pruning_never_sends(monk
     finally:
         release_retain.set()
         for thread in worker:
-            thread.join(3)
+            thread.join()
     assert backend.calls == [] and ledger._retained_calls == {}
     assert retained_call.result[0] is False
     assert isinstance(retained_call.result[1], InterruptedError)
