@@ -9,11 +9,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import owner_retention, recovery
+from agent_py_agent.agent import owner_wake_discovery
+from agent_py_agent.agent.common import json_io
+from agent_py_agent.agent.gateway_parts import io as gateway_io
+from agent_py_agent.agent.gateway_parts import owner_retention, recovery, recovery_pending_index
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
-from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.io import readonly_sqlite, sqlite_pool
 from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 
@@ -60,10 +63,29 @@ def test_other_slice_defers_before_slow_fd_count_returns(tmp_path, monkeypatch, 
     for name in ("a-first", "b-next"):
         index.begin("terminal", name)
 
-    page, started, ended, outcomes = {}, {}, {}, {}
-    entered, released, attempts, errors = [], [], [], []
+    page, outcomes = {}, {}
+    entered, waiter_returned = threading.Event(), threading.Event()
+    samples, attempts, errors, order = [], [], [], []
     reserve, work_state = ledger.reserve, RecoveryPendingIndex.terminal_work_state
     waiter = "cursor" if holder == "facts" else "facts"
+    # CI's cursor checkpoint spends a separate 10 ms after the 200 ms page.
+    # Pay only the sampler's logical budget; machine scheduling cannot spend either slice.
+    start = time.monotonic()
+    local = threading.local()
+
+    def now():
+        return getattr(local, "now", start)
+
+    clock = SimpleNamespace(monotonic=now, time=time.time, time_ns=time.time_ns,
+                            monotonic_ns=time.monotonic_ns, sleep=time.sleep)
+    for module in (json_io, gateway_io, owner_retention, owner_wake_discovery,
+                   recovery, recovery_pending_index, readonly_sqlite):
+        monkeypatch.setattr(module, "time", clock)
+    monkeypatch.setattr(sqlite_pool, "_now", now)
+
+    def note_waiter_return():
+        order.append(("waiter_returned", now()))
+        waiter_returned.set()
 
     def observe(ticket, *args):
         assert ticket.ledger is ledger
@@ -73,21 +95,28 @@ def test_other_slice_defers_before_slow_fd_count_returns(tmp_path, monkeypatch, 
 
     def slow_count():
         assert ledger.sampling.locked() and not ledger.lock.locked()
-        entered.append(time.monotonic())
-        if len(entered) == 1:
-            time.sleep(0.45)
-        released.append(time.monotonic())
+        deadline = sqlite_pool._CHECKOUT_POLICY.fd_sample_deadline
+        assert deadline > now()
+        samples.append(deadline)
+        assert len(samples) == 1
+        entered.set()
+        waiter_returned.wait()
+        local.now = deadline
+        order.append(("sample_returns", now()))
         return [0, 1, 2]
 
     def facts():
         try:
             if holder == "cursor":
-                _wait_for_sample(entered)
-            started["facts"] = time.monotonic()
+                assert entered.wait(3)
             outcomes["facts"] = verify()
-            ended["facts"] = time.monotonic()
+            if waiter == "facts":
+                note_waiter_return()
         except BaseException as error:
             errors.append(error)
+        finally:
+            if waiter == "facts":
+                waiter_returned.set()
 
     # 只在真实游标读的入口制造过期样本。候选读取和确认写入不注入竞争。
     worker = threading.Thread(target=facts)
@@ -96,32 +125,32 @@ def test_other_slice_defers_before_slow_fd_count_returns(tmp_path, monkeypatch, 
         ledger.fd_sample = None
         if owner != "local/main":
             # 仍在有效期，但距软限很近，必须按请求时刻发起第二次校准。
-            ledger.fd_sample = (time.monotonic() - 0.01, 99_930, ledger.live_fd)
+            ledger.fd_sample = (now() - 0.01, 99_930, ledger.live_fd)
         monkeypatch.setattr(ledger, "reserve", observe)
         monkeypatch.setattr(sqlite_pool, "_open_fds", slow_count)
         worker.start()
         if holder == "facts":
-            _wait_for_sample(entered)
+            assert entered.wait(3)
         return work_state(current)
 
     monkeypatch.setattr(RecoveryPendingIndex, "terminal_work_state", at_cursor)
-    started["cursor"] = time.monotonic()
     try:
         result = recovery.repair_gateway_terminal_projections(
             paths, agent=None, limit=1, slice_ms=200, page_report=page,
         )
-        ended["cursor"] = time.monotonic()
+        if waiter == "cursor":
+            note_waiter_return()
     finally:
+        waiter_returned.set()
         if worker.ident is not None:
             worker.join(5)
     assert not worker.is_alive() and not errors, errors
-    elapsed = {key: round((ended[key] - started[key]) * 1000, 2) for key in ended}
-    elapsed["end_gap"] = round(abs(ended["cursor"] - ended["facts"]) * 1000, 2)
     assert {row[0] for row in attempts} == {home / "runtime.db", index.path}
-    assert entered[0] <= ended[waiter] < released[0], elapsed
-    assert elapsed[waiter] < (200 if waiter == "cursor" else owner_retention.STORAGE_LANE_SLICE_MS), elapsed
+    holder_budget_ms = 200 if holder == "cursor" else owner_retention.STORAGE_LANE_SLICE_MS
+    assert samples == [start + holder_budget_ms / 1000]
+    assert order == [("waiter_returned", start), ("sample_returns", samples[0])]
     assert [row[1:] for row in attempts] == [("fd_sampling_busy", ""), ("fd_sampling_deadline", "")]
-    assert len(entered) == 1 and not ledger.sampling.locked() and not ledger.waiters
+    assert not ledger.sampling.locked() and not ledger.waiters
     assert not outcomes["facts"] and not kept
     assert result == (0, []) and page["selected"] == 1 and page["scan_pending"]
     cursor = paths.root / "projection_state" / "terminal_cursor.json"
