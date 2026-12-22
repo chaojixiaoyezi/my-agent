@@ -12,11 +12,14 @@ import json
 import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent.backends import gateway_helpers, http
 from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
 from agent_py_agent.tests.test_session_task_real_chain import (
     RealChain,
@@ -95,6 +98,17 @@ def _chain(tmp_path, monkeypatch, setup: _Setup) -> tuple[RealChain, _DeferralWi
     chain = RealChain(agent, _ready_gateway_paths(agent), wire, {}, scheduler=None)
     chain.open_session("A")
     return chain, wire
+
+
+@pytest.fixture(autouse=True)
+def _retire_chain_sqlite(tmp_path):
+    yield
+    # macOS 串跑时后一个用例起步已占 96 个缓存连接；只关闭这个前置夹具的库。
+    owned = {path for path in map(Path, sqlite_pool.held_connections_by_db()) if path.is_relative_to(tmp_path)}
+    for path in sorted(owned):
+        sqlite_pool.invalidate(path)
+        retire_idle_runtime_connections(path)
+    assert not owned.intersection(map(Path, sqlite_pool.held_connections_by_db()))
 
 
 _OWNERS = {
