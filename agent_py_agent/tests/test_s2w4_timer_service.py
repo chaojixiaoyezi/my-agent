@@ -86,6 +86,24 @@ def test_wall_clock_jump_during_wait_is_resampled(monkeypatch, jump):
         timer.stop(0.5)
 
 
+def test_wall_clock_set_back_between_samples_neither_fires_early_nor_loses_the_deadline(monkeypatch):
+    offset = [0.0]
+    monkeypatch.setattr(module, "time", SimpleNamespace(time=lambda: time.time() + offset[0], monotonic=time.monotonic))
+    timer = TimerService(resample_seconds=30)
+    event = threading.Event()
+    timer.bind("maintenance", event)
+    due = module.time.time() + 0.1
+    timer.schedule(("a", "maintenance"), due)
+    offset[0] = -0.3  # less than the jump the next sample would correct, and that sample is 30 seconds away
+    timer.start()
+    try:
+        assert event.wait(10)
+        assert module.time.time() >= due
+        assert timer.snapshot()["live_keys"] == 0
+    finally:
+        timer.stop(0.5)
+
+
 def test_stop_interrupts_long_wait_and_callback_is_outside_lock():
     timer = TimerService(resample_seconds=30)
     calls = []

@@ -10,7 +10,7 @@ from contextvars import Context
 from ..common.keyed_heap import KeyedHeap
 from ..concurrency.daemon_executor import RUNTIME_DEADLINES, DeferredCall
 
-# 墙钟与单调时钟的偏移跨过此不变量边界时，只校准下一次单调唤醒，墙钟排序不变。
+# 墙钟与单调时钟的偏移变化超过这个秒数才记作一次墙钟跳变，只供诊断；校准不看它。
 TIMER_WALL_CLOCK_JUMP_SECONDS = 1.0
 
 
@@ -121,14 +121,13 @@ class TimerService:
             }
 
     def _resample_locked(self, now: float) -> None:
-        if now < self._sample_at:
-            return
+        # 每次醒来都重取偏移：两次定期采样之间墙钟被拨回时，提前的唤醒只重排，不消费原期限。
         offset = time.time() - now
         drift = offset - self._offset
+        self._offset = offset
         self._sample_at = now + self.resample_seconds
         if abs(drift) > TIMER_WALL_CLOCK_JUMP_SECONDS:
             self._last_drift = drift
-            self._offset = offset
 
     def _take_due_locked(self, now: float, *, limit=None) -> list:
         ready = []
