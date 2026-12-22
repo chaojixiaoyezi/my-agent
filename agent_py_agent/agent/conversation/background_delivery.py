@@ -82,29 +82,6 @@ def record_background_response(
     request: BackgroundDeliveryRequest,
     delivery_context: DeliveryContext,
     internal_content: str,
-    **options,
-) -> BackgroundDeliveryCommit:
-    from ..scheduler.notice_reach import pay_frozen_debt
-
-    frozen = options.get("frozen_retry")
-    paid = pay_frozen_debt(delivery.agent, frozen, delivery.channels)
-    if frozen is not None and frozen.monitor_owed and frozen.monitor_owed["local"]:
-        # 只留档的回复因为欠账才冻结；原轮按中断结清后查不到它的通知方式，不能变成对外发送。
-        options["local_transcript_only"] = True
-    commit = _record_background_response(delivery, request, delivery_context, internal_content, **options)
-    return commit if paid else replace(commit, monitor_owed=True, outbox_frozen=True)
-
-
-# LLM: canonical 记录与外部投递是两条独立事实：正文归属看路线归属（声明级），外发成功与否只看回执。
-# 未送达但有外发义务的正文必须整封冻结在唤醒上重投，不能在无记录的情况下确认唤醒；
-# frozen_retry 非空表示这是重投：整封 envelope（正文/附件/过程/metadata）都来自冻结载荷。
-# 已外发的冻结回执只补canonical，不受新准入否决而再次外发；未外发事件仍须原generation与开始CAS。
-# 函数用途: 委派仅内部留档，普通及多线通知沿原sender和外发门提交；多线失败只重投欠账目标。
-def _record_background_response(
-    delivery: BackgroundDeliveryDependencies,
-    request: BackgroundDeliveryRequest,
-    delivery_context: DeliveryContext,
-    internal_content: str,
     *,
     public_receipt: dict[str, object] | None = None,
     delivery_artifacts: tuple[dict[str, object], ...] = (),
@@ -119,24 +96,47 @@ def _record_background_response(
     tool_call_count: int | None = None,
     goal_slice_facts: dict[str, object] | None = None,
 ) -> BackgroundDeliveryCommit:
+    from ..scheduler.notice_reach import pay_frozen_debt
+
+    paid = pay_frozen_debt(delivery.agent, frozen_retry, delivery.channels)
+    if frozen_retry is not None and frozen_retry.monitor_owed and frozen_retry.monitor_owed["local"]:
+        # 只留档的回复因为欠账才冻结；原轮按中断结清后查不到它的通知方式，不能变成对外发送。
+        local_transcript_only = True
+    commit = _record_background_response(delivery, request, delivery_context, internal_content, dict(
+        public_receipt=public_receipt, delivery_artifacts=delivery_artifacts,
+        operation_verification=operation_verification, assistant_commentaries=assistant_commentaries,
+        display_snapshot=display_snapshot, deliver=deliver, delivery_reason=delivery_reason,
+        route_supports_transcript=route_supports_transcript, frozen_retry=frozen_retry,
+        local_transcript_only=local_transcript_only, tool_call_count=tool_call_count,
+        goal_slice_facts=goal_slice_facts))
+    return commit if paid else replace(commit, monitor_owed=True, outbox_frozen=True)
+
+
+# LLM: canonical 记录与外部投递是两条独立事实：正文归属看路线归属（声明级），外发成功与否只看回执。
+# 未送达但有外发义务的正文必须整封冻结在唤醒上重投，不能在无记录的情况下确认唤醒；
+# frozen_retry 非空表示这是重投：整封 envelope（正文/附件/过程/metadata）都来自冻结载荷。
+# 已外发的冻结回执只补canonical，不受新准入否决而再次外发；未外发事件仍须原generation与开始CAS。
+# 函数用途: 委派仅内部留档，普通及多线通知沿原sender和外发门提交；多线失败只重投欠账目标。
+def _record_background_response(
+    delivery: BackgroundDeliveryDependencies,
+    request: BackgroundDeliveryRequest,
+    delivery_context: DeliveryContext,
+    internal_content: str,
+    options: dict[str, object],
+) -> BackgroundDeliveryCommit:
     sink = attached_publication_sink(request)
     try:
         # 内部协议仍交给真实 DeliveryService 做主动消息抑制，但普通 transcript/report
         # 只能保存用户投影，否则下一轮 compact 和 owner-local 搜索会被机器协议污染。
         if (internal := _record_delegated_internal_response(
-            delivery, request, delivery_context, internal_content, delivery_artifacts=delivery_artifacts,
-            assistant_commentaries=assistant_commentaries, display_snapshot=display_snapshot, frozen_retry=frozen_retry,
-            operation_verification=operation_verification, tool_call_count=tool_call_count,
+            delivery, request, delivery_context, internal_content, delivery_artifacts=options["delivery_artifacts"],
+            assistant_commentaries=options["assistant_commentaries"], display_snapshot=options["display_snapshot"],
+            frozen_retry=options["frozen_retry"], operation_verification=options["operation_verification"],
+            tool_call_count=options["tool_call_count"],
         )) is not None:
             return internal
         from ..scheduler.alert_delivery import record_alert_delivery
 
-        options = dict(public_receipt=public_receipt, delivery_artifacts=delivery_artifacts,
-            operation_verification=operation_verification, assistant_commentaries=assistant_commentaries,
-            display_snapshot=display_snapshot, deliver=deliver, delivery_reason=delivery_reason,
-            route_supports_transcript=route_supports_transcript, frozen_retry=frozen_retry,
-            local_transcript_only=local_transcript_only, tool_call_count=tool_call_count,
-            goal_slice_facts=goal_slice_facts)
         multi = record_alert_delivery(delivery, request, delivery_context, internal_content,
             record_one=_record_background_owner_response, options=options.copy())
         if multi is not None:

@@ -5801,7 +5801,8 @@ def _claim_scheduler_wake(
     return _WakeClaimState(claim=result.claim, heartbeat=heartbeat)
 
 
-# 只有"本轮已终态、同一 wake 仍冻结着待外发结果、监控未删除"才走单独重投；其余 stale 照旧结案。
+# 只有"本轮已终态、同一 wake 仍冻结着待外发结果或欠着的转告、监控未删除"才走单独重投；其余 stale 照旧结案。
+# 账本被占用、一时读不出时把错误交给上层，原 wake 留到下次再试，不当成"没有要送的"。
 # 函数用途: 判断定时唤醒是否只剩冻结外发待重投。
 def _scheduled_delivery_pending(scheduler, signal) -> bool:
     from ..scheduler import watchdog
@@ -5815,7 +5816,7 @@ def _scheduled_delivery_pending(scheduler, signal) -> bool:
     repository = scheduler.scheduler_service.repository
     try:
         job = repository.get_job(job_id, include_deleted=True) if job_id else None
-    except (OSError, ValueError, KeyError, LookupError):
+    except (ValueError, KeyError, LookupError):
         return False
     if not isinstance(job, dict) or job.get('status') == 'deleted' or signal.root_task_id in (job.get('delivery_final') or {}):
         return False
@@ -5824,8 +5825,9 @@ def _scheduled_delivery_pending(scheduler, signal) -> bool:
     if (not run or run.get('job_id') != job_id or run.get('wake_signal_id') != signal.wake_signal_id
             or run.get('thread_id') != signal.thread_id):
         return False
+    # 还欠着的转告是已经答应的账，不受本轮时限约束；迟到的正文仍由提交处按时限抑制。
     # 已发回执只允许补 canonical，不允许再向渠道发送。
-    if not watchdog.budget_blocks_effect(run, time.time(), kind='delivery'):
+    if cached.get('monitor_owed') or not watchdog.budget_blocks_effect(run, time.time(), kind='delivery'):
         return True
     from ..scheduler.alert_delivery import budget_delivery_sent
 
