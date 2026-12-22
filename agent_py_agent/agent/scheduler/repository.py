@@ -3882,6 +3882,9 @@ class _SchedulerStoreSupport:
                 cause = exc.__cause__
                 if isinstance(cause, BlockingIOError):
                     _check_scheduler_write_budget(deadline)
+                if (deadline is None and prepared_due is not None and _due_projection_contended(exc)
+                        and self._published_due_covers(prepared_due)):
+                    return
                 if deadline is None or not _sqlite_lock_contended(cause):
                     raise
                 raise SchedulerStoreBusyError(
@@ -3890,6 +3893,18 @@ class _SchedulerStoreSupport:
                     details={"lock_kind": "due_projection_sqlite", "effect_outcome": "not_started",
                              "next_action": "保留原调度续点，待全局到期索引写锁释放后重试。"},
                 ) from exc
+
+    # LLM: 索引只负责叫醒，执行前总按主账重新核对（与 _write_queued_claim_unlocked 的覆盖口径相同）：已发表的提示不晚于新的
+    #   到期时间就不会漏醒，主账照写；提示到点后，到期车道按主账重算并补上索引。没有提示、提示更晚或读不到时不算覆盖。
+    #   只用于正在执行的轮次（没有调度拍期限）：拍内写入仍按原样推迟，下一拍重试，不丢。
+    # 函数用途: 索引正忙写不进时，判断留着旧提示是否仍能按时叫醒本户。
+    def _published_due_covers(self, next_due: float) -> bool:
+        try:
+            published = self.due_index.owner_due_projection(
+                self.due_owner, deadline=time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0)
+        except SchedulerDueIndexError:  # keep: 读不到旧提示就证明不了覆盖，调用方照原样报告这次写入被拒绝
+            return False
+        return published is not None and (next_due <= 0 or 0 < published[0] <= next_due)
 
     # LLM: 只读遍历本代不可变账本，坏行仍隔离披露；不修改来源或提供运行终态证明。
     # 函数用途: 汇总当前owner计划和run的损坏诊断。
