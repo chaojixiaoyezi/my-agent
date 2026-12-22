@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 import time
 from contextlib import ExitStack, closing
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -48,6 +50,8 @@ from agent_py_agent.agent.gateway_parts.terminal_closeout_intent import (
     retain_terminal_closeout,
     terminal_closeout_attempt,
 )
+from agent_py_agent.agent.io import sqlite_pool
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.gateway_loops import LoopErrorBackoff
 from agent_py_agent.tests.test_local_store_gateway_recovery import (
@@ -100,10 +104,18 @@ def clock(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _fresh_indexes():
+def _fresh_indexes(tmp_path):
+    roots = tmp_path, Path(os.environ["MY_AGENT_HOME"])
     due._INDEXES.clear()
     yield
     due._INDEXES.clear()
+    # Mac 同进程前测留下 81 个库的 96 个缓存连接；只退役本案自己的临时库。
+    owned = {path for path in map(Path, sqlite_pool.held_connections_by_db())
+             if any(path.is_relative_to(root) for root in roots)}
+    for path in sorted(owned):
+        sqlite_pool.invalidate(path)
+        retire_idle_runtime_connections(path)
+    assert not owned.intersection(map(Path, sqlite_pool.held_connections_by_db()))
 
 
 def _stub_dispatcher(agent, paths):
