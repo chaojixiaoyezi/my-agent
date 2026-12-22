@@ -4,7 +4,7 @@
    wakes on time like local/main.
 2. A user's new foreground input (TUI and Feishu) tries the route again after a transient window or a passed
    quota reset, instead of being rejected with zero attempts.
-3. A provider window never writes a durable curator denial; urgent curator work runs at the next visit.
+3. A provider window never writes a durable curator denial; recovered urgent work waits at most one day-end visit.
 
 Synthetic owners, temporary homes and a loopback provider only.
 """
@@ -306,9 +306,8 @@ def test_transient_window_never_freezes_urgent_curator_work(tmp_path, monkeypatc
         feishu.config.memory_curator_model_profile = f"shared:{profile}"
         monkeypatch.setattr(backends, "get_backend", lambda *a, **k: fake)
         monkeypatch.setattr(core, "get_backend", lambda *a, **k: fake)
-        thread, message = _curator_note(feishu, "ou_cur_case", "feishu", fake.now)
-        fake.result = _valid_output(thread.thread_id, message.message_id, message.content)
-        _curator_note(local, "main", "tui", fake.now)
+        feishu_note = _curator_note(feishu, "ou_cur_case", "feishu", fake.now)
+        local_note = _curator_note(local, "main", "tui", fake.now)
 
         # A local/main background wake hits one 503: a 30 s shared window opens.
         store = local.conversation_store
@@ -343,19 +342,32 @@ def test_transient_window_never_freezes_urgent_curator_work(tmp_path, monkeypatc
         assert [args[:2] for args in deferred] == [("owner", "ticket")] * 2
         assert len(fake.calls) == 1
 
-        # The shared probe succeeds once the window is due; the next visit runs the urgent work.
+        # The shared probe releases both owners without a durable retry.
         fake.now += 25.0
         fake.failing = False
         scheduler.ready_thread_ids(now=fake.now)
         assert not availability.outages_pending()
         fake.now += 30.0
-        assert supervisor._curator_has_pending_reason(feishu)
-        assert discovery.curator_work_is_due(feishu.home_paths.owner_home_dir,
-                                             feishu.memory_curator.state_store.load(),
-                                             curator_config=feishu.memory_curator._effective_config())
-        supervisor._safe_run_curator(feishu, "feishu/user/ou_cur_case")
-        state = feishu.memory_curator.state_store.load()
-        assert state.processed_count == 1 and not state.pending_reasons and not state.dispatch_retry
+        for agent, label, (thread, message) in ((feishu, "feishu/user/ou_cur_case", feishu_note),
+                                               (local, "local/main", local_note)):
+            fake.result = _valid_output(thread.thread_id, message.message_id, message.content)
+            curator = agent.memory_curator
+            assert supervisor._curator_has_pending_reason(agent)
+            assert discovery.curator_work_is_due(agent.home_paths.owner_home_dir, curator.state_store.load(),
+                                                 curator_config=curator._effective_config())
+            result = supervisor._safe_run_curator(agent, label)
+            if result.reason == "daily_finalize":
+                # One day-end turn may precede pre_compact; it must not consume the request or defer it.
+                state = curator.state_store.load()
+                assert result.status == "succeeded" and state.pending_reasons == ["pre_compact"] and not state.dispatch_retry
+                gateway_loops._record_quiet_curator(supervisor, agent, ("owner", "ticket"), result)
+                assert len(deferred) == 2
+                assert supervisor._curator_has_pending_reason(agent)
+                result = supervisor._safe_run_curator(agent, label)  # no clock advance
+            assert (result.status, result.reason) == ("succeeded", "pre_compact")
+            state = curator.state_store.load()
+            assert state.per_thread_cursors[thread.thread_id] == message.message_id
+            assert state.processed_count == 1 and not state.pending_reasons and not state.dispatch_retry
     finally:
         local.tools.close_mcp_clients()
         feishu.tools.close_mcp_clients()
