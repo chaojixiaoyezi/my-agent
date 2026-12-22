@@ -867,6 +867,18 @@ def _turn_tool_notices(
     return tuple(notice for notice in rows if notice.notice_id not in seen)
 
 
+def _queue_tool_policy_reset_notice(agent, store, thread_id) -> None:
+    """管理员的审批文件坏了、已按最严的一档换新时，在他下一次说话的会话里告诉他一次。"""
+    if not approval_mode.is_permission_admin(agent.home_paths):
+        return
+    kept_as = approval_mode.take_damaged_tool_policy_copy(agent.home_paths)
+    if kept_as:
+        queue_host_notice(store, thread_id, host_notice(
+            "tool_policy", "reset_to_ask",
+            f"你的工具审批设置文件坏了，已经另存为 {kept_as}；现在按最严的“每次询问”处理，"
+            "以前关掉的工具名单也没有了。要改回来，请重新设置权限模式。"))
+
+
 def _queue_records_lost_notice(agent, store, thread_id) -> None:
     """坏掉的运行记录换成新账以后，在这个人下一次说话的会话里告诉他一次。"""
     repo = agent.subagents.runtime_db
@@ -889,6 +901,7 @@ def _publish_gateway_host_notices(
         store = getattr(context.agent, "conversation_store", None)
         if store is not None and conversation.thread_id:
             _queue_records_lost_notice(context.agent, store, conversation.thread_id)
+            _queue_tool_policy_reset_notice(context.agent, store, conversation.thread_id)
         notices = pending_host_notices(store, conversation.thread_id) if store is not None and conversation.thread_id else ()
     if notices and isinstance(context.on_chunk, BufferedChunkStreamWriter):
         write_host_notice_events(context.on_chunk, notices)

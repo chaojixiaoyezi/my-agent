@@ -203,7 +203,12 @@ __all__ = [
 # 也会被判成 WorkspaceOnly（真机实测）。这条对 TUI 与完整 Agent 两条入口必须一致。
 # 函数用途: 读取 owner 持久化权限模式并应用到 config，供工作目录校验使用。
 def config_with_owner_permission_mode(config):
-    from ..agent.user_space.approval_mode import permission_config
+    from ..agent.settings.owner_permission_config import DamagedToolPolicyError
+    from ..agent.user_space.approval_mode import (
+        is_permission_admin,
+        permission_config,
+        reset_damaged_tool_policy,
+    )
     from ..agent.user_space.home_layout import home_paths
     from ..agent.user_space.home_root import configured_home_root
     from ..agent.user_space.owner_resolver import (
@@ -214,4 +219,11 @@ def config_with_owner_permission_mode(config):
 
     base_home = home_paths(configured_home_root(config))
     owner = resolve_owner_home(base_home.root, owner_identity_from_config(config))
-    return permission_config(config, home_paths_with_owner(base_home, owner))
+    home = home_paths_with_owner(base_home, owner)
+    try:
+        return permission_config(config, home)
+    except DamagedToolPolicyError:
+        if not is_permission_admin(home):
+            raise
+        reset_damaged_tool_policy(home)
+    return permission_config(config, home)

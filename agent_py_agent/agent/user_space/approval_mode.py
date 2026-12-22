@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 
@@ -16,10 +17,14 @@ from ..contracts.tool_approval import (
 from ..settings.owner_permission_config import (
     APPROVAL_MODES,
     ApprovalModeError,
+    DamagedToolPolicyError,
+    default_tool_policy_payload,
     read_owner_tool_policy,
 )
 from ..settings.owner_permission_config import permission_config as permission_config
 from .operation_grants import owner_operation_granted
+
+_LOGGER = logging.getLogger(__name__)
 
 
 # LLM: 每个工具边界读取唯一 owner 策略，现有会话与子代理无需重建；不得缓存成另一份授权事实。
@@ -83,6 +88,43 @@ def autonomous_tool_decision(agent: object, request: ToolApprovalRequest) -> Too
     except (OSError, ValueError):
         return ToolApprovalDecision(request.permission_id, "unavailable")
     return None
+
+
+def reset_damaged_tool_policy(home: object) -> None:
+    """本机管理员的审批文件坏了，谁也读不出原来的设置：坏文件另存，换成最严的“每次询问”，绝不放宽。
+
+    只给管理员自己的入口用，否则服务启动不了，所有人都没有服务。其他用户的坏文件不动，他们的请求照旧拒绝并说明。
+    先留副本再原子覆盖：中途断电也不会变成“没有文件”，那会退回可能更宽的部署默认。
+    """
+    from .group_authorization_context import group_policy_write_lock
+
+    path = Path(home.owner_tool_policy_json)
+    with group_policy_write_lock(home):
+        try:
+            read_owner_tool_policy(home)  # 另一个入口可能刚刚换好
+        except DamagedToolPolicyError:
+            kept = path.with_name(f"{path.name}.damaged-{time.time_ns()}")
+            kept.touch(mode=0o600)
+            kept.write_bytes(path.read_bytes())
+            write_json_file_atomic_unlocked(path, {
+                **default_tool_policy_payload(), "permission_mode": "ask", "permission_mode_updated_at": time.time(),
+                "damaged_copy": kept.name,
+            })
+            path.chmod(0o600)
+            _LOGGER.warning("OWNER_TOOL_POLICY_RESET kept_as=%s mode=ask 工具审批文件坏了，已另存并改为每次询问", kept.name)
+
+
+def take_damaged_tool_policy_copy(home: object) -> str:
+    """换过审批文件、还没告诉本人时，返回另存的文件名并记为已告诉。"""
+    from .group_authorization_context import group_policy_write_lock
+
+    if "damaged_copy" not in read_owner_tool_policy(home):
+        return ""
+    with group_policy_write_lock(home):
+        data = read_owner_tool_policy(home)
+        kept = data.pop("damaged_copy", "")
+        write_json_file_atomic_unlocked(Path(home.owner_tool_policy_json), data)
+    return kept
 
 
 # LLM: set 核目标与授权宿主准确 owner/root/path 一致，再消费目标群租约并复用原策略锁；get/本机管理员边界保持。
