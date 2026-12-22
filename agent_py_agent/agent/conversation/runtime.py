@@ -5816,7 +5816,7 @@ def _scheduled_delivery_pending(scheduler, signal) -> bool:
     repository = scheduler.scheduler_service.repository
     try:
         job = repository.get_job(job_id, include_deleted=True) if job_id else None
-    except (ValueError, KeyError, LookupError):
+    except (ValueError, KeyError, LookupError):  # keep: the monitor is gone or its record cannot be parsed; this wake is closed as stale, as before
         return False
     if not isinstance(job, dict) or job.get('status') == 'deleted' or signal.root_task_id in (job.get('delivery_final') or {}):
         return False
