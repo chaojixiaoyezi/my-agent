@@ -22,6 +22,7 @@ from ..backends.errors import (
     ProviderResponseError,
     ProviderTimeoutError,
     ProviderUsageLimitError,
+    model_call_not_sent,
     provider_error_http_status,
 )
 from ..backends.gateway_helpers import provider_attempt_observer
@@ -1730,7 +1731,14 @@ class _ParkedModelCall:
             set_fence = getattr(self.state.liveness, "set_stop_fence", None)
             if callable(set_fence):
                 set_fence(self.wake, self.deadline, fence_output=self.fence_output)
-            self.start_worker()
+            try:
+                self.start_worker()
+            except (RuntimeError, MemoryError) as exc:
+                if not self.worker.proven_not_started():
+                    raise
+                # 系统此刻不给新线程（进程数或内存到顶）：请求没有发出，也不会再有结果送来。把这件事作为本次调用的结果交出去，
+                #   走原有的瞬时失败续跑；只抛出的话续片会一直等这个结果，这个会话从此不再回答。
+                self.results.put(_BackendGenerateResult(exc=model_call_not_sent(exc)))
 
     def notify_when_ready(self, callback) -> None:
         self.wake.notify_when_cancelled(callback)

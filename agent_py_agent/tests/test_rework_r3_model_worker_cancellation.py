@@ -2,7 +2,7 @@
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event, current_thread
+from threading import Event, Thread, current_thread
 from types import SimpleNamespace
 
 import pytest
@@ -340,6 +340,54 @@ def test_gateway_model_continuation_releases_only_the_parent_worker(tmp_path, mo
             future.result(5)
         assert continuations.drain().result(5) is None
     assert not _retentions(ledger, "guard-call") and len(physical_calls) == 1
+
+
+# 12-22：一条命令把进程数占满时，系统 20 秒不给网关新线程。此刻正要发模型请求的会话以前永远停在 processing，之后的消息
+#   都并进这个不会再动的回合，只有重启网关才恢复。没有发出的请求必须以可重试的失败结束等待，主调用与摘要调用相同。
+@pytest.mark.parametrize("kind", ["main", "summary"])
+def test_a_model_call_that_got_no_thread_ends_the_wait_as_a_temporary_failure(tmp_path, monkeypatch, kind):
+    from agent_py_agent.agent.backends.errors import ProviderTransientError
+    from agent_py_agent.agent.concurrency.work_item_pool import WorkItemPool
+    from agent_py_agent.agent.conversation import auxiliary_model_call as auxiliary
+    from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
+    from agent_py_agent.agent.gateway_parts.request_continuation import GatewayRequestContinuations
+
+    module = generation if kind == "main" else auxiliary
+    monkeypatch.setattr(module, "MODEL_CALL_POOL", WorkItemPool("no-thread-left", max_threads=2))
+    start_thread, refused, sent = Thread.start, [], []
+
+    def start(thread):
+        if thread.name.startswith("no-thread-left"):
+            refused.append(thread.name)
+            raise RuntimeError("can't start new thread")
+        start_thread(thread)
+
+    monkeypatch.setattr(Thread, "start", start)
+    monkeypatch.setattr(generation, "_generate_backend_response", lambda *_args: sent.append("main"))
+    ledger = ModelCallLedger()
+    _started_call(ledger, "guard-call")
+    path = tmp_path / "gateway/requests/processing/request.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"id": "request", "request_id": "request", "status": "processing",
+                                "execution_attempt_id": "attempt", "lease_epoch": 7, "lease_owner": "worker"}))
+    claim = GatewayClaim(path, "request", "attempt", 7, "worker")
+    with gateway_turn_transition(gateway_paths_from_root(path.parent.parent.parent), claim.request_id):
+        pass
+
+    def steps():
+        if kind == "main":
+            return (yield from generation._generate_through_wall_guard_steps(_guard_request(), _guard_state(ledger), force_park=True))
+        return (yield from auxiliary.park_auxiliary_call_steps("guard-call", lambda: sent.append("summary")))
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        continuations = GatewayRequestContinuations(executor)
+        future = continuations.submit(claim, steps)
+        with pytest.raises(ProviderTransientError, match="can't start new thread"):
+            future.result(10)
+        assert continuations.drain().result(5) is None
+    assert refused and not sent and not _retentions(ledger, "guard-call")
 
 
 def test_rejected_gateway_model_executor_leaves_no_active_continuation(tmp_path):

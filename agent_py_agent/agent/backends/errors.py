@@ -196,6 +196,13 @@ class ProviderQueueTimeoutError(ProviderTransientError):
     error_code = "PROVIDER_QUEUE_TIMEOUT"
 
 
+# 函数用途: 本机起不来线程、模型请求确认没有发出时的可重试错误，与运输槽已满同类。
+def model_call_not_sent(cause: BaseException) -> ProviderQueueTimeoutError:
+    error = ProviderQueueTimeoutError(f"本机暂时不能新开线程（{cause}），模型请求没有发出；此前工具不会重放。")
+    error.__cause__ = cause
+    return error
+
+
 class ProviderUsageLimitError(ProviderTransientError):
     """The provider reported a structured usage/rate limit for this turn."""
 

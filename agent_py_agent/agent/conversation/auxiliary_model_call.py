@@ -30,6 +30,7 @@ from ..agent_core.model.call_runtime import (
 )
 from ..agent_core.model.llm_metrics import is_pre_send_rejection, record_llm_call
 from ..backends import ModelResponse, ProviderRequestOptions
+from ..backends.errors import model_call_not_sent
 from ..backends.gateway_helpers import provider_attempt_observer
 from ..backends.provider_headers import provider_runtime_scope, provider_transport_scope
 from ..backends.request_budget import RequestBudgetExceeded, RequestTokenBudget
@@ -991,7 +992,13 @@ class _ParkedAuxiliaryModelCall:
         if not self.started:
             self.started = True
             self.deadline = time.monotonic() + self.timeout if self.has_deadline else None
-            self.start_worker()
+            try:
+                self.start_worker()
+            except (RuntimeError, MemoryError) as exc:
+                if not self.worker.proven_not_started():
+                    raise
+                # 与主模型调用相同：请求没有发出就不会有结果送来，只抛出的话续片会永远等下去。
+                self.results.put(_AuxiliaryOutcome(exc=model_call_not_sent(exc)))
 
     def notify_when_ready(self, callback) -> None:
         self.wake.notify_when_cancelled(callback)
