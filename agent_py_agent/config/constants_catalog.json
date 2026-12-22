@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2158,
+  "count": 2157,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7130,14 +7130,6 @@
       "unit": "秒",
       "category": "其它",
       "description": "触发网关 GC 停顿诊断日志的耗时阈值。"
-    },
-    {
-      "name": "_DEFERRED_C_WATCHDOG_PROMOTE_SECONDS",
-      "file": "agent_py_agent/agent/gateway_parts/hang_diagnostics.py",
-      "value": 1.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "延迟升级到原生C看门狗的最小卡死观察窗口（秒）。"
     },
     {
       "name": "HTTP_READY_PREFIX_BYTES",
