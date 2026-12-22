@@ -41,7 +41,7 @@ class TestFeishuTokenCaching:
         )
         assert adapter._tenant_access_token is None
         # 初始未获取
-        assert adapter._token_expires_at == 0
+        assert adapter._token_expires_at == (0.0, 0.0)
 
 
 class TestFeishuMessageDispatch:

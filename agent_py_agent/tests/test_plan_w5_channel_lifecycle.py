@@ -223,6 +223,24 @@ def test_refresh_waiters_have_bounded_wait_and_provider_runs_without_cache_lock(
     assert adapter._get_tenant_access_token() == 'synthetic'
 
 
+@pytest.mark.parametrize('wall,elapsed', [(3600, 7200), (10_800, 0)], ids=['clock-put-back-1h', 'machine-paused-3h'])
+def test_token_is_renewed_when_either_clock_says_it_ended(monkeypatch, wall, elapsed):
+    now = [1_000_000.0, 500.0]
+    monkeypatch.setattr(time, 'time', lambda: now[0])
+    monkeypatch.setattr(time, 'monotonic', lambda: now[1])
+    monkeypatch.setattr(feishu, '_TOKEN_REFRESHES', {})
+    adapter = feishu.FeishuAdapter({'feishu_app_id': 'w5-clock', 'feishu_app_secret': 'synthetic',
+        'config_generation': 'clock', 'feishu_session_lock_enabled': False})
+    tokens = iter(['first', 'second'])
+    adapter._request_tenant_access_token = lambda: {'code': 0, 'tenant_access_token': next(tokens), 'expire': 7200}
+    assert adapter._get_tenant_access_token() == 'first'
+    now[0] += 60
+    now[1] += 60
+    assert adapter._get_tenant_access_token() == 'first'
+    now[:] = 1_000_000.0 + wall, 500.0 + elapsed
+    assert adapter._get_tenant_access_token() == 'second'
+
+
 @pytest.mark.parametrize('configured', ['', '~/.w5-lock'])
 def test_scale_admission_uses_canonical_environment_and_expanded_home(tmp_path, monkeypatch, configured):
     from agent_py_agent.agent.session_lock.store import SessionLockStore
