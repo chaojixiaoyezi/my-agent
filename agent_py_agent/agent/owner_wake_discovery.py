@@ -157,7 +157,7 @@ _FACT_TTL_SECONDS = 600.0
 # 条目上界按"一页 owner 数 × 若干页"取:太小时大 owners 目录会 LRU 抖动(实测 500 owner/页
 # 时 256 条会让后半页每轮重新现读)。条目本身只有摘要与时刻,1024 条约 200KB。
 _FACT_MAX_ENTRY_COUNT = 1024
-# measured: 12-22 在 3.14.11t 上用 tracemalloc 实测每条 530 字节、满表 8.7MB；已知最大的真实数据副本为 11,399 户。
+# measured: 12-22 在 3.14.11t 上用 tracemalloc 实测每条 481 字节、满表 7.9MB；已知最大的真实数据副本为 11,399 户。
 # 内存里最多保留多少个 owner 的安静依据；装不下的 owner 每轮照旧完整探测。
 _SETTLED_OWNER_MAX_COUNT = 16_384
 # measured: 12-22 在 Linux 3.14.11t 上核对 1024 条 3.5ms、2048 条 10ms，同机一户普通 owner 的完整判定约 7ms。
@@ -237,7 +237,7 @@ class _ActivityDiscovery:
         self._priority_cursor = None
         self._priority_refresh = False
         self.note_quiet = note_quiet
-        self._settled = OrderedDict()
+        self._settled = {}
         self.revisions = None
         self._scan_stamp = None
         self._page_lock = threading.Lock()
@@ -501,6 +501,8 @@ class _ActivityDiscovery:
             if same and old.kind == ("none" if kind == "unknown" else kind):
                 self._settled[key] = old  # 这轮没读全，但读源与上次读全时相同，那次的依据仍然成立。
             return
+        if len(self._settled) >= _SETTLED_OWNER_MAX_COUNT:
+            return  # 表满时不挤掉仍然成立的依据，未入册的户照旧完整探测；失效的依据在各自探测时归还名额。
         if old is None and self.note_quiet is not None:
             # 第一次见到安静才算签名，忙户不为它核对任何目录。它晚于事实，只供下次比对，不直接采用。
             stamp, started = _owner_fact_signature_or_none(home, _owner_proof_digest), time.monotonic()
@@ -510,8 +512,6 @@ class _ActivityDiscovery:
         if started - since < _HISTORY_REVERIFY_SECONDS:
             until = 0.0
         self._settled[key] = _SettledOwner(stamp, since, kind, until, started + _FACT_TTL_SECONDS)
-        if len(self._settled) > _SETTLED_OWNER_MAX_COUNT:
-            self._settled.popitem(last=False)
 
     def _priority_hint(self, owners_dir, key):
         from .owner_activity_index import next_hint_revision

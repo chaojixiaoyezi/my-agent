@@ -755,6 +755,33 @@ def test_waiting_work_is_served_before_quiet_owners_are_checked(tmp_path, monkey
         rig.hints.close()
 
 
+def test_full_table_keeps_the_proofs_it_has_and_reuses_a_released_place(tmp_path, monkeypatch):
+    rig = _Rig(tmp_path, "user", monkeypatch)
+    try:
+        monkeypatch.setattr(discovery, "_SETTLED_OWNER_MAX_COUNT", 3)
+        _neighbours(rig, 3)
+        evaluated = []
+        real = discovery._evaluate_owner_fact_kind
+        monkeypatch.setattr(discovery, "_evaluate_owner_fact_kind", lambda *args: evaluated.append(args[0]) or real(*args))
+
+        def lap():
+            evaluated.clear()
+            return len(rig.lap().soft), list(evaluated)
+
+        lap(), lap()
+        outside = lap()[1]
+        assert len(outside) == 1
+        assert lap() == lap() == (4, outside)  # three owners stay cheap, only the fourth is read
+        busy = next(home for home in rig.home.parent.iterdir() if home not in outside)
+        ledger = busy / "data" / "scheduler" / "store.json"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text("{}x", encoding="utf-8")  # an unreadable ledger is work for the owner
+        lap(), lap(), lap()
+        assert lap() == lap() == (3, [busy])
+    finally:
+        rig.hints.close()
+
+
 def test_periodic_full_reads_take_turns_and_nobody_waits_for_them(tmp_path, monkeypatch):
     """Four owners become due for the ten-minute read at once: each page reads one of them and still checks the others."""
     rig = _Rig(tmp_path, "user", monkeypatch)
