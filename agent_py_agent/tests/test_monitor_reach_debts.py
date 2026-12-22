@@ -158,6 +158,26 @@ def test_a_round_ended_by_its_time_limit_still_pays_what_it_owes(tmp_path, monke
     assert case.transport.texts().count(FINDING) == 0 and case.agent.conversation_store.wakes.pending() == []
 
 
+def test_a_result_that_lost_its_chat_still_reaches_the_other_people(tmp_path, monkeypatch):
+    """创建人那份没发出去，原会话随后没了，这份结果按送不到结案：答应转告的人照样要收到。"""
+    case = reach_case(tmp_path, monkeypatch, "feishu-user")
+    job, store = create(case, FULL), case.agent.conversation_store
+    ledger, due = _break_ledger(monkeypatch, case, ERRORS["busy"]), float(job["next_run_at"])
+    case.transport.refusals[TARGET["feishu-user"]] = {"delivery_status": "failed", "error_code": "synthetic"}
+    run_round(case, job)
+    store.storage.thread_path(case.source.thread_id).unlink()
+    with suppress(BlockingIOError):
+        _tick(case, due + 31)
+    assert case.transport.messages == [] and len(store.wakes.pending()) == 1
+    ledger.down = False
+    _tick(case, due + 62)
+    _tick(case, due + 93)
+    _told_once(case)
+    row = latest(case, job)
+    assert row["delivery_status"] == "failed" and "绑定" in row["delivery_reason"]
+    assert store.wakes.pending() == [] and case.transport.texts() == []
+
+
 @pytest.mark.parametrize("owner", OWNERS)
 def test_a_ledger_that_cannot_be_read_for_a_moment_does_not_end_the_wake(tmp_path, monkeypatch, owner):
     """重投前要看一眼监控还在不在：这一眼正好读不出来，不能当成"没有要送的"把唤醒结掉。"""
@@ -258,7 +278,7 @@ def test_sixty_rounds_with_a_dead_bot_are_three_messages_that_name_the_count(tmp
 
 
 def test_the_notice_that_is_being_sent_is_never_the_one_given_up(tmp_path, monkeypatch):
-    """25 轮挤在一条卡住的发送后面：放弃的是排在它后面的 8 轮，它自己送到了就记送到，创建人只听到一次开头和一次总数。"""
+    """25 轮挤在一条卡住的发送后面：放弃的是排在它后面的 9 轮，它自己送到了就记送到，创建人只听到一次开头和一次总数。"""
     import threading
 
     case = reach_case(tmp_path, monkeypatch, "feishu-user")

@@ -5836,6 +5836,7 @@ def _scheduled_delivery_pending(scheduler, signal) -> bool:
 
 def _settle_lost_result(scheduler, signal):
     from ..scheduler.alert_delivery import frozen_delivery_loss
+    from ..scheduler.notice_reach import pay_frozen_debt
     from .background_delivery import flush_attention
     from .required_user_action import required_notice
 
@@ -5847,9 +5848,13 @@ def _settle_lost_result(scheduler, signal):
     agent = scheduler.runtime.agent
     if required_notice(agent, request) is not None:
         return False
-    lost = frozen_delivery_loss(agent, request, frozen_owner_delivery(cached))
+    frozen = frozen_owner_delivery(cached)
+    lost = frozen_delivery_loss(agent, request, frozen)
     if lost is None:
         return False
+    # 原会话没了只影响创建人这一份；答应转告的人先入账，写不进去就留着唤醒。
+    if not pay_frozen_debt(agent, frozen, scheduler.runtime.channels):
+        raise BlockingIOError('监控账暂时写不进去，保留原唤醒重新核对')
     reason = '原通知会话的绑定已更换或解除，本轮结果未能送到那里。'
     if not scheduler.scheduler_service.repository.record_terminal_delivery(
             request.task_id, delivery_status='failed', delivery_reason=reason, lost=lost):
