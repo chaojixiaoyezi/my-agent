@@ -181,6 +181,35 @@ def test_file_tools_answer_about_a_live_database_without_opening_it(tmp_path, mo
     assert "notes.db" in reader.execute({"query": "facts", "path": "notes.db"}).output
 
 
+def test_plugin_import_takes_a_database_from_the_folder_without_opening_it(tmp_path):
+    """用户给错目录时，来源里可能正是宿主自己连着的库。"""
+    from agent_py_agent.agent.capability.external_plugin_import import (
+        ExternalImportRequest,
+        import_claude_plugin,
+    )
+    from agent_py_agent.tests.test_cpack_w4_import_synthesis import members
+
+    database = tmp_path / "pack" / "data" / "facts.sqlite3"
+    database.parent.mkdir(parents=True)
+    database.with_name("notes.db").write_text("plain text\n", encoding="utf-8")
+    with closing(sqlite3.connect(database, isolation_level=None)) as live:
+        live.execute("PRAGMA journal_mode=WAL")
+        live.execute("CREATE TABLE facts(value TEXT)")
+        live.execute("PRAGMA wal_checkpoint")
+        live.execute("SELECT count(*) FROM facts").fetchone()
+        held = {"main": os.getpid(), "shm": os.getpid()}
+        assert sqlite_lock_holders(database) == held
+        result = import_claude_plugin(ExternalImportRequest(tmp_path / "pack"))
+        assert sqlite_lock_holders(database) == held
+    taken = members(result)
+    assert taken["data/facts.sqlite3"] == database.read_bytes()
+    assert taken["data/notes.db"] == b"plain text\n"
+    # 共享内存只属于正连着的进程：不进包，回执里写明。
+    assert "data/facts.sqlite3-wal" in taken and "data/facts.sqlite3-shm" not in taken
+    assert [(row["source_path"], row["status"]) for row in result.receipt["components"]
+            if row["code"] == "database_shared_memory_ignored"] == [("data/facts.sqlite3-shm", "ignored")]
+
+
 def _exclusive_generation(database):
     from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_generation_guard
 

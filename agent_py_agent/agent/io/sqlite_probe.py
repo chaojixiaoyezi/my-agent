@@ -191,6 +191,20 @@ def is_sqlite_file(path: Path) -> bool:
         return False
 
 
+# LLM: 给要原样取走库文件的调用方（插件目录导入）：同样只由 SQLite 打开、关闭，借它的描述符读。observed 是调用方沿已验证的父目录
+#   核过的文件，SQLite 打开的若不是它就借不到；长度不符即读取期间变了。
+# 函数用途: 原样读出 is_sqlite_file 认出的一个主库文件。
+def read_sqlite_file(path: Path, observed: os.stat_result) -> bytes:
+    try:
+        with closing(open_budgeted_sqlite(path, sqlite_readonly_probe_uri(path), uri=True, timeout=0)):
+            _, content = scan_open_sqlite_header((observed.st_dev, observed.st_ino), size=observed.st_size)
+    except sqlite3.OperationalError as error:
+        raise BlockingIOError(errno.EAGAIN, "SQLite 数据库正忙，请稍后重试", str(path)) from error
+    if len(content) != observed.st_size:
+        raise BlockingIOError(errno.EAGAIN, "SQLite 数据库在读取期间变了，请稍后重试", str(path))
+    return content
+
+
 def require_plain_sqlite_files(db: Path, *, beneath: Path | None = None) -> None:
     """仅用 lstat 拒绝链接及非普通库文件，避免原始 fd 关闭释放 SQLite 锁。"""
     db = Path(db)

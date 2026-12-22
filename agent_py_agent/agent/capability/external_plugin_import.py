@@ -15,8 +15,14 @@ from typing import TYPE_CHECKING
 
 from ..capability_package_manifest import PackMCPServer, validate_capability_path
 from ..common.log_redaction import redact_sensitive_text
-from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath, read_bytes_beneath
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    open_directory_beneath,
+    read_bytes_beneath,
+    stat_regular_leaf,
+)
 from ..common.strict_json import load_strict_json
+from ..io.sqlite_probe import is_sqlite_file, read_sqlite_file
 from ..plugin_entry import PluginFile, validate_entry_files
 from ..plugin_manifest import PluginPackageError
 from ..plugin_package import PackageReadLimits
@@ -105,6 +111,16 @@ def _check_path(path: str) -> None:
         raise ExternalImportError(code, "path_budget_or_reserved_name") from exc
 
 
+# LLM: 用户给错目录时，这里可能正是宿主自己连着的库：普通描述符一关，宿主在它上面的 SQLite 锁就全没了。库因此经 SQLite 自己的
+#   描述符读，取到的字节不变；-shm 是连接者的共享内存，不是来源内容，由调用方略过并记进回执。
+# 函数用途: 读出来源里的一个普通文件；parent_fd 是它已核过的父目录。
+def _read_member(root: Path, parts: tuple[str, ...], parent_fd: int, max_bytes: int) -> bytes | None:
+    member = root.joinpath(*parts)
+    if is_sqlite_file(member):
+        return read_sqlite_file(member, stat_regular_leaf(parent_fd, parts[-1]))
+    return read_bytes_beneath(root, parts, max_bytes=max_bytes, require_dir_fd=True)
+
+
 # LLM: 仅通过 nofollow/dir_fd 读取来源；每目录一次枚举，每文件一次读取，异常拒绝整包并关闭 FD。
 # 函数用途: 在文件类型和大小限制内读出目录快照。
 def _walk(request: ExternalImportRequest) -> tuple[dict[str, bytes], list[dict]]:
@@ -163,7 +179,10 @@ def _walk(request: ExternalImportRequest) -> tuple[dict[str, bytes], list[dict]]
                 continue
             if len(contents) >= limits.members or st.st_size > limits.member_bytes or total + st.st_size > min(limits.archive_bytes, limits.expanded_bytes):
                 raise ExternalImportError("PLUGIN_IMPORT_LIMIT_EXCEEDED", "file_budget")
-            content = read_bytes_beneath(root, path_parts, max_bytes=limits.member_bytes, require_dir_fd=True)
+            if name.endswith("-shm") and is_sqlite_file(root.joinpath(*path_parts)):
+                hidden.append(_component("hidden", name, path, "ignored", "database_shared_memory_ignored"))
+                continue
+            content = _read_member(root, path_parts, fd, limits.member_bytes)
             if content is None:
                 raise ExternalImportError("PLUGIN_IMPORT_PATH_UNSAFE", "file_disappeared")
             current = os.stat(name, dir_fd=fd, follow_symlinks=False)
