@@ -121,6 +121,19 @@ def _require_damage(error):
         raise error
 
 
+def _read_batch(conn, sql, parameters):
+    """读一批；坏页之前已经读出的行照样交回，第二项是读坏的原因。"""
+    batch = []
+    try:
+        with closing(conn.execute(sql, parameters)) as cursor:
+            for row in cursor:
+                batch.append(row)
+    except sqlite3.DatabaseError as failure:
+        _require_damage(failure)
+        return batch, str(failure)
+    return batch, ""
+
+
 def _copy_readable_rows(conn, table):
     """坏一页只丢那一页：从头读到坏处，再从尾倒着读到坏处，两段都留下。先读完一批再写，坏页的读错不落在写事务里。"""
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
@@ -129,19 +142,11 @@ def _copy_readable_rows(conn, table):
     insert = f"INSERT OR IGNORE INTO main.{_quote(table)}({names}) VALUES({','.join('?' * (names.count(',') + 1))})"
     before, edges = conn.total_changes, {"ASC": -(1 << 63), "DESC": (1 << 63) - 1}
     for order in edges:
-        damaged = False
+        damaged = ""
         while not damaged:
-            batch = []
-            try:
-                with closing(conn.execute(
-                    f"SELECT rowid,{names} FROM src.{_quote(table)} NOT INDEXED WHERE rowid > ? AND rowid < ? "
-                    f"ORDER BY rowid {order} LIMIT ?", (*edges.values(), RETENTION_SCAN_SLICE_ENTRIES),
-                )) as cursor:
-                    for row in cursor:
-                        batch.append(row)
-            except sqlite3.DatabaseError as error:
-                _require_damage(error)
-                damaged = True
+            batch, damaged = _read_batch(
+                conn, f"SELECT rowid,{names} FROM src.{_quote(table)} NOT INDEXED WHERE rowid > ? AND rowid < ? "
+                f"ORDER BY rowid {order} LIMIT ?", (*edges.values(), RETENTION_SCAN_SLICE_ENTRIES))
             if not batch:
                 break
             with closing(conn.executemany(insert, (row[1:] for row in batch))):
@@ -192,17 +197,8 @@ def _copy_events(conn, batch_rows):
         placeholders = ",".join("?" for _ in columns)
         while True:
             startup_checkpoint(paced=True)
-            batch = []
-            try:
-                with closing(conn.execute(
-                    f"SELECT {names} FROM src.runtime_events WHERE seq > ? ORDER BY seq LIMIT ?",
-                    (last_seq, batch_rows),
-                )) as cursor:
-                    for row in cursor:
-                        batch.append(row)
-            except sqlite3.DatabaseError as failure:
-                _require_damage(failure)
-                error = str(failure)
+            batch, error = _read_batch(
+                conn, f"SELECT {names} FROM src.runtime_events WHERE seq > ? ORDER BY seq LIMIT ?", (last_seq, batch_rows))
             if batch:
                 with closing(conn.executemany(f"INSERT INTO main.runtime_events({names}) VALUES({placeholders})", batch)):
                     pass
