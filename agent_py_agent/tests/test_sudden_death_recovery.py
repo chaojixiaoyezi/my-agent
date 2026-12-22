@@ -3,7 +3,9 @@ import time
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import io, recovery
+from agent_py_agent.agent.gateway_parts import io, recovery, request_ready_index, request_worker
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
 from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
 from agent_py_agent.tests.test_b3_closeout_gateway_budget import (
     _claim,
@@ -12,6 +14,10 @@ from agent_py_agent.tests.test_b3_closeout_gateway_budget import (
     paths,  # noqa: F401 - 共用的空网关目录夹具
 )
 from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth
+
+
+def _ask(paths, window):  # noqa: F811
+    return submit_gateway_ask(paths, params=GatewayAskParams(prompt="合成问题", chat_session_id=window, save=False))[1]
 
 
 def _recover(paths, *, startup=True):  # noqa: F811
@@ -56,3 +62,28 @@ def test_a_stopped_turn_is_published_although_the_archive_index_was_busy_once(pa
         assert not claim.path.exists(), "这一轮扫描已经结束，这条停止要等到五分钟后的下一次全量扫描"
         settled = io.read_json_snapshot(paths.terminal / claim.path.name).payload["terminal_response"]
         assert (settled["status"], settled["error_code"]) == ("interrupted", "INTERRUPTED")
+
+
+@pytest.mark.parametrize("indexed", (True, False), ids=("index_settled", "index_still_empty"))
+def test_a_slow_machine_still_starts_every_waiting_request(paths, monkeypatch, indexed):  # noqa: F811
+    """重启后机器正忙：每一步都超出派发预算，被打断的请求和新消息也必须能开始，不能一直排队。"""
+    _, dead = _old_birth(True)
+    interrupted = claim_request(paths, _ask(paths, "win-1"))
+    io.update_json_file_atomic(interrupted.path, lambda row: dict(row, lease_process_identity=dead))
+    _recover(paths)
+    requeued = paths.inbox / interrupted.path.name
+    io.update_json_file_atomic(requeued, lambda row: dict(row, not_before_at=time.time() - 1))
+    waiting = {requeued.name, *(_ask(paths, f"win-{number}").name for number in range(2, 32))}
+    if indexed:
+        while request_ready_index.reconcile_ready_slice(paths.inbox):
+            pass
+    monkeypatch.setattr(request_worker, "GATEWAY_DISPATCH_LOCK_WAIT_SECONDS", 0.0)
+    gate = request_worker.GatewayInboxScanGate()
+    gate.ready_reconcile_in_background = True
+    started = set()
+    for _ in range(3 * len(waiting)):
+        page, _more, _pins = request_worker._ready_dispatch_page(paths, gate, include_pins=True)
+        started.update(request.path.name for request in page)
+        if started == waiting:
+            break
+    assert started == waiting
