@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
+import time
+import urllib.request
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -91,35 +94,27 @@ class TestWebSearchTool:
         assert payload["results"][0]["title"].startswith("DeepSeek-R1")
         assert payload["results"][0]["source"] == "duckduckgo_html"
 
-    @patch("urllib.request.urlopen")
-    def test_web_search_closes_blocking_response_on_cancellation(
-        self,
-        mock_urlopen,
-    ):
+    @pytest.mark.parametrize("framing", ["Content-Length: 100000", "Transfer-Encoding: chunked"])
+    def test_web_search_stops_at_once_while_the_source_is_silent(self, framing):
+        """来源发了头和一点正文后不再说话：停止必须立刻生效，不能等到 20 秒读超时。"""
         from agent_py_agent.agent.tooling.web_search import WebSearchTool
 
+        real_urlopen = urllib.request.urlopen
         reading = threading.Event()
-        closed = threading.Event()
+        listener = socket.create_server(("127.0.0.1", 0))
+        connections = []
 
-        class BlockingResponse:
-            def __enter__(self):
-                return self
+        def serve() -> None:
+            connection, _address = listener.accept()
+            connections.append(connection)
+            connection.recv(65536)
+            connection.sendall(f"HTTP/1.1 200 OK\r\n{framing}\r\n\r\n5\r\n<html\r\n".encode())
+            reading.set()
 
-            def __exit__(self, *_args):
-                self.close()
-                return False
+        def silent_source(_request, *, timeout):
+            return real_urlopen(f"http://127.0.0.1:{listener.getsockname()[1]}/", timeout=timeout)
 
-            # 生产端带读取上限调用 read(size)（web_search._read_search_response），
-            # fake 必须接受该参数，否则会以 TypeError 提前失败、测不到"取消关闭阻塞读"这条契约。
-            def read(self, *_args):
-                reading.set()
-                assert closed.wait(3)
-                return b""
-
-            def close(self):
-                closed.set()
-
-        mock_urlopen.return_value = BlockingResponse()
+        threading.Thread(target=serve, daemon=True).start()
         token = CancellationToken()
         observed = {}
 
@@ -129,13 +124,21 @@ class TestWebSearchTool:
                     {"query": "blocking query"}
                 )
 
-        thread = threading.Thread(target=run)
-        thread.start()
-        assert reading.wait(2)
-        token.cancel("test stop")
-        thread.join(3)
+        with patch("urllib.request.urlopen", side_effect=silent_source):
+            thread = threading.Thread(target=run)
+            thread.start()
+            assert reading.wait(5)
+            while not token._callbacks:  # 停止回调登记后紧接着就是读取
+                time.sleep(0.01)
+            time.sleep(0.3)
+            stopped_at = time.monotonic()
+            token.cancel("test stop")
+            thread.join(20)
+            waited = time.monotonic() - stopped_at
 
-        assert not thread.is_alive()
+        for item in (listener, *connections):
+            item.close()
+        assert waited < 10
         assert observed["result"].error_code == "CANCELLED"
 
     def test_web_search_rejects_empty_query(self, tmp_path: Path):
