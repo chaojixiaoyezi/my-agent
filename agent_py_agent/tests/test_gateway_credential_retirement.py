@@ -70,7 +70,7 @@ def test_startup_preflight_rejects_broken_credential_even_with_old_false(tmp_pat
     from agent_py_agent.agent.gateway_parts.local_client_token import local_client_credential_path
     path = local_client_credential_path(agent.home_paths.root)
     path.write_text('broken', encoding='utf-8')
-    path.chmod(0o600)
+    path.chmod(0o644)
     before = path.read_bytes()
     with pytest.raises(GatewayLocalCredentialRequired):
         _preflight_required_local_credential(agent)

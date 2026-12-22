@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import re
 import secrets
@@ -19,6 +20,7 @@ from ..common.nofollow_fs import (
 )
 from ..path_access_policy import HOST_SECRET_DIR_NAME
 
+_LOGGER = logging.getLogger(__name__)
 LOCAL_CLIENT_CREDENTIAL_FILE_NAME = "gateway-local-client-token"
 _LOCAL_CLIENT_CREDENTIAL_PARTS = (HOST_SECRET_DIR_NAME, LOCAL_CLIENT_CREDENTIAL_FILE_NAME)
 # 随机凭据的熵字节数，token_urlsafe 编码后供宿主请求头使用。
@@ -39,6 +41,11 @@ class LocalClientCredentialError(RuntimeError):
         self.reason_code = reason_code
         self.error_code = reason_code
         super().__init__(str(message or "").strip() or f"本机客户端凭据无法安全读取（{reason_code}）")
+
+
+# 类用途: 文件本身可信（普通文件、属主与权限都对），只是内容空了或残缺（断电后常见）。原因码不变，只有宿主启动会据此换新。
+class _DamagedLocalClientCredential(LocalClientCredentialError):
+    pass
 
 
 # LLM: 仅拼接明确的数据根，不读环境或猜 owner；插件 H2 与启动钩子必须使用同一路径。
@@ -84,7 +91,7 @@ def _read_credential(data_root: str | Path) -> str:
         os.close(directory)
     token = raw.removesuffix(b"\n").decode("ascii", errors="replace")
     if not re.fullmatch(r"[A-Za-z0-9_-]{" + str(LOCAL_CLIENT_CREDENTIAL_ENCODED_CHARS) + "}", token):
-        raise LocalClientCredentialError("LOCAL_CLIENT_CREDENTIAL_INVALID")
+        raise _DamagedLocalClientCredential("LOCAL_CLIENT_CREDENTIAL_INVALID")
     return token
 
 
@@ -114,7 +121,7 @@ def _check_existing_secret_directory(data_root: str | Path) -> None:
         os.close(descriptor)
 
 
-# LLM: 只由宿主启动调用；固定 secrets 目录锁与所有文件操作都经 no-follow 原语，坏文件/权限错误保留原件并拒绝启动。
+# LLM: 只由宿主启动调用；固定 secrets 目录锁与所有文件操作都经 no-follow 原语，链接和权限错误保留原件并拒绝启动。
 #   目录检查、收紧和原子写入不能沿路径跟随链接；落盘后严读，不能把失败的私有写误当成功。
 # 函数用途: 确保本机客户端凭据存在并返回其值。
 def ensure_local_client_credential(data_root: str | Path) -> str:
@@ -132,11 +139,14 @@ def ensure_local_client_credential(data_root: str | Path) -> str:
         raise _credential_io_error(exc) from None
 
 
-# LLM: 调用方持受信目录锁；仅 missing 可生成，其它错误不能造成轮换。写入在 data_root 下逐层 no-follow 原子提交。
+# LLM: 调用方持受信目录锁；只有缺失和内容残缺可生成，其它错误不能造成轮换。写入在 data_root 下逐层 no-follow 原子提交。
+#   残缺的凭据谁也用不了，留着它就是所有人都没有服务；客户端每次发送都重读文件，换新以后自动接上，不必重开。
 # 函数用途: 在原临界区内复用已有凭据，或私有原子写入新凭据。
 def _ensure_credential_locked(data_root: str | Path) -> str:
     try:
         return load_local_client_credential(data_root)
+    except _DamagedLocalClientCredential:
+        _LOGGER.warning("LOCAL_CLIENT_CREDENTIAL_REPLACED 本机客户端凭据文件内容残缺，已换成新的")
     except LocalClientCredentialError as exc:
         if exc.reason_code != "LOCAL_CLIENT_CREDENTIAL_MISSING":
             raise
