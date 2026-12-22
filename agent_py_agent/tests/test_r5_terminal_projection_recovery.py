@@ -199,11 +199,12 @@ def test_display_writer_preserves_settlement_debt_recorded_while_it_checked_stam
     assert io.read_json_file(marker)[TERMINAL_COMMIT_TOKEN] == payload[TERMINAL_COMMIT_TOKEN]
 
 
-def test_empty_index_cannot_prove_absence_when_segments_exist(paths):
+def test_empty_index_proves_absence_only_after_a_refill_from_the_segments(paths):
     (paths.receipt_archive / "segments").mkdir(parents=True)
-    assert ensure_private_sqlite_birth(paths.receipt_archive / "terminal-segments.sqlite3")
-    with pytest.raises(DataCorruptionError, match="index_unreadable"):
-        segments.lookup_gateway_terminal_segment(paths, "requests/terminal", "old.json")
+    index = paths.receipt_archive / "terminal-segments.sqlite3"
+    assert ensure_private_sqlite_birth(index) and index.stat().st_size == 0
+    assert segments.lookup_gateway_terminal_segment(paths, "requests/terminal", "old.json") is None
+    assert index.stat().st_size > 0
 
 
 def test_scheduler_commit_and_next_dispatch_do_not_consult_incomplete_gateway_terminal(paths):

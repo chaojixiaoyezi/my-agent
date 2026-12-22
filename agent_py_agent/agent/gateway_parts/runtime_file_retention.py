@@ -754,6 +754,8 @@ _INDEX = "terminal-segments.sqlite3"
 _SEGMENTS = ("archive", "segments")
 _SEGMENT = re.compile(r"(day|week)-\d{4}-\d{2}-\d{2}-[0-9a-f]{32}\.jsonl\Z")
 _COMMIT_PREFIX = b'{"published":'
+# 帧里正文之前的字段都在开头这一段内（文件名最长 255 字节）。
+_FRAME_HEAD_BYTES = 4096
 # 单个 Gateway 终态段的默认体积上限。
 _DEFAULT_BYTES = 50 * 1024 * 1024
 # 单个 Gateway 根可保留的待回收终态散件对数。
@@ -856,17 +858,49 @@ def _archive_index_connection(index, connect, *, deadline=None, wait_for_index: 
         return
 
 
+def _archived_rows(paths):
+    """段里每条记录都自带去处、摘要和提交位：定位表没了就照它们重新登记，归档过的请求不会变成“没有这回事”。"""
+    for segment in sorted(os.listdir(paths.root.joinpath(*_SEGMENTS))):
+        if not _SEGMENT.fullmatch(segment):
+            continue
+        with os.fdopen(open_readonly_file_beneath(paths.root, (*_SEGMENTS, segment)), "rb") as source:
+            offset = 0
+            while head := source.readline(_FRAME_HEAD_BYTES):
+                part, length = head, len(head)
+                while not part.endswith(b"\n") and (part := source.readline(DEFAULT_BUFFER_SIZE)):
+                    length += len(part)
+                # 提交位为 0 的整帧和中断留下的半截尾帧都没有发表过。
+                if part.endswith(b"\n") and head.startswith(_COMMIT_PREFIX + b"1,"):
+                    record = json.loads(head[:head.index(b',"body":')] + b"}")
+                    directory, _, name = record["original_relpath"].rpartition("/")
+                    yield (directory, name, segment, offset, length, record["sha256"], record["original_relpath"],
+                           record["packed_at"], int(record["is_legacy"]))
+                offset += length
+
+
+def _set_aside_damaged_segment_index(paths, index, error):
+    """定位表坏了就改名留着，下一次打开按段文件重建；不然每个人的答复都卡在这一份表上。"""
+    from .recovery_pending_index import _set_aside_damaged_projection, structurally_damaged
+
+    if structurally_damaged(error):
+        with (_projection_directory(index, read_only=True, require_private_directory=False) as (parent, _),
+              locked_json_path(index, blocking=False)):
+            _set_aside_damaged_projection(index, parent, _regular_identity(index, require_owner=True), error)
+
+
 @contextmanager
 def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = False):
     index = paths.root / "archive" / _INDEX
     check_io_deadline(deadline)
     if not write:
-        if not _present(index):
-            if _present(index.parent / "segments"):
-                raise DataCorruptionError("gateway_terminal_segment_index_missing")
+        archived = _present(index.parent / "segments")
+        if not archived and not _present(index):
             yield None
             return
         try:
+            if archived and (not _present(index) or index.lstat().st_size == 0):
+                with _segment_index(paths, write=True):
+                    pass
             with _archive_index_connection(index, readonly_sqlite_connection, deadline=deadline,
                                            wait_for_index=wait_for_index) as db:
                 yield db
@@ -874,6 +908,7 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
             code = getattr(exc, "sqlite_errorcode", 0) & 0xff
             if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
                 raise BlockingIOError("gateway_terminal_segment_index_busy") from exc
+            _set_aside_damaged_segment_index(paths, index, exc)
             raise DataCorruptionError("gateway_terminal_segment_index_unreadable") from exc
         # 有界忙等分支不把截止交给只读连接，读完仍按调用方截止复核。
         check_io_deadline(deadline)
@@ -883,8 +918,6 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
         _verify_sidefiles(index, transient_unlinked=True)
         identity = _regular_identity(index, require_owner=True)
         if identity is None:
-            if _present(index.parent / "segments"):
-                raise DataCorruptionError("gateway_terminal_segment_index_missing")
             ensure_private_sqlite_birth(index, parent_fd=parent)
             identity = _regular_identity(index, require_owner=True)
         timeout = (max(0, min(_ARCHIVE_INDEX_LOCK_WAIT_SECONDS, deadline - time.monotonic()))
@@ -896,23 +929,31 @@ def _segment_index(paths, *, write=False, deadline=None, wait_for_index: bool = 
             db.execute("PRAGMA synchronous=FULL")
             db.execute("PRAGMA fullfsync=ON")
             db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
-            version = db.execute("PRAGMA user_version").fetchone()[0]
+            try:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+            except sqlite3.DatabaseError as exc:
+                _set_aside_damaged_segment_index(paths, index, exc)
+                raise
             if version in (0, 1):
                 if version == 0:
                     db.execute("PRAGMA auto_vacuum=INCREMENTAL")
                 with db:
                     db.execute("BEGIN IMMEDIATE")
                     version = db.execute("PRAGMA user_version").fetchone()[0]
+                    seed_after = None
                     if version == 0:
-                        if _present(index.parent / "segments"):
-                            raise DataCorruptionError("gateway_terminal_segment_empty_index")
                         for statement in _SCHEMA:
                             db.execute(statement)
+                        if _present(index.parent / "segments"):
+                            seed_after = ""  # 重新登记过的终态也要重新排进保留期清理
+                            restored = db.executemany(
+                                "INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?,?,?)", _archived_rows(paths)).rowcount
+                            logger.warning("GATEWAY_SEGMENT_INDEX_REBUILT path=%s records=%s", index, max(restored, 0))
                     if version in (0, 1):
                         for statement in _COHORT_SCHEMA:
                             db.execute(statement)
                         if version == 0:
-                            db.execute("INSERT INTO scan VALUES(1,?)", (json.dumps({"seed_after": None}),))
+                            db.execute("INSERT INTO scan VALUES(1,?)", (json.dumps({"seed_after": seed_after}),))
                         db.execute("PRAGMA user_version=2")
                         version = 2
             if version != 2:
