@@ -2843,7 +2843,7 @@ class _OwnerWakeHints:
             self.discovery = bind_owner_activity_index(self.home.owners_dir, self.index,
                 curator_config_provider=getattr(getattr(self.base, "memory_curator", None), "_effective_config", None),
                 sweep_seconds=self.rescan, freshness_seconds=self.backstop, note_owner=self.note_owner, forget_owner=self.forget_owner,
-                on_sweep_complete=self._source_sweep_complete, shared_sweep=True)
+                on_sweep_complete=self._source_sweep_complete, shared_sweep=True, note_quiet=self.note_quiet_owners)
             self._removers.append(self.due_index.bind_gateway_pickups(self._pickup_pressure))
             self.base._owner_wake_hints = self
         except Exception:
@@ -3356,6 +3356,27 @@ class _OwnerWakeHints:
             if (not recovering and not self._source_repair_failed and epoch == self._source_repair_epoch
                     and self._armed.get((owner, "scheduler_due")) == due):
                 return epoch, due
+
+    def note_quiet_owners(self, owners):
+        """读源没变的一页 owner：到期行只查一次库并照常布防。返回已核对的 owner，其余由发现器逐户完整登记。"""
+        from ..agent.scheduler.source_owner_index import SourceOwnerIndexError
+
+        # 读取与布防同在提示锁内：之后的提交通知只会排在本次布防后面，旧时刻盖不掉新时刻。
+        with self._notice_lock:
+            # 维护续片中的 owner 期限随时间和本进程预约移动，仍须逐轮重算；其余期限来自已签名的文件，
+            # 本进程的索引升级提示由定期完整重读补上。
+            owners = [owner for owner in owners if owner not in self._continuation_seen]
+            if self._closed or not owners:
+                return []
+            try:
+                epoch, ready, dues = self.due_index.quiet_due_page(owners)
+            except SourceOwnerIndexError:
+                return []
+            if not ready or epoch != self._source_repair_epoch:
+                return []
+            for owner in owners:
+                self._publish(owner, "scheduler_due", dues.get(owner))
+            return owners
 
     def _source_current(self):
         if (not self._source_repair_failed and self._source_repair_epoch == self.due_index.source_projection_epoch()

@@ -52,6 +52,7 @@ from typing import Any, Literal
 
 from .common import bounded_walk, nofollow_fs
 from .common.bounded_byte_cache import ShardedByteBudgetCache
+from .common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_stat_signature
 from .common.capacity_profile import derived_cache_budget_bytes
 from .common.directory_lock import locked_private_directory
 from .common.json_io import check_io_deadline
@@ -105,7 +106,10 @@ from .user_space.run_workspace import FinishRunWorkspaceRequest, finish_run_work
 _LOGGER = logging.getLogger(__name__)
 _DISCOVERY_CURATOR_CONFIG = ContextVar("owner_discovery_curator_config", default=None)
 _WAKE_REPAIR_TICK = ContextVar("owner_wake_repair_tick", default=None)
-_WAKE_SOURCE_PAGED = ContextVar("owner_wake_source_paged", default=False)
+# 本次判定含未读完的页、没读出的来源、在册执行或进程内退避；结论照常返回，下一轮必须重读。
+_FACTS_UNSETTLED = ContextVar("owner_facts_unsettled", default=False)
+# 完整判定给出的最早重判时刻（墙钟）；None 表示这次没有可供下一轮复用的安静结论。
+_FACTS_VALID_UNTIL = ContextVar("owner_facts_valid_until", default=None)
 
 # owner home 内会话存储根(conversations 目录)的已知形态。网关按 workspace root 跑时
 # 是 workspace/runtime/workspaces/<slug>/conversations;直连/历史部署可能落在
@@ -152,6 +156,9 @@ _FACT_TTL_SECONDS = 600.0
 # 条目上界按"一页 owner 数 × 若干页"取:太小时大 owners 目录会 LRU 抖动(实测 500 owner/页
 # 时 256 条会让后半页每轮重新现读)。条目本身只有摘要与时刻,1024 条约 200KB。
 _FACT_MAX_ENTRY_COUNT = 1024
+# 安静依据按 owner 一条，上限须高于在册 owner 数：装不下的 owner 每轮只能完整重读。
+# measured: 12-22 在 3.14.11t 上用 tracemalloc 实测每条 530 字节、满表 8.7MB；已知最大的真实数据副本为 11,399 户。
+_SETTLED_OWNER_MAX_COUNT = 16_384
 # 执行锁被占用时重新探测的间隔秒数；避免忙等锁释放。
 _EXEC_LOCK_REPROBE_SECONDS = 30.0
 # 自适应下限:现读判定比这个还快时不为它维护签名(签名要遍历目录元数据,可能比判定本身贵)。
@@ -172,10 +179,10 @@ _ACTIVITY_BINDING_LOCK = threading.Lock()
 
 
 def bind_owner_activity_index(owners_dir, index, *, sweep_seconds, freshness_seconds, note_owner=None, forget_owner=None,
-                              on_sweep_complete=None, shared_sweep=False, curator_config_provider=None):
+                              on_sweep_complete=None, shared_sweep=False, curator_config_provider=None, note_quiet=None):
     """只在组合根登记投影，不改变原发现器的调用签名或owner权限。"""
     binding = _ActivityDiscovery(owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner,
-                                 on_sweep_complete, shared_sweep=shared_sweep)
+                                 on_sweep_complete, shared_sweep=shared_sweep, note_quiet=note_quiet)
     binding.curator_config_provider = curator_config_provider
     with _ACTIVITY_BINDING_LOCK:
         previous = _ACTIVITY_BINDINGS.get(binding.key)
@@ -185,9 +192,20 @@ def bind_owner_activity_index(owners_dir, index, *, sweep_seconds, freshness_sec
     return binding
 
 
+@dataclass(frozen=True, slots=True)
+class _SettledOwner:
+    """上次完整探测留下的可丢依据：读源签名没变、也没到重判时刻，才不必逐份重读。"""
+
+    stamp: str
+    since: float  # 单调时钟：首次见到这份签名
+    kind: str
+    until: float  # 墙钟：结论可能随时间改变的最早时刻
+    expires: float  # 单调时钟：此后轮到时做一次兜底完整重读
+
+
 class _ActivityDiscovery:
     def __init__(self, owners_dir, index, sweep_seconds, freshness_seconds, note_owner, forget_owner,
-                 on_sweep_complete=None, *, shared_sweep=False):
+                 on_sweep_complete=None, *, shared_sweep=False, note_quiet=None):
         self.key = str(Path(owners_dir).resolve())
         self.index = index
         self.sweep_seconds = sweep_seconds
@@ -203,7 +221,8 @@ class _ActivityDiscovery:
         self._priority_tail = None
         self._priority_cursor = None
         self._priority_refresh = False
-        self._retired_ledgers = OrderedDict()
+        self.note_quiet = note_quiet
+        self._settled = OrderedDict()
         self.revisions = None
         self._scan_stamp = None
         self._page_lock = threading.Lock()
@@ -361,6 +380,13 @@ class _ActivityDiscovery:
         disk = page.targets if page else ()
         cursor = page.next_cursor if page else None
         seen, hard, soft, revisions, settling = set(), [], [], [], []
+        for key, (target, kind) in self._quiet_page(owners_dir, priorities, disk).items():
+            seen.add(key)
+            if kind == "soft":
+                soft.append(target.identity)
+                revisions.append(_soft_revision(target.home_dir))
+        priorities = [key for key in priorities if key not in seen]
+        disk = [target for target in disk if owner_key(target.identity) not in seen]
         # 每轮至少一对：不让常驻到期提示饿死未索引尾部，也不让旧目录阻塞优先提示。
         for offset in range(max(len(priorities), len(disk))):
             if self._shared_sweep and offset and (
@@ -424,6 +450,58 @@ class _ActivityDiscovery:
         return OwnerWakeDiscoveryPage((*hard, *soft), cursor, len(seen), tuple(hard), tuple(soft), tuple(revisions),
                                       tuple(settling))
 
+    def _quiet_page(self, owners_dir, priorities, disk):
+        """读源没变的安静 owner：到期行整页核对一次、事实时刻整页提交一次。其余仍走下面的完整探测。"""
+        from .owner_activity_index import next_hint_revision, owner_key
+
+        revision, now, wall = next_hint_revision(), time.monotonic(), time.time()
+        feed = self.revisions
+        found = {owner_key(target.identity): target for target in disk}
+        rows, keys = {}, []
+        for key in dict.fromkeys((*priorities, *found)):
+            old = self._settled.get(key)
+            # 有目录通知的只因事件或抽查才到这里，须由完整探测重新订阅布局。
+            if old is not None and wall < old.until and (feed is None or key not in feed.watched):
+                keys.append(key)
+        # 先登记到期行再比签名：仍须逐轮完整登记的 owner 不白算一次签名。
+        for key in self.note_quiet(keys) if keys else ():
+            old = self._settled[key]
+            target = found.get(key) or self._priority_hint(owners_dir, key)
+            if target is not None and _owner_fact_signature_or_none(target.home_dir) == old.stamp:
+                rows[key] = target, old.kind
+        # 兜底完整重读每页只放行最久的一户：一次放行整页，这一圈就停在它们身上，其余 owner 反而更晚才核对到。
+        oldest = min(rows, key=lambda key: self._settled[key].expires, default=None)
+        if oldest is not None and now >= self._settled[oldest].expires:
+            del rows[oldest]
+        if rows:
+            try:
+                self.index.note_facts_page([(key, False, kind == "soft") for key, (_, kind) in rows.items()], revision=revision)
+            # keep: 与逐户登记失败同一处理：结论照常返回，本轮不签完成；核对时刻没刷新的下一页再看。
+            except (OSError, sqlite3.Error):
+                self._sweep_failed = True
+        for key in rows if feed is not None else ():
+            feed.discard(key)
+            feed.finish(key, False, now + self.freshness_seconds)
+        return rows
+
+    def _settle(self, key, old, stamp, started, kind):
+        """只留下能证明的安静结论。签名须隔着时间戳可信窗口见过两次，同一刻度内的后续写入才不会漏掉。"""
+        until = _FACTS_VALID_UNTIL.get()
+        if old is not None and old.stamp != stamp:
+            old = None
+        if until is None:
+            if old is not None and old.kind == ("none" if kind == "unknown" else kind):
+                self._settled[key] = old  # 这轮没读全，但读源与上次读全时相同，那次的依据仍然成立。
+            return
+        if stamp is None:
+            return
+        since = started if old is None else old.since
+        if started - since < CACHE_TRUST_AGE_SECONDS:
+            until = 0.0
+        self._settled[key] = _SettledOwner(stamp, since, kind, until, started + _FACT_TTL_SECONDS)
+        if len(self._settled) > _SETTLED_OWNER_MAX_COUNT:
+            self._settled.popitem(last=False)
+
     def _priority_hint(self, owners_dir, key):
         from .owner_activity_index import next_hint_revision
 
@@ -441,6 +519,7 @@ class _ActivityDiscovery:
                 return None
             if target is not None:
                 return target
+            self._settled.pop(key, None)
             if self.revisions is not None:
                 self.revisions.discard(key)
             try:
@@ -464,24 +543,7 @@ class _ActivityDiscovery:
             return None
         return OwnerHomeDiscoveryTarget(identity, home)
 
-    @staticmethod
-    def _ledger_revision(home):
-        from .common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
-
-        try:
-            path = home / "data" / "scheduler" / "store.json"
-            stat = path.lstat()
-            if (not S_ISREG(stat.st_mode) or stat.st_nlink != 1
-                    or not cache_entry_trustworthy(max(stat.st_ctime_ns, stat.st_mtime_ns))):
-                return None
-            parents = (home.lstat(), path.parent.parent.lstat(), path.parent.lstat())
-            if all(S_ISDIR(row.st_mode) for row in parents):
-                return (home, *(row.st_ino for row in parents), cache_stat_signature(stat))
-        except OSError:
-            pass
-        return None
-
-    def _observe_future_schedule(self, key, home, payload, publication, *, ledger_only=False):
+    def _observe_future_schedule(self, key, home, payload, publication):
         """只有来源、所有者与最早到期三方一致才可等通知。未完成的播种不沿用票据。"""
         from .scheduler.due_index import _earliest_due_at
         from .scheduler.repository import parse_scheduler_job, validate_scheduler_store
@@ -489,7 +551,7 @@ class _ActivityDiscovery:
         if not isinstance(publication, tuple) or len(publication) != 2:
             return False
         epoch, published = publication
-        if not epoch or (ledger_only and published is not None):
+        if not epoch:
             return False
         owner = {"provider": key[0], "kind": key[1], "id": _pending_owner_id(home)}
         try:
@@ -509,13 +571,11 @@ class _ActivityDiscovery:
         except Exception:
             return False  # 辅助确认失败：保留原有事实和有界复查。
         if retired and due == 0 and published is None:
-            if ledger_only:
-                return True
             # The caller already witnessed the full vnode layout. Keep storage upgrades eligible,
             # but there is no timer to arm. A change or the existing paced audit rechecks the ledger.
             self.revisions.storage[key] = None
             return True
-        return (not ledger_only and math.isfinite(due) and due > now and due == published
+        return (math.isfinite(due) and due > now and due == published
                 and self.revisions.remember_due(key, epoch, due))
 
     def _probe(self, key, target):
@@ -532,22 +592,17 @@ class _ActivityDiscovery:
                 observed = self.revisions.begin(key, target.home_dir, local_volume=_darwin_local_volume)
             except (OverflowError, OSError):
                 self._drop_revisions()
+        # 先取签名再读事实：读期间的改写只会让下一轮对不上，不会留下过时的安静依据。
+        old, started = self._settled.pop(key, None), time.monotonic()
+        stamp = _owner_fact_signature_or_none(target.home_dir) if self.note_quiet is not None else None
+        _FACTS_VALID_UNTIL.set(None)
         try:
             kind = _owner_fact_kind(target.home_dir)
             # 原谓词为登记表容错会吞部分读取错误；idle投影不能把这些错误当False。
-            scheduled = stamp = None
+            scheduled = None
             for relative in ("data/scheduler/store.json", "memory/curator/state.json"):
-                path = target.home_dir / relative
-                # With a runtime DB the layout cannot be fully watched. Skip only this *second*
-                # decode, never the primary facts above or the repair and publication below.
-                if not observed and kind == "none" and relative == "data/scheduler/store.json":
-                    stamp = self._ledger_revision(target.home_dir)
-                    old = self._retired_ledgers.get(key)
-                    if (stamp is not None and old and stamp == old[0] and time.monotonic() < old[1]
-                            and self._ledger_revision(target.home_dir) == stamp):
-                        continue
                 try:
-                    value = json.loads(path.read_text(encoding="utf-8"))
+                    value = json.loads((target.home_dir / relative).read_text(encoding="utf-8"))
                 except FileNotFoundError:
                     continue
                 if not isinstance(value, dict):
@@ -569,16 +624,9 @@ class _ActivityDiscovery:
                 quiet = observed and kind == "none"
                 if quiet and scheduled is not None:
                     quiet = self._observe_future_schedule(key, target.home_dir, scheduled, publication)
-                elif (stamp is not None and scheduled is not None and kind == "none"
-                      and self._observe_future_schedule(key, target.home_dir, scheduled, publication, ledger_only=True)
-                      and self._ledger_revision(target.home_dir) == stamp):
-                    # The existing page cursor serializes this small non-renewing witness set.
-                    self._retired_ledgers[key] = stamp, time.monotonic() + 60
-                    self._retired_ledgers.move_to_end(key)
-                    if len(self._retired_ledgers) > _FACT_MAX_ENTRY_COUNT:
-                        self._retired_ledgers.popitem(last=False)
                 elif quiet and key in self.revisions.storage:
                     quiet = False  # 新识别的旁件布局仍须有可核实的账本与定时来源。
+            self._settle(key, old, stamp, started, kind)
         except Exception:
             self._sweep_failed = True
             try:
@@ -1099,14 +1147,18 @@ def seed_registry_page_from_disk(
 # 函数用途: 判定一个 owner home 是否有待驱动的事实;贵的判定在文件没变时不再逐盘重读。
 def _owner_fact_kind(owner_home: Path) -> str:
     tick = _WAKE_REPAIR_TICK.set(False)
-    paged = _WAKE_SOURCE_PAGED.set(False)
+    paged = _FACTS_UNSETTLED.set(False)
     try:
         # 旧账本有自己的续点与正事实复核。不能在另一个缓存里把未完页当成无活。
         if _has_task_discovery_sources(owner_home):
-            return _evaluate_owner_fact_kind(owner_home, [])
+            deadlines = []
+            kind = _evaluate_owner_fact_kind(owner_home, deadlines)
+            if kind in ("none", "soft") and not _FACTS_UNSETTLED.get():
+                _FACTS_VALID_UNTIL.set(min(deadlines, default=math.inf))
+            return kind
         return _owner_fact_kind_cached(owner_home)
     finally:
-        _WAKE_SOURCE_PAGED.reset(paged)
+        _FACTS_UNSETTLED.reset(paged)
         _WAKE_REPAIR_TICK.reset(tick)
 
 
@@ -1133,7 +1185,7 @@ def _owner_fact_kind_cached(owner_home: Path) -> str:
     #      看不到新 wake。不一致时用新快照**有界**重判一次(最多一次,不是无界重试),仍不一致就
     #      只返回结论、不写缓存(下次调用照旧现读)。
     kind, elapsed = _probe_owner_fact_kind(owner_home)
-    if _WAKE_SOURCE_PAGED.get() or kind == "unknown" or elapsed < _FACT_MIN_CACHED_SECONDS:
+    if _FACTS_UNSETTLED.get() or kind == "unknown" or elapsed < _FACT_MIN_CACHED_SECONDS:
         _drop_owner_fact_kind(cache_key)
         _bump_fact_stat("cheap")
         return kind
@@ -1148,7 +1200,7 @@ def _owner_fact_kind_cached(owner_home: Path) -> str:
             _drop_owner_fact_kind(cache_key)
             return kind
         kind = rechecked
-        if _WAKE_SOURCE_PAGED.get() or kind == "unknown":
+        if _FACTS_UNSETTLED.get() or kind == "unknown":
             _drop_owner_fact_kind(cache_key)
             return kind
         try:
@@ -1207,6 +1259,8 @@ def _evaluate_owner_fact_kind(owner_home: Path, deadlines: list[float]) -> str:
     hard = _owner_has_hard_facts(owner_home, deadline_out=deadlines)
     if hard:
         return "settling" if hard == "settling" else "hard"
+    if hard is None:
+        _FACTS_UNSETTLED.set(True)  # 硬事实没核完时，软结论也只够这一轮用。
     if _owner_has_soft_facts(owner_home, deadline_out=deadlines):
         return "soft"
     return "unknown" if hard is None else "none"
@@ -1259,12 +1313,16 @@ def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]]
         parts.append((f"wake_attempts:{root}", _dir_own_signature(root / "wake_queue" / "attempts")))
         parts.append((f"policies:{root}", _dir_entries_signature(root / "progress_policies", "*.json")))
         parts.append((f"messages:{root}", _dir_entries_signature(root / "messages", "*.jsonl")))
+        parts.append((f"links:{root}", _dir_own_signature(root / "tasks")))
     parts.append(("agents", _pending_subagent_signature(owner_home)))
     # 启用旧账本时发现层读取自己的有界游标，因此聚合摘要只签起始代次。
     parts.append(("task_links", _dir_own_signature(owner_home.joinpath(*_TASK_DISCOVERY_WORKSPACE))))
     for label in ("tasks", "runs"):
         parts.append((f"ledger:{label}", _dir_own_signature(owner_home / label)))
     parts.append(("audit", _dir_entries_signature(owner_home / "audit", "*.jsonl")))
+    parts.append(("compact_archive", _dir_own_signature(owner_home / "compact" / "archive")))
+    config = _DISCOVERY_CURATOR_CONFIG.get()
+    parts.append(("curator_config", (config.revision() if config is not None else "",)))
     for relative in (
         "memory_policy.json",
         "memory/curator/state.json",
@@ -1272,17 +1330,36 @@ def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]]
         "memory/long_term/memory.jsonl.manifest.json",
         "memory/long_term/memory_read_index.sqlite3",
         "data/scheduler/store.json",
+        # 以下是登记维护期限时的读源；安静 owner 不再每轮重读它们，因此同批核对。
+        "data/maintenance.json",
+        "data/retired_business/v1/receipt.json",
+        "retention.json",
+        "quota.json",
+        ".owner-quota-ledger.json",
+        "owner_state.sqlite3",
+        "data/local_store.sqlite3",
+        "data/local_store/local.db",
+        "local_store/local.db",
     ):
-        parts.append((relative, _file_signature(owner_home / relative)))
+        parts.append((relative, _source_signature(f"{owner_home}/{relative}")))
     if (owner_home / "memory/curator/state.json").is_file():
         parts.append(("curator_inputs", (_soft_revision(owner_home),)))
-    # runtime.db 走 WAL:只 stat 主库会漏掉"提交只写了 -wal"的变化,三个文件一起签。
+    # runtime.db 走 WAL:只 stat 主库会漏掉"提交只写了 -wal"的变化,两个文件一起签。
+    # -shm 不是提交标记:每次只读打开都会改写它,签进去等于自己让自己失效。
     db_path = runtime_db_path(owner_home)
-    for suffix in ("", "-wal", "-shm"):
+    for suffix in ("", "-wal"):
         parts.append((f"runtime_db{suffix}", _file_signature(Path(f"{db_path}{suffix}"))))
-    for suffix in ("", "-wal", "-shm"):
         parts.append((f"data_runtime_db{suffix}", _file_signature(Path(f"{owner_home / 'data/runtime.db'}{suffix}"))))
+    parts.append(("owner_state_wal", _file_signature(owner_home / "owner_state.sqlite3-wal")))
     return tuple(parts)
+
+
+def _source_signature(path: str) -> tuple[Any, ...]:
+    """单个读源的代次。含 ctime：同尺寸改写后把 mtime 拨回去也看得出；-wal 不用它，以 root 打开就会改 ctime。"""
+    try:
+        return cache_stat_signature(os.stat(path))
+    except OSError:
+        return ("missing",)
 
 
 def _owner_fact_signature_digest(owner_home: Path) -> tuple[str, int]:
@@ -2138,6 +2215,7 @@ def _owner_runtime_wake_due(owner_home: Path, deadline_out: list[float] | None) 
     if due <= time.time():
         return True
     _add_deadline(deadline_out, due)
+    _FACTS_UNSETTLED.set(True)  # 准点唤醒靠每轮登记补挂定时器，不能因库没变就不再登记。
     return False
 
 
@@ -2238,6 +2316,7 @@ def memory_read_index_blocked(owner_home: Path) -> bool:
 # 函数用途: 判断指定 owner 的长期记忆派生读索引是否尚处于 missing/partial 待续建状态。
 def _memory_read_index_pending(owner_home: Path) -> bool:
     if memory_read_index_blocked(owner_home):
+        _FACTS_UNSETTLED.set(True)
         return False
     from .memory_store.read_index import MemoryReadIndex
 
@@ -2246,11 +2325,11 @@ def _memory_read_index_pending(owner_home: Path) -> bool:
             owner_home / "memory" / "long_term" / "memory.jsonl"
         ).coverage()
     except (OSError, UnicodeError, ValueError, TypeError):
+        _FACTS_UNSETTLED.set(True)
         return False
-    return isinstance(coverage, dict) and coverage.get("status") in {
-        "missing",
-        "partial",
-    }
+    if coverage["status"] == "unavailable":
+        _FACTS_UNSETTLED.set(True)
+    return coverage["status"] in {"missing", "partial"}
 
 
 def _has_pending_feedback_review(owner_home: Path) -> bool:
@@ -2260,9 +2339,13 @@ def _has_pending_feedback_review(owner_home: Path) -> bool:
         return False
     try:
         with _quiescent_probe_connection(owner_home) as conn:
-            return conn is not None and has_pending_memory_feedback_reviews(conn)
+            if conn is not None:
+                return has_pending_memory_feedback_reviews(conn)
     except (OSError, ValueError, sqlite3.Error):
+        _FACTS_UNSETTLED.set(True)
         return False
+    _FACTS_UNSETTLED.set(True)
+    return False
 
 
 # LLM: 内部解析沿canonical模型，不公开转导类型；原退避、pending/旧lease和时间边界不变。
@@ -2300,6 +2383,7 @@ def _has_pending_memory_curator_work(
         )
     except (OSError, UnicodeError, ValueError, TypeError):
         # 坏 state 不能证明有活;CuratorService 运行时会以结构化错误暴露,发现层不据此占工位
+        _FACTS_UNSETTLED.set(True)
         return False
     return curator_work_is_due(owner_home,state,curator_config=curator_config,
         timezone_name=timezone_name,deadline_out=deadline_out)
@@ -2673,7 +2757,7 @@ def _subagent_file_status(path: Path) -> tuple[tuple[Any, ...], os.stat_result |
         return ("missing",), None
     if S_ISLNK(info.st_mode):
         return _file_signature(path), info
-    return (info.st_mtime_ns, info.st_size, info.st_ino), info
+    return cache_stat_signature(info), info
 
 
 # LLM: 签名与wake游标独立；仅本页读取state/locator并按分类同源规则选择目标，签入目标存在性，读错则拒绝缓存。
@@ -3164,7 +3248,11 @@ def _subagent_run_has_wake_fact(
             payload = read_projection_object(state)
         else:
             payload = wake_projection_fields(state, info, _read_wake_state)
+    except FileNotFoundError:
+        # absent: 没有状态文件的目录没有可唤醒的事实；它的出现由读源签名盯着，不必每轮重读。
+        return missing
     except (OSError, UnicodeError, ValueError):
+        _FACTS_UNSETTLED.set(True)
         return missing
     if bool(payload.get("runtime_closeout_pending")):
         return str(payload.get("thread_id") or payload.get("conversation_thread_id") or "") if include_thread else True
@@ -4688,6 +4776,7 @@ class _TaskDiscoveryScan:
     positive: tuple | None = None
     links_exhausted: bool = False
     incomplete: bool = False
+    active: bool = False  # 本圈见过在册关联：结论还取决于任务账本，读源签名不覆盖那里
     retry_at: float = 0.0
     pending_path: tuple | None = None
 
@@ -4804,6 +4893,9 @@ def _probe_task_discovery_page(home, scan, read):
                 scan.link_paths = _task_discovery_paths(home, links=True)
                 scan.links_exhausted = False
                 incomplete, scan.incomplete = scan.incomplete, False
+                active, scan.active = scan.active, False
+                if active:
+                    _FACTS_UNSETTLED.set(True)
                 return None if incomplete else False
             paths = scan.legacy_paths if scan.legacy_paths is not None else scan.link_paths
             try:
@@ -4836,6 +4928,7 @@ def _probe_task_discovery_page(home, scan, read):
                         return True
                     scan.incomplete |= present is None
             elif (link := _active_discovery_link(home, path, read)) is not None:
+                scan.active = True
                 state_path = _discovery_state_path(home, link.get("task_path"))
                 if state_path is None:
                     try:
@@ -5047,6 +5140,7 @@ def _wake_record_matches(owner_home, path):
         if not isinstance(payload, dict):
             raise ValueError(f"wake record must be an object; actual_type={type(payload).__name__}")
     except (OSError, ValueError) as exc:
+        _FACTS_UNSETTLED.set(True)
         # 单条坏来源只保留待核，不得吞掉同页其它准确唤醒；复用有界诊断去重。
         if _OwnerHomeDiagnosticLedger.claim(f"wake-unreadable:{path}:{type(exc).__name__}"):
             detail = (exc.msg if isinstance(exc, json.JSONDecodeError) else
@@ -5110,6 +5204,7 @@ def _has_enabled_progress_policy(
             payload = _wake_source_json(path, owner_home)
             return not _source_recovery_blocked(owner_home, payload)
         except (OSError, ValueError):
+            _FACTS_UNSETTLED.set(True)
             return False
 
     if owner_home is None:
@@ -5144,7 +5239,7 @@ def _recovery_source_page(home, directory, deadline_out, *, matches, store_root,
         stored = _scan_receipt(home, receipt_path)
         old = _take_source_receipt(home, source, stored, stamp)
         if old and old.get("page"):
-            _WAKE_SOURCE_PAGED.set(True)
+            _FACTS_UNSETTLED.set(True)
         page, witness, due = {}, None, None
         held = old.get("stamp") if old else None
         written = isinstance(held, list) and held[:2] == stamp[:2] and held != stamp
@@ -5189,7 +5284,7 @@ def _recovery_source_page(home, directory, deadline_out, *, matches, store_root,
             consumed.append(due)
         complete = page["eof"] and not pending
         if not complete:
-            _WAKE_SOURCE_PAGED.set(True)
+            _FACTS_UNSETTLED.set(True)
         if old is not stored and list(pending_schedule_stamp(store_root)) != stamp:
             raise BlockingIOError("owner wake schedule changed during recovery")
         if not complete or (old and old.get("page")):
@@ -5234,6 +5329,7 @@ def _policy_due(path: Path, now: float, *, deadline_out: list[float] | None = No
     try:
         payload = _wake_source_json(path, owner_home)
     except (OSError, UnicodeError, ValueError):
+        _FACTS_UNSETTLED.set(True)
         return False
     if not isinstance(payload, dict) or not bool(payload.get("enabled", True)):
         return False

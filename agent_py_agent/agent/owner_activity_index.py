@@ -310,13 +310,18 @@ class OwnerActivityIndex:
                     ON CONFLICT(provider,owner_kind,owner_id) DO UPDATE SET {column}=excluded.{column}""", (*key, due_wall))
 
     def note_facts(self, owner, hard: bool | None, soft: bool | None, *, revision: int):
+        self.note_facts_page([(owner, hard, soft)], revision=revision)
+
+    def note_facts_page(self, rows, *, revision: int):
+        """同一轮核对过的一页 owner 一次提交；各行仍按自己的修订拒绝旧结果。"""
+        checked = time.time()
         with closing(self._connect()) as conn, conn:
-            conn.execute("""INSERT INTO owner_activity(provider,owner_kind,owner_id,hard_facts,soft_facts,facts_revision,facts_checked_at)
+            conn.executemany("""INSERT INTO owner_activity(provider,owner_kind,owner_id,hard_facts,soft_facts,facts_revision,facts_checked_at)
                 VALUES(?,?,?,?,?,?,?) ON CONFLICT(provider,owner_kind,owner_id) DO UPDATE SET
                 hard_facts=excluded.hard_facts,soft_facts=excluded.soft_facts,
                 facts_revision=excluded.facts_revision,facts_checked_at=excluded.facts_checked_at
                 WHERE excluded.facts_revision > owner_activity.facts_revision""",
-                (*owner_key(owner), hard, soft, revision, time.time()))
+                [(*owner_key(owner), hard, soft, revision, checked) for owner, hard, soft in rows])
 
     def note_activity(self, owner, at):
         with closing(self._connect()) as conn, conn:
