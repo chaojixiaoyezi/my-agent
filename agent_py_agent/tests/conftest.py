@@ -590,6 +590,25 @@ def pytest_sessionfinish(session, exitstatus):
 
 # LLM: 夹具仍按原MagicMock前后指纹判污染；仅清理本测试新建目录，保留既有残留与并行归因提示，不读取尺寸产物。
 # 函数用途: 在每条测试收尾检查并报告MagicMock目录污染，保留精确清理和原失败状态。
+@pytest.fixture(scope="module", autouse=True)
+def _retire_module_sqlite(tmp_path_factory):
+    """一个文件跑完，退役它在临时目录里留下的空闲 SQLite 连接。
+
+    进程级缓存只有 96 个名额；全量 CI 每 25 个文件共用一个进程，占满后面的文件会因借不到连接而红。
+    """
+    yield
+    pool = sys.modules.get("agent_py_agent.agent.io.sqlite_pool")
+    if pool is None:
+        return
+    from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
+
+    base = Path(os.path.realpath(tmp_path_factory.getbasetemp()))
+    for path in map(Path, list(pool.held_connections_by_db())):
+        if Path(os.path.realpath(path)).is_relative_to(base):
+            pool.invalidate(path)
+            retire_idle_runtime_connections(path)
+
+
 @pytest.fixture(autouse=True)
 def _repo_tree_guard(request):
     """仓库树防线：测试不能往起跑目录写 MagicMock/（见 _repo_tree_guard）。
