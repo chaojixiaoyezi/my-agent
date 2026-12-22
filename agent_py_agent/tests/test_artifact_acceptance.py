@@ -648,3 +648,54 @@ def test_contract_mutation_removing_required_markdown_section_fails(tmp_path: Pa
 
     assert result.ok is False
     assert [item.code for item in result.findings] == ["MARKDOWN_REQUIRED_SECTION_MISSING"]
+
+
+# 12-22：用户收到表格后让它加数据重新生成，网关在命令结束后把整张表逐格解析一遍，结果没有人用：30 万行（7.5 MB）多占 1.9 GB、
+#   21 秒，100 万行会把整台机器的内存用光。没有列要求时不解析单元格，内容太大的文件只核对格式标记，并说明没有检查内容。
+def test_the_check_of_a_table_parses_cells_only_when_columns_are_required(tmp_path: Path, monkeypatch) -> None:
+    from agent_py_agent.agent.contracts import artifact_openers
+    from agent_py_agent.agent.contracts.artifact_acceptance import (
+        ArtifactAcceptanceRequest,
+        validate_artifact,
+    )
+    from agent_py_agent.tests.support.xlsx_fixtures import write_xlsx_fixture
+
+    table = write_xlsx_fixture(tmp_path, "report.xlsx", sheets=[{"name": "s", "rows": [{"name": "A", "value": 1}], "columns": ["name", "value"]}])
+    parsed, parse = [], artifact_openers.worksheet_tables
+    monkeypatch.setattr(artifact_openers, "worksheet_tables", lambda *args: parsed.append(1) or parse(*args))
+    kind = {"artifact_kind": "xlsx"}
+    plain = validate_artifact(ArtifactAcceptanceRequest(path=table, validation_contract=kind))
+    assert plain.ok and not plain.findings and not parsed
+    wanted = validate_artifact(ArtifactAcceptanceRequest(path=table, validation_contract={**kind, "required_columns": ["name", "city"]}))
+    assert parsed and [item.code for item in wanted.findings] == ["XLSX_MISSING_REQUIRED_COLUMNS"]
+
+    raw = bytearray(table.read_bytes())
+    raw[raw.index(b"xl/worksheets/sheet1.xml") + len("xl/worksheets/sheet1.xml") + 5] ^= 0xFF
+    table.write_bytes(raw)
+    damaged = validate_artifact(ArtifactAcceptanceRequest(path=table, validation_contract=kind))
+    assert not damaged.ok and [item.code for item in damaged.findings] == ["XLSX_INVALID"]
+
+
+def test_big_files_are_not_opened_by_the_check(tmp_path: Path, monkeypatch) -> None:
+    from agent_py_agent.agent.contracts import artifact_acceptance, artifact_openers
+    from agent_py_agent.agent.contracts.artifact_acceptance import (
+        ArtifactAcceptanceRequest,
+        validate_artifact,
+    )
+    from agent_py_agent.tests.support.xlsx_fixtures import write_xlsx_fixture
+
+    table = write_xlsx_fixture(tmp_path, "report.xlsx", sheets=[{"name": "s", "rows": [{"name": "A", "value": n} for n in range(3000)], "columns": ["name", "value"]}])
+    limit = table.stat().st_size + 1000  # 文件本身不大，解开后超过上限
+    monkeypatch.setattr(artifact_openers, "ARTIFACT_CONTENT_MAX_BYTES", limit)
+    monkeypatch.setattr(artifact_acceptance, "ARTIFACT_CONTENT_MAX_BYTES", limit)
+    files = {"xlsx": table}
+    for name, data in {"json": b"[1]" + b" " * limit, "csv": b"a,b\n" + b"1,2\n" * limit, "zip": b"PK\x03\x04" + bytes(limit), "md": b"# a\n" * limit}.items():
+        files[name] = tmp_path / f"big.{name}"
+        files[name].write_bytes(data)
+    monkeypatch.setattr(Path, "read_text", lambda *_a, **_k: pytest.fail("whole file read"))
+    monkeypatch.setattr(Path, "read_bytes", lambda *_a, **_k: pytest.fail("whole file read"))
+    for kind, path in files.items():
+        report = validate_artifact(ArtifactAcceptanceRequest(path=path, validation_contract={"artifact_kind": kind}))
+        assert report.ok and [item.code for item in report.findings] == ["ARTIFACT_CONTENT_NOT_CHECKED"], kind
+    files["zip"].write_bytes(b"no archive" + bytes(limit))
+    assert not validate_artifact(ArtifactAcceptanceRequest(path=files["zip"])).ok

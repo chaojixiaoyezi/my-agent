@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2168,
+  "count": 2169,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4314,6 +4314,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "每个池的常驻线程硬上限（R3 §4.9）：只限定池内复用线程数，超出时改用一次性守护线程运行，从不限制准入。"
+    },
+    {
+      "name": "ARTIFACT_CONTENT_MAX_BYTES",
+      "file": "agent_py_agent/agent/contracts/artifact_openers.py",
+      "value": 33554432,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "measured: 12-22 用户收到表格后让它重新生成：30 万行（7.5 MB，解开 115 MB）的检查让网关多占 1.9 GB、21 秒，100 万行约 6 GB。"
     },
     {
       "name": "MAX_TRACE_DEPTH",
