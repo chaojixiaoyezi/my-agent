@@ -11116,6 +11116,14 @@
       "description": "首片写回被预算打断时的单次交接；只保留最近 16 份短游标（合计至多 256 KiB 正文），不持有 owner。"
     },
     {
+      "name": "_SETTLED_OWNER_MAX_COUNT",
+      "file": "agent_py_agent/agent/owner_wake_discovery.py",
+      "value": 16384,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "measured: 12-22 在 3.14.11t 上用 tracemalloc 实测每条 530 字节、满表 8.7MB；已知最大的真实数据副本为 11,399 户。"
+    },
+    {
       "name": "_SNAPSHOT_MAX_ENTRY_COUNT",
       "file": "agent_py_agent/agent/owner_wake_discovery.py",
       "value": 4,

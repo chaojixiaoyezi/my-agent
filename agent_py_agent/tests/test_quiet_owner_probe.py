@@ -8,6 +8,7 @@ import sqlite3
 import time
 from collections import Counter
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,7 @@ from agent_py_agent.agent import owner_activity_index as activity
 from agent_py_agent.agent import owner_wake_discovery as discovery
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.memory_store import promotion
+from agent_py_agent.agent.memory_store.curator_due import next_local_boundary
 from agent_py_agent.agent.memory_store.curator_models import MemoryCuratorConfig, MemoryCuratorState
 from agent_py_agent.agent.memory_store.read_index import MemoryReadIndex
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
@@ -410,6 +412,22 @@ def test_due_time_ends_the_cheap_path_without_any_file_change(rig):
     assert rig.look() == ("soft", False)
     assert rig.look() == ("soft", True)
     assert rig.look() == ("hard", False)  # nothing was written: only the clock passed the due time
+
+
+@RIG
+@pytest.mark.parametrize("hour", (0, 23))
+def test_daily_close_is_found_as_soon_as_its_hour_begins(rig, hour):
+    settings = discovery._DISCOVERY_CURATOR_CONFIG
+    token = settings.set(MemoryCuratorConfig(daily_finalize_hour=hour))
+    try:
+        close = next_local_boundary(datetime.now().astimezone() + timedelta(hours=1), "", hour)
+        closed = datetime.fromtimestamp(close).date() - timedelta(days=1)
+        rig.curated(last_daily_finalize_date=closed.isoformat())
+        rig.shift = close - time.time() - 3 * LAP - 30
+        rig.settle("none")
+        assert rig.look() == ("soft", False)  # nothing was written: the hour of the daily close has come
+    finally:
+        settings.reset(token)
 
 
 @RIG

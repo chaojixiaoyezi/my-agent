@@ -2437,8 +2437,8 @@ def curator_work_is_due(owner_home, state, *, curator_config=None, timezone_name
     if daily_finalize_due(state, current, config.daily_finalize_hour, window_seconds=config.interval_seconds):
         _add_deadline(deadline_out,next_local_boundary(current,timezone_name,0,next_day=True))
         return True
-    if state.last_daily_finalize_date != current.date().isoformat():
-        _add_deadline(deadline_out,next_local_boundary(current,timezone_name,config.daily_finalize_hour))
+    # 今天已收尾时，下一次资格切换在明天的收尾时刻（设成 0 点就是今天午夜），同样给出绝对时刻。
+    _add_deadline(deadline_out,next_local_boundary(current,timezone_name,config.daily_finalize_hour))
     success = parse_time(state.last_success_at)
     if success is None:
         return _curator_input_newer_than(owner_home,0.0)
