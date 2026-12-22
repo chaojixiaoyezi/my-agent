@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -530,8 +531,7 @@ def deliver_host_script_intent(
         attachments, block_reason = _sanitize_or_block_credential_send_attachments(attachments, active_reds)
         if block_reason is not None:
             return _script_delivery_refused("CREDENTIAL_ATTACHMENT_WITHHELD")
-    envelope = ReplyEnvelope(content=safe_content, attachments=attachments, format=envelope.format,
-                             evidence_refs=tuple(envelope.evidence_refs))
+    envelope = replace(envelope, content=safe_content, attachments=attachments, evidence_refs=tuple(envelope.evidence_refs))
     store = GatewayReplyDeliveryStore(owner_root / "data" / "channel-delivery")
     operation_ref = "host-delivery:" + context.idempotency_key
     identity = (context.channel, context.target, _host_payload_digest(envelope))
@@ -560,6 +560,10 @@ def deliver_host_script_intent(
     result: dict[str, object] = {"operation_ref": operation_ref, "status": _script_delivery_status(receipt, stored[1])}
     if result["status"] != "sent" and receipt.error_code:
         result["error_code"] = receipt.error_code
+    if envelope.urgent:
+        from ..scheduler.notice_reach import ring_facts
+
+        result["urgent"] = ring_facts(receipt)
     return result
 
 

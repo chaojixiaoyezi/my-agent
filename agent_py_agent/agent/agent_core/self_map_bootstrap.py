@@ -67,9 +67,10 @@ def _script_delivery_handler(agent, params):
 
     # LLM: 冻结上下文是唯一权威；当前活动run/attempt或owner已切换、回调run/task不符时拒绝，不改投其它运行或目标。
     # 函数用途: 在脚本exit=0且产物核验后受理一条投递意向，返回原host-delivery操作引用与状态。
-    def admit(*, run_id, task_id, request_key, message, attachments):
+    def admit(*, run_id, task_id, request_key, message, attachments, urgent=(), notify=None):
         from ..capability.channel_message_tool import deliver_host_script_intent
         from ..conversation.channels import DeliveryContext, ReplyEnvelope
+        from ..scheduler.notice_reach import ScriptReach
 
         current = getattr(agent, '_current_run_params', None)
         if (not frozen['run_id'] or (run_id, task_id) != (frozen['run_id'], frozen['task_id'])
@@ -81,13 +82,19 @@ def _script_delivery_handler(agent, params):
         if target_error or not channel or not target:
             raise ValueError(f'{target_error or "CHANNEL_ADAPTER_UNAVAILABLE"}: 当前运行没有可用的宿主投递目标')
         key = _script_delivery_key(owner_id, frozen['run_id'], frozen['task_id'], request_key)
-        receipt = deliver_host_script_intent(agent, DeliveryContext(
-            channel=channel, target=target, mode='proactive', request_id=frozen['request_id'],
-            thread_id=thread_id, task_id=frozen['task_id'], idempotency_key=key),
-            ReplyEnvelope(content=message, attachments=tuple(attachments)), request_key=request_key)
+        context = DeliveryContext(channel=channel, target=target, mode='proactive', request_id=frozen['request_id'],
+                                  thread_id=thread_id, task_id=frozen['task_id'], idempotency_key=key)
+        reach = ScriptReach.of(agent, frozen['task_id'], request_key) if urgent or notify is not None else None
+        ring = reach.ring_fields(urgent) if reach is not None else {}
+        told = reach.queue_people(notify, message, attachments) if notify is not None else {}
+        receipt = deliver_host_script_intent(agent, context,
+            ReplyEnvelope(content=message, attachments=tuple(attachments), **ring), request_key=request_key)
         if not receipt.get('operation_ref'):
             raise ValueError(f"{receipt.get('error_code') or 'CHANNEL_SEND_FAILED'}: 脚本投递未获宿主原持久受理")
-        return receipt
+        if reach is not None:
+            # 同键已有另一份内容时没有再发，也就没有新的加急结果。
+            reach.record_rings(receipt.get('urgent', ()))
+        return {**receipt, **told}
 
     return admit
 
