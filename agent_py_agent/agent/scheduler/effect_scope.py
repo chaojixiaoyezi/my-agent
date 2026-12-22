@@ -91,6 +91,7 @@ def scheduled_child_deadline(repository, root_id):
 
 
 # LLM: 子代理根只取原SubAgentTask.root_id，当前runner上下文不允许以模型自报参数冒充其它run。
+#   父边走到主会话的任务就是尽头：它不是子代理，没有子代理记录，这时是普通前台任务；链上其它记录缺失仍拒绝。
 #   定时续接派生的身份先还原成原根再查，直接 task_id 与子代理 root_id 两条路径同一规则。
 # 函数用途: 找到当前任务所属的原scheduler根，普通前台任务快速返回空。
 def _scheduled_root(agent, task_id):
@@ -100,7 +101,7 @@ def _scheduled_root(agent, task_id):
     child = current_subagent_run_id(agent)
     if not child:
         return value if value.startswith('srun_') else ''
-    seen = set()
+    seen, root = set(), ''
     while child and child not in seen:
         if child.startswith('srun_'):
             return _canonical_scheduled_root(child)
@@ -108,6 +109,8 @@ def _scheduled_root(agent, task_id):
         try:
             task = agent.subagents.load(child)
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
+            if child == root and isinstance(exc, FileNotFoundError):
+                break
             raise SchedulerEffectRejected('SCHEDULER_EFFECT_SOURCE_UNAVAILABLE') from exc
         if task is None:
             raise SchedulerEffectRejected('SCHEDULER_EFFECT_SOURCE_UNAVAILABLE')

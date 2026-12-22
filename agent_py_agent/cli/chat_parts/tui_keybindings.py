@@ -1406,6 +1406,17 @@ def _handle_ctrl_d_keybinding(event, params: TuiCreateKeybindingsParams) -> None
     _required_tui_runtime(params).set_notice("Press Ctrl-D again to exit")
 
 
+def _retain_open_completion(buffer: Any) -> bool:
+    state = buffer.complete_state
+    if state is None:
+        return False
+    if state.completions:
+        return True
+    # Buffer.auto_up/down 也会拦截空 state；撤销原对象后，迟到候选不会再写入原文档。
+    buffer.complete_state = None
+    return False
+
+
 # LLM: 主代理 Esc 发送本轮中断，子代理沿原停止入口；空闲双 Esc 才清空草稿，均不按正文改变 Goal。
 # 函数用途: 后台观察 Esc 仅返回；其它页面保持原中断与草稿清空行为。
 def _handle_escape_keybinding(event, params: TuiCreateKeybindingsParams) -> None:
@@ -1413,7 +1424,7 @@ def _handle_escape_keybinding(event, params: TuiCreateKeybindingsParams) -> None
         _handle_agent_back_keybinding(event, params)
         return
     buffer = params.input_area.buffer
-    if buffer.complete_state is not None:
+    if _retain_open_completion(buffer):
         buffer.cancel_completion()
         _reset_exit_arms(params)
         event.app.invalidate()
@@ -1461,7 +1472,7 @@ def _handle_escape_keybinding(event, params: TuiCreateKeybindingsParams) -> None
 # 函数用途: 空输入时导航已选代理或只读列表，其余保持折行、队列和历史导航顺序。
 def _handle_up_keybinding(event, params: TuiCreateKeybindingsParams) -> None:
     buffer = params.input_area.buffer
-    if buffer.complete_state is not None:
+    if _retain_open_completion(buffer):
         move_completion_selection(buffer, -event.arg)
         event.app.invalidate()
         return
@@ -1536,7 +1547,7 @@ def _restore_editable_queue(params: TuiCreateKeybindingsParams) -> bool:
 # 函数用途: 后台观察直接切换日志；主对话仍先回到最新消息再选择子代理。
 def _handle_down_keybinding(event, params: TuiCreateKeybindingsParams) -> None:
     buffer = params.input_area.buffer
-    if buffer.complete_state is not None:
+    if _retain_open_completion(buffer):
         move_completion_selection(buffer, event.arg)
         event.app.invalidate()
         return
@@ -1585,7 +1596,7 @@ def _handle_completion_or_history(
     direction: int,
 ) -> None:
     buffer = params.input_area.buffer
-    if buffer.complete_state is not None:
+    if _retain_open_completion(buffer):
         move_completion_selection(buffer, int(direction) * event.arg)
         event.app.invalidate()
         return

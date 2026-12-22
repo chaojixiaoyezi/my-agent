@@ -280,7 +280,7 @@ _NUMERIC_KNOBS = [
     "owner_agent_idle_seconds", "owner_agent_pool_max_agents",
     "owner_maintenance_scan_interval_seconds",
 ]
-_CREDENTIALS = ["api_key", "gateway_auth_token", "feishu_app_secret",
+_CREDENTIALS = ["api_key", "gateway_auth_token", "feishu_app_secret", "feishu_notify_app_secret",
                 "feishu_verification_token", "feishu_encrypt_key", "qq_app_secret"]
 
 
@@ -492,11 +492,11 @@ def test_listed_parameter_classification_has_exact_counts():
     from agent_py_agent.agent.capability.config import CapabilityConfig
 
     registry = listed_parameters()
-    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 237, "deployment": 200}
+    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 237, "deployment": 203}
     assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 22
-    assert len(DEPLOYMENT_ONLY_KEYS) == 176
+    assert len(DEPLOYMENT_ONLY_KEYS) == 179
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
-    assert len(registry) == 451
+    assert len(registry) == 454
     assert "background_report_settled_sample_entries" not in registry
     for key in (
         "model_retry_after_max_seconds",

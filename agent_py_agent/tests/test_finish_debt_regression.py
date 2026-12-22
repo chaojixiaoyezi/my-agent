@@ -47,7 +47,7 @@ def test_finish_projection_failure_retains_same_native_cleanup_debt(tmp_path, mo
     from agent_py_agent.agent.gateway_parts import logging as gateway_logging
     from agent_py_agent.agent.gateway_parts import recovery
     outer_error = OSError('synthetic response projection write unavailable')
-    original_response_writer = recovery.write_json_file_atomic
+    original_response_writer = recovery.update_json_file_atomic
     diagnostics = []
     original_report = gateway_logging._report_gateway_side_effect_error
 
@@ -56,11 +56,11 @@ def test_finish_projection_failure_retains_same_native_cleanup_debt(tmp_path, mo
         return original_report(stage, request_id, error)
 
     monkeypatch.setattr(gateway_logging, '_report_gateway_side_effect_error', report)
-    def fail_original_response_projection(path, payload, **kwargs):
+    def fail_original_response_projection(path, update, **kwargs):
         if path.parent == world.paths.responses:
             raise outer_error
-        return original_response_writer(path, payload, **kwargs)
-    monkeypatch.setattr(recovery, 'write_json_file_atomic', fail_original_response_projection)
+        return original_response_writer(path, update, **kwargs)
+    monkeypatch.setattr(recovery, 'update_json_file_atomic', fail_original_response_projection)
     server = GatewayHTTPServer(0, world.paths, params=GatewayHTTPServerParams(agent=agent))
     dispatcher = _RequestDispatcher(GatewayRunContext(agent, world.paths, tmp_path / 'synthetic.yaml'), world.paths)
     server.start()

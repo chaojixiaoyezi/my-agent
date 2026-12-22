@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
+from ...common.cancellation import ToolCancelled
 from ...settings.defaults import default_config_int
 from ...tooling.models import ToolHandlerOutcome
 
@@ -337,6 +338,8 @@ def _active_subagent_counts(agent: object) -> tuple[int, int]:
         from ...subagents.manager import creation_capacity_counts
 
         return creation_capacity_counts(agent, _current_root_task_id(agent))
+    except ToolCancelled:
+        raise
     except Exception as exc:
         from ...common.log_redaction import redact_sensitive_text
 

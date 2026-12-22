@@ -15,6 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.json_io import append_private_jsonl_records
 from ..gateway_parts.io import (
     gateway_terminal_cleanup_scope,
@@ -460,7 +461,8 @@ class WakeStore:
     # LLM: 保留调用方只取结果的原接口，严格错误处理须调用 pending_report。
     # 函数用途: 读取有界待处理信号，不消费队列。
     def pending(self, *, limit: int = 100, include_normal: bool = True, thread_id: str = "") -> list[WakeSignal]:
-        signals, _load_errors = self.pending_report(limit=limit, include_normal=include_normal, thread_id=thread_id)
+        # 调度只取候选；同刻名单等窗口结束再补。权威查缺与退役用 pending_report，不走此规则。
+        signals, _load_errors = self._pending_report(limit, include_normal, thread_id, cache_entry_trustworthy)
         return signals
 
     def planning_pending_cursor(self) -> WakePlanningCursor:
@@ -548,6 +550,11 @@ class WakeStore:
     def pending_report(
         self, *, limit: int = 100, include_normal: bool = True, thread_id: str = ""
     ) -> tuple[list[WakeSignal], list[dict[str, Any]]]:
+        return self._pending_report(limit, include_normal, thread_id, None)
+
+    def _pending_report(
+        self, limit: int, include_normal: bool, thread_id: str, names_due: Callable[[int], bool] | None,
+    ) -> tuple[list[WakeSignal], list[dict[str, Any]]]:
         signals: list[WakeSignal] = []
         load_errors: list[dict[str, Any]] = []
         urgent_selected = 0
@@ -558,7 +565,7 @@ class WakeStore:
                 else None
             )
             kind_signals, kind_errors = self._pending_kind_report(
-                kind, thread_id=thread_id, tier_limits=tier_limits,
+                kind, thread_id=thread_id, tier_limits=tier_limits, names_due=names_due,
             )
             if limit > 0 and kind == "urgent":
                 urgent_selected = sum(1 for item in kind_signals if item.urgency == "urgent")
@@ -619,6 +626,7 @@ class WakeStore:
         *,
         thread_id: str = "",
         tier_limits: tuple[int, int] | None = None,
+        names_due: Callable[[int], bool] | None,
     ) -> tuple[list[WakeSignal], list[dict[str, Any]]]:
         directory = self.storage.wake_queue_dir / kind
         index = self.storage.indexes.get(f"wake:{kind}")
@@ -628,16 +636,29 @@ class WakeStore:
             self._orphan_lock_swept_dirs.add(directory)
         observer = _discard_orphan_lock_entry if sweep else None
         scan_snapshot: _OrderedScanSnapshot | None = None
+        listing_errors = []
+
+        def read_directory(path, pattern):
+            # 813：真实 EIO 时 Path.glob 会给四条已落盘提醒返回零条零错；原回退枚举需保留 OSError。
+            try:
+                return sorted(entry for entry in path.iterdir() if entry.match(pattern))
+            except OSError as exc:
+                listing_errors.append({**runtime_error_report(exc, context="conversation.wake_queue.read"),
+                                       "path": str(path), "errno": exc.errno})
+                return []
+
         if thread_id:
             paths, use_index = selected_paths(
                 self.storage.indexes, index, directory, thread_id, _read_wake_signal_entry,
-                "wake_signal_id", on_entry=observer,
+                "wake_signal_id", on_entry=observer, unreadable=read_directory, names_due=names_due,
             )
         else:
-            paths = index.ordered_paths(directory, "*.json", on_entry=observer)
+            paths = index.ordered_paths(directory, "*.json", on_entry=observer, unreadable=read_directory)
             use_index, scan_snapshot = self.storage.indexes.usable_snapshot(
                 index, key=f"wake:{kind}", directory=directory, pattern="*.json",
             )
+        if listing_errors:
+            return [], listing_errors
         if use_index and tier_limits is not None:
             return self._pending_kind_ordered(
                 index,

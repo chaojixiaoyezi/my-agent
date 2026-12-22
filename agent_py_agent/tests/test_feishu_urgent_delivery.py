@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,6 +26,12 @@ from agent_py_agent.agent.delivery import (
     build_default_channel_registry,
 )
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.agent.user_space.storage_lanes import (
+    StorageLaneBudget,
+    StorageLaneRequest,
+    resolve_storage_lane,
+)
 from agent_py_agent.tests._fake_feishu import fake_feishu
 
 TO_ZHANG = DeliveryContext('feishu', 'ou_zhang', idempotency_key='alarm-1')
@@ -72,6 +79,22 @@ def test_the_same_delivery_again_returns_the_stored_outcomes_and_rings_nobody(tm
         UrgentOutcome('app', 'confirmed'), UrgentOutcome('phone', 'rejected', 230024, '公司的加急额度用完了'))
     assert (first.delivery_status, again.delivery_status) == ('sent', 'sent')
     assert len(feishu.calls) == calls
+
+
+def test_the_owners_storage_cleanup_never_forgets_that_somebody_was_rung(tmp_path, feishu):
+    first = _service(tmp_path).deliver(TO_ZHANG, ALARM)
+    owner = ensure_my_agent_home(tmp_path)
+    home = SimpleNamespace(owner_home_dir=owner.owner_home_dir, owner_data_dir=owner.owner_data_dir, owner_id=owner.owner_id)
+    records = _service(tmp_path)._host_delivery_store.root
+    assert records == Path(owner.owner_data_dir) / 'channel-delivery'
+    cursor, later = {}, time.time() + 400 * 86_400
+    for _pass in range(8):
+        cursor = resolve_storage_lane('outbox_delivery')(StorageLaneRequest('outbox_delivery', home, later, cursor,
+            StorageLaneBudget(64, 8 * 1024 * 1024, time.monotonic() + 5), False, False, None, None))['cursor']
+    assert cursor['count_complete'] is True
+
+    calls = len(feishu.calls)
+    assert _service(tmp_path).deliver(TO_ZHANG, ALARM).urgent == first.urgent == OK and len(feishu.calls) == calls
 
 
 @pytest.mark.parametrize('answer,status', [((400, {'code': 230027}), 'rejected'), (lambda call: None, 'unknown')])

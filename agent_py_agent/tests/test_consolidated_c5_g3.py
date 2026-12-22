@@ -87,6 +87,7 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     validate_lane_receipt,
 )
 from agent_py_agent.tests._hashing_embedder import LocalHashingEmbedder
+from agent_py_agent.tests.support.directory_clock import wait_for_later_tick
 from agent_py_agent.tests.test_decision_subagent import created, provider
 from agent_py_agent.tests.test_decision_subagent import prepared as prepared
 from agent_py_agent.tests.test_feishu_bot_observations import (
@@ -797,6 +798,7 @@ def test_user_capability_default_and_strict_false_are_live_deployment_values(tmp
     path = tmp_path / 'capability.yaml'
     path.write_text('feishu_user_subscriptions_enabled: false\n')
     assert load_capability_config(path).feishu_user_subscriptions_enabled is False
+    wait_for_later_tick(path)
     path.write_text('feishu_user_subscriptions_enabled: maybe\n')
     with pytest.raises(ValueError):
         load_capability_config(path)

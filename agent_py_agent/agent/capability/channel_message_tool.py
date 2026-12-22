@@ -23,10 +23,16 @@ from ..common.credential_artifact_paths import (
     user_artifact_subpath_parts,
 )
 from ..common.nofollow_fs import ManagedFileReadLimitExceeded, NoFollowPathError
+from ..contracts.owner_access import is_permission_admin
 from ..conversation.channels import (
+    URGENT_KINDS,
+    UrgentOutcome,
     project_message_paths_for_channel,
     project_user_reply,
+    requested_urgent_kinds,
+    urgent_outcome_text,
 )
+from ..conversation.host_actor import requesting_actor
 from ..delivery import (
     ChannelAttachment,
     ChannelCapabilities,
@@ -34,6 +40,7 @@ from ..delivery import (
     DeliveryService,
     ReplyEnvelope,
 )
+from ..delivery.urgent import urgent_identity
 from ..tooling.models import (
     BaseTool,
     EffectResolverPolicy,
@@ -59,6 +66,40 @@ _MAX_ATTACHMENT_COUNT = 10
 _MAX_EVIDENCE_REF_COUNT = 64
 
 
+# 两个发消息工具对 urgent 的同一段说明。精简目录会去掉参数说明，所以写进工具描述。
+URGENT_PARAMETER_HELP = (
+    "app 应用内加急，sms 短信加急，phone 电话加急，可多选。"
+    "只在用户明确要求加急、或任务写明要加急时传；短信和电话会真的打扰人，并用掉公司的加急额度。"
+)
+
+
+# 函数用途: 返回 urgent 参数的模型说明，两个发消息工具共用。
+def urgent_parameter_schema() -> dict[str, object]:
+    return {"type": "array", "items": {"type": "string", "enum": list(URGENT_KINDS)}, "maxItems": len(URGENT_KINDS),
+            "description": "可选加急：app 应用内、sms 短信、phone 电话。"}
+
+
+# 飞书拒绝加急时，需要人去处理的几种原因对应的错误码；其它原因已经写在结果的那句话里。
+_URGENT_ERROR_CODES = {
+    230024: "URGENT_QUOTA_EXHAUSTED",
+    230027: "FEISHU_APP_PERMISSION_REQUIRED",
+    99991672: "FEISHU_APP_PERMISSION_REQUIRED",
+}
+
+
+# LLM: 加急结果不改变消息本身的成败；用掉额度、缺权限等原因附上登记过的错误码和下一步，模型照着告诉用户，不重发。
+# 函数用途: 把每种加急的结果写进工具结果：给人看的一句话，以及需要用户或管理员做的事。
+def urgent_report(kinds: tuple[str, ...], outcomes: tuple[UrgentOutcome, ...]) -> tuple[dict[str, str], list[str]]:
+    from ..contracts.error_taxonomy import error_contract
+
+    known = {outcome.kind: outcome for outcome in outcomes}
+    # 回执里没有某一种的结果时如实说不知道，不能让人以为打过或没打过。
+    rows = [known.get(kind, UrgentOutcome(kind, "unknown")) for kind in kinds]
+    codes = dict.fromkeys(_URGENT_ERROR_CODES[row.provider_code] for row in rows if row.provider_code in _URGENT_ERROR_CODES)
+    return {row.kind: urgent_outcome_text(row) for row in rows}, [
+        f"{error_contract(code).recovery_hint}（{code}）" for code in codes]
+
+
 # LLM: send_message 是通道无关的模型入口，目标固定为当前 owner；不要新增 feishu_send 等重叠工具。
 # 函数用途: 返回发送文字或 owner 已登记附件的工具说明书。
 def build_send_message_model_spec() -> ToolModelSpec:
@@ -70,6 +111,7 @@ def build_send_message_model_spec() -> ToolModelSpec:
             "用户说‘发我/传给我/作为附件发送’时，在文件生成后调用；不需要用户提供飞书 ID。"
             "attachments 优先使用 Recent Artifact Refs 里的完整 path 或 artifact_id；不要猜测文件位置。"
             "飞书也支持本任务 output/ 下已写完文件的准确路径，例如 output/report.bin。"
+            "urgent 给当前用户本人加急（群里只提醒提出请求的人）：" + URGENT_PARAMETER_HELP
         ),
         input_schema={
             "type": "object",
@@ -88,6 +130,7 @@ def build_send_message_model_spec() -> ToolModelSpec:
                     "maxItems": _MAX_EVIDENCE_REF_COUNT,
                     "description": "正文实际依据的结构化证据引用；不从正文猜测。",
                 },
+                "urgent": urgent_parameter_schema(),
             },
             "additionalProperties": False,
         },
@@ -97,18 +140,22 @@ def build_send_message_model_spec() -> ToolModelSpec:
                 "用户要求把刚生成的文件作为附件发回当前会话",
                 "用户追问把上一个文件发我时复用 Recent Artifact Refs",
                 "需要主动给当前 owner 发送一条短消息",
+                "用户要求用应用内、短信或电话加急提醒他本人",
             ),
             avoid_when=(
                 "当前轮正常回复文字时直接最终回复，不额外发送",
                 "文件尚未生成或登记时先完成产物",
-                "不能给其他用户或任意群发送消息",
+                "不能给其他用户或任意群发送消息；通知别人用 notify_people",
+                "用户没有要求加急时不传 urgent",
             ),
-            keywords=("发我", "发送", "飞书", "附件", "传给我", "把文件给我", "send", "message", "attachment"),
+            keywords=("发我", "发送", "飞书", "附件", "传给我", "把文件给我", "叫我", "提醒我", "加急", "短信提醒我", "打电话提醒我",
+                      "send", "message", "attachment", "urgent"),
             examples=(
                 '{"tool":"send_message","message":"文件写好了。","attachments":["<Recent Artifact Refs path>"]}',
                 '{"tool":"send_message","attachments":["<已登记产物的完整 path>"]}',
+                '{"tool":"send_message","message":"数据库连不上了，请马上看一下。","urgent":["app","phone"]}',
             ),
-            default_deferred=True, deferred_summary="通过已连接的消息通道给当前用户发消息（含附件）",
+            default_deferred=True, deferred_summary="通过已连接的消息通道给当前用户发消息（含附件），可加急",
         ),
     )
 
@@ -191,7 +238,7 @@ class SendMessageTool(BaseTool):
             evidence_refs,
         )
         msg_text = str(params.get("message") or "").strip()
-        for tr in _active_credential_redactions_for_send(self.agent, scope):
+        for tr in active_credential_redactions(self.agent, scope):
             msg_text = tr.public_text(msg_text)
         payload = {
             "provider": provider,
@@ -201,6 +248,7 @@ class SendMessageTool(BaseTool):
             "attachments": refs,
             "evidence_refs": evidence_refs,
         }
+        payload.update(self._urgent_fields(params))
         encoded = json.dumps(
             payload,
             ensure_ascii=False,
@@ -280,6 +328,9 @@ class SendMessageTool(BaseTool):
         provider, target, owner_root, target_error = resolve_message_target(
             self.agent, str(params.get("notify_channel") or "")
         )
+        kinds = requested_urgent_kinds(params.get("urgent"))
+        if kinds and (refusal := self._urgent_refusal(kinds, provider, target_error)):
+            return _error(refusal, "URGENT_NOT_SUPPORTED")
         if target_error == 'DELIVERY_TARGET_MISSING':
             return _missing_delivery_target()
         if target_error:
@@ -292,7 +343,7 @@ class SendMessageTool(BaseTool):
         task_root = params.get("__artifact_task_root") or params.get("__artifact_registry_root")
         registry_root = params.get("__artifact_registry_root")
         current_roots = (Path(str(registry_root)),) if registry_root else ()
-        active_reds = _active_credential_redactions_for_send(self.agent, scope)
+        active_reds = active_credential_redactions(self.agent, scope)
         if active_reds and any(path_contains_credential_echo(ref, active_reds) for ref in attachment_refs):
             return _credential_attachment_withheld_outcome("CREDENTIAL_ECHO_IN_ATTACHMENT")
         registry_reports = {}
@@ -342,6 +393,7 @@ class SendMessageTool(BaseTool):
             content=message,
             attachments=attachments,
             evidence_refs=tuple(evidence_refs),
+            **self._urgent_fields(params),
         )
         preserve_host_paths = _turn_preserves_host_paths(self.agent, provider, target)
         base_context = DeliveryContext(
@@ -374,7 +426,7 @@ class SendMessageTool(BaseTool):
             return _missing_delivery_target()
         if receipt.delivery_status != "sent":
             failure = _error(
-                "消息或附件没有成功送达当前聊天通道",
+                "消息或附件没有成功送达当前聊天通道" + ("，也没有加急" if kinds else ""),
                 receipt.error_code or "CHANNEL_SEND_FAILED",
                 effect_outcome=(
                     "not_started"
@@ -394,6 +446,10 @@ class SendMessageTool(BaseTool):
             evidence_refs=evidence_refs,
         )
         payload['component_receipts'] = list(getattr(receipt, 'component_receipts', ()))
+        if kinds:
+            payload["urgent"], next_steps = urgent_report(kinds, receipt.urgent)
+            if next_steps:
+                payload["next_steps"] = next_steps
         # 经宿主 spool 发出时给出完整规范回执键；20 位 receipt_id 只是展示编号，不能单独作身份。
         spool = self._delivery.registry.capabilities_for(provider).component_receipts
         return _success_result(
@@ -406,6 +462,29 @@ class SendMessageTool(BaseTool):
             preserve_host_paths=preserve_host_paths,
             delivery_ref=f"host-delivery:{receipt_key}" if spool else "",
         )
+
+
+    # LLM: 去重键和实际投递共用：同一轮里“再打个电话”和原来那条不是同一件事。没有加急时为空，键与旧版本逐字节相同。
+    # 函数用途: 这次加急的方式和要提醒的人；群里只提醒提出请求的人，私聊就是收件人本人，不用另写。
+    def _urgent_fields(self, params: dict[str, Any]) -> dict[str, tuple[str, ...]]:
+        kinds = requested_urgent_kinds(params.get("urgent"))
+        if not kinds:
+            return {}
+        actor = requesting_actor(self.agent) if self.agent.home_paths.owner_kind == "group" else None
+        return {"urgent": kinds, "urgent_people": (actor.actor_id,) if actor is not None else ()}
+
+    # LLM: 发送前就说清楚不能加急和该怎么办；不把加急悄悄去掉、只发一条普通消息。其它收件目标问题仍由原检查说明。
+    # 函数用途: 判断这次加急在当前通道能不能做，能做返回空串。
+    def _urgent_refusal(self, kinds: tuple[str, ...], provider: str, target_error: str) -> str:
+        if target_error == "DELIVERY_TARGET_MISSING" and is_permission_admin(self.agent.home_paths):
+            return ("加急要发到飞书，但管理员还没有绑定飞书身份，消息没有发出。"
+                    "请管理员在与机器人的飞书私聊里发送 /admin <管理员密码>，绑定后再试；不需要加急就去掉 urgent。")
+        missing = [kind for kind in kinds if kind not in self._delivery.registry.capabilities_for(provider).urgent]
+        if missing and not target_error:
+            return f"当前聊天通道（{provider}）不支持加急（{'、'.join(missing)}），消息没有发出。加急只能用在飞书消息上；不需要加急就去掉 urgent。"
+        if self.agent.home_paths.owner_kind == "group" and requesting_actor(self.agent) is None:
+            return "群里加急只提醒提出请求的人，这次运行没有发起人，消息没有发出。请由本人在群里提出，或去掉 urgent。"
+        return ""
 
 
 # LLM: S12 只读本轮 RunParams 里宿主冻结的事实：on_chunk 是本请求的流写入器（preserve_host_paths 由受理时冻结的
@@ -460,7 +539,19 @@ def _delegated_origin_send_blocked(agent, provider, target):
 # LLM: 原tool-call/idempotency键只引用既有操作，事件根由宿主task树取得；原job CAS准入先于实际运输，只有明确未准入才报告not_started。
 # 函数用途: 在原显式发送入口取得事件资格，不持store锁跨运输；普通任务零scheduler写，原Delivery回执仍是结果权威。
 def _deliver_with_scheduler_scope(agent, delivery, context, envelope):
-    from ..scheduler.effect_scope import SchedulerEffectRejected, run_scheduler_delivery
+    from ..scheduler.effect_scope import SchedulerEffectRejected
+
+    try:
+        return deliver_in_scheduler_scope(agent, delivery, context, envelope)
+    except SchedulerEffectRejected as exc:
+        return _error('原监控已停止或来源不可核验，消息未发送', exc.error_code,
+            effect_outcome='not_started', effect_source_ref='scheduler:event_effect_admission')
+
+
+# LLM: send_message 和 notify_people 共用：有逐条回执的通道走宿主耐久投递，同一个键只发一次、每种加急只打一次。
+# 函数用途: 在当前运行的调度登记里投递一封信；原监控已停止时抛出 SchedulerEffectRejected，消息没有发出。
+def deliver_in_scheduler_scope(agent, delivery, context, envelope):
+    from ..scheduler.effect_scope import run_scheduler_delivery
 
     def send():
         if delivery.registry.capabilities_for(context.channel).component_receipts:
@@ -471,11 +562,7 @@ def _deliver_with_scheduler_scope(agent, delivery, context, envelope):
                 context, envelope)
         return delivery.deliver(context, envelope)
 
-    try:
-        return run_scheduler_delivery(agent, context, envelope, send)
-    except SchedulerEffectRejected as exc:
-        return _error('原监控已停止或来源不可核验，消息未发送', exc.error_code,
-            effect_outcome='not_started', effect_source_ref='scheduler:event_effect_admission')
+    return run_scheduler_delivery(agent, context, envelope, send)
 
 
 # 原投递回执里确定没有任何组件外发的状态；只有组件事实也全为 not_started 时脚本回执才报 failed。
@@ -521,7 +608,7 @@ def deliver_host_script_intent(
     if attachments is None or not context.idempotency_key or not (str(envelope.content or "").strip() or attachments):
         return _script_delivery_refused("SCRIPT_DELIVERY_REQUEST_INVALID")
     safe_content = str(envelope.content or "")
-    active_reds = _active_credential_redactions_for_send(
+    active_reds = active_credential_redactions(
         agent,
         {"request_id": context.request_id, "task_id": context.task_id, "session_id": context.thread_id},
     )
@@ -998,6 +1085,7 @@ def _receipt_key(
         "run_id": str(scope.get("run_id") or ""),
         "call_id": str(params.get("__tool_call_id") or ""),
         "attachments": [(item.artifact_id, item.sha256) for item in envelope.attachments],
+        **({"urgent": urgent_identity(envelope)} if envelope.urgent else {}),
     }
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
@@ -1137,7 +1225,7 @@ def _credential_attachment_withheld_outcome(block_reason: str) -> ToolHandlerOut
     )
 
 
-def _active_credential_redactions_for_send(agent: object, scope: dict[str, object]) -> tuple[Any, ...]:
+def active_credential_redactions(agent: object, scope: dict[str, object]) -> tuple[Any, ...]:
     from ..tooling.host_output_redaction import (
         active_turn_redactions_for_scope,
         turn_credential_redaction,

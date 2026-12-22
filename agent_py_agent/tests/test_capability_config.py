@@ -6,8 +6,10 @@
 测试能力配置模块：能力配置加载、默认值、权限控制。
 """
 import tempfile
+import time
 from dataclasses import fields
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -277,6 +279,10 @@ def test_legacy_capability_exports_share_canonical_classes_loader_and_cache(tmp_
 
     path = tmp_path / "capability.yaml"
     path.write_text("subagent_run_timeout: 56\n", encoding="utf-8")
+    # 检查稳定同代的共享缓存，时间片内的新文件另测，不强迫它缓存。
+    from agent_py_agent.agent.common import cache_freshness
+    monkeypatch.setattr(cache_freshness, 'time', SimpleNamespace(
+        time=lambda: time.time() + cache_freshness.CACHE_TRUST_AGE_SECONDS + 1))
     parses = []
     parser = capability_config.load_simple_yaml
 

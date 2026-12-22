@@ -7,6 +7,7 @@ from __future__ import annotations
 "冷 store(全量扫描) / 硬关索引 / 热索引 / 四种索引损坏"六种读取方式的结果逐字对比。
 """
 
+import errno
 import json
 import os
 import threading
@@ -818,7 +819,7 @@ def test_scan_index_does_not_prune_when_directory_is_unreadable(
     # C 槽位、改不动,所以这里直接对目标目录让生产用的 listing 助手返回 None(它只在
     # OSError 分支返回 None),从而确定性地走"不可列出"状态机。
     real_match_names = store_module._scan_dir_match_names  # noqa: SLF001
-    real_glob = Path.glob
+    real_scandir = os.scandir
     blocked = store.storage.wake_queue_dir / "urgent"
 
     # LLM: 仅替代匹配枚举入口制造读取失败，不修改原索引剪枝算法。
@@ -828,24 +829,24 @@ def test_scan_index_does_not_prune_when_directory_is_unreadable(
             return None
         return real_match_names(directory, pattern)
 
-    # LLM: glob替身按原测试目标制造失败，正常路径继续透传。
-    # 函数用途: 模拟回退枚举也遇到目录读取异常。
-    def broken_glob(self, pattern, *args, **kwargs):
-        if self == blocked:
-            raise PermissionError("模拟目录暂时不可读")
-        return real_glob(self, pattern, *args, **kwargs)
+    # 真实匹配与目录回读使用同一个系统枚举；只在本合成队列制造读取失败。
+    def broken_scandir(path="."):
+        if not isinstance(path, int) and Path(path) == blocked:
+            raise OSError(errno.EIO, "模拟目录暂时不可读", str(path))
+        return real_scandir(path)
 
     with monkeypatch.context() as patch:
-        # 情形一: 目录列不出来,但旧路径(glob)仍能枚举 → 结果与基线逐字一致。
+        # 情形一: 派生目录名单不可用,但权威目录仍能枚举 → 结果与基线逐字一致。
         patch.setattr(store_module, "_scan_dir_match_names", unreadable_match_names)
         snapshot = _wake_snapshot(store)
         assert snapshot == baseline
         assert set(index._entries) == before, "目录不可读时不得清掉任何有效条目"
         assert index.stats()["prunes"] == 0
-        # 情形二: 目录连枚举都失败 → 干净的"空结果",绝不能是半截结果;索引仍不被清。
-        patch.setattr(store_module.Path, "glob", broken_glob)
-        again = _wake_snapshot(store)
-        assert again == ([], [])
+        # 情形二：权威枚举也失败，回一项明确错误，不得把目录清空或报作成功。
+        patch.setattr(os, "scandir", broken_scandir)
+        signals, errors = _wake_snapshot(store)
+        assert not signals
+        assert [(e["path"], e["error_type"], e["errno"]) for e in errors] == [(str(blocked), "OSError", errno.EIO)]
         stats = index.stats()
         assert set(index._entries) == before
         assert stats["prunes"] == 0

@@ -7,7 +7,8 @@ import sqlite3
 import weakref
 from contextlib import contextmanager
 
-from .store_index import _SCAN_INDEX_REGISTRY_LOCK, _directory_fingerprint
+from ..common.cache_freshness import cache_entry_trustworthy
+from .store_index import _SCAN_INDEX_REGISTRY_LOCK, _canonical_scan_name, _directory_fingerprint
 
 # 各 Store 仍独立管理负载缓存；同进程的发布者只通知相同目录，目录不由注册表保活。
 _ACTIVE = weakref.WeakValueDictionary()
@@ -21,6 +22,7 @@ class _Directory:
     def __init__(self, lock, stamp):
         self.lock = lock
         self.stamp = stamp
+        self.unverified_since_ns: int | None = max(stamp[2:])
         self.pid = os.getpid()
         self.db = None
         self.dirty = set()
@@ -36,7 +38,6 @@ class _Directory:
             # SQLite 空文件名使用私有临时页，超出缓存后可溢写；关闭即删除。
             self.db = sqlite3.connect("", check_same_thread=False, isolation_level=None)
             weakref.finalize(self, self.db.close)
-            self.db.row_factory = sqlite3.Row
             self.db.execute("PRAGMA cache_size=-128")
             self.db.execute("CREATE TABLE files(name TEXT PRIMARY KEY, thread TEXT, due REAL) WITHOUT ROWID")
             self.db.execute("CREATE INDEX by_thread ON files(thread,due,name)")
@@ -84,6 +85,8 @@ def changing(path):
             view.revision = object()
             if view.stamp is not None and not view.writers:
                 view.stamp = after
+                if after is not None and view.unverified_since_ns is None:
+                    view.unverified_since_ns = max(after[2:])
 
 
 def _locator(indexes, index, path, reader, identity_key, usable, project):
@@ -104,12 +107,24 @@ def _locator(indexes, index, path, reader, identity_key, usable, project):
     return str(payload.get("thread_id") or ""), -math.inf
 
 
-def _select(view, directory, stamp, thread, due_before, locate):
+def _select(view, directory, stamp, thread, due_before, locate, names_due):
     with view.lock:
         if view.stamp is None or (not view.writers and view.stamp != stamp):
             return None
         revision = view.revision
-        changes = tuple(view.dirty)
+        changes = set(view.dirty)
+        known = None
+        since = view.unverified_since_ns
+        if since is not None and (names_due is None or names_due(since)):
+            known = {row[0] for row in view.db.execute("SELECT name FROM files")} if view.db is not None else set()
+    if known is not None:
+        # 两个发布者同拍改目录时，写后 stamp 不能证明只有本次名字变动。只补名字差集，不重读已知正文。
+        current_ns = max(stamp[2:])
+        settled = (names_due is not None and current_ns == since) or cache_entry_trustworthy(current_ns)
+        live = set(os.listdir(directory))
+        added = {name for name in live - known if name.endswith(".json") and _canonical_scan_name(name, "*.json")}
+        difference = (known - live) | added
+        changes.update(difference)
     # 锁外只读有变动的准确路径；不在 SQL 或存储缓存锁内打开文件。
     rows = []
     for name in changes:
@@ -127,6 +142,10 @@ def _select(view, directory, stamp, thread, due_before, locate):
             for name, row in rows:
                 view.put(name, row)
             view.dirty.clear()
+            if known is not None:
+                view.unverified_since_ns = None if settled else current_ns
+        elif known is not None:
+            view.dirty.update(difference)
         if view.stamp is None:
             return None
         names = view.select(thread, due_before)
@@ -136,7 +155,7 @@ def _select(view, directory, stamp, thread, due_before, locate):
 
 
 def selected_paths(indexes, index, directory, thread, reader, identity_key, *, on_entry=None,
-                   project=None, due_before=None):
+                   project=None, due_before=None, unreadable=None, names_due=None):
     """按真实目录版本复用定位；未跟踪的变更、冷启动、错误沿原目录入口核对。"""
     key = directory.absolute()
     prior = _active(key)
@@ -144,14 +163,14 @@ def selected_paths(indexes, index, directory, thread, reader, identity_key, *, o
     if prior is not None and stamp is not None and on_entry is None:
         try:
             paths = _select(prior, directory, stamp, thread, due_before,
-                            lambda path: _locator(indexes, index, path, reader, identity_key, True, project))
+                            lambda path: _locator(indexes, index, path, reader, identity_key, True, project), names_due)
             if paths is not None:
                 index.thread_files = prior
                 return paths, True
-        except (sqlite3.Error, UnicodeError):
+        except (OSError, sqlite3.Error, UnicodeError):
             with prior.lock:
                 prior.stamp = None
-    paths = index.ordered_paths(directory, "*.json", on_entry=on_entry)
+    paths = index.ordered_paths(directory, "*.json", on_entry=on_entry, unreadable=unreadable)
     usable = indexes.usable(index, key=index.name, directory=directory, pattern="*.json")
     if stamp is None or paths is not index._order_paths or (not usable and len(paths) <= index.max_entries):
         return paths, usable

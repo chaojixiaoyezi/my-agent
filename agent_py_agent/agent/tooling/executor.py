@@ -301,6 +301,7 @@ class ToolExecutor:
         call, sources, normalization_error, normalization_details = _normalized_call(request, runtime)
         states.append("normalized")
         if normalization_error:
+            personal = runtime.runtime_policy.input_policy.personal_parameters
             _LOGGER.warning(
                 "tool validation failed: tool=%s run=%s turn=%s error=%s "
                 "arguments_head=%r",
@@ -308,7 +309,8 @@ class ToolExecutor:
                 str(getattr(request.call, "run_id", "") or ""),
                 str(getattr(request.call, "turn_id", "") or ""),
                 normalization_error,
-                json.dumps(redact_sensitive_value(request.call.arguments), ensure_ascii=False)[:500],
+                json.dumps(redact_sensitive_value({name: "[已隐藏]" if name in personal else value
+                                                   for name, value in request.call.arguments.items()}), ensure_ascii=False)[:500],
             )
             evidence: dict[str, object] = {"failure_stage": ToolFailureStage.VALIDATION.value}
             if normalization_details:

@@ -1433,15 +1433,33 @@ def _retry_loose_terminal(paths, entry, *, now, period, max_bytes, grace):
             )
             if deferred:
                 return deferred[0]
-            if not unlinked and due > 0 and _present(paths.terminal / name):
-                # 已跟踪的原件仍在，保留清理资格给下一轮验证。
-                return due
+            if not unlinked and _present(paths.terminal / name):
+                if due > 0:
+                    return due
+                from .durable_commit import TERMINAL_COMMIT_TOKEN
+                from .response_renderer import read_gateway_terminal_envelope_report
+
+                # 821 启动在响应/完成回执之前：仅原规范件带本代令牌时保留候选位置，旧件仍归原整理循环。
+                source = read_gateway_terminal_envelope_report(paths.terminal / name)
+                if source.source_error is not None:
+                    raise source.source_error
+                token = source.payload.get(TERMINAL_COMMIT_TOKEN)
+                if token and source.payload.get("terminal_segment_generation") == token:
+                    return due
     except (BlockingIOError, TimeoutError):
         return due
     except (OSError, sqlite3.Error):
         return due
     except (ValueError, DataCorruptionError) as exc:
-        logger.warning("gateway_terminal_loose_reclaim_rejected error_type=%s", type(exc).__name__)
+        from ..observability.health_metrics import TERMINAL_CLOSEOUT
+
+        # 原因码都是一个下划线连成的词；带路径、空格或正文的异常文字不能进健康计数，只记类型。
+        code = str(exc).partition(":")[0]
+        reason = code if code.isascii() and code.isidentifier() else type(exc).__name__
+        TERMINAL_CLOSEOUT.add(f"loose_kept:{reason}")
+        logger.warning("gateway_terminal_loose_reclaim_rejected error_type=%s reason=%s request_hash=%s "
+                       "action=kept_for_maintenance", type(exc).__name__, reason,
+                       hashlib.sha256(name[:-5].encode()).hexdigest()[:16])
     return None
 
 

@@ -236,6 +236,7 @@ my-agent gateway ask "跑个长任务" --no-wait # 异步投递，返回 request
 my-agent gateway result <request_id>      # 读异步结果；不调用模型
 my-agent gateway logs --lines 80          # 最近日志；不调用模型
 my-agent feishu connect --scan            # 扫码接入飞书，自动建应用
+# 让 agent 用短信、电话加急提醒你，或用通知机器人通知别人：见 docs/guides/FEISHU_NOTIFY_GUIDE.md
 my-agent memory-list --limit 20           # 最近长期记忆；不调用模型
 my-agent memory-search "关键词"            # 搜索长期记忆；不调用模型
 my-agent local-doctor                     # 诊断记忆、gateway、子代理、本地事实源是否一致；不调用模型

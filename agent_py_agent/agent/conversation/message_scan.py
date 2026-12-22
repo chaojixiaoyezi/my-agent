@@ -427,7 +427,9 @@ def _hot_dedupe_db(path: Path, *, create=False, read_only=False):
             conn.execute(f"PRAGMA max_page_count={_HOT_INDEX_MAX_BYTES // page_bytes}")
             conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
         if create:
-            conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            # 822真实子代理读文件：已是模式2的消息去重库重复设置，仍多交一笔写事务。
+            if conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
+                conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
             conn.execute("CREATE TABLE IF NOT EXISTS dedupe_head (id INTEGER PRIMARY KEY CHECK(id=1), "
                          "slot INTEGER NOT NULL, source TEXT NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS dedupe_build (id INTEGER PRIMARY KEY CHECK(id=1), "

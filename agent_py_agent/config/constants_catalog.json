@@ -92,10 +92,10 @@
       "description": "幂等发送最多尝试 3 次：飞书接口偶发网络错误时重发，靠 message_id 去重防止重复投递。"
     },
     {
-      "name": "_FEISHU_URGENT_PEOPLE_PER_CALL",
+      "name": "_FEISHU_URGENT_CALL_MEMBERS",
       "file": "agent_py_agent/agent/adapter/feishu.py",
       "value": 200,
-      "unit": "",
+      "unit": "个成员",
       "category": "其它",
       "description": "飞书一次加急最多收 200 个人。"
     },

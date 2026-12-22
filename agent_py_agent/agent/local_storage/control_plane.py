@@ -37,13 +37,20 @@ _TAKEOVER_CANDIDATE_STATUSES = _BLOCKED_STATUSES | _FAILED_STATUSES
 class LocalStoreControlPlaneMixin:
 
     def upsert_agent_run(self, record: AgentRunRecord) -> AgentRunRecord:
-        now = time.time()
-        created_at = record.created_at or now
-        updated_at = record.updated_at or now
+        values = _run_values(record)
         with self._connection() as conn:
-            conn.execute(AGENT_RUN_UPSERT_SQL, agent_run_values(record, created_at, updated_at))
+            conn.execute(AGENT_RUN_UPSERT_SQL, values)
             conn.commit()
         return self.get_agent_run(record.run_id) or record
+
+    def publish_agent_run_and_rollup(self, record: AgentRunRecord) -> None:
+        """同次进度的运行行与根汇总同交；读取同根其它运行前仍持原写事务。"""
+        values = _run_values(record)
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(AGENT_RUN_UPSERT_SQL, values)
+            _write_task_rollup(conn, record.root_task_id)
+            conn.commit()
 
     def get_agent_run(self, run_id: str) -> AgentRunRecord | None:
         with self._passive_connection() as conn:
@@ -54,8 +61,7 @@ class LocalStoreControlPlaneMixin:
         # 先拿写事务，防止读取同根旧快照后把别的 run 已发表的汇总覆盖回去。
         with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            rollup = _build_task_rollup(task_id, _read_agent_runs_for_task(conn, task_id))
-            conn.execute(TASK_ROLLUP_UPSERT_SQL, task_rollup_values(rollup, rollup.updated_at or time.time()))
+            rollup = _write_task_rollup(conn, task_id)
             conn.commit()
         return rollup
 
@@ -100,6 +106,17 @@ class LocalStoreControlPlaneMixin:
     def _agent_runs_for_task(self, task_id: str) -> list[AgentRunRecord]:
         with self._passive_connection() as conn:
             return _read_agent_runs_for_task(conn, task_id)
+
+
+def _run_values(record: AgentRunRecord) -> tuple[object, ...]:
+    now = time.time()
+    return agent_run_values(record, record.created_at or now, record.updated_at or now)
+
+
+def _write_task_rollup(conn, task_id: str) -> TaskRollupRecord:
+    rollup = _build_task_rollup(task_id, _read_agent_runs_for_task(conn, task_id))
+    conn.execute(TASK_ROLLUP_UPSERT_SQL, task_rollup_values(rollup, rollup.updated_at or time.time()))
+    return rollup
 
 
 def _read_agent_runs_for_task(conn, task_id: str) -> list[AgentRunRecord]:

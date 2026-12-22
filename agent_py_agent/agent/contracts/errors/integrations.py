@@ -569,6 +569,35 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         '飞书返回内容无法核验。保留原资源和错误码，告知本人此次读取受阻；勿当作空结果继续写入。',
     ),
     error_entry(
+        'FEISHU_NOTIFY_NOT_CONFIGURED', 'configuration', RecoveryAction.REPORT_BLOCKER,
+        '没有配置通知机器人，不能通知别人，这次什么都没有发。告诉用户：请管理员填写 feishu_notify_app_id 和 feishu_notify_app_secret 并重启 Gateway，步骤见 docs/guides/FEISHU_NOTIFY_GUIDE.md。',
+    ),
+    error_entry(
+        'FEISHU_NOTIFY_NOT_ALLOWED', 'permission', RecoveryAction.REPORT_BLOCKER,
+        '当前用户不能用通知机器人通知别人，这次什么都没有发。告诉用户：请管理员在 feishu_notify_allowed_users 里加上他的飞书 open_id（或填 all）并重启 Gateway；不要换别的办法代发。',
+    ),
+    error_entry(
+        'FEISHU_NOTIFY_PERSON_NOT_FOUND', 'validation', RecoveryAction.REQUEST_USER_INPUT,
+        '有人找不到或者有同名的人，所以一条都没有发。把结果里列出的每个人告诉用户：同名的请他选是哪个部门的，找不到的请他给手机号、邮箱，或在群里 @ 对方；然后把整批人重新提交一次。不要猜人，也不要只发给一部分人。',
+    ),
+    error_entry(
+        'FEISHU_DIRECTORY_SYNCING', 'state', RecoveryAction.RETRY_AFTER_BACKOFF,
+        '公司通讯录还在同步，暂时不能按姓名找人，这次一条都没有发。等一分钟后把同一次通知原样重新提交；着急就向用户要手机号或邮箱。',
+        retryable=True,
+    ),
+    error_entry(
+        'URGENT_NOT_SUPPORTED', 'configuration', RecoveryAction.CHANGE_STRATEGY,
+        '这里不能加急，消息没有发出。加急只能用在飞书消息上：按结果里的说明先绑定飞书，或在用户同意后去掉 urgent 发普通消息；不要自行去掉加急。',
+    ),
+    error_entry(
+        'URGENT_QUOTA_EXHAUSTED', 'configuration', RecoveryAction.REPORT_BLOCKER,
+        '消息已经送达，只是加急没有打出去：公司的加急额度用完了。告诉用户，请飞书管理员购买或等额度恢复；不要重发消息，也不要重复加急。',
+    ),
+    error_entry(
+        'FEISHU_APP_PERMISSION_REQUIRED', 'permission', RecoveryAction.REPORT_BLOCKER,
+        '飞书应用没有开通需要的权限。告诉用户：请管理员在飞书开放平台给对应的机器人开通并发布新版本（应用内加急 im:message.urgent，短信加急 im:message.urgent:sms，电话加急 im:message.urgent:phone，按手机号或邮箱找人 contact:user.id:readonly）；开通前不要重试，已经送达的消息不要重发。',
+    ),
+    error_entry(
         "REMOTE_AGENT_PUSH_NETWORK_DISABLED", "permission",
         RecoveryAction.CHANGE_STRATEGY,
         "当前任务或用户禁用网络，未发送远端推送；核对原宿主权限，不换入口、节点别名或他人身份绕过。"),

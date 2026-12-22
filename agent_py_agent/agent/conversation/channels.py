@@ -320,6 +320,12 @@ class UrgentOutcome:
 _URGENT_WORDS = {"app": ("应用内加急", "发"), "sms": ("短信加急", "发"), "phone": ("电话加急", "打")}
 
 
+# LLM: 去重键和进度卡片在参数校验之前就要用，写错类型的先当作没有，随后由校验拒绝，不会真的发出去。
+# 函数用途: 从工具参数里取出要的加急方式，去重并按固定顺序排好；没有加急时为空。
+def requested_urgent_kinds(value: object) -> tuple[str, ...]:
+    return tuple(kind for kind in URGENT_KINDS if kind in value) if isinstance(value, list) else ()
+
+
 # 函数用途: 列出加急方式的叫法，例如“短信加急、电话加急”。
 def urgent_names(kinds) -> str:
     return "、".join(_URGENT_WORDS[kind][0] for kind in kinds)
@@ -497,6 +503,7 @@ __all__ = [
     "ReplyEnvelope",
     "URGENT_KINDS",
     "UrgentOutcome",
+    "requested_urgent_kinds",
     "urgent_names",
     "urgent_outcome_text",
     "urgent_reason_text",
