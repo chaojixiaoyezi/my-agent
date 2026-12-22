@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import time
 
 import pytest
 
@@ -194,6 +195,29 @@ def test_log_query_credentials_do_not_leak_after_source_delimiters(secret: str) 
 def test_log_userinfo_credentials_do_not_leak_after_source_delimiters(secret: str, scheme: str) -> None:
     safe = redact_sensitive_text(f'{scheme}://user:{secret}@host/path status=200')
     assert safe == f'{scheme}://user:<redacted>@host/path status=200'
+
+
+# 无 GIL 的解释器里一次正则调用不返回，下一次垃圾回收就停住所有线程；工具输出单流可达 4 MB。
+@pytest.mark.parametrize("code_file", [False, True])
+@pytest.mark.parametrize(("unit", "chars"), [
+    ('"http://host123:8080/path",', 200_000),  # 压成一行、带端口地址的 JSON
+    ("a-", 60_000),
+    ("a.", 60_000),
+    ("sk-aaaaaaaaaa", 200_000),
+    ("a://" + "%" + "0" * 30_000 + " ", 60_000),
+])
+def test_long_lines_with_many_addresses_take_linear_time(unit: str, chars: int, code_file: bool) -> None:
+    text = unit * (chars // len(unit))
+    started = time.thread_time()
+    redact_sensitive_text(text, code_file=code_file)
+    assert time.thread_time() - started < 2.0
+
+
+def test_password_after_many_plain_addresses_on_one_line_is_still_hidden() -> None:
+    text = '"http://host:8080/a",' * 50 + '"postgres://user:s3cret@db/x"' + ',"http://host:8080/b"'
+    safe = redact_sensitive_text(text)
+    assert "s3cret" not in safe
+    assert safe == '"http://host:<redacted>@db/x","http://host:8080/b"'
 
 
 # LLM: rejectdiag3：authorization 补进文本清洗词表（rejectdiag2 初审实测 JSON 形状漏遮）；覆盖
