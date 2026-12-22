@@ -598,11 +598,15 @@ def pytest_sessionfinish(session, exitstatus):
 # 函数用途: 在每条测试收尾检查并报告MagicMock目录污染，保留精确清理和原失败状态。
 @pytest.fixture(scope="module", autouse=True)
 def _reset_module_process_state(tmp_path_factory):
-    """一个文件跑完，还原它留在进程里的两样东西；全量 CI 每 25 个文件共用一个进程，不还原会弄红后面的文件。
+    """一个文件跑完，还原它留在进程里的三样东西；全量 CI 每 25 个文件共用一个进程，不还原会弄红后面的文件。
 
     MCP 停机标记：产品停机后进程就退出，测试进程还要继续用。SQLite 空闲连接：进程级缓存只有 96 个名额。
+    缓存容量的并发槽位：Gateway 启动时按配置登记一次，之后的缓存上限都按它放大。
     """
     yield
+    capacity = sys.modules.get("agent_py_agent.agent.common.cache_capacity")
+    if capacity is not None:
+        capacity.reset_for_tests()
     mcp_client = sys.modules.get("agent_py_agent.agent.tooling.mcp_client")
     if mcp_client is not None:
         mcp_client._SHARED_DRAINING = False

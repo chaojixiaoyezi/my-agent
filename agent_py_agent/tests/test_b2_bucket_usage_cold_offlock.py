@@ -149,9 +149,11 @@ def test_repeated_cold_summary_reuses_the_published_prefix(tmp_path, monkeypatch
     store.model_usage.append_once(_request(thread_id, _LEGACY_EVENTS))
     decoded = {"count": 0}
     real = ThreadModelUsageEvent.from_dict
+    reader = threading.get_ident()
 
     def counting(data):
-        decoded["count"] += 1
+        # append_once 之后，用量来源的后台工位也会读一批；这里只数本线程这次汇总自己读的。
+        decoded["count"] += threading.get_ident() == reader
         return real(data)
 
     monkeypatch.setattr(ThreadModelUsageEvent, "from_dict", staticmethod(counting))

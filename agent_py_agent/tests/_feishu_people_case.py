@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import logging
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.conversation.host_actor import HostChannelActor
@@ -33,6 +34,13 @@ def company(service):
 # 日志里绝不能出现的内容：手机号、邮箱、两个应用的 open_id 和 union_id。
 def private_values(service):
     return [value for row in service.people for value in (row['union_id'], row['mobile'], row['email'], *row['open_ids'].values())]
+
+
+# 测试正文里写过的日志；收尾时 caplog.text 已经清空，要按阶段取。两条旧日志不算：发送成功只留编号末 6 位，而替身的编号
+# 比 6 位还短；建库日志带着用户自己的目录名。
+def logged(caplog):
+    lines = map(logging.Formatter().format, caplog.get_records('call'))
+    return '\n'.join(line for line in lines if not line.startswith(('NATIVE_CHANNEL_SEND_OK ', 'SQLITE_SCHEMA_REINSTALLED ')))
 
 
 def make_agent(root, who=ADMIN, allowed=('admin',), **config):

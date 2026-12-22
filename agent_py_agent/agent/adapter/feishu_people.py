@@ -9,6 +9,7 @@ from dataclasses import dataclass, field, replace
 
 from ..common.person_ref import PersonRef, read_person_ref
 from ..contracts.owner_access import is_permission_admin
+from ..conversation.history_page import read_conversation_history_page
 from ..conversation.host_actor import requesting_actor
 from ..delivery.registry import NOTIFY_CHANNEL
 from ..user_space.admin_channel_identity import (
@@ -17,22 +18,14 @@ from ..user_space.admin_channel_identity import (
     list_admin_channel_identities,
 )
 from ..user_space.identity_store import lookup_provider_identity
+from .feishu_directory import Person, find_by_name
 from .feishu_mentions import normalize_mentions
 from .feishu_provider_facts import FeishuProviderFactError, _message, _provider
 
 PERSON_NOT_FOUND = "FEISHU_NOTIFY_PERSON_NOT_FOUND"
-# 公司通讯录按姓名没有给出人时，各种情况对应的错误码；原因文字由通讯录给出。
-_DIRECTORY_CODES = {"none": PERSON_NOT_FOUND, "no_permission": "FEISHU_APP_PERMISSION_REQUIRED",
+# 公司通讯录按姓名没有给出唯一的人时，各种情况对应的错误码；原因文字由通讯录给出，同名时里面列着每个人的部门。
+_DIRECTORY_CODES = {"ambiguous": PERSON_NOT_FOUND, "none": PERSON_NOT_FOUND, "no_permission": "FEISHU_APP_PERMISSION_REQUIRED",
                     "syncing": "FEISHU_DIRECTORY_SYNCING", "unavailable": "FEISHU_PROVIDER_UNAVAILABLE"}
-
-
-@dataclass(frozen=True)
-class Person:
-    """一个可以用通知机器人找到的人；label 是给人看的称呼，例如“张三”或“尾号 1234”。"""
-
-    union_id: str = field(repr=False)
-    label: str
-    source: str
 
 
 @dataclass(frozen=True)
@@ -71,28 +64,28 @@ def notify_refusal(agent) -> tuple[str, str]:
     if agent.home_paths.owner_kind == "group" and requesting_actor(agent) is None:
         return "FEISHU_NOTIFY_NOT_ALLOWED", "群里要由具体的人提出请求，这次运行没有发起人，不能用通知机器人"
     try:
-        permitted = allowed & _requester_names(agent)
+        if _is_allowed(agent, allowed):
+            return "", ""
     except AdminIdentityStoreError as exc:
         return "FEISHU_NOTIFY_NOT_ALLOWED", f"核对不了管理员身份，不能用通知机器人：{exc}"
-    if permitted:
-        return "", ""
     return "FEISHU_NOTIFY_NOT_ALLOWED", (
         "管理员没有允许这位用户通过通知机器人通知别人。要开放的话，请管理员把他的飞书 open_id 加进配置"
         " feishu_notify_allowed_users（或填 all）并重启 Gateway")
 
 
 # LLM: 本机管理员在终端和飞书里是同一个人，所以两边都算 admin，也认他绑定的飞书 open_id；他在群里说话时认绑定的身份。
-#   名单里的编号都是飞书 open_id，其他聊天软件的普通用户只有 all 能放行。
-# 函数用途: 列出提出请求的人在允许名单里可能的写法。
-def _requester_names(agent) -> set[str]:
+#   名单里的编号都是飞书 open_id，其他聊天软件的普通用户只有 all 能放行。每轮都会判断，能直接定下来的就不读绑定文件。
+# 函数用途: 判断提出请求的人在不在允许名单里。
+def _is_allowed(agent, allowed: set[str]) -> bool:
     home, config = agent.home_paths, agent.config
     if is_permission_admin(home):
-        return {"admin", *(row.user_id for row in list_admin_channel_identities(home.root) if row.channel == "feishu")}
+        return "admin" in allowed or any(
+            row.channel == "feishu" and row.user_id in allowed for row in list_admin_channel_identities(home.root))
     person = requesting_actor(agent).actor_id if home.owner_kind == "group" else config.my_agent_owner_id
-    names = {person} if home.owner_provider == "feishu" else set()
-    if config.admin_channel_identity_enabled and find_admin_channel_identity(home.root, home.owner_provider, person):
-        names.add("admin")
-    return names
+    if home.owner_provider == "feishu" and person in allowed:
+        return True
+    return ("admin" in allowed and config.admin_channel_identity_enabled
+            and find_admin_channel_identity(home.root, home.owner_provider, person) is not None)
 
 
 # LLM: 每一项都有答案：要么是人，要么是原因；同一个人写了两种方式只算一次。任何查询失败都不会变成少一个人。
@@ -170,19 +163,12 @@ def _chat_members(agent) -> dict[str, str]:
     return {name: open_id for open_id, name in names.items() if counts[name] == 1}
 
 
-# LLM: 通讯录模块反过来用这里的 Person，所以在用到时才导入。它给的原因已经是中文，直接交给用户。
+# LLM: 通讯录给的原因写明了有哪些人、该怎么办，直接交给用户。
 # 函数用途: 在公司通讯录里按姓名找一个人，找不到、同名、没权限、还在同步都说清楚。
 def _from_directory(agent, entry: PersonRef) -> Person | PersonProblem:
-    from .feishu_directory import find_by_name
-
     lookup = find_by_name(agent, entry.value)
     if lookup.status == "found":
         return _person(entry, lookup.people[0].union_id, lookup.people[0].label)
-    if lookup.status == "ambiguous":
-        # 太常见的名字只列前 10 个，用户多半会改给手机号。
-        choices = "、".join(person.label for person in lookup.people[:10]) + ("……" if len(lookup.people) > 10 else "")
-        return _problem(entry, PERSON_NOT_FOUND, f"公司里有 {len(lookup.people)} 个人叫这个名字：{choices}。"
-                             "请用户说是哪一位，再照这里的写法带上部门，或者改用手机号、邮箱")
     return _problem(entry, _DIRECTORY_CODES[lookup.status], lookup.reason)
 
 
@@ -253,19 +239,35 @@ def _chat_id(actor) -> str:
     return actor.conversation_id.partition(":thread:")[0]
 
 
-# LLM: 消息编号取自本线程里这次请求的用户消息和运行中补充的消息；@ 的对应关系只从飞书原消息读，不猜、不存。
+# LLM: 从最新的记录往回翻，翻到这次请求自己的那条消息为止；它后面可能已经积累了几百条进度，不能只看最后几条。
+#   3200 条里还没有，就是很久以前的请求（例如老的定时任务），按找不到处理，请用户重新写明是谁。
+# 函数用途: 列出这次请求的用户消息，包括运行中补充的，每条是 (飞书消息编号, 正文)。
+def _request_messages(agent, actor) -> list[tuple[str, str]]:
+    task_id, path = agent._current_run_params.task_id, agent.conversation_store.storage.message_path(actor.source_thread_id)
+    messages, before = [], None
+    for _page in range(16):
+        page = read_conversation_history_page(path, actor.source_thread_id, before=before, limit=200)
+        for row in page.rows:
+            added = row.metadata.get("kind") == "active_turn_user_input" and row.metadata.get("task_id") == task_id
+            if row.role == "user" and (added or row.metadata.get("gateway_request_id") == actor.entry_request_id):
+                messages.append((row.channel_message_id, row.content))
+        # 只有请求自己的那条消息带 conversation_request_id 的用户行；再往前都不属于这次请求。
+        reached = any(row.role == "user" and row.metadata.get("conversation_request_id") == actor.entry_request_id for row in page.rows)
+        if reached or page.errors or not page.before:
+            break
+        before = page.before
+    return messages
+
+
+# LLM: @ 的对应关系只从飞书原消息读，不猜、不存。
 # 函数用途: 读出这次请求的消息里每个占位符指的人：占位符 -> {open_id: 姓名}。
 def _turn_mentions(agent, actor, keys: set[str]) -> dict[str, dict[str, str]]:
-    task_id = agent._current_run_params.task_id
-    rows, _damaged = agent.conversation_store.messages.recent_report(actor.source_thread_id, limit=200)
     seen = {key: {} for key in keys}
-    for row in rows:
-        own = row.role == "user" and (row.metadata.get("gateway_request_id") == actor.entry_request_id
-            or row.metadata.get("kind") == "active_turn_user_input" and row.metadata.get("task_id") == task_id)
-        if not own or not row.channel_message_id or not keys & set(re.findall(r"@_user_\d+", row.content)):
+    for message_id, content in _request_messages(agent, actor):
+        if not message_id or not keys & set(re.findall(r"@_user_\d+", content)):
             continue
         _adapter, token = _provider(agent)
-        message = _message(token, _chat_id(actor), row.channel_message_id)
+        message = _message(token, _chat_id(actor), message_id)
         mentions = message.get("mentions") or ()
         for mention, person in zip(mentions, normalize_mentions(mentions), strict=True):
             if person["key"] in keys and person["open_id"]:

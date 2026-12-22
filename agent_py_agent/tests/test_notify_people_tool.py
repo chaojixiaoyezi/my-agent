@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import logging
-import sys
 import time
 from dataclasses import replace
 from types import SimpleNamespace
@@ -11,12 +10,16 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.adapter import feishu as feishu_adapter
+from agent_py_agent.agent.adapter import feishu_people
 from agent_py_agent.agent.adapter.feishu_people import Person
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.capability import notify_people_tool
 from agent_py_agent.agent.common.cancellation import CancellationToken
 from agent_py_agent.agent.conversation.host_actor import HostChannelActor
-from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
+from agent_py_agent.agent.user_space.admin_channel_identity import (
+    admin_channel_identities_path,
+    bind_admin_channel_identity,
+)
 from agent_py_agent.agent.user_space.approval_mode import execute_approval_mode_operation
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests._fake_feishu import fake_feishu
@@ -28,6 +31,7 @@ from agent_py_agent.tests._feishu_people_case import (
     answer,
     call,
     company,
+    logged,
     make_agent,
     message_with_mentions,
     person,
@@ -48,7 +52,7 @@ def feishu(monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
     with fake_feishu(monkeypatch, apps=dict(APPS)) as service:
         yield company(service)
-        leaked = [value for value in private_values(service) if value in caplog.text]
+        leaked = [value for value in private_values(service) if value in logged(caplog)]
         assert not leaked, '日志里出现了别人的号码、邮箱或编号'
 
 
@@ -60,7 +64,7 @@ def directory(monkeypatch):
     def find_by_name(_agent, name):
         return known.get(name) or _lookup('none', reason=f'公司通讯录里没有叫“{name}”的人，请给手机号或邮箱')
 
-    monkeypatch.setitem(sys.modules, 'agent_py_agent.agent.adapter.feishu_directory', SimpleNamespace(find_by_name=find_by_name))
+    monkeypatch.setattr(feishu_people, 'find_by_name', find_by_name)
     return known
 
 
@@ -84,7 +88,7 @@ def test_the_admin_in_the_terminal_notifies_people_by_phone_and_mail(tmp_path, f
     assert feishu.rings() == [('cli_notify', message, kind, 'union_id', (who,))
                               for message, who in (('om_1', 'on_zhang'), ('om_2', 'on_li')) for kind in ('app', 'phone')]
     done = {'app': '应用内加急已发出', 'phone': '电话加急已打出'}
-    assert answer(result) == {'ok': True, 'summary': '共 2 人：2 人已收到通知', 'people': [
+    assert answer(result) == {'ok': True, 'summary': '共 2 人：2 人已发出', 'people': [
         {'person': '尾号 1234', 'status': 'sent', 'urgent': done}, {'person': 'l***@company.com', 'status': 'sent', 'urgent': done}]}
     assert not any(value in result.output for value in private_values(feishu))
 
@@ -120,6 +124,18 @@ def test_only_allowed_people_see_the_tool(tmp_path, feishu, who, asker, allowed,
     assert available is ok
     if not ok:
         assert reason[0] == 'FEISHU_NOTIFY_NOT_ALLOWED' and 'feishu_notify_allowed_users' in reason[1]
+
+
+def test_an_unreadable_binding_file_only_matters_when_it_decides(tmp_path, feishu):
+    for allowed, ok in ((('admin',), True), (('ou_admin',), False)):
+        agent = make_agent(tmp_path, ADMIN, allowed)
+        file = bind_admin_channel_identity(agent.home_paths.root, 'feishu', 'ou_admin') and admin_channel_identities_path(agent.home_paths.root)
+        file.write_text('{', encoding='utf-8')
+        start_turn(agent)
+        available, reason = _availability(agent)
+        assert available is ok
+        file.unlink()
+    assert '核对不了管理员身份' in reason[1]
 
 
 def test_a_group_run_without_a_requester_is_refused_and_a_disabled_binding_is_no_admin(tmp_path, feishu):
@@ -200,18 +216,16 @@ def test_a_name_means_the_one_member_of_this_group_first_and_then_the_company(tm
 
 
 def test_a_shared_name_lists_the_choices_and_a_directory_that_is_not_ready_says_when_to_come_back(tmp_path, feishu, directory):
-    directory['张三'] = _lookup('ambiguous', ('on_zhang', '张三（研发部）'), ('on_li', '张三（市场部）'))
-    directory['李四'] = _lookup('ambiguous', *((f'on_{index}', f'李四（{index} 组）') for index in range(1, 13)))
+    directory['张三'] = _lookup('ambiguous', ('on_zhang', '张三（研发部）'), ('on_li', '张三（市场部）'),
+                               reason='有 2 个人叫这个名字：张三（研发部）、张三（市场部）。请连部门一起写，或给手机号、邮箱')
     directory['王五'] = _lookup('syncing', reason='公司通讯录正在第一次同步，请一分钟后再试')
     directory['赵六'] = _lookup('no_permission', reason='通知机器人没有开通按姓名找人的权限')
     directory['钱七'] = _lookup('unavailable', reason='连不上飞书，请稍后再试')
     agent = make_agent(tmp_path)
     start_turn(agent)
-    result = call(agent, TOOL, {'people': ['张三', '李四'], 'message': ALARM})
-    reasons = [row['reason'] for row in answer(result)['problems']]
-    assert result.error_code == 'FEISHU_NOTIFY_PERSON_NOT_FOUND' and not feishu.calls
-    assert reasons[0] == ('公司里有 2 个人叫这个名字：张三（研发部）、张三（市场部）。请用户说是哪一位，再照这里的写法带上部门，或者改用手机号、邮箱')
-    assert '12 个人' in reasons[1] and '李四（10 组）……' in reasons[1] and '李四（11 组）' not in reasons[1]
+    result = call(agent, TOOL, {'people': ['张三', '13800001234'], 'message': ALARM})
+    assert result.error_code == 'FEISHU_NOTIFY_PERSON_NOT_FOUND' and not sent(feishu)
+    assert answer(result)['problems'] == [{'person': '张三', 'reason': directory['张三'].reason}]
     for name, code, words in (('王五', 'FEISHU_DIRECTORY_SYNCING', '一分钟后再试'), ('赵六', 'FEISHU_APP_PERMISSION_REQUIRED', '没有开通'),
                               ('钱七', 'FEISHU_PROVIDER_UNAVAILABLE', '连不上飞书')):
         result = call(agent, TOOL, {'people': [name], 'message': ALARM})
@@ -230,16 +244,22 @@ def test_a_mention_only_counts_in_the_message_of_this_request(tmp_path, feishu):
     result = call(agent, TOOL, {'people': ['@_user_1', '@_user_10'], 'message': ALARM})
     assert [row['person'] for row in answer(result)['problems']] == ['@_user_1'] and '99992361' in result.output
 
+    # 说完以后已经积累了几百条进度，这句话里的 @ 仍然找得到。
+    thread_id = agent._current_run_params.host_channel_actor.source_thread_id
+    for index in range(450):
+        agent.conversation_store.messages.append({'thread_id': thread_id, 'role': 'assistant', 'content': f'进度 {index}', 'channel': 'feishu',
+                                                  'metadata': {'gateway_request_id': request, 'conversation_request_id': request}})
+    assert rows(call(agent, TOOL, {'people': ['@_user_10'], 'message': '第一件事'})) == [('张三', 'sent')]
     # 运行中补充的消息也算这次请求；同一个占位符指到两个人时不猜。
     agent.conversation_store.messages.append({
-        'thread_id': agent._current_run_params.host_channel_actor.source_thread_id, 'role': 'user', 'content': '还有 @_user_10 和 @_user_3',
+        'thread_id': thread_id, 'role': 'user', 'content': '还有 @_user_10 和 @_user_3',
         'channel': 'feishu', 'channel_message_id': 'om_added',
         'metadata': {'kind': 'active_turn_user_input', 'gateway_request_id': request}})
     feishu.script['om_added'] = [message_with_mentions('om_added', [('@_user_10', 'ou_zhao', '赵六'), ('@_user_3', 'ou_zhao', '赵六')])] * 2
     result = call(agent, TOOL, {'people': ['@_user_10'], 'message': ALARM})
-    assert '指的不是同一个人' in answer(result)['problems'][0]['reason'] and not sent(feishu)
+    assert '指的不是同一个人' in answer(result)['problems'][0]['reason'] and len(sent(feishu)) == 1
     result = call(agent, TOOL, {'people': ['@_user_3'], 'message': ALARM})
-    assert result.ok and rows(result) == [('赵六', 'sent')] and sent(feishu) == [('cli_notify', 'on_zhao')]
+    assert result.ok and rows(result) == [('赵六', 'sent')] and sent(feishu)[1:] == [('cli_notify', 'on_zhao')]
 
 
 @pytest.mark.parametrize('people,endpoint,reply,code,words', [
@@ -269,7 +289,7 @@ def test_one_person_out_of_range_does_not_stop_the_others(tmp_path, feishu):
     start_turn(agent)
     result = call(agent, TOOL, {'people': ['13800001234', '13700001234'], 'message': ALARM, 'urgent': ['sms']})
 
-    assert result.ok and answer(result) == {'ok': True, 'summary': '共 2 人：1 人已收到通知，1 人没有发出去', 'people': [
+    assert result.ok and answer(result) == {'ok': True, 'summary': '共 2 人：1 人已发出，1 人没有发出去', 'people': [
         {'person': '尾号 1234（第 1 位）', 'status': 'not_sent', 'reason': '对方不在机器人的可用范围内，或已离职',
          'urgent': {'sms': '短信加急没发出去：消息没有送达'}},
         {'person': '尾号 1234（第 2 位）', 'status': 'sent', 'urgent': {'sms': '短信加急已发出'}}]}
@@ -284,7 +304,7 @@ def test_used_up_quota_and_missing_permission_are_told_with_what_to_do_and_do_no
     result = call(agent, TOOL, {'people': ['13800001234', 'li@company.com'], 'message': ALARM, 'urgent': ['phone', 'sms']})
     report = answer(result)
 
-    assert result.ok and report['summary'] == '共 2 人：2 人已收到通知'
+    assert result.ok and report['summary'] == '共 2 人：2 人已发出'
     assert [row['urgent'] for row in report['people']] == [
         {'sms': '短信加急没发出去：飞书应用没有开通这种加急的权限，或这是外部群', 'phone': '电话加急没打出去：公司的加急额度用完了'},
         {'sms': '短信加急已发出', 'phone': '电话加急没有得到答复，可能已经提醒过对方，不会再重复'}]
@@ -351,7 +371,7 @@ def test_fifty_people_get_one_message_each_after_one_lookup(tmp_path, feishu):
     result = call(agent, TOOL, {'people': people, 'message': ALARM, 'urgent': ['phone']})
     seconds = time.monotonic() - started
 
-    assert answer(result)['summary'] == '共 50 人：50 人已收到通知'
+    assert answer(result)['summary'] == '共 50 人：50 人已发出'
     assert sent(feishu) == [('cli_notify', row['union_id']) for row in feishu.people] and len(feishu.rings()) == 50
     assert len(feishu.of('batch_get_id')) == len(feishu.of('auth')) == 1
     # 逐个发，每次加急只带一个人，不自己加等待；每人两次飞书调用，本机替身也到不了每秒 50 条。

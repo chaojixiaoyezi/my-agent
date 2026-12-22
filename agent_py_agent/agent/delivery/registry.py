@@ -533,14 +533,14 @@ def build_default_channel_registry(
 #   访问凭证按 App ID 缓存，agent 机器人和通知机器人各用各的。
 # 函数用途: 从配置安全构建一个可出站的 FeishuAdapter，缺凭据返回 None。
 def _build_feishu_adapter(config: Any, fields: tuple[str, str] = ("feishu_app_id", "feishu_app_secret"),
-                          **options: object) -> Any | None:
+                          *, sends_to_union_ids: bool = False) -> Any | None:
     from ..adapter.feishu import FeishuAdapter
     from ..settings.secret_ref import resolve_secret_ref
 
     app_id, app_secret = (resolve_secret_ref(str(getattr(config, field) or "")) for field in fields)
     if not app_id or not app_secret:
         return None
-    return FeishuAdapter({**options, 'feishu_app_id': app_id, 'feishu_app_secret': app_secret,
+    return FeishuAdapter({'sends_to_union_ids': sends_to_union_ids, 'feishu_app_id': app_id, 'feishu_app_secret': app_secret,
         'config_generation': getattr(config, 'config_revision', '')})
 
 

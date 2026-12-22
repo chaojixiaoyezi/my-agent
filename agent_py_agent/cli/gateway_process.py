@@ -1858,6 +1858,9 @@ def _run_standalone_gateway(args, lifecycle) -> int:
         workspace_root=agent.root, home_root=agent.home_paths.root,
     ):
         print(format_config_parse_diagnostic(diagnostic), file=sys.stderr)
+    from ..agent.adapter.feishu_directory import forget_unused_directories
+
+    forget_unused_directories(agent)
     startup_checkpoint()
     restart_marker = take_restart_marker(paths)
     startup = getattr(run_context, "startup_recovery", None)

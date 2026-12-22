@@ -24,6 +24,7 @@ from agent_py_agent.tests._feishu_people_case import (
     answer,
     call,
     company,
+    logged,
     make_agent,
     private_values,
     sent,
@@ -39,7 +40,7 @@ def feishu(monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
     with fake_feishu(monkeypatch, apps=dict(APPS)) as service:
         yield company(service)
-        assert not [value for value in private_values(service) if value in caplog.text]
+        assert not [value for value in private_values(service) if value in logged(caplog)]
 
 
 @pytest.mark.parametrize('outcome,text', [

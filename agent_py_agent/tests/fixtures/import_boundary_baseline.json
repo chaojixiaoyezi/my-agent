@@ -9,6 +9,7 @@
       "agent_py_agent.agent.adapter.feishu_agent_panel",
       "agent_py_agent.agent.adapter.feishu_attachment",
       "agent_py_agent.agent.adapter.feishu_card",
+      "agent_py_agent.agent.adapter.feishu_directory",
       "agent_py_agent.agent.adapter.feishu_group_events",
       "agent_py_agent.agent.adapter.feishu_message_history",
       "agent_py_agent.agent.adapter.feishu_observations",

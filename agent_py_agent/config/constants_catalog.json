@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2155,
+  "count": 2158,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -162,6 +162,30 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "飞书云接口单次响应的字节上限，错误体也按同一预算读取。"
+    },
+    {
+      "name": "_CONTACT_CALLS_AT_ONCE_COUNT",
+      "file": "agent_py_agent/agent/adapter/feishu_directory.py",
+      "value": 5,
+      "unit": "个",
+      "category": "其它",
+      "description": "同时读几页通讯录。"
+    },
+    {
+      "name": "_CONTACT_PAGE_SIZE",
+      "file": "agent_py_agent/agent/adapter/feishu_directory.py",
+      "value": 50,
+      "unit": "个",
+      "category": "其它",
+      "description": "读通讯录时每页的条数。"
+    },
+    {
+      "name": "_DIRECTORY_FRESH_SECONDS",
+      "file": "agent_py_agent/agent/adapter/feishu_directory.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": "通讯录读完后多少秒内直接用；超过后先用旧的回答，同时重读。"
     },
     {
       "name": "MAX_FILE_BYTES",
