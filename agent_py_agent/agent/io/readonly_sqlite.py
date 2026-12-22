@@ -460,7 +460,7 @@ def _deadline_progress_guard(db, deadline, *, native_timeout, reused, interrupte
 @contextmanager
 def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: float | None = None,
                                require_private_directory: bool = True, timeout: float = 5.0,
-                               stable_wal_snapshot: bool = False, readonly_shm: bool = False):
+                               stable_wal_snapshot: bool = False, readonly_shm: bool = False, busy_wait: bool = False):
     from ..runtime_db.recovery_guard import (
         RuntimeDatabaseDeferred,
         classify_sqlite_operational_error,
@@ -477,7 +477,8 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
 
     path = Path(path).absolute()
     now = time.monotonic()
-    native_timeout = max(0.0, timeout) if blocking else 0.0
+    # busy_wait 只放开 SQLite 自己的忙等，不排连接额度的队。
+    native_timeout = max(0.0, timeout) if blocking or busy_wait else 0.0
     capacity_deadline = now + min(native_timeout, SQLITE_POOLED_CAPACITY_WAIT_SECONDS) if blocking else now
     if deadline is not None:
         capacity_deadline = min(capacity_deadline, deadline)

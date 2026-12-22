@@ -1299,9 +1299,10 @@ class RuntimeSchemaMixin:
         return conn
 
     @contextmanager
-    def _runtime_read_snapshot(self, *, deadline=None):
+    def _runtime_read_snapshot(self, *, deadline=None, busy_wait=False):
         """同一只读页的查询共享快照，普通连接也不为读取申请写锁。"""
-        connection = self._runtime_connection() if deadline is None else self._runtime_connection(deadline=deadline)
+        connection = (self._runtime_connection() if deadline is None
+                      else self._runtime_connection(deadline=deadline, busy_wait=busy_wait))
         with connection as conn:
             if conn.in_transaction:
                 yield conn
@@ -1325,7 +1326,7 @@ class RuntimeSchemaMixin:
     # 函数用途: 借用原库连接，C现存库写入结束即关闭，正常请求仍用原F1作用域。
     @contextmanager
     def _runtime_connection(
-        self, *, deadline: float | None = None, prepare_read_facilities: bool = False,
+        self, *, deadline: float | None = None, prepare_read_facilities: bool = False, busy_wait: bool = False,
     ) -> Iterator[sqlite3.Connection]:
         if not self.read_only:
             self._heal_runtime_db_before_open()
@@ -1339,6 +1340,9 @@ class RuntimeSchemaMixin:
                     retire_local_idle_runtime_connections(self.db_path)
                     raise RuntimeDatabaseDeferred('recovery_intent')
                 timeout = 0.0 if self.existing_only else 30.0
+                if busy_wait:
+                    # 实测别处关掉本库最后一条连接时约独占 2 毫秒，首读零等待会报 SQLITE_BUSY；调用方用自己的时限等。
+                    timeout = max(0.0, deadline - time.monotonic())
                 remaining = model_read_timeout_ms()
                 if remaining is not None and not self.existing_only:
                     timeout = min(timeout, remaining / 1000)
@@ -1346,7 +1350,7 @@ class RuntimeSchemaMixin:
                     deadline = min(cutoff, deadline) if deadline is not None else cutoff
                 with readonly_sqlite_connection(
                     self.db_path, blocking=not self.existing_only, deadline=deadline,
-                    timeout=timeout, require_private_directory=False,
+                    timeout=timeout, require_private_directory=False, busy_wait=busy_wait,
                     # 只有原进程停机交接显式要求 SQLite 准备读设施；普通发现与收口不创建冷 WAL/SHM。
                     stable_wal_snapshot=self.existing_only and not prepare_read_facilities,
                 ) as conn:

@@ -196,8 +196,8 @@ class RuntimeInputLifecycleMixin:
             return _next_runtime_wake(conn, deadline)
 
     def runtime_wake_page(self, *, cursor=None, deadline):
-        """通知端按有界页推进退避字条，只读旧库原索引。"""
-        with self._runtime_read_snapshot(deadline=deadline) as conn:
+        """通知端按有界页推进退避字条，只读旧库原索引；通知有自己的线程，撞上短暂独占时在时限内等。"""
+        with self._runtime_read_snapshot(deadline=deadline, busy_wait=True) as conn:
             return _runtime_wake_page(conn, cursor, _RUNTIME_WAKE_READ_PAGE_COUNT)
 
     def runtime_wake_deadline_for_discovery(self, *, now, deadline):
