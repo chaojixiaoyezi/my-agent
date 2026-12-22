@@ -591,12 +591,15 @@ def pytest_sessionfinish(session, exitstatus):
 # LLM: 夹具仍按原MagicMock前后指纹判污染；仅清理本测试新建目录，保留既有残留与并行归因提示，不读取尺寸产物。
 # 函数用途: 在每条测试收尾检查并报告MagicMock目录污染，保留精确清理和原失败状态。
 @pytest.fixture(scope="module", autouse=True)
-def _retire_module_sqlite(tmp_path_factory):
-    """一个文件跑完，退役它在临时目录里留下的空闲 SQLite 连接。
+def _reset_module_process_state(tmp_path_factory):
+    """一个文件跑完，还原它留在进程里的两样东西；全量 CI 每 25 个文件共用一个进程，不还原会弄红后面的文件。
 
-    进程级缓存只有 96 个名额；全量 CI 每 25 个文件共用一个进程，占满后面的文件会因借不到连接而红。
+    MCP 停机标记：产品停机后进程就退出，测试进程还要继续用。SQLite 空闲连接：进程级缓存只有 96 个名额。
     """
     yield
+    mcp_client = sys.modules.get("agent_py_agent.agent.tooling.mcp_client")
+    if mcp_client is not None:
+        mcp_client._SHARED_DRAINING = False
     pool = sys.modules.get("agent_py_agent.agent.io.sqlite_pool")
     if pool is None:
         return
