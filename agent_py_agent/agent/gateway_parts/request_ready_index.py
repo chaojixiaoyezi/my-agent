@@ -769,6 +769,14 @@ def _move_claimed_pending_request(source: Path, target: Path, payload: dict | No
     return True
 
 
+# LLM: 磁盘满时见证文件和索引都写不下，改名却不需要空间；目录代次变了，维护车道会把这个名字重新登记。只给领取没写成、正文仍是
+#   原样的请求用。
+# 函数用途: 领取失败后不留登记地把请求放回排队目录。
+def put_back_unclaimed_request(processing: Path, pending: Path) -> None:
+    processing.replace(pending)
+    _wake_ready_dirty(pending.parent)
+
+
 # LLM: S4-5d：登记失败时搬运照常进行，搬运后唤醒就绪索引维护车道补偿；认领搬运走专用路径。
 #   R5-F04：processing→pending 的重排在开启合并（coalesce=True）且处于合并批或后台维护车道运行中时，
 #   只做规范 rename 并入队合并通知，不逐行争抢 request-ready.sqlite3 写锁（active_members 成员在原入队时已登记）。

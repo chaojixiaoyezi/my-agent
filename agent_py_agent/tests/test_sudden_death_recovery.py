@@ -1,9 +1,17 @@
 """网关突然没了（kill -9、总线错误、断电）以后，重启的进程自己把留下的事收好。"""
+import errno
 import time
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import io, recovery, request_ready_index, request_worker
+from agent_py_agent.agent.common import json_io
+from agent_py_agent.agent.gateway_parts import (
+    io,
+    queue_service,
+    recovery,
+    request_ready_index,
+    request_worker,
+)
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
@@ -124,3 +132,28 @@ def test_a_question_cut_off_during_the_model_call_goes_on_although_the_ledger_wa
         scan.close()
     assert not pending and not (paths.terminal / claim.path.name).exists()
     assert sum(row["requeued"] for row in seen) == 1 and (paths.inbox / claim.path.name).exists()
+
+
+def test_a_request_goes_back_to_the_queue_even_when_the_disk_is_full(paths, monkeypatch):  # noqa: F811
+    """12-22 实测：领取写到一半磁盘满了，退回排队的登记也写不下，四个问题留在处理中没人管，空间恢复后也不动。"""
+    waiting, full = _ask(paths, "win-1"), [True]
+    body = waiting.read_bytes()
+
+    def until_there_is_space(write):
+        def attempt(*args, **options):
+            if full:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return write(*args, **options)
+        return attempt
+
+    monkeypatch.setattr(queue_service, "write_json_file_atomic", until_there_is_space(queue_service.write_json_file_atomic))
+    name = "write_private_json_file_atomic_no_newline_unlocked"
+    monkeypatch.setattr(json_io, name, until_there_is_space(getattr(json_io, name)))
+    assert claim_request(paths, waiting) is None
+    assert waiting.read_bytes() == body and not (paths.processing / waiting.name).exists()
+    full.clear()
+    while request_ready_index.reconcile_ready_slice(paths.inbox):
+        pass
+    page, _more, _pins = request_worker._ready_dispatch_page(paths, request_worker.GatewayInboxScanGate(), include_pins=True)
+    assert [request.path.name for request in page] == [waiting.name]
+    assert claim_request(paths, waiting) is not None
