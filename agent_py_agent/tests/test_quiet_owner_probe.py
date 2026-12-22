@@ -7,7 +7,8 @@ import shutil
 import sqlite3
 import time
 from collections import Counter
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -15,10 +16,16 @@ import pytest
 
 from agent_py_agent.agent import owner_activity_index as activity
 from agent_py_agent.agent import owner_wake_discovery as discovery
+from agent_py_agent.agent.common import json_io
+from agent_py_agent.agent.conversation.wake_poison import WAKE_VERDICT_FAILURE, WakeAttemptVerdict
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.memory_store import promotion
 from agent_py_agent.agent.memory_store.curator_due import next_local_boundary
 from agent_py_agent.agent.memory_store.curator_models import MemoryCuratorConfig, MemoryCuratorState
+from agent_py_agent.agent.memory_store.curator_state import (
+    MemoryCuratorStateStore,
+    curator_source_revision,
+)
 from agent_py_agent.agent.memory_store.read_index import MemoryReadIndex
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
@@ -32,7 +39,6 @@ from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_loops as loops
 from agent_py_agent.tests.test_process_session_active_history_split import _ended, _target
 
-BOTH = pytest.mark.parametrize("kind", ("main", "user"), ids=("local-main", "feishu"))
 LAP = 61.0  # one freshness interval
 
 
@@ -40,7 +46,7 @@ class _Rig:
     """One owner with past turns, seen through the gateway's own discovery binding; only the discovery clock is moved."""
 
     def __init__(self, tmp_path, kind, monkeypatch):
-        self.shift = 0.0
+        self.shift, self.reader = 0.0, None
         clock = SimpleNamespace(time=lambda: time.time() + self.shift, monotonic=lambda: time.monotonic() + self.shift,
                                 perf_counter=time.perf_counter, time_ns=time.time_ns)
         for module in (discovery, activity):
@@ -66,18 +72,34 @@ class _Rig:
     def say(self, text):
         self.store.messages.append({"thread_id": self.thread, "role": "user", "content": text})
 
-    def look(self):
-        """What one discovery page does for this owner: the shared page check first, else the full probe."""
+    def look(self, after=LAP):
+        """What one discovery page does for this owner: only its signature while the proof holds, else the full probe."""
+        self.shift += after
+        probe = self.hints.discovery
+        proven = [self.key] if probe._proven(self.key) else []
+        looks = discovery._QuietLooks(proven, self.key, activity.next_hint_revision())
+        kind = probe._look(self.key, self.target, looks)
+        probe._note_quiet_facts(looks)
+        return kind, self.key in looks.rows
+
+    def lap(self):
+        """Every owner once, through the public page of the gateway (it leaves local/main to the base loop)."""
         self.shift += LAP
-        owners = self.hints.home.owners_dir
-        quiet = self.hints.discovery._quiet_page(owners, (), (self.target,))
-        if self.key in quiet:
-            return quiet[self.key][1], True
-        return self.hints.discovery._probe(self.key, self.target), False
+        return self.sweep()
+
+    def sweep(self):
+        cursor, hard, soft, pages = None, [], [], 0
+        while True:
+            page = self.hints.discovery.page(self.hints.home.owners_dir, limit=16, after_cursor=cursor)
+            hard += [owner.owner_id for owner in page.hard_owners]
+            soft += [owner.owner_id for owner in page.soft_owners]
+            cursor, pages = page.next_cursor, pages + 1
+            if cursor is None:
+                return SimpleNamespace(hard=hard, soft=soft, pages=pages)
 
     def settle(self, expected):
         assert self.look() == (expected, False)
-        assert self.look() == (expected, False)  # the same signature must first outlive one timestamp tick
+        assert self.look() == (expected, False)  # the same signature must first outlive every snapshot a full read may use
         assert self.look() == (expected, True)
 
     def curated(self, **changes):
@@ -98,6 +120,8 @@ def rig(tmp_path, monkeypatch, request):
     made = _Rig(tmp_path, request.param, monkeypatch)
     yield made
     made.hints.close()
+    if made.reader is not None:
+        made.reader.close()
 
 
 RIG = pytest.mark.parametrize("rig", ("main", "user"), ids=("local-main", "feishu"), indirect=True)
@@ -133,13 +157,83 @@ def test_repeat_probe_of_an_unchanged_owner_costs_a_fraction(rig, curated, monke
     assert cheap["connect"] <= 2 and cheap["open"] * 5 <= full["open"]
 
 
+def _stats_below(monkeypatch, folder, action):
+    seen = []
+    with monkeypatch.context() as patch:
+        for name in ("stat", "lstat"):
+            real = getattr(os, name)
+
+            def observed(path, *args, _real=real, **kwargs):
+                if not isinstance(path, int) and os.path.dirname(os.fspath(path)) == str(folder):
+                    seen.append(path)
+                return _real(path, *args, **kwargs)
+
+            patch.setattr(os, name, observed)
+        result = action()
+    return result, len(seen)
+
+
+@RIG
+def test_message_history_is_not_walked_to_look_at_an_owner(rig, monkeypatch):
+    folder = rig.store.storage.root / "messages"
+    for number in range(300):
+        (folder / f"history-{number}.jsonl").write_text("{}\n", encoding="utf-8")
+    rig.settle("soft")
+    assert _stats_below(monkeypatch, folder, rig.look) == (("soft", True), 0)
+    _pending_input(rig)
+    assert _stats_below(monkeypatch, folder, rig.look) == (("hard", False), 0)
+
+
+@RIG
+def test_owner_with_waiting_work_is_not_signed(rig, monkeypatch):
+    _pending_input(rig)
+    signed = []
+    real = discovery._owner_fact_signature_or_none
+    monkeypatch.setattr(discovery, "_owner_fact_signature_or_none", lambda *args: signed.append(args[0]) or real(*args))
+    assert [rig.look() for _ in range(3)] == [("hard", False)] * 3
+    assert not signed
+
+
+@RIG
+def test_signature_that_does_not_fit_into_one_slice_is_given_up(rig, monkeypatch):
+    for number in range(100):
+        rig.store.tasks.bind({"thread_id": rig.thread, "task_id": f"task-{number}", "status": "completed"})
+    stamped, real = [], discovery._file_stamp
+
+    def slow(path):
+        stamped.append(path)
+        rig.shift += 0.002
+        return real(path)
+
+    monkeypatch.setattr(discovery, "_file_stamp", slow)
+    monkeypatch.setattr(json_io, "time", discovery.time)  # the deadline is checked there
+    for _ in range(4):
+        stamped.clear()
+        assert rig.look() == ("soft", False)
+        assert len(stamped) <= 40  # 75 ms of 2 ms each, not the whole flat directory
+
+
+@RIG
+def test_owner_with_more_records_than_one_look_may_check_keeps_the_full_probe(rig, monkeypatch):
+    monkeypatch.setattr(discovery, "_PROOF_DIRECTORY_MAX_COUNT", 2)
+    for number in range(3):
+        rig.store.tasks.bind({"thread_id": rig.thread, "task_id": f"task-{number}", "status": "completed"})
+    assert [rig.look() for _ in range(4)] == [("soft", False)] * 4
+    _pending_input(rig)
+    assert rig.look() == ("hard", False)
+
+
 def _runtime_wake(rig):
     RuntimeRepository(runtime_db_path(rig.home)).upsert_wake(root_task_id="task-1", next_due_at=time.time() - 1)
 
 
-def _pending_input(rig):
+def _pending_input(rig, urgency="normal"):
     rig.store.wakes.raise_signal({"thread_id": rig.thread, "root_task_id": "input-1", "reason": "session_message",
-                                  "urgency": "normal", "dedupe_key": "new-input", "metadata": {}})
+                                  "urgency": urgency, "dedupe_key": "new-input", "metadata": {}})
+
+
+def _urgent_input(rig):
+    _pending_input(rig, "urgent")
 
 
 def _job(rig, due):
@@ -175,7 +269,17 @@ def _resumed_task(rig):
     ledger.write_text(json.dumps({"task_id": "task-9", "status": "RUNNING"}), encoding="utf-8")
 
 
-HARD = {"runtime-wake": _runtime_wake, "pending-input": _pending_input, "due-job": _due_job, "progress-report": _progress_report,
+def _logged_runtime_wake(rig):
+    path = runtime_db_path(rig.home)
+    rig.reader = sqlite3.connect(path)  # while anybody holds the database open, a commit stays in the write-ahead log
+    rig.reader.execute("SELECT count(*) FROM agent_runs").fetchone()
+    before = path.stat()
+    _runtime_wake(rig)
+    assert path.stat() == before
+
+
+HARD = {"runtime-wake": _runtime_wake, "logged-runtime-wake": _logged_runtime_wake,
+        "pending-input": _pending_input, "urgent-input": _urgent_input, "due-job": _due_job, "progress-report": _progress_report,
         "subagent-result": _subagent_result, "background-reply": _background_reply, "resumed-task": _resumed_task}
 
 
@@ -280,6 +384,17 @@ def test_next_probe_finds_new_curation_after_a_cheap_one(rig, change):
     assert rig.look() == ("soft", False)
 
 
+@RIG
+def test_curation_request_is_found_in_an_owner_with_many_workspaces(rig):
+    for number in range(17):  # more than the revision of the curator inputs covers, so it gives none
+        (rig.home / "workspace" / "runtime" / "workspaces" / f"extra-{number}").mkdir()
+    rig.curated()
+    assert not discovery._soft_revision(rig.home)
+    rig.settle("none")
+    _curator_request(rig)
+    assert rig.look() == ("soft", False)
+
+
 def _refuse(*args, **kwargs):
     raise OSError("synthetic read failure")
 
@@ -379,20 +494,57 @@ def test_curator_settings_apply_at_the_next_look(rig):
 
 
 @RIG
-def test_every_file_behind_the_maintenance_deadline_leads_to_a_new_registration(rig, monkeypatch):
+def test_unfinished_commit_of_background_replies_is_found(rig):
+    """Another process stopped after writing its commit log and before installing the records."""
+    _background_reply(rig)
+    root = process_session_store_root(rig.home, rig.home)
+    (root / "bg-reply.json").unlink()
+    rig.settle("soft")
+    (root / ".process-sessions.redo.json").write_text("{}", encoding="utf-8")
+    assert rig.look() == ("hard", False)
+
+
+@RIG
+def test_model_settings_end_the_backoff_of_curation(rig):
+    """Curation waits up to an hour after a failed start, but not once the owner's models have changed."""
+    settings = discovery._DISCOVERY_CURATOR_CONFIG
+    token = settings.set(MemoryCuratorConfig())
+    try:
+        rig.curated(pending_reasons=["turn_threshold"])
+        store = MemoryCuratorStateStore(rig.home / "memory" / "curator" / "state.json")
+        state = store.load()
+        assert store.defer_dispatch(state, revision=curator_source_revision(rig.home, state), config=settings.get(),
+                                    now=discovery.time.time())
+        rig.settle("none")
+        catalog = rig.agent.home_paths.config_dir / "shared-model-profiles.json"
+        catalog.parent.mkdir(parents=True, exist_ok=True)
+        catalog.write_text("{}", encoding="utf-8")
+        assert rig.look() == ("soft", False)
+    finally:
+        settings.reset(token)
+
+
+@RIG
+def test_every_single_file_of_a_full_probe_leads_to_a_new_registration(rig, monkeypatch):
     noted = []
     real, rig.hints.discovery.note_owner = rig.hints.discovery.note_owner, lambda *args: noted.append(args) or real(*args)
-    for relative in ("data/maintenance.json", "data/retired_business/v1/receipt.json", "retention.json", "quota.json",
+    for relative in ("memory_policy.json", "memory/candidates.jsonl", "memory/long_term/memory.jsonl.manifest.json",
+                     "memory/long_term/memory_read_index.sqlite3", "data/runtime.db", "data/runtime.db-wal",
+                     "data/maintenance.json", "data/retired_business/v1/receipt.json", "retention.json", "quota.json",
                      ".owner-quota-ledger.json", "owner_state.sqlite3", "owner_state.sqlite3-wal", "data/local_store.sqlite3",
                      "data/local_store/local.db", "local_store/local.db"):
         rig.settle("soft")
         noted.clear()
         path = rig.home / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes((path.read_bytes() if path.exists() else b"") + b" ")
+        before = path.read_bytes() if path.exists() else None
+        path.write_bytes((before or b"") + b" ")
         assert rig.look() == ("soft", False), relative
         assert noted == [(rig.key, rig.home)], relative
-        path.unlink()
+        if before is None:
+            path.unlink()
+        else:
+            path.write_bytes(before)
 
 
 @RIG
@@ -412,6 +564,20 @@ def test_due_time_ends_the_cheap_path_without_any_file_change(rig):
     assert rig.look() == ("soft", False)
     assert rig.look() == ("soft", True)
     assert rig.look() == ("hard", False)  # nothing was written: only the clock passed the due time
+
+
+@RIG
+def test_work_that_becomes_due_while_the_page_is_read_is_found_by_that_page(rig, monkeypatch):
+    _job(rig, time.time() + 4 * LAP + 2.5)
+    rig.settle("soft")
+    real = discovery._owner_fact_signature_or_none
+
+    def slow(*args):
+        rig.shift += 5
+        return real(*args)
+
+    monkeypatch.setattr(discovery, "_owner_fact_signature_or_none", slow)
+    assert rig.look() == ("hard", False)
 
 
 @RIG
@@ -451,10 +617,10 @@ def test_active_task_link_never_settles(rig):
     assert rig.look() == ("hard", False)
 
 
-def _rewrite_same_size_and_time(path, old, new):
-    assert len(old) == len(new)
+def _restore_in_place(path, contents):
+    """What a backup tool does that writes through the existing file and puts the old time back."""
     before = path.stat()
-    path.write_text(path.read_text().replace(old, new), encoding="utf-8")
+    path.write_bytes(contents)
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
     after = path.stat()
     assert (after.st_size, after.st_ino, after.st_mtime_ns) == (before.st_size, before.st_ino, before.st_mtime_ns)
@@ -465,32 +631,84 @@ def _paused_ledger(rig):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"schema_version": "scheduler_store.v1", "runs": {},
                                 "jobs": {"job-1": {"status": "paused", "next_run_at": 1}}}), encoding="utf-8")
-    return path, '"status": "paused"', '"status": "active"'
+    return path, path.read_bytes().replace(b'"status": "paused"', b'"status": "active"')
 
 
 def _finished_run(rig):
     path = rig.home / "agents" / "run-1" / "state.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text('{"run_id": "run-1", "status": "DONE", "runtime_closeout_pending": false}', encoding="utf-8")
-    return path, "false", "true "
+    return path, path.read_bytes().replace(b"false", b"true ")
+
+
+def _empty_database(rig):
+    path = runtime_db_path(rig.home)
+    empty = path.read_bytes()
+    _runtime_wake(rig)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    waiting = path.read_bytes()
+    path.write_bytes(empty)
+    return path, waiting
+
+
+def _postponed_wake(rig):
+    _pending_input(rig)
+    signal = rig.store.wakes.pending()[0]
+    failed = rig.store.wakes.attempts.record(signal, WakeAttemptVerdict(WAKE_VERDICT_FAILURE, "error:SYNTHETIC"), now=time.time())
+    path = rig.store.storage.root / "wake_queue" / "attempts" / f"{signal.wake_signal_id}.json"
+    ledger = json.loads(path.read_text())
+    assert ledger["state"]["next_attempt_at"] == failed.state.next_attempt_at
+
+    def next_attempt(at):
+        return json.dumps({**ledger, "state": {**ledger["state"], "next_attempt_at": float(int(at))}}).encode()
+
+    path.write_bytes(next_attempt(time.time() + 86400))
+    return path, next_attempt(time.time() - 1)
+
+
+def _finished_task(rig):
+    _resumed_task(rig)
+    path = rig.store.storage.root / "tasks" / "task-9.json"
+    active = path.read_bytes()
+    assert active.count(b'"active"') == 1
+    path.write_bytes(active.replace(b'"active"', b'"completed"'))
+    return path, active.replace(b'"active"', b'"active"   ')
+
+
+RESTORED = {"ledger": _paused_ledger, "subagent-state": _finished_run, "runtime-db": _empty_database,
+            "wake-attempt": _postponed_wake, "task-link": _finished_task}
 
 
 @RIG
-@pytest.mark.parametrize("source", (_paused_ledger, _finished_run), ids=("ledger", "subagent-state"))
-def test_same_size_rewrite_with_the_old_time_is_found(rig, source):
-    rewrite = source(rig)
+@pytest.mark.parametrize("source", RESTORED.values(), ids=RESTORED)
+def test_file_restored_in_place_with_the_old_size_and_time_is_found(rig, source):
+    path, contents = source(rig)
     rig.settle("soft")
-    _rewrite_same_size_and_time(*rewrite)
+    _restore_in_place(path, contents)
+    assert rig.look() == ("hard", False)
+
+
+@RIG
+def test_restore_hidden_by_a_snapshot_of_the_planner_is_found_when_the_snapshot_ends(rig):
+    path, contents = _postponed_wake(rig)
+    root, owner_id = rig.store.storage.root, discovery._pending_owner_id(rig.home)
+    assert discovery.owner_wake_schedule(rig.home, owner_id, root)[:2] == (True, False)
+    _restore_in_place(path, contents)
+    # The gateway's two discovery lanes may look within the same minute: both still read the planner's older snapshot.
+    with ThreadPoolExecutor(1) as lane:
+        assert lane.submit(rig.look, 3).result() == ("soft", False)
+    assert rig.look(after=3) == ("soft", False)
     assert rig.look() == ("hard", False)
 
 
 @RIG
 def test_signature_seen_only_once_is_not_trusted(rig, monkeypatch):
-    rewrite = _paused_ledger(rig)
+    path, contents = _paused_ledger(rig)
     # A write inside the same timestamp tick as the first look: no signature can show it.
-    monkeypatch.setattr(discovery, "_owner_fact_signature_or_none", lambda home: "same")
+    monkeypatch.setattr(discovery, "_owner_fact_signature_or_none", lambda home, sign=None: "same")
     assert rig.look() == ("soft", False)
-    _rewrite_same_size_and_time(*rewrite)
+    _restore_in_place(path, contents)
     assert rig.look() == ("hard", False)
 
 
@@ -501,26 +719,55 @@ def test_full_probe_still_runs_every_ten_minutes(rig):
     assert [rig.look() for _ in range(9)] == [("soft", True)] * 8 + [("soft", False)]
 
 
+def _neighbours(rig, count):
+    homes = [rig.home, *(rig.home.parent / f"ou_quiet{number}" for number in range(2, count + 2))]
+    for home in homes[1:]:
+        shutil.copytree(rig.home, home)
+    return homes
+
+
+def test_waiting_work_is_served_before_quiet_owners_are_checked(tmp_path, monkeypatch):
+    """Every signature takes 30 ms of the page's 75: the page starts with the due owner, stops in time and goes on next time."""
+    rig = _Rig(tmp_path, "user", monkeypatch)
+    try:
+        _neighbours(rig, 7)
+        assert [len(rig.lap().soft) for _ in range(3)] == [8, 8, 8]
+        order, sign, read = [], discovery._owner_fact_signature_or_none, discovery._owner_fact_kind
+
+        def signature(*args):
+            order.append("signature")
+            rig.shift += 0.03
+            return sign(*args)
+
+        monkeypatch.setattr(discovery, "_owner_fact_signature_or_none", signature)
+        monkeypatch.setattr(discovery, "_owner_fact_kind", lambda home: order.append(home.name) or read(home))
+        _due_job(rig)
+        rig.hints.note_owner(rig.key, rig.home)
+        rig.shift += LAP
+        page = rig.hints.discovery.page(rig.hints.home.owners_dir, limit=16, after_cursor=None)
+        assert [owner.owner_id for owner in page.hard_owners] == ["ou_quiet"]
+        assert order[:2] == ["signature", "ou_quiet"]  # its own signature shows the new ledger, then its facts are read
+        assert order.count("signature") <= 3 and page.next_cursor is not None
+        following = rig.sweep()
+        assert len(page.soft_owners) + len(following.soft) == 7
+        assert [step for step in order if step != "signature"] == ["ou_quiet"]
+    finally:
+        rig.hints.close()
+
+
 def test_periodic_full_reads_take_turns_and_nobody_waits_for_them(tmp_path, monkeypatch):
     """Four owners become due for the ten-minute read at once: each page reads one of them and still checks the others."""
     rig = _Rig(tmp_path, "user", monkeypatch)
+    monkeypatch.setattr(discovery, "STORAGE_LANE_SLICE_MS", 60_000)  # one page per lap, however slow the machine is
     try:
-        homes = {rig.home, *(rig.home.parent / f"ou_quiet{number}" for number in (2, 3, 4))}
-        for home in homes - {rig.home}:
-            shutil.copytree(rig.home, home)
+        homes = set(_neighbours(rig, 3))
         evaluated = []
         real = discovery._evaluate_owner_fact_kind
         monkeypatch.setattr(discovery, "_evaluate_owner_fact_kind", lambda *args: evaluated.append(args[0]) or real(*args))
 
         def lap():
             evaluated.clear()
-            rig.shift += LAP
-            cursor, soft = None, 0
-            while True:
-                page = rig.hints.discovery.page(rig.hints.home.owners_dir, limit=16, after_cursor=cursor)
-                soft, cursor = soft + len(page.soft_owners), page.next_cursor
-                if cursor is None:
-                    return soft, list(evaluated)
+            return len(rig.lap().soft), list(evaluated)
 
         while lap()[1]:
             pass
@@ -531,6 +778,11 @@ def test_periodic_full_reads_take_turns_and_nobody_waits_for_them(tmp_path, monk
             assert soft == 4 and len(full) == 1
             read += full
         assert set(read) == homes and lap() == (4, [])
+        # Even when the first owners are due again before the last ones had their turn, nobody is skipped.
+        monkeypatch.setattr(discovery, "_FACT_TTL_SECONDS", 1.5 * LAP)
+        rig.shift += 600
+        turns = [lap()[1] for _ in range(12)]
+        assert Counter(home for turn in turns for home in turn) == dict.fromkeys(homes, 3)
     finally:
         rig.hints.close()
 
@@ -693,5 +945,38 @@ def test_vanished_owner_leaves_no_proof(tmp_path, monkeypatch):
         page = rig.hints.discovery.page(rig.hints.home.owners_dir, limit=16, after_cursor=None)
         assert page.scanned == 0 and rig.key not in rig.hints.discovery._settled
         assert rig.hints.index.row(rig.key) is None
+    finally:
+        rig.hints.close()
+
+
+def test_entry_listed_before_its_owner_vanished_is_probed_in_full(tmp_path, monkeypatch):
+    rig = _Rig(tmp_path, "user", monkeypatch)
+    try:
+        rig.settle("soft")
+        probe = rig.hints.discovery
+        monkeypatch.setattr(probe, "_priority_target", lambda *args: None)
+        probe.next_sweep_at = 0.0
+        rig.shift += LAP
+        page = probe.page(rig.hints.home.owners_dir, limit=16, after_cursor=None)
+        assert [owner.owner_id for owner in page.soft_owners] == ["ou_quiet"]
+        assert probe._settled[rig.key].until == 0.0  # only a candidate again
+    finally:
+        rig.hints.close()
+
+
+def test_windows_keeps_the_full_probe(tmp_path, monkeypatch):
+    """Its st_ctime is the creation time and a write time may show up late: no signature proves that nothing was written."""
+
+    class Windows:
+        name = "nt"
+
+        def __getattr__(self, attribute):
+            return getattr(os, attribute)
+
+    monkeypatch.setattr(loops, "os", Windows())
+    rig = _Rig(tmp_path, "user", monkeypatch)
+    try:
+        assert [rig.look() for _ in range(4)] == [("soft", False)] * 4
+        assert not rig.hints.discovery._settled
     finally:
         rig.hints.close()

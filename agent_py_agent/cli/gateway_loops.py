@@ -2843,7 +2843,9 @@ class _OwnerWakeHints:
             self.discovery = bind_owner_activity_index(self.home.owners_dir, self.index,
                 curator_config_provider=getattr(getattr(self.base, "memory_curator", None), "_effective_config", None),
                 sweep_seconds=self.rescan, freshness_seconds=self.backstop, note_owner=self.note_owner, forget_owner=self.forget_owner,
-                on_sweep_complete=self._source_sweep_complete, shared_sweep=True, note_quiet=self.note_quiet_owners)
+                on_sweep_complete=self._source_sweep_complete, shared_sweep=True,
+                # Windows 的 st_ctime 是创建时间，写时间也可能晚到句柄关闭才更新：文件签名证明不了没变，照旧逐户完整探测。
+                note_quiet=None if os.name == "nt" else self.note_quiet_owners)
             self._removers.append(self.due_index.bind_gateway_pickups(self._pickup_pressure))
             self.base._owner_wake_hints = self
         except Exception:

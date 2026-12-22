@@ -1564,11 +1564,15 @@ task workspace 摘要同步）同样改用它，避免"读时切开、写回落�
 - `owner_wake_discovery` 的事实判定缓存：键=owner home 下**判定实际读到的路径**的逐条目 (mtime_ns,size,ino) 折叠摘要 +
   时间边界；命中前提是签名一致且未过边界。**禁止**为了提速删掉逐条目 stat（目录 mtime 不足以捕捉原地改写）。
   可调旋钮只有 `_FACT_TTL_SECONDS` 与 `_FACT_MIN_CACHED_SECONDS`，两者都是纯性能参数、不改变结论。
-- 发现页的安静依据（`_ActivityDiscovery._settled`，每个 owner 一条、只在内存）：两次间隔不少于 2 秒的完整探测签名相同、
-  结论是 none/soft 且没有未核清的来源，此后到最早重判时刻之前只重算签名；共享的到期行和核对时刻整页各读写一次。
-  满 600 秒后轮流兜底完整重读，每页一户；一次放行整页会让整圈停下来等它们。
-  谓词新增读源必须同时加进 `_owner_fact_signature`；没读完、读不出或取决于签名之外状态的判定必须置 `_FACTS_UNSETTLED`。
-  **禁止**让已订阅目录通知的 owner（macOS）走这条路：它只因事件或抽查才被看到，必须完整探测并重新订阅。
+- 发现页的安静依据（`_ActivityDiscovery._settled`，每个 owner 一条、只在内存）：两次隔开一个读缓存最长复用时间（60 秒）的
+  完整探测签名相同、结论是 none/soft 且没有未核清的来源，此后到最早重判时刻之前只重算签名。
+  - 签名是 `_owner_proof_digest`：完整探测读的每个文件都按 设备/inode/大小/写时间/ctime 计，原位恢复旧内容也算换代；
+    消息只看 `messages`、`threads` 两个目录的代次（同 `curator_dispatch.dispatch_stamp`）。谓词新增读源时必须同时加进这里和
+    `_owner_fact_signature`；没读完、读不出或取决于签名之外状态的判定必须置 `_FACTS_UNSETTLED`。
+  - 排队次序和 75ms 分片不变，签名轮到该户才算；先读事实，安静了才算第一份签名，忙户不付签名的钱。
+  - 随时间翻转的结论一律由判定给出绝对时刻（含每天收尾的整点）；满 600 秒后轮流兜底完整重读，每页一户。
+  - **禁止**让已订阅目录通知的 owner（macOS）走这条路：它只因事件或抽查才被看到，必须完整探测并重新订阅。
+    Windows 的 ctime 是创建时间，不建依据。
 - 两侧都必须保留结构化计数与告警事件（`_WAITING_PROJECTION_STATS`/`scheduler_waiting_projection_guard`、
   `_OWNER_FACT_STATS`），异常路径要能看出来；缓存丢失只应让成本回到改动前。
 

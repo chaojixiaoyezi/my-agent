@@ -46,13 +46,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from fnmatch import fnmatchcase
+from itertools import islice
 from pathlib import Path
 from stat import FILE_ATTRIBUTE_REPARSE_POINT, S_ISDIR, S_ISLNK, S_ISREG
 from typing import Any, Literal
 
 from .common import bounded_walk, nofollow_fs
 from .common.bounded_byte_cache import ShardedByteBudgetCache
-from .common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_stat_signature
+from .common.cache_freshness import cache_stat_signature
 from .common.capacity_profile import derived_cache_budget_bytes
 from .common.directory_lock import locked_private_directory
 from .common.json_io import check_io_deadline
@@ -156,9 +157,12 @@ _FACT_TTL_SECONDS = 600.0
 # 条目上界按"一页 owner 数 × 若干页"取:太小时大 owners 目录会 LRU 抖动(实测 500 owner/页
 # 时 256 条会让后半页每轮重新现读)。条目本身只有摘要与时刻,1024 条约 200KB。
 _FACT_MAX_ENTRY_COUNT = 1024
-# 安静依据按 owner 一条，上限须高于在册 owner 数：装不下的 owner 每轮只能完整重读。
 # measured: 12-22 在 3.14.11t 上用 tracemalloc 实测每条 530 字节、满表 8.7MB；已知最大的真实数据副本为 11,399 户。
+# 内存里最多保留多少个 owner 的安静依据；装不下的 owner 每轮照旧完整探测。
 _SETTLED_OWNER_MAX_COUNT = 16_384
+# measured: 12-22 在 Linux 3.14.11t 上核对 1024 条 3.5ms、2048 条 10ms，同机一户普通 owner 的完整判定约 7ms。
+# 安静签名里单个目录最多逐个核对的记录数；更大的平铺历史核对起来已不比完整探测便宜，该户照旧完整探测。
+_PROOF_DIRECTORY_MAX_COUNT = 1024
 # 执行锁被占用时重新探测的间隔秒数；避免忙等锁释放。
 _EXEC_LOCK_REPROBE_SECONDS = 30.0
 # 自适应下限:现读判定比这个还快时不为它维护签名(签名要遍历目录元数据,可能比判定本身贵)。
@@ -201,6 +205,17 @@ class _SettledOwner:
     kind: str
     until: float  # 墙钟：结论可能随时间改变的最早时刻
     expires: float  # 单调时钟：此后轮到时做一次兜底完整重读
+
+
+@dataclass
+class _QuietLooks:
+    """一页发现里只比签名的部分：有依据的 owner、已核对到期行的 owner、签名没变的结论。"""
+
+    proven: list
+    oldest: tuple | None  # 兜底完整重读每页只放行依据最旧的一户，否则整圈都停在它们身上
+    revision: int  # 读取之前取得，迟到的结论盖不掉其间登记的新事实
+    registered: list | None = None
+    rows: dict = field(default_factory=dict)
 
 
 class _ActivityDiscovery:
@@ -344,7 +359,7 @@ class _ActivityDiscovery:
             return self._page(owners_dir, limit=limit, after_cursor=after_cursor)
 
     def _page(self, owners_dir, *, limit, after_cursor):
-        from .owner_activity_index import owner_key
+        from .owner_activity_index import next_hint_revision, owner_key
 
         # 同一登记表的两个消费者交替取下一片；晚到的旧续点不能重置本轮失败位或提前签完成。
         started = time.monotonic()
@@ -380,13 +395,10 @@ class _ActivityDiscovery:
         disk = page.targets if page else ()
         cursor = page.next_cursor if page else None
         seen, hard, soft, revisions, settling = set(), [], [], [], []
-        for key, (target, kind) in self._quiet_page(owners_dir, priorities, disk).items():
-            seen.add(key)
-            if kind == "soft":
-                soft.append(target.identity)
-                revisions.append(_soft_revision(target.home_dir))
-        priorities = [key for key in priorities if key not in seen]
-        disk = [target for target in disk if owner_key(target.identity) not in seen]
+        proven = [key for key in dict.fromkeys((*priorities, *(owner_key(target.identity) for target in disk)))
+                  if self._proven(key)]
+        looks = _QuietLooks(proven, min(proven, key=lambda key: self._settled[key].expires, default=None),
+                            next_hint_revision())
         # 每轮至少一对：不让常驻到期提示饿死未索引尾部，也不让旧目录阻塞优先提示。
         for offset in range(max(len(priorities), len(disk))):
             if self._shared_sweep and offset and (
@@ -413,7 +425,7 @@ class _ActivityDiscovery:
                 if key in seen:
                     continue
                 seen.add(key)
-                kind = self._probe(key, target)
+                kind = self._look(key, target, looks)
                 if self._closed.is_set():
                     return OwnerWakeDiscoveryPage((), after_cursor, len(seen))
                 if kind in ("hard", "settling"):
@@ -423,6 +435,7 @@ class _ActivityDiscovery:
                 elif kind == "soft":
                     soft.append(target.identity)
                     revisions.append(_soft_revision(target.home_dir))
+        self._note_quiet_facts(looks)
         if self._shared_sweep:
             self._priority_tail = tail
             self._sweep_cursor = cursor
@@ -450,53 +463,51 @@ class _ActivityDiscovery:
         return OwnerWakeDiscoveryPage((*hard, *soft), cursor, len(seen), tuple(hard), tuple(soft), tuple(revisions),
                                       tuple(settling))
 
-    def _quiet_page(self, owners_dir, priorities, disk):
-        """读源没变的安静 owner：到期行整页核对一次、事实时刻整页提交一次。其余仍走下面的完整探测。"""
-        from .owner_activity_index import next_hint_revision, owner_key
+    def _proven(self, key):
+        # 有目录通知的只因事件或抽查才被看到，须由完整探测重新订阅布局。
+        return key in self._settled and (self.revisions is None or key not in self.revisions.watched)
 
-        revision, now, wall = next_hint_revision(), time.monotonic(), time.time()
-        feed = self.revisions
-        found = {owner_key(target.identity): target for target in disk}
-        rows, keys = {}, []
-        for key in dict.fromkeys((*priorities, *found)):
-            old = self._settled.get(key)
-            # 有目录通知的只因事件或抽查才到这里，须由完整探测重新订阅布局。
-            if old is not None and wall < old.until and (feed is None or key not in feed.watched):
-                keys.append(key)
-        # 先登记到期行再比签名：仍须逐轮完整登记的 owner 不白算一次签名。
-        for key in self.note_quiet(keys) if keys else ():
-            old = self._settled[key]
-            target = found.get(key) or self._priority_hint(owners_dir, key)
-            if target is not None and _owner_fact_signature_or_none(target.home_dir) == old.stamp:
-                rows[key] = target, old.kind
-        # 兜底完整重读每页只放行最久的一户：一次放行整页，这一圈就停在它们身上，其余 owner 反而更晚才核对到。
-        oldest = min(rows, key=lambda key: self._settled[key].expires, default=None)
-        if oldest is not None and now >= self._settled[oldest].expires:
-            del rows[oldest]
-        if rows:
+    def _look(self, key, target, looks):
+        """依据仍成立就只比签名，否则完整探测。排队次序不变，排在前面的待办不等后面的签名。"""
+        stamp, old = None, self._settled.get(key) if key in looks.proven else None
+        if old is not None:
+            if looks.registered is None:
+                looks.registered = self.note_quiet(looks.proven)  # 到期行整页只读一次，第一次用到才读
+            if key in looks.registered:
+                stamp = _owner_fact_signature_or_none(target.home_dir, _owner_proof_digest)
+                if (stamp == old.stamp and time.time() < old.until
+                        and (key != looks.oldest or time.monotonic() < old.expires)):
+                    looks.rows[key] = old.kind
+                    return old.kind
+        return self._probe(key, target, stamp)
+
+    def _note_quiet_facts(self, looks):
+        if looks.rows:
             try:
-                self.index.note_facts_page([(key, False, kind == "soft") for key, (_, kind) in rows.items()], revision=revision)
+                self.index.note_facts_page([(key, False, kind == "soft") for key, kind in looks.rows.items()],
+                                           revision=looks.revision)
             # keep: 与逐户登记失败同一处理：结论照常返回，本轮不签完成；核对时刻没刷新的下一页再看。
             except (OSError, sqlite3.Error):
                 self._sweep_failed = True
-        for key in rows if feed is not None else ():
-            feed.discard(key)
-            feed.finish(key, False, now + self.freshness_seconds)
-        return rows
+        for key in looks.rows if self.revisions is not None else ():
+            self.revisions.discard(key)
+            self.revisions.finish(key, False, time.monotonic() + self.freshness_seconds)
 
-    def _settle(self, key, old, stamp, started, kind):
-        """只留下能证明的安静结论。签名须隔着时间戳可信窗口见过两次，同一刻度内的后续写入才不会漏掉。"""
+    def _settle(self, key, home, old, stamp, started, kind):
+        """只留下能证明的安静结论。签名须隔着读缓存的最长复用时间见过两次：判定所用的旧快照、同一刻度内的后续写入都不会漏掉。"""
         until = _FACTS_VALID_UNTIL.get()
-        if old is not None and old.stamp != stamp:
-            old = None
+        same = old is not None and old.stamp == stamp
         if until is None:
-            if old is not None and old.kind == ("none" if kind == "unknown" else kind):
+            if same and old.kind == ("none" if kind == "unknown" else kind):
                 self._settled[key] = old  # 这轮没读全，但读源与上次读全时相同，那次的依据仍然成立。
             return
+        if old is None and self.note_quiet is not None:
+            # 第一次见到安静才算签名，忙户不为它核对任何目录。它晚于事实，只供下次比对，不直接采用。
+            stamp, started = _owner_fact_signature_or_none(home, _owner_proof_digest), time.monotonic()
         if stamp is None:
             return
-        since = started if old is None else old.since
-        if started - since < CACHE_TRUST_AGE_SECONDS:
+        since = old.since if same else started
+        if started - since < _HISTORY_REVERIFY_SECONDS:
             until = 0.0
         self._settled[key] = _SettledOwner(stamp, since, kind, until, started + _FACT_TTL_SECONDS)
         if len(self._settled) > _SETTLED_OWNER_MAX_COUNT:
@@ -578,7 +589,7 @@ class _ActivityDiscovery:
         return (math.isfinite(due) and due > now and due == published
                 and self.revisions.remember_due(key, epoch, due))
 
-    def _probe(self, key, target):
+    def _probe(self, key, target, stamp=None):
         # note_facts 已按身份 UPSERT；无需在整页判定前逐个开库写入空占位。
         from .owner_activity_index import next_hint_revision
 
@@ -592,9 +603,11 @@ class _ActivityDiscovery:
                 observed = self.revisions.begin(key, target.home_dir, local_volume=_darwin_local_volume)
             except (OverflowError, OSError):
                 self._drop_revisions()
-        # 先取签名再读事实：读期间的改写只会让下一轮对不上，不会留下过时的安静依据。
-        old, started = self._settled.pop(key, None), time.monotonic()
-        stamp = _owner_fact_signature_or_none(target.home_dir) if self.note_quiet is not None else None
+        old = self._settled.pop(key, None)
+        if old is not None and stamp is None:
+            # 先取签名再读事实：读期间的改写只会让下一轮对不上，不会留下过时的安静依据。
+            stamp = _owner_fact_signature_or_none(target.home_dir, _owner_proof_digest)
+        started = time.monotonic()
         _FACTS_VALID_UNTIL.set(None)
         try:
             kind = _owner_fact_kind(target.home_dir)
@@ -626,7 +639,7 @@ class _ActivityDiscovery:
                     quiet = self._observe_future_schedule(key, target.home_dir, scheduled, publication)
                 elif quiet and key in self.revisions.storage:
                     quiet = False  # 新识别的旁件布局仍须有可核实的账本与定时来源。
-            self._settle(key, old, stamp, started, kind)
+            self._settle(key, target.home_dir, old, stamp, started, kind)
         except Exception:
             self._sweep_failed = True
             try:
@@ -1241,9 +1254,9 @@ def _probe_owner_fact_kind(owner_home: Path) -> tuple[str, float]:
 
 
 # 函数用途: 取 owner home 的结构签名摘要;读不到签名时返回 None,由调用方决定是否还能缓存。
-def _owner_fact_signature_or_none(owner_home: Path) -> str | None:
+def _owner_fact_signature_or_none(owner_home: Path, sign=None) -> str | None:
     try:
-        digest, _files = _owner_fact_signature_digest(owner_home)
+        digest, _files = (sign or _owner_fact_signature_digest)(owner_home)
     except Exception:  # noqa: BLE001 签名不可读: 调用方按"不能绑定快照"处理
         return None
     return digest
@@ -1313,16 +1326,12 @@ def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]]
         parts.append((f"wake_attempts:{root}", _dir_own_signature(root / "wake_queue" / "attempts")))
         parts.append((f"policies:{root}", _dir_entries_signature(root / "progress_policies", "*.json")))
         parts.append((f"messages:{root}", _dir_entries_signature(root / "messages", "*.jsonl")))
-        parts.append((f"links:{root}", _dir_own_signature(root / "tasks")))
     parts.append(("agents", _pending_subagent_signature(owner_home)))
     # 启用旧账本时发现层读取自己的有界游标，因此聚合摘要只签起始代次。
     parts.append(("task_links", _dir_own_signature(owner_home.joinpath(*_TASK_DISCOVERY_WORKSPACE))))
     for label in ("tasks", "runs"):
         parts.append((f"ledger:{label}", _dir_own_signature(owner_home / label)))
     parts.append(("audit", _dir_entries_signature(owner_home / "audit", "*.jsonl")))
-    parts.append(("compact_archive", _dir_own_signature(owner_home / "compact" / "archive")))
-    config = _DISCOVERY_CURATOR_CONFIG.get()
-    parts.append(("curator_config", (config.revision() if config is not None else "",)))
     for relative in (
         "memory_policy.json",
         "memory/curator/state.json",
@@ -1330,36 +1339,80 @@ def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]]
         "memory/long_term/memory.jsonl.manifest.json",
         "memory/long_term/memory_read_index.sqlite3",
         "data/scheduler/store.json",
-        # 以下是登记维护期限时的读源；安静 owner 不再每轮重读它们，因此同批核对。
-        "data/maintenance.json",
-        "data/retired_business/v1/receipt.json",
-        "retention.json",
-        "quota.json",
-        ".owner-quota-ledger.json",
-        "owner_state.sqlite3",
-        "data/local_store.sqlite3",
-        "data/local_store/local.db",
-        "local_store/local.db",
     ):
-        parts.append((relative, _source_signature(f"{owner_home}/{relative}")))
+        parts.append((relative, _file_signature(owner_home / relative)))
     if (owner_home / "memory/curator/state.json").is_file():
         parts.append(("curator_inputs", (_soft_revision(owner_home),)))
-    # runtime.db 走 WAL:只 stat 主库会漏掉"提交只写了 -wal"的变化,两个文件一起签。
-    # -shm 不是提交标记:每次只读打开都会改写它,签进去等于自己让自己失效。
+    # runtime.db 走 WAL:只 stat 主库会漏掉"提交只写了 -wal"的变化,三个文件一起签。
     db_path = runtime_db_path(owner_home)
-    for suffix in ("", "-wal"):
+    for suffix in ("", "-wal", "-shm"):
         parts.append((f"runtime_db{suffix}", _file_signature(Path(f"{db_path}{suffix}"))))
+    for suffix in ("", "-wal", "-shm"):
         parts.append((f"data_runtime_db{suffix}", _file_signature(Path(f"{owner_home / 'data/runtime.db'}{suffix}"))))
-    parts.append(("owner_state_wal", _file_signature(owner_home / "owner_state.sqlite3-wal")))
     return tuple(parts)
 
 
-def _source_signature(path: str) -> tuple[Any, ...]:
-    """单个读源的代次。含 ctime：同尺寸改写后把 mtime 拨回去也看得出；-wal 不用它，以 root 打开就会改 ctime。"""
+# 完整探测直接读的单个文件：判据读源在前，登记维护期限的读源在后。
+_PROOF_FILE_NAMES = (
+    "memory_policy.json", "memory/curator/state.json", "memory/candidates.jsonl",
+    "memory/long_term/memory.jsonl.manifest.json", "memory/long_term/memory_read_index.sqlite3",
+    "data/scheduler/store.json", "runtime.db", "data/runtime.db",
+    "data/maintenance.json", "data/retired_business/v1/receipt.json", "retention.json", "quota.json",
+    ".owner-quota-ledger.json", "owner_state.sqlite3",
+    "data/local_store.sqlite3", "data/local_store/local.db", "local_store/local.db",
+)
+
+
+# LLM: 与 _owner_fact_signature 是同一批判据读源（另加维护期限），谓词新增读源时两处一起改。每个文件都含 ctime，
+#   原位恢复旧内容也算新代次；消息只取两个目录的代次（同 curator_dispatch.dispatch_stamp：追加时原子重发线程记录），
+#   不逐个核对历史消息。记录过多或一片时间内走不完就没有签名，该户照旧完整探测。
+# 函数用途: 计算安静依据的签名；读不出或走不完时抛错，由调用方按没有依据处理。
+def _owner_proof_digest(owner_home: Path) -> tuple[str, int]:
+    from .tooling.process_session_store import process_session_store_root
+
+    deadline, config = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000, _DISCOVERY_CURATOR_CONFIG.get()
+    parts = [
+        config.revision() if config is not None else "",
+        _entries_stamp(process_session_store_root(owner_home, owner_home), "bg-", deadline),
+        _pending_subagent_signature(owner_home),
+        _entries_stamp(owner_home / "audit", "", deadline),
+        _dir_own_signature(owner_home / "compact" / "archive"),
+        *(_file_stamp(f"{owner_home}/{name}") for name in _PROOF_FILE_NAMES),
+        # 以 root 运行时 SQLite 每次打开 -wal 都重设属主，只读也会改它的 ctime；提交必改它的大小或写时间。
+        *(_file_signature(owner_home / f"{name}-wal") for name in ("runtime.db", "data/runtime.db", "owner_state.sqlite3")),
+    ]
+    for root in _store_roots(owner_home):
+        parts.append((str(root), _dir_own_signature(root / "messages"), _dir_own_signature(root / "threads"),
+                      *(_entries_stamp(root / name, "", deadline) for name in (
+                          "wake_queue/urgent", "wake_queue/normal", "wake_queue/attempts", "progress_policies", "tasks"))))
+    if (owner_home / "memory/curator/state.json").is_file():
+        parts.append(_soft_revision(owner_home))
+    return hashlib.blake2b(repr(parts).encode("utf-8", "surrogatepass"), digest_size=16).hexdigest(), len(parts)
+
+
+def _file_stamp(path: str) -> tuple[int, ...]:
     try:
         return cache_stat_signature(os.stat(path))
-    except OSError:
-        return ("missing",)
+    # absent: 没有这个文件也是可比的状态，它出现或消失都会让签名对不上。
+    except FileNotFoundError:
+        return ()
+
+
+def _entries_stamp(directory: Path, prefix: str, deadline: float) -> tuple:
+    """目录自身和其中各记录文件的代次；锁、临时文件和未装完的提交日志只体现在目录代次里。"""
+    stamps = [_dir_own_signature(directory)]
+    try:
+        with os.scandir(directory) as found:
+            names = sorted(entry.name for entry in islice(found, _PROOF_DIRECTORY_MAX_COUNT + 1))
+    except FileNotFoundError:
+        return tuple(stamps)
+    if len(names) > _PROOF_DIRECTORY_MAX_COUNT:
+        raise BlockingIOError("owner proof directory exceeds one look")
+    for name in names:
+        if name.startswith(prefix) and name.endswith((".json", ".jsonl")):
+            check_io_deadline(deadline)
+            stamps.append((name, _file_stamp(f"{directory}/{name}")))
+    return tuple(stamps)
 
 
 def _owner_fact_signature_digest(owner_home: Path) -> tuple[str, int]:

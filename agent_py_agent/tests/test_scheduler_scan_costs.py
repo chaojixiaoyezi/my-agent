@@ -1354,9 +1354,8 @@ def test_fact_cache_is_bounded_and_signature_covers_read_paths(fact_cache, tmp_p
         "data/scheduler/store.json",
         "runtime_db",
         "runtime_db-wal",
+        "runtime_db-shm",
     } <= names
-    # 提交必写主库或 WAL；-shm 每次只读打开都会改写，签进去会让判定自己的读取作废刚得到的结论。
-    assert "runtime_db-shm" not in names
     assert any(name.startswith("wake_normal:") for name in names)
 
     for index in range(_FACT_MAX_ENTRY_COUNT + 2):
