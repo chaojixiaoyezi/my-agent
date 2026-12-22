@@ -947,6 +947,7 @@ agent_py_agent/
 |   |   |-- capacity_profile.py                    # S0-3 宿主容量画像（CPU/内存/NOFILE）、NOFILE 提升与 §2.2 派生值
 |   |   |-- fd_wait.py                             # S0-2 无 FD 编号上限的就绪等待（poll），替换 select.select
 |   |   |-- regex_process.py                       # 外来正则（模型给的）在可结束的子进程里执行，不进网关的 re 引擎
+|   |   |-- text_spans.py                          # 线性地找成对 HTML 元素、去标签、替换“开头…结尾”片段，缺结尾也只扫一遍
 |   |   `-- runtime_manifest.py                    # S0-1/S0-4 运行时清单、SQLite WAL-reset 告警、free-threaded 追踪护栏
 |   |-- conversation/
 |   |   `-- background_scheduling_view.py          # 后台调度视图与活跃任务投影

@@ -93,8 +93,10 @@ _REQUIRED_HTML_MARKERS = (
     ("body_close", "</body>"),
 )
 
+# 开头的一串注释当成一整段来认。写成 (…)* 时，每多一行注释比对次数就翻倍：30 行注释的模板要算几分钟，期间全网关停住。
+# (?>…) 只取第一个 extends：它后面没有 %}，更靠后的也不会有。
 _TEMPLATE_EXTENDS_RE = re.compile(
-    r"^\s*(?:\{#.*?#\}\s*)*\{%[-]?\s*extends\b.+?[-]?%\}",
+    r"^\s*(?>(?:\{#.*?#\}\s*)?\{%[-]?\s*extends\b).+?%\}",
     flags=re.IGNORECASE | re.DOTALL,
 )
 
