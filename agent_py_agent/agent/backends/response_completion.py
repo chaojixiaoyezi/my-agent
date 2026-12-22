@@ -4,10 +4,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from .errors import ANSWER_TOO_LONG_STOP
+
 _LENGTH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens"})
-# 传输层在答案超过 MODEL_ANSWER_MAX_CHARS 时合成的停止原因。它不是供应商的长度截断：续写只会再收一遍超长内容，
-#   所以按错误收口，不自动再叫模型。
-ANSWER_TOO_LONG_STOP = "answer_too_long"
 _ERROR_REASONS = {
     "stream_eof": "MODEL_STREAM_INCOMPLETE",
     "invalid_tool_arguments": "MODEL_TOOL_ARGUMENTS_INVALID",

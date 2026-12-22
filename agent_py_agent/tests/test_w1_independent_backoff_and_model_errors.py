@@ -116,7 +116,7 @@ def test_http_530_and_500_retry_and_attach_provider_error_details(monkeypatch):
             raise _http_error(530, b'{"error":{"code":"origin_unreachable","message":"cf tunnel down"}}', {"retry-after": "3"})
         raw = json.dumps({"ok": True}).encode()
         resp = SimpleNamespace(
-            read=lambda: raw,
+            read=lambda _most: raw,
             close=lambda: None,
             __enter__=lambda self: self,
             __exit__=lambda self, *_a: False,
