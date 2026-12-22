@@ -14,6 +14,7 @@ from agent_py_agent.agent.gateway_parts import (
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings.config import AgentConfig
+from agent_py_agent.tests.support.directory_clock import wait_for_later_tick
 
 
 def _write_stop_obligation(paths, op_id: str, *, owner_id: str, channel: str, noted_at: float) -> Path:
@@ -78,6 +79,7 @@ def test_stop_convergence_equivalence_writes_renames_and_deletions(tmp_path):
     assert not p_feishu.exists()
 
     # (2) Write future-deferred obligation, then add a new file via rename -> directory mtime invalidates DueIndex.
+    wait_for_later_tick(paths.root / "stop_obligations")
     _write_stop_obligation(paths, "stop-tui-2", owner_id="local/main", channel="tui", noted_at=now - 1.0)
     stop_convergence.due_stop_obligations(paths)
     with stop_convergence._LOCK:
@@ -92,6 +94,7 @@ def test_stop_convergence_equivalence_writes_renames_and_deletions(tmp_path):
         json.dumps({"schema_version": "gateway_stop_obligation.v1", "operation_id": "stop-feishu-2", "noted_at": now}),
         encoding="utf-8",
     )
+    wait_for_later_tick(paths.root / "stop_obligations")
     os.replace(staged, paths.root / "stop_obligations" / "stop-feishu-2.json")
     page, _ = stop_convergence.due_stop_obligations(paths)
     assert "stop-feishu-2" in page

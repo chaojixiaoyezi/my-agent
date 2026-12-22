@@ -17,6 +17,7 @@ import pytest
 
 from agent_py_agent.agent import owner_wake_discovery as discovery
 from agent_py_agent.agent.subagents.services.persistence import locator_hygiene
+from agent_py_agent.tests.support.directory_clock import wait_for_later_tick
 
 
 @pytest.fixture(autouse=True)
@@ -139,6 +140,7 @@ def test_same_size_in_place_rewrite_with_restored_mtime_is_reread(tmp_path, stat
     assert discovery._has_unfinished_subagent_run(home) is False
     assert len(state_reads) == 1
     # 同 inode、同尺寸原地改写并回拨到同一 mtime：只有 ctime 变化，仍必须现读。
+    wait_for_later_tick(state)
     state.write_text('{"run_id": "run-0", "status": "DONE", "runtime_closeout_pending": true }', encoding="utf-8")
     os.utime(state, ns=(before.st_atime_ns, before.st_mtime_ns))
     after = os.stat(state)

@@ -30,6 +30,7 @@ from agent_py_agent.agent.conversation.models import (
     WakeSignal,
 )
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.support.directory_clock import wait_for_later_tick
 
 _LIMIT_COUNT = BACKGROUND_PENDING_WAKE_PROMPT_LIMIT_COUNT
 _INITIAL_WAKE_COUNT = 2000
@@ -464,11 +465,7 @@ def test_newly_written_and_deleted_wakes_take_effect_immediately_and_keep_batchi
 def _atomic_replace_text(target: Path, content: str) -> None:
     """按产品原子写同一方式（同目录临时文件 + os.replace）模拟另一进程改写同名唤醒文件。"""
     target.parent.mkdir(parents=True, exist_ok=True)
-    # 产品目前保证的是：晚于本进程最近一次写入至少一个目录时钟刻度的外部改动一定看得到。先等刻度走过去，再当“另一进程”写。
-    probe = target.parent.with_name(".clock-probe")
-    probe.touch()
-    while probe.stat().st_mtime_ns <= target.parent.stat().st_mtime_ns:
-        probe.touch()
+    wait_for_later_tick(target.parent)
     staged = target.parent / f".{target.name}.external.tmp"
     staged.write_text(content, encoding="utf-8")
     staged.replace(target)
