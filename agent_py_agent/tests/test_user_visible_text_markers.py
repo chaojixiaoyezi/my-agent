@@ -7,6 +7,8 @@ internal_protocol_removed）。本文件钉住新判定：只有【独占行首�
 """
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from agent_py_agent.agent.conversation.channels import project_user_reply
@@ -235,3 +237,32 @@ def test_leading_indented_marker_survives_repeated_channel_projection(indent: st
     first = project_user_reply(code, finalized=True)
     assert first.content == code
     assert project_user_reply(first.content, finalized=True) == first
+
+
+# 模型答案可长达约 1 MB，会反复吐同一个标签，也会在闭标签之前被截断；无 GIL 的解释器里一次正则不返回，全部线程都要等它。
+@pytest.mark.parametrize("text", [
+    "[TOOL_CALL] " + '{"path": "a.txt", "content": "x y"}, ' * 1_500,
+    "[TOOL_CALL]\n" * 8_000,
+    "[TOOL_CALL]" * 2_000,
+    "<function>" * 12_000,
+    "<tool_call " * 12_000,
+    "<a_b \n" * 20_000,
+    "<tool_call>x</tool_call>a" + " " * 60_000 + "b",
+], ids=["cut-one-line-call", "opening-lines", "openings", "function", "no-angle-end", "direct", "spaces"])
+def test_unfinished_protocol_text_takes_linear_time(text: str) -> None:
+    started = time.thread_time()
+    sanitize_user_visible_text(text)
+    assert time.thread_time() - started < 0.5
+
+
+@pytest.mark.parametrize(("text", "content"), [
+    ("[TOOL_CALL] a [/TOOL_CALL] b\n[TOOL_CALL] c\n[/TOOL_CALL]\n正文", "正文"),
+    ("[TOOL_CALL]\na\n[/TOOL_CALL]\n正文\n[TOOL_CALL] {\"cut\": 1", "正文\n[TOOL_CALL] {\"cut\": 1"),
+    ("前<function>a<tool_call>b</function>中</tool_call>后", "前中</tool_call>后"),
+    ("前<function>a<tool_call>b</tool_call>后", "前<function>a后"),
+    ("前<tool_result>a", "前"),
+    ("<a_b>x</a_b><c_d>y</C_D >\n正文", "正文"),
+    ("前<memory-context>a", "前"),
+])
+def test_paired_and_cut_blocks_are_removed_as_before(text: str, content: str) -> None:
+    assert sanitize_user_visible_text(text).content == content
