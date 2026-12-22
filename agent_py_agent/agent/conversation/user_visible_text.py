@@ -84,11 +84,12 @@ _LINE_LEADING_MARKER_RE = re.compile(
 # LLM: 方括号工具块只在【行首开标签 + 成对闭标签】时算协议；缺闭标签的旧写法会把正文里单独
 #   提到的一个开标签当成块首、把后面整段吞掉（本轮误判同类）。开闭标签同在一行或跨行都算。
 #   闭标签后的换行只向前看、不吃掉：块前块后的段落之间保留原来的空行，与旧投影的排版一致。
+#   只用于最后一个闭标签之前的文字（见 _strip_bracket_tool_blocks）。
 # 常量用途: 匹配以行首工具调用/结果开标签开始、到成对闭标签为止的整段。
+_BRACKET_TOOL_CLOSE = r"\[/TOOL_(?:CALL|RESULT)\][ \t]*(?=\r?\n|\Z)"
+_BRACKET_TOOL_CLOSE_RE = re.compile(_BRACKET_TOOL_CLOSE, re.IGNORECASE)
 _BRACKET_TOOL_BLOCK_RE = re.compile(
-    r"(?m)^[ \t]*\[TOOL_(?:CALL|RESULT)\][^\r\n]*?"
-    r".*?"
-    r"\[/TOOL_(?:CALL|RESULT)\][ \t]*(?=\r?\n|\Z)",
+    r"(?m)^[ \t]*\[TOOL_(?:CALL|RESULT)\].*?" + _BRACKET_TOOL_CLOSE,
     re.IGNORECASE | re.DOTALL,
 )
 _FENCED_TOOL_BLOCK_RE = re.compile(
@@ -98,14 +99,14 @@ _FENCED_TOOL_BLOCK_RE = re.compile(
     r"(?:^[ \t]*(?:`{3,}|~{3,})[ \t]*(?:\r?\n|\Z)|\Z)",
     re.IGNORECASE | re.MULTILINE | re.DOTALL,
 )
-_XML_TOOL_BLOCK_RE = re.compile(
-    r"<(?P<tag>tool_calls?|tool_results?|function_calls?|function_responses?|function)\b[^>]*>"
-    r".*?</(?P=tag)\s*>",
-    re.IGNORECASE | re.DOTALL,
+# 下面几条只认开标签的名字；">" 与闭标签由 _strip_tag_blocks 顺着往后找，每段文字只看固定次数。
+_XML_TOOL_OPEN_RE = re.compile(
+    r"<(?P<tag>tool_calls?|tool_results?|function_calls?|function_responses?|function)\b",
+    re.IGNORECASE,
 )
-_UNCLOSED_XML_TOOL_BLOCK_RE = re.compile(
-    r"<(?:tool_calls?|tool_results?|function_calls?|function_responses?)\b[^>]*>.*\Z",
-    re.IGNORECASE | re.DOTALL,
+_UNCLOSED_XML_TOOL_OPEN_RE = re.compile(
+    r"<(?P<tag>tool_calls?|tool_results?|function_calls?|function_responses?)\b",
+    re.IGNORECASE,
 )
 _BARE_FUNCTION_BLOCK_RE = re.compile(
     r"<function\s*=\s*['\"]?[A-Za-z_][A-Za-z0-9_.:-]{0,119}['\"]?\s*>"
@@ -115,13 +116,10 @@ _BARE_FUNCTION_BLOCK_RE = re.compile(
 _PLAIN_TEXT_TOOL_LINE_RE = re.compile(
     r"(?im)^[ \t]*\[tool:[A-Za-z_][A-Za-z0-9_.:-]{0,119}\][^\r\n]*(?:\r?\n|\Z)"
 )
-_DIRECT_XML_TOOL_OPEN_RE = re.compile(
-    r"(?im)^[ \t]*<(?P<tag>[a-z][a-z0-9]*(?:[_:][a-z0-9]+)+)\b[^>]*>"
-)
-_MEMORY_CONTEXT_BLOCK_RE = re.compile(
-    r"<memory-context\b[^>]*>.*?(?:</memory-context\s*>|\Z)",
-    re.IGNORECASE | re.DOTALL,
-)
+_DIRECT_XML_TOOL_TAG = r"<(?P<tag>[a-z][a-z0-9]*(?:[_:][a-z0-9]+)+)\b"
+_DIRECT_XML_TOOL_TAG_RE = re.compile(_DIRECT_XML_TOOL_TAG, re.IGNORECASE)
+_DIRECT_XML_TOOL_OPEN_RE = re.compile(r"(?im)^[ \t]*" + _DIRECT_XML_TOOL_TAG)
+_MEMORY_CONTEXT_OPEN_RE = re.compile(r"<(?P<tag>memory-context)\b", re.IGNORECASE)
 _NODE_MARKER_LINE = (
     r"\[节点:[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)+:[0-9]+:[a-fA-F0-9]{32}\]"
     r"[ \t]*(?:\r?\n|\Z)"
@@ -146,20 +144,18 @@ def sanitize_user_visible_text(content: object) -> UserVisibleTextSanitization:
         return UserVisibleTextSanitization(content="", removed_protocol=removed_node)
 
     removed = False
-    for pattern in (
-        _MEMORY_CONTEXT_BLOCK_RE,
-        _FENCED_TOOL_BLOCK_RE,
-        _BRACKET_TOOL_BLOCK_RE,
-        _XML_TOOL_BLOCK_RE,
-        _UNCLOSED_XML_TOOL_BLOCK_RE,
-        _BARE_FUNCTION_BLOCK_RE,
-        _PLAIN_TEXT_TOOL_LINE_RE,
+    for strip in (
+        lambda value: _strip_tag_blocks(value, _MEMORY_CONTEXT_OPEN_RE, unclosed_to_end=True),
+        lambda value: _FENCED_TOOL_BLOCK_RE.subn("", value),
+        _strip_bracket_tool_blocks,
+        lambda value: _strip_tag_blocks(value, _XML_TOOL_OPEN_RE, unclosed_to_end=False),
+        _cut_unclosed_xml_tool_block,
+        lambda value: _BARE_FUNCTION_BLOCK_RE.subn("", value),
+        lambda value: _PLAIN_TEXT_TOOL_LINE_RE.subn("", value),
+        _strip_direct_xml_tool_blocks,
     ):
-        cleaned, count = pattern.subn("", cleaned)
+        cleaned, count = strip(cleaned)
         removed = removed or count > 0
-
-    cleaned, direct_count = _strip_direct_xml_tool_blocks(cleaned)
-    removed = removed or direct_count > 0
 
     # 只认“独占一行的内部协议标记”：命中处及其所在行起整段截断，与旧行为的剥离范围一致，
     # 但不再把 `self._run_cache[run_id] = ...` 这类含 [run_ 子串的正文误当协议。
@@ -169,7 +165,8 @@ def sanitize_user_visible_text(content: object) -> UserVisibleTextSanitization:
         removed = True
 
     if removed:
-        cleaned = re.sub(r"[ \t]+(?=\r?$)", "", cleaned, flags=re.MULTILINE)
+        # 只从一段空白的开头起找；否则行中间的长空白会从每个空格重扫一遍。
+        cleaned = re.sub(r"(?<![ \t])[ \t]+(?=\r?$)", "", cleaned, flags=re.MULTILINE)
         cleaned = re.sub(r"(?:\r?\n){3,}", "\n\n", cleaned)
     cleaned = cleaned.strip()
     if _NODE_MARKER_LINE_RE.match(cleaned):
@@ -203,6 +200,46 @@ def _strip_node_marker_lines(text: str) -> tuple[str, bool]:
     return "".join(kept), True
 
 
+# LLM: 模型答案可长达约 1 MB，也会反复吐同一个开标签或在闭标签前被截断。用一条正则匹配"开标签…闭标签"时，每个配不上的
+#   开标签都会扫到文末（平方级，方括号块原来是立方级：12,000 个字符 2.7 秒）；无 GIL 的解释器里一次正则调用不返回，
+#   下一次垃圾回收就停住整个 Gateway 的线程。所以这里先定位标签再配对，配不上的结论只查一次。
+# 函数用途: 删掉 <tag …>…</tag> 整块；unclosed_to_end 为真时，没有闭标签的块一直删到文末，否则原样保留。
+def _strip_tag_blocks(text: str, opening_re: re.Pattern[str], *, unclosed_to_end: bool) -> tuple[str, int]:
+    kept, cursor, count, tag_end = [], 0, 0, 0
+    unclosed: set[str] = set()
+    for opening in opening_re.finditer(text):
+        tag = opening["tag"].lower()
+        if opening.start() < cursor or tag in unclosed:
+            continue
+        if tag_end <= opening.end():
+            tag_end = text.find(">", opening.end()) + 1
+            if not tag_end:
+                break
+        close = re.compile(rf"</{tag}\s*>", re.IGNORECASE).search(text, tag_end)
+        if close is None and not unclosed_to_end:
+            unclosed.add(tag)
+            continue
+        kept.append(text[cursor:opening.start()])
+        cursor = len(text) if close is None else close.end()
+        count += 1
+    return "".join((*kept, text[cursor:])), count
+
+
+def _cut_unclosed_xml_tool_block(text: str) -> tuple[str, int]:
+    """Drop everything from the first tool element that is still there after the paired ones were removed."""
+    opening = _UNCLOSED_XML_TOOL_OPEN_RE.search(text)
+    if opening is None or text.find(">", opening.end()) < 0:
+        return text, 0
+    return text[:opening.start()], 1
+
+
+def _strip_bracket_tool_blocks(text: str) -> tuple[str, int]:
+    """Remove line-leading [TOOL_CALL]…[/TOOL_CALL] blocks; behind the last close tag no block can end."""
+    end = max((close.end() for close in _BRACKET_TOOL_CLOSE_RE.finditer(text)), default=0)
+    head, count = _BRACKET_TOOL_BLOCK_RE.subn("", text[:end])
+    return head + text[end:], count
+
+
 def _strip_direct_xml_tool_blocks(text: str) -> tuple[str, int]:
     """Strip standalone ``<tool_name>...</tool_name>`` model downgrades.
 
@@ -210,19 +247,21 @@ def _strip_direct_xml_tool_blocks(text: str) -> tuple[str, int]:
     model protocol envelopes from ordinary HTML.  A missing close tag consumes
     the remaining text so truncated tool arguments cannot reach an IM.
     """
-    cleaned = text
-    removed = 0
-    cursor = 0
-    while match := _DIRECT_XML_TOOL_OPEN_RE.search(cleaned, cursor):
-        tag = match.group("tag")
-        close = re.search(rf"</{re.escape(tag)}\s*>", cleaned[match.end() :], re.IGNORECASE)
-        end = len(cleaned) if close is None else match.end() + close.end()
-        while end < len(cleaned) and cleaned[end] in " \t\r\n":
-            end += 1
-        cleaned = cleaned[: match.start()] + cleaned[end:]
-        removed += 1
-        cursor = match.start()
-    return cleaned, removed
+    kept, cursor, count = [], 0, 0
+    opening = _DIRECT_XML_TOOL_OPEN_RE.search(text)
+    while opening is not None:
+        tag_end = text.find(">", opening.end()) + 1
+        if not tag_end:
+            break
+        close = re.compile(rf"</{re.escape(opening['tag'])}\s*>", re.IGNORECASE).search(text, tag_end)
+        kept.append(text[cursor:opening.start()])
+        cursor = len(text) if close is None else close.end()
+        while cursor < len(text) and text[cursor] in " \t\r\n":
+            cursor += 1
+        count += 1
+        # 被删的块从行首开始，紧跟其后的文字现在就在行首。
+        opening = _DIRECT_XML_TOOL_TAG_RE.match(text, cursor) or _DIRECT_XML_TOOL_OPEN_RE.search(text, cursor)
+    return "".join((*kept, text[cursor:])), count
 
 
 __all__ = [

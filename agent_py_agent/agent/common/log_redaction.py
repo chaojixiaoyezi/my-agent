@@ -316,7 +316,8 @@ _SENSITIVE_FIELD_NAMES = frozenset(
     }
 )
 # 插值先整体匹配，避免内部括号/引号成为 URL 的结束点；不跨行、不尝试解析整种语言。
-_SOURCE_URL_SLOT = r'(?:\$?\{[^{}\r\n]*\}|%(?:\([A-Za-z_]\w*\)|\[[1-9]\d*\])?[-+ #0]*\d*(?:\.\d+)?[sqvdr])'
+# 占位里标志位的 0 与宽度的首位数字互斥，"%000…" 不会在两者之间来回试。
+_SOURCE_URL_SLOT = r'(?:\$?\{[^{}\r\n]*\}|%(?:\([A-Za-z_]\w*\)|\[[1-9]\d*\])?[-+ #0]*(?:[1-9]\d*)?(?:\.\d+)?[sqvdr])'
 _SOURCE_URL_SLOT_RE = re.compile(_SOURCE_URL_SLOT)
 # 槽和普通字符互斥，避免无 @ 的长模板在 userinfo 匹配中指数回溯；兼容 Python 3.10。
 _NOT_SOURCE_URL_SLOT = rf'(?!{_SOURCE_URL_SLOT})'
@@ -410,13 +411,20 @@ _SECRET_JSON_FIELD_RE = re.compile(
     rf"(?i)([\"'])((?:[A-Za-z0-9_.-]*[_.-])?(?:{_CREDENTIAL_KEY_NAMES}))(\1\s*:\s*)([\"'])"
     r"((?:\\[\s\S]|\\\Z|(?!\4)[^\\])+)(\4|\Z)"
 )
+# LLM: 协议名只从一段协议字符的开头起找，整段只扫一次。原来写 \b：点、横线、加号都是词边界又都是协议字符，
+#   "a-b-c-…" 这种长串每个字母都把后面重扫一遍（平方级，实测 200 KB 超过 8 秒）。无 GIL 的解释器里一次正则调用
+#   不返回，下一次垃圾回收就得等它，整个 Gateway 的线程全停；工具输出单流可达 4 MB，这里每条都必须保持线性。
+_URL_SCHEME = r'(?<![A-Za-z0-9+.-])[A-Za-z0-9+.-]++://'
 # 空用户名仍可携带口令；两条入口仅放宽用户名，保留冒号、非空密码及 @ 边界。
 _URL_PASSWORD_RE = re.compile(
-    rf'(\b[A-Za-z][A-Za-z0-9+.-]*://(?:{_SOURCE_URL_SLOT}|{_NOT_SOURCE_URL_SLOT}[^:/?\#\s\"\'`@])*:)'
+    rf'({_URL_SCHEME}(?:{_SOURCE_URL_SLOT}|{_NOT_SOURCE_URL_SLOT}[^:/?\#\s\"\'`@])*:)'
     rf'((?:{_SOURCE_URL_SLOT}|{_NOT_SOURCE_URL_SLOT}[^/@?\#\s\"\'`])+)(@)'
 )
-_URL_TEMPLATE_USERINFO_RE = re.compile(rf'(\b[A-Za-z][A-Za-z0-9+.-]*://)({_SOURCE_URL_SLOT})(@)')
-_LOG_URL_PASSWORD_RE = re.compile(r'(\b[A-Za-z][A-Za-z0-9+.-]*://[^:/?#\s@]*:)([^@\s]+)(@)')
+_URL_TEMPLATE_USERINFO_RE = re.compile(rf'({_URL_SCHEME})({_SOURCE_URL_SLOT})(@)')
+# 日志口令可含除空白和 @ 以外的任何字符，所以只在"以 @ 结尾、中间没有空白和 @"的片段里找地址；一行没有空白、
+#   带很多"主机:端口"的 JSON 里没有这种片段，不会从每个地址都扫到行尾。
+_LOG_USERINFO_SPAN_RE = re.compile(r'(?<![^@\s])[^@\s]++@')
+_LOG_URL_PASSWORD_RE = re.compile(rf'({_URL_SCHEME}[^:/?#\s@]*:)([^@\s]+)(@)')
 _SOURCE_STRING_RE = re.compile(r'''(["'])((?:\\.|(?!\1)[^\\\r\n])*)\1''')
 _KNOWN_SECRET_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{10,}|(?:s|r)k_(?:live|test)_[A-Za-z0-9]{10,}|"
@@ -717,11 +725,13 @@ def redact_sensitive_text(
             lambda match: _redact_assignment(match, redacted_marker, redact_assignment_labels), text)
         text = _SECRET_ASSIGNMENT_RE.sub(
             lambda match: _redact_assignment(match, redacted_marker, redact_assignment_labels), text)
-    password_pattern = _URL_PASSWORD_RE if code_file else _LOG_URL_PASSWORD_RE
-    text = password_pattern.sub(
-        lambda match: match.group(1) + _redact_url_value(match.group(2), code_file, redacted_marker) + match.group(3),
-        text,
-    )
+    if code_file:
+        text = _URL_PASSWORD_RE.sub(
+            lambda match: match.group(1) + _redact_url_value(match.group(2), True, redacted_marker) + match.group(3), text)
+    else:
+        text = _LOG_USERINFO_SPAN_RE.sub(
+            lambda span: _LOG_URL_PASSWORD_RE.sub(lambda match: match.group(1) + redacted_marker + match.group(3), span.group()),
+            text)
     text = _URL_TEMPLATE_USERINFO_RE.sub(
         lambda match: match.group(1) + _redact_url_value(match.group(2), code_file, redacted_marker) + match.group(3),
         text,
