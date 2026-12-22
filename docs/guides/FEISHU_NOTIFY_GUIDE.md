@@ -94,6 +94,13 @@ feishu_notify_app_secret: "env:FEISHU_NOTIFY_SECRET"   # 可以写明文，也�
 feishu_notify_allowed_users: ["admin"]
 ```
 
+前两项也可以在 agent 所在的机器上用命令写：
+
+```bash
+my-agent config set feishu_notify_app_id <App ID>
+my-agent config set feishu_notify_app_secret <App Secret>
+```
+
 | 设置 | 说明 |
 | --- | --- |
 | `feishu_notify_app_id`、`feishu_notify_app_secret` | 两项都填才启用。不要填成 agent 机器人的那一份 |
