@@ -185,7 +185,7 @@ def test_tool_search_and_view_mark_the_common_parameters(tmp_path, monkeypatch):
 def test_cli_deployment_allowlist_has_one_canonical_definition():
     from agent_py_agent.cli import config_cmd
 
-    expected = frozenset({"feishu_app_id", "feishu_app_secret", "feishu_verification_token",
+    expected = frozenset({"feishu_app_id", "feishu_app_secret", "feishu_notify_app_id", "feishu_notify_app_secret", "feishu_verification_token",
                           "feishu_encrypt_key", "feishu_callback_port", *_DEPLOYMENT_BOOLEANS})
     assert getattr(changes, "CLI_DEPLOYMENT_WRITABLE_KEYS", None) == expected
     assert config_cmd.CLI_DEPLOYMENT_WRITABLE_KEYS is changes.CLI_DEPLOYMENT_WRITABLE_KEYS
