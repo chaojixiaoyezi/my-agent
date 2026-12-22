@@ -17,6 +17,13 @@ _LEGACY_DDL = """CREATE TABLE maintenance_short_bodies(
 
 @pytest.fixture(params=[False, True], ids=["local-main", "feishu"])
 def env(tmp_path, monkeypatch, request):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.memory_store import retention_scan_budget
+
+    now = [retention_scan_budget.time.monotonic()]
+    # g/g2 的 PIN_SCAN_PENDING 发生在 DDL 前置扫描；这里仍真扫条目和字节，逻辑钟不靠机器速度。
+    monkeypatch.setattr(retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: now[0]))
     return local._fixture(tmp_path, monkeypatch, feishu=request.param)
 
 
