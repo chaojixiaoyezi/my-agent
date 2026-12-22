@@ -12,13 +12,26 @@ import pytest
 from agent_py_agent.agent.agent_core.orchestration.dispatch import capability_auto_sweep
 from agent_py_agent.agent.agent_core.runner.dispatch import _is_dispatch_runner_candidate
 from agent_py_agent.agent.conversation.authority import CONVERSATION_REQUEST_ID_ATTR
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
+from agent_py_agent.agent.runtime_db.recovery_guard import retire_idle_runtime_connections
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.subagents.manager import SubAgentManager
 from agent_py_agent.agent.subagents.manager_runner_result_payload import RecordRunnerResultParams
 from agent_py_agent.agent.subagents.process_control import is_pid_alive
 from agent_py_agent.agent.subagents.runner_result_admission import make_rejected_runner_result
 from agent_py_agent.agent.subagents.runner_session_liveness import has_fresh_runner_session
+
+
+@pytest.fixture(autouse=True)
+def _retire_fixture_sqlite(tmp_path):
+    yield
+    # Mac 两件串跑：下一个夹具的运行库测 FD 时进程仍有 95 个缓存连接。
+    owned = {path for path in map(Path, sqlite_pool.held_connections_by_db()) if path.is_relative_to(tmp_path)}
+    for path in sorted(owned):
+        sqlite_pool.invalidate(path)
+        retire_idle_runtime_connections(path)
+    assert not owned.intersection(map(Path, sqlite_pool.held_connections_by_db()))
 
 
 def _session(status: str = "running", *, age_seconds: float = 0.0, interval: float = 5.0) -> dict:
