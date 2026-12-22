@@ -222,7 +222,12 @@ def _connect(
     )
     from ..io.sqlite_pool import open_budgeted_sqlite
     from .io import _armed_request_deadline
-    from .recovery_pending_index import note_projection_write, private_projection_connection
+    from .recovery_pending_index import (
+        note_projection_write,
+        private_projection_connection,
+        set_aside_damaged_projection,
+        structurally_damaged,
+    )
 
     path = _ledger(paths)
     if read_deadline is not None:
@@ -280,6 +285,10 @@ def _connect(
                             if require_budget_before_commit:
                                 check_io_deadline(deadline)
                             return
+                except sqlite3.DatabaseError as error:
+                    if structurally_damaged(error):
+                        set_aside_damaged_projection(path, identity, error)
+                    raise
                 finally:
                     if changed:
                         note_projection_write(identity)
