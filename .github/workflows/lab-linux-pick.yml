@@ -1,0 +1,57 @@
+name: Lab Linux pick
+
+on:
+  push:
+    branches: ["lab/lp-**"]
+
+permissions:
+  contents: read
+
+jobs:
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      PYTHONPATH: .:agent_py_agent
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14t"
+      - name: Isolate runtime home
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/my-agent-ft-home"
+          echo "HOME=$RUNNER_TEMP/my-agent-ft-home" >> "$GITHUB_ENV"
+          echo "MY_AGENT_HOME=$RUNNER_TEMP/my-agent-ft-home" >> "$GITHUB_ENV"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libpq5
+          python -m pip install ".[dev,secrets,scale]"
+      - name: Export old release trees
+        run: |
+          for spec in "MY_AGENT_RELEASE_1208_EXPORT 155d6e71a514093a82a6c9c988487b53176a606f" "MY_AGENT_B2_LEGACY_EXPORT 3db9d1300851c18e5ef0d3d45e9e5d9f801b3d1c"; do
+            set -- $spec
+            git fetch --no-tags --depth 1 origin "$2"
+            mkdir -p "$RUNNER_TEMP/export-$2"
+            git archive "$2" | tar -x -C "$RUNNER_TEMP/export-$2"
+            echo "$1=$RUNNER_TEMP/export-$2" >> "$GITHUB_ENV"
+          done
+      - name: Run picked files, one pytest process each
+        shell: bash
+        run: |
+          rc=0
+          if [ -f .github/lab-pick-single.txt ]; then
+            python -m pytest -o addopts= -p no:cacheprovider -q -m "not slow" --tb=short --timeout=120 $(cat .github/lab-pick-single.txt) || rc=1
+            exit $rc
+          fi
+          while read -r f; do
+            [ -n "$f" ] || continue
+            echo "::group::$f"
+            python -m pytest -o addopts= -p no:cacheprovider -q --tb=short --timeout=120 "agent_py_agent/tests/$f" || rc=1
+            echo "::endgroup::"
+          done < .github/lab-pick.txt
+          exit $rc
