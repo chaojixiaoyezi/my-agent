@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ..io.sqlite_probe import is_sqlite_file
 from ..path_access_policy import (
     HOST_FILE_DENIAL_CODES,
     PATH_SCOPE_FULL,
@@ -193,6 +194,8 @@ class FileSystemTool(BaseTool):
     path_scope_description_base: ClassVar[str] = ""
     path_scope_notes: ClassVar[Mapping[str, str] | None] = None
     workspace_ref = None
+    # 读和搜在打开一个路径之前先问：宿主可能正连着这个库，普通描述符一关就丢掉它的全部 SQLite 锁。
+    is_sqlite_file = staticmethod(is_sqlite_file)
 
     # LLM: 路径策略仍在构造时固定；诊断保留宿主配置引用，执行时现读，不创建每调用诊断状态。
     # 函数用途: 初始化文件访问策略、配额和诊断配置来源。
