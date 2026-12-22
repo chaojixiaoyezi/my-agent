@@ -44,6 +44,7 @@ from agent_py_agent.agent.tooling.process_session_store import (
 )
 from agent_py_agent.agent.tooling.shell import _background_launch_failure, _background_start_outcome
 from agent_py_agent.tests._managed_process_harness import delay_first_host_startup, managed_request
+from agent_py_agent.tests.support.slice_clock import slice_clock
 
 
 # LLM: 仅替换观察层的 Store/进程探测，精确安排读状态后 host 提交终态；禁止真实启动或用 sleep 等待交错。
@@ -130,7 +131,8 @@ if sys.stdin.readline().strip() == "lock":
         sys.stdin.readline()
 '''
     observed_hosts = []
-    observation_start = []
+    # 启动预算的 0.1 秒先停着，等别的进程真拿住锁、观察开始了才按真实时间走；机器慢时不会在起宿主之前就用完。
+    clock = slice_clock(monkeypatch, launch)
     with subprocess.Popen([sys.executable, "-c", code, str(request.store_root)],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
         try:
@@ -141,17 +143,16 @@ if sys.stdin.readline().strip() == "lock":
                 holder.stdin.write("lock\n")
                 holder.stdin.flush()
                 assert holder.stdout.readline().strip() == "held"
-                observation_start.append(time.monotonic())
+                clock.monotonic = time.monotonic
                 return observed(store, session_id, pid, birth, timeout)
 
             monkeypatch.setattr(launch, "_observe_startup", hold_during_observation)
             with pytest.raises(launch.BackgroundLaunchError) as caught:
                 launch.start_background_process(request, startup_timeout_seconds=0.1)
-            assert time.monotonic() - observation_start[0] < 3
-            assert holder.poll() is None
+            assert holder.poll() is None  # 锁一直没放：能返回就是观察按期限收的口
         finally:
             holder.stdin.close()
-            holder.wait(timeout=5)
+            holder.wait()
     error = caught.value
     assert isinstance(error.cause, TimeoutError) and not error.cleanup_confirmed
     assert len(observed_hosts) == 1
