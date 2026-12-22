@@ -486,8 +486,8 @@ def request_runtime_db_recovery(path, *, reason=None):
         raise RuntimeDatabaseDeferred("recovery_intent_busy") from error
 
 
-def runtime_db_corruption_recovery_pending(path):
-    """只有结构异常签发的意图可被写入口自动消费；显式排空与旧未知意图仍须原控制者完成。"""
+def runtime_db_recovery_requested_for(path, reason: str) -> bool:
+    """恢复意图是否正是为 reason 签发的；没写原因、读不出或不是本格式的意图都不算。"""
     from ..common.nofollow_fs import read_bytes_beneath
 
     intent = _intent_path(path)
@@ -497,7 +497,12 @@ def runtime_db_corruption_recovery_pending(path):
     except (OSError, ValueError, TypeError):
         return False
     return (isinstance(row, dict) and row.get('schema') == 'runtime_db_recovery_intent.v1'
-            and row.get('reason') == 'sqlite_structural_error')
+            and row.get('reason') == reason)
+
+
+def runtime_db_corruption_recovery_pending(path):
+    """只有结构异常签发的意图可被写入口自动消费；显式排空与旧未知意图仍须原控制者完成。"""
+    return runtime_db_recovery_requested_for(path, 'sqlite_structural_error')
 
 
 class _WindowsOverlapped(ctypes.Structure):

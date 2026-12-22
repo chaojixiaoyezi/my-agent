@@ -17,7 +17,6 @@ from agent_py_agent.agent.gateway_parts.request_ready_schema import initialize_r
 from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
 from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
 from agent_py_agent.agent.runtime_db.recovery_guard import (
-    RuntimeDatabaseRecoveryRequired,
     runtime_db_recovery_pending,
 )
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
@@ -152,7 +151,7 @@ def test_legacy_read_lock_defers_wal_migration_until_next_slice(tmp_path):
         assert db.execute("PRAGMA user_version").fetchone() == (3,)
 
 
-def test_readiness_writer_keeps_orphaned_wal_attached_to_its_original_generation(tmp_path):
+def test_readiness_writer_never_replays_an_orphaned_wal_into_its_new_file(tmp_path):
     path = tmp_path / "request-ready.sqlite3"
     code = """
 import os, sqlite3, sys
@@ -166,14 +165,11 @@ os._exit(0)
     path.rename(tmp_path / "detached.sqlite3")
     leaves = [path.with_name(path.name + suffix) for suffix in ("-wal", "-shm")]
     before = [leaf.read_bytes() for leaf in leaves]
-    for _ in range(2):
-        with pytest.raises(RuntimeDatabaseRecoveryRequired) as caught, recovery.private_projection_connection(path):
-            pytest.fail("SQLite must not open an unverified generation")
-        assert caught.value.reason == "connection_generation_conflict"
-        assert caught.value.effect_outcome == "not_started"
-    assert runtime_db_recovery_pending(path)
-    assert not path.exists()
-    assert [leaf.read_bytes() for leaf in leaves] == before
+    with recovery.private_projection_connection(path) as db:
+        assert db.execute("SELECT name FROM sqlite_master").fetchall() == []
+    assert not runtime_db_recovery_pending(path)
+    kept = [next(tmp_path.glob(f"{path.name}.damaged-*{suffix}")) for suffix in ("-wal", "-shm")]
+    assert [leaf.read_bytes() for leaf in kept] == before
 
 
 def _retire_cold_wal(path):

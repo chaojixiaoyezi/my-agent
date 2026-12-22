@@ -451,32 +451,24 @@ def test_canonical_change_reuses_wal_writer_and_initializes_schema_once(tmp_path
     assert pending.RecoveryPendingIndex(tmp_path).page("receipt") == (("one", 1),)
 
 
-def test_canonical_change_refuses_missing_projection_with_surviving_wal(tmp_path, isolated_sqlite_cache):
+def test_canonical_change_starts_a_new_projection_beside_a_surviving_wal(tmp_path, isolated_sqlite_cache):
     from agent_py_agent.agent.gateway_parts import recovery_pending_index as pending
-    from agent_py_agent.agent.runtime_db.recovery_guard import (
-        RuntimeDatabaseRecoveryRequired,
-        runtime_db_recovery_pending,
-    )
+    from agent_py_agent.agent.runtime_db.recovery_guard import runtime_db_recovery_pending
 
     receipt = tmp_path / "input_receipts" / "one.json"
     pending.record_canonical_change(receipt)
     index = pending.RecoveryPendingIndex(tmp_path)
     assert index.page("receipt") == (("one", 1),)
     sidecars = [index.path.with_name(index.path.name + suffix) for suffix in ("-wal", "-shm")]
-    detached = index.path.with_name("detached.sqlite3")
-    index.path.rename(detached)
-    try:
-        before = [path.read_bytes() for path in sidecars]
-        with pytest.raises(RuntimeDatabaseRecoveryRequired) as refused:
-            pending.record_canonical_change(receipt)
-        assert refused.value.reason == "connection_generation_conflict"
-        assert refused.value.effect_outcome == "not_started"
-        assert runtime_db_recovery_pending(index.path)
-        assert not index.path.exists()
-        assert [path.read_bytes() for path in sidecars] == before
-    finally:
-        detached.rename(index.path)
-        sqlite_pool.discard_budgeted_writer(index.path)
+    index.path.rename(index.path.with_name("detached.sqlite3"))
+    before = [path.read_bytes() for path in sidecars]
+
+    pending.record_canonical_change(receipt)
+
+    assert not runtime_db_recovery_pending(index.path)
+    assert pending.RecoveryPendingIndex(tmp_path).page("receipt") == (("one", 1),)
+    kept = [next(index.path.parent.glob(f"{index.path.name}.damaged-*{suffix}")) for suffix in ("-wal", "-shm")]
+    assert [path.read_bytes() for path in kept] == before
 
 
 def test_canonical_change_concurrent_initialization_keeps_all_pending_versions(tmp_path):

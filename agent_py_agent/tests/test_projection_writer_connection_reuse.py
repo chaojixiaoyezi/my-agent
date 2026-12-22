@@ -430,8 +430,14 @@ for given in sys.argv[1:]:
     return subprocess.check_output([sys.executable, "-B", "-c", program, *map(str, paths)], timeout=15)
 
 
+def _kept_family(path):
+    """搬走留存的那一族：主库、WAL、SHM，按原来的先后。"""
+    (main,) = {kept.name.removesuffix("-wal").removesuffix("-shm") for kept in path.parent.glob(f"{path.name}.damaged-*")}
+    return [path.with_name(main + suffix) for suffix in ("", "-wal", "-shm")]
+
+
 @pytest.mark.parametrize("retire_first", [False, True])
-def test_main_replacement_with_live_wal_fails_closed_on_every_retry(path, opens, retire_first):
+def test_main_replacement_with_live_wal_keeps_the_old_files_and_starts_a_new_one(path, opens, caplog, retire_first):
     from agent_py_agent.agent.runtime_db.recovery_guard import (
         RuntimeDatabaseRecoveryRequired,
         runtime_db_recovery_pending,
@@ -469,20 +475,26 @@ def test_main_replacement_with_live_wal_fails_closed_on_every_retry(path, opens,
     before = _snapshot_sqlite_files(leaves)
     if retire_first:
         sqlite_pool.retire_idle_connections(path=path, now=float("inf"))
-
-    for _ in range(2):
+    else:
+        # 借用时才发现混代：这一次拒绝并登记意图，文件还没动。
         with pytest.raises(RuntimeDatabaseRecoveryRequired) as error:
             _append(path, "unexpected")
         assert error.value.reason == "connection_generation_conflict"
         assert error.value.effect_outcome == "not_started"
-        assert error.value.retryable is False
+    assert runtime_db_recovery_pending(path)
     assert _snapshot_sqlite_files(leaves) == before
 
-    assert runtime_db_recovery_pending(path)
-    assert len(opens) == 1
+    _append(path, "next")
+
+    assert not runtime_db_recovery_pending(path)
+    assert _rows(path) == [("next",)]
+    kept = _kept_family(path)
+    assert _snapshot_sqlite_files(kept) == before
+    assert f"path={path} kept_as={kept[0].name} reason=connection_generation_conflict" in caplog.text
+    assert len(opens) == 2
     with pytest.raises(sqlite3.ProgrammingError):
         opens[0].execute("SELECT 1")
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as new:
+    with closing(sqlite3.connect(kept[0].as_uri() + "?mode=ro&immutable=1", uri=True)) as new:
         # 只核新主库字节，绝不把仍属旧库的 WAL 交给 SQLite 重放。
         assert new.execute("SELECT value FROM facts").fetchall() == [("new",)]
 
@@ -500,6 +512,75 @@ db.commit()
 os._exit(0)
 """
     subprocess.run([sys.executable, "-B", "-c", program, str(path)], check=True, timeout=15)
+
+
+@pytest.mark.parametrize("left_by_earlier_process", [None, "connection_generation_conflict", "sqlite_structural_error"])
+def test_main_file_deleted_by_hand_is_replaced_by_a_new_one(path, caplog, left_by_earlier_process):
+    from agent_py_agent.agent.runtime_db.recovery_guard import (
+        request_runtime_db_recovery,
+        runtime_db_recovery_pending,
+    )
+
+    _seed_uncheckpointed_native_wal(path)
+    path.unlink()
+    sidecars = [path.with_name(path.name + suffix) for suffix in ("-wal", "-shm")]
+    before = _snapshot_sqlite_files(sidecars)
+    if left_by_earlier_process:
+        request_runtime_db_recovery(path, reason=left_by_earlier_process)
+
+    _append(path, "next")
+
+    assert _rows(path) == [("next",)]
+    assert not runtime_db_recovery_pending(path)
+    kept = _kept_family(path)
+    assert not kept[0].exists() and _snapshot_sqlite_files(kept[1:]) == before
+    reason = left_by_earlier_process or "connection_generation_conflict"
+    assert f"GATEWAY_PROJECTION_SET_ASIDE path={path} kept_as={kept[0].name} reason={reason}" in caplog.text
+
+
+@pytest.mark.parametrize("reason", [None, "storage_migration"])
+def test_intent_of_an_offline_recovery_is_left_alone(path, reason):
+    from agent_py_agent.agent.runtime_db.recovery_guard import (
+        RuntimeDatabaseRecoveryRequired,
+        request_runtime_db_recovery,
+        runtime_db_recovery_pending,
+    )
+
+    _seed_uncheckpointed_native_wal(path)
+    request_runtime_db_recovery(path, reason=reason)
+    leaves = [path.with_name(path.name + suffix) for suffix in ("", "-wal", "-shm")]
+    before = _snapshot_sqlite_files(leaves)
+
+    with pytest.raises(RuntimeDatabaseRecoveryRequired):
+        _append(path, "unexpected")
+    with pytest.raises(readonly_sqlite.ProjectionReadUnavailableError, match="recovery_pending"):
+        with projection.private_projection_connection(path, read_only=True):
+            pytest.fail("别人的恢复还没结束，不能读")
+
+    assert runtime_db_recovery_pending(path)
+    assert _snapshot_sqlite_files(leaves) == before
+
+
+def test_files_stay_in_place_while_a_reader_holds_the_generation(path):
+    from agent_py_agent.agent.runtime_db.recovery_guard import (
+        request_runtime_db_recovery,
+        runtime_db_generation_guard,
+        runtime_db_recovery_pending,
+    )
+
+    _seed_uncheckpointed_native_wal(path)
+    leaves = [path.with_name(path.name + suffix) for suffix in ("", "-wal", "-shm")]
+    before = _snapshot_sqlite_files(leaves)
+    with runtime_db_generation_guard(path):
+        request_runtime_db_recovery(path, reason="connection_generation_conflict")
+        with pytest.raises(BlockingIOError):
+            _append(path, "unexpected")
+        assert runtime_db_recovery_pending(path)
+        assert _snapshot_sqlite_files(leaves) == before
+
+    _append(path, "next")
+    assert _rows(path) == [("next",)]
+    assert _snapshot_sqlite_files(_kept_family(path)) == before
 
 
 def test_writer_cannot_reopen_during_stale_wal_retirement(path, opens, monkeypatch):
@@ -523,8 +604,8 @@ def test_writer_cannot_reopen_during_stale_wal_retirement(path, opens, monkeypat
     else:
         _seed_uncheckpointed_native_wal(path)
         path.rename(old)
-        leaves = [old, path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")]
-        before = _snapshot_sqlite_files(leaves)
+    sidecars = [path.with_name(path.name + suffix) for suffix in ("-wal", "-shm")]
+    before = _snapshot_sqlite_files(sidecars)
 
     original = projection._request_projection_generation_review
     preparing = threading.Event()
@@ -540,14 +621,16 @@ def test_writer_cannot_reopen_during_stale_wal_retirement(path, opens, monkeypat
         if _HAS_CHECKPOINT_CONTROL:
             first = executor.submit(sqlite_pool.retire_idle_connections, path=path, now=float("inf"))
         else:
-            first = executor.submit(_append, path, "unexpected")
+            first = executor.submit(_append, path, "first")
         try:
             assert preparing.wait(5)
             if _HAS_CHECKPOINT_CONTROL:
+                # 旧连接还没退完：拒绝这一次，谁的文件都不动。
                 with pytest.raises(RuntimeDatabaseRecoveryRequired) as error:
                     _append(path, "unexpected")
                 assert error.value.effect_outcome == "not_started"
                 assert len(opens) == 1
+                assert path.exists() and _snapshot_sqlite_files(sidecars) == before
             else:
                 with pytest.raises(BlockingIOError):
                     _append(path, "unexpected", blocking=False)
@@ -557,21 +640,17 @@ def test_writer_cannot_reopen_during_stale_wal_retirement(path, opens, monkeypat
         if _HAS_CHECKPOINT_CONTROL:
             assert first.result(timeout=5) >= 1
         else:
-            with pytest.raises(RuntimeDatabaseRecoveryRequired) as error:
-                first.result(timeout=5)
-            assert error.value.effect_outcome == "not_started"
+            first.result(timeout=5)
 
-    with pytest.raises(RuntimeDatabaseRecoveryRequired) as error:
-        _append(path, "unexpected")
+    _append(path, "next")
+    assert not runtime_db_recovery_pending(path)
+    assert _rows(path) == ([("next",)] if _HAS_CHECKPOINT_CONTROL else [("first",), ("next",)])
+    kept = _kept_family(path)
+    assert _snapshot_sqlite_files(kept[1:]) == before
     if _HAS_CHECKPOINT_CONTROL:
-        assert len(opens) == 1
-        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as new:
+        assert len(opens) == 2
+        with closing(sqlite3.connect(kept[0].as_uri() + "?mode=ro&immutable=1", uri=True)) as new:
             assert new.execute("SELECT value FROM facts").fetchall() == [("new",)]
-    else:
-        assert error.value.reason == "connection_generation_conflict"
-        assert runtime_db_recovery_pending(path)
-        assert not opens and not path.exists()
-        assert _snapshot_sqlite_files(leaves) == before
 
 
 @pytest.mark.parametrize("old_mode", ["wal", "delete"])
@@ -618,6 +697,10 @@ def test_full_generation_replacement_reopens_only_with_old_wal_identity_proof(pa
             assert error.value.effect_outcome == "not_started"
             assert len(opens) == 1
             assert runtime_db_recovery_pending(path)
+            _append(path, "next")
+            assert not runtime_db_recovery_pending(path)
+            assert _rows(path) == [("next",)]
+            leaves = _kept_family(path)
         assert _snapshot_sqlite_files(leaves[:2]) == before
         assert leaves[2].stat().st_ino == shm_identity
         assert new.execute("SELECT value FROM facts").fetchall() == [("new",)]
