@@ -23,6 +23,7 @@ from agent_py_agent.agent.concurrency.lock_order import LockLevel, held_locks
 from agent_py_agent.agent.conversation import input_resource_retry
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import control_service
+from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.scheduler.repository import SchedulerStoreBusyError
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.subagents import manager as managers
@@ -58,6 +59,9 @@ def _count_opens(monkeypatch, *, observed_paths=None):
             return fn(*args, **kwargs)
         return call
 
+    # 进程级空闲缓存只有 96 个名额。同批前面的文件留下多少连接，决定锁内多少次借用要重新打开；
+    # 每次都从空缓存起量，两种规模才可比。
+    sqlite_pool.retire_idle_connections(now=float("inf"))
     with monkeypatch.context() as patch:
         for module in (builtins, io, os):
             patch.setattr(module, "open", counted(module.open, "file"))
