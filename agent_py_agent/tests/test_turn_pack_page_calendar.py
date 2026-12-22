@@ -14,6 +14,7 @@ from agent_py_agent.agent.user_space.run_workspace import (
     FinishRunWorkspaceRequest,
     finish_run_workspace,
 )
+from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
 from agent_py_agent.tests.test_fr_monitor_run_pack import _maintain
 from agent_py_agent.tests.test_fr_monitor_run_pack import env as env
 
@@ -53,7 +54,8 @@ def _settled_run(owner, store, thread, task):
     return root
 
 
-def test_settled_promoted_runs_cross_task_pack_pages(env, monkeypatch, record_property):
+# 每片的毫秒额度走逻辑钟：机器慢时运行页多拍才做完，任务记录页会跟着多走几拍，就看不到两种分页的先后了。
+def test_settled_promoted_runs_cross_task_pack_pages(env, monkeypatch, record_property, product_clock):
     store, thread = _owner_thread(env)
     tasks = ("calendar-first", "calendar-second", "calendar-last")
     roots = [_settled_run(env, store, thread, task) for task in tasks]

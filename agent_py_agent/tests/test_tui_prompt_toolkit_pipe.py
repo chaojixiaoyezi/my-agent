@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import io
 import threading
-import time
 from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
@@ -26,14 +25,23 @@ from agent_py_agent.cli.chat_parts.tui_ui_setup import (
 )
 
 
-# 函数用途: 有界轮询终端输出，直到 TUI 真实处理完输入并写出全部预期序列；固定短 sleep 在慢 runner 上读到空串。
+# 函数用途: 轮询终端输出，直到 TUI 真实处理完输入并写出全部预期序列；固定短 sleep 在慢 runner 上读到空串。
 async def _terminal_output_after(terminal: io.StringIO, offset: int, expected: tuple[str, ...]) -> str:
-    deadline = time.monotonic() + 5
     while True:
         text = terminal.getvalue()[offset:]
-        if all(item in text for item in expected) or time.monotonic() >= deadline:
+        if all(item in text for item in expected):
             return text
         await asyncio.sleep(0.01)
+
+
+# 函数用途: 等到界面进入给定状态，再等它按这个状态画完一帧；下一个按键（如折行里的上移）要看画好的画面。
+async def _drawn(app, reached) -> None:
+    while not reached():
+        await asyncio.sleep(0.005)
+    frame = app.render_counter
+    app.invalidate()
+    while app.render_counter == frame:
+        await asyncio.sleep(0.005)
 
 
 def _app_params(
@@ -103,18 +111,16 @@ def test_real_prompt_toolkit_pipe_handles_wrapped_arrows_and_bracketed_paste(tmp
             with create_app_session(input=pipe_input, output=DummyOutput()):
                 app = make_tui_app(_app_params(tmp_path, runtime))
                 run_task = asyncio.create_task(app.run_async())
-                await asyncio.sleep(0.05)
+                await _drawn(app, lambda: app.is_running)
 
                 pipe_input.send_text("x" * 110)
-                await asyncio.sleep(0.05)
+                await _drawn(app, lambda: app.current_buffer.text == "x" * 110)
                 cursor_at_tail = app.current_buffer.cursor_position
                 pipe_input.send_bytes(b"\x1b[A")
-                await asyncio.sleep(0.05)
-                assert app.current_buffer.cursor_position < cursor_at_tail
+                await _drawn(app, lambda: app.current_buffer.cursor_position < cursor_at_tail)
 
                 pipe_input.send_bytes(b"\x1b[200~one\r\ntwo\x1b[31mred\x1b[0m\x1b[201~")
-                await asyncio.sleep(0.08)
-                assert "one\ntwored" in app.current_buffer.text
+                await _drawn(app, lambda: "one\ntwored" in app.current_buffer.text)
                 assert "\r" not in app.current_buffer.text
                 assert "\x1b" not in app.current_buffer.text
 
@@ -133,14 +139,13 @@ def test_bracketed_paste_followed_immediately_by_enter_submits_once(tmp_path) ->
                 params = _app_params(tmp_path, runtime)
                 app = make_tui_app(params)
                 run_task = asyncio.create_task(app.run_async())
-                await asyncio.sleep(0.05)
+                await _drawn(app, lambda: app.is_running)
 
                 pipe_input.send_bytes(
                     b"\x1b[200~paste then submit\x1b[201~\r"
                 )
-                await asyncio.sleep(0.12)
+                await _drawn(app, lambda: params.jobs.qsize() and app.current_buffer.text == "")
 
-                assert app.current_buffer.text == ""
                 assert params.jobs.qsize() == 1
                 assert params.jobs.get_nowait().user == "paste then submit"
 
@@ -159,21 +164,20 @@ def test_submitted_input_is_immediately_available_to_same_session_history(tmp_pa
                 params = _app_params(tmp_path, runtime)
                 app = make_tui_app(params)
                 run_task = asyncio.create_task(app.run_async())
-                await asyncio.sleep(0.05)
+                await _drawn(app, lambda: app.is_running)
 
                 pipe_input.send_text("本轮刚提交的三行\n第二行\n第三行")
                 pipe_input.send_bytes(b"\r")
-                await asyncio.sleep(0.12)
+                # 提交后的空输入框还会查一次补全，查完之前上键归补全菜单，不翻历史。
+                await _drawn(app, lambda: params.jobs.qsize() and app.current_buffer.text == ""
+                             and app.current_buffer.complete_state is None)
                 assert params.jobs.get_nowait().user == "本轮刚提交的三行\n第二行\n第三行"
-                assert app.current_buffer.text == ""
 
                 pipe_input.send_bytes(b"\x1b[A")
-                await asyncio.sleep(0.08)
-                assert app.current_buffer.text == "本轮刚提交的三行\n第二行\n第三行"
+                await _drawn(app, lambda: app.current_buffer.text == "本轮刚提交的三行\n第二行\n第三行")
 
                 pipe_input.send_bytes(b"\x1b[B")
-                await asyncio.sleep(0.08)
-                assert app.current_buffer.text == ""
+                await _drawn(app, lambda: app.current_buffer.text == "")
 
                 app.exit(result=0)
                 assert await run_task == 0
@@ -201,15 +205,13 @@ def test_real_prompt_toolkit_pipe_defaults_tui_mouse_and_f6_toggles(tmp_path) ->
                 app = make_tui_app(_app_params(tmp_path, runtime))
                 assert app.mouse_support() is True
                 run_task = asyncio.create_task(app.run_async())
-                await asyncio.sleep(0.05)
+                await _drawn(app, lambda: app.is_running)
 
                 pipe_input.send_bytes(b"\x1b[17~")
-                await asyncio.sleep(0.05)
-                assert app.mouse_support() is False
+                await _drawn(app, lambda: app.mouse_support() is False)
 
                 pipe_input.send_bytes(b"\x1b[17~")
-                await asyncio.sleep(0.05)
-                assert app.mouse_support() is True
+                await _drawn(app, lambda: app.mouse_support() is True)
 
                 app.exit(result=0)
                 assert await run_task == 0
@@ -241,17 +243,16 @@ def test_ctrl_g_returns_from_child_while_detailed_transcript_is_open(tmp_path) -
                     _app_params(tmp_path, runtime, agent_navigation=navigation)
                 )
                 run_task = asyncio.create_task(app.run_async())
-                await asyncio.sleep(0.05)
+                await _drawn(app, lambda: app.is_running)
 
                 pipe_input.send_bytes(b"\x1b[B\r")
-                await asyncio.sleep(0.08)
-                assert navigation.snapshot().active_run_id == "child-detailed"
+                await _drawn(app, lambda: navigation.snapshot().active_run_id == "child-detailed")
 
+                composer = app.layout.current_window
                 pipe_input.send_bytes(b"\x0f")
-                await asyncio.sleep(0.08)
+                await _drawn(app, lambda: app.layout.current_window is not composer)
                 pipe_input.send_bytes(b"\x07")
-                await asyncio.sleep(0.08)
-                assert navigation.snapshot().active_run_id == ""
+                await _drawn(app, lambda: navigation.snapshot().active_run_id == "")
 
                 app.exit(result=0)
                 assert await run_task == 0

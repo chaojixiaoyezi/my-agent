@@ -53,7 +53,7 @@ def http_case(tmp_path, monkeypatch, lock_kind):
                 'conversation_id': 'oc_private_synthetic', 'metadata': {'message_id': message}}
         request = urllib.request.Request('http://127.0.0.1:%s/ask' % server.server.server_address[1],
             data=json.dumps(body).encode(), headers=headers)
-        with urllib.request.urlopen(request, timeout=5) as response:
+        with urllib.request.urlopen(request) as response:
             assert response.status == 202
             return json.loads(response.read())
 
@@ -61,18 +61,13 @@ def http_case(tmp_path, monkeypatch, lock_kind):
         submitted = ask(message)
         if 'first_request' not in seen:
             seen['first_request'] = submitted['request_id']
-        deadline = time.monotonic() + 5
-        claimed = dispatcher.tick()
-        while claimed == 0 and time.monotonic() < deadline:
+        while (claimed := dispatcher.tick()) == 0:
             time.sleep(.01)
-            claimed = dispatcher.tick()
         assert claimed == 1
-        deadline = time.monotonic() + 5
         while True:
             rows = tuple(dispatcher._request_futures)
             if rows and rows[-1].done():
                 return rows[-1], submitted
-            assert time.monotonic() < deadline
             time.sleep(.01)
 
     try:

@@ -25,6 +25,7 @@ from agent_py_agent.cli.chat_parts import (
     tui_actions,
     tui_threading,
 )
+from agent_py_agent.tests.support.slice_clock import slice_clock
 from agent_py_agent.tests.test_conveyor_m21_turn_stop import _dispatch, _queued, _thread
 from agent_py_agent.tests.test_conveyor_m21_turn_stop import gateway as gateway
 
@@ -125,8 +126,17 @@ def _control(client, raw, message_id=""):
                                                 command, message_id=message_id)
 
 
+# 函数用途: 首份会话状态还在生成时服务端让客户端稍后再查，照做到状态发布为止。
+def _published_status(client):
+    while True:
+        status = _control(client, "/status")
+        if status.error_code != "CONVERSATION_STATUS_SNAPSHOT_PENDING":
+            return status
+
+
 @pytest.mark.parametrize("reported_status", [0, 503])
 def test_real_lost_stop_response_replays_receipt_after_new_and_rejects_changed_target(gateway, monkeypatch, reported_status):
+    slice_clock(monkeypatch, control_runtime, gateway_client)  # 客户端的十秒预算不由机器快慢用掉
     client = _real_client(gateway)
     earlier = _thread(gateway)
     queued = _queued(gateway, earlier, "m23-queued-before-new")
@@ -187,7 +197,7 @@ def test_real_background_thread_survives_plain_stop_and_stops_with_session_scope
     thread = threading.Thread(target=run)
     thread.start()
     try:
-        assert ready.wait(5)
+        ready.wait()
         reset = _control(client, "/new")
         assert reset.ok and reset.details["binding_confirmed"]
         assert reset.details["predecessor_thread_id"] == earlier.thread_id
@@ -199,7 +209,7 @@ def test_real_background_thread_survives_plain_stop_and_stops_with_session_scope
         assert _control(client, "/stop").details["target_thread_ids"] == [current.thread_id]
         assert thread.is_alive() and not stopped.is_set()
 
-        status = _control(client, "/status")
+        status = _published_status(client)
         assert status.ok and status.status is not None
         if status.status.background_roots:
             assert [row["thread_id"] for row in status.status.background_roots] == [earlier.thread_id]
@@ -220,14 +230,13 @@ def test_real_background_thread_survives_plain_stop_and_stops_with_session_scope
         stop = _control(client, "/stop all")
         assert stop.ok and stop.details["stop_scope"] == "session"
         assert stop.details["target_thread_ids"] == sorted((current.thread_id, earlier.thread_id))
-        assert stop.details["roots_stopped"] == 1 and stopped.wait(5)
-        thread.join(5)
-        assert not thread.is_alive()
-        assert not gateway[1].stop_request.exists()
-        assert _control(client, "/status").ok
+        assert stop.details["roots_stopped"] == 1
+        thread.join()
+        assert stopped.is_set() and not gateway[1].stop_request.exists()
+        assert _published_status(client).ok
     finally:
         release.set()
-        thread.join(5)
+        thread.join()
 
 
 @pytest.mark.parametrize(("raw", "routes"), [

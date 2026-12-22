@@ -30,6 +30,7 @@ from agent_py_agent.cli.gateway_loop_backoff import (
     LaneIdle,
     LoopErrorBackoff,
 )
+from agent_py_agent.tests.support.directory_clock import wait_for_later_tick
 
 POLL = gateway_loops.GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
 LOW = 1.0 - GATEWAY_IDLE_BACKOFF_JITTER_PERCENT / 100.0
@@ -204,6 +205,7 @@ def test_projection_idle_delay_does_not_record_failures(tmp_path, monkeypatch):
     delays = [dispatcher._projection_idle_delay() for _ in range(5)]
     assert delays[0] == 0.0 and delays[1] == 0.75
     assert delays[4] >= 0.75 * 8 * LOW - 1e-9
+    wait_for_later_tick(dispatcher.paths.terminal)
     (dispatcher.paths.terminal / "fresh.json").write_text("{}")
     assert dispatcher._projection_idle_delay() == 0.0, "终态目录一变立即回到平常节拍"
 
@@ -232,7 +234,6 @@ def test_lane_runner_thread_exits_with_idle_steps(tmp_path):
 
     worker = threading.Thread(target=lanes._run, args=(gateway_loops._CLOSING_SITE, step), daemon=True)
     worker.start()
-    assert calls.wait(5)
+    calls.wait()
     lanes._stop.set()
-    worker.join(5)
-    assert not worker.is_alive()
+    worker.join()

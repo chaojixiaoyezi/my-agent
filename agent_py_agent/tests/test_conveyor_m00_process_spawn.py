@@ -44,8 +44,8 @@ PINNED_EXECUTE_CHILD_PARAMETERS = (
 HIGH_INHERITABLE_FD = 87
 # 启动窗口里新开的可继承 fd 的起始号（远离 3–9，也避开测试进程已有的低位 fd）。
 LATE_FD_FLOOR = 200
-# 每个子进程的等待上限秒数。
-CHILD_TIMEOUT_SECONDS = 20
+# 每个子进程的等待上限秒数。128 路真实启动在慢机器上要几十秒，这里只兜底，卡死由用例超时判红。
+CHILD_TIMEOUT_SECONDS = 600
 # 并发启动数：与验收配置 gateway_http_max_request_workers=128 相同（C0 规则 8）。
 CONCURRENT_LAUNCHES = 128
 # 泄漏对照的启动数（close_fds=False 的普通 Popen）。
