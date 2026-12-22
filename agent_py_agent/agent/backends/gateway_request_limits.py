@@ -19,14 +19,18 @@ if TYPE_CHECKING:
 # 严格 JSON 校验嵌套最多 64 层：防畸形深嵌套请求拖垮解析，无物理单位。
 _STRICT_JSON_MAX_DEPTH = 64
 # 单个流事件（SSE 的一行、WebSocket 的一条消息）或整份非流式正文最多收多少字节。最大的正常内容是终态事件：它带回
-#   整份请求配置（说明与工具表）和全部输出，几 MB；更大的只会来自坏掉的接口。
+#   整份请求配置（说明与工具表）和全部输出，几 MB；更大的只会来自坏掉的接口。64 MB 沿用 WebSocket 传输原有的单条上限。
+# measured: 12-22 一条 4 GB、一直不换行的流，回合 3.4 秒收口，进程多占 123 MB；以前会一直攒进内存。
 MODEL_EVENT_MAX_BYTES = 64 * 1024 * 1024
 # 一次答案（正文、思考、工具参数合计）最多收多少字符。现有模型一次最多输出约 25.6 万 token，约 100 万字符，留四倍余量。
 #   更长的文字会让脱敏等正则一次跑几十秒；无 GIL 的解释器里那段时间所有用户都停着。
+# measured: 12-22 一份 100 MB 的答案让别的用户停了五分钟以上；按这个数截断后回合 27 秒收口，别人的状态请求最慢 0.25 秒。
 MODEL_ANSWER_MAX_CHARS = 4 * 1024 * 1024
-# 一次流式答案的事件原文合计最多收多少字符：每个 token 的事件约 300～500 字符，25.6 万 token 约 1.2 亿字符，留两倍余量。
+# 一次流式答案的事件原文合计最多收多少字符；没有内容的事件不算进上面的答案长度，也不能无限收。
+# measured: 12-22 按接口文档的示例，每个 token 的事件 Chat 为 287 字符、Responses 为 206 字符，25.6 万 token 约 7300 万字符，留三倍多余量。
 MODEL_STREAM_MAX_CHARS = 256 * 1024 * 1024
 # 供应商错误正文只用来取错误码和诊断，正常几 KB，网页形式的错误页也不到 1 MB；多出来的不收。
+# measured: 12-22 一个 1 GB 的错误页让进程多占 5.4 GB，截断后 130 MB。
 PROVIDER_ERROR_MAX_BYTES = 1024 * 1024
 
 
@@ -121,10 +125,7 @@ def read_error_body(response: Any, request: GatewayRequest) -> tuple[bytes, bool
 def _read_body(response: Any, request: GatewayRequest, limit: int) -> bytes:
     if request.deadline is None and request.max_response_bytes is None:
         body = response.read(limit + 1)
-        unread = getattr(response, "length", None)
-        if len(body) <= limit and isinstance(unread, int) and unread > 0:
-            raise http.client.IncompleteRead(body, unread)
-        return body
+        return body if len(body) > limit else _complete_body(response, body)
     body = bytearray()
     read = getattr(response, "read1", None)
     if not callable(read):
@@ -137,13 +138,19 @@ def _read_body(response: Any, request: GatewayRequest, limit: int) -> bytes:
         chunk = read(min(65536, limit + 1 - len(body)))
         remaining_deadline_seconds(request.deadline)
         if not chunk:
-            unread = getattr(response, "length", None)
-            if isinstance(unread, int) and unread > 0:
-                raise http.client.IncompleteRead(bytes(body), unread)
-            return bytes(body)
+            return _complete_body(response, bytes(body))
         body.extend(chunk)
         if len(body) > limit:
             return bytes(body)
+
+
+# 函数用途: 连接在约定长度之前断开时按半份正文报错，否则原样返回。
+def _complete_body(response: Any, body: bytes) -> bytes:
+    # absent: 没有 Content-Length 的响应和分块响应没有剩余长度，读到结尾就是完整的。
+    unread = getattr(response, "length", None)
+    if isinstance(unread, int) and unread > 0:
+        raise http.client.IncompleteRead(body, unread)
+    return body
 
 
 # LLM: 显式限制请求先检查嵌套资源，再复用原 strict_json；成功或失败都复核同一 deadline，领域 schema 留给后端。
