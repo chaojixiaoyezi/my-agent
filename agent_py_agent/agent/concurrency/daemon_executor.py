@@ -27,6 +27,8 @@ from queue import Empty
 # 共用调度线程用导入时绑定的单调钟（同 threading.Timer）：调用方或测试替换 time.monotonic 只改它自己的计时，拨不动全进程的到期堆。
 from time import monotonic as _monotonic
 
+from .lifo_work_queue import CancellableWorkQueue
+
 # 持久执行池的空闲工位默认保留时间。
 DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS = 30.0
 # 非驻留延迟任务执行工位在空闲后回收前的等待时间。
@@ -57,7 +59,7 @@ def _take_until_drained(executor_ref, queue, credit):
                 return None
 
 
-# LLM: 持久池工位循环：取项执行，空闲到期时在 _shutdown_lock 内判定退役（不超过核心数不退；S4-1i 常驻核心池的弹性工位按节拍逐个退役），关停时走标准哨兵退场。
+# LLM: 持久池工位循环：取项执行，空闲到期时在 _shutdown_lock 内复查队列后退役，关停时走标准哨兵退场。
 # 函数用途: 运行持久守护池的一个工位线程直到退役或关停。
 def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, idle_timeout, startup_credit=None):
     try:
@@ -74,9 +76,9 @@ def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, i
             executor._initializer_failed()
         return
 
-    # HTTP 与工作项池根据可撤销队列自己的等待者计数扩容。
-    queue_tracks_waiters = callable(getattr(queue, "needs_worker", None))
     try:
+        # 空闲工位不常驻：3.14t 的每个线程各带一张引用计数表、一份跑过函数的字节码副本和自己的堆，闲着也不归还忙时的峰值。
+        # measured: 12-21 Linux，40 个窗口停下 16 分钟后，每个闲置工位仍占约 7 MiB，所以空闲到期就退役（取活循环，不是重试）。
         while True:
             try:
                 if idle_timeout == 0:
@@ -90,13 +92,8 @@ def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, i
                     credit, startup_credit = startup_credit, None
                     item = queue.get_after_worker_start(credit)
             except Empty:
-                executor = executor_ref()
-                if executor is None:
+                if executor_ref() is None:
                     return
-                if not queue_tracks_waiters:
-                    with executor._shutdown_lock:
-                        executor._waiting_workers += 1
-                del executor
                 try:
                     item = queue.get(block=True, timeout=idle_timeout)
                 except Empty:
@@ -106,34 +103,15 @@ def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, i
                     # submit 先在同一把锁内入队再扩容。到期时重新取一次，
                     # 让已经入队的任务有 worker，或先注销自己再放行 submit。
                     with executor._shutdown_lock:
-                        if not queue_tracks_waiters:
-                            executor._waiting_workers -= 1
                         try:
                             item = queue.get_nowait()
                         except Empty:
                             # shutdown(wait=True) 随后会遍历线程集合。关停后只走
                             # 标准哨兵退场路径，保持该集合稳定，供调用者 join。
-                            # S4-1g：线程数不超过核心工位时不退役，回到等待；判定与摘除同在本锁内，
-                            #   同时到期的空闲线程依次判定，留下的恰好是核心数。
-                            # S4-1i：常驻核心池的弹性工位按节拍逐个退役（_retire_paced），负载的突发间隙里不整批退役、下一波再整批新建。
-                            if (not executor._shutdown and len(executor._threads) > executor._core_worker_count()
-                                    and executor._retire_paced(_monotonic())):
+                            if not executor._shutdown:
                                 executor._threads.discard(threading.current_thread())
                                 return
                             continue
-                    del executor
-                else:
-                    executor = executor_ref()
-                    if executor is not None and not queue_tracks_waiters:
-                        with executor._shutdown_lock:
-                            executor._waiting_workers -= 1
-                            # 队列取项与空闲计数不共锁。若 submit 在两者之间看到
-                            # 过时的空闲数，接手工作的线程补一次扩容判定。
-                            if not executor._shutdown and not futures_thread._shutdown:
-                                try:
-                                    executor._adjust_thread_count()
-                                except (OSError, RuntimeError):
-                                    _base.LOGGER.warning("Unable to expand durable executor", exc_info=True)
                     del executor
 
             if item is not None:
@@ -158,20 +136,6 @@ def _daemon_worker(executor_ref, queue, worker_context, initializer, initargs, i
             worker_context.finalize()
 
 
-# S4-1g：声明 resident_core 的持久池常驻 min(池上限, 本值) 个核心工位。Gateway 启动时按容量画像设为 C
-#   （画像的 core_resident_threads）；其它进程保持 0，空闲工位全部按时退役，与原行为一致。
-_core_resident_threads = 0
-
-
-# LLM: 只在 Gateway 启动、建池用工之前调用一次；只影响之后的空闲到期判定，已退役的线程不补建，也不预先起线程。
-# 函数用途: 设定本进程持久池默认的核心常驻线程数。
-def apply_core_resident_threads(count: int) -> None:
-    global _core_resident_threads
-    if type(count) is not int or count < 0:
-        raise ValueError("core resident thread count must be a non-negative int")
-    _core_resident_threads = count
-
-
 class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
     """让已排空的线程退休，且进程退出时不等待卡住的持久租约工作。"""
 
@@ -179,25 +143,20 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
         self, max_workers=None, thread_name_prefix="", initializer=None, initargs=(), *,
         idle_timeout_seconds: float | None = None,
         account_worker_start: bool = False,
-        resident_core: bool = False,
     ):
         super().__init__(max_workers, thread_name_prefix, initializer, initargs)
-        # S4-1g：进程级常驻池（每个 Gateway 只建一次）声明 resident_core：核心工位空闲到期也不退役，超出核心数的
-        #   弹性工位仍按空闲时长退役。按对象新建的池不要声明，否则对象被回收之前核心工位一直留着。
-        self._resident_core = resident_core
+        # 最近空闲的工位先接活。标准库队列先进先出，小流量会轮流唤醒每个工位，谁也等不到空闲到期。
+        self._work_queue = CancellableWorkQueue()
         # 短执行片和长期同步运输有不同的复用窗口，由构造该池的宿主决定。
         timeout = DURABLE_EXECUTOR_IDLE_TIMEOUT_SECONDS if idle_timeout_seconds is None else idle_timeout_seconds
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("idle_timeout_seconds must be finite and non-negative")
         self._idle_timeout = timeout
         self._next_worker = itertools.count()
-        self._waiting_workers = 0
         # 用户 initializer 可能长时间持有启动阶段，不能把它计为即将可用的队列工位。
         self._account_worker_start = account_worker_start and initializer is None
         # T4-05：本线程正在本池 submit 里扩容时，扩容失败先记在这里，由 submit 决定撤回作业还是按已提交返回。
         self._submit_expansion = threading.local()
-        # S4-1i：上次放行弹性工位退役的单调时刻，只在 _shutdown_lock 内读写（见 _retire_paced）。
-        self._last_retire = float("-inf")
 
     # LLM: T4-05：标准库 submit 先把作业放进队列、再扩容；扩容抛错（起线程失败）时作业已在队列里，调用方却按“没交出去”
     #   回滚登记、归还额度，作业之后仍会被已有工位执行（额度重复归还、单飞被打破）。这里让提交原子化：扩容失败时取消
@@ -221,26 +180,7 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
 
     def saturated(self) -> bool:
         """仅作调度提示。扩容已到顶且没有多余等待工位时，调用方可直接接手短任务。"""
-        return len(self._threads) >= self._max_workers and self._waiting_workers <= self._work_queue.qsize()
-
-    # LLM: 只在空闲线程到期判定时读取（持 _shutdown_lock），只读整数，不取别的锁；进程默认在到期时才读，
-    #   模块导入时就建好的池也能用上 Gateway 启动后设定的值。
-    # 函数用途: 返回本池常驻不退役的核心工位数：声明 resident_core 时为 min(池上限, 进程默认)，否则为 0。
-    def _core_worker_count(self) -> int:
-        return min(_core_resident_threads, self._max_workers) if self._resident_core else 0
-
-    # LLM: S4-1i：只在空闲到期判定时调用（持 _shutdown_lock）。无常驻核心的池照旧放行（空闲到期即退役）；常驻核心池每个节拍最多
-    #   放行一个：节拍 = 空闲时长 × 核心数 / max(核心数, 弹性数)，弹性数不超过核心数时每个空闲时长退一个，突增后的大批弹性按比例
-    #   更快退。线程数仍不超过池上限，负载结束后弹性部分至多约 弹性数 × 空闲时长 内退回核心数；被拒的工位回去再等一个空闲时长。
-    # 函数用途: 判定本次空闲到期的弹性工位在 now（单调时刻）能否退役，放行时记下退役时刻。
-    def _retire_paced(self, now: float) -> bool:
-        core = self._core_worker_count()
-        if core <= 0:
-            return True
-        if now - self._last_retire < self._idle_timeout * core / max(core, len(self._threads) - core):
-            return False
-        self._last_retire = now
-        return True
+        return len(self._threads) >= self._max_workers and not self._work_queue.has_spare_worker()
 
     # LLM: T4-05：在本池 submit 里调用时把扩容失败交给 submit（见上）；工位线程里的补扩容照旧上抛给调用方处理。
     # 函数用途: 按需为本池补一个工位线程。
@@ -259,17 +199,12 @@ class DurableDaemonThreadPoolExecutor(ThreadPoolExecutor):
         if len(self._threads) >= self._max_workers:
             return
         queue = self._work_queue
-        needs_worker = getattr(queue, "needs_worker", None)
-        reserve_worker_start = getattr(queue, "try_reserve_worker_start", None)
         credit = None
-        if self._account_worker_start and callable(reserve_worker_start):
-            credit = reserve_worker_start()
+        if self._account_worker_start:
+            credit = queue.try_reserve_worker_start()
             if credit is None:
                 return
-        elif callable(needs_worker):
-            if not needs_worker():
-                return
-        elif queue.qsize() <= self._waiting_workers:
+        elif not queue.needs_worker():
             return
 
         def weakref_callback(_, work_queue=queue) -> None:
@@ -430,5 +365,5 @@ if hasattr(os, "register_at_fork"):
 
 __all__ = [
     "DeferredCall", "DurableDaemonThreadPoolExecutor", "RUNTIME_DEADLINES", "SharedDeferredCalls",
-    "apply_core_resident_threads", "gateway_worker_idle_timeout",
+    "gateway_worker_idle_timeout",
 ]

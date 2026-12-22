@@ -1,25 +1,23 @@
 # LLM: PERF-R4-W1 回归：CPython 3.13+ 的 _worker 只在取空队列时归还空闲令牌，LIFO 唤醒下令牌少计让 HTTP 池持续扩容到
 #   max_workers（线上 17→128 个 gateway-http 线程，每个线程保留自身 mimalloc 峰值）；有空闲 worker 时提交不得再起线程，
 #   工作不丢不饿死，全忙时仍按原规则扩容。
-# 模块用途: 固定 DurableDaemonThreadPoolExecutor + _CancellableWorkQueue 的扩容判定，不起 Gateway、不触网。
+# 模块用途: 固定 DurableDaemonThreadPoolExecutor + CancellableWorkQueue 的扩容判定，不起 Gateway、不触网。
 from __future__ import annotations
 
 import threading
 import time
 
 from agent_py_agent.agent.concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
-from agent_py_agent.agent.gateway_parts.http_lanes import _CancellableWorkQueue
+from agent_py_agent.agent.concurrency.lifo_work_queue import CancellableWorkQueue
 
 
 # 函数用途: 建立与 HTTP 车道相同队列类型的执行器。
 def _pool(workers: int) -> DurableDaemonThreadPoolExecutor:
-    executor = DurableDaemonThreadPoolExecutor(max_workers=workers, thread_name_prefix="perf-r4-w1")
-    executor._work_queue = _CancellableWorkQueue()
-    return executor
+    return DurableDaemonThreadPoolExecutor(max_workers=workers, thread_name_prefix="perf-r4-w1")
 
 
 # 函数用途: 等到指定个数的 worker 挂在队列条件变量上。
-def _wait_parked(queue: _CancellableWorkQueue, count: int = 1, timeout: float = 5.0) -> bool:
+def _wait_parked(queue: CancellableWorkQueue, count: int = 1, timeout: float = 5.0) -> bool:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         with queue.mutex:

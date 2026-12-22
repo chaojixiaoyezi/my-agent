@@ -18,8 +18,7 @@ from agent_py_agent.agent.subagents.process_control import background_start_reco
 
 # 函数用途: 建一个不看内存余量的小池。
 def _pool(workers):
-    return ManagedBackgroundDispatchPool(max_workers=workers, max_queued=16, resident_core=False,
-                                         memory_headroom_low=lambda: False)
+    return ManagedBackgroundDispatchPool(max_workers=workers, max_queued=16, memory_headroom_low=lambda: False)
 
 
 # 类用途: 可控的阻塞作业：开跑时记一笔，等测试放行才结束。
@@ -53,8 +52,7 @@ def test_stale_starvation_does_not_leave_idle_workers():
 
 # 函数用途: 池满被拒的 owner 不在排队，不能登记成饥饿 owner（否则会在保留期内压住别人的出队与开工）。
 def test_pool_full_rejection_records_no_starvation():
-    pool = ManagedBackgroundDispatchPool(max_workers=1, max_queued=0, resident_core=False,
-                                         memory_headroom_low=lambda: False)
+    pool = ManagedBackgroundDispatchPool(max_workers=1, max_queued=0, memory_headroom_low=lambda: False)
     blocker = _Job()
     try:
         pool.submit(owner_key="owner/a", launch_id="bg-1", fn=blocker)

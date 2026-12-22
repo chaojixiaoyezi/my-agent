@@ -35,7 +35,7 @@ EXPECTED = {
         "http_ready_shards": 4, "gateway_ready_workers": 9, "http_outstanding_requests": 1152,
         "native_stream_max": 2048, "native_stream_writers": 18, "global_inflight": 500, "user_inflight": 128,
         "inbox_global_pending": 250, "owner_pool_max": 307, "owner_construction_slots": 4,
-        "core_resident_threads": 18, "subprocess_concurrency": 18, "cache_total_budget_bytes": 2147483648,
+        "subprocess_concurrency": 18, "cache_total_budget_bytes": 2147483648,
         "runner_inflight": 500,
     },
     (32, 128 * GIB, 262144): {
@@ -45,7 +45,7 @@ EXPECTED = {
         "http_ready_shards": 8, "gateway_ready_workers": 16, "http_outstanding_requests": 2048,
         "native_stream_max": 2048, "native_stream_writers": 32, "global_inflight": 512, "user_inflight": 128,
         "inbox_global_pending": 256, "owner_pool_max": 307, "owner_construction_slots": 8,
-        "core_resident_threads": 32, "subprocess_concurrency": 32, "cache_total_budget_bytes": 2147483648,
+        "subprocess_concurrency": 32, "cache_total_budget_bytes": 2147483648,
         "runner_inflight": 512,
     },
     (64, 256 * GIB, 262144): {
@@ -55,7 +55,7 @@ EXPECTED = {
         "http_ready_shards": 16, "gateway_ready_workers": 32, "http_outstanding_requests": 4096,
         "native_stream_max": 4096, "native_stream_writers": 64, "global_inflight": 1024, "user_inflight": 256,
         "inbox_global_pending": 512, "owner_pool_max": 614, "owner_construction_slots": 16,
-        "core_resident_threads": 64, "subprocess_concurrency": 64, "cache_total_budget_bytes": 2147483648,
+        "subprocess_concurrency": 64, "cache_total_budget_bytes": 2147483648,
         "runner_inflight": 1024,
     },
 }

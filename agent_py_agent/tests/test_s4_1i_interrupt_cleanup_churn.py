@@ -57,9 +57,8 @@ def _wait_for_idle_cleanup_worker(pool):
     # Future 回执早于 worker 回到队列等待。下一轮串行测量从工位真正可用时开始。
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        with pool._shutdown_lock:
-            if pool._waiting_workers:
-                return
+        if pool._work_queue.has_spare_worker():
+            return
         time.sleep(0.001)
     raise AssertionError("cleanup worker did not return to the idle queue")
 

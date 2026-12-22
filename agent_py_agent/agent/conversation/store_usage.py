@@ -323,7 +323,7 @@ def _reset_usage_source_drain_resources():
     UsageSourcePaths.reset_after_fork()
     _USAGE_SOURCE_DRAINS = DurableDaemonThreadPoolExecutor(
         max_workers=USAGE_SOURCE_DRAIN_WORKERS_COUNT, thread_name_prefix="usage-source-drain",
-        idle_timeout_seconds=USAGE_SOURCE_DRAIN_IDLE_SECONDS, resident_core=True,
+        idle_timeout_seconds=USAGE_SOURCE_DRAIN_IDLE_SECONDS,
     )
     _USAGE_SOURCE_RETRIES = SharedDeferredCalls("usage-source-retry", resident=True)
     _USAGE_SOURCE_INTENT_SLOTS = threading.BoundedSemaphore(USAGE_SOURCE_PENDING_PROCESS_COUNT)

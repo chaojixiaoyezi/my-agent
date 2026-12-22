@@ -17,7 +17,6 @@ from weakref import ref
 from ..common.capacity_profile import derived_at_least
 from ..common.owner_fair_share import ContentionFairShare
 from ..concurrency import DurableDaemonThreadPoolExecutor
-from ..concurrency.lifo_work_queue import CancellableWorkQueue as _CancellableWorkQueue
 from ..observability import health_metrics
 from .http_body_readiness import HTTP_READY_PREFIX_BYTES, PrefetchedSocket, complete_request_length
 from .http_routes import match_gateway_http_route
@@ -519,7 +518,6 @@ class HTTPLaneRouter:
         self._lane_executors = {}
         self._lane_slots = {}
         self.queue_capacity = server.max_outstanding_requests
-        server._request_executor._work_queue = _CancellableWorkQueue()
         independent = (('control', control_workers), ('status', http_status_lane_workers()),
                        ('stop', http_stop_lane_workers())) if control_workers else ()
         # 回调车道不随控制车道开关：只要有就绪路由器，回调就有自己的执行池与席位。B1：与普通车道同宽（max_workers，
@@ -531,9 +529,7 @@ class HTTPLaneRouter:
                 thread_name_prefix=f'gateway-http-{lane}',
                 idle_timeout_seconds=0 if lane == 'stop' else worker_idle_timeout,
                 account_worker_start=True,
-                resident_core=lane != 'stop',
             )
-            executor._work_queue = _CancellableWorkQueue()
             self._lane_executors[lane] = executor
             self._lane_slots[lane] = threading.BoundedSemaphore(control_capacity)
             self.queue_capacity += control_capacity

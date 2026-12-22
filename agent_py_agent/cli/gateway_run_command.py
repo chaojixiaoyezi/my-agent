@@ -229,7 +229,6 @@ def _cmd_gateway_run_timed(args, cli, *, load_host=None) -> int:
                     boot.check()
                     frozen = args._gateway_frozen_config
                     host._apply_sqlite_capacity_limits(frozen)
-                    host._apply_core_resident_threads()
                     host._apply_capacity_auto(frozen)
                     host._install_health_meters()
                     from ..agent.common.capacity_profile import gateway_hosted_scope

@@ -32,7 +32,6 @@ from ..common.capacity_profile import capacity_floor
 from ..common.http_listener import BoundAddressMixin
 from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..concurrency.daemon_executor import gateway_worker_idle_timeout
-from ..concurrency.lifo_work_queue import CancellableWorkQueue
 from ..observability import health_metrics
 from ..settings.config import AgentConfig
 from .http_body_readiness import HTTP_READY_PREFIX_BYTES, PrefetchedSocket
@@ -206,7 +205,6 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             thread_name_prefix="gateway-http",
             account_worker_start=True,
             idle_timeout_seconds=worker_idle_timeout,
-            resident_core=True,
         )
         self._closing = threading.Event()
         self._deferred = _DeferredHTTPResponses(self)
@@ -217,7 +215,6 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             account_worker_start=True,
             idle_timeout_seconds=worker_idle_timeout,
         )
-        self._binding_delivery_executor._work_queue = CancellableWorkQueue()
         super().__init__(server_address, request_handler_class, bind_and_activate=bind_and_activate)
         independent_workers = max(0, int(control_lane_workers))
         if independent_workers:
@@ -232,9 +229,6 @@ class GatewayBoundedHTTPServer(BoundAddressMixin, HTTPServer):
             except BaseException:
                 self.server_close()
                 raise
-        else:
-            # 无选择器时沿用相同的最近空闲优先队列，避免小流量轮流把大池全部保温。
-            self._request_executor._work_queue = CancellableWorkQueue()
 
     def effective_capacity(self) -> dict:
         lanes = self._lanes

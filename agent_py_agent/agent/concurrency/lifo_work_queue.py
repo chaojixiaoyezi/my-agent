@@ -55,9 +55,15 @@ class CancellableWorkQueue(Queue):
             return self._has_uncovered_work()
 
     def _has_uncovered_work(self) -> bool:
-        return len(self.queue) > (
-            len(self.not_empty._waiters) + self.not_empty.pending_wakeups + len(self._starting_workers)
-        )
+        return len(self.queue) > self._available_workers()
+
+    def _available_workers(self) -> int:
+        return len(self.not_empty._waiters) + self.not_empty.pending_wakeups + len(self._starting_workers)
+
+    # 函数用途: 告诉执行器除去接手现有排队项的工位之外，是否还有空闲工位。
+    def has_spare_worker(self) -> bool:
+        with self.mutex:
+            return self._available_workers() > len(self.queue)
 
     def try_reserve_worker_start(self) -> object | None:
         with self.mutex:

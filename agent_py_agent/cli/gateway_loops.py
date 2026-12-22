@@ -224,7 +224,7 @@ def _owner_discovery_executor():
     with _OWNER_DISCOVERY_EXECUTOR_LOCK:
         if _OWNER_DISCOVERY_EXECUTOR is None:
             _OWNER_DISCOVERY_EXECUTOR = DurableDaemonThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="gateway-owner-discovery", resident_core=True)
+                max_workers=1, thread_name_prefix="gateway-owner-discovery")
         return _OWNER_DISCOVERY_EXECUTOR
 
 
@@ -1665,11 +1665,8 @@ def _start_dispatcher_maintenance_lanes(dispatcher) -> _DispatcherMaintenanceLan
     return lanes
 
 
-def _runnable_gateway_worker_limits(
-    limits: AdmissionLimits,
-    config: object | None = None,
-) -> tuple[int, int]:
-    """按可用 CPU、HTTP 请求并发与原准入额度派生 gw-exec 短业务片容量，空席由多个 owner 轮转借用。"""
+# 函数用途: 返回本进程可用的 CPU 数，至少为 1。
+def _available_cpu_count() -> int:
     process_cpu_count = getattr(os, "process_cpu_count", None)
     available = process_cpu_count() if process_cpu_count is not None else None
     if available is None and hasattr(os, "sched_getaffinity"):
@@ -1677,7 +1674,15 @@ def _runnable_gateway_worker_limits(
             available = len(os.sched_getaffinity(0))
         except OSError:
             available = None
-    cpus = max(1, available or os.cpu_count() or 1)
+    return max(1, available or os.cpu_count() or 1)
+
+
+def _runnable_gateway_worker_limits(
+    limits: AdmissionLimits,
+    config: object | None = None,
+) -> tuple[int, int]:
+    """按可用 CPU、HTTP 请求并发与原准入额度派生 gw-exec 短业务片容量，空席由多个 owner 轮转借用。"""
+    cpus = _available_cpu_count()
     http_workers = 0
     if config is not None:
         raw_http = getattr(config, "gateway_http_max_request_workers", 0)
@@ -1688,7 +1693,7 @@ def _runnable_gateway_worker_limits(
         if parsed_http > 0:
             http_workers = parsed_http
     # gw-exec 执行片承载工具 I/O、SQLite 等待与模型续接，按 I/O 并发需求扩展上限，
-    # 再由 DurableDaemonThreadPoolExecutor(resident_core=True) 在空闲后回收超出核心数的弹性线程。
+    # 再由 DurableDaemonThreadPoolExecutor 回收空闲线程。
     target = max(2, cpus * 8, limits.user_inflight, http_workers)
     running = min(limits.global_inflight, target)
     return running, min(limits.user_inflight, running)
@@ -1769,15 +1774,15 @@ class _RequestDispatcher:
                                    cpu_cores=self.bootstrap_agent.config.gateway_exec_stall_cpu_cores)
         # S5-5：原写死 4，改为 max(4, 派生值)；仍不超过执行位上限。
         ready_running = min(running, derived_at_least("gateway_ready_workers", GATEWAY_READY_WORKERS_FLOOR_COUNT))
-        # S4-1g：执行与就绪池每个派发者只建一次，核心工位常驻，弹性工位按 idle_timeout 退役。
+        # 执行与就绪池每个派发者只建一次，空闲工位按 idle_timeout 退役。
         self._executor = DurableDaemonThreadPoolExecutor(
             max_workers=running, thread_name_prefix="gw-exec",
-            idle_timeout_seconds=idle_timeout, resident_core=True,
+            idle_timeout_seconds=idle_timeout,
         )
         # 探针检查原领取、启动模型并确认物理退出，不占业务执行位。
         self._ready_executor = DurableDaemonThreadPoolExecutor(
             max_workers=ready_running, thread_name_prefix="gw-ready",
-            idle_timeout_seconds=idle_timeout, resident_core=True,
+            idle_timeout_seconds=idle_timeout,
         )
         self._continuations = GatewayRequestContinuations(
             self._executor, max_running=running, max_owner_running=owner_running,
@@ -8581,7 +8586,8 @@ class _GatewayOrphanReconciler:
         )
         self._base_executor: DurableDaemonThreadPoolExecutor | None = None
         self._owner_executor: DurableDaemonThreadPoolExecutor | None = None
-        self._owner_worker_limit = _background_owner_workers(self._base_agent)
+        # 巡检是短的本地读写，比 CPU 多的并发只会多养线程；每个线程都留着自己忙时的峰值内存。
+        self._owner_worker_limit = min(_background_owner_workers(self._base_agent), max(8, _available_cpu_count()))
         self._base_inflight: object | None = None
         self._owner_inflight: dict[tuple[str, str, str], object] = {}
         self._base_next_at = 0.0
@@ -8625,18 +8631,15 @@ class _GatewayOrphanReconciler:
         # dead-runner recovery for another owner.  Each lane remains
         # single-flight and all mutations still pass through the same
         # workspace lock, lifecycle gate and durable attempt fencing.
-        # S4-1g：两条孤儿回收车道每个控制器只建一次，核心工位常驻。
         self._base_executor = DurableDaemonThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="orphan-base",
             idle_timeout_seconds=max(60.0, self.interval),
-            resident_core=True,
         )
         self._owner_executor = DurableDaemonThreadPoolExecutor(
             max_workers=self._owner_worker_limit,
             thread_name_prefix="orphan-owner",
             idle_timeout_seconds=_OWNER_WORKER_IDLE_SECONDS,
-            resident_core=True,
         )
         poll_interval = min(1.0, max(0.1, self.interval / 10.0))
         try:

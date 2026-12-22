@@ -123,14 +123,11 @@ def _exercise(assert_retirement, *, selector=True):
             assert not previous.intersection(server._request_executor._threads)
 
 
-def test_ordinary_http_workers_retire_and_rewarm_after_real_burst(monkeypatch):
-    # 这两个用例验证无常驻核心的监听器，退役下限须为零。
-    monkeypatch.setattr(daemon_executor, '_core_resident_threads', 0)
+def test_ordinary_http_workers_retire_and_rewarm_after_real_burst():
     _exercise(assert_retirement=True)
 
 
-def test_plain_listener_uses_recently_idle_worker_before_spawning(monkeypatch):
-    monkeypatch.setattr(daemon_executor, '_core_resident_threads', 0)
+def test_plain_listener_uses_recently_idle_worker_before_spawning():
     _exercise(assert_retirement=True, selector=False)
 
 

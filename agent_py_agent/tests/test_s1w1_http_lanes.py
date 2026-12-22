@@ -511,9 +511,9 @@ def test_cancel_queue_discards_original_work_item_identity(layout):
     from concurrent.futures import Future
     from types import SimpleNamespace
 
-    from agent_py_agent.agent.gateway_parts.http_lanes import _CancellableWorkQueue
+    from agent_py_agent.agent.concurrency.lifo_work_queue import CancellableWorkQueue
 
-    queue = _CancellableWorkQueue()
+    queue = CancellableWorkQueue()
     ticket, future = object(), Future()
     if layout == 'args':
         work = SimpleNamespace(future=future, args=(ticket,))

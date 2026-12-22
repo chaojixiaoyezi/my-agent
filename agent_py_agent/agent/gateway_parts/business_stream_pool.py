@@ -13,7 +13,6 @@ from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..concurrency.wake_event import WakeableEvent
 from ..conversation.business_access import BusinessError
 from ..plugin_host.errors import HostAPIError
-from .http_lanes import _CancellableWorkQueue
 
 
 # LLM: 停止只结束观察运输，不取消被观察任务。
@@ -111,7 +110,6 @@ class BusinessStreamPool:
     def start(self) -> None:
         executor = DurableDaemonThreadPoolExecutor(
             max_workers=self.max_streams, thread_name_prefix='gateway-native-stream')
-        executor._work_queue = _CancellableWorkQueue()
         with self._lock:
             refused = self._closed or self._executor is not None
             if not refused:
