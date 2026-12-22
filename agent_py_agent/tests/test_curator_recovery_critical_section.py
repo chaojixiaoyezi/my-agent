@@ -18,18 +18,22 @@ from agent_py_agent.agent.memory_store.curator_run_log import (
 from agent_py_agent.tests import test_review18_contracts as original
 
 
+def _run_crash_child(tmp_path: Path):
+    # CI timed out before the lock assertions, while starting this fixture process.
+    # Its actual exit and manifest establish readiness; the whole test command has its own limit.
+    child = subprocess.run(
+        [sys.executable, "-m", original.__name__, "crash", str(tmp_path), "1"],
+        capture_output=True,
+        text=True,
+    )
+    assert child.returncode == 73, (child.returncode, child.stdout, child.stderr)
+
+
 def _spawn_crash_only(tmp_path: Path):
     store, thread, message = original.fixtures._conversation(tmp_path)
     output = original.fixtures._valid_output(thread.thread_id, message.message_id, message.content)
     (tmp_path / "output.json").write_text(json.dumps(output))
-    child = subprocess.Popen(
-        [sys.executable, str(Path(original.__file__).resolve()), "crash", str(tmp_path), "1"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    stdout, stderr = child.communicate(timeout=20)
-    assert child.returncode == 73, (child.returncode, stdout, stderr)
+    _run_crash_child(tmp_path)
     manifests = list((tmp_path / "memory" / "curator" / "transactions").glob("*/manifest.json"))
     assert len(manifests) == 1
     return store, output, manifests[0]
@@ -43,14 +47,7 @@ def _stage_crashed_service(tmp_path: Path):
     service = original.fixtures._service(
         tmp_path, original.fixtures._StaticStructuredBackend(output), store
     )
-    child = subprocess.Popen(
-        [sys.executable, str(Path(original.__file__).resolve()), "crash", str(tmp_path), "1"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    stdout, stderr = child.communicate(timeout=20)
-    assert child.returncode == 73, (child.returncode, stdout, stderr)
+    _run_crash_child(tmp_path)
     manifests = list(service.committer.transactions_dir.glob("*/manifest.json"))
     assert len(manifests) == 1
     return service, thread, message, manifests[0]
