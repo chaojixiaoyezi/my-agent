@@ -165,7 +165,7 @@ def _read_doc(directory: int, leaf: str) -> tuple[dict, tuple] | None:
     except FileNotFoundError:
         return None
     try:
-        raw = os.read(descriptor, ARTIFACT_OFFSET_MAX_LINE_BYTES + 1)
+        raw = os.read(descriptor, min(info.st_size, ARTIFACT_OFFSET_MAX_LINE_BYTES) + 1)
     finally:
         os.close(descriptor)
     try:

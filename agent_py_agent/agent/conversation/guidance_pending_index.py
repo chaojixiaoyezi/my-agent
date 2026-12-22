@@ -13,6 +13,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
+from ..common.bounded_read import read_at_most
 from ..common.json_io import (
     append_private_jsonl_records_unlocked,
     check_io_deadline,
@@ -328,7 +329,7 @@ class GuidancePendingIndex(ObservationIndex):
             try:
                 try:
                     with _reader(marker) as handle:
-                        payload = json.loads(handle.read(65537))
+                        payload = json.loads(read_at_most(handle, 65537))
                 except FileNotFoundError:
                     continue
                 if not isinstance(payload, dict) or not payload.get('receipt'):

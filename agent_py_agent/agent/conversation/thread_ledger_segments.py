@@ -9,6 +9,7 @@ import stat
 import tempfile
 from pathlib import Path
 
+from ..common.bounded_read import read_at_most
 from ..common.json_io import _sync_parent_directory, write_private_text_file_atomic_unlocked
 from ..common.nofollow_fs import (
     ensure_private_dir,
@@ -253,7 +254,7 @@ def seal_if_due(active: Path, *, max_bytes: int, carry=None, sealable_prefix_end
     measurement = _measure(active, end)
     with _open(active) as handle:
         handle.seek(end)
-        tail = handle.read(max_bytes + 1)
+        tail = read_at_most(handle, max_bytes + 1)
     directory = archive_dir_for(active)
     ensure_private_dir(directory)
     manifest = read_manifest(directory)

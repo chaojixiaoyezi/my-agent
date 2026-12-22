@@ -25,6 +25,7 @@ from datetime import date
 from functools import partial
 from pathlib import Path
 
+from ..common.bounded_read import read_at_most
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.tool_output_paths import RunPackReadError, check_tool_output_index_deadline
 
@@ -627,7 +628,7 @@ def _read_member(fd, name, info):
     descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
     with os.fdopen(descriptor, "rb") as handle:
         before = os.fstat(handle.fileno())
-        data = handle.read(limit + 1)
+        data = read_at_most(handle, limit + 1)
         after = os.fstat(handle.fileno())
     if file_stamp(before) != file_stamp(info) or file_stamp(after) != file_stamp(info) or len(data) != info.st_size:
         raise RunPackKeep("recent_or_changed")
@@ -657,7 +658,7 @@ def _peek(fd, name, limit):
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
             return None, b""
-        return info, handle.read(limit + 1)
+        return info, read_at_most(handle, limit + 1)
 
 
 class PackBudgetSpent(Exception):

@@ -2638,11 +2638,12 @@ def _owner_host_links(agent_home_root: Path) -> dict[tuple[int, int], tuple[Path
 # LLM: 已有严格FD；最多512KiB+1判断超限，不无界读，不静默裁剪，返回只读保护投影的原字节。
 # 函数用途: 有界读回来源控制记录。
 def _protection_read_config(descriptor: int) -> bytes:
-    if os.fstat(descriptor).st_size > AGENTS_PROTECTION_CONFIG_MAX_BYTES:
+    size = os.fstat(descriptor).st_size
+    if size > AGENTS_PROTECTION_CONFIG_MAX_BYTES:
         raise AgentsSourceProtectionError("PATH_AGENTS_SOURCE_PROTECTION_INVALID: oversized config")
     raw = b""
     while len(raw) <= AGENTS_PROTECTION_CONFIG_MAX_BYTES:
-        chunk = os.read(descriptor, AGENTS_PROTECTION_CONFIG_MAX_BYTES + 1 - len(raw))
+        chunk = os.read(descriptor, min(max(size - len(raw), 4095), AGENTS_PROTECTION_CONFIG_MAX_BYTES - len(raw)) + 1)
         if not chunk:
             return raw
         raw += chunk

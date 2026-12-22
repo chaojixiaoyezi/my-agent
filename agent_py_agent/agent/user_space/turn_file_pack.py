@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
+from ..common.bounded_read import read_at_most
 from ..common.json_io import locked_json_path, terminal_json_path
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.safe_id import safe_id
@@ -238,7 +239,7 @@ def _read_leaf(root, parts, name, now, activated_ns):
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
         with os.fdopen(fd, "rb") as handle:
             before = os.fstat(handle.fileno())
-            data = handle.read(limit + 1)
+            data = read_at_most(handle, limit + 1)
             after = os.fstat(handle.fileno())
     finally:
         os.close(parent)

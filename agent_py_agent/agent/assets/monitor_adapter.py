@@ -9,6 +9,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..common.bounded_read import read_at_most
 from ..common.nofollow_fs import (
     _supports_dir_fd,
     list_names_beneath,
@@ -344,7 +345,7 @@ def _archived_run(home, owner, identifier, *, tail_bytes=256 * 1024):
     with os.fdopen(descriptor, 'rb') as handle:
         start = max(0, os.fstat(handle.fileno()).st_size - tail_bytes)
         handle.seek(start)
-        content = handle.read(tail_bytes)
+        content = read_at_most(handle, tail_bytes)
     rows = {}
     for line in content.splitlines()[1 if start else 0:]:
         try:

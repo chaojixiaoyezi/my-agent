@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
 
+from ..common.bounded_read import read_at_most
 from ..common.cancellation import ToolCancelled
 
 if TYPE_CHECKING:
@@ -94,7 +95,7 @@ class FileSyntaxDiagnostics:
             source.seek(0)
             # 先预留读取量，异常可能发生在部分读取之后，不能用反复失败绕过总预算。
             self.bytes_read += limit + 1
-            data = source.read(limit + 1)
+            data = read_at_most(source, limit + 1)
             self.bytes_read -= limit + 1 - len(data)
             if len(data) > limit:
                 code = "SYNTAX_FILE_BYTE_LIMIT" if limit == MAX_FILE_SYNTAX_BYTES else "SYNTAX_CALL_BYTE_LIMIT"

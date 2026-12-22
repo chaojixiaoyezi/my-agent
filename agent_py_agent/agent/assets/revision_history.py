@@ -11,6 +11,7 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..common.bounded_read import read_at_most
 from . import (
     MAX_ASSET_BYTES,
     _verify_directory_beneath,
@@ -192,7 +193,7 @@ def _auxiliary_snapshot(home, parts, *, max_bytes=None):
         if before.st_size > limit:
             exhausted = meter is not None and meter['remaining'] < meter['budget'].max_bytes
             raise _AuxiliaryReadError('auxiliary record exceeds remaining byte budget', 0, budget_exhausted=exhausted)
-        raw = handle.read(limit)
+        raw = read_at_most(handle, limit)
         if meter is not None:
             meter['bytes'] += len(raw)
             meter['remaining'] -= len(raw)

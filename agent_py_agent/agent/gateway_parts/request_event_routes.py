@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from ..auth.epoch import auth_epoch
 from ..common import hot_json
+from ..common.bounded_read import read_at_most
 from ..common.capacity_profile import EVENT_FALLBACK_POLL_MAX_SECONDS
 from ..common.fast_dataclass import fast_frozen
 from . import http_lanes
@@ -141,7 +142,7 @@ class RequestReplayReader:
             if handle is None:
                 return (), False
             handle.seek(self.offset + self._oversize)
-            page = handle.read(STREAM_CHUNK_READ_MAX_BYTES)
+            page = read_at_most(handle, STREAM_CHUNK_READ_MAX_BYTES)
         boundary = page.rfind(b"\n")
         if boundary < 0:
             if len(page) == STREAM_CHUNK_READ_MAX_BYTES:

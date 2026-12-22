@@ -13,6 +13,7 @@ import time
 from collections import OrderedDict
 
 from ..common import hot_json
+from ..common.bounded_read import read_at_most
 from ..common.fast_dataclass import fast_replace
 
 _COUNT_CACHE: OrderedDict[str, tuple[tuple[int, int, int, int], int]] = OrderedDict()
@@ -81,7 +82,7 @@ def _preview(path, tail_bytes, chars):
             size = os.fstat(handle.fileno()).st_size
             start = max(0, size - max(0, tail_bytes))
             handle.seek(start)
-            raw = handle.read(max(0, tail_bytes))
+            raw = read_at_most(handle, max(0, tail_bytes))
         if start:
             raw = raw.partition(b"\n")[2]
         for line in reversed(raw.splitlines()):

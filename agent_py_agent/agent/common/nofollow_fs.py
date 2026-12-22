@@ -1361,14 +1361,16 @@ def _read_bytes_portable(
 
 def _read_tail_descriptor(descriptor, max_bytes):
     # 不为尾窗计量读全文件；实际字节最多max_bytes，变更由原首末FD/父链核验拒绝。
-    os.lseek(descriptor, max(0, os.fstat(descriptor).st_size - max_bytes), os.SEEK_SET)
-    chunks, remaining = [], max_bytes
+    size = os.fstat(descriptor).st_size
+    os.lseek(descriptor, max(0, size - max_bytes), os.SEEK_SET)
+    chunks, remaining, expected = [], max_bytes, min(size, max_bytes)
     while remaining:
-        chunk = os.read(descriptor, min(1024 * 1024, remaining))
+        chunk = os.read(descriptor, min(1024 * 1024, remaining, max(expected, 4095) + 1))
         if not chunk:
             break
         chunks.append(chunk)
         remaining -= len(chunk)
+        expected -= len(chunk)
     return b"".join(chunks)
 
 
@@ -1377,8 +1379,12 @@ def _read_tail_descriptor(descriptor, max_bytes):
 def _read_descriptor(descriptor: int, max_bytes: int | None) -> bytes:
     chunks = []
     count = 0
+    # os.read 先按请求大小开缓冲：按文件现有大小要，读小文件不再为正文和末尾各占一次 1 MB 地址（见 bounded_read）。
+    expected = os.fstat(descriptor).st_size
     while True:
-        size = 1024 * 1024 if max_bytes is None else min(1024 * 1024, max_bytes - count + 1)
+        size = min(1024 * 1024, max(expected - count, 4095) + 1)
+        if max_bytes is not None:
+            size = min(size, max_bytes - count + 1)
         chunk = os.read(descriptor, size)
         if not chunk:
             return b"".join(chunks)

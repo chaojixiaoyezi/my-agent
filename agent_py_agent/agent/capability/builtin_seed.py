@@ -32,6 +32,7 @@ from contextlib import contextmanager
 from itertools import islice
 from pathlib import Path
 
+from ..common.bounded_read import read_at_most
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS
 from ..common.json_io import jsonl_lines, locked_json_path
 from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir, write_text_atomic_beneath
@@ -157,7 +158,7 @@ def _bounded_bytes(path: Path) -> bytes:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SKILL_BYTES:
                 return repr(("<unhashed>", info.st_mode, info.st_size, info.st_mtime_ns)).encode()
-            return stream.read(MAX_SKILL_BYTES + 1)
+            return read_at_most(stream, MAX_SKILL_BYTES + 1)
     except OSError as exc:
         return f"<unreadable:{type(exc).__name__}>".encode()
 

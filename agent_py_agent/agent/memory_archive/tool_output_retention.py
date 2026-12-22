@@ -14,6 +14,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..common.bounded_read import read_at_most
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import (
     ensure_private_dir,
@@ -144,7 +145,7 @@ def _wrapper(home, name, *, cutoff=None, max_bytes=None):
             return None, info, 0
         if info.st_size > _TOOL_OUTPUT_WRAPPER_MAX_BYTES or (max_bytes is not None and info.st_size > max_bytes):
             return None, info, 0
-        raw = handle.read(_TOOL_OUTPUT_WRAPPER_MAX_BYTES + 1)
+        raw = read_at_most(handle, _TOOL_OUTPUT_WRAPPER_MAX_BYTES + 1)
     if len(raw) > _TOOL_OUTPUT_WRAPPER_MAX_BYTES:
         return None, info, len(raw)
     try:
@@ -361,7 +362,7 @@ def _retire_fact_dir(parent, name, cutoff, task_path: Path, pin_snapshot, pin_er
                                 or (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
                                 != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)):
                             return None
-                        payload = json.loads(handle.read(_TOOL_OUTPUT_WRAPPER_MAX_BYTES))
+                        payload = json.loads(read_at_most(handle, _TOOL_OUTPUT_WRAPPER_MAX_BYTES))
                 progress = payload.get('runtime_progress') if isinstance(payload, dict) else None
                 phase = progress.get('phase') if isinstance(progress, dict) else None
                 if (not isinstance(payload, dict) or payload.get('source') != 'runtime_fact_source'

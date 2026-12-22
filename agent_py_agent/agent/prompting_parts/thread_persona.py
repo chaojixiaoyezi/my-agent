@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ..capability.agents_source_network import source_request_budget
+from ..common.bounded_read import read_at_most
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.json_io import locked_json_path, write_private_text_file_atomic_unlocked
 from ..common.nofollow_fs import ensure_private_dir
@@ -311,7 +312,7 @@ def _read_snapshot(path: Path, *, log_invalid: bool = True) -> dict | None:
             raise ValueError("PERSONA_PREFIX_INVALID")
         if info.st_size > _MAX_PERSONA_SNAPSHOT_BYTES:
             return _invalid()
-        raw = handle.read(_MAX_PERSONA_SNAPSHOT_BYTES + 1)
+        raw = read_at_most(handle, _MAX_PERSONA_SNAPSHOT_BYTES + 1)
     if len(raw) > _MAX_PERSONA_SNAPSHOT_BYTES:
         return _invalid()
     try:

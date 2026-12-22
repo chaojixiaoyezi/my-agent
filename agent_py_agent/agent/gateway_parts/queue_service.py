@@ -22,6 +22,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from ..common.bounded_read import read_at_most
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
 from .inbox_fairness import release_gateway_inbox
 from .io import (
@@ -789,7 +790,7 @@ def _pending_observation_report(path, *, deadline=None):
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > 8 * 1024 * 1024:
                 raise ValueError('pending observation requires bounded single-link regular JSON')
             with os.fdopen(os.dup(descriptor), 'rb') as stream:
-                raw = stream.read(8 * 1024 * 1024 + 1)
+                raw = read_at_most(stream, 8 * 1024 * 1024 + 1)
             after = path.lstat()
             if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
                     after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):

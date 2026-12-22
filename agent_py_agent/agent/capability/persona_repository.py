@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from ..common.bounded_read import read_at_most
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.json_io import (
     locked_json_path,
@@ -1772,7 +1773,7 @@ def _load_persona_unlocked_with_stat(self, target: str) -> tuple[PersonaDocument
                     return _empty_persona_snapshot(target, "security", "persona source must be a regular file, not a symlink"), None
                 if pre_fstat.st_size > _MAX_PERSONA_FILE_BYTES:
                     return _empty_persona_snapshot(target, "security", "persona source exceeds guarded file-size limit", int(pre_fstat.st_size)), None
-                data = handle.read(_MAX_PERSONA_FILE_BYTES + 1)
+                data = read_at_most(handle, _MAX_PERSONA_FILE_BYTES + 1)
                 if len(data) > _MAX_PERSONA_FILE_BYTES:
                     return _empty_persona_snapshot(target, "security", "persona source exceeds guarded file-size limit", len(data)), None
                 post_fstat = os.fstat(handle.fileno())

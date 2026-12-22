@@ -11,6 +11,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
+from ..common.bounded_read import read_at_most
 from ..runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
 from ..settings.defaults import default_config_int
 from ..user_space.storage_lanes import StorageLaneBudget
@@ -458,7 +459,7 @@ def _canonical_subagent_loader(agent, budget):
             size = os.fstat(stream.fileno()).st_size
             if size > ceiling - consumed or (budget is not None and budget.exhausted(size=consumed)):
                 raise ReconciliationBudgetExhausted('CAPABILITY_PAGE_BYTE_BUDGET_EXHAUSTED')
-            raw = stream.read(ceiling - consumed + 1)
+            raw = read_at_most(stream, ceiling - consumed + 1)
             consumed += len(raw)
             if consumed > ceiling:
                 raise ReconciliationBudgetExhausted('CAPABILITY_PAGE_BYTE_BUDGET_EXHAUSTED')

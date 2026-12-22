@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Literal
 
 from ..common import nofollow_fs
+from ..common.bounded_read import read_at_most
 from ..common.fast_dataclass import fast_frozen
 from ..common.json_io import (
     _descriptor_matches_lock_path,
@@ -1886,7 +1887,7 @@ def read_complete_utf8_rows(
         if start > size:
             start = 0
         handle.seek(start)
-        data = handle.read(max(1, int(max_bytes)))
+        data = read_at_most(handle, max(1, int(max_bytes)))
     boundary = data.rfind(b"\n")
     if boundary < 0:
         return (), start, False

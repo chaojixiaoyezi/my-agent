@@ -14,6 +14,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..common.bounded_read import read_at_most
 from ..common.nofollow_fs import open_directory_beneath
 from ..gateway_parts.io import read_json_file_report, update_json_file_atomic
 from ..user_space.directory_paging import directory_page
@@ -180,7 +181,7 @@ def _remove_expired_pair(directory_fd, path, now, remaining_bytes):
                 opened = os.fstat(handle.fileno())
                 if _pair_file_version(opened) != _pair_file_version(info):
                     return "changed", 0
-                raw = handle.read(65537)
+                raw = read_at_most(handle, 65537)
                 data = json.loads(raw)
                 current = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
                 if (_pair_file_version(os.fstat(handle.fileno())) != _pair_file_version(opened)

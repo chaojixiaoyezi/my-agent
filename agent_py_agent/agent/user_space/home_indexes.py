@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.bounded_byte_cache import ShardedByteBudgetCache
+from ..common.bounded_read import read_at_most
 from ..common.capacity_profile import derived_cache_budget_bytes
 from ..common.json_io import (
     append_private_jsonl_records_unlocked,
@@ -837,7 +838,7 @@ def publish_workspace_refs(home, *, task_id: str, run_id: str, root: Path, title
                     import os
                     if os.fstat(source.fileno()).st_size > max_bytes:
                         return {"status": "unknown", "code": "CANONICAL_STATE_EXCEEDS_BUDGET"}
-                raw = source.read() if max_bytes is None else source.read(max_bytes)
+                raw = source.read() if max_bytes is None else read_at_most(source, max_bytes)
             state = json.loads(raw)
         except (OSError, ValueError, UnicodeError) as exc:
             return {"status": "unknown", "code": type(exc).__name__}

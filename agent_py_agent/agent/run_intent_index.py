@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 
+from .common.bounded_read import read_at_most
 from .common.json_io import locked_json_path, write_private_text_file_atomic_unlocked
 from .common.nofollow_fs import open_readonly_file_beneath
 from .common.safe_id import safe_id
@@ -30,7 +31,7 @@ def read_locator(facts_dir: Path, *, limit: int):
     try:
         descriptor = open_readonly_file_beneath(path.parent, (path.name,))
         with os.fdopen(descriptor, "rb") as handle:
-            data = handle.read(262145)
+            data = read_at_most(handle, 262145)
         if len(data) > 262144:
             raise ValueError("run intent locator exceeds byte budget")
         payload = json.loads(data)

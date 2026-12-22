@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
+from ..common.bounded_read import read_at_most
 from ..common.json_io import locked_json_path, write_private_json_file_atomic_unlocked
 
 
@@ -54,7 +55,7 @@ class OutboundMessageIndex:
     def _read(self, path: Path) -> list[dict]:
         try:
             with path.open("rb") as stream:
-                raw = stream.read(self.max_shard_bytes + 1)
+                raw = read_at_most(stream, self.max_shard_bytes + 1)
         except FileNotFoundError:
             return []
         if len(raw) > self.max_shard_bytes:

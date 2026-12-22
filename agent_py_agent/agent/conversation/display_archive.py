@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from ..common import hot_json
+from ..common.bounded_read import read_at_most
 from ..common.nofollow_fs import _openat_directory, _supports_dir_fd, open_directory_beneath
 from ..common.sharded_dir_routing import (
     ensure_routing_manifest,
@@ -208,7 +209,7 @@ def _read_json_bounded(path: Path, maximum: int) -> dict:
                 raise ValueError("not regular")
             if metadata.st_nlink == 0:
                 raise FileNotFoundError("archive leaf detached")
-            raw = stream.read(maximum + 1)
+            raw = read_at_most(stream, maximum + 1)
             after = os.fstat(stream.fileno())
             if not stat.S_ISREG(after.st_mode) or after.st_nlink > 1:
                 raise ValueError("not regular")

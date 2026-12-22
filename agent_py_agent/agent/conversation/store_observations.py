@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from ..common.bounded_read import read_at_most
 from ..common.json_io import append_private_jsonl_records_unlocked, locked_json_path
 from ..common.nofollow_fs import (
     file_descriptor_change_ns,
@@ -580,7 +581,7 @@ def _observation_tail_window(path, max_bytes, limit):
                     return [], [{"reason_code": "invalid_ledger_type", "path": str(path)}], True, 0, False
                 start = max(0, before.st_size - max_bytes)
                 handle.seek(start)
-                raw = handle.read(max_bytes)
+                raw = read_at_most(handle, max_bytes)
                 consumed = len(raw)
                 current, current_changed = file_identity_snapshot(path)
                 after = os.fstat(handle.fileno())

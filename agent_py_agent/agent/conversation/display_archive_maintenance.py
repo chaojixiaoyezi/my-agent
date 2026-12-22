@@ -16,6 +16,7 @@ from itertools import islice
 from pathlib import Path
 from threading import RLock
 
+from ..common.bounded_read import read_at_most
 from ..common.nofollow_fs import open_directory_beneath
 from ..common.sharded_dir_routing import (
     clear_legacy_flat_empty_mark,
@@ -116,7 +117,7 @@ def _read(fd, name, limit):
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
             raise ValueError("归档叶形状或大小无效")
-        raw = stream.read(limit + 1)
+        raw = read_at_most(stream, limit + 1)
         after = os.fstat(stream.fileno())
     if len(raw) > limit or _signature(before) != _signature(after):
         raise ValueError("归档叶读取期间变化")

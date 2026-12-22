@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from ..common.bounded_read import read_at_most
+
 # 单个 Skill 文件允许读取的最大字节数上限。
 MAX_SKILL_BYTES = 4 * 1024 * 1024
 # 技能元数据头部允许的最大UTF-8字节数。
@@ -115,7 +117,7 @@ def _has_frontmatter(text: str) -> bool:
 # 函数用途: 有界读取一个明确技能文件。
 def read_skill_text(path: str | Path) -> str:
     with Path(path).open("rb") as stream:
-        raw = stream.read(MAX_SKILL_BYTES + 1)
+        raw = read_at_most(stream, MAX_SKILL_BYTES + 1)
     if len(raw) > MAX_SKILL_BYTES:
         raise ValueError("Skill正文超过安全字节预算")
     return raw.decode("utf-8")

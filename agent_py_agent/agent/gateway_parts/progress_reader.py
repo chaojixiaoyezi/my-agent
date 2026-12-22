@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from ..common import cache_capacity
+from ..common.bounded_read import read_at_most
 from ..common.nofollow_fs import read_tail_snapshot_beneath
 from ..runtime_errors import DataCorruptionError
 from .paths import gateway_chunk_path, gateway_chunk_path_candidates, gateway_paths_from_root
@@ -585,7 +586,7 @@ def read_request_progress_bytes(chunk_path, offset, *, max_bytes):
         handle.seek(0, 2)
         start = offset if 0 <= offset <= handle.tell() else 0
         handle.seek(start)
-        data = handle.read(max_bytes)
+        data = read_at_most(handle, max_bytes)
     boundary = data.rfind(b"\n")
     if boundary < 0:
         return (), start, False

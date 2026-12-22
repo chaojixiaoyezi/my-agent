@@ -5,6 +5,7 @@
 # 模块用途: 按认证身份分派会话、目录、分叉、用户管理及资产投递控制，保持任务、历史、权限和中断边界。
 from __future__ import annotations
 
+from ..common.bounded_read import read_at_most
 from ..conversation.verbose import effective_verbose_level, initial_verbose_settings
 from ..settings.thread_setting_write import raise_if_setting_busy, setting_updater
 
@@ -5524,7 +5525,7 @@ def _tail_json_rows(path: Path, max_bytes: int = 64 * 1024) -> list[dict[str, ob
         with path.open("rb") as handle:
             size = handle.seek(0, 2)
             handle.seek(max(0, size - max_bytes))
-            data = handle.read(max_bytes)
+            data = read_at_most(handle, max_bytes)
     except OSError:
         return []
     text = data.decode("utf-8", "replace")

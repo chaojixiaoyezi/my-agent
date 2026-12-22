@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from ..common.bounded_read import read_at_most
 from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
 from ..local_storage.cold_segment_engine import file_stamp
 
@@ -85,7 +86,7 @@ def _regular(info):
 def _read_json(fd, name, kind):
     descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
     with os.fdopen(descriptor, "rb") as handle:
-        raw = handle.read(_STATE_MAX_BYTES + 1)
+        raw = read_at_most(handle, _STATE_MAX_BYTES + 1)
     if len(raw) > _STATE_MAX_BYTES:
         raise _Keep(kind + "_too_large")
     try:
@@ -422,7 +423,7 @@ def scheduler_busy_run_ids(owner_home):
     except FileNotFoundError:
         return frozenset()
     with os.fdopen(descriptor, "rb") as handle:
-        raw = handle.read((32 << 20) + 1)
+        raw = read_at_most(handle, (32 << 20) + 1)
     if len(raw) > 32 << 20:
         raise ValueError("scheduler_store_too_large")
     store = json.loads(raw)
