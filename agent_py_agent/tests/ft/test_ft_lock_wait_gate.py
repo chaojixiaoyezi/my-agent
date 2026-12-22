@@ -313,6 +313,8 @@ def test_cases_are_unique_and_resolve_to_factories():
         assert callable(_resolve(dotted)), dotted
 
 
+# 150 多个用例各让 128 个线程满载约 6 秒：只在独占整台机器的 slow 步骤里跑，不与别的批次并行，免得把它们拖到超时。
+@pytest.mark.slow
 @pytest.mark.skipif(not _GIL_DISABLED, reason="G1 只在 GIL 关闭的自由线程解释器上判定")
 @pytest.mark.parametrize(("factory", "label"), CASES, ids=[label for _dotted, label in CASES])
 def test_throughput_at_128_threads_holds_against_16_threads(factory, label):
