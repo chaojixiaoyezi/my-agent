@@ -958,7 +958,7 @@ _WALL_CLOCK_STOP_REASONS = {
 # 函数用途: 生成与协议匹配的收口 SSE 帧。
 def _synthetic_terminal_lines(protocol: str, stop_reason: str, responses_partial_text: list[str]) -> Iterator[str]:
     if protocol == "anthropic_compatible":
-        yield hot_json.dumps({"type": "message_delta", "delta": {"stop_reason": stop_reason}})
+        yield hot_json.dumps({"type": "message_delta", "delta": {"stop_reason": stop_reason}}, compact=True)
         yield '{"type":"message_stop"}'
         return
     if protocol == "openai_responses":
@@ -971,9 +971,9 @@ def _synthetic_terminal_lines(protocol: str, stop_reason: str, responses_partial
                 },
             })
         yield hot_json.dumps({"type": "response.incomplete", "response": {
-            "status": "incomplete", "incomplete_details": {"reason": stop_reason}, "output": []}})
+            "status": "incomplete", "incomplete_details": {"reason": stop_reason}, "output": []}}, compact=True)
         return
-    yield hot_json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": stop_reason}]})
+    yield hot_json.dumps({"choices": [{"index": 0, "delta": {}, "finish_reason": stop_reason}]}, compact=True)
     yield "[DONE]"
 
 

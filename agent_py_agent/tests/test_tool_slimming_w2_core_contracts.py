@@ -329,15 +329,15 @@ def test_pre_effect_refusals_do_not_stall(
             return res, row
 
         # 1. edit_file: pre-write read OSError, persona approval refusal, and persona rule refusal -> not_started.
-        real_read_bytes = Path.read_bytes
+        real_open = Path.open
 
-        def fail_editable_read(self: Path) -> bytes:
+        def fail_editable_read(self: Path, *args, **kwargs):
             if self == editable:
                 raise OSError(errno.EIO, "simulated I/O error during pre-edit read")
-            return real_read_bytes(self)
+            return real_open(self, *args, **kwargs)
 
         with monkeypatch.context() as mp:
-            mp.setattr(Path, "read_bytes", fail_editable_read)
+            mp.setattr(Path, "open", fail_editable_read)
             res_read_err, op_read_err = run_op(
                 "edit_file",
                 {"path": "module.py", "old_string": "False", "new_string": "True"},
