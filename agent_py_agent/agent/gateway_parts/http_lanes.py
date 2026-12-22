@@ -350,7 +350,7 @@ class _ReadinessShard:
 
     def retire_ticket(self, key):
         with self._lock:
-            self.queued.pop(key, None)
+            return self.queued.pop(key)
 
     # LLM: S5-5：排队票据到期时由选择器线程领取过期权，出队等待与过期事件只在领取成功时记一次。
     # 函数用途: 处理到期的预读连接与排队票据，返回距下一个截止的秒数。
@@ -639,7 +639,8 @@ class HTTPLaneRouter:
                 raise
             return
         key = shard.track_ticket(ticket)
-        ticket.future.add_done_callback(partial(self._ticket_finished, ticket, slots, shard, key))
+        # 完成后的 Future 仍留着回调；回调只带序号，不与持有它的票据连成只有循环回收才能放掉的环。
+        ticket.future.add_done_callback(partial(self._ticket_finished, slots, shard, key))
         ticket._ready.set()
 
     # LLM: S5-5：出队即记排队时长（开工或过期各一次，过期另计事件），之后才进入原处理器。
@@ -710,14 +711,14 @@ class HTTPLaneRouter:
         future.add_done_callback(lambda finished: slots.release())
         return future
 
-    def _ticket_finished(self, ticket, slots, shard, key, future):
+    def _ticket_finished(self, slots, shard, key, future):
+        ticket = shard.retire_ticket(key)
         try:
             if future.cancelled():
                 ticket.executor._work_queue.discard(future)
                 ticket.close_once(self.server)
             ticket.mark_done()
         finally:
-            shard.retire_ticket(key)
             self.release_lane(ticket.lane, slots)
 
     def _stop_admission(self):
