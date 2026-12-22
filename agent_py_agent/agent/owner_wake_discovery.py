@@ -4489,6 +4489,9 @@ def _project_task_ledger_terminal(
             return False
         if link.status == "interrupted":
             return True  # 用户可恢复中断不是取消任务。
+        ledger = owner_home / "data" / "scheduler" / "store.json"
+        if ledger.is_file() and task_id in json.loads(ledger.read_text(encoding="utf-8"))["runs"]:
+            return True  # 重启收回了执行权的定时轮次还在调度账里：由调度重新领取并收口，不能当成取消。
         try:
             goal = (
                 store.goals.load(link.thread_id, task_id=task_id)

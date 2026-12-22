@@ -1950,6 +1950,27 @@ class RuntimeRepository(
             )
             return {**result, "status": "recovered" if result.get("recovered") else "blocked", **diagnostics}
 
+    # LLM: 调用方已证实原进程死亡。声明只读的脚本除自身输出外不改任何东西，被打断等同失败、没有外部效果
+    #   （与 classify_started_failure 的 declared_read_only 同口径）；其它启动过又没有回执的操作原样保留为未知。
+    # 函数用途: 结清一轮里被打断的只读脚本，返回本轮全部有回执的操作，供原轮续跑核对。
+    def finished_round_operations(self, run_id: str, *, interrupted_read_only: str = "") -> dict[str, dict[str, str]]:
+        now = time.time()
+        receipt = json.dumps({"ok": False, "handler_executed": True, "effect_outcome": "failed"})
+        with self.transaction() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if interrupted_read_only:
+                conn.execute(
+                    "UPDATE tool_operations SET status=?, settled_at=?, updated_at=?, "
+                    "outcome_json=json_set(outcome_json,'$.result',json(?),'$.unknown_reason','') "
+                    "WHERE operation_type=? AND status IN (?,?) AND handler_started_at>0 "
+                    "AND agent_run_id IN (SELECT agent_run_id FROM agent_runs WHERE run_id=?)",
+                    (OP_FAILED, now, now, receipt, interrupted_read_only, OP_EXECUTING, OP_UNKNOWN, run_id))
+            rows = conn.execute(
+                "SELECT o.operation_id, o.operation_type, o.status FROM tool_operations o "
+                "JOIN agent_runs r ON r.agent_run_id=o.agent_run_id "
+                "WHERE r.run_id=? AND o.status IN (?,?) AND o.settled_at>0", (run_id, OP_SUCCEEDED, OP_FAILED)).fetchall()
+        return {row["operation_id"]: {"status": row["status"], "operation_type": row["operation_type"]} for row in rows}
+
     # LLM: RuntimeDB 换代修复仅信 current 指针，按原 UNKNOWN/DIRTY 路径清理非 current；无候选先只读返回，不能用年龄或模型文字授予执行权。
     # This upgrade repair trusts only the current_attempt pointer, never PID age or model
     # prose. A non-current pending/running row has no execution authority and must use the same
@@ -3055,6 +3076,10 @@ class RuntimeRepository(
                 meta["takeover_generation"] = generation
             if recovered_from:
                 meta["recovered_from_attempt_id"] = recovered_from
+                if invocation_source in BACKGROUND_INVOCATION_SOURCES:
+                    # 同一轮被打断后重来：原样重复的调用取回上一次的回执，不再执行一遍。
+                    previous = _json_object(latest_attempt["metadata_json"])
+                    meta["restart_predecessors"] = [*previous.get("restart_predecessors", []), recovered_from]
             if restart_predecessor:
                 current, bound = restart_predecessor
                 if (invocation_source != "gateway" or old_attempt_id != current

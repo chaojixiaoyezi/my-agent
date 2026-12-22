@@ -64,7 +64,7 @@ def test_one_notice_owner_across_restart_scan_and_watchdog(tmp_path, owner, inci
     agent.scheduler_service.round_supervision._flush(now+1)
     assert len(agent.delivery_service.sent) == 1
     text = agent.delivery_service.sent[0]
-    assert {'stall': '补跑一次', 'cancel': '已发生', 'wake': '无法读取唤醒记录'}[incident] in text and '/schedule' not in text
+    assert {'stall': '补跑一次', 'cancel': '重做一次', 'wake': '无法读取唤醒记录'}[incident] in text and '/schedule' not in text
     if incident == 'wake':
         assert '系统会继续检查' in text and '已停止这一轮' not in text
     assert repo.get_job(job['job_id'])['attention']['notices'] == []

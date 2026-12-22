@@ -2419,7 +2419,7 @@ def _run_params(
         ):
             effect_policy = "read_only"
     carried_tool_calls = _active_turn_carry_records(
-        task_attributes, _background_active_turn_tool_calls(request, resolved_goal_context),
+        task_attributes, _background_active_turn_tool_calls(request, resolved_goal_context, scheduled),
     )
     _extend_background_slice_tool_budget(task_attributes, len(carried_tool_calls))
     return RunParams(
@@ -2522,10 +2522,13 @@ def _business_context_from_wake(agent, thread_id: str, request: BackgroundRunReq
 def _background_active_turn_tool_calls(
     request: BackgroundRunRequest,
     context: GoalRuntimeContext,
+    scheduled: dict | None = None,
 ) -> object:
     from ..memory_archive.compact_tool_output_refs import CarriedToolCallRead
 
-    if not _is_active_turn_lifecycle_continuation(request, context.task_objective):
+    # 被重启打断、由同一唤醒再次领取的定时轮次：上一次已经做过的工具同样交给模型，它才不会再做一遍。
+    resumed = (scheduled is not None and request.reason == "scheduled_job_due" and scheduled["claim_epoch"] > 1)
+    if not resumed and not _is_active_turn_lifecycle_continuation(request, context.task_objective):
         return CarriedToolCallRead()
     task_id = str(request.task_id or "").strip()
     task_path = str(context.task_path or "").strip()
@@ -2533,7 +2536,7 @@ def _background_active_turn_tool_calls(
         return CarriedToolCallRead()
     task_root = Path(task_path).expanduser().resolve(strict=False)
     try:
-        active_turn_request_ids = _background_active_turn_request_ids(request)
+        active_turn_request_ids = (task_id,) if resumed else _background_active_turn_request_ids(request)
         if not active_turn_request_ids:
             return _legacy_task_carry(task_root, task_id)
         return _request_scoped_carry(task_root, active_turn_request_ids)

@@ -82,5 +82,6 @@ def test_queued_legacy_notice_gives_chat_choices_on_delivery(tmp_path, owner):
     repo.update_job_attention(job['job_id'], old_notice, now=now)
     flush_attention(agent, job['job_id'], now=now)
     delivered, = agent.delivery_service.sent
-    assert 'pending-old-round' in delivered and '请回复「已发生」「未发生」或「重做一次」' in delivered
+    assert 'pending-old-round' in delivered and '你不用回复；想再做一次可以说「重做一次」' in delivered
+    assert '已发生' not in delivered
     assert '/schedule' not in delivered

@@ -13,6 +13,7 @@ import sys
 import time
 from collections import OrderedDict
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -634,6 +635,8 @@ def test_dead_runner_history_proves_parent_terminal_once_task_is_closed(tmp_path
     claim = agent.scheduler_service.claim_wake(signal, lease_seconds=1, now=now).claim
     assert claim is not None
     repo.mark_run_running(claim.run_id, claim.claim_id, now=now)
+    # 执行账没有了，证明不了这一轮没做过事：结果只能算未知。
+    Path(agent.subagents.runtime_db.db_path).unlink()
     monkeypatch.setattr(repository, "_process_state", lambda _pid: "dead")
     assert repo.recover_interrupted_executions(now=now + 2) == [claim.run_id]
     terminal = repo.effect_run(claim.run_id)

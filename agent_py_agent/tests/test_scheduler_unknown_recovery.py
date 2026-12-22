@@ -87,6 +87,7 @@ def test_dead_runner_is_cleared_then_reclaimed_with_one_new_epoch(tmp_path, monk
     replacement = repo.claim_run(run_id, lease_seconds=10, now=1_007.0)
     assert replacement is not None
     assert replacement["claim_epoch"] == first["claim_epoch"] + 1
+    monkeypatch.setattr(repository_module, "_process_state", lambda _pid: "alive")
     assert repo.claim_run(run_id, lease_seconds=10, now=1_008.0) is None
     assert repo.heartbeat_run(run_id, str(first["claim_id"]), lease_seconds=10, now=1_009) is False
     with pytest.raises(SchedulerConflictError):
@@ -98,7 +99,7 @@ def test_dead_runner_is_cleared_then_reclaimed_with_one_new_epoch(tmp_path, monk
     assert repo.get_active_run(run_id) == replacement
 
 
-# 函数用途: 已 mark running 的 run 执行者死亡后落 unknown 终态，不重新排队、不能再领取（SLP-2B 接线前不自动重跑）。
+# 函数用途: 没有执行账可核对时，已 mark running 的 run 执行者死亡后落 unknown 终态；领取入口自己不下结论，留给恢复阶段。
 @pytest.mark.parametrize("entry", ["recover", "claim"])
 def test_dead_runner_after_running_becomes_unknown_not_requeued(tmp_path, monkeypatch, entry) -> None:
     repo = _repository(tmp_path)
@@ -108,10 +109,10 @@ def test_dead_runner_after_running_becomes_unknown_not_requeued(tmp_path, monkey
     _force_crash_state(repo, run_id, pid=71)
     monkeypatch.setattr(repository_module, "_process_state", lambda _pid: "dead")
 
-    if entry == "recover":
-        assert repo.recover_interrupted_executions(now=1_006.0) == [run_id]
-    else:
+    if entry == "claim":
         assert repo.claim_run(run_id, lease_seconds=10, now=1_006.0) is None
+        assert repo.get_active_run(run_id)["status"] == "running"
+    assert repo.recover_interrupted_executions(now=1_006.0) == [run_id]
     assert repo.get_active_run(run_id) is None, "unknown 是终态"
     assert repo.claim_run(run_id, lease_seconds=10, now=1_007.0) is None
     store = json.loads(repo.store_path.read_text(encoding="utf-8"))

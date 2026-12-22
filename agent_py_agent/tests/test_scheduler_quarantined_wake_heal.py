@@ -176,7 +176,8 @@ def test_quarantined_claim_keeps_started_round_unknown_and_closes_unstarted_roun
     with monkeypatch.context() as expired:
         expired.setattr(scheduler_repository, "_process_state", lambda _pid: "dead")
         service.enqueue_ready_runs(now=1022)
-    _assert_settled(case, run["run_id"], status="unknown", code="SCHEDULER_RUNNER_DIED")
+    # 进程没了、什么都没启动过：这一轮先回队列，再因唤醒已隔离收口。
+    _assert_settled(case, run["run_id"], status="unknown")
     assert repo.claim_run(run["run_id"], lease_seconds=10, now=1023) is None
 
     due = repo.get_job(case.job_id)["next_run_at"]

@@ -58,6 +58,7 @@ from ..common.nofollow_fs import (
 from ..common.process_identity import linux_process_exited
 from ..io.projection_read_error import ProjectionReadUnavailableError
 from ..local_storage.owner_read_index import OwnerReadIndex
+from ..local_storage.tool_operations import tool_operation_host_id
 from ..runtime_errors import RecoverableRuntimeError, runtime_error_report
 from ..user_space.owner_quota import (
     OwnerQuotaAdmission,
@@ -1942,11 +1943,7 @@ class _SchedulerRunOperations:
             fresh_queued = resolved is run and run["status"] == "queued"
             if resolved is not run:
                 if resolved["status"] == "unknown":
-                    from .recovery import settle_dead_run
-
-                    terminal = settle_dead_run(self, store, run, current=current)
-                    self._write_store_unlocked(store, admission, history_records=[terminal])
-                    return None
+                    return None  # 已开工的轮次先由恢复阶段核对执行账：能重来就回队列，再按同一唤醒领取。
                 run = resolved
                 store["runs"][run_id] = run
                 # 已确认未开工且旧 runner 死亡，先提交 queued，再产生新领取 epoch。
@@ -1970,6 +1967,7 @@ class _SchedulerRunOperations:
                 # runner_start_time 是跨平台启动指纹字符串(schedstart 统一口径), 不可读时 None。
                 "runner_pid": os.getpid(),
                 "runner_start_time": process_start_time(os.getpid()),
+                "runner_host": tool_operation_host_id(),
                 "updated_at": current,
             }
             store["runs"][run_id] = claimed
@@ -6179,7 +6177,8 @@ def _resolve_expired_claim(
 ) -> dict[str, object] | None:
     if run["status"] not in {"claimed", "running"}:
         return run
-    if float(run.get("claim_expires_at") or 0.0) > current:
+    # 租约没到期时只认本机的死亡证明：本机写下的领取、进程已确证不在，就不必再等；别处写下的仍等租约。
+    if float(run.get("claim_expires_at") or 0.0) > current and run.get("runner_host") != tool_operation_host_id():
         return None
     if _runner_liveness(run) != "dead":
         return None

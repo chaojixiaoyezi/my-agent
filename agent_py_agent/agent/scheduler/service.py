@@ -412,6 +412,12 @@ class SchedulerService:
                 error_message=f"定时任务绑定无法确认（{type(exc).__name__}）", now=now,
             )
             return SchedulerWakeClaimResult("stale" if terminal is not None else "busy")
+        if (terminal_status == "done" and not pending_delivery and claimed["claim_epoch"] > 1
+                and not claimed.get("delivery_status") and (claimed.get("use_llm", True) or claimed.get("execution_target"))):
+            # 任务已记完成，答复却既没存下也没送出：上一个进程停在两步之间。重新打开原任务，把这一轮答完。
+            self.conversation_store.tasks.update_status({
+                "task_id": run_id, "status": "active", "expected_status": task_status, "now": now})
+            terminal_status = None
         if terminal_status and not pending_delivery:
             terminal = self.finish(
                 claim, status=terminal_status,

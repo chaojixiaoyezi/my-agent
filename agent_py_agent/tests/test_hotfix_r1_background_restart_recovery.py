@@ -162,15 +162,21 @@ def test_exited_predecessor_restores_exact_runtime_and_scheduler_generation(tmp_
     assert repo.get_attempt(retry["attempt_id"])["status"] == "running"
 
 
-def test_unplanned_dead_runner_stays_unknown_in_both_ledgers(tmp_path):
-    agent, _marker, store, scheduler, repo, ref = _exited_predecessor(tmp_path)
+@pytest.mark.parametrize("unsettled", (False, True))
+def test_unplanned_dead_runner_runs_again_unless_an_effect_is_open(tmp_path, unsettled):
+    agent, _marker, store, scheduler, repo, ref = _exited_predecessor(tmp_path, late_mutation=unsettled)
     authority, predecessor = ref["runtime_authority"], ref["scheduler_claim"]
     assert recover_background_handoff(agent, None)["recovered"] == []
     assert repo.recover_stale_attempts() == [authority["agent_run_id"]]
     assert repo.get_attempt(authority["attempt_id"])["status"] == "unknown"
     assert scheduler.recover_interrupted_executions(now=1062) == [predecessor["run_id"]]
-    assert scheduler.history()[0][0]["status"] == "unknown"
     assert store.wakes.pending_one(ref["pending_wake"]) is not None
+    if unsettled:
+        assert scheduler.history()[0][0]["status"] == "unknown"
+        return
+    assert scheduler.get_active_run(predecessor["run_id"])["status"] == "queued" and not scheduler.history()[0]
+    assert repo.get_attempt(authority["attempt_id"])["status"] == "recovered"
+    assert repo.create_attempt(authority["agent_run_id"], invocation_source="background_main_agent")
 
 
 def test_thread_wake_without_root_task_recovers_its_exact_attempt(tmp_path):

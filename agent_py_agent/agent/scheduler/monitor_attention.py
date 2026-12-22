@@ -44,6 +44,8 @@ PARTIAL_RESULT_CODE = 'WORKFLOW_BATCH_PARTIAL_FAILURE'
 # 调度恢复给"执行者进程已死亡"的轮次记的收口码（recovery.settle_dead_run）：这一轮被打断，结果未确认。
 RUNNER_DIED_CODE = 'SCHEDULER_RUNNER_DIED'
 WAKE_QUARANTINED_CODE = 'SCHEDULER_WAKE_QUARANTINED'
+# 重启打断的轮次按已做完的部分结束时的收口原因：正文已写清做了什么，只告诉创建人一句，不计失败、不改后续轮次。
+ROUND_CUT_OFF_REASON = 'round_cut_off_by_restart'
 # 网关正常停止（SIGTERM、重启、部署）时本轮目标已开工被中断、回到队列；重新领取时不重跑，按此码收口：结果未确认。
 STOP_INTERRUPTED_CODE = 'SCHEDULED_TASK_INTERRUPTED'
 # 已请求停止、但执行进程/工具的退出在停止重试退避到上限后仍无法确认的轮次：调度自行结清（dispatch.settle_unconfirmed_cancellation），
@@ -454,7 +456,7 @@ def stall_decision_text(escalations, uncertain, shared=()):
                      '（我会检查原因，尝试其他办法）或「暂停这个监控」。')
     if uncertain:
         parts.append('、'.join(uncertain) + '的这一轮停滞，系统已停止这一轮。部分操作可能已经发生，例如消息可能已经发出。'
-                     '为避免重复，系统没有自动重跑。请回复「补跑一次」（开始新一轮）或「不用」。')
+                     '为避免重复，系统没有自动重跑。你不用回复；想再跑一轮可以说「补跑一次」。')
     return '\n'.join(parts)
 
 
@@ -509,6 +511,10 @@ def uncertain_overflow_text(job) -> str:
             f"（待裁决列表最多保留最近 {UNCERTAIN_MAX_ENTRIES} 轮，更早记录保存在执行历史中）。")
 
 
+# 结果未确认时只说清发生了什么、想做什么可以说；没人回复也照常往下走。
+_REDO_IF_WANTED = '。你不用回复；想再做一次可以说「重做一次」。'
+
+
 def notice_display_text(item):
     """旧 outbox 保存了完整文案。仅替换旧版固定操作提示，保留原轮事实和投递身份。"""
     import re
@@ -516,7 +522,7 @@ def notice_display_text(item):
     text = item['text']
     if item['event'] == 'uncertain':
         text = re.sub(r'。请决定：/schedule settle [^ ]+ done（已发生）\| not_done（未发生）\| redo（重做一次）。',
-                      '。请回复「已发生」「未发生」或「重做一次」。', text)
+                      _REDO_IF_WANTED, text).replace('。请回复「已发生」「未发生」或「重做一次」。', _REDO_IF_WANTED)
         text = re.sub(r'请让助手补声明：scripts update script_id=[^ ]+ effects=\.\.\.', '可以让我核对并补充声明', text)
     elif item['event'] == 'first_failure' and '。查看详情：/schedule history ' in text:
         text = text.partition('。查看详情：/schedule history ')[0].replace('（次数见 /status）', '')
@@ -530,9 +536,9 @@ def _uncertain_text(job, item, facts, run, *, overflow: int = 0) -> str:
     target = item.get('workflow_run_id') or item.get('scheduler_run_id')
     before, after = _INTERRUPTION_CAUSES.get(str(run.get('error_code') or ''), ('', ''))
     text = (f"监控「{monitor_name(job)}」{clock_text(item['at'])} {before}这一轮{after}结果未确认（运行 {target}）。"
-            f"原因：{_short_cause(run, facts, 120, uncertain=True)}。可能已经产生外部效果，"
-            "系统不会自动重做，后续轮次照常执行。请回复「已发生」「未发生」或「重做一次」。"
-            f"我会替你处理（监控编号 {job['job_id']}，助手调用 schedule 的 settle）。")
+            f"原因：{_short_cause(run, facts, 120, uncertain=True)}。可能已经产生外部效果，系统不会自动重做"
+            f"{'' if (job.get('schedule') or {}).get('kind') == 'at' else '，后续轮次照常执行'}{_REDO_IF_WANTED}"
+            f"（监控编号 {job['job_id']}，助手调用 schedule 的 settle）")
     script_id = str(facts.get('script_id') or '')
     if facts.get('script_effects') in ('', 'undeclared') and script_id:
         text += f" 脚本 {script_id} 还没声明副作用，可以让我核对并补充声明。"
@@ -621,7 +627,10 @@ def apply_attention(job: dict, run: dict, *, now: float, frozen_notice_ids=(), r
         if status == 'done' and run.get('makeup_for'):
             healed['last_makeup'] = {'run_id': run['run_id'], 'for': run['makeup_for'], 'status': status, 'at': now}
         attention['self_heal'] = {**healed, 'consecutive': 0}
-    if status == 'done':
+    if delivery_reason == ROUND_CUT_OFF_REASON:
+        notices.append(_notice('cut_off', run['run_id'],
+            f"监控「{monitor_name(job)}」{clock_text(run['started_at'])} 这一轮：{run['response']}。", now))
+    elif status == 'done':
         if episode and policy['notify_on_recovery'] and not prior_stall and not run.get('makeup_for'):
             tell('recovered', episode.get('cause_key', ''),
                  f"监控「{monitor_name(job)}」已恢复正常（此前同一原因失败 {episode.get('count', 0)} 次，自 {clock_text(episode.get('since', now))} 起）。")
