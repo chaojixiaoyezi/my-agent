@@ -18,13 +18,21 @@ from agent_py_agent.agent.concurrency.daemon_executor import DurableDaemonThread
 from agent_py_agent.agent.scheduler.monitor_pool import MonitorPool
 
 
-# 函数用途: 同时提交 count 个互相等待的作业，屏障保证池真的长到 count 个线程，再一起放行。
-def _burst(submit, count):
-    barrier = threading.Barrier(count + 1)
-    futures = [submit(lambda: barrier.wait(10)) for _ in range(count)]
+# 函数用途: 同时提交 count 个互相等待的作业，在它们都占着线程时核对池真的长到 count 个线程，再一起放行。
+def _burst(submit, count, executor):
+    barrier, release = threading.Barrier(count + 1), threading.Event()
+
+    def job():
+        barrier.wait(10)
+        assert release.wait(10)
+
+    futures = [submit(job) for _ in range(count)]
     barrier.wait(10)
+    grown = len(executor._threads)
+    release.set()
     for future in futures:
         future.result(10)
+    assert grown == count
 
 
 # 函数用途: 等池的线程数降到 limit 以内，返回最后看到的线程数。
@@ -37,15 +45,14 @@ def _settle(executor, limit, timeout=10.0):
 
 def test_every_idle_worker_retires_after_a_burst():
     with DurableDaemonThreadPoolExecutor(max_workers=8, idle_timeout_seconds=0.05) as executor:
-        _burst(executor.submit, 8)
-        assert len(executor._threads) == 8
+        _burst(executor.submit, 8, executor)
         assert _settle(executor, 0) == 0
         assert executor.submit(threading.get_ident).result(10)
 
 
 def test_light_traffic_keeps_one_worker_and_lets_the_others_retire():
     with DurableDaemonThreadPoolExecutor(max_workers=8, idle_timeout_seconds=0.5) as executor:
-        _burst(executor.submit, 8)
+        _burst(executor.submit, 8, executor)
         # 间隔远小于空闲期限。先进先出地唤醒会让 8 个线程轮流接活，谁也等不到到期。
         until = time.monotonic() + 10.0
         while len(executor._threads) > 1 and time.monotonic() < until:
@@ -64,7 +71,7 @@ def test_monitor_pool_threads_retire_after_a_burst(monkeypatch, tmp_path):
         return pool.submit(tmp_path, name, name, job)
 
     try:
-        _burst(submit, 6)
+        _burst(submit, 6, pool._executor)
         assert _settle(pool._executor, 0) == 0
         assert submit(lambda: "ran").result(10) == "ran"
     finally:
