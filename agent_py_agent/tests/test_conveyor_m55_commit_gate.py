@@ -110,6 +110,9 @@ def test_cold_managed_dispatch_refuses_retirement_at_saved_watermark(managed_hos
 
 
 def test_c128_commit_gate(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.conversation import background_shutdown as shutdown
     path = tmp_path / "maintenance.sqlite3"
     workers = 128
     preadmitted = 8
@@ -123,6 +126,11 @@ def test_c128_commit_gate(tmp_path, monkeypatch):
     start = threading.Barrier(workers + 1, timeout=15)
     writers = threading.Barrier(preadmitted + 1, timeout=15)
     intent, release, leased = threading.Event(), threading.Event(), threading.Event()
+    settled = threading.Event()
+    now = shutdown.time.monotonic()
+    # g2 在原 2 秒内仍有 7 个 SQLite 提交；本用例检查提交与暂停的顺序，不计机器耗时。
+    monkeypatch.setattr(shutdown, "time", SimpleNamespace(monotonic=lambda: now, sleep=lambda _: settled.wait()))
+
     observe = control.blockers
 
     def blockers():
@@ -169,12 +177,15 @@ def test_c128_commit_gate(tmp_path, monkeypatch):
         writers.wait()
         draining = coordinator.submit(drain)
         try:
-            assert intent.wait(5)
-            assert not leased.is_set()
+            try:
+                assert intent.wait(5)
+                assert not leased.is_set()
+            finally:
+                release.set()
+            outcomes = [future.result(timeout=10) for future in futures]
         finally:
-            release.set()
+            settled.set()
         assert draining.result(timeout=10) == []
-        outcomes = [future.result(timeout=10) for future in futures]
 
     assert all(outcome is None for outcome in outcomes[:preadmitted])
     assert outcomes[preadmitted:] == [(f"owner-{i}", (i + 100, 9000 + i)) for i in range(preadmitted, workers)]
