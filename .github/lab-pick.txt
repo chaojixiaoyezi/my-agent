@@ -1,0 +1,8 @@
+test_plugin_environment_process.py
+test_plugin_enable.py
+test_plugin_update.py
+test_fc3_card_browser_http.py
+test_plugin_registry.py
+test_plugin_removal.py
+test_hotfix_r2_background_model_interrupt.py
+test_fc3_card_browser_http.py
