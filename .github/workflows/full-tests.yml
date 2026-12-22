@@ -72,6 +72,13 @@ jobs:
             echo "$1=$RUNNER_TEMP/export-$2" >> "$GITHUB_ENV"
           done
 
+      - name: Keep test files in memory
+        if: matrix.shard != 'acceptance'
+        # runner 的磁盘偶尔一次写要等 100–170 毫秒（12-22 线上实测 3,600 次落盘，中位 0.2 毫秒），会把产品里几十毫秒的
+        # 小片时间预算一次用光，好好的用例就误红。没有用例验证断电，测试文件放内存盘不改变任何断言。
+        # 验收机不放：那里的 SLO 用例要量真实磁盘上的耗时。
+        run: sudo mount -t tmpfs -o size=11g,mode=1777 tmpfs /tmp
+
       - name: Run all tests
         if: matrix.shard != 'acceptance'
         # slow 测试有专门步骤（300s 限时）；这里排除，避免压力测试在 120s 限时下双跑超时
