@@ -11,9 +11,13 @@ from agent_py_agent.agent.gateway_parts import owner_retention as retire
 from agent_py_agent.agent.owner_scoped_pool import ActiveOwnerRegistry
 from agent_py_agent.agent.scheduler import active_run_closeout as arc
 from agent_py_agent.cli import gateway_loops
+from agent_py_agent.tests.support.slice_clock import product_clock  # noqa: F401
 from agent_py_agent.tests.test_m1_post_storm_idle_r5 import _identity, _seed
 from agent_py_agent.tests.test_m1_post_storm_idle_r7 import _release, _world
 from agent_py_agent.tests.test_scheduler_service import _create
+
+# 每拍的一秒和退场核验的片限都按逻辑钟计；慢机器上一片没做完不是这里要问的。
+pytestmark = pytest.mark.usefixtures("product_clock")
 
 
 def _slice(agent, now):
@@ -22,7 +26,7 @@ def _slice(agent, now):
         service.prepare_tick_slice(now=now, deadline=time.monotonic() + 1, limit=16, direct_history=True)
         future = service.round_supervision.future
         if future is not None:
-            future.result(timeout=10)
+            future.result()
         elif not service.tick_slice_pending():
             return
     pytest.fail('scheduler did not finish a complete slice')

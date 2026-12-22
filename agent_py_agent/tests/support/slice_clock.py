@@ -1,8 +1,11 @@
 """测试用的逻辑钟。只换指定模块看到的 time，不动全局 time：同进程别的线程、第三方库和标准库的等待都不受影响。"""
 from __future__ import annotations
 
+import sys
 import time
 from types import SimpleNamespace
+
+import pytest
 
 
 def module_clock(monkeypatch, *modules, **functions):
@@ -19,3 +22,24 @@ def slice_clock(monkeypatch, *modules):
     clock = module_clock(monkeypatch, *modules, now=time.monotonic(),
                          monotonic=lambda: clock.now, monotonic_ns=lambda: int(clock.now * 1e9))
     return clock
+
+
+@pytest.fixture
+def product_clock(monkeypatch):
+    """期限要穿过很多产品模块时用：本仓代码（含用例里才导入的模块）看到的 time.monotonic 都是 clock.now，用例推进它才走。
+
+    标准库和第三方库照旧看真实时间，事件和条件变量的等待也是真的等。夹具结束后，已经拿走这个函数的模块自动回到真实时间。
+    """
+    real = time.monotonic
+    clock = SimpleNamespace(now=real(), active=True)
+
+    def monotonic():
+        ours = clock.active and sys._getframe(1).f_globals.get("__name__", "").startswith("agent_py_agent.")
+        return clock.now if ours else real()
+
+    monkeypatch.setattr(time, "monotonic", monotonic)
+    for name, module in list(sys.modules.items()):
+        if name.startswith("agent_py_agent.") and name != __name__ and getattr(module, "monotonic", None) is real:
+            monkeypatch.setattr(module, "monotonic", monotonic)
+    yield clock
+    clock.active = False
