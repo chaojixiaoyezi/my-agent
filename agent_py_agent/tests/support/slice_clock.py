@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -22,6 +23,16 @@ def slice_clock(monkeypatch, *modules):
     clock = module_clock(monkeypatch, *modules, now=time.monotonic(),
                          monotonic=lambda: clock.now, monotonic_ns=lambda: int(clock.now * 1e9))
     return clock
+
+
+def hang_past_deadline(clock, seconds):
+    """假供应商用：这次请求的期限到点，然后一直挂着，直到宿主放弃它并中断本线程；它迟到的结果不该再被采用。"""
+    from agent_py_agent.agent.concurrency.interrupt import register_interrupt_callback
+
+    cut = threading.Event()
+    with register_interrupt_callback(cut.set):
+        clock.now += seconds
+        cut.wait()
 
 
 @pytest.fixture

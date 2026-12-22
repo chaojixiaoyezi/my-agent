@@ -81,7 +81,7 @@ from agent_py_agent.tests._tool_runtime_harness import (
     make_test_runtime_policy,
     runtime_snapshot_for_model_specs,
 )
-from agent_py_agent.tests.support.slice_clock import slice_clock
+from agent_py_agent.tests.support.slice_clock import hang_past_deadline, slice_clock
 
 # 供应商超时预算（与产品默认值无关）。按逻辑钟计：只有剧本里的「挂起」一枪把它走完，正常那几枪再慢也不会被误判超时。
 _TINY_REQUEST_TIMEOUT = 0.02
@@ -206,8 +206,7 @@ class _ScriptedBackend:
             self.entries.append(self._fingerprint())
         step = self.script[min(self.calls, len(self.script)) - 1]
         if step == "TIMEOUT":
-            tool_model_generation.time.now += _TINY_REQUEST_TIMEOUT  # 期限到点，迟到的结果不再采用
-            time.sleep(0.5)
+            hang_past_deadline(tool_model_generation.time, _TINY_REQUEST_TIMEOUT)
             return ModelResponse(text="", backend=self.name)
         if isinstance(step, tuple):
             kind = step[0]

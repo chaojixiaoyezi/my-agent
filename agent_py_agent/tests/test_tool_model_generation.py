@@ -33,6 +33,7 @@ from agent_py_agent.agent.backends.errors import ProviderContextWindowError, Pro
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.tooling.content_transport_policy import RECOVERY_WRITE_CHUNK_CHARS
 from agent_py_agent.tests._tool_runtime_harness import make_test_protocol_snapshot
+from agent_py_agent.tests.support.slice_clock import slice_clock
 
 
 # LLM: The wall guard runs each model call as one work item on the reusable model pool. Record the exact items it
@@ -46,6 +47,19 @@ def _capture_model_work_items(monkeypatch) -> list:
 
     monkeypatch.setattr(generation_module, "MODEL_CALL_POOL", SimpleNamespace(prepare=prepare))
     return handles
+
+
+# LLM: 请求期限走逻辑时间：请求真的卡进后端（或真的到了假服务）那一刻才到期，机器再慢也不会在开工之前到期。
+#   中断后的收尾等待放到用例超时之外：调用能返回，只能是因为中断真的结束了工位，不是等待自己到点。
+# 函数用途: 返回“让这一次请求到期”的动作。
+def _expire_request_on_demand(monkeypatch, request_timeout):
+    clock = slice_clock(monkeypatch, generation_module)
+    monkeypatch.setattr(generation_module, "_MODEL_INTERRUPT_DRAIN_SECONDS", 600.0)
+
+    def expire():
+        clock.now += request_timeout
+
+    return expire
 
 
 # LLM: 仅在原等待入口制造队列交错；不调用真实服务商，不替换中断事实判断。
@@ -248,7 +262,8 @@ class _SubmissionInspectingBackend:
 class _InterruptibleBlockingBackend:
     name = "interruptible-blocking-test-backend"
 
-    def __init__(self) -> None:
+    def __init__(self, on_blocked=lambda: None) -> None:
+        self.on_blocked = on_blocked
         self.entered = threading.Event()
         self.closed = threading.Event()
         self.worker_thread: threading.Thread | None = None
@@ -270,7 +285,8 @@ class _InterruptibleBlockingBackend:
         self.closed_events.append(closed)
         with register_interrupt_callback(closed.set):
             self.entered.set()
-            closed.wait(timeout=5)
+            self.on_blocked()
+            closed.wait()
             if is_interrupted():
                 raise InterruptedError("模型传输已关闭")
         return ModelResponse(text="late response", backend=self.name)
@@ -305,7 +321,7 @@ class _LocalResponseTransportBackend:
         return ModelResponse(text="", backend=self.name)
 
 
-def _fake_response_request(api_base: str, timeout: float):
+def _fake_response_request(api_base: str, timeout: float, *, first_event_timeout: float | None = None):
     from agent_py_agent.agent.backends.gateway_helpers import GatewayRequest
 
     return GatewayRequest(
@@ -315,14 +331,14 @@ def _fake_response_request(api_base: str, timeout: float):
         payload={"model": "synthetic-model", "input": [], "stream": True},
         headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
         timeout=timeout,
-        connect_timeout=0.5,
-        first_event_timeout=timeout,
+        connect_timeout=600.0,
+        first_event_timeout=timeout if first_event_timeout is None else first_event_timeout,
         max_retries=0,
     )
 
 
 @contextmanager
-def _fake_sse_service(tmp_path, *, send_first_event: bool):
+def _fake_sse_service(tmp_path, *, send_first_event: bool, on_request=lambda: None):
     request_seen = threading.Event()
     release_handlers = threading.Event()
 
@@ -341,7 +357,8 @@ def _fake_sse_service(tmp_path, *, send_first_event: bool):
                 self.wfile.write(b'data: {"type":"response.output_text.delta","delta":"x"}\n\n')
                 self.wfile.flush()
             request_seen.set()
-            release_handlers.wait(timeout=10.0)
+            on_request()
+            release_handlers.wait()
 
         def log_message(self, format, *args):
             del format, args
@@ -364,12 +381,13 @@ def _fake_sse_service(tmp_path, *, send_first_event: bool):
 
 # LLM: The fake handler consumes only its local test connection and exits on close/release without contacting a provider.
 # 函数用途: 接收假 Responses 请求，可选发送一个首事件，然后等待测试释放。
-def _serve_fake_websocket_connection(connection, request_seen, release_handler, send_first_event):
+def _serve_fake_websocket_connection(connection, request_seen, release_handler, send_first_event, on_request):
     try:
-        connection.recv(timeout=2.0)
+        connection.recv()
     except Exception:
         return
     request_seen.set()
+    on_request()
     if send_first_event:
         try:
             connection.send('{"type":"response.output_text.delta","delta":"x"}')
@@ -387,7 +405,7 @@ def _serve_fake_websocket_connection(connection, request_seen, release_handler, 
 # LLM: Bind a randomized loopback websocket listener to a tempfile record and always release its handler on exit.
 # 函数用途: 构造无需真实供应商、随机端口的 Responses WebSocket 服务。
 @contextmanager
-def _fake_websocket_service(tmp_path, *, send_first_event: bool = False):
+def _fake_websocket_service(tmp_path, *, send_first_event: bool = False, on_request=lambda: None):
     from websockets.sync.server import serve
 
     request_seen = threading.Event()
@@ -401,9 +419,9 @@ def _fake_websocket_service(tmp_path, *, send_first_event: bool = False):
     # LLM: Bind this server instance's synchronization events to its handler; it cannot reach another test's sockets.
     # 函数用途: 把本例的释放标记交给本地假服务连接处理器。
     def handler(connection):
-        return _serve_fake_websocket_connection(connection, request_seen, release_handler, send_first_event)
+        return _serve_fake_websocket_connection(connection, request_seen, release_handler, send_first_event, on_request)
 
-    server = serve(handler, sock=listener, open_timeout=1.0, close_timeout=1.0)
+    server = serve(handler, sock=listener, open_timeout=600.0, close_timeout=1.0)
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
     (tmp_path / "fake-websocket-port.txt").write_text(str(port), encoding="utf-8")
@@ -688,13 +706,12 @@ def test_provider_boundary_commits_guidance_batch_before_backend_io(tmp_path) ->
 
 def test_model_generate_enforces_request_timeout_when_backend_blocks(monkeypatch):
     handles = _capture_model_work_items(monkeypatch)
-    backend = _InterruptibleBlockingBackend()
+    backend = _InterruptibleBlockingBackend(on_blocked=_expire_request_on_demand(monkeypatch, 0.01))
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=0.01),
     )
 
-    started = time.monotonic()
     with pytest.raises(ProviderTimeoutError, match=r"request_timeout=0.01s"):
         generate_model_response(
             ModelGenerateParams(
@@ -707,10 +724,8 @@ def test_model_generate_enforces_request_timeout_when_backend_blocks(monkeypatch
 
     assert backend.entered.is_set()
     assert backend.closed.is_set()
+    # 收尾等待不会自己到点：能返回且每一项都已结束，说明每次中断都真的关掉了那次卡住的调用。
     assert handles and len(handles) == len(backend.worker_threads) and all(handle.done() for handle in handles)
-    # Each attempt waits at most one drain window for its item; returning within one window shows that every
-    # interrupt closed its blocked provider call instead of letting the drain run out.
-    assert time.monotonic() - started < generation_module._MODEL_INTERRUPT_DRAIN_SECONDS
 
 
 # LLM: Capture a real model generation exception/result from its caller thread without duplicating test-specific branches.
@@ -740,14 +755,14 @@ def _interrupt_model_caller(caller, handles) -> None:
 
 
 # LLM: Assert one failed transport call reached the expected ledger terminal and disappeared from the public in-flight projection.
-#   The caller re-raises the queued transport error before the work item settles, so wait a bounded time for that item.
+#   The caller re-raises the queued transport error before the work item settles, so wait for that item.
 # 函数用途: 共用单次本地超时测试的线程、账本及 /status 收尾断言。
 def _assert_single_transport_timeout(agent, backend, handles, expected_stage) -> None:
     from agent_py_agent.agent.agent_core.model.call_runtime import model_call_ledger
     from agent_py_agent.agent.contracts.model_call_ledger import model_call_inflight_snapshot
 
     assert len(backend.worker_threads) == len(handles) == 1
-    assert handles[0].join(timeout=2.0)
+    handles[0].join()
     record = model_call_ledger(agent).records()[0]
     assert record.status == "timed_out" and record.timeout_stage == expected_stage
     assert model_call_inflight_snapshot() == (0, 0.0)
@@ -766,12 +781,11 @@ def _assert_wall_clock_ledger(agent) -> None:
 
 def test_wall_clock_timeout_interrupts_provider_worker_and_closes_ledger(monkeypatch):
     handles = _capture_model_work_items(monkeypatch)
-    backend = _InterruptibleBlockingBackend()
+    backend = _InterruptibleBlockingBackend(on_blocked=_expire_request_on_demand(monkeypatch, 0.05))
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=0.05),
     )
-    started = time.monotonic()
     error = None
     response = None
     try:
@@ -788,14 +802,14 @@ def test_wall_clock_timeout_interrupts_provider_worker_and_closes_ledger(monkeyp
 
     try:
         assert isinstance(error, ProviderTimeoutError), (
-            f"unexpected result={response!r}, error={error!r}, elapsed={time.monotonic() - started:.3f}, "
+            f"unexpected result={response!r}, error={error!r}, "
             f"closed={backend.closed.is_set()}, worker={backend.worker_thread!r}"
         )
         assert error.stage == "wall_clock"
-        assert backend.entered.wait(timeout=0.5)
+        assert backend.entered.is_set()
         assert len(backend.worker_threads) == len(backend.closed_events) == 2
         assert all(event.is_set() for event in backend.closed_events)
-        assert len(handles) == 2 and all(handle.join(timeout=0.5) for handle in handles)
+        assert len(handles) == 2 and all(handle.done() for handle in handles)
         _assert_wall_clock_ledger(agent)
     finally:
         for event in backend.closed_events:
@@ -815,7 +829,6 @@ def test_websocket_first_event_timeout_closes_call_and_ledger(tmp_path, monkeypa
             backend=backend,
             config=SimpleNamespace(request_timeout=10.0),
         )
-        started = time.monotonic()
         outcome: dict[str, object] = {}
         caller = threading.Thread(
             target=_capture_model_call,
@@ -823,20 +836,15 @@ def test_websocket_first_event_timeout_closes_call_and_ledger(tmp_path, monkeypa
             daemon=True,
         )
         caller.start()
-        completed_before_cleanup = False
         try:
-            assert request_seen.wait(timeout=2.0)
-            caller.join(timeout=3.0)
-            completed_before_cleanup = not caller.is_alive()
+            request_seen.wait()
+            caller.join()  # 首事件期限被删就回不来，由用例超时判红
         finally:
             _interrupt_model_caller(caller, handles)
 
-        assert completed_before_cleanup  # 若首事件期限被删，先取消清理再将该变异判红
-        assert not caller.is_alive()
         caught = outcome.get("error")
         assert isinstance(caught, ProviderTimeoutError)
         assert caught.stage == "first_event"
-        assert time.monotonic() - started < 7.0  # 包含已有 WebSocket close_timeout 上限
         _assert_single_transport_timeout(agent, backend, handles, "first_event")
 
 
@@ -849,7 +857,7 @@ def test_websocket_stream_idle_timeout_after_first_event_closes_call_and_ledger(
     handles = _capture_model_work_items(monkeypatch)
     with _fake_websocket_service(tmp_path, send_first_event=True) as (api_base, request_seen):
         backend = _LocalResponseTransportBackend(
-            lambda: _fake_response_request(api_base, timeout=1.0),
+            lambda: _fake_response_request(api_base, timeout=1.0, first_event_timeout=600.0),
             owns_stream_timeout=True,
         )
         agent = SimpleNamespace(
@@ -867,9 +875,9 @@ def test_websocket_stream_idle_timeout_after_first_event_closes_call_and_ledger(
             )
 
         assert caught.value.stage == "stream_idle"
-        assert request_seen.wait(timeout=0.5)
+        assert request_seen.is_set()
         assert len(backend.worker_threads) == len(handles) == 1
-        assert handles[0].join(timeout=2.0)
+        handles[0].join()
         record = model_call_ledger(agent).records()[0]
         assert record.status == "timed_out" and record.timeout_stage == "stream_idle"
         assert model_call_inflight_snapshot() == (0, 0.0)
@@ -900,9 +908,9 @@ def test_sse_first_event_timeout_closes_call_and_ledger(tmp_path, monkeypatch):
             )
 
         assert caught.value.stage == "first_event"
-        assert request_seen.wait(timeout=0.5)
+        request_seen.wait()
         assert len(backend.worker_threads) == len(handles) == 1
-        assert handles[0].join(timeout=2.0)
+        handles[0].join()
         record = model_call_ledger(agent).records()[0]
         assert record.status == "timed_out" and record.timeout_stage == "first_event"
         assert model_call_inflight_snapshot() == (0, 0.0)
@@ -915,7 +923,7 @@ def test_sse_stream_idle_timeout_after_first_event_closes_call_and_ledger(tmp_pa
     handles = _capture_model_work_items(monkeypatch)
     with _fake_sse_service(tmp_path, send_first_event=True) as (api_base, request_seen):
         backend = _LocalResponseTransportBackend(
-            lambda: _fake_response_request(api_base, timeout=1.0),
+            lambda: _fake_response_request(api_base, timeout=1.0, first_event_timeout=600.0),
             owns_stream_timeout=True,
         )
         agent = SimpleNamespace(
@@ -933,9 +941,9 @@ def test_sse_stream_idle_timeout_after_first_event_closes_call_and_ledger(tmp_pa
             )
 
         assert caught.value.stage == "stream_idle"
-        assert request_seen.wait(timeout=0.5)
+        assert request_seen.is_set()
         assert len(backend.worker_threads) == len(handles) == 1
-        assert handles[0].join(timeout=2.0)
+        handles[0].join()
         record = model_call_ledger(agent).records()[0]
         assert record.status == "timed_out" and record.timeout_stage == "stream_idle"
         assert model_call_inflight_snapshot() == (0, 0.0)
@@ -946,16 +954,16 @@ def test_wall_clock_abandonment_closes_real_sse_workers_before_return(tmp_path, 
     from agent_py_agent.agent.contracts.model_call_ledger import model_call_inflight_snapshot
 
     handles = _capture_model_work_items(monkeypatch)
-    with _fake_sse_service(tmp_path, send_first_event=False) as (api_base, request_seen):
+    expire = _expire_request_on_demand(monkeypatch, 0.05)
+    with _fake_sse_service(tmp_path, send_first_event=False, on_request=expire) as (api_base, request_seen):
         backend = _LocalResponseTransportBackend(
-            lambda: _fake_response_request(api_base, timeout=5.0),
+            lambda: _fake_response_request(api_base, timeout=600.0),
             owns_stream_timeout=False,
         )
         agent = SimpleNamespace(
             backend=backend,
             config=SimpleNamespace(request_timeout=0.05),
         )
-        started = time.monotonic()
         with pytest.raises(ProviderTimeoutError) as caught:
             generate_model_response(
                 ModelGenerateParams(
@@ -967,8 +975,7 @@ def test_wall_clock_abandonment_closes_real_sse_workers_before_return(tmp_path, 
             )
 
         assert caught.value.stage == "wall_clock"
-        assert request_seen.wait(timeout=0.5)
-        assert time.monotonic() - started < 2.0
+        assert request_seen.is_set()
         assert len(backend.worker_threads) == len(handles) == 2  # 保持既有至多一次的 wall_clock 超时重试
         assert all(handle.done() for handle in handles)
         records = model_call_ledger(agent).records()
@@ -979,23 +986,32 @@ def test_wall_clock_abandonment_closes_real_sse_workers_before_return(tmp_path, 
 
 
 # LLM: Exercise the real Responses WebSocket transport while the turn wall-clock guard abandons its worker;
-#   this catches a graceful close handshake that outlives the caller's bounded drain interval.
-# 函数用途: 确认回合超时后 WebSocket 读线程在短上界内退出且调用账本已结清。
+#   a graceful close would wait for the peer, so this connection's closing handshake never ends.
+# 函数用途: 确认回合超时后 WebSocket 读线程不靠关闭握手就退出，且调用账本已结清。
 def test_wall_clock_abandonment_closes_real_websocket_workers_before_return(tmp_path, monkeypatch):
     from agent_py_agent.agent.agent_core.model.call_runtime import model_call_ledger
+    from agent_py_agent.agent.backends import responses_websocket as websocket_backend
     from agent_py_agent.agent.contracts.model_call_ledger import model_call_inflight_snapshot
 
     handles = _capture_model_work_items(monkeypatch)
-    with _fake_websocket_service(tmp_path) as (api_base, request_seen):
+    open_connection, handshake_over = websocket_backend._open_connection, threading.Event()
+
+    def open_without_closing_handshake(request):
+        connection = open_connection(request)
+        connection.close = handshake_over.wait
+        return connection
+
+    monkeypatch.setattr(websocket_backend, "_open_connection", open_without_closing_handshake)
+    expire = _expire_request_on_demand(monkeypatch, 0.05)
+    with _fake_websocket_service(tmp_path, on_request=expire) as (api_base, request_seen):
         backend = _LocalResponseTransportBackend(
-            lambda: _fake_response_request(api_base, timeout=5.0),
+            lambda: _fake_response_request(api_base, timeout=600.0),
             owns_stream_timeout=False,
         )
         agent = SimpleNamespace(
             backend=backend,
             config=SimpleNamespace(request_timeout=0.05),
         )
-        started = time.monotonic()
         with pytest.raises(ProviderTimeoutError) as caught:
             generate_model_response(
                 ModelGenerateParams(
@@ -1006,10 +1022,8 @@ def test_wall_clock_abandonment_closes_real_websocket_workers_before_return(tmp_
                 )
             )
 
-        elapsed = time.monotonic() - started
         assert caught.value.stage == "wall_clock"
-        assert request_seen.wait(timeout=0.5)
-        assert elapsed < 2.0
+        assert request_seen.is_set()
         assert len(backend.worker_threads) == len(handles) == 2
         assert all(handle.done() for handle in handles)
         records = model_call_ledger(agent).records()
@@ -1031,7 +1045,7 @@ def test_websocket_request_send_has_a_deadline(monkeypatch):
     def send(message):
         del message
         send_entered.set()
-        socket_closed.wait(timeout=5.0)
+        socket_closed.wait()
         raise OSError("test socket closed during send")
 
     def close_socket():
@@ -1048,14 +1062,11 @@ def test_websocket_request_send_has_a_deadline(monkeypatch):
             outcome["error"] = exc
 
     worker = threading.Thread(target=call_transport, daemon=True)
-    started = time.monotonic()
     worker.start()
     try:
-        assert send_entered.wait(timeout=0.5)
-        worker.join(timeout=2.0)
+        send_entered.wait()
+        worker.join()  # 发送没有期限就一直卡着，由用例超时判红
 
-        assert not worker.is_alive()
-        assert time.monotonic() - started < 2.0
         error = outcome.get("error")
         assert isinstance(error, ProviderTimeoutError)
         assert error.stage == "first_event"
@@ -1082,7 +1093,7 @@ def _make_stalled_websocket_connection():
         raise TimeoutError
 
     def close():
-        close_release.wait(timeout=5.0)
+        close_release.wait()
 
     def close_socket():
         receive_wakeup.set()
@@ -1105,12 +1116,12 @@ def _make_send_stalled_websocket_connection():
     def send(message):
         del message
         send_entered.set()
-        send_release.wait(timeout=5.0)
+        send_release.wait()
         raise OSError("test socket closed during send")
 
     def close():
         close_handshake_called.set()
-        close_release.wait(timeout=5.0)
+        close_release.wait()
 
     def close_socket():
         socket_closed_directly.set()
@@ -1147,13 +1158,9 @@ def test_websocket_interrupt_aborts_without_waiting_for_close_handshake(monkeypa
     )
     worker.start()
     try:
-        assert send_entered.wait(timeout=0.5)
-        started = time.monotonic()
+        send_entered.wait()
         set_interrupt(True, worker.ident)
-        worker.join(timeout=1.5)
-        elapsed = time.monotonic() - started
-        assert not worker.is_alive()
-        assert elapsed < 1.5
+        worker.join()  # 去等对端的关闭握手就回不来
         assert isinstance(outcome.get("error"), InterruptedError)
     finally:
         connection.close_socket()
@@ -1167,7 +1174,7 @@ def _start_blocked_websocket_send_call(monkeypatch, connection):
 
     monkeypatch.setattr(websocket_backend, "_open_connection", lambda request: connection)
     backend = _LocalResponseTransportBackend(
-        lambda: _fake_response_request("ws://fake.invalid", timeout=5.0),
+        lambda: _fake_response_request("ws://fake.invalid", timeout=600.0),
         owns_stream_timeout=True,
     )
     agent = SimpleNamespace(
@@ -1189,7 +1196,6 @@ def _start_blocked_websocket_send_call(monkeypatch, connection):
 # 函数用途: 验证发送阶段收到取消时直接关 socket（不走关闭握手），worker 在排空窗口内退出且调用账本结清。
 def test_websocket_cancel_during_blocked_send_aborts_socket_and_closes_ledger(monkeypatch):
     from agent_py_agent.agent.agent_core.model.call_runtime import model_call_ledger
-    from agent_py_agent.agent.agent_core.tool_model_generation import _MODEL_INTERRUPT_DRAIN_SECONDS
     from agent_py_agent.agent.concurrency.interrupt import set_interrupt
     from agent_py_agent.agent.contracts.model_call_ledger import model_call_inflight_snapshot
 
@@ -1199,21 +1205,17 @@ def test_websocket_cancel_during_blocked_send_aborts_socket_and_closes_ledger(mo
     handles = _capture_model_work_items(monkeypatch)
     agent, backend, outcome, caller = _start_blocked_websocket_send_call(monkeypatch, connection)
     try:
-        assert send_entered.wait(timeout=0.5)
-        started = time.monotonic()
+        send_entered.wait()
         set_interrupt(True, caller.ident)
-        caller.join(timeout=2.0)
-        elapsed = time.monotonic() - started
+        caller.join()  # 发送一直卡着，只有直接关 socket 才能让调用回来
 
-        assert not caller.is_alive()
         error = outcome.get("error")
         # 取消先关 socket：阻塞中的 sendall 以 socket 错误结束；若主循环先看到中断旗则得到 InterruptedError。
         assert isinstance(error, OSError), f"unexpected error={error!r}"
-        assert elapsed < _MODEL_INTERRUPT_DRAIN_SECONDS + 0.5
         assert socket_closed_directly.is_set()
         assert not close_handshake_called.is_set()
         assert len(backend.worker_threads) == len(handles) == 1
-        assert handles[0].join(timeout=1.0)
+        handles[0].join()
         records = model_call_ledger(agent).records()
         assert len(records) == 1
         assert records[0].status == "failed"
@@ -1344,16 +1346,14 @@ def test_model_generate_relays_named_task_interrupt_to_timeout_guard_thread():
 
     thread = threading.Thread(target=run_model_turn)
     thread.start()
-    assert backend.entered.wait(timeout=2)
-
-    started = time.monotonic()
-    assert interrupt_by_name("real-model-turn-stop") is True
-    thread.join(timeout=2)
-
-    assert backend.closed.is_set()
-    assert not thread.is_alive()
+    backend.entered.wait()
+    try:
+        assert interrupt_by_name("real-model-turn-stop") is True
+        thread.join()  # 中断没有转交给实际工位就回不来
+        assert backend.closed.is_set()
+    finally:
+        backend.closed.set()
     assert isinstance(outcome.get("error"), InterruptedError)
-    assert time.monotonic() - started < 2
 
 
 def test_model_generate_aborts_streaming_write_file_content_over_inline_limit(monkeypatch):
