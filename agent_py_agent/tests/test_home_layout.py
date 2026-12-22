@@ -346,3 +346,15 @@ def test_concise_task_title_does_not_mistake_inline_slash_for_path():
     assert "all-agent" in concise_task_title("请分析 /Users/example/study-agent/all-agent 的架构并出报告")
     # 词内斜杠(A/B)不误判为路径
     assert "a-b" in concise_task_title("做一个 A/B 测试方案对比转化率")
+
+
+def test_root_persona_in_another_encoding_does_not_stop_the_start(tmp_path: Path) -> None:
+    """根模板断电截在半个汉字上，或被管理员另存成 GBK：只说明它不是旧空壳，原样不动，服务照常启动。"""
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+
+    paths = ensure_my_agent_home(tmp_path)
+    foreign = "你是我的助手".encode("gbk")
+    for path in (paths.soul_md, paths.user_md, paths.agents_md):
+        path.write_bytes(foreign)
+    ensure_my_agent_home(tmp_path)
+    assert [path.read_bytes() for path in (paths.soul_md, paths.user_md, paths.agents_md)] == [foreign] * 3
