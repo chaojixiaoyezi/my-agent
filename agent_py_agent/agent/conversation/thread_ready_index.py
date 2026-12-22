@@ -7,7 +7,8 @@ import sqlite3
 import weakref
 from contextlib import contextmanager
 
-from .store_index import _SCAN_INDEX_REGISTRY_LOCK, _directory_fingerprint
+from ..common.cache_freshness import cache_entry_trustworthy
+from .store_index import _SCAN_INDEX_REGISTRY_LOCK, _canonical_scan_name, _directory_fingerprint
 
 # 各 Store 仍独立管理负载缓存；同进程的发布者只通知相同目录，目录不由注册表保活。
 _ACTIVE = weakref.WeakValueDictionary()
@@ -21,6 +22,7 @@ class _Directory:
     def __init__(self, lock, stamp):
         self.lock = lock
         self.stamp = stamp
+        self.names_unverified = True
         self.pid = os.getpid()
         self.db = None
         self.dirty = set()
@@ -84,6 +86,7 @@ def changing(path):
             view.revision = object()
             if view.stamp is not None and not view.writers:
                 view.stamp = after
+                view.names_unverified = True
 
 
 def _locator(indexes, index, path, reader, identity_key, usable, project):
@@ -109,7 +112,17 @@ def _select(view, directory, stamp, thread, due_before, locate):
         if view.stamp is None or (not view.writers and view.stamp != stamp):
             return None
         revision = view.revision
-        changes = tuple(view.dirty)
+        changes = set(view.dirty)
+        known = None
+        if view.names_unverified:
+            known = {row[0] for row in view.db.execute("SELECT name FROM files")} if view.db is not None else set()
+    if known is not None:
+        # 两个发布者同拍改目录时，写后 stamp 不能证明只有本次名字变动。只补名字差集，不重读已知正文。
+        settled = cache_entry_trustworthy(max(stamp[2:]))
+        live = {name for name in os.listdir(directory)
+                if name.endswith(".json") and _canonical_scan_name(name, "*.json")}
+        difference = live ^ known
+        changes.update(difference)
     # 锁外只读有变动的准确路径；不在 SQL 或存储缓存锁内打开文件。
     rows = []
     for name in changes:
@@ -127,6 +140,10 @@ def _select(view, directory, stamp, thread, due_before, locate):
             for name, row in rows:
                 view.put(name, row)
             view.dirty.clear()
+            if known is not None:
+                view.names_unverified = not settled
+        elif known is not None:
+            view.dirty.update(difference)
         if view.stamp is None:
             return None
         names = view.select(thread, due_before)
@@ -148,7 +165,7 @@ def selected_paths(indexes, index, directory, thread, reader, identity_key, *, o
             if paths is not None:
                 index.thread_files = prior
                 return paths, True
-        except (sqlite3.Error, UnicodeError):
+        except (OSError, sqlite3.Error, UnicodeError):
             with prior.lock:
                 prior.stamp = None
     paths = index.ordered_paths(directory, "*.json", on_entry=on_entry)
