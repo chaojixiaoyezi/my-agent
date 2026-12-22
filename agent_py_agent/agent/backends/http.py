@@ -1641,7 +1641,7 @@ class HttpBackend(BaseBackend):
             _publish_stream_receipt(receipt)
             _logger.warning(
                 "MODEL_ANSWER_TOO_LONG protocol=%s path=%s model=%s max_chars=%d received_chars=%d %s",
-                protocol, path, str(getattr(self, "model_name", "") or ""), MODEL_ANSWER_MAX_CHARS, received_chars,
+                protocol, path, self.model_name, MODEL_ANSWER_MAX_CHARS, received_chars,
                 _stream_receipt_log_fields(receipt),
             )
             yield from _synthetic_terminal_lines(protocol, ANSWER_TOO_LONG_STOP, responses_partial_text)

@@ -12,7 +12,12 @@ from ..common.encoding_detect import decode_bytes, encode_like_original
 from ..common.file_version import StaleFileVersionError, check_file_version, file_version
 from ..user_space.owner_quota import OwnerQuotaChange, OwnerQuotaExceeded, OwnerQuotaUnavailable
 from ._filesystem_display import build_text_diff_display
-from ._filesystem_helpers import _MAX_WRITE_TEXT_CHARS, _text_param
+from ._filesystem_helpers import (
+    _MAX_WRITE_TEXT_CHARS,
+    FileTooLargeError,
+    _text_param,
+    read_whole_file,
+)
 from ._filesystem_read import (
     FileSystemAccessOptions,
     FileSystemTool,
@@ -265,6 +270,8 @@ class ApplyPatchTool(FileSystemTool):
                 exc,
                 denied_path=_patch_denied_path(exc, parsed_changes, self.workspace_root),
             )
+        except FileTooLargeError as exc:
+            return ToolHandlerOutcome("apply_patch", False, str(exc), error_code="ARTIFACT_TOO_LARGE", effect_outcome="not_started")
         except ValueError as exc:
             return ToolHandlerOutcome(
                 "apply_patch",
@@ -597,13 +604,19 @@ def _preview_patch_quota_changes(
             return None
         if not path.is_file():
             raise ValueError(f"补丁目标不是文件: {tool.display_path(path)}")
-        states[path] = path.read_bytes()
+        states[path] = read_whole_file(path)
         return states[path]
 
     for change in changes:
         kind = str(change["type"])
         target = tool.resolve_write_path(str(change["path"]))
-        existing = current_bytes(target)
+        try:
+            existing = current_bytes(target)
+        except FileTooLargeError:
+            if kind != "delete":
+                raise
+            # 删除不需要内容，只是不展示被删的正文。
+            existing = b""
         if kind == "add":
             if existing is not None:
                 raise ValueError(f"新增文件已存在: {tool.display_path(target)}")
@@ -729,7 +742,7 @@ def _apply_update_patch(
     if not target.exists():
         raise PatchTargetMissingError(f"更新文件不存在: {tool.display_path(target)}")
     observed_version = file_version(target)
-    original = target.read_bytes()
+    original = read_whole_file(target)
     content = decode_bytes(original)[0].replace("\r\n", "\n").replace("\r", "\n")
     updated = _apply_update_chunks(change, content, tool.display_path(target))
     destination = _patch_destination(change, target, tool)

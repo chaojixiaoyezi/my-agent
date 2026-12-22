@@ -3,7 +3,6 @@
 # 模块用途: 小范围修改文本并保留权限和原格式；反馈候选语法时隔离普通诊断异常。
 from __future__ import annotations
 
-import difflib
 import re
 from pathlib import Path
 from typing import Any
@@ -11,8 +10,13 @@ from typing import Any
 from ..common.encoding_detect import decode_bytes, encode_like_original
 from ..common.file_version import StaleFileVersionError, check_file_version, file_version
 from ..user_space.owner_quota import OwnerQuotaChange, OwnerQuotaExceeded, OwnerQuotaUnavailable
-from ._filesystem_display import build_text_diff_display
-from ._filesystem_helpers import _MAX_WRITE_TEXT_CHARS, _text_param
+from ._filesystem_display import build_text_diff_display, first_changed_offset
+from ._filesystem_helpers import (
+    _MAX_WRITE_TEXT_CHARS,
+    FileTooLargeError,
+    _text_param,
+    read_whole_file,
+)
 from ._filesystem_read import (
     FileSystemAccessOptions,
     FileSystemTool,
@@ -162,7 +166,7 @@ class EditFileTool(FileSystemTool):
             return missing
         try:
             observed_version = check_file_version(target, params.get("expected_version"))
-            original = target.read_bytes()
+            original = read_whole_file(target)
             content, _encoding = decode_bytes(original)
             content = content.replace("\r\n", "\n").replace("\r", "\n")
             updated, strategy, count = _replace_in_content(
@@ -172,6 +176,8 @@ class EditFileTool(FileSystemTool):
             return ToolHandlerOutcome("edit_file", False, str(exc), error_code="STALE_VERSION", effect_outcome="not_started", retryable=True)
         except _EditMatchError as exc:
             return _edit_match_failure(self.display_path(target), content, old, observed_version, str(exc))
+        except FileTooLargeError as exc:
+            return ToolHandlerOutcome("edit_file", False, str(exc), error_code="ARTIFACT_TOO_LARGE", effect_outcome="not_started")
         except ValueError as exc:
             return ToolHandlerOutcome(
                 "edit_file",
@@ -313,9 +319,7 @@ _WS_NORM = ("whitespace_normalized", lambda line: re.sub(r"\s+", " ", line).stri
 def _replaced_context_preview(before: str, after: str, new_text: str, count: int) -> str:
     try:
         _ = new_text
-        changes = difflib.SequenceMatcher(None, before.splitlines(True), after.splitlines(True), autojunk=False)
-        first = next((op for op in changes.get_opcodes() if op[0] != "equal"), None)
-        pos = sum(len(line) for line in after.splitlines(True)[:first[3]]) if count and first else -1
+        pos = first_changed_offset(before, after) if count else -1
         if pos < 0:
             return ""
         end_line = after.count("\n", 0, pos + len(new_text))

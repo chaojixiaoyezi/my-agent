@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2162,
+  "count": 2166,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -2217,7 +2217,7 @@
       "value": 4194304,
       "unit": "字符",
       "category": "上限预算",
-      "description": "更长的文字会让脱敏等正则一次跑几十秒；无 GIL 的解释器里那段时间所有用户都停着。"
+      "description": "measured: 12-22 一份 100 MB 的答案让别的用户停了五分钟以上；按这个数截断后回合 27 秒收口，别人的状态请求最慢 0.25 秒。"
     },
     {
       "name": "MODEL_STREAM_MAX_CHARS",
@@ -2225,7 +2225,7 @@
       "value": 268435456,
       "unit": "字符",
       "category": "上限预算",
-      "description": "一次流式答案的事件原文合计最多收多少字符：每个 token 的事件约 300～500 字符，25.6 万 token 约 1.2 亿字符，留两倍余量。"
+      "description": "measured: 12-22 按接口文档的示例，每个 token 的事件 Chat 为 287 字符、Responses 为 206 字符，25.6 万 token 约 7300 万字符，留三倍多余量。"
     },
     {
       "name": "PROVIDER_ERROR_MAX_BYTES",
@@ -2233,7 +2233,7 @@
       "value": 1048576,
       "unit": "字节",
       "category": "上限预算",
-      "description": "供应商错误正文只用来取错误码和诊断，正常几 KB，网页形式的错误页也不到 1 MB；多出来的不收。"
+      "description": "measured: 12-22 一个 1 GB 的错误页让进程多占 5.4 GB，截断后 130 MB。"
     },
     {
       "name": "_STRICT_JSON_MAX_DEPTH",
@@ -2290,14 +2290,6 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "空闲长连接最长保留秒数：取最早断开（103 秒）以下留 40 秒余量；安全兜底，不进配置。"
-    },
-    {
-      "name": "_DRAIN_TAIL_MAX_BYTES",
-      "file": "agent_py_agent/agent/backends/keepalive_transport.py",
-      "value": 65536,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "归还连接前最多再读这么多已到达的正文尾部（字节），与一次块读取相同。"
     },
     {
       "name": "_MAX_PROBES",
@@ -13436,6 +13428,38 @@
       "description": "Todo 收尾软提醒最多列 24 个 open id：防清单过长刷屏，超出的只给计数。"
     },
     {
+      "name": "_DIFF_COMPARE_CHARS",
+      "file": "agent_py_agent/agent/tooling/_filesystem_display.py",
+      "value": 65536,
+      "unit": "字符",
+      "category": "其它",
+      "description": "去掉首尾相同部分时每次比较的字符数。"
+    },
+    {
+      "name": "_DIFF_MAX_LINE_COUNT",
+      "file": "agent_py_agent/agent/tooling/_filesystem_display.py",
+      "value": 20000,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "measured: 12-22 6.5 万行相同的 1 MB 文件改一处，原来 120 秒没算完，现在 1.0 秒；近 200 万行的 30 MB 文件 3.1 秒。"
+    },
+    {
+      "name": "_DIFF_MAX_PAIR_COUNT",
+      "file": "agent_py_agent/agent/tooling/_filesystem_display.py",
+      "value": 5000000,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "measured: 12-22 五百万对相同的行 difflib 要 0.8 秒 CPU；2 万行里每隔一行改一处 7.4 秒。"
+    },
+    {
+      "name": "_DIFF_MAX_ROWS",
+      "file": "agent_py_agent/agent/tooling/_filesystem_display.py",
+      "value": 200000,
+      "unit": "行",
+      "category": "上限预算",
+      "description": "measured: 12-22 每行连同文字 369 字节，20 万行 70 MB。"
+    },
+    {
       "name": "_FIND_SNAPSHOT_MAX_BYTES",
       "file": "agent_py_agent/agent/tooling/_filesystem_find.py",
       "value": 4194304,
@@ -13530,6 +13554,14 @@
       "unit": "字符",
       "category": "上限预算",
       "description": "写文件正文最多 100 万字符：超长拒绝，防异常输入。"
+    },
+    {
+      "name": "_WHOLE_FILE_MAX_BYTES",
+      "file": "agent_py_agent/agent/tooling/_filesystem_helpers.py",
+      "value": 33554432,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "measured: 12-22 30 MB、近 200 万行的文件改一处多占 500 MB，只有一行的 205 MB；没有上限时 100 MB 日志要 1.4 GB，1 GB 的会让整个进程被系统杀掉。"
     },
     {
       "name": "_MAX_MISSING_CONTEXT_PREVIEW_CHARS",

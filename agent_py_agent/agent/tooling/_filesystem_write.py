@@ -38,9 +38,11 @@ from ._filesystem_display import (
 )
 from ._filesystem_helpers import (
     _MAX_WRITE_TEXT_CHARS,
+    FileTooLargeError,
     _readable_agent_final_report,
     _required_path,
     _text_param,
+    read_whole_file,
 )
 from ._filesystem_read import (
     FileSystemAccessOptions,
@@ -278,6 +280,8 @@ class WriteFileTool(FileSystemTool):
                 stage="pre_read",
                 is_mutating=False,
             )
+        except FileTooLargeError as exc:
+            return ToolHandlerOutcome("write_file", False, str(exc), error_code="ARTIFACT_TOO_LARGE", effect_outcome="not_started")
         except FileSourceUnavailableError as exc:
             return ToolHandlerOutcome("write_file", False, f"文件来源不可用: {exc}", error_code="TOOL_UNAVAILABLE", effect_outcome="not_started")
         except WriteScopeError as exc:
@@ -571,7 +575,7 @@ def _preserve_overwrite_encoding_and_before(
 ) -> tuple[bytes, str | None]:
     if not exists:
         return default_data, None
-    return encode_overwrite_and_utf8_before(content, target.read_bytes())
+    return encode_overwrite_and_utf8_before(content, read_whole_file(target))
 
 
 def _system_ledger_write_blocked_result(message: str) -> ToolHandlerOutcome:
