@@ -23,6 +23,7 @@ import pytest
 from agent_py_agent.agent.gateway_parts import supervisor as sv
 from agent_py_agent.agent.gateway_parts.daemon_control import RunningPidReport
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.tests.support.slice_clock import module_clock
 
 
 # LLM: 监护状态入口复用正式CLI配置解析；真实YAML固定UTF-8，不给生产增加dummy路径兼容。
@@ -631,8 +632,7 @@ def test_incident_start_timeout_logs_one_final_reason(incident_gateway, monkeypa
     case = incident_gateway
     case.paths.pid.unlink()
     ticks = iter([0, 1, 2, 121])
-    monkeypatch.setattr(sv.time, "monotonic", lambda: next(ticks))
-    monkeypatch.setattr(sv.time, "sleep", lambda _: None)
+    module_clock(monkeypatch, sv, monotonic=lambda: next(ticks), sleep=lambda _: None)
     assert sv._wait_for_gateway_start(case.supervisor, SimpleNamespace(pid=12345, poll=lambda: None)) is None
     warnings = [e[1] for e in case.events if e[0] == "WARN"]
     assert len(warnings) == 1 and "gateway_role_or_pid_unconfirmed" in warnings[0]

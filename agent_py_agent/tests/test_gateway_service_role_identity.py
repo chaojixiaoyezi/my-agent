@@ -13,6 +13,7 @@ from agent_py_agent.agent.gateway_parts import supervisor as sv
 from agent_py_agent.agent.gateway_parts.daemon_control import RunningPidReport
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.cli import gateway_service
+from agent_py_agent.tests.support.slice_clock import module_clock
 
 
 @pytest.fixture
@@ -226,8 +227,7 @@ def test_stop_gateway_signals_only_verified_original_generation(health, monkeypa
 @pytest.mark.parametrize('mode', ['ready', 'timeout', 'child_exited', 'other_pid'])
 def test_start_wait_never_projects_unready_popen_pid_as_success(health, monkeypatch, mode):
     counter = iter(range(0, 1000, 61))
-    monkeypatch.setattr(sv.time, 'monotonic', lambda: next(counter))
-    monkeypatch.setattr(sv.time, 'sleep', lambda _: None)
+    module_clock(monkeypatch, sv, monotonic=lambda: next(counter), sleep=lambda _: None)
     monkeypatch.setattr(health.supervisor, '_is_gateway_healthy', lambda **kwargs: mode in {'ready', 'other_pid'})
     process = SimpleNamespace(pid=12346 if mode == 'other_pid' else 12345, poll=lambda: 0 if mode == 'child_exited' else None)
     assert sv._wait_for_gateway_start(health.supervisor, process) == (12345 if mode == 'ready' else None)

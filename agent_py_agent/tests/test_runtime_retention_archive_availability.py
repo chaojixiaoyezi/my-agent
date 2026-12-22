@@ -35,6 +35,7 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneRequest,
     validate_lane_receipt,
 )
+from agent_py_agent.tests.support.slice_clock import module_clock
 from agent_py_agent.tests.test_s2_5_tool_result_blobs import _discover_legacy, _switch_to_legacy
 
 DAY = 86400.0
@@ -952,14 +953,15 @@ def test_resumable_slice_verification_bounds_bytes_and_deadline_on_large_segment
 
         # deadline 到期也会在段内截断并保存可续作进度，下一片无须从头重读 seg1。
         clock = iter([100.0, 100.0, 100.001, 200.0])
-        monkeypatch.setattr(sm.time, "monotonic", lambda: next(clock, 200.0))
+        module_clock(monkeypatch, archive, sm, monotonic=lambda: next(clock, 200.0))
         b_dl = {"bytes": 0}
         g_dl = archive.prepare_runtime_archive_batch(
             owner_root, view, [samples[1]], audit_cutoff=0, max_bytes=None,
             deadline=101.0, budget_state=b_dl,
         )
         assert g_dl.budget_stop_index == 0 and 0 < b_dl["bytes"] < view.segments[1]["bytes"]
-        monkeypatch.setattr(sm.time, "monotonic", time.monotonic)
+        monkeypatch.setattr(archive, "time", time)
+        monkeypatch.setattr(sm, "time", time)
         b_dl2 = {"bytes": 0}
         g_dl2 = archive.prepare_runtime_archive_batch(
             owner_root, view, [samples[1]], audit_cutoff=0, max_bytes=None,

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.capability.config import CapabilityConfig
+from agent_py_agent.tests.support.slice_clock import module_clock
 
 DEFAULTS = CapabilityConfig()
 # 让统一入口返回 None 的格式错误（非法决策模式）；缺文件时统一入口返回默认实例。
@@ -74,7 +75,7 @@ def _stream_emissions(monkeypatch, tmp_path, content, times) -> list[int]:
     emitted: list[int] = []
     monkeypatch.setattr(generation, "trace_runner_model_stream_active", lambda request: emitted.append(request.observed_chars))
     clock = iter(times)
-    monkeypatch.setattr(generation.time, "monotonic", lambda: next(clock))
+    module_clock(monkeypatch, generation, monotonic=lambda: next(clock))
     agent = SimpleNamespace(capability_config_path=_config_path(tmp_path, content))
     params = SimpleNamespace(run_id="run-1", live_archive_state={"_current_model_turn_id": "turn-1"})
     request = generation.ModelGenerateParams(agent=agent, params=params, prompt="", tool_rounds=1)

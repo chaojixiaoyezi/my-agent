@@ -29,6 +29,7 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneRequest,
     validate_lane_receipt,
 )
+from agent_py_agent.tests.support.slice_clock import module_clock
 
 SCOPE = ProcessExecutionScope("/owners/example", "thread-a", "task-a", "run-a", "attempt-a")
 NOW = 1800000000.0
@@ -118,8 +119,7 @@ def test_default_scan_budget_scales_but_explicit_budget_is_strict(tmp_path, monk
             return tick
         with monkeypatch.context() as patch:
             # 默认额度按扫描线程CPU时间计量，显式额度按墙钟；两者共用同一假时钟。
-            patch.setattr(store_module.time, "monotonic", monotonic)
-            patch.setattr(store_module.time, "thread_time", monotonic)
+            module_clock(patch, store_module, monotonic=monotonic, thread_time=monotonic)
             records, errors = transaction.list_records()
             assert len(records) == 3000 and errors == []
             tick = 0.0
@@ -132,7 +132,7 @@ def test_default_scan_budget_scales_but_explicit_budget_is_strict(tmp_path, monk
                 nonlocal tick
                 tick += 0.0005
                 return tick
-            patch.setattr(store_module.time, "thread_time", slower)
+            module_clock(patch, store_module, thread_time=slower)
             with pytest.raises(RuntimeError, match="process_session_scan_budget_exceeded"):
                 transaction.list_records()
     assert "with os.scandir(self.root) as entries:" in inspect.getsource(store_module.ProcessSessionTransaction.list_records)
@@ -152,8 +152,7 @@ def test_default_scan_budget_ignores_same_process_wall_clock_stalls(tmp_path, mo
             cpu[0] += 0.00001
             return cpu[0]
         with monkeypatch.context() as patch:
-            patch.setattr(store_module.time, "monotonic", stalled_wall)
-            patch.setattr(store_module.time, "thread_time", scan_cpu)
+            module_clock(patch, store_module, monotonic=stalled_wall, thread_time=scan_cpu)
             records, errors = transaction.list_records()
             assert len(records) == 50 and errors == []
             with pytest.raises(RuntimeError, match="process_session_scan_budget_exceeded"):

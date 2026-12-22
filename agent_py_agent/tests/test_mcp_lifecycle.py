@@ -23,6 +23,7 @@ from agent_py_agent.agent.tooling.process_registry import (
     terminate_process_tree,
 )
 from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolRegistryParams
+from agent_py_agent.tests.support.slice_clock import module_clock
 from agent_py_agent.tests.test_mcp_client import _ECHO_SERVER, _HANG_ON_CALL_SERVER, _config
 
 
@@ -423,7 +424,7 @@ def test_old_discovery_cannot_publish_into_new_transport():
 
 def test_queue_clock_advance_never_passes_negative_timeout(monkeypatch):
     timestamps = iter([0.0, 2.0, 2.0])
-    monkeypatch.setattr(mcp_protocol.time, "monotonic", lambda: next(timestamps))
+    module_clock(monkeypatch, mcp_protocol, monotonic=lambda: next(timestamps))
     lock = threading.Lock()
     with pytest.raises(MCPError) as error:
         with mcp_protocol.bounded_mcp_lock(lock, 1.0, closed=threading.Event()):

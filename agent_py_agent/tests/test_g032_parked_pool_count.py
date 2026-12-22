@@ -11,6 +11,7 @@ import pytest
 
 from agent_py_agent.agent.io import sqlite_pool
 from agent_py_agent.agent.runtime_db import recovery_guard
+from agent_py_agent.tests.support.slice_clock import module_clock
 
 
 class _CountingOrderedDict(OrderedDict):
@@ -177,13 +178,12 @@ def test_parking_limit_lru_order_and_per_db_eviction_unchanged(tmp_path: Path, m
     resolved_c = Path(os.path.abspath(db_c))
 
     clock = [100.0]
-    real_monotonic = time.monotonic
 
     def fake_monotonic() -> float:
         clock[0] += 1.0
         return clock[0]
 
-    monkeypatch.setattr(recovery_guard.time, "monotonic", fake_monotonic)
+    module_clock(monkeypatch, recovery_guard, monotonic=fake_monotonic)
     try:
         # 1. 单库停放上限为 SQLITE_PARKED_PER_DB_COUNT (3)，第 4 条不进入停放池而直接关闭
         a_conns = [_open_shareable_conn(db_a, opener_tag=f"tag-{i}") for i in range(4)]
@@ -224,5 +224,5 @@ def test_parking_limit_lru_order_and_per_db_eviction_unchanged(tmp_path: Path, m
         assert c1_back is c1
         assert recovery_guard.park_runtime_connection(c1_back) is True
     finally:
-        monkeypatch.setattr(recovery_guard.time, "monotonic", real_monotonic)
+        monkeypatch.setattr(recovery_guard, "time", time)
         _retire_all_parked([db_a, db_b, db_c])

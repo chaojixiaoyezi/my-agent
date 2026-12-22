@@ -16,6 +16,7 @@ from agent_py_agent.agent.backends.stream_parsers import StreamCompletion
 from agent_py_agent.agent.capability import runtime_config_reload
 from agent_py_agent.agent.capability.config import CapabilityConfig
 from agent_py_agent.tests._tool_runtime_harness import make_test_protocol_snapshot
+from agent_py_agent.tests.support.slice_clock import module_clock
 
 
 def test_tool_input_progress_uses_live_config_and_preserves_sink_order(monkeypatch):
@@ -49,7 +50,7 @@ def test_tool_input_progress_uses_live_config_and_preserves_sink_order(monkeypat
 
     monkeypatch.setattr(generation, "trace_runner_model_stream_active", trace)
     times = iter((100.0, 115.0, 130.0))
-    monkeypatch.setattr(generation.time, "monotonic", lambda: next(times))
+    module_clock(monkeypatch, generation, monotonic=lambda: next(times))
 
     callback = generation._tool_input_progress_callback(backend, state)
     disabled = {"received_chars": 4}

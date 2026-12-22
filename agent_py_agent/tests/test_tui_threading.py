@@ -4,11 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.cli.chat_parts import tui_runtime
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
 from agent_py_agent.cli.chat_parts.tui_threading import (
     _publish_background_activity,
     _refresh_loop,
 )
+from agent_py_agent.tests.support.slice_clock import module_clock
 
 
 def test_child_context_uses_root_client_refresh_health_without_copying_state():
@@ -55,10 +57,7 @@ class _RefreshDecisions:
 
 def test_runtime_periodic_refresh_stops_when_visible_animation_finishes(monkeypatch) -> None:
     clock = iter([10.0, 10.2, 11.0, 11.2, 12.0, 12.1])
-    monkeypatch.setattr(
-        "agent_py_agent.cli.chat_parts.tui_runtime.time.monotonic",
-        lambda: next(clock),
-    )
+    module_clock(monkeypatch, tui_runtime, monotonic=lambda: next(clock))
     runtime = TuiRuntime("refresh-runtime")
     assert runtime.needs_periodic_refresh() is False
 

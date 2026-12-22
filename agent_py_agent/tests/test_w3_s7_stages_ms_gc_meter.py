@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gc
+import sys
 import time
 
 from agent_py_agent.agent.agent_core import tool_model_generation as generation
@@ -30,10 +31,18 @@ def test_gc_meter_measures_a_collection_inside_a_window():
 
 def test_gc_meter_never_consumes_a_patched_clock(monkeypatch):
     gc_pause_meter.install()
-    observed = iter((100.0, 101.0))
-    monkeypatch.setattr(time, "monotonic", lambda: next(observed))
+    real, readers = time.monotonic, []
+
+    # 换的是全局时钟，同进程前面用例留下的线程也会读它；只问计量回调自己读没读。
+    def patched():
+        readers.append(sys._getframe(1).f_globals["__name__"])
+        return real()
+
+    monkeypatch.setattr(time, "monotonic", patched)
+    before = gc_pause_meter.snapshot()["count"]
     gc.collect()
-    assert next(observed) == 100.0
+    assert gc_pause_meter.snapshot()["count"] > before
+    assert gc_pause_meter.__name__ not in readers
 
 
 def test_record_start_writes_stage_breakdown(tmp_path, monkeypatch):
