@@ -10,7 +10,7 @@ from functools import lru_cache
 def _indicator_patterns():
     return tuple((kind, re.compile(pattern, re.IGNORECASE)) for kind, pattern in (
         ('url', r'https?://[^\s<>"\x27]+'),
-        ('email', r'(?<![\w.+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,63}\b'),
+        ('email', r'(?<![\w.%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,63}\b'),
         ('ipv4', r'(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])'),
         ('ipv6', r'(?<![\w:])(?:[0-9a-f]{0,4}:){2,}[0-9a-f:.]*(?![\w:])'),
         ('domain', r'(?<![\w.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?![\w.-])'),

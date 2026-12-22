@@ -381,8 +381,9 @@ def _target_tokens_from_text(text: str) -> list[str]:
 
 
 def _target_file_match_candidates(text: str) -> list[str]:
+    # 只从一段连续字符的开头找：结果里常有很长的编码串，逐个字符重试会随长度平方变慢。
     return [
         match
-        for match in re.findall(r"[\w./~:-]+\.(?:html|css|js|ts|tsx|jsx|py|md|json|txt|csv|yaml|yml)", str(text or ""))
+        for match in re.findall(r"(?<![\w./~:-])[\w./~:-]+\.(?:html|css|js|ts|tsx|jsx|py|md|json|txt|csv|yaml|yml)", str(text or ""))
         if "://" not in match
     ]
