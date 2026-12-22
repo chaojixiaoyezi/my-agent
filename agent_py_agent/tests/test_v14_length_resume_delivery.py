@@ -104,13 +104,16 @@ def _loop(monkeypatch, tmp_path, script, *, cancel_after=None, configure=None):
     import threading
 
     from agent_py_agent.agent.agent_core import _tool_loop_service as tls
+    from agent_py_agent.agent.agent_core import tool_model_generation
     from agent_py_agent.agent.concurrency.interrupt import set_interrupt
+    from agent_py_agent.tests.support.slice_clock import slice_clock
     from agent_py_agent.tests.test_timeout_recovery_delivery import (
         _FakeAgent,
         _params,
         _RecordingPrompts,
     )
 
+    slice_clock(monkeypatch, tool_model_generation)  # 借来的宿主只给请求 20 毫秒，机器慢时正常的一枪不该超时
     params = _params(run_id="length-edges")
     main_thread = threading.get_ident()
 
