@@ -7113,7 +7113,7 @@
       "value": 1048576,
       "unit": "字节",
       "category": "上限预算",
-      "description": "一条请求记录改写前允许读回的最大字节数，超过就不再改写。"
+      "description": "measured: 12-22 普通消息的记录 2 KB 到 10 KB；800,000 字节的消息 2.5 秒正常答完。"
     },
     {
       "name": "GATEWAY_STATE_MAX_BYTES",
