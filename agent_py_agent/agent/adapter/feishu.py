@@ -77,7 +77,7 @@ _FEISHU_RETRYABLE_HTTP_STATUS = frozenset({408, 429, 500, 502, 503, 504})
 # 飞书说"太快了"的业务码；它和 HTTP 429 都表示这次请求没有执行。
 _FEISHU_TOO_FAST_CODE = 99991400
 # 飞书一次加急最多收 200 个人。
-_FEISHU_URGENT_PEOPLE_PER_CALL = 200
+_FEISHU_URGENT_CALL_MEMBERS = 200
 # 飞书发送失败时最多解析 16 KiB 错误体；超限不作为收件人拒绝的依据。
 _SEND_ERROR_BYTES = 16_384
 _FEISHU_IDENTITY_NAME_WRITE_BUSY = "FEISHU_IDENTITY_NAME_WRITE_BUSY"
@@ -2230,8 +2230,8 @@ class _FeishuCallbackHandler(BaseHTTPRequestHandler):
 
 
 def _make_feishu_urgent(adapter: FeishuAdapter, message_id: str, kind: str, people: tuple[str, ...]) -> UrgentOutcome:
-    if len(people) > _FEISHU_URGENT_PEOPLE_PER_CALL:
-        return UrgentOutcome(kind, 'rejected', reason=f'飞书一次最多加急 {_FEISHU_URGENT_PEOPLE_PER_CALL} 人，这次没有加急')
+    if len(people) > _FEISHU_URGENT_CALL_MEMBERS:
+        return UrgentOutcome(kind, 'rejected', reason=f'飞书一次最多加急 {_FEISHU_URGENT_CALL_MEMBERS} 人，这次没有加急')
     token = adapter._get_tenant_access_token()
     if not token:
         return UrgentOutcome(kind, 'rejected', reason='拿不到飞书的访问凭证，没有加急')
