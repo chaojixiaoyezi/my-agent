@@ -42,6 +42,13 @@ from agent_py_agent.tests.test_issues_w3_transcript_index_gc import rotation as 
 compact_case = _compact_case
 
 
+def _set_lane_monotonic(monkeypatch, monotonic):
+    # Linux 三文件组合：全局时钟归零会让已启动的 MCP 回收线程按旧单调时刻长等。
+    clock = SimpleNamespace(monotonic=monotonic)
+    monkeypatch.setattr(storage_lanes, "time", clock)
+    monkeypatch.setattr(hamt, "time", clock)
+
+
 def _age_packed_index(namespace, *, days=8):
     from agent_py_agent.agent.conversation.immutable_node_store import ImmutableNodeStore
 
@@ -168,7 +175,7 @@ def test_first_thread_marks_150_committed_checkpoints_before_sweeping(compact_ca
         clock[0] += 0.0001
         return original_read(work, size)
 
-    monkeypatch.setattr(storage_lanes.time, "monotonic", lambda: clock[0])
+    _set_lane_monotonic(monkeypatch, lambda: clock[0])
     monkeypatch.setattr(hamt._LaneWork, "read", measured)
     result = compact.maintain_compact_reachability_lane(request_for(home_for(case)))
     assert clock[0] < storage_lanes.STORAGE_LANE_SLICE_MS / 1000
@@ -301,7 +308,7 @@ def test_legacy_pending_dict_keeps_original_grace_timestamp(compact_case, monkey
 
 
 def test_pending_capacity_is_bounded_and_does_not_reset_grace(compact_case, monkeypatch):
-    monkeypatch.setattr(storage_lanes.time, "monotonic", lambda: 0)
+    _set_lane_monotonic(monkeypatch, lambda: 0)
     cases = _rotations(compact_case, monkeypatch, count=3)
     monkeypatch.setattr(transcript, "TRANSCRIPT_INDEX_PENDING_MAX_COUNT", 2, raising=False)
     request = request_for(home_for(compact_case), kind="conversation_messages")
@@ -322,7 +329,7 @@ def test_pending_capacity_is_bounded_and_does_not_reset_grace(compact_case, monk
 
 def test_first_allowance_is_independent_metered_once_and_closed(compact_case, monkeypatch):
     clock = [100.0]
-    monkeypatch.setattr(storage_lanes.time, "monotonic", lambda: clock[0])
+    _set_lane_monotonic(monkeypatch, lambda: clock[0])
     request = replace(request_for(home_for(compact_case)),
                       budget=storage_lanes.StorageLaneBudget(3, 10, 100.005))
     work = hamt._LaneWork(request)
@@ -393,7 +400,7 @@ def test_pending_identity_includes_conversation_root(compact_case, monkeypatch):
 
 
 def test_pending_cursor_reserves_space_for_long_unicode_roots(compact_case, monkeypatch):
-    monkeypatch.setattr(storage_lanes.time, "monotonic", lambda: 0)
+    _set_lane_monotonic(monkeypatch, lambda: 0)
     root = compact_case.root / "workspace/runtime/workspaces" / ("汉" * 80) / "conversations"
     for number in range(48):
         (root / "messages" / "archive" / f"thread-{number:02d}" / "index").mkdir(parents=True)
@@ -754,7 +761,7 @@ def test_transcript_pending_list_runs_grace_in_parallel(compact_case, monkeypatc
 
 
 def test_pending_list_keeps_cursor_bounded(compact_case, monkeypatch):
-    monkeypatch.setattr(storage_lanes.time, "monotonic", lambda: 0)
+    _set_lane_monotonic(monkeypatch, lambda: 0)
     root = compact_case.root / "conversations"
     names = [f"thread-{number:02d}-" + "x" * 190 for number in range(49)]
     assert all(len(tid) == 200 for tid in names)
