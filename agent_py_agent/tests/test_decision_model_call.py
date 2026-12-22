@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.backends import bounded_call, gateway_helpers
+from agent_py_agent.agent.backends import bounded_call, gateway_helpers, gateway_request_limits
 from agent_py_agent.agent.backends.base import BackendOptions
 from agent_py_agent.agent.backends.bounded_call import (
     BoundedCallBusyError,
@@ -334,16 +334,24 @@ def test_provider_timeout_preserves_original_stage():
 
 def test_late_caller_handoff_does_not_finish_an_on_time_worker_result(monkeypatch):
     original = service.call_with_deadline
+    worker_returned = threading.Event()
+    started = time.monotonic()
+    deadline = started + 0.05
+    # Linux CI 在原 worker 返回前就耗尽 50 ms；这里只在真实交接处推进逻辑时钟。
+    clock = SimpleNamespace(monotonic=lambda: deadline if worker_returned.is_set() else started)
+    for module in (service, bounded_call, gateway_request_limits):
+        monkeypatch.setattr(module, "time", clock)
 
     def delayed_handoff(*args, **kwargs):
         result = original(*args, **kwargs)
-        threading.Event().wait(max(0, kwargs["deadline"] - time.monotonic()) + 0.01)
+        worker_returned.set()
         return result
 
     monkeypatch.setattr(service, "call_with_deadline", delayed_handoff)
     agent = _agent()
-    with pytest.raises(ProviderTimeoutError):
-        _invoke(agent, _Backend(), deadline=time.monotonic() + 0.05)
+    with pytest.raises(ProviderTimeoutError) as caught:
+        _invoke(agent, _Backend(), deadline=deadline)
+    assert caught.value.stage == "wall_clock"
     record = agent._model_call_ledger.records()[0]
     assert record.status == "timed_out" and record.finished_at is None
 
