@@ -2336,6 +2336,8 @@ agent_py_agent/
 |   |   |-- alert_topic_anchors.py # Owner 逐事件告警根锚点与幂等发送状态，未知结果不触发第二条根消息
 |   |   |-- script_repair.py # 失败脚本的修复草稿、监控暂停与前台决定
 |   |   |-- monitor_attention.py # 监控需处理事项：未确认轮次、同因合并提醒与退避、恢复提醒、/schedule settle
+|   |   |-- delivery_extras.py # 监控通知的加急方式和通知机器人名单：校验、找人、能不能加急、给人看的说明
+|   |   |-- notice_reach.py # 监控运行时的加急和转告：哪条通知响、独立工位转告、逐人逐种结果和失败告知
 |   |   `-- monitor_pool.py # 监控专用有界线程池与非阻塞准入，保留原工作流并发策略
 |   `-- workflows/
 |       `-- concurrency_policy.py # 监控运行池并发准入
@@ -3412,6 +3414,11 @@ IM 多任务和公共包的新长期入口及关键文件职责（均复用原 S
 |-- agent_py_agent/tests/test_im_tool_liveness.py # 静默长工具、取消及原 Registry/流出口心跳回归
 |-- agent_py_agent/tests/test_im_interaction_refs.py # 私聊交互引用的签名、身份和受保护存储回归
 |-- agent_py_agent/tests/test_scheduler_delivery_policy.py # IM 巡检内部结果、通知更新与原 run 冻结策略
+|-- agent_py_agent/tests/_monitor_reach.py # 加急和转告测试的共用环境：飞书用户、飞书群、TUI 管理员
+|-- agent_py_agent/tests/test_monitor_reach_settings.py # 加急和转告的设置、拒绝、说明文字与旧记录不变
+|-- agent_py_agent/tests/test_monitor_reach_runs.py # 哪条通知响、结果记录、失败告知、中断点与重试
+|-- agent_py_agent/tests/test_monitor_reach_scripts.py # 不经过模型的监控和脚本消息自带的加急、转告
+|-- agent_py_agent/tests/test_monitor_reach_end_to_end.py # 两个飞书应用的真实 HTTP 投递（本机替身）
 |-- agent_py_agent/tests/test_im_control_cards.py # 原生卡片运输、真实消息身份与 SDK/webhook 回调归一
 |-- agent_py_agent/tests/test_im_tool_approval.py # 无 TUI 主子孙私人审批、解锁、防转发及真实 HTTP 接线
 `-- docs/design/

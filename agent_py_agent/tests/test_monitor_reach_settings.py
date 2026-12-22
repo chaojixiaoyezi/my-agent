@@ -121,6 +121,27 @@ def test_a_tui_only_target_refuses_urgent_and_names_two_ways_out(tmp_path, monke
     assert outcome.ok, payload
 
 
+def test_a_target_that_is_no_longer_bound_is_refused_with_the_known_reason(tmp_path, monkeypatch):
+    from agent_py_agent.agent.user_space.admin_channel_identity import remove_admin_channel_identity
+
+    case = reach_case(tmp_path, monkeypatch, "tui-admin")
+    job = create(case, {})
+    remove_admin_channel_identity(case.agent.home_paths.root, "feishu", "ou_admin")
+    outcome, payload = schedule(case, "update_delivery", job_id=job["job_id"], delivery={"urgent": ["phone"]})
+    assert not outcome.ok and outcome.error_code == "SCHEDULE_DELIVERY_TARGET_UNAUTHORIZED", payload
+    assert "delivery_extras" not in case.repo.get_job(job["job_id"])
+
+
+def test_a_monitor_whose_chat_is_gone_cannot_ring_there(tmp_path, monkeypatch):
+    from agent_py_agent.agent.scheduler.delivery_extras import require_ringable
+    from agent_py_agent.agent.scheduler.schedule import ScheduleValidationError
+
+    case = reach_case(tmp_path, monkeypatch, "feishu-user")
+    job = create(case, {})
+    with pytest.raises(ScheduleValidationError, match="不支持电话加急"):
+        require_ringable(case.agent, job["delivery"], {**job, "source_thread_id": "thread-gone"}, ["phone"], asked=True)
+
+
 def test_a_group_monitor_without_a_known_creator_cannot_ring(tmp_path, monkeypatch):
     case = reach_case(tmp_path, monkeypatch, "feishu-group")
     job = create(case, {})

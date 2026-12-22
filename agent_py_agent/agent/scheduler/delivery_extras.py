@@ -8,7 +8,7 @@ import re
 from ..contracts.delivery_schema import DELIVERY_EXTRA_FIELDS
 from ..conversation.channels import URGENT_KINDS, supports_transcript_delivery
 from ..delivery.registry import NOTIFY_CHANNEL
-from .delivery_policy import available_delivery_targets
+from .delivery_policy import available_delivery_targets, verified_target_row
 from .schedule import ScheduleValidationError
 
 _KIND_TEXT = {'app': '应用内', 'sms': '短信', 'phone': '电话'}
@@ -135,7 +135,7 @@ def require_ringable(agent, delivery, job, kinds, *, asked) -> None:
 
 
 def _notice_channels(agent, delivery, job) -> list[str]:
-    """通知会发到哪些渠道，本机会话记成空串；来源会话的渠道只认它登记的绑定。"""
+    """通知会发到哪些渠道，本机会话记成空串；来源会话的渠道只认它登记的绑定，绑定已经失效的目标按原规则拒绝。"""
     specs = list(delivery.get('targets') or [{'target_kind': 'origin'}])
     if delivery.get('include_origin'):
         specs.append({'target_kind': 'origin'})
@@ -143,7 +143,7 @@ def _notice_channels(agent, delivery, job) -> list[str]:
     channels = []
     for spec in specs:
         if spec['target_kind'] == 'channel_binding':
-            row = rows[spec['binding_id']]
+            row = verified_target_row(rows, spec)
             channels.append('' if row['local'] else row['channel'])
         elif spec['target_kind'] == 'origin':
             channels.extend(_origin_channels(agent, job))
@@ -153,8 +153,9 @@ def _notice_channels(agent, delivery, job) -> list[str]:
 def _origin_channels(agent, job) -> list[str]:
     if job.get('notification_binding'):
         return [job['notification_binding']['binding']['channel']]
-    thread = agent.conversation_store.threads.require(job.get('source_thread_id') or job['thread_id'])
-    return [binding.channel for binding in thread.channel_bindings if not supports_transcript_delivery(binding.channel)]
+    thread = agent.conversation_store.threads.load(job.get('source_thread_id') or job['thread_id'])
+    bindings = thread.channel_bindings if thread is not None else ()
+    return [binding.channel for binding in bindings if not supports_transcript_delivery(binding.channel)]
 
 
 def visible_delivery(job, delivery) -> dict:

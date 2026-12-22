@@ -71,6 +71,19 @@ def test_a_finding_rings_its_target_and_reaches_every_listed_person_once(tmp_pat
     assert case.access.askers[-1] == (None if owner == "tui-admin" else CREATOR[owner])
 
 
+@pytest.mark.parametrize("owner", OWNERS)
+def test_a_reminder_that_runs_once_rings_and_reaches_the_others(tmp_path, monkeypatch, owner):
+    """“一小时后打电话提醒我和张三”：只跑一次的监控跑完就结束了，转告不能跟着没了。"""
+    case = reach_case(tmp_path, monkeypatch, owner)
+    outcome, payload = schedule(case, "create", delivery={**case.delivery, **FULL}, schedule_kind="at", after_seconds=3600, every_seconds=None)
+    assert outcome.ok, payload
+    job = case.repo.get_job(payload["job"]["job_id"])
+    row = run_round(case, job, text="该开会了")
+    assert row["status"] == "done" and case.repo.get_job(job["job_id"])["next_run_at"] == 0
+    assert case.transport.texts() == ["该开会了"] and case.transport.texts(NOTIFY_CHANNEL) == ["该开会了", "该开会了"]
+    assert row["notice_outcomes"]["people"] == {"": OK_PEOPLE}
+
+
 @pytest.mark.parametrize("owner", ["feishu-user", "feishu-group"])
 def test_slash_history_shows_the_outcome(tmp_path, monkeypatch, owner):
     case = reach_case(tmp_path, monkeypatch, owner)
@@ -489,6 +502,20 @@ def test_an_archive_only_monitor_still_tells_the_other_people(tmp_path, monkeypa
     row = run_round(case, job)
     assert row["delivery_status"] == "local_only" and case.transport.texts() == []
     assert case.transport.messages == [(NOTIFY_CHANNEL, "on_zhang", "库存只剩 3 件")] and case.transport.rings == []
+
+
+@pytest.mark.parametrize("owner", ["feishu-user", "feishu-group", "tui-admin"])
+@pytest.mark.parametrize("mode", ["local", "origin"])
+def test_the_creator_hears_about_an_unreached_person_even_without_a_notice_of_his_own(tmp_path, monkeypatch, owner, mode):
+    """只留档的监控、通知写在本机会话里的监控：有人没通知到，照样在原提醒渠道说一次。"""
+    case = reach_case(tmp_path, monkeypatch, owner)
+    case.transport.refusals["on_zhang"] = {"delivery_status": "failed", "error_code": "CHANNEL_RECIPIENT_REJECTED",
+                                          "effect_outcome": "not_started", "provider_code": 230013}
+    outcome, payload = schedule(case, "create", delivery={"mode": mode, "notify": {"people": [PHONE]}})
+    assert outcome.ok, payload
+    row = run_round(case, case.repo.get_job(payload["job"]["job_id"]))
+    assert row["notice_outcomes"]["people"][""][0]["status"] == "refused"
+    assert len([text for text in heard(case) if "没有通知到 张三：" in text]) == 1
 
 
 def test_attachments_are_named_because_the_notify_bot_sends_text_only(tmp_path, monkeypatch):
