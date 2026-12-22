@@ -1,6 +1,7 @@
 """普通探针只查元数据；换库只在连接已关闭的边界核对 SQLite 排他锁。"""
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import stat
@@ -164,6 +165,30 @@ def _opened_sqlite_header(db: Path, *, near: int | None = None) -> bytes:
     if descriptor is not None:
         _remember_header_fd(identity, descriptor)
     return header
+
+
+# 宿主与常见工具给 SQLite 主库用的后缀。-wal 和 -journal 上没有 SQLite 记录锁，照普通文件读即可。
+_DATABASE_NAME_SUFFIXES = (".db", ".sqlite3", ".sqlite")
+
+
+# LLM: 读文件和文本搜索在宿主进程里打开模型指名的路径，那可能正是本进程连着的库：普通描述符一关，它的全部记录锁就没了，别的
+#   进程随后可以截短 -shm。这里只让 SQLite 自己打开、关闭，借它的描述符看库头。名字不像库的不做任何 IO。
+# 函数用途: 判断一个已解析的路径是不是 SQLite 主库或它的 -shm；库正被换代或额度用尽时抛 BlockingIOError。
+def is_sqlite_file(path: Path) -> bool:
+    from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+
+    main = path.with_name(path.name.removesuffix("-shm"))
+    if not main.name.endswith(_DATABASE_NAME_SUFFIXES):
+        return False
+    near = lowest_free_descriptor()
+    try:
+        with closing(open_budgeted_sqlite(main, main.absolute().as_uri() + "?mode=ro", uri=True, timeout=0)):
+            return _opened_sqlite_header(main, near=near)[:16] == b"SQLite format 3\x00"
+    except RuntimeDatabaseDeferred as error:
+        raise BlockingIOError(errno.EAGAIN, "SQLite 数据库正忙，请稍后重试", str(path)) from error
+    # absent: SQLite 打不开它（没有权限、是目录、-shm 旁没有主库）：没有连接会在上面，由调用方按普通文件报原因
+    except sqlite3.OperationalError:
+        return False
 
 
 def require_plain_sqlite_files(db: Path, *, beneath: Path | None = None) -> None:
