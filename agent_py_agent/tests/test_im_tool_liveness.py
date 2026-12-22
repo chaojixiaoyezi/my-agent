@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import threading
 import time
 from dataclasses import replace
@@ -159,13 +160,15 @@ def test_real_silent_shell_updates_window_and_stops_after_final(tmp_path):
 
     duration = float(os.environ.get("MY_AGENT_REAL_LONG_TOOL_SECONDS", "2.5"))
     interval = 120.0 if duration >= 125 else 1.0
+    updates_expected = duration >= 245 or duration < 125
     writer = BufferedChunkStreamWriter(tmp_path / "chunks.jsonl", delivery_channel="feishu")
     writer.set_verbose_level("off", timezone="Asia/Shanghai")
     provider = Adapter()
     registry = ChannelAdapterRegistry()
     registry.register_adapter("feishu", provider, capabilities=ChannelCapabilities(edit_progress=True))
     service = DeliveryService(registry)
-    store = GatewayReplyDeliveryStore(tmp_path / "delivery")
+    # 目录名与产品一致，待发索引才是 WAL：命令结束时可能还有一拍在心跳线程里提交，主线程此刻读索引不能互相挡住。
+    store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
     final = [None]
     finals = []
 
@@ -179,13 +182,19 @@ def test_real_silent_shell_updates_window_and_stops_after_final(tmp_path):
         deliver_progress=lambda row, text: send_gateway_draft(service, row, text))
     worker.enqueue(PendingGatewayReply(request_id="gw-real-silent", channel="feishu", user_id="ou_synthetic", message_id="om_synthetic"))
 
+    # 命令要等该有的那次窗口更新真的送出才退出：固定只睡 2.5 秒时，慢机器上第一拍还没送完命令就结束了，第二拍不会再有。
+    updated = tmp_path / "window-updated"
+
     def progress(event):
         writer.write_tool_liveness(event)
         worker.run_once()
+        if provider.edits if updates_expected else provider.created:
+            updated.touch()
 
     tool = ShellTool(tmp_path)
     started = time.monotonic()
-    result = ToolExecutor().execute(ToolExecutorRequest(call=_call(tool, {"command": f"sleep {duration:g}", "timeout": int(duration) + 16}),
+    command = f"sleep {duration:g}; until [ -e {shlex.quote(str(updated))} ]; do sleep 0.05; done"
+    result = ToolExecutor().execute(ToolExecutorRequest(call=_call(tool, {"command": command, "timeout": int(duration) + 16}),
         runtime_snapshot=_snapshot(tool), workspace_root=tmp_path, operation_store_required=False,
         on_handler_progress=progress, handler_progress_interval_seconds=interval))
     assert result.result.ok and result.result.handler_executed, (result.result.error_code, result.result.output)
@@ -193,7 +202,7 @@ def test_real_silent_shell_updates_window_and_stops_after_final(tmp_path):
     assert len(provider.created) == 1
     preview = store.pending()[0].progress_draft["content"]
     assert "执行中：run_command" in preview and "更新于 " in preview and len(preview) <= 100
-    if duration >= 245 or duration < 125:
+    if updates_expected:
         assert provider.edits and all(identity == "om_preview" for identity, _ in provider.edits)
     final[0] = "独立完整最终结果"
     worker.run_once()
