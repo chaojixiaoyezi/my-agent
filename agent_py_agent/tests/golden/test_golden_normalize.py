@@ -540,6 +540,23 @@ def test_provider_record_cursor_does_not_skip_concurrent_append(tmp_path, monkey
     assert recorder.provider_offset == len(provider.records)
 
 
+# LLM: The queued next turn may post before the recorder reads the finished one; arrival time decides, not read order.
+# 函数用途: Reproduce the early next-turn request that used to be filed under the turn that had just finished.
+def test_provider_request_of_the_next_queued_turn_is_not_filed_under_the_finished_one(tmp_path):
+    from agent_py_agent.tests.slo.fake_provider import FakeProvider
+
+    from .recorder import Recorder
+    provider = FakeProvider(tmp_path / "provider")
+    provider.base_url = "http://127.0.0.1:1/v1"
+    same = {"method": "POST", "path": "/v1/chat/completions", "body": {"messages": []}, "is_probe": False}
+    provider.records += [{**same, "connection_id": "own"}, {**same, "connection_id": "next"}]
+    provider.received_at += [1.0, 2.5]
+    recorder = Recorder(tmp_path / "evidence")
+    recorder.provider(provider, until=2.0, request_id="finished")
+    recorder.provider(provider, until=3.0, request_id="queued")
+    assert [(row["connection_id"], row["request_id"]) for row in recorder.events] == [("own", "finished"), ("next", "queued")]
+
+
 # LLM: Releasing an earlier scenario phase must not unblock a later recovery phase.
 # 函数用途: Prove named provider gates are independent and separately releasable.
 def test_provider_phase_releases_do_not_leak(tmp_path):

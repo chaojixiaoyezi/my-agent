@@ -29,6 +29,7 @@ class FakeProvider:
         self.teardown_seconds = teardown_seconds
         self.active_requests = set()
         self.records, self.tokens, self.errors = [], [], []
+        self.received_at = []  # 与 records 同序的到达时刻；不放进证据行，免得改动已提交的轨迹
         self.replacements = {}
         self.accepts = self.handshakes = 0
         self.condition = threading.Condition()
@@ -147,6 +148,7 @@ class FakeProvider:
                            "body_hash": hashlib.sha256(raw).hexdigest(), "body": body,
                            "connection_id": str(self.client_address), "turn": index, "is_probe": probe}
                     provider.records.append(row)
+                    provider.received_at.append(time.time())
                     provider.condition.notify_all()
                 if probe:
                     nonce = re.search(r"nonce ([0-9a-f]+)", str(body["messages"][-1]["content"])).group(1)

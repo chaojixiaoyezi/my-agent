@@ -403,7 +403,7 @@ class Replayer:
             return row
         if state.get("restart_before_provider_post"):
             assert sum(not record["is_probe"] for record in self.provider.records) == state["provider_count_before"] + 1
-        self.recorder.provider(self.provider, **self.fence(row))
+        self.recorder.provider(self.provider, until=row["completed_at"], **self.fence(row))
         closeout = row.get("capability_closeout")
         response = row["terminal_response"]
         delivery = response.get("response") if row.get("ok") else None

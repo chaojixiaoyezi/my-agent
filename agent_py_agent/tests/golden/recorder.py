@@ -1,6 +1,7 @@
 """Capture raw source evidence alongside a causally ordered Gateway contract trace."""
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import re
@@ -51,10 +52,13 @@ class Recorder:
             state=state, disposition=disposition, raw_index=index, **fields)
 
     # LLM: Provider requests include body hashes and actual transport ids; complete bodies stay in raw evidence.
+    #   同会话排队的下一轮可能在本轮收尾时就已发出请求；晚于 until（本轮完成时刻）到达的留给下一轮，不按读取先后归属。
     # 函数用途: Drain newly observed model calls in original provider order.
-    def provider(self, provider, *, request_id=None, thread_id=None, execution_attempt_id=None, lease_epoch=0):
+    def provider(self, provider, *, until=None, request_id=None, thread_id=None, execution_attempt_id=None, lease_epoch=0):
         with provider.condition:
             batch = list(provider.records[self.provider_offset:])
+            if until is not None:
+                batch = batch[:max(0, bisect.bisect_right(provider.received_at, until) - self.provider_offset)]
             end = self.provider_offset + len(batch)
         for row in batch:
             index = self.raw("provider", row)
