@@ -110,6 +110,9 @@ def _mock_agent_for_doctor(tmp_path, cfg: DoctorMockConfig | None = None):
         "subagents.workspace": tmp_path / "subagents",
         "config.gateway_processing_timeout_seconds": 300,
         "config.workspace_root": "",
+        "config.feishu_notify_app_id": "",
+        "config.feishu_notify_app_secret": "",
+        "channel_registry.adapter_for.return_value": None,
     })
     mock_agent.root = tmp_path
     mock_agent.local_store.missing_content_files.return_value = cfg.missing_files or []

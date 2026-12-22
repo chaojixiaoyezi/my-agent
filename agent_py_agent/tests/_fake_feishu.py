@@ -16,7 +16,7 @@ class FakeFeishu:
     """apps 是应用凭据；people 是 {'union_id', 'mobile', 'email', 'open_ids': {app: open_id}} 的列表。
 
     script[endpoint] 是接下来几次调用的答复，用完后恢复正常答复；每项是 (HTTP 状态, JSON 正文)，
-    或一个收到 Call 后返回它的函数；返回 None 表示断开连接、不给答复。
+    或一个收到 Call 后返回它的函数；返回 None 表示断开连接、不给答复，返回 'usual' 表示照常答复。
     """
 
     def __init__(self, apps=None):
@@ -41,9 +41,8 @@ class FakeFeishu:
             self.calls.append(call)
             scripted = self.script.get(call.endpoint)
             step = scripted.pop(0) if scripted else None
-        if step is None:
-            return self._usual(call)
-        return step(call) if callable(step) else step
+        answer = 'usual' if step is None else step(call) if callable(step) else step
+        return self._usual(call) if answer == 'usual' else answer
 
     def _usual(self, call):
         if call.endpoint == 'auth':
@@ -54,6 +53,8 @@ class FakeFeishu:
             return 400, {'code': 99991663, 'msg': 'Invalid access token'}
         if call.endpoint in {'send', 'reply'}:
             return 200, {'code': 0, 'data': self._message(call)}
+        if call.endpoint in {'files', 'images'}:
+            return 200, {'code': 0, 'data': {call.endpoint.removesuffix('s') + '_key': 'uploaded'}}
         if call.endpoint.startswith('urgent_'):
             if self.messages.get(call.path.split('/')[-2]) != call.app:
                 return 400, {'code': 230012, 'msg': 'the message was not sent by this bot'}
@@ -88,7 +89,8 @@ class _Handler(BaseHTTPRequestHandler):
     def _serve(self):
         url = urlsplit(self.path)
         path = url.path.removeprefix('/open-apis')
-        body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', 0))) or '{}')
+        raw = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        body = {} if self.headers.get('Content-Type', '').startswith('multipart/') else json.loads(raw or '{}')
         last = path.split('/')[-1]
         endpoint = ('auth' if path.startswith('/auth/') else 'send' if path == '/im/v1/messages'
                     else 'user' if path.startswith('/contact/v3/users/') and last != 'batch_get_id' else last)

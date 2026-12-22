@@ -40,6 +40,7 @@ from .adapter_daemon import (
     AdapterDaemonRequest,
     AdapterStopRequest,
     adapter_stop_path,
+    checked_notify_bot,
     daemonize_adapter,
     print_daemon_adapter_status,
     stop_adapter_daemon,
@@ -445,6 +446,9 @@ def cmd_adapter_status(args) -> int:
     agent = make_lightweight_cli_agent_context(args, factory=make_agent)
     options = _adapter_options_from_args(args)
     gpaths = gateway_paths(agent)
+    from ..agent.delivery.registry import build_default_channel_registry
+
+    print(f"notify bot: {checked_notify_bot(agent.config, build_default_channel_registry(agent.config))['message']}", file=sys.stderr)
     pid_file = options.pid_file if options.pid_file else gpaths.adapter_pid
     pid = get_running_pid(pid_file)
     if pid is not None:

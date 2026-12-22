@@ -114,6 +114,17 @@ def print_daemon_adapter_status(pid: int, pid_file: Path, gpaths) -> None:
         print(f"  state: {state.get('state', 'unknown')}", file=sys.stderr)
 
 
+# LLM: 命令行进程里没有 Gateway 用过的访问凭证，所以当场核实一次；没有配置时不联网。
+# 函数用途: 给适配器状态和体检说明通知机器人能不能用。
+def checked_notify_bot(config, registry) -> dict[str, object]:
+    from ..agent.delivery.registry import NOTIFY_CHANNEL, notify_bot_facts
+
+    adapter = registry.adapter_for(NOTIFY_CHANNEL)
+    if adapter is not None:
+        adapter.check_credentials()
+    return notify_bot_facts(config, adapter)
+
+
 def read_adapter_state(gpaths) -> dict[str, Any] | None:
     payload = read_adapter_state_report(gpaths).payload
     return payload or None

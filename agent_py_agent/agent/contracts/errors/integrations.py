@@ -326,6 +326,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "外部通道适配器或凭据不可用；修复管理员配置并重建适配器后再发送。",
     ),
     error_entry(
+        "CHANNEL_CREDENTIALS_REJECTED", "orchestration",
+        RecoveryAction.REPAIR_CHANNEL,
+        "平台不认这个机器人的应用凭证（App ID 或 App Secret），消息没有发出；请管理员核对配置里的两项并重启 Gateway，不要盲目重发。",
+    ),
+    error_entry(
         "CHANNEL_ADAPTER_NOT_RUNNING", "orchestration",
         RecoveryAction.REPAIR_CHANNEL,
         "通道适配器未运行；先按通道生命周期恢复并确认结构化健康状态，再重试投递。",
