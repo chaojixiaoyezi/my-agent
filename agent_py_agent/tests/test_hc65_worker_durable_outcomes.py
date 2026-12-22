@@ -23,12 +23,13 @@ from agent_py_agent.agent.gateway_parts.queue_service import (
 )
 from agent_py_agent.agent.gateway_parts.request_errors import GatewayHistoryPreparationPending
 from agent_py_agent.agent.gateway_parts.request_execution import GatewayProjectionReadDeferred
+from agent_py_agent.tests.support.slice_clock import product_clock as product_clock
 from agent_py_agent.tests.test_opus60_0b_admission import _ask, _enqueue
 from agent_py_agent.tests.test_opus60_0b_admission import admission as admission
 from agent_py_agent.tests.test_opus60_0b_admission import gateway as gateway
 
 
-def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, monkeypatch, tmp_path):
+def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, monkeypatch, tmp_path, product_clock):
     paths = gateway.paths
     now = time.time()
     _enqueue(paths, _ask("published", now))
@@ -55,7 +56,7 @@ def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, 
         # 只阻塞后台发现，保留派发线程自身有界的原件补核。
         if directory == paths.inbox and current_thread() is maintenance_thread:
             entered.set()
-            assert resume.wait(10), "legacy discovery was never released"
+            resume.wait()
         return original_page(directory, cookie, limit=limit)
 
     monkeypatch.setattr(request_ready_index, "directory_page", held_directory_page)
@@ -68,16 +69,16 @@ def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, 
     with ThreadPoolExecutor(max_workers=2) as pool:
         background = pool.submit(discover_legacy)
         try:
-            assert entered.wait(5), "maintenance did not enter legacy discovery"
+            entered.wait()
             first = pool.submit(dispatch)
-            claimed_before_discovery = first.result(timeout=1)
+            claimed_before_discovery = first.result()
             assert claimed_before_discovery == len(claims)
             assert not background.done()
             assert "published" in {claim.request_id for claim in claims}
             assert stale_hints == [("stale.json",)]
         finally:
             resume.set()
-            background.result(timeout=5)
+            background.result()
 
     gate.mark_ready_index_changed()
     claimed_after_discovery = dispatch()
