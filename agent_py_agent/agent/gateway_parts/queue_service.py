@@ -41,7 +41,11 @@ from .recovery import (
     gateway_request_attempts,
     terminalize_gateway_request_file,
 )
-from .request_ready_index import move_pending_request, payload_provider_backoff_fields
+from .request_ready_index import (
+    move_pending_request,
+    payload_provider_backoff_fields,
+    put_back_unclaimed_request,
+)
 from .standalone_sources import require_standalone_request
 
 _CLAIM_MODES = frozenset({"queue_worker", "inline_direct"})
@@ -457,6 +461,8 @@ def claim_request(
                         request_path.stem,
                         rollback_exc,
                     )
+                    if processing_path.exists() and not request_path.exists():
+                        put_back_unclaimed_request(processing_path, request_path)
                 return None
             claim = GatewayClaim(
                 path=processing_path,
