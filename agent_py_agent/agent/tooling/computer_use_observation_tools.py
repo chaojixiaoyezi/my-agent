@@ -274,18 +274,17 @@ def encode_call_result(body: dict, structured: dict | None, is_error: bool) -> A
 # LLM: 宿主附的 _meta 以 RequestParams.Meta（extra=allow）到达，扩展键在 model_extra 里；没有就按缺上下文处理（由观察核心判定）。
 #   采样 + OCR 是阻塞的慢活，放到工作线程里跑并 await：事件循环保持可读，宿主 /stop 发来的 notifications/cancelled 才能被
 #   底层 Server 处理（取消这次等待、丢弃结果；线程里的 OCR 跑完自然结束）。同一时刻只跑一次观察（锁），快照环不被并发写。
-#   协程被取消时置位本次调用的 cancelled 事件：排在锁后面的调用拿到锁先看它，已取消就不碰 observer；点击在复核完、真正点之前再看
-#   一次——用户按了停止之后屏幕上不会多点一下。注意有锁：取消后的下一次观察要排在被丢弃的那次 OCR 之后，不被堵的是事件循环。
+#   合成交错实测：排进 worker 锁的点击可能在 Task.cancel() 之后、协程收到 CancelledError 之前执行。
+#   先在事件循环排队，上一份原 worker 完成才放行；已进入 worker 的调用仍把取消事件交给真正点/输之前的复核。
 #   只看档由环境标记在装配处定死（observe_only 参数），执行面据此拒绝 observe_window 之外的任何工具名：目录层只列一个工具，
 #   执行层再兜一道，绕开目录直接点名也不会点到 observer 的点击/输入。
 # 函数用途: 生成底层 tools/call 处理器：观察工具自己处理，其余交给原处理器；只看档下非 observe_window 一律结构化拒绝。
 def observation_call_handler(delegate: Callable[[Any], Any], observer: Any, *,
                              observe_only: bool = False) -> Callable[[Any], Any]:
-    gate = threading.Lock()
+    gate = asyncio.Lock()
 
     def run(name: str, arguments: dict, context: CallContext) -> tuple[dict, dict | None, bool]:
-        with gate:
-            return call_observation_tool(observer, name, arguments, context)
+        return call_observation_tool(observer, name, arguments, context)
 
     async def handler(request: Any) -> Any:
         params = request.params
@@ -295,8 +294,15 @@ def observation_call_handler(delegate: Callable[[Any], Any], observer: Any, *,
         cancelled = threading.Event()
         context = CallContext(meta=extra.get(OBSERVATION_META_EXTENSION), cancelled=cancelled.is_set, observe_only=observe_only,
                               want_screenshot=_screenshot_requested(extra))
+        await gate.acquire()
         try:
-            body, structured, is_error = await asyncio.get_running_loop().run_in_executor(None, run, params.name, dict(params.arguments or {}), context)
+            work = asyncio.get_running_loop().run_in_executor(None, run, params.name, dict(params.arguments or {}), context)
+        except BaseException:
+            gate.release()
+            raise
+        work.add_done_callback(lambda _: gate.release())
+        try:
+            body, structured, is_error = await asyncio.shield(work)
         except asyncio.CancelledError:
             cancelled.set()
             raise

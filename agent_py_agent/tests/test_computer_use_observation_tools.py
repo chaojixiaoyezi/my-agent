@@ -480,39 +480,84 @@ def test_lowlevel_handler_runs_observations_off_the_event_loop_one_at_a_time(mon
 
 
 def test_cancelled_click_queued_behind_a_cancelled_slow_observation_never_clicks(monkeypatch):
-    import time
+    import threading
+    from concurrent.futures import Future
 
     types = _fake_types()
     monkeypatch.setitem(sys.modules, "mcp", SimpleNamespace(types=types))
     monkeypatch.setitem(sys.modules, "mcp.types", types)
-
-    class _Slow(_Observer):
-        def observe(self, window=None, *, want_screenshot=False):
-            time.sleep(0.3)
-            return super().observe(window, want_screenshot=want_screenshot)
-
-    observer = _Slow()
+    observe = SimpleNamespace(params=SimpleNamespace(name="observe_window", arguments={}, meta=None))
+    followup = SimpleNamespace(params=SimpleNamespace(name="observe_window", arguments={"window": "next"}, meta=None))
+    click_meta = SimpleNamespace(model_extra={OBSERVATION_META_EXTENSION: {"version": "1", "key": "ocr:1", "target": {"ref": "win:b:1", "generation": "b-1-1"}}})
+    click = SimpleNamespace(params=SimpleNamespace(name="click_candidate", arguments={"candidate_id": "cand-x"}, meta=click_meta))
 
     async def delegate(request):
         return "delegated"
 
-    handler = glue.observation_call_handler(delegate, observer)
-    observe = SimpleNamespace(params=SimpleNamespace(name="observe_window", arguments={}, meta=None))
-    click_meta = SimpleNamespace(model_extra={OBSERVATION_META_EXTENSION: {"version": "1", "key": "ocr:1", "target": {"ref": "win:b:1", "generation": "b-1-1"}}})
-    click = SimpleNamespace(params=SimpleNamespace(name="click_candidate", arguments={"candidate_id": "cand-x"}, meta=click_meta))
-
     async def scenario():
-        slow = asyncio.ensure_future(handler(observe))
-        await asyncio.sleep(0.05)
-        slow.cancel()  # 宿主 /stop：观察被丢弃，线程里的 OCR 还在跑、锁还占着
-        queued = asyncio.ensure_future(handler(click))
-        await asyncio.sleep(0.05)
-        queued.cancel()  # 宿主也取消了排队中的点击
-        await asyncio.sleep(0.6)  # 等锁放开、排队线程醒来
+        loop = asyncio.get_running_loop()
+        real_submit = loop.run_in_executor
+        observing, waiting, following = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        release, observation_done = threading.Event(), threading.Event()
+        accepted = []
 
-    asyncio.run(scenario())
-    assert [call for call in observer.calls if call[0] == "click"] == [], "用户按了停止之后屏幕上不会多点一下"
-    assert observer.calls == [("observe", None)], observer.calls
+        class _Slow(_Observer):
+            def observe(self, window=None, *, want_screenshot=False):
+                if window == "next":
+                    assert observation_done.is_set(), "原观察仍在执行时，下一个请求不能进入"
+                    return super().observe(window, want_screenshot=want_screenshot)
+                loop.call_soon_threadsafe(observing.set)
+                release.wait()
+                result = super().observe(window, want_screenshot=want_screenshot)
+                observation_done.set()
+                return result
+
+        def submit(executor, function, *args):
+            if not args or args[0] != "click_candidate":
+                return real_submit(executor, function, *args)
+            # 模拟线程池已接收、即使取消等待也须自行走完的原工作；推迟到指定交错再执行。
+            work = Future()
+            assert work.set_running_or_notify_cancel()
+            accepted.append((work, function, args))
+            return asyncio.wrap_future(work)
+
+        monkeypatch.setattr(loop, "run_in_executor", submit)
+        observer = _Slow()
+        handler = glue.observation_call_handler(delegate, observer)
+
+        async def queued_click():
+            waiting.set()
+            return await handler(click)
+
+        async def queued_followup():
+            following.set()
+            return await handler(followup)
+
+        slow = asyncio.create_task(handler(observe))
+        try:
+            await observing.wait()
+            assert slow.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await slow
+            queued = asyncio.create_task(queued_click())
+            await waiting.wait()
+            following_task = asyncio.create_task(queued_followup())
+            await following.wait()
+            assert queued.cancel()
+            # 点击取消已经被事件循环受理；在协程的 except 有机会运行前，放开观察工作。
+            release.set()
+            for work, function, args in accepted:
+                work.set_result(function(*args))
+            with pytest.raises(asyncio.CancelledError):
+                await queued
+            normal = await following_task
+            assert normal.root.isError is False and normal.root.structuredContent["window"] == "win:b:1"
+        finally:
+            release.set()
+        return observer
+
+    observer = asyncio.run(scenario())
+    assert observer.calls == [("observe", None), ("observe", "next")], "停止后的排队点击不能执行"
 
 
 def test_cancellation_during_recheck_reaches_the_real_observer_through_the_glue():
