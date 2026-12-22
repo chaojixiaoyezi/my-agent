@@ -180,7 +180,7 @@ def _upgrade_default_persona_templates(paths: MyAgentHomePaths) -> None:
 def _upgrade_one_stub(path: Path, stub: str, template: str) -> None:
     """单个根模板:内容恰为旧空壳(strip 后等于 stub)才升级为 template,否则不动。"""
     try:
-        if path.exists() and path.read_text(encoding="utf-8").strip() == stub:
+        if path.exists() and path.read_bytes().strip() == stub.encode():  # 按字节比：半截或别的编码只说明不是旧空壳
             path.write_text(template, encoding="utf-8")
     except OSError:
         pass
