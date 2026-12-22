@@ -44,6 +44,7 @@ from agent_py_agent.tests.test_gateway_unpromoted_stop import _publish
 from agent_py_agent.tests.test_gateway_unpromoted_stop import hot as hot
 from agent_py_agent.tests.test_s1_stop_obligation_self_heal import _Clock
 from agent_py_agent.tests.test_stop_authority_closure import _commit_terminal
+from agent_py_agent.tests.test_stop_convergence_state_machine import short_idle_stop_wait
 from agent_py_agent.tests.test_task_resource_stop import _write
 
 _REDO = stop_convergence.STOP_REDO_PENDING_DETAIL
@@ -87,7 +88,7 @@ def _record_stops(monkeypatch):
 
 @pytest.fixture
 def env(hot, monkeypatch):
-    monkeypatch.setattr(stop_convergence, "STOP_FIRST_CONVERGENCE_WAIT_SECONDS", 0.2)
+    short_idle_stop_wait(monkeypatch)
     ensure_gateway_folders(hot.paths)
     assert _publish(hot)
     # hot 夹具直接落盘旧 processing 原件，先由真实启动核对发布队列覆盖。
@@ -560,7 +561,7 @@ def test_a_deferred_close_requests_the_task_terminal_stop_at_first_delivery(env,
 @pytest.fixture
 def same_id(tmp_path, monkeypatch):
     """请求以自身 ID 绑定主执行身份，尚未晋升持久任务（冻结时只是请求候选）。"""
-    monkeypatch.setattr(stop_convergence, "STOP_FIRST_CONVERGENCE_WAIT_SECONDS", 0.2)
+    short_idle_stop_wait(monkeypatch)
     agent = SimpleAgent(AgentConfig(
         model_backend="echo", my_agent_home=str(tmp_path / "home"), gateway_per_user_owner_scoping=False,
     ), tmp_path)
@@ -685,7 +686,7 @@ def test_foreground_root_admission_refusal_survives_transport_exit(tmp_path, mon
         _hold_foreground_lane,
     )
 
-    monkeypatch.setattr(stop_convergence, "STOP_FIRST_CONVERGENCE_WAIT_SECONDS", 0.2)
+    short_idle_stop_wait(monkeypatch)
     base = SimpleAgent(AgentConfig(
         model_backend="echo", my_agent_home=str(tmp_path / "home"), gateway_per_user_owner_scoping=True,
     ), tmp_path)
