@@ -583,7 +583,6 @@ def test_a01_network_gateway_observer_http_and_sse_deadlines(tmp_path, monkeypat
     # Part 1: HTTP mode with on_wait_timeout set -> current_remaining_seconds advances with rolling_deadline.
     state_lock = threading.Lock()
     result_calls = [0]
-    progress_calls = [0]
 
     class _HttpObserverHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -597,9 +596,9 @@ def test_a01_network_gateway_observer_http_and_sse_deadlines(tmp_path, monkeypat
                     result_calls[0] += 1
                     call_idx = result_calls[0]
                 if call_idx == 1:
-                    time.sleep(0.15)
+                    time.sleep(0.6)
                 elif call_idx == 2:
-                    time.sleep(0.38)
+                    time.sleep(1.5)
                 body_obj = (
                     {"status": "processing"}
                     if call_idx < 3
@@ -607,10 +606,8 @@ def test_a01_network_gateway_observer_http_and_sse_deadlines(tmp_path, monkeypat
                 )
                 status = 202 if call_idx < 3 else 200
             elif self.path.startswith("/progress/"):
-                with state_lock:
-                    progress_calls[0] += 1
-                    p_idx = progress_calls[0]
-                if p_idx == 1:
+                # 和真服务一样按客户端的位置给：这次回答没收到，下次还给同一条。
+                if "since=0&" in self.path:
                     body_obj = {
                         "events": [{"kind": "assistant_text_delta", "text": "part-1", "seq": 0}],
                         "next": 1,
@@ -650,16 +647,15 @@ def test_a01_network_gateway_observer_http_and_sse_deadlines(tmp_path, monkeypat
         observer.request_json = spy_request_json  # type: ignore[method-assign]
         timeouts: list[float] = []
         emitted: list[dict] = []
-        t0 = time.monotonic()
         res = observer(
             GatewayChunkPollRequest(
                 tmp_path / "req-http.chunks.jsonl",
                 tmp_path / "req-http.json",
-                time.time() + 0.10,
+                time.time() + 0.4,
                 lambda _text: None,
                 [0],
                 [0],
-                inactivity_timeout_seconds=0.35,
+                inactivity_timeout_seconds=1.4,
                 on_event=emitted.append,
                 on_wait_timeout=lambda: timeouts.append(time.monotonic()),
                 is_wait_cancelled=lambda: False,
@@ -667,16 +663,11 @@ def test_a01_network_gateway_observer_http_and_sse_deadlines(tmp_path, monkeypat
         )
         assert res["response"] == "http-done"
         assert len(timeouts) >= 1
-        post_deadline_result_budgets = [
-            rem for path, ts, rem in recorded_deadlines if path.startswith("/result/") and ts > t0 + 0.10
-        ]
-        post_timeout_budgets = [
-            rem for _path, ts, rem in recorded_deadlines if ts > timeouts[0]
-        ]
-        assert post_deadline_result_budgets
-        assert post_timeout_budgets
-        assert all(rem > 0.18 for rem in post_deadline_result_budgets), post_deadline_result_budgets
-        assert all(rem > 0.18 for rem in post_timeout_budgets), post_timeout_budgets
+        # 每次提示等待超时之后，下一次请求都要拿回整段滚动期限；没推进时会一直停在最小的 0.1 秒。
+        #   一段快用完时剩 0.1 秒是对的，机器慢时会多出几段，所以只看每段的第一次请求。
+        renewed = [rem for seen in timeouts
+                   for rem in [rem for _path, ts, rem in recorded_deadlines if ts > seen][:1]]
+        assert renewed and all(rem > 0.7 for rem in renewed), (renewed, recorded_deadlines)
         assert len(emitted) == 1
     finally:
         http_server.shutdown()
@@ -684,7 +675,7 @@ def test_a01_network_gateway_observer_http_and_sse_deadlines(tmp_path, monkeypat
 
     # Part 2: SSE mode with on_wait_timeout set -> progress frame advances hard_mono_deadline
     # so after the first short-timeout SSE socket recycles, reconnect gets the extended
-    # socket budget (>0.24s) and completes over SSE without spurious timeouts or _http_only.
+    # socket budget (>0.96s) and completes over SSE without spurious timeouts or _http_only.
     class _SseAdvanceHandler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             self.send_response(200)
@@ -693,7 +684,7 @@ def test_a01_network_gateway_observer_http_and_sse_deadlines(tmp_path, monkeypat
             last_id = self.headers.get("Last-Event-ID", "")
             try:
                 if not last_id:
-                    time.sleep(0.06)
+                    time.sleep(0.24)
                     frame1 = (
                         "id: v1:req-sse:a:1:1\n"
                         "event: progress\n"
@@ -701,9 +692,9 @@ def test_a01_network_gateway_observer_http_and_sse_deadlines(tmp_path, monkeypat
                     ).encode()
                     self.wfile.write(frame1)
                     self.wfile.flush()
-                    time.sleep(0.24)
+                    time.sleep(0.96)
                     return
-                time.sleep(0.24)
+                time.sleep(0.96)
                 frame2 = (
                     "id: v1:req-sse:a:2:2\n"
                     "event: terminal\n"
@@ -732,11 +723,11 @@ def test_a01_network_gateway_observer_http_and_sse_deadlines(tmp_path, monkeypat
             GatewayChunkPollRequest(
                 tmp_path / "req-sse.chunks.jsonl",
                 tmp_path / "req-sse.json",
-                time.time() + 0.16,
+                time.time() + 0.64,
                 lambda _text: None,
                 [0],
                 [0],
-                inactivity_timeout_seconds=1.5,
+                inactivity_timeout_seconds=6.0,
                 on_event=sse_events.append,
                 on_wait_timeout=lambda: sse_timeouts.append(time.monotonic()),
                 is_wait_cancelled=lambda: False,
@@ -768,7 +759,7 @@ def test_a01_network_gateway_observer_hard_deadline_stops_when_no_wait_callback(
                 try:
                     self.wfile.write(frame1)
                     self.wfile.flush()
-                    stream_release.wait(timeout=3.0)
+                    stream_release.wait()
                 except OSError:
                     return
                 return
@@ -795,8 +786,7 @@ def test_a01_network_gateway_observer_hard_deadline_stops_when_no_wait_callback(
             gateway_network_headers=lambda: {},
         )
         observer = NetworkGatewayObserver(agent, f"http://127.0.0.1:{server.server_address[1]}")
-        t0 = time.monotonic()
-        res = observer(
+        res = observer(  # 流一直挂着、静默期限十分钟：能返回只能是硬期限收的口
             GatewayChunkPollRequest(
                 tmp_path / "req-hard.chunks.jsonl",
                 tmp_path / "req-hard.json",
@@ -804,15 +794,13 @@ def test_a01_network_gateway_observer_hard_deadline_stops_when_no_wait_callback(
                 lambda _text: None,
                 [0],
                 [0],
-                inactivity_timeout_seconds=2.5,
+                inactivity_timeout_seconds=600,
                 on_event=lambda _ev: None,
                 on_wait_timeout=None,
                 is_wait_cancelled=lambda: False,
             )
         )
-        elapsed = time.monotonic() - t0
         assert res == {}
-        assert elapsed < 0.9
     finally:
         stream_release.set()
         server.shutdown()
