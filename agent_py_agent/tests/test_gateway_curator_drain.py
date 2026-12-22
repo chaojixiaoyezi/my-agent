@@ -1,7 +1,7 @@
 """宿主关门后，整理任务在事务边界停下，原待办仍可续办。"""
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
-from time import monotonic
+from time import monotonic, sleep
 from types import SimpleNamespace
 
 import pytest
@@ -26,7 +26,7 @@ def test_paused_curator_releases_lease_without_waiting_for_its_own_future(tmp_pa
 
     def at_commit(*args, **kwargs):
         ready.set()
-        assert proceed.wait(5)
+        proceed.wait()
         return commit(*args, **kwargs)
 
     def run():
@@ -38,13 +38,13 @@ def test_paused_curator_releases_lease_without_waiting_for_its_own_future(tmp_pa
         future = pool.submit(run)
         control.bind(SimpleNamespace(_curator_inflight={owner: future}))
         try:
-            assert ready.wait(5)
+            ready.wait()
             before = service.state_store.load()
             assert before.active_lease and not future.cancel()
             assert control.pause_for_restart(deadline=monotonic()) == [
                 {"reason": "background_curator_future_unsettled", "ref": owner}]
             proceed.set()
-            assert future.result(timeout=1).status == "not_due"
+            assert future.result().status == "not_due"
             assert control.blockers() == []
         finally:
             proceed.set()
@@ -305,6 +305,7 @@ def test_reversible_drain_explains_continuation_in_place(capsys):
 
 @pytest.mark.parametrize("owner", ["local/main", "feishu/user/ou-drain"])
 def test_natural_stop_requires_matching_extraction_and_no_other_work(tmp_path, monkeypatch, owner):
+    from agent_py_agent.agent.backends.bounded_call import bounded_call_drain_snapshot
     from agent_py_agent.agent.conversation.background_shutdown import model_shutdown_blockers
     from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
 
@@ -316,7 +317,7 @@ def test_natural_stop_requires_matching_extraction_and_no_other_work(tmp_path, m
 
     def slow(*args, **kwargs):
         ready.set()
-        assert release.wait(5)
+        release.wait()  # 模型调用一直挂着，由用例放行：机器再慢也不会在核对证明时自己先结束
         return generate(*args, **kwargs)
 
     def run():
@@ -328,7 +329,10 @@ def test_natural_stop_requires_matching_extraction_and_no_other_work(tmp_path, m
         future = pool.submit(run)
         control.bind(SimpleNamespace(_curator_inflight={owner: future}))
         try:
-            assert ready.wait(5)
+            ready.wait()
+            # 模型已经在跑，发起它的线程可能还没记下“启动完成”；没记下之前产品按不可续处理，等它记完再停。
+            while any(call.starting for call in bounded_call_drain_snapshot()):
+                sleep(0.01)
             control.stop()
             state = service.state_store.restart_lease_snapshot()
             blockers = control.blockers() + model_shutdown_blockers()
@@ -344,7 +348,7 @@ def test_natural_stop_requires_matching_extraction_and_no_other_work(tmp_path, m
             assert proof["pending_generation"] == state.pending_reason_generations["session_close"]
         finally:
             release.set()
-        assert future.result(3).status == "not_due"
+        assert future.result().status == "not_due"
         assert state == service.state_store.restart_lease_snapshot()
 
 
@@ -386,7 +390,7 @@ def test_successor_rechecks_timed_out_inventory_before_retiring_locks(tmp_path, 
         if not workers:
             workers.append(current_thread())
             entered.set()
-            assert resume.wait(5)
+            resume.wait()
         elif changed:
             result["diagnostics"]["changed"] = True
         return result
@@ -396,14 +400,14 @@ def test_successor_rechecks_timed_out_inventory_before_retiring_locks(tmp_path, 
         case.paths, held, recheck_inventory=partial(writer.recheck_stop_inventory, case.paths, case.config),
     ) as drained:
         try:
-            assert not drained and entered.wait(5)
+            entered.wait()
+            assert not drained
             assert not io.gateway_lock_writers_drained(case.paths)
             with io.gateway_turn_transition(case.paths, "pending"):
                 assert _turn_lock(case.paths, "pending").is_file()
         finally:
             resume.set()
-        workers[0].join(5)
-        assert not workers[0].is_alive()
+        workers[0].join()
         assert io.gateway_lock_writers_drained(case.paths) is not changed
         with io.gateway_turn_transition(case.paths, "pending"):
             io.write_json_file_atomic(case.paths.terminal / "pending.json", {
