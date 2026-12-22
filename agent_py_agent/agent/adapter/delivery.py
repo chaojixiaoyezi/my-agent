@@ -35,6 +35,7 @@ from ..delivery.registry import NOTIFY_CHANNEL
 from ..delivery.urgent import ring_sent_message, urgent_identity
 from ..gateway_parts.recovery_pending_index import directory_page, private_projection_connection
 from ..io.projection_read_error import ProjectionReadUnavailableError
+from ..io.readonly_sqlite import _regular_identity
 
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = 8
@@ -623,7 +624,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         self._volatile_sent: set[str] = set()
         self._volatile_receipts: dict[str, dict[str, object]] = {}
         self._volatile_durable_at: dict[str, float] = {}
-        self._pending_index_initialized = False
+        self._pending_index_identity: tuple = ()
         self._pending_storage_due_at = monotonic() + random.uniform(60.0, 75.0)
         self._pending_storage_tick_seen = False
         self._pending_migration_scan = None
@@ -1297,7 +1298,8 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             directory.mkdir(parents=True, exist_ok=True)
             (self.root / "sent").mkdir(parents=True, exist_ok=True)
             index = self.root / 'pending.sqlite3'
-            if self._pending_index_initialized and index.exists():
+            # 库会在运行中被留存换新。只看文件在不在，会把还没建表的新库当成已经装好。
+            if _regular_identity(index) == self._pending_index_identity:
                 return
             with private_projection_connection(index) as db:
                 db.executescript("""
@@ -1316,7 +1318,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                     CREATE TABLE IF NOT EXISTS migration (legacy INTEGER NOT NULL, cookie TEXT NOT NULL);
                 """)
                 db.execute("INSERT INTO migration SELECT ?, '' WHERE NOT EXISTS (SELECT 1 FROM migration)", (legacy,))
-            self._pending_index_initialized = True
+            self._pending_index_identity = _regular_identity(index)
 
     def _pending_path(self, stable_id: str) -> Path:
         assert self.root is not None

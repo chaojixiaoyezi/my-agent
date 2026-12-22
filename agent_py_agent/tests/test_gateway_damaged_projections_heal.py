@@ -5,6 +5,7 @@ from dataclasses import asdict
 
 import pytest
 
+from agent_py_agent.agent.adapter.delivery import GatewayReplyDeliveryStore, PendingGatewayReply
 from agent_py_agent.agent.gateway_parts import (
     inbox_fairness,
     queue_service,
@@ -16,6 +17,7 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
+from agent_py_agent.agent.runtime_db.recovery_guard import request_runtime_db_recovery
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
 DAMAGE = pytest.mark.parametrize("damage", [
@@ -84,6 +86,23 @@ def test_new_questions_are_accepted_again(paths, caplog, damage):
     _assert_kept(ledger, content, caplog.text)
 
 
+def test_waiting_questions_are_found_again_after_a_conflict_left_by_an_earlier_process(paths, caplog):
+    waiting = _ask(paths, "ask-main", OwnerIdentity.local_main())
+    index = paths.root / "request-ready.sqlite3"
+    content = _break(index, lambda content: content)
+    request_runtime_db_recovery(index, reason="connection_generation_conflict")
+
+    # 启动后第一个碰到它的是读口：这一次拒绝并收尾，之后照常重建。
+    with pytest.raises(OSError):
+        request_ready_index.reconcile_ready_slice(paths.inbox)
+    for _ in range(20):
+        if not request_ready_index.reconcile_ready_slice(paths.inbox):
+            break
+
+    assert [path for path, _ in request_ready_index.select_ready_requests(paths.inbox).candidates] == [waiting]
+    _assert_kept(index, content, caplog.text)
+
+
 def test_healthy_index_is_not_touched_after_a_false_alarm_of_a_reader(paths, monkeypatch):
     _ask(paths, "ask-main", OwnerIdentity.local_main())
     index = paths.root / "request-ready.sqlite3"
@@ -114,3 +133,18 @@ def test_recovery_bookkeeping_starts_again(paths, caplog, damage):
     RecoveryPendingIndex(paths.root).begin("receipt", "ask-2")
     assert [key for key, _ in RecoveryPendingIndex(paths.root).page("receipt")] == ["ask-2"]
     _assert_kept(index.path, content, caplog.text)
+
+
+def test_running_delivery_finds_every_reply_again_after_a_conflict(tmp_path):
+    store = GatewayReplyDeliveryStore(tmp_path / "channel-delivery")
+    before, during, after = (PendingGatewayReply(name, "feishu", "ou_a", name) for name in ("before", "during", "after"))
+    store.put_if_absent(before)
+    request_runtime_db_recovery(tmp_path / "channel-delivery" / "pending.sqlite3", reason="connection_generation_conflict")
+
+    with pytest.raises(sqlite3.DatabaseError):
+        store.put_if_absent(during)
+    store.put_if_absent(after)
+    for _ in range(3):
+        store.maintain_pending()
+
+    assert {reply.request_id for reply in store.pending()} == {"before", "after"}

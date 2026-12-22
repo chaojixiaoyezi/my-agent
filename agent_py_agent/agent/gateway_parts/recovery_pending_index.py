@@ -36,9 +36,12 @@ from ..io.sqlite_pool import (
 )
 from ..observability import health_metrics
 from ..runtime_db.recovery_guard import (
+    RuntimeDatabaseDeferred,
     RuntimeDatabaseRecoveryRequired,
     request_runtime_db_recovery,
+    runtime_db_generation_guard,
     runtime_db_recovery_pending,
+    runtime_db_recovery_reason,
 )
 from ._due_waker_index import register_ordered_waker
 from .loop_health import segment_stage
@@ -55,6 +58,8 @@ _WAL_PROJECTION_SUFFIXES = (
     ("channel-delivery", "pending.sqlite3"),
     ("channel-delivery", "ingress", "index.sqlite3"),
 )
+# 投影能从请求文件重建，这两种恢复意图由打开方就地收尾。没写原因或别的原因属于可能还在跑的离线恢复，照旧拒绝。
+_SELF_HEALED_INTENTS = ("connection_generation_conflict", "sqlite_structural_error")
 _TERMINAL_QUARANTINE_RULE = "terminal-rule-2:"
 # 目录即使静置也必须重新开始完整发现的最长间隔。
 _RECOVERY_FULL_AUDIT_SECONDS = 3600
@@ -359,6 +364,12 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                 path, blocking=blocking, deadline=deadline, stable_wal_snapshot=is_wal_projection,
             ) as db:
                 yield db
+        except ProjectionReadUnavailableError as error:
+            # 不少读口失败后不会再走到写口，所以读口也要收尾，本次仍按原错误拒绝。
+            if error.reason == "recovery_pending" and runtime_db_recovery_reason(path) in _SELF_HEALED_INTENTS:
+                with _projection_directory(path) as (parent_fd, _), locked_json_path(path, blocking=False):
+                    _heal_projection_conflict(path, parent_fd)
+            raise
         except sqlite3.DatabaseError as error:
             if structurally_damaged(error):
                 _confirm_projection_damage(path)
@@ -385,14 +396,18 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
             try:
                 check_io_deadline(deadline)
                 verify()
-                _require_projection_generation(path)
+                if runtime_db_recovery_pending(path):
+                    _heal_projection_conflict(path, parent_fd)
+                    _require_projection_generation(path)
                 sidecars = _projection_sidecar_identities(path)
                 info = _regular_file_stat(path)
                 if info is None:
-                    # 主库缺失仍有侧车时不能把无法核实的 WAL 当作新库内容。
+                    # 主库缺失仍有侧车时不能把无法核实的 WAL 当作新库内容。先落意图再搬走，中途退出也能接着收尾。
                     if any(sidecars):
                         _request_projection_generation_review(path)
+                        _heal_projection_conflict(path, parent_fd)
                         _require_projection_generation(path)
+                        sidecars = _projection_sidecar_identities(path)
                     # 先退休旧库，避免旧 SQLite 连接仍持有已摘除库的侧车。
                     discard_budgeted_writer(path)
                     from ..io.sqlite_scope import ensure_private_sqlite_birth
@@ -472,7 +487,9 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
 
 
 def structurally_damaged(error: BaseException) -> bool:
-    return isinstance(error, sqlite3.DatabaseError) and sqlite_error_details(error).get("category") == "structural"
+    """SQLite 自己报的损坏。代次门的拒绝也带 SQLITE_CORRUPT，但那是主库和侧车不配套，由恢复意图收尾。"""
+    return (isinstance(error, sqlite3.DatabaseError) and not isinstance(error, RuntimeDatabaseRecoveryRequired)
+            and sqlite_error_details(error).get("category") == "structural")
 
 
 def _confirm_projection_damage(path: Path) -> None:
@@ -495,18 +512,39 @@ def _set_aside_damaged_projection(path: Path, parent_fd: int | None, identity: t
     """请求目录才是正本。损坏的投影连同侧车改名留存，下一次打开按缺库重建；否则所有用户都一直得不到回答。
 
     只改名，不删除、不截断：别的线程还开着的旧连接继续指向原文件，下次借用时会因身份不符重新打开。
-    先移侧车后移主库，中途退出时留下的仍是同一个损坏主库，下次照样处理，不会出现只剩侧车的库。
     """
-    if _regular_identity(path) != identity:
+    if _regular_identity(path) == identity:
+        _move_projection_aside(path, parent_fd, error)
+
+
+def _heal_projection_conflict(path: Path, parent_fd: int | None) -> None:
+    """持路径锁收尾投影自己的恢复意图：整族改名留存，再清掉意图，之后按缺库重建。别人的意图不碰。
+
+    代次门 EX 证明没有受守护的读连接还在用这一代；拿不到就按忙拒绝这一次，文件和意图都不动。中途退出时意图还在，下次接着收尾。
+    """
+    reason = runtime_db_recovery_reason(path)
+    if reason not in _SELF_HEALED_INTENTS:
         return
+    discard_budgeted_writer(path)
+    try:
+        with runtime_db_generation_guard(path, exclusive=True, create_intent=False, consume_intent=True):
+            _move_projection_aside(path, parent_fd, reason)
+    except RuntimeDatabaseDeferred as error:
+        raise BlockingIOError(errno.EBUSY, "projection generation is still in use", str(path)) from error
+
+
+def _move_projection_aside(path: Path, parent_fd: int | None, reason: object) -> None:
+    """先移侧车后移主库，中途退出时留下的仍是同一个主库，下次照样处理，不会出现只剩侧车的库。"""
+    present = [suffix for suffix in ("-journal", "-wal", "-shm", "")
+               if _regular_identity(path.with_name(path.name + suffix)) is not None]
     kept = f"{path.name}.damaged-{time.time_ns()}"
-    for suffix in ("-journal", "-wal", "-shm", ""):
-        if _regular_identity(path.with_name(path.name + suffix)) is not None:
-            os.rename(path.name + suffix if parent_fd is not None else f"{path}{suffix}",
-                      kept + suffix if parent_fd is not None else path.with_name(kept + suffix),
-                      src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-    _logger.warning("GATEWAY_PROJECTION_SET_ASIDE path=%s kept_as=%s reason=%s next_action=rebuild_from_request_files",
-                    path, kept, error)
+    for suffix in present:
+        os.rename(path.name + suffix if parent_fd is not None else f"{path}{suffix}",
+                  kept + suffix if parent_fd is not None else path.with_name(kept + suffix),
+                  src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+    if present:
+        _logger.warning("GATEWAY_PROJECTION_SET_ASIDE path=%s kept_as=%s reason=%s next_action=rebuild_from_request_files",
+                        path, kept, reason)
 
 
 def _parent_fd_lock_birth(parent_fd: int, leaf: str, fallback, attempts: list[int]) -> int:
@@ -642,12 +680,14 @@ def _require_projection_generation(path: Path) -> None:
         error = RuntimeDatabaseRecoveryRequired(
             "connection_generation_conflict", effect_scope="projection_write", effect_outcome="not_started",
         )
-        error.next_action = "restore a coherent projection database and sidecars through the original recovery controller before retrying"
+        error.next_action = ("retry: the next open keeps the old files aside and rebuilds the projection from the request files"
+                             if runtime_db_recovery_reason(path) in _SELF_HEALED_INTENTS else
+                             "wait until the offline recovery that owns the recovery intent has finished, then retry")
         raise error
 
 
 def _request_projection_generation_review(path: Path) -> None:
-    # 混代意图沿原恢复门跨进程保留，等原控制者核实；写者不删除、不搬动、不重放任何侧车。
+    # 混代意图沿原恢复门跨进程保留，由下一个拿到路径锁的打开方收尾；登记的人不删除、不搬动、不重放任何侧车。
     request_runtime_db_recovery(path, reason="connection_generation_conflict")
 
 
