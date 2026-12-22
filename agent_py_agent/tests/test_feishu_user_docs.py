@@ -24,7 +24,7 @@ from agent_py_agent.agent.settings.capability_config import (
     FEISHU_USER_OPTIONAL_SCOPES,
     FEISHU_USER_SCOPES,
 )
-from agent_py_agent.agent.tooling import feishu_cloud_tool
+from agent_py_agent.agent.tooling import feishu_cloud_reads, feishu_cloud_tool
 from agent_py_agent.agent.tooling.feishu_cloud_reads import DocsReadLimits
 from agent_py_agent.agent.user_space import feishu_oauth as oauth
 from agent_py_agent.agent.user_space.admin_channel_identity import (
@@ -34,6 +34,7 @@ from agent_py_agent.agent.user_space.admin_channel_identity import (
 from agent_py_agent.agent.user_space.feishu_authorization import authorization_guidance
 from agent_py_agent.tests._credential_test_helpers import _active
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
+from agent_py_agent.tests.support.slice_clock import module_clock
 
 APP_SECRET = 'Synthetic-App-Secret-Docs'
 ADMIN, USER_A, USER_B = 'ou_admin_synth', 'ou_user_a', 'ou_user_b'
@@ -587,8 +588,10 @@ def test_budget_exhaustion_returns_partial_results_with_reasons(feishu, monkeypa
     assert {'owner_names_budget_exhausted', 'excerpt_budget_exhausted'} <= reasons
     assert all(item['excerpt_status'] == 'skipped_budget' for item in data['items'][:3])
     monkeypatch.setattr(DocsReadLimits, 'MAX_REQUESTS', 48)
-    monkeypatch.setattr(DocsReadLimits, 'CALL_BUDGET_SECONDS', 0.0)
+    # 主请求到达服务端的那一刻起总预算用尽。不把预算设成 0：那样主请求只剩 2 秒，慢机器上本地服务也可能来不及答。
     feishu.server.calls.clear()
+    module_clock(monkeypatch, feishu_cloud_reads,
+                 monotonic=lambda: DocsReadLimits.CALL_BUDGET_SECONDS if feishu.server.calls else 0.0)
     timed = _ok(_call(agent, {'action': 'docs_search', 'identity': 'user', 'search_key': KEYWORD, 'with_excerpts': True}))
     assert timed['request_count'] == 1 and len(timed['items']) == 8
     assert {'metadata_budget_exhausted', 'excerpt_budget_exhausted'} <= {row['reason'] for row in timed['coverage']['reasons']}
