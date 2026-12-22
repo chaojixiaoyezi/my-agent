@@ -1380,7 +1380,8 @@ def _read_descriptor(descriptor: int, max_bytes: int | None) -> bytes:
     chunks = []
     count = 0
     # os.read 先按请求大小开缓冲：按文件现有大小要，读小文件不再为正文和末尾各占一次 1 MB 地址（见 bounded_read）。
-    expected = os.fstat(descriptor).st_size
+    expected = os.lseek(descriptor, 0, os.SEEK_END)
+    os.lseek(descriptor, 0, os.SEEK_SET)
     while True:
         size = min(1024 * 1024, max(expected - count, 4095) + 1)
         if max_bytes is not None:
