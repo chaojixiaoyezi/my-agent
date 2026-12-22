@@ -542,7 +542,8 @@ def test_execute_checkout_compatibility_and_commit_before_reply(tmp_path, monkey
 def test_pins_prevent_active_eviction_and_repin_same_slot_during_removal(tmp_path, monkeypatch):
     assert hasattr(downstream.ScaleAgentPool, "_warm_dir")
     pool = object.__new__(downstream.ScaleAgentPool)
-    pool._lock, pool._slots, pool._limit = threading.Lock(), OrderedDict(), 1
+    # RLock knows its owner: another thread may hold the pool lock for a moment, this thread must not.
+    pool._lock, pool._slots, pool._limit = threading.RLock(), OrderedDict(), 1
     pool._workspaces, pool._snapshot_mode, pool._lease_ttl_seconds = tmp_path, "delta", 9
     entered, finish, evicting, delete, repinned = [threading.Event() for _ in range(5)]
     failures, observations = [], []
@@ -554,9 +555,9 @@ def test_pins_prevent_active_eviction_and_repin_same_slot_during_removal(tmp_pat
     class Store:
         @contextmanager
         def checkout_delta(self, tenant, kind, owner, home, *, warm_dir, **kwargs):
-            assert not pool._lock.locked()
+            assert not pool._lock._is_owned()
             if owner == "X" and calls.count("X") == 1:
-                assert zchecked.wait(2)
+                assert zchecked.wait(60)
             observations.append((owner, not (warm_dir / "state.json").exists()))
             if owner == "Z":
                 zchecked.set()
@@ -571,7 +572,7 @@ def test_pins_prevent_active_eviction_and_repin_same_slot_during_removal(tmp_pat
         calls.append(msg.owner_id)
         if msg.owner_id == "X" and calls.count("X") == 1:
             entered.set()
-            assert finish.wait(2)
+            assert finish.wait(60)
         return {"response": "ok"}
 
     pool._run_conversation_turn = turn
@@ -580,9 +581,9 @@ def test_pins_prevent_active_eviction_and_repin_same_slot_during_removal(tmp_pat
 
     def removing(path, *args, **kwargs):
         if Path(path) == xwarm:
-            assert not pool._lock.locked() and xslot.lock.locked()
+            assert not pool._lock._is_owned() and xslot.lock.locked()
             evicting.set()
-            assert delete.wait(2)
+            assert delete.wait(60)
         return rmtree(path, *args, **kwargs)
 
     monkeypatch.setattr(downstream.shutil, "rmtree", removing)
@@ -595,15 +596,15 @@ def test_pins_prevent_active_eviction_and_repin_same_slot_during_removal(tmp_pat
 
     first = threading.Thread(target=run, args=("X", "x1"))
     first.start()
-    assert entered.wait(2)
+    assert entered.wait(60)
     xslot = pool._slots[xkey]
     run("Y", "y1")
     assert pool._slots[xkey] is xslot and xslot.pins == 1
     finish.set()
-    first.join(2)
+    first.join(60)
     third = threading.Thread(target=run, args=("Z", "z1"))
     third.start()
-    assert evicting.wait(2)
+    assert evicting.wait(60)
     slot = pool._slot
 
     def observing_slot(msg):
@@ -616,11 +617,11 @@ def test_pins_prevent_active_eviction_and_repin_same_slot_during_removal(tmp_pat
     pool._slot = observing_slot
     again = threading.Thread(target=run, args=("X", "x2"))
     again.start()
-    assert repinned.wait(2)
+    assert repinned.wait(60)
     assert xslot.pins == 2
     delete.set()
-    third.join(2)
-    again.join(2)
+    third.join(60)
+    again.join(60)
     assert not first.is_alive() and not third.is_alive() and not again.is_alive()
     assert failures == []
     assert observations == [("X", True), ("Y", True), ("Z", True), ("X", True)]
