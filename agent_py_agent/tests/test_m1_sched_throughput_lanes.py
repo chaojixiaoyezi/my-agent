@@ -1,4 +1,5 @@
 """M1 调度吞吐：各 owner 的调度拍在后台池里并行推进，规划线程不等预热、不串行承担账本写。"""
+import concurrent.futures
 import threading
 import time
 from collections import OrderedDict
@@ -196,10 +197,12 @@ def test_planner_never_blocks_on_cold_builds_and_reticks_while_work_settles(monk
     supervisor, clock, events = _supervisor_with_ready_owners(monkeypatch, slots=8, owners=2)
     pending = Future()
     supervisor._owner_warmups = {("feishu", "user", "ou_m1_lane"): pending}
-    started = time.monotonic()
+    allowed, real_wait = [], concurrent.futures.wait
+    monkeypatch.setattr(concurrent.futures, "wait",
+                        lambda futures, timeout=None: allowed.append(timeout) or real_wait(futures, timeout=timeout))
     supervisor._settle_owner_warmups(supervisor._owner_warmups)
-    # 慢构建只让出一小段（原 0.5 秒），不拖住整拍。
-    assert time.monotonic() - started < loops._COLD_OWNER_WARMUP_WAIT_SECONDS + 0.2 and supervisor._owner_warmups
+    # 慢构建只让出一小段（原 0.5 秒），不拖住整拍：核对它答应等多久，不量这台机器实际用了多久。
+    assert allowed == [0.05] and supervisor._owner_warmups
     supervisor._submit_ready_thread_ticks()
     assert supervisor._thread_plan_remaining >= 1  # 预热在途：主循环按分片节拍续拍
     pending.set_result(None)

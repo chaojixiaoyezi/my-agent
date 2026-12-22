@@ -359,7 +359,7 @@ class _BlockingBackend:
         self.worker_thread = threading.current_thread()
         wake = threading.Event()
         with register_interrupt_callback(wake.set):
-            wake.wait(timeout=0.5)
+            wake.wait()  # 只有取消能叫醒它：取消没送到，用例就回不来
             if is_interrupted():
                 raise InterruptedError("测试后端已收到 wall_clock 取消")
         return ModelResponse(text="late response", backend=self.name)
@@ -398,7 +398,6 @@ def test_wall_clock_guard_raises_wall_clock_stage(monkeypatch) -> None:
         backend=backend,
         config=SimpleNamespace(request_timeout=0.05),
     )
-    started = time.monotonic()
     with pytest.raises(ProviderTimeoutError) as err:
         generate_model_response(
             ModelGenerateParams(
@@ -411,7 +410,6 @@ def test_wall_clock_guard_raises_wall_clock_stage(monkeypatch) -> None:
     assert err.value.stage == "wall_clock"
     # The wall-clock retry makes a second call; every call's work item must have drained before the error surfaced.
     assert backend.worker_thread is not None and handles and all(handle.done() for handle in handles)
-    assert time.monotonic() - started < 0.5
 
 
 def test_stream_backend_delegates_to_transport_not_wall_guard() -> None:
