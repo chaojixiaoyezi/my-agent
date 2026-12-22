@@ -859,6 +859,21 @@ def _db_path(root, name, *, create):
     return path, identity
 
 
+def segment_identity(root):
+    """段库、段卷和分片目录的文件身份摘要，缺目录返回 None。
+
+    同 owner 的会话共写一个段库，但各写各名下的记录，别的会话写入不改变本会话已核验的结果，所以不看大小和时间；
+    删除或替换任一文件都会换身份。
+    """
+    try:
+        with os.scandir(Path(root) / 'segments') as items:
+            found = sorted((item.name, item.inode()) for item in items
+                           if item.name.endswith(('.sqlite3', '.cepack', '.parts')))
+    except FileNotFoundError:  # absent: 这个 owner 还没有会话压缩过，没有段库可认
+        return None
+    return sha256_hex(repr(found).encode())
+
+
 @contextmanager
 def segment_transaction(root):
     """把本线程对同一 owner 索引的连续登记合成一次提交。

@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from contextlib import ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 from time import perf_counter
 from typing import TYPE_CHECKING
@@ -53,6 +54,7 @@ from .store_io import (
     evidence_node_store,
     read_evidence,
     remember_checkpoint_policy,
+    segment_identity,
     segment_policy,
     write_evidence,
 )
@@ -916,8 +918,8 @@ def _path_stamp(path: Path):
         return None
 
 
-# LLM: 值是已按内容地址（sha256+长度）核验过的不可变原字节；键带 owner 根和段库/段目录代次，段库或段卷被删除、替换、
-#   改写都会换键，原记忆随 LRU 退役，删除后的自愈仍由原读取路径判定。锁内只做字典操作。
+# LLM: 值是已按内容地址（sha256+长度）核验过的不可变原字节；键带 owner 根和段库/段卷的文件身份，段库或段卷被删除、
+#   替换会换键，原记忆随 LRU 退役，删除后的自愈仍由原读取路径判定；其它会话追加记录不换键。锁内只做字典操作。
 # 函数用途: 读取一个记忆节点的原字节。
 def _memo_get(key):
     with _NODE_MEMO_LOCK:
@@ -960,11 +962,10 @@ def compact_evidence_node_memo_stats() -> dict[str, int]:
 class _NodeReadSession:
     __slots__ = ("root", "scope", "_stack", "_index_db", "_volume", "_volume_stack", "_volume_db")
 
-    # 函数用途: 绑定 owner Compact 根并冻结本次查询的段库/段目录代次。
-    def __init__(self, root: Path):
+    # 函数用途: 绑定 owner Compact 根和所属索引冻结的段库身份。
+    def __init__(self, root: Path, scope: str | None):
         self.root = root
-        segments = root / "segments"
-        self.scope = (_path_stamp(segments / "index.sqlite3"), _path_stamp(segments))
+        self.scope = scope
         self._stack = ExitStack()
         self._index_db = None
         self._volume = None
@@ -1017,6 +1018,11 @@ class CachedCompactEvidenceIndex(CompactEvidenceIndex):
         super().__init__(root, parts, ordered=ordered, period=period, max_bytes=max_bytes)
         self._reads = threading.local()
 
+    # 索引随一次视图解析新建；身份在首次查询时取一次，不为每个键重列段目录。
+    @cached_property
+    def _segments(self):
+        return segment_identity(self.root)
+
     # 函数用途: 判断本线程是否有尚未落盘的写批次（此时必须走原读取器以看见暂存节点）。
     def _staging(self) -> bool:
         return getattr(self._local, "pending", None) is not None
@@ -1028,7 +1034,7 @@ class CachedCompactEvidenceIndex(CompactEvidenceIndex):
         if session is not None:
             yield session
             return
-        session = _NodeReadSession(Path(self.root))
+        session = _NodeReadSession(Path(self.root), self._segments)
         self._reads.session = session
         try:
             yield session

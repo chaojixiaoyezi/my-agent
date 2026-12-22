@@ -145,6 +145,7 @@ from .native_history import (
     iter_provider_history_messages_from_rows,
 )
 from .projection_numbers import nonnegative_int as _nonnegative_int
+from .store_io import segment_identity
 from .store_threads import IdleCompactActivityChanged
 from .tool_context_window import (
     TERMINAL_TOOL_FOLD_METADATA_KEY,
@@ -3093,7 +3094,7 @@ class _LoadEntry:
 
 
 # LLM: 新鲜度证据：静态部分（消息路径、scope、线程压缩字段、后端可读性键、转写清单与冷归档目录、Compact 账本/元数据/
-#   归档目录、段索引库与段目录、证据目录）必须逐项相同；revision/hot 是热转写代次，只有经登记纯追加才可增量前进。
+#   归档目录、证据目录、段库与段卷身份）必须逐项相同；revision/hot 是热转写代次，只有经登记纯追加才可增量前进。
 # 类用途: 一次加载开始时冻结的完整新鲜度戳。
 @dataclass(frozen=True, slots=True)
 class _Freshness:
@@ -3135,7 +3136,8 @@ def _load_cache_thread_stamp(thread) -> tuple:
 
 
 # LLM: 目录戳覆盖“删除/新增文件”（目录 mtime 随之变化）；文件戳覆盖原地改写。冷归档段与内容寻址节点只增不改，删除
-#   必然改变所在目录。ctime 进入 2 秒粗时间窗内的戳不能证明“之后未变”，此时只返回本次结果、不入缓存（racily-clean）。
+#   必然改变所在目录。段库由同 owner 全部会话共写，只取文件身份：别的会话压缩不作废本会话已核验的结果，删除或替换照旧换戳。
+#   ctime 进入 2 秒粗时间窗内的戳不能证明“之后未变”，此时只返回本次结果、不入缓存（racily-clean）。
 # 函数用途: 冻结一次加载的完整新鲜度戳。
 def _load_cache_freshness(agent, store, thread, scope, root: Path, path: Path) -> _Freshness:
     from .compact_summary_view import _backend_view_key
@@ -3150,14 +3152,12 @@ def _load_cache_freshness(agent, store, thread, scope, root: Path, path: Path) -
         _path_stamp(root / "conversations" / f"{tid}.jsonl"),
         _path_stamp(root / "conversations" / f"{tid}.meta.json"),
         _path_stamp(root / "archive" / tid),
-        _path_stamp(root / "segments" / "index.sqlite3"),
-        _path_stamp(root / "segments"),
         _path_stamp(evidence),
         _path_stamp(evidence / "indexes"),
         _path_stamp(evidence / "timeline"),
     )
     static = (str(path), scope, _load_cache_thread_stamp(thread), _backend_view_key(getattr(agent, "backend", None)),
-              transcript_static, compact_static)
+              transcript_static, compact_static, segment_identity(root))
     stamps = [item for item in (*transcript_static, *compact_static) if item is not None]
     settled = all(cache_entry_trustworthy(item[4]) for item in stamps)
     return _Freshness(static, revision, hot, settled)
@@ -3307,15 +3307,14 @@ def _load_cache_read_appended(path: Path, start: int, hot: tuple) -> bytes | Non
 
 
 # LLM: 新行与原选择同一判定：空白行跳过；坏行、线程不符、display 之外的重复/缺失 ID 一律放弃增量交回完整加载（原实现
-#   在这些情况下报错或跳过并告警）；display 跳过；中性选择器、覆盖成员判定（逐 ID 精确查询）、折叠均与原路径一致。
-#   新行位置必在 legacy 覆盖终点之后，覆盖证明只约束旧前缀，与原选择对新行的处理相同。
+#   在这些情况下报错或跳过并告警）；display 跳过；中性选择器、折叠均与原路径一致。代次链只登记本进程写者的追加，每条都是
+#   条目回填之后新发的 message_id，不可能属于此前封印的覆盖集合，所以不为它们查证据索引。
 # 函数用途: 把追加字节解析成新的中性选中地址与行事实；无法证明等价时返回 None。
 def _load_cache_appended_rows(entry: _LoadEntry, raw: bytes, thread_id: str):
     from .display_checkpoint import is_display_checkpoint
     from .history_projection import history_row_selected
     from .message_scan import _message_from_line
 
-    coverage = entry.view.source_message_ids
     addresses, facts, seen = [], [], set()
     start, position = entry.snapshot.through, 0
     while position < len(raw):
@@ -3333,7 +3332,7 @@ def _load_cache_appended_rows(entry: _LoadEntry, raw: bytes, thread_id: str):
         if not row.message_id or row.message_id in seen:
             return None
         seen.add(row.message_id)
-        if not history_row_selected(row, current_request_id=_NO_CURRENT_REQUEST) or row.message_id in coverage:
+        if not history_row_selected(row, current_request_id=_NO_CURRENT_REQUEST):
             continue
         if row.message_id in entry.folded_ids:
             row = _fold_compact_tool_results(row)

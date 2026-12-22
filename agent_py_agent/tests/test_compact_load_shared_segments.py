@@ -20,9 +20,12 @@ from agent_py_agent.agent.conversation.models import ConversationCompactCommit
 from agent_py_agent.tests.test_compact_load_incremental_cache_perf import (
     _LAYOUTS,
     _append_rows,
+    _append_turn,
     _commit_generation,
     _gateway_load,
     _row,
+    _signature,
+    _uncached_load,
     open_case,
 )
 
@@ -67,6 +70,36 @@ def _index_commits(case):
     """SQLite 文件头的变更计数：回滚日志模式下每个改动了数据的提交恰好加一。"""
     with _index(case).open('rb') as handle:
         return int.from_bytes(handle.read(28)[24:28], 'big')
+
+
+# 40 行全在 256 行近期窗口内；300 行的窗口外覆盖只能查段库里的封印索引。
+@pytest.mark.parametrize('covered', [40, 300])
+def test_append_turn_needs_no_segment_store_while_another_window_compacts(windows, covered):
+    mine, other = windows('mine', generations=2, rows=covered // 2), windows('other', generations=1, rows=4)
+    assert _gateway_load(mine, 'req-first').timing['compact_cache_mode'] == 'fill'
+    _commit_generation(other, _append_rows(
+        other, [_row(other.thread_id, 'other-next', index, random.Random(1)) for index in range(4)]), 200)
+    request_id = _append_turn(mine, 'next', assistant=True)
+    with _another_window_is_committing(other):
+        loaded = _gateway_load(mine, request_id)
+    assert loaded.timing['compact_cache_mode'] == 'delta'
+    assert _signature(loaded.result) == _signature(_uncached_load(mine, request_id, base_reader=True).result)
+
+
+def test_replaced_segment_store_still_drops_the_verified_load(windows):
+    mine = windows('mine', generations=2, rows=20)
+    assert _gateway_load(mine, 'req-first').timing['compact_cache_mode'] == 'fill'
+    assert _gateway_load(mine, 'req-first').timing['compact_cache_mode'] == 'hit'
+    restored = _index(mine).with_name('restored')
+    restored.write_bytes(_index(mine).read_bytes())
+    restored.replace(_index(mine))
+    assert _gateway_load(mine, 'req-first').timing['compact_cache_mode'] == 'fill'
+    # 手工删掉段卷：不拿内存里的旧结果顶替，仍由原读取路径判定（派生压缩头重置，回到完整原文）。
+    next(_index(mine).parent.glob('*.cepack')).unlink()
+    healed = _gateway_load(mine, 'req-first')
+    assert healed.timing['compact_cache_mode'] == 'fill'
+    assert not mine.store.threads.require(mine.thread_id).compact_checkpoint_id
+    assert len(healed.result[1]) == 46
 
 
 def test_one_compaction_commits_the_shared_index_four_times(windows):
