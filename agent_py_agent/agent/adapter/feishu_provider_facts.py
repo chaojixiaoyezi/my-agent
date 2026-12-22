@@ -88,7 +88,7 @@ class UnionIdLookup:
     missing: tuple[str, ...] = field(default=(), repr=False)
 
 
-# LLM: 通讯录接口拒绝时，业务码在 400/403 的响应正文里；只取这个整数，正文、手机号和编号不进异常。
+# LLM: 通讯录接口拒绝时，业务码在 400/403 的响应正文里；只取这个整数，正文、手机号和编号不进异常。5xx 是飞书自己出错，不算拒绝。
 # 函数用途: 用机器人自己的认证调一次通讯录接口，缺权限、断网和坏答复各有固定原因码。
 def _contact_data(adapter, method, path, body):
     from .feishu import _feishu_msg_api, _http_error_code, _provider_code
@@ -101,7 +101,7 @@ def _contact_data(adapter, method, path, body):
         code = _provider_code(response)
     except HTTPError as exc:
         response, code = None, _http_error_code(exc)
-        if code is None:
+        if code is None or exc.code >= 500:
             raise FeishuProviderFactError('FEISHU_PROVIDER_HTTP_REJECTED', exc.code, stage='contact') from exc
     except (OSError, HTTPException) as exc:
         raise FeishuProviderFactError('FEISHU_PROVIDER_TRANSPORT_UNAVAILABLE', stage='contact') from exc

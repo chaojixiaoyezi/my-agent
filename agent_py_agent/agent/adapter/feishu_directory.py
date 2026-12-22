@@ -46,12 +46,12 @@ _DIRECTORY_FRESH_SECONDS = 24 * 3600
 # measured: 12-22 飞书文档，这几个接口每页最多 50 条。
 # 读通讯录时每页的条数。
 _CONTACT_PAGE_SIZE = 50
-# measured: 真机每次调用 0.3–0.6 秒（见 SearchLimits.MAX_RESULTS），5 路每分钟 500–1000 次，不超过飞书每个接口每分钟 1000 次的上限。
+# measured: 12-22 替身每次答复慢 0.3 秒（真机 0.3–0.6 秒，见 SearchLimits.MAX_RESULTS），5 路每分钟 883 次，不超过飞书每个接口每分钟 1000 次。
 # 同时读几页通讯录。
 _CONTACT_CALLS_AT_ONCE_COUNT = 5
-# measured: 12-22 飞书文档，限流按一分钟的窗口算，过后再试；这几次等待合计 63 秒，等得过一个窗口。
-# 飞书说太快时，重读同一页之前依次等待的秒数；等完还是太快，这次就算没读成。
-_PAUSES_WHEN_TOO_FAST_SECONDS = (1, 2, 4, 8, 16, 32)
+# measured: 12-22 真机整份读三次，两次因为一页没有答复而中断；飞书文档的限流窗口是一分钟，这几次等待合计 63 秒，等得过去。
+# 一页没有答复或飞书说太快时，再读这一页之前依次等待的秒数；等完还是读不到，这次就算没读成。
+_PAUSES_BEFORE_ASKING_AGAIN_SECONDS = (1, 2, 4, 8, 16, 32)
 _TOO_FAST_CODES = frozenset({429, 99991400})
 # 通讯录权限范围不是全员时，飞书拒绝读根部门。
 _OUTSIDE_RANGE_CODES = frozenset({40004, 40014, 41050})
@@ -438,21 +438,31 @@ class _Sync:
             self.over.set()
             calls.shutdown(wait=False, cancel_futures=True)
 
-    # LLM: 只有飞书明确说太快时才等一等再读同一页；别的失败都让这次重读结束，由下一次按姓名找人再开始。
+    # LLM: 读通讯录不改任何东西，一页没读到时可以等一等再读同一页，不因为断一次线就丢掉已经读的几百页；飞书明确拒绝的立即结束这次重读。
     # 函数用途: 从飞书读一页；Gateway 开始停止后不再发请求。
     def _call(self, page: _Page) -> dict:
         path = page.path + (f"&page_token={quote(page.token, safe='')}" if page.token else "")
-        for pause in (*_PAUSES_WHEN_TOO_FAST_SECONDS, None):
+        for pause in (*_PAUSES_BEFORE_ASKING_AGAIN_SECONDS, None):
             if model_call_admission_closure() is not None:
                 break
             try:
                 return _contact_data(self.adapter, "GET", path, {})
             except FeishuProviderFactError as error:
-                if pause is None or error.provider_code not in _TOO_FAST_CODES:
+                if pause is None or not self._no_answer(error):
                     raise
+                _LOGGER.info("FEISHU_DIRECTORY_ASKED_AGAIN reason=%s provider_code=%s pause_seconds=%d",
+                             error.reason_code, error.provider_code, pause)
             if self.over.wait(apply_retry_jitter(pause)):
                 break
         raise _SyncFailed("FEISHU_DIRECTORY_STOPPED", _STOPPING)
+
+    # 函数用途: 分清“没有答复”和“拒绝”：断线、超时、飞书自己出错和说太快都算没有答复；没拿到访问凭证时，只有飞书不认才算拒绝。
+    def _no_answer(self, error: FeishuProviderFactError) -> bool:
+        if error.reason_code == "FEISHU_PROVIDER_AUTH_UNAVAILABLE":
+            return self.adapter.credential_facts()["state"] != "refused"
+        if error.reason_code == "FEISHU_PROVIDER_HTTP_REJECTED" and error.provider_code >= 500:
+            return True
+        return error.reason_code == "FEISHU_PROVIDER_TRANSPORT_UNAVAILABLE" or error.provider_code in _TOO_FAST_CODES
 
     # 函数用途: 把读到的一页写进新通讯录，返回因此还要读的页。
     def _keep(self, db: sqlite3.Connection, page: _Page, data: dict) -> list[_Page]:
