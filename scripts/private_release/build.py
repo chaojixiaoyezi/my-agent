@@ -18,6 +18,7 @@ import sys
 import tarfile
 from pathlib import Path
 
+from agent_py_agent.agent.common.sqlite_repair import REPAIRED_SQLITE_SOURCE_IDS
 from agent_py_agent.agent.settings.parameter_metadata import field_readers
 
 SCHEMA = "my-agent.private-release.v1"
@@ -65,6 +66,20 @@ def _bundled_runtime(root: Path) -> tuple[str, Path]:
     if not package.is_dir():
         raise ValueError(f"随包 Python {version} 的安装目录不存在：{package}。请在对应 ABI 中重新安装 wheel。")
     return version, package
+
+
+# LLM: 只认随包解释器 -I 启动后实际加载的那份 SQLite，不看文件在不在；复用旧载荷却漏装修复模块时在改动发行目录前拒绝。
+# 函数用途: 确认发行包里的每个 Python 进程都会用带“关文件丢锁”修复的 SQLite。
+def require_repaired_sqlite(root: Path) -> None:
+    probe = "import sqlite3; print(sqlite3.connect(':memory:').execute('select sqlite_source_id()').fetchone()[0])"
+    source_id = subprocess.check_output(
+        [str(root / "runtime/bin/python3"), "-I", "-B", "-c", probe], text=True, timeout=10,
+    ).strip()
+    if source_id not in REPAIRED_SQLITE_SOURCE_IDS:
+        raise ValueError(
+            f"RELEASE_SQLITE_REPAIR_REQUIRED：随包解释器加载的 SQLite 是 {source_id}，不含关文件丢锁修复，尚未改动发行目录。"
+            "请用 scripts/build_sqlite_module.py 编出 my_agent_sqlite wheel，装进 bundle/runtime 后重试。"
+        )
 
 
 # LLM: 构建阶段显式编译，文件名写相对路径；删除源码前要求对应字节码成功生成，不读取用户目录。
@@ -250,6 +265,7 @@ def main() -> int:
     args = parser.parse_args()
     root = args.bundle.resolve()
     python_version, package = _bundled_runtime(root)
+    require_repaired_sqlite(root)
     commit = write_release_identity(root, package, args.commit)
     relocate_console_scripts(root / "runtime")
     copy_native_assets(root, package)

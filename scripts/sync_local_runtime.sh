@@ -25,6 +25,7 @@ sync_local_runtime() (
   done < <(compgen -e PYTHON)
   unset __PYVENV_LAUNCHER__
   "$python_bin" -IB -c '
+from importlib.metadata import distributions
 from pathlib import Path
 import sys
 import sysconfig
@@ -37,6 +38,9 @@ paths = [Path(sys.prefix), Path(sysconfig.get_path("data"))]
 site = Path(sysconfig.get_path("purelib"))
 if any(path.resolve() != runtime for path in paths) or not site.resolve().is_relative_to(runtime):
     sys.exit("解释器安装路径与候选运行时不符。尚未安装，请检查候选解释器。")
+# 解释器自带的 SQLite 关文件时会丢锁。这里只看装没装，装了却没生效由网关启动时拒绝。
+if not any(distributions(name="my-agent-sqlite", path=[str(site)])):
+    sys.exit("候选运行时没有装 SQLite 修复模块 my_agent_sqlite。尚未安装，请先按 docs/guides/PRIVATE_OFFLINE_RELEASE.md 编译并装好它。")
 ' "$runtime"
 
   while IFS= read -r name; do
