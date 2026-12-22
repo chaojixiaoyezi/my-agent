@@ -168,7 +168,7 @@ class _RunIndexMaintenanceRun:
     __slots__ = ("_done",)
 
     def __init__(self) -> None:
-        self._done = WakeableEvent(_RUN_INDEX_MAINTENANCE_LOCK)
+        self._done = WakeableEvent()
 
     # 函数用途: 等待本次维护结束；超时直接返回（同 Thread.join，不抛超时）。
     def join(self, timeout: float | None = None) -> None:
@@ -463,11 +463,11 @@ class SubAgentPersistenceService:
             return
         from ....concurrency.retry import retry_remaining_seconds
 
-        # 812 首派看到尚未建完的同一索引；只在已有请求预算内等当前作业，之后仍由原 SQL 核定占用。
-        remaining = retry_remaining_seconds()
+        # 首派常撞上同一索引还没建完：等正在跑的那个作业，之后仍由原 SQL 核定占用。请求自己带期限时以它为限；
+        # 停止、执行轮到期都会打断这次等待。
         worker = self._run_index_maintenance_thread
-        if worker is not None and remaining is not None and remaining > 0:
-            worker.join(remaining)
+        if worker is not None:
+            worker.join(retry_remaining_seconds())
 
     def _run_index_identity(self):
         try:

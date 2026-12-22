@@ -1,6 +1,6 @@
 """首派只认真实 SQL 覆盖；有无当前后台句柄、是否需要等待均不是成功条件。"""
 import json
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from threading import Event
 from types import SimpleNamespace
 
@@ -72,10 +72,26 @@ def preparing(tmp_path, monkeypatch):
         yield facts
 
 
-@pytest.mark.parametrize("budget", (None, 0), ids=("no_deadline", "expired"))
-def test_creation_without_a_remaining_deadline_keeps_unready_result(preparing, budget):
+def test_no_host_deadline_waits_for_actual_coverage(preparing, monkeypatch):
+    manager, release, _ = preparing
+    join = service._RunIndexMaintenanceRun.join
+
+    def release_queue(run, timeout=None):
+        release.set()  # 只归还后台工位，不置维护完成；真实库存、旧行、SQL 仍要完成。
+        join(run, timeout)
+        # 安排首派读容量前两份真账均已完成；不以项目完成替代 owner 覆盖。
+        _wait_for_maintenance(manager)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service._RunIndexMaintenanceRun, "join", release_queue)
+        outcome = _create(manager)
+    assert outcome.ok and len(json.loads(outcome.output)["created_run_ids"]) == 1, outcome.output
+    assert manager.persistence.run_index.active_counts()[0] == 1
+
+
+def test_expired_host_deadline_preserves_unavailable(preparing):
     manager, _, run = preparing
-    with (nullcontext() if budget is None else gateway_request_deadline_scope(budget, http=True)):
+    with gateway_request_deadline_scope(0, http=True):
         outcome = _create(manager)
     assert run.is_alive() and not outcome.ok
     assert outcome.reported_error_code == "SUBAGENT_CAPACITY_UNAVAILABLE"
