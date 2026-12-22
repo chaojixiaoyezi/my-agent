@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
+from ..common import hot_json
 from ..common.nofollow_fs import _openat_directory, _supports_dir_fd, open_directory_beneath
 from ..common.sharded_dir_routing import (
     ensure_routing_manifest,
@@ -191,7 +192,8 @@ def _write_json_new(directory: Path, name: str, payload: dict, *, dir_fd: int | 
     else:
         descriptor = _open_archive_file(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     with _fdopen_owned(descriptor, "w", encoding="utf-8") as stream:
-        json.dump(payload, stream, ensure_ascii=False, separators=(",", ":"))
+        # json.dump 每次都留下一组互相引用的编码闭包，只能等全停顿的循环回收；一页有界，直接一次编码，字节相同。
+        stream.write(hot_json.dumps(payload, ensure_ascii=False, compact=True))
         stream.flush()
         os.fsync(stream.fileno())
 
