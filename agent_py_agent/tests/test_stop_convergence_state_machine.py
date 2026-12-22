@@ -36,10 +36,22 @@ from agent_py_agent.cli.chat_parts.tui_control_delivery import (
 _ALL_PROVEN = {"cancel_delivered": True, "physical_exit": True, "terminal_committed": True, "capacity_released": True}
 
 
+def short_idle_stop_wait(monkeypatch):
+    """首次停止的冻结、送达、记账仍有产品的 2 秒；只把送达之后空等退场的时间缩到 0.2 秒，进行中的用例不必空等 2 秒。"""
+    converge, product_wait = operations._converge_stop_locked, stop_convergence.STOP_FIRST_CONVERGENCE_WAIT_SECONDS
+
+    def converge_soon(*args, wait_seconds, **kwargs):
+        # 用例自己改过首次等待的，照它给的等。
+        if product_wait == stop_convergence.STOP_FIRST_CONVERGENCE_WAIT_SECONDS:
+            wait_seconds = min(wait_seconds, 0.2)
+        return converge(*args, wait_seconds=wait_seconds, **kwargs)
+
+    monkeypatch.setattr(operations, "_converge_stop_locked", converge_soon)
+
+
 @pytest.fixture
 def gateway(tmp_path, monkeypatch):
-    # 首次 POST 的收敛等待缩到 0.2 秒，进行中的用例不必空等 2 秒。
-    monkeypatch.setattr(stop_convergence, "STOP_FIRST_CONVERGENCE_WAIT_SECONDS", 0.2)
+    short_idle_stop_wait(monkeypatch)
     agent = SimpleAgent(AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=False), tmp_path)
     paths = gateway_paths(agent)
     ensure_gateway_folders(paths)

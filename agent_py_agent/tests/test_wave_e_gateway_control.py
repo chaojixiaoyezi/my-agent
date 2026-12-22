@@ -28,11 +28,12 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     resolve_owner_home_location,
 )
+from agent_py_agent.tests.test_stop_convergence_state_machine import short_idle_stop_wait
 
 
 @pytest.fixture
 def gateway(tmp_path, monkeypatch):
-    monkeypatch.setattr(stop_convergence, "STOP_FIRST_CONVERGENCE_WAIT_SECONDS", 0.2)
+    short_idle_stop_wait(monkeypatch)
     agent = SimpleAgent(AgentConfig(model_backend="echo", gateway_per_user_owner_scoping=True,
                                    owner_agent_pool_max_agents=1), tmp_path)
     paths = gateway_paths(agent)

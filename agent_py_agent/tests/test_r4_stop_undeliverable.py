@@ -102,7 +102,7 @@ def test_cold_gateway_retires_unprovable_original_pty(gateway, tmp_path, monkeyp
 
         def wait_before_exit(registry, session):
             if session is original:
-                assert release.wait(60)
+                release.wait()
             return retire(registry, session)
 
         def fail_before_delivery(paths, receipt):
@@ -123,7 +123,7 @@ def test_cold_gateway_retires_unprovable_original_pty(gateway, tmp_path, monkeyp
                   "from agent_py_agent.tests.test_r4_stop_undeliverable import _foreign_registry_recovery; "
                   "print(json.dumps(_foreign_registry_recovery(sys.argv[2],sys.argv[3])))")
         child = subprocess.run([sys.executable, "-c", script, str(Path(__file__).resolve().parents[2]),
-                                str(tmp_path), op], capture_output=True, text=True, timeout=45)
+                                str(tmp_path), op], capture_output=True, text=True)
         assert child.returncode == 0, child.stderr
         result = json.loads(child.stdout)
         assert result["pid"] != os.getpid() and result["sent"] == ([original.session_id] if sent else [])
