@@ -32,6 +32,7 @@ from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..io.readonly_sqlite import _regular_identity, _verify_sidefiles
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_pool import SQLITE_READ_CAPACITY_REASONS, open_budgeted_sqlite
+from ..io.sqlite_scope import ensure_private_sqlite_beneath
 from ..local_storage.cold_segment_engine import (
     IdleStorageScan,
     scan_segments,
@@ -848,12 +849,7 @@ def _db_path(root, name, *, create):
     if identity is None:
         if not create:
             raise FileNotFoundError(path)
-        try:
-            fd = fs.create_private_file_beneath(root, ('segments', name))
-        except FileExistsError:
-            pass
-        else:
-            os.close(fd)
+        ensure_private_sqlite_beneath(root, ('segments', name))
         identity = _regular_identity(path, require_owner=True)
         if identity is None:
             raise FileNotFoundError(path)

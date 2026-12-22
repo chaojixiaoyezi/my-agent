@@ -1,4 +1,6 @@
 """主库出生FD只能在未发表名字下关闭；跨进程锁证明覆盖三个真实入口。"""
+import ctypes
+import errno
 import os
 import sqlite3
 import subprocess
@@ -7,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.common import nofollow_fs
 from agent_py_agent.agent.io.sqlite_scope import ensure_private_sqlite_birth
 from agent_py_agent.agent.local_storage.schema import _private_sqlite_files
 from agent_py_agent.agent.owner_snapshot_cache import OwnerSnapshotIndex
@@ -86,13 +89,13 @@ def test_real_creation_closes_only_unpublished_inode_and_existing_lock_survives(
         keeper.close()
 
 
-def test_link_denied_does_not_fallback_to_published_raw_descriptor(tmp_path, monkeypatch):
+def test_denied_publication_does_not_fallback_to_published_raw_descriptor(tmp_path, monkeypatch):
     path = tmp_path / 'main.sqlite3'
 
     def denied(*args, **kwargs):
-        raise PermissionError('synthetic file-link denied')
+        raise PermissionError('synthetic publication denied')
 
-    monkeypatch.setattr(os, 'link', denied)
+    monkeypatch.setattr(nofollow_fs, 'publish_exclusive', denied)
     with pytest.raises(PermissionError, match='SQLITE_BIRTH_PUBLICATION_DENIED.*not_started'):
         _private_sqlite_files(path, create=True)
     assert not path.exists()
@@ -101,15 +104,46 @@ def test_link_denied_does_not_fallback_to_published_raw_descriptor(tmp_path, mon
 
 def test_racing_publication_preserves_winning_inode(tmp_path, monkeypatch):
     path = tmp_path / 'main.sqlite3'
-    native_link = os.link
+    publish = nofollow_fs.publish_exclusive
 
     def winner(source, target, **kwargs):
         Path(target).write_bytes(b'winning canonical bytes')
-        return native_link(source, target, **kwargs)
+        return publish(source, target, **kwargs)
 
-    monkeypatch.setattr(os, 'link', winner)
+    monkeypatch.setattr(nofollow_fs, 'publish_exclusive', winner)
     assert ensure_private_sqlite_birth(path) is False
     assert path.read_bytes() == b'winning canonical bytes'
+    assert os.listdir(tmp_path) == ['main.sqlite3']
+
+
+@pytest.mark.skipif(nofollow_fs._exclusive_rename() is None, reason='平台没有无覆盖改名')
+def test_published_name_never_shows_a_second_link(tmp_path, monkeypatch):
+    # 并发的打开者按单链接核对；硬链接发表会让它们撞见临时的双链接。
+    monkeypatch.setattr(os, 'link', lambda *args, **kwargs: pytest.fail('published through a second link'))
+    assert ensure_private_sqlite_birth(tmp_path / 'main.sqlite3') is True
+    assert os.listdir(tmp_path) == ['main.sqlite3']
+
+
+@pytest.mark.parametrize('taken', [False, True])
+def test_filesystem_without_exclusive_rename_still_never_overwrites(tmp_path, monkeypatch, taken):
+    path = tmp_path / 'main.sqlite3'
+
+    def unsupported(*_args):
+        ctypes.set_errno(errno.EINVAL)
+        return -1
+
+    publish = nofollow_fs.publish_exclusive
+
+    def racing(source, target, **kwargs):
+        if taken:
+            path.write_bytes(b'winning canonical bytes')
+        return publish(source, target, **kwargs)
+
+    monkeypatch.setattr(nofollow_fs, '_exclusive_rename', lambda: (unsupported, 0, 0))
+    monkeypatch.setattr(nofollow_fs, 'publish_exclusive', racing)
+    assert ensure_private_sqlite_birth(path) is not taken
+    assert path.read_bytes() == (b'winning canonical bytes' if taken else b'')
+    assert os.listdir(tmp_path) == ['main.sqlite3'] and path.lstat().st_nlink == 1
 
 
 @pytest.mark.skipif(os.open not in os.supports_dir_fd or os.link not in os.supports_dir_fd,

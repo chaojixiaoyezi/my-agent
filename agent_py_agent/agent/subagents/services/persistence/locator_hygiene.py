@@ -1183,6 +1183,7 @@ def _maintenance_guard(owner_home: Path, run_dir: Path, *, expected=None):
     import fcntl
 
     from ....io.sqlite_pool import open_budgeted_sqlite
+    from ....io.sqlite_scope import ensure_private_sqlite_birth
     from ....runtime_db.repository import RuntimeRepository
 
     with _pinned_projection(owner_home, run_dir, expected) as boundary, ExitStack() as stack:
@@ -1190,13 +1191,7 @@ def _maintenance_guard(owner_home: Path, run_dir: Path, *, expected=None):
         canonical = runtime_db_path(owner_home)
         # 显式归档只锁现存权威库，不创建空 canonical 旁路。
         if _ADMIN_RECONCILE.get() is None:
-            try:
-                fd = os.open(canonical.name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                             0o600, dir_fd=boundary["owner"])
-            except FileExistsError:
-                pass
-            else:
-                os.close(fd)
+            if not os.path.lexists(canonical) and ensure_private_sqlite_birth(canonical, parent_fd=boundary["owner"]):
                 RuntimeRepository(canonical)
         for db in (canonical, owner_home / "data/runtime.db"):
             if not db.exists() and not db.is_symlink():

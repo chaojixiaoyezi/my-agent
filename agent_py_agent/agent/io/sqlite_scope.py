@@ -73,13 +73,15 @@ def current_commit_durability() -> SQLiteCommitDurability | None:
 
 
 def ensure_private_sqlite_birth(path: Path, *, parent_fd: int | None = None) -> bool:
-    """未发表出生FD先关闭再发表；已存在主库只核身份。
+    """未发表出生FD先关闭再发表，发表的名字从一开始就只有一个链接；已存在主库只核身份。
 
     parent_fd 非空时它是唯一父目录权威，path 只贡献叶子名，不重开或跟随 path.parent。
     两者前后位置一致性由调用者原 verify 边界核验；本函数不签发路径或 owner 权限。
     """
     import secrets
     import tempfile
+
+    from ..common import nofollow_fs as fs
 
     path = Path(path)
     if path.name in {"", ".", ".."}:
@@ -98,32 +100,34 @@ def ensure_private_sqlite_birth(path: Path, *, parent_fd: int | None = None) -> 
         return False
     if parent_fd is None:
         descriptor, birth = tempfile.mkstemp(prefix=f".{path.name}.birth-", dir=path.parent)
-        link_args = {}
     else:
         birth = f".{path.name}.birth-{secrets.token_hex(16)}"
         descriptor = os.open(birth, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                              0o600, dir_fd=parent_fd)
-        link_args = {"src_dir_fd": parent_fd, "dst_dir_fd": parent_fd}
+    published = False
     try:
         # 此时规范路径尚未引用这个inode，任何已打开的SQLite连接都不可能持它的锁。
         os.close(descriptor)
         try:
-            os.link(birth, target, follow_symlinks=False, **link_args)
+            fs.publish_exclusive(birth, target, directory=parent_fd)
+            published = True
         except FileExistsError:
             if not stat.S_ISREG(os.stat(target, follow_symlinks=False, **parent_args).st_mode):
                 raise ValueError("SQLITE_BIRTH_INVALID_RACING_FILE: require regular database; not_started") from None
             return False
         except PermissionError as exc:
             raise PermissionError(
-                "SQLITE_BIRTH_PUBLICATION_DENIED: database not_started; allow same-directory hard-link "
+                "SQLITE_BIRTH_PUBLICATION_DENIED: database not_started; allow same-directory rename "
                 "publication before retry; direct O_EXCL creation is unsafe with concurrent SQLite connections"
             ) from exc
         return True
     finally:
-        try:
-            os.unlink(birth, **parent_args)
-        except FileNotFoundError:
-            pass
+        if not published:
+            try:
+                os.unlink(birth, **parent_args)
+            # absent: 目录刚被整个移走时临时名也不在了，让原来的错误上抛
+            except FileNotFoundError:
+                pass
 
 
 # LLM: 已有主库只看元数据。为了核对而另开再关它的描述符，会释放本进程其它连接在它上面的全部记录锁。

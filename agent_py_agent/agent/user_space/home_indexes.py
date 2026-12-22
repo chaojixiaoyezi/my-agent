@@ -28,7 +28,6 @@ from ..common.json_io import (
     write_private_text_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import (
-    create_private_file_beneath,
     ensure_private_dir,
     open_directory_beneath,
 )
@@ -209,17 +208,10 @@ def _task_ref_binding(scope: TaskRefLookupScope) -> str:
 def task_ref_projection(owner_home: object, *, timeout_seconds: float = 5.0):
     """每次精确查询使用有界 SQLite 页缓存；游标与位置投影同事务提交，可删除重建。"""
     from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..io.sqlite_scope import ensure_private_sqlite_beneath
     scope = task_ref_lookup_scope(owner_home)
     ensure_private_dir(scope.projection.parent, canonical_root=scope.owner_root)
-    try:
-        descriptor = create_private_file_beneath(scope.owner_root, ("cache", scope.projection.name))
-    except FileExistsError:
-        pass
-    else:
-        os.close(descriptor)
-    leaf = scope.projection.lstat()
-    if not stat.S_ISREG(leaf.st_mode) or leaf.st_nlink != 1:
-        raise OSError("unsafe task locator projection")
+    ensure_private_sqlite_beneath(scope.owner_root, ("cache", scope.projection.name))
     timeout_seconds = max(0.0, float(timeout_seconds))
     conn = open_budgeted_sqlite(scope.projection, timeout=timeout_seconds)
     try:

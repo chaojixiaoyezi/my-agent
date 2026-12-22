@@ -28,6 +28,7 @@ from ..common.json_io import check_io_deadline
 from ..common.nofollow_fs import open_directory_beneath
 from ..io.sqlite_scope import (
     current_sqlite_owner,
+    ensure_private_sqlite_birth,
     scoped_budgeted_connection,
     sqlite_connection_factory,
 )
@@ -871,8 +872,7 @@ class SchedulerClaimClock:
         from ..io.sqlite_pool import open_budgeted_sqlite
         exists = self.exists()
         if write and not exists:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(fd)
+            ensure_private_sqlite_birth(self.path)
         uri = self.path.as_uri() + ("?mode=rw" if write else "?mode=ro")
         check_io_deadline(deadline)
         options = _open_options(deadline)
@@ -927,7 +927,7 @@ class SchedulerClaimClock:
 
     def apply_renewals(self, store: Mapping[str, Any]) -> Mapping[str, Any]:
         """只从已存在的权威时间表读取，并按当前活动身份叠合。"""
-        from .repository import _TrackedTable, _claim_matches
+        from .repository import _claim_matches, _TrackedTable
 
         runs = store["runs"]
         if not runs or not self.exists():

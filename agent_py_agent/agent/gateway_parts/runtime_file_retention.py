@@ -418,8 +418,7 @@ def _index(paths, *, writable=False, deadline=None):
             raise DataCorruptionError('runtime_archive_index_missing') from None
         if not writable:
             return None
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        os.close(fd)
+        ensure_private_sqlite_birth(path)
     check_io_deadline(deadline)
     timeout = 0.01 if deadline is None else min(0.01, max(0.0, deadline - time.monotonic()))
     connection = open_budgeted_sqlite(path, str(path) if writable else path.absolute().as_uri() + '?mode=ro',

@@ -43,13 +43,9 @@ class MemoryReadIndex:
     # 函数用途: 打开本次短连接，拒绝异常索引路径。
     def _connect(self, *, write=False):
         from ..io.sqlite_pool import close_sqlite_on_error, open_budgeted_sqlite
-        if write:
-            try:
-                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            except FileExistsError:
-                pass
-            else:
-                os.close(fd)
+        from ..io.sqlite_scope import ensure_private_sqlite_birth
+        if write and not os.path.lexists(self.path):
+            ensure_private_sqlite_birth(self.path)
         metadata = self.path.lstat()
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
             raise NoFollowPathError("invalid memory read index")

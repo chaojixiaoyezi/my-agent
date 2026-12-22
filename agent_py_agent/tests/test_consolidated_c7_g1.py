@@ -86,6 +86,7 @@ from agent_py_agent.agent.capability.skill_usage_receipts import (
     record_exact_negative,
     record_exact_use,
 )
+from agent_py_agent.agent.common import nofollow_fs
 from agent_py_agent.agent.conversation.business_contracts import BusinessExecutionContext
 from agent_py_agent.agent.conversation.learning_source import subagent_projection
 from agent_py_agent.agent.gateway_parts.managed_owner_runtime import prepare_managed_owner_runtime
@@ -578,18 +579,18 @@ def test_second_connect_opens_no_python_fd_on_live_files(tmp_path, monkeypatch):
     assert set(opened).isdisjoint(os.fspath(path) for path in _files(store.db_path))
 
 
-# LLM: 模拟 file-link 拒绝须无新库副作用；恢复权限后的显式重试仍核私有权限与活库零 Python FD。
+# LLM: 模拟发表被拒须无新库副作用；恢复权限后的显式重试仍核私有权限与活库零 Python FD。
 # 函数用途: 验证拒绝后的清理与真实重试，不恢复已退休的直接创建回退。
-def test_private_birth_falls_back_cleanly_when_hardlink_denied(tmp_path, monkeypatch):
+def test_private_birth_falls_back_cleanly_when_publication_denied(tmp_path, monkeypatch):
     denied = []
     opened = []
     real_open = schema.os.open
-    real_link = schema.os.link
+    real_publish = nofollow_fs.publish_exclusive
 
     # LLM: 记录真实出生尝试后抛出与 Seatbelt 相同的 EPERM，不代替文件创建或数据库连接。
-    # 函数用途: 让硬链接发表稳定触发权限拒绝。
-    def deny_link(birth, path, *, follow_symlinks=True):
-        assert follow_symlinks is False
+    # 函数用途: 让正式名字的发表稳定触发权限拒绝。
+    def deny_publication(birth, path, *, directory=None):
+        assert directory is None
         denied.append((birth, path))
         raise PermissionError(1, "Operation not permitted")
 
@@ -599,14 +600,14 @@ def test_private_birth_falls_back_cleanly_when_hardlink_denied(tmp_path, monkeyp
         opened.append(os.fspath(path))
         return real_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(schema.os, "link", deny_link)
+    monkeypatch.setattr(nofollow_fs, "publish_exclusive", deny_publication)
     previous = os.umask(0o022)
     try:
         db = tmp_path / "seatbelt" / "local.db"
         with pytest.raises(PermissionError, match="SQLITE_BIRTH_PUBLICATION_DENIED"):
             LocalStore(db, enable_fts=False)
         assert not db.exists() and list(tmp_path.rglob("*.birth*")) == []
-        monkeypatch.setattr(schema.os, "link", real_link)
+        monkeypatch.setattr(nofollow_fs, "publish_exclusive", real_publish)
         store = LocalStore(db, enable_fts=False)
         live = store._connect()
         try:
@@ -645,7 +646,7 @@ def test_private_birth_falls_back_cleanly_when_hardlink_denied(tmp_path, monkeyp
         os.umask(previous)
 
 
-# LLM: 在 link 被拒前模拟其它进程发表主路径；本次拒绝与后续重试都不得覆盖原 inode 或跟随链接。
+# LLM: 在发表被拒前模拟其它进程发表主路径；本次拒绝与后续重试都不得覆盖原 inode 或跟随链接。
 # 函数用途: 验证并发路径在发表拒绝后保持完整，并继续拒绝已有和悬空链接。
 @pytest.mark.parametrize("racing_path", ["regular", "existing_symlink", "dangling_symlink"])
 def test_private_birth_fallback_preserves_racing_path(tmp_path, monkeypatch, racing_path):
@@ -655,12 +656,12 @@ def test_private_birth_fallback_preserves_racing_path(tmp_path, monkeypatch, rac
         target.write_bytes(b"must remain untouched")
         target.chmod(0o644)
     published = []
-    real_link = schema.os.link
+    real_publish = nofollow_fs.publish_exclusive
 
-    # LLM: 只在尚不存在的主路径模拟一次外进程发表；拒绝后仅恢复真实 link 再显式重试。
-    # 函数用途: 在初次不存在检查与硬链接发表之间放入竞争文件或链接。
-    def publish_then_deny_link(birth, path, *, follow_symlinks=True):
-        assert follow_symlinks is False
+    # LLM: 只在尚不存在的主路径模拟一次外进程发表；拒绝后仅恢复真实发表再显式重试。
+    # 函数用途: 在初次不存在检查与发表之间放入竞争文件或链接。
+    def publish_then_deny(birth, path, *, directory=None):
+        assert directory is None
         if racing_path == "regular":
             path.touch(mode=0o600)
         else:
@@ -668,13 +669,13 @@ def test_private_birth_fallback_preserves_racing_path(tmp_path, monkeypatch, rac
         published.append(os.lstat(path))
         raise PermissionError(1, "Operation not permitted")
 
-    monkeypatch.setattr(schema.os, "link", publish_then_deny_link)
+    monkeypatch.setattr(nofollow_fs, "publish_exclusive", publish_then_deny)
     with pytest.raises(PermissionError, match="SQLITE_BIRTH_PUBLICATION_DENIED"):
         LocalStore(db, enable_fts=False)
     assert len(published) == 1
     assert os.lstat(db).st_ino == published[0].st_ino
     assert list(tmp_path.rglob("*.birth*")) == []
-    monkeypatch.setattr(schema.os, "link", real_link)
+    monkeypatch.setattr(nofollow_fs, "publish_exclusive", real_publish)
     if racing_path == "regular":
         store = LocalStore(db, enable_fts=False)
         conn = store._connect()
