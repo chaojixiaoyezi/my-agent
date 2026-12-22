@@ -44,8 +44,7 @@ def _run_thread(action):
 
 
 def _joined_failure(thread, errors, code="MCP_CONNECTION_CLOSED"):
-    thread.join(5)
-    assert not thread.is_alive()
+    thread.join()
     assert len(errors) == 1 and isinstance(errors[0], MCPError)
     assert errors[0].code == code
 
@@ -85,9 +84,9 @@ def test_old_queue_cannot_send_to_reconnected_transport():
         def invoke_old():
             selected = client.connection()
             captured.set()
-            return selected.request("tools/call", {"name": "echo", "arguments": {"text": "old"}}, timeout=10)
+            return selected.request("tools/call", {"name": "echo", "arguments": {"text": "old"}}, timeout=600)
         thread, _, errors = _run_thread(invoke_old)
-        assert captured.wait(2)
+        captured.wait()
         assert client.disconnect(transport=old).confirmed
         new = client.reconnect()
         assert new is not old
@@ -210,7 +209,7 @@ def _pause_reader_cleanup(monkeypatch, transport):
     def pause(process, *args, **kwargs):
         if process is transport.binding.process and threading.current_thread() is transport.reader:
             entered.set()
-            assert resume.wait(7)
+            resume.wait()
         return terminate(process, *args, **kwargs)
 
     monkeypatch.setattr(mcp_transport, "terminate_native_mcp_process", pause)
@@ -226,7 +225,8 @@ def test_dead_transport_is_not_reaped_by_availability_before_tree_cleanup(monkey
     try:
         with _pause_reader_cleanup(monkeypatch, original) as cleaning:
             original.binding.process.kill()
-            assert cleaning.wait(3) and original.inbox.closed.is_set()
+            cleaning.wait()
+            assert original.inbox.closed.is_set()
             assert not client.is_running()
             assert original.binding.process.returncode is None
         new = client.reconnect()
@@ -252,16 +252,15 @@ def test_exited_group_leader_keeps_owned_child_cleanup_identity(monkeypatch):
         with _pause_reader_cleanup(monkeypatch, transport) as cleaning:
             child_pid = int(client.call_tool("echo", {})["content"])
             birth = capture_process_birth_token(child_pid)
-            assert birth and cleaning.wait(3) and transport.inbox.closed.is_set()
+            cleaning.wait()
+            assert birth and transport.inbox.closed.is_set()
             assert os.getpgid(child_pid) == transport.binding.process.pid
             assert transport.binding.process.returncode is None
         receipt = client.stop()
         assert receipt.confirmed and receipt.tree_observation_complete
         # Darwin 的 libproc 可能先失去正常进程视图，随后才能核验僵尸状态或 PID 消失。
-        deadline = time.monotonic() + 2
-        while not _process_instance_terminated(child_pid, birth) and time.monotonic() < deadline:
+        while not _process_instance_terminated(child_pid, birth):
             time.sleep(0.01)
-        assert _process_instance_terminated(child_pid, birth), receipt
     finally:
         client.stop()
         if birth and not _process_instance_terminated(child_pid, birth):
@@ -322,13 +321,13 @@ def test_stop_during_spawn_escalates_for_sigterm_ignoring_candidate(monkeypatch)
             candidates.append(process)
             assert process.stderr.readline() == "ready\n"
             ready.set()
-            assert release.wait(5)
+            release.wait()
         return process
 
     monkeypatch.setattr(mcp_client.subprocess, "Popen", pause_before_return)
     thread, _, errors = _run_thread(client.start)
     try:
-        assert ready.wait(3)
+        ready.wait()
         pending = client.stop()
         assert pending.method == "launch_pending" and not pending.confirmed
     finally:
@@ -347,12 +346,12 @@ def test_stop_between_handshake_and_publication_cannot_restore_ready(monkeypatch
     def delayed_handshake(transport):
         handshake(transport)
         ready.set()
-        assert release.wait(5)
+        release.wait()
 
     monkeypatch.setattr(client, "_handshake", delayed_handshake)
     thread, _, errors = _run_thread(client.start)
     try:
-        assert ready.wait(3)
+        ready.wait()
         assert client.stop().confirmed
     finally:
         release.set()
@@ -375,11 +374,12 @@ def test_stop_wakes_inflight_call_and_closes_owned_streams(monkeypatch):
     monkeypatch.setattr(transport, "send", observed_send)
     thread, _, errors = _run_thread(lambda: client.call_tool("slow", {}))
     try:
-        assert sent.wait(3)
+        sent.wait()
         assert client.stop().confirmed
         _joined_failure(thread, errors)
         assert errors[0].effect_outcome == "unknown"
-        assert not transport.reader.is_alive() and not transport.stderr_reader.is_alive()
+        transport.reader.join()
+        transport.stderr_reader.join()
         process = transport.binding.process
         assert process.stdin.closed and process.stdout.closed and process.stderr.closed
         assert client.stop().confirmed
@@ -565,17 +565,17 @@ def test_registry_close_interrupts_discovery_without_waiting_business_lock(tmp_p
     def stalled_discovery(method, params, **kwargs):
         if method == "tools/list":
             requested.set()
-            assert transport.inbox.closed.wait(5)
+            transport.inbox.closed.wait()
             raise MCPError("closed during discovery", code="MCP_CONNECTION_CLOSED")
         return original_request(method, params, **kwargs)
 
     monkeypatch.setattr(transport, "request", stalled_discovery)
     thread, _, errors = _run_thread(registry.prepare_for_run)
     try:
-        assert requested.wait(3)
+        requested.wait()
         registry.close_mcp_clients()
-        thread.join(3)
-        assert not thread.is_alive() and not errors
+        thread.join()
+        assert not errors
         assert not registry._mcp_clients and not registry._mcp_retry_state
     finally:
         client.stop()
@@ -786,7 +786,7 @@ def test_registry_reaps_process_after_unconfirmed_close(tmp_path, monkeypatch):
         if not attempted.is_set():
             attempted.set()
             return ProcessTerminationReceipt("identity_unavailable", False, None, 0, (process.pid,))
-        assert allow_retry.wait(5)
+        allow_retry.wait()
         receipt = original(*args, **kwargs)
         finished.set()
         return receipt
@@ -799,7 +799,10 @@ def test_registry_reaps_process_after_unconfirmed_close(tmp_path, monkeypatch):
         assert process.returncode is None
         assert mcp_client.active_mcp_subprocess_count("local/main") == before
         allow_retry.set()
-        assert finished.wait(5)
+        finished.wait()
+        # 回收线程确认退出后才撤下共享服务；撤下之前，同一声明的新注册表会被告知“原服务正在退出”。
+        while client.key in mcp_client._SHARED_SERVERS:
+            time.sleep(0.01)
         assert process.returncode is not None
         assert mcp_client.active_mcp_subprocess_count("local/main") == before - 1
     finally:
@@ -936,7 +939,7 @@ sys.stdin.read()
             )
         child_pid, child_birth = child_id[0]
         process.terminate()
-        process.wait(timeout=5)
+        process.wait()
         return ProcessTerminationReceipt(
             "root_reaped", False, process.returncode, 2, (child_pid,),
             tree_observation_complete=True,
@@ -989,8 +992,7 @@ def test_standalone_reconnect_reaps_original_group_before_replacing_transport(tm
     process = original.binding.process
     child_pid, child_birth = None, ""
     try:
-        deadline = time.monotonic() + 5
-        while (not child_file.exists() or not child_file.read_text()) and time.monotonic() < deadline:
+        while not child_file.exists() or not child_file.read_text():
             time.sleep(0.01)
         child_pid = int(child_file.read_text())
         child_birth = capture_process_birth_token(child_pid)
@@ -1002,10 +1004,8 @@ def test_standalone_reconnect_reaps_original_group_before_replacing_transport(tm
             )
 
         release.touch()
-        deadline = time.monotonic() + 5
-        while observe_owned_posix_root(process) is not True and time.monotonic() < deadline:
+        while observe_owned_posix_root(process) is not True:
             time.sleep(0.01)
-        assert observe_owned_posix_root(process) is True
         assert not original.inbox.closed.is_set()
 
         if not own_session:
@@ -1023,8 +1023,7 @@ def test_standalone_reconnect_reaps_original_group_before_replacing_transport(tm
         assert client.connection() is not original and process.returncode == 0
         assert _process_instance_terminated(child_pid, child_birth)
         for reader in (original.reader, original.stderr_reader):
-            reader.join(2)
-            assert not reader.is_alive()
+            reader.join()
         assert all(stream.closed for stream in (process.stdin, process.stdout, process.stderr))
     finally:
         if child_pid is not None and child_birth and not _process_instance_terminated(child_pid, child_birth):

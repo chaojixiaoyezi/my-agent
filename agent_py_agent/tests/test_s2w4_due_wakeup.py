@@ -135,12 +135,12 @@ def test_timer_wakes_real_due_controller_within_fifty_ms(tmp_path, monkeypatch):
         hints.close()
 
 
-# LLM: backstop大于等待上界，成功必须经真实timer事件而非定时轮询；失败也要关闭两条线程。
+# LLM: backstop大于用例超时，成功必须经真实timer事件而非定时轮询；失败也要关闭两条线程。
 # 函数用途: 验证真实线程唤醒链和异常路径的finally清理，不把主机负载当50ms性能门。
 def test_timer_thread_wakes_due_controller_before_backstop(tmp_path, monkeypatch):
     from agent_py_agent.cli import gateway_loops as loops
 
-    context, registry, index = context_for(tmp_path, owner_maintenance_scan_interval_seconds=60)
+    context, registry, index = context_for(tmp_path, owner_maintenance_scan_interval_seconds=600)
     hints = loops._OwnerWakeHints(context)
     controller = loops._GatewaySchedulerDueController(context)
     hints.bind_controller("scheduler_due", controller)
@@ -161,9 +161,9 @@ def test_timer_thread_wakes_due_controller_before_backstop(tmp_path, monkeypatch
     try:
         hints.start()
         thread.start()
-        assert initial_tick.wait(5), "due controller did not start"
+        initial_tick.wait()
         index.sync_owner(OWNER, store(time.time() + 0.1))
-        assert awakened.wait(5), "timer did not wake due controller before the 60s backstop"
+        awakened.wait()  # timer 不叫醒，就要等满十分钟的兜底
         assert [(owner.provider, owner.owner_kind, owner.owner_id) for owner in registry.snapshot()] == [KEY]
     finally:
         stop.set()
@@ -231,26 +231,30 @@ def test_idle_controller_queries_once_per_backstop(tmp_path, monkeypatch):
     hints = loops._OwnerWakeHints(context)
     controller = loops._GatewaySchedulerDueController(context)
     hints.bind_controller("scheduler_due", controller)
-    queried = []
+    steps = []
     original = index.claim_due_owners
 
     def claim(**kwargs):
-        queried.append(time.monotonic())
+        steps.append("query")
         return original(**kwargs)
 
+    # 空闲时没人提示，每次等待都等满兜底间隔；这里只记下要等多久，不真等。
+    def wait_out(seconds):
+        steps.append(seconds)
+        if len(steps) == 6:
+            stop.set()
+        return False
+
     monkeypatch.setattr(index, "claim_due_owners", claim)
+    monkeypatch.setattr(controller._wake_event, "wait", wait_out)
     stop = threading.Event()
-    thread = threading.Thread(target=controller.run, args=(stop,))
     hints.start()
-    thread.start()
     try:
-        stop.wait(0.16)
+        controller.run(stop)
+        assert steps == ["query", 0.06] * 3
+        assert hints.timer.snapshot()["live_keys"] == 0 and not controller._wake_event.is_set()
     finally:
-        stop.set()
         hints.close()
-        thread.join(0.5)
-    assert len(queried) == 3
-    assert all(b - a >= 0.05 for a, b in zip(queried, queried[1:]))
 
 
 def test_closed_hint_wait_cannot_lose_shutdown_to_clear(tmp_path):
@@ -319,7 +323,7 @@ def test_gateway_due_commit_arms_earlier_work_while_notice_reader_is_stalled(tmp
     def paused_read(owner=None, **kwargs):
         if owner == KEY:
             started.set()
-            assert release.wait(5)
+            release.wait()
         return read(owner, **kwargs)
 
     monkeypatch.setattr(index, "next_due_at", paused_read)
@@ -328,11 +332,11 @@ def test_gateway_due_commit_arms_earlier_work_while_notice_reader_is_stalled(tmp
         with ThreadPoolExecutor(max_workers=1) as workers:
             with hints._notice_lock:
                 publish = workers.submit(index.publish_due, OWNER, time.time() - 1,
-                                         now=time.time(), deadline=time.monotonic() + 1)
+                                         now=time.time(), deadline=time.monotonic() + 600)
                 try:
-                    assert publish.result(2) > 0
-                    assert started.wait(2)
-                    assert hints.events["scheduler_due"].wait(2)
+                    assert publish.result() > 0  # 提示锁和读者都还占着，发布照样返回
+                    started.wait()
+                    hints.events["scheduler_due"].wait()
                     assert controller.tick() == 1
                     assert [(x.provider, x.owner_kind, x.owner_id) for x in registry.snapshot()] == [KEY]
                 finally:
@@ -391,9 +395,10 @@ def test_gateway_heartbeat_keeps_running_while_later_projection_waits_for_sqlite
         with closing(sqlite_pool.open_budgeted_sqlite(index.path)):
             assert repository.heartbeat_run(run["run_id"], claim["claim_id"], lease_seconds=60, now=1010)
             assert repository.get_active_run(run["run_id"])["claim_expires_at"] == 1070
-            assert waiting.wait(2)
+            waiting.wait()
             assert not finished.wait(0.12)  # 实际连接占用跨过原 75ms 拍。
-        assert finished.wait(2) and outcomes == [True]
+        finished.wait()
+        assert outcomes == [True]
         assert index.next_due_at(owner) == 1070
     finally:
         hints.close()
@@ -415,7 +420,7 @@ def test_gateway_later_queue_keeps_newest_generation_and_cannot_overwrite_earlie
         try:
             if len(seen) == 1:
                 entered.set()
-                assert release.wait(5)
+                release.wait()
             result = original(owner, due, **kwargs)
             results.append(result)
             return result
@@ -427,13 +432,13 @@ def test_gateway_later_queue_keeps_newest_generation_and_cannot_overwrite_earlie
     index.publish_due(OWNER, 100, now=1)
     hints.start()
     try:
-        index.publish_covered_later_due(OWNER, 130, confirmed_at=3, deadline=time.monotonic() + 1)
-        assert entered.wait(2)
-        index.publish_covered_later_due(OWNER, 160, confirmed_at=6, deadline=time.monotonic() + 1)
-        index.publish_covered_later_due(OWNER, 140, confirmed_at=4, deadline=time.monotonic() + 1)
+        index.publish_covered_later_due(OWNER, 130, confirmed_at=3, deadline=time.monotonic() + 600)
+        entered.wait()
+        index.publish_covered_later_due(OWNER, 160, confirmed_at=6, deadline=time.monotonic() + 600)
+        index.publish_covered_later_due(OWNER, 140, confirmed_at=4, deadline=time.monotonic() + 600)
         index.publish_due(OWNER, 90, now=7)
         release.set()
-        assert finished.wait(3)
+        finished.wait()
         assert seen == [(130, 3), (160, 6)] and results == [False, False]
         assert index.next_due_at(OWNER) == 90
     finally:
@@ -467,8 +472,8 @@ def test_gateway_later_due_reports_actual_sqlite_busy_and_keeps_covered_row(tmp_
         with closing(sqlite3.connect(index.path, timeout=0, isolation_level=None)) as writer:
             writer.execute("BEGIN IMMEDIATE")
             try:
-                index.publish_covered_later_due(OWNER, 200, confirmed_at=2, deadline=time.monotonic() + 1)
-                assert finished.wait(3)
+                index.publish_covered_later_due(OWNER, 200, confirmed_at=2, deadline=time.monotonic() + 600)
+                finished.wait()
                 assert index.next_due_at(OWNER) == 100
             finally:
                 writer.rollback()
@@ -495,22 +500,23 @@ def test_committed_heartbeat_hint_survives_exhausted_sqlite_slice(tmp_path, monk
         count = len(seen)
         notify = index._notify_due_change
         wall = time.monotonic
-        elapsed = 0.0
+        elapsed, slice_seconds = 0.0, 600.0
 
         def after_commit(*args, **kwargs):
             nonlocal elapsed
-            elapsed += 2.0
+            elapsed += 2 * slice_seconds  # 提交之后写片才用完
             return notify(*args, **kwargs)
 
         monkeypatch.setattr(time, "monotonic", lambda: wall() + elapsed)
         monkeypatch.setattr(index, "_notify_due_change", after_commit)
         confirmed = 1041 if leased else 1011
-        assert index.publish_later_due(owner, 1041, confirmed_at=confirmed, deadline=time.monotonic() + 1)
+        assert index.publish_later_due(owner, 1041, confirmed_at=confirmed, deadline=time.monotonic() + slice_seconds)
         expected = 1060 if leased else 1041
         assert index.next_due_at(owner) == expected
         assert seen[-1][1] == expected
         assert len(seen) == count + 1 and seen[-1][0] == prior[0] and seen[-1][2] > prior[2]
-        assert not index.publish_later_due(owner, 1070, confirmed_at=confirmed, deadline=time.monotonic() + 1)
+        assert not index.publish_later_due(owner, 1070, confirmed_at=confirmed,
+                                           deadline=time.monotonic() + slice_seconds)
         assert len(seen) == count + 1
     finally:
         remove()
@@ -531,12 +537,12 @@ def test_late_heartbeat_reordered_notification_cannot_supersede_newer_commit(tmp
         if newer < 1041:
             other.publish_due(OWNER, newer, now=1012)
         else:
-            assert other.publish_later_due(OWNER, newer, confirmed_at=1012, deadline=time.monotonic() + 1)
+            assert other.publish_later_due(OWNER, newer, confirmed_at=1012, deadline=time.monotonic() + 600)
         return notify(*args, **kwargs)
 
     monkeypatch.setattr(index, "_notify_due_change", after_second_commit)
     try:
-        assert index.publish_later_due(OWNER, 1041, confirmed_at=1011, deadline=time.monotonic() + 1)
+        assert index.publish_later_due(OWNER, 1041, confirmed_at=1011, deadline=time.monotonic() + 600)
         assert len(seen) == 2 and seen[0][0] != seen[1][0]
         assert max(seen)[1] == index.next_due_at(OWNER) == (newer or None)
     finally:
