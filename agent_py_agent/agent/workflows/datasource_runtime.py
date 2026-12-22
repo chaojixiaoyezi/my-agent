@@ -161,9 +161,9 @@ def run_bound_script(
 
 
 def sdk_preload_bootstrap():
-    """先定位只读包与凭据客户端；工作上下文类型留到脚本实际 import 时初始化。"""
-    return ('import runpy,sys,importlib.util as u;'
-        'p=sys.argv.pop(1)+"/agent_py_agent";'
-        's=u.spec_from_file_location("agent_py_agent",p+"/__init__.py",submodule_search_locations=[p]);'
+    """先定位只读包与凭据客户端；工作上下文类型留到脚本实际 import 时初始化。安装包没有源码，入口只有 __init__.pyc。"""
+    return ('import os,runpy,sys,importlib.util as u;'
+        'p=sys.argv.pop(1)+"/agent_py_agent";f=p+"/__init__.py";'
+        's=u.spec_from_file_location("agent_py_agent",f if os.path.exists(f) else f+"c",submodule_search_locations=[p]);'
         'm=u.module_from_spec(s);sys.modules["agent_py_agent"]=m;s.loader.exec_module(m);'
         'import agent_py_agent.agent.workflows,agent_py_agent.runtime_sdk;')
