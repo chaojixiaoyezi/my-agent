@@ -14,6 +14,29 @@ from ..concurrency.daemon_executor import RUNTIME_DEADLINES, DeferredCall
 TIMER_WALL_CLOCK_JUMP_SECONDS = 1.0
 
 
+class WallClockWatch:
+    """墙钟相对单调钟的位置。校时、手工改表、虚拟机暂停后恢复都会让它突变。"""
+
+    def __init__(self):
+        self.moved_at = None
+        self._low, self._high = self._read()
+
+    def _read(self):
+        # 线程可能在两次读数之间被挂起，只给出差值的上下界。
+        before, now = time.monotonic(), time.time()
+        return now - time.monotonic(), now - before
+
+    def moved(self) -> int:
+        """自上次查看以来墙钟被拨动的方向：向前 1，向后 -1，没动 0。慢速校准不会累积成一次拨动。"""
+        low, high = self._read()
+        direction = ((low > self._high + TIMER_WALL_CLOCK_JUMP_SECONDS)
+                     - (high < self._low - TIMER_WALL_CLOCK_JUMP_SECONDS))
+        self._low, self._high = low, high
+        if direction:
+            self.moved_at = time.time()
+        return direction
+
+
 class TimerService:
     """原墙钟提示与其他单调期限共用调度器；只发布内存事件。"""
 
