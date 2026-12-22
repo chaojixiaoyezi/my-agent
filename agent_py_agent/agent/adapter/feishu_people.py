@@ -5,14 +5,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-
-@dataclass(frozen=True)
-class Person:
-    """一个可以用通知机器人找到的人；label 是给人看的称呼，例如“张三”或“尾号 1234”。"""
-
-    union_id: str
-    label: str
-    source: str
+from .feishu_directory import Person
 
 
 @dataclass(frozen=True)

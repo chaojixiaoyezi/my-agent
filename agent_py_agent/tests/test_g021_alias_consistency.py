@@ -22,6 +22,7 @@ _TARGET_SPECS: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("host_credential", "cred_desktop_yaml", "home", ("config", "desktop.yaml")),
     ("host_credential", "cred_admin_password", "home", ("config", "admin-password.json")),
     ("host_credential", "cred_local_users_auth", "home", ("local_users_auth", "users.db")),
+    ("host_credential", "cred_feishu_directory", "home", ("data", "feishu-directory", "0123456789abcdef.sqlite3")),
     ("host_credential", "cred_secrets_dir", "home", ("secrets", "api.key")),
     # 2. 宿主配置（HOST_CONFIG_HOME_PARTS / HOST_CONFIG_OWNER_PARTS）
     ("host_config", "cfg_home_system", "home", ("system", "config", "runtime.json")),

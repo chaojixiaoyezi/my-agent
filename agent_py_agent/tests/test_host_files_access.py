@@ -257,6 +257,7 @@ def test_isolated_owner_keeps_old_codes_and_cannot_write_its_own_host_files(tmp_
 # 函数用途: 验证宿主配置与推送根的路径保护声明完整。
 def test_declarations_match_the_canonical_layout(tmp_path):
     """守卫：路径策略为能原样打进插件 SDK 写成路径片段，必须与宿主布局函数一致。"""
+    from agent_py_agent.agent.adapter.feishu_directory import _DIRECTORY_PARTS
     from agent_py_agent.agent.capability.runtime_config_reload import default_capability_config_path
     from agent_py_agent.agent.conversation.workspace_paths import canonical_task_root
     from agent_py_agent.agent.path_access_policy import (
@@ -281,6 +282,7 @@ def test_declarations_match_the_canonical_layout(tmp_path):
         paths.system_config_dir,
         root / "remote_push",
         root / "local_users_auth",
+        root.joinpath(*_DIRECTORY_PARTS),
     } == {root.joinpath(*parts) for parts in HOST_CONFIG_HOME_PARTS}
     owner = resolve_owner_home(root, OwnerIdentity.provider_user("feishu", "u-1")).home_dir
     capability = default_capability_config_path(owner)
@@ -439,6 +441,7 @@ def test_shell_lists_host_files_per_mode(tmp_path):
         root / "system" / "config",
         root / "remote_push",
         root / "local_users_auth",
+        root / "data" / "feishu-directory",
         *(home_dir / "config" for home_dir in owners),
         *(home_dir / name for home_dir in owners for name in state),
     }

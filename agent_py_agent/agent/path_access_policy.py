@@ -90,12 +90,14 @@ ADMIN_READABLE_SERVICE_LOG_OWNER_PARTS: frozenset[tuple[str, ...]] = frozenset({
 #   数据根下 config/（用户配置及备份、模型目录、共享模型档案、修改账本、管理员密码）与 system/config/；每个 owner home 的 config/
 #   （capability_config.yaml）。必须与 home_layout 的 config_dir、system_config_dir 及 runtime_config_reload.default_capability_config_path
 #   一致（test_host_files_access 有守卫用例）。本模块被原样打进插件 SDK，所以写成路径片段。
+#   data/feishu-directory 是通知机器人存的全公司姓名和部门（adapter.feishu_directory），模型只能经 notify_people 按姓名找人。
 # 常量用途: 列出对模型工具只读的宿主配置目录（分别相对数据根、相对 owner home）。
 HOST_CONFIG_HOME_PARTS: tuple[tuple[str, ...], ...] = (
     ("config",),
     ("system", "config"),
     ("remote_push",),
     ("local_users_auth",),
+    ("data", "feishu-directory"),
 )
 HOST_CONFIG_OWNER_PARTS: tuple[tuple[str, ...], ...] = (("config",),)
 
@@ -159,6 +161,7 @@ _ERE_SPECIAL = frozenset(".^$*+?()[]{}|\\")
 # 常量用途: 列出对模型文件工具不可读的宿主凭据位置。
 HOST_CREDENTIAL_HOME_PARTS: tuple[tuple[str, ...], ...] = (
     ("local_users_auth",),
+    ("data", "feishu-directory"),
     ("config", "admin-password.json"),
     ("config", "shared-model-profiles.json"),
     ("config", "model-profiles"),
