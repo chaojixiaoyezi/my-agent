@@ -149,7 +149,23 @@ def test_consumed_input_survives_failed_slice_and_compact_state_loss(tmp_path):
     assert pending(restored.storage, thread.thread_id, 'root') == original
     assert pending(restored.storage, 'other-thread', 'root') == ()
     assert pending(restored.storage, thread.thread_id, 'other-task') == ()
-    assert '私人输入'.encode() not in restored.storage.guidance_reply_obligations_path.read_bytes()
+    if restored.storage.guidance_reply_obligations_path.exists():
+        assert '私人输入'.encode() not in restored.storage.guidance_reply_obligations_path.read_bytes()
+    else:
+        from agent_py_agent.agent.conversation.observation_index import resolve_conv_db_scope
+        from agent_py_agent.agent.user_space import kept_files
+
+        db_scope = resolve_conv_db_scope(restored.storage.root)
+        assert db_scope is not None
+        owner_root, conv_scope = db_scope
+        with kept_files._borrow_read_connection(owner_root, 'user') as conn:
+            reply_rows = conn.execute(
+                'SELECT conv_scope, input_id, thread_id, task_id, dedupe_key, delivery_committed '
+                'FROM conversation_guidance_replies WHERE conv_scope=?',
+                (conv_scope,),
+            ).fetchall()
+        assert len(reply_rows) == 1
+        assert '私人输入' not in repr(reply_rows)
     settle(restored.storage, thread.thread_id, 'root', original)
     assert pending(restored.storage, thread.thread_id, 'root') == ()
     # 原ACK补账不得重新建立已完成回复的义务。
@@ -242,11 +258,16 @@ def test_provider_failure_after_ack_retries_through_real_background_loop(tmp_pat
 
 
 def test_ack_crash_does_not_publish_before_consumption_projection(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation.guidance_reply_obligations import pending
+    import hashlib
+    import time
+
+    from agent_py_agent.agent.conversation.guidance_reply_obligations import pending, register
+    from agent_py_agent.tests.kept_helpers import kept_paths, put_kept
+
     agent = SimpleAgent(AgentConfig(model_backend='echo'), tmp_path)
     store = agent.conversation_store
     thread = store.threads.create()
-    store.guidance.append_once({'target_type': 'task', 'target_id': 'root', 'message': '补充',
+    entry = store.guidance.append_once({'target_type': 'task', 'target_id': 'root', 'message': '补充',
         'metadata': {'kind': 'active_turn_user_input', 'thread_id': thread.thread_id,
                      'expected_turn_id': 'req-1'}}, dedupe_key='crash-input')
     params = _tool_loop_params(task_id='root')
@@ -260,8 +281,24 @@ def test_ack_crash_does_not_publish_before_consumption_projection(tmp_path, monk
     monkeypatch.setattr(store.guidance.ledger, 'write_receipt', crash_before_consumed)
     with pytest.raises(RuntimeError, match='simulated crash'):
         guidance.acknowledge_injected_turn_input(agent, params)
+    turn_digest = hashlib.sha256(b'req-1').hexdigest()
     assert pending(store.storage, thread.thread_id, 'root') == ()
+    assert store.guidance.receipt('crash-input').status == 'submitted'
+    assert kept_paths(store.storage.guidance_ack_batches_dir / turn_digest, '*.json') == []
     monkeypatch.setattr(store.guidance.ledger, 'write_receipt', write_receipt)
+    # 若存在已落盘/已入库的确认批次与义务行而回执尚未投影为 consumed，仍不得提前发布，须经 repair_locked 补齐后才可见。
+    receipt = store.guidance.receipt('crash-input')
+    register(store.storage, (receipt.entry,), task_id='root')
+    batch_path = store.storage.guidance_ack_batch_path('req-1', (entry.guidance_id,))
+    put_kept(batch_path, {
+        'schema_version': 'conversation_guidance_ack_batch.v3',
+        'expected_turn_id': 'req-1',
+        'items': [{'guidance_id': entry.guidance_id, 'dedupe_key': 'crash-input'}],
+        'provider_call_id': 'crash-call',
+        'committed_at': time.time(),
+        'consuming_task_id': 'root',
+    })
+    assert pending(store.storage, thread.thread_id, 'root') == ()
     with store.guidance.ledger.turn_guard('req-1'):
         assert store.guidance.acknowledgements.repair_locked('req-1') == 0
     assert len(pending(store.storage, thread.thread_id, 'root')) == 1
