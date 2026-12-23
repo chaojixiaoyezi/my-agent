@@ -507,6 +507,41 @@ def sqlite_connection_reuse() -> Iterator[None]:
         yield
 
 
+# 常驻车道只延长投影读连接的寿命，不能把普通写连接和冷用户的运行库留到停机。
+_LANE_READ_SCOPE: ContextVar[_ConnectionScope | None] = ContextVar("sqlite_lane_read_scope", default=None)
+
+
+@contextmanager
+def sqlite_request_scope():
+    if os.name == "posix":
+        with sqlite_connection_reuse():
+            yield
+    else:
+        yield
+
+
+@contextmanager
+def sqlite_lane_read_scope():
+    if os.name != "posix":
+        yield
+        return
+    scope = _ConnectionScope()
+    token = _LANE_READ_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        _LANE_READ_SCOPE.reset(token)
+        _close_scope(scope)
+
+
+def current_projection_scope() -> _ConnectionScope | None:
+    scope = _SQLITE_ACTIVE_SCOPE.get()
+    if scope is not None and _scope_owned(scope):
+        return scope
+    scope = _LANE_READ_SCOPE.get()
+    return scope if scope is not None and _scope_owned(scope) else None
+
+
 # LLM: 60TUI-W1：只读本线程 Context 与作用域所有权，不建作用域、不碰连接；复制来的他线程作用域不算自有（同 _scope_owned）。
 # 函数用途: 判断当前线程是否已持有仍有效的自有连接作用域（有则借用并入原缓存项，不必另找停放连接）。
 def owns_connection_scope() -> bool:
@@ -935,9 +970,9 @@ def borrow_reused_projection_read(
     verify_before: Callable[[sqlite3.Connection], bool],
 ) -> Iterator[SQLiteConnectionLease | None]:
     """先从停放栈独占摘下，再核验。EX、额度清退与本线程只有一个能取走它。"""
-    scope = _SQLITE_ACTIVE_SCOPE.get()
+    scope = current_projection_scope()
     key = path, sqlite_pool.capacity_class(), generation
-    parked = scope.reads.get(key) if scope is not None and _scope_owned(scope) else None
+    parked = scope.reads.get(key) if scope is not None else None
     if parked is None:
         yield None
         return
@@ -964,8 +999,8 @@ def borrow_reused_projection_read(
 @contextmanager
 def scoped_projection_read(path, connect, *, generation):
     """代次门已存在才复用。POSIX 使用可退役的独占租期，Windows 保留线程私有连接。"""
-    scope = _SQLITE_ACTIVE_SCOPE.get()
-    if generation is not None and scope is not None and _scope_owned(scope):
+    scope = current_projection_scope()
+    if generation is not None and scope is not None:
         mode = sqlite_pool.capacity_class(), generation
         if os.name == "nt":
             key = scope.pid, scope.thread_id, path, ("projection_read", *mode)

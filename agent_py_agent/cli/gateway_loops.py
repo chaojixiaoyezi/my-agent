@@ -139,6 +139,7 @@ from ..agent.owner_wake_discovery import (
     record_discovery_page,
     scheduler_warm_candidate,
 )
+from ..agent.io.sqlite_scope import sqlite_lane_read_scope
 from ..agent.runtime_errors import DataCorruptionError, runtime_error_report
 from ..agent.scheduler import SchedulerDueIndex
 from ..agent.scheduler.timer_service import TimerService, WallClockWatch
@@ -373,6 +374,7 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
 # LLM: 主循环每拍走守卫版 tick：派发到东西就立刻下一拍，空闲按轮询间隔等，连续出错按 LoopErrorBackoff 退避
 #   （0.2 秒翻倍封顶 30 秒，成功清零），避免持续出错时每 0.2 秒打一条日志把磁盘再写满。关闭执行池由调用方做。
 # 函数用途: 跑派发主循环直到 stop_event 置位。
+@sqlite_lane_read_scope()
 def _run_request_dispatch(dispatcher: _RequestDispatcher, stop_event: threading.Event) -> None:
     from ..agent.backends.provider_backoff import register_provider_backoff_recovery_waker
     from ..agent.gateway_parts.request_event_hub import hub_for_paths, subscribe_dispatch_ready
@@ -1510,6 +1512,7 @@ class _DispatcherMaintenanceLanes:
     #   S4-5d：就绪索引车道另登记本进程脏行唤醒钩子（register_ready_dirty_waker），退出时注销；等待超过平常节拍时
     #   置 _ready_backed_off，让派发侧的目录变化提示只在退避中唤醒它。
     # 函数用途: 车道主体：跑一步、按返回的秒数等待，直到车道停止。
+    @sqlite_lane_read_scope()
     def _run(self, site: _LoopSite, step: Callable[[], float]) -> None:
         from ..agent.gateway_parts.request_event_hub import hub_for_paths
 

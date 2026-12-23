@@ -430,7 +430,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
         check_read_cancelled,
         reserve_readonly_sqlite_connection,
     )
-    from .sqlite_scope import borrow_reused_projection_read, owns_connection_scope, scoped_projection_read
+    from .sqlite_scope import borrow_reused_projection_read, current_projection_scope, scoped_projection_read
 
     path = Path(path).absolute()
     now = time.monotonic()
@@ -475,7 +475,7 @@ def readonly_sqlite_connection(path: Path, *, blocking: bool = True, deadline: f
                     check_io_deadline(deadline)
                     _verify_reused_after_read(path, binding)
                     return
-        scope_owned = posix and owns_connection_scope()
+        scope_owned = posix and current_projection_scope() is not None
         if posix:
             directory_capacity = reserve_readonly_sqlite_connection(
                 path, deadline=capacity_deadline, directory_fds=len(path.parent.parts),

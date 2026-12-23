@@ -110,3 +110,34 @@ def test_external_intent_releases_reader_before_scope_exit(database):
             _read(database)
         assert caught.value.reason == "recovery_pending"
         assert database not in guard._records()[1]
+
+
+@pytest.mark.parametrize("owner_step", [False, True])
+def test_worker_reuses_then_releases(database, monkeypatch, owner_step):
+    from agent_py_agent.agent.gateway_parts.owner_steps import OwnerSteps
+    from agent_py_agent.agent.gateway_parts.request_worker import _DispatchWork
+    from agent_py_agent.agent.io.sqlite_pool import physical_sqlite_close_confirmed
+
+    original = sqlite3.connect
+    opened = []
+
+    def track(db_path, **options):
+        connection = original(db_path, **options)
+        opened.append(connection)
+        return connection
+
+    def work():
+        return _read(database), _read(database)
+
+    monkeypatch.setattr(sqlite3, "connect", track)
+    if owner_step:
+        with closing(OwnerSteps()) as steps:
+            assert steps.run(database, work) == (1, 1)
+            thread = steps._line.thread
+        thread.join(10)
+        assert not thread.is_alive()
+    else:
+        with ThreadPoolExecutor(1) as pool:
+            assert pool.submit(_DispatchWork(work).run).result() == (1, 1)
+    assert len(opened) == 1
+    assert physical_sqlite_close_confirmed(opened[0])

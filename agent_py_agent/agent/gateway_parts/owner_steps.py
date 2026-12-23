@@ -7,6 +7,7 @@ from functools import partial
 from queue import Empty, SimpleQueue
 from time import monotonic
 
+from ..io.sqlite_scope import sqlite_lane_read_scope
 from .loop_threads import start_gateway_loop_thread
 
 # 等这么久还没回来，就把线程留给这个用户，循环换一条新的接着服务别人。
@@ -48,7 +49,7 @@ class _Step:
 
     def perform(self):
         with self:
-            self.value = self._context.run(self._work)
+            self.value = self._context.run(sqlite_lane_read_scope()(self._work))
 
     def outcome(self):
         if self.error is not None:
