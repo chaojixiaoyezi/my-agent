@@ -4,15 +4,17 @@ from __future__ import annotations
 import codecs
 import hashlib
 import itertools
+import os
 import re
 import secrets
+import stat
 import threading
 import weakref
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +30,13 @@ from ..common.log_redaction import (
     unregister_active_turn_log_values,
 )
 from ..common.mapping_types import is_structured_mapping
-from ..settings.secret_ref import HostCredentialSnapshot, configured_credential_snapshot
+from ..settings.config_field_metadata import DEFAULT_TOOL_READ_MAX_CHARS
+from ..settings.secret_ref import (
+    HostCredentialSnapshot,
+    configured_credential_snapshot,
+    is_secret_ref,
+    resolve_secret_ref,
+)
 
 # 宿主脱敏会处理的结果字段；封记摘要只覆盖这些字段，任何一个变化都会重新脱敏。
 _REDACTED_OUTCOME_FIELDS = (
@@ -39,6 +47,7 @@ _REDACTION_SEAL_ATTR = '_host_redaction_seal'
 # 凭据快照 -> 本进程随机令牌；快照对象释放即失效，序列化后的封记在别处永远匹配不上。
 _SNAPSHOT_TOKENS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _SNAPSHOT_TOKENS_LOCK = threading.Lock()
+_DEFAULT_CREDENTIAL_SNAPSHOT = configured_credential_snapshot
 _CREDENTIAL_REDACTED_BYTES = _CREDENTIAL_REDACTED.encode('utf-8')
 _TURN_REDACTION_ATTR = '_turn_credential_redaction'
 # 单回合脱敏器最多登记的原始敏感值数量上限。
@@ -107,7 +116,7 @@ class HostOutputRedaction:
         """合并本次已展开的凭据，避免对密文变体再次编码。"""
         existing_cred = getattr(self.snapshot.secret_values, 'credential_values', ())
         merged_cred = tuple(sorted(set(existing_cred) | set(cred_variants), key=len, reverse=True))
-        if not merged_cred:
+        if not merged_cred or merged_cred == tuple(existing_cred):
             return self
         merged_all = tuple(dict.fromkeys((*merged_cred, *self.snapshot.secret_values)))
         wrapped = _CredentialSecretTuple(merged_all, credential_values=merged_cred)
@@ -129,57 +138,120 @@ def redact_host_text(text: object, *, secret_values: tuple[str, ...] = (), code_
         return redact_sensitive_output_text(value, code_file=code_file, redacted_marker=marker)
 
 
+@dataclass(frozen=True)
+class _CompiledStreamTable:
+    credential_mode: bool
+    cred_set: frozenset[bytes]
+    cred_secret_tuple: _CredentialSecretTuple | None
+    edges: tuple[dict[int, int], ...]
+    failure: tuple[int, ...]
+    depth: tuple[int, ...]
+    matches: tuple[int, ...]
+    terminal_kind: tuple[int, ...]
+    max_pattern_len: int
+    pattern_re: re.Pattern[bytes] | None
+    prefix_start_re: re.Pattern[bytes] | None
+
+
+_COMPILED_STREAM_TABLES: OrderedDict[tuple[tuple[str, ...], tuple[str, ...]], _CompiledStreamTable] = OrderedDict()
+
+
+def _compile_stream_table(distinct_values: tuple[str, ...], cred_values: tuple[str, ...]) -> _CompiledStreamTable:
+    key = (distinct_values, cred_values)
+    with _SNAPSHOT_TOKENS_LOCK:
+        cached = _COMPILED_STREAM_TABLES.get(key)
+        if cached is not None:
+            _COMPILED_STREAM_TABLES.move_to_end(key)
+            return cached
+    credential_mode = bool(cred_values)
+    cred_set = frozenset(v.encode('utf-8') for v in cred_values)
+    cred_secret_tuple = (
+        _CredentialSecretTuple(cred_values, credential_values=cred_values)
+        if cred_values
+        else None
+    )
+    edges: list[dict[int, int]] = [{}]
+    failure = [0]
+    depth = [0]
+    matches = [0]
+    terminal_kind: list[int] = [0]
+    max_pattern_len = 0
+    patterns: list[bytes] = []
+    for value in distinct_values:
+        encoded = value.encode('utf-8')
+        patterns.append(encoded)
+        max_pattern_len = max(max_pattern_len, len(encoded))
+        node = 0
+        for byte in encoded:
+            if byte not in edges[node]:
+                edges[node][byte] = len(edges)
+                edges.append({})
+                failure.append(0)
+                depth.append(depth[node] + 1)
+                matches.append(0)
+                terminal_kind.append(0)
+            node = edges[node][byte]
+        matches[node] = max(matches[node], len(encoded))
+        kind = 2 if encoded in cred_set else 1
+        terminal_kind[node] = max(terminal_kind[node], kind)
+    pattern_re = None
+    prefix_start_re = None
+    if not credential_mode and patterns:
+        alternatives = b'|'.join(re.escape(value) for value in sorted(patterns, key=len, reverse=True))
+        pattern_re = re.compile(b'(?=(' + alternatives + b'))')
+        starts = b'|'.join(re.escape(bytes((byte,))) for byte in edges[0])
+        prefix_start_re = re.compile(starts)
+    if not credential_mode:
+        queue = deque(edges[0].values())
+        while queue:
+            node = queue.popleft()
+            for byte, child in edges[node].items():
+                fallback = failure[node]
+                while fallback and byte not in edges[fallback]:
+                    fallback = failure[fallback]
+                failure[child] = edges[fallback].get(byte, 0)
+                matches[child] = max(matches[child], matches[failure[child]])
+                queue.append(child)
+    table = _CompiledStreamTable(
+        credential_mode=credential_mode,
+        cred_set=cred_set,
+        cred_secret_tuple=cred_secret_tuple,
+        edges=tuple(edges),
+        failure=tuple(failure),
+        depth=tuple(depth),
+        matches=tuple(matches),
+        terminal_kind=tuple(terminal_kind),
+        max_pattern_len=max_pattern_len,
+        pattern_re=pattern_re,
+        prefix_start_re=prefix_start_re,
+    )
+    with _SNAPSHOT_TOKENS_LOCK:
+        _COMPILED_STREAM_TABLES[key] = table
+        _COMPILED_STREAM_TABLES.move_to_end(key)
+        while len(_COMPILED_STREAM_TABLES) > _MAX_ACTIVE_SCOPES_COUNT:
+            _COMPILED_STREAM_TABLES.popitem(last=False)
+    return table
+
+
 class HostOutputStreamRedactor:
     """仅保留最大凭据长度的尾部；输出前遮住跨块匹配，独立用于每条流。"""
 
     def __init__(self, *, secret_values: tuple[str, ...] = ()):
         cred_values = tuple(v for v in getattr(secret_values, 'credential_values', ()) if v)
-        self._credential_mode = bool(cred_values)
-        self._cred_set = frozenset(v.encode('utf-8') for v in cred_values)
-        self._edges: list[dict[int, int]] = [{}]
-        self._failure = [0]
-        self._depth = [0]
-        self._matches = [0]
-        self._terminal_kind: list[int] = [0]  # 0=none, 1=legacy_mask, 2=credential_redacted
-        self._max_pattern_len = 0
-        patterns: list[bytes] = []
-        for value in dict.fromkeys(secret_values):
-            if not value:
-                continue
-            encoded = value.encode('utf-8')
-            patterns.append(encoded)
-            self._max_pattern_len = max(self._max_pattern_len, len(encoded))
-            node = 0
-            for byte in encoded:
-                if byte not in self._edges[node]:
-                    self._edges[node][byte] = len(self._edges)
-                    self._edges.append({})
-                    self._failure.append(0)
-                    self._depth.append(self._depth[node] + 1)
-                    self._matches.append(0)
-                    self._terminal_kind.append(0)
-                node = self._edges[node][byte]
-            self._matches[node] = max(self._matches[node], len(encoded))
-            kind = 2 if encoded in self._cred_set else 1
-            self._terminal_kind[node] = max(self._terminal_kind[node], kind)
-        self._pattern_re = None
-        self._prefix_start_re = None
-        if not self._credential_mode and patterns:
-            alternatives = b'|'.join(re.escape(value) for value in sorted(patterns, key=len, reverse=True))
-            self._pattern_re = re.compile(b'(?=(' + alternatives + b'))')
-            starts = b'|'.join(re.escape(bytes((byte,))) for byte in self._edges[0])
-            self._prefix_start_re = re.compile(starts)
-        if not self._credential_mode:
-            queue = deque(self._edges[0].values())
-            while queue:
-                node = queue.popleft()
-                for byte, child in self._edges[node].items():
-                    fallback = self._failure[node]
-                    while fallback and byte not in self._edges[fallback]:
-                        fallback = self._failure[fallback]
-                    self._failure[child] = self._edges[fallback].get(byte, 0)
-                    self._matches[child] = max(self._matches[child], self._matches[self._failure[child]])
-                    queue.append(child)
+        distinct_values = tuple(v for v in dict.fromkeys(secret_values) if v)
+        table = _compile_stream_table(distinct_values, cred_values)
+        self._table = table
+        self._credential_mode = table.credential_mode
+        self._cred_set = table.cred_set
+        self._cred_secret_tuple = table.cred_secret_tuple
+        self._edges = table.edges
+        self._failure = table.failure
+        self._depth = table.depth
+        self._matches = table.matches
+        self._terminal_kind = table.terminal_kind
+        self._max_pattern_len = table.max_pattern_len
+        self._pattern_re = table.pattern_re
+        self._prefix_start_re = table.prefix_start_re
         self._state = 0
         self._pending: deque[int] = deque()
         self._regex_pending = bytearray() if self._pattern_re is not None else None
@@ -428,13 +500,8 @@ class HostOutputStreamRedactor:
             if chunk:
                 self._cred_buf.extend(chunk)
             settled = self._drain_credential_buf(final=False)
-            if self._cred_set:
-                with configured_secret_redaction(
-                    _CredentialSecretTuple(
-                        tuple(v.decode('utf-8', 'ignore') for v in self._cred_set),
-                        credential_values=tuple(v.decode('utf-8', 'ignore') for v in self._cred_set),
-                    )
-                ):
+            if self._cred_secret_tuple is not None:
+                with configured_secret_redaction(self._cred_secret_tuple):
                     return self._generic_feed(settled, final=False)
             return self._generic_feed(settled, final=False)
         if not self._max_pattern_len:
@@ -447,13 +514,8 @@ class HostOutputStreamRedactor:
         if self._credential_mode:
             settled = self._drain_credential_buf(final=True)
             self._cred_buf.clear()
-            if self._cred_set:
-                with configured_secret_redaction(
-                    _CredentialSecretTuple(
-                        tuple(v.decode('utf-8', 'ignore') for v in self._cred_set),
-                        credential_values=tuple(v.decode('utf-8', 'ignore') for v in self._cred_set),
-                    )
-                ):
+            if self._cred_secret_tuple is not None:
+                with configured_secret_redaction(self._cred_secret_tuple):
                     return self._generic_feed(settled, final=True)
             return self._generic_feed(settled, final=True)
         if not self._max_pattern_len:
@@ -660,6 +722,9 @@ _ACTIVE_TURN_SCOPES: OrderedDict[tuple[str, str], OrderedDict[str, TurnCredentia
 # 持有宿主租约且未关闭的活动回合索引：不受上面 LRU 淘汰影响，只在 close()/末个租约释放时同步移除。
 _LEASED_ACTIVE_TURNS: dict[tuple[str, str], dict[str, TurnCredentialRedaction]] = {}
 _PARAMS_TURN_REDACTIONS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_NORMALIZED_SCOPE_PATHS: OrderedDict[str, tuple[str, str]] = OrderedDict()
+_CREDENTIAL_CONFIG_LAYOUTS: dict[type, tuple[tuple[str, ...], bool, bool, bool]] = {}
+_BASE_REDACTION_CACHE: OrderedDict[tuple, HostOutputRedaction] = OrderedDict()
 _turn_holder_box_attr = '_turn_credential_holder_box'
 _instance_seq = itertools.count(1)
 _lease_seq = itertools.count(1)
@@ -696,14 +761,36 @@ class _TurnHolderBox:
         self.turn_leases: dict[int, int] = {}
 
 
+def _scope_path_tag(raw: str) -> str:
+    try:
+        info = os.lstat(raw)
+    except OSError:
+        return 'missing'
+    return f'{info.st_dev}:{info.st_ino}:{info.st_mode}'
+
+
 def _normalize_scope_path(value: object) -> str:
     text = str(value or '').strip()
     if not text:
         return ''
+    tag = _scope_path_tag(text)
+    if tag != 'missing':
+        with _ACTIVE_TURN_SCOPES_LOCK:
+            cached = _NORMALIZED_SCOPE_PATHS.get(text)
+            if cached is not None and cached[0] == tag:
+                _NORMALIZED_SCOPE_PATHS.move_to_end(text)
+                return cached[1]
     try:
-        return str(Path(text).expanduser().resolve(strict=False))
+        resolved = str(Path(text).expanduser().resolve(strict=False))
     except (OSError, RuntimeError):
         return text
+    if tag != 'missing':
+        with _ACTIVE_TURN_SCOPES_LOCK:
+            _NORMALIZED_SCOPE_PATHS[text] = (tag, resolved)
+            _NORMALIZED_SCOPE_PATHS.move_to_end(text)
+            while len(_NORMALIZED_SCOPE_PATHS) > _MAX_ACTIVE_SCOPES_COUNT:
+                _NORMALIZED_SCOPE_PATHS.popitem(last=False)
+    return resolved
 
 
 def _scope_buckets_unlocked(scope_keys: Iterable[tuple[str, str]]) -> list[dict[str, TurnCredentialRedaction]]:
@@ -789,10 +876,15 @@ class TurnCredentialRedaction:
         thread_id: str = '',
         turn_key: str = '',
         base_redaction: HostOutputRedaction | None = None,
+        _normalized_conv_root: bool = False,
     ) -> None:
         self._instance_id = next(_instance_seq)
         self.owner_key = str(owner_key or 'anonymous')
-        self.conversation_root = _normalize_scope_path(conversation_root)
+        self.conversation_root = (
+            str(conversation_root or '')
+            if _normalized_conv_root
+            else _normalize_scope_path(conversation_root)
+        )
         self.thread_id = str(thread_id or '')
         self.turn_key = str(turn_key or secrets.token_hex(8))
         self._turn_aliases: set[str] = {self.turn_key} if self.turn_key else set()
@@ -1189,13 +1281,110 @@ def _extract_turn_identity(agent: object, params: object) -> tuple[str, str, str
     return owner_key, conv_root, thread_id, turn_key
 
 
+def _file_secret_stat_tag(raw_ref: str) -> str:
+    raw_path = raw_ref[5:].strip()
+    if not raw_path:
+        return 'empty'
+    try:
+        expanded = Path(raw_path).expanduser()
+        link = expanded.lstat()
+        target = expanded.stat() if stat.S_ISLNK(link.st_mode) else link
+    except FileNotFoundError:
+        return 'missing'
+    except OSError as exc:
+        return f'err:{type(exc).__name__}:{exc.errno}'
+    return (
+        f'{target.st_dev}:{target.st_ino}:{target.st_size}:'
+        f'{target.st_mtime_ns}:{target.st_ctime_ns}:{link.st_ino}:{link.st_ctime_ns}'
+    )
+
+
+def _credential_config_layout(cls: type) -> tuple[tuple[str, ...], bool, bool, bool]:
+    with _SNAPSHOT_TOKENS_LOCK:
+        layout = _CREDENTIAL_CONFIG_LAYOUTS.get(cls)
+        if layout is not None:
+            return layout
+        field_map = cls.__dataclass_fields__
+        cred_names = tuple(
+            item.name
+            for item in fields(cls)
+            if item.metadata.get('secret_ref') or item.metadata.get('credential_environment_source')
+        )
+        layout = (
+            cred_names,
+            'tool_read_max_chars' in field_map,
+            'config_sources' in field_map,
+            'api_key_env' in field_map,
+        )
+        if len(_CREDENTIAL_CONFIG_LAYOUTS) >= _MAX_ACTIVE_SCOPES_COUNT:
+            _CREDENTIAL_CONFIG_LAYOUTS.clear()
+        _CREDENTIAL_CONFIG_LAYOUTS[cls] = layout
+        return layout
+
+
+def _config_credential_fingerprint(config: object) -> tuple | None:
+    if not is_dataclass(config) or isinstance(config, type):
+        return None
+    cred_names, has_limit, has_sources, has_api_key_env = _credential_config_layout(type(config))
+    raw_limit = getattr(config, 'tool_read_max_chars') if has_limit else DEFAULT_TOOL_READ_MAX_CHARS
+    try:
+        limit = max(1, int(raw_limit))
+    # absent: 配置值不是数就算不出指纹，调用方每次重建遮盖表，不会漏遮
+    except (TypeError, ValueError):
+        return None
+    sources = (getattr(config, 'config_sources') if has_sources else None) or {}
+    api_key_env = getattr(config, 'api_key_env') if has_api_key_env else ''
+    entries: list[tuple[str, str, object]] = []
+    for field_name in cred_names:
+        raw = getattr(config, field_name)
+        source = sources.get(field_name, {}) if isinstance(sources, Mapping) else {}
+        reference = source.get('source', '') if isinstance(source, Mapping) else ''
+        candidates = [raw]
+        if is_secret_ref(reference) and reference != raw:
+            candidates.append(reference)
+        if field_name == 'api_key' and api_key_env:
+            candidates.append('env:' + str(api_key_env))
+        for value in candidates:
+            if not value:
+                continue
+            if not isinstance(value, str):
+                entries.append((field_name, 'invalid', type(value).__name__))
+                continue
+            stripped = value.strip()
+            if stripped.startswith('file:'):
+                entries.append((field_name, stripped, _file_secret_stat_tag(stripped)))
+            elif is_secret_ref(stripped):
+                entries.append((field_name, stripped, resolve_secret_ref(value, max_chars=limit)))
+            else:
+                entries.append((field_name, 'inline', value))
+    return (limit, tuple(entries))
+
+
 def _base_redaction_for_agent(agent: object) -> HostOutputRedaction:
     config = getattr(agent, 'config', None)
+    fingerprint = (
+        _config_credential_fingerprint(config)
+        if configured_credential_snapshot is _DEFAULT_CREDENTIAL_SNAPSHOT
+        else None
+    )
+    if fingerprint is not None:
+        with _SNAPSHOT_TOKENS_LOCK:
+            cached = _BASE_REDACTION_CACHE.get(fingerprint)
+            if cached is not None:
+                _BASE_REDACTION_CACHE.move_to_end(fingerprint)
+                return cached
     try:
         snapshot = configured_credential_snapshot(config)
     except Exception:  # noqa: BLE001
         snapshot = HostCredentialSnapshot(snapshot_error_code='CREDENTIAL_SNAPSHOT_UNAVAILABLE')
-    return HostOutputRedaction(snapshot=snapshot, force_default=False)
+    redaction = HostOutputRedaction(snapshot=snapshot, force_default=False)
+    if fingerprint is not None:
+        with _SNAPSHOT_TOKENS_LOCK:
+            _BASE_REDACTION_CACHE[fingerprint] = redaction
+            _BASE_REDACTION_CACHE.move_to_end(fingerprint)
+            while len(_BASE_REDACTION_CACHE) > _MAX_ACTIVE_SCOPES_COUNT:
+                _BASE_REDACTION_CACHE.popitem(last=False)
+    return redaction
 
 
 def _lookup_holder_redaction(holder: object) -> TurnCredentialRedaction | None:
@@ -1254,6 +1443,7 @@ def hold_turn_output(agent: object, params: object):
         existing = TurnCredentialRedaction(
             owner_key=owner_key, conversation_root=conv_root, thread_id=thread_id,
             turn_key=turn_key, base_redaction=_base_redaction_for_agent(agent),
+            _normalized_conv_root=True,
         )
     handle = TurnHoldingHandle(owner_key, thread_id, existing.turn_key, redaction=existing)
     token = _active_turn_holding.set(handle)
@@ -1273,9 +1463,17 @@ def turn_credential_redaction(agent: object, params: object = None) -> TurnCrede
     with _redaction_op_guard():
         current_run_params = getattr(agent, '_current_run_params', None)
         resolved_params = params if params is not None else current_run_params
+        handle = _active_turn_holding.get()
+        if (
+            handle is not None
+            and resolved_params is not None
+            and _lookup_holder_redaction(resolved_params) is handle.redaction
+            and not handle.redaction._closed
+        ):
+            _bind_writer_if_present(resolved_params, handle.redaction, holding_handle=handle)
+            return handle.redaction
         owner_key, conv_root, thread_id, turn_key = _extract_turn_identity(agent, resolved_params)
         aliases = _extract_turn_aliases(resolved_params)
-        handle = _active_turn_holding.get()
         existing = handle.redaction if handle is not None and _matches_turn(
             handle.redaction, owner_key, thread_id, turn_key) else None
 
@@ -1340,6 +1538,7 @@ def turn_credential_redaction(agent: object, params: object = None) -> TurnCrede
                 thread_id=thread_id,
                 turn_key=turn_key or f'turn-{secrets.token_hex(8)}',
                 base_redaction=_base_redaction_for_agent(agent),
+                _normalized_conv_root=True,
             )
 
         scope_upgraded = False
@@ -1398,6 +1597,10 @@ def active_turn_redactions_for_scope(
     同时查询租约索引与 LRU 缓存；exact_only=True 只返回精确命中 turn_keys 的回合，绝不回退到同线程邻近回合。
     """
     with _redaction_op_guard():
+        with _ACTIVE_TURN_SCOPES_LOCK:
+            has_active_scopes = bool(_ACTIVE_TURN_SCOPES or _LEASED_ACTIVE_TURNS)
+        if not has_active_scopes:
+            return ()
         conv = _normalize_scope_path(conversation_root)
         candidate_scopes: list[tuple[str, str]] = []
         if owner_key:

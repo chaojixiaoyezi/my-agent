@@ -124,6 +124,8 @@ class SubAgentManager(SubagentKernelMixin):
     def parent_closeout_root_guard(self, root_id: str, *, blocking: bool = False):
         """For the initial capability snapshot only; actual creation always uses root_creation_guard."""
         def unused():
+            if self.persistence.workspace_has_no_subagents(verify_disk=True):
+                return True
             try:
                 identity = self.persistence._run_index_identity()
                 result = self.persistence.run_index.unused_for_parent_closeout(root_id)
@@ -517,6 +519,8 @@ def stop_scope_runs(
         if root_key in getattr(preselected, "overflow_roots", ()):
             raise SubagentRunIndexUnavailable("停止范围内的未结子代理记录超过冻结清单上限")
         candidate_ids = preselected.by_root.get(root_key, ())
+    elif manager.persistence.workspace_has_no_subagents(verify_disk=True):
+        return []
     else:
         identity = manager.persistence._run_index_identity()
         index = creation_run_index(manager, repair_under_creation_guard=False)
@@ -572,6 +576,8 @@ def stop_scope_runs(
 def request_scope_runs(manager, scope_ids, request_key, epoch, *, limit=None):
     if not isinstance(manager, SubAgentManager):
         return manager.list_runs()
+    if manager.persistence.workspace_has_no_subagents(verify_disk=True):
+        return []
 
     scope_ids = {str(value).strip() for value in scope_ids if str(value).strip()}
     request_key = str(request_key or "").strip()

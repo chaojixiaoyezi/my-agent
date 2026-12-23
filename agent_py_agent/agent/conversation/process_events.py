@@ -10,9 +10,11 @@ import logging
 import subprocess
 import threading
 import time
+import os
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from ..common.process_identity import kernel_terminated, process_birth, store_birth
 from ..contracts.diagnostics import DIAGNOSTIC_DETAILS_MAX_BYTES, redact_diagnostic_text
@@ -31,12 +33,14 @@ from ..tooling.process_session_store import (
     ProcessSessionListReport,
     ProcessSessionStore,
     process_completion_deadline,
+    process_root_has_sessions,
     process_session_store_root,
 )
 
 PROCESS_COMPLETION_REASON = "managed_process_exited"
 _LOG = logging.getLogger(__name__)
 _PROCESS_REGISTRY_STATUS = ProcessRegistry.status
+_DEFAULT_PROCESS_SESSION_STORE = ProcessSessionStore
 # 每个会话存储根执行历史清理的最短间隔秒数。
 _PROCESS_COMPLETION_PRUNE_INTERVAL_SECONDS = 300.0
 # 已结清通知义务的终态记录保留秒数。
@@ -46,6 +50,8 @@ _PROCESS_COMPLETION_PRUNE_MAX_ROOTS_COUNT = 256
 _PROCESS_COMPLETION_PRUNE_TIMES: OrderedDict[str, float] = OrderedDict()
 _PROCESS_COMPLETION_PRUNE_LOCK = threading.Lock()
 _PROCESS_SCAN_INCOMPLETE_STREAK: OrderedDict[str, int] = OrderedDict()
+_AGENT_PROCESS_ROOTS: WeakKeyDictionary[object, tuple[str, str, Path]] = WeakKeyDictionary()
+_OWNER_PROCESS_ROOTS: OrderedDict[str, tuple[str, Path]] = OrderedDict()
 
 
 # LLM: 固定report读口存在时直接调用，内部异常原样传播；旧替身沿原二元组接口，不靠TypeError猜版本。
@@ -147,13 +153,50 @@ def process_completion_target(agent: object, params: object) -> dict[str, str]:
 
 # LLM: 只用宿主路径定位本 owner 的权威记录，不遍历用户任务文件，也不把模型路径当存储根。
 # 函数用途: 找到当前 agent 的后台进程记录目录；未绑定的轻量测试对象返回空。
+def _path_dev_ino_tag(raw: str) -> str:
+    try:
+        info = os.lstat(raw)
+    except OSError:
+        return "missing"
+    return f"{info.st_dev}:{info.st_ino}:{info.st_mode}"
+
+
+def _owner_process_root(owner_home: Path) -> Path:
+    raw = str(owner_home)
+    tag = _path_dev_ino_tag(raw)
+    if tag != "missing":
+        with _PROCESS_COMPLETION_PRUNE_LOCK:
+            cached = _OWNER_PROCESS_ROOTS.get(raw)
+            if cached is not None and cached[0] == tag:
+                _OWNER_PROCESS_ROOTS.move_to_end(raw)
+                return cached[1]
+    resolved = process_session_store_root(owner_home, owner_home)
+    if tag != "missing":
+        with _PROCESS_COMPLETION_PRUNE_LOCK:
+            _OWNER_PROCESS_ROOTS[raw] = (tag, resolved)
+            _OWNER_PROCESS_ROOTS.move_to_end(raw)
+            while len(_OWNER_PROCESS_ROOTS) > _PROCESS_COMPLETION_PRUNE_MAX_ROOTS_COUNT:
+                _OWNER_PROCESS_ROOTS.popitem(last=False)
+    return resolved
+
+
 def _agent_process_root(agent: object) -> Path | None:
     paths = getattr(agent, "home_paths", None)
     owner = str(getattr(paths, "owner_home_dir", "") or "")
     workspace = str(getattr(agent, "effective_workspace_root", "") or "")
     if not owner and not workspace:
         return None
-    return process_session_store_root(workspace or owner, owner)
+    use_weak = type(agent).__weakrefoffset__ != 0
+    if use_weak:
+        with _PROCESS_COMPLETION_PRUNE_LOCK:
+            cached = _AGENT_PROCESS_ROOTS.get(agent)
+        if cached is not None and cached[0] == owner and cached[1] == workspace:
+            return cached[2]
+    resolved = process_session_store_root(workspace or owner, owner)
+    if use_weak:
+        with _PROCESS_COMPLETION_PRUNE_LOCK:
+            _AGENT_PROCESS_ROOTS[agent] = (owner, workspace, resolved)
+    return resolved
 
 
 # LLM: 宿主周期检查与前台安全点共用同一实现；投影仅提供初步目录内容，发通知前仍核原status/target并持久去重，不缓存通知结论。
@@ -164,6 +207,8 @@ def reconcile_process_completions(agent: object, *, deadline: float | None = Non
     store = getattr(agent, "conversation_store", None)
     root = _agent_process_root(agent)
     if store is None or root is None:
+        return 0
+    if ProcessSessionStore is _DEFAULT_PROCESS_SESSION_STORE and not process_root_has_sessions(root):
         return 0
     authority = ProcessSessionStore(root)
     enabled = getattr(getattr(agent, "config", None), "background_process_notifications", True)
@@ -428,7 +473,9 @@ def _record_completion_notice(authority: ProcessSessionStore, current: dict[str,
 #   固定候选读口只查询一次，原owner目录是隔离边界，不从缺失的owner_key补造身份。
 # 函数用途: Gateway 重启或 owner 热缓存淘汰后，仍能发现后台命令，不让完成通知无人处理。
 def owner_has_pending_process_completions(owner_home: Path) -> bool:
-    root = process_session_store_root(owner_home, owner_home)
+    root = _owner_process_root(owner_home)
+    if ProcessSessionStore is _DEFAULT_PROCESS_SESSION_STORE and not process_root_has_sessions(root):
+        return False
     errors = []
     for report in _pending_completion_reports(ProcessSessionStore(root)):
         errors = report.load_errors
@@ -451,6 +498,8 @@ def task_has_pending_process_completion(agent: object, task_id: str) -> bool:
     root = _agent_process_root(agent)
     selected = str(task_id or "").strip()
     if store is None or root is None or not selected:
+        return False
+    if ProcessSessionStore is _DEFAULT_PROCESS_SESSION_STORE and not process_root_has_sessions(root):
         return False
     store_root = str(store.storage.root)
     errors = []
