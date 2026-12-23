@@ -19,7 +19,7 @@ def _identity(index):
     directory = directory_generation(index.workspace)
     if directory is None:
         raise SubagentRunIndexUnavailable("项目运行库存或索引已换代")
-    if getattr(index, "uses_runtime_db", False):
+    if index._owner_root is not None:
         return directory[:2], ("runtime_db", index.index_generation_id())
     info = index.path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -27,13 +27,11 @@ def _identity(index):
     return directory[:2], (info.st_dev, info.st_ino)
 
 
-def _state(db, *, uses_runtime_db: bool = False, root_key: str = ""):
-    if uses_runtime_db:
-        return dict(db.execute(
-            "SELECT key,value FROM run_meta WHERE root_key=? AND key IN ('inventory_ready',?)",
-            (root_key, _CURSOR),
-        ))
-    return dict(db.execute("SELECT key,value FROM meta WHERE key IN ('inventory_ready',?)", (_CURSOR,)))
+def _state(db, root_key: str):
+    return dict(db.execute(
+        "SELECT key,value FROM run_meta WHERE root_key=? AND key IN ('inventory_ready',?)",
+        (root_key, _CURSOR),
+    ))
 
 
 def _directory_ids(directory, names):
@@ -44,7 +42,7 @@ def _directory_ids(directory, names):
         entry = directory / name
         try:
             mode = entry.lstat().st_mode
-        except FileNotFoundError:
+        except FileNotFoundError:  # absent: 扫描目录页期间该子目录可能已被并发清理。
             continue
         if stat.S_ISLNK(mode) or (stat.S_ISDIR(mode) and _inventory_has_locator(entry)):
             ids.append((name,))
@@ -54,12 +52,11 @@ def _directory_ids(directory, names):
 def advance_capacity_inventory(index, commit, *, batch_size):
     """返回本拍是否耐久推进；队列忙或被其它维护者先行时由原维护车道下次再试。"""
     limit = min(256, max(1, int(batch_size)))
-    uses_rt = bool(getattr(index, "uses_runtime_db", False))
-    rk = getattr(index, "root_key", "") if uses_rt else ""
+    rk = index.root_key
     identity = _identity(index)
     with index.committed() as db:
         db.execute("BEGIN")
-        previous = _state(db, uses_runtime_db=uses_rt, root_key=rk)
+        previous = _state(db, rk)
         if previous.get("inventory_ready") == 1:
             return False
         if previous.get("inventory_ready") != 0:
@@ -71,20 +68,16 @@ def advance_capacity_inventory(index, commit, *, batch_size):
             raise SubagentRunIndexUnavailable("项目运行库存的 SQL 续点损坏")
         rows = []
         if phase == "reset":
-            if uses_rt:
-                rows = db.execute("SELECT seq FROM run_inventory WHERE root_key=? AND seq>? ORDER BY seq LIMIT ?",
-                                  (rk, progress["after"], limit)).fetchall()
-            else:
-                rows = db.execute("SELECT seq FROM inventory WHERE seq>? ORDER BY seq LIMIT ?",
-                                  (progress["after"], limit)).fetchall()
+            rows = db.execute(
+                "SELECT seq FROM run_inventory WHERE root_key=? AND seq>? ORDER BY seq LIMIT ?",
+                (rk, progress["after"], limit),
+            ).fetchall()
             following = {"phase": "runs", "after": ""} if len(rows) < limit else {"phase": phase, "after": rows[-1][0]}
         elif phase == "runs":
-            if uses_rt:
-                rows = db.execute("SELECT run_id FROM run_runs WHERE root_key=? AND run_id>? ORDER BY run_id LIMIT ?",
-                                  (rk, progress["after"], limit)).fetchall()
-            else:
-                rows = db.execute("SELECT run_id FROM runs WHERE run_id>? ORDER BY run_id LIMIT ?",
-                                  (progress["after"], limit)).fetchall()
+            rows = db.execute(
+                "SELECT run_id FROM run_runs WHERE root_key=? AND run_id>? ORDER BY run_id LIMIT ?",
+                (rk, progress["after"], limit),
+            ).fetchall()
             following = {"phase": "directory"} if len(rows) < limit else {"phase": phase, "after": rows[-1][0]}
         elif phase != "directory":
             raise SubagentRunIndexUnavailable("项目运行库存续点损坏")
@@ -103,41 +96,33 @@ def advance_capacity_inventory(index, commit, *, batch_size):
         following = None if exhausted else {"phase": phase, "generation": generation, "cursor": cursor}
 
     def publish():
-        guard = nullcontext() if uses_rt else locked_json_path(
+        guard = nullcontext() if index._owner_root is not None else locked_json_path(
             index.workspace / ".run-index-maintenance.guard", blocking=False,
         )
         with nonblocking_sqlite_checkout(), guard:
             if _identity(index) != identity or (generation and directory_generation(index.workspace) != generation):
                 return False
             with index.connect(write=True) as db:
-                if _state(db, uses_runtime_db=uses_rt, root_key=rk) != previous:
+                if _state(db, rk) != previous:
                     return False
                 if phase == "reset":
-                    if uses_rt:
-                        db.executemany("UPDATE run_inventory SET done=0,error_type='' WHERE root_key=? AND seq=?",
-                                       [(rk, r[0]) for r in rows])
-                    else:
-                        db.executemany("UPDATE inventory SET done=0,error_type='' WHERE seq=?", rows)
+                    db.executemany(
+                        "UPDATE run_inventory SET done=0,error_type='' WHERE root_key=? AND seq=?",
+                        [(rk, r[0]) for r in rows],
+                    )
                 else:
-                    if uses_rt:
-                        db.executemany("INSERT OR IGNORE INTO run_inventory(root_key,run_id) VALUES (?,?)",
-                                       [(rk, r[0]) for r in rows])
-                    else:
-                        db.executemany("INSERT OR IGNORE INTO inventory(run_id) VALUES (?)", rows)
+                    db.executemany(
+                        "INSERT OR IGNORE INTO run_inventory(root_key,run_id) VALUES (?,?)",
+                        [(rk, r[0]) for r in rows],
+                    )
                 if following is None:
-                    if uses_rt:
-                        db.execute("UPDATE run_meta SET value=1 WHERE root_key=? AND key='inventory_ready'", (rk,))
-                        db.execute("DELETE FROM run_meta WHERE root_key=? AND key=?", (rk, _CURSOR))
-                    else:
-                        db.execute("UPDATE meta SET value=1 WHERE key='inventory_ready'")
-                        db.execute("DELETE FROM meta WHERE key=?", (_CURSOR,))
+                    db.execute("UPDATE run_meta SET value=1 WHERE root_key=? AND key='inventory_ready'", (rk,))
+                    db.execute("DELETE FROM run_meta WHERE root_key=? AND key=?", (rk, _CURSOR))
                 else:
-                    if uses_rt:
-                        db.execute("INSERT OR REPLACE INTO run_meta(root_key,key,value) VALUES (?,?,?)",
-                                   (rk, _CURSOR, json.dumps(following, separators=(",", ":"))))
-                    else:
-                        db.execute("INSERT OR REPLACE INTO meta VALUES (?,?)",
-                                   (_CURSOR, json.dumps(following, separators=(",", ":"))))
+                    db.execute(
+                        "INSERT OR REPLACE INTO run_meta(root_key,key,value) VALUES (?,?,?)",
+                        (rk, _CURSOR, json.dumps(following, separators=(",", ":"))),
+                    )
                 return True
 
     return commit(publish)
