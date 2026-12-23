@@ -951,7 +951,6 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
 
 
 def _commit_consumed_input_locked(paths, receipt):
-    from ..user_space import kept_files
     from .io import _return_inbox_after_receipt, _transient_read_failure
     from .runtime_file_retention import (
         consumed_input_fallback_locked,
@@ -959,15 +958,6 @@ def _commit_consumed_input_locked(paths, receipt):
         write_consumed_gateway_input_locked,
     )
 
-    receipt_path = gateway_input_receipt_path(paths, receipt.request_id)
-    if kept_files.active_ref(receipt_path) is not None:
-        settled, fallback = consumed_input_fallback_locked(paths, receipt)
-        payload = fallback if fallback is not None else receipt.to_dict()
-        if settled:
-            _return_inbox_after_receipt(receipt_path, payload, inbox_paths=paths)
-            return
-        write_json_file_atomic(receipt_path, payload, durability="state", inbox_paths=paths)
-        return
     policy = gateway_terminal_packing_policy(paths, deadline=gateway_cleanup_deadline())
     failure = None
     try:
