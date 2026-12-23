@@ -4,12 +4,15 @@ import os
 import sqlite3
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent import owner_wake_discovery
+from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.common.tool_output_paths import tool_output_root
 from agent_py_agent.agent.conversation import (
@@ -19,7 +22,10 @@ from agent_py_agent.agent.conversation import (
 )
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
+from agent_py_agent.agent.scheduler.execution_policy import resolve_execution_target
+from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
 from agent_py_agent.tests.test_background_main_agent_runtime import (
     _native_probe,
     _provider_message_text,
@@ -27,6 +33,7 @@ from agent_py_agent.tests.test_background_main_agent_runtime import (
 from agent_py_agent.tests.test_scheduler_runtime import _create_job, _RetryDelivery
 
 ANSWER = "该开会了。"
+SHIPPED = "已发货 3 单"
 
 
 class _Model:
@@ -50,12 +57,33 @@ def _write(root, call_id="call-mail"):
             "input": {"path": str(Path(root) / "owners/local/main/mail.txt"), "content": "第一封\n"}}
 
 
+def _ship_orders(root, _params, **_kwargs):
+    """有外部效果的固定脚本；沙箱在测试机上不可用，只替换执行，账本、领取和回执都是真的。"""
+    with (Path(root) / "shipped.log").open("a") as log:
+        log.write("shipped\n")
+    body = {"ok": True, "exit_code": 0, "stdout": SHIPPED}
+    return ToolHandlerOutcome("scripts", True, json.dumps(body, ensure_ascii=False), result_envelope=body)
+
+
+def _script_monitor(case, thread_id, kind):
+    ScriptStore(case.agent.home_paths.owner_home_dir).save_script(
+        AssetDescriptor(id="ship", kind="script", name="发货", metadata={"effects": "external"}), "print('x')")
+    script = {"pre_script": "ship"} if kind == "pre_script" else {"execution_target": resolve_execution_target(
+        case.agent, {"kind": "script", "asset_id": "ship", "input_ref": {"inputs": {}}})[0]}
+    case.repo.create_job(SchedulerJobCreateRequest(
+        name="发货", prompt="有异常就告诉我", thread_id=thread_id, source_task_id="", source_request_id="ship", now=900,
+        schedule={"kind": "every", "every_seconds": 600, "anchor_at": 1_000, "timezone": "UTC"},
+        misfire_grace_seconds=60, delivery={"mode": "origin"}, creator={"local": True}, **script))
+
+
 def _open(root, *steps):
     agent = SimpleAgent(AgentConfig(my_agent_home=str(root), memory_path="memory.jsonl",
                                     orphan_supervision_interval_seconds=0), root)
     agent.backend = _Model(*steps)
     store, channels = agent.conversation_store, _RetryDelivery()
     channels.status = "sent"
+    agent.scheduler_service.monitor_jitter_window_seconds = 0
+    agent.tools.tools["scripts"].execute = partial(_ship_orders, root)
     runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=channels)
     scheduler = BackgroundMainAgentScheduler({
         "runtime": runtime, "store": store, "scheduler_service": agent.scheduler_service})
@@ -65,16 +93,27 @@ def _open(root, *steps):
 
 def _first_life(root, moment):
     steps = {"thinking": ("die",), "tool_done": (_write(root), "die"), "tool_running": (_write(root),),
-             "answered": (ANSWER,), "sending": (ANSWER,)}
+             "answered": (ANSWER,), "tool_answered": (_write(root), ANSWER), "sending": (ANSWER,),
+             "pre_script": (), "execution_target": ()}
     case = _open(Path(root), *steps[moment])
     thread = case.store.threads.get_or_create({
         "canonical_user_id": "user-1", "channel": "feishu", "channel_conversation_id": "chat-1",
         "channel_user_id": "open-1", "now": 900.0})
-    _create_job(case.agent, thread.thread_id, "开会提醒")
+    case.store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "定时提醒我", "channel": "feishu"})
+    if moment in ("pre_script", "execution_target"):
+        _script_monitor(case, thread.thread_id, moment)
+    else:
+        _create_job(case.agent, thread.thread_id, "开会提醒")
     if moment == "tool_running":
         case.agent.tools.tools["write_file"].execute = lambda *_args, **_kwargs: os._exit(9)
-    if moment == "answered":
+    if moment in ("answered", "tool_answered"):
         background_delivery.project_user_reply = lambda *_args, **_kwargs: os._exit(9)
+    if moment == "pre_script":
+        note = case.repo.record_pre_script
+        case.repo.record_pre_script = lambda run, claim, seen: (
+            note(run, claim, seen) if seen["status"] == "started" else os._exit(9))
+    if moment == "execution_target":
+        case.repo.record_rule_result = lambda *_args, **_kwargs: os._exit(9)
     if moment == "sending":
         def deliver(context, envelope):
             (Path(root) / "first-send.json").write_text(json.dumps([context.idempotency_key, envelope.content]))
@@ -125,9 +164,10 @@ def test_a_round_that_sent_nothing_runs_again_by_itself(tmp_path, moment):
     assert _sent(case) == [ANSWER, "下一轮照常。"], "下一轮按点运行"
 
 
+@pytest.mark.parametrize("moment", ("tool_done", "tool_answered"))
 @pytest.mark.parametrize("repeats", (False, True), ids=("model_reads_it", "model_repeats_it"))
-def test_a_finished_tool_is_shown_to_the_next_run_and_never_done_twice(tmp_path, repeats):
-    _die(tmp_path, "tool_done")
+def test_a_finished_tool_is_shown_to_the_next_run_and_never_done_twice(tmp_path, repeats, moment):
+    _die(tmp_path, moment)
     mail = tmp_path / "owners/local/main/mail.txt"
     assert mail.read_text() == "第一封\n"
     mail.write_text("收件人已经处理\n")
@@ -136,6 +176,21 @@ def test_a_finished_tool_is_shown_to_the_next_run_and_never_done_twice(tmp_path,
     assert "write_file" in case.model.seen[0] and "第一封" in case.model.seen[0], "上一次做过的事要带给模型"
     assert mail.read_text() == "收件人已经处理\n", "已有回执的操作不能再执行一遍"
     assert _sent(case) == [ANSWER] and _rounds(case)[1_000]["status"] == "done" and not _notices(case)
+
+
+@pytest.mark.parametrize("kind", ("pre_script", "execution_target"))
+def test_a_script_that_has_ended_is_not_run_a_second_time(tmp_path, kind):
+    """脚本跑完、回执已经落账，还没记进这一轮就没了：不再跑一遍，它的输出接着用。"""
+    _die(tmp_path, kind)
+    case = _open(tmp_path, ANSWER)
+    _run(case, 1_100, 1_140)
+    assert (tmp_path / "shipped.log").read_text() == "shipped\n"
+    if kind == "pre_script":
+        assert SHIPPED in case.model.seen[0] and _sent(case) == [ANSWER]
+    else:
+        answer, = _sent(case)
+        assert SHIPPED in answer and case.model.seen == []
+    assert _rounds(case)[1_000]["status"] == "done" and not _notices(case)
 
 
 def test_an_answer_cut_off_while_being_sent_goes_out_again_unchanged(tmp_path):

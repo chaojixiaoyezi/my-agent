@@ -2017,6 +2017,14 @@ class RuntimeRepository(
                 "WHERE r.run_id=? AND o.status IN (?,?) AND o.settled_at>0", (run_id, OP_SUCCEEDED, OP_FAILED)).fetchall()
         return {row["operation_id"]: {"status": row["status"], "operation_type": row["operation_type"]} for row in rows}
 
+    # LLM: 只由已证实原进程死亡、并决定让同一轮重来的调用方使用。被打断的那次执行可能已自己正常结束（done/cancelled），
+    #   不走 unknown → recovered，不标就没有人知道下一次执行是它的重来。标在那次执行上，所以只对紧接着的一次有效。
+    # 函数用途: 同一轮要重来：下一次执行原样重复的调用取回这次已有的回执，做过的不再做一遍。
+    def hand_round_back(self, run_id: str) -> None:
+        with self.transaction() as conn:
+            conn.execute("UPDATE agent_attempts SET metadata_json=json_set(metadata_json,'$.round_handed_back',json('true')) "
+                         "WHERE attempt_id IN (SELECT current_attempt_id FROM agent_runs WHERE run_id=?)", (run_id,))
+
     # LLM: RuntimeDB 换代修复仅信 current 指针，按原 UNKNOWN/DIRTY 路径清理非 current；无候选先只读返回，不能用年龄或模型文字授予执行权。
     # This upgrade repair trusts only the current_attempt pointer, never PID age or model
     # prose. A non-current pending/running row has no execution authority and must use the same
@@ -3122,10 +3130,11 @@ class RuntimeRepository(
                 meta["takeover_generation"] = generation
             if recovered_from:
                 meta["recovered_from_attempt_id"] = recovered_from
-                if invocation_source in BACKGROUND_INVOCATION_SOURCES:
+            if invocation_source in BACKGROUND_INVOCATION_SOURCES and latest_attempt is not None:
+                previous = _json_object(latest_attempt["metadata_json"])
+                if recovered_from or previous.get("round_handed_back"):
                     # 同一轮被打断后重来：原样重复的调用取回上一次的回执，不再执行一遍。
-                    previous = _json_object(latest_attempt["metadata_json"])
-                    meta["restart_predecessors"] = [*previous.get("restart_predecessors", []), recovered_from]
+                    meta["restart_predecessors"] = [*previous.get("restart_predecessors", []), latest_attempt["attempt_id"]]
             if restart_predecessor:
                 current, bound = restart_predecessor
                 if (invocation_source != "gateway" or old_attempt_id != current
