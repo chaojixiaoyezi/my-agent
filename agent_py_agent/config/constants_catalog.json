@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2171,
+  "count": 2174,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -11116,12 +11116,20 @@
       "description": "首片写回被预算打断时的单次交接；只保留最近 16 份短游标（合计至多 256 KiB 正文），不持有 owner。"
     },
     {
+      "name": "_PROOF_DIRECTORY_MAX_COUNT",
+      "file": "agent_py_agent/agent/owner_wake_discovery.py",
+      "value": 1024,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "安静签名里单个目录最多逐个核对的记录数；更大的平铺历史核对起来已不比完整探测便宜，该户照旧完整探测。"
+    },
+    {
       "name": "_SETTLED_OWNER_MAX_COUNT",
       "file": "agent_py_agent/agent/owner_wake_discovery.py",
       "value": 16384,
       "unit": "个",
       "category": "上限预算",
-      "description": "measured: 12-22 在 3.14.11t 上用 tracemalloc 实测每条 530 字节、满表 8.7MB；已知最大的真实数据副本为 11,399 户。"
+      "description": "内存里最多保留多少个 owner 的安静依据；装不下的 owner 每轮照旧完整探测。"
     },
     {
       "name": "_SNAPSHOT_MAX_ENTRY_COUNT",
